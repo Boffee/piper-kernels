@@ -16,18 +16,18 @@ from piper_kernels._residual.triton import add_residual
 from piper_kernels._triton.primitives import splitk_tile_bounds
 from piper_kernels._triton.runtime import device_context
 from piper_kernels._triton.targets import AcceleratorTarget, rdna4_int8_accumulator_seed
-from piper_kernels.linear._splitk import device_sm_count, select_split_k
+from piper_kernels.linear._splitk import (
+    INT8_MAX_REDUCTION_WIDTH,
+    INT8_MIN_SPLITK_WEIGHT_BYTES,
+    INT8_SPLITK_MIN_K_TILES,
+    device_sm_count,
+    select_int8_split_k_for_tiles,
+)
 
 from ._plan import LinearExecutionPlan
 
 _INT8_SPLITK_MAX_ROWS = 16
-_INT8_MIN_SPLITK_WEIGHT_BYTES = 8 * 1024 * 1024
-_INT8_MAX_SPLIT_K = 16
 INT8_SPLITK_REDUCE_BLOCK_N = 256
-_INT8_SPLITK_MIN_K_TILES = 8
-_INT8_SPLITK_MIN_TILES_PER_SPLIT = 4
-_INT8_SPLITK_PARTIAL_RATIO_DIVISOR = 64
-_INT8_SPLITK_MAX_SAFE_REDUCTION = (2**31 - 1) // (128 * 128)
 
 
 @triton.jit
@@ -617,9 +617,9 @@ def _is_int8_splitk_eligible(
         0 < rows <= _INT8_SPLITK_MAX_ROWS
         and group_m == 0
         and out_features > 0
-        and 0 < in_features <= _INT8_SPLITK_MAX_SAFE_REDUCTION
-        and weight_bytes >= _INT8_MIN_SPLITK_WEIGHT_BYTES
-        and k_tiles >= _INT8_SPLITK_MIN_K_TILES
+        and 0 < in_features <= INT8_MAX_REDUCTION_WIDTH
+        and weight_bytes >= INT8_MIN_SPLITK_WEIGHT_BYTES
+        and k_tiles >= INT8_SPLITK_MIN_K_TILES
     )
 
 
@@ -636,20 +636,14 @@ def _compute_int8_split_k(
 ) -> int:
     m_tiles = (rows + block_m - 1) // block_m
     n_tiles = ((out_features + block_n - 1) // block_n) * (2 if paired else 1)
-    k_tiles = (in_features + block_k - 1) // block_k
     weight_bytes = out_features * in_features * (2 if paired else 1)
-    max_for_partial = max(1, in_features // (_INT8_SPLITK_PARTIAL_RATIO_DIVISOR * rows))
-    return select_split_k(
+    return select_int8_split_k_for_tiles(
         num_sms,
         output_tiles=m_tiles * n_tiles,
-        k_tiles=k_tiles,
+        in_features=in_features,
+        block_k=block_k,
         weight_bytes=weight_bytes,
-        min_weight_bytes=_INT8_MIN_SPLITK_WEIGHT_BYTES,
-        max_split_k=min(_INT8_MAX_SPLIT_K, max_for_partial),
-        cta_multiplier=1,
-        min_k_tiles=_INT8_SPLITK_MIN_K_TILES,
-        min_tiles_per_split=_INT8_SPLITK_MIN_TILES_PER_SPLIT,
-        round_up=False,
+        partial_rows=rows,
     )
 
 

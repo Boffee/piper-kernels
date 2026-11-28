@@ -15,7 +15,6 @@ from piper_kernels._residual import ResidualAdd, ReusableUpdate
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.linear.convrot.int8 import _backend, _functional
 from piper_kernels.linear.convrot.int8 import triton as linear_triton
-from piper_kernels.linear.convrot.int8._generic import mean as generic_mean
 from piper_kernels.weights.convrot.int8 import _gguf as int8_gguf
 from piper_kernels.weights.convrot.int8 import _update
 from piper_kernels.weights.convrot.int8 import triton as int8_weight_triton
@@ -336,7 +335,6 @@ def test_auxiliary_operations_keep_their_own_support_rules(monkeypatch):
     value = SimpleNamespace(device=torch.device("cuda"), shape=(2, 256), numel=lambda: 512)
 
     assert int8_gguf.select_gguf_converter(value) is int8_weight_triton.convert_gguf_out
-    assert _backend.select_dequantized_mean(value) is generic_mean.dequantized_input_mean
     assert _update._use_triton(value)
 
 

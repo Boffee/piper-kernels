@@ -18,6 +18,7 @@ from torch._subclasses.fake_tensor import FakeTensor
 
 from piper_kernels._triton import runtime
 from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels.linear._splitk import INT8_MAX_REDUCTION_WIDTH
 from piper_kernels.trellis._layout import (
     TrellisLayout,
     stored_bytes_bounds,
@@ -38,8 +39,6 @@ _SUPPORTED_WEIGHT_FORMATS = (
     "convrot_int8",
     "convrot_trellis",
 )
-# Largest K avoiding signed int32 wrap on 128 x 128 worst-case int8 products.
-_INT8_MAX_REDUCTION_WIDTH = (2**31 - 1) // (128 * 128)
 _PREVALIDATED_STATE: ContextVar[
     tuple[tuple[object, ...], tuple[_MoEWeightKind, int, int]] | None
 ] = ContextVar("piper_moe_prevalidated_state", default=None)
@@ -286,9 +285,9 @@ def _validate_convrot_widths(
     validate_group_size(group_size)
     if hidden_size % group_size or intermediate_size % group_size:
         raise ValueError(f"{label} dimensions must be divisible by group_size {group_size}")
-    if hidden_size > _INT8_MAX_REDUCTION_WIDTH or intermediate_size > _INT8_MAX_REDUCTION_WIDTH:
+    if hidden_size > INT8_MAX_REDUCTION_WIDTH or intermediate_size > INT8_MAX_REDUCTION_WIDTH:
         raise ValueError(
-            f"{label} widths must not exceed {_INT8_MAX_REDUCTION_WIDTH} "
+            f"{label} widths must not exceed {INT8_MAX_REDUCTION_WIDTH} "
             f"for INT32 accumulation, got hidden_size={hidden_size}, "
             f"intermediate_size={intermediate_size}"
         )

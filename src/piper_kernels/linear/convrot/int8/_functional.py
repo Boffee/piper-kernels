@@ -16,14 +16,11 @@ from piper_kernels.weights.convrot.int8._quantization import (
     validate_storage,
 )
 from piper_kernels.weights.convrot.trellis import ConvRotTrellisTensor
-from piper_kernels.weights.convrot.trellis.tensor import (
-    validate_storage as validate_trellis_storage,
-)
 
 from . import _backend, _ops, reference
 
 
-def _validate_linear_operands(
+def validate_linear_operands(
     input: torch.Tensor,  # noqa: A002
     *,
     out_features: int,
@@ -94,7 +91,7 @@ def _validate_linear(
 ) -> torch.Tensor | None:
     """Validate one INT8 linear and canonicalize its optional bias."""
     validate_storage(qdata, scale, group_size, dtype)
-    return _validate_linear_operands(
+    return validate_linear_operands(
         input,
         out_features=qdata.shape[0],
         expected_features=expected_features,
@@ -179,53 +176,15 @@ def convrot_int8_linear(
 ) -> torch.Tensor:
     """Apply an optional input activation followed by a ConvRot INT8 or Trellis linear."""
     if isinstance(weight, ConvRotTrellisTensor):
-        if not isinstance(input, torch.Tensor):
-            raise TypeError(
-                "ConvRot Trellis linear requires a tensor input and ConvRotTrellisTensor weight"
-            )
         if activation_fn is not None:
             raise NotImplementedError(
                 "ConvRot Trellis linear does not support fused input activations"
             )
-        require_untransposed(weight, "linear")
-        if bias is not None and not isinstance(bias, torch.Tensor):
-            raise TypeError(
-                f"ConvRot linear bias must be a tensor or None, got {type(bias).__name__}"
-            )
-        converted_input, converted_weight, bias = apply_linear_autocast(input, weight, bias)
-        assert isinstance(converted_weight, ConvRotTrellisTensor)
-        out_features, in_features, _ = validate_trellis_storage(
-            converted_weight.bitstreams,
-            converted_weight.block_scales,
-            converted_weight.scale,
-            converted_weight.block_size,
-            converted_weight.group_size,
-            converted_weight.dtype,
-            row_widths=converted_weight.row_widths,
-            require_contiguous=True,
+        from piper_kernels.linear.convrot.trellis._functional import (  # noqa: PLC0415
+            convrot_trellis_linear,
         )
-        canonical_bias = _validate_linear_operands(
-            converted_input,
-            out_features=out_features,
-            expected_features=in_features,
-            weight_device=converted_weight.bitstreams.device,
-            dtype=converted_weight.dtype,
-            scale=converted_weight.scale,
-            bias=bias,
-            extra_grad_tensor=converted_weight.block_scales,
-        )
-        return _ops.linear(
-            converted_input,
-            converted_weight.bitstreams,
-            converted_weight.scale,
-            canonical_bias,
-            converted_weight.group_size,
-            None,
-            None,
-            converted_weight.block_scales,
-            converted_weight.row_widths,
-            converted_weight.block_size,
-        )
+
+        return convrot_trellis_linear(input, weight, bias)
     if not isinstance(weight, ConvRotInt8Tensor):
         raise TypeError(
             "ConvRot linear requires a ConvRotInt8Tensor or ConvRotTrellisTensor weight"
@@ -253,12 +212,9 @@ def linear_dispatch(
     kwargs: dict[str, Any],
 ) -> torch.Tensor:
     linear_input, weight, bias = bind_linear_arguments(args, kwargs)
-    if not isinstance(linear_input, torch.Tensor) or not isinstance(
-        weight, (ConvRotInt8Tensor, ConvRotTrellisTensor)
-    ):
+    if not isinstance(linear_input, torch.Tensor) or not isinstance(weight, ConvRotInt8Tensor):
         raise TypeError(
-            "ConvRot linear dispatch requires a tensor input and "
-            "ConvRotInt8Tensor or ConvRotTrellisTensor weight"
+            "ConvRot linear dispatch requires a tensor input and ConvRotInt8Tensor weight"
         )
     if bias is not None and not isinstance(bias, torch.Tensor):
         raise TypeError(f"ConvRot linear bias must be a tensor or None, got {type(bias).__name__}")

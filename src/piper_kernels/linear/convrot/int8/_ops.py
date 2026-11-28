@@ -7,7 +7,6 @@ Runtime bodies resolve implementations again, including after compiler rewrites.
 import torch
 
 from piper_kernels._input_activations import input_activation_width
-from piper_kernels._triton import runtime
 
 from . import _backend
 
@@ -21,40 +20,8 @@ def linear(
     group_size: int,
     activation_fn: str | None = None,
     input_scale: torch.Tensor | None = None,
-    block_scales: torch.Tensor | None = None,
-    row_widths: torch.Tensor | None = None,
-    block_size: int = 0,
 ) -> torch.Tensor:
     """Dispatch the stable linear operation to a supported implementation."""
-    if block_scales is not None:
-        out_features = block_scales.shape[0]
-        if input.device.type == "meta":
-            return input.new_empty((*input.shape[:-1], out_features))
-        if runtime.supports_device(input.device):
-            from . import trellis_triton  # noqa: PLC0415
-
-            return trellis_triton.linear(
-                input,
-                weight_qdata,
-                block_scales,
-                weight_scale,
-                row_widths,
-                bias,
-                block_size,
-                group_size,
-            )
-        from . import reference  # noqa: PLC0415
-
-        return reference.linear_trellis_a16(
-            input,
-            weight_qdata,
-            block_scales,
-            weight_scale,
-            row_widths,
-            bias,
-            block_size,
-            group_size,
-        )
     return _backend.require_linear_backend(input).linear(
         input, weight_qdata, weight_scale, bias, group_size, activation_fn, input_scale
     )
@@ -69,9 +36,6 @@ def _linear_fake(
     _group_size: int,
     _activation_fn: str | None = None,
     _input_scale: torch.Tensor | None = None,
-    _block_scales: torch.Tensor | None = None,
-    _row_widths: torch.Tensor | None = None,
-    _block_size: int = 0,
 ) -> torch.Tensor:
     return input.new_empty((*input.shape[:-1], weight_scale.shape[0]))
 
@@ -100,34 +64,6 @@ def _prepare_input_fake(
     return (
         input.new_empty((*input.shape[:-1], input_width), dtype=torch.int8),
         input.new_empty(input.shape[:-1], dtype=torch.float32),
-    )
-
-
-@torch.library.custom_op(
-    "piper_kernels::convrot_int8_dequantized_input_mean",
-    mutates_args=(),
-)
-def dequantized_input_mean(
-    input_qdata: torch.Tensor,
-    input_scale: torch.Tensor,
-    block_lengths: torch.Tensor | None = None,
-) -> torch.Tensor:
-    """Dispatch the stable dequantized_input_mean operation to a supported implementation."""
-    execute = _backend.select_dequantized_mean(input_qdata)
-    if execute is None:
-        raise ValueError(f"ConvRot INT8 optimized mean is unavailable on {input_qdata.device}")
-    return execute(input_qdata, input_scale, block_lengths)
-
-
-@dequantized_input_mean.register_fake
-def _dequantized_input_mean_fake(
-    input_qdata: torch.Tensor,
-    _input_scale: torch.Tensor,
-    _block_lengths: torch.Tensor | None = None,
-) -> torch.Tensor:
-    return input_qdata.new_empty(
-        (input_qdata.shape[0], input_qdata.shape[2]),
-        dtype=torch.float32,
     )
 
 
@@ -161,4 +97,4 @@ def _linear_prepared_fake(
     )
 
 
-__all__ = ["dequantized_input_mean", "linear", "linear_prepared", "prepare_input"]
+__all__ = ["linear", "linear_prepared", "prepare_input"]

@@ -15,7 +15,6 @@ from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.linear.convrot import convrot_int8_linear
 from piper_kernels.linear.convrot.int8 import _backend, _generic, reference
 from piper_kernels.linear.convrot.int8._amd import policy
-from piper_kernels.linear.convrot.int8._generic import mean as generic_mean
 from piper_kernels.weights.convrot._rotation import rotate_groups
 from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
 from piper_kernels.weights.convrot.int8 import _gguf as int8_gguf
@@ -45,7 +44,6 @@ def test_amd_selection_and_independent_auxiliary_support(monkeypatch, architectu
     assert _backend.select_linear_backend(value) is expected
     assert int8_updates._use_triton(value)
     assert int8_gguf.select_gguf_converter(value) is int8_weight_triton.convert_gguf_out
-    assert _backend.select_dequantized_mean(value) is generic_mean.dequantized_input_mean
 
 
 @pytest.mark.parametrize(

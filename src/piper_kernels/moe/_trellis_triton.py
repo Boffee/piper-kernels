@@ -12,9 +12,12 @@ import triton
 import triton.language as tl
 
 from piper_kernels._triton.runtime import device_context
-from piper_kernels.linear.convrot.int8.trellis_triton import _gemv_accumulate_k_blocks
 from piper_kernels.trellis._layout import WRAP_GUARD_BYTES, TrellisLayout
-from piper_kernels.trellis.triton import _le_step_bits_4, compute_row_offsets_2d
+from piper_kernels.trellis.triton import (
+    compute_row_offsets_2d,
+    gemv_accumulate_k_blocks,
+    le_step_bits_4,
+)
 
 from . import _schedule
 from ._routing_triton import ChunkRouting, _resolve_slot, _unpack_2d_tile_pid, moe_2d_tile_grid
@@ -103,7 +106,7 @@ def _trellis_slot_row_step(
         out_features, blocks_per_row, bitstreams_bytes, denom, step_bits, num_wide_steps,
         bytes_per_block, slot_bytes, variable_rows=variable_rows, has_slot_offsets=has_slot_offsets,
     )  # fmt: skip
-    sb0, sb1, sb2, sb3 = _le_step_bits_4(first_step, esb, ews, denom, block_size, exact_pow2)
+    sb0, sb1, sb2, sb3 = le_step_bits_4(first_step, esb, ews, denom, block_size, exact_pow2)
     row_blk = (slot * out_features.to(tl.int64) + pid_n) * blocks_per_row
     return row_blk, row_base, width64, limit_bytes, sb0, sb1, sb2, sb3, sb0 >> 3, non_empty
 
@@ -340,7 +343,7 @@ def trellis_moe_gemv_kernel(
             None,
         )
 
-    acc0, acc1 = _gemv_accumulate_k_blocks(
+    acc0, acc1 = gemv_accumulate_k_blocks(
         x_rot_ptr, bitstreams_ptr, block_scales_ptr, row_blk0, row_base0, width64_0,
         sb0_0, sb0_1, sb0_2, sb0_3, fb0, m0, ms, m_mask, pid_k, blocks_per_row,
         limit_bytes, block_size, in_features, split_k, ne0, row_blk1, row_base1, width64_1,
