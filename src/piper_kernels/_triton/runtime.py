@@ -6,9 +6,27 @@ The framework context restores the caller's device, including on exceptions;
 it leaves each device's current stream unchanged.
 """
 
+import re
 from contextlib import AbstractContextManager, nullcontext
 
 import torch
+
+
+def parse_triton_version(version: str) -> tuple[int, int]:
+    """Parse ``(major, minor)`` from a Triton version string (e.g. ``'3.9.0+git'``)."""
+    parts = [int(part) for part in re.findall(r"\d+", version)[:2]]
+    if not parts:
+        return (0, 0)
+    if len(parts) == 1:
+        return (parts[0], 0)
+    return (parts[0], parts[1])
+
+
+def triton_version() -> tuple[int, int]:
+    """Return the installed Triton ``(major, minor)`` version tuple."""
+    import triton  # noqa: PLC0415 - optional dependency
+
+    return parse_triton_version(triton.__version__)
 
 
 def device_context(device: torch.device) -> AbstractContextManager:

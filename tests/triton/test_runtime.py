@@ -132,3 +132,22 @@ def test_missing_driver_uses_fallback(monkeypatch):
     driver = SimpleNamespace(get_active_torch_device=Mock(side_effect=RuntimeError("no driver")))
     monkeypatch.setattr(triton.runtime, "driver", SimpleNamespace(active=driver))
     assert not runtime.supports_device(torch.device("cuda:1"))
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("3.9.0", (3, 9)),
+        ("3.10.0+gitabc", (3, 10)),
+        ("3.8.1.dev20260101", (3, 8)),
+        ("4", (4, 0)),
+        ("", (0, 0)),
+        ("unknown", (0, 0)),
+    ],
+)
+def test_parse_triton_version_extracts_major_minor(raw: str, expected: tuple[int, int]) -> None:
+    assert runtime.parse_triton_version(raw) == expected
+
+
+def test_triton_version_matches_installed_triton() -> None:
+    assert runtime.triton_version() == runtime.parse_triton_version(triton.__version__)

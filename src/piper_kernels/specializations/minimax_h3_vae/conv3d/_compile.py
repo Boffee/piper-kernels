@@ -8,11 +8,13 @@ a full INT8 activation and small FP32 statistics buffers. Native kernels select
 shape-specific schedules independently of Dynamo graph reuse.
 """
 
+import inspect
 import operator
 from collections.abc import Mapping
 
 import torch
 from torch.fx.experimental.symbolic_shapes import statically_known_true, sym_eq
+from torch.fx.node import Argument
 from torch.nn import functional
 
 from piper_kernels import compile_options
@@ -22,8 +24,41 @@ from piper_kernels.conv3d.convrot.int8._compile import fp16_cast_source, get_ten
 
 _CONV = torch.ops.piper_kernels.convrot_int8_conv3d.default
 _FUSED = torch.ops.piper_kernels.convrot_int8_group_norm_silu_conv3d.default
+_SILU_SIGNATURE = inspect.signature(functional.silu)
+_GROUP_NORM_SIGNATURE = inspect.signature(functional.group_norm)
+_TORCH_ADD_SIGNATURE = inspect.Signature(
+    (
+        inspect.Parameter("input", inspect.Parameter.POSITIONAL_OR_KEYWORD),
+        inspect.Parameter("other", inspect.Parameter.POSITIONAL_OR_KEYWORD),
+        inspect.Parameter("alpha", inspect.Parameter.KEYWORD_ONLY, default=1),
+    )
+)
 
 type _NormSiluInput = tuple[torch.fx.Node, torch.fx.Node, torch.fx.Node, int, float]
+
+
+def _bind_python_call(
+    node: torch.fx.Node,
+    target: object,
+    signature: inspect.Signature,
+) -> dict[str, object] | None:
+    if node.op != "call_function" or node.target is not target:
+        return None
+    try:
+        bound = signature.bind(*node.args, **node.kwargs)
+    except TypeError:
+        return None
+    bound.apply_defaults()
+    return dict(bound.arguments)
+
+
+def _bind_conv(node: torch.fx.Node) -> dict[str, Argument] | None:
+    if node.target is not _CONV:
+        return None
+    # Keep Conv3D compile-option imports decoupled from piper_kernels.linear.
+    from piper_kernels.linear import _compile_fx as linear_fx  # noqa: PLC0415
+
+    return linear_fx.bind_call(node, _CONV)
 
 
 def _method(node: object, name: str) -> torch.fx.Node | None:
@@ -55,28 +90,20 @@ def _framewise_norm_silu(node: object) -> _NormSiluInput | None:  # noqa: PLR091
     cast_source = fp16_cast_source(node)
     if cast_source is not None:
         node = cast_source
-    if (
-        not isinstance(node, torch.fx.Node)
-        or node.target is not functional.silu
-        or len(node.users) != 1
-        or len(node.args) != 1
-        or node.kwargs.keys() - {"inplace"}
-        or node.kwargs.get("inplace", False) is not False
-    ):
+    if not isinstance(node, torch.fx.Node) or len(node.users) != 1:
         return None
-    restored = _method(node.args[0], "contiguous")
+    silu_args = _bind_python_call(node, functional.silu, _SILU_SIGNATURE)
+    if silu_args is None or silu_args["inplace"] is not False:
+        return None
+    restored = _method(silu_args["input"], "contiguous")
     unfolded = _unpermute(restored)
     norm = _method(unfolded, "view")
-    if (
-        norm is None
-        or norm.target is not functional.group_norm
-        or len(norm.users) != 1
-        or len(norm.args) < 2
-        or len(norm.args) > 5
-        or norm.kwargs.keys() - {"weight", "bias", "eps"}
-    ):
+    if norm is None or len(norm.users) != 1:
         return None
-    folded = norm.args[0]
+    norm_args = _bind_python_call(norm, functional.group_norm, _GROUP_NORM_SIGNATURE)
+    if norm_args is None:
+        return None
+    folded = norm_args["input"]
     contiguous = _method(folded, "view")
     permuted = _method(contiguous, "contiguous")
     source = _unpermute(permuted)
@@ -99,11 +126,10 @@ def _framewise_norm_silu(node: object) -> _NormSiluInput | None:  # noqa: PLR091
     ):
         return None
     assert source is not None
-    norm_args = norm.args
-    weight = norm_args[2] if len(norm_args) > 2 else norm.kwargs.get("weight")
-    bias = norm_args[3] if len(norm_args) > 3 else norm.kwargs.get("bias")
-    epsilon = norm_args[4] if len(norm_args) > 4 else norm.kwargs.get("eps", 1e-5)
-    groups = norm_args[1]
+    weight = norm_args["weight"]
+    bias = norm_args["bias"]
+    epsilon = norm_args["eps"]
+    groups = norm_args["num_groups"]
     if (
         not isinstance(weight, torch.fx.Node)
         or not isinstance(bias, torch.fx.Node)
@@ -121,18 +147,33 @@ def _framewise_norm_silu(node: object) -> _NormSiluInput | None:  # noqa: PLR091
     return source, weight, bias, groups, epsilon
 
 
+def _add_operands(consumer: torch.fx.Node) -> tuple[object, object] | None:
+    if consumer.op == "call_function" and consumer.target is operator.add:
+        return consumer.args if not consumer.kwargs and len(consumer.args) == 2 else None
+    if consumer.target is torch.add:
+        add_args = _bind_python_call(consumer, torch.add, _TORCH_ADD_SIGNATURE)
+        if add_args is None:
+            return None
+        alpha = add_args["alpha"]
+        if isinstance(alpha, (int, float)) and not isinstance(alpha, bool) and alpha == 1:
+            return add_args["input"], add_args["other"]
+    return None
+
+
 def _residual(node: torch.fx.Node) -> tuple[torch.fx.Node, torch.fx.Node] | None:
     if len(node.users) != 1:
         return None
     consumer = next(iter(node.users))
-    if (
-        consumer.target not in (operator.add, torch.add)
-        or len(consumer.args) != 2
-        or consumer.kwargs.keys() - {"alpha"}
-        or consumer.kwargs.get("alpha", 1) != 1
-    ):
+    operands = _add_operands(consumer)
+    if operands is None:
         return None
-    other = consumer.args[1] if consumer.args[0] is node else consumer.args[0]
+    left, right = operands
+    if left is node:
+        other = right
+    elif right is node:
+        other = left
+    else:
+        return None
     value, other_value = get_tensor_metadata(node), get_tensor_metadata(other)
     if (
         not isinstance(other, torch.fx.Node)
@@ -153,23 +194,31 @@ def fuse_conv3d(graph: torch.fx.Graph) -> None:
         return
     changed = False
     for node in list(graph.nodes):
-        if node.target != _CONV or node.kwargs or len(node.args) != 10:
+        bound = _bind_conv(node)
+        if bound is None:
             continue
-        args = list(node.args)
-        norm = _framewise_norm_silu(args[0])
+        values = dict(bound)
+        norm = _framewise_norm_silu(values["input"])
         target = _CONV
         if norm is not None:
-            args = [*norm, *args[1:]]
+            source, weight, bias, groups, epsilon = norm
+            values["input"] = source
+            values["norm_weight"] = weight
+            values["norm_bias"] = bias
+            values["norm_groups"] = groups
+            values["norm_epsilon"] = epsilon
             target = _FUSED
-        residual = _residual(node) if args[-1] is None else None
+        residual = _residual(node) if values["residual"] is None else None
         output = node
         if residual is not None:
-            output, args[-1] = residual
-        if target == _CONV and residual is None:
+            output, values["residual"] = residual
+        if target is _CONV and residual is None:
             continue
+        from piper_kernels.linear import _compile_fx as linear_fx  # noqa: PLC0415
+
         # A residual may have been produced after the convolution in graph order.
         with graph.inserting_before(output):
-            replacement = graph.call_function(target, args=tuple(args))
+            replacement = linear_fx.call_in_schema_order(graph, target, values)
         replacement.meta = output.meta.copy()
         replacement.meta.pop("eager_input_vals", None)
         output.replace_all_uses_with(replacement)

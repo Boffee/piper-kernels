@@ -1,5 +1,7 @@
 """ConvRot INT8 updates preserve logical values, packed storage, and replay."""
 
+import subprocess
+import sys
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -561,7 +563,11 @@ def test_execution_error_is_not_retried_after_an_inplace_update(monkeypatch):
 
     fallback = Mock(side_effect=AssertionError("unsafe retry"))
     monkeypatch.setattr(int8_updates, "_use_triton", lambda value: True)
-    monkeypatch.setattr(int8_updates, "_triton_backend", SimpleNamespace(add_=partial_update))
+    monkeypatch.setattr(
+        int8_updates,
+        "_select_triton_backend",
+        lambda _device: SimpleNamespace(add_=partial_update),
+    )
     monkeypatch.setattr(int8_update_reference, "add_", fallback)
     with pytest.raises(RuntimeError, match="kernel execution failed"):
         int8_updates.add_(qdata, scale, torch.float32, 16, torch.ones(2, 32), beta=1.0, alpha=1.0)
@@ -649,3 +655,92 @@ def test_fused_addmm_target_support(target: AcceleratorTarget, supported: bool) 
     from piper_kernels.weights.convrot.int8 import triton as int8_triton  # noqa: PLC0415
 
     assert int8_triton._supports_fused_addmm(target) is supported
+
+
+def test_updates_register_opcheck_and_trace_under_faketensor_without_triton() -> None:
+    script = """
+import builtins
+import importlib.util
+import sys
+
+original_import = builtins.__import__
+original_find_spec = importlib.util.find_spec
+
+def without_triton(name, *args, **kwargs):
+    if name == "triton" or name.startswith("triton."):
+        raise ModuleNotFoundError("Triton intentionally unavailable", name="triton")
+    return original_import(name, *args, **kwargs)
+
+def find_spec(name, *args, **kwargs):
+    if name == "triton" or name.startswith("triton."):
+        return None
+    return original_find_spec(name, *args, **kwargs)
+
+builtins.__import__ = without_triton
+importlib.util.find_spec = find_spec
+
+import torch
+from torch._subclasses.fake_tensor import FakeTensorMode
+from torch.fx.experimental.proxy_tensor import make_fx
+from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
+
+weight = ConvRotInt8Tensor.from_hp(torch.randn(8, 64, dtype=torch.bfloat16), group_size=16)
+weight.add_(torch.ones(8, 64, dtype=torch.bfloat16), alpha=0.25)
+weight.addmm_(
+    torch.ones(8, 2, dtype=torch.bfloat16),
+    torch.ones(2, 64, dtype=torch.bfloat16),
+    alpha=0.25,
+)
+assert "triton" not in sys.modules
+
+add_op = torch.ops.piper_kernels.convrot_int8_add_.default
+addmm_op = torch.ops.piper_kernels.convrot_int8_addmm_.default
+for op, args, kwargs in (
+    (
+        add_op,
+        (weight.qdata, weight.scale, torch.ones(8, 64, dtype=torch.bfloat16), 16, 0.25, 123),
+        {"beta": 0.5},
+    ),
+    (
+        addmm_op,
+        (
+            weight.qdata,
+            weight.scale,
+            torch.ones(8, 2, dtype=torch.bfloat16),
+            torch.ones(2, 64, dtype=torch.bfloat16),
+            16,
+            0.5,
+            0.25,
+            123,
+        ),
+        {},
+    ),
+):
+    result = torch.library.opcheck(
+        op,
+        args,
+        kwargs=kwargs,
+        test_utils=("test_faketensor", "test_aot_dispatch_dynamic"),
+    )
+    assert set(result.values()) == {"SUCCESS"}
+
+with FakeTensorMode() as fake_mode:
+    fake_weight = fake_mode.from_tensor(weight).to("cuda")
+    fake_update = torch.empty((8, 64), device="cuda", dtype=torch.bfloat16)
+    fake_mat1 = torch.empty((8, 2), device="cuda", dtype=torch.bfloat16)
+    fake_mat2 = torch.empty((2, 64), device="cuda", dtype=torch.bfloat16)
+    add_graph = make_fx(lambda u: fake_weight.add_(u, beta=0.5, alpha=0.25, rounding_seed=7))(
+        fake_update
+    )
+    addmm_graph = make_fx(
+        lambda a, b: fake_weight.addmm_(a, b, beta=0.5, alpha=0.25, rounding_seed=7)
+    )(fake_mat1, fake_mat2)
+
+assert any(node.target is add_op for node in add_graph.graph.nodes)
+assert any(node.target is addmm_op for node in addmm_graph.graph.nodes)
+assert "triton" not in sys.modules
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script], capture_output=True, text=True, check=False
+    )
+    assert result.returncode == 0, result.stdout + result.stderr

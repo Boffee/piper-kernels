@@ -63,10 +63,16 @@ def test_operations_use_operand_device_and_its_current_stream(
                     return _generic.prepare_input(value, 256)
                 if operation in ("add", "addmm"):
                     output, output_scale = qdata.clone(), scale.clone()
+                    weight = ConvRotInt8Tensor.from_quantized(
+                        output,
+                        output_scale,
+                        group_size=256,
+                        logical_dtype=value.dtype,
+                    )
                     if operation == "add":
-                        int8_weight_triton.add_(output, output_scale, update, 256, 0.5, beta=1.0)
+                        weight.add_(update, beta=1.0, alpha=0.5)
                     else:
-                        int8_weight_triton.addmm_(output, output_scale, mat1, mat2, 256, 1.0, 0.5)
+                        weight.addmm_(mat1, mat2, beta=1.0, alpha=0.5)
                     return output, output_scale
                 assert backend is not None
                 prepared = backend.prepare_input(value, 256)

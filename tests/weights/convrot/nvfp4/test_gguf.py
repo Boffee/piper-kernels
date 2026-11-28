@@ -2,8 +2,9 @@
 
 import pytest
 import torch
-from _accelerators import exact_sm120_available
+from _accelerators import exact_sm120_available, mock_cuda_target, mock_rocm_target
 from gguf_format._fixtures import finite_packed, reference_case
+from torch._subclasses.fake_tensor import FakeTensorMode
 
 from piper_kernels.gguf import GGUFQuantizationType
 from piper_kernels.linear.nvfp4 import triton as nvfp4_triton
@@ -114,3 +115,26 @@ def test_from_gguf_rejects_cpu_storage() -> None:
             quant_type=GGUFQuantizationType.Q4_0,
             group_size=64,
         )
+
+
+@pytest.mark.parametrize("target_kind", ["sm100", "sm121", "gfx1201"])
+def test_from_gguf_rejects_non_sm120_accelerators(
+    monkeypatch: pytest.MonkeyPatch,
+    target_kind: str,
+) -> None:
+    if target_kind == "gfx1201":
+        mock_rocm_target(monkeypatch, "gfx1201")
+    elif target_kind == "sm100":
+        mock_cuda_target(monkeypatch, (10, 0))
+    else:
+        mock_cuda_target(monkeypatch, (12, 1))
+
+    packed = finite_packed(GGUFQuantizationType.Q4_0)
+    with FakeTensorMode() as fake_mode:
+        fake_packed = fake_mode.from_tensor(packed).to("cuda")
+        with pytest.raises(ValueError, match="requires exact NVIDIA SM120"):
+            ConvRotNVFP4Tensor.from_gguf(
+                fake_packed,
+                quant_type=GGUFQuantizationType.Q4_0,
+                group_size=64,
+            )

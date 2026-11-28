@@ -13,14 +13,12 @@ import triton
 import triton.language as tl
 from triton.language.extra import libdevice
 
-from piper_kernels._triton import runtime
 from piper_kernels._triton.runtime import device_context
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.gguf import triton as gguf_backend
 from piper_kernels.stochastic_quantization.triton import stochastic_round_to_int
 from piper_kernels.weights.convrot import triton as convrot_backend
 
-from . import _update_reference as reference
 from ._gguf import select_conversion_chunks
 
 _GGUF_TILE_SIZE = 1024
@@ -739,7 +737,7 @@ def _convert_gguf_tiled_out(data, quant_type, group_size, qdata, scale):
                     )
 
 
-def _addmm_(
+def addmm_(
     qdata: torch.Tensor,
     scale: torch.Tensor,
     mat1: torch.Tensor,
@@ -839,7 +837,15 @@ def _requantize_update_(
         )
 
 
-def _add_(qdata, scale, update, group_size, beta, alpha, rounding_seed=None):
+def add_(
+    qdata: torch.Tensor,
+    scale: torch.Tensor,
+    update: torch.Tensor,
+    group_size: int,
+    beta: float,
+    alpha: float,
+    rounding_seed: int | None = None,
+) -> None:
     """Rotate a dense update and merge it into existing rowwise storage."""
     has_update = alpha != 0
     if has_update:
@@ -857,77 +863,3 @@ def _add_(qdata, scale, update, group_size, beta, alpha, rounding_seed=None):
         rounding_seed,
         has_update=has_update,
     )
-
-
-@torch.library.custom_op(
-    "piper_kernels::convrot_int8_addmm_",
-    mutates_args=("qdata", "scale"),
-)
-def addmm_(
-    qdata: torch.Tensor,
-    scale: torch.Tensor,
-    mat1: torch.Tensor,
-    mat2: torch.Tensor,
-    group_size: int,
-    beta: float,
-    alpha: float,
-    rounding_seed: int | None = None,
-) -> None:
-    """Apply an in-place ConvRot INT8 matrix-product update on Triton or reference."""
-    if (beta == 1 and alpha == 0) or qdata.numel() == 0:
-        return
-    if runtime.supports_device(qdata.device):
-        _addmm_(qdata, scale, mat1, mat2, group_size, beta, alpha, rounding_seed)
-    else:
-        reference.addmm_(qdata, scale, mat1, mat2, group_size, beta, alpha, rounding_seed)
-
-
-@addmm_.register_fake
-def _addmm_fake(
-    _qdata: torch.Tensor,
-    _scale: torch.Tensor,
-    _mat1: torch.Tensor,
-    _mat2: torch.Tensor,
-    _group_size: int,
-    _beta: float,
-    _alpha: float,
-    _rounding_seed: int | None = None,
-) -> None:
-    return None
-
-
-@torch.library.custom_op(
-    "piper_kernels::convrot_int8_add_",
-    mutates_args=("qdata", "scale"),
-)
-def add_(
-    qdata: torch.Tensor,
-    scale: torch.Tensor,
-    update: torch.Tensor,
-    group_size: int,
-    alpha: float,
-    rounding_seed: int | None = None,
-    # Last, so calls in existing compiled graphs stay valid. Not keyword-only:
-    # PyTorch Inductor passes it in alpha's position.
-    beta: float = 1.0,
-) -> None:
-    """Apply an in-place ConvRot INT8 dense update on Triton or reference."""
-    if (beta == 1 and alpha == 0) or qdata.numel() == 0:
-        return
-    if runtime.supports_device(qdata.device):
-        _add_(qdata, scale, update, group_size, beta, alpha, rounding_seed)
-    else:
-        reference.add_(qdata, scale, update, group_size, beta, alpha, rounding_seed)
-
-
-@add_.register_fake
-def _add_fake(
-    _qdata: torch.Tensor,
-    _scale: torch.Tensor,
-    _update: torch.Tensor,
-    _group_size: int,
-    _alpha: float,
-    _rounding_seed: int | None = None,
-    _beta: float = 1.0,
-) -> None:
-    return None
