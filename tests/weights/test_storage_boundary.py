@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import shutil
+import subprocess
+import sys
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -15,6 +19,7 @@ from _accelerators import (
 from torch import nn
 from torch.nn import functional as F  # noqa: N812
 
+import piper_kernels
 from piper_kernels.trellis import TrellisStorage
 from piper_kernels.weights import QuantizedWeight
 from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
@@ -344,6 +349,74 @@ def test_stable_cache_key_covers_flattened_storage_across_formats() -> None:
         assert (
             weight._stable_hash_for_caching() != weight.to(torch.float16)._stable_hash_for_caching()
         )
+
+
+def test_stable_cache_key_changes_with_package_source(tmp_path: Path) -> None:
+    package = tmp_path / "piper_kernels"
+    assert piper_kernels.__file__ is not None
+    shutil.copytree(
+        Path(piper_kernels.__file__).parent,
+        package,
+        ignore=shutil.ignore_patterns("__pycache__"),
+    )
+    script = """
+import pathlib, sys
+sys.path.insert(0, sys.argv[1])
+import torch
+import piper_kernels
+assert pathlib.Path(piper_kernels.__file__).resolve().is_relative_to(
+    pathlib.Path(sys.argv[1]).resolve()
+)
+from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
+from piper_kernels.weights.convrot.nvfp4 import ConvRotNVFP4Tensor
+from piper_kernels.weights.convrot.trellis import ConvRotTrellisTensor
+
+weights = (
+    ConvRotInt8Tensor.from_quantized(
+        torch.zeros(32, 64, dtype=torch.int8),
+        torch.ones(32, 1, dtype=torch.float32),
+        group_size=16,
+        logical_dtype=torch.bfloat16,
+    ),
+    ConvRotTrellisTensor.from_quantized(
+        torch.zeros(8, 4, 8, dtype=torch.uint8),
+        torch.ones(8, 4, dtype=torch.float8_e4m3fn),
+        torch.ones(8, 1, dtype=torch.float32),
+        block_size=16,
+        group_size=16,
+        logical_dtype=torch.bfloat16,
+    ),
+    ConvRotNVFP4Tensor.from_quantized(
+        torch.zeros(128, 128, dtype=torch.uint8),
+        torch.ones(32, 64, dtype=torch.float8_e4m3fn),
+        group_size=64,
+        logical_dtype=torch.bfloat16,
+        is_swizzled_scales=True,
+    ),
+)
+for weight in weights:
+    print(weight._stable_hash_for_caching())
+"""
+    before = subprocess.run(
+        [sys.executable, "-c", script, str(tmp_path)],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.splitlines()
+
+    ops_file = package / "linear" / "convrot" / "int8" / "_ops.py"
+    ops_file.write_text(ops_file.read_text(encoding="utf-8") + "\n", encoding="utf-8")
+
+    after = subprocess.run(
+        [sys.executable, "-c", script, str(tmp_path)],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.splitlines()
+
+    assert len(before) == len(after) == 3
+    for prev, curr in zip(before, after, strict=True):
+        assert curr != prev
 
 
 def test_nvfp4_from_hp_scale_and_w4a16_linear_boundaries() -> None:

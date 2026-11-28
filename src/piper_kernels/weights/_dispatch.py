@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import functools
+import hashlib
 from collections.abc import Callable, Mapping, Sequence
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, Self, cast
 
 import torch
@@ -12,6 +15,21 @@ if TYPE_CHECKING:
     from torch._ops import OpOverload
 
 _IGNORED_COPY_METADATA = frozenset({"dtype", "transposed"})
+
+
+@functools.cache
+def _package_source_hash() -> str:
+    """Return a SHA-256 digest of all piper_kernels Python modules once per process."""
+    package_root = Path(__file__).resolve().parents[1]
+    hasher = hashlib.sha256()
+    for path in sorted(package_root.rglob("*.py")):
+        if "__pycache__" in path.parts:
+            continue
+        hasher.update(path.relative_to(package_root).as_posix().encode("utf-8"))
+        hasher.update(b"\0")
+        hasher.update(path.read_bytes())
+        hasher.update(b"\0")
+    return hasher.hexdigest()
 
 
 def require_untransposed(weight: QuantizedWeight, operation: str) -> None:
@@ -574,6 +592,7 @@ class QuantizedWeight(torch.Tensor):
         )
         return repr(
             (
+                _package_source_hash(),
                 type(self).__qualname__,
                 tuple(self.shape),
                 self.stride(),
