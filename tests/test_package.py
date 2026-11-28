@@ -22,6 +22,7 @@ import piper_kernels.linear
 import piper_kernels.linear.convrot
 import piper_kernels.linear.convrot.int8
 import piper_kernels.linear.convrot.nvfp4
+import piper_kernels.linear.convrot.trellis
 import piper_kernels.linear.nvfp4
 from piper_kernels import (
     PiperKVChunkPool,
@@ -41,6 +42,7 @@ from piper_kernels import (
 )
 from piper_kernels.linear.convrot import convrot_int8_linear
 from piper_kernels.linear.convrot.nvfp4 import convrot_nvfp4_linear
+from piper_kernels.linear.convrot.trellis import convrot_trellis_linear
 from piper_kernels.weights import QuantizedWeight, sharding
 from piper_kernels.weights.convrot import SUPPORTED_GROUP_SIZES
 from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
@@ -290,6 +292,7 @@ import sys
 import piper_kernels.linear.convrot
 import piper_kernels.linear.nvfp4
 import piper_kernels.linear.convrot.nvfp4
+import piper_kernels.linear.convrot.trellis
 import piper_kernels.fusions.ffn
 import piper_kernels.fusions.residual_updates
 import piper_kernels.fusions.convrot_int8_piper
@@ -301,8 +304,8 @@ for forbidden in (
     "piper_kernels.linear._preparation_sharing",
     "piper_kernels.linear.convrot.int8._compile",
     "piper_kernels.linear.convrot.int8._distributed_compile",
+    "piper_kernels.linear.convrot.trellis._compile",
     "piper_kernels.linear.nvfp4._compile",
-    "piper_kernels.linear.convrot.nvfp4._compile",
     "piper_kernels.fusions.ffn._compile",
     "piper_kernels.fusions.residual_updates._compile",
     "piper_kernels.fusions.convrot_int8_piper._compile",
@@ -432,6 +435,14 @@ def test_public_packages_import() -> None:
         "prepare_dynamic",
         "prepare_static",
         "prepare_static_out",
+    ]
+
+
+def test_convrot_trellis_package_exports() -> None:
+    assert piper_kernels.linear.convrot.trellis.__name__ == "piper_kernels.linear.convrot.trellis"
+    assert piper_kernels.linear.convrot.trellis.convrot_trellis_linear is convrot_trellis_linear
+    assert piper_kernels.linear.convrot.trellis.__all__ == [
+        "convrot_trellis_linear",
     ]
 
 
