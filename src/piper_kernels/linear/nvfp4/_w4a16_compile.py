@@ -15,10 +15,9 @@ from piper_kernels._triton.primitives import (
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.weights.convrot._rotation import validate_group_size
 
-from ._w4a16_schedule import W4A16_REDUCE_BLOCK_N
+from ._nvidia.policy import W4A16_REDUCE_BLOCK_N, select_w4a16_schedule
 from ._w4a16_triton import (
     dequantize_nvfp4_swizzled_kernel,
-    select_w4a16_schedule,
     w4a16_gemv_splitk_kernel,
     w4a16_splitk_reduce_kernel,
 )
@@ -102,17 +101,13 @@ def compile_w4a16_kernels(  # noqa: PLR0913
     has_bias = bias_dtype is not None
     bias_ty = None if bias_dtype is None else TRITON_FLOAT_POINTER_TYPES[bias_dtype]
     target_info = AcceleratorTarget.from_compiler_target(target)
-    if not target_info.supports_nvfp4_w4a16:
-        raise ValueError(
-            "NVFP4 W4A16 requires NVIDIA SM12x (use ConvRot INT8 or ConvRot Trellis on other GPUs)"
-        )
     schedule = select_w4a16_schedule(
+        target_info,
         num_sms,
         rows,
         active_dtype,
         out_features,
         input_features,
-        target=target_info,
     )
     if schedule.mode == "dequant":
         compiled_large: dict[str, triton.compiler.CompiledKernel] = {

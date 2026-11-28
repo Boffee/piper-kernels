@@ -29,7 +29,6 @@ from . import value as value_operators  # noqa: F401 - registers the V projectio
 _aten = torch.ops.aten
 _TILE_ROWS = layout.TILE_ROWS
 _NVFP4_LINEAR = "piper_kernels::nvfp4_linear"
-_CONVROT_NVFP4_LINEAR = "piper_kernels::convrot_nvfp4_linear"
 _NVFP4_LINEAR_PREPARED = "piper_kernels::nvfp4_linear_prepared"
 
 
@@ -132,33 +131,18 @@ def _parse_prepared_projection(  # noqa: PLR0911
     )
 
 
-def _parse_semantic_projection(  # noqa: PLR0911
+def _parse_semantic_projection(
     node: torch.fx.Node,
     *,
     head_dim: int,
     name: str,
 ) -> _MatchedNvfp4Projection | None:
-    op_name = linear_compile_fx.schema_name(node)
-    if op_name == _NVFP4_LINEAR:
-        linear = _compile_fx.SemanticLinearNodes.from_call(node)
-        if linear is None:
-            return None
-        validated = _compile_fx.validated_semantic_linear(linear, name)
-        group_size: int | None = None
-    elif op_name == _CONVROT_NVFP4_LINEAR:
-        from piper_kernels.linear.convrot.nvfp4 import (  # noqa: PLC0415
-            _compile_fx as convrot_nvfp4_compile_fx,
-        )
-
-        convrot = convrot_nvfp4_compile_fx.SemanticLinearNodes.from_call(node)
-        if convrot is None:
-            return None
-        validated = convrot_nvfp4_compile_fx.validated_semantic_linear(convrot, name)
-        linear = convrot.linear
-        group_size = convrot.group_size
-    else:
+    if linear_compile_fx.schema_name(node) != _NVFP4_LINEAR:
         return None
-
+    linear = _compile_fx.SemanticLinearNodes.from_call(node)
+    if linear is None:
+        return None
+    validated = _compile_fx.validated_semantic_linear(linear, name)
     if validated is None:
         return None
     input_value, shape = validated
@@ -180,7 +164,7 @@ def _parse_semantic_projection(  # noqa: PLR0911
         heads=output_features // head_dim,
         device=input_value.device,
         semantic=linear,
-        group_size=group_size,
+        group_size=linear.group_size or None,
     )
 
 

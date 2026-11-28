@@ -10,7 +10,6 @@ import pytest
 import torch
 import triton
 from _accelerators import (
-    ensure_convrot_nvfp4_linear_ops,
     ensure_nvfp4_linear_ops,
     mock_cuda_target,
     mock_rocm_target,
@@ -188,11 +187,10 @@ def test_reference_w4a16_handles_empty_shapes_and_zero_blocks() -> None:
     assert torch.equal(zeros, torch.zeros(4, 32, dtype=torch.bfloat16))
 
 
-@pytest.mark.parametrize("group_size", [16, 64, 256])
-def test_cpu_weight_only_convrot_nvfp4_linear_matches_reference(group_size: int) -> None:
+@pytest.mark.parametrize("group_size", [0, 16, 64, 256])
+def test_cpu_weight_only_nvfp4_linear_matches_reference(group_size: int) -> None:
     torch.manual_seed(710 + group_size)
     weight = _make_nvfp4_weight(64, 256, dtype=torch.bfloat16, group_size=group_size)
-    assert isinstance(weight, ConvRotNVFP4Tensor)
     source = torch.randn(3, 256, dtype=torch.bfloat16)
     bias = torch.randn(64, dtype=torch.float32)
 
@@ -209,13 +207,15 @@ def test_cpu_weight_only_convrot_nvfp4_linear_matches_reference(group_size: int)
     assert torch.equal(actual, expected)
 
 
-def test_cpu_weight_only_convrot_nvfp4_validation_and_compile() -> None:
-    torch.manual_seed(715)
-    weight = _make_nvfp4_weight(64, 256, dtype=torch.bfloat16, group_size=64)
+@pytest.mark.parametrize("group_size", [0, 64])
+def test_cpu_weight_only_nvfp4_validation_and_compile(group_size: int) -> None:
+    torch.manual_seed(715 + group_size)
+    weight = _make_nvfp4_weight(64, 256, dtype=torch.bfloat16, group_size=group_size)
     source = torch.randn(3, 256, dtype=torch.bfloat16)
     bias = torch.randn(64, dtype=torch.float32)
 
-    with pytest.raises(ValueError, match="ConvRot NVFP4 linear"):
+    expected_prefix = "ConvRot NVFP4 linear" if group_size else "NVFP4 linear"
+    with pytest.raises(ValueError, match=expected_prefix):
         F.linear(torch.randn(3, 128, dtype=torch.bfloat16), weight)
     with pytest.raises(ValueError, match="bias"):
         F.linear(source, weight, torch.zeros(64, dtype=torch.int32))
@@ -330,12 +330,7 @@ def test_meta_weight_only_linear_supports_shapes_and_preserves_unsplit_graph(
     module = make_fx(fn)(input_value)
     _run_pre_passes(module)
     target_names = [str(node.target) for node in module.graph.nodes if node.op == "call_function"]
-    expected_name = (
-        "piper_kernels.convrot_nvfp4_linear.default"
-        if group_size > 0
-        else "piper_kernels.nvfp4_linear.default"
-    )
-    assert target_names.count(expected_name) == 2
+    assert target_names.count("piper_kernels.nvfp4_linear.default") == 2
     assert not any(
         blocked in name
         for name in target_names
@@ -399,12 +394,7 @@ def test_meta_w4a4_linear_preserves_prepare_split_for_small_m(
     module = make_fx(repeated)(x)
     _run_pre_passes(module)
     targets = [node.target for node in module.graph.nodes if node.op == "call_function"]
-    expected_linear = (
-        torch.ops.piper_kernels.convrot_nvfp4_linear.default
-        if group_size > 0
-        else torch.ops.piper_kernels.nvfp4_linear.default
-    )
-    assert expected_linear not in targets
+    assert torch.ops.piper_kernels.nvfp4_linear.default not in targets
     assert targets.count(torch.ops.piper_kernels.nvfp4_prepare_input.default) == 1
     assert targets.count(torch.ops.piper_kernels.nvfp4_linear_prepared.default) == 2
 
@@ -412,7 +402,6 @@ def test_meta_w4a4_linear_preserves_prepare_split_for_small_m(
 @pytest.mark.parametrize("group_size", [0, 64])
 def test_meta_weight_only_rejects_activation_scales(group_size: int) -> None:
     ensure_nvfp4_linear_ops()
-    ensure_convrot_nvfp4_linear_ops()
     q = torch.empty(128, 128, dtype=torch.uint8, device="meta")
     s = torch.empty(32, 64, dtype=torch.float8_e4m3fn, device="meta")
     gs = torch.empty((), device="meta")
@@ -428,14 +417,9 @@ def test_meta_weight_only_rejects_activation_scales(group_size: int) -> None:
     for dynamic, scale in ((True, None), (False, act_scale)):
 
         def _invoke(dynamic_flag: bool = dynamic, scale_arg: torch.Tensor | None = scale) -> None:
-            if group_size > 0:
-                torch.ops.piper_kernels.convrot_nvfp4_linear.default(
-                    x, q, s, gs, scale_arg, None, dynamic_flag, group_size, False, True
-                )
-            else:
-                torch.ops.piper_kernels.nvfp4_linear.default(
-                    x, q, s, gs, scale_arg, None, dynamic_flag, False, True
-                )
+            torch.ops.piper_kernels.nvfp4_linear.default(
+                x, q, s, gs, scale_arg, None, dynamic_flag, False, True, group_size
+            )
 
         with pytest.raises(
             ValueError, match="weight-only execution does not accept activation scales"
@@ -517,33 +501,19 @@ def test_attention_output_pass_skips_weight_only_linear(
                 "activation_scale", torch.empty((), device="cuda", dtype=torch.float32)
             )
         )
-        if group_size > 0:
-            linear_target = torch.ops.piper_kernels.convrot_nvfp4_linear.default
-            linear_args: tuple[object, ...] = (
-                reshaped,
-                weight_qdata,
-                weight_scale,
-                weight_global_scale,
-                activation_scale,
-                None,
-                False,
-                group_size,
-                False,
-                weight_only,
-            )
-        else:
-            linear_target = torch.ops.piper_kernels.nvfp4_linear.default
-            linear_args = (
-                reshaped,
-                weight_qdata,
-                weight_scale,
-                weight_global_scale,
-                activation_scale,
-                None,
-                False,
-                False,
-                weight_only,
-            )
+        linear_target = torch.ops.piper_kernels.nvfp4_linear.default
+        linear_args: tuple[object, ...] = (
+            reshaped,
+            weight_qdata,
+            weight_scale,
+            weight_global_scale,
+            activation_scale,
+            None,
+            False,
+            False,
+            weight_only,
+            group_size,
+        )
         projected = graph.call_function(linear_target, args=linear_args)
         projected.meta["val"] = torch.empty((1, 192, 320), device="cuda", dtype=torch.bfloat16)
         graph.output(projected)
@@ -867,7 +837,7 @@ def test_gpu_w4a16_rejects_unsupported_targets_without_reference_fallback(
                 True,
             )
         with pytest.raises(ValueError, match="SM12x"):
-            torch.ops.piper_kernels.convrot_nvfp4_linear.default(
+            torch.ops.piper_kernels.nvfp4_linear.default(
                 x,
                 convrot.qdata,
                 convrot_scale,
@@ -875,9 +845,9 @@ def test_gpu_w4a16_rejects_unsupported_targets_without_reference_fallback(
                 None,
                 None,
                 False,
-                16,
                 False,
                 True,
+                16,
             )
 
 
@@ -1347,7 +1317,6 @@ def test_gpu_w4a16_deep_k_bf16_matches_dequantized_linear(high_first: bool) -> N
 
 def test_meta_nvfp4_linear_rejects_scalar_input() -> None:
     ensure_nvfp4_linear_ops()
-    ensure_convrot_nvfp4_linear_ops()
     q = torch.empty(16, 8, dtype=torch.uint8, device="meta")
     s = torch.empty(32, 16, dtype=torch.float8_e4m3fn, device="meta")
     x0 = torch.empty((), dtype=torch.bfloat16, device="meta")
@@ -1355,8 +1324,25 @@ def test_meta_nvfp4_linear_rejects_scalar_input() -> None:
     with pytest.raises(ValueError, match="non-scalar"):
         torch.ops.piper_kernels.nvfp4_linear.default(x0, q, s, None, None, None, False, False, True)
     with pytest.raises(ValueError, match="non-scalar"):
-        torch.ops.piper_kernels.convrot_nvfp4_linear.default(
-            x0, q, s, None, None, None, False, 16, False, True
+        torch.ops.piper_kernels.nvfp4_linear.default(
+            x0, q, s, None, None, None, False, False, True, 16
+        )
+
+
+def test_meta_nvfp4_linear_rejects_invalid_group_size_and_width() -> None:
+    ensure_nvfp4_linear_ops()
+    q = torch.empty(16, 16, dtype=torch.uint8, device="meta")
+    s = torch.empty(32, 16, dtype=torch.float8_e4m3fn, device="meta")
+    x = torch.empty(2, 32, dtype=torch.bfloat16, device="meta")
+
+    for bad_group in (32, -16):
+        with pytest.raises(ValueError, match="group size must be one of"):
+            torch.ops.piper_kernels.nvfp4_linear.default(
+                x, q, s, None, None, None, False, False, True, bad_group
+            )
+    with pytest.raises(ValueError, match="divisible by group size"):
+        torch.ops.piper_kernels.nvfp4_linear.default(
+            x, q, s, None, None, None, False, False, True, 64
         )
 
 

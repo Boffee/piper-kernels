@@ -5,9 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Literal
 
-from piper_kernels.linear._splitk import select_split_k
-
-from ._ops import _INT8_MAX_REDUCTION_WIDTH
+from piper_kernels.linear._splitk import select_int8_split_k_for_tiles, select_split_k
 
 NVFP4_GEMV_BLOCK_N = 16
 NVFP4_GEMV_NUM_WARPS = 4
@@ -24,11 +22,6 @@ NVFP4_MIN_SPLITK_WEIGHT_BYTES = 4 * 1024 * 1024
 INT8_GEMM_BLOCK_M = 16
 INT8_GEMM_BLOCK_N = 64
 INT8_REDUCE_BLOCK_N = 128
-INT8_MAX_SPLIT_K = 16
-INT8_MIN_SPLITK_WEIGHT_BYTES = 8 * 1024 * 1024
-INT8_MIN_K_TILES = 8
-INT8_MIN_TILES_PER_SPLIT = 4
-INT8_PARTIAL_RATIO_DIVISOR = 64
 
 TRELLIS_GEMV_BATCH_BLOCK_M = 4
 TRELLIS_GEMV_GFX120X_SPARSE_BLOCK_M = 2
@@ -289,20 +282,12 @@ def select_int8_split_k(
     block_k: int,
 ) -> int:
     """Select Split-K count for ConvRot INT8 MoE projections."""
-    if in_features > _INT8_MAX_REDUCTION_WIDTH:
-        return 1
-    max_for_partial = max(1, in_features // INT8_PARTIAL_RATIO_DIVISOR)
-    return select_split_k(
+    return select_int8_split_k_for_tiles(
         num_sms,
         output_tiles=active_slots * cdiv(out_features, INT8_GEMM_BLOCK_N),
-        k_tiles=cdiv(in_features, block_k),
+        in_features=in_features,
+        block_k=block_k,
         weight_bytes=active_slots * out_features * in_features,
-        min_weight_bytes=INT8_MIN_SPLITK_WEIGHT_BYTES,
-        max_split_k=min(INT8_MAX_SPLIT_K, max_for_partial),
-        cta_multiplier=1,
-        min_k_tiles=INT8_MIN_K_TILES,
-        min_tiles_per_split=INT8_MIN_TILES_PER_SPLIT,
-        round_up=False,
     )
 
 

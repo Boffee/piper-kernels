@@ -23,23 +23,15 @@ from typing import cast
 import torch
 from torch._C._nn import pad as torch_pad
 from torch.fx.experimental.symbolic_shapes import statically_known_true
-from torch.fx.node import Argument
 from torch.nn import functional
 
+from piper_kernels.compiler import bind_call, node_tensor_metadata
 from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
 
 from . import _functional
 from ._policy import Padding
 
 _CONV = torch.ops.piper_kernels.convrot_int8_conv3d.default
-
-
-def get_tensor_metadata(node: object) -> torch.Tensor | None:
-    """Read tensor metadata from a Dynamo or FX node without evaluating it."""
-    if not isinstance(node, torch.fx.Node):
-        return None
-    value = node.meta.get("example_value", node.meta.get("val"))
-    return value if isinstance(value, torch.Tensor) else None
 
 
 def _autocast_contexts(
@@ -78,13 +70,13 @@ def lower_standard_convolutions(graph: torch.fx.Graph) -> None:
             continue
         bound = _functional.bind_conv3d_arguments(functional.conv3d, node.args, dict(node.kwargs))
         weight = bound.weight
-        weight_value = get_tensor_metadata(weight)
+        weight_value = node_tensor_metadata(weight, pre_grad=True)
         if not isinstance(weight_value, ConvRotInt8Tensor):
             continue
         stride, padding = _functional.convolution_parameters(bound)
         _functional._weight_storage(weight_value)
         input_node, bias = bound.input, bound.bias
-        input_value = get_tensor_metadata(input_node)
+        input_value = node_tensor_metadata(input_node, pre_grad=True)
         if (
             input_value is None
             or not isinstance(input_node, torch.fx.Node)
@@ -102,7 +94,7 @@ def lower_standard_convolutions(graph: torch.fx.Graph) -> None:
                 if input_value.dtype is torch.float32:
                     input_node = graph.call_method("to", (input_node,), {"dtype": dtype})
                     input_node.meta["example_value"] = input_value.to(dtype=dtype)
-                bias_value = get_tensor_metadata(bias)
+                bias_value = node_tensor_metadata(bias, pre_grad=True)
                 if bias_value is not None and bias_value.dtype is torch.float32:
                     bias = graph.call_method("to", (bias,), {"dtype": dtype})
                     bias.meta["example_value"] = bias_value.to(dtype=dtype)
@@ -170,21 +162,12 @@ def fp16_cast_source(node: object) -> torch.fx.Node | None:
     ):
         return None
     source = node.args[0]
-    value = get_tensor_metadata(source)
+    value = node_tensor_metadata(source, pre_grad=True)
     return (
         source
         if isinstance(source, torch.fx.Node) and value is not None and value.dtype is torch.float32
         else None
     )
-
-
-def _bind_conv(node: torch.fx.Node) -> dict[str, Argument] | None:
-    if node.target is not _CONV:
-        return None
-    # Keep Conv3D compile-option imports decoupled from piper_kernels.linear.
-    from piper_kernels.linear import _compile_fx as linear_fx  # noqa: PLC0415
-
-    return linear_fx.bind_call(node, _CONV)
 
 
 def fuse_padding(graph: torch.fx.Graph) -> None:
@@ -199,7 +182,7 @@ def fuse_padding(graph: torch.fx.Graph) -> None:
     lower_standard_convolutions(graph)
     changed = False
     for node in list(graph.nodes):
-        bound = _bind_conv(node)
+        bound = bind_call(node, _CONV)
         if bound is None:
             continue
         while True:
@@ -226,7 +209,7 @@ def fuse_padding(graph: torch.fx.Graph) -> None:
             use_reflection = (reflection and any(pads[:4])) or (
                 existing_reflection and any(existing_pads[:4])
             )
-            source_value = get_tensor_metadata(source)
+            source_value = node_tensor_metadata(source, pre_grad=True)
             if source_value is None or source_value.ndim != 5:
                 break
             if use_reflection and (
@@ -255,4 +238,4 @@ def fuse_padding(graph: torch.fx.Graph) -> None:
         graph.lint()
 
 
-__all__ = ["fp16_cast_source", "fuse_padding", "get_tensor_metadata", "lower_standard_convolutions"]
+__all__ = ["fp16_cast_source", "fuse_padding", "lower_standard_convolutions"]

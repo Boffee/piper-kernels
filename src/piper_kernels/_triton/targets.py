@@ -110,11 +110,26 @@ class AcceleratorTarget:
         return capability is not None and capability >= (major, minor)
 
     @property
+    def is_blackwell_cuda(self) -> bool:
+        """Return whether this target is an NVIDIA Blackwell (SM10x+) CUDA GPU."""
+        return self.cuda_capability_at_least(10)
+
+    @property
+    def is_sm12x(self) -> bool:
+        """Return whether this target is a consumer Blackwell SM12x CUDA GPU."""
+        return self.is_cuda_capability(12)
+
+    @property
+    def is_exact_sm120(self) -> bool:
+        """Return whether this target is an exact NVIDIA SM120 CUDA GPU."""
+        return self.is_cuda_capability(12, 0)
+
+    @property
     def supports_uint8_int8_mma(self) -> bool:
         """Return whether Piper Attention's NVIDIA UINT8-by-INT8 MMAv2 lowering is supported."""
         # The packaged compiler hook rewrites the m16n8k32 MMAv2 lowering used by
         # consumer SM8x and SM12x. Hopper lowers this dot through WGMMA instead.
-        return self.is_cuda_capability(8) or self.is_cuda_capability(12)
+        return self.is_cuda_capability(8) or self.is_sm12x
 
     @property
     def supports_fp8_fp16_mma(self) -> bool:
@@ -124,7 +139,7 @@ class AcceleratorTarget:
     @property
     def supports_nvfp4_w4a16(self) -> bool:
         """Return whether NVFP4 W4A16 execution is supported on this target."""
-        return self.is_cuda_capability(12)
+        return self.is_sm12x
 
     @property
     def supports_trellis_moe(self) -> bool:

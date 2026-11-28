@@ -15,7 +15,6 @@ from piper_kernels._residual import ResidualAdd, ReusableUpdate
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.linear.convrot.int8 import _backend, _functional
 from piper_kernels.linear.convrot.int8 import triton as linear_triton
-from piper_kernels.linear.convrot.int8._generic import mean as generic_mean
 from piper_kernels.weights.convrot.int8 import _gguf as int8_gguf
 from piper_kernels.weights.convrot.int8 import _update
 from piper_kernels.weights.convrot.int8 import triton as int8_weight_triton
@@ -336,7 +335,6 @@ def test_auxiliary_operations_keep_their_own_support_rules(monkeypatch):
     value = SimpleNamespace(device=torch.device("cuda"), shape=(2, 256), numel=lambda: 512)
 
     assert int8_gguf.select_gguf_converter(value) is int8_weight_triton.convert_gguf_out
-    assert _backend.select_dequantized_mean(value) is generic_mean.dequantized_input_mean
     assert _update._use_triton(value)
 
 
@@ -664,30 +662,57 @@ def test_validated_operations_call_the_selected_implementation(monkeypatch, oper
         execute.assert_called_once_with(activation, qdata, scale, bias, 16, "swiglu", None)
         return
 
+    expected_op = getattr(torch.ops.piper_kernels, f"convrot_int8_{operation}").default
+    update_calls: list[tuple[tuple[object, ...], dict[str, object]]] = []
+
+    class RecordUpdateOp(TorchDispatchMode):
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            resolved_kwargs = dict(kwargs or {})
+            if func is expected_op:
+                update_calls.append((args, resolved_kwargs))
+            return func(*args, **resolved_kwargs)
+
+    is_add = operation == "add_"
     with FakeTensorMode():
         qdata = torch.zeros(7, 32, device="cuda:0", dtype=torch.int8)
         scale = torch.ones(7, 1, device="cuda:0")
-        update = torch.zeros(7, 32, device="cuda:0")
-        mat1, mat2 = torch.zeros(7, 3, device="cuda:0"), torch.zeros(3, 32, device="cuda:0")
-        monkeypatch.setattr(_update, "_triton_backend", implementation)
-        if operation == "add_":
-            _update.add_(
-                qdata, scale, torch.float32, 16, update, beta=0.25, alpha=2, rounding_seed=2**64 - 1
-            )
-            execute.assert_called_once_with(qdata, scale, update, 16, 2.0, -1, beta=0.25)
-        else:
-            _update.addmm_(
+        operands = (
+            (torch.zeros(7, 32, device="cuda:0"),)
+            if is_add
+            else (torch.zeros(7, 3, device="cuda:0"), torch.zeros(3, 32, device="cuda:0"))
+        )
+        monkeypatch.setattr(_update, "_select_triton_backend", lambda _device: implementation)
+        with RecordUpdateOp():
+            getattr(_update, operation)(
                 qdata,
                 scale,
                 torch.float32,
                 16,
-                mat1,
-                mat2,
-                beta=3,
+                *operands,
+                beta=0.25 if is_add else 3,
                 alpha=2,
                 rounding_seed=2**64 - 1,
             )
-            execute.assert_called_once_with(qdata, scale, mat1, mat2, 16, 3.0, 2.0, -1)
+    execute.assert_not_called()
+    assert len(update_calls) == 1
+    call_args, call_kwargs = update_calls[0]
+    expected_tensors = (qdata, scale, *operands)
+    assert all(
+        actual is expected
+        for actual, expected in zip(
+            call_args[: len(expected_tensors)], expected_tensors, strict=True
+        )
+    )
+    assert call_args[len(expected_tensors) :] == (
+        (16, 2.0, -1, 0.25) if is_add else (16, 3.0, 2.0, -1)
+    )
+    assert call_kwargs == {}
+    cpu_qdata = torch.zeros(7, 32, dtype=torch.int8)
+    cpu_scale = torch.ones(7, 1)
+    cpu_operands = (torch.zeros(7, 32),) if is_add else (torch.zeros(7, 3), torch.zeros(3, 32))
+    cpu_tensors = (cpu_qdata, cpu_scale, *cpu_operands)
+    expected_op(*cpu_tensors, *call_args[len(expected_tensors) :], **call_kwargs)
+    execute.assert_called_once_with(*cpu_tensors, 16, 0.25 if is_add else 3.0, 2.0, -1)
 
 
 def test_backend_rejects_noncontiguous_3d_out_and_skips_empty_preparation() -> None:

@@ -19,7 +19,7 @@ All package paths below are under [`src/piper_kernels`](../src/piper_kernels):
 | `weights/` | Weight formats, quantization math, packed storage, tensor subclasses, updates, sharding |
 | `linear/`, `conv3d/`, `moe/` | Operators consuming weight formats, references, and backend dispatch |
 | `fusions/` | Composed operations and compiler rewrites sharing preparation or intermediates |
-| `_distributed/`, `_residual/`, `_input_activations/`, `_inductor_options.py` | Shared private contracts and compiler options |
+| `compiler.py`, `_distributed/`, `_residual/`, `_input_activations/`, `_inductor_options.py` | Shared FX schema/hook API, private contracts, and compiler options |
 | `_triton/`, `attention/kernels/` | Triton target/runtime facts, compiler workarounds, shared GPU primitives |
 | `gguf/`, `trellis/`, `stochastic_quantization/` | Packed GGUF decoding, trellis encoding/decoding, rounding arithmetic |
 | `specializations/` | Legacy model-specific integrations (must not expand; keep core generic) |
@@ -99,11 +99,13 @@ files by role rather than GPU generation:
     only when the GPU loop genuinely diverges at the programming-model or ISA level.
 
 Put Inductor post-grad rewrites into a unified phase-ordered pipeline using anchor-based
-FX matching with schema argument binding rather than standalone `*_compile_options`
-passes, `2^k` `PatternMatcherPass` loops, or positional arg-count checks. Combine
-`compute_compile_pass_uuid(self)` from
+FX matching with schema argument binding via [`compiler.py`](../src/piper_kernels/compiler.py)
+rather than standalone `*_compile_options` passes, `2^k` `PatternMatcherPass` loops, or
+positional arg-count checks. Combine `compute_compile_pass_uuid(self)` from
 [`_inductor_options.py`](../src/piper_kernels/_inductor_options.py) with any active
-configuration flags in `uuid()` so unified passes remain cache-safe.
+configuration flags in `uuid()` so unified passes remain cache-safe, and register any
+model-specific pre-grad hooks through `piper_kernels.compiler` (`GraphPassHook`,
+`add_pre_grad_hook`).
 
 ## Performance tuning
 

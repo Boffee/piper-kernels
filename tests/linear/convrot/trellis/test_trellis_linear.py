@@ -9,7 +9,7 @@ import sys
 import pytest
 import torch
 import triton
-from _accelerators import convrot_int8_w8a8_available, rdna4_available
+from _accelerators import convrot_int8_w8a8_available, rdna4_available, run_without_triton
 from _compile_capture import TargetCapturePass
 from _nvidia_resources import capture_cuda_spill_stores
 from torch._dynamo.testing import CompileCounterWithBackend
@@ -19,9 +19,11 @@ from triton.backends.compiler import GPUTarget
 
 from piper_kernels import compile_options
 from piper_kernels.linear.convrot import convrot_int8_linear
-from piper_kernels.linear.convrot.int8 import reference as convrot_reference
-from piper_kernels.linear.convrot.int8.trellis_triton import compile_trellis_kernels, linear_a16
-from piper_kernels.linear.convrot.int8.trellis_triton import linear as triton_trellis_linear
+from piper_kernels.linear.convrot.trellis import convrot_trellis_linear
+from piper_kernels.linear.convrot.trellis import reference as trellis_reference
+from piper_kernels.linear.convrot.trellis._compile import compile_trellis_kernels
+from piper_kernels.linear.convrot.trellis.triton import linear as triton_trellis_linear
+from piper_kernels.linear.convrot.trellis.triton import linear_a16
 from piper_kernels.trellis import TrellisHessian, TrellisLayout, TrellisStorage, resolve_layout
 from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
 from piper_kernels.weights.convrot.trellis import ConvRotTrellisTensor
@@ -450,7 +452,9 @@ def test_cpu_linear_matches_dequantized_reference(
 
     for input_shape in ((in_features,), (2, 3, in_features)):
         x = torch.randn(input_shape, dtype=dtype)
-        actual = convrot_int8_linear(x, weight, bias)
+        actual = convrot_trellis_linear(x, weight, bias)
+        assert torch.equal(actual, convrot_int8_linear(x, weight, bias))
+        assert torch.equal(actual, F.linear(x, weight, bias))
         expected = F.linear(x.float(), weight.dequantize(torch.float32), bias).to(dtype)
         rtol, atol = _tolerance(dtype)
         torch.testing.assert_close(actual, expected, rtol=rtol, atol=atol)
@@ -529,7 +533,46 @@ def test_trellis_swiglu_ffn_compile_skips_int8_fx_passes(device: str) -> None:
         for target in capture.targets
         if getattr(target, "namespace", None) == "piper_kernels"
     ]
-    assert piper_targets == [torch.ops.piper_kernels.convrot_int8_linear.default] * 3
+    assert piper_targets == [torch.ops.piper_kernels.convrot_trellis_linear.default] * 3
+
+
+def test_public_convrot_trellis_linear_contract_and_triton_free_cpu() -> None:
+    int8_weight = ConvRotInt8Tensor.from_quantized(
+        torch.ones(8, 64, dtype=torch.int8),
+        torch.ones(8, 1, dtype=torch.float32),
+        group_size=16,
+        logical_dtype=torch.bfloat16,
+    )
+    x = torch.randn(2, 64, dtype=torch.bfloat16)
+    with pytest.raises(TypeError, match="ConvRotTrellisTensor"):
+        convrot_trellis_linear(x, int8_weight)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="ConvRotTrellisTensor"):
+        convrot_trellis_linear(x, torch.randn(8, 64, dtype=torch.bfloat16))  # type: ignore[arg-type]
+
+    script = """
+        import torch
+        from torch.nn import functional as F
+
+        from piper_kernels.linear.convrot import convrot_int8_linear
+        from piper_kernels.linear.convrot.trellis import convrot_trellis_linear, reference
+        from piper_kernels.weights.convrot.trellis import ConvRotTrellisTensor
+
+        torch.manual_seed(149)
+        bs = torch.randint(0, 256, (8, 4, 9), dtype=torch.uint8)
+        sc = torch.full((8, 4), 0.5, dtype=torch.float8_e4m3fn)
+        scale = torch.full((8, 1), 0.05, dtype=torch.float32)
+        weight = ConvRotTrellisTensor.from_quantized(
+            bs, sc, scale, block_size=16, group_size=16, logical_dtype=torch.bfloat16
+        )
+        x = torch.randn(3, 64, dtype=torch.bfloat16)
+        bias = torch.randn(8, dtype=torch.float32)
+        out = convrot_trellis_linear(x, weight, bias)
+        expected = reference.linear_a16(x, bs, sc, scale, None, bias, 16, 16)
+        assert torch.equal(out, expected)
+        assert torch.equal(F.linear(x, weight, bias), expected)
+        assert torch.equal(convrot_int8_linear(x, weight, bias), expected)
+    """
+    run_without_triton(script)
 
 
 def test_copy_and_pin_contracts() -> None:
@@ -921,7 +964,7 @@ def test_gpu_small_batch_a16_gemv_matches_reference(
     bias = torch.randn(out_features, dtype=torch.float32, device="cuda") if use_bias else None
 
     actual = F.linear(x, weight, bias)
-    expected = convrot_reference.linear_trellis_a16(
+    expected = trellis_reference.linear_a16(
         x.cpu(),
         weight.bitstreams.cpu(),
         weight.block_scales.cpu(),
@@ -939,7 +982,7 @@ def test_gpu_small_batch_a16_gemv_matches_reference(
             torch.manual_seed(400 + extra_rows)
             x_extra = torch.randn(extra_rows, in_features, dtype=dtype, device="cuda") * 0.1
             actual_extra = F.linear(x_extra, weight, bias)
-            expected_extra = convrot_reference.linear_trellis_a16(
+            expected_extra = trellis_reference.linear_a16(
                 x_extra.cpu(),
                 weight.bitstreams.cpu(),
                 weight.block_scales.cpu(),
@@ -973,7 +1016,7 @@ def test_gpu_sm120_aligned_a16_gemv_matches_reference(dtype: torch.dtype, rows: 
     bias = torch.randn(out_features, dtype=dtype, device="cuda")
 
     actual = F.linear(x, weight, bias)
-    expected = convrot_reference.linear_trellis_a16(
+    expected = trellis_reference.linear_a16(
         x.cpu(),
         weight.bitstreams.cpu(),
         weight.block_scales.cpu(),
@@ -1043,7 +1086,7 @@ def test_gpu_sm120_aligned_a16_rates_var_and_splitk(
     bias = torch.randn(out_features, dtype=torch.bfloat16, device="cuda")
 
     actual = F.linear(x, weight, bias)
-    expected = convrot_reference.linear_trellis_a16(
+    expected = trellis_reference.linear_a16(
         x.cpu(),
         weight.bitstreams.cpu(),
         weight.block_scales.cpu(),
@@ -1108,7 +1151,7 @@ def test_gpu_gemv_variants_rates_nonpow2_and_splitk(
     for active_bias in biases:
         for x in (x_full[0], x_full.view(2, 2, in_features)):
             actual = F.linear(x, weight, active_bias)
-            expected = convrot_reference.linear_trellis_a16(
+            expected = trellis_reference.linear_a16(
                 x.cpu(),
                 weight.bitstreams.cpu(),
                 weight.block_scales.cpu(),
@@ -1148,7 +1191,7 @@ def test_gpu_a16_unaligned_stream_xmul4_false_tail_and_splitk_odd_n() -> None:
         torch.manual_seed(541 + rows)
         x = torch.randn(rows, 272, dtype=torch.bfloat16, device="cuda") * 0.1
         actual = F.linear(x, w_unaligned, bias_x)
-        expected = convrot_reference.linear_trellis_a16(
+        expected = trellis_reference.linear_a16(
             x.cpu(), bs_x, sc_x, scale_x, None, bias_x.cpu(), 17, 16
         )
         torch.testing.assert_close(actual.cpu(), expected, rtol=rtol, atol=atol)
@@ -1172,9 +1215,9 @@ def test_gpu_a16_unaligned_stream_xmul4_false_tail_and_splitk_odd_n() -> None:
         x = torch.randn(rows, 16, dtype=torch.bfloat16, device="cuda") * 0.1
         actual = F.linear(x, w_tail, bias_tail)
         ref_fn = (
-            convrot_reference.linear_trellis_a16
+            trellis_reference.linear_a16
             if rows <= a16_cutoff or not convrot_int8_w8a8_available(x.device)
-            else convrot_reference.linear_trellis_w8a8
+            else trellis_reference.linear_w8a8
         )
         expected = ref_fn(
             x.cpu(),
@@ -1207,7 +1250,7 @@ def test_gpu_a16_unaligned_stream_xmul4_false_tail_and_splitk_odd_n() -> None:
     actual_a16 = linear_a16(
         x_sk, w_sk.bitstreams, w_sk.block_scales, w_sk.scale, None, bias_sk, 256, 256
     )
-    expected_sk = convrot_reference.linear_trellis_a16(
+    expected_sk = trellis_reference.linear_a16(
         x_sk.cpu(),
         w_sk.bitstreams.cpu(),
         w_sk.block_scales.cpu(),
@@ -1272,7 +1315,7 @@ def test_gpu_large_batch_w8a8_prefill_matches_int8(
     for active_bias in (None, bias_tensor):
         actual = F.linear(x, w_trellis, active_bias)
         if use_a16:
-            expected_a16 = convrot_reference.linear_trellis_a16(
+            expected_a16 = trellis_reference.linear_a16(
                 x.cpu(),
                 bitstreams,
                 block_scales,
@@ -1288,7 +1331,7 @@ def test_gpu_large_batch_w8a8_prefill_matches_int8(
         expected_int8 = F.linear(x, w_int8, active_bias)
         assert torch.equal(actual, expected_int8)
 
-        expected_ref = convrot_reference.linear_trellis_w8a8(
+        expected_ref = trellis_reference.linear_w8a8(
             x.cpu(),
             bitstreams,
             block_scales,
@@ -1383,7 +1426,7 @@ def test_gpu_direct_a16_large_batch_fallback_and_truncated_variable_bounds() -> 
             weight.block_size,
             weight.group_size,
         )
-        expected = convrot_reference.linear_trellis_a16(
+        expected = trellis_reference.linear_a16(
             x.cpu(),
             weight.bitstreams.cpu(),
             weight.block_scales.cpu(),
@@ -1595,7 +1638,7 @@ def test_gpu_executes_cleanly_on_non_current_device() -> None:
         assert out.device == torch.device("cuda:1")
         assert torch.cuda.current_device() == 0
         expected = (
-            convrot_reference.linear_trellis_w8a8(
+            trellis_reference.linear_w8a8(
                 x.cpu(),
                 weight.bitstreams.cpu(),
                 weight.block_scales.cpu(),
@@ -1606,7 +1649,7 @@ def test_gpu_executes_cleanly_on_non_current_device() -> None:
                 weight.group_size,
             )
             if rows > a16_cutoff and has_w8a8
-            else convrot_reference.linear_trellis_a16(
+            else trellis_reference.linear_a16(
                 x.cpu(),
                 weight.bitstreams.cpu(),
                 weight.block_scales.cpu(),

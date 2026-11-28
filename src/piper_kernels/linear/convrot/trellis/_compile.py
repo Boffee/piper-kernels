@@ -1,0 +1,171 @@
+"""Offline multi-target ISA compilation for ConvRot Trellis A16 GEMV kernels."""
+
+from __future__ import annotations
+
+import torch
+import triton
+from triton.backends.compiler import GPUTarget
+from triton.compiler import ASTSource
+
+from piper_kernels._triton.primitives import (
+    TRITON_FLOAT_POINTER_TYPES,
+    TritonCompileFn,
+    default_triton_compile,
+)
+from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels.trellis._layout import default_layout_for_block_size, validate_block_size
+
+from ._policy import select_schedule
+from .triton import REDUCE_BLOCK_N, trellis_gemv_splitk_kernel, trellis_splitk_reduce_kernel
+
+
+def compile_trellis_kernels(  # noqa: PLR0913
+    target: GPUTarget,
+    *,
+    rows: int,
+    out_features: int,
+    input_features: int,
+    block_size: int,
+    input_dtype: torch.dtype,
+    bias_dtype: torch.dtype | None = None,
+    variable_rows: bool = False,
+    bytes_per_block: int | None = None,
+    num_sms: int = 64,
+    compile_fn: TritonCompileFn = default_triton_compile,
+) -> dict[str, triton.compiler.CompiledKernel]:
+    """Compile the production Trellis A16 GEMV (and Split-K reduce) kernels for a target."""
+    if rows <= 0 or out_features <= 0 or input_features <= 0 or num_sms <= 0:
+        raise ValueError("Workload dimensions and SM count must be positive integers")
+    validate_block_size(block_size)
+    if input_features % block_size:
+        raise ValueError(
+            f"input_features {input_features} must be divisible by block_size {block_size}"
+        )
+    if input_dtype not in TRITON_FLOAT_POINTER_TYPES:
+        raise ValueError(f"Unsupported Trellis input dtype: {input_dtype}")
+    if bias_dtype is not None and bias_dtype not in TRITON_FLOAT_POINTER_TYPES:
+        raise ValueError(f"Unsupported Trellis bias dtype: {bias_dtype}")
+
+    out_ty = TRITON_FLOAT_POINTER_TYPES[input_dtype]
+    has_bias = bias_dtype is not None
+    bias_signature = (
+        {} if bias_dtype is None else {"bias_ptr": TRITON_FLOAT_POINTER_TYPES[bias_dtype]}
+    )
+    bias_constexpr: dict[str, object] = {"bias_ptr": None} if bias_dtype is None else {}
+    blocks_per_row = input_features // block_size
+    layout = default_layout_for_block_size(block_size, bytes_per_block)
+    effective_bytes = layout.bytes_per_block
+    weight_bytes = out_features * blocks_per_row * effective_bytes
+    needs_w2 = True if variable_rows else (layout.block_bits > 5 * layout.block_size)
+
+    tile_steps = triton.next_power_of_2(block_size)
+    accel = AcceleratorTarget.from_compiler_target(target)
+    schedule = select_schedule(
+        accel,
+        num_sms,
+        rows,
+        out_features,
+        blocks_per_row,
+        weight_bytes,
+    )
+    is_splitk = schedule.split_k > 1
+    exact_pow2 = block_size == tile_steps
+    has_tail_bytes = (weight_bytes % 4) != 0 or variable_rows
+    ptr_aligned = True
+
+    gemv_signature: dict[str, str] = {
+        "x_rot_ptr": "*fp32",
+        "bitstreams_ptr": "*u8",
+        "block_scales_ptr": "*u8",
+        "row_scale_ptr": "*fp32",
+        **bias_signature,
+        "output_ptr": "*fp32" if is_splitk else out_ty,
+        "rows": "i32",
+        "out_features": "i32",
+        "blocks_per_row": "i32",
+        "bitstreams_bytes": "i64",
+        "block_size": "i32",
+        "step_bits": "i32",
+        "num_wide_steps": "i32",
+        "bytes_per_block": "i32",
+        "stride_xm": "i32",
+        "stride_om": "i32",
+        "split_k": "i32",
+    }
+    gemv_constexprs: dict[str, object] = {
+        **bias_constexpr,
+        "tile_steps": tile_steps,
+        "block_m": schedule.block_m,
+        "block_n": schedule.block_n,
+        "is_splitk": is_splitk,
+        "variable_rows": variable_rows,
+        "exact_pow2": exact_pow2,
+        "has_bias": has_bias,
+        "needs_w2": needs_w2,
+        "use_dp4a": schedule.use_dp4a,
+        "use_sad_u8": schedule.use_sad_u8,
+        "split_x_loads": schedule.split_x_loads,
+        "has_tail_bytes": has_tail_bytes,
+        "ptr_aligned": ptr_aligned,
+        "x_mul4": (block_size % 4 == 0 and input_features % 4 == 0),
+        "unroll_k": schedule.unroll_k,
+    }
+    if variable_rows:
+        gemv_signature["row_widths_ptr"] = "*u8"
+        gemv_signature["row_offsets_ptr"] = "*i64"
+    else:
+        gemv_constexprs["row_widths_ptr"] = None
+        gemv_constexprs["row_offsets_ptr"] = None
+
+    gemv_attrs = {
+        (trellis_gemv_splitk_kernel.arg_names.index(name),): [["tt.divisibility", 16]]
+        for name in (
+            "x_rot_ptr",
+            "bitstreams_ptr",
+            "block_scales_ptr",
+            "row_scale_ptr",
+            "output_ptr",
+        )
+    }
+    compile_options: dict[str, object] = {
+        "num_warps": schedule.num_warps,
+        "num_stages": schedule.num_stages,
+    }
+    compiled: dict[str, triton.compiler.CompiledKernel] = {
+        "gemv": compile_fn(
+            ASTSource(
+                trellis_gemv_splitk_kernel,
+                gemv_signature,
+                attrs=gemv_attrs,
+                constexprs=gemv_constexprs,
+            ),
+            target,
+            compile_options,
+        )
+    }
+    if is_splitk:
+        compiled["reduce"] = compile_fn(
+            ASTSource(
+                trellis_splitk_reduce_kernel,
+                {
+                    "partial_ptr": "*fp32",
+                    "row_scale_ptr": "*fp32",
+                    **bias_signature,
+                    "output_ptr": out_ty,
+                    "rows": "i32",
+                    "out_features": "i32",
+                    "split_k": "i32",
+                },
+                constexprs={
+                    **bias_constexpr,
+                    "block_n": REDUCE_BLOCK_N,
+                    "has_bias": has_bias,
+                },
+            ),
+            target,
+            {"num_warps": 4},
+        )
+    return compiled
+
+
+__all__ = ["compile_trellis_kernels"]

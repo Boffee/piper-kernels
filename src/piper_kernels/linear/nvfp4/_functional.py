@@ -12,7 +12,7 @@ from piper_kernels.weights._views import require_untransposed
 from piper_kernels.weights.nvfp4 import PiperNVFP4Tensor, _layout
 
 
-def _supports_common_nvfp4_linear(
+def supports_common_nvfp4_linear(
     input: object,  # noqa: A002
     weight: PiperNVFP4Tensor,
     *,
@@ -33,32 +33,12 @@ def _supports_common_nvfp4_linear(
     )
 
 
-def _canonical_weight_scale(weight: PiperNVFP4Tensor) -> torch.Tensor:
+def canonical_weight_scale(weight: PiperNVFP4Tensor) -> torch.Tensor:
     if weight.ndim == 2 and weight.is_swizzled_scales:
         expected = _layout.scale_shape(weight.shape[0], weight.shape[1])
         if tuple(weight.scale.shape) == (expected[0] * expected[1],):
             return weight.scale.view(expected)
     return weight.scale
-
-
-def supports_semantic_linear(input: object, weight: PiperNVFP4Tensor) -> bool:  # noqa: A002
-    if not _supports_common_nvfp4_linear(input, weight):
-        return False
-    tensor_input = cast(torch.Tensor, input)
-    return tensor_input.device.type in ("cuda", "meta") and weight.act_quant in (
-        "static",
-        "dynamic",
-    )
-
-
-def supports_weight_only_linear(input: object, weight: PiperNVFP4Tensor) -> bool:  # noqa: A002
-    """Return whether ``input`` and ``weight`` qualify for weight-only W4A16 execution."""
-    if not _supports_common_nvfp4_linear(input, weight):
-        return False
-    tensor_input = cast(torch.Tensor, input)
-    if weight.act_quant is not None or weight.act_per_tensor_scale is not None:
-        return False
-    return tensor_input.device.type in ("cuda", "meta")
 
 
 def linear_dispatch(
@@ -81,42 +61,28 @@ def linear_dispatch(
     converted_input, converted_weight, bias = apply_linear_autocast(input, weight, bias)
     assert isinstance(converted_weight, PiperNVFP4Tensor)
     weight = converted_weight
-    weight_scale = _canonical_weight_scale(weight)
-    if supports_semantic_linear(converted_input, weight):
-        from . import _ops  # noqa: PLC0415
-
-        return _ops.linear(
-            converted_input,
-            weight.qdata,
-            weight_scale,
-            weight.per_tensor_scale,
-            weight.act_per_tensor_scale,
-            bias,
-            weight.act_quant == "dynamic",
-            weight.high_first,
+    if not supports_common_nvfp4_linear(converted_input, weight, require_swizzled=False):
+        raise ValueError(
+            "NVFP4 linear requires matching floating-point dense activation and 2-D block-16 weight"
         )
-    if supports_weight_only_linear(converted_input, weight):
-        from . import _ops  # noqa: PLC0415
-
-        return _ops.linear(
-            converted_input,
-            weight.qdata,
-            weight_scale,
-            weight.per_tensor_scale,
-            None,
-            bias,
-            False,
-            weight.high_first,
-            True,
-        )
+    weight_scale = canonical_weight_scale(weight)
     if weight.act_quant is None:
-        if weight.act_per_tensor_scale is not None:
-            raise ValueError("NVFP4 weight-only execution does not accept activation scales")
-        if not _supports_common_nvfp4_linear(converted_input, weight, require_swizzled=False):
-            raise ValueError(
-                "NVFP4 linear requires matching floating-point dense activation and "
-                "2-D block-16 weight"
+        if weight.is_swizzled_scales and converted_input.device.type in ("cuda", "cpu", "meta"):
+            from . import _ops  # noqa: PLC0415
+
+            return _ops.linear(
+                converted_input,
+                weight.qdata,
+                weight_scale,
+                weight.per_tensor_scale,
+                weight.act_per_tensor_scale,
+                bias,
+                False,
+                weight.high_first,
+                True,
             )
+        if weight.act_per_tensor_scale is not None:
+            raise ValueError("NVFP4 linear weight-only execution does not accept activation scales")
         if converted_input.device != weight.device:
             raise ValueError("NVFP4 linear operands must share a device")
         if (
@@ -127,24 +93,17 @@ def linear_dispatch(
                 "NVFP4 linear requires NVIDIA SM12x "
                 "(use ConvRot INT8 or ConvRot Trellis on other GPUs)"
             )
-        if weight.is_swizzled_scales:
-            from . import reference  # noqa: PLC0415
-
-            return reference.linear_w4a16(
-                converted_input,
-                weight.qdata,
-                weight_scale,
-                weight.per_tensor_scale,
-                bias,
-                high_first=weight.high_first,
-            )
         return torch.nn.functional.linear(converted_input, weight.dequantize(), bias)
-    if _supports_common_nvfp4_linear(converted_input, weight):
-        from . import reference  # noqa: PLC0415
 
-        if converted_input.device != weight.device:
-            raise ValueError("NVFP4 linear operands must share a device")
-        return reference.linear(
+    if not weight.is_swizzled_scales:
+        raise ValueError(
+            "NVFP4 linear requires matching floating-point dense activation and "
+            "canonical block-16 NVFP4 weight"
+        )
+    if converted_input.device.type in ("cuda", "meta"):
+        from . import _ops  # noqa: PLC0415
+
+        return _ops.linear(
             converted_input,
             weight.qdata,
             weight_scale,
@@ -154,7 +113,17 @@ def linear_dispatch(
             weight.act_quant == "dynamic",
             weight.high_first,
         )
-    raise ValueError(
-        "NVFP4 linear requires matching floating-point dense activation and "
-        "canonical block-16 NVFP4 weight"
+    if converted_input.device != weight.device:
+        raise ValueError("NVFP4 linear operands must share a device")
+    from . import reference  # noqa: PLC0415
+
+    return reference.linear(
+        converted_input,
+        weight.qdata,
+        weight_scale,
+        weight.per_tensor_scale,
+        weight.act_per_tensor_scale,
+        bias,
+        weight.act_quant == "dynamic",
+        weight.high_first,
     )

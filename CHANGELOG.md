@@ -7,6 +7,20 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Added
 
+- `piper_kernels.compiler`: exposed generic FX schema-binding and metadata helpers
+  (`schema_name`, `bind_arguments`, `bind_call`, `call_in_schema_order`,
+  `argument_metadata`, `node_tensor_metadata`) alongside lazy `compile_options`,
+  `GraphPassHook`, and `add_pre_grad_hook` exports as one Triton-free root compiler API
+  shared by core passes and `specializations.minimax_h3_vae`. Verified on CPU/`meta` and
+  live RTX 5090 (`sm120`); live non-SM120 CUDA, live AMD ROCm, multi-GPU NCCL, and Windows
+  execution remain unexercised locally.
+- `piper_kernels.linear.convrot.trellis`: promoted ConvRot Trellis linear to a dedicated
+  public package exporting `convrot_trellis_linear` with CPU, CUDA, ROCm, and `FakeTensor`
+  support while keeping `F.linear` on `ConvRotTrellisTensor` and
+  `convrot_int8_linear(x, trellis_weight)` compatible. Verified live on RTX 5090 (`sm120`),
+  CPU/`meta`, and offline compilation across `sm75`/`sm80`/`sm86`/`sm89`/`sm120` and
+  `gfx942`/`gfx1100`/`gfx1151`/`gfx1200`/`gfx1201`; live non-SM120 CUDA, live AMD ROCm,
+  multi-GPU NCCL, and Windows execution remain unexercised locally.
 - Position-based sliding windows (`window_left`, `window_right`) and dense
   `return_lse=True` output in `piper_attention`, matching cache-tail position windows in
   `piper_attention_decode` with Split-KV chunk/subtile clipping (returning zero output and
@@ -56,6 +70,19 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- `nvfp4_linear` and `convrot_nvfp4_linear`: consolidated ConvRot NVFP4 linear onto
+  `nvfp4_linear(..., group_size=...)` (preserving
+  `piper_kernels.linear.convrot.nvfp4.convrot_nvfp4_linear`), adding direct CPU W4A16
+  execution and enabling `gelu_tanh` Inductor folding for ConvRot NVFP4 linear under
+  `compile_options(linear=True)`. Verified live on RTX 5090 (`sm120`), CPU/`meta`, and
+  offline `sm120`/`sm121` compilation; live `sm121`, non-SM12x CUDA, live AMD ROCm,
+  multi-GPU NCCL, and Windows execution remain unexercised locally.
+- `ConvRotInt8Tensor` and `PiperNVFP4Tensor` in-place updates (`add_`, `addmm_`): moved
+  update custom-op registration and `FakeTensor` dispatch out of Triton modules into
+  `_update.py` with lazy Triton loading and portable fallback so CPU/`FakeTensor` tracing
+  and `opcheck` run without Triton. Verified live on RTX 5090 (`sm120`) and CPU/`meta`;
+  live non-SM120 CUDA, live AMD ROCm, multi-GPU NCCL, and Windows execution remain
+  unexercised locally.
 - Unified `piper_attention_decode` on NVIDIA SM8x/SM12x and AMD RDNA4
   (`gfx1200`/`gfx1201`) so finalized `PiperKVChunkPool` slots always execute native
   INT8-Q/UINT8-P tensor-core attention across all `seq_q >= 1`: for `seq_q < 64`,
@@ -116,6 +143,10 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Removed
 
+- Removed unused dequantized-mean linear operators (`convrot_int8_dequantized_input_mean`
+  and `nvfp4_linear_mean`) and their obsolete mean-projection kernels. Verified on
+  CPU/`meta` and live RTX 5090 (`sm120`); live non-SM120 CUDA, live AMD ROCm, multi-GPU
+  NCCL, and Windows execution remain unexercised locally.
 - **Breaking:** Removed NVIDIA SM75/SM8x/SM90/SM100 and AMD ROCm GPU execution support
   for weight-only NVFP4 W4A16 linear (`nvfp4_linear`, `convrot_nvfp4_linear`,
   `PiperNVFP4Tensor`, `ConvRotNVFP4Tensor` with `act_quant=None`) and NVFP4 MoE
@@ -128,6 +159,18 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Fixed
 
+- `QuantizedWeight` (`torch.compile` persistent cache): included the package source digest
+  in `QuantizedWeight._stable_hash_for_caching()` so `AOTAutogradCache` invalidates stale
+  compiled graphs when quantized linear dispatch or schemas change across upgrades
+  (callers upgrading across the `convrot_int8_linear` schema narrowing on GPU without
+  `compile_options(...)` should clear pre-existing `TORCHINDUCTOR_CACHE_DIR` entries
+  once). Verified on CPU/`meta` and live RTX 5090 (`sm120`); live non-SM120 CUDA, live
+  AMD ROCm, multi-GPU NCCL, and Windows execution remain unexercised locally.
+- MiniMax-H3 VAE Conv3D fusion (`specializations.minimax_h3_vae`): replaced positional FX
+  argument matching with schema/signature argument binding so keyword and defaulted calls
+  to `convrot_int8_conv3d`, `group_norm`, `silu`, and `torch.add` fuse under
+  `torch.compile`. Verified live on RTX 5090 (`sm120`) and CPU/`meta`; live non-SM120
+  CUDA, live AMD ROCm, multi-GPU NCCL, and Windows execution remain unexercised locally.
 - `ConvRotTrellisTensor`: stopped exposing FSDP2 (`fsdp_pre_all_gather` /
   `fsdp_post_all_gather`) and in-place update methods via `hasattr` by moving those
   protocols onto opt-in mixins for supported weight formats. Verified on CPU/`meta` and

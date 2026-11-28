@@ -15,6 +15,9 @@ def test_cpu_supports_no_nvidia_tensor_core_features() -> None:
 
     assert target == AcceleratorTarget(backend="cpu")
     assert not target.is_nvidia_cuda
+    assert not target.is_blackwell_cuda
+    assert not target.is_sm12x
+    assert not target.is_exact_sm120
     assert not target.supports_uint8_int8_mma
     assert not target.supports_fp8_fp16_mma
     assert not target.supports_nvfp4_w4a16
@@ -80,18 +83,21 @@ def test_cuda_capability_matching_distinguishes_family_and_exact_target() -> Non
     assert AcceleratorTarget(backend="hip", architecture="gfx1201").supports_trellis_moe is (
         sys.platform in ("linux", "win32")
     )
-    for arch, nvfp4_expected, trellis_expected in (
-        ("sm70", False, False),
-        ("sm75", False, True),
-        ("sm80", False, True),
-        ("sm89", False, True),
-        ("sm90", False, True),
-        ("sm100", False, True),
-        ("sm120", True, True),
-        ("sm121", True, True),
+    for arch, blackwell_expected, sm12x_expected, exact_sm120_expected, trellis_expected in (
+        ("sm70", False, False, False, False),
+        ("sm75", False, False, False, True),
+        ("sm80", False, False, False, True),
+        ("sm89", False, False, False, True),
+        ("sm90", False, False, False, True),
+        ("sm100", True, False, False, True),
+        ("sm120", True, True, True, True),
+        ("sm121", True, True, False, True),
     ):
         cuda_target = AcceleratorTarget(backend="cuda", architecture=arch)
-        assert cuda_target.supports_nvfp4_w4a16 is nvfp4_expected
+        assert cuda_target.is_blackwell_cuda is blackwell_expected
+        assert cuda_target.is_sm12x is sm12x_expected
+        assert cuda_target.is_exact_sm120 is exact_sm120_expected
+        assert cuda_target.supports_nvfp4_w4a16 is sm12x_expected
         assert cuda_target.supports_trellis_moe is trellis_expected
 
 
@@ -138,6 +144,9 @@ def test_rocm_preserves_normalized_architecture_without_nvidia_features(
         "gfx1200", "gfx1201"
     )
     assert not target.is_nvidia_cuda
+    assert not target.is_blackwell_cuda
+    assert not target.is_sm12x
+    assert not target.is_exact_sm120
     assert target.cuda_capability is None
     assert not target.supports_uint8_int8_mma
     assert not target.supports_fp8_fp16_mma

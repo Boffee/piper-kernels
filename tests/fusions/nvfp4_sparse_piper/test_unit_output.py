@@ -86,4 +86,3 @@ def test_compile_fuses_unit_output(
     fused = torch.ops.piper_kernels.nvfp4_sparse_piper_projected_query_attention_output.default
     assert capture.targets.count(fused) == 1
     assert torch.ops.piper_kernels.nvfp4_linear.default not in capture.targets
-    assert torch.ops.piper_kernels.convrot_nvfp4_linear.default not in capture.targets

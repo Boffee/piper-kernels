@@ -27,7 +27,6 @@ from piper_kernels.linear import _projection_views as projection_views
 _aten = torch.ops.aten
 
 _CONVROT_INT8_LINEAR = "piper_kernels::convrot_int8_linear"
-_CONVROT_NVFP4_LINEAR = "piper_kernels::convrot_nvfp4_linear"
 _CONVROT_INT8_FFN = "piper_kernels::convrot_int8_ffn"
 _NVFP4_FFN = "piper_kernels::nvfp4_ffn"
 _NVFP4_LINEAR = "piper_kernels::nvfp4_linear"
@@ -76,11 +75,9 @@ def _parse_projection(node: object) -> _BoundProjection | None:
     bound = linear_fx.bind_arguments(node)
     if bound is None or not isinstance(bound.get("input"), torch.fx.Node):
         return None
-    if name == _CONVROT_INT8_LINEAR and (
-        bound.get("activation_fn") is not None or bound.get("block_scales") is not None
-    ):
+    if name == _CONVROT_INT8_LINEAR and bound.get("activation_fn") is not None:
         return None
-    if name in (_NVFP4_LINEAR, _CONVROT_NVFP4_LINEAR) and bound.get("weight_only") is True:
+    if name == _NVFP4_LINEAR and bound.get("weight_only") is True:
         return None
     return _BoundProjection(node=node, schema_name=name, args=bound)
 
@@ -341,10 +338,10 @@ def _valid_convrot_int8_ffn(  # noqa: PLR0911
 
 def _parse_nvfp4_projections(
     projections: tuple[_BoundProjection, ...],
-) -> tuple[tuple[object, int | None], ...] | None:
+) -> tuple[object, ...] | None:
     from piper_kernels.linear.nvfp4 import _compile_fx as nvfp4_compile_fx  # noqa: PLC0415
 
-    parsed: list[tuple[object, int | None]] = []
+    parsed: list[object] = []
     for projection in projections:
         linear = nvfp4_compile_fx.SemanticLinearNodes.from_values(
             tuple(
@@ -358,18 +355,13 @@ def _parse_nvfp4_projections(
                     "bias",
                     "dynamic_activation_scale",
                     "high_first",
+                    "group_size",
                 )
             )
         )
         if linear is None:
             return None
-        group_size: int | None = None
-        if projection.schema_name == _CONVROT_NVFP4_LINEAR:
-            raw_group = projection.args["group_size"]
-            if isinstance(raw_group, bool) or not isinstance(raw_group, int):
-                return None
-            group_size = raw_group
-        parsed.append((linear, group_size))
+        parsed.append(linear)
     return tuple(parsed)
 
 
@@ -384,37 +376,25 @@ def _valid_nvfp4_ffn(
     parsed = _parse_nvfp4_projections((*sources, down))
     if parsed is None:
         return False
-    source_groups = tuple(group for _linear, group in parsed[:-1])
-    if any(group != source_groups[0] for group in source_groups[1:]):
+    linears = cast(tuple[nvfp4_compile_fx.SemanticLinearNodes, ...], parsed)
+    source_linears = linears[:-1]
+    if any(linear.group_size != source_linears[0].group_size for linear in source_linears[1:]):
         return False
-
-    convrot_compile_fx = None
-    if any(group is not None for _linear, group in parsed):
-        from piper_kernels.linear.convrot.nvfp4 import (  # noqa: PLC0415
-            _compile_fx as convrot_compile_fx,
-        )
 
     def validate(
         index: int,
-        linear: object,
-        group: int | None,
+        semantic: nvfp4_compile_fx.SemanticLinearNodes,
     ) -> tuple[torch.Tensor, nvfp4_validation.LinearShape] | None:
-        semantic = cast(nvfp4_compile_fx.SemanticLinearNodes, linear)
-        if group is not None:
-            assert convrot_compile_fx is not None
-            return convrot_compile_fx.validated_semantic_linear(
-                convrot_compile_fx.SemanticLinearNodes(semantic, group),
-                f"ConvRot NVFP4 FFN compiler projection {index}",
-            )
+        prefix = "ConvRot NVFP4" if semantic.group_size else "NVFP4"
         return nvfp4_compile_fx.validated_semantic_linear(
             semantic,
-            f"NVFP4 FFN compiler projection {index}",
+            f"{prefix} FFN compiler projection {index}",
         )
 
     validated_sources = tuple(
-        validate(index, linear, group) for index, (linear, group) in enumerate(parsed[:-1])
+        validate(index, linear) for index, linear in enumerate(source_linears)
     )
-    validated_down = validate(len(parsed) - 1, *parsed[-1])
+    validated_down = validate(len(linears) - 1, linears[-1])
     output_value = _node_metadata(down.node)
     if (
         validated_down is None
@@ -425,9 +405,6 @@ def _valid_nvfp4_ffn(
     source_values = tuple(v for v in validated_sources if v is not None)
     input_value, source_shape = source_values[0]
     down_input, down_shape = validated_down
-    source_linears = tuple(
-        cast(nvfp4_compile_fx.SemanticLinearNodes, linear) for linear, _ in parsed[:-1]
-    )
     return bool(
         _valid_ffn_io(input_value, output_value, down_shape.output_features, promoted_dtype)
         and all(value.dtype is input_value.dtype for value, _shape in source_values[1:])
@@ -600,9 +577,8 @@ def _int8_ffn_args(
 
 
 def _nvfp4_projection_args(projection: _BoundProjection) -> tuple[Argument, ...]:
-    group_size = (
-        projection.args["group_size"] if projection.schema_name == _CONVROT_NVFP4_LINEAR else None
-    )
+    raw_group = projection.args["group_size"]
+    group_size = raw_group if isinstance(raw_group, int) and raw_group > 0 else None
     return (
         projection.args["weight_qdata"],
         projection.args["weight_scale"],
@@ -787,11 +763,7 @@ def fold_ffns(graph: torch.fx.Graph) -> bool:
         name for node in graph.nodes if (name := linear_fx.schema_name(node)) is not None
     }
     has_convrot_int8 = _CONVROT_INT8_LINEAR in schema_names or _CONVROT_INT8_FFN in schema_names
-    has_nvfp4 = (
-        _NVFP4_LINEAR in schema_names
-        or _CONVROT_NVFP4_LINEAR in schema_names
-        or _NVFP4_FFN in schema_names
-    )
+    has_nvfp4 = _NVFP4_LINEAR in schema_names or _NVFP4_FFN in schema_names
     if not (has_convrot_int8 or has_nvfp4):
         return False
 

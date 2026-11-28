@@ -333,7 +333,7 @@ def _update_kernel(  # noqa: PLR0915
         )
 
 
-def _update_(
+def update_(
     qdata: torch.Tensor,
     scale: torch.Tensor,
     per_tensor_scale: torch.Tensor | None,
@@ -406,103 +406,3 @@ def _update_(
             assert new_global is not None
             # All packing CTAs must finish reading the old global scale first.
             per_tensor_scale.copy_(new_global)
-
-
-@torch.library.custom_op(
-    "piper_kernels::nvfp4_addmm_",
-    mutates_args=("qdata", "scale", "per_tensor_scale"),
-)
-def addmm_(
-    qdata: torch.Tensor,
-    scale: torch.Tensor,
-    per_tensor_scale: torch.Tensor | None,
-    mat1: torch.Tensor,
-    mat2: torch.Tensor,
-    group_size: int,
-    beta: float,
-    alpha: float,
-    swizzled: bool,
-    high_first: bool,
-    rounding_seed: int | None = None,
-) -> None:
-    """Fuse an addmm update and optional rotation into in-place NVFP4 packing."""
-    _update_(
-        qdata,
-        scale,
-        per_tensor_scale,
-        mat1,
-        mat2,
-        group_size,
-        beta,
-        alpha,
-        swizzled,
-        high_first,
-        rounding_seed,
-    )
-
-
-@addmm_.register_fake
-def _addmm_fake(
-    _qdata: torch.Tensor,
-    _scale: torch.Tensor,
-    _per_tensor_scale: torch.Tensor | None,
-    _mat1: torch.Tensor,
-    _mat2: torch.Tensor,
-    _group_size: int,
-    _beta: float,
-    _alpha: float,
-    _swizzled: bool,
-    _high_first: bool,
-    _rounding_seed: int | None = None,
-) -> None:
-    return None
-
-
-@torch.library.custom_op(
-    "piper_kernels::nvfp4_add_",
-    mutates_args=("qdata", "scale", "per_tensor_scale"),
-)
-def add_(
-    qdata: torch.Tensor,
-    scale: torch.Tensor,
-    per_tensor_scale: torch.Tensor | None,
-    update: torch.Tensor,
-    group_size: int,
-    alpha: float,
-    swizzled: bool,
-    high_first: bool,
-    rounding_seed: int | None = None,
-    # Last, so calls in existing compiled graphs stay valid. Not keyword-only:
-    # PyTorch Inductor can pass it in another argument's position.
-    beta: float = 1.0,
-) -> None:
-    """Fuse a dense update and optional rotation into in-place NVFP4 packing."""
-    _update_(
-        qdata,
-        scale,
-        per_tensor_scale,
-        update,
-        None,
-        group_size,
-        beta,
-        alpha,
-        swizzled,
-        high_first,
-        rounding_seed,
-    )
-
-
-@add_.register_fake
-def _add_fake(
-    _qdata: torch.Tensor,
-    _scale: torch.Tensor,
-    _per_tensor_scale: torch.Tensor | None,
-    _update: torch.Tensor,
-    _group_size: int,
-    _alpha: float,
-    _swizzled: bool,
-    _high_first: bool,
-    _rounding_seed: int | None = None,
-    _beta: float = 1.0,
-) -> None:
-    return None

@@ -395,7 +395,7 @@ from piper_kernels.weights.nvfp4 import _layout
 
 options = compile_options(ffn=True)
 compiler_pass = options["post_grad_custom_pre_pass"][0]
-assert not hasattr(torch.ops.piper_kernels, "convrot_nvfp4_linear")
+assert "piper_kernels.linear.convrot" not in sys.modules
 
 with FakeTensorMode():
     graph = torch.fx.Graph()
@@ -428,7 +428,6 @@ with FakeTensorMode():
     targets = [n.target for n in graph.nodes if n.op == "call_function"]
     assert torch.ops.piper_kernels.nvfp4_ffn.default in targets
 
-assert not hasattr(torch.ops.piper_kernels, "convrot_nvfp4_linear")
 assert not hasattr(torch.ops.piper_kernels, "convrot_int8_linear")
 assert "piper_kernels.linear.convrot" not in sys.modules
 assert "piper_kernels.fusions.ffn._convrot_int8" not in sys.modules

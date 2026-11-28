@@ -8,14 +8,12 @@ validation, and residual-epilogue fallback live once in :class:`LinearBackend`.
 from __future__ import annotations
 
 import math
-from collections.abc import Callable
 from typing import Any, Protocol
 
 import torch
 
 from piper_kernels._input_activations import apply_input_activation, input_activation_width
 from piper_kernels._residual import ResidualAdd
-from piper_kernels._triton import runtime
 from piper_kernels._triton.targets import AcceleratorTarget
 
 from . import _generic
@@ -25,7 +23,6 @@ from ._plan import LinearExecutionPlan
 
 type PreparedInput = tuple[torch.Tensor, torch.Tensor]
 type SecondProjection = tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]
-type DequantizedMean = Callable[[torch.Tensor, torch.Tensor, torch.Tensor | None], torch.Tensor]
 
 
 class PreparationBackend(Protocol):
@@ -144,14 +141,11 @@ class _LinearKernels(Protocol):
 try:
     from piper_kernels._residual.triton import apply_residual_add
     from piper_kernels.weights.convrot import triton as _convrot_triton
-
-    from ._generic import mean as _mean_backend
 except ModuleNotFoundError as error:
     if error.name != "triton":
         raise
     apply_residual_add = None
     _convrot_triton = None
-    _mean_backend = None
 
 
 def _prepare_output_view(
@@ -702,10 +696,3 @@ def require_linear_backend(input: torch.Tensor) -> LinearBackend:  # noqa: A002
 def select_preparation_backend(input: torch.Tensor) -> PreparationBackend:  # noqa: A002
     """Prefer tuned preparation, with generic execution on other devices."""
     return select_linear_backend(input) or _generic
-
-
-def select_dequantized_mean(input: torch.Tensor) -> DequantizedMean | None:  # noqa: A002
-    """Use the shared reduction independently of optimized INT8 matrix support."""
-    if _mean_backend is not None and runtime.supports_device(input.device):
-        return _mean_backend.dequantized_input_mean
-    return None

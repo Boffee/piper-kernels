@@ -11,7 +11,7 @@ import torch
 import triton
 import triton.language as tl
 
-from piper_kernels._triton.primitives import splitk_tile_bounds
+from piper_kernels._triton.primitives import splitk_tile_bounds, swizzle_grouped_pid
 from piper_kernels._triton.runtime import device_context
 from piper_kernels.linear.convrot.int8.triton import _accumulate_int8_tile
 from piper_kernels.weights.convrot.int8.triton import _quantize_int8, int8_scale_from_max
@@ -22,7 +22,6 @@ from ._routing_triton import (
     PrefillBuckets,
     _load_activate_rotate_tile,
     _resolve_slot,
-    _swizzle_grouped_pid,
     _unpack_2d_tile_pid,
     moe_2d_tile_grid,
 )
@@ -457,7 +456,7 @@ def int8_moe_grouped_gemm_kernel(
     active_n_rows = n_rows if slot_window else out_features
     n_base = n_start if slot_window else 0
     num_pid_n = tl.cdiv(active_n_rows, block_n)
-    tile_idx, pid_n = _swizzle_grouped_pid(tl.program_id(0), max_tiles, num_pid_n, group_m)
+    tile_idx, pid_n = swizzle_grouped_pid(tl.program_id(0), max_tiles, num_pid_n, group_m)
     slot = tl.load(tile_slots_ptr + tile_idx).to(tl.int64)
     if slot < 0:
         return

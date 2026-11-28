@@ -7,7 +7,6 @@ import operator
 import pytest
 import torch
 from _accelerators import (
-    ensure_convrot_nvfp4_linear_ops,
     ensure_nvfp4_linear_ops,
     mock_cuda_target,
 )
@@ -66,33 +65,19 @@ def _semantic_linear(
         f"{prefix}_weight_global_scale",
         torch.empty((), device="cuda", dtype=torch.float32),
     )
-    if group_size is None:
-        ensure_nvfp4_linear_ops()
-        target = torch.ops.piper_kernels.nvfp4_linear.default
-        args: tuple[object, ...] = (
-            input,
-            weight_qdata,
-            weight_scale,
-            weight_global_scale,
-            activation_scale,
-            None,
-            dynamic,
-            high_first,
-        )
-    else:
-        ensure_convrot_nvfp4_linear_ops()
-        target = torch.ops.piper_kernels.convrot_nvfp4_linear.default
-        args = (
-            input,
-            weight_qdata,
-            weight_scale,
-            weight_global_scale,
-            activation_scale,
-            None,
-            dynamic,
-            group_size,
-            high_first,
-        )
+    ensure_nvfp4_linear_ops()
+    target = torch.ops.piper_kernels.nvfp4_linear.default
+    args: tuple[object, ...] = (
+        input,
+        weight_qdata,
+        weight_scale,
+        weight_global_scale,
+        activation_scale,
+        None,
+        dynamic,
+        high_first,
+        *(() if group_size is None else (False, group_size)),
+    )
     projected = graph.call_function(target, args=args)
     projected.meta["val"] = torch.empty(
         (1, 192, output_features),

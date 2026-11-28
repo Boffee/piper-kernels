@@ -12,9 +12,10 @@ for architecture, validation, and tests.
    model-level quantization planners; external tools and specializations use public
    APIs only.
 2. **Parameterize orthogonal axes:** Never add a Cartesian `<format>_<variant>_<op>`
-   package, compiler pass, or test suite; parameterize format, basis, activation, and
-   mutation, splitting a `custom_op` only when PyTorch's schema forces it (distinct
-   `mutates_args`).
+   package, compiler pass, or test suite; parameterize basis, activation,
+   precision/mode flags, and mutation, splitting a `custom_op` only when PyTorch's
+   schema forces it (distinct `mutates_args` or incompatible packed weight-storage
+   tensor signatures across formats—never by basis, activation, or variant).
 3. **Shallow boundaries (`<= 3` hops):** Keep `<= 3` module hops from public entry to
    kernel launch and delete unused layers. Do not add abstract wrapper layers
    (`_interfaces.py`, `_plan.py`, `_dispatch.py`) without `>= 2` genuinely distinct

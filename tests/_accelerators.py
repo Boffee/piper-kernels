@@ -1,7 +1,9 @@
 """Accelerator gates and public hardware-probe mocks shared by tests."""
 
 import importlib.util
+import subprocess
 import sys
+import textwrap
 from collections.abc import Iterator
 from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
@@ -186,26 +188,6 @@ def ensure_nvfp4_linear_ops() -> None:
         F.linear(torch.empty(0, 64, dtype=torch.bfloat16, device="meta"), weight)
 
 
-def ensure_convrot_nvfp4_linear_ops() -> None:
-    """Register ConvRot NVFP4 linear custom ops via public ``F.linear`` if not yet loaded."""
-    if hasattr(torch.ops.piper_kernels, "convrot_nvfp4_linear"):
-        return
-    from piper_kernels.weights.convrot.nvfp4 import (  # noqa: PLC0415 - keep import lazy
-        ConvRotNVFP4Tensor,
-    )
-
-    weight = ConvRotNVFP4Tensor.from_quantized(
-        torch.empty(128, 32, dtype=torch.uint8, device="meta"),
-        torch.empty(32, 16, dtype=torch.float8_e4m3fn, device="meta"),
-        group_size=16,
-        logical_dtype=torch.bfloat16,
-        is_swizzled_scales=True,
-        act_quant="dynamic",
-    )
-    with torch.no_grad():
-        F.linear(torch.empty(0, 64, dtype=torch.bfloat16, device="meta"), weight)
-
-
 def uint8_int8_mma_available() -> bool:
     """Return whether the default CUDA device supports NVIDIA UINT8-by-INT8 MMAv2."""
     return (
@@ -303,3 +285,38 @@ def mock_triton_driver(
         get_current_target=lambda: SimpleNamespace(backend=backend, arch=arch),
     )
     monkeypatch.setattr(triton.runtime, "driver", SimpleNamespace(active=driver))
+
+
+def run_without_triton(script: str, *args: str) -> None:
+    """Execute ``script`` in a fresh Python subprocess with Triton imports blocked."""
+    prefix = textwrap.dedent(
+        """
+        import builtins as _builtins
+        import importlib.util as _importlib_util
+        import sys as _sys
+
+        _original_import = _builtins.__import__
+        _original_find_spec = _importlib_util.find_spec
+
+        def _without_triton(name, *import_args, **import_kwargs):
+            if name == "triton" or name.startswith("triton."):
+                raise ModuleNotFoundError("Triton intentionally unavailable", name="triton")
+            return _original_import(name, *import_args, **import_kwargs)
+
+        def _find_spec(name, *spec_args, **spec_kwargs):
+            if name == "triton" or name.startswith("triton."):
+                return None
+            return _original_find_spec(name, *spec_args, **spec_kwargs)
+
+        _builtins.__import__ = _without_triton
+        _importlib_util.find_spec = _find_spec
+        """
+    )
+    suffix = '\nassert "triton" not in _sys.modules\n'
+    result = subprocess.run(
+        [sys.executable, "-c", prefix + textwrap.dedent(script) + suffix, *args],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr

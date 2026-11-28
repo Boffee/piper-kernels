@@ -37,9 +37,7 @@ def convert(
             "GGUF in_features must be divisible by the ConvRot group and NVFP4 block sizes"
         )
 
-    if raw.device.type != "cuda" or not AcceleratorTarget.from_device(
-        raw.device
-    ).is_cuda_capability(12, 0):
+    if not AcceleratorTarget.from_device(raw.device).is_exact_sm120:
         raise ValueError("ConvRot NVFP4 GGUF conversion requires exact NVIDIA SM120")
 
     qdata_shape = (rows, features // 2)

@@ -45,6 +45,23 @@ def splitk_tile_bounds(total_tiles, pid_k, split_k):
 
 
 @triton.jit
+def swizzle_grouped_pid(pid, max_tiles, num_pid_n, group_m: tl.constexpr):
+    """Map linear 1-D ``pid`` to ``(tile_idx, pid_n)`` with optional L2 group swizzling."""
+    if group_m > 0:
+        num_pid_in_group = group_m * num_pid_n
+        group_id = pid // num_pid_in_group
+        pid_in_group = pid % num_pid_in_group
+        first_pid_m = group_id * group_m
+        actual_group_m = tl.minimum(max_tiles - first_pid_m, group_m)
+        tile_idx = first_pid_m + pid_in_group % actual_group_m
+        pid_n = pid_in_group // actual_group_m
+    else:
+        tile_idx = pid // num_pid_n
+        pid_n = pid % num_pid_n
+    return tile_idx, pid_n
+
+
+@triton.jit
 def decode_e4m3(code):
     """Exact FP32 value of FP8 E4M3FN byte bits without backend FP8 lowering quirks."""
     sign = code >> 7
@@ -62,4 +79,5 @@ __all__ = [
     "decode_e4m3",
     "default_triton_compile",
     "splitk_tile_bounds",
+    "swizzle_grouped_pid",
 ]

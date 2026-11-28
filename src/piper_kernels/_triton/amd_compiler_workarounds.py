@@ -54,10 +54,11 @@ from collections.abc import Callable
 from typing import Any, cast
 
 import torch
-import triton
 from triton import knobs
 
-_TRITON_VERSION = tuple(int(part) for part in re.findall(r"\d+", triton.__version__)[:2])
+from piper_kernels._triton.runtime import triton_version
+
+_TRITON_VERSION = triton_version()
 
 
 def _applies_to_installed_triton(first: tuple[int, int], fixed: tuple[int, int] | None) -> bool:

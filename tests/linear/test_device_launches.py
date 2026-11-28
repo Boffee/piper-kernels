@@ -158,9 +158,9 @@ def test_generic_operations_keep_triton_on_noncurrent_gpu(launches, operation, m
         if operation == "prepare_input":
             _generic.prepare_input(value, 256)
         elif operation == "add_":
-            int8_weight_triton._add_(qdata, scale, value, 256, 1.0, 0.5)
+            int8_weight_triton.add_(qdata, scale, value, 256, 1.0, 0.5)
         else:
-            int8_weight_triton._addmm_(
+            int8_weight_triton.addmm_(
                 qdata,
                 scale,
                 value[:, :16],
@@ -190,7 +190,7 @@ def test_fused_int8_merge_restores_device_after_all_passes(launches, width, fail
             pytest.raises(RuntimeError, match="simulated kernel failure") if fail else nullcontext()
         )
         with error_context:
-            int8_weight_triton._addmm_(qdata, scale, left, right, 64, 0.5, 0.25)
+            int8_weight_triton.addmm_(qdata, scale, left, right, 64, 0.5, 0.25)
     expected = ["merge_lora_tiles_kernel"]
     if width > 128 and not fail:
         expected += ["reduce_row_scales_kernel", "merge_lora_tiles_kernel"]

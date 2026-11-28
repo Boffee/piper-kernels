@@ -814,9 +814,6 @@ def test_compile_options_fuse_sparse_piper_projection_region(head_dim: int) -> N
         == 1
     )
     assert (
-        torch.ops.piper_kernels.convrot_int8_dequantized_input_mean.default not in capture.targets
-    )
-    assert (
         capture.targets.count(
             torch.ops.piper_kernels.convrot_int8_sparse_piper_project_value.default
         )
@@ -935,7 +932,6 @@ def test_compile_options_fuse_sparse_piper_coarse_residual(routing: str) -> None
     )
     absent_targets = (
         torch.ops.piper_kernels.convrot_int8_linear.default,
-        torch.ops.piper_kernels.convrot_int8_dequantized_input_mean.default,
         torch.ops.piper_kernels.sparse_piper_attention.default,
         torch.ops.piper_kernels.sparse_piper_coarse_residual.default,
     )

@@ -22,7 +22,6 @@ stored coalesced as ``uint16`` pairs and traced back by ``_traceback_kernel``.
 from __future__ import annotations
 
 import functools
-import re
 from collections.abc import Sequence
 
 import torch
@@ -32,7 +31,8 @@ from triton.compiler import CompiledKernel
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
-from piper_kernels._triton.runtime import device_context
+from piper_kernels._triton.runtime import device_context, triton_version
+from piper_kernels._triton.targets import AcceleratorTarget
 
 from .._layout import LCG_INCREMENT, LCG_MULTIPLIER
 
@@ -48,7 +48,7 @@ _IDENTITY = gl.constexpr(gl.SwizzledSharedLayout(1, 1, 1, [0]))
 _U32 = 0xFFFFFFFF
 
 _MIN_TRITON = (3, 9)
-_TRITON_VERSION = tuple(int(part) for part in re.findall(r"\d+", triton.__version__)[:2])
+_TRITON_VERSION = triton_version()
 _BACKPOINTER_BYTES = 1 << 32
 _TRACEBACK_SEQUENCES = 64
 
@@ -670,7 +670,10 @@ def _index(device: torch.device) -> int:
 def supports_device(device: torch.device) -> bool:
     """Whether ``run_viterbi`` runs on ``device``: NVIDIA SM80+ with ``SHARED_NEED`` bytes
     of opt-in shared memory per CTA under Triton 3.9+."""
-    if device.type != "cuda" or torch.version.hip is not None or _TRITON_VERSION < _MIN_TRITON:
+    if _TRITON_VERSION < _MIN_TRITON:
+        return False
+    target = AcceleratorTarget.from_device(device)
+    if not target.cuda_capability_at_least(8, 0):
         return False
     return _supports_index(_index(device))
 
@@ -731,7 +734,8 @@ def _compiled(specialization: _Specialization, index: int) -> CompiledKernel:
     return kernel
 
 
-def _resident_ctas(specialization: _Specialization, index: int) -> int:
+@functools.cache
+def _wave_ctas_for_index(specialization: _Specialization, index: int) -> int:
     kernel = _compiled(specialization, index)
     props = torch.cuda.get_device_properties(index)
     threads = _geometry(specialization[0], specialization[1])[0]
@@ -741,16 +745,13 @@ def _resident_ctas(specialization: _Specialization, index: int) -> int:
     by_shared = props.shared_memory_per_multiprocessor // (
         kernel.metadata.shared + _RESERVED_SHARED
     )
-    return min(by_threads, by_registers, by_shared)
+    return props.multi_processor_count * min(by_threads, by_registers, by_shared)
 
 
 def _wave_ctas(
     state_bits: int, step_widths: Sequence[int], cost_only: bool, device: torch.device
 ) -> int:
-    index = _index(device)
-    ctas = _resident_ctas(_specialization(state_bits, step_widths, cost_only), index)
-    sms = torch.cuda.get_device_properties(index).multi_processor_count
-    return sms * ctas
+    return _wave_ctas_for_index(_specialization(state_bits, step_widths, cost_only), _index(device))
 
 
 def _bucket_pack_rows(

@@ -1,0 +1,161 @@
+"""Triton-free launch schedules and W8A8 scratch budgets for ConvRot Trellis linear."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels.linear._splitk import select_split_k
+
+TRELLIS_A16_MAX_BLOCK_M = 8
+TRELLIS_DEFAULT_GEMV_MAX_ROWS = 4
+TRELLIS_DEFAULT_SCRATCH_DECODE_MAX_BYTES = 32 * 1024 * 1024
+TRELLIS_LARGE_SCRATCH_DECODE_MAX_BYTES = 64 * 1024 * 1024
+TRELLIS_LARGE_SCRATCH_MIN_ROWS = 1024
+TRELLIS_SPLITK_MIN_WEIGHT_BYTES = 2 * 1024 * 1024
+_TRELLIS_SPLITK_MAX = 8
+
+
+@dataclass(frozen=True, slots=True)
+class TrellisLinearSchedule:
+    """Resolved ConvRot Trellis A16 GEMV execution schedule for one target and workload."""
+
+    block_m: int
+    num_warps: int
+    split_k: int
+    unroll_k: int
+    use_dp4a: bool
+    block_n: int = 1
+    use_sad_u8: bool = False
+    split_x_loads: bool = False
+    num_stages: int = 1
+
+
+def trellis_block_m(rows: int) -> int:
+    """Return the padded GEMV row tile covering ``rows``."""
+    if rows == 1:
+        return 1
+    if rows == 2:
+        return 2
+    if rows <= 4:
+        return 4
+    return TRELLIS_A16_MAX_BLOCK_M
+
+
+def select_generic_split_k(
+    num_sms: int,
+    rows: int,
+    out_features: int,
+    blocks_per_row: int,
+    weight_bytes: int,
+    block_m: int,
+    *,
+    block_n: int = 1,
+) -> int:
+    """Compute generic Split-K factor for bounded small-batch Trellis A16 GEMV."""
+    if rows > TRELLIS_A16_MAX_BLOCK_M:
+        # Large-M fallback (devices without an optimized W8A8 backend) already fills SMs on M x N.
+        return 1
+    output_tiles = ((out_features + block_n - 1) // block_n) * ((rows + block_m - 1) // block_m)
+    return select_split_k(
+        num_sms,
+        output_tiles=output_tiles,
+        k_tiles=blocks_per_row,
+        weight_bytes=weight_bytes,
+        min_weight_bytes=TRELLIS_SPLITK_MIN_WEIGHT_BYTES,
+        max_split_k=_TRELLIS_SPLITK_MAX,
+        cta_multiplier=4,
+        min_k_tiles=4,
+        min_tiles_per_split=2,
+    )
+
+
+def select_default_schedule(
+    num_sms: int,
+    rows: int,
+    out_features: int,
+    blocks_per_row: int,
+    weight_bytes: int,
+    *,
+    use_dp4a: bool = False,
+) -> TrellisLinearSchedule:
+    """Build the default conservative Trellis A16 GEMV schedule."""
+    block_m = trellis_block_m(rows)
+    split_k = select_generic_split_k(
+        num_sms, rows, out_features, blocks_per_row, weight_bytes, block_m
+    )
+    return TrellisLinearSchedule(
+        block_m=block_m,
+        num_warps=1,
+        split_k=split_k,
+        unroll_k=1,
+        use_dp4a=use_dp4a,
+    )
+
+
+def default_w8a8_scratch_budget(rows: int) -> int:
+    """Return default bounded INT8 scratch decode budget for ``rows``."""
+    return (
+        TRELLIS_LARGE_SCRATCH_DECODE_MAX_BYTES
+        if rows >= TRELLIS_LARGE_SCRATCH_MIN_ROWS
+        else TRELLIS_DEFAULT_SCRATCH_DECODE_MAX_BYTES
+    )
+
+
+def gemv_max_rows(target: AcceleratorTarget) -> int:
+    """Return the small-batch continuous Trellis A16 row cutoff for ``target``."""
+    if target.is_amd_hip:
+        from ._amd import policy as amd_policy  # noqa: PLC0415
+
+        return amd_policy.gemv_max_rows(target)
+    return TRELLIS_DEFAULT_GEMV_MAX_ROWS
+
+
+def w8a8_scratch_budget(target: AcceleratorTarget, rows: int, in_features: int) -> int:
+    """Return bounded Trellis W8A8 INT8 scratch decode budget matching target cache capacity."""
+    if target.is_amd_hip:
+        from ._amd import policy as amd_policy  # noqa: PLC0415
+
+        return amd_policy.w8a8_scratch_budget(target, rows, in_features)
+    return default_w8a8_scratch_budget(rows)
+
+
+def select_schedule(
+    target: AcceleratorTarget,
+    num_sms: int,
+    rows: int,
+    out_features: int,
+    blocks_per_row: int,
+    weight_bytes: int,
+) -> TrellisLinearSchedule:
+    """Resolve the Trellis A16 GEMV schedule for ``target`` and workload dimensions."""
+    if target.is_nvidia_cuda:
+        from ._nvidia import policy as nvidia_policy  # noqa: PLC0415
+
+        return nvidia_policy.select_schedule(
+            target, num_sms, rows, out_features, blocks_per_row, weight_bytes
+        )
+    if target.is_amd_hip:
+        from ._amd import policy as amd_policy  # noqa: PLC0415
+
+        return amd_policy.select_schedule(
+            target, num_sms, rows, out_features, blocks_per_row, weight_bytes
+        )
+    return select_default_schedule(num_sms, rows, out_features, blocks_per_row, weight_bytes)
+
+
+__all__ = [
+    "TRELLIS_A16_MAX_BLOCK_M",
+    "TRELLIS_DEFAULT_GEMV_MAX_ROWS",
+    "TRELLIS_DEFAULT_SCRATCH_DECODE_MAX_BYTES",
+    "TRELLIS_LARGE_SCRATCH_DECODE_MAX_BYTES",
+    "TRELLIS_SPLITK_MIN_WEIGHT_BYTES",
+    "TrellisLinearSchedule",
+    "default_w8a8_scratch_budget",
+    "gemv_max_rows",
+    "select_default_schedule",
+    "select_generic_split_k",
+    "select_schedule",
+    "trellis_block_m",
+    "w8a8_scratch_budget",
+]

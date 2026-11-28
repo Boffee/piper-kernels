@@ -7,39 +7,11 @@ import torch
 
 from piper_kernels.linear._dispatch import apply_linear_autocast, bind_linear_arguments
 from piper_kernels.linear.nvfp4._functional import (
-    _canonical_weight_scale,
-    _supports_common_nvfp4_linear,
-    supports_semantic_linear,
-    supports_weight_only_linear,
+    canonical_weight_scale,
+    supports_common_nvfp4_linear,
 )
 from piper_kernels.weights._views import require_untransposed
 from piper_kernels.weights.convrot.nvfp4 import ConvRotNVFP4Tensor
-
-
-def _supports_convrot_linear(input: object, weight: ConvRotNVFP4Tensor) -> bool:  # noqa: A002
-    return (
-        supports_semantic_linear(input, weight)
-        and isinstance(input, torch.Tensor)
-        and input.shape[-1] % weight.group_size == 0
-    )
-
-
-def _supports_convrot_weight_only_linear(
-    input: object,  # noqa: A002
-    weight: ConvRotNVFP4Tensor,
-) -> bool:
-    cpu_weight_only = (
-        _supports_common_nvfp4_linear(input, weight)
-        and isinstance(input, torch.Tensor)
-        and input.device.type == "cpu"
-        and weight.act_quant is None
-        and weight.act_per_tensor_scale is None
-    )
-    return (
-        (supports_weight_only_linear(input, weight) or cpu_weight_only)
-        and isinstance(input, torch.Tensor)
-        and input.shape[-1] % weight.group_size == 0
-    )
 
 
 def convrot_nvfp4_linear(
@@ -60,38 +32,28 @@ def convrot_nvfp4_linear(
     converted_input, converted_weight, bias = apply_linear_autocast(input, weight, bias)
     assert isinstance(converted_weight, ConvRotNVFP4Tensor)
     weight = converted_weight
-    weight_scale = _canonical_weight_scale(weight)
-    if _supports_convrot_linear(converted_input, weight):
-        from . import _ops  # noqa: PLC0415
-
-        return _ops.linear(
-            converted_input,
-            weight.qdata,
-            weight_scale,
-            weight.per_tensor_scale,
-            weight.act_per_tensor_scale,
-            bias,
-            weight.act_quant == "dynamic",
-            weight.group_size,
-            weight.high_first,
+    if not supports_common_nvfp4_linear(converted_input, weight) or weight.act_quant not in (
+        None,
+        "static",
+        "dynamic",
+    ):
+        raise ValueError(
+            "ConvRot NVFP4 linear requires canonical SM120 W4A4 or "
+            "SM12x/CPU weight-only NVFP4 operands"
         )
-    if _supports_convrot_weight_only_linear(converted_input, weight):
-        from . import _ops  # noqa: PLC0415
+    from piper_kernels.linear.nvfp4 import _ops as nvfp4_ops  # noqa: PLC0415
 
-        return _ops.linear(
-            converted_input,
-            weight.qdata,
-            weight_scale,
-            weight.per_tensor_scale,
-            None,
-            bias,
-            False,
-            weight.group_size,
-            weight.high_first,
-            True,
-        )
-    raise ValueError(
-        "ConvRot NVFP4 linear requires canonical SM120 W4A4 or SM12x/CPU weight-only NVFP4 operands"
+    return nvfp4_ops.linear(
+        converted_input,
+        weight.qdata,
+        canonical_weight_scale(weight),
+        weight.per_tensor_scale,
+        weight.act_per_tensor_scale,
+        bias,
+        weight.act_quant == "dynamic",
+        weight.high_first,
+        weight.act_quant is None,
+        weight.group_size,
     )
 
 

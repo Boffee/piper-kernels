@@ -34,6 +34,7 @@ class _PreparationRule:
         # Exact FX identity prevents grouping across functionalized mutations.
         family_key = (
             operands.input,
+            operands.group_size,
             preparation_sharing.dimension_key(shape.input_features),
             input_value.dtype,
         )
@@ -57,6 +58,7 @@ class _PreparationRule:
             operands.activation_per_tensor_scale,
             operands.dynamic_activation_scale,
             high_first=operands.high_first,
+            group_size=operands.group_size or None,
         )
 
     def replace(
@@ -105,6 +107,7 @@ def _fold_gelu_tanh_inputs(graph: torch.fx.Graph) -> bool:
                 operands.dynamic_activation_scale,
                 "gelu_tanh",
                 operands.high_first,
+                group_size=operands.group_size or None,
             )
             replacement = _compile_fx.emit_prepared_linear(graph, prepared, operands)
         replacement.meta = node.meta.copy()

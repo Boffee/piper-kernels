@@ -561,7 +561,11 @@ def test_execution_error_is_not_retried_after_an_inplace_update(monkeypatch):
 
     fallback = Mock(side_effect=AssertionError("unsafe retry"))
     monkeypatch.setattr(int8_updates, "_use_triton", lambda value: True)
-    monkeypatch.setattr(int8_updates, "_triton_backend", SimpleNamespace(add_=partial_update))
+    monkeypatch.setattr(
+        int8_updates,
+        "_select_triton_backend",
+        lambda _device: SimpleNamespace(add_=partial_update),
+    )
     monkeypatch.setattr(int8_update_reference, "add_", fallback)
     with pytest.raises(RuntimeError, match="kernel execution failed"):
         int8_updates.add_(qdata, scale, torch.float32, 16, torch.ones(2, 32), beta=1.0, alpha=1.0)

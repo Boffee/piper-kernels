@@ -1,8 +1,10 @@
-"""Validation and backend routing for plain and ConvRot NVFP4 updates."""
+"""Validation, custom ops, and backend routing for plain and ConvRot NVFP4 updates."""
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+import importlib
+from types import ModuleType
+from typing import cast
 
 import torch
 
@@ -14,26 +16,184 @@ from piper_kernels.weights._update import (
     validate_real_scalar,
 )
 from piper_kernels.weights.nvfp4 import _layout
+from piper_kernels.weights.nvfp4.tensor import PiperNVFP4Tensor
 
 from . import _update_reference as reference
 
-try:
-    from . import triton as _triton_backend
-except ModuleNotFoundError as error:
-    if error.name != "triton":
-        raise
-    _triton_backend = None
+_UNLOADED = object()
+_triton_backend: ModuleType | object | None = _UNLOADED
+
+
+def _load_triton_backend() -> ModuleType | None:
+    """Import the Triton backend lazily on first Blackwell accelerator execution."""
+    global _triton_backend  # noqa: PLW0603
+    if _triton_backend is _UNLOADED:
+        try:
+            _triton_backend = importlib.import_module(f"{__package__}.triton")
+        except ModuleNotFoundError as error:
+            if error.name != "triton":
+                raise
+            _triton_backend = None
+    return cast(ModuleType | None, _triton_backend)
+
+
+def _select_triton_backend(device: torch.device) -> ModuleType | None:
+    """Return the Triton NVFP4 update backend on Blackwell CUDA when Triton is installed."""
+    if not AcceleratorTarget.from_device(device).is_blackwell_cuda:
+        return None
+    return _load_triton_backend()
 
 
 def _supports_triton(input: torch.Tensor) -> bool:  # noqa: A002
-    """Return whether the fused NVFP4 update backend can execute on this device."""
-    return _triton_backend is not None and AcceleratorTarget.from_device(
-        input.device
-    ).cuda_capability_at_least(10)
+    """Return whether the fused NVFP4 update custom op applies on this device."""
+    return AcceleratorTarget.from_device(input.device).is_blackwell_cuda
 
 
-if TYPE_CHECKING:
-    from piper_kernels.weights.nvfp4.tensor import PiperNVFP4Tensor
+def _wrap_storage(
+    qdata: torch.Tensor,
+    scale: torch.Tensor,
+    per_tensor_scale: torch.Tensor | None,
+    dtype: torch.dtype,
+    swizzled: bool,
+    high_first: bool,
+) -> PiperNVFP4Tensor:
+    return PiperNVFP4Tensor(
+        qdata,
+        scale,
+        _layout.BLOCK_SIZE,
+        dtype,
+        per_tensor_scale=per_tensor_scale,
+        is_swizzled_scales=swizzled,
+        high_first=high_first,
+        _validate=False,
+    )
+
+
+@torch.library.custom_op(
+    "piper_kernels::nvfp4_addmm_",
+    mutates_args=("qdata", "scale", "per_tensor_scale"),
+)
+def _addmm_op(  # noqa: PLR0913, PLR0917
+    qdata: torch.Tensor,
+    scale: torch.Tensor,
+    per_tensor_scale: torch.Tensor | None,
+    mat1: torch.Tensor,
+    mat2: torch.Tensor,
+    group_size: int,
+    beta: float,
+    alpha: float,
+    swizzled: bool,
+    high_first: bool,
+    rounding_seed: int | None = None,
+) -> None:
+    """Fuse an addmm update and optional rotation into in-place NVFP4 packing."""
+    if beta == 1 and alpha == 0:
+        return
+    backend = _select_triton_backend(qdata.device)
+    if backend is not None:
+        backend.update_(
+            qdata,
+            scale,
+            per_tensor_scale,
+            mat1,
+            mat2,
+            group_size,
+            beta,
+            alpha,
+            swizzled,
+            high_first,
+            rounding_seed,
+        )
+        return
+    reference.addmm_(
+        _wrap_storage(qdata, scale, per_tensor_scale, mat1.dtype, swizzled, high_first),
+        group_size,
+        mat1,
+        mat2,
+        beta=beta,
+        alpha=alpha,
+        rounding_seed=rounding_seed,
+    )
+
+
+@_addmm_op.register_fake
+def _addmm_fake(
+    _qdata: torch.Tensor,
+    _scale: torch.Tensor,
+    _per_tensor_scale: torch.Tensor | None,
+    _mat1: torch.Tensor,
+    _mat2: torch.Tensor,
+    _group_size: int,
+    _beta: float,
+    _alpha: float,
+    _swizzled: bool,
+    _high_first: bool,
+    _rounding_seed: int | None = None,
+) -> None:
+    return None
+
+
+@torch.library.custom_op(
+    "piper_kernels::nvfp4_add_",
+    mutates_args=("qdata", "scale", "per_tensor_scale"),
+)
+def _add_op(
+    qdata: torch.Tensor,
+    scale: torch.Tensor,
+    per_tensor_scale: torch.Tensor | None,
+    update: torch.Tensor,
+    group_size: int,
+    alpha: float,
+    swizzled: bool,
+    high_first: bool,
+    rounding_seed: int | None = None,
+    # Last, so calls in existing compiled graphs stay valid. Not keyword-only:
+    # PyTorch Inductor can pass it in another argument's position.
+    beta: float = 1.0,
+) -> None:
+    """Fuse a dense update and optional rotation into in-place NVFP4 packing."""
+    if beta == 1 and alpha == 0:
+        return
+    backend = _select_triton_backend(qdata.device)
+    if backend is not None:
+        backend.update_(
+            qdata,
+            scale,
+            per_tensor_scale,
+            update,
+            None,
+            group_size,
+            beta,
+            alpha,
+            swizzled,
+            high_first,
+            rounding_seed,
+        )
+        return
+    reference.add_(
+        _wrap_storage(qdata, scale, per_tensor_scale, update.dtype, swizzled, high_first),
+        group_size,
+        update,
+        beta=beta,
+        alpha=alpha,
+        rounding_seed=rounding_seed,
+    )
+
+
+@_add_op.register_fake
+def _add_fake(
+    _qdata: torch.Tensor,
+    _scale: torch.Tensor,
+    _per_tensor_scale: torch.Tensor | None,
+    _update: torch.Tensor,
+    _group_size: int,
+    _alpha: float,
+    _swizzled: bool,
+    _high_first: bool,
+    _rounding_seed: int | None = None,
+    _beta: float = 1.0,
+) -> None:
+    return None
 
 
 def _operation(weight: PiperNVFP4Tensor, name: str) -> str:
@@ -105,8 +265,7 @@ def addmm_(
         return
 
     if _supports_triton(weight.qdata):
-        assert _triton_backend is not None
-        _triton_backend.addmm_(
+        _addmm_op(
             weight.qdata,
             weight.scale,
             weight.per_tensor_scale,
@@ -151,8 +310,7 @@ def add_(
         return
 
     if _supports_triton(weight.qdata):
-        assert _triton_backend is not None
-        _triton_backend.add_(
+        _add_op(
             weight.qdata,
             weight.scale,
             weight.per_tensor_scale,

@@ -378,14 +378,14 @@ def test_compiled_update_preserves_mutation(operation, group_size):
 @pytest.mark.gpu
 @pytest.mark.skipif(not _CUDA_AVAILABLE, reason="requires Blackwell CUDA")
 def test_update_custom_op_fake_and_aot_dispatch(operation, group_size, two_level):
-    from piper_kernels.weights.nvfp4 import triton as triton_backend  # noqa: PLC0415
-
     weight = _weight(group_size, two_level=two_level)
     operands = _operands(weight, operation, strided=True)
+    # Trigger lazy registration of the update custom ops through the public API.
+    _apply(weight, operands, operation, alpha=0, beta=1)
     coefficients = (0.25, 0.375) if operation == "addmm" else (0.375,)
 
     result = torch.library.opcheck(
-        getattr(triton_backend, f"{operation}_"),
+        getattr(torch.ops.piper_kernels, f"nvfp4_{operation}_").default,
         (
             weight.qdata,
             weight.scale,

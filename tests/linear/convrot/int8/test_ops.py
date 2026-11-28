@@ -11,7 +11,6 @@ from piper_kernels._input_activations import apply_input_activation
 from piper_kernels.linear.convrot.int8 import _backend, _functional, _ops, reference
 from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor, _update
 from piper_kernels.weights.convrot.int8 import _update_reference as int8_update_reference
-from piper_kernels.weights.convrot.int8 import triton as int8_update_ops
 
 
 class _RecordingBackend:
@@ -168,10 +167,10 @@ def test_fake_schemas_need_no_implementation(monkeypatch, static):
         result = _ops.linear(value, weight, scale, None, 16, "swiglu", input_scale)
         qdata, row_scale = _ops.prepare_input(value, 16, "swiglu", input_scale)
         projected = _ops.linear_prepared(qdata, row_scale, weight, scale, None, value.dtype)
-        int8_update_ops.add_(
+        torch.ops.piper_kernels.convrot_int8_add_.default(
             weight, scale, torch.empty_like(weight, dtype=value.dtype), 16, 1.0, beta=0.25
         )
-        int8_update_ops.addmm_(
+        torch.ops.piper_kernels.convrot_int8_addmm_.default(
             weight,
             scale,
             torch.empty(7, 2, device=device),

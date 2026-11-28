@@ -88,6 +88,13 @@ def _execute_prepared(
     )
 
 
+def _validate_optional_group_size(group_size: int) -> None:
+    if isinstance(group_size, bool) or not isinstance(group_size, int):
+        raise ValueError(f"ConvRot group size must be an integer, got {group_size!r}")
+    if group_size != 0:
+        validate_group_size(group_size)
+
+
 @torch.library.custom_op("piper_kernels::nvfp4_linear", mutates_args=())
 def linear(
     input: torch.Tensor,  # noqa: A002 - match linear terminology
@@ -99,23 +106,46 @@ def linear(
     dynamic_activation_scale: bool,
     high_first: bool = False,
     weight_only: bool = False,
+    group_size: int = 0,
 ) -> torch.Tensor:
-    """Apply a swizzled NVFP4 weight (W4A16 when ``weight_only`` is true, otherwise W4A4)."""
-    if input.ndim == 0 or input.numel() == 0 or weight_only:
-        shape = _validation.validate_semantic_linear(
-            input,
-            weight_qdata,
-            weight_scale,
-            weight_per_tensor_scale,
-            activation_per_tensor_scale,
-            bias,
-            dynamic_activation_scale,
-            "NVFP4 linear",
-            allow_empty=True,
-            weight_only=weight_only,
+    """Apply a swizzled NVFP4 weight (W4A16 when ``weight_only`` is true, otherwise W4A4).
+
+    ``group_size == 0`` selects the canonical NVFP4 basis; positive ConvRot group
+    sizes validate and execute in the matching block-Hadamard rotated basis.
+    """
+    _validate_optional_group_size(group_size)
+    name = "ConvRot NVFP4 linear" if group_size else "NVFP4 linear"
+    shape = _validation.validate_semantic_linear(
+        input,
+        weight_qdata,
+        weight_scale,
+        weight_per_tensor_scale,
+        activation_per_tensor_scale,
+        bias,
+        dynamic_activation_scale,
+        name,
+        allow_empty=True,
+        weight_only=weight_only,
+        allow_cpu=weight_only,
+    )
+    if group_size and isinstance(shape.input_features, int) and shape.input_features % group_size:
+        raise ValueError(
+            f"ConvRot NVFP4 input features {shape.input_features} must be divisible "
+            f"by group size {group_size}"
         )
-        if shape.rows == 0:
-            return input.new_empty((*input.shape[:-1], shape.output_features))
+    if shape.rows == 0 or shape.output_features == 0:
+        return input.new_empty((*input.shape[:-1], shape.output_features))
+    if weight_only:
+        if input.device.type == "cpu":
+            return reference.linear_w4a16(
+                input,
+                weight_qdata,
+                weight_scale,
+                weight_per_tensor_scale,
+                bias,
+                high_first=high_first,
+                group_size=group_size,
+            )
         from . import _w4a16_triton  # noqa: PLC0415
 
         return _w4a16_triton.linear_w4a16(
@@ -125,12 +155,14 @@ def linear(
             weight_per_tensor_scale,
             bias,
             high_first=high_first,
+            group_size=group_size,
         )
     input_qdata, input_scale, input_per_tensor_scale = _prepare_compiled(
         input,
         activation_per_tensor_scale,
         dynamic_activation_scale,
         high_first=high_first,
+        group_size=group_size or None,
     )
     result = _execute_prepared(
         input_qdata,
@@ -142,7 +174,7 @@ def linear(
         bias,
         input.dtype,
     )
-    return result.reshape(*input.shape[:-1], weight_qdata.shape[0])
+    return result.reshape(*input.shape[:-1], shape.output_features)
 
 
 @linear.register_fake  # pyright: ignore[reportFunctionMemberAccess]
@@ -156,11 +188,21 @@ def _linear_fake(
     dynamic_activation_scale: bool,
     _high_first: bool = False,
     weight_only: bool = False,
+    group_size: int = 0,
 ) -> torch.Tensor:
+    _validate_optional_group_size(group_size)
+    name = "ConvRot NVFP4 linear" if group_size else "NVFP4 linear"
     if input.ndim == 0:
-        raise ValueError("NVFP4 linear input must be a non-scalar strided floating tensor")
+        raise ValueError(f"{name} input must be a non-scalar strided floating tensor")
     if weight_only and (activation_per_tensor_scale is not None or dynamic_activation_scale):
-        raise ValueError("NVFP4 linear weight-only execution does not accept activation scales")
+        raise ValueError(f"{name} weight-only execution does not accept activation scales")
+    if group_size:
+        input_features = input.shape[-1]
+        if isinstance(input_features, int) and input_features % group_size:
+            raise ValueError(
+                f"ConvRot NVFP4 input features {input_features} must be divisible "
+                f"by group size {group_size}"
+            )
     return input.new_empty((*input.shape[:-1], weight_qdata.shape[0]))
 
 

@@ -3,12 +3,21 @@
 from __future__ import annotations
 
 import operator
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from typing import cast
 
 import torch
 from torch.fx.experimental.symbolic_shapes import statically_known_true
 from torch.fx.node import Argument
+
+from piper_kernels.compiler import (
+    argument_metadata,
+    bind_arguments,
+    bind_call,
+    call_in_schema_order,
+    node_tensor_metadata,
+    schema_name,
+)
 
 _aten = torch.ops.aten
 _prims = torch.ops.prims
@@ -16,61 +25,8 @@ SEMANTIC_LINEAR_NAMES = frozenset(
     {
         "piper_kernels::convrot_int8_linear",
         "piper_kernels::nvfp4_linear",
-        "piper_kernels::convrot_nvfp4_linear",
     }
 )
-
-
-def schema_name(node: object) -> str | None:
-    """Return ``namespace::op`` when ``node`` calls a PyTorch ``OpOverload``."""
-    if (
-        not isinstance(node, torch.fx.Node)
-        or node.op != "call_function"
-        or not isinstance(node.target, torch._ops.OpOverload)
-    ):
-        return None
-    return node.target._schema.name
-
-
-def bind_arguments(node: torch.fx.Node) -> dict[str, Argument] | None:
-    """Bind positional, keyword, and defaulted arguments by PyTorch operator schema."""
-    if node.op != "call_function" or not isinstance(node.target, torch._ops.OpOverload):
-        return None
-    schema = node.target._schema
-    positional = [arg for arg in schema.arguments if not arg.kwarg_only]
-    if len(node.args) > len(positional):
-        return None
-    allowed = {arg.name for arg in schema.arguments}
-    if not set(node.kwargs).issubset(allowed):
-        return None
-    values: dict[str, Argument] = {}
-    for index, arg in enumerate(positional):
-        if index < len(node.args):
-            if arg.name in node.kwargs:
-                return None
-            values[arg.name] = node.args[index]
-    values.update(node.kwargs)
-    for arg in schema.arguments:
-        if arg.name not in values:
-            if not arg.has_default_value():
-                return None
-            default = arg.default_value
-            # TorchScript schemas encode non-None ScalarType defaults as C++ enum ints.
-            if str(arg.real_type).startswith("ScalarType") and isinstance(default, int):
-                continue
-            values[arg.name] = default
-    return values
-
-
-def bind_call(node: object, target: torch._ops.OpOverload) -> dict[str, Argument] | None:
-    """Bind ``node`` by operator schema when it calls ``target``."""
-    if (
-        not isinstance(node, torch.fx.Node)
-        or node.op != "call_function"
-        or node.target is not target
-    ):
-        return None
-    return bind_arguments(node)
 
 
 def same_argument(left: Argument, right: Argument) -> bool:
@@ -188,19 +144,6 @@ def ordered_tuple_output_producer(
     return producer
 
 
-def argument_metadata(value: Argument) -> object:
-    """Resolve a node's ``val`` metadata or return a non-node argument unchanged."""
-    return value.meta.get("val") if isinstance(value, torch.fx.Node) else value
-
-
-def node_tensor_metadata(value: object) -> torch.Tensor | None:
-    """Return post-AOT tensor metadata when ``value`` is a metadata-bearing FX node."""
-    if not isinstance(value, torch.fx.Node):
-        return None
-    metadata = value.meta.get("val")
-    return metadata if isinstance(metadata, torch.Tensor) else None
-
-
 def require_node_metadata(node: torch.fx.Node) -> torch.Tensor | int | torch.SymInt:
     """Return a node's tensor or integer metadata, raising ``ValueError`` if missing."""
     value = node.meta.get("val")
@@ -222,37 +165,6 @@ def same_shape(
     return len(left) == len(right) and all(
         same_dimension(a, b) for a, b in zip(left, right, strict=True)
     )
-
-
-def call_in_schema_order(
-    graph: torch.fx.Graph,
-    target: torch._ops.OpOverload,
-    values: Mapping[str, Argument],
-    *,
-    compute_val: bool = False,
-) -> torch.fx.Node:
-    """Emit ``target`` placing arguments by schema order and kwarg-only semantics.
-
-    Arguments go positionally in schema order until an omitted argument or kwarg-only
-    parameter forces keyword placement. With ``compute_val=True``, evaluates ``target``
-    on argument metadata values and stores the fake result on ``node.meta["val"]``.
-    """
-    args: list[Argument] = []
-    kwargs: dict[str, Argument] = {}
-    for index, argument in enumerate(target._schema.arguments):
-        if argument.name not in values:
-            continue
-        if argument.kwarg_only or len(args) < index:
-            kwargs[argument.name] = values[argument.name]
-        else:
-            args.append(values[argument.name])
-    node = graph.call_function(target, tuple(args), kwargs)
-    if compute_val:
-        node.meta["val"] = target(
-            *(argument_metadata(value) for value in args),
-            **{name: argument_metadata(value) for name, value in kwargs.items()},
-        )
-    return node
 
 
 def coalesce_input_casts(graph: torch.fx.Graph) -> bool:

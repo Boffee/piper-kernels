@@ -24,7 +24,6 @@ from piper_kernels.linear.convrot.int8.reference import linear, linear_prepared
 from piper_kernels.weights.convrot import triton as convrot_backend
 from piper_kernels.weights.convrot._rotation import build_hadamard, rotate_groups
 from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
-from piper_kernels.weights.convrot.int8 import triton as int8_update_ops
 from piper_kernels.weights.convrot.int8._update_reference import add_ as reference_add_
 from piper_kernels.weights.convrot.int8._update_reference import addmm_
 
@@ -1620,9 +1619,11 @@ def test_cuda_semantic_addmm_custom_op_passes_opcheck() -> None:
     scale = torch.rand(32, 1, dtype=torch.float32, device="cuda") * 0.01
     mat1 = torch.randn(32, 4, dtype=torch.bfloat16, device="cuda")
     mat2 = torch.randn(4, 64, dtype=torch.bfloat16, device="cuda")
+    # Trigger lazy registration of the weight-update custom ops via the public API.
+    ConvRotInt8Tensor.from_quantized(qdata, scale, group_size=64).addmm_(mat1, mat2, alpha=0)
 
     result = torch.library.opcheck(
-        int8_update_ops.addmm_,
+        torch.ops.piper_kernels.convrot_int8_addmm_.default,
         (qdata, scale, mat1, mat2, 64, 0.5, 1.25, 123),
     )
 
@@ -1636,9 +1637,11 @@ def test_cuda_semantic_add_custom_op_passes_opcheck() -> None:
     qdata = torch.randint(-127, 128, (32, 64), dtype=torch.int8, device="cuda")
     scale = torch.rand(32, 1, dtype=torch.float32, device="cuda") * 0.01
     update = torch.randn(32, 64, dtype=torch.bfloat16, device="cuda")
+    # Trigger lazy registration of the weight-update custom ops via the public API.
+    ConvRotInt8Tensor.from_quantized(qdata, scale, group_size=64).add_(update, alpha=0)
 
     result = torch.library.opcheck(
-        int8_update_ops.add_,
+        torch.ops.piper_kernels.convrot_int8_add_.default,
         (qdata, scale, update, 64, 1.25, 123),
         kwargs={"beta": 0.25},
     )

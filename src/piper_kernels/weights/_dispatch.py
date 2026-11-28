@@ -2,16 +2,26 @@
 
 from __future__ import annotations
 
+import functools
 from collections.abc import Callable, Mapping, Sequence
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, Self, cast
 
 import torch
 from torch.utils._python_dispatch import return_and_correct_aliasing
 
+from piper_kernels._source_hash import package_source_digest
+
 if TYPE_CHECKING:
     from torch._ops import OpOverload
 
 _IGNORED_COPY_METADATA = frozenset({"dtype", "transposed"})
+
+
+@functools.cache
+def _package_source_hash() -> str:
+    """Return a cached SHA-256 digest hex string of all piper_kernels Python modules."""
+    return package_source_digest(Path(__file__).resolve().parents[1]).hex()
 
 
 def require_untransposed(weight: QuantizedWeight, operation: str) -> None:
@@ -574,6 +584,7 @@ class QuantizedWeight(torch.Tensor):
         )
         return repr(
             (
+                _package_source_hash(),
                 type(self).__qualname__,
                 tuple(self.shape),
                 self.stride(),
