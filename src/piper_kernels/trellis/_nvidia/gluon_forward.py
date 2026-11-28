@@ -22,7 +22,6 @@ stored coalesced as ``uint16`` pairs and traced back by ``_traceback_kernel``.
 from __future__ import annotations
 
 import functools
-import re
 from collections.abc import Sequence
 
 import torch
@@ -32,7 +31,7 @@ from triton.compiler import CompiledKernel
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
-from piper_kernels._triton.runtime import device_context
+from piper_kernels._triton.runtime import device_context, triton_version
 from piper_kernels._triton.targets import AcceleratorTarget
 
 from .._layout import LCG_INCREMENT, LCG_MULTIPLIER
@@ -49,7 +48,7 @@ _IDENTITY = gl.constexpr(gl.SwizzledSharedLayout(1, 1, 1, [0]))
 _U32 = 0xFFFFFFFF
 
 _MIN_TRITON = (3, 9)
-_TRITON_VERSION = tuple(int(part) for part in re.findall(r"\d+", triton.__version__)[:2])
+_TRITON_VERSION = triton_version()
 _BACKPOINTER_BYTES = 1 << 32
 _TRACEBACK_SEQUENCES = 64
 

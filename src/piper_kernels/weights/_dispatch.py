@@ -17,10 +17,8 @@ if TYPE_CHECKING:
 _IGNORED_COPY_METADATA = frozenset({"dtype", "transposed"})
 
 
-@functools.cache
-def _package_source_hash() -> str:
-    """Return a SHA-256 digest of all piper_kernels Python modules once per process."""
-    package_root = Path(__file__).resolve().parents[1]
+def package_source_digest(package_root: Path) -> bytes:
+    """Return the SHA-256 digest of all Python module sources under ``package_root``."""
     hasher = hashlib.sha256()
     for path in sorted(package_root.rglob("*.py")):
         if "__pycache__" in path.parts:
@@ -29,7 +27,13 @@ def _package_source_hash() -> str:
         hasher.update(b"\0")
         hasher.update(path.read_bytes())
         hasher.update(b"\0")
-    return hasher.hexdigest()
+    return hasher.digest()
+
+
+@functools.cache
+def _package_source_hash() -> str:
+    """Return a cached SHA-256 digest hex string of all piper_kernels Python modules."""
+    return package_source_digest(Path(__file__).resolve().parents[1]).hex()
 
 
 def require_untransposed(weight: QuantizedWeight, operation: str) -> None:

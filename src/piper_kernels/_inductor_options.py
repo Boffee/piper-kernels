@@ -19,12 +19,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 import torch
-from torch._inductor.codecache import build_code_hash
 from torch._inductor.custom_graph_pass import (
     CustomGraphPass,
     CustomInferenceAwareGraphPass,
     CustomPassBase,
 )
+
+from piper_kernels.weights._dispatch import package_source_digest
 
 _PRE_GRAD_PASS = "pre_grad_custom_pass"
 _POST_GRAD_PRE_PASS = "post_grad_custom_pre_pass"
@@ -115,9 +116,7 @@ def compute_compile_pass_uuid(
 @functools.cache
 def _compute_package_source_hash() -> bytes:
     """Hash every package module's name and source once per process."""
-    hasher = hashlib.sha256()
-    build_code_hash([str(Path(__file__).parent)], "piper_kernels.", hasher)
-    return hasher.digest()
+    return package_source_digest(Path(__file__).parent)
 
 
 @dataclass(frozen=True)

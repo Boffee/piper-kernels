@@ -707,8 +707,12 @@ def test_validated_operations_call_the_selected_implementation(monkeypatch, oper
         (16, 2.0, -1, 0.25) if is_add else (16, 3.0, 2.0, -1)
     )
     assert call_kwargs == {}
-    getattr(_update, f"_{operation}op")._init_fn(*call_args, **call_kwargs)
-    execute.assert_called_once_with(*expected_tensors, 16, 0.25 if is_add else 3.0, 2.0, -1)
+    cpu_qdata = torch.zeros(7, 32, dtype=torch.int8)
+    cpu_scale = torch.ones(7, 1)
+    cpu_operands = (torch.zeros(7, 32),) if is_add else (torch.zeros(7, 3), torch.zeros(3, 32))
+    cpu_tensors = (cpu_qdata, cpu_scale, *cpu_operands)
+    expected_op(*cpu_tensors, *call_args[len(expected_tensors) :], **call_kwargs)
+    execute.assert_called_once_with(*cpu_tensors, 16, 0.25 if is_add else 3.0, 2.0, -1)
 
 
 def test_backend_rejects_noncontiguous_3d_out_and_skips_empty_preparation() -> None:
