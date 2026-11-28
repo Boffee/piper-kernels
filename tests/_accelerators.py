@@ -1,7 +1,9 @@
 """Accelerator gates and public hardware-probe mocks shared by tests."""
 
 import importlib.util
+import subprocess
 import sys
+import textwrap
 from collections.abc import Iterator
 from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
@@ -283,3 +285,38 @@ def mock_triton_driver(
         get_current_target=lambda: SimpleNamespace(backend=backend, arch=arch),
     )
     monkeypatch.setattr(triton.runtime, "driver", SimpleNamespace(active=driver))
+
+
+def run_without_triton(script: str, *args: str) -> None:
+    """Execute ``script`` in a fresh Python subprocess with Triton imports blocked."""
+    prefix = textwrap.dedent(
+        """
+        import builtins as _builtins
+        import importlib.util as _importlib_util
+        import sys as _sys
+
+        _original_import = _builtins.__import__
+        _original_find_spec = _importlib_util.find_spec
+
+        def _without_triton(name, *import_args, **import_kwargs):
+            if name == "triton" or name.startswith("triton."):
+                raise ModuleNotFoundError("Triton intentionally unavailable", name="triton")
+            return _original_import(name, *import_args, **import_kwargs)
+
+        def _find_spec(name, *spec_args, **spec_kwargs):
+            if name == "triton" or name.startswith("triton."):
+                return None
+            return _original_find_spec(name, *spec_args, **spec_kwargs)
+
+        _builtins.__import__ = _without_triton
+        _importlib_util.find_spec = _find_spec
+        """
+    )
+    suffix = '\nassert "triton" not in _sys.modules\n'
+    result = subprocess.run(
+        [sys.executable, "-c", prefix + textwrap.dedent(script) + suffix, *args],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr

@@ -25,7 +25,7 @@ from torch._inductor.custom_graph_pass import (
     CustomPassBase,
 )
 
-from piper_kernels.weights._dispatch import package_source_digest
+from piper_kernels._source_hash import package_source_digest
 
 _PRE_GRAD_PASS = "pre_grad_custom_pass"
 _POST_GRAD_PRE_PASS = "post_grad_custom_pre_pass"

@@ -4,13 +4,12 @@ from __future__ import annotations
 
 import io
 import re
-import subprocess
 import sys
 
 import pytest
 import torch
 import triton
-from _accelerators import convrot_int8_w8a8_available, rdna4_available
+from _accelerators import convrot_int8_w8a8_available, rdna4_available, run_without_triton
 from _compile_capture import TargetCapturePass
 from _nvidia_resources import capture_cuda_spill_stores
 from torch._dynamo.testing import CompileCounterWithBackend
@@ -551,50 +550,29 @@ def test_public_convrot_trellis_linear_contract_and_triton_free_cpu() -> None:
         convrot_trellis_linear(x, torch.randn(8, 64, dtype=torch.bfloat16))  # type: ignore[arg-type]
 
     script = """
-import builtins
-import importlib.util
-import sys
+        import torch
+        from torch.nn import functional as F
 
-original_import = builtins.__import__
-original_find_spec = importlib.util.find_spec
+        from piper_kernels.linear.convrot import convrot_int8_linear
+        from piper_kernels.linear.convrot.trellis import convrot_trellis_linear, reference
+        from piper_kernels.weights.convrot.trellis import ConvRotTrellisTensor
 
-def without_triton(name, *args, **kwargs):
-    if name == "triton" or name.startswith("triton."):
-        raise ModuleNotFoundError("Triton intentionally unavailable", name="triton")
-    return original_import(name, *args, **kwargs)
-
-def find_spec(name, *args, **kwargs):
-    if name == "triton" or name.startswith("triton."):
-        return None
-    return original_find_spec(name, *args, **kwargs)
-
-builtins.__import__ = without_triton
-importlib.util.find_spec = find_spec
-
-import torch
-from torch.nn import functional as F
-
-from piper_kernels.linear.convrot import convrot_int8_linear
-from piper_kernels.linear.convrot.trellis import convrot_trellis_linear, reference
-from piper_kernels.weights.convrot.trellis import ConvRotTrellisTensor
-
-torch.manual_seed(149)
-bs = torch.randint(0, 256, (8, 4, 9), dtype=torch.uint8)
-sc = torch.full((8, 4), 0.5, dtype=torch.float8_e4m3fn)
-scale = torch.full((8, 1), 0.05, dtype=torch.float32)
-weight = ConvRotTrellisTensor.from_quantized(
-    bs, sc, scale, block_size=16, group_size=16, logical_dtype=torch.bfloat16
-)
-x = torch.randn(3, 64, dtype=torch.bfloat16)
-bias = torch.randn(8, dtype=torch.float32)
-out = convrot_trellis_linear(x, weight, bias)
-expected = reference.linear_a16(x, bs, sc, scale, None, bias, 16, 16)
-assert torch.equal(out, expected)
-assert torch.equal(F.linear(x, weight, bias), expected)
-assert torch.equal(convrot_int8_linear(x, weight, bias), expected)
-assert "triton" not in sys.modules
-"""
-    subprocess.run([sys.executable, "-c", script], check=True)
+        torch.manual_seed(149)
+        bs = torch.randint(0, 256, (8, 4, 9), dtype=torch.uint8)
+        sc = torch.full((8, 4), 0.5, dtype=torch.float8_e4m3fn)
+        scale = torch.full((8, 1), 0.05, dtype=torch.float32)
+        weight = ConvRotTrellisTensor.from_quantized(
+            bs, sc, scale, block_size=16, group_size=16, logical_dtype=torch.bfloat16
+        )
+        x = torch.randn(3, 64, dtype=torch.bfloat16)
+        bias = torch.randn(8, dtype=torch.float32)
+        out = convrot_trellis_linear(x, weight, bias)
+        expected = reference.linear_a16(x, bs, sc, scale, None, bias, 16, 16)
+        assert torch.equal(out, expected)
+        assert torch.equal(F.linear(x, weight, bias), expected)
+        assert torch.equal(convrot_int8_linear(x, weight, bias), expected)
+    """
+    run_without_triton(script)
 
 
 def test_copy_and_pin_contracts() -> None:

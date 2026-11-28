@@ -5,8 +5,11 @@ from typing import Any
 
 import torch
 
-from piper_kernels.linear._dispatch import apply_linear_autocast, bind_linear_arguments
-from piper_kernels.linear.convrot.int8._functional import validate_linear_operands
+from piper_kernels.linear._dispatch import (
+    apply_linear_autocast,
+    bind_linear_arguments,
+    validate_linear_operands,
+)
 from piper_kernels.weights._views import require_untransposed
 from piper_kernels.weights.convrot.trellis import ConvRotTrellisTensor
 from piper_kernels.weights.convrot.trellis.tensor import (

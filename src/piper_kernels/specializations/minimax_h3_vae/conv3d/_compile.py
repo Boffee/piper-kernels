@@ -53,12 +53,49 @@ def _bind_python_call(
 
 
 def _bind_conv(node: torch.fx.Node) -> dict[str, Argument] | None:
-    if node.target is not _CONV:
+    """Bind positional, keyword, and defaulted arguments on ``convrot_int8_conv3d``."""
+    if node.op != "call_function" or node.target is not _CONV:
         return None
-    # Keep Conv3D compile-option imports decoupled from piper_kernels.linear.
-    from piper_kernels.linear import _compile_fx as linear_fx  # noqa: PLC0415
+    schema = _CONV._schema
+    positional = [arg for arg in schema.arguments if not arg.kwarg_only]
+    if len(node.args) > len(positional):
+        return None
+    allowed = {arg.name for arg in schema.arguments}
+    if not set(node.kwargs).issubset(allowed):
+        return None
+    values: dict[str, Argument] = {}
+    for index, arg in enumerate(positional):
+        if index < len(node.args):
+            if arg.name in node.kwargs:
+                return None
+            values[arg.name] = node.args[index]
+    values.update(node.kwargs)
+    for arg in schema.arguments:
+        if arg.name not in values:
+            if not arg.has_default_value():
+                return None
+            default = arg.default_value
+            if str(arg.real_type).startswith("ScalarType") and isinstance(default, int):
+                continue
+            values[arg.name] = default
+    return values
 
-    return linear_fx.bind_call(node, _CONV)
+
+def _emit_op_call(
+    graph: torch.fx.Graph,
+    target: torch._ops.OpOverload,
+    values: Mapping[str, Argument],
+) -> torch.fx.Node:
+    args: list[Argument] = []
+    kwargs: dict[str, Argument] = {}
+    for index, argument in enumerate(target._schema.arguments):
+        if argument.name not in values:
+            continue
+        if argument.kwarg_only or len(args) < index:
+            kwargs[argument.name] = values[argument.name]
+        else:
+            args.append(values[argument.name])
+    return graph.call_function(target, tuple(args), kwargs)
 
 
 def _method(node: object, name: str) -> torch.fx.Node | None:
@@ -214,11 +251,9 @@ def fuse_conv3d(graph: torch.fx.Graph) -> None:
             output, values["residual"] = residual
         if target is _CONV and residual is None:
             continue
-        from piper_kernels.linear import _compile_fx as linear_fx  # noqa: PLC0415
-
         # A residual may have been produced after the convolution in graph order.
         with graph.inserting_before(output):
-            replacement = linear_fx.call_in_schema_order(graph, target, values)
+            replacement = _emit_op_call(graph, target, values)
         replacement.meta = output.meta.copy()
         replacement.meta.pop("eager_input_vals", None)
         output.replace_all_uses_with(replacement)
