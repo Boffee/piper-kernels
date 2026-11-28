@@ -216,12 +216,12 @@ class ConvRotInt8Tensor(FSDPWeightMixin, UpdatableWeightMixin, QuantizedWeight):
         weights (16 to 256). With ``row_widths=None``, ``bitstreams`` is uint8
         ``[out, in / T, bytes]``, where the bytes per block set the rate: 2 to 6
         bits per weight. With ``row_widths`` (uint8 ``[out]``), rows may use
-        different rates in ``[ceil(2·T/8), floor(6·T/8)]`` bytes per block and
-        ``bitstreams`` is 1-D uint8 holding the concatenated rows
+        different 4-byte-aligned rates in ``[ceil(2·T/32)·4 + 4, floor(6·T/32)·4 + 4]``
+        bytes per block and ``bitstreams`` is 1-D uint8 holding the concatenated rows
         (``(in / T) · sum(row_widths)`` bytes at minimum; both row-width bounds
-        and bitstream capacity are caller preconditions). ``block_scales`` is FP8
-        E4M3 ``[out, in / T]``, and ``scale`` is the FP32 row scale, ``[out]`` or
-        ``[out, 1]``. The streams already hold the weight rotated for
+        and bitstream capacity are caller preconditions). ``block_scales`` is uint8
+        UE4M4 ``[out, in / T]`` (pre-scaled multipliers), and ``scale`` is the FP32 row
+        scale, ``[out]`` or ``[out, 1]``. The streams already hold the weight rotated for
         ``group_size``, so decoding produces its INT8 values without rotating;
         contiguous ``scale`` storage is reused. Decoding is exact by
         construction, so every backend produces the same INT8 values. It requires a

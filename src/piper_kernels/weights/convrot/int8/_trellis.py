@@ -67,13 +67,13 @@ def convert(
     """Decode one trellis-coded matrix into ``(qdata, scale)``.
 
     With ``row_widths=None``, ``bitstreams`` is uint8 ``[out, blocks, bytes]`` and
-    the rate comes from its trailing dimension (including 2 wrap guard bytes). With
+    the rate comes from its trailing dimension (including 4 wrap guard bytes). With
     ``row_widths`` (uint8 ``[out]``), ``bitstreams`` is 1-D uint8 holding concatenated
-    blocks-per-row streams per row (each block storing ``row_widths[r]`` bytes including
-    2 wrap guard bytes) and ``block_scales`` is 2-D float8_e4m3fn ``[out, blocks]``.
-    Without ``out``, ``qdata`` is new storage and ``scale`` is the supplied row scale
-    reused when contiguous. With ``out``, both are written in place, and
-    ``block_size`` defaults to the output width over the blocks per row.
+    blocks-per-row streams per row (each block storing ``row_widths[r]`` bytes, a
+    multiple of 4 including 4 wrap guard bytes) and ``block_scales`` is 2-D uint8 UE4M4
+    ``[out, blocks]``. Without ``out``, ``qdata`` is new storage and ``scale`` is the
+    supplied row scale reused when contiguous. With ``out``, both are written in place,
+    and ``block_size`` defaults to the output width over the blocks per row.
     """
     rows, blocks_per_row, resolved_block_size, row_scale, layout = _validate_inputs(
         bitstreams,
@@ -109,7 +109,7 @@ def convert(
 
         decode_variable_rows_int8_out(
             bitstreams.contiguous(),
-            block_scales.contiguous().view(torch.uint8),
+            block_scales.contiguous(),
             row_widths.contiguous(),
             resolved_block_size,
             qdata,
@@ -119,7 +119,7 @@ def convert(
 
         decode_int8_out(
             bitstreams.contiguous().view(rows * blocks_per_row, layout.bytes_per_block),
-            block_scales.contiguous().view(torch.uint8).view(-1),
+            block_scales.contiguous().view(-1),
             layout,
             qdata,
         )

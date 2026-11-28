@@ -9,27 +9,28 @@ INT8 storage. This README owns the format and its encoder; the
 [weights guide](../../../docs/weights.md#encode-execute-and-decode-trellis-coded-weights)
 shows the API.
 
-The code is QTIP's bitshift trellis with its 1MAD code ([Tseng et al., 2024,
-arXiv:2406.11235](https://arxiv.org/abs/2406.11235)). It is tail-biting, has one
-FP8 scale and two wrap guard bytes per block, and supports variable rates.
+The code is a 24-bit zero-increment bitshift trellis (`0x009E3779`, derived from QTIP's
+1MAD code, [Tseng et al., 2024, arXiv:2406.11235](https://arxiv.org/abs/2406.11235)). It
+is tail-biting, stores one unsigned E4M4 pre-scaled multiplier (`UE4M4`) and four trailing
+wrap guard bytes per 4-byte-aligned block, and supports variable rates.
 
 ## Stored tensors
 
 A logical `[out, in]` weight, already rotated for its ConvRot group size, is cut
 into blocks of `T = block_size` consecutive weights of a row. Each block is one
-tail-biting trellis sequence (QTIP's `T`) with its own scale and two trailing
-wrap guard bytes (copies of bytes `0` and `1`), the same block unit GGUF and
-NVFP4 use. `TrellisStorage` holds the tensors and the block size:
+tail-biting trellis sequence (QTIP's `T`) with its own pre-scaled UE4M4 multiplier
+and four trailing wrap guard bytes (copies of bytes `0..3`), the same block unit GGUF
+and NVFP4 use. `TrellisStorage` holds the tensors and the block size:
 
 | Tensor | Shape | Dtype | Meaning |
 |---|---|---|---|
-| `bitstreams` | `[out, in / T, bytes]` | uint8 | Little-endian block bitstream (`code_bytes + 2` guard bytes) |
-| `block_scales` | `[out, in / T]` | float8_e4m3fn | One scale per block |
+| `bitstreams` | `[out, in / T, bytes]` | uint8 | Little-endian block bitstream (`code_bytes + 4` guard bytes, 4B-aligned) |
+| `block_scales` | `[out, in / T]` | uint8 | One pre-scaled UE4M4 multiplier (`block_scale * R`) per block |
 | `scale` | `[out]` or `[out, 1]` | float32 | Row scale, the ConvRot INT8 `scale` unchanged |
 
 The stored bytes per block set the rate: each block stores
-`code_bytes = bytes - 2` payload code bytes (`B = 8 · (bytes - 2)` code bits)
-plus 2 trailing guard bytes. Besides the tensors, a checkpoint needs only the
+`code_bytes = bytes - 4` payload code bytes (a multiple of 4, `B = 8 · (bytes - 4)`
+code bits) plus 4 trailing guard bytes. Besides the tensors, a checkpoint needs only the
 block size `T`, the ConvRot group size, and the logical dtype; the last two are
 stored for ConvRot INT8 already. Because each tensor's rate comes from its own
 shape, rates can differ between tensors.
@@ -38,8 +39,8 @@ shape, rates can differ between tensors.
 `copy_from_trellis_` also accept a variable-row layout via `row_widths`
 (`uint8 [out]`): `bitstreams` becomes 1-D `uint8 [total_bytes]`, storing each row
 `r`'s `in / T` blocks of `row_widths[r]` stored bytes back-to-back with row byte
-offsets `(in / T) · prefix_sum(row_widths)`. Each row width must lie in
-`[⌈2·T / 8⌉ + 2, ⌊6·T / 8⌋ + 2]` and `(in / T) · sum(row_widths)` must fit within
+offsets `(in / T) · prefix_sum(row_widths)`. Each row width must be a multiple of 4 in
+`[⌈2·T / 32⌉·4 + 4, ⌊6·T / 32⌋·4 + 4]` and `(in / T) · sum(row_widths)` must fit within
 `bitstreams.numel()`; both are caller preconditions (no host readback or
 synchronization at decode time). `"convrot_trellis"` MoE 2-D and 1-D
 variable-row slabs follow the same per-slot `row_widths` bounds and require
@@ -52,84 +53,88 @@ and `resolve_layout` alongside `TrellisStorage`.
 ## Decoding a block
 
 A block's `B` code bits are stored little-endian (`bit 0` is the LSB of byte `0`),
-and bytes `[code_bytes, code_bytes + 1]` duplicate bytes `[0, 1]` so every
-16-bit window reads linearly without modulo wrap-around logic.
+and bytes `[code_bytes, code_bytes + 3]` duplicate bytes `[0, 3]` so every
+16-bit window and aligned `uint32` pair reads linearly without modulo wrap-around logic.
 
 1. **Step widths.** Weight `t` (from 0) shifts in `k_t` bits: `step_bits`, plus one
    at `w = B - step_bits·T` evenly spaced steps, where `step_bits = ⌊B/T⌋` and
-   `k_t = step_bits + ⌊(t+1)·w/T⌋ - ⌊t·w/T⌋`. For example, 141-code-byte
-   (143-stored-byte) blocks of 256 weights (`B = 1128`) have 104 5-bit steps among
-   152 4-bit ones.
+   `k_t = step_bits + ⌊(t+1)·w/T⌋ - ⌊t·w/T⌋`. For example, 140-code-byte
+   (144-stored-byte) blocks of 256 weights (`B = 1120`) have 96 5-bit steps among
+   160 4-bit ones.
 2. **States.** Weight `t`'s 16-bit state `s_t` is the linear little-endian window
    of bits `o_t, o_t + 1, …, o_t + 15` (with `bits 0..15` mapped from LSB to MSB)
    at `o_t = k_1 + … + k_t = step_bits·t + ⌊(t+1)·w/T⌋`. Consecutive states share
    `16 - k_t` bits, which is what makes this a trellis; trailing guard bytes
    handle tail-biting boundary windows seamlessly.
-3. **Code.** `x = (34038481·s_t + 76625530) mod 2^32`, and the numerator `n_t` is the
-   sum of `x`'s four bytes minus 510, an integer in `[-510, 510]`. The code value
-   `n_t / 147.8` is approximately standard normal.
-4. **Dequantization & INT8 decoding.** With `R` the FP32 value `0x1.bb688ep-8`
-   nearest `1 / 147.800537109375`, execution uses one of two exact paths:
+3. **Code.** `x = (0x009E3779 · s_t) mod 2^32`, and the numerator `n_t` is the
+   sum of `x`'s four bytes minus 510, an integer in `[-510, 510]`. Because the multiplier
+   has 24 bits and increment `0`, AMD RDNA4 computes `x` and `n_t` in two native ISA
+   instructions (`v_mul_u32_u24` + `v_sad_u8`).
+4. **Dequantization & INT8 decoding.** `block_scales` stores unsigned E4M4 codes
+   (bias 15) representing the pre-scaled multiplier `M_b = block_scale · R` directly
+   (`0 -> 0.0`, `c ∈ 1..255 -> 2^(e - 15) · (1 + m / 16)`, i.e.
+   `bitcast_f32((c << 19) + ((127 - 15) << 23))`, all 256 byte values finite). Execution
+   uses one of two exact paths:
 
    - **Continuous block-scaled FP32** (small-batch linear A16 with `M <= 4`, or
      `M <= 8` on AMD RDNA4, all batches on targets without an optimized ConvRot
      INT8 W8A8 backend such as CPU or SM70, MoE A16, and
      `ConvRotTrellisTensor.dequantize()`): skips per-weight INT8 rounding and
-     accumulates `x_t · n_t` per block before multiplying once by `fp32(block_scale · R)`
+     accumulates `x_t · n_t` per block before multiplying once by `fp32(M_b)`
      and applying `scale`.
    - **Prescaled rounded INT8** (large-batch W8A8 linear with an INT8 backend at
      `M >= 5`, or `M >= 9` on AMD RDNA4, MoE prefill, and
      `ConvRotInt8Tensor.from_trellis` / `copy_from_trellis_`):
-     `q_t = clamp(round_half_even(fp32(n_t) · fp32(block_scale · R)), -127, 127)` in
+     `q_t = clamp(round_half_even(fp32(n_t) · fp32(M_b)), -127, 127)` in
      the rotated basis, as for any ConvRot INT8 weight.
 
 Products are single IEEE FP32 multiplies of exactly representable values, so CUDA,
-HIP, and the PyTorch reference match by construction. Tests verify little-endian
-bitstreams, decoding, `ConvRotTrellisTensor` linear execution, and
+HIP, and the PyTorch reference match by construction (all `256` `UE4M4` byte codes are
+finite non-negative multipliers with no NaN or Inf encodings). Tests verify
+little-endian bitstreams, decoding, `ConvRotTrellisTensor` linear execution, and
 `piper_kernels.moe` `"convrot_trellis"` execution live on AMD Radeon RX 9070 XT
-(`gfx1201`) and CPU for the RDNA4 optimizations (with prior live verification on
-NVIDIA RTX 5090 `sm120` on the shared CUDA schedule) and offline zero-spill compile +
-PTX/AMDGCN inspection across NVIDIA `sm70`, `sm75`, `sm80`, `sm86`, `sm89`, and `sm120`
-and AMD `gfx942`, `gfx1100`, `gfx1151`, `gfx1200`, and `gfx1201`. Live NVIDIA (after
-the RDNA4 refactor), non-RDNA4 AMD GPUs, multi-GPU, and Windows execution remain
-unexercised locally on this branch.
-Scales must not be NaN encodings (`0x7F`, `0xFF`); this is a caller precondition, not
-a runtime check.
+(`gfx1201`) and CPU, plus offline zero-spill compile and PTX/AMDGCN inspection across
+NVIDIA `sm70`, `sm75`, `sm80`, `sm86`, `sm89`, and `sm120` and AMD `gfx942`,
+`gfx1100`, `gfx1151`, `gfx1200`, and `gfx1201`. Live NVIDIA (v3 encoder/runtime),
+non-RDNA4 AMD GPUs, multi-GPU, and Windows execution remain unexercised locally.
 
 ## Layout limits
 
 | Value | Supported | Why |
 |---|---|---|
-| Block size `T` | 16 to 256 | A 16-bit window never crosses more than 2 guard bytes; one decode tile covers a block |
-| Code bits per block `B` | Whole bytes from `2·T` to `6·T` bits (`bytes = B/8 + 2`) | 2- to 6-bit steps plus 2 trailing wrap guard bytes |
+| Block size `T` | 16 to 256 | A 16-bit window fits well within 4 guard bytes; one decode tile covers a block |
+| Code bits per block `B` | Multiples of 32 bits from `⌈2·T/32⌉·32` to `⌊6·T/32⌋·32` (`bytes = B/8 + 4`) | 2- to 6-bit steps in 4-byte-aligned blocks plus 4 trailing wrap guard bytes |
 
-Whole bytes cost at most 1/32 bit per weight of rate granularity at `T = 256`, and
-let the rate come from the tensor shape instead of more metadata.
+Four-byte alignment costs at most `1/8` bit per weight of rate granularity at `T = 256`,
+lets the rate come from the tensor shape instead of extra metadata, and eliminates dynamic
+byte alignment and per-word bounds masks on uniform aligned `(w0, w1)` loads.
 
 The block size must divide the weight's input width. The encoder chooses the
 largest multiple of 16 up to 256 that divides it: 256 for most widths, 224 for 2688.
 
 ## Encoding
 
-`TrellisStorage.from_hp(weight, group_size=..., bits_per_weight=...)` (or an exact
-whole-byte stored `bytes_per_block=...` in place of `bits_per_weight`) rotates the
+`TrellisStorage.from_hp(weight, group_size=..., bits_per_weight=...)` (or a
+4-byte-aligned `bytes_per_block=...` in place of `bits_per_weight`) rotates the
 weight in FP32 and encodes each block. When using `bits_per_weight`, the rate
-counts each block's 2 trailing wrap guard bytes and 1 FP8 scale (24 bits overhead):
-a block of `T` weights allocates `⌊bits_per_weight · T⌋ - 24` bits, rounded down to
-whole code bytes, plus 2 guard bytes. On `T = 256`, valid `bits_per_weight` spans
-`2.09375` to `6.09375`: at 4.5 bits per weight a block stores 141 code bytes + 2
-guard bytes = 143 stored bytes (`bytes_per_block=143`), 4- and 5-bit steps; at 3.5
-it stores 109 code bytes + 2 guard bytes = 111 stored bytes, 3- and 4-bit steps; at
-2.5 it stores 77 code bytes + 2 guard bytes = 79 stored bytes, 2- and 3-bit steps.
+counts each block's 4 trailing wrap guard bytes and 1 UE4M4 scale (40 bits overhead):
+a block of `T` weights allocates `⌊bits_per_weight · T⌋ - 40` bits, rounded down to
+a multiple of 32 bits, plus 4 guard bytes. On `T = 256`, valid `bits_per_weight` spans
+`2.15625` to `6.15625`: at `4.53125` bits per weight (`bytes_per_block=144`) a block
+stores 140 code bytes + 4 guard bytes (`4.5` allocates 136 code bytes + 4 guard bytes =
+`140` stored bytes), 4- and 5-bit steps; at `3.53125` (`112` stored bytes) it stores 108
+code bytes + 4 guard bytes, 3- and 4-bit steps; at `2.53125` (`80` stored bytes) it
+stores 76 code bytes + 4 guard bytes, 2- and 3-bit steps.
 
 The [encoder](_encoder.py) reverses step order into the Gluon Viterbi solver so
 its native left-shift transitions produce exact little-endian walks, then packs
-little-endian bitstreams with 2 trailing wrap guard bytes and minimizes squared error
+little-endian bitstreams with 4 trailing wrap guard bytes and minimizes squared error
 in the rotated basis. Without calibration data, Stage 1 analytically estimates
 per-block scales from a Bennett 1MAD + tail-clipping proxy and selects each
 row's scale across 29 multipliers. Stage 2 runs a cost-only 12-bit Viterbi check over
-the 3 nearest E4M3 block scales. Stage 3 then runs one tail-biting 16-bit Viterbi pass
-and refits each block's E4M3 scale in FP32. The module docstring describes each stage.
+the 5 nearest UE4M4 block multipliers (`radius=2`). Stage 3 then runs one tail-biting
+16-bit Viterbi pass and refits each block's UE4M4 multiplier in FP32 across 33 nearby
+candidates. The module docstring describes each stage.
 
 When `hessian` is passed (raw unrotated `H [in, in]` or a pre-factored
 `TrellisHessian`), `TrellisHessian.from_hessian` symmetrizes `H`, rotates it in FP64
@@ -138,10 +143,11 @@ into the ConvRot basis (`M^T H M`), adds `damping * mean(diag_pos) * I` (retried
 triangular FP32 feedback matrix (`feedback[e:, s:e] = L[e:, s:e] @ L[s:e, s:e]^{-1}`).
 The encoder fixes `scale` once across each rotated row and sweeps blocks from right
 to left, propagating `(W_orig - W_hat_b) @ feedback[s:e, :s]` into earlier blocks
-before selecting each block's FP8 scale and Viterbi walk.
+before selecting each block's UE4M4 multiplier and Viterbi walk.
 
-On seeded BF16 Gaussian rows (`48 × 1024`, `group_size=256`), which ConvRot-rotated
-weights resemble, the weight SQNR is:
+On seeded BF16 Gaussian rows (`48 × 1024`, `group_size=256`) under the prior 1MAD/E4M3
+layout (v3 adds 16 bits/block overhead, `+0.0625` bpw at `T = 256`, with 4-bit `UE4M4`
+mantissas), reference weight SQNR is:
 
 | Bits per weight (total) | 2.09 | 2.5 | 3.09 | 3.5 | 4.09 | 4.5 | 5.5 | 6.09 |
 |---|---|---|---|---|---|---|---|---|
@@ -156,12 +162,13 @@ post-rotation outliers remain bounded by 1MAD's ~3.2σ tail range.
 [`triton.py`](triton.py) decodes a tile of 4 blocks per program (2 warps, or 1 warp
 on AMD RDNA4) via one unified little-endian kernel (`decode_int8_kernel` /
 `decode_slots_int8_kernel`). Each 4-step group aligns to 32-bit little-endian words
-(`w0`, `w1`, and `w2` only when `code_bytes > 5 · T / 8` or `variable_rows=True`),
-extracts 16-bit windows by pure shift-and-mask (2-word `uint64` shifts up to 5.0
-code bpw, 3-word above), computes 1MAD byte sums (`dp4a.s32.u32` via
-[`_nvidia/isa.py`](_nvidia/isa.py) on CUDA and `v_sad_u8` via [`_amd/isa.py`](_amd/isa.py)
-on AMD RDNA4, with pure-Triton byte masking on other targets), and either rounds to
-packed 4x INT8 or writes unrounded block-scaled FP32. Power-of-2 block sizes specialize away
+(`w0`, `w1`, and `w2` only when `code_bytes > 5 · T / 8` or `variable_rows=True`, with
+unmasked aligned `(w0, w1)` loads on uniform aligned streams), extracts 16-bit windows
+and computes 1MAD byte sums (`dp4a.s32.u32` via [`_nvidia/isa.py`](_nvidia/isa.py) on
+CUDA, `packed32` `v_alignbit_b32 + 3× v_bfe_u32` + `v_mul_u32_u24 + v_sad_u8` via
+[`_amd/isa.py`](_amd/isa.py) on AMD RDNA4 for `code_bytes <= 5 · T / 8`, and pure-Triton
+byte masking elsewhere), decodes pre-scaled UE4M4 multipliers via 2 portable integer
+ops, and either rounds to packed 4x INT8 or writes unrounded block-scaled FP32. Power-of-2 block sizes specialize away
 runtime integer division, and one compiled kernel serves uniform rates (and one serves
 variable rows).
 
@@ -179,7 +186,7 @@ block-scaled accumulation, reaching **896 GB/s** (`0.0366 ms`) cold-L2 on
 The [persistent Gluon forward](_nvidia/gluon_forward.py) runs all steps of a batch in one
 launch, packing two rows per 32-bit word (`FP16x2`) in registers and shared memory
 with normalized weights `(w / row_scale) · 0.03125`. Rows are sorted and bucket-padded
-by bitwise E4M3 block scale so every CTA decodes states once for all its rows and
+by bitwise UE4M4 block multiplier so every CTA decodes states once for all its rows and
 writes coalesced `uint16` backpointer pairs; a Triton traceback kernel reconstructs
 walks. It requires an NVIDIA SM80+ GPU with 99 KiB of opt-in shared memory per CTA and
 Triton 3.9+, and its inline PTX is NVIDIA-only.

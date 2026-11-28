@@ -300,11 +300,10 @@ def _build_shared_arena_moe_and_kv(
 
     def _pack_1d_proj(out_dim: int, in_features: int, block_size: int) -> tuple[Any, ...]:
         in_blocks = in_features // block_size
-        low_b = (2 * block_size + 7) // 8
-        high_b = (6 * block_size) // 8
-        rw = torch.randint(
-            low_b, high_b + 1, (num_experts, out_dim), dtype=torch.uint8, generator=gen
-        )
+        low_b = ((2 * block_size + 31) // 32) * 4 + 4
+        high_b = ((6 * block_size) // 32) * 4 + 4
+        choices = torch.arange(low_b, high_b + 1, 4, dtype=torch.uint8)
+        rw = choices[torch.randint(0, choices.numel(), (num_experts, out_dim), generator=gen)]
         totals = [int(rw[slot].sum().item()) * in_blocks for slot in range(num_experts)]
         offsets: list[int] = []
         chunks: list[torch.Tensor] = []
@@ -314,11 +313,9 @@ def _build_shared_arena_moe_and_kv(
             chunks.append(torch.randint(0, 256, (total,), dtype=torch.uint8, generator=gen))
             chunks.append(torch.full((13,), 0xA5, dtype=torch.uint8))
             cursor += total + 13
-        bs = (
-            (torch.rand((num_experts, out_dim, in_blocks), generator=gen) * 0.25 + 0.05)
-            .to(torch.float8_e4m3fn)
-            .to(device)
-        )
+        bs = torch.randint(
+            0x38, 0x60, (num_experts, out_dim, in_blocks), dtype=torch.uint8, generator=gen
+        ).to(device)
         scale = (torch.rand((num_experts, out_dim), generator=gen) * 0.02 + 0.005).to(device)
         return (
             torch.cat(chunks),

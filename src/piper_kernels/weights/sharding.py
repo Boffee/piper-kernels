@@ -72,9 +72,9 @@ def _validate_trellis_row_widths(
         if widths_cpu.numel() > 0:
             low = int(widths_cpu.min().item())
             high = int(widths_cpu.max().item())
-            if low < min_bytes or high > max_bytes:
+            if low < min_bytes or high > max_bytes or bool((widths_cpu % 4 != 0).any()):
                 raise ValueError(
-                    f"trellis variable-row widths for block size {size} must lie in "
+                    f"trellis variable-row widths for block size {size} must be multiples of 4 in "
                     f"[{min_bytes}, {max_bytes}] bytes, got [{low}, {high}]"
                 )
     return widths_cpu

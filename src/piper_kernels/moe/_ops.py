@@ -417,13 +417,13 @@ def _validate_trellis_projection(
 
     if qdata.dtype is not torch.uint8:
         raise ValueError(f"ConvRot Trellis MoE {name}_qdata must be uint8, got {qdata.dtype}")
-    if block_scales.dtype is not torch.float8_e4m3fn or tuple(block_scales.shape) != (
+    if block_scales.dtype is not torch.uint8 or tuple(block_scales.shape) != (
         num_slots,
         out_features,
         expected_blocks,
     ):
         raise ValueError(
-            f"ConvRot Trellis MoE {name}_block_scales must be float8_e4m3fn with shape "
+            f"ConvRot Trellis MoE {name}_block_scales must be uint8 with shape "
             f"{(num_slots, out_features, expected_blocks)}, "
             f"got {block_scales.dtype} {tuple(block_scales.shape)}"
         )

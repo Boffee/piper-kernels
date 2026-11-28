@@ -8,16 +8,16 @@ from piper_kernels.trellis import TrellisLayout, resolve_block_size, resolve_lay
 
 LAYOUTS = [
     TrellisLayout(256, 512),
-    TrellisLayout(256, 632),
+    TrellisLayout(256, 640),
     TrellisLayout(256, 768),
-    TrellisLayout(256, 888),
-    TrellisLayout(256, 1144),
-    TrellisLayout(224, 1000),
-    TrellisLayout(256, 1400),
+    TrellisLayout(256, 896),
+    TrellisLayout(256, 1120),
+    TrellisLayout(224, 992),
+    TrellisLayout(256, 1408),
     TrellisLayout(256, 1536),
     TrellisLayout(200, 1088),
     TrellisLayout(16, 32),
-    TrellisLayout(16, 56),
+    TrellisLayout(16, 64),
 ]
 
 
@@ -42,18 +42,18 @@ def test_state_offsets_accumulate_later_step_widths(layout: TrellisLayout) -> No
 
 
 def test_rate_follows_from_the_stored_bytes() -> None:
-    layout = TrellisLayout.from_storage(256, 143)
+    layout = TrellisLayout.from_storage(256, 144)
 
-    assert layout == TrellisLayout(256, 1128)
+    assert layout == TrellisLayout(256, 1120)
     assert (layout.step_bits, layout.num_wide_steps, layout.code_bytes, layout.bytes_per_block) == (
         4,
-        104,
-        141,
-        143,
+        96,
+        140,
+        144,
     )
-    assert layout.compute_step_widths().count(5) == 104
-    assert TrellisLayout.from_storage(256, 66) == TrellisLayout(256, 512)
-    assert TrellisLayout.from_storage(256, 194) == TrellisLayout(256, 1536)
+    assert layout.compute_step_widths().count(5) == 96
+    assert TrellisLayout.from_storage(256, 68) == TrellisLayout(256, 512)
+    assert TrellisLayout.from_storage(256, 196) == TrellisLayout(256, 1536)
     assert TrellisLayout(256, 1536).step_bits == 6
     assert TrellisLayout(256, 1536).num_wide_steps == 0
 
@@ -61,20 +61,22 @@ def test_rate_follows_from_the_stored_bytes() -> None:
 @pytest.mark.parametrize(
     ("arguments", "message"),
     [
-        ((15, 48), "hold 16 to 256 weights, got 15"),
-        ((257, 1032), "hold 16 to 256 weights, got 257"),
-        ((256, 504), "take 64 to 192 whole code bytes"),
-        ((256, 1544), "take 64 to 192 whole code bytes"),
-        ((256, 1145), "take 64 to 192 whole code bytes"),
+        ((15, 64), "hold 16 to 256 weights, got 15"),
+        ((257, 1024), "hold 16 to 256 weights, got 257"),
+        ((256, 480), "take 64 to 192 code bytes in multiples of 4"),
+        ((256, 1568), "take 64 to 192 code bytes in multiples of 4"),
+        ((256, 1128), "take 64 to 192 code bytes in multiples of 4"),
     ],
 )
 def test_layout_rejects_unsupported_rates(arguments: tuple[int, int], message: str) -> None:
     with pytest.raises(ValueError, match=message):
         TrellisLayout(*arguments)
-    with pytest.raises(ValueError, match="take 64 to 192 whole code bytes"):
-        TrellisLayout.from_storage(256, 65)
-    with pytest.raises(ValueError, match="take 64 to 192 whole code bytes"):
-        TrellisLayout.from_storage(256, 195)
+    with pytest.raises(ValueError, match="take 64 to 192 code bytes in multiples of 4"):
+        TrellisLayout.from_storage(256, 64)
+    with pytest.raises(ValueError, match="take 64 to 192 code bytes in multiples of 4"):
+        TrellisLayout.from_storage(256, 143)
+    with pytest.raises(ValueError, match="take 64 to 192 code bytes in multiples of 4"):
+        TrellisLayout.from_storage(256, 200)
 
 
 def test_layout_requires_integers() -> None:
@@ -83,7 +85,7 @@ def test_layout_requires_integers() -> None:
     with pytest.raises(TypeError, match="bytes_per_block must be an integer"):
         TrellisLayout.from_storage(256, True)  # type: ignore[arg-type]
     with pytest.raises(TypeError, match="bytes_per_block must be an integer"):
-        TrellisLayout.from_storage(256, 143.0)  # type: ignore[arg-type]
+        TrellisLayout.from_storage(256, 144.0)  # type: ignore[arg-type]
 
 
 @pytest.mark.parametrize("bad_width", [False, 256.0])

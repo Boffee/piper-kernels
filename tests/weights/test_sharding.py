@@ -67,7 +67,7 @@ def _trellis_weight(
     block_size=64,
     group_size=64,
     variable_rows=False,
-    widths=(18, 22, 26, 34, 42, 50),
+    widths=(20, 24, 28, 36, 44, 52),
     extra_tail_bytes=0,
     dtype=torch.bfloat16,
     device="cpu",
@@ -75,8 +75,8 @@ def _trellis_weight(
 ):
     generator = torch.Generator().manual_seed(seed)
     blocks_per_row = features // block_size
-    block_scales = (torch.rand(rows, blocks_per_row, generator=generator) * 0.5 + 0.5).to(
-        torch.float8_e4m3fn
+    block_scales = torch.randint(
+        0x68, 0x98, (rows, blocks_per_row), dtype=torch.uint8, generator=generator
     )
     scale = torch.rand(rows, 1, generator=generator) * 0.02 + 0.005
     if variable_rows:
@@ -303,10 +303,10 @@ def test_cuda_quantized_linear_composition(cls, high_first, compiled, creation_d
 @pytest.mark.parametrize(
     ("variable_rows", "widths", "extra_tail_bytes"),
     [
-        (False, (26,), 0),
-        (True, (26,), 0),
-        (True, (18, 22, 26, 34, 42, 50), 0),
-        (True, (18, 25, 33, 50), 19),
+        (False, (28,), 0),
+        (True, (28,), 0),
+        (True, (20, 24, 28, 36, 44, 52), 0),
+        (True, (20, 24, 32, 52), 19),
     ],
 )
 def test_trellis_sharding_preserves_full_weight_and_linear(variable_rows, widths, extra_tail_bytes):
@@ -370,7 +370,7 @@ def test_trellis_full_extent_nested_and_lcm_alignment(variable_rows):
         block_size=224,
         group_size=64,
         variable_rows=variable_rows,
-        widths=(58, 81, 114, 142, 170) if variable_rows else (114,),
+        widths=(60, 84, 116, 144, 172) if variable_rows else (116,),
     )
     reference = full.dequantize(torch.float32)
 
@@ -413,7 +413,7 @@ def test_trellis_row_shard_byte_range_and_validation():
         block_size=64,
         group_size=64,
         variable_rows=True,
-        widths=(18, 22, 29, 38, 50),
+        widths=(20, 24, 28, 36, 52),
         extra_tail_bytes=11,
     )
     assert full.row_widths is not None
@@ -458,9 +458,10 @@ def test_trellis_row_shard_byte_range_and_validation():
     for bad_widths, err, msg in (
         ([18, 22], TypeError, "row_widths must be a torch.Tensor"),
         (torch.tensor([18, 22], dtype=torch.int32), ValueError, "1-D uint8 tensor"),
-        (torch.tensor([[18, 22]], dtype=torch.uint8), ValueError, "1-D uint8 tensor"),
-        (torch.tensor([17, 22], dtype=torch.uint8), ValueError, "variable-row widths"),
-        (torch.tensor([18, 51], dtype=torch.uint8), ValueError, "variable-row widths"),
+        (torch.tensor([[20, 24]], dtype=torch.uint8), ValueError, "1-D uint8 tensor"),
+        (torch.tensor([16, 24], dtype=torch.uint8), ValueError, "variable-row widths"),
+        (torch.tensor([20, 56], dtype=torch.uint8), ValueError, "variable-row widths"),
+        (torch.tensor([22, 24], dtype=torch.uint8), ValueError, "variable-row widths"),
         (
             torch.empty((4,), dtype=torch.uint8, device="meta"),
             NotImplementedError,
@@ -503,7 +504,7 @@ def test_trellis_sharding_boundary_rejections_and_meta():
         block_size=64,
         group_size=64,
         variable_rows=True,
-        widths=(18, 26, 34, 50),
+        widths=(20, 28, 36, 52),
     )
     _, metadata = full.as_storage()
 
@@ -552,7 +553,7 @@ def test_trellis_sharding_boundary_rejections_and_meta():
         block_size=64,
         group_size=64,
         variable_rows=True,
-        widths=(18, 26, 34, 50),
+        widths=(20, 28, 36, 52),
     )
     noncontig_var.bitstreams = torch.empty(noncontig_var.bitstreams.numel() * 2, dtype=torch.uint8)[
         ::2
@@ -598,7 +599,7 @@ def test_cuda_trellis_linear_composition(mode, compiled, creation_device):
             block_size=64,
             group_size=64,
             variable_rows=mode == "variable",
-            widths=(18, 26, 34, 50) if mode == "variable" else (34,),
+            widths=(20, 28, 36, 52) if mode == "variable" else (36,),
             device=creation_device,
         )
     bias = torch.randn(384, device="cuda", dtype=torch.bfloat16)
@@ -648,7 +649,7 @@ def test_cuda_variable_row_trellis_multichunk_dim1_shard():
         block_size=64,
         group_size=64,
         variable_rows=True,
-        widths=(26, 34, 42, 50),
+        widths=(28, 36, 44, 52),
         extra_tail_bytes=37,
         device="cuda",
         seed=211,

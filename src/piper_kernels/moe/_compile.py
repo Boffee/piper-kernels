@@ -687,7 +687,7 @@ def _compile_trellis_prefill(
     compiled = _compile_int8_prefill(cfg, chunk_rows, slot_window=True)
     tile_steps, per_slot_2d, needs_w2, up_slot, dn_slot = _trellis_stream_meta(cfg)
     stream_bytes = up_slot if (cfg.variable_rows or dn_slot % 4 == 0) else dn_slot
-    use_dp4a, use_sad_u8, has_tail_bytes, clamped_load, num_warps = _decode_stream_flags(
+    use_dp4a, use_sad_u8, has_tail_bytes, num_warps = _decode_stream_flags(
         cfg.accel,
         stream_bytes,
         variable_rows=cfg.variable_rows,
@@ -710,7 +710,6 @@ def _compile_trellis_prefill(
             "use_sad_u8": use_sad_u8,
             "has_tail_bytes": has_tail_bytes,
             "ptr_aligned": True,
-            "clamped_load": clamped_load,
             "q_u32_aligned": (cfg.block_size % 4 == 0),
         },
         overrides={

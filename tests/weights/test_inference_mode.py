@@ -28,7 +28,7 @@ def weight(request):
     if cls is ConvRotTrellisTensor:
         return cls.from_quantized(
             torch.randint(0, 256, (32, 1, 36), dtype=torch.uint8),
-            (torch.rand(32, 1) + 0.5).to(torch.float8_e4m3fn),
+            torch.randint(0x68, 0x98, (32, 1), dtype=torch.uint8),
             torch.rand(32, 1, dtype=torch.float32) * 0.05 + 1e-3,
             block_size=64,
             group_size=64,

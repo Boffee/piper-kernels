@@ -10,10 +10,12 @@ import torch
 
 from ._layout import (
     CODE_OFFSET,
-    CODE_RECIPROCAL,
     LCG_INCREMENT,
     LCG_MULTIPLIER,
     STATE_BITS,
+    UE4M4_BIAS,
+    UE4M4_MAX_POSITIVE,
+    UE4M4_MIN_POSITIVE,
     WRAP_GUARD_BYTES,
     TrellisLayout,
     validate_block_size,
@@ -22,12 +24,30 @@ from ._layout import (
 _INT8_LIMIT = 127
 
 
+def decode_ue4m4(codes: torch.Tensor) -> torch.Tensor:
+    """Exact FP32 multipliers decoded from unsigned E4M4 (bias 15) uint8 codes."""
+    code_i32 = codes.to(torch.int32)
+    normal = ((code_i32 << 19) + ((127 - UE4M4_BIAS) << 23)).view(torch.float32)
+    return torch.where(codes == 0, torch.zeros_like(normal), normal)
+
+
+def encode_ue4m4(values: torch.Tensor) -> torch.Tensor:
+    """Round non-negative FP32 multipliers to nearest-even UE4M4 (bias 15) uint8 codes."""
+    x = values.to(torch.float32)
+    clamped = x.clamp(min=UE4M4_MIN_POSITIVE, max=UE4M4_MAX_POSITIVE)
+    bits = clamped.view(torch.int32)
+    lsb = (bits >> 19) & 1
+    rounded = bits + 0x3FFFF + lsb
+    code = ((rounded - ((127 - UE4M4_BIAS) << 23)) >> 19).clamp(1, 255).to(torch.uint8)
+    return torch.where(x <= 0.5 * UE4M4_MIN_POSITIVE, torch.zeros_like(code), code)
+
+
 def compute_states(bitstreams: torch.Tensor, layout: TrellisLayout) -> torch.Tensor:
     """Each step's 16-bit state, int64 ``[..., T]``, from uint8 ``[..., bytes_per_block]``.
 
     State ``t`` is the linear 16-bit little-endian window starting at bit
     ``offset_t`` inside the ``bytes_per_block``-byte stored block (whose trailing
-    ``WRAP_GUARD_BYTES`` duplicate bytes ``0`` and ``1``).
+    ``WRAP_GUARD_BYTES`` duplicate bytes ``0..3``).
     """
     device = bitstreams.device
     shifts = torch.arange(8, device=device)
@@ -47,20 +67,19 @@ def compute_code_numerators(states: torch.Tensor) -> torch.Tensor:
 
 
 def decode_states_fp32(states: torch.Tensor, block_scales: torch.Tensor) -> torch.Tensor:
-    """Unrounded block-scaled FP32 values ``[..., T]`` of 16-bit states and E4M3 scales.
+    """Unrounded block-scaled FP32 values ``[..., T]`` of 16-bit states and uint8 UE4M4 scales.
 
-    Computes ``fp32(n) · (fp32(scale) · R)`` without per-weight INT8 rounding or clamping.
+    Computes ``fp32(n) · fp32(mult)`` without per-weight INT8 rounding or clamping.
     """
     numerators = compute_code_numerators(states.to(torch.int64))
-    multipliers = block_scales.to(torch.float32) * CODE_RECIPROCAL
+    multipliers = decode_ue4m4(block_scales)
     return numerators.to(torch.float32) * multipliers.unsqueeze(-1)
 
 
 def decode_states(states: torch.Tensor, block_scales: torch.Tensor) -> torch.Tensor:
-    """INT8 values ``[..., T]`` of 16-bit states ``[..., T]`` and E4M3 scales ``[...]``.
+    """INT8 values ``[..., T]`` of 16-bit states ``[..., T]`` and uint8 UE4M4 scales ``[...]``.
 
-    ``q = clamp(round_half_even(fp32(n) · fp32(scale · R)), ±127)`` with both
-    products single FP32 multiplies, as every backend computes them.
+    ``q = clamp(round_half_even(fp32(n) · fp32(mult)), ±127)`` as every backend computes them.
     """
     return (
         decode_states_fp32(states, block_scales)
@@ -77,7 +96,7 @@ def decode_reference(
     *,
     round_int8: bool = True,
 ) -> torch.Tensor:
-    """Decoded values ``[..., T]`` of uint8 ``bitstreams`` ``[..., bytes]`` and E4M3 scales.
+    """Decoded values ``[..., T]`` of uint8 ``bitstreams`` ``[..., bytes]`` and UE4M4 scales.
 
     Returns quantized INT8 values when ``round_int8=True`` or unrounded
     block-scaled FP32 values when ``round_int8=False``.
@@ -104,7 +123,7 @@ def decode_variable_rows_reference(
     ``bitstreams`` is 1-D uint8 containing concatenated rows of ``blocks``
     blocks each (optionally starting at scalar ``base_offset``), where row
     ``r`` stores ``row_widths[r]`` bytes per block (including ``WRAP_GUARD_BYTES``),
-    and ``block_scales`` is ``[rows, blocks]`` float8_e4m3fn.
+    and ``block_scales`` is ``[rows, blocks]`` uint8 (pre-scaled UE4M4).
     """
     validate_block_size(block_size)
     if (
@@ -185,5 +204,7 @@ __all__ = [
     "decode_reference",
     "decode_states",
     "decode_states_fp32",
+    "decode_ue4m4",
     "decode_variable_rows_reference",
+    "encode_ue4m4",
 ]

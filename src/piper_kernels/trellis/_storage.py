@@ -308,9 +308,10 @@ class TrellisStorage:
 
     For a logical ``[out, in]`` weight cut into blocks of ``T = block_size``
     weights, ``bitstreams`` is uint8 ``[out, in / T, bytes]``, ``block_scales`` is
-    float8_e4m3fn ``[out, in / T]`` and ``scale`` is the float32 row scale
-    ``[out, 1]``. Decode them with ``ConvRotInt8Tensor.from_trellis`` or
-    ``copy_from_trellis_``; the package README specifies the format.
+    uint8 UE4M4 ``[out, in / T]`` (pre-scaled multipliers), and ``scale`` is the
+    float32 row scale ``[out, 1]``. Decode them with
+    ``ConvRotInt8Tensor.from_trellis`` or ``copy_from_trellis_``; the package README
+    specifies the format.
     """
 
     bitstreams: torch.Tensor
@@ -334,21 +335,22 @@ class TrellisStorage:
         ``hp_tensor`` is a 2-D float16, bfloat16 or float32 ``[out, in]`` weight on an
         NVIDIA SM80+ CUDA device (99 KiB opt-in shared memory, Triton 3.9+); it is rotated
         in FP32 for ConvRot ``group_size`` and encoded there. Specify either
-        ``bits_per_weight`` (the stored rate counting each block's 2 wrap guard bytes and
-        FP8 scale: each block takes the most whole code bytes within it) or an exact
-        whole-byte ``bytes_per_block`` (stored bytes including the 2 trailing guard bytes),
-        both yielding 2 to 6 code bits per weight. The block size is the largest multiple
-        of 16, up to 256, that divides ``in``. For example, 4.5 bits per weight or
-        ``bytes_per_block=143`` stores each 256-weight block as 141 code bytes plus 2 wrap
-        guard bytes and its scale.
+        ``bits_per_weight`` (the stored rate counting each block's 4 wrap guard bytes and
+        UE4M4 scale: each block takes the most 4-byte-aligned code bytes within it) or an
+        exact 4-byte-aligned ``bytes_per_block`` (stored bytes including the 4 trailing
+        guard bytes), both yielding 2 to 6 code bits per weight. The block size is the
+        largest multiple of 16, up to 256, that divides ``in``. For example, 4.53125 bits
+        per weight or ``bytes_per_block=144`` stores each 256-weight block as 140 code
+        bytes plus 4 wrap guard bytes and its scale.
 
         Optionally pass ``hessian`` (a raw 2-D unrotated second-moment matrix ``[in, in]``
         or a reusable :class:`TrellisHessian`) and ``hessian_damping`` (default ``0.01`` for
         raw tensors) to run Block-LDLQ error feedback across blocks from right to left while
-        preserving ``scale``. Encoding searches each block's walk and scale against the exact
-        INT8 decode. Unlike wrapping supplied storage, it reads the weight's values and raises
-        ``ValueError`` when the rotated weight (or raw Hessian) is not finite. Results are
-        deterministic on a given device and software stack. ``hp_tensor`` is detached first.
+        preserving ``scale``. Encoding searches each block's walk and UE4M4 scale against
+        the exact INT8 decode. Unlike wrapping supplied storage, it reads the weight's
+        values and raises ``ValueError`` when the rotated weight (or raw Hessian) is not
+        finite. Results are deterministic on a given device and software stack. ``hp_tensor``
+        is detached first.
         """
         from piper_kernels.weights.convrot.int8._quantization import (  # noqa: PLC0415
             validate_hp_weight,

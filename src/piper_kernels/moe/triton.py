@@ -1109,7 +1109,7 @@ def _run_prefill_int8_proj(
     scratch = torch.empty(
         (max_chunk_slots, n_chunk, in_features), device=x_q.device, dtype=torch.int8
     )
-    block_scales_u8 = trellis.block_scales.view(torch.uint8)
+    block_scales_u8 = trellis.block_scales
     for slot_start in range(0, ctx.num_slots, max_chunk_slots):
         slot_end = min(slot_start + max_chunk_slots, ctx.num_slots)
         window_slots = slot_end - slot_start

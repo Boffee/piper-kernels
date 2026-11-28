@@ -125,7 +125,7 @@ def _make_nvfp4_3d_moe() -> PiperNVFP4Tensor:
 def _make_trellis_uniform() -> ConvRotTrellisTensor:
     rows, blocks, block_size = 8, 4, 16
     bitstreams = torch.randint(0, 256, (rows, blocks, 8), dtype=torch.uint8)
-    block_scales = torch.ones((rows, blocks), dtype=torch.float8_e4m3fn)
+    block_scales = torch.full((rows, blocks), 0x80, dtype=torch.uint8)
     scale = torch.full((rows, 1), 0.25, dtype=torch.float32)
     return ConvRotTrellisTensor.from_quantized(
         bitstreams,
@@ -139,10 +139,10 @@ def _make_trellis_uniform() -> ConvRotTrellisTensor:
 
 def _make_trellis_variable_row() -> ConvRotTrellisTensor:
     rows, blocks, block_size = 8, 4, 16
-    row_widths = torch.tensor([6, 8, 10, 12, 14, 6, 8, 10], dtype=torch.uint8)
+    row_widths = torch.tensor([8, 12, 16, 12, 8, 12, 16, 12], dtype=torch.uint8)
     total_bytes = int(row_widths.sum().item()) * blocks
     bitstreams = torch.randint(0, 256, (total_bytes,), dtype=torch.uint8)
-    block_scales = torch.ones((rows, blocks), dtype=torch.float8_e4m3fn)
+    block_scales = torch.full((rows, blocks), 0x80, dtype=torch.uint8)
     scale = torch.full((rows, 1), 0.25, dtype=torch.float32)
     return ConvRotTrellisTensor.from_quantized(
         bitstreams,
@@ -380,7 +380,7 @@ weights = (
     ),
     ConvRotTrellisTensor.from_quantized(
         torch.zeros(8, 4, 8, dtype=torch.uint8),
-        torch.ones(8, 4, dtype=torch.float8_e4m3fn),
+        torch.full((8, 4), 0x80, dtype=torch.uint8),
         torch.ones(8, 1, dtype=torch.float32),
         block_size=16,
         group_size=16,

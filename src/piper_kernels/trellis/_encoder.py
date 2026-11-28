@@ -6,15 +6,15 @@ against the format's exact INT8 decode in three stages:
 1. **Analytical scale selection** (fused Triton): a 17-point log-grid search of a
    Bennett-style 1MAD distortion + tail-clipping proxy picks each block's target
    scale ``best_s`` and capped peak, then scores all 29 row-scale multipliers
-   ``m · s_c0`` (INT8 error plus trellis error at FP8-snapped block scales) to fix
-   the row scale ``p2`` and initial FP8 ``block_scale``.
+   ``m · s_c0`` (INT8 error plus trellis error at UE4M4-snapped block multipliers) to
+   fix the row scale ``p2`` and initial uint8 UE4M4 ``block_scales`` code.
 2. **Coarse L=12 cost check:** one cost-only ``FP16x2`` Viterbi pass (``COST_ONLY``,
-   no backpointers or traceback) over the 3 nearest E4M3 values (``radius=1``) picks
-   each block's winning FP8 scale against actual 1MAD trellis dynamics.
-3. **Final L=16 pass & FP8 refit:** QTIP Algorithm 4's wrap overlap over the ``2 · 32``
+   no backpointers or traceback) over the 5 nearest UE4M4 values (``radius=2``) picks
+   each block's winning UE4M4 multiplier against actual 1MAD trellis dynamics.
+3. **Final L=16 pass & UE4M4 refit:** QTIP Algorithm 4's wrap overlap over the ``2 · 32``
    positions around the boundary (skipping backpointer writes on the first 32 steps),
-   one constrained 16-bit ``FP16x2`` Viterbi pass, and a fused FP32 refit over the 17
-   nearest E4M3 scales for the winning walk.
+   one constrained 16-bit ``FP16x2`` Viterbi pass, and a fused FP32 refit over the 33
+   nearest UE4M4 multipliers for the winning walk.
 """
 
 # Triton's JIT launcher and constexpr arguments are not fully represented by its
@@ -34,52 +34,41 @@ from triton.language.extra import libdevice
 from piper_kernels._triton.runtime import device_context
 
 from ._layout import (
+    CODE_DIVISOR,
     CODE_RECIPROCAL,
     STATE_BITS,
+    UE4M4_MIN_POSITIVE,
     WRAP_GUARD_BYTES,
     TrellisLayout,
 )
 from ._nvidia.gluon_forward import FP16_SCALE, run_viterbi
-from ._reference import decode_states
+from ._reference import decode_states, decode_ue4m4, encode_ue4m4
 from .triton import _decode_lcg_numerator_i32
 
 _MIN_SCALE = 1e-8
-_FP8_MIN_POSITIVE = 2.0**-9
 _COARSE_STATE_BITS = 12
 _OVERLAP_WINDOW = 32
-_FP8_SEARCH_RADIUS = 1
-_FP8_REFIT_RADIUS = 8
+_UE4M4_SEARCH_RADIUS = 2
+_UE4M4_REFIT_RADIUS = 16
 _ROW_MULTIPLIERS = tuple(2.0 ** (i / 16) for i in range(-4, 25))
 """Row-scale candidates ``m · s_c0``: 29 values in 4.4% steps from 0.84 to 2.83."""
 _MAX_CHUNK_WEIGHTS = 1 << 24
 _MAX_LDLQ_CHUNK_ROWS = 4096
 _MAX_LDLQ_CHUNK_WEIGHTS = 1 << 27
 
-_CODE_RECIPROCAL = tl.constexpr(CODE_RECIPROCAL)
 _MIN_SCALE_TL = tl.constexpr(_MIN_SCALE)
 
 
-@functools.cache
-def _build_fp8_values(device: torch.device) -> torch.Tensor:
-    """All 126 finite positive E4M3 values, ascending (FP32)."""
-    values = torch.arange(256, dtype=torch.uint8).view(torch.float8_e4m3fn).float()
-    values = values[(values > 0) & torch.isfinite(values)].unique().sort().values
-    return values.to(device)
+def _round_ue4m4_positive(mult: torch.Tensor) -> torch.Tensor:
+    """Round pre-scaled multipliers to positive uint8 UE4M4 codes in ``[1, 255]``."""
+    return encode_ue4m4(mult.clamp(min=UE4M4_MIN_POSITIVE))
 
 
-def _round_fp8(x: torch.Tensor) -> torch.Tensor:
-    """The nearest E4M3 value (half-even, saturating at 448), as FP32."""
-    return x.float().to(torch.float8_e4m3fn).float()
-
-
-def _compute_fp8_window(center: torch.Tensor, radius: int) -> torch.Tensor:
-    """Positive E4M3 values within ``radius`` grid steps of ``_round_fp8(center)``."""
-    grid = _build_fp8_values(center.device)
-    nearest = _round_fp8(center).clamp(min=_FP8_MIN_POSITIVE)
-    index = torch.searchsorted(grid, nearest.contiguous())
-    offsets = torch.arange(-radius, radius + 1, device=center.device)
-    positions = (index.unsqueeze(-1) + offsets).clamp(0, grid.numel() - 1)
-    return grid[positions]
+def _compute_ue4m4_window(codes: torch.Tensor, radius: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """Positive UE4M4 codes and FP32 multipliers within ``radius`` steps of ``codes``."""
+    offsets = torch.arange(-radius, radius + 1, device=codes.device, dtype=torch.int32)
+    cand_codes = (codes.to(torch.int32).unsqueeze(-1) + offsets).clamp(1, 255).to(torch.uint8)
+    return cand_codes, decode_ue4m4(cand_codes)
 
 
 @triton.jit
@@ -173,18 +162,18 @@ def _score_row_multipliers_kernel(
 
 
 @triton.jit
-def _refit_fp8_kernel(
+def _refit_ue4m4_kernel(
     w_ptr,
     states_ptr,
     p2_ptr,
     window_ptr,
-    out_scale_ptr,
+    out_idx_ptr,
     num_blocks,
     block_size: tl.constexpr,
     tile_t: tl.constexpr,
     num_cands: tl.constexpr,
 ):
-    """Best FP8 block scale in ``window`` for the fixed ``states`` walk (FP32)."""
+    """Best UE4M4 multiplier index in ``window`` for the fixed ``states`` walk (FP32)."""
     bid = tl.program_id(0)
     if bid >= num_blocks:
         return
@@ -197,16 +186,16 @@ def _refit_fp8_kernel(
     w_scaled = w / p2
 
     best_err = tl.full((), float("inf"), tl.float32)
-    best_scale = tl.load(window_ptr + bid * num_cands + (num_cands // 2))
+    best_idx = tl.full((), num_cands // 2, tl.int32)
     for c in range(num_cands):
-        sc = tl.load(window_ptr + bid * num_cands + c)
-        q = tl.minimum(tl.maximum(libdevice.rint(n * (sc * _CODE_RECIPROCAL)), -127.0), 127.0)
+        mult = tl.load(window_ptr + bid * num_cands + c)
+        q = tl.minimum(tl.maximum(libdevice.rint(n * mult), -127.0), 127.0)
         d = tl.where(mask, w_scaled - q, 0.0)
         err = tl.sum(d * d, axis=0)
         better = err < best_err
         best_err = tl.where(better, err, best_err)
-        best_scale = tl.where(better, sc, best_scale)
-    tl.store(out_scale_ptr + bid, best_scale)
+        best_idx = tl.where(better, c, best_idx)
+    tl.store(out_idx_ptr + bid, best_idx)
 
 
 def _estimate_initial_scales(
@@ -233,8 +222,9 @@ def _estimate_initial_scales(
     multipliers = torch.tensor(_ROW_MULTIPLIERS, dtype=torch.float32, device=device)
     sc_all = (s_c0[:, None] * multipliers[None, :]).contiguous()
     sc_blk = sc_all.repeat_interleave(blocks_per_row, dim=0)
-    ratio = (best_s[:, None] / sc_blk).clamp(min=_FP8_MIN_POSITIVE)
-    eff_s = (_round_fp8(ratio) * sc_blk).contiguous()
+    ratio = best_s[:, None] / sc_blk
+    cand_codes = _round_ue4m4_positive(ratio * CODE_RECIPROCAL)
+    eff_s = (decode_ue4m4(cand_codes) * (CODE_DIVISOR * sc_blk)).contiguous()
 
     blk_errs = torch.empty(num_blocks, len(_ROW_MULTIPLIERS), dtype=torch.float32, device=device)
     with device_context(device):
@@ -254,17 +244,17 @@ def _estimate_initial_scales(
     best_m = blk_errs.view(rows, blocks_per_row, len(_ROW_MULTIPLIERS)).double().sum(1).argmin(-1)
     row_scale = sc_all.gather(1, best_m[:, None]).squeeze(1)
     p2 = row_scale.repeat_interleave(blocks_per_row)
-    block_scale = _round_fp8((best_s / p2).clamp(min=_FP8_MIN_POSITIVE))
-    return row_scale, p2, block_scale
+    block_codes = _round_ue4m4_positive((best_s / p2) * CODE_RECIPROCAL)
+    return row_scale, p2, block_codes
 
 
 def _search_and_refit_blocks(
     w_flat: torch.Tensor,
     p2_flat: torch.Tensor,
-    block_scale: torch.Tensor,
+    block_codes: torch.Tensor,
     layout: TrellisLayout,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Stages 2 and 3: L=12 scale search, wrap-overlap L=16 Viterbi, and FP8 refit."""
+    """Stages 2 and 3: L=12 scale search, wrap-overlap L=16 Viterbi, and UE4M4 refit."""
     block_size = layout.block_size
     num_blocks = w_flat.shape[0]
     widths = layout.compute_step_widths()
@@ -273,20 +263,20 @@ def _search_and_refit_blocks(
     w_norm_h = ((w_flat / p2_flat[:, None]).clamp(-256.0, 256.0) * FP16_SCALE).to(torch.float16)
     w_rev_h = w_norm_h.flip(1).contiguous()
 
-    # 2. Cost-only L=12 FP8 block-scale refinement (no backpointers).
-    cands = _compute_fp8_window(block_scale, _FP8_SEARCH_RADIUS)
-    num_cands = cands.shape[1]
+    # 2. Cost-only L=12 UE4M4 block-multiplier refinement (no backpointers).
+    cand_codes, cand_mults = _compute_ue4m4_window(block_codes, _UE4M4_SEARCH_RADIUS)
+    num_cands = cand_codes.shape[1]
     costs_12 = run_viterbi(
         _COARSE_STATE_BITS,
         viterbi_widths,
         w_rev_h.repeat(num_cands, 1),
-        (cands.T.reshape(-1) * CODE_RECIPROCAL).contiguous(),
+        cand_mults.T.reshape(-1).contiguous(),
         cost_only=True,
     ).view(num_cands, num_blocks)
-    block_scale = cands.gather(1, costs_12.argmin(0)[:, None]).squeeze(1).contiguous()
-    alpha_16 = (block_scale * CODE_RECIPROCAL).contiguous()
+    block_codes = cand_codes.gather(1, costs_12.argmin(0)[:, None]).squeeze(1).contiguous()
+    alpha_16 = decode_ue4m4(block_codes).contiguous()
 
-    # 3. L=16 wrap overlap, constrained L=16 walk, and fused FP8 refit.
+    # 3. L=16 wrap overlap, constrained L=16 walk, and fused UE4M4 refit.
     half = block_size // 2
     span = min(_OVERLAP_WINDOW, half)
     rolled_widths = viterbi_widths[-half:] + viterbi_widths[:-half]
@@ -302,34 +292,36 @@ def _search_and_refit_blocks(
     )
     states = v_states.flip(1).contiguous()
 
-    refit_win = _compute_fp8_window(block_scale, _FP8_REFIT_RADIUS).contiguous()
-    final_scale = torch.empty_like(block_scale)
+    refit_codes, refit_mults = _compute_ue4m4_window(block_codes, _UE4M4_REFIT_RADIUS)
+    refit_mults = refit_mults.contiguous()
+    best_idx = torch.empty(num_blocks, dtype=torch.int32, device=w_flat.device)
     with device_context(w_flat.device):
-        _refit_fp8_kernel[(num_blocks,)](
+        _refit_ue4m4_kernel[(num_blocks,)](
             w_flat,
             states,
             p2_flat,
-            refit_win,
-            final_scale,
+            refit_mults,
+            best_idx,
             num_blocks,
             block_size=block_size,
             tile_t=triton.next_power_of_2(block_size),
-            num_cands=refit_win.shape[1],
+            num_cands=refit_mults.shape[1],
             num_warps=4,
             enable_fp_fusion=False,
         )
-    return states, final_scale
+    final_codes = refit_codes.gather(1, best_idx[:, None].long()).squeeze(1).contiguous()
+    return states, final_codes
 
 
 def _encode_rows(
     w_rows: torch.Tensor, layout: TrellisLayout
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Encode finite rotated FP32 rows ``[R, K]`` on an SM80+ CUDA device."""
-    row_scale, p2, block_scale = _estimate_initial_scales(w_rows, layout)
-    states, final_scale = _search_and_refit_blocks(
-        w_rows.reshape(-1, layout.block_size), p2, block_scale, layout
+    row_scale, p2, block_codes = _estimate_initial_scales(w_rows, layout)
+    states, final_codes = _search_and_refit_blocks(
+        w_rows.reshape(-1, layout.block_size), p2, block_codes, layout
     )
-    return states, final_scale, row_scale
+    return states, final_codes, row_scale
 
 
 def _encode_rows_ldlq(
@@ -349,7 +341,7 @@ def _encode_rows_ldlq(
     bitstreams = torch.empty(
         (rows, blocks_per_row, layout.bytes_per_block), dtype=torch.uint8, device=device
     )
-    block_scales = torch.empty((rows, blocks_per_row), dtype=torch.float8_e4m3fn, device=device)
+    block_scales = torch.empty((rows, blocks_per_row), dtype=torch.uint8, device=device)
 
     w_work = w_rows.clone()
     best_s = torch.empty(rows, dtype=torch.float32, device=device)
@@ -370,13 +362,12 @@ def _encode_rows_ldlq(
                 tile_t=tile_t,
                 num_warps=4,
             )
-        block_scale = _round_fp8((best_s / row_scale).clamp(min=_FP8_MIN_POSITIVE))
-        states, final_scale = _search_and_refit_blocks(w_block, row_scale, block_scale, layout)
+        block_codes = _round_ue4m4_positive((best_s / row_scale) * CODE_RECIPROCAL)
+        states, final_codes = _search_and_refit_blocks(w_block, row_scale, block_codes, layout)
         bitstreams[:, block_idx, :] = pack_states(states, layout)
-        final_scale_fp8 = final_scale.to(torch.float8_e4m3fn)
-        block_scales[:, block_idx] = final_scale_fp8
+        block_scales[:, block_idx] = final_codes
         if block_idx > 0:
-            q_block = decode_states(states, final_scale_fp8).to(torch.float32)
+            q_block = decode_states(states, final_codes).to(torch.float32)
             # Use original rotated weights so (W_orig - W_hat) @ L_tilde = W_target - W_hat.
             delta_block = w_rows[:, start:end] - q_block * row_scale[:, None]
             w_work[:, :start].addmm_(delta_block, feedback[start:end, :start])
@@ -427,7 +418,7 @@ def encode_matrix(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Trellis-coded storage of a rotated FP32 matrix ``[R, K]`` on an SM80+ CUDA device.
 
-    Returns ``(bitstreams [R, K/T, bytes] uint8, block_scales [R, K/T] float8_e4m3fn,
+    Returns ``(bitstreams [R, K/T, bytes] uint8, block_scales [R, K/T] uint8,
     scale [R, 1] float32)``. When ``feedback`` is supplied, encodes blocks from right to left
     via Block-LDLQ error propagation. The values must be finite.
     """
@@ -437,7 +428,7 @@ def encode_matrix(
     bitstreams = torch.empty(
         rows, blocks_per_row, layout.bytes_per_block, dtype=torch.uint8, device=device
     )
-    block_scales = torch.empty(rows, blocks_per_row, dtype=torch.float8_e4m3fn, device=device)
+    block_scales = torch.empty(rows, blocks_per_row, dtype=torch.uint8, device=device)
     scale = torch.empty(rows, 1, dtype=torch.float32, device=device)
     if feedback is None:
         chunk_rows = max(1, _MAX_CHUNK_WEIGHTS // cols)
@@ -448,9 +439,7 @@ def encode_matrix(
             )
             packed = pack_states(states, layout)
             bitstreams[start_row:end_row] = packed.view(end_row - start_row, blocks_per_row, -1)
-            block_scales[start_row:end_row] = chunk_block_scales.view(-1, blocks_per_row).to(
-                torch.float8_e4m3fn
-            )
+            block_scales[start_row:end_row] = chunk_block_scales.view(-1, blocks_per_row)
             scale[start_row:end_row] = chunk_scale[:, None]
     else:
         chunk_rows = max(1, min(_MAX_LDLQ_CHUNK_ROWS, _MAX_LDLQ_CHUNK_WEIGHTS // cols))

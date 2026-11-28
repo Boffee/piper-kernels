@@ -9,7 +9,7 @@ calibration, and model quality.
 | Format | Stored representation | Execution |
 |---|---|---|
 | `ConvRotInt8Tensor` | Grouped rotation, INT8 values, FP32 scale per output | Linear and Conv3D, with optimized NVIDIA/AMD kernels and portable fallback; embedding lookups. |
-| `ConvRotTrellisTensor` | Packed 2–6 bpw trellis bitstreams, FP8 block scales, FP32 row scale | Linear (`F.linear`) via Triton kernels on supported NVIDIA/AMD GPUs and CPU fallback. |
+| `ConvRotTrellisTensor` | Packed 2–6 bpw trellis bitstreams, UE4M4 block scales, FP32 row scale | Linear (`F.linear`) via Triton kernels on supported NVIDIA/AMD GPUs and CPU fallback. |
 | `PiperNVFP4Tensor` | Packed FP4 values, FP8 block scales, optional FP32 global scale | Native W4A4 linear and fusions target exact NVIDIA SM120; weight-only W4A16 (`act_quant=None`) targets NVIDIA SM12x on GPU and uses a portable CPU reference fallback (unsupported GPUs raise `ValueError`). |
 | `ConvRotNVFP4Tensor` | NVFP4 in a grouped rotated basis | Same SM120 W4A4, SM12x W4A16, and CPU weight-only support (unsupported GPUs raise `ValueError`). |
 
@@ -171,7 +171,7 @@ renormalization and transposed weights raise `NotImplementedError`.
 (`"convrot_int8"`), and ConvRot Trellis (`"convrot_trellis"`). Each contiguous slab holds
 `up_gate_qdata`, `up_gate_scale`, `down_qdata`, `down_scale`, optional per-slot `float32` NVFP4
 global scales (`[num_slots]`, `[num_slots, 1]`, or `[num_slots, 1, 1]`), and for ConvRot Trellis
-the per-block E4M3 scales (`up_gate_block_scales`, `down_block_scales`), independent projection block
+the per-block UE4M4 scales (`up_gate_block_scales`, `down_block_scales`), independent projection block
 sizes (`up_gate_block_size`, `down_block_size`), and optional variable-row metadata (`row_widths`,
 `slot_offsets`), so runtimes can wrap resident slabs or staging buffers zero-copy with
 `MoEWeights.from_quantized`.
@@ -192,10 +192,10 @@ values, `float32` per-row scales (`[num_slots, out]` or `[num_slots, out, 1]`),
 wrap; GPU INT8 kernels target NVIDIA SM80+ and supported AMD ROCm GPUs, while earlier
 CUDA targets and CPU run the portable reference.
 
-ConvRot Trellis (`"convrot_trellis"`) slabs store `float8_e4m3fn` block scales
+ConvRot Trellis (`"convrot_trellis"`) slabs store `uint8` UE4M4 pre-scaled block scales
 `[num_slots, out, in / block_size]`, `float32` per-row scales (`[num_slots, out]` or
 `[num_slots, out, 1]`), `group_size` in `{16, 64, 256}`, widths divisible by `block_size` (16..256,
-multiple of 16) and at most `131_071`, and three bitstream layouts independently per projection:
+multiple of 16) and at most `131_071`, and three 4-byte-aligned bitstream layouts independently per projection:
 
 - Uniform 4-D: `uint8 [num_slots, out, in / block_size, bytes_per_block]` (`row_widths=None`,
   `slot_offsets=None`).
@@ -204,10 +204,11 @@ multiple of 16) and at most `131_071`, and three bitstream layouts independently
 - Variable-row 1-D: `uint8 [total_bytes]` with `row_widths: uint8 [num_slots, out]` and
   `slot_offsets: int64 [num_slots]` (packed resident/wave slab with arbitrary per-slot byte offsets).
 
-Caller preconditions (not checked via host readbacks when wrapping or dispatching): E4M3
-`block_scales` must be non-NaN (`0x7F`/`0xFF` excluded), each variable-row width must lie in
-`[⌈2·block_size / 8⌉ + 2, ⌊6·block_size / 8⌋ + 2]` (including 2 trailing wrap guard bytes),
-each slot's `(in / block_size) · sum(row_widths[s])` must fit within `slot_bytes` (2-D) or
+Caller preconditions (not checked via host readbacks when wrapping or dispatching): all 256
+UE4M4 `block_scales` bytes are finite non-negative multipliers, each variable-row width
+must be a multiple of 4 in `[⌈2·block_size / 32⌉·4 + 4, ⌊6·block_size / 32⌋·4 + 4]`
+(including 4 trailing wrap guard bytes), each slot's `(in / block_size) · sum(row_widths[s])`
+must fit within `slot_bytes` (2-D) or
 `qdata.numel() - slot_offsets[s]` (1-D), and `slot_offsets` must be non-negative and within
 `qdata.numel()`. At runtime, single-token, small-batch, and non-INT8 GPUs (such as NVIDIA
 SM75) keep high-precision activations via fused in-register A16 execution with continuous
@@ -422,8 +423,8 @@ output = torch.nn.functional.linear(input, trellis_weight)
 
 # Or decode at load time into ordinary ConvRot INT8 storage:
 int8_weight = ConvRotInt8Tensor.from_trellis(
-    storage.bitstreams,  # uint8 [out, in / 256, 143]
-    storage.block_scales,  # float8_e4m3fn [out, in / 256]
+    storage.bitstreams,  # uint8 [out, in / 256, 140]
+    storage.block_scales,  # uint8 UE4M4 [out, in / 256]
     storage.scale,  # float32 [out, 1]
     block_size=storage.block_size,
     group_size=256,
@@ -442,8 +443,8 @@ backends (`F.embedding`, FSDP2, and in-place weight updates are unsupported on
 `ConvRotTrellisTensor`).
 
 A checkpoint stores `(bitstreams, block_scales, scale, block_size, group_size)`.
-`TrellisStorage.from_hp` also accepts an exact `bytes_per_block` (stored bytes including
-2 wrap guard bytes) instead of `bits_per_weight`, plus optional `hessian` (`[in, in]`
+`TrellisStorage.from_hp` also accepts a 4-byte-aligned `bytes_per_block` (stored bytes including
+4 wrap guard bytes) instead of `bits_per_weight`, plus optional `hessian` (`[in, in]`
 unrotated second-moment matrix or a reusable `TrellisHessian.from_hessian(hessian,
 group_size=...)`) and `hessian_damping` (default `0.01` for raw tensors) for
 Hessian-aware Block-LDLQ encoding, and `piper_kernels.trellis` exports `TrellisHessian`,
@@ -451,8 +452,8 @@ Hessian-aware Block-LDLQ encoding, and `piper_kernels.trellis` exports `TrellisH
 `ConvRotTrellisTensor.from_quantized`, `ConvRotInt8Tensor.from_trellis`, and
 `copy_from_trellis_` accept optional `row_widths` (`uint8 [out]`) with 1-D
 row-concatenated `bitstreams` (`uint8 [total_bytes]`), where valid row widths (`2–6` code
-bits per weight plus 2 wrap guard bytes, i.e., `[⌈2·block_size / 8⌉ + 2,
-⌊6·block_size / 8⌋ + 2]`) and bitstream capacity are caller preconditions.
+bits per weight plus 4 trailing wrap guard bytes, multiples of 4 in
+`[⌈2·block_size / 32⌉·4 + 4, ⌊6·block_size / 32⌋·4 + 4]`) and bitstream capacity are caller preconditions.
 `TrellisStorage.from_hp` requires an NVIDIA SM80+ GPU and validates finite input weights
 and raw Hessians. GPU decoding and execution require a supported Triton GPU, reuse
 contiguous `scale` storage, and support prescaled INT8 in-place `ConvRotInt8Tensor`
