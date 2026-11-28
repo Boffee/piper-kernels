@@ -352,6 +352,7 @@ def trellis_moe_gemv_kernel(
         has_tail_bytes=has_tail_bytes, ptr_aligned=ptr_aligned, x_mul4=x_mul4,
         unroll_k=unroll_k, block_n=block_n, use_sad_u8=use_sad_u8,
         split_x_loads=split_x_loads,
+        uniform_aligned=(not variable_rows) and ptr_aligned and (not has_tail_bytes),
     )  # fmt: skip
     _store_moe_trellis_row(
         acc0, row_scale_ptr, output_ptr, slot, safe_pairs, m_mask, pid_k, n0,
@@ -456,7 +457,7 @@ def launch_trellis_proj(
         trellis_moe_gemv_kernel[grid](
             x_rot,
             flat_qdata,
-            block_scales.view(torch.uint8),
+            block_scales,
             row_scale,
             active_widths,
             active_offsets,

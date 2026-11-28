@@ -415,7 +415,9 @@ def _step_h2(
     gl.barrier()
 
     out_base = _phys(j0)
-    x_base = (j0 + ((16 * part) << OUT_BITS)).to(gl.uint32) * _ONE_MAD_A + _ONE_MAD_B
+    x_base = (j0 + ((16 * part) << OUT_BITS)).to(gl.uint32) * _ONE_MAD_A
+    if _ONE_MAD_B != 0:
+        x_base = x_base + _ONE_MAD_B
     is_owner = (part == 0).to(gl.int32)
 
     for e in range(outputs):

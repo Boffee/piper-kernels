@@ -129,8 +129,7 @@ def _make_dense_weights(
 
 
 def _finite_e4m3(shape: tuple[int, ...], generator: torch.Generator) -> torch.Tensor:
-    codes = torch.randint(0x18, 0x48, shape, dtype=torch.uint8, generator=generator)
-    return codes.view(torch.float8_e4m3fn)
+    return torch.randint(0x60, 0xA0, shape, dtype=torch.uint8, generator=generator)
 
 
 def _make_trellis_proj_slab(
@@ -165,16 +164,14 @@ def _make_trellis_proj_slab(
             None,
         )
 
-    low_bytes = (2 * block_size + 7) // 8 + 2
-    high_bytes = (6 * block_size) // 8 + 2
+    low_bytes = ((2 * block_size + 31) // 32) * 4 + 4
+    high_bytes = ((6 * block_size) // 32) * 4 + 4
+    num_choices = (high_bytes - low_bytes) // 4 + 1
     # Vary widths across both rows and slots (especially making 1-D slot totals asymmetric).
-    row_widths = torch.randint(
-        low_bytes,
-        high_bytes + 1,
-        (num_slots, out_features),
-        dtype=torch.uint8,
-        generator=generator,
-    )
+    row_widths = (
+        low_bytes
+        + torch.randint(0, num_choices, (num_slots, out_features), generator=generator) * 4
+    ).to(torch.uint8)
     if num_slots > 1 and out_features > 0:
         row_widths[0, 0] = low_bytes
         row_widths[1, -1] = high_bytes
@@ -1907,7 +1904,7 @@ def test_cpu_trellis_validation_and_empty_hp() -> None:
             weight_format="convrot_trellis",
             group_size=64,
             bits_per_weight=4.5,
-            bytes_per_block=143,
+            bytes_per_block=144,
         )
 
     weights = _make_trellis_moe_weights(
@@ -2090,7 +2087,7 @@ def test_cpu_trellis_aliasing_and_autograd_guards() -> None:
             moe_ffn(x, weights, ids, wts, out=out, accumulate=True, prepared_input=bad_prep)
         assert torch.equal(out, before)
 
-    # Autograd guard on FP8 block_scales.
+    # Autograd guard on scale.
     with torch.enable_grad():
         assert weights.up_gate_block_scales is not None
         with pytest.raises(RuntimeError, match="autograd"):
@@ -2099,11 +2096,11 @@ def test_cpu_trellis_aliasing_and_autograd_guards() -> None:
                 ids,
                 wts,
                 weights.up_gate_qdata,
-                weights.up_gate_scale,
+                weights.up_gate_scale.clone().requires_grad_(True),
                 weights.down_qdata,
                 weights.down_scale,
                 group_size=64,
-                up_gate_block_scales=weights.up_gate_block_scales.clone().requires_grad_(True),
+                up_gate_block_scales=weights.up_gate_block_scales,
                 down_block_scales=weights.down_block_scales,
                 up_gate_row_widths=weights.up_gate_row_widths,
                 down_row_widths=weights.down_row_widths,
@@ -2121,8 +2118,8 @@ def test_cpu_trellis_aliasing_and_autograd_guards() -> None:
     assert weights.up_gate_row_widths is not None
     assert weights.down_row_widths is not None
     assert weights.up_gate_slot_offsets is not None
-    alias_bs_up = buf[:512].view(torch.float8_e4m3fn).view(2, 256, 1)
-    alias_bs_dn = buf[:256].view(torch.float8_e4m3fn).view(2, 128, 1)
+    alias_bs_up = buf[:512].view(2, 256, 1)
+    alias_bs_dn = buf[:256].view(2, 128, 1)
     alias_rw_up = buf[:512].view(2, 256)
     alias_rw_dn = buf[:256].view(2, 128)
     alias_so = buf[:16].view(torch.int64).zero_()
@@ -2237,8 +2234,8 @@ def test_cpu_trellis_prepared_waves_misses_and_meta() -> None:
         torch.empty((2, 128), dtype=torch.float32, device="meta"),
         logical_dtype=torch.bfloat16,
         group_size=64,
-        up_gate_block_scales=torch.empty((2, 256, 1), dtype=torch.float8_e4m3fn, device="meta"),
-        down_block_scales=torch.empty((2, 128, 1), dtype=torch.float8_e4m3fn, device="meta"),
+        up_gate_block_scales=torch.empty((2, 256, 1), dtype=torch.uint8, device="meta"),
+        down_block_scales=torch.empty((2, 128, 1), dtype=torch.uint8, device="meta"),
         up_gate_row_widths=torch.empty((2, 256), dtype=torch.uint8, device="meta"),
         down_row_widths=torch.empty((2, 128), dtype=torch.uint8, device="meta"),
         up_gate_slot_offsets=torch.empty((2,), dtype=torch.int64, device="meta"),
@@ -5658,7 +5655,9 @@ def test_offline_amd_trellis_compile_matrix_and_fences(
         if name.startswith("int8_grouped"):
             assert expected_int8_isa in kernel.asm["amdgcn"]
         elif name in ("trellis_decode", "trellis_gemv_up", "trellis_gemv_down"):
-            assert ("v_sad_u8" in kernel.asm["amdgcn"]) == (arch in ("gfx1200", "gfx1201"))
+            is_rdna4 = arch in ("gfx1200", "gfx1201")
+            assert ("v_sad_u8" in kernel.asm["amdgcn"]) == is_rdna4
+            assert "v_mul_u32_u24" in kernel.asm["amdgcn"]
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="ROCm HIP compiler is Linux-only")
@@ -5689,6 +5688,7 @@ def test_offline_rdna4_trellis_dense_batched_compiles_zero_spills(
         _assert_clean_amd_compile(kernel, "gfx1201", check_vgpr_spills=True, check_lds_fences=False)
         if name in ("trellis_gemv_up", "trellis_gemv_down"):
             assert "v_sad_u8" in kernel.asm["amdgcn"]
+            assert "v_mul_u32_u24" in kernel.asm["amdgcn"]
 
 
 def test_offline_trellis_compile_validation_errors() -> None:
@@ -5732,7 +5732,7 @@ def test_offline_trellis_compile_validation_errors() -> None:
             intermediate_size=256,
             block_size=256,
             variable_rows=True,
-            bytes_per_block=143,
+            bytes_per_block=144,
         )
 
 

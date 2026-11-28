@@ -1,8 +1,8 @@
-"""Golden Trellis v2 decode vectors encoded by ``piper_kernels.trellis``.
+"""Golden Trellis v3 decode vectors encoded by ``piper_kernels.trellis``.
 
-Each vector is one seeded Gaussian block encoded into little-endian bitstreams
-with two trailing wrap guard bytes per block and checked against the portable
-INT8 decode reference (``decode_reference(..., round_int8=True)``).
+Each vector is one seeded block encoded into little-endian bitstreams with four
+trailing wrap guard bytes per 4B-aligned block, uint8 UE4M4 scale code, and
+expected INT8 values from the portable decode reference.
 """
 
 from __future__ import annotations
@@ -12,7 +12,7 @@ from dataclasses import dataclass
 
 @dataclass(frozen=True)
 class ResearchVector:
-    """One encoded block: layout, FP8 E4M3 scale bits, stream and expected INT8 values."""
+    """One encoded block: layout, UE4M4 scale code, stream and expected INT8 values."""
 
     block_size: int
     block_bits: int
@@ -25,140 +25,140 @@ RESEARCH_VECTORS = (
     ResearchVector(
         256,
         768,
-        100,
+        216,
         (
-            "dd781073e03f9d89e240f02e9035b004511020478e98ab7c9be9a067ca71e326025bfd3187b0b9ae"
-            "566f380c70aac92c7307dc17983538c96902e0db37bd9a2593453bc29773b1f78e518d900dec3f5b"
-            "bf7d47fe5953973cf15fe28b904930b4dd78"
+            "b35747c0fb5e5c01bd80592d28695cdb24bcedef2a3aa9e494f21ee958729e9c9ef4cdd29cd5dd8a"
+            "9e0e3d45cc0bb44ba0b432151a640790f4575cab717bbb001f9e6d92010bae9b2fd74f91c5b61d0b"
+            "0c057bb758c892024dbb29868aeaa333b35747c0"
         ),
         (
-            "f7113206170ae1c8def80825f10652dd2abe1738b4c01f0107d9e619f8fa03f8ab14f5f31c1af2dd"
-            "50142fe7e7ea28261d050d0616c7f3240fc147daf91b111313bcc40af3e70c0534e208df391ed226"
-            "71e1be7fb61bb4052debf80f1810e7d1c3314812e718240a41c9d7f8f5c4fe1d25ef0de4f8c45bfb"
-            "d01ceca3e1ece82bce430956b60dd7b7faba7fb4f440d0c80d41d7f21f38b6f1dbfcdc29e13ba732"
-            "0c080c0e3f190d0f0acbdaf110f009cac2e00d030afb1b3d950e3dcd500c1fb7fe1ac4e359b89a9f"
-            "e9e6f7dffb1a0f252015e013d8d3ce32de39efe0ddfb0c21995211043e1621d6cb1dd926f1183e2e"
-            "7a48ee03dd0ecb2bf323dad1fcce063e"
+            "130da4e6cec1a4f2dde551b1390af468ee3035d5ef6a07b9012ab7a55b2d0f3740ed3439fe5b14b5"
+            "f8391eee282f344d96fd87bfe4ffe672f8f5420656f42416763e252adb2befceb7042c0f2d671e23"
+            "56264ecb3cd2d1f9da1509f43e3d4a0ced3c751ddec6cfde1f3a3cfdac2e642e6a3419b6316f561d"
+            "e71638f7102c547f561b0e57f013297c3085cee72719d3dcca95c50f3ffe5081b6deb2c40628cd00"
+            "ee13ba6d07f31aebd3201dbbc7f7d5dedeb62cdb51e32ae2f6e94edc6f77df1b3eecf30d33e4cc1b"
+            "ce34ade1ebf7fa2d231f25e76731084bc2140432d92ee4bf478a1bc816002e107bf1fc22c76630f8"
+            "f6dcc1fde2fe03353925dceb3e19e7d0"
         ),
     ),
     ResearchVector(
         256,
-        888,
-        100,
+        896,
+        216,
         (
-            "8a2e0139d38b70ede84232a57fed96784aae3ce42c2038fbd6b46936aa4120f03f29344190f95d99"
-            "fde9bbb1d5f544c47662d5ce8d2c34f79e9dbe5aac48f39fcd981821771bc0df8f2216a22002c0e4"
-            "b676d5ae5c821de9edd710a20e9d8549bb0dadc85933d18de90d7835d574b28a2e"
+            "6d89bd1e0ee3cce80e5b63b598848dc5bebd571d5f8ce6f8fc5541c0d244a5cc31e8b4190efe41f5"
+            "c9126ac0a7e227c5d016477715c3604ab25df2a3522fb81d86b0613c656e239e9cf1283634d3bceb"
+            "20b21176348c7aeef42aa5068257e6f34995c08d98a8b41b790572e4c0c4d1e66d89bd1e"
         ),
         (
-            "a7f1ff015050d6e80fc6cd73e6de30da3ee9f006da2e5acecf4f51f71510e316ed377f0f2965d916"
-            "0b8104ace101bece399f34293fefc0fb0d0b2507f61fd9c446e1f313e773fe0ef1ba4de75ca31220"
-            "290f33c622352c5b060e20fcb61529d713fb41d7f12f1ff9c8f8f5ec334c1c1b295145c20e09e9e8"
-            "0f1fe0c4a501e32fe1d7f71a39f7cf973020f40af10707612310e80714fd0ffec31fe9650e01170b"
-            "1d36ef0e47b0c9fe4f2fede215232c3ef0bd3bb2a7f72e20b30d092bf726a3c6d5bff90606d4fcd4"
-            "44d900e6d0edececa70d161d340f091dcc3215ff953e07f112fbf8281d031b42eff04d1608f1bb0a"
-            "01fe13ac09dcc3e1fbb1ba5edf062b24"
+            "f553c558444420aecc0b60c403f719ba11f0f9fa8d21dc30c4ec00fbd9115c9f16ed2eb024f2d220"
+            "d894cbc445cea821a79438d5021822fbf5be2ddc0623a26efce1123433a59addfad00be5ce45165a"
+            "05360d0ffefa9728f642d6f8e5f4a8e4f25d9adfe1385451173d12b8d1e69bd93e40afc2812322d7"
+            "f4f88d1b5d2e1008e61502fdb685c7041f5103d5b5e0ccb1703133351cf08e2af23d2a14e53f582a"
+            "274c0a751122131f29ffb5c904ed5e090fffd7eb10eae7dff024c325ee0fbabe0e05e8e52208fc23"
+            "fc30f10854f1c0814eed03cb0fe323ef08e50f2bebfb4b65ef5cc90a0fe2eb0327a61e29d80952d8"
+            "39e70adaf128f2140ffd22819cba152a"
         ),
     ),
     ResearchVector(
         256,
         1024,
-        98,
+        214,
         (
-            "1c24e1c7abb1fe1768a0e8d1882a102996c53b2dbc28994ab262b6c0ef6e7b26dbdf0a5ed1f873ea"
-            "fdda94b0e4e269fb4231ad0cd17291ff092f9d386ad8b48076cbe5510c3325982c5f5d71d8744095"
-            "b9df3d73d2d12bac0cbaaf1a08068a42b96c4107cd8b76b83572193b31a7f39c4dadac1c92647058"
-            "558b5d920a4501b01c24"
+            "67c1fbae78a894bc301acdb53502284649856a6375ba663f7a6ad99d6627e0e7ed567ef7f9f2f439"
+            "6588a82bb947f634877b91d3bf5a353f292cf9c25af7a5506d109f223bd955ebd3ad9abfa3f85b40"
+            "13c726aa05cea8e3e104105311d1e0294791b53fc1eeab86c6ed89f27f8a6387c211c327e4f7cb40"
+            "35635fed13176af867c1fbae"
         ),
         (
-            "d0ff40ed08f81dcd08b05df618ddf4240ba10e0f4c49ed3b24fb47cf282b351576bebe0337e5df39"
-            "221410ceff020af423c5f20f0fc8db29f814bde62105011910adfb201cec06fae6280d43f927ef3a"
-            "c9fce7f1d535073b05392a0bd92f284f1bf600201ecfdcde2cd405d4fbe518f31511390d36eec811"
-            "9e092711b6b851db1f16f10ff146d822fc42bdc8133b3816f0d8de05e8dfcdd5f016f4d548aaebfa"
-            "4cd8edfb20dd18153afb0f18d2d60de40be4102b0aab18179e11a1f29c053aa123fa4f19da0919de"
-            "1f14f31a492ae04e16e216d1f901321de50ed80121fe1b0eeb301ed0f8caee04d109c1401d0fff65"
-            "34df4722140e230ee6024604ca54b0f7"
+            "15ddfb3e1529ee16f0da2fe738e100d5f4920602642ac8fcabb950ed50f3b33b2ce2453918b738fe"
+            "cd37feebfdc402f121f2d87bd3e9a8eedc0ffa77231881dc9c29c9d6fd4105e6d6f3fec70aece6a0"
+            "08c4ecc3172c10030cf2debf11f1de68e05ee439ed255ffbf2090fab95d10b0f14fe0fe444ceeb16"
+            "ef28152c3e321949e452f16fe7cde3c5fe0bc727da0c3a0c30e8faba2518c0e6e8d146e7f4d73b4a"
+            "05bac61602f3bae9f525d1baf111d3c0fa0e66ae29e0fb40d5bf35dd58ff2e2932d931e826dd4a7d"
+            "fc2dc2270e9821f268e881bef144a91debfc10df0ff328581de912c223e6b7b8d9eaf9f4da2f0b3"
+            "e9bcd4de41904bf53542ce7aeafd9d30a"
         ),
     ),
     ResearchVector(
         256,
-        1144,
-        100,
+        1120,
+        216,
         (
-            "63af2539f1ac579202da3684bf63cbdd223e18ffbeca926bebd099db556fb25c93624ccc56dcaf15"
-            "7279bb27ecf735532b5cbfaa65cf4083799fca7b6178eb7a574a106146252131db6911a75066e27e"
-            "c5e83f20b40dd0ff17205d05d33f83aac4faacb6cb7c9287198f1864e0b7b52fc55ee684fb52bbb0"
-            "d73298744a8fc3c7aa298994f9b5da594a2d267c8e9fcc63af"
+            "1d5d45908c52523cfcb132a163d96b23979924eb2d8e78df038de0ee79fa70dedad047855e072144"
+            "e7189350ee0588c2f8538efb79c44d5951c967981fd28074e80403128e88cb6b54219534b8ebe9ae"
+            "d094bd494c4fc74ff34ec03591da3027ccdc0a90db1daa082f88e29e9633f3cc9b8cb5d7f700e858"
+            "313844fa8d44d97374e3df5495d8cf6162e694b21d5d4590"
         ),
         (
-            "23fad4d8ed0b0cf9002c142504b6b5662c46e92515f5202ff7fbc6d8c41742d2290c11ffcb18dd26"
-            "eb10043111fb1ddde8b7d8e4ac21f0ca8efa1618fda9f0fb6123150eff77d39133f4a9eddc0fe3bb"
-            "2430c410f5d1f2a5f509e32e0c19f7f93c0fdddd3de2af0fecf9c7b7f1bb18e72223fd06091842a7"
-            "37bd02d2cde9273521fb06eef4e20eed0013e0fb150ee68dd91ce920ebced8b0eaee0011f0df0a32"
-            "b106e8c31f4004ee1f48c3ece117e32aff16f6d707de6d140315cfcc032ee8dbe0e78fdd07243605"
-            "2a7f37f8f128de9e1502e04de408083641fa4327133657faf8c7e013ddeff63fe41506dd0ca1ffd"
-            "5add7fc4e0372a70408b8b231fe234ad8"
+            "d7f422fde0d119cdf13302f1fdc4e015e7ded829db08c44be828a29d01f941cd20c6e3e0ac4f4ee6"
+            "a6510150baccab48eefa711b00f4df2d66f647e6bc09242009502ec9308ee52c2e54053cfb57fadf"
+            "25c82097f1292015401d3c4e05152de6dc25101c60cde87f93f0dd053b20f981fb2e98acd9aa5838"
+            "8408d2dfed00824c4b49e1d7f902827ba8fc6676d03505f1151dce28d1f4fffeb2f3164e2bf3aa10"
+            "37192efa6a7f315e1044bcc4f2ce1715a5f1d07fc2f9b8e6bfcdd07fbfb8048181d51c51f414dfda"
+            "10bb58f162e5f23212e6418121a0be004d0720f50230fcf822ecccceb8e4f8e8f4ed440bf402def1"
+            "e42ce6441b5ac2fa36d3f8248e212909"
         ),
     ),
     ResearchVector(
         224,
-        1000,
-        98,
+        992,
+        214,
         (
-            "ce7799b357b991c97502a1ea94971ace67fe3538df23c941012f217acfdcf24c7c4da196a42710ba"
-            "b8dda3a9325995469265ad161c663f2ee3ef672077eef5632a21c7efcc4f821356fa42c077a69ad0"
-            "be1c92f50e4c9e4b3509c53d000ceb2ea272acaa2984ad50ca2c95720db930254c63a671282895ab"
-            "27585edd6ace77"
+            "020b1f45efb3c70e5fb4f1423555c848bc14786e7a970c5ae763c3305647353cb32568160012dce1"
+            "dc5ae4ab407922ba0a97511f79b92f53fd4be2a93293e589ab4b90103c515b799daa69faef5a076a"
+            "3e7ef44de29321079a97ed6fbc0d0cf3820dc697186e4bb381f21761219e10dc3a711dfbe9849437"
+            "ac4e4164020b1f45"
         ),
         (
-            "05f60cfaf714f4220b0428f506f6f1d222d8f91043f70e36ba09f0d1d0da26e835091123fe17f723"
-            "0bc0e81bf506ef0a3cf4f621f7fe00c9370ce5d5e321f936330628220840160efce21c1f5f1216e8"
-            "2e00e60bd1e9e10433edd23120f51911da2a06c8fbbf22f216f119a51311e635eee90fcad1f5f3f9"
-            "e63915e311201ad5372ee538cbe506100110e4ef33a90eeaf8cb34f641c022ff234126fddbf4e723"
-            "0eed3ff71b12e4402efa11531b18f2e5ebd1ecff01b11107bfcb2147131a13d8deeafcfe0c29ff30"
-            "22d11bfafc42e12c14fad6e50b19adfd17ce131c7d1f15b9"
+            "581a0e0bbd1a1a26c637890f45d33a3700dffcca1336df0f4d10f4b144220cd86fdc651ce8e12950"
+            "03d29addde9a250ef9003af62815e8083694ebf90bf90be01ad7bda4e6070fddfca1a54409558159"
+            "1ff5c98feae6f735aad0d9be341e1f1c32143ef33ef415e6f42ac0c9fbc40f0cadd5b9080214c50"
+            "5d723e0dc280a66d7eee8f73d55e74df7b7e8040325ead2a421f1ca3e2d0d1dd027e2d10b1b1ceb6"
+            "3262cd405befa2af4e7bd8f664201f3cbaaeb2e510df1f223480b093ac831f45825caf545edf4ea1"
+            "9fae3e732f2010cba03db0a6000f1cef801fec5e00bd4114d"
         ),
     ),
     ResearchVector(
         256,
-        1400,
-        100,
+        1408,
+        216,
         (
-            "90f47a5fe36de431053ff0fd78786e4a5bbd2960b452f06d6ebd220f1f5191d8a1bedcc80d630edb"
-            "9ea5b37c6e35ffc63312b9ad457483e57ec0382a0dd91fc71082ca6d1811a990ad314629320cd936"
-            "7d6188c9079cab136f38657f38ce4216b8d86c536c317fd50a63036be33c9ef40ca2c0eb9382269d"
-            "050ac477dae4b1e652a683199380a4656eac65f2e0bcb09d46aa8011f5e257beb338c40ca1df0607"
-            "e834c12c8f83e3c51966fb5867ab2290f4"
+            "e323135977688473eaa91fdedb2f1de1e9bde5e6c05946791f9ea2384b626139e9dc69e4dd0aa0ba"
+            "512ea7d2f5c8f449496cc13384df9964b74c73d82e91c0b5e5ed5703d9de1f61f823c08a49b4ae7a"
+            "80cdd67c91deb473f77c34dc21af8c7c9e07cc2b6533060957f7e25c4682631a0e1f713684b6bc99"
+            "7f92a1a9b008aef78944ee65698ae21c6139e8042bf85d4503d25687254528d011b0199543978be4"
+            "a4d274de9658a41e96e31d5d86e20fdee3231359"
         ),
         (
-            "b9c00323ee1dcf30fcc7c3e14b12212a57fd52d0fefe0201f800dda82fc73bead6f0ceb6c9cdf6dc"
-            "1023292806fb1b2024241a11ad59b6ea0110c5f9b92b0223eef3d5efe71d14bc513199ef3216182f"
-            "facbf101d12428434bd0a7bef555f407f0ee4a1fd7d0ed26328ccde8e9dab2eb122058e6e432ce28"
-            "18d924356cfbf8fbf92a41021dfa57e243e7dd072be110f8690e0e97431d08d15a161c3ddc23255f"
-            "f5d619b5d2c30c2be9ded7c4dfdbff19de004834bacdc0d728d7c31a4611eb81aadfdbbff4e2e5cb"
-            "6cb91236d7f0e3db51001a38dff35000edb025deb610f0018ff89a23c017e5e1d44def192be0fd0f"
-            "ed262d0fdf02dafda331151029035e00"
+            "083fca7ef8e819f6f73fe6a0e6f50fb569092ec931f0c211481856120850b212f5235efad9ac040b"
+            "32bbc2ee171bdc4a291d2deb08390eecfd37eb50501b3e5124e42cf32c6909f4b964c4e2bb0bf508"
+            "b6f0e85b1f40f419c1d852e7fcec09fc94eab6f90eda0554f40e21e8dfb3c1151834fb58f70bcf0d"
+            "38f13cdb55ab0cbddd32cfb51324c2eea6e538e6f4f4ddb4c4521f01d0a4cca6e3eaf6fa22deb20"
+            "63fe8d74be0f93e984585fcfc08cab9f1e534d667d558205d40b16013e64bdb7c5bac04df14c40d1"
+            "8361cb6d950c85bfbbd0f5069aa1cbcdffec1fddb1023e050347f3c1b5b2b28850721460cf6f5dd1"
+            "d40c981a5f8f61e2bec1a1a160996d715"
         ),
     ),
     ResearchVector(
         256,
         1536,
-        99,
+        215,
         (
-            "b6eb1afcfecadd4f8a41215abec5d712bc1d8d870389df91b62b2f09ce0b84650ac0989ed892a7bc"
-            "062ddcff41ae18463bfe7dbc9d4eb4b51da1ceed01170b4d8df105730771c0360f7e96677a7bc6fb"
-            "79503ee22e5584c2f4cbdd795ff6e751a4c867c4008e35ebc3c9a7d6ea453025e968ecca52ed24d0"
-            "d5c5d4dac86315d23d81ee7fb66d961205a2495608a5fdcde376f6892600621bd5c809492ed010ba"
-            "eff84f9cb343f1f1e1f7618747dadcf966edc1c959be67eafbddd7092e59a72cb6eb"
+            "5c91e39adfe932ea3b7a70637574ba20f80e0afbc928d3b887ac9faf3fbb63e6e0feec3316864ede"
+            "71423a2e26f410f623e9382ce310bba1ab40f67f9f9cb51a27ffd729429efa72a3c30cacc06a3f8e"
+            "831339a82a00cbd31e8fbce7f74bf08b7400392cd91e74aa80274dc2e08f1f1c421cb633567b1663"
+            "3da21456d16c7ef9e95c99b6b75fba064d42bf58183faa015f1c44630d8499af54774fbe0ad92365"
+            "1d7441634c459667e0092f63d3a5f35f3a4b9f1576f2d0bf0dd2f30b645ee1865c91e39a"
         ),
         (
-            "c03128f716c701e6d3f3b8c4d7bf4b3fc9271ada04b2ffed1134fef4e3f3dacced1cfa1505dd03c2"
-            "1030b3a91bc1343536edfb2a3009f8b6aaf720e6221454080aea301b2af938020ea1e1082024f307"
-            "f3d73614cbecff2bb9efd5cb36c017e24c0df8d50a3e42f1e8f6fa3439169c30fbcb4e4308e34005"
-            "09d5eaf929ebd329ed0ebd2d0cfc0f1c1743c202fe09e53c5b1f201a01c30238d5f9b90116c614ba"
-            "effe23b8e7eb2706f62fdc0d0decf4db0186c0d8a02729f9e30fe1ce13f3d9fcf5f43431a7bc0c40"
-            "fdef14185bfb22ecd106e3f8b710c420c7fcdec503d4f51610f3fffeff38f9ead9d0cc012dfe3312"
-            "da1c07e8cafddcd3f00ce3360effc719"
+            "0703694017c6483c26d3fd14140c2b10f7220be5b2d514b817091b36171d2df54099ffee35ba36ce"
+            "c6e1d222ba08dfbc0118fc0b2fca2dbc0a42e032d30e262fcf36fa4425a1e9312700e4becddc9d07"
+            "b865b12aa8eda5586f6edd9f49f6cf2b2801140ec011f72d6b3c341bcaef4de801d5fd1c36810d1c"
+            "172de9f801ba1c81fa24d724c3edc9cc1259fff145f5f20920bb0ee1fd14d63e06f4c033f4dcfc14"
+            "40c3447af62513b8341a3541d5771fbdf6e001f631f5b3f614b51a1beb9a95335f9e0b49e181d745"
+            "1206f6f8b22812d2eefa65e11311134534440f1a2d0d81de0ff4e61a31bddfdf2cfd0d220a0f81cf"
+            "57f4cae50f4f3d053d94d5b11ad233fd"
         ),
     ),
 )

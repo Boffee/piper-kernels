@@ -22,17 +22,25 @@ MAX_BLOCK_SIZE = 256
 """Weights per block. At least 16, so a state window never wraps twice."""
 
 BLOCK_SCALE_BITS = 8
-"""Each block stores one FP8 E4M3 scale."""
+"""Each block stores one pre-scaled unsigned E4M4 (bias 15) multiplier byte."""
 
-WRAP_GUARD_BYTES = 2
-"""Trailing wrap guard bytes per block (copy of bytes 0 and 1 for wrap-free 16-bit LE loads)."""
+UE4M4_BIAS = 15
+UE4M4_MIN_POSITIVE = (2.0**-UE4M4_BIAS) * (17.0 / 16.0)
+UE4M4_MAX_POSITIVE = (2.0 ** (15 - UE4M4_BIAS)) * (31.0 / 16.0)
+"""Unsigned E4M4 scale parameters: ``code == 0 -> 0``, ``1..255 -> 2^(e - 15) * (1 + m / 16)``."""
+
+WRAP_GUARD_BYTES = 4
+"""Trailing wrap guard bytes per block (copy of bytes 0..3 for aligned wrap-free loads)."""
+
+BLOCK_ALIGN_BYTES = 4
+"""Per-block storage alignment in bytes (code bytes and stored bytes are multiples of 4)."""
 
 BLOCK_OVERHEAD_BITS = BLOCK_SCALE_BITS + 8 * WRAP_GUARD_BYTES
-"""Total non-code metadata overhead bits per block (1 FP8 scale + 2 wrap guard bytes)."""
+"""Total non-code metadata overhead bits per block (1 UE4M4 scale + 4 wrap guard bytes)."""
 
-LCG_MULTIPLIER = 34038481
-LCG_INCREMENT = 76625530
-"""QTIP's 1MAD code: ``x = (34038481 · state + 76625530) mod 2^32``."""
+LCG_MULTIPLIER = 0x009E3779
+LCG_INCREMENT = 0
+"""24-bit zero-increment 1MAD code: ``x = (0x009E3779 · state) mod 2^32``."""
 
 CODE_OFFSET = 510
 """The code numerator is the sum of ``x``'s four bytes minus 510, in ``[-510, 510]``."""
@@ -49,13 +57,13 @@ class TrellisLayout:
     """How each block of a trellis-coded matrix stores its code bits.
 
     A ``[N, K]`` matrix is cut into ``K / block_size`` blocks per row, each
-    encoding ``block_bits`` code bits in ``block_bits // 8`` whole bytes plus
-    ``WRAP_GUARD_BYTES`` (2) trailing wrap guard bytes: one step per weight,
+    encoding ``block_bits`` code bits in ``block_bits // 8`` code bytes (a multiple
+    of 4) plus ``WRAP_GUARD_BYTES`` (4) trailing wrap guard bytes: one step per weight,
     shifting in ``step_bits`` or ``step_bits + 1`` bits with
-    ``step_bits = block_bits // block_size``. Steps of both widths are
-    interleaved by a fixed rule, so these two numbers determine every step's
-    width. ``block_size`` is from 16 to 256, and ``block_bits`` is a multiple of
-    8 from 2 to 6 code bits per weight.
+    ``step_bits = block_bits // block_size``. Steps of both widths are interleaved by
+    a fixed rule, so these two numbers determine every step's width. ``block_size``
+    is from 16 to 256, and ``block_bits`` is a multiple of 32 from 2 to 6 code bits
+    per weight.
     """
 
     block_size: int
@@ -65,13 +73,13 @@ class TrellisLayout:
         size = validate_block_size(self.block_size)
         if isinstance(self.block_bits, bool) or not isinstance(self.block_bits, int):
             raise TypeError(f"trellis block_bits must be an integer, got {self.block_bits!r}")
-        lowest, highest = MIN_BITS_PER_WEIGHT * size, MAX_BITS_PER_WEIGHT * size
-        if self.block_bits % 8 or not lowest <= self.block_bits <= highest:
+        lowest, highest = _code_bits_bounds(size)
+        if self.block_bits % 32 or not lowest <= self.block_bits <= highest:
             min_stored, max_stored = stored_bytes_bounds(size)
             raise ValueError(
-                f"trellis blocks of {size} weights take {(lowest + 7) // 8} to "
-                f"{highest // 8} whole code bytes ({min_stored} to {max_stored} stored bytes "
-                f"with {WRAP_GUARD_BYTES} guard bytes, {MIN_BITS_PER_WEIGHT} to "
+                f"trellis blocks of {size} weights take {lowest // 8} to "
+                f"{highest // 8} code bytes in multiples of 4 ({min_stored} to {max_stored} stored "
+                f"bytes with {WRAP_GUARD_BYTES} guard bytes, {MIN_BITS_PER_WEIGHT} to "
                 f"{MAX_BITS_PER_WEIGHT} bits per weight), got {self.block_bits} bits"
             )
 
@@ -121,12 +129,19 @@ class TrellisLayout:
         return tuple(narrow * t + (t + 1) * wide // size for t in range(size))
 
 
+def _code_bits_bounds(size: int) -> tuple[int, int]:
+    """Return 32-bit-aligned inclusive ``(lowest_bits, highest_bits)`` for validated ``size``."""
+    lowest = ((MIN_BITS_PER_WEIGHT * size + 31) // 32) * 32
+    highest = ((MAX_BITS_PER_WEIGHT * size) // 32) * 32
+    return lowest, highest
+
+
 def stored_bytes_bounds(block_size: int) -> tuple[int, int]:
     """Return inclusive ``(min_stored_bytes, max_stored_bytes)`` per block."""
     size = validate_block_size(block_size)
-    lowest, highest = MIN_BITS_PER_WEIGHT * size, MAX_BITS_PER_WEIGHT * size
+    lowest, highest = _code_bits_bounds(size)
     return (
-        (lowest + 7) // 8 + WRAP_GUARD_BYTES,
+        lowest // 8 + WRAP_GUARD_BYTES,
         highest // 8 + WRAP_GUARD_BYTES,
     )
 
@@ -159,9 +174,9 @@ def resolve_layout(in_features: int, bits_per_weight: float) -> TrellisLayout:
     """The layout that encodes ``in_features``-wide rows in at most ``bits_per_weight``.
 
     ``bits_per_weight`` counts each block's code bits, its ``WRAP_GUARD_BYTES``
-    wrap guard bytes, and its FP8 scale; a block of
-    ``resolve_block_size(in_features)`` weights takes the most whole code bytes
-    within it. Raises ``ValueError`` when that leaves a block outside 2 to 6
+    wrap guard bytes, and its UE4M4 scale; a block of
+    ``resolve_block_size(in_features)`` weights takes the most 4-byte-aligned code
+    bytes within it. Raises ``ValueError`` when that leaves a block outside 2 to 6
     code bits per weight.
     """
     block_size = resolve_block_size(in_features)
@@ -173,8 +188,8 @@ def resolve_layout(in_features: int, bits_per_weight: float) -> TrellisLayout:
         raise ValueError(
             f"trellis bits_per_weight must be finite, got {bits_per_weight!r}"
         ) from error
-    block_bits = budget - budget % 8
-    lowest, highest = MIN_BITS_PER_WEIGHT * block_size, MAX_BITS_PER_WEIGHT * block_size
+    block_bits = budget - budget % 32
+    lowest, highest = _code_bits_bounds(block_size)
     if not lowest <= block_bits <= highest:
         low = (lowest + BLOCK_OVERHEAD_BITS) / block_size
         high = (highest + BLOCK_OVERHEAD_BITS) / block_size
@@ -193,10 +208,12 @@ def default_layout_for_block_size(
     size = validate_block_size(block_size)
     if bytes_per_block is not None:
         return TrellisLayout.from_storage(size, bytes_per_block)
-    return TrellisLayout(size, ((9 * size) // 2 - BLOCK_OVERHEAD_BITS) & ~7)
+    lowest, _ = _code_bits_bounds(size)
+    return TrellisLayout(size, max(lowest, ((9 * size) // 2 - BLOCK_OVERHEAD_BITS) & ~31))
 
 
 __all__ = [
+    "BLOCK_ALIGN_BYTES",
     "BLOCK_OVERHEAD_BITS",
     "BLOCK_SCALE_BITS",
     "CODE_DIVISOR",
@@ -209,6 +226,9 @@ __all__ = [
     "MIN_BITS_PER_WEIGHT",
     "MIN_BLOCK_SIZE",
     "STATE_BITS",
+    "UE4M4_BIAS",
+    "UE4M4_MAX_POSITIVE",
+    "UE4M4_MIN_POSITIVE",
     "WRAP_GUARD_BYTES",
     "TrellisLayout",
     "resolve_block_size",

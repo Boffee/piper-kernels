@@ -38,12 +38,12 @@ def _weight(format_name, source, *, high_first=False, dynamic=True):
         block_size = 64
         blocks_per_row = features // block_size
         generator = torch.Generator().manual_seed(404)
-        block_scales = (torch.rand(rows, blocks_per_row, generator=generator) * 0.5 + 0.5).to(
-            dtype=torch.float8_e4m3fn, device=source.device
-        )
+        block_scales = torch.randint(
+            0x68, 0x98, (rows, blocks_per_row), dtype=torch.uint8, generator=generator
+        ).to(device=source.device)
         scale = (torch.rand(rows, 1, generator=generator) * 0.02 + 0.005).to(source.device)
         if format_name == "trellis_variable":
-            widths = (18, 26, 34, 50)
+            widths = (20, 28, 36, 52)
             row_widths = torch.tensor(
                 [widths[idx % len(widths)] for idx in range(rows)],
                 dtype=torch.uint8,

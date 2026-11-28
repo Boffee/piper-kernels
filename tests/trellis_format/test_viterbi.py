@@ -14,8 +14,8 @@ _nvidia = pytest.mark.skipif(
     reason="the persistent forward requires an NVIDIA GPU",
 )
 
-_VR23 = TrellisLayout(256, 632).compute_step_widths()
-_VR45 = TrellisLayout(256, 1144).compute_step_widths()
+_VR23 = TrellisLayout(256, 640).compute_step_widths()
+_VR45 = TrellisLayout(256, 1120).compute_step_widths()
 _MIX45 = (4, 4, 4, 5, 5, 5, 4, 5)
 """A de Bruijn cycle covering all 8 adjacent 2-width step pairs."""
 _WIDTHS = {
@@ -25,13 +25,13 @@ _WIDTHS = {
     "k5": (5,) * 16,
     "k6": (6,) * 16,
     "vr23": _VR23,
-    "b520": TrellisLayout(256, 520).compute_step_widths(),
-    "b760": TrellisLayout(256, 760).compute_step_widths(),
-    "vr34": TrellisLayout(256, 888).compute_step_widths(),
+    "b544": TrellisLayout(256, 544).compute_step_widths(),
+    "b736": TrellisLayout(256, 736).compute_step_widths(),
+    "vr34": TrellisLayout(256, 896).compute_step_widths(),
     "vr45": _VR45,
-    "vr56": TrellisLayout(256, 1400).compute_step_widths(),
-    "vr23_224": TrellisLayout(224, 552).compute_step_widths(),
-    "vr45_224": TrellisLayout(224, 1000).compute_step_widths(),
+    "vr56": TrellisLayout(256, 1408).compute_step_widths(),
+    "vr23_224": TrellisLayout(224, 544).compute_step_widths(),
+    "vr45_224": TrellisLayout(224, 992).compute_step_widths(),
     "window23": _VR23[-32:] + _VR23[:32],
     "window45": _VR45[-32:] + _VR45[:32],
     "mix23": tuple(k - 2 for k in _MIX45),
@@ -210,7 +210,7 @@ def test_encoder_forward_kernels_do_not_spill(state_bits: int, min_step_bits: in
     k = min_step_bits
     schedules = [(k,) * 256] if k in (2, 6) else []
     if k < 6:
-        schedules.append(TrellisLayout(256, 256 * k + 120).compute_step_widths())
+        schedules.append(TrellisLayout(256, 256 * k + 128).compute_step_widths())
     index = torch.cuda.current_device()
     for widths in schedules:
         for cost_only in (False, True):

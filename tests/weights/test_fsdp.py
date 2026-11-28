@@ -142,7 +142,7 @@ def _assert_weight_close(actual: Any, expected: Any) -> None:
 def test_trellis_weight_omits_fsdp_hooks_and_rejects_updates() -> None:
     trellis_weight = ConvRotTrellisTensor.from_quantized(
         torch.randint(0, 256, (8, 4, 8), dtype=torch.uint8),
-        torch.ones((8, 4), dtype=torch.float8_e4m3fn),
+        torch.full((8, 4), 0x80, dtype=torch.uint8),
         torch.full((8, 1), 0.25, dtype=torch.float32),
         block_size=16,
         group_size=16,

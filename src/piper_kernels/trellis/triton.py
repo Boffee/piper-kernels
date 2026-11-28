@@ -1,8 +1,9 @@
 """Unified little-endian Triton decode of trellis-coded blocks into INT8 or FP32.
 
 Every weight decodes independently: its state is a linear 16-bit little-endian
-window inside a block whose trailing ``WRAP_GUARD_BYTES`` (2) duplicate its first
-two bytes, eliminating wrap-around logic and byte swaps across all targets.
+window inside a 4-byte-aligned block whose trailing ``WRAP_GUARD_BYTES`` (4)
+duplicate its first four bytes, eliminating wrap-around logic and per-word
+bounds masks on uniform aligned loads across all targets.
 """
 
 # Triton's JIT launcher and constexpr arguments are not fully represented by its
@@ -17,16 +18,16 @@ import triton
 import triton.language as tl
 from triton.language.extra import libdevice
 
-from piper_kernels._triton.primitives import decode_e4m3, splitk_tile_bounds
+from piper_kernels._triton.primitives import splitk_tile_bounds
 from piper_kernels._triton.runtime import device_context
 from piper_kernels._triton.targets import GFX120X_ARCHITECTURES, AcceleratorTarget
 
-from ._amd.isa import sad_u8_lcg_numerator_i32
+from ._amd.isa import packed32_u24_sad_4_numerators_i32, u24_sad_lcg_numerator_i32
 from ._layout import (
     CODE_OFFSET,
-    CODE_RECIPROCAL,
     LCG_INCREMENT,
     LCG_MULTIPLIER,
+    UE4M4_BIAS,
     WRAP_GUARD_BYTES,
     TrellisLayout,
 )
@@ -38,7 +39,15 @@ _WRAP_GUARD_BYTES = tl.constexpr(WRAP_GUARD_BYTES)
 _LCG_MULTIPLIER = tl.constexpr(LCG_MULTIPLIER)
 _LCG_INCREMENT = tl.constexpr(LCG_INCREMENT)
 _CODE_OFFSET = tl.constexpr(CODE_OFFSET)
-_CODE_RECIPROCAL = tl.constexpr(CODE_RECIPROCAL)
+_UE4M4_EXP_OFFSET = tl.constexpr((127 - UE4M4_BIAS) << 23)
+
+
+@triton.jit
+def decode_ue4m4(code):
+    """Exact FP32 multiplier decoded from unsigned E4M4 (bias 15) byte bits."""
+    c = code.to(tl.uint32)
+    val = ((c << 19) + _UE4M4_EXP_OFFSET).to(tl.float32, bitcast=True)
+    return tl.where(c == 0, 0.0, val)
 
 
 @triton.jit
@@ -48,11 +57,13 @@ def _decode_lcg_numerator_i32(
     use_sad_u8: tl.constexpr = False,
 ):
     """Compute signed LCG byte-sum numerators from 16-bit trellis states."""
-    x = states * _LCG_MULTIPLIER + _LCG_INCREMENT
+    if use_sad_u8:
+        return u24_sad_lcg_numerator_i32(states)
+    x = states * _LCG_MULTIPLIER
+    if _LCG_INCREMENT != 0:
+        x = x + _LCG_INCREMENT
     if use_dp4a:
         return dp4a_lcg_numerator_i32(x)
-    if use_sad_u8:
-        return sad_u8_lcg_numerator_i32(x)
     return ((x & 255) + ((x >> 8) & 255) + ((x >> 16) & 255) + (x >> 24)).to(
         tl.int32
     ) - _CODE_OFFSET
@@ -66,19 +77,13 @@ def _load_u32_word(
     full_words,
     limit_bytes,
     valid,
+    tail_word,
     has_tail_bytes: tl.constexpr,
     ptr_aligned: tl.constexpr,
     evict_first: tl.constexpr = False,
-    clamped_load: tl.constexpr = False,
 ):
-    """Load an LE uint32 word within ``limit_bytes`` (clamping assumes ``full_words >= 1``)."""
-    if clamped_load and ptr_aligned and not has_tail_bytes:
-        safe_idx = tl.minimum(idx, full_words - 1)
-        if evict_first:
-            w = tl.load(u32_ptr + safe_idx, eviction_policy="evict_first")
-        else:
-            w = tl.load(u32_ptr + safe_idx)
-    elif ptr_aligned:
+    """Load an LE uint32 word within ``limit_bytes`` (0 outside bounds)."""
+    if ptr_aligned:
         if evict_first:
             w = tl.load(
                 u32_ptr + idx,
@@ -89,18 +94,7 @@ def _load_u32_word(
         else:
             w = tl.load(u32_ptr + idx, mask=valid & (idx < full_words), other=0)
         if has_tail_bytes:
-            is_tail = valid & (idx == full_words)
-            base = idx << 2
-            b0 = tl.load(byte_ptr + base, mask=is_tail & (base < limit_bytes), other=0).to(
-                tl.uint32
-            )
-            b1 = tl.load(
-                byte_ptr + base + 1, mask=is_tail & ((base + 1) < limit_bytes), other=0
-            ).to(tl.uint32)
-            b2 = tl.load(
-                byte_ptr + base + 2, mask=is_tail & ((base + 2) < limit_bytes), other=0
-            ).to(tl.uint32)
-            w = tl.where(is_tail, b0 | (b1 << 8) | (b2 << 16), w)
+            w = tl.where(valid & (idx == full_words), tail_word, w)
     else:
         base = idx << 2
         b0 = tl.load(byte_ptr + base, mask=valid & (base < limit_bytes), other=0).to(tl.uint32)
@@ -170,27 +164,49 @@ def _decode_words_4(
     has_tail_bytes: tl.constexpr,
     ptr_aligned: tl.constexpr,
     evict_first: tl.constexpr = False,
-    clamped_load: tl.constexpr = False,
+    uniform_aligned: tl.constexpr = False,
 ):
     """Load LE uint32 words covering a 4-step group and return ``(w0, w1, w2, bit_bias)``."""
+    tail_word = 0
+    if ptr_aligned and has_tail_bytes:
+        tail_base = full_words << 2
+        tb0 = tl.load(byte_ptr + tail_base, mask=tail_base < limit_bytes, other=0).to(tl.uint32)
+        tb1 = tl.load(byte_ptr + tail_base + 1, mask=(tail_base + 1) < limit_bytes, other=0).to(
+            tl.uint32
+        )
+        tb2 = tl.load(byte_ptr + tail_base + 2, mask=(tail_base + 2) < limit_bytes, other=0).to(
+            tl.uint32
+        )
+        tail_word = tb0 | (tb1 << 8) | (tb2 << 16)
     blk_word_base = base_byte >> 2
-    blk_align = (base_byte & 3).to(tl.int32)
-    blk_align_bits = blk_align << 3
-    first_word = (blk_align + first_byte) >> 2
-    w0_idx = blk_word_base + first_word
-    bit_bias = blk_align_bits - (first_word << 5)
-    w0 = _load_u32_word(
-        u32_ptr, byte_ptr, w0_idx, full_words, limit_bytes, valid, has_tail_bytes, ptr_aligned,
-        evict_first=evict_first, clamped_load=clamped_load,
-    )  # fmt: skip
-    w1 = _load_u32_word(
-        u32_ptr, byte_ptr, w0_idx + 1, full_words, limit_bytes, valid, has_tail_bytes, ptr_aligned,
-        evict_first=evict_first, clamped_load=clamped_load,
-    )  # fmt: skip
+    if uniform_aligned:
+        # Uniform 4B-aligned blocks + 4 guard bytes keep w0 and w1 strictly within bounds.
+        first_word = first_byte >> 2
+        w0_idx = blk_word_base + first_word
+        bit_bias = -(first_word << 5)
+        if evict_first:
+            w0 = tl.load(u32_ptr + w0_idx, eviction_policy="evict_first")
+            w1 = tl.load(u32_ptr + w0_idx + 1, eviction_policy="evict_first")
+        else:
+            w0 = tl.load(u32_ptr + w0_idx)
+            w1 = tl.load(u32_ptr + w0_idx + 1)
+    else:
+        blk_align = (base_byte & 3).to(tl.int32)
+        first_word = (blk_align + first_byte) >> 2
+        w0_idx = blk_word_base + first_word
+        bit_bias = (blk_align << 3) - (first_word << 5)
+        w0 = _load_u32_word(
+            u32_ptr, byte_ptr, w0_idx, full_words, limit_bytes, valid, tail_word, has_tail_bytes,
+            ptr_aligned, evict_first=evict_first,
+        )  # fmt: skip
+        w1 = _load_u32_word(
+            u32_ptr, byte_ptr, w0_idx + 1, full_words, limit_bytes, valid, tail_word,
+            has_tail_bytes, ptr_aligned, evict_first=evict_first,
+        )  # fmt: skip
     if needs_w2:
         w2 = _load_u32_word(
-            u32_ptr, byte_ptr, w0_idx + 2, full_words, limit_bytes, valid,
-            has_tail_bytes, ptr_aligned, evict_first=evict_first, clamped_load=clamped_load,
+            u32_ptr, byte_ptr, w0_idx + 2, full_words, limit_bytes, valid, tail_word,
+            has_tail_bytes, ptr_aligned, evict_first=evict_first,
         )  # fmt: skip
     else:
         w2 = tl.zeros_like(w0)
@@ -211,6 +227,11 @@ def _decode_nums_from_words(
     use_sad_u8: tl.constexpr = False,
 ):
     """Extract 4 16-bit LE states from ``w0, w1[, w2]`` and return float32 numerators."""
+    if use_sad_u8 and not needs_w2:
+        n0, n1, n2, n3 = packed32_u24_sad_4_numerators_i32(
+            w0, w1, rel0, rel1 - rel0, rel2 - rel0, rel3 - rel0
+        )
+        return n0.to(tl.float32), n1.to(tl.float32), n2.to(tl.float32), n3.to(tl.float32)
     bits64 = (w1.to(tl.uint64) << 32) | w0.to(tl.uint64)
     # Steps 0..2 always lie within [0, 58] bits of w0|w1 (rel0 <= 31, gap <= 12, window 16).
     st0 = _extract_16_le_u64(bits64, rel0)
@@ -244,12 +265,13 @@ def _decode_group_4_nums(
     ptr_aligned: tl.constexpr,
     evict_first: tl.constexpr = False,
     use_sad_u8: tl.constexpr = False,
+    uniform_aligned: tl.constexpr = False,
 ):
     """Load LE uint32 words for a 4-step group and return 4 float32 code numerators."""
     w0, w1, w2, bit_bias = _decode_words_4(
         u32_ptr, byte_ptr, base_byte, first_byte, full_words, limit_bytes, valid,
         needs_w2=needs_w2, has_tail_bytes=has_tail_bytes, ptr_aligned=ptr_aligned,
-        evict_first=evict_first,
+        evict_first=evict_first, uniform_aligned=uniform_aligned,
     )  # fmt: skip
     return _decode_nums_from_words(
         w0, w1, w2, bit_bias + sbit0, bit_bias + sbit1, bit_bias + sbit2, bit_bias + sbit3,
@@ -368,16 +390,17 @@ def decode_scaled_4(
     use_sad_u8: tl.constexpr,
     has_tail_bytes: tl.constexpr,
     ptr_aligned: tl.constexpr,
+    uniform_aligned: tl.constexpr = False,
 ):
     """Decode one 4-step trellis group and its block multiplier without materializing INT8."""
     n0, n1, n2, n3 = _decode_group_4_nums(
         u32_ptr, bitstreams_ptr, base_byte, sbit0, sbit1, sbit2, sbit3, first_byte,
         full_words, limit_bytes, non_empty, needs_w2=needs_w2, use_dp4a=use_dp4a,
         has_tail_bytes=has_tail_bytes, ptr_aligned=ptr_aligned, evict_first=True,
-        use_sad_u8=use_sad_u8,
+        use_sad_u8=use_sad_u8, uniform_aligned=uniform_aligned,
     )  # fmt: skip
     sc = tl.load(block_scales_ptr + blk_idx, eviction_policy="evict_first")
-    mult = decode_e4m3(sc.to(tl.uint32)) * _CODE_RECIPROCAL
+    mult = decode_ue4m4(sc)
     return n0, n1, n2, n3, mult
 
 
@@ -425,6 +448,7 @@ def gemv_accumulate_k_blocks(
     block_n: tl.constexpr = 1,
     use_sad_u8: tl.constexpr = False,
     split_x_loads: tl.constexpr = False,
+    uniform_aligned: tl.constexpr = False,
 ):
     """Run the unified single- or paired-row LE block-scaled K-block accumulation loop."""
     b_start, b_end = splitk_tile_bounds(blocks_per_row, pid_k, split_k)
@@ -489,6 +513,7 @@ def gemv_accumulate_k_blocks(
                 use_sad_u8=use_sad_u8,
                 has_tail_bytes=has_tail_bytes,
                 ptr_aligned=ptr_aligned,
+                uniform_aligned=uniform_aligned,
             )
         else:
             n0, n1, n2, n3, mult0 = decode_scaled_4(
@@ -510,6 +535,7 @@ def gemv_accumulate_k_blocks(
                 use_sad_u8=use_sad_u8,
                 has_tail_bytes=has_tail_bytes,
                 ptr_aligned=ptr_aligned,
+                uniform_aligned=uniform_aligned,
             )
             x0, x1, x2, x3 = load_x_rot_4(
                 x_rot_ptr,
@@ -548,6 +574,7 @@ def gemv_accumulate_k_blocks(
                 use_sad_u8=use_sad_u8,
                 has_tail_bytes=has_tail_bytes,
                 ptr_aligned=ptr_aligned,
+                uniform_aligned=uniform_aligned,
             )
             acc1 = fma_4steps(acc1, x0, x1, x2, x3, r0, r1, r2, r3, mult1, block_m)
     res0 = acc0[None, :] if block_m == 1 else acc0
@@ -687,7 +714,6 @@ def _decode_blocks_le(
     q_u32_aligned: tl.constexpr,
     round_int8: tl.constexpr,
     use_sad_u8: tl.constexpr = False,
-    clamped_load: tl.constexpr = False,
 ):
     blocks = tl.program_id(0) * tile_blocks + tl.arange(0, tile_blocks)
     block_mask = blocks < num_blocks
@@ -702,6 +728,9 @@ def _decode_blocks_le(
     num_groups: tl.constexpr = tile_steps // 4
     g = tl.arange(0, num_groups)
     first_step = g * 4
+    uniform_aligned: tl.constexpr = (  # pyright: ignore[reportAssignmentType]
+        (not variable_rows) and ptr_aligned and (not has_tail_bytes)
+    )
 
     if variable_rows:
         base_bytes, limit_bytes, valid_base, eff_step_bits, eff_wide_steps = (
@@ -712,7 +741,8 @@ def _decode_blocks_le(
             )
         )  # fmt: skip
     else:
-        base_bytes = (blocks.to(tl.int64) * bytes_per_block.to(tl.int64))[:, None]
+        safe_blocks = tl.minimum(blocks, num_blocks - 1) if uniform_aligned else blocks
+        base_bytes = (safe_blocks.to(tl.int64) * bytes_per_block.to(tl.int64))[:, None]
         limit_bytes = bitstreams_bytes.to(tl.int64)
         valid_base = block_mask
         eff_step_bits = step_bits
@@ -722,11 +752,6 @@ def _decode_blocks_le(
         first_step[None, :], eff_step_bits, eff_wide_steps, denom, block_size, exact_pow2
     )
     first_byte = sbit0 >> 3
-    group_valid = (
-        block_mask[:, None]
-        if exact_pow2
-        else (block_mask[:, None] & (first_step < block_size)[None, :])
-    )
     decode_valid = (
         valid_base[:, None]
         if exact_pow2
@@ -735,7 +760,8 @@ def _decode_blocks_le(
     w0, w1, w2, bit_bias = _decode_words_4(
         bitstreams.to(tl.pointer_type(tl.uint32)), bitstreams, base_bytes, first_byte,
         limit_bytes >> 2, limit_bytes, decode_valid, needs_w2=needs_w2,
-        has_tail_bytes=has_tail_bytes, ptr_aligned=ptr_aligned, clamped_load=clamped_load,
+        has_tail_bytes=has_tail_bytes, ptr_aligned=ptr_aligned,
+        uniform_aligned=uniform_aligned,
     )  # fmt: skip
     sbit1 = _le_step_bit(
         (first_step + 1)[None, :], eff_step_bits, eff_wide_steps, denom, block_size, exact_pow2
@@ -751,7 +777,12 @@ def _decode_blocks_le(
         needs_w2=needs_w2, use_dp4a=use_dp4a, use_sad_u8=use_sad_u8,
     )  # fmt: skip
     sc = tl.load(block_scales + blocks.to(tl.int64), mask=block_mask, other=0)
-    mult = (decode_e4m3(sc.to(tl.uint32)) * _CODE_RECIPROCAL)[:, None]
+    mult = decode_ue4m4(sc)[:, None]
+    group_valid = (
+        block_mask[:, None]
+        if exact_pow2
+        else (block_mask[:, None] & (first_step < block_size)[None, :])
+    )
     _store_decoded_group(
         out_ptr, blocks, g, first_step, block_mask, group_valid, n0, n1, n2, n3, mult,
         block_size, denom, exact_pow2, q_u32_aligned, round_int8,
@@ -793,7 +824,6 @@ def decode_int8_kernel(
     q_u32_aligned: tl.constexpr,
     round_int8: tl.constexpr = True,
     use_sad_u8: tl.constexpr = False,
-    clamped_load: tl.constexpr = False,
 ):
     """Unified LE decode of uniform or variable-row trellis blocks into INT8 or FP32."""
     _decode_blocks_le(
@@ -803,7 +833,7 @@ def decode_int8_kernel(
         exact_pow2=exact_pow2, filter_active=False, has_slot_offsets=False, per_slot_2d=False,
         needs_w2=needs_w2, use_dp4a=use_dp4a, has_tail_bytes=has_tail_bytes,
         ptr_aligned=ptr_aligned, q_u32_aligned=q_u32_aligned, round_int8=round_int8,
-        use_sad_u8=use_sad_u8, clamped_load=clamped_load,
+        use_sad_u8=use_sad_u8,
     )  # fmt: skip
 
 
@@ -850,7 +880,6 @@ def decode_slots_int8_kernel(
     ptr_aligned: tl.constexpr,
     q_u32_aligned: tl.constexpr,
     use_sad_u8: tl.constexpr = False,
-    clamped_load: tl.constexpr = False,
 ):
     """Unified LE decode of MoE slot-major uniform or variable-row trellis blocks into INT8."""
     _decode_blocks_le(
@@ -861,7 +890,7 @@ def decode_slots_int8_kernel(
         filter_active=filter_active, has_slot_offsets=has_slot_offsets, per_slot_2d=per_slot_2d,
         needs_w2=needs_w2, use_dp4a=use_dp4a, has_tail_bytes=has_tail_bytes,
         ptr_aligned=ptr_aligned, q_u32_aligned=q_u32_aligned, round_int8=True,
-        use_sad_u8=use_sad_u8, clamped_load=clamped_load,
+        use_sad_u8=use_sad_u8,
     )  # fmt: skip
 
 
@@ -872,22 +901,15 @@ def _decode_stream_flags(
     variable_rows: bool = False,
     ptr_aligned: bool = True,
     per_slot_2d: bool = False,
-) -> tuple[bool, bool, bool, bool, int]:
-    """Return ``(use_dp4a, use_sad_u8, has_tail_bytes, clamped_load, num_warps)``."""
+) -> tuple[bool, bool, bool, int]:
+    """Return ``(use_dp4a, use_sad_u8, has_tail_bytes, num_warps)``."""
+    del variable_rows, ptr_aligned
     has_tail_bytes = per_slot_2d or (stream_bytes % 4 != 0)
     is_gfx120x = target.is_hip_architecture(*GFX120X_ARCHITECTURES)
-    clamped_load = (
-        is_gfx120x
-        and (not variable_rows)
-        and ptr_aligned
-        and (not has_tail_bytes)
-        and stream_bytes >= 4
-    )
     return (
         target.is_nvidia_cuda,
         is_gfx120x,
         has_tail_bytes,
-        clamped_load,
         1 if is_gfx120x else _DEFAULT_DECODE_WARPS,
     )
 
@@ -901,10 +923,10 @@ def _decode_launch_flags(
     ptr_aligned: bool = True,
     per_slot_2d: bool = False,
     round_int8: bool = True,
-) -> tuple[bool, bool, bool, bool, bool, int]:
-    """Return ``(use_dp4a, use_sad_u8, clamped_load, has_tail_bytes, q_u32_aligned, num_warps)``."""
+) -> tuple[bool, bool, bool, bool, int]:
+    """Return ``(use_dp4a, use_sad_u8, has_tail_bytes, q_u32_aligned, num_warps)``."""
     target = AcceleratorTarget.from_device(bitstreams.device)
-    use_dp4a, use_sad_u8, has_tail_bytes, clamped_load, num_warps = _decode_stream_flags(
+    use_dp4a, use_sad_u8, has_tail_bytes, num_warps = _decode_stream_flags(
         target,
         bitstreams.numel(),
         variable_rows=variable_rows,
@@ -917,7 +939,6 @@ def _decode_launch_flags(
     return (
         use_dp4a,
         use_sad_u8,
-        clamped_load,
         has_tail_bytes,
         q_u32_aligned,
         num_warps,
@@ -939,15 +960,13 @@ def _launch_uniform_decode(
     grid = (triton.cdiv(num_blocks, _BLOCKS_PER_PROGRAM),)
     needs_w2 = layout.block_bits > 5 * layout.block_size
     ptr_aligned = bitstreams.is_contiguous() and bitstreams.data_ptr() % 4 == 0
-    use_dp4a, use_sad_u8, clamped_load, has_tail_bytes, q_u32_aligned, num_warps = (
-        _decode_launch_flags(
-            bitstreams,
-            out,
-            layout.block_size,
-            variable_rows=False,
-            ptr_aligned=ptr_aligned,
-            round_int8=round_int8,
-        )
+    use_dp4a, use_sad_u8, has_tail_bytes, q_u32_aligned, num_warps = _decode_launch_flags(
+        bitstreams,
+        out,
+        layout.block_size,
+        variable_rows=False,
+        ptr_aligned=ptr_aligned,
+        round_int8=round_int8,
     )
     with device_context(bitstreams.device):
         decode_int8_kernel[grid](
@@ -974,7 +993,6 @@ def _launch_uniform_decode(
             q_u32_aligned=q_u32_aligned,
             round_int8=round_int8,
             use_sad_u8=use_sad_u8,
-            clamped_load=clamped_load,
             num_warps=num_warps,
         )
 
@@ -985,7 +1003,7 @@ def decode_int8_out(
     layout: TrellisLayout,
     qdata: torch.Tensor,
 ) -> None:
-    """Decode contiguous uint8 ``[S, bytes]`` streams and uint8 E4M3 scales ``[S]`` into ``qdata``.
+    """Decode contiguous uint8 ``[S, bytes]`` streams and uint8 UE4M4 scales ``[S]`` into ``qdata``.
 
     ``qdata`` is contiguous INT8 holding ``S · block_size`` values in block order.
     """
@@ -1045,15 +1063,13 @@ def _launch_variable_rows_decode(
     tile_steps = triton.next_power_of_2(block_size)
     grid = (triton.cdiv(num_blocks, _BLOCKS_PER_PROGRAM),)
     ptr_aligned = bitstreams.is_contiguous() and bitstreams.data_ptr() % 4 == 0
-    use_dp4a, use_sad_u8, clamped_load, has_tail_bytes, q_u32_aligned, num_warps = (
-        _decode_launch_flags(
-            bitstreams,
-            out,
-            block_size,
-            variable_rows=True,
-            ptr_aligned=ptr_aligned,
-            round_int8=round_int8,
-        )
+    use_dp4a, use_sad_u8, has_tail_bytes, q_u32_aligned, num_warps = _decode_launch_flags(
+        bitstreams,
+        out,
+        block_size,
+        variable_rows=True,
+        ptr_aligned=ptr_aligned,
+        round_int8=round_int8,
     )
     with device_context(bitstreams.device):
         resolved_row_offsets = (
@@ -1083,7 +1099,6 @@ def _launch_variable_rows_decode(
             q_u32_aligned=q_u32_aligned,
             round_int8=round_int8,
             use_sad_u8=use_sad_u8,
-            clamped_load=clamped_load,
             num_warps=num_warps,
         )
 
@@ -1097,7 +1112,7 @@ def decode_variable_rows_int8_out(
     *,
     row_offsets: torch.Tensor | None = None,
 ) -> None:
-    """Decode variable-width row streams ``[total_bytes]`` and uint8 E4M3 scales ``[R, B]``.
+    """Decode variable-width row streams ``[total_bytes]`` and uint8 UE4M4 scales ``[R, B]``.
 
     ``row_widths`` is contiguous uint8 ``[R]`` holding each row's stored bytes per block;
     ``qdata`` is contiguous INT8 holding ``R · B · block_size`` values in row-major order.
@@ -1176,15 +1191,13 @@ def decode_slots_int8_out(
         row_widths_arg = None
 
     ptr_aligned = bitstreams.is_contiguous() and bitstreams.data_ptr() % 4 == 0
-    use_dp4a, use_sad_u8, clamped_load, has_tail_bytes, q_u32_aligned, num_warps = (
-        _decode_launch_flags(
-            bitstreams,
-            q_out,
-            resolved_block_size,
-            variable_rows=variable_rows,
-            ptr_aligned=ptr_aligned,
-            per_slot_2d=per_slot_2d,
-        )
+    use_dp4a, use_sad_u8, has_tail_bytes, q_u32_aligned, num_warps = _decode_launch_flags(
+        bitstreams,
+        q_out,
+        resolved_block_size,
+        variable_rows=variable_rows,
+        ptr_aligned=ptr_aligned,
+        per_slot_2d=per_slot_2d,
     )
 
     with device_context(bitstreams.device):
@@ -1229,7 +1242,6 @@ def decode_slots_int8_out(
             ptr_aligned=ptr_aligned,
             q_u32_aligned=q_u32_aligned,
             use_sad_u8=use_sad_u8,
-            clamped_load=clamped_load,
             num_warps=num_warps,
         )
 
@@ -1243,6 +1255,7 @@ __all__ = [
     "decode_scaled_4",
     "decode_slots_int8_kernel",
     "decode_slots_int8_out",
+    "decode_ue4m4",
     "decode_variable_rows_fp32_out",
     "decode_variable_rows_int8_out",
     "fma_4steps",

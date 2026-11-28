@@ -12,7 +12,7 @@ _nvidia = pytest.mark.skipif(
     not torch.cuda.is_available() or torch.version.hip is not None,
     reason="trellis encoding requires an NVIDIA GPU",
 )
-_LAYOUT = TrellisLayout(256, 1144)
+_LAYOUT = TrellisLayout(256, 1120)
 
 
 def _storage(
@@ -21,8 +21,8 @@ def _storage(
     generator = torch.Generator().manual_seed(seed)
     shape = (rows, blocks_per_row, layout.bytes_per_block)
     bitstreams = torch.randint(0, 256, shape, dtype=torch.uint8, generator=generator)
-    block_scales = (torch.rand(rows, blocks_per_row, generator=generator) + 0.5).to(
-        torch.float8_e4m3fn
+    block_scales = torch.randint(
+        0x70, 0x90, (rows, blocks_per_row), dtype=torch.uint8, generator=generator
     )
     scale = torch.rand(rows, generator=generator) * 1e-3 + 1e-4
     return bitstreams, block_scales, scale
@@ -35,7 +35,7 @@ def _cuda(storage: tuple[torch.Tensor, ...]) -> list[torch.Tensor]:
 @pytest.mark.gpu
 @_gpu
 @pytest.mark.parametrize(
-    "layout", [TrellisLayout(256, 512), _LAYOUT, TrellisLayout(224, 776)], ids=str
+    "layout", [TrellisLayout(256, 512), _LAYOUT, TrellisLayout(224, 768)], ids=str
 )
 def test_from_trellis_decodes_rotated_int8_storage(layout: TrellisLayout) -> None:
     bitstreams, block_scales, scale = _storage(layout=layout)
@@ -63,7 +63,7 @@ def test_from_trellis_decodes_rotated_int8_storage(layout: TrellisLayout) -> Non
 @_gpu
 def test_copy_from_trellis_refills_existing_storage_at_another_rate() -> None:
     first = _cuda(_storage(seed=1))
-    second_layout = TrellisLayout(256, 888)
+    second_layout = TrellisLayout(256, 896)
     second = _cuda(_storage(seed=2, layout=second_layout))
     weight = ConvRotInt8Tensor.from_trellis(*first, block_size=256, group_size=256)
     expected = ConvRotInt8Tensor.from_trellis(*second, block_size=256, group_size=256)
@@ -97,9 +97,10 @@ def test_from_trellis_rejects_cpu_storage() -> None:
 @pytest.mark.parametrize(
     ("change", "message"),
     [
-        (lambda b, s, r: (b[..., :65], s, r), "take 64 to 192 whole code bytes"),
+        (lambda b, s, r: (b[..., :64], s, r), "take 64 to 192 code bytes in multiples of 4"),
+        (lambda b, s, r: (b[..., :143], s, r), "take 64 to 192 code bytes in multiples of 4"),
         (lambda b, s, r: (b.view(3, -1), s, r), "must be a 3-D uint8 tensor"),
-        (lambda b, s, r: (b, s.float(), r), "block_scales must be float8_e4m3fn"),
+        (lambda b, s, r: (b, s.float(), r), "block_scales must be uint8"),
         (lambda b, s, r: (b, s[:, :1], r), r"block_scales must be .* with shape \(3, 2\)"),
         (lambda b, s, r: (b, s, r.double()), "scale must be float32"),
         (lambda b, s, r: (b, s, r[:2]), r"scale must have shape \(3,\) or \(3, 1\)"),
@@ -131,8 +132,8 @@ def _variable_storage(
     bitstreams = torch.randint(
         0, 256, (blocks_per_row * sum(widths),), dtype=torch.uint8, generator=generator
     )
-    block_scales = (torch.rand(rows, blocks_per_row, generator=generator) + 0.5).to(
-        torch.float8_e4m3fn
+    block_scales = torch.randint(
+        0x70, 0x90, (rows, blocks_per_row), dtype=torch.uint8, generator=generator
     )
     scale = torch.rand(rows, generator=generator) * 1e-3 + 1e-4
     return bitstreams, block_scales, scale, row_widths
@@ -143,11 +144,11 @@ def _variable_storage(
 @pytest.mark.parametrize(
     ("block_size", "widths", "blocks_per_row", "noncontiguous"),
     [
-        (256, (66, 81, 98, 130, 143, 178), 2, False),
-        (224, (58, 72, 86, 114, 142, 170), 2, False),
+        (256, (68, 84, 100, 132, 144, 180), 2, False),
+        (224, (60, 72, 88, 116, 144, 172), 2, False),
         (256, (144,), 3, False),
         (256, (), 2, False),
-        (256, (66, 144, 194), 2, True),
+        (256, (68, 144, 196), 2, True),
     ],
 )
 def test_from_trellis_variable_rows_matches_rectangular_and_reference(
@@ -211,7 +212,7 @@ def test_copy_from_trellis_refills_between_rectangular_and_variable_rows() -> No
     rect_first = _cuda(_storage(seed=1))
     var_a = _cuda(_variable_storage(widths=(96, 144, 192), seed=2))
     var_b = _cuda(_variable_storage(widths=(176, 112, 128), seed=3))
-    rect_last = _cuda(_storage(seed=4, layout=TrellisLayout(256, 888)))
+    rect_last = _cuda(_storage(seed=4, layout=TrellisLayout(256, 896)))
 
     weight = ConvRotInt8Tensor.from_trellis(*rect_first, block_size=256, group_size=256)
     qdata, scale = weight.qdata, weight.scale
@@ -256,13 +257,13 @@ def test_copy_from_trellis_variable_rows_rejects_incompatible_shape_without_muta
 def test_from_hp_bytes_per_block_round_trips_through_variable_row_trellis() -> None:
     weight = (torch.randn(8, 512, generator=torch.Generator().manual_seed(7)) * 0.02).cuda()
     weight = weight.to(torch.bfloat16)
-    widths = [66, 81, 98, 130, 144, 178, 66, 194]
+    widths = [68, 84, 100, 132, 144, 180, 68, 196]
     row_widths = torch.tensor(widths, dtype=torch.uint8, device="cuda")
     blocks_per_row = 2
 
     ref_qdata = torch.empty(8, 512, dtype=torch.int8, device="cuda")
     ref_scale = torch.empty(8, 1, dtype=torch.float32, device="cuda")
-    block_scales = torch.empty(8, blocks_per_row, dtype=torch.float8_e4m3fn, device="cuda")
+    block_scales = torch.empty(8, blocks_per_row, dtype=torch.uint8, device="cuda")
     bitstreams = torch.empty(blocks_per_row * sum(widths), dtype=torch.uint8, device="cuda")
 
     locations = (row_widths.cumsum(0, dtype=torch.int64) - row_widths) * blocks_per_row
@@ -300,8 +301,8 @@ def test_from_hp_bytes_per_block_round_trips_through_variable_row_trellis() -> N
     [
         (lambda b, s, r, w: (b[None], s, r, w), "must be a 1-D uint8 tensor"),
         (lambda b, s, r, w: (b.to(torch.int8), s, r, w), "must be a 1-D uint8 tensor"),
-        (lambda b, s, r, w: (b, s.float(), r, w), "must be a 2-D float8_e4m3fn tensor"),
-        (lambda b, s, r, w: (b, s.reshape(-1), r, w), "must be a 2-D float8_e4m3fn tensor"),
+        (lambda b, s, r, w: (b, s.float(), r, w), "must be a 2-D uint8 tensor"),
+        (lambda b, s, r, w: (b, s.reshape(-1), r, w), "must be a 2-D uint8 tensor"),
         (lambda b, s, r, w: (b, s, r, w.to(torch.int32)), "row_widths must be uint8"),
         (lambda b, s, r, w: (b, s, r, w[:2]), r"row_widths must be uint8 with shape \(3,\)"),
         (lambda b, s, r, w: (b, s, r[:2], w), r"scale must have shape \(3,\) or \(3, 1\)"),

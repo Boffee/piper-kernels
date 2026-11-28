@@ -57,11 +57,11 @@ class MoEWeights:
     """Zero-copy view of expert-major quantized MoE weights stored as ``[num_slots, ...]``.
 
     For ``"convrot_trellis"``, wrapping and dispatch perform no host readbacks: callers must
-    ensure E4M3 ``block_scales`` are non-NaN (not ``0x7F`` or ``0xFF``), variable-row
-    ``row_widths`` (including 2 wrap guard bytes) lie in
-    ``[ceil(2 * block_size / 8) + 2, floor(6 * block_size / 8) + 2]`` with each
+    ensure variable-row ``row_widths`` (including 4 wrap guard bytes) are multiples of 4
+    in ``[ceil(2 * block_size / 32) * 4 + 4, floor(6 * block_size / 32) * 4 + 4]`` with each
     slot fitting in ``slot_bytes`` (2-D) or ``qdata.numel() - slot_offsets[s]`` (1-D), and
-    ``slot_offsets`` are non-negative and within ``qdata.numel()``.
+    ``slot_offsets`` are non-negative and within ``qdata.numel()``. ``block_scales`` stores
+    ``uint8`` pre-scaled UE4M4 multipliers (no NaN encodings exist).
     """
 
     up_gate_qdata: torch.Tensor
@@ -401,11 +401,9 @@ def _quantize_hp_trellis(
                 (0, hidden_size, down_blocks, down_layout.bytes_per_block), dtype=torch.uint8
             ),
             "down_scale": down_src.new_empty((0, hidden_size), dtype=torch.float32),
-            "up_gate_block_scales": up_src.new_empty(
-                (0, up_out, up_blocks), dtype=torch.float8_e4m3fn
-            ),
+            "up_gate_block_scales": up_src.new_empty((0, up_out, up_blocks), dtype=torch.uint8),
             "down_block_scales": down_src.new_empty(
-                (0, hidden_size, down_blocks), dtype=torch.float8_e4m3fn
+                (0, hidden_size, down_blocks), dtype=torch.uint8
             ),
             "up_gate_block_size": up_layout.block_size,
             "down_block_size": down_layout.block_size,

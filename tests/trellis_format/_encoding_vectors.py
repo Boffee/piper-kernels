@@ -54,14 +54,14 @@ class EncoderVector:
 # 5.5; 6-bit steps; 112-weight blocks, whose final overlap spans the whole sequence;
 # 2/3-bit steps at 2.5; and 2-bit steps.
 ENCODER_VECTORS = (
-    EncoderVector(6, 512, 1144, 1, 22.5),
-    EncoderVector(6, 448, 1000, 2, 24.0),
+    EncoderVector(6, 512, 1120, 1, 22.0),
+    EncoderVector(6, 448, 992, 2, 23.5),
     EncoderVector(6, 512, 1024, 3, 22.0),
-    EncoderVector(6, 512, 888, 4, 17.5),
+    EncoderVector(6, 512, 896, 4, 17.5),
     EncoderVector(6, 512, 768, 5, 15.1),
-    EncoderVector(6, 512, 1400, 6, 30.0),
+    EncoderVector(6, 512, 1408, 6, 30.0),
     EncoderVector(6, 512, 1536, 7, 30.5),
-    EncoderVector(4, 336, 496, 8, 24.8),
-    EncoderVector(6, 512, 632, 9, 12.0),
+    EncoderVector(4, 336, 480, 8, 24.0),
+    EncoderVector(6, 512, 640, 9, 12.0),
     EncoderVector(6, 512, 512, 10, 9.2),
 )

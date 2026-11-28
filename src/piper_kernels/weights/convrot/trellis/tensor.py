@@ -74,12 +74,12 @@ def _validate_uniform_storage(
                 f"{max_stored} stored bytes, got {bytes_per_block}"
             )
         layout = None
-    if block_scales.dtype is not torch.float8_e4m3fn or tuple(block_scales.shape) != (
+    if block_scales.dtype is not torch.uint8 or tuple(block_scales.shape) != (
         rows,
         blocks_per_row,
     ):
         raise ValueError(
-            f"{prefix} block_scales must be float8_e4m3fn with shape "
+            f"{prefix} block_scales must be uint8 with shape "
             f"{(rows, blocks_per_row)}, got {block_scales.dtype} {tuple(block_scales.shape)}"
         )
     return rows, blocks_per_row, resolved_block_size, layout
@@ -101,9 +101,9 @@ def _validate_variable_row_storage(
             f"{prefix} variable-row bitstreams must be a 1-D uint8 tensor "
             f"[total_bytes], got {bitstreams.dtype} {tuple(bitstreams.shape)}"
         )
-    if block_scales.dtype is not torch.float8_e4m3fn or block_scales.ndim != 2:
+    if block_scales.dtype is not torch.uint8 or block_scales.ndim != 2:
         raise ValueError(
-            f"{prefix} block_scales must be a 2-D float8_e4m3fn tensor "
+            f"{prefix} block_scales must be a 2-D uint8 tensor "
             f"[out, blocks], got {block_scales.dtype} {tuple(block_scales.shape)}"
         )
     rows, blocks_per_row = block_scales.shape
@@ -210,14 +210,14 @@ class ConvRotTrellisTensor(QuantizedWeight):  # pyright: ignore[reportIncompatib
     """Trellis-coded ConvRot 2-D linear weight for direct ``F.linear`` execution.
 
     Stores the same packed tensors encoded by :class:`~piper_kernels.trellis.TrellisStorage`:
-    ``bitstreams`` (uint8 ``[out, blocks, bytes]`` for uniform rates, or 1-D uint8
-    ``[total_bytes]`` with ``row_widths`` uint8 ``[out]`` for variable-row rates),
-    ``block_scales`` (float8_e4m3fn ``[out, blocks]``), and ``scale`` (float32
-    ``[out, 1]``).
+    ``bitstreams`` (uint8 ``[out, blocks, bytes]`` with 4-byte-aligned blocks for uniform
+    rates, or 1-D uint8 ``[total_bytes]`` with ``row_widths`` uint8 ``[out]`` for
+    variable-row rates), ``block_scales`` (uint8 UE4M4 ``[out, blocks]`` storing pre-scaled
+    multipliers), and ``scale`` (float32 ``[out, 1]``).
 
-    Caller preconditions match trellis decoding: E4M3 block scales must be non-NaN
-    (not ``0x7F`` or ``0xFF``), and variable-row ``row_widths`` (including 2 trailing
-    wrap guard bytes) must lie in ``[ceil(2 * block_size / 8) + 2, floor(6 * block_size / 8) + 2]``
+    Caller preconditions match trellis decoding: variable-row ``row_widths`` (including 4
+    trailing wrap guard bytes) must be multiples of 4 in
+    ``[ceil(2 * block_size / 32) * 4 + 4, floor(6 * block_size / 32) * 4 + 4]``
     and fit within ``bitstreams``. Small-batch inference (``M <= 4``, or ``M <= 8`` on AMD
     RDNA4), ``dequantize()``, and all batch sizes on targets without an optimized ConvRot
     INT8 W8A8 backend (such as CPU or NVIDIA SM70) use continuous block-scaled FP32
@@ -432,14 +432,14 @@ class ConvRotTrellisTensor(QuantizedWeight):  # pyright: ignore[reportIncompatib
                 assert layout is not None
                 decode_fp32_out(
                     self.bitstreams.view(-1, layout.bytes_per_block),
-                    self.block_scales.view(torch.uint8).view(-1),
+                    self.block_scales.view(-1),
                     layout,
                     values,
                 )
             else:
                 decode_variable_rows_fp32_out(
                     self.bitstreams,
-                    self.block_scales.view(torch.uint8),
+                    self.block_scales,
                     self.row_widths,
                     self.block_size,
                     values,

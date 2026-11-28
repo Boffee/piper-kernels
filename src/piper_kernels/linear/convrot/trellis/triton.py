@@ -254,6 +254,7 @@ def trellis_gemv_splitk_kernel(
         use_dp4a=use_dp4a, has_tail_bytes=has_tail_bytes, ptr_aligned=ptr_aligned,
         x_mul4=x_mul4, unroll_k=unroll_k, block_n=block_n, use_sad_u8=use_sad_u8,
         split_x_loads=split_x_loads,
+        uniform_aligned=(not variable_rows) and ptr_aligned and (not has_tail_bytes),
     )  # fmt: skip
     _store_gemv_row(
         acc0,
@@ -400,7 +401,7 @@ def linear_a16(
         trellis_gemv_splitk_kernel[grid](
             rotated,
             bitstreams_ptr,
-            block_scales.view(torch.uint8),
+            block_scales,
             row_scale,
             bias,
             row_widths,
@@ -489,7 +490,7 @@ def _linear_w8a8(
     else:
         chunk_rows = min(out_features, raw_chunk_rows)
     q_scratch = torch.empty((chunk_rows, in_features), device=input.device, dtype=torch.int8)
-    block_scales_u8 = block_scales.view(torch.uint8)
+    block_scales_u8 = block_scales
 
     if row_widths is None:
         layout = TrellisLayout.from_storage(block_size, bitstreams.shape[2])

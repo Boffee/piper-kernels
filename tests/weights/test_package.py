@@ -16,12 +16,12 @@ from piper_kernels.weights.nvfp4 import PiperNVFP4Tensor
 def _sample_trellis_weight(*, variable_rows: bool = False) -> ConvRotTrellisTensor:
     generator = torch.Generator().manual_seed(41 if variable_rows else 40)
     rows, block_size, blocks_per_row, group_size = 8, 16, 4, 16
-    block_scales = (torch.rand(rows, blocks_per_row, generator=generator) + 0.5).to(
-        torch.float8_e4m3fn
+    block_scales = torch.randint(
+        0x68, 0x98, (rows, blocks_per_row), dtype=torch.uint8, generator=generator
     )
     scale = torch.rand(rows, 1, generator=generator) * 0.05 + 1e-3
     if variable_rows:
-        row_widths = torch.tensor([6, 8, 9, 12, 7, 10, 11, 8], dtype=torch.uint8)
+        row_widths = torch.tensor([8, 12, 16, 12, 8, 12, 16, 12], dtype=torch.uint8)
         bitstreams = torch.randint(
             0,
             256,
@@ -38,7 +38,7 @@ def _sample_trellis_weight(*, variable_rows: bool = False) -> ConvRotTrellisTens
             row_widths=row_widths,
         )
     bitstreams = torch.randint(
-        0, 256, (rows, blocks_per_row, 9), dtype=torch.uint8, generator=generator
+        0, 256, (rows, blocks_per_row, 12), dtype=torch.uint8, generator=generator
     )
     return ConvRotTrellisTensor.from_quantized(
         bitstreams,
@@ -85,8 +85,8 @@ for weight_type, kwargs in (
     assert not any(name.startswith("piper_kernels.linear") for name in sys.modules)
 
 trellis = ConvRotTrellisTensor.from_quantized(
-    torch.randint(0, 256, (8, 4, 9), dtype=torch.uint8),
-    torch.ones(8, 4, dtype=torch.float8_e4m3fn),
+    torch.randint(0, 256, (8, 4, 12), dtype=torch.uint8),
+    torch.full((8, 4), 0x80, dtype=torch.uint8),
     torch.ones(8, 1, dtype=torch.float32) * 0.05,
     block_size=16,
     group_size=16,

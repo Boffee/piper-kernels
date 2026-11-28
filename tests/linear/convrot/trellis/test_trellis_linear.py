@@ -69,9 +69,8 @@ def _tolerance(dtype: torch.dtype) -> tuple[float, float]:
     return (2.5e-2, 2.5e-2)
 
 
-def _finite_e4m3(shape: tuple[int, ...], generator: torch.Generator) -> torch.Tensor:
-    codes = torch.randint(0x18, 0x48, shape, dtype=torch.uint8, generator=generator)
-    return codes.view(torch.float8_e4m3fn)
+def _random_block_scales(shape: tuple[int, ...], generator: torch.Generator) -> torch.Tensor:
+    return torch.randint(0x60, 0xA0, shape, dtype=torch.uint8, generator=generator)
 
 
 def _make_trellis_inputs(
@@ -87,7 +86,7 @@ def _make_trellis_inputs(
     assert in_features % block_size == 0
     blocks_per_row = in_features // block_size
     generator = torch.Generator().manual_seed(seed)
-    block_scales = _finite_e4m3((out_features, blocks_per_row), generator)
+    block_scales = _random_block_scales((out_features, blocks_per_row), generator)
     scale = (torch.rand(out_features, 1, generator=generator) * 0.03 + 0.005) / max(
         1.0, (in_features / 256.0) ** 0.5
     )
@@ -148,9 +147,9 @@ def _make_weight(
 
 
 def _variable_row_widths(out_features: int, block_size: int) -> list[int]:
-    lo = (2 * block_size + 7) // 8 + 2
-    hi = (6 * block_size) // 8 + 2
-    mid = (lo + hi) // 2
+    lo = ((2 * block_size + 31) // 32) * 4 + 4
+    hi = ((6 * block_size) // 32) * 4 + 4
+    mid = (((lo + hi) // 2) // 4) * 4
     choices = (lo, mid, hi)
     return [choices[idx % len(choices)] for idx in range(out_features)]
 
@@ -558,8 +557,8 @@ def test_public_convrot_trellis_linear_contract_and_triton_free_cpu() -> None:
         from piper_kernels.weights.convrot.trellis import ConvRotTrellisTensor
 
         torch.manual_seed(149)
-        bs = torch.randint(0, 256, (8, 4, 9), dtype=torch.uint8)
-        sc = torch.full((8, 4), 0.5, dtype=torch.float8_e4m3fn)
+        bs = torch.randint(0, 256, (8, 4, 8), dtype=torch.uint8)
+        sc = torch.full((8, 4), 0x80, dtype=torch.uint8)
         scale = torch.full((8, 1), 0.05, dtype=torch.float32)
         weight = ConvRotTrellisTensor.from_quantized(
             bs, sc, scale, block_size=16, group_size=16, logical_dtype=torch.bfloat16
@@ -689,7 +688,9 @@ def _compile_and_assert_zero_spills(
             assert priv is not None, f"missing .private_segment_fixed_size in {target.arch} {name}"
             assert int(priv.group(1)) == 0, f"{target.arch} {name} used private memory"
             if name == "gemv":
-                assert ("v_sad_u8" in amdgcn) == (target.arch in ("gfx1200", "gfx1201"))
+                is_rdna4 = target.arch in ("gfx1200", "gfx1201")
+                assert ("v_sad_u8" in amdgcn) == is_rdna4
+                assert "v_mul_u32_u24" in amdgcn
         else:
             assert asm["ptx"]
             spills = spills_by_hash[compiled.hash]
@@ -772,15 +773,15 @@ def test_trellis_gemv_compiles_without_spills_secondary_targets(target: GPUTarge
         (1, 14336, 4096, 256, 144, False, False),
         (1, 1024, 4096, 256, 144, False, False),
         (2, 4096, 4096, 256, 144, False, True),
-        (1, 4096, 4096, 256, 194, False, True),
+        (1, 4096, 4096, 256, 196, False, True),
         (4, 4096, 2688, 224, None, True, False),
         (8, 4096, 14336, 256, 144, False, True),
-        (8, 64, 65536, 256, 143, False, True),
+        (8, 64, 65536, 256, 144, False, True),
         (1, 4096, 4096, 128, 72, False, True),
         (4, 1024, 512, 64, 36, False, False),
         (17, 64, 256, 128, None, True, False),
-        (1, 77, 512, 256, 143, False, False),
-        (1, 256, 256, 16, 9, False, False),
+        (1, 77, 512, 256, 144, False, False),
+        (1, 256, 256, 16, 12, False, False),
         (1, 64, 400, 200, None, False, False),
         (1, 64, 400, 200, None, True, False),
     ],
@@ -795,7 +796,7 @@ def test_trellis_gemv_compiles_without_spills_secondary_targets(target: GPUTarge
         "m1-bs128-splitk",
         "m4-bs64",
         "m17-direct-a16",
-        "m1-unaligned-bytes",
+        "m1-odd-n",
         "m1-bs16",
         "m1-bs200-default-layout",
         "m1-bs200-var-default-layout",
@@ -844,14 +845,14 @@ def test_trellis_sm120_regimes_compile_without_spills(
         "expect_splitk",
     ),
     [
-        (1, 14336, 4096, 256, 143, False, False),
+        (1, 14336, 4096, 256, 144, False, False),
         (2, 4096, 4096, 256, 144, False, False),
         (4, 4096, 2688, 224, None, True, False),
-        (8, 4096, 14336, 256, 143, False, False),
+        (8, 4096, 14336, 256, 144, False, False),
         (8, 64, 65408, 224, None, True, True),
         (4, 77, 400, 200, None, False, False),
         (4, 77, 400, 200, None, True, False),
-        (4, 77, 51, 17, 9, False, False),
+        (4, 77, 51, 17, 12, False, False),
     ],
     ids=[
         "m1-14336x4096",
@@ -888,6 +889,12 @@ def test_trellis_rdna4_regimes_compile_without_spills(
     )
     amdgcn = kernels["gemv"].asm["amdgcn"]
     assert "v_sad_u8" in amdgcn
+    assert "v_mul_u32_u24" in amdgcn
+    if not variable_rows and (
+        bytes_per_block is None or (bytes_per_block - 4) * 8 <= 5 * block_size
+    ):
+        assert "v_alignbit_b32" in amdgcn
+        assert "v_bfe_u32" in amdgcn
     lds = re.search(r"\.group_segment_fixed_size:\s*(\d+)", amdgcn)
     assert lds is not None
     assert int(lds.group(1)) == 0
@@ -956,7 +963,7 @@ def test_gpu_small_batch_a16_gemv_matches_reference(
         group_size=256,
         dtype=dtype,
         device="cuda",
-        bytes_per_block=143,
+        bytes_per_block=144,
         seed=400 + rows,
     )
     torch.manual_seed(400 + rows)
@@ -1043,12 +1050,12 @@ def test_gpu_sm120_aligned_a16_gemv_matches_reference(dtype: torch.dtype, rows: 
         "rows",
     ),
     [
-        (256, 512, 256, 256, 67, False, 1),
-        (256, 512, 256, 256, 67, False, 4),
-        (256, 512, 256, 256, 194, False, 1),
-        (256, 512, 256, 256, 194, False, 4),
+        (256, 512, 256, 256, 68, False, 1),
+        (256, 512, 256, 256, 68, False, 4),
+        (256, 512, 256, 256, 196, False, 1),
+        (256, 512, 256, 256, 196, False, 4),
         (192, 2688, 224, 16, None, True, 4),
-        (64, 65536, 256, 256, 143, False, 4),
+        (64, 65536, 256, 256, 144, False, 4),
     ],
     ids=[
         "m1-2.1bpw",
@@ -1105,13 +1112,13 @@ def test_gpu_sm120_aligned_a16_rates_var_and_splitk(
 @pytest.mark.parametrize(
     ("out_features", "in_features", "block_size", "group_size", "bytes_per_block", "variable_rows"),
     [
-        (128, 512, 256, 256, 66, False),  # 2.0 code bpw
-        (301, 512, 256, 64, 111, False),  # 3.5 bpw + N tail
-        (128, 512, 256, 256, 176, False),  # 5.5 bpw
+        (128, 512, 256, 256, 68, False),  # 2.0 code bpw
+        (301, 512, 256, 64, 112, False),  # 3.375 code bpw + N tail
+        (128, 512, 256, 256, 180, False),  # 5.5 code bpw
         (96, 2688, 224, 16, None, True),  # non-pow2 block size + variable-row
-        (64, 64, 16, 16, 6, False),  # minimal block_size=16 at 2.0 code bpw
-        (64, 64, 16, 16, 9, False),  # minimal block_size=16
-        (64, 65536, 256, 256, 143, False),  # triggers Split-K > 1 (> 2 MiB, low N)
+        (64, 64, 16, 16, 8, False),  # minimal block_size=16 at 2.0 code bpw
+        (64, 64, 16, 16, 12, False),  # minimal block_size=16
+        (64, 65536, 256, 256, 144, False),  # triggers Split-K > 1 (> 2 MiB, low N)
     ],
     ids=[
         "2.0bpw",
@@ -1172,7 +1179,7 @@ def test_gpu_a16_unaligned_stream_xmul4_false_tail_and_splitk_odd_n() -> None:
 
     # x_mul4=False (T=17) + unaligned bitstream pointer (1-byte offset) + odd out_features=77.
     bs_x, sc_x, scale_x, _ = _make_trellis_inputs(
-        77, 272, block_size=17, bytes_per_block=9, seed=540
+        77, 272, block_size=17, bytes_per_block=12, seed=540
     )
     padded = torch.empty(bs_x.numel() + 4, dtype=torch.uint8, device="cuda")
     offset = 1 if padded.data_ptr() % 4 == 0 else 0
@@ -1196,18 +1203,18 @@ def test_gpu_a16_unaligned_stream_xmul4_false_tail_and_splitk_odd_n() -> None:
         )
         torch.testing.assert_close(actual.cpu(), expected, rtol=rtol, atol=atol)
 
-    # Real partial trailing word (77 * 1 * 9 = 693 bytes; 693 % 4 == 1) across small-batch cutoffs.
+    # Odd out_features=77 across small-batch cutoffs with minimal aligned blocks.
     w_tail = _make_weight(
         77,
         16,
         block_size=16,
         group_size=16,
-        bytes_per_block=9,
+        bytes_per_block=12,
         dtype=torch.bfloat16,
         device="cuda",
         seed=545,
     )
-    assert w_tail.bitstreams.numel() % 4 == 1
+    assert w_tail.bitstreams.numel() % 4 == 0
     bias_tail = torch.randn(77, dtype=torch.bfloat16, device="cuda")
     a16_cutoff = 8 if rdna4_available(w_tail.device) else 4
     for rows in (1, 4, 8):
@@ -1239,7 +1246,7 @@ def test_gpu_a16_unaligned_stream_xmul4_false_tail_and_splitk_odd_n() -> None:
         65536,
         block_size=256,
         group_size=256,
-        bytes_per_block=143,
+        bytes_per_block=144,
         dtype=torch.bfloat16,
         device="cuda",
         seed=550,
@@ -1443,11 +1450,11 @@ def test_gpu_direct_a16_large_batch_fallback_and_truncated_variable_bounds() -> 
     for num_bytes in (0, 1):
         trunc = ConvRotTrellisTensor.from_quantized(
             torch.zeros(num_bytes, dtype=torch.uint8, device="cuda"),
-            torch.zeros(1, 1, dtype=torch.float8_e4m3fn, device="cuda"),
+            torch.zeros(1, 1, dtype=torch.uint8, device="cuda"),
             torch.ones(1, 1, dtype=torch.float32, device="cuda"),
             block_size=16,
             group_size=16,
-            row_widths=torch.tensor([6], dtype=torch.uint8, device="cuda"),
+            row_widths=torch.tensor([8], dtype=torch.uint8, device="cuda"),
         )
         for rows in (1, 16):
             out = F.linear(torch.ones(rows, 16, dtype=torch.bfloat16, device="cuda"), trunc)
