@@ -7,6 +7,13 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Added
 
+- `piper_kernels.compiler`: exposed generic FX schema-binding and metadata helpers
+  (`schema_name`, `bind_arguments`, `bind_call`, `call_in_schema_order`,
+  `argument_metadata`, `node_tensor_metadata`) alongside lazy `compile_options`,
+  `GraphPassHook`, and `add_pre_grad_hook` exports as one Triton-free root compiler API
+  shared by core passes and `specializations.minimax_h3_vae`. Verified on CPU/`meta` and
+  live RTX 5090 (`sm120`); live non-SM120 CUDA, live AMD ROCm, multi-GPU NCCL, and Windows
+  execution remain unexercised locally.
 - `piper_kernels.linear.convrot.trellis`: promoted ConvRot Trellis linear to a dedicated
   public package exporting `convrot_trellis_linear` with CPU, CUDA, ROCm, and `FakeTensor`
   support while keeping `F.linear` on `ConvRotTrellisTensor` and

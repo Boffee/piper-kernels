@@ -14,13 +14,18 @@ from collections.abc import Mapping
 
 import torch
 from torch.fx.experimental.symbolic_shapes import statically_known_true, sym_eq
-from torch.fx.node import Argument
 from torch.nn import functional
 
-from piper_kernels import compile_options
-from piper_kernels._inductor_options import GraphPassHook, add_pre_grad_hook
+from piper_kernels.compiler import (
+    GraphPassHook,
+    add_pre_grad_hook,
+    bind_call,
+    call_in_schema_order,
+    compile_options,
+    node_tensor_metadata,
+)
 from piper_kernels.conv3d.convrot.int8 import _ops as convolution_ops
-from piper_kernels.conv3d.convrot.int8._compile import fp16_cast_source, get_tensor_metadata
+from piper_kernels.conv3d.convrot.int8._compile import fp16_cast_source
 
 _CONV = torch.ops.piper_kernels.convrot_int8_conv3d.default
 _FUSED = torch.ops.piper_kernels.convrot_int8_group_norm_silu_conv3d.default
@@ -50,52 +55,6 @@ def _bind_python_call(
         return None
     bound.apply_defaults()
     return dict(bound.arguments)
-
-
-def _bind_conv(node: torch.fx.Node) -> dict[str, Argument] | None:
-    """Bind positional, keyword, and defaulted arguments on ``convrot_int8_conv3d``."""
-    if node.op != "call_function" or node.target is not _CONV:
-        return None
-    schema = _CONV._schema
-    positional = [arg for arg in schema.arguments if not arg.kwarg_only]
-    if len(node.args) > len(positional):
-        return None
-    allowed = {arg.name for arg in schema.arguments}
-    if not set(node.kwargs).issubset(allowed):
-        return None
-    values: dict[str, Argument] = {}
-    for index, arg in enumerate(positional):
-        if index < len(node.args):
-            if arg.name in node.kwargs:
-                return None
-            values[arg.name] = node.args[index]
-    values.update(node.kwargs)
-    for arg in schema.arguments:
-        if arg.name not in values:
-            if not arg.has_default_value():
-                return None
-            default = arg.default_value
-            if str(arg.real_type).startswith("ScalarType") and isinstance(default, int):
-                continue
-            values[arg.name] = default
-    return values
-
-
-def _emit_op_call(
-    graph: torch.fx.Graph,
-    target: torch._ops.OpOverload,
-    values: Mapping[str, Argument],
-) -> torch.fx.Node:
-    args: list[Argument] = []
-    kwargs: dict[str, Argument] = {}
-    for index, argument in enumerate(target._schema.arguments):
-        if argument.name not in values:
-            continue
-        if argument.kwarg_only or len(args) < index:
-            kwargs[argument.name] = values[argument.name]
-        else:
-            args.append(values[argument.name])
-    return graph.call_function(target, tuple(args), kwargs)
 
 
 def _method(node: object, name: str) -> torch.fx.Node | None:
@@ -144,9 +103,9 @@ def _framewise_norm_silu(node: object) -> _NormSiluInput | None:  # noqa: PLR091
     contiguous = _method(folded, "view")
     permuted = _method(contiguous, "contiguous")
     source = _unpermute(permuted)
-    source_value = get_tensor_metadata(source)
-    folded_value = get_tensor_metadata(folded)
-    unfolded_value = get_tensor_metadata(unfolded)
+    source_value = node_tensor_metadata(source, pre_grad=True)
+    folded_value = node_tensor_metadata(folded, pre_grad=True)
+    unfolded_value = node_tensor_metadata(unfolded, pre_grad=True)
     if source_value is None or folded_value is None or unfolded_value is None:
         return None
     if source_value.ndim != 5:
@@ -174,7 +133,8 @@ def _framewise_norm_silu(node: object) -> _NormSiluInput | None:  # noqa: PLR091
         or type(epsilon) is not float
     ):
         return None
-    weight_value, bias_value = get_tensor_metadata(weight), get_tensor_metadata(bias)
+    weight_value = node_tensor_metadata(weight, pre_grad=True)
+    bias_value = node_tensor_metadata(bias, pre_grad=True)
     if weight_value is None or bias_value is None:
         return None
     try:
@@ -211,7 +171,8 @@ def _residual(node: torch.fx.Node) -> tuple[torch.fx.Node, torch.fx.Node] | None
         other = left
     else:
         return None
-    value, other_value = get_tensor_metadata(node), get_tensor_metadata(other)
+    value = node_tensor_metadata(node, pre_grad=True)
+    other_value = node_tensor_metadata(other, pre_grad=True)
     if (
         not isinstance(other, torch.fx.Node)
         or other is node
@@ -231,7 +192,7 @@ def fuse_conv3d(graph: torch.fx.Graph) -> None:
         return
     changed = False
     for node in list(graph.nodes):
-        bound = _bind_conv(node)
+        bound = bind_call(node, _CONV)
         if bound is None:
             continue
         values = dict(bound)
@@ -253,7 +214,7 @@ def fuse_conv3d(graph: torch.fx.Graph) -> None:
             continue
         # A residual may have been produced after the convolution in graph order.
         with graph.inserting_before(output):
-            replacement = _emit_op_call(graph, target, values)
+            replacement = call_in_schema_order(graph, target, values)
         replacement.meta = output.meta.copy()
         replacement.meta.pop("eager_input_vals", None)
         output.replace_all_uses_with(replacement)

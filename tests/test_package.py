@@ -5,6 +5,7 @@ import subprocess
 import sys
 
 import pytest
+from _accelerators import run_without_triton
 
 import piper_kernels
 import piper_kernels.attention
@@ -300,6 +301,7 @@ import piper_kernels.fusions.convrot_int8_sparse_piper
 import piper_kernels.fusions.nvfp4_sparse_piper
 
 for forbidden in (
+    "piper_kernels.compiler",
     "piper_kernels._inductor_options",
     "piper_kernels.linear._preparation_sharing",
     "piper_kernels.linear.convrot.int8._compile",
@@ -444,6 +446,43 @@ def test_convrot_trellis_package_exports() -> None:
     assert piper_kernels.linear.convrot.trellis.__all__ == [
         "convrot_trellis_linear",
     ]
+
+
+def test_compiler_module_public_exports_and_lazy_imports() -> None:
+    script = """
+    import sys
+
+    import piper_kernels.compiler as compiler
+
+    assert set(compiler.__all__) == {
+        "GraphPassHook",
+        "add_pre_grad_hook",
+        "argument_metadata",
+        "bind_arguments",
+        "bind_call",
+        "call_in_schema_order",
+        "compile_options",
+        "node_tensor_metadata",
+        "schema_name",
+    }
+    for name in (
+        "argument_metadata",
+        "bind_arguments",
+        "bind_call",
+        "call_in_schema_order",
+        "node_tensor_metadata",
+        "schema_name",
+    ):
+        assert callable(getattr(compiler, name))
+    assert "piper_kernels._inductor_options" not in sys.modules
+    assert not any(mod.startswith("piper_kernels.linear") for mod in sys.modules)
+
+    assert callable(compiler.compile_options)
+    assert callable(compiler.add_pre_grad_hook)
+    assert compiler.GraphPassHook is not None
+    assert not any(mod.startswith("piper_kernels.linear") for mod in sys.modules)
+    """
+    run_without_triton(script)
 
 
 def test_weights_public_exports() -> None:
