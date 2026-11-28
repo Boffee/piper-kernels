@@ -16,7 +16,6 @@ SEMANTIC_LINEAR_NAMES = frozenset(
     {
         "piper_kernels::convrot_int8_linear",
         "piper_kernels::nvfp4_linear",
-        "piper_kernels::convrot_nvfp4_linear",
     }
 )
 

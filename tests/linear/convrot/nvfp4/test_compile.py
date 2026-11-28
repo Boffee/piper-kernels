@@ -5,11 +5,12 @@ from __future__ import annotations
 import pytest
 import torch
 from _accelerators import (
-    ensure_convrot_nvfp4_linear_ops,
     ensure_nvfp4_linear_ops,
     exact_sm120_available,
 )
 from _compile_capture import TargetCapturePass
+from torch._inductor.decomposition import select_decomp_table
+from torch.fx.experimental.proxy_tensor import make_fx
 from torch.nn import functional as F  # noqa: N812
 
 from piper_kernels import compile_options
@@ -36,17 +37,11 @@ def _linear(
     group_size: int | None = 16,
     high_first: bool = False,
 ) -> torch.fx.Node:
-    args = (input, qdata, scale, global_scale, activation_scale, None, dynamic)
-    if group_size is None:
-        ensure_nvfp4_linear_ops()
-        node = graph.call_function(
-            torch.ops.piper_kernels.nvfp4_linear.default, (*args, high_first)
-        )
-    else:
-        ensure_convrot_nvfp4_linear_ops()
-        node = graph.call_function(
-            torch.ops.piper_kernels.convrot_nvfp4_linear.default, (*args, group_size, high_first)
-        )
+    ensure_nvfp4_linear_ops()
+    args = (input, qdata, scale, global_scale, activation_scale, None, dynamic, high_first)
+    if group_size is not None:
+        args = (*args, False, group_size)
+    node = graph.call_function(torch.ops.piper_kernels.nvfp4_linear.default, args)
     input_value = input.meta.get("val")
     qdata_value = qdata.meta["val"]
     if isinstance(input_value, torch.Tensor):
@@ -112,7 +107,7 @@ def test_pass_shares_compatible_preparation_and_canonicalizes_scale_variants() -
     targets = [node.target for node in graph.nodes if node.op == "call_function"]
     assert targets.count(torch.ops.piper_kernels.nvfp4_prepare_input.default) == 2
     assert targets.count(torch.ops.piper_kernels.nvfp4_linear_prepared.default) == 3
-    assert torch.ops.piper_kernels.convrot_nvfp4_linear.default not in targets
+    assert torch.ops.piper_kernels.nvfp4_linear.default not in targets
     assert targets.count(torch.ops.aten.reshape.default) == 3
     graph.lint()
 
@@ -141,7 +136,7 @@ def test_pass_never_shares_different_rotation_groups() -> None:
     targets = [node.target for node in graph.nodes if node.op == "call_function"]
     assert targets.count(torch.ops.piper_kernels.nvfp4_prepare_input.default) == 1
     assert targets.count(torch.ops.piper_kernels.nvfp4_linear_prepared.default) == 2
-    assert targets.count(torch.ops.piper_kernels.convrot_nvfp4_linear.default) == 1
+    assert targets.count(torch.ops.piper_kernels.nvfp4_linear.default) == 1
     graph.lint()
 
 
@@ -193,7 +188,7 @@ def test_pass_leaves_eligible_singleton_semantic() -> None:
     _run_compile_pass(graph)
 
     targets = [node.target for node in graph.nodes if node.op == "call_function"]
-    assert targets.count(torch.ops.piper_kernels.convrot_nvfp4_linear.default) == 1
+    assert targets.count(torch.ops.piper_kernels.nvfp4_linear.default) == 1
     assert torch.ops.piper_kernels.nvfp4_prepare_input.default not in targets
     assert torch.ops.piper_kernels.nvfp4_linear_prepared.default not in targets
     graph.lint()
@@ -288,7 +283,7 @@ def test_pass_coalesces_duplicate_input_casts_and_shares_preparation(
     assert targets.count(torch.ops.piper_kernels.nvfp4_linear_prepared.default) == (
         0 if external_consumer else 2
     )
-    assert targets.count(torch.ops.piper_kernels.convrot_nvfp4_linear.default) == (
+    assert targets.count(torch.ops.piper_kernels.nvfp4_linear.default) == (
         2 if external_consumer else 0
     )
     graph.lint()
@@ -347,4 +342,110 @@ def test_cuda_compile_shares_three_projections(dynamic: bool, group_size: int) -
         assert torch.equal(result, reference)
     assert capture.targets.count(torch.ops.piper_kernels.nvfp4_prepare_input.default) == 1
     assert capture.targets.count(torch.ops.piper_kernels.nvfp4_linear_prepared.default) == 3
-    assert torch.ops.piper_kernels.convrot_nvfp4_linear.default not in capture.targets
+    assert torch.ops.piper_kernels.nvfp4_linear.default not in capture.targets
+
+
+@pytest.mark.parametrize("group_size", [16, 64])
+@pytest.mark.parametrize("dynamic", [False, True])
+def test_pass_folds_gelu_tanh_input_for_convrot_nvfp4(group_size: int, dynamic: bool) -> None:
+    qdata = torch.empty(128, 128, dtype=torch.uint8, device="meta")
+    scale = torch.empty(
+        nvfp4_layout.scale_shape(128, 256), dtype=torch.float8_e4m3fn, device="meta"
+    )
+    global_scale = torch.empty((), device="meta")
+    act_scale = None if dynamic else torch.empty((), device="meta")
+    weight = ConvRotNVFP4Tensor(
+        qdata,
+        scale,
+        16,
+        torch.bfloat16,
+        group_size,
+        global_scale,
+        act_scale,
+        True,
+        "dynamic" if dynamic else "static",
+    )
+    bias = torch.empty(128, dtype=torch.bfloat16, device="meta")
+    x = torch.empty(17, 256, dtype=torch.bfloat16, device="meta")
+
+    def activated_projection(value: torch.Tensor) -> torch.Tensor:
+        return F.linear(F.gelu(value, approximate="tanh"), weight, bias)
+
+    module = make_fx(
+        activated_projection,
+        decomposition_table=select_decomp_table(),
+    )(x)
+    passes = compile_options()["post_grad_custom_pre_pass"]
+    assert isinstance(passes, tuple)
+    for compiler_pass in passes:
+        compiler_pass(module.graph, is_inference=True)
+
+    targets = [node.target for node in module.graph.nodes if node.op == "call_function"]
+    assert torch.ops.piper_kernels.nvfp4_linear.default not in targets
+    preparations = module.graph.find_nodes(
+        op="call_function", target=torch.ops.piper_kernels.nvfp4_prepare_input.default
+    )
+    assert len(preparations) == 1
+    assert preparations[0].args[3] == "gelu_tanh"
+    assert preparations[0].kwargs.get("group_size") == group_size
+    assert targets.count(torch.ops.piper_kernels.nvfp4_linear_prepared.default) == 1
+    module.graph.lint()
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize(("dynamic", "group_size"), [(False, 16), (True, 64)])
+@pytest.mark.skipif(
+    not exact_sm120_available(),
+    reason="requires exact NVIDIA SM120",
+)
+def test_cuda_compile_folds_convrot_gelu_tanh_input(dynamic: bool, group_size: int) -> None:
+    torch.manual_seed(625 + group_size + dynamic)
+    input_tensor = torch.randn(256, 256, device="cuda", dtype=torch.bfloat16)
+    activated = F.gelu(input_tensor, approximate="tanh")
+    rotated = rotate_groups(activated, group_size)
+    activation_scale = None if dynamic else (rotated.abs().amax().to(torch.float32) / (448.0 * 6.0))
+    dense_weight = torch.randn(128, 256, device="cuda", dtype=torch.bfloat16)
+    weight = ConvRotNVFP4Tensor.from_hp(
+        dense_weight,
+        compute_per_tensor_scale=True,
+        act_per_tensor_scale=activation_scale,
+        is_swizzled_scales=True,
+        act_quant="dynamic" if dynamic else "static",
+        group_size=group_size,
+    )
+    bias = torch.randn(128, device="cuda", dtype=torch.bfloat16)
+
+    def projection(value: torch.Tensor) -> torch.Tensor:
+        return F.linear(F.gelu(value, approximate="tanh"), weight, bias)
+
+    with torch.inference_mode():
+        expected = projection(input_tensor)
+        capture = TargetCapturePass()
+        torch._dynamo.reset()
+        actual = torch.compile(
+            projection, fullgraph=True, options=capture.wrap_options(compile_options())
+        )(input_tensor)
+        prepared = torch.ops.piper_kernels.nvfp4_prepare_input.default(
+            input_tensor,
+            activation_scale,
+            dynamic,
+            "gelu_tanh",
+            False,
+            group_size=group_size,
+        )
+        fused_reference = torch.ops.piper_kernels.nvfp4_linear_prepared.default(
+            *prepared,
+            weight.qdata,
+            weight.scale,
+            weight.per_tensor_scale,
+            bias,
+            input_tensor.dtype,
+        )
+
+    assert torch.equal(actual, fused_reference)
+    # Fused FP32 GELU avoids the eager BF16 round-trip before rotation and 4-bit quantization.
+    relative_l2 = (actual.float() - expected.float()).norm() / expected.float().norm()
+    assert relative_l2 < 0.05
+    assert capture.targets.count(torch.ops.piper_kernels.nvfp4_prepare_input.default) == 1
+    assert capture.targets.count(torch.ops.piper_kernels.nvfp4_linear_prepared.default) == 1
+    assert torch.ops.piper_kernels.nvfp4_linear.default not in capture.targets

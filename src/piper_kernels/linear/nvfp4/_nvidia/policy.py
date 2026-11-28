@@ -1,22 +1,43 @@
-"""NVIDIA SM12x NVFP4 W4A16 launch schedules."""
+"""NVIDIA SM12x NVFP4 W4A16 launch schedules and Split-K sizing."""
 
 from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Literal
 
 import torch
 
 from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels.linear._splitk import select_split_k
 
-from .._w4a16_schedule import (
-    W4A16_DOT_BLOCK_K,
-    W4A16_DOT_BLOCK_N,
-    W4A16_GEMV_BLOCK_K,
-    W4A16_GEMV_BLOCK_N,
-    W4A16_GEMV_MAX_ROWS,
-    W4A16_NARROW_BLOCK_N,
-    W4A16Schedule,
-    cdiv,
-    select_w4a16_split_k,
-)
+W4A16_GEMV_MAX_ROWS = 16
+W4A16_GEMV_BLOCK_N = 32
+W4A16_NARROW_BLOCK_N = 16
+W4A16_GEMV_BLOCK_K = 256
+W4A16_DOT_BLOCK_N = 64
+W4A16_DOT_BLOCK_K = 128
+W4A16_REDUCE_BLOCK_N = 64
+W4A16_FP32_WORKSPACE_BYTES = 32 * 1024 * 1024
+W4A16_MAX_REDUCE_ROWS = 65_535
+W4A16_MAX_SPLIT_K = 32
+W4A16_MIN_SPLITK_WEIGHT_BYTES = 2 * 1024 * 1024
+
+
+@dataclass(frozen=True, slots=True)
+class W4A16Schedule:
+    """Resolved NVIDIA SM12x NVFP4 W4A16 execution schedule for one workload."""
+
+    mode: Literal["gemv", "dequant"]
+    block_m: int = 1
+    block_n: int = W4A16_GEMV_BLOCK_N
+    block_k: int = W4A16_GEMV_BLOCK_K
+    num_warps: int = 4
+    num_stages: int | None = None
+    use_dot: bool = False
+    single_dot: bool = False
+    split_k: int = 1
+    group_m: int = 0
+
 
 SM120_DEQUANT_SCHEDULE = W4A16Schedule(
     mode="dequant",
@@ -24,6 +45,53 @@ SM120_DEQUANT_SCHEDULE = W4A16Schedule(
     block_k=256,
     num_warps=8,
 )
+
+
+def _cdiv(value: int, divisor: int) -> int:
+    return (value + divisor - 1) // divisor
+
+
+def _select_w4a16_split_k(  # noqa: PLR0913
+    num_sms: int,
+    out_features: int,
+    input_features: int,
+    *,
+    block_n: int,
+    block_k: int,
+    rows: int = 1,
+    block_m: int = 1,
+    cta_multiplier: int = 8,
+    min_k_tiles: int = 8,
+    min_tiles_per_split: int = 4,
+    max_split_k: int = W4A16_MAX_SPLIT_K,
+    round_up: bool = True,
+    power_of_two: bool = False,
+) -> int:
+    """Select bounded Split-K count for a W4A16 workload within the FP32 workspace cap."""
+    if rows > W4A16_MAX_REDUCE_ROWS:
+        return 1
+    max_split_k = min(
+        max_split_k,
+        max(1, W4A16_FP32_WORKSPACE_BYTES // max(1, rows * out_features * 4)),
+    )
+    if max_split_k <= 1:
+        return 1
+    output_tiles = _cdiv(rows, block_m) * _cdiv(out_features, block_n)
+    split_k = select_split_k(
+        num_sms,
+        output_tiles=output_tiles,
+        k_tiles=_cdiv(input_features, block_k),
+        weight_bytes=out_features * (input_features // 2),
+        min_weight_bytes=W4A16_MIN_SPLITK_WEIGHT_BYTES,
+        max_split_k=max_split_k,
+        cta_multiplier=cta_multiplier,
+        min_k_tiles=min_k_tiles,
+        min_tiles_per_split=min_tiles_per_split,
+        round_up=round_up,
+    )
+    if power_of_two and split_k > 1:
+        return 1 << (split_k.bit_length() - 1)
+    return split_k
 
 
 def _sm120_w4a16_fp32_schedule(
@@ -35,7 +103,7 @@ def _sm120_w4a16_fp32_schedule(
     if rows > W4A16_GEMV_MAX_ROWS:
         return SM120_DEQUANT_SCHEDULE
     block_m = 4 if rows <= 4 else (8 if rows <= 8 else W4A16_GEMV_MAX_ROWS)
-    split_k = select_w4a16_split_k(
+    split_k = _select_w4a16_split_k(
         num_sms,
         out_features,
         input_features,
@@ -45,7 +113,6 @@ def _sm120_w4a16_fp32_schedule(
         block_k=W4A16_GEMV_BLOCK_K,
         cta_multiplier=4,
         power_of_two=True,
-        cap_workspace=True,
     )
     return W4A16Schedule(
         mode="gemv",
@@ -69,12 +136,12 @@ def _sm120_w4a16_large_m_schedule(
     # Float16 above M=256 is compute-bound: cuBLAS on pre-dequantized weights beats Triton.
     if input_dtype is torch.float16 and rows > 256:
         return SM120_DEQUANT_SCHEDULE
-    tiles_64x128 = cdiv(rows, 64) * cdiv(out_features, 128)
+    tiles_64x128 = _cdiv(rows, 64) * _cdiv(out_features, 128)
     group_m = 8 if rows > 64 else 0
     # Use 64x128 split_k=1 above 60% SM occupancy (5/3 ratio); hand off tall deep-K wave
     # tails below 80% full-wave fill (5/4 ratio) to dequantize + cuBLAS.
     if tiles_64x128 * 5 >= max(1, num_sms) * 3:
-        waves = cdiv(tiles_64x128, max(1, num_sms))
+        waves = _cdiv(tiles_64x128, max(1, num_sms))
         if (
             num_sms > 0
             and rows >= 1024
@@ -94,7 +161,7 @@ def _sm120_w4a16_large_m_schedule(
             split_k=1,
             group_m=group_m,
         )
-    split_k = select_w4a16_split_k(
+    split_k = _select_w4a16_split_k(
         num_sms,
         out_features,
         input_features,
@@ -106,7 +173,6 @@ def _sm120_w4a16_large_m_schedule(
         max_split_k=8,
         round_up=False,
         power_of_two=True,
-        cap_workspace=True,
     )
     return W4A16Schedule(
         mode="gemv",
@@ -130,10 +196,10 @@ def _sm120_w4a16_schedule(
     input_features: int,
 ) -> W4A16Schedule:
     if rows == 1:
-        output_tiles = cdiv(out_features, W4A16_NARROW_BLOCK_N)
+        output_tiles = _cdiv(out_features, W4A16_NARROW_BLOCK_N)
         underfilled = output_tiles < num_sms
         split_k = (
-            select_w4a16_split_k(
+            _select_w4a16_split_k(
                 num_sms,
                 out_features,
                 input_features,
@@ -144,7 +210,6 @@ def _sm120_w4a16_schedule(
                 min_k_tiles=4 if underfilled else 20,
                 min_tiles_per_split=2,
                 power_of_two=True,
-                cap_workspace=True,
             )
             if (num_sms > 0 and output_tiles < 3 * num_sms)
             else 1
@@ -166,7 +231,7 @@ def _sm120_w4a16_schedule(
         # 32x128 backs off to 2x / power-of-two so larger batches avoid reduce overhead.
         small_batch = rows <= W4A16_GEMV_MAX_ROWS
         block_m = W4A16_GEMV_MAX_ROWS if small_batch else 32
-        split_k = select_w4a16_split_k(
+        split_k = _select_w4a16_split_k(
             num_sms,
             out_features,
             input_features,
@@ -178,7 +243,6 @@ def _sm120_w4a16_schedule(
             max_split_k=16 if small_batch else 8,
             round_up=False,
             power_of_two=not small_batch,
-            cap_workspace=True,
         )
         return W4A16Schedule(
             mode="gemv",
@@ -207,4 +271,9 @@ def select_w4a16_schedule(
         raise ValueError(
             "NVFP4 W4A16 requires NVIDIA SM12x (use ConvRot INT8 or ConvRot Trellis on other GPUs)"
         )
-    return _sm120_w4a16_schedule(num_sms, rows, input_dtype, out_features, input_features)
+    schedule = _sm120_w4a16_schedule(num_sms, rows, input_dtype, out_features, input_features)
+    if schedule.mode == "gemv" and schedule.group_m == 0 and rows > schedule.block_m:
+        raise ValueError(
+            f"W4A16 schedule requires group_m > 0 when rows ({rows}) > block_m ({schedule.block_m})"
+        )
+    return schedule

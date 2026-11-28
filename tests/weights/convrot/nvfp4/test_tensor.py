@@ -779,7 +779,7 @@ def test_cuda_compile_preserves_semantic_linear(dynamic: bool) -> None:
     )(activation)
 
     assert torch.equal(actual, expected)
-    assert capture.targets.count(torch.ops.piper_kernels.convrot_nvfp4_linear.default) == 1
+    assert capture.targets.count(torch.ops.piper_kernels.nvfp4_linear.default) == 1
 
 
 @pytest.mark.gpu

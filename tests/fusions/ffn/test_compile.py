@@ -471,7 +471,6 @@ def test_nvfp4_compile_folds_standard_convrot_and_mixed_ffn(
         assert relative_l2(actual, reference) < (0.1 if down_dynamic else 0.08)
     assert capture.target_names.count("piper_kernels.nvfp4_ffn.default") == 1
     assert "piper_kernels.nvfp4_linear.default" not in capture.target_names
-    assert "piper_kernels.convrot_nvfp4_linear.default" not in capture.target_names
 
 
 @pytest.mark.gpu
@@ -673,9 +672,9 @@ def test_compiled_ffn_reuses_dynamic_graph_and_replays_in_cuda_graph(
 
 @pytest.mark.gpu
 @_SM120
-@pytest.mark.parametrize("register_convrot", [False, True])
+@pytest.mark.parametrize("import_convrot", [False, True])
 def test_nvfp4_cuda_compile_in_fresh_process_respects_convrot_boundary(
-    register_convrot: bool,
+    import_convrot: bool,
 ) -> None:
     script = """
 import sys
@@ -685,10 +684,9 @@ from _compile_capture import TargetCapturePass
 from piper_kernels import compile_options
 from tests.fusions.ffn._helpers import Nvfp4FfnModule, make_nvfp4_operands
 
-assert not hasattr(torch.ops.piper_kernels, "convrot_nvfp4_linear")
-register_convrot = sys.argv[1] == "True"
-if register_convrot:
-    import piper_kernels.linear.convrot.nvfp4._ops  # noqa: F401
+import_convrot = sys.argv[1] == "True"
+if import_convrot:
+    import piper_kernels.linear.convrot.nvfp4  # noqa: F401
 
 torch.set_num_threads(1)
 operands = make_nvfp4_operands(
@@ -705,10 +703,10 @@ with torch.no_grad():
 torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 assert capture.targets.count(torch.ops.piper_kernels.nvfp4_ffn.default) == 1
 assert torch.ops.piper_kernels.nvfp4_linear.default not in capture.targets
-assert hasattr(torch.ops.piper_kernels, "convrot_nvfp4_linear") == register_convrot
+assert ("piper_kernels.linear.convrot" in sys.modules) == import_convrot
 """
     subprocess.run(
-        [sys.executable, "-c", script, str(register_convrot), str(Path(__file__).parents[2])],
+        [sys.executable, "-c", script, str(import_convrot), str(Path(__file__).parents[2])],
         env={**os.environ, "TORCHINDUCTOR_FORCE_DISABLE_CACHES": "1"},
         check=True,
         timeout=180,

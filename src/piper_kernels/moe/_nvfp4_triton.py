@@ -11,14 +11,14 @@ import torch
 import triton
 import triton.language as tl
 
-from piper_kernels._triton.primitives import splitk_tile_bounds
+from piper_kernels._triton.primitives import splitk_tile_bounds, swizzle_grouped_pid
 from piper_kernels._triton.runtime import device_context
 from piper_kernels.linear.nvfp4._w4a16_triton import (
-    _accumulate_scaled_row,
-    _accumulate_scaled_row_blocks,
-    _load_nvfp4_tile,
-    _load_scaled_nvfp4_pairs,
-    _split_global_scale,
+    accumulate_nvfp4_dot_tile,
+    accumulate_scaled_row,
+    accumulate_scaled_row_blocks,
+    load_nvfp4_tile,
+    split_global_scale,
 )
 from piper_kernels.weights.convrot.triton import rotate_hadamard_groups
 from piper_kernels.weights.nvfp4 import _layout as nvfp4_layout
@@ -30,7 +30,6 @@ from ._routing_triton import (
     PrefillBuckets,
     _load_activate_rotate_tile,
     _resolve_slot,
-    _swizzle_grouped_pid,
     _unpack_2d_tile_pid,
     moe_2d_tile_grid,
 )
@@ -95,7 +94,7 @@ def nvfp4_moe_m1_gemv_kernel(
     slot_input_ptr = input_ptr + (k_idx.to(tl.int64) * input_features if per_expert_input else 0)
     if has_global_scale:
         global_scale = tl.load(weight_global_scale_ptr + slot).to(tl.float32)
-        pre_scale, post_scale = _split_global_scale(global_scale)
+        pre_scale, post_scale = split_global_scale(global_scale)
     else:
         pre_scale = 1.0
         post_scale = 1.0
@@ -106,7 +105,7 @@ def nvfp4_moe_m1_gemv_kernel(
     acc = tl.zeros((block_n, block_scale_k), dtype=tl.float32)
     for k_tile in range(k_tile_start, k_tile_end):
         k_base = k_tile * block_k
-        w_even, w_odd, scales = _load_nvfp4_tile(
+        w_even, w_odd, scales = load_nvfp4_tile(
             slot_weight_ptr,
             slot_scale_ptr,
             n_offs_i64,
@@ -123,7 +122,7 @@ def nvfp4_moe_m1_gemv_kernel(
         x_vec = tl.load(slot_input_ptr + k_elem_offs, mask=k_elem_valid, other=0.0).to(tl.float32)
         if has_global_scale:
             x_vec = x_vec * pre_scale
-        acc += _accumulate_scaled_row_blocks(x_vec, w_even, w_odd, scales, block_n, block_k)
+        acc += accumulate_scaled_row_blocks(x_vec, w_even, w_odd, scales, block_n, block_k)
 
     acc = tl.sum(acc, axis=1)
     if has_global_scale and not is_splitk:
@@ -165,82 +164,9 @@ def _accumulate_nvfp4_batched_nodot(
             ).to(tl.float32)
             if pre_scale_in_gemv:
                 x_vec = x_vec * pre_scale
-            row_acc = _accumulate_scaled_row(x_vec, w_even, w_odd, scales, block_n, block_k)
+            row_acc = accumulate_scaled_row(x_vec, w_even, w_odd, scales, block_n, block_k)
             acc += tl.where((m_offs == row_idx)[:, None], row_acc[None, :], 0.0)
     return acc
-
-
-@triton.jit
-def _accumulate_nvfp4_batched_dot(
-    acc,
-    input_ptr,
-    weight_ptr,
-    weight_scale_ptr,
-    n_offs_i64,
-    n_valid,
-    k_base,
-    packed_k,
-    scale_k,
-    scale_column_blocks,
-    src_row_offsets,
-    init_valid,
-    pre_scale,
-    block_m: tl.constexpr,
-    block_n: tl.constexpr,
-    block_k: tl.constexpr,
-    high_first: tl.constexpr,
-    pre_scale_in_gemv: tl.constexpr,
-    cast_fp32_to_bf16: tl.constexpr,
-    force_fp32_dot: tl.constexpr = False,
-    single_dot: tl.constexpr = False,
-):
-    dot_dtype = (
-        tl.float32
-        if force_fp32_dot
-        else (tl.bfloat16 if cast_fp32_to_bf16 else input_ptr.dtype.element_ty)
-    )
-    # Every finite (E2M1, E4M3FN) product fits in FP16, halving live weight registers on SM120.
-    pair_dtype = tl.float16 if force_fp32_dot else dot_dtype
-    w_e, w_o = _load_scaled_nvfp4_pairs(
-        weight_ptr,
-        weight_scale_ptr,
-        n_offs_i64,
-        n_valid,
-        k_base,
-        packed_k,
-        scale_k,
-        scale_column_blocks,
-        block_n,
-        block_k,
-        high_first,
-        tl.constexpr(pair_dtype),
-    )
-    input_features = packed_k * 2
-    k_elem_offs = k_base + tl.arange(0, block_k)
-    k_elem_valid = k_elem_offs < input_features
-    x_tile = tl.load(
-        input_ptr + src_row_offsets[:, None] + k_elem_offs[None, :],
-        mask=init_valid[:, None] & k_elem_valid[None, :],
-        other=0.0,
-    )
-    if pre_scale_in_gemv:
-        x_tile = (x_tile.to(tl.float32) * pre_scale).to(dot_dtype)
-    elif cast_fp32_to_bf16 or force_fp32_dot:
-        x_tile = x_tile.to(dot_dtype)
-    if single_dot:
-        w_full = tl.reshape(tl.join(w_e, w_o), (block_n, block_k))
-        if force_fp32_dot:
-            return tl.dot(x_tile, tl.trans(w_full.to(tl.float32)), acc, input_precision="ieee")
-        else:
-            return tl.dot(x_tile, tl.trans(w_full), acc)
-    else:
-        x_even, x_odd = tl.split(tl.reshape(x_tile, (block_m, block_k // 2, 2)))
-        if force_fp32_dot:
-            acc = tl.dot(x_even, tl.trans(w_e.to(tl.float32)), acc, input_precision="ieee")
-            return tl.dot(x_odd, tl.trans(w_o.to(tl.float32)), acc, input_precision="ieee")
-        else:
-            acc = tl.dot(x_even, tl.trans(w_e), acc)
-            return tl.dot(x_odd, tl.trans(w_o), acc)
 
 
 @triton.jit(do_not_specialize=["split_k"])
@@ -307,7 +233,7 @@ def nvfp4_moe_batched_gemv_kernel(
     )
     if has_global_scale:
         global_scale = tl.load(weight_global_scale_ptr + slot).to(tl.float32)
-        pre_scale, post_scale = _split_global_scale(global_scale)
+        pre_scale, post_scale = split_global_scale(global_scale)
         epilogue_scale = post_scale if pre_scale_in_gemv else global_scale
     else:
         pre_scale = 1.0
@@ -319,7 +245,7 @@ def nvfp4_moe_batched_gemv_kernel(
     for k_tile in range(k_tile_start, k_tile_end):
         k_base = k_tile * block_k
         if use_dot:
-            acc = _accumulate_nvfp4_batched_dot(
+            acc = accumulate_nvfp4_dot_tile(
                 acc,
                 input_ptr,
                 slot_weight_ptr,
@@ -342,7 +268,7 @@ def nvfp4_moe_batched_gemv_kernel(
                 single_dot=single_dot,
             )
         else:
-            w_even, w_odd, scales = _load_nvfp4_tile(
+            w_even, w_odd, scales = load_nvfp4_tile(
                 slot_weight_ptr,
                 slot_scale_ptr,
                 n_offs_i64,
@@ -418,7 +344,7 @@ def nvfp4_moe_grouped_gemm_kernel(
 ):
     """Grouped NVFP4 W4A16 GEMM over contiguous slot-compacted tiles."""
     num_pid_n = tl.cdiv(out_features, block_n)
-    tile_idx, pid_n = _swizzle_grouped_pid(tl.program_id(0), max_tiles, num_pid_n, group_m)
+    tile_idx, pid_n = swizzle_grouped_pid(tl.program_id(0), max_tiles, num_pid_n, group_m)
     slot = tl.load(tile_slots_ptr + tile_idx).to(tl.int64)
     if slot < 0:
         return
@@ -450,7 +376,7 @@ def nvfp4_moe_grouped_gemm_kernel(
     pre_scale_in_gemm: tl.constexpr = tl.constexpr(has_global_scale and not is_fp16_dot)
     if has_global_scale:
         global_scale = tl.load(weight_global_scale_ptr + slot).to(tl.float32)
-        pre_scale, post_scale = _split_global_scale(global_scale)
+        pre_scale, post_scale = split_global_scale(global_scale)
         epilogue_scale = post_scale if pre_scale_in_gemm else global_scale
     else:
         pre_scale = 1.0
@@ -460,7 +386,7 @@ def nvfp4_moe_grouped_gemm_kernel(
     num_k_tiles = tl.cdiv(packed_k, block_k // 2)
     for k_tile in range(num_k_tiles):
         k_base = k_tile * block_k
-        acc = _accumulate_nvfp4_batched_dot(
+        acc = accumulate_nvfp4_dot_tile(
             acc,
             slot_input_ptr,
             slot_weight_ptr,
@@ -868,7 +794,7 @@ def nvfp4_w4a4_moe_grouped_gemm_kernel(
 ):
     """Grouped NVFP4 W4A4 ``tl.dot_scaled`` GEMM over contiguous slot-compacted tiles."""
     num_pid_n = tl.cdiv(out_features, block_n)
-    tile_idx, pid_n = _swizzle_grouped_pid(tl.program_id(0), max_tiles, num_pid_n, group_m)
+    tile_idx, pid_n = swizzle_grouped_pid(tl.program_id(0), max_tiles, num_pid_n, group_m)
     slot = tl.load(tile_slots_ptr + tile_idx).to(tl.int64)
     if slot < 0:
         return

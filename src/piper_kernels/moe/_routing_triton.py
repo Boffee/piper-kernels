@@ -14,7 +14,7 @@ import triton
 import triton.language as tl
 
 from piper_kernels._input_activations.triton import gelu_tanh, swiglu
-from piper_kernels.linear.nvfp4._w4a16_triton import _split_global_scale
+from piper_kernels.linear.nvfp4._w4a16_triton import split_global_scale
 from piper_kernels.weights.convrot.triton import rotate_hadamard_groups
 
 _CUDA_MAX_GRID_X = 0x7FFF_FFFF
@@ -310,7 +310,7 @@ def _reduce_splitk_slot_value(
     if has_global_scale:
         global_scale = tl.load(weight_global_scale_ptr + slot).to(tl.float32)
         if post_scale_only:
-            _, post_scale = _split_global_scale(global_scale)
+            _, post_scale = split_global_scale(global_scale)
             return expert_val * post_scale
         return expert_val * global_scale
     return expert_val
@@ -475,22 +475,6 @@ def moe_m1_weighted_reduce_kernel(
             )
     else:
         tl.store(out_row_ptr, total.to(output_ptr.dtype.element_ty), mask=n_valid)
-
-
-@triton.jit
-def _swizzle_grouped_pid(pid, max_tiles, num_pid_n, group_m: tl.constexpr):
-    if group_m > 0:
-        num_pid_in_group = group_m * num_pid_n
-        group_id = pid // num_pid_in_group
-        pid_in_group = pid % num_pid_in_group
-        first_pid_m = group_id * group_m
-        actual_group_m = tl.minimum(max_tiles - first_pid_m, group_m)
-        tile_idx = first_pid_m + pid_in_group % actual_group_m
-        pid_n = pid_in_group // actual_group_m
-    else:
-        tile_idx = pid // num_pid_n
-        pid_n = pid % num_pid_n
-    return tile_idx, pid_n
 
 
 @triton.jit

@@ -8,7 +8,6 @@ from typing import TypedDict, Unpack
 import pytest
 import torch
 from _accelerators import (
-    ensure_convrot_nvfp4_linear_ops,
     ensure_nvfp4_linear_ops,
     exact_sm120_available,
     forbid_device_probes,
@@ -489,8 +488,8 @@ def _run_explicit_attention_output(
     output_weight = model.output.weight
     if isinstance(output_weight, ConvRotNVFP4Tensor):
         assert output_weight.act_quant is not None
-        ensure_convrot_nvfp4_linear_ops()
-        return torch.ops.piper_kernels.convrot_nvfp4_linear(
+        ensure_nvfp4_linear_ops()
+        return torch.ops.piper_kernels.nvfp4_linear(
             attention.flatten(2),
             output_weight.qdata,
             output_weight.scale,
@@ -498,8 +497,9 @@ def _run_explicit_attention_output(
             output_weight.act_per_tensor_scale,
             model.output.bias,
             output_weight.act_quant == "dynamic",
-            output_weight.group_size,
             output_weight.high_first,
+            False,
+            output_weight.group_size,
         )
     assert isinstance(output_weight, PiperNVFP4Tensor)
     assert output_weight.act_quant is not None
@@ -601,10 +601,8 @@ def test_prepared_projection_family_fuses_without_materializing_linears(
     assert targets.count(torch.ops.piper_kernels.nvfp4_sparse_piper_project_query.default) == 1
     assert targets.count(torch.ops.piper_kernels.nvfp4_sparse_piper_project_key.default) == 1
     assert targets.count(torch.ops.piper_kernels.nvfp4_sparse_piper_project_value.default) == 1
-    assert _op_absent(targets, "nvfp4_linear_mean")
     assert targets.count(torch.ops.piper_kernels.sparse_piper_attention_from_quantized.default) == 1
     assert _op_absent(targets, "nvfp4_linear")
-    assert _op_absent(targets, "convrot_nvfp4_linear")
     assert _op_absent(targets, "nvfp4_linear_prepared")
     assert torch.ops.piper_kernels.sparse_piper_attention.default not in targets
     graph.lint()
@@ -647,7 +645,6 @@ def test_semantic_and_cross_attention_projections_fuse_cleanly(
         == 1
     )
     assert _op_absent(targets, "nvfp4_linear")
-    assert _op_absent(targets, "convrot_nvfp4_linear")
     assert _op_absent(targets, "nvfp4_linear_prepared")
     assert torch.ops.piper_kernels.sparse_piper_attention.default not in targets
     graph.lint()
@@ -717,7 +714,6 @@ def test_static_output_fuses_after_prepared_sparse_projection(
     assert targets.count(projected_output) == 1
     assert torch.ops.piper_kernels.sparse_piper_attention_from_quantized.default not in targets
     assert _op_absent(targets, "nvfp4_linear")
-    assert _op_absent(targets, "convrot_nvfp4_linear")
     assert _op_absent(targets, "nvfp4_linear_prepared")
     output_node = next(node for node in call_nodes if node.target is projected_output)
     assert output_node.args[30] == 8_192
@@ -761,7 +757,6 @@ def test_complete_fold_supports_every_bounded_attention_variant(
     assert torch.ops.piper_kernels.sparse_piper_attention.default not in targets
     assert torch.ops.piper_kernels.sparse_piper_coarse_residual.default not in targets
     assert _op_absent(targets, "nvfp4_linear")
-    assert _op_absent(targets, "convrot_nvfp4_linear")
     graph.lint()
 
 
@@ -794,7 +789,6 @@ def test_output_fold_supports_every_bounded_attention_variant(
     assert node.kwargs["group_size"] == group_size
     assert torch.ops.piper_kernels.sparse_piper_attention_from_quantized.default not in targets
     assert _op_absent(targets, "nvfp4_linear")
-    assert _op_absent(targets, "convrot_nvfp4_linear")
     graph.lint()
 
 
@@ -847,7 +841,6 @@ def test_dynamic_output_fuses(
     assert node.args[30] == 32_768
     assert torch.ops.piper_kernels.sparse_piper_attention_from_quantized.default not in targets
     assert _op_absent(targets, "nvfp4_linear")
-    assert _op_absent(targets, "convrot_nvfp4_linear")
     graph.lint()
 
 
@@ -862,12 +855,7 @@ def test_mixed_plain_and_convrot_output_blocks_fold_in_one_pass(
     assert len(fused_nodes) == 2
     assert [node.kwargs["group_size"] for node in fused_nodes] == [None, 64]
     assert all(
-        node.target
-        not in (
-            torch.ops.piper_kernels.nvfp4_linear.default,
-            torch.ops.piper_kernels.convrot_nvfp4_linear.default,
-        )
-        for node in graph.nodes
+        node.target is not torch.ops.piper_kernels.nvfp4_linear.default for node in graph.nodes
     )
     graph.lint()
 
@@ -886,7 +874,7 @@ def test_output_fold_fails_closed_for_invalid_group_size(
     _run_attention_pass(graph)
     targets = [node.target for node in graph.nodes if node.op == "call_function"]
     assert torch.ops.piper_kernels.nvfp4_sparse_piper_attention_output.default not in targets
-    assert targets.count(torch.ops.piper_kernels.convrot_nvfp4_linear.default) == 1
+    assert targets.count(torch.ops.piper_kernels.nvfp4_linear.default) == 1
     graph.lint()
 
 
@@ -904,14 +892,9 @@ def test_static_output_fails_closed_when_attention_escapes(
     run_nvfp4_passes(graph, monkeypatch)
 
     targets = [node.target for node in graph.nodes if node.op == "call_function"]
-    expected_linear = (
-        torch.ops.piper_kernels.nvfp4_linear.default
-        if group_size is None
-        else torch.ops.piper_kernels.convrot_nvfp4_linear.default
-    )
     assert torch.ops.piper_kernels.nvfp4_sparse_piper_attention_output.default not in targets
     assert targets.count(torch.ops.piper_kernels.sparse_piper_attention_from_quantized.default) == 1
-    assert targets.count(expected_linear) == 1
+    assert targets.count(torch.ops.piper_kernels.nvfp4_linear.default) == 1
     graph.lint()
 
 
@@ -961,7 +944,6 @@ def test_cuda_compile_fuses_nvfp4_sparse_projection_region(
     assert (
         capture.targets.count(torch.ops.piper_kernels.nvfp4_sparse_piper_project_value.default) == 1
     )
-    assert _op_absent(capture.targets, "nvfp4_linear_mean")
     assert (
         capture.targets.count(torch.ops.piper_kernels.sparse_piper_attention_from_quantized.default)
         == 1
@@ -1051,7 +1033,6 @@ def test_cuda_compile_fuses_nvfp4_attention_output(
         capture.targets
     )
     assert _op_absent(capture.targets, "nvfp4_linear")
-    assert _op_absent(capture.targets, "convrot_nvfp4_linear")
 
 
 @pytest.mark.gpu
@@ -1239,7 +1220,6 @@ def test_cuda_compile_lifetime_chunks_a_projected_coarse_gate(
         == 1
     )
     assert _op_absent(capture.targets, "nvfp4_linear")
-    assert _op_absent(capture.targets, "convrot_nvfp4_linear")
     assert _op_absent(capture.targets, "nvfp4_linear_prepared")
 
 

@@ -10,7 +10,7 @@ import torch
 import triton
 import triton.language as tl
 
-from piper_kernels._triton.primitives import splitk_tile_bounds
+from piper_kernels._triton.primitives import splitk_tile_bounds, swizzle_grouped_pid
 from piper_kernels._triton.runtime import device_context
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.linear._splitk import device_sm_count
@@ -19,7 +19,7 @@ from piper_kernels.weights.nvfp4.triton import swizzled_scale_offsets
 
 from ._nvidia import policy as nvidia_policy
 from ._nvidia.isa import decode_scale_sm120_e2m1x2, decode_sm120_e2m1x2_f32
-from ._w4a16_schedule import (
+from ._nvidia.policy import (
     W4A16_FP32_WORKSPACE_BYTES,
     W4A16_MAX_REDUCE_ROWS,
     W4A16_REDUCE_BLOCK_N,
@@ -66,7 +66,7 @@ def _load_nvfp4_raw_tile(
 
 
 @triton.jit
-def _load_nvfp4_tile(
+def load_nvfp4_tile(
     weight_ptr,
     weight_scale_ptr,
     n_offs_i64,
@@ -113,7 +113,8 @@ def _expand_nvfp4_scales(
 
 
 @triton.jit
-def _split_global_scale(global_scale):
+def split_global_scale(global_scale):
+    """Split a global scale into pre-dot and post-dot factors to avoid overflow/underflow."""
     apply_early = tl.abs(global_scale) < 1.0
     pre_scale = tl.where(apply_early, global_scale, 1.0)
     post_scale = tl.where(apply_early, 1.0, global_scale)
@@ -121,7 +122,7 @@ def _split_global_scale(global_scale):
 
 
 @triton.jit
-def _accumulate_scaled_row_blocks(
+def accumulate_scaled_row_blocks(
     x_vec,
     w_even,
     w_odd,
@@ -140,7 +141,7 @@ def _accumulate_scaled_row_blocks(
 
 
 @triton.jit
-def _accumulate_scaled_row(
+def accumulate_scaled_row(
     x_vec,
     w_even,
     w_odd,
@@ -148,8 +149,9 @@ def _accumulate_scaled_row(
     block_n: tl.constexpr,
     block_k: tl.constexpr,
 ):
+    """Reduce one row's scaled NVFP4 dot product over ``block_k``."""
     return tl.sum(
-        _accumulate_scaled_row_blocks(x_vec, w_even, w_odd, scales, block_n, block_k),
+        accumulate_scaled_row_blocks(x_vec, w_even, w_odd, scales, block_n, block_k),
         axis=1,
     )
 
@@ -205,30 +207,7 @@ def _store_w4a16_result(
 
 
 @triton.jit
-def _w4a16_program_coords(
-    rows,
-    out_features,
-    block_m: tl.constexpr,
-    block_n: tl.constexpr,
-    group_m: tl.constexpr,
-):
-    """Map program_id(0) to 2D output tile coordinates with optional L2 group swizzling."""
-    pid_mn = tl.program_id(0)
-    if group_m > 0:
-        num_pid_m = tl.cdiv(rows, block_m)
-        num_pid_n = tl.cdiv(out_features, block_n)
-        num_pid_in_group = group_m * num_pid_n
-        group_id = pid_mn // num_pid_in_group
-        first_pid_m = group_id * group_m
-        group_size_m = tl.minimum(num_pid_m - first_pid_m, group_m)
-        pid_m = first_pid_m + ((pid_mn % num_pid_in_group) % group_size_m)
-        pid_n = (pid_mn % num_pid_in_group) // group_size_m
-        return pid_m, pid_n
-    return 0, pid_mn
-
-
-@triton.jit
-def _load_scaled_nvfp4_pairs(
+def load_scaled_nvfp4_pairs(
     weight_ptr,
     weight_scale_ptr,
     n_offs_i64,
@@ -268,32 +247,38 @@ def _load_scaled_nvfp4_pairs(
 
 
 @triton.jit
-def _w4a16_accumulate_dot_tile(
+def accumulate_nvfp4_dot_tile(
     acc,
     input_ptr,
     weight_ptr,
     weight_scale_ptr,
-    m_offs,
-    m_offs_i64,
     n_offs_i64,
     n_valid,
     k_base,
-    rows,
-    input_features,
     packed_k,
     scale_k,
     scale_column_blocks,
+    row_offsets,
+    row_valid,
     pre_scale,
     block_m: tl.constexpr,
     block_n: tl.constexpr,
     block_k: tl.constexpr,
     high_first: tl.constexpr,
     pre_scale_in_gemv: tl.constexpr,
-    single_dot: tl.constexpr,
+    cast_fp32_to_bf16: tl.constexpr = False,
+    force_fp32_dot: tl.constexpr = False,
+    single_dot: tl.constexpr = False,
 ):
-    """Accumulate one NVFP4 K-tile via tensor-core ``tl.dot``."""
-    block_packed_k: tl.constexpr = block_k // 2
-    w_e, w_o = _load_scaled_nvfp4_pairs(
+    """Accumulate one NVFP4 K-tile via tensor-core ``tl.dot`` for linear and MoE kernels."""
+    dot_dtype = (
+        tl.float32
+        if force_fp32_dot
+        else (tl.bfloat16 if cast_fp32_to_bf16 else input_ptr.dtype.element_ty)
+    )
+    # Every finite (E2M1, E4M3FN) product fits in FP16, halving live weight registers on SM120.
+    pair_dtype = tl.float16 if force_fp32_dot else dot_dtype
+    w_e, w_o = load_scaled_nvfp4_pairs(
         weight_ptr,
         weight_scale_ptr,
         n_offs_i64,
@@ -305,23 +290,34 @@ def _w4a16_accumulate_dot_tile(
         block_n,
         block_k,
         high_first,
-        tl.constexpr(input_ptr.dtype.element_ty),
+        tl.constexpr(pair_dtype),
     )
+    input_features = packed_k * 2
     k_elem_offs = k_base + tl.arange(0, block_k)
     x_tile = tl.load(
-        input_ptr + m_offs_i64[:, None] * input_features + k_elem_offs[None, :],
-        mask=(m_offs[:, None] < rows) & (k_elem_offs[None, :] < input_features),
+        input_ptr + row_offsets[:, None] + k_elem_offs[None, :],
+        mask=row_valid[:, None] & (k_elem_offs[None, :] < input_features),
         other=0.0,
     )
     if pre_scale_in_gemv:
-        x_tile = (x_tile.to(tl.float32) * pre_scale).to(x_tile.dtype)
+        x_tile = (x_tile.to(tl.float32) * pre_scale).to(dot_dtype)
+    elif cast_fp32_to_bf16 or force_fp32_dot:
+        x_tile = x_tile.to(dot_dtype)
 
     if single_dot:
         w_full = tl.reshape(tl.join(w_e, w_o), (block_n, block_k))
-        return tl.dot(x_tile, tl.trans(w_full), acc=acc)
-    x_even, x_odd = tl.split(tl.reshape(x_tile, (block_m, block_packed_k, 2)))
-    acc = tl.dot(x_even, tl.trans(w_e), acc=acc)
-    return tl.dot(x_odd, tl.trans(w_o), acc=acc)
+        if force_fp32_dot:
+            return tl.dot(x_tile, tl.trans(w_full.to(tl.float32)), acc, input_precision="ieee")
+        else:
+            return tl.dot(x_tile, tl.trans(w_full), acc)
+    else:
+        x_even, x_odd = tl.split(tl.reshape(x_tile, (block_m, block_k // 2, 2)))
+        if force_fp32_dot:
+            acc = tl.dot(x_even, tl.trans(w_e.to(tl.float32)), acc, input_precision="ieee")
+            return tl.dot(x_odd, tl.trans(w_o.to(tl.float32)), acc, input_precision="ieee")
+        else:
+            acc = tl.dot(x_even, tl.trans(w_e), acc)
+            return tl.dot(x_odd, tl.trans(w_o), acc)
 
 
 @triton.jit
@@ -347,7 +343,7 @@ def _w4a16_accumulate_scalar_tile(
     pre_scale_in_gemv: tl.constexpr,
 ):
     """Accumulate one NVFP4 K-tile via FP32 scalar decode and reduction."""
-    w_even, w_odd, scales = _load_nvfp4_tile(
+    w_even, w_odd, scales = load_nvfp4_tile(
         weight_ptr,
         weight_scale_ptr,
         n_offs_i64,
@@ -366,7 +362,7 @@ def _w4a16_accumulate_scalar_tile(
         x_vec = tl.load(input_ptr + k_elem_offs, mask=k_elem_valid, other=0.0).to(tl.float32)
         if pre_scale_in_gemv:
             x_vec = x_vec * pre_scale
-        acc += _accumulate_scaled_row_blocks(x_vec, w_even, w_odd, scales, block_n, block_k)
+        acc += accumulate_scaled_row_blocks(x_vec, w_even, w_odd, scales, block_n, block_k)
     else:
         # Triton's typing does not declare static_range iterable.
         for row_idx in tl.static_range(block_m):  # pyright: ignore[reportGeneralTypeIssues]
@@ -378,7 +374,7 @@ def _w4a16_accumulate_scalar_tile(
                 ).to(tl.float32)
                 if pre_scale_in_gemv:
                     x_vec = x_vec * pre_scale
-                row_acc = _accumulate_scaled_row(x_vec, w_even, w_odd, scales, block_n, block_k)
+                row_acc = accumulate_scaled_row(x_vec, w_even, w_odd, scales, block_n, block_k)
                 acc += tl.where((m_offs == row_idx)[:, None], row_acc[None, :], 0.0)
     return acc
 
@@ -410,7 +406,13 @@ def w4a16_gemv_splitk_kernel(
     """Stream swizzled NVFP4 weights with Split-K/2D tiling and accumulate in FP32."""
     tl.static_assert(use_dot or group_m == 0)
     tl.static_assert(not (block_m == 1 and use_dot))
-    pid_m, pid_n = _w4a16_program_coords(rows, out_features, block_m, block_n, group_m)
+    pid_mn = tl.program_id(0)
+    if group_m > 0:
+        pid_m, pid_n = swizzle_grouped_pid(
+            pid_mn, tl.cdiv(rows, block_m), tl.cdiv(out_features, block_n), group_m
+        )
+    else:
+        pid_m, pid_n = 0, pid_mn
     pid_k = tl.program_id(1)
     n_offs = pid_n * block_n + tl.arange(0, block_n)
     n_offs_i64 = n_offs.to(tl.int64)
@@ -429,7 +431,7 @@ def w4a16_gemv_splitk_kernel(
     global_scale = (
         tl.load(weight_per_tensor_scale_ptr).to(tl.float32) if has_weight_per_tensor_scale else 1.0
     )
-    pre_scale, post_scale = _split_global_scale(global_scale)
+    pre_scale, post_scale = split_global_scale(global_scale)
     epilogue_scale = post_scale if pre_scale_in_gemv else global_scale
     k_tile_start, k_tile_end = splitk_tile_bounds(tl.cdiv(input_features, block_k), pid_k, split_k)
 
@@ -442,28 +444,26 @@ def w4a16_gemv_splitk_kernel(
     for k_tile in range(k_tile_start, k_tile_end):
         k_base = k_tile * block_k
         if use_dot:
-            acc = _w4a16_accumulate_dot_tile(
+            acc = accumulate_nvfp4_dot_tile(
                 acc,
                 input_ptr,
                 weight_ptr,
                 weight_scale_ptr,
-                m_offs,
-                m_offs_i64,
                 n_offs_i64,
                 n_valid,
                 k_base,
-                rows,
-                input_features,
                 packed_k,
                 scale_k,
                 scale_column_blocks,
+                m_offs_i64 * input_features,
+                m_offs < rows,
                 pre_scale,
                 block_m,
                 block_n,
                 block_k,
                 high_first,
                 pre_scale_in_gemv,
-                single_dot,
+                single_dot=single_dot,
             )
         else:
             acc = _w4a16_accumulate_scalar_tile(
@@ -541,7 +541,7 @@ def w4a16_splitk_reduce_kernel(
     if has_weight_per_tensor_scale:
         global_scale = tl.load(weight_per_tensor_scale_ptr).to(tl.float32)
         if post_scale_only:
-            _, post_scale = _split_global_scale(global_scale)
+            _, post_scale = split_global_scale(global_scale)
             acc *= post_scale
         else:
             acc *= global_scale
@@ -574,7 +574,7 @@ def dequantize_nvfp4_swizzled_kernel(
     scale_k = packed_k // _NVFP4_QDATA_BLOCK_SIZE_TL
     k_base = pid_k * block_k
 
-    w_e, w_o = _load_scaled_nvfp4_pairs(
+    w_e, w_o = load_scaled_nvfp4_pairs(
         weight_ptr,
         weight_scale_ptr,
         n_offs_i64,
@@ -595,30 +595,6 @@ def dequantize_nvfp4_swizzled_kernel(
         values,
         mask=n_valid[:, None] & (k_elem_offs[None, :] < input_features),
     )
-
-
-def select_w4a16_schedule(
-    num_sms: int,
-    rows: int,
-    input_dtype: torch.dtype,
-    out_features: int,
-    input_features: int,
-    *,
-    target: AcceleratorTarget | None = None,
-) -> W4A16Schedule:
-    """Resolve the SM12x W4A16 schedule shared by runtime and offline compile."""
-    if target is None or not target.supports_nvfp4_w4a16:
-        raise ValueError(
-            "NVFP4 W4A16 requires NVIDIA SM12x (use ConvRot INT8 or ConvRot Trellis on other GPUs)"
-        )
-    schedule = nvidia_policy.select_w4a16_schedule(
-        target, num_sms, rows, input_dtype, out_features, input_features
-    )
-    if schedule.mode == "gemv" and schedule.group_m == 0 and rows > schedule.block_m:
-        raise ValueError(
-            f"W4A16 schedule requires group_m > 0 when rows ({rows}) > block_m ({schedule.block_m})"
-        )
-    return schedule
 
 
 def _dequantize_nvfp4_swizzled(
@@ -762,13 +738,13 @@ def linear_w4a16(
         active_2d = input_2d
 
     target_info = AcceleratorTarget.from_device(input.device)
-    schedule = select_w4a16_schedule(
+    schedule = nvidia_policy.select_w4a16_schedule(
+        target_info,
         device_sm_count(input.device),
         rows,
         active_2d.dtype,
         out_features,
         input_features,
-        target=target_info,
     )
     if schedule.mode == "dequant":
         return _linear_w4a16_large_m(
@@ -845,3 +821,17 @@ def linear_w4a16(
                 num_warps=4,
             )
     return output.reshape(*input.shape[:-1], out_features)
+
+
+__all__ = [
+    "accumulate_nvfp4_dot_tile",
+    "accumulate_scaled_row",
+    "accumulate_scaled_row_blocks",
+    "dequantize_nvfp4_swizzled_kernel",
+    "linear_w4a16",
+    "load_nvfp4_tile",
+    "load_scaled_nvfp4_pairs",
+    "split_global_scale",
+    "w4a16_gemv_splitk_kernel",
+    "w4a16_splitk_reduce_kernel",
+]

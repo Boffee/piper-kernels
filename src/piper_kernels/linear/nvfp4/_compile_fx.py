@@ -8,6 +8,7 @@ import torch
 
 from piper_kernels.linear import _compile_fx as linear_fx
 from piper_kernels.linear import _preparation_sharing as preparation_sharing
+from piper_kernels.weights.convrot._rotation import validate_group_size
 
 from . import _validation
 from ._storage import prepared_input_metadata
@@ -22,7 +23,7 @@ type PreparedInputNodes = tuple[
 
 @dataclass(frozen=True, slots=True)
 class SemanticLinearNodes:
-    """FX nodes belonging to one semantic NVFP4 linear."""
+    """FX nodes belonging to one semantic NVFP4 or ConvRot NVFP4 linear."""
 
     input: torch.fx.Node
     weight_qdata: torch.fx.Node
@@ -32,13 +33,16 @@ class SemanticLinearNodes:
     bias: torch.fx.Node | None
     dynamic_activation_scale: bool
     high_first: bool
+    group_size: int = 0
 
     @classmethod
     def from_values(cls, values: tuple[object, ...]) -> SemanticLinearNodes | None:
         """Parse canonical semantic-linear operand values."""
         if len(values) == 7:
-            values = (*values, False)
-        if len(values) != 8:
+            values = (*values, False, 0)
+        elif len(values) == 8:
+            values = (*values, 0)
+        if len(values) != 9:
             return None
         (
             input_node,
@@ -49,6 +53,7 @@ class SemanticLinearNodes:
             bias,
             dynamic,
             high_first,
+            group_size,
         ) = values
         if (
             not isinstance(input_node, torch.fx.Node)
@@ -60,6 +65,8 @@ class SemanticLinearNodes:
             )
             or not isinstance(dynamic, bool)
             or not isinstance(high_first, bool)
+            or isinstance(group_size, bool)
+            or not isinstance(group_size, int)
         ):
             return None
         return cls(
@@ -71,6 +78,7 @@ class SemanticLinearNodes:
             bias,  # type: ignore[arg-type]
             dynamic,
             high_first,
+            group_size,
         )
 
     @classmethod
@@ -91,6 +99,7 @@ class SemanticLinearNodes:
                     "bias",
                     "dynamic_activation_scale",
                     "high_first",
+                    "group_size",
                 )
             )
         )
@@ -183,6 +192,11 @@ def validated_semantic_linear(
         )
     ):
         return None
+    if operands.group_size != 0:
+        try:
+            validate_group_size(operands.group_size)
+        except ValueError:
+            return None
     try:
         shape = _validation.validate_semantic_linear(
             input_value,
@@ -195,6 +209,10 @@ def validated_semantic_linear(
             name,
         )
     except ValueError:
+        return None
+    if operands.group_size != 0 and (
+        not isinstance(shape.input_features, int) or shape.input_features % operands.group_size
+    ):
         return None
     return input_value, shape
 
@@ -303,7 +321,12 @@ def emit_prepared_input(
             activation_fn,
             high_first,
         ),
-        prepared_input_metadata(input_value, _metadata(activation_per_tensor_scale), activation_fn),
+        prepared_input_metadata(
+            input_value,
+            _metadata(activation_per_tensor_scale),
+            activation_fn,
+            group_size=group_size,
+        ),
         kwargs={"group_size": group_size},
     )
     return qdata, scale, global_scale, tuple(input_value.shape[:-1])

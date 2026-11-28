@@ -4,7 +4,6 @@ import pytest
 import torch
 from _accelerators import (
     ensure_convrot_int8_linear_ops,
-    ensure_convrot_nvfp4_linear_ops,
     ensure_nvfp4_linear_ops,
     exact_sm120_available,
 )
@@ -22,11 +21,8 @@ def _linear_op(name: str):
     if name == "convrot_int8":
         ensure_convrot_int8_linear_ops()
         return torch.ops.piper_kernels.convrot_int8_linear
-    if name == "nvfp4":
-        ensure_nvfp4_linear_ops()
-        return torch.ops.piper_kernels.nvfp4_linear
-    ensure_convrot_nvfp4_linear_ops()
-    return torch.ops.piper_kernels.convrot_nvfp4_linear
+    ensure_nvfp4_linear_ops()
+    return torch.ops.piper_kernels.nvfp4_linear
 
 
 @pytest.mark.parametrize("device", ["meta", pytest.param("cuda", marks=pytest.mark.gpu)])
@@ -43,7 +39,7 @@ def test_mixed_linear_formats_share_one_batched_input_cast(device):
         return (
             project(_linear_op("convrot_int8"), int8_weight, int8_scale, None, 64),
             project(_linear_op("nvfp4"), *fp4_args),
-            project(_linear_op("convrot_nvfp4"), *fp4_args, 64),
+            project(_linear_op("convrot_nvfp4"), *fp4_args, False, False, 64),
         )
 
     with torch.device(device):
@@ -80,7 +76,7 @@ def _graph(target, source_shape=(2, 3, 64), *, reshape=torch.ops.aten.reshape.de
         args = (flattened, weight, scale, None, 64)
     else:
         args = (flattened, weight, scale, None, None, None, True)
-        args += (64, True) if target == "convrot_nvfp4" else (True,)
+        args += (True, False, 64) if target == "convrot_nvfp4" else (True,)
     linear = graph.call_function(_linear_op(target).default, args)
     linear.meta["val"] = torch.empty((rows, 128), dtype=torch.bfloat16)
     leading_dimensions = tuple(

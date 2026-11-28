@@ -5,7 +5,6 @@ from __future__ import annotations
 import pytest
 import torch
 from _accelerators import (
-    ensure_convrot_nvfp4_linear_ops,
     ensure_nvfp4_linear_ops,
     exact_sm120_available,
 )
@@ -63,14 +62,9 @@ def test_dynamic_output_reuses_storage_and_replays(
         attended = torch.ops.piper_kernels.sparse_piper_attention_from_quantized(
             *attention_args, output_dtype=dtype
         )
-        if group_size is None:
-            ensure_nvfp4_linear_ops()
-            return torch.ops.piper_kernels.nvfp4_linear(
-                attended.flatten(2), *projection_args, True, high_first
-            )
-        ensure_convrot_nvfp4_linear_ops()
-        return torch.ops.piper_kernels.convrot_nvfp4_linear(
-            attended.flatten(2), *projection_args, True, group_size, high_first
+        ensure_nvfp4_linear_ops()
+        return torch.ops.piper_kernels.nvfp4_linear(
+            attended.flatten(2), *projection_args, True, high_first, False, group_size or 0
         )
 
     with torch.no_grad():

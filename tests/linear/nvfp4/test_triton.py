@@ -8,7 +8,7 @@ from torch.nn import functional as F  # noqa: N812
 from piper_kernels.linear.nvfp4 import _ops as nvfp4_ops
 from piper_kernels.linear.nvfp4 import reference as nvfp4_reference
 from piper_kernels.linear.nvfp4 import triton as nvfp4_triton
-from piper_kernels.weights.nvfp4 import PiperNVFP4Tensor, _layout
+from piper_kernels.weights.nvfp4 import _layout
 from piper_kernels.weights.nvfp4 import triton as nvfp4_primitives
 
 
@@ -430,116 +430,6 @@ def test_inplace_bias_addition_crosses_int32_element_boundary() -> None:
     nvfp4_triton.add_bias_out(raw, bias, raw)
 
     assert (raw[[0, rows - 2, rows - 1]] == 5.0).all()
-
-
-@pytest.mark.gpu
-@pytest.mark.skipif(not exact_sm120_available(), reason="requires exact NVIDIA SM120")
-def test_linear_mean_matches_batched_represented_projection() -> None:
-    torch.manual_seed(506)
-    batch, sequence_length = 2, 257
-    input_features, output_features = 80, 128
-    source = torch.randn(
-        batch * sequence_length,
-        input_features,
-        device="cuda",
-        dtype=torch.bfloat16,
-    )
-    dense_weight = torch.randn(
-        output_features,
-        input_features,
-        device="cuda",
-        dtype=torch.bfloat16,
-    )
-    input_scale = _layout.per_tensor_amax_to_scale(source.abs().amax())
-    weight_scale = _layout.per_tensor_amax_to_scale(dense_weight.abs().amax())
-    prepared_input = PiperNVFP4Tensor.from_hp(
-        source,
-        per_tensor_scale=input_scale,
-        is_swizzled_scales=True,
-    )
-    prepared_weight = PiperNVFP4Tensor.from_hp(
-        dense_weight,
-        per_tensor_scale=weight_scale,
-        is_swizzled_scales=True,
-    )
-    bias = torch.randn(output_features, device="cuda", dtype=torch.bfloat16)
-
-    expected = (
-        prepared_input.dequantize(torch.float32)
-        .view(batch, sequence_length, input_features)
-        .mean(dim=1)
-        @ prepared_weight.dequantize(torch.float32).t()
-        + bias.float()
-    )
-    actual = nvfp4_triton.linear_mean(
-        prepared_input.qdata,
-        prepared_input.scale,
-        input_scale,
-        prepared_weight.qdata,
-        prepared_weight.scale,
-        weight_scale,
-        bias,
-        batch,
-        sequence_length,
-    )
-
-    torch.testing.assert_close(actual, expected, atol=2e-4, rtol=2e-4)
-
-
-@pytest.mark.gpu
-@pytest.mark.skipif(not exact_sm120_available(), reason="requires exact NVIDIA SM120")
-def test_linear_mean_ignores_valid_front_padding() -> None:
-    torch.manual_seed(507)
-    batch, sequence_length = 2, 128
-    input_features, output_features = 80, 128
-    source = torch.randn(
-        batch * sequence_length,
-        input_features,
-        device="cuda",
-        dtype=torch.bfloat16,
-    )
-    dense_weight = torch.randn(
-        output_features,
-        input_features,
-        device="cuda",
-        dtype=torch.bfloat16,
-    )
-    input_scale = _layout.per_tensor_amax_to_scale(source.abs().amax())
-    weight_scale = _layout.per_tensor_amax_to_scale(dense_weight.abs().amax())
-    prepared_input = PiperNVFP4Tensor.from_hp(
-        source,
-        per_tensor_scale=input_scale,
-        is_swizzled_scales=True,
-    )
-    prepared_weight = PiperNVFP4Tensor.from_hp(
-        dense_weight,
-        per_tensor_scale=weight_scale,
-        is_swizzled_scales=True,
-    )
-    block_lengths = torch.tensor([37, 19], device="cuda", dtype=torch.int32)
-    valid = torch.arange(64, device="cuda")[None, :] < block_lengths[:, None]
-    valid = valid.flatten()
-    represented = prepared_input.dequantize(torch.float32).view(
-        batch,
-        sequence_length,
-        input_features,
-    )
-    expected = represented[:, valid].mean(dim=1) @ prepared_weight.dequantize(torch.float32).t()
-
-    actual = nvfp4_triton.linear_mean(
-        prepared_input.qdata,
-        prepared_input.scale,
-        input_scale,
-        prepared_weight.qdata,
-        prepared_weight.scale,
-        weight_scale,
-        None,
-        batch,
-        sequence_length,
-        block_lengths,
-    )
-
-    torch.testing.assert_close(actual, expected, atol=2e-4, rtol=2e-4)
 
 
 @pytest.mark.gpu

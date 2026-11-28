@@ -113,36 +113,33 @@ def validate_weight(
     name: str,
 ) -> int | torch.SymInt:
     _validate_input_features(input_features, name)
-    packed_input_features = input_features // 2
-    if (
-        weight_qdata.ndim != 2
-        or weight_qdata.dtype is not torch.uint8
-        or _dimension_key(weight_qdata.shape[1]) != _dimension_key(packed_input_features)
-    ):
-        raise ValueError(f"{name} weight has an incompatible packed UINT8 layout")
-    output_features = weight_qdata.shape[0]
-    if (
-        not _shape_matches(
-            weight_scale.shape,
-            _layout.scale_shape(output_features, input_features),
-        )
-        or weight_scale.dtype is not torch.float8_e4m3fn
-    ):
+    if weight_scale.ndim != 2:
         raise ValueError(f"{name} weight scale has an incompatible swizzled layout")
-    if not _valid_scalar(weight_per_tensor_scale):
-        raise ValueError(f"{name} weight per-tensor scale must be an FP32 scalar")
+    _layout.validate_nvfp4_storage(
+        weight_qdata,
+        weight_scale,
+        block_size=_layout.BLOCK_SIZE,
+        dtype=torch.bfloat16,
+        per_tensor_scale=weight_per_tensor_scale,
+        is_swizzled_scales=True,
+        require_contiguous=True,
+        allowed_ndims=(2,),
+        allow_empty=True,
+        prefix=name,
+    )
+    output_features = weight_qdata.shape[0]
+    if _dimension_key(weight_qdata.shape[1]) != _dimension_key(input_features // 2):
+        raise ValueError(f"{name} weight has an incompatible packed UINT8 layout")
+    if weight_qdata.device != device:
+        raise ValueError(f"{name} operands must share a device")
     if bias is not None:
         if not _shape_matches(bias.shape, (output_features,)):
             raise ValueError(f"{name} bias must contain one value per output feature")
         _bias.validate_dtype(bias, name)
-    operands = [weight_qdata, weight_scale]
-    operands.extend(operand for operand in (weight_per_tensor_scale, bias) if operand is not None)
-    if any(operand.device != device for operand in operands):
-        raise ValueError(f"{name} operands must share a device")
-    if any(
-        operand.layout is not torch.strided or not operand.is_contiguous() for operand in operands
-    ):
-        raise ValueError(f"{name} weight operands must be contiguous strided tensors")
+        if bias.device != device:
+            raise ValueError(f"{name} operands must share a device")
+        if bias.layout is not torch.strided or not bias.is_contiguous():
+            raise ValueError(f"{name} weight operands must be contiguous strided tensors")
     return output_features
 
 

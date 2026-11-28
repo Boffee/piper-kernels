@@ -19,7 +19,6 @@ from piper_kernels.linear.nvfp4 import _validation as nvfp4_validation
 from . import output
 
 _NVFP4_LINEAR = "piper_kernels::nvfp4_linear"
-_CONVROT_NVFP4_LINEAR = "piper_kernels::convrot_nvfp4_linear"
 _QUERY_PROJECTION_ARGUMENT_NAMES = (
     "input_qdata",
     "input_scale",
@@ -149,10 +148,8 @@ def _valid_attention_output_metadata(
 
 def _match_attention_output(linear_node: torch.fx.Node) -> _MatchedAttentionOutput | None:  # noqa: PLR0911
     """Anchor-match one attention -> reshape -> (ConvRot) NVFP4 linear region."""
-    op_name = linear_fx.schema_name(linear_node)
-    if op_name not in (_NVFP4_LINEAR, _CONVROT_NVFP4_LINEAR):
+    if linear_fx.schema_name(linear_node) != _NVFP4_LINEAR:
         return None
-    is_convrot = op_name == _CONVROT_NVFP4_LINEAR
     linear_args = linear_fx.bind_arguments(linear_node)
     if linear_args is None or linear_args.get("weight_only") is True:
         return None
@@ -166,11 +163,10 @@ def _match_attention_output(linear_node: torch.fx.Node) -> _MatchedAttentionOutp
     if not isinstance(dynamic_activation_scale, bool) or not isinstance(high_first, bool):
         return None
 
-    group_size: int | None = None
-    if is_convrot:
-        group_size = sparse_piper_compile.static_int(linear_args["group_size"])
-        if group_size is None:
-            return None
+    raw_group_size = linear_args.get("group_size", 0)
+    if isinstance(raw_group_size, bool) or not isinstance(raw_group_size, int):
+        return None
+    group_size: int | None = raw_group_size or None
 
     output_dtype = _valid_attention_output_metadata(
         linear_node,

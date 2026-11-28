@@ -186,26 +186,6 @@ def ensure_nvfp4_linear_ops() -> None:
         F.linear(torch.empty(0, 64, dtype=torch.bfloat16, device="meta"), weight)
 
 
-def ensure_convrot_nvfp4_linear_ops() -> None:
-    """Register ConvRot NVFP4 linear custom ops via public ``F.linear`` if not yet loaded."""
-    if hasattr(torch.ops.piper_kernels, "convrot_nvfp4_linear"):
-        return
-    from piper_kernels.weights.convrot.nvfp4 import (  # noqa: PLC0415 - keep import lazy
-        ConvRotNVFP4Tensor,
-    )
-
-    weight = ConvRotNVFP4Tensor.from_quantized(
-        torch.empty(128, 32, dtype=torch.uint8, device="meta"),
-        torch.empty(32, 16, dtype=torch.float8_e4m3fn, device="meta"),
-        group_size=16,
-        logical_dtype=torch.bfloat16,
-        is_swizzled_scales=True,
-        act_quant="dynamic",
-    )
-    with torch.no_grad():
-        F.linear(torch.empty(0, 64, dtype=torch.bfloat16, device="meta"), weight)
-
-
 def uint8_int8_mma_available() -> bool:
     """Return whether the default CUDA device supports NVIDIA UINT8-by-INT8 MMAv2."""
     return (

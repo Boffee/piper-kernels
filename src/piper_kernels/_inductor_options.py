@@ -33,7 +33,6 @@ _SEMANTIC_LINEAR_OPS = frozenset(
     {
         "piper_kernels::convrot_int8_linear",
         "piper_kernels::nvfp4_linear",
-        "piper_kernels::convrot_nvfp4_linear",
     }
 )
 _FFN_OPS = _SEMANTIC_LINEAR_OPS | frozenset(
@@ -70,7 +69,6 @@ _NVFP4_LINEAR_OPS = frozenset(
     {
         "piper_kernels::nvfp4_linear_prepared",
         "piper_kernels::nvfp4_linear",
-        "piper_kernels::convrot_nvfp4_linear",
     }
 )
 
@@ -203,7 +201,6 @@ class _PiperPostGradPass(CustomInferenceAwareGraphPass):
             return False
         int8 = "piper_kernels::convrot_int8_linear" in op_names
         nvfp4 = "piper_kernels::nvfp4_linear" in op_names
-        convrot_nvfp4 = "piper_kernels::convrot_nvfp4_linear" in op_names
         changed = False
         if int8 or "piper_kernels::convrot_int8_prepare_input" in op_names:
             from piper_kernels.linear.convrot.int8._compile import fold_linear  # noqa: PLC0415
@@ -215,12 +212,6 @@ class _PiperPostGradPass(CustomInferenceAwareGraphPass):
             )
 
             changed = fold_nvfp4(graph) or changed
-        if convrot_nvfp4:
-            from piper_kernels.linear.convrot.nvfp4._compile import (  # noqa: PLC0415
-                fold_linear as fold_convrot_nvfp4,
-            )
-
-            changed = fold_convrot_nvfp4(graph) or changed
         return changed
 
     def _run_phase3(self, graph: torch.fx.Graph, op_names: set[str]) -> None:
