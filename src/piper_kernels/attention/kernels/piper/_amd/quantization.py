@@ -1425,56 +1425,29 @@ def _prepare_value_k1024_kernel(
             )
 
 
-def prepare_key_k1024(
+def launch_prepare_key_k1024(
     key: torch.Tensor,
+    key_int8: torch.Tensor,
+    key_scale: torch.Tensor,
+    key_center: torch.Tensor,
     *,
     storage_key_length: int,
-    scale_storage_length: int | None = None,
-    out: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
+    key_strides: tuple[int, ...],
     key_lengths: torch.Tensor | None = None,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Quantize K1024-centered K64 keys on RDNA4 into ``(key_int8, key_scale, key_center)``."""
+) -> None:
+    """Launch RDNA4 Gluon K1024-centered key quantization from normalized strides."""
     batch, heads, key_length, head_dim = key.shape
     chunk_count = int(triton.cdiv(key_length, CENTER_CHUNK))
-    scale_length = key_length if scale_storage_length is None else scale_storage_length
-    scale_count = int(triton.cdiv(scale_length, TILE_ROWS))
-    if out is None:
-        key_int8 = torch.empty(
-            (batch, heads, storage_key_length, head_dim),
-            device=key.device,
-            dtype=torch.int8,
-        )
-        key_scale = torch.empty((batch, heads, scale_count), device=key.device, dtype=torch.float32)
-        key_center = torch.empty(
-            (batch, heads, chunk_count, head_dim),
-            device=key.device,
-            dtype=torch.float32,
-        )
-    else:
-        key_int8, key_scale, key_center = out
-    if batch == 0 or heads == 0 or chunk_count == 0:
-        return key_int8, key_scale, key_center
-
-    stride_kb = 0 if batch <= 1 else key.stride(0)
-    stride_kh = 0 if heads <= 1 else key.stride(1)
-    stride_kn = key.stride(2)
-    stride_ob = 0 if batch <= 1 else key_int8.stride(0)
-    stride_oh = 0 if heads <= 1 else key_int8.stride(1)
-    stride_on = key_int8.stride(2)
-    stride_sb = 0 if batch <= 1 else key_scale.stride(0)
-    stride_sh = 0 if heads <= 1 else key_scale.stride(1)
-    stride_cb = 0 if batch <= 1 else key_center.stride(0)
-    stride_ch = 0 if heads <= 1 else key_center.stride(1)
     grid = (chunk_count, triton.cdiv(heads, 128 // head_dim), batch)
     aligned = _is_aligned_kv_strides(
         key,
-        stride_kb,
-        stride_kh,
-        stride_kn,
+        key_strides[0],
+        key_strides[1],
+        key_strides[2],
         key_int8,
-        stride_ob,
-        stride_oh,
-        stride_on,
+        key_strides[3],
+        key_strides[4],
+        key_strides[5],
     )
     with device_context(key.device):
         _prepare_key_k1024_kernel[grid](
@@ -1487,16 +1460,7 @@ def prepare_key_k1024(
             storage_key_length,
             key_scale.shape[2],
             0,
-            stride_kb,
-            stride_kh,
-            stride_kn,
-            stride_ob,
-            stride_oh,
-            stride_on,
-            stride_sb,
-            stride_sh,
-            stride_cb,
-            stride_ch,
+            *key_strides,
             heads,
             scatter_slots=False,
             head_dim=head_dim,
@@ -1507,59 +1471,31 @@ def prepare_key_k1024(
             num_stages=1,
             llvm_fn_attrs=PREP_LLVM_FN_ATTRS,
         )
-    return key_int8, key_scale, key_center
 
 
-def prepare_value_k1024(
+def launch_prepare_value_k1024(
     value: torch.Tensor,
+    value_int8: torch.Tensor,
+    value_scale_multiplier: torch.Tensor,
+    value_mean: torch.Tensor,
     *,
-    storage_key_length: int,
-    scale_storage_length: int | None = None,
-    scale_by_p_range: bool = True,
-    log_scale_dtype: torch.dtype = torch.float32,
+    meta_storage_length: int,
+    scale_by_p_range: bool,
+    value_strides: tuple[int, ...],
     key_lengths: torch.Tensor | None = None,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Quantize V1024-centered AMD-WMMA values on RDNA4 without materializing global log scales."""
+) -> None:
+    """Launch RDNA4 Gluon V1024-centered WMMA value quantization from normalized strides."""
     batch, heads, key_length, head_dim = value.shape
     chunk_count = int(triton.cdiv(key_length, CENTER_CHUNK))
-    meta_length = key_length if scale_storage_length is None else scale_storage_length
-    value_int8 = torch.empty(
-        (batch, heads, storage_key_length // TILE_ROWS, head_dim, TILE_ROWS),
-        device=value.device,
-        dtype=torch.int8,
-    )
-    value_scale_multiplier = torch.empty(
-        (batch, heads, meta_length),
-        device=value.device,
-        dtype=torch.float32,
-    )
-    value_log_scale = torch.empty((1,), device=value.device, dtype=log_scale_dtype)
-    value_mean = torch.empty(
-        (batch, heads, chunk_count, head_dim),
-        device=value.device,
-        dtype=torch.float32,
-    )
-    if batch == 0 or heads == 0 or chunk_count == 0:
-        return value_int8, value_scale_multiplier, value_log_scale, value_mean
-
-    stride_vb = 0 if batch <= 1 else value.stride(0)
-    stride_vh = 0 if heads <= 1 else value.stride(1)
-    stride_vn = value.stride(2)
-    stride_ob = 0 if batch <= 1 else value_int8.stride(0)
-    stride_oh = 0 if heads <= 1 else value_int8.stride(1)
-    stride_mb = 0 if batch <= 1 else value_scale_multiplier.stride(0)
-    stride_mh = 0 if heads <= 1 else value_scale_multiplier.stride(1)
-    stride_cb = 0 if batch <= 1 else value_mean.stride(0)
-    stride_ch = 0 if heads <= 1 else value_mean.stride(1)
     grid = (chunk_count, triton.cdiv(heads, 128 // head_dim), batch)
     aligned = _is_aligned_kv_strides(
         value,
-        stride_vb,
-        stride_vh,
-        stride_vn,
+        value_strides[0],
+        value_strides[1],
+        value_strides[2],
         value_int8,
-        stride_ob,
-        stride_oh,
+        value_strides[3],
+        value_strides[4],
     )
     with device_context(value.device):
         _prepare_value_k1024_kernel[grid](
@@ -1569,17 +1505,9 @@ def prepare_value_k1024(
             value_mean,
             value_int8 if key_lengths is None else key_lengths,
             key_length,
-            meta_length,
+            meta_storage_length,
             0,
-            stride_vb,
-            stride_vh,
-            stride_vn,
-            stride_ob,
-            stride_oh,
-            stride_mb,
-            stride_mh,
-            stride_cb,
-            stride_ch,
+            *value_strides,
             heads,
             scale_by_p_range=scale_by_p_range,
             scatter_slots=False,
@@ -1591,7 +1519,6 @@ def prepare_value_k1024(
             num_stages=1,
             llvm_fn_attrs=PREP_LLVM_FN_ATTRS,
         )
-    return value_int8, value_scale_multiplier, value_log_scale, value_mean
 
 
 def launch_freeze_kv_chunks(

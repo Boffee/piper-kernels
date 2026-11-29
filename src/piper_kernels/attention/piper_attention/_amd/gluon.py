@@ -57,6 +57,7 @@ from piper_kernels.attention.kernels.piper.gluon import (
     max_propagate_nan,
 )
 
+from .. import _quantization
 from .._validation import (
     PrefillKernelOperands,
     PreparedAttention,
@@ -1039,11 +1040,12 @@ def prepare_value(
     storage_length: int,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Center V per 1024-token chunk, quantize per token, and pack RDNA4 WMMA tiles."""
-    return amd_quantization.prepare_value_k1024(
+    return _quantization.prepare_chunk_centered_value(
         value,
         storage_key_length=storage_length,
+        store_log_scale=False,
         scale_storage_length=storage_length,
-        scale_by_p_range=True,
+        pack_wmma=True,
         log_scale_dtype=torch.float32,
     )
 
@@ -1060,9 +1062,11 @@ def prepare_context(
     eff_left, eff_right, _ = normalize_window_bounds(is_causal, window_left, window_right)
     key_storage = triton.cdiv(key.shape[2], 64) * 64
     with device_context(key.device):
-        key_int8, key_scale, key_center = amd_quantization.prepare_key_k1024(
+        key_int8, key_scale, key_center = _quantization.prepare_chunk_centered_key(
             key,
+            grouped=True,
             storage_key_length=key_storage,
+            use_amd_gluon=True,
         )
         packed_value, multiplier, log_scale, value_mean = prepare_value(
             value,

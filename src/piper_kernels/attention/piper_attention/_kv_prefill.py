@@ -609,47 +609,27 @@ def run_chunked_prefill(
         assert tail_value is not None
         assert tail_len is not None
         tail_storage = triton.cdiv(tail_cap, 64) * 64
-        if prefill_backend == "amd":
-            from piper_kernels.attention.kernels.piper._amd import (  # noqa: PLC0415
-                quantization as amd_quantization,
-            )
-
-            tail_k_int8, tail_k_scale, tail_k_center = amd_quantization.prepare_key_k1024(
-                tail_key,
+        tail_k_int8, tail_k_scale, tail_k_center = _quantization.prepare_chunk_centered_key(
+            tail_key,
+            grouped=grouped_qk,
+            storage_key_length=tail_storage,
+            scale_storage_length=tail_storage,
+            key_lengths=tail_len,
+            use_amd_gluon=prefill_backend == "amd",
+        )
+        tail_v_int8, tail_v_scale_or_mult, _tail_v_log_scale, tail_v_mean = (
+            _quantization.prepare_chunk_centered_value(
+                tail_value,
                 storage_key_length=tail_storage,
+                store_log_scale=False,
                 scale_storage_length=tail_storage,
+                log_scale_dtype=torch.float32,
+                tile_layout=True,
+                pack_wmma=pack_wmma,
+                scale_by_p_range=pack_wmma,
                 key_lengths=tail_len,
             )
-            tail_v_int8, tail_v_scale_or_mult, _tail_v_log_scale, tail_v_mean = (
-                amd_quantization.prepare_value_k1024(
-                    tail_value,
-                    storage_key_length=tail_storage,
-                    scale_storage_length=tail_storage,
-                    scale_by_p_range=True,
-                    log_scale_dtype=torch.float32,
-                    key_lengths=tail_len,
-                )
-            )
-        else:
-            tail_k_int8, tail_k_scale, tail_k_center = _quantization.prepare_chunk_centered_key(
-                tail_key,
-                grouped=grouped_qk,
-                storage_key_length=tail_storage,
-                scale_storage_length=tail_storage,
-                key_lengths=tail_len,
-            )
-            tail_v_int8, tail_v_scale_or_mult, _tail_v_log_scale, tail_v_mean = (
-                _quantization.prepare_chunk_centered_value(
-                    tail_value,
-                    storage_key_length=tail_storage,
-                    store_log_scale=False,
-                    scale_storage_length=tail_storage,
-                    log_scale_dtype=torch.float32,
-                    tile_layout=True,
-                    scale_by_p_range=False,
-                    key_lengths=tail_len,
-                )
-            )
+        )
         out_tail = torch.empty_like(output) if has_chunks else output
         lse_tail = torch.empty_like(lse) if has_chunks else lse
         if prefill_backend == "amd":

@@ -406,8 +406,11 @@ def prepare_chunk_centered_key(
     scale_storage_length: int | None = None,
     out: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
     key_lengths: torch.Tensor | None = None,
+    use_amd_gluon: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Quantize K1024-centered keys and return (key_int8, key_scale, key_center)."""
+    if use_amd_gluon and not grouped:
+        raise ValueError("RDNA4 Gluon K1024 preparation requires grouped=True")
     batch, heads, key_length, head_dim = key.shape
     chunk_count = int(triton.cdiv(key_length, CENTER_CHUNK))
     granularity = "per_warp" if grouped else "per_thread"
@@ -426,14 +429,37 @@ def prepare_chunk_centered_key(
         )
     else:
         key_int8, key_scale, key_center = out
-    stride_kb = 0 if batch <= 1 else key.stride(0)
-    stride_kh = 0 if heads <= 1 else key.stride(1)
-    stride_ob = 0 if batch <= 1 else key_int8.stride(0)
-    stride_oh = 0 if heads <= 1 else key_int8.stride(1)
-    stride_sb = 0 if batch <= 1 else key_scale.stride(0)
-    stride_sh = 0 if heads <= 1 else key_scale.stride(1)
-    stride_cb = 0 if batch <= 1 else key_center.stride(0)
-    stride_ch = 0 if heads <= 1 else key_center.stride(1)
+    if batch == 0 or heads == 0 or chunk_count == 0:
+        return key_int8, key_scale, key_center
+
+    key_strides = (
+        0 if batch <= 1 else key.stride(0),
+        0 if heads <= 1 else key.stride(1),
+        key.stride(2),
+        0 if batch <= 1 else key_int8.stride(0),
+        0 if heads <= 1 else key_int8.stride(1),
+        key_int8.stride(2),
+        0 if batch <= 1 else key_scale.stride(0),
+        0 if heads <= 1 else key_scale.stride(1),
+        0 if batch <= 1 else key_center.stride(0),
+        0 if heads <= 1 else key_center.stride(1),
+    )
+    if use_amd_gluon:
+        from piper_kernels.attention.kernels.piper._amd import (  # noqa: PLC0415
+            quantization as amd_quantization,
+        )
+
+        amd_quantization.launch_prepare_key_k1024(
+            key,
+            key_int8,
+            key_scale,
+            key_center,
+            storage_key_length=storage_key_length,
+            key_strides=key_strides,
+            key_lengths=key_lengths,
+        )
+        return key_int8, key_scale, key_center
+
     with device_context(key.device):
         _quantize_key_k1024_kernel[(chunk_count, heads, batch)](
             key,
@@ -445,16 +471,7 @@ def prepare_chunk_centered_key(
             storage_key_length,
             key_scale.shape[2],
             0,
-            stride_kb,
-            stride_kh,
-            key.stride(2),
-            stride_ob,
-            stride_oh,
-            key_int8.stride(2),
-            stride_sb,
-            stride_sh,
-            stride_cb,
-            stride_ch,
+            *key_strides,
             grouped_qk=grouped,
             scatter_slots=False,
             head_dim=head_dim,
@@ -481,16 +498,20 @@ def prepare_chunk_centered_value(
     scale_storage_length: int | None = None,
     log_scale_dtype: torch.dtype = torch.float16,
     tile_layout: bool = False,
+    pack_wmma: bool = False,
     scale_by_p_range: bool = True,
     key_lengths: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Quantize V1024-centered values in one pass without sequence-wide reductions."""
+    if pack_wmma and store_log_scale:
+        raise ValueError("RDNA4 WMMA value preparation does not materialize value_log_scale")
     batch, heads, key_length, head_dim = value.shape
     chunk_count = int(triton.cdiv(key_length, CENTER_CHUNK))
     meta_length = key_length if scale_storage_length is None else scale_storage_length
+    use_tile_layout = tile_layout or pack_wmma
     value_shape = (
         (batch, heads, storage_key_length // _BLOCK_N, head_dim, _BLOCK_N)
-        if tile_layout
+        if use_tile_layout
         else (batch, heads, head_dim, storage_key_length)
     )
     value_int8 = torch.empty(value_shape, device=value.device, dtype=torch.int8)
@@ -505,16 +526,39 @@ def prepare_chunk_centered_value(
     value_mean = torch.empty(
         (batch, heads, chunk_count, head_dim), device=value.device, dtype=torch.float32
     )
-    stride_od = head_dim * _BLOCK_N if tile_layout else value_int8.stride(2)
-    stride_ok = 1 if tile_layout else value_int8.stride(3)
-    stride_vb = 0 if batch <= 1 else value.stride(0)
-    stride_vh = 0 if heads <= 1 else value.stride(1)
-    stride_ob = 0 if batch <= 1 else value_int8.stride(0)
-    stride_oh = 0 if heads <= 1 else value_int8.stride(1)
-    stride_mb = 0 if batch <= 1 else value_scale_multiplier.stride(0)
-    stride_mh = 0 if heads <= 1 else value_scale_multiplier.stride(1)
-    stride_cb = 0 if batch <= 1 else value_mean.stride(0)
-    stride_ch = 0 if heads <= 1 else value_mean.stride(1)
+    if batch == 0 or heads == 0 or chunk_count == 0:
+        return value_int8, value_scale_multiplier, value_log_scale, value_mean
+
+    stride_od = head_dim * _BLOCK_N if use_tile_layout else value_int8.stride(2)
+    stride_ok = 1 if use_tile_layout else value_int8.stride(3)
+    value_strides = (
+        0 if batch <= 1 else value.stride(0),
+        0 if heads <= 1 else value.stride(1),
+        value.stride(2),
+        0 if batch <= 1 else value_int8.stride(0),
+        0 if heads <= 1 else value_int8.stride(1),
+        0 if batch <= 1 else value_scale_multiplier.stride(0),
+        0 if heads <= 1 else value_scale_multiplier.stride(1),
+        0 if batch <= 1 else value_mean.stride(0),
+        0 if heads <= 1 else value_mean.stride(1),
+    )
+    if pack_wmma:
+        from piper_kernels.attention.kernels.piper._amd import (  # noqa: PLC0415
+            quantization as amd_quantization,
+        )
+
+        amd_quantization.launch_prepare_value_k1024(
+            value,
+            value_int8,
+            value_scale_multiplier,
+            value_mean,
+            meta_storage_length=meta_length,
+            scale_by_p_range=scale_by_p_range,
+            value_strides=value_strides,
+            key_lengths=key_lengths,
+        )
+        return value_int8, value_scale_multiplier, value_log_scale, value_mean
+
     with device_context(value.device):
         _quantize_value_k1024_kernel[(chunk_count, heads, batch)](
             value,
@@ -527,26 +571,19 @@ def prepare_chunk_centered_value(
             storage_key_length,
             meta_length,
             0,
-            stride_vb,
-            stride_vh,
-            value.stride(2),
-            stride_ob,
-            stride_oh,
+            *value_strides[:5],
             stride_od,
             stride_ok,
-            stride_mb,
-            stride_mh,
-            stride_cb,
-            stride_ch,
+            *value_strides[5:],
             store_log_scale=store_log_scale,
             scale_by_p_range=scale_by_p_range,
-            tile_layout=tile_layout,
+            tile_layout=use_tile_layout,
             scatter_slots=False,
             head_dim=head_dim,
             has_key_lengths=key_lengths is not None,
             num_warps=_value_quantize_num_warps(
                 head_dim,
-                tile_layout=tile_layout,
+                tile_layout=use_tile_layout,
                 has_key_lengths=key_lengths is not None,
             ),
         )
