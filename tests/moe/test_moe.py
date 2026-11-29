@@ -5166,117 +5166,154 @@ def test_gpu_prefill_skew_tails_waves_and_launches(
 
 
 @pytest.mark.gpu
-@pytest.mark.skipif(
-    not (_NVFP4_MOE_GPU_AVAILABLE or _INT8_MOE_GPU_AVAILABLE),
-    reason="requires NVIDIA SM12x or supported ConvRot INT8 GPU target",
-)
-def test_gpu_prefill_global_scales_and_multichunk() -> None:
+@pytest.mark.skipif(not _NVFP4_MOE_GPU_AVAILABLE, reason="requires NVIDIA SM12x")
+def test_gpu_prefill_extreme_global_scales() -> None:
     torch.manual_seed(880)
-    # 1. Extreme NVFP4 global scales (0.0, 1e-30, and FP16 1e-8) in dense M=36 prefill.
-    if _NVFP4_MOE_GPU_AVAILABLE:
-        w_base = _make_moe_weights(
-            2, 64, 64, weight_format="nvfp4_w4a16", dtype=torch.float32, device="cuda", seed=881
-        )
-        q_max = torch.full_like(w_base.up_gate_qdata, 0x77)
-        dq_max = torch.full_like(w_base.down_qdata, 0x77)
-        ones_f8 = torch.ones_like(w_base.up_gate_scale.float()).to(torch.float8_e4m3fn)
-        d_ones_f8 = torch.ones_like(w_base.down_scale.float()).to(torch.float8_e4m3fn)
-        w_zero_tiny = MoEWeights.from_quantized(
-            q_max,
-            ones_f8,
-            dq_max,
-            d_ones_f8,
-            logical_dtype=torch.float32,
-            up_gate_global_scale=torch.tensor([0.0, 1e-30], device="cuda", dtype=torch.float32),
-            down_global_scale=torch.tensor([1.0, 1e-30], device="cuda", dtype=torch.float32),
-        )
-        w_fp16_base = _make_moe_weights(
-            2,
+    # Extreme NVFP4 global scales (0.0, 1e-30, and FP16 1e-8) in dense M=36 prefill.
+    w_base = _make_moe_weights(
+        2, 64, 64, weight_format="nvfp4_w4a16", dtype=torch.float32, device="cuda", seed=881
+    )
+    q_max = torch.full_like(w_base.up_gate_qdata, 0x77)
+    dq_max = torch.full_like(w_base.down_qdata, 0x77)
+    ones_f8 = torch.ones_like(w_base.up_gate_scale.float()).to(torch.float8_e4m3fn)
+    d_ones_f8 = torch.ones_like(w_base.down_scale.float()).to(torch.float8_e4m3fn)
+    w_zero_tiny = MoEWeights.from_quantized(
+        q_max,
+        ones_f8,
+        dq_max,
+        d_ones_f8,
+        logical_dtype=torch.float32,
+        up_gate_global_scale=torch.tensor([0.0, 1e-30], device="cuda", dtype=torch.float32),
+        down_global_scale=torch.tensor([1.0, 1e-30], device="cuda", dtype=torch.float32),
+    )
+    w_fp16_base = _make_moe_weights(
+        2,
+        64,
+        64,
+        weight_format="nvfp4_w4a16",
+        activation_fn="gelu_tanh",
+        dtype=torch.float16,
+        device="cuda",
+        seed=882,
+    )
+    w_fp16_tiny = MoEWeights.from_quantized(
+        torch.full_like(w_fp16_base.up_gate_qdata, 0x77),
+        torch.full_like(w_fp16_base.up_gate_scale.float(), 448.0).to(torch.float8_e4m3fn),
+        torch.full_like(w_fp16_base.down_qdata, 0x77),
+        torch.full_like(w_fp16_base.down_scale.float(), 448.0).to(torch.float8_e4m3fn),
+        logical_dtype=torch.float16,
+        up_gate_global_scale=torch.tensor([0.0, 1e-8], device="cuda", dtype=torch.float32),
+        down_global_scale=torch.tensor([1.0, 1e4], device="cuda", dtype=torch.float32),
+        activation_fn="gelu_tanh",
+    )
+    ids_gs = torch.tensor([[0, 1]], device="cuda", dtype=torch.int64).repeat(36, 1)
+    wts_gs = torch.ones((36, 2), device="cuda", dtype=torch.float32)
+    x_huge = torch.full((36, 64), 1e37, device="cuda", dtype=torch.float32)
+    actual_32 = moe_ffn(x_huge, w_zero_tiny, ids_gs, wts_gs)
+    expected_32 = _reference_for_weights(x_huge, w_zero_tiny, ids_gs, wts_gs).to("cuda")
+    assert torch.isfinite(actual_32).all()
+    assert float(actual_32.abs().min()) > 0.0
+    torch.testing.assert_close(actual_32, expected_32, rtol=1e-4, atol=1e-4)
+
+    x_fp16_sub = torch.full((36, 64), 2e-4, device="cuda", dtype=torch.float16)
+    wts_16 = torch.ones((36, 2), device="cuda", dtype=torch.float16)
+    actual_16 = moe_ffn(x_fp16_sub, w_fp16_tiny, ids_gs, wts_16)
+    expected_16 = _reference_for_weights(x_fp16_sub, w_fp16_tiny, ids_gs, wts_16).to("cuda")
+    assert torch.isfinite(actual_16).all()
+    assert float(actual_16.abs().min()) > 0.0
+    torch.testing.assert_close(actual_16, expected_16, rtol=2e-2, atol=1e-4)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize(
+    ("weight_format", "group_size"),
+    [
+        pytest.param(
+            "nvfp4",
+            0,
+            marks=pytest.mark.skipif(
+                not _NVFP4_MOE_GPU_AVAILABLE,
+                reason="requires NVIDIA SM12x",
+            ),
+        ),
+        pytest.param(
+            "convrot_nvfp4",
             64,
+            marks=pytest.mark.skipif(
+                not _NVFP4_MOE_GPU_AVAILABLE,
+                reason="requires NVIDIA SM12x",
+            ),
+        ),
+        pytest.param(
+            "nvfp4_w4a16",
+            0,
+            marks=pytest.mark.skipif(
+                not _NVFP4_MOE_GPU_AVAILABLE,
+                reason="requires NVIDIA SM12x",
+            ),
+        ),
+        pytest.param(
+            "convrot_nvfp4_w4a16",
             64,
-            weight_format="nvfp4_w4a16",
-            activation_fn="gelu_tanh",
-            dtype=torch.float16,
-            device="cuda",
-            seed=882,
+            marks=pytest.mark.skipif(
+                not _NVFP4_MOE_GPU_AVAILABLE,
+                reason="requires NVIDIA SM12x",
+            ),
+        ),
+        pytest.param(
+            "convrot_int8",
+            256,
+            marks=pytest.mark.skipif(
+                not _INT8_MOE_GPU_AVAILABLE,
+                reason="requires supported ConvRot INT8 GPU target (ROCm or NVIDIA SM80+)",
+            ),
+        ),
+    ],
+)
+def test_gpu_prefill_multichunk(weight_format: MoEFormat, group_size: int) -> None:
+    # Natural multi-chunk prefill (M=300, top_k=64, H=2048, I=1024 exceeds 256 MiB workspace).
+    torch.manual_seed(890 + group_size)
+    w_mc = _make_moe_weights(
+        2,
+        2048,
+        1024,
+        weight_format=weight_format,
+        group_size=group_size,
+        dtype=torch.bfloat16,
+        device="cuda",
+        seed=890 + group_size,
+    )
+    x_mc = torch.randn((300, 2048), device="cuda", dtype=torch.bfloat16)
+    ids_mc = torch.randint(0, 2, (300, 64), device="cuda", dtype=torch.int64)
+    ids_mc[186] = -1
+    wts_mc = torch.full((300, 64), 1.0 / 64.0, device="cuda", dtype=torch.bfloat16)
+    backing = torch.full((300, 2064), float("nan"), device="cuda", dtype=torch.bfloat16)
+    out_mc = backing[:, :2048]
+    out_mc.fill_(0.25)
+    res_mc, launches = _record_triton_launches(
+        lambda x_mc=x_mc, w_mc=w_mc, ids_mc=ids_mc, wts_mc=wts_mc, out_mc=out_mc: moe_ffn(
+            x_mc, w_mc, ids_mc, wts_mc, out=out_mc, accumulate=True
         )
-        w_fp16_tiny = MoEWeights.from_quantized(
-            torch.full_like(w_fp16_base.up_gate_qdata, 0x77),
-            torch.full_like(w_fp16_base.up_gate_scale.float(), 448.0).to(torch.float8_e4m3fn),
-            torch.full_like(w_fp16_base.down_qdata, 0x77),
-            torch.full_like(w_fp16_base.down_scale.float(), 448.0).to(torch.float8_e4m3fn),
-            logical_dtype=torch.float16,
-            up_gate_global_scale=torch.tensor([0.0, 1e-8], device="cuda", dtype=torch.float32),
-            down_global_scale=torch.tensor([1.0, 1e4], device="cuda", dtype=torch.float32),
-            activation_fn="gelu_tanh",
-        )
-        ids_gs = torch.tensor([[0, 1]], device="cuda", dtype=torch.int64).repeat(36, 1)
-        wts_gs = torch.ones((36, 2), device="cuda", dtype=torch.float32)
-        x_huge = torch.full((36, 64), 1e37, device="cuda", dtype=torch.float32)
-        actual_32 = moe_ffn(x_huge, w_zero_tiny, ids_gs, wts_gs)
-        expected_32 = _reference_for_weights(x_huge, w_zero_tiny, ids_gs, wts_gs).to("cuda")
-        assert torch.isfinite(actual_32).all()
-        assert float(actual_32.abs().min()) > 0.0
-        torch.testing.assert_close(actual_32, expected_32, rtol=1e-4, atol=1e-4)
+    )
+    assert res_mc is out_mc
+    assert torch.isnan(backing[:, 2048:]).all()
+    assert torch.all(res_mc[186] == 0.25)
+    assert launches.count("moe_prefill_bucket_count_kernel") >= 2
+    assert launches.count("moe_m1_weighted_reduce_kernel") >= 2
 
-        x_fp16_sub = torch.full((36, 64), 2e-4, device="cuda", dtype=torch.float16)
-        wts_16 = torch.ones((36, 2), device="cuda", dtype=torch.float16)
-        actual_16 = moe_ffn(x_fp16_sub, w_fp16_tiny, ids_gs, wts_16)
-        expected_16 = _reference_for_weights(x_fp16_sub, w_fp16_tiny, ids_gs, wts_16).to("cuda")
-        assert torch.isfinite(actual_16).all()
-        assert float(actual_16.abs().min()) > 0.0
-        torch.testing.assert_close(actual_16, expected_16, rtol=2e-2, atol=1e-4)
-
-    # 2. Natural multi-chunk prefill (M=300, top_k=64, H=2048, I=1024 exceeds 256 MiB workspace).
-    multi_formats: list[tuple[MoEFormat, int]] = []
-    if _NVFP4_MOE_GPU_AVAILABLE:
-        multi_formats.extend(
-            [("nvfp4", 0), ("convrot_nvfp4", 64), ("nvfp4_w4a16", 0), ("convrot_nvfp4_w4a16", 64)]
-        )
-    if _INT8_MOE_GPU_AVAILABLE:
-        multi_formats.append(("convrot_int8", 256))
-    for fmt, gs in multi_formats:
-        w_mc = _make_moe_weights(
-            2,
-            2048,
-            1024,
-            weight_format=fmt,
-            group_size=gs,
-            dtype=torch.bfloat16,
-            device="cuda",
-            seed=890 + gs,
-        )
-        x_mc = torch.randn((300, 2048), device="cuda", dtype=torch.bfloat16)
-        ids_mc = torch.randint(0, 2, (300, 64), device="cuda", dtype=torch.int64)
-        ids_mc[186] = -1
-        wts_mc = torch.full((300, 64), 1.0 / 64.0, device="cuda", dtype=torch.bfloat16)
-        backing = torch.full((300, 2064), float("nan"), device="cuda", dtype=torch.bfloat16)
-        out_mc = backing[:, :2048]
-        out_mc.fill_(0.25)
-        res_mc, launches = _record_triton_launches(
-            lambda x_mc=x_mc, w_mc=w_mc, ids_mc=ids_mc, wts_mc=wts_mc, out_mc=out_mc: moe_ffn(
-                x_mc, w_mc, ids_mc, wts_mc, out=out_mc, accumulate=True
-            )
-        )
-        assert res_mc is out_mc
-        assert torch.isnan(backing[:, 2048:]).all()
-        assert torch.all(res_mc[186] == 0.25)
-        assert launches.count("moe_prefill_bucket_count_kernel") >= 2
-        assert launches.count("moe_m1_weighted_reduce_kernel") >= 2
-
-        sample_rows = [0, 150, 185, 273, 299]
-        sample_out = torch.full((len(sample_rows), 2048), 0.25, dtype=torch.bfloat16)
-        expected_sample = _reference_for_weights(
-            x_mc[sample_rows],
-            w_mc,
-            ids_mc[sample_rows],
-            wts_mc[sample_rows],
-            out=sample_out,
-            accumulate=True,
-        )
-        _assert_matches_reference(
-            res_mc[sample_rows], expected_sample, weight_format=fmt, dtype=torch.bfloat16
-        )
+    sample_rows = [0, 150, 185, 273, 299]
+    sample_out = torch.full((len(sample_rows), 2048), 0.25, dtype=torch.bfloat16)
+    expected_sample = _reference_for_weights(
+        x_mc[sample_rows],
+        w_mc,
+        ids_mc[sample_rows],
+        wts_mc[sample_rows],
+        out=sample_out,
+        accumulate=True,
+    )
+    _assert_matches_reference(
+        res_mc[sample_rows], expected_sample, weight_format=weight_format, dtype=torch.bfloat16
+    )
 
 
 @pytest.mark.gpu
