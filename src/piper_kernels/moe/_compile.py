@@ -21,6 +21,7 @@ from piper_kernels._triton.targets import AcceleratorTarget, rdna4_int8_accumula
 from piper_kernels.linear.convrot.int8.triton import splitk_accumulator_seed
 from piper_kernels.trellis._layout import default_layout_for_block_size
 from piper_kernels.trellis.triton import _decode_stream_flags, decode_slots_int8_kernel
+from piper_kernels.weights.convrot import triton as _convrot_triton
 
 from . import (
     _int8_triton,
@@ -227,16 +228,22 @@ def _compile_reduce(
 
 
 def _compile_activate_rotate(
-    cfg: _CompileConfig, *, active_ty: str, use_compact_map: bool = False
+    cfg: _CompileConfig,
+    *,
+    active_ty: str,
+    use_compact_map: bool = False,
+    block_size: int = _schedule.ACTIVATE_BLOCK_SIZE,
+    pack_fp16_blocks: bool = False,
 ) -> triton.compiler.CompiledKernel:
     eff_slot_map = False if use_compact_map else cfg.has_slot_map
     return _compile_kernel(
         cfg,
         _routing_triton.moe_m1_activate_rotate_kernel,
         constexprs={
-            "block_size": _schedule.ACTIVATE_BLOCK_SIZE,
+            "block_size": block_size,
             **_activation_constexprs(cfg),
             "has_slot_map": eff_slot_map,
+            "pack_fp16_blocks": pack_fp16_blocks,
         },
         overrides={
             "mid_ptr": "*fp32",
@@ -244,6 +251,7 @@ def _compile_activate_rotate(
             "logical_ref_ptr": cfg.out_ty,
             "topk_ids_ptr": "*i32" if use_compact_map else "*i64",
             "expert_to_slot_ptr": _opt_ptr(eff_slot_map, "*i64"),
+            "act_scale_ptr": _opt_ptr(pack_fp16_blocks, "*fp32"),
         },
     )
 
@@ -720,6 +728,75 @@ def _compile_trellis_prefill(
         },
         options={"num_warps": num_warps},
     )
+    if cfg.accel.is_amd_hip and not cfg.variable_rows:
+        from ._amd import gluon as _amd_gluon  # noqa: PLC0415
+        from ._amd import policy as _amd_policy  # noqa: PLC0415
+
+        layout = default_layout_for_block_size(cfg.block_size, cfg.bytes_per_block)
+        int8_sched = _policy.select_int8_prefill_schedule(
+            cfg.accel,
+            chunk_rows=chunk_rows,
+            top_k=cfg.top_k,
+            num_slots=cfg.num_slots,
+            active_slots_hint=cfg.active_slots_hint,
+        )
+        gluon_plan = _amd_policy.select_trellis_gluon_prefill_pair(
+            cfg.accel,
+            chunk_rows=chunk_rows,
+            top_k=cfg.top_k,
+            num_slots=cfg.num_slots,
+            active_slots_hint=cfg.active_slots_hint,
+            fallback_block_m=int8_sched.block_m,
+            hidden_size=cfg.hidden_size,
+            intermediate_size=cfg.intermediate_size,
+            up_gate_out=cfg.up_gate_out,
+            up_block_size=cfg.block_size,
+            down_block_size=cfg.block_size,
+            up_bytes_per_block=layout.bytes_per_block,
+            down_bytes_per_block=layout.bytes_per_block,
+            up_variable_rows=False,
+            down_variable_rows=False,
+        )
+        if gluon_plan.bucket_block_m != int8_sched.block_m:
+            compiled["bucket_scatter"] = _compile_kernel(
+                cfg,
+                _routing_triton.moe_prefill_bucket_scatter_kernel,
+                constexprs={
+                    "block_p": _schedule.PREFILL_BUCKET_BLOCK_P,
+                    "block_m": gluon_plan.bucket_block_m,
+                },
+            )
+        expected_tiles = _schedule.expected_bucket_tiles(
+            chunk_rows * cfg.top_k,
+            cfg.num_slots,
+            cfg.active_slots_hint,
+            block_m=gluon_plan.bucket_block_m,
+            batched=True,
+        )
+        if gluon_plan.up_schedule is not None:
+            compiled["trellis_gluon_w8a8_up"] = _amd_gluon.compile_moe_gluon_w8a8(
+                cfg.target,
+                schedule=gluon_plan.up_schedule,
+                out_features=cfg.up_gate_out,
+                input_features=cfg.hidden_size,
+                block_size=cfg.block_size,
+                layout=layout,
+                out_dtype=cfg.logical_dtype,
+                expected_tiles=expected_tiles,
+                compile_fn=cfg.compile_fn,
+            )
+        if gluon_plan.down_schedule is not None:
+            compiled["trellis_gluon_w8a8_down"] = _amd_gluon.compile_moe_gluon_w8a8(
+                cfg.target,
+                schedule=gluon_plan.down_schedule,
+                out_features=cfg.hidden_size,
+                input_features=cfg.intermediate_size,
+                block_size=cfg.block_size,
+                layout=layout,
+                out_dtype=torch.float32,
+                expected_tiles=expected_tiles,
+                compile_fn=cfg.compile_fn,
+            )
     return compiled
 
 
@@ -790,6 +867,95 @@ def _compile_trellis_decode(
     _compile_a16_epilogue(
         compiled, cfg, reduce_key="trellis_reduce", active_ty="*fp32", has_row_scale=True
     )
+    if cfg.accel.is_amd_hip:
+        from ._amd import gemv_fp16 as _amd_gemv_fp16  # noqa: PLC0415
+        from ._amd import policy as _amd_policy  # noqa: PLC0415
+
+        fp16_bpb = (
+            0
+            if cfg.variable_rows
+            else default_layout_for_block_size(cfg.block_size, cfg.bytes_per_block).bytes_per_block
+        )
+        num_pairs = rows * cfg.top_k
+        up_fp16 = _amd_policy.select_trellis_fp16_gemv_schedule(
+            cfg.accel,
+            batched=batched,
+            num_pairs=num_pairs,
+            expected_slots=expected_slots,
+            logical_dtype=cfg.logical_dtype,
+            out_features=cfg.up_gate_out,
+            in_features=cfg.hidden_size,
+            block_size=cfg.block_size,
+            bytes_per_block=fp16_bpb,
+            variable_rows=cfg.variable_rows,
+        )
+        dn_fp16 = _amd_policy.select_trellis_fp16_gemv_schedule(
+            cfg.accel,
+            batched=batched,
+            num_pairs=num_pairs,
+            expected_slots=expected_slots,
+            logical_dtype=cfg.logical_dtype,
+            out_features=cfg.hidden_size,
+            in_features=cfg.intermediate_size,
+            block_size=cfg.block_size,
+            bytes_per_block=fp16_bpb,
+            variable_rows=cfg.variable_rows,
+        )
+        use_fused_pack = cfg.block_size == tile_steps and cfg.block_size >= cfg.group_size
+        if up_fp16 is not None:
+            compiled["trellis_fp16_gemv_up"] = _amd_gemv_fp16.compile_moe_fp16_gemv(
+                cfg.target,
+                schedule=up_fp16,
+                block_size=cfg.block_size,
+                bytes_per_block=cfg.bytes_per_block,
+                variable_rows=cfg.variable_rows,
+                has_slot_offsets=cfg.has_slot_offsets,
+                has_slot_map=cfg.has_slot_map,
+                batched=batched,
+                per_expert_input=False,
+                is_splitk=cfg.is_splitk,
+                has_tail_bytes=up_tail,
+                compile_fn=cfg.compile_fn,
+            )
+        if up_fp16 is not None and use_fused_pack:
+            compiled["trellis_fp16_rotate_pack"] = _compile_kernel(
+                cfg,
+                _convrot_triton.rotate_pack_fp16_blocks_kernel,
+                constexprs={"block_size": cfg.block_size, "group_size": cfg.group_size},
+                overrides={"input_ptr": cfg.out_ty, "x_f16_ptr": "*fp16"},
+                options={"num_warps": 4},
+            )
+        elif up_fp16 is not None or (dn_fp16 is not None and not use_fused_pack):
+            compiled["trellis_fp16_pack"] = _compile_kernel(
+                cfg,
+                _convrot_triton.pack_rotated_fp16_blocks_kernel,
+                constexprs={"tile_steps": tile_steps},
+                overrides={"rot_ptr": "*fp32", "x_f16_ptr": "*fp16"},
+                options={"num_warps": 4},
+            )
+        if dn_fp16 is not None:
+            compiled["trellis_fp16_gemv_down"] = _amd_gemv_fp16.compile_moe_fp16_gemv(
+                cfg.target,
+                schedule=dn_fp16,
+                block_size=cfg.block_size,
+                bytes_per_block=cfg.bytes_per_block,
+                variable_rows=cfg.variable_rows,
+                has_slot_offsets=cfg.has_slot_offsets,
+                has_slot_map=cfg.has_slot_map,
+                batched=batched,
+                per_expert_input=True,
+                is_splitk=True,
+                has_tail_bytes=dn_tail,
+                compile_fn=cfg.compile_fn,
+            )
+            if use_fused_pack:
+                compiled["activate_rotate_fp16"] = _compile_activate_rotate(
+                    cfg,
+                    active_ty="*fp16",
+                    use_compact_map=False,
+                    block_size=cfg.block_size,
+                    pack_fp16_blocks=True,
+                )
     return compiled
 
 

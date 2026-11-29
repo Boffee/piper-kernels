@@ -212,9 +212,11 @@ must fit within `slot_bytes` (2-D) or
 `qdata.numel() - slot_offsets[s]` (1-D), and `slot_offsets` must be non-negative and within
 `qdata.numel()`. At runtime, single-token, small-batch, and non-INT8 GPUs (such as NVIDIA
 SM75) keep high-precision activations via fused in-register A16 execution with continuous
-block-scaled FP32 accumulation (no per-weight INT8 rounding), while larger batches on SM80+
-and supported AMD ROCm GPUs skip unrouted slots and stream active slots through a bounded
-prescaled rounded INT8 scratch workspace for ConvRot INT8 W8A8 execution.
+block-scaled FP32 accumulation (no per-weight INT8 rounding), while larger prefill batches
+on SM80+ and supported AMD ROCm GPUs skip unrouted slots and match `ConvRotInt8` W8A8
+semantics (decoding directly on supported AMD RDNA4 uniform workloads without separate
+INT8 scratch materialization, or streaming active slots through a bounded prescaled
+rounded INT8 scratch workspace otherwise).
 
 ```python
 import torch

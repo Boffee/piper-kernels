@@ -1,0 +1,299 @@
+"""RDNA4 1-stage Gluon LDS W8A8 WMMA grouped kernel and compiler for ConvRot Trellis MoE."""
+
+# Gluon exposes low-level signatures and layouts that are not modeled by static type checkers.
+# ruff: noqa: ANN001, ANN202, PLR0913, PLR0915, PLR0917
+# pyright: reportArgumentType=false, reportAssignmentType=false, reportCallIssue=false
+# pyright: reportGeneralTypeIssues=false, reportIndexIssue=false, reportOperatorIssue=false
+
+from __future__ import annotations
+
+import torch
+import triton
+from triton.backends.compiler import GPUTarget
+from triton.experimental import gluon
+from triton.experimental.gluon import GluonASTSource
+from triton.experimental.gluon import language as gl
+from triton.experimental.gluon.language.amd import rdna4
+
+from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_options
+from piper_kernels._triton.primitives import (
+    TRITON_FLOAT_POINTER_TYPES,
+    TritonCompileFn,
+    default_triton_compile,
+)
+from piper_kernels._triton.runtime import device_context
+from piper_kernels._triton.targets import AcceleratorTarget, rdna4_int8_accumulator_seed
+from piper_kernels.trellis._amd.isa import gluon_decode_subtile_u32, gluon_decode_ue4m4
+from piper_kernels.trellis._layout import TrellisLayout
+
+from .._routing_triton import PrefillBuckets
+from .policy import Rdna4MoeGluonW8A8Schedule
+
+
+@gluon.jit(
+    do_not_specialize=[
+        "out_features",
+        "in_features",
+        "blocks_per_row",
+        "bytes_per_block",
+        "step_bits",
+        "num_wide_steps",
+        "slot_words",
+    ]
+)
+def trellis_moe_gluon_w8a8_kernel(
+    a_ptr,
+    a_scale_ptr,
+    bs_ptr,
+    b_scale_ptr,
+    r_scale_ptr,
+    tile_slots_ptr,
+    tile_m_start_ptr,
+    tile_m_len_ptr,
+    out_ptr,
+    out_features,
+    in_features,
+    blocks_per_row,
+    bytes_per_block,
+    step_bits,
+    num_wide_steps,
+    slot_words,
+    block_m: gl.constexpr,
+    block_n: gl.constexpr,
+    warps_m: gl.constexpr,
+    num_warps_cfg: gl.constexpr,
+    block_size: gl.constexpr,
+    needs_w2: gl.constexpr,
+    accumulator_seed: gl.constexpr,
+):
+    """Decode uniform MoE Trellis blocks into 1-stage LDS and accumulate INT8 WMMAs."""
+    pid_n = gl.program_id(0)
+    pid_tile = gl.program_id(1)
+    sub_tiles: gl.constexpr = block_size // 64
+
+    if num_warps_cfg == 8:
+        warp_bases: gl.constexpr = [[1, 0], [0, 1], [0, 2]]
+    elif warps_m == 1:
+        warp_bases: gl.constexpr = [[0, 1], [0, 2]]
+    else:
+        warp_bases: gl.constexpr = [[1, 0], [0, 1]]
+
+    wmma_layout: gl.constexpr = gl.amd.AMDWMMALayout(
+        version=2, transposed=True, warp_bases=warp_bases
+    )
+    a_dot_layout: gl.constexpr = gl.DotOperandLayout(0, wmma_layout, k_width=8)
+    b_dot_layout: gl.constexpr = gl.DotOperandLayout(1, wmma_layout, k_width=8)
+
+    smem_a_layout: gl.constexpr = gl.SwizzledSharedLayout(
+        vec=8, per_phase=2, max_phase=8, order=[1, 0]
+    )
+    smem_b_i8_layout: gl.constexpr = gl.SwizzledSharedLayout(
+        vec=16, per_phase=1, max_phase=4, order=[1, 0]
+    )
+    smem_b_u32_layout: gl.constexpr = gl.SwizzledSharedLayout(
+        vec=4, per_phase=1, max_phase=4, order=[1, 0]
+    )
+
+    smem_a = gl.allocate_shared_memory(gl.int8, [block_m, 64], smem_a_layout)
+    smem_b = gl.allocate_shared_memory(gl.int8, [block_n, 64], smem_b_i8_layout)
+    smem_b_u32 = smem_b.reinterpret(gl.uint32, [block_n, 16], smem_b_u32_layout)
+
+    slot = gl.load(tile_slots_ptr + pid_tile).to(gl.int64)
+    if slot < 0:
+        return
+
+    m_start = gl.load(tile_m_start_ptr + pid_tile)
+    tile_len = gl.load(tile_m_len_ptr + pid_tile)
+
+    a_load_layout: gl.constexpr = gl.BlockedLayout([1, 8], [4, 8], [num_warps_cfg, 1], [1, 0])
+    b_dec_layout: gl.constexpr = gl.BlockedLayout([1, 1], [2, 16], [num_warps_cfg, 1], [1, 0])
+
+    offs_m_a = gl.arange(0, block_m, layout=gl.SliceLayout(1, a_load_layout))
+    rk_a = gl.arange(0, 64, layout=gl.SliceLayout(0, a_load_layout))
+    rm_a_safe = m_start + gl.minimum(offs_m_a, gl.maximum(tile_len - 1, 0))
+    a_row_base = rm_a_safe[:, None] * in_features + rk_a[None, :]
+
+    rn_b = pid_n * block_n + gl.arange(0, block_n, layout=gl.SliceLayout(1, b_dec_layout))
+    rn_b_safe = gl.minimum(rn_b, out_features - 1)
+    g16 = gl.arange(0, 16, layout=gl.SliceLayout(0, b_dec_layout))
+
+    words_per_block = bytes_per_block >> 2
+    row_words = blocks_per_row * words_per_block
+    slot_rows = slot * out_features.to(gl.int64)
+    slot_bs_u32_ptr = bs_ptr.to(gl.pointer_type(gl.uint32)) + slot_rows * row_words.to(gl.int64)
+    slot_bscale_ptr = b_scale_ptr + slot_rows * blocks_per_row.to(gl.int64)
+    slot_rscale_ptr = r_scale_ptr + slot_rows
+
+    row_word_base = rn_b_safe * row_words
+    row_bscale_base = rn_b_safe * blocks_per_row
+
+    zero_b = gl.zeros([block_n, 16], gl.uint32, layout=b_dec_layout)
+    acc = gl.full([block_m, block_n], accumulator_seed, gl.int32, layout=wmma_layout)
+
+    for blk in range(blocks_per_row):
+        b_sc_u8 = gl.load(
+            slot_bscale_ptr
+            + (row_bscale_base + blk)[:, None]
+            + gl.zeros([1, 16], gl.int32, layout=b_dec_layout)
+        )
+        b_sc = gluon_decode_ue4m4(b_sc_u8)
+        blk_word_base = (row_word_base + blk * words_per_block)[:, None]
+        k_blk = blk * block_size
+
+        # Dynamic loop avoids unrolling the Trellis block and exhausting VGPRs.
+        for sub in range(sub_tiles):
+            packed = gluon_decode_subtile_u32(
+                slot_bs_u32_ptr,
+                blk_word_base,
+                sub,
+                g16,
+                zero_b,
+                b_sc,
+                step_bits,
+                num_wide_steps,
+                slot_words,
+                block_size=block_size,
+                needs_w2=needs_w2,
+            )
+
+            a_val = gl.load(a_ptr + a_row_base + (k_blk + sub * 64))
+            smem_a.store(a_val)
+            smem_b_u32.store(packed)
+            gl.barrier()
+
+            a_frag = smem_a.load(a_dot_layout)
+            b_frag = smem_b.permute((1, 0)).load(b_dot_layout)
+            acc = rdna4.wmma(a_frag, b_frag, acc)
+            gl.barrier()
+
+    offs_m_out = gl.arange(0, block_m, layout=gl.SliceLayout(1, wmma_layout))
+    rn_out = pid_n * block_n + gl.arange(0, block_n, layout=gl.SliceLayout(0, wmma_layout))
+    m_mask = offs_m_out < tile_len
+    n_mask = rn_out < out_features
+    rm_out = m_start + offs_m_out
+
+    a_sc = gl.load(a_scale_ptr + rm_out, mask=m_mask, other=0.0)
+    r_sc = gl.load(slot_rscale_ptr + rn_out, mask=n_mask, other=0.0)
+    out = (acc - accumulator_seed).to(gl.float32) * a_sc[:, None] * r_sc[None, :]
+    gl.store(
+        out_ptr + rm_out[:, None] * out_features + rn_out[None, :],
+        out.to(out_ptr.dtype.element_ty),
+        mask=m_mask[:, None] & n_mask[None, :],
+    )
+
+
+def launch_moe_gluon_w8a8(
+    x_q: torch.Tensor,
+    x_scale: torch.Tensor,
+    qdata: torch.Tensor,
+    block_scales: torch.Tensor,
+    row_scale: torch.Tensor,
+    buckets: PrefillBuckets,
+    output: torch.Tensor,
+    *,
+    block_size: int,
+    schedule: Rdna4MoeGluonW8A8Schedule,
+    accumulator_seed: int,
+) -> None:
+    """Launch RDNA4 Gluon LDS W8A8 grouped WMMA kernel for ``schedule``."""
+    _num_pairs, in_features = x_q.shape
+    _num_slots, out_features, blocks_per_row = block_scales.shape
+    layout = TrellisLayout.from_storage(block_size, qdata.shape[3])
+    needs_w2 = layout.block_bits > 5 * layout.block_size
+    slot_words = out_features * blocks_per_row * (layout.bytes_per_block >> 2)
+    n_tiles = triton.cdiv(out_features, schedule.block_n)
+
+    with device_context(x_q.device):
+        trellis_moe_gluon_w8a8_kernel[(n_tiles, buckets.max_tiles)](
+            x_q,
+            x_scale,
+            qdata,
+            block_scales,
+            row_scale,
+            buckets.tile_slots,
+            buckets.tile_m_start,
+            buckets.tile_m_len,
+            output,
+            out_features,
+            in_features,
+            blocks_per_row,
+            layout.bytes_per_block,
+            layout.step_bits,
+            layout.num_wide_steps,
+            slot_words,
+            block_m=schedule.block_m,
+            block_n=schedule.block_n,
+            warps_m=schedule.warps_m,
+            num_warps_cfg=schedule.num_warps,
+            block_size=block_size,
+            needs_w2=needs_w2,
+            accumulator_seed=accumulator_seed,
+            **lds_only_fence_options(True),
+            num_warps=schedule.num_warps,
+        )
+
+
+def compile_moe_gluon_w8a8(
+    target: GPUTarget,
+    *,
+    schedule: Rdna4MoeGluonW8A8Schedule,
+    out_features: int,
+    input_features: int,
+    block_size: int,
+    layout: TrellisLayout,
+    out_dtype: torch.dtype,
+    expected_tiles: int,
+    compile_fn: TritonCompileFn = default_triton_compile,
+) -> triton.compiler.CompiledKernel:
+    """Compile the RDNA4 Gluon LDS W8A8 MoE grouped WMMA kernel offline for ``target``."""
+    out_ty = TRITON_FLOAT_POINTER_TYPES[out_dtype]
+    needs_w2 = layout.block_bits > 5 * layout.block_size
+    accel = AcceleratorTarget.from_compiler_target(target)
+    output_tiles = expected_tiles * triton.cdiv(out_features, schedule.block_n)
+    accumulator_seed = rdna4_int8_accumulator_seed(accel, input_features, output_tiles)
+    signature: dict[str, str] = {
+        "a_ptr": "*i8",
+        "a_scale_ptr": "*fp32",
+        "bs_ptr": "*u8",
+        "b_scale_ptr": "*u8",
+        "r_scale_ptr": "*fp32",
+        "tile_slots_ptr": "*i32",
+        "tile_m_start_ptr": "*i32",
+        "tile_m_len_ptr": "*i32",
+        "out_ptr": out_ty,
+        "out_features": "i32",
+        "in_features": "i32",
+        "blocks_per_row": "i32",
+        "bytes_per_block": "i32",
+        "step_bits": "i32",
+        "num_wide_steps": "i32",
+        "slot_words": "i32",
+    }
+    constexprs: dict[str, object] = {
+        "block_m": schedule.block_m,
+        "block_n": schedule.block_n,
+        "warps_m": schedule.warps_m,
+        "num_warps_cfg": schedule.num_warps,
+        "block_size": block_size,
+        "needs_w2": needs_w2,
+        "accumulator_seed": accumulator_seed,
+    }
+    attrs = {(i,): [["tt.divisibility", 16]] for i in range(9)}
+    options: dict[str, object] = {"num_warps": schedule.num_warps, **lds_only_fence_options(True)}
+    return compile_fn(
+        GluonASTSource(
+            trellis_moe_gluon_w8a8_kernel,
+            signature,
+            attrs=attrs,
+            constexprs=constexprs,
+        ),
+        target,
+        options,
+    )
+
+
+__all__ = [
+    "compile_moe_gluon_w8a8",
+    "launch_moe_gluon_w8a8",
+    "trellis_moe_gluon_w8a8_kernel",
+]

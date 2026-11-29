@@ -21,6 +21,12 @@ from piper_kernels._triton.primitives import (
 from piper_kernels._triton.runtime import device_context
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.linear._splitk import device_sm_count
+from piper_kernels.trellis._amd.isa import (
+    decode_fp16x2_pairs_from_3words,
+    decode_fp16x2_pairs_packed32,
+    dot2_f32_f16,
+    dot2_f32_f16_zero,
+)
 from piper_kernels.trellis._layout import WRAP_GUARD_BYTES, TrellisLayout
 from piper_kernels.trellis.triton import (
     compute_row_offsets,
@@ -28,83 +34,11 @@ from piper_kernels.trellis.triton import (
     le_step_bits_4,
     splitk_tile_bounds,
 )
-from piper_kernels.weights.convrot.triton import rotate_hadamard_groups, rotate_input
+from piper_kernels.weights.convrot.triton import prepare_fp16_input
 
-from .isa import (
-    decode_fp16x2_pairs_packed32,
-    decode_fp16x2_pairs_wide,
-    dot2_f32_f16,
-    dot2_f32_f16_zero,
-    triton_align16_u32,
-)
 from .policy import Rdna4Fp16GemvSchedule, select_fp16_gemv_schedule
 
 _WRAP_GUARD = tl.constexpr(WRAP_GUARD_BYTES)
-
-
-@triton.jit
-def _pow2_scale_from_amax(amax):
-    """Return an exact power-of-two FP32 scale pair so ``vals * inv_scale`` fits FP16."""
-    amax_u = amax.to(tl.uint32, bitcast=True)
-    exp = (amax_u >> 23) & 0xFF
-    is_zero = amax == 0.0
-    is_nonfinite = exp == 255
-    clamped_exp = tl.maximum(tl.minimum(exp, 253), 1)
-    scale = (clamped_exp << 23).to(tl.float32, bitcast=True)
-    inv_scale = ((254 - clamped_exp) << 23).to(tl.float32, bitcast=True)
-    scale = tl.where(is_zero, 0.0, tl.where(is_nonfinite, 1.0, scale))
-    inv_scale = tl.where(is_zero, 0.0, tl.where(is_nonfinite, 1.0, inv_scale))
-    return scale, inv_scale
-
-
-@triton.jit
-def rotate_pack_fp16_blocks_kernel(
-    input_ptr,
-    x_f16_ptr,
-    x_scale_ptr,
-    row_width,
-    blocks_per_row,
-    block_size: tl.constexpr,
-    group_size: tl.constexpr,
-):
-    """Rotate power-of-2 ConvRot blocks into normalized FP16 plus per-block exponent scales."""
-    pid = tl.program_id(0)
-    row = pid // blocks_per_row
-    blk = pid % blocks_per_row
-    offs = tl.arange(0, block_size)
-    base = row.to(tl.int64) * row_width + blk * block_size
-    vals = tl.load(input_ptr + base + offs).to(tl.float32)
-    vals = rotate_hadamard_groups(vals, block_size, group_size, normalize=True)
-    amax = tl.max(tl.abs(vals), axis=0)
-    bscale, inv_bscale = _pow2_scale_from_amax(amax)
-    v_f16 = (vals * inv_bscale).to(tl.float16)
-    tl.store(x_f16_ptr + base + offs, v_f16)
-    tl.store(x_scale_ptr + row.to(tl.int64) * blocks_per_row + blk, bscale)
-
-
-@triton.jit
-def pack_rotated_fp16_blocks_kernel(
-    rot_ptr,
-    x_f16_ptr,
-    x_scale_ptr,
-    row_width,
-    blocks_per_row,
-    block_size,
-    tile_steps: tl.constexpr,
-):
-    """Normalize pre-rotated FP32 activation blocks into FP16 plus per-block exponent scales."""
-    pid = tl.program_id(0)
-    row = pid // blocks_per_row
-    blk = pid % blocks_per_row
-    offs = tl.arange(0, tile_steps)
-    mask = offs < block_size
-    base = row.to(tl.int64) * row_width + blk * block_size
-    vals = tl.load(rot_ptr + base + offs, mask=mask, other=0.0)
-    amax = tl.max(tl.abs(vals), axis=0)
-    bscale, inv_bscale = _pow2_scale_from_amax(amax)
-    v_f16 = (vals * inv_bscale).to(tl.float16)
-    tl.store(x_f16_ptr + base + offs, v_f16, mask=mask)
-    tl.store(x_scale_ptr + row.to(tl.int64) * blocks_per_row + blk, bscale)
 
 
 @triton.jit
@@ -169,11 +103,7 @@ def _decode_fp16_row_block(
     if variable_rows:
         m_w2 = m_w2 & non_empty
     w2 = tl.load(bs_u32_ptr + idx + 2, mask=m_w2, other=0, eviction_policy="evict_first")
-    st0 = triton_align16_u32(w1, w0, rel0)
-    st1 = triton_align16_u32(tl.where(rel1 < 32, w1, w2), tl.where(rel1 < 32, w0, w1), rel1 & 31)
-    st2 = triton_align16_u32(tl.where(rel2 < 32, w1, w2), tl.where(rel2 < 32, w0, w1), rel2 & 31)
-    st3 = triton_align16_u32(tl.where(rel3 < 32, w1, w2), tl.where(rel3 < 32, w0, w1), rel3 & 31)
-    p01, p23 = decode_fp16x2_pairs_wide(st0, st1, st2, st3)
+    p01, p23 = decode_fp16x2_pairs_from_3words(w0, w1, w2, rel0, rel1, rel2, rel3)
     return p01, p23, sc
 
 
@@ -577,8 +507,11 @@ def try_launch_a16_fp16(
     exact_pow2 = block_size == tile_steps
     is_splitk = schedule.split_k > 1
     row_scale = scale.reshape(-1)
-    x_f16 = torch.empty((rows, in_features), device=input_2d.device, dtype=torch.float16)
-    x_scales = torch.empty((rows, blocks_per_row), device=input_2d.device, dtype=torch.float32)
+    x_f16, x_scales = prepare_fp16_input(
+        input_2d,
+        block_size=block_size,
+        group_size=group_size,
+    )
     out_target = (
         torch.empty(
             (schedule.split_k, rows, out_features),
@@ -593,30 +526,6 @@ def try_launch_a16_fp16(
         schedule.split_k,
     )
     with device_context(input_2d.device):
-        if exact_pow2 and block_size >= group_size:
-            rotate_pack_fp16_blocks_kernel[(rows * blocks_per_row,)](
-                input_2d,
-                x_f16,
-                x_scales,
-                in_features,
-                blocks_per_row,
-                block_size=block_size,
-                group_size=group_size,
-                num_warps=4,
-            )
-        else:
-            x_rot = torch.empty((rows, in_features), device=input_2d.device, dtype=torch.float32)
-            rotate_input(input_2d, x_rot, group_size, num_warps=4)
-            pack_rotated_fp16_blocks_kernel[(rows * blocks_per_row,)](
-                x_rot,
-                x_f16,
-                x_scales,
-                in_features,
-                blocks_per_row,
-                block_size,
-                tile_steps=tile_steps,
-                num_warps=4,
-            )
         row_offsets = compute_row_offsets(row_widths) if row_widths is not None else None
         trellis_fp16x2_gemv_kernel[grid](
             x_f16.view(torch.uint32),
@@ -745,8 +654,6 @@ def compile_fp16_gemv(
 
 __all__ = [
     "compile_fp16_gemv",
-    "pack_rotated_fp16_blocks_kernel",
-    "rotate_pack_fp16_blocks_kernel",
     "trellis_fp16x2_gemv_kernel",
     "try_launch_a16_fp16",
 ]

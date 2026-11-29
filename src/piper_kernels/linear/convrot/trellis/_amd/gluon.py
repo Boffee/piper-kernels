@@ -23,21 +23,10 @@ from piper_kernels._triton.primitives import (
 )
 from piper_kernels._triton.runtime import device_context
 from piper_kernels._triton.targets import AcceleratorTarget, rdna4_int8_accumulator_seed
-from piper_kernels.trellis._layout import UE4M4_BIAS, TrellisLayout
+from piper_kernels.trellis._amd.isa import gluon_decode_subtile_u32, gluon_decode_ue4m4
+from piper_kernels.trellis._layout import TrellisLayout
 
-from .isa import align16_u32, decode_4_and_pack_u32_fast, decode_4_and_pack_u32_wide
 from .policy import Rdna4GluonW8A8Schedule, select_gluon_w8a8_schedule
-
-_UE4M4_EXP_OFFSET = gl.constexpr((127 - UE4M4_BIAS) << 23)
-
-
-@gluon.jit
-def _decode_ue4m4(code):
-    """Decode unsigned E4M4 (bias 15) scale bytes into exact finite FP32 multipliers."""
-    c = code.to(gl.uint32)
-    bits = (c << 19) + _UE4M4_EXP_OFFSET
-    val = bits.to(gl.float32, bitcast=True)
-    return gl.where(c == 0, 0.0, val)
 
 
 @gluon.jit(
@@ -136,50 +125,25 @@ def trellis_gluon_w8a8_kernel(
             + (row_bscale_base + blk)[:, None]
             + gl.zeros([1, 16], gl.int32, layout=b_dec_layout)
         )
-        b_sc = _decode_ue4m4(b_sc_u8)
+        b_sc = gluon_decode_ue4m4(b_sc_u8)
         blk_word_base = (row_word_base + blk * words_per_block)[:, None]
         k_blk = blk * block_size
 
         # Dynamic loop avoids unrolling the Trellis block and exhausting VGPRs.
         for sub in range(sub_tiles):
-            s0 = (sub * 64) + g16 * 4
-            sbit0 = step_bits * s0 + ((s0 + 1) * num_wide_steps) // block_size
-            sbit1 = step_bits * (s0 + 1) + ((s0 + 2) * num_wide_steps) // block_size
-            sbit2 = step_bits * (s0 + 2) + ((s0 + 3) * num_wide_steps) // block_size
-            sbit3 = step_bits * (s0 + 3) + ((s0 + 4) * num_wide_steps) // block_size
-            first_word = sbit0 >> 5
-            bit_bias = -(first_word << 5)
-            rel0 = (sbit0 + bit_bias).to(gl.uint32)[None, :] + zero_b
-
-            w_idx = blk_word_base + first_word[None, :]
-            w0 = gl.load(bs_u32_ptr + w_idx, eviction_policy="evict_first")
-            w1 = gl.load(bs_u32_ptr + w_idx + 1, eviction_policy="evict_first")
-            if not needs_w2:
-                d1 = (sbit1 - sbit0).to(gl.uint32)[None, :] + zero_b
-                d2 = (sbit2 - sbit0).to(gl.uint32)[None, :] + zero_b
-                d3 = (sbit3 - sbit0).to(gl.uint32)[None, :] + zero_b
-                packed = decode_4_and_pack_u32_fast(w0, w1, rel0, d1, d2, d3, b_sc)
-            else:
-                w2 = gl.load(
-                    bs_u32_ptr + w_idx + 2,
-                    mask=(w_idx + 2) < full_words,
-                    other=0,
-                    eviction_policy="evict_first",
-                )
-                rel1 = (sbit1 + bit_bias).to(gl.uint32)[None, :] + zero_b
-                rel2 = (sbit2 + bit_bias).to(gl.uint32)[None, :] + zero_b
-                rel3 = (sbit3 + bit_bias).to(gl.uint32)[None, :] + zero_b
-                st0 = align16_u32(w1, w0, rel0)
-                st1 = align16_u32(
-                    gl.where(rel1 < 32, w1, w2), gl.where(rel1 < 32, w0, w1), rel1 & 31
-                )
-                st2 = align16_u32(
-                    gl.where(rel2 < 32, w1, w2), gl.where(rel2 < 32, w0, w1), rel2 & 31
-                )
-                st3 = align16_u32(
-                    gl.where(rel3 < 32, w1, w2), gl.where(rel3 < 32, w0, w1), rel3 & 31
-                )
-                packed = decode_4_and_pack_u32_wide(st0, st1, st2, st3, b_sc)
+            packed = gluon_decode_subtile_u32(
+                bs_u32_ptr,
+                blk_word_base,
+                sub,
+                g16,
+                zero_b,
+                b_sc,
+                step_bits,
+                num_wide_steps,
+                full_words,
+                block_size=block_size,
+                needs_w2=needs_w2,
+            )
 
             a_val = gl.load(a_ptr + a_row_base + (k_blk + sub * 64))
             smem_a.store(a_val)
