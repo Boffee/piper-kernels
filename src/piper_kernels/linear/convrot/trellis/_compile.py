@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 import torch
 import triton
 from triton.backends.compiler import GPUTarget
@@ -13,10 +15,90 @@ from piper_kernels._triton.primitives import (
     default_triton_compile,
 )
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.trellis._layout import default_layout_for_block_size, validate_block_size
+from piper_kernels.trellis._layout import (
+    TrellisLayout,
+    default_layout_for_block_size,
+    validate_block_size,
+)
 
 from ._policy import select_schedule
 from .triton import REDUCE_BLOCK_N, trellis_gemv_splitk_kernel, trellis_splitk_reduce_kernel
+
+
+def _compile_amd_kernels(  # noqa: PLR0913
+    target: GPUTarget,
+    accel: AcceleratorTarget,
+    compiled: dict[str, triton.compiler.CompiledKernel],
+    *,
+    rows: int,
+    out_features: int,
+    input_features: int,
+    block_size: int,
+    effective_bytes: int,
+    layout: TrellisLayout,
+    input_dtype: torch.dtype,
+    bias_dtype: torch.dtype | None,
+    variable_rows: bool,
+    num_sms: int,
+    compile_fn: TritonCompileFn,
+    compile_reduce: Callable[[], triton.compiler.CompiledKernel],
+) -> None:
+    from ._amd.policy import (  # noqa: PLC0415
+        select_fp16_gemv_schedule,
+        select_gluon_w8a8_schedule,
+    )
+
+    fp16_schedule = select_fp16_gemv_schedule(
+        accel,
+        num_sms,
+        rows,
+        out_features=out_features,
+        in_features=input_features,
+        block_size=block_size,
+        bytes_per_block=effective_bytes,
+        input_dtype=input_dtype,
+        variable_rows=variable_rows,
+    )
+    if fp16_schedule is not None:
+        from ._amd.gemv_fp16 import compile_fp16_gemv  # noqa: PLC0415
+
+        compiled["gemv_fp16"] = compile_fp16_gemv(
+            target,
+            schedule=fp16_schedule,
+            block_size=block_size,
+            layout=layout,
+            input_dtype=input_dtype,
+            bias_dtype=bias_dtype,
+            variable_rows=variable_rows,
+            compile_fn=compile_fn,
+        )
+        if fp16_schedule.split_k > 1 and "reduce" not in compiled:
+            compiled["reduce"] = compile_reduce()
+
+    gluon_schedule = select_gluon_w8a8_schedule(
+        accel,
+        rows,
+        out_features=out_features,
+        in_features=input_features,
+        block_size=block_size,
+        bytes_per_block=effective_bytes,
+        variable_rows=variable_rows,
+    )
+    if gluon_schedule is not None:
+        from ._amd.gluon import compile_gluon_w8a8  # noqa: PLC0415
+
+        compiled["gluon_w8a8"] = compile_gluon_w8a8(
+            target,
+            schedule=gluon_schedule,
+            out_features=out_features,
+            input_features=input_features,
+            block_size=block_size,
+            layout=layout,
+            input_dtype=input_dtype,
+            bias_dtype=bias_dtype,
+            rows=rows,
+            compile_fn=compile_fn,
+        )
 
 
 def compile_trellis_kernels(  # noqa: PLR0913
@@ -33,7 +115,7 @@ def compile_trellis_kernels(  # noqa: PLR0913
     num_sms: int = 64,
     compile_fn: TritonCompileFn = default_triton_compile,
 ) -> dict[str, triton.compiler.CompiledKernel]:
-    """Compile production Trellis GEMV (and Split-K reduce / RDNA4 Gluon W8A8) kernels."""
+    """Compile production Trellis GEMV, Split-K reduce, and RDNA4 kernels."""
     if rows <= 0 or out_features <= 0 or input_features <= 0 or num_sms <= 0:
         raise ValueError("Workload dimensions and SM count must be positive integers")
     validate_block_size(block_size)
@@ -143,8 +225,9 @@ def compile_trellis_kernels(  # noqa: PLR0913
             compile_options,
         )
     }
-    if is_splitk:
-        compiled["reduce"] = compile_fn(
+
+    def compile_reduce() -> triton.compiler.CompiledKernel:
+        return compile_fn(
             ASTSource(
                 trellis_splitk_reduce_kernel,
                 {
@@ -165,33 +248,27 @@ def compile_trellis_kernels(  # noqa: PLR0913
             target,
             {"num_warps": 4},
         )
+
+    if is_splitk:
+        compiled["reduce"] = compile_reduce()
     if accel.is_amd_hip:
-        from ._amd.policy import select_gluon_w8a8_schedule  # noqa: PLC0415
-
-        gluon_schedule = select_gluon_w8a8_schedule(
+        _compile_amd_kernels(
+            target,
             accel,
-            rows,
+            compiled,
+            rows=rows,
             out_features=out_features,
-            in_features=input_features,
+            input_features=input_features,
             block_size=block_size,
-            bytes_per_block=effective_bytes,
+            effective_bytes=effective_bytes,
+            layout=layout,
+            input_dtype=input_dtype,
+            bias_dtype=bias_dtype,
             variable_rows=variable_rows,
+            num_sms=num_sms,
+            compile_fn=compile_fn,
+            compile_reduce=compile_reduce,
         )
-        if gluon_schedule is not None:
-            from ._amd.gluon import compile_gluon_w8a8  # noqa: PLC0415
-
-            compiled["gluon_w8a8"] = compile_gluon_w8a8(
-                target,
-                schedule=gluon_schedule,
-                out_features=out_features,
-                input_features=input_features,
-                block_size=block_size,
-                layout=layout,
-                input_dtype=input_dtype,
-                bias_dtype=bias_dtype,
-                rows=rows,
-                compile_fn=compile_fn,
-            )
     return compiled
 
 

@@ -76,11 +76,14 @@ and bytes `[code_bytes, code_bytes + 3]` duplicate bytes `[0, 3]` so every
    `bitcast_f32((c << 19) + ((127 - 15) << 23))`, all 256 byte values finite). Execution
    uses one of two exact paths:
 
-   - **Continuous block-scaled FP32** (small-batch linear A16 with `M <= 4`, all
-     batches on targets without an optimized ConvRot INT8 W8A8 backend such as CPU
+   - **Continuous block-scaled accumulation** (small-batch linear A16 with `M <= 4`,
+     all batches on targets without an optimized ConvRot INT8 W8A8 backend such as CPU
      or SM70, MoE A16, and `ConvRotTrellisTensor.dequantize()`): skips per-weight
      INT8 rounding and accumulates `x_t · n_t` per block before multiplying once
-     by `fp32(M_b)` and applying `scale`.
+     by `fp32(M_b)` and applying `scale`. On AMD RDNA4 (`gfx1200`/`gfx1201`) with
+     16-bit inputs (`fp16`/`bf16`, `block_size % 4 == 0`), small-batch A16 GEMV
+     uses packed `FP16x2` `0x6400` decoding (`v_sad_u8` + `v_dot2_f32_f16`) with
+     per-block exponent normalization.
    - **Prescaled rounded INT8** (large-batch W8A8 linear with an INT8 backend at
      `M >= 5`, MoE prefill, and `ConvRotInt8Tensor.from_trellis` /
      `copy_from_trellis_`):
