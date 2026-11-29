@@ -9,7 +9,7 @@ import sys
 import pytest
 import torch
 import triton
-from _accelerators import convrot_int8_w8a8_available, rdna4_available, run_without_triton
+from _accelerators import convrot_int8_w8a8_available, rocm_fences_only_lds, run_without_triton
 from _compile_capture import TargetCapturePass
 from _nvidia_resources import capture_cuda_spill_stores
 from torch._dynamo.testing import CompileCounterWithBackend
@@ -900,6 +900,133 @@ def test_trellis_rdna4_regimes_compile_without_spills(
     assert int(lds.group(1)) == 0
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="HIP compiler is Linux-only")
+@pytest.mark.parametrize("arch", ["gfx1200", "gfx1201"])
+@pytest.mark.parametrize(
+    ("rows", "block_size", "bytes_per_block", "input_dtype", "bias_dtype"),
+    [
+        (8, 64, 36, torch.bfloat16, None),
+        (16, 128, 100, torch.float16, torch.float16),
+        (24, 192, 112, torch.float32, torch.float32),
+        (32, 256, 196, torch.bfloat16, torch.float32),
+        (48, 256, 148, torch.float16, None),
+        (64, 128, 72, torch.bfloat16, torch.bfloat16),
+    ],
+    ids=[
+        "m8-bs64-w1-bf16-nobias",
+        "m16-bs128-w2-fp16",
+        "m24-bs192-w1-fp32",
+        "m32-bs256-w2-bf16-fp32bias",
+        "m48-bs256-w1-fp16-nobias",
+        "m64-bs128-w1-bf16",
+    ],
+)
+def test_trellis_rdna4_gluon_w8a8_compiles_without_spills(
+    arch: str,
+    rows: int,
+    block_size: int,
+    bytes_per_block: int,
+    input_dtype: torch.dtype,
+    bias_dtype: torch.dtype | None,
+) -> None:
+    kernels = _compile_and_assert_zero_spills(
+        GPUTarget("hip", arch, 32),
+        expect_splitk=False,
+        rows=rows,
+        out_features=128,
+        input_features=block_size * 4,
+        block_size=block_size,
+        input_dtype=input_dtype,
+        bias_dtype=bias_dtype,
+        variable_rows=False,
+        bytes_per_block=bytes_per_block,
+        num_sms=32,
+    )
+    assert "gluon_w8a8" in kernels
+    amdgcn = kernels["gluon_w8a8"].asm["amdgcn"]
+    sgpr_spill = re.search(r"\.sgpr_spill_count:\s*(\d+)", amdgcn)
+    assert sgpr_spill is not None, f"missing .sgpr_spill_count in {arch} gluon_w8a8"
+    assert int(sgpr_spill.group(1)) == 0, f"{arch} gluon_w8a8 spilled {sgpr_spill.group(1)} SGPRs"
+    assert "v_wmma_i32_16x16x16_iu8" in amdgcn
+    assert "v_mul_u32_u24" in amdgcn
+    assert "v_sad_u8" in amdgcn
+    assert "v_perm_b32" in amdgcn
+    if rocm_fences_only_lds():
+        assert "global_inv" not in amdgcn
+
+
+@pytest.mark.parametrize(
+    ("target", "rows", "block_size", "variable_rows"),
+    [
+        pytest.param(
+            GPUTarget("hip", "gfx1201", 32),
+            4,
+            256,
+            False,
+            marks=pytest.mark.skipif(sys.platform != "linux", reason="HIP compiler is Linux-only"),
+            id="rdna4-m4",
+        ),
+        pytest.param(
+            GPUTarget("hip", "gfx1201", 32),
+            65,
+            256,
+            False,
+            marks=pytest.mark.skipif(sys.platform != "linux", reason="HIP compiler is Linux-only"),
+            id="rdna4-m65",
+        ),
+        pytest.param(
+            GPUTarget("hip", "gfx1201", 32),
+            16,
+            256,
+            True,
+            marks=pytest.mark.skipif(sys.platform != "linux", reason="HIP compiler is Linux-only"),
+            id="rdna4-variable-rows",
+        ),
+        pytest.param(
+            GPUTarget("hip", "gfx1201", 32),
+            16,
+            224,
+            False,
+            marks=pytest.mark.skipif(sys.platform != "linux", reason="HIP compiler is Linux-only"),
+            id="rdna4-bs224",
+        ),
+        pytest.param(
+            GPUTarget("hip", "gfx942", 64),
+            16,
+            256,
+            False,
+            marks=pytest.mark.skipif(sys.platform != "linux", reason="HIP compiler is Linux-only"),
+            id="cdna3-gfx942",
+        ),
+        pytest.param(
+            GPUTarget("cuda", 120, 32),
+            16,
+            256,
+            False,
+            id="cuda-120",
+        ),
+    ],
+)
+def test_trellis_rdna4_gluon_w8a8_excludes_ineligible_configs(
+    target: GPUTarget,
+    rows: int,
+    block_size: int,
+    variable_rows: bool,
+) -> None:
+    kernels = compile_trellis_kernels(
+        target,
+        rows=rows,
+        out_features=128,
+        input_features=block_size * 4,
+        block_size=block_size,
+        input_dtype=torch.bfloat16,
+        bias_dtype=torch.bfloat16,
+        variable_rows=variable_rows,
+        num_sms=64,
+    )
+    assert "gluon_w8a8" not in kernels
+
+
 # ---------------------------------------------------------------------------
 # Hardware GPU tests
 # ---------------------------------------------------------------------------
@@ -983,23 +1110,6 @@ def test_gpu_small_batch_a16_gemv_matches_reference(
     )
     rtol, atol = _tolerance(dtype)
     torch.testing.assert_close(actual.cpu(), expected, rtol=rtol, atol=atol)
-
-    if rows == 4 and rdna4_available(x.device):
-        for extra_rows in (5, 8):
-            torch.manual_seed(400 + extra_rows)
-            x_extra = torch.randn(extra_rows, in_features, dtype=dtype, device="cuda") * 0.1
-            actual_extra = F.linear(x_extra, weight, bias)
-            expected_extra = trellis_reference.linear_a16(
-                x_extra.cpu(),
-                weight.bitstreams.cpu(),
-                weight.block_scales.cpu(),
-                weight.scale.cpu(),
-                None,
-                None if bias is None else bias.cpu(),
-                weight.block_size,
-                weight.group_size,
-            )
-            torch.testing.assert_close(actual_extra.cpu(), expected_extra, rtol=rtol, atol=atol)
 
 
 @pytest.mark.gpu
@@ -1216,7 +1326,7 @@ def test_gpu_a16_unaligned_stream_xmul4_false_tail_and_splitk_odd_n() -> None:
     )
     assert w_tail.bitstreams.numel() % 4 == 0
     bias_tail = torch.randn(77, dtype=torch.bfloat16, device="cuda")
-    a16_cutoff = 8 if rdna4_available(w_tail.device) else 4
+    a16_cutoff = 4
     for rows in (1, 4, 8):
         torch.manual_seed(546 + rows)
         x = torch.randn(rows, 16, dtype=torch.bfloat16, device="cuda") * 0.1
@@ -1268,10 +1378,16 @@ def test_gpu_a16_unaligned_stream_xmul4_false_tail_and_splitk_odd_n() -> None:
         256,
     )
     torch.testing.assert_close(actual_a16.cpu(), expected_sk, rtol=rtol, atol=atol)
-    if rdna4_available(x_sk.device):
-        torch.testing.assert_close(
-            F.linear(x_sk, w_sk, bias_sk).cpu(), expected_sk, rtol=rtol, atol=atol
+    if convrot_int8_w8a8_available(x_sk.device):
+        w_sk_int8 = ConvRotInt8Tensor.from_trellis(
+            w_sk.bitstreams,
+            w_sk.block_scales,
+            w_sk.scale,
+            block_size=256,
+            group_size=256,
+            logical_dtype=torch.bfloat16,
         )
+        assert torch.equal(F.linear(x_sk, w_sk, bias_sk), F.linear(x_sk, w_sk_int8, bias_sk))
 
 
 @pytest.mark.gpu
@@ -1317,7 +1433,7 @@ def test_gpu_large_batch_w8a8_prefill_matches_int8(
     bias_tensor = torch.randn(out_features, dtype=torch.float32, device="cuda")
 
     rtol, atol = _tolerance(dtype)
-    a16_cutoff = 8 if rdna4_available(x.device) else 4
+    a16_cutoff = 4
     use_a16 = rows <= a16_cutoff or not convrot_int8_w8a8_available(x.device)
     for active_bias in (None, bias_tensor):
         actual = F.linear(x, w_trellis, active_bias)
@@ -1404,6 +1520,96 @@ def test_gpu_large_batch_w8a8_multi_chunk_matches_int8(
     actual = F.linear(x, w_trellis, bias)
     expected = F.linear(x, w_int8, bias)
     assert torch.equal(actual, expected)
+
+
+@pytest.mark.gpu
+@_gpu
+@pytest.mark.skipif(
+    not convrot_int8_w8a8_available(),
+    reason="requires a ConvRot INT8 W8A8 capable GPU",
+)
+@pytest.mark.parametrize(
+    ("rows", "out_features", "block_size", "bytes_per_block", "dtype"),
+    [
+        (5, 1, 64, 36, torch.bfloat16),
+        (16, 63, 64, 52, torch.float16),
+        (17, 77, 128, 72, torch.float32),
+        (32, 129, 128, 100, torch.bfloat16),
+        (33, 63, 192, 112, torch.float16),
+        (64, 77, 192, 148, torch.bfloat16),
+        (5, 129, 256, 148, torch.float32),
+        (32, 77, 256, 196, torch.float16),
+        (64, 129, 256, 196, torch.bfloat16),
+        (16, 1, 256, 148, torch.bfloat16),
+        (17, 129, 64, 36, torch.float16),
+        (33, 1, 128, 100, torch.float32),
+    ],
+    ids=[
+        "m5-n1-bs64-w1-bf16",
+        "m16-n63-bs64-w2-fp16",
+        "m17-n77-bs128-w1-fp32",
+        "m32-n129-bs128-w2-bf16",
+        "m33-n63-bs192-w1-fp16",
+        "m64-n77-bs192-w2-bf16",
+        "m5-n129-bs256-w1-fp32",
+        "m32-n77-bs256-w2-fp16",
+        "m64-n129-bs256-w2-bf16",
+        "m16-n1-bs256-w1-bf16",
+        "m17-n129-bs64-w1-fp16",
+        "m33-n1-bs128-w2-fp32",
+    ],
+)
+def test_gpu_rdna4_gluon_w8a8_edge_cases_match_int8(
+    rows: int,
+    out_features: int,
+    block_size: int,
+    bytes_per_block: int,
+    dtype: torch.dtype,
+) -> None:
+    in_features = block_size * 3
+    group_size = 256 if block_size == 256 else 64
+    bitstreams, block_scales, scale, _ = _make_trellis_inputs(
+        out_features,
+        in_features,
+        block_size=block_size,
+        bytes_per_block=bytes_per_block,
+        seed=750 + rows + out_features + block_size,
+    )
+    block_scales[0, 0] = 0
+    block_scales[-1, -1] = 255
+    gpu_bs = bitstreams.cuda()
+    gpu_sc = block_scales.cuda()
+    gpu_scale = scale.cuda()
+
+    w_trellis = ConvRotTrellisTensor.from_quantized(
+        gpu_bs,
+        gpu_sc,
+        gpu_scale,
+        block_size=block_size,
+        group_size=group_size,
+        logical_dtype=dtype,
+    )
+    w_int8 = ConvRotInt8Tensor.from_trellis(
+        gpu_bs,
+        gpu_sc,
+        gpu_scale,
+        block_size=block_size,
+        group_size=group_size,
+        logical_dtype=dtype,
+    )
+    torch.manual_seed(760 + rows)
+    x = torch.randn(rows, in_features, dtype=dtype, device="cuda") * 0.05
+    biases: list[torch.Tensor | None] = [
+        None,
+        torch.randn(out_features, dtype=dtype, device="cuda"),
+    ]
+    if dtype != torch.float32:
+        biases.append(torch.randn(out_features, dtype=torch.float32, device="cuda"))
+
+    for active_bias in biases:
+        actual = F.linear(x, w_trellis, active_bias)
+        expected = F.linear(x, w_int8, active_bias)
+        assert torch.equal(actual, expected)
 
 
 @pytest.mark.gpu
@@ -1584,7 +1790,7 @@ def test_gpu_torch_compile_dynamic_single_graph(variable_rows: bool) -> None:
 @pytest.mark.gpu
 @_gpu
 @pytest.mark.parametrize("variable_rows", [False, True], ids=["uniform", "variable"])
-@pytest.mark.parametrize("rows", [1, 32], ids=["gemv-m1", "prefill-m32"])
+@pytest.mark.parametrize("rows", [1, 32, 64], ids=["gemv-m1", "prefill-m32", "prefill-m64"])
 def test_gpu_cuda_graph_capture_and_replay(variable_rows: bool, rows: int) -> None:
     out_features, in_features, block_size, group_size = 128, 512, 256, 256
     row_widths = _variable_row_widths(out_features, block_size) if variable_rows else None
@@ -1637,7 +1843,7 @@ def test_gpu_executes_cleanly_on_non_current_device() -> None:
     assert deq.device == torch.device("cuda:1")
     assert torch.cuda.current_device() == 0
 
-    a16_cutoff = 8 if rdna4_available(weight.device) else 4
+    a16_cutoff = 4
     has_w8a8 = convrot_int8_w8a8_available(weight.device)
     for rows in (1, 16):
         x = torch.randn(rows, 512, dtype=torch.bfloat16, device="cuda:1") * 0.1
@@ -1669,3 +1875,28 @@ def test_gpu_executes_cleanly_on_non_current_device() -> None:
         )
         rtol, atol = _tolerance(torch.bfloat16)
         torch.testing.assert_close(out.cpu(), expected, rtol=rtol, atol=atol)
+
+    if has_w8a8:
+        uniform_weight = _make_weight(
+            96,
+            512,
+            block_size=256,
+            group_size=256,
+            dtype=torch.bfloat16,
+            device="cuda:1",
+            seed=991,
+        )
+        uniform_int8 = ConvRotInt8Tensor.from_trellis(
+            uniform_weight.bitstreams,
+            uniform_weight.block_scales,
+            uniform_weight.scale,
+            block_size=256,
+            group_size=256,
+            logical_dtype=torch.bfloat16,
+        )
+        torch.manual_seed(992)
+        x_uniform = torch.randn(16, 512, dtype=torch.bfloat16, device="cuda:1") * 0.1
+        out_uniform = F.linear(x_uniform, uniform_weight, bias)
+        assert out_uniform.device == torch.device("cuda:1")
+        assert torch.cuda.current_device() == 0
+        assert torch.equal(out_uniform, F.linear(x_uniform, uniform_int8, bias))

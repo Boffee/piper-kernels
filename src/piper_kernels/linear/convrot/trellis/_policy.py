@@ -102,15 +102,6 @@ def default_w8a8_scratch_budget(rows: int) -> int:
     )
 
 
-def gemv_max_rows(target: AcceleratorTarget) -> int:
-    """Return the small-batch continuous Trellis A16 row cutoff for ``target``."""
-    if target.is_amd_hip:
-        from ._amd import policy as amd_policy  # noqa: PLC0415
-
-        return amd_policy.gemv_max_rows(target)
-    return TRELLIS_DEFAULT_GEMV_MAX_ROWS
-
-
 def w8a8_scratch_budget(target: AcceleratorTarget, rows: int, in_features: int) -> int:
     """Return bounded Trellis W8A8 INT8 scratch decode budget matching target cache capacity."""
     if target.is_amd_hip:
@@ -152,7 +143,6 @@ __all__ = [
     "TRELLIS_SPLITK_MIN_WEIGHT_BYTES",
     "TrellisLinearSchedule",
     "default_w8a8_scratch_budget",
-    "gemv_max_rows",
     "select_default_schedule",
     "select_generic_split_k",
     "select_schedule",

@@ -1,10 +1,12 @@
 """Triton hybrid execution for ConvRot Trellis linear.
 
-Small batches (``M <= 4``, or ``M <= 8`` on AMD RDNA4) and all batch sizes on
-Triton GPUs without an optimized ConvRot INT8 W8A8 backend execute a fused in-register
-``Trellis -> A16`` Split-K GEMV kernel without materializing decoded INT8 weights or
-per-weight INT8 rounding. Larger batches with an INT8 backend rotate/quantize inputs
-once and stream bounded scratch-decoded N chunks through ``ConvRotInt8`` W8A8 execution.
+Small batches (``M <= 4``) and all batch sizes on Triton GPUs without an
+optimized ConvRot INT8 W8A8 backend execute a fused in-register ``Trellis -> A16``
+Split-K GEMV kernel without materializing decoded INT8 weights or per-weight
+INT8 rounding. Larger batches with an INT8 backend rotate/quantize inputs once:
+eligible uniform RDNA4 workloads (``M = 5..64``) run a fused 1-stage Gluon LDS
+W8A8 WMMA kernel directly from Trellis bitstreams, while remaining shapes stream
+bounded scratch-decoded N chunks through ``ConvRotInt8`` W8A8 execution.
 """
 
 # Triton's JIT launcher and constexpr options are not fully represented by its typing surface.
@@ -34,7 +36,7 @@ from piper_kernels.trellis.triton import (
 )
 from piper_kernels.weights.convrot.triton import rotate_input
 
-from ._policy import gemv_max_rows, select_schedule, w8a8_scratch_budget
+from ._policy import TRELLIS_DEFAULT_GEMV_MAX_ROWS, select_schedule, w8a8_scratch_budget
 
 REDUCE_BLOCK_N = 256
 _WRAP_GUARD_BYTES = tl.constexpr(WRAP_GUARD_BYTES)
@@ -481,6 +483,22 @@ def _linear_w8a8(
     input_qdata, input_scale = int8_backend.prepare_input(
         input_2d, group_size, target=resolved_target
     )
+    if resolved_target.is_amd_hip:
+        from ._amd import gluon as amd_gluon  # noqa: PLC0415
+
+        if amd_gluon.try_launch_w8a8(
+            input_qdata,
+            input_scale,
+            bitstreams,
+            block_scales,
+            scale,
+            row_widths,
+            bias,
+            output,
+            block_size=block_size,
+            target=resolved_target,
+        ):
+            return output.reshape(*leading_shape, out_features)
 
     scratch_budget = w8a8_scratch_budget(resolved_target, rows, in_features)
     raw_chunk_rows = max(1, scratch_budget // in_features)
@@ -550,7 +568,7 @@ def linear(
     target = AcceleratorTarget.from_device(input.device)
     int8_backend = (
         convrot_int8_backend.select_linear_backend(input, target=target)
-        if rows > gemv_max_rows(target)
+        if rows > TRELLIS_DEFAULT_GEMV_MAX_ROWS
         else None
     )
     if int8_backend is not None:

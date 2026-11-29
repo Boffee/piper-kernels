@@ -1,6 +1,8 @@
-"""AMD RDNA4 Trellis A16 GEMV launch schedules and W8A8 scratch budgets."""
+"""AMD RDNA4 Trellis A16 GEMV, Gluon W8A8 WMMA, and scratch-budget schedules."""
 
 from __future__ import annotations
+
+from dataclasses import dataclass
 
 from piper_kernels._triton.targets import GFX120X_ARCHITECTURES, AcceleratorTarget
 
@@ -15,16 +17,57 @@ from .._policy import (
     trellis_block_m,
 )
 
-_RDNA4_GEMV_MAX_ROWS = 8
+RDNA4_GLUON_W8A8_MAX_ROWS = 64
 _RDNA4_LARGE_SCRATCH_MIN_ROWS = 256
 _RDNA4_LARGE_SCRATCH_MIN_IN_FEATURES = 8192
 
 
-def gemv_max_rows(target: AcceleratorTarget) -> int:
-    """Return the small-batch continuous Trellis A16 row cutoff for AMD ``target``."""
-    if target.is_hip_architecture(*GFX120X_ARCHITECTURES):
-        return _RDNA4_GEMV_MAX_ROWS
-    return TRELLIS_DEFAULT_GEMV_MAX_ROWS
+@dataclass(frozen=True, slots=True)
+class Rdna4GluonW8A8Schedule:
+    """Resolved RDNA4 1-stage Gluon LDS W8A8 WMMA launch configuration."""
+
+    block_m: int
+    block_n: int
+    warps_m: int
+    num_warps: int
+
+
+def select_gluon_w8a8_schedule(
+    target: AcceleratorTarget,
+    rows: int,
+    *,
+    out_features: int,
+    in_features: int,
+    block_size: int,
+    bytes_per_block: int,
+    variable_rows: bool,
+) -> Rdna4GluonW8A8Schedule | None:
+    """Select the fused RDNA4 Gluon LDS W8A8 WMMA schedule when eligible."""
+    if (
+        not target.is_hip_architecture(*GFX120X_ARCHITECTURES)
+        or not TRELLIS_DEFAULT_GEMV_MAX_ROWS < rows <= RDNA4_GLUON_W8A8_MAX_ROWS
+        or variable_rows
+        or block_size <= 0
+        or block_size % 64 != 0
+        or bytes_per_block <= 0
+        or bytes_per_block % 4 != 0
+        or out_features <= 0
+        or in_features <= 0
+        or in_features % block_size != 0
+    ):
+        return None
+    blocks_per_row = in_features // block_size
+    if (
+        out_features * blocks_per_row * bytes_per_block >= 2**31
+        or rows * in_features >= 2**31
+        or rows * out_features >= 2**31
+    ):
+        return None
+    if rows <= 16:
+        return Rdna4GluonW8A8Schedule(block_m=16, block_n=64, warps_m=1, num_warps=4)
+    if rows <= 32:
+        return Rdna4GluonW8A8Schedule(block_m=32, block_n=64, warps_m=2, num_warps=4)
+    return Rdna4GluonW8A8Schedule(block_m=64, block_n=128, warps_m=2, num_warps=8)
 
 
 def w8a8_scratch_budget(target: AcceleratorTarget, rows: int, in_features: int) -> int:
@@ -74,4 +117,10 @@ def select_schedule(
     )
 
 
-__all__ = ["gemv_max_rows", "select_schedule", "w8a8_scratch_budget"]
+__all__ = [
+    "RDNA4_GLUON_W8A8_MAX_ROWS",
+    "Rdna4GluonW8A8Schedule",
+    "select_gluon_w8a8_schedule",
+    "select_schedule",
+    "w8a8_scratch_budget",
+]

@@ -14,6 +14,19 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
   shared by core passes and `specializations.minimax_h3_vae`. Verified on CPU/`meta` and
   live RTX 5090 (`sm120`); live non-SM120 CUDA, live AMD ROCm, multi-GPU NCCL, and Windows
   execution remain unexercised locally.
+- `piper_kernels.linear.convrot.trellis` (AMD RDNA4): added a 1-stage Gluon LDS W8A8
+  WMMA kernel (`gfx1200`/`gfx1201`, `(16, 64)`/4-warp for `M = 5..16`, `(32, 64)`/4-warp
+  for `M = 17..32`, and `(64, 128)`/8-warp for `M = 33..64`) that decodes uniform
+  `block_size % 64 == 0` Trellis v3 bitstreams directly into shared memory using
+  `packed32` + `v_mul_u32_u24` + `v_sad_u8` + UE4M4 scales + exact `v_perm_b32` byte
+  packing with `lds_only_fence_options`, keeping bit-exact `torch.equal` parity with
+  `ConvRotInt8` while eliminating scratch INT8 materialization and aligning RDNA4's small-batch
+  A16 cutoff from `M <= 8` down to `M <= 4` (measured `1.14x–1.80x` faster cold-L2 end-to-end
+  vs 2-step `_linear_w8a8` on RX 9070 XT). Verified live on dual AMD Radeon RX 9070 XT
+  (`gfx1201`, including multi-GPU, `torch.compile`, and CUDA Graph capture/replay),
+  CPU/`meta`, and offline zero-spill compilation across `gfx1200`/`gfx1201`; live NVIDIA
+  v3 execution, `gfx1200` hardware, non-RDNA4 AMD GPUs, and Windows remain unexercised
+  locally.
 - `piper_kernels.linear.convrot.trellis`: promoted ConvRot Trellis linear to a dedicated
   public package exporting `convrot_trellis_linear` with CPU, CUDA, ROCm, and `FakeTensor`
   support while keeping `F.linear` on `ConvRotTrellisTensor` and
@@ -106,10 +119,10 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
   `[⌈2·T/32⌉·4 + 4, ⌊6·T/32⌋·4 + 4]`), and `uint8` pre-scaled `UE4M4` (bias 15)
   `block_scales` storing `block_scale * R` directly with all 256 byte values finite.
   Uses continuous block-scaled FP32 accumulation (no per-weight INT8 rounding) for
-  small-batch linear A16 (`M <= 4`, or `M <= 8` on AMD RDNA4, plus targets without an
+  small-batch linear A16 (`M <= 4` across targets, plus targets without an
   optimized INT8 backend), MoE A16, and `ConvRotTrellisTensor.dequantize()` while
-  retaining prescaled INT8 decoding for larger batches with an INT8 backend (`M >= 5`, or
-  `M >= 9` on AMD RDNA4, with `32`/`64 MiB` decode scratch scaling on large prefill and
+  retaining prescaled INT8 decoding for larger batches with an INT8 backend (`M >= 5`,
+  with `32`/`64 MiB` decode scratch scaling on large prefill and
   `gfx1201`), MoE prefill, `ConvRotInt8Tensor.from_trellis`, and
   `copy_from_trellis_`. Unmasked aligned `(w0, w1)` loads and native AMD RDNA4
   (`gfx1200`/`gfx1201`) `packed32` + `v_mul_u32_u24` + `v_sad_u8` decode accelerate
