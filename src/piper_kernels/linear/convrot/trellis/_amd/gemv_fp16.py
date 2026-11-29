@@ -1,4 +1,4 @@
-"""RDNA4 fused FP16x2 (0x6400 + v_dot2_f32_f16) continuous A16 GEMV for ConvRot Trellis."""
+"""RDNA4 fused FP16x2 (v_sad_u8 + v_pk_add_f16 + v_dot2_f32_f16) continuous A16 GEMV."""
 
 # Triton JIT kernels and constexpr signatures are not fully modeled by static type checkers.
 # ruff: noqa: ANN001, ANN202, PLR0912, PLR0913, PLR0915, PLR0917
@@ -21,11 +21,7 @@ from piper_kernels._triton.primitives import (
 from piper_kernels._triton.runtime import device_context
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.linear._splitk import device_sm_count
-from piper_kernels.trellis._layout import (
-    CODE_OFFSET,
-    WRAP_GUARD_BYTES,
-    TrellisLayout,
-)
+from piper_kernels.trellis._layout import WRAP_GUARD_BYTES, TrellisLayout
 from piper_kernels.trellis.triton import (
     compute_row_offsets,
     decode_ue4m4,
@@ -43,7 +39,6 @@ from .isa import (
 )
 from .policy import Rdna4Fp16GemvSchedule, select_fp16_gemv_schedule
 
-_FP16_BIAS_OFFSET = tl.constexpr(-(1024.0 + CODE_OFFSET))
 _WRAP_GUARD = tl.constexpr(WRAP_GUARD_BYTES)
 
 
@@ -66,13 +61,13 @@ def _pow2_scale_from_amax(amax):
 def rotate_pack_fp16_blocks_kernel(
     input_ptr,
     x_f16_ptr,
-    x_meta_ptr,
+    x_scale_ptr,
     row_width,
     blocks_per_row,
     block_size: tl.constexpr,
     group_size: tl.constexpr,
 ):
-    """Rotate power-of-2 ConvRot blocks directly into normalized FP16 plus offset/scale pairs."""
+    """Rotate power-of-2 ConvRot blocks into normalized FP16 plus per-block exponent scales."""
     pid = tl.program_id(0)
     row = pid // blocks_per_row
     blk = pid % blocks_per_row
@@ -84,23 +79,20 @@ def rotate_pack_fp16_blocks_kernel(
     bscale, inv_bscale = _pow2_scale_from_amax(amax)
     v_f16 = (vals * inv_bscale).to(tl.float16)
     tl.store(x_f16_ptr + base + offs, v_f16)
-    bsum = tl.sum(v_f16.to(tl.float32), axis=0) * _FP16_BIAS_OFFSET
-    meta_off = (row.to(tl.int64) * blocks_per_row + blk) * 2
-    tl.store(x_meta_ptr + meta_off, bsum)
-    tl.store(x_meta_ptr + meta_off + 1, bscale)
+    tl.store(x_scale_ptr + row.to(tl.int64) * blocks_per_row + blk, bscale)
 
 
 @triton.jit
 def pack_rotated_fp16_blocks_kernel(
     rot_ptr,
     x_f16_ptr,
-    x_meta_ptr,
+    x_scale_ptr,
     row_width,
     blocks_per_row,
     block_size,
     tile_steps: tl.constexpr,
 ):
-    """Normalize pre-rotated FP32 activation blocks into FP16 plus offset/scale pairs."""
+    """Normalize pre-rotated FP32 activation blocks into FP16 plus per-block exponent scales."""
     pid = tl.program_id(0)
     row = pid // blocks_per_row
     blk = pid % blocks_per_row
@@ -112,10 +104,7 @@ def pack_rotated_fp16_blocks_kernel(
     bscale, inv_bscale = _pow2_scale_from_amax(amax)
     v_f16 = (vals * inv_bscale).to(tl.float16)
     tl.store(x_f16_ptr + base + offs, v_f16, mask=mask)
-    bsum = tl.sum(tl.where(mask, v_f16.to(tl.float32), 0.0), axis=0) * _FP16_BIAS_OFFSET
-    meta_off = (row.to(tl.int64) * blocks_per_row + blk) * 2
-    tl.store(x_meta_ptr + meta_off, bsum)
-    tl.store(x_meta_ptr + meta_off + 1, bscale)
+    tl.store(x_scale_ptr + row.to(tl.int64) * blocks_per_row + blk, bscale)
 
 
 @triton.jit
@@ -191,7 +180,7 @@ def _decode_fp16_row_block(
 @triton.jit
 def _load_x_row_block(
     x_u32_ptr,
-    x_meta_ptr,
+    x_scale_ptr,
     row_idx,
     b,
     blocks_per_row,
@@ -200,7 +189,7 @@ def _load_x_row_block(
     g_valid,
     exact_pow2: tl.constexpr,
 ):
-    """Load packed ``fp16x2`` activation words and per-block ``(bsum, bscale)``."""
+    """Load packed ``fp16x2`` activation words and per-block exponent scale."""
     offs_x = row_idx.to(tl.int64) * stride_xm + xb_base
     if exact_pow2:
         x01 = tl.load(x_u32_ptr + offs_x)
@@ -208,16 +197,13 @@ def _load_x_row_block(
     else:
         x01 = tl.load(x_u32_ptr + offs_x, mask=g_valid, other=0)
         x23 = tl.load(x_u32_ptr + offs_x + 1, mask=g_valid, other=0)
-    meta_off = (row_idx.to(tl.int64) * blocks_per_row + b) * 2
-    xbs = tl.load(x_meta_ptr + meta_off)
-    xsc = tl.load(x_meta_ptr + meta_off + 1)
-    return x01, x23, xbs, xsc
+    xsc = tl.load(x_scale_ptr + row_idx.to(tl.int64) * blocks_per_row + b)
+    return x01, x23, xsc
 
 
 @triton.jit
 def _store_fp16_row(
     acc,
-    bacc,
     out_ptr,
     rs,
     bi,
@@ -230,7 +216,7 @@ def _store_fp16_row(
     is_splitk: tl.constexpr,
 ):
     """Finalize one output scalar for ``(row_idx, pid_n)`` or store Split-K partial."""
-    total = tl.sum(acc, axis=0) + bacc
+    total = tl.sum(acc, axis=0)
     valid = n_valid & (row_idx < rows)
     if is_splitk:
         partial_off = (pid_k.to(tl.int64) * rows + row_idx.to(tl.int64)) * out_features + pid_n
@@ -259,7 +245,7 @@ def _store_fp16_row(
 )
 def trellis_fp16x2_gemv_kernel(
     x_u32_ptr,
-    x_meta_ptr,
+    x_scale_ptr,
     bs_u32_ptr,
     bscale_u8_ptr,
     rscale_ptr,
@@ -365,33 +351,22 @@ def trellis_fp16x2_gemv_kernel(
     m3 = tl.minimum(m0 + 3, rows - 1)
 
     a0_0 = tl.zeros((num_groups,), dtype=tl.float32)
-    b0_0 = 0.0
     a0_1 = tl.zeros((num_groups,), dtype=tl.float32)
-    b0_1 = 0.0
     a0_2 = tl.zeros((num_groups,), dtype=tl.float32)
-    b0_2 = 0.0
     a0_3 = tl.zeros((num_groups,), dtype=tl.float32)
-    b0_3 = 0.0
     a1_0 = tl.zeros((num_groups,), dtype=tl.float32)
-    b1_0 = 0.0
     a1_1 = tl.zeros((num_groups,), dtype=tl.float32)
-    b1_1 = 0.0
     a1_2 = tl.zeros((num_groups,), dtype=tl.float32)
-    b1_2 = 0.0
     a1_3 = tl.zeros((num_groups,), dtype=tl.float32)
-    b1_3 = 0.0
     zero_x = tl.zeros((num_groups,), dtype=tl.uint32)
     x01_1 = zero_x
     x23_1 = zero_x
-    xbs_1 = 0.0
     xsc_1 = 0.0
     x01_2 = zero_x
     x23_2 = zero_x
-    xbs_2 = 0.0
     xsc_2 = 0.0
     x01_3 = zero_x
     x23_3 = zero_x
-    xbs_3 = 0.0
     xsc_3 = 0.0
 
     for b in range(b_start, b_end):
@@ -401,17 +376,16 @@ def trellis_fp16x2_gemv_kernel(
             exact_pow2, variable_rows, needs_w2,
         )  # fmt: skip
         xb_base = b * half_bs + g * 2
-        x01_0, x23_0, xbs_0, xsc_0 = _load_x_row_block(
-            x_u32_ptr, x_meta_ptr, m0, b, blocks_per_row, stride_xm, xb_base, g_valid, exact_pow2
+        x01_0, x23_0, xsc_0 = _load_x_row_block(
+            x_u32_ptr, x_scale_ptr, m0, b, blocks_per_row, stride_xm, xb_base, g_valid, exact_pow2
         )
         e0 = sc0 * xsc_0
         a0_0 += dot2_f32_f16(p23_a, x23_0, dot2_f32_f16_zero(p01_a, x01_0)) * e0
-        b0_0 += xbs_0 * e0
 
         if block_m >= 2:
-            x01_1, x23_1, xbs_1, xsc_1 = _load_x_row_block(
+            x01_1, x23_1, xsc_1 = _load_x_row_block(
                 x_u32_ptr,
-                x_meta_ptr,
+                x_scale_ptr,
                 m1,
                 b,
                 blocks_per_row,
@@ -422,11 +396,10 @@ def trellis_fp16x2_gemv_kernel(
             )
             e1 = sc0 * xsc_1
             a0_1 += dot2_f32_f16(p23_a, x23_1, dot2_f32_f16_zero(p01_a, x01_1)) * e1
-            b0_1 += xbs_1 * e1
         if block_m >= 3:
-            x01_2, x23_2, xbs_2, xsc_2 = _load_x_row_block(
+            x01_2, x23_2, xsc_2 = _load_x_row_block(
                 x_u32_ptr,
-                x_meta_ptr,
+                x_scale_ptr,
                 m2,
                 b,
                 blocks_per_row,
@@ -437,11 +410,10 @@ def trellis_fp16x2_gemv_kernel(
             )
             e2 = sc0 * xsc_2
             a0_2 += dot2_f32_f16(p23_a, x23_2, dot2_f32_f16_zero(p01_a, x01_2)) * e2
-            b0_2 += xbs_2 * e2
         if block_m >= 4:
-            x01_3, x23_3, xbs_3, xsc_3 = _load_x_row_block(
+            x01_3, x23_3, xsc_3 = _load_x_row_block(
                 x_u32_ptr,
-                x_meta_ptr,
+                x_scale_ptr,
                 m3,
                 b,
                 blocks_per_row,
@@ -452,7 +424,6 @@ def trellis_fp16x2_gemv_kernel(
             )
             e3 = sc0 * xsc_3
             a0_3 += dot2_f32_f16(p23_a, x23_3, dot2_f32_f16_zero(p01_a, x01_3)) * e3
-            b0_3 += xbs_3 * e3
 
         if block_n == 2:
             p01_b, p23_b, sc1 = _decode_fp16_row_block(
@@ -462,19 +433,15 @@ def trellis_fp16x2_gemv_kernel(
             )  # fmt: skip
             f0 = sc1 * xsc_0
             a1_0 += dot2_f32_f16(p23_b, x23_0, dot2_f32_f16_zero(p01_b, x01_0)) * f0
-            b1_0 += xbs_0 * f0
             if block_m >= 2:
                 f1 = sc1 * xsc_1
                 a1_1 += dot2_f32_f16(p23_b, x23_1, dot2_f32_f16_zero(p01_b, x01_1)) * f1
-                b1_1 += xbs_1 * f1
             if block_m >= 3:
                 f2 = sc1 * xsc_2
                 a1_2 += dot2_f32_f16(p23_b, x23_2, dot2_f32_f16_zero(p01_b, x01_2)) * f2
-                b1_2 += xbs_2 * f2
             if block_m >= 4:
                 f3 = sc1 * xsc_3
                 a1_3 += dot2_f32_f16(p23_b, x23_3, dot2_f32_f16_zero(p01_b, x01_3)) * f3
-                b1_3 += xbs_3 * f3
 
     rs0 = 1.0 if is_splitk else tl.load(rscale_ptr + pid_n, mask=n0_in, other=0.0)
     bi0 = (
@@ -482,53 +449,18 @@ def trellis_fp16x2_gemv_kernel(
         if (has_bias and not is_splitk)
         else 0.0
     )
-    _store_fp16_row(
-        a0_0, b0_0, out_ptr, rs0, bi0, m0, rows, out_features, pid_n, pid_k, n0_in, is_splitk
-    )
+    _store_fp16_row(a0_0, out_ptr, rs0, bi0, m0, rows, out_features, pid_n, pid_k, n0_in, is_splitk)
     if block_m >= 2:
         _store_fp16_row(
-            a0_1,
-            b0_1,
-            out_ptr,
-            rs0,
-            bi0,
-            m0 + 1,
-            rows,
-            out_features,
-            pid_n,
-            pid_k,
-            n0_in,
-            is_splitk,
+            a0_1, out_ptr, rs0, bi0, m0 + 1, rows, out_features, pid_n, pid_k, n0_in, is_splitk
         )
     if block_m >= 3:
         _store_fp16_row(
-            a0_2,
-            b0_2,
-            out_ptr,
-            rs0,
-            bi0,
-            m0 + 2,
-            rows,
-            out_features,
-            pid_n,
-            pid_k,
-            n0_in,
-            is_splitk,
+            a0_2, out_ptr, rs0, bi0, m0 + 2, rows, out_features, pid_n, pid_k, n0_in, is_splitk
         )
     if block_m >= 4:
         _store_fp16_row(
-            a0_3,
-            b0_3,
-            out_ptr,
-            rs0,
-            bi0,
-            m0 + 3,
-            rows,
-            out_features,
-            pid_n,
-            pid_k,
-            n0_in,
-            is_splitk,
+            a0_3, out_ptr, rs0, bi0, m0 + 3, rows, out_features, pid_n, pid_k, n0_in, is_splitk
         )
 
     if block_n == 2:
@@ -539,52 +471,19 @@ def trellis_fp16x2_gemv_kernel(
             else 0.0
         )
         _store_fp16_row(
-            a1_0, b1_0, out_ptr, rs1, bi1, m0, rows, out_features, n1, pid_k, n1_in, is_splitk
+            a1_0, out_ptr, rs1, bi1, m0, rows, out_features, n1, pid_k, n1_in, is_splitk
         )
         if block_m >= 2:
             _store_fp16_row(
-                a1_1,
-                b1_1,
-                out_ptr,
-                rs1,
-                bi1,
-                m0 + 1,
-                rows,
-                out_features,
-                n1,
-                pid_k,
-                n1_in,
-                is_splitk,
+                a1_1, out_ptr, rs1, bi1, m0 + 1, rows, out_features, n1, pid_k, n1_in, is_splitk
             )
         if block_m >= 3:
             _store_fp16_row(
-                a1_2,
-                b1_2,
-                out_ptr,
-                rs1,
-                bi1,
-                m0 + 2,
-                rows,
-                out_features,
-                n1,
-                pid_k,
-                n1_in,
-                is_splitk,
+                a1_2, out_ptr, rs1, bi1, m0 + 2, rows, out_features, n1, pid_k, n1_in, is_splitk
             )
         if block_m >= 4:
             _store_fp16_row(
-                a1_3,
-                b1_3,
-                out_ptr,
-                rs1,
-                bi1,
-                m0 + 3,
-                rows,
-                out_features,
-                n1,
-                pid_k,
-                n1_in,
-                is_splitk,
+                a1_3, out_ptr, rs1, bi1, m0 + 3, rows, out_features, n1, pid_k, n1_in, is_splitk
             )
 
 
@@ -679,7 +578,7 @@ def try_launch_a16_fp16(
     is_splitk = schedule.split_k > 1
     row_scale = scale.reshape(-1)
     x_f16 = torch.empty((rows, in_features), device=input_2d.device, dtype=torch.float16)
-    x_meta = torch.empty((rows, blocks_per_row, 2), device=input_2d.device, dtype=torch.float32)
+    x_scales = torch.empty((rows, blocks_per_row), device=input_2d.device, dtype=torch.float32)
     out_target = (
         torch.empty(
             (schedule.split_k, rows, out_features),
@@ -698,7 +597,7 @@ def try_launch_a16_fp16(
             rotate_pack_fp16_blocks_kernel[(rows * blocks_per_row,)](
                 input_2d,
                 x_f16,
-                x_meta,
+                x_scales,
                 in_features,
                 blocks_per_row,
                 block_size=block_size,
@@ -711,7 +610,7 @@ def try_launch_a16_fp16(
             pack_rotated_fp16_blocks_kernel[(rows * blocks_per_row,)](
                 x_rot,
                 x_f16,
-                x_meta,
+                x_scales,
                 in_features,
                 blocks_per_row,
                 block_size,
@@ -721,7 +620,7 @@ def try_launch_a16_fp16(
         row_offsets = compute_row_offsets(row_widths) if row_widths is not None else None
         trellis_fp16x2_gemv_kernel[grid](
             x_f16.view(torch.uint32),
-            x_meta.view(-1),
+            x_scales.view(-1),
             bitstreams.view(-1).view(torch.uint32),
             block_scales,
             row_scale,
@@ -792,7 +691,7 @@ def compile_fp16_gemv(
 
     signature: dict[str, str] = {
         "x_u32_ptr": "*u32",
-        "x_meta_ptr": "*fp32",
+        "x_scale_ptr": "*fp32",
         "bs_u32_ptr": "*u32",
         "bscale_u8_ptr": "*u8",
         "rscale_ptr": "*fp32",
@@ -825,7 +724,7 @@ def compile_fp16_gemv(
         (trellis_fp16x2_gemv_kernel.arg_names.index(name),): [["tt.divisibility", 16]]
         for name in (
             "x_u32_ptr",
-            "x_meta_ptr",
+            "x_scale_ptr",
             "bs_u32_ptr",
             "bscale_u8_ptr",
             "rscale_ptr",

@@ -140,7 +140,7 @@ def align16_u32(hi, lo, sh):
 
 @triton.jit
 def decode_fp16x2_pairs_packed32(w0, w1, rel0, d1, d2, d3):
-    """Extract 4 LE states from ``(w0, w1)`` and pack ``1024.0 + S`` as two ``fp16x2`` words."""
+    """Extract 4 LE states from ``(w0, w1)`` and unpack unbiased ``n_t = S - 510`` ``fp16x2``."""
     p01, p23, _, _ = tl.inline_asm_elementwise(
         asm="""
         v_alignbit_b32 $0, $5, $4, $6;
@@ -158,6 +158,8 @@ def decode_fp16x2_pairs_packed32(w0, w1, rel0, d1, d2, d3):
         v_sad_u8 $3, $3, 0, 0x6400;
         v_lshl_or_b32 $0, $2, 16, $0;
         v_lshl_or_b32 $1, $3, 16, $1;
+        v_pk_add_f16 $0, $0, 0xe5fee5fe;
+        v_pk_add_f16 $1, $1, 0xe5fee5fe;
         """,
         constraints="=&v,=&v,=&v,=&v,v,v,v,v,v,v",
         args=[w0, w1, rel0, d1, d2, d3],
@@ -170,7 +172,7 @@ def decode_fp16x2_pairs_packed32(w0, w1, rel0, d1, d2, d3):
 
 @triton.jit
 def decode_fp16x2_pairs_wide(st0, st1, st2, st3):
-    """Decode 4 already-extracted 16-bit states and pack ``1024.0 + S`` into ``fp16x2``."""
+    """Decode 4 extracted 16-bit states and unpack unbiased ``n_t = S - 510`` into ``fp16x2``."""
     p01, p23, _, _ = tl.inline_asm_elementwise(
         asm="""
         v_mul_u32_u24 $0, 0x9e3779, $4;
@@ -183,6 +185,8 @@ def decode_fp16x2_pairs_wide(st0, st1, st2, st3):
         v_sad_u8 $3, $3, 0, 0x6400;
         v_lshl_or_b32 $0, $2, 16, $0;
         v_lshl_or_b32 $1, $3, 16, $1;
+        v_pk_add_f16 $0, $0, 0xe5fee5fe;
+        v_pk_add_f16 $1, $1, 0xe5fee5fe;
         """,
         constraints="=&v,=&v,=&v,=&v,v,v,v,v",
         args=[st0, st1, st2, st3],

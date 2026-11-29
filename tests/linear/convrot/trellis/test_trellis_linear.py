@@ -1097,6 +1097,7 @@ def test_trellis_rdna4_fp16_gemv_compiles_without_spills(
     assert "v_mul_u32_u24" in amdgcn
     assert "v_sad_u8" in amdgcn
     assert "v_lshl_or_b32" in amdgcn
+    assert "v_pk_add_f16" in amdgcn
     if not variable_rows and (
         bytes_per_block is None or (bytes_per_block - 4) * 8 <= 5 * block_size
     ):
@@ -1497,6 +1498,55 @@ def test_gpu_rdna4_fp16_gemv_extreme_magnitudes_and_spike(
     rtol, atol = _tolerance(dtype)
     if mode == "large":
         atol *= 1e4
+    torch.testing.assert_close(actual.cpu(), expected, rtol=rtol, atol=atol)
+
+
+@pytest.mark.gpu
+@_gpu
+@pytest.mark.parametrize(
+    ("rows", "out_features", "in_features", "block_size", "group_size", "bytes_per_block"),
+    [
+        (1, 1, 16, 16, 16, 12),
+        (2, 3, 256, 256, 256, 132),
+    ],
+    ids=["bs16-exact-repro", "bs256-wide-block"],
+)
+def test_gpu_rdna4_fp16_gemv_large_bf16_unbiased_no_overflow(
+    rows: int,
+    out_features: int,
+    in_features: int,
+    block_size: int,
+    group_size: int,
+    bytes_per_block: int,
+) -> None:
+    blocks_per_row = in_features // block_size
+    bitstreams = torch.full(
+        (out_features, blocks_per_row, bytes_per_block), 0x44, dtype=torch.uint8
+    )
+    block_scales = torch.full((out_features, blocks_per_row), 0xF0, dtype=torch.uint8)
+    scale = torch.ones((out_features, 1), dtype=torch.float32)
+    weight = ConvRotTrellisTensor.from_quantized(
+        bitstreams.cuda(),
+        block_scales.cuda(),
+        scale.cuda(),
+        block_size=block_size,
+        group_size=group_size,
+        logical_dtype=torch.bfloat16,
+    )
+    x = torch.full((rows, in_features), float(2**114), dtype=torch.bfloat16, device="cuda")
+    actual = F.linear(x, weight)
+    expected = trellis_reference.linear_a16(
+        x.cpu(),
+        bitstreams,
+        block_scales,
+        scale,
+        None,
+        None,
+        block_size,
+        group_size,
+    )
+    assert torch.isfinite(actual).all()
+    rtol, atol = _tolerance(torch.bfloat16)
     torch.testing.assert_close(actual.cpu(), expected, rtol=rtol, atol=atol)
 
 
