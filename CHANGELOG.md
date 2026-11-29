@@ -7,6 +7,20 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Added
 
+- `piper_kernels.linear.convrot.trellis` (AMD RDNA4): added a fused `FP16×2` (`0x6400` +
+  `v_pk_add_f16` + `v_dot2_f32_f16`) continuous A16 GEMV path (`gfx1200`/`gfx1201`) for
+  `M <= 4` `F.linear` and `float16`/`bfloat16` `linear_a16` calls with `block_size >= 16`
+  and `block_size % 4 == 0` (covering uniform and variable-row bitstreams, both `needs_w2`
+  modes, non-power-of-two `block_size`, Split-K, lossless power-of-two per-block activation
+  scaling with in-register unbiased weight decoding prior to scale restoration, single-launch
+  fused ConvRot Hadamard + FP16 packing when `exact_pow2` and `block_size >= group_size`,
+  and `0` LDS / `num_warps=1` execution; measured `0.90x–1.66x` cold-L2 end-to-end across
+  tested `M = 1..4` shapes and up to `483 GB/s` / `1.66x` on LLM projections vs pre-PR FP32
+  GEMV on RX 9070 XT). Verified live on dual AMD Radeon RX 9070 XT (`gfx1201`, including
+  multi-GPU, `torch.compile`, and CUDA Graph capture/replay), CPU/`meta`, and offline
+  zero-spill compilation across `gfx1200`/`gfx1201`; live NVIDIA v3 execution, `gfx1200`
+  hardware, non-RDNA4 AMD GPUs, `tests/moe/`, multi-GPU NCCL, and Windows remain
+  unexercised locally.
 - `piper_kernels.compiler`: exposed generic FX schema-binding and metadata helpers
   (`schema_name`, `bind_arguments`, `bind_call`, `call_in_schema_order`,
   `argument_metadata`, `node_tensor_metadata`) alongside lazy `compile_options`,

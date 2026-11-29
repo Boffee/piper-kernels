@@ -1027,6 +1027,135 @@ def test_trellis_rdna4_gluon_w8a8_excludes_ineligible_configs(
     assert "gluon_w8a8" not in kernels
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="HIP compiler is Linux-only")
+@pytest.mark.parametrize("arch", ["gfx1200", "gfx1201"])
+@pytest.mark.parametrize(
+    (
+        "rows",
+        "out_features",
+        "input_features",
+        "block_size",
+        "bytes_per_block",
+        "input_dtype",
+        "bias_dtype",
+        "variable_rows",
+        "expect_splitk",
+    ),
+    [
+        (1, 512, 512, 256, 148, torch.bfloat16, torch.bfloat16, False, False),
+        (2, 129, 256, 16, 12, torch.float16, None, False, False),
+        (3, 256, 512, 64, 52, torch.bfloat16, torch.float32, False, False),
+        (4, 256, 384, 128, 72, torch.float16, torch.float16, False, False),
+        (4, 256, 2688, 224, None, torch.bfloat16, torch.bfloat16, False, False),
+        (2, 77, 400, 200, None, torch.bfloat16, None, True, False),
+        (4, 65, 65536, 256, 144, torch.bfloat16, torch.float32, False, True),
+    ],
+    ids=[
+        "m1-bs256-w1-bf16",
+        "m2-oddn-bs16-fp16-nobias",
+        "m3-bs64-w2-bf16-fp32bias",
+        "m4-bs128-w1-fp16",
+        "m4-bs224-nonpow2-bf16",
+        "m2-oddn-bs200-var-nobias",
+        "m4-n65-k65536-splitk",
+    ],
+)
+def test_trellis_rdna4_fp16_gemv_compiles_without_spills(
+    arch: str,
+    rows: int,
+    out_features: int,
+    input_features: int,
+    block_size: int,
+    bytes_per_block: int | None,
+    input_dtype: torch.dtype,
+    bias_dtype: torch.dtype | None,
+    variable_rows: bool,
+    expect_splitk: bool,
+) -> None:
+    kernels = _compile_and_assert_zero_spills(
+        GPUTarget("hip", arch, 32),
+        expect_splitk=expect_splitk,
+        rows=rows,
+        out_features=out_features,
+        input_features=input_features,
+        block_size=block_size,
+        input_dtype=input_dtype,
+        bias_dtype=bias_dtype,
+        variable_rows=variable_rows,
+        bytes_per_block=bytes_per_block,
+        num_sms=32,
+    )
+    assert "gemv_fp16" in kernels
+    amdgcn = kernels["gemv_fp16"].asm["amdgcn"]
+    sgpr_spill = re.search(r"\.sgpr_spill_count:\s*(\d+)", amdgcn)
+    assert sgpr_spill is not None, f"missing .sgpr_spill_count in {arch} gemv_fp16"
+    assert int(sgpr_spill.group(1)) == 0, f"{arch} gemv_fp16 spilled {sgpr_spill.group(1)} SGPRs"
+    lds = re.search(r"\.group_segment_fixed_size:\s*(\d+)", amdgcn)
+    assert lds is not None
+    assert int(lds.group(1)) == 0
+    assert "v_dot2_f32_f16" in amdgcn
+    assert "v_mul_u32_u24" in amdgcn
+    assert "v_sad_u8" in amdgcn
+    assert "v_lshl_or_b32" in amdgcn
+    assert "v_pk_add_f16" in amdgcn
+    if not variable_rows and (
+        bytes_per_block is None or (bytes_per_block - 4) * 8 <= 5 * block_size
+    ):
+        assert "v_alignbit_b32" in amdgcn
+        assert "v_bfe_u32" in amdgcn
+
+
+@pytest.mark.parametrize(
+    ("target", "input_dtype", "block_size"),
+    [
+        pytest.param(
+            GPUTarget("hip", "gfx1201", 32),
+            torch.float32,
+            256,
+            marks=pytest.mark.skipif(sys.platform != "linux", reason="HIP compiler is Linux-only"),
+            id="rdna4-fp32",
+        ),
+        pytest.param(
+            GPUTarget("hip", "gfx1201", 32),
+            torch.bfloat16,
+            17,
+            marks=pytest.mark.skipif(sys.platform != "linux", reason="HIP compiler is Linux-only"),
+            id="rdna4-bs17",
+        ),
+        pytest.param(
+            GPUTarget("hip", "gfx942", 64),
+            torch.bfloat16,
+            256,
+            marks=pytest.mark.skipif(sys.platform != "linux", reason="HIP compiler is Linux-only"),
+            id="cdna3-gfx942",
+        ),
+        pytest.param(
+            GPUTarget("cuda", 120, 32),
+            torch.bfloat16,
+            256,
+            id="cuda-120",
+        ),
+    ],
+)
+def test_trellis_rdna4_fp16_gemv_excludes_ineligible_configs(
+    target: GPUTarget,
+    input_dtype: torch.dtype,
+    block_size: int,
+) -> None:
+    kernels = compile_trellis_kernels(
+        target,
+        rows=2,
+        out_features=128,
+        input_features=block_size * 4 if block_size >= 64 else block_size * 3,
+        block_size=block_size,
+        input_dtype=input_dtype,
+        bias_dtype=input_dtype,
+        variable_rows=False,
+        num_sms=64,
+    )
+    assert "gemv_fp16" not in kernels
+
+
 # ---------------------------------------------------------------------------
 # Hardware GPU tests
 # ---------------------------------------------------------------------------
@@ -1213,6 +1342,210 @@ def test_gpu_sm120_aligned_a16_rates_var_and_splitk(
         block_size,
         group_size,
     )
+    rtol, atol = _tolerance(torch.bfloat16)
+    torch.testing.assert_close(actual.cpu(), expected, rtol=rtol, atol=atol)
+
+
+@pytest.mark.gpu
+@_gpu
+@pytest.mark.parametrize(
+    (
+        "rows",
+        "out_features",
+        "in_features",
+        "block_size",
+        "group_size",
+        "bytes_per_block",
+        "variable_rows",
+        "dtype",
+    ),
+    [
+        (1, 1, 64, 16, 16, 12, False, torch.float16),
+        (2, 63, 256, 64, 64, 52, False, torch.bfloat16),
+        (3, 65, 512, 128, 256, 72, False, torch.float16),
+        (4, 129, 768, 256, 64, 196, False, torch.bfloat16),
+        (2, 77, 400, 200, 16, None, True, torch.bfloat16),
+        (3, 65, 448, 224, 16, None, True, torch.float16),
+        (4, 129, 512, 256, 256, None, True, torch.bfloat16),
+        (1, 63, 448, 224, 16, None, False, torch.float16),
+    ],
+    ids=[
+        "m1-n1-bs16-w2-fp16",
+        "m2-n63-bs64-w2-bf16",
+        "m3-n65-bs128-gs256-w1-fp16",
+        "m4-n129-bs256-gs64-w2-bf16",
+        "m2-n77-bs200-var-bf16",
+        "m3-n65-bs224-var-fp16",
+        "m4-n129-bs256-var-bf16",
+        "m1-n63-bs224-uniform-fp16",
+    ],
+)
+def test_gpu_rdna4_fp16_gemv_edge_cases_match_reference(
+    rows: int,
+    out_features: int,
+    in_features: int,
+    block_size: int,
+    group_size: int,
+    bytes_per_block: int | None,
+    variable_rows: bool,
+    dtype: torch.dtype,
+) -> None:
+    row_widths = _variable_row_widths(out_features, block_size) if variable_rows else None
+    bitstreams, block_scales, scale, widths = _make_trellis_inputs(
+        out_features,
+        in_features,
+        block_size=block_size,
+        bytes_per_block=bytes_per_block,
+        row_widths=row_widths,
+        seed=560 + rows + out_features + block_size,
+    )
+    block_scales[0, 0] = 0
+    block_scales[-1, -1] = 255
+    weight = ConvRotTrellisTensor.from_quantized(
+        bitstreams.cuda(),
+        block_scales.cuda(),
+        scale.cuda(),
+        block_size=block_size,
+        group_size=group_size,
+        logical_dtype=dtype,
+        row_widths=None if widths is None else widths.cuda(),
+    )
+    torch.manual_seed(570 + rows)
+    x = torch.randn(rows, in_features, dtype=dtype, device="cuda") * 0.1
+    biases: list[torch.Tensor | None] = [
+        None,
+        torch.randn(out_features, dtype=dtype, device="cuda"),
+        torch.randn(out_features, dtype=torch.float32, device="cuda"),
+    ]
+    rtol, atol = _tolerance(dtype)
+    for active_bias in biases:
+        actual = F.linear(x, weight, active_bias)
+        expected = trellis_reference.linear_a16(
+            x.cpu(),
+            bitstreams,
+            block_scales,
+            scale,
+            widths,
+            None if active_bias is None else active_bias.cpu(),
+            block_size,
+            group_size,
+        )
+        torch.testing.assert_close(actual.cpu(), expected, rtol=rtol, atol=atol)
+
+
+@pytest.mark.gpu
+@_gpu
+@pytest.mark.parametrize(
+    ("mode", "rows", "out_features", "in_features", "dtype"),
+    [
+        ("zeros", 2, 65, 512, torch.bfloat16),
+        ("tiny", 2, 129, 512, torch.bfloat16),
+        ("large", 2, 129, 512, torch.bfloat16),
+        ("spike-k65536", 1, 65, 65536, torch.float16),
+    ],
+    ids=["zeros", "tiny-1e-6", "large-1e4", "spike-k65536"],
+)
+def test_gpu_rdna4_fp16_gemv_extreme_magnitudes_and_spike(
+    mode: str,
+    rows: int,
+    out_features: int,
+    in_features: int,
+    dtype: torch.dtype,
+) -> None:
+    block_size, group_size = 256, 256
+    bitstreams, block_scales, scale, _ = _make_trellis_inputs(
+        out_features,
+        in_features,
+        block_size=block_size,
+        bytes_per_block=148,
+        seed=580 + rows + out_features,
+    )
+    block_scales[0, 0] = 0
+    block_scales[-1, -1] = 255
+    weight = ConvRotTrellisTensor.from_quantized(
+        bitstreams.cuda(),
+        block_scales.cuda(),
+        scale.cuda(),
+        block_size=block_size,
+        group_size=group_size,
+        logical_dtype=dtype,
+    )
+    torch.manual_seed(590 + rows)
+    bias = torch.randn(out_features, dtype=dtype, device="cuda") * 0.1
+    if mode == "zeros":
+        x = torch.zeros(rows, in_features, dtype=dtype, device="cuda")
+    elif mode == "tiny":
+        x = torch.randn(rows, in_features, dtype=dtype, device="cuda") * 1e-6
+    elif mode == "large":
+        x = torch.randn(rows, in_features, dtype=dtype, device="cuda") * 1e4
+        bias = bias * 1e4
+    else:
+        x = torch.zeros(rows, in_features, dtype=dtype, device="cuda")
+        x[:, ::block_size] = 1.0
+
+    actual = F.linear(x, weight, bias)
+    expected = trellis_reference.linear_a16(
+        x.cpu(),
+        bitstreams,
+        block_scales,
+        scale,
+        None,
+        bias.cpu(),
+        block_size,
+        group_size,
+    )
+    assert torch.isfinite(actual).all()
+    rtol, atol = _tolerance(dtype)
+    if mode == "large":
+        atol *= 1e4
+    torch.testing.assert_close(actual.cpu(), expected, rtol=rtol, atol=atol)
+
+
+@pytest.mark.gpu
+@_gpu
+@pytest.mark.parametrize(
+    ("rows", "out_features", "in_features", "block_size", "group_size", "bytes_per_block"),
+    [
+        (1, 1, 16, 16, 16, 12),
+        (2, 3, 256, 256, 256, 132),
+    ],
+    ids=["bs16-exact-repro", "bs256-wide-block"],
+)
+def test_gpu_rdna4_fp16_gemv_large_bf16_unbiased_no_overflow(
+    rows: int,
+    out_features: int,
+    in_features: int,
+    block_size: int,
+    group_size: int,
+    bytes_per_block: int,
+) -> None:
+    blocks_per_row = in_features // block_size
+    bitstreams = torch.full(
+        (out_features, blocks_per_row, bytes_per_block), 0x44, dtype=torch.uint8
+    )
+    block_scales = torch.full((out_features, blocks_per_row), 0xF0, dtype=torch.uint8)
+    scale = torch.ones((out_features, 1), dtype=torch.float32)
+    weight = ConvRotTrellisTensor.from_quantized(
+        bitstreams.cuda(),
+        block_scales.cuda(),
+        scale.cuda(),
+        block_size=block_size,
+        group_size=group_size,
+        logical_dtype=torch.bfloat16,
+    )
+    x = torch.full((rows, in_features), float(2**114), dtype=torch.bfloat16, device="cuda")
+    actual = F.linear(x, weight)
+    expected = trellis_reference.linear_a16(
+        x.cpu(),
+        bitstreams,
+        block_scales,
+        scale,
+        None,
+        None,
+        block_size,
+        group_size,
+    )
+    assert torch.isfinite(actual).all()
     rtol, atol = _tolerance(torch.bfloat16)
     torch.testing.assert_close(actual.cpu(), expected, rtol=rtol, atol=atol)
 
@@ -1790,7 +2123,9 @@ def test_gpu_torch_compile_dynamic_single_graph(variable_rows: bool) -> None:
 @pytest.mark.gpu
 @_gpu
 @pytest.mark.parametrize("variable_rows", [False, True], ids=["uniform", "variable"])
-@pytest.mark.parametrize("rows", [1, 32, 64], ids=["gemv-m1", "prefill-m32", "prefill-m64"])
+@pytest.mark.parametrize(
+    "rows", [1, 4, 32, 64], ids=["gemv-m1", "gemv-m4", "prefill-m32", "prefill-m64"]
+)
 def test_gpu_cuda_graph_capture_and_replay(variable_rows: bool, rows: int) -> None:
     out_features, in_features, block_size, group_size = 128, 512, 256, 256
     row_widths = _variable_row_widths(out_features, block_size) if variable_rows else None

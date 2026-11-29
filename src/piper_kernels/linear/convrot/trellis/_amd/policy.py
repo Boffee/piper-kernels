@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+import torch
+
 from piper_kernels._triton.targets import GFX120X_ARCHITECTURES, AcceleratorTarget
 
 from .._policy import (
@@ -20,6 +22,54 @@ from .._policy import (
 RDNA4_GLUON_W8A8_MAX_ROWS = 64
 _RDNA4_LARGE_SCRATCH_MIN_ROWS = 256
 _RDNA4_LARGE_SCRATCH_MIN_IN_FEATURES = 8192
+
+
+@dataclass(frozen=True, slots=True)
+class Rdna4Fp16GemvSchedule:
+    """Resolved RDNA4 FP16x2 continuous A16 GEMV launch configuration."""
+
+    block_m: int
+    block_n: int
+    num_warps: int
+    split_k: int
+
+
+def select_fp16_gemv_schedule(
+    target: AcceleratorTarget,
+    num_sms: int,
+    rows: int,
+    *,
+    out_features: int,
+    in_features: int,
+    block_size: int,
+    bytes_per_block: int,
+    input_dtype: torch.dtype,
+    variable_rows: bool,
+) -> Rdna4Fp16GemvSchedule | None:
+    """Select the fused RDNA4 FP16x2 A16 GEMV schedule when eligible."""
+    if (
+        not target.is_hip_architecture(*GFX120X_ARCHITECTURES)
+        or input_dtype not in (torch.float16, torch.bfloat16)
+        or num_sms <= 0
+        or rows <= 0
+        or out_features <= 0
+        or in_features <= 0
+        or block_size < 16
+        or block_size % 4 != 0
+        or in_features % block_size != 0
+        or (not variable_rows and (bytes_per_block <= 0 or bytes_per_block % 4 != 0))
+        or rows * (in_features // 2) >= 2**31
+    ):
+        return None
+    block_m = min(rows, 4)
+    block_n = 1 if (variable_rows or out_features <= 1) else 2
+    blocks_per_row = in_features // block_size
+    effective_bytes = ((4 * block_size + 31) // 32) * 4 + 4 if variable_rows else bytes_per_block
+    weight_bytes = out_features * blocks_per_row * effective_bytes
+    split_k = select_generic_split_k(
+        num_sms, rows, out_features, blocks_per_row, weight_bytes, block_m, block_n=block_n
+    )
+    return Rdna4Fp16GemvSchedule(block_m=block_m, block_n=block_n, num_warps=1, split_k=split_k)
 
 
 @dataclass(frozen=True, slots=True)
@@ -119,7 +169,9 @@ def select_schedule(
 
 __all__ = [
     "RDNA4_GLUON_W8A8_MAX_ROWS",
+    "Rdna4Fp16GemvSchedule",
     "Rdna4GluonW8A8Schedule",
+    "select_fp16_gemv_schedule",
     "select_gluon_w8a8_schedule",
     "select_schedule",
     "w8a8_scratch_budget",

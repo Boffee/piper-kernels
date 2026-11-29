@@ -3,10 +3,12 @@
 Small batches (``M <= 4``) and all batch sizes on Triton GPUs without an
 optimized ConvRot INT8 W8A8 backend execute a fused in-register ``Trellis -> A16``
 Split-K GEMV kernel without materializing decoded INT8 weights or per-weight
-INT8 rounding. Larger batches with an INT8 backend rotate/quantize inputs once:
-eligible uniform RDNA4 workloads (``M = 5..64``) run a fused 1-stage Gluon LDS
-W8A8 WMMA kernel directly from Trellis bitstreams, while remaining shapes stream
-bounded scratch-decoded N chunks through ``ConvRotInt8`` W8A8 execution.
+INT8 rounding (using fused ``FP16x2`` ``0x6400`` + ``v_dot2_f32_f16`` on RDNA4
+for 16-bit inputs when ``block_size % 4 == 0``, and FP32 elsewhere). Larger batches
+with an INT8 backend rotate/quantize inputs once: eligible uniform RDNA4 workloads
+(``M = 5..64``) run a fused 1-stage Gluon LDS W8A8 WMMA kernel directly from Trellis
+bitstreams, while remaining shapes stream bounded scratch-decoded N chunks through
+``ConvRotInt8`` W8A8 execution.
 """
 
 # Triton's JIT launcher and constexpr options are not fully represented by its typing surface.
@@ -352,6 +354,24 @@ def linear_a16(
 
     input_2d = input.reshape(rows, in_features).contiguous()
     output = torch.empty((rows, out_features), device=input.device, dtype=input.dtype)
+    accel = AcceleratorTarget.from_device(input.device) if target is None else target
+    if accel.is_amd_hip:
+        from ._amd import gemv_fp16 as amd_gemv_fp16  # noqa: PLC0415
+
+        if amd_gemv_fp16.try_launch_a16_fp16(
+            input_2d,
+            bitstreams,
+            block_scales,
+            scale,
+            row_widths,
+            bias,
+            output,
+            block_size=block_size,
+            group_size=group_size,
+            target=accel,
+        ):
+            return output.reshape(*leading_shape, out_features)
+
     rotated = torch.empty((rows, in_features), device=input.device, dtype=torch.float32)
     rotate_input(input_2d, rotated, group_size, num_warps=4)
 
@@ -369,7 +389,6 @@ def linear_a16(
         bitstreams_ptr = bitstreams.view(-1)
 
     tile_steps = triton.next_power_of_2(block_size)
-    accel = AcceleratorTarget.from_device(input.device) if target is None else target
     schedule = select_schedule(
         accel,
         device_sm_count(input.device),
