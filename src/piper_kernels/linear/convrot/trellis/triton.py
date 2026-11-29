@@ -38,7 +38,12 @@ from piper_kernels.trellis.triton import (
 )
 from piper_kernels.weights.convrot.triton import rotate_input
 
-from ._policy import TRELLIS_DEFAULT_GEMV_MAX_ROWS, select_schedule, w8a8_scratch_budget
+from ._policy import (
+    TRELLIS_DEFAULT_GEMV_MAX_ROWS,
+    select_schedule,
+    w8a8_chunk_rows,
+    w8a8_scratch_budget,
+)
 
 REDUCE_BLOCK_N = 256
 _WRAP_GUARD_BYTES = tl.constexpr(WRAP_GUARD_BYTES)
@@ -519,13 +524,8 @@ def _linear_w8a8(
         ):
             return output.reshape(*leading_shape, out_features)
 
-    scratch_budget = w8a8_scratch_budget(resolved_target, rows, in_features)
-    raw_chunk_rows = max(1, scratch_budget // in_features)
-    chunk_align = 256 if raw_chunk_rows >= 256 else 128
-    if raw_chunk_rows < out_features and raw_chunk_rows >= chunk_align:
-        chunk_rows = (raw_chunk_rows // chunk_align) * chunk_align
-    else:
-        chunk_rows = min(out_features, raw_chunk_rows)
+    scratch_budget = w8a8_scratch_budget(resolved_target, rows, in_features, out_features)
+    chunk_rows = w8a8_chunk_rows(scratch_budget, out_features, in_features)
     q_scratch = torch.empty((chunk_rows, in_features), device=input.device, dtype=torch.int8)
     block_scales_u8 = block_scales
 

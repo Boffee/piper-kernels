@@ -106,6 +106,15 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- Optimized NVIDIA ConvRot Trellis v3 decoding, dense linear, and MoE execution: added a
+  PTX `packed32` 4-step decode primitive (`shf.r.clamp.b32 + 3× bfe.u32` with
+  `dp4a.s32.u32` for up to 5 bits/weight), tuned SM12x (`sm120`/`sm121`) dense A16 GEMV
+  and MoE A16 launch schedules (including Split-K tiling on `sm12x` MoE projections), and
+  raised the dense W8A8 and MoE prefill scratch budget to `64 MiB` on `sm120` where it
+  avoids extra decode chunks or unlocks `sm120` TMA tensor-core execution. Verified live
+  cold-L2 on RTX 5090 (`sm120`), CPU/`meta`, and offline zero-spill across `sm70`–`sm121`
+  and `gfx942`/`gfx1100`/`gfx1151`/`gfx1200`/`gfx1201`; live `sm121`, non-SM120 NVIDIA,
+  live AMD ROCm, multi-GPU NCCL, and Windows execution remain unexercised locally.
 - Replaced Triton K1024/V1024 preparation on AMD RDNA4 (`gfx1200`/`gfx1201`) with vectorized
   eight-warp Gluon kernels across dense `piper_attention`, chunked prefill tail
   quantization, `freeze_kv_chunks_`, and grouped `convrot_int8_piper` key projection,

@@ -824,13 +824,19 @@ def test_trellis_sm120_regimes_compile_without_spills(
         bytes_per_block=bytes_per_block,
         num_sms=170,
     )
-    assert "dp4a.s32.u32" in kernels["gemv"].asm["ptx"]
+    ptx = kernels["gemv"].asm["ptx"]
+    assert "dp4a.s32.u32" in ptx
+    if not variable_rows and (
+        bytes_per_block is None or (bytes_per_block - 4) * 8 <= 5 * block_size
+    ):
+        assert "shf.r.clamp.b32" in ptx
+        assert "bfe.u32" in ptx
     if (
         block_size == triton.next_power_of_2(block_size)
         and block_size % 4 == 0
         and input_features % 4 == 0
     ):
-        assert "ld.global.v4.b32" in kernels["gemv"].asm["ptx"]
+        assert "ld.global.v4.b32" in ptx
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="HIP compiler is Linux-only")
@@ -1812,8 +1818,9 @@ def test_gpu_large_batch_w8a8_prefill_matches_int8(
         (16, 9000, 4096),
         (1024, 9000, 4096),
         (256, 4096, 8448),
+        (512, 8192, 8192),
     ],
-    ids=["m16-32mib", "m1024-64mib", "m256-widek"],
+    ids=["m16-32mib", "m1024-64mib", "m256-widek", "m512-64mib-sm120"],
 )
 @pytest.mark.parametrize("variable_rows", [False, True], ids=["uniform", "variable"])
 def test_gpu_large_batch_w8a8_multi_chunk_matches_int8(

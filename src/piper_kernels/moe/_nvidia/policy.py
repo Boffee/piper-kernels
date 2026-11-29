@@ -23,6 +23,8 @@ from .._schedule import (
     PREFILL_NVFP4_W4A4_DENSE_THRESHOLD,
     TRELLIS_GEMV_BATCH_BLOCK_M,
     TRELLIS_GEMV_NUM_WARPS,
+    TRELLIS_LARGE_SCRATCH_BYTES,
+    TRELLIS_SCRATCH_BYTES,
     Int8LaunchSchedule,
     Nvfp4BatchedSchedule,
     Nvfp4M1Schedule,
@@ -174,16 +176,24 @@ def select_trellis_schedule(
 ) -> TrellisMoeSchedule:
     """Resolve NVIDIA ConvRot Trellis MoE GEMV schedule for ``target``."""
     del num_pairs, expected_slots
+    is_sm12x = target.is_sm12x
     block_m = TRELLIS_GEMV_BATCH_BLOCK_M if batched else 1
     return TrellisMoeSchedule(
         block_m=block_m,
-        block_n=1,
+        block_n=2 if is_sm12x else 1,
         num_warps=TRELLIS_GEMV_NUM_WARPS,
-        unroll_k=2 if (target.is_cuda_capability(12) and block_m == 1) else 1,
+        unroll_k=2 if is_sm12x else 1,
         use_dp4a=True,
         use_sad_u8=False,
         split_x_loads=False,
-        use_subtile_splitk=False,
+        use_subtile_splitk=is_sm12x,
+    )
+
+
+def trellis_prefill_scratch_bytes(target: AcceleratorTarget) -> int:
+    """Return bounded Trellis MoE prefill INT8 scratch budget matching target cache capacity."""
+    return (
+        TRELLIS_LARGE_SCRATCH_BYTES if target.is_cuda_capability(12, 0) else TRELLIS_SCRATCH_BYTES
     )
 
 

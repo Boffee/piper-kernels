@@ -14,6 +14,7 @@ import pytest
 import torch
 import triton
 from _accelerators import (
+    exact_sm120_available,
     forbid_triton_driver,
     mock_cuda_target,
     mock_rocm_target,
@@ -5659,6 +5660,13 @@ def test_offline_nvidia_trellis_compile_zero_spills(
             assert {"bucket", "trellis_reduce"}.issubset(compiled)
         else:
             assert "bucket" in compiled
+    if not variable_rows:
+        for name in ("trellis_decode", "trellis_gemv_up", "trellis_gemv_down"):
+            if name in compiled:
+                ptx = compiled[name].asm["ptx"]
+                assert "shf.r.clamp.b32" in ptx
+                assert "bfe.u32" in ptx
+                assert "dp4a.s32.u32" in ptx
 
 
 def _assert_amd_trellis_compiled_kernels(
@@ -6393,9 +6401,9 @@ def test_gpu_trellis_prefill_parity_and_multichunk(
         )
 
     if up_layout == "var1d" and down_layout == "var1d" and _INT8_MOE_GPU_AVAILABLE:
-        # 3 slots x 5632 x 2048 > 32 MiB decoded scratch forces multiple decode + GEMM windows.
+        # 6 slots x 5632 x 2048 = 66 MiB (> 64 MiB scratch) forces multiple decode + GEMM windows.
         w_multi = _make_trellis_moe_weights(
-            3,
+            6,
             2048,
             2816,
             group_size=64,
@@ -6405,7 +6413,7 @@ def test_gpu_trellis_prefill_parity_and_multichunk(
             seed=975,
         )
         x_m = torch.randn((24, 2048), device="cuda", dtype=torch.bfloat16)
-        ids_m = torch.randint(0, 3, (24, 2), device="cuda", dtype=torch.int64)
+        ids_m = torch.randint(0, 6, (24, 2), device="cuda", dtype=torch.int64)
         wts_m = torch.rand((24, 2), device="cuda", dtype=torch.bfloat16) + 0.1
         out_m, launches_m = _record_triton_launches(lambda: moe_ffn(x_m, w_multi, ids_m, wts_m))
         decode_launches = [name for name in launches_m if "decode_slots_int8_kernel" in name]
@@ -6480,7 +6488,7 @@ def test_gpu_trellis_prefill_intra_expert_row_windowing(
     down_layout: TrellisLayoutKind,
 ) -> None:
     torch.manual_seed(976 + int(up_layout == "var1d"))
-    # Single expert where up_gate=72 MiB and down=36 MiB both exceed the 32 MiB scratch cap.
+    # Single expert where up_gate=72 MiB (>64 MiB) and down=36 MiB (>32 MiB) trigger row windowing.
     weights = _make_trellis_moe_weights(
         1,
         4608,
@@ -6539,7 +6547,7 @@ def test_gpu_trellis_prefill_intra_expert_row_windowing(
         return
     assert len(decode_launches) > 2
     assert len(grouped_launches) == len(decode_launches)
-    assert peak_delta < 56 * 1024 * 1024
+    assert peak_delta < (88 if exact_sm120_available() else 56) * 1024 * 1024
     _assert_trellis_prefill_matches_oracle(actual, x, weights, topk_ids, topk_weights)
 
 

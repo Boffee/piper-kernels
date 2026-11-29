@@ -102,8 +102,26 @@ def default_w8a8_scratch_budget(rows: int) -> int:
     )
 
 
-def w8a8_scratch_budget(target: AcceleratorTarget, rows: int, in_features: int) -> int:
+def w8a8_chunk_rows(budget: int, out_features: int, in_features: int) -> int:
+    """Resolve aligned W8A8 output-row chunk height for ``budget``."""
+    raw = max(1, budget // in_features)
+    align = 256 if raw >= 256 else 128
+    if raw < out_features and raw >= align:
+        return (raw // align) * align
+    return min(out_features, raw)
+
+
+def w8a8_scratch_budget(
+    target: AcceleratorTarget,
+    rows: int,
+    in_features: int,
+    out_features: int | None = None,
+) -> int:
     """Return bounded Trellis W8A8 INT8 scratch decode budget matching target cache capacity."""
+    if target.is_nvidia_cuda:
+        from ._nvidia import policy as nvidia_policy  # noqa: PLC0415
+
+        return nvidia_policy.w8a8_scratch_budget(target, rows, in_features, out_features)
     if target.is_amd_hip:
         from ._amd import policy as amd_policy  # noqa: PLC0415
 
@@ -140,6 +158,7 @@ __all__ = [
     "TRELLIS_DEFAULT_GEMV_MAX_ROWS",
     "TRELLIS_DEFAULT_SCRATCH_DECODE_MAX_BYTES",
     "TRELLIS_LARGE_SCRATCH_DECODE_MAX_BYTES",
+    "TRELLIS_LARGE_SCRATCH_MIN_ROWS",
     "TRELLIS_SPLITK_MIN_WEIGHT_BYTES",
     "TrellisLinearSchedule",
     "default_w8a8_scratch_budget",
@@ -147,5 +166,6 @@ __all__ = [
     "select_generic_split_k",
     "select_schedule",
     "trellis_block_m",
+    "w8a8_chunk_rows",
     "w8a8_scratch_budget",
 ]

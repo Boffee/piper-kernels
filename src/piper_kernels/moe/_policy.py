@@ -60,3 +60,10 @@ def supports_trellis_int8_prefill(target: AcceleratorTarget) -> bool:
     if target.is_nvidia_cuda:
         return _nvidia_policy.supports_trellis_int8_prefill(target)
     return True
+
+
+def trellis_prefill_scratch_bytes(target: AcceleratorTarget) -> int:
+    """Return bounded Trellis MoE prefill INT8 scratch budget for ``target``."""
+    if target.is_nvidia_cuda:
+        return _nvidia_policy.trellis_prefill_scratch_bytes(target)
+    return _schedule.TRELLIS_SCRATCH_BYTES

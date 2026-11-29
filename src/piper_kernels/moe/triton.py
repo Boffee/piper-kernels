@@ -1125,15 +1125,14 @@ def _run_prefill_int8_proj(
         )
         return
 
+    scratch_bytes = _policy.trellis_prefill_scratch_bytes(ctx.target)
     slot_decoded_bytes = out_features * in_features
-    if slot_decoded_bytes <= _schedule.TRELLIS_SCRATCH_BYTES:
-        max_chunk_slots = min(
-            ctx.num_slots, _schedule.TRELLIS_SCRATCH_BYTES // max(1, slot_decoded_bytes)
-        )
+    if slot_decoded_bytes <= scratch_bytes:
+        max_chunk_slots = min(ctx.num_slots, scratch_bytes // max(1, slot_decoded_bytes))
         n_chunk = out_features
     else:
         max_chunk_slots = 1
-        raw_chunk_rows = max(1, _schedule.TRELLIS_SCRATCH_BYTES // max(1, in_features))
+        raw_chunk_rows = max(1, scratch_bytes // max(1, in_features))
         n_chunk = (
             (raw_chunk_rows // schedule.block_n) * schedule.block_n
             if raw_chunk_rows >= schedule.block_n
