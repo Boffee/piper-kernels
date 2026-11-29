@@ -60,7 +60,6 @@ def _compile_dense_kernel(
                 "key_scale_ptr",
                 "key_center_ptr",
                 "multiplier_ptr",
-                "log_scale_ptr",
                 "value_mean_ptr",
             ),
             "*fp32",

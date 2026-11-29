@@ -83,6 +83,14 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- Optimized AMD RDNA4 (`gfx1200`/`gfx1201`) dense `piper_attention` and frozen-pool
+  `piper_attention_decode` with fused-FMA probability byte packing, per-chunk LDS value-scale
+  staging (replacing materialized AMD value log-scale buffers with a 1-element placeholder
+  matching NVIDIA), and peeled D128 interior/boundary tile loops, while restoring
+  `(+inf) + (-inf) -> NaN` propagation in non-windowed frozen-pool decode. Verified live on
+  AMD RX 9070 XT (`gfx1201`), CPU/`meta`, and with zero VGPR/SGPR/scratch spills offline
+  across `gfx1200` and `gfx1201`; live `gfx1200`, NVIDIA CUDA, non-RDNA4 AMD, and Windows
+  execution remain unexercised locally.
 - `nvfp4_linear` and `convrot_nvfp4_linear`: consolidated ConvRot NVFP4 linear onto
   `nvfp4_linear(..., group_size=...)` (preserving
   `piper_kernels.linear.convrot.nvfp4.convrot_nvfp4_linear`), adding direct CPU W4A16

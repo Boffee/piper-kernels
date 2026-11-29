@@ -73,16 +73,14 @@ def test_launch_reuses_operands_and_logical_metadata_with_independent_outputs(mo
             context.key_scale,
             context.key_center,
             context.value_scale_multiplier,
-            context.value_log_scale,
             context.value_mean,
             output,
         )
         assert all(
-            actual is expected
-            for actual, expected in zip(args[:10], expected_operands, strict=True)
+            actual is expected for actual, expected in zip(args[:9], expected_operands, strict=True)
         )
-        assert args[10:21] == (0, 65, 0, 97, 128, 128, 6, 1, *output.stride()[:3])
-        assert args[21:23] == (3, 64)
+        assert args[9:20] == (0, 65, 0, 97, 128, 128, 6, 1, *output.stride()[:3])
+        assert args[20:22] == (3, 64)
 
 
 @pytest.mark.parametrize(
@@ -225,9 +223,9 @@ def test_query_windows_pass_local_and_global_offsets_and_output_strides(
     )
     ((grid, args, _kwargs),) = kernel.calls
     assert grid == ((resolved_rows + 63) // 64, 6, 2)
-    assert args[9] is output
-    assert args[10:13] == (start, resolved_rows, origin + start)
-    assert args[18:21] == output.stride()[:3]
+    assert args[8] is output
+    assert args[9:12] == (start, resolved_rows, origin + start)
+    assert args[17:20] == output.stride()[:3]
 
 
 @pytest.mark.parametrize(
