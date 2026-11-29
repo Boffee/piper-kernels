@@ -27,21 +27,19 @@ _TRITON_ALWAYS_COMPILE_ALLOWLIST = frozenset({"tests/_nvidia_resources.py"})
 
 # Legacy private piper_kernels imports in benchmarks/ (lower/delete on cleanup).
 _BENCHMARK_PRIVATE_IMPORT_MAX: dict[str, int] = {
-    "benchmarks/lib/suite_attention.py": 9,
-    "benchmarks/lib/suite_pipeline.py": 11,
-    "benchmarks/lib/suite_weights.py": 6,
+    "benchmarks/lib/suite_pipeline.py": 3,
     "benchmarks/tune_convrot_int8_linear.py": 2,
     "benchmarks/tune_piper_attention.py": 4,
     "benchmarks/tune_sage_attention_2pp.py": 2,
 }
 
 # Legacy private piper_kernels import totals in tests/ (lower as tests decouple).
-_MAX_TEST_PRIVATE_IMPORT_FILES = 129
-_MAX_TEST_PRIVATE_IMPORTS = 500
+_MAX_TEST_PRIVATE_IMPORT_FILES = 70
+_MAX_TEST_PRIVATE_IMPORTS = 196
 
 # Legacy private-global monkeypatch totals in tests/ (lower as tests decouple).
-_MAX_TEST_PRIVATE_MONKEYPATCH_FILES = 38
-_MAX_TEST_PRIVATE_MONKEYPATCHES = 154
+_MAX_TEST_PRIVATE_MONKEYPATCH_FILES = 9
+_MAX_TEST_PRIVATE_MONKEYPATCHES = 22
 
 _PASS_BASE_NAMES = frozenset(
     {
