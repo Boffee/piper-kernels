@@ -8,8 +8,8 @@ import torch
 from torch.fx.node import Argument
 
 from piper_kernels._distributed import _fx as distributed_fx
+from piper_kernels.compiler import bind_arguments, call_in_schema_order, node_tensor_metadata
 from piper_kernels.fusions.residual_updates import _graph as residual_graph
-from piper_kernels.linear import _compile_fx as linear_fx
 
 
 def _match_exclusive_projected_output(
@@ -26,7 +26,7 @@ def _match_exclusive_projected_output(
     )
     if set(producer.users) != {consumer}:
         return None
-    operands = linear_fx.bind_arguments(producer)
+    operands = bind_arguments(producer)
     if (
         operands is None
         or operands.get("comm_group_size") is not None
@@ -50,7 +50,7 @@ def _fold_attention_reduce_scatter_residual(
         return False
     base, reduce_scatter_match = residual_match
     matched = _match_exclusive_projected_output(reduce_scatter_match, output_op)
-    base_val = linear_fx.node_tensor_metadata(base)
+    base_val = node_tensor_metadata(base)
     if matched is None or base_val is None:
         return False
     producer, operands = matched
@@ -97,7 +97,7 @@ def _fold_attention_reduce_scatter_standalone(
         "comm_group_name": reduce_scatter_match.group_name,
     }
     with graph.inserting_before(wait_node):
-        replacement = linear_fx.call_in_schema_order(graph, output_op, values)
+        replacement = call_in_schema_order(graph, output_op, values)
     replacement.meta = wait_node.meta.copy()
     replacement.meta.pop("eager_input_vals", None)
     wait_node.replace_all_uses_with(replacement)

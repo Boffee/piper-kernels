@@ -7,8 +7,8 @@ from typing import Any, cast
 import torch
 from torch.fx.node import Argument, map_arg
 
-from piper_kernels.linear import _compile_fx as linear_fx
-from piper_kernels.linear import _preparation_sharing as sharing
+from piper_kernels._fx import ordered_tuple_output_producer, same_shape
+from piper_kernels.compiler import bind_arguments, bind_call, node_tensor_metadata
 from piper_kernels.linear.convrot.int8 import _backend as linear_backend
 from piper_kernels.linear.convrot.int8 import _compile_fx
 
@@ -36,7 +36,7 @@ _QUERY_PROJECTION_ARG_NAMES = (
 
 def _match_bhsd_transpose(node: torch.fx.Node) -> torch.fx.Node | None:
     """Match ``permute(x, [0, 2, 1, 3])`` or ``transpose(x, 1, 2)``."""
-    transpose = linear_fx.bind_call(node, _aten.transpose.int)
+    transpose = bind_call(node, _aten.transpose.int)
     if transpose is not None:
         source = transpose["self"]
         if isinstance(source, torch.fx.Node) and (transpose["dim0"], transpose["dim1"]) in (
@@ -45,7 +45,7 @@ def _match_bhsd_transpose(node: torch.fx.Node) -> torch.fx.Node | None:
         ):
             return source
         return None
-    permute = linear_fx.bind_call(node, _aten.permute.default)
+    permute = bind_call(node, _aten.permute.default)
     if (
         permute is not None
         and isinstance(permute["self"], torch.fx.Node)
@@ -63,7 +63,7 @@ def _attention_source(node: object) -> tuple[torch.fx.Node, dict[str, Argument]]
     while node.op == "call_function" and node.target in (*_RESHAPES, _aten.clone.default):
         if len(node.users) != 1:
             return None
-        bound = linear_fx.bind_arguments(node)
+        bound = bind_arguments(node)
         if bound is None or not isinstance(bound.get("self"), torch.fx.Node):
             return None
         node = bound["self"]
@@ -73,10 +73,17 @@ def _attention_source(node: object) -> tuple[torch.fx.Node, dict[str, Argument]]
     attention = _match_bhsd_transpose(node)
     if not isinstance(attention, torch.fx.Node) or len(attention.users) != 1:
         return None
-    attn_bound = linear_fx.bind_call(
+    attn_bound = bind_call(
         attention, torch.ops.piper_kernels.piper_attention_from_quantized.default
     )
     return None if attn_bound is None else (attention, attn_bound)
+
+
+def _require_node_metadata(node: torch.fx.Node) -> torch.Tensor | int | torch.SymInt:
+    value = node.meta.get("val")
+    if not isinstance(value, (torch.Tensor, int, torch.SymInt)):
+        raise ValueError("missing tensor or size metadata")
+    return value
 
 
 def _fused_arguments(linear: torch.fx.Node) -> tuple[tuple[Argument, ...], dict[str, Any]] | None:  # noqa: PLR0911, PLR0912
@@ -91,7 +98,7 @@ def _fused_arguments(linear: torch.fx.Node) -> tuple[tuple[Argument, ...], dict[
     qs = attn_bound["query_scale"]
     if not isinstance(q, torch.fx.Node) or not isinstance(qs, torch.fx.Node):
         return None
-    producer = linear_fx.ordered_tuple_output_producer(
+    producer = ordered_tuple_output_producer(
         (q, qs), torch.ops.piper_kernels.convrot_int8_piper_project_query.default
     )
     if (
@@ -100,19 +107,19 @@ def _fused_arguments(linear: torch.fx.Node) -> tuple[tuple[Argument, ...], dict[
         or any(set(node.users) != {attention} for node in (q, qs))
     ):
         return None
-    producer_bound = linear_fx.bind_arguments(producer)
+    producer_bound = bind_arguments(producer)
     if producer_bound is None:
         return None
-    input_value = sharing.tensor_metadata(bound.input)
-    attention_value = sharing.tensor_metadata(attention)
-    projected = sharing.tensor_metadata(linear)
+    input_value = node_tensor_metadata(bound.input)
+    attention_value = node_tensor_metadata(attention)
+    projected = node_tensor_metadata(linear)
     if input_value is None or attention_value is None or projected is None:
         return None
     if attention_value.ndim != 4 or input_value.ndim != 3 or projected.ndim != 3:
         return None
     batch, heads, sequence, head_dim = attention_value.shape
     expected = (batch, sequence, heads * head_dim)
-    if not linear_fx.same_shape(input_value.shape, expected):
+    if not same_shape(input_value.shape, expected):
         return None
     if (
         input_value.dtype is not attention_value.dtype
@@ -142,13 +149,13 @@ def _fused_arguments(linear: torch.fx.Node) -> tuple[tuple[Argument, ...], dict[
     )
     kwargs = {"head_dim": head_dim}
     try:
-        values = cast(tuple[Any, ...], map_arg(arguments, linear_fx.require_node_metadata))
+        values = cast(tuple[Any, ...], map_arg(arguments, _require_node_metadata))
         query_shape = output.DenseOutputOperands(*values, head_dim=head_dim).validate()
     except KeyError, TypeError, ValueError, RuntimeError:
         return None
-    if not linear_fx.same_shape(query_shape, attention_value.shape):
+    if not same_shape(query_shape, attention_value.shape):
         return None
-    if not linear_fx.same_shape(projected.shape, (batch, sequence, values[20].shape[0])):
+    if not same_shape(projected.shape, (batch, sequence, values[20].shape[0])):
         return None
     if linear_backend.select_linear_backend(input_value) is None:
         return None

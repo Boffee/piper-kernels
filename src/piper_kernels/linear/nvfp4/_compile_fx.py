@@ -6,8 +6,8 @@ from dataclasses import dataclass
 
 import torch
 
-from piper_kernels.linear import _compile_fx as linear_fx
-from piper_kernels.linear import _preparation_sharing as preparation_sharing
+from piper_kernels._fx import emit_tuple_result
+from piper_kernels.compiler import bind_call, node_tensor_metadata
 from piper_kernels.weights.convrot._rotation import validate_group_size
 
 from . import _validation
@@ -84,7 +84,7 @@ class SemanticLinearNodes:
     @classmethod
     def from_call(cls, node: torch.fx.Node) -> SemanticLinearNodes | None:
         """Parse schema-bound operands from one semantic-linear call node."""
-        bound = linear_fx.bind_call(node, torch.ops.piper_kernels.nvfp4_linear.default)
+        bound = bind_call(node, torch.ops.piper_kernels.nvfp4_linear.default)
         if bound is None or bound.get("weight_only") is True:
             return None
         return cls.from_values(
@@ -134,7 +134,7 @@ class PreparedLinearNodes:
     @classmethod
     def from_call(cls, node: torch.fx.Node) -> PreparedLinearNodes | None:
         """Parse schema-bound operands from one prepared-linear call node."""
-        bound = linear_fx.bind_call(node, torch.ops.piper_kernels.nvfp4_linear_prepared.default)
+        bound = bind_call(node, torch.ops.piper_kernels.nvfp4_linear_prepared.default)
         if bound is None:
             return None
         return cls._from_values(
@@ -166,21 +166,17 @@ class PreparedLinearNodes:
         )
 
 
-def _metadata(node: torch.fx.Node | None) -> torch.Tensor | None:
-    return None if node is None else preparation_sharing.tensor_metadata(node)
-
-
 def validated_semantic_linear(
     operands: SemanticLinearNodes,
     name: str,
 ) -> tuple[torch.Tensor, _validation.LinearShape] | None:
     """Validate semantic-linear FX metadata and return its input and logical shape."""
-    input_value = _metadata(operands.input)
-    weight_qdata = _metadata(operands.weight_qdata)
-    weight_scale = _metadata(operands.weight_scale)
-    weight_global = _metadata(operands.weight_per_tensor_scale)
-    activation_scale = _metadata(operands.activation_per_tensor_scale)
-    bias = _metadata(operands.bias)
+    input_value = node_tensor_metadata(operands.input)
+    weight_qdata = node_tensor_metadata(operands.weight_qdata)
+    weight_scale = node_tensor_metadata(operands.weight_scale)
+    weight_global = node_tensor_metadata(operands.weight_per_tensor_scale)
+    activation_scale = node_tensor_metadata(operands.activation_per_tensor_scale)
+    bias = node_tensor_metadata(operands.bias)
     if input_value is None or weight_qdata is None or weight_scale is None:
         return None
     if any(
@@ -222,13 +218,13 @@ def validated_prepared_linear(
     name: str,
 ) -> _validation.LinearShape | None:
     """Validate prepared-linear FX metadata and return its logical shape."""
-    input_qdata = _metadata(operands.input_qdata)
-    input_scale = _metadata(operands.input_scale)
-    input_global = _metadata(operands.input_per_tensor_scale)
-    weight_qdata = _metadata(operands.weight_qdata)
-    weight_scale = _metadata(operands.weight_scale)
-    weight_global = _metadata(operands.weight_per_tensor_scale)
-    bias = _metadata(operands.bias)
+    input_qdata = node_tensor_metadata(operands.input_qdata)
+    input_scale = node_tensor_metadata(operands.input_scale)
+    input_global = node_tensor_metadata(operands.input_per_tensor_scale)
+    weight_qdata = node_tensor_metadata(operands.weight_qdata)
+    weight_scale = node_tensor_metadata(operands.weight_scale)
+    weight_global = node_tensor_metadata(operands.weight_per_tensor_scale)
+    bias = node_tensor_metadata(operands.bias)
     if any(
         value is None
         for value in (input_qdata, input_scale, input_global, weight_qdata, weight_scale)
@@ -270,8 +266,8 @@ def emit_prepared_linear(
 ) -> torch.fx.Node:
     """Emit the prepared equivalent of one validated semantic linear."""
     input_qdata, input_scale, input_per_tensor_scale, leading_shape = prepared
-    input_value = preparation_sharing.tensor_metadata(operands.input)
-    weight_value = preparation_sharing.tensor_metadata(operands.weight_qdata)
+    input_value = node_tensor_metadata(operands.input)
+    weight_value = node_tensor_metadata(operands.weight_qdata)
     assert input_value is not None
     assert weight_value is not None
     projected = graph.call_function(
@@ -309,9 +305,9 @@ def emit_prepared_input(
     group_size: int | None = None,
 ) -> PreparedInputNodes:
     """Emit ordinary or ConvRot NVFP4 preparation with metadata on each tuple output."""
-    input_value = preparation_sharing.tensor_metadata(input_node)
+    input_value = node_tensor_metadata(input_node)
     assert input_value is not None
-    qdata, scale, global_scale = linear_fx.emit_tuple_result(
+    qdata, scale, global_scale = emit_tuple_result(
         graph,
         torch.ops.piper_kernels.nvfp4_prepare_input.default,
         (
@@ -323,7 +319,7 @@ def emit_prepared_input(
         ),
         prepared_input_metadata(
             input_value,
-            _metadata(activation_per_tensor_scale),
+            node_tensor_metadata(activation_per_tensor_scale),
             activation_fn,
             group_size=group_size,
         ),

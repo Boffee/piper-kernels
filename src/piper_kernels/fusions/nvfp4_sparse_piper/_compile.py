@@ -8,17 +8,18 @@ from typing import cast
 import torch
 from torch.fx.node import Argument
 
+from piper_kernels._fx import emit_tuple_result, same_dimension
 from piper_kernels.attention.kernels.sparse_piper import layout
 from piper_kernels.attention.sparse_piper_attention._contracts import (
     _MEAN_ROUTING,
     SUPPORTED_DTYPES,
     is_valid_routing_mode,
 )
+from piper_kernels.compiler import bind_call, node_tensor_metadata, schema_name
 from piper_kernels.fusions.attention import _residual_fold as residual_fold
 from piper_kernels.fusions.attention import _sparse_compile as sparse_piper_compile
-from piper_kernels.linear import _compile_fx as linear_compile_fx
-from piper_kernels.linear import _preparation_sharing as preparation_sharing
 from piper_kernels.linear import _projection_views as projection_views
+from piper_kernels.linear._compile_fx import coalesce_input_casts
 from piper_kernels.linear.nvfp4 import _chunking as nvfp4_chunking
 from piper_kernels.linear.nvfp4 import _compile_fx
 
@@ -59,24 +60,24 @@ def _parse_prepared_projection(  # noqa: PLR0911
     head_dim: int,
     name: str,
 ) -> _MatchedNvfp4Projection | None:
-    reshape_bound = linear_compile_fx.bind_call(node, _aten.reshape.default)
+    reshape_bound = bind_call(node, _aten.reshape.default)
     if reshape_bound is None:
         return None
     prepared_node = reshape_bound["self"]
     if (
         not isinstance(prepared_node, torch.fx.Node)
         or len(prepared_node.users) != 1
-        or linear_compile_fx.schema_name(prepared_node) != _NVFP4_LINEAR_PREPARED
+        or schema_name(prepared_node) != _NVFP4_LINEAR_PREPARED
     ):
         return None
     operands = _compile_fx.PreparedLinearNodes.from_call(prepared_node)
     if operands is None or operands.logical_dtype not in SUPPORTED_DTYPES:
         return None
-    input_qdata = preparation_sharing.tensor_metadata(operands.input_qdata)
-    input_scale = preparation_sharing.tensor_metadata(operands.input_scale)
-    input_global = preparation_sharing.tensor_metadata(operands.input_per_tensor_scale)
-    weight = preparation_sharing.tensor_metadata(operands.weight_qdata)
-    weight_scale = preparation_sharing.tensor_metadata(operands.weight_scale)
+    input_qdata = node_tensor_metadata(operands.input_qdata)
+    input_scale = node_tensor_metadata(operands.input_scale)
+    input_global = node_tensor_metadata(operands.input_per_tensor_scale)
+    weight = node_tensor_metadata(operands.weight_qdata)
+    weight_scale = node_tensor_metadata(operands.weight_scale)
     global_valid, global_scale = sparse_piper_compile.optional_tensor_metadata(
         operands.weight_per_tensor_scale
     )
@@ -118,8 +119,7 @@ def _parse_prepared_projection(  # noqa: PLR0911
         or len(linear_shape) != 3
         or sparse_piper_compile.static_int(linear_shape[0]) != 1
         or linear_sequence_length is None
-        or preparation_sharing.dimension_key(linear_sequence_length)
-        != preparation_sharing.dimension_key(sequence_length)
+        or not same_dimension(linear_sequence_length, sequence_length)
         or sparse_piper_compile.static_int(linear_shape[2]) != output_features
     ):
         return None
@@ -137,7 +137,7 @@ def _parse_semantic_projection(
     head_dim: int,
     name: str,
 ) -> _MatchedNvfp4Projection | None:
-    if linear_compile_fx.schema_name(node) != _NVFP4_LINEAR:
+    if schema_name(node) != _NVFP4_LINEAR:
         return None
     linear = _compile_fx.SemanticLinearNodes.from_call(node)
     if linear is None:
@@ -204,8 +204,7 @@ def _match_projection(node: torch.fx.Node) -> _MatchedProjection | None:  # noqa
     heads = q_proj.heads
     device = q_proj.device
     if any(
-        preparation_sharing.dimension_key(proj.sequence_length)
-        != preparation_sharing.dimension_key(sequence_length)
+        not same_dimension(proj.sequence_length, sequence_length)
         or proj.heads != heads
         or proj.device != device
         for proj in (k_proj, v_proj)
@@ -287,8 +286,8 @@ def _prepare_semantic_coarse_gate(
     assert isinstance(input_qdata, torch.fx.Node)
     assert isinstance(input_scale, torch.fx.Node)
     assert isinstance(input_per_tensor_scale, torch.fx.Node)
-    input_value = preparation_sharing.tensor_metadata(parsed.semantic.input)
-    weight_value = preparation_sharing.tensor_metadata(parsed.semantic.weight_qdata)
+    input_value = node_tensor_metadata(parsed.semantic.input)
+    weight_value = node_tensor_metadata(parsed.semantic.weight_qdata)
     assert input_value is not None
     assert weight_value is not None
     prepared_linear = graph.call_function(
@@ -326,7 +325,7 @@ def _replace_projection(graph: torch.fx.Graph, match: _MatchedProjection) -> Non
     logical_sequence_length = sparse_piper_compile.integer_scalar_argument(attention_shape[1])
     assert logical_sequence_length is not None
     block_length_arguments = () if matched.block_lengths is None else (matched.block_lengths,)
-    output_value = preparation_sharing.tensor_metadata(original)
+    output_value = node_tensor_metadata(original)
     assert output_value is not None
     query_values, key_values, value_values = sparse_piper_compile.sparse_projection_metadata(
         output_value,
@@ -345,7 +344,7 @@ def _replace_projection(graph: torch.fx.Graph, match: _MatchedProjection) -> Non
         prepared_coarse_gate = _prepare_semantic_coarse_gate(
             graph, matched.coarse_gate, head_dim, preparations
         )
-        query_nodes = linear_compile_fx.emit_tuple_result(
+        query_nodes = emit_tuple_result(
             graph,
             torch.ops.piper_kernels.nvfp4_sparse_piper_project_query.default,
             (
@@ -362,7 +361,7 @@ def _replace_projection(graph: torch.fx.Graph, match: _MatchedProjection) -> Non
             query_values,
             kwargs={"head_dim": head_dim},
         )
-        key_nodes = linear_compile_fx.emit_tuple_result(
+        key_nodes = emit_tuple_result(
             graph,
             torch.ops.piper_kernels.nvfp4_sparse_piper_project_key.default,
             (
@@ -378,7 +377,7 @@ def _replace_projection(graph: torch.fx.Graph, match: _MatchedProjection) -> Non
             key_values,
             kwargs={"head_dim": head_dim},
         )
-        value_nodes = linear_compile_fx.emit_tuple_result(
+        value_nodes = emit_tuple_result(
             graph,
             torch.ops.piper_kernels.nvfp4_sparse_piper_project_value.default,
             (*v_storage, nvfp4_chunking.DEFAULT_CHUNK_ROWS, *block_length_arguments),
@@ -403,7 +402,7 @@ def _fold_projection(graph: torch.fx.Graph) -> bool:
 def fold_sparse_attention(graph: torch.fx.Graph) -> bool:
     """Fold NVFP4 / ConvRot NVFP4 sparse-Piper projections, outputs, and residual adds."""
     changed = projection_views.normalize_projection_views(graph)
-    changed = linear_compile_fx.coalesce_input_casts(graph) or changed
+    changed = coalesce_input_casts(graph) or changed
     changed = _fold_projection(graph) or changed
     changed = _output_compile._fold_attention_output(graph) or changed
     post_changed = residual_fold.fold_residual_adds(

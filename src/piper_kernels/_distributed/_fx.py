@@ -14,7 +14,14 @@ from typing import cast
 import torch
 from torch.fx.node import Argument
 
+from piper_kernels._fx import same_dimension, same_shape
 from piper_kernels._triton import runtime
+from piper_kernels.compiler import (
+    argument_metadata,
+    bind_arguments,
+    bind_call,
+    node_tensor_metadata,
+)
 
 _c10d = torch.ops._c10d_functional
 _aten = torch.ops.aten
@@ -61,9 +68,7 @@ def _is_contiguous_3d_device_tensor(value: torch.Tensor | None) -> bool:
 def _bind_reshape(node: torch.fx.Node) -> tuple[torch.fx.Node, Argument] | None:
     if node.op != "call_function" or node.target not in _RESHAPE_TARGETS:
         return None
-    from piper_kernels.linear import _compile_fx as linear_fx  # noqa: PLC0415
-
-    bound = linear_fx.bind_arguments(node)
+    bound = bind_arguments(node)
     if bound is None:
         return None
     source = bound.get("self")
@@ -136,9 +141,7 @@ def _match_split_getitems(
         seen_getitems.add(cast(torch.fx.Node, item))
     if split_node is None or set(split_node.users) != seen_getitems:
         return None
-    from piper_kernels.linear import _compile_fx as linear_fx  # noqa: PLC0415
-
-    split_bound = linear_fx.bind_call(split_node, _aten.split.Tensor)
+    split_bound = bind_call(split_node, _aten.split.Tensor)
     if split_bound is None:
         return None
     source = split_bound["self"]
@@ -163,8 +166,6 @@ def _match_all_gather_view(
     ]
     | None
 ):
-    from piper_kernels.linear import _compile_fx as linear_fx  # noqa: PLC0415
-
     reshaped = _bind_reshape(node)
     if reshaped is not None:
         wait_node, shape_arg = reshaped
@@ -172,13 +173,13 @@ def _match_all_gather_view(
             shape_arg[1] if isinstance(shape_arg, (list, tuple)) and len(shape_arg) == 3 else None
         )
         if (
-            linear_fx.same_dimension(output_value.shape[0], 1)
+            same_dimension(output_value.shape[0], 1)
             and isinstance(sequence_expr, (torch.fx.Node, int))
             and not isinstance(sequence_expr, bool)
         ):
             return (wait_node, None, None, sequence_expr)
         return None
-    cat_bound = linear_fx.bind_call(node, _aten.cat.default)
+    cat_bound = bind_call(node, _aten.cat.default)
     cat_items = cat_bound["tensors"] if cat_bound is not None and cat_bound["dim"] == 1 else None
     if not isinstance(cat_items, (list, tuple)) or len(cat_items) < 2:
         return None
@@ -192,13 +193,11 @@ def _match_all_gather_view(
 def _match_all_gather_wait(
     wait_node: torch.fx.Node,
 ) -> tuple[torch.fx.Node, torch.fx.Node, int, str] | None:
-    from piper_kernels.linear import _compile_fx as linear_fx  # noqa: PLC0415
-
-    wait_bound = linear_fx.bind_call(wait_node, _WAIT_TENSOR)
+    wait_bound = bind_call(wait_node, _WAIT_TENSOR)
     if wait_bound is None or len(wait_node.users) != 1:
         return None
     all_gather_node = wait_bound["tensor"]
-    ag_bound = linear_fx.bind_call(all_gather_node, _ALL_GATHER)
+    ag_bound = bind_call(all_gather_node, _ALL_GATHER)
     if (
         ag_bound is None
         or not isinstance(all_gather_node, torch.fx.Node)
@@ -219,9 +218,7 @@ def _match_all_gather_wait(
 
 def match_sequence_all_gather(node: torch.fx.Node) -> SequenceAllGatherMatch | None:
     """Match DTensor ``Shard(1) -> Replicate()`` reconstructing ``[B, W * T_local, H]``."""
-    from piper_kernels.linear import _compile_fx as linear_fx  # noqa: PLC0415
-
-    output_value = linear_fx.node_tensor_metadata(node)
+    output_value = node_tensor_metadata(node)
     if node.op != "call_function" or not _is_contiguous_3d_device_tensor(output_value):
         return None
     assert output_value is not None
@@ -236,8 +233,8 @@ def match_sequence_all_gather(node: torch.fx.Node) -> SequenceAllGatherMatch | N
         return None
     all_gather_node, input_node, group_size, group_name = wait_match
 
-    input_value = linear_fx.node_tensor_metadata(input_node)
-    wait_value = linear_fx.node_tensor_metadata(wait_node)
+    input_value = node_tensor_metadata(input_node)
+    wait_value = node_tensor_metadata(wait_node)
     if (
         not _is_contiguous_3d_device_tensor(input_value)
         or wait_value is None
@@ -248,16 +245,16 @@ def match_sequence_all_gather(node: torch.fx.Node) -> SequenceAllGatherMatch | N
         return None
 
     batch, local_sequence, hidden = input_value.shape
-    shapes_ok = linear_fx.same_shape(
+    shapes_ok = same_shape(
         wait_value.shape, (batch * group_size, local_sequence, hidden)
-    ) and linear_fx.same_shape(output_value.shape, (batch, local_sequence * group_size, hidden))
+    ) and same_shape(output_value.shape, (batch, local_sequence * group_size, hidden))
     if split_node is not None:
-        batch_val = linear_fx.argument_metadata(batch_split_arg)
+        batch_val = argument_metadata(batch_split_arg)
         shapes_ok = (
             shapes_ok
             and isinstance(batch_val, (int, torch.SymInt))
             and not isinstance(batch_val, bool)
-            and linear_fx.same_dimension(batch_val, batch)
+            and same_dimension(batch_val, batch)
         )
     if not shapes_ok:
         return None
@@ -280,9 +277,7 @@ def _match_reduce_scatter_repack(
     group_size: int,
     output_value: torch.Tensor,
 ) -> tuple[torch.fx.Node, torch.fx.Node | None, torch.fx.Node | None] | None:
-    from piper_kernels.linear import _compile_fx as linear_fx  # noqa: PLC0415
-
-    cat_bound = linear_fx.bind_call(repack_node, _aten.cat.default)
+    cat_bound = bind_call(repack_node, _aten.cat.default)
     if (
         cat_bound is not None
         and cat_bound["dim"] == 0
@@ -297,7 +292,7 @@ def _match_reduce_scatter_repack(
         return source, split_node, repack_node
 
     reshaped = _bind_reshape(repack_node)
-    if reshaped is not None and linear_fx.same_dimension(output_value.shape[0], 1):
+    if reshaped is not None and same_dimension(output_value.shape[0], 1):
         return reshaped[0], None, None
     return None
 
@@ -305,13 +300,11 @@ def _match_reduce_scatter_repack(
 def _match_reduce_scatter_wait(
     wait_node: torch.fx.Node,
 ) -> tuple[torch.fx.Node, torch.fx.Node, int, str, torch.Tensor] | None:
-    from piper_kernels.linear import _compile_fx as linear_fx  # noqa: PLC0415
-
-    wait_bound = linear_fx.bind_call(wait_node, _WAIT_TENSOR)
+    wait_bound = bind_call(wait_node, _WAIT_TENSOR)
     if wait_bound is None:
         return None
     reduce_scatter_node = wait_bound["tensor"]
-    rs_bound = linear_fx.bind_call(reduce_scatter_node, _REDUCE_SCATTER)
+    rs_bound = bind_call(reduce_scatter_node, _REDUCE_SCATTER)
     if (
         rs_bound is None
         or not isinstance(reduce_scatter_node, torch.fx.Node)
@@ -322,7 +315,7 @@ def _match_reduce_scatter_wait(
     reduce_op = rs_bound["reduce_op"]
     group_size = _static_group_size(rs_bound["group_size"])
     group_name = rs_bound["group_name"]
-    output_value = linear_fx.node_tensor_metadata(wait_node)
+    output_value = node_tensor_metadata(wait_node)
     if (
         not isinstance(repack_node, torch.fx.Node)
         or reduce_op != "sum"
@@ -338,8 +331,6 @@ def _match_reduce_scatter_wait(
 
 def match_sequence_reduce_scatter(wait_node: torch.fx.Node) -> SequenceReduceScatterMatch | None:
     """Match DTensor ``Partial('sum') -> Shard(1)`` reducing ``[B, W * T_local, H]``."""
-    from piper_kernels.linear import _compile_fx as linear_fx  # noqa: PLC0415
-
     wait_match = _match_reduce_scatter_wait(wait_node)
     if wait_match is None:
         return None
@@ -350,8 +341,8 @@ def match_sequence_reduce_scatter(wait_node: torch.fx.Node) -> SequenceReduceSca
         return None
     input_node, split_node, cat_node = repack_match
 
-    input_value = linear_fx.node_tensor_metadata(input_node)
-    repack_value = linear_fx.node_tensor_metadata(repack_node)
+    input_value = node_tensor_metadata(input_node)
+    repack_value = node_tensor_metadata(repack_node)
     if (
         not _is_contiguous_3d_device_tensor(input_value)
         or repack_value is None
@@ -363,8 +354,8 @@ def match_sequence_reduce_scatter(wait_node: torch.fx.Node) -> SequenceReduceSca
 
     batch, local_sequence, hidden = output_value.shape
     if not (
-        linear_fx.same_shape(input_value.shape, (batch, local_sequence * group_size, hidden))
-        and linear_fx.same_shape(repack_value.shape, (batch * group_size, local_sequence, hidden))
+        same_shape(input_value.shape, (batch, local_sequence * group_size, hidden))
+        and same_shape(repack_value.shape, (batch * group_size, local_sequence, hidden))
     ):
         return None
 
@@ -442,15 +433,13 @@ def collect_sym_size_users(
     consumer_node: torch.fx.Node,
 ) -> list[torch.fx.Node] | None:
     """Verify ``gathered_node`` only feeds ``consumer_node`` and valid 3-D ``aten.sym_size.int``."""
-    from piper_kernels.linear import _compile_fx as linear_fx  # noqa: PLC0415
-
     sym_size_users: list[torch.fx.Node] = []
     saw_consumer = False
     for user in gathered_node.users:
         if user is consumer_node:
             saw_consumer = True
             continue
-        sym_bound = linear_fx.bind_call(user, _aten.sym_size.int)
+        sym_bound = bind_call(user, _aten.sym_size.int)
         if (
             sym_bound is not None
             and sym_bound["self"] is gathered_node
@@ -495,12 +484,10 @@ def rewrite_sym_size_users(
     """Rewrite ``aten.sym_size.int(all_gather_output, dim)`` users to read ``input_node``."""
     if not sym_size_users:
         return
-    from piper_kernels.linear import _compile_fx as linear_fx  # noqa: PLC0415
-
     positions = {node: idx for idx, node in enumerate(graph.nodes)}
     full_sequence_arg = all_gather_match.full_sequence_arg
     for sym_user in sym_size_users:
-        sym_bound = linear_fx.bind_call(sym_user, _aten.sym_size.int)
+        sym_bound = bind_call(sym_user, _aten.sym_size.int)
         assert sym_bound is not None
         raw_dim = cast(int, sym_bound["dim"])
         dim = raw_dim % 3

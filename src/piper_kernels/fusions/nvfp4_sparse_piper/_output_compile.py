@@ -7,11 +7,11 @@ from dataclasses import dataclass
 import torch
 from torch.fx.node import Argument
 
+from piper_kernels._fx import same_dimension
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.attention.sparse_piper_attention._contracts import SUPPORTED_DTYPES
+from piper_kernels.compiler import bind_arguments, node_tensor_metadata, schema_name
 from piper_kernels.fusions.attention import _sparse_compile as sparse_piper_compile
-from piper_kernels.linear import _compile_fx as linear_fx
-from piper_kernels.linear import _preparation_sharing as preparation_sharing
 from piper_kernels.linear.nvfp4 import _compile_fx
 from piper_kernels.linear.nvfp4 import _ops as nvfp4_ops  # noqa: F401 - registers nvfp4_linear
 from piper_kernels.linear.nvfp4 import _validation as nvfp4_validation
@@ -63,15 +63,15 @@ def _prepared_gate_projection(
         operands,
         "fused sparse Piper NVFP4 compiler gate",
     )
-    gate_value = preparation_sharing.tensor_metadata(gate)
+    gate_value = node_tensor_metadata(gate)
     if (
         shape is None
         or gate_value is None
         or gate_value.ndim != 4
         or gate_value.dtype not in SUPPORTED_DTYPES
         or gate_value.shape[0] != 1
-        or not sparse_piper_compile.same_dimension(gate_value.shape[1], shape.rows)
-        or not sparse_piper_compile.same_dimension(
+        or not same_dimension(gate_value.shape[1], shape.rows)
+        or not same_dimension(
             gate_value.shape[2] * gate_value.shape[3],
             shape.output_features,
         )
@@ -100,8 +100,8 @@ def _valid_attention_output_metadata(
         weight_scale_node, torch.fx.Node
     ):
         return None
-    weight_qdata = preparation_sharing.tensor_metadata(weight_qdata_node)
-    weight_scale = preparation_sharing.tensor_metadata(weight_scale_node)
+    weight_qdata = node_tensor_metadata(weight_qdata_node)
+    weight_scale = node_tensor_metadata(weight_scale_node)
     weight_global_valid, weight_global = sparse_piper_compile.optional_tensor_metadata(
         linear_args["weight_per_tensor_scale"]
     )
@@ -148,9 +148,9 @@ def _valid_attention_output_metadata(
 
 def _match_attention_output(linear_node: torch.fx.Node) -> _MatchedAttentionOutput | None:  # noqa: PLR0911
     """Anchor-match one attention -> reshape -> (ConvRot) NVFP4 linear region."""
-    if linear_fx.schema_name(linear_node) != _NVFP4_LINEAR:
+    if schema_name(linear_node) != _NVFP4_LINEAR:
         return None
-    linear_args = linear_fx.bind_arguments(linear_node)
+    linear_args = bind_arguments(linear_node)
     if linear_args is None or linear_args.get("weight_only") is True:
         return None
 

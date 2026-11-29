@@ -30,14 +30,14 @@ def supports_residual_add(
     int64 row index per ``base`` row. Symbolic sizes are compared without adding shape
     guards.
     """
-    from piper_kernels.linear import _compile_fx as linear_fx  # noqa: PLC0415
+    from piper_kernels._fx import same_dimension, same_shape  # noqa: PLC0415
 
     if base.ndim < 1 or not base.dtype.is_floating_point:
         return False
     rows = math.prod(base.shape[:-1])
     return bool(
         all(
-            linear_fx.same_shape(value.shape, base.shape)
+            same_shape(value.shape, base.shape)
             and value.dtype is base.dtype
             and value.device == base.device
             and value.layout is torch.strided
@@ -50,13 +50,13 @@ def supports_residual_add(
         and gate.device == base.device
         and gate.layout is torch.strided
         and gate.stride(-1) == 1
-        and linear_fx.same_dimension(gate.shape[-1], base.shape[-1])
+        and same_dimension(gate.shape[-1], base.shape[-1])
         and indices.ndim == 1
         and indices.dtype in (torch.int32, torch.int64)
         and indices.device == base.device
         and indices.layout is torch.strided
         and indices.is_contiguous()
-        and linear_fx.same_dimension(indices.numel(), rows)
+        and same_dimension(indices.numel(), rows)
         and runtime.supports_device(base.device)
     )
 

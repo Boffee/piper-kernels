@@ -10,8 +10,8 @@ from torch.fx.node import Argument
 
 from piper_kernels._distributed import _fx as distributed_fx
 from piper_kernels.attention.kernels.sparse_piper.layout import ValueFormat
+from piper_kernels.compiler import bind_arguments, call_in_schema_order
 from piper_kernels.fusions.attention import _distributed_fold as distributed_fold
-from piper_kernels.linear import _compile_fx as linear_fx
 from piper_kernels.linear.convrot.int8 import _compile_fx
 
 from . import kv_gather as kv_gather_operators  # noqa: F401 - registers distributed KV gather
@@ -63,8 +63,8 @@ def _find_exclusive_kv_pair(
                 and user not in (key_node, value_node)
             ):
                 return None
-    key_operands = linear_fx.bind_arguments(key_node)
-    value_operands = linear_fx.bind_arguments(value_node)
+    key_operands = bind_arguments(key_node)
+    value_operands = bind_arguments(value_node)
     if key_operands is None or value_operands is None:
         return None
     if (
@@ -232,7 +232,7 @@ def _fold_one_prepare_gather_project_kv(
 
     distributed_fx.rewrite_sym_size_users(graph, sym_size_users, all_gather_match)
     with graph.inserting_before(insert_point):
-        fused = linear_fx.call_in_schema_order(graph, _PREPARE_GATHER_PROJECT_KV, values)
+        fused = call_in_schema_order(graph, _PREPARE_GATHER_PROJECT_KV, values)
         if meta_vals is not None:
             fused.meta["val"] = meta_vals
         for out_idx, old_items in enumerate(

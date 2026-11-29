@@ -9,6 +9,7 @@ import torch
 from torch.fx.experimental.symbolic_shapes import statically_known_true
 from torch.fx.node import Argument
 
+from piper_kernels._fx import emit_tuple_result, same_dimension, same_shape
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.attention.kernels.qk_quantization.int8.sage.reference import (
     QKQuantizationGranularity,
@@ -16,13 +17,13 @@ from piper_kernels.attention.kernels.qk_quantization.int8.sage.reference import 
     count_query_scales,
 )
 from piper_kernels.attention.piper_attention import _quantized_dispatch
+from piper_kernels.compiler import bind_call, node_tensor_metadata
 from piper_kernels.fusions.attention import _distributed_fold as distributed_fold
 from piper_kernels.fusions.attention import _head_slices as head_slices
 from piper_kernels.fusions.attention import _projected_qk_compile as projected_compile
 from piper_kernels.fusions.attention import _residual_fold as residual_fold
-from piper_kernels.linear import _compile_fx as linear_compile_fx
-from piper_kernels.linear import _preparation_sharing as preparation_sharing
 from piper_kernels.linear import _projection_views
+from piper_kernels.linear._compile_fx import coalesce_input_casts
 from piper_kernels.linear.convrot.int8 import _compile_fx
 from piper_kernels.weights.convrot import _rotation
 
@@ -59,9 +60,9 @@ def _qk_quantization(device: torch.device) -> QKQuantizationGranularity:
 
 
 def _valid_projected_tensor(matched: _MatchedProjection, *, normalized: bool = True) -> bool:
-    input_value = preparation_sharing.tensor_metadata(matched.projection_input)
-    weight = preparation_sharing.tensor_metadata(matched.weight_qdata)
-    output_value = preparation_sharing.tensor_metadata(matched.output_node)
+    input_value = node_tensor_metadata(matched.projection_input)
+    weight = node_tensor_metadata(matched.weight_qdata)
+    output_value = node_tensor_metadata(matched.output_node)
     if input_value is None or weight is None or output_value is None:
         return False
     if (
@@ -104,9 +105,7 @@ def _valid_projected_tensor(matched: _MatchedProjection, *, normalized: bool = T
     batch, sequence_length = input_value.shape[:2]
     if (
         output_value.device != input_value.device
-        or not linear_compile_fx.same_shape(
-            output_value.shape, (batch, heads, sequence_length, head_dim)
-        )
+        or not same_shape(output_value.shape, (batch, heads, sequence_length, head_dim))
         or (isinstance(sequence_length, int) and sequence_length < 1)
         or (isinstance(batch, int) and batch < 1)
     ):
@@ -150,7 +149,7 @@ def _match_bhsd_projection(node: object, *, normalized: bool) -> _MatchedProject
     else:
         if len(transformed.users) != 1:
             return None
-        reshape = linear_compile_fx.bind_call(transformed, _aten.reshape.default)
+        reshape = bind_call(transformed, _aten.reshape.default)
         if reshape is None or not isinstance(reshape["self"], torch.fx.Node):
             return None
         linear_node = reshape["self"]
@@ -186,11 +185,11 @@ def _valid_query_attention(
     softmax_scale: Argument,
     is_causal: Argument,
 ) -> bool:
-    query_value = preparation_sharing.tensor_metadata(query_match.output_node)
+    query_value = node_tensor_metadata(query_match.output_node)
     if not isinstance(key_arg, torch.fx.Node) or not isinstance(value_arg, torch.fx.Node):
         return False
-    key = preparation_sharing.tensor_metadata(key_arg)
-    value = preparation_sharing.tensor_metadata(value_arg)
+    key = node_tensor_metadata(key_arg)
+    value = node_tensor_metadata(value_arg)
     assert query_value is not None
     if key is None or value is None:
         return False
@@ -205,13 +204,13 @@ def _valid_query_attention(
     ):
         return False
     return not (
-        not linear_compile_fx.same_shape(key.shape, value.shape)
-        or not linear_compile_fx.same_shape((key.shape[0], key.shape[3]), (batch, head_dim))
+        not same_shape(key.shape, value.shape)
+        or not same_shape((key.shape[0], key.shape[3]), (batch, head_dim))
         or not statically_known_true(key.shape[1] > 0)
         or heads % key.shape[1] != 0
         or not statically_known_true(key.shape[2] > 0)
         or not isinstance(is_causal, bool)
-        or (is_causal and not linear_compile_fx.same_dimension(sequence_length, key.shape[2]))
+        or (is_causal and not same_dimension(sequence_length, key.shape[2]))
         or projected_compile.positive_float(softmax_scale) is None
     )
 
@@ -219,7 +218,7 @@ def _valid_query_attention(
 def _fold_query_projections(graph: torch.fx.Graph) -> bool:
     changed = False
     for node in list(graph.nodes):
-        bound = linear_compile_fx.bind_call(node, torch.ops.piper_kernels.piper_attention.default)
+        bound = bind_call(node, torch.ops.piper_kernels.piper_attention.default)
         if bound is None:
             continue
         is_causal = bound["is_causal"]
@@ -263,8 +262,8 @@ def _fold_query_projections(graph: torch.fx.Graph) -> bool:
             continue
         assert isinstance(key_arg, torch.fx.Node)
         assert isinstance(value_arg, torch.fx.Node)
-        input_value = preparation_sharing.tensor_metadata(query_match.projection_input)
-        query_value = preparation_sharing.tensor_metadata(query_match.output_node)
+        input_value = node_tensor_metadata(query_match.projection_input)
+        query_value = node_tensor_metadata(query_match.output_node)
         assert input_value is not None
         assert query_value is not None
         batch, heads, sequence_length, head_dim = query_value.shape
@@ -284,7 +283,7 @@ def _fold_query_projections(graph: torch.fx.Graph) -> bool:
                 tuple(input_value.shape),
                 query_match.input_scale,
             )
-            query_data, query_scale = linear_compile_fx.emit_tuple_result(
+            query_data, query_scale = emit_tuple_result(
                 graph,
                 torch.ops.piper_kernels.convrot_int8_piper_project_query.default,
                 (
@@ -329,9 +328,7 @@ def _prepared_context_input(
             break
         if node.op != "call_function":
             continue
-        prep_bound = linear_compile_fx.bind_call(
-            node, torch.ops.piper_kernels.convrot_int8_prepare_input.default
-        )
+        prep_bound = bind_call(node, torch.ops.piper_kernels.convrot_int8_prepare_input.default)
         if (
             prep_bound is not None
             and prep_bound["input"] is input_node
@@ -354,7 +351,7 @@ def _prepared_context_input(
             parts[node.args[1]] = node
             if 0 in parts and 1 in parts:
                 return parts[0], parts[1]
-    input_value = preparation_sharing.tensor_metadata(input_node)
+    input_value = node_tensor_metadata(input_node)
     assert input_value is not None
     data, scales, _ = _compile_fx.emit_prepared_input(
         graph,
@@ -375,8 +372,8 @@ def _emit_context_projection(
     is_causal: bool,
     before: torch.fx.Node,
 ) -> tuple[torch.fx.Node, ...]:
-    input_value = preparation_sharing.tensor_metadata(matched.projection_input)
-    output_value = preparation_sharing.tensor_metadata(matched.output_node)
+    input_value = node_tensor_metadata(matched.projection_input)
+    output_value = node_tensor_metadata(matched.output_node)
     assert input_value is not None
     assert output_value is not None
     batch, heads, sequence, head_dim = output_value.shape
@@ -386,7 +383,7 @@ def _emit_context_projection(
     common_args = (prepared, scales, matched.weight_qdata, matched.weight_scale)
     if normalized:
         qk_quantization = _qk_quantization(input_value.device)
-        return linear_compile_fx.emit_tuple_result(
+        return emit_tuple_result(
             graph,
             torch.ops.piper_kernels.convrot_int8_piper_project_key.default,
             (
@@ -407,7 +404,7 @@ def _emit_context_projection(
             ),
             kwargs={"head_dim": head_dim, "qk_quantization": qk_quantization},
         )
-    return linear_compile_fx.emit_tuple_result(
+    return emit_tuple_result(
         graph,
         torch.ops.piper_kernels.convrot_int8_piper_project_value.default,
         (*common_args, matched.bias),
@@ -424,7 +421,7 @@ def _emit_context_projection(
 def _fuse_context(graph: torch.fx.Graph) -> bool:
     changed = False
     for node in list(graph.nodes):
-        bound = linear_compile_fx.bind_call(
+        bound = bind_call(
             node, torch.ops.piper_kernels.piper_attention_from_quantized_query.default
         )
         if bound is None:
@@ -441,7 +438,7 @@ def _fuse_context(graph: torch.fx.Graph) -> bool:
         value_match = _match_bhsd_projection(value_node, normalized=False)
         if key_match is None or value_match is None:
             continue
-        key_value = preparation_sharing.tensor_metadata(key_node)
+        key_value = node_tensor_metadata(key_node)
         assert key_value is not None
         assert isinstance(is_causal, bool)
         with graph.inserting_before(node):
@@ -486,7 +483,7 @@ def fold_attention_projections(graph: torch.fx.Graph, *, normalize_inputs: bool 
     changed = False
     if normalize_inputs:
         changed = _projection_views.normalize_projection_views(graph)
-        changed = linear_compile_fx.coalesce_input_casts(graph) or changed
+        changed = coalesce_input_casts(graph) or changed
     changed = _fold_query_projections(graph) or changed
     changed = _fuse_context(graph) or changed
     if changed:

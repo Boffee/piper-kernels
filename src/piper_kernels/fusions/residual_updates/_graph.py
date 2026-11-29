@@ -14,7 +14,7 @@ from collections.abc import Callable, Mapping
 import torch
 from torch.fx.node import Argument
 
-from piper_kernels.linear import _compile_fx as linear_fx
+from piper_kernels.compiler import node_tensor_metadata
 
 from . import _ops  # noqa: F401 - registers residual_add_
 
@@ -43,7 +43,7 @@ def call_functional(
     call = graph.call_function(_AUTO_FUNCTIONALIZED, (target,), dict(values))
     # The call returns the operator's result (None) followed by the mutated tensor.
     result = graph.call_function(operator.getitem, (call, 1))
-    value = linear_fx.node_tensor_metadata(values[mutated])
+    value = node_tensor_metadata(values[mutated])
     if value is not None:
         result.meta["val"] = value.clone()
         call.meta["val"] = (None, result.meta["val"])

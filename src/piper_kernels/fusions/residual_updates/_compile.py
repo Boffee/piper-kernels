@@ -35,7 +35,8 @@ import logging
 import torch
 from torch.fx.node import Argument
 
-from piper_kernels.linear import _compile_fx as linear_fx
+from piper_kernels._fx import binary_args
+from piper_kernels.compiler import bind_call, node_tensor_metadata
 
 from . import _gates, _ops
 from ._graph import RESIDUAL_ADD, call_functional
@@ -48,11 +49,11 @@ _COPY = _aten.copy_.default
 
 def _gated_sum(node: torch.fx.Node) -> dict[str, Argument] | None:
     """Return ``residual_add_``'s arguments if ``node`` is ``base + gate[indices] * update``."""
-    add_args = linear_fx.binary_args(node, _aten.add.Tensor)
+    add_args = binary_args(node, _aten.add.Tensor)
     if add_args is None:
         return None
     base, product = add_args
-    mul_args = linear_fx.binary_args(product, _aten.mul.Tensor)
+    mul_args = binary_args(product, _aten.mul.Tensor)
     if mul_args is None:
         return None
     for selection, update in (mul_args, mul_args[::-1]):
@@ -61,10 +62,10 @@ def _gated_sum(node: torch.fx.Node) -> dict[str, Argument] | None:
             continue
         gate, indices, python_indexing = selected
         operands = (
-            linear_fx.node_tensor_metadata(base),
-            linear_fx.node_tensor_metadata(update),
-            linear_fx.node_tensor_metadata(gate),
-            linear_fx.node_tensor_metadata(indices),
+            node_tensor_metadata(base),
+            node_tensor_metadata(update),
+            node_tensor_metadata(gate),
+            node_tensor_metadata(indices),
         )
         base_value, update_value, gate_value, indices_value = operands
         if (
@@ -87,7 +88,7 @@ def _gated_sum(node: torch.fx.Node) -> dict[str, Argument] | None:
 
 def _rewrite_copy_back(graph: torch.fx.Graph, copy: torch.fx.Node) -> bool:
     """Rewrite the gated sums that build a copied-back result from the input it overwrites."""
-    bound = linear_fx.bind_call(copy, _COPY)
+    bound = bind_call(copy, _COPY)
     if bound is None or bound["non_blocking"] is not False:
         return False
     hidden, result = bound["self"], bound["src"]
