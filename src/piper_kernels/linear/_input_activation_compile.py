@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import torch
 
+from piper_kernels import _fx as fx
 from piper_kernels import _input_activations as input_activations
-from piper_kernels.linear import _compile_fx as linear_fx
-from piper_kernels.linear import _preparation_sharing as preparation_sharing
+from piper_kernels.compiler import node_tensor_metadata
 
 _aten = torch.ops.aten
 
@@ -15,21 +15,21 @@ def _match_gelu_cubic_body(
     value: torch.fx.Node, shifted: torch.fx.Node
 ) -> set[torch.fx.Node] | None:
     """Match ``1 + tanh(scale * (v + cubic * v^3))`` and return its users of ``value``."""
-    tanh_node = linear_fx.match_node_and_scalar(shifted, _aten.add.Tensor, 1.0)
+    tanh_node = fx.match_node_and_scalar(shifted, _aten.add.Tensor, 1.0)
     scaled = (
-        linear_fx.unary_arg(tanh_node, _aten.tanh.default)
+        fx.unary_arg(tanh_node, _aten.tanh.default)
         if tanh_node is not None and len(tanh_node.users) == 1
         else None
     )
     inner = (
-        linear_fx.match_node_and_scalar(
+        fx.match_node_and_scalar(
             scaled, _aten.mul.Tensor, input_activations.GELU_TANH_SCALE_COEFFICIENT
         )
         if scaled is not None and len(scaled.users) == 1
         else None
     )
     inner_args = (
-        linear_fx.binary_args(inner, _aten.add.Tensor)
+        fx.binary_args(inner, _aten.add.Tensor)
         if inner is not None and len(inner.users) == 1
         else None
     )
@@ -43,14 +43,14 @@ def _match_gelu_cubic_body(
         else None
     )
     cube = (
-        linear_fx.match_node_and_scalar(
+        fx.match_node_and_scalar(
             cubic_term, _aten.mul.Tensor, input_activations.GELU_TANH_CUBIC_COEFFICIENT
         )
         if isinstance(cubic_term, torch.fx.Node) and len(cubic_term.users) == 1
         else None
     )
     cube_args = (
-        linear_fx.binary_args(cube, _aten.mul.Tensor)
+        fx.binary_args(cube, _aten.mul.Tensor)
         if cube is not None and len(cube.users) == 1
         else None
     )
@@ -68,7 +68,7 @@ def _match_gelu_cubic_body(
         or cube is None
         or not isinstance(square, torch.fx.Node)
         or len(square.users) != 1
-        or linear_fx.binary_args(square, _aten.mul.Tensor) != (value, value)
+        or fx.binary_args(square, _aten.mul.Tensor) != (value, value)
     ):
         return None
     return {square, cube, inner}
@@ -76,7 +76,7 @@ def _match_gelu_cubic_body(
 
 def _match_gelu_body(prod: torch.fx.Node) -> torch.fx.Node | None:
     """Match ``0.5 * v * (1 + tanh(scale * (v + cubic * v^3)))`` and return ``v``."""
-    prod_args = linear_fx.binary_args(prod, _aten.mul.Tensor)
+    prod_args = fx.binary_args(prod, _aten.mul.Tensor)
     if prod_args is None:
         return None
     for half, shifted in (prod_args, prod_args[::-1]):
@@ -87,7 +87,7 @@ def _match_gelu_body(prod: torch.fx.Node) -> torch.fx.Node | None:
             or len(shifted.users) != 1
         ):
             continue
-        value = linear_fx.match_node_and_scalar(half, _aten.mul.Tensor, 0.5)
+        value = fx.match_node_and_scalar(half, _aten.mul.Tensor, 0.5)
         if value is None:
             continue
         body_users = _match_gelu_cubic_body(value, shifted)
@@ -109,7 +109,7 @@ def match_gelu_tanh_input(  # noqa: PLR0911
     """
     if len(activated.users) != 1:
         return None
-    downcast = linear_fx.convert_dtype(activated)
+    downcast = fx.convert_dtype(activated)
     if downcast is not None:
         prod, logical_dtype = downcast
         if len(prod.users) != 1:
@@ -117,7 +117,7 @@ def match_gelu_tanh_input(  # noqa: PLR0911
         value = _match_gelu_body(prod)
         if value is None:
             return None
-        upcast = linear_fx.convert_dtype(value)
+        upcast = fx.convert_dtype(value)
         if upcast is not None and upcast[1] is torch.float32:
             return upcast[0], logical_dtype
         return None
@@ -135,12 +135,11 @@ def valid_gelu_tanh_input(
     input_features: int | torch.SymInt,
 ) -> bool:
     """Validate projection-independent dimensions and promotion of GELU-tanh."""
-    input_value = preparation_sharing.tensor_metadata(source)
+    input_value = node_tensor_metadata(source)
     if (
         input_value is None
         or input_value.ndim == 0
-        or preparation_sharing.dimension_key(input_value.shape[-1])
-        != preparation_sharing.dimension_key(input_features)
+        or not fx.same_dimension(input_value.shape[-1], input_features)
     ):
         return False
     if logical_dtype is not None:

@@ -8,14 +8,13 @@ import pytest
 import torch
 
 from piper_kernels.attention.kernels.sparse_piper.layout import padded_sequence_length
-from piper_kernels.attention.sparse_piper_attention._contracts import (
-    _MEAN_ROUTING,
-    _MINMAX_ROUTING,
-)
 from piper_kernels.fusions.convrot_int8_sparse_piper import query as query_fusion
 
 from ._helpers import projection_available
 from ._reference import composed_mean_pool_summary, composed_query_projection
+
+_MINMAX_ROUTING = 0
+_MEAN_ROUTING = 1
 
 
 @dataclass(frozen=True, slots=True)

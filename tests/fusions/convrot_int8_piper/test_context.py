@@ -15,9 +15,11 @@ from piper_kernels.attention.piper_attention import _quantization as piper_quant
 from piper_kernels.attention.piper_attention import _quantized_dispatch as dispatch
 from piper_kernels.attention.piper_attention._nvidia import policy
 from piper_kernels.attention.piper_attention._nvidia import triton as nvidia
-from piper_kernels.fusions.convrot_int8_piper import key, value
+from piper_kernels.fusions.convrot_int8_piper import key, output, value
 
-from .test_query import _NATIVE, _operands
+from .test_query import _NATIVE, _operands, _qk_quantization
+
+_ = (key, output, value)
 
 
 def _projected(operands, bias, head_dim):
@@ -51,7 +53,7 @@ def _key_reference(operands, bias, head_dim):
 def test_key_uses_chunked_post_transform_mean(head_dim, sequence, affine, granularity):
     operands = _operands("cuda", sequence=sequence, head_dim=head_dim, affine=affine)
     bias = torch.randn(3 * head_dim, device="cuda")
-    actual, scales, centers = key._project_key_op(
+    actual, scales, centers = torch.ops.piper_kernels.convrot_int8_piper_project_key.default(
         *operands, 1e-6, bias, head_dim=head_dim, qk_quantization=granularity
     )
     reference = _key_reference(operands, bias, head_dim).bfloat16()
@@ -78,7 +80,7 @@ def test_key_storage_preserves_values_above_fp16_range():
     operands[4].fill_(131072)
     reference = _key_reference(operands, None, 64).bfloat16()
     assert reference.abs().max() > torch.finfo(torch.float16).max
-    actual, scales, centers = key._project_key_op(
+    actual, scales, centers = torch.ops.piper_kernels.convrot_int8_piper_project_key.default(
         *operands, 1e-6, head_dim=64, qk_quantization="per_warp"
     )
     expected, expected_scales, expected_centers = piper_quantization.prepare_chunk_centered_key(
@@ -99,11 +101,13 @@ def test_key_storage_preserves_values_above_fp16_range():
 def test_value_uses_per_token_scales_and_correct_centering(head_dim, sequence, causal):
     operands = _operands("cuda", sequence=sequence, head_dim=head_dim)
     bias = torch.randn(3 * head_dim, device="cuda")
-    codes, multipliers, logs, mean = value._project_value_op(
-        *operands[:4],
-        bias,
-        head_dim=head_dim,
-        is_causal=causal,
+    codes, multipliers, logs, mean = (
+        torch.ops.piper_kernels.convrot_int8_piper_project_value.default(
+            *operands[:4],
+            bias,
+            head_dim=head_dim,
+            is_causal=causal,
+        )
     )
     reference = _projected(operands, bias, head_dim).transpose(1, 2).float()
     chunk_count = (sequence + 1023) // 1024
@@ -118,7 +122,7 @@ def test_value_uses_per_token_scales_and_correct_centering(head_dim, sequence, c
     expected_codes = (
         torch.trunc(normalized + 0.5 * normalized.sign()).clamp(-127, 127).to(torch.int8)
     )
-    if AcceleratorTarget.from_device(codes.device).is_amd_hip:
+    if torch.version.hip is not None:
         # Unpack the RDNA4 tile permutation for the independent reference.
         packed = codes.view(2, 3, -1, head_dim, 64)
         token = torch.arange(64, device=codes.device)
@@ -140,7 +144,7 @@ def test_value_uses_per_token_scales_and_correct_centering(head_dim, sequence, c
         ).abs().max() <= 1
     torch.testing.assert_close(multipliers[:, :, :sequence], scales * 255, atol=2e-5, rtol=3e-5)
     expected_logs = (multipliers[:, :, :sequence] / 255).log2()
-    if AcceleratorTarget.from_device(codes.device).is_nvidia_cuda:
+    if torch.version.hip is None:
         expected_logs = expected_logs.half().float()
     torch.testing.assert_close(logs[:, :, :sequence], expected_logs, atol=0.002, rtol=1e-5)
     assert torch.count_nonzero(codes[:, :, :, sequence:]) == 0
@@ -150,9 +154,13 @@ def test_value_uses_per_token_scales_and_correct_centering(head_dim, sequence, c
 @_NATIVE
 def test_causal_value_does_not_reduce_or_depend_on_future_rows():
     operands = _operands("cuda", sequence=1057)
-    first = value._project_value_op(*operands[:4], head_dim=64, is_causal=True)
+    first = torch.ops.piper_kernels.convrot_int8_piper_project_value.default(
+        *operands[:4], head_dim=64, is_causal=True
+    )
     operands[0][:, 1024:].zero_()
-    second = value._project_value_op(*operands[:4], head_dim=64, is_causal=True)
+    second = torch.ops.piper_kernels.convrot_int8_piper_project_value.default(
+        *operands[:4], head_dim=64, is_causal=True
+    )
     for index in (1, 2):
         torch.testing.assert_close(
             first[index][:, :, :1024], second[index][:, :, :1024], atol=0, rtol=0
@@ -215,7 +223,7 @@ def test_padded_quantized_boundary_matches_native_dense(head_dim, causal, dtype,
         causal,
         dtype,
     )
-    actual = dispatch._piper_attention_from_quantized_op(*prepared)
+    actual = torch.ops.piper_kernels.piper_attention_from_quantized.default(*prepared)
     expected = piper_attention(q, k, v, is_causal=causal)
     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
@@ -227,11 +235,15 @@ def test_context_fake_paths_do_not_probe_hardware(monkeypatch, batch):
         operands = list(_operands("cuda:0"))
         operands[0] = torch.empty((batch, 65, 272), device="cuda:0", dtype=torch.int8)
         operands[1] = torch.empty((batch, 65), device="cuda:0")
-        k, ks, kc = key._project_key_op(*operands, 1e-6, head_dim=64, qk_quantization="per_warp")
-        v, mult, logs, mean = value._project_value_op(*operands[:4], head_dim=64, is_causal=True)
+        k, ks, kc = torch.ops.piper_kernels.convrot_int8_piper_project_key.default(
+            *operands, 1e-6, head_dim=64, qk_quantization="per_warp"
+        )
+        v, mult, logs, mean = torch.ops.piper_kernels.convrot_int8_piper_project_value.default(
+            *operands[:4], head_dim=64, is_causal=True
+        )
         q = torch.empty((batch, 6, 128, 64), device="cuda:0", dtype=torch.int8)
         qs = torch.empty((batch, 6, 4), device="cuda:0")
-        out = dispatch._piper_attention_from_quantized_op(
+        out = torch.ops.piper_kernels.piper_attention_from_quantized.default(
             q, qs, k, ks, kc, v, mult, logs, mean, 65, 65, True, torch.bfloat16
         )
         assert out.shape == (batch, 6, 65, 64)
@@ -244,8 +256,12 @@ def test_context_fake_paths_do_not_probe_hardware(monkeypatch, batch):
 def test_zero_projection_retains_usable_scales_and_opcheck(causal):
     operands = _operands("cuda", sequence=65)
     operands[0].zero_()
-    k, ks, kc = key._project_key_op(*operands, 1e-6, head_dim=64, qk_quantization="per_warp")
-    v, mult, logs, mean = value._project_value_op(*operands[:4], head_dim=64, is_causal=causal)
+    k, ks, kc = torch.ops.piper_kernels.convrot_int8_piper_project_key.default(
+        *operands, 1e-6, head_dim=64, qk_quantization="per_warp"
+    )
+    v, mult, logs, mean = torch.ops.piper_kernels.convrot_int8_piper_project_value.default(
+        *operands[:4], head_dim=64, is_causal=causal
+    )
     assert torch.count_nonzero(k) == 0
     assert torch.count_nonzero(kc) == 0
     assert torch.count_nonzero(v) == 0
@@ -254,12 +270,14 @@ def test_zero_projection_retains_usable_scales_and_opcheck(causal):
     assert (mult > 0).all()
     assert torch.isfinite(logs).all()
     torch.library.opcheck(
-        key._project_key_op,
+        torch.ops.piper_kernels.convrot_int8_piper_project_key.default,
         (*operands, 1e-6),
         kwargs={"head_dim": 64, "qk_quantization": "per_warp"},
     )
     torch.library.opcheck(
-        value._project_value_op, tuple(operands[:4]), kwargs={"head_dim": 64, "is_causal": causal}
+        torch.ops.piper_kernels.convrot_int8_piper_project_value.default,
+        tuple(operands[:4]),
+        kwargs={"head_dim": 64, "is_causal": causal},
     )
 
 
@@ -269,9 +287,13 @@ def test_zero_projection_retains_usable_scales_and_opcheck(causal):
 @pytest.mark.parametrize("head_dim", [64, 128])
 def test_key_chunk_does_not_depend_on_future_chunks(granularity, head_dim):
     operands = _operands("cuda", sequence=1057, head_dim=head_dim)
-    first = key._project_key_op(*operands, 1e-6, head_dim=head_dim, qk_quantization=granularity)
+    first = torch.ops.piper_kernels.convrot_int8_piper_project_key.default(
+        *operands, 1e-6, head_dim=head_dim, qk_quantization=granularity
+    )
     operands[0][:, 1024:].zero_()
-    second = key._project_key_op(*operands, 1e-6, head_dim=head_dim, qk_quantization=granularity)
+    second = torch.ops.piper_kernels.convrot_int8_piper_project_key.default(
+        *operands, 1e-6, head_dim=head_dim, qk_quantization=granularity
+    )
     scale_count = 16 if granularity == "per_warp" else 1024
     torch.testing.assert_close(first[0][:, :, :1024], second[0][:, :, :1024], atol=0, rtol=0)
     torch.testing.assert_close(
@@ -293,7 +315,7 @@ def test_value_bounds_large_constant_chunk_scale(input_features, constant_value)
     weight_scale = torch.ones((2 * 128, 1), device="cuda", dtype=torch.float32)
     bias = torch.full((2 * 128,), constant_value, device="cuda", dtype=torch.bfloat16)
 
-    v, multipliers, logs, mean = value._project_value_op(
+    v, multipliers, logs, mean = torch.ops.piper_kernels.convrot_int8_piper_project_value.default(
         input_qdata,
         input_scale,
         weight_qdata,
@@ -307,9 +329,11 @@ def test_value_bounds_large_constant_chunk_scale(input_features, constant_value)
     torch.testing.assert_close(mean, torch.full_like(mean, constant_value), atol=0, rtol=0)
     assert bool((multipliers >= abs(constant_value) * (2.0**-80) * 255.0).all())
     assert torch.isfinite(logs).all()
-    target = AcceleratorTarget.from_device(v.device)
-    if target.is_nvidia_cuda and dispatch.supports_quantized_query(target):
-        granularity = dispatch.select_qk_quantization(target)
+    if torch.version.hip is None and torch.cuda.get_device_capability(v.device) in (
+        (8, 9),
+        (12, 0),
+    ):
+        granularity = _qk_quantization(v.device)
         q = torch.zeros((1, 2, 1088, 128), device="cuda", dtype=torch.bfloat16)
         qdata, qs = quantization.prepare_query(
             q, 128**-0.5, grouped=granularity == "per_warp", storage_query_length=1088
@@ -321,7 +345,7 @@ def test_value_bounds_large_constant_chunk_scale(input_features, constant_value)
             dtype=torch.float32,
         )
         k_center = torch.zeros((1, 2, 2, 128), device="cuda", dtype=torch.float32)
-        out = dispatch._piper_attention_from_quantized_op(
+        out = torch.ops.piper_kernels.piper_attention_from_quantized.default(
             qdata,
             qs,
             k_int8,

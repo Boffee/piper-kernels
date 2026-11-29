@@ -23,6 +23,7 @@ from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.autograd import forward_ad
 from torch.fx.experimental.symbolic_shapes import ShapeEnv
 from torch.nn import functional as fn
+from torch.nn.attention import SDPBackend, sdpa_kernel
 from torch.overrides import TorchFunctionMode
 from torch.utils._python_dispatch import TorchDispatchMode
 
@@ -1150,6 +1151,12 @@ def test_freeze_torch_function_mode_swap_cannot_bypass_validation(
     _assert_pools_exact(pool_arena, snap)
 
 
+def _cpu_math_sdpa(query: torch.Tensor, key: torch.Tensor, value: torch.Tensor) -> torch.Tensor:
+    # The math oracle avoids native BF16 CPU SDPA crashes on Windows runners.
+    with sdpa_kernel(SDPBackend.MATH):
+        return fn.scaled_dot_product_attention(query, key, value, is_causal=True)
+
+
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 @pytest.mark.parametrize("head_dim", [64, 128])
 @pytest.mark.parametrize("kv_dtype", [torch.int8, torch.uint8])
@@ -1204,16 +1211,15 @@ def test_freeze_cpu_reference_parity_and_miss_skipping(
     q = torch.randn((1, 4, KV_CHUNK_TOKENS, head_dim), dtype=dtype)
     k_gqa = k3_rec.to(dtype).repeat_interleave(2, dim=1)
     v_gqa = v3_rec.to(dtype).repeat_interleave(2, dim=1)
-    reconstructed_attn = fn.scaled_dot_product_attention(q, k_gqa, v_gqa, is_causal=True)
+    reconstructed_attn = _cpu_math_sdpa(q, k_gqa, v_gqa)
     if key_scales == 16:
         actual_attn = piper_attention(q, key_proj[2:3], val_proj[2:3], is_causal=True)
         torch.testing.assert_close(actual_attn, reconstructed_attn, atol=8e-2, rtol=5e-2)
     else:
-        exact_attn = fn.scaled_dot_product_attention(
+        exact_attn = _cpu_math_sdpa(
             q,
             key_proj[2:3].repeat_interleave(2, dim=1),
             val_proj[2:3].repeat_interleave(2, dim=1),
-            is_causal=True,
         )
         torch.testing.assert_close(exact_attn, reconstructed_attn, atol=8e-2, rtol=5e-2)
 

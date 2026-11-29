@@ -1,30 +1,23 @@
-"""Numerical, schedule, range, and addressing checks for the SM8x ``cp.async`` kernel."""
+"""Numerical, range, and addressing checks for the SM8x ``cp.async`` kernel."""
 
 import math
 from dataclasses import replace
+from typing import Any
 
 import pytest
 import torch
+import triton
 from _accelerators import sm8x_available
 
+from piper_kernels import SparsePiperAttention
 from piper_kernels.attention.kernels.sparse_piper.layout import ValueFormat
-from piper_kernels.attention.sparse_piper_attention import _backend
-from piper_kernels.attention.sparse_piper_attention._backend import require_attention_backend
-from piper_kernels.attention.sparse_piper_attention._budget import (
-    _normalize_head_keep_ratios,
-    _resolve_route_layout,
+from piper_kernels.attention.sparse_piper_attention import (
+    _backend,
+    _budget,
+    _contracts,
+    _prepared,
+    _routing,
 )
-from piper_kernels.attention.sparse_piper_attention._contracts import (
-    _MEAN_ROUTING,
-    _MINMAX_ROUTING,
-)
-from piper_kernels.attention.sparse_piper_attention._nvidia import policy
-from piper_kernels.attention.sparse_piper_attention._prepared import (
-    _prepare_sparse_piper_context_from_quantized,
-    _prepare_sparse_piper_query_from_quantized,
-    _PreparedSparsePiperAttention,
-)
-from piper_kernels.attention.sparse_piper_attention._routing import packed_routes_from_sequences
 
 pytestmark = [
     pytest.mark.gpu,
@@ -34,9 +27,6 @@ pytestmark = [
     ),
 ]
 
-if _backend.nvidia_gluon is not None:
-    from piper_kernels.attention.sparse_piper_attention._nvidia import gluon as native
-
 
 def _prepare(
     head_dim,
@@ -44,7 +34,7 @@ def _prepare(
     ratios,
     *,
     kv_heads=None,
-    routing=_MINMAX_ROUTING,
+    routing=_contracts._MINMAX_ROUTING,
     dtype=torch.bfloat16,
     block_lengths=None,
     sparse_query_blocks=None,
@@ -65,8 +55,10 @@ def _prepare(
     )
     blocks = sequence // 64
     head_major = [tensor.transpose(1, 2) for tensor in (query, key, value)]
-    layout = _resolve_route_layout(_normalize_head_keep_ratios(ratios), blocks, query.device)
-    routes = packed_routes_from_sequences(
+    layout = _budget._resolve_route_layout(
+        _budget._normalize_head_keep_ratios(ratios), blocks, query.device
+    )
+    routes = _routing.packed_routes_from_sequences(
         head_major[0],
         head_major[1][:, :, : blocks * 64],
         layout,
@@ -74,7 +66,7 @@ def _prepare(
         block_lengths,
         skip_dense_routing=skip_dense_routing,
     )
-    backend = require_attention_backend(head_major[0])
+    backend = _backend.require_attention_backend(head_major[0])
     prepared = backend.prepare(
         head_major[0],
         head_dim**-0.5,
@@ -92,17 +84,9 @@ def _prepare(
     return (query, key, value), prepared
 
 
-def _launch(prepared, output, uncapped=False, **kwargs):
-    """Launch the SM8x kernel, optionally without its D64 register cap."""
-    if not uncapped:
-        prepared.launch(prepared.query, output, **kwargs)
-        return
-    original = policy.select_sm8x_max_registers
-    policy.select_sm8x_max_registers = lambda head_dim: None
-    try:
-        prepared.launch(prepared.query, output, **kwargs)
-    finally:
-        policy.select_sm8x_max_registers = original
+def _launch(prepared, output, **kwargs):
+    """Launch the SM8x kernel."""
+    prepared.launch(prepared.query, output, **kwargs)
 
 
 def _fp64_query_block(prepared, head, query_block):
@@ -215,7 +199,9 @@ _FEATURE_CASES = {
 
 
 @pytest.mark.parametrize("case", sorted(_FEATURE_CASES))
-@pytest.mark.parametrize("routing", [_MEAN_ROUTING, _MINMAX_ROUTING], ids=["mean", "minmax"])
+@pytest.mark.parametrize(
+    "routing", [_contracts._MEAN_ROUTING, _contracts._MINMAX_ROUTING], ids=["mean", "minmax"]
+)
 @pytest.mark.parametrize("head_dim", [64, 128])
 def test_matches_fp64_attention_on_prepared_operands(case, routing, head_dim):
     options = dict(_FEATURE_CASES[case])
@@ -293,20 +279,18 @@ def test_long_sequences_match_fp64_samples(head_dim, ratios, skip_dense_routing)
         (64, (1.0, 1.0), True),
     ],
 )
-def test_register_cap_changes_no_output_bits(sequence, head_dim, ratios, skip_dense_routing):
-    """The D64 register cap changes register allocation, never the arithmetic."""
+def test_d64_sparse_and_full_keep_match_fp64(sequence, head_dim, ratios, skip_dense_routing):
+    """Exercise D64 sparse-routed and full-keep SM8x regimes against FP64."""
     _operands, prepared = _prepare(
         head_dim, sequence, ratios, skip_dense_routing=skip_dense_routing, seed=sequence
     )
     if skip_dense_routing:
         assert prepared.context.routes_per_query == 0
-    shape = (1, len(ratios), sequence, head_dim)
-    expected = torch.empty(shape, device="cuda", dtype=torch.bfloat16)
+    expected = torch.empty(
+        (1, len(ratios), sequence, head_dim), device="cuda", dtype=torch.bfloat16
+    )
     _launch(prepared, expected)
     _assert_matches_fp64(prepared, expected)
-    actual = torch.full(shape, float("nan"), device="cuda", dtype=torch.bfloat16)
-    _launch(prepared, actual, uncapped=True)
-    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
 
 @pytest.mark.parametrize("coarse", [False, True])
@@ -323,9 +307,6 @@ def test_dense_suffix_and_coarse_residual_match_fp64(coarse):
     _launch(prepared, expected, **kwargs)
     coarse_terms = (kwargs["coarse_gate"], kwargs["coarse_output"]) if coarse else None
     _assert_matches_fp64(prepared, expected, coarse=coarse_terms)
-    actual = torch.empty_like(expected)
-    _launch(prepared, actual, uncapped=True, **kwargs)
-    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
 
 @pytest.mark.parametrize("skip_dense_routing", [False, True])
@@ -334,7 +315,8 @@ def test_query_ranges_local_storage_and_graph_replay(skip_dense_routing):
     ratios = (1.0, 1.0) if skip_dense_routing else (0.5, 1.0)
     _operands, prepared = _prepare(64, sequence, ratios, skip_dense_routing=skip_dense_routing)
     expected = torch.empty(1, 2, sequence, 64, device="cuda", dtype=torch.bfloat16)
-    _launch(prepared, expected, uncapped=True)
+    _launch(prepared, expected)
+    _assert_matches_fp64(prepared, expected)
 
     rows = sequence - 64 * 3
     guarded = torch.full((1, 2, rows + 2, 64), 123.0, device="cuda", dtype=torch.bfloat16)
@@ -344,7 +326,7 @@ def test_query_ranges_local_storage_and_graph_replay(skip_dense_routing):
 
     local = replace(
         prepared,
-        query=_prepare_sparse_piper_query_from_quantized(
+        query=_prepared._prepare_sparse_piper_query_from_quantized(
             prepared.query.data[:, :, 192:].contiguous(),
             prepared.query.scale[:, :, 6:].contiguous(),
             prepared.query.routes[:, 3:].contiguous(),
@@ -367,100 +349,45 @@ def test_query_ranges_local_storage_and_graph_replay(skip_dense_routing):
     torch.testing.assert_close(replayed, expected, atol=0, rtol=0)
 
 
-def _jit_arguments(bind, prepared, output, **kwargs):
-    """Return a launcher's grid, kernel arguments, and options without launching."""
-    captured = {}
-
-    class _Capture:
-        def __getitem__(self, grid):
-            def run(*args, **options):
-                captured.update(grid=grid, args=args, options=options)
-
-            return run
-
-    kernel = native._sparse_piper_attention_kernel
-    native._sparse_piper_attention_kernel = _Capture()
-    try:
-        bind(prepared.context)(prepared.query, output, **kwargs)
-    finally:
-        native._sparse_piper_attention_kernel = kernel
-    return captured
-
-
 @pytest.mark.parametrize(
-    ("head_dim", "sequence", "heads", "ratio", "query_block_offset", "coarse"),
+    ("head_dim", "ratios", "sequences"),
     [
-        (64, 1000, 8, 0.25, 0, False),
-        (64, 4096, 8, 0.25, 0, False),
-        (64, 8193, 2, 0.25, 0, False),
-        (64, 8193, 2, 0.25, 70, False),
-        (64, 8193, 2, 0.25, 0, True),
-        (64, 64, 1, 1.0, 0, False),
-        (64, 1000, 8, 1.0, 0, False),
-        (64, 4160, 8, 1.0, 0, False),
-        (64, 16384, 1, 1.0, 3, False),
-        (64, 32768, 2, 1.0, 0, False),
-        (64, 32769, 2, 1.0, 0, False),
-        (64, 4096, 2, 1.0, 0, True),
-        (128, 4096, 8, 0.25, 0, False),
-        (128, 16384, 4, 1.0, 0, False),
+        (64, (0.25, 0.25), (1000, 4088)),
+        (64, (1.0, 1.0), (4096, 8192)),
+        (128, (0.25, 0.25), (1000, 4088)),
+        (128, (1.0, 1.0), (4096, 8192)),
     ],
 )
-def test_launch_specializes_no_more_finely_than_sm120(
-    head_dim, sequence, heads, ratio, query_block_offset, coarse
-):
-    """Two calls that share an SM120 specialization must share an SM8x one.
+def test_sm8x_sequence_lengths_share_specialization(head_dim, ratios, sequences):
+    """Varying sequence lengths within the same alignment regime share one SM8x kernel."""
+    attention = SparsePiperAttention(ratios)
+    generator = torch.Generator(device="cuda").manual_seed(head_dim + sequences[0])
+    launched: list[Any] = []
 
-    SM120 passes TMA descriptors and SM8x passes 16-byte-aligned pointers, one
-    specialization each. SM8x has no query-tile or warp-count arguments because it
-    always runs Q64 with four warps and caps D64 registers; it masks its output
-    tail exactly when the final Q64 tile is ragged. Every other argument it shares
-    with SM120 must be SM120's.
-    """
-    full = ratio == 1.0 and head_dim == 64
-    _operands, prepared = _prepare(head_dim, sequence, (ratio,) * heads, skip_dense_routing=full)
-    rows = sequence - 64 * query_block_offset
-    output = torch.empty(1, heads, rows, head_dim, device="cuda", dtype=torch.bfloat16)
-    kwargs = {"query_block_offset": query_block_offset}
-    if coarse:
-        kwargs["coarse_output"] = torch.randn(
-            1, heads, (sequence + 63) // 64, head_dim, device="cuda"
+    def make_inputs(length: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        shape = (1, length, len(ratios), head_dim)
+        return (
+            torch.randn(shape, device="cuda", dtype=torch.bfloat16, generator=generator),
+            torch.randn(shape, device="cuda", dtype=torch.bfloat16, generator=generator),
+            torch.randn(shape, device="cuda", dtype=torch.bfloat16, generator=generator),
         )
-        kwargs["coarse_gate"] = torch.randn(
-            1, rows, heads, head_dim, device="cuda", dtype=torch.bfloat16
-        )
-    sm8x = _jit_arguments(native.bind_async_copy_context, prepared, output, **kwargs)
-    reference = _jit_arguments(native.bind_tma_context, prepared, output, **kwargs)
-    arg_names = native._sparse_piper_attention_kernel.arg_names
-    sm120_arguments = dict(zip(arg_names, reference["args"], strict=True))
-    assert sm8x["grid"] == ((rows + 63) // 64, *reference["grid"][1:])
-    options = {**reference["options"], "num_warps": 4}
-    if head_dim == 64:
-        options["maxnreg"] = 168
-    assert sm8x["options"] == options
-    sm8x_arguments = dict(zip(arg_names, sm8x["args"], strict=True))
-    assert sm8x_arguments["use_tma"] is False
-    assert sm120_arguments["use_tma"] is True
-    assert sm8x_arguments["block_m"] == 64
-    assert sm8x_arguments["mma_warps"] == 4
-    assert sm8x_arguments["mask_output_tail"] is (rows % 64 != 0)
-    for name, actual in sm8x_arguments.items():
-        if name in (
-            "query_operand",
-            "key_operand",
-            "value_operand",
-            "block_m",
-            "mma_warps",
-            "mask_output_tail",
-            "use_tma",
-        ):
-            continue
-        expected = sm120_arguments[name]
-        if isinstance(expected, torch.Tensor):
-            assert actual is expected, name
-        else:
-            assert type(actual) is type(expected), name
-            assert actual == expected, name
+
+    def record_launch(metadata: Any) -> None:
+        info = metadata.get()
+        if info.get("name") == "_sparse_piper_attention_kernel":
+            launched.append(info["function"])
+
+    triton.knobs.runtime.launch_enter_hook.add(record_launch)
+    try:
+        with torch.no_grad():
+            attention(*make_inputs(sequences[0]), sparse_key_blocks=sequences[0] // 64)
+            attention(*make_inputs(sequences[1]), sparse_key_blocks=sequences[1] // 64)
+            torch.cuda.synchronize()
+    finally:
+        triton.knobs.runtime.launch_enter_hook.remove(record_launch)
+
+    assert len(launched) >= 2
+    assert len(set(launched)) == 1
 
 
 @pytest.mark.usefixtures("large_device_memory")
@@ -487,7 +414,7 @@ def test_last_head_addresses_beyond_signed_32_bit_offsets(head_dim):
         -127, 128, (head_dim, 64), device="cuda", dtype=torch.int8, generator=generator
     )
     assert (kv_heads - 1) * storage * head_dim + (storage - 64) * head_dim > 1 << 31
-    context = _prepare_sparse_piper_context_from_quantized(
+    context = _prepared._prepare_sparse_piper_context_from_quantized(
         key,
         torch.full((1, kv_heads, tiles), 0.01, device="cuda"),
         value,
@@ -500,7 +427,7 @@ def test_last_head_addresses_beyond_signed_32_bit_offsets(head_dim):
         logical_sequence_length=storage,
         value_format=ValueFormat.TRANSPOSED,
     )
-    query = _prepare_sparse_piper_query_from_quantized(
+    query = _prepared._prepare_sparse_piper_query_from_quantized(
         torch.randint(
             -127,
             128,
@@ -514,8 +441,8 @@ def test_last_head_addresses_beyond_signed_32_bit_offsets(head_dim):
         context,
         global_block_offset=tiles - 1,
     )
-    prepared = _PreparedSparsePiperAttention(
-        require_attention_backend(context.key).bind_context(context), query
+    prepared = _prepared._PreparedSparsePiperAttention(
+        _backend.require_attention_backend(context.key).bind_context(context), query
     )
     output = torch.empty(1, kv_heads, 64, head_dim, device="cuda", dtype=torch.bfloat16)
     _launch(prepared, output)

@@ -16,17 +16,23 @@ from torch.nn import functional as F  # noqa: N812
 
 from piper_kernels import compile_options, piper_attention
 from piper_kernels.fusions.convrot_int8_piper import (
-    _compile,
-    query,
-)
-from piper_kernels.fusions.convrot_int8_piper import (
     key as key_projection,
 )
+from piper_kernels.fusions.convrot_int8_piper import query
 from piper_kernels.fusions.convrot_int8_piper import (
     value as value_projection,
 )
 
 from .test_query import _qk_quantization
+
+_ = (key_projection, query, value_projection)
+
+
+def _fold_attention_projections(graph: torch.fx.Graph) -> None:
+    passes = compile_options(linear=False, attention=True)["post_grad_custom_pre_pass"]
+    assert isinstance(passes, tuple)
+    for compiler_pass in passes:
+        compiler_pass(graph, is_inference=True)
 
 
 def _semantic_graph(*, dtype=torch.bfloat16, affine=True, permute=True, device="cpu"):
@@ -121,7 +127,7 @@ def test_fake_rewrite_preserves_floating_key_value_and_padded_query(
     key = next(node for node in graph.nodes if node.target == "key")
     value = next(node for node in graph.nodes if node.target == "value")
 
-    _compile.fold_attention_projections(graph)
+    _fold_attention_projections(graph)
 
     targets = _targets(graph)
     assert targets.count(torch.ops.piper_kernels.convrot_int8_prepare_input.default) == 1
@@ -322,7 +328,7 @@ def _explicit_fused(model, arguments):
     qdata, scales = torch.ops.piper_kernels.convrot_int8_prepare_input(
         hidden, 256, None, model.input_scale
     )
-    prepared_query, query_scales = query._project_query_op(
+    prepared_query, query_scales = torch.ops.piper_kernels.convrot_int8_piper_project_query.default(
         qdata,
         scales,
         model.weight,
@@ -472,7 +478,7 @@ def _explicit_qkv(model, arguments):
     data, scales = torch.ops.piper_kernels.convrot_int8_prepare_input(
         context, 256, None, model.input_scale
     )
-    q, qscale = query._project_query_op(
+    q, qscale = torch.ops.piper_kernels.convrot_int8_piper_project_query.default(
         qdata,
         qs,
         model.weight,
@@ -486,7 +492,7 @@ def _explicit_qkv(model, arguments):
         head_dim=model.head_dim,
         qk_quantization=_qk_quantization(),
     )
-    k, kscale, kcenter = key_projection._project_key_op(
+    k, kscale, kcenter = torch.ops.piper_kernels.convrot_int8_piper_project_key.default(
         data,
         scales,
         model.key_weight,
@@ -498,7 +504,7 @@ def _explicit_qkv(model, arguments):
         head_dim=model.head_dim,
         qk_quantization=_qk_quantization(),
     )
-    v, mult, logs, mean = value_projection._project_value_op(
+    v, mult, logs, mean = torch.ops.piper_kernels.convrot_int8_piper_project_value.default(
         data,
         scales,
         model.value_weight,
@@ -645,7 +651,7 @@ def test_qkv_fake_rewrite_shares_preparation_without_hardware_execution(
 ):
     graph = _qkv_semantic_graph(device="cuda:0")
     mock_cuda_target(monkeypatch, (12, 0) if architecture == "sm120" else (8, 9))
-    _compile.fold_attention_projections(graph)
+    _fold_attention_projections(graph)
     granularity = "per_thread" if architecture == "sm89" else "per_warp"
     for operation, scales in (("query", query_scales), ("key", key_scales)):
         producer = next(
@@ -683,9 +689,19 @@ def test_qkv_preparation_reuse_keeps_late_tuple_users_after_attention(monkeypatc
         if node.target is torch.ops.piper_kernels.piper_attention.default
     )
     with graph.inserting_before(linear):
-        data, scales, _ = _compile._compile_fx.emit_prepared_input(
-            graph, linear.args[0], 256, None, (2, 65, 256), linear.args[6]
+        prepare_call = graph.call_function(
+            torch.ops.piper_kernels.convrot_int8_prepare_input.default,
+            args=(linear.args[0], 256, None, linear.args[6]),
         )
+        with FakeTensorMode():
+            val_shape = tuple(linear.args[0].meta["val"].shape[:-1])
+            q_val = torch.empty((*val_shape, 256), device="cuda:0", dtype=torch.int8)
+            s_val = torch.empty(val_shape, device="cuda:0", dtype=torch.float32)
+        prepare_call.meta["val"] = (q_val, s_val)
+        data = graph.call_function(operator.getitem, args=(prepare_call, 0))
+        data.meta["val"] = q_val
+        scales = graph.call_function(operator.getitem, args=(prepare_call, 1))
+        scales.meta["val"] = s_val
     attention.append(data)
     data.append(scales)
     output = next(node for node in graph.nodes if node.op == "output")
@@ -694,7 +710,7 @@ def test_qkv_preparation_reuse_keeps_late_tuple_users_after_attention(monkeypatc
     graph.lint()
     mock_cuda_target(monkeypatch, (12, 0))
 
-    _compile.fold_attention_projections(graph)
+    _fold_attention_projections(graph)
 
     graph.lint()
     targets = _targets(graph)
@@ -715,7 +731,7 @@ def test_context_escape_preserves_the_query_only_rewrite(monkeypatch, escaped_op
     attn_out = next(iter(attention.users))
     output.args = ((attn_out, attention.args[escaped_operand]),)
     mock_cuda_target(monkeypatch, (12, 0))
-    _compile.fold_attention_projections(graph)
+    _fold_attention_projections(graph)
     targets = _targets(graph)
     assert torch.ops.piper_kernels.piper_attention_from_quantized_query.default in targets
     assert torch.ops.piper_kernels.piper_attention_from_quantized.default not in targets

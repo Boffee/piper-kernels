@@ -12,7 +12,6 @@ from torch.nn import functional as F  # noqa: N812
 from piper_kernels.attention.kernels.qk_quantization.int8.sage import (
     triton as qk_quantization,
 )
-from piper_kernels.attention.kernels.qk_quantization.int8.sage._rotation import SIGNED_HADAMARD_MASK
 from piper_kernels.attention.kernels.sparse_piper.layout import padded_sequence_length
 
 _BLOCK_ROWS = 64
@@ -21,7 +20,9 @@ _BLOCK_ROWS = 64
 def _rotate_fp64(values):
     head_dim = values.shape[-1]
     offsets = torch.arange(head_dim, device=values.device)
-    words = torch.tensor(SIGNED_HADAMARD_MASK, device=values.device, dtype=torch.int64)
+    words = torch.tensor(
+        qk_quantization.SIGNED_HADAMARD_MASK, device=values.device, dtype=torch.int64
+    )
     result = values * (2 * ((words[offsets // 32] >> (offsets % 32)) & 1) - 1)
     for level in range(head_dim.bit_length() - 1):
         distance = 1 << level

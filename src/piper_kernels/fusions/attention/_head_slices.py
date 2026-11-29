@@ -23,8 +23,8 @@ from typing import cast
 import torch
 from torch.fx.node import Argument
 
+from piper_kernels.compiler import argument_metadata, bind_arguments, call_in_schema_order
 from piper_kernels.fusions.residual_updates._graph import call_functional
-from piper_kernels.linear import _compile_fx as linear_fx
 
 # Two slices halve K and V; more would save less, since other buffers then dominate.
 NUM_HEAD_SLICES = 2
@@ -118,25 +118,25 @@ def _find_producer(
     for target, names in producer.items():
         node = _find_exclusive_producer(operands, names, target, consumer)
         if node is not None:
-            bound = linear_fx.bind_arguments(node)
+            bound = bind_arguments(node)
             if bound is not None:
                 return target, bound, names
     return None
 
 
 def _rows(value: Argument) -> int | None:
-    metadata = linear_fx.argument_metadata(value)
+    metadata = argument_metadata(value)
     return metadata.shape[0] if isinstance(metadata, torch.Tensor) else None
 
 
 def _slice_share(graph: torch.fx.Graph, value: Argument, slice_index: int, dim: int) -> Argument:
     """Slice one head slice's share of ``value`` along ``dim``; None stays None."""
-    metadata = linear_fx.argument_metadata(value)
+    metadata = argument_metadata(value)
     if not isinstance(metadata, torch.Tensor):
         return None
     size = metadata.shape[dim] // NUM_HEAD_SLICES
     bounds = {"dim": dim, "start": slice_index * size, "end": (slice_index + 1) * size}
-    return linear_fx.call_in_schema_order(
+    return call_in_schema_order(
         graph, torch.ops.aten.slice.Tensor, {"self": value, **bounds}, compute_val=True
     )
 
@@ -216,7 +216,7 @@ def add_in_head_slices(
                 if name in values
             },
             # The output GEMM needs each slice's input columns contiguous.
-            slicing.columns: linear_fx.call_in_schema_order(
+            slicing.columns: call_in_schema_order(
                 graph,
                 torch.ops.aten.clone.default,
                 {
@@ -237,7 +237,7 @@ def add_in_head_slices(
                 for name in slicing.producer_rows
                 if name in arguments
             }
-            produced = linear_fx.call_in_schema_order(
+            produced = call_in_schema_order(
                 graph, target, {**arguments, **sliced}, compute_val=True
             )
             for index, name in enumerate(names):

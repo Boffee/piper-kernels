@@ -11,13 +11,13 @@ from lib.sparse_piper import reference_value_storage
 from torch.nn import functional as F  # noqa: N812
 
 from piper_kernels import SparsePiperAttention
-from piper_kernels.attention.sparse_piper_attention._backend import require_attention_backend
-from piper_kernels.attention.sparse_piper_attention._contracts import (
-    _MINMAX_ROUTING,
-)
+from piper_kernels.attention.kernels.sparse_piper.layout import ValueFormat
 from piper_kernels.fusions.convrot_int8_sparse_piper import key, query, value
 
 from ._helpers import projection_available
+
+_ = (key, query, value)
+_MINMAX_ROUTING = 0
 
 _BATCH = 1
 _SEQUENCE = 192
@@ -110,10 +110,14 @@ def _operands(
     )
 
 
+def _value_format() -> ValueFormat:
+    return ValueFormat.AMD_WMMA if torch.version.hip is not None else ValueFormat.TRANSPOSED
+
+
 def _prepare(
     operands: _Operands,
 ) -> tuple[_QuantizedQueryOperands, _QuantizedKeyOperands, _QuantizedValueOperands]:
-    prepared_query = query._project_query_op(
+    prepared_query = torch.ops.piper_kernels.convrot_int8_sparse_piper_project_query.default(
         operands.input_qdata,
         operands.input_scale,
         operands.query_weight,
@@ -125,7 +129,7 @@ def _prepare(
         _HEAD_DIM**-0.5,
         _MINMAX_ROUTING,
     )
-    prepared_key = key._project_key_op(
+    prepared_key = torch.ops.piper_kernels.convrot_int8_sparse_piper_project_key.default(
         operands.input_qdata,
         operands.input_scale,
         operands.key_weight,
@@ -136,12 +140,12 @@ def _prepare(
         1e-5,
         _MINMAX_ROUTING,
     )
-    prepared_value = value._project_value_op(
+    prepared_value = torch.ops.piper_kernels.convrot_int8_sparse_piper_project_value.default(
         operands.input_qdata,
         operands.input_scale,
         operands.value_weight,
         operands.value_weight_scale,
-        value_format=int(require_attention_backend(operands.input_qdata).value_format),
+        value_format=int(_value_format()),
     )
     return prepared_query, prepared_key, prepared_value
 
@@ -286,7 +290,7 @@ def test_ragged_fused_projection_matches_materialized_attention(
     assert not torch.count_nonzero(prepared_query[0][:, :, sequence_length:])
     assert not torch.count_nonzero(prepared_key[0][:, :, sequence_length:])
     storage = prepared_key[0].shape[2]
-    value_format = require_attention_backend(prepared_key[0]).value_format
+    value_format = _value_format()
     padding = torch.arange(storage, device=prepared_key[0].device) >= sequence_length
     padding = padding.expand(batch, _HEADS, _HEAD_DIM, storage)
     assert not torch.count_nonzero(

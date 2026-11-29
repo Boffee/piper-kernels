@@ -3,6 +3,7 @@
 import pytest
 import torch
 from _accelerators import exact_sm120_available
+from _oracles import per_tensor_amax_to_scale
 from torch.nn import functional as F  # noqa: N812
 
 from piper_kernels import compile_options
@@ -12,10 +13,6 @@ from piper_kernels.weights.nvfp4 import NVFP4ActQuant, PiperNVFP4Tensor
 
 def _act_quant(dynamic: bool) -> NVFP4ActQuant:
     return "dynamic" if dynamic else "static"
-
-
-def _per_tensor_amax_to_scale(amax: torch.Tensor) -> torch.Tensor:
-    return amax.to(torch.float32) / (448.0 * 6.0)
 
 
 def test_from_quantized_reuses_contiguous_and_canonicalizes_strided() -> None:
@@ -134,7 +131,7 @@ def test_dequantize_accepts_an_output_dtype() -> None:
 def test_from_hp_computes_global_scale_and_detaches() -> None:
     torch.manual_seed(418)
     source = torch.randn(128, 256, dtype=torch.bfloat16).requires_grad_()
-    per_tensor_scale = _per_tensor_amax_to_scale(source.detach().float().abs().amax())
+    per_tensor_scale = per_tensor_amax_to_scale(source.detach().float().abs().amax())
 
     weight = PiperNVFP4Tensor.from_hp(
         source,
@@ -321,7 +318,7 @@ def test_cuda_semantic_linear_matches_portable_reference(
     torch.manual_seed(417)
     input = torch.randn(257, 256, device="cuda", dtype=torch.bfloat16)  # noqa: A001
     weight = torch.randn(128, 256, device="cuda", dtype=torch.bfloat16)
-    activation_scale = None if dynamic else _per_tensor_amax_to_scale(input.abs().amax())
+    activation_scale = None if dynamic else per_tensor_amax_to_scale(input.abs().amax())
     piper_weight = PiperNVFP4Tensor.from_hp(
         weight,
         compute_per_tensor_scale=True,
@@ -363,7 +360,7 @@ def test_cuda_high_first_linear_matches_low_first() -> None:
     low = PiperNVFP4Tensor.from_hp(
         source,
         compute_per_tensor_scale=True,
-        act_per_tensor_scale=_per_tensor_amax_to_scale(input.abs().amax()),
+        act_per_tensor_scale=per_tensor_amax_to_scale(input.abs().amax()),
         is_swizzled_scales=True,
         act_quant=_act_quant(False),
     )

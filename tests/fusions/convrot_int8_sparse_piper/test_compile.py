@@ -1,9 +1,11 @@
 """Tests for automatic ConvRot INT8-to-sparse-Piper graph fusion."""
 
+from contextlib import contextmanager
 from typing import TypedDict, Unpack
 
 import pytest
 import torch
+import triton
 from _accelerators import ensure_convrot_int8_linear_ops
 from _compile_capture import TargetCapturePass
 from torch.nn import functional as F  # noqa: N812
@@ -13,41 +15,52 @@ from piper_kernels import (
     compile_options,
     sparse_piper_coarse_residual,
 )
-from piper_kernels.attention.kernels.sparse_piper.layout import TILE_ROWS
-from piper_kernels.attention.sparse_piper_attention import _backend as attention_backend
-from piper_kernels.attention.sparse_piper_attention._backend import require_attention_backend
-from piper_kernels.attention.sparse_piper_attention._quantized_dispatch import (
-    _sparse_piper_attention_from_quantized_op,
-)
+from piper_kernels.attention.kernels.sparse_piper.layout import TILE_ROWS, ValueFormat
 from piper_kernels.fusions.convrot_int8_sparse_piper import key as fused_key
 from piper_kernels.fusions.convrot_int8_sparse_piper import output as output_fusion
 from piper_kernels.fusions.convrot_int8_sparse_piper import query as fused_query
 from piper_kernels.fusions.convrot_int8_sparse_piper import value as fused_value
-from piper_kernels.linear.convrot.int8 import _backend as linear_backend
 from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
 
 from .._accuracy import assert_fusion_output_close
 from ._helpers import output_available, projection_available
 
+_ = (fused_key, fused_query, fused_value, output_fusion)
 _POST_GRAD_PRE_PASS = "post_grad_custom_pre_pass"
+_TRACKED_KERNELS: dict[str, set[int]] = {}
 
 
+@contextmanager
+def _install_kernel_specialization_tracker(names: tuple[str, ...]):
+    _TRACKED_KERNELS.clear()
+    for name in names:
+        _TRACKED_KERNELS[name] = set()
+
+    def hook(meta) -> None:
+        entry = meta.get()
+        kernel_name = entry.get("name")
+        if kernel_name in _TRACKED_KERNELS:
+            handle = entry.get("function")
+            if handle is not None:
+                _TRACKED_KERNELS[kernel_name].add(handle)
+
+    triton.knobs.runtime.launch_enter_hook.add(hook)
+    try:
+        yield _TRACKED_KERNELS
+    finally:
+        triton.knobs.runtime.launch_enter_hook.remove(hook)
+
+
+@contextmanager
 def _reset_attention_kernel_cache():
-    """Clear and return the active backend's attention kernel."""
-    module = (
-        attention_backend.amd_gluon
-        if torch.version.hip is not None
-        else attention_backend.nvidia_gluon
-    )
-    assert module is not None
-    kernel = module._sparse_piper_attention_kernel
-    kernel.device_caches.clear()
-    return kernel
+    """Track distinct attention kernel specializations via Triton launch hooks."""
+    with _install_kernel_specialization_tracker(("_sparse_piper_attention_kernel",)) as tracked:
+        yield tracked["_sparse_piper_attention_kernel"]
 
 
-def _compiled_specialization_count(kernel) -> int:
-    """Count compiled variants across accelerator devices."""
-    return sum(len(device_cache[0]) for device_cache in kernel.device_caches.values())
+def _compiled_specialization_count(tracked) -> int:
+    """Count distinct compiled variants observed across hardware launches."""
+    return len(tracked)
 
 
 def _expected_specialization_count(cases) -> int:
@@ -618,7 +631,7 @@ def _run_explicit_fused_projection(  # noqa: PLR0913
         for projection in (model.query, model.key, model.value)
     )
     routing_mode = model.sparse_attention._routing_mode
-    query = fused_query._project_query_op(
+    query = torch.ops.piper_kernels.convrot_int8_sparse_piper_project_query.default(
         *query_input,
         model.query.weight.qdata,
         model.query.weight.scale,
@@ -632,7 +645,7 @@ def _run_explicit_fused_projection(  # noqa: PLR0913
         head_dim=model.head_dim,
         bias=model.query.bias,
     )
-    key = fused_key._project_key_op(
+    key = torch.ops.piper_kernels.convrot_int8_sparse_piper_project_key.default(
         *key_input,
         model.key.weight.qdata,
         model.key.weight.scale,
@@ -650,15 +663,18 @@ def _run_explicit_fused_projection(  # noqa: PLR0913
         model.value.weight.qdata,
         model.value.weight.scale,
     )
-    value = fused_value._project_value_op(
+    value_format = int(
+        ValueFormat.AMD_WMMA if torch.version.hip is not None else ValueFormat.TRANSPOSED
+    )
+    value = torch.ops.piper_kernels.convrot_int8_sparse_piper_project_value.default(
         *projection_arguments,
         block_lengths,
         model.head_dim,
         bias=model.value.bias,
-        value_format=int(require_attention_backend(hidden_states).value_format),
+        value_format=value_format,
     )
     if coarse_gate is None:
-        return _sparse_piper_attention_from_quantized_op(
+        return torch.ops.piper_kernels.sparse_piper_attention_from_quantized.default(
             *query,
             *key,
             *value,
@@ -674,7 +690,7 @@ def _run_explicit_fused_projection(  # noqa: PLR0913
         )
     assert coarse_scale is not None
     assert coarse_key_blocks is not None
-    return _sparse_piper_attention_from_quantized_op(
+    return torch.ops.piper_kernels.sparse_piper_attention_from_quantized.default(
         *query,
         *key,
         *value,
@@ -722,7 +738,7 @@ def _run_explicit_attention_output(  # noqa: PLR0913
         force_tile_ids=force_tile_ids,
         force_tile_counts=force_tile_counts,
     )
-    projected = linear_backend.require_linear_backend(attention).linear(
+    projected = torch.ops.piper_kernels.convrot_int8_linear.default(
         attention.reshape(
             hidden_states.shape[0],
             hidden_states.shape[1],
@@ -732,7 +748,8 @@ def _run_explicit_attention_output(  # noqa: PLR0913
         model.output.weight.scale,
         model.output.bias,
         model.output.weight.group_size,
-        input_scale=model.output.weight.act_per_tensor_scale,
+        None,
+        model.output.weight.act_per_tensor_scale,
     )
     return projected, attention
 
@@ -1359,28 +1376,27 @@ def test_compile_fuses_every_bounded_attention_feature(head_dim: int, routing: s
 )
 @pytest.mark.parametrize("routing", ["mean", "minmax"])
 @pytest.mark.parametrize(
-    ("dtype", "query_affine", "query_chunk_rows"),
+    ("dtype", "query_affine", "sequence_length"),
     [
-        (torch.float16, True, 64),
-        (torch.float16, False, 4096),
-        (torch.bfloat16, True, 4096),
-        (torch.bfloat16, False, 64),
-        (torch.float32, True, 64),
-        (torch.float32, False, 4096),
+        (torch.float16, True, 8256),
+        (torch.float16, False, 512),
+        (torch.bfloat16, True, 512),
+        (torch.bfloat16, False, 8256),
+        (torch.float32, True, 8256),
+        (torch.float32, False, 512),
     ],
 )
 def test_compile_lifetime_chunks_a_projected_coarse_gate(
     query_affine: bool,
     dtype: torch.dtype,
-    monkeypatch: pytest.MonkeyPatch,
     routing: str,
-    query_chunk_rows: int,
+    sequence_length: int,
 ) -> None:
-    # Keep every parameter pair, including both norm and chunk paths per dtype.
+    # Keep every parameter pair across single-chunk (512) and multi-chunk (8256) graphs.
     torch.manual_seed(725)
-    monkeypatch.setattr(output_fusion, "_DEFAULT_QUERY_CHUNK_ROWS", query_chunk_rows)
-    # Eight chunks exercise gate production while Q/attention/output reuse slots.
-    model = _ProjectedGateCoarseSparseAttentionOutput(routing=routing, sequence_length=512).eval()
+    model = _ProjectedGateCoarseSparseAttentionOutput(
+        routing=routing, sequence_length=sequence_length
+    ).eval()
     model.set_activation_dtype(dtype)
     model.set_projection_bias(dtype)
     if not query_affine:
@@ -1434,6 +1450,93 @@ def test_compile_lifetime_chunks_a_projected_coarse_gate(
         torch.ops.piper_kernels.sparse_piper_attention_from_quantized.default,
     )
     assert all(target not in capture.targets for target in absent_targets)
+    if sequence_length == 512:
+        # Exercise explicit 8-chunk reuse with explicit query_chunk_rows=64 on 512 tokens.
+        attention_launches = []
+
+        def record_attention(meta) -> None:
+            if meta.get().get("name") == "_sparse_piper_attention_kernel":
+                attention_launches.append(meta.get().get("name"))
+
+        triton.knobs.runtime.launch_enter_hook.add(record_attention)
+        try:
+            with torch.no_grad():
+                ensure_convrot_int8_linear_ops()
+                prepared, prepared_scale = (
+                    torch.ops.piper_kernels.convrot_int8_prepare_input.default(
+                        hidden_states, model.query.weight.group_size, None, None
+                    )
+                )
+                routing_mode = model.sparse_attention._routing_mode
+                prepared_key = (
+                    torch.ops.piper_kernels.convrot_int8_sparse_piper_project_key.default(
+                        prepared,
+                        prepared_scale,
+                        model.key.weight.qdata,
+                        model.key.weight.scale,
+                        model.key_norm,
+                        model.cos,
+                        model.sin,
+                        1e-5,
+                        routing_mode,
+                        head_dim=model.head_dim,
+                        bias=model.key.bias,
+                    )
+                )
+                value_format = int(
+                    ValueFormat.AMD_WMMA
+                    if torch.version.hip is not None
+                    else ValueFormat.TRANSPOSED
+                )
+                prepared_value = (
+                    torch.ops.piper_kernels.convrot_int8_sparse_piper_project_value.default(
+                        prepared,
+                        prepared_scale,
+                        model.value.weight.qdata,
+                        model.value.weight.scale,
+                        None,
+                        model.head_dim,
+                        bias=model.value.bias,
+                        value_format=value_format,
+                    )
+                )
+                ops = torch.ops.piper_kernels
+                chunked = ops.convrot_int8_sparse_piper_projected_query_attention_output.default(
+                    prepared,
+                    prepared_scale,
+                    model.query.weight.qdata,
+                    model.query.weight.scale,
+                    model.query_norm,
+                    model.cos,
+                    model.sin,
+                    1e-5,
+                    model.head_dim**-0.5,
+                    *prepared_key,
+                    *prepared_value,
+                    model.sparse_attention._ratio_profile,
+                    model.sparse_key_blocks,
+                    model.sequence_length,
+                    routing_mode,
+                    model.output.weight.qdata,
+                    model.output.weight.scale,
+                    model.output.bias,
+                    model.output.weight.group_size,
+                    64,
+                    coarse_scale=model.coarse_scale,
+                    coarse_key_blocks=model.coarse_key_blocks,
+                    gate_input=prepared,
+                    gate_input_scale=prepared_scale,
+                    gate_weight_qdata=model.gate.weight.qdata,
+                    gate_weight_scale=model.gate.weight.scale,
+                    gate_bias=model.gate.bias,
+                    query_bias=model.query.bias,
+                    output_dtype=dtype,
+                )
+                torch.cuda.synchronize()
+        finally:
+            triton.knobs.runtime.launch_enter_hook.remove(record_attention)
+        assert len(attention_launches) == 8
+        assert_fusion_output_close(chunked, expected)
 
 
 @pytest.mark.gpu
@@ -1488,7 +1591,6 @@ def test_attention_output_fusion_fails_closed_when_attention_escapes() -> None:
 )
 def test_fused_projection_reuses_one_dynamic_shape_route_capacity_graph() -> None:
     torch.manual_seed(709)
-    attention_kernel = _reset_attention_kernel_cache()
     model = _DynamicSparseProjectionAttention().eval()
     capture = TargetCapturePass()
     options = capture.wrap_options(compile_options(attention=True))
@@ -1499,7 +1601,7 @@ def test_fused_projection_reuses_one_dynamic_shape_route_capacity_graph() -> Non
         options=options,
     )
 
-    with torch.no_grad():
+    with _reset_attention_kernel_cache() as attention_kernel, torch.no_grad():
         cases = (
             (192, 2),
             (193, 2),
@@ -1558,7 +1660,6 @@ def test_fused_projection_reuses_one_dynamic_shape_route_capacity_graph() -> Non
 )
 def test_fused_coarse_projection_reuses_one_dynamic_shape_graph() -> None:
     torch.manual_seed(711)
-    attention_kernel = _reset_attention_kernel_cache()
     model = _DynamicCoarseSparseProjectionAttention().eval()
     capture = TargetCapturePass()
     options = capture.wrap_options(compile_options(attention=True))
@@ -1570,7 +1671,7 @@ def test_fused_coarse_projection_reuses_one_dynamic_shape_graph() -> None:
     )
 
     cases = ((193, 2), (256, 3), (257, 3))
-    with torch.no_grad():
+    with _reset_attention_kernel_cache() as attention_kernel, torch.no_grad():
         for sequence, sparse_key_blocks in cases:
             hidden_states = torch.randn(
                 model.batch,
@@ -1785,14 +1886,8 @@ def test_sparse_piper_projection_fails_closed_for_strided_rope() -> None:
 
 @pytest.mark.gpu
 @pytest.mark.skipif(not output_available(), reason="requires fused sparse output support")
-def test_forced_output_fusion_reuses_dynamic_shapes_and_runtime_contents(monkeypatch) -> None:
-    from piper_kernels.attention.sparse_piper_attention._routes_triton import (  # noqa: PLC0415
-        _scatter_force_tile_bits,
-        _single_load_radix_select_packed_routes_kernel,
-    )
-
+def test_forced_output_fusion_reuses_dynamic_shapes_and_runtime_contents() -> None:
     torch.manual_seed(739)
-    monkeypatch.setattr(output_fusion, "_DEFAULT_QUERY_CHUNK_ROWS", 128)
     model = _DynamicSparseProjectionAttentionOutput().eval()
 
     def run(hidden, cos, sin, ids, counts):
@@ -1806,17 +1901,14 @@ def test_forced_output_fusion_reuses_dynamic_shapes_and_runtime_contents(monkeyp
         fullgraph=True,
         options=capture.wrap_options(compile_options(attention=True)),
     )
-    attention_kernel = _reset_attention_kernel_cache()
-    kernels = (
-        _scatter_force_tile_bits,
-        _single_load_radix_select_packed_routes_kernel,
-        attention_kernel,
+    kernel_names = (
+        "_scatter_force_tile_bits",
+        "_single_load_radix_select_packed_routes_kernel",
+        "_sparse_piper_attention_kernel",
     )
-    for kernel in kernels:
-        kernel.device_caches.clear()
     specializations = None
-    with torch.no_grad():
-        for batch, sequence, capacity in ((2, 512, 3), (3, 1024, 7), (2, 768, 5)):
+    with _install_kernel_specialization_tracker(kernel_names) as tracked, torch.no_grad():
+        for batch, sequence, capacity in ((2, 8256, 3), (3, 8704, 7), (2, 8448, 5)):
             hidden = torch.randn(
                 batch, sequence, model.input_features, device="cuda", dtype=torch.bfloat16
             )
@@ -1847,9 +1939,12 @@ def test_forced_output_fusion_reuses_dynamic_shapes_and_runtime_contents(monkeyp
                 actual = compiled(hidden, cos, sin, ids, counts)
                 assert_fusion_output_close(actual, expected)
                 assert capture.calls == 1
-            compiled_counts = tuple(_compiled_specialization_count(kernel) for kernel in kernels)
+            compiled_counts = tuple(
+                _compiled_specialization_count(tracked[k]) for k in kernel_names
+            )
             if specializations is None:
                 specializations = compiled_counts
+                assert all(count > 0 for count in specializations)
             else:
                 assert compiled_counts == specializations
     assert (
@@ -1862,23 +1957,27 @@ def test_forced_output_fusion_reuses_dynamic_shapes_and_runtime_contents(monkeyp
 
 @pytest.mark.gpu
 @pytest.mark.skipif(not output_available(), reason="requires fused sparse output support")
-def test_forced_coarse_output_builds_membership_once(monkeypatch) -> None:
+def test_forced_coarse_output_builds_membership_once() -> None:
     torch.manual_seed(743)
-    monkeypatch.setattr(output_fusion, "_DEFAULT_QUERY_CHUNK_ROWS", 64)
+    sequence = 8256
+    blocks = sequence // 64
     model = _ProjectedGateCoarseSparseAttentionOutput(
         routing="minmax",
-        sequence_length=512,
+        sequence_length=sequence,
         sparse_key_blocks=6,
         coarse_key_blocks=8,
     ).eval()
-    hidden = torch.randn(1, 512, model.input_features, device="cuda", dtype=torch.bfloat16)
-    lengths = torch.tensor([64, 17, 63, 32, 64, 48, 21, 64], device="cuda", dtype=torch.int32)
+    hidden = torch.randn(1, sequence, model.input_features, device="cuda", dtype=torch.bfloat16)
+    tail = torch.tensor([64, 17, 63, 32, 64, 48, 21, 64], device="cuda", dtype=torch.int32)
+    lengths = torch.cat((torch.full((blocks - 8,), 64, device="cuda", dtype=torch.int32), tail))
     ids = (
-        (torch.arange(8, device="cuda")[:, None] + torch.arange(2, device="cuda")[None, :])
+        (torch.arange(blocks, device="cuda")[:, None] + torch.arange(2, device="cuda")[None, :])
         .remainder(6)
         .int()
     )
-    counts = torch.tensor([0, 1, 2, 1, 2, 0, 2, 1], device="cuda", dtype=torch.int32)
+    counts = torch.tensor(
+        [0, 1, 2, 1, 2, 0, 2, 1] * (blocks // 8) + [1], device="cuda", dtype=torch.int32
+    )
     force_tiles = {"force_tile_ids": ids, "force_tile_counts": counts}
     capture = TargetCapturePass()
     compiled = torch.compile(
@@ -1887,7 +1986,7 @@ def test_forced_coarse_output_builds_membership_once(monkeypatch) -> None:
         options=capture.wrap_options(compile_options(attention=True)),
     )
     with torch.no_grad():
-        gate = model.gate(hidden).reshape(1, 512, model.heads, model.head_dim)
+        gate = model.gate(hidden).reshape(1, sequence, model.heads, model.head_dim)
         expected, _ = _run_explicit_attention_output(
             model,
             hidden,
@@ -1901,16 +2000,24 @@ def test_forced_coarse_output_builds_membership_once(monkeypatch) -> None:
             sparse_query_blocks=6,
             **force_tiles,
         )
-        build = attention_backend.build_force_tile_bitmask
-        builds = []
+        bitmask_launches = []
+        attention_launches = []
 
-        def counted_build(*args):
-            builds.append(1)
-            return build(*args)
+        def hook(meta) -> None:
+            name = meta.get().get("name")
+            if name == "_scatter_force_tile_bits":
+                bitmask_launches.append(name)
+            elif name == "_sparse_piper_attention_kernel":
+                attention_launches.append(name)
 
-        monkeypatch.setattr(attention_backend, "build_force_tile_bitmask", counted_build)
-        actual = compiled(hidden, lengths, 6, **force_tiles)
-    assert len(builds) == 1
+        triton.knobs.runtime.launch_enter_hook.add(hook)
+        try:
+            actual = compiled(hidden, lengths, 6, **force_tiles)
+            torch.cuda.synchronize()
+        finally:
+            triton.knobs.runtime.launch_enter_hook.remove(hook)
+    assert len(bitmask_launches) == 1
+    assert len(attention_launches) == 2
     valid = (torch.arange(64, device="cuda")[None, :] < lengths[:, None]).flatten()
     assert_fusion_output_close(actual[:, valid], expected[:, valid])
     assert (

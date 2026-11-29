@@ -2,12 +2,14 @@
 
 import pytest
 import torch
+from torch._subclasses.fake_tensor import FakeTensorMode
 
 from piper_kernels.fusions.convrot_int8_piper import output
 
 from .test_output import _arguments
 from .test_query import _NATIVE
 
+_ = output
 _OUTPUT_DTYPE_INDEX = 19
 
 
@@ -44,20 +46,22 @@ def test_residual_add_matches_materialized_attention_output(
         output_features=80 if output_expansion is None else 3 * head_dim + output_expansion,
     )
     base, gate, gate_indices = _residual_operands(arguments, "cuda")
-    projected = output._projected_query_attention_output_op(
+    projected = torch.ops.piper_kernels.convrot_int8_piper_projected_query_attention_output.default(
         *arguments, head_dim=head_dim, query_chunk_rows=128
     )
     selected = gate[gate_indices].view(base.shape)
     expected = (base.float() + selected.float() * projected.float()).to(base.dtype)
 
-    result = output._projected_query_attention_residual_add_op(
-        base,
-        gate,
-        gate_indices,
-        True,
-        *_attention_operands(arguments),
-        head_dim=head_dim,
-        query_chunk_rows=128,
+    result = (
+        torch.ops.piper_kernels.convrot_int8_piper_projected_query_attention_residual_add_.default(
+            base,
+            gate,
+            gate_indices,
+            True,
+            *_attention_operands(arguments),
+            head_dim=head_dim,
+            query_chunk_rows=128,
+        )
     )
 
     assert result is None
@@ -70,30 +74,32 @@ def test_residual_add_matches_materialized_attention_output(
 
 
 def test_residual_add_requires_one_base_row_per_query_token():
-    arguments = _arguments(sequence=65, device="meta")
-    base, gate, gate_indices = _residual_operands(arguments, "meta")
-    with pytest.raises(ValueError, match="one row per query token"):
-        output._projected_query_attention_residual_add_op_fake(
-            base[:, 1:],
-            gate,
-            gate_indices,
-            True,
-            *_attention_operands(arguments),
-            head_dim=64,
-        )
+    with FakeTensorMode():
+        arguments = _arguments(sequence=65, device="cuda:0")
+        base, gate, gate_indices = _residual_operands(arguments, "cuda:0")
+        with pytest.raises(ValueError, match="one row per query token"):
+            torch.ops.piper_kernels.convrot_int8_piper_projected_query_attention_residual_add_.default(
+                base[:, 1:],
+                gate,
+                gate_indices,
+                True,
+                *_attention_operands(arguments),
+                head_dim=64,
+            )
 
 
 def test_residual_add_validates_attention_operands_from_metadata():
     # Causal attention needs equal query and key lengths; these keys are 17 rows longer.
-    arguments = list(_arguments(sequence=65, device="meta"))
-    arguments[18] = True
-    base, gate, gate_indices = _residual_operands(arguments, "meta")
-    with pytest.raises(ValueError, match="square causal attention"):
-        output._projected_query_attention_residual_add_op_fake(
-            base,
-            gate,
-            gate_indices,
-            True,
-            *_attention_operands(arguments),
-            head_dim=64,
-        )
+    with FakeTensorMode():
+        arguments = list(_arguments(sequence=65, device="cuda:0"))
+        arguments[18] = True
+        base, gate, gate_indices = _residual_operands(arguments, "cuda:0")
+        with pytest.raises(ValueError, match="square causal attention"):
+            torch.ops.piper_kernels.convrot_int8_piper_projected_query_attention_residual_add_.default(
+                base,
+                gate,
+                gate_indices,
+                True,
+                *_attention_operands(arguments),
+                head_dim=64,
+            )

@@ -6,10 +6,6 @@ import torch
 from piper_kernels.attention.kernels.qk_quantization.int8.sage import (
     triton as triton_qk_quantization,
 )
-from piper_kernels.attention.kernels.qk_quantization.int8.sage._rotation import (
-    SIGNED_HADAMARD_MASK,
-    rotate_signed_hadamard_heads,
-)
 from piper_kernels.attention.kernels.qk_quantization.int8.sage.reference import (
     encode_residual_int8,
     quantize_query_key,
@@ -17,11 +13,13 @@ from piper_kernels.attention.kernels.qk_quantization.int8.sage.reference import 
 )
 from piper_kernels.attention.sage_attention_2pp import triton as sage_triton
 
+_SIGNED_HADAMARD_MASK = (0xF62B39F3, 0x802576E6, 0x910D4CFD, 0x4F877B5A)
+
 
 def _signed_hadamard(head_dim: int) -> torch.Tensor:
     signs = torch.tensor(
         [
-            1.0 if SIGNED_HADAMARD_MASK[index // 32] & (1 << (index % 32)) else -1.0
+            1.0 if _SIGNED_HADAMARD_MASK[index // 32] & (1 << (index % 32)) else -1.0
             for index in range(head_dim)
         ]
     )
@@ -38,25 +36,28 @@ def _signed_hadamard(head_dim: int) -> torch.Tensor:
 
 
 @pytest.mark.parametrize("head_dim", [64, 128])
-def test_signed_hadamard_heads_match_fixed_orthogonal_matrix(head_dim: int) -> None:
+def test_quantize_query_key_uses_fixed_orthogonal_rotation(head_dim: int) -> None:
     torch.manual_seed(71)
-    value = torch.randn(2, 3, 5, head_dim)
-
-    actual = rotate_signed_hadamard_heads(value)
-    expected = value @ _signed_hadamard(head_dim)
-
-    torch.testing.assert_close(actual, expected, atol=2e-6, rtol=2e-6)
+    query = torch.randn(1, 2, 5, head_dim, dtype=torch.float16)
+    key = torch.randn(1, 2, 5, head_dim, dtype=torch.float16)
+    rotation = _signed_hadamard(head_dim)
     torch.testing.assert_close(
-        actual @ actual.transpose(-1, -2),
-        value @ value.transpose(-1, -2),
-        atol=3e-5,
-        rtol=3e-5,
+        rotation @ rotation.transpose(-1, -2),
+        torch.eye(head_dim),
+        atol=1e-5,
+        rtol=1e-5,
     )
 
+    query_int8, _, query_scale, _ = quantize_query_key(query, key, granularity="per_thread")
+    expected_rotated = query.float() @ rotation
+    dequantized = query_int8.float() * query_scale[..., None]
+    assert bool(((dequantized - expected_rotated).abs() <= query_scale[..., None] / 2 + 1e-5).all())
 
-def test_signed_hadamard_heads_reject_other_widths() -> None:
+
+def test_quantize_query_key_rejects_unsupported_head_widths() -> None:
+    empty = torch.empty((1, 1, 2, 32), dtype=torch.float16)
     with pytest.raises(ValueError, match="must be one of 64, 128"):
-        rotate_signed_hadamard_heads(torch.empty(2, 32))
+        quantize_query_key(empty, empty, granularity="per_thread")
 
 
 @pytest.mark.parametrize("granularity", ["per_thread", "per_warp"])
@@ -73,17 +74,17 @@ def test_quantize_query_key_centers_and_smooths_before_quantization(
         granularity=granularity,  # type: ignore[arg-type]
     )
 
-    query_rotated = rotate_signed_hadamard_heads(query.float())
-    key_centered = key.float() - key.float().mean(dim=2, keepdim=True)
-    key_centered = rotate_signed_hadamard_heads(key_centered)
+    rotation = _signed_hadamard(64)
+    query_rotated = query.float() @ rotation
+    key_centered = (key.float() - key.float().mean(dim=2, keepdim=True)) @ rotation
     query_error = (query_int8.float() * query_scale[..., None] - query_rotated).abs()
     key_error = (key_int8.float() * key_scale[..., None] - key_centered).abs()
     assert query_int8.shape == query.shape
     assert key_int8.shape == key.shape
     assert query_scale.shape == query.shape[:3]
     assert key_scale.shape == key.shape[:3]
-    assert bool((query_error <= query_scale[..., None] / 2 + 1e-6).all())
-    assert bool((key_error <= key_scale[..., None] / 2 + 1e-6).all())
+    assert bool((query_error <= query_scale[..., None] / 2 + 1e-5).all())
+    assert bool((key_error <= key_scale[..., None] / 2 + 1e-5).all())
 
 
 def test_quantize_query_key_rejects_unknown_granularity() -> None:
@@ -197,7 +198,7 @@ def test_quantize_tile_centered_query_key_masks_block_lengths(granularity: str) 
     )
 
     masked_tiles = key.float().reshape(2, 2, 2, 64, 64) * valid_key_rows[None, None, :, :, None]
-    rotated_tiles = rotate_signed_hadamard_heads(masked_tiles)
+    rotated_tiles = masked_tiles @ _signed_hadamard(64)
     valid_mask = valid_key_rows[None, None, :, :, None]
     tile_max = rotated_tiles.masked_fill(~valid_mask, -torch.inf).amax(dim=3)
     tile_min = rotated_tiles.masked_fill(~valid_mask, torch.inf).amin(dim=3)

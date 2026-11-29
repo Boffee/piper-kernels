@@ -74,9 +74,7 @@ def _support(
             reason = "native W4A16 NVFP4 execution requires NVIDIA SM12x"
     elif not target.is_cuda_capability(12, 0):
         reason = "native NVFP4 execution requires exact NVIDIA SM120"
-    if reason is not None:
-        return reason
-    return None
+    return reason
 
 
 def _dense_weight(rows: int, columns: int, dtype: torch.dtype, seed: int) -> torch.Tensor:
@@ -418,7 +416,7 @@ def _conv3d(case: Conv3DCase, device: torch.device, format_name: WeightFormat) -
             return F.conv3d(F.pad(value, (0, 0, 0, 0, 2, 0)), weight)
     else:
         from piper_kernels.conv3d.convrot.int8 import conv3d, group_norm_silu_conv3d
-        from piper_kernels.weights.convrot._rotation import rotate_groups
+        from piper_kernels.linear.convrot.int8 import reference
         from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
 
         group = _group_size(case.channels)
@@ -426,7 +424,7 @@ def _conv3d(case: Conv3DCase, device: torch.device, format_name: WeightFormat) -
         packed = ConvRotInt8Tensor.from_hp(
             dense, group_size=group, act_per_tensor_scale=input_scale
         )
-        quantized_patches = (rotate_groups(patches, group) / input_scale).round().clamp(-128, 127)
+        quantized_patches, _ = reference.prepare_input(patches, group, input_scale)
         quantized_expected = (
             quantized_patches.flatten(1).double() @ packed.qdata.flatten(1).double().T
         )

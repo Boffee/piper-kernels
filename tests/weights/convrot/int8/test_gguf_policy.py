@@ -4,13 +4,12 @@ from unittest.mock import MagicMock, Mock
 
 import pytest
 import torch
-from _accelerators import mock_rocm_target
+from _accelerators import forbid_device_probes, mock_rocm_target
 from torch._subclasses.fake_tensor import FakeTensorMode
 
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.gguf import GGUFQuantizationType
 from piper_kernels.linear.convrot.int8._nvidia import policy as nvidia_policy
-from piper_kernels.weights.convrot.int8 import _gguf
 from piper_kernels.weights.convrot.int8 import triton as int8_weight_triton
 from piper_kernels.weights.convrot.int8._packing import fused_preparation_chunks
 
@@ -33,13 +32,13 @@ def test_policy_preserves_previous_schedules_across_group_aligned_widths(target)
         previous = fused_preparation_chunks(width)
         if not target.is_nvidia_cuda and width > 8192:
             previous = None
-        assert _gguf.select_conversion_chunks(target, width) == previous
+        assert int8_weight_triton.select_conversion_chunks(target, width) == previous
 
 
 @pytest.mark.parametrize("width", [16, 4096, 6144, 8192, 8208, 16384, 32768, 49152, 49168])
 def test_schedule_boundaries(width):
-    nvidia = _gguf.select_conversion_chunks(AcceleratorTarget("cuda", "sm70"), width)
-    hip = _gguf.select_conversion_chunks(AcceleratorTarget("hip", "gfx1201"), width)
+    nvidia = int8_weight_triton.select_conversion_chunks(AcceleratorTarget("cuda", "sm70"), width)
+    hip = int8_weight_triton.select_conversion_chunks(AcceleratorTarget("hip", "gfx1201"), width)
     for chunks, limit in ((nvidia, 49152), (hip, 8192)):
         if width > limit:
             assert chunks is None
@@ -56,7 +55,7 @@ def test_schedule_boundaries(width):
 def test_nvidia_conversion_does_not_require_a_matrix_backend():
     target = AcceleratorTarget("cuda", "sm70")
     assert not nvidia_policy.supports_target(target)
-    assert _gguf.select_conversion_chunks(target, 16384) is not None
+    assert int8_weight_triton.select_conversion_chunks(target, 16384) is not None
 
 
 @pytest.mark.parametrize("chunks", [(2, 8192), None])
@@ -65,10 +64,14 @@ def test_shared_converter_executes_selected_schedule_without_vendor_rules(monkey
     mock_rocm_target(monkeypatch, "gfx1201")
     select = Mock(return_value=chunks)
     fused = MagicMock()
-    tiled = Mock()
+    tiled = MagicMock()
+    reduce_scales = MagicMock()
+    quantize_rows = MagicMock()
     monkeypatch.setattr(int8_weight_triton, "select_conversion_chunks", select)
     monkeypatch.setattr(int8_weight_triton, "rotate_quantize_rows_kernel", fused)
-    monkeypatch.setattr(int8_weight_triton, "_convert_gguf_tiled_out", tiled)
+    monkeypatch.setattr(int8_weight_triton, "convert_gguf_tiles_kernel", tiled)
+    monkeypatch.setattr(int8_weight_triton, "reduce_row_scales_kernel", reduce_scales)
+    monkeypatch.setattr(int8_weight_triton, "quantize_rows_kernel", quantize_rows)
     # Force fusion above the former inline HIP cutoff, or tiles below it.
     width = 16384 if chunks is not None else 4096
     with FakeTensorMode():
@@ -80,9 +83,12 @@ def test_shared_converter_executes_selected_schedule_without_vendor_rules(monkey
     select.assert_called_once_with(target, width)
     if chunks is None:
         fused.__getitem__.assert_not_called()
-        tiled.assert_called_once_with(*arguments)
+        assert tiled.__getitem__.call_count == 2
+        reduce_scales.__getitem__.assert_called_once_with((2,))
     else:
-        tiled.assert_not_called()
+        tiled.__getitem__.assert_not_called()
+        reduce_scales.__getitem__.assert_not_called()
+        quantize_rows.__getitem__.assert_not_called()
         fused.__getitem__.assert_called_once_with((2,))
         fused.__getitem__.return_value.assert_called_once_with(
             data,
@@ -104,8 +110,7 @@ def test_shared_converter_executes_selected_schedule_without_vendor_rules(monkey
 @pytest.mark.parametrize("shape", [(0, 256), (3, 0)])
 def test_empty_shared_conversion_does_not_select_a_schedule(monkeypatch, shape):
     unexpected = Mock(side_effect=AssertionError("empty conversion queried hardware or policy"))
-    monkeypatch.setattr(torch.cuda, "get_device_capability", unexpected)
-    monkeypatch.setattr(torch.cuda, "get_device_properties", unexpected)
+    forbid_device_probes(monkeypatch)
     monkeypatch.setattr(int8_weight_triton, "select_conversion_chunks", unexpected)
     qdata, scale = torch.empty(shape, dtype=torch.int8), torch.empty(shape[0], 1)
     int8_weight_triton.convert_gguf_out(

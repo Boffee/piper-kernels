@@ -2,9 +2,9 @@
 
 import pytest
 import torch
+from _oracles import rotate_groups
 from torch.nn import functional as F  # noqa: N812
 
-from piper_kernels.weights.convrot._rotation import rotate_groups
 from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
 from piper_kernels.weights.convrot.int8 import tensor as tensor_module
 

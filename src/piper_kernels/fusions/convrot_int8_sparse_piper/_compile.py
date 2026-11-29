@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import torch
 
+from piper_kernels._fx import emit_tuple_result
 from piper_kernels.attention.kernels.sparse_piper.layout import TILE_ROWS, padded_sequence_length
 from piper_kernels.attention.sparse_piper_attention import _backend as attention_backend
 from piper_kernels.attention.sparse_piper_attention._contracts import (
@@ -11,12 +12,12 @@ from piper_kernels.attention.sparse_piper_attention._contracts import (
     SUPPORTED_DTYPES,
     is_valid_routing_mode,
 )
+from piper_kernels.compiler import node_tensor_metadata
 from piper_kernels.fusions.attention import _head_slices as head_slices
 from piper_kernels.fusions.attention import _residual_fold as residual_fold
 from piper_kernels.fusions.attention import _sparse_compile as sparse_piper_compile
-from piper_kernels.linear import _compile_fx as linear_compile_fx
-from piper_kernels.linear import _preparation_sharing as preparation_sharing
 from piper_kernels.linear import _projection_views as projection_views
+from piper_kernels.linear._compile_fx import coalesce_input_casts
 from piper_kernels.linear.convrot.int8 import _backend as linear_backend
 from piper_kernels.linear.convrot.int8 import _compile_fx
 
@@ -53,9 +54,9 @@ def _semantic_gate_projection(
     parsed = _compile_fx.BoundLinearNodes.from_call(linear)
     if parsed is None or parsed.input is not sparse_input or parsed.group_size != group_size:
         return None
-    gate_value = preparation_sharing.tensor_metadata(gate)
-    weight_value = preparation_sharing.tensor_metadata(parsed.weight_qdata)
-    scale_value = preparation_sharing.tensor_metadata(parsed.weight_scale)
+    gate_value = node_tensor_metadata(gate)
+    weight_value = node_tensor_metadata(parsed.weight_qdata)
+    scale_value = node_tensor_metadata(parsed.weight_scale)
     if (
         gate_value is None
         or weight_value is None
@@ -86,8 +87,8 @@ def _valid_sparse_piper_projection(  # noqa: PLR0911
         or v_proj.group_size != q_proj.group_size
     ):
         return False
-    input_value = preparation_sharing.tensor_metadata(q_proj.input)
-    q_weight = preparation_sharing.tensor_metadata(q_proj.weight_qdata)
+    input_value = node_tensor_metadata(q_proj.input)
+    q_weight = node_tensor_metadata(q_proj.weight_qdata)
     if (
         input_value is None
         or input_value.ndim != 3
@@ -155,10 +156,10 @@ def _replace_sparse_piper_projection(
     original = matched.output_node
     sparse_input = q_proj.input
     sparse_group_size = q_proj.group_size
-    input_value = preparation_sharing.tensor_metadata(sparse_input)
+    input_value = node_tensor_metadata(sparse_input)
     assert input_value is not None
     batch, sequence_length = input_value.shape[:2]
-    q_weight_value = preparation_sharing.tensor_metadata(q_proj.weight_qdata)
+    q_weight_value = node_tensor_metadata(q_proj.weight_qdata)
     assert q_weight_value is not None
     head_dim = sparse_piper_compile.attention_head_dim(original)
     assert head_dim is not None
@@ -225,7 +226,7 @@ def _replace_sparse_piper_projection(
                 prepared_coarse_gate.meta = matched.coarse_gate.meta.copy()  # type: ignore[union-attr]
 
         q_input, q_scales, _ = prepare(q_proj.input_scale)
-        query_nodes = linear_compile_fx.emit_tuple_result(
+        query_nodes = emit_tuple_result(
             graph,
             torch.ops.piper_kernels.convrot_int8_sparse_piper_project_query.default,
             (
@@ -245,7 +246,7 @@ def _replace_sparse_piper_projection(
             kwargs={"head_dim": head_dim, "bias": q_proj.bias},
         )
         k_input, k_scales, _ = prepare(k_proj.input_scale)
-        key_nodes = linear_compile_fx.emit_tuple_result(
+        key_nodes = emit_tuple_result(
             graph,
             torch.ops.piper_kernels.convrot_int8_sparse_piper_project_key.default,
             (
@@ -264,7 +265,7 @@ def _replace_sparse_piper_projection(
             kwargs={"head_dim": head_dim, "bias": k_proj.bias},
         )
         v_input, v_scales, _ = prepare(v_proj.input_scale)
-        value_nodes = linear_compile_fx.emit_tuple_result(
+        value_nodes = emit_tuple_result(
             graph,
             torch.ops.piper_kernels.convrot_int8_sparse_piper_project_value.default,
             (
@@ -362,7 +363,7 @@ def fold_sparse_attention(graph: torch.fx.Graph, *, normalize_inputs: bool = Tru
     changed = False
     if normalize_inputs:
         changed = projection_views.normalize_projection_views(graph)
-        changed = linear_compile_fx.coalesce_input_casts(graph) or changed
+        changed = coalesce_input_casts(graph) or changed
     changed = _fold_sparse_piper_projection(graph) or changed
     changed = _output_compile._fold_attention_output(graph) or changed
     post_changed = residual_fold.fold_residual_adds(

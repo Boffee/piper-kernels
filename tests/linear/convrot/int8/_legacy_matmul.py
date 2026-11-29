@@ -4,13 +4,21 @@
 # ruff: noqa: PLR0913, PLR0917
 
 import math
+from typing import Protocol
 
 import torch
 import triton
 import triton.language as tl
 
-from piper_kernels.linear.convrot.int8._plan import LinearExecutionPlan
 from piper_kernels.linear.convrot.int8.triton import scaled_int8_matmul
+
+
+class _MatmulPlan(Protocol):
+    matmul_block_m: int
+    matmul_block_n: int
+    matmul_block_k: int
+    matmul_num_warps: int
+    matmul_num_stages: int
 
 
 @triton.jit
@@ -116,7 +124,7 @@ def legacy_matmul(
     weight: torch.Tensor,
     scale: torch.Tensor,
     out: torch.Tensor,
-    plan: LinearExecutionPlan,
+    plan: _MatmulPlan,
     *,
     bias: torch.Tensor | None = None,
     second_projection: tuple[torch.Tensor, torch.Tensor, torch.Tensor | None] | None = None,

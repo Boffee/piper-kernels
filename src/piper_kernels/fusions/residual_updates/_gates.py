@@ -11,7 +11,7 @@ from __future__ import annotations
 import torch
 from torch.fx.node import Argument
 
-from piper_kernels.linear import _compile_fx as linear_fx
+from piper_kernels.compiler import bind_call
 
 _aten = torch.ops.aten
 
@@ -34,7 +34,7 @@ def selected_gate(node: Argument) -> tuple[torch.fx.Node, torch.fx.Node, bool] |
     if not isinstance(node, torch.fx.Node):
         return None
     if node.target is _aten.index.Tensor:
-        bound = linear_fx.bind_call(node, _aten.index.Tensor)
+        bound = bind_call(node, _aten.index.Tensor)
         if bound is None:
             return None
         gate = bound["self"]
@@ -49,7 +49,7 @@ def selected_gate(node: Argument) -> tuple[torch.fx.Node, torch.fx.Node, bool] |
         return gate, index_list[0], True
 
     if node.target is _aten.index_select.default:
-        bound = linear_fx.bind_call(node, _aten.index_select.default)
+        bound = bind_call(node, _aten.index_select.default)
         if bound is None or bound["dim"] != 0:
             return None
         gate = bound["self"]

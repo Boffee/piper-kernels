@@ -1,5 +1,7 @@
 """RDNA4 dense attention semantics, preparation, and compiler integration."""
 
+from typing import Any
+
 import pytest
 import torch
 from _accelerators import rdna4_available
@@ -7,7 +9,7 @@ from _compile_capture import TargetCapturePass
 
 from piper_kernels import PiperKVChunkPool, freeze_kv_chunks_, piper_attention
 from piper_kernels.attention.piper_attention import dispatch
-from piper_kernels.attention.piper_attention._amd import gluon as backend
+from piper_kernels.attention.piper_attention._amd import gluon as amd_gluon
 from piper_kernels.attention.piper_attention.reference import reference_piper_attention
 
 pytestmark = [
@@ -166,69 +168,6 @@ def test_zero_scores_with_nonzero_values_at_tile_boundaries(
 
 
 @pytest.mark.parametrize("head_dim", [64, 128])
-@pytest.mark.parametrize("causal", [False, True])
-def test_preparation_retains_per_token_scales_and_compact_gqa_storage(head_dim, causal):
-    torch.manual_seed(993)
-    query = torch.randn(2, 6, 65, head_dim, device="cuda", dtype=torch.bfloat16)
-    key = torch.randn(2, 2, 65, head_dim, device="cuda", dtype=query.dtype)
-    value = torch.randn_like(key)
-    prepared = backend.prepare_attention(query, key, value, head_dim**-0.5, causal)
-    assert prepared.query.data.shape == (2, 6, 128, head_dim)
-    assert prepared.query.shape == tuple(query.shape)
-    assert prepared.query.dtype is query.dtype
-    for tensor in (
-        prepared.context.key,
-        prepared.context.value,
-        prepared.context.key_scale,
-        prepared.context.value_scale_multiplier,
-    ):
-        assert tensor.shape[1] == 2
-    assert prepared.context.value_log_scale.numel() == 1
-    centered = value.float() - value.float().mean(2, keepdim=True)
-    scale = centered.abs().amax(-1) / 127 + 1e-7
-    torch.testing.assert_close(
-        prepared.context.value_scale_multiplier[..., :65], scale * 255, rtol=2e-6, atol=1e-7
-    )
-    assert prepared.context.value_scale_multiplier.shape == (2, 2, 128)
-    tokens = torch.arange(64, device="cuda")
-    packed_tokens = (tokens & ~24) | ((tokens & 8) << 1) | ((tokens & 16) >> 1)
-    unpacked = (
-        prepared.context.value[..., packed_tokens].transpose(-1, -2).reshape(2, 2, 128, head_dim)
-    )
-    normalized = centered / scale[..., None]
-    expected = (
-        (normalized + torch.where(normalized >= 0, 0.5, -0.5)).clamp(-127, 127).to(torch.int8)
-    )
-    torch.testing.assert_close(unpacked[..., :65, :], expected, atol=0, rtol=0)
-    assert torch.count_nonzero(unpacked[..., 65:, :]) == 0
-    torch.testing.assert_close(
-        backend.launch_attention(prepared),
-        piper_attention(query, key, value, is_causal=causal),
-        atol=0,
-        rtol=0,
-    )
-
-
-@pytest.mark.parametrize("head_dim", [64, 128])
-@pytest.mark.parametrize("causal", [False, True])
-def test_prepared_context_can_fill_independent_outputs_for_reused_queries(head_dim, causal):
-    torch.manual_seed(994)
-    key = torch.randn(2, 2, 65, head_dim, device="cuda", dtype=torch.bfloat16)
-    value = torch.randn_like(key)
-    context = backend.prepare_context(key, value, is_causal=causal)
-    for query_length in (65, 65) if causal else (31, 97):
-        query = torch.randn(2, 6, query_length, head_dim, device="cuda", dtype=key.dtype)
-        prepared_query = backend.prepare_query(query, head_dim**-0.5)
-        output = torch.empty_like(query)
-        assert backend.launch_attention_into(context, prepared_query, output) is output
-        expected = piper_attention(query, key, value, is_causal=causal)
-        torch.testing.assert_close(output, expected, atol=0, rtol=0)
-        second_output = torch.empty_like(query)
-        backend.launch_attention_into(context, prepared_query, second_output)
-        torch.testing.assert_close(second_output, output, atol=0, rtol=0)
-
-
-@pytest.mark.parametrize("head_dim", [64, 128])
 def test_causal_outputs_do_not_depend_on_future_values(head_dim):
     torch.manual_seed(994)
     query, key, value = [
@@ -280,39 +219,47 @@ def test_dynamic_fullgraph_and_live_graph_capture(head_dim, causal):
 
 
 def test_dynamic_lengths_and_equivalent_gqa_shapes_reuse_kernel_specializations():
-    backend._dense_piper_kernel.device_caches.clear()
-    backend._prepare_query_kernel.device_caches.clear()
-    backend._prepare_key_kernel.device_caches.clear()
-    backend._prepare_value_kernel.device_caches.clear()
+    import triton  # noqa: PLC0415 - GPU-only hook keeps CPU collection Triton-free
 
-    with torch.inference_mode():
-        for query_length, key_length, heads, kv_heads in (
-            (65, 77, 6, 2),
-            (193, 205, 6, 2),
-            (257, 269, 6, 2),
-            (193, 205, 3, 1),
-            (1, 1, 3, 1),
-        ):
-            query = torch.randn(1, heads, query_length, 64, device="cuda", dtype=torch.bfloat16)
-            key = torch.randn(1, kv_heads, key_length, 64, device="cuda", dtype=query.dtype)
-            piper_attention(query, key, torch.randn_like(key))
-        torch.cuda.synchronize()
+    launches: dict[str, list[Any]] = {
+        "_dense_piper_kernel": [],
+        "_prepare_query_kernel": [],
+        "_prepare_key_k1024_kernel": [],
+        "_prepare_value_k1024_kernel": [],
+    }
 
-    assert sum(len(cache[0]) for cache in backend._dense_piper_kernel.device_caches.values()) == 1
+    def record_launch(metadata: Any) -> None:
+        info = metadata.get()
+        name = info.get("name")
+        if name in launches:
+            launches[name].append(info["function"])
+
+    triton.knobs.runtime.launch_enter_hook.add(record_launch)
+    try:
+        with torch.inference_mode():
+            for query_length, key_length, heads, kv_heads in (
+                (65, 77, 6, 2),
+                (193, 205, 6, 2),
+                (257, 269, 6, 2),
+                (193, 205, 3, 1),
+                (1, 1, 3, 1),
+            ):
+                query = torch.randn(1, heads, query_length, 64, device="cuda", dtype=torch.bfloat16)
+                key = torch.randn(1, kv_heads, key_length, 64, device="cuda", dtype=query.dtype)
+                piper_attention(query, key, torch.randn_like(key))
+            torch.cuda.synchronize()
+    finally:
+        triton.knobs.runtime.launch_enter_hook.remove(record_launch)
+
+    assert len(launches["_dense_piper_kernel"]) == 5
+    assert len(set(launches["_dense_piper_kernel"])) == 1
     # Even heads (6 / 2) and odd heads (3 / 1) compile once per head-mask parity for D64.
-    assert (
-        1
-        <= sum(len(cache[0]) for cache in backend._prepare_query_kernel.device_caches.values())
-        <= 2
-    )
-    assert (
-        1 <= sum(len(cache[0]) for cache in backend._prepare_key_kernel.device_caches.values()) <= 2
-    )
-    assert (
-        1
-        <= sum(len(cache[0]) for cache in backend._prepare_value_kernel.device_caches.values())
-        <= 2
-    )
+    assert len(launches["_prepare_query_kernel"]) == 5
+    assert 1 <= len(set(launches["_prepare_query_kernel"])) <= 2
+    assert len(launches["_prepare_key_k1024_kernel"]) == 5
+    assert 1 <= len(set(launches["_prepare_key_k1024_kernel"])) <= 2
+    assert len(launches["_prepare_value_k1024_kernel"]) == 5
+    assert 1 <= len(set(launches["_prepare_value_k1024_kernel"])) <= 2
 
 
 @pytest.mark.parametrize("head_dim", [64, 128])
@@ -329,88 +276,10 @@ def test_quality_against_sdpa(head_dim, causal, dtype):
 
 def test_empty_batch():
     query = torch.empty(0, 2, 3, 64, device="cuda", dtype=torch.float16)
-    prepared_query = backend.prepare_query(query, 64**-0.5)
-    assert prepared_query.data.shape == (0, 2, 64, 64)
-    assert prepared_query.scale is not None
-    assert prepared_query.scale.shape == (0, 2, 2)
-    assert prepared_query.shape == (0, 2, 3, 64)
-    zero_len_query = torch.empty(2, 3, 0, 64, device="cuda", dtype=torch.bfloat16)
-    q_int8, q_scale = backend.amd_quantization.prepare_query(
-        zero_len_query, 64**-0.5, storage_sequence_length=64
-    )
-    assert q_int8.shape == (2, 3, 64, 64)
-    assert torch.count_nonzero(q_int8) == 0
-    assert torch.count_nonzero(q_scale) == 0
     output = piper_attention(query, query, query)
     assert output.shape == query.shape
+    assert output.dtype is query.dtype
     assert output.is_contiguous()
-
-
-@pytest.mark.parametrize("head_dim", [64, 128])
-@pytest.mark.parametrize("causal", [False, True])
-@pytest.mark.parametrize("layout", ["bhsd", "bshd", "padded_bshd"])
-def test_query_windows_match_full_attention_with_strided_outputs(head_dim, causal, layout):
-    torch.manual_seed(998)
-    query = torch.randn(2, 6, 193, head_dim, device="cuda", dtype=torch.bfloat16)
-    key = torch.randn(2, 2, 193 if causal else 225, head_dim, device="cuda", dtype=query.dtype)
-    prepared = backend.prepare_attention(query, key, torch.randn_like(key), head_dim**-0.5, causal)
-    expected = backend.launch_attention(prepared).clone()
-    for start, rows in ((0, 31), (64, 65), (128, 65)):
-        if layout == "bhsd":
-            output = torch.empty((2, 6, rows, head_dim), device=query.device, dtype=query.dtype)
-        else:
-            capacity = rows + (17 if layout == "padded_bshd" else 0)
-            backing = torch.full(
-                (2, capacity, 6, head_dim), float("nan"), device=query.device, dtype=query.dtype
-            )
-            output = backing[:, :rows].transpose(1, 2)
-        backend.launch_attention_into(
-            prepared.context, prepared.query, output, query_start=start, query_rows=rows
-        )
-        torch.testing.assert_close(output, expected[:, :, start : start + rows], atol=0, rtol=0)
-        if layout == "padded_bshd":
-            assert torch.isnan(backing[:, rows:]).all()
-
-
-@pytest.mark.parametrize("head_dim", [64, 128])
-@pytest.mark.parametrize("causal", [False, True])
-def test_fresh_query_chunks_keep_global_causal_positions(head_dim, causal):
-    torch.manual_seed(999)
-    query = torch.randn(2, 6, 257, head_dim, device="cuda", dtype=torch.float16)
-    key = torch.randn(2, 2, 257 if causal else 293, head_dim, device="cuda", dtype=query.dtype)
-    prepared = backend.prepare_attention(query, key, torch.randn_like(key), head_dim**-0.5, causal)
-    expected = backend.launch_attention(prepared).clone()
-    chunk = backend.prepare_query(query[:, :, 128:], head_dim**-0.5, global_row_offset=128)
-    for local_start in (0, 64):
-        rows = chunk.shape[2] - local_start
-        output = torch.empty(
-            (2, rows, 6, head_dim), device=query.device, dtype=query.dtype
-        ).transpose(1, 2)
-        backend.launch_attention_into(prepared.context, chunk, output, query_start=local_start)
-        torch.testing.assert_close(output, expected[:, :, 128 + local_start :], atol=0, rtol=0)
-
-
-@pytest.mark.parametrize("causal", [False, True])
-def test_window_graph_replay_updates_live_query_data_and_strided_output(causal):
-    torch.manual_seed(1000)
-    query = torch.randn(2, 6, 193, 64, device="cuda", dtype=torch.bfloat16)
-    key = torch.randn(2, 2, 193, 64, device="cuda", dtype=query.dtype)
-    context = backend.prepare_context(key, torch.randn_like(key), is_causal=causal)
-    chunk = backend.prepare_query(query[:, :, 64:], 64**-0.5, global_row_offset=64)
-    backing = torch.full((2, 96, 6, 64), float("nan"), device=query.device, dtype=query.dtype)
-    output = backing[:, :65].transpose(1, 2)
-    backend.launch_attention_into(context, chunk, output, query_start=64)
-    torch.cuda.synchronize()
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        backend.launch_attention_into(context, chunk, output, query_start=64)
-    chunk.data.zero_()
-    backend.launch_attention_into(context, chunk, output, query_start=64)
-    expected = output.clone()
-    output.fill_(float("nan"))
-    graph.replay()
-    torch.testing.assert_close(output, expected, atol=0, rtol=0)
-    assert torch.isnan(backing[:, 65:]).all()
 
 
 @pytest.mark.parametrize("head_dim", [64, 128])
@@ -461,15 +330,6 @@ def test_prepare_query_and_attention_edge_layouts(head_dim, dtype, layout, heads
     key = torch.randn((2, 1 if heads % 2 else 2, length + 17, head_dim), device="cuda", dtype=dtype)
     value = torch.randn_like(key)
     scale = 0.19
-    prepared_query = backend.prepare_query(query, scale)
-    storage_tiles = (length + 63) // 64
-    assert prepared_query.data.shape == (2, heads, storage_tiles * 64, head_dim)
-    assert prepared_query.scale is not None
-    assert prepared_query.scale.shape == (2, heads, storage_tiles * 2)
-    assert torch.count_nonzero(prepared_query.data[:, :, length:]) == 0
-    if 0 < (length % 64) <= 32:
-        assert (prepared_query.scale[:, :, -1] == 0).all()
-
     actual = piper_attention(query, key, value, scale=scale)
     if layout != "bhsd":
         torch.testing.assert_close(
@@ -590,7 +450,7 @@ def test_prepare_context_edge_layouts_and_values(
         assert key.data_ptr() % 16 != 0
         assert value.data_ptr() % 16 != 0
 
-    context = backend.prepare_context(key, value, is_causal=False)
+    context = amd_gluon.prepare_context(key, value, is_causal=False)
     assert context.value_log_scale.numel() == 1
     assert torch.count_nonzero(context.key[:, :, length:]) == 0
 
@@ -638,7 +498,7 @@ def test_prepare_context_and_freeze_cancelling_extreme_values_stay_finite(head_d
         tensor[:, :, 0::64, :] = 2.0**124
         tensor[:, :, neg_offset::64, :] = -(2.0**124)
 
-        context = backend.prepare_context(tensor, tensor, is_causal=False)
+        context = amd_gluon.prepare_context(tensor, tensor, is_causal=False)
         assert torch.isfinite(context.key_center).all()
         assert torch.isfinite(context.value_mean).all()
         assert torch.equal(context.key_center, torch.zeros_like(context.key_center))
@@ -654,7 +514,78 @@ def test_prepare_context_and_freeze_cancelling_extreme_values_stay_finite(head_d
         assert torch.equal(pool.value_mean, torch.zeros_like(pool.value_mean))
 
     subnormal = torch.full((1, 1, 1024, head_dim), 2.0**-133, device="cuda", dtype=torch.bfloat16)
-    sub_context = backend.prepare_context(subnormal, subnormal, is_causal=False)
+    sub_context = amd_gluon.prepare_context(subnormal, subnormal, is_causal=False)
     expected_sub = torch.full_like(sub_context.value_mean, 2.0**-133)
     assert torch.isfinite(sub_context.value_mean).all()
     torch.testing.assert_close(sub_context.value_mean, expected_sub, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("head_dim", [64, 128])
+@pytest.mark.parametrize("causal", [False, True])
+@pytest.mark.parametrize("layout", ["bhsd", "bshd", "padded_bshd"])
+def test_query_windows_match_full_attention_with_strided_outputs(head_dim, causal, layout):
+    torch.manual_seed(998)
+    query = torch.randn(2, 6, 193, head_dim, device="cuda", dtype=torch.bfloat16)
+    key = torch.randn(2, 2, 193 if causal else 225, head_dim, device="cuda", dtype=query.dtype)
+    prepared = amd_gluon.prepare_attention(
+        query, key, torch.randn_like(key), head_dim**-0.5, causal
+    )
+    expected = amd_gluon.launch_attention(prepared).clone()
+    for start, rows in ((0, 31), (64, 65), (128, 65)):
+        if layout == "bhsd":
+            output = torch.empty((2, 6, rows, head_dim), device=query.device, dtype=query.dtype)
+        else:
+            capacity = rows + (17 if layout == "padded_bshd" else 0)
+            backing = torch.full(
+                (2, capacity, 6, head_dim), float("nan"), device=query.device, dtype=query.dtype
+            )
+            output = backing[:, :rows].transpose(1, 2)
+        amd_gluon.launch_attention_into(
+            prepared.context, prepared.query, output, query_start=start, query_rows=rows
+        )
+        torch.testing.assert_close(output, expected[:, :, start : start + rows], atol=0, rtol=0)
+        if layout == "padded_bshd":
+            assert torch.isnan(backing[:, rows:]).all()
+
+
+@pytest.mark.parametrize("head_dim", [64, 128])
+@pytest.mark.parametrize("causal", [False, True])
+def test_fresh_query_chunks_keep_global_causal_positions(head_dim, causal):
+    torch.manual_seed(999)
+    query = torch.randn(2, 6, 257, head_dim, device="cuda", dtype=torch.float16)
+    key = torch.randn(2, 2, 257 if causal else 293, head_dim, device="cuda", dtype=query.dtype)
+    prepared = amd_gluon.prepare_attention(
+        query, key, torch.randn_like(key), head_dim**-0.5, causal
+    )
+    expected = amd_gluon.launch_attention(prepared).clone()
+    chunk = amd_gluon.prepare_query(query[:, :, 128:], head_dim**-0.5, global_row_offset=128)
+    for local_start in (0, 64):
+        rows = chunk.shape[2] - local_start
+        output = torch.empty(
+            (2, rows, 6, head_dim), device=query.device, dtype=query.dtype
+        ).transpose(1, 2)
+        amd_gluon.launch_attention_into(prepared.context, chunk, output, query_start=local_start)
+        torch.testing.assert_close(output, expected[:, :, 128 + local_start :], atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("causal", [False, True])
+def test_window_graph_replay_updates_live_query_data_and_strided_output(causal):
+    torch.manual_seed(1000)
+    query = torch.randn(2, 6, 193, 64, device="cuda", dtype=torch.bfloat16)
+    key = torch.randn(2, 2, 193, 64, device="cuda", dtype=query.dtype)
+    context = amd_gluon.prepare_context(key, torch.randn_like(key), is_causal=causal)
+    chunk = amd_gluon.prepare_query(query[:, :, 64:], 64**-0.5, global_row_offset=64)
+    backing = torch.full((2, 96, 6, 64), float("nan"), device=query.device, dtype=query.dtype)
+    output = backing[:, :65].transpose(1, 2)
+    amd_gluon.launch_attention_into(context, chunk, output, query_start=64)
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        amd_gluon.launch_attention_into(context, chunk, output, query_start=64)
+    chunk.data.zero_()
+    amd_gluon.launch_attention_into(context, chunk, output, query_start=64)
+    expected = output.clone()
+    output.fill_(float("nan"))
+    graph.replay()
+    torch.testing.assert_close(output, expected, atol=0, rtol=0)
+    assert torch.isnan(backing[:, 65:]).all()

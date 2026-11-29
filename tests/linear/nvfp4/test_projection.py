@@ -6,9 +6,10 @@ from threading import Barrier
 import pytest
 import torch
 from _accelerators import exact_sm120_available
+from _oracles import nvfp4_linear_prepared, nvfp4_scale_shape, prepare_nvfp4_input
 
-from piper_kernels.linear.nvfp4 import _ops, _projection, reference
-from piper_kernels.weights.nvfp4 import _layout
+from piper_kernels.linear.nvfp4 import _projection, reference
+from piper_kernels.weights.nvfp4 import PiperNVFP4Tensor
 
 _E2M1_LUT = (
     0.0,
@@ -52,9 +53,29 @@ def test_independent_preparation_disagreements_are_rounding_boundaries(rows, see
     torch.manual_seed(seed)
     input = torch.randn(rows, 256, device="cuda", dtype=torch.bfloat16)  # noqa: A001
     expected_qdata, expected_scale, global_scale = reference.prepare_input(input, None, True)
-    actual_qdata, actual_scale, _ = _ops._prepare_compiled(input, global_scale, False)
-    expected_scale = _layout.from_blocked(expected_scale, rows, 16).float()
-    actual_scale = _layout.from_blocked(actual_scale, rows, 16).float()
+    actual_qdata, actual_scale, _ = prepare_nvfp4_input(input, global_scale, False)
+    expected_scale = (
+        PiperNVFP4Tensor.from_quantized(
+            expected_qdata,
+            expected_scale,
+            block_size=16,
+            logical_dtype=input.dtype,
+            is_swizzled_scales=True,
+        )
+        .get_hp_scales()
+        .float()
+    )
+    actual_scale = (
+        PiperNVFP4Tensor.from_quantized(
+            actual_qdata,
+            actual_scale,
+            block_size=16,
+            logical_dtype=input.dtype,
+            is_swizzled_scales=True,
+        )
+        .get_hp_scales()
+        .float()
+    )
     scale_changed = actual_scale != expected_scale
     unrounded_scale = input.float().reshape(rows, 16, 16).abs().amax(-1) / 6 / global_scale
     scale_midpoint = (actual_scale[scale_changed] + expected_scale[scale_changed]) / 2
@@ -80,8 +101,8 @@ def test_affine_preserves_accumulator_and_bias_precision(dtype, bias_dtype, two_
     qdata = torch.full((rows, features // 2), 0x22, device="cuda", dtype=torch.uint8)
     qdata[:, 0] = 0x12
     weight = torch.full((outputs, features // 2), 0x22, device="cuda", dtype=torch.uint8)
-    scale = torch.ones(_layout.scale_shape(rows, features), device="cuda").to(torch.float8_e4m3fn)
-    weight_scale = torch.ones(_layout.scale_shape(outputs, features), device="cuda").to(
+    scale = torch.ones(nvfp4_scale_shape(rows, features), device="cuda").to(torch.float8_e4m3fn)
+    weight_scale = torch.ones(nvfp4_scale_shape(outputs, features), device="cuda").to(
         torch.float8_e4m3fn,
     )
     bias = (
@@ -105,7 +126,7 @@ def test_affine_preserves_accumulator_and_bias_precision(dtype, bias_dtype, two_
     expected = torch.full((rows, outputs), 255.5 / 256, device="cuda")
     if bias is not None:
         expected += bias.float()
-    actual = _ops._execute_prepared(*arguments)
+    actual = nvfp4_linear_prepared(*arguments)
 
     assert torch.equal(actual, expected.to(dtype))
     assert torch.equal(actual, reference.linear_prepared(*arguments))
@@ -142,20 +163,19 @@ def test_concurrent_affine_projections_keep_independent_tensor_scales(separate_s
     rows, features, outputs = 192, 256, 512
     qdata = torch.full((rows, features // 2), 0x22, device="cuda", dtype=torch.uint8)
     weight = torch.full((outputs, features // 2), 0x22, device="cuda", dtype=torch.uint8)
-    scale = torch.ones(_layout.scale_shape(rows, features), device="cuda").to(torch.float8_e4m3fn)
-    weight_scale = torch.ones(_layout.scale_shape(outputs, features), device="cuda").to(
+    scale = torch.ones(nvfp4_scale_shape(rows, features), device="cuda").to(torch.float8_e4m3fn)
+    weight_scale = torch.ones(nvfp4_scale_shape(outputs, features), device="cuda").to(
         torch.float8_e4m3fn,
     )
     input_scale = torch.tensor(1 / 256, device="cuda")
     weight_scales = [torch.tensor(value, device="cuda") for value in (0.5, 2.0)]
     bias = torch.full((outputs,), 0.25, device="cuda", dtype=torch.bfloat16)
-    buffers = [torch.empty((rows, outputs), device="cuda", dtype=torch.bfloat16) for _ in range(2)]
     streams = [
         torch.cuda.Stream() if separate_streams else torch.cuda.default_stream() for _ in range(2)
     ]
 
     def project(rank):
-        return _projection.matmul_prepared_chunk_affine_out(
+        return nvfp4_linear_prepared(
             qdata,
             scale,
             input_scale,
@@ -163,9 +183,7 @@ def test_concurrent_affine_projections_keep_independent_tensor_scales(separate_s
             weight_scale,
             weight_scales[rank],
             bias,
-            0,
-            rows,
-            buffers[rank],
+            torch.bfloat16,
         )
 
     # Warm up GEMM and finish input initialization before sharing inputs.

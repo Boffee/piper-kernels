@@ -8,10 +8,14 @@ from typing import cast
 import torch
 from torch.fx.node import Argument
 
+from piper_kernels._fx import (
+    operator_returns_fresh_tensor,
+    ordered_tuple_output_producer,
+    same_shape,
+)
 from piper_kernels.attention.sparse_piper_attention._contracts import SUPPORTED_DTYPES
+from piper_kernels.compiler import bind_arguments, bind_call, node_tensor_metadata
 from piper_kernels.fusions.attention import _sparse_compile as sparse_piper_compile
-from piper_kernels.linear import _compile_fx as linear_fx
-from piper_kernels.linear import _preparation_sharing as preparation_sharing
 from piper_kernels.linear.convrot.int8 import _compile_fx
 
 from . import _backend, output
@@ -69,9 +73,7 @@ def _prepared_gate_projection(
     linear = sparse_piper_compile.unwrap_reshaped_producer(gate)
     if linear is None:
         return None
-    bound = linear_fx.bind_call(
-        linear, torch.ops.piper_kernels.convrot_int8_linear_prepared.default
-    )
+    bound = bind_call(linear, torch.ops.piper_kernels.convrot_int8_linear_prepared.default)
     if bound is None or bound["logical_dtype"] not in SUPPORTED_DTYPES:
         return None
     nodes = tuple(
@@ -110,17 +112,17 @@ def _prepared_query_projection(
 
 def _can_reuse_source_as_output(source: torch.fx.Node, original: torch.fx.Node) -> bool:
     """Prove that preparing this fresh input exhausts every use of its storage."""
-    if not preparation_sharing.operator_returns_fresh_tensor(source):
+    if not operator_returns_fresh_tensor(source):
         return False
-    source_value = preparation_sharing.tensor_metadata(source)
-    output_value = preparation_sharing.tensor_metadata(original)
+    source_value = node_tensor_metadata(source)
+    output_value = node_tensor_metadata(original)
     if source_value is None or output_value is None:
         return False
     if (
         source_value.dtype is not output_value.dtype
         or source_value.device != output_value.device
         or not source_value.is_contiguous()
-        or not linear_fx.same_shape(source_value.shape, output_value.shape)
+        or not same_shape(source_value.shape, output_value.shape)
     ):
         return False
     before_output = set()
@@ -146,12 +148,12 @@ def _input_preparation(
     scales: torch.fx.Node,
 ) -> tuple[torch.fx.Node, int, torch.fx.Node | None] | None:
     """Recover an ordinary input and its scale from a prepared tuple."""
-    producer = sparse_piper_compile.ordered_tuple_output_producer(
+    producer = ordered_tuple_output_producer(
         (qdata, scales), torch.ops.piper_kernels.convrot_int8_prepare_input.default
     )
     if producer is None:
         return None
-    bound = linear_fx.bind_arguments(producer)
+    bound = bind_arguments(producer)
     if bound is None:
         return None
     source = bound["input"]
@@ -180,7 +182,7 @@ def _valid_attention_output(
     common = sparse_piper_compile.validate_reshaped_attention_output(linear_node, reshaped_match)
     if common is None:
         return False
-    weight = preparation_sharing.tensor_metadata(weight_qdata_node)
+    weight = node_tensor_metadata(weight_qdata_node)
     if weight is None or weight.ndim != 2:
         return False
     output_features = sparse_piper_compile.static_int(weight.shape[0])

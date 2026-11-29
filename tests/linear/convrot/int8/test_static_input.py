@@ -3,9 +3,9 @@
 import pytest
 import torch
 from _accelerators import ensure_convrot_int8_linear_ops
+from _oracles import rotate_groups
 
 from piper_kernels import compile_options
-from piper_kernels.weights.convrot._rotation import rotate_groups
 from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
 
 _DEVICES = [

@@ -1,23 +1,16 @@
 """Shared GPU route selection preserves exact stable FP32 top-k semantics."""
 
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 import torch
 from _accelerators import exact_sm120_available, rdna4_available, sm8x_available
 
-from piper_kernels.attention.sparse_piper_attention import _backend
-from piper_kernels.attention.sparse_piper_attention._budget import (
-    _normalize_head_keep_ratios,
-    _resolve_route_layout,
-    _ResolvedRouteLayout,
-)
-from piper_kernels.attention.sparse_piper_attention._routes_triton import (
-    build_force_tile_bitmask,
-)
-from piper_kernels.attention.sparse_piper_attention._routing import (
-    PackedRouteBuilder,
-    _select_portable_routes,
+from piper_kernels.attention.sparse_piper_attention import (
+    _backend,
+    _routes_triton,
+    _routing,
 )
 
 pytestmark = pytest.mark.gpu
@@ -36,10 +29,11 @@ def _layout(counts, device):
     offsets = [0]
     for count in counts:
         offsets.append(offsets[-1] + count)
-    return _ResolvedRouteLayout(
+    return SimpleNamespace(
         head_keep_blocks=torch.tensor(counts, device=device, dtype=torch.int32),
         route_head_offsets=torch.tensor(offsets, device=device, dtype=torch.int32),
         routes_per_query=offsets[-1],
+        keeps_all_blocks=lambda blocks: all(count == blocks for count in counts),
     )
 
 
@@ -50,7 +44,7 @@ def _expected_routes(scores, counts, *, query_block_offset=0, force_tile_mask=No
         0xA5A5,
         dtype=torch.uint16,
     )
-    _select_portable_routes(
+    _routing._select_portable_routes(
         scores.cpu(),
         routes,
         layout.route_head_offsets.tolist(),
@@ -124,7 +118,7 @@ def test_h3_chunk_routes_avoid_host_readback(route_selector, monkeypatch, query_
     scores = torch.randint(
         -32, 33, (1, 56, query_blocks, 1562), device="cuda", generator=generator
     ).float()
-    layout = _resolve_route_layout(_normalize_head_keep_ratios((0.25,) * 56), 1562, scores.device)
+    layout = _layout([391] * 56, scores.device)
     counts = layout.head_keep_blocks.cpu().tolist()
     expected = _expected_routes(scores, counts)[:, :query_blocks]
     # A selected builder must not take the portable CPU-metadata or per-head-sort path.
@@ -132,7 +126,7 @@ def test_h3_chunk_routes_avoid_host_readback(route_selector, monkeypatch, query_
         patch.setattr(torch.Tensor, "cpu", Mock(side_effect=AssertionError("host readback")))
         patch.setattr(torch.Tensor, "tolist", Mock(side_effect=AssertionError("host readback")))
         patch.setattr(torch, "argsort", Mock(side_effect=AssertionError("portable sort")))
-        builder = PackedRouteBuilder(
+        builder = _routing.PackedRouteBuilder(
             layout,
             batch=1,
             heads=56,
@@ -262,7 +256,7 @@ def test_radix_early_exit_with_forced_tiles_and_extremes(
         torch.tensor(forced_ids, device="cuda", dtype=torch.int32).expand(2, -1).contiguous()
     )
     force_counts = torch.full((2,), len(forced_ids), device="cuda", dtype=torch.int32)
-    force_mask = build_force_tile_bitmask(force_ids, force_counts, key_blocks)
+    force_mask = _routes_triton.build_force_tile_bitmask(force_ids, force_counts, key_blocks)
     layout = _layout(counts, "cuda")
     actual = torch.full((1, 2, sum(counts)), 0xA5A5, device="cuda", dtype=torch.uint16)
     route_selector(

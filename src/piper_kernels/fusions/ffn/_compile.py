@@ -17,12 +17,21 @@ import torch
 from torch.fx.node import Argument
 
 from piper_kernels import _input_activations as input_activations
+from piper_kernels._fx import (
+    binary_args,
+    convert_dtype,
+    match_node_and_scalar,
+    operator_returns_fresh_tensor,
+    same_dimension,
+    same_shape,
+    unary_arg,
+)
+from piper_kernels.compiler import bind_arguments, node_tensor_metadata, schema_name
 from piper_kernels.fusions.residual_updates import _gates as residual_gates
 from piper_kernels.linear import _bias
-from piper_kernels.linear import _compile_fx as linear_fx
 from piper_kernels.linear import _input_activation_compile as input_activation_compile
-from piper_kernels.linear import _preparation_sharing as preparation_sharing
 from piper_kernels.linear import _projection_views as projection_views
+from piper_kernels.linear._compile_fx import SEMANTIC_LINEAR_NAMES, coalesce_input_casts
 
 _aten = torch.ops.aten
 
@@ -69,10 +78,10 @@ class _GatedUpdatesMatch:
 def _parse_projection(node: object) -> _BoundProjection | None:
     if not isinstance(node, torch.fx.Node):
         return None
-    name = linear_fx.schema_name(node)
-    if name not in linear_fx.SEMANTIC_LINEAR_NAMES:
+    name = schema_name(node)
+    if name not in SEMANTIC_LINEAR_NAMES:
         return None
-    bound = linear_fx.bind_arguments(node)
+    bound = bind_arguments(node)
     if bound is None or not isinstance(bound.get("input"), torch.fx.Node):
         return None
     if name == _CONVROT_INT8_LINEAR and bound.get("activation_fn") is not None:
@@ -80,20 +89,6 @@ def _parse_projection(node: object) -> _BoundProjection | None:
     if name == _NVFP4_LINEAR and bound.get("weight_only") is True:
         return None
     return _BoundProjection(node=node, schema_name=name, args=bound)
-
-
-def _node_metadata(value: Argument) -> torch.Tensor | None:
-    return preparation_sharing.tensor_metadata(value) if isinstance(value, torch.fx.Node) else None
-
-
-def _dimension_matches(left: int | torch.SymInt, right: int | torch.SymInt) -> bool:
-    return preparation_sharing.dimension_key(left) == preparation_sharing.dimension_key(right)
-
-
-def _shape_matches(left: torch.Tensor, right: torch.Tensor) -> bool:
-    return left.ndim == right.ndim and all(
-        _dimension_matches(a, b) for a, b in zip(left.shape, right.shape, strict=True)
-    )
 
 
 def _match_gelu_tanh(
@@ -117,7 +112,7 @@ def _match_decomposed_silu(
     node: torch.fx.Node,
 ) -> tuple[torch.fx.Node, torch.fx.Node] | None:
     """Match ``x / (exp(-x) + 1)`` and return ``(x, neg_node)``."""
-    div_args = linear_fx.binary_args(node, _aten.div.Tensor)
+    div_args = binary_args(node, _aten.div.Tensor)
     if div_args is None:
         return None
     numerator, denominator = div_args
@@ -127,16 +122,16 @@ def _match_decomposed_silu(
         or len(denominator.users) != 1
     ):
         return None
-    exp_node = linear_fx.match_node_and_scalar(denominator, _aten.add.Tensor, 1.0)
+    exp_node = match_node_and_scalar(denominator, _aten.add.Tensor, 1.0)
     neg_node = (
-        linear_fx.unary_arg(exp_node, _aten.exp.default)
+        unary_arg(exp_node, _aten.exp.default)
         if exp_node is not None and len(exp_node.users) == 1
         else None
     )
     if (
         neg_node is None
         or len(neg_node.users) != 1
-        or linear_fx.unary_arg(neg_node, _aten.neg.default) is not numerator
+        or unary_arg(neg_node, _aten.neg.default) is not numerator
     ):
         return None
     return numerator, neg_node
@@ -152,7 +147,7 @@ def _match_promoted_silu(
     gate_fp32, neg_node = decomposed
     if set(gate_fp32.users) != {div_node, neg_node}:
         return None
-    upcast = linear_fx.convert_dtype(gate_fp32)
+    upcast = convert_dtype(gate_fp32)
     if upcast is None or upcast[1] is not torch.float32 or len(upcast[0].users) != 1:
         return None
     projection = _parse_projection(upcast[0])
@@ -165,12 +160,12 @@ def _match_silu(
     """Match ``aten.silu`` or its decomposed/FP32-promoted form feeding SwiGLU."""
     if len(silu_node.users) != 1:
         return None
-    direct_gate = linear_fx.unary_arg(silu_node, _aten.silu.default)
+    direct_gate = unary_arg(silu_node, _aten.silu.default)
     if direct_gate is not None:
         projection = _parse_projection(direct_gate) if len(direct_gate.users) == 1 else None
         return None if projection is None else (projection, None)
 
-    downcast = linear_fx.convert_dtype(silu_node)
+    downcast = convert_dtype(silu_node)
     if downcast is not None:
         return _match_promoted_silu(*downcast)
 
@@ -187,7 +182,7 @@ def _match_swiglu(
     """Match ``value * silu(gate)`` in either operand order."""
     if len(activated.users) != 1:
         return None
-    mul_args = linear_fx.binary_args(activated, _aten.mul.Tensor)
+    mul_args = binary_args(activated, _aten.mul.Tensor)
     if mul_args is None:
         return None
     for value_arg, silu_arg in (mul_args, mul_args[::-1]):
@@ -214,11 +209,11 @@ def _valid_convrot_int8_bias(
 ) -> bool:
     if bias is None:
         return True
-    value = _node_metadata(bias)
+    value = node_tensor_metadata(bias)
     return bool(
         value is not None
         and value.ndim == 1
-        and _dimension_matches(value.shape[0], features)
+        and same_dimension(value.shape[0], features)
         and _bias.is_supported_dtype(value.dtype)
         and value.device == input_value.device
         and value.layout is torch.strided
@@ -242,12 +237,8 @@ def _valid_ffn_io(
         and input_value.is_contiguous()
         and output_value.dtype is input_value.dtype
         and output_value.device == input_value.device
-        and output_value.ndim == input_value.ndim
-        and all(
-            _dimension_matches(out_dim, in_dim)
-            for out_dim, in_dim in zip(output_value.shape[:-1], input_value.shape[:-1], strict=True)
-        )
-        and _dimension_matches(output_value.shape[-1], output_features)
+        and same_shape(output_value.shape[:-1], input_value.shape[:-1])
+        and same_dimension(output_value.shape[-1], output_features)
     )
 
 
@@ -258,11 +249,11 @@ def _valid_convrot_int8_ffn(  # noqa: PLR0911
 ) -> bool:
     from piper_kernels.linear.convrot.int8 import _backend, _compile_fx  # noqa: PLC0415
 
-    input_value = _node_metadata(sources[0].input_node)
-    output_value = _node_metadata(down.node)
+    input_value = node_tensor_metadata(sources[0].input_node)
+    output_value = node_tensor_metadata(down.node)
     projections = (*sources, down)
-    weights = tuple(_node_metadata(p.args["weight_qdata"]) for p in projections)
-    scales = tuple(_node_metadata(p.args["weight_scale"]) for p in projections)
+    weights = tuple(node_tensor_metadata(p.args["weight_qdata"]) for p in projections)
+    scales = tuple(node_tensor_metadata(p.args["weight_scale"]) for p in projections)
     if (
         input_value is None
         or output_value is None
@@ -301,9 +292,11 @@ def _valid_convrot_int8_ffn(  # noqa: PLR0911
     output_features = down_weight.shape[0]
     if (
         not _valid_ffn_io(input_value, output_value, output_features, promoted_dtype)
-        or not _dimension_matches(input_value.shape[-1], input_features)
-        or any(not _shape_matches(source_weights[0], source) for source in source_weights[1:])
-        or not _dimension_matches(down_weight.shape[1], intermediate_features)
+        or not same_dimension(input_value.shape[-1], input_features)
+        or any(
+            not same_shape(source_weights[0].shape, source.shape) for source in source_weights[1:]
+        )
+        or not same_dimension(down_weight.shape[1], intermediate_features)
         or any(scale.shape != (intermediate_features, 1) for scale in source_scales)
         or down_scale.shape != (output_features, 1)
     ):
@@ -395,7 +388,7 @@ def _valid_nvfp4_ffn(
         validate(index, linear) for index, linear in enumerate(source_linears)
     )
     validated_down = validate(len(linears) - 1, linears[-1])
-    output_value = _node_metadata(down.node)
+    output_value = node_tensor_metadata(down.node)
     if (
         validated_down is None
         or output_value is None
@@ -409,19 +402,17 @@ def _valid_nvfp4_ffn(
         _valid_ffn_io(input_value, output_value, down_shape.output_features, promoted_dtype)
         and all(value.dtype is input_value.dtype for value, _shape in source_values[1:])
         and down_input.dtype is input_value.dtype
+        and all(same_dimension(source_shape.rows, shape.rows) for _value, shape in source_values)
+        and same_dimension(source_shape.rows, down_shape.rows)
         and all(
-            _dimension_matches(source_shape.rows, shape.rows) for _value, shape in source_values
-        )
-        and _dimension_matches(source_shape.rows, down_shape.rows)
-        and all(
-            _dimension_matches(source_shape.input_features, shape.input_features)
+            same_dimension(source_shape.input_features, shape.input_features)
             for _value, shape in source_values
         )
         and all(
-            _dimension_matches(source_shape.output_features, shape.output_features)
+            same_dimension(source_shape.output_features, shape.output_features)
             for _value, shape in source_values
         )
-        and _dimension_matches(down_shape.input_features, source_shape.output_features)
+        and same_dimension(down_shape.input_features, source_shape.output_features)
         and all(linear.high_first == source_linears[0].high_first for linear in source_linears[1:])
     )
 
@@ -433,7 +424,7 @@ def _match_gated_update_term(
 ) -> tuple[torch.fx.Node, torch.fx.Node] | None:
     if not isinstance(gated_update_arg, torch.fx.Node) or len(gated_update_arg.users) != 1:
         return None
-    update_mul = linear_fx.binary_args(gated_update_arg, _aten.mul.Tensor)
+    update_mul = binary_args(gated_update_arg, _aten.mul.Tensor)
     if update_mul is None:
         return None
     for update_gate_sel, reusable_arg in (update_mul, update_mul[::-1]):
@@ -442,7 +433,7 @@ def _match_gated_update_term(
             or not isinstance(reusable_arg, torch.fx.Node)
             or len(update_gate_sel.users) != 1
             or len(reusable_arg.users) != 1
-            or not preparation_sharing.operator_returns_fresh_tensor(reusable_arg)
+            or not operator_returns_fresh_tensor(reusable_arg)
         ):
             continue
         selected_update = residual_gates.selected_gate(update_gate_sel)
@@ -463,13 +454,13 @@ def _valid_gated_updates_metadata(
     ffn_gate: torch.fx.Node,
     output_node: torch.fx.Node,
 ) -> bool:
-    input_val = _node_metadata(ffn_input)
-    base_val = _node_metadata(base_arg)
-    reusable_val = _node_metadata(reusable_arg)
-    update_gate_val = _node_metadata(update_gate)
-    indices_val = _node_metadata(gate_indices)
-    ffn_gate_val = _node_metadata(ffn_gate)
-    output_val = _node_metadata(output_node)
+    input_val = node_tensor_metadata(ffn_input)
+    base_val = node_tensor_metadata(base_arg)
+    reusable_val = node_tensor_metadata(reusable_arg)
+    update_gate_val = node_tensor_metadata(update_gate)
+    indices_val = node_tensor_metadata(gate_indices)
+    ffn_gate_val = node_tensor_metadata(ffn_gate)
+    output_val = node_tensor_metadata(output_node)
     if (
         input_val is None
         or base_val is None
@@ -483,7 +474,7 @@ def _valid_gated_updates_metadata(
     from piper_kernels.fusions.residual_updates import _ops as residual_ops  # noqa: PLC0415
 
     return bool(
-        _shape_matches(base_val, output_val)
+        same_shape(base_val.shape, output_val.shape)
         and base_val.dtype is input_val.dtype
         and base_val.device == input_val.device
         and residual_ops.supports_residual_add(base_val, reusable_val, update_gate_val, indices_val)
@@ -499,7 +490,7 @@ def _match_gated_updates(
     if len(down_node.users) != 1:
         return None
     gated_ffn = next(iter(down_node.users))
-    mul_args = linear_fx.binary_args(gated_ffn, _aten.mul.Tensor)
+    mul_args = binary_args(gated_ffn, _aten.mul.Tensor)
     if mul_args is None or len(gated_ffn.users) != 1:
         return None
     ffn_gate_sel = mul_args[1] if mul_args[0] is down_node else mul_args[0]
@@ -509,14 +500,14 @@ def _match_gated_updates(
         else None
     )
     output_node = next(iter(gated_ffn.users))
-    out_add = linear_fx.binary_args(output_node, _aten.add.Tensor)
+    out_add = binary_args(output_node, _aten.add.Tensor)
     if selected_ffn is None or out_add is None:
         return None
     ffn_gate, gate_indices, python_indexing = selected_ffn
 
     hidden = out_add[1] if out_add[0] is gated_ffn else out_add[0]
     hidden_add = (
-        linear_fx.binary_args(hidden, _aten.add.Tensor)
+        binary_args(hidden, _aten.add.Tensor)
         if isinstance(hidden, torch.fx.Node) and len(hidden.users) == 2
         else None
     )
@@ -620,9 +611,9 @@ def _emit_ffn(
     gated: _GatedUpdatesMatch | None,
 ) -> None:
     up = sources[0]
-    input_val = _node_metadata(up.input_node)
-    up_weight_val = _node_metadata(up.args["weight_qdata"])
-    down_weight_val = _node_metadata(down.args["weight_qdata"])
+    input_val = node_tensor_metadata(up.input_node)
+    up_weight_val = node_tensor_metadata(up.args["weight_qdata"])
+    down_weight_val = node_tensor_metadata(down.args["weight_qdata"])
     assert input_val is not None
     assert up_weight_val is not None
     assert down_weight_val is not None
@@ -694,11 +685,11 @@ def _fold_format_residual_adds(
         update: torch.fx.Node,
         add: dict[str, Argument],
     ) -> torch.fx.Node:
-        values = linear_fx.bind_arguments(update)
+        values = bind_arguments(update)
         assert values is not None
-        input_val = _node_metadata(values["input"])
-        up_weight = _node_metadata(values["up_weight_qdata"])
-        down_weight = _node_metadata(values["down_weight_qdata"])
+        input_val = node_tensor_metadata(values["input"])
+        up_weight = node_tensor_metadata(values["up_weight_qdata"])
+        down_weight = node_tensor_metadata(values["down_weight_qdata"])
         assert input_val is not None
         assert up_weight is not None
         assert down_weight is not None
@@ -759,16 +750,14 @@ def _fold_residual_adds(
 
 def fold_ffns(graph: torch.fx.Graph) -> bool:
     """Fold semantic GELU-tanh and SwiGLU FFNs before ordinary linear normalization."""
-    schema_names = {
-        name for node in graph.nodes if (name := linear_fx.schema_name(node)) is not None
-    }
+    schema_names = {name for node in graph.nodes if (name := schema_name(node)) is not None}
     has_convrot_int8 = _CONVROT_INT8_LINEAR in schema_names or _CONVROT_INT8_FFN in schema_names
     has_nvfp4 = _NVFP4_LINEAR in schema_names or _NVFP4_FFN in schema_names
     if not (has_convrot_int8 or has_nvfp4):
         return False
 
     changed = projection_views.normalize_projection_views(graph)
-    changed = linear_fx.coalesce_input_casts(graph) or changed
+    changed = coalesce_input_casts(graph) or changed
     for node in list(graph.nodes):
         down = _parse_projection(node)
         if down is None:

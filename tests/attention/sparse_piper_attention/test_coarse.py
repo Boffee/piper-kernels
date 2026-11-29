@@ -4,19 +4,12 @@ import pytest
 import torch
 
 from piper_kernels import (
+    SparsePiperAttention,
     apply_coarse_attention_residual,
     coarse_attention,
     coarse_attention_residual,
     mean_pool_block_values,
     sparse_piper_coarse_residual,
-)
-from piper_kernels.attention.sparse_piper_attention._contracts import (
-    _MEAN_ROUTING,
-    _MINMAX_ROUTING,
-)
-from piper_kernels.attention.sparse_piper_attention._routing import (
-    routing_scores,
-    sequence_block_summaries,
 )
 
 
@@ -328,32 +321,17 @@ def test_residual_is_differentiable_independently_of_the_score_policy() -> None:
 
 def test_pooling_policies_feed_the_same_coarse_attention_contract() -> None:
     generator = torch.Generator().manual_seed(804)
-    query = torch.randn((1, 2, 2 * 64, 8), generator=generator)
-    key = torch.randn((1, 2, 3 * 64, 8), generator=generator)
-    value = torch.randn((1, 3 * 64, 2, 6), generator=generator)
-    query_mean, key_mean, mean_aux = sequence_block_summaries(
-        query,
-        key,
-        _MEAN_ROUTING,
-    )
-    query_minmax, key_max, key_min = sequence_block_summaries(
-        query,
-        key,
-        _MINMAX_ROUTING,
-    )
-    mean_scores = routing_scores(query_mean, key_mean, mean_aux, _MEAN_ROUTING)
-    minmax_scores = routing_scores(
-        query_minmax,
-        key_max,
-        key_min,
-        _MINMAX_ROUTING,
-    )
-    pooled_value = mean_pool_block_values(value)
+    shape = (1, 3 * 64, 2, 8)
+    query, key, value, coarse_gate = [torch.randn(shape, generator=generator) for _ in range(4)]
 
-    mean_output = coarse_attention(mean_scores, pooled_value)
-    minmax_output = coarse_attention(minmax_scores, pooled_value)
+    mean_output = sparse_piper_coarse_residual(
+        query, key, value, coarse_gate, routing="mean", coarse_scale=8**-0.5
+    )
+    minmax_output = sparse_piper_coarse_residual(
+        query, key, value, coarse_gate, routing="minmax", coarse_scale=8**-0.5
+    )
 
-    assert mean_output.shape == minmax_output.shape == (1, 2, 2, 6)
+    assert mean_output.shape == minmax_output.shape == shape
     assert not torch.equal(mean_output, minmax_output)
 
 
@@ -463,7 +441,16 @@ def test_mean_pool_block_values_accepts_noncontiguous_block_lengths() -> None:
     )
 
 
-def test_routing_scores_rejects_invalid_routing_mode() -> None:
-    summary = torch.zeros((1, 1, 2, 16))
-    with pytest.raises(ValueError, match="routing mode"):
-        routing_scores(summary, summary, summary, 99)
+def test_routing_rejects_invalid_routing_mode() -> None:
+    tensor = torch.zeros((1, 2 * 64, 1, 16))
+    with pytest.raises(ValueError, match="routing"):
+        sparse_piper_coarse_residual(
+            tensor,
+            tensor,
+            tensor,
+            tensor,
+            routing="invalid",  # type: ignore[arg-type]
+            coarse_scale=1.0,
+        )
+    with pytest.raises(ValueError, match="routing"):
+        SparsePiperAttention((0.5,), routing="invalid")

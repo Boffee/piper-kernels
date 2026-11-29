@@ -7,7 +7,6 @@ import torch
 from torch._subclasses.fake_tensor import FakeTensor, FakeTensorMode
 
 from piper_kernels.weights.convrot import _rotation
-from piper_kernels.weights.convrot._rotation import build_hadamard
 
 
 @pytest.mark.parametrize(
@@ -20,7 +19,7 @@ from piper_kernels.weights.convrot._rotation import build_hadamard
 )
 def test_regular_hadamard_order_matches_comfy_kitchen(size: int, digest: str) -> None:
     """Pin the full sign pattern; orthogonality alone cannot catch a basis reorder."""
-    matrix = build_hadamard(size)
+    matrix = _rotation.build_hadamard(size)
     signs = (matrix * size**0.5).to(torch.int8).view(torch.uint8).flatten().tolist()
     assert hashlib.sha256(bytes(signs)).hexdigest() == digest
     assert torch.equal(matrix @ matrix.T, torch.eye(size))
@@ -29,15 +28,15 @@ def test_regular_hadamard_order_matches_comfy_kitchen(size: int, digest: str) ->
 @pytest.mark.parametrize("warm_cache", [False, True])
 def test_fake_rotation_does_not_reuse_or_populate_concrete_cache(warm_cache: bool) -> None:
     _rotation._build_hadamard_cached.cache_clear()
-    before = build_hadamard(16) if warm_cache else None
+    before = _rotation.build_hadamard(16) if warm_cache else None
     with FakeTensorMode():
-        fake = build_hadamard(16)
+        fake = _rotation.build_hadamard(16)
         assert isinstance(fake, FakeTensor)
-        assert build_hadamard(16) is not fake
+        assert _rotation.build_hadamard(16) is not fake
 
-    concrete = build_hadamard(16)
+    concrete = _rotation.build_hadamard(16)
     assert not isinstance(concrete, FakeTensor)
-    assert build_hadamard(16) is concrete
+    assert _rotation.build_hadamard(16) is concrete
     if before is not None:
         assert concrete is before
 
@@ -55,7 +54,7 @@ def test_cpu_butterfly_rotate_groups_matches_dense_hadamard(
     value = torch.randn(*leading_shape, features, dtype=dtype)
     actual = _rotation.rotate_groups(value, group_size)
     reference_dtype = torch.float32 if dtype in (torch.float16, torch.bfloat16) else dtype
-    matrix = build_hadamard(group_size, value.device, reference_dtype)
+    matrix = _rotation.build_hadamard(group_size, value.device, reference_dtype)
     grouped = value.to(reference_dtype).reshape(-1, features // group_size, group_size)
     expected = torch.matmul(grouped, matrix).to(dtype).reshape(value.shape)
     assert actual.shape == value.shape

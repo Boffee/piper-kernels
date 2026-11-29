@@ -7,10 +7,6 @@ import torch
 from _accelerators import forbid_device_probes, mock_cuda_target, mock_rocm_target
 
 from piper_kernels.fusions.convrot_int8_piper import _schedule
-from piper_kernels.fusions.convrot_int8_piper._schedule import (
-    _balanced_query_chunk_rows,
-    _wave_query_chunk_rows,
-)
 
 
 @pytest.mark.parametrize(
@@ -26,7 +22,7 @@ from piper_kernels.fusions.convrot_int8_piper._schedule import (
     ],
 )
 def test_query_windows_distribute_rows_within_requested_cap(sequence, maximum, expected):
-    assert _balanced_query_chunk_rows(sequence, maximum) == expected
+    assert _schedule._balanced_query_chunk_rows(sequence, maximum) == expected
 
 
 @pytest.mark.parametrize("maximum", [128, 384, 4096, 16384, 32768])
@@ -44,7 +40,7 @@ def test_query_windows_preserve_alignment_cap_and_minimum_chunk_count(maximum):
         129 * maximum + 1,
         2**32 + 1,
     ):
-        rows = _balanced_query_chunk_rows(sequence, maximum)
+        rows = _schedule._balanced_query_chunk_rows(sequence, maximum)
         assert 128 <= rows <= maximum
         assert rows % 128 == 0
         chunks = (sequence + rows - 1) // rows
@@ -69,7 +65,7 @@ def test_query_windows_account_for_device_waves(
     sequence, parallel_heads, concurrent_blocks, expected
 ):
     assert (
-        _wave_query_chunk_rows(
+        _schedule._wave_query_chunk_rows(
             sequence,
             16384,
             block_rows=128,
@@ -90,14 +86,14 @@ def test_wave_windows_stay_bounded_and_never_increase_predicted_waves(maximum, p
         )
 
     for sequence in (maximum - 1, maximum + 1, 2 * maximum + 1, 129 * maximum + 1):
-        rows = _wave_query_chunk_rows(
+        rows = _schedule._wave_query_chunk_rows(
             sequence,
             maximum,
             block_rows=128,
             parallel_heads=parallel_heads,
             concurrent_blocks=340,
         )
-        balanced = _balanced_query_chunk_rows(sequence, maximum)
+        balanced = _schedule._balanced_query_chunk_rows(sequence, maximum)
         assert 128 <= rows <= maximum
         assert rows % 128 == 0
         if rows != balanced:
@@ -131,4 +127,4 @@ def test_single_window_and_causal_schedules_do_not_probe_hardware(monkeypatch, s
     actual = _schedule.select_query_chunk_rows(
         (2, 8, sequence, 128), torch.device("cuda:0"), 16384, is_causal=causal
     )
-    assert actual == _balanced_query_chunk_rows(sequence, 16384)
+    assert actual == _schedule._balanced_query_chunk_rows(sequence, 16384)

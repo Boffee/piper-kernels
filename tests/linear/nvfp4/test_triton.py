@@ -3,12 +3,16 @@
 import pytest
 import torch
 from _accelerators import exact_sm120_available
+from _oracles import (
+    nvfp4_linear_prepared,
+    nvfp4_scale_shape,
+    per_tensor_amax_to_scale,
+    prepare_nvfp4_input,
+)
 from torch.nn import functional as F  # noqa: N812
 
-from piper_kernels.linear.nvfp4 import _ops as nvfp4_ops
 from piper_kernels.linear.nvfp4 import reference as nvfp4_reference
 from piper_kernels.linear.nvfp4 import triton as nvfp4_triton
-from piper_kernels.weights.nvfp4 import _layout
 from piper_kernels.weights.nvfp4 import triton as nvfp4_primitives
 
 
@@ -31,10 +35,10 @@ def test_preparation_handles_subnormal_scales_and_zero_blocks(dynamic):
     source[-1, -1] = 10.5
     scale = None if dynamic else torch.ones((), device="cuda")
     expected = nvfp4_reference.prepare_input(source, scale, dynamic)
-    actual = nvfp4_ops.prepare_input(source, scale, dynamic)
+    actual = prepare_nvfp4_input(source, scale, dynamic)
     for left, right in zip(actual, expected, strict=True):
         assert torch.equal(left.reshape(-1).view(torch.uint8), right.reshape(-1).view(torch.uint8))
-    zero = nvfp4_ops.prepare_input(torch.zeros_like(source), scale, dynamic)
+    zero = prepare_nvfp4_input(torch.zeros_like(source), scale, dynamic)
     assert not zero[0].count_nonzero()
     assert not zero[1].view(torch.uint8).count_nonzero()
 
@@ -51,7 +55,7 @@ def test_dynamic_scale_matches_portable_reduction(rows: int, features: int) -> N
         dtype=torch.bfloat16,
     )
 
-    expected = _layout.per_tensor_amax_to_scale(input.abs().amax())
+    expected = per_tensor_amax_to_scale(input.abs().amax())
     actual = nvfp4_primitives.dynamic_scale(input)
 
     assert torch.equal(actual, expected)
@@ -193,8 +197,8 @@ def test_dynamic_plain_preparation_preserves_noncontiguous_logical_order(
     ).transpose(0, 1)
     assert not input.is_contiguous()
 
-    expected = nvfp4_ops.prepare_input(input.contiguous(), None, True, activation_fn=activation_fn)
-    actual = nvfp4_ops.prepare_input(input, None, True, activation_fn=activation_fn)
+    expected = prepare_nvfp4_input(input.contiguous(), None, True, activation_fn=activation_fn)
+    actual = prepare_nvfp4_input(input, None, True, activation_fn=activation_fn)
 
     for expected_tensor, actual_tensor in zip(expected, actual, strict=True):
         assert torch.equal(actual_tensor, expected_tensor)
@@ -217,14 +221,14 @@ def test_dynamic_activation_preparation_matches_fp32_reference_and_reuses_out(
     input_features = output_features * (2 if activation_fn == "swiglu" else 1)
     source = torch.randn(rows, input_features, device="cuda", dtype=dtype)
     if activation_fn is None:
-        expected_scale = _layout.per_tensor_amax_to_scale(source.abs().amax())
+        expected_scale = per_tensor_amax_to_scale(source.abs().amax())
     elif activation_fn == "gelu_tanh":
-        expected_scale = _layout.per_tensor_amax_to_scale(
+        expected_scale = per_tensor_amax_to_scale(
             F.gelu(source.float(), approximate="tanh").abs().amax()
         )
     else:
         value, gate = source.chunk(2, dim=-1)
-        expected_scale = _layout.per_tensor_amax_to_scale(
+        expected_scale = per_tensor_amax_to_scale(
             (value.float() * F.silu(gate.float())).abs().amax()
         )
 
@@ -255,7 +259,7 @@ def test_dynamic_activation_preparation_matches_fp32_reference_and_reuses_out(
     qdata_storage = torch.full(
         (rows + 8, output_features // 2), 0xA5, device="cuda", dtype=torch.uint8
     )
-    scale_rows, scale_cols = _layout.scale_shape(rows, output_features)
+    scale_rows, scale_cols = nvfp4_scale_shape(rows, output_features)
     scale_storage = torch.full(
         (int(scale_rows) * int(scale_cols) + 16,),
         0x55,
@@ -376,10 +380,10 @@ def test_prepared_linear_bounds_workspace(
     # Each packed 0x22 byte represents two ones, so the raw GEMM result is features.
     input_qdata = torch.full((rows, features // 2), 0x22, device="cuda", dtype=torch.uint8)
     weight_qdata = torch.full((outputs, features // 2), 0x22, device="cuda", dtype=torch.uint8)
-    input_scale = torch.ones(_layout.scale_shape(rows, features), device="cuda").to(
+    input_scale = torch.ones(nvfp4_scale_shape(rows, features), device="cuda").to(
         torch.float8_e4m3fn
     )
-    weight_scale = torch.ones(_layout.scale_shape(outputs, features), device="cuda").to(
+    weight_scale = torch.ones(nvfp4_scale_shape(outputs, features), device="cuda").to(
         torch.float8_e4m3fn
     )
     input_global = torch.tensor(1 / 16, device="cuda")
@@ -395,13 +399,13 @@ def test_prepared_linear_bounds_workspace(
         bias,
         output_dtype,
     )
-    warm = nvfp4_ops._execute_prepared(*operands)
+    warm = nvfp4_linear_prepared(*operands)
     torch.cuda.synchronize()
     del warm
     baseline = torch.cuda.memory_allocated()
     torch.cuda.reset_peak_memory_stats()
 
-    actual = nvfp4_ops._execute_prepared(*operands)
+    actual = nvfp4_linear_prepared(*operands)
     torch.cuda.synchronize()
 
     peak = torch.cuda.max_memory_allocated() - baseline
@@ -442,7 +446,7 @@ def test_dynamic_scale_small_final_reduction_boundaries(count, dtype):
     values = storage[::2]
     values[-1] = -123
     out = torch.empty((), device="cuda", dtype=torch.float32)
-    expected = _layout.per_tensor_amax_to_scale(values.float().abs().amax())
+    expected = per_tensor_amax_to_scale(values.float().abs().amax())
     actual = nvfp4_primitives.dynamic_scale(values, out=out)
     assert actual is out
     assert torch.equal(actual, expected)
@@ -455,5 +459,5 @@ def test_dynamic_scale_small_reduction_extremes(maximum):
     values = torch.zeros(1_797, device="cuda", dtype=torch.float32)
     values[-1] = maximum
     actual = nvfp4_primitives.dynamic_scale(values)
-    expected = _layout.per_tensor_amax_to_scale(values.abs().amax())
+    expected = per_tensor_amax_to_scale(values.abs().amax())
     torch.testing.assert_close(actual, expected, rtol=0, atol=0, equal_nan=True)

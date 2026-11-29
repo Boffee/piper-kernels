@@ -2,14 +2,13 @@
 
 from __future__ import annotations
 
-import operator
 from dataclasses import dataclass
 
 import torch
 
+from piper_kernels._fx import emit_tuple_result
+from piper_kernels.compiler import bind_call, node_tensor_metadata
 from piper_kernels.linear import _bias
-from piper_kernels.linear import _compile_fx as linear_fx
-from piper_kernels.linear import _preparation_sharing as preparation_sharing
 
 type PreparedInputNodes = tuple[torch.fx.Node, torch.fx.Node, torch.dtype]
 
@@ -29,7 +28,7 @@ class BoundLinearNodes:
     @classmethod
     def from_call(cls, node: torch.fx.Node) -> BoundLinearNodes | None:
         """Bind an unactivated ConvRot INT8 linear call, verifying node and scalar types."""
-        bound = linear_fx.bind_call(node, torch.ops.piper_kernels.convrot_int8_linear.default)
+        bound = bind_call(node, torch.ops.piper_kernels.convrot_int8_linear.default)
         if bound is None or bound["activation_fn"] is not None:
             return None
         input_node = bound["input"]
@@ -74,7 +73,7 @@ def _valid_linear_bias(
     """Validate optional contiguous bias metadata for a fused ConvRot INT8 projection."""
     if bias_node is None:
         return True
-    bias = preparation_sharing.tensor_metadata(bias_node)
+    bias = node_tensor_metadata(bias_node)
     return bool(
         bias is not None
         and _has_static_shape(bias, (output_features,))
@@ -95,8 +94,8 @@ def valid_linear_weight_and_bias(
     device: torch.device,
 ) -> bool:
     """Validate contiguous INT8 weight, FP32 row scale, and optional bias metadata."""
-    weight = preparation_sharing.tensor_metadata(weight_qdata_node)
-    scale = preparation_sharing.tensor_metadata(weight_scale_node)
+    weight = node_tensor_metadata(weight_qdata_node)
+    scale = node_tensor_metadata(weight_scale_node)
     if weight is None or scale is None:
         return False
     return (
@@ -118,9 +117,7 @@ def valid_input_scale(node: object, device: torch.device) -> bool:
     """Check static scale metadata before consuming a semantic linear in a fusion."""
     if node is None:
         return True
-    if not isinstance(node, torch.fx.Node):
-        return False
-    value = preparation_sharing.tensor_metadata(node)
+    value = node_tensor_metadata(node)
     return bool(
         value is not None
         and value.ndim == 0
@@ -135,7 +132,7 @@ def match_prepare_input(
     node: torch.fx.Node,
 ) -> tuple[torch.fx.Node, int, torch.fx.Node | None] | None:
     """Return the source, group size, and optional scale for unactivated preparation."""
-    bound = linear_fx.bind_call(node, torch.ops.piper_kernels.convrot_int8_prepare_input.default)
+    bound = bind_call(node, torch.ops.piper_kernels.convrot_int8_prepare_input.default)
     if bound is None or bound["activation_fn"] is not None:
         return None
     source = bound["input"]
@@ -160,19 +157,16 @@ def emit_prepared_input(
     input_scale: torch.fx.Node | None = None,
 ) -> PreparedInputNodes:
     """Emit shared ConvRot activation preparation with complete fake metadata."""
-    input_value = preparation_sharing.tensor_metadata(input_node)
+    input_value = node_tensor_metadata(input_node)
     assert input_value is not None
     input_qdata_value = input_value.new_empty(prepared_shape, dtype=torch.int8)
     row_scales_value = input_value.new_empty(prepared_shape[:-1], dtype=torch.float32)
-    prepared = graph.call_function(
+    input_qdata, row_scales = emit_tuple_result(
+        graph,
         torch.ops.piper_kernels.convrot_int8_prepare_input.default,
-        args=(input_node, group_size, activation_fn, input_scale),
+        (input_node, group_size, activation_fn, input_scale),
+        (input_qdata_value, row_scales_value),
     )
-    prepared.meta["val"] = (input_qdata_value, row_scales_value)
-    input_qdata = graph.call_function(operator.getitem, args=(prepared, 0))
-    input_qdata.meta["val"] = input_qdata_value
-    row_scales = graph.call_function(operator.getitem, args=(prepared, 1))
-    row_scales.meta["val"] = row_scales_value
     return input_qdata, row_scales, input_value.dtype
 
 

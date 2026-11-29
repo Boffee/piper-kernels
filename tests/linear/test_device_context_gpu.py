@@ -3,9 +3,8 @@
 import pytest
 import torch
 
+from piper_kernels import piper_attention, sage_attention_2pp
 from piper_kernels._triton import runtime
-from piper_kernels.attention.piper_attention._nvidia import triton as piper_attention
-from piper_kernels.attention.sage_attention_2pp import triton as sage_attention
 from piper_kernels.gguf import GGUFQuantizationType
 from piper_kernels.linear.convrot.int8 import _backend, _generic
 from piper_kernels.linear.convrot.nvfp4 import triton as convrot_nvfp4
@@ -125,12 +124,10 @@ def test_nvidia_attention_and_preparation_use_operand_context(execution_device, 
 
             def run():
                 if operation == "piper_attention":
-                    return (
-                        piper_attention._run_piper_attention(query, key, value, 128**-0.5, False),
-                    )
+                    return (piper_attention(query, key, value, scale=128**-0.5, is_causal=False),)
                 if operation == "sage_attention":
                     return (
-                        sage_attention._run_sage_attention_2pp(query, key, value, 128**-0.5, False),
+                        sage_attention_2pp(query, key, value, scale=128**-0.5, is_causal=False),
                     )
                 matrix = value.reshape(-1, 256)
                 if operation == "convrot_nvfp4":

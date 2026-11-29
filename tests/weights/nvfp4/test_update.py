@@ -3,10 +3,13 @@
 import pytest
 import torch
 from _accelerators import blackwell_cuda_available
+from _oracles import per_tensor_amax_to_scale, rotate_groups
 
-from piper_kernels.weights.convrot._rotation import rotate_groups
 from piper_kernels.weights.convrot.nvfp4 import ConvRotNVFP4Tensor
-from piper_kernels.weights.nvfp4 import PiperNVFP4Tensor, _layout
+from piper_kernels.weights.nvfp4 import PiperNVFP4Tensor
+
+_MIN_WEIGHT_GLOBAL_SCALE = torch.finfo(torch.float32).tiny / (2.0**-9)
+
 
 _CUDA_AVAILABLE = blackwell_cuda_available()
 gpu = [
@@ -37,7 +40,7 @@ def _weight(
         **({"group_size": group_size} if group_size else {}),
     ).to(device=device, dtype=dtype)
     if high_first:
-        weight.qdata.copy_(_layout.swap_packed_pairs(weight.qdata))
+        weight.qdata.copy_(((weight.qdata & 0x0F) << 4) | (weight.qdata >> 4))
         weight.high_first = True
     return weight
 
@@ -98,7 +101,7 @@ def test_merge_retains_update_smaller_than_bfloat16_ulp(device):
     base = weight.dequantize(torch.float32)
     previous_scale = weight.per_tensor_scale.clone()
     update = torch.ones_like(base, dtype=torch.bfloat16)
-    expected_scale = _layout.per_tensor_amax_to_scale((base + 2**-10).abs().amax())
+    expected_scale = per_tensor_amax_to_scale((base + 2**-10).abs().amax())
 
     weight.add_(update, alpha=2**-10)
 
@@ -143,8 +146,8 @@ def test_update_matches_quantized_dense_reference(device, operation, group_size,
     weight = _weight(group_size, dtype=dtype, device=device)
     operands = _operands(weight, operation, strided=True)
     merged = _merged(weight, operands, operation, 0.375, 0.25)
-    global_scale = _layout.per_tensor_amax_to_scale(merged.float().abs().amax()).clamp_min(
-        _layout.MIN_WEIGHT_GLOBAL_SCALE
+    global_scale = per_tensor_amax_to_scale(merged.float().abs().amax()).clamp_min(
+        _MIN_WEIGHT_GLOBAL_SCALE
     )
     expected = PiperNVFP4Tensor.from_hp(
         merged.float(),
@@ -295,7 +298,7 @@ def test_partial_tiles_and_negative_coefficients(operation, group_size, rows, fe
     merged = _merged(weight, operands, operation, -0.5, -1)
     expected = PiperNVFP4Tensor.from_hp(
         merged.float(),
-        per_tensor_scale=_layout.per_tensor_amax_to_scale(merged.abs().amax()),
+        per_tensor_scale=per_tensor_amax_to_scale(merged.abs().amax()),
         is_swizzled_scales=swizzled,
     )
 

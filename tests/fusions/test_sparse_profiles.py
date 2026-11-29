@@ -23,7 +23,6 @@ def test_sparse_projection_and_output_reuse_graph_across_profiles(
     weight_format: str, cudagraphs: bool
 ) -> None:
     torch.manual_seed(300)
-    attention_kernel = int8_cases._reset_attention_kernel_cache()
     if weight_format == "convrot_int8":
         model_type = int8_cases._SparseProjectionAttentionOutput
     else:
@@ -55,7 +54,7 @@ def test_sparse_projection_and_output_reuse_graph_across_profiles(
     # then revisit earlier profiles to detect stale configuration in fused ops.
     profiles += [(1.0, 1.0), profiles[0], profiles[7]]
     specialization_count = None
-    with torch.no_grad():
+    with int8_cases._reset_attention_kernel_cache() as attention_kernel, torch.no_grad():
         for profile in profiles:
             model.sparse_attention = SparsePiperAttention(profile, routing="mean")
             if weight_format == "convrot_int8":

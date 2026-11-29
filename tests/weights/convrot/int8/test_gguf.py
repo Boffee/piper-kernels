@@ -4,6 +4,7 @@ from unittest.mock import Mock
 
 import pytest
 import torch
+import triton
 from _accelerators import mock_triton_driver
 from gguf_format._fixtures import finite_packed, reference_case
 from torch._subclasses.fake_tensor import FakeTensorMode
@@ -117,21 +118,43 @@ def test_from_gguf_reads_quant_type_attribute() -> None:
 @pytest.mark.parametrize("architecture", ["gfx1036", "gfx942", "gfx1201", "gfx9999"])
 def test_generic_conversion_does_not_require_a_tuned_amd_target(monkeypatch, architecture):
     mock_triton_driver(monkeypatch, backend="hip", arch=architecture)
+    converted = Mock()
+    monkeypatch.setattr(int8_weight_triton, "convert_gguf_out", converted)
+    reference = finite_packed(GGUFQuantizationType.Q4_K)
     with FakeTensorMode():
-        assert (
-            _gguf.select_gguf_converter(torch.empty(1, device="cuda:0"))
-            is int8_weight_triton.convert_gguf_out
+        packed = torch.empty(reference.shape, device="cuda:0", dtype=reference.dtype)
+        ConvRotInt8Tensor.from_gguf(
+            packed,
+            quant_type=GGUFQuantizationType.Q4_K,
+            group_size=64,
         )
+    converted.assert_called_once()
 
 
 def test_conversion_requires_a_matching_triton_driver(monkeypatch):
-    assert _gguf.select_gguf_converter(torch.empty(1)) is None
+    reference = finite_packed(GGUFQuantizationType.Q4_K)
+    with pytest.raises(ValueError, match="requires a supported Triton accelerator"):
+        ConvRotInt8Tensor.from_gguf(reference, quant_type=GGUFQuantizationType.Q4_K, group_size=64)
     mock_triton_driver(monkeypatch, backend="cuda", arch=60)
-    with FakeTensorMode():
-        assert _gguf.select_gguf_converter(torch.empty(1, device="cuda:0")) is None
+    with (
+        FakeTensorMode(),
+        pytest.raises(ValueError, match="requires a supported Triton accelerator"),
+    ):
+        ConvRotInt8Tensor.from_gguf(
+            torch.empty(reference.shape, device="cuda:0", dtype=reference.dtype),
+            quant_type=GGUFQuantizationType.Q4_K,
+            group_size=64,
+        )
     mock_triton_driver(monkeypatch, backend="hip", arch="gfx1201", device_type="xpu")
-    with FakeTensorMode():
-        assert _gguf.select_gguf_converter(torch.empty(1, device="cuda:0")) is None
+    with (
+        FakeTensorMode(),
+        pytest.raises(ValueError, match="requires a supported Triton accelerator"),
+    ):
+        ConvRotInt8Tensor.from_gguf(
+            torch.empty(reference.shape, device="cuda:0", dtype=reference.dtype),
+            quant_type=GGUFQuantizationType.Q4_K,
+            group_size=64,
+        )
 
 
 @pytest.mark.gpu
@@ -172,6 +195,32 @@ def test_generic_conversion_widths_and_bounded_batches(monkeypatch, quant_type, 
     assert (q_storage[-4:] == 99).all()
     assert (s_storage[:4] == -99).all()
     assert (s_storage[-4:] == -99).all()
+
+
+@pytest.mark.gpu
+@_gpu
+def test_tiled_conversion_bounds_maxima_batches(monkeypatch):
+    launched: list[str] = []
+    monkeypatch.setattr(
+        triton.knobs.runtime,
+        "launch_enter_hook",
+        lambda metadata: launched.append(metadata.get()["name"]),
+    )
+    head = finite_packed(GGUFQuantizationType.IQ4_XS, rows=2, features=65792)
+    packed = head.repeat(2050, 1).cuda()
+    actual = ConvRotInt8Tensor.from_gguf(
+        packed,
+        quant_type=GGUFQuantizationType.IQ4_XS,
+        group_size=256,
+    )
+    assert launched.count("reduce_row_scales_kernel") == 2
+    expected_tail = ConvRotInt8Tensor.from_gguf(
+        packed[4098:],
+        quant_type=GGUFQuantizationType.IQ4_XS,
+        group_size=256,
+    )
+    assert torch.equal(actual.qdata[4098:], expected_tail.qdata)
+    assert torch.equal(actual.scale[4098:], expected_tail.scale)
 
 
 @pytest.mark.gpu
@@ -242,15 +291,16 @@ def test_shared_fused_conversion_matches_tiled_multichunk_rows(
 ):
     torch.manual_seed(740)
     packed = finite_packed(quant_type, rows=3, features=width).cuda()
-    fused = Mock(wraps=int8_weight_triton.rotate_quantize_rows_kernel)
-    # JIT kernels launch through __getitem__, so record the selected grid explicitly.
-    launch = Mock(wraps=int8_weight_triton.rotate_quantize_rows_kernel.__getitem__)
-    fused.__getitem__ = launch
-    monkeypatch.setattr(int8_weight_triton, "rotate_quantize_rows_kernel", fused)
+    launched: list[str] = []
+    monkeypatch.setattr(
+        triton.knobs.runtime,
+        "launch_enter_hook",
+        lambda metadata: launched.append(metadata.get()["name"]),
+    )
     actual = ConvRotInt8Tensor.from_gguf(
         packed, quant_type=quant_type, group_size=256, logical_dtype=dtype
     )
-    launch.assert_called_once_with((3,))
+    assert launched == ["rotate_quantize_rows_kernel"]
     monkeypatch.setattr(int8_weight_triton, "select_conversion_chunks", lambda target, width: None)
     expected = ConvRotInt8Tensor.from_gguf(
         packed, quant_type=quant_type, group_size=256, logical_dtype=dtype
@@ -262,14 +312,18 @@ def test_shared_fused_conversion_matches_tiled_multichunk_rows(
 @pytest.mark.gpu
 @_gpu
 def test_shared_conversion_keeps_wide_row_fallback(monkeypatch):
+    launched: list[str] = []
     monkeypatch.setattr(
-        int8_weight_triton, "rotate_quantize_rows_kernel", Mock(side_effect=AssertionError("fused"))
+        triton.knobs.runtime,
+        "launch_enter_hook",
+        lambda metadata: launched.append(metadata.get()["name"]),
     )
     width = 65792 if torch.version.hip is None else 16384
     packed = finite_packed(GGUFQuantizationType.Q4_K, features=width).cuda()
     weight = ConvRotInt8Tensor.from_gguf(
         packed, quant_type=GGUFQuantizationType.Q4_K, group_size=256
     )
+    assert "rotate_quantize_rows_kernel" not in launched
     assert weight.qdata.shape == (2, width)
     assert weight.scale.isfinite().all()
 

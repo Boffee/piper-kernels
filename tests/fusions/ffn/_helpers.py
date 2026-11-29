@@ -6,15 +6,22 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Literal
 
+import pytest
 import torch
-from _accelerators import ensure_convrot_int8_linear_ops
+from _accelerators import (
+    ensure_convrot_int8_linear_ops,
+    ensure_nvfp4_linear_ops,
+    mock_cuda_target,
+    mock_triton_driver,
+)
 from _compile_capture import FunctionalTargetCapturePass
+from _oracles import nvfp4_scale_shape
 from torch._dynamo.utils import ReinplaceCounters
+from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.nn import functional as F  # noqa: N812
 
 from piper_kernels import compile_options
 from piper_kernels.linear.nvfp4 import reference as nvfp4_reference
-from piper_kernels.weights.convrot._rotation import rotate_groups
 from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
 from piper_kernels.weights.convrot.nvfp4 import ConvRotNVFP4Tensor
 from piper_kernels.weights.nvfp4 import PiperNVFP4Tensor
@@ -22,6 +29,7 @@ from piper_kernels.weights.nvfp4 import PiperNVFP4Tensor
 from .._convrot_int8 import Linear as Int8Linear
 from .._convrot_int8 import make_linear as make_int8_linear
 from .._convrot_nvfp4 import make_weight as make_convrot_nvfp4_weight
+from .._convrot_nvfp4 import rotate_groups
 from .._nvfp4 import make_weight as make_standard_nvfp4_weight
 
 type Activation = Literal["gelu_tanh", "swiglu"]
@@ -624,3 +632,75 @@ def assert_copy_back_computes_ffn_inside_its_add(
     kernels = torch.ops.piper_kernels
     assert capture.targets.count(getattr(kernels, update_op_name).default) == 1
     assert capture.targets.count(kernels.residual_add_.default) == 1
+
+
+def _fold_ffn_registration_graph(fmt: Literal["convrot_int8", "nvfp4"]) -> None:
+    if fmt == "convrot_int8":
+        ensure_convrot_int8_linear_ops()
+    else:
+        ensure_nvfp4_linear_ops()
+    graph = torch.fx.Graph()
+    with pytest.MonkeyPatch.context() as mp, FakeTensorMode():
+        mock_triton_driver(mp, backend="cuda", arch=120)
+        mock_cuda_target(mp, (12, 0))
+
+        def ph(name: str, shape: tuple[int, ...], dtype: torch.dtype) -> torch.fx.Node:
+            node = graph.placeholder(name)
+            node.meta["val"] = torch.empty(shape, device="cuda:0", dtype=dtype)
+            return node
+
+        x = ph("x", (1, 16, 64), torch.bfloat16)
+        base = ph("base", (1, 16, 64), torch.bfloat16)
+        gt = ph("gt", (4, 64), torch.bfloat16)
+        gi = ph("gi", (16,), torch.int64)
+
+        def linear(name: str, src: torch.fx.Node, in_f: int, out_f: int) -> torch.fx.Node:
+            if fmt == "convrot_int8":
+                wq = ph(f"{name}_wq", (out_f, in_f), torch.int8)
+                ws = ph(f"{name}_ws", (out_f, 1), torch.float32)
+                node = graph.call_function(
+                    torch.ops.piper_kernels.convrot_int8_linear.default,
+                    (src, wq, ws, None, 64),
+                )
+            else:
+                wq = ph(f"{name}_wq", (out_f, in_f // 2), torch.uint8)
+                ws = ph(f"{name}_ws", nvfp4_scale_shape(out_f, in_f), torch.float8_e4m3fn)
+                node = graph.call_function(
+                    torch.ops.piper_kernels.nvfp4_linear.default,
+                    (src, wq, ws, None, None, None, True, False),
+                )
+            node.meta["val"] = torch.empty((1, 16, out_f), device="cuda:0", dtype=torch.bfloat16)
+            return node
+
+        up = linear("up", x, 64, 128)
+        gate = linear("gate", x, 64, 128)
+        silu = graph.call_function(torch.ops.aten.silu.default, (gate,))
+        silu.meta["val"] = gate.meta["val"]
+        mul = graph.call_function(torch.ops.aten.mul.Tensor, (up, silu))
+        mul.meta["val"] = up.meta["val"]
+        down = linear("down", mul, 128, 64)
+        sel = graph.call_function(torch.ops.aten.index_select.default, (gt, 0, gi))
+        sel.meta["val"] = torch.empty((16, 64), device="cuda:0", dtype=torch.bfloat16)
+        scaled = graph.call_function(torch.ops.aten.mul.Tensor, (sel, down))
+        scaled.meta["val"] = down.meta["val"]
+        added = graph.call_function(torch.ops.aten.add.Tensor, (base, scaled))
+        added.meta["val"] = base.meta["val"]
+        graph.call_function(torch.ops.aten.copy_.default, (base, added))
+        graph.output(None)
+        passes = compile_options(linear=False, residual_updates=True, ffn=True)[
+            "post_grad_custom_pre_pass"
+        ]
+        assert isinstance(passes, tuple)
+        for compiler_pass in passes:
+            compiler_pass(graph, is_inference=True)
+
+
+def ensure_ffn_ops(fmt: Literal["convrot_int8", "nvfp4"] | None = None) -> None:
+    """Register public FFN custom ops cleanly via ``compile_options(ffn=True)``."""
+    formats: tuple[Literal["convrot_int8", "nvfp4"], ...] = (
+        ("convrot_int8", "nvfp4") if fmt is None else (fmt,)
+    )
+    for item in formats:
+        op_name = "convrot_int8_ffn_update_" if item == "convrot_int8" else "nvfp4_ffn_update_"
+        if not hasattr(torch.ops.piper_kernels, op_name):
+            _fold_ffn_registration_graph(item)

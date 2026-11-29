@@ -2,11 +2,11 @@
 
 import pytest
 import torch
+from _oracles import rotate_groups
 from torch._subclasses.fake_tensor import FakeTensor, FakeTensorMode
 
 from piper_kernels.linear.convrot import convrot_int8_linear
 from piper_kernels.linear.convrot.int8.reference import linear
-from piper_kernels.weights.convrot._rotation import build_hadamard, rotate_groups
 from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
 from piper_kernels.weights.convrot.int8._quantization import dynamic_quantize_rows
 
@@ -66,7 +66,8 @@ def test_cpu_linear_matches_explicit_w8a8_reference() -> None:
     bias = torch.randn(out_features)
 
     rotated_input = rotate_groups(activation, group_size)
-    input_qdata, input_scale = dynamic_quantize_rows(rotated_input)
+    input_scale = (rotated_input.abs().amax(dim=-1, keepdim=True) / 127.0).clamp(min=1e-30)
+    input_qdata = (rotated_input / input_scale).round().clamp(-128, 127).to(torch.int8)
     accumulated = input_qdata.to(torch.int32) @ weight_qdata.T.to(torch.int32)
     expected = accumulated.float() * input_scale * weight_scale.T + bias
 
@@ -182,7 +183,13 @@ def test_public_linear_propagates_meta_metadata() -> None:
 
 
 def test_public_linear_supports_fake_tensors() -> None:
-    build_hadamard(16)
+    warm_weight = ConvRotInt8Tensor.from_quantized(
+        torch.empty(1, 16, dtype=torch.int8),
+        torch.ones(1, 1, dtype=torch.float32),
+        group_size=16,
+        logical_dtype=torch.float32,
+    )
+    convrot_int8_linear(torch.empty(1, 16), warm_weight)
     with FakeTensorMode():
         weight = ConvRotInt8Tensor.from_quantized(
             torch.empty(11, 32, dtype=torch.int8),

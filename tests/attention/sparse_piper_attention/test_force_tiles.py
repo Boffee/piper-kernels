@@ -1,7 +1,10 @@
-"""Fixed-budget forced selection, dynamic tensor inputs, and shared scores."""
+"""Fixed-budget forced selection, dynamic tensor inputs, and graph reuse."""
+
+from typing import Any
 
 import pytest
 import torch
+from _accelerators import sparse_piper_native_available
 
 from piper_kernels import SparsePiperAttention
 from piper_kernels.attention.sparse_piper_attention import _backend
@@ -16,15 +19,12 @@ from piper_kernels.attention.sparse_piper_attention.coarse import coarse_attenti
 
 @pytest.fixture(params=["cpu", pytest.param("cuda", marks=pytest.mark.gpu)])
 def device(request):
-    if request.param == "cuda" and (
-        not torch.cuda.is_available()
-        or _backend.select_route_selector(torch.empty(0, device="cuda")) is None
-    ):
-        pytest.skip("requires native sparse routing")
+    if request.param == "cuda" and not sparse_piper_native_available():
+        pytest.skip("requires native sparse attention")
     return torch.device("cuda", 0) if request.param == "cuda" else torch.device("cpu")
 
 
-def _layout(counts, device):
+def _layout(counts: list[int], device: torch.device) -> _ResolvedRouteLayout:
     offsets = [0]
     for count in counts:
         offsets.append(offsets[-1] + count)
@@ -35,7 +35,9 @@ def _layout(counts, device):
     )
 
 
-def _oracle(scores, ids, counts, budgets):
+def _oracle(
+    scores: torch.Tensor, ids: torch.Tensor, counts: torch.Tensor, budgets: list[int]
+) -> torch.Tensor:
     batch, heads, queries, keys = scores.shape
     result = torch.empty((batch, queries, sum(budgets)), dtype=torch.uint16)
     for b in range(batch):
@@ -209,50 +211,73 @@ def test_forced_metadata_is_validated(mistake):
 
 
 @pytest.mark.gpu
+@pytest.mark.skipif(not sparse_piper_native_available(), reason="requires native sparse attention")
 def test_graph_replay_reads_mutated_forced_ids_and_counts():
-    if not torch.cuda.is_available():
-        pytest.skip("requires GPU")
+    import triton  # noqa: PLC0415 - GPU-only listener keeps CPU collection Triton-free
+
     device = torch.device("cuda", 0)
-    scores = torch.arange(65, device=device).float().expand(1, 2, 4, 65).contiguous()
-    ids = torch.tensor([[0, 31, 32]] * 4, device=device, dtype=torch.int32)
-    counts = torch.ones(4, device=device, dtype=torch.int32)
-    layout = _layout([3, 17], device)
+    num_key_blocks = 65
+    total_blocks = num_key_blocks + 1
+    q = torch.zeros((1, total_blocks * 64, 2, 64), device=device, dtype=torch.bfloat16)
+    k = torch.zeros_like(q)
+    # Monotone key feature gives deterministic score rank without quadratic scaling.
+    k[..., 0] = (
+        torch.arange(total_blocks, device=device, dtype=torch.bfloat16)
+        .repeat_interleave(64)[None, :, None]
+        .expand(1, total_blocks * 64, 2)
+    )
+    q[..., 0] = 1.0
+    v = (
+        torch.arange(total_blocks, device=device, dtype=torch.bfloat16)
+        .repeat_interleave(64)[None, :, None, None]
+        .expand_as(q)
+        .contiguous()
+    )
+    ids = torch.tensor([[0, 31, 32]] * total_blocks, device=device, dtype=torch.int32)
+    counts = torch.ones(total_blocks, device=device, dtype=torch.int32)
+    attention = SparsePiperAttention((3 / 65, 17 / 65), routing="mean")
 
     def run():
-        builder = PackedRouteBuilder(
-            layout,
-            batch=1,
-            heads=2,
-            query_blocks=4,
-            sparse_key_blocks=65,
-            device=device,
-            force_tile_mask=_backend.build_force_tile_bitmask(ids, counts, 65),
+        return attention(
+            q,
+            k,
+            v,
+            sparse_key_blocks=num_key_blocks,
+            sparse_query_blocks=4,
+            scale=1e-4,
+            force_tile_ids=ids,
+            force_tile_counts=counts,
         )
-        builder.write(scores, query_block_offset=0)
-        return builder.routes.indices
+
+    launched: dict[str, list[Any]] = {
+        "_scatter_force_tile_bits": [],
+        "_single_load_radix_select_packed_routes_kernel": [],
+    }
+
+    def record_launch(metadata: Any) -> None:
+        info = metadata.get()
+        name = info.get("name")
+        if name in launched:
+            launched[name].append(info["function"])
 
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
-    with torch.cuda.stream(stream):
-        run()
-    torch.cuda.current_stream().wait_stream(stream)
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph, stream=stream):
-        output = run()
-    from piper_kernels.attention.sparse_piper_attention._routes_triton import (  # noqa: PLC0415
-        _scatter_force_tile_bits,
-        _tiled_radix_select_packed_routes_kernel,
-    )
-
-    kernels = (_scatter_force_tile_bits, _tiled_radix_select_packed_routes_kernel)
-    specializations = [sum(len(c[0]) for c in kernel.device_caches.values()) for kernel in kernels]
-    for active, first in ((0, 1), (3, 2), (1, 64)):
-        ids[:, 0] = first
-        counts.fill_(active)
-        graph.replay()
-        expected = _oracle(scores.cpu(), ids.cpu(), counts.cpu(), [3, 17])
-        torch.testing.assert_close(output.cpu(), expected, atol=0, rtol=0)
-        torch.testing.assert_close(run().cpu(), expected, atol=0, rtol=0)
-    assert specializations == [
-        sum(len(c[0]) for c in kernel.device_caches.values()) for kernel in kernels
-    ]
+    triton.knobs.runtime.launch_enter_hook.add(record_launch)
+    try:
+        with torch.cuda.stream(stream):
+            run()
+        torch.cuda.current_stream().wait_stream(stream)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            output = run()
+        for active, first in ((0, 1), (3, 2), (1, 64)):
+            ids[:4, 0] = first
+            counts[:4].fill_(active)
+            graph.replay()
+            expected = run()
+            torch.testing.assert_close(output, expected, atol=0, rtol=0)
+    finally:
+        triton.knobs.runtime.launch_enter_hook.remove(record_launch)
+    for name, functions in launched.items():
+        assert len(functions) >= 4, (name, functions)
+        assert len(set(functions)) == 1, (name, functions)

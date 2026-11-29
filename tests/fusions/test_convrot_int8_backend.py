@@ -12,13 +12,22 @@ from _accelerators import (
     mock_cuda_target,
     mock_rocm_target,
 )
+from _oracles import apply_activation
 from torch._subclasses.fake_tensor import FakeTensorMode
 
 from piper_kernels import compile_options
-from piper_kernels._input_activations import apply_input_activation
 from piper_kernels.fusions.convrot_int8_sparse_piper import output as sparse_output
-from piper_kernels.fusions.ffn import _convrot_int8 as ffn
 from piper_kernels.linear.convrot.int8 import _backend, reference
+
+
+def _ensure_convrot_int8_ffn_op():
+    if hasattr(torch.ops.piper_kernels, "convrot_int8_ffn"):
+        return torch.ops.piper_kernels.convrot_int8_ffn.default
+    with pytest.MonkeyPatch.context() as mp, FakeTensorMode():
+        mock_cuda_target(mp, (12, 0))
+        module, _ = _semantic_ffn_graph("cuda:0")
+        _run_ffn_pass(module.graph)
+    return torch.ops.piper_kernels.convrot_int8_ffn.default
 
 
 def _run_ffn_pass(graph: torch.fx.Graph) -> None:
@@ -33,7 +42,7 @@ def operations(monkeypatch):
     # Deliberately exposes no target, execution plan, or vendor kernel utilities.
     def prepare(input, group_size, activation_fn=None, input_scale=None, *, out=None):  # noqa: A002
         prepared = reference.prepare_input(
-            apply_input_activation(input, activation_fn), group_size, input_scale=input_scale
+            apply_activation(input, activation_fn), group_size, input_scale=input_scale
         )
         if out is None:
             return prepared
@@ -72,10 +81,11 @@ def _weight(rows, width, offset=0):
 
 @pytest.mark.parametrize("chunk_rows", [1, 4, 16])
 def test_ffn_uses_operations_with_paired_projection_and_reused_buffers(operations, chunk_rows):
+    ffn_op = _ensure_convrot_int8_ffn_op()
     backend, select = operations
     value = torch.linspace(-1, 1, 160).reshape(2, 5, 16)
     gate, up, down = _weight(32, 16), _weight(32, 16, offset=2), _weight(20, 32)
-    actual = ffn.convrot_int8_ffn_op(value, *up, 16, *down, 16, "swiglu", chunk_rows, *gate, 16)
+    actual = ffn_op(value, *up, 16, *down, 16, "swiglu", chunk_rows, *gate, 16)
     gate_result = reference.linear(value, *gate[:2], 16, gate[2])
     up_result = reference.linear(value, *up[:2], 16, up[2])
     expected = reference.linear(
@@ -103,6 +113,7 @@ def test_ffn_uses_operations_with_paired_projection_and_reused_buffers(operation
 
 @pytest.mark.parametrize("chunk_rows", [1, 4, 16])
 def test_ffn_uses_fused_swiglu_operation_and_halves_projection_workspace(operations, chunk_rows):
+    ffn_op = _ensure_convrot_int8_ffn_op()
     backend, select = operations
     value = torch.linspace(-1, 1, 160).reshape(2, 5, 16)
     gate, up, down = _weight(32, 16), _weight(32, 16, offset=2), _weight(20, 32)
@@ -114,13 +125,13 @@ def test_ffn_uses_fused_swiglu_operation_and_halves_projection_workspace(operati
             qdata, scale, second_weight, second_scale, dtype, second_bias
         )
         paired = torch.cat((up_result, gate_result), dim=-1)
-        out.copy_(apply_input_activation(paired, "swiglu").to(dtype))
+        out.copy_(apply_activation(paired, "swiglu", dtype=dtype))
         return out
 
     backend.supports_prepared_swiglu = Mock(return_value=True)
     backend.linear_prepared_swiglu = Mock(side_effect=project_swiglu)
 
-    actual = ffn.convrot_int8_ffn_op(value, *up, 16, *down, 16, "swiglu", chunk_rows, *gate, 16)
+    actual = ffn_op(value, *up, 16, *down, 16, "swiglu", chunk_rows, *gate, 16)
     gate_result = reference.linear(value, *gate[:2], 16, gate[2])
     up_result = reference.linear(value, *up[:2], 16, up[2])
     expected = reference.linear(
@@ -143,28 +154,24 @@ def test_ffn_uses_fused_swiglu_operation_and_halves_projection_workspace(operati
 
 
 def test_ffn_rejects_missing_backend_before_allocating_workspace(monkeypatch):
+    ffn_op = _ensure_convrot_int8_ffn_op()
     value = torch.ones(5, 16)
     gate, up, down = _weight(32, 16), _weight(32, 16), _weight(20, 32)
     forbid_device_probes(monkeypatch, "CPU FFN probed GPU hardware")
     allocate = Mock(side_effect=AssertionError("workspace allocated without a backend"))
     monkeypatch.setattr(torch, "empty", allocate)
     with pytest.raises(ValueError, match="optimized linear is unavailable"):
-        ffn.convrot_int8_ffn_op(value, *up, 16, *down, 16, "swiglu", 4, *gate, 16)
+        ffn_op(value, *up, 16, *down, 16, "swiglu", 4, *gate, 16)
     allocate.assert_not_called()
 
 
 @pytest.mark.parametrize("chunk_rows", [1, 4, 16])
 def test_ffn_core_supports_one_source_gelu_topology(operations, chunk_rows):
+    ffn_op = _ensure_convrot_int8_ffn_op()
     backend, select = operations
     value = torch.linspace(-1, 1, 160).reshape(2, 5, 16)
     up, down = _weight(32, 16), _weight(20, 32)
-    actual = ffn.run_chunked_ffn(
-        value,
-        (ffn.LinearOperands(*up, 16, None),),
-        ffn.LinearOperands(*down, 16, None),
-        "gelu_tanh",
-        chunk_rows,
-    )
+    actual = ffn_op(value, *up, 16, *down, 16, "gelu_tanh", chunk_rows)
     projected = reference.linear(value, *up[:2], 16, up[2])
     expected = reference.linear(
         projected,
@@ -246,7 +253,8 @@ def test_ffn_compiler_uses_backend_support_not_device_family(
         module, _value = _semantic_ffn_graph(device)
         _run_ffn_pass(module.graph)
     targets = [node.target for node in module.graph.nodes]
-    assert (torch.ops.piper_kernels.convrot_int8_ffn.default in targets) is supported
+    ffn_packet = getattr(torch.ops.piper_kernels, "convrot_int8_ffn", None)
+    assert (ffn_packet is not None and ffn_packet.default in targets) is supported
     assert targets.count(torch.ops.piper_kernels.convrot_int8_linear.default) == (
         0 if supported else 3
     )

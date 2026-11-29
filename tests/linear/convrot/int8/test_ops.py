@@ -2,12 +2,24 @@
 
 import pytest
 import torch
-from _accelerators import forbid_device_probes, forbid_triton_driver
+import triton
+from _accelerators import (
+    convrot_int8_w8a8_available,
+    ensure_convrot_int8_linear_ops,
+    forbid_device_probes,
+    forbid_triton_driver,
+    mock_cuda_target,
+    mock_triton_driver,
+)
 from _compile_capture import TargetCapturePass
+from _oracles import apply_activation
+from torch._inductor.decomposition import select_decomp_table
 from torch._subclasses.fake_tensor import FakeTensorMode
+from torch.fx.experimental.proxy_tensor import make_fx
+from torch.nn import functional as F  # noqa: N812
 
 from piper_kernels import compile_options
-from piper_kernels._input_activations import apply_input_activation
+from piper_kernels.linear.convrot import convrot_int8_linear
 from piper_kernels.linear.convrot.int8 import _backend, _functional, _ops, reference
 from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor, _update
 from piper_kernels.weights.convrot.int8 import _update_reference as int8_update_reference
@@ -43,7 +55,7 @@ class _RecordingBackend:
     def prepare_input(self, value, group_size, activation_fn=None, input_scale=None, *, out=None):
         self.calls.append("prepare")
         prepared = reference.prepare_input(
-            apply_input_activation(value, activation_fn), group_size, input_scale
+            apply_activation(value, activation_fn), group_size, input_scale
         )
         if out is None:
             return prepared
@@ -79,37 +91,97 @@ class _RecordingBackend:
         return out
 
 
-def _operands():
-    generator = torch.Generator().manual_seed(83)
-    return (
-        torch.randn(2, 3, 32, generator=generator),
-        torch.randint(-127, 128, (7, 32), dtype=torch.int8, generator=generator),
-        torch.rand(7, 1, generator=generator) * 0.01,
-        torch.randn(7, generator=generator),
+def _operands(
+    *,
+    rows: int = 2,
+    width: int = 32,
+    outputs: int = 7,
+    group_size: int = 16,
+    dtype: torch.dtype = torch.float32,
+    device: str = "cpu",
+):
+    generator = torch.Generator(device=device).manual_seed(83)
+    value = torch.randn(rows, 3, width, generator=generator, dtype=dtype, device=device)
+    qdata = torch.randint(
+        -127, 128, (outputs, width), dtype=torch.int8, generator=generator, device=device
     )
+    scale = torch.rand(outputs, 1, generator=generator, device=device) * 0.01
+    bias = torch.randn(outputs, generator=generator, dtype=dtype, device=device)
+    return (
+        value,
+        ConvRotInt8Tensor.from_quantized(qdata, scale, group_size=group_size, logical_dtype=dtype),
+        bias,
+    )
+
+
+def _run_linear_pass(graph: torch.fx.Graph) -> None:
+    passes = compile_options()["post_grad_custom_pre_pass"]
+    assert isinstance(passes, tuple)
+    for compiler_pass in passes:
+        compiler_pass(graph, is_inference=True)
+    graph.lint()
 
 
 @pytest.mark.parametrize("activation_fn", [None, "gelu_tanh", "swiglu"])
-def test_eager_validated_linear_uses_shared_op(monkeypatch, activation_fn):
-    implementation = _RecordingBackend()
-    monkeypatch.setattr(_backend, "select_linear_backend", lambda value: implementation)
-    value, weight, scale, bias = _operands()
+@pytest.mark.parametrize(
+    ("device", "width", "group_size", "dtype"),
+    [
+        ("cpu", 32, 16, torch.float32),
+        pytest.param(
+            "cuda",
+            256,
+            256,
+            torch.bfloat16,
+            marks=[
+                pytest.mark.gpu,
+                pytest.mark.skipif(
+                    not convrot_int8_w8a8_available(), reason="requires INT8 linear backend"
+                ),
+            ],
+        ),
+    ],
+)
+def test_eager_validated_linear_uses_shared_op(
+    monkeypatch, activation_fn, device, width, group_size, dtype
+):
+    value, weight, bias = _operands(
+        rows=8 if device == "cuda" else 2,
+        width=width,
+        outputs=64 if device == "cuda" else 7,
+        group_size=group_size,
+        dtype=dtype,
+        device=device,
+    )
     if activation_fn == "swiglu":
         value = torch.cat((value, value / 2), dim=-1)
 
-    actual = _functional.linear(
-        value, weight, scale, value.dtype, 16, bias, activation_fn=activation_fn
-    )
-    expected = reference.linear(value, weight, scale, 16, bias, activation_fn=activation_fn)
+    launched: list[str] = []
+    if device == "cuda":
+        monkeypatch.setattr(
+            triton.knobs.runtime,
+            "launch_enter_hook",
+            lambda metadata: launched.append(metadata.get()["name"]),
+        )
 
-    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
-    assert implementation.calls == ["linear"]
+    actual = convrot_int8_linear(value, weight, bias, activation_fn=activation_fn)
+    expected = reference.linear(
+        value, weight.qdata, weight.scale, group_size, bias, activation_fn=activation_fn
+    )
+
+    if device == "cpu":
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    else:
+        torch.testing.assert_close(actual, expected, rtol=2e-2, atol=2e-2)
+        assert launched
 
 
 @pytest.mark.parametrize("device", ["cpu", "meta"])
 def test_linear_storage_entrypoint_rejects_convolution_weights(device):
     qdata = torch.empty(2, 3, 3, 3, 64, dtype=torch.int8, device=device)
     scale = torch.ones(2, 1, device=device)
+    weight = ConvRotInt8Tensor.from_quantized(qdata, scale, group_size=64)
+    with pytest.raises(NotImplementedError, match="2-D"):
+        F.linear(torch.empty(1, 3, device=device), weight)
     with pytest.raises(ValueError, match="requires 2-D qdata"):
         _functional.linear(torch.empty(1, 3, device=device), qdata, scale, torch.float32, 64)
 
@@ -117,21 +189,22 @@ def test_linear_storage_entrypoint_rejects_convolution_weights(device):
 def test_compiled_preparation_sharing_resolves_backend_at_execution(monkeypatch):
     selected = [_RecordingBackend()]
     monkeypatch.setattr(_backend, "select_linear_backend", lambda value: selected[0])
-    value, weight, scale, bias = _operands()
+    value, weight, bias = _operands()
 
-    def two_projections(value, weight, scale, bias):
+    def two_projections(x, w_qdata, w_scale, bias):
         return (
-            _ops.linear(value, weight, scale, bias, 16),
-            _ops.linear(value, weight[:5], scale[:5], None, 16),
+            _ops.linear(x, w_qdata, w_scale, bias, 16),
+            _ops.linear(x, w_qdata[:5], w_scale[:5], None, 16),
         )
 
     capture = TargetCapturePass()
-    options = capture.wrap_options(compile_options())
-    compiled = torch.compile(two_projections, fullgraph=True, options=options)
+    compiled = torch.compile(
+        two_projections, fullgraph=True, options=capture.wrap_options(compile_options())
+    )
     with torch.inference_mode():
-        expected = two_projections(value, weight, scale, bias)
+        expected = two_projections(value, weight.qdata, weight.scale, bias)
         selected[0].calls.clear()
-        actual = compiled(value, weight, scale, bias)
+        actual = compiled(value, weight.qdata, weight.scale, bias)
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
         assert selected[0].calls == ["prepare", "project", "project"]
         assert (
@@ -146,7 +219,7 @@ def test_compiled_preparation_sharing_resolves_backend_at_execution(monkeypatch)
         previous.calls.clear()
         selected[0] = _RecordingBackend()
         compile_count = capture.calls
-        actual = compiled(value, weight, scale, bias)
+        actual = compiled(value, weight.qdata, weight.scale, bias)
 
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
     assert selected[0].calls == ["prepare", "project", "project"]
@@ -154,8 +227,86 @@ def test_compiled_preparation_sharing_resolves_backend_at_execution(monkeypatch)
     assert capture.calls == compile_count
 
 
+def test_compiled_preparation_sharing_rewrites_fx_graph():
+    ensure_convrot_int8_linear_ops()
+    with FakeTensorMode():
+        value = torch.empty(2, 3, 32, dtype=torch.bfloat16, device="cuda:0")
+        q1 = torch.empty(7, 32, dtype=torch.int8, device="cuda:0")
+        s1 = torch.empty(7, 1, device="cuda:0")
+        q2 = torch.empty(5, 32, dtype=torch.int8, device="cuda:0")
+        s2 = torch.empty(5, 1, device="cuda:0")
+        bias = torch.empty(7, dtype=torch.bfloat16, device="cuda:0")
+
+        def two_projections(x):
+            return (
+                torch.ops.piper_kernels.convrot_int8_linear(x, q1, s1, bias, 16),
+                torch.ops.piper_kernels.convrot_int8_linear(x, q2, s2, None, 16),
+            )
+
+        module = make_fx(two_projections, decomposition_table=select_decomp_table())(value)
+
+    _run_linear_pass(module.graph)
+    targets = [node.target for node in module.graph.nodes if node.op == "call_function"]
+    assert targets.count(torch.ops.piper_kernels.convrot_int8_prepare_input.default) == 1
+    assert targets.count(torch.ops.piper_kernels.convrot_int8_linear_prepared.default) == 2
+    assert torch.ops.piper_kernels.convrot_int8_linear.default not in targets
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not convrot_int8_w8a8_available(), reason="requires INT8 linear backend")
+def test_gpu_compiled_preparation_sharing_executes_and_caches(monkeypatch):
+    torch.manual_seed(84)
+    value = torch.randn(16, 256, device="cuda", dtype=torch.bfloat16)
+    w1 = ConvRotInt8Tensor.from_hp(
+        torch.randn(128, 256, device="cuda", dtype=torch.bfloat16), group_size=256
+    )
+    w2 = ConvRotInt8Tensor.from_hp(
+        torch.randn(64, 256, device="cuda", dtype=torch.bfloat16), group_size=256
+    )
+    bias = torch.randn(128, device="cuda", dtype=torch.bfloat16)
+
+    def two_projections(x):
+        return F.linear(x, w1, bias), F.linear(x, w2)
+
+    capture = TargetCapturePass()
+    launched: list[str] = []
+    monkeypatch.setattr(
+        triton.knobs.runtime,
+        "launch_enter_hook",
+        lambda metadata: launched.append(metadata.get()["name"]),
+    )
+    torch._dynamo.reset()
+    compiled = torch.compile(
+        two_projections, fullgraph=True, options=capture.wrap_options(compile_options())
+    )
+    with torch.inference_mode():
+        expected = two_projections(value)
+        launched.clear()
+        actual = compiled(value)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        assert (
+            capture.targets.count(torch.ops.piper_kernels.convrot_int8_prepare_input.default) == 1
+        )
+        assert (
+            capture.targets.count(torch.ops.piper_kernels.convrot_int8_linear_prepared.default) == 2
+        )
+        assert torch.ops.piper_kernels.convrot_int8_linear.default not in capture.targets
+        assert len(launched) >= 3
+
+        compile_count = capture.calls
+        launched.clear()
+        actual = compiled(value)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        assert capture.calls == compile_count
+        assert len(launched) >= 3
+
+
 @pytest.mark.parametrize("static", [False, True])
 def test_fake_schemas_need_no_implementation(monkeypatch, static):
+    ensure_convrot_int8_linear_ops()
+    ConvRotInt8Tensor.from_quantized(
+        torch.zeros(2, 16, dtype=torch.int8), torch.ones(2, 1), group_size=16
+    ).add_(torch.zeros(2, 16, dtype=torch.bfloat16))
     forbid_device_probes(monkeypatch, "fake propagation inspected hardware")
 
     def check(device: str) -> None:
@@ -164,13 +315,19 @@ def test_fake_schemas_need_no_implementation(monkeypatch, static):
         scale = torch.empty(7, 1, device=device)
 
         input_scale = torch.empty((), device=device) if static else None
-        result = _ops.linear(value, weight, scale, None, 16, "swiglu", input_scale)
-        qdata, row_scale = _ops.prepare_input(value, 16, "swiglu", input_scale)
-        projected = _ops.linear_prepared(qdata, row_scale, weight, scale, None, value.dtype)
-        torch.ops.piper_kernels.convrot_int8_add_.default(
+        result = torch.ops.piper_kernels.convrot_int8_linear(
+            value, weight, scale, None, 16, "swiglu", input_scale
+        )
+        qdata, row_scale = torch.ops.piper_kernels.convrot_int8_prepare_input(
+            value, 16, "swiglu", input_scale
+        )
+        projected = torch.ops.piper_kernels.convrot_int8_linear_prepared(
+            qdata, row_scale, weight, scale, None, value.dtype
+        )
+        torch.ops.piper_kernels.convrot_int8_add_(
             weight, scale, torch.empty_like(weight, dtype=value.dtype), 16, 1.0, beta=0.25
         )
-        torch.ops.piper_kernels.convrot_int8_addmm_.default(
+        torch.ops.piper_kernels.convrot_int8_addmm_(
             weight,
             scale,
             torch.empty(7, 2, device=device),
@@ -197,80 +354,158 @@ def test_fake_schemas_need_no_implementation(monkeypatch, static):
 def test_linear_only_implementation_preserves_weight_update_fallback(monkeypatch, operation):
     implementation = _RecordingBackend()
     monkeypatch.setattr(_backend, "select_linear_backend", lambda value: implementation)
-    _value, weight, scale, _bias = _operands()
-    expected_weight, expected_scale = weight.clone(), scale.clone()
-    delta = torch.ones_like(weight, dtype=torch.float32)
+    _value, weight, _bias = _operands()
+    expected_weight, expected_scale = weight.qdata.clone(), weight.scale.clone()
+    delta = torch.ones_like(weight.qdata, dtype=torch.float32)
     if operation == "add":
-        assert not _update._use_triton(weight)
-        _update.add_(weight, scale, torch.float32, 16, delta)
+        assert not _update._use_triton(weight.qdata)
+        _update.add_(weight.qdata, weight.scale, torch.float32, 16, delta)
         int8_update_reference.add_(expected_weight, expected_scale, delta, 16, 1.0, 1.0)
     else:
-        assert not _update._use_triton(weight)
+        assert not _update._use_triton(weight.qdata)
         mat1, mat2 = torch.ones(7, 2), torch.ones(2, 32)
-        _update.addmm_(weight, scale, torch.float32, 16, mat1, mat2)
+        _update.addmm_(weight.qdata, weight.scale, torch.float32, 16, mat1, mat2)
         int8_update_reference.addmm_(expected_weight, expected_scale, mat1, mat2, 16, 1.0, 1.0)
 
-    assert torch.equal(weight, expected_weight)
-    assert torch.equal(scale, expected_scale)
+    assert torch.equal(weight.qdata, expected_weight)
+    assert torch.equal(weight.scale, expected_scale)
     assert implementation.calls == []
 
 
 def test_explicit_optimized_ops_fail_if_no_implementation_exists():
-    value, weight, scale, bias = _operands()
+    ensure_convrot_int8_linear_ops()
+    value, weight, bias = _operands()
     with pytest.raises(ValueError, match="optimized linear is unavailable"):
-        _ops.linear(value, weight, scale, bias, 16)
+        torch.ops.piper_kernels.convrot_int8_linear(value, weight.qdata, weight.scale, bias, 16)
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA or ROCm")
+def test_gpu_explicit_optimized_ops_fail_if_target_has_no_implementation(monkeypatch):
+    ensure_convrot_int8_linear_ops()
+    mock_cuda_target(monkeypatch, (7, 0))
+    mock_triton_driver(monkeypatch, backend="cuda", arch=70)
+    with pytest.raises(ValueError, match="optimized linear is unavailable"):
+        torch.ops.piper_kernels.convrot_int8_linear(
+            torch.empty(2, 3, 32, device="cuda"),
+            torch.empty(7, 32, dtype=torch.int8, device="cuda"),
+            torch.empty(7, 1, device="cuda"),
+            None,
+            16,
+        )
 
 
 @pytest.mark.parametrize("scales", ["shared", "distinct", "mixed"])
-def test_compiled_static_sharing_and_scale_mutation(monkeypatch, scales):
-    implementation = _RecordingBackend()
-    monkeypatch.setattr(_backend, "select_linear_backend", lambda value: implementation)
-    monkeypatch.setattr(_backend, "select_preparation_backend", lambda value: implementation)
-    value, weight, weight_scale, bias = _operands()
-    first_scale = torch.tensor(0.005)
+def test_compiled_static_sharing_fx_rewrite(scales):
+    ensure_convrot_int8_linear_ops()
+    with FakeTensorMode():
+        value = torch.empty(2, 3, 32, dtype=torch.bfloat16, device="cuda")
+        qdata = torch.empty(7, 32, dtype=torch.int8, device="cuda")
+        scale = torch.empty(7, 1, device="cuda")
+        bias = torch.empty(7, dtype=torch.bfloat16, device="cuda")
+        first_scale = torch.empty((), device="cuda")
+        second_scale = (
+            first_scale
+            if scales == "shared"
+            else (torch.empty((), device="cuda") if scales == "distinct" else None)
+        )
+
+        def projections(x, s1, s2):
+            return (
+                torch.ops.piper_kernels.convrot_int8_linear(x, qdata, scale, bias, 16, None, s1),
+                torch.ops.piper_kernels.convrot_int8_linear(x, qdata, scale, bias, 16, None, s2),
+            )
+
+        module = make_fx(projections, decomposition_table=select_decomp_table())(
+            value, first_scale, second_scale
+        )
+
+    _run_linear_pass(module.graph)
+    targets = [node.target for node in module.graph.nodes if node.op == "call_function"]
+    if scales == "shared":
+        assert targets.count(torch.ops.piper_kernels.convrot_int8_prepare_input.default) == 1
+        assert targets.count(torch.ops.piper_kernels.convrot_int8_linear_prepared.default) == 2
+        assert torch.ops.piper_kernels.convrot_int8_linear.default not in targets
+    else:
+        assert targets.count(torch.ops.piper_kernels.convrot_int8_prepare_input.default) == 0
+        assert targets.count(torch.ops.piper_kernels.convrot_int8_linear.default) == 2
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not convrot_int8_w8a8_available(), reason="requires INT8 linear backend")
+@pytest.mark.parametrize("scales", ["shared", "distinct", "mixed"])
+def test_compiled_static_sharing_and_scale_mutation(scales):
+    ensure_convrot_int8_linear_ops()
+    torch.manual_seed(85)
+    value, weight, bias = _operands(
+        rows=16, width=256, outputs=64, group_size=256, dtype=torch.bfloat16, device="cuda"
+    )
+    first_scale = torch.tensor(0.005, device="cuda")
     if scales == "shared":
         second_scale = first_scale
     elif scales == "distinct":
-        second_scale = torch.tensor(0.02)
+        second_scale = torch.tensor(0.02, device="cuda")
     else:
         second_scale = None
 
-    def projections(value, first_scale, second_scale):
+    def projections(x, s1, s2):
         return (
-            _ops.linear(value, weight, weight_scale, bias, 16, None, first_scale),
-            _ops.linear(value, weight, weight_scale, bias, 16, None, second_scale),
+            torch.ops.piper_kernels.convrot_int8_linear(
+                x, weight.qdata, weight.scale, bias, 256, None, s1
+            ),
+            torch.ops.piper_kernels.convrot_int8_linear(
+                x, weight.qdata, weight.scale, bias, 256, None, s2
+            ),
         )
 
-    compiled = torch.compile(projections, fullgraph=True, options=compile_options())
+    capture = TargetCapturePass()
+    torch._dynamo.reset()
+    compiled = torch.compile(
+        projections, fullgraph=True, options=capture.wrap_options(compile_options())
+    )
     with torch.inference_mode():
         original = None
-        for scale in (0.005, 0.02):
-            first_scale.fill_(scale)
+        for scale_value in (0.005, 0.02):
+            first_scale.fill_(scale_value)
             expected = projections(value, first_scale, second_scale)
-            implementation.calls.clear()
             actual = compiled(value, first_scale, second_scale)
             torch.testing.assert_close(actual, expected, rtol=0, atol=0)
-            assert implementation.calls == (
-                ["prepare", "project", "project"] if scales == "shared" else ["linear", "linear"]
-            )
+            if scales == "shared":
+                assert (
+                    capture.targets.count(
+                        torch.ops.piper_kernels.convrot_int8_prepare_input.default
+                    )
+                    == 1
+                )
+                assert (
+                    capture.targets.count(
+                        torch.ops.piper_kernels.convrot_int8_linear_prepared.default
+                    )
+                    == 2
+                )
+            else:
+                assert (
+                    capture.targets.count(torch.ops.piper_kernels.convrot_int8_linear.default) == 2
+                )
             if original is None:
-                original = actual[0]
+                original = actual[0].clone()
             else:
                 assert not torch.equal(original, actual[0])
 
 
 @pytest.mark.parametrize("case", ["coalesce", "distinct-dtype", "external-consumer"])
 def test_compiled_convrot_int8_coalesces_duplicate_input_casts(case):
-    value, weight, scale, bias = _operands()
+    ensure_convrot_int8_linear_ops()
+    value, weight, bias = _operands()
 
     target_dtype = torch.float16 if case == "distinct-dtype" else torch.bfloat16
     graph = torch.fx.Graph()
     source = graph.placeholder("source")
     source.meta["val"] = value
     weight_node = graph.placeholder("weight")
-    weight_node.meta["val"] = weight
+    weight_node.meta["val"] = weight.qdata
     scale_node = graph.placeholder("scale")
-    scale_node.meta["val"] = scale
+    scale_node.meta["val"] = weight.scale
     bias_node = graph.placeholder("bias")
     bias_node.meta["val"] = bias.to(torch.bfloat16)
 
@@ -295,11 +530,7 @@ def test_compiled_convrot_int8_coalesces_duplicate_input_casts(case):
     second.meta["val"] = torch.empty((2, 3, 7), dtype=target_dtype)
     graph.output((first, second, cast_first) if case == "external-consumer" else (first, second))
 
-    passes = compile_options()["post_grad_custom_pre_pass"]
-    assert isinstance(passes, tuple)
-    for compiler_pass in passes:
-        compiler_pass(graph, is_inference=True)
-    graph.lint()
+    _run_linear_pass(graph)
 
     targets = [node.target for node in graph.nodes if node.op == "call_function"]
     should_coalesce = case == "coalesce"

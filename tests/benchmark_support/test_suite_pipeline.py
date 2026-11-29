@@ -19,7 +19,6 @@ from piper_kernels.attention.sparse_piper_attention import _quantized_dispatch a
 from piper_kernels.fusions.convrot_int8_piper import output as dense_output
 from piper_kernels.fusions.convrot_int8_sparse_piper import key, query, value
 from piper_kernels.fusions.convrot_int8_sparse_piper import output as sparse_output
-from piper_kernels.linear.convrot.int8 import _backend as linear_backend
 from piper_kernels.linear.convrot.int8 import _ops
 
 
@@ -162,11 +161,7 @@ def test_materialized_releases_preparation_and_projections_before_next_stage(mon
         assert all(reference() is None for reference in (*prepared, *projections))
         return torch.empty(1)
 
-    monkeypatch.setattr(
-        linear_backend,
-        "require_linear_backend",
-        lambda tensor: SimpleNamespace(linear=linear),
-    )
+    monkeypatch.setattr(pipeline.F, "linear", linear)
     layer = SimpleNamespace(weight=SimpleNamespace(qdata=torch.empty(1), scale=torch.empty(1)))
     model = SimpleNamespace(
         query=layer,

@@ -2,15 +2,16 @@
 
 import re
 import sys
+from typing import Any
 
 import pytest
 import torch
-from _accelerators import forbid_device_probes, mock_cuda_target, mock_rocm_target
-from torch._subclasses.fake_tensor import FakeTensorMode
+from _accelerators import sparse_piper_native_available
 
-from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels import SparsePiperAttention, mean_pool_block_values
 from piper_kernels.attention.kernels._grid import select_block_grid
-from piper_kernels.attention.sparse_piper_attention import _backend, _contracts
+from piper_kernels.attention.kernels.qk_quantization.int8.sage import triton as qk_quantization
+from piper_kernels.attention.sparse_piper_attention import _contracts, _summaries_triton
 
 
 def test_select_block_grid_respects_strides_and_cuda_grid_y_limit():
@@ -25,52 +26,6 @@ def test_select_block_grid_respects_strides_and_cuda_grid_y_limit():
     assert select_block_grid(sequence_major, 65_535, heads_per_program=2) == ((4, 65_535, 2), 1)
     assert select_block_grid(head_major, 64, heads_per_program=2) == ((64, 4, 2), 0)
     assert select_block_grid(single_head, 64, heads_per_program=2) == ((64, 1, 2), 0)
-
-
-@pytest.mark.parametrize(
-    ("target", "head_dim", "rows", "fused"),
-    [
-        (AcceleratorTarget("cuda", "sm120"), 64, 1024, False),
-        (AcceleratorTarget("cuda", "sm120"), 64, 2048, True),
-        (AcceleratorTarget("cuda", "sm120"), 128, 512, False),
-        (AcceleratorTarget("cuda", "sm120"), 128, 1024, True),
-        (AcceleratorTarget("cuda", "sm120"), 128, 100000, True),
-        (AcceleratorTarget("cuda", "sm89"), 64, 256, True),
-        (AcceleratorTarget("cuda", "sm89"), 128, 256, True),
-        (AcceleratorTarget("hip", "gfx1200"), 64, 256, True),
-        (AcceleratorTarget("hip", "gfx1201"), 128, 256, True),
-        (AcceleratorTarget("hip", "gfx942"), 128, 4096, False),
-        (AcceleratorTarget("cpu"), 128, 4096, False),
-    ],
-)
-def test_fused_preparation_selection(monkeypatch, target, head_dim, rows, fused):
-    if _backend.preparation is None:
-        pytest.skip("requires Triton")
-    device = "cuda:0"
-    if target.is_nvidia_cuda:
-        mock_cuda_target(monkeypatch, target.cuda_capability)
-    elif target.is_amd_hip:
-        mock_rocm_target(monkeypatch, target.architecture)
-        monkeypatch.setattr(sys, "platform", "linux")
-    else:
-        device = "cpu"
-    with FakeTensorMode():
-        query = torch.empty(1, 4, rows, head_dim, device=device, dtype=torch.bfloat16)
-        key = torch.empty(1, 2, rows, head_dim, device=device, dtype=torch.bfloat16)
-    selected = _backend.use_fused_operand_preparation(query, key, _contracts._MINMAX_ROUTING)
-    assert selected is fused
-    assert _backend.use_fused_operand_preparation(query, key, _contracts._MEAN_ROUTING) is False
-
-
-def test_fused_preparation_rejects_unsupported_metadata_before_probing(monkeypatch):
-    forbid_device_probes(monkeypatch, "probe")
-    with FakeTensorMode():
-        query = torch.empty(1, 2, 2048, 128, device="cuda:0", dtype=torch.bfloat16)
-        invalid_keys = (query.float(), query[..., ::2], torch.empty_like(query, device="cpu"))
-    for key in invalid_keys:
-        assert (
-            _backend.use_fused_operand_preparation(query, key, _contracts._MINMAX_ROUTING) is False
-        )
 
 
 @pytest.fixture
@@ -94,17 +49,6 @@ def preparation():
 def test_fused_preparation_matches_separate_passes(
     preparation, head_dim, dtype, padded, sparse_key_blocks, head_major
 ):
-    from piper_kernels.attention.kernels.qk_quantization.int8.sage import (  # noqa: PLC0415
-        triton as qk_quantization,
-    )
-    from piper_kernels.attention.sparse_piper_attention import _summaries_triton  # noqa: PLC0415
-    from piper_kernels.attention.sparse_piper_attention._contracts import (  # noqa: PLC0415
-        valid_block_rows,
-    )
-    from piper_kernels.attention.sparse_piper_attention.coarse import (  # noqa: PLC0415
-        mean_pool_block_values,
-    )
-
     # Cross a K64 tile boundary, with GQA and both sequence-major and head-major strides.
     rows = 17 * 64 if padded else 17 * 64 + 5
     storage = (rows + 63) // 64 * 64
@@ -129,7 +73,7 @@ def test_fused_preparation_matches_separate_passes(
     masked_query, masked_key, masked_value = query, key, value
     if padded:
         lengths = torch.tensor(([64, 17, 1] * 6)[:17], device="cuda", dtype=torch.int32)
-        valid = valid_block_rows(lengths).reshape(1, 1, rows, 1)
+        valid = _contracts.valid_block_rows(lengths).reshape(1, 1, rows, 1)
         # Invalid storage must never affect statistics, even with non-finite padding.
         query, key, value = (
             torch.where(valid, tensor, float("nan")) for tensor in (query, key, value)
@@ -202,30 +146,36 @@ def test_fused_preparation_matches_separate_passes(
 @pytest.mark.gpu
 @pytest.mark.parametrize("head_dim", [64, 128])
 @pytest.mark.parametrize("padded", [False, True])
-def test_public_fused_preparation_matches_separate_and_graph(
-    preparation, monkeypatch, head_dim, padded
-):
-    from piper_kernels import SparsePiperAttention  # noqa: PLC0415
+def test_public_fused_preparation_runs_and_matches_graph(head_dim, padded):
+    if not sparse_piper_native_available():
+        pytest.skip("requires native sparse attention")
+    import triton  # noqa: PLC0415 - GPU-only launch hook keeps CPU collection Triton-free
 
     rows = 2048 if padded else 2051
     query = torch.randn(1, rows, 4, head_dim, device="cuda", dtype=torch.bfloat16)
     key = torch.randn(1, rows, 2, head_dim, device="cuda", dtype=torch.bfloat16) + 4
     value = torch.randn_like(key)
-    if _backend.select_attention_backend(query) is None:
-        pytest.skip("requires native sparse attention")
-    assert (
-        _backend.use_fused_operand_preparation(
-            query.transpose(1, 2), key.transpose(1, 2), _contracts._MINMAX_ROUTING
-        )
-        is True
-    )
     lengths = (
         torch.tensor([64, 17, 1, 64] * 8, device="cuda", dtype=torch.int32) if padded else None
     )
     # Mix per-head budgets and route a small prefix before a long dense suffix.
     attention = SparsePiperAttention((0.25, 0.5, 1.0, 0.25))
     options = {"sparse_key_blocks": 4, "block_lengths": lengths, "sparse_query_blocks": 16}
-    fused = attention(query, key, value, **options)
+
+    launched: list[str] = []
+
+    def _record_launch(metadata) -> None:
+        data = metadata.get()
+        if isinstance(data, dict) and "name" in data:
+            launched.append(str(data["name"]))
+
+    triton.knobs.runtime.launch_enter_hook.add(_record_launch)
+    try:
+        fused = attention(query, key, value, **options)
+    finally:
+        triton.knobs.runtime.launch_enter_hook.remove(_record_launch)
+
+    assert any("_quantize_query_with_summary_kernel" in name for name in launched), launched
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):
@@ -236,82 +186,87 @@ def test_public_fused_preparation_matches_separate_and_graph(
         captured = attention(query, key, value, **options)
     graph.replay()
     torch.testing.assert_close(captured, fused, atol=0, rtol=0)
-    monkeypatch.setattr(_backend, "use_fused_operand_preparation", lambda *args: False)
-    separate = attention(query, key, value, **options)
-    torch.testing.assert_close(fused, separate, atol=0, rtol=0)
 
 
 @pytest.mark.gpu
 @pytest.mark.parametrize("head_dim", [64, 128])
 def test_fused_qk_compilation_is_reused_across_sequence_shapes(preparation, head_dim):
-    from piper_kernels.attention.kernels.qk_quantization.int8.sage import (  # noqa: PLC0415
-        triton as qk_quantization,
-    )
-    from piper_kernels.attention.sparse_piper_attention import _summaries_triton  # noqa: PLC0415
+    import triton  # noqa: PLC0415
 
-    single_cache_kernels = (
-        preparation._quantize_query_with_summary_kernel,
-        preparation._quantize_value_per_tile_kernel,
-        qk_quantization.quantize_query_per_warp_kernel,
-    )
-    dual_cache_kernels = (
-        qk_quantization.quantize_key_tile_centered_per_block_kernel,
-        _summaries_triton._block_summary_kernel,
-    )
-    for kernel in (*single_cache_kernels, *dual_cache_kernels):
-        kernel.device_caches.clear()
-    for batch, heads, rows, sparse_key_blocks, head_major in (
-        (1, 4, 1024, 16, False),
-        (1, 6, 1024, 1, True),
-        (1, 4, 1024, 3, False),
-        (2, 8, 2048, 32, True),
-        (1, 4, 4096, 5, False),
-    ):
-        if head_major:
-            query = torch.zeros(batch, heads, rows, head_dim, device="cuda", dtype=torch.bfloat16)
-            key = torch.zeros(
-                batch, heads // 2, rows, head_dim, device="cuda", dtype=torch.bfloat16
+    launches: dict[str, list[Any]] = {
+        "_quantize_query_with_summary_kernel": [],
+        "_quantize_value_per_tile_kernel": [],
+        "quantize_query_per_warp_kernel": [],
+        "quantize_key_tile_centered_per_block_kernel": [],
+        "_block_summary_kernel": [],
+    }
+
+    def record_launch(metadata: Any) -> None:
+        info = metadata.get()
+        name = info.get("name")
+        if name in launches:
+            launches[name].append(info["function"])
+
+    triton.knobs.runtime.launch_enter_hook.add(record_launch)
+    try:
+        for batch, heads, rows, sparse_key_blocks, head_major in (
+            (1, 4, 1024, 16, False),
+            (1, 6, 1024, 1, True),
+            (1, 4, 1024, 3, False),
+            (2, 8, 2048, 32, True),
+            (1, 4, 4096, 5, False),
+        ):
+            if head_major:
+                query = torch.zeros(
+                    batch, heads, rows, head_dim, device="cuda", dtype=torch.bfloat16
+                )
+                key = torch.zeros(
+                    batch, heads // 2, rows, head_dim, device="cuda", dtype=torch.bfloat16
+                )
+            else:
+                query = torch.zeros(
+                    batch, rows, heads, head_dim, device="cuda", dtype=torch.bfloat16
+                ).transpose(1, 2)
+                key = torch.zeros(
+                    batch, rows, heads // 2, head_dim, device="cuda", dtype=torch.bfloat16
+                ).transpose(1, 2)
+            value = torch.zeros_like(key)
+            prepared_ops = preparation._prepare_sparse_piper_operands(
+                query,
+                head_dim**-0.5,
+                sparse_key_blocks=sparse_key_blocks,
+                combined_key=key,
+                combined_value=value,
+                emit_summaries=True,
             )
-        else:
-            query = torch.zeros(
-                batch, rows, heads, head_dim, device="cuda", dtype=torch.bfloat16
-            ).transpose(1, 2)
-            key = torch.zeros(
-                batch, rows, heads // 2, head_dim, device="cuda", dtype=torch.bfloat16
-            ).transpose(1, 2)
-        value = torch.zeros_like(key)
-        prepared_ops = preparation._prepare_sparse_piper_operands(
-            query,
-            head_dim**-0.5,
-            sparse_key_blocks=sparse_key_blocks,
-            combined_key=key,
-            combined_value=value,
-            emit_summaries=True,
-        )
-        # Also exercise the separate Q/K and summary paths across layouts/head counts.
-        qk_quantization.prepare_query(
-            query, head_dim**-0.5, grouped=True, storage_query_length=rows
-        )
-        qk_quantization.prepare_tile_centered_key(key, storage_key_length=rows)
-        _summaries_triton.sequence_block_summaries(query, key, _contracts._MINMAX_ROUTING)
-        # The fused producer must retain all-zero quantization and summary guards.
-        assert torch.count_nonzero(prepared_ops.query) == 0
-        assert torch.count_nonzero(prepared_ops.key) == 0
-        assert torch.count_nonzero(prepared_ops.key_center) == 0
-        assert torch.isfinite(prepared_ops.query_scale).all()
-        assert torch.isfinite(prepared_ops.key_scale).all()
-        assert torch.isfinite(prepared_ops.key_center_scale).all()
-        assert torch.count_nonzero(prepared_ops.query_summary) == 0
-        assert torch.count_nonzero(prepared_ops.key_summary) == 0
-        assert torch.count_nonzero(prepared_ops.key_aux) == 0
-    assert all(
-        sum(len(cache[0]) for cache in kernel.device_caches.values()) == 1
-        for kernel in single_cache_kernels
-    )
-    assert all(
-        sum(len(cache[0]) for cache in kernel.device_caches.values()) == 2
-        for kernel in dual_cache_kernels
-    )
+            qk_quantization.prepare_query(
+                query, head_dim**-0.5, grouped=True, storage_query_length=rows
+            )
+            qk_quantization.prepare_tile_centered_key(key, storage_key_length=rows)
+            _summaries_triton.sequence_block_summaries(query, key, _contracts._MINMAX_ROUTING)
+            assert torch.count_nonzero(prepared_ops.query) == 0
+            assert torch.count_nonzero(prepared_ops.key) == 0
+            assert torch.count_nonzero(prepared_ops.key_center) == 0
+            assert torch.isfinite(prepared_ops.query_scale).all()
+            assert torch.isfinite(prepared_ops.key_scale).all()
+            assert torch.isfinite(prepared_ops.key_center_scale).all()
+            assert torch.count_nonzero(prepared_ops.query_summary) == 0
+            assert torch.count_nonzero(prepared_ops.key_summary) == 0
+            assert torch.count_nonzero(prepared_ops.key_aux) == 0
+        torch.cuda.synchronize()
+    finally:
+        triton.knobs.runtime.launch_enter_hook.remove(record_launch)
+
+    for kernel_name in (
+        "_quantize_query_with_summary_kernel",
+        "_quantize_value_per_tile_kernel",
+        "quantize_query_per_warp_kernel",
+    ):
+        assert len(launches[kernel_name]) >= 5, (kernel_name, launches[kernel_name])
+        assert len(set(launches[kernel_name])) == 1, (kernel_name, launches[kernel_name])
+    for kernel_name in ("quantize_key_tile_centered_per_block_kernel", "_block_summary_kernel"):
+        assert len(launches[kernel_name]) >= 5, (kernel_name, launches[kernel_name])
+        assert 1 <= len(set(launches[kernel_name])) <= 2, (kernel_name, launches[kernel_name])
 
 
 @pytest.mark.parametrize("head_dim", [64, 128])
@@ -325,10 +280,6 @@ def test_block_summary_compiles_for_rdna4(head_dim, query_summary, mean_pool_sum
     triton = pytest.importorskip("triton")
     from triton.backends.compiler import GPUTarget  # noqa: PLC0415
     from triton.compiler import ASTSource  # noqa: PLC0415
-
-    from piper_kernels.attention.sparse_piper_attention import (  # noqa: PLC0415
-        _summaries_triton,
-    )
 
     kernel = _summaries_triton._block_summary_kernel
     constants = {

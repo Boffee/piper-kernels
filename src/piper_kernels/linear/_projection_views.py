@@ -2,13 +2,12 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
-
 import torch
-from torch.fx.experimental.symbolic_shapes import statically_known_true
+
+from piper_kernels._fx import same_dimension, same_shape
+from piper_kernels.compiler import node_tensor_metadata, schema_name
 
 from ._compile_fx import SEMANTIC_LINEAR_NAMES
-from ._preparation_sharing import tensor_metadata
 
 _RESHAPE_OPS = (
     torch.ops.aten.reshape.default,
@@ -29,12 +28,6 @@ def _reshape_input(node: torch.fx.Node) -> torch.fx.Node | None:
     return None
 
 
-def _same_shape(left: Sequence[int | torch.SymInt], right: Sequence[int | torch.SymInt]) -> bool:
-    return len(left) == len(right) and all(
-        statically_known_true(a == b) for a, b in zip(left, right, strict=True)
-    )
-
-
 def _compatible_projection_views(
     source: torch.fx.Node,
     input_view: torch.fx.Node,
@@ -42,10 +35,10 @@ def _compatible_projection_views(
     output_view: torch.fx.Node,
 ) -> bool:
     """Prove that the views only regroup rows of a contiguous projection."""
-    original = tensor_metadata(source)
-    reshaped = tensor_metadata(input_view)
-    projected = tensor_metadata(linear)
-    restored = tensor_metadata(output_view)
+    original = node_tensor_metadata(source)
+    reshaped = node_tensor_metadata(input_view)
+    projected = node_tensor_metadata(linear)
+    restored = node_tensor_metadata(output_view)
     if original is None or reshaped is None or projected is None or restored is None:
         return False
     return (
@@ -57,12 +50,12 @@ def _compatible_projection_views(
             and value.device == original.device
             for value in (original, reshaped, projected, restored)
         )
-        and _same_shape(original.shape[-1:], reshaped.shape[-1:])
-        and _same_shape(reshaped.shape[:-1], projected.shape[:-1])
-        and _same_shape(original.shape[:-1], restored.shape[:-1])
-        and _same_shape(projected.shape[-1:], restored.shape[-1:])
-        and statically_known_true(original.numel() == reshaped.numel())
-        and statically_known_true(projected.numel() == restored.numel())
+        and same_shape(original.shape[-1:], reshaped.shape[-1:])
+        and same_shape(reshaped.shape[:-1], projected.shape[:-1])
+        and same_shape(original.shape[:-1], restored.shape[:-1])
+        and same_shape(projected.shape[-1:], restored.shape[-1:])
+        and same_dimension(original.numel(), reshaped.numel())
+        and same_dimension(projected.numel(), restored.numel())
     )
 
 
@@ -70,9 +63,7 @@ def _normalize_projection_view(restore: torch.fx.Node) -> bool:
     linear = _reshape_input(restore)
     if (
         linear is None
-        or linear.op != "call_function"
-        or not isinstance(linear.target, torch._ops.OpOverload)
-        or linear.target._schema.name not in SEMANTIC_LINEAR_NAMES
+        or schema_name(linear) not in SEMANTIC_LINEAR_NAMES
         or linear.kwargs
         or not linear.args
         or not isinstance(linear.args[0], torch.fx.Node)

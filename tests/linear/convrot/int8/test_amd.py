@@ -3,22 +3,26 @@
 import sys
 from dataclasses import replace
 from types import SimpleNamespace
-from unittest.mock import Mock
 
 import pytest
 import torch
-from _accelerators import exact_gfx1201_available, mock_rocm_target, mock_triton_driver
+import triton
+from _accelerators import (
+    ensure_convrot_int8_linear_ops,
+    exact_gfx1201_available,
+    mock_rocm_target,
+    mock_triton_driver,
+)
+from _compile_capture import TargetCapturePass
+from _oracles import apply_activation, dynamic_quantize_rows, rotate_groups
 
 from piper_kernels import compile_options
-from piper_kernels._input_activations import apply_input_activation
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.linear.convrot import convrot_int8_linear
 from piper_kernels.linear.convrot.int8 import _backend, _generic, reference
 from piper_kernels.linear.convrot.int8._amd import policy
-from piper_kernels.weights.convrot._rotation import rotate_groups
 from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
 from piper_kernels.weights.convrot.int8 import _gguf as int8_gguf
-from piper_kernels.weights.convrot.int8 import _quantization as int8_quantization
 from piper_kernels.weights.convrot.int8 import _update as int8_updates
 from piper_kernels.weights.convrot.int8 import triton as int8_weight_triton
 
@@ -30,7 +34,6 @@ _gpu = pytest.mark.skipif(
     torch.version.hip is None or not torch.cuda.is_available(),
     reason="requires a supported ROCm GPU",
 )
-amd = _backend._amd_backend
 
 
 @pytest.mark.parametrize("architecture", ["gfx942", "gfx1100", "gfx1151", "gfx1200", "gfx1201"])
@@ -40,8 +43,8 @@ def test_amd_selection_and_independent_auxiliary_support(monkeypatch, architectu
     mock_rocm_target(monkeypatch, architecture)
     mock_triton_driver(monkeypatch, backend="hip", arch=architecture)
     value = SimpleNamespace(device=torch.device("cuda"), shape=(2, 256), numel=lambda: 512)
-    expected = amd if platform in ("linux", "win32") else None
-    assert _backend.select_linear_backend(value) is expected
+    supported = platform in ("linux", "win32")
+    assert (_backend.select_linear_backend(value) is not None) is supported
     assert int8_updates._use_triton(value)
     assert int8_gguf.select_gguf_converter(value) is int8_weight_triton.convert_gguf_out
 
@@ -254,6 +257,7 @@ def test_amd_projection_recovers_integer_sum_before_fp32_rounding():
     b[:, :2048] = -64
     a[:, 2048] = 1
     b[:, 2048] = -1
+    amd = _backend.require_linear_backend(a)
     result = amd.linear_prepared(
         a, torch.ones(1024, device="cuda"), b, torch.ones(2048, device="cuda"), None, torch.float32
     )
@@ -298,6 +302,7 @@ def test_amd_projection_crosses_cache_group_and_tail_boundaries(rows, width, col
         (rows, columns * len(weights) + 7), float("nan"), device="cuda", dtype=torch.bfloat16
     )
     output = storage[:, : columns * len(weights)]
+    amd = _backend.require_linear_backend(qdata)
     actual = amd.linear_prepared(
         qdata,
         scale,
@@ -328,11 +333,10 @@ def test_amd_preparation_matches_rotation_and_populates_storage(dtype, width, ac
         torch.empty(2, 3, device="cuda"),
     )
     implementation = _backend.require_linear_backend(value)
-    assert implementation is amd
     actual = implementation.prepare_input(value, 256, activation, out=output)
-    activated = apply_input_activation(value, activation)
+    activated = apply_activation(value, activation)
     rotated = rotate_groups(activated.float(), 256)
-    _, expected_scale = int8_quantization.dynamic_quantize_rows(rotated)
+    _, expected_scale = dynamic_quantize_rows(rotated)
     assert actual is output
     # Nearest rounding has half a quantization step of error. Allow a small
     # margin for FP32 activation/reduction ordering, not intermediate BF16 casts.
@@ -358,12 +362,13 @@ def test_amd_public_linear_matches_reference(group_size, dtype, activation):
     weight = ConvRotInt8Tensor.from_quantized(
         qdata, scale, group_size=group_size, logical_dtype=dtype
     )
+    ensure_convrot_int8_linear_ops()
     actual = convrot_int8_linear(value, weight, bias, activation_fn=activation)
-    prepared = amd.prepare_input(value, group_size, activation)
+    prepared = torch.ops.piper_kernels.convrot_int8_prepare_input(value, group_size, activation)
     expected = reference.linear_prepared(*prepared, qdata, scale, dtype, bias)
     torch.testing.assert_close(actual, expected, rtol=2 * torch.finfo(dtype).eps, atol=1e-6)
-    rotated = rotate_groups(apply_input_activation(value, activation).float(), group_size)
-    _, expected_scale = int8_quantization.dynamic_quantize_rows(rotated)
+    rotated = rotate_groups(apply_activation(value, activation).float(), group_size)
+    _, expected_scale = dynamic_quantize_rows(rotated)
     decoded = prepared[0].float() * prepared[1][..., None]
     assert ((decoded - rotated).abs() <= 0.51 * prepared[1][..., None] + 1e-7).all()
     torch.testing.assert_close(
@@ -380,11 +385,12 @@ def test_amd_public_linear_matches_reference(group_size, dtype, activation):
 @pytest.mark.parametrize("width", [256, 9216, 16384, 32768])
 @pytest.mark.parametrize("magnitude", [0.0, 1e-6, 1e-31])
 def test_amd_preparation_zero_and_tiny_scales(dtype, width, magnitude):
+    ensure_convrot_int8_linear_ops()
     value = torch.zeros(2, width, device="cuda", dtype=dtype)
     value[:, 0] = magnitude
-    actual = amd.prepare_input(value, 256)
+    actual = torch.ops.piper_kernels.convrot_int8_prepare_input(value, 256)
     rotated = rotate_groups(value.float(), 256)
-    expected_qdata, expected_scale = int8_quantization.dynamic_quantize_rows(rotated)
+    expected_qdata, expected_scale = dynamic_quantize_rows(rotated)
     expected = expected_qdata, expected_scale.squeeze(-1)
     assert torch.equal(actual[0], expected[0])
     torch.testing.assert_close(actual[1], expected[1], rtol=0, atol=0)
@@ -397,7 +403,8 @@ def test_amd_scale_matches_pytorch_scalar_reciprocal_rounding(width):
     # 3.25 / 127 and 3.25 * float32(1 / 127) differ by one FP32 ULP.
     # A regular normalized Hadamard leaves this constant input unchanged.
     value = torch.full((2, width), 3.25, dtype=torch.bfloat16, device="cuda")
-    actual = amd.prepare_input(value, 256)
+    ensure_convrot_int8_linear_ops()
+    actual = torch.ops.piper_kernels.convrot_int8_prepare_input(value, 256)
     expected = reference.prepare_input(value, 256)
     assert torch.equal(actual[0], expected[0])
     assert torch.equal(actual[1], expected[1])
@@ -406,6 +413,7 @@ def test_amd_scale_matches_pytorch_scalar_reciprocal_rounding(width):
 @pytest.mark.gpu
 @_gpu
 def test_amd_compiled_shared_preparation(monkeypatch):
+    ensure_convrot_int8_linear_ops()
     torch.manual_seed(294)
     weight = ConvRotInt8Tensor.from_hp(
         torch.randn(79, 256, device="cuda", dtype=torch.bfloat16), group_size=256
@@ -419,13 +427,20 @@ def test_amd_compiled_shared_preparation(monkeypatch):
         return torch.nn.functional.linear(value, weight), torch.nn.functional.linear(value, other)
 
     expected = project(value)
-    prepare = Mock(wraps=amd.prepare_input)
-    monkeypatch.setattr(amd, "prepare_input", prepare)
-    call = torch.compile(project, fullgraph=True, options=compile_options())
+    capture = TargetCapturePass()
+    launched: list[str] = []
+    monkeypatch.setattr(
+        triton.knobs.runtime,
+        "launch_enter_hook",
+        lambda metadata: launched.append(metadata.get()["name"]),
+    )
+    call = torch.compile(project, fullgraph=True, options=capture.wrap_options(compile_options()))
     call(value)
-    prepare.reset_mock()
+    launched.clear()
     actual = call(value)
-    assert prepare.call_count == 1
+    assert capture.targets.count(torch.ops.piper_kernels.convrot_int8_prepare_input.default) == 1
+    assert capture.targets.count(torch.ops.piper_kernels.convrot_int8_linear_prepared.default) == 2
+    assert any("quantize" in name for name in launched)
     for result, reference_result in zip(actual, expected, strict=True):
         torch.testing.assert_close(result, reference_result, rtol=0, atol=0)
 
@@ -435,11 +450,13 @@ def test_amd_compiled_shared_preparation(monkeypatch):
 @pytest.mark.parametrize("rows", [1, 32, 33, 63, 64, 65, 128])
 @pytest.mark.parametrize("paired", [False, True])
 def test_amd_short_batch_projections_match_reference(rows, paired):
+    ensure_convrot_int8_linear_ops()
     torch.manual_seed(913 + rows)
     width, columns = 512, 320
     dtype = torch.bfloat16
     x = torch.randn((rows, width), device="cuda", dtype=dtype)
-    qdata, scale = amd.prepare_input(x, 256)
+    qdata, scale = torch.ops.piper_kernels.convrot_int8_prepare_input(x, 256)
+    amd = _backend.require_linear_backend(qdata)
     weights = [
         (
             torch.randint(-127, 128, (columns, width), device="cuda", dtype=torch.int8),
@@ -493,6 +510,7 @@ def test_gfx1201_swiglu_fallback_boundaries_match_reference(rows, width, columns
         )
         for _ in range(2)
     ]
+    amd = _backend.require_linear_backend(qdata)
     assert (
         amd.supports_prepared_swiglu(weights[0][0], weights[1][0], dtype, rows=rows)
         is expected_fused

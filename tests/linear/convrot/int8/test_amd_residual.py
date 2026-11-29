@@ -2,18 +2,17 @@
 
 import sys
 from dataclasses import replace
-from unittest.mock import Mock
 
 import pytest
 import torch
+import triton
+from _accelerators import mock_rocm_target
 
-from piper_kernels._residual import ResidualAdd, ReusableUpdate, validate_residual_add
+from piper_kernels import _residual
 from piper_kernels._residual import triton as residual_kernels
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.linear.convrot.int8 import _backend
 from piper_kernels.linear.convrot.int8._amd import policy
-
-amd = _backend._amd_backend
 
 _ROCM_GFX1201 = (
     sys.platform in ("linux", "win32")
@@ -82,9 +81,9 @@ def _case(dtype, rows, width, features, kind, bias_dtype):
     reusable = None
     if kind == "two":
         previous_gate = torch.randn(5, 2 * features, device="cuda", dtype=dtype)[:, :features]
-        reusable = ReusableUpdate(torch.randn_like(base), previous_gate)
-    residual = ResidualAdd(base, gate, indices, True, reusable)
-    validate_residual_add(base, residual, features)
+        reusable = _residual.ReusableUpdate(torch.randn_like(base), previous_gate)
+    residual = _residual.ResidualAdd(base, gate, indices, True, reusable)
+    _residual.validate_residual_add(base, residual, features)
     return (qdata, scales, weight, weight_scales, bias, dtype), residual, start
 
 
@@ -118,6 +117,7 @@ def test_amd_residual_projection_preserves_math_and_storage(
     original_base = residual.base.clone()
     original_output = residual.output.clone()
     qdata, scales, weight, weight_scales, bias, _ = args
+    amd = _backend.require_linear_backend(qdata)
     # Double precision supplies an independent oracle for integer accumulation,
     # dequantization, and the residual arithmetic before the final storage cast.
     projection = (qdata.double() @ weight.double().T) * scales.double()[:, None]
@@ -143,12 +143,12 @@ def test_amd_residual_projection_preserves_math_and_storage(
     projected *= residual.gate[residual.gate_indices[start : start + rows]].double()
     wanted = (wanted + projected).to(dtype)
     fused = aligned and dtype in (torch.float16, torch.bfloat16)
-    standalone = (
-        Mock(side_effect=AssertionError("residual launched separately"))
-        if fused
-        else Mock(wraps=residual_kernels.apply_residual_add)
+    launched: list[str] = []
+    monkeypatch.setattr(
+        triton.knobs.runtime,
+        "launch_enter_hook",
+        lambda metadata: launched.append(metadata.get()["name"]),
     )
-    monkeypatch.setattr(_backend, "apply_residual_add", standalone)
     actual = amd.linear_prepared_residual(*args[:-1], residual, row_offset=start)
     assert actual.data_ptr() == residual.output.view(-1, features)[start:].data_ptr()
     torch.testing.assert_close(actual, wanted, atol=2e-5, rtol=max(2e-5, torch.finfo(dtype).eps))
@@ -163,9 +163,10 @@ def test_amd_residual_projection_preserves_math_and_storage(
     if residual.reusable is not None:
         torch.testing.assert_close(residual.base, original_base, rtol=0, atol=0)
     if fused:
-        standalone.assert_not_called()
+        assert "_amd_int8_residual_matmul_kernel" in launched
+        assert "_residual_add_kernel" not in launched
     else:
-        standalone.assert_called_once()
+        assert "_residual_add_kernel" in launched
 
 
 @pytest.mark.gpu
@@ -176,8 +177,9 @@ def test_amd_fused_residual_preserves_projection_rounding(dtype):
     weight = torch.ones((256, 128), device="cuda", dtype=torch.int8)
     scale = torch.ones(128, device="cuda")
     weight_scale = torch.full((256, 1), 1.0002 / 128, device="cuda")
+    amd = _backend.require_linear_backend(qdata)
     # A unit gate keeps the product exact, so only projection rounding decides the sum.
-    residual = ResidualAdd(
+    residual = _residual.ResidualAdd(
         torch.full((128, 256), -1.0, device="cuda", dtype=dtype),
         torch.ones(1, 256, device="cuda", dtype=dtype),
         torch.zeros(128, device="cuda", dtype=torch.int64),
@@ -195,14 +197,19 @@ def test_amd_fused_residual_preserves_projection_rounding(dtype):
 @pytest.mark.parametrize("kind", ["gated", "two"])
 def test_amd_backend_fallback_keeps_residual_semantics(kind, monkeypatch):
     args, residual, start = _case(torch.bfloat16, 129, 256, 512, kind, torch.float32)
+    amd = _backend.require_linear_backend(args[0])
     reference = _clone_residual(residual)
     projection = amd.linear_prepared(*args)
     rows, features = projection.shape
     residual_kernels.apply_residual_add(projection, reference, start)
-    monkeypatch.setattr(policy, "supports_residual_epilogue", lambda *args, **kwargs: False)
-    standalone = Mock(wraps=residual_kernels.apply_residual_add)
-    monkeypatch.setattr(_backend, "apply_residual_add", standalone)
-    scratch = torch.empty(rows, features + 8, device="cuda", dtype=args[-1])[:, 4:-4]
+    mock_rocm_target(monkeypatch, "gfx1200")
+    launched: list[str] = []
+    monkeypatch.setattr(
+        triton.knobs.runtime,
+        "launch_enter_hook",
+        lambda metadata: launched.append(metadata.get()["name"]),
+    )
+    scratch = torch.full((rows, features + 8), float("nan"), device="cuda", dtype=args[-1])[:, 4:-4]
     output = residual.output.view(-1, features)[start : start + rows]
     actual = amd.linear_prepared_residual(
         *args[:-1],
@@ -212,6 +219,5 @@ def test_amd_backend_fallback_keeps_residual_semantics(kind, monkeypatch):
     )
     assert actual.data_ptr() == output.data_ptr()
     torch.testing.assert_close(residual.output, reference.output, rtol=0, atol=0)
-    standalone.assert_called_once()
-    assert standalone.call_args.args[0].data_ptr() == scratch.data_ptr()
-    assert standalone.call_args.args[0].stride() == scratch.stride()
+    assert "_residual_add_kernel" in launched
+    assert torch.equal(scratch, projection)

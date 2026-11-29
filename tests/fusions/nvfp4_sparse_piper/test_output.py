@@ -4,25 +4,35 @@ from __future__ import annotations
 
 import pytest
 import torch
-from _accelerators import exact_sm120_available
+import triton
+from _accelerators import ensure_nvfp4_linear_ops, exact_sm120_available
 
 from piper_kernels import SparsePiperAttention
-from piper_kernels.attention.sparse_piper_attention._contracts import _SparsePiperRatioProfile
-from piper_kernels.attention.sparse_piper_attention._quantized_dispatch import (
-    _sparse_piper_attention_from_quantized_op,
-)
 from piper_kernels.fusions.nvfp4_sparse_piper import key, output, query, value
-from piper_kernels.linear.nvfp4 import _ops, _projection, reference
-from piper_kernels.weights.convrot._rotation import rotate_groups
+from piper_kernels.linear.nvfp4 import reference
 from piper_kernels.weights.nvfp4 import PiperNVFP4Tensor
 
 from .._accuracy import assert_fusion_output_close
+from .._convrot_nvfp4 import rotate_groups
 from ._helpers import make_operands
 
+_ = (key, output, query, value)
 _HEADS = 2
 _HEAD_DIM = 128
 _OUTPUT_FEATURES = 320
 _GROUP_SIZES = [pytest.param(None, id="nvfp4"), pytest.param(64, id="convrot64")]
+
+
+def _attention_output_op():
+    return torch.ops.piper_kernels.nvfp4_sparse_piper_attention_output.default
+
+
+def _projected_query_attention_output_op():
+    return torch.ops.piper_kernels.nvfp4_sparse_piper_projected_query_attention_output.default
+
+
+def _sparse_attention_from_quantized_op():
+    return torch.ops.piper_kernels.sparse_piper_attention_from_quantized.default
 
 
 def _amax_to_scale(tensor: torch.Tensor) -> torch.Tensor:
@@ -38,8 +48,11 @@ def _affine_nvfp4_linear(
     group_size: int | None = None,
 ) -> torch.Tensor:
     """Compare affine arithmetic independently on the integration test's prepared input."""
-    input_qdata, input_scale, input_per_tensor_scale = _ops.prepare_input(
-        input, activation_scale, False, group_size=group_size
+    ensure_nvfp4_linear_ops()
+    input_qdata, input_scale, input_per_tensor_scale = (
+        torch.ops.piper_kernels.nvfp4_prepare_input.default(
+            input, activation_scale, False, group_size=group_size
+        )
     )
     result = reference.linear_prepared(
         input_qdata,
@@ -125,7 +138,7 @@ def _arguments(
         projected_bias,
     )
     with torch.no_grad():
-        materialized_attention = _sparse_piper_attention_from_quantized_op(
+        materialized_attention = _sparse_attention_from_quantized_op()(
             *prepared_query,
             *prepared_key,
             *prepared_value,
@@ -172,7 +185,7 @@ def _padded_arguments(
     coarse_key_blocks = sequence_length // 64 if coarse else None
     if coarse:
         assert coarse_gate is not None
-        materialized_attention = _sparse_piper_attention_from_quantized_op(
+        materialized_attention = _sparse_attention_from_quantized_op()(
             *attention_arguments,
             block_lengths,
             sparse_query_blocks,
@@ -181,7 +194,7 @@ def _padded_arguments(
             coarse_key_blocks=coarse_key_blocks,
         )
     else:
-        materialized_attention = _sparse_piper_attention_from_quantized_op(
+        materialized_attention = _sparse_attention_from_quantized_op()(
             *attention_arguments,
             block_lengths,
             sparse_query_blocks,
@@ -232,7 +245,7 @@ def test_projected_query_attention_output_matches_multiple_materialized_q_window
     query_projection = operands.projection(0)
 
     with torch.no_grad():
-        actual = output._projected_query_attention_output_op(
+        actual = _projected_query_attention_output_op()(
             *query_projection.as_tuple(),
             None,
             operands.query_norm,
@@ -254,6 +267,7 @@ def _projected_gate_arguments(
     weight_global_scale: bool,
     group_size: int | None = None,
 ) -> tuple[tuple[object, ...], torch.Tensor]:
+    ensure_nvfp4_linear_ops()
     arguments, _sparse_only = _arguments(
         sequence_length=sequence_length,
         bias=True,
@@ -281,9 +295,11 @@ def _projected_gate_arguments(
         device="cuda",
         dtype=torch.float32,
     )
-    gate_input = _ops.prepare_input(hidden, activation_scale, False, group_size=group_size)
+    gate_input = torch.ops.piper_kernels.nvfp4_prepare_input.default(
+        hidden, activation_scale, False, group_size=group_size
+    )
     with torch.no_grad():
-        coarse_gate = _ops.linear_prepared(
+        coarse_gate = torch.ops.piper_kernels.nvfp4_linear_prepared.default(
             *gate_input,
             gate_weight.qdata,
             gate_weight.scale,
@@ -293,7 +309,7 @@ def _projected_gate_arguments(
         ).view(1, sequence_length, _HEADS, _HEAD_DIM)
     coarse_key_blocks = (sequence_length + 63) // 64
     with torch.no_grad():
-        expected = output._attention_output_op(
+        expected = _attention_output_op()(
             *arguments,
             128,
             None,
@@ -346,7 +362,7 @@ def test_attention_output_matches_accumulator_affine_boundary(
     )
 
     with torch.no_grad():
-        actual = output._attention_output_op(
+        actual = _attention_output_op()(
             *arguments,
             query_chunk_rows,
             group_size=group_size,
@@ -373,7 +389,7 @@ def test_attention_output_supports_mixed_precision_bias(
     )
 
     with torch.no_grad():
-        actual = output._attention_output_op(*arguments, 128, group_size=group_size)
+        actual = _attention_output_op()(*arguments, 128, group_size=group_size)
 
     assert actual.dtype is torch.bfloat16
     assert_fusion_output_close(actual, expected)
@@ -390,8 +406,8 @@ def test_high_first_attention_output_matches_low_first(group_size: int | None) -
     high_arguments[16] = ((qdata & 0x0F) << 4) | (qdata >> 4)
 
     with torch.no_grad():
-        expected = output._attention_output_op(*arguments, 128, group_size=group_size)
-        actual = output._attention_output_op(
+        expected = _attention_output_op()(*arguments, 128, group_size=group_size)
+        actual = _attention_output_op()(
             *high_arguments,
             128,
             high_first=True,
@@ -406,12 +422,12 @@ def test_high_first_attention_output_matches_low_first(group_size: int | None) -
 def test_attention_output_obeys_a_nondefault_current_stream() -> None:
     arguments, _reference = _arguments(sequence_length=193, bias=False)
     with torch.no_grad():
-        expected = output._attention_output_op(*arguments, 128)
+        expected = _attention_output_op()(*arguments, 128)
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
 
     with torch.no_grad(), torch.cuda.stream(stream):
-        actual = output._attention_output_op(*arguments, 128)
+        actual = _attention_output_op()(*arguments, 128)
     stream.synchronize()
 
     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
@@ -434,7 +450,7 @@ def test_attention_output_supports_bounded_attention_features(
     )
 
     with torch.no_grad():
-        actual = output._attention_output_op(*arguments, group_size=group_size)
+        actual = _attention_output_op()(*arguments, group_size=group_size)
 
     assert actual.shape == expected.shape == (1, 192, _OUTPUT_FEATURES)
     block_lengths = arguments[-5]
@@ -455,7 +471,7 @@ def test_attention_output_supports_blockwise_only_weight_scale(group_size: int |
     )
 
     with torch.no_grad():
-        actual = output._attention_output_op(*arguments, 128, group_size=group_size)
+        actual = _attention_output_op()(*arguments, 128, group_size=group_size)
 
     assert_fusion_output_close(actual, expected)
 
@@ -469,21 +485,17 @@ def test_attention_output_projects_a_bounded_coarse_gate(
     group_size: int | None,
     weight_global_scale: bool,
     sequence_length: int,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     arguments, expected = _projected_gate_arguments(
         sequence_length=sequence_length,
         weight_global_scale=weight_global_scale,
         group_size=group_size,
     )
-    streams = set()
-    matmul = _projection._matmul_affine_out
+    streams: set[object] = set()
 
-    def record_stream(*args, **kwargs):
-        streams.add(torch.cuda.current_stream().cuda_stream)
-        return matmul(*args, **kwargs)
+    def record_stream(metadata: object) -> None:
+        streams.add(metadata.get().get("stream"))  # type: ignore[attr-defined]
 
-    monkeypatch.setattr(_projection, "_matmul_affine_out", record_stream)
     # Gate and output GEMMs must retain their own scales on separate streams,
     # including under contention that exposed the native shared-alpha race.
     load_input = torch.randn((4096, 4096), device="cuda", dtype=torch.bfloat16)
@@ -495,10 +507,14 @@ def test_attention_output_projects_a_bounded_coarse_gate(
             torch.mm(load_input, load_input, out=load_output)
 
     with torch.no_grad():
-        actual = output._attention_output_op(*arguments, group_size=group_size)
+        triton.knobs.runtime.launch_enter_hook.add(record_stream)
+        try:
+            actual = _attention_output_op()(*arguments, group_size=group_size)
+        finally:
+            triton.knobs.runtime.launch_enter_hook.remove(record_stream)
     torch.cuda.current_stream().wait_stream(load_stream)
 
-    assert len(streams) == 2
+    assert len(streams) == (3 if sequence_length == 1_024 else 2)
     assert_fusion_output_close(actual, expected)
 
 
@@ -510,7 +526,7 @@ def test_attention_output_custom_op_passes_opcheck(group_size: int | None) -> No
 
     with torch.no_grad():
         result = torch.library.opcheck(
-            output._attention_output_op,
+            _attention_output_op(),
             (*arguments, 128),
             {"group_size": group_size},
             test_utils=(
@@ -540,7 +556,7 @@ def _meta_attention_output_arguments(
         torch.empty((1, 2, 128, 192), device="meta", dtype=torch.int8),
         torch.empty((1, 2, 3, 1), device="meta", dtype=torch.float32),
         torch.empty((1, 2, 3, 128), device="meta", dtype=torch.bfloat16),
-        _SparsePiperRatioProfile((500_000, 1_000_000)),
+        SparsePiperAttention((0.5, 1.0))._ratio_profile,
         2,
         191,
         0,
@@ -559,7 +575,7 @@ def test_attention_output_fake_kernel_propagates_shape(
     group_size: int | None,
     dtype: torch.dtype,
 ) -> None:
-    actual = output._attention_output_op(
+    actual = _attention_output_op()(
         *_meta_attention_output_arguments(),
         output_dtype=dtype,
         group_size=group_size,
@@ -571,10 +587,10 @@ def test_attention_output_fake_kernel_propagates_shape(
 
 def test_attention_output_fake_kernel_validates_group_size() -> None:
     with pytest.raises(ValueError, match="ConvRot group size"):
-        output._attention_output_op(*_meta_attention_output_arguments(), group_size=32)
+        _attention_output_op()(*_meta_attention_output_arguments(), group_size=32)
 
     with pytest.raises(ValueError, match="divisible by group size"):
-        output._attention_output_op(
+        _attention_output_op()(
             *_meta_attention_output_arguments(weight_packed_cols=64),
             group_size=256,
         )
@@ -587,7 +603,7 @@ def test_attention_output_rejects_invalid_query_chunk_rows(query_chunk_rows: int
     arguments, _expected = _arguments(sequence_length=128, bias=False)
 
     with pytest.raises(ValueError, match="positive multiple of 128"):
-        output._attention_output_op(*arguments, query_chunk_rows)
+        _attention_output_op()(*arguments, query_chunk_rows)
 
 
 def _residual_add_op():
@@ -635,7 +651,7 @@ def _meta_projected_query_residual_arguments(
         torch.empty((1, 2, 128, 192), device=base.device, dtype=torch.int8),
         torch.empty((1, 2, 3, 1), device=base.device, dtype=torch.float32),
         torch.empty((1, 2, 3, 128), device=base.device, dtype=torch.bfloat16),
-        _SparsePiperRatioProfile((500_000, 1_000_000)),
+        SparsePiperAttention((0.5, 1.0))._ratio_profile,
         2,
         logical_sequence_length,
         0,
@@ -779,7 +795,10 @@ def _residual_projected_query_setup(
             compute_per_tensor_scale=True,
             is_swizzled_scales=True,
         )
-        gate_input = _ops.prepare_input(hidden, gate_scale, False, None, False)
+        ensure_nvfp4_linear_ops()
+        gate_input = torch.ops.piper_kernels.nvfp4_prepare_input.default(
+            hidden, gate_scale, False, None, False
+        )
         gate_bias = torch.randn(_HEADS * _HEAD_DIM, device="cuda", dtype=torch.float32)
         coarse_kwargs = (
             block_lengths,

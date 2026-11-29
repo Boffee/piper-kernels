@@ -5,7 +5,6 @@ import torch
 from _compile_capture import TargetCapturePass
 
 from piper_kernels import compile_options
-from piper_kernels.fusions.convrot_int8_sparse_piper import output as output_fusion
 
 from .._accuracy import assert_fusion_output_close
 from ._helpers import output_available
@@ -48,21 +47,34 @@ def _set_scales(model, mode):
 
 @pytest.mark.parametrize("mode", ["shared", "distinct", "mixed", "static-output"])
 @pytest.mark.parametrize("routing", ["mean", "minmax"])
-@pytest.mark.parametrize("chunk_rows", [64, 4096])
+@pytest.mark.parametrize("sequence_length", [320, 8256])
 def test_static_sparse_attention_preserves_independent_projection_scales(
-    monkeypatch, mode, routing, chunk_rows
+    mode, routing, sequence_length
 ):
     torch._dynamo.reset()
     torch.manual_seed(1081)
-    monkeypatch.setattr(output_fusion, "_DEFAULT_QUERY_CHUNK_ROWS", chunk_rows)
-    model = _ProjectedGateCoarseSparseAttentionOutput(routing=routing, sequence_length=320).eval()
+    blocks = sequence_length // 64
+    model = _ProjectedGateCoarseSparseAttentionOutput(
+        routing=routing, sequence_length=sequence_length
+    ).eval()
     model.set_projection_bias(torch.bfloat16)
     preparations = _set_scales(model, mode)
-    hidden_states = torch.randn(1, 320, model.input_features, device="cuda", dtype=torch.bfloat16)
-    block_lengths = torch.tensor([64, 17, 51, 64, 1], device="cuda", dtype=torch.int32)
+    hidden_states = torch.randn(
+        1, sequence_length, model.input_features, device="cuda", dtype=torch.bfloat16
+    )
+    tail_lengths = torch.tensor([64, 17, 51, 64, 1], device="cuda", dtype=torch.int32)
+    block_lengths = (
+        tail_lengths
+        if blocks == 5
+        else torch.cat(
+            (torch.full((blocks - 5,), 64, device="cuda", dtype=torch.int32), tail_lengths)
+        )
+    )
     capture = TargetCapturePass()
     with torch.inference_mode():
-        coarse_gate = model.gate(hidden_states).view(1, 320, model.heads, model.head_dim)
+        coarse_gate = model.gate(hidden_states).view(
+            1, sequence_length, model.heads, model.head_dim
+        )
         expected, _ = _run_explicit_attention_output(
             model,
             hidden_states,
@@ -180,24 +192,21 @@ def test_static_coarse_gate_keeps_valid_metadata_when_attention_escapes():
 
 
 @pytest.mark.parametrize("mode", ["distinct", "mixed"])
-@pytest.mark.parametrize("sequence", [257, 320])
-def test_chunk_preparation_preserves_batches_rope_tails_and_scale_updates(
-    monkeypatch, mode, sequence
-):
+@pytest.mark.parametrize("sequence", [8257, 8256])
+def test_chunk_preparation_preserves_batches_rope_tails_and_scale_updates(mode, sequence):
     torch._dynamo.reset()
     torch.manual_seed(1086)
-    monkeypatch.setattr(output_fusion, "_DEFAULT_QUERY_CHUNK_ROWS", 64)
     model = _ProjectedGateCoarseSparseAttentionOutput(
         routing="minmax", batch=2, sequence_length=sequence
     ).eval()
     model.set_projection_bias(torch.float32)
     _set_scales(model, mode)
     hidden = torch.randn(2, sequence, model.input_features, device="cuda", dtype=torch.bfloat16)
-    lengths = (
-        torch.tensor([64, 17, 51, 64, 1], device="cuda", dtype=torch.int32)
-        if sequence == 320
-        else None
-    )
+    if sequence == 8256:
+        tail = torch.tensor([64, 17, 51, 64, 1], device="cuda", dtype=torch.int32)
+        lengths = torch.cat((torch.full((124,), 64, device="cuda", dtype=torch.int32), tail))
+    else:
+        lengths = None
     capture = TargetCapturePass()
     compiled = torch.compile(
         model,
@@ -231,7 +240,7 @@ def test_chunk_preparation_preserves_batches_rope_tails_and_scale_updates(
 
 @pytest.mark.parametrize("escape", [False, True])
 @pytest.mark.parametrize("forced", [False, True])
-def test_chunk_preparation_reuses_only_exclusive_intermediate_storage(monkeypatch, escape, forced):
+def test_chunk_preparation_reuses_only_exclusive_intermediate_storage(escape, forced):
     class IntermediateInput(_ProjectedGateCoarseSparseAttentionOutput):
         output_features = _ProjectedGateCoarseSparseAttentionOutput.input_features
 
@@ -246,8 +255,7 @@ def test_chunk_preparation_reuses_only_exclusive_intermediate_storage(monkeypatc
 
     torch._dynamo.reset()
     torch.manual_seed(1087)
-    sequence = 257
-    monkeypatch.setattr(output_fusion, "_DEFAULT_QUERY_CHUNK_ROWS", 64)
+    sequence = 8257
     model = IntermediateInput(routing="minmax", batch=2, sequence_length=sequence).eval()
     _set_scales(model, "distinct")
     hidden = torch.randn(2, sequence, model.input_features, device="cuda", dtype=torch.bfloat16)

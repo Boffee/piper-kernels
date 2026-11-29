@@ -9,19 +9,13 @@ from lib.sparse_piper import reference_prepared_query
 
 from piper_kernels import SparsePiperAttention
 from piper_kernels.attention.kernels.sparse_piper.layout import ValueFormat
-from piper_kernels.attention.sparse_piper_attention._backend import require_attention_backend
-from piper_kernels.attention.sparse_piper_attention._budget import (
-    _normalize_head_keep_ratios,
-    _resolve_route_layout,
+from piper_kernels.attention.sparse_piper_attention import (
+    _backend,
+    _budget,
+    _contracts,
+    _routing,
 )
-from piper_kernels.attention.sparse_piper_attention._contracts import _MINMAX_ROUTING
-from piper_kernels.attention.sparse_piper_attention._nvidia import policy
-from piper_kernels.attention.sparse_piper_attention._prepared import (
-    _prepare_sparse_piper_context_from_quantized,
-    _prepare_sparse_piper_query_from_quantized,
-    _PreparedSparsePiperAttention,
-)
-from piper_kernels.attention.sparse_piper_attention._routing import packed_routes_from_sequences
+from piper_kernels.attention.sparse_piper_attention import _prepared as _prepared_mod
 
 requires_sm120 = pytest.mark.skipif(
     not exact_sm120_available(), reason="requires exact NVIDIA SM120"
@@ -49,11 +43,13 @@ def _prepared(
     operands = [query_operand, key_operand, value_operand]
     query, key, value = (x.transpose(1, 2) for x in operands)
     blocks = sequence // 64
-    layout = _resolve_route_layout(_normalize_head_keep_ratios(ratios), blocks, query.device)
-    routes = packed_routes_from_sequences(
-        query, key[:, :, : blocks * 64], layout, _MINMAX_ROUTING, block_lengths
+    layout = _budget._resolve_route_layout(
+        _budget._normalize_head_keep_ratios(ratios), blocks, query.device
     )
-    backend = require_attention_backend(query)
+    routes = _routing.packed_routes_from_sequences(
+        query, key[:, :, : blocks * 64], layout, _contracts._MINMAX_ROUTING, block_lengths
+    )
+    backend = _backend.require_attention_backend(query)
     prepared = backend.prepare(
         query,
         head_dim**-0.5,
@@ -71,7 +67,7 @@ def _prepared(
     return operands, prepared
 
 
-def _assert_sampled_d128_matches_fp64(prepared, output, blocks, *, coarse=None):
+def _assert_sampled_matches_fp64(prepared, output, blocks, *, coarse=None):
     """Verify sampled query blocks across every head against bounded FP64 math."""
     heads = prepared.query.data.shape[1]
     lengths = prepared.context.block_lengths
@@ -99,19 +95,24 @@ def _assert_sampled_d128_matches_fp64(prepared, output, blocks, *, coarse=None):
 @pytest.mark.gpu
 @requires_sm120
 @pytest.mark.parametrize("sequence", [65, 193, 1797, 8193, 32833])
-def test_skip_dense_routing_matches_materialized_routes(monkeypatch, sequence):
+def test_skip_dense_routing_matches_materialized_routes(sequence):
     operands, prepared = _prepared(sequence, [1.0, 1.0])
-    expected = torch.empty_like(operands[0])
-    with monkeypatch.context() as patch:
-        patch.setattr(policy, "select_sm120_attention_schedule", lambda *args, **kwargs: (64, 4))
-        prepared.launch(prepared.query, expected.transpose(1, 2))
-    actual = SparsePiperAttention([1.0, 1.0])(*operands, sparse_key_blocks=sequence // 64)
-    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+    sparse_blocks = sequence // 64
+    actual = SparsePiperAttention([1.0, 1.0])(*operands, sparse_key_blocks=sparse_blocks)
+    expected_head0 = SparsePiperAttention([1.0, 0.5])(*operands, sparse_key_blocks=sparse_blocks)[
+        :, :, :1
+    ]
+    expected_head1 = SparsePiperAttention([0.5, 1.0])(*operands, sparse_key_blocks=sparse_blocks)[
+        :, :, 1:
+    ]
+    torch.testing.assert_close(actual[:, :, :1], expected_head0, atol=0, rtol=0)
+    torch.testing.assert_close(actual[:, :, 1:], expected_head1, atol=0, rtol=0)
+
     graph = torch.cuda.CUDAGraph()
     # Prepared operands also exercise replay without rebuilding CPU metadata.
     direct = replace(
         prepared,
-        launch=require_attention_backend(prepared.context.key).bind_context(
+        launch=_backend.require_attention_backend(prepared.context.key).bind_context(
             replace(prepared.context, routes_per_query=0)
         ),
         query=replace(prepared.query, routes=prepared.query.routes[:, :, :0].contiguous()),
@@ -119,44 +120,46 @@ def test_skip_dense_routing_matches_materialized_routes(monkeypatch, sequence):
     direct.launch(direct.query, actual.transpose(1, 2))
     with torch.cuda.graph(graph):
         direct.launch(direct.query, actual.transpose(1, 2))
+    expected_graph = actual.clone()
     actual.fill_(float("nan"))
     graph.replay()
-    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+    torch.testing.assert_close(actual, expected_graph, atol=0, rtol=0)
 
 
 @pytest.mark.gpu
 @requires_sm120
 @pytest.mark.parametrize("coarse", [False, True])
-def test_two_warps_preserve_mixed_routes_dense_suffix_and_coarse(monkeypatch, coarse):
+def test_two_warps_preserve_mixed_routes_dense_suffix_and_coarse(coarse):
     operands, prepared = _prepared(8193, [0.25, 0.5, 1.0], sparse_query_blocks=80)
-    expected, actual = torch.empty_like(operands[0]), torch.empty_like(operands[0])
+    actual = torch.empty_like(operands[0])
     kwargs = {}
     if coarse:
         kwargs = {
             "coarse_output": torch.randn(1, 3, 129, 64, device="cuda"),
             "coarse_gate": torch.randn_like(operands[0]),
         }
-    with monkeypatch.context() as patch:
-        patch.setattr(policy, "select_sm120_attention_schedule", lambda *args, **kwargs: (64, 4))
-        prepared.launch(prepared.query, expected.transpose(1, 2), **kwargs)
     prepared.launch(prepared.query, actual.transpose(1, 2), **kwargs)
-    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+    coarse_terms = (kwargs["coarse_output"], kwargs["coarse_gate"]) if coarse else None
+    _assert_sampled_matches_fp64(prepared, actual, (0, 79, 80, 128), coarse=coarse_terms)
 
 
 @pytest.mark.gpu
 @requires_sm120
-def test_large_tile_preserves_odd_query_ranges_and_output_guards(monkeypatch):
+def test_large_tile_preserves_odd_query_ranges_and_output_guards():
     sequence = 32833
     operands, prepared = _prepared(sequence, [1.0, 1.0])
-    expected = torch.empty_like(operands[0])
-    with monkeypatch.context() as patch:
-        patch.setattr(policy, "select_sm120_attention_schedule", lambda *args, **kwargs: (64, 4))
-        prepared.launch(prepared.query, expected.transpose(1, 2))
+    sparse_blocks = sequence // 64
+    expected = SparsePiperAttention([1.0, 1.0])(*operands, sparse_key_blocks=sparse_blocks)
+    expected_head0 = SparsePiperAttention([1.0, 0.5])(*operands, sparse_key_blocks=sparse_blocks)[
+        :, :, :1
+    ]
+    torch.testing.assert_close(expected[:, :, :1], expected_head0, atol=0, rtol=0)
+
     context = replace(prepared.context, routes_per_query=0)
     routes = prepared.query.routes[:, :, :0].contiguous()
     direct = replace(
         prepared,
-        launch=require_attention_backend(prepared.context.key).bind_context(context),
+        launch=_backend.require_attention_backend(prepared.context.key).bind_context(context),
         query=replace(prepared.query, routes=routes),
     )
     rows = sequence - 64
@@ -167,7 +170,7 @@ def test_large_tile_preserves_odd_query_ranges_and_output_guards(monkeypatch):
 
     local = replace(
         direct,
-        query=_prepare_sparse_piper_query_from_quantized(
+        query=_prepared_mod._prepare_sparse_piper_query_from_quantized(
             prepared.query.data[:, :, 64:].contiguous(),
             prepared.query.scale[:, :, 2:].contiguous(),
             routes[:, 1:].contiguous(),
@@ -182,21 +185,25 @@ def test_large_tile_preserves_odd_query_ranges_and_output_guards(monkeypatch):
 
 @pytest.mark.gpu
 @requires_sm120
-def test_large_tile_preserves_internally_padded_blocks(monkeypatch):
+def test_large_tile_preserves_internally_padded_blocks():
     sequence = 32832
     lengths = torch.full((sequence // 64,), 64, device="cuda", dtype=torch.int32)
     lengths[::3] = 17
     lengths[-1] = 51
-    operands, prepared = _prepared(sequence, [1.0, 1.0], block_lengths=lengths)
-    expected = torch.empty_like(operands[0])
-    with monkeypatch.context() as patch:
-        patch.setattr(policy, "select_sm120_attention_schedule", lambda *args, **kwargs: (64, 4))
-        prepared.launch(prepared.query, expected.transpose(1, 2))
+    operands, _ = _prepared(sequence, [1.0, 1.0], block_lengths=lengths)
+    sparse_blocks = sequence // 64
     actual = SparsePiperAttention([1.0, 1.0])(
-        *operands, sparse_key_blocks=sequence // 64, block_lengths=lengths
+        *operands, sparse_key_blocks=sparse_blocks, block_lengths=lengths
     )
+    expected_head0 = SparsePiperAttention([1.0, 0.5])(
+        *operands, sparse_key_blocks=sparse_blocks, block_lengths=lengths
+    )[:, :, :1]
+    expected_head1 = SparsePiperAttention([0.5, 1.0])(
+        *operands, sparse_key_blocks=sparse_blocks, block_lengths=lengths
+    )[:, :, 1:]
     valid = torch.arange(sequence, device="cuda") % 64 < lengths.repeat_interleave(64)
-    torch.testing.assert_close(actual[:, valid], expected[:, valid], atol=0, rtol=0)
+    torch.testing.assert_close(actual[:, valid, :1], expected_head0[:, valid], atol=0, rtol=0)
+    torch.testing.assert_close(actual[:, valid, 1:], expected_head1[:, valid], atol=0, rtol=0)
 
 
 @pytest.mark.gpu
@@ -225,7 +232,7 @@ def test_d128_chunked_value_mean_and_dense_suffix_match_fp64(sequence, coarse):
     prepared.launch(prepared.query, output.transpose(1, 2), **kwargs)
     coarse_terms = (kwargs["coarse_output"], kwargs["coarse_gate"]) if coarse else None
     sampled = sorted({0, sparse_query_blocks - 1, sparse_query_blocks, query_blocks - 1})
-    _assert_sampled_d128_matches_fp64(prepared, output, sampled, coarse=coarse_terms)
+    _assert_sampled_matches_fp64(prepared, output, sampled, coarse=coarse_terms)
 
     rows = sequence - 64
     guarded = torch.full((1, rows + 2, heads, 128), 123.0, device="cuda", dtype=torch.bfloat16)
@@ -241,7 +248,7 @@ def test_d128_chunked_value_mean_and_dense_suffix_match_fp64(sequence, coarse):
         **window_kwargs,
     )
     window_coarse = (kwargs["coarse_output"], kwargs["coarse_gate"]) if coarse else None
-    _assert_sampled_d128_matches_fp64(
+    _assert_sampled_matches_fp64(
         prepared,
         torch.cat((output[:, :64], guarded[:, 1:-1]), dim=1),
         [block for block in sampled if block >= 1],
@@ -262,7 +269,7 @@ def _assert_manual_d128_routes_match_fp64(
     value_mean[0, 0, selected] = torch.randn(
         (route_count, 128), device="cuda", dtype=torch.bfloat16, generator=generator
     )
-    context = _prepare_sparse_piper_context_from_quantized(
+    context = _prepared_mod._prepare_sparse_piper_context_from_quantized(
         torch.randint(
             -31, 32, (1, 1, sequence, 128), device="cuda", dtype=torch.int8, generator=generator
         ),
@@ -291,7 +298,7 @@ def _assert_manual_d128_routes_match_fp64(
         logical_sequence_length=sequence,
     )
     routes = torch.tensor(selected, device="cuda", dtype=torch.uint16).expand(1, 1, route_count)
-    query = _prepare_sparse_piper_query_from_quantized(
+    query = _prepared_mod._prepare_sparse_piper_query_from_quantized(
         torch.randint(
             -31, 32, (1, 1, 64, 128), device="cuda", dtype=torch.int8, generator=generator
         ),
@@ -299,8 +306,8 @@ def _assert_manual_d128_routes_match_fp64(
         routes.contiguous(),
         context,
     )
-    manual_prepared = _PreparedSparsePiperAttention(
-        require_attention_backend(context.key).bind_context(context), query
+    manual_prepared = _prepared_mod._PreparedSparsePiperAttention(
+        _backend.require_attention_backend(context.key).bind_context(context), query
     )
     manual_output = torch.empty((1, 1, 64, 128), device="cuda", dtype=torch.bfloat16)
     manual_prepared.launch(manual_prepared.query, manual_output)
@@ -324,7 +331,7 @@ def test_d128_padded_blocks_and_unselected_value_means_match_fp64():
     )
     output = torch.empty_like(operands[0])
     prepared.launch(prepared.query, output.transpose(1, 2))
-    _assert_sampled_d128_matches_fp64(prepared, output, (0, 17, tiles - 1))
+    _assert_sampled_matches_fp64(prepared, output, (0, 17, tiles - 1))
 
     generator = torch.Generator(device="cuda").manual_seed(911)
     for selected in ([3, 7, 15, 22, 31], list(range(1, 35))):
@@ -351,7 +358,7 @@ def test_d128_output_dtypes_and_cuda_graph_match_fp64(dtype):
         (1, prepared.query.data.shape[1], sequence, 128), device="cuda", dtype=dtype
     )
     prepared.launch(prepared.query, output)
-    _assert_sampled_d128_matches_fp64(prepared, output.transpose(1, 2), (0, 16, 32))
+    _assert_sampled_matches_fp64(prepared, output.transpose(1, 2), (0, 16, 32))
 
     replayed = torch.empty_like(output)
     graph = torch.cuda.CUDAGraph()

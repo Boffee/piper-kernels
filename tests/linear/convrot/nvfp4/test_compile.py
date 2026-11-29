@@ -9,14 +9,13 @@ from _accelerators import (
     exact_sm120_available,
 )
 from _compile_capture import TargetCapturePass
+from _oracles import nvfp4_scale_shape, rotate_groups
 from torch._inductor.decomposition import select_decomp_table
 from torch.fx.experimental.proxy_tensor import make_fx
 from torch.nn import functional as F  # noqa: N812
 
 from piper_kernels import compile_options
-from piper_kernels.weights.convrot._rotation import rotate_groups
 from piper_kernels.weights.convrot.nvfp4 import ConvRotNVFP4Tensor
-from piper_kernels.weights.nvfp4 import _layout as nvfp4_layout
 
 
 def _placeholder(graph: torch.fx.Graph, name: str, value: torch.Tensor) -> torch.fx.Node:
@@ -64,7 +63,7 @@ def _operands(
         graph,
         "scale",
         torch.empty(
-            nvfp4_layout.scale_shape(128, input_features),
+            nvfp4_scale_shape(128, input_features),
             dtype=torch.float8_e4m3fn,
             device="meta",
         ),
@@ -349,9 +348,7 @@ def test_cuda_compile_shares_three_projections(dynamic: bool, group_size: int) -
 @pytest.mark.parametrize("dynamic", [False, True])
 def test_pass_folds_gelu_tanh_input_for_convrot_nvfp4(group_size: int, dynamic: bool) -> None:
     qdata = torch.empty(128, 128, dtype=torch.uint8, device="meta")
-    scale = torch.empty(
-        nvfp4_layout.scale_shape(128, 256), dtype=torch.float8_e4m3fn, device="meta"
-    )
+    scale = torch.empty(nvfp4_scale_shape(128, 256), dtype=torch.float8_e4m3fn, device="meta")
     global_scale = torch.empty((), device="meta")
     act_scale = None if dynamic else torch.empty((), device="meta")
     weight = ConvRotNVFP4Tensor(

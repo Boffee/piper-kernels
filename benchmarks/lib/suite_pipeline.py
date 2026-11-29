@@ -11,7 +11,6 @@ from __future__ import annotations
 import importlib.util
 import uuid
 from functools import partial
-from types import ModuleType
 from typing import TYPE_CHECKING, Any, cast
 
 import torch
@@ -36,12 +35,6 @@ if TYPE_CHECKING:
     from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
 
 _GROUP_SIZE = 64
-
-
-def _linear_backend() -> ModuleType:
-    from piper_kernels.linear.convrot.int8 import _backend as linear_backend
-
-    return linear_backend
 
 
 def _projection(
@@ -164,11 +157,8 @@ class Pipeline(torch.nn.Module):
         )
         from piper_kernels.linear.convrot.int8 import _ops
 
-        linear_backend = _linear_backend()
-
-        qw, kw, vw, ow = (
-            cast("ConvRotInt8Tensor", layer.weight)
-            for layer in (self.query, self.key, self.value, self.output)
+        qw, kw, vw = (
+            cast("ConvRotInt8Tensor", layer.weight) for layer in (self.query, self.key, self.value)
         )
         data, scale = _ops.prepare_input(hidden, _GROUP_SIZE)
         if self.keep_ratio is None:
@@ -285,12 +275,9 @@ class Pipeline(torch.nn.Module):
                 output_dtype=self.dtype,
             )
         del q, k, v
-        return linear_backend.require_linear_backend(attended).linear(
+        return F.linear(
             attended.reshape(hidden.shape[0], hidden.shape[1], self.heads * self.head_dim),
-            ow.qdata,
-            ow.scale,
-            None,
-            _GROUP_SIZE,
+            self.output.weight,
         )
 
 
@@ -354,8 +341,7 @@ def _unsupported_reason(case: PipelineCase, device: torch.device) -> str | None:
         return "sparse pipeline requires 1 through 65536 complete K64 prefix blocks"
     from piper_kernels.fusions.convrot_int8_piper import _backend as dense_backend
     from piper_kernels.fusions.convrot_int8_sparse_piper import _backend as sparse_backend
-
-    linear_backend = _linear_backend()
+    from piper_kernels.linear.convrot.int8 import _backend as linear_backend
 
     probe = torch.empty(0, device=device)
     backend = dense_backend if case.keep_ratio is None else sparse_backend

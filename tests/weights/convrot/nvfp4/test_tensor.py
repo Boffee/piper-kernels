@@ -6,17 +6,21 @@ import pytest
 import torch
 from _accelerators import exact_sm120_available
 from _compile_capture import TargetCapturePass
+from _oracles import (
+    nvfp4_linear_prepared,
+    nvfp4_scale_shape,
+    per_tensor_amax_to_scale,
+    prepare_nvfp4_input,
+    rotate_groups,
+)
 from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.nn import functional as F  # noqa: N812
 
 from piper_kernels import compile_options
 from piper_kernels.linear.convrot.nvfp4 import convrot_nvfp4_linear
-from piper_kernels.linear.nvfp4 import _ops as nvfp4_ops
 from piper_kernels.linear.nvfp4 import reference as nvfp4_reference
-from piper_kernels.weights.convrot._rotation import rotate_groups
 from piper_kernels.weights.convrot.nvfp4 import ConvRotNVFP4Tensor
 from piper_kernels.weights.nvfp4 import NVFP4ActQuant, PiperNVFP4Tensor
-from piper_kernels.weights.nvfp4 import _layout as nvfp4_layout
 
 
 def _act_quant(dynamic: bool) -> NVFP4ActQuant:
@@ -33,7 +37,7 @@ def _meta_weight(*, group_size: int = 16) -> ConvRotNVFP4Tensor:
             device="meta",
         ),
         torch.empty(
-            nvfp4_layout.scale_shape(output_features, input_features),
+            nvfp4_scale_shape(output_features, input_features),
             dtype=torch.float8_e4m3fn,
             device="meta",
         ),
@@ -92,7 +96,7 @@ def test_from_hp_matches_explicit_rotation_and_quantization(group_size: int) -> 
     torch.manual_seed(610 + group_size)
     logical_weight = torch.randn(128, 256, dtype=torch.bfloat16)
     rotated_weight = rotate_groups(logical_weight.float(), group_size)
-    per_tensor_scale = nvfp4_layout.per_tensor_amax_to_scale(rotated_weight.abs().amax())
+    per_tensor_scale = per_tensor_amax_to_scale(rotated_weight.abs().amax())
     activation_scale = torch.tensor(0.5)
 
     weight = ConvRotNVFP4Tensor.from_hp(
@@ -125,7 +129,7 @@ def test_from_hp_computes_global_scale_in_the_rotated_basis() -> None:
     torch.manual_seed(874)
     logical_weight = torch.randn(128, 256, dtype=torch.bfloat16)
     rotated_weight = rotate_groups(logical_weight.float(), 64)
-    expected_scale = nvfp4_layout.per_tensor_amax_to_scale(rotated_weight.float().abs().amax())
+    expected_scale = per_tensor_amax_to_scale(rotated_weight.float().abs().amax())
 
     weight = ConvRotNVFP4Tensor.from_hp(
         logical_weight,
@@ -194,7 +198,7 @@ def test_device_and_dtype_copies_preserve_wrapper_and_group_size() -> None:
     source = ConvRotNVFP4Tensor(
         torch.empty(128, 128, dtype=torch.uint8),
         torch.empty(
-            nvfp4_layout.scale_shape(128, 256),
+            nvfp4_scale_shape(128, 256),
             dtype=torch.float8_e4m3fn,
         ),
         16,
@@ -376,9 +380,9 @@ def test_addmm_updates_rotated_storage_in_place(
     expected = PiperNVFP4Tensor.from_hp(
         expected_dense,
         block_size=weight.block_size,
-        per_tensor_scale=nvfp4_layout.per_tensor_amax_to_scale(
-            expected_dense.abs().amax()
-        ).clamp_min(torch.finfo(torch.float32).tiny),
+        per_tensor_scale=per_tensor_amax_to_scale(expected_dense.abs().amax()).clamp_min(
+            torch.finfo(torch.float32).tiny
+        ),
         act_per_tensor_scale=weight.act_per_tensor_scale,
         is_swizzled_scales=weight.is_swizzled_scales,
         act_quant=weight.act_quant,
@@ -415,9 +419,9 @@ def test_add_updates_rotated_storage_in_place(group_size: int, beta: float, alph
     expected = PiperNVFP4Tensor.from_hp(
         expected_dense,
         block_size=weight.block_size,
-        per_tensor_scale=nvfp4_layout.per_tensor_amax_to_scale(
-            expected_dense.abs().amax()
-        ).clamp_min(torch.finfo(torch.float32).tiny),
+        per_tensor_scale=per_tensor_amax_to_scale(expected_dense.abs().amax()).clamp_min(
+            torch.finfo(torch.float32).tiny
+        ),
         act_per_tensor_scale=weight.act_per_tensor_scale,
         is_swizzled_scales=weight.is_swizzled_scales,
         act_quant=weight.act_quant,
@@ -652,9 +656,7 @@ def _cuda_case(
     input = torch.randn(257, 256, device="cuda", dtype=torch.bfloat16)  # noqa: A001
     logical_weight = torch.randn(128, 256, device="cuda", dtype=torch.bfloat16)
     rotated_input = rotate_groups(input, group_size)
-    activation_scale = (
-        None if dynamic else nvfp4_layout.per_tensor_amax_to_scale(rotated_input.abs().amax())
-    )
+    activation_scale = None if dynamic else per_tensor_amax_to_scale(rotated_input.abs().amax())
     weight = ConvRotNVFP4Tensor.from_hp(
         logical_weight,
         group_size=group_size,
@@ -680,12 +682,12 @@ def test_cuda_linear_matches_materialized_rotation(
     activation = activation.to(dtype)
     weight = weight.to(dtype)
     rotated_input = rotate_groups(activation.float(), group_size)
-    prepared_input = nvfp4_ops._prepare_compiled(
+    prepared_input = prepare_nvfp4_input(
         rotated_input,
         weight.act_per_tensor_scale,
         dynamic,
     )
-    expected = nvfp4_ops._execute_prepared(
+    expected = nvfp4_linear_prepared(
         *prepared_input,
         weight.qdata,
         weight.scale,

@@ -1,5 +1,6 @@
 """Quantized dense Q keeps metadata validation and native attention semantics."""
 
+import sys
 from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from unittest.mock import Mock
@@ -22,6 +23,8 @@ from piper_kernels.attention.piper_attention._nvidia import triton as nvidia
 
 class _NoTensorOperations(TorchDispatchMode):
     def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        if func is torch.ops.piper_kernels.piper_attention_from_quantized_query.default:
+            return func(*args, **(kwargs or {}))
         raise AssertionError(f"metadata validation performed {func}")
 
 
@@ -90,8 +93,20 @@ def test_metadata_validation_accepts_ragged_gqa_without_tensor_operations(
             granularity=granularity,
         )
     with _forbid_runtime(monkeypatch), _NoTensorOperations():
-        shape = dispatch._validate_quantized_query(*operands)
-    assert shape == (2, 6, 65, 64)
+        assert dispatch._validate_quantized_query(*operands) == (2, 6, 65, 64)
+    with FakeTensorMode() if device != "meta" else nullcontext():
+        fake_operands = _inputs(
+            device=device,
+            dtype=dtype,
+            key_length=65 if causal else 97,
+            causal=causal,
+            granularity=granularity,
+        )
+        with _forbid_runtime(monkeypatch):
+            output = torch.ops.piper_kernels.piper_attention_from_quantized_query.default(
+                *fake_operands
+            )
+    assert output.shape == (2, 6, 65, 64)
 
 
 @pytest.mark.parametrize("device", ["cpu", "meta", "cuda:0"])
@@ -113,7 +128,7 @@ def test_registered_fake_boundary_does_not_select_or_prepare_a_backend(monkeypat
     with FakeTensorMode():
         operands = _inputs(device="cuda:0")
         with _forbid_runtime(monkeypatch):
-            output = dispatch._piper_attention_from_quantized_query_op(*operands)
+            output = torch.ops.piper_kernels.piper_attention_from_quantized_query.default(*operands)
     assert isinstance(output, FakeTensor)
     assert output.shape == (2, 6, 65, 64)
     assert output.dtype is torch.bfloat16
@@ -228,7 +243,7 @@ def test_malformed_metadata_rejected_before_device_or_tensor_operations(  # noqa
         _NoTensorOperations(),
         pytest.raises((ValueError, TypeError)),
     ):
-        dispatch._piper_attention_from_quantized_query_fake(*operands)
+        torch.ops.piper_kernels.piper_attention_from_quantized_query.default(*operands)
 
 
 @pytest.mark.parametrize("query_length", [0, -1, 129, True, 65.0])
@@ -238,9 +253,9 @@ def test_invalid_logical_length_rejected_without_tensor_operations(monkeypatch, 
     with (
         _forbid_runtime(monkeypatch),
         _NoTensorOperations(),
-        pytest.raises((ValueError, TypeError)),
+        pytest.raises((ValueError, TypeError, RuntimeError)),
     ):
-        dispatch._piper_attention_from_quantized_query_fake(*operands)
+        torch.ops.piper_kernels.piper_attention_from_quantized_query.default(*operands)
 
 
 @pytest.mark.parametrize("operand", [1, 2, 3])
@@ -280,8 +295,12 @@ def test_select_qk_quantization_follows_the_target_plans(target, granularity):
 
 
 @pytest.mark.parametrize("architecture", ["gfx1200", "gfx1201", "gfx1100", "gfx942"])
-def test_native_amd_target_gate(architecture):
+@pytest.mark.parametrize("platform", ["linux", "win32", "darwin"])
+def test_native_amd_target_gate(monkeypatch, architecture, platform):
+    monkeypatch.setattr(sys, "platform", platform)
     target = AcceleratorTarget("hip", architecture)
+    expected = platform in ("linux", "win32") and architecture in ("gfx1200", "gfx1201")
+    assert dispatch.supports_quantized_query(target) is expected
     assert dispatch.supports_quantized_query(target) is _backend.supports_amd_target(target)
 
 
@@ -323,7 +342,7 @@ def test_mismatched_scale_granularity_fails_before_kv_preparation(
 
 def test_empty_batch_returns_output_without_a_backend_probe(monkeypatch):
     with _forbid_runtime(monkeypatch):
-        cpu_output = dispatch._piper_attention_from_quantized_query_op(
+        cpu_output = torch.ops.piper_kernels.piper_attention_from_quantized_query.default(
             *_inputs(device="cpu", batch=0)
         )
         assert cpu_output.shape == (0, 6, 65, 64)
@@ -381,7 +400,7 @@ def test_native_quantized_query_matches_regular_dense_attention(
     scale = 0.17
     with torch.no_grad():
         query_int8, query_scale = _quantized_query(query, scale)
-        actual = dispatch._piper_attention_from_quantized_query_op(
+        actual = torch.ops.piper_kernels.piper_attention_from_quantized_query.default(
             query_int8, query_scale, key, value, query_length, causal
         )
         expected = piper_attention(query, key, value, scale=scale, is_causal=causal)
@@ -402,7 +421,7 @@ def test_causal_d128_quantized_storage_across_descriptor_threshold(query_length,
     value = torch.randn_like(key)
     with torch.no_grad():
         query_int8, query_scale = _quantized_query(query, 128**-0.5)
-        actual = dispatch._piper_attention_from_quantized_query_op(
+        actual = torch.ops.piper_kernels.piper_attention_from_quantized_query.default(
             query_int8, query_scale, key, value, query_length, True
         )
         expected = piper_attention(query, key, value, is_causal=True)
@@ -418,12 +437,12 @@ def test_native_query_padding_does_not_contribute_to_real_rows():
     key = torch.randn(2, 2, 97, 128, device="cuda", dtype=query.dtype)
     value = torch.randn_like(key)
     query_int8, query_scale = _quantized_query(query, 128**-0.5)
-    expected = dispatch._piper_attention_from_quantized_query_op(
+    expected = torch.ops.piper_kernels.piper_attention_from_quantized_query.default(
         query_int8, query_scale, key, value, 65, False
     )
     query_int8[:, :, 65:].fill_(127)
     query_scale[:, :, 65 if _granularity() == "per_thread" else 3 :].fill_(float("nan"))
-    actual = dispatch._piper_attention_from_quantized_query_op(
+    actual = torch.ops.piper_kernels.piper_attention_from_quantized_query.default(
         query_int8, query_scale, key, value, 65, False
     )
     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
@@ -437,7 +456,7 @@ def test_quantized_boundary_reuses_one_dynamic_fullgraph(causal):
     capture = TargetCapturePass()
 
     def attention(query, scale, key, value, query_length):
-        return dispatch._piper_attention_from_quantized_query_op(
+        return torch.ops.piper_kernels.piper_attention_from_quantized_query.default(
             query, scale, key, value, query_length, causal
         )
 
@@ -476,7 +495,7 @@ def test_quantized_boundary_graph_capture_recomputes_live_kv_and_query(causal):
     stream.wait_stream(torch.cuda.current_stream())
 
     def run():
-        return dispatch._piper_attention_from_quantized_query_op(
+        return torch.ops.piper_kernels.piper_attention_from_quantized_query.default(
             query_int8, query_scale, key, value, 65, causal
         )
 

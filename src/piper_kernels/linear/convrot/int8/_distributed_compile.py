@@ -13,11 +13,11 @@ from collections.abc import Sequence
 from typing import cast
 
 import torch
-from torch.fx.experimental.symbolic_shapes import statically_known_true
 from torch.fx.node import Argument
 
 from piper_kernels._distributed import _fx as distributed_fx
-from piper_kernels.linear import _preparation_sharing as preparation_sharing
+from piper_kernels._fx import same_dimension
+from piper_kernels.compiler import node_tensor_metadata
 
 from . import _compile_fx
 
@@ -66,15 +66,15 @@ def _reconstruct_full_sequence(
     gathered_scale: torch.fx.Node,
     all_gather_match: distributed_fx.SequenceAllGatherMatch,
 ) -> tuple[torch.fx.Node, torch.fx.Node]:
-    output_val = preparation_sharing.tensor_metadata(all_gather_match.output_node)
+    output_val = node_tensor_metadata(all_gather_match.output_node)
     assert output_val is not None
     batch, full_sequence, hidden = output_val.shape
-    local_val = preparation_sharing.tensor_metadata(all_gather_match.input_node)
+    local_val = node_tensor_metadata(all_gather_match.input_node)
     assert local_val is not None
     full_qdata_val = local_val.new_empty((batch, full_sequence, hidden), dtype=torch.int8)
     full_scale_val = local_val.new_empty((batch, full_sequence), dtype=torch.float32)
 
-    if all_gather_match.split_node is None and statically_known_true(batch == 1):
+    if all_gather_match.split_node is None and same_dimension(batch, 1):
         assert all_gather_match.full_sequence_arg is not None
         shape_arg = all_gather_match.output_node.args[1]
         assert isinstance(shape_arg, (list, tuple))
@@ -142,7 +142,7 @@ def _fold_one_quantized_all_gather(graph: torch.fx.Graph, node: torch.fx.Node) -
         return False
     qdata_users, scale_users = outputs
 
-    local_input_val = preparation_sharing.tensor_metadata(all_gather_match.input_node)
+    local_input_val = node_tensor_metadata(all_gather_match.input_node)
     assert local_input_val is not None
     with graph.inserting_before(insert_point):
         local_qdata, local_scale, _ = _compile_fx.emit_prepared_input(

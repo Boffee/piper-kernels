@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import torch
 
+from piper_kernels.compiler import node_tensor_metadata
 from piper_kernels.linear import _input_activation_compile as input_activation_compile
 from piper_kernels.linear import _preparation_sharing as preparation_sharing
 
@@ -47,8 +48,8 @@ class _PreparationRule:
         if bound is None:
             return None
 
-        input_value = preparation_sharing.tensor_metadata(bound.input)
-        weight_qdata_value = preparation_sharing.tensor_metadata(bound.weight_qdata)
+        input_value = node_tensor_metadata(bound.input)
+        weight_qdata_value = node_tensor_metadata(bound.weight_qdata)
         if (
             input_value is None
             or input_value.ndim == 0
@@ -74,7 +75,7 @@ class _PreparationRule:
     ) -> _PreparedInputNodes:
         bound = _compile_fx.BoundLinearNodes.from_call(first)
         assert bound is not None
-        input_value = preparation_sharing.tensor_metadata(bound.input)
+        input_value = node_tensor_metadata(bound.input)
         assert input_value is not None
         return _compile_fx.emit_prepared_input(
             graph,
@@ -116,7 +117,7 @@ def _fold_gelu_tanh_inputs(graph: torch.fx.Graph) -> bool:
         if gelu is None:
             continue
         source, logical_dtype = gelu
-        weight_value = preparation_sharing.tensor_metadata(bound.weight_qdata)
+        weight_value = node_tensor_metadata(bound.weight_qdata)
         if weight_value is None or weight_value.ndim != 2:
             continue
         if not input_activation_compile.valid_gelu_tanh_input(
@@ -125,7 +126,7 @@ def _fold_gelu_tanh_inputs(graph: torch.fx.Graph) -> bool:
             input_features=weight_value.shape[1],
         ):
             continue
-        source_value = preparation_sharing.tensor_metadata(source)
+        source_value = node_tensor_metadata(source)
         assert source_value is not None
         with graph.inserting_before(node):
             prepared = _compile_fx.emit_prepared_input(

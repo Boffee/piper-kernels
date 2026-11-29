@@ -10,18 +10,12 @@ from torch._library.fake_class_registry import FakeScriptObject
 from torch.fx.experimental.symbolic_shapes import guard_or_false
 from torch.fx.node import Argument
 
+from piper_kernels import _fx as fx
 from piper_kernels.attention.kernels.sparse_piper import layout as sparse_layout
 from piper_kernels.attention.kernels.sparse_piper.layout import SUPPORTED_HEAD_DIMS
 from piper_kernels.attention.sparse_piper_attention import _contracts as _dtype
 from piper_kernels.attention.sparse_piper_attention._contracts import _SparsePiperRatioProfile
-from piper_kernels.linear import _compile_fx as linear_fx
-from piper_kernels.linear import _preparation_sharing as preparation_sharing
-from piper_kernels.linear._compile_fx import (
-    ordered_tuple_output_producer as ordered_tuple_output_producer,  # noqa: PLC0414 - shared export
-)
-from piper_kernels.linear._compile_fx import (
-    same_dimension as same_dimension,  # noqa: PLC0414 - shared export
-)
+from piper_kernels.compiler import bind_arguments, bind_call, node_tensor_metadata
 
 from . import _projected_qk_compile as projected_qk_compile
 from ._projected_qk_compile import (
@@ -151,18 +145,18 @@ def optional_tensor_metadata(value: object) -> tuple[bool, torch.Tensor | None]:
     """Validate an optional FX node operand and return its fake-tensor metadata."""
     if value is None:
         return True, None
-    metadata = linear_fx.node_tensor_metadata(value)
+    metadata = node_tensor_metadata(value)
     return metadata is not None, metadata
 
 
 def view_shape_argument(node: torch.fx.Node) -> Argument:
     """Return the bound shape/size argument of a view node or its static metadata shape."""
-    bound = linear_fx.bind_arguments(node)
+    bound = bind_arguments(node)
     if bound is not None:
         for key in ("shape", "size"):
             if key in bound:
                 return bound[key]
-    value = preparation_sharing.tensor_metadata(node)
+    value = node_tensor_metadata(node)
     assert value is not None
     return tuple(value.shape)
 
@@ -223,7 +217,7 @@ def _same_shape_arg(left: Argument, right: Argument) -> bool:
     if not isinstance(left, (list, tuple)) or not isinstance(right, (list, tuple)):
         return False
     return len(left) == len(right) and all(
-        linear_fx.same_argument(a, b) for a, b in zip(left, right, strict=True)
+        fx.same_argument(a, b) for a, b in zip(left, right, strict=True)
     )
 
 
@@ -241,7 +235,7 @@ def match_sparse_piper_projection(  # noqa: PLR0911, PLR0912
     if node.op == "call_function" and node.target is sparse_attention_op:
         fine_node = node
     elif node.op == "call_function" and node.target is _aten.add.Tensor:
-        add_args = linear_fx.binary_args(node, _aten.add.Tensor)
+        add_args = fx.binary_args(node, _aten.add.Tensor)
         if add_args is None:
             return None
         for fine_cand, coarse_cand in (add_args, add_args[::-1]):
@@ -259,7 +253,7 @@ def match_sparse_piper_projection(  # noqa: PLR0911, PLR0912
     if fine_node is None:
         return None
 
-    fine_bound = linear_fx.bind_call(fine_node, sparse_attention_op)
+    fine_bound = bind_call(fine_node, sparse_attention_op)
     if fine_bound is None:
         return None
     force_tile_ids = fine_bound.get("force_tile_ids")
@@ -279,7 +273,7 @@ def match_sparse_piper_projection(  # noqa: PLR0911, PLR0912
 
     expected_consumers = {fine_node}
     if coarse_node is not None:
-        coarse_bound = linear_fx.bind_call(coarse_node, coarse_residual_op)
+        coarse_bound = bind_call(coarse_node, coarse_residual_op)
         if (
             coarse_bound is None
             or coarse_bound["query"] is not query
@@ -300,7 +294,7 @@ def match_sparse_piper_projection(  # noqa: PLR0911, PLR0912
     expected_users = len(expected_consumers)
     q_rope = projected_qk_compile.match_normalized_rope(query, expected_users=expected_users)
     k_rope = projected_qk_compile.match_normalized_rope(key, expected_users=expected_users)
-    v_reshape = linear_fx.bind_call(value, _aten.reshape.default)
+    v_reshape = bind_call(value, _aten.reshape.default)
     if q_rope is None or k_rope is None or v_reshape is None:
         return None
     v_proj = v_reshape["self"]
@@ -310,8 +304,8 @@ def match_sparse_piper_projection(  # noqa: PLR0911, PLR0912
         or q_rope.cos is not k_rope.cos
         or q_rope.sin is not k_rope.sin
         or q_rope.activation_dtype is not k_rope.activation_dtype
-        or not linear_fx.same_argument(q_rope.rotary_dim, k_rope.rotary_dim)
-        or not linear_fx.same_argument(q_rope.half_rotary_dim, k_rope.half_rotary_dim)
+        or not fx.same_argument(q_rope.rotary_dim, k_rope.rotary_dim)
+        or not fx.same_argument(q_rope.half_rotary_dim, k_rope.half_rotary_dim)
         or not _same_shape_arg(q_rope.shape, k_rope.shape)
         or not _same_shape_arg(q_rope.shape, v_reshape["shape"])
     ):
@@ -355,7 +349,7 @@ def match_reshaped_quantized_attention(
     """Anchor-match ``quantized_sparse_piper_attention -> reshape``."""
     if not isinstance(reshape_node, torch.fx.Node) or len(reshape_node.users) != 1:
         return None
-    reshape_bound = linear_fx.bind_call(reshape_node, _aten.reshape.default)
+    reshape_bound = bind_call(reshape_node, _aten.reshape.default)
     if reshape_bound is None:
         return None
     attention_node = reshape_bound["self"]
@@ -367,7 +361,7 @@ def match_reshaped_quantized_attention(
         or len(attention_node.users) != 1
     ):
         return None
-    attention_args = linear_fx.bind_arguments(attention_node)
+    attention_args = bind_arguments(attention_node)
     if attention_args is None:
         return None
     coarse_gate = attention_args.get("coarse_gate")
@@ -401,11 +395,8 @@ def valid_sparse_piper_coarse_residual(matched: SparsePiperProjectionMatch) -> b
     """Validate projection-independent operands for a matched coarse residual."""
     if matched.routing_mode != matched.coarse_routing_mode:
         return False
-    gate_node = matched.coarse_gate
-    if not isinstance(gate_node, torch.fx.Node):
-        return False
-    gate = preparation_sharing.tensor_metadata(gate_node)
-    output = preparation_sharing.tensor_metadata(matched.output_node)
+    gate = node_tensor_metadata(matched.coarse_gate)
+    output = node_tensor_metadata(matched.output_node)
     coarse_scale = projected_qk_compile.positive_float(matched.coarse_scale)
     sparse_key_blocks = integer_scalar_metadata(matched.sparse_key_blocks)
     coarse_key_blocks = integer_scalar_metadata(matched.coarse_key_blocks)
@@ -417,11 +408,7 @@ def valid_sparse_piper_coarse_residual(matched: SparsePiperProjectionMatch) -> b
         and gate.dtype is output.dtype
         and gate.device == output.device
         and gate.stride(-1) == 1
-        and len(gate.shape) == len(output.shape)
-        and all(
-            same_dimension(gate_dim, out_dim)
-            for gate_dim, out_dim in zip(gate.shape, output.shape, strict=True)
-        )
+        and fx.same_shape(gate.shape, output.shape)
         and coarse_scale is not None
         and sparse_key_blocks is not None
         and coarse_key_blocks is not None
@@ -477,7 +464,7 @@ def emit_quantized_sparse_piper_attention(
 
 def attention_head_dim(output_node: torch.fx.Node) -> int | None:
     """Read the supported head width from the semantic attention output."""
-    output = preparation_sharing.tensor_metadata(output_node)
+    output = node_tensor_metadata(output_node)
     if output is None or output.ndim != 4:
         return None
     head_dim = static_int(output.shape[-1])
@@ -496,7 +483,7 @@ def valid_sparse_piper_attention(  # noqa: PLR0911
 ) -> bool:
     """Validate the projection-independent portion of a sparse Piper match."""
     shape = matched.attention_shape
-    output = preparation_sharing.tensor_metadata(matched.output_node)
+    output = node_tensor_metadata(matched.output_node)
     if (
         output is None
         or output.ndim != 4
@@ -512,14 +499,14 @@ def valid_sparse_piper_attention(  # noqa: PLR0911
     if (
         shape_batch is None
         or shape_sequence_length is None
-        or not same_dimension(shape_batch, batch)
-        or not same_dimension(shape_sequence_length, sequence_length)
+        or not fx.same_dimension(shape_batch, batch)
+        or not fx.same_dimension(shape_sequence_length, sequence_length)
         or static_int(shape[2]) != heads
         or static_int(shape[3]) != head_dim
         or output.dtype not in _dtype.SUPPORTED_DTYPES
         or output.device != device
-        or not same_dimension(output.shape[0], batch)
-        or not same_dimension(output.shape[1], sequence_length)
+        or not fx.same_dimension(output.shape[0], batch)
+        or not fx.same_dimension(output.shape[1], sequence_length)
         or tuple(output.shape[2:]) != (heads, head_dim)
         or (isinstance(sequence_length, int) and sequence_length < tile_rows)
     ):
@@ -569,9 +556,7 @@ def valid_sparse_piper_attention(  # noqa: PLR0911
         return False
     block_lengths_node = matched.block_lengths
     if block_lengths_node is not None:
-        if not isinstance(block_lengths_node, torch.fx.Node):
-            return False
-        block_lengths = preparation_sharing.tensor_metadata(block_lengths_node)
+        block_lengths = node_tensor_metadata(block_lengths_node)
         if (
             block_lengths is None
             or block_lengths.ndim != 1
@@ -579,7 +564,7 @@ def valid_sparse_piper_attention(  # noqa: PLR0911
             or block_lengths.device != device
             or block_lengths.layout is not torch.strided
             or not block_lengths.is_contiguous()
-            or not same_dimension(block_lengths.shape[0] * tile_rows, sequence_length)
+            or not fx.same_dimension(block_lengths.shape[0] * tile_rows, sequence_length)
         ):
             return False
     sparse_query_blocks_value = matched.sparse_query_blocks
@@ -615,13 +600,10 @@ def validate_reshaped_attention_output(
     reshaped_match: ReshapedQuantizedAttentionMatch,
 ) -> ValidatedAttentionOutput | None:
     """Validate format-independent metadata for one quantized attention output match."""
-    query_arg = reshaped_match.attention_args["query"]
-    if not isinstance(query_arg, torch.fx.Node):
-        return None
-    query = preparation_sharing.tensor_metadata(query_arg)
-    attention = preparation_sharing.tensor_metadata(reshaped_match.attention_node)
-    reshaped = preparation_sharing.tensor_metadata(reshaped_match.reshape_node)
-    projected = preparation_sharing.tensor_metadata(linear_node)
+    query = node_tensor_metadata(reshaped_match.attention_args["query"])
+    attention = node_tensor_metadata(reshaped_match.attention_node)
+    reshaped = node_tensor_metadata(reshaped_match.reshape_node)
+    projected = node_tensor_metadata(linear_node)
     if query is None or attention is None or reshaped is None or projected is None:
         return None
     shape = reshaped_match.attention_shape
@@ -646,14 +628,14 @@ def validate_reshaped_attention_output(
         return None
     input_features = heads * head_dim
     if (
-        not same_dimension(query.shape[0], batch)
+        not fx.same_dimension(query.shape[0], batch)
         or query.shape[1] != heads
         or query.shape[3] != head_dim
-        or not same_dimension(reshaped.shape[0], batch)
-        or not same_dimension(reshaped.shape[1], sequence_length)
+        or not fx.same_dimension(reshaped.shape[0], batch)
+        or not fx.same_dimension(reshaped.shape[1], sequence_length)
         or reshaped.shape[2] != input_features
-        or not same_dimension(projected.shape[0], batch)
-        or not same_dimension(projected.shape[1], sequence_length)
+        or not fx.same_dimension(projected.shape[0], batch)
+        or not fx.same_dimension(projected.shape[1], sequence_length)
         or any(
             value.device != query.device
             or value.layout is not torch.strided
@@ -675,13 +657,11 @@ def match_projected_query_producer(
     block_lengths: object,
 ) -> dict[str, Argument] | None:
     """Recover one shared quantized projected-Q producer matching routing and layout."""
-    producer = ordered_tuple_output_producer((query, query_scale, query_summary), target)
-    query_value = (
-        preparation_sharing.tensor_metadata(query) if isinstance(query, torch.fx.Node) else None
-    )
+    producer = fx.ordered_tuple_output_producer((query, query_scale, query_summary), target)
+    query_value = node_tensor_metadata(query)
     if producer is None or query_value is None or query_value.ndim != 4:
         return None
-    bound = linear_fx.bind_arguments(producer)
+    bound = bind_arguments(producer)
     if bound is None:
         return None
     head_dim = bound.get("head_dim")
@@ -700,7 +680,7 @@ def unwrap_reshaped_producer(value: object) -> torch.fx.Node | None:
         return None
     node = value
     while node.op == "call_function" and node.target in _SHAPE_ONLY_VIEW_TARGETS:
-        bound = linear_fx.bind_arguments(node)
+        bound = bind_arguments(node)
         if bound is None or not isinstance(bound.get("self"), torch.fx.Node):
             return None
         node = bound["self"]
@@ -761,9 +741,7 @@ __all__ = [
     "match_reshaped_quantized_attention",
     "match_sparse_piper_projection",
     "optional_tensor_metadata",
-    "ordered_tuple_output_producer",
     "replace_matched_nodes",
-    "same_dimension",
     "sparse_projection_metadata",
     "static_int",
     "unwrap_reshaped_producer",

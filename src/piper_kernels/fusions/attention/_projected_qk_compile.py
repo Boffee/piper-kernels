@@ -4,14 +4,13 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import cast
 
 import torch
 from torch.fx.node import Argument
 
+from piper_kernels import _fx as fx
 from piper_kernels._validation import static_positive_finite_float
-from piper_kernels.linear import _compile_fx as linear_fx
-from piper_kernels.linear import _preparation_sharing as preparation_sharing
+from piper_kernels.compiler import argument_metadata, bind_call, node_tensor_metadata
 
 _aten = torch.ops.aten
 _SLICE_END = torch.iinfo(torch.int64).max
@@ -36,19 +35,19 @@ def _match_rope_table_view(node: Argument) -> tuple[torch.fx.Node, torch.dtype |
     """Match ``unsqueeze(unsqueeze(convert?(table), 0), 2)``."""
     if not isinstance(node, torch.fx.Node) or len(node.users) != 1:
         return None
-    u2 = linear_fx.bind_call(node, _aten.unsqueeze.default)
+    u2 = bind_call(node, _aten.unsqueeze.default)
     if u2 is None or u2["dim"] != 2:
         return None
     mid = u2["self"]
     if not isinstance(mid, torch.fx.Node) or len(mid.users) != 1:
         return None
-    u0 = linear_fx.bind_call(mid, _aten.unsqueeze.default)
+    u0 = bind_call(mid, _aten.unsqueeze.default)
     if u0 is None or u0["dim"] != 0:
         return None
     inner = u0["self"]
     if not isinstance(inner, torch.fx.Node):
         return None
-    converted = linear_fx.convert_dtype(inner)
+    converted = fx.convert_dtype(inner)
     if converted is not None:
         if len(inner.users) != 1:
             return None
@@ -63,7 +62,7 @@ def _match_rotated_half(  # noqa: PLR0911
     """Match ``cat([-split[1], split[0]], -1)`` over ``rotary`` and return ``(split, half_dim)``."""
     if not isinstance(rot_cat, torch.fx.Node) or len(rot_cat.users) != 1:
         return None
-    cat_bound = linear_fx.bind_call(rot_cat, _aten.cat.default)
+    cat_bound = bind_call(rot_cat, _aten.cat.default)
     if cat_bound is None or cat_bound["dim"] not in (-1, 3):
         return None
     tensors = cat_bound["tensors"]
@@ -77,13 +76,13 @@ def _match_rotated_half(  # noqa: PLR0911
         or len(first.users) != 1
     ):
         return None
-    second = linear_fx.unary_arg(neg_second, _aten.neg.default)
+    second = fx.unary_arg(neg_second, _aten.neg.default)
     if second is None or len(second.users) != 1:
         return None
-    split = linear_fx.ordered_tuple_output_producer((first, second), _aten.split.Tensor)
+    split = fx.ordered_tuple_output_producer((first, second), _aten.split.Tensor)
     if split is None or set(split.users) != {first, second}:
         return None
-    split_bound = linear_fx.bind_call(split, _aten.split.Tensor)
+    split_bound = bind_call(split, _aten.split.Tensor)
     if (
         split_bound is None
         or split_bound["self"] is not rotary
@@ -97,7 +96,7 @@ def _match_rope_addition(
     rotary_output: torch.fx.Node,
 ) -> tuple[torch.fx.Node, torch.fx.Node, torch.fx.Node, Argument, torch.dtype | None] | None:
     """Match ``rotary * cos_view + rotated * sin_view`` in any commutative operand order."""
-    add_args = linear_fx.binary_args(rotary_output, _aten.add.Tensor)
+    add_args = fx.binary_args(rotary_output, _aten.add.Tensor)
     if add_args is None:
         return None
     for direct_arg, rotated_arg in (add_args, add_args[::-1]):
@@ -108,8 +107,8 @@ def _match_rope_addition(
             or len(rotated_arg.users) != 1
         ):
             continue
-        direct_mul = linear_fx.binary_args(direct_arg, _aten.mul.Tensor)
-        rotated_mul = linear_fx.binary_args(rotated_arg, _aten.mul.Tensor)
+        direct_mul = fx.binary_args(direct_arg, _aten.mul.Tensor)
+        rotated_mul = fx.binary_args(rotated_arg, _aten.mul.Tensor)
         if direct_mul is None or rotated_mul is None:
             continue
         for rotary_cand, cos_view in (direct_mul, direct_mul[::-1]):
@@ -136,7 +135,7 @@ def _match_rope_addition(
 
 def _match_rms_core(node: torch.fx.Node) -> tuple[torch.fx.Node, Argument] | None:
     """Match ``promoted * rsqrt(mean(promoted**2, [3], True) + eps)``."""
-    mul_args = linear_fx.binary_args(node, _aten.mul.Tensor)
+    mul_args = fx.binary_args(node, _aten.mul.Tensor)
     if mul_args is None:
         return None
     for promoted, inv_rms in (mul_args, mul_args[::-1]):
@@ -146,16 +145,16 @@ def _match_rms_core(node: torch.fx.Node) -> tuple[torch.fx.Node, Argument] | Non
             or len(inv_rms.users) != 1
         ):
             continue
-        variance = linear_fx.unary_arg(inv_rms, _aten.rsqrt.default)
+        variance = fx.unary_arg(inv_rms, _aten.rsqrt.default)
         if variance is None or len(variance.users) != 1:
             continue
-        var_args = linear_fx.binary_args(variance, _aten.add.Scalar)
+        var_args = fx.binary_args(variance, _aten.add.Scalar)
         if var_args is None:
             continue
         mean_arg, norm_epsilon = var_args
         if not isinstance(mean_arg, torch.fx.Node) or len(mean_arg.users) != 1:
             continue
-        mean_bound = linear_fx.bind_call(mean_arg, _aten.mean.dim)
+        mean_bound = bind_call(mean_arg, _aten.mean.dim)
         if (
             mean_bound is None
             or mean_bound["dim"] not in ([3], (3,), [-1], (-1,))
@@ -166,11 +165,11 @@ def _match_rms_core(node: torch.fx.Node) -> tuple[torch.fx.Node, Argument] | Non
         squared = mean_bound["self"]
         if not isinstance(squared, torch.fx.Node) or len(squared.users) != 1:
             continue
-        pow_bound = linear_fx.bind_call(squared, _aten.pow.Tensor_Scalar)
+        pow_bound = bind_call(squared, _aten.pow.Tensor_Scalar)
         if (
             pow_bound is None
             or pow_bound["self"] is not promoted
-            or not linear_fx.is_scalar(pow_bound["exponent"], 2.0)
+            or not fx.is_scalar(pow_bound["exponent"], 2.0)
         ):
             continue
         if set(promoted.users) != {node, squared}:
@@ -186,7 +185,7 @@ def _match_rmsnorm(
     core = _match_rms_core(scaled)
     if core is not None:
         return core[0], None, core[1]
-    mul_args = linear_fx.binary_args(scaled, _aten.mul.Tensor)
+    mul_args = fx.binary_args(scaled, _aten.mul.Tensor)
     if mul_args is None:
         return None
     for norm_cand, weight_cand in (mul_args, mul_args[::-1]):
@@ -217,7 +216,7 @@ def match_normalized_rope(  # noqa: PLR0911, PLR0912
     if not isinstance(node, torch.fx.Node) or len(node.users) != expected_users:
         return None
 
-    cat_bound = linear_fx.bind_call(node, _aten.cat.default)
+    cat_bound = bind_call(node, _aten.cat.default)
     if cat_bound is not None:
         if cat_bound["dim"] not in (-1, 3):
             return None
@@ -232,7 +231,7 @@ def match_normalized_rope(  # noqa: PLR0911, PLR0912
             or len(passthrough.users) != 1
         ):
             return None
-        tail_slice = linear_fx.bind_call(passthrough, _aten.slice.Tensor)
+        tail_slice = bind_call(passthrough, _aten.slice.Tensor)
         if (
             tail_slice is None
             or tail_slice["dim"] not in (3, -1)
@@ -255,14 +254,14 @@ def match_normalized_rope(  # noqa: PLR0911, PLR0912
     rotary_node, cos_node, sin_node, half_rotary_dim, activation_dtype = rope
 
     if rounded_from_tail is not None:
-        head_slice = linear_fx.bind_call(rotary_node, _aten.slice.Tensor)
+        head_slice = bind_call(rotary_node, _aten.slice.Tensor)
         if (
             head_slice is None
             or head_slice["self"] is not rounded_from_tail
             or head_slice["dim"] not in (3, -1)
             or head_slice["start"] not in (0, None)
             or head_slice["step"] != 1
-            or not linear_fx.same_argument(head_slice["end"], rotary_dim)
+            or not fx.same_argument(head_slice["end"], rotary_dim)
             or set(rounded_from_tail.users) != {rotary_node, passthrough}
         ):
             return None
@@ -271,7 +270,7 @@ def match_normalized_rope(  # noqa: PLR0911, PLR0912
         rounded = rotary_node
 
     if activation_dtype is not None:
-        downcast = linear_fx.convert_dtype(rounded)
+        downcast = fx.convert_dtype(rounded)
         if downcast is None or downcast[1] is not activation_dtype or len(downcast[0].users) != 1:
             return None
         scaled = downcast[0]
@@ -284,14 +283,14 @@ def match_normalized_rope(  # noqa: PLR0911, PLR0912
     promoted, norm_weight, norm_epsilon = norm
 
     if activation_dtype is not None:
-        upcast = linear_fx.convert_dtype(promoted)
+        upcast = fx.convert_dtype(promoted)
         if upcast is None or upcast[1] is not torch.float32 or len(upcast[0].users) != 1:
             return None
         reshaped = upcast[0]
     else:
         reshaped = promoted
 
-    reshape_bound = linear_fx.bind_call(reshaped, _aten.reshape.default)
+    reshape_bound = bind_call(reshaped, _aten.reshape.default)
     if reshape_bound is None:
         return None
     projection_node = reshape_bound["self"]
@@ -319,12 +318,9 @@ def integer_scalar_metadata(value: object) -> int | torch.SymInt | None:
     """Resolve static or symbolic integer metadata from an FX argument."""
     if isinstance(value, bool):
         return None
-    if isinstance(value, (int, torch.SymInt)):
-        return value
-    if isinstance(value, torch.fx.Node):
-        metadata = cast(torch.fx.Node, value).meta.get("val")
-        if isinstance(metadata, (int, torch.SymInt)) and not isinstance(metadata, bool):
-            return metadata
+    metadata = argument_metadata(value) if isinstance(value, torch.fx.Node) else value
+    if isinstance(metadata, (int, torch.SymInt)) and not isinstance(metadata, bool):
+        return metadata
     return None
 
 
@@ -350,9 +346,7 @@ def valid_rmsnorm(
 ) -> bool:
     """Check an optional affine weight and the Python RMSNorm epsilon."""
     if norm_weight is not None:
-        if not isinstance(norm_weight, torch.fx.Node):
-            return False
-        norm = preparation_sharing.tensor_metadata(norm_weight)
+        norm = node_tensor_metadata(norm_weight)
         if (
             norm is None
             or norm.layout is not torch.strided
@@ -388,7 +382,7 @@ def valid_rope_tables(
     if rotary_dim is None or half_rotary_dim is None:
         return False
     for node in (cos_node, sin_node):
-        table = preparation_sharing.tensor_metadata(node)
+        table = node_tensor_metadata(node)
         if (
             table is None
             or table.layout is not torch.strided
@@ -396,10 +390,10 @@ def valid_rope_tables(
             or table.dtype is not torch.float32
             or table.ndim != 2
             or table.device != device
-            or not linear_fx.same_shape(table.shape, (sequence_length, rotary_dim))
+            or not fx.same_shape(table.shape, (sequence_length, rotary_dim))
         ):
             return False
-    if not linear_fx.same_dimension(half_rotary_dim, (rotary_dim + 1) // 2):
+    if not fx.same_dimension(half_rotary_dim, (rotary_dim + 1) // 2):
         return False
     if isinstance(rotary_dim, int):
         return (

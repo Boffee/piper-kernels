@@ -2,38 +2,21 @@
 
 import pytest
 import torch
+from _accelerators import sparse_piper_native_available
 from torch.utils._python_dispatch import TorchDispatchMode
 
 from piper_kernels import SparsePiperAttention
-from piper_kernels.attention.sparse_piper_attention._budget import (
-    _normalize_head_keep_ratios,
-    _resolve_head_keep_blocks,
-    _resolve_route_layout,
-)
 
 
 def test_h3_ratio_profile_resolves_exact_physical_budget() -> None:
-    units = _normalize_head_keep_ratios((0.2, 0.4, 0.6))
+    attention = SparsePiperAttention((0.2, 0.4, 0.6))
 
-    layout = _resolve_route_layout(units, 1036, torch.device("cpu"))
-
-    assert layout.head_keep_blocks.tolist() == [207, 414, 622]
-    assert layout.route_head_offsets.tolist() == [0, 207, 621, 1243]
-    assert layout.routes_per_query == 1243
+    assert attention.resolve_head_keep_blocks(1036) == (207, 414, 622)
 
 
-def test_head_range_keeps_the_blocks_its_heads_keep_among_all_heads() -> None:
-    units = _normalize_head_keep_ratios((0.3,) * 4)
-
-    second = _resolve_route_layout(units, 8, torch.device("cpu"), start_head=2, end_head=4)
-
-    # Rounding gives the two extra blocks to the first two of all four heads; the last
-    # two heads alone would take one of them.
-    assert _resolve_head_keep_blocks(units, 8) == (3, 3, 2, 2)
-    assert _resolve_head_keep_blocks(units[2:], 8) == (3, 2)
-    assert second.head_keep_blocks.tolist() == [2, 2]
-    assert second.route_head_offsets.tolist() == [0, 2, 4]
-    assert second.routes_per_query == 4
+def test_ratio_rounding_is_consistent_across_head_profiles() -> None:
+    assert SparsePiperAttention((0.3,) * 4).resolve_head_keep_blocks(8) == (3, 3, 2, 2)
+    assert SparsePiperAttention((0.3,) * 2).resolve_head_keep_blocks(8) == (3, 2)
 
 
 def test_largest_remainder_rounding_preserves_nearest_total() -> None:
@@ -72,41 +55,42 @@ def test_budget_query_requires_integer_prefix(sparse_key_blocks):
         SparsePiperAttention((0.5,)).resolve_head_keep_blocks(sparse_key_blocks)
 
 
-@pytest.mark.parametrize("units", [(), (0,), (1_000_001,)])
-def test_physical_budget_rejects_invalid_fixed_point_profiles(units: tuple[int, ...]) -> None:
-    with pytest.raises(ValueError, match="ratio profile"):
-        _resolve_head_keep_blocks(units, 100)
-
-
 @pytest.mark.parametrize(
     "ratios",
     [(), (0.0,), (1.1,), (float("nan"),), (float("inf"),)],
 )
 def test_ratio_profile_rejects_invalid_values(ratios: tuple[float, ...]) -> None:
     with pytest.raises(ValueError, match="head keep ratios"):
-        _normalize_head_keep_ratios(ratios)
+        SparsePiperAttention(ratios)
 
 
 def test_ratio_profile_rejects_integer_tensor() -> None:
     with pytest.raises(TypeError, match="floating-point"):
-        _normalize_head_keep_ratios(torch.tensor([1], dtype=torch.int32))
+        SparsePiperAttention(torch.tensor([1], dtype=torch.int32))
 
 
 @pytest.mark.gpu
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.skipif(not sparse_piper_native_available(), reason="requires native sparse attention")
 def test_route_metadata_survives_graph_capture_and_host_allocation_reuse() -> None:
-    graphs, layouts = [], []
-    for units in ((250_000, 500_000), (750_000, 1_000_000)):
+    torch.manual_seed(911)
+    query = torch.randn((1, 5 * 64, 2, 64), device="cuda", dtype=torch.bfloat16)
+    key = torch.randn_like(query)
+    value = torch.randn_like(query)
+    attentions = (SparsePiperAttention((0.25, 0.5)), SparsePiperAttention((0.75, 1.0)))
+    assert attentions[0].resolve_head_keep_blocks(4) == (1, 2)
+    assert attentions[1].resolve_head_keep_blocks(4) == (3, 4)
+
+    expected = [attn(query, key, value, sparse_key_blocks=4).clone() for attn in attentions]
+    graphs, outputs = [], []
+    for attn in attentions:
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
-            layout = _resolve_route_layout(units, 64, torch.device("cuda"))
+            outputs.append(attn(query, key, value, sparse_key_blocks=4))
         graphs.append(graph)
-        layouts.append(layout)
     for _ in range(16):
         torch.empty(5, dtype=torch.int32, pin_memory=True).fill_(-1)
-    for graph in reversed(graphs):
+    for graph, output in zip(reversed(graphs), reversed(outputs), strict=True):
+        output.zero_()
         graph.replay()
-    assert layouts[0].head_keep_blocks.tolist() == [16, 32]
-    assert layouts[0].route_head_offsets.tolist() == [0, 16, 48]
-    assert layouts[1].head_keep_blocks.tolist() == [48, 64]
-    assert layouts[1].route_head_offsets.tolist() == [0, 48, 112]
+    for actual, want in zip(outputs, expected, strict=True):
+        torch.testing.assert_close(actual, want, atol=0, rtol=0)

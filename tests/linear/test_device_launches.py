@@ -17,7 +17,7 @@ from piper_kernels.gguf import GGUFQuantizationType
 from piper_kernels.linear.convrot.int8 import _backend, _generic
 from piper_kernels.linear.convrot.int8 import triton as linear_int8_triton
 from piper_kernels.weights.convrot import triton as rotation
-from piper_kernels.weights.convrot.int8 import _gguf
+from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
 from piper_kernels.weights.convrot.int8 import _gguf as int8_gguf
 from piper_kernels.weights.convrot.int8 import triton as int8_weight_triton
 from piper_kernels.weights.convrot.nvfp4 import triton as convrot_nvfp4_weight_triton
@@ -40,6 +40,7 @@ def launches(monkeypatch):
             self.fail = False
             self.streams = {0: 17, 1: 23}
             self._backend = "cuda"
+            self.arch = 120
 
         @property
         def backend(self) -> str:
@@ -72,7 +73,7 @@ def launches(monkeypatch):
 
     def target():
         state.queries.append(state.current)
-        return SimpleNamespace(backend=state.backend, arch=120)
+        return SimpleNamespace(backend=state.backend, arch=state.arch)
 
     driver = SimpleNamespace(
         get_active_torch_device=lambda: torch.device("cuda", state.current),
@@ -121,14 +122,14 @@ def test_gguf_probes_and_launches_on_tensor_device_then_restores_caller(launches
             pytest.raises(RuntimeError, match="simulated kernel failure") if fail else nullcontext()
         )
         with error_context:
-            result = _gguf.convert(
+            weight = ConvRotInt8Tensor.from_gguf(
                 data,
                 quant_type=GGUFQuantizationType.F32,
                 group_size=256,
                 logical_dtype=torch.bfloat16,
             )
             assert not fail
-            assert result[0].device == data.device
+            assert weight.qdata.device == data.device
     assert launches.calls
     assert launches.current == 1
     if fail:
@@ -144,7 +145,8 @@ def test_gguf_probes_and_launches_on_tensor_device_then_restores_caller(launches
 @pytest.mark.parametrize("operation", ["prepare_input", "add_", "addmm_"])
 def test_generic_operations_keep_triton_on_noncurrent_gpu(launches, operation, monkeypatch):
     # Exercise the bounded fallback independently of the current device's dot support.
-    monkeypatch.setattr(int8_weight_triton, "_supports_fused_addmm", lambda *args: False)
+    launches.arch = 75
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _device=None: (7, 5))
     for module, name in (
         (rotation, "rotate_groups_kernel"),
         (int8_weight_triton, "quantize_rows_kernel"),

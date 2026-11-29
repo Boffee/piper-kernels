@@ -5,16 +5,20 @@ from unittest.mock import Mock
 
 import pytest
 import torch
-from _accelerators import forbid_device_probes
+import triton
+from _accelerators import (
+    ensure_convrot_int8_linear_ops,
+    forbid_device_probes,
+    forbid_triton_driver,
+    mock_rocm_target,
+)
+from _oracles import apply_activation, rotate_groups
 
-from piper_kernels._input_activations import apply_input_activation
 from piper_kernels.linear.convrot.int8 import _backend, _generic, _ops, reference
 from piper_kernels.linear.convrot.int8._generic import triton as generic_triton
-from piper_kernels.weights.convrot._rotation import rotate_groups
 from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
 from piper_kernels.weights.convrot.int8 import _quantization as int8_quantization
 from piper_kernels.weights.convrot.int8 import _update as int8_updates
-from piper_kernels.weights.convrot.int8 import triton as int8_weight_triton
 
 _DEVICES = [
     "cpu",
@@ -46,24 +50,32 @@ def test_generic_package_exports_preparation():
 @pytest.mark.skipif(
     torch.version.hip is None or not torch.cuda.is_available(), reason="requires ROCm GPU"
 )
-def test_rocm_uses_shared_triton_without_a_tuned_backend(monkeypatch):
-    monkeypatch.setattr(_backend, "_amd_backend", None)
-    monkeypatch.setattr(_backend, "_nvidia_backend", None)
+def test_rocm_uses_shared_triton_without_a_tuned_backend(monkeypatch: pytest.MonkeyPatch):
+    ensure_convrot_int8_linear_ops()
+    mock_rocm_target(monkeypatch, "gfx1036")
+    launched: list[str] = []
+    monkeypatch.setattr(
+        triton.knobs.runtime,
+        "launch_enter_hook",
+        lambda metadata: launched.append(metadata.get()["name"]),
+    )
+
     value = torch.randn(3, 256, device="cuda", dtype=torch.bfloat16)
-    assert _generic._use_triton(value)
-    prepare = Mock(wraps=generic_triton.prepare_input)
-    add = Mock(wraps=int8_weight_triton.add_)
-    addmm = Mock(wraps=int8_weight_triton.addmm_)
-    monkeypatch.setattr(generic_triton, "prepare_input", prepare)
-    monkeypatch.setattr(int8_weight_triton, "add_", add)
-    monkeypatch.setattr(int8_weight_triton, "addmm_", addmm)
-    _ops.prepare_input(value, 256)
+    torch.ops.piper_kernels.convrot_int8_prepare_input(value, 256)
+    assert "rotate_groups_kernel" in launched
+    assert "quantize_rows_kernel" in launched
+
+    launched.clear()
     weight = ConvRotInt8Tensor.from_hp(value, group_size=256)
+    launched.clear()
     weight.add_(value)
+    assert "requantize_update_rows_kernel" in launched
+
+    launched.clear()
     weight.addmm_(torch.eye(3, device="cuda", dtype=value.dtype), value)
-    prepare.assert_called_once()
-    add.assert_called_once()
-    addmm.assert_called_once()
+    assert any(
+        name in ("merge_lora_tiles_kernel", "requantize_update_rows_kernel") for name in launched
+    )
 
 
 @pytest.mark.parametrize("device", _DEVICES)
@@ -72,7 +84,11 @@ def test_rocm_uses_shared_triton_without_a_tuned_backend(monkeypatch):
 @pytest.mark.parametrize("activation", [None, "gelu_tanh", "swiglu"])
 @pytest.mark.parametrize("static", [False, True])
 def test_generic_preparation_matches_math_and_preserves_output_storage(
-    device, dtype, group_size, activation, static
+    device: str,
+    dtype: torch.dtype,
+    group_size: int,
+    activation: str | None,
+    static: bool,
 ):
     torch.manual_seed(975)
     width = 3 * group_size
@@ -83,9 +99,7 @@ def test_generic_preparation_matches_math_and_preserves_output_storage(
     output = (q_storage[3:-4].reshape(2, 3, width), s_storage[3:-4].reshape(2, 3))
     input_scale = torch.tensor(0.025, device=device) if static else None
     actual = _generic.prepare_input(value, group_size, activation, input_scale, out=output)
-    expected = reference.prepare_input(
-        apply_input_activation(value, activation), group_size, input_scale
-    )
+    expected = reference.prepare_input(apply_activation(value, activation), group_size, input_scale)
     assert actual is output
     assert (actual[0].short() - expected[0].short()).abs().max().item() <= 1
     torch.testing.assert_close(
@@ -134,9 +148,32 @@ def test_wide_generic_preparation_uses_bounded_fallback(monkeypatch, device):
         torch.testing.assert_close(a, b, rtol=0, atol=0)
 
 
+@pytest.mark.gpu
+@pytest.mark.skipif(
+    torch.version.hip is not None or not torch.cuda.is_available(),
+    reason="requires NVIDIA CUDA GPU",
+)
+def test_wide_nvidia_preparation_uses_split_triton_fallback(monkeypatch):
+    ensure_convrot_int8_linear_ops()
+    launched: list[str] = []
+    monkeypatch.setattr(
+        triton.knobs.runtime,
+        "launch_enter_hook",
+        lambda metadata: launched.append(metadata.get()["name"]),
+    )
+    value = torch.randn(2, 65536, device="cuda", dtype=torch.bfloat16)
+    actual = torch.ops.piper_kernels.convrot_int8_prepare_input(value, 256)
+    expected = reference.prepare_input(value, 256)
+    assert "rotate_quantize_rows_kernel" not in launched
+    assert "rotate_groups_kernel" in launched
+    assert "quantize_rows_kernel" in launched
+    assert (actual[0].short() - expected[0].short()).abs().max().item() <= 1
+    torch.testing.assert_close(actual[1], expected[1], rtol=1e-5, atol=1e-7)
+
+
 @pytest.mark.parametrize("shape", [(0, 256), (2, 0)])
 @pytest.mark.parametrize("static", [False, True])
-def test_empty_preparation_does_not_launch(shape, static):
+def test_empty_preparation_does_not_launch(monkeypatch, shape, static):
     input_scale = torch.tensor(0.02) if static else None
     qdata, scale = _generic.prepare_input(torch.empty(shape), 256, input_scale=input_scale)
     assert qdata.shape == shape
@@ -144,7 +181,9 @@ def test_empty_preparation_does_not_launch(shape, static):
     assert (scale == (0.02 if static else 1e-30)).all()
 
     out = (torch.empty(0, 64, dtype=torch.int8), torch.empty(0))
-    assert generic_triton.prepare_input(torch.empty(0, 64), 16, out=out) is out
+    forbid_device_probes(monkeypatch, "empty GPU preparation queried hardware")
+    with forbid_triton_driver("empty GPU preparation touched Triton"):
+        assert generic_triton.prepare_input(torch.empty(0, 64), 16, out=out) is out
 
 
 def test_generic_preparation_rejects_incompatible_outputs():
@@ -152,6 +191,12 @@ def test_generic_preparation_rejects_incompatible_outputs():
     output = (torch.empty(2, 64, dtype=torch.int8)[:, ::2], torch.empty(2))
     with pytest.raises(ValueError, match="output storage is incompatible"):
         _generic.prepare_input(value, 16, out=output)
+
+
+def test_generic_preparation_rejects_invalid_group_size():
+    ensure_convrot_int8_linear_ops()
+    with pytest.raises(ValueError, match="divisible"):
+        torch.ops.piper_kernels.convrot_int8_prepare_input(torch.ones(2, 24), 16)
 
 
 @pytest.mark.parametrize("device", _DEVICES)
