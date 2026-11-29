@@ -553,7 +553,7 @@ def prepare_chunk_centered_value(
     return value_int8, value_scale_multiplier, value_log_scale, value_mean
 
 
-def freeze_kv_chunks_triton(
+def freeze_kv_chunks_gpu(
     key: torch.Tensor,
     value: torch.Tensor,
     slot_ids: torch.Tensor,
@@ -565,29 +565,56 @@ def freeze_kv_chunks_triton(
     value_mean: torch.Tensor,
     *,
     grouped_qk: bool,
+    pack_wmma: bool = False,
 ) -> None:
-    """Quantize validated 1024-token chunks directly into persistent pool slots."""
+    """Normalize pool strides once and quantize 1024-token chunks into persistent slots."""
     num_new, kv_heads, _, head_dim = key.shape
     num_slots = key_int8.shape[0]
-    if num_new == 0 or num_slots == 0:
+    if num_new == 0 or num_slots == 0 or kv_heads == 0:
         return
-    # Zero unused size-1 strides so Triton preserves tt.divisibility=16 on pool stores.
-    k_stride0 = 0 if num_new == 1 else key.stride(0)
-    k_stride1 = 0 if kv_heads == 1 else key.stride(1)
-    v_stride0 = 0 if num_new == 1 else value.stride(0)
-    v_stride1 = 0 if kv_heads == 1 else value.stride(1)
-    key_out_s0 = 0 if num_slots == 1 else key_int8.stride(0)
-    key_out_s1 = 0 if kv_heads == 1 else key_int8.stride(1)
-    key_scale_s0 = 0 if num_slots == 1 else key_scale.stride(0)
-    key_scale_s1 = 0 if kv_heads == 1 else key_scale.stride(1)
-    key_center_s0 = 0 if num_slots == 1 else key_center.stride(0)
-    key_center_s1 = 0 if kv_heads == 1 else key_center.stride(1)
-    val_out_s0 = 0 if num_slots == 1 else value_int8.stride(0)
-    val_out_s1 = 0 if kv_heads == 1 else value_int8.stride(1)
-    val_scale_s0 = 0 if num_slots == 1 else value_scale.stride(0)
-    val_scale_s1 = 0 if kv_heads == 1 else value_scale.stride(1)
-    val_mean_s0 = 0 if num_slots == 1 else value_mean.stride(0)
-    val_mean_s1 = 0 if kv_heads == 1 else value_mean.stride(1)
+    # Zero unused size-1 strides so Triton/Gluon preserve tt.divisibility=16 on pool stores.
+    key_strides = (
+        0 if num_new <= 1 else key.stride(0),
+        0 if kv_heads <= 1 else key.stride(1),
+        key.stride(2),
+        0 if num_slots <= 1 else key_int8.stride(0),
+        0 if kv_heads <= 1 else key_int8.stride(1),
+        key_int8.stride(2),
+        0 if num_slots <= 1 else key_scale.stride(0),
+        0 if kv_heads <= 1 else key_scale.stride(1),
+        0 if num_slots <= 1 else key_center.stride(0),
+        0 if kv_heads <= 1 else key_center.stride(1),
+    )
+    value_strides = (
+        0 if num_new <= 1 else value.stride(0),
+        0 if kv_heads <= 1 else value.stride(1),
+        value.stride(2),
+        0 if num_slots <= 1 else value_int8.stride(0),
+        0 if kv_heads <= 1 else value_int8.stride(1),
+        0 if num_slots <= 1 else value_scale.stride(0),
+        0 if kv_heads <= 1 else value_scale.stride(1),
+        0 if num_slots <= 1 else value_mean.stride(0),
+        0 if kv_heads <= 1 else value_mean.stride(1),
+    )
+    if pack_wmma:
+        from piper_kernels.attention.kernels.piper._amd import (  # noqa: PLC0415
+            quantization as amd_quantization,
+        )
+
+        amd_quantization.launch_freeze_kv_chunks(
+            key,
+            value,
+            slot_ids,
+            key_int8,
+            key_scale,
+            key_center,
+            value_int8,
+            value_scale,
+            value_mean,
+            key_strides=key_strides,
+            value_strides=value_strides,
+        )
+        return
 
     with device_context(key.device):
         _quantize_key_k1024_kernel[(num_new, kv_heads, 1)](
@@ -600,16 +627,7 @@ def freeze_kv_chunks_triton(
             CENTER_CHUNK,
             key_scale.shape[2],
             num_slots,
-            k_stride0,
-            k_stride1,
-            key.stride(2),
-            key_out_s0,
-            key_out_s1,
-            key_int8.stride(2),
-            key_scale_s0,
-            key_scale_s1,
-            key_center_s0,
-            key_center_s1,
+            *key_strides,
             grouped_qk=grouped_qk,
             scatter_slots=True,
             head_dim=head_dim,
@@ -626,17 +644,10 @@ def freeze_kv_chunks_triton(
             CENTER_CHUNK,
             CENTER_CHUNK,
             num_slots,
-            v_stride0,
-            v_stride1,
-            value.stride(2),
-            val_out_s0,
-            val_out_s1,
+            *value_strides[:5],
             head_dim * _BLOCK_N,
             1,
-            val_scale_s0,
-            val_scale_s1,
-            val_mean_s0,
-            val_mean_s1,
+            *value_strides[5:],
             store_log_scale=False,
             scale_by_p_range=False,
             tile_layout=True,

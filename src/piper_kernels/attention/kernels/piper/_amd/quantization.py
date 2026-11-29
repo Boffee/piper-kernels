@@ -737,7 +737,7 @@ def _store_chunk_summary_vec(
 
 
 @gluon.jit
-def _accumulate_chunk_sum_vec(
+def _accumulate_chunk_mean_vec(
     input_ptr,
     in_outer,
     head_base,
@@ -756,7 +756,9 @@ def _accumulate_chunk_sum_vec(
     aligned_16b: gl.constexpr,
 ):
     """Load all active tiles of one K1024/V1024 chunk and return column mean in VEC slice."""
-    sum_acc = gl.zeros([64, 128], gl.float32, VEC_TILE_LAYOUT)
+    # Pre-scale tiles by 1 / valid_count so cancelling large inputs (e.g. +-2**124) stay finite.
+    inv_count = 1.0 / gl.maximum(valid_count, 1).to(gl.float32)
+    mean_acc = gl.zeros([64, 128], gl.float32, VEC_TILE_LAYOUT)
     for tile in range(full_tiles):
         tile_index = tile if scatter_slots else in_tile_base + tile
         values, _row_valid = load_tile_vec(
@@ -776,7 +778,7 @@ def _accumulate_chunk_sum_vec(
             mask_heads,
             aligned_16b,
         )
-        sum_acc = sum_acc + values
+        mean_acc = gl.fma(values, inv_count, mean_acc)
     if (not scatter_slots) and has_partial_tile:
         partial_index = in_tile_base + full_tiles
         values, _row_valid = load_tile_vec(
@@ -796,8 +798,8 @@ def _accumulate_chunk_sum_vec(
             mask_heads,
             aligned_16b,
         )
-        sum_acc = sum_acc + values
-    mean = reduce_column_mean_vec(sum_acc, gl.maximum(valid_count, 1).to(gl.float32))
+        mean_acc = gl.fma(values, inv_count, mean_acc)
+    mean = reduce_column_mean_vec(mean_acc, 1.0)
     return mean, gl.convert_layout(mean, gl.SliceLayout(0, VEC_TILE_LAYOUT))
 
 
@@ -1162,7 +1164,7 @@ def _prepare_key_k1024_kernel(
         out_tile_base = in_tile_base
 
     if active_chunk:
-        _key_mean, mean_bcast = _accumulate_chunk_sum_vec(
+        _key_mean, mean_bcast = _accumulate_chunk_mean_vec(
             key_ptr,
             in_outer,
             head_base,
@@ -1321,7 +1323,7 @@ def _prepare_value_k1024_kernel(
         out_tile_base = in_tile_base
 
     if active_chunk:
-        value_mean, mean_bcast = _accumulate_chunk_sum_vec(
+        value_mean, mean_bcast = _accumulate_chunk_mean_vec(
             value_ptr,
             in_outer,
             head_base,
@@ -1592,7 +1594,7 @@ def prepare_value_k1024(
     return value_int8, value_scale_multiplier, value_log_scale, value_mean
 
 
-def freeze_kv_chunks(
+def launch_freeze_kv_chunks(
     key: torch.Tensor,
     value: torch.Tensor,
     slot_ids: torch.Tensor,
@@ -1602,53 +1604,33 @@ def freeze_kv_chunks(
     value_int8: torch.Tensor,
     value_scale: torch.Tensor,
     value_mean: torch.Tensor,
+    *,
+    key_strides: tuple[int, ...],
+    value_strides: tuple[int, ...],
 ) -> None:
-    """Quantize validated 1024-token chunks directly into RDNA4 persistent pool slots."""
+    """Launch RDNA4 K1024/V1024 slot-scatter freeze kernels from normalized pool strides."""
     num_new, kv_heads, _, head_dim = key.shape
     num_slots = key_int8.shape[0]
-    if num_new == 0 or num_slots == 0 or kv_heads == 0:
-        return
-
-    key_stride_chunk = 0 if num_new <= 1 else key.stride(0)
-    key_stride_head = 0 if kv_heads <= 1 else key.stride(1)
-    key_stride_token = key.stride(2)
-    value_stride_chunk = 0 if num_new <= 1 else value.stride(0)
-    value_stride_head = 0 if kv_heads <= 1 else value.stride(1)
-    value_stride_token = value.stride(2)
-    key_out_stride_slot = 0 if num_slots <= 1 else key_int8.stride(0)
-    key_out_stride_head = 0 if kv_heads <= 1 else key_int8.stride(1)
-    key_out_stride_token = key_int8.stride(2)
-    key_scale_stride_slot = 0 if num_slots <= 1 else key_scale.stride(0)
-    key_scale_stride_head = 0 if kv_heads <= 1 else key_scale.stride(1)
-    key_center_stride_slot = 0 if num_slots <= 1 else key_center.stride(0)
-    key_center_stride_head = 0 if kv_heads <= 1 else key_center.stride(1)
-    value_out_stride_slot = 0 if num_slots <= 1 else value_int8.stride(0)
-    value_out_stride_head = 0 if kv_heads <= 1 else value_int8.stride(1)
-    value_scale_stride_slot = 0 if num_slots <= 1 else value_scale.stride(0)
-    value_scale_stride_head = 0 if kv_heads <= 1 else value_scale.stride(1)
-    value_mean_stride_slot = 0 if num_slots <= 1 else value_mean.stride(0)
-    value_mean_stride_head = 0 if kv_heads <= 1 else value_mean.stride(1)
-
     grid = (num_new, triton.cdiv(kv_heads, 128 // head_dim), 1)
     mask_heads = head_dim == 64 and (kv_heads % 2 != 0)
     key_aligned = _is_aligned_kv_strides(
         key,
-        key_stride_chunk,
-        key_stride_head,
-        key_stride_token,
+        key_strides[0],
+        key_strides[1],
+        key_strides[2],
         key_int8,
-        key_out_stride_slot,
-        key_out_stride_head,
-        key_out_stride_token,
+        key_strides[3],
+        key_strides[4],
+        key_strides[5],
     )
     value_aligned = _is_aligned_kv_strides(
         value,
-        value_stride_chunk,
-        value_stride_head,
-        value_stride_token,
+        value_strides[0],
+        value_strides[1],
+        value_strides[2],
         value_int8,
-        value_out_stride_slot,
-        value_out_stride_head,
+        value_strides[3],
+        value_strides[4],
     )
 
     with device_context(key.device):
@@ -1662,16 +1644,7 @@ def freeze_kv_chunks(
             CENTER_CHUNK,
             key_scale.shape[2],
             num_slots,
-            key_stride_chunk,
-            key_stride_head,
-            key_stride_token,
-            key_out_stride_slot,
-            key_out_stride_head,
-            key_out_stride_token,
-            key_scale_stride_slot,
-            key_scale_stride_head,
-            key_center_stride_slot,
-            key_center_stride_head,
+            *key_strides,
             kv_heads,
             scatter_slots=True,
             head_dim=head_dim,
@@ -1691,15 +1664,7 @@ def freeze_kv_chunks(
             CENTER_CHUNK,
             CENTER_CHUNK,
             num_slots,
-            value_stride_chunk,
-            value_stride_head,
-            value_stride_token,
-            value_out_stride_slot,
-            value_out_stride_head,
-            value_scale_stride_slot,
-            value_scale_stride_head,
-            value_mean_stride_slot,
-            value_mean_stride_head,
+            *value_strides,
             kv_heads,
             scale_by_p_range=False,
             scatter_slots=True,

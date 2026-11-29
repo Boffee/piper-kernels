@@ -180,26 +180,9 @@ def _piper_kv_freeze_op(
 
     assert config is not None
     if runtime.supports_device(key.device):
-        if config.pack_wmma:
-            from piper_kernels.attention.kernels.piper._amd import (  # noqa: PLC0415
-                quantization as amd_quantization,
-            )
+        from . import _quantization  # noqa: PLC0415 - GPU-only Triton/Gluon dependency
 
-            amd_quantization.freeze_kv_chunks(
-                key,
-                value,
-                slot_ids,
-                key_int8.view(torch.int8),
-                key_scale,
-                key_center,
-                value_int8.view(torch.int8),
-                value_scale,
-                value_mean,
-            )
-            return
-        from . import _quantization  # noqa: PLC0415 - GPU-only Triton dependency
-
-        _quantization.freeze_kv_chunks_triton(
+        _quantization.freeze_kv_chunks_gpu(
             key,
             value,
             slot_ids,
@@ -210,6 +193,7 @@ def _piper_kv_freeze_op(
             value_scale,
             value_mean,
             grouped_qk=config.grouped_qk,
+            pack_wmma=config.pack_wmma,
         )
         return
 
