@@ -4,8 +4,38 @@ import pytest
 import torch
 
 from piper_kernels.trellis import TrellisLayout, TrellisStorage
-from piper_kernels.trellis._reference import decode_reference
 from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
+
+_STATE_BITS = 16
+_UE4M4_BIAS = 15
+_LCG_MULTIPLIER = 0x009E3779
+_CODE_OFFSET = 510
+
+
+def _decode_reference(
+    bitstreams: torch.Tensor,
+    block_scales: torch.Tensor,
+    layout: TrellisLayout,
+) -> torch.Tensor:
+    device = bitstreams.device
+    bits = ((bitstreams.long().unsqueeze(-1) >> torch.arange(8, device=device)) & 1).flatten(-2)
+    steps = torch.arange(layout.block_size, device=device, dtype=torch.int64)
+    offsets = layout.step_bits * steps + ((steps + 1) * layout.num_wide_steps) // layout.block_size
+    positions = offsets[:, None] + torch.arange(_STATE_BITS, device=device)
+    states = (bits[..., positions] * (1 << torch.arange(_STATE_BITS, device=device))).sum(-1)
+    x = (states * _LCG_MULTIPLIER) & 0xFFFFFFFF
+    numerators = (x & 255) + ((x >> 8) & 255) + ((x >> 16) & 255) + (x >> 24) - _CODE_OFFSET
+    normal = ((block_scales.to(torch.int32) << 19) + ((127 - _UE4M4_BIAS) << 23)).view(
+        torch.float32
+    )
+    multipliers = torch.where(block_scales == 0, torch.zeros_like(normal), normal)
+    return (
+        (numerators.to(torch.float32) * multipliers.unsqueeze(-1))
+        .round()
+        .clamp(-127, 127)
+        .to(torch.int8)
+    )
+
 
 _gpu = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA or ROCm")
 _nvidia = pytest.mark.skipif(
@@ -39,7 +69,7 @@ def _cuda(storage: tuple[torch.Tensor, ...]) -> list[torch.Tensor]:
 )
 def test_from_trellis_decodes_rotated_int8_storage(layout: TrellisLayout) -> None:
     bitstreams, block_scales, scale = _storage(layout=layout)
-    expected = decode_reference(bitstreams, block_scales, layout).reshape(3, -1)
+    expected = _decode_reference(bitstreams, block_scales, layout).reshape(3, -1)
     scale = scale.cuda()
 
     weight = ConvRotInt8Tensor.from_trellis(
@@ -190,7 +220,7 @@ def test_from_trellis_variable_rows_matches_rectangular_and_reference(
         row_bytes = blocks_per_row * width
         row_streams = bitstreams[offset : offset + row_bytes].view(1, blocks_per_row, width)
         row_layout = TrellisLayout.from_storage(block_size, width)
-        row_expected = decode_reference(
+        row_expected = _decode_reference(
             row_streams, block_scales[row : row + 1], row_layout
         ).reshape(1, -1)
         assert torch.equal(weight.qdata[row : row + 1].cpu(), row_expected)

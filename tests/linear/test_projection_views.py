@@ -12,7 +12,14 @@ from torch.fx.experimental.proxy_tensor import make_fx
 from torch.fx.experimental.symbolic_shapes import ShapeEnv
 
 from piper_kernels import compile_options
-from piper_kernels.linear._projection_views import normalize_projection_views
+
+
+def _run_projection_view_pass(graph: torch.fx.Graph) -> bool:
+    before = str(graph)
+    for compiler_pass in compile_options()["post_grad_custom_pre_pass"]:
+        compiler_pass(graph, is_inference=True)
+    return str(graph) != before
+
 
 _TARGETS = ["convrot_int8", "nvfp4", "convrot_nvfp4"]
 
@@ -107,14 +114,14 @@ def test_normalization_preserves_projection_operands_and_output_metadata(target,
     operands = linear.args[1:]
     output_value = restored.meta["val"]
 
-    assert normalize_projection_views(graph)
+    assert _run_projection_view_pass(graph)
     assert linear.args == (source, *operands)
     assert linear.meta["val"] is output_value
     assert "eager_input_vals" not in linear.meta
     assert list(graph.nodes)[-1].args == (linear,)
     assert flattened not in graph.nodes
     assert restored not in graph.nodes
-    assert not normalize_projection_views(graph)
+    assert not _run_projection_view_pass(graph)
     graph.lint()
 
 
@@ -126,7 +133,7 @@ def test_symbolic_leading_dimensions_do_not_add_guards(target):
         graph, source, _, linear, restored = _graph(target, (batch, tokens, 64))
         output_value = restored.meta["val"]
         guards = tuple(shape_env.guards)
-        assert normalize_projection_views(graph)
+        assert _run_projection_view_pass(graph)
         assert linear.args[0] is source
         assert linear.meta["val"] is output_value
         assert tuple(shape_env.guards) == guards
@@ -143,7 +150,7 @@ def test_external_consumers_keep_their_shapes(target, consumer):
     output.args = ((restored, extra),)
     shape = exposed.meta["val"].shape
 
-    assert normalize_projection_views(graph) == (consumer != "linear")
+    assert _run_projection_view_pass(graph) == (consumer != "linear")
     assert extra.args[0].meta["val"].shape == shape
     if consumer == "input_view":
         assert extra.args[0] is flattened
@@ -172,7 +179,7 @@ def test_unsupported_reshape_layouts_remain_unchanged(failure):
     else:
         del flattened.meta["val"]
     original = str(graph)
-    assert not normalize_projection_views(graph)
+    assert not _run_projection_view_pass(graph)
     assert str(graph) == original
 
 
@@ -183,6 +190,6 @@ def test_attention_head_reshape_is_preserved():
         heads = graph.call_function(torch.ops.aten.reshape.default, (restored, (2, 3, 2, 64)))
     heads.meta["val"] = restored.meta["val"].reshape(2, 3, 2, 64)
     output.args = (heads,)
-    assert normalize_projection_views(graph)
+    assert _run_projection_view_pass(graph)
     assert heads.args == (linear, (2, 3, 2, 64))
     graph.lint()

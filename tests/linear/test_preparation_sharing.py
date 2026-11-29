@@ -1,83 +1,155 @@
-"""Tests for the backend-neutral preparation-sharing graph pass."""
+"""Tests for shared input preparation across linear FX rewrites."""
 
 import operator
 
+import pytest
 import torch
+from _accelerators import (
+    ensure_convrot_int8_linear_ops,
+    ensure_nvfp4_linear_ops,
+    mock_cuda_target,
+)
+from torch._subclasses.fake_tensor import FakeTensorMode
 
-from piper_kernels.linear._preparation_sharing import PreparationMatchKey, share_preparation
-
-
-class _ToyRule:
-    """Replace repeated binary calls with calls fed by one prepared source."""
-
-    def __init__(self, linear_target: object) -> None:
-        self.linear_target = linear_target
-
-    def match_key(self, node: torch.fx.Node) -> PreparationMatchKey | None:
-        source = node.args[0]
-        return (source, source) if isinstance(source, torch.fx.Node) else None
-
-    def prepare(self, graph: torch.fx.Graph, first: torch.fx.Node) -> torch.fx.Node:
-        source = first.args[0]
-        assert isinstance(source, torch.fx.Node)
-        return graph.call_function(operator.neg, args=(source,))
-
-    def replace(
-        self,
-        graph: torch.fx.Graph,
-        node: torch.fx.Node,
-        prepared: torch.fx.Node,
-    ) -> torch.fx.Node:
-        return graph.call_function(operator.sub, args=(prepared, node.args[1]))
+from piper_kernels import compile_options
+from piper_kernels.weights.nvfp4 import PiperNVFP4Tensor
 
 
-def _call(
-    graph: torch.fx.Graph,
-    target: object,
-    source: torch.fx.Node,
-    value: int,
-) -> torch.fx.Node:
-    node = graph.call_function(target, args=(source, value))  # type: ignore[arg-type]
-    node.meta = {"val": torch.empty(4), "eager_input_vals": (torch.empty(4), value)}
-    return node
+def _run_linear_post_grad_pass(graph: torch.fx.Graph) -> None:
+    for compiler_pass in compile_options(linear=True)["post_grad_custom_pre_pass"]:
+        compiler_pass(graph, is_inference=True)
 
 
-def test_pass_shares_groups_and_keeps_replacements_at_original_positions() -> None:
+def test_share_linear_preparations_preserves_consumer_order_and_meta() -> None:
+    ensure_convrot_int8_linear_ops()
+    with FakeTensorMode():
+        fx_x = torch.empty((4, 64), dtype=torch.bfloat16, device="cuda")
+        fx_w = torch.empty((64, 64), dtype=torch.int8, device="cuda")
+        fx_s = torch.empty((64, 1), dtype=torch.float32, device="cuda")
+
     graph = torch.fx.Graph()
-    shared = graph.placeholder("shared")
-    singleton = graph.placeholder("singleton")
-    first = _call(graph, operator.add, shared, 1)
+    x = graph.placeholder("x")
+    x.meta["val"] = fx_x
+    w1 = graph.placeholder("w1")
+    w1.meta["val"] = fx_w
+    s1 = graph.placeholder("s1")
+    s1.meta["val"] = fx_s
+    w2 = graph.placeholder("w2")
+    w2.meta["val"] = fx_w
+    s2 = graph.placeholder("s2")
+    s2.meta["val"] = fx_s
+
+    first = graph.call_function(
+        torch.ops.piper_kernels.convrot_int8_linear.default,
+        args=(x, w1, s1, None, 64, None, None),
+    )
+    first.meta["val"] = fx_x
+    first.meta["eager_input_vals"] = (fx_x,)
     middle = graph.call_function(torch.relu, args=(first,))
-    second = _call(graph, operator.add, shared, 2)
-    untouched = _call(graph, operator.add, singleton, 3)
-    graph.output((first, middle, second, untouched))
+    middle.meta["val"] = fx_x
+    second = graph.call_function(
+        torch.ops.piper_kernels.convrot_int8_linear.default,
+        args=(x, w2, s2, None, 64, None, None),
+    )
+    second.meta["val"] = fx_x
+    second.meta["eager_input_vals"] = (fx_x,)
+    untouched = graph.call_function(
+        torch.ops.piper_kernels.convrot_int8_linear.default,
+        args=(middle, w1, s1, None, 64, None, None),
+    )
+    untouched.meta["val"] = fx_x
+    graph.output((middle, second, untouched))
 
-    share_preparation(graph, (_ToyRule(operator.add),))
+    _run_linear_post_grad_pass(graph)
 
-    nodes = list(graph.nodes)
-    replacements = [node for node in nodes if node.target is operator.sub]
-    assert len(replacements) == 2
-    assert nodes.index(replacements[0]) < nodes.index(middle) < nodes.index(replacements[1])
-    assert sum(node.target is operator.neg for node in nodes) == 1
-    assert sum(node.target is operator.add for node in nodes) == 1
-    assert all(node.meta["val"].shape == (4,) for node in replacements)
-    assert all("eager_input_vals" not in node.meta for node in replacements)
-    graph.lint()
+    nodes = [node for node in graph.nodes if node.op == "call_function"]
+    targets = [node.target for node in nodes]
+    assert targets == [
+        torch.ops.piper_kernels.convrot_int8_prepare_input.default,
+        operator.getitem,
+        operator.getitem,
+        torch.ops.piper_kernels.convrot_int8_linear_prepared.default,
+        torch.relu,
+        torch.ops.piper_kernels.convrot_int8_linear_prepared.default,
+        torch.ops.piper_kernels.convrot_int8_linear.default,
+    ]
+    assert middle.args[0] is nodes[3]
+    assert untouched.args[0] is middle
+    assert "val" in nodes[3].meta
+    assert "eager_input_vals" not in nodes[3].meta
+    assert "val" in nodes[5].meta
+    assert "eager_input_vals" not in nodes[5].meta
 
 
-def test_rewrite_runs_every_rule() -> None:
+def test_share_linear_preparations_rewrites_multiple_formats_in_one_pass(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ensure_convrot_int8_linear_ops()
+    ensure_nvfp4_linear_ops()
+    mock_cuda_target(monkeypatch, (12, 0))
+    with FakeTensorMode():
+        fx_x = torch.empty((4, 64), dtype=torch.bfloat16, device="cuda")
+        fx_w_int8 = torch.empty((64, 64), dtype=torch.int8, device="cuda")
+        fx_s_int8 = torch.empty((64, 1), dtype=torch.float32, device="cuda")
+        fx_ps = torch.empty((), dtype=torch.float32, device="cuda")
+        weight_nvfp4 = PiperNVFP4Tensor.from_hp(
+            torch.empty((64, 64), dtype=torch.bfloat16, device="cuda"),
+            per_tensor_scale=fx_ps,
+            is_swizzled_scales=True,
+        )
+
     graph = torch.fx.Graph()
-    shared = graph.placeholder("shared")
-    first_add = _call(graph, operator.add, shared, 1)
-    second_add = _call(graph, operator.add, shared, 2)
-    first_mul = _call(graph, operator.mul, shared, 3)
-    second_mul = _call(graph, operator.mul, shared, 4)
-    graph.output((first_add, second_add, first_mul, second_mul))
+    x = graph.placeholder("x")
+    x.meta["val"] = fx_x
+    aps = graph.placeholder("aps")
+    aps.meta["val"] = fx_ps
+    w1 = graph.placeholder("w1")
+    w1.meta["val"] = fx_w_int8
+    s1 = graph.placeholder("s1")
+    s1.meta["val"] = fx_s_int8
+    w2 = graph.placeholder("w2")
+    w2.meta["val"] = fx_w_int8
+    s2 = graph.placeholder("s2")
+    s2.meta["val"] = fx_s_int8
+    wn1 = graph.placeholder("wn1")
+    wn1.meta["val"] = weight_nvfp4.qdata
+    sn1 = graph.placeholder("sn1")
+    sn1.meta["val"] = weight_nvfp4.scale
+    pn1 = graph.placeholder("pn1")
+    pn1.meta["val"] = fx_ps
+    wn2 = graph.placeholder("wn2")
+    wn2.meta["val"] = weight_nvfp4.qdata
+    sn2 = graph.placeholder("sn2")
+    sn2.meta["val"] = weight_nvfp4.scale
+    pn2 = graph.placeholder("pn2")
+    pn2.meta["val"] = fx_ps
 
-    share_preparation(graph, (_ToyRule(operator.add), _ToyRule(operator.mul)))
+    i1 = graph.call_function(
+        torch.ops.piper_kernels.convrot_int8_linear.default,
+        args=(x, w1, s1, None, 64, None, None),
+    )
+    i1.meta["val"] = fx_x
+    i2 = graph.call_function(
+        torch.ops.piper_kernels.convrot_int8_linear.default,
+        args=(x, w2, s2, None, 64, None, None),
+    )
+    i2.meta["val"] = fx_x
+    n1 = graph.call_function(
+        torch.ops.piper_kernels.nvfp4_linear.default,
+        args=(x, wn1, sn1, pn1, aps, None, False),
+    )
+    n1.meta["val"] = fx_x
+    n2 = graph.call_function(
+        torch.ops.piper_kernels.nvfp4_linear.default,
+        args=(x, wn2, sn2, pn2, aps, None, False),
+    )
+    n2.meta["val"] = fx_x
+    graph.output((i1, i2, n1, n2))
 
-    nodes = list(graph.nodes)
-    assert sum(node.target is operator.sub for node in nodes) == 4
-    assert sum(node.target is operator.neg for node in nodes) == 2
-    assert all(node.target not in (operator.add, operator.mul) for node in nodes)
-    graph.lint()
+    _run_linear_post_grad_pass(graph)
+
+    targets = [node.target for node in graph.nodes if node.op == "call_function"]
+    assert targets.count(torch.ops.piper_kernels.convrot_int8_prepare_input.default) == 1
+    assert targets.count(torch.ops.piper_kernels.convrot_int8_linear_prepared.default) == 2
+    assert targets.count(torch.ops.piper_kernels.nvfp4_prepare_input.default) == 1
+    assert targets.count(torch.ops.piper_kernels.nvfp4_linear_prepared.default) == 2

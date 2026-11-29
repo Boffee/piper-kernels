@@ -2,19 +2,50 @@
 
 import pytest
 import torch
-from _accelerators import exact_sm120_available
+from _accelerators import ensure_nvfp4_linear_ops, exact_sm120_available
 from torch.nn import functional as F  # noqa: N812
 from torch.utils._python_dispatch import TorchDispatchMode
 
-from piper_kernels._input_activations import apply_input_activation
 from piper_kernels.linear.convrot.nvfp4 import triton as convrot_nvfp4
-from piper_kernels.linear.nvfp4 import _ops as nvfp4_ops
 from piper_kernels.linear.nvfp4 import reference as nvfp4_reference
 from piper_kernels.weights.convrot import triton as convrot_backend
-from piper_kernels.weights.convrot._rotation import rotate_groups
 from piper_kernels.weights.convrot.nvfp4 import triton as convrot_nvfp4_primitives
 from piper_kernels.weights.nvfp4 import PiperNVFP4Tensor
-from piper_kernels.weights.nvfp4 import _layout as nvfp4_layout
+
+
+def _prepare_nvfp4_input(*args, **kwargs):
+    ensure_nvfp4_linear_ops()
+    return torch.ops.piper_kernels.nvfp4_prepare_input(*args, **kwargs)
+
+
+def _nvfp4_linear_prepared(*args):
+    ensure_nvfp4_linear_ops()
+    return torch.ops.piper_kernels.nvfp4_linear_prepared(*args)
+
+
+def _scale_shape(rows: int, features: int) -> torch.Size:
+    return PiperNVFP4Tensor.from_hp(
+        torch.empty((rows, features), dtype=torch.bfloat16, device="meta"),
+        is_swizzled_scales=True,
+    ).scale.shape
+
+
+def _rotate_groups(tensor: torch.Tensor, group_size: int) -> torch.Tensor:
+    h4 = torch.tensor(
+        ((1, 1, 1, -1), (1, 1, -1, 1), (1, -1, 1, 1), (-1, 1, 1, 1)),
+        device=tensor.device,
+        dtype=tensor.dtype,
+    )
+    hadamard = h4
+    while hadamard.shape[0] < group_size:
+        hadamard = torch.kron(hadamard, h4)
+    hadamard = hadamard / (group_size**0.5)
+    return (tensor.reshape(*tensor.shape[:-1], -1, group_size) @ hadamard).reshape_as(tensor)
+
+
+def _apply_swiglu(tensor: torch.Tensor) -> torch.Tensor:
+    value, gate = tensor.float().chunk(2, dim=-1)
+    return value * F.silu(gate)
 
 
 def _materialized_optimized_preparation(
@@ -30,7 +61,7 @@ def _materialized_optimized_preparation(
         group_size,
         num_warps=4,
     )
-    return nvfp4_ops.prepare_input(rotated, None, True)
+    return _prepare_nvfp4_input(rotated, None, True)
 
 
 @pytest.mark.parametrize(
@@ -123,7 +154,7 @@ def test_scale_and_static_stages_match_dynamic_preparation_with_reusable_output(
         dtype=torch.uint8,
     )
     scale_storage = torch.empty(
-        nvfp4_layout.scale_shape(256, input_features),
+        _scale_shape(256, input_features),
         device="cuda",
         dtype=torch.float8_e4m3fn,
     )
@@ -202,12 +233,12 @@ def test_dynamic_preparation_runs_existing_nvfp4_gemm() -> None:
     torch.manual_seed(603)
     input = torch.randn((257, 256), device="cuda", dtype=torch.bfloat16)  # noqa: A001
     weight = torch.randn((128, 256), device="cuda", dtype=torch.bfloat16)
-    rotated_weight = rotate_groups(weight, 16)
-    weight_qdata, weight_scale, weight_per_tensor_scale = nvfp4_ops.prepare_input(
+    rotated_weight = _rotate_groups(weight, 16)
+    weight_qdata, weight_scale, weight_per_tensor_scale = _prepare_nvfp4_input(
         rotated_weight, None, True
     )
 
-    expected = nvfp4_ops._execute_prepared(
+    expected = _nvfp4_linear_prepared(
         *_materialized_optimized_preparation(input, 16),
         weight_qdata,
         weight_scale,
@@ -215,7 +246,7 @@ def test_dynamic_preparation_runs_existing_nvfp4_gemm() -> None:
         None,
         input.dtype,
     )
-    actual = nvfp4_ops._execute_prepared(
+    actual = _nvfp4_linear_prepared(
         *convrot_nvfp4.prepare_dynamic(input, 16),
         weight_qdata,
         weight_scale,
@@ -238,12 +269,12 @@ def test_swiglu_preparation_matches_materialized_activation(
     torch._dynamo.reset()
     torch.manual_seed(607 + group_size + dynamic)
     input = torch.randn(17, 512, device="cuda", dtype=torch.bfloat16)  # noqa: A001
-    activated = apply_input_activation(input, "swiglu")
+    activated = _apply_swiglu(input)
     rotated = torch.empty_like(activated)
     convrot_backend.rotate_input(activated, rotated, group_size, num_warps=4)
 
     if dynamic:
-        expected = nvfp4_ops.prepare_input(rotated, None, True)
+        expected = _prepare_nvfp4_input(rotated, None, True)
         actual = convrot_nvfp4.prepare_dynamic(input, group_size, "swiglu")
     else:
         per_tensor_scale = torch.tensor(1.0 / 448.0, device="cuda", dtype=torch.float32)
@@ -324,7 +355,7 @@ def _dequantize_prepared_nvfp4(
 ) -> torch.Tensor:
     qdata, scale, per_tensor_scale = prepared
     if high_first:
-        qdata = nvfp4_layout.swap_packed_pairs(qdata)
+        qdata = ((qdata & 0x0F) << 4) | (qdata >> 4)
     return (
         PiperNVFP4Tensor(qdata, scale, 16, torch.float32, is_swizzled_scales=True).dequantize(
             torch.float32

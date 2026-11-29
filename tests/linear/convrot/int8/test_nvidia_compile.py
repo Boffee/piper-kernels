@@ -12,9 +12,23 @@ from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.linear.convrot.int8 import triton as kernels
 from piper_kernels.linear.convrot.int8._nvidia import gluon_async_copy as gluon
 from piper_kernels.linear.convrot.int8._nvidia import gluon_tma, policy
-from piper_kernels.linear.convrot.int8._nvidia.policy import NvidiaExecutionPlan
 from piper_kernels.weights.convrot.int8 import triton as kernels_weights
-from piper_kernels.weights.convrot.int8._packing import fused_preparation_chunks
+
+
+def _expected_fused_chunks(in_features: int) -> tuple[int, int]:
+    block_size = max(128, 1 << (in_features - 1).bit_length())
+    if block_size <= 4096:
+        return 1, block_size
+    candidates = [
+        (chunk_count, chunk_size)
+        for chunk_count in (1, 2, 3)
+        for chunk_width in [(in_features + chunk_count - 1) // chunk_count]
+        for chunk_size in [max(128, 1 << (chunk_width - 1).bit_length())]
+        if chunk_size <= 16384
+        and not (chunk_count == 1 and chunk_size > 8192)
+        and chunk_size * (chunk_count - 1) < in_features
+    ]
+    return min(candidates, key=lambda candidate: (candidate[0] * candidate[1], candidate[0]))
 
 
 @pytest.mark.parametrize("architecture", [75, 89, 120])
@@ -22,7 +36,7 @@ from piper_kernels.weights.convrot.int8._packing import fused_preparation_chunks
 def test_nvidia_preparation_compiles_without_a_device(architecture, static):
     target = AcceleratorTarget("cuda", f"sm{architecture}")
     plan = policy.select_execution_plan(target, in_features=5376)
-    chunk_count, chunk_size = fused_preparation_chunks(5376)
+    chunk_count, chunk_size = _expected_fused_chunks(5376)
     source = ASTSource(
         kernels_weights.rotate_quantize_rows_kernel,
         {
@@ -124,7 +138,7 @@ def test_sm8x_schedules_compile_within_consumer_shared_memory(
         rows=rows,
         out_features=out_features,
     )
-    assert isinstance(plan, NvidiaExecutionPlan)
+    assert isinstance(plan, policy.NvidiaExecutionPlan)
     compiled = _compile_int8_matmul(
         plan,
         architecture,

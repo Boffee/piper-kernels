@@ -4,9 +4,28 @@ import pytest
 import torch
 from _accelerators import blackwell_cuda_available
 
-from piper_kernels.weights.convrot._rotation import rotate_groups
 from piper_kernels.weights.convrot.nvfp4 import ConvRotNVFP4Tensor
-from piper_kernels.weights.nvfp4 import PiperNVFP4Tensor, _layout
+from piper_kernels.weights.nvfp4 import PiperNVFP4Tensor
+
+_MIN_WEIGHT_GLOBAL_SCALE = torch.finfo(torch.float32).tiny / (2.0**-9)
+
+
+def _per_tensor_amax_to_scale(amax: torch.Tensor) -> torch.Tensor:
+    return amax.to(torch.float32) / (448.0 * 6.0)
+
+
+def _rotate_groups(tensor: torch.Tensor, group_size: int) -> torch.Tensor:
+    h4 = torch.tensor(
+        ((1, 1, 1, -1), (1, 1, -1, 1), (1, -1, 1, 1), (-1, 1, 1, 1)),
+        device=tensor.device,
+        dtype=tensor.dtype,
+    )
+    hadamard = h4
+    while hadamard.shape[0] < group_size:
+        hadamard = torch.kron(hadamard, h4)
+    hadamard = hadamard / (group_size**0.5)
+    return (tensor.reshape(*tensor.shape[:-1], -1, group_size) @ hadamard).reshape_as(tensor)
+
 
 _CUDA_AVAILABLE = blackwell_cuda_available()
 gpu = [
@@ -37,7 +56,7 @@ def _weight(
         **({"group_size": group_size} if group_size else {}),
     ).to(device=device, dtype=dtype)
     if high_first:
-        weight.qdata.copy_(_layout.swap_packed_pairs(weight.qdata))
+        weight.qdata.copy_(((weight.qdata & 0x0F) << 4) | (weight.qdata >> 4))
         weight.high_first = True
     return weight
 
@@ -63,7 +82,9 @@ def _operands(weight, operation, *, rank=19, strided=False):
 def _merged(weight, operands, operation, alpha, beta):
     base = PiperNVFP4Tensor.dequantize(weight, torch.float32)
     group_size = getattr(weight, "group_size", 0)
-    update = rotate_groups(operands[-1].float(), group_size) if group_size else operands[-1].float()
+    update = (
+        _rotate_groups(operands[-1].float(), group_size) if group_size else operands[-1].float()
+    )
     if operation == "addmm" and group_size and weight.device.type == "cuda":
         # The optimized dot deliberately retains native FP16/BF16 operands.
         # Model that hardware boundary, but keep dequantization and merging FP32.
@@ -98,7 +119,7 @@ def test_merge_retains_update_smaller_than_bfloat16_ulp(device):
     base = weight.dequantize(torch.float32)
     previous_scale = weight.per_tensor_scale.clone()
     update = torch.ones_like(base, dtype=torch.bfloat16)
-    expected_scale = _layout.per_tensor_amax_to_scale((base + 2**-10).abs().amax())
+    expected_scale = _per_tensor_amax_to_scale((base + 2**-10).abs().amax())
 
     weight.add_(update, alpha=2**-10)
 
@@ -143,8 +164,8 @@ def test_update_matches_quantized_dense_reference(device, operation, group_size,
     weight = _weight(group_size, dtype=dtype, device=device)
     operands = _operands(weight, operation, strided=True)
     merged = _merged(weight, operands, operation, 0.375, 0.25)
-    global_scale = _layout.per_tensor_amax_to_scale(merged.float().abs().amax()).clamp_min(
-        _layout.MIN_WEIGHT_GLOBAL_SCALE
+    global_scale = _per_tensor_amax_to_scale(merged.float().abs().amax()).clamp_min(
+        _MIN_WEIGHT_GLOBAL_SCALE
     )
     expected = PiperNVFP4Tensor.from_hp(
         merged.float(),
@@ -295,7 +316,7 @@ def test_partial_tiles_and_negative_coefficients(operation, group_size, rows, fe
     merged = _merged(weight, operands, operation, -0.5, -1)
     expected = PiperNVFP4Tensor.from_hp(
         merged.float(),
-        per_tensor_scale=_layout.per_tensor_amax_to_scale(merged.abs().amax()),
+        per_tensor_scale=_per_tensor_amax_to_scale(merged.abs().amax()),
         is_swizzled_scales=swizzled,
     )
 

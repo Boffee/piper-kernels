@@ -8,7 +8,7 @@ from torch.nn import functional as F  # noqa: N812
 from piper_kernels import compile_options
 from piper_kernels.linear.nvfp4 import reference
 from piper_kernels.weights.convrot.nvfp4 import ConvRotNVFP4Tensor
-from piper_kernels.weights.nvfp4 import PiperNVFP4Tensor, _layout
+from piper_kernels.weights.nvfp4 import PiperNVFP4Tensor
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
@@ -21,7 +21,11 @@ def test_empty_reference_preparation_and_projection(dtype, dynamic, group_size, 
     scale = None if dynamic else torch.tensor(0.25)
     prepared = reference.prepare_input(value, scale, dynamic, activation, group_size=group_size)
     assert prepared[0].shape == (0, 16)
-    assert prepared[1].shape == _layout.scale_shape(0, 32)
+    empty_scale_cols = PiperNVFP4Tensor.from_hp(
+        torch.empty((128, 32), dtype=dtype, device="meta"),
+        is_swizzled_scales=True,
+    ).scale.shape[1]
+    assert prepared[1].shape == (0, empty_scale_cols)
     assert prepared[2].item() == (0 if dynamic else 0.25)
     meta_value = value.to("meta")
     meta_scale = None if scale is None else scale.to("meta")

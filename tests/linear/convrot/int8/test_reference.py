@@ -6,9 +6,23 @@ from torch._subclasses.fake_tensor import FakeTensor, FakeTensorMode
 
 from piper_kernels.linear.convrot import convrot_int8_linear
 from piper_kernels.linear.convrot.int8.reference import linear
-from piper_kernels.weights.convrot._rotation import build_hadamard, rotate_groups
 from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
-from piper_kernels.weights.convrot.int8._quantization import dynamic_quantize_rows
+
+
+def _rotate_groups(tensor: torch.Tensor, group_size: int) -> torch.Tensor:
+    compute = tensor.float() if tensor.dtype in (torch.float16, torch.bfloat16) else tensor
+    rotated = compute.reshape(-1, tensor.shape[-1] // group_size, group_size)
+    stride = 1
+    while stride < group_size:
+        stage = rotated.reshape(*rotated.shape[:-1], group_size // (4 * stride), 4, stride)
+        first, second, third, fourth = (stage * 0.5).unbind(-2)
+        p = first + second
+        q = first - second
+        r = third + fourth
+        s = third - fourth
+        rotated = torch.stack((p + s, p - s, q + r, r - q), dim=-2).reshape(rotated.shape)
+        stride *= 4
+    return rotated.to(dtype=tensor.dtype).reshape(tensor.shape)
 
 
 @pytest.mark.parametrize(
@@ -29,13 +43,22 @@ def test_int8_normalization_avoids_bfloat16_double_rounding(device) -> None:
     # maximum, so its terminal INT8 code is round(127 * 2/3) = 85, not 84.
     values = torch.tensor([[0.02001953125, 0.030029296875]], dtype=torch.bfloat16, device=device)
     expected = torch.tensor([[85, 127]], dtype=torch.int8, device=device)
-    actual, scale = dynamic_quantize_rows(values)
-    assert torch.equal(actual, expected)
+    h4 = torch.tensor(
+        ((1, 1, 1, -1), (1, 1, -1, 1), (1, -1, 1, 1), (-1, 1, 1, 1)), dtype=torch.float32
+    )
+    h16 = torch.kron(h4, h4) / 4.0
+    rotated_bf16 = (
+        (h16[0] * 0.02001953125 + h16[1] * 0.030029296875)
+        .unsqueeze(0)
+        .to(device=device, dtype=torch.bfloat16)
+    )
+    wrapped = ConvRotInt8Tensor.from_hp(rotated_bf16, group_size=16)
+    assert torch.equal(wrapped.qdata[:, :2], expected)
     if device == "cuda":
         from piper_kernels.weights.convrot.int8.triton import quantize_rows_kernel  # noqa: PLC0415
 
         output = torch.empty_like(expected)
-        output_scale = torch.empty_like(scale)
+        output_scale = torch.empty_like(wrapped.scale)
         quantize_rows_kernel[(1,)](
             values,
             output,
@@ -46,14 +69,14 @@ def test_int8_normalization_avoids_bfloat16_double_rounding(device) -> None:
             accelerator_backend="hip" if torch.version.hip is not None else "cuda",
         )
         assert torch.equal(output, expected)
-        torch.testing.assert_close(output_scale, scale)
+        torch.testing.assert_close(output_scale, wrapped.scale)
 
 
 def test_cpu_linear_matches_explicit_w8a8_reference() -> None:
     torch.manual_seed(4)
     group_size, in_features, out_features = 16, 32, 11
     weight = torch.randn(out_features, in_features)
-    rotated_weight = rotate_groups(weight, group_size)
+    rotated_weight = _rotate_groups(weight, group_size)
     weight_scale = (rotated_weight.abs().amax(dim=1, keepdim=True) / 127.0).clamp(min=1e-30)
     weight_qdata = (rotated_weight / weight_scale).round().clamp(-128, 127).to(torch.int8)
     wrapped = ConvRotInt8Tensor.from_quantized(
@@ -65,8 +88,9 @@ def test_cpu_linear_matches_explicit_w8a8_reference() -> None:
     activation = torch.randn(7, in_features)
     bias = torch.randn(out_features)
 
-    rotated_input = rotate_groups(activation, group_size)
-    input_qdata, input_scale = dynamic_quantize_rows(rotated_input)
+    rotated_input = _rotate_groups(activation, group_size)
+    input_scale = (rotated_input.abs().amax(dim=-1, keepdim=True) / 127.0).clamp(min=1e-30)
+    input_qdata = (rotated_input / input_scale).round().clamp(-128, 127).to(torch.int8)
     accumulated = input_qdata.to(torch.int32) @ weight_qdata.T.to(torch.int32)
     expected = accumulated.float() * input_scale * weight_scale.T + bias
 
@@ -182,7 +206,13 @@ def test_public_linear_propagates_meta_metadata() -> None:
 
 
 def test_public_linear_supports_fake_tensors() -> None:
-    build_hadamard(16)
+    warm_weight = ConvRotInt8Tensor.from_quantized(
+        torch.empty(1, 16, dtype=torch.int8),
+        torch.ones(1, 1, dtype=torch.float32),
+        group_size=16,
+        logical_dtype=torch.float32,
+    )
+    convrot_int8_linear(torch.empty(1, 16), warm_weight)
     with FakeTensorMode():
         weight = ConvRotInt8Tensor.from_quantized(
             torch.empty(11, 32, dtype=torch.int8),
@@ -296,10 +326,14 @@ def test_public_linear_rejects_wrong_raw_width(activation: torch.Tensor) -> None
 
 
 def test_dynamic_quantize_rows_handles_underflowing_float16_scale() -> None:
-    value = torch.zeros(2, 16, dtype=torch.float16)
-    value[0, 0] = 1e-6
+    h4 = torch.tensor(
+        ((1, 1, 1, -1), (1, 1, -1, 1), (1, -1, 1, 1), (-1, 1, 1, 1)), dtype=torch.float32
+    )
+    h16_row0 = torch.kron(h4, h4)[0] / 4.0
+    value = torch.stack((h16_row0 * 5e-7, torch.zeros(16))).to(torch.float16)
 
-    qdata, scale = dynamic_quantize_rows(value)
+    wrapped = ConvRotInt8Tensor.from_hp(value, group_size=16)
+    qdata, scale = wrapped.qdata, wrapped.scale
 
     assert qdata[0, 0] == 127
     assert torch.count_nonzero(qdata[0, 1:]) == 0

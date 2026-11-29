@@ -4,8 +4,20 @@ import pytest
 import torch
 
 from piper_kernels.weights.convrot import triton as rotation_triton
-from piper_kernels.weights.convrot._rotation import rotate_groups
 from piper_kernels.weights.convrot.int8 import triton as int8_weight_triton
+
+
+def _rotate_groups(tensor: torch.Tensor, group_size: int) -> torch.Tensor:
+    h4 = torch.tensor(
+        ((1, 1, 1, -1), (1, 1, -1, 1), (1, -1, 1, 1), (-1, 1, 1, 1)),
+        device=tensor.device,
+        dtype=tensor.dtype,
+    )
+    hadamard = h4
+    while hadamard.shape[0] < group_size:
+        hadamard = torch.kron(hadamard, h4)
+    hadamard = hadamard / (group_size**0.5)
+    return (tensor.reshape(*tensor.shape[:-1], -1, group_size) @ hadamard).reshape_as(tensor)
 
 
 @pytest.mark.gpu
@@ -21,7 +33,7 @@ def test_factorized_h4_rotation_matches_gpu_reference(
     actual = torch.empty_like(activation)
 
     rotation_triton.rotate_input(activation, actual, group_size, num_warps=4)
-    expected = rotate_groups(activation, group_size)
+    expected = _rotate_groups(activation, group_size)
 
     torch.testing.assert_close(actual, expected)
 
@@ -44,7 +56,7 @@ def test_factorized_h4_rotation_handles_rounding_boundary_values(
     actual = torch.empty_like(activation)
 
     rotation_triton.rotate_input(activation, actual, group_size, num_warps=4)
-    expected = rotate_groups(activation, group_size)
+    expected = _rotate_groups(activation, group_size)
 
     torch.testing.assert_close(actual, expected)
 

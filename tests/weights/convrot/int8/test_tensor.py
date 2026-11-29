@@ -4,9 +4,24 @@ import pytest
 import torch
 from torch.nn import functional as F  # noqa: N812
 
-from piper_kernels.weights.convrot._rotation import rotate_groups
 from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
 from piper_kernels.weights.convrot.int8 import tensor as tensor_module
+
+
+def _rotate_groups(tensor: torch.Tensor, group_size: int) -> torch.Tensor:
+    compute = tensor.float() if tensor.dtype in (torch.float16, torch.bfloat16) else tensor
+    rotated = compute.reshape(-1, tensor.shape[-1] // group_size, group_size)
+    stride = 1
+    while stride < group_size:
+        stage = rotated.reshape(*rotated.shape[:-1], group_size // (4 * stride), 4, stride)
+        first, second, third, fourth = (stage * 0.5).unbind(-2)
+        p = first + second
+        q = first - second
+        r = third + fourth
+        s = third - fourth
+        rotated = torch.stack((p + s, p - s, q + r, r - q), dim=-2).reshape(rotated.shape)
+        stride *= 4
+    return rotated.to(dtype=tensor.dtype).reshape(tensor.shape)
 
 
 def test_dequantize_unrotates_the_stored_weight() -> None:
@@ -18,7 +33,7 @@ def test_dequantize_unrotates_the_stored_weight() -> None:
         group_size=16,
         logical_dtype=torch.float32,
     )
-    expected = rotate_groups(qdata.float() * scale, 16)
+    expected = _rotate_groups(qdata.float() * scale, 16)
     assert torch.equal(wrapped.dequantize(), expected)
 
 
@@ -34,7 +49,7 @@ def test_dequantize_accepts_an_output_dtype(output_dtype: torch.dtype) -> None:
     )
 
     actual = wrapped.dequantize(output_dtype)
-    expected = rotate_groups(
+    expected = _rotate_groups(
         qdata.float() * scale,
         16,
     ).to(output_dtype)
@@ -147,7 +162,7 @@ def test_dequantize_revalidates_canonical_storage_layout(storage_name: str) -> N
 def test_from_hp_rotates_and_quantizes_each_weight_row(dtype: torch.dtype) -> None:
     torch.manual_seed(12)
     weight = torch.randn(7, 32, dtype=dtype)
-    rotated = rotate_groups(weight.float(), 16)
+    rotated = _rotate_groups(weight.float(), 16)
     expected_scale = (rotated.abs().amax(dim=-1, keepdim=True) / 127.0).clamp(min=1e-30)
     expected_qdata = (rotated / expected_scale).round().clamp(-128, 127).to(torch.int8)
 
