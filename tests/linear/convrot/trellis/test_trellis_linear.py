@@ -917,6 +917,8 @@ def test_trellis_rdna4_regimes_compile_without_spills(
         (32, 256, 196, torch.bfloat16, torch.float32),
         (48, 256, 148, torch.float16, None),
         (64, 128, 72, torch.bfloat16, torch.bfloat16),
+        (128, 256, 196, torch.bfloat16, torch.bfloat16),
+        (256, 128, 72, torch.float16, None),
     ],
     ids=[
         "m8-bs64-w1-bf16-nobias",
@@ -925,6 +927,8 @@ def test_trellis_rdna4_regimes_compile_without_spills(
         "m32-bs256-w2-bf16-fp32bias",
         "m48-bs256-w1-fp16-nobias",
         "m64-bs128-w1-bf16",
+        "m128-bs256-w2-bf16",
+        "m256-bs128-w1-fp16-nobias",
     ],
 )
 def test_trellis_rdna4_gluon_w8a8_compiles_without_spills(
@@ -957,6 +961,8 @@ def test_trellis_rdna4_gluon_w8a8_compiles_without_spills(
     assert "v_mul_u32_u24" in amdgcn
     assert "v_sad_u8" in amdgcn
     assert "v_perm_b32" in amdgcn
+    assert "global_load_b64" in amdgcn
+    assert "v_rndne_f32" not in amdgcn
     if rocm_fences_only_lds():
         assert "global_inv" not in amdgcn
 
@@ -974,11 +980,11 @@ def test_trellis_rdna4_gluon_w8a8_compiles_without_spills(
         ),
         pytest.param(
             GPUTarget("hip", "gfx1201", 32),
-            65,
+            257,
             256,
             False,
             marks=pytest.mark.skipif(sys.platform != "linux", reason="HIP compiler is Linux-only"),
-            id="rdna4-m65",
+            id="rdna4-m257",
         ),
         pytest.param(
             GPUTarget("hip", "gfx1201", 32),
@@ -1883,6 +1889,9 @@ def test_gpu_large_batch_w8a8_multi_chunk_matches_int8(
         (16, 1, 256, 148, torch.bfloat16),
         (17, 129, 64, 36, torch.float16),
         (33, 1, 128, 100, torch.float32),
+        (65, 65, 64, 52, torch.bfloat16),
+        (129, 129, 128, 72, torch.float16),
+        (256, 77, 256, 196, torch.float32),
     ],
     ids=[
         "m5-n1-bs64-w1-bf16",
@@ -1897,6 +1906,9 @@ def test_gpu_large_batch_w8a8_multi_chunk_matches_int8(
         "m16-n1-bs256-w1-bf16",
         "m17-n129-bs64-w1-fp16",
         "m33-n1-bs128-w2-fp32",
+        "m65-n65-bs64-w2-bf16",
+        "m129-n129-bs128-w1-fp16",
+        "m256-n77-bs256-w2-fp32",
     ],
 )
 def test_gpu_rdna4_gluon_w8a8_edge_cases_match_int8(
@@ -2131,7 +2143,9 @@ def test_gpu_torch_compile_dynamic_single_graph(variable_rows: bool) -> None:
 @_gpu
 @pytest.mark.parametrize("variable_rows", [False, True], ids=["uniform", "variable"])
 @pytest.mark.parametrize(
-    "rows", [1, 4, 32, 64], ids=["gemv-m1", "gemv-m4", "prefill-m32", "prefill-m64"]
+    "rows",
+    [1, 4, 32, 64, 128],
+    ids=["gemv-m1", "gemv-m4", "prefill-m32", "prefill-m64", "prefill-m128"],
 )
 def test_gpu_cuda_graph_capture_and_replay(variable_rows: bool, rows: int) -> None:
     out_features, in_features, block_size, group_size = 128, 512, 256, 256
