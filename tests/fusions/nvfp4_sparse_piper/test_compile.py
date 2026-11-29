@@ -7,6 +7,7 @@ from typing import TypedDict, Unpack
 
 import pytest
 import torch
+import triton
 from _accelerators import (
     ensure_nvfp4_linear_ops,
     exact_sm120_available,
@@ -24,10 +25,6 @@ from piper_kernels import (
     compile_options,
     sparse_piper_coarse_residual,
 )
-from piper_kernels.attention.sparse_piper_attention._contracts import (
-    _MEAN_ROUTING,
-    _MINMAX_ROUTING,
-)
 from piper_kernels.fusions.nvfp4_sparse_piper import key as fused_key
 from piper_kernels.fusions.nvfp4_sparse_piper import output as nvfp4_output
 from piper_kernels.fusions.nvfp4_sparse_piper import query as fused_query
@@ -42,6 +39,10 @@ from .._nvfp4_sparse_piper_graphs import (
     build_quantized_attention_output_graph,
     run_nvfp4_passes,
 )
+
+_ = (fused_key, nvfp4_output, fused_query, fused_value)
+_MINMAX_ROUTING = 0
+_MEAN_ROUTING = 1
 
 _POST_GRAD_PRE_PASS = "post_grad_custom_pre_pass"
 _GROUP_SIZES = [pytest.param(None, id="nvfp4"), pytest.param(64, id="convrot64")]
@@ -292,9 +293,16 @@ class _BoundedSparseProjectionAttentionOutput(_SparseProjectionAttentionOutput):
     coarse_scale = 0.125
     coarse_key_blocks = 3
 
-    def __init__(self, **config: Unpack[_SparseOutputConfig]) -> None:
+    def __init__(
+        self,
+        *,
+        coarse_key_blocks: int | None = None,
+        **config: Unpack[_SparseOutputConfig],
+    ) -> None:
         super().__init__(**config)
         self.routing = config.get("routing", "minmax")
+        if coarse_key_blocks is not None:
+            self.coarse_key_blocks = coarse_key_blocks
 
     def forward(
         self,
@@ -335,8 +343,13 @@ class _BoundedSparseProjectionAttentionOutput(_SparseProjectionAttentionOutput):
 class _ProjectedGateCoarseSparseAttentionOutput(_BoundedSparseProjectionAttentionOutput):
     """Bounded coarse attention whose gate is projected from hidden states."""
 
-    def __init__(self, **config: Unpack[_SparseOutputConfig]) -> None:
-        super().__init__(**config)
+    def __init__(
+        self,
+        *,
+        coarse_key_blocks: int | None = None,
+        **config: Unpack[_SparseOutputConfig],
+    ) -> None:
+        super().__init__(coarse_key_blocks=coarse_key_blocks, **config)
         query_weight = self.query.weight
         assert isinstance(query_weight, PiperNVFP4Tensor)
         dense = torch.randn(
@@ -416,7 +429,7 @@ def _run_explicit_attention_output(
     q_input = _prepare_nvfp4_input(hidden_states, model.query.weight)
     k_input = _prepare_nvfp4_input(hidden_states, model.key.weight)
     v_input = _prepare_nvfp4_input(hidden_states, model.value.weight)
-    query = fused_query.project_query(
+    query = torch.ops.piper_kernels.nvfp4_sparse_piper_project_query.default(
         *q_input,
         *_nvfp4_storage(model.query.weight),
         model.query.bias,
@@ -430,7 +443,7 @@ def _run_explicit_attention_output(
         block_lengths,
         head_dim=model.head_dim,
     )
-    key = fused_key.project_key(
+    key = torch.ops.piper_kernels.nvfp4_sparse_piper_project_key.default(
         *k_input,
         *_nvfp4_storage(model.key.weight),
         model.key.bias,
@@ -443,7 +456,7 @@ def _run_explicit_attention_output(
         block_lengths,
         head_dim=model.head_dim,
     )
-    value = fused_value.project_value(
+    value = torch.ops.piper_kernels.nvfp4_sparse_piper_project_value.default(
         *v_input,
         *_nvfp4_storage(model.value.weight),
         model.value.bias,
@@ -1045,7 +1058,6 @@ def test_cuda_compile_fuses_nvfp4_attention_output(
 @pytest.mark.parametrize("output_dynamic", [False, True])
 def test_cuda_compile_fuses_every_bounded_nvfp4_attention_feature(
     output_dynamic: bool,
-    monkeypatch,
     head_dim: int,
     dynamic: bool,
     routing: str,
@@ -1054,8 +1066,6 @@ def test_cuda_compile_fuses_every_bounded_nvfp4_attention_feature(
     model = _BoundedSparseProjectionAttentionOutput(
         dynamic=dynamic, routing=routing, output_dynamic=output_dynamic, head_dim=head_dim
     ).eval()
-    if output_dynamic:
-        monkeypatch.setattr(nvfp4_output, "_DYNAMIC_QUERY_CHUNK_ROWS", 128)
     hidden_states = torch.randn(
         (model.batch, model.sequence_length, model.input_features),
         device="cuda",
@@ -1109,46 +1119,95 @@ def test_cuda_compile_fuses_every_bounded_nvfp4_attention_feature(
 
 @pytest.mark.gpu
 @pytest.mark.skipif(not exact_sm120_available(), reason="requires exact NVIDIA SM120")
+def test_cuda_compile_fuses_multi_chunk_bounded_dynamic_output() -> None:
+    torch.manual_seed(833)
+
+    class _LargeBoundedDynamicOutput(_BoundedSparseProjectionAttentionOutput):
+        sequence_length = 32_896
+        sparse_key_blocks = 32_896 // 64
+        coarse_key_blocks = 32_896 // 64
+
+    model = _LargeBoundedDynamicOutput(
+        dynamic=False,
+        routing="minmax",
+        output_dynamic=True,
+        head_dim=128,
+    ).eval()
+    hidden_states = torch.randn(
+        (model.batch, model.sequence_length, model.input_features),
+        device="cuda",
+        dtype=torch.bfloat16,
+    )
+    coarse_gate = torch.randn(
+        (model.batch, model.sequence_length, model.heads, model.head_dim),
+        device="cuda",
+        dtype=torch.bfloat16,
+    )
+    block_lengths = torch.tensor(
+        [64, 51] * (model.sequence_length // 128), device="cuda", dtype=torch.int32
+    )
+    valid_rows = (torch.arange(64, device="cuda")[None, :] < block_lengths[:, None]).flatten()
+    capture = TargetCapturePass()
+    with torch.no_grad():
+        expected = _run_explicit_attention_output(
+            model,
+            hidden_states,
+            coarse_gate=coarse_gate,
+            block_lengths=block_lengths,
+            sparse_query_blocks=2,
+        )
+        torch._dynamo.reset()
+        actual = torch.compile(
+            model,
+            fullgraph=True,
+            options=capture.wrap_options(compile_options(attention=True)),
+        )(hidden_states, coarse_gate, block_lengths, 2)
+
+    assert_fusion_output_close(actual[:, valid_rows], expected[:, valid_rows])
+    assert (
+        capture.targets.count(
+            torch.ops.piper_kernels.nvfp4_sparse_piper_projected_query_attention_output.default
+        )
+        == 1
+    )
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not exact_sm120_available(), reason="requires exact NVIDIA SM120")
 @pytest.mark.parametrize("group_size", _GROUP_SIZES)
 @pytest.mark.parametrize(
     ("dynamic", "routing", "preparation_count"),
     [(False, "minmax", 4), (False, "mean", 4), (True, "minmax", 1)],
 )
-# test_prepared_projection_family_fuses_without_materializing_linears covers Q/K norms;
-# test_cuda_compile_fuses_nvfp4_attention_output covers their dtype/head-size pairs.
-# Retain both formats, gate layouts, all dtypes, routing, preparation sharing, and chunk boundaries.
 @pytest.mark.parametrize(
-    ("dtype", "key_affine", "query_chunk_rows", "output_dynamic"),
+    ("dtype", "key_affine", "sequence_length", "output_dynamic"),
     [
-        (torch.float16, False, 128, False),
-        (torch.bfloat16, True, 128, False),
-        (torch.float32, False, 128, False),
-        (torch.bfloat16, True, 8_192, False),
-        (torch.bfloat16, False, 128, True),
+        (torch.float16, False, 960, False),
+        (torch.bfloat16, True, 960, False),
+        (torch.float32, False, 960, False),
+        (torch.bfloat16, True, 8_320, False),
+        (torch.bfloat16, False, 960, True),
     ],
 )
 def test_cuda_compile_lifetime_chunks_a_projected_coarse_gate(
-    monkeypatch: pytest.MonkeyPatch,
     group_size: int | None,
     key_affine: bool,
     dtype: torch.dtype,
     dynamic: bool,
     routing: str,
     preparation_count: int,
-    query_chunk_rows: int,
+    sequence_length: int,
     output_dynamic: bool,
 ) -> None:
-    # Exercise eight windows with a short tail and the single-window path.
-    monkeypatch.setattr(nvfp4_output, "_DEFAULT_QUERY_CHUNK_ROWS", query_chunk_rows)
-    if output_dynamic:
-        monkeypatch.setattr(nvfp4_output, "_DYNAMIC_QUERY_CHUNK_ROWS", query_chunk_rows)
     torch.manual_seed(839 + (0 if group_size is None else group_size) + dynamic)
     model = _ProjectedGateCoarseSparseAttentionOutput(
         dynamic=dynamic,
         routing=routing,
         output_dynamic=output_dynamic,
         group_size=group_size,
-        sequence_length=960,
+        sequence_length=sequence_length,
+        sparse_key_blocks=sequence_length // 64,
+        coarse_key_blocks=sequence_length // 64,
     ).eval()
     model.set_activation_dtype(dtype)
     if not key_affine:
@@ -1158,16 +1217,12 @@ def test_cuda_compile_lifetime_chunks_a_projected_coarse_gate(
         device="cuda",
         dtype=dtype,
     )
-    block_lengths = torch.tensor([64, 17, 51] * 5, device="cuda", dtype=torch.int32)
+    block_lengths = torch.tensor(
+        [64, 17, 51] * (sequence_length // 192), device="cuda", dtype=torch.int32
+    )
+    if block_lengths.numel() < sequence_length // 64:
+        block_lengths = torch.full((sequence_length // 64,), 64, device="cuda", dtype=torch.int32)
     valid_rows = (torch.arange(64, device="cuda")[None, :] < block_lengths[:, None]).flatten()
-    gate_chunks = []
-    project_gate = nvfp4_output._PreparedGateProjection.project
-
-    def record_gate_chunk(projection, out, start, rows):
-        gate_chunks.append((start, rows, out.data_ptr()))
-        project_gate(projection, out, start, rows)
-
-    monkeypatch.setattr(nvfp4_output._PreparedGateProjection, "project", record_gate_chunk)
     capture = TargetCapturePass()
     with torch.no_grad():
         gate_input = _prepare_nvfp4_input(hidden_states, model.gate.weight)
@@ -1205,13 +1260,6 @@ def test_cuda_compile_lifetime_chunks_a_projected_coarse_gate(
         expected[:, valid_rows],
         relative_l2=5e-3 if output_dynamic else 1e-3,
     )
-    assert [(start, rows) for start, rows, _ in gate_chunks] == [
-        (start, min(query_chunk_rows, model.sequence_length - start))
-        for start in range(0, model.sequence_length, query_chunk_rows)
-    ]
-    assert len({pointer for _, _, pointer in gate_chunks}) == (
-        1 if output_dynamic else min(2, len(gate_chunks))
-    )
     assert capture.targets.count(expected_prepare) == preparation_count
     assert (
         capture.targets.count(
@@ -1221,6 +1269,130 @@ def test_cuda_compile_lifetime_chunks_a_projected_coarse_gate(
     )
     assert _op_absent(capture.targets, "nvfp4_linear")
     assert _op_absent(capture.targets, "nvfp4_linear_prepared")
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not exact_sm120_available(), reason="requires exact NVIDIA SM120")
+@pytest.mark.parametrize("group_size", _GROUP_SIZES)
+@pytest.mark.parametrize("output_dynamic", [False, True])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+def test_projected_coarse_gate_direct_op_streams_across_eight_chunks(
+    group_size: int | None,
+    output_dynamic: bool,
+    dtype: torch.dtype,
+) -> None:
+    torch.manual_seed(841 + (0 if group_size is None else group_size))
+    model = _ProjectedGateCoarseSparseAttentionOutput(
+        dynamic=False,
+        routing="minmax",
+        output_dynamic=output_dynamic,
+        group_size=group_size,
+        sequence_length=960,
+    ).eval()
+    model.set_activation_dtype(dtype)
+    hidden_states = torch.randn(
+        (model.batch, model.sequence_length, model.input_features),
+        device="cuda",
+        dtype=dtype,
+    )
+    block_lengths = torch.tensor([64, 17, 51] * 5, device="cuda", dtype=torch.int32)
+    valid_rows = (torch.arange(64, device="cuda")[None, :] < block_lengths[:, None]).flatten()
+
+    with torch.no_grad():
+        prepared_input = _prepare_nvfp4_input(hidden_states, model.query.weight)
+        k_input = _prepare_nvfp4_input(hidden_states, model.key.weight)
+        v_input = _prepare_nvfp4_input(hidden_states, model.value.weight)
+        gate_input = _prepare_nvfp4_input(hidden_states, model.gate.weight)
+        coarse_gate = torch.ops.piper_kernels.nvfp4_linear_prepared(
+            *gate_input,
+            *_nvfp4_storage(model.gate.weight),
+            model.gate.bias,
+            dtype,
+        ).view(model.batch, model.sequence_length, model.heads, model.head_dim)
+        expected = _run_explicit_attention_output(
+            model,
+            hidden_states,
+            coarse_gate=coarse_gate,
+            block_lengths=block_lengths,
+            sparse_query_blocks=2,
+        )
+        key_args = torch.ops.piper_kernels.nvfp4_sparse_piper_project_key.default(
+            *k_input,
+            *_nvfp4_storage(model.key.weight),
+            model.key.bias,
+            model.key_norm,
+            model.cos,
+            model.sin,
+            1e-5,
+            128,
+            model.sparse_attention._routing_mode,
+            block_lengths,
+            head_dim=model.head_dim,
+        )
+        value_args = torch.ops.piper_kernels.nvfp4_sparse_piper_project_value.default(
+            *v_input,
+            *_nvfp4_storage(model.value.weight),
+            model.value.bias,
+            128,
+            block_lengths,
+            head_dim=model.head_dim,
+        )
+        launched: list[tuple[str, object]] = []
+
+        def record_launch(metadata: object) -> None:
+            info = metadata.get()  # type: ignore[attr-defined]
+            launched.append((info.get("name", ""), info.get("stream")))
+
+        triton.knobs.runtime.launch_enter_hook.add(record_launch)
+        try:
+            actual = (
+                torch.ops.piper_kernels.nvfp4_sparse_piper_projected_query_attention_output.default(
+                    *prepared_input,
+                    *_nvfp4_storage(model.query.weight),
+                    model.query.bias,
+                    model.query_norm,
+                    model.cos,
+                    model.sin,
+                    1e-5,
+                    model.head_dim**-0.5,
+                    *key_args,
+                    *value_args,
+                    model.sparse_attention._ratio_profile,
+                    model.sparse_key_blocks,
+                    model.sequence_length,
+                    model.sparse_attention._routing_mode,
+                    model.output.weight.qdata,
+                    model.output.weight.scale,
+                    model.output.weight.per_tensor_scale,
+                    None if output_dynamic else model.output.weight.act_per_tensor_scale,
+                    model.output.bias,
+                    128,
+                    block_lengths,
+                    None,
+                    model.coarse_scale,
+                    model.coarse_key_blocks,
+                    2,
+                    *gate_input,
+                    *_nvfp4_storage(model.gate.weight),
+                    model.gate.bias,
+                    output_dtype=dtype,
+                    dynamic_activation_scale=output_dynamic,
+                    group_size=group_size,
+                )
+            )
+        finally:
+            triton.knobs.runtime.launch_enter_hook.remove(record_launch)
+
+    assert_fusion_output_close(
+        actual[:, valid_rows],
+        expected[:, valid_rows],
+        relative_l2=5e-3 if output_dynamic else 1e-3,
+    )
+    # 960 rows chunked by 128 yields 8 windows (7 x 128 + 1 x 64).
+    assert sum("_sparse_piper_attention_kernel" in name for name, _ in launched) == 8
+    distinct_streams = {stream for _, stream in launched}
+    expected_streams = 1 if output_dynamic else (3 if dtype is torch.float32 else 2)
+    assert len(distinct_streams) == expected_streams
 
 
 @pytest.mark.gpu

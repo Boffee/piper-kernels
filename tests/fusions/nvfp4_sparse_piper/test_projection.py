@@ -6,10 +6,6 @@ import pytest
 import torch
 from _accelerators import exact_sm120_available
 
-from piper_kernels.attention.sparse_piper_attention._contracts import (
-    _MEAN_ROUTING,
-    _MINMAX_ROUTING,
-)
 from piper_kernels.fusions.nvfp4_sparse_piper import key, query, value
 
 from ._helpers import (
@@ -20,6 +16,9 @@ from ._helpers import (
     query_reference,
     value_reference,
 )
+
+_MINMAX_ROUTING = 0
+_MEAN_ROUTING = 1
 
 
 @pytest.mark.gpu

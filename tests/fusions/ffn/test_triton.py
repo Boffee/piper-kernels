@@ -3,28 +3,29 @@
 from __future__ import annotations
 
 from dataclasses import replace
-from unittest.mock import Mock
 
 import pytest
 import torch
-from _accelerators import exact_gfx1201_available, exact_sm120_available, sm8x_available
+import triton
+from _accelerators import (
+    ensure_nvfp4_linear_ops,
+    exact_gfx1201_available,
+    exact_sm120_available,
+    sm8x_available,
+)
 from torch.nn import functional as F  # noqa: N812
 
-from piper_kernels.fusions.ffn import _convrot_int8 as int8_ffn
-from piper_kernels.fusions.ffn import _nvfp4 as nvfp4_ffn
-from piper_kernels.linear.convrot.int8 import _backend as int8_backend
 from piper_kernels.linear.convrot.int8 import reference as int8_reference
-from piper_kernels.linear.convrot.nvfp4 import triton as convrot_nvfp4_backend
-from piper_kernels.linear.nvfp4 import _ops as nvfp4_ops
+from piper_kernels.linear.nvfp4 import _projection
 from piper_kernels.linear.nvfp4 import reference as nvfp4_reference
 from piper_kernels.linear.nvfp4 import triton as nvfp4_backend
-from piper_kernels.weights.nvfp4 import triton as nvfp4_primitives
 
 from .._convrot_int8 import Linear as Int8Linear
 from ._helpers import (
     Activation,
     Int8Operands,
     assert_residual_add_matches_gated_updates,
+    ensure_ffn_ops,
     make_int8_operands,
     make_nvfp4_operands,
     materialized_int8,
@@ -38,6 +39,26 @@ _FUSED_SWIGLU_GPU = pytest.mark.skipif(
     not (exact_sm120_available() or sm8x_available() or exact_gfx1201_available()),
     reason="requires NVIDIA SM8x/SM120 or ROCm gfx1201",
 )
+
+
+def _int8_ffn_op():
+    ensure_ffn_ops("convrot_int8")
+    return torch.ops.piper_kernels.convrot_int8_ffn.default
+
+
+def _int8_ffn_update_op():
+    ensure_ffn_ops("convrot_int8")
+    return torch.ops.piper_kernels.convrot_int8_ffn_update_.default
+
+
+def _nvfp4_ffn_op():
+    ensure_ffn_ops("nvfp4")
+    return torch.ops.piper_kernels.nvfp4_ffn.default
+
+
+def _nvfp4_ffn_update_op():
+    ensure_ffn_ops("nvfp4")
+    return torch.ops.piper_kernels.nvfp4_ffn_update_.default
 
 
 def _materialized_gated_updates(
@@ -69,7 +90,7 @@ def test_convrot_int8_chunked_ffn_matches_materialized(
     torch.manual_seed(501 + rows)
     operands = make_int8_operands(activation, rows=rows, bias_dtype=bias_dtype, dtype=dtype)
     expected = materialized_int8(operands)
-    actual = int8_ffn.convrot_int8_ffn_op(**operands.arguments(chunk_rows))
+    actual = _int8_ffn_op()(**operands.arguments(chunk_rows))
 
     assert actual.dtype is dtype
     assert relative_l2(actual, expected) < 0.01
@@ -128,7 +149,7 @@ def test_convrot_int8_shape_boundaries_match_portable_math(
         operands.down.bias,
         activation_fn="swiglu",
     )
-    actual = int8_ffn.convrot_int8_ffn_op(**operands.arguments(chunk_rows))
+    actual = _int8_ffn_op()(**operands.arguments(chunk_rows))
     assert actual.shape == (rows, columns)
     assert actual.isfinite().all()
     assert relative_l2(actual, expected) < 0.01
@@ -147,10 +168,10 @@ def test_convrot_int8_preserves_operand_stream_and_caller_device(device_index: i
         stream = torch.cuda.Stream(device=device)
         with torch.cuda.stream(stream):
             operands = make_int8_operands("swiglu", rows=129)
-            expected = int8_ffn.convrot_int8_ffn_op(**operands.arguments(64))
+            expected = _int8_ffn_op()(**operands.arguments(64))
             with torch.cuda.device(0):
                 caller_stream = torch.cuda.current_stream()
-                actual = int8_ffn.convrot_int8_ffn_op(**operands.arguments(64))
+                actual = _int8_ffn_op()(**operands.arguments(64))
                 assert torch.cuda.current_device() == 0
                 assert torch.cuda.current_stream() == caller_stream
                 assert torch.cuda.current_stream(device) == stream
@@ -178,7 +199,7 @@ def test_convrot_int8_accepts_adjacent_checkpoint_views() -> None:
 
     assert up.qdata.untyped_storage().data_ptr() == gate.qdata.untyped_storage().data_ptr()
     assert gate.qdata.storage_offset() > 0
-    actual = int8_ffn.convrot_int8_ffn_op(**views.arguments(128))
+    actual = _int8_ffn_op()(**views.arguments(128))
     assert relative_l2(actual, materialized_int8(views)) < 0.01
 
 
@@ -207,7 +228,7 @@ def test_convrot_int8_fused_swiglu_ffn_matches_materialized(
         down_group_size=256,
     )
     expected = materialized_int8(operands)
-    actual = int8_ffn.convrot_int8_ffn_op(**operands.arguments(1_024))
+    actual = _int8_ffn_op()(**operands.arguments(1_024))
     assert actual.dtype is dtype
     assert relative_l2(actual, expected) < 0.01
 
@@ -220,7 +241,7 @@ def test_convrot_int8_fused_swiglu_ffn_matches_materialized(
         expected, base, reusable, update_gate, ffn_gate, gate_indices
     )
     actual_update = reusable.clone()
-    result = int8_ffn.convrot_int8_ffn_update_op(
+    result = _int8_ffn_update_op()(
         **operands.arguments(1_024),
         output=actual_update,
         base=base,
@@ -238,7 +259,7 @@ def test_convrot_int8_fused_swiglu_ffn_matches_materialized(
         distinct_expected = materialized_int8(
             operands, up_input_scale=up_scale, gate_input_scale=gate_scale
         )
-        distinct_actual = int8_ffn.convrot_int8_ffn_op(
+        distinct_actual = _int8_ffn_op()(
             **operands.arguments(1_024, up_input_scale=up_scale, gate_input_scale=gate_scale)
         )
         assert relative_l2(distinct_actual, distinct_expected) < 0.01
@@ -268,7 +289,7 @@ def test_convrot_int8_fused_swiglu_ffn_matches_materialized(
             gate_indices,
         )
         wide_actual = wide_reusable.clone()
-        wide_result = int8_ffn.convrot_int8_ffn_update_op(
+        wide_result = _int8_ffn_update_op()(
             **wide_operands.arguments(1_024),
             output=wide_actual,
             base=wide_base,
@@ -299,12 +320,12 @@ def test_convrot_int8_fused_swiglu_ffn_halves_projection_scratch() -> None:
     )
     kwargs = operands.arguments(chunk_rows)
     with torch.inference_mode():
-        warm = int8_ffn.convrot_int8_ffn_op(**kwargs)
+        warm = _int8_ffn_op()(**kwargs)
         torch.cuda.synchronize()
         del warm
         baseline = torch.cuda.memory_allocated()
         torch.cuda.reset_peak_memory_stats()
-        actual = int8_ffn.convrot_int8_ffn_op(**kwargs)
+        actual = _int8_ffn_op()(**kwargs)
         torch.cuda.synchronize()
         peak_extra = torch.cuda.max_memory_allocated() - baseline
 
@@ -323,7 +344,7 @@ def test_convrot_int8_fused_swiglu_ffn_halves_projection_scratch() -> None:
 )
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 def test_convrot_int8_static_scales_share_only_compatible_inputs(
-    monkeypatch: pytest.MonkeyPatch, mode: str, dtype: torch.dtype
+    mode: str, dtype: torch.dtype
 ) -> None:
     torch.manual_seed(1071)
     operands = make_int8_operands("swiglu", rows=129, dtype=dtype)
@@ -341,24 +362,28 @@ def test_convrot_int8_static_scales_share_only_compatible_inputs(
     expected = materialized_int8(
         operands, up_input_scale=up_s, gate_input_scale=gate_s, down_input_scale=down_s
     )
-    backend = int8_backend.require_linear_backend(operands.input)
-    prepare = Mock(wraps=backend.prepare_input)
-    project = Mock(wraps=backend.linear_prepared)
-    monkeypatch.setattr(backend, "prepare_input", prepare)
-    monkeypatch.setattr(backend, "linear_prepared", project)
+    launched: list[str] = []
 
-    actual = int8_ffn.convrot_int8_ffn_op(
-        **operands.arguments(
-            64, up_input_scale=up_s, gate_input_scale=gate_s, down_input_scale=down_s
+    def record(metadata: object) -> None:
+        launched.append(metadata.get().get("name", ""))  # type: ignore[attr-defined]
+
+    triton.knobs.runtime.launch_enter_hook.add(record)
+    try:
+        actual = _int8_ffn_op()(
+            **operands.arguments(
+                64, up_input_scale=up_s, gate_input_scale=gate_s, down_input_scale=down_s
+            )
         )
-    )
+    finally:
+        triton.knobs.runtime.launch_enter_hook.remove(record)
+
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
     shared = mode not in ("distinct", "mixed")
-    assert prepare.call_count == (6 if shared else 9)
-    assert project.call_count == prepare.call_count
-    assert sum(
-        call.kwargs.get("second_projection") is not None for call in project.call_args_list
-    ) == (3 if shared else 0)
+    # 3 chunks of rows=129 at chunk_rows=64 -> 2 prepare calls per chunk when shared, 3 otherwise.
+    prepare_launches = sum("rotate" in name and "quantize" in name for name in launched)
+    assert prepare_launches == (6 if shared else 9)
+    matmul_launches = sum("matmul" in name for name in launched)
+    assert matmul_launches == (6 if shared else 9)
 
 
 @pytest.mark.gpu
@@ -394,7 +419,7 @@ def test_nvfp4_chunked_ffn_matches_materialized(
         seed=963 + rows + up_dynamic + 10 * down_dynamic,
     )
     expected = materialized_nvfp4(operands)
-    actual = nvfp4_ffn.nvfp4_ffn_op(**operands.arguments(128))
+    actual = _nvfp4_ffn_op()(**operands.arguments(128))
     assert actual.dtype is dtype
     assert relative_l2(actual, expected) < (0.1 if down_dynamic else 0.07)
 
@@ -423,7 +448,7 @@ def test_nvfp4_nibble_order_distinct_scales_and_unit_scale(
         distinct_input_scales=activation == "swiglu",
         seed=967,
     )
-    actual = nvfp4_ffn.nvfp4_ffn_op(**operands.arguments(128))
+    actual = _nvfp4_ffn_op()(**operands.arguments(128))
     assert relative_l2(actual, materialized_nvfp4(operands)) < 0.06
 
     # Implicit unit scale (None) matches explicit scalar ones bitwise.
@@ -439,10 +464,8 @@ def test_nvfp4_nibble_order_distinct_scales_and_unit_scale(
                 else replace(operands.gate, activation_scale=scale),
             )
 
-        explicit = nvfp4_ffn.nvfp4_ffn_op(
-            **_with_scale(torch.ones((), device="cuda")).arguments(128)
-        )
-        implicit = nvfp4_ffn.nvfp4_ffn_op(**_with_scale(None).arguments(128))
+        explicit = _nvfp4_ffn_op()(**_with_scale(torch.ones((), device="cuda")).arguments(128))
+        implicit = _nvfp4_ffn_op()(**_with_scale(None).arguments(128))
         torch.testing.assert_close(implicit, explicit, rtol=0, atol=0)
 
 
@@ -461,7 +484,7 @@ def test_nvfp4_all_zero_guard(group_size: int | None) -> None:
         seed=969,
     )
     operands.input.zero_()
-    actual = nvfp4_ffn.nvfp4_ffn_op(**operands.arguments(128))
+    actual = _nvfp4_ffn_op()(**operands.arguments(128))
     assert torch.equal(actual, torch.zeros_like(actual))
 
 
@@ -475,6 +498,7 @@ def test_nvfp4_source_affine_precision_in_strided_workspace(
     with_weight_global_scale: bool,
     dtype: torch.dtype,
 ) -> None:
+    ensure_nvfp4_linear_ops()
     operands = make_nvfp4_operands(
         "swiglu",
         rows=127,
@@ -487,26 +511,21 @@ def test_nvfp4_source_affine_precision_in_strided_workspace(
     linear = operands.up
     if not with_weight_global_scale:
         linear.weight.per_tensor_scale = None
-    qdata, scale, global_scale = nvfp4_ops._prepare_compiled(
+    qdata, scale, global_scale = torch.ops.piper_kernels.nvfp4_prepare_input.default(
         operands.input, linear.activation_scale, linear.dynamic
     )
     width = linear.weight.shape[0]
     workspace = torch.full((127, 2 * width), float("nan"), device="cuda", dtype=dtype)
     actual = workspace[:, width:]
-    nvfp4_ffn._project_affine_chunk(
+    _projection.matmul_prepared_chunk_affine_out(
         qdata,
         scale,
         global_scale,
-        nvfp4_ffn.LinearOperands(
-            linear.weight.qdata,
-            linear.weight.scale,
-            linear.weight.per_tensor_scale,
-            linear.activation_scale,
-            linear.bias,
-            linear.dynamic,
-            None,
-            linear.weight.high_first,
-        ),
+        linear.weight.qdata,
+        linear.weight.scale,
+        linear.weight.per_tensor_scale,
+        linear.bias,
+        0,
         127,
         actual,
     )
@@ -520,15 +539,15 @@ def test_nvfp4_source_affine_precision_in_strided_workspace(
         linear.bias,
         dtype,
     )
+    assert bool(workspace[:, :width].isnan().all())
     assert relative_l2(actual, reference) < 0.0001
-    assert workspace[:, :width].isnan().all()
 
 
 @pytest.mark.gpu
 @_SM120
 @pytest.mark.parametrize("group_size", [None, 16], ids=["standard", "convrot"])
 def test_nvfp4_dynamic_source_preparation_uses_one_global_scale_and_bounded_chunks(
-    monkeypatch: pytest.MonkeyPatch, group_size: int | None
+    group_size: int | None,
 ) -> None:
     operands = make_nvfp4_operands(
         "swiglu",
@@ -539,41 +558,27 @@ def test_nvfp4_dynamic_source_preparation_uses_one_global_scale_and_bounded_chun
         down_group_size=group_size,
         seed=906,
     )
-    scale_rows: list[int] = []
-    prepared_rows: list[int] = []
+    launched: list[str] = []
 
+    def record(metadata: object) -> None:
+        launched.append(metadata.get().get("name", ""))  # type: ignore[attr-defined]
+
+    triton.knobs.runtime.launch_enter_hook.add(record)
+    try:
+        _nvfp4_ffn_op()(**operands.arguments(128))
+    finally:
+        triton.knobs.runtime.launch_enter_hook.remove(record)
+
+    # For 385 rows at chunk_rows=128 (4 chunks), global source scale runs once up front
+    # followed by per-chunk source and down preparation (8 total prepare launches).
+    assert sum("_amax_scale_kernel" in name for name in launched) == 5
     if group_size is None:
-        orig_scale = nvfp4_primitives.dynamic_scale
-        orig_prepare = nvfp4_backend.prepare_static_out
-
-        def track_scale(x: torch.Tensor) -> torch.Tensor:
-            scale_rows.append(x.shape[0])
-            return orig_scale(x)
-
-        def track_prepare(x: torch.Tensor, s: torch.Tensor, out, high_first: bool = False):
-            prepared_rows.append(x.shape[0])
-            return orig_prepare(x, s, out, high_first=high_first)
-
-        monkeypatch.setattr(nvfp4_primitives, "dynamic_scale", track_scale)
-        monkeypatch.setattr(nvfp4_backend, "prepare_static_out", track_prepare)
+        assert launched.count("_amax_partial_kernel") == 1
+        assert launched.count("_activation_amax_partial_kernel") == 4
+        assert launched.count("_prepare_static_kernel") == 8
     else:
-        orig_scale = convrot_nvfp4_backend.dynamic_scale
-        orig_prepare = convrot_nvfp4_backend.prepare_static_out
-
-        def track_scale(x: torch.Tensor, gs: int) -> torch.Tensor:
-            scale_rows.append(x.shape[0])
-            return orig_scale(x, gs)
-
-        def track_prepare(x: torch.Tensor, s: torch.Tensor, gs: int, out, high_first: bool = False):
-            prepared_rows.append(x.shape[0])
-            return orig_prepare(x, s, gs, out, high_first=high_first)
-
-        monkeypatch.setattr(convrot_nvfp4_backend, "dynamic_scale", track_scale)
-        monkeypatch.setattr(convrot_nvfp4_backend, "prepare_static_out", track_prepare)
-
-    nvfp4_ffn.nvfp4_ffn_op(**operands.arguments(128))
-    assert scale_rows == [385]
-    assert prepared_rows == [128, 128, 128, 1]
+        assert launched.count("_rotated_amax_kernel") == 5
+        assert launched.count("_rotate_quantize_kernel") == 8
 
 
 @pytest.mark.gpu
@@ -597,7 +602,7 @@ def test_ffn_update_gated_updates_and_residual_add(
         )
         ffn_kwargs = operands.arguments(64)
         ref_ffn = materialized_int8(operands)
-        update_op = int8_ffn.convrot_int8_ffn_update_op
+        update_op = _int8_ffn_update_op()
         tol = 0.01
     else:
         group = 16 if fmt == "convrot_nvfp4" else None
@@ -614,7 +619,7 @@ def test_ffn_update_gated_updates_and_residual_add(
         )
         ffn_kwargs = operands.arguments(128)
         ref_ffn = materialized_nvfp4(operands)
-        update_op = nvfp4_ffn.nvfp4_ffn_update_op
+        update_op = _nvfp4_ffn_update_op()
         tol = 0.07
 
     rows = operands.input.shape[0]
@@ -655,8 +660,8 @@ def test_all_four_custom_ops_pass_opcheck(fmt: str, activation: Activation) -> N
     if fmt == "convrot_int8":
         operands = make_int8_operands(activation, rows=65, output_features=128)
         kwargs = operands.arguments(64)
-        plain_op = int8_ffn.convrot_int8_ffn_op
-        update_op = int8_ffn.convrot_int8_ffn_update_op
+        plain_op = _int8_ffn_op()
+        update_op = _int8_ffn_update_op()
     else:
         group = 16 if fmt == "convrot_nvfp4" else None
         operands = make_nvfp4_operands(
@@ -670,8 +675,8 @@ def test_all_four_custom_ops_pass_opcheck(fmt: str, activation: Activation) -> N
             seed=601,
         )
         kwargs = operands.arguments(128)
-        plain_op = nvfp4_ffn.nvfp4_ffn_op
-        update_op = nvfp4_ffn.nvfp4_ffn_update_op
+        plain_op = _nvfp4_ffn_op()
+        update_op = _nvfp4_ffn_update_op()
 
     base = torch.randn(65, 128, dtype=torch.bfloat16, device="cuda")
     ffn_gate = torch.randn(4, 128, dtype=torch.bfloat16, device="cuda")
@@ -741,10 +746,11 @@ def test_direct_op_runs_under_dynamic_fullgraph_compile(
     if fmt == "convrot_int8":
         operands = make_int8_operands(activation, rows=257, bias_dtype=None)
         static_kwargs = {k: v for k, v in operands.arguments(128).items() if k != "input"}
+        ffn_op = _int8_ffn_op()
 
         @torch.compile(fullgraph=True, dynamic=True)
         def run(source: torch.Tensor) -> torch.Tensor:
-            return int8_ffn.convrot_int8_ffn_op(input=source, **static_kwargs)
+            return ffn_op(input=source, **static_kwargs)
 
         for rows in (257, 385):
             source = torch.randn(rows, 256, dtype=torch.bfloat16, device="cuda")
@@ -764,10 +770,11 @@ def test_direct_op_runs_under_dynamic_fullgraph_compile(
         seed=507,
     )
     nv_static_kwargs = {k: v for k, v in nv_operands.arguments(128).items() if k != "input"}
+    nv_ffn_op = _nvfp4_ffn_op()
 
     @torch.compile(fullgraph=True)
     def run_nv(source: torch.Tensor) -> torch.Tensor:
-        return nvfp4_ffn.nvfp4_ffn_op(input=source, **nv_static_kwargs)
+        return nv_ffn_op(input=source, **nv_static_kwargs)
 
     for rows in (257, 385):
         source = torch.randn(rows, 256, dtype=torch.bfloat16, device="cuda")
@@ -808,7 +815,7 @@ def test_nvfp4_multi_chunk_padded_scale_reuse_matches_materialized(
         seed=977 + input_features + output_features,
     )
     expected = materialized_nvfp4(operands)
-    actual = nvfp4_ffn.nvfp4_ffn_op(**operands.arguments(128))
+    actual = _nvfp4_ffn_op()(**operands.arguments(128))
     assert actual.dtype is torch.bfloat16
     assert relative_l2(actual, expected) < (0.12 if dynamic else 0.08)
 
@@ -842,12 +849,12 @@ def test_nvfp4_multi_chunk_ffn_reuses_activation_storage(
     )
     kwargs = operands.arguments(chunk_rows)
     with torch.inference_mode():
-        warm = nvfp4_ffn.nvfp4_ffn_op(**kwargs)
+        warm = _nvfp4_ffn_op()(**kwargs)
         torch.cuda.synchronize()
         del warm
         baseline = torch.cuda.memory_allocated()
         torch.cuda.reset_peak_memory_stats()
-        actual = nvfp4_ffn.nvfp4_ffn_op(**kwargs)
+        actual = _nvfp4_ffn_op()(**kwargs)
         torch.cuda.synchronize()
         peak_extra = torch.cuda.max_memory_allocated() - baseline
 

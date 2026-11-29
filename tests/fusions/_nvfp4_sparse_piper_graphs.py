@@ -12,11 +12,9 @@ from _accelerators import (
 )
 from torch._subclasses.fake_tensor import FakeTensorMode
 
-from piper_kernels import compile_options
-from piper_kernels.attention.sparse_piper_attention._contracts import (
-    _MINMAX_ROUTING,
-    _SparsePiperRatioProfile,
-)
+from piper_kernels import SparsePiperAttention, compile_options
+
+_MINMAX_ROUTING = 0
 
 
 def _placeholder(
@@ -31,7 +29,7 @@ def _placeholder(
 
 def _profile_placeholder(graph: torch.fx.Graph) -> torch.fx.Node:
     node = graph.placeholder("ratio_profile")
-    node.meta["val"] = _SparsePiperRatioProfile((5000, 10000))
+    node.meta["val"] = SparsePiperAttention((0.5, 1.0))._ratio_profile
     return node
 
 

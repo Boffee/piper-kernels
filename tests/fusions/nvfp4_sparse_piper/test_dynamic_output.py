@@ -9,7 +9,6 @@ from _accelerators import (
     exact_sm120_available,
 )
 
-from piper_kernels.fusions.nvfp4_sparse_piper import output
 from piper_kernels.weights.nvfp4 import PiperNVFP4Tensor
 
 from .._accuracy import assert_fusion_output_close
@@ -49,7 +48,7 @@ def test_dynamic_output_reuses_storage_and_replays(
     qdata = ((weight.qdata & 15) << 4) | (weight.qdata >> 4) if high_first else weight.qdata
     bias = torch.randn(output_features, device="cuda", dtype=torch.float32)
     projection_args = (qdata, weight.scale, weight.per_tensor_scale, None, bias)
-    op = output._attention_output_op
+    op = torch.ops.piper_kernels.nvfp4_sparse_piper_attention_output.default
     op_args = (*attention_args, *projection_args, 128)
     op_kwargs = {
         "dynamic_activation_scale": True,

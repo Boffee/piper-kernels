@@ -5,13 +5,13 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 import torch
+from _accelerators import ensure_nvfp4_linear_ops
 from torch.nn import functional as F  # noqa: N812
 
 from piper_kernels.attention.kernels.qk_quantization.int8.sage import (
     triton as qk_quantization,
 )
 from piper_kernels.attention.kernels.sparse_piper.layout import padded_sequence_length
-from piper_kernels.linear.nvfp4._projection import matmul_prepared_chunk_out
 from piper_kernels.weights.nvfp4 import PiperNVFP4Tensor
 
 _TILE_ROWS = 64
@@ -130,20 +130,16 @@ def materialize_projection(
     bias: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Materialize the raw BF16 GEMM and FP32 fused linear epilogue."""
-    rows = projection.input_qdata.shape[0]
-    output = torch.empty(
-        (rows, projection.weight_qdata.shape[0]),
-        device=projection.input_qdata.device,
-        dtype=torch.bfloat16,
-    )
-    raw = matmul_prepared_chunk_out(
+    ensure_nvfp4_linear_ops()
+    raw = torch.ops.piper_kernels.nvfp4_linear_prepared.default(
         projection.input_qdata,
         projection.input_scale,
+        torch.ones((), device=projection.input_qdata.device, dtype=torch.float32),
         projection.weight_qdata,
         projection.weight_scale,
-        0,
-        rows,
-        output,
+        torch.ones((), device=projection.input_qdata.device, dtype=torch.float32),
+        None,
+        torch.bfloat16,
     )
     global_scale = projection.input_per_tensor_scale * projection.weight_per_tensor_scale
     projected = raw.float() * global_scale

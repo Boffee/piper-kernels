@@ -8,7 +8,7 @@ from _accelerators import exact_sm120_available
 from _compile_capture import TargetCapturePass
 
 from piper_kernels import compile_options
-from piper_kernels.fusions.nvfp4_sparse_piper import output
+from piper_kernels.fusions.nvfp4_sparse_piper import output as _nvfp4_output  # noqa: F401
 
 from .._accuracy import assert_fusion_output_close
 from .test_compile import _run_explicit_attention_output, _SparseProjectionAttentionOutput
@@ -20,11 +20,16 @@ pytestmark = [
 ]
 
 
+class _ChunkedUnitOutputModel(_SparseProjectionAttentionOutput):
+    sequence_length = 8_320
+    sparse_key_blocks = 130
+
+
 @pytest.mark.parametrize("group_size", [None, 64], ids=["ordinary", "convrot"])
 def test_unit_output_matches_explicit_scale_and_replays(group_size: int | None) -> None:
     torch.manual_seed(1031)
     arguments, _ = _arguments(sequence_length=385, bias=True, group_size=group_size)
-    op = output._attention_output_op
+    op = torch.ops.piper_kernels.nvfp4_sparse_piper_attention_output.default
     # Four chunks, including a partial final chunk, exercise the consumer stream.
     unit = torch.ones((), device="cuda", dtype=torch.float32)
     explicit = (*arguments[:19], unit, *arguments[20:], 128)
@@ -55,17 +60,12 @@ def test_unit_output_matches_explicit_scale_and_replays(group_size: int | None) 
 
 
 @pytest.mark.parametrize("group_size", [None, 64], ids=["ordinary", "convrot"])
-def test_compile_fuses_unit_output(
-    group_size: int | None,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_compile_fuses_unit_output(group_size: int | None) -> None:
     torch.manual_seed(1033)
-    monkeypatch.setattr(output, "_DEFAULT_QUERY_CHUNK_ROWS", 128)
-    model = _SparseProjectionAttentionOutput(
+    model = _ChunkedUnitOutputModel(
         dynamic=True,
         output_dynamic=False,
         group_size=group_size,
-        sequence_length=384,
     ).eval()
     hidden_states = torch.randn(
         (model.batch, model.sequence_length, model.input_features),

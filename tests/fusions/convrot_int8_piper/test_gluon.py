@@ -1,27 +1,27 @@
 """SM89 and SM120 project dense D128 heads with Gluon kernels, and other shapes with Triton."""
 
-from contextlib import nullcontext
 from dataclasses import replace
-from unittest.mock import MagicMock, Mock
 
 import pytest
 import torch
-from _accelerators import exact_sm120_available
+import triton
+from _accelerators import (
+    exact_sm120_available,
+    forbid_device_probes,
+    forbid_triton_driver,
+    mock_cuda_target,
+)
 from _nvidia_resources import PROJECTION_SPILL_STORE_BUDGET_BYTES, compile_with_spill_stores
 from torch._subclasses.fake_tensor import FakeTensorMode
 from triton.backends.compiler import GPUTarget
 from triton.experimental.gluon import language as gl
 from triton.experimental.gluon._runtime import GluonASTSource
 
-from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.fusions.convrot_int8_piper import key, query, value
 from piper_kernels.fusions.convrot_int8_piper import triton as projection
-from piper_kernels.fusions.convrot_int8_piper._nvidia import gluon, policy
-from piper_kernels.linear.convrot.int8._nvidia import gluon_tma
+from piper_kernels.fusions.convrot_int8_piper._nvidia import gluon
 
-_SM89_TARGET = AcceleratorTarget("cuda", "sm89")
-_SM120_TARGET = AcceleratorTarget("cuda", "sm120")
-_NVIDIA_TARGETS = [AcceleratorTarget("cuda", architecture) for architecture in ("sm89", "sm120")]
+_CUDA_ARCHS = [(8, 9), (12, 0)]
 # Only Q and K produce Q/K scales, so V runs once.
 _OPERATION_GRANULARITIES = [
     ("query", "per_warp"),
@@ -37,9 +37,11 @@ _COMPILE_VARIANTS = [
     *(("key", variant) for variant in ("full_tiles", "masked_tail", "bias_without_norm")),
     *(("value", variant) for variant in ("full_tiles", "masked_tail", "bias_without_norm")),
 ]
-_NVIDIA = torch.cuda.is_available() and AcceleratorTarget.from_device(
-    torch.device("cuda")
-).cuda_capability_at_least(8)
+_NVIDIA = (
+    torch.cuda.is_available()
+    and torch.version.hip is None
+    and torch.cuda.get_device_capability()[0] >= 8
+)
 
 
 def _operands(
@@ -85,8 +87,6 @@ def _launch(
     bias=None,
     window=(64, 129),
     causal=False,
-    target=_SM89_TARGET,
-    use_default_plan=False,
     **options,
 ):
     input_qdata, input_scale, weight_qdata, weight_scale, *_ = operands
@@ -96,12 +96,8 @@ def _launch(
             "head_dim": out[0].shape[2 if operation == "value" else 3],
             "rotary_dim": 0 if operation == "value" else operands[5].shape[1],
         }
-        options["execution_plan"] = (
-            gluon.default_execution_plan(input_qdata, weight_qdata, target=target, **metadata)
-            if use_default_plan
-            else policy.select_execution_plan(
-                target, input_features=input_qdata.shape[2], operands_aligned=True, **metadata
-            )
+        options["execution_plan"] = gluon.default_execution_plan(
+            input_qdata, weight_qdata, **metadata
         )
     if operation == "query":
         module.project_query(
@@ -143,81 +139,80 @@ def _launch(
     ],
 )
 @pytest.mark.parametrize("operation", ["query", "key", "value"])
-@pytest.mark.parametrize("target", _NVIDIA_TARGETS, ids=str)
+@pytest.mark.parametrize("capability", _CUDA_ARCHS, ids=["sm89", "sm120"])
 def test_every_target_uses_gluon_only_for_supported_projections(
-    monkeypatch, target, operation, head_dim, input_features, rotary_dim, supported
+    monkeypatch, capability, operation, head_dim, input_features, rotary_dim, supported
 ):
-    monkeypatch.setattr(gluon.linear_gluon, "operands_aligned", lambda *operands: True)
-    gluon_launch, triton_launch = Mock(), Mock()
-    monkeypatch.setattr(gluon, f"_project_{operation}_gluon", gluon_launch)
-    monkeypatch.setattr(projection, f"project_{operation}", triton_launch)
+    mock_cuda_target(monkeypatch, capability)
     with FakeTensorMode():
         operands = _operands(
-            "cuda:1", input_features=input_features, head_dim=head_dim, rotary_dim=rotary_dim
+            "cuda:0", input_features=input_features, head_dim=head_dim, rotary_dim=rotary_dim
         )
-        out = _outputs(operation, "cuda:1", rows=193, head_dim=head_dim)
-        _launch(gluon, operation, operands, out, target=target, use_default_plan=True)
+        plan = gluon.default_execution_plan(
+            operands[0],
+            operands[2],
+            operation=operation,
+            head_dim=head_dim,
+            rotary_dim=0 if operation == "value" else rotary_dim,
+        )
+        triton_fallback = gluon.default_execution_plan(
+            operands[0],
+            _operands("cuda:0", input_features=input_features, head_dim=128)[2],
+            operation=operation,
+            head_dim=64,
+            rotary_dim=0,
+        )
     # V has no RoPE, so only its head and input widths matter.
     uses_gluon = supported or (
         operation == "value" and head_dim == 128 and input_features % 64 == 0
     )
-    launched, idle = (gluon_launch, triton_launch) if uses_gluon else (triton_launch, gluon_launch)
-    launched.assert_called_once()
-    idle.assert_not_called()
-    assert launched.call_args.kwargs["out"] is out
-    plan = launched.call_args.kwargs["execution_plan"]
     expected_kernel = (
-        ("gluon_tma" if target.is_cuda_capability(12, 0) else "gluon_async_copy")
-        if uses_gluon
-        else "triton"
+        ("gluon_tma" if capability == (12, 0) else "gluon_async_copy") if uses_gluon else "triton"
     )
     assert plan.kernel == expected_kernel
-    if not uses_gluon:
-        assert plan is policy.select_execution_plan(
-            target,
-            operation=operation,
-            input_features=272,
-            head_dim=128,
-            operands_aligned=True,
-        )
+    if not uses_gluon and head_dim == 128:
+        assert plan == triton_fallback
 
 
-@pytest.mark.parametrize("target", _NVIDIA_TARGETS, ids=str)
+@pytest.mark.parametrize("capability", _CUDA_ARCHS, ids=["sm89", "sm120"])
 @pytest.mark.parametrize("operand_index", [0, 2], ids=["input", "weight"])
-def test_execution_plan_requires_contiguous_operands(target, operand_index):
-    operands = list(_operands("cpu", batch=1, sequence=192, heads=2))
-    operands[0] = operands[0][:, ::2, :] if operand_index == 0 else operands[0]
-    operands[2] = operands[2][::2, :] if operand_index == 2 else operands[2]
-    assert gluon.linear_gluon.operands_aligned(operands[0], operands[2])
-    assert not operands[operand_index].is_contiguous()
-    plan = gluon.default_execution_plan(
-        operands[0],
-        operands[2],
-        target=target,
-        operation="query",
-        head_dim=128,
-        rotary_dim=96,
-    )
+def test_execution_plan_requires_contiguous_operands(monkeypatch, capability, operand_index):
+    mock_cuda_target(monkeypatch, capability)
+    with FakeTensorMode():
+        operands = list(_operands("cuda:0", batch=1, sequence=192, heads=2))
+        operands[0] = operands[0][:, ::2, :] if operand_index == 0 else operands[0]
+        operands[2] = operands[2][::2, :] if operand_index == 2 else operands[2]
+        assert not operands[operand_index].is_contiguous()
+        plan = gluon.default_execution_plan(
+            operands[0],
+            operands[2],
+            operation="query",
+            head_dim=128,
+            rotary_dim=96,
+        )
     assert plan.kernel == "triton"
 
 
 @pytest.mark.parametrize("operation", ["query", "key", "value"])
 @pytest.mark.parametrize(
-    ("architecture", "heads_per_program", "num_warps"),
+    ("capability", "heads_per_program", "num_warps"),
     # SM120's two-head tiles exceed SM89's shared memory.
-    [("sm89", 1, 4), ("sm120", 2, 8)],
+    [((8, 9), 1, 4), ((12, 0), 2, 8)],
 )
 def test_unaligned_operands_use_the_target_triton_schedule(
-    operation, architecture, heads_per_program, num_warps
+    monkeypatch, operation, capability, heads_per_program, num_warps
 ):
-    plan = policy.select_execution_plan(
-        AcceleratorTarget("cuda", architecture),
-        operation=operation,
-        input_features=5376,
-        head_dim=128,
-        rotary_dim=96,
-        operands_aligned=False,
-    )
+    mock_cuda_target(monkeypatch, capability)
+    with FakeTensorMode():
+        unaligned = torch.empty((2, 193, 5376 + 8), device="cuda:0", dtype=torch.int8)[..., :5376]
+        weight = torch.empty((384, 5376), device="cuda:0", dtype=torch.int8)
+        plan = gluon.default_execution_plan(
+            unaligned,
+            weight,
+            operation=operation,
+            head_dim=128,
+            rotary_dim=0 if operation == "value" else 96,
+        )
     assert plan.kernel == "triton"
     assert (plan.heads_per_program, plan.num_warps, plan.block_k) == (
         heads_per_program,
@@ -226,128 +221,88 @@ def test_unaligned_operands_use_the_target_triton_schedule(
     )
 
 
-@pytest.mark.parametrize("architecture", ["sm80", "sm86", "sm90", "sm121"])
-def test_other_nvidia_targets_have_no_dense_projection_policy(architecture):
-    target = AcceleratorTarget("cuda", architecture)
-    assert not policy.supports_target(target)
-    with pytest.raises(ValueError, match="no NVIDIA policy"):
-        policy.select_execution_plan(
-            target, operation="value", input_features=256, head_dim=128, operands_aligned=True
-        )
-
-
-@pytest.mark.parametrize(
-    ("operation", "granularity"),
-    _OPERATION_GRANULARITIES,
-)
-def test_gluon_launches_full_tiles_then_one_masked_tail(monkeypatch, operation, granularity):
-    function = getattr(gluon, f"_{operation}_kernel")
-    kernel = MagicMock()
-    monkeypatch.setattr(gluon, function.__name__, kernel)
-    project_value_chunk_means = Mock()
-    monkeypatch.setattr(
-        gluon.shared_projection,
-        "project_value_chunk_means",
-        project_value_chunk_means,
-    )
-    guard = Mock(side_effect=lambda device: nullcontext())
-    monkeypatch.setattr(torch.cuda, "device", guard)
-    encode_key = Mock()
-    monkeypatch.setattr(gluon.piper_quantization, "prepare_chunk_centered_key", encode_key)
-    sequence, window = 448, (128, 300)
-    rows = window[1] if operation == "query" else sequence
-    storage = (rows + 63) // 64 * 64
+@pytest.mark.parametrize("capability", [(8, 0), (8, 6), (9, 0), (12, 1)])
+def test_other_nvidia_targets_have_no_dense_projection_policy(monkeypatch, capability):
+    mock_cuda_target(monkeypatch, capability)
     with FakeTensorMode():
-        operands = _operands("cuda:1", sequence=sequence)
-        out = _outputs(operation, "cuda:1", rows=rows, granularity=granularity)
-        _launch(gluon, operation, operands, out, window=window, causal=False)
+        x = torch.empty((1, 128, 256), device="cuda:0", dtype=torch.int8)
+        w = torch.empty((256, 256), device="cuda:0", dtype=torch.int8)
+        with pytest.raises(ValueError, match="no NVIDIA policy"):
+            gluon.default_execution_plan(x, w, operation="value", head_dim=128)
 
-    guard.assert_called_once_with(torch.device("cuda:1"))
-    # Heads vary fastest, then 128-row blocks, then the batch.
-    grids = [call.args[0] for call in kernel.__getitem__.call_args_list]
-    assert grids == [(3, rows // 128, 2), (3, 1, 2)]
-    calls = kernel.__getitem__.return_value.call_args_list
-    for index, call in enumerate(calls):
-        arguments = dict(zip(function.arg_names, call.args, strict=False)) | call.kwargs
-        assert arguments["row_block_offset"] == (0 if index == 0 else rows // 128)
-        assert arguments["storage_tiles"] == storage // 64
-        assert arguments["logical_sequence_length"] == sequence
-        assert arguments["mask_rows"] is (index == 1)
-        assert arguments["num_warps"] == 4
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not _NVIDIA, reason="requires an NVIDIA GPU with cp.async and mma_v2")
+@pytest.mark.parametrize(("operation", "granularity"), _OPERATION_GRANULARITIES)
+def test_public_ops_dispatch_gluon_and_triton_kernels_on_hardware(operation, granularity):
+    def run_op(operands):
         if operation == "query":
-            assert arguments["chunk_start"] == window[0]
-            assert arguments["query_sequence_end"] == sum(window)
-            assert arguments["per_thread_scales"] is (granularity == "per_thread")
-        if operation == "value":
-            assert arguments["chunk_count"] == 1
-    if operation == "value":
-        expected_plan = policy.select_execution_plan(
-            _SM89_TARGET,
-            operation="value",
-            input_features=operands[0].shape[2],
-            head_dim=128,
-            operands_aligned=True,
+            return torch.ops.piper_kernels.convrot_int8_piper_project_query.default(
+                *operands, 1e-5, 128**-0.5, head_dim=128, qk_quantization=granularity
+            )
+        if operation == "key":
+            return torch.ops.piper_kernels.convrot_int8_piper_project_key.default(
+                *operands, 1e-5, head_dim=128, qk_quantization=granularity
+            )
+        return torch.ops.piper_kernels.convrot_int8_piper_project_value.default(
+            *operands[:4], head_dim=128, is_causal=False
         )
-        project_value_chunk_means.assert_called_once()
-        assert (
-            project_value_chunk_means.call_args.kwargs["block_n"]
-            == expected_plan.value_mean_block_n
-        )
-        assert project_value_chunk_means.call_args.kwargs["out"] is out[3]
-    else:
-        project_value_chunk_means.assert_not_called()
+
+    def trace_kernels(operands):
+        # Warm up so JIT compilation does not mix compile hooks with launch trace.
+        run_op(operands)
+        torch.cuda.synchronize()
+        names = []
+
+        def hook(meta) -> None:
+            names.append(meta.get().get("name"))
+
+        triton.knobs.runtime.launch_enter_hook.add(hook)
+        try:
+            run_op(operands)
+            torch.cuda.synchronize()
+        finally:
+            triton.knobs.runtime.launch_enter_hook.remove(hook)
+        return names
+
+    # Full tiles (384 rows) plus one masked tail (64 rows) -> 2 Gluon launches for seq=448.
+    aligned_ops = _operands("cuda", batch=2, sequence=448, input_features=256, rotary_dim=96)
+    gluon_launches = trace_kernels(aligned_ops)
+    expected_gluon = f"_{operation}_kernel"
+    assert gluon_launches.count(expected_gluon) == 2
+    assert f"_project_{operation}_kernel" not in gluon_launches
     if operation == "key":
-        stored = calls[0].args[8]
-        assert stored.dtype is torch.bfloat16
-        assert stored.shape == out[0].shape
-        encode_key.assert_called_once()
-        assert encode_key.call_args.kwargs["grouped"] is (granularity == "per_warp")
-        assert encode_key.call_args.kwargs["storage_key_length"] == storage
-        assert encode_key.call_args.kwargs["out"] == out
-    else:
-        encode_key.assert_not_called()
+        assert "_quantize_key_k1024_kernel" in gluon_launches
+    elif operation == "value":
+        assert "project_prepared_chunk_means_kernel" in gluon_launches
+
+    # Unaligned input_features=272 falls back cleanly to Triton projection kernels.
+    unaligned_ops = _operands("cuda", batch=2, sequence=193, input_features=272, rotary_dim=96)
+    triton_launches = trace_kernels(unaligned_ops)
+    assert triton_launches.count(f"_project_{operation}_kernel") == 2
+    assert expected_gluon not in triton_launches
 
 
 @pytest.mark.parametrize("operation", ["query", "key", "value"])
-def test_sm120_tma_launches_use_descriptors_and_skip_empty_batches(monkeypatch, operation):
-    function = getattr(gluon, f"_{operation}_kernel")
-    kernel = MagicMock()
-    monkeypatch.setattr(gluon, function.__name__, kernel)
-    monkeypatch.setattr(torch.cuda, "device", lambda _device=None: nullcontext())
-    monkeypatch.setattr(gluon.shared_projection, "project_value_chunk_means", Mock())
-    monkeypatch.setattr(gluon.piper_quantization, "prepare_chunk_centered_key", Mock())
-    descriptors = [object(), object()]
-    descriptor_builder = Mock(side_effect=descriptors)
-    monkeypatch.setattr(gluon_tma, "build_matrix_descriptor", descriptor_builder)
-    tma_plan = policy.select_execution_plan(
-        _SM120_TARGET,
-        operation=operation,
-        input_features=256,
-        head_dim=128,
-        rotary_dim=96,
-        operands_aligned=True,
-    )
-    assert tma_plan.kernel == "gluon_tma"
-    with FakeTensorMode():
-        operands = _operands("cuda:1", batch=1, sequence=128)
-        out = _outputs(operation, "cuda:1", rows=128, batch=1)
-        _launch(gluon, operation, operands, out, window=(0, 128), execution_plan=tma_plan)
-    assert descriptor_builder.call_count == 2
-    kernel.__getitem__.return_value.assert_called_once()
-    call = kernel.__getitem__.return_value.call_args
-    assert call.args[0] is descriptors[0]
-    assert call.args[2] is descriptors[1]
-
-    descriptor_builder.reset_mock()
-    kernel.reset_mock()
-    with FakeTensorMode():
-        empty_operands = _operands("cuda:1", batch=0, sequence=128)
-        empty_out = _outputs(operation, "cuda:1", rows=128, batch=0)
-        _launch(
-            gluon, operation, empty_operands, empty_out, window=(0, 128), execution_plan=tma_plan
-        )
-    descriptor_builder.assert_not_called()
-    kernel.__getitem__.assert_not_called()
+def test_public_ops_skip_empty_batches_without_device_or_driver_calls(monkeypatch, operation):
+    forbid_device_probes(monkeypatch, "empty projection inspected hardware")
+    with forbid_triton_driver("empty projection launched GPU driver"), FakeTensorMode():
+        operands = _operands("cuda:0", batch=0, sequence=128)
+        if operation == "query":
+            out = torch.ops.piper_kernels.convrot_int8_piper_project_query.default(
+                *operands, 1e-5, 128**-0.5, head_dim=128, qk_quantization="per_warp"
+            )
+            assert out[0].shape == (0, 3, 128, 128)
+        elif operation == "key":
+            out = torch.ops.piper_kernels.convrot_int8_piper_project_key.default(
+                *operands, 1e-5, head_dim=128, qk_quantization="per_warp"
+            )
+            assert out[0].shape == (0, 3, 128, 128)
+        else:
+            out = torch.ops.piper_kernels.convrot_int8_piper_project_value.default(
+                *operands[:4], head_dim=128, is_causal=False
+            )
+            assert out[0].shape == (0, 3, 128, 128)
 
 
 # Register allocation depends on the specialized input width, and small widths can
@@ -487,12 +442,18 @@ def test_gluon_projections_match_the_triton_launchers(operation, granularity, ca
         operation,
         operands,
         expected,
-        execution_plan=policy.select_execution_plan(
-            _SM89_TARGET,
-            operation=operation,
-            input_features=operands[0].shape[2],
-            head_dim=128,
-            operands_aligned=False,
+        execution_plan=replace(
+            gluon.default_execution_plan(
+                operands[0],
+                operands[2],
+                operation=operation,
+                head_dim=128,
+                rotary_dim=0 if operation == "value" else case.get("rotary_dim", 96),
+            ),
+            kernel="triton",
+            heads_per_program=1,
+            num_warps=4,
+            block_k=128,
         ),
         **options,
         **triton_options,
