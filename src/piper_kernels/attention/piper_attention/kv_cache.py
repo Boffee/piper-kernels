@@ -180,9 +180,9 @@ def _piper_kv_freeze_op(
 
     assert config is not None
     if runtime.supports_device(key.device):
-        from . import _quantization  # noqa: PLC0415 - GPU-only Triton dependency
+        from . import _quantization  # noqa: PLC0415 - GPU-only Triton/Gluon dependency
 
-        _quantization.freeze_kv_chunks_triton(
+        _quantization.freeze_kv_chunks_gpu(
             key,
             value,
             slot_ids,

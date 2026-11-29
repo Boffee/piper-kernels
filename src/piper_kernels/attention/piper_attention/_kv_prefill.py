@@ -615,6 +615,7 @@ def run_chunked_prefill(
             storage_key_length=tail_storage,
             scale_storage_length=tail_storage,
             key_lengths=tail_len,
+            use_amd_gluon=prefill_backend == "amd",
         )
         tail_v_int8, tail_v_scale_or_mult, _tail_v_log_scale, tail_v_mean = (
             _quantization.prepare_chunk_centered_value(
@@ -622,9 +623,9 @@ def run_chunked_prefill(
                 storage_key_length=tail_storage,
                 store_log_scale=False,
                 scale_storage_length=tail_storage,
-                pack_wmma=pack_wmma,
                 log_scale_dtype=torch.float32,
                 tile_layout=True,
+                pack_wmma=pack_wmma,
                 scale_by_p_range=pack_wmma,
                 key_lengths=tail_len,
             )

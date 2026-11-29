@@ -5,7 +5,7 @@ import torch
 from _accelerators import rdna4_available
 from _compile_capture import TargetCapturePass
 
-from piper_kernels import piper_attention
+from piper_kernels import PiperKVChunkPool, freeze_kv_chunks_, piper_attention
 from piper_kernels.attention.piper_attention import dispatch
 from piper_kernels.attention.piper_attention._amd import gluon as backend
 from piper_kernels.attention.piper_attention.reference import reference_piper_attention
@@ -282,6 +282,7 @@ def test_dynamic_fullgraph_and_live_graph_capture(head_dim, causal):
 def test_dynamic_lengths_and_equivalent_gqa_shapes_reuse_kernel_specializations():
     backend._dense_piper_kernel.device_caches.clear()
     backend._prepare_query_kernel.device_caches.clear()
+    backend._prepare_key_kernel.device_caches.clear()
     backend._prepare_value_kernel.device_caches.clear()
 
     with torch.inference_mode():
@@ -298,13 +299,20 @@ def test_dynamic_lengths_and_equivalent_gqa_shapes_reuse_kernel_specializations(
         torch.cuda.synchronize()
 
     assert sum(len(cache[0]) for cache in backend._dense_piper_kernel.device_caches.values()) == 1
-    # Even heads (6) and odd heads (3) compile once per head-mask parity for D64.
+    # Even heads (6 / 2) and odd heads (3 / 1) compile once per head-mask parity for D64.
     assert (
         1
         <= sum(len(cache[0]) for cache in backend._prepare_query_kernel.device_caches.values())
         <= 2
     )
-    assert sum(len(cache[0]) for cache in backend._prepare_value_kernel.device_caches.values()) == 1
+    assert (
+        1 <= sum(len(cache[0]) for cache in backend._prepare_key_kernel.device_caches.values()) <= 2
+    )
+    assert (
+        1
+        <= sum(len(cache[0]) for cache in backend._prepare_value_kernel.device_caches.values())
+        <= 2
+    )
 
 
 @pytest.mark.parametrize("head_dim", [64, 128])
@@ -545,3 +553,108 @@ def test_large_scores_with_large_value_scale_stay_finite_without_wraparound(
     else:
         assert torch.isfinite(result).all()
         torch.testing.assert_close(result, expected, atol=0.5, rtol=0.02)
+
+
+@pytest.mark.parametrize("head_dim", [64, 128])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("layout", ["bhsd", "bshd", "unaligned"])
+@pytest.mark.parametrize(("kv_heads", "length"), [(1, 1), (3, 63), (3, 65), (2, 1025)])
+def test_prepare_context_edge_layouts_and_values(
+    head_dim: int,
+    dtype: torch.dtype,
+    layout: str,
+    kv_heads: int,
+    length: int,
+) -> None:
+    torch.manual_seed(1501 + head_dim + kv_heads + length)
+    q_heads = kv_heads * 2
+    query = torch.randn((2, q_heads, length, head_dim), device="cuda", dtype=dtype)
+    if layout == "bhsd":
+        key = torch.randn((2, kv_heads, length, head_dim), device="cuda", dtype=dtype)
+        value = torch.randn_like(key)
+    elif layout == "bshd":
+        key = torch.randn((2, length, kv_heads, head_dim), device="cuda", dtype=dtype).transpose(
+            1, 2
+        )
+        value = torch.randn((2, length, kv_heads, head_dim), device="cuda", dtype=dtype).transpose(
+            1, 2
+        )
+    else:
+        stride_elem = head_dim + 1
+        key_flat = torch.randn(
+            (1 + 2 * length * kv_heads * stride_elem,), device="cuda", dtype=dtype
+        )
+        val_flat = torch.randn_like(key_flat)
+        key = key_flat[1:].view(2, length, kv_heads, stride_elem)[..., :head_dim].transpose(1, 2)
+        value = val_flat[1:].view(2, length, kv_heads, stride_elem)[..., :head_dim].transpose(1, 2)
+        assert key.data_ptr() % 16 != 0
+        assert value.data_ptr() % 16 != 0
+
+    context = backend.prepare_context(key, value, is_causal=False)
+    assert context.value_log_scale.numel() == 1
+    assert torch.count_nonzero(context.key[:, :, length:]) == 0
+
+    scale = head_dim**-0.5
+    actual = piper_attention(query, key, value, scale=scale, is_causal=False)
+    if layout != "bhsd":
+        torch.testing.assert_close(
+            actual,
+            piper_attention(
+                query, key.contiguous(), value.contiguous(), scale=scale, is_causal=False
+            ),
+            atol=0,
+            rtol=0,
+        )
+    expected = reference_piper_attention(
+        query, key, value, scale=scale, is_causal=False, qk_quantization="per_warp"
+    )
+    torch.testing.assert_close(actual, expected, atol=0.02, rtol=0.02)
+
+
+@pytest.mark.parametrize("head_dim", [64, 128])
+@pytest.mark.parametrize("length", [65, 1025])
+def test_prepare_context_extreme_constant_and_zero_inputs(head_dim: int, length: int) -> None:
+    query = torch.zeros((1, 2, length, head_dim), device="cuda", dtype=torch.bfloat16)
+    key = torch.zeros((1, 1, length, head_dim), device="cuda", dtype=torch.bfloat16)
+    value = torch.zeros_like(key)
+    actual_zero = piper_attention(query, key, value, scale=0.125, is_causal=False)
+    assert torch.equal(actual_zero, torch.zeros_like(query))
+
+    torch.manual_seed(1601 + head_dim + length)
+    query = torch.randn((1, 2, length, head_dim), device="cuda", dtype=torch.bfloat16)
+    key = torch.randn((1, 1, length, head_dim), device="cuda", dtype=torch.bfloat16)
+    constant_value = torch.full(
+        (1, 1, length, head_dim), 2.0**100, device="cuda", dtype=torch.bfloat16
+    )
+    actual = piper_attention(query, key, constant_value, scale=head_dim**-0.5, is_causal=True)
+    assert torch.isfinite(actual).all()
+    torch.testing.assert_close(actual, constant_value.expand_as(actual), atol=1e-2, rtol=1e-2)
+
+
+@pytest.mark.parametrize("head_dim", [64, 128])
+def test_prepare_context_and_freeze_cancelling_extreme_values_stay_finite(head_dim: int) -> None:
+    for neg_offset in (1, 8):
+        tensor = torch.zeros((1, 1, 1024, head_dim), device="cuda", dtype=torch.bfloat16)
+        tensor[:, :, 0::64, :] = 2.0**124
+        tensor[:, :, neg_offset::64, :] = -(2.0**124)
+
+        context = backend.prepare_context(tensor, tensor, is_causal=False)
+        assert torch.isfinite(context.key_center).all()
+        assert torch.isfinite(context.value_mean).all()
+        assert torch.equal(context.key_center, torch.zeros_like(context.key_center))
+        assert torch.equal(context.value_mean, torch.zeros_like(context.value_mean))
+
+        pool = PiperKVChunkPool.empty(num_slots=1, kv_heads=1, head_dim=head_dim, device="cuda")
+        slots = torch.tensor([0], device="cuda", dtype=torch.int32)
+        with torch.inference_mode():
+            freeze_kv_chunks_(tensor, tensor, pool, slots)
+        assert torch.isfinite(pool.key_center).all()
+        assert torch.isfinite(pool.value_mean).all()
+        assert torch.equal(pool.key_center, torch.zeros_like(pool.key_center))
+        assert torch.equal(pool.value_mean, torch.zeros_like(pool.value_mean))
+
+    subnormal = torch.full((1, 1, 1024, head_dim), 2.0**-133, device="cuda", dtype=torch.bfloat16)
+    sub_context = backend.prepare_context(subnormal, subnormal, is_causal=False)
+    expected_sub = torch.full_like(sub_context.value_mean, 2.0**-133)
+    assert torch.isfinite(sub_context.value_mean).all()
+    torch.testing.assert_close(sub_context.value_mean, expected_sub, atol=0, rtol=0)

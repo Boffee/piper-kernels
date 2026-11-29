@@ -638,11 +638,13 @@ def project_key(
                 num_warps=gluon_plan.num_warps,
                 **options,
             )
+        grouped = resolve_qk_quantization(key_scale, storage_length) == "per_warp"
         piper_quantization.prepare_chunk_centered_key(
             stored.narrow(2, 0, sequence_length),
-            grouped=resolve_qk_quantization(key_scale, storage_length) == "per_warp",
+            grouped=grouped,
             storage_key_length=storage_length,
             out=(key_int8, key_scale, key_center),
+            use_amd_gluon=grouped,
         )
 
 

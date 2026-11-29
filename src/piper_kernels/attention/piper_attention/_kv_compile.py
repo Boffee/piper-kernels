@@ -189,11 +189,69 @@ def _compile_quantize_pair(
     head_dim: int,
     scatter_slots: bool,
     has_key_lengths: bool,
+    mask_heads: bool = False,
     compile_fn: Callable[[object, object, dict[str, object]], object] | None = None,
 ) -> tuple[object, object]:
     triton_dtype = validate_kv_compile_args(dtype, head_dim)
     accel = AcceleratorTarget.from_compiler_target(target)
     _, grouped_qk, pack_wmma = _backend.kv_chunk_layout(accel)
+    compiler = triton.compile if compile_fn is None else compile_fn
+
+    if pack_wmma:
+        from piper_kernels.attention.kernels.piper._amd import (  # noqa: PLC0415
+            quantization as amd_quantization,
+        )
+
+        key_source = build_kernel_source(
+            amd_quantization._prepare_key_k1024_kernel,
+            constants={
+                "scatter_slots": scatter_slots,
+                "head_dim": head_dim,
+                "has_key_lengths": has_key_lengths,
+                "mask_heads": mask_heads,
+                "aligned_16b": True,
+            },
+            overrides={
+                "key_ptr": f"*{triton_dtype}",
+                "output_ptr": "*i8",
+                "scale_ptr": "*fp32",
+                "center_ptr": "*fp32",
+                "slot_ids_ptr": "*i32",
+            },
+            gluon=True,
+            div16_names=_KEY_DIV16_BASE
+            | {"stride_cb", "stride_kb", "stride_kh", "stride_kn", "stride_sh"},
+        )
+        value_source = build_kernel_source(
+            amd_quantization._prepare_value_k1024_kernel,
+            constants={
+                "scale_by_p_range": not scatter_slots,
+                "scatter_slots": scatter_slots,
+                "head_dim": head_dim,
+                "has_key_lengths": has_key_lengths,
+                "mask_heads": mask_heads,
+                "aligned_16b": True,
+            },
+            overrides={
+                "value_ptr": f"*{triton_dtype}",
+                "output_ptr": "*i8",
+                "scale_multiplier_ptr": "*fp32",
+                "value_mean_ptr": "*fp32",
+                "slot_ids_ptr": "*i32",
+            },
+            gluon=True,
+            div16_names=_VALUE_DIV16_BASE
+            | {"stride_mb", "stride_cb", "stride_vb", "stride_vh", "stride_vn"},
+        )
+        gluon_options: dict[str, object] = {
+            "num_warps": 8,
+            "num_stages": 1,
+            "llvm_fn_attrs": amd_quantization.PREP_LLVM_FN_ATTRS,
+        }
+        return (
+            compiler(key_source, target, gluon_options),
+            compiler(value_source, target, gluon_options),
+        )
 
     key_kernel = _quantization._quantize_key_k1024_kernel
     value_kernel = _quantization._quantize_value_k1024_kernel
@@ -222,15 +280,13 @@ def _compile_quantize_pair(
     )
 
     store_log_scale = False
-    scale_by_p_range = pack_wmma and not scatter_slots
     use_tile_layout = True
     value_source = build_kernel_source(
         value_kernel,
         constants={
             "stride_ok": 1,
             "store_log_scale": store_log_scale,
-            "scale_by_p_range": scale_by_p_range,
-            "pack_wmma": pack_wmma,
+            "scale_by_p_range": False,
             "tile_layout": use_tile_layout,
             "scatter_slots": scatter_slots,
             "head_dim": head_dim,
@@ -253,11 +309,9 @@ def _compile_quantize_pair(
         "num_warps": _quantization._value_quantize_num_warps(
             head_dim,
             tile_layout=use_tile_layout,
-            pack_wmma=pack_wmma,
             has_key_lengths=has_key_lengths,
         )
     }
-    compiler = triton.compile if compile_fn is None else compile_fn
     return (
         compiler(key_source, target, {"num_warps": 4}),
         compiler(value_source, target, value_options),
@@ -296,6 +350,26 @@ def compile_kv_tail_quantize_kernels(
         head_dim=head_dim,
         scatter_slots=False,
         has_key_lengths=True,
+        compile_fn=compile_fn,
+    )
+
+
+def compile_amd_dense_quantize_kernels(
+    target: object,
+    *,
+    dtype: torch.dtype = torch.bfloat16,
+    head_dim: int = 128,
+    mask_heads: bool = False,
+    compile_fn: Callable[[object, object, dict[str, object]], object] | None = None,
+) -> tuple[object, object]:
+    """Offline-compile dense RDNA4 K1024 and V1024 Gluon preparation kernels."""
+    return _compile_quantize_pair(
+        target,
+        dtype=dtype,
+        head_dim=head_dim,
+        scatter_slots=False,
+        has_key_lengths=False,
+        mask_heads=mask_heads,
         compile_fn=compile_fn,
     )
 

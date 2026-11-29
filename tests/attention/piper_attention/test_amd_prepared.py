@@ -160,7 +160,9 @@ def test_independent_preparation_keeps_quantization_policy_without_allocating_ou
     assert prepared_query.shape == expected_query.shape
     assert prepared_query.dtype is expected_query.dtype
     assert prepared_query.global_row_offset == global_row_offset
-    key_quantization.assert_called_once_with(key, grouped=True, storage_key_length=128)
+    key_quantization.assert_called_once_with(
+        key, grouped=True, storage_key_length=128, use_amd_gluon=True
+    )
     value_quantization.assert_called_once_with(value, storage_length=128)
     query_quantization.assert_called_once_with(query, 0.125, storage_sequence_length=128)
 

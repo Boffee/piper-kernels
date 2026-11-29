@@ -342,3 +342,47 @@ def test_amd_prefill_windowed_with_tail_zero_spills(head_dim: int) -> None:
     # Windowed + tail scalar bounds overflow RDNA4's SGPR budget with 0 VGPR/scratch spills.
     _assert_zero_spill_amd_prefill(frozen, check_sgpr_spills=False)
     _assert_zero_spill_amd_prefill(tail, check_sgpr_spills=False)
+
+
+@pytest.mark.parametrize("head_dim", [64, 128])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_dense_amd_k1024_v1024_compile_zero_spills(head_dim: int, dtype: torch.dtype) -> None:
+    target = GPUTarget("hip", "gfx1201", 32)
+    for mask_heads in (False, True) if head_dim == 64 else (False,):
+        key_compiled, value_compiled = _kv_compile.compile_amd_dense_quantize_kernels(
+            target,
+            dtype=dtype,
+            head_dim=head_dim,
+            mask_heads=mask_heads,
+        )
+        key_gcn = _assert_zero_spills_amdgcn(key_compiled, check_sgpr_spills=True)
+        value_gcn = _assert_zero_spills_amdgcn(value_compiled, check_sgpr_spills=True)
+        assert "ds_swizzle_b32" in key_gcn
+        assert "global_load_b128" in key_gcn
+        assert "global_load_b128" in value_gcn
+        assert "global_store_b64" in value_gcn
+
+
+def test_amd_kv_freeze_and_k1024_gfx1200_smoke() -> None:
+    key_compiled, value_compiled = _kv_compile.compile_amd_dense_quantize_kernels(
+        GPUTarget("hip", "gfx1200", 32),
+        dtype=torch.bfloat16,
+        head_dim=128,
+    )
+    assert "ds_swizzle_b32" in _assert_zero_spills_amdgcn(key_compiled, check_sgpr_spills=True)
+    assert "global_store_b64" in _assert_zero_spills_amdgcn(value_compiled, check_sgpr_spills=True)
+
+    for head_dim in (64, 128):
+        for compile_pair in (
+            _kv_compile.compile_kv_freeze_kernels,
+            _kv_compile.compile_kv_tail_quantize_kernels,
+        ):
+            frozen_k, frozen_v = compile_pair(
+                GPUTarget("hip", "gfx1201", 32),
+                dtype=torch.bfloat16,
+                head_dim=head_dim,
+            )
+            assert "ds_swizzle_b32" in _assert_zero_spills_amdgcn(frozen_k, check_sgpr_spills=True)
+            assert "global_store_b64" in _assert_zero_spills_amdgcn(
+                frozen_v, check_sgpr_spills=True
+            )

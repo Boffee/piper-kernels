@@ -97,6 +97,13 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- Replaced Triton K1024/V1024 preparation on AMD RDNA4 (`gfx1200`/`gfx1201`) with vectorized
+  eight-warp Gluon kernels across dense `piper_attention`, chunked prefill tail
+  quantization, `freeze_kv_chunks_`, and grouped `convrot_int8_piper` key projection,
+  eliminating value-quantization SGPR spills and accelerating end-to-end context
+  preparation and chunk freezing (`1.13x–1.86x` measured on RX 9070 XT). Verified live on
+  AMD RX 9070 XT (`gfx1201`), CPU/`meta`, and offline across `gfx1200` and `gfx1201`; live
+  `gfx1200`, NVIDIA CUDA, non-RDNA4 AMD, and Windows execution remain unexercised locally.
 - `TrellisHessian`, `TrellisStorage.from_hp`, and `ConvRotTrellisTensor.from_hp`: changed
   the default relative diagonal damping (`damping` / `hessian_damping`) from `0.01` to
   `0.1` when factorizing raw unrotated Hessians while keeping explicit damping
