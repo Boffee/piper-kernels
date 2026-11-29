@@ -13,10 +13,14 @@ from .._schedule import (
     TRELLIS_GEMV_GFX120X_SPARSE_BLOCK_M,
     TRELLIS_GEMV_NUM_WARPS,
     Int8LaunchSchedule,
+    Int8PrefillSchedule,
     TrellisMoeSchedule,
+    build_int8_prefill_schedule,
     cdiv,
 )
 
+RDNA4_INT8_PREFILL_SPARSE_MAX_AVG_M = 64
+RDNA4_INT8_PREFILL_MID_MAX_AVG_M = 144
 RDNA4_MOE_GLUON_W8A8_MAX_AVG_M = 192
 
 
@@ -55,6 +59,56 @@ def select_int8_launch_schedule(target: AcceleratorTarget) -> Int8LaunchSchedule
         block_k=256 if is_gfx120x else 64,
         num_stages=2 if is_gfx120x else 1,
         lds_only_fences=is_gfx120x,
+    )
+
+
+def select_int8_prefill_schedule(
+    target: AcceleratorTarget,
+    *,
+    chunk_rows: int,
+    top_k: int,
+    num_slots: int,
+    active_slots_hint: int,
+) -> Int8PrefillSchedule:
+    """Resolve AMD ConvRot INT8 MoE grouped prefill schedule."""
+    if not target.is_hip_architecture(*GFX120X_ARCHITECTURES):
+        return build_int8_prefill_schedule(
+            select_int8_launch_schedule(target),
+            chunk_rows=chunk_rows,
+            top_k=top_k,
+            num_slots=num_slots,
+            active_slots_hint=active_slots_hint,
+        )
+    eff_slots = min(num_slots, active_slots_hint) if active_slots_hint > 0 else num_slots
+    avg_m = cdiv(chunk_rows * top_k, max(1, eff_slots))
+    if avg_m <= RDNA4_INT8_PREFILL_SPARSE_MAX_AVG_M:
+        return Int8PrefillSchedule(
+            block_m=16,
+            block_n=64,
+            block_k=256,
+            num_warps=4,
+            num_stages=2,
+            lds_only_fences=True,
+            use_iterative_ilp=True,
+        )
+    if avg_m <= RDNA4_INT8_PREFILL_MID_MAX_AVG_M:
+        return Int8PrefillSchedule(
+            block_m=32,
+            block_n=128,
+            block_k=128,
+            num_warps=4,
+            num_stages=2,
+            lds_only_fences=True,
+            use_iterative_ilp=True,
+        )
+    return Int8PrefillSchedule(
+        block_m=128,
+        block_n=128,
+        block_k=128,
+        num_warps=8,
+        num_stages=2,
+        lds_only_fences=True,
+        use_iterative_ilp=True,
     )
 
 
@@ -287,11 +341,14 @@ def select_trellis_gluon_prefill_pair(  # noqa: PLR0913 - pairs up/down prefill 
 
 
 __all__ = [
+    "RDNA4_INT8_PREFILL_MID_MAX_AVG_M",
+    "RDNA4_INT8_PREFILL_SPARSE_MAX_AVG_M",
     "RDNA4_MOE_GLUON_W8A8_MAX_AVG_M",
     "Rdna4MoeFp16GemvSchedule",
     "Rdna4MoeGluonPrefillPlan",
     "Rdna4MoeGluonW8A8Schedule",
     "select_int8_launch_schedule",
+    "select_int8_prefill_schedule",
     "select_trellis_fp16_gemv_schedule",
     "select_trellis_gluon_prefill_pair",
     "select_trellis_gluon_w8a8_schedule",

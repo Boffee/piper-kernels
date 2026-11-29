@@ -11,6 +11,7 @@ import torch
 import triton
 import triton.language as tl
 
+from piper_kernels._triton import amd_compiler_workarounds
 from piper_kernels._triton.primitives import splitk_tile_bounds, swizzle_grouped_pid
 from piper_kernels._triton.runtime import device_context
 from piper_kernels.linear.convrot.int8.triton import _accumulate_int8_tile
@@ -427,19 +428,31 @@ def int8_moe_batched_matmul_kernel(
     )
 
 
-@triton.jit(do_not_specialize=["slot_start", "slot_end", "n_start", "n_rows"])
+@triton.jit(
+    do_not_specialize=[
+        "max_tiles",
+        "num_input_rows",
+        "slot_start",
+        "slot_end",
+        "n_start",
+        "n_rows",
+    ]
+)
 def int8_moe_grouped_gemm_kernel(
     input_ptr,
     weight_ptr,
     tile_slots_ptr,
     tile_m_start_ptr,
     tile_m_len_ptr,
+    compact_to_pair_ptr,
     input_scale_ptr,
     weight_scale_ptr,
     output_ptr,
     max_tiles,
     out_features,
     in_features,
+    num_input_rows,
+    top_k,
     block_m: tl.constexpr,
     block_n: tl.constexpr,
     block_k: tl.constexpr,
@@ -451,8 +464,9 @@ def int8_moe_grouped_gemm_kernel(
     n_start=0,
     n_rows=0,
     slot_window: tl.constexpr = False,
+    gather_free: tl.constexpr = False,
 ):
-    """Grouped ConvRot INT8 W8A8 GEMM over contiguous slot-compacted tiles."""
+    """Grouped ConvRot INT8 W8A8 GEMM over slot-compacted tiles (optionally gather-free)."""
     active_n_rows = n_rows if slot_window else out_features
     n_base = n_start if slot_window else 0
     num_pid_n = tl.cdiv(active_n_rows, block_n)
@@ -473,16 +487,35 @@ def int8_moe_grouped_gemm_kernel(
     m_valid = offs_m < tile_len
     n_valid = offs_n_local < active_n_rows
     k_stride = in_features.to(tl.int64)
-    slot_input_ptr = input_ptr + m_start * k_stride
+    if gather_free:
+        orig_pair = tl.load(
+            compact_to_pair_ptr + m_start + offs_m_i64,
+            mask=m_valid,
+            other=-1,
+        )
+        pair_valid = m_valid & (orig_pair >= 0)
+        safe_pair = tl.where(pair_valid, orig_pair, 0)
+        src_rows = tl.where(pair_valid, safe_pair // top_k, num_input_rows)
+        slot_input_ptr = input_ptr
+        a_offs_m = src_rows
+        a_m_bound = num_input_rows
+        in_scale_offs = src_rows.to(tl.int64)
+        in_scale_mask = pair_valid
+    else:
+        slot_input_ptr = input_ptr + m_start * k_stride
+        a_offs_m = offs_m
+        a_m_bound = tile_len
+        in_scale_offs = m_start + offs_m_i64
+        in_scale_mask = m_valid
     weight_slot = (slot - slot_start) if slot_window else slot
     slot_weight_ptr = weight_ptr + weight_slot * tl.full((), active_n_rows, tl.int64) * k_stride
 
     acc = _accumulate_int8_tile(
         slot_input_ptr,
         slot_weight_ptr,
-        offs_m,
+        a_offs_m,
         offs_n_local,
-        tile_len,
+        a_m_bound,
         active_n_rows,
         in_features,
         0,
@@ -498,8 +531,8 @@ def int8_moe_grouped_gemm_kernel(
         acc,
         input_scale_ptr,
         weight_scale_ptr,
-        m_start + offs_m_i64,
-        m_valid,
+        in_scale_offs,
+        in_scale_mask,
         slot,
         out_features,
         offs_n_global_i64,
@@ -602,6 +635,20 @@ def launch_int8_proj(
             )
 
 
+def int8_prefill_compiler_options(schedule: _schedule.Int8PrefillSchedule) -> dict[str, object]:
+    """Return backend compiler attributes for ``int8_moe_grouped_gemm_kernel``."""
+    fence_attrs = amd_compiler_workarounds.lds_only_fence_options(schedule.lds_only_fences).get(
+        "llvm_fn_attrs", ()
+    )
+    assert isinstance(fence_attrs, tuple)
+    attrs = (
+        (("amdgpu-sched-strategy", "iterative-ilp"), *fence_attrs)
+        if schedule.use_iterative_ilp
+        else fence_attrs
+    )
+    return {"llvm_fn_attrs": attrs} if attrs else {}
+
+
 def launch_int8_grouped_gemm(
     x_q: torch.Tensor,
     w_q: torch.Tensor,
@@ -621,6 +668,8 @@ def launch_int8_grouped_gemm(
     n_start: int = 0,
     n_rows: int = 0,
     slot_window: bool = False,
+    top_k: int = 1,
+    gather_free: bool = False,
 ) -> None:
     active_n_rows = n_rows if slot_window else out_features
     grid = (buckets.max_tiles * triton.cdiv(active_n_rows, schedule.block_n),)
@@ -631,12 +680,15 @@ def launch_int8_grouped_gemm(
             buckets.tile_slots,
             buckets.tile_m_start,
             buckets.tile_m_len,
+            buckets.compact_to_pair if gather_free else None,
             in_scale,
             w_scale,
             output,
             buckets.max_tiles,
             out_features,
             in_features,
+            x_q.shape[0],
+            top_k,
             block_m=schedule.block_m,
             block_n=schedule.block_n,
             block_k=schedule.block_k,
@@ -648,6 +700,7 @@ def launch_int8_grouped_gemm(
             n_start=n_start,
             n_rows=n_rows,
             slot_window=slot_window,
+            gather_free=gather_free,
             **compiler_options,
             num_stages=schedule.num_stages,
             num_warps=schedule.num_warps,

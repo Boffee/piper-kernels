@@ -2403,7 +2403,7 @@ def test_offline_compile_validation_and_sm120_routing() -> None:
         logical_dtype=torch.bfloat16,
         rows=2048,
         top_k=6,
-        num_slots=256,
+        num_slots=512,
         hidden_size=8192,
         intermediate_size=4096,
         group_size=64,
@@ -2412,9 +2412,9 @@ def test_offline_compile_validation_and_sm120_routing() -> None:
         sm120,
         weight_format="convrot_nvfp4_w4a16",
         logical_dtype=torch.bfloat16,
-        rows=390,
+        rows=1365,
         top_k=6,
-        num_slots=256,
+        num_slots=512,
         hidden_size=8192,
         intermediate_size=4096,
         group_size=64,
@@ -2426,9 +2426,9 @@ def test_offline_compile_validation_and_sm120_routing() -> None:
         sm120,
         weight_format="convrot_nvfp4",
         logical_dtype=torch.bfloat16,
-        rows=2048,
+        rows=4096,
         top_k=6,
-        num_slots=256,
+        num_slots=128,
         hidden_size=8192,
         intermediate_size=4096,
         group_size=64,
@@ -2437,9 +2437,9 @@ def test_offline_compile_validation_and_sm120_routing() -> None:
         sm120,
         weight_format="convrot_nvfp4",
         logical_dtype=torch.bfloat16,
-        rows=390,
+        rows=2550,
         top_k=6,
-        num_slots=256,
+        num_slots=128,
         hidden_size=8192,
         intermediate_size=4096,
         group_size=64,
@@ -4688,12 +4688,14 @@ def test_offline_nvidia_prefill_compile_zero_spills(
         group_size=group_size,
         accumulate=accumulate,
     )
-    for key in ("bucket_count", "bucket_scatter", "gather", "weighted_reduce"):
+    for key in ("bucket_count", "bucket_scatter", "weighted_reduce"):
         assert key in compiled
     if weight_format == "convrot_int8":
+        assert "gather" not in compiled
         assert "int8_grouped_up" in compiled
         assert "int8_grouped_down" in compiled
     else:
+        assert "gather" in compiled
         assert "nvfp4_grouped" in compiled
         assert "activate_rotate" in compiled
         expect_bf16_cvt = logical_dtype is torch.bfloat16
@@ -4764,7 +4766,7 @@ def test_offline_nvidia_nvfp4_w4a4_prefill_compile_zero_spills(
 
 @pytest.mark.skipif(sys.platform != "linux", reason="ROCm HIP compiler is Linux-only")
 @pytest.mark.parametrize(("arch", "warp_size"), _AMD_TARGETS)
-@pytest.mark.parametrize(("rows", "accumulate"), [(128, False), (256, True)])
+@pytest.mark.parametrize(("rows", "accumulate"), [(128, False), (1024, False), (2048, True)])
 def test_offline_amd_prefill_compile_matrix_and_fences(
     arch: str,
     warp_size: int,
@@ -4784,36 +4786,32 @@ def test_offline_amd_prefill_compile_matrix_and_fences(
         group_size=256,
         accumulate=accumulate,
     )
+    assert "gather" not in compiled
     assert "int8_grouped_up" in compiled
     assert "int8_grouped_down" in compiled
     expected_int8_isa = "v_mfma_i32" if arch == "gfx942" else "v_wmma_i32"
     for name, kernel in compiled.items():
-        # Sparse gfx1201 INT8 (block_m=16, block_k=256) trades L1-cached private scratch for
-        # ~10-12% faster weight-bandwidth-bound DRAM reads; dense prefill (block_m=64, block_k=64)
-        # has strictly zero VGPR spills.
-        sparse_gfx1201_int8 = arch == "gfx1201" and rows == 128 and name.startswith("int8_grouped")
         _assert_clean_amd_compile(
             kernel,
             arch,
             check_vgpr_spills=True,
-            max_vgpr_spills=640 if sparse_gfx1201_int8 else 0,
-            max_private_scratch_bytes=1536 if sparse_gfx1201_int8 else 0,
             check_lds_fences=name.startswith("int8_grouped"),
         )
         if name.startswith("int8_grouped"):
             assert expected_int8_isa in kernel.asm["amdgcn"]
-    if arch == "gfx1201" and rows == 256:
+    if arch == "gfx1201":
         unaligned = moe_triton.compile_moe_kernels(
             target,
             weight_format="convrot_int8",
             logical_dtype=torch.bfloat16,
-            rows=256,
+            rows=rows,
             top_k=6,
             num_slots=64,
             hidden_size=144,
             intermediate_size=112,
             group_size=16,
         )
+        assert "gather" not in unaligned
         for u_name, kernel in unaligned.items():
             _assert_clean_amd_compile(
                 kernel,
@@ -4987,7 +4985,7 @@ def _assert_prefill_launch_counts(launches: list[str], weight_format: MoEFormat)
         assert "nvfp4_moe_grouped_gemm_kernel" not in launches
         assert "nvfp4_moe_batched_gemv_kernel" not in launches
     elif weight_format == "convrot_int8":
-        assert launches.count("moe_prefill_gather_kernel") == 1
+        assert "moe_prefill_gather_kernel" not in launches
         assert launches.count("int8_moe_grouped_gemm_kernel") == 2
         assert "int8_moe_batched_matmul_kernel" not in launches
     else:
@@ -5289,11 +5287,11 @@ def test_gpu_prefill_extreme_global_scales() -> None:
     ],
 )
 def test_gpu_prefill_multichunk(weight_format: MoEFormat, group_size: int) -> None:
-    # Natural multi-chunk prefill (M=300, top_k=64, H=2048, I=1024 exceeds 256 MiB workspace).
+    # Natural multi-chunk prefill (M=600, top_k=64, H=4096, I=1024 exceeds 512 MiB workspace).
     torch.manual_seed(890 + group_size)
     w_mc = _make_moe_weights(
         2,
-        2048,
+        4096,
         1024,
         weight_format=weight_format,
         group_size=group_size,
@@ -5301,12 +5299,13 @@ def test_gpu_prefill_multichunk(weight_format: MoEFormat, group_size: int) -> No
         device="cuda",
         seed=890 + group_size,
     )
-    x_mc = torch.randn((300, 2048), device="cuda", dtype=torch.bfloat16)
-    ids_mc = torch.randint(0, 2, (300, 64), device="cuda", dtype=torch.int64)
+    x_mc = torch.randn((600, 4096), device="cuda", dtype=torch.bfloat16)
+    ids_mc = torch.randint(0, 2, (600, 64), device="cuda", dtype=torch.int64)
     ids_mc[186] = -1
-    wts_mc = torch.full((300, 64), 1.0 / 64.0, device="cuda", dtype=torch.bfloat16)
-    backing = torch.full((300, 2064), float("nan"), device="cuda", dtype=torch.bfloat16)
-    out_mc = backing[:, :2048]
+    ids_mc[550] = -1
+    wts_mc = torch.full((600, 64), 1.0 / 64.0, device="cuda", dtype=torch.bfloat16)
+    backing = torch.full((600, 4112), float("nan"), device="cuda", dtype=torch.bfloat16)
+    out_mc = backing[:, :4096]
     out_mc.fill_(0.25)
     res_mc, launches = _record_triton_launches(
         lambda x_mc=x_mc, w_mc=w_mc, ids_mc=ids_mc, wts_mc=wts_mc, out_mc=out_mc: moe_ffn(
@@ -5314,13 +5313,14 @@ def test_gpu_prefill_multichunk(weight_format: MoEFormat, group_size: int) -> No
         )
     )
     assert res_mc is out_mc
-    assert torch.isnan(backing[:, 2048:]).all()
+    assert torch.isnan(backing[:, 4096:]).all()
     assert torch.all(res_mc[186] == 0.25)
+    assert torch.all(res_mc[550] == 0.25)
     assert launches.count("moe_prefill_bucket_count_kernel") >= 2
     assert launches.count("moe_m1_weighted_reduce_kernel") >= 2
 
-    sample_rows = [0, 150, 185, 273, 299]
-    sample_out = torch.full((len(sample_rows), 2048), 0.25, dtype=torch.bfloat16)
+    sample_rows = [0, 185, 480, 549, 599]
+    sample_out = torch.full((len(sample_rows), 4096), 0.25, dtype=torch.bfloat16)
     expected_sample = _reference_for_weights(
         x_mc[sample_rows],
         w_mc,
@@ -6656,6 +6656,82 @@ def test_gpu_rdna4_trellis_prefill_gluon_w8a8_bit_exact() -> None:
     assert sum("decode_slots_int8_kernel" in name for name in launches_fb) >= 2
     assert sum("int8_moe_grouped_gemm_kernel" in name for name in launches_fb) >= 2
     assert torch.equal(actual_fb, expected_fb)
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(
+    not _INT8_MOE_GPU_AVAILABLE,
+    reason="requires supported ConvRot INT8 GPU target (ROCm or NVIDIA SM80+)",
+)
+def test_gpu_convrot_int8_gather_free_prefill_tiers_and_trellis_parity() -> None:
+    torch.manual_seed(9865)
+    # Exercise all three RDNA4 INT8 prefill avg_m tiers (20 <= 64, 100 <= 144, 160 > 144)
+    # plus unaligned (N, K) tail handling across dtypes without launching moe_prefill_gather_kernel.
+    for dtype in (torch.bfloat16, torch.float16):
+        w_i8 = _make_moe_weights(
+            4,
+            208,
+            144,
+            weight_format="convrot_int8",
+            group_size=16,
+            dtype=dtype,
+            device="cuda",
+            seed=9866 + int(dtype is torch.float16),
+        )
+        slot_map = torch.tensor([2, -1, 0, 3, -1, 1], device="cuda", dtype=torch.int64)
+        for rows in (40, 200, 320):
+            x = torch.randn((rows, 208), device="cuda", dtype=dtype) * 0.25
+            ids = torch.randint(-1, 6, (rows, 2), device="cuda", dtype=torch.int64)
+            wts = (torch.rand((rows, 2), device="cuda", dtype=dtype) + 0.1).to(dtype)
+            out_actual = torch.full_like(x, 0.5)
+            out_expected = out_actual.clone()
+            res, launches = _record_triton_launches(
+                lambda x=x, w_i8=w_i8, ids=ids, wts=wts, slot_map=slot_map, out_actual=out_actual: (
+                    moe_ffn(
+                        x,
+                        w_i8,
+                        ids,
+                        wts,
+                        expert_to_slot=slot_map,
+                        out=out_actual,
+                        accumulate=True,
+                    )
+                )
+            )
+            assert res is out_actual
+            assert "moe_prefill_gather_kernel" not in launches
+            assert launches.count("int8_moe_grouped_gemm_kernel") == 2
+            expected = _reference_for_weights(
+                x, w_i8, ids, wts, expert_to_slot=slot_map, out=out_expected, accumulate=True
+            )
+            _assert_matches_reference(res, expected, weight_format="convrot_int8", dtype=dtype)
+
+    if _TRELLIS_MOE_GPU_AVAILABLE:
+        for layout, rows_list in (
+            (("var1d", "var1d"), (40, 200, 320)),
+            (("uniform", "uniform"), (400,)),
+        ):
+            w_t = _make_trellis_moe_weights(
+                4,
+                192,
+                192,
+                group_size=64,
+                dtype=torch.bfloat16,
+                device="cuda",
+                layouts=layout,
+                seed=9870 + int(layout[0] == "uniform"),
+            )
+            w_i8 = _decode_trellis_moe_weights_to_int8(w_t)
+            for rows in rows_list:
+                x = torch.randn((rows, 192), device="cuda", dtype=torch.bfloat16) * 0.25
+                ids = torch.randint(0, 4, (rows, 2), device="cuda", dtype=torch.int64)
+                wts = torch.rand((rows, 2), device="cuda", dtype=torch.bfloat16) + 0.1
+                out_t, launches_t = _record_triton_launches(
+                    lambda x=x, w_t=w_t, ids=ids, wts=wts: moe_ffn(x, w_t, ids, wts)
+                )
+                out_i = moe_ffn(x, w_i8, ids, wts)
+                assert "moe_prefill_gather_kernel" not in launches_t
+                assert torch.equal(out_t, out_i)
 
 
 @pytest.mark.gpu
