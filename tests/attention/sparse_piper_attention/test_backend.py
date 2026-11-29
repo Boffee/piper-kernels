@@ -26,7 +26,6 @@ from piper_kernels.attention.sparse_piper_attention import (
     _contracts,
     _prepared,
     _quantized_dispatch,
-    dispatch,
 )
 
 
@@ -124,19 +123,25 @@ def test_selectors_resolve_operand_device_not_current_device(monkeypatch, is_hip
 
 
 def test_unsupported_attention_uses_reference_without_native_preparation(monkeypatch):
-    calls = 0
-    original = dispatch.reference_sparse_piper_attention
-
-    def spy_reference(*args, **kwargs):
-        nonlocal calls
-        calls += 1
-        return original(*args, **kwargs)
-
-    monkeypatch.setattr(dispatch, "reference_sparse_piper_attention", spy_reference)
-    query = torch.zeros(1, 128, 1, 128, dtype=torch.bfloat16)
-    result = SparsePiperAttention((0.5,))(query, query, query, sparse_key_blocks=2)
-    assert torch.equal(result, torch.zeros_like(query))
-    assert calls == 1
+    forbid_device_probes(monkeypatch, "CPU fallback must not probe hardware")
+    torch.manual_seed(986)
+    query, key, value = [torch.randn(1, 128, 1, 128, dtype=torch.bfloat16) for _ in range(3)]
+    with forbid_triton_driver("CPU sparse fallback must not launch Triton"):
+        full = SparsePiperAttention((1.0,))(query, key, value, sparse_key_blocks=2)
+        sparse = SparsePiperAttention((0.5,))(query, key, value, sparse_key_blocks=2)
+    sdpa = torch.nn.functional.scaled_dot_product_attention(
+        query.transpose(1, 2), key.transpose(1, 2), value.transpose(1, 2)
+    ).transpose(1, 2)
+    assert full.shape == query.shape
+    assert full.dtype == query.dtype
+    assert full.is_contiguous()
+    assert torch.isfinite(full).all()
+    assert (full.float() - sdpa.float()).norm() / sdpa.float().norm() < 0.05
+    assert sparse.shape == query.shape
+    assert sparse.dtype == query.dtype
+    assert sparse.is_contiguous()
+    assert torch.isfinite(sparse).all()
+    assert sparse.abs().max() > 0
 
 
 def test_public_fallback_and_coarse_residual_work_without_triton():
@@ -165,7 +170,7 @@ assert not any(name == "triton" or name.startswith("triton.") for name in sys.mo
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA or ROCm")
 @pytest.mark.parametrize("routing", ["mean", "minmax"])
 @pytest.mark.parametrize("sequence_length", [128, 193, 320])
-def test_unsupported_gpu_retains_portable_attention(monkeypatch, routing, sequence_length):
+def test_unsupported_gpu_retains_portable_attention(routing, sequence_length):
     if sparse_piper_native_available():
         pytest.skip("this test exercises devices without a native sparse-attention backend")
     torch.manual_seed(987)
@@ -173,17 +178,8 @@ def test_unsupported_gpu_retains_portable_attention(monkeypatch, routing, sequen
     device_operands = [operand.to("cuda") for operand in operands]
     attention = SparsePiperAttention((0.5,), routing=routing)
     expected = attention(*operands, sparse_key_blocks=2, sparse_query_blocks=1)
-    calls = 0
-    original = dispatch.reference_sparse_piper_attention
-
-    def spy_reference(*args, **kwargs):
-        nonlocal calls
-        calls += 1
-        return original(*args, **kwargs)
-
-    monkeypatch.setattr(dispatch, "reference_sparse_piper_attention", spy_reference)
-    actual = attention(*device_operands, sparse_key_blocks=2, sparse_query_blocks=1)
-    assert calls == 1
+    with forbid_triton_driver("unsupported GPU fallback must not launch Triton"):
+        actual = attention(*device_operands, sparse_key_blocks=2, sparse_query_blocks=1)
     assert actual.device == device_operands[0].device
     assert actual.is_contiguous()
     assert torch.isfinite(actual).all()

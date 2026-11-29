@@ -8,7 +8,12 @@ from unittest.mock import MagicMock, Mock, call
 import pytest
 import torch
 import triton
-from _accelerators import forbid_device_probes, mock_cuda_target, mock_triton_driver
+from _accelerators import (
+    convrot_int8_w8a8_available,
+    forbid_device_probes,
+    mock_cuda_target,
+    mock_triton_driver,
+)
 from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.utils._python_dispatch import TorchDispatchMode
 
@@ -752,34 +757,37 @@ def test_validated_operations_call_the_selected_implementation(monkeypatch, oper
 @pytest.mark.gpu
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA or ROCm GPU")
 @pytest.mark.parametrize("operation", ["linear", "add_", "addmm_"])
-def test_validated_operations_launch_gpu_kernels(monkeypatch, operation):
-    launched: list[str] = []
-    monkeypatch.setattr(
-        triton.knobs.runtime,
-        "launch_enter_hook",
-        lambda metadata: launched.append(metadata.get()["name"]),
-    )
+def test_validated_operations_launch_gpu_kernels(operation):
+    if operation == "linear" and not convrot_int8_w8a8_available():
+        pytest.skip("requires INT8 linear backend")
     weight = ConvRotInt8Tensor.from_hp(
         torch.randn(32, 64, device="cuda", dtype=torch.bfloat16), group_size=16
     )
-    if operation == "linear":
-        activation = torch.randn(3, 128, device="cuda", dtype=torch.bfloat16)
-        bias = torch.randn(32, device="cuda", dtype=torch.bfloat16)
-        output = convrot_int8_linear(activation, weight, bias, activation_fn="swiglu")
-        assert output.shape == (3, 32)
-        assert output.isfinite().all()
-        assert launched
-        return
+    launched: list[str] = []
 
-    if operation == "add_":
-        update = torch.randn(32, 64, device="cuda", dtype=torch.bfloat16)
-        result = weight.add_(update, beta=0.25, alpha=2, rounding_seed=2**64 - 1)
-        assert result is weight
-    else:
-        mat1 = torch.randn(32, 4, device="cuda", dtype=torch.bfloat16)
-        mat2 = torch.randn(4, 64, device="cuda", dtype=torch.bfloat16)
-        result = weight.addmm_(mat1, mat2, beta=3, alpha=2, rounding_seed=2**64 - 1)
-        assert result is weight
+    def record(metadata) -> None:
+        launched.append(metadata.get()["name"])
+
+    triton.knobs.runtime.launch_enter_hook.add(record)
+    try:
+        if operation == "linear":
+            activation = torch.randn(3, 128, device="cuda", dtype=torch.bfloat16)
+            bias = torch.randn(32, device="cuda", dtype=torch.bfloat16)
+            output = convrot_int8_linear(activation, weight, bias, activation_fn="swiglu")
+            assert output.shape == (3, 32)
+            assert output.isfinite().all()
+        elif operation == "add_":
+            update = torch.randn(32, 64, device="cuda", dtype=torch.bfloat16)
+            result = weight.add_(update, beta=0.25, alpha=2, rounding_seed=2**64 - 1)
+            assert result is weight
+        else:
+            mat1 = torch.randn(32, 4, device="cuda", dtype=torch.bfloat16)
+            mat2 = torch.randn(4, 64, device="cuda", dtype=torch.bfloat16)
+            result = weight.addmm_(mat1, mat2, beta=3, alpha=2, rounding_seed=2**64 - 1)
+            assert result is weight
+        torch.cuda.synchronize()
+    finally:
+        triton.knobs.runtime.launch_enter_hook.remove(record)
     assert launched
 
 

@@ -7,7 +7,7 @@ from unittest.mock import MagicMock, Mock
 import pytest
 import torch
 import triton
-from _accelerators import exact_sm120_available, mock_cuda_target
+from _accelerators import exact_sm120_available, mock_cuda_target, sm89_available
 from _nvidia_resources import PROJECTION_SPILL_STORE_BUDGET_BYTES, compile_with_spill_stores
 from torch._subclasses.fake_tensor import FakeTensorMode
 from triton.backends.compiler import GPUTarget
@@ -37,11 +37,7 @@ _COMPILE_VARIANTS = [
     *(("key", variant) for variant in ("full_tiles", "masked_tail", "bias_without_norm")),
     *(("value", variant) for variant in ("full_tiles", "masked_tail", "bias_without_norm")),
 ]
-_NVIDIA = (
-    torch.cuda.is_available()
-    and torch.version.hip is None
-    and torch.cuda.get_device_capability()[0] >= 8
-)
+_NVIDIA_DENSE_PROJECTION = exact_sm120_available() or sm89_available()
 
 
 def _operands(
@@ -232,7 +228,7 @@ def test_other_nvidia_targets_have_no_dense_projection_policy(monkeypatch, capab
 
 
 @pytest.mark.gpu
-@pytest.mark.skipif(not _NVIDIA, reason="requires an NVIDIA GPU with cp.async and mma_v2")
+@pytest.mark.skipif(not _NVIDIA_DENSE_PROJECTION, reason="requires NVIDIA SM89 or exact SM120")
 @pytest.mark.parametrize(("operation", "granularity"), _OPERATION_GRANULARITIES)
 def test_public_ops_dispatch_gluon_and_triton_kernels_on_hardware(operation, granularity):
     def run_op(operands):
@@ -421,7 +417,7 @@ def _assert_matches(operation, actual, expected):
 
 
 @pytest.mark.gpu
-@pytest.mark.skipif(not _NVIDIA, reason="requires an NVIDIA GPU with cp.async and mma_v2")
+@pytest.mark.skipif(not _NVIDIA_DENSE_PROJECTION, reason="requires NVIDIA SM89 or exact SM120")
 @pytest.mark.parametrize(("operation", "granularity"), _OPERATION_GRANULARITIES)
 @pytest.mark.parametrize(
     "case",

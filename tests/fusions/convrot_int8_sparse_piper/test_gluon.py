@@ -7,7 +7,7 @@ from unittest.mock import MagicMock, Mock
 import pytest
 import torch
 import triton
-from _accelerators import exact_sm120_available, mock_cuda_target
+from _accelerators import exact_sm120_available, mock_cuda_target, sm8x_available
 from _nvidia_resources import PROJECTION_SPILL_STORE_BUDGET_BYTES, compile_with_spill_stores
 from torch._subclasses.fake_tensor import FakeTensorMode
 from triton.backends.compiler import GPUTarget
@@ -32,11 +32,7 @@ _SM120_TARGET = AcceleratorTarget("cuda", "sm120")
 _MEAN_ROUTING = 1
 _MINMAX_ROUTING = 0
 _CUDA_ARCHS = [(8, 0), (8, 6), (8, 9), (12, 0)]
-_MMA_V2_AVAILABLE = (
-    torch.cuda.is_available()
-    and torch.version.hip is None
-    and torch.cuda.get_device_capability()[0] >= 8
-)
+_NVIDIA_SPARSE_PROJECTION = sm8x_available() or exact_sm120_available()
 
 
 def _operands(
@@ -206,7 +202,7 @@ def test_every_target_uses_gluon_only_for_supported_projections(
 
 
 @pytest.mark.gpu
-@pytest.mark.skipif(not _MMA_V2_AVAILABLE, reason="requires NVIDIA SM80 or newer")
+@pytest.mark.skipif(not _NVIDIA_SPARSE_PROJECTION, reason="requires NVIDIA SM8x or exact SM120")
 @pytest.mark.parametrize("operation", ["query", "key", "value"])
 @pytest.mark.parametrize("with_block_lengths", [False, True])
 def test_public_sparse_ops_dispatch_gluon_and_tail_launches_on_hardware(
@@ -448,7 +444,7 @@ def _assert_matches(actual, expected, operation):
 
 
 @pytest.mark.gpu
-@pytest.mark.skipif(not _MMA_V2_AVAILABLE, reason="requires NVIDIA SM80 or newer")
+@pytest.mark.skipif(not _NVIDIA_SPARSE_PROJECTION, reason="requires NVIDIA SM8x or exact SM120")
 @pytest.mark.parametrize("operation", ["query", "key", "value"])
 @pytest.mark.parametrize(
     "case",
@@ -571,8 +567,8 @@ def test_execution_plan_requires_contiguous_operands(monkeypatch, capability, op
 
 @pytest.mark.gpu
 @pytest.mark.skipif(
-    not _MMA_V2_AVAILABLE,
-    reason="requires NVIDIA SM80 or newer",
+    not _NVIDIA_SPARSE_PROJECTION,
+    reason="requires NVIDIA SM8x or exact SM120",
 )
 @pytest.mark.parametrize("operation", ["query", "key", "value"])
 @pytest.mark.parametrize("operand_index", [0, 2], ids=["input", "weight"])
@@ -621,8 +617,8 @@ def test_unaligned_projections_use_the_triton_fallback(operation, operand_index,
 
 @pytest.mark.gpu
 @pytest.mark.skipif(
-    not _MMA_V2_AVAILABLE,
-    reason="requires NVIDIA SM80 or newer",
+    not _NVIDIA_SPARSE_PROJECTION,
+    reason="requires NVIDIA SM8x or exact SM120",
 )
 @pytest.mark.parametrize("routing_mode", [_MEAN_ROUTING, _MINMAX_ROUTING])
 @pytest.mark.parametrize("rows", [31, 32, 33, 64, 77, 128])
@@ -726,7 +722,7 @@ def test_sm120_tma_graph_capture_and_replay(operation):
 
 
 @pytest.mark.gpu
-@pytest.mark.skipif(not _MMA_V2_AVAILABLE, reason="requires NVIDIA SM80 or newer")
+@pytest.mark.skipif(not _NVIDIA_SPARSE_PROJECTION, reason="requires NVIDIA SM8x or exact SM120")
 @pytest.mark.parametrize("operation", ["key", "value"])
 @pytest.mark.parametrize("kernel", ["gluon_tma", "gluon_async_copy"])
 @pytest.mark.parametrize("with_block_lengths", [False, True])
