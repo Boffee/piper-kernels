@@ -7,6 +7,15 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Added
 
+- `piper_kernels.moe`: extended AMD RDNA4 (`gfx1200`/`gfx1201`) `"convrot_trellis"`
+  acceleration across A16 decode (`m1` and `batched`, uniform and variable-row) and
+  uniform W8A8 prefill (bit-exact with `ConvRotInt8` without intermediate decoded INT8
+  scratch). Verified live on dual AMD Radeon RX 9070 XT (`gfx1201`, single-GPU and
+  non-current-device multi-GPU, `torch.compile`, and CUDA Graph capture/replay),
+  CPU/`meta`, and offline zero-spill compilation (`gfx1200`/`gfx1201`); live NVIDIA CUDA,
+  live `gfx1200`, non-RDNA4 AMD GPUs, multi-GPU NCCL, and Windows remain unexercised
+  locally.
+
 - `piper_kernels.linear.convrot.trellis` (AMD RDNA4): added a fused `FP16×2` (`0x6400` +
   `v_pk_add_f16` + `v_dot2_f32_f16`) continuous A16 GEMV path (`gfx1200`/`gfx1201`) for
   `M <= 4` `F.linear` and `float16`/`bfloat16` `linear_a16` calls with `block_size >= 16`

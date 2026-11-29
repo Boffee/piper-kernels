@@ -15,7 +15,7 @@ import triton.language as tl
 
 from piper_kernels._input_activations.triton import gelu_tanh, swiglu
 from piper_kernels.linear.nvfp4._w4a16_triton import split_global_scale
-from piper_kernels.weights.convrot.triton import rotate_hadamard_groups
+from piper_kernels.weights.convrot.triton import pow2_scale_from_amax, rotate_hadamard_groups
 
 _CUDA_MAX_GRID_X = 0x7FFF_FFFF
 _HIP_MAX_WORKITEMS_X = 0xFFFF_FFFF
@@ -215,6 +215,8 @@ def moe_m1_activate_rotate_kernel(
     has_up_bound: tl.constexpr,
     accelerator_backend: tl.constexpr,
     has_slot_map: tl.constexpr,
+    act_scale_ptr=None,
+    pack_fp16_blocks: tl.constexpr = False,
 ):
     """Apply SwiGLU (optionally bounded) or GeLU-tanh and optional ConvRot transform."""
     n_tiles = tl.cdiv(intermediate_size, block_size)
@@ -253,11 +255,21 @@ def moe_m1_activate_rotate_kernel(
         round_to_logical=True,
         logical_ref_ptr=logical_ref_ptr,
     )
-    tl.store(
-        act_ptr + pair_i64 * intermediate_size + offs.to(tl.int64),
-        act.to(act_ptr.dtype.element_ty),
-        mask=valid,
-    )
+    if pack_fp16_blocks:
+        amax = tl.max(tl.abs(act), axis=0)
+        bscale, inv_bscale = pow2_scale_from_amax(amax)
+        tl.store(
+            act_ptr + pair_i64 * intermediate_size + offs.to(tl.int64),
+            (act * inv_bscale).to(tl.float16),
+            mask=valid,
+        )
+        tl.store(act_scale_ptr + pair_i64 * n_tiles + tile_idx, bscale)
+    else:
+        tl.store(
+            act_ptr + pair_i64 * intermediate_size + offs.to(tl.int64),
+            act.to(act_ptr.dtype.element_ty),
+            mask=valid,
+        )
 
 
 @triton.jit

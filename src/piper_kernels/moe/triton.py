@@ -21,7 +21,11 @@ from piper_kernels.linear._splitk import device_sm_count
 from piper_kernels.linear.convrot.int8.triton import splitk_accumulator_seed
 from piper_kernels.trellis.triton import compute_row_offsets_2d, decode_slots_int8_out
 from piper_kernels.weights.convrot.int8._quantization import dynamic_quantize_rows
-from piper_kernels.weights.convrot.triton import rotate_input
+from piper_kernels.weights.convrot.triton import (
+    pack_fp16_blocks,
+    prepare_fp16_input,
+    rotate_input,
+)
 from piper_kernels.weights.nvfp4 import _layout as nvfp4_layout
 
 from . import _int8_triton, _nvfp4_triton, _ops, _policy, _schedule, _trellis_triton
@@ -43,6 +47,8 @@ from .reference import _ActivationConfig
 
 if TYPE_CHECKING:
     from piper_kernels.linear.convrot.int8._backend import LinearBackend, LinearExecutionPlan
+
+    from ._amd.policy import Rdna4MoeFp16GemvSchedule, Rdna4MoeGluonW8A8Schedule
 
 
 @dataclass(frozen=True, slots=True)
@@ -250,9 +256,11 @@ def _launch_activate_rotate(
     num_slots: int,
     num_pairs: int,
     has_slot_map: bool,
+    act_scale: torch.Tensor | None = None,
+    block_size: int = _schedule.ACTIVATE_BLOCK_SIZE,
 ) -> None:
     activate_grid = moe_2d_tile_grid(
-        triton.cdiv(ctx.intermediate_size, _schedule.ACTIVATE_BLOCK_SIZE),
+        triton.cdiv(ctx.intermediate_size, block_size),
         num_pairs,
         num_warps=4,
         is_amd_hip=ctx.target.is_amd_hip,
@@ -270,7 +278,7 @@ def _launch_activate_rotate(
             num_pairs,
             ctx.activation.gate_bound_value,
             ctx.activation.up_bound_value,
-            block_size=_schedule.ACTIVATE_BLOCK_SIZE,
+            block_size=block_size,
             group_size=ctx.weights.group_size,
             is_gated=ctx.activation.is_gated,
             gate_first=ctx.activation.gate_first,
@@ -278,6 +286,8 @@ def _launch_activate_rotate(
             has_up_bound=ctx.activation.up_bound is not None,
             accelerator_backend=ctx.target.backend,
             has_slot_map=has_slot_map,
+            act_scale_ptr=act_scale,
+            pack_fp16_blocks=act_scale is not None,
             num_warps=4,
         )
 
@@ -443,6 +453,7 @@ def _run_a16_chunk(
     split_k_down: int,
     post_scale_only: bool,
     launch_proj: Callable[[bool, torch.Tensor, ChunkRouting, torch.Tensor, int], None],
+    activate_down: Callable[[torch.Tensor, ChunkRouting], torch.Tensor] | None = None,
 ) -> None:
     device = active_x_chunk.device
     w = ctx.weights
@@ -463,8 +474,6 @@ def _run_a16_chunk(
         if split_k_up > 1
         else mid
     )
-    act_dtype = torch.float32 if w.group_size > 0 else out_chunk.dtype
-    act = torch.empty((routing.num_pairs, ctx.intermediate_size), device=device, dtype=act_dtype)
     down_partial = torch.empty(
         (split_k_down, routing.num_pairs, ctx.hidden_size), device=device, dtype=torch.float32
     )
@@ -484,18 +493,25 @@ def _run_a16_chunk(
             post_scale_only=post_scale_only,
             has_row_scale=has_row_scale,
         )
-    _launch_activate_rotate(
-        ctx,
-        mid,
-        act,
-        out_chunk,
-        routing.topk_ids_flat,
-        routing.expert_to_slot,
-        num_experts=routing.num_experts,
-        num_slots=ctx.num_slots,
-        num_pairs=routing.num_pairs,
-        has_slot_map=routing.has_slot_map,
-    )
+    if activate_down is not None:
+        act = activate_down(mid, routing)
+    else:
+        act_dtype = torch.float32 if w.group_size > 0 else out_chunk.dtype
+        act = torch.empty(
+            (routing.num_pairs, ctx.intermediate_size), device=device, dtype=act_dtype
+        )
+        _launch_activate_rotate(
+            ctx,
+            mid,
+            act,
+            out_chunk,
+            routing.topk_ids_flat,
+            routing.expert_to_slot,
+            num_experts=routing.num_experts,
+            num_slots=ctx.num_slots,
+            num_pairs=routing.num_pairs,
+            has_slot_map=routing.has_slot_map,
+        )
     launch_proj(True, act, routing, down_partial, split_k_down)
     _launch_weighted_reduce(
         ctx,
@@ -1064,6 +1080,7 @@ def _run_prefill_int8_proj(
     schedule: _schedule.Int8PrefillSchedule,
     compiler_options: dict[str, object],
     accumulator_seed: int,
+    gluon_schedule: Rdna4MoeGluonW8A8Schedule | None = None,
 ) -> None:
     w = ctx.weights
     qdata = w.down_qdata if is_down else w.up_gate_qdata
@@ -1087,6 +1104,23 @@ def _run_prefill_int8_proj(
             aligned_nk=(
                 out_features % schedule.block_n == 0 and in_features % schedule.block_k == 0
             ),
+            accumulator_seed=accumulator_seed,
+        )
+        return
+
+    if gluon_schedule is not None:
+        from ._amd import gluon as _amd_gluon  # noqa: PLC0415
+
+        _amd_gluon.launch_moe_gluon_w8a8(
+            x_q,
+            x_scale,
+            qdata,
+            trellis.block_scales,
+            scale,
+            buckets,
+            output,
+            block_size=trellis.block_size,
+            schedule=gluon_schedule,
             accumulator_seed=accumulator_seed,
         )
         return
@@ -1190,16 +1224,60 @@ def _run_int8_prefill_chunk(
         active_slots_hint=ctx.active_slots_hint,
     )
     compiler_options = amd_compiler_workarounds.lds_only_fence_options(schedule.lds_only_fences)
+    bucket_block_m = schedule.block_m
+    up_block_n = down_block_n = schedule.block_n
+    up_gluon: Rdna4MoeGluonW8A8Schedule | None = None
+    dn_gluon: Rdna4MoeGluonW8A8Schedule | None = None
+    if ctx.weights.up_gate_block_scales is not None and ctx.target.is_amd_hip:
+        from ._amd import policy as _amd_policy  # noqa: PLC0415
+
+        w = ctx.weights
+        assert w.down_block_scales is not None
+        up_bpb = (
+            w.up_gate_qdata.shape[3]
+            if (w.up_gate_row_widths is None and w.up_gate_qdata.ndim == 4)
+            else 0
+        )
+        dn_bpb = (
+            w.down_qdata.shape[3] if (w.down_row_widths is None and w.down_qdata.ndim == 4) else 0
+        )
+        gluon_plan = _amd_policy.select_trellis_gluon_prefill_pair(
+            ctx.target,
+            chunk_rows=chunk_rows,
+            top_k=top_k,
+            num_slots=ctx.num_slots,
+            active_slots_hint=ctx.active_slots_hint,
+            fallback_block_m=schedule.block_m,
+            hidden_size=ctx.hidden_size,
+            intermediate_size=ctx.intermediate_size,
+            up_gate_out=ctx.up_gate_out,
+            up_block_size=w.up_gate_block_size,
+            down_block_size=w.down_block_size,
+            up_bytes_per_block=up_bpb,
+            down_bytes_per_block=dn_bpb,
+            up_variable_rows=w.up_gate_row_widths is not None,
+            down_variable_rows=w.down_row_widths is not None,
+            up_eligible=w.up_gate_qdata.data_ptr() % 4 == 0,
+            down_eligible=w.down_qdata.data_ptr() % 4 == 0,
+        )
+        bucket_block_m = gluon_plan.bucket_block_m
+        up_gluon = gluon_plan.up_schedule
+        dn_gluon = gluon_plan.down_schedule
+        if up_gluon is not None:
+            up_block_n = up_gluon.block_n
+        if dn_gluon is not None:
+            down_block_n = dn_gluon.block_n
+
     expected_tiles = _schedule.expected_bucket_tiles(
-        num_pairs, ctx.num_slots, ctx.active_slots_hint, block_m=schedule.block_m, batched=True
+        num_pairs, ctx.num_slots, ctx.active_slots_hint, block_m=bucket_block_m, batched=True
     )
     up_seed = rdna4_int8_accumulator_seed(
-        ctx.target, ctx.hidden_size, expected_tiles * triton.cdiv(ctx.up_gate_out, schedule.block_n)
+        ctx.target, ctx.hidden_size, expected_tiles * triton.cdiv(ctx.up_gate_out, up_block_n)
     )
     down_seed = rdna4_int8_accumulator_seed(
         ctx.target,
         ctx.intermediate_size,
-        expected_tiles * triton.cdiv(ctx.hidden_size, schedule.block_n),
+        expected_tiles * triton.cdiv(ctx.hidden_size, down_block_n),
     )
 
     def _gather(buckets: PrefillBuckets) -> tuple[torch.Tensor, torch.Tensor]:
@@ -1230,6 +1308,7 @@ def _run_int8_prefill_chunk(
             schedule=schedule,
             compiler_options=compiler_options,
             accumulator_seed=up_seed,
+            gluon_schedule=up_gluon,
         )
 
     def _activate(mid: torch.Tensor, buckets: PrefillBuckets) -> tuple[torch.Tensor, torch.Tensor]:
@@ -1265,6 +1344,7 @@ def _run_int8_prefill_chunk(
             schedule=schedule,
             compiler_options=compiler_options,
             accumulator_seed=down_seed,
+            gluon_schedule=dn_gluon,
         )
 
     _run_prefill_pipeline(
@@ -1272,7 +1352,7 @@ def _run_int8_prefill_chunk(
         topk_ids_chunk,
         topk_weights_chunk,
         out_chunk,
-        block_m=schedule.block_m,
+        block_m=bucket_block_m,
         mid_dtype=out_chunk.dtype,
         gather_up_input=_gather,
         run_up=_up,
@@ -1472,6 +1552,250 @@ def _dispatch_int8_moe(
         )
 
 
+def _select_rdna4_trellis_fp16_schedule(
+    ctx: _MoERunContext,
+    *,
+    is_down: bool,
+    batched: bool,
+    num_pairs: int,
+    expected_slots: int,
+    logical_dtype: torch.dtype,
+    pack_rows: int,
+) -> Rdna4MoeFp16GemvSchedule | None:
+    if not ctx.target.is_amd_hip:
+        return None
+    w = ctx.weights
+    proj = w.trellis_proj(is_down=is_down)
+    assert proj is not None
+    qdata = w.down_qdata if is_down else w.up_gate_qdata
+    if not qdata.is_contiguous() or qdata.data_ptr() % 4 != 0 or qdata.numel() < 4:
+        return None
+    out_features = ctx.hidden_size if is_down else ctx.up_gate_out
+    in_features = ctx.intermediate_size if is_down else ctx.hidden_size
+    blocks_per_row = proj.block_scales.shape[2]
+    needs_1d_pack = (not is_down) or (
+        proj.block_size != triton.next_power_of_2(proj.block_size) or proj.block_size < w.group_size
+    )
+    if needs_1d_pack and pack_rows * blocks_per_row > 16_000_000:
+        return None
+    from ._amd import policy as _amd_policy  # noqa: PLC0415
+
+    return _amd_policy.select_trellis_fp16_gemv_schedule(
+        ctx.target,
+        batched=batched,
+        num_pairs=num_pairs,
+        expected_slots=expected_slots,
+        logical_dtype=logical_dtype,
+        out_features=out_features,
+        in_features=in_features,
+        block_size=proj.block_size,
+        bytes_per_block=0 if proj.row_widths is not None else qdata.shape[3],
+        variable_rows=proj.row_widths is not None,
+    )
+
+
+def _select_trellis_fp16_pair(
+    ctx: _MoERunContext,
+    *,
+    batched: bool,
+    num_pairs: int,
+    expected_slots: int,
+    logical_dtype: torch.dtype,
+    up_pack_rows: int,
+    down_pack_rows: int,
+    fallback_block_n: int,
+) -> tuple[Rdna4MoeFp16GemvSchedule | None, Rdna4MoeFp16GemvSchedule | None, int, int]:
+    up_sched = _select_rdna4_trellis_fp16_schedule(
+        ctx,
+        is_down=False,
+        batched=batched,
+        num_pairs=num_pairs,
+        expected_slots=expected_slots,
+        logical_dtype=logical_dtype,
+        pack_rows=up_pack_rows,
+    )
+    dn_sched = _select_rdna4_trellis_fp16_schedule(
+        ctx,
+        is_down=True,
+        batched=batched,
+        num_pairs=num_pairs,
+        expected_slots=expected_slots,
+        logical_dtype=logical_dtype,
+        pack_rows=down_pack_rows,
+    )
+    up_block_n = fallback_block_n if up_sched is None else up_sched.block_n
+    dn_block_n = fallback_block_n if dn_sched is None else dn_sched.block_n
+    return up_sched, dn_sched, up_block_n, dn_block_n
+
+
+def _make_trellis_down_activator(
+    ctx: _MoERunContext,
+    *,
+    down_blocks: int,
+    out_ref: torch.Tensor,
+    scales_box: list[torch.Tensor | None],
+) -> Callable[[torch.Tensor, ChunkRouting], torch.Tensor]:
+    down_bs = ctx.weights.down_block_size
+    fused = down_bs == triton.next_power_of_2(down_bs) and down_bs >= ctx.weights.group_size
+
+    def _activate(mid: torch.Tensor, routing: ChunkRouting) -> torch.Tensor:
+        if fused:
+            act_f16 = torch.empty(
+                (routing.num_pairs, ctx.intermediate_size), device=mid.device, dtype=torch.float16
+            )
+            act_scales = torch.empty(
+                (routing.num_pairs, down_blocks), device=mid.device, dtype=torch.float32
+            )
+            _launch_activate_rotate(
+                ctx,
+                mid,
+                act_f16,
+                out_ref,
+                routing.topk_ids_flat,
+                routing.expert_to_slot,
+                num_experts=routing.num_experts,
+                num_slots=ctx.num_slots,
+                num_pairs=routing.num_pairs,
+                has_slot_map=routing.has_slot_map,
+                act_scale=act_scales,
+                block_size=down_bs,
+            )
+            scales_box[0] = act_scales
+            return act_f16
+        act_fp32 = torch.empty(
+            (routing.num_pairs, ctx.intermediate_size), device=mid.device, dtype=torch.float32
+        )
+        _launch_activate_rotate(
+            ctx,
+            mid,
+            act_fp32,
+            out_ref,
+            routing.topk_ids_flat,
+            routing.expert_to_slot,
+            num_experts=routing.num_experts,
+            num_slots=ctx.num_slots,
+            num_pairs=routing.num_pairs,
+            has_slot_map=routing.has_slot_map,
+        )
+        act_f16, act_scales = pack_fp16_blocks(act_fp32, block_size=down_bs)
+        scales_box[0] = act_scales
+        return act_f16
+
+    return _activate
+
+
+def _run_trellis_a16_chunk(
+    ctx: _MoERunContext,
+    input_chunk: torch.Tensor,
+    prep_slice: torch.Tensor | None,
+    ids_chunk: torch.Tensor,
+    weights_chunk: torch.Tensor,
+    out_chunk: torch.Tensor,
+    *,
+    batched: bool,
+    split_k_up: int,
+    split_k_down: int,
+    schedule: _schedule.TrellisMoeSchedule,
+    up_fp16_sched: Rdna4MoeFp16GemvSchedule | None,
+    down_fp16_sched: Rdna4MoeFp16GemvSchedule | None,
+    down_blocks: int,
+) -> None:
+    w = ctx.weights
+    if up_fp16_sched is not None:
+        active_chunk, up_x_scales = prepare_fp16_input(
+            input_chunk,
+            block_size=w.up_gate_block_size,
+            group_size=w.group_size,
+            prepared=prep_slice,
+        )
+    else:
+        up_x_scales = None
+        active_chunk = _prepare_a16_input_gpu(input_chunk, prep_slice, w.group_size)
+
+    down_x_scales_box: list[torch.Tensor | None] = [None]
+    activate_down_fn = (
+        _make_trellis_down_activator(
+            ctx, down_blocks=down_blocks, out_ref=out_chunk, scales_box=down_x_scales_box
+        )
+        if down_fp16_sched is not None
+        else None
+    )
+
+    def _launch_trellis_step(
+        per_expert_input: bool,
+        x: torch.Tensor,
+        routing: ChunkRouting,
+        output: torch.Tensor,
+        split_k: int,
+    ) -> None:
+        proj = w.trellis_proj(is_down=per_expert_input)
+        assert proj is not None
+        q = w.down_qdata if per_expert_input else w.up_gate_qdata
+        rs = w.down_scale if per_expert_input else w.up_gate_scale
+        n_out = ctx.hidden_size if per_expert_input else ctx.up_gate_out
+        n_in = ctx.intermediate_size if per_expert_input else ctx.hidden_size
+        fp16_sched = down_fp16_sched if per_expert_input else up_fp16_sched
+        x_scales = down_x_scales_box[0] if per_expert_input else up_x_scales
+        if fp16_sched is not None:
+            from ._amd import gemv_fp16 as _amd_gemv_fp16  # noqa: PLC0415
+
+            assert x_scales is not None
+            _amd_gemv_fp16.launch_trellis_fp16_proj(
+                x,
+                x_scales,
+                q,
+                proj.block_scales,
+                rs,
+                proj.row_widths,
+                proj.slot_offsets,
+                proj.block_size,
+                routing,
+                output,
+                out_features=n_out,
+                num_slots=ctx.num_slots,
+                split_k=split_k,
+                batched=batched,
+                per_expert_input=per_expert_input,
+                is_splitk=per_expert_input or split_k > 1,
+                schedule=fp16_sched,
+            )
+            return
+        _trellis_triton.launch_trellis_proj(
+            x,
+            q,
+            proj.block_scales,
+            rs,
+            proj.row_widths,
+            proj.slot_offsets,
+            proj.block_size,
+            routing,
+            output,
+            out_features=n_out,
+            in_features=n_in,
+            num_slots=ctx.num_slots,
+            split_k=split_k,
+            batched=batched,
+            per_expert_input=per_expert_input,
+            is_splitk=per_expert_input or split_k > 1,
+            schedule=schedule,
+            is_amd_hip=ctx.target.is_amd_hip,
+        )
+
+    _run_a16_chunk(
+        ctx,
+        active_chunk,
+        ids_chunk,
+        weights_chunk,
+        out_chunk,
+        batched=batched,
+        split_k_up=split_k_up,
+        split_k_down=split_k_down,
+        post_scale_only=True,
+        launch_proj=_launch_trellis_step,
+        activate_down=activate_down_fn,
+    )
+
+
 def _dispatch_trellis_moe(
     ctx: _MoERunContext,
     input_2d: torch.Tensor,
@@ -1538,36 +1862,56 @@ def _dispatch_trellis_moe(
     )
     split_k_up = split_k_down = 1
     schedule = _policy.select_trellis_schedule(
-        ctx.target,
-        batched=batched,
-        num_pairs=top_k,
-        expected_slots=expected_slots,
+        ctx.target, batched=batched, num_pairs=top_k, expected_slots=expected_slots
     )
+    up_fp16_sched = down_fp16_sched = None
     if not batched:
+        up_fp16_sched, down_fp16_sched, up_block_n, down_block_n = _select_trellis_fp16_pair(
+            ctx,
+            batched=False,
+            num_pairs=top_k,
+            expected_slots=expected_slots,
+            logical_dtype=out_2d.dtype,
+            up_pack_rows=1,
+            down_pack_rows=top_k,
+            fallback_block_n=schedule.block_n,
+        )
         active_slots = _schedule.expected_bucket_tiles(
             top_k, ctx.num_slots, ctx.active_slots_hint, batched=False
         )
         split_k_up = _schedule.select_trellis_split_k(
-            num_sms, active_slots, ctx.up_gate_out, up_blocks, max(1, up_slot_bytes * active_slots)
+            num_sms,
+            active_slots,
+            triton.cdiv(ctx.up_gate_out, up_block_n),
+            up_blocks,
+            max(1, up_slot_bytes * active_slots),
         )
         split_k_down = _schedule.select_trellis_split_k(
             num_sms,
             active_slots,
-            ctx.hidden_size,
+            triton.cdiv(ctx.hidden_size, down_block_n),
             down_blocks,
             max(1, down_slot_bytes * active_slots),
         )
 
-    for active_chunk, ids_chunk, weights_chunk, out_chunk in _iter_a16_chunks(
-        input_2d, ids_2d, weights_2d, out_2d, prepared_data, w.group_size, a16_chunk_rows
-    ):
+    prep_full = None if prepared_data is None else prepared_data.reshape(rows, ctx.hidden_size)
+    for start in range(0, rows, a16_chunk_rows):
+        end = min(start + a16_chunk_rows, rows)
+        chunk_n = end - start
         if batched:
-            num_pairs = active_chunk.shape[0] * top_k
+            num_pairs = chunk_n * top_k
             schedule = _policy.select_trellis_schedule(
-                ctx.target,
+                ctx.target, batched=True, num_pairs=num_pairs, expected_slots=expected_slots
+            )
+            up_fp16_sched, down_fp16_sched, up_block_n, down_block_n = _select_trellis_fp16_pair(
+                ctx,
                 batched=True,
                 num_pairs=num_pairs,
                 expected_slots=expected_slots,
+                logical_dtype=out_2d.dtype,
+                up_pack_rows=chunk_n,
+                down_pack_rows=num_pairs,
+                fallback_block_n=schedule.block_n,
             )
             weight_buckets = min(
                 _schedule.max_bucket_tiles(num_pairs, ctx.num_slots, _schedule.BATCH_BLOCK_M),
@@ -1592,65 +1936,32 @@ def _dispatch_trellis_moe(
             split_k_up = _schedule.select_trellis_split_k(
                 num_sms,
                 active_proj_tiles,
-                triton.cdiv(ctx.up_gate_out, schedule.block_n),
+                triton.cdiv(ctx.up_gate_out, up_block_n),
                 up_blocks,
                 max(1, up_slot_bytes * weight_buckets),
             )
             split_k_down = _schedule.select_trellis_split_k(
                 num_sms,
                 active_proj_tiles,
-                triton.cdiv(ctx.hidden_size, schedule.block_n),
+                triton.cdiv(ctx.hidden_size, down_block_n),
                 down_blocks,
                 max(1, down_slot_bytes * weight_buckets),
             )
 
-        def _launch_trellis_step(
-            per_expert_input: bool,
-            x: torch.Tensor,
-            routing: ChunkRouting,
-            output: torch.Tensor,
-            split_k: int,
-            *,
-            sched: _schedule.TrellisMoeSchedule = schedule,
-        ) -> None:
-            proj = w.trellis_proj(is_down=per_expert_input)
-            assert proj is not None
-            q = w.down_qdata if per_expert_input else w.up_gate_qdata
-            rs = w.down_scale if per_expert_input else w.up_gate_scale
-            n_out = ctx.hidden_size if per_expert_input else ctx.up_gate_out
-            n_in = ctx.intermediate_size if per_expert_input else ctx.hidden_size
-            _trellis_triton.launch_trellis_proj(
-                x,
-                q,
-                proj.block_scales,
-                rs,
-                proj.row_widths,
-                proj.slot_offsets,
-                proj.block_size,
-                routing,
-                output,
-                out_features=n_out,
-                in_features=n_in,
-                num_slots=ctx.num_slots,
-                split_k=split_k,
-                batched=batched,
-                per_expert_input=per_expert_input,
-                is_splitk=per_expert_input or split_k > 1,
-                schedule=sched,
-                is_amd_hip=ctx.target.is_amd_hip,
-            )
-
-        _run_a16_chunk(
+        _run_trellis_a16_chunk(
             ctx,
-            active_chunk,
-            ids_chunk,
-            weights_chunk,
-            out_chunk,
+            input_2d[start:end],
+            None if prep_full is None else prep_full[start:end],
+            ids_2d[start:end],
+            weights_2d[start:end],
+            out_2d[start:end],
             batched=batched,
             split_k_up=split_k_up,
             split_k_down=split_k_down,
-            post_scale_only=True,
-            launch_proj=_launch_trellis_step,
+            schedule=schedule,
+            up_fp16_sched=up_fp16_sched,
+            down_fp16_sched=down_fp16_sched,
+            down_blocks=down_blocks,
         )
 
 

@@ -224,12 +224,143 @@ def rotate_input(
         )
 
 
+@triton.jit
+def pow2_scale_from_amax(amax):
+    """Return an exact power-of-two FP32 scale pair so ``vals * inv_scale`` fits FP16."""
+    amax_u = amax.to(tl.uint32, bitcast=True)
+    exp = (amax_u >> 23) & 0xFF
+    is_zero = amax == 0.0
+    is_nonfinite = exp == 255
+    clamped_exp = tl.maximum(tl.minimum(exp, 253), 1)
+    scale = (clamped_exp << 23).to(tl.float32, bitcast=True)
+    inv_scale = ((254 - clamped_exp) << 23).to(tl.float32, bitcast=True)
+    scale = tl.where(is_zero, 0.0, tl.where(is_nonfinite, 1.0, scale))
+    inv_scale = tl.where(is_zero, 0.0, tl.where(is_nonfinite, 1.0, inv_scale))
+    return scale, inv_scale
+
+
+@triton.jit
+def rotate_pack_fp16_blocks_kernel(
+    input_ptr,
+    x_f16_ptr,
+    x_scale_ptr,
+    row_width,
+    blocks_per_row,
+    block_size: tl.constexpr,
+    group_size: tl.constexpr,
+):
+    """Rotate power-of-2 ConvRot blocks into normalized FP16 plus per-block exponent scales."""
+    pid = tl.program_id(0)
+    row = pid // blocks_per_row
+    blk = pid % blocks_per_row
+    offs = tl.arange(0, block_size)
+    base = row.to(tl.int64) * row_width + blk * block_size
+    vals = tl.load(input_ptr + base + offs).to(tl.float32)
+    vals = rotate_hadamard_groups(vals, block_size, group_size, normalize=True)
+    amax = tl.max(tl.abs(vals), axis=0)
+    bscale, inv_bscale = pow2_scale_from_amax(amax)
+    v_f16 = (vals * inv_bscale).to(tl.float16)
+    tl.store(x_f16_ptr + base + offs, v_f16)
+    tl.store(x_scale_ptr + row.to(tl.int64) * blocks_per_row + blk, bscale)
+
+
+@triton.jit
+def pack_rotated_fp16_blocks_kernel(
+    rot_ptr,
+    x_f16_ptr,
+    x_scale_ptr,
+    row_width,
+    blocks_per_row,
+    block_size,
+    tile_steps: tl.constexpr,
+):
+    """Normalize pre-rotated FP32 activation blocks into FP16 plus per-block exponent scales."""
+    pid = tl.program_id(0)
+    row = pid // blocks_per_row
+    blk = pid % blocks_per_row
+    offs = tl.arange(0, tile_steps)
+    mask = offs < block_size
+    base = row.to(tl.int64) * row_width + blk * block_size
+    vals = tl.load(rot_ptr + base + offs, mask=mask, other=0.0)
+    amax = tl.max(tl.abs(vals), axis=0)
+    bscale, inv_bscale = pow2_scale_from_amax(amax)
+    v_f16 = (vals * inv_bscale).to(tl.float16)
+    tl.store(x_f16_ptr + base + offs, v_f16, mask=mask)
+    tl.store(x_scale_ptr + row.to(tl.int64) * blocks_per_row + blk, bscale)
+
+
+def pack_fp16_blocks(
+    rot_2d: torch.Tensor,
+    *,
+    block_size: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Normalize pre-rotated FP32 ``[rows, K]`` into packed FP16 and per-block scales."""
+    rows, in_features = rot_2d.shape
+    blocks_per_row = in_features // block_size
+    tile_steps = triton.next_power_of_2(block_size)
+    x_f16 = torch.empty((rows, in_features), device=rot_2d.device, dtype=torch.float16)
+    x_scales = torch.empty((rows, blocks_per_row), device=rot_2d.device, dtype=torch.float32)
+    with device_context(rot_2d.device):
+        pack_rotated_fp16_blocks_kernel[(rows * blocks_per_row,)](
+            rot_2d,
+            x_f16,
+            x_scales,
+            in_features,
+            blocks_per_row,
+            block_size,
+            tile_steps=tile_steps,
+            num_warps=4,
+        )
+    return x_f16, x_scales
+
+
+def prepare_fp16_input(
+    input_2d: torch.Tensor,
+    *,
+    block_size: int,
+    group_size: int,
+    prepared: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Rotate and normalize 2-D activations into packed FP16 blocks + FP32 block scales."""
+    if prepared is not None:
+        return pack_fp16_blocks(prepared.contiguous(), block_size=block_size)
+
+    input_c = input_2d.contiguous()
+    rows, in_features = input_c.shape
+    blocks_per_row = in_features // block_size
+    tile_steps = triton.next_power_of_2(block_size)
+    if block_size == tile_steps and block_size >= group_size:
+        x_f16 = torch.empty((rows, in_features), device=input_c.device, dtype=torch.float16)
+        x_scales = torch.empty((rows, blocks_per_row), device=input_c.device, dtype=torch.float32)
+        with device_context(input_c.device):
+            rotate_pack_fp16_blocks_kernel[(rows * blocks_per_row,)](
+                input_c,
+                x_f16,
+                x_scales,
+                in_features,
+                blocks_per_row,
+                block_size=block_size,
+                group_size=group_size,
+                num_warps=4,
+            )
+        return x_f16, x_scales
+
+    rotated = torch.empty((rows, in_features), device=input_c.device, dtype=torch.float32)
+    rotate_input(input_c, rotated, group_size, num_warps=4)
+    return pack_fp16_blocks(rotated, block_size=block_size)
+
+
 __all__ = [
     "load_activated_rotated_chunk",
     "load_gguf_rotated_chunk",
     "load_rotated_chunk",
+    "pack_fp16_blocks",
+    "pack_rotated_fp16_blocks_kernel",
+    "pow2_scale_from_amax",
+    "prepare_fp16_input",
     "rotate_groups_kernel",
     "rotate_hadamard_groups",
     "rotate_hadamard_stage",
     "rotate_input",
+    "rotate_pack_fp16_blocks_kernel",
 ]

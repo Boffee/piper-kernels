@@ -1,7 +1,7 @@
 """RDNA4 fused FP16x2 (v_sad_u8 + v_pk_add_f16 + v_dot2_f32_f16) continuous A16 GEMV."""
 
 # Triton JIT kernels and constexpr signatures are not fully modeled by static type checkers.
-# ruff: noqa: ANN001, ANN202, PLR0912, PLR0913, PLR0915, PLR0917
+# ruff: noqa: ANN001, ANN202, PLR0913, PLR0915, PLR0917
 # pyright: reportArgumentType=false, reportCallIssue=false, reportGeneralTypeIssues=false
 # pyright: reportIndexIssue=false, reportOperatorIssue=false
 
@@ -21,184 +21,14 @@ from piper_kernels._triton.primitives import (
 from piper_kernels._triton.runtime import device_context
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.linear._splitk import device_sm_count
+from piper_kernels.trellis._amd.gemv_fp16 import fp16x2_gemv_accumulate_k_blocks
 from piper_kernels.trellis._layout import WRAP_GUARD_BYTES, TrellisLayout
-from piper_kernels.trellis.triton import (
-    compute_row_offsets,
-    decode_ue4m4,
-    le_step_bits_4,
-    splitk_tile_bounds,
-)
-from piper_kernels.weights.convrot.triton import rotate_hadamard_groups, rotate_input
+from piper_kernels.trellis.triton import compute_row_offsets, le_step_bits_4
+from piper_kernels.weights.convrot.triton import prepare_fp16_input
 
-from .isa import (
-    decode_fp16x2_pairs_packed32,
-    decode_fp16x2_pairs_wide,
-    dot2_f32_f16,
-    dot2_f32_f16_zero,
-    triton_align16_u32,
-)
 from .policy import Rdna4Fp16GemvSchedule, select_fp16_gemv_schedule
 
 _WRAP_GUARD = tl.constexpr(WRAP_GUARD_BYTES)
-
-
-@triton.jit
-def _pow2_scale_from_amax(amax):
-    """Return an exact power-of-two FP32 scale pair so ``vals * inv_scale`` fits FP16."""
-    amax_u = amax.to(tl.uint32, bitcast=True)
-    exp = (amax_u >> 23) & 0xFF
-    is_zero = amax == 0.0
-    is_nonfinite = exp == 255
-    clamped_exp = tl.maximum(tl.minimum(exp, 253), 1)
-    scale = (clamped_exp << 23).to(tl.float32, bitcast=True)
-    inv_scale = ((254 - clamped_exp) << 23).to(tl.float32, bitcast=True)
-    scale = tl.where(is_zero, 0.0, tl.where(is_nonfinite, 1.0, scale))
-    inv_scale = tl.where(is_zero, 0.0, tl.where(is_nonfinite, 1.0, inv_scale))
-    return scale, inv_scale
-
-
-@triton.jit
-def rotate_pack_fp16_blocks_kernel(
-    input_ptr,
-    x_f16_ptr,
-    x_scale_ptr,
-    row_width,
-    blocks_per_row,
-    block_size: tl.constexpr,
-    group_size: tl.constexpr,
-):
-    """Rotate power-of-2 ConvRot blocks into normalized FP16 plus per-block exponent scales."""
-    pid = tl.program_id(0)
-    row = pid // blocks_per_row
-    blk = pid % blocks_per_row
-    offs = tl.arange(0, block_size)
-    base = row.to(tl.int64) * row_width + blk * block_size
-    vals = tl.load(input_ptr + base + offs).to(tl.float32)
-    vals = rotate_hadamard_groups(vals, block_size, group_size, normalize=True)
-    amax = tl.max(tl.abs(vals), axis=0)
-    bscale, inv_bscale = _pow2_scale_from_amax(amax)
-    v_f16 = (vals * inv_bscale).to(tl.float16)
-    tl.store(x_f16_ptr + base + offs, v_f16)
-    tl.store(x_scale_ptr + row.to(tl.int64) * blocks_per_row + blk, bscale)
-
-
-@triton.jit
-def pack_rotated_fp16_blocks_kernel(
-    rot_ptr,
-    x_f16_ptr,
-    x_scale_ptr,
-    row_width,
-    blocks_per_row,
-    block_size,
-    tile_steps: tl.constexpr,
-):
-    """Normalize pre-rotated FP32 activation blocks into FP16 plus per-block exponent scales."""
-    pid = tl.program_id(0)
-    row = pid // blocks_per_row
-    blk = pid % blocks_per_row
-    offs = tl.arange(0, tile_steps)
-    mask = offs < block_size
-    base = row.to(tl.int64) * row_width + blk * block_size
-    vals = tl.load(rot_ptr + base + offs, mask=mask, other=0.0)
-    amax = tl.max(tl.abs(vals), axis=0)
-    bscale, inv_bscale = _pow2_scale_from_amax(amax)
-    v_f16 = (vals * inv_bscale).to(tl.float16)
-    tl.store(x_f16_ptr + base + offs, v_f16, mask=mask)
-    tl.store(x_scale_ptr + row.to(tl.int64) * blocks_per_row + blk, bscale)
-
-
-@triton.jit
-def _decode_fp16_row_block(
-    bs_u32_ptr,
-    bscale_u8_ptr,
-    row_blk,
-    row_w,
-    b,
-    words_per_block,
-    bitstreams_words,
-    rel0,
-    d1,
-    d2,
-    d3,
-    rel1,
-    rel2,
-    rel3,
-    g_valid,
-    non_empty,
-    exact_pow2: tl.constexpr,
-    variable_rows: tl.constexpr,
-    needs_w2: tl.constexpr,
-):
-    """Decode one Trellis block into packed ``fp16x2`` pairs and UE4M4 multiplier."""
-    idx = row_w + b * words_per_block
-    if exact_pow2 and not variable_rows:
-        w0 = tl.load(bs_u32_ptr + idx, eviction_policy="evict_first")
-        w1 = tl.load(bs_u32_ptr + idx + 1, eviction_policy="evict_first")
-    elif not variable_rows:
-        w0 = tl.load(bs_u32_ptr + idx, mask=g_valid, other=0, eviction_policy="evict_first")
-        w1 = tl.load(bs_u32_ptr + idx + 1, mask=g_valid, other=0, eviction_policy="evict_first")
-    else:
-        valid_base = g_valid & non_empty if not exact_pow2 else non_empty
-        w0 = tl.load(
-            bs_u32_ptr + idx,
-            mask=valid_base & (idx < bitstreams_words),
-            other=0,
-            eviction_policy="evict_first",
-        )
-        w1 = tl.load(
-            bs_u32_ptr + idx + 1,
-            mask=valid_base & ((idx + 1) < bitstreams_words),
-            other=0,
-            eviction_policy="evict_first",
-        )
-    sc_u8 = tl.load(
-        bscale_u8_ptr + row_blk + b,
-        mask=non_empty if variable_rows else True,
-        other=0,
-        eviction_policy="evict_first",
-    )
-    sc = decode_ue4m4(sc_u8)
-    if variable_rows:
-        sc = tl.where(non_empty, sc, 0.0)
-    if not needs_w2:
-        p01, p23 = decode_fp16x2_pairs_packed32(w0, w1, rel0, d1, d2, d3)
-        return p01, p23, sc
-    m_w2 = (idx + 2) < bitstreams_words
-    if not exact_pow2:
-        m_w2 = m_w2 & g_valid
-    if variable_rows:
-        m_w2 = m_w2 & non_empty
-    w2 = tl.load(bs_u32_ptr + idx + 2, mask=m_w2, other=0, eviction_policy="evict_first")
-    st0 = triton_align16_u32(w1, w0, rel0)
-    st1 = triton_align16_u32(tl.where(rel1 < 32, w1, w2), tl.where(rel1 < 32, w0, w1), rel1 & 31)
-    st2 = triton_align16_u32(tl.where(rel2 < 32, w1, w2), tl.where(rel2 < 32, w0, w1), rel2 & 31)
-    st3 = triton_align16_u32(tl.where(rel3 < 32, w1, w2), tl.where(rel3 < 32, w0, w1), rel3 & 31)
-    p01, p23 = decode_fp16x2_pairs_wide(st0, st1, st2, st3)
-    return p01, p23, sc
-
-
-@triton.jit
-def _load_x_row_block(
-    x_u32_ptr,
-    x_scale_ptr,
-    row_idx,
-    b,
-    blocks_per_row,
-    stride_xm,
-    xb_base,
-    g_valid,
-    exact_pow2: tl.constexpr,
-):
-    """Load packed ``fp16x2`` activation words and per-block exponent scale."""
-    offs_x = row_idx.to(tl.int64) * stride_xm + xb_base
-    if exact_pow2:
-        x01 = tl.load(x_u32_ptr + offs_x)
-        x23 = tl.load(x_u32_ptr + offs_x + 1)
-    else:
-        x01 = tl.load(x_u32_ptr + offs_x, mask=g_valid, other=0)
-        x23 = tl.load(x_u32_ptr + offs_x + 1, mask=g_valid, other=0)
-    xsc = tl.load(x_scale_ptr + row_idx.to(tl.int64) * blocks_per_row + b)
-    return x01, x23, xsc
 
 
 @triton.jit
@@ -284,21 +114,22 @@ def trellis_fp16x2_gemv_kernel(
     n0_in = pid_n < out_features
 
     num_groups: tl.constexpr = tile_steps // 4
-    g = tl.arange(0, num_groups)
-    first_step = g * 4
+    first_step = tl.arange(0, num_groups) * 4
     denom = tile_steps if exact_pow2 else block_size
 
+    row0_blk = pid_n.to(tl.int64) * blocks_per_row
     if variable_rows:
         width = tl.load(row_widths_ptr + pid_n, mask=n0_in, other=0).to(tl.int32)
-        row_off_words = tl.load(row_offsets_ptr + pid_n, mask=n0_in, other=0).to(tl.int64) >> 2
-        eff_words = width >> 2
+        row_off_bytes = tl.load(row_offsets_ptr + pid_n, mask=n0_in, other=0).to(tl.int64)
+        row_base0 = row_off_bytes * blocks_per_row
+        width64_0 = width.to(tl.int64)
         eff_code_bits = tl.maximum(width - _WRAP_GUARD, 0) * 8
         eff_step_bits = eff_code_bits // denom
         eff_wide_steps = eff_code_bits - eff_step_bits * denom
         non_empty0 = n0_in & (width > _WRAP_GUARD)
     else:
-        row_off_words = tl.full((), 0, tl.int64)
-        eff_words = words_per_block
+        width64_0 = words_per_block.to(tl.int64) << 2
+        row_base0 = row0_blk * width64_0
         eff_step_bits = step_bits
         eff_wide_steps = num_wide_steps
         non_empty0 = n0_in
@@ -306,142 +137,62 @@ def trellis_fp16x2_gemv_kernel(
     sb0, sb1, sb2, sb3 = le_step_bits_4(
         first_step, eff_step_bits, eff_wide_steps, denom, block_size, exact_pow2
     )
-    fw = sb0 >> 5
-    bit_bias = -(fw << 5)
-    rel0 = (sb0 + bit_bias).to(tl.uint32)
-    if not needs_w2:
-        d1 = (sb1 - sb0).to(tl.uint32)
-        d2 = (sb2 - sb0).to(tl.uint32)
-        d3 = (sb3 - sb0).to(tl.uint32)
-        rel1 = rel0
-        rel2 = rel0
-        rel3 = rel0
-    else:
-        d1 = rel0
-        d2 = rel0
-        d3 = rel0
-        rel1 = (sb1 + bit_bias).to(tl.uint32)
-        rel2 = (sb2 + bit_bias).to(tl.uint32)
-        rel3 = (sb3 + bit_bias).to(tl.uint32)
-    g_valid = first_step < block_size
-
-    b_start, b_end = splitk_tile_bounds(blocks_per_row, pid_k, split_k)
-    row0_blk = pid_n.to(tl.int64) * blocks_per_row
-    row0_w = (
-        row_off_words * blocks_per_row + fw.to(tl.int64)
-        if variable_rows
-        else row0_blk * eff_words + fw.to(tl.int64)
-    )
     if block_n == 2:
         n1_in = (pid_n + 1) < out_features
         n1 = tl.minimum(pid_n + 1, out_features - 1)
         row1_blk = n1.to(tl.int64) * blocks_per_row
-        row1_w = row1_blk * eff_words + fw.to(tl.int64)
+        row1_base = row1_blk * width64_0
     else:
         n1_in = False
         n1 = pid_n
         row1_blk = row0_blk
-        row1_w = row0_w
+        row1_base = row_base0
 
-    half_bs = block_size >> 1
-    stride_xm = blocks_per_row * half_bs
     m0 = pid_m * block_m
     m1 = tl.minimum(m0 + 1, rows - 1)
     m2 = tl.minimum(m0 + 2, rows - 1)
     m3 = tl.minimum(m0 + 3, rows - 1)
 
-    a0_0 = tl.zeros((num_groups,), dtype=tl.float32)
-    a0_1 = tl.zeros((num_groups,), dtype=tl.float32)
-    a0_2 = tl.zeros((num_groups,), dtype=tl.float32)
-    a0_3 = tl.zeros((num_groups,), dtype=tl.float32)
-    a1_0 = tl.zeros((num_groups,), dtype=tl.float32)
-    a1_1 = tl.zeros((num_groups,), dtype=tl.float32)
-    a1_2 = tl.zeros((num_groups,), dtype=tl.float32)
-    a1_3 = tl.zeros((num_groups,), dtype=tl.float32)
-    zero_x = tl.zeros((num_groups,), dtype=tl.uint32)
-    x01_1 = zero_x
-    x23_1 = zero_x
-    xsc_1 = 0.0
-    x01_2 = zero_x
-    x23_2 = zero_x
-    xsc_2 = 0.0
-    x01_3 = zero_x
-    x23_3 = zero_x
-    xsc_3 = 0.0
-
-    for b in range(b_start, b_end):
-        p01_a, p23_a, sc0 = _decode_fp16_row_block(
-            bs_u32_ptr, bscale_u8_ptr, row0_blk, row0_w, b, eff_words, bitstreams_words,
-            rel0, d1, d2, d3, rel1, rel2, rel3, g_valid, non_empty0,
-            exact_pow2, variable_rows, needs_w2,
-        )  # fmt: skip
-        xb_base = b * half_bs + g * 2
-        x01_0, x23_0, xsc_0 = _load_x_row_block(
-            x_u32_ptr, x_scale_ptr, m0, b, blocks_per_row, stride_xm, xb_base, g_valid, exact_pow2
-        )
-        e0 = sc0 * xsc_0
-        a0_0 += dot2_f32_f16(p23_a, x23_0, dot2_f32_f16_zero(p01_a, x01_0)) * e0
-
-        if block_m >= 2:
-            x01_1, x23_1, xsc_1 = _load_x_row_block(
-                x_u32_ptr,
-                x_scale_ptr,
-                m1,
-                b,
-                blocks_per_row,
-                stride_xm,
-                xb_base,
-                g_valid,
-                exact_pow2,
-            )
-            e1 = sc0 * xsc_1
-            a0_1 += dot2_f32_f16(p23_a, x23_1, dot2_f32_f16_zero(p01_a, x01_1)) * e1
-        if block_m >= 3:
-            x01_2, x23_2, xsc_2 = _load_x_row_block(
-                x_u32_ptr,
-                x_scale_ptr,
-                m2,
-                b,
-                blocks_per_row,
-                stride_xm,
-                xb_base,
-                g_valid,
-                exact_pow2,
-            )
-            e2 = sc0 * xsc_2
-            a0_2 += dot2_f32_f16(p23_a, x23_2, dot2_f32_f16_zero(p01_a, x01_2)) * e2
-        if block_m >= 4:
-            x01_3, x23_3, xsc_3 = _load_x_row_block(
-                x_u32_ptr,
-                x_scale_ptr,
-                m3,
-                b,
-                blocks_per_row,
-                stride_xm,
-                xb_base,
-                g_valid,
-                exact_pow2,
-            )
-            e3 = sc0 * xsc_3
-            a0_3 += dot2_f32_f16(p23_a, x23_3, dot2_f32_f16_zero(p01_a, x01_3)) * e3
-
-        if block_n == 2:
-            p01_b, p23_b, sc1 = _decode_fp16_row_block(
-                bs_u32_ptr, bscale_u8_ptr, row1_blk, row1_w, b, eff_words, bitstreams_words,
-                rel0, d1, d2, d3, rel1, rel2, rel3, g_valid, True,
-                exact_pow2, False, needs_w2,
-            )  # fmt: skip
-            f0 = sc1 * xsc_0
-            a1_0 += dot2_f32_f16(p23_b, x23_0, dot2_f32_f16_zero(p01_b, x01_0)) * f0
-            if block_m >= 2:
-                f1 = sc1 * xsc_1
-                a1_1 += dot2_f32_f16(p23_b, x23_1, dot2_f32_f16_zero(p01_b, x01_1)) * f1
-            if block_m >= 3:
-                f2 = sc1 * xsc_2
-                a1_2 += dot2_f32_f16(p23_b, x23_2, dot2_f32_f16_zero(p01_b, x01_2)) * f2
-            if block_m >= 4:
-                f3 = sc1 * xsc_3
-                a1_3 += dot2_f32_f16(p23_b, x23_3, dot2_f32_f16_zero(p01_b, x01_3)) * f3
+    a0_0, a0_1, a0_2, a0_3, a1_0, a1_1, a1_2, a1_3 = fp16x2_gemv_accumulate_k_blocks(
+        x_u32_ptr,
+        x_scale_ptr,
+        bs_u32_ptr,
+        None,
+        bscale_u8_ptr,
+        row0_blk,
+        row_base0,
+        width64_0,
+        sb0,
+        sb1,
+        sb2,
+        sb3,
+        non_empty0,
+        m0,
+        m1,
+        m2,
+        m3,
+        pid_k,
+        blocks_per_row,
+        bitstreams_words.to(tl.int64) << 2,
+        block_size,
+        split_k,
+        row_blk1=row1_blk,
+        row_base1=row1_base,
+        width64_1=width64_0,
+        sb1_0=sb0,
+        sb1_1=sb1,
+        sb1_2=sb2,
+        sb1_3=sb3,
+        non_empty1=True,
+        tile_steps=tile_steps,
+        exact_pow2=exact_pow2,
+        block_m=block_m,
+        block_n=block_n,
+        variable_rows=variable_rows,
+        word_aligned_rows=True,
+        needs_w2=needs_w2,
+        has_tail_bytes=False,
+    )
 
     rs0 = 1.0 if is_splitk else tl.load(rscale_ptr + pid_n, mask=n0_in, other=0.0)
     bi0 = (
@@ -577,8 +328,11 @@ def try_launch_a16_fp16(
     exact_pow2 = block_size == tile_steps
     is_splitk = schedule.split_k > 1
     row_scale = scale.reshape(-1)
-    x_f16 = torch.empty((rows, in_features), device=input_2d.device, dtype=torch.float16)
-    x_scales = torch.empty((rows, blocks_per_row), device=input_2d.device, dtype=torch.float32)
+    x_f16, x_scales = prepare_fp16_input(
+        input_2d,
+        block_size=block_size,
+        group_size=group_size,
+    )
     out_target = (
         torch.empty(
             (schedule.split_k, rows, out_features),
@@ -593,30 +347,6 @@ def try_launch_a16_fp16(
         schedule.split_k,
     )
     with device_context(input_2d.device):
-        if exact_pow2 and block_size >= group_size:
-            rotate_pack_fp16_blocks_kernel[(rows * blocks_per_row,)](
-                input_2d,
-                x_f16,
-                x_scales,
-                in_features,
-                blocks_per_row,
-                block_size=block_size,
-                group_size=group_size,
-                num_warps=4,
-            )
-        else:
-            x_rot = torch.empty((rows, in_features), device=input_2d.device, dtype=torch.float32)
-            rotate_input(input_2d, x_rot, group_size, num_warps=4)
-            pack_rotated_fp16_blocks_kernel[(rows * blocks_per_row,)](
-                x_rot,
-                x_f16,
-                x_scales,
-                in_features,
-                blocks_per_row,
-                block_size,
-                tile_steps=tile_steps,
-                num_warps=4,
-            )
         row_offsets = compute_row_offsets(row_widths) if row_widths is not None else None
         trellis_fp16x2_gemv_kernel[grid](
             x_f16.view(torch.uint32),
@@ -745,8 +475,6 @@ def compile_fp16_gemv(
 
 __all__ = [
     "compile_fp16_gemv",
-    "pack_rotated_fp16_blocks_kernel",
-    "rotate_pack_fp16_blocks_kernel",
     "trellis_fp16x2_gemv_kernel",
     "try_launch_a16_fp16",
 ]
