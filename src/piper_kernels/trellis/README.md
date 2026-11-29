@@ -91,12 +91,14 @@ and bytes `[code_bytes, code_bytes + 3]` duplicate bytes `[0, 3]` so every
 Products are single IEEE FP32 multiplies of exactly representable values, so CUDA,
 HIP, and the PyTorch reference match by construction (all `256` `UE4M4` byte codes are
 finite non-negative multipliers with no NaN or Inf encodings). Tests verify
-little-endian bitstreams, decoding, `ConvRotTrellisTensor` linear execution, and
-`piper_kernels.moe` `"convrot_trellis"` execution live on AMD Radeon RX 9070 XT
-(`gfx1201`) and CPU, plus offline zero-spill compile and PTX/AMDGCN inspection across
-NVIDIA `sm70`, `sm75`, `sm80`, `sm86`, `sm89`, and `sm120` and AMD `gfx942`,
-`gfx1100`, `gfx1151`, `gfx1200`, and `gfx1201`. Live NVIDIA (v3 encoder/runtime),
-non-RDNA4 AMD GPUs, multi-GPU, and Windows execution remain unexercised locally.
+v3 encoding (Gluon Viterbi forward and Block-LDLQ), little-endian bitstreams,
+decoding, `ConvRotTrellisTensor` linear execution, and `piper_kernels.moe`
+`"convrot_trellis"` execution live on NVIDIA RTX 5090 (`sm120`), AMD Radeon
+RX 9070 XT (`gfx1201`, decode, linear, and MoE parity), and CPU, plus offline
+zero-spill compile and PTX/AMDGCN inspection across NVIDIA `sm70`, `sm75`,
+`sm80`, `sm86`, `sm89`, and `sm120` and AMD `gfx942`, `gfx1100`, `gfx1151`,
+`gfx1200`, and `gfx1201`. Non-RDNA4 AMD GPUs, multi-GPU, and Windows execution
+remain unexercised locally.
 
 ## Layout limits
 
