@@ -31,7 +31,7 @@ from ._layout import (
     WRAP_GUARD_BYTES,
     TrellisLayout,
 )
-from ._nvidia.isa import dp4a_lcg_numerator_i32
+from ._nvidia.isa import dp4a_lcg_numerator_i32, packed32_dp4a_4_numerators_i32
 
 _BLOCKS_PER_PROGRAM = 4
 _DEFAULT_DECODE_WARPS = 2
@@ -229,6 +229,11 @@ def _decode_nums_from_words(
     """Extract 4 16-bit LE states from ``w0, w1[, w2]`` and return float32 numerators."""
     if use_sad_u8 and not needs_w2:
         n0, n1, n2, n3 = packed32_u24_sad_4_numerators_i32(
+            w0, w1, rel0, rel1 - rel0, rel2 - rel0, rel3 - rel0
+        )
+        return n0.to(tl.float32), n1.to(tl.float32), n2.to(tl.float32), n3.to(tl.float32)
+    if use_dp4a and not needs_w2:
+        n0, n1, n2, n3 = packed32_dp4a_4_numerators_i32(
             w0, w1, rel0, rel1 - rel0, rel2 - rel0, rel3 - rel0
         )
         return n0.to(tl.float32), n1.to(tl.float32), n2.to(tl.float32), n3.to(tl.float32)

@@ -89,6 +89,9 @@ def _assert_decode_compiles_zero_spills(
     ptx = compiled.asm["ptx"]
     assert ptx
     assert "dp4a.s32.u32" in ptx
+    if not needs_w2:
+        assert "shf.r.clamp.b32" in ptx
+        assert "bfe.u32" in ptx
     assert spills == 0
 
 

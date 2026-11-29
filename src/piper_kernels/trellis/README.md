@@ -176,9 +176,10 @@ on AMD RDNA4) via one unified little-endian kernel (`decode_int8_kernel` /
 `decode_slots_int8_kernel`). Each 4-step group aligns to 32-bit little-endian words
 (`w0`, `w1`, and `w2` only when `code_bytes > 5 · T / 8` or `variable_rows=True`, with
 unmasked aligned `(w0, w1)` loads on uniform aligned streams), extracts 16-bit windows
-and computes 1MAD byte sums (`dp4a.s32.u32` via [`_nvidia/isa.py`](_nvidia/isa.py) on
-CUDA, `packed32` `v_alignbit_b32 + 3× v_bfe_u32` + `v_mul_u32_u24 + v_sad_u8` via
-[`_amd/isa.py`](_amd/isa.py) on AMD RDNA4 for `code_bytes <= 5 · T / 8`, and pure-Triton
+and computes 1MAD byte sums (`packed32` `shf.r.clamp.b32 + 3× bfe.u32` + `dp4a.s32.u32` via
+[`_nvidia/isa.py`](_nvidia/isa.py) on CUDA when `code_bytes <= 5 · T / 8`, `dp4a.s32.u32`
+elsewhere on CUDA, `packed32` `v_alignbit_b32 + 3× v_bfe_u32` + `v_mul_u32_u24 + v_sad_u8`
+via [`_amd/isa.py`](_amd/isa.py) on AMD RDNA4 for `code_bytes <= 5 · T / 8`, and pure-Triton
 byte masking elsewhere), decodes pre-scaled UE4M4 multipliers via 2 portable integer
 ops, and either rounds to packed 4x INT8 or writes unrounded block-scaled FP32. Power-of-2 block sizes specialize away
 runtime integer division, and one compiled kernel serves uniform rates (and one serves
@@ -189,7 +190,7 @@ On an RTX 5090 (`sm120`, cold-L2), it decodes at **925–956 G weights/s** on un
 (`4096×2688` at 538 Gw/s eager/graph; `4096×4096` at 746 Gw/s eager / 819 Gw/s CUDA Graph),
 consuming packed bytes well above pinned PCIe copy bandwidth. Small-batch linear A16
 execution fuses the same 4-step little-endian decode into registers with continuous
-block-scaled accumulation, reaching **896 GB/s** (`0.0366 ms`) cold-L2 on
+block-scaled accumulation, reaching **1055 GB/s** (`0.0307 ms`) cold-L2 on
 `14336×4096` `M = 1` at 4.5 bpw. Wave64 targets such as `gfx942` have compile coverage only.
 [`_reference.py`](_reference.py) is the PyTorch oracle.
 
