@@ -7,6 +7,17 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Added
 
+- `piper_kernels.linear.convrot.trellis` (NVIDIA SM12x): added a fused Gluon SMEM W8A8
+  `mma_v2` execution path for uniform `ConvRotTrellisTensor` linear (`M = 5..256` with
+  `block_size = 256` and `M = 5..128` with `block_size` in `(64, 128, 192)`) that
+  uses warp-cooperative `shfl.sync` single-load `dp4a` decoding, 1-subtile bitstream
+  prefetch, 2-stage pipelining across all supported block sizes (64, 128, 192, 256) up
+  to 6 bpw, and L2-bounded Split-K without intermediate INT8 scratch materialization
+  while keeping bit-exact `torch.equal` parity with `ConvRotInt8`. Verified live on RTX
+  5090 (`sm120`), CPU/`meta`, and offline zero-spill compilation across `sm120`/`sm121`;
+  live `sm121`, non-SM12x CUDA, live AMD ROCm, multi-GPU NCCL, and Windows remain
+  unexercised locally.
+
 - `piper_kernels.moe`: extended AMD RDNA4 (`gfx1200`/`gfx1201`) `"convrot_trellis"`
   acceleration across A16 decode (`m1` and `batched`, uniform and variable-row) and
   uniform W8A8 prefill (bit-exact with `ConvRotInt8` without intermediate decoded INT8

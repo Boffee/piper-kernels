@@ -91,11 +91,17 @@ and bytes `[code_bytes, code_bytes + 3]` duplicate bytes `[0, 3]` so every
      `M >= 5`, MoE prefill, and `ConvRotInt8Tensor.from_trellis` /
      `copy_from_trellis_`):
      `q_t = clamp(round_half_even(fp32(n_t) · fp32(M_b)), -127, 127)` in
-     the rotated basis, as for any ConvRot INT8 weight. On eligible uniform AMD
-     RDNA4 workloads (`M = 5..256` in linear or `avg_m <= 192` in MoE prefill,
-     `block_size % 64 == 0`), a fused 1-stage Gluon LDS W8A8 WMMA kernel decodes
-     directly into shared memory without a scratch INT8 materialization pass
-     while remaining bit-exact with `ConvRotInt8`.
+     the rotated basis, as for any ConvRot INT8 weight. On eligible uniform NVIDIA
+     SM12x workloads (`M = 5..256` with `block_size == 256` and `M = 5..128` with
+     `block_size` in `(64, 128, 192)`) and eligible uniform AMD RDNA4
+     workloads (`M = 5..256` in linear or `avg_m <= 192` in MoE prefill,
+     `block_size % 64 == 0`), fused Gluon W8A8 tensor-core kernels decode directly
+     into shared memory without a scratch INT8 materialization pass while remaining
+     bit-exact with `ConvRotInt8` (SM12x uses single-FMA `0x4b3ffe02` `dp4a` +
+     warp-cooperative `shfl.sync.idx.b32` single-load decoding into
+     `cp.async`-pipelined SMEM for `mma.sync.aligned.m16n8k32` with 2-stage
+     pipelining across all supported block sizes `64, 128, 192, 256` up to `6` bpw
+     and L2-bounded `int32` Split-K).
 
 Products are single IEEE FP32 multiplies of exactly representable values, so CUDA,
 HIP, and the PyTorch reference match by construction (all `256` `UE4M4` byte codes are
@@ -106,9 +112,9 @@ multi-GPU on dual RX 9070 XT), and `piper_kernels.moe` `"convrot_trellis"`
 execution live on NVIDIA RTX 5090 (`sm120`), AMD Radeon RX 9070 XT (`gfx1201`,
 decode, linear, and MoE parity including non-current-device multi-GPU), and CPU,
 plus offline zero-spill compile and PTX/AMDGCN inspection across NVIDIA `sm70`,
-`sm75`, `sm80`, `sm86`, `sm89`, and `sm120` and AMD `gfx942`, `gfx1100`, `gfx1151`,
-`gfx1200`, and `gfx1201`. Live `gfx1200` hardware, non-RDNA4 AMD GPUs, multi-GPU
-NCCL, and Windows execution remain unexercised locally.
+`sm75`, `sm80`, `sm86`, `sm89`, `sm120`, and `sm121` and AMD `gfx942`, `gfx1100`,
+`gfx1151`, `gfx1200`, and `gfx1201`. Live `sm121`, live `gfx1200`, non-RDNA4 AMD
+GPUs, multi-GPU NCCL, and Windows execution remain unexercised locally.
 
 ## Layout limits
 

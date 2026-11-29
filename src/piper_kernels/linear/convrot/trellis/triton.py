@@ -5,10 +5,11 @@ optimized ConvRot INT8 W8A8 backend execute a fused in-register ``Trellis -> A16
 Split-K GEMV kernel without materializing decoded INT8 weights or per-weight
 INT8 rounding (using fused ``FP16x2`` ``0x6400`` + ``v_dot2_f32_f16`` on RDNA4
 for 16-bit inputs when ``block_size % 4 == 0``, and FP32 elsewhere). Larger batches
-with an INT8 backend rotate/quantize inputs once: eligible uniform RDNA4 workloads
-(``M = 5..64``) run a fused 1-stage Gluon LDS W8A8 WMMA kernel directly from Trellis
-bitstreams, while remaining shapes stream bounded scratch-decoded N chunks through
-``ConvRotInt8`` W8A8 execution.
+with an INT8 backend rotate/quantize inputs once: eligible uniform NVIDIA SM12x
+(``M = 5..256`` for ``block_size == 256`` and ``M = 5..128`` for
+``block_size`` in ``(64, 128, 192)``) and AMD RDNA4 (``M = 5..256``) workloads run fused Gluon
+SMEM/LDS W8A8 tensor-core kernels directly from Trellis bitstreams, while remaining shapes
+stream bounded scratch-decoded N chunks through ``ConvRotInt8`` W8A8 execution.
 """
 
 # Triton's JIT launcher and constexpr options are not fully represented by its typing surface.
@@ -511,6 +512,22 @@ def _linear_w8a8(
         from ._amd import gluon as amd_gluon  # noqa: PLC0415
 
         if amd_gluon.try_launch_w8a8(
+            input_qdata,
+            input_scale,
+            bitstreams,
+            block_scales,
+            scale,
+            row_widths,
+            bias,
+            output,
+            block_size=block_size,
+            target=resolved_target,
+        ):
+            return output.reshape(*leading_shape, out_features)
+    elif resolved_target.is_nvidia_cuda:
+        from ._nvidia import gluon as nvidia_gluon  # noqa: PLC0415
+
+        if nvidia_gluon.try_launch_w8a8(
             input_qdata,
             input_scale,
             bitstreams,

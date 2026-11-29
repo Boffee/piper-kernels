@@ -1,12 +1,15 @@
-"""NVIDIA SM12x Trellis A16 GEMV and W8A8 scratch-budget schedules."""
+"""NVIDIA SM12x Trellis A16 GEMV, Gluon W8A8 ``mma_v2``, and scratch-budget schedules."""
 
 from __future__ import annotations
+
+from dataclasses import dataclass
 
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.linear._splitk import select_split_k
 
 from .._policy import (
     TRELLIS_A16_MAX_BLOCK_M,
+    TRELLIS_DEFAULT_GEMV_MAX_ROWS,
     TRELLIS_DEFAULT_SCRATCH_DECODE_MAX_BYTES,
     TRELLIS_LARGE_SCRATCH_DECODE_MAX_BYTES,
     TRELLIS_LARGE_SCRATCH_MIN_ROWS,
@@ -17,6 +20,13 @@ from .._policy import (
     trellis_block_m,
     w8a8_chunk_rows,
 )
+
+NVIDIA_GLUON_W8A8_MAX_ROWS = 256
+_SM12X_GLUON_SUB256_MAX_ROWS = 128
+_SM12X_GLUON_M16_SPLITK_PARTIAL_BYTES = 16 * 1024 * 1024
+_SM12X_GLUON_M32_SPLITK_PARTIAL_BYTES = 16 * 1024 * 1024
+_SM12X_GLUON_M64_SPLITK_PARTIAL_BYTES = 32 * 1024 * 1024
+_SM12X_GLUON_M128_SPLITK_PARTIAL_BYTES = 16 * 1024 * 1024
 
 _SM120_SPLITK_MIN_WEIGHT_BYTES = 4 * 1024 * 1024
 _SM120_SPLITK_MAX = 16
@@ -129,4 +139,136 @@ def select_schedule(
     )
 
 
-__all__ = ["select_schedule", "w8a8_scratch_budget"]
+@dataclass(frozen=True, slots=True)
+class NvidiaGluonW8A8Schedule:
+    """Resolved NVIDIA SM12x Gluon SMEM W8A8 ``mma_v2`` launch configuration."""
+
+    block_m: int
+    block_n: int
+    block_k: int
+    warps_m: int
+    warps_n: int
+    split_k: int
+
+    @property
+    def num_warps(self) -> int:
+        """Total warps per CTA."""
+        return self.warps_m * self.warps_n
+
+
+_SM12X_GLUON_REGIMES: tuple[tuple[int, int, int, int, int, int, int, int, int], ...] = (
+    (16, 16, 32, 1, 4, 48, 8, 512, _SM12X_GLUON_M16_SPLITK_PARTIAL_BYTES),
+    (32, 32, 32, 2, 2, 24, 4, 1024, _SM12X_GLUON_M32_SPLITK_PARTIAL_BYTES),
+    (64, 64, 64, 4, 2, 12, 4, 1024, _SM12X_GLUON_M64_SPLITK_PARTIAL_BYTES),
+    (
+        NVIDIA_GLUON_W8A8_MAX_ROWS,
+        128,
+        64,
+        4,
+        4,
+        1,
+        2,
+        1024,
+        _SM12X_GLUON_M128_SPLITK_PARTIAL_BYTES,
+    ),
+)
+
+
+def select_gluon_w8a8_schedule(
+    target: AcceleratorTarget,
+    num_sms: int,
+    rows: int,
+    *,
+    out_features: int,
+    in_features: int,
+    block_size: int,
+    bytes_per_block: int,
+    variable_rows: bool,
+) -> NvidiaGluonW8A8Schedule | None:
+    """Select the fused SM12x Gluon SMEM W8A8 ``mma_v2`` schedule when eligible."""
+    if (
+        not target.is_sm12x
+        or not TRELLIS_DEFAULT_GEMV_MAX_ROWS < rows <= NVIDIA_GLUON_W8A8_MAX_ROWS
+        or variable_rows
+        or block_size not in (64, 128, 192, 256)
+        or bytes_per_block <= 0
+        or bytes_per_block % 4 != 0
+        or out_features <= 0
+        or in_features <= 0
+        or in_features % block_size != 0
+    ):
+        return None
+    if rows > _SM12X_GLUON_SUB256_MAX_ROWS and block_size < 256:
+        return None
+    block_k = 128 if block_size in (128, 256) else 64
+    (
+        _,
+        block_m,
+        block_n,
+        warps_m,
+        warps_n,
+        cta_mult,
+        max_sk,
+        min_k_per_split,
+        max_part_bytes,
+    ) = next(entry for entry in _SM12X_GLUON_REGIMES if rows <= entry[0])
+    blocks_per_row = in_features // block_size
+    weight_bytes = out_features * blocks_per_row * bytes_per_block
+    padded_rows = ((rows + block_m - 1) // block_m) * block_m
+    if (
+        weight_bytes >= 2**31
+        or padded_rows * in_features >= 2**31
+        or padded_rows * out_features >= 2**31
+    ):
+        return None
+
+    output_tiles = ((out_features + block_n - 1) // block_n) * ((rows + block_m - 1) // block_m)
+    max_sk_i32 = 1 + max(
+        0,
+        (2**31 - 1 - padded_rows * out_features) // max(1, rows * out_features),
+    )
+    max_sk_l2 = min(
+        max_sk,
+        max_part_bytes // max(1, rows * out_features * 4),
+        max_sk_i32,
+    )
+    min_blocks_per_split = max(2, (min_k_per_split + block_size - 1) // block_size)
+    min_weight_bytes = (
+        TRELLIS_SPLITK_MIN_WEIGHT_BYTES
+        if output_tiles <= max(1, num_sms)
+        else _SM120_SPLITK_MIN_WEIGHT_BYTES
+    )
+    raw_sk = (
+        select_split_k(
+            num_sms,
+            output_tiles=output_tiles,
+            k_tiles=blocks_per_row,
+            weight_bytes=weight_bytes,
+            min_weight_bytes=min_weight_bytes,
+            max_split_k=max_sk_l2,
+            cta_multiplier=cta_mult,
+            min_k_tiles=min_blocks_per_split * 2,
+            min_tiles_per_split=min_blocks_per_split,
+            round_up=False,
+        )
+        if max_sk_l2 > 1
+        else 1
+    )
+    split_k = 1 << (raw_sk.bit_length() - 1)
+    return NvidiaGluonW8A8Schedule(
+        block_m=block_m,
+        block_n=block_n,
+        block_k=block_k,
+        warps_m=warps_m,
+        warps_n=warps_n,
+        split_k=split_k,
+    )
+
+
+__all__ = [
+    "NVIDIA_GLUON_W8A8_MAX_ROWS",
+    "NvidiaGluonW8A8Schedule",
+    "select_gluon_w8a8_schedule",
+    "select_schedule",
+    "w8a8_scratch_budget",
+]
