@@ -218,11 +218,13 @@ class ConvRotTrellisTensor(QuantizedWeight):  # pyright: ignore[reportIncompatib
     Caller preconditions match trellis decoding: variable-row ``row_widths`` (including 4
     trailing wrap guard bytes) must be multiples of 4 in
     ``[ceil(2 * block_size / 32) * 4 + 4, floor(6 * block_size / 32) * 4 + 4]``
-    and fit within ``bitstreams``. Small-batch inference (``M <= 4``, or ``M <= 8`` on AMD
-    RDNA4), ``dequantize()``, and all batch sizes on targets without an optimized ConvRot
+    and fit within ``bitstreams``. Small-batch inference (``M <= 4``),
+    ``dequantize()``, and all batch sizes on targets without an optimized ConvRot
     INT8 W8A8 backend (such as CPU or NVIDIA SM70) use continuous block-scaled FP32
     accumulation without per-weight INT8 rounding, while larger batches with an INT8
-    backend decode prescaled INT8 weights for W8A8 GEMM.
+    backend execute prescaled rounded INT8 W8A8 (via a fused 1-stage Gluon LDS WMMA
+    kernel on eligible uniform RDNA4 workloads at ``M = 5..64``, or bounded
+    scratch-decoded chunks through ConvRot INT8 GEMM).
     Wrapping and inference never issue host readbacks or synchronizations.
     """
 

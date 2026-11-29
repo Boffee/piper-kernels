@@ -27,10 +27,11 @@ def convrot_trellis_linear(
     """Apply a ConvRot Trellis linear projection to a floating-point activation.
 
     Validates input, weight storage, optional bias, and autograd contracts once at
-    the boundary without host readbacks. Small batches (``M <= 4``, or ``M <= 8`` on
-    AMD RDNA4) and targets without an optimized ConvRot INT8 W8A8 backend run
-    continuous block-scaled FP32 accumulation; larger batches with an INT8 backend
-    stream scratch-decoded chunks through ConvRot INT8 W8A8 execution.
+    the boundary without host readbacks. Small batches (``M <= 4``) and targets
+    without an optimized ConvRot INT8 W8A8 backend run continuous block-scaled
+    FP32 accumulation; larger batches with an INT8 backend run either RDNA4 fused
+    1-stage Gluon LDS W8A8 WMMA (eligible uniform shapes at ``M = 5..64``) or
+    chunked scratch-decoded ConvRot INT8 W8A8 GEMM.
     """
     if not isinstance(input, torch.Tensor) or not isinstance(weight, ConvRotTrellisTensor):
         raise TypeError(

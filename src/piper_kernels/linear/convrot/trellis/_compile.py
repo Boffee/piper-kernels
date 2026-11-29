@@ -1,4 +1,4 @@
-"""Offline multi-target ISA compilation for ConvRot Trellis A16 GEMV kernels."""
+"""Offline multi-target ISA compilation for ConvRot Trellis linear kernels."""
 
 from __future__ import annotations
 
@@ -33,7 +33,7 @@ def compile_trellis_kernels(  # noqa: PLR0913
     num_sms: int = 64,
     compile_fn: TritonCompileFn = default_triton_compile,
 ) -> dict[str, triton.compiler.CompiledKernel]:
-    """Compile the production Trellis A16 GEMV (and Split-K reduce) kernels for a target."""
+    """Compile production Trellis GEMV (and Split-K reduce / RDNA4 Gluon W8A8) kernels."""
     if rows <= 0 or out_features <= 0 or input_features <= 0 or num_sms <= 0:
         raise ValueError("Workload dimensions and SM count must be positive integers")
     validate_block_size(block_size)
@@ -165,6 +165,33 @@ def compile_trellis_kernels(  # noqa: PLR0913
             target,
             {"num_warps": 4},
         )
+    if accel.is_amd_hip:
+        from ._amd.policy import select_gluon_w8a8_schedule  # noqa: PLC0415
+
+        gluon_schedule = select_gluon_w8a8_schedule(
+            accel,
+            rows,
+            out_features=out_features,
+            in_features=input_features,
+            block_size=block_size,
+            bytes_per_block=effective_bytes,
+            variable_rows=variable_rows,
+        )
+        if gluon_schedule is not None:
+            from ._amd.gluon import compile_gluon_w8a8  # noqa: PLC0415
+
+            compiled["gluon_w8a8"] = compile_gluon_w8a8(
+                target,
+                schedule=gluon_schedule,
+                out_features=out_features,
+                input_features=input_features,
+                block_size=block_size,
+                layout=layout,
+                input_dtype=input_dtype,
+                bias_dtype=bias_dtype,
+                rows=rows,
+                compile_fn=compile_fn,
+            )
     return compiled
 
 

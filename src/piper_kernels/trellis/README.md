@@ -76,29 +76,32 @@ and bytes `[code_bytes, code_bytes + 3]` duplicate bytes `[0, 3]` so every
    `bitcast_f32((c << 19) + ((127 - 15) << 23))`, all 256 byte values finite). Execution
    uses one of two exact paths:
 
-   - **Continuous block-scaled FP32** (small-batch linear A16 with `M <= 4`, or
-     `M <= 8` on AMD RDNA4, all batches on targets without an optimized ConvRot
-     INT8 W8A8 backend such as CPU or SM70, MoE A16, and
-     `ConvRotTrellisTensor.dequantize()`): skips per-weight INT8 rounding and
-     accumulates `x_t · n_t` per block before multiplying once by `fp32(M_b)`
-     and applying `scale`.
+   - **Continuous block-scaled FP32** (small-batch linear A16 with `M <= 4`, all
+     batches on targets without an optimized ConvRot INT8 W8A8 backend such as CPU
+     or SM70, MoE A16, and `ConvRotTrellisTensor.dequantize()`): skips per-weight
+     INT8 rounding and accumulates `x_t · n_t` per block before multiplying once
+     by `fp32(M_b)` and applying `scale`.
    - **Prescaled rounded INT8** (large-batch W8A8 linear with an INT8 backend at
-     `M >= 5`, or `M >= 9` on AMD RDNA4, MoE prefill, and
-     `ConvRotInt8Tensor.from_trellis` / `copy_from_trellis_`):
+     `M >= 5`, MoE prefill, and `ConvRotInt8Tensor.from_trellis` /
+     `copy_from_trellis_`):
      `q_t = clamp(round_half_even(fp32(n_t) · fp32(M_b)), -127, 127)` in
-     the rotated basis, as for any ConvRot INT8 weight.
+     the rotated basis, as for any ConvRot INT8 weight. On eligible uniform AMD
+     RDNA4 workloads (`M = 5..64`, `block_size % 64 == 0`), a fused 1-stage Gluon
+     LDS W8A8 WMMA kernel decodes directly into shared memory without a scratch
+     INT8 materialization pass while remaining bit-exact with `ConvRotInt8`.
 
 Products are single IEEE FP32 multiplies of exactly representable values, so CUDA,
 HIP, and the PyTorch reference match by construction (all `256` `UE4M4` byte codes are
 finite non-negative multipliers with no NaN or Inf encodings). Tests verify
 v3 encoding (Gluon Viterbi forward and Block-LDLQ), little-endian bitstreams,
-decoding, `ConvRotTrellisTensor` linear execution, and `piper_kernels.moe`
-`"convrot_trellis"` execution live on NVIDIA RTX 5090 (`sm120`), AMD Radeon
-RX 9070 XT (`gfx1201`, decode, linear, and MoE parity), and CPU, plus offline
-zero-spill compile and PTX/AMDGCN inspection across NVIDIA `sm70`, `sm75`,
-`sm80`, `sm86`, `sm89`, and `sm120` and AMD `gfx942`, `gfx1100`, `gfx1151`,
-`gfx1200`, and `gfx1201`. Non-RDNA4 AMD GPUs, multi-GPU, and Windows execution
-remain unexercised locally.
+decoding, `ConvRotTrellisTensor` linear execution (including non-current-device
+multi-GPU on dual RX 9070 XT), and `piper_kernels.moe` `"convrot_trellis"`
+execution live on NVIDIA RTX 5090 (`sm120`), AMD Radeon RX 9070 XT (`gfx1201`,
+decode, linear, and MoE parity), and CPU, plus offline zero-spill compile and
+PTX/AMDGCN inspection across NVIDIA `sm70`, `sm75`, `sm80`, `sm86`, `sm89`, and
+`sm120` and AMD `gfx942`, `gfx1100`, `gfx1151`, `gfx1200`, and `gfx1201`.
+Live `gfx1200` hardware, non-RDNA4 AMD GPUs, multi-GPU NCCL, and Windows
+execution remain unexercised locally.
 
 ## Layout limits
 
