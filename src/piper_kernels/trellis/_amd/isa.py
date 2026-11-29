@@ -91,9 +91,39 @@ def gluon_decode_ue4m4(code):
 
 
 @gluon.jit
+def _quantize_pack_4_u32(n0, n1, n2, n3, b_sc):
+    """Scale signed numerators by ``b_sc``, RNE-clamp to INT8, and pack into u32."""
+    # Adding 1.5 * 2^23 (0x4b400000) in FP32 rounds ties to even and places the
+    # two's-complement 8-bit integer directly in the low byte, letting LLVM pair
+    # FP32 ops into RDNA4 VOPD dual-issue instructions.
+    f0 = gl.clamp(n0.to(gl.float32) * b_sc, -127.0, 127.0) + 12582912.0
+    f1 = gl.clamp(n1.to(gl.float32) * b_sc, -127.0, 127.0) + 12582912.0
+    f2 = gl.clamp(n2.to(gl.float32) * b_sc, -127.0, 127.0) + 12582912.0
+    f3 = gl.clamp(n3.to(gl.float32) * b_sc, -127.0, 127.0) + 12582912.0
+    packed, _ = gl.inline_asm_elementwise(
+        asm="""
+        v_perm_b32 $0, $3, $2, 0x00000400;
+        v_perm_b32 $1, $5, $4, 0x00000400;
+        v_perm_b32 $0, $1, $0, 0x05040100;
+        """,
+        constraints="=&v,=&v,v,v,v,v",
+        args=[
+            f0.to(gl.uint32, bitcast=True),
+            f1.to(gl.uint32, bitcast=True),
+            f2.to(gl.uint32, bitcast=True),
+            f3.to(gl.uint32, bitcast=True),
+        ],
+        dtype=(gl.uint32, gl.uint32),
+        is_pure=True,
+        pack=1,
+    )
+    return packed
+
+
+@gluon.jit
 def decode_4_and_pack_u32_fast(w0, w1, rel0, d1, d2, d3, b_sc):
     """Extract 4 LE states from ``(w0, w1)``, decode, round/clamp INT8, and pack into u32."""
-    packed, _, _, _ = gl.inline_asm_elementwise(
+    n0, n1, n2, n3 = gl.inline_asm_elementwise(
         asm="""
         v_alignbit_b32 $0, $5, $4, $6;
         v_bfe_u32 $1, $0, $7, 16;
@@ -108,47 +138,20 @@ def decode_4_and_pack_u32_fast(w0, w1, rel0, d1, d2, d3, b_sc):
         v_sad_u8 $1, $1, 0, -510;
         v_sad_u8 $2, $2, 0, -510;
         v_sad_u8 $3, $3, 0, -510;
-        v_cvt_f32_i32 $0, $0;
-        v_cvt_f32_i32 $1, $1;
-        v_cvt_f32_i32 $2, $2;
-        v_cvt_f32_i32 $3, $3;
-        v_mul_f32 $0, $0, $10;
-        v_mul_f32 $1, $1, $10;
-        v_mul_f32 $2, $2, $10;
-        v_mul_f32 $3, $3, $10;
-        v_rndne_f32 $0, $0;
-        v_rndne_f32 $1, $1;
-        v_rndne_f32 $2, $2;
-        v_rndne_f32 $3, $3;
-        v_max_f32 $0, 0xc2fe0000, $0;
-        v_max_f32 $1, 0xc2fe0000, $1;
-        v_max_f32 $2, 0xc2fe0000, $2;
-        v_max_f32 $3, 0xc2fe0000, $3;
-        v_min_f32 $0, 0x42fe0000, $0;
-        v_min_f32 $1, 0x42fe0000, $1;
-        v_min_f32 $2, 0x42fe0000, $2;
-        v_min_f32 $3, 0x42fe0000, $3;
-        v_cvt_i32_f32 $0, $0;
-        v_cvt_i32_f32 $1, $1;
-        v_cvt_i32_f32 $2, $2;
-        v_cvt_i32_f32 $3, $3;
-        v_perm_b32 $0, $1, $0, 0x00000400;
-        v_perm_b32 $2, $3, $2, 0x00000400;
-        v_perm_b32 $0, $2, $0, 0x05040100;
         """,
-        constraints="=&v,=&v,=&v,=&v,v,v,v,v,v,v,v",
-        args=[w0, w1, rel0, d1, d2, d3, b_sc],
-        dtype=(gl.uint32, gl.int32, gl.int32, gl.int32),
+        constraints="=&v,=&v,=&v,=&v,v,v,v,v,v,v",
+        args=[w0, w1, rel0, d1, d2, d3],
+        dtype=(gl.int32, gl.int32, gl.int32, gl.int32),
         is_pure=True,
         pack=1,
     )
-    return packed
+    return _quantize_pack_4_u32(n0, n1, n2, n3, b_sc)
 
 
 @gluon.jit
 def decode_4_and_pack_u32_wide(st0, st1, st2, st3, b_sc):
     """Decode 4 already-extracted 16-bit states, round/clamp INT8, and pack into u32."""
-    packed, _, _, _ = gl.inline_asm_elementwise(
+    n0, n1, n2, n3 = gl.inline_asm_elementwise(
         asm="""
         v_mul_u32_u24 $0, 0x9e3779, $4;
         v_mul_u32_u24 $1, 0x9e3779, $5;
@@ -158,41 +161,14 @@ def decode_4_and_pack_u32_wide(st0, st1, st2, st3, b_sc):
         v_sad_u8 $1, $1, 0, -510;
         v_sad_u8 $2, $2, 0, -510;
         v_sad_u8 $3, $3, 0, -510;
-        v_cvt_f32_i32 $0, $0;
-        v_cvt_f32_i32 $1, $1;
-        v_cvt_f32_i32 $2, $2;
-        v_cvt_f32_i32 $3, $3;
-        v_mul_f32 $0, $0, $8;
-        v_mul_f32 $1, $1, $8;
-        v_mul_f32 $2, $2, $8;
-        v_mul_f32 $3, $3, $8;
-        v_rndne_f32 $0, $0;
-        v_rndne_f32 $1, $1;
-        v_rndne_f32 $2, $2;
-        v_rndne_f32 $3, $3;
-        v_max_f32 $0, 0xc2fe0000, $0;
-        v_max_f32 $1, 0xc2fe0000, $1;
-        v_max_f32 $2, 0xc2fe0000, $2;
-        v_max_f32 $3, 0xc2fe0000, $3;
-        v_min_f32 $0, 0x42fe0000, $0;
-        v_min_f32 $1, 0x42fe0000, $1;
-        v_min_f32 $2, 0x42fe0000, $2;
-        v_min_f32 $3, 0x42fe0000, $3;
-        v_cvt_i32_f32 $0, $0;
-        v_cvt_i32_f32 $1, $1;
-        v_cvt_i32_f32 $2, $2;
-        v_cvt_i32_f32 $3, $3;
-        v_perm_b32 $0, $1, $0, 0x00000400;
-        v_perm_b32 $2, $3, $2, 0x00000400;
-        v_perm_b32 $0, $2, $0, 0x05040100;
         """,
-        constraints="=&v,=&v,=&v,=&v,v,v,v,v,v",
-        args=[st0, st1, st2, st3, b_sc],
-        dtype=(gl.uint32, gl.int32, gl.int32, gl.int32),
+        constraints="=&v,=&v,=&v,=&v,v,v,v,v",
+        args=[st0, st1, st2, st3],
+        dtype=(gl.int32, gl.int32, gl.int32, gl.int32),
         is_pure=True,
         pack=1,
     )
-    return packed
+    return _quantize_pack_4_u32(n0, n1, n2, n3, b_sc)
 
 
 @gluon.jit
@@ -233,8 +209,8 @@ def gluon_decode_subtile_u32(
     rel0 = (sbit0 + bit_bias).to(gl.uint32)[None, :] + zero_b
 
     w_idx = blk_word_base + first_word[None, :]
-    w0 = gl.load(bs_u32_ptr + w_idx, eviction_policy="evict_first")
-    w1 = gl.load(bs_u32_ptr + w_idx + 1, eviction_policy="evict_first")
+    w0 = gl.load(bs_u32_ptr + w_idx)
+    w1 = gl.load(bs_u32_ptr + w_idx + 1)
     if not needs_w2:
         d1 = (sbit1 - sbit0).to(gl.uint32)[None, :] + zero_b
         d2 = (sbit2 - sbit0).to(gl.uint32)[None, :] + zero_b
@@ -244,7 +220,6 @@ def gluon_decode_subtile_u32(
         bs_u32_ptr + w_idx + 2,
         mask=(w_idx + 2) < max_words,
         other=0,
-        eviction_policy="evict_first",
     )
     rel1 = (sbit1 + bit_bias).to(gl.uint32)[None, :] + zero_b
     rel2 = (sbit2 + bit_bias).to(gl.uint32)[None, :] + zero_b
@@ -287,7 +262,10 @@ def gluon_w8a8_tile_matmul(
     """Decode Trellis blocks into 1-stage LDS and accumulate INT8 WMMAs for one tile."""
     sub_tiles: gl.constexpr = block_size // 64
     if num_warps_cfg == 8:
-        warp_bases: gl.constexpr = [[1, 0], [0, 1], [0, 2]]
+        if warps_m == 4:
+            warp_bases: gl.constexpr = [[1, 0], [2, 0], [0, 1]]
+        else:
+            warp_bases: gl.constexpr = [[1, 0], [0, 1], [0, 2]]
     elif warps_m == 1:
         warp_bases: gl.constexpr = [[0, 1], [0, 2]]
     else:
@@ -302,6 +280,9 @@ def gluon_w8a8_tile_matmul(
     smem_a_layout: gl.constexpr = gl.SwizzledSharedLayout(
         vec=8, per_phase=2, max_phase=8, order=[1, 0]
     )
+    smem_a_u64_layout: gl.constexpr = gl.SwizzledSharedLayout(
+        vec=1, per_phase=2, max_phase=8, order=[1, 0]
+    )
     smem_b_i8_layout: gl.constexpr = gl.SwizzledSharedLayout(
         vec=16, per_phase=1, max_phase=4, order=[1, 0]
     )
@@ -310,19 +291,24 @@ def gluon_w8a8_tile_matmul(
     )
 
     smem_a = gl.allocate_shared_memory(gl.int8, [block_m, 64], smem_a_layout)
+    smem_a_u64 = smem_a.reinterpret(gl.uint64, [block_m, 8], smem_a_u64_layout)
     smem_b = gl.allocate_shared_memory(gl.int8, [block_n, 64], smem_b_i8_layout)
     smem_b_u32 = smem_b.reinterpret(gl.uint32, [block_n, 16], smem_b_u32_layout)
 
     if tile_len <= 0:
         return
 
-    a_load_layout: gl.constexpr = gl.BlockedLayout([1, 8], [4, 8], [num_warps_cfg, 1], [1, 0])
+    a_load_u64_layout: gl.constexpr = gl.BlockedLayout([1, 1], [4, 8], [num_warps_cfg, 1], [1, 0])
     b_dec_layout: gl.constexpr = gl.BlockedLayout([1, 1], [2, 16], [num_warps_cfg, 1], [1, 0])
 
-    offs_m_a = gl.arange(0, block_m, layout=gl.SliceLayout(1, a_load_layout))
-    rk_a = gl.arange(0, 64, layout=gl.SliceLayout(0, a_load_layout))
+    # Load 8 INT8 A elements per lane via 64-bit pointer cast so dynamic in_features
+    # compiles to global_load_b64 instead of 16 scalar global_load_u8 instructions.
+    a_u64_ptr = a_ptr.to(gl.pointer_type(gl.uint64))
+    in_u64 = in_features >> 3
+    offs_m_a = gl.arange(0, block_m, layout=gl.SliceLayout(1, a_load_u64_layout))
+    rk_a_u64 = gl.arange(0, 8, layout=gl.SliceLayout(0, a_load_u64_layout))
     rm_a_safe = m_start + gl.minimum(offs_m_a, tile_len - 1)
-    a_row_base = rm_a_safe[:, None] * in_features + rk_a[None, :]
+    a_row_base = rm_a_safe[:, None] * in_u64 + rk_a_u64[None, :]
 
     rn_b = pid_n * block_n + gl.arange(0, block_n, layout=gl.SliceLayout(1, b_dec_layout))
     rn_b_safe = gl.minimum(rn_b, out_features - 1)
@@ -362,8 +348,8 @@ def gluon_w8a8_tile_matmul(
                 needs_w2=needs_w2,
             )
 
-            a_val = gl.load(a_ptr + a_row_base + (k_blk + sub * 64))
-            smem_a.store(a_val)
+            a_val = gl.load(a_u64_ptr + a_row_base + ((k_blk + sub * 64) >> 3))
+            smem_a_u64.store(a_val)
             smem_b_u32.store(packed)
             gl.barrier()
 

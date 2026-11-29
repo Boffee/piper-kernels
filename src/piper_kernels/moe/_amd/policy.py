@@ -17,7 +17,7 @@ from .._schedule import (
     cdiv,
 )
 
-RDNA4_MOE_GLUON_W8A8_MAX_AVG_M = 64
+RDNA4_MOE_GLUON_W8A8_MAX_AVG_M = 192
 
 
 @dataclass(frozen=True, slots=True)
@@ -133,6 +133,7 @@ _GLUON_W8A8_TIERS: dict[int, Rdna4MoeGluonW8A8Schedule] = {
     16: Rdna4MoeGluonW8A8Schedule(block_m=16, block_n=64, warps_m=1, num_warps=4),
     32: Rdna4MoeGluonW8A8Schedule(block_m=32, block_n=64, warps_m=2, num_warps=4),
     64: Rdna4MoeGluonW8A8Schedule(block_m=64, block_n=128, warps_m=2, num_warps=8),
+    128: Rdna4MoeGluonW8A8Schedule(block_m=128, block_n=128, warps_m=4, num_warps=8),
 }
 
 
@@ -181,7 +182,7 @@ def select_trellis_gluon_w8a8_schedule(  # noqa: PLR0913 - mirrors MoE prefill e
 
     if bucket_block_m is not None:
         return _GLUON_W8A8_TIERS.get(bucket_block_m)
-    tier = 16 if avg_m <= 16 else (32 if avg_m <= 32 else 64)
+    tier = 16 if avg_m <= 16 else (32 if avg_m <= 32 else (64 if avg_m <= 64 else 128))
     return _GLUON_W8A8_TIERS[tier]
 
 

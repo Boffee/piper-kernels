@@ -19,7 +19,7 @@ from .._policy import (
     trellis_block_m,
 )
 
-RDNA4_GLUON_W8A8_MAX_ROWS = 64
+RDNA4_GLUON_W8A8_MAX_ROWS = 256
 _RDNA4_LARGE_SCRATCH_MIN_ROWS = 256
 _RDNA4_LARGE_SCRATCH_MIN_IN_FEATURES = 8192
 
@@ -117,7 +117,9 @@ def select_gluon_w8a8_schedule(
         return Rdna4GluonW8A8Schedule(block_m=16, block_n=64, warps_m=1, num_warps=4)
     if rows <= 32:
         return Rdna4GluonW8A8Schedule(block_m=32, block_n=64, warps_m=2, num_warps=4)
-    return Rdna4GluonW8A8Schedule(block_m=64, block_n=128, warps_m=2, num_warps=8)
+    if rows <= 64:
+        return Rdna4GluonW8A8Schedule(block_m=64, block_n=64, warps_m=4, num_warps=8)
+    return Rdna4GluonW8A8Schedule(block_m=128, block_n=64, warps_m=4, num_warps=8)
 
 
 def w8a8_scratch_budget(target: AcceleratorTarget, rows: int, in_features: int) -> int:

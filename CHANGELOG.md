@@ -106,6 +106,18 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- `piper_kernels.linear.convrot.trellis` and `piper_kernels.moe` (AMD RDNA4 Gluon W8A8):
+  vectorized activation loads in shared `gluon_w8a8_tile_matmul` to `global_load_b64`, split
+  INT8 decoding to IEEE-754 `0x4b400000` rounding for RDNA4 VOPD dual-issue while keeping exact
+  `v_perm_b32` byte packing and Infinity Cache reuse, and added 8-warp `warps_m=4` schedules
+  (`(64, 64)` at `M = 33..64` and `(128, 64)` up to `M <= 256` for linear; `(128, 128)` up to
+  `avg_m <= 192` for MoE prefill), delivering `1.07x–2.12x` faster cold-L2 linear prefill
+  (`M = 8..256`, up to `95.7 TF`) and `1.06x–2.48x` faster MoE prefill (`avg_m <= 192`, up to
+  `72.3 TF`) vs. 2-step INT8 fallback on RX 9070 XT while remaining bit-exact (`torch.equal`) with
+  `ConvRotInt8`. Verified live on dual AMD Radeon RX 9070 XT (`gfx1201`, single-GPU and
+  non-current-device multi-GPU, `torch.compile`, and CUDA Graph capture/replay), CPU/`meta`,
+  and offline zero-spill compilation (`gfx1200`/`gfx1201`); live NVIDIA CUDA, live `gfx1200`,
+  non-RDNA4 AMD GPUs, multi-GPU NCCL, and Windows remain unexercised locally.
 - Optimized NVIDIA ConvRot Trellis v3 decoding, dense linear, and MoE execution: added a
   PTX `packed32` 4-step decode primitive (`shf.r.clamp.b32 + 3× bfe.u32` with
   `dp4a.s32.u32` for up to 5 bits/weight), tuned SM12x (`sm120`/`sm121`) dense A16 GEMV

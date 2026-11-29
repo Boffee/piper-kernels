@@ -92,7 +92,7 @@ and bytes `[code_bytes, code_bytes + 3]` duplicate bytes `[0, 3]` so every
      `copy_from_trellis_`):
      `q_t = clamp(round_half_even(fp32(n_t) · fp32(M_b)), -127, 127)` in
      the rotated basis, as for any ConvRot INT8 weight. On eligible uniform AMD
-     RDNA4 workloads (`M = 5..64` in linear or `avg_m <= 64` in MoE prefill,
+     RDNA4 workloads (`M = 5..256` in linear or `avg_m <= 192` in MoE prefill,
      `block_size % 64 == 0`), a fused 1-stage Gluon LDS W8A8 WMMA kernel decodes
      directly into shared memory without a scratch INT8 materialization pass
      while remaining bit-exact with `ConvRotInt8`.

@@ -129,6 +129,7 @@ def try_launch_w8a8(
         or not scale.is_contiguous()
         or not output.is_contiguous()
         or bitstreams.data_ptr() % 4 != 0
+        or input_qdata.data_ptr() % 8 != 0
     ):
         return False
 
