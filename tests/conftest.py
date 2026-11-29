@@ -1,7 +1,9 @@
 """Repository-wide pytest configuration."""
 
 import os
+import sys
 from collections.abc import Iterator
+from pathlib import Path
 
 import pytest
 from filelock import FileLock
@@ -11,6 +13,23 @@ from filelock import FileLock
 # processes; explicit caller settings still take precedence.
 os.environ.setdefault("OMP_NUM_THREADS", "1")
 os.environ.setdefault("MKL_NUM_THREADS", os.environ["OMP_NUM_THREADS"])
+
+
+def _default_inductor_cache_dir() -> None:
+    """Keep Linux pytest Inductor caches on disk instead of tmpfs /tmp."""
+    if sys.platform != "linux" or os.environ.get("TORCHINDUCTOR_CACHE_DIR"):
+        return
+    xdg_cache = os.environ.get("XDG_CACHE_HOME")
+    cache_root = Path(xdg_cache) if xdg_cache else Path.home() / ".cache"
+    cache_dir = cache_root / "torch" / "inductor"
+    try:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return
+    os.environ["TORCHINDUCTOR_CACHE_DIR"] = str(cache_dir)
+
+
+_default_inductor_cache_dir()
 
 
 @pytest.hookimpl(tryfirst=True, optionalhook=True)
