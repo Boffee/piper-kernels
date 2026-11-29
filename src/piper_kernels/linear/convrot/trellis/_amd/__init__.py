@@ -1,1 +1,1 @@
-"""AMD-specific scheduling policies for ConvRot Trellis linear."""
+"""AMD policies, ISA primitives, and Gluon kernels for ConvRot Trellis linear."""
