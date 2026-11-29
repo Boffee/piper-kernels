@@ -9,7 +9,7 @@ import sys
 import pytest
 import torch
 import triton
-from _accelerators import convrot_int8_w8a8_available, run_without_triton
+from _accelerators import convrot_int8_w8a8_available, rocm_fences_only_lds, run_without_triton
 from _compile_capture import TargetCapturePass
 from _nvidia_resources import capture_cuda_spill_stores
 from torch._dynamo.testing import CompileCounterWithBackend
@@ -951,7 +951,8 @@ def test_trellis_rdna4_gluon_w8a8_compiles_without_spills(
     assert "v_mul_u32_u24" in amdgcn
     assert "v_sad_u8" in amdgcn
     assert "v_perm_b32" in amdgcn
-    assert "global_inv" not in amdgcn
+    if rocm_fences_only_lds():
+        assert "global_inv" not in amdgcn
 
 
 @pytest.mark.parametrize(
