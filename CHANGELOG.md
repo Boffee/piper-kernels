@@ -97,6 +97,12 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- `TrellisHessian`, `TrellisStorage.from_hp`, and `ConvRotTrellisTensor.from_hp`: changed
+  the default relative diagonal damping (`damping` / `hessian_damping`) from `0.01` to
+  `0.1` when factorizing raw unrotated Hessians while keeping explicit damping
+  configurable, preventing severe blind-prompt regressions on wide, under-sampled
+  projections. Validated on CPU/`meta` and live NVIDIA RTX 5090 (`sm120`); non-SM120
+  CUDA, live AMD ROCm, multi-GPU, and Windows execution remain unexercised locally.
 - Optimized AMD RDNA4 (`gfx1200`/`gfx1201`) dense `piper_attention` and frozen-pool
   `piper_attention_decode` with fused-FMA probability byte packing, per-chunk LDS value-scale
   staging (replacing materialized AMD value log-scale buffers with a 1-element placeholder

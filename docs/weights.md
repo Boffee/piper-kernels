@@ -446,7 +446,7 @@ A checkpoint stores `(bitstreams, block_scales, scale, block_size, group_size)`.
 `TrellisStorage.from_hp` also accepts a 4-byte-aligned `bytes_per_block` (stored bytes including
 4 wrap guard bytes) instead of `bits_per_weight`, plus optional `hessian` (`[in, in]`
 unrotated second-moment matrix or a reusable `TrellisHessian.from_hessian(hessian,
-group_size=...)`) and `hessian_damping` (default `0.01` for raw tensors) for
+group_size=...)`) and `hessian_damping` (default `0.1` for raw tensors) for
 Hessian-aware Block-LDLQ encoding, and `piper_kernels.trellis` exports `TrellisHessian`,
 `TrellisLayout`, `resolve_block_size`, and `resolve_layout`.
 `ConvRotTrellisTensor.from_quantized`, `ConvRotInt8Tensor.from_trellis`, and

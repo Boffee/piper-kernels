@@ -13,7 +13,7 @@ from piper_kernels.weights.convrot._rotation import rotate_groups, validate_grou
 
 from ._layout import TrellisLayout, resolve_block_size, resolve_layout, validate_block_size
 
-_DEFAULT_HESSIAN_DAMPING = 0.01
+_DEFAULT_HESSIAN_DAMPING = 0.1
 _HESSIAN_DAMPING_MULTIPLIERS = (1.0, 2.0, 5.0, 10.0, 25.0)
 _SUPPORTED_HESSIAN_DTYPES = (torch.float16, torch.bfloat16, torch.float32, torch.float64)
 
@@ -344,7 +344,7 @@ class TrellisStorage:
         bytes plus 4 wrap guard bytes and its scale.
 
         Optionally pass ``hessian`` (a raw 2-D unrotated second-moment matrix ``[in, in]``
-        or a reusable :class:`TrellisHessian`) and ``hessian_damping`` (default ``0.01`` for
+        or a reusable :class:`TrellisHessian`) and ``hessian_damping`` (default ``0.1`` for
         raw tensors) to run Block-LDLQ error feedback across blocks from right to left while
         preserving ``scale``. Encoding searches each block's walk and UE4M4 scale against
         the exact INT8 decode. Unlike wrapping supplied storage, it reads the weight's
