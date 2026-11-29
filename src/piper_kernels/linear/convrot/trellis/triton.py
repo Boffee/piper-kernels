@@ -41,6 +41,7 @@ from piper_kernels.weights.convrot.triton import rotate_input
 
 from ._policy import (
     TRELLIS_DEFAULT_GEMV_MAX_ROWS,
+    prepare_gluon_w8a8_launch,
     select_schedule,
     w8a8_chunk_rows,
     w8a8_scratch_budget,
@@ -480,6 +481,125 @@ def linear_a16(
     return output.reshape(*leading_shape, out_features)
 
 
+def _try_launch_gluon_w8a8(
+    input_qdata: torch.Tensor,
+    input_scale: torch.Tensor,
+    bitstreams: torch.Tensor,
+    block_scales: torch.Tensor,
+    scale: torch.Tensor,
+    row_widths: torch.Tensor | None,
+    bias: torch.Tensor | None,
+    output: torch.Tensor,
+    *,
+    block_size: int,
+    target: AcceleratorTarget,
+) -> bool:
+    """Validate shared W8A8 operands, resolve vendor schedule, and launch Gluon when eligible."""
+    if (
+        row_widths is not None
+        or bitstreams.ndim != 3
+        or input_qdata.ndim != 2
+        or output.ndim != 2
+        or input_qdata.dtype != torch.int8
+        or input_scale.dtype != torch.float32
+        or bitstreams.dtype != torch.uint8
+        or block_scales.dtype != torch.uint8
+        or scale.dtype != torch.float32
+        or not input_qdata.is_contiguous()
+        or not input_scale.is_contiguous()
+        or not bitstreams.is_contiguous()
+        or not block_scales.is_contiguous()
+        or not scale.is_contiguous()
+        or not output.is_contiguous()
+    ):
+        return False
+
+    m, k = input_qdata.shape
+    n, blocks_per_row = block_scales.shape
+    if (
+        bitstreams.shape[:2] != (n, blocks_per_row)
+        or output.shape != (m, n)
+        or input_scale.numel() != m
+        or scale.numel() != n
+        or (bias is not None and (bias.ndim != 1 or bias.shape[0] != n or not bias.is_contiguous()))
+    ):
+        return False
+
+    bytes_per_block = bitstreams.shape[2]
+    amd_schedule = None
+    nvidia_schedule = None
+    if target.is_amd_hip:
+        from ._amd import policy as amd_policy  # noqa: PLC0415
+
+        amd_schedule = amd_policy.select_gluon_w8a8_schedule(
+            target,
+            m,
+            out_features=n,
+            in_features=k,
+            block_size=block_size,
+            bytes_per_block=bytes_per_block,
+            variable_rows=False,
+        )
+    elif target.is_nvidia_cuda:
+        from ._nvidia import policy as nvidia_policy  # noqa: PLC0415
+
+        nvidia_schedule = nvidia_policy.select_gluon_w8a8_schedule(
+            target,
+            device_sm_count(input_qdata.device),
+            m,
+            out_features=n,
+            in_features=k,
+            block_size=block_size,
+            bytes_per_block=bytes_per_block,
+            variable_rows=False,
+        )
+    schedule = amd_schedule if amd_schedule is not None else nvidia_schedule
+    if schedule is None:
+        return False
+
+    launch = prepare_gluon_w8a8_launch(
+        m=m,
+        n=n,
+        k=k,
+        blocks_per_row=blocks_per_row,
+        block_size=block_size,
+        bytes_per_block=bytes_per_block,
+        block_m=schedule.block_m,
+        block_n=schedule.block_n,
+        has_bias=bias is not None,
+    )
+    bias_arg = bias if bias is not None else output
+    if amd_schedule is not None:
+        from ._amd import gluon as amd_gluon  # noqa: PLC0415
+
+        return amd_gluon.launch_w8a8(
+            input_qdata,
+            input_scale,
+            bitstreams,
+            block_scales,
+            scale,
+            bias_arg,
+            output,
+            launch=launch,
+            schedule=amd_schedule,
+            target=target,
+        )
+    from ._nvidia import gluon as nvidia_gluon  # noqa: PLC0415
+
+    assert nvidia_schedule is not None
+    return nvidia_gluon.launch_w8a8(
+        input_qdata,
+        input_scale,
+        bitstreams,
+        block_scales,
+        scale,
+        bias_arg,
+        output,
+        launch=launch,
+        schedule=nvidia_schedule,
+    )
+
+
 def _linear_w8a8(
     input: torch.Tensor,  # noqa: A002 - match linear terminology
     bitstreams: torch.Tensor,
@@ -508,38 +628,19 @@ def _linear_w8a8(
     input_qdata, input_scale = int8_backend.prepare_input(
         input_2d, group_size, target=resolved_target
     )
-    if resolved_target.is_amd_hip:
-        from ._amd import gluon as amd_gluon  # noqa: PLC0415
-
-        if amd_gluon.try_launch_w8a8(
-            input_qdata,
-            input_scale,
-            bitstreams,
-            block_scales,
-            scale,
-            row_widths,
-            bias,
-            output,
-            block_size=block_size,
-            target=resolved_target,
-        ):
-            return output.reshape(*leading_shape, out_features)
-    elif resolved_target.is_nvidia_cuda:
-        from ._nvidia import gluon as nvidia_gluon  # noqa: PLC0415
-
-        if nvidia_gluon.try_launch_w8a8(
-            input_qdata,
-            input_scale,
-            bitstreams,
-            block_scales,
-            scale,
-            row_widths,
-            bias,
-            output,
-            block_size=block_size,
-            target=resolved_target,
-        ):
-            return output.reshape(*leading_shape, out_features)
+    if _try_launch_gluon_w8a8(
+        input_qdata,
+        input_scale,
+        bitstreams,
+        block_scales,
+        scale,
+        row_widths,
+        bias,
+        output,
+        block_size=block_size,
+        target=resolved_target,
+    ):
+        return output.reshape(*leading_shape, out_features)
 
     scratch_budget = w8a8_scratch_budget(resolved_target, rows, in_features, out_features)
     chunk_rows = w8a8_chunk_rows(scratch_budget, out_features, in_features)

@@ -25,7 +25,8 @@ from piper_kernels._triton.targets import AcceleratorTarget, rdna4_int8_accumula
 from piper_kernels.trellis._amd.isa import gluon_w8a8_tile_matmul
 from piper_kernels.trellis._layout import TrellisLayout
 
-from .policy import Rdna4GluonW8A8Schedule, select_gluon_w8a8_schedule
+from .._policy import GluonW8A8Launch
+from .policy import Rdna4GluonW8A8Schedule
 
 
 @gluon.jit(
@@ -98,95 +99,50 @@ def trellis_gluon_w8a8_kernel(
     )
 
 
-def try_launch_w8a8(
+def launch_w8a8(
     input_qdata: torch.Tensor,
     input_scale: torch.Tensor,
     bitstreams: torch.Tensor,
     block_scales: torch.Tensor,
     scale: torch.Tensor,
-    row_widths: torch.Tensor | None,
-    bias: torch.Tensor | None,
+    bias_arg: torch.Tensor,
     output: torch.Tensor,
     *,
-    block_size: int,
+    launch: GluonW8A8Launch,
+    schedule: Rdna4GluonW8A8Schedule,
     target: AcceleratorTarget,
 ) -> bool:
-    """Launch the RDNA4 Gluon LDS W8A8 WMMA kernel when eligible; return False for fallback."""
-    if (
-        row_widths is not None
-        or bitstreams.ndim != 3
-        or input_qdata.ndim != 2
-        or output.ndim != 2
-        or input_qdata.dtype != torch.int8
-        or input_scale.dtype != torch.float32
-        or bitstreams.dtype != torch.uint8
-        or block_scales.dtype != torch.uint8
-        or scale.dtype != torch.float32
-        or not input_qdata.is_contiguous()
-        or not input_scale.is_contiguous()
-        or not bitstreams.is_contiguous()
-        or not block_scales.is_contiguous()
-        or not scale.is_contiguous()
-        or not output.is_contiguous()
-        or bitstreams.data_ptr() % 4 != 0
-        or input_qdata.data_ptr() % 8 != 0
-    ):
+    """Launch the RDNA4 Gluon LDS W8A8 WMMA kernel when aligned; return False for fallback."""
+    if bitstreams.data_ptr() % 4 != 0 or input_qdata.data_ptr() % 8 != 0:
         return False
 
-    m, k = input_qdata.shape
-    n, blocks_per_row = block_scales.shape
-    if (
-        bitstreams.shape[:2] != (n, blocks_per_row)
-        or output.shape != (m, n)
-        or input_scale.numel() != m
-        or scale.numel() != n
-        or (bias is not None and (bias.ndim != 1 or bias.shape[0] != n or not bias.is_contiguous()))
-    ):
-        return False
-
-    bytes_per_block = bitstreams.shape[2]
-    schedule = select_gluon_w8a8_schedule(
-        target,
-        m,
-        out_features=n,
-        in_features=k,
-        block_size=block_size,
-        bytes_per_block=bytes_per_block,
-        variable_rows=False,
+    accumulator_seed = rdna4_int8_accumulator_seed(
+        target, launch.k, launch.m_tiles * launch.n_tiles
     )
-    if schedule is None:
-        return False
-
-    layout = TrellisLayout.from_storage(block_size, bytes_per_block)
-    needs_w2 = layout.block_bits > 5 * layout.block_size
-    m_tiles = triton.cdiv(m, schedule.block_m)
-    n_tiles = triton.cdiv(n, schedule.block_n)
-    accumulator_seed = rdna4_int8_accumulator_seed(target, k, m_tiles * n_tiles)
-
     with device_context(input_qdata.device):
-        trellis_gluon_w8a8_kernel[(n_tiles, m_tiles)](
+        trellis_gluon_w8a8_kernel[(launch.n_tiles, launch.m_tiles)](
             input_qdata,
             input_scale,
             bitstreams,
             block_scales,
             scale,
-            bias if bias is not None else output,
+            bias_arg,
             output,
-            m,
-            n,
-            k,
-            blocks_per_row,
-            layout.bytes_per_block,
-            layout.step_bits,
-            layout.num_wide_steps,
+            launch.m,
+            launch.n,
+            launch.k,
+            launch.blocks_per_row,
+            launch.layout.bytes_per_block,
+            launch.layout.step_bits,
+            launch.layout.num_wide_steps,
             bitstreams.numel() >> 2,
             block_m=schedule.block_m,
             block_n=schedule.block_n,
             warps_m=schedule.warps_m,
             num_warps_cfg=schedule.num_warps,
-            block_size=block_size,
-            has_bias=bias is not None,
-            needs_w2=needs_w2,
+            block_size=launch.block_size,
+            has_bias=launch.has_bias,
+            needs_w2=launch.needs_w2,
             accumulator_seed=accumulator_seed,
             **lds_only_fence_options(True),
             num_warps=schedule.num_warps,
@@ -257,6 +213,6 @@ def compile_gluon_w8a8(
 
 __all__ = [
     "compile_gluon_w8a8",
+    "launch_w8a8",
     "trellis_gluon_w8a8_kernel",
-    "try_launch_w8a8",
 ]

@@ -23,8 +23,6 @@ from piper_kernels._triton.primitives import (
     default_triton_compile,
 )
 from piper_kernels._triton.runtime import device_context
-from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.linear._splitk import device_sm_count
 from piper_kernels.trellis._layout import TrellisLayout
 from piper_kernels.trellis._nvidia.isa import (
     gluon_decode_ue4m4,
@@ -32,7 +30,8 @@ from piper_kernels.trellis._nvidia.isa import (
     ptx_shfl_decode_4_and_pack_u32_wide,
 )
 
-from .policy import NvidiaGluonW8A8Schedule, select_gluon_w8a8_schedule
+from .._policy import GluonW8A8Launch
+from .policy import NvidiaGluonW8A8Schedule
 
 REDUCE_BLOCK_N = 128
 _MMA_K = 32
@@ -918,79 +917,37 @@ def trellis_gluon_w8a8_reduce_kernel(
     tl.store(out_ptr + row_base, out.to(out_ptr.dtype.element_ty), mask=n_mask)
 
 
-def try_launch_w8a8(
+def launch_w8a8(
     input_qdata: torch.Tensor,
     input_scale: torch.Tensor,
     bitstreams: torch.Tensor,
     block_scales: torch.Tensor,
     scale: torch.Tensor,
-    row_widths: torch.Tensor | None,
-    bias: torch.Tensor | None,
+    bias_arg: torch.Tensor,
     output: torch.Tensor,
     *,
-    block_size: int,
-    target: AcceleratorTarget,
+    launch: GluonW8A8Launch,
+    schedule: NvidiaGluonW8A8Schedule,
 ) -> bool:
-    """Launch SM12x Gluon SMEM W8A8 ``mma_v2`` when eligible; return False to fall back."""
-    if (
-        row_widths is not None
-        or bitstreams.ndim != 3
-        or input_qdata.ndim != 2
-        or output.ndim != 2
-        or input_qdata.dtype != torch.int8
-        or input_scale.dtype != torch.float32
-        or bitstreams.dtype != torch.uint8
-        or block_scales.dtype != torch.uint8
-        or scale.dtype != torch.float32
-        or not input_qdata.is_contiguous()
-        or not input_scale.is_contiguous()
-        or not bitstreams.is_contiguous()
-        or not block_scales.is_contiguous()
-        or not scale.is_contiguous()
-        or not output.is_contiguous()
-        or input_qdata.data_ptr() % 16 != 0
-        or bitstreams.data_ptr() % 4 != 0
-    ):
+    """Launch SM12x Gluon SMEM W8A8 ``mma_v2`` when aligned; return False to fall back."""
+    if input_qdata.data_ptr() % 16 != 0 or bitstreams.data_ptr() % 4 != 0:
         return False
 
-    m, k = input_qdata.shape
-    n, blocks_per_row = block_scales.shape
-    if (
-        bitstreams.shape[:2] != (n, blocks_per_row)
-        or output.shape != (m, n)
-        or input_scale.numel() != m
-        or scale.numel() != n
-        or (bias is not None and (bias.ndim != 1 or bias.shape[0] != n or not bias.is_contiguous()))
-    ):
-        return False
-
-    bytes_per_block = bitstreams.shape[2]
-    num_sms = device_sm_count(input_qdata.device)
-    schedule = select_gluon_w8a8_schedule(
-        target,
-        num_sms,
-        m,
-        out_features=n,
-        in_features=k,
-        block_size=block_size,
-        bytes_per_block=bytes_per_block,
-        variable_rows=False,
-    )
-    if schedule is None:
-        return False
-
-    layout = TrellisLayout.from_storage(block_size, bytes_per_block)
-    needs_w2 = layout.block_bits > 5 * layout.block_size
-    m_tiles = triton.cdiv(m, schedule.block_m)
-    n_tiles = triton.cdiv(n, schedule.block_n)
     is_splitk = schedule.split_k > 1
-    bias_arg = bias if bias is not None else output
     mma_k = _mma_k_for_schedule(schedule)
-    grid = (schedule.split_k, n_tiles, m_tiles) if is_splitk else (n_tiles, m_tiles)
+    grid = (
+        (schedule.split_k, launch.n_tiles, launch.m_tiles)
+        if is_splitk
+        else (launch.n_tiles, launch.m_tiles)
+    )
 
     with device_context(input_qdata.device):
         partial = (
-            torch.empty((schedule.split_k, m, n), device=input_qdata.device, dtype=torch.int32)
+            torch.empty(
+                (schedule.split_k, launch.m, launch.n),
+                device=input_qdata.device,
+                dtype=torch.int32,
+            )
             if is_splitk
             else None
         )
@@ -1002,12 +959,12 @@ def try_launch_w8a8(
             scale,
             bias_arg,
             partial if partial is not None else output,
-            m,
-            n,
-            blocks_per_row,
-            layout.bytes_per_block,
-            layout.step_bits,
-            layout.num_wide_steps,
+            launch.m,
+            launch.n,
+            launch.blocks_per_row,
+            launch.layout.bytes_per_block,
+            launch.layout.step_bits,
+            launch.layout.num_wide_steps,
             schedule.split_k,
             block_m=schedule.block_m,
             block_n=schedule.block_n,
@@ -1015,24 +972,24 @@ def try_launch_w8a8(
             mma_k=mma_k,
             warps_m=schedule.warps_m,
             warps_n=schedule.warps_n,
-            block_size=block_size,
-            has_bias=False if is_splitk else (bias is not None),
-            needs_w2=needs_w2,
+            block_size=launch.block_size,
+            has_bias=False if is_splitk else launch.has_bias,
+            needs_w2=launch.needs_w2,
             is_splitk=is_splitk,
             num_warps=schedule.num_warps,
         )
         if partial is not None:
-            trellis_gluon_w8a8_reduce_kernel[(triton.cdiv(n, REDUCE_BLOCK_N), m)](
+            trellis_gluon_w8a8_reduce_kernel[(triton.cdiv(launch.n, REDUCE_BLOCK_N), launch.m)](
                 partial,
                 input_scale,
                 scale,
                 bias_arg,
                 output,
-                m,
-                n,
+                launch.m,
+                launch.n,
                 schedule.split_k,
                 block_n=REDUCE_BLOCK_N,
-                has_bias=bias is not None,
+                has_bias=launch.has_bias,
                 num_warps=4,
             )
     return True
@@ -1127,7 +1084,7 @@ def compile_gluon_w8a8(
 __all__ = [
     "REDUCE_BLOCK_N",
     "compile_gluon_w8a8",
+    "launch_w8a8",
     "trellis_gluon_w8a8_kernel",
     "trellis_gluon_w8a8_reduce_kernel",
-    "try_launch_w8a8",
 ]

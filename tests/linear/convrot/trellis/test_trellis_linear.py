@@ -2414,6 +2414,41 @@ def test_gpu_sm120_gluon_w8a8_compile_and_cuda_graph() -> None:
 
 
 @pytest.mark.gpu
+@pytest.mark.skipif(not exact_sm120_available(), reason="requires NVIDIA SM120 GPU")
+def test_gpu_sm120_gluon_w8a8_misaligned_bitstream_fallback() -> None:
+    bitstreams, block_scales, scale, _ = _make_trellis_inputs(
+        4096, 4096, block_size=256, bytes_per_block=148, seed=960
+    )
+    raw = torch.empty(bitstreams.numel() + 16, dtype=torch.uint8, device="cuda")
+    misaligned_bs = raw[1 : 1 + bitstreams.numel()].view_as(bitstreams)
+    misaligned_bs.copy_(bitstreams.cuda())
+    gpu_sc = block_scales.cuda()
+    gpu_scale = scale.cuda()
+    w_trellis = ConvRotTrellisTensor.from_quantized(
+        misaligned_bs,
+        gpu_sc,
+        gpu_scale,
+        block_size=256,
+        group_size=256,
+        logical_dtype=torch.bfloat16,
+    )
+    w_int8 = ConvRotInt8Tensor.from_trellis(
+        misaligned_bs,
+        gpu_sc,
+        gpu_scale,
+        block_size=256,
+        group_size=256,
+        logical_dtype=torch.bfloat16,
+    )
+    torch.manual_seed(961)
+    x = torch.randn(16, 4096, dtype=torch.bfloat16, device="cuda") * 0.05
+    actual, launched = _record_triton_launches(lambda: F.linear(x, w_trellis))
+    assert "trellis_gluon_w8a8_kernel" not in launched
+    assert "trellis_gluon_w8a8_reduce_kernel" not in launched
+    assert torch.equal(actual, F.linear(x, w_int8))
+
+
+@pytest.mark.gpu
 @_gpu
 def test_gpu_direct_a16_large_batch_fallback_and_truncated_variable_bounds() -> None:
     weight = _make_weight(
