@@ -6,6 +6,7 @@ from dataclasses import dataclass
 
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.linear._splitk import select_split_k
+from piper_kernels.trellis._layout import TrellisLayout
 
 TRELLIS_A16_MAX_BLOCK_M = 8
 TRELLIS_DEFAULT_GEMV_MAX_ROWS = 4
@@ -153,6 +154,50 @@ def select_schedule(
     return select_default_schedule(num_sms, rows, out_features, blocks_per_row, weight_bytes)
 
 
+@dataclass(frozen=True, slots=True)
+class GluonW8A8Launch:
+    """Validated shared launch geometry and trellis metadata for Gluon W8A8 kernels."""
+
+    m: int
+    n: int
+    k: int
+    blocks_per_row: int
+    block_size: int
+    layout: TrellisLayout
+    needs_w2: bool
+    m_tiles: int
+    n_tiles: int
+    has_bias: bool
+
+
+def prepare_gluon_w8a8_launch(
+    *,
+    m: int,
+    n: int,
+    k: int,
+    blocks_per_row: int,
+    block_size: int,
+    bytes_per_block: int,
+    block_m: int,
+    block_n: int,
+    has_bias: bool,
+) -> GluonW8A8Launch:
+    """Resolve shared layout and grid geometry for vendor Gluon W8A8 launch."""
+    layout = TrellisLayout.from_storage(block_size, bytes_per_block)
+    return GluonW8A8Launch(
+        m=m,
+        n=n,
+        k=k,
+        blocks_per_row=blocks_per_row,
+        block_size=block_size,
+        layout=layout,
+        needs_w2=layout.block_bits > 5 * layout.block_size,
+        m_tiles=(m + block_m - 1) // block_m,
+        n_tiles=(n + block_n - 1) // block_n,
+        has_bias=has_bias,
+    )
+
+
 __all__ = [
     "TRELLIS_A16_MAX_BLOCK_M",
     "TRELLIS_DEFAULT_GEMV_MAX_ROWS",
@@ -160,8 +205,10 @@ __all__ = [
     "TRELLIS_LARGE_SCRATCH_DECODE_MAX_BYTES",
     "TRELLIS_LARGE_SCRATCH_MIN_ROWS",
     "TRELLIS_SPLITK_MIN_WEIGHT_BYTES",
+    "GluonW8A8Launch",
     "TrellisLinearSchedule",
     "default_w8a8_scratch_budget",
+    "prepare_gluon_w8a8_launch",
     "select_default_schedule",
     "select_generic_split_k",
     "select_schedule",

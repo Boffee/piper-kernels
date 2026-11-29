@@ -101,6 +101,51 @@ def _compile_amd_kernels(  # noqa: PLR0913
         )
 
 
+def _compile_nvidia_kernels(  # noqa: PLR0913
+    target: GPUTarget,
+    accel: AcceleratorTarget,
+    compiled: dict[str, triton.compiler.CompiledKernel],
+    *,
+    rows: int,
+    out_features: int,
+    input_features: int,
+    block_size: int,
+    effective_bytes: int,
+    layout: TrellisLayout,
+    input_dtype: torch.dtype,
+    bias_dtype: torch.dtype | None,
+    variable_rows: bool,
+    num_sms: int,
+    compile_fn: TritonCompileFn,
+) -> None:
+    from ._nvidia.policy import select_gluon_w8a8_schedule  # noqa: PLC0415
+
+    gluon_schedule = select_gluon_w8a8_schedule(
+        accel,
+        num_sms,
+        rows,
+        out_features=out_features,
+        in_features=input_features,
+        block_size=block_size,
+        bytes_per_block=effective_bytes,
+        variable_rows=variable_rows,
+    )
+    if gluon_schedule is not None:
+        from ._nvidia.gluon import compile_gluon_w8a8  # noqa: PLC0415
+
+        compiled.update(
+            compile_gluon_w8a8(
+                target,
+                schedule=gluon_schedule,
+                block_size=block_size,
+                layout=layout,
+                input_dtype=input_dtype,
+                bias_dtype=bias_dtype,
+                compile_fn=compile_fn,
+            )
+        )
+
+
 def compile_trellis_kernels(  # noqa: PLR0913
     target: GPUTarget,
     *,
@@ -115,7 +160,7 @@ def compile_trellis_kernels(  # noqa: PLR0913
     num_sms: int = 64,
     compile_fn: TritonCompileFn = default_triton_compile,
 ) -> dict[str, triton.compiler.CompiledKernel]:
-    """Compile production Trellis GEMV, Split-K reduce, and RDNA4 kernels."""
+    """Compile production Trellis GEMV, Split-K reduce, and vendor Gluon kernels."""
     if rows <= 0 or out_features <= 0 or input_features <= 0 or num_sms <= 0:
         raise ValueError("Workload dimensions and SM count must be positive integers")
     validate_block_size(block_size)
@@ -268,6 +313,23 @@ def compile_trellis_kernels(  # noqa: PLR0913
             num_sms=num_sms,
             compile_fn=compile_fn,
             compile_reduce=compile_reduce,
+        )
+    elif accel.is_nvidia_cuda:
+        _compile_nvidia_kernels(
+            target,
+            accel,
+            compiled,
+            rows=rows,
+            out_features=out_features,
+            input_features=input_features,
+            block_size=block_size,
+            effective_bytes=effective_bytes,
+            layout=layout,
+            input_dtype=input_dtype,
+            bias_dtype=bias_dtype,
+            variable_rows=variable_rows,
+            num_sms=num_sms,
+            compile_fn=compile_fn,
         )
     return compiled
 
