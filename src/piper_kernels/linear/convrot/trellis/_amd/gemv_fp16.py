@@ -19,14 +19,12 @@ from piper_kernels._triton.primitives import (
     default_triton_compile,
 )
 from piper_kernels._triton.runtime import device_context
-from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.linear._splitk import device_sm_count
 from piper_kernels.trellis._amd.gemv_fp16 import fp16x2_gemv_accumulate_k_blocks
 from piper_kernels.trellis._layout import WRAP_GUARD_BYTES, TrellisLayout
 from piper_kernels.trellis.triton import compute_row_offsets, le_step_bits_4
-from piper_kernels.weights.convrot.triton import prepare_fp16_input
 
-from .policy import Rdna4Fp16GemvSchedule, select_fp16_gemv_schedule
+from .._policy import Fp16GemvLaunch
+from .policy import Rdna4Fp16GemvSchedule
 
 _WRAP_GUARD = tl.constexpr(WRAP_GUARD_BYTES)
 
@@ -238,115 +236,32 @@ def trellis_fp16x2_gemv_kernel(
             )
 
 
-def try_launch_a16_fp16(
-    input_2d: torch.Tensor,
+def launch_a16_fp16(
+    x_f16: torch.Tensor,
+    x_scales: torch.Tensor,
     bitstreams: torch.Tensor,
     block_scales: torch.Tensor,
-    scale: torch.Tensor,
+    row_scale: torch.Tensor,
     row_widths: torch.Tensor | None,
     bias: torch.Tensor | None,
-    output: torch.Tensor,
+    out_target: torch.Tensor,
     *,
-    block_size: int,
-    group_size: int,
-    target: AcceleratorTarget,
+    launch: Fp16GemvLaunch,
+    schedule: Rdna4Fp16GemvSchedule,
 ) -> bool:
-    """Launch RDNA4 FP16x2 continuous A16 GEMV when eligible; return False to fall back."""
-    if (
-        input_2d.ndim != 2
-        or output.ndim != 2
-        or input_2d.dtype not in (torch.float16, torch.bfloat16)
-        or output.dtype != input_2d.dtype
-        or bitstreams.dtype != torch.uint8
-        or block_scales.dtype != torch.uint8
-        or scale.dtype != torch.float32
-        or not input_2d.is_contiguous()
-        or not bitstreams.is_contiguous()
-        or not block_scales.is_contiguous()
-        or not scale.is_contiguous()
-        or not output.is_contiguous()
-        or bitstreams.data_ptr() % 4 != 0
-        or bitstreams.numel() < 4
-        or bitstreams.numel() % 4 != 0
-    ):
+    """Launch RDNA4 FP16x2 continuous A16 GEMV when aligned; return False to fall back."""
+    if bitstreams.data_ptr() % 4 != 0 or x_f16.data_ptr() % 4 != 0:
         return False
 
-    rows, in_features = input_2d.shape
-    out_features, blocks_per_row = block_scales.shape
-    variable_rows = row_widths is not None
-    if (
-        in_features != blocks_per_row * block_size
-        or output.shape != (rows, out_features)
-        or scale.numel() != out_features
-        or (
-            bias is not None
-            and (
-                bias.ndim != 1
-                or bias.shape[0] != out_features
-                or not bias.is_contiguous()
-                or bias.dtype not in TRITON_FLOAT_POINTER_TYPES
-            )
-        )
-    ):
-        return False
-    if row_widths is None:
-        if bitstreams.ndim != 3 or bitstreams.shape[:2] != (out_features, blocks_per_row):
-            return False
-        layout = TrellisLayout.from_storage(block_size, bitstreams.shape[2])
-        bytes_per_block = layout.bytes_per_block
-        step_bits = layout.step_bits
-        num_wide_steps = layout.num_wide_steps
-        needs_w2 = layout.block_bits > 5 * layout.block_size
-    else:
-        if (
-            bitstreams.ndim != 1
-            or row_widths.ndim != 1
-            or row_widths.shape[0] != out_features
-            or row_widths.dtype != torch.uint8
-            or not row_widths.is_contiguous()
-        ):
-            return False
-        bytes_per_block = 0
-        step_bits = num_wide_steps = 0
-        needs_w2 = True
-
-    schedule = select_fp16_gemv_schedule(
-        target,
-        device_sm_count(input_2d.device),
-        rows,
-        out_features=out_features,
-        in_features=in_features,
-        block_size=block_size,
-        bytes_per_block=bytes_per_block,
-        input_dtype=input_2d.dtype,
-        variable_rows=variable_rows,
-    )
-    if schedule is None:
-        return False
-
-    tile_steps = triton.next_power_of_2(block_size)
-    exact_pow2 = block_size == tile_steps
+    tile_steps = triton.next_power_of_2(launch.block_size)
+    exact_pow2 = launch.block_size == tile_steps
     is_splitk = schedule.split_k > 1
-    row_scale = scale.reshape(-1)
-    x_f16, x_scales = prepare_fp16_input(
-        input_2d,
-        block_size=block_size,
-        group_size=group_size,
-    )
-    out_target = (
-        torch.empty(
-            (schedule.split_k, rows, out_features),
-            device=input_2d.device,
-            dtype=torch.float32,
-        )
-        if is_splitk
-        else output
-    )
     grid = (
-        triton.cdiv(out_features, schedule.block_n) * triton.cdiv(rows, schedule.block_m),
+        triton.cdiv(launch.out_features, schedule.block_n)
+        * triton.cdiv(launch.rows, schedule.block_m),
         schedule.split_k,
     )
-    with device_context(input_2d.device):
+    with device_context(x_f16.device):
         row_offsets = compute_row_offsets(row_widths) if row_widths is not None else None
         trellis_fp16x2_gemv_kernel[grid](
             x_f16.view(torch.uint32),
@@ -358,40 +273,25 @@ def try_launch_a16_fp16(
             row_widths,
             row_offsets,
             out_target,
-            rows,
-            out_features,
-            blocks_per_row,
+            launch.rows,
+            launch.out_features,
+            launch.blocks_per_row,
             bitstreams.numel() >> 2,
-            block_size,
-            step_bits,
-            num_wide_steps,
-            bytes_per_block >> 2,
+            launch.block_size,
+            launch.step_bits,
+            launch.num_wide_steps,
+            launch.bytes_per_block >> 2,
             schedule.split_k,
             tile_steps=tile_steps,
             exact_pow2=exact_pow2,
             block_m=schedule.block_m,
             block_n=schedule.block_n,
-            variable_rows=variable_rows,
+            variable_rows=launch.variable_rows,
             is_splitk=is_splitk,
-            has_bias=bias is not None,
-            needs_w2=needs_w2,
+            has_bias=launch.has_bias,
+            needs_w2=launch.needs_w2,
             num_warps=schedule.num_warps,
         )
-        if is_splitk:
-            from ..triton import REDUCE_BLOCK_N, trellis_splitk_reduce_kernel  # noqa: PLC0415
-
-            trellis_splitk_reduce_kernel[(triton.cdiv(out_features, REDUCE_BLOCK_N), rows)](
-                out_target,
-                row_scale,
-                bias,
-                output,
-                rows,
-                out_features,
-                schedule.split_k,
-                block_n=REDUCE_BLOCK_N,
-                has_bias=bias is not None,
-                num_warps=4,
-            )
     return True
 
 
@@ -475,6 +375,6 @@ def compile_fp16_gemv(
 
 __all__ = [
     "compile_fp16_gemv",
+    "launch_a16_fp16",
     "trellis_fp16x2_gemv_kernel",
-    "try_launch_a16_fp16",
 ]

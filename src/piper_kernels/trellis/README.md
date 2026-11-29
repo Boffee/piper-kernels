@@ -80,13 +80,18 @@ and bytes `[code_bytes, code_bytes + 3]` duplicate bytes `[0, 3]` so every
      all batches on targets without an optimized ConvRot INT8 W8A8 backend such as CPU
      or SM70, MoE A16, and `ConvRotTrellisTensor.dequantize()`): skips per-weight
      INT8 rounding and accumulates `x_t · n_t` per block before multiplying once
-     by `fp32(M_b)` and applying `scale`. On AMD RDNA4 (`gfx1200`/`gfx1201`) with
-     16-bit inputs (`fp16`/`bf16`, `block_size >= 16` and `block_size % 4 == 0`),
-     linear A16 GEMV (`M <= 4`) and MoE A16 (`m1` and `batched`, uniform and
-     variable-row) use packed `FP16x2` `0x6400` decoding (`v_sad_u8` +
-     `v_pk_add_f16` + `v_dot2_f32_f16`) with per-block exponent normalization
-     (fusing FP16 block packing after activation/rotation on eligible `down`
-     projections).
+     by `fp32(M_b)` and applying `scale`. On eligible uniform NVIDIA SM12x workloads
+     with 16-bit inputs (`fp16`/`bf16`, `block_size` in `(64, 128, 192, 256)`),
+     linear A16 GEMV (`M <= 4`) runs a zero-SMEM Gluon `FP16x2` kernel using
+     warp-cooperative `shfl.sync.idx.b32` bitstream decode, `dp4a.u32.u32` `0x6400`
+     unbiasing, `fma.rn.f16x2` inner products over packed `x` (`uint64`), 1-subtile/pair
+     bitstream prefetch, and Split-K reduction when beneficial. On AMD RDNA4
+     (`gfx1200`/`gfx1201`) with 16-bit inputs (`fp16`/`bf16`, `block_size >= 16` and
+     `block_size % 4 == 0`), linear A16 GEMV (`M <= 4`) and MoE A16 (`m1` and
+     `batched`, uniform and variable-row) use packed `FP16x2` `0x6400` decoding
+     (`v_sad_u8` + `v_pk_add_f16` + `v_dot2_f32_f16`) with per-block exponent
+     normalization (fusing FP16 block packing after activation/rotation on eligible
+     `down` projections).
    - **Prescaled rounded INT8** (large-batch W8A8 linear with an INT8 backend at
      `M >= 5`, MoE prefill, and `ConvRotInt8Tensor.from_trellis` /
      `copy_from_trellis_`):

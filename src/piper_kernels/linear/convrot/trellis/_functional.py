@@ -30,10 +30,12 @@ def convrot_trellis_linear(
     the boundary without host readbacks. Small batches (``M <= 4``) and targets
     without an optimized ConvRot INT8 W8A8 backend run continuous block-scaled
     accumulation (via fused ``FP16x2`` ``v_dot2_f32_f16`` GEMV on RDNA4 for 16-bit
-    inputs or FP32 GEMV otherwise); larger batches with an INT8 backend run either
-    fused Gluon W8A8 tensor-core kernels directly from Trellis bitstreams (on
-    eligible uniform NVIDIA SM12x and AMD RDNA4 workloads) or chunked scratch-decoded
-    ConvRot INT8 W8A8 GEMM.
+    inputs, fused Gluon ``FP16x2`` ``shfl.sync`` GEMV on eligible uniform NVIDIA
+    SM12x ``16-bit`` workloads with ``block_size`` in ``(64, 128, 192, 256)``, or
+    FP32 GEMV otherwise); larger batches with an INT8 backend run either fused Gluon
+    W8A8 tensor-core kernels directly from Trellis bitstreams (on eligible uniform
+    NVIDIA SM12x and AMD RDNA4 workloads) or chunked scratch-decoded ConvRot INT8
+    W8A8 GEMM.
     """
     if not isinstance(input, torch.Tensor) or not isinstance(weight, ConvRotTrellisTensor):
         raise TypeError(
