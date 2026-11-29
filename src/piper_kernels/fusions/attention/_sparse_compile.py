@@ -408,11 +408,7 @@ def valid_sparse_piper_coarse_residual(matched: SparsePiperProjectionMatch) -> b
         and gate.dtype is output.dtype
         and gate.device == output.device
         and gate.stride(-1) == 1
-        and len(gate.shape) == len(output.shape)
-        and all(
-            fx.same_dimension(gate_dim, out_dim)
-            for gate_dim, out_dim in zip(gate.shape, output.shape, strict=True)
-        )
+        and fx.same_shape(gate.shape, output.shape)
         and coarse_scale is not None
         and sparse_key_blocks is not None
         and coarse_key_blocks is not None

@@ -2,6 +2,7 @@
 
 import sys
 from dataclasses import replace
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -18,6 +19,7 @@ from _accelerators import (
 from torch._subclasses.fake_tensor import FakeTensorMode
 
 from piper_kernels import SparsePiperAttention
+from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.attention.kernels.sparse_piper.layout import ValueFormat
 from piper_kernels.attention.sparse_piper_attention import (
     _backend,
@@ -250,6 +252,136 @@ def _prepared_attention(
 
 @pytest.mark.skipif(_backend._score_backend is None, reason="requires Triton import")
 @pytest.mark.parametrize(
+    ("target", "supported"),
+    [
+        (AcceleratorTarget("hip", "gfx1200"), True),
+        (AcceleratorTarget("hip", "gfx1201"), True),
+        (AcceleratorTarget("hip", "gfx1100"), False),
+        (AcceleratorTarget("hip", "gfx942"), False),
+        (AcceleratorTarget("cuda", "sm120"), True),
+        (AcceleratorTarget("cuda", "sm89"), False),
+        (AcceleratorTarget("cuda", "sm80"), False),
+        (AcceleratorTarget("cpu"), False),
+    ],
+)
+def test_score_selection_is_independent_and_uses_operand_target(target, supported):
+    assert _backend._score_backend is not None
+    summary = torch.empty(1, 2, 32, 128)
+    selected = _backend.select_minmax_scores(summary, summary, summary, target=target)
+    if not supported:
+        assert selected is None
+    else:
+        assert isinstance(selected, partial)
+        assert selected.func is _backend._score_backend.minmax_scores
+        schedule = selected.keywords["schedule"]
+        assert isinstance(schedule, _contracts.MinmaxScoreSchedule)
+        assert schedule.lds_only_fences is target.is_amd_hip
+        assert schedule.block_m > 0
+        assert schedule.block_m & (schedule.block_m - 1) == 0
+        assert schedule.block_n > 0
+        assert schedule.block_n & (schedule.block_n - 1) == 0
+        assert schedule.block_k > 0
+        assert 128 % schedule.block_k == 0
+
+
+@pytest.mark.skipif(_backend._score_backend is None, reason="requires Triton import")
+@pytest.mark.parametrize(
+    "target",
+    [AcceleratorTarget("hip", "gfx1201"), AcceleratorTarget("cuda", "sm120")],
+)
+@pytest.mark.parametrize("query_heads_per_kv_head", [1, 3])
+def test_score_selection_accepts_large_query_chunks(target, query_heads_per_kv_head):
+    assert _backend._score_backend is not None
+    primary = torch.empty(1, 2, 17, 128)
+    block_ms = []
+    for query_blocks in (1, 32, 65, 128, 384, 385):
+        query = torch.empty(1, 2 * query_heads_per_kv_head, query_blocks, 128)
+        selected = _backend.select_minmax_scores(query, primary, primary, target=target)
+        assert isinstance(selected, partial)
+        assert selected.func is _backend._score_backend.minmax_scores
+        schedule = selected.keywords["schedule"]
+        assert isinstance(schedule, _contracts.MinmaxScoreSchedule)
+        assert schedule.lds_only_fences is target.is_amd_hip
+        block_ms.append(schedule.block_m)
+    assert block_ms == sorted(block_ms)
+    assert block_ms[-1] > block_ms[0]
+
+
+@pytest.mark.skipif(
+    _backend._route_backend is None or _backend._summary_backend is None,
+    reason="requires Triton import",
+)
+@pytest.mark.parametrize(
+    ("target", "routes_supported", "summaries_supported"),
+    [
+        (AcceleratorTarget("cuda", "sm120"), True, True),
+        (AcceleratorTarget("cuda", "sm89"), True, True),
+        (AcceleratorTarget("cuda", "sm86"), True, True),
+        (AcceleratorTarget("hip", "gfx1200"), True, True),
+        (AcceleratorTarget("hip", "gfx1201"), True, True),
+        (AcceleratorTarget("cuda", "sm121"), False, False),
+        (AcceleratorTarget("cuda", "sm90"), False, False),
+        (AcceleratorTarget("hip", "gfx1100"), False, False),
+        (AcceleratorTarget("hip", "gfx942"), False, False),
+        (AcceleratorTarget("cpu"), False, False),
+        (AcceleratorTarget("xpu"), False, False),
+    ],
+)
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+def test_auxiliary_selection_is_independent_of_attention(
+    target, routes_supported, summaries_supported, dtype
+):
+    assert _backend._route_backend is not None
+    assert _backend._summary_backend is not None
+    query = torch.empty(1, 1, 128, 128, dtype=dtype)
+    routes = torch.empty(1, 2, 1, dtype=torch.uint16)
+    assert _backend.select_route_selector(routes, target=target) is (
+        _backend._route_backend.tiled_radix_select_packed_routes if routes_supported else None
+    )
+    assert _backend.select_sequence_summaries(query, query, target=target) is (
+        _backend._summary_backend.sequence_block_summaries if summaries_supported else None
+    )
+
+
+@pytest.mark.skipif(
+    _backend.preparation is None or _backend._summary_backend is None,
+    reason="requires Triton import",
+)
+def test_fused_operand_preparation_follows_summary_support():
+    sm89 = AcceleratorTarget("cuda", "sm89")
+    query = torch.empty(1, 1, 128, 128, dtype=torch.bfloat16)
+    selected = _backend.use_fused_operand_preparation(
+        query, query, _contracts._MINMAX_ROUTING, target=sm89
+    )
+    assert selected is (_backend.select_sequence_summaries(query, query, target=sm89) is not None)
+    unsupported = torch.empty(1, 1, 128, 32, dtype=torch.bfloat16)
+    assert (
+        _backend.use_fused_operand_preparation(
+            unsupported, unsupported, _contracts._MINMAX_ROUTING, target=sm89
+        )
+        is False
+    )
+
+
+@pytest.mark.skipif(_backend.preparation is None, reason="requires Triton import")
+def test_mean_pool_routing_keeps_the_separate_summary_pass():
+    """Only min/max summaries reduce order-independently, so only they may fuse."""
+    sm89 = AcceleratorTarget("cuda", "sm89")
+    query = torch.empty(1, 1, 128, 128, dtype=torch.bfloat16)
+    assert (
+        _backend.use_fused_operand_preparation(query, query, _contracts._MEAN_ROUTING, target=sm89)
+        is False
+    )
+    assert (
+        _backend.use_fused_operand_preparation(
+            query, query, _contracts._MINMAX_ROUTING, target=sm89
+        )
+        is True
+    )
+
+
+@pytest.mark.skipif(_backend._score_backend is None, reason="requires Triton import")
+@pytest.mark.parametrize(
     "invalid",
     [
         "rank",
@@ -437,8 +569,9 @@ def test_shared_preparation_accepts_empty_routes_and_rejects_negative_counts(hea
         _prepared_attention(head_dim, -1)
 
 
-def test_quantized_unsupported_backend_rejects_before_allocating_routes():
+def test_quantized_unsupported_backend_rejects_before_allocating_routes(monkeypatch):
     arguments = _quantized_context_arguments(device="cpu")
+    monkeypatch.setattr(torch, "tensor", Mock(side_effect=AssertionError("allocated")))
     with pytest.raises(RuntimeError, match="unavailable on cpu"):
         _quantized_dispatch._prepare_quantized_sparse_piper_context(**arguments)
 

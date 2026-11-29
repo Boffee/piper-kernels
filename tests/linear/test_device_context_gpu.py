@@ -2,12 +2,11 @@
 
 import pytest
 import torch
-from _accelerators import ensure_convrot_int8_linear_ops
 
 from piper_kernels import piper_attention, sage_attention_2pp
 from piper_kernels._triton import runtime
 from piper_kernels.gguf import GGUFQuantizationType
-from piper_kernels.linear.convrot.int8 import _backend
+from piper_kernels.linear.convrot.int8 import _backend, _generic
 from piper_kernels.linear.convrot.nvfp4 import triton as convrot_nvfp4
 from piper_kernels.linear.nvfp4 import triton as nvfp4
 from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
@@ -45,9 +44,8 @@ def test_operations_use_operand_device_and_its_current_stream(
         original_stream = torch.cuda.current_stream(execution_device)
         stream = torch.cuda.Stream(device=execution_device)
         with torch.cuda.stream(stream):
-            ensure_convrot_int8_linear_ops()
             value = torch.randn(129, 256, device=execution_device, dtype=torch.bfloat16)
-            qdata, scale = torch.ops.piper_kernels.convrot_int8_prepare_input(value, 256)
+            qdata, scale = _generic.prepare_input(value, 256)
             update = torch.randn_like(value) * 0.01
             mat1, mat2 = value[:, :16].contiguous(), value[:16].contiguous()
             backend = _backend.select_linear_backend(value)
@@ -61,7 +59,7 @@ def test_operations_use_operand_device_and_its_current_stream(
                     )
                     return weight.qdata, weight.scale
                 if operation == "prepare":
-                    return torch.ops.piper_kernels.convrot_int8_prepare_input(value, 256)
+                    return _generic.prepare_input(value, 256)
                 if operation in ("add", "addmm"):
                     output, output_scale = qdata.clone(), scale.clone()
                     weight = ConvRotInt8Tensor.from_quantized(

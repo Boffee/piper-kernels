@@ -1,5 +1,8 @@
 """Generic INT8 math works without tuned accelerator policies or exact cross-device rounding."""
 
+from types import SimpleNamespace
+from unittest.mock import Mock
+
 import pytest
 import torch
 import triton
@@ -7,18 +10,15 @@ from _accelerators import (
     ensure_convrot_int8_linear_ops,
     forbid_device_probes,
     forbid_triton_driver,
-    mock_cuda_target,
     mock_rocm_target,
-    mock_triton_driver,
 )
 from _oracles import apply_activation, rotate_groups
-from torch._subclasses.fake_tensor import FakeTensorMode
-from torch.fx.experimental.proxy_tensor import make_fx
 
-from piper_kernels.linear.convrot.int8 import reference
-from piper_kernels.weights.convrot import triton as rotation_triton
+from piper_kernels.linear.convrot.int8 import _backend, _generic, _ops, reference
+from piper_kernels.linear.convrot.int8._generic import triton as generic_triton
 from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
-from piper_kernels.weights.convrot.int8 import triton as int8_weight_triton
+from piper_kernels.weights.convrot.int8 import _quantization as int8_quantization
+from piper_kernels.weights.convrot.int8 import _update as int8_updates
 
 _DEVICES = [
     "cpu",
@@ -32,35 +32,18 @@ _DEVICES = [
 ]
 
 
-def test_generic_update_selection_does_not_query_architecture(monkeypatch: pytest.MonkeyPatch):
-    ensure_convrot_int8_linear_ops()
+@pytest.mark.parametrize("device", ["cuda", "xpu", "mps", "privateuseone"])
+def test_generic_update_selection_does_not_query_architecture(monkeypatch, device):
+    value = SimpleNamespace(device=torch.device(device), shape=(2, 256), numel=lambda: 512)
+    monkeypatch.setattr(_backend, "_nvidia_backend", None)
+    monkeypatch.setattr(_backend, "_amd_backend", None)
     forbid_device_probes(monkeypatch, "architecture queried")
+    assert int8_updates._use_triton(value)
+    assert _backend.select_preparation_backend(value) is _generic
 
-    cpu_qdata, cpu_scale = torch.ops.piper_kernels.convrot_int8_prepare_input(
-        torch.randn(2, 256), 256
-    )
-    assert cpu_qdata.shape == (2, 256)
-    assert cpu_scale.shape == (2,)
 
-    cpu_weight = ConvRotInt8Tensor.from_hp(torch.randn(2, 256), group_size=256)
-    cpu_weight.add_(torch.ones(2, 256))
-
-    with forbid_triton_driver("fake/generic selection touched Triton"), FakeTensorMode():
-        fake_qdata, fake_scale = torch.ops.piper_kernels.convrot_int8_prepare_input(
-            torch.empty(2, 256, device="cuda:0", dtype=torch.bfloat16), 256
-        )
-        assert fake_qdata.shape == (2, 256)
-        assert fake_scale.shape == (2,)
-
-        qdata = torch.empty(2, 256, device="cuda:0", dtype=torch.int8)
-        scale = torch.empty(2, 1, device="cuda:0")
-        weight = ConvRotInt8Tensor.from_quantized(
-            qdata,
-            scale,
-            group_size=256,
-            logical_dtype=torch.bfloat16,
-        )
-        weight.add_(torch.empty(2, 256, device="cuda:0", dtype=torch.bfloat16))
+def test_generic_package_exports_preparation():
+    assert _generic.__all__ == ["prepare_input"]
 
 
 @pytest.mark.gpu
@@ -79,13 +62,17 @@ def test_rocm_uses_shared_triton_without_a_tuned_backend(monkeypatch: pytest.Mon
 
     value = torch.randn(3, 256, device="cuda", dtype=torch.bfloat16)
     torch.ops.piper_kernels.convrot_int8_prepare_input(value, 256)
-    weight = ConvRotInt8Tensor.from_hp(value, group_size=256)
-    weight.add_(value)
-    weight.addmm_(torch.eye(3, device="cuda", dtype=value.dtype), value)
-
     assert "rotate_groups_kernel" in launched
     assert "quantize_rows_kernel" in launched
+
+    launched.clear()
+    weight = ConvRotInt8Tensor.from_hp(value, group_size=256)
+    launched.clear()
+    weight.add_(value)
     assert "requantize_update_rows_kernel" in launched
+
+    launched.clear()
+    weight.addmm_(torch.eye(3, device="cuda", dtype=value.dtype), value)
     assert any(
         name in ("merge_lora_tiles_kernel", "requantize_update_rows_kernel") for name in launched
     )
@@ -103,41 +90,25 @@ def test_generic_preparation_matches_math_and_preserves_output_storage(
     activation: str | None,
     static: bool,
 ):
-    ensure_convrot_int8_linear_ops()
     torch.manual_seed(975)
     width = 3 * group_size
     raw_width = width * (2 if activation == "swiglu" else 1)
     value = torch.randn(2, 3, raw_width * 2, device=device, dtype=dtype)[..., ::2]
+    q_storage = torch.full((6 * width + 7,), 99, device=device, dtype=torch.int8)
+    s_storage = torch.full((6 + 7,), -99.0, device=device)
+    output = (q_storage[3:-4].reshape(2, 3, width), s_storage[3:-4].reshape(2, 3))
     input_scale = torch.tensor(0.025, device=device) if static else None
-
-    actual = torch.ops.piper_kernels.convrot_int8_prepare_input(
-        value, group_size, activation, input_scale
-    )
+    actual = _generic.prepare_input(value, group_size, activation, input_scale, out=output)
     expected = reference.prepare_input(apply_activation(value, activation), group_size, input_scale)
+    assert actual is output
     assert (actual[0].short() - expected[0].short()).abs().max().item() <= 1
     torch.testing.assert_close(
         actual[1], expected[1], rtol=max(2 * torch.finfo(dtype).eps, 1e-6), atol=1e-7
     )
-
-    if device == "cuda":
-        activated = apply_activation(value, activation).reshape(-1, width).contiguous()
-        rotated = torch.empty_like(activated)
-        rotation_triton.rotate_input(activated, rotated, group_size, num_warps=4)
-        q_storage = torch.full((6 * width + 7,), 99, device=device, dtype=torch.int8)
-        s_storage = torch.full((6 + 7,), -99.0, device=device)
-        q_view = q_storage[3:-4].reshape(6, width)
-        s_view = s_storage[3:-4]
-        int8_weight_triton.quantize_input(
-            rotated,
-            q_view,
-            s_view,
-            input_scale=input_scale,
-            num_warps=4,
-        )
-        assert (q_storage[:3] == 99).all()
-        assert (q_storage[-4:] == 99).all()
-        assert (s_storage[:3] == -99).all()
-        assert (s_storage[-4:] == -99).all()
+    assert (q_storage[:3] == 99).all()
+    assert (q_storage[-4:] == 99).all()
+    assert (s_storage[:3] == -99).all()
+    assert (s_storage[-4:] == -99).all()
 
 
 @pytest.mark.parametrize("device", _DEVICES)
@@ -155,53 +126,23 @@ def test_generic_quantize_dequantize_roundtrip(device, dtype, group_size):
     assert actual.isfinite().all()
 
 
-def test_generic_preparation_custom_op_compiles_without_tuned_backend(monkeypatch):
-    ensure_convrot_int8_linear_ops()
-    cpu_value = torch.randn(3, 768)
-    expected = torch.ops.piper_kernels.convrot_int8_prepare_input(cpu_value, 256)
-    actual = torch.compile(torch.ops.piper_kernels.convrot_int8_prepare_input, fullgraph=True)(
-        cpu_value, 256
-    )
+@pytest.mark.parametrize("device", _DEVICES)
+def test_generic_preparation_custom_op_compiles_without_tuned_backend(monkeypatch, device):
+    monkeypatch.setattr(_backend, "_amd_backend", None)
+    monkeypatch.setattr(_backend, "_nvidia_backend", None)
+    value = torch.randn(3, 768, device=device)
+    expected = _ops.prepare_input(value, 256)
+    actual = torch.compile(_ops.prepare_input, fullgraph=True)(value, 256)
     for a, b in zip(actual, expected, strict=True):
         torch.testing.assert_close(a, b, rtol=0, atol=0)
-
-    for backend, arch in (("cuda", 70), ("hip", "gfx1036")):
-        torch._dynamo.reset()
-        if backend == "cuda":
-            mock_cuda_target(monkeypatch, (7, 0))
-        else:
-            mock_rocm_target(monkeypatch, arch)
-        mock_triton_driver(monkeypatch, backend=backend, arch=arch)
-        with FakeTensorMode():
-            fake_value = torch.empty(3, 768, device="cuda:0")
-            traced = make_fx(lambda x: torch.ops.piper_kernels.convrot_int8_prepare_input(x, 256))(
-                fake_value
-            )
-            assert torch.ops.piper_kernels.convrot_int8_prepare_input.default in {
-                node.target for node in traced.graph.nodes
-            }
-            compiled_qdata, compiled_scale = torch.compile(
-                lambda x: torch.ops.piper_kernels.convrot_int8_prepare_input(x, 256),
-                backend="aot_eager",
-                fullgraph=True,
-            )(fake_value)
-            assert compiled_qdata.shape == (3, 768)
-            assert compiled_qdata.dtype is torch.int8
-            assert compiled_scale.shape == (3,)
-            assert compiled_scale.dtype is torch.float32
 
 
 @pytest.mark.parametrize("device", _DEVICES)
 def test_wide_generic_preparation_uses_bounded_fallback(monkeypatch, device):
-    ensure_convrot_int8_linear_ops()
+    unsupported = Mock(side_effect=AssertionError("wide row launched Triton"))
+    monkeypatch.setattr(generic_triton, "prepare_input", unsupported)
     value = torch.randn(2, 32768, device=device, dtype=torch.bfloat16)
-    if device == "cuda":
-        if torch.version.hip is not None:
-            mock_rocm_target(monkeypatch, "gfx1036")
-        else:
-            mock_cuda_target(monkeypatch, (7, 0))
-    with forbid_triton_driver("wide generic preparation touched Triton"):
-        actual = torch.ops.piper_kernels.convrot_int8_prepare_input(value, 256)
+    actual = _generic.prepare_input(value, 256)
     expected = reference.prepare_input(value, 256)
     for a, b in zip(actual, expected, strict=True):
         torch.testing.assert_close(a, b, rtol=0, atol=0)
@@ -233,23 +174,23 @@ def test_wide_nvidia_preparation_uses_split_triton_fallback(monkeypatch):
 @pytest.mark.parametrize("shape", [(0, 256), (2, 0)])
 @pytest.mark.parametrize("static", [False, True])
 def test_empty_preparation_does_not_launch(monkeypatch, shape, static):
-    ensure_convrot_int8_linear_ops()
     input_scale = torch.tensor(0.02) if static else None
-    qdata, scale = torch.ops.piper_kernels.convrot_int8_prepare_input(
-        torch.empty(shape), 256, None, input_scale
-    )
+    qdata, scale = _generic.prepare_input(torch.empty(shape), 256, input_scale=input_scale)
     assert qdata.shape == shape
     assert scale.shape == shape[:-1]
     assert (scale == (0.02 if static else 1e-30)).all()
 
+    out = (torch.empty(0, 64, dtype=torch.int8), torch.empty(0))
     forbid_device_probes(monkeypatch, "empty GPU preparation queried hardware")
-    with forbid_triton_driver("empty GPU preparation touched Triton"), FakeTensorMode():
-        cuda_scale = torch.empty((), device="cuda:0") if static else None
-        cuda_qdata, cuda_row_scale = torch.ops.piper_kernels.convrot_int8_prepare_input(
-            torch.empty(shape, device="cuda:0"), 256, None, cuda_scale
-        )
-        assert cuda_qdata.shape == shape
-        assert cuda_row_scale.shape == shape[:-1]
+    with forbid_triton_driver("empty GPU preparation touched Triton"):
+        assert generic_triton.prepare_input(torch.empty(0, 64), 16, out=out) is out
+
+
+def test_generic_preparation_rejects_incompatible_outputs():
+    value = torch.ones(2, 32)
+    output = (torch.empty(2, 64, dtype=torch.int8)[:, ::2], torch.empty(2))
+    with pytest.raises(ValueError, match="output storage is incompatible"):
+        _generic.prepare_input(value, 16, out=output)
 
 
 def test_generic_preparation_rejects_invalid_group_size():
@@ -262,13 +203,11 @@ def test_generic_preparation_rejects_invalid_group_size():
 @pytest.mark.parametrize("magnitude", [0.0, 1e-6, 1e-31])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
 def test_generic_preparation_zero_and_tiny_scales(device, magnitude, dtype):
-    ensure_convrot_int8_linear_ops()
     value = torch.zeros(2, 256, device=device, dtype=dtype)
     value[:, 0] = magnitude
-    qdata, scale = torch.ops.piper_kernels.convrot_int8_prepare_input(value, 256)
+    qdata, scale = _generic.prepare_input(value, 256)
     rotated = rotate_groups(value.float(), 256)
-    expected_scale = (rotated.abs().amax(dim=-1, keepdim=True) / 127.0).clamp(min=1e-30)
-    expected_qdata = (rotated / expected_scale).round().clamp(-128, 127).to(torch.int8)
+    expected_qdata, expected_scale = int8_quantization.dynamic_quantize_rows(rotated)
     expected_scale = expected_scale.squeeze(-1)
     assert torch.equal(qdata, expected_qdata)
     torch.testing.assert_close(scale, expected_scale, rtol=1e-6, atol=0)

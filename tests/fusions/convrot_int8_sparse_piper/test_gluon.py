@@ -1,34 +1,34 @@
 """NVIDIA projects D128 heads with Gluon kernels and other shapes with the Triton launchers."""
 
+from contextlib import nullcontext
 from dataclasses import replace
+from unittest.mock import MagicMock, Mock
 
 import pytest
 import torch
 import triton
-from _accelerators import (
-    exact_sm120_available,
-    forbid_device_probes,
-    forbid_triton_driver,
-    mock_cuda_target,
-)
+from _accelerators import exact_sm120_available, mock_cuda_target
 from _nvidia_resources import PROJECTION_SPILL_STORE_BUDGET_BYTES, compile_with_spill_stores
 from torch._subclasses.fake_tensor import FakeTensorMode
 from triton.backends.compiler import GPUTarget
 from triton.experimental.gluon import language as gl
 from triton.experimental.gluon._runtime import GluonASTSource
 
+from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.attention.kernels.sparse_piper.layout import (
     ValueFormat,
     padded_sequence_length,
 )
 from piper_kernels.fusions.convrot_int8_sparse_piper import key, query, value
 from piper_kernels.fusions.convrot_int8_sparse_piper import triton as projection
-from piper_kernels.fusions.convrot_int8_sparse_piper._nvidia import gluon
+from piper_kernels.fusions.convrot_int8_sparse_piper._nvidia import gluon, policy
+from piper_kernels.linear.convrot.int8._nvidia import gluon_tma
 
 from ._reference import reconstruct_key_center
 
 _ = (key, query, value)
 
+_SM120_TARGET = AcceleratorTarget("cuda", "sm120")
 _MEAN_ROUTING = 1
 _MINMAX_ROUTING = 0
 _CUDA_ARCHS = [(8, 0), (8, 6), (8, 9), (12, 0)]
@@ -267,27 +267,43 @@ def test_public_sparse_ops_dispatch_gluon_and_tail_launches_on_hardware(
 
 
 @pytest.mark.parametrize("operation", ["query", "key", "value"])
-def test_public_sparse_ops_skip_empty_batches_without_device_or_driver_calls(
-    monkeypatch, operation
-):
-    forbid_device_probes(monkeypatch, "empty sparse projection inspected hardware")
-    with forbid_triton_driver("empty sparse projection launched GPU driver"), FakeTensorMode():
-        operands = _operands("cuda:0", batch=0, sequence=128)
-        if operation == "query":
-            out = torch.ops.piper_kernels.convrot_int8_sparse_piper_project_query.default(
-                *operands, 1e-5, 128**-0.5, _MINMAX_ROUTING, head_dim=128
-            )
-            assert out[0].shape == (0, 3, 128, 128)
-        elif operation == "key":
-            out = torch.ops.piper_kernels.convrot_int8_sparse_piper_project_key.default(
-                *operands, 1e-5, _MINMAX_ROUTING, head_dim=128
-            )
-            assert out[0].shape == (0, 3, 128, 128)
-        else:
-            out = torch.ops.piper_kernels.convrot_int8_sparse_piper_project_value.default(
-                *operands[:4], head_dim=128, value_format=int(ValueFormat.TRANSPOSED)
-            )
-            assert out[0].shape == (0, 3, 128, 128)
+def test_sm120_tma_launches_use_descriptors_and_skip_empty_batches(monkeypatch, operation):
+    function = getattr(gluon, f"_{operation}_kernel")
+    kernel = MagicMock()
+    monkeypatch.setattr(gluon, function.__name__, kernel)
+    monkeypatch.setattr(torch.cuda, "device", lambda _device=None: nullcontext())
+    descriptors = [object(), object()]
+    descriptor_builder = Mock(side_effect=descriptors)
+    monkeypatch.setattr(gluon_tma, "build_matrix_descriptor", descriptor_builder)
+    tma_plan = policy.select_execution_plan(
+        _SM120_TARGET,
+        operation=operation,
+        input_features=256,
+        head_dim=128,
+        rotary_dim=96,
+        operands_aligned=True,
+    )
+    assert tma_plan.kernel == "gluon_tma"
+    with FakeTensorMode():
+        operands = _operands("cuda:1", batch=1, sequence=128)
+        out = _outputs(operation, "cuda:1", storage=128, batch=1)
+        _launch(gluon, operation, operands, out, window=(0, 128), execution_plan=tma_plan)
+    assert descriptor_builder.call_count == 2
+    kernel.__getitem__.return_value.assert_called_once()
+    call = kernel.__getitem__.return_value.call_args
+    assert call.args[0] is descriptors[0]
+    assert call.args[2] is descriptors[1]
+
+    descriptor_builder.reset_mock()
+    kernel.reset_mock()
+    with FakeTensorMode():
+        empty_operands = _operands("cuda:1", batch=0, sequence=128)
+        empty_out = _outputs(operation, "cuda:1", storage=128, batch=0)
+        _launch(
+            gluon, operation, empty_operands, empty_out, window=(0, 128), execution_plan=tma_plan
+        )
+    descriptor_builder.assert_not_called()
+    kernel.__getitem__.assert_not_called()
 
 
 # Register allocation depends on the specialized input width, and small widths can

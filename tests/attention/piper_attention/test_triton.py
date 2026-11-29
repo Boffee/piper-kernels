@@ -2,7 +2,7 @@
 
 import math
 from dataclasses import replace
-from typing import Literal
+from typing import Any, Literal
 
 import pytest
 import torch
@@ -403,14 +403,14 @@ def test_gluon_kernel_matches_triton_recurrence(
 
 
 def test_gluon_ragged_lengths_reuse_one_specialization() -> None:
-    compiles: list[str] = []
-    previous = triton.knobs.compilation.listener
+    launched: list[Any] = []
 
-    def listener(*, src, metadata, metadata_group, times, cache_hit) -> None:
-        if src.fn.__name__ == "_dense_piper_attention_kernel":
-            compiles.append(metadata["hash"])
+    def record_launch(metadata: Any) -> None:
+        info = metadata.get()
+        if info.get("name") == "_dense_piper_attention_kernel":
+            launched.append(info["function"])
 
-    triton.knobs.compilation.listener = listener
+    triton.knobs.runtime.launch_enter_hook.add(record_launch)
     try:
         with torch.no_grad():
             for query_length, key_length in ((1, 1), (63, 63), (64, 64), (193, 193), (320, 320)):
@@ -418,32 +418,36 @@ def test_gluon_ragged_lengths_reuse_one_specialization() -> None:
                 key = torch.randn(1, 2, key_length, 64, device="cuda", dtype=torch.bfloat16)
                 gluon_plan, _ = _sm89_plans(query, True)
                 _run_piper_attention(query, key, key, 0.125, True, execution_plan=gluon_plan)
+            torch.cuda.synchronize()
     finally:
-        triton.knobs.compilation.listener = previous
+        triton.knobs.runtime.launch_enter_hook.remove(record_launch)
 
-    assert len(set(compiles)) <= 1
+    assert len(launched) == 5
+    assert len(set(launched)) == 1
 
 
 @pytest.mark.gpu
 @pytest.mark.skipif(not _piper_gpu_available(), reason="requires NVIDIA mixed-sign MMA")
 def test_triton_sequence_lengths_reuse_one_specialization() -> None:
-    compiles: list[str] = []
-    previous = triton.knobs.compilation.listener
+    launched: list[Any] = []
 
-    def listener(*, src, metadata, metadata_group, times, cache_hit) -> None:
-        if src.fn.__name__ in ("_piper_attention_kernel", "_dense_piper_attention_kernel"):
-            compiles.append(metadata["hash"])
+    def record_launch(metadata: Any) -> None:
+        info = metadata.get()
+        if info.get("name") in ("_piper_attention_kernel", "_dense_piper_attention_kernel"):
+            launched.append(info["function"])
 
-    triton.knobs.compilation.listener = listener
+    triton.knobs.runtime.launch_enter_hook.add(record_launch)
     try:
         with torch.no_grad():
             for sequence in (65, 193, 257):
                 query = torch.randn(1, 2, sequence, 128, device="cuda", dtype=torch.bfloat16)
                 piper_attention(query, query, query)
+            torch.cuda.synchronize()
     finally:
-        triton.knobs.compilation.listener = previous
+        triton.knobs.runtime.launch_enter_hook.remove(record_launch)
 
-    assert len(set(compiles)) <= 1
+    assert len(launched) == 3
+    assert len(set(launched)) == 1
 
 
 @gluon.jit
@@ -1002,6 +1006,7 @@ def test_context_reused_with_new_queries_and_caller_outputs(head_dim, dtype, is_
         finally:
             triton.knobs.runtime.launch_enter_hook.remove(_record_launch)
 
+        assert launched
         assert all("key" not in name and "value" not in name for name in launched), (
             f"unexpected KV preparation launches: {launched}"
         )

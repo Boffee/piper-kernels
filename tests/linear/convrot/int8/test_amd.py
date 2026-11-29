@@ -3,7 +3,6 @@
 import sys
 from dataclasses import replace
 from types import SimpleNamespace
-from unittest.mock import Mock
 
 import pytest
 import torch
@@ -16,17 +15,15 @@ from _accelerators import (
 )
 from _compile_capture import TargetCapturePass
 from _oracles import apply_activation, dynamic_quantize_rows, rotate_groups
-from gguf_format._fixtures import finite_packed
-from torch._subclasses.fake_tensor import FakeTensorMode
-from torch.utils._python_dispatch import TorchDispatchMode
 
 from piper_kernels import compile_options
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.gguf import GGUFQuantizationType
 from piper_kernels.linear.convrot import convrot_int8_linear
-from piper_kernels.linear.convrot.int8 import _backend, reference
+from piper_kernels.linear.convrot.int8 import _backend, _generic, reference
 from piper_kernels.linear.convrot.int8._amd import policy
 from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
+from piper_kernels.weights.convrot.int8 import _gguf as int8_gguf
+from piper_kernels.weights.convrot.int8 import _update as int8_updates
 from piper_kernels.weights.convrot.int8 import triton as int8_weight_triton
 
 pytestmark = pytest.mark.skipif(
@@ -48,13 +45,8 @@ def test_amd_selection_and_independent_auxiliary_support(monkeypatch, architectu
     value = SimpleNamespace(device=torch.device("cuda"), shape=(2, 256), numel=lambda: 512)
     supported = platform in ("linux", "win32")
     assert (_backend.select_linear_backend(value) is not None) is supported
-    converted = Mock()
-    monkeypatch.setattr(int8_weight_triton, "convert_gguf_out", converted)
-    packed_ref = finite_packed(GGUFQuantizationType.Q4_K)
-    with FakeTensorMode():
-        packed = torch.empty(packed_ref.shape, device="cuda:0", dtype=packed_ref.dtype)
-        ConvRotInt8Tensor.from_gguf(packed, quant_type=GGUFQuantizationType.Q4_K, group_size=64)
-    converted.assert_called_once()
+    assert int8_updates._use_triton(value)
+    assert int8_gguf.select_gguf_converter(value) is int8_weight_triton.convert_gguf_out
 
 
 @pytest.mark.parametrize(
@@ -74,38 +66,12 @@ def test_amd_policy_rejects_unvalidated_targets(target):
 
 
 def test_amd_missing_runtime_falls_back(monkeypatch):
-    ensure_convrot_int8_linear_ops()
-    mock_rocm_target(monkeypatch, "gfx1036")
-    mock_triton_driver(monkeypatch, backend="hip", arch="gfx1036")
+    monkeypatch.setattr(_backend, "_amd_backend", None)
+    mock_rocm_target(monkeypatch, "gfx1201")
     value = SimpleNamespace(device=torch.device("cuda"), shape=(2, 256), numel=lambda: 512)
     assert _backend.select_linear_backend(value) is None
-    prep_backend = _backend.select_preparation_backend(value)
-    assert prep_backend is not None
-    assert prep_backend is not _backend.select_linear_backend_for_target(
-        AcceleratorTarget("hip", "gfx1201")
-    )
-    dispatched: list[object] = []
-
-    class RecordOps(TorchDispatchMode):
-        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
-            dispatched.append(func)
-            return func(*args, **(kwargs or {}))
-
-    with FakeTensorMode(), RecordOps():
-        qdata, scale = torch.ops.piper_kernels.convrot_int8_prepare_input(
-            torch.empty(2, 256, device="cuda:0", dtype=torch.bfloat16), 256
-        )
-        assert qdata.shape == (2, 256)
-        assert scale.shape == (2,)
-        weight = ConvRotInt8Tensor.from_quantized(
-            torch.empty(2, 256, device="cuda:0", dtype=torch.int8),
-            torch.empty(2, 1, device="cuda:0"),
-            group_size=256,
-            logical_dtype=torch.bfloat16,
-        )
-        weight.add_(torch.empty(2, 256, device="cuda:0", dtype=torch.bfloat16))
-    assert torch.ops.piper_kernels.convrot_int8_prepare_input.default in dispatched
-    assert torch.ops.piper_kernels.convrot_int8_add_.default in dispatched
+    assert _backend.select_preparation_backend(value) is _generic
+    assert int8_updates._use_triton(value)
 
 
 @pytest.mark.parametrize("width", [256, 2048, 4096, 5376, 8192, 9216, 12288, 16384, 32768])

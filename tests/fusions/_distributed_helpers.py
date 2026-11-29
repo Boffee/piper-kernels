@@ -32,7 +32,9 @@ from piper_kernels import (
     piper_attention,
     sparse_piper_coarse_residual,
 )
+from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.attention.kernels.sparse_piper.layout import ValueFormat
+from piper_kernels.attention.piper_attention._quantized_dispatch import select_qk_quantization
 from piper_kernels.fusions import residual_updates
 from piper_kernels.fusions.convrot_int8_piper import output as dense_output
 from piper_kernels.fusions.convrot_int8_sparse_piper import output as sparse_output
@@ -110,9 +112,7 @@ def rel_l2(actual: torch.Tensor, expected: torch.Tensor) -> float:
 
 def qk_quantization(device: torch.device) -> str:
     """Return the dense quantized attention Q/K scale granularity for ``device``."""
-    if torch.version.hip is not None or torch.cuda.get_device_capability(device) < (8, 9):
-        return "per_warp"
-    return "per_thread"
+    return select_qk_quantization(AcceleratorTarget.from_device(device))
 
 
 def sparse_value_format() -> ValueFormat:

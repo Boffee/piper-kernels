@@ -173,6 +173,16 @@ def test_distributed_output_validation_and_fake() -> None:
             output_op(*valid_args[4:], comm_group_size=1, comm_group_name="tp_0")
         with pytest.raises(ValueError, match="comm_group_size >= 2"):
             output_op(*valid_args[4:], comm_group_size=True, comm_group_name="tp_0")
+        with pytest.raises((TypeError, RuntimeError)):
+            output_op(*valid_args[4:], comm_group_size=2, comm_group_name=123)  # type: ignore[arg-type]
+        with pytest.raises(TypeError, match="string comm_group_name"):
+            sparse_output._projected_query_attention_output_op_fake(
+                *valid_args[4:],
+                comm_group_size=2,
+                comm_group_name=123,  # type: ignore[arg-type]
+            )
+        with pytest.raises(ValueError, match="both comm_group_size and comm_group_name"):
+            output_op(*valid_args[4:], comm_group_size=2, comm_group_name=None)
         odd_args, _ = _make_distributed_output_meta_args(seq=131, local_seq=64)
         with pytest.raises(ValueError, match="divide evenly"):
             residual_op(*odd_args, **comm_kw)

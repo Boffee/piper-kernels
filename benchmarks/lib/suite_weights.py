@@ -3,10 +3,9 @@
 from __future__ import annotations
 
 import importlib.util
-import uuid
 from collections.abc import Callable
 from functools import partial
-from typing import Any, Literal, cast
+from typing import Literal, cast
 
 import torch
 from torch.nn import functional as F  # noqa: N812
@@ -230,87 +229,79 @@ def _int8_ffn_reference(
     )
 
 
-class _FFNModule(torch.nn.Module):
-    def __init__(self, weights: list[torch.Tensor], activation: str) -> None:
-        super().__init__()
-        self.activation = activation
-        self.weights = torch.nn.ParameterList(
-            [torch.nn.Parameter(weight, requires_grad=False) for weight in weights]
-        )
-
-    def forward(self, source: torch.Tensor) -> torch.Tensor:
-        up = F.linear(source, self.weights[0])
-        activated = (
-            F.gelu(up, approximate="tanh")
-            if self.activation == "gelu"
-            else up * F.silu(F.linear(source, self.weights[1]))
-        )
-        return F.linear(activated, self.weights[-1])
-
-
 def _ffn_launch(
     source: torch.Tensor,
     weights: list[torch.Tensor],
     case: FFNCase,
     format_name: WeightFormat,
 ) -> tuple[Callable[[], torch.Tensor], int | None]:
-    model = _FFNModule(weights, case.activation).eval()
     if format_name == "torch":
-        return partial(model, source), None
 
-    from torch._inductor.custom_graph_pass import CustomInferenceAwareGraphPass
-
-    from piper_kernels import compile_options
-    from piper_kernels.compiler import bind_arguments
-
-    class _CaptureFFNFusion(CustomInferenceAwareGraphPass):
-        def __init__(self) -> None:
-            prefix = (
-                "piper_kernels.convrot_int8"
-                if format_name == "convrot_int8"
-                else "piper_kernels.nvfp4"
+        def run() -> torch.Tensor:
+            up = F.linear(source, weights[0])
+            activated = (
+                F.gelu(up, approximate="tanh")
+                if case.activation == "gelu"
+                else up * F.silu(F.linear(source, weights[1]))
             )
-            self.ffn_target = f"{prefix}_ffn.default"
-            self.linear_target = f"{prefix}_linear.default"
-            self.calls = 0
-            self.targets: list[str] = []
-            self.chunk_rows: int | None = None
-            self._uuid = uuid.uuid4().bytes
+            return F.linear(activated, weights[-1])
 
-        def __call__(self, graph: torch.fx.Graph, is_inference: bool) -> None:
-            assert is_inference
-            self.calls += 1
-            self.targets = [str(node.target) for node in graph.nodes if node.op == "call_function"]
-            for node in graph.nodes:
-                if str(node.target) != self.ffn_target:
-                    continue
-                bound = bind_arguments(node)
-                assert bound is not None
-                rows = bound["chunk_rows"]
-                assert isinstance(rows, int)
-                self.chunk_rows = rows
+        return run, None
+    activation_fn = "gelu_tanh" if case.activation == "gelu" else "swiglu"
+    if format_name == "convrot_int8":
+        from piper_kernels.fusions.ffn import _convrot_int8 as int8_ffn
+        from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
 
-        def uuid(self) -> bytes:
-            return self._uuid
+        packed = [cast(ConvRotInt8Tensor, weight) for weight in weights]
+        linears = tuple(
+            int8_ffn.LinearOperands(weight.qdata, weight.scale, None, weight.group_size, None)
+            for weight in packed
+        )
+        chunk_rows = int8_ffn.default_chunk_rows(
+            source, packed[0].qdata, packed[-1].qdata, activation_fn, adds_residual=False
+        )
+        return partial(
+            int8_ffn.run_chunked_ffn,
+            source,
+            linears[:-1],
+            linears[-1],
+            activation_fn,
+            chunk_rows,
+        ), chunk_rows
 
-        def check(self) -> None:
-            assert self.calls == 1, f"expected one compiled graph, got {self.calls}"
-            assert self.targets.count(self.ffn_target) == 1, self.targets
-            assert self.linear_target not in self.targets, self.targets
-            assert self.chunk_rows is not None
+    from piper_kernels.fusions.ffn import _nvfp4 as nvfp4_ffn
+    from piper_kernels.weights.convrot.nvfp4 import ConvRotNVFP4Tensor
+    from piper_kernels.weights.nvfp4 import PiperNVFP4Tensor
 
-    capture = _CaptureFFNFusion()
-    options = compile_options(ffn=True)
-    passes = options["post_grad_custom_pre_pass"]
-    assert isinstance(passes, tuple)
-    options["post_grad_custom_pre_pass"] = (*passes, capture)
-    torch.compiler.reset()
-    compiled = torch.compile(model, fullgraph=True, options=cast(Any, options))
-    run = partial(compiled, source)
-    warmup = run()
-    del warmup
-    capture.check()
-    return run, capture.chunk_rows
+    nv_weights = [cast(PiperNVFP4Tensor, weight) for weight in weights]
+    groups = [
+        cast(ConvRotNVFP4Tensor, weight).group_size if format_name == "convrot_nvfp4" else None
+        for weight in nv_weights
+    ]
+    nv_linears = tuple(
+        nvfp4_ffn.LinearOperands(
+            weight.qdata,
+            weight.scale,
+            weight.per_tensor_scale,
+            None,
+            None,
+            True,
+            group,
+            weight.high_first,
+        )
+        for weight, group in zip(nv_weights, groups, strict=True)
+    )
+    chunk_rows = nvfp4_ffn.default_chunk_rows(
+        source, nv_weights[0].qdata, nv_weights[-1].qdata, activation_fn, adds_residual=False
+    )
+    return partial(
+        nvfp4_ffn.run_chunked_ffn,
+        source,
+        nv_linears[:-1],
+        nv_linears[-1],
+        activation_fn,
+        chunk_rows,
+    ), chunk_rows
 
 
 def _ffn(case: FFNCase, device: torch.device, format_name: WeightFormat) -> Operation:
@@ -367,7 +358,6 @@ def _ffn(case: FFNCase, device: torch.device, format_name: WeightFormat) -> Oper
             if format_name.startswith("convrot")
             else None,
             "chunk_rows": chunk_rows,
-            "compiled": format_name != "torch",
             "bias": False,
         },
     )

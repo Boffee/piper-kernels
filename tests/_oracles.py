@@ -39,7 +39,9 @@ def rotate_groups(tensor: torch.Tensor, group_size: int) -> torch.Tensor:
     while hadamard.shape[0] < group_size:
         hadamard = torch.kron(hadamard, h4)
     hadamard = hadamard / (group_size**0.5)
-    return (tensor.reshape(*tensor.shape[:-1], -1, group_size) @ hadamard).reshape_as(tensor)
+    return (
+        tensor.reshape(*tensor.shape[:-1], tensor.shape[-1] // group_size, group_size) @ hadamard
+    ).reshape_as(tensor)
 
 
 def apply_activation(
@@ -48,16 +50,17 @@ def apply_activation(
     *,
     dtype: torch.dtype | None = None,
 ) -> torch.Tensor:
-    """Apply supported input activation functions in FP32 and cast to ``dtype``."""
-    target_dtype = value.dtype if dtype is None else dtype
+    """Apply supported input activation functions in FP32 and cast to ``dtype`` if given."""
     if activation is None:
-        return value.to(target_dtype)
+        return value if dtype is None else value.to(dtype)
     if activation == "gelu_tanh":
-        return F.gelu(value.float(), approximate="tanh").to(target_dtype)
-    if activation == "swiglu":
+        result = F.gelu(value.float(), approximate="tanh")
+    elif activation == "swiglu":
         first, gate = value.float().chunk(2, dim=-1)
-        return (first * F.silu(gate)).to(target_dtype)
-    raise ValueError(f"unsupported activation: {activation}")
+        result = first * F.silu(gate)
+    else:
+        raise ValueError(f"unsupported activation: {activation}")
+    return result if dtype is None else result.to(dtype)
 
 
 def dynamic_quantize_rows(value: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:

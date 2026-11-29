@@ -2,7 +2,7 @@
 
 import sys
 from dataclasses import replace
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from unittest.mock import MagicMock, Mock, call
 
 import pytest
@@ -14,11 +14,11 @@ from torch.utils._python_dispatch import TorchDispatchMode
 
 from piper_kernels import _residual
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.gguf import GGUFQuantizationType
 from piper_kernels.linear.convrot import convrot_int8_linear
-from piper_kernels.linear.convrot.int8 import _backend
+from piper_kernels.linear.convrot.int8 import _backend, _functional
 from piper_kernels.linear.convrot.int8 import triton as linear_triton
-from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
+from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor, _update
+from piper_kernels.weights.convrot.int8 import _gguf as int8_gguf
 from piper_kernels.weights.convrot.int8 import triton as int8_weight_triton
 
 nvidia = _backend._nvidia_backend
@@ -359,40 +359,14 @@ def test_sm120_large_residual_launches_tma_or_falls_back_when_unaligned(monkeypa
 
 
 def test_auxiliary_operations_keep_their_own_support_rules(monkeypatch):
-    _ensure_convrot_int8_update_ops()
     forbid_device_probes(monkeypatch, "capability probe")
     mock_triton_driver(monkeypatch, backend="cuda", arch=120)
-    converter = Mock()
-    monkeypatch.setattr(int8_weight_triton, "convert_gguf_out", converter)
-    update_ops: list[object] = []
-
-    class RecordUpdateOp(TorchDispatchMode):
-        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
-            if func is torch.ops.piper_kernels.convrot_int8_add_.default:
-                update_ops.append(args)
-            return func(*args, **(kwargs or {}))
-
-    with FakeTensorMode():
-        gguf_data = torch.empty(2, 272, device="cuda:0", dtype=torch.uint8)
-        ConvRotInt8Tensor.from_gguf(gguf_data, quant_type=GGUFQuantizationType.Q8_0, group_size=256)
-        weight = ConvRotInt8Tensor.from_quantized(
-            torch.zeros(2, 256, device="cuda:0", dtype=torch.int8),
-            torch.ones(2, 1, device="cuda:0"),
-            group_size=256,
-            logical_dtype=torch.bfloat16,
-        )
-        wide_weight = ConvRotInt8Tensor.from_quantized(
-            torch.zeros(2, 16640, device="cuda:0", dtype=torch.int8),
-            torch.ones(2, 1, device="cuda:0"),
-            group_size=256,
-            logical_dtype=torch.bfloat16,
-        )
-        with RecordUpdateOp():
-            weight.add_(torch.empty(2, 256, device="cuda:0", dtype=torch.bfloat16))
-            assert len(update_ops) == 1
-            wide_weight.add_(torch.empty(2, 16640, device="cuda:0", dtype=torch.bfloat16))
-            assert len(update_ops) == 1
-    converter.assert_called_once()
+    value = SimpleNamespace(device=torch.device("cuda"), shape=(2, 256), numel=lambda: 512)
+    wide_value = SimpleNamespace(device=torch.device("cuda"), shape=(2, 16640), numel=lambda: 33280)
+    assert int8_gguf.select_gguf_converter(value) is int8_weight_triton.convert_gguf_out
+    assert int8_gguf.select_gguf_converter(wide_value) is int8_weight_triton.convert_gguf_out
+    assert _update._use_triton(value)
+    assert not _update._use_triton(wide_value)
 
 
 @pytest.mark.parametrize(
@@ -674,40 +648,51 @@ def test_nvidia_fused_launcher_validates_target_before_launch(monkeypatch, targe
         assert (scale == -99.0).all()
 
 
+def _assert_validated_linear_calls_selected_implementation(monkeypatch, execute, implementation):
+    calls: list[tuple[tuple[object, ...], dict[str, object]]] = []
+
+    class RecordCustomOp(TorchDispatchMode):
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            resolved_kwargs = dict(kwargs or {})
+            if func is torch.ops.piper_kernels.convrot_int8_linear.default:
+                calls.append((args, resolved_kwargs))
+            return func(*args, **resolved_kwargs)
+
+    with FakeTensorMode():
+        qdata = torch.zeros(7, 32, device="cuda:0", dtype=torch.int8)
+        scale = torch.ones(7, 1, device="cuda:0")
+        activation = torch.zeros(3, 64, device="cuda:0")
+        bias = torch.ones(7, device="cuda:0")
+        expected_output = torch.ones(3, 7, device="cuda:0")
+        execute.return_value = expected_output
+        monkeypatch.setattr(_backend, "_nvidia_backend", implementation)
+        mock_cuda_target(monkeypatch, (12, 0))
+        with RecordCustomOp():
+            _functional.linear(
+                activation, qdata, scale, torch.float32, 16, bias, activation_fn="swiglu"
+            )
+    assert len(calls) == 1
+    call_args, call_kwargs = calls[0]
+    assert len(call_args) == 6
+    assert all(
+        actual is expected
+        for actual, expected in zip(call_args[:4], (activation, qdata, scale, bias), strict=True)
+    )
+    assert call_args[4:] == (16, "swiglu")
+    assert call_kwargs == {}
+    actual = _functional._ops.linear._init_fn(*call_args, **call_kwargs)
+    assert actual is expected_output
+    execute.assert_called_once_with(activation, qdata, scale, bias, 16, "swiglu", None)
+
+
 @pytest.mark.parametrize("operation", ["linear", "add_", "addmm_"])
 def test_validated_operations_call_the_selected_implementation(monkeypatch, operation):
+    execute = Mock()
+    implementation = ModuleType("test_convrot_implementation")
+    monkeypatch.setattr(implementation, operation, execute, raising=False)
+
     if operation == "linear":
-        calls: list[tuple[tuple[object, ...], dict[str, object]]] = []
-
-        class RecordCustomOp(TorchDispatchMode):
-            def __torch_dispatch__(self, func, types, args=(), kwargs=None):
-                resolved_kwargs = dict(kwargs or {})
-                if func is torch.ops.piper_kernels.convrot_int8_linear.default:
-                    calls.append((args, resolved_kwargs))
-                return func(*args, **resolved_kwargs)
-
-        with FakeTensorMode():
-            qdata = torch.zeros(7, 32, device="cuda:0", dtype=torch.int8)
-            scale = torch.ones(7, 1, device="cuda:0")
-            weight = ConvRotInt8Tensor.from_quantized(
-                qdata, scale, group_size=16, logical_dtype=torch.float32
-            )
-            activation = torch.zeros(3, 64, device="cuda:0")
-            bias = torch.ones(7, device="cuda:0")
-            mock_cuda_target(monkeypatch, (12, 0))
-            with RecordCustomOp():
-                convrot_int8_linear(activation, weight, bias, activation_fn="swiglu")
-        assert len(calls) == 1
-        call_args, call_kwargs = calls[0]
-        assert len(call_args) == 6
-        assert all(
-            actual is expected
-            for actual, expected in zip(
-                call_args[:4], (activation, qdata, scale, bias), strict=True
-            )
-        )
-        assert call_args[4:] == (16, "swiglu")
-        assert call_kwargs == {}
+        _assert_validated_linear_calls_selected_implementation(monkeypatch, execute, implementation)
         return
 
     _ensure_convrot_int8_update_ops()
@@ -719,27 +704,30 @@ def test_validated_operations_call_the_selected_implementation(monkeypatch, oper
             resolved_kwargs = dict(kwargs or {})
             if func is expected_op:
                 update_calls.append((args, resolved_kwargs))
-            return func(*args, **(resolved_kwargs))
+            return func(*args, **resolved_kwargs)
 
     is_add = operation == "add_"
     with FakeTensorMode():
         qdata = torch.zeros(7, 32, device="cuda:0", dtype=torch.int8)
         scale = torch.ones(7, 1, device="cuda:0")
-        weight = ConvRotInt8Tensor.from_quantized(
-            qdata, scale, group_size=16, logical_dtype=torch.float32
-        )
         operands = (
             (torch.zeros(7, 32, device="cuda:0"),)
             if is_add
             else (torch.zeros(7, 3, device="cuda:0"), torch.zeros(3, 32, device="cuda:0"))
         )
+        monkeypatch.setattr(_update, "_select_triton_backend", lambda _device: implementation)
         with RecordUpdateOp():
-            getattr(weight, operation)(
+            getattr(_update, operation)(
+                qdata,
+                scale,
+                torch.float32,
+                16,
                 *operands,
                 beta=0.25 if is_add else 3,
                 alpha=2,
                 rounding_seed=2**64 - 1,
             )
+    execute.assert_not_called()
     assert len(update_calls) == 1
     call_args, call_kwargs = update_calls[0]
     expected_tensors = (qdata, scale, *operands)
@@ -758,6 +746,7 @@ def test_validated_operations_call_the_selected_implementation(monkeypatch, oper
     cpu_operands = (torch.zeros(7, 32),) if is_add else (torch.zeros(7, 3), torch.zeros(3, 32))
     cpu_tensors = (cpu_qdata, cpu_scale, *cpu_operands)
     expected_op(*cpu_tensors, *call_args[len(expected_tensors) :], **call_kwargs)
+    execute.assert_called_once_with(*cpu_tensors, 16, 0.25 if is_add else 3.0, 2.0, -1)
 
 
 @pytest.mark.gpu

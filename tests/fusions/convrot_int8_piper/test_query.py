@@ -22,10 +22,13 @@ from triton.backends.compiler import GPUTarget
 from triton.compiler import ASTSource
 
 from piper_kernels import compile_options, piper_attention
+from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels.attention.kernels.qk_quantization.int8.sage import (
+    triton as sage_qk_quantization,
+)
+from piper_kernels.attention.piper_attention._quantized_dispatch import select_qk_quantization
 from piper_kernels.fusions.convrot_int8_piper import query
 from piper_kernels.fusions.convrot_int8_piper import triton as projection
-
-_SIGNED_HADAMARD_MASK = (0xF62B39F3, 0x802576E6, 0x910D4CFD, 0x4F877B5A)
 
 _NATIVE = pytest.mark.skipif(
     not convrot_int8_dense_projection_available(), reason="requires exact SM120, SM89, or RDNA4"
@@ -35,14 +38,9 @@ _NATIVE = pytest.mark.skipif(
 def _qk_quantization(device="cuda"):
     """Return the Q/K scale granularity that the device's quantized attention reads."""
     target_device = torch.device(device)
-    if (
-        target_device.type == "cuda"
-        and torch.version.hip is None
-        and torch.cuda.is_available()
-        and torch.cuda.get_device_capability(target_device)[0] != 12
-    ):
-        return "per_thread"
-    return "per_warp"
+    if target_device.type == "cuda" and not torch.cuda.is_available():
+        return "per_warp"
+    return select_qk_quantization(AcceleratorTarget.from_device(target_device))
 
 
 def _operands(
@@ -87,7 +85,9 @@ def _reference(operands, bias, head_dim, granularity="per_warp"):
     )
     transformed = torch.cat((rotary, projected[..., rotary_dim:]), -1)
     indices = torch.arange(head_dim, device=x.device)
-    masks = torch.tensor(_SIGNED_HADAMARD_MASK, device=x.device, dtype=torch.int64)
+    masks = torch.tensor(
+        sage_qk_quantization.SIGNED_HADAMARD_MASK, device=x.device, dtype=torch.int64
+    )
     signs = 2 * ((masks[indices // 32] >> (indices % 32)) & 1) - 1
     bit_products = indices[:, None] & indices[None, :]
     parity = torch.zeros_like(bit_products)

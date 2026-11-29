@@ -15,7 +15,7 @@ from piper_kernels.attention.kernels.sparse_piper.layout import (
     ValueFormat,
     padded_sequence_length,
 )
-from piper_kernels.fusions.convrot_int8_sparse_piper import key, output, query, value
+from piper_kernels.fusions.convrot_int8_sparse_piper import _backend, key, output, query, value
 from piper_kernels.fusions.convrot_int8_sparse_piper import triton as shared_triton
 from piper_kernels.fusions.convrot_int8_sparse_piper._amd import gluon as amd
 from piper_kernels.fusions.convrot_int8_sparse_piper._amd import policy
@@ -304,7 +304,7 @@ def test_h3_projections_match_sampled_fp64_math_through_100k(
             value_format=int(ValueFormat.AMD_WMMA),
         )
     stream.synchronize()
-    assert compile_options(attention=True)
+    assert _backend.select_output_backend(q[0]) is not None
 
     storage = (sequence + 63) // 64 * 64
     for head in (0, heads // 2, heads - 1):
@@ -343,7 +343,7 @@ def test_h3_projections_match_sampled_fp64_math_through_100k(
 @pytest.mark.parametrize(("width", "heads", "head_dim"), [(2048, 32, 64), (5376, 56, 128)])
 @torch.no_grad()
 def test_h3_chunked_output_matches_materialized_boundary_with_bounded_workspace(  # noqa: PLR0915
-    monkeypatch, sequence, width, heads, head_dim
+    sequence, width, heads, head_dim
 ):
     torch.manual_seed(733)
     chunk_rows = 4096
@@ -372,7 +372,7 @@ def test_h3_chunked_output_matches_materialized_boundary_with_bounded_workspace(
         head_dim=head_dim,
         value_format=int(ValueFormat.AMD_WMMA),
     )
-    profile = SparsePiperAttention((250_000 / 1_000_000, 250_000 / 1_000_000))._ratio_profile
+    profile = SparsePiperAttention((0.25,) * heads)._ratio_profile
     attention_tail = *k, *v, profile, sequence // 64, sequence, 0
     attention = torch.ops.piper_kernels.sparse_piper_attention_from_quantized.default(
         *q, *attention_tail

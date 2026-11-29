@@ -11,24 +11,7 @@ from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.gguf import GGUFQuantizationType
 from piper_kernels.linear.convrot.int8._nvidia import policy as nvidia_policy
 from piper_kernels.weights.convrot.int8 import triton as int8_weight_triton
-
-
-def _expected_fused_chunks(in_features: int) -> tuple[int, int] | None:
-    block_size = max(128, 1 << (in_features - 1).bit_length())
-    if block_size <= 4096:
-        return 1, block_size
-    candidates = [
-        (chunk_count, chunk_size)
-        for chunk_count in (1, 2, 3)
-        for chunk_width in [(in_features + chunk_count - 1) // chunk_count]
-        for chunk_size in [max(128, 1 << (chunk_width - 1).bit_length())]
-        if chunk_size <= 16384
-        and not (chunk_count == 1 and chunk_size > 8192)
-        and chunk_size * (chunk_count - 1) < in_features
-    ]
-    if not candidates:
-        return None
-    return min(candidates, key=lambda candidate: (candidate[0] * candidate[1], candidate[0]))
+from piper_kernels.weights.convrot.int8._packing import fused_preparation_chunks
 
 
 @pytest.mark.parametrize(
@@ -46,7 +29,7 @@ def _expected_fused_chunks(in_features: int) -> tuple[int, int] | None:
 )
 def test_policy_preserves_previous_schedules_across_group_aligned_widths(target):
     for width in range(16, 100001, 16):
-        previous = _expected_fused_chunks(width)
+        previous = fused_preparation_chunks(width)
         if not target.is_nvidia_cuda and width > 8192:
             previous = None
         assert int8_weight_triton.select_conversion_chunks(target, width) == previous

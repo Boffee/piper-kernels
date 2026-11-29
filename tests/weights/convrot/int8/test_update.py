@@ -1,12 +1,16 @@
 """ConvRot INT8 updates preserve logical values, packed storage, and replay."""
 
+from types import SimpleNamespace
+from unittest.mock import Mock
+
 import pytest
 import torch
-from _accelerators import mock_cuda_target
 from _oracles import rotate_groups
 
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
+from piper_kernels.weights.convrot.int8 import _update as int8_updates
+from piper_kernels.weights.convrot.int8 import _update_reference as int8_update_reference
 
 _GPU_MARKS = [
     pytest.mark.gpu,
@@ -32,6 +36,22 @@ def test_update_storage_entrypoints_reject_convolution_weights(device, operation
     }
     with pytest.raises(NotImplementedError, match="2-D"):
         calls[operation]()
+
+    direct_calls = {
+        "add": lambda: int8_updates.add_(
+            weight.qdata, weight.scale, torch.float32, 64, torch.empty(weight.shape, device=device)
+        ),
+        "addmm": lambda: int8_updates.addmm_(
+            weight.qdata,
+            weight.scale,
+            torch.float32,
+            64,
+            torch.empty(2, 1, device=device),
+            torch.empty(1, 3, device=device),
+        ),
+    }
+    with pytest.raises(ValueError, match="requires 2-D qdata"):
+        direct_calls[operation]()
 
 
 @pytest.mark.parametrize(("beta", "alpha"), [(1, 1), (0.25, 1.75), (0, -0.5)])
@@ -343,6 +363,7 @@ def test_addmm_matches_full_product(
     monkeypatch, dtype, autocast_dtype, seed, width, group_size, batched, rows
 ):
     from piper_kernels.weights.convrot import triton as rotation_triton  # noqa: PLC0415
+    from piper_kernels.weights.convrot.int8 import triton as int8_triton  # noqa: PLC0415
 
     torch.manual_seed(674)
     weight = ConvRotInt8Tensor.from_quantized(
@@ -364,8 +385,9 @@ def test_addmm_matches_full_product(
     rotated_right = torch.empty_like(right.contiguous())
     rotation_triton.rotate_input(right.contiguous(), rotated_right, group_size, num_warps=4)
     qdata, scale = weight.qdata, weight.scale
+    monkeypatch.setattr(int8_triton, "_UPDATE_WORKSPACE_BYTES", 7 * width * left.element_size())
     if batched:
-        mock_cuda_target(monkeypatch, (7, 5))
+        monkeypatch.setattr(int8_triton, "_supports_fused_addmm", lambda *args, **kwargs: False)
 
     with torch.autocast("cuda", dtype=autocast_dtype, enabled=autocast_dtype is not None):
         # The original full-product path is the oracle, including matmul autocast.
@@ -388,8 +410,12 @@ def test_addmm_matches_full_product(
 @pytest.mark.parametrize("operand", ["left", "right"])
 @pytest.mark.parametrize("storage", ["scale", "qdata"])
 def test_addmm_snapshots_factors_aliasing_weight_storage(monkeypatch, batched, operand, storage):
-    # Exceed 32 MiB when batched so updates span multiple row batches while aliasing factors.
-    rows, width = (33000 if batched else 8192), 256
+    from piper_kernels.weights.convrot.int8 import triton as int8_triton  # noqa: PLC0415
+
+    # Enough row tiles to overwrite early rows while later tiles still read
+    # their factors. The right factor fits one column tile, whose scale is
+    # written directly; the broadcast left factor spans row batches too.
+    rows, width = 8192, 256
     weight = ConvRotInt8Tensor.from_quantized(
         torch.zeros(rows, width, device="cuda", dtype=torch.int8),
         torch.linspace(0.01, 1, rows, device="cuda")[:, None],
@@ -404,7 +430,10 @@ def test_addmm_snapshots_factors_aliasing_weight_storage(monkeypatch, batched, o
     expected = weight.clone()
     qdata, scale = weight.qdata, weight.scale
     if batched:
-        mock_cuda_target(monkeypatch, (7, 5))
+        monkeypatch.setattr(int8_triton, "_supports_fused_addmm", lambda *args, **kwargs: False)
+        monkeypatch.setattr(
+            int8_triton, "_UPDATE_WORKSPACE_BYTES", 256 * width * left.element_size()
+        )
 
     expected.addmm_(left.clone(), right.clone(), beta=0, alpha=2)
     weight.addmm_(left, right, beta=0, alpha=2)
@@ -542,21 +571,25 @@ def test_addmm_zero_coefficients_and_rank(device):
     torch.testing.assert_close(weight.dequantize(), torch.ones(3, 320, device=device))
 
 
-@pytest.mark.gpu
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA or ROCm GPU")
 def test_execution_error_is_not_retried_after_an_inplace_update(monkeypatch):
-    from piper_kernels.weights.convrot.int8 import triton as int8_triton  # noqa: PLC0415
+    qdata, scale = torch.zeros(2, 32, dtype=torch.int8), torch.ones(2, 1)
 
-    weight = ConvRotInt8Tensor.from_hp(torch.zeros(2, 32, device="cuda"), group_size=16)
-
-    def partial_update(qdata, *args, **kwargs):
+    def partial_update(*args, **kwargs):
         qdata.fill_(3)
         raise RuntimeError("kernel execution failed")
 
-    monkeypatch.setattr(int8_triton, "add_", partial_update)
+    fallback = Mock(side_effect=AssertionError("unsafe retry"))
+    monkeypatch.setattr(int8_updates, "_use_triton", lambda value: True)
+    monkeypatch.setattr(
+        int8_updates,
+        "_select_triton_backend",
+        lambda _device: SimpleNamespace(add_=partial_update),
+    )
+    monkeypatch.setattr(int8_update_reference, "add_", fallback)
     with pytest.raises(RuntimeError, match="kernel execution failed"):
-        weight.add_(torch.ones(2, 32, device="cuda"), beta=1.0, alpha=1.0)
-    assert (weight.qdata == 3).all()
+        int8_updates.add_(qdata, scale, torch.float32, 16, torch.ones(2, 32), beta=1.0, alpha=1.0)
+    assert (qdata == 3).all()
+    fallback.assert_not_called()
 
 
 @pytest.mark.parametrize("device", _DEVICES)

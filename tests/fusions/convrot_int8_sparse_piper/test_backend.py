@@ -27,13 +27,19 @@ from triton.compiler import ASTSource
 from triton.experimental.gluon._runtime import GluonASTSource
 
 from piper_kernels import SparsePiperAttention, compile_options
-from piper_kernels.attention.kernels.sparse_piper.layout import (
-    ValueFormat,
-    padded_sequence_length,
-)
+from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels.attention.kernels.sparse_piper.layout import ValueFormat
+from piper_kernels.attention.sparse_piper_attention._contracts import _SparsePiperRatioProfile
 from piper_kernels.fusions.attention import _sparse_output as output_common
 from piper_kernels.fusions.convrot_int8_projection._plan import resolve_row_block_launches
-from piper_kernels.fusions.convrot_int8_sparse_piper import _backend, key, output, query, value
+from piper_kernels.fusions.convrot_int8_sparse_piper import (
+    _backend,
+    _compile,
+    key,
+    output,
+    query,
+    value,
+)
 from piper_kernels.fusions.convrot_int8_sparse_piper import triton as shared_triton
 from piper_kernels.fusions.convrot_int8_sparse_piper._amd import gluon as amd
 from piper_kernels.fusions.nvfp4_sparse_piper import output as nvfp4_output
@@ -407,16 +413,38 @@ def test_projection_import_only_tolerates_absent_top_level_triton(monkeypatch, m
 def test_projection_facades_forward_shared_buffers_without_execution_plans(
     monkeypatch, operation, routing
 ):
-    forbid_device_probes(monkeypatch, "fake sparse projection inspected hardware")
-    with forbid_triton_driver("fake sparse projection launched GPU driver"), FakeTensorMode():
+    execute = Mock()
+    backend = SimpleNamespace(**{f"project_{operation}": execute})
+    select = Mock(return_value=backend)
+    monkeypatch.setattr(_backend, "require_projection_backend", select)
+    monkeypatch.setattr(
+        torch.cuda, "get_device_capability", Mock(side_effect=AssertionError("direct target probe"))
+    )
+    with FakeTensorMode():
         operands = _operands()
-        result = _call(operation, operands, routing)
+        result = _call_impl(operation, operands, routing=routing)
+    select.assert_called_once_with(operands[0], head_dim=128)
+    execute.assert_called_once()
+    assert execute.call_args.args[0] is operands[0]
+    assert all(
+        left is right for left, right in zip(result, execute.call_args.kwargs["out"], strict=True)
+    )
     assert result[0].dtype is torch.int8
+    assert (
+        set(execute.call_args.kwargs)
+        == {
+            "query": {"out", "chunk_start", "chunk_rows", "bias"},
+            "key": {"out", "bias"},
+            "value": {"out", "bias", "value_format"},
+        }[operation]
+    )
     if operation == "query":
         assert all(tensor.dtype is torch.float32 for tensor in result[1:])
-        assert result[0].shape == (2, 3, padded_sequence_length(193), 128)
-        assert result[1].shape == (2, 3, 8)
-        assert result[2].shape == (2, 3, 4, 128)
+        assert result[0].shape == (2, 3, 192, 128)
+        assert result[1].shape == (2, 3, 6)
+        assert result[2].shape == (2, 3, 3, 128)
+        assert execute.call_args.kwargs["chunk_start"] == 64
+        assert execute.call_args.kwargs["chunk_rows"] == 129
     elif operation == "key":
         assert [tensor.dtype for tensor in result] == [
             torch.int8,
@@ -465,49 +493,52 @@ def test_standalone_query_rejects_invalid_metadata_before_dispatch(rows, overrid
 
 @pytest.mark.parametrize("missing", [None, "attention", "linear"])
 @pytest.mark.parametrize(
-    ("backend", "arch"),
+    "target",
     [
-        ("cuda", (12, 0)),
-        ("cuda", (8, 9)),
-        ("hip", "gfx1200"),
-        ("hip", "gfx1201"),
+        AcceleratorTarget("cuda", "sm120"),
+        AcceleratorTarget("cuda", "sm89"),
+        AcceleratorTarget("hip", "gfx1200"),
+        AcceleratorTarget("hip", "gfx1201"),
     ],
 )
 @pytest.mark.parametrize("platform", ["linux", "win32"])
 def test_output_support_is_independent_of_qkv_projection_support(
-    monkeypatch, missing, backend, arch, platform
+    monkeypatch, missing, target, platform
 ):
-    _mock_target(monkeypatch, backend, arch, platform=platform)
-    graph = _sparse_output_graph(
-        device="cuda:0",
-        head_dim=32 if missing == "attention" else 128,
-        group_size=0 if missing == "linear" else 16,
+    monkeypatch.setattr(sys, "platform", platform)
+    attention = Mock(return_value=None if missing == "attention" else object())
+    linear = Mock(return_value=None if missing == "linear" else object())
+    monkeypatch.setattr(_backend.attention_backend, "select_attention_backend", attention)
+    monkeypatch.setattr(_backend.linear_backend, "select_linear_backend", linear)
+    operand = torch.empty(1)
+    assert _backend.select_output_backend(operand, target=target) is (
+        linear.return_value if missing is None else None
     )
-    targets = _apply_attention_passes(graph)
-    fused_op = torch.ops.piper_kernels.convrot_int8_sparse_piper_attention_output.default
-    assert (fused_op in targets) is (missing is None)
+    attention.assert_called_once_with(operand, target=target)
+    if missing == "attention":
+        linear.assert_not_called()
+    else:
+        linear.assert_called_once_with(operand, target=target)
 
 
 @pytest.mark.parametrize(
-    ("platform", "backend", "arch"),
+    ("platform", "target"),
     [
-        ("linux", "hip", "gfx1100"),
-        ("linux", "cuda", (12, 1)),
-        ("linux", "cuda", (9, 0)),
-        ("win32", "cuda", (9, 0)),
-        ("linux", "cpu", None),
-        ("win32", "hip", "gfx1100"),
-        ("win32", "cpu", None),
-        ("darwin", "hip", "gfx1200"),
-        ("darwin", "hip", "gfx1201"),
+        ("linux", AcceleratorTarget("hip", "gfx1100")),
+        ("linux", AcceleratorTarget("cuda", "sm121")),
+        ("linux", AcceleratorTarget("cuda", "sm90")),
+        ("win32", AcceleratorTarget("cuda", "sm90")),
+        ("linux", AcceleratorTarget("cpu")),
+        ("win32", AcceleratorTarget("hip", "gfx1100")),
+        ("win32", AcceleratorTarget("cpu")),
+        ("darwin", AcceleratorTarget("hip", "gfx1200")),
+        ("darwin", AcceleratorTarget("hip", "gfx1201")),
     ],
 )
-def test_unvalidated_output_integration_is_rejected(monkeypatch, platform, backend, arch):
-    _mock_target(monkeypatch, backend, arch, platform=platform)
-    device = "cpu" if backend == "cpu" else "cuda:0"
-    graph = _sparse_output_graph(device=device)
-    targets = _apply_attention_passes(graph)
-    assert torch.ops.piper_kernels.convrot_int8_sparse_piper_attention_output.default not in targets
+def test_unvalidated_output_integration_is_rejected(monkeypatch, platform, target):
+    monkeypatch.setattr(sys, "platform", platform)
+    forbid_device_probes(monkeypatch, "resolved unsupported device")
+    assert _backend.select_output_backend(torch.empty(1), target=target) is None
 
 
 def _run_output_fusion(projected_query, operands, storage, *, query_chunk_rows=128, direct=False):
@@ -711,6 +742,70 @@ def test_shared_output_validation_has_no_target_policy_but_nvfp4_still_does(
     assert nvfp4_op in nvfp4_sm120_targets
 
 
+def _projection_match(head_dim, input_features=256, device="cpu"):
+    graph = torch.fx.Graph()
+
+    def operand(name, shape, dtype):
+        node = graph.placeholder(name)
+        node.meta["val"] = torch.empty(shape, dtype=dtype, device=device)
+        return node
+
+    input_node = operand("sparse_input", (1, 128, input_features), torch.bfloat16)
+    projections = []
+    for kind in ("q", "k", "v"):
+        weight_qdata = operand(
+            f"sparse_{kind}_weight_qdata", (2 * head_dim, input_features), torch.int8
+        )
+        weight_scale = operand(f"sparse_{kind}_weight_scale", (2 * head_dim, 1), torch.float32)
+        projections.append(
+            _compile._compile_fx.BoundLinearNodes(
+                node=input_node,
+                input=input_node,
+                weight_qdata=weight_qdata,
+                weight_scale=weight_scale,
+                bias=None,
+                group_size=16,
+                input_scale=None,
+            )
+        )
+    attention_output = operand("attention_output", (1, 128, 2, head_dim), torch.bfloat16)
+    cos = operand("cos", (128, head_dim // 2), torch.float32)
+    sin = operand("sin", (128, head_dim // 2), torch.float32)
+    ratio_profile = graph.placeholder("ratio_profile")
+    ratio_profile.meta["val"] = _SparsePiperRatioProfile((5_000, 10_000))
+    matched = _compile.sparse_piper_compile.SparsePiperProjectionMatch(
+        output_node=attention_output,
+        fine_node=attention_output,
+        coarse_node=None,
+        query_projection=input_node,
+        key_projection=input_node,
+        value_projection=input_node,
+        attention_shape=(1, 128, 2, head_dim),
+        q_norm_weight=None,
+        q_norm_epsilon=1e-5,
+        k_norm_weight=None,
+        k_norm_epsilon=1e-5,
+        cos=cos,
+        sin=sin,
+        rotary_dim=head_dim // 2,
+        half_rotary_dim=head_dim // 4,
+        activation_dtype=torch.bfloat16,
+        ratio_profile=ratio_profile,
+        sparse_key_blocks=2,
+        softmax_scale=head_dim**-0.5,
+        routing_mode=_MINMAX_ROUTING,
+        block_lengths=None,
+        sparse_query_blocks=None,
+        force_tile_ids=None,
+        force_tile_counts=None,
+        coarse_gate=None,
+        coarse_key_blocks=None,
+        coarse_scale=None,
+        coarse_routing_mode=None,
+    )
+    return matched, tuple(projections), input_node.meta["val"]
+
+
 @pytest.mark.parametrize("head_dim", [64, 128])
 @pytest.mark.parametrize("input_features", [128, 256])
 def test_amd_projection_compiler_selects_actual_attention_width(
@@ -729,22 +824,31 @@ def test_amd_projection_compiler_selects_actual_attention_width(
     assert ops.sparse_piper_attention_from_quantized.default in targets
 
 
-@pytest.mark.parametrize("case", ["valid", "bad-sequence", "bad-group-size", "unsupported-target"])
-def test_projection_compiler_requires_each_emitted_operation(monkeypatch, case):
-    mock_cuda_target(monkeypatch, (9, 0) if case == "unsupported-target" else (12, 0))
-    graph = _sparse_projection_graph(
-        device="cuda:0",
-        sequence=63 if case == "bad-sequence" else 128,
-        group_size=0 if case == "bad-group-size" else 256,
+@pytest.mark.parametrize("missing", [None, "projection", "linear", "attention"])
+def test_projection_compiler_requires_each_emitted_operation(monkeypatch, missing):
+    selectors = {
+        "projection": (_backend, "select_projection_backend"),
+        "linear": (_compile.linear_backend, "select_linear_backend"),
+        "attention": (_compile.attention_backend, "select_attention_backend"),
+    }
+    probes = []
+    for name, (module, attribute) in selectors.items():
+        probe = Mock(return_value=None if name == missing else object())
+        monkeypatch.setattr(module, attribute, probe)
+        probes.append(probe)
+    validate_attention = Mock(return_value=True)
+    monkeypatch.setattr(
+        _compile.sparse_piper_compile, "valid_sparse_piper_attention", validate_attention
     )
-    targets = _apply_attention_passes(graph)
-    ops = torch.ops.piper_kernels
-    if case == "valid":
-        assert ops.convrot_int8_sparse_piper_project_query.default in targets
-        assert ops.sparse_piper_attention_from_quantized.default in targets
-    else:
-        assert ops.convrot_int8_sparse_piper_project_query.default not in targets
-        assert ops.sparse_piper_attention.default in targets
+    matched, projections, input_value = _projection_match(128)
+    assert _compile._valid_sparse_piper_projection(matched, *projections) is (missing is None)
+    for probe in probes:
+        if probe.called:
+            if probe is probes[0]:
+                probe.assert_called_once_with(input_value, head_dim=128)
+            else:
+                probe.assert_called_once_with(input_value)
+    assert validate_attention.called is (missing is None)
 
 
 @pytest.mark.parametrize(
@@ -801,6 +905,7 @@ def test_output_compiler_rejects_invalid_metadata_before_backend_selection(
 def _call_impl(
     operation,
     operands,
+    routing=_MINMAX_ROUTING,
     *,
     bias=None,
     value_format=ValueFormat.TRANSPOSED,
@@ -811,13 +916,13 @@ def _call_impl(
             *operands,
             1e-6,
             head_dim**-0.5,
-            _MINMAX_ROUTING,
+            routing,
             chunk_start=64,
             chunk_rows=129,
             bias=bias,
         )
     if operation == "key":
-        return key._launch_key_projection(*operands, 1e-6, _MINMAX_ROUTING, bias=bias)
+        return key._launch_key_projection(*operands, 1e-6, routing, bias=bias)
     qdata, scale, weight, weight_scale, *_ = operands
     return value._launch_value_projection(
         qdata,

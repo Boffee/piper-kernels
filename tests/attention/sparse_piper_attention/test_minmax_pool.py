@@ -9,6 +9,16 @@ from piper_kernels import (
     mean_pool_block_values,
     sparse_piper_coarse_residual,
 )
+from piper_kernels.attention.sparse_piper_attention._budget import (
+    _normalize_head_keep_ratios,
+    _resolve_route_layout,
+)
+from piper_kernels.attention.sparse_piper_attention._contracts import _MINMAX_ROUTING
+from piper_kernels.attention.sparse_piper_attention._routing import (
+    packed_routes_from_sequences,
+    packed_routes_from_summaries,
+    sequence_block_summaries,
+)
 
 
 def test_exact_score_ties_prefer_lower_key_index() -> None:
@@ -69,11 +79,54 @@ def test_minmax_routing_matches_explicit_extrema_and_ignores_invalid_tails(padde
                 actual[valid.expand_as(actual)], expected[valid.expand_as(expected)]
             )
     else:
+        q_float = query.transpose(1, 2).float()
+        k_float = key.transpose(1, 2).float()
+        q_s = torch.stack(
+            (
+                q_float[:, :, :64].amax(dim=2) + q_float[:, :, :64].amin(dim=2),
+                q_float[:, :, 64:128].amax(dim=2) + q_float[:, :, 64:128].amin(dim=2),
+                q_float[:, :, 128:].amax(dim=2) + q_float[:, :, 128:].amin(dim=2),
+            ),
+            dim=2,
+        )
+        k_max = torch.stack(
+            (
+                k_float[:, :, :64].amax(dim=2),
+                k_float[:, :, 64:128].amax(dim=2),
+                k_float[:, :, 128:].amax(dim=2),
+            ),
+            dim=2,
+        )
+        k_min = torch.stack(
+            (
+                k_float[:, :, :64].amin(dim=2),
+                k_float[:, :, 64:128].amin(dim=2),
+                k_float[:, :, 128:].amin(dim=2),
+            ),
+            dim=2,
+        )
+        query_summary, actual_k_max, actual_k_min = sequence_block_summaries(
+            q_float, k_float, _MINMAX_ROUTING
+        )
+        torch.testing.assert_close(query_summary, q_s)
+        torch.testing.assert_close(actual_k_max, k_max)
+        torch.testing.assert_close(actual_k_min, k_min)
+
+        layout = _resolve_route_layout(_normalize_head_keep_ratios((0.5, 1.0)), 2, query.device)
+        expected_routes = packed_routes_from_summaries(
+            q_s, k_max[:, :, :2], k_min[:, :, :2], layout, _MINMAX_ROUTING
+        )
+        actual_routes = packed_routes_from_sequences(
+            q_float, k_float[:, :, :128], layout, _MINMAX_ROUTING
+        )
+        assert torch.equal(actual_routes.indices, expected_routes.indices)
+
+        scores = torch.maximum(q_s @ k_max.mT, q_s @ k_min.mT)
+        expected = coarse_attention_residual(scores * scale, mean_pool_block_values(value), gate)
         actual = sparse_piper_coarse_residual(
             query, key, value, gate, routing="minmax", coarse_scale=scale
         )
-        assert actual.shape == query.shape
-        assert torch.isfinite(actual).all()
+        torch.testing.assert_close(actual, expected, atol=1e-2, rtol=1e-2)
 
 
 def test_sparse_piper_coarse_residual_matches_padded_minmax_composition() -> None:

@@ -1,7 +1,7 @@
 """GPU tests for the pure-Triton SageAttention2++ backend."""
 
 from dataclasses import replace
-from typing import Literal
+from typing import Any, Literal
 
 import pytest
 import torch
@@ -162,23 +162,25 @@ def test_intrinsic_grouped_raw_score_reduction_matches_quantized_reference(
 
 
 def test_triton_sequence_lengths_reuse_one_specialization() -> None:
-    compiles: list[str] = []
-    previous = triton.knobs.compilation.listener
+    launched: list[Any] = []
 
-    def listener(*, src, metadata, metadata_group, times, cache_hit) -> None:
-        if src.fn.__name__ == "_sage_attention_2pp_kernel":
-            compiles.append(metadata["hash"])
+    def record_launch(metadata: Any) -> None:
+        info = metadata.get()
+        if info.get("name") == "_sage_attention_2pp_kernel":
+            launched.append(info["function"])
 
-    triton.knobs.compilation.listener = listener
+    triton.knobs.runtime.launch_enter_hook.add(record_launch)
     try:
         with torch.no_grad():
-            for sequence in (64, 193, 321):
+            for sequence in (65, 193, 321):
                 query = torch.randn(1, 2, sequence, 128, device="cuda", dtype=torch.bfloat16)
                 sage_attention_2pp(query, query, query)
+            torch.cuda.synchronize()
     finally:
-        triton.knobs.compilation.listener = previous
+        triton.knobs.runtime.launch_enter_hook.remove(record_launch)
 
-    assert len(set(compiles)) <= 1
+    assert len(launched) == 3
+    assert len(set(launched)) == 1
 
 
 @pytest.mark.parametrize("is_causal", [False, True])

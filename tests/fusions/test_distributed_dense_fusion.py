@@ -365,6 +365,7 @@ def test_dense_distributed_output_pre_mutation_validation(monkeypatch: pytest.Mo
         cases = [
             ("softmax scale", {"softmax_scale": 0.0}),
             ("multiples of 128", {"query_chunk_rows": 64}),
+            ("storage device", {"key_device": "meta", "base_device": "cpu"}),
             ("local rank share", {"local_seq": 64}),
             (
                 "must match resolved group",
@@ -375,13 +376,14 @@ def test_dense_distributed_output_pre_mutation_validation(monkeypatch: pytest.Mo
             make_kwargs: dict[str, Any] = {
                 "key_device": "cpu",
                 "base_device": "cpu",
-                "fill_tensors": True,
+                "fill_tensors": overrides.get("key_device") != "meta",
                 "comm_group_name": pg.group_name,
                 **overrides,
             }
             args, kwargs, base = _make_dense_distributed_output_meta_args(**make_kwargs)
-            torch.manual_seed(17)
-            base.copy_(torch.randn_like(base))
+            if base.device.type == "cpu":
+                torch.manual_seed(17)
+                base.copy_(torch.randn_like(base))
             before = base.clone()
             with pytest.raises(ValueError, match=pattern):
                 residual_op(*args, **kwargs)

@@ -1,5 +1,7 @@
 """RDNA4 dense attention semantics, preparation, and compiler integration."""
 
+from typing import Any
+
 import pytest
 import torch
 from _accelerators import rdna4_available
@@ -217,22 +219,22 @@ def test_dynamic_fullgraph_and_live_graph_capture(head_dim, causal):
 
 
 def test_dynamic_lengths_and_equivalent_gqa_shapes_reuse_kernel_specializations():
-    import triton  # noqa: PLC0415 - GPU-only listener keeps CPU collection Triton-free
+    import triton  # noqa: PLC0415 - GPU-only hook keeps CPU collection Triton-free
 
-    compiles: dict[str, set[str]] = {
-        "_dense_piper_kernel": set(),
-        "_prepare_query_kernel": set(),
-        "_prepare_key_k1024_kernel": set(),
-        "_prepare_value_k1024_kernel": set(),
+    launches: dict[str, list[Any]] = {
+        "_dense_piper_kernel": [],
+        "_prepare_query_kernel": [],
+        "_prepare_key_k1024_kernel": [],
+        "_prepare_value_k1024_kernel": [],
     }
-    previous = triton.knobs.compilation.listener
 
-    def listener(*, src, metadata, metadata_group, times, cache_hit) -> None:
-        name = src.fn.__name__
-        if name in compiles:
-            compiles[name].add(metadata["hash"])
+    def record_launch(metadata: Any) -> None:
+        info = metadata.get()
+        name = info.get("name")
+        if name in launches:
+            launches[name].append(info["function"])
 
-    triton.knobs.compilation.listener = listener
+    triton.knobs.runtime.launch_enter_hook.add(record_launch)
     try:
         with torch.inference_mode():
             for query_length, key_length, heads, kv_heads in (
@@ -247,13 +249,17 @@ def test_dynamic_lengths_and_equivalent_gqa_shapes_reuse_kernel_specializations(
                 piper_attention(query, key, torch.randn_like(key))
             torch.cuda.synchronize()
     finally:
-        triton.knobs.compilation.listener = previous
+        triton.knobs.runtime.launch_enter_hook.remove(record_launch)
 
-    assert len(compiles["_dense_piper_kernel"]) <= 1
-    # Even heads (6 / 2) and odd heads (3 / 1) compile at most once per head-mask parity for D64.
-    assert len(compiles["_prepare_query_kernel"]) <= 2
-    assert len(compiles["_prepare_key_k1024_kernel"]) <= 2
-    assert len(compiles["_prepare_value_k1024_kernel"]) <= 2
+    assert len(launches["_dense_piper_kernel"]) == 5
+    assert len(set(launches["_dense_piper_kernel"])) == 1
+    # Even heads (6 / 2) and odd heads (3 / 1) compile once per head-mask parity for D64.
+    assert len(launches["_prepare_query_kernel"]) == 5
+    assert 1 <= len(set(launches["_prepare_query_kernel"])) <= 2
+    assert len(launches["_prepare_key_k1024_kernel"]) == 5
+    assert 1 <= len(set(launches["_prepare_key_k1024_kernel"])) <= 2
+    assert len(launches["_prepare_value_k1024_kernel"]) == 5
+    assert 1 <= len(set(launches["_prepare_value_k1024_kernel"])) <= 2
 
 
 @pytest.mark.parametrize("head_dim", [64, 128])

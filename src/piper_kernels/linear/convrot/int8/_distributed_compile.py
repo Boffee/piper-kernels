@@ -13,10 +13,10 @@ from collections.abc import Sequence
 from typing import cast
 
 import torch
-from torch.fx.experimental.symbolic_shapes import statically_known_true
 from torch.fx.node import Argument
 
 from piper_kernels._distributed import _fx as distributed_fx
+from piper_kernels._fx import same_dimension
 from piper_kernels.compiler import node_tensor_metadata
 
 from . import _compile_fx
@@ -74,7 +74,7 @@ def _reconstruct_full_sequence(
     full_qdata_val = local_val.new_empty((batch, full_sequence, hidden), dtype=torch.int8)
     full_scale_val = local_val.new_empty((batch, full_sequence), dtype=torch.float32)
 
-    if all_gather_match.split_node is None and statically_known_true(batch == 1):
+    if all_gather_match.split_node is None and same_dimension(batch, 1):
         assert all_gather_match.full_sequence_arg is not None
         shape_arg = all_gather_match.output_node.args[1]
         assert isinstance(shape_arg, (list, tuple))

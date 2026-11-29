@@ -2,6 +2,7 @@
 
 import math
 from dataclasses import replace
+from typing import Any
 
 import pytest
 import torch
@@ -357,11 +358,11 @@ def test_query_ranges_local_storage_and_graph_replay(skip_dense_routing):
         (128, (1.0, 1.0), (4096, 8192)),
     ],
 )
-def test_sm8x_sequence_lengths_share_specialization(monkeypatch, head_dim, ratios, sequences):
+def test_sm8x_sequence_lengths_share_specialization(head_dim, ratios, sequences):
     """Varying sequence lengths within the same alignment regime share one SM8x kernel."""
     attention = SparsePiperAttention(ratios)
     generator = torch.Generator(device="cuda").manual_seed(head_dim + sequences[0])
-    compiled_attention_kernels: list[str] = []
+    launched: list[Any] = []
 
     def make_inputs(length: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         shape = (1, length, len(ratios), head_dim)
@@ -371,18 +372,22 @@ def test_sm8x_sequence_lengths_share_specialization(monkeypatch, head_dim, ratio
             torch.randn(shape, device="cuda", dtype=torch.bfloat16, generator=generator),
         )
 
-    def listen(*, src, metadata, **_kwargs) -> None:
-        del metadata
-        name = src.fn.__name__
-        if "attention" in name:
-            compiled_attention_kernels.append(name)
+    def record_launch(metadata: Any) -> None:
+        info = metadata.get()
+        if info.get("name") == "_sparse_piper_attention_kernel":
+            launched.append(info["function"])
 
-    with torch.no_grad():
-        attention(*make_inputs(sequences[0]), sparse_key_blocks=sequences[0] // 64)
-        monkeypatch.setattr(triton.knobs.compilation, "listener", listen)
-        attention(*make_inputs(sequences[1]), sparse_key_blocks=sequences[1] // 64)
+    triton.knobs.runtime.launch_enter_hook.add(record_launch)
+    try:
+        with torch.no_grad():
+            attention(*make_inputs(sequences[0]), sparse_key_blocks=sequences[0] // 64)
+            attention(*make_inputs(sequences[1]), sparse_key_blocks=sequences[1] // 64)
+            torch.cuda.synchronize()
+    finally:
+        triton.knobs.runtime.launch_enter_hook.remove(record_launch)
 
-    assert compiled_attention_kernels == []
+    assert len(launched) >= 2
+    assert len(set(launched)) == 1
 
 
 @pytest.mark.usefixtures("large_device_memory")

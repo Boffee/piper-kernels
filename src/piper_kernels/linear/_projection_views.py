@@ -5,7 +5,7 @@ from __future__ import annotations
 import torch
 
 from piper_kernels._fx import same_dimension, same_shape
-from piper_kernels.compiler import node_tensor_metadata
+from piper_kernels.compiler import node_tensor_metadata, schema_name
 
 from ._compile_fx import SEMANTIC_LINEAR_NAMES
 
@@ -63,9 +63,7 @@ def _normalize_projection_view(restore: torch.fx.Node) -> bool:
     linear = _reshape_input(restore)
     if (
         linear is None
-        or linear.op != "call_function"
-        or not isinstance(linear.target, torch._ops.OpOverload)
-        or linear.target._schema.name not in SEMANTIC_LINEAR_NAMES
+        or schema_name(linear) not in SEMANTIC_LINEAR_NAMES
         or linear.kwargs
         or not linear.args
         or not isinstance(linear.args[0], torch.fx.Node)

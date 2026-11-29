@@ -1,6 +1,6 @@
 """K1024 and V1024 centering and dense per-token V remain intact under projection fusion."""
 
-import math
+from dataclasses import replace
 
 import pytest
 import torch
@@ -9,83 +9,17 @@ from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.nn import functional as F  # noqa: N812
 
 from piper_kernels import piper_attention
+from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.attention.kernels.qk_quantization.int8.sage import triton as quantization
+from piper_kernels.attention.piper_attention import _quantization as piper_quantization
+from piper_kernels.attention.piper_attention import _quantized_dispatch as dispatch
+from piper_kernels.attention.piper_attention._nvidia import policy
+from piper_kernels.attention.piper_attention._nvidia import triton as nvidia
 from piper_kernels.fusions.convrot_int8_piper import key, output, value
 
 from .test_query import _NATIVE, _operands, _qk_quantization
 
 _ = (key, output, value)
-
-
-def _hadamard_matrix(head_dim, device):
-    indices = torch.arange(head_dim, device=device)
-    masks = torch.tensor(quantization.SIGNED_HADAMARD_MASK, device=device, dtype=torch.int64)
-    signs = 2 * ((masks[indices // 32] >> (indices % 32)) & 1) - 1
-    bit_products = indices[:, None] & indices[None, :]
-    parity = torch.zeros_like(bit_products)
-    for bit in range(head_dim.bit_length() - 1):
-        parity ^= (bit_products >> bit) & 1
-    return ((1 - 2 * parity).float() * signs[:, None]) / math.sqrt(head_dim)
-
-
-def _prepare_chunk_centered_key_ref(k, *, grouped, storage_key_length):
-    rotated = k.float() @ _hadamard_matrix(k.shape[-1], k.device)
-    batch, heads, seq, head_dim = rotated.shape
-    chunks = (seq + 1023) // 1024
-    centers = []
-    centered = rotated.clone()
-    for chunk in range(chunks):
-        start = chunk * 1024
-        end = min(start + 1024, seq)
-        mean = rotated[:, :, start:end].mean(2, keepdim=True)
-        centers.append(mean)
-        centered[:, :, start:end] -= mean
-    key_center = torch.cat(centers, dim=2)
-    padded = F.pad(centered, (0, 0, 0, storage_key_length - seq))
-    if grouped:
-        groups = padded.reshape(batch, heads, storage_key_length // 64, 64, head_dim)
-        scales = groups.abs().amax((-1, -2)) / 127 + 1e-7
-        scales[:, :, (seq + 63) // 64 :] = 0
-        normalized = groups / scales[..., None, None]
-    else:
-        groups = padded.reshape(batch, heads, storage_key_length // 64, 8, 4, 2, head_dim)
-        group_max = groups.abs().amax((-1, -2, -4), keepdim=True)
-        scales = torch.where(group_max > 0, group_max / 127 + 1e-7, 0.0)
-        normalized = torch.where(scales > 0, groups / scales, 0.0)
-        scales = (
-            scales.expand(-1, -1, -1, 8, -1, 2, 1).reshape(batch, heads, storage_key_length).clone()
-        )
-    codes = torch.trunc(normalized + 0.5 * normalized.sign()).clamp(-127, 127).to(torch.int8)
-    return codes.reshape_as(padded), scales, key_center
-
-
-def _prepare_kv_ref(k, v, *, grouped, storage_key_length):
-    k_codes, k_scales, k_center = _prepare_chunk_centered_key_ref(
-        k, grouped=grouped, storage_key_length=storage_key_length
-    )
-    vf = v.float()
-    seq = vf.shape[2]
-    chunks = (seq + 1023) // 1024
-    v_means = []
-    v_centered = vf.clone()
-    for chunk in range(chunks):
-        start = chunk * 1024
-        end = min(start + 1024, seq)
-        mean = vf[:, :, start:end].mean(2, keepdim=True)
-        v_means.append(mean)
-        v_centered[:, :, start:end] -= mean
-    v_mean = torch.cat(v_means, dim=2)
-    v_pad = F.pad(v_centered, (0, 0, 0, storage_key_length - seq))
-    v_scale = v_pad.abs().amax(-1) / 127 + 1e-7
-    v_scale[:, :, seq:] = 0
-    v_norm = v_pad / v_scale[..., None]
-    v_codes = (
-        torch.trunc(v_norm + 0.5 * v_norm.sign()).clamp(-127, 127).to(torch.int8).transpose(2, 3)
-    ).contiguous()
-    mult = v_scale * 255
-    logs = v_scale.clamp(min=1e-30).log2().half().float()
-    logs[:, :, seq:] = 0
-    return k_codes, k_scales, k_center, v_codes, mult, logs, v_mean
 
 
 def _projected(operands, bias, head_dim):
@@ -123,7 +57,7 @@ def test_key_uses_chunked_post_transform_mean(head_dim, sequence, affine, granul
         *operands, 1e-6, bias, head_dim=head_dim, qk_quantization=granularity
     )
     reference = _key_reference(operands, bias, head_dim).bfloat16()
-    expected, expected_scale, expected_center = _prepare_chunk_centered_key_ref(
+    expected, expected_scale, expected_center = piper_quantization.prepare_chunk_centered_key(
         reference,
         grouped=granularity == "per_warp",
         storage_key_length=actual.shape[2],
@@ -149,7 +83,7 @@ def test_key_storage_preserves_values_above_fp16_range():
     actual, scales, centers = torch.ops.piper_kernels.convrot_int8_piper_project_key.default(
         *operands, 1e-6, head_dim=64, qk_quantization="per_warp"
     )
-    expected, expected_scales, expected_centers = _prepare_chunk_centered_key_ref(
+    expected, expected_scales, expected_centers = piper_quantization.prepare_chunk_centered_key(
         reference, grouped=True, storage_key_length=actual.shape[2]
     )
     assert torch.isfinite(scales).all()
@@ -236,7 +170,8 @@ def test_causal_value_does_not_reduce_or_depend_on_future_rows():
 
 @pytest.mark.gpu
 @pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.version.hip is not None,
+    not torch.cuda.is_available()
+    or not AcceleratorTarget.from_device(torch.device("cuda")).is_nvidia_cuda,
     reason="NVIDIA native comparison",
 )
 @pytest.mark.parametrize("head_dim", [64, 128])
@@ -244,64 +179,53 @@ def test_causal_value_does_not_reduce_or_depend_on_future_rows():
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("sequence", [65, 1025])
 def test_padded_quantized_boundary_matches_native_dense(head_dim, causal, dtype, sequence):
-    if torch.cuda.get_device_capability() not in ((8, 9), (12, 0)):
-        pytest.skip("requires native quantized-Q Piper")
     torch.manual_seed(333)
     q = torch.randn(2, 4, sequence, head_dim, device="cuda", dtype=dtype)
     k = torch.randn(
         2, 2, sequence if causal else sequence + 17, head_dim, device="cuda", dtype=dtype
     )
     v = torch.randn_like(k)
-    grouped = _qk_quantization("cuda") == "per_warp"
+    target = AcceleratorTarget.from_device(q.device)
+    if not dispatch.supports_quantized_query(target):
+        pytest.skip("requires native quantized-Q Piper")
+    grouped = dispatch.select_qk_quantization(target) == "per_warp"
+    plan = policy.select_execution_plan(
+        target, head_dim=head_dim, is_causal=causal, query_length=sequence
+    )
+    if plan.attention_kernel == "triton":
+        # Pointer loads and stored V logs match the native contract's storage.
+        plan = replace(plan, use_tensor_descriptors=False, derive_value_log_bound=False)
+    context = nvidia._prepare_piper_context(k, v, is_causal=causal, execution_plan=plan)
+    assert isinstance(context.key, torch.Tensor)
+    assert isinstance(context.value, torch.Tensor)
     qdata, qs = quantization.prepare_query(
         q, head_dim**-0.5, grouped=grouped, storage_query_length=(sequence + 63) // 64 * 64
     )
-    storage = (k.shape[2] + 63) // 64 * 64
-    k_codes, k_scales, k_center, v_codes, mult, logs, v_mean = _prepare_kv_ref(
-        k, v, grouped=grouped, storage_key_length=storage
+    padding = (-k.shape[2]) % 64
+    storage = k.shape[2] + padding
+    logs = (
+        torch.zeros((2, 2, storage), device="cuda")
+        if plan.derive_value_log_bound
+        else F.pad(context.value_log_scale.float(), (0, padding))
     )
-    actual = torch.ops.piper_kernels.piper_attention_from_quantized.default(
+    prepared = (
         qdata,
         qs,
-        k_codes,
-        k_scales,
-        k_center,
-        v_codes,
-        mult,
+        F.pad(context.key, (0, 0, 0, storage - context.key.shape[2])),
+        context.key_scale if grouped else F.pad(context.key_scale, (0, padding)),
+        context.key_center,
+        F.pad(context.value, (0, storage - context.value.shape[3])),
+        F.pad(context.value_scale_multiplier, (0, padding)),
         logs,
-        v_mean,
+        context.value_mean,
         sequence,
         k.shape[2],
         causal,
         dtype,
     )
-    # Trailing padded rows beyond key_length must not affect output at all.
-    k_dirty = k_codes.clone()
-    v_dirty = v_codes.clone()
-    k_dirty[:, :, k.shape[2] :] = 99
-    v_dirty[:, :, :, k.shape[2] :] = -99
-    with_dirty_padding = torch.ops.piper_kernels.piper_attention_from_quantized.default(
-        qdata,
-        qs,
-        k_dirty,
-        k_scales,
-        k_center,
-        v_dirty,
-        mult,
-        logs,
-        v_mean,
-        sequence,
-        k.shape[2],
-        causal,
-        dtype,
-    )
-    torch.testing.assert_close(actual, with_dirty_padding, atol=0, rtol=0)
-
+    actual = torch.ops.piper_kernels.piper_attention_from_quantized.default(*prepared)
     expected = piper_attention(q, k, v, is_causal=causal)
-    torch.testing.assert_close(actual, expected, atol=8e-2, rtol=2e-2)
-    assert torch.linalg.vector_norm(
-        actual.float() - expected.float()
-    ) <= 5e-3 * torch.linalg.vector_norm(expected.float())
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
 
 @pytest.mark.parametrize("batch", [0, 2])

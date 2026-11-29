@@ -8,25 +8,7 @@ import torch
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.linear.convrot.int8._nvidia import policy as nvidia_policy
 from piper_kernels.linear.convrot.int8._plan import LinearExecutionPlan
-
-
-def _expected_fused_chunks(in_features: int) -> tuple[int, int] | None:
-    block_size = max(128, 1 << (in_features - 1).bit_length())
-    if block_size <= 4096:
-        return 1, block_size
-    candidates = [
-        (chunk_count, chunk_size)
-        for chunk_count in (1, 2, 3)
-        for chunk_width in [(in_features + chunk_count - 1) // chunk_count]
-        for chunk_size in [max(128, 1 << (chunk_width - 1).bit_length())]
-        if chunk_size <= 16384
-        and not (chunk_count == 1 and chunk_size > 8192)
-        and chunk_size * (chunk_count - 1) < in_features
-    ]
-    if not candidates:
-        return None
-    return min(candidates, key=lambda candidate: (candidate[0] * candidate[1], candidate[0]))
-
+from piper_kernels.weights.convrot.int8._packing import fused_preparation_chunks
 
 _SM120 = AcceleratorTarget("cuda", "sm120")
 _SM8X_ARCHITECTURES = ["sm80", "sm86", "sm87", "sm89"]
@@ -113,7 +95,7 @@ def test_execution_planning_rejects_unsupported_targets(target):
     [16, 128, 512, 4_096, 4_097, 5_376, 8_192, 8_193, 14_336, 16_640, 28_672, 49_152, 49_153],
 )
 def test_fused_preparation_chunking_and_fusion_extent_contracts(in_features: int) -> None:
-    chunks = _expected_fused_chunks(in_features)
+    chunks = fused_preparation_chunks(in_features)
     plan = nvidia_policy.select_execution_plan(_SM120, in_features=in_features)
     _assert_valid_nvidia_schedule(plan)
 

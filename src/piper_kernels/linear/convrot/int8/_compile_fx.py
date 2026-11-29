@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-import operator
 from dataclasses import dataclass
 
 import torch
 
+from piper_kernels._fx import emit_tuple_result
 from piper_kernels.compiler import bind_call, node_tensor_metadata
 from piper_kernels.linear import _bias
 
@@ -117,8 +117,6 @@ def valid_input_scale(node: object, device: torch.device) -> bool:
     """Check static scale metadata before consuming a semantic linear in a fusion."""
     if node is None:
         return True
-    if not isinstance(node, torch.fx.Node):
-        return False
     value = node_tensor_metadata(node)
     return bool(
         value is not None
@@ -163,15 +161,12 @@ def emit_prepared_input(
     assert input_value is not None
     input_qdata_value = input_value.new_empty(prepared_shape, dtype=torch.int8)
     row_scales_value = input_value.new_empty(prepared_shape[:-1], dtype=torch.float32)
-    prepared = graph.call_function(
+    input_qdata, row_scales = emit_tuple_result(
+        graph,
         torch.ops.piper_kernels.convrot_int8_prepare_input.default,
-        args=(input_node, group_size, activation_fn, input_scale),
+        (input_node, group_size, activation_fn, input_scale),
+        (input_qdata_value, row_scales_value),
     )
-    prepared.meta["val"] = (input_qdata_value, row_scales_value)
-    input_qdata = graph.call_function(operator.getitem, args=(prepared, 0))
-    input_qdata.meta["val"] = input_qdata_value
-    row_scales = graph.call_function(operator.getitem, args=(prepared, 1))
-    row_scales.meta["val"] = row_scales_value
     return input_qdata, row_scales, input_value.dtype
 
 

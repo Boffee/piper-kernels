@@ -10,7 +10,7 @@ from gguf_format._fixtures import finite_packed, reference_case
 from torch._subclasses.fake_tensor import FakeTensorMode
 
 from piper_kernels.gguf import GGUFQuantizationType
-from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
+from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor, _gguf
 from piper_kernels.weights.convrot.int8 import triton as int8_weight_triton
 
 _gpu = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA or ROCm")
@@ -173,6 +173,8 @@ def test_conversion_requires_a_matching_triton_driver(monkeypatch):
 )
 def test_generic_conversion_widths_and_bounded_batches(monkeypatch, quant_type, width, dtype):
     monkeypatch.setattr(int8_weight_triton, "select_conversion_chunks", lambda target, width: None)
+    # Force repeated batches, including a one-row tail and maxima larger than the budget.
+    monkeypatch.setattr(int8_weight_triton, "_GGUF_MAXIMA_BYTES", 48)
     packed, dense = reference_case(quant_type, seed=75, rows=5, features=width)
     expected = ConvRotInt8Tensor.from_hp(dense.cuda(), group_size=16)
     device_packed = packed.cuda()
@@ -182,18 +184,13 @@ def test_generic_conversion_widths_and_bounded_batches(monkeypatch, quant_type, 
     q_storage = torch.full((5 * width + 8,), 99, device="cuda", dtype=torch.int8)
     s_storage = torch.full((13,), -99.0, device="cuda")
     outputs = (q_storage[4:-4].reshape(5, width), s_storage[4:-4].reshape(5, 1))
-    weight = ConvRotInt8Tensor.from_quantized(
-        outputs[0],
-        outputs[1],
-        group_size=16,
-        logical_dtype=dtype,
+    actual = _gguf.convert(
+        strided[:, ::2], quant_type=quant_type, group_size=16, logical_dtype=dtype, out=outputs
     )
-    actual = weight.copy_from_gguf_(strided[:, ::2], quant_type=quant_type)
-    assert actual is weight
-    assert actual.qdata is outputs[0]
-    assert actual.scale is outputs[1]
-    assert (actual.qdata.short() - expected.qdata.short()).abs().max().item() <= 1
-    torch.testing.assert_close(actual.scale, expected.scale, rtol=2e-6, atol=1e-30)
+    assert actual[0] is outputs[0]
+    assert actual[1] is outputs[1]
+    assert (actual[0].short() - expected.qdata.short()).abs().max().item() <= 1
+    torch.testing.assert_close(actual[1], expected.scale, rtol=2e-6, atol=1e-30)
     assert (q_storage[:4] == 99).all()
     assert (q_storage[-4:] == 99).all()
     assert (s_storage[:4] == -99).all()
@@ -331,8 +328,8 @@ def test_shared_conversion_keeps_wide_row_fallback(monkeypatch):
     assert weight.scale.isfinite().all()
 
 
-@pytest.mark.parametrize("shape", [(1, 256), (2, 128)])
-def test_conversion_validates_output_storage_before_execution(monkeypatch, shape):
+@pytest.mark.parametrize("invalid", ["shape", "dtype", "noncontiguous", "scale"])
+def test_conversion_validates_output_storage_before_execution(monkeypatch, invalid):
     def unexpected(*args):
         raise AssertionError("invalid output reached the converter")
 
@@ -341,11 +338,21 @@ def test_conversion_validates_output_storage_before_execution(monkeypatch, shape
     reference = finite_packed(GGUFQuantizationType.Q4_K)
     with FakeTensorMode():
         packed = torch.empty(reference.shape, device="cuda:0", dtype=reference.dtype)
-        weight = ConvRotInt8Tensor.from_quantized(
-            torch.empty(shape, device="cuda:0", dtype=torch.int8),
-            torch.empty(shape[0], 1, device="cuda:0"),
-            group_size=64,
-            logical_dtype=torch.bfloat16,
-        )
+        qdata = torch.empty(2, 256, device="cuda:0", dtype=torch.int8)
+        scale = torch.empty(2, 1, device="cuda:0")
+        if invalid == "shape":
+            qdata = qdata[:1]
+        elif invalid == "dtype":
+            qdata = qdata.float()
+        elif invalid == "noncontiguous":
+            qdata = torch.empty(2, 512, device="cuda:0", dtype=torch.int8)[:, ::2]
+        else:
+            scale = scale.double()
         with pytest.raises(ValueError, match="output storage is incompatible"):
-            weight.copy_from_gguf_(packed, quant_type=GGUFQuantizationType.Q4_K)
+            _gguf.convert(
+                packed,
+                quant_type=GGUFQuantizationType.Q4_K,
+                group_size=64,
+                logical_dtype=torch.bfloat16,
+                out=(qdata, scale),
+            )

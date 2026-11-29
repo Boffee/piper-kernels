@@ -1,5 +1,6 @@
 """Quantized dense Q keeps metadata validation and native attention semantics."""
 
+import sys
 from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from unittest.mock import Mock
@@ -14,6 +15,7 @@ from torch.utils._python_dispatch import TorchDispatchMode
 from piper_kernels import piper_attention
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.attention.kernels.qk_quantization.int8.sage import triton as qk_quantization
+from piper_kernels.attention.piper_attention import _backend
 from piper_kernels.attention.piper_attention import _quantized_dispatch as dispatch
 from piper_kernels.attention.piper_attention._nvidia import policy as nvidia_policy
 from piper_kernels.attention.piper_attention._nvidia import triton as nvidia
@@ -82,7 +84,7 @@ def _forbid_runtime(monkeypatch):
 def test_metadata_validation_accepts_ragged_gqa_without_tensor_operations(
     monkeypatch, device, dtype, causal, granularity
 ):
-    with FakeTensorMode() if device != "meta" else nullcontext():
+    with FakeTensorMode() if device == "cuda:0" else nullcontext():
         operands = _inputs(
             device=device,
             dtype=dtype,
@@ -90,8 +92,20 @@ def test_metadata_validation_accepts_ragged_gqa_without_tensor_operations(
             causal=causal,
             granularity=granularity,
         )
+    with _forbid_runtime(monkeypatch), _NoTensorOperations():
+        assert dispatch._validate_quantized_query(*operands) == (2, 6, 65, 64)
+    with FakeTensorMode() if device != "meta" else nullcontext():
+        fake_operands = _inputs(
+            device=device,
+            dtype=dtype,
+            key_length=65 if causal else 97,
+            causal=causal,
+            granularity=granularity,
+        )
         with _forbid_runtime(monkeypatch):
-            output = torch.ops.piper_kernels.piper_attention_from_quantized_query.default(*operands)
+            output = torch.ops.piper_kernels.piper_attention_from_quantized_query.default(
+                *fake_operands
+            )
     assert output.shape == (2, 6, 65, 64)
 
 
@@ -281,9 +295,13 @@ def test_select_qk_quantization_follows_the_target_plans(target, granularity):
 
 
 @pytest.mark.parametrize("architecture", ["gfx1200", "gfx1201", "gfx1100", "gfx942"])
-def test_native_amd_target_gate(architecture):
+@pytest.mark.parametrize("platform", ["linux", "win32", "darwin"])
+def test_native_amd_target_gate(monkeypatch, architecture, platform):
+    monkeypatch.setattr(sys, "platform", platform)
     target = AcceleratorTarget("hip", architecture)
-    assert dispatch.supports_quantized_query(target) is (architecture in ("gfx1200", "gfx1201"))
+    expected = platform in ("linux", "win32") and architecture in ("gfx1200", "gfx1201")
+    assert dispatch.supports_quantized_query(target) is expected
+    assert dispatch.supports_quantized_query(target) is _backend.supports_amd_target(target)
 
 
 _CUDA_CAPABILITIES = {

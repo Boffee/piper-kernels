@@ -1217,11 +1217,12 @@ def test_cuda_compile_lifetime_chunks_a_projected_coarse_gate(
         device="cuda",
         dtype=dtype,
     )
+    blocks = sequence_length // 64
     block_lengths = torch.tensor(
-        [64, 17, 51] * (sequence_length // 192), device="cuda", dtype=torch.int32
+        ([64, 17, 51] * (blocks // 3 + 1))[:blocks],
+        device="cuda",
+        dtype=torch.int32,
     )
-    if block_lengths.numel() < sequence_length // 64:
-        block_lengths = torch.full((sequence_length // 64,), 64, device="cuda", dtype=torch.int32)
     valid_rows = (torch.arange(64, device="cuda")[None, :] < block_lengths[:, None]).flatten()
     capture = TargetCapturePass()
     with torch.no_grad():

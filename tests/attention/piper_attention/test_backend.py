@@ -16,6 +16,7 @@ from _accelerators import (
 from torch._subclasses.fake_tensor import FakeTensorMode
 
 from piper_kernels import kv_chunk_storage_specs, piper_attention
+from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.attention.piper_attention import _backend, _validation, dispatch
 
 try:
@@ -59,9 +60,13 @@ def _run_fake_piper_attention(monkeypatch: pytest.MonkeyPatch) -> bool:
 def test_amd_target_gate(monkeypatch, architecture, platform):
     monkeypatch.setattr(sys, "platform", platform)
     mock_rocm_target(monkeypatch, architecture)
+    target = AcceleratorTarget("hip", architecture)
     expected_native = platform in ("linux", "win32") and architecture in ("gfx1200", "gfx1201")
-    used_fallback = _run_fake_piper_attention(monkeypatch)
-    assert used_fallback is (not expected_native)
+    assert _backend.supports_amd_target(target) is expected_native
+    assert _backend.select_backend(target) is (_backend.amd_attention if expected_native else None)
+    if _amd_gluon is not None:
+        used_fallback = _run_fake_piper_attention(monkeypatch)
+        assert used_fallback is (not expected_native)
 
 
 @pytest.mark.parametrize(
@@ -81,8 +86,13 @@ def test_nvidia_target_gate(
     monkeypatch, architecture, capability, expected_native, expected_key_scales
 ):
     mock_cuda_target(monkeypatch, capability)
-    used_fallback = _run_fake_piper_attention(monkeypatch)
-    assert used_fallback is (not expected_native)
+    target = AcceleratorTarget("cuda", architecture)
+    assert _backend.select_backend(target) is (
+        _backend.nvidia_attention if expected_native else None
+    )
+    if _nvidia_triton is not None:
+        used_fallback = _run_fake_piper_attention(monkeypatch)
+        assert used_fallback is (not expected_native)
     specs = kv_chunk_storage_specs(1, 2, 64, device=architecture)
     assert specs["key_scale"][0] == (1, 2, expected_key_scales)
 

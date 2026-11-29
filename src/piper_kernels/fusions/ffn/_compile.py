@@ -237,11 +237,7 @@ def _valid_ffn_io(
         and input_value.is_contiguous()
         and output_value.dtype is input_value.dtype
         and output_value.device == input_value.device
-        and output_value.ndim == input_value.ndim
-        and all(
-            same_dimension(out_dim, in_dim)
-            for out_dim, in_dim in zip(output_value.shape[:-1], input_value.shape[:-1], strict=True)
-        )
+        and same_shape(output_value.shape[:-1], input_value.shape[:-1])
         and same_dimension(output_value.shape[-1], output_features)
     )
 

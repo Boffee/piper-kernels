@@ -12,6 +12,7 @@ from _accelerators import (
     mock_triton_driver,
 )
 from _compile_capture import TargetCapturePass
+from _oracles import apply_activation
 from torch._inductor.decomposition import select_decomp_table
 from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.fx.experimental.proxy_tensor import make_fx
@@ -19,8 +20,75 @@ from torch.nn import functional as F  # noqa: N812
 
 from piper_kernels import compile_options
 from piper_kernels.linear.convrot import convrot_int8_linear
-from piper_kernels.linear.convrot.int8 import reference
-from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
+from piper_kernels.linear.convrot.int8 import _backend, _functional, _ops, reference
+from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor, _update
+from piper_kernels.weights.convrot.int8 import _update_reference as int8_update_reference
+
+
+class _RecordingBackend:
+    """A CPU test implementation using the existing quantized reference contract."""
+
+    def __init__(self):
+        self.calls = []
+
+    def linear(
+        self,
+        value,
+        weight_qdata,
+        weight_scale,
+        bias,
+        group_size,
+        activation_fn=None,
+        input_scale=None,
+    ):
+        self.calls.append("linear")
+        return reference.linear(
+            value,
+            weight_qdata,
+            weight_scale,
+            group_size,
+            bias,
+            activation_fn=activation_fn,
+            input_scale=input_scale,
+        )
+
+    def prepare_input(self, value, group_size, activation_fn=None, input_scale=None, *, out=None):
+        self.calls.append("prepare")
+        prepared = reference.prepare_input(
+            apply_activation(value, activation_fn), group_size, input_scale
+        )
+        if out is None:
+            return prepared
+        for output, prepared_value in zip(out, prepared, strict=True):
+            output.copy_(prepared_value)
+        return out
+
+    def linear_prepared(
+        self,
+        input_qdata,
+        input_scale,
+        weight_qdata,
+        weight_scale,
+        bias,
+        logical_dtype,
+        *,
+        out=None,
+        second_projection=None,
+    ):
+        self.calls.append("project")
+        result = reference.linear_prepared(
+            input_qdata, input_scale, weight_qdata, weight_scale, logical_dtype, bias
+        )
+        if second_projection is not None:
+            weight, scale, second_bias = second_projection
+            second = reference.linear_prepared(
+                input_qdata, input_scale, weight, scale, logical_dtype, second_bias
+            )
+            result = torch.cat((result, second), dim=-1)
+        if out is None:
+            return result
+        out.copy_(result)
+        return out
 
 
 def _operands(
@@ -109,13 +177,54 @@ def test_eager_validated_linear_uses_shared_op(
 
 @pytest.mark.parametrize("device", ["cpu", "meta"])
 def test_linear_storage_entrypoint_rejects_convolution_weights(device):
-    weight = ConvRotInt8Tensor.from_quantized(
-        torch.empty(2, 3, 3, 3, 64, dtype=torch.int8, device=device),
-        torch.ones(2, 1, device=device),
-        group_size=64,
-    )
+    qdata = torch.empty(2, 3, 3, 3, 64, dtype=torch.int8, device=device)
+    scale = torch.ones(2, 1, device=device)
+    weight = ConvRotInt8Tensor.from_quantized(qdata, scale, group_size=64)
     with pytest.raises(NotImplementedError, match="2-D"):
         F.linear(torch.empty(1, 3, device=device), weight)
+    with pytest.raises(ValueError, match="requires 2-D qdata"):
+        _functional.linear(torch.empty(1, 3, device=device), qdata, scale, torch.float32, 64)
+
+
+def test_compiled_preparation_sharing_resolves_backend_at_execution(monkeypatch):
+    selected = [_RecordingBackend()]
+    monkeypatch.setattr(_backend, "select_linear_backend", lambda value: selected[0])
+    value, weight, bias = _operands()
+
+    def two_projections(x, w_qdata, w_scale, bias):
+        return (
+            _ops.linear(x, w_qdata, w_scale, bias, 16),
+            _ops.linear(x, w_qdata[:5], w_scale[:5], None, 16),
+        )
+
+    capture = TargetCapturePass()
+    compiled = torch.compile(
+        two_projections, fullgraph=True, options=capture.wrap_options(compile_options())
+    )
+    with torch.inference_mode():
+        expected = two_projections(value, weight.qdata, weight.scale, bias)
+        selected[0].calls.clear()
+        actual = compiled(value, weight.qdata, weight.scale, bias)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        assert selected[0].calls == ["prepare", "project", "project"]
+        assert (
+            capture.targets.count(torch.ops.piper_kernels.convrot_int8_prepare_input.default) == 1
+        )
+        assert (
+            capture.targets.count(torch.ops.piper_kernels.convrot_int8_linear_prepared.default) == 2
+        )
+        assert torch.ops.piper_kernels.convrot_int8_linear.default not in capture.targets
+
+        previous = selected[0]
+        previous.calls.clear()
+        selected[0] = _RecordingBackend()
+        compile_count = capture.calls
+        actual = compiled(value, weight.qdata, weight.scale, bias)
+
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    assert selected[0].calls == ["prepare", "project", "project"]
+    assert previous.calls == []
+    assert capture.calls == compile_count
 
 
 def test_compiled_preparation_sharing_rewrites_fx_graph():
@@ -242,20 +351,25 @@ def test_fake_schemas_need_no_implementation(monkeypatch, static):
 
 
 @pytest.mark.parametrize("operation", ["add", "addmm"])
-def test_linear_only_implementation_preserves_weight_update_fallback(operation):
+def test_linear_only_implementation_preserves_weight_update_fallback(monkeypatch, operation):
+    implementation = _RecordingBackend()
+    monkeypatch.setattr(_backend, "select_linear_backend", lambda value: implementation)
     _value, weight, _bias = _operands()
-    replay = weight.clone()
+    expected_weight, expected_scale = weight.qdata.clone(), weight.scale.clone()
     delta = torch.ones_like(weight.qdata, dtype=torch.float32)
     if operation == "add":
-        weight.add_(delta)
-        replay.add_(delta)
+        assert not _update._use_triton(weight.qdata)
+        _update.add_(weight.qdata, weight.scale, torch.float32, 16, delta)
+        int8_update_reference.add_(expected_weight, expected_scale, delta, 16, 1.0, 1.0)
     else:
+        assert not _update._use_triton(weight.qdata)
         mat1, mat2 = torch.ones(7, 2), torch.ones(2, 32)
-        weight.addmm_(mat1, mat2)
-        replay.addmm_(mat1, mat2)
+        _update.addmm_(weight.qdata, weight.scale, torch.float32, 16, mat1, mat2)
+        int8_update_reference.addmm_(expected_weight, expected_scale, mat1, mat2, 16, 1.0, 1.0)
 
-    assert torch.equal(weight.qdata, replay.qdata)
-    assert torch.equal(weight.scale, replay.scale)
+    assert torch.equal(weight.qdata, expected_weight)
+    assert torch.equal(weight.scale, expected_scale)
+    assert implementation.calls == []
 
 
 def test_explicit_optimized_ops_fail_if_no_implementation_exists():

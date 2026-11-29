@@ -2,6 +2,7 @@
 
 import re
 import sys
+from typing import Any
 
 import pytest
 import torch
@@ -192,21 +193,21 @@ def test_public_fused_preparation_runs_and_matches_graph(head_dim, padded):
 def test_fused_qk_compilation_is_reused_across_sequence_shapes(preparation, head_dim):
     import triton  # noqa: PLC0415
 
-    compiles: dict[str, set[str]] = {
-        "_quantize_query_with_summary_kernel": set(),
-        "_quantize_value_per_tile_kernel": set(),
-        "quantize_query_per_warp_kernel": set(),
-        "quantize_key_tile_centered_per_block_kernel": set(),
-        "_block_summary_kernel": set(),
+    launches: dict[str, list[Any]] = {
+        "_quantize_query_with_summary_kernel": [],
+        "_quantize_value_per_tile_kernel": [],
+        "quantize_query_per_warp_kernel": [],
+        "quantize_key_tile_centered_per_block_kernel": [],
+        "_block_summary_kernel": [],
     }
-    previous = triton.knobs.compilation.listener
 
-    def listener(*, src, metadata, metadata_group, times, cache_hit) -> None:
-        name = src.fn.__name__
-        if name in compiles:
-            compiles[name].add(metadata["hash"])
+    def record_launch(metadata: Any) -> None:
+        info = metadata.get()
+        name = info.get("name")
+        if name in launches:
+            launches[name].append(info["function"])
 
-    triton.knobs.compilation.listener = listener
+    triton.knobs.runtime.launch_enter_hook.add(record_launch)
     try:
         for batch, heads, rows, sparse_key_blocks, head_major in (
             (1, 4, 1024, 16, False),
@@ -252,14 +253,20 @@ def test_fused_qk_compilation_is_reused_across_sequence_shapes(preparation, head
             assert torch.count_nonzero(prepared_ops.query_summary) == 0
             assert torch.count_nonzero(prepared_ops.key_summary) == 0
             assert torch.count_nonzero(prepared_ops.key_aux) == 0
+        torch.cuda.synchronize()
     finally:
-        triton.knobs.compilation.listener = previous
+        triton.knobs.runtime.launch_enter_hook.remove(record_launch)
 
-    assert len(compiles["_quantize_query_with_summary_kernel"]) <= 1
-    assert len(compiles["_quantize_value_per_tile_kernel"]) <= 1
-    assert len(compiles["quantize_query_per_warp_kernel"]) <= 1
-    assert len(compiles["quantize_key_tile_centered_per_block_kernel"]) <= 2
-    assert len(compiles["_block_summary_kernel"]) <= 2
+    for kernel_name in (
+        "_quantize_query_with_summary_kernel",
+        "_quantize_value_per_tile_kernel",
+        "quantize_query_per_warp_kernel",
+    ):
+        assert len(launches[kernel_name]) >= 5, (kernel_name, launches[kernel_name])
+        assert len(set(launches[kernel_name])) == 1, (kernel_name, launches[kernel_name])
+    for kernel_name in ("quantize_key_tile_centered_per_block_kernel", "_block_summary_kernel"):
+        assert len(launches[kernel_name]) >= 5, (kernel_name, launches[kernel_name])
+        assert 1 <= len(set(launches[kernel_name])) <= 2, (kernel_name, launches[kernel_name])
 
 
 @pytest.mark.parametrize("head_dim", [64, 128])
