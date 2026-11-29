@@ -248,7 +248,6 @@ def test_nvidia_value_preparation_accepts_runtime_head_count(architecture, head_
     constants = {
         "store_log_scale": True,
         "scale_by_p_range": True,
-        "pack_wmma": False,
         "tile_layout": False,
         "scatter_slots": False,
         "head_dim": head_dim,
@@ -335,15 +334,16 @@ def test_kv_freeze_8_target_compile_zero_spills(
     dtype: torch.dtype,
     head_dim: int,
 ) -> None:
-    # Pre-existing _quantize_value_k1024_kernel spills SGPRs into VGPRs on HIP
-    # (gfx942/1100/1151 at D=128, gfx1201 at D=64/128) with zero VGPR or scratch spills.
+    # Triton _quantize_value_k1024_kernel spills SGPRs on non-RDNA4 HIP targets
+    # (gfx942/1100/1151 at D=128), while RDNA4 (gfx1201) Gluon K1024/V1024 compiles
+    # with zero VGPR, SGPR, or scratch spills.
     _assert_zero_spill_kernels(
         target,
         2,
         lambda compile_fn: _kv_compile.compile_kv_freeze_kernels(
             target, dtype=dtype, head_dim=head_dim, compile_fn=compile_fn
         ),
-        check_sgpr_spills=False,
+        check_sgpr_spills=target.backend != "hip" or target.arch in ("gfx1200", "gfx1201"),
     )
 
 

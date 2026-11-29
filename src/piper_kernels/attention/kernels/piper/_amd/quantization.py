@@ -1,4 +1,4 @@
-"""Shared vectorized 8-warp RDNA4 Gluon quantization primitives and Q preparation."""
+"""Shared vectorized 8-warp RDNA4 Gluon quantization primitives for Q, K1024, and V1024."""
 
 # Gluon device parameters, layouts, and static tuples are not Python runtime values.
 # ruff: noqa: ANN001, ANN202, PLR0913, PLR0917
@@ -8,6 +8,8 @@
 from __future__ import annotations
 
 import torch
+import triton
+from torch._subclasses.fake_tensor import is_fake
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
@@ -19,10 +21,14 @@ from piper_kernels.attention.kernels.qk_quantization.int8.sage._rotation import 
 )
 
 TILE_ROWS = 64
+CENTER_CHUNK = 1024
+TILES_PER_CHUNK = CENTER_CHUNK // TILE_ROWS
 QUERY_SCALE_ROWS = 32
 
 GL_TILE_ROWS = gl.constexpr(TILE_ROWS)
 GL_TILE_ROWS_F32 = gl.constexpr(float(TILE_ROWS))
+GL_CENTER_CHUNK = gl.constexpr(CENTER_CHUNK)
+GL_TILES_PER_CHUNK = gl.constexpr(TILES_PER_CHUNK)
 GL_QUERY_SCALE_ROWS = gl.constexpr(QUERY_SCALE_ROWS)
 _GL_HADAMARD_W0 = gl.constexpr(SIGNED_HADAMARD_MASK[0])
 _GL_HADAMARD_W1 = gl.constexpr(SIGNED_HADAMARD_MASK[1])
@@ -77,6 +83,38 @@ PREP_COMMON_DO_NOT_SPECIALIZE = (
     "heads",
     "heads_inner",
 )
+_K1024_DO_NOT_SPECIALIZE = (
+    "key_length",
+    "storage_key_length",
+    "scale_groups",
+    "num_slots",
+    "heads",
+    "stride_kb",
+    "stride_kh",
+    "stride_kn",
+    "stride_ob",
+    "stride_oh",
+    "stride_on",
+    "stride_sb",
+    "stride_sh",
+    "stride_cb",
+    "stride_ch",
+)
+_V1024_DO_NOT_SPECIALIZE = (
+    "key_length",
+    "meta_storage_length",
+    "num_slots",
+    "heads",
+    "stride_vb",
+    "stride_vh",
+    "stride_vn",
+    "stride_ob",
+    "stride_oh",
+    "stride_mb",
+    "stride_mh",
+    "stride_cb",
+    "stride_ch",
+)
 
 _SWIZZLE_SWAP_ASM = gl.constexpr(
     tuple(
@@ -97,9 +135,43 @@ def is_aligned_16b(tensor: torch.Tensor) -> bool:
     return (
         (8 * element_bytes) % 16 == 0
         and tensor.stride(3) == 1
-        and tensor.data_ptr() % 16 == 0
+        and (is_fake(tensor) or tensor.data_ptr() % 16 == 0)
         and all((stride * element_bytes) % 16 == 0 for stride in tensor.stride()[:3])
     )
+
+
+def _is_aligned_kv_strides(
+    input_tensor: torch.Tensor,
+    input_stride_batch: int,
+    input_stride_head: int,
+    input_stride_token: int,
+    output_tensor: torch.Tensor,
+    output_stride_batch: int,
+    output_stride_head: int,
+    output_stride_token: int | None = None,
+) -> bool:
+    """Check 16-byte alignment on K/V inputs and 8-byte alignment on INT8 outputs."""
+    element_bytes = input_tensor.element_size()
+    input_aligned = (
+        (8 * element_bytes) % 16 == 0
+        and input_tensor.stride(-1) == 1
+        and (is_fake(input_tensor) or input_tensor.data_ptr() % 16 == 0)
+        and all(
+            (stride * element_bytes) % 16 == 0
+            for stride in (input_stride_batch, input_stride_head, input_stride_token)
+        )
+    )
+    output_strides = (
+        (output_stride_batch, output_stride_head)
+        if output_stride_token is None
+        else (output_stride_batch, output_stride_head, output_stride_token)
+    )
+    output_aligned = (
+        output_tensor.stride(-1) == 1
+        and (is_fake(output_tensor) or output_tensor.data_ptr() % 8 == 0)
+        and all(stride % 8 == 0 for stride in output_strides)
+    )
+    return input_aligned and output_aligned
 
 
 @gluon.jit
@@ -629,3 +701,1013 @@ def prepare_query(
             llvm_fn_attrs=PREP_LLVM_FN_ATTRS,
         )
     return query_int8, query_scale
+
+
+@gluon.jit
+def _store_chunk_summary_vec(
+    output_ptr,
+    summary,
+    out_outer,
+    out_chunk,
+    stride_cb,
+    stride_ch,
+    head_base,
+    heads,
+    head_dim: gl.constexpr,
+    scatter_slots: gl.constexpr,
+    mask_heads: gl.constexpr,
+):
+    """Store one ``[128]`` FP32 K/V chunk summary into strided chunk storage."""
+    columns = gl.arange(0, 128, summary.type.layout)
+    outer_base = out_outer * stride_cb.to(gl.int64)
+    chunk_offset = 0 if scatter_slots else out_chunk.to(gl.int64) * head_dim
+    if head_dim == 64:
+        local_head = columns // 64
+        head_index = (head_base + local_head).to(gl.int64)
+        offsets = outer_base + head_index * stride_ch.to(gl.int64) + chunk_offset + (columns % 64)
+        if mask_heads:
+            gl.store(output_ptr + offsets, summary, mask=(head_base + local_head) < heads)
+        else:
+            gl.store(output_ptr + offsets, summary)
+    else:
+        offsets = (
+            outer_base + head_base.to(gl.int64) * stride_ch.to(gl.int64) + chunk_offset + columns
+        )
+        gl.store(output_ptr + offsets, summary)
+
+
+@gluon.jit
+def _accumulate_chunk_sum_vec(
+    input_ptr,
+    in_outer,
+    head_base,
+    in_tile_base,
+    full_tiles,
+    has_partial_tile,
+    stride_b,
+    stride_h,
+    stride_n,
+    active_key_length,
+    valid_count,
+    heads,
+    head_dim: gl.constexpr,
+    scatter_slots: gl.constexpr,
+    mask_heads: gl.constexpr,
+    aligned_16b: gl.constexpr,
+):
+    """Load all active tiles of one K1024/V1024 chunk and return column mean in VEC slice."""
+    sum_acc = gl.zeros([64, 128], gl.float32, VEC_TILE_LAYOUT)
+    for tile in range(full_tiles):
+        tile_index = tile if scatter_slots else in_tile_base + tile
+        values, _row_valid = load_tile_vec(
+            input_ptr,
+            in_outer,
+            head_base,
+            tile_index,
+            stride_b,
+            stride_h,
+            stride_n,
+            input_ptr,
+            active_key_length,
+            heads,
+            head_dim,
+            False,
+            False,
+            mask_heads,
+            aligned_16b,
+        )
+        sum_acc = sum_acc + values
+    if (not scatter_slots) and has_partial_tile:
+        partial_index = in_tile_base + full_tiles
+        values, _row_valid = load_tile_vec(
+            input_ptr,
+            in_outer,
+            head_base,
+            partial_index,
+            stride_b,
+            stride_h,
+            stride_n,
+            input_ptr,
+            active_key_length,
+            heads,
+            head_dim,
+            False,
+            True,
+            mask_heads,
+            aligned_16b,
+        )
+        sum_acc = sum_acc + values
+    mean = reduce_column_mean_vec(sum_acc, gl.maximum(valid_count, 1).to(gl.float32))
+    return mean, gl.convert_layout(mean, gl.SliceLayout(0, VEC_TILE_LAYOUT))
+
+
+@gluon.jit
+def _quantize_key_k1024_tile(
+    key_ptr,
+    output_ptr,
+    scale_ptr,
+    mean_bcast,
+    in_outer,
+    out_outer,
+    head_base,
+    in_tile,
+    out_tile,
+    stride_kb,
+    stride_kh,
+    stride_kn,
+    stride_ob,
+    stride_oh,
+    stride_on,
+    stride_sb,
+    stride_sh,
+    active_key_length,
+    storage_key_length,
+    scale_groups,
+    heads,
+    head_dim: gl.constexpr,
+    scatter_slots: gl.constexpr,
+    mask_rows: gl.constexpr,
+    mask_heads: gl.constexpr,
+    aligned_16b: gl.constexpr,
+):
+    """Center, rotate, quantize, and store one ``[64, 128]`` K64 tile."""
+    values, row_valid = load_tile_vec(
+        key_ptr,
+        in_outer,
+        head_base,
+        in_tile,
+        stride_kb,
+        stride_kh,
+        stride_kn,
+        key_ptr,
+        active_key_length,
+        heads,
+        head_dim,
+        False,
+        mask_rows,
+        mask_heads,
+        aligned_16b,
+    )
+    centered = values - mean_bcast[None, :]
+    if mask_rows:
+        row_mask = gl.convert_layout(row_valid, gl.SliceLayout(1, centered.type.layout))
+        centered = gl.where(row_mask[:, None], centered, 0.0)
+    rotated = apply_signed_hadamard_vec(centered, head_dim)
+
+    out_tile_64 = out_tile.to(gl.int64)
+    scale_base = out_outer * stride_sb.to(gl.int64) + out_tile_64
+    if head_dim == 64:
+        rotated_heads = gl.reshape(rotated, [64, 2, 64])
+        key_scale = compute_int8_scale(gl.max(gl.max(gl.abs(rotated_heads), axis=2), axis=0))
+        key_codes = gl.reshape(round_to_int8(rotated_heads / key_scale[None, :, None]), [64, 128])
+        scale_heads = gl.arange(0, 2, key_scale.type.layout)
+        scale_offsets = scale_base + (head_base + scale_heads).to(gl.int64) * stride_sh.to(gl.int64)
+        if scatter_slots or (out_tile_64 < scale_groups.to(gl.int64)):
+            if mask_heads:
+                gl.store(
+                    scale_ptr + scale_offsets,
+                    key_scale,
+                    mask=(head_base + scale_heads) < heads,
+                )
+            else:
+                gl.store(scale_ptr + scale_offsets, key_scale)
+    else:
+        key_scale = compute_int8_scale(gl.max(gl.max(gl.abs(rotated), axis=1), axis=0))
+        key_codes = round_to_int8(rotated / key_scale)
+        scale_offset = scale_base + head_base.to(gl.int64) * stride_sh.to(gl.int64)
+        if scatter_slots or (out_tile_64 < scale_groups.to(gl.int64)):
+            gl.store(scale_ptr + scale_offset, key_scale)
+
+    layout: gl.constexpr = key_codes.type.layout
+    rows_local = gl.arange(0, 64, gl.SliceLayout(1, layout))
+    columns = gl.arange(0, 128, gl.SliceLayout(0, layout))
+    out_rows = out_tile_64 * GL_TILE_ROWS + rows_local
+    out_base = out_outer * stride_ob.to(gl.int64) + out_rows[:, None] * stride_on.to(gl.int64)
+    if head_dim == 64:
+        local_head = columns // 64
+        out_offsets = (
+            out_base
+            + (head_base + local_head[None, :]).to(gl.int64) * stride_oh.to(gl.int64)
+            + (columns % 64)[None, :]
+        )
+        head_valid = (head_base + local_head) < heads
+    else:
+        out_offsets = out_base + head_base.to(gl.int64) * stride_oh.to(gl.int64) + columns[None, :]
+        head_valid = gl.full([128], True, gl.int1, gl.SliceLayout(0, layout))
+
+    out_ptrs = (
+        gl.max_contiguous(gl.multiple_of(output_ptr + out_offsets, [1, 8]), [1, 8])
+        if aligned_16b
+        else output_ptr + out_offsets
+    )
+    if mask_rows:
+        row_store_mask = out_rows < storage_key_length.to(gl.int64)
+        store_mask = (
+            row_store_mask[:, None] & head_valid[None, :] if mask_heads else row_store_mask[:, None]
+        )
+        gl.store(out_ptrs, key_codes, mask=store_mask)
+    elif mask_heads:
+        gl.store(out_ptrs, key_codes, mask=head_valid[None, :])
+    else:
+        gl.store(out_ptrs, key_codes)
+
+
+@gluon.jit
+def _store_value_wmma_tile(
+    output_ptr,
+    value_codes,
+    out_outer,
+    head_base,
+    out_tile_64,
+    stride_ob,
+    stride_oh,
+    heads,
+    head_dim: gl.constexpr,
+    mask_heads: gl.constexpr,
+    aligned_16b: gl.constexpr,
+):
+    """Transpose one ``[64, 128]`` V tile with bit3<->bit4 swizzle into vectorized b64 stores."""
+    # Fold AMD-WMMA token bit3<->bit4 swizzle into the transpose so stores vectorize as b64.
+    value_swizzled = gl.reshape(
+        gl.permute(gl.reshape(value_codes, [2, 2, 2, 8, 128]), [4, 0, 2, 1, 3]),
+        [128, 64],
+    )
+    value_transposed = gl.convert_layout(value_swizzled, VALUE_STORE_LAYOUT)
+    feature_offsets = gl.arange(0, 128, gl.SliceLayout(1, VALUE_STORE_LAYOUT))
+    token_offsets = gl.arange(0, 64, gl.SliceLayout(0, VALUE_STORE_LAYOUT))
+    base_offsets = out_outer * stride_ob.to(gl.int64) + token_offsets[None, :]
+    if head_dim == 64:
+        local_head = feature_offsets // 64
+        value_offsets = (
+            base_offsets
+            + (head_base + local_head[:, None]).to(gl.int64) * stride_oh.to(gl.int64)
+            + (out_tile_64 * 64 + (feature_offsets % 64)[:, None]) * GL_TILE_ROWS
+        )
+    else:
+        value_offsets = (
+            base_offsets
+            + head_base.to(gl.int64) * stride_oh.to(gl.int64)
+            + (out_tile_64 * 128 + feature_offsets[:, None]) * GL_TILE_ROWS
+        )
+    value_ptrs = (
+        gl.max_contiguous(gl.multiple_of(output_ptr + value_offsets, [1, 8]), [1, 8])
+        if aligned_16b
+        else output_ptr + value_offsets
+    )
+    if head_dim == 64 and mask_heads:
+        local_head = feature_offsets // 64
+        gl.store(
+            value_ptrs,
+            value_transposed,
+            mask=((head_base + local_head) < heads)[:, None],
+        )
+    else:
+        gl.store(value_ptrs, value_transposed)
+
+
+@gluon.jit
+def _quantize_value_k1024_tile(
+    value_ptr,
+    output_ptr,
+    scale_multiplier_ptr,
+    mean_bcast,
+    scale_floor,
+    in_outer,
+    out_outer,
+    head_base,
+    in_tile,
+    out_tile,
+    stride_vb,
+    stride_vh,
+    stride_vn,
+    stride_ob,
+    stride_oh,
+    stride_mb,
+    stride_mh,
+    active_key_length,
+    meta_storage_length,
+    heads,
+    scale_by_p_range: gl.constexpr,
+    scatter_slots: gl.constexpr,
+    head_dim: gl.constexpr,
+    mask_rows: gl.constexpr,
+    mask_heads: gl.constexpr,
+    aligned_16b: gl.constexpr,
+):
+    """Center, quantize, and pack one ``[64, 128]`` V64 tile into AMD-WMMA layout."""
+    values, row_valid = load_tile_vec(
+        value_ptr,
+        in_outer,
+        head_base,
+        in_tile,
+        stride_vb,
+        stride_vh,
+        stride_vn,
+        value_ptr,
+        active_key_length,
+        heads,
+        head_dim,
+        False,
+        mask_rows,
+        mask_heads,
+        aligned_16b,
+    )
+    centered = values - mean_bcast[None, :]
+    if mask_rows:
+        row_mask = gl.convert_layout(row_valid, gl.SliceLayout(1, centered.type.layout))
+        centered = gl.where(row_mask[:, None], centered, 0.0)
+
+    out_tile_64 = out_tile.to(gl.int64)
+    meta_base = out_outer * stride_mb.to(gl.int64) + out_tile_64 * GL_TILE_ROWS
+    if head_dim == 64:
+        centered_heads = gl.reshape(centered, [64, 2, 64])
+        residual_scale = compute_int8_scale(gl.max(gl.abs(centered_heads), axis=2))
+        floor_local = gl.convert_layout(scale_floor, gl.SliceLayout(0, residual_scale.type.layout))
+        value_scale = gl.maximum(residual_scale, floor_local[None, :])
+        value_codes = gl.reshape(round_to_int8(centered_heads / value_scale[:, :, None]), [64, 128])
+        scale_layout: gl.constexpr = value_scale.type.layout
+        meta_rows = gl.arange(0, 64, gl.SliceLayout(1, scale_layout))
+        scale_heads = gl.arange(0, 2, gl.SliceLayout(0, scale_layout))
+        out_rows = out_tile_64 * GL_TILE_ROWS + meta_rows
+        scale_offsets = (
+            meta_base
+            + (head_base + scale_heads[None, :]).to(gl.int64) * stride_mh.to(gl.int64)
+            + meta_rows[:, None]
+        )
+        stored_scale = value_scale * GL_P_UINT8_RANGE if scale_by_p_range else value_scale
+        head_valid = (head_base + scale_heads) < heads
+        if (not scatter_slots) and mask_rows:
+            row_meta_mask = out_rows < meta_storage_length.to(gl.int64)
+            meta_mask = (
+                row_meta_mask[:, None] & head_valid[None, :]
+                if mask_heads
+                else row_meta_mask[:, None]
+            )
+            gl.store(scale_multiplier_ptr + scale_offsets, stored_scale, mask=meta_mask)
+        elif mask_heads:
+            gl.store(scale_multiplier_ptr + scale_offsets, stored_scale, mask=head_valid[None, :])
+        else:
+            gl.store(scale_multiplier_ptr + scale_offsets, stored_scale)
+    else:
+        residual_scale = compute_int8_scale(gl.max(gl.abs(centered), axis=1))
+        value_scale = gl.maximum(residual_scale, scale_floor)
+        value_codes = round_to_int8(centered / value_scale[:, None])
+        meta_rows = gl.arange(0, 64, value_scale.type.layout)
+        out_rows = out_tile_64 * GL_TILE_ROWS + meta_rows
+        scale_offsets = meta_base + head_base.to(gl.int64) * stride_mh.to(gl.int64) + meta_rows
+        stored_scale = value_scale * GL_P_UINT8_RANGE if scale_by_p_range else value_scale
+        if (not scatter_slots) and mask_rows:
+            gl.store(
+                scale_multiplier_ptr + scale_offsets,
+                stored_scale,
+                mask=out_rows < meta_storage_length.to(gl.int64),
+            )
+        else:
+            gl.store(scale_multiplier_ptr + scale_offsets, stored_scale)
+
+    _store_value_wmma_tile(
+        output_ptr,
+        value_codes,
+        out_outer,
+        head_base,
+        out_tile_64,
+        stride_ob,
+        stride_oh,
+        heads,
+        head_dim,
+        mask_heads,
+        aligned_16b,
+    )
+
+
+@gluon.jit
+def _resolve_chunk_bounds(
+    slot_ids_ptr,
+    batch,
+    chunk,
+    key_length,
+    has_key_lengths: gl.constexpr,
+):
+    """Resolve active length, valid token count, and tile range for a dense/tail chunk."""
+    active_key_length = (
+        gl.minimum(gl.maximum(gl.load(slot_ids_ptr + batch), 0), key_length)
+        if has_key_lengths
+        else key_length
+    )
+    chunk_start = chunk.to(gl.int64) * GL_CENTER_CHUNK
+    valid_count = gl.maximum(
+        gl.minimum(GL_CENTER_CHUNK, active_key_length.to(gl.int64) - chunk_start),
+        0,
+    ).to(gl.int32)
+    full_tiles = valid_count // GL_TILE_ROWS
+    has_partial_tile = (valid_count % GL_TILE_ROWS) != 0
+    tile_base = chunk.to(gl.int64) * GL_TILES_PER_CHUNK
+    return active_key_length, valid_count, full_tiles, has_partial_tile, tile_base
+
+
+@gluon.jit(do_not_specialize=_K1024_DO_NOT_SPECIALIZE)
+def _prepare_key_k1024_kernel(
+    key_ptr,
+    output_ptr,
+    scale_ptr,
+    center_ptr,
+    slot_ids_ptr,
+    key_length,
+    storage_key_length,
+    scale_groups,
+    num_slots,
+    stride_kb,
+    stride_kh,
+    stride_kn,
+    stride_ob,
+    stride_oh,
+    stride_on,
+    stride_sb,
+    stride_sh,
+    stride_cb,
+    stride_ch,
+    heads,
+    scatter_slots: gl.constexpr,
+    head_dim: gl.constexpr,
+    has_key_lengths: gl.constexpr,
+    mask_heads: gl.constexpr,
+    aligned_16b: gl.constexpr,
+):
+    """Center per K1024 chunk, rotate with signed Hadamard, and store K64 INT8 keys on RDNA4."""
+    gl.static_assert(not (scatter_slots and has_key_lengths))
+    chunk = gl.program_id(0)
+    column_block = gl.program_id(1)
+    batch = gl.program_id(2)
+    heads_per_program: gl.constexpr = 128 // head_dim
+    head_base = column_block * heads_per_program
+
+    if scatter_slots:
+        slot = gl.load(slot_ids_ptr + chunk)
+        active_chunk = (slot >= 0) & (slot < num_slots)
+        in_outer = chunk
+        out_outer = slot.to(gl.int64)
+        active_key_length = GL_CENTER_CHUNK
+        valid_count = GL_CENTER_CHUNK
+        full_tiles = GL_TILES_PER_CHUNK
+        has_partial_tile = False
+        in_tile_base = 0
+        out_tile_base = 0
+    else:
+        active_chunk = True
+        in_outer = batch
+        out_outer = batch.to(gl.int64)
+        active_key_length, valid_count, full_tiles, has_partial_tile, in_tile_base = (
+            _resolve_chunk_bounds(slot_ids_ptr, batch, chunk, key_length, has_key_lengths)
+        )
+        out_tile_base = in_tile_base
+
+    if active_chunk:
+        _key_mean, mean_bcast = _accumulate_chunk_sum_vec(
+            key_ptr,
+            in_outer,
+            head_base,
+            in_tile_base,
+            full_tiles,
+            has_partial_tile,
+            stride_kb,
+            stride_kh,
+            stride_kn,
+            active_key_length,
+            valid_count,
+            heads,
+            head_dim,
+            scatter_slots,
+            mask_heads,
+            aligned_16b,
+        )
+        # Rotate row 0 only before reducing across warps to avoid 64x overflow on 2^124 inputs.
+        mean_tile = gl.zeros([64, 128], gl.float32, VEC_TILE_LAYOUT) + mean_bcast[None, :]
+        rotated_mean_tile = apply_signed_hadamard_vec(mean_tile, head_dim)
+        rows_local = gl.arange(0, 64, gl.SliceLayout(1, VEC_TILE_LAYOUT))
+        rotated_mean = reduce_column_mean_vec(
+            gl.where((rows_local == 0)[:, None], rotated_mean_tile, 0.0), 1.0
+        )
+        _store_chunk_summary_vec(
+            center_ptr,
+            rotated_mean,
+            out_outer,
+            chunk,
+            stride_cb,
+            stride_ch,
+            head_base,
+            heads,
+            head_dim,
+            scatter_slots,
+            mask_heads,
+        )
+
+        for tile in range(full_tiles):
+            in_tile = tile if scatter_slots else in_tile_base + tile
+            out_tile = tile if scatter_slots else out_tile_base + tile
+            _quantize_key_k1024_tile(
+                key_ptr,
+                output_ptr,
+                scale_ptr,
+                mean_bcast,
+                in_outer,
+                out_outer,
+                head_base,
+                in_tile,
+                out_tile,
+                stride_kb,
+                stride_kh,
+                stride_kn,
+                stride_ob,
+                stride_oh,
+                stride_on,
+                stride_sb,
+                stride_sh,
+                active_key_length,
+                storage_key_length,
+                scale_groups,
+                heads,
+                head_dim,
+                scatter_slots,
+                False,
+                mask_heads,
+                aligned_16b,
+            )
+        if (not scatter_slots) and has_partial_tile:
+            in_tile = in_tile_base + full_tiles
+            out_tile = out_tile_base + full_tiles
+            _quantize_key_k1024_tile(
+                key_ptr,
+                output_ptr,
+                scale_ptr,
+                mean_bcast,
+                in_outer,
+                out_outer,
+                head_base,
+                in_tile,
+                out_tile,
+                stride_kb,
+                stride_kh,
+                stride_kn,
+                stride_ob,
+                stride_oh,
+                stride_on,
+                stride_sb,
+                stride_sh,
+                active_key_length,
+                storage_key_length,
+                scale_groups,
+                heads,
+                head_dim,
+                scatter_slots,
+                True,
+                mask_heads,
+                aligned_16b,
+            )
+
+
+@gluon.jit(do_not_specialize=_V1024_DO_NOT_SPECIALIZE)
+def _prepare_value_k1024_kernel(
+    value_ptr,
+    output_ptr,
+    scale_multiplier_ptr,
+    value_mean_ptr,
+    slot_ids_ptr,
+    key_length,
+    meta_storage_length,
+    num_slots,
+    stride_vb,
+    stride_vh,
+    stride_vn,
+    stride_ob,
+    stride_oh,
+    stride_mb,
+    stride_mh,
+    stride_cb,
+    stride_ch,
+    heads,
+    scale_by_p_range: gl.constexpr,
+    scatter_slots: gl.constexpr,
+    head_dim: gl.constexpr,
+    has_key_lengths: gl.constexpr,
+    mask_heads: gl.constexpr,
+    aligned_16b: gl.constexpr,
+):
+    """Center per V1024 chunk and quantize into packed AMD-WMMA V storage on RDNA4."""
+    gl.static_assert(not (scatter_slots and has_key_lengths))
+    chunk = gl.program_id(0)
+    column_block = gl.program_id(1)
+    batch = gl.program_id(2)
+    heads_per_program: gl.constexpr = 128 // head_dim
+    head_base = column_block * heads_per_program
+
+    if scatter_slots:
+        slot = gl.load(slot_ids_ptr + chunk)
+        active_chunk = (slot >= 0) & (slot < num_slots)
+        in_outer = chunk
+        out_outer = slot.to(gl.int64)
+        active_key_length = GL_CENTER_CHUNK
+        valid_count = GL_CENTER_CHUNK
+        full_tiles = GL_TILES_PER_CHUNK
+        has_partial_tile = False
+        in_tile_base = 0
+        out_tile_base = 0
+    else:
+        active_chunk = True
+        in_outer = batch
+        out_outer = batch.to(gl.int64)
+        active_key_length, valid_count, full_tiles, has_partial_tile, in_tile_base = (
+            _resolve_chunk_bounds(slot_ids_ptr, batch, chunk, key_length, has_key_lengths)
+        )
+        out_tile_base = in_tile_base
+
+    if active_chunk:
+        value_mean, mean_bcast = _accumulate_chunk_sum_vec(
+            value_ptr,
+            in_outer,
+            head_base,
+            in_tile_base,
+            full_tiles,
+            has_partial_tile,
+            stride_vb,
+            stride_vh,
+            stride_vn,
+            active_key_length,
+            valid_count,
+            heads,
+            head_dim,
+            scatter_slots,
+            mask_heads,
+            aligned_16b,
+        )
+        _store_chunk_summary_vec(
+            value_mean_ptr,
+            value_mean,
+            out_outer,
+            chunk,
+            stride_cb,
+            stride_ch,
+            head_base,
+            heads,
+            head_dim,
+            scatter_slots,
+            mask_heads,
+        )
+        if head_dim == 64:
+            scale_floor = (
+                gl.max(gl.abs(gl.reshape(mean_bcast, [2, 64])), axis=1) * GL_VALUE_MEAN_SCALE_FLOOR
+            )
+        else:
+            scale_floor = gl.max(gl.abs(mean_bcast), axis=0) * GL_VALUE_MEAN_SCALE_FLOOR
+
+        for tile in range(full_tiles):
+            in_tile = tile if scatter_slots else in_tile_base + tile
+            out_tile = tile if scatter_slots else out_tile_base + tile
+            _quantize_value_k1024_tile(
+                value_ptr,
+                output_ptr,
+                scale_multiplier_ptr,
+                mean_bcast,
+                scale_floor,
+                in_outer,
+                out_outer,
+                head_base,
+                in_tile,
+                out_tile,
+                stride_vb,
+                stride_vh,
+                stride_vn,
+                stride_ob,
+                stride_oh,
+                stride_mb,
+                stride_mh,
+                active_key_length,
+                meta_storage_length,
+                heads,
+                scale_by_p_range,
+                scatter_slots,
+                head_dim,
+                False,
+                mask_heads,
+                aligned_16b,
+            )
+        if (not scatter_slots) and has_partial_tile:
+            in_tile = in_tile_base + full_tiles
+            out_tile = out_tile_base + full_tiles
+            _quantize_value_k1024_tile(
+                value_ptr,
+                output_ptr,
+                scale_multiplier_ptr,
+                mean_bcast,
+                scale_floor,
+                in_outer,
+                out_outer,
+                head_base,
+                in_tile,
+                out_tile,
+                stride_vb,
+                stride_vh,
+                stride_vn,
+                stride_ob,
+                stride_oh,
+                stride_mb,
+                stride_mh,
+                active_key_length,
+                meta_storage_length,
+                heads,
+                scale_by_p_range,
+                scatter_slots,
+                head_dim,
+                True,
+                mask_heads,
+                aligned_16b,
+            )
+
+
+def prepare_key_k1024(
+    key: torch.Tensor,
+    *,
+    storage_key_length: int,
+    scale_storage_length: int | None = None,
+    out: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
+    key_lengths: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Quantize K1024-centered K64 keys on RDNA4 into ``(key_int8, key_scale, key_center)``."""
+    batch, heads, key_length, head_dim = key.shape
+    chunk_count = int(triton.cdiv(key_length, CENTER_CHUNK))
+    scale_length = key_length if scale_storage_length is None else scale_storage_length
+    scale_count = int(triton.cdiv(scale_length, TILE_ROWS))
+    if out is None:
+        key_int8 = torch.empty(
+            (batch, heads, storage_key_length, head_dim),
+            device=key.device,
+            dtype=torch.int8,
+        )
+        key_scale = torch.empty((batch, heads, scale_count), device=key.device, dtype=torch.float32)
+        key_center = torch.empty(
+            (batch, heads, chunk_count, head_dim),
+            device=key.device,
+            dtype=torch.float32,
+        )
+    else:
+        key_int8, key_scale, key_center = out
+    if batch == 0 or heads == 0 or chunk_count == 0:
+        return key_int8, key_scale, key_center
+
+    stride_kb = 0 if batch <= 1 else key.stride(0)
+    stride_kh = 0 if heads <= 1 else key.stride(1)
+    stride_kn = key.stride(2)
+    stride_ob = 0 if batch <= 1 else key_int8.stride(0)
+    stride_oh = 0 if heads <= 1 else key_int8.stride(1)
+    stride_on = key_int8.stride(2)
+    stride_sb = 0 if batch <= 1 else key_scale.stride(0)
+    stride_sh = 0 if heads <= 1 else key_scale.stride(1)
+    stride_cb = 0 if batch <= 1 else key_center.stride(0)
+    stride_ch = 0 if heads <= 1 else key_center.stride(1)
+    grid = (chunk_count, triton.cdiv(heads, 128 // head_dim), batch)
+    aligned = _is_aligned_kv_strides(
+        key,
+        stride_kb,
+        stride_kh,
+        stride_kn,
+        key_int8,
+        stride_ob,
+        stride_oh,
+        stride_on,
+    )
+    with device_context(key.device):
+        _prepare_key_k1024_kernel[grid](
+            key,
+            key_int8,
+            key_scale,
+            key_center,
+            key_int8 if key_lengths is None else key_lengths,
+            key_length,
+            storage_key_length,
+            key_scale.shape[2],
+            0,
+            stride_kb,
+            stride_kh,
+            stride_kn,
+            stride_ob,
+            stride_oh,
+            stride_on,
+            stride_sb,
+            stride_sh,
+            stride_cb,
+            stride_ch,
+            heads,
+            scatter_slots=False,
+            head_dim=head_dim,
+            has_key_lengths=key_lengths is not None,
+            mask_heads=head_dim == 64 and (heads % 2 != 0),
+            aligned_16b=aligned,
+            num_warps=8,
+            num_stages=1,
+            llvm_fn_attrs=PREP_LLVM_FN_ATTRS,
+        )
+    return key_int8, key_scale, key_center
+
+
+def prepare_value_k1024(
+    value: torch.Tensor,
+    *,
+    storage_key_length: int,
+    scale_storage_length: int | None = None,
+    scale_by_p_range: bool = True,
+    log_scale_dtype: torch.dtype = torch.float32,
+    key_lengths: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Quantize V1024-centered AMD-WMMA values on RDNA4 without materializing global log scales."""
+    batch, heads, key_length, head_dim = value.shape
+    chunk_count = int(triton.cdiv(key_length, CENTER_CHUNK))
+    meta_length = key_length if scale_storage_length is None else scale_storage_length
+    value_int8 = torch.empty(
+        (batch, heads, storage_key_length // TILE_ROWS, head_dim, TILE_ROWS),
+        device=value.device,
+        dtype=torch.int8,
+    )
+    value_scale_multiplier = torch.empty(
+        (batch, heads, meta_length),
+        device=value.device,
+        dtype=torch.float32,
+    )
+    value_log_scale = torch.empty((1,), device=value.device, dtype=log_scale_dtype)
+    value_mean = torch.empty(
+        (batch, heads, chunk_count, head_dim),
+        device=value.device,
+        dtype=torch.float32,
+    )
+    if batch == 0 or heads == 0 or chunk_count == 0:
+        return value_int8, value_scale_multiplier, value_log_scale, value_mean
+
+    stride_vb = 0 if batch <= 1 else value.stride(0)
+    stride_vh = 0 if heads <= 1 else value.stride(1)
+    stride_vn = value.stride(2)
+    stride_ob = 0 if batch <= 1 else value_int8.stride(0)
+    stride_oh = 0 if heads <= 1 else value_int8.stride(1)
+    stride_mb = 0 if batch <= 1 else value_scale_multiplier.stride(0)
+    stride_mh = 0 if heads <= 1 else value_scale_multiplier.stride(1)
+    stride_cb = 0 if batch <= 1 else value_mean.stride(0)
+    stride_ch = 0 if heads <= 1 else value_mean.stride(1)
+    grid = (chunk_count, triton.cdiv(heads, 128 // head_dim), batch)
+    aligned = _is_aligned_kv_strides(
+        value,
+        stride_vb,
+        stride_vh,
+        stride_vn,
+        value_int8,
+        stride_ob,
+        stride_oh,
+    )
+    with device_context(value.device):
+        _prepare_value_k1024_kernel[grid](
+            value,
+            value_int8,
+            value_scale_multiplier,
+            value_mean,
+            value_int8 if key_lengths is None else key_lengths,
+            key_length,
+            meta_length,
+            0,
+            stride_vb,
+            stride_vh,
+            stride_vn,
+            stride_ob,
+            stride_oh,
+            stride_mb,
+            stride_mh,
+            stride_cb,
+            stride_ch,
+            heads,
+            scale_by_p_range=scale_by_p_range,
+            scatter_slots=False,
+            head_dim=head_dim,
+            has_key_lengths=key_lengths is not None,
+            mask_heads=head_dim == 64 and (heads % 2 != 0),
+            aligned_16b=aligned,
+            num_warps=8,
+            num_stages=1,
+            llvm_fn_attrs=PREP_LLVM_FN_ATTRS,
+        )
+    return value_int8, value_scale_multiplier, value_log_scale, value_mean
+
+
+def freeze_kv_chunks(
+    key: torch.Tensor,
+    value: torch.Tensor,
+    slot_ids: torch.Tensor,
+    key_int8: torch.Tensor,
+    key_scale: torch.Tensor,
+    key_center: torch.Tensor,
+    value_int8: torch.Tensor,
+    value_scale: torch.Tensor,
+    value_mean: torch.Tensor,
+) -> None:
+    """Quantize validated 1024-token chunks directly into RDNA4 persistent pool slots."""
+    num_new, kv_heads, _, head_dim = key.shape
+    num_slots = key_int8.shape[0]
+    if num_new == 0 or num_slots == 0 or kv_heads == 0:
+        return
+
+    key_stride_chunk = 0 if num_new <= 1 else key.stride(0)
+    key_stride_head = 0 if kv_heads <= 1 else key.stride(1)
+    key_stride_token = key.stride(2)
+    value_stride_chunk = 0 if num_new <= 1 else value.stride(0)
+    value_stride_head = 0 if kv_heads <= 1 else value.stride(1)
+    value_stride_token = value.stride(2)
+    key_out_stride_slot = 0 if num_slots <= 1 else key_int8.stride(0)
+    key_out_stride_head = 0 if kv_heads <= 1 else key_int8.stride(1)
+    key_out_stride_token = key_int8.stride(2)
+    key_scale_stride_slot = 0 if num_slots <= 1 else key_scale.stride(0)
+    key_scale_stride_head = 0 if kv_heads <= 1 else key_scale.stride(1)
+    key_center_stride_slot = 0 if num_slots <= 1 else key_center.stride(0)
+    key_center_stride_head = 0 if kv_heads <= 1 else key_center.stride(1)
+    value_out_stride_slot = 0 if num_slots <= 1 else value_int8.stride(0)
+    value_out_stride_head = 0 if kv_heads <= 1 else value_int8.stride(1)
+    value_scale_stride_slot = 0 if num_slots <= 1 else value_scale.stride(0)
+    value_scale_stride_head = 0 if kv_heads <= 1 else value_scale.stride(1)
+    value_mean_stride_slot = 0 if num_slots <= 1 else value_mean.stride(0)
+    value_mean_stride_head = 0 if kv_heads <= 1 else value_mean.stride(1)
+
+    grid = (num_new, triton.cdiv(kv_heads, 128 // head_dim), 1)
+    mask_heads = head_dim == 64 and (kv_heads % 2 != 0)
+    key_aligned = _is_aligned_kv_strides(
+        key,
+        key_stride_chunk,
+        key_stride_head,
+        key_stride_token,
+        key_int8,
+        key_out_stride_slot,
+        key_out_stride_head,
+        key_out_stride_token,
+    )
+    value_aligned = _is_aligned_kv_strides(
+        value,
+        value_stride_chunk,
+        value_stride_head,
+        value_stride_token,
+        value_int8,
+        value_out_stride_slot,
+        value_out_stride_head,
+    )
+
+    with device_context(key.device):
+        _prepare_key_k1024_kernel[grid](
+            key,
+            key_int8,
+            key_scale,
+            key_center,
+            slot_ids,
+            CENTER_CHUNK,
+            CENTER_CHUNK,
+            key_scale.shape[2],
+            num_slots,
+            key_stride_chunk,
+            key_stride_head,
+            key_stride_token,
+            key_out_stride_slot,
+            key_out_stride_head,
+            key_out_stride_token,
+            key_scale_stride_slot,
+            key_scale_stride_head,
+            key_center_stride_slot,
+            key_center_stride_head,
+            kv_heads,
+            scatter_slots=True,
+            head_dim=head_dim,
+            has_key_lengths=False,
+            mask_heads=mask_heads,
+            aligned_16b=key_aligned,
+            num_warps=8,
+            num_stages=1,
+            llvm_fn_attrs=PREP_LLVM_FN_ATTRS,
+        )
+        _prepare_value_k1024_kernel[grid](
+            value,
+            value_int8,
+            value_scale,
+            value_mean,
+            slot_ids,
+            CENTER_CHUNK,
+            CENTER_CHUNK,
+            num_slots,
+            value_stride_chunk,
+            value_stride_head,
+            value_stride_token,
+            value_out_stride_slot,
+            value_out_stride_head,
+            value_scale_stride_slot,
+            value_scale_stride_head,
+            value_mean_stride_slot,
+            value_mean_stride_head,
+            kv_heads,
+            scale_by_p_range=False,
+            scatter_slots=True,
+            head_dim=head_dim,
+            has_key_lengths=False,
+            mask_heads=mask_heads,
+            aligned_16b=value_aligned,
+            num_warps=8,
+            num_stages=1,
+            llvm_fn_attrs=PREP_LLVM_FN_ATTRS,
+        )

@@ -12,6 +12,7 @@ from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
 from piper_kernels._triton.runtime import device_context
+from piper_kernels.attention.kernels.piper._amd import quantization as amd_quantization
 from piper_kernels.attention.kernels.qk_quantization.int8.sage.reference import (
     resolve_qk_quantization,
 )
@@ -638,12 +639,19 @@ def project_key(
                 num_warps=gluon_plan.num_warps,
                 **options,
             )
-        piper_quantization.prepare_chunk_centered_key(
-            stored.narrow(2, 0, sequence_length),
-            grouped=resolve_qk_quantization(key_scale, storage_length) == "per_warp",
-            storage_key_length=storage_length,
-            out=(key_int8, key_scale, key_center),
-        )
+        if resolve_qk_quantization(key_scale, storage_length) == "per_warp":
+            amd_quantization.prepare_key_k1024(
+                stored.narrow(2, 0, sequence_length),
+                storage_key_length=storage_length,
+                out=(key_int8, key_scale, key_center),
+            )
+        else:
+            piper_quantization.prepare_chunk_centered_key(
+                stored.narrow(2, 0, sequence_length),
+                grouped=False,
+                storage_key_length=storage_length,
+                out=(key_int8, key_scale, key_center),
+            )
 
 
 def project_value(

@@ -1,11 +1,12 @@
 """RDNA4 dense Piper: per-token V scaling, K1024+V1024 centering, and Q64/K64 recurrence.
 
 Architecture and codegen behavior:
-- Uses four wave32 warps and Q64/K64 tiles with Q32/K64 scale groups. Supports
-  causal attention (traversing longest query prefixes first), rectangular
-  non-causal attention, ragged tails, outer strides, and GQA/MQA. V preparation
-  writes initialized padding directly into packed WMMA storage, avoiding a
-  full-size transpose/repacking allocation.
+- Uses four wave32 warps and Q64/K64 tiles with Q32/K64 scale groups, paired with
+  eight-warp vectorized Gluon Q, K1024, and V1024 preparation (``ds_swizzle_b32``
+  signed Hadamard rotation and direct packed WMMA V storage). Supports causal
+  attention (traversing longest query prefixes first), rectangular non-causal attention,
+  ragged tails, outer strides, and GQA/MQA, avoiding a full-size V transpose/repacking
+  allocation.
 - Softmax processes 16-column fragments, staging per-chunk V scale multipliers and
   derived log scales once per K1024 chunk in 8 KB LDS and combining score scaling
   with FP32 maxima and exponential arguments while warp-pipeline stages prioritize
@@ -56,7 +57,6 @@ from piper_kernels.attention.kernels.piper.gluon import (
     max_propagate_nan,
 )
 
-from .. import _quantization
 from .._validation import (
     PrefillKernelOperands,
     PreparedAttention,
@@ -77,13 +77,14 @@ _LLVM_FN_ATTRS = (
     *amd_compiler_workarounds.UNPINNED_WARP_PIPELINE_ATTRS,
     *amd_compiler_workarounds.LDS_ONLY_FENCE_ATTRS,
 )
-_GL_TILES_PER_CHUNK = gl.constexpr(_quantization._TILES_PER_CHUNK)
+_GL_TILES_PER_CHUNK = amd_quantization.GL_TILES_PER_CHUNK
 _GL_LN2 = gl.constexpr(math.log(2.0))
 _GL_LOG2_SCALE_EPSILON = gl.constexpr(math.log2(1e-7))
 _GL_INV_255 = gl.constexpr(1.0 / 255.0)
 # Retained for compiler/provider diagnostics.
 _prepare_query_kernel = amd_quantization._prepare_query_kernel
-_prepare_value_kernel = _quantization._quantize_value_k1024_kernel
+_prepare_key_kernel = amd_quantization._prepare_key_k1024_kernel
+_prepare_value_kernel = amd_quantization._prepare_value_k1024_kernel
 
 
 @gluon.jit
@@ -1038,12 +1039,11 @@ def prepare_value(
     storage_length: int,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Center V per 1024-token chunk, quantize per token, and pack RDNA4 WMMA tiles."""
-    return _quantization.prepare_chunk_centered_value(
+    return amd_quantization.prepare_value_k1024(
         value,
         storage_key_length=storage_length,
-        store_log_scale=False,
         scale_storage_length=storage_length,
-        pack_wmma=True,
+        scale_by_p_range=True,
         log_scale_dtype=torch.float32,
     )
 
@@ -1060,9 +1060,8 @@ def prepare_context(
     eff_left, eff_right, _ = normalize_window_bounds(is_causal, window_left, window_right)
     key_storage = triton.cdiv(key.shape[2], 64) * 64
     with device_context(key.device):
-        key_int8, key_scale, key_center = _quantization.prepare_chunk_centered_key(
+        key_int8, key_scale, key_center = amd_quantization.prepare_key_k1024(
             key,
-            grouped=True,
             storage_key_length=key_storage,
         )
         packed_value, multiplier, log_scale, value_mean = prepare_value(

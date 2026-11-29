@@ -99,6 +99,12 @@ def _wmma_token_perm(tile_tokens: int, device: torch.device) -> torch.Tensor:
     return (tokens & ~24) | ((tokens & 8) << 1) | ((tokens & 16) >> 1)
 
 
+def _expected_freeze_kernel_names(is_rdna4: bool) -> tuple[str, str]:
+    if is_rdna4:
+        return "_prepare_key_k1024_kernel", "_prepare_value_k1024_kernel"
+    return "_quantize_key_k1024_kernel", "_quantize_value_k1024_kernel"
+
+
 def _dequantize_slot(
     pool: PiperKVChunkPool,
     slot: int,
@@ -1393,11 +1399,12 @@ def test_gpu_triton_freeze_parity_with_reference_and_dense_attention(
         key_proj[0].zero_()
     slot_ids = torch.tensor([0, -1, 3, num_slots], device=device, dtype=torch.int32)
 
+    expected_key_kernel, expected_value_kernel = _expected_freeze_kernel_names(is_rdna4)
     _, launches = _record_triton_launches(
         lambda: freeze_kv_chunks_(key_proj, val_proj, gpu_pool, slot_ids)
     )
-    assert "_quantize_key_k1024_kernel" in launches
-    assert "_quantize_value_k1024_kernel" in launches
+    assert expected_key_kernel in launches
+    assert expected_value_kernel in launches
 
     freeze_kv_chunks_reference(
         key_proj,
@@ -1454,8 +1461,8 @@ def test_gpu_triton_freeze_parity_with_reference_and_dense_attention(
             torch.tensor([0], device=device, dtype=torch.int32),
         )
     )
-    assert "_quantize_key_k1024_kernel" in s1_launches
-    assert "_quantize_value_k1024_kernel" in s1_launches
+    assert expected_key_kernel in s1_launches
+    assert expected_value_kernel in s1_launches
 
 
 @pytest.mark.gpu
@@ -1527,12 +1534,13 @@ def test_gpu_cudagraph_replay_and_empty_noop_triton_and_reference() -> None:
     )
     assert zero_launches == []
 
+    expected_key_kernel, expected_value_kernel = _expected_freeze_kernel_names(is_rdna4)
     for _ in range(2):
         _, cap_launches = _record_triton_launches(
             lambda: freeze_kv_chunks_(k_buf, v_buf, pool_triton, slots_buf)
         )
-        assert "_quantize_key_k1024_kernel" in cap_launches
-        assert "_quantize_value_k1024_kernel" in cap_launches
+        assert expected_key_kernel in cap_launches
+        assert expected_value_kernel in cap_launches
         freeze_kv_chunks_reference(
             k_buf,
             v_buf,
@@ -1659,8 +1667,9 @@ def test_gpu_opcheck_and_standalone_dynamic_compile() -> None:
                     ss,
                 )
             )
-            assert "_quantize_key_k1024_kernel" in launches
-            assert "_quantize_value_k1024_kernel" in launches
+            expected_key_kernel, expected_value_kernel = _expected_freeze_kernel_names(is_rdna4)
+            assert expected_key_kernel in launches
+            assert expected_value_kernel in launches
             freeze_kv_chunks_reference(
                 kk,
                 vv,
@@ -1754,8 +1763,9 @@ def test_gpu_torch_compile_shared_uint8_moe_and_kv_arena_fullgraph_dynamic() -> 
                     compiled_step(x, topk_ids, topk_weights, k, v, slots)
                 )
             )
-            assert "_quantize_key_k1024_kernel" in launches
-            assert "_quantize_value_k1024_kernel" in launches
+            expected_key_kernel, expected_value_kernel = _expected_freeze_kernel_names(is_rdna4)
+            assert expected_key_kernel in launches
+            assert expected_value_kernel in launches
             torch.testing.assert_close(actual_moe, expected_moe, atol=1e-2, rtol=1e-2)
             _assert_pools_close_triton(kv_pool, expected_kv)
             torch.testing.assert_close(arena[:kv_start], moe_bytes_snapshot, atol=0, rtol=0)
