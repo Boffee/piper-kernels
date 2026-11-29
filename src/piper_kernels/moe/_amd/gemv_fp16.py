@@ -13,24 +13,11 @@ import triton.language as tl
 from triton.backends.compiler import GPUTarget
 from triton.compiler import ASTSource
 
-from piper_kernels._triton.primitives import (
-    TritonCompileFn,
-    default_triton_compile,
-    splitk_tile_bounds,
-)
+from piper_kernels._triton.primitives import TritonCompileFn, default_triton_compile
 from piper_kernels._triton.runtime import device_context
-from piper_kernels.trellis._amd.isa import (
-    decode_fp16x2_pairs_from_3words,
-    decode_fp16x2_pairs_packed32,
-    dot2_f32_f16,
-    dot2_f32_f16_zero,
-)
+from piper_kernels.trellis._amd.gemv_fp16 import fp16x2_gemv_accumulate_k_blocks
 from piper_kernels.trellis._layout import TrellisLayout, default_layout_for_block_size
-from piper_kernels.trellis.triton import (
-    _decode_words_4,
-    compute_row_offsets_2d,
-    decode_ue4m4,
-)
+from piper_kernels.trellis.triton import compute_row_offsets_2d
 
 from .. import _schedule
 from .._routing_triton import ChunkRouting, _resolve_slot, _unpack_2d_tile_pid, moe_2d_tile_grid
@@ -42,110 +29,6 @@ from .._trellis_triton import (
 from .policy import Rdna4MoeFp16GemvSchedule
 
 _BATCH_BLOCK_M_TL = tl.constexpr(_schedule.BATCH_BLOCK_M)
-
-
-@triton.jit
-def _decode_moe_fp16_row_block(
-    bs_u32_ptr,
-    bs_u8_ptr,
-    bscale_u8_ptr,
-    row_blk,
-    row_w,
-    row_base_bytes,
-    b,
-    words_per_block,
-    width64,
-    bitstreams_words,
-    limit_bytes,
-    rel0,
-    d1,
-    d2,
-    d3,
-    first_byte,
-    sb0,
-    sb1,
-    sb2,
-    sb3,
-    g_valid,
-    non_empty,
-    exact_pow2: tl.constexpr,
-    uniform_aligned: tl.constexpr,
-    needs_w2: tl.constexpr,
-    has_tail_bytes: tl.constexpr,
-):
-    """Decode one MoE Trellis block into packed ``fp16x2`` pairs and UE4M4 multiplier."""
-    if uniform_aligned:
-        idx = row_w + b.to(tl.int64) * words_per_block
-        if exact_pow2:
-            w0 = tl.load(bs_u32_ptr + idx, eviction_policy="evict_first")
-            w1 = tl.load(bs_u32_ptr + idx + 1, eviction_policy="evict_first")
-        else:
-            w0 = tl.load(bs_u32_ptr + idx, mask=g_valid, other=0, eviction_policy="evict_first")
-            w1 = tl.load(bs_u32_ptr + idx + 1, mask=g_valid, other=0, eviction_policy="evict_first")
-        sc_u8 = tl.load(bscale_u8_ptr + row_blk + b, eviction_policy="evict_first")
-        sc = decode_ue4m4(sc_u8)
-        if not needs_w2:
-            p01, p23 = decode_fp16x2_pairs_packed32(w0, w1, rel0, d1, d2, d3)
-            return p01, p23, sc
-        m_w2 = (idx + 2) < bitstreams_words
-        if not exact_pow2:
-            m_w2 = m_w2 & g_valid
-        w2 = tl.load(bs_u32_ptr + idx + 2, mask=m_w2, other=0, eviction_policy="evict_first")
-        bit_bias = -((first_byte >> 2) << 5)
-    else:
-        base_byte = row_base_bytes + b.to(tl.int64) * width64
-        decode_valid = non_empty if exact_pow2 else (non_empty & g_valid)
-        w0, w1, w2, bit_bias = _decode_words_4(
-            bs_u32_ptr,
-            bs_u8_ptr,
-            base_byte,
-            first_byte,
-            limit_bytes >> 2,
-            limit_bytes,
-            decode_valid,
-            needs_w2=True,
-            has_tail_bytes=has_tail_bytes,
-            ptr_aligned=True,
-            evict_first=True,
-            uniform_aligned=False,
-        )
-        sc_u8 = tl.load(
-            bscale_u8_ptr + row_blk + b,
-            mask=non_empty,
-            other=0,
-            eviction_policy="evict_first",
-        )
-        sc = tl.where(non_empty, decode_ue4m4(sc_u8), 0.0)
-    r0 = (sb0 + bit_bias).to(tl.uint32)
-    r1 = (sb1 + bit_bias).to(tl.uint32)
-    r2 = (sb2 + bit_bias).to(tl.uint32)
-    r3 = (sb3 + bit_bias).to(tl.uint32)
-    p01, p23 = decode_fp16x2_pairs_from_3words(w0, w1, w2, r0, r1, r2, r3)
-    return p01, p23, sc
-
-
-@triton.jit
-def _load_moe_x_row_block(
-    x_u32_ptr,
-    x_scale_ptr,
-    row_idx,
-    b,
-    blocks_per_row,
-    stride_xm,
-    xb_base,
-    g_valid,
-    exact_pow2: tl.constexpr,
-):
-    """Load packed ``fp16x2`` activation words and per-block exponent scale."""
-    offs_x = row_idx * stride_xm + xb_base
-    if exact_pow2:
-        x01 = tl.load(x_u32_ptr + offs_x)
-        x23 = tl.load(x_u32_ptr + offs_x + 1)
-    else:
-        x01 = tl.load(x_u32_ptr + offs_x, mask=g_valid, other=0)
-        x23 = tl.load(x_u32_ptr + offs_x + 1, mask=g_valid, other=0)
-    xsc = tl.load(x_scale_ptr + row_idx * blocks_per_row + b)
-    return x01, x23, xsc
 
 
 @triton.jit
@@ -324,7 +207,7 @@ def trellis_moe_fp16x2_gemv_kernel(
     if block_n == 2:
         n1_in = (n0 + 1) < out_features
         n1 = tl.minimum(n0 + 1, out_features - 1)
-        row_blk1, row_base1, width64_1, sb1_0, sb1_1, sb1_2, sb1_3, fb1, ne1 = (
+        row_blk1, row_base1, width64_1, sb1_0, sb1_1, sb1_2, sb1_3, _, ne1 = (
             _trellis_slot_second_row(
                 row_widths_ptr, row_offsets_ptr, slot_offsets_ptr, slot, width_slot_idx, n1,
                 n1_in, out_features, blocks_per_row, bitstreams_bytes, denom, block_size,
@@ -336,7 +219,7 @@ def trellis_moe_fp16x2_gemv_kernel(
     else:
         n1_in = False
         n1 = n0
-        row_blk1, row_base1, width64_1, sb1_0, sb1_1, sb1_2, sb1_3, fb1, ne1 = (
+        row_blk1, row_base1, width64_1, sb1_0, sb1_1, sb1_2, sb1_3, ne1 = (
             row_blk0,
             row_base0,
             width64_0,
@@ -344,7 +227,6 @@ def trellis_moe_fp16x2_gemv_kernel(
             sb0_1,
             sb0_2,
             sb0_3,
-            fb0,
             False,
         )
 
@@ -352,120 +234,46 @@ def trellis_moe_fp16x2_gemv_kernel(
         (not variable_rows) and (not has_tail_bytes)
     )
     bs_u32_ptr = bitstreams_ptr.to(tl.pointer_type(tl.uint32))
-    bitstreams_words = bitstreams_bytes.to(tl.int64) >> 2
-    words_per_block = bytes_per_block >> 2
-
-    fw0 = fb0 >> 2
-    rel0_0 = (sb0_0 - (fw0 << 5)).to(tl.uint32)
-    d0_1 = (sb0_1 - sb0_0).to(tl.uint32)
-    d0_2 = (sb0_2 - sb0_0).to(tl.uint32)
-    d0_3 = (sb0_3 - sb0_0).to(tl.uint32)
-    row0_w = row_blk0 * words_per_block + fw0.to(tl.int64)
-    if block_n == 2:
-        fw1 = fb1 >> 2
-        rel1_0 = (sb1_0 - (fw1 << 5)).to(tl.uint32)
-        d1_1 = (sb1_1 - sb1_0).to(tl.uint32)
-        d1_2 = (sb1_2 - sb1_0).to(tl.uint32)
-        d1_3 = (sb1_3 - sb1_0).to(tl.uint32)
-        row1_w = row_blk1 * words_per_block + fw1.to(tl.int64)
-    else:
-        rel1_0 = rel0_0
-        d1_1 = rel0_0
-        d1_2 = rel0_0
-        d1_3 = rel0_0
-        row1_w = row0_w
-
-    g_valid = first_step < block_size
-    b_start, b_end = splitk_tile_bounds(blocks_per_row, pid_k, split_k)
-    half_bs = block_size >> 1
-    stride_xm = blocks_per_row.to(tl.int64) * half_bs
-
-    a0_0 = tl.zeros((num_groups,), dtype=tl.float32)
-    a0_1 = tl.zeros((num_groups,), dtype=tl.float32)
-    a0_2 = tl.zeros((num_groups,), dtype=tl.float32)
-    a0_3 = tl.zeros((num_groups,), dtype=tl.float32)
-    a1_0 = tl.zeros((num_groups,), dtype=tl.float32)
-    a1_1 = tl.zeros((num_groups,), dtype=tl.float32)
-    a1_2 = tl.zeros((num_groups,), dtype=tl.float32)
-    a1_3 = tl.zeros((num_groups,), dtype=tl.float32)
-    zero_x = tl.zeros((num_groups,), dtype=tl.uint32)
-    x01_1 = zero_x
-    x23_1 = zero_x
-    x01_2 = zero_x
-    x23_2 = zero_x
-    x01_3 = zero_x
-    x23_3 = zero_x
-    xsc_1 = 0.0
-    xsc_2 = 0.0
-    xsc_3 = 0.0
-
-    for b in range(b_start, b_end):
-        p01_a, p23_a, sc0 = _decode_moe_fp16_row_block(
-            bs_u32_ptr, bitstreams_ptr, block_scales_ptr, row_blk0, row0_w, row_base0, b,
-            words_per_block, width64_0, bitstreams_words, limit_bytes, rel0_0, d0_1, d0_2, d0_3,
-            fb0, sb0_0, sb0_1, sb0_2, sb0_3, g_valid, ne0, exact_pow2, uniform_aligned,
-            needs_w2, has_tail_bytes,
-        )  # fmt: skip
-        xb_base = tl.full((), b, tl.int64) * half_bs + g * 2
-        x01_0, x23_0, xsc_0 = _load_moe_x_row_block(
-            x_u32_ptr, x_scale_ptr, m0, b, blocks_per_row, stride_xm, xb_base, g_valid, exact_pow2
-        )
-        a0_0 += dot2_f32_f16(p23_a, x23_0, dot2_f32_f16_zero(p01_a, x01_0)) * (sc0 * xsc_0)
-
-        if block_m >= 2:
-            x01_1, x23_1, xsc_1 = _load_moe_x_row_block(
-                x_u32_ptr,
-                x_scale_ptr,
-                m1,
-                b,
-                blocks_per_row,
-                stride_xm,
-                xb_base,
-                g_valid,
-                exact_pow2,
-            )
-            a0_1 += dot2_f32_f16(p23_a, x23_1, dot2_f32_f16_zero(p01_a, x01_1)) * (sc0 * xsc_1)
-        if block_m >= 3:
-            x01_2, x23_2, xsc_2 = _load_moe_x_row_block(
-                x_u32_ptr,
-                x_scale_ptr,
-                m2,
-                b,
-                blocks_per_row,
-                stride_xm,
-                xb_base,
-                g_valid,
-                exact_pow2,
-            )
-            a0_2 += dot2_f32_f16(p23_a, x23_2, dot2_f32_f16_zero(p01_a, x01_2)) * (sc0 * xsc_2)
-        if block_m >= 4:
-            x01_3, x23_3, xsc_3 = _load_moe_x_row_block(
-                x_u32_ptr,
-                x_scale_ptr,
-                m3,
-                b,
-                blocks_per_row,
-                stride_xm,
-                xb_base,
-                g_valid,
-                exact_pow2,
-            )
-            a0_3 += dot2_f32_f16(p23_a, x23_3, dot2_f32_f16_zero(p01_a, x01_3)) * (sc0 * xsc_3)
-
-        if block_n == 2:
-            p01_b, p23_b, sc1 = _decode_moe_fp16_row_block(
-                bs_u32_ptr, bitstreams_ptr, block_scales_ptr, row_blk1, row1_w, row_base1, b,
-                words_per_block, width64_1, bitstreams_words, limit_bytes, rel1_0, d1_1, d1_2, d1_3,
-                fb1, sb1_0, sb1_1, sb1_2, sb1_3, g_valid, ne1, exact_pow2, uniform_aligned,
-                needs_w2, has_tail_bytes,
-            )  # fmt: skip
-            a1_0 += dot2_f32_f16(p23_b, x23_0, dot2_f32_f16_zero(p01_b, x01_0)) * (sc1 * xsc_0)
-            if block_m >= 2:
-                a1_1 += dot2_f32_f16(p23_b, x23_1, dot2_f32_f16_zero(p01_b, x01_1)) * (sc1 * xsc_1)
-            if block_m >= 3:
-                a1_2 += dot2_f32_f16(p23_b, x23_2, dot2_f32_f16_zero(p01_b, x01_2)) * (sc1 * xsc_2)
-            if block_m >= 4:
-                a1_3 += dot2_f32_f16(p23_b, x23_3, dot2_f32_f16_zero(p01_b, x01_3)) * (sc1 * xsc_3)
+    a0_0, a0_1, a0_2, a0_3, a1_0, a1_1, a1_2, a1_3 = fp16x2_gemv_accumulate_k_blocks(
+        x_u32_ptr,
+        x_scale_ptr,
+        bs_u32_ptr,
+        bitstreams_ptr,
+        block_scales_ptr,
+        row_blk0,
+        row_base0,
+        width64_0,
+        sb0_0,
+        sb0_1,
+        sb0_2,
+        sb0_3,
+        ne0,
+        m0,
+        m1,
+        m2,
+        m3,
+        pid_k,
+        blocks_per_row,
+        limit_bytes,
+        block_size,
+        split_k,
+        row_blk1=row_blk1,
+        row_base1=row_base1,
+        width64_1=width64_1,
+        sb1_0=sb1_0,
+        sb1_1=sb1_1,
+        sb1_2=sb1_2,
+        sb1_3=sb1_3,
+        non_empty1=ne1,
+        tile_steps=tile_steps,
+        exact_pow2=exact_pow2,
+        block_m=block_m,
+        block_n=block_n,
+        variable_rows=variable_rows,
+        word_aligned_rows=uniform_aligned,
+        needs_w2=needs_w2,
+        has_tail_bytes=has_tail_bytes,
+    )
 
     _store_moe_fp16_row(
         a0_0, row_scale_ptr, output_ptr, slot, sp0, v0, pid_k, n0, n0_in, num_pairs,

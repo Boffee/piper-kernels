@@ -1,1 +1,1 @@
-"""AMD-specific Trellis decode ISA primitives."""
+"""AMD-specific Trellis ISA primitives and RDNA4 kernel helpers."""
