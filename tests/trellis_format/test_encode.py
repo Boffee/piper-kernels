@@ -438,6 +438,14 @@ def test_trellis_hessian_scale_invariance_psd_and_zero_fallback() -> None:
     scaled = TrellisHessian.from_hessian(spd * 100.0, group_size=64, damping=0.01)
     torch.testing.assert_close(base.feedback, scaled.feedback, atol=1e-5, rtol=1e-5)
 
+    assert TrellisHessian(torch.eye(256), group_size=256, block_size=256).damping == pytest.approx(
+        0.1
+    )
+    default_factor = TrellisHessian.from_hessian(spd, group_size=64)
+    explicit_default = TrellisHessian.from_hessian(spd, group_size=64, damping=0.1)
+    assert default_factor.damping == pytest.approx(0.1)
+    assert torch.equal(default_factor.feedback, explicit_default.feedback)
+
     # Undamped rank-deficient PSD matrix fails Cholesky; positive damping retries cleanly.
     with pytest.raises(ValueError, match="not positive definite"):
         TrellisHessian.from_hessian(psd, group_size=64, damping=0.0)
@@ -564,6 +572,7 @@ def test_from_hp_ldlq_improves_correlated_output_sqnr(
         weight, group_size=group_size, bits_per_weight=bits_per_weight
     )
     pre_factored = TrellisHessian.from_hessian(hessian, group_size=group_size)
+    assert pre_factored.damping == pytest.approx(0.1)
     ldlq_pre = TrellisStorage.from_hp(
         weight, group_size=group_size, bits_per_weight=bits_per_weight, hessian=pre_factored
     )
