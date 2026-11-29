@@ -12,6 +12,7 @@ from triton.experimental.gluon import language as gl
 from piper_kernels.attention.kernels.piper._amd.fragments import (
     MMA_LAYOUT,
     pack_probabilities,
+    pack_scaled_probabilities,
     pv_tiles,
     qk_tiles,
     query_fragments,
@@ -91,6 +92,101 @@ def test_probability_packing_rounds_fp32_ties_to_even_and_saturates(columns):
         torch.testing.assert_close(
             output.view(torch.uint8).cpu(), expected[:, start : start + columns], rtol=0, atol=0
         )
+
+
+@gluon.jit
+def _pack_scaled_probability_kernel(
+    probability_ptr,
+    multiplier_ptr,
+    active_ptr,
+    output_ptr,
+    columns: gl.constexpr,
+    use_active: gl.constexpr,
+):
+    row_layout: gl.constexpr = gl.SliceLayout(2, MMA_LAYOUT)
+    rows = gl.arange(0, 64, gl.SliceLayout(0, row_layout))
+    cols = gl.arange(0, columns, gl.SliceLayout(0, gl.SliceLayout(1, MMA_LAYOUT)))
+    probs = gl.load(probability_ptr + rows[None, :, None] * columns + cols[None, None, :])
+    mult = gl.load(multiplier_ptr + cols)[None, :]
+    active = None
+    if use_active:
+        row_active = gl.load(active_ptr + rows) != 0
+        active = row_active[None, :, None]
+    words = pack_scaled_probabilities(probs, mult[:, None, :], active)
+    packed_rows = gl.arange(0, 64, gl.SliceLayout(0, gl.SliceLayout(2, words.type.layout)))
+    packed_cols = gl.arange(
+        0, columns // 8, gl.SliceLayout(0, gl.SliceLayout(1, words.type.layout))
+    )
+    gl.store(
+        output_ptr + packed_rows[None, :, None] * (columns // 8) + packed_cols[None, None, :],
+        words,
+    )
+
+
+@pytest.mark.parametrize("columns", [16, 32, 64, 128])
+def test_scaled_probability_packing_preserves_every_byte(columns):
+    codes = torch.arange(64 * columns, device="cuda").reshape(64, columns).remainder(256)
+    divisors = 2.0 ** (torch.arange(columns, device="cuda") % 5 - 2)
+    probs = (codes.float() * divisors[None, :]).contiguous()
+    mult = (1.0 / divisors).float().contiguous()
+    output = torch.empty((64, columns // 8), dtype=torch.uint64, device="cuda")
+    dummy_active = torch.ones((64,), dtype=torch.int32, device="cuda")
+    _pack_scaled_probability_kernel[(1,)](
+        probs, mult, dummy_active, output, columns, False, num_warps=4
+    )
+    torch.testing.assert_close(output.view(torch.uint8), codes.to(torch.uint8), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("columns", [16, 32, 64, 128])
+def test_scaled_probability_packing_rounds_ties_saturates_and_masks_inactive_rows(columns):
+    boundaries = torch.arange(255, dtype=torch.float32) + 0.5
+    below = torch.nextafter(boundaries, torch.full_like(boundaries, -torch.inf))
+    above = torch.nextafter(boundaries, torch.full_like(boundaries, torch.inf))
+    limits = torch.tensor(
+        [0.0, 0.25, 255.0, 255.5, 256.0, 1e6, torch.finfo(torch.float32).max, float("inf")],
+        dtype=torch.float32,
+    )
+    values = torch.cat((below, boundaries, above, limits)).repeat_interleave(8)
+    codes = values.repeat((64 * 128 + values.numel() - 1) // values.numel())[: 64 * 128].reshape(
+        64, 128
+    )
+    expected = codes.double().round().clamp(0, 255).to(torch.uint8)
+    mult = torch.ones((columns,), dtype=torch.float32, device="cuda")
+    output = torch.empty((64, columns // 8), dtype=torch.uint64, device="cuda")
+    dummy_active = torch.ones((64,), dtype=torch.int32, device="cuda")
+    for start in range(0, 128, columns):
+        chunk = codes[:, start : start + columns].contiguous().cuda()
+        _pack_scaled_probability_kernel[(1,)](
+            chunk, mult, dummy_active, output, columns, False, num_warps=4
+        )
+        torch.testing.assert_close(
+            output.view(torch.uint8).cpu(), expected[:, start : start + columns], rtol=0, atol=0
+        )
+
+    # Inactive rows must zero out even when probabilities or multipliers contain NaN/+inf.
+    row_active = torch.arange(64, device="cuda") % 2
+    bad_probs = torch.full((64, columns), 13.0, dtype=torch.float32, device="cuda")
+    bad_probs[0::2, ::2] = float("nan")
+    bad_probs[0::2, 1::2] = float("inf")
+    bad_mult = torch.full((columns,), 1.0, dtype=torch.float32, device="cuda")
+    _pack_scaled_probability_kernel[(1,)](
+        bad_probs, bad_mult, row_active.to(torch.int32), output, columns, True, num_warps=4
+    )
+    unpacked = output.view(torch.uint8)
+    assert torch.count_nonzero(unpacked[0::2]) == 0
+    assert torch.all(unpacked[1::2] == 13)
+
+    finite_probs = torch.full((64, columns), 7.0, dtype=torch.float32, device="cuda")
+    poison_mult = torch.where(
+        torch.arange(columns, device="cuda") % 2 == 0,
+        torch.tensor(float("nan"), device="cuda"),
+        torch.tensor(float("inf"), device="cuda"),
+    )
+    inactive_all = torch.zeros((64,), dtype=torch.int32, device="cuda")
+    _pack_scaled_probability_kernel[(1,)](
+        finite_probs, poison_mult, inactive_all, output, columns, True, num_warps=4
+    )
+    assert torch.count_nonzero(output.view(torch.uint8)) == 0
 
 
 @gluon.jit

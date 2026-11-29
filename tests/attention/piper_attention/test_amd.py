@@ -181,9 +181,9 @@ def test_preparation_retains_per_token_scales_and_compact_gqa_storage(head_dim, 
         prepared.context.value,
         prepared.context.key_scale,
         prepared.context.value_scale_multiplier,
-        prepared.context.value_log_scale,
     ):
         assert tensor.shape[1] == 2
+    assert prepared.context.value_log_scale.numel() == 1
     centered = value.float() - value.float().mean(2, keepdim=True)
     scale = centered.abs().amax(-1) / 127 + 1e-7
     torch.testing.assert_close(
@@ -474,3 +474,74 @@ def test_prepare_query_and_attention_edge_layouts(head_dim, dtype, layout, heads
         query, key, value, scale=scale, is_causal=False, qk_quantization="per_warp"
     )
     torch.testing.assert_close(actual, expected, atol=0.02, rtol=0.02)
+
+
+@pytest.mark.parametrize("head_dim", [64, 128])
+@pytest.mark.parametrize("is_causal", [False, True])
+@pytest.mark.parametrize("return_lse", [False, True])
+def test_multi_chunk_dense_attention_and_lse_match_reference(
+    head_dim: int,
+    is_causal: bool,
+    return_lse: bool,
+) -> None:
+    torch.manual_seed(1301 + head_dim + int(is_causal) + int(return_lse))
+    length = 2049
+    query = torch.randn((1, 4, length, head_dim), device="cuda", dtype=torch.bfloat16)
+    key = torch.randn((1, 2, length, head_dim), device="cuda", dtype=torch.bfloat16)
+    value = torch.randn((1, 2, length, head_dim), device="cuda", dtype=torch.bfloat16)
+    scale = head_dim**-0.5
+    result = piper_attention(
+        query, key, value, scale=scale, is_causal=is_causal, return_lse=return_lse
+    )
+    expected = reference_piper_attention(
+        query,
+        key,
+        value,
+        scale=scale,
+        is_causal=is_causal,
+        qk_quantization="per_warp",
+        return_lse=return_lse,
+    )
+    if return_lse:
+        actual_out, actual_lse = result
+        expected_out, expected_lse = expected
+        assert torch.isfinite(actual_out).all()
+        assert torch.isfinite(actual_lse).all()
+        torch.testing.assert_close(actual_out, expected_out, atol=0.02, rtol=0.02)
+        torch.testing.assert_close(actual_lse, expected_lse, atol=0.02, rtol=0.02)
+    else:
+        assert torch.isfinite(result).all()
+        torch.testing.assert_close(result, expected, atol=0.02, rtol=0.02)
+
+
+@pytest.mark.parametrize("head_dim", [64, 128])
+@pytest.mark.parametrize("return_lse", [False, True])
+def test_large_scores_with_large_value_scale_stay_finite_without_wraparound(
+    head_dim: int,
+    return_lse: bool,
+) -> None:
+    torch.manual_seed(1409 + head_dim + int(return_lse))
+    query = torch.randn((1, 2, 129, head_dim), device="cuda", dtype=torch.bfloat16) * 1e5
+    key = torch.randn((1, 1, 193, head_dim), device="cuda", dtype=torch.bfloat16)
+    value = torch.randn((1, 1, 193, head_dim), device="cuda", dtype=torch.bfloat16) * 100.0
+    scale = head_dim**-0.5
+    result = piper_attention(query, key, value, scale=scale, is_causal=False, return_lse=return_lse)
+    expected = reference_piper_attention(
+        query,
+        key,
+        value,
+        scale=scale,
+        is_causal=False,
+        qk_quantization="per_warp",
+        return_lse=return_lse,
+    )
+    if return_lse:
+        actual_out, actual_lse = result
+        expected_out, expected_lse = expected
+        assert torch.isfinite(actual_out).all()
+        assert torch.isfinite(actual_lse).all()
+        torch.testing.assert_close(actual_out, expected_out, atol=0.5, rtol=0.02)
+        torch.testing.assert_close(actual_lse, expected_lse, atol=0.05, rtol=0.02)
+    else:
+        assert torch.isfinite(result).all()
+        torch.testing.assert_close(result, expected, atol=0.5, rtol=0.02)

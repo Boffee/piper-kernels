@@ -6,12 +6,14 @@ Architecture and codegen behavior:
   non-causal attention, ragged tails, outer strides, and GQA/MQA. V preparation
   writes initialized padding directly into packed WMMA storage, avoiding a
   full-size transpose/repacking allocation.
-- Softmax processes 16-column fragments, combining score scaling with FP32 maxima
-  and exponential arguments while warp-pipeline stages prioritize QK/PV matrix
-  work over softmax. Probability rounding uses the logical K64 tile's maximum and
-  each token's V scale with round-to-nearest-even packing; the epilogue multiplies
-  by the per-row reciprocal of ``max(denominator, 1e-30) * 255.0``. Interior tiles
-  omit elementwise masks; key tails and causal diagonals retain them.
+- Softmax processes 16-column fragments, staging per-chunk V scale multipliers and
+  derived log scales once per K1024 chunk in 8 KB LDS and combining score scaling
+  with FP32 maxima and exponential arguments while warp-pipeline stages prioritize
+  QK/PV matrix work over softmax. Probability rounding uses the logical K64 tile's
+  maximum and each token's V scale via fused-FMA round-to-nearest-even byte packing;
+  the epilogue multiplies by the per-row reciprocal of ``max(denominator, 1e-30) * 255.0``.
+  Interior tiles omit elementwise masks; key tails and causal diagonals retain them
+  (peeled after the interior loop on D128 aligned dense paths to keep 8 waves/SIMD).
 - Launches in WGP mode (``-cumode``) with ``amd_compiler_workarounds.LDS_ONLY_FENCE_ATTRS``
   so workgroup fences synchronize without invalidating shared L0/L1 caches across
   CUs. On affected Triton 3.9 builds, ``amd_compiler_workarounds`` also enables
@@ -40,7 +42,7 @@ from piper_kernels.attention.kernels.piper._amd.fragments import (
     MMA_LAYOUT,
     concat_columns,
     four_fragments,
-    pack_probabilities,
+    pack_scaled_probabilities,
     pv_tiles,
     qk_fp32_center_bias,
     qk_tiles,
@@ -78,6 +80,7 @@ _LLVM_FN_ATTRS = (
 _GL_TILES_PER_CHUNK = gl.constexpr(_quantization._TILES_PER_CHUNK)
 _GL_LN2 = gl.constexpr(math.log(2.0))
 _GL_LOG2_SCALE_EPSILON = gl.constexpr(math.log2(1e-7))
+_GL_INV_255 = gl.constexpr(1.0 / 255.0)
 # Retained for compiler/provider diagnostics.
 _prepare_query_kernel = amd_quantization._prepare_query_kernel
 _prepare_value_kernel = _quantization._quantize_value_k1024_kernel
@@ -97,38 +100,33 @@ def _unfused_mul(a, b):
 
 
 @gluon.jit
-def _softmax_fragment(scores, maximum, scale, multiplier, row_active=None):
-    """Pack one 16-column fragment while retaining unrounded denominator mass."""
-    row_layout: gl.constexpr = maximum.type.layout
-    maximum = gl.convert_layout(maximum, gl.SliceLayout(2, scores.type.layout))
-    multiplier = gl.convert_layout(multiplier, gl.SliceLayout(1, scores.type.layout))
-    if scale is None:
-        probabilities = gl.exp2(scores - maximum[:, :, None])
-    else:
-        scale = gl.convert_layout(scale, maximum.type.layout)
-        probabilities = gl.exp2(gl.fma(scores, scale[:, :, None], -maximum[:, :, None]))
-    total = gl.convert_layout(gl.sum(probabilities, 2), row_layout)
-    scaled_probs = probabilities * multiplier[:, None, :]
-    if row_active is not None:
-        active = gl.convert_layout(row_active, maximum.type.layout)[:, :, None]
-        scaled_probs = gl.where(active, scaled_probs, 0.0)
-    return pack_probabilities(scaled_probs), total
-
-
-@gluon.jit
-def _softmax_tile(scores, block_max, scale, multiplier, row_active=None):
-    """Keep K64 normalization, but consume FP32 probabilities in 16-column fragments."""
+def _softmax_tile_from_smem(scores, block_max, scale, smem_mult, local_tile, row_active=None):
+    """Consume K64 scores in 16-column fragments while gathering V multipliers from LDS."""
     fragments = four_fragments(scores)
-    multiplier_0, multiplier_1 = gl.split(multiplier.reshape([1, 2, 32]).permute([0, 2, 1]))
-    multiplier_00, multiplier_01 = gl.split(multiplier_0.reshape([1, 2, 16]).permute([0, 2, 1]))
-    multiplier_10, multiplier_11 = gl.split(multiplier_1.reshape([1, 2, 16]).permute([0, 2, 1]))
-    multipliers = (multiplier_00, multiplier_01, multiplier_10, multiplier_11)
+    row_layout: gl.constexpr = block_max.type.layout
     packed_fragments, sums = (), ()
     for fragment in gl.static_range(4):
-        words, total = _softmax_fragment(
-            fragments[fragment], block_max, scale, multipliers[fragment], row_active
+        scores_fragment = fragments[fragment]
+        frag_cols = gl.arange(
+            0, 16, gl.SliceLayout(0, gl.SliceLayout(1, scores_fragment.type.layout))
         )
-        packed_fragments += (words,)
+        frag_mult = smem_mult.gather(local_tile * 64 + fragment * 16 + frag_cols, 0)[None, :]
+        max_local = gl.convert_layout(block_max, gl.SliceLayout(2, scores_fragment.type.layout))
+        mult_local = gl.convert_layout(frag_mult, gl.SliceLayout(1, scores_fragment.type.layout))
+        if scale is None:
+            probabilities = gl.exp2(scores_fragment - max_local[:, :, None])
+        else:
+            scale_local = gl.convert_layout(scale, max_local.type.layout)
+            probabilities = gl.exp2(
+                gl.fma(scores_fragment, scale_local[:, :, None], -max_local[:, :, None])
+            )
+        total = gl.convert_layout(gl.sum(probabilities, 2), row_layout)
+        active = None
+        if row_active is not None:
+            active = gl.convert_layout(row_active, max_local.type.layout)[:, :, None]
+        packed_fragments += (
+            pack_scaled_probabilities(probabilities, mult_local[:, None, :], active),
+        )
         sums += (total,)
         with gl.amd.warp_pipeline_stage("softmax", priority=0):
             pass
@@ -144,7 +142,8 @@ def _safe_softmax_pv_step(
     scores,
     block_max,
     tile_k_bias,
-    multiplier,
+    smem_mult,
+    local_tile,
     value_base_ptr,
     key_blocks,
     running_max,
@@ -158,7 +157,7 @@ def _safe_softmax_pv_step(
     next_max, next_bias, old_weight, current_weight, has_block, safe_block_max = (
         advance_tile_max_safe(running_max, running_bias, block_max, tile_k_bias)
     )
-    packed, total = _softmax_tile(scores, safe_block_max, None, multiplier, has_block)
+    packed, total = _softmax_tile_from_smem(scores, safe_block_max, None, smem_mult, local_tile)
     row_sum = gl.where(has_block, total * current_weight, 0.0)
     denominator = denominator * old_weight + row_sum
     chunk_denom = chunk_denom * old_weight + row_sum
@@ -173,6 +172,143 @@ def _safe_softmax_pv_step(
         two_tiles=False,
     )
     return next_max, next_bias, denominator, chunk_denom, numerator
+
+
+@gluon.jit
+def _dense_tile_step(
+    query,
+    key_base_ptr,
+    value_base_ptr,
+    key_scale_base_ptr,
+    smem_mult,
+    smem_log,
+    query_scale,
+    k_bias,
+    tile,
+    local_tile,
+    global_query_rows,
+    key_length,
+    eff_wl,
+    eff_wr,
+    running_max,
+    running_bias,
+    denominator,
+    chunk_denom,
+    numerator,
+    block_layout: gl.constexpr,
+    column_layout: gl.constexpr,
+    head_dim: gl.constexpr,
+    is_causal_mode: gl.constexpr,
+    is_windowed_mode: gl.constexpr,
+    wide_context_offsets: gl.constexpr,
+    safe_softmax: gl.constexpr,
+    window_left,
+    window_right,
+    boundary,
+):
+    """Execute QK WMMA, softmax + fast probability packing, and PV WMMA for one K64 tile."""
+    key_blocks = gl.full([1], tile, gl.int32, block_layout)
+    scores = qk_tiles(
+        query,
+        key_base_ptr,
+        key_blocks,
+        key_blocks,
+        wide_context_offsets,
+        head_dim,
+        two_tiles=False,
+    )
+    scale = query_scale * gl.load(key_scale_base_ptr + tile)
+    if boundary:
+        # Keep boundary coordinates local so LLVM does not hoist them across interior tiles.
+        boundary_cols = gl.arange(0, 64, gl.SliceLayout(0, column_layout))
+        key_rows = (
+            tile.to(gl.int64) * 64 + boundary_cols
+            if wide_context_offsets
+            else tile * 64 + boundary_cols
+        )
+        valid = (key_rows[None, None, :] < key_length) & (
+            global_query_rows[None, :, None] == global_query_rows[None, :, None]
+        )
+        if is_causal_mode:
+            valid = valid & (key_rows[None, None, :] <= global_query_rows[None, :, None])
+        elif is_windowed_mode:
+            if window_left >= 0:
+                valid = valid & (
+                    key_rows[None, None, :].to(gl.int64)
+                    >= (global_query_rows[None, :, None].to(gl.int64) - eff_wl)
+                )
+            if window_right >= 0:
+                valid = valid & (
+                    key_rows[None, None, :].to(gl.int64)
+                    <= (global_query_rows[None, :, None].to(gl.int64) + eff_wr)
+                )
+        # Fused scaling must not turn a masked zero-scale score into 0 * -inf.
+        scores = gl.where(valid, gl.where(scale[:, :, None] == 0, 0.0, scores), -float("inf"))
+        scale = gl.where(scale == 0, 1.0, scale)
+    log_cols = gl.arange(0, 64, gl.SliceLayout(0, column_layout))
+    log_scale = smem_log.gather(local_tile * 64 + log_cols, 0)[None, :]
+    if safe_softmax:
+        # Pre-scale FP32 scores via unfused v_mul_f32 so LLVM cannot contract
+        # scores * scale - maximum back into FMA and mismatch block_max rounding.
+        scores = _unfused_mul(scores, scale[:, :, None])
+        if boundary:
+            shifted_scores = gl.where(
+                scores != -float("inf"), scores + log_scale[:, None, :], -float("inf")
+            )
+        else:
+            shifted_scores = scores + log_scale[:, None, :]
+        block_max = gl.reduce(shifted_scores, 2, max_propagate_nan)
+        tile_k_bias = k_bias
+        if is_causal_mode and boundary:
+            tile_start_n = tile.to(gl.int64) * 64 if wide_context_offsets else tile * 64
+            tile_has_keys = tile_start_n <= global_query_rows[None, :]
+            block_max = gl.where(tile_has_keys, block_max, -float("inf"))
+            tile_k_bias = gl.where(tile_has_keys, k_bias, 0.0)
+        elif is_windowed_mode and boundary:
+            tile_k_bias = gl.where(block_max != -float("inf"), k_bias, 0.0)
+        running_max, running_bias, denominator, chunk_denom, numerator = _safe_softmax_pv_step(
+            scores,
+            block_max,
+            tile_k_bias,
+            smem_mult,
+            local_tile,
+            value_base_ptr,
+            key_blocks,
+            running_max,
+            running_bias,
+            denominator,
+            chunk_denom,
+            numerator,
+            wide_context_offsets,
+        )
+    else:
+        block_max = gl.max(
+            scalar_fma(scores, scale[:, :, None], log_scale[:, None, :]),
+            2,
+        )
+        next_max, next_bias, old_weight, current_weight = advance_tile_max(
+            running_max,
+            running_bias,
+            block_max,
+            k_bias,
+        )
+        packed, total = _softmax_tile_from_smem(scores, block_max, scale, smem_mult, local_tile)
+        row_sum = total * current_weight
+        denominator = denominator * old_weight + row_sum
+        chunk_denom = chunk_denom * old_weight + row_sum
+        numerator = pv_tiles(
+            packed,
+            value_base_ptr,
+            key_blocks,
+            key_blocks,
+            rescale_numerator(numerator, old_weight),
+            current_weight,
+            wide_context_offsets,
+            two_tiles=False,
+        )
+        running_max = next_max
+        running_bias = next_bias
+    return running_max, running_bias, denominator, chunk_denom, numerator
 
 
 @gluon.jit
@@ -235,7 +371,6 @@ def _dense_piper_kernel(  # noqa: PLR0912, PLR0915
     key_scale_ptr,
     key_center_ptr,
     multiplier_ptr,
-    log_scale_ptr,
     value_mean_ptr,
     output_ptr,
     query_start,
@@ -267,6 +402,12 @@ def _dense_piper_kernel(  # noqa: PLR0912, PLR0915
     is_causal_mode: gl.constexpr = window_mode == "causal"
     is_windowed_mode: gl.constexpr = window_mode == "windowed"
     safe_softmax: gl.constexpr = store_lse or has_key_lengths or is_windowed_mode
+    peel_boundary: gl.constexpr = (
+        (head_dim == 128)
+        and (not is_windowed_mode)
+        and (not offset_causal_from_key_length)
+        and (not has_key_lengths)
+    )
     head = gl.program_id(1).to(gl.int64)
     batch = gl.program_id(2).to(gl.int64)
     batch_head = batch * heads + head
@@ -285,7 +426,6 @@ def _dense_piper_kernel(  # noqa: PLR0912, PLR0915
     column_layout: gl.constexpr = gl.SliceLayout(1, MMA_LAYOUT)
     blocks = gl.full([1], stored_query_block, gl.int32, block_layout)
     rows = gl.arange(0, 64, gl.SliceLayout(0, row_layout))
-    columns = gl.arange(0, 64, gl.SliceLayout(0, column_layout))
     features = gl.arange(0, head_dim, gl.SliceLayout(0, column_layout))
     output_rows = (
         query_block.to(gl.int64) * 64 + rows if wide_query_offsets else query_block * 64 + rows
@@ -313,6 +453,7 @@ def _dense_piper_kernel(  # noqa: PLR0912, PLR0915
     running_bias = gl.zeros([1, 64], gl.float32, row_layout)
     first_tile = 0
     tile_count = gl.cdiv(key_length, 64)
+    full_tile_end = key_length // 64
     first_causal_tile = 0
     global_query_block = 0
     boundary_tile_lo = 0
@@ -321,12 +462,16 @@ def _dense_piper_kernel(  # noqa: PLR0912, PLR0915
     eff_wr = gl.zeros((), dtype=gl.int64)
     if is_causal_mode:
         global_row_start = global_query_start.to(gl.int64) + query_block.to(gl.int64) * 64
-        if safe_softmax:
+        if peel_boundary:
+            global_query_block = (global_query_start // 64 + query_block).to(gl.int32)
+            tile_count = gl.minimum(tile_count, global_query_block + 1)
+            full_tile_end = gl.minimum(full_tile_end, global_query_block)
+        elif safe_softmax:
             causal_end = gl.maximum(global_row_start + 64, 0)
             tile_count = gl.minimum(tile_count, gl.cdiv(causal_end, 64).to(gl.int32))
             first_causal_tile = (gl.maximum(global_row_start + 1, 0) // 64).to(gl.int32)
         else:
-            global_query_block = global_query_start // 64 + query_block
+            global_query_block = (global_query_start // 64 + query_block).to(gl.int32)
             tile_count = gl.minimum(tile_count, global_query_block + 1)
     elif is_windowed_mode:
         eff_wl = gl.minimum(
@@ -369,9 +514,29 @@ def _dense_piper_kernel(  # noqa: PLR0912, PLR0915
             if window_right >= 0
             else tile_count
         )
+    key_base_ptr = key_ptr + kv_batch_head * key_storage * head_dim
+    value_base_ptr = value_ptr + kv_batch_head * key_storage * head_dim
+    key_scale_base_ptr = key_scale_ptr + kv_batch_head * (key_storage // 64)
+    multiplier_base_ptr = multiplier_ptr + kv_batch_head * key_storage
+    smem_mult = gl.allocate_shared_memory(gl.float32, [1024], gl.SwizzledSharedLayout(1, 1, 1, [0]))
+    smem_log = gl.allocate_shared_memory(gl.float32, [1024], gl.SwizzledSharedLayout(1, 1, 1, [0]))
+    linear_layout: gl.constexpr = gl.BlockedLayout([8], [32], [4], [0])
+    token_offset_type: gl.constexpr = gl.int64 if wide_context_offsets else gl.int32
     first_chunk = first_tile // _GL_TILES_PER_CHUNK
     chunk_count = gl.cdiv(tile_count, _GL_TILES_PER_CHUNK)
     for chunk in range(first_chunk, chunk_count):
+        chunk_token_offsets = chunk.to(token_offset_type) * 1024 + gl.arange(
+            0, 1024, linear_layout
+        ).to(token_offset_type)
+        chunk_multipliers = gl.load(
+            multiplier_base_ptr + chunk_token_offsets, chunk_token_offsets < key_storage, 0.0
+        )
+        smem_mult.store(chunk_multipliers)
+        raw_value_scale = chunk_multipliers * _GL_INV_255
+        smem_log.store(
+            gl.where(raw_value_scale == 0.0, _GL_LOG2_SCALE_EPSILON, gl.log2(raw_value_scale))
+        )
+        gl.barrier()
         k_bias = qk_fp32_center_bias(
             query_ptr + batch_head * query_storage * head_dim,
             stored_query_block,
@@ -386,119 +551,113 @@ def _dense_piper_kernel(  # noqa: PLR0912, PLR0915
         chunk_tile_base = chunk * _GL_TILES_PER_CHUNK
         tile_start = gl.maximum(chunk_tile_base, first_tile)
         tile_stop = gl.minimum(chunk_tile_base + _GL_TILES_PER_CHUNK, tile_count)
-        for tile in range(tile_start, tile_stop):
-            key_blocks = gl.full([1], tile, gl.int32, block_layout)
-            scores = qk_tiles(
-                query,
-                key_ptr + kv_batch_head * key_storage * head_dim,
-                key_blocks,
-                key_blocks,
-                wide_context_offsets,
-                head_dim,
-                two_tiles=False,
-            )
-            scale = query_scale * gl.load(
-                key_scale_ptr + kv_batch_head * (key_storage // 64) + tile
-            )
-            key_rows = (
-                tile.to(gl.int64) * 64 + columns if wide_context_offsets else tile * 64 + columns
-            )
-            boundary = (tile + 1) * 64 > key_length
-            if is_causal_mode:
-                if safe_softmax:
-                    boundary = boundary | (tile >= first_causal_tile)
-                else:
-                    boundary = boundary | (tile == global_query_block)
-            elif is_windowed_mode:
-                boundary = boundary | (tile < boundary_tile_lo) | (tile >= boundary_tile_hi)
-            if boundary:
-                valid = (key_rows[None, None, :] < key_length) & (
-                    global_query_rows[None, :, None] == global_query_rows[None, :, None]
-                )
-                if is_causal_mode:
-                    valid = valid & (key_rows[None, None, :] <= global_query_rows[None, :, None])
-                elif is_windowed_mode:
-                    if window_left >= 0:
-                        valid = valid & (
-                            key_rows[None, None, :].to(gl.int64)
-                            >= (global_query_rows[None, :, None].to(gl.int64) - eff_wl)
-                        )
-                    if window_right >= 0:
-                        valid = valid & (
-                            key_rows[None, None, :].to(gl.int64)
-                            <= (global_query_rows[None, :, None].to(gl.int64) + eff_wr)
-                        )
-                # Fused scaling must not turn a masked zero-scale score into 0 * -inf.
-                scores = gl.where(
-                    valid, gl.where(scale[:, :, None] == 0, 0.0, scores), -float("inf")
-                )
-                scale = gl.where(scale == 0, 1.0, scale)
-            multiplier = gl.load(multiplier_ptr + kv_batch_head * key_storage + key_rows[None, :])
-            log_scale = gl.load(log_scale_ptr + kv_batch_head * key_storage + key_rows[None, :])
-            if safe_softmax:
-                # Pre-scale FP32 scores via unfused v_mul_f32 so LLVM cannot contract
-                # scores * scale - maximum back into FMA and mismatch block_max rounding.
-                scores = _unfused_mul(scores, scale[:, :, None])
-                shifted_scores = gl.where(
-                    scores != -float("inf"), scores + log_scale[:, None, :], -float("inf")
-                )
-                block_max = gl.reduce(
-                    shifted_scores,
-                    2,
-                    max_propagate_nan,
-                )
-                if is_causal_mode:
-                    tile_start_n = tile.to(gl.int64) * 64 if wide_context_offsets else tile * 64
-                    tile_has_keys = tile_start_n <= global_query_rows[None, :]
-                    block_max = gl.where(tile_has_keys, block_max, -float("inf"))
-                    tile_k_bias = gl.where(tile_has_keys, k_bias, 0.0)
-                elif is_windowed_mode:
-                    tile_k_bias = gl.where(block_max != -float("inf"), k_bias, 0.0)
-                else:
-                    tile_k_bias = k_bias
-                running_max, running_bias, denominator, chunk_denom, numerator = (
-                    _safe_softmax_pv_step(
-                        scores,
-                        block_max,
-                        tile_k_bias,
-                        multiplier,
-                        value_ptr + kv_batch_head * key_storage * head_dim,
-                        key_blocks,
-                        running_max,
-                        running_bias,
-                        denominator,
-                        chunk_denom,
-                        numerator,
-                        wide_context_offsets,
-                    )
-                )
-            else:
-                block_max = gl.max(
-                    scalar_fma(scores, scale[:, :, None], log_scale[:, None, :]),
-                    2,
-                )
-                next_max, next_bias, old_weight, current_weight = advance_tile_max(
+        if peel_boundary:
+            interior_stop = gl.maximum(tile_start, gl.minimum(tile_stop, full_tile_end))
+            for tile in range(tile_start, interior_stop):
+                running_max, running_bias, denominator, chunk_denom, numerator = _dense_tile_step(
+                    query,
+                    key_base_ptr,
+                    value_base_ptr,
+                    key_scale_base_ptr,
+                    smem_mult,
+                    smem_log,
+                    query_scale,
+                    k_bias,
+                    tile,
+                    tile - chunk_tile_base,
+                    global_query_rows,
+                    key_length,
+                    eff_wl,
+                    eff_wr,
                     running_max,
                     running_bias,
-                    block_max,
-                    k_bias,
-                )
-                packed, total = _softmax_tile(scores, block_max, scale, multiplier)
-                row_sum = total * current_weight
-                denominator = denominator * old_weight + row_sum
-                chunk_denom = chunk_denom * old_weight + row_sum
-                numerator = pv_tiles(
-                    packed,
-                    value_ptr + kv_batch_head * key_storage * head_dim,
-                    key_blocks,
-                    key_blocks,
-                    rescale_numerator(numerator, old_weight),
-                    current_weight,
+                    denominator,
+                    chunk_denom,
+                    numerator,
+                    block_layout,
+                    column_layout,
+                    head_dim,
+                    is_causal_mode,
+                    is_windowed_mode,
                     wide_context_offsets,
-                    two_tiles=False,
+                    safe_softmax,
+                    window_left,
+                    window_right,
+                    False,
                 )
-                running_max = next_max
-                running_bias = next_bias
+            if interior_stop < tile_stop:
+                running_max, running_bias, denominator, chunk_denom, numerator = _dense_tile_step(
+                    query,
+                    key_base_ptr,
+                    value_base_ptr,
+                    key_scale_base_ptr,
+                    smem_mult,
+                    smem_log,
+                    query_scale,
+                    k_bias,
+                    interior_stop,
+                    interior_stop - chunk_tile_base,
+                    global_query_rows,
+                    key_length,
+                    eff_wl,
+                    eff_wr,
+                    running_max,
+                    running_bias,
+                    denominator,
+                    chunk_denom,
+                    numerator,
+                    block_layout,
+                    column_layout,
+                    head_dim,
+                    is_causal_mode,
+                    is_windowed_mode,
+                    wide_context_offsets,
+                    safe_softmax,
+                    window_left,
+                    window_right,
+                    True,
+                )
+        else:
+            for tile in range(tile_start, tile_stop):
+                boundary = (tile + 1) * 64 > key_length
+                if is_causal_mode:
+                    if safe_softmax:
+                        boundary = boundary | (tile >= first_causal_tile)
+                    else:
+                        boundary = boundary | (tile == global_query_block)
+                elif is_windowed_mode:
+                    boundary = boundary | (tile < boundary_tile_lo) | (tile >= boundary_tile_hi)
+                running_max, running_bias, denominator, chunk_denom, numerator = _dense_tile_step(
+                    query,
+                    key_base_ptr,
+                    value_base_ptr,
+                    key_scale_base_ptr,
+                    smem_mult,
+                    smem_log,
+                    query_scale,
+                    k_bias,
+                    tile,
+                    tile - chunk_tile_base,
+                    global_query_rows,
+                    key_length,
+                    eff_wl,
+                    eff_wr,
+                    running_max,
+                    running_bias,
+                    denominator,
+                    chunk_denom,
+                    numerator,
+                    block_layout,
+                    column_layout,
+                    head_dim,
+                    is_causal_mode,
+                    is_windowed_mode,
+                    wide_context_offsets,
+                    safe_softmax,
+                    window_left,
+                    window_right,
+                    boundary,
+                )
         value_mean = gl.load(
             value_mean_ptr + (kv_batch_head * key_chunks + chunk) * head_dim + features[None, :]
         )
@@ -506,6 +665,7 @@ def _dense_piper_kernel(  # noqa: PLR0912, PLR0915
             numerator = _fold_safe_value_mean(numerator, chunk_denom, value_mean)
         else:
             numerator += (chunk_denom * 255.0)[:, :, None] * value_mean[:, None, :]
+        gl.barrier()
     if safe_softmax:
         output, lse = _finalize_safe_output(numerator, denominator, running_max, running_bias)
         if store_lse:
@@ -752,6 +912,7 @@ def _frozen_pool_piper_kernel(  # noqa: PLR0912, PLR0915
                 gl.where(chunk_vs_lin == 0.0, _GL_LOG2_SCALE_EPSILON, gl.log2(chunk_vs_lin))
             )
             smem_vs.store(chunk_vs_lin * 255.0)
+            gl.barrier()
 
             k_bias = qk_fp32_center_bias(
                 query_ptr + batch_head * query_storage * head_dim,
@@ -796,9 +957,7 @@ def _frozen_pool_piper_kernel(  # noqa: PLR0912, PLR0915
                     two_tiles=False,
                 )
                 scale = query_scale * gl.load(ks_slot_ptr + tile)
-                vs_idx = tile * 64 + columns
-                multiplier = smem_vs.gather(vs_idx, 0)[None, :]
-                log_scale = smem_log.gather(vs_idx, 0)[None, :]
+                log_scale = smem_log.gather(tile * 64 + columns, 0)[None, :]
                 scaled_scores = gl.where(
                     scale[:, :, None] == 0, 0.0, _unfused_mul(scores, scale[:, :, None])
                 )
@@ -817,21 +976,27 @@ def _frozen_pool_piper_kernel(  # noqa: PLR0912, PLR0915
                             & (key_rows_local[None, None, :] <= chunk_win_hi[None, :, None])
                         )
                     scores = gl.where(valid, scaled_scores, -float("inf"))
+                    shifted_scores = gl.where(
+                        scores != -float("inf"), scores + log_scale[:, None, :], -float("inf")
+                    )
+                    block_max = gl.reduce(shifted_scores, 2, max_propagate_nan)
+                    tile_k_bias = gl.where(block_max != -float("inf"), k_bias, 0.0)
                 else:
-                    scores = gl.where(chunk_active[:, :, None], scaled_scores, -float("inf"))
-                shifted_scores = gl.where(
-                    scores != -float("inf"), scores + log_scale[:, None, :], -float("inf")
-                )
-                block_max = gl.reduce(shifted_scores, 2, max_propagate_nan)
-                tile_k_bias = (
-                    gl.where(block_max != -float("inf"), k_bias, 0.0) if has_window else k_bias
-                )
+                    scores = scaled_scores
+                    shifted_scores = gl.where(
+                        chunk_active[:, :, None],
+                        scaled_scores + log_scale[:, None, :],
+                        scaled_scores,
+                    )
+                    block_max = gl.reduce(shifted_scores, 2, max_propagate_nan)
+                    tile_k_bias = k_bias
                 running_max, running_bias, denominator, chunk_denom, numerator = (
                     _safe_softmax_pv_step(
                         scores,
                         block_max,
                         tile_k_bias,
-                        multiplier,
+                        smem_vs,
+                        tile,
                         v_slot_ptr,
                         key_blocks,
                         running_max,
@@ -846,6 +1011,7 @@ def _frozen_pool_piper_kernel(  # noqa: PLR0912, PLR0915
             numerator = _fold_safe_value_mean(
                 numerator, chunk_denom, value_mean, None if has_window else chunk_active
             )
+            gl.barrier()
 
     valid_out = output_rows[None, :] < seq_q
     offsets = out_batch64 * stride_ob + head * stride_oh + output_rows[None, :, None] * stride_om
@@ -875,7 +1041,7 @@ def prepare_value(
     return _quantization.prepare_chunk_centered_value(
         value,
         storage_key_length=storage_length,
-        store_log_scale=True,
+        store_log_scale=False,
         scale_storage_length=storage_length,
         pack_wmma=True,
         log_scale_dtype=torch.float32,
@@ -990,7 +1156,6 @@ def _launch_window_into(
             context.key_scale,
             context.key_center,
             context.value_scale_multiplier,
-            context.value_log_scale,
             context.value_mean,
             output,
             query_start,
@@ -1171,7 +1336,6 @@ def launch_tail_prefill(
     tail_key_center: torch.Tensor,
     tail_value_int8: torch.Tensor,
     tail_multiplier: torch.Tensor,
-    tail_log_scale: torch.Tensor,
     tail_value_mean: torch.Tensor,
     tail_len: torch.Tensor,
     output: torch.Tensor,
@@ -1199,7 +1363,6 @@ def launch_tail_prefill(
             tail_key_scale,
             tail_key_center,
             tail_multiplier,
-            tail_log_scale,
             tail_value_mean,
             output,
             0,

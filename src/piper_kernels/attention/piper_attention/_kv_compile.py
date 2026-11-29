@@ -221,7 +221,7 @@ def _compile_quantize_pair(
         div16_names=_KEY_DIV16_BASE | {"stride_cb", "stride_kb", "stride_kh", "stride_kn"},
     )
 
-    store_log_scale = pack_wmma and not scatter_slots
+    store_log_scale = False
     scale_by_p_range = pack_wmma and not scatter_slots
     use_tile_layout = True
     value_source = build_kernel_source(
@@ -458,7 +458,6 @@ def compile_amd_prefill_kernels(  # noqa: PLR0913
             "key_scale_ptr",
             "key_center_ptr",
             "multiplier_ptr",
-            "log_scale_ptr",
             "value_mean_ptr",
             "lse_ptr",
         ),

@@ -616,11 +616,11 @@ def run_chunked_prefill(
             scale_storage_length=tail_storage,
             key_lengths=tail_len,
         )
-        tail_v_int8, tail_v_scale_or_mult, tail_v_log_scale, tail_v_mean = (
+        tail_v_int8, tail_v_scale_or_mult, _tail_v_log_scale, tail_v_mean = (
             _quantization.prepare_chunk_centered_value(
                 tail_value,
                 storage_key_length=tail_storage,
-                store_log_scale=pack_wmma,
+                store_log_scale=False,
                 scale_storage_length=tail_storage,
                 pack_wmma=pack_wmma,
                 log_scale_dtype=torch.float32,
@@ -642,7 +642,6 @@ def run_chunked_prefill(
                 tail_k_center,
                 tail_v_int8,
                 tail_v_scale_or_mult,
-                tail_v_log_scale,
                 tail_v_mean,
                 tail_len,
                 out_tail,

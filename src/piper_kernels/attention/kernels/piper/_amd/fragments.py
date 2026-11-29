@@ -46,6 +46,8 @@ _RESCALE_CONSTRAINTS = gl.constexpr(
 # Whether FMAs that LLVM must not vectorize use opaque scalar assembly; see
 # amd_compiler_workarounds.USE_SCALAR_FMA. Kernels read it at compile time.
 _SCALAR_FMA: gl.constexpr = gl.constexpr(amd_compiler_workarounds.USE_SCALAR_FMA)
+_GL_MAGIC_ROUND_ZERO = gl.constexpr(8388608.0)  # 2^23 (0x4b000000) for RNE byte rounding.
+_GL_MAGIC_ROUND_MAX = gl.constexpr(8388863.0)  # 2^23 + 255 (0x4b0000ff) saturation ceiling.
 
 # Launch attributes shared by RDNA4 dense and sparse Piper attention compiles.
 ATTENTION_LLVM_FN_ATTRS: tuple[tuple[str, str], ...] = (
@@ -412,6 +414,36 @@ def pack_probabilities(probability):
         dtype=(gl.uint32, gl.uint32),
         is_pure=True,
         pack=1,
+    )
+    return low.to(gl.uint64) | (high.to(gl.uint64) << 32)
+
+
+@gluon.jit
+def pack_scaled_probabilities(probabilities, multiplier, row_active=None):
+    """Fused-FMA round, saturate, and pack non-negative probabilities into eight-byte PV words.
+
+    Caller preconditions: ``probabilities >= 0`` and ``multiplier >= 0``.
+    Adding ``2^23`` via FMA performs IEEE round-to-nearest-even directly into the
+    low byte while keeping bits ``[23:8]`` zeroed up to the ``255`` saturation bound.
+    """
+    rounded = gl.minimum(
+        gl.fma(probabilities, multiplier, _GL_MAGIC_ROUND_ZERO), _GL_MAGIC_ROUND_MAX
+    )
+    if row_active is not None:
+        rounded = gl.where(row_active, rounded, _GL_MAGIC_ROUND_ZERO)
+    layout: gl.constexpr = gl.BlockedLayout([1, 1, 8], [1, 16, 2], [1, 4, 1], [1, 2, 0])
+    codes = gl.convert_layout(rounded, layout)
+    count: gl.constexpr = probabilities.shape[2] // 8
+    parts = eight_fragments(codes.reshape([1, 64 * count, 8]))
+    byte_words = ()
+    for byte in gl.static_range(8):
+        part: gl.tensor = parts[byte]
+        byte_words += (part.reshape([1, 64, count]).to(gl.uint32, bitcast=True),)
+    low = ((byte_words[0] & 0xFF) + (byte_words[1] << 8)) + (
+        (byte_words[2] << 16) + (byte_words[3] << 24)
+    )
+    high = ((byte_words[4] & 0xFF) + (byte_words[5] << 8)) + (
+        (byte_words[6] << 16) + (byte_words[7] << 24)
     )
     return low.to(gl.uint64) | (high.to(gl.uint64) << 32)
 
