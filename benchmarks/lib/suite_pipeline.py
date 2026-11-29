@@ -9,9 +9,9 @@ without retaining a second full output or constructing quadratic FP references.
 from __future__ import annotations
 
 import importlib.util
+import sys
 import uuid
 from functools import partial
-from types import ModuleType
 from typing import TYPE_CHECKING, Any, cast
 
 import torch
@@ -19,12 +19,10 @@ from torch._inductor.custom_graph_pass import CustomInferenceAwareGraphPass
 from torch.nn import functional as F  # noqa: N812
 
 from piper_kernels import SparsePiperAttention, compile_options, piper_attention
-from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.attention.piper_attention import _backend as dense_attention_backend
-from piper_kernels.attention.sparse_piper_attention import _backend as sparse_attention_backend
-from piper_kernels.attention.sparse_piper_attention._contracts import _MINMAX_ROUTING
+from piper_kernels.attention.kernels.sparse_piper.layout import ValueFormat
 
 from .cases import PipelineCase
+from .environment import hip_architecture, is_hip_runtime
 from .inputs import normal_tensor, sample_indices
 from .providers import Implementation, Operation
 from .quality import QualityCheck, measure_quality, validate_output_metadata
@@ -36,12 +34,7 @@ if TYPE_CHECKING:
     from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
 
 _GROUP_SIZE = 64
-
-
-def _linear_backend() -> ModuleType:
-    from piper_kernels.linear.convrot.int8 import _backend as linear_backend
-
-    return linear_backend
+_MINMAX_ROUTING = 0
 
 
 def _projection(
@@ -157,18 +150,14 @@ class Pipeline(torch.nn.Module):
         """Use the fused projection arithmetic, retaining a complete attention output."""
         from piper_kernels.attention.piper_attention._quantized_dispatch import (
             _piper_attention_from_quantized_op,
-            select_qk_quantization,
         )
         from piper_kernels.attention.sparse_piper_attention._quantized_dispatch import (
             _sparse_piper_attention_from_quantized_op,
         )
         from piper_kernels.linear.convrot.int8 import _ops
 
-        linear_backend = _linear_backend()
-
-        qw, kw, vw, ow = (
-            cast("ConvRotInt8Tensor", layer.weight)
-            for layer in (self.query, self.key, self.value, self.output)
+        qw, kw, vw = (
+            cast("ConvRotInt8Tensor", layer.weight) for layer in (self.query, self.key, self.value)
         )
         data, scale = _ops.prepare_input(hidden, _GROUP_SIZE)
         if self.keep_ratio is None:
@@ -184,7 +173,13 @@ class Pipeline(torch.nn.Module):
 
             # Emit the Q/K scale granularity the target's dense attention reads, as the
             # compiler pass does.
-            qk_quantization = select_qk_quantization(AcceleratorTarget.from_device(hidden.device))
+            qk_quantization = (
+                "per_thread"
+                if hidden.device.type == "cuda"
+                and not is_hip_runtime()
+                and torch.cuda.get_device_capability(hidden.device)[0] == 8
+                else "per_warp"
+            )
             q = dense_query._project_query_op(
                 data,
                 scale,
@@ -257,7 +252,7 @@ class Pipeline(torch.nn.Module):
                 vw.scale,
                 head_dim=self.head_dim,
                 value_format=int(
-                    sparse_attention_backend.require_attention_backend(data).value_format
+                    ValueFormat.AMD_WMMA if is_hip_runtime() else ValueFormat.TRANSPOSED
                 ),
             )
         # Do not charge the materialized path for storage its next stage no longer uses.
@@ -285,12 +280,9 @@ class Pipeline(torch.nn.Module):
                 output_dtype=self.dtype,
             )
         del q, k, v
-        return linear_backend.require_linear_backend(attended).linear(
+        return F.linear(
             attended.reshape(hidden.shape[0], hidden.shape[1], self.heads * self.head_dim),
-            ow.qdata,
-            ow.scale,
-            None,
-            _GROUP_SIZE,
+            self.output.weight,
         )
 
 
@@ -352,23 +344,21 @@ def _unsupported_reason(case: PipelineCase, device: torch.device) -> str | None:
         return "rotary dimension must be positive, even, and at most head dimension"
     if case.keep_ratio is not None and (case.sequence < 64 or case.sequence // 64 > 65536):
         return "sparse pipeline requires 1 through 65536 complete K64 prefix blocks"
-    from piper_kernels.fusions.convrot_int8_piper import _backend as dense_backend
-    from piper_kernels.fusions.convrot_int8_sparse_piper import _backend as sparse_backend
-
-    linear_backend = _linear_backend()
-
-    probe = torch.empty(0, device=device)
-    backend = dense_backend if case.keep_ratio is None else sparse_backend
-    if backend.select_projection_backend(probe, head_dim=case.head_dim) is None:
-        return "native projection backend is unavailable for this device/head dimension"
+    if is_hip_runtime():
+        rdna4 = sys.platform in ("linux", "win32") and hip_architecture(device) in (
+            "gfx1200",
+            "gfx1201",
+        )
+        if not rdna4:
+            return "native projection backend is unavailable for this device/head dimension"
+        return None
+    major, minor = torch.cuda.get_device_capability(device)
     if case.keep_ratio is not None:
-        if sparse_backend.select_output_backend(probe) is None:
-            return "native sparse attention/output backend is unavailable"
-    elif (
-        dense_attention_backend.select_backend(AcceleratorTarget.from_device(device)) is None
-        or linear_backend.select_linear_backend(probe) is None
-    ):
-        return "native dense attention/output backend is unavailable"
+        if (major, minor) != (12, 0) and major != 8:
+            return "native projection backend is unavailable for this device/head dimension"
+        return None
+    if (major, minor) not in ((12, 0), (8, 9)):
+        return "native projection backend is unavailable for this device/head dimension"
     return None
 
 

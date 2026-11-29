@@ -115,6 +115,21 @@ def _git_state(repository: Path | None) -> tuple[str | None, bool | None]:
     return revision, bool(status)
 
 
+def is_hip_runtime() -> bool:
+    """Return whether PyTorch is built against ROCm/HIP."""
+    return getattr(torch.version, "hip", None) is not None
+
+
+def hip_architecture(device: torch.device | int) -> str | None:
+    """Return the normalized canonical GCN architecture name for a HIP device, if any."""
+    if not is_hip_runtime():
+        return None
+    raw_arch = getattr(torch.cuda.get_device_properties(device), "gcnArchName", None)
+    if not isinstance(raw_arch, str):
+        return None
+    return raw_arch.strip().lower().partition(":")[0] or None
+
+
 def _accelerator_build() -> tuple[str | None, str | None]:
     hip_version = getattr(torch.version, "hip", None)
     if hip_version is not None:

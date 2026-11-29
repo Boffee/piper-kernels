@@ -3,16 +3,17 @@
 from __future__ import annotations
 
 import importlib.util
+import sys
+import uuid
 from collections.abc import Callable
 from functools import partial
-from typing import Literal, cast
+from typing import Any, Literal, cast
 
 import torch
 from torch.nn import functional as F  # noqa: N812
 
-from piper_kernels._triton.targets import AcceleratorTarget
-
 from .cases import Conv3DCase, FFNCase, LinearCase
+from .environment import hip_architecture, is_hip_runtime
 from .inputs import normal_tensor, sample_indices
 from .providers import Implementation, Operation
 from .quality import QualityCheck, QualityMetrics, measure_quality, validate_output_metadata
@@ -45,6 +46,25 @@ def _group_size(width: int) -> int:
     return next(group for group in (256, 64, 16) if width % group == 0)
 
 
+def _convrot_int8_supported(device: torch.device, *, convolution: bool) -> bool:
+    if is_hip_runtime():
+        supported_arches = (
+            ("gfx1200", "gfx1201")
+            if convolution
+            else ("gfx942", "gfx1100", "gfx1151", "gfx1200", "gfx1201")
+        )
+        return sys.platform in ("linux", "win32") and hip_architecture(device) in supported_arches
+    major, minor = torch.cuda.get_device_capability(device)
+    return ((major, minor) == (12, 0) or major == 8) if convolution else (major, minor) >= (7, 5)
+
+
+def _nvfp4_supported(device: torch.device, *, w4a16: bool) -> bool:
+    if is_hip_runtime():
+        return False
+    major, minor = torch.cuda.get_device_capability(device)
+    return major == 12 if w4a16 else (major, minor) == (12, 0)
+
+
 def _support(
     format_name: LinearFormat, device: torch.device, *, convolution: bool = False
 ) -> str | None:
@@ -54,29 +74,20 @@ def _support(
         return "native implementation requires a supported CUDA or ROCm accelerator"
     if importlib.util.find_spec("triton") is None:
         return "native implementation requires Triton"
-    target = AcceleratorTarget.from_device(device)
-    reason: str | None = None
     if format_name == "convrot_int8":
-        if convolution:
-            from piper_kernels.conv3d.convrot.int8 import _policy
-
-            supported = _policy.supports_target(target)
-        else:
-            from piper_kernels.linear.convrot.int8 import _backend as linear_backend
-
-            supported = (
-                linear_backend.select_linear_backend(torch.empty(0, device=device)) is not None
-            )
-        if not supported:
-            reason = "no native ConvRot INT8 backend for this accelerator"
-    elif format_name in ("nvfp4_w4a16", "convrot_nvfp4_w4a16"):
-        if not target.supports_nvfp4_w4a16:
-            reason = "native W4A16 NVFP4 execution requires NVIDIA SM12x"
-    elif not target.is_cuda_capability(12, 0):
-        reason = "native NVFP4 execution requires exact NVIDIA SM120"
-    if reason is not None:
-        return reason
-    return None
+        return (
+            None
+            if _convrot_int8_supported(device, convolution=convolution)
+            else "no native ConvRot INT8 backend for this accelerator"
+        )
+    w4a16 = format_name in ("nvfp4_w4a16", "convrot_nvfp4_w4a16")
+    if _nvfp4_supported(device, w4a16=w4a16):
+        return None
+    return (
+        "native W4A16 NVFP4 execution requires NVIDIA SM12x"
+        if w4a16
+        else "native NVFP4 execution requires exact NVIDIA SM120"
+    )
 
 
 def _dense_weight(rows: int, columns: int, dtype: torch.dtype, seed: int) -> torch.Tensor:
@@ -231,79 +242,94 @@ def _int8_ffn_reference(
     )
 
 
+class _FFNModule(torch.nn.Module):
+    def __init__(self, weights: list[torch.Tensor], activation: str) -> None:
+        super().__init__()
+        self.activation = activation
+        self.weights = torch.nn.ParameterList(
+            [torch.nn.Parameter(weight, requires_grad=False) for weight in weights]
+        )
+
+    def forward(self, source: torch.Tensor) -> torch.Tensor:
+        up = F.linear(source, self.weights[0])
+        activated = (
+            F.gelu(up, approximate="tanh")
+            if self.activation == "gelu"
+            else up * F.silu(F.linear(source, self.weights[1]))
+        )
+        return F.linear(activated, self.weights[-1])
+
+
 def _ffn_launch(
     source: torch.Tensor,
     weights: list[torch.Tensor],
     case: FFNCase,
     format_name: WeightFormat,
 ) -> tuple[Callable[[], torch.Tensor], int | None]:
+    model = _FFNModule(weights, case.activation).eval()
     if format_name == "torch":
+        return partial(model, source), None
 
-        def run() -> torch.Tensor:
-            up = F.linear(source, weights[0])
-            activated = (
-                F.gelu(up, approximate="tanh")
-                if case.activation == "gelu"
-                else up * F.silu(F.linear(source, weights[1]))
+    from torch._inductor.custom_graph_pass import CustomInferenceAwareGraphPass
+
+    from piper_kernels import compile_options
+
+    class _CaptureFFNFusion(CustomInferenceAwareGraphPass):
+        def __init__(self) -> None:
+            prefix = (
+                "piper_kernels.convrot_int8"
+                if format_name == "convrot_int8"
+                else "piper_kernels.nvfp4"
             )
-            return F.linear(activated, weights[-1])
+            self.ffn_target = f"{prefix}_ffn.default"
+            self.linear_target = f"{prefix}_linear.default"
+            self.calls = 0
+            self.targets: list[str] = []
+            self.chunk_rows: int | None = None
+            self._uuid = uuid.uuid4().bytes
 
-        return run, None
-    activation_fn = "gelu_tanh" if case.activation == "gelu" else "swiglu"
-    if format_name == "convrot_int8":
-        from piper_kernels.fusions.ffn import _convrot_int8 as int8_ffn
-        from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
+        def __call__(self, graph: torch.fx.Graph, is_inference: bool) -> None:
+            assert is_inference
+            self.calls += 1
+            self.targets = [str(node.target) for node in graph.nodes if node.op == "call_function"]
+            for node in graph.nodes:
+                if str(node.target) != self.ffn_target:
+                    continue
+                schema = cast(Any, node.target)._schema
+                index = next(
+                    i
+                    for i, argument in enumerate(schema.arguments)
+                    if argument.name == "chunk_rows"
+                )
+                rows = (
+                    node.args[index]
+                    if index < len(node.args)
+                    else node.kwargs.get("chunk_rows", schema.arguments[index].default_value)
+                )
+                assert isinstance(rows, int)
+                self.chunk_rows = rows
 
-        packed = [cast(ConvRotInt8Tensor, weight) for weight in weights]
-        linears = tuple(
-            int8_ffn.LinearOperands(weight.qdata, weight.scale, None, weight.group_size, None)
-            for weight in packed
-        )
-        chunk_rows = int8_ffn.default_chunk_rows(
-            source, packed[0].qdata, packed[-1].qdata, activation_fn, adds_residual=False
-        )
-        return partial(
-            int8_ffn.run_chunked_ffn,
-            source,
-            linears[:-1],
-            linears[-1],
-            activation_fn,
-            chunk_rows,
-        ), chunk_rows
+        def uuid(self) -> bytes:
+            return self._uuid
 
-    from piper_kernels.fusions.ffn import _nvfp4 as nvfp4_ffn
-    from piper_kernels.weights.convrot.nvfp4 import ConvRotNVFP4Tensor
-    from piper_kernels.weights.nvfp4 import PiperNVFP4Tensor
+        def check(self) -> None:
+            assert self.calls == 1, f"expected one compiled graph, got {self.calls}"
+            assert self.targets.count(self.ffn_target) == 1, self.targets
+            assert self.linear_target not in self.targets, self.targets
+            assert self.chunk_rows is not None
 
-    nv_weights = [cast(PiperNVFP4Tensor, weight) for weight in weights]
-    groups = [
-        cast(ConvRotNVFP4Tensor, weight).group_size if format_name == "convrot_nvfp4" else None
-        for weight in nv_weights
-    ]
-    nv_linears = tuple(
-        nvfp4_ffn.LinearOperands(
-            weight.qdata,
-            weight.scale,
-            weight.per_tensor_scale,
-            None,
-            None,
-            True,
-            group,
-            weight.high_first,
-        )
-        for weight, group in zip(nv_weights, groups, strict=True)
-    )
-    chunk_rows = nvfp4_ffn.default_chunk_rows(
-        source, nv_weights[0].qdata, nv_weights[-1].qdata, activation_fn, adds_residual=False
-    )
-    return partial(
-        nvfp4_ffn.run_chunked_ffn,
-        source,
-        nv_linears[:-1],
-        nv_linears[-1],
-        activation_fn,
-        chunk_rows,
-    ), chunk_rows
+    capture = _CaptureFFNFusion()
+    options = compile_options(ffn=True)
+    passes = options["post_grad_custom_pre_pass"]
+    assert isinstance(passes, tuple)
+    options["post_grad_custom_pre_pass"] = (*passes, capture)
+    torch.compiler.reset()
+    compiled = torch.compile(model, fullgraph=True, options=cast(Any, options))
+    run = partial(compiled, source)
+    warmup = run()
+    del warmup
+    capture.check()
+    return run, capture.chunk_rows
 
 
 def _ffn(case: FFNCase, device: torch.device, format_name: WeightFormat) -> Operation:
@@ -360,6 +386,7 @@ def _ffn(case: FFNCase, device: torch.device, format_name: WeightFormat) -> Oper
             if format_name.startswith("convrot")
             else None,
             "chunk_rows": chunk_rows,
+            "compiled": format_name != "torch",
             "bias": False,
         },
     )
@@ -418,7 +445,7 @@ def _conv3d(case: Conv3DCase, device: torch.device, format_name: WeightFormat) -
             return F.conv3d(F.pad(value, (0, 0, 0, 0, 2, 0)), weight)
     else:
         from piper_kernels.conv3d.convrot.int8 import conv3d, group_norm_silu_conv3d
-        from piper_kernels.weights.convrot._rotation import rotate_groups
+        from piper_kernels.linear.convrot.int8 import reference
         from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
 
         group = _group_size(case.channels)
@@ -426,7 +453,7 @@ def _conv3d(case: Conv3DCase, device: torch.device, format_name: WeightFormat) -
         packed = ConvRotInt8Tensor.from_hp(
             dense, group_size=group, act_per_tensor_scale=input_scale
         )
-        quantized_patches = (rotate_groups(patches, group) / input_scale).round().clamp(-128, 127)
+        quantized_patches, _ = reference.prepare_input(patches, group, input_scale)
         quantized_expected = (
             quantized_patches.flatten(1).double() @ packed.qdata.flatten(1).double().T
         )
