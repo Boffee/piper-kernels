@@ -26,6 +26,7 @@ from piper_kernels._triton.runtime import device_context
 from piper_kernels.trellis._layout import TrellisLayout
 from piper_kernels.trellis._nvidia.isa import (
     gluon_decode_ue4m4,
+    gluon_subtile_meta_shfl,
     ptx_shfl_decode_4_and_pack_u32_fast,
     ptx_shfl_decode_4_and_pack_u32_wide,
 )
@@ -40,42 +41,6 @@ _MMA_K_128 = 64
 
 def _mma_k_for_schedule(schedule: NvidiaGluonW8A8Schedule) -> int:
     return _MMA_K_128 if schedule.block_m == 128 and schedule.block_k == 128 else _MMA_K
-
-
-@gluon.jit
-def _subtile_meta_shfl(
-    sub,
-    g_u32,
-    step_bits,
-    num_wide_steps,
-    block_k: gl.constexpr,
-    block_size: gl.constexpr,
-    needs_w2: gl.constexpr,
-):
-    s0 = (sub * block_k) + g_u32 * 4
-    sbit0 = step_bits * s0 + ((s0 + 1) * num_wide_steps) // block_size
-    sbit1 = step_bits * (s0 + 1) + ((s0 + 2) * num_wide_steps) // block_size
-    sbit2 = step_bits * (s0 + 2) + ((s0 + 3) * num_wide_steps) // block_size
-    sbit3 = step_bits * (s0 + 3) + ((s0 + 4) * num_wide_steps) // block_size
-    fw = sbit0 >> 5
-    w_min = (
-        step_bits * (sub * block_k) + ((sub * block_k + 1) * num_wide_steps) // block_size
-    ) >> 5
-    last_s = sub * block_k + block_k - 1
-    w_max = ((step_bits * last_s + ((last_s + 1) * num_wide_steps) // block_size) + 15) >> 5
-    word_off = gl.minimum(w_min + g_u32, w_max)
-    bit_bias = -(fw << 5)
-    fw_rel = (fw - w_min).to(gl.uint32)
-    rel0 = (sbit0 + bit_bias).to(gl.uint32)
-    if not needs_w2:
-        a1 = (sbit1 - sbit0).to(gl.uint32)
-        a2 = (sbit2 - sbit0).to(gl.uint32)
-        a3 = (sbit3 - sbit0).to(gl.uint32)
-    else:
-        a1 = (sbit1 + bit_bias).to(gl.uint32)
-        a2 = (sbit2 + bit_bias).to(gl.uint32)
-        a3 = (sbit3 + bit_bias).to(gl.uint32)
-    return word_off, fw_rel, rel0, a1, a2, a3
 
 
 @gluon.jit
@@ -189,7 +154,7 @@ def _loop_two_subtiles(
     shfl_c: gl.constexpr,
     needs_w2: gl.constexpr,
 ):
-    off0, fw0, r0_0, a1_0, a2_0, a3_0 = _subtile_meta_shfl(
+    off0, fw0, r0_0, a1_0, a2_0, a3_0 = gluon_subtile_meta_shfl(
         0,
         g_u32,
         step_bits,
@@ -198,7 +163,7 @@ def _loop_two_subtiles(
         block_size=block_size,
         needs_w2=needs_w2,
     )
-    off1, fw1, r0_1, a1_1, a2_1, a3_1 = _subtile_meta_shfl(
+    off1, fw1, r0_1, a1_1, a2_1, a3_1 = gluon_subtile_meta_shfl(
         1,
         g_u32,
         step_bits,
@@ -335,7 +300,7 @@ def _loop_block_pairs(
     shfl_c: gl.constexpr,
     needs_w2: gl.constexpr,
 ):
-    off0, fw0, r0_0, a1_0, a2_0, a3_0 = _subtile_meta_shfl(
+    off0, fw0, r0_0, a1_0, a2_0, a3_0 = gluon_subtile_meta_shfl(
         0,
         g_u32,
         step_bits,
@@ -497,7 +462,7 @@ def _loop_three_subtiles(
     shfl_c: gl.constexpr,
     needs_w2: gl.constexpr,
 ):
-    off0, fw0, r0_0, a1_0, a2_0, a3_0 = _subtile_meta_shfl(
+    off0, fw0, r0_0, a1_0, a2_0, a3_0 = gluon_subtile_meta_shfl(
         0,
         g_u32,
         step_bits,
@@ -506,7 +471,7 @@ def _loop_three_subtiles(
         block_size=block_size,
         needs_w2=needs_w2,
     )
-    off1, fw1, r0_1, a1_1, a2_1, a3_1 = _subtile_meta_shfl(
+    off1, fw1, r0_1, a1_1, a2_1, a3_1 = gluon_subtile_meta_shfl(
         1,
         g_u32,
         step_bits,
@@ -515,7 +480,7 @@ def _loop_three_subtiles(
         block_size=block_size,
         needs_w2=needs_w2,
     )
-    off2, fw2, r0_2, a1_2, a2_2, a3_2 = _subtile_meta_shfl(
+    off2, fw2, r0_2, a1_2, a2_2, a3_2 = gluon_subtile_meta_shfl(
         2,
         g_u32,
         step_bits,

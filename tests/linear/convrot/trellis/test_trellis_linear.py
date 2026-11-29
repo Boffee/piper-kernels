@@ -599,9 +599,12 @@ def test_public_convrot_trellis_linear_contract_and_triton_free_cpu() -> None:
 
 def test_sm12x_gluon_w8a8_policy_is_triton_free_and_bounded() -> None:
     script = """
+        import torch
+
         from piper_kernels._triton.targets import AcceleratorTarget
         from piper_kernels.linear.convrot.trellis._nvidia.policy import (
             NVIDIA_GLUON_W8A8_MAX_ROWS,
+            select_fp16_gemv_schedule,
             select_gluon_w8a8_schedule,
         )
 
@@ -621,8 +624,62 @@ def test_sm12x_gluon_w8a8_policy_is_triton_free_and_bounded() -> None:
             padded_rows = ((rows + sched.block_m - 1) // sched.block_m) * sched.block_m
             assert ((sched.split_k - 1) * rows + padded_rows) * out_features < 2**31
 
+        def _assert_fp16_contract(sched, rows: int, out_features: int) -> None:
+            assert sched is not None
+            assert sched.block_m >= rows and sched.block_n > 0 and sched.block_k > 0
+            assert sched.num_warps > 0 and (sched.num_warps & (sched.num_warps - 1)) == 0
+            assert sched.rows_per_warp > 0
+            assert sched.block_n == sched.num_warps * sched.rows_per_warp
+            assert sched.split_k >= 1
+            assert (sched.split_k & (sched.split_k - 1)) == 0
+            assert sched.split_k * rows * out_features * 4 <= 32 * 1024 * 1024
+
         for cc in (120, 121):
             accel = AcceleratorTarget("cuda", f"sm{cc}")
+            for rows in (1, 2, 3, 4):
+                for block_size, in_features, bpb in (
+                    (64, 4096, 40),
+                    (128, 4096, 100),
+                    (192, 4608, 112),
+                    (256, 4096, 148),
+                    (256, 14336, 196),
+                ):
+                    for dtype in (torch.float16, torch.bfloat16):
+                        for out_features in (1024, 4096, 14336):
+                            sched = select_fp16_gemv_schedule(
+                                accel,
+                                170,
+                                rows,
+                                out_features=out_features,
+                                in_features=in_features,
+                                block_size=block_size,
+                                bytes_per_block=bpb,
+                                input_dtype=dtype,
+                                variable_rows=False,
+                            )
+                            _assert_fp16_contract(sched, rows, out_features)
+
+            for rows, out_f, in_f, bs, bpb, dtype, var_rows in (
+                (0, 4096, 4096, 256, 148, torch.bfloat16, False),
+                (5, 4096, 4096, 256, 148, torch.bfloat16, False),
+                (2, 4096, 4096, 256, 148, torch.float32, False),
+                (2, 4096, 4480, 224, 128, torch.bfloat16, False),
+                (2, 4096, 4096, 256, 148, torch.bfloat16, True),
+                (2, 4096, 4096, 256, 146, torch.bfloat16, False),
+                (4, 4096, 2**30, 256, 148, torch.bfloat16, False),
+            ):
+                assert select_fp16_gemv_schedule(
+                    accel,
+                    170,
+                    rows,
+                    out_features=out_f,
+                    in_features=in_f,
+                    block_size=bs,
+                    bytes_per_block=bpb,
+                    input_dtype=dtype,
+                    variable_rows=var_rows,
+                ) is None
+
             for rows in (5, 16, 32, 64, 96, 128):
                 for block_size, in_features, bpb in (
                     (64, 4096, 40),
@@ -664,11 +721,17 @@ def test_sm12x_gluon_w8a8_policy_is_triton_free_and_bounded() -> None:
                     block_size=bs, bytes_per_block=bpb, variable_rows=var_rows,
                 ) is None
 
-        sm80 = AcceleratorTarget("cuda", "sm80")
-        assert select_gluon_w8a8_schedule(
-            sm80, 108, 16, out_features=4096, in_features=4096,
-            block_size=256, bytes_per_block=148, variable_rows=False,
-        ) is None
+        for cc_other, sms in ((80, 108), (89, 128)):
+            other = AcceleratorTarget("cuda", f"sm{cc_other}")
+            assert select_fp16_gemv_schedule(
+                other, sms, 2, out_features=4096, in_features=4096,
+                block_size=256, bytes_per_block=148, input_dtype=torch.bfloat16,
+                variable_rows=False,
+            ) is None
+            assert select_gluon_w8a8_schedule(
+                other, sms, 16, out_features=4096, in_features=4096,
+                block_size=256, bytes_per_block=148, variable_rows=False,
+            ) is None
     """
     run_without_triton(script)
 
@@ -870,7 +933,8 @@ def test_trellis_gemv_compiles_without_spills_secondary_targets(target: GPUTarge
     ),
     [
         (1, 14336, 4096, 256, 144, False, False),
-        (1, 1024, 4096, 256, 144, False, False),
+        (1, 512, 4096, 256, 144, False, False),
+        (1, 1024, 4096, 256, 144, False, True),
         (2, 4096, 4096, 256, 144, False, True),
         (1, 4096, 4096, 256, 196, False, True),
         (4, 4096, 2688, 224, None, True, False),
@@ -886,7 +950,8 @@ def test_trellis_gemv_compiles_without_spills_secondary_targets(target: GPUTarge
     ],
     ids=[
         "m1-14336x4096-u2",
-        "m1-1024x4096-no-splitk",
+        "m1-512x4096-no-splitk",
+        "m1-1024x4096-fp16-splitk",
         "m2-4096x4096-u2-splitk",
         "m1-4096x4096-6bpw-3word-splitk",
         "m4-bs224-var-3word",
@@ -1276,6 +1341,93 @@ def test_trellis_sm12x_gluon_w8a8_compiles_without_spills(
     assert "cp.async" in ptx
 
 
+@pytest.mark.parametrize(
+    (
+        "arch",
+        "rows",
+        "out_features",
+        "input_features",
+        "block_size",
+        "bytes_per_block",
+        "input_dtype",
+        "bias_dtype",
+        "expect_splitk",
+    ),
+    [
+        (120, 1, 512, 256, 64, 40, torch.bfloat16, None, False),
+        (120, 2, 14336, 4096, 64, 52, torch.float16, torch.bfloat16, False),
+        (120, 4, 4096, 16384, 64, 52, torch.bfloat16, torch.float32, True),
+        (120, 1, 14336, 4096, 128, 72, torch.bfloat16, torch.bfloat16, False),
+        (120, 3, 4096, 4096, 128, 100, torch.float16, torch.float16, True),
+        (120, 4, 77, 1024, 128, 100, torch.bfloat16, None, False),
+        (120, 1, 14336, 4224, 192, 112, torch.bfloat16, None, False),
+        (120, 1, 14336, 4224, 192, 148, torch.float16, torch.float32, False),
+        (120, 4, 4096, 4224, 192, 148, torch.bfloat16, torch.bfloat16, True),
+        (120, 1, 77, 576, 192, 112, torch.float16, None, False),
+        (120, 1, 14336, 4096, 256, 148, torch.bfloat16, None, False),
+        (120, 2, 4096, 4096, 256, 196, torch.float16, torch.float16, True),
+        (120, 4, 4096, 4096, 256, 196, torch.bfloat16, torch.float32, True),
+        (120, 3, 77, 512, 256, 148, torch.bfloat16, torch.bfloat16, False),
+        # SM121 canaries covering fast Split-K and wide bs=192/256 M=4 codegen.
+        (121, 1, 4096, 4096, 256, 148, torch.bfloat16, torch.bfloat16, True),
+        (121, 4, 4096, 4224, 192, 148, torch.bfloat16, torch.bfloat16, True),
+        (121, 4, 4096, 4096, 256, 196, torch.float16, torch.float32, True),
+    ],
+    ids=[
+        "sm120-m1-bs64-unsplit-nobias",
+        "sm120-m2-bs64-w2-fp16",
+        "sm120-m4-bs64-w2-splitk-fp32bias",
+        "sm120-m1-bs128-unsplit-bf16",
+        "sm120-m3-bs128-w2-splitk-fp16",
+        "sm120-m4-bs128-oddn-w2-nobias",
+        "sm120-m1-bs192-unsplit-bf16",
+        "sm120-m1-bs192-w2-unsplit-fp16",
+        "sm120-m4-bs192-w2-splitk-bf16",
+        "sm120-m1-bs192-oddn-fp16",
+        "sm120-m1-bs256-unsplit-nobias",
+        "sm120-m2-bs256-w2-splitk-fp16",
+        "sm120-m4-bs256-w2-splitk-fp32bias",
+        "sm120-m3-bs256-oddn-bf16",
+        "sm121-m1-bs256-splitk-canary",
+        "sm121-m4-bs192-w2-splitk-canary",
+        "sm121-m4-bs256-w2-splitk-canary",
+    ],
+)
+def test_trellis_sm12x_fp16_gemv_compiles_without_spills(
+    arch: int,
+    rows: int,
+    out_features: int,
+    input_features: int,
+    block_size: int,
+    bytes_per_block: int,
+    input_dtype: torch.dtype,
+    bias_dtype: torch.dtype | None,
+    expect_splitk: bool,
+) -> None:
+    kernels = _compile_and_assert_zero_spills(
+        GPUTarget("cuda", arch, 32),
+        expect_splitk=expect_splitk,
+        rows=rows,
+        out_features=out_features,
+        input_features=input_features,
+        block_size=block_size,
+        input_dtype=input_dtype,
+        bias_dtype=bias_dtype,
+        variable_rows=False,
+        bytes_per_block=bytes_per_block,
+        num_sms=170,
+    )
+    assert "gemv_fp16" in kernels
+    assert kernels["gemv_fp16"].metadata.shared == 0
+    ptx = kernels["gemv_fp16"].asm["ptx"]
+    assert ".shared" not in ptx
+    assert "bar.sync" not in ptx
+    assert "shfl.sync.idx.b32" in ptx
+    assert "fma.rn.f16x2" in ptx
+    assert "dp4a.u32.u32" in ptx
+    assert "shf.r.clamp.b32" in ptx
+
+
 @pytest.mark.skipif(sys.platform != "linux", reason="HIP compiler is Linux-only")
 @pytest.mark.parametrize("arch", ["gfx1200", "gfx1201"])
 @pytest.mark.parametrize(
@@ -1355,52 +1507,94 @@ def test_trellis_rdna4_fp16_gemv_compiles_without_spills(
 
 
 @pytest.mark.parametrize(
-    ("target", "input_dtype", "block_size"),
+    ("target", "rows", "input_dtype", "block_size", "variable_rows"),
     [
         pytest.param(
             GPUTarget("hip", "gfx1201", 32),
+            2,
             torch.float32,
             256,
+            False,
             marks=pytest.mark.skipif(sys.platform != "linux", reason="HIP compiler is Linux-only"),
             id="rdna4-fp32",
         ),
         pytest.param(
             GPUTarget("hip", "gfx1201", 32),
+            2,
             torch.bfloat16,
             17,
+            False,
             marks=pytest.mark.skipif(sys.platform != "linux", reason="HIP compiler is Linux-only"),
             id="rdna4-bs17",
         ),
         pytest.param(
             GPUTarget("hip", "gfx942", 64),
+            2,
             torch.bfloat16,
             256,
+            False,
             marks=pytest.mark.skipif(sys.platform != "linux", reason="HIP compiler is Linux-only"),
             id="cdna3-gfx942",
         ),
         pytest.param(
-            GPUTarget("cuda", 120, 32),
+            GPUTarget("cuda", 89, 32),
+            2,
             torch.bfloat16,
             256,
-            id="cuda-120",
+            False,
+            id="cuda-89",
+        ),
+        pytest.param(
+            GPUTarget("cuda", 120, 32),
+            2,
+            torch.float32,
+            256,
+            False,
+            id="sm120-fp32",
+        ),
+        pytest.param(
+            GPUTarget("cuda", 120, 32),
+            2,
+            torch.bfloat16,
+            224,
+            False,
+            id="sm120-bs224",
+        ),
+        pytest.param(
+            GPUTarget("cuda", 120, 32),
+            2,
+            torch.bfloat16,
+            256,
+            True,
+            id="sm120-variable",
+        ),
+        pytest.param(
+            GPUTarget("cuda", 120, 32),
+            5,
+            torch.bfloat16,
+            256,
+            False,
+            id="sm120-m5",
         ),
     ],
 )
-def test_trellis_rdna4_fp16_gemv_excludes_ineligible_configs(
+def test_trellis_fp16_gemv_excludes_ineligible_configs(
     target: GPUTarget,
+    rows: int,
     input_dtype: torch.dtype,
     block_size: int,
+    variable_rows: bool,
 ) -> None:
     kernels = compile_trellis_kernels(
         target,
-        rows=2,
+        rows=rows,
         out_features=128,
         input_features=block_size * 4 if block_size >= 64 else block_size * 3,
         block_size=block_size,
         input_dtype=input_dtype,
         bias_dtype=input_dtype,
-        variable_rows=False,
-        num_sms=64,
+        variable_rows=variable_rows,
+        num_sms=170 if target.backend == "cuda" else 64,
     )
     assert "gemv_fp16" not in kernels
 
@@ -2446,6 +2640,275 @@ def test_gpu_sm120_gluon_w8a8_misaligned_bitstream_fallback() -> None:
     assert "trellis_gluon_w8a8_kernel" not in launched
     assert "trellis_gluon_w8a8_reduce_kernel" not in launched
     assert torch.equal(actual, F.linear(x, w_int8))
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not exact_sm120_available(), reason="requires NVIDIA SM120 GPU")
+@pytest.mark.parametrize(
+    ("rows", "out_features", "in_features", "block_size", "bytes_per_block", "dtype", "splitk"),
+    [
+        (1, 77, 64, 64, 40, torch.bfloat16, False),
+        (2, 77, 320, 64, 52, torch.float16, False),
+        (4, 1024, 16384, 64, 52, torch.bfloat16, True),
+        (1, 77, 384, 128, 72, torch.bfloat16, False),
+        (3, 1024, 4096, 128, 100, torch.float16, True),
+        (1, 65, 192, 192, 112, torch.bfloat16, False),
+        (2, 77, 960, 192, 148, torch.float16, False),
+        (4, 1024, 4224, 192, 148, torch.bfloat16, True),
+        (1, 65, 512, 256, 148, torch.bfloat16, False),
+        (3, 1024, 4096, 256, 148, torch.float16, True),
+        (4, 1024, 4096, 256, 196, torch.bfloat16, True),
+        (2, 1024, 4352, 256, 148, torch.bfloat16, True),
+    ],
+    ids=[
+        "m1-oddn-bs64-1blk-bf16",
+        "m2-oddn-bs64-5blk-w2-fp16",
+        "m4-bs64-w2-splitk-bf16",
+        "m1-oddn-bs128-bf16",
+        "m3-bs128-w2-splitk-fp16",
+        "m1-oddn-bs192-1blk-bf16",
+        "m2-oddn-bs192-5blk-w2-fp16",
+        "m4-bs192-w2-splitk-bf16",
+        "m1-oddn-bs256-bf16",
+        "m3-bs256-splitk-fp16",
+        "m4-bs256-w2-splitk-bf16",
+        "m2-1024x4352-splitk-empty-tails",
+    ],
+)
+def test_gpu_sm120_fp16_gemv_launches_and_matches_reference(
+    rows: int,
+    out_features: int,
+    in_features: int,
+    block_size: int,
+    bytes_per_block: int,
+    dtype: torch.dtype,
+    splitk: bool,
+) -> None:
+    group_size = 256 if block_size == 256 else 64
+    bitstreams, block_scales, scale, _ = _make_trellis_inputs(
+        out_features,
+        in_features,
+        block_size=block_size,
+        bytes_per_block=bytes_per_block,
+        seed=970 + rows + block_size + int(splitk),
+    )
+    block_scales[0, 0] = 0
+    block_scales[-1, -1] = 255
+    weight = ConvRotTrellisTensor.from_quantized(
+        bitstreams.cuda(),
+        block_scales.cuda(),
+        scale.cuda(),
+        block_size=block_size,
+        group_size=group_size,
+        logical_dtype=dtype,
+    )
+    torch.manual_seed(980 + rows + block_size)
+    x = torch.randn(rows, in_features, dtype=dtype, device="cuda") * 0.05
+    biases: list[torch.Tensor | None] = [
+        None,
+        torch.randn(out_features, dtype=dtype, device="cuda") * 0.05,
+        torch.randn(out_features, dtype=torch.float32, device="cuda") * 0.05,
+    ]
+    rtol, atol = _tolerance(dtype)
+    for active_bias in biases:
+        actual, launched = _record_triton_launches(lambda b=active_bias: F.linear(x, weight, b))
+        assert "trellis_fp16x2_gemv_kernel" in launched
+        assert ("trellis_splitk_reduce_kernel" in launched) is splitk
+        expected = trellis_reference.linear_a16(
+            x.cpu(),
+            bitstreams,
+            block_scales,
+            scale,
+            None,
+            None if active_bias is None else active_bias.cpu(),
+            block_size,
+            group_size,
+        )
+        torch.testing.assert_close(actual.cpu(), expected, rtol=rtol, atol=atol)
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not exact_sm120_available(), reason="requires NVIDIA SM120 GPU")
+def test_gpu_sm120_fp16_gemv_ineligible_fallbacks() -> None:
+    rtol_bf16, atol_bf16 = _tolerance(torch.bfloat16)
+
+    for label, rows, bs, bpb, dtype, use_var in (
+        ("variable-rows", 2, 256, None, torch.bfloat16, True),
+        ("bs224", 2, 224, None, torch.bfloat16, False),
+        ("fp32", 2, 256, 148, torch.float32, False),
+    ):
+        in_features = 512 if bs == 256 else 448
+        w = _make_weight(
+            64,
+            in_features,
+            block_size=bs,
+            group_size=16,
+            dtype=dtype,
+            device="cuda",
+            bytes_per_block=bpb,
+            row_widths=_variable_row_widths(64, bs) if use_var else None,
+            seed=1001 + rows + bs,
+        )
+        x = torch.randn(rows, in_features, dtype=dtype, device="cuda") * 0.05
+        bias = torch.randn(64, dtype=dtype, device="cuda") * 0.05
+        actual, launched = _record_triton_launches(lambda w_=w, x_=x, b_=bias: F.linear(x_, w_, b_))
+        assert "trellis_fp16x2_gemv_kernel" not in launched, label
+        expected = trellis_reference.linear_a16(
+            x.cpu(),
+            w.bitstreams.cpu(),
+            w.block_scales.cpu(),
+            w.scale.cpu(),
+            None if w.row_widths is None else w.row_widths.cpu(),
+            bias.cpu(),
+            bs,
+            16,
+        )
+        rtol, atol = _tolerance(dtype)
+        torch.testing.assert_close(actual.cpu(), expected, rtol=rtol, atol=atol)
+
+    # Misaligned bitstream must fall back cleanly to the portable A16 GEMV kernel.
+    bitstreams, block_scales, scale, _ = _make_trellis_inputs(
+        64, 512, block_size=256, bytes_per_block=148, seed=1010
+    )
+    raw = torch.empty(bitstreams.numel() + 16, dtype=torch.uint8, device="cuda")
+    misaligned_bs = raw[1 : 1 + bitstreams.numel()].view_as(bitstreams)
+    misaligned_bs.copy_(bitstreams.cuda())
+    w_misaligned = ConvRotTrellisTensor.from_quantized(
+        misaligned_bs,
+        block_scales.cuda(),
+        scale.cuda(),
+        block_size=256,
+        group_size=256,
+        logical_dtype=torch.bfloat16,
+    )
+    x_m2 = torch.randn(2, 512, dtype=torch.bfloat16, device="cuda") * 0.05
+    actual_m2, launched_m2 = _record_triton_launches(lambda: F.linear(x_m2, w_misaligned))
+    assert "trellis_fp16x2_gemv_kernel" not in launched_m2
+    expected_m2 = trellis_reference.linear_a16(
+        x_m2.cpu(),
+        misaligned_bs.cpu(),
+        block_scales,
+        scale,
+        None,
+        None,
+        256,
+        256,
+    )
+    torch.testing.assert_close(actual_m2.cpu(), expected_m2, rtol=rtol_bf16, atol=atol_bf16)
+
+    # rows=5 exceeds M <= 4 on both F.linear (W8A8) and direct linear_a16 (portable A16).
+    w_m5 = _make_weight(
+        64, 512, block_size=256, group_size=256, bytes_per_block=148, device="cuda", seed=1011
+    )
+    x_m5 = torch.randn(5, 512, dtype=torch.bfloat16, device="cuda") * 0.05
+    actual_w8a8, launched_w8a8 = _record_triton_launches(lambda: F.linear(x_m5, w_m5))
+    assert "trellis_fp16x2_gemv_kernel" not in launched_w8a8
+    expected_w8a8 = trellis_reference.linear_w8a8(
+        x_m5.cpu(),
+        w_m5.bitstreams.cpu(),
+        w_m5.block_scales.cpu(),
+        w_m5.scale.cpu(),
+        None,
+        None,
+        256,
+        256,
+    )
+    torch.testing.assert_close(actual_w8a8.cpu(), expected_w8a8, rtol=rtol_bf16, atol=atol_bf16)
+
+    actual_a16, launched_a16 = _record_triton_launches(
+        lambda: linear_a16(
+            x_m5,
+            w_m5.bitstreams,
+            w_m5.block_scales,
+            w_m5.scale,
+            None,
+            None,
+            256,
+            256,
+        )
+    )
+    assert "trellis_fp16x2_gemv_kernel" not in launched_a16
+    expected_a16 = trellis_reference.linear_a16(
+        x_m5.cpu(),
+        w_m5.bitstreams.cpu(),
+        w_m5.block_scales.cpu(),
+        w_m5.scale.cpu(),
+        None,
+        None,
+        256,
+        256,
+    )
+    torch.testing.assert_close(actual_a16.cpu(), expected_a16, rtol=rtol_bf16, atol=atol_bf16)
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not exact_sm120_available(), reason="requires NVIDIA SM120 GPU")
+def test_gpu_sm120_fp16_gemv_compile_and_cuda_graph() -> None:
+    w_dyn = _make_weight(
+        512, 512, block_size=256, group_size=256, bytes_per_block=148, device="cuda", seed=1020
+    )
+    bias_dyn = torch.randn(512, dtype=torch.bfloat16, device="cuda") * 0.05
+    torch.compiler.reset()
+    counter = CompileCounterWithBackend("inductor")
+    compiled_fn = torch.compile(
+        lambda inp: F.linear(inp, w_dyn, bias_dyn),
+        backend=counter,
+        fullgraph=True,
+        dynamic=True,
+    )
+    for rows in (2, 3, 4, 5):
+        x_d = torch.randn(rows, 512, dtype=torch.bfloat16, device="cuda") * 0.05
+        torch._dynamo.mark_dynamic(x_d, 0)
+        torch.testing.assert_close(
+            compiled_fn(x_d), F.linear(x_d, w_dyn, bias_dyn), rtol=1e-2, atol=1e-2
+        )
+    assert counter.frame_count == 1
+
+    x1 = torch.randn(1, 512, dtype=torch.bfloat16, device="cuda") * 0.05
+    torch.testing.assert_close(compiled_fn(x1), F.linear(x1, w_dyn, bias_dyn), rtol=1e-2, atol=1e-2)
+
+    # CUDA Graph capture/replay for both unsplit (512x512) and Split-K (1024x4096) at M=1 and M=4.
+    for out_f, in_f, bs, bpb, expect_sk in (
+        (512, 512, 256, 148, False),
+        (1024, 4096, 256, 148, True),
+    ):
+        w_g = _make_weight(
+            out_f,
+            in_f,
+            block_size=bs,
+            group_size=256,
+            bytes_per_block=bpb,
+            device="cuda",
+            seed=1030 + out_f,
+        )
+        bias_g = torch.randn(out_f, dtype=torch.bfloat16, device="cuda") * 0.05
+        for rows in (1, 4):
+            static_x = torch.randn(rows, in_f, dtype=torch.bfloat16, device="cuda") * 0.05
+            static_out = torch.empty(rows, out_f, dtype=torch.bfloat16, device="cuda")
+            _, launched = _record_triton_launches(
+                lambda x_=static_x, w_=w_g, b_=bias_g: F.linear(x_, w_, b_)
+            )
+            assert "trellis_fp16x2_gemv_kernel" in launched
+            assert ("trellis_splitk_reduce_kernel" in launched) is expect_sk
+            torch.cuda.synchronize()
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                static_out.copy_(F.linear(static_x, w_g, bias_g))
+            torch.manual_seed(1040 + out_f + rows)
+            static_x.copy_(torch.randn(rows, in_f, dtype=torch.bfloat16, device="cuda") * 0.05)
+            graph.replay()
+            expected = trellis_reference.linear_a16(
+                static_x.cpu(),
+                w_g.bitstreams.cpu(),
+                w_g.block_scales.cpu(),
+                w_g.scale.cpu(),
+                None,
+                bias_g.cpu(),
+                bs,
+                256,
+            )
+            rtol, atol = _tolerance(torch.bfloat16)
+            torch.testing.assert_close(static_out.cpu(), expected, rtol=rtol, atol=atol)
 
 
 @pytest.mark.gpu

@@ -7,6 +7,19 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Added
 
+- `piper_kernels.linear.convrot.trellis` (NVIDIA SM12x): added a zero-SMEM Gluon
+  `FP16×2` continuous A16 GEMV path for uniform `ConvRotTrellisTensor` linear
+  (`M = 1..4`, `fp16`/`bf16`, `block_size` in `(64, 128, 192, 256)` up to 6 bpw) using
+  warp-cooperative `shfl.sync.idx.b32` decoding, `dp4a.u32.u32` (`0x6400`) byte-pair
+  unbiasing, packed `x64` `fma.rn.f16x2` accumulation, 32-lane single-row
+  two-blocks-per-warp loops for `block_size` `64` and `192`, 1-subtile/pair bitstream
+  prefetch, and Split-K reduction via shared `triton.py` A16 dispatch; verified live
+  on RTX 5090 (`sm120`, eager, `torch.compile`, and CUDA Graph capture/replay),
+  CPU/`meta`, and offline zero-spill compilation across `sm120`/`sm121` (`0` spills, `0`
+  stack bytes, `0` SMEM). Live `sm121`, non-SM12x CUDA runtime, live AMD ROCm/RDNA4
+  runtime after shared dispatch refactoring, multi-GPU, and Windows remain unexercised
+  locally.
+
 - `piper_kernels.linear.convrot.trellis` (NVIDIA SM12x): added a fused Gluon SMEM W8A8
   `mma_v2` execution path for uniform `ConvRotTrellisTensor` linear (`M = 5..256` with
   `block_size = 256` and `M = 5..128` with `block_size` in `(64, 128, 192)`) that

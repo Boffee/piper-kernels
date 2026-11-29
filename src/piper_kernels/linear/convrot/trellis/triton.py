@@ -4,8 +4,10 @@ Small batches (``M <= 4``) and all batch sizes on Triton GPUs without an
 optimized ConvRot INT8 W8A8 backend execute a fused in-register ``Trellis -> A16``
 Split-K GEMV kernel without materializing decoded INT8 weights or per-weight
 INT8 rounding (using fused ``FP16x2`` ``0x6400`` + ``v_dot2_f32_f16`` on RDNA4
-for 16-bit inputs when ``block_size % 4 == 0``, and FP32 elsewhere). Larger batches
-with an INT8 backend rotate/quantize inputs once: eligible uniform NVIDIA SM12x
+for 16-bit inputs when ``block_size % 4 == 0``, fused Gluon ``FP16x2``
+``shfl.sync`` + ``dp4a`` + ``fma.rn.f16x2`` on uniform NVIDIA SM12x for 16-bit
+inputs with ``block_size`` in ``(64, 128, 192, 256)``, and FP32 elsewhere). Larger
+batches with an INT8 backend rotate/quantize inputs once: eligible uniform NVIDIA SM12x
 (``M = 5..256`` for ``block_size == 256`` and ``M = 5..128`` for
 ``block_size`` in ``(64, 128, 192)``) and AMD RDNA4 (``M = 5..256``) workloads run fused Gluon
 SMEM/LDS W8A8 tensor-core kernels directly from Trellis bitstreams, while remaining shapes
@@ -24,6 +26,7 @@ import torch
 import triton
 import triton.language as tl
 
+from piper_kernels._triton.primitives import TRITON_FLOAT_POINTER_TYPES
 from piper_kernels._triton.runtime import device_context
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.linear._dispatch import empty_linear_output
@@ -37,10 +40,11 @@ from piper_kernels.trellis.triton import (
     gemv_accumulate_k_blocks,
     le_step_bits_4,
 )
-from piper_kernels.weights.convrot.triton import rotate_input
+from piper_kernels.weights.convrot.triton import prepare_fp16_input, rotate_input
 
 from ._policy import (
     TRELLIS_DEFAULT_GEMV_MAX_ROWS,
+    Fp16GemvLaunch,
     prepare_gluon_w8a8_launch,
     select_schedule,
     w8a8_chunk_rows,
@@ -338,6 +342,205 @@ def trellis_splitk_reduce_kernel(
     )
 
 
+def _launch_splitk_reduce(
+    partial: torch.Tensor,
+    row_scale: torch.Tensor,
+    bias: torch.Tensor | None,
+    output: torch.Tensor,
+    rows: int,
+    out_features: int,
+    split_k: int,
+) -> None:
+    reduce_grid = (triton.cdiv(out_features, REDUCE_BLOCK_N), rows)
+    with device_context(output.device):
+        trellis_splitk_reduce_kernel[reduce_grid](
+            partial,
+            row_scale,
+            bias,
+            output,
+            rows,
+            out_features,
+            split_k,
+            block_n=REDUCE_BLOCK_N,
+            has_bias=bias is not None,
+            num_warps=4,
+        )
+
+
+def _try_launch_a16_fp16(
+    input_2d: torch.Tensor,
+    bitstreams: torch.Tensor,
+    block_scales: torch.Tensor,
+    scale: torch.Tensor,
+    row_widths: torch.Tensor | None,
+    bias: torch.Tensor | None,
+    output: torch.Tensor,
+    *,
+    block_size: int,
+    group_size: int,
+    target: AcceleratorTarget,
+) -> bool:
+    """Validate shared A16 FP16x2 operands, resolve vendor schedule, and launch when eligible."""
+    if (
+        input_2d.ndim != 2
+        or output.ndim != 2
+        or input_2d.dtype not in (torch.float16, torch.bfloat16)
+        or output.dtype != input_2d.dtype
+        or bitstreams.dtype != torch.uint8
+        or block_scales.dtype != torch.uint8
+        or scale.dtype != torch.float32
+        or not input_2d.is_contiguous()
+        or not bitstreams.is_contiguous()
+        or not block_scales.is_contiguous()
+        or not scale.is_contiguous()
+        or not output.is_contiguous()
+        or bitstreams.data_ptr() % 4 != 0
+        or bitstreams.numel() < 4
+        or bitstreams.numel() % 4 != 0
+    ):
+        return False
+
+    rows, in_features = input_2d.shape
+    out_features, blocks_per_row = block_scales.shape
+    variable_rows = row_widths is not None
+    if (
+        in_features != blocks_per_row * block_size
+        or output.shape != (rows, out_features)
+        or scale.numel() != out_features
+        or (
+            bias is not None
+            and (
+                bias.ndim != 1
+                or bias.shape[0] != out_features
+                or not bias.is_contiguous()
+                or bias.dtype not in TRITON_FLOAT_POINTER_TYPES
+            )
+        )
+    ):
+        return False
+
+    if row_widths is None:
+        if bitstreams.ndim != 3 or bitstreams.shape[:2] != (out_features, blocks_per_row):
+            return False
+        layout = TrellisLayout.from_storage(block_size, bitstreams.shape[2])
+        bytes_per_block = layout.bytes_per_block
+        step_bits = layout.step_bits
+        num_wide_steps = layout.num_wide_steps
+        needs_w2 = layout.block_bits > 5 * layout.block_size
+    else:
+        if (
+            bitstreams.ndim != 1
+            or row_widths.ndim != 1
+            or row_widths.shape[0] != out_features
+            or row_widths.dtype != torch.uint8
+            or not row_widths.is_contiguous()
+        ):
+            return False
+        bytes_per_block = 0
+        step_bits = num_wide_steps = 0
+        needs_w2 = True
+
+    num_sms = device_sm_count(input_2d.device)
+    amd_schedule = None
+    nvidia_schedule = None
+    if target.is_amd_hip:
+        from ._amd import policy as amd_policy  # noqa: PLC0415
+
+        amd_schedule = amd_policy.select_fp16_gemv_schedule(
+            target,
+            num_sms,
+            rows,
+            out_features=out_features,
+            in_features=in_features,
+            block_size=block_size,
+            bytes_per_block=bytes_per_block,
+            input_dtype=input_2d.dtype,
+            variable_rows=variable_rows,
+        )
+    elif target.is_nvidia_cuda:
+        from ._nvidia import policy as nvidia_policy  # noqa: PLC0415
+
+        nvidia_schedule = nvidia_policy.select_fp16_gemv_schedule(
+            target,
+            num_sms,
+            rows,
+            out_features=out_features,
+            in_features=in_features,
+            block_size=block_size,
+            bytes_per_block=bytes_per_block,
+            input_dtype=input_2d.dtype,
+            variable_rows=variable_rows,
+        )
+    schedule = amd_schedule if amd_schedule is not None else nvidia_schedule
+    if schedule is None:
+        return False
+
+    launch = Fp16GemvLaunch(
+        rows=rows,
+        out_features=out_features,
+        in_features=in_features,
+        blocks_per_row=blocks_per_row,
+        block_size=block_size,
+        bytes_per_block=bytes_per_block,
+        step_bits=step_bits,
+        num_wide_steps=num_wide_steps,
+        variable_rows=variable_rows,
+        needs_w2=needs_w2,
+        has_bias=bias is not None,
+    )
+    x_f16, x_scales = prepare_fp16_input(
+        input_2d,
+        block_size=block_size,
+        group_size=group_size,
+    )
+    row_scale = scale.reshape(-1)
+    is_splitk = schedule.split_k > 1
+    out_target = (
+        torch.empty(
+            (schedule.split_k, rows, out_features),
+            device=input_2d.device,
+            dtype=torch.float32,
+        )
+        if is_splitk
+        else output
+    )
+    if amd_schedule is not None:
+        from ._amd import gemv_fp16 as amd_gemv_fp16  # noqa: PLC0415
+
+        launched = amd_gemv_fp16.launch_a16_fp16(
+            x_f16,
+            x_scales,
+            bitstreams,
+            block_scales,
+            row_scale,
+            row_widths,
+            bias,
+            out_target,
+            launch=launch,
+            schedule=amd_schedule,
+        )
+    else:
+        from ._nvidia import gemv_fp16 as nvidia_gemv_fp16  # noqa: PLC0415
+
+        assert nvidia_schedule is not None
+        launched = nvidia_gemv_fp16.launch_a16_fp16(
+            x_f16,
+            x_scales,
+            bitstreams,
+            block_scales,
+            row_scale,
+            bias,
+            out_target,
+            launch=launch,
+            schedule=nvidia_schedule,
+        )
+    if launched and is_splitk:
+        _launch_splitk_reduce(
+            out_target, row_scale, bias, output, rows, out_features, schedule.split_k
+        )
+    return launched
+
+
 def linear_a16(
     input: torch.Tensor,  # noqa: A002 - match linear terminology
     bitstreams: torch.Tensor,
@@ -362,22 +565,19 @@ def linear_a16(
     input_2d = input.reshape(rows, in_features).contiguous()
     output = torch.empty((rows, out_features), device=input.device, dtype=input.dtype)
     accel = AcceleratorTarget.from_device(input.device) if target is None else target
-    if accel.is_amd_hip:
-        from ._amd import gemv_fp16 as amd_gemv_fp16  # noqa: PLC0415
-
-        if amd_gemv_fp16.try_launch_a16_fp16(
-            input_2d,
-            bitstreams,
-            block_scales,
-            scale,
-            row_widths,
-            bias,
-            output,
-            block_size=block_size,
-            group_size=group_size,
-            target=accel,
-        ):
-            return output.reshape(*leading_shape, out_features)
+    if _try_launch_a16_fp16(
+        input_2d,
+        bitstreams,
+        block_scales,
+        scale,
+        row_widths,
+        bias,
+        output,
+        block_size=block_size,
+        group_size=group_size,
+        target=accel,
+    ):
+        return output.reshape(*leading_shape, out_features)
 
     rotated = torch.empty((rows, in_features), device=input.device, dtype=torch.float32)
     rotate_input(input_2d, rotated, group_size, num_warps=4)
@@ -464,20 +664,10 @@ def linear_a16(
             num_warps=schedule.num_warps,
             num_stages=schedule.num_stages,
         )
-        if is_splitk:
-            reduce_grid = (triton.cdiv(out_features, REDUCE_BLOCK_N), rows)
-            trellis_splitk_reduce_kernel[reduce_grid](
-                out_target,
-                row_scale,
-                bias,
-                output,
-                rows,
-                out_features,
-                schedule.split_k,
-                block_n=REDUCE_BLOCK_N,
-                has_bias=has_bias,
-                num_warps=4,
-            )
+    if is_splitk:
+        _launch_splitk_reduce(
+            out_target, row_scale, bias, output, rows, out_features, schedule.split_k
+        )
     return output.reshape(*leading_shape, out_features)
 
 
