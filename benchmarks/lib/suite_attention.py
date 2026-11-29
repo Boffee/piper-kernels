@@ -2,13 +2,25 @@
 
 from __future__ import annotations
 
-import importlib.util
-import sys
 from functools import partial
+from typing import Protocol
 
 import torch
 
 from piper_kernels import SparsePiperAttention, piper_attention, sage_attention_2pp
+from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels.attention.piper_attention.dispatch import _supports_triton as supports_piper
+from piper_kernels.attention.sage_attention_2pp.dispatch import _supports_triton as supports_sage
+from piper_kernels.attention.sparse_piper_attention._backend import (
+    require_attention_backend,
+    select_attention_backend,
+)
+from piper_kernels.attention.sparse_piper_attention._budget import (
+    _normalize_head_keep_ratios,
+    _resolve_route_layout,
+)
+from piper_kernels.attention.sparse_piper_attention._contracts import routing_mode_from_name
+from piper_kernels.attention.sparse_piper_attention._routing import packed_routes_from_sequences
 
 from .attention import (
     AttentionConfig,
@@ -19,11 +31,10 @@ from .attention import (
     run_sdpa,
 )
 from .cases import AttentionCase
-from .environment import hip_architecture, is_hip_runtime
 from .inputs import sample_indices
 from .providers import Implementation, Operation
 from .quality import QualityCheck, measure_quality, validate_output_metadata
-from .sparse_piper import reference_sampled_sparse_query
+from .sparse_piper import reference_prepared_query
 
 
 def make_inputs(case: AttentionCase, device: torch.device) -> AttentionInputs:
@@ -118,38 +129,25 @@ def _dense_operation(case: AttentionCase, device: torch.device, name: str) -> Op
     return Operation(run=run, check=check, configuration={"layout": "BHSD"})
 
 
-def _has_triton() -> bool:
-    return importlib.util.find_spec("triton") is not None
+class _PackedRoutes(Protocol):
+    @property
+    def indices(self) -> torch.Tensor: ...
+    @property
+    def route_head_offsets(self) -> torch.Tensor: ...
 
 
-def _supports_piper(device: torch.device) -> bool:
-    if device.type != "cuda" or not _has_triton():
-        return False
-    if is_hip_runtime():
-        return sys.platform in ("linux", "win32") and hip_architecture(device) in (
-            "gfx1200",
-            "gfx1201",
-        )
-    major, _minor = torch.cuda.get_device_capability(device)
-    return major in (8, 12)
-
-
-def _supports_sparse_piper(device: torch.device) -> bool:
-    if device.type != "cuda" or not _has_triton():
-        return False
-    if is_hip_runtime():
-        return hip_architecture(device) in ("gfx1200", "gfx1201")
-    major, minor = torch.cuda.get_device_capability(device)
-    return (major, minor) == (12, 0) or major == 8
-
-
-def supports_sage(device: torch.device) -> bool:
-    """Return whether native SageAttention2++ FP8 MMA execution is supported on ``device``."""
-    if device.type != "cuda" or not _has_triton():
-        return False
-    if is_hip_runtime():
-        return False
-    return torch.cuda.get_device_capability(device) >= (8, 9)
+def _selected_key_rows(
+    routes: _PackedRoutes, *, head: int, batch: int, block: int, sequence: int
+) -> torch.Tensor:
+    """Resolve the actual sparse support, including a dense ragged suffix."""
+    device = routes.indices.device
+    if routes.indices.shape[-1]:
+        start, stop = routes.route_head_offsets[head : head + 2].tolist()
+        tiles = routes.indices[batch, block, start:stop].long()
+    else:
+        tiles = torch.arange(sequence // 64, device=device)
+    prefix = (tiles[:, None] * 64 + torch.arange(64, device=device)).flatten()
+    return torch.cat((prefix, torch.arange(sequence // 64 * 64, sequence, device=device)))
 
 
 def _sparse_operation(case: AttentionCase, device: torch.device) -> Operation:
@@ -160,56 +158,49 @@ def _sparse_operation(case: AttentionCase, device: torch.device) -> Operation:
     sequence_major = tuple(tensor.transpose(1, 2) for tensor in inputs)
     attention = SparsePiperAttention(ratios, routing="minmax")
     blocks = case.sequence // 64
-    head_keep_blocks = attention.resolve_head_keep_blocks(blocks)
 
     def run() -> torch.Tensor:
         return attention(*sequence_major, sparse_key_blocks=blocks)
 
     def check(output: torch.Tensor) -> QualityCheck:
         validate_output_metadata(output, sequence_major[0].shape, query.dtype)
-        total_tiles = (case.sequence + 63) // 64
-        suffix_tiles = torch.arange(blocks, total_tiles, device=device)
-        suffix_rows = torch.arange(blocks * 64, case.sequence, device=device)
-        sample_heads = sorted({0, case.heads // 2, case.heads - 1})
-        sample_blocks = sorted({0, total_tiles // 2, total_tiles - 1})
-        kv_heads_per_group = case.heads // case.kv_heads
+        backend = require_attention_backend(query)
+        layout = _resolve_route_layout(_normalize_head_keep_ratios(ratios), blocks, device)
+        routes = packed_routes_from_sequences(
+            query,
+            key[:, :, : blocks * 64],
+            layout,
+            routing_mode_from_name("minmax"),
+            skip_dense_routing=backend.skip_dense_routing,
+        )
+        prepared = backend.prepare(
+            query,
+            case.head_dim**-0.5,
+            sparse_key_blocks=blocks,
+            combined_key=key,
+            combined_value=value,
+        ).with_routes(
+            routes.indices,
+            routes.head_keep_blocks,
+            routes.route_head_offsets,
+            bind=backend.bind_context,
+        )
         actual_samples, quantized_samples, floating_samples = [], [], []
         for b in range(case.batch):
-            k_extrema: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
-            for head in sample_heads:
-                kv_head = head // kv_heads_per_group
-                keep = head_keep_blocks[head]
-                if keep < blocks and kv_head not in k_extrema:
-                    k_prefix = key[b, kv_head, : blocks * 64].unflatten(0, (blocks, 64)).float()
-                    k_extrema[kv_head] = (k_prefix.amax(dim=1), k_prefix.amin(dim=1))
-                for block in sample_blocks:
+            for head in sorted({0, case.heads // 2, case.heads - 1}):
+                kv_head = head // (case.heads // case.kv_heads)
+                query_blocks = (case.sequence + 63) // 64
+                for block in sorted({0, query_blocks // 2, query_blocks - 1}):
                     start, stop = block * 64, min((block + 1) * 64, case.sequence)
                     actual_samples.append(output[b, start:stop, head].float())
-                    if keep == blocks:
-                        selected_prefix = torch.arange(blocks, device=device)
-                    else:
-                        k_max, k_min = k_extrema[kv_head]
-                        q_slice = query[b, head, start:stop].float()
-                        q_summary = q_slice.amax(dim=0) + q_slice.amin(dim=0)
-                        scores = torch.maximum(k_max @ q_summary, k_min @ q_summary)
-                        selected_prefix = (
-                            torch.argsort(scores, descending=True, stable=True)[:keep].sort().values
-                        )
-                    tiles = torch.cat((selected_prefix, suffix_tiles))
                     quantized_samples.append(
-                        reference_sampled_sparse_query(
-                            query[b, head, start:stop],
-                            key[b, kv_head],
-                            value[b, kv_head],
-                            tiles,
-                            scale=case.head_dim**-0.5,
-                            output_dtype=output.dtype,
+                        reference_prepared_query(
+                            prepared, b, head, block, output_dtype=output.dtype
                         ).float()
                     )
-                    prefix_rows = (
-                        selected_prefix[:, None] * 64 + torch.arange(64, device=device)
-                    ).flatten()
-                    indices = torch.cat((prefix_rows, suffix_rows))
+                    indices = _selected_key_rows(
+                        routes, head=head, batch=b, block=block, sequence=case.sequence
+                    )
                     q = query[b, head, start:stop].float()
                     k = key[b, kv_head].index_select(0, indices).float()
                     v = value[b, kv_head].index_select(0, indices).float()
@@ -242,7 +233,7 @@ def implementations(case: AttentionCase, device: torch.device) -> list[Implement
             reason = "Sparse Piper supports non-causal self-attention only"
         elif case.sequence < 64:
             reason = "Sparse Piper requires at least one complete K64 block"
-        elif not _supports_sparse_piper(device):
+        elif select_attention_backend(torch.empty(0, device=device)) is None:
             reason = "No native sparse Piper backend for this device and installation"
         return [
             Implementation(
@@ -250,13 +241,14 @@ def implementations(case: AttentionCase, device: torch.device) -> list[Implement
             )
         ]
 
+    target = AcceleratorTarget.from_device(device)
     piper_reason = (
         None
-        if _supports_piper(device)
+        if supports_piper(target)
         else "No native Piper backend for this device and installation"
     )
     sage_reason = (
-        None if supports_sage(device) else "Native Sage requires NVIDIA FP8 tensor cores and Triton"
+        None if supports_sage(target) else "Native Sage requires NVIDIA FP8 tensor cores and Triton"
     )
     if case.heads != case.kv_heads:
         sage_reason = "Sage requires equal query and key/value head counts"

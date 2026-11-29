@@ -3,23 +3,10 @@
 import pytest
 import torch
 from _accelerators import mock_cuda_target
+from _oracles import rotate_groups
 
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
-
-
-def _rotate_groups(tensor: torch.Tensor, group_size: int) -> torch.Tensor:
-    h4 = torch.tensor(
-        ((1, 1, 1, -1), (1, 1, -1, 1), (1, -1, 1, 1), (-1, 1, 1, 1)),
-        device=tensor.device,
-        dtype=tensor.dtype,
-    )
-    hadamard = h4
-    while hadamard.shape[0] < group_size:
-        hadamard = torch.kron(hadamard, h4)
-    hadamard = hadamard / (group_size**0.5)
-    return (tensor.reshape(*tensor.shape[:-1], -1, group_size) @ hadamard).reshape_as(tensor)
-
 
 _GPU_MARKS = [
     pytest.mark.gpu,
@@ -141,7 +128,7 @@ def _stochastic_update_fixture(
 ) -> tuple[ConvRotInt8Tensor, torch.Tensor]:
     rotated_update = torch.ones(rows, cols, dtype=torch.bfloat16)
     rotated_update[:, -1] = 2.0
-    update = _rotate_groups(rotated_update, 16)
+    update = rotate_groups(rotated_update, 16)
     weight = ConvRotInt8Tensor.from_quantized(
         torch.zeros(rows, cols, dtype=torch.int8),
         torch.ones(rows, 1, dtype=torch.float32),
@@ -463,7 +450,7 @@ def test_addmm_scale_covers_all_column_tiles_and_seed_replays():
     rows, width = 37, 320
     rotated = torch.ones(1, width, device="cuda")
     rotated[:, -1] = 4
-    right = _rotate_groups(rotated, 64)
+    right = rotate_groups(rotated, 64)
     left = torch.arange(1, rows + 1, device="cuda", dtype=torch.float32)[:, None]
     weight = ConvRotInt8Tensor.from_quantized(
         torch.zeros(rows, width, device="cuda", dtype=torch.int8),

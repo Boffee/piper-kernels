@@ -2,27 +2,12 @@
 
 import pytest
 import torch
+from _oracles import rotate_groups
 from torch._subclasses.fake_tensor import FakeTensor, FakeTensorMode
 
 from piper_kernels.linear.convrot import convrot_int8_linear
 from piper_kernels.linear.convrot.int8.reference import linear
 from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
-
-
-def _rotate_groups(tensor: torch.Tensor, group_size: int) -> torch.Tensor:
-    compute = tensor.float() if tensor.dtype in (torch.float16, torch.bfloat16) else tensor
-    rotated = compute.reshape(-1, tensor.shape[-1] // group_size, group_size)
-    stride = 1
-    while stride < group_size:
-        stage = rotated.reshape(*rotated.shape[:-1], group_size // (4 * stride), 4, stride)
-        first, second, third, fourth = (stage * 0.5).unbind(-2)
-        p = first + second
-        q = first - second
-        r = third + fourth
-        s = third - fourth
-        rotated = torch.stack((p + s, p - s, q + r, r - q), dim=-2).reshape(rotated.shape)
-        stride *= 4
-    return rotated.to(dtype=tensor.dtype).reshape(tensor.shape)
 
 
 @pytest.mark.parametrize(
@@ -76,7 +61,7 @@ def test_cpu_linear_matches_explicit_w8a8_reference() -> None:
     torch.manual_seed(4)
     group_size, in_features, out_features = 16, 32, 11
     weight = torch.randn(out_features, in_features)
-    rotated_weight = _rotate_groups(weight, group_size)
+    rotated_weight = rotate_groups(weight, group_size)
     weight_scale = (rotated_weight.abs().amax(dim=1, keepdim=True) / 127.0).clamp(min=1e-30)
     weight_qdata = (rotated_weight / weight_scale).round().clamp(-128, 127).to(torch.int8)
     wrapped = ConvRotInt8Tensor.from_quantized(
@@ -88,7 +73,7 @@ def test_cpu_linear_matches_explicit_w8a8_reference() -> None:
     activation = torch.randn(7, in_features)
     bias = torch.randn(out_features)
 
-    rotated_input = _rotate_groups(activation, group_size)
+    rotated_input = rotate_groups(activation, group_size)
     input_scale = (rotated_input.abs().amax(dim=-1, keepdim=True) / 127.0).clamp(min=1e-30)
     input_qdata = (rotated_input / input_scale).round().clamp(-128, 127).to(torch.int8)
     accumulated = input_qdata.to(torch.int32) @ weight_qdata.T.to(torch.int32)

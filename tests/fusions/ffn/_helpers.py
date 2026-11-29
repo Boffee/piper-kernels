@@ -15,6 +15,7 @@ from _accelerators import (
     mock_triton_driver,
 )
 from _compile_capture import FunctionalTargetCapturePass
+from _oracles import nvfp4_scale_shape
 from torch._dynamo.utils import ReinplaceCounters
 from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.nn import functional as F  # noqa: N812
@@ -631,11 +632,6 @@ def assert_copy_back_computes_ffn_inside_its_add(
     kernels = torch.ops.piper_kernels
     assert capture.targets.count(getattr(kernels, update_op_name).default) == 1
     assert capture.targets.count(kernels.residual_add_.default) == 1
-
-
-def nvfp4_scale_shape(rows: int, features: int) -> tuple[int, int]:
-    """Return physical swizzled FP8 scale shape matching PiperNVFP4Tensor."""
-    return ((rows + 127) // 128 * 32, (features + 63) // 64 * 16)
 
 
 def _fold_ffn_registration_graph(fmt: Literal["convrot_int8", "nvfp4"]) -> None:

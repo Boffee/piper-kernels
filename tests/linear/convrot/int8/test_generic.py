@@ -11,9 +11,9 @@ from _accelerators import (
     mock_rocm_target,
     mock_triton_driver,
 )
+from _oracles import apply_activation, rotate_groups
 from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.fx.experimental.proxy_tensor import make_fx
-from torch.nn import functional as F  # noqa: N812
 
 from piper_kernels.linear.convrot.int8 import reference
 from piper_kernels.weights.convrot import triton as rotation_triton
@@ -30,33 +30,6 @@ _DEVICES = [
         ],
     ),
 ]
-
-
-def _rotate_groups(tensor: torch.Tensor, group_size: int) -> torch.Tensor:
-    compute = tensor.float() if tensor.dtype in (torch.float16, torch.bfloat16) else tensor
-    rotated = compute.reshape(-1, tensor.shape[-1] // group_size, group_size)
-    stride = 1
-    while stride < group_size:
-        stage = rotated.reshape(*rotated.shape[:-1], group_size // (4 * stride), 4, stride)
-        first, second, third, fourth = (stage * 0.5).unbind(-2)
-        p = first + second
-        q = first - second
-        r = third + fourth
-        s = third - fourth
-        rotated = torch.stack((p + s, p - s, q + r, r - q), dim=-2).reshape(rotated.shape)
-        stride *= 4
-    return rotated.to(dtype=tensor.dtype).reshape(tensor.shape)
-
-
-def _apply_activation(value: torch.Tensor, activation: str | None) -> torch.Tensor:
-    if activation is None:
-        return value
-    if activation == "gelu_tanh":
-        return F.gelu(value.float(), approximate="tanh").to(value.dtype)
-    if activation == "swiglu":
-        first, gate = value.float().chunk(2, dim=-1)
-        return (first * F.silu(gate)).to(value.dtype)
-    raise AssertionError(f"unexpected activation {activation}")
 
 
 def test_generic_update_selection_does_not_query_architecture(monkeypatch: pytest.MonkeyPatch):
@@ -140,16 +113,14 @@ def test_generic_preparation_matches_math_and_preserves_output_storage(
     actual = torch.ops.piper_kernels.convrot_int8_prepare_input(
         value, group_size, activation, input_scale
     )
-    expected = reference.prepare_input(
-        _apply_activation(value, activation), group_size, input_scale
-    )
+    expected = reference.prepare_input(apply_activation(value, activation), group_size, input_scale)
     assert (actual[0].short() - expected[0].short()).abs().max().item() <= 1
     torch.testing.assert_close(
         actual[1], expected[1], rtol=max(2 * torch.finfo(dtype).eps, 1e-6), atol=1e-7
     )
 
     if device == "cuda":
-        activated = _apply_activation(value, activation).reshape(-1, width).contiguous()
+        activated = apply_activation(value, activation).reshape(-1, width).contiguous()
         rotated = torch.empty_like(activated)
         rotation_triton.rotate_input(activated, rotated, group_size, num_warps=4)
         q_storage = torch.full((6 * width + 7,), 99, device=device, dtype=torch.int8)
@@ -295,7 +266,7 @@ def test_generic_preparation_zero_and_tiny_scales(device, magnitude, dtype):
     value = torch.zeros(2, 256, device=device, dtype=dtype)
     value[:, 0] = magnitude
     qdata, scale = torch.ops.piper_kernels.convrot_int8_prepare_input(value, 256)
-    rotated = _rotate_groups(value.float(), 256)
+    rotated = rotate_groups(value.float(), 256)
     expected_scale = (rotated.abs().amax(dim=-1, keepdim=True) / 127.0).clamp(min=1e-30)
     expected_qdata = (rotated / expected_scale).round().clamp(-128, 127).to(torch.int8)
     expected_scale = expected_scale.squeeze(-1)

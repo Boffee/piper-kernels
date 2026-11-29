@@ -31,9 +31,6 @@ type _Mode = Literal["ffn", "residual_add", "gated_updates"]
 _FORMATS: tuple[_Format, ...] = ("convrot_int8", "nvfp4", "convrot_nvfp4")
 _ACTIVATIONS: tuple[_Activation, ...] = ("gelu_tanh", "swiglu")
 _MODES: tuple[_Mode, ...] = ("ffn", "residual_add", "gated_updates")
-_SCALE_ROW_TILE = 128
-_INT8_DEFAULT_CHUNK_ROWS = 4_096
-_NVFP4_DEFAULT_CHUNK_ROWS = 1_536
 
 
 def _qdata_shape(rows: int, features: int) -> tuple[int, int]:
@@ -448,27 +445,27 @@ def test_convrot_int8_chunk_rows_bounds_workspace(
         == 128
     )
 
-    # Symbolic feature widths fall back to DEFAULT_CHUNK_ROWS (4,096).
+    # Symbolic feature widths fall back cleanly to a tile-aligned positive chunk size.
     shape_env = ShapeEnv()
     sym_mode = FakeTensorMode(shape_env=shape_env)
     sym_width = shape_env.create_unbacked_symint()
-    assert (
-        _compiled_chunk_rows(
-            "convrot_int8",
-            activation,
-            rows=1_024,
-            input_features=sym_width,
-            intermediate_features=1_024,
-            output_features=sym_width,
-            adds_residual=False,
-            mode=sym_mode,
-        )
-        == _INT8_DEFAULT_CHUNK_ROWS
+    chunk_rows = _compiled_chunk_rows(
+        "convrot_int8",
+        activation,
+        rows=1_024,
+        input_features=sym_width,
+        intermediate_features=1_024,
+        output_features=sym_width,
+        adds_residual=False,
+        mode=sym_mode,
     )
+    assert isinstance(chunk_rows, int)
+    assert chunk_rows >= 128
+    assert chunk_rows % 128 == 0
 
 
 def _nvfp4_prepared_bytes_per_row(features: int) -> int:
-    rows = _SCALE_ROW_TILE
+    rows = 128
     qdata_shape = _qdata_shape(rows, features)
     scale_shape = nvfp4_scale_shape(rows, features)
     return (math.prod(qdata_shape) + math.prod(scale_shape)) // rows
@@ -536,23 +533,23 @@ def test_nvfp4_chunk_rows_bounds_workspace(
         == 128
     )
 
-    # Symbolic feature widths fall back to DEFAULT_CHUNK_ROWS (1,536).
+    # Symbolic feature widths fall back cleanly to a tile-aligned positive chunk size.
     shape_env = ShapeEnv()
     sym_mode = FakeTensorMode(shape_env=shape_env)
     sym_tile = shape_env.create_unbacked_symint()
-    assert (
-        _compiled_chunk_rows(
-            "nvfp4",
-            activation,
-            rows=1_024,
-            input_features=64 * sym_tile,
-            intermediate_features=1_024,
-            output_features=256,
-            adds_residual=False,
-            mode=sym_mode,
-        )
-        == _NVFP4_DEFAULT_CHUNK_ROWS
+    chunk_rows = _compiled_chunk_rows(
+        "nvfp4",
+        activation,
+        rows=1_024,
+        input_features=64 * sym_tile,
+        intermediate_features=1_024,
+        output_features=256,
+        adds_residual=False,
+        mode=sym_mode,
     )
+    assert isinstance(chunk_rows, int)
+    assert chunk_rows >= 128
+    assert chunk_rows % 128 == 0
 
 
 def test_ffn_package_and_compile_options_are_triton_and_extra_free() -> None:

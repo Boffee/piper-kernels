@@ -5,6 +5,7 @@ import operator
 import pytest
 import torch
 from _accelerators import ensure_nvfp4_linear_ops, mock_cuda_target
+from _oracles import nvfp4_scale_shape
 from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.fx.experimental.symbolic_shapes import ShapeEnv
 
@@ -20,10 +21,6 @@ _ = (int8_key, int8_query, nvfp4_key, nvfp4_query)
 _ACTIVATION_DTYPES = (torch.float16, torch.bfloat16)
 _NORM_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 _SLICE_END = torch.iinfo(torch.int64).max
-
-
-def _nvfp4_scale_shape(rows: int, features: int) -> tuple[int, int]:
-    return ((rows + 127) // 128 * 32, (features + 63) // 64 * 16)
 
 
 def _fold_attention_graph(graph: torch.fx.Graph) -> None:
@@ -275,7 +272,7 @@ def _nvfp4_sparse_graph(
                 graph,
                 f"{prefix}_ws",
                 torch.empty(
-                    _nvfp4_scale_shape(heads * head_dim, 256),
+                    nvfp4_scale_shape(heads * head_dim, 256),
                     device=device,
                     dtype=torch.float8_e4m3fn,
                 ),

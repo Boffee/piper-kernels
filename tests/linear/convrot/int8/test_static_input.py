@@ -3,26 +3,10 @@
 import pytest
 import torch
 from _accelerators import ensure_convrot_int8_linear_ops
+from _oracles import rotate_groups
 
 from piper_kernels import compile_options
 from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
-
-
-def _rotate_groups(tensor: torch.Tensor, group_size: int) -> torch.Tensor:
-    compute = tensor.float() if tensor.dtype in (torch.float16, torch.bfloat16) else tensor
-    rotated = compute.reshape(-1, tensor.shape[-1] // group_size, group_size)
-    stride = 1
-    while stride < group_size:
-        stage = rotated.reshape(*rotated.shape[:-1], group_size // (4 * stride), 4, stride)
-        first, second, third, fourth = (stage * 0.5).unbind(-2)
-        p = first + second
-        q = first - second
-        r = third + fourth
-        s = third - fourth
-        rotated = torch.stack((p + s, p - s, q + r, r - q), dim=-2).reshape(rotated.shape)
-        stride *= 4
-    return rotated.to(dtype=tensor.dtype).reshape(tensor.shape)
-
 
 _DEVICES = [
     "cpu",
@@ -38,7 +22,7 @@ _DEVICES = [
 
 def _static_reference(value, weight, bias=None):
     # FP64 rotation is independent of the fused preparation's accumulation order.
-    rotated = _rotate_groups(value.double(), weight.group_size)
+    rotated = rotate_groups(value.double(), weight.group_size)
     qdata = (rotated / weight.act_per_tensor_scale.double()).round().clamp(-128, 127)
     accumulated = qdata @ weight.qdata.double().T
     result = accumulated * weight.act_per_tensor_scale.double() * weight.scale.double().T

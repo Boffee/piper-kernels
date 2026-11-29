@@ -7,6 +7,7 @@ import torch
 import triton
 import triton.language as tl
 from _accelerators import ensure_convrot_int8_linear_ops, exact_sm120_available
+from _oracles import rotate_groups
 from torch import nn
 
 from piper_kernels import compile_options
@@ -23,22 +24,6 @@ from ._legacy_matmul import legacy_matmul
 
 int8_nvidia = _backend.select_linear_backend_for_target(AcceleratorTarget("cuda", "sm120"))
 assert int8_nvidia is not None
-
-
-def _rotate_groups(tensor: torch.Tensor, group_size: int) -> torch.Tensor:
-    compute = tensor.float() if tensor.dtype in (torch.float16, torch.bfloat16) else tensor
-    rotated = compute.reshape(-1, tensor.shape[-1] // group_size, group_size)
-    stride = 1
-    while stride < group_size:
-        stage = rotated.reshape(*rotated.shape[:-1], group_size // (4 * stride), 4, stride)
-        first, second, third, fourth = (stage * 0.5).unbind(-2)
-        p = first + second
-        q = first - second
-        r = third + fourth
-        s = third - fourth
-        rotated = torch.stack((p + s, p - s, q + r, r - q), dim=-2).reshape(rotated.shape)
-        stride *= 4
-    return rotated.to(dtype=tensor.dtype).reshape(tensor.shape)
 
 
 @triton.jit
@@ -573,7 +558,7 @@ def test_prepared_linear_populates_caller_owned_output(with_bias: bool) -> None:
 @pytest.mark.skipif(not exact_sm120_available(), reason="requires exact NVIDIA SM120")
 @pytest.mark.parametrize("activation_fn", [None, "swiglu"])
 def test_fused_preparation_keeps_rotation_beyond_fp16_range(activation_fn):
-    signs = _rotate_groups(torch.eye(256, device="cuda")[:1], 256).sign().to(torch.float16)
+    signs = rotate_groups(torch.eye(256, device="cuda")[:1], 256).sign().to(torch.float16)
     if activation_fn == "swiglu":
         activation = torch.cat((signs * 128, torch.full_like(signs, 128)), dim=-1)
         maximum = 262144.0
@@ -1949,7 +1934,7 @@ def test_triton_addmm_stochastic_rounding_replays_and_is_unbiased() -> None:
     rotated_update = torch.ones(rows, cols, dtype=torch.bfloat16, device="cuda")
     rotated_update[:, -1] = 2.0
     mat1 = torch.eye(rows, dtype=torch.bfloat16, device="cuda")
-    mat2 = _rotate_groups(rotated_update, 256)
+    mat2 = rotate_groups(rotated_update, 256)
 
     def make_weight() -> ConvRotInt8Tensor:
         return ConvRotInt8Tensor.from_quantized(
@@ -1982,7 +1967,7 @@ def test_triton_addmm_handles_underflowing_float16_scale() -> None:
     rotated_update = torch.zeros(1, 16, dtype=torch.float16, device="cuda")
     rotated_update[0, 0] = 1e-6
     mat1 = torch.ones(1, 1, dtype=torch.float16, device="cuda")
-    mat2 = _rotate_groups(rotated_update, 16)
+    mat2 = rotate_groups(rotated_update, 16)
     qdata = torch.zeros(1, 16, dtype=torch.int8, device="cuda")
     scale = torch.ones(1, 1, dtype=torch.float32, device="cuda")
     actual = ConvRotInt8Tensor.from_quantized(
@@ -2007,7 +1992,7 @@ def test_triton_addmm_handles_underflowing_float16_scale() -> None:
 def test_triton_linear_handles_underflowing_float16_input_scale() -> None:
     rotated_activation = torch.zeros(1, 16, dtype=torch.float16, device="cuda")
     rotated_activation[0, 0] = 1e-6
-    activation = _rotate_groups(rotated_activation, 16)
+    activation = rotate_groups(rotated_activation, 16)
     qdata = torch.arange(-8, 8, dtype=torch.int8, device="cuda").reshape(1, 16)
     scale = torch.ones(1, 1, dtype=torch.float32, device="cuda")
     weight = ConvRotInt8Tensor.from_quantized(

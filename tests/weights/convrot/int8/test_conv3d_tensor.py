@@ -2,27 +2,9 @@
 
 import pytest
 import torch
+from _oracles import dynamic_quantize_rows, rotate_groups
 
 from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
-
-
-def _rotate_groups(tensor: torch.Tensor, group_size: int) -> torch.Tensor:
-    h4 = torch.tensor(
-        ((1, 1, 1, -1), (1, 1, -1, 1), (1, -1, 1, 1), (-1, 1, 1, 1)),
-        device=tensor.device,
-        dtype=tensor.dtype,
-    )
-    hadamard = h4
-    while hadamard.shape[0] < group_size:
-        hadamard = torch.kron(hadamard, h4)
-    hadamard = hadamard / (group_size**0.5)
-    return (tensor.reshape(*tensor.shape[:-1], -1, group_size) @ hadamard).reshape_as(tensor)
-
-
-def _dynamic_quantize_rows(value: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    scale = (value.float().abs().amax(dim=-1, keepdim=True) / 127.0).clamp(min=1e-30)
-    qdata = (value.float() / scale).round().clamp(-128, 127).to(torch.int8)
-    return qdata, scale
 
 
 @pytest.mark.parametrize("group_size", [16, 64, 256])
@@ -31,8 +13,8 @@ def test_quantization_and_dequantization_use_spatial_channel_groups(group_size, 
     torch.manual_seed(2468)
     source = torch.randn(8, max(64, group_size), 3, 3, 3, dtype=dtype).mul_(0.02)
     channels_last = source.float().permute(0, 2, 3, 4, 1).contiguous()
-    rotated = _rotate_groups(channels_last, group_size)
-    expected_qdata, expected_scale = _dynamic_quantize_rows(rotated.flatten(1))
+    rotated = rotate_groups(channels_last, group_size)
+    expected_qdata, expected_scale = dynamic_quantize_rows(rotated.flatten(1))
     weight = ConvRotInt8Tensor.from_hp(source, group_size=group_size)
     assert weight.shape == source.shape
     assert weight.dtype is dtype
@@ -41,7 +23,7 @@ def test_quantization_and_dequantization_use_spatial_channel_groups(group_size, 
     torch.testing.assert_close(weight.scale, expected_scale)
     # FP64 gives an independent inverse-rotation oracle across CPU BLAS implementations.
     dequantized = (
-        _rotate_groups(
+        rotate_groups(
             weight.qdata.double() * weight.scale.double().view(-1, 1, 1, 1, 1),
             group_size,
         )

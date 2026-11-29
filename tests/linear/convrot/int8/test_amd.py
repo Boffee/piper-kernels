@@ -15,9 +15,9 @@ from _accelerators import (
     mock_triton_driver,
 )
 from _compile_capture import TargetCapturePass
+from _oracles import apply_activation, dynamic_quantize_rows, rotate_groups
 from gguf_format._fixtures import finite_packed
 from torch._subclasses.fake_tensor import FakeTensorMode
-from torch.nn import functional as F  # noqa: N812
 from torch.utils._python_dispatch import TorchDispatchMode
 
 from piper_kernels import compile_options
@@ -37,39 +37,6 @@ _gpu = pytest.mark.skipif(
     torch.version.hip is None or not torch.cuda.is_available(),
     reason="requires a supported ROCm GPU",
 )
-
-
-def _rotate_groups(tensor: torch.Tensor, group_size: int) -> torch.Tensor:
-    compute = tensor.float() if tensor.dtype in (torch.float16, torch.bfloat16) else tensor
-    rotated = compute.reshape(-1, tensor.shape[-1] // group_size, group_size)
-    stride = 1
-    while stride < group_size:
-        stage = rotated.reshape(*rotated.shape[:-1], group_size // (4 * stride), 4, stride)
-        first, second, third, fourth = (stage * 0.5).unbind(-2)
-        p = first + second
-        q = first - second
-        r = third + fourth
-        s = third - fourth
-        rotated = torch.stack((p + s, p - s, q + r, r - q), dim=-2).reshape(rotated.shape)
-        stride *= 4
-    return rotated.to(dtype=tensor.dtype).reshape(tensor.shape)
-
-
-def _apply_activation(value: torch.Tensor, activation: str | None) -> torch.Tensor:
-    if activation is None:
-        return value
-    if activation == "gelu_tanh":
-        return F.gelu(value.float(), approximate="tanh").to(value.dtype)
-    if activation == "swiglu":
-        first, gate = value.float().chunk(2, dim=-1)
-        return (first * F.silu(gate)).to(value.dtype)
-    raise AssertionError(f"unexpected activation {activation}")
-
-
-def _dynamic_quantize_rows(value: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    scale = (value.float().abs().amax(dim=-1, keepdim=True) / 127.0).clamp(min=1e-30)
-    qdata = (value.float() / scale).round().clamp(-128, 127).to(torch.int8)
-    return qdata, scale
 
 
 @pytest.mark.parametrize("architecture", ["gfx942", "gfx1100", "gfx1151", "gfx1200", "gfx1201"])
@@ -401,9 +368,9 @@ def test_amd_preparation_matches_rotation_and_populates_storage(dtype, width, ac
     )
     implementation = _backend.require_linear_backend(value)
     actual = implementation.prepare_input(value, 256, activation, out=output)
-    activated = _apply_activation(value, activation)
-    rotated = _rotate_groups(activated.float(), 256)
-    _, expected_scale = _dynamic_quantize_rows(rotated)
+    activated = apply_activation(value, activation)
+    rotated = rotate_groups(activated.float(), 256)
+    _, expected_scale = dynamic_quantize_rows(rotated)
     assert actual is output
     # Nearest rounding has half a quantization step of error. Allow a small
     # margin for FP32 activation/reduction ordering, not intermediate BF16 casts.
@@ -434,8 +401,8 @@ def test_amd_public_linear_matches_reference(group_size, dtype, activation):
     prepared = torch.ops.piper_kernels.convrot_int8_prepare_input(value, group_size, activation)
     expected = reference.linear_prepared(*prepared, qdata, scale, dtype, bias)
     torch.testing.assert_close(actual, expected, rtol=2 * torch.finfo(dtype).eps, atol=1e-6)
-    rotated = _rotate_groups(_apply_activation(value, activation).float(), group_size)
-    _, expected_scale = _dynamic_quantize_rows(rotated)
+    rotated = rotate_groups(apply_activation(value, activation).float(), group_size)
+    _, expected_scale = dynamic_quantize_rows(rotated)
     decoded = prepared[0].float() * prepared[1][..., None]
     assert ((decoded - rotated).abs() <= 0.51 * prepared[1][..., None] + 1e-7).all()
     torch.testing.assert_close(
@@ -456,8 +423,8 @@ def test_amd_preparation_zero_and_tiny_scales(dtype, width, magnitude):
     value = torch.zeros(2, width, device="cuda", dtype=dtype)
     value[:, 0] = magnitude
     actual = torch.ops.piper_kernels.convrot_int8_prepare_input(value, 256)
-    rotated = _rotate_groups(value.float(), 256)
-    expected_qdata, expected_scale = _dynamic_quantize_rows(rotated)
+    rotated = rotate_groups(value.float(), 256)
+    expected_qdata, expected_scale = dynamic_quantize_rows(rotated)
     expected = expected_qdata, expected_scale.squeeze(-1)
     assert torch.equal(actual[0], expected[0])
     torch.testing.assert_close(actual[1], expected[1], rtol=0, atol=0)

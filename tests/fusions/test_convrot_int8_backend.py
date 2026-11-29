@@ -12,23 +12,12 @@ from _accelerators import (
     mock_cuda_target,
     mock_rocm_target,
 )
+from _oracles import apply_activation
 from torch._subclasses.fake_tensor import FakeTensorMode
-from torch.nn import functional as F  # noqa: N812
 
 from piper_kernels import compile_options
 from piper_kernels.fusions.convrot_int8_sparse_piper import output as sparse_output
 from piper_kernels.linear.convrot.int8 import _backend, reference
-
-
-def _apply_input_activation(value: torch.Tensor, activation_fn: str | None) -> torch.Tensor:
-    if activation_fn is None:
-        return value
-    if activation_fn == "gelu_tanh":
-        return F.gelu(value.float(), approximate="tanh").to(value.dtype)
-    if activation_fn == "swiglu":
-        up, gate = value.float().chunk(2, dim=-1)
-        return (up * F.silu(gate)).to(value.dtype)
-    raise ValueError(f"unsupported activation_fn: {activation_fn}")
 
 
 def _ensure_convrot_int8_ffn_op():
@@ -53,7 +42,7 @@ def operations(monkeypatch):
     # Deliberately exposes no target, execution plan, or vendor kernel utilities.
     def prepare(input, group_size, activation_fn=None, input_scale=None, *, out=None):  # noqa: A002
         prepared = reference.prepare_input(
-            _apply_input_activation(input, activation_fn), group_size, input_scale=input_scale
+            apply_activation(input, activation_fn), group_size, input_scale=input_scale
         )
         if out is None:
             return prepared
@@ -136,7 +125,7 @@ def test_ffn_uses_fused_swiglu_operation_and_halves_projection_workspace(operati
             qdata, scale, second_weight, second_scale, dtype, second_bias
         )
         paired = torch.cat((up_result, gate_result), dim=-1)
-        out.copy_(_apply_input_activation(paired, "swiglu").to(dtype))
+        out.copy_(apply_activation(paired, "swiglu", dtype=dtype))
         return out
 
     backend.supports_prepared_swiglu = Mock(return_value=True)

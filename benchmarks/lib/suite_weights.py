@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import importlib.util
-import sys
 import uuid
 from collections.abc import Callable
 from functools import partial
@@ -12,8 +11,9 @@ from typing import Any, Literal, cast
 import torch
 from torch.nn import functional as F  # noqa: N812
 
+from piper_kernels._triton.targets import AcceleratorTarget
+
 from .cases import Conv3DCase, FFNCase, LinearCase
-from .environment import hip_architecture, is_hip_runtime
 from .inputs import normal_tensor, sample_indices
 from .providers import Implementation, Operation
 from .quality import QualityCheck, QualityMetrics, measure_quality, validate_output_metadata
@@ -46,25 +46,6 @@ def _group_size(width: int) -> int:
     return next(group for group in (256, 64, 16) if width % group == 0)
 
 
-def _convrot_int8_supported(device: torch.device, *, convolution: bool) -> bool:
-    if is_hip_runtime():
-        supported_arches = (
-            ("gfx1200", "gfx1201")
-            if convolution
-            else ("gfx942", "gfx1100", "gfx1151", "gfx1200", "gfx1201")
-        )
-        return sys.platform in ("linux", "win32") and hip_architecture(device) in supported_arches
-    major, minor = torch.cuda.get_device_capability(device)
-    return ((major, minor) == (12, 0) or major == 8) if convolution else (major, minor) >= (7, 5)
-
-
-def _nvfp4_supported(device: torch.device, *, w4a16: bool) -> bool:
-    if is_hip_runtime():
-        return False
-    major, minor = torch.cuda.get_device_capability(device)
-    return major == 12 if w4a16 else (major, minor) == (12, 0)
-
-
 def _support(
     format_name: LinearFormat, device: torch.device, *, convolution: bool = False
 ) -> str | None:
@@ -74,20 +55,27 @@ def _support(
         return "native implementation requires a supported CUDA or ROCm accelerator"
     if importlib.util.find_spec("triton") is None:
         return "native implementation requires Triton"
+    target = AcceleratorTarget.from_device(device)
+    reason: str | None = None
     if format_name == "convrot_int8":
-        return (
-            None
-            if _convrot_int8_supported(device, convolution=convolution)
-            else "no native ConvRot INT8 backend for this accelerator"
-        )
-    w4a16 = format_name in ("nvfp4_w4a16", "convrot_nvfp4_w4a16")
-    if _nvfp4_supported(device, w4a16=w4a16):
-        return None
-    return (
-        "native W4A16 NVFP4 execution requires NVIDIA SM12x"
-        if w4a16
-        else "native NVFP4 execution requires exact NVIDIA SM120"
-    )
+        if convolution:
+            from piper_kernels.conv3d.convrot.int8 import _policy
+
+            supported = _policy.supports_target(target)
+        else:
+            from piper_kernels.linear.convrot.int8 import _backend as linear_backend
+
+            supported = (
+                linear_backend.select_linear_backend(torch.empty(0, device=device)) is not None
+            )
+        if not supported:
+            reason = "no native ConvRot INT8 backend for this accelerator"
+    elif format_name in ("nvfp4_w4a16", "convrot_nvfp4_w4a16"):
+        if not target.supports_nvfp4_w4a16:
+            reason = "native W4A16 NVFP4 execution requires NVIDIA SM12x"
+    elif not target.is_cuda_capability(12, 0):
+        reason = "native NVFP4 execution requires exact NVIDIA SM120"
+    return reason
 
 
 def _dense_weight(rows: int, columns: int, dtype: torch.dtype, seed: int) -> torch.Tensor:
@@ -273,6 +261,7 @@ def _ffn_launch(
     from torch._inductor.custom_graph_pass import CustomInferenceAwareGraphPass
 
     from piper_kernels import compile_options
+    from piper_kernels.compiler import bind_arguments
 
     class _CaptureFFNFusion(CustomInferenceAwareGraphPass):
         def __init__(self) -> None:
@@ -295,17 +284,9 @@ def _ffn_launch(
             for node in graph.nodes:
                 if str(node.target) != self.ffn_target:
                     continue
-                schema = cast(Any, node.target)._schema
-                index = next(
-                    i
-                    for i, argument in enumerate(schema.arguments)
-                    if argument.name == "chunk_rows"
-                )
-                rows = (
-                    node.args[index]
-                    if index < len(node.args)
-                    else node.kwargs.get("chunk_rows", schema.arguments[index].default_value)
-                )
+                bound = bind_arguments(node)
+                assert bound is not None
+                rows = bound["chunk_rows"]
                 assert isinstance(rows, int)
                 self.chunk_rows = rows
 
