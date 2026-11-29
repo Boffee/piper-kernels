@@ -1,8 +1,8 @@
 """AMD RDNA4 inline-GCN Trellis decode, FP16x2 dot2, and Gluon INT8 primitives."""
 
 # Triton/Gluon inline assembly helpers are typed dynamically by Triton's JIT compiler.
-# ruff: noqa: ANN001, ANN202, PLR0913, PLR0917
-# pyright: reportArgumentType=false, reportCallIssue=false, reportAttributeAccessIssue=false, reportGeneralTypeIssues=false, reportOperatorIssue=false, reportReturnType=false
+# ruff: noqa: ANN001, ANN202, PLR0913, PLR0915, PLR0917
+# pyright: reportArgumentType=false, reportAssignmentType=false, reportCallIssue=false, reportAttributeAccessIssue=false, reportGeneralTypeIssues=false, reportOperatorIssue=false, reportReturnType=false
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ import triton
 import triton.language as tl
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
+from triton.experimental.gluon.language.amd import rdna4
 
 from .._layout import CODE_OFFSET, LCG_INCREMENT, LCG_MULTIPLIER, UE4M4_BIAS
 
@@ -255,6 +256,143 @@ def gluon_decode_subtile_u32(
     return decode_4_and_pack_u32_wide(st0, st1, st2, st3, b_sc)
 
 
+@gluon.jit
+def gluon_w8a8_tile_matmul(
+    a_ptr,
+    a_scale_ptr,
+    bs_u32_ptr,
+    b_scale_ptr,
+    r_scale_ptr,
+    bias_ptr,
+    out_ptr,
+    pid_n,
+    m_start,
+    tile_len,
+    out_features,
+    in_features,
+    blocks_per_row,
+    bytes_per_block,
+    step_bits,
+    num_wide_steps,
+    max_words,
+    block_m: gl.constexpr,
+    block_n: gl.constexpr,
+    warps_m: gl.constexpr,
+    num_warps_cfg: gl.constexpr,
+    block_size: gl.constexpr,
+    has_bias: gl.constexpr,
+    needs_w2: gl.constexpr,
+    accumulator_seed: gl.constexpr,
+):
+    """Decode Trellis blocks into 1-stage LDS and accumulate INT8 WMMAs for one tile."""
+    sub_tiles: gl.constexpr = block_size // 64
+    if num_warps_cfg == 8:
+        warp_bases: gl.constexpr = [[1, 0], [0, 1], [0, 2]]
+    elif warps_m == 1:
+        warp_bases: gl.constexpr = [[0, 1], [0, 2]]
+    else:
+        warp_bases: gl.constexpr = [[1, 0], [0, 1]]
+
+    wmma_layout: gl.constexpr = gl.amd.AMDWMMALayout(
+        version=2, transposed=True, warp_bases=warp_bases
+    )
+    a_dot_layout: gl.constexpr = gl.DotOperandLayout(0, wmma_layout, k_width=8)
+    b_dot_layout: gl.constexpr = gl.DotOperandLayout(1, wmma_layout, k_width=8)
+
+    smem_a_layout: gl.constexpr = gl.SwizzledSharedLayout(
+        vec=8, per_phase=2, max_phase=8, order=[1, 0]
+    )
+    smem_b_i8_layout: gl.constexpr = gl.SwizzledSharedLayout(
+        vec=16, per_phase=1, max_phase=4, order=[1, 0]
+    )
+    smem_b_u32_layout: gl.constexpr = gl.SwizzledSharedLayout(
+        vec=4, per_phase=1, max_phase=4, order=[1, 0]
+    )
+
+    smem_a = gl.allocate_shared_memory(gl.int8, [block_m, 64], smem_a_layout)
+    smem_b = gl.allocate_shared_memory(gl.int8, [block_n, 64], smem_b_i8_layout)
+    smem_b_u32 = smem_b.reinterpret(gl.uint32, [block_n, 16], smem_b_u32_layout)
+
+    if tile_len <= 0:
+        return
+
+    a_load_layout: gl.constexpr = gl.BlockedLayout([1, 8], [4, 8], [num_warps_cfg, 1], [1, 0])
+    b_dec_layout: gl.constexpr = gl.BlockedLayout([1, 1], [2, 16], [num_warps_cfg, 1], [1, 0])
+
+    offs_m_a = gl.arange(0, block_m, layout=gl.SliceLayout(1, a_load_layout))
+    rk_a = gl.arange(0, 64, layout=gl.SliceLayout(0, a_load_layout))
+    rm_a_safe = m_start + gl.minimum(offs_m_a, tile_len - 1)
+    a_row_base = rm_a_safe[:, None] * in_features + rk_a[None, :]
+
+    rn_b = pid_n * block_n + gl.arange(0, block_n, layout=gl.SliceLayout(1, b_dec_layout))
+    rn_b_safe = gl.minimum(rn_b, out_features - 1)
+    g16 = gl.arange(0, 16, layout=gl.SliceLayout(0, b_dec_layout))
+
+    words_per_block = bytes_per_block >> 2
+    row_words = blocks_per_row * words_per_block
+    row_word_base = rn_b_safe * row_words
+    row_bscale_base = rn_b_safe * blocks_per_row
+
+    zero_b = gl.zeros([block_n, 16], gl.uint32, layout=b_dec_layout)
+    acc = gl.full([block_m, block_n], accumulator_seed, gl.int32, layout=wmma_layout)
+
+    for blk in range(blocks_per_row):
+        b_sc_u8 = gl.load(
+            b_scale_ptr
+            + (row_bscale_base + blk)[:, None]
+            + gl.zeros([1, 16], gl.int32, layout=b_dec_layout)
+        )
+        b_sc = gluon_decode_ue4m4(b_sc_u8)
+        blk_word_base = (row_word_base + blk * words_per_block)[:, None]
+        k_blk = blk * block_size
+
+        # Dynamic loop avoids unrolling the Trellis block and exhausting VGPRs.
+        for sub in range(sub_tiles):
+            packed = gluon_decode_subtile_u32(
+                bs_u32_ptr,
+                blk_word_base,
+                sub,
+                g16,
+                zero_b,
+                b_sc,
+                step_bits,
+                num_wide_steps,
+                max_words,
+                block_size=block_size,
+                needs_w2=needs_w2,
+            )
+
+            a_val = gl.load(a_ptr + a_row_base + (k_blk + sub * 64))
+            smem_a.store(a_val)
+            smem_b_u32.store(packed)
+            gl.barrier()
+
+            a_frag = smem_a.load(a_dot_layout)
+            b_frag = smem_b.permute((1, 0)).load(b_dot_layout)
+            acc = rdna4.wmma(a_frag, b_frag, acc)
+            gl.barrier()
+
+    offs_m_out = gl.arange(0, block_m, layout=gl.SliceLayout(1, wmma_layout))
+    rn_out = pid_n * block_n + gl.arange(0, block_n, layout=gl.SliceLayout(0, wmma_layout))
+    m_mask = offs_m_out < tile_len
+    n_mask = rn_out < out_features
+    rm_out = m_start + offs_m_out
+
+    a_sc = gl.load(a_scale_ptr + rm_out, mask=m_mask, other=0.0)
+    r_sc = gl.load(r_scale_ptr + rn_out, mask=n_mask, other=0.0)
+    row_scaled = (acc - accumulator_seed).to(gl.float32) * a_sc[:, None]
+    if has_bias:
+        bias = gl.load(bias_ptr + rn_out, mask=n_mask, other=0.0).to(gl.float32)
+        out = row_scaled * r_sc[None, :] + bias[None, :]
+    else:
+        out = row_scaled * r_sc[None, :]
+    gl.store(
+        out_ptr + rm_out[:, None] * out_features + rn_out[None, :],
+        out.to(out_ptr.dtype.element_ty),
+        mask=m_mask[:, None] & n_mask[None, :],
+    )
+
+
 @triton.jit
 def decode_fp16x2_pairs_packed32(w0, w1, rel0, d1, d2, d3):
     """Extract 4 LE states from ``(w0, w1)`` and unpack unbiased ``n_t = S - 510`` ``fp16x2``."""
@@ -374,6 +512,7 @@ __all__ = [
     "dot2_f32_f16_zero",
     "gluon_decode_subtile_u32",
     "gluon_decode_ue4m4",
+    "gluon_w8a8_tile_matmul",
     "packed32_u24_sad_4_numerators_i32",
     "triton_align16_u32",
     "u24_sad_lcg_numerator_i32",
