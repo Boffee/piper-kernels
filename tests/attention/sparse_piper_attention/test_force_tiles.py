@@ -1,115 +1,170 @@
-"""Fixed-budget forced selection, dynamic tensor inputs, and shared scores."""
+"""Fixed-budget forced selection, dynamic tensor inputs, and graph reuse."""
 
 import pytest
 import torch
+from _accelerators import sparse_piper_native_available
 
-from piper_kernels import SparsePiperAttention
-from piper_kernels.attention.sparse_piper_attention import _backend
-from piper_kernels.attention.sparse_piper_attention._budget import _ResolvedRouteLayout
-from piper_kernels.attention.sparse_piper_attention._contracts import validate_force_tiles
-from piper_kernels.attention.sparse_piper_attention._routing import (
-    PackedRouteAndCoarseBuilder,
-    PackedRouteBuilder,
-)
-from piper_kernels.attention.sparse_piper_attention.coarse import coarse_attention
+from piper_kernels import SparsePiperAttention, sparse_piper_coarse_residual
 
 
 @pytest.fixture(params=["cpu", pytest.param("cuda", marks=pytest.mark.gpu)])
 def device(request):
-    if request.param == "cuda" and (
-        not torch.cuda.is_available()
-        or _backend.select_route_selector(torch.empty(0, device="cuda")) is None
-    ):
-        pytest.skip("requires native sparse routing")
+    if request.param == "cuda" and not sparse_piper_native_available():
+        pytest.skip("requires native sparse attention")
     return torch.device("cuda", 0) if request.param == "cuda" else torch.device("cpu")
 
 
-def _layout(counts, device):
-    offsets = [0]
-    for count in counts:
-        offsets.append(offsets[-1] + count)
-    return _ResolvedRouteLayout(
-        torch.tensor(counts, dtype=torch.int32, device=device),
-        torch.tensor(offsets, dtype=torch.int32, device=device),
-        offsets[-1],
+def _forced_oracle(
+    scores: torch.Tensor,
+    ids: torch.Tensor,
+    counts: torch.Tensor,
+    budgets: tuple[int, ...],
+) -> torch.Tensor:
+    query_blocks, _ = ids.shape
+    selected = torch.zeros((query_blocks, len(budgets)), dtype=torch.float32)
+    for q_block in range(query_blocks):
+        forced = set(ids[q_block, : int(counts[q_block].item())].tolist())
+        for head, budget in enumerate(budgets):
+            others = sorted(
+                (k for k in range(scores.shape[-1]) if k not in forced),
+                key=lambda k: (-float(scores[head, q_block, k]), k),
+            )
+            chosen = sorted(forced | set(others[: budget - len(forced)]))
+            selected[q_block, head] = sum(chosen) / len(chosen)
+    return selected
+
+
+def _distinct_block_inputs(
+    *,
+    num_key_blocks: int,
+    heads: int,
+    head_dim: int,
+    device: torch.device,
+    dtype: torch.dtype,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    # Store normalized block index in V[..., 0] so uniform attention reads block mean.
+    total_blocks = num_key_blocks + 1
+    query = torch.zeros((1, total_blocks * 64, heads, head_dim), device=device, dtype=dtype)
+    key = torch.zeros((1, total_blocks * 64, heads, head_dim), device=device, dtype=dtype)
+    value = (
+        (torch.arange(total_blocks, device=device, dtype=dtype) / total_blocks)
+        .repeat_interleave(64)[None, :, None, None]
+        .expand_as(query)
+        .contiguous()
     )
-
-
-def _oracle(scores, ids, counts, budgets):
-    batch, heads, queries, keys = scores.shape
-    result = torch.empty((batch, queries, sum(budgets)), dtype=torch.uint16)
-    for b in range(batch):
-        for q in range(queries):
-            forced = set(ids[q, : counts[q]].tolist())
-            cursor = 0
-            for h in range(heads):
-                others = sorted(
-                    (k for k in range(keys) if k not in forced),
-                    key=lambda k: (-float(scores[b, h, q, k]), k),
-                )
-                selected = sorted(forced | set(others[: budgets[h] - len(forced)]))
-                result[b, q, cursor : cursor + budgets[h]] = torch.tensor(
-                    selected, dtype=torch.uint16
-                )
-                cursor += budgets[h]
-    return result
+    return query, key, value
 
 
 @pytest.mark.parametrize("ties", [False, True])
 @pytest.mark.parametrize("num_key_blocks", [65, 513])
 def test_forced_routes_keep_exact_budget_and_scores(device, ties, num_key_blocks):
-    budgets = [3, 17, num_key_blocks]
-    scores = torch.randint(
-        -5, 6, (2, 3, 6, num_key_blocks), generator=torch.Generator().manual_seed(83)
-    ).float()
+    budgets = (3, 17)
+    heads = len(budgets)
+    query_blocks = 6
+    generator = torch.Generator().manual_seed(83)
+    ranks = torch.stack(
+        [
+            torch.stack(
+                [torch.randperm(num_key_blocks, generator=generator) for _ in range(query_blocks)]
+            )
+            for _ in range(heads)
+        ]
+    )
     if ties:
-        scores.zero_()
-    # Cover both membership-word boundaries and the selector's 512-key tile boundary.
+        ranks.zero_()
+    # Cover both 32-bit membership word boundaries (31/32) and >512 multi-tile selection (513).
     last_key = num_key_blocks - 1
-    ids = torch.tensor(
+    ids_sparse = torch.tensor(
         [[last_key, 31, 32, -999], [32, 0, last_key, -999], [31, 32, last_key, -999]] * 2,
         dtype=torch.int32,
+        device=device,
     )
-    counts = torch.tensor([0, 1, 3, 2, 3, 0], dtype=torch.int32)
-    expected = _oracle(scores, ids, counts, budgets)
-    builder = PackedRouteBuilder(
-        _layout(budgets, device),
-        batch=2,
-        heads=3,
-        query_blocks=6,
+    counts_sparse = torch.tensor([0, 1, 3, 2, 3, 0], dtype=torch.int32, device=device)
+    ids = torch.full((num_key_blocks + 1, 4), -999, dtype=torch.int32, device=device)
+    ids[:query_blocks] = ids_sparse
+    counts = torch.zeros(num_key_blocks + 1, dtype=torch.int32, device=device)
+    counts[:query_blocks] = counts_sparse
+
+    attention = SparsePiperAttention((3 / num_key_blocks, 17 / num_key_blocks), routing="mean")
+    assert attention.resolve_head_keep_blocks(num_key_blocks) == budgets
+    expected = _forced_oracle(ranks.float(), ids_sparse.cpu(), counts_sparse.cpu(), budgets)
+
+    query, key, value = _distinct_block_inputs(
+        num_key_blocks=num_key_blocks,
+        heads=heads,
+        head_dim=64,
+        device=device,
+        dtype=torch.float32,
+    )
+    if not ties:
+        # Encode base-32 ranks per query block into dedicated feature pairs so scores are exact
+        # and tie-free for >64 blocks in D64 without floating-point rounding drift.
+        centered = ranks - (num_key_blocks // 2)
+        for q_block in range(query_blocks):
+            query[0, q_block * 64 : (q_block + 1) * 64, :, 2 * q_block] = 32.0
+            query[0, q_block * 64 : (q_block + 1) * 64, :, 2 * q_block + 1] = 1.0
+            for head in range(heads):
+                for k_block in range(num_key_blocks):
+                    rank = int(centered[head, q_block, k_block].item())
+                    hi = rank // 32
+                    lo = rank - hi * 32
+                    key[0, k_block * 64 : (k_block + 1) * 64, head, 2 * q_block] = float(hi)
+                    key[0, k_block * 64 : (k_block + 1) * 64, head, 2 * q_block + 1] = float(lo)
+
+    actual = attention(
+        query,
+        key,
+        value,
         sparse_key_blocks=num_key_blocks,
-        device=device,
-        force_tile_mask=_backend.build_force_tile_bitmask(
-            ids.to(device), counts.to(device), num_key_blocks
-        ),
+        scale=1e-6,
+        force_tile_ids=ids,
+        force_tile_counts=counts,
     )
-    actual_scores = scores.to(device)
-    for start, stop in ((0, 2), (2, 6)):
-        builder.write(actual_scores[:, :, start:stop], query_block_offset=start)
-    torch.testing.assert_close(builder.routes.indices.cpu(), expected, atol=0, rtol=0)
-    torch.testing.assert_close(actual_scores.cpu(), scores, atol=0, rtol=0)
+    # Dense suffix block is index num_key_blocks, attended in addition to the sparse prefix.
+    expected_with_dense = (
+        expected * torch.tensor(budgets, dtype=torch.float32) + num_key_blocks
+    ) / ((torch.tensor(budgets, dtype=torch.float32) + 1.0) * (num_key_blocks + 1))
+    block_means = (
+        actual[0, : query_blocks * 64, :, 0].float().reshape(query_blocks, 64, heads).mean(1)
+    )
+    torch.testing.assert_close(block_means.cpu(), expected_with_dense, atol=8e-5, rtol=0)
 
 
-def test_forced_routes_leave_coarse_attention_unchanged(device):
-    scores = torch.randn(1, 2, 4, 9, device=device)
-    values = torch.randn(1, 2, 9, 64, device=device)
-    ids = torch.tensor([[7, 6]] * 4, device=device, dtype=torch.int32)
+def test_forced_routes_leave_coarse_residual_unchanged(device):
+    torch.manual_seed(91)
+    shape = (1, 4 * 64, 2, 64)
+    query, key, value, gate = [
+        torch.randn(shape, device=device, dtype=torch.bfloat16) for _ in range(4)
+    ]
+    expected_coarse = sparse_piper_coarse_residual(
+        query, key, value, gate, routing="minmax", coarse_scale=0.125
+    )
+
+    q_zero = torch.zeros_like(query)
+    v_blocks = (
+        torch.arange(4, device=device, dtype=torch.bfloat16)
+        .repeat_interleave(64)[None, :, None, None]
+        .expand_as(q_zero)
+        .contiguous()
+    )
+    ids = torch.tensor([[1, 2]] * 4, device=device, dtype=torch.int32)
     counts = torch.full((4,), 2, dtype=torch.int32, device=device)
-    expected = coarse_attention(scores.clone(), values)
-    builder = PackedRouteAndCoarseBuilder(
-        _layout([2, 4], device),
-        values,
-        batch=1,
-        heads=2,
-        query_blocks=4,
-        sparse_key_blocks=8,
-        device=device,
-        force_tile_mask=_backend.build_force_tile_bitmask(ids, counts, 8),
+    out = SparsePiperAttention((0.5, 1.0), routing="minmax")(
+        q_zero,
+        q_zero,
+        v_blocks,
+        sparse_key_blocks=3,
+        force_tile_ids=ids,
+        force_tile_counts=counts,
     )
-    builder.write(scores, query_block_offset=0)
-    result = builder.finish()
-    torch.testing.assert_close(result.coarse_output, expected, atol=0, rtol=0)
-    assert set(result.routes.indices[0, 0, :2].cpu().tolist()) == {6, 7}
+    # Head 0 keeps forced sparse blocks {1, 2} plus the dense suffix block 3.
+    actual_coarse = sparse_piper_coarse_residual(
+        query, key, value, gate, routing="minmax", coarse_scale=0.125
+    )
+    torch.testing.assert_close(actual_coarse, expected_coarse, atol=0, rtol=0)
+    torch.testing.assert_close(
+        out[0, :, 0, 0].float(), torch.full((4 * 64,), 2.0, device=device), atol=0.05, rtol=0
+    )
 
 
 @pytest.mark.parametrize("routing", ["mean", "minmax"])
@@ -194,6 +249,7 @@ def test_empty_forces_and_full_keep_match_baseline_with_gqa(device, routing, rat
 
 @pytest.mark.parametrize("mistake", ["missing", "dtype", "shape", "stride"])
 def test_forced_metadata_is_validated(mistake):
+    query = torch.empty((1, 4 * 64, 1, 64), dtype=torch.bfloat16)
     ids = torch.zeros((4, 2), dtype=torch.int32)
     counts = torch.ones(4, dtype=torch.int32)
     if mistake == "missing":
@@ -204,32 +260,56 @@ def test_forced_metadata_is_validated(mistake):
         ids = ids[:3]
     else:
         ids = torch.zeros((4, 4), dtype=torch.int32)[:, ::2]
+    attention = SparsePiperAttention((0.5,))
     with pytest.raises(ValueError, match="force"):
-        validate_force_tiles(ids, counts, query_blocks=4, device=torch.device("cpu"))
+        attention(
+            query,
+            query,
+            query,
+            sparse_key_blocks=4,
+            force_tile_ids=ids,
+            force_tile_counts=counts,
+        )
 
 
 @pytest.mark.gpu
+@pytest.mark.skipif(not sparse_piper_native_available(), reason="requires native sparse attention")
 def test_graph_replay_reads_mutated_forced_ids_and_counts():
-    if not torch.cuda.is_available():
-        pytest.skip("requires GPU")
+    import triton  # noqa: PLC0415 - GPU-only listener keeps CPU collection Triton-free
+
     device = torch.device("cuda", 0)
-    scores = torch.arange(65, device=device).float().expand(1, 2, 4, 65).contiguous()
-    ids = torch.tensor([[0, 31, 32]] * 4, device=device, dtype=torch.int32)
-    counts = torch.ones(4, device=device, dtype=torch.int32)
-    layout = _layout([3, 17], device)
+    num_key_blocks = 65
+    total_blocks = num_key_blocks + 1
+    q = torch.zeros((1, total_blocks * 64, 2, 64), device=device, dtype=torch.bfloat16)
+    k = torch.zeros_like(q)
+    # Monotone key feature gives deterministic score rank without quadratic scaling.
+    k[..., 0] = (
+        torch.arange(total_blocks, device=device, dtype=torch.bfloat16)
+        .repeat_interleave(64)[None, :, None]
+        .expand(1, total_blocks * 64, 2)
+    )
+    q[..., 0] = 1.0
+    v = (
+        torch.arange(total_blocks, device=device, dtype=torch.bfloat16)
+        .repeat_interleave(64)[None, :, None, None]
+        .expand_as(q)
+        .contiguous()
+    )
+    ids = torch.tensor([[0, 31, 32]] * total_blocks, device=device, dtype=torch.int32)
+    counts = torch.ones(total_blocks, device=device, dtype=torch.int32)
+    attention = SparsePiperAttention((3 / 65, 17 / 65), routing="mean")
 
     def run():
-        builder = PackedRouteBuilder(
-            layout,
-            batch=1,
-            heads=2,
-            query_blocks=4,
-            sparse_key_blocks=65,
-            device=device,
-            force_tile_mask=_backend.build_force_tile_bitmask(ids, counts, 65),
+        return attention(
+            q,
+            k,
+            v,
+            sparse_key_blocks=num_key_blocks,
+            sparse_query_blocks=4,
+            scale=1e-4,
+            force_tile_ids=ids,
+            force_tile_counts=counts,
         )
-        builder.write(scores, query_block_offset=0)
-        return builder.routes.indices
 
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
@@ -239,20 +319,21 @@ def test_graph_replay_reads_mutated_forced_ids_and_counts():
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph, stream=stream):
         output = run()
-    from piper_kernels.attention.sparse_piper_attention._routes_triton import (  # noqa: PLC0415
-        _scatter_force_tile_bits,
-        _tiled_radix_select_packed_routes_kernel,
-    )
 
-    kernels = (_scatter_force_tile_bits, _tiled_radix_select_packed_routes_kernel)
-    specializations = [sum(len(c[0]) for c in kernel.device_caches.values()) for kernel in kernels]
-    for active, first in ((0, 1), (3, 2), (1, 64)):
-        ids[:, 0] = first
-        counts.fill_(active)
-        graph.replay()
-        expected = _oracle(scores.cpu(), ids.cpu(), counts.cpu(), [3, 17])
-        torch.testing.assert_close(output.cpu(), expected, atol=0, rtol=0)
-        torch.testing.assert_close(run().cpu(), expected, atol=0, rtol=0)
-    assert specializations == [
-        sum(len(c[0]) for c in kernel.device_caches.values()) for kernel in kernels
-    ]
+    compiles: list[str] = []
+    previous = triton.knobs.compilation.listener
+
+    def listener(*, src, metadata, metadata_group, times, cache_hit) -> None:
+        compiles.append(f"{src.fn.__name__}:{metadata['hash']}")
+
+    triton.knobs.compilation.listener = listener
+    try:
+        for active, first in ((0, 1), (3, 2), (1, 64)):
+            ids[:4, 0] = first
+            counts[:4].fill_(active)
+            graph.replay()
+            expected = run()
+            torch.testing.assert_close(output, expected, atol=0, rtol=0)
+    finally:
+        triton.knobs.compilation.listener = previous
+    assert compiles == []

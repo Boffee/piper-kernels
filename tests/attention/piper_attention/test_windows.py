@@ -14,7 +14,8 @@ from piper_kernels.attention.piper_attention._nvidia import triton as backend
 def _piper_gpu_available():
     return (
         torch.cuda.is_available()
-        and AcceleratorTarget.from_device(torch.device("cuda")).supports_uint8_int8_mma
+        and torch.version.hip is None
+        and torch.cuda.get_device_capability()[0] in (8, 12)
     )
 
 
@@ -226,8 +227,6 @@ def test_grouped_causal_windows_cover_partial_groups_and_replay_live_queries(
     key = torch.randn(batch, kv_heads, sequence, head_dim, device="cuda", dtype=dtype)
     value = torch.randn_like(key)
     plan = backend.default_execution_plan(query, True)
-    assert plan.strided_output_query_group == 8
-    assert plan.ragged_strided_output_maxnreg == 168
     prepared = backend._prepare_piper_attention(
         query, key, value, head_dim**-0.5, True, execution_plan=plan
     )

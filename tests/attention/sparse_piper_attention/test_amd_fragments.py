@@ -1,31 +1,25 @@
 """Exact dense/sparse RDNA4 fragments and sparse packed-context lifetime."""
 
-from unittest.mock import Mock
-
 import pytest
 import torch
+import triton
 from _accelerators import rdna4_available
 from lib.sparse_piper import reference_value_storage
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
-from piper_kernels.attention.kernels.piper._amd.fragments import (
-    MMA_LAYOUT,
-    pack_probabilities,
-    pack_scaled_probabilities,
-    pv_tiles,
-    qk_tiles,
-    query_fragments,
-    rescale_numerator,
-)
+from piper_kernels.attention.kernels.piper._amd import fragments as amd_fragments
 from piper_kernels.attention.kernels.sparse_piper.layout import ValueFormat
-from piper_kernels.attention.sparse_piper_attention._amd import gluon as backend
-from piper_kernels.attention.sparse_piper_attention._amd.gluon import bind_context
-from piper_kernels.attention.sparse_piper_attention._prepared import (
-    _prepare_sparse_piper_context_from_quantized,
-    _prepare_sparse_piper_query_from_quantized,
-    _PreparedSparsePiperAttention,
-)
+from piper_kernels.attention.sparse_piper_attention import _prepared
+from piper_kernels.attention.sparse_piper_attention._amd import gluon as amd_gluon
+
+_MMA_LAYOUT = amd_fragments.MMA_LAYOUT
+_pack_probabilities = amd_fragments.pack_probabilities
+_pack_scaled_probabilities = amd_fragments.pack_scaled_probabilities
+_pv_tiles = amd_fragments.pv_tiles
+_qk_tiles = amd_fragments.qk_tiles
+_query_fragments = amd_fragments.query_fragments
+_rescale_numerator = amd_fragments.rescale_numerator
 
 pytestmark = [
     pytest.mark.gpu,
@@ -38,10 +32,10 @@ pytestmark = [
 
 @gluon.jit
 def _pack_probability_kernel(probability_ptr, output_ptr, columns: gl.constexpr):
-    rows = gl.arange(0, 64, gl.SliceLayout(0, gl.SliceLayout(2, MMA_LAYOUT)))
-    cols = gl.arange(0, columns, gl.SliceLayout(0, gl.SliceLayout(1, MMA_LAYOUT)))
+    rows = gl.arange(0, 64, gl.SliceLayout(0, gl.SliceLayout(2, _MMA_LAYOUT)))
+    cols = gl.arange(0, columns, gl.SliceLayout(0, gl.SliceLayout(1, _MMA_LAYOUT)))
     codes = gl.load(probability_ptr + rows[None, :, None] * columns + cols[None, None, :])
-    words = pack_probabilities(codes.to(gl.float32))
+    words = _pack_probabilities(codes.to(gl.float32))
     packed_rows = gl.arange(0, 64, gl.SliceLayout(0, gl.SliceLayout(2, words.type.layout)))
     packed_cols = gl.arange(
         0, columns // 8, gl.SliceLayout(0, gl.SliceLayout(1, words.type.layout))
@@ -103,16 +97,16 @@ def _pack_scaled_probability_kernel(
     columns: gl.constexpr,
     use_active: gl.constexpr,
 ):
-    row_layout: gl.constexpr = gl.SliceLayout(2, MMA_LAYOUT)
+    row_layout: gl.constexpr = gl.SliceLayout(2, _MMA_LAYOUT)
     rows = gl.arange(0, 64, gl.SliceLayout(0, row_layout))
-    cols = gl.arange(0, columns, gl.SliceLayout(0, gl.SliceLayout(1, MMA_LAYOUT)))
+    cols = gl.arange(0, columns, gl.SliceLayout(0, gl.SliceLayout(1, _MMA_LAYOUT)))
     probs = gl.load(probability_ptr + rows[None, :, None] * columns + cols[None, None, :])
     mult = gl.load(multiplier_ptr + cols)[None, :]
     active = None
     if use_active:
         row_active = gl.load(active_ptr + rows) != 0
         active = row_active[None, :, None]
-    words = pack_scaled_probabilities(probs, mult[:, None, :], active)
+    words = _pack_scaled_probabilities(probs, mult[:, None, :], active)
     packed_rows = gl.arange(0, 64, gl.SliceLayout(0, gl.SliceLayout(2, words.type.layout)))
     packed_cols = gl.arange(
         0, columns // 8, gl.SliceLayout(0, gl.SliceLayout(1, words.type.layout))
@@ -202,16 +196,16 @@ def _pv_tiles_probe(
     two_tiles: gl.constexpr,
 ):
     block_m: gl.constexpr = 64
-    rows = gl.arange(0, block_m, gl.SliceLayout(0, gl.SliceLayout(2, MMA_LAYOUT)))
+    rows = gl.arange(0, block_m, gl.SliceLayout(0, gl.SliceLayout(2, _MMA_LAYOUT)))
     columns = gl.arange(
-        0, 128 if two_tiles else 64, gl.SliceLayout(0, gl.SliceLayout(1, MMA_LAYOUT))
+        0, 128 if two_tiles else 64, gl.SliceLayout(0, gl.SliceLayout(1, _MMA_LAYOUT))
     )
     offsets = rows[None, :, None] * 128 + columns[None, None, :]
-    probability = pack_probabilities(gl.load(probability_ptr + offsets).to(gl.float32))
-    features = gl.arange(0, head_dim, gl.SliceLayout(0, gl.SliceLayout(1, MMA_LAYOUT)))
+    probability = _pack_probabilities(gl.load(probability_ptr + offsets).to(gl.float32))
+    features = gl.arange(0, head_dim, gl.SliceLayout(0, gl.SliceLayout(1, _MMA_LAYOUT)))
     offsets = rows[None, :, None] * head_dim + features[None, None, :]
-    block_layout: gl.constexpr = gl.SliceLayout(1, gl.SliceLayout(2, MMA_LAYOUT))
-    result = pv_tiles(
+    block_layout: gl.constexpr = gl.SliceLayout(1, gl.SliceLayout(2, _MMA_LAYOUT))
+    result = _pv_tiles(
         probability,
         value_ptr,
         gl.full([1], start_0 // 64, gl.int32, block_layout),
@@ -292,9 +286,9 @@ def test_pv_tiles_match_exact_reference(starts, values, recurrence, head_dim, tw
 def _qk_probe(
     query_ptr, key_ptr, output_ptr, tile_0, tile_1, head_dim: gl.constexpr, two_tiles: gl.constexpr
 ):
-    block_layout: gl.constexpr = gl.SliceLayout(1, gl.SliceLayout(2, MMA_LAYOUT))
-    query = query_fragments(query_ptr, gl.full([1], 0, gl.int32, block_layout), False, head_dim)
-    result = qk_tiles(
+    block_layout: gl.constexpr = gl.SliceLayout(1, gl.SliceLayout(2, _MMA_LAYOUT))
+    query = _query_fragments(query_ptr, gl.full([1], 0, gl.int32, block_layout), False, head_dim)
+    result = _qk_tiles(
         query,
         key_ptr,
         gl.full([1], tile_0, gl.int32, block_layout),
@@ -303,9 +297,9 @@ def _qk_probe(
         head_dim,
         two_tiles=two_tiles,
     )
-    rows = gl.arange(0, 64, gl.SliceLayout(0, gl.SliceLayout(2, MMA_LAYOUT)))
+    rows = gl.arange(0, 64, gl.SliceLayout(0, gl.SliceLayout(2, _MMA_LAYOUT)))
     width: gl.constexpr = 128 if two_tiles else 64
-    cols = gl.arange(0, width, gl.SliceLayout(0, gl.SliceLayout(1, MMA_LAYOUT)))
+    cols = gl.arange(0, width, gl.SliceLayout(0, gl.SliceLayout(1, _MMA_LAYOUT)))
     gl.store(output_ptr + rows[None, :, None] * width + cols[None, None, :], result)
 
 
@@ -334,12 +328,12 @@ def test_qk_bias_recovers_exact_full_range_int8_products(tiles, values, head_dim
 
 @gluon.jit
 def _rescale_probe(numerator_ptr, weight_ptr, output_ptr, head_dim: gl.constexpr):
-    rows = gl.arange(0, 64, gl.SliceLayout(0, gl.SliceLayout(2, MMA_LAYOUT)))
-    cols = gl.arange(0, head_dim, gl.SliceLayout(0, gl.SliceLayout(1, MMA_LAYOUT)))
+    rows = gl.arange(0, 64, gl.SliceLayout(0, gl.SliceLayout(2, _MMA_LAYOUT)))
+    cols = gl.arange(0, head_dim, gl.SliceLayout(0, gl.SliceLayout(1, _MMA_LAYOUT)))
     offsets = rows[None, :, None] * head_dim + cols[None, None, :]
     numerator = gl.load(numerator_ptr + offsets)
     weight = gl.load(weight_ptr + rows[None, :])
-    gl.store(output_ptr + offsets, rescale_numerator(numerator, weight))
+    gl.store(output_ptr + offsets, _rescale_numerator(numerator, weight))
 
 
 @pytest.mark.parametrize("head_dim", [64, 128])
@@ -372,7 +366,7 @@ def _constant_context(batch, heads, sequence, head_dim=128):
     )
     constants = torch.arange(batch * heads, device="cuda").remainder(127).to(torch.int8)
     value.copy_(constants.view(batch, heads, 1, 1, 1))
-    context = _prepare_sparse_piper_context_from_quantized(
+    context = _prepared._prepare_sparse_piper_context_from_quantized(
         value.view(batch, heads, storage, head_dim),
         torch.ones((batch, heads, tiles), device="cuda"),
         torch.zeros((batch, heads, tiles, 2, head_dim), dtype=torch.int8, device="cuda"),
@@ -387,63 +381,75 @@ def _constant_context(batch, heads, sequence, head_dim=128):
         value_format=ValueFormat.AMD_WMMA,
         logical_sequence_length=sequence,
     )
-    query = _prepare_sparse_piper_query_from_quantized(
+    query = _prepared._prepare_sparse_piper_query_from_quantized(
         torch.zeros((batch, heads, 64, head_dim), dtype=torch.int8, device="cuda"),
         torch.ones((batch, heads, 2), device="cuda"),
         torch.full((batch, 1, heads), sequence // 64 - 1, dtype=torch.uint16, device="cuda"),
         context,
     )
-    return _PreparedSparsePiperAttention(bind_context(context), query), constants.view(
-        batch, heads, 1, 1
-    )
+    return _prepared._PreparedSparsePiperAttention(
+        amd_gluon.bind_context(context), query
+    ), constants.view(batch, heads, 1, 1)
 
 
 @pytest.mark.parametrize("head_dim", [64, 128])
-def test_bound_context_owns_final_value_buffer_and_reuses_parameters(monkeypatch, head_dim):
+def test_bound_context_owns_final_value_buffer_and_reuses_parameters(head_dim):
     prepared, constants = _constant_context(2, 3, 193, head_dim)
     # Warm binding above has compiled parameter preparation. Rebinding can
     # allocate the small scale table, but must not allocate another V tensor.
     before = torch.cuda.memory_allocated()
-    bound = bind_context(prepared.context)
+    bound = amd_gluon.bind_context(prepared.context)
     torch.cuda.synchronize()
     extra = torch.cuda.memory_allocated() - before
     expected_parameters_bytes = prepared.context.key_scale.numel() * 4 * torch.float32.itemsize
     assert expected_parameters_bytes < prepared.context.value.nbytes
     assert extra <= expected_parameters_bytes + 512
     assert bound.context.value is prepared.context.value
-    parameters = Mock(side_effect=AssertionError("parameters rebuilt during a query launch"))
-    monkeypatch.setattr(backend, "prepare_parameters", parameters)
+    launched_kernels: list[str] = []
+
+    def record_launch(metadata: object) -> None:
+        launched_kernels.append(metadata.get()["name"])
+
     output = torch.empty((2, 3, 64, head_dim), dtype=torch.bfloat16, device="cuda")
-    for _ in range(2):
-        prepared.launch(prepared.query, output)
-        torch.testing.assert_close(
-            output, constants.expand_as(output).to(output.dtype), rtol=0, atol=0
-        )
-    parameters.assert_not_called()
-    monkeypatch.undo()
+    triton.knobs.runtime.launch_enter_hook.add(record_launch)
+    try:
+        for _ in range(2):
+            prepared.launch(prepared.query, output)
+            torch.testing.assert_close(
+                output, constants.expand_as(output).to(output.dtype), rtol=0, atol=0
+            )
+    finally:
+        triton.knobs.runtime.launch_enter_hook.remove(record_launch)
+    assert len(launched_kernels) >= 2
+    assert all("prepare_parameters" not in name for name in launched_kernels)
     prepared.context.value.fill_(7)
-    bind_context(prepared.context)(prepared.query, output)
+    amd_gluon.bind_context(prepared.context)(prepared.query, output)
     torch.testing.assert_close(output, torch.full_like(output, 7), rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("invalid", ["output", "range", "coarse"])
-def test_invalid_launch_is_rejected_before_execution(monkeypatch, invalid):
+def test_invalid_launch_is_rejected_before_execution(invalid):
     prepared, _ = _constant_context(1, 1, 64)
-    monkeypatch.setattr(
-        backend,
-        "_sparse_piper_attention_kernel",
-        Mock(side_effect=AssertionError("launched")),
-    )
+    launched_kernels: list[str] = []
+
+    def record_launch(metadata: object) -> None:
+        launched_kernels.append(metadata.get()["name"])
+
     output = torch.empty((1, 1, 64, 128), dtype=torch.bfloat16, device="cuda")
-    if invalid == "output":
-        with pytest.raises(ValueError, match="output must match"):
-            prepared.launch(prepared.query, output.double())
-    elif invalid == "range":
-        with pytest.raises(ValueError, match="query block range"):
-            prepared.launch(prepared.query, output, query_block_count=2)
-    else:
-        with pytest.raises(ValueError, match="supplied together"):
-            prepared.launch(prepared.query, output, coarse_output=output.float())
+    triton.knobs.runtime.launch_enter_hook.add(record_launch)
+    try:
+        if invalid == "output":
+            with pytest.raises(ValueError, match="output must match"):
+                prepared.launch(prepared.query, output.double())
+        elif invalid == "range":
+            with pytest.raises(ValueError, match="query block range"):
+                prepared.launch(prepared.query, output, query_block_count=2)
+        else:
+            with pytest.raises(ValueError, match="supplied together"):
+                prepared.launch(prepared.query, output, coarse_output=output.float())
+    finally:
+        triton.knobs.runtime.launch_enter_hook.remove(record_launch)
+    assert launched_kernels == []
 
 
 @pytest.mark.parametrize("operand", ["query_scale", "key_scale"])
@@ -457,7 +463,7 @@ def test_zero_scales_with_a_routed_partial_tile_are_finite(operand, mixed, head_
     else:
         scale.zero_()
     output = torch.empty((2, 3, 64, head_dim), dtype=torch.bfloat16, device="cuda")
-    bind_context(prepared.context)(prepared.query, output)
+    amd_gluon.bind_context(prepared.context)(prepared.query, output)
     torch.testing.assert_close(output, constants.expand_as(output).to(output.dtype), rtol=0, atol=0)
 
 
@@ -472,5 +478,5 @@ def test_large_batch_local_query_uses_offsets_beyond_signed_int32(batch, head_di
         pytest.skip("requires memory for a >2-GiB INT8 context tensor")
     prepared, constants = _constant_context(batch, heads, sequence, head_dim)
     output = torch.empty((batch, heads, 64, head_dim), dtype=torch.bfloat16, device="cuda")
-    bind_context(prepared.context)(prepared.query, output)
+    amd_gluon.bind_context(prepared.context)(prepared.query, output)
     torch.testing.assert_close(output, constants.expand_as(output).to(output.dtype), rtol=0, atol=0)

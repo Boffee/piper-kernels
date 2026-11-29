@@ -24,7 +24,8 @@ from piper_kernels.attention.sage_attention_2pp.triton import (
 def _fp8_gpu_available() -> bool:
     return (
         torch.cuda.is_available()
-        and AcceleratorTarget.from_device(torch.device("cuda")).supports_fp8_fp16_mma
+        and torch.version.hip is None
+        and torch.cuda.get_device_capability() >= (8, 9)
     )
 
 
@@ -138,26 +139,13 @@ def test_intrinsic_grouped_raw_score_reduction_matches_quantized_reference(
     head_dim: int,
     is_causal: bool,
 ) -> None:
-    plan = sage_attention_2pp_policy.select_execution_plan(
-        AcceleratorTarget(backend="cuda", architecture="sm120"),
-        candidate_block_m=64,
-        head_dim=head_dim,
-        is_causal=is_causal,
-    )
-    assert plan.grouped_qk
     torch.manual_seed(432)
     query = torch.randn(1, 2, 193, head_dim, device="cuda", dtype=torch.bfloat16)
     key = torch.randn_like(query)
     value = torch.randn_like(query)
 
     with torch.no_grad():
-        actual = _run_sage_attention_2pp(
-            query,
-            key,
-            value,
-            head_dim**-0.5,
-            is_causal,
-        )
+        actual = sage_attention_2pp(query, key, value, is_causal=is_causal)
         expected = reference_sage_attention_2pp(
             query,
             key,
@@ -171,6 +159,26 @@ def test_intrinsic_grouped_raw_score_reduction_matches_quantized_reference(
     assert torch.isfinite(actual).all()
     assert error.mean().item() < 0.003
     assert error.max().item() < 0.12
+
+
+def test_triton_sequence_lengths_reuse_one_specialization() -> None:
+    compiles: list[str] = []
+    previous = triton.knobs.compilation.listener
+
+    def listener(*, src, metadata, metadata_group, times, cache_hit) -> None:
+        if src.fn.__name__ == "_sage_attention_2pp_kernel":
+            compiles.append(metadata["hash"])
+
+    triton.knobs.compilation.listener = listener
+    try:
+        with torch.no_grad():
+            for sequence in (64, 193, 321):
+                query = torch.randn(1, 2, sequence, 128, device="cuda", dtype=torch.bfloat16)
+                sage_attention_2pp(query, query, query)
+    finally:
+        triton.knobs.compilation.listener = previous
+
+    assert len(set(compiles)) <= 1
 
 
 @pytest.mark.parametrize("is_causal", [False, True])

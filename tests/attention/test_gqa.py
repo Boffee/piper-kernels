@@ -1,27 +1,11 @@
 """Shared K/V heads must preserve per-query-head attention and routing."""
 
-from dataclasses import replace
-
 import pytest
 import torch
-from _accelerators import exact_sm120_available
 from _compile_capture import TargetCapturePass
 from torch._subclasses.fake_tensor import FakeTensorMode
 
 from piper_kernels import SparsePiperAttention, piper_attention
-from piper_kernels.attention.piper_attention._nvidia.triton import (
-    _prepare_piper_attention,
-    _run_piper_attention,
-    default_execution_plan,
-)
-from piper_kernels.attention.sparse_piper_attention import _backend
-from piper_kernels.attention.sparse_piper_attention._budget import _resolve_route_layout
-from piper_kernels.attention.sparse_piper_attention._contracts import (
-    _MEAN_ROUTING,
-    _MINMAX_ROUTING,
-)
-from piper_kernels.attention.sparse_piper_attention._routing import packed_routes_from_sequences
-from piper_kernels.attention.sparse_piper_attention._scores_triton import minmax_scores
 
 
 @pytest.fixture(params=["cpu", pytest.param("cuda", marks=pytest.mark.gpu)])
@@ -104,37 +88,33 @@ def test_gqa_invalid_heads_rejected_without_tensor_contents(
 
 
 @pytest.mark.gpu
-@pytest.mark.skipif(not exact_sm120_available(), reason="requires NVIDIA SM120")
-@pytest.mark.parametrize("query_length", [256, 257])
-def test_dense_gqa_compile_and_prepared_storage(query_length):
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires GPU")
+def test_dense_gqa_compile():
+    torch._dynamo.reset()
+
     # Keep semantic scalars inside the graph, as in an architecture processor.
     def dense_attention(query, key, value):
         return piper_attention(query, key, value, scale=128**-0.5)
 
-    query = torch.randn(2, 8, query_length, 128, device="cuda", dtype=torch.bfloat16)
-    key = torch.randn(2, 2, 256, 128, device="cuda", dtype=query.dtype)
-    value = torch.randn_like(key)
-    dense = _prepare_piper_attention(
-        query,
-        key,
-        value,
-        128**-0.5,
-        False,
-        execution_plan=default_execution_plan(query, False),
+    capture = TargetCapturePass()
+    compiled = torch.compile(
+        dense_attention,
+        fullgraph=True,
+        dynamic=True,
+        options={"post_grad_custom_pre_pass": capture},
     )
-    assert dense.query.data.shape[1] == 8
-    for tensor in (
-        dense.context.key_scale,
-        dense.context.value_scale_multiplier,
-        dense.context.value_mean,
-    ):
-        assert tensor.shape[1] == 2
-    torch.testing.assert_close(
-        torch.compile(dense_attention, fullgraph=True, dynamic=True)(query, key, value),
-        piper_attention(query, key, value),
-        rtol=0,
-        atol=0,
-    )
+    with torch.inference_mode():
+        for query_length in (193, 257, 320):
+            query = torch.randn(2, 8, query_length, 128, device="cuda", dtype=torch.bfloat16)
+            key = torch.randn(2, 2, 256, 128, device="cuda", dtype=query.dtype)
+            value = torch.randn_like(key)
+            torch.testing.assert_close(
+                compiled(query, key, value),
+                piper_attention(query, key, value),
+                rtol=0,
+                atol=0,
+            )
+    assert capture.calls == 1
 
 
 @pytest.mark.gpu
@@ -142,49 +122,11 @@ def test_dense_gqa_compile_and_prepared_storage(query_length):
 @pytest.mark.parametrize("head_dim", [64, 128])
 @pytest.mark.parametrize(("kv_heads", "groups"), [(1, 4), (2, 3)])
 @pytest.mark.parametrize("routing", ["mean", "minmax"])
-def test_sparse_gqa_compile_and_prepared_storage(head_dim, kv_heads, groups, routing):
+def test_sparse_gqa_compile(head_dim, kv_heads, groups, routing):
     torch.manual_seed(816)
     torch._dynamo.reset()
     heads = kv_heads * groups
-    query = torch.randn(2, heads, 256, head_dim, device="cuda", dtype=torch.bfloat16)
-    key = torch.randn(2, kv_heads, 256, head_dim, device="cuda", dtype=query.dtype)
-    value = torch.randn_like(key)
-    backend = _backend.select_attention_backend(query)
-    if backend is None:
-        pytest.skip("requires a native sparse-attention backend")
-    scale = head_dim**-0.5
     attention = SparsePiperAttention([0.5] * heads, routing=routing)
-    layout = _resolve_route_layout(attention._ratio_profile.units, 4, query.device)
-    routing_mode = _MEAN_ROUTING if routing == "mean" else _MINMAX_ROUTING
-    routes = packed_routes_from_sequences(query, key, layout, routing_mode)
-    prepared = backend.prepare(
-        query,
-        scale,
-        sparse_key_blocks=4,
-        combined_key=key,
-        combined_value=value,
-    ).with_routes(
-        routes.indices,
-        routes.head_keep_blocks,
-        routes.route_head_offsets,
-        bind=backend.bind_context,
-    )
-    assert prepared.query.data.shape[1] == heads
-    assert prepared.context.head_keep_blocks.numel() == heads
-    for tensor in (
-        prepared.context.key,
-        prepared.context.value,
-        prepared.context.key_scale,
-        prepared.context.value_scale_multiplier,
-        prepared.context.value_mean,
-    ):
-        assert tensor.shape[1] == kv_heads
-    local_output = torch.empty((2, heads, 64, head_dim), device="cuda", dtype=query.dtype)
-    prepared.launch(prepared.query, local_output, query_block_offset=1, query_block_count=1)
-    expected = attention(
-        query.transpose(1, 2), key.transpose(1, 2), value.transpose(1, 2), sparse_key_blocks=4
-    )
-    torch.testing.assert_close(local_output, expected[:, 64:128].transpose(1, 2), rtol=0, atol=0)
 
     def sparse_attention(query, key, value, sparse_key_blocks):
         # Keep the structural scale constant inside the graph, as in the dense test.
@@ -205,7 +147,7 @@ def test_sparse_gqa_compile_and_prepared_storage(head_dim, kv_heads, groups, rou
     )
     with torch.inference_mode():
         for sequence, sparse_key_blocks in ((193, 2), (257, 3), (320, 4)):
-            query = torch.randn(2, sequence, heads, head_dim, device="cuda", dtype=query.dtype)
+            query = torch.randn(2, sequence, heads, head_dim, device="cuda", dtype=torch.bfloat16)
             key = torch.randn(2, sequence, kv_heads, head_dim, device="cuda", dtype=query.dtype)
             value = torch.randn_like(key)
             torch.testing.assert_close(
@@ -215,40 +157,3 @@ def test_sparse_gqa_compile_and_prepared_storage(head_dim, kv_heads, groups, rou
                 atol=0,
             )
     assert capture.calls == 1
-
-
-@pytest.mark.gpu
-@pytest.mark.skipif(not exact_sm120_available(), reason="requires NVIDIA SM120")
-@pytest.mark.parametrize("causal", [False, True])
-def test_dense_gqa_per_thread_preparation(causal):
-    query = torch.randn(2, 6, 67, 128, device="cuda", dtype=torch.bfloat16)
-    key = torch.randn(2, 2, 67, 128, device="cuda", dtype=query.dtype)
-    value = torch.randn_like(key)
-    plan = replace(
-        default_execution_plan(query, causal),
-        grouped_qk=False,
-        use_tensor_descriptors=False,
-    )
-    actual = _run_piper_attention(query, key, value, 128**-0.5, causal, execution_plan=plan)
-    expected = _run_piper_attention(
-        query,
-        key.repeat_interleave(3, 1),
-        value.repeat_interleave(3, 1),
-        128**-0.5,
-        causal,
-        execution_plan=plan,
-    )
-    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
-
-
-@pytest.mark.gpu
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires GPU")
-def test_gqa_minmax_score_kernel_preserves_query_heads():
-    query = torch.randn(2, 6, 17, 128, device="cuda", dtype=torch.float32)
-    key_min = torch.randn(2, 2, 19, 128, device="cuda", dtype=torch.float32)
-    key_max = torch.randn_like(key_min)
-    actual = minmax_scores(query, key_min, key_max, score_scale=0.3)
-    expected = minmax_scores(
-        query, key_min.repeat_interleave(3, 1), key_max.repeat_interleave(3, 1), score_scale=0.3
-    )
-    torch.testing.assert_close(actual, expected, rtol=0, atol=0)

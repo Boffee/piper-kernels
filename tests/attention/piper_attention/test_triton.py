@@ -36,7 +36,8 @@ default_execution_plan = _backend.default_execution_plan
 def _piper_gpu_available() -> bool:
     return (
         torch.cuda.is_available()
-        and AcceleratorTarget.from_device(torch.device("cuda")).supports_uint8_int8_mma
+        and torch.version.hip is None
+        and torch.cuda.get_device_capability()[0] in (8, 12)
     )
 
 
@@ -364,6 +365,7 @@ def _sm89_plans(
         (1, 2, 2, 63, 63),
         (1, 2, 2, 64, 64),
         (1, 2, 2, 193, 193),
+        (2, 6, 2, 67, 67),
         (2, 4, 1, 320, 320),
         (1, 2, 2, 129, 65),
         (1, 2, 2, 300, 1100),
@@ -416,6 +418,28 @@ def test_gluon_ragged_lengths_reuse_one_specialization() -> None:
                 key = torch.randn(1, 2, key_length, 64, device="cuda", dtype=torch.bfloat16)
                 gluon_plan, _ = _sm89_plans(query, True)
                 _run_piper_attention(query, key, key, 0.125, True, execution_plan=gluon_plan)
+    finally:
+        triton.knobs.compilation.listener = previous
+
+    assert len(set(compiles)) <= 1
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not _piper_gpu_available(), reason="requires NVIDIA mixed-sign MMA")
+def test_triton_sequence_lengths_reuse_one_specialization() -> None:
+    compiles: list[str] = []
+    previous = triton.knobs.compilation.listener
+
+    def listener(*, src, metadata, metadata_group, times, cache_hit) -> None:
+        if src.fn.__name__ in ("_piper_attention_kernel", "_dense_piper_attention_kernel"):
+            compiles.append(metadata["hash"])
+
+    triton.knobs.compilation.listener = listener
+    try:
+        with torch.no_grad():
+            for sequence in (65, 193, 257):
+                query = torch.randn(1, 2, sequence, 128, device="cuda", dtype=torch.bfloat16)
+                piper_attention(query, query, query)
     finally:
         triton.knobs.compilation.listener = previous
 
@@ -872,9 +896,7 @@ def test_ragged_query_tail_falls_back_to_masked_pointer_load() -> None:
 @pytest.mark.parametrize("head_dim", [64, 128])
 @pytest.mark.parametrize("is_causal", [False, True])
 @pytest.mark.parametrize("kernel_name", ["triton", "gluon"])
-def test_one_launch_covers_all_query_rows(
-    monkeypatch, query_length, head_dim, is_causal, kernel_name
-) -> None:
+def test_one_launch_covers_all_query_rows(query_length, head_dim, is_causal, kernel_name) -> None:
     torch.manual_seed(419)
     # Projection-style strides, two batches, and grouped K/V catch tail offsets
     # that would otherwise alias the next head or batch.
@@ -893,10 +915,8 @@ def test_one_launch_covers_all_query_rows(
     # Each kernel family is checked on every GPU; SM89 selects the Gluon kernel.
     if kernel_name == "gluon":
         plan, _ = _sm89_plans(query, is_causal)
-        module, attribute = _gluon_async_copy, "_dense_piper_attention_kernel"
     else:
         plan = _triton_plan(query, is_causal)
-        module, attribute = _backend, "_piper_attention_kernel"
     prepared = _prepare_piper_attention(
         query, key, value, head_dim**-0.5, is_causal, execution_plan=plan
     )
@@ -904,25 +924,30 @@ def test_one_launch_covers_all_query_rows(
     output = guarded[16:-16].view(query.shape)
     output.fill_(float("nan"))
     prepared = replace(prepared, output=output)
-    launches = []
-    kernel = getattr(module, attribute)
+    launches: list[str] = []
 
-    class CountedKernel:
-        def __getitem__(self, grid):
-            launches.append(grid)
-            return kernel[grid]
+    def _record_launch(metadata) -> None:
+        data = metadata.get()
+        if isinstance(data, dict) and data.get("name") in (
+            "_piper_attention_kernel",
+            "_dense_piper_attention_kernel",
+        ):
+            launches.append(str(data["name"]))
 
-    monkeypatch.setattr(module, attribute, CountedKernel())
-    with torch.no_grad():
-        actual = _launch_piper_attention(prepared)
-        expected = reference_piper_attention(
-            query,
-            key,
-            value,
-            head_dim**-0.5,
-            is_causal,
-            qk_quantization="per_warp" if plan.grouped_qk else "per_thread",
-        )
+    triton.knobs.runtime.launch_enter_hook.add(_record_launch)
+    try:
+        with torch.no_grad():
+            actual = _launch_piper_attention(prepared)
+            expected = reference_piper_attention(
+                query,
+                key,
+                value,
+                head_dim**-0.5,
+                is_causal,
+                qk_quantization="per_warp" if plan.grouped_qk else "per_thread",
+            )
+    finally:
+        triton.knobs.runtime.launch_enter_hook.remove(_record_launch)
     assert len(launches) == 1
     assert torch.isfinite(actual).all()
     assert torch.all(guarded[:16] == 7.0)
@@ -935,9 +960,7 @@ def test_one_launch_covers_all_query_rows(
 @pytest.mark.parametrize("head_dim", [64, 128])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("is_causal", [False, True])
-def test_context_reused_with_new_queries_and_caller_outputs(
-    monkeypatch, head_dim, dtype, is_causal
-) -> None:
+def test_context_reused_with_new_queries_and_caller_outputs(head_dim, dtype, is_causal) -> None:
     torch.manual_seed(421)
     key_length = 193
     key = torch.randn(2, key_length, 2, head_dim, device="cuda", dtype=dtype).transpose(1, 2)
@@ -958,25 +981,30 @@ def test_context_reused_with_new_queries_and_caller_outputs(
         context = _backend._prepare_piper_context(
             key, value, is_causal=is_causal, execution_plan=plan
         )
+        launched: list[str] = []
 
-        def unexpected_kv_preparation(*args, **kwargs):
-            pytest.fail("query preparation and launch must reuse the prepared K/V context")
+        def _record_launch(metadata) -> None:
+            data = metadata.get()
+            if isinstance(data, dict) and "name" in data:
+                launched.append(str(data["name"]))
 
-        monkeypatch.setattr(
-            _backend._quantization, "prepare_chunk_centered_key", unexpected_kv_preparation
+        triton.knobs.runtime.launch_enter_hook.add(_record_launch)
+        try:
+            for query, reference in zip(queries, expected, strict=True):
+                prepared_query = _backend._prepare_piper_query(query, scale, execution_plan=plan)
+                guarded = torch.full((query.numel() + 32,), 7.0, device=query.device, dtype=dtype)
+                output = guarded[16:-16].view(query.shape)
+                actual = _backend._launch_piper_attention_into(context, prepared_query, output)
+                assert actual is output
+                torch.testing.assert_close(actual, reference, atol=0, rtol=0)
+                assert torch.all(guarded[:16] == 7.0)
+                assert torch.all(guarded[-16:] == 7.0)
+        finally:
+            triton.knobs.runtime.launch_enter_hook.remove(_record_launch)
+
+        assert all("key" not in name and "value" not in name for name in launched), (
+            f"unexpected KV preparation launches: {launched}"
         )
-        monkeypatch.setattr(
-            _backend._quantization, "prepare_chunk_centered_value", unexpected_kv_preparation
-        )
-        for query, reference in zip(queries, expected, strict=True):
-            prepared_query = _backend._prepare_piper_query(query, scale, execution_plan=plan)
-            guarded = torch.full((query.numel() + 32,), 7.0, device=query.device, dtype=dtype)
-            output = guarded[16:-16].view(query.shape)
-            actual = _backend._launch_piper_attention_into(context, prepared_query, output)
-            assert actual is output
-            torch.testing.assert_close(actual, reference, atol=0, rtol=0)
-            assert torch.all(guarded[:16] == 7.0)
-            assert torch.all(guarded[-16:] == 7.0)
 
 
 @pytest.mark.parametrize("head_dim", [64, 128])
@@ -1052,7 +1080,7 @@ def test_explicit_execution_plan_runs_native_loop_controls() -> None:
 @pytest.mark.parametrize("causal", [False, True])
 @pytest.mark.parametrize("contents", ["random", "zeros", "constant"])
 def test_d64_public_descriptor_path_matches_pointer_preparation_and_graph_replay(
-    monkeypatch, dtype, causal, contents
+    dtype, causal, contents
 ) -> None:
     torch.manual_seed(763)
     key_rows = 4097
@@ -1067,20 +1095,32 @@ def test_d64_public_descriptor_path_matches_pointer_preparation_and_graph_replay
 
     plan = default_execution_plan(query, causal, key_length=key_rows)
     pointer_plan = replace(plan, use_tensor_descriptors=False, num_stages=3)
-    descriptor_calls = []
-    make_descriptors = _backend._make_key_value_descriptors
+    launched_functions: list[int] = []
 
-    def descriptors(*args, **kwargs):
-        descriptor_calls.append(args[0].shape)
-        return make_descriptors(*args, **kwargs)
+    def record_attention_kernel(metadata: object) -> None:
+        info = metadata.get()
+        if info["name"] == "_piper_attention_kernel":
+            launched_functions.append(info["function"])
 
-    monkeypatch.setattr(_backend, "_make_key_value_descriptors", descriptors)
     with torch.no_grad():
-        expected = _run_piper_attention(
-            query, key, value, 64**-0.5, causal, execution_plan=pointer_plan
-        )
-        actual = piper_attention(query, key, value, is_causal=causal)
-        assert descriptor_calls == [(2, 2, 4160, 64)]
+        triton.knobs.runtime.launch_enter_hook.add(record_attention_kernel)
+        try:
+            expected = _run_piper_attention(
+                query, key, value, 64**-0.5, causal, execution_plan=pointer_plan
+            )
+            assert len(launched_functions) == 1
+            actual = piper_attention(query, key, value, is_causal=causal)
+            assert len(launched_functions) == 2
+        finally:
+            triton.knobs.runtime.launch_enter_hook.remove(record_attention_kernel)
+        kernel_cache = _backend._piper_attention_kernel.device_caches[torch.cuda.current_device()][
+            0
+        ]
+        ptx_by_function = {
+            compiled.function: compiled.asm["ptx"] for compiled in kernel_cache.values()
+        }
+        assert "cp.async.bulk.tensor" not in ptx_by_function[launched_functions[0]]
+        assert "cp.async.bulk.tensor" in ptx_by_function[launched_functions[1]]
         torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
         graph = torch.cuda.CUDAGraph()
