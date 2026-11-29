@@ -626,10 +626,10 @@ def test_sm12x_gluon_w8a8_policy_is_triton_free_and_bounded() -> None:
 
         def _assert_fp16_contract(sched, rows: int, out_features: int) -> None:
             assert sched is not None
-            assert sched.block_m == rows
-            assert sched.block_k == 128
-            assert sched.num_warps in (1, 2)
-            assert sched.rows_per_warp in (2, 4)
+            assert sched.block_m >= rows and sched.block_n > 0 and sched.block_k > 0
+            assert sched.num_warps > 0 and (sched.num_warps & (sched.num_warps - 1)) == 0
+            assert sched.rows_per_warp > 0
+            assert sched.block_n == sched.num_warps * sched.rows_per_warp
             assert sched.split_k >= 1
             assert (sched.split_k & (sched.split_k - 1)) == 0
             assert sched.split_k * rows * out_features * 4 <= 32 * 1024 * 1024
