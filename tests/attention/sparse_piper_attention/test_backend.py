@@ -17,6 +17,7 @@ from _accelerators import (
     sparse_piper_native_available,
 )
 from torch._subclasses.fake_tensor import FakeTensorMode
+from torch.nn.attention import SDPBackend, sdpa_kernel
 
 from piper_kernels import SparsePiperAttention
 from piper_kernels._triton.targets import AcceleratorTarget
@@ -129,9 +130,11 @@ def test_unsupported_attention_uses_reference_without_native_preparation(monkeyp
     with forbid_triton_driver("CPU sparse fallback must not launch Triton"):
         full = SparsePiperAttention((1.0,))(query, key, value, sparse_key_blocks=2)
         sparse = SparsePiperAttention((0.5,))(query, key, value, sparse_key_blocks=2)
-    sdpa = torch.nn.functional.scaled_dot_product_attention(
-        query.transpose(1, 2), key.transpose(1, 2), value.transpose(1, 2)
-    ).transpose(1, 2)
+    # The math oracle avoids native BF16 CPU SDPA crashes on Windows runners.
+    with sdpa_kernel(SDPBackend.MATH):
+        sdpa = torch.nn.functional.scaled_dot_product_attention(
+            query.transpose(1, 2), key.transpose(1, 2), value.transpose(1, 2)
+        ).transpose(1, 2)
     assert full.shape == query.shape
     assert full.dtype == query.dtype
     assert full.is_contiguous()
