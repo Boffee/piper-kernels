@@ -1081,6 +1081,8 @@ def _run_prefill_int8_proj(
     compiler_options: dict[str, object],
     accumulator_seed: int,
     gluon_schedule: Rdna4MoeGluonW8A8Schedule | None = None,
+    top_k: int = 1,
+    gather_free: bool = False,
 ) -> None:
     w = ctx.weights
     qdata = w.down_qdata if is_down else w.up_gate_qdata
@@ -1105,6 +1107,8 @@ def _run_prefill_int8_proj(
                 out_features % schedule.block_n == 0 and in_features % schedule.block_k == 0
             ),
             accumulator_seed=accumulator_seed,
+            top_k=top_k,
+            gather_free=gather_free,
         )
         return
 
@@ -1200,6 +1204,8 @@ def _run_prefill_int8_proj(
                 n_start=n_start,
                 n_rows=n_rows,
                 slot_window=True,
+                top_k=top_k,
+                gather_free=gather_free,
             )
 
 
@@ -1222,7 +1228,7 @@ def _run_int8_prefill_chunk(
         num_slots=ctx.num_slots,
         active_slots_hint=ctx.active_slots_hint,
     )
-    compiler_options = amd_compiler_workarounds.lds_only_fence_options(schedule.lds_only_fences)
+    compiler_options = _int8_triton.int8_prefill_compiler_options(schedule)
     bucket_block_m = schedule.block_m
     up_block_n = down_block_n = schedule.block_n
     up_gluon: Rdna4MoeGluonW8A8Schedule | None = None
@@ -1279,7 +1285,11 @@ def _run_int8_prefill_chunk(
         expected_tiles * triton.cdiv(ctx.hidden_size, down_block_n),
     )
 
+    gather_up_free = up_gluon is None
+
     def _gather(buckets: PrefillBuckets) -> tuple[torch.Tensor, torch.Tensor]:
+        if gather_up_free:
+            return input_q_chunk, input_s_chunk
         x_compact = torch.empty((num_pairs, ctx.hidden_size), device=device, dtype=torch.int8)
         x_scale_compact = torch.empty((num_pairs,), device=device, dtype=torch.float32)
         _launch_moe_prefill_gather(
@@ -1308,6 +1318,8 @@ def _run_int8_prefill_chunk(
             compiler_options=compiler_options,
             accumulator_seed=up_seed,
             gluon_schedule=up_gluon,
+            top_k=top_k,
+            gather_free=gather_up_free,
         )
 
     def _activate(mid: torch.Tensor, buckets: PrefillBuckets) -> tuple[torch.Tensor, torch.Tensor]:
@@ -1452,6 +1464,7 @@ def _dispatch_int8_moe(
         up_gate_out=ctx.up_gate_out,
         logical_elem_bytes=out_2d.element_size(),
         group_size=ctx.weights.group_size,
+        gather_up=False,
     )
     regime, chunk_rows = _schedule.select_moe_execution_regime(rows, top_k, bytes_per_pair)
 
@@ -1827,6 +1840,7 @@ def _dispatch_trellis_moe(
         up_gate_out=ctx.up_gate_out,
         logical_elem_bytes=out_2d.element_size(),
         group_size=w.group_size,
+        gather_up=ctx.target.is_amd_hip and w.up_gate_row_widths is None,
     )
     regime, chunk_rows = _schedule.select_moe_execution_regime(rows, top_k, bytes_per_pair)
 

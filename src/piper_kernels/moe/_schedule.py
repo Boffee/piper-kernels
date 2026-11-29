@@ -35,7 +35,7 @@ BATCH_BLOCK_M = 16
 BATCH_MAX_ROWS = 16
 BUCKET_MAX_PAIRS = 1024
 
-PREFILL_WORKSPACE_BYTES = 256 * 1024 * 1024
+PREFILL_WORKSPACE_BYTES = 512 * 1024 * 1024
 PREFILL_MAX_PAIRS = 65_535
 PREFILL_BUCKET_BLOCK_P = 256
 PREFILL_GATHER_BLOCK_K = 256
@@ -137,6 +137,7 @@ class Int8PrefillSchedule:
     num_warps: int
     num_stages: int
     lds_only_fences: bool = False
+    use_iterative_ilp: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -188,28 +189,27 @@ def prefill_bytes_per_pair(
     logical_elem_bytes: int,
     group_size: int,
     is_nvfp4_w4a4: bool = False,
+    gather_up: bool = True,
 ) -> int:
-    """Estimate temporary workspace bytes required per routed `(token, k)` pair."""
+    """Estimate peak-live temporary workspace bytes required per routed `(token, k)` pair."""
     if is_nvfp4_w4a4:
-        return (
-            hidden_size // 2
-            + hidden_size // 16
-            + 4
-            + up_gate_out * logical_elem_bytes
-            + intermediate_size // 2
-            + intermediate_size // 16
-            + 4
-            + hidden_size * 4
-        )
+        up_in = hidden_size // 2 + hidden_size // 16 + 4
+        mid = up_gate_out * logical_elem_bytes
+        act = intermediate_size // 2 + intermediate_size // 16 + 4
+        down = hidden_size * 4
+        return max(up_in + mid, mid + act, act + down)
     if is_int8:
-        return hidden_size + up_gate_out * logical_elem_bytes + intermediate_size + hidden_size * 4
+        up_in = (hidden_size + 4) if gather_up else 0
+        mid = up_gate_out * logical_elem_bytes
+        act = intermediate_size + 4
+        down = hidden_size * 4
+        return max(up_in + mid, mid + act, act + down)
     active_elem_bytes = 4 if group_size > 0 else logical_elem_bytes
-    return (
-        hidden_size * active_elem_bytes
-        + up_gate_out * 4
-        + intermediate_size * active_elem_bytes
-        + hidden_size * 4
-    )
+    up_in = hidden_size * active_elem_bytes
+    mid = up_gate_out * 4
+    act = intermediate_size * active_elem_bytes
+    down = hidden_size * 4
+    return max(up_in + mid, mid + act, act + down)
 
 
 def select_prefill_chunk_rows(rows: int, top_k: int, bytes_per_pair: int) -> int:

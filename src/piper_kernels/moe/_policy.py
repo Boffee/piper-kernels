@@ -27,6 +27,14 @@ def select_int8_prefill_schedule(
     active_slots_hint: int,
 ) -> _schedule.Int8PrefillSchedule:
     """Resolve the INT8 grouped prefill schedule for ``target``."""
+    if target.is_amd_hip:
+        return _amd_policy.select_int8_prefill_schedule(
+            target,
+            chunk_rows=chunk_rows,
+            top_k=top_k,
+            num_slots=num_slots,
+            active_slots_hint=active_slots_hint,
+        )
     return _schedule.build_int8_prefill_schedule(
         select_int8_launch_schedule(target),
         chunk_rows=chunk_rows,

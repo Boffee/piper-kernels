@@ -281,6 +281,22 @@ def _compile_int8_activate_quant(
     )
 
 
+def _compile_prefill_gather(
+    cfg: _CompileConfig, *, gather_ty: str, is_int8: bool
+) -> triton.compiler.CompiledKernel:
+    return _compile_kernel(
+        cfg,
+        _routing_triton.moe_prefill_gather_kernel,
+        constexprs={"block_k": _schedule.PREFILL_GATHER_BLOCK_K, "has_scale": is_int8},
+        overrides={
+            "input_ptr": gather_ty,
+            "input_scale_ptr": _opt_ptr(is_int8, "*fp32"),
+            "out_ptr": gather_ty,
+            "out_scale_ptr": _opt_ptr(is_int8, "*fp32"),
+        },
+    )
+
+
 def _compile_prefill_utilities(
     cfg: _CompileConfig,
     *,
@@ -307,22 +323,15 @@ def _compile_prefill_utilities(
         "weighted_reduce": _compile_reduce(cfg, weighted=True, is_int8=False, use_compact_map=True),
     }
     if include_gather:
-        compiled["gather"] = _compile_kernel(
-            cfg,
-            _routing_triton.moe_prefill_gather_kernel,
-            constexprs={"block_k": _schedule.PREFILL_GATHER_BLOCK_K, "has_scale": is_int8},
-            overrides={
-                "input_ptr": gather_ty,
-                "input_scale_ptr": _opt_ptr(is_int8, "*fp32"),
-                "out_ptr": gather_ty,
-                "out_scale_ptr": _opt_ptr(is_int8, "*fp32"),
-            },
-        )
+        compiled["gather"] = _compile_prefill_gather(cfg, gather_ty=gather_ty, is_int8=is_int8)
     return compiled
 
 
 def _compile_int8_prefill(
-    cfg: _CompileConfig, chunk_rows: int, *, slot_window: bool = False
+    cfg: _CompileConfig,
+    chunk_rows: int,
+    *,
+    slot_window: bool = False,
 ) -> dict[str, triton.compiler.CompiledKernel]:
     sched = _policy.select_int8_prefill_schedule(
         cfg.accel,
@@ -334,7 +343,7 @@ def _compile_int8_prefill(
     opts: dict[str, object] = {
         "num_stages": sched.num_stages,
         "num_warps": sched.num_warps,
-        **amd_compiler_workarounds.lds_only_fence_options(sched.lds_only_fences),
+        **_int8_triton.int8_prefill_compiler_options(sched),
     }
     expected_tiles = _schedule.expected_bucket_tiles(
         chunk_rows * cfg.top_k,
@@ -350,14 +359,23 @@ def _compile_int8_prefill(
         "group_m": _schedule.PREFILL_GROUP_M,
         "slot_window": slot_window,
     }
-    compiled = _compile_prefill_utilities(cfg, gather_ty="*i8", is_int8=True, block_m=sched.block_m)
+    compiled = _compile_prefill_utilities(
+        cfg,
+        gather_ty="*i8",
+        is_int8=True,
+        block_m=sched.block_m,
+        include_gather=False,
+    )
     compiled["int8_activate_quant"] = _compile_int8_activate_quant(cfg, use_compact_map=True)
-    for key, out_ty, out_f, in_f in (
-        ("int8_grouped_up", cfg.out_ty, cfg.up_gate_out, cfg.hidden_size),
-        ("int8_grouped_down", "*fp32", cfg.hidden_size, cfg.intermediate_size),
+    for key, out_ty, out_f, in_f, gather_free in (
+        ("int8_grouped_up", cfg.out_ty, cfg.up_gate_out, cfg.hidden_size, True),
+        ("int8_grouped_down", "*fp32", cfg.hidden_size, cfg.intermediate_size, False),
     ):
         seed = rdna4_int8_accumulator_seed(
             cfg.accel, in_f, expected_tiles * triton.cdiv(out_f, sched.block_n)
+        )
+        div16_ints = tuple(
+            name for name, dim in (("out_features", out_f), ("in_features", in_f)) if dim % 16 == 0
         )
         compiled[key] = _compile_kernel(
             cfg,
@@ -366,9 +384,17 @@ def _compile_int8_prefill(
                 **base_const,
                 "aligned_nk": out_f % sched.block_n == 0 and in_f % sched.block_k == 0,
                 "accumulator_seed": seed,
+                "gather_free": gather_free,
             },
-            overrides={"input_ptr": "*i8", "weight_ptr": "*i8", "output_ptr": out_ty},
+            overrides={
+                "input_ptr": "*i8",
+                "weight_ptr": "*i8",
+                "compact_to_pair_ptr": _opt_ptr(gather_free, "*i32"),
+                "output_ptr": out_ty,
+            },
             options=opts,
+            div16_ints=div16_ints,
+            align_ptrs=True,
         )
     return compiled
 
@@ -774,6 +800,7 @@ def _compile_trellis_prefill(
             batched=True,
         )
         if gluon_plan.up_schedule is not None:
+            compiled["gather"] = _compile_prefill_gather(cfg, gather_ty="*i8", is_int8=True)
             compiled["trellis_gluon_w8a8_up"] = _amd_gluon.compile_moe_gluon_w8a8(
                 cfg.target,
                 schedule=gluon_plan.up_schedule,
@@ -981,6 +1008,8 @@ def _dispatch_compile(cfg: _CompileConfig) -> dict[str, triton.compiler.Compiled
         logical_elem_bytes=cfg.logical_dtype.itemsize,
         group_size=cfg.group_size,
         is_nvfp4_w4a4=is_nvfp4_w4a4,
+        gather_up=(is_trellis and cfg.accel.is_amd_hip and not cfg.variable_rows)
+        or not has_int8_backend,
     )
     regime, chunk_rows = _schedule.select_moe_execution_regime(cfg.rows, cfg.top_k, bytes_per_pair)
 

@@ -106,6 +106,18 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- `piper_kernels.moe` (AMD RDNA4 `ConvRotInt8` and 2-step `ConvRotTrellis` prefill): switched
+  prefill chunking to a `512 MiB` peak-live workspace budget, added zero-spill 3-tier RDNA4
+  grouped-GEMM scheduling (`gfx1200`/`gfx1201`), and eliminated redundant up/gate token
+  gathers when running the shared INT8 grouped GEMM. Measured `1.01x–2.96x` faster cold-L2
+  `ConvRotInt8` prefill (up to `168.6 TF` end-to-end across uniform and skewed routing) and
+  `1.05x–2.09x` faster `ConvRotTrellis` uniform high-batch (`M = 2048, 4096`) and variable-row
+  (`M = 1024..4096`, `0.99x` noise-neutral at `M = 512`) prefill on RX 9070 XT while keeping
+  bit-exact (`torch.equal`) Trellis/INT8 parity. Verified live on dual AMD Radeon RX 9070 XT
+  (`gfx1201`), CPU/`meta`, and offline zero-spill compilation across
+  `gfx942`/`gfx1100`/`gfx1151`/`gfx1201` and `sm80`/`sm86`/`sm89`/`sm120`/`sm121`; live NVIDIA
+  CUDA, live `gfx1200`, non-RDNA4 AMD GPUs, multi-GPU NCCL, and Windows remain unexercised
+  locally.
 - `piper_kernels.linear.convrot.trellis` and `piper_kernels.moe` (AMD RDNA4 Gluon W8A8):
   vectorized activation loads in shared `gluon_w8a8_tile_matmul` to `global_load_b64`, split
   INT8 decoding to IEEE-754 `0x4b400000` rounding for RDNA4 VOPD dual-issue while keeping exact
