@@ -1,4 +1,4 @@
-"""Tests for decoding trellis-coded storage into ConvRot INT8 weights."""
+"""Tests for transcoding ConvRotTrellisTensor storage into ConvRotInt8Tensor weights."""
 
 import pytest
 import torch
@@ -6,6 +6,7 @@ import torch
 from piper_kernels.trellis import TrellisLayout, TrellisStorage
 from piper_kernels.trellis._reference import decode_reference
 from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
+from piper_kernels.weights.convrot.trellis import ConvRotTrellisTensor
 
 _gpu = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA or ROCm")
 _nvidia = pytest.mark.skipif(
@@ -32,17 +33,42 @@ def _cuda(storage: tuple[torch.Tensor, ...]) -> list[torch.Tensor]:
     return [tensor.cuda() for tensor in storage]
 
 
+def _transcode_trellis(
+    bitstreams: torch.Tensor,
+    block_scales: torch.Tensor,
+    scale: torch.Tensor,
+    *,
+    block_size: int,
+    group_size: int,
+    logical_dtype: torch.dtype = torch.bfloat16,
+    row_widths: torch.Tensor | None = None,
+) -> ConvRotInt8Tensor:
+    trellis = ConvRotTrellisTensor.from_quantized(
+        bitstreams,
+        block_scales,
+        scale,
+        block_size=block_size,
+        group_size=group_size,
+        logical_dtype=logical_dtype,
+        row_widths=row_widths,
+    )
+    target = trellis.empty_active(ConvRotInt8Tensor, device=trellis.device)
+    assert isinstance(target, ConvRotInt8Tensor)
+    trellis.transcode_into(target)
+    return target
+
+
 @pytest.mark.gpu
 @_gpu
 @pytest.mark.parametrize(
     "layout", [TrellisLayout(256, 512), _LAYOUT, TrellisLayout(224, 768)], ids=str
 )
-def test_from_trellis_decodes_rotated_int8_storage(layout: TrellisLayout) -> None:
+def test_trellis_transcode_decodes_rotated_int8_storage(layout: TrellisLayout) -> None:
     bitstreams, block_scales, scale = _storage(layout=layout)
     expected = decode_reference(bitstreams, block_scales, layout).reshape(3, -1)
     scale = scale.cuda()
 
-    weight = ConvRotInt8Tensor.from_trellis(
+    weight = _transcode_trellis(
         bitstreams.cuda(),
         block_scales.cuda(),
         scale,
@@ -56,22 +82,22 @@ def test_from_trellis_decodes_rotated_int8_storage(layout: TrellisLayout) -> Non
     assert weight.group_size == 16
     assert torch.equal(weight.qdata.cpu(), expected)
     assert weight.scale.shape == (3, 1)
-    assert weight.scale.data_ptr() == scale.data_ptr()  # contiguous row scale is reused
+    assert torch.equal(weight.scale, scale.view(-1, 1))
 
 
 @pytest.mark.gpu
 @_gpu
-def test_copy_from_trellis_refills_existing_storage_at_another_rate() -> None:
+def test_trellis_transcode_into_refills_existing_storage_at_another_rate() -> None:
     first = _cuda(_storage(seed=1))
     second_layout = TrellisLayout(256, 896)
     second = _cuda(_storage(seed=2, layout=second_layout))
-    weight = ConvRotInt8Tensor.from_trellis(*first, block_size=256, group_size=256)
-    expected = ConvRotInt8Tensor.from_trellis(*second, block_size=256, group_size=256)
+    weight = _transcode_trellis(*first, block_size=256, group_size=256)
+    second_trellis = ConvRotTrellisTensor.from_quantized(*second, block_size=256, group_size=256)
+    expected = _transcode_trellis(*second, block_size=256, group_size=256)
     qdata, scale = weight.qdata, weight.scale
 
-    result = weight.copy_from_trellis_(*second)
+    second_trellis.transcode_into(weight)
 
-    assert result is weight
     assert weight.qdata is qdata
     assert weight.scale is scale
     assert torch.equal(weight.qdata, expected.qdata)
@@ -80,18 +106,24 @@ def test_copy_from_trellis_refills_existing_storage_at_another_rate() -> None:
 
 @pytest.mark.gpu
 @_gpu
-def test_copy_from_trellis_rejects_another_shape() -> None:
-    weight = ConvRotInt8Tensor.from_trellis(*_cuda(_storage()), block_size=256, group_size=256)
+def test_trellis_transcode_into_rejects_another_shape() -> None:
+    weight = _transcode_trellis(*_cuda(_storage()), block_size=256, group_size=256)
+    wrong_rows = ConvRotTrellisTensor.from_quantized(
+        *_cuda(_storage(rows=2)), block_size=256, group_size=256
+    )
+    wrong_blocks = ConvRotTrellisTensor.from_quantized(
+        *_cuda(_storage(blocks_per_row=3)), block_size=256, group_size=256
+    )
 
-    with pytest.raises(ValueError, match="output storage is incompatible"):
-        weight.copy_from_trellis_(*_cuda(_storage(rows=2)))
-    with pytest.raises(ValueError, match="output storage is incompatible"):
-        weight.copy_from_trellis_(*_cuda(_storage(blocks_per_row=3)))
+    with pytest.raises(ValueError, match="shape mismatch"):
+        wrong_rows.transcode_into(weight)
+    with pytest.raises(ValueError, match="shape mismatch"):
+        wrong_blocks.transcode_into(weight)
 
 
-def test_from_trellis_rejects_cpu_storage() -> None:
+def test_trellis_transcode_rejects_cpu_storage() -> None:
     with pytest.raises(ValueError, match="requires a supported Triton accelerator"):
-        ConvRotInt8Tensor.from_trellis(*_storage(), block_size=256, group_size=256)
+        _transcode_trellis(*_storage(), block_size=256, group_size=256)
 
 
 @pytest.mark.parametrize(
@@ -103,21 +135,19 @@ def test_from_trellis_rejects_cpu_storage() -> None:
         (lambda b, s, r: (b, s.float(), r), "block_scales must be uint8"),
         (lambda b, s, r: (b, s[:, :1], r), r"block_scales must be .* with shape \(3, 2\)"),
         (lambda b, s, r: (b, s, r.double()), "scale must be float32"),
-        (lambda b, s, r: (b, s, r[:2]), r"scale must have shape \(3,\) or \(3, 1\)"),
+        (lambda b, s, r: (b, s, r[:2]), r"scale must have shape \(3, 1\)"),
     ],
 )
-def test_from_trellis_validates_storage_metadata(change, message) -> None:
+def test_trellis_from_quantized_validates_storage_metadata(change, message) -> None:
     bitstreams, block_scales, scale = change(*_storage())
 
     with pytest.raises(ValueError, match=message):
-        ConvRotInt8Tensor.from_trellis(
-            bitstreams, block_scales, scale, block_size=256, group_size=256
-        )
+        _transcode_trellis(bitstreams, block_scales, scale, block_size=256, group_size=256)
 
 
-def test_from_trellis_rejects_unsupported_block_sizes() -> None:
+def test_trellis_from_quantized_rejects_unsupported_block_sizes() -> None:
     with pytest.raises(ValueError, match="hold 16 to 256 weights, got 512"):
-        ConvRotInt8Tensor.from_trellis(*_storage(), block_size=512, group_size=256)
+        _transcode_trellis(*_storage(), block_size=512, group_size=256)
 
 
 def _variable_storage(
@@ -151,7 +181,7 @@ def _variable_storage(
         (256, (68, 144, 196), 2, True),
     ],
 )
-def test_from_trellis_variable_rows_matches_rectangular_and_reference(
+def test_trellis_variable_rows_matches_rectangular_and_reference(
     block_size: int, widths: tuple[int, ...], blocks_per_row: int, noncontiguous: bool
 ) -> None:
     bitstreams, block_scales, scale, row_widths = _variable_storage(
@@ -168,7 +198,7 @@ def test_from_trellis_variable_rows_matches_rectangular_and_reference(
         gpu_row_widths = torch.stack((gpu_row_widths, gpu_row_widths), dim=1)[:, 0]
         gpu_scale = torch.stack((gpu_scale, gpu_scale), dim=1)[:, 0]
 
-    weight = ConvRotInt8Tensor.from_trellis(
+    weight = _transcode_trellis(
         gpu_bitstreams,
         gpu_block_scales,
         gpu_scale,
@@ -182,8 +212,7 @@ def test_from_trellis_variable_rows_matches_rectangular_and_reference(
     assert weight.dtype is torch.float16
     assert weight.group_size == 16
     assert weight.scale.shape == (len(widths), 1)
-    if not noncontiguous:
-        assert weight.scale.data_ptr() == gpu_scale.data_ptr()
+    assert torch.equal(weight.scale, gpu_scale.contiguous().view(-1, 1))
 
     offset = 0
     for row, width in enumerate(widths):
@@ -194,7 +223,7 @@ def test_from_trellis_variable_rows_matches_rectangular_and_reference(
             row_streams, block_scales[row : row + 1], row_layout
         ).reshape(1, -1)
         assert torch.equal(weight.qdata[row : row + 1].cpu(), row_expected)
-        row_weight = ConvRotInt8Tensor.from_trellis(
+        row_weight = _transcode_trellis(
             row_streams.cuda(),
             block_scales[row : row + 1].cuda(),
             scale[row : row + 1].cuda(),
@@ -208,13 +237,13 @@ def test_from_trellis_variable_rows_matches_rectangular_and_reference(
 
 @pytest.mark.gpu
 @_gpu
-def test_copy_from_trellis_refills_between_rectangular_and_variable_rows() -> None:
+def test_trellis_transcode_into_refills_between_rectangular_and_variable_rows() -> None:
     rect_first = _cuda(_storage(seed=1))
     var_a = _cuda(_variable_storage(widths=(96, 144, 192), seed=2))
     var_b = _cuda(_variable_storage(widths=(176, 112, 128), seed=3))
     rect_last = _cuda(_storage(seed=4, layout=TrellisLayout(256, 896)))
 
-    weight = ConvRotInt8Tensor.from_trellis(*rect_first, block_size=256, group_size=256)
+    weight = _transcode_trellis(*rect_first, block_size=256, group_size=256)
     qdata, scale = weight.qdata, weight.scale
 
     for args, row_widths in (
@@ -222,11 +251,11 @@ def test_copy_from_trellis_refills_between_rectangular_and_variable_rows() -> No
         (var_b[:3], var_b[3]),
         (rect_last, None),
     ):
-        expected = ConvRotInt8Tensor.from_trellis(
+        src = ConvRotTrellisTensor.from_quantized(
             *args, block_size=256, group_size=256, row_widths=row_widths
         )
-        result = weight.copy_from_trellis_(*args, row_widths=row_widths)
-        assert result is weight
+        expected = _transcode_trellis(*args, block_size=256, group_size=256, row_widths=row_widths)
+        src.transcode_into(weight)
         assert weight.qdata is qdata
         assert weight.scale is scale
         assert torch.equal(weight.qdata, expected.qdata)
@@ -235,18 +264,24 @@ def test_copy_from_trellis_refills_between_rectangular_and_variable_rows() -> No
 
 @pytest.mark.gpu
 @_gpu
-def test_copy_from_trellis_variable_rows_rejects_incompatible_shape_without_mutating() -> None:
-    weight = ConvRotInt8Tensor.from_trellis(*_cuda(_storage()), block_size=256, group_size=256)
+def test_trellis_variable_rows_rejects_incompatible_shape_without_mutating() -> None:
+    weight = _transcode_trellis(*_cuda(_storage()), block_size=256, group_size=256)
     expected_qdata = weight.qdata.clone()
     expected_scale = weight.scale.clone()
 
     wrong_rows = _cuda(_variable_storage(widths=(96, 144), seed=5))
-    with pytest.raises(ValueError, match="output storage is incompatible"):
-        weight.copy_from_trellis_(*wrong_rows[:3], row_widths=wrong_rows[3])
+    wrong_rows_t = ConvRotTrellisTensor.from_quantized(
+        *wrong_rows[:3], block_size=256, group_size=256, row_widths=wrong_rows[3]
+    )
+    with pytest.raises(ValueError, match="shape mismatch"):
+        wrong_rows_t.transcode_into(weight)
 
     wrong_blocks = _cuda(_variable_storage(widths=(96, 144, 192), blocks_per_row=3, seed=6))
-    with pytest.raises(ValueError, match="output storage is incompatible"):
-        weight.copy_from_trellis_(*wrong_blocks[:3], row_widths=wrong_blocks[3])
+    wrong_blocks_t = ConvRotTrellisTensor.from_quantized(
+        *wrong_blocks[:3], block_size=256, group_size=256, row_widths=wrong_blocks[3]
+    )
+    with pytest.raises(ValueError, match="shape mismatch"):
+        wrong_blocks_t.transcode_into(weight)
 
     assert torch.equal(weight.qdata, expected_qdata)
     assert torch.equal(weight.scale, expected_scale)
@@ -270,7 +305,7 @@ def test_from_hp_bytes_per_block_round_trips_through_variable_row_trellis() -> N
     for width in sorted(set(widths)):
         ids = (row_widths == width).nonzero().flatten()
         encoded = TrellisStorage.from_hp(weight[ids], group_size=64, bytes_per_block=width)
-        rect = ConvRotInt8Tensor.from_trellis(
+        rect = _transcode_trellis(
             encoded.bitstreams,
             encoded.block_scales,
             encoded.scale,
@@ -284,7 +319,7 @@ def test_from_hp_bytes_per_block_round_trips_through_variable_row_trellis() -> N
             start = int(locations[row_idx].item())
             bitstreams[start : start + blocks_per_row * width] = stream.reshape(-1)
 
-    decoded = ConvRotInt8Tensor.from_trellis(
+    decoded = _transcode_trellis(
         bitstreams,
         block_scales,
         ref_scale.clone(),
@@ -305,14 +340,14 @@ def test_from_hp_bytes_per_block_round_trips_through_variable_row_trellis() -> N
         (lambda b, s, r, w: (b, s.reshape(-1), r, w), "must be a 2-D uint8 tensor"),
         (lambda b, s, r, w: (b, s, r, w.to(torch.int32)), "row_widths must be uint8"),
         (lambda b, s, r, w: (b, s, r, w[:2]), r"row_widths must be uint8 with shape \(3,\)"),
-        (lambda b, s, r, w: (b, s, r[:2], w), r"scale must have shape \(3,\) or \(3, 1\)"),
+        (lambda b, s, r, w: (b, s, r[:2], w), r"scale must have shape \(3, 1\)"),
     ],
 )
-def test_from_trellis_variable_rows_validates_metadata(change, message) -> None:
+def test_trellis_variable_rows_validates_metadata(change, message) -> None:
     bitstreams, block_scales, scale, row_widths = change(*_variable_storage())
 
     with pytest.raises(ValueError, match=message):
-        ConvRotInt8Tensor.from_trellis(
+        _transcode_trellis(
             bitstreams,
             block_scales,
             scale,
@@ -322,10 +357,10 @@ def test_from_trellis_variable_rows_validates_metadata(change, message) -> None:
         )
 
 
-def test_from_trellis_variable_rows_rejects_bad_block_size_and_cpu() -> None:
+def test_trellis_variable_rows_rejects_bad_block_size_and_cpu() -> None:
     bitstreams, block_scales, scale, row_widths = _variable_storage()
     with pytest.raises(ValueError, match="hold 16 to 256 weights, got 512"):
-        ConvRotInt8Tensor.from_trellis(
+        _transcode_trellis(
             bitstreams,
             block_scales,
             scale,
@@ -334,7 +369,7 @@ def test_from_trellis_variable_rows_rejects_bad_block_size_and_cpu() -> None:
             row_widths=row_widths,
         )
     with pytest.raises(ValueError, match="requires a supported Triton accelerator"):
-        ConvRotInt8Tensor.from_trellis(
+        _transcode_trellis(
             bitstreams,
             block_scales,
             scale,
@@ -346,10 +381,10 @@ def test_from_trellis_variable_rows_rejects_bad_block_size_and_cpu() -> None:
 
 @pytest.mark.gpu
 @_gpu
-def test_from_trellis_variable_rows_rejects_mismatched_device() -> None:
+def test_trellis_variable_rows_rejects_mismatched_device() -> None:
     bitstreams, block_scales, scale, row_widths = _variable_storage()
     with pytest.raises(ValueError, match="must share a device"):
-        ConvRotInt8Tensor.from_trellis(
+        _transcode_trellis(
             bitstreams.cuda(),
             block_scales.cuda(),
             scale.cuda(),
@@ -359,16 +394,12 @@ def test_from_trellis_variable_rows_rejects_mismatched_device() -> None:
         )
 
 
-def test_from_trellis_validates_group_size_dtype_divisibility_and_layout_before_alloc() -> None:
+def test_trellis_validates_group_size_dtype_divisibility_and_layout_before_alloc() -> None:
     bitstreams, block_scales, scale = _storage(blocks_per_row=1)
-    # Invalid group_size, logical_dtype, in_features divisibility, and non-strided layout must all
-    # reject on CPU storage before checking device support or allocating decoded storage.
     with pytest.raises(ValueError, match="group size"):
-        ConvRotInt8Tensor.from_trellis(
-            bitstreams, block_scales, scale, block_size=256, group_size=3
-        )
+        _transcode_trellis(bitstreams, block_scales, scale, block_size=256, group_size=3)
     with pytest.raises(ValueError, match="logical dtype"):
-        ConvRotInt8Tensor.from_trellis(
+        _transcode_trellis(
             bitstreams,
             block_scales,
             scale,
@@ -377,7 +408,7 @@ def test_from_trellis_validates_group_size_dtype_divisibility_and_layout_before_
             logical_dtype=torch.int32,
         )
     with pytest.raises(ValueError, match="divisible by group size"):
-        ConvRotInt8Tensor.from_trellis(
+        _transcode_trellis(
             bitstreams[:, :1, :64],
             block_scales[:, :1],
             scale,
@@ -385,7 +416,7 @@ def test_from_trellis_validates_group_size_dtype_divisibility_and_layout_before_
             group_size=256,
         )
     with pytest.raises(ValueError, match="strided layout"):
-        ConvRotInt8Tensor.from_trellis(
+        _transcode_trellis(
             bitstreams.to_sparse(),
             block_scales,
             scale,

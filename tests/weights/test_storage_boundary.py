@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import gc
+import math
 import shutil
 import subprocess
 import sys
+import weakref
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -17,15 +20,21 @@ from _accelerators import (
     w4a16_nvfp4_available,
 )
 from torch import nn
+from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.nn import functional as F  # noqa: N812
 
 import piper_kernels
+import piper_kernels.gguf as gguf_pkg
+import piper_kernels.weights as weights_pkg
+from piper_kernels.gguf import GGUF_QUANT_SIZES, GGUFQuantizationType
 from piper_kernels.trellis import TrellisStorage
-from piper_kernels.weights import QuantizedWeight
+from piper_kernels.weights import QuantizedWeight, RowSlicePlan, SlotSpan, WeightCapabilities
 from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
 from piper_kernels.weights.convrot.nvfp4 import ConvRotNVFP4Tensor
 from piper_kernels.weights.convrot.trellis import ConvRotTrellisTensor
+from piper_kernels.weights.gguf import GgufTensor
 from piper_kernels.weights.nvfp4 import PiperNVFP4Tensor
+from piper_kernels.weights.sharding import shard_quantized_weight
 
 _NON_EMPTY_META_SWIZZLED_SCALE_SHAPE = (32, 64)
 
@@ -441,23 +450,6 @@ def test_nvfp4_from_hp_scale_and_w4a16_linear_boundaries() -> None:
                 **extra,
             )
 
-    dummy_gguf = torch.zeros(32, 32, dtype=torch.uint8)
-    for bad_act_scale in (
-        torch.tensor(0.5, dtype=torch.bfloat16),
-        torch.empty((), device="meta"),
-        torch.ones(1, dtype=torch.float32),
-    ):
-        with pytest.raises(ValueError, match="act_per_tensor_scale"):
-            ConvRotNVFP4Tensor.from_gguf(
-                dummy_gguf, group_size=16, act_per_tensor_scale=bad_act_scale
-            )
-    with pytest.raises(ValueError, match="act_quant"):
-        ConvRotNVFP4Tensor.from_gguf(
-            dummy_gguf,
-            group_size=16,
-            act_quant="invalid",  # type: ignore[arg-type]
-        )
-
     w_with_act = PiperNVFP4Tensor.from_hp(
         dense,
         compute_per_tensor_scale=True,
@@ -715,3 +707,778 @@ def test_nvfp4_flat_scales_and_w4a16_boundaries_cuda() -> None:
     )
     with pytest.raises(ValueError, match="weight-only execution does not accept activation scales"):
         F.linear(torch.randn(2, 64, device="cuda", dtype=torch.bfloat16), w_with_act)
+
+
+def _apply_row_slice_plan(
+    weight: QuantizedWeight,
+    plan: RowSlicePlan,
+) -> QuantizedWeight:
+    tensors, _ = weight.as_storage()
+    assert set(plan.slots) == set(tensors)
+    sliced: dict[str, torch.Tensor] = {}
+    for name, span in plan.slots.items():
+        source = tensors[name]
+        if span is None:
+            sliced[name] = source
+        else:
+            count = math.prod(span.shape)
+            sliced[name] = source.reshape(-1).narrow(0, span.offset, count).view(span.shape)
+    return type(weight).from_storage(sliced, plan.metadata)
+
+
+def _make_gguf_matrix(
+    rows: int,
+    in_features: int,
+    *,
+    quant_type: GGUFQuantizationType = GGUFQuantizationType.Q4_K,
+    dtype: torch.dtype = torch.bfloat16,
+    device: str = "cpu",
+    seed: int = 71,
+) -> GgufTensor:
+    block_size, type_size = GGUF_QUANT_SIZES[quant_type]
+    assert in_features % block_size == 0
+    row_bytes = (in_features // block_size) * type_size
+    if device == "meta":
+        packed = torch.empty((rows, row_bytes), dtype=torch.uint8, device="meta")
+    elif quant_type in (
+        GGUFQuantizationType.F32,
+        GGUFQuantizationType.F16,
+        GGUFQuantizationType.BF16,
+    ):
+        elem_dtype = {
+            GGUFQuantizationType.F32: torch.float32,
+            GGUFQuantizationType.F16: torch.float16,
+            GGUFQuantizationType.BF16: torch.bfloat16,
+        }[quant_type]
+        gen = torch.Generator().manual_seed(seed)
+        values = torch.randn((rows, in_features), dtype=elem_dtype, generator=gen) * 0.25
+        packed = values.view(torch.uint8).reshape(rows, row_bytes).to(device)
+    else:
+        gen = torch.Generator().manual_seed(seed)
+        packed = torch.randint(0, 256, (rows, row_bytes), dtype=torch.uint8, generator=gen)
+        # Keep FP16 block scales finite and moderate (avoid NaN/Inf in Q4_K / Q8_0 headers).
+        if quant_type is GGUFQuantizationType.Q8_0:
+            blocks = packed.view(rows, -1, type_size)
+            blocks[:, :, :2] = torch.full(
+                (rows, blocks.shape[1], 1), 0.05, dtype=torch.float16
+            ).view(torch.uint8)
+        elif quant_type is GGUFQuantizationType.Q4_K:
+            blocks = packed.view(rows, -1, type_size)
+            blocks[:, :, :4] = torch.full(
+                (rows, blocks.shape[1], 2), 0.05, dtype=torch.float16
+            ).view(torch.uint8)
+        packed = packed.to(device)
+    return GgufTensor.from_quantized(packed, quant_type=quant_type, logical_dtype=dtype)
+
+
+def _make_meta_trellis(
+    *,
+    rows: int = 8,
+    blocks: int = 4,
+    block_size: int = 16,
+    group_size: int = 16,
+    variable_rows: bool = False,
+    extra_tail_bytes: int = 0,
+    with_act_scale: bool = False,
+    dtype: torch.dtype = torch.bfloat16,
+) -> tuple[ConvRotTrellisTensor, torch.Tensor | None]:
+    act_scale = torch.empty((), dtype=torch.float32, device="meta") if with_act_scale else None
+    block_scales = torch.empty((rows, blocks), dtype=torch.uint8, device="meta")
+    scale = torch.empty((rows, 1), dtype=torch.float32, device="meta")
+    if variable_rows:
+        cpu_widths = torch.tensor(
+            [[8, 12, 16, 12][i % 4] for i in range(rows)],
+            dtype=torch.uint8,
+            device="cpu",
+        )
+        total_bytes = int(cpu_widths.to(torch.int64).sum().item()) * blocks + extra_tail_bytes
+        bitstreams = torch.empty((total_bytes,), dtype=torch.uint8, device="meta")
+        meta_widths = torch.empty((rows,), dtype=torch.uint8, device="meta")
+        tensors: dict[str, torch.Tensor] = {
+            "bitstreams": bitstreams,
+            "block_scales": block_scales,
+            "scale": scale,
+            "row_widths": meta_widths,
+        }
+    else:
+        cpu_widths = None
+        bitstreams = torch.empty((rows, blocks, 12), dtype=torch.uint8, device="meta")
+        tensors = {
+            "bitstreams": bitstreams,
+            "block_scales": block_scales,
+            "scale": scale,
+        }
+    if act_scale is not None:
+        tensors["act_per_tensor_scale"] = act_scale
+    meta_weight = ConvRotTrellisTensor.from_storage(
+        tensors,
+        {"block_size": block_size, "group_size": group_size, "dtype": dtype},
+    )
+    return meta_weight, cpu_widths
+
+
+def test_weights_public_contract_exports_and_meta_no_cuda_init() -> None:
+    assert set(weights_pkg.__all__) == {
+        "QuantizedWeight",
+        "RowSlicePlan",
+        "SlotSpan",
+        "WeightCapabilities",
+    }
+    assert not hasattr(weights_pkg, "GgufTensor")
+    assert not hasattr(gguf_pkg, "GgufTensor")
+
+    # Verify meta-only probing never initializes CUDA in a cold subprocess.
+    script = """
+import torch
+from piper_kernels.gguf import GGUFQuantizationType
+from piper_kernels.weights import QuantizedWeight, RowSlicePlan, SlotSpan, WeightCapabilities
+from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
+from piper_kernels.weights.convrot.trellis import ConvRotTrellisTensor
+from piper_kernels.weights.gguf import GgufTensor
+
+gguf = GgufTensor.from_storage(
+    {"packed": torch.empty((4, 144), dtype=torch.uint8, device="meta")},
+    {"quant_type": int(GGUFQuantizationType.Q4_K), "dtype": torch.bfloat16},
+)
+assert gguf.shape == (4, 256)
+assert gguf.default_active_type is ConvRotInt8Tensor
+assert gguf.capabilities == WeightCapabilities(direct_execution=False)
+active = gguf.empty_active(ConvRotInt8Tensor, device="meta")
+assert isinstance(active, ConvRotInt8Tensor) and active.group_size == 256
+plan = gguf.row_slice_plan(1, 3)
+assert plan.slots["packed"] == SlotSpan(144, (2, 144))
+
+trellis = ConvRotTrellisTensor.from_storage(
+    {
+        "bitstreams": torch.empty((4 * 4 * 12,), dtype=torch.uint8, device="meta"),
+        "block_scales": torch.empty((4, 4), dtype=torch.uint8, device="meta"),
+        "scale": torch.empty((4, 1), dtype=torch.float32, device="meta"),
+        "row_widths": torch.empty((4,), dtype=torch.uint8, device="meta"),
+        "act_per_tensor_scale": torch.empty((), dtype=torch.float32, device="meta"),
+    },
+    {"block_size": 16, "group_size": 16, "dtype": torch.bfloat16},
+)
+cpu_widths = torch.full((4,), 12, dtype=torch.uint8)
+trellis.validate_cpu_slots({"row_widths": cpu_widths})
+t_plan = trellis.row_slice_plan(1, 3, cpu_slots={"row_widths": cpu_widths})
+assert t_plan.slots["act_per_tensor_scale"] is None
+t_active = trellis.empty_active(ConvRotInt8Tensor, device="meta")
+assert isinstance(t_active, ConvRotInt8Tensor) and t_active.act_per_tensor_scale is not None
+assert not torch.cuda.is_initialized()
+"""
+    subprocess.run([sys.executable, "-c", script], check=True)
+
+
+def test_capabilities_int8_trellis_and_gguf_meta_and_cpu() -> None:
+    # ConvRotInt8Tensor: 2-D, transposed, and 5-D Conv3D (with/without scale, BF16 vs FP16/FP32).
+    for device in ("meta", "cpu"):
+        int8_2d = ConvRotInt8Tensor.from_storage(
+            {
+                "qdata": torch.empty((8, 64), dtype=torch.int8, device=device),
+                "scale": torch.empty((8, 1), dtype=torch.float32, device=device),
+            },
+            {"group_size": 64, "dtype": torch.bfloat16},
+        )
+        assert int8_2d.default_active_type is None
+        assert int8_2d.capabilities == WeightCapabilities(
+            direct_execution=True,
+            addmm_update=True,
+            add_update=True,
+            column_sharding=True,
+        )
+        assert int8_2d.t().capabilities == WeightCapabilities(direct_execution=False)
+
+        for dtype, with_scale, expected_direct in (
+            (torch.float16, True, True),
+            (torch.float32, True, True),
+            (torch.bfloat16, True, False),
+            (torch.float16, False, False),
+        ):
+            tensors: dict[str, torch.Tensor] = {
+                "qdata": torch.empty((4, 3, 3, 3, 64), dtype=torch.int8, device=device),
+                "scale": torch.empty((4, 1), dtype=torch.float32, device=device),
+            }
+            if with_scale:
+                tensors["act_per_tensor_scale"] = torch.empty(
+                    (), dtype=torch.float32, device=device
+                )
+            conv3d = ConvRotInt8Tensor.from_storage(tensors, {"group_size": 64, "dtype": dtype})
+            assert conv3d.capabilities == WeightCapabilities(
+                direct_execution=expected_direct,
+                addmm_update=False,
+                add_update=False,
+                column_sharding=False,
+            )
+
+    # ConvRotTrellisTensor: uniform & variable-row, with & without act_per_tensor_scale.
+    for variable_rows in (False, True):
+        for with_act_scale in (False, True):
+            trellis, _ = _make_meta_trellis(
+                variable_rows=variable_rows, with_act_scale=with_act_scale
+            )
+            assert trellis.default_active_type is None
+            assert trellis.capabilities == WeightCapabilities(
+                direct_execution=True,
+                addmm_update=False,
+                add_update=False,
+                column_sharding=True,
+            )
+            assert trellis.t().capabilities == WeightCapabilities(direct_execution=False)
+
+    # GgufTensor: storage-only.
+    gguf = _make_gguf_matrix(8, 256, device="meta")
+    assert gguf.default_active_type is ConvRotInt8Tensor
+    assert gguf.capabilities == WeightCapabilities(direct_execution=False)
+
+
+@pytest.mark.parametrize("cls", [PiperNVFP4Tensor, ConvRotNVFP4Tensor])
+@pytest.mark.parametrize("swizzled", [False, True])
+@pytest.mark.parametrize("act_quant", [None, "static", "dynamic"])
+@pytest.mark.parametrize("with_act_scale", [False, True])
+@pytest.mark.parametrize("rows", [128, 0])
+def test_capabilities_nvfp4_layout_exact(
+    cls: type[PiperNVFP4Tensor],
+    swizzled: bool,
+    act_quant: str | None,
+    with_act_scale: bool,
+    rows: int,
+) -> None:
+    if cls is PiperNVFP4Tensor and not swizzled and act_quant is None and not with_act_scale:
+        assert _make_nvfp4_3d_moe().capabilities == WeightCapabilities(direct_execution=False)
+    extra_meta = {"group_size": 64} if cls is ConvRotNVFP4Tensor else {}
+    scale_shape = (32 if rows else 0, 64) if swizzled else (rows, 16)
+    tensors: dict[str, torch.Tensor] = {
+        "qdata": torch.empty((rows, 128), dtype=torch.uint8, device="meta"),
+        "scale": torch.empty(scale_shape, dtype=torch.float8_e4m3fn, device="meta"),
+    }
+    if with_act_scale:
+        tensors["act_per_tensor_scale"] = torch.empty((), dtype=torch.float32, device="meta")
+    w = cls.from_storage(
+        tensors,
+        {
+            "block_size": 16,
+            "dtype": torch.bfloat16,
+            "is_swizzled_scales": swizzled,
+            "act_quant": act_quant,
+            "high_first": False,
+            **extra_meta,
+        },
+    )
+    if act_quant is None:
+        expected_direct = (not with_act_scale) and (swizzled or cls is PiperNVFP4Tensor)
+    else:
+        expected_direct = swizzled
+    expected_update = rows > 0
+    assert w.default_active_type is None
+    assert w.capabilities == WeightCapabilities(
+        direct_execution=expected_direct,
+        addmm_update=expected_update,
+        add_update=expected_update,
+        column_sharding=True,
+    )
+    if rows > 0:
+        assert w.t().capabilities == WeightCapabilities(direct_execution=False)
+
+
+def test_gguf_tensor_storage_empty_active_and_error_paths_meta() -> None:
+    # Canonical group_size selection: 256, 64, 16, and rejection for incompatible width.
+    for quant_type, width, expected_group in (
+        (GGUFQuantizationType.Q4_K, 512, 256),
+        (GGUFQuantizationType.Q8_0, 192, 64),
+        (GGUFQuantizationType.Q8_0, 32, 16),
+        (GGUFQuantizationType.F16, 48, 16),
+        (GGUFQuantizationType.F16, 0, 256),
+    ):
+        gguf = _make_gguf_matrix(6, width, quant_type=quant_type, device="meta")
+        assert gguf.shape == (6, width)
+        assert gguf.quant_type is quant_type
+        assert gguf.cpu_validated_slots == ()
+        gguf.validate_cpu_slots({})
+
+        rebuilt = _assert_zero_copy_storage_round_trip(gguf)
+        assert rebuilt.quant_type is quant_type
+
+        # Also accept raw int quant_type in from_storage.
+        tensors, metadata = gguf.as_storage()
+        from_int = GgufTensor.from_storage(tensors, {**metadata, "quant_type": int(quant_type)})
+        assert from_int.quant_type is quant_type
+
+        active_meta = gguf.empty_active(ConvRotInt8Tensor, device="meta")
+        assert isinstance(active_meta, ConvRotInt8Tensor)
+        assert active_meta.device.type == "meta"
+        assert active_meta.shape == (6, width)
+        assert active_meta.dtype is gguf.dtype
+        assert active_meta.group_size == expected_group
+        assert active_meta.act_per_tensor_scale is None
+
+        active_cpu = gguf.empty_active(ConvRotInt8Tensor, device="cpu")
+        assert isinstance(active_cpu, ConvRotInt8Tensor)
+        assert active_cpu.device.type == "cpu"
+        assert active_cpu.group_size == expected_group
+
+    # Incompatible width for ConvRot group_size.
+    incompatible = _make_gguf_matrix(4, 20, quant_type=GGUFQuantizationType.F16, device="meta")
+    with pytest.raises(ValueError, match="not divisible by any ConvRot group size"):
+        incompatible.empty_active(ConvRotInt8Tensor, device="meta")
+
+    # Unsupported target types vs malformed arguments.
+    gguf = _make_gguf_matrix(4, 256, device="meta")
+    for unsupported in (torch.Tensor, GgufTensor, PiperNVFP4Tensor, ConvRotTrellisTensor):
+        with pytest.raises(NotImplementedError):
+            gguf.empty_active(unsupported, device="meta")
+    with pytest.raises(TypeError):
+        gguf.empty_active(int, device="meta")  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        gguf.empty_active(ConvRotInt8Tensor, device=123)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="invalid device"):
+        gguf.empty_active(ConvRotInt8Tensor, device="not_a_real_device")
+    with pytest.raises(TypeError):
+        gguf.transcode_into("not a tensor")  # type: ignore[arg-type]
+    with pytest.raises(NotImplementedError):
+        gguf.transcode_into(torch.empty((4, 256), dtype=torch.bfloat16))
+    with pytest.raises(NotImplementedError):
+        gguf.t()
+    with pytest.raises(NotImplementedError):
+        F.linear(torch.empty((2, 256), dtype=torch.bfloat16, device="meta"), gguf)
+
+    # Non-contiguous packed canonicalized by from_quantized, rejected by from_storage.
+    raw = torch.randint(0, 256, (8, 144), dtype=torch.uint8)[::2]
+    assert not raw.is_contiguous()
+    with pytest.raises(ValueError, match="contiguous"):
+        GgufTensor.from_storage(
+            {"packed": raw}, {"quant_type": GGUFQuantizationType.Q4_K, "dtype": torch.bfloat16}
+        )
+    wrapped = GgufTensor.from_quantized(raw, quant_type=GGUFQuantizationType.Q4_K)
+    assert wrapped.packed.is_contiguous()
+    assert wrapped.shape == (4, 256)
+
+    # nn.Parameter wrapping works cleanly.
+    param = nn.Parameter(wrapped, requires_grad=False)
+    assert isinstance(param.data, GgufTensor)
+
+
+def test_trellis_cpu_slot_validation_meta() -> None:
+    uniform, _ = _make_meta_trellis(variable_rows=False, with_act_scale=True)
+    assert uniform.cpu_validated_slots == ("row_widths",)
+    assert uniform.act_per_tensor_scale is not None
+    uniform.validate_cpu_slots({})
+    with pytest.raises(ValueError, match="unexpected CPU slots"):
+        uniform.validate_cpu_slots({"row_widths": torch.full((8,), 12, dtype=torch.uint8)})
+    with pytest.raises(TypeError, match="mapping"):
+        uniform.validate_cpu_slots([])  # type: ignore[arg-type]
+
+    variable, widths = _make_meta_trellis(
+        variable_rows=True, extra_tail_bytes=37, with_act_scale=True, dtype=torch.float16
+    )
+    assert widths is not None
+    variable.validate_cpu_slots({"row_widths": widths})
+
+    empty_var, empty_widths = _make_meta_trellis(rows=0, variable_rows=True)
+    assert empty_widths is not None
+    empty_var.validate_cpu_slots({"row_widths": empty_widths})
+
+    with pytest.raises(ValueError, match="missing CPU slots"):
+        variable.validate_cpu_slots({})
+    with pytest.raises(ValueError, match="materialized CPU"):
+        variable.validate_cpu_slots(
+            {"row_widths": torch.empty((8,), dtype=torch.uint8, device="meta")}
+        )
+    with FakeTensorMode():
+        fake_widths = torch.empty((8,), dtype=torch.uint8)
+    with pytest.raises(ValueError, match="materialized CPU"):
+        variable.validate_cpu_slots({"row_widths": fake_widths})
+    with pytest.raises(ValueError, match="1-D uint8 with shape"):
+        variable.validate_cpu_slots({"row_widths": widths.to(torch.int32)})
+    with pytest.raises(ValueError, match="1-D uint8 with shape"):
+        variable.validate_cpu_slots({"row_widths": widths[:4]})
+    bad_low = widths.clone()
+    bad_low[0] = 4
+    with pytest.raises(ValueError, match="multiples of 4"):
+        variable.validate_cpu_slots({"row_widths": bad_low})
+    bad_align = widths.clone()
+    bad_align[0] = 10
+    with pytest.raises(ValueError, match="multiples of 4"):
+        variable.validate_cpu_slots({"row_widths": bad_align})
+    short_var, _ = _make_meta_trellis(variable_rows=True, extra_tail_bytes=0)
+    with pytest.raises(ValueError, match="shorter than row_widths requires"):
+        short_var.validate_cpu_slots({"row_widths": torch.full((8,), 16, dtype=torch.uint8)})
+
+
+def test_trellis_act_scale_and_empty_active_meta() -> None:
+    uniform_with, _ = _make_meta_trellis(variable_rows=False, with_act_scale=True)
+    uniform_no, _ = _make_meta_trellis(variable_rows=False, with_act_scale=False)
+    variable_with, _ = _make_meta_trellis(
+        variable_rows=True, with_act_scale=True, dtype=torch.float16
+    )
+    for src, has_act in ((uniform_with, True), (variable_with, True), (uniform_no, False)):
+        active = src.empty_active(ConvRotInt8Tensor, device="meta")
+        assert isinstance(active, ConvRotInt8Tensor)
+        assert active.shape == src.shape
+        assert active.group_size == src.group_size
+        assert active.dtype is src.dtype
+        assert (active.act_per_tensor_scale is not None) == has_act
+        if has_act:
+            assert active.act_per_tensor_scale is not None
+            assert active.act_per_tensor_scale.shape == ()
+            assert active.act_per_tensor_scale.dtype is torch.float32
+        with pytest.raises(NotImplementedError):
+            src.empty_active(torch.Tensor, device="meta")
+        with pytest.raises(NotImplementedError):
+            src.empty_active(ConvRotTrellisTensor, device="meta")
+
+    assert variable_with.t().act_per_tensor_scale is variable_with.act_per_tensor_scale
+    rebuilt = _assert_zero_copy_storage_round_trip(variable_with)
+    assert rebuilt.act_per_tensor_scale is variable_with.act_per_tensor_scale
+
+    int8_w = _make_int8_2d(device="cpu")
+    with pytest.raises(NotImplementedError):
+        int8_w.empty_active(ConvRotInt8Tensor, device="meta")
+    with pytest.raises(NotImplementedError):
+        int8_w.empty_active(torch.Tensor, device="meta")
+    with pytest.raises(NotImplementedError):
+        int8_w.transcode_into(torch.empty_like(int8_w.dequantize()))
+
+
+def test_row_slice_plan_int8_gguf_and_trellis_meta_and_cpu() -> None:
+    for static_act in (False, True):
+        int8_w = _make_int8_2d(device="cpu", static_act=static_act)
+        meta_w = int8_w.to("meta")
+        for start, end in ((0, 0), (5, 5), (32, 32), (0, 12), (7, 25), (0, 32)):
+            plan = meta_w.row_slice_plan(start, end)
+            assert plan == int8_w.row_slice_plan(start, end)
+            sliced = _apply_row_slice_plan(int8_w, plan)
+            assert sliced.shape == (end - start, int8_w.shape[1])
+            if end > start:
+                expected = shard_quantized_weight(int8_w, dim=0, start=start, length=end - start)
+                torch.testing.assert_close(
+                    sliced.dequantize(), expected.dequantize(), rtol=0, atol=0
+                )
+            if static_act:
+                assert plan.slots["act_per_tensor_scale"] is None
+                assert sliced.act_per_tensor_scale is int8_w.act_per_tensor_scale
+
+    gguf_w = _make_gguf_matrix(10, 256, quant_type=GGUFQuantizationType.Q4_K, device="cpu")
+    gguf_meta = gguf_w.to("meta")
+    for start, end in ((0, 0), (4, 4), (10, 10), (2, 7), (0, 10)):
+        plan = gguf_meta.row_slice_plan(start, end)
+        assert plan.slots["packed"] == SlotSpan(start * 144, (end - start, 144))
+        sliced = _apply_row_slice_plan(gguf_w, plan)
+        assert sliced.shape == (end - start, 256)
+        assert torch.equal(sliced.packed, gguf_w.packed[start:end])
+
+    act_scale = torch.tensor(0.25, dtype=torch.float32)
+    uniform_base = _make_trellis_uniform()
+    uniform_t = ConvRotTrellisTensor.from_quantized(
+        uniform_base.bitstreams,
+        uniform_base.block_scales,
+        uniform_base.scale,
+        block_size=uniform_base.block_size,
+        group_size=uniform_base.group_size,
+        logical_dtype=uniform_base.dtype,
+        act_per_tensor_scale=act_scale,
+    )
+    for start, end in ((0, 0), (3, 3), (8, 8), (2, 6), (0, 8)):
+        plan = uniform_t.to("meta").row_slice_plan(start, end)
+        sliced = _apply_row_slice_plan(uniform_t, plan)
+        assert sliced.shape == (end - start, uniform_t.shape[1])
+        assert sliced.act_per_tensor_scale is act_scale
+        if end > start:
+            torch.testing.assert_close(
+                sliced.dequantize(), uniform_t.dequantize()[start:end], rtol=0, atol=0
+            )
+
+    var_base = _make_trellis_variable_row()
+    assert var_base.row_widths is not None
+    padded_bits = torch.cat([var_base.bitstreams, torch.zeros(19, dtype=torch.uint8)])
+    var_t = ConvRotTrellisTensor.from_quantized(
+        padded_bits,
+        var_base.block_scales,
+        var_base.scale,
+        block_size=var_base.block_size,
+        group_size=var_base.group_size,
+        logical_dtype=var_base.dtype,
+        row_widths=var_base.row_widths,
+        act_per_tensor_scale=act_scale,
+    )
+    var_meta = var_t.to("meta")
+    for start, end in ((0, 0), (3, 3), (8, 8), (2, 6), (0, 8)):
+        plan = var_meta.row_slice_plan(start, end, cpu_slots={"row_widths": var_base.row_widths})
+        assert plan == var_t.row_slice_plan(start, end)
+        sliced = _apply_row_slice_plan(var_t, plan)
+        assert sliced.shape == (end - start, var_t.shape[1])
+        assert sliced.act_per_tensor_scale is act_scale
+        if end > start:
+            torch.testing.assert_close(
+                sliced.dequantize(), var_t.dequantize()[start:end], rtol=0, atol=0
+            )
+    full_plan = var_meta.row_slice_plan(0, 8, cpu_slots={"row_widths": var_base.row_widths})
+    assert full_plan.slots["bitstreams"] == SlotSpan(0, (var_base.bitstreams.numel(),))
+
+
+@pytest.mark.parametrize("convrot", [False, True])
+@pytest.mark.parametrize("swizzled", [False, True])
+@pytest.mark.parametrize("flat_scale", [False, True])
+def test_row_slice_plan_nvfp4_and_errors(convrot: bool, swizzled: bool, flat_scale: bool) -> None:
+    dense = torch.randn(200, 256, dtype=torch.bfloat16) * 0.25
+    opts: dict[str, Any] = {
+        "compute_per_tensor_scale": True,
+        "is_swizzled_scales": swizzled,
+        "act_quant": "static" if swizzled else None,
+        "act_per_tensor_scale": torch.tensor(0.5) if swizzled else None,
+    }
+    base_nv: PiperNVFP4Tensor = (
+        ConvRotNVFP4Tensor.from_hp(dense, group_size=64, **opts)
+        if convrot
+        else PiperNVFP4Tensor.from_hp(dense, **opts)
+    )
+    if flat_scale:
+        t_dict, m_dict = base_nv.as_storage()
+        base_nv = type(base_nv).from_storage(
+            {**t_dict, "scale": t_dict["scale"].reshape(-1)}, m_dict
+        )
+    meta_nv = base_nv.to("meta")
+    intervals = (
+        ((0, 0), (128, 128), (5, 5), (0, 128), (128, 200), (0, 200))
+        if swizzled
+        else ((0, 0), (5, 5), (200, 200), (3, 77), (128, 200), (0, 200))
+    )
+    for start, end in intervals:
+        plan = meta_nv.row_slice_plan(start, end)
+        sliced = _apply_row_slice_plan(base_nv, plan)
+        assert sliced.shape == (end - start, 256)
+        assert sliced.scale.ndim == (1 if flat_scale else 2)
+        if end > start:
+            torch.testing.assert_close(
+                sliced.dequantize(), base_nv.dequantize()[start:end], rtol=0, atol=0
+            )
+    if swizzled:
+        for bad_start, bad_end in ((0, 100), (64, 128), (64, 200), (1, 129)):
+            with pytest.raises(NotImplementedError, match="128-row-aligned"):
+                meta_nv.row_slice_plan(bad_start, bad_end)
+
+
+def test_row_slice_plan_rejects_invalid_ranks_transpose_and_bounds() -> None:
+    gguf_meta = _make_gguf_matrix(10, 256, device="meta")
+    with pytest.raises(NotImplementedError, match="2-D"):
+        _make_nvfp4_3d_moe().row_slice_plan(0, 1)
+    with pytest.raises(NotImplementedError, match="2-D"):
+        _make_int8_conv3d().row_slice_plan(0, 4)
+    with pytest.raises(NotImplementedError, match="transposed"):
+        _make_int8_2d().t().row_slice_plan(0, 4)
+    with pytest.raises(ValueError, match="0 <= start <= end"):
+        gguf_meta.row_slice_plan(-1, 2)
+    with pytest.raises(ValueError, match="0 <= start <= end"):
+        gguf_meta.row_slice_plan(5, 3)
+    with pytest.raises(ValueError, match="0 <= start <= end"):
+        gguf_meta.row_slice_plan(0, 11)
+    with pytest.raises(TypeError, match="concrete integers"):
+        gguf_meta.row_slice_plan(True, 2)
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA or ROCm GPU")
+@pytest.mark.parametrize(
+    ("quant_type", "width", "expected_group"),
+    [
+        (GGUFQuantizationType.Q4_K, 512, 256),
+        (GGUFQuantizationType.Q8_0, 192, 64),
+        (GGUFQuantizationType.Q8_0, 32, 16),
+        (GGUFQuantizationType.F16, 64, 64),
+    ],
+)
+def test_gguf_transcode_into_cuda_parity_addresses_and_stream_lifetime(
+    quant_type: GGUFQuantizationType,
+    width: int,
+    expected_group: int,
+) -> None:
+    src1 = _make_gguf_matrix(16, width, quant_type=quant_type, device="cuda", seed=101)
+    src2 = _make_gguf_matrix(16, width, quant_type=quant_type, device="cuda", seed=202)
+
+    target = src1.to("meta").empty_active(ConvRotInt8Tensor, device="cuda")
+    assert isinstance(target, ConvRotInt8Tensor)
+    assert target.group_size == expected_group
+    qdata_ptr = target.qdata.data_ptr()
+    scale_ptr = target.scale.data_ptr()
+
+    # Refill 1 on a non-default stream; scratch can be dropped immediately after enqueue.
+    stream = torch.cuda.Stream()
+    with torch.cuda.stream(stream):
+        scratch = _make_gguf_matrix(16, width, quant_type=quant_type, device="cuda", seed=101)
+        scratch_ref = weakref.ref(scratch.packed)
+        scratch.transcode_into(target)
+        del scratch
+    gc.collect()
+    assert scratch_ref() is None
+    stream.synchronize()
+
+    assert target.qdata.data_ptr() == qdata_ptr
+    assert target.scale.data_ptr() == scale_ptr
+    ref1 = src1.empty_active(ConvRotInt8Tensor, device="cuda")
+    assert isinstance(ref1, ConvRotInt8Tensor)
+    src1.transcode_into(ref1)
+    assert torch.equal(target.qdata, ref1.qdata)
+    assert torch.equal(target.scale, ref1.scale)
+
+    # Refill 2 preserves addresses and matches a fresh transcode bit-exact.
+    ref2 = src2.empty_active(ConvRotInt8Tensor, device="cuda")
+    assert isinstance(ref2, ConvRotInt8Tensor)
+    src2.transcode_into(ref2)
+    src2.transcode_into(target)
+    assert target.qdata.data_ptr() == qdata_ptr
+    assert target.scale.data_ptr() == scale_ptr
+    assert torch.equal(target.qdata, ref2.qdata)
+    assert torch.equal(target.scale, ref2.scale)
+
+    # Non-canonical valid group_size is also accepted by transcode_into.
+    if width >= 64 and expected_group != 16:
+        custom_target = ConvRotInt8Tensor(
+            torch.empty((16, width), dtype=torch.int8, device="cuda"),
+            torch.empty((16, 1), dtype=torch.float32, device="cuda"),
+            16,
+            src1.dtype,
+        )
+        src1.transcode_into(custom_target)
+        assert custom_target.group_size == 16
+        assert torch.isfinite(custom_target.dequantize()).all()
+
+    # Target with act_per_tensor_scale is rejected before writing.
+    target_with_act = ConvRotInt8Tensor(
+        torch.full((16, width), 7, dtype=torch.int8, device="cuda"),
+        torch.full((16, 1), 3.0, dtype=torch.float32, device="cuda"),
+        expected_group,
+        src1.dtype,
+        act_per_tensor_scale=torch.tensor(0.5, dtype=torch.float32, device="cuda"),
+    )
+    with pytest.raises(ValueError, match="act_per_tensor_scale"):
+        src1.transcode_into(target_with_act)
+    assert torch.equal(target_with_act.qdata, torch.full_like(target_with_act.qdata, 7))
+    assert torch.equal(target_with_act.scale, torch.full_like(target_with_act.scale, 3.0))
+
+
+def _build_cuda_trellis(
+    seed: int,
+    act_val: float,
+    *,
+    variable_rows: bool,
+    with_act_scale: bool,
+) -> ConvRotTrellisTensor:
+    gen = torch.Generator().manual_seed(seed)
+    rows, blocks, block_size, group_size = 16, 4, 16, 16
+    block_scales = torch.randint(0x68, 0x98, (rows, blocks), dtype=torch.uint8, generator=gen)
+    scale = torch.rand((rows, 1), generator=gen) * 0.05 + 0.01
+    act_scale = torch.tensor(act_val, dtype=torch.float32) if with_act_scale else None
+    if variable_rows:
+        row_widths = torch.tensor([[8, 12, 16, 12][i % 4] for i in range(rows)], dtype=torch.uint8)
+        bitstreams = torch.randint(
+            0,
+            256,
+            (int(row_widths.to(torch.int64).sum().item()) * blocks,),
+            dtype=torch.uint8,
+            generator=gen,
+        )
+    else:
+        row_widths = None
+        bitstreams = torch.randint(0, 256, (rows, blocks, 12), dtype=torch.uint8, generator=gen)
+    return ConvRotTrellisTensor.from_quantized(
+        bitstreams,
+        block_scales,
+        scale,
+        block_size=block_size,
+        group_size=group_size,
+        logical_dtype=torch.bfloat16,
+        row_widths=row_widths,
+        act_per_tensor_scale=act_scale,
+    ).to("cuda")
+
+
+def _assert_trellis_transcode_rejections(
+    src: ConvRotTrellisTensor,
+    target: ConvRotInt8Tensor,
+    *,
+    with_act_scale: bool,
+) -> None:
+    for group_size, dtype, has_act, pattern in (
+        (64, src.dtype, with_act_scale, "group_size mismatch"),
+        (src.group_size, torch.float16, with_act_scale, "dtype mismatch"),
+        (src.group_size, src.dtype, not with_act_scale, "act_per_tensor_scale"),
+    ):
+        bad = ConvRotInt8Tensor(
+            torch.full_like(target.qdata, 9),
+            torch.full_like(target.scale, 2.0),
+            group_size,
+            dtype,
+            act_per_tensor_scale=(
+                torch.tensor(1.5, dtype=torch.float32, device="cuda") if has_act else None
+            ),
+        )
+        with pytest.raises(ValueError, match=pattern):
+            src.transcode_into(bad)
+        assert torch.equal(bad.qdata, torch.full_like(bad.qdata, 9))
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA or ROCm GPU")
+@pytest.mark.parametrize("variable_rows", [False, True])
+@pytest.mark.parametrize("with_act_scale", [False, True])
+def test_trellis_transcode_into_cuda_parity_act_scale_and_stream_lifetime(
+    variable_rows: bool,
+    with_act_scale: bool,
+) -> None:
+    src1 = _build_cuda_trellis(
+        301, 0.25, variable_rows=variable_rows, with_act_scale=with_act_scale
+    )
+    src2 = _build_cuda_trellis(
+        302, 0.75, variable_rows=variable_rows, with_act_scale=with_act_scale
+    )
+
+    # Direct F.linear stays allowed on ConvRotTrellisTensor even when act_per_tensor_scale is set.
+    x = torch.randn(3, src1.shape[1], device="cuda", dtype=src1.dtype)
+    with torch.inference_mode():
+        assert F.linear(x, src1).shape == (3, src1.shape[0])
+
+    target = src1.to("meta").empty_active(ConvRotInt8Tensor, device="cuda")
+    assert isinstance(target, ConvRotInt8Tensor)
+    qdata_ptr = target.qdata.data_ptr()
+    scale_ptr = target.scale.data_ptr()
+    act_ptr = (
+        None if target.act_per_tensor_scale is None else target.act_per_tensor_scale.data_ptr()
+    )
+
+    stream = torch.cuda.Stream()
+    with torch.cuda.stream(stream):
+        scratch = _build_cuda_trellis(
+            301, 0.25, variable_rows=variable_rows, with_act_scale=with_act_scale
+        )
+        scratch_ref = weakref.ref(scratch.bitstreams)
+        scratch.transcode_into(target)
+        del scratch
+    gc.collect()
+    assert scratch_ref() is None
+    stream.synchronize()
+
+    for src, expected_act in ((src1, 0.25), (src2, 0.75)):
+        if src is src2:
+            src.transcode_into(target)
+        ref = src.empty_active(ConvRotInt8Tensor, device="cuda")
+        assert isinstance(ref, ConvRotInt8Tensor)
+        src.transcode_into(ref)
+        assert target.qdata.data_ptr() == qdata_ptr
+        assert target.scale.data_ptr() == scale_ptr
+        assert torch.equal(target.qdata, ref.qdata)
+        assert torch.equal(target.scale, ref.scale)
+        if with_act_scale:
+            assert target.act_per_tensor_scale is not None
+            assert target.act_per_tensor_scale.data_ptr() == act_ptr
+            assert target.act_per_tensor_scale.item() == pytest.approx(expected_act)
+
+    _assert_trellis_transcode_rejections(src1, target, with_act_scale=with_act_scale)
+
+    cpu_slots = {"row_widths": src1.row_widths.cpu()} if src1.row_widths is not None else None
+    empty_src = _apply_row_slice_plan(src1, src1.row_slice_plan(0, 0, cpu_slots=cpu_slots))
+    empty_target = empty_src.empty_active(ConvRotInt8Tensor, device="cuda")
+    empty_src.transcode_into(empty_target)
+    assert isinstance(empty_target, ConvRotInt8Tensor)
+    assert empty_target.shape == (0, src1.shape[1])
+    if with_act_scale:
+        assert empty_target.act_per_tensor_scale is not None
+        assert empty_target.act_per_tensor_scale.item() == pytest.approx(0.25)

@@ -3,9 +3,9 @@
 Trellis coding stores a ConvRot INT8 weight in 2 to 6 bits per weight. It can be
 executed directly in memory via `ConvRotTrellisTensor` (`F.linear`) and
 `piper_kernels.moe` (`"convrot_trellis"` across uniform 4-D, 2-D variable-row, and
-1-D variable-row + `slot_offsets` expert slabs) or decoded at load time via
-`ConvRotInt8Tensor.from_trellis` and `copy_from_trellis_` into ordinary ConvRot
-INT8 storage. This README owns the format and its encoder; the
+1-D variable-row + `slot_offsets` expert slabs) or transcoded into `ConvRotInt8Tensor`
+via `ConvRotTrellisTensor.empty_active` / `transcode_into`. This README owns the format
+and its encoder; the
 [weights guide](../../../docs/weights.md#encode-execute-and-decode-trellis-coded-weights)
 shows the API.
 
@@ -35,8 +35,8 @@ block size `T`, the ConvRot group size, and the logical dtype; the last two are
 stored for ConvRot INT8 already. Because each tensor's rate comes from its own
 shape, rates can differ between tensors.
 
-`ConvRotTrellisTensor.from_quantized`, `ConvRotInt8Tensor.from_trellis`, and
-`copy_from_trellis_` also accept a variable-row layout via `row_widths`
+`ConvRotTrellisTensor.from_quantized` and `from_storage` also accept a variable-row
+layout via `row_widths`
 (`uint8 [out]`): `bitstreams` becomes 1-D `uint8 [total_bytes]`, storing each row
 `r`'s `in / T` blocks of `row_widths[r]` stored bytes back-to-back with row byte
 offsets `(in / T) · prefix_sum(row_widths)`. Each row width must be a multiple of 4 in
@@ -93,8 +93,7 @@ and bytes `[code_bytes, code_bytes + 3]` duplicate bytes `[0, 3]` so every
      normalization (fusing FP16 block packing after activation/rotation on eligible
      `down` projections).
    - **Prescaled rounded INT8** (large-batch W8A8 linear with an INT8 backend at
-     `M >= 5`, MoE prefill, and `ConvRotInt8Tensor.from_trellis` /
-     `copy_from_trellis_`):
+     `M >= 5`, MoE prefill, and `ConvRotTrellisTensor.transcode_into(ConvRotInt8Tensor)`):
      `q_t = clamp(round_half_even(fp32(n_t) · fp32(M_b)), -127, 127)` in
      the rotated basis, as for any ConvRot INT8 weight. On eligible uniform NVIDIA
      SM12x workloads (`M = 5..256` with `block_size == 256` and `M = 5..128` with

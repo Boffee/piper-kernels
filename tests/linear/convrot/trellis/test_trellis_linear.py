@@ -42,6 +42,31 @@ _nvidia = pytest.mark.skipif(
 _multi_gpu = pytest.mark.skipif(torch.cuda.device_count() < 2, reason="requires >= 2 GPUs")
 
 
+def _decode_trellis_to_int8(
+    bitstreams: torch.Tensor,
+    block_scales: torch.Tensor,
+    scale: torch.Tensor,
+    *,
+    block_size: int,
+    group_size: int,
+    logical_dtype: torch.dtype = torch.bfloat16,
+    row_widths: torch.Tensor | None = None,
+) -> ConvRotInt8Tensor:
+    trellis = ConvRotTrellisTensor.from_quantized(
+        bitstreams,
+        block_scales,
+        scale,
+        block_size=block_size,
+        group_size=group_size,
+        logical_dtype=logical_dtype,
+        row_widths=row_widths,
+    )
+    target = trellis.empty_active(ConvRotInt8Tensor, device=trellis.device)
+    assert isinstance(target, ConvRotInt8Tensor)
+    trellis.transcode_into(target)
+    return target
+
+
 def _hip_target_param(arch: str, warp_size: int) -> object:
     return pytest.param(
         GPUTarget("hip", arch, warp_size),
@@ -1637,7 +1662,7 @@ def test_gpu_dequantize_matches_cpu_reference(variable_rows: bool, block_size: i
         rtol=1e-5,
         atol=1e-5,
     )
-    w_int8 = ConvRotInt8Tensor.from_trellis(
+    w_int8 = _decode_trellis_to_int8(
         gpu_bs, gpu_sc, gpu_scale, block_size=block_size, group_size=16, row_widths=gpu_widths
     )
     diff = (w_trellis.dequantize(torch.float32) - w_int8.dequantize(torch.float32)).abs()
@@ -2155,7 +2180,7 @@ def test_gpu_a16_unaligned_stream_xmul4_false_tail_and_splitk_odd_n() -> None:
     )
     torch.testing.assert_close(actual_a16.cpu(), expected_sk, rtol=rtol, atol=atol)
     if convrot_int8_w8a8_available(x_sk.device):
-        w_sk_int8 = ConvRotInt8Tensor.from_trellis(
+        w_sk_int8 = _decode_trellis_to_int8(
             w_sk.bitstreams,
             w_sk.block_scales,
             w_sk.scale,
@@ -2195,7 +2220,7 @@ def test_gpu_large_batch_w8a8_prefill_matches_int8(
         logical_dtype=dtype,
         row_widths=gpu_widths,
     )
-    w_int8 = ConvRotInt8Tensor.from_trellis(
+    w_int8 = _decode_trellis_to_int8(
         gpu_bs,
         gpu_sc,
         gpu_scale,
@@ -2282,7 +2307,7 @@ def test_gpu_large_batch_w8a8_multi_chunk_matches_int8(
         group_size=group_size,
         row_widths=gpu_widths,
     )
-    w_int8 = ConvRotInt8Tensor.from_trellis(
+    w_int8 = _decode_trellis_to_int8(
         gpu_bs,
         gpu_sc,
         gpu_scale,
@@ -2372,7 +2397,7 @@ def test_gpu_rdna4_gluon_w8a8_edge_cases_match_int8(
         group_size=group_size,
         logical_dtype=dtype,
     )
-    w_int8 = ConvRotInt8Tensor.from_trellis(
+    w_int8 = _decode_trellis_to_int8(
         gpu_bs,
         gpu_sc,
         gpu_scale,
@@ -2475,7 +2500,7 @@ def test_gpu_sm120_gluon_w8a8_launches_and_matches_int8(
         group_size=group_size,
         logical_dtype=dtype,
     )
-    w_int8 = ConvRotInt8Tensor.from_trellis(
+    w_int8 = _decode_trellis_to_int8(
         gpu_bs,
         gpu_sc,
         gpu_scale,
@@ -2543,7 +2568,7 @@ def test_gpu_sm120_gluon_w8a8_ineligible_fallbacks(
     out_fb, launched_fb = _record_triton_launches(lambda: F.linear(x_fb, w_fb))
     assert "trellis_gluon_w8a8_kernel" not in launched_fb
     assert "trellis_gluon_w8a8_reduce_kernel" not in launched_fb
-    w_fb_i8 = ConvRotInt8Tensor.from_trellis(
+    w_fb_i8 = _decode_trellis_to_int8(
         w_fb.bitstreams,
         w_fb.block_scales,
         w_fb.scale,
@@ -2561,7 +2586,7 @@ def test_gpu_sm120_gluon_w8a8_compile_and_cuda_graph() -> None:
     w_dyn = _make_weight(
         2048, 8448, block_size=256, group_size=256, bytes_per_block=148, device="cuda", seed=940
     )
-    w_dyn_i8 = ConvRotInt8Tensor.from_trellis(
+    w_dyn_i8 = _decode_trellis_to_int8(
         w_dyn.bitstreams,
         w_dyn.block_scales,
         w_dyn.scale,
@@ -2626,7 +2651,7 @@ def test_gpu_sm120_gluon_w8a8_misaligned_bitstream_fallback() -> None:
         group_size=256,
         logical_dtype=torch.bfloat16,
     )
-    w_int8 = ConvRotInt8Tensor.from_trellis(
+    w_int8 = _decode_trellis_to_int8(
         misaligned_bs,
         gpu_sc,
         gpu_scale,
@@ -3189,7 +3214,7 @@ def test_gpu_executes_cleanly_on_non_current_device() -> None:
             device="cuda:1",
             seed=991,
         )
-        uniform_int8 = ConvRotInt8Tensor.from_trellis(
+        uniform_int8 = _decode_trellis_to_int8(
             uniform_weight.bitstreams,
             uniform_weight.block_scales,
             uniform_weight.scale,

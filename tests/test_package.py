@@ -44,10 +44,17 @@ from piper_kernels import (
 from piper_kernels.linear.convrot import convrot_int8_linear
 from piper_kernels.linear.convrot.nvfp4 import convrot_nvfp4_linear
 from piper_kernels.linear.convrot.trellis import convrot_trellis_linear
-from piper_kernels.weights import QuantizedWeight, sharding
+from piper_kernels.weights import (
+    QuantizedWeight,
+    RowSlicePlan,
+    SlotSpan,
+    WeightCapabilities,
+    sharding,
+)
 from piper_kernels.weights.convrot import SUPPORTED_GROUP_SIZES
 from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
 from piper_kernels.weights.convrot.nvfp4 import ConvRotNVFP4Tensor
+from piper_kernels.weights.gguf import GgufTensor
 
 
 def test_removed_convrot_root_package_is_not_importable() -> None:
@@ -486,8 +493,18 @@ def test_compiler_module_public_exports_and_lazy_imports() -> None:
 
 
 def test_weights_public_exports() -> None:
-    assert piper_kernels.weights.__all__ == ["QuantizedWeight"]
+    assert piper_kernels.weights.__all__ == [
+        "QuantizedWeight",
+        "RowSlicePlan",
+        "SlotSpan",
+        "WeightCapabilities",
+    ]
     assert piper_kernels.weights.QuantizedWeight is QuantizedWeight
+    assert piper_kernels.weights.RowSlicePlan is RowSlicePlan
+    assert piper_kernels.weights.SlotSpan is SlotSpan
+    assert piper_kernels.weights.WeightCapabilities is WeightCapabilities
+    assert piper_kernels.weights.gguf.GgufTensor is GgufTensor
+    assert piper_kernels.weights.gguf.__all__ == ["GgufTensor", "validate_storage"]
     assert sharding.__all__ == [
         "ByteRange",
         "shard_quantized_weight",

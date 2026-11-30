@@ -7,9 +7,11 @@ import sys
 import pytest
 import torch
 
+from piper_kernels.gguf import GGUFQuantizationType
 from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
 from piper_kernels.weights.convrot.nvfp4 import ConvRotNVFP4Tensor
 from piper_kernels.weights.convrot.trellis import ConvRotTrellisTensor
+from piper_kernels.weights.gguf import GgufTensor
 from piper_kernels.weights.nvfp4 import PiperNVFP4Tensor
 
 
@@ -61,9 +63,11 @@ class NoLinear(importlib.abc.MetaPathFinder):
             raise AssertionError(f"Weight storage imported an operator: {fullname}")
 
 sys.meta_path.insert(0, NoLinear())
+from piper_kernels.gguf import GGUFQuantizationType
 from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
 from piper_kernels.weights.convrot.nvfp4 import ConvRotNVFP4Tensor
 from piper_kernels.weights.convrot.trellis import ConvRotTrellisTensor
+from piper_kernels.weights.gguf import GgufTensor
 from piper_kernels.weights.nvfp4 import PiperNVFP4Tensor
 from piper_kernels.weights.sharding import shard_quantized_weight
 
@@ -96,6 +100,15 @@ assert trellis.clone().float().shape == (8, 64)
 assert shard_quantized_weight(trellis, dim=0, start=0, length=4).shape == (4, 64)
 assert shard_quantized_weight(trellis, dim=1, start=0, length=16).shape == (8, 16)
 assert torch.isfinite(trellis.dequantize()).all()
+
+gguf = GgufTensor.from_quantized(
+    torch.randint(0, 256, (8, 68), dtype=torch.uint8),
+    quant_type=GGUFQuantizationType.Q8_0,
+)
+assert gguf.shape == (8, 64)
+assert gguf.empty_active(ConvRotInt8Tensor, device="meta").shape == (8, 64)
+assert gguf.row_slice_plan(0, 4).slots["packed"].shape == (4, 68)
+assert shard_quantized_weight(gguf, dim=0, start=0, length=4).shape == (4, 64)
 assert not any(name.startswith("piper_kernels.linear") for name in sys.modules)
 """
     subprocess.run([sys.executable, "-c", script], check=True)
@@ -109,6 +122,7 @@ assert not any(name.startswith("piper_kernels.linear") for name in sys.modules)
         ConvRotNVFP4Tensor,
         "convrot_trellis_uniform",
         "convrot_trellis_variable",
+        GgufTensor,
     ],
 )
 def test_mmap_checkpoint_and_parameter_assignment_preserve_storage(tmp_path, weight_type):
@@ -118,6 +132,12 @@ def test_mmap_checkpoint_and_parameter_assignment_preserve_storage(tmp_path, wei
     elif weight_type == "convrot_trellis_variable":
         weight = _sample_trellis_weight(variable_rows=True)
         expected_type = ConvRotTrellisTensor
+    elif weight_type is GgufTensor:
+        weight = GgufTensor.from_quantized(
+            torch.randint(0, 256, (8, 68), dtype=torch.uint8),
+            quant_type=GGUFQuantizationType.Q8_0,
+        )
+        expected_type = GgufTensor
     else:
         source = torch.randn(8, 64)
         kwargs = {} if weight_type is PiperNVFP4Tensor else {"group_size": 16}
@@ -127,11 +147,17 @@ def test_mmap_checkpoint_and_parameter_assignment_preserve_storage(tmp_path, wei
         expected_type = weight_type
     checkpoint = tmp_path / "weight.pt"
     torch.save({"weight": weight}, checkpoint)
-    with torch.serialization.safe_globals([expected_type]):
+    safe_types = (
+        [expected_type, GGUFQuantizationType] if expected_type is GgufTensor else [expected_type]
+    )
+    with torch.serialization.safe_globals(safe_types):
         restored = torch.load(checkpoint, mmap=True, weights_only=True)["weight"]
     assert type(restored) is expected_type
     assert restored.__class__.__module__.startswith("piper_kernels.weights.")
-    torch.testing.assert_close(restored.dequantize(), weight.dequantize(), rtol=0, atol=0)
+    if expected_type is GgufTensor:
+        assert torch.equal(restored.packed, weight.packed)
+    else:
+        torch.testing.assert_close(restored.dequantize(), weight.dequantize(), rtol=0, atol=0)
     layer = torch.nn.Linear(64, 8, bias=False, device="meta")
     layer.load_state_dict({"weight": restored}, assign=True)
     names, metadata = restored.__tensor_flatten__()

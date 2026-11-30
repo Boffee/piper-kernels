@@ -306,7 +306,7 @@ def _decode_trellis_moe_weights_to_int8(weights: MoEWeights) -> MoEWeights:
             if weights.down_slot_offsets is None
             else weights.down_qdata[int(weights.down_slot_offsets[slot].item()) :]
         )
-        up_t = ConvRotInt8Tensor.from_trellis(
+        up_trellis = ConvRotTrellisTensor.from_quantized(
             up_stream,
             weights.up_gate_block_scales[slot],
             weights.up_gate_scale[slot],
@@ -317,7 +317,10 @@ def _decode_trellis_moe_weights_to_int8(weights: MoEWeights) -> MoEWeights:
             if weights.up_gate_row_widths is None
             else weights.up_gate_row_widths[slot],
         )
-        dn_t = ConvRotInt8Tensor.from_trellis(
+        up_t = up_trellis.empty_active(ConvRotInt8Tensor, device=up_trellis.device)
+        assert isinstance(up_t, ConvRotInt8Tensor)
+        up_trellis.transcode_into(up_t)
+        dn_trellis = ConvRotTrellisTensor.from_quantized(
             dn_stream,
             weights.down_block_scales[slot],
             weights.down_scale[slot],
@@ -326,6 +329,9 @@ def _decode_trellis_moe_weights_to_int8(weights: MoEWeights) -> MoEWeights:
             logical_dtype=weights.logical_dtype,
             row_widths=None if weights.down_row_widths is None else weights.down_row_widths[slot],
         )
+        dn_t = dn_trellis.empty_active(ConvRotInt8Tensor, device=dn_trellis.device)
+        assert isinstance(dn_t, ConvRotInt8Tensor)
+        dn_trellis.transcode_into(dn_t)
         up_int8.append(up_t.qdata)
         dn_int8.append(dn_t.qdata)
     return MoEWeights.from_quantized(

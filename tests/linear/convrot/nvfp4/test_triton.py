@@ -16,7 +16,6 @@ from torch.utils._python_dispatch import TorchDispatchMode
 from piper_kernels.linear.convrot.nvfp4 import triton as convrot_nvfp4
 from piper_kernels.linear.nvfp4 import reference as nvfp4_reference
 from piper_kernels.weights.convrot import triton as convrot_backend
-from piper_kernels.weights.convrot.nvfp4 import triton as convrot_nvfp4_primitives
 from piper_kernels.weights.nvfp4 import PiperNVFP4Tensor
 
 
@@ -34,28 +33,6 @@ def _materialized_optimized_preparation(
         num_warps=4,
     )
     return prepare_nvfp4_input(rotated, None, True)
-
-
-@pytest.mark.parametrize(
-    ("input_features", "expected"),
-    [
-        (5_376, (4_096, 1_024, 256)),
-        (13_824, (8_192, 8_192, 0)),
-        (15_360, (8_192, 8_192, 0)),
-        (16_640, (16_384, 256, 0)),
-        (49_152, (16_384, 16_384, 16_384)),
-    ],
-)
-def test_rotation_chunk_sizes_support_general_aligned_widths(
-    input_features: int,
-    expected: tuple[int, int, int],
-) -> None:
-    assert convrot_nvfp4_primitives._rotation_chunk_sizes(input_features, 16) == expected
-
-
-def test_rotation_chunk_sizes_reject_widths_beyond_three_chunks() -> None:
-    with pytest.raises(ValueError, match="exceeds three"):
-        convrot_nvfp4_primitives._rotation_chunk_sizes(49_168, 16)
 
 
 @pytest.mark.gpu

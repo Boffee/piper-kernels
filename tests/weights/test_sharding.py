@@ -9,9 +9,11 @@ from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.nn import functional as F  # noqa: N812
 
 from piper_kernels import compile_options
+from piper_kernels.gguf import GGUFQuantizationType
 from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
 from piper_kernels.weights.convrot.nvfp4 import ConvRotNVFP4Tensor
 from piper_kernels.weights.convrot.trellis import ConvRotTrellisTensor
+from piper_kernels.weights.gguf import GgufTensor
 from piper_kernels.weights.nvfp4 import PiperNVFP4Tensor
 from piper_kernels.weights.sharding import (
     ByteRange,
@@ -679,3 +681,37 @@ def test_cuda_variable_row_trellis_multichunk_dim1_shard():
             rtol=2.5e-2,
             atol=2.5e-2,
         )
+
+
+def test_gguf_shard_dim0_and_reject_dim1():
+    packed = torch.randint(0, 256, (16, 144), dtype=torch.uint8)
+    full = GgufTensor.from_quantized(packed, quant_type=GGUFQuantizationType.Q4_K)
+    shard = shard_quantized_weight(full, dim=0, start=4, length=6)
+    _assert_metadata_and_ownership(shard, full)
+    assert shard.shape == (6, 256)
+    assert torch.equal(shard.packed, packed[4:10])
+    with pytest.raises(NotImplementedError, match="dim=1"):
+        shard_quantized_weight(full, dim=1, start=0, length=128)
+
+
+@pytest.mark.parametrize("variable_rows", [False, True])
+@pytest.mark.parametrize("dim", [0, 1])
+def test_trellis_shard_preserves_and_clones_act_per_tensor_scale(variable_rows, dim):
+    base = _trellis_weight(variable_rows=variable_rows)
+    act_scale = torch.tensor(0.375, dtype=torch.float32)
+    full = ConvRotTrellisTensor.from_quantized(
+        base.bitstreams,
+        base.block_scales,
+        base.scale,
+        block_size=base.block_size,
+        group_size=base.group_size,
+        logical_dtype=base.dtype,
+        row_widths=base.row_widths,
+        act_per_tensor_scale=act_scale,
+    )
+    length = full.shape[dim] // 2
+    shard = shard_quantized_weight(full, dim=dim, start=0, length=length)
+    _assert_metadata_and_ownership(shard, full)
+    assert shard.act_per_tensor_scale is not None
+    assert not torch._C._is_alias_of(shard.act_per_tensor_scale, act_scale)
+    torch.testing.assert_close(shard.act_per_tensor_scale, act_scale, rtol=0, atol=0)

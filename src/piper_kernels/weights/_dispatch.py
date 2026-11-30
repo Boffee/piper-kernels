@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import functools
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, ClassVar, Self, cast
+from typing import TYPE_CHECKING, Any, ClassVar, NamedTuple, Self, cast
 
 import torch
+from torch._subclasses.fake_tensor import FakeTensor
 from torch.utils._python_dispatch import return_and_correct_aliasing
 
 from piper_kernels._source_hash import package_source_digest
@@ -16,6 +18,30 @@ if TYPE_CHECKING:
     from torch._ops import OpOverload
 
 _IGNORED_COPY_METADATA = frozenset({"dtype", "transposed"})
+
+
+class SlotSpan(NamedTuple):
+    """Contiguous element span ``[offset, offset + prod(shape))`` inside a source storage slot."""
+
+    offset: int
+    shape: tuple[int, ...]
+
+
+class RowSlicePlan(NamedTuple):
+    """Contiguous row-slice projection across all present storage slots and metadata."""
+
+    slots: Mapping[str, SlotSpan | None]
+    metadata: Mapping[str, object]
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class WeightCapabilities:
+    """Meta-safe layout capabilities reported by a :class:`QuantizedWeight` instance."""
+
+    direct_execution: bool
+    addmm_update: bool = False
+    add_update: bool = False
+    column_sharding: bool = False
 
 
 @functools.cache
@@ -29,6 +55,129 @@ def require_untransposed(weight: QuantizedWeight, operation: str) -> None:
     if weight.transposed:
         raise NotImplementedError(
             f"{type(weight).__name__} {operation} does not support a transposed weight"
+        )
+
+
+def validate_cpu_slot_mapping(
+    weight: QuantizedWeight,
+    cpu_slots: object,
+    *,
+    expected_names: Sequence[str] = (),
+    operation: str = "validate_cpu_slots",
+) -> dict[str, torch.Tensor]:
+    """Validate a mapping of CPU-resident storage slots required by a weight format."""
+    if not isinstance(cpu_slots, Mapping):
+        raise TypeError(
+            f"{type(weight).__name__} {operation} cpu_slots must be a mapping, "
+            f"got {type(cpu_slots).__name__}"
+        )
+    expected = set(expected_names)
+    missing = [name for name in expected_names if name not in cpu_slots]
+    if missing:
+        raise ValueError(f"{type(weight).__name__} {operation} missing CPU slots: {missing}")
+    extra = sorted(set(cpu_slots) - expected)
+    if extra:
+        raise ValueError(
+            f"{type(weight).__name__} {operation} received unexpected CPU slots: {extra}"
+        )
+    validated: dict[str, torch.Tensor] = {}
+    for name in expected_names:
+        value = cpu_slots[name]
+        if not isinstance(value, torch.Tensor) or isinstance(value, QuantizedWeight):
+            raise TypeError(
+                f"{type(weight).__name__} {operation} slot {name!r} must be a plain torch.Tensor"
+            )
+        if value.layout is not torch.strided:
+            raise ValueError(
+                f"{type(weight).__name__} {operation} slot {name!r} must use strided layout"
+            )
+        if isinstance(value, FakeTensor) or value.device.type != "cpu":
+            raise ValueError(
+                f"{type(weight).__name__} {operation} slot {name!r} must be a materialized CPU "
+                f"tensor, got {value.device}"
+            )
+        validated[name] = value
+    return validated
+
+
+def validate_row_slice_bounds(
+    weight: QuantizedWeight,
+    start: int,
+    end: int,
+    *,
+    cpu_slots: object = None,
+    expected_cpu_slots: Sequence[str] = (),
+) -> tuple[int, int, dict[str, torch.Tensor], dict[str, object]]:
+    """Validate 2-D untransposed row-slice bounds, storage, and optional CPU slots."""
+    require_untransposed(weight, "row_slice_plan")
+    if weight.ndim != 2:
+        raise NotImplementedError(f"{type(weight).__name__} row_slice_plan requires a 2-D weight")
+    weight._validate_storage_for_export()
+    if type(start) is not int or type(end) is not int:
+        raise TypeError("row_slice_plan start and end must be concrete integers")
+    rows, cols = int(weight.shape[0]), int(weight.shape[1])
+    if start < 0 or end < start or end > rows:
+        raise ValueError(
+            f"{type(weight).__name__} row_slice_plan requires 0 <= start <= end <= {rows}, "
+            f"got [{start}, {end})"
+        )
+    resolved_cpu_slots = {} if cpu_slots is None else cpu_slots
+    validated_cpu = validate_cpu_slot_mapping(
+        weight,
+        resolved_cpu_slots,
+        expected_names=expected_cpu_slots,
+        operation="row_slice_plan",
+    )
+    _, attributes = weight.__tensor_flatten__()
+    metadata: dict[str, object] = {
+        key: value for key, value in attributes.items() if key != "transposed"
+    }
+    return rows, cols, validated_cpu, metadata
+
+
+def validate_empty_active_args(
+    weight: QuantizedWeight,
+    target_type: object,
+    device: object,
+) -> torch.device:
+    """Validate ``empty_active`` source state, target class, and destination device."""
+    require_untransposed(weight, "empty_active")
+    weight._validate_storage_for_export()
+    if not isinstance(target_type, type) or not issubclass(target_type, torch.Tensor):
+        raise TypeError(
+            f"{type(weight).__name__} empty_active target_type must be a torch.Tensor subclass, "
+            f"got {target_type!r}"
+        )
+    if not isinstance(device, (torch.device, str)):
+        raise TypeError(
+            f"{type(weight).__name__} empty_active device must be torch.device or str, "
+            f"got {type(device).__name__}"
+        )
+    try:
+        return torch.device(device)
+    except (RuntimeError, ValueError) as error:
+        raise ValueError(
+            f"{type(weight).__name__} empty_active invalid device: {device!r}"
+        ) from error
+
+
+def validate_transcode_target_type(
+    source: QuantizedWeight,
+    target: object,
+    *,
+    supported_types: tuple[type[torch.Tensor], ...],
+) -> None:
+    """Validate untransposed source storage and check whether ``target`` has a supported type."""
+    require_untransposed(source, "transcode_into")
+    source._validate_storage_for_export()
+    if not isinstance(target, torch.Tensor):
+        raise TypeError(
+            f"{type(source).__name__} transcode_into target must be a torch.Tensor, "
+            f"got {type(target).__name__}"
+        )
+    if type(target) not in supported_types:
+        raise NotImplementedError(
+            f"{type(source).__name__} does not support transcoding into {type(target).__name__}"
         )
 
 
@@ -241,6 +390,7 @@ class QuantizedWeight(torch.Tensor):
     tensor_attribute_names: ClassVar[list[str]]
     optional_tensor_data_names: ClassVar[list[str]] = []
     optional_tensor_attribute_names: ClassVar[list[str]] = []
+    cpu_validated_slots: ClassVar[tuple[str, ...]] = ()
 
     _format_name: ClassVar[str]
     _contiguous_memory_format_only: ClassVar[bool] = False
@@ -432,6 +582,55 @@ class QuantizedWeight(torch.Tensor):
         raise NotImplementedError(
             f"{type(self).__name__} does not implement quantized storage export"
         )
+
+    @property
+    def default_active_type(self) -> type[torch.Tensor] | None:
+        """Default active execution tensor class, or ``None`` for direct execution as ``cls``."""
+        return None
+
+    @property
+    def capabilities(self) -> WeightCapabilities:
+        """Return meta-safe layout capabilities for this quantized weight instance."""
+        raise NotImplementedError(
+            f"{type(self).__name__} does not implement quantized weight capabilities"
+        )
+
+    def validate_cpu_slots(self, cpu_slots: Mapping[str, torch.Tensor]) -> None:
+        """Validate host-resident storage slots required before slicing or execution."""
+        validate_cpu_slot_mapping(self, cpu_slots, expected_names=())
+
+    def row_slice_plan(
+        self,
+        start: int,
+        end: int,
+        *,
+        cpu_slots: Mapping[str, torch.Tensor] | None = None,
+    ) -> RowSlicePlan:
+        """Compute contiguous per-slot element spans for logical output rows ``[start, end)``."""
+        del start, end, cpu_slots
+        raise NotImplementedError(
+            f"{type(self).__name__} does not implement contiguous row slicing"
+        )
+
+    def empty_active(
+        self,
+        target_type: type[torch.Tensor],
+        *,
+        device: torch.device | str,
+    ) -> torch.Tensor:
+        """Allocate an uninitialized active target tensor compatible with ``transcode_into``.
+
+        ``target_type=torch.Tensor`` denotes a contiguous dense tensor in this weight's
+        logical dtype. Subclasses raise ``NotImplementedError`` for unsupported targets.
+        """
+        validate_empty_active_args(self, target_type, device)
+        raise NotImplementedError(
+            f"{type(self).__name__} does not support transcoding to {target_type.__name__}"
+        )
+
+    def transcode_into(self, target: torch.Tensor) -> None:
+        """Transcode this weight's storage into a preallocated compatible ``target`` in place."""
+        validate_transcode_target_type(self, target, supported_types=())
 
     def as_storage(self) -> tuple[dict[str, torch.Tensor], dict[str, Any]]:
         """Return canonical zero-copy storage tensors and plain metadata for transport."""
@@ -646,6 +845,13 @@ QuantizedWeight.implements_torch_function(torch._has_compatible_shallow_copy_typ
 
 __all__ = [
     "QuantizedWeight",
+    "RowSlicePlan",
+    "SlotSpan",
+    "WeightCapabilities",
     "require_untransposed",
     "unsupported_operation_dispatch",
+    "validate_cpu_slot_mapping",
+    "validate_empty_active_args",
+    "validate_row_slice_bounds",
+    "validate_transcode_target_type",
 ]
