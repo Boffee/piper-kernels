@@ -49,6 +49,7 @@ def apply_activation(
     activation: str | None,
     *,
     dtype: torch.dtype | None = None,
+    up_first: bool = False,
 ) -> torch.Tensor:
     """Apply supported input activation functions in FP32 and cast to ``dtype`` if given."""
     if activation is None:
@@ -56,8 +57,9 @@ def apply_activation(
     if activation == "gelu_tanh":
         result = F.gelu(value.float(), approximate="tanh")
     elif activation == "swiglu":
-        first, gate = value.float().chunk(2, dim=-1)
-        result = first * F.silu(gate)
+        first, second = value.float().chunk(2, dim=-1)
+        up, gate = (first, second) if up_first else (second, first)
+        result = up * F.silu(gate)
     else:
         raise ValueError(f"unsupported activation: {activation}")
     return result if dtype is None else result.to(dtype)

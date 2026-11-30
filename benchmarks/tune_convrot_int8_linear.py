@@ -59,7 +59,7 @@ class ConvRotInt8Workload:
 
     def common_configuration(self) -> dict[str, object]:
         """Return provider-neutral workload metadata."""
-        logical_input_layout = "up_gate" if self.shape.input_activation == "swiglu" else "plain"
+        logical_input_layout = "gate_up" if self.shape.input_activation == "swiglu" else "plain"
         return {
             **self.config.as_dict(),
             "input_activation": self.shape.input_activation or "none",

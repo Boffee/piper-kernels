@@ -6,7 +6,7 @@ Runtime bodies resolve implementations again, including after compiler rewrites.
 
 import torch
 
-from piper_kernels._input_activations import input_activation_width
+from piper_kernels._input_activations import input_activation_width, validate_up_first
 
 from . import _backend
 
@@ -20,10 +20,19 @@ def linear(
     group_size: int,
     activation_fn: str | None = None,
     input_scale: torch.Tensor | None = None,
+    up_first: bool = False,
 ) -> torch.Tensor:
     """Dispatch the stable linear operation to a supported implementation."""
+    validate_up_first(up_first)
     return _backend.require_linear_backend(input).linear(
-        input, weight_qdata, weight_scale, bias, group_size, activation_fn, input_scale
+        input,
+        weight_qdata,
+        weight_scale,
+        bias,
+        group_size,
+        activation_fn,
+        input_scale,
+        up_first=up_first,
     )
 
 
@@ -36,7 +45,9 @@ def _linear_fake(
     _group_size: int,
     _activation_fn: str | None = None,
     _input_scale: torch.Tensor | None = None,
+    up_first: bool = False,
 ) -> torch.Tensor:
+    validate_up_first(up_first)
     return input.new_empty((*input.shape[:-1], weight_scale.shape[0]))
 
 
@@ -46,10 +57,12 @@ def prepare_input(
     group_size: int,
     activation_fn: str | None = None,
     input_scale: torch.Tensor | None = None,
+    up_first: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Dispatch the stable prepare_input operation to a supported implementation."""
+    validate_up_first(up_first)
     return _backend.select_preparation_backend(input).prepare_input(
-        input, group_size, activation_fn, input_scale
+        input, group_size, activation_fn, input_scale, up_first=up_first
     )
 
 
@@ -59,7 +72,9 @@ def _prepare_input_fake(
     _group_size: int,
     activation_fn: str | None = None,
     _input_scale: torch.Tensor | None = None,
+    up_first: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    validate_up_first(up_first)
     input_width = input.shape[-1] // input_activation_width(activation_fn)
     return (
         input.new_empty((*input.shape[:-1], input_width), dtype=torch.int8),

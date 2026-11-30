@@ -66,9 +66,10 @@ def linear(
     *,
     activation_fn: str | None = None,
     input_scale: torch.Tensor | None = None,
+    up_first: bool = False,
 ) -> torch.Tensor:
     """Run the portable PyTorch ConvRot W8A8 linear implementation."""
-    prepared_input = apply_input_activation(input, activation_fn)
+    prepared_input = apply_input_activation(input, activation_fn, up_first=up_first)
     input_qdata, row_scales = prepare_input(prepared_input, group_size, input_scale)
     return linear_prepared(
         input_qdata,

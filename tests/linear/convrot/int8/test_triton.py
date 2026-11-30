@@ -220,15 +220,18 @@ def test_fused_rotation_quantization_matches_fp32_rotation_exactly(
     [512, 5_376, 9_728, 14_336, 16_640, 28_672, 40_960, 49_152],
 )
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("up_first", [False, True], ids=["gate-up", "up-gate"])
 @pytest.mark.skipif(torch.version.hip is not None, reason="NVIDIA-only low-level utility")
-def test_fused_up_gate_swiglu_preparation_matches_materialized_path(
+def test_fused_swiglu_preparation_matches_materialized_path(
     in_features: int,
     dtype: torch.dtype,
+    up_first: bool,
 ) -> None:
     torch.manual_seed(75)
     rows = 7
     raw_activation = torch.randn(rows, 2 * in_features, dtype=dtype, device="cuda")
-    up, gate = raw_activation.chunk(2, dim=-1)
+    first, second = raw_activation.chunk(2, dim=-1)
+    up, gate = (first, second) if up_first else (second, first)
     activation = up.float() * torch.nn.functional.silu(gate.float())
     rotated = torch.empty_like(activation, dtype=torch.float32)
     expected_qdata = torch.empty_like(activation, dtype=torch.int8)
@@ -249,6 +252,7 @@ def test_fused_up_gate_swiglu_preparation_matches_materialized_path(
         actual_scale,
         256,
         activation_fn="swiglu",
+        up_first=up_first,
         num_warps=nvidia_policy.select_execution_plan(
             AcceleratorTarget.from_device(activation.device), in_features=in_features
         ).fused_num_warps,
@@ -560,7 +564,7 @@ def test_prepared_linear_populates_caller_owned_output(with_bias: bool) -> None:
 def test_fused_preparation_keeps_rotation_beyond_fp16_range(activation_fn):
     signs = rotate_groups(torch.eye(256, device="cuda")[:1], 256).sign().to(torch.float16)
     if activation_fn == "swiglu":
-        activation = torch.cat((signs * 128, torch.full_like(signs, 128)), dim=-1)
+        activation = torch.cat((torch.full_like(signs, 128), signs * 128), dim=-1)
         maximum = 262144.0
     else:
         activation = signs * 8192
@@ -1501,7 +1505,7 @@ def test_fused_preparation_rejects_unsupported_row_width() -> None:
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA or ROCm GPU is not available")
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("with_bias", [False, True], ids=["no-bias", "bias"])
-def test_fused_up_gate_swiglu_linear_matches_materialized_path(
+def test_fused_swiglu_linear_matches_materialized_path(
     dtype: torch.dtype,
     with_bias: bool,
 ) -> None:
@@ -1521,9 +1525,10 @@ def test_fused_up_gate_swiglu_linear_matches_materialized_path(
         group_size=256,
         logical_dtype=dtype,
     )
-    raw_activation = torch.randn(rows, 2 * in_features, dtype=dtype, device="cuda")
+    raw_up_gate = torch.randn(rows, 2 * in_features, dtype=dtype, device="cuda")
     bias = torch.randn(out_features, dtype=dtype, device="cuda") if with_bias else None
-    up, gate = raw_activation.chunk(2, dim=-1)
+    up, gate = raw_up_gate.chunk(2, dim=-1)
+    raw_gate_up = torch.cat((gate, up), dim=-1)
 
     expected = linear(
         up.float() * torch.nn.functional.silu(gate.float()),
@@ -1532,9 +1537,13 @@ def test_fused_up_gate_swiglu_linear_matches_materialized_path(
         256,
         bias,
     ).to(dtype)
-    actual = convrot_int8_linear(raw_activation, weight, bias, activation_fn="swiglu")
+    actual_default = convrot_int8_linear(raw_gate_up, weight, bias, activation_fn="swiglu")
+    actual_up_first = convrot_int8_linear(
+        raw_up_gate, weight, bias, activation_fn="swiglu", up_first=True
+    )
 
-    torch.testing.assert_close(actual, expected, rtol=0.02, atol=0.02)
+    assert torch.equal(actual_default, actual_up_first)
+    torch.testing.assert_close(actual_default, expected, rtol=0.02, atol=0.02)
 
 
 @pytest.mark.parametrize(

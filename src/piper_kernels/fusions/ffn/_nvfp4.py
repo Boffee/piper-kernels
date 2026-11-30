@@ -512,8 +512,9 @@ def run_chunked_ffn(
         chunk_row_count = stop - start
         projections = projection_workspace[:chunk_row_count]
         prepared_source: tuple[torch.Tensor, torch.Tensor] | None = None
+        # Reverse (up, gate) to canonical [gate | up] column ordering for SwiGLU preparation.
         for index, (source, per_tensor_scale) in enumerate(
-            zip(sources, source_per_tensor_scales, strict=True)
+            reversed(tuple(zip(sources, source_per_tensor_scales, strict=True)))
         ):
             if prepared_source is None or not shared_input_preparation:
                 prepared_source = _prepare_source_chunk(

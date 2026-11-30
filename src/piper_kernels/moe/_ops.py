@@ -62,7 +62,7 @@ class _MoEWeightStorage:
     down_global_scale: torch.Tensor | None = None
     group_size: int = 0
     activation_fn: str = "swiglu"
-    gate_first: bool = True
+    up_first: bool = False
     high_first: bool = False
     up_gate_block_scales: torch.Tensor | None = None
     down_block_scales: torch.Tensor | None = None
@@ -80,7 +80,7 @@ class _MoEWeightStorage:
     def activation(self) -> reference._ActivationConfig:
         return reference._ActivationConfig(
             activation_fn=self.activation_fn,
-            gate_first=self.gate_first,
+            up_first=self.up_first,
             gate_bound=self.gate_bound,
             up_bound=self.up_bound,
         )
@@ -135,7 +135,7 @@ _OP_MID_DEFAULTS: tuple[object, ...] = (None, None, None, None, None)
 _OP_TAIL_DEFAULTS: tuple[object, ...] = (
     0,
     "swiglu",
-    True,
+    False,
     False,
     0,
     None,
@@ -213,7 +213,7 @@ class _MoEOperands:
         tail: tuple[Any, ...] = (
             w.group_size,
             w.activation_fn,
-            w.gate_first,
+            w.up_first,
             w.high_first,
             self.active_slots_hint,
             w.up_gate_block_scales,
@@ -252,7 +252,7 @@ class _MoEOperands:
             self.accumulate,
             w.group_size,
             w.activation_fn,
-            w.gate_first,
+            w.up_first,
             w.high_first,
             self.active_slots_hint,
             w.up_gate_block_size,
@@ -487,8 +487,8 @@ def _validate_weight_storage(
     reference.validate_moe_activation_bounds(
         weights.activation_fn, weights.gate_bound, weights.up_bound
     )
-    if not isinstance(weights.gate_first, bool) or not isinstance(weights.high_first, bool):
-        raise TypeError("MoE gate_first and high_first must be booleans")
+    if not isinstance(weights.up_first, bool) or not isinstance(weights.high_first, bool):
+        raise TypeError("MoE up_first and high_first must be booleans")
     if weights.act_quant is not None and (
         type(weights.act_quant) is not str or weights.act_quant != "dynamic"
     ):
@@ -991,7 +991,7 @@ def _run_moe_ffn(ops: _MoEOperands) -> torch.Tensor:
         accumulate=ops.accumulate,
         group_size=w.group_size,
         activation_fn=w.activation_fn,
-        gate_first=w.gate_first,
+        up_first=w.up_first,
         high_first=w.high_first,
         up_gate_block_scales=w.up_gate_block_scales,
         down_block_scales=w.down_block_scales,
@@ -1023,7 +1023,7 @@ def moe_ffn(
     prepared_scale: torch.Tensor | None = None,
     group_size: int = 0,
     activation_fn: str = "swiglu",
-    gate_first: bool = True,
+    up_first: bool = False,
     high_first: bool = False,
     active_slots_hint: int = 0,
     up_gate_block_scales: torch.Tensor | None = None,
@@ -1053,7 +1053,7 @@ def moe_ffn(
                 down_global_scale,
                 group_size,
                 activation_fn,
-                gate_first,
+                up_first,
                 high_first,
                 up_gate_block_scales,
                 down_block_scales,
@@ -1103,7 +1103,7 @@ def moe_ffn_(
     accumulate: bool = False,
     group_size: int = 0,
     activation_fn: str = "swiglu",
-    gate_first: bool = True,
+    up_first: bool = False,
     high_first: bool = False,
     active_slots_hint: int = 0,
     up_gate_block_scales: torch.Tensor | None = None,
@@ -1133,7 +1133,7 @@ def moe_ffn_(
                 down_global_scale,
                 group_size,
                 activation_fn,
-                gate_first,
+                up_first,
                 high_first,
                 up_gate_block_scales,
                 down_block_scales,

@@ -155,7 +155,7 @@ def _load_activate_rotate_tile(
     block_k: tl.constexpr,
     group_size: tl.constexpr,
     is_gated: tl.constexpr,
-    gate_first: tl.constexpr,
+    up_first: tl.constexpr,
     has_gate_bound: tl.constexpr,
     has_up_bound: tl.constexpr,
     accelerator_backend: tl.constexpr,
@@ -169,8 +169,8 @@ def _load_activate_rotate_tile(
         base = pair_idx * (inter_i64 * 2) + k_offs_i64
         first = tl.load(mid_ptr + base, mask=k_valid, other=0.0).to(tl.float32)
         second = tl.load(mid_ptr + base + inter_i64, mask=k_valid, other=0.0).to(tl.float32)
-        gate = first if gate_first else second
-        up = second if gate_first else first
+        up = first if up_first else second
+        gate = second if up_first else first
         if has_gate_bound:
             gate = tl.minimum(gate, gate_bound)
         if has_up_bound:
@@ -210,7 +210,7 @@ def moe_m1_activate_rotate_kernel(
     block_size: tl.constexpr,
     group_size: tl.constexpr,
     is_gated: tl.constexpr,
-    gate_first: tl.constexpr,
+    up_first: tl.constexpr,
     has_gate_bound: tl.constexpr,
     has_up_bound: tl.constexpr,
     accelerator_backend: tl.constexpr,
@@ -248,7 +248,7 @@ def moe_m1_activate_rotate_kernel(
         block_k=block_size,
         group_size=group_size,
         is_gated=is_gated,
-        gate_first=gate_first,
+        up_first=up_first,
         has_gate_bound=has_gate_bound,
         has_up_bound=has_up_bound,
         accelerator_backend=accelerator_backend,

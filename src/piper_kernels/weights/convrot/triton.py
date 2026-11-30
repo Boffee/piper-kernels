@@ -79,22 +79,24 @@ def load_activated_rotated_chunk(
     inverse_sqrt_group: tl.constexpr,
     activation_fn: tl.constexpr,
     accelerator_backend: tl.constexpr,
+    up_first: tl.constexpr = False,
 ):
     """Load, optionally activate, and rotate one group-aligned row slice."""
     offsets = chunk_start + chunk_offsets
     mask = offsets < row_width
     if activation_fn == "swiglu":
-        up = tl.load(
+        first = tl.load(
             input_ptr + input_row_offset + offsets,
             mask=mask,
             other=0.0,
         ).to(tl.float32)
-        gate = tl.load(
+        second = tl.load(
             input_ptr + input_row_offset + row_width + offsets,
             mask=mask,
             other=0.0,
         ).to(tl.float32)
-        values = up
+        values = first if up_first else second
+        gate = second if up_first else first
     else:
         values = tl.load(
             input_ptr + input_row_offset + offsets,
@@ -154,6 +156,7 @@ def load_rotated_chunk(
     activation_fn: tl.constexpr,
     accelerator_backend: tl.constexpr,
     gguf_quant_type: tl.constexpr,
+    up_first: tl.constexpr = False,
 ):
     """Load one group-aligned dense/activated or packed GGUF slice and rotate it."""
     if gguf_quant_type >= 0:
@@ -179,6 +182,7 @@ def load_rotated_chunk(
         inverse_sqrt_group,
         activation_fn,
         accelerator_backend,
+        up_first,
     )
 
 

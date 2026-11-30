@@ -40,6 +40,8 @@ class _RecordingBackend:
         group_size,
         activation_fn=None,
         input_scale=None,
+        *,
+        up_first=False,
     ):
         self.calls.append("linear")
         return reference.linear(
@@ -50,12 +52,22 @@ class _RecordingBackend:
             bias,
             activation_fn=activation_fn,
             input_scale=input_scale,
+            up_first=up_first,
         )
 
-    def prepare_input(self, value, group_size, activation_fn=None, input_scale=None, *, out=None):
+    def prepare_input(
+        self,
+        value,
+        group_size,
+        activation_fn=None,
+        input_scale=None,
+        *,
+        up_first=False,
+        out=None,
+    ):
         self.calls.append("prepare")
         prepared = reference.prepare_input(
-            apply_activation(value, activation_fn), group_size, input_scale
+            apply_activation(value, activation_fn, up_first=up_first), group_size, input_scale
         )
         if out is None:
             return prepared

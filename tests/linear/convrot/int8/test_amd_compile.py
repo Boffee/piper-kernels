@@ -206,6 +206,7 @@ def test_amd_activated_preparation_compiles(
         "accelerator_backend": "hip",
         "gguf_quant_type": -1,
         "fold_norm_into_scale": fold_norm,
+        "up_first": False,
         **({} if static else {"static_scale_ptr": None}),
     }
     source = ASTSource(

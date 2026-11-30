@@ -142,7 +142,7 @@ def test_convrot_int8_shape_boundaries_match_portable_math(
         operands.up.bias,
     )
     expected = int8_reference.linear(
-        torch.cat((up_result, gate_result), dim=-1),
+        torch.cat((gate_result, up_result), dim=-1),
         operands.down.qdata,
         operands.down.scale,
         operands.down.group_size,
@@ -889,7 +889,7 @@ def test_nvfp4_activation_dynamic_scale_matches_fp32_reference(
     if activation == "gelu_tanh":
         expected = F.gelu(projections.float(), approximate="tanh").abs().amax() / (448.0 * 6.0)
     else:
-        value, gate = projections.chunk(2, dim=-1)
+        gate, value = projections.chunk(2, dim=-1)
         expected = (value.float() * F.silu(gate.float())).abs().amax() / (448.0 * 6.0)
     torch.testing.assert_close(
         nvfp4_backend.dynamic_scale(projections, activation_fn=activation),

@@ -226,6 +226,7 @@ def _int8_ffn_reference(
         down.scale.cpu(),
         down.group_size,
         activation_fn="gelu_tanh" if activation == "gelu" else "swiglu",
+        up_first=activation == "swiglu",
     )
 
 

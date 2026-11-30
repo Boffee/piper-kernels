@@ -35,7 +35,7 @@ class _ActivationConfig:
     """Normalized MoE intermediate activation configuration."""
 
     activation_fn: str = "swiglu"
-    gate_first: bool = True
+    up_first: bool = False
     gate_bound: float | None = None
     up_bound: float | None = None
 
@@ -93,14 +93,14 @@ def _activate_intermediate(
     values: torch.Tensor,
     activation_fn: str,
     *,
-    gate_first: bool,
+    up_first: bool,
     gate_bound: float | None = None,
     up_bound: float | None = None,
 ) -> torch.Tensor:
     activated_fn = parse_moe_activation(activation_fn, name="MoE")
     if is_gated_activation(activated_fn):
         first, second = values.float().chunk(2, dim=-1)
-        gate, up = (first, second) if gate_first else (second, first)
+        up, gate = (first, second) if up_first else (second, first)
         if gate_bound is not None:
             gate = torch.clamp(gate, max=gate_bound)
         if up_bound is not None:
@@ -221,7 +221,7 @@ def _make_slot_evaluator(
     prepared_scale: torch.Tensor | None,
     group_size: int,
     activation_fn: str,
-    gate_first: bool,
+    up_first: bool,
     high_first: bool,
     up_gate_block_scales: torch.Tensor | None,
     down_block_scales: torch.Tensor | None,
@@ -255,7 +255,7 @@ def _make_slot_evaluator(
             activated = _activate_intermediate(
                 mid,
                 activation_fn,
-                gate_first=gate_first,
+                up_first=up_first,
                 gate_bound=gate_bound,
                 up_bound=up_bound,
             ).to(logical_dtype)
@@ -300,7 +300,7 @@ def _make_slot_evaluator(
             activated = _activate_intermediate(
                 mid,
                 activation_fn,
-                gate_first=gate_first,
+                up_first=up_first,
                 gate_bound=gate_bound,
                 up_bound=up_bound,
             )
@@ -347,7 +347,7 @@ def _make_slot_evaluator(
             activated = _activate_intermediate(
                 mid,
                 activation_fn,
-                gate_first=gate_first,
+                up_first=up_first,
                 gate_bound=gate_bound,
                 up_bound=up_bound,
             )
@@ -372,7 +372,7 @@ def _make_slot_evaluator(
         activated = _activate_intermediate(
             mid,
             activation_fn,
-            gate_first=gate_first,
+            up_first=up_first,
             gate_bound=gate_bound,
             up_bound=up_bound,
         ).to(logical_dtype)
@@ -407,7 +407,7 @@ def moe_ffn_reference(
     accumulate: bool = False,
     group_size: int = 0,
     activation_fn: str = "swiglu",
-    gate_first: bool = True,
+    up_first: bool = False,
     high_first: bool = False,
     up_gate_block_scales: torch.Tensor | None = None,
     down_block_scales: torch.Tensor | None = None,
@@ -452,7 +452,7 @@ def moe_ffn_reference(
             prepared_scale=prepared_scale,
             group_size=group_size,
             activation_fn=activation_fn,
-            gate_first=gate_first,
+            up_first=up_first,
             high_first=high_first,
             up_gate_block_scales=up_gate_block_scales,
             down_block_scales=down_block_scales,

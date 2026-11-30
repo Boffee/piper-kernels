@@ -291,6 +291,13 @@ def run_chunked_ffn(
             rows=capacity,
         )
     )
+    # Unfused SwiGLU preparation expects canonical [gate | up] column ordering.
+    unfused_sources = (sources[1], sources[0]) if len(sources) == 2 else sources
+    unfused_second_projection = (
+        (unfused_sources[1].weight_qdata, unfused_sources[1].weight_scale, unfused_sources[1].bias)
+        if shared_source and len(unfused_sources) == 2
+        else None
+    )
     projection_features = (
         intermediate_features if fused_swiglu else len(sources) * intermediate_features
     )
@@ -342,18 +349,19 @@ def run_chunked_ffn(
                     out=projections,
                 )
             else:
+                primary = unfused_sources[0]
                 backend.linear_prepared(
                     prepared_input,
                     prepared_scale,
-                    source.weight_qdata,
-                    source.weight_scale,
-                    source.bias,
+                    primary.weight_qdata,
+                    primary.weight_scale,
+                    primary.bias,
                     input.dtype,
                     out=projections,
-                    second_projection=second_projection,
+                    second_projection=unfused_second_projection,
                 )
         else:
-            for index, source in enumerate(sources):
+            for index, source in enumerate(unfused_sources):
                 backend.prepare_input(
                     input_2d[start:stop],
                     source.group_size,

@@ -6,7 +6,11 @@ from typing import Any
 import torch
 from torch._subclasses.fake_tensor import FakeTensor
 
-from piper_kernels._input_activations import InputActivation, input_activation_width
+from piper_kernels._input_activations import (
+    InputActivation,
+    input_activation_width,
+    validate_up_first,
+)
 from piper_kernels.linear._dispatch import (
     apply_linear_autocast,
     bind_linear_arguments,
@@ -55,6 +59,7 @@ def linear(
     *,
     activation_fn: str | None = None,
     input_scale: torch.Tensor | None = None,
+    up_first: bool = False,
 ) -> torch.Tensor:
     """Apply raw ConvRot INT8 storage to a floating-point activation.
 
@@ -65,6 +70,7 @@ def linear(
     """
     if qdata.ndim != 2:
         raise ValueError("ConvRot INT8 linear requires 2-D qdata")
+    validate_up_first(up_first)
     validate_activation_scale(input_scale, qdata.device)
     in_features = qdata.shape[1]
     bias = _validate_linear(
@@ -88,6 +94,7 @@ def linear(
             bias,
             activation_fn=activation_fn,
             input_scale=input_scale,
+            up_first=up_first,
         )
     if torch.compiler.is_compiling() or isinstance(input, FakeTensor):
         return _ops.linear(
@@ -98,6 +105,7 @@ def linear(
             group_size,
             activation_fn,
             input_scale,
+            up_first,
         )
     return backend.linear(
         input,
@@ -107,6 +115,7 @@ def linear(
         group_size,
         activation_fn,
         input_scale,
+        up_first=up_first,
     )
 
 
@@ -116,8 +125,10 @@ def convrot_int8_linear(
     bias: torch.Tensor | None = None,
     *,
     activation_fn: InputActivation | None = None,
+    up_first: bool = False,
 ) -> torch.Tensor:
     """Apply an optional input activation followed by a ConvRot INT8 or Trellis linear."""
+    validate_up_first(up_first)
     if isinstance(weight, ConvRotTrellisTensor):
         if activation_fn is not None:
             raise NotImplementedError(
@@ -143,6 +154,7 @@ def convrot_int8_linear(
         bias,
         activation_fn=activation_fn,
         input_scale=converted_weight.act_per_tensor_scale,
+        up_first=up_first,
     )
 
 

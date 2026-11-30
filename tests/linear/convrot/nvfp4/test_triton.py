@@ -211,20 +211,22 @@ def test_dynamic_preparation_runs_existing_nvfp4_gemm() -> None:
 @pytest.mark.skipif(not exact_sm120_available(), reason="requires exact NVIDIA SM120")
 @pytest.mark.parametrize("group_size", [16, 64, 256])
 @pytest.mark.parametrize("dynamic", [False, True], ids=["static", "dynamic"])
+@pytest.mark.parametrize("up_first", [False, True], ids=["gate-up", "up-gate"])
 def test_swiglu_preparation_matches_materialized_activation(
     group_size: int,
     dynamic: bool,
+    up_first: bool,
 ) -> None:
     torch._dynamo.reset()
     torch.manual_seed(607 + group_size + dynamic)
     input = torch.randn(17, 512, device="cuda", dtype=torch.bfloat16)  # noqa: A001
-    activated = apply_activation(input, "swiglu", dtype=torch.float32)
+    activated = apply_activation(input, "swiglu", dtype=torch.float32, up_first=up_first)
     rotated = torch.empty_like(activated)
     convrot_backend.rotate_input(activated, rotated, group_size, num_warps=4)
 
     if dynamic:
         expected = prepare_nvfp4_input(rotated, None, True)
-        actual = convrot_nvfp4.prepare_dynamic(input, group_size, "swiglu")
+        actual = convrot_nvfp4.prepare_dynamic(input, group_size, "swiglu", up_first=up_first)
     else:
         per_tensor_scale = torch.tensor(1.0 / 448.0, device="cuda", dtype=torch.float32)
         expected = nvfp4_reference.prepare_input(
@@ -237,6 +239,7 @@ def test_swiglu_preparation_matches_materialized_activation(
             per_tensor_scale,
             group_size,
             "swiglu",
+            up_first=up_first,
         )
     for actual_tensor, expected_tensor in zip(actual, expected, strict=True):
         if actual_tensor.dtype is torch.float32:
@@ -435,7 +438,7 @@ def test_activation_preparation_zero_copy_and_overflow_safe(
             value = torch.full_like(gate, 512.0)
             assert not torch.isfinite(F.silu(gate) * value).all()
             with torch.inference_mode():
-                cat = torch.cat((value, gate), dim=-1)
+                cat = torch.cat((gate, value), dim=-1)
                 exp = nvfp4_reference.prepare_input(cat, None, True, "swiglu", group_size=256)
                 act = convrot_nvfp4.prepare_dynamic(cat, 256, "swiglu")
             _assert_prepared_equal(act, exp)

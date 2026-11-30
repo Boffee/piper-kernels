@@ -12,7 +12,11 @@ from typing import Any, Protocol
 
 import torch
 
-from piper_kernels._input_activations import apply_input_activation, input_activation_width
+from piper_kernels._input_activations import (
+    apply_input_activation,
+    input_activation_width,
+    validate_up_first,
+)
 from piper_kernels._residual import ResidualAdd
 from piper_kernels._triton.targets import AcceleratorTarget
 
@@ -35,6 +39,7 @@ class PreparationBackend(Protocol):
         activation_fn: str | None = None,
         input_scale: torch.Tensor | None = None,
         *,
+        up_first: bool = False,
         out: PreparedInput | None = None,
     ) -> PreparedInput: ...
 
@@ -62,6 +67,7 @@ class _LinearKernels(Protocol):
         *,
         activation_fn: str | None = None,
         input_scale: torch.Tensor | None = None,
+        up_first: bool = False,
         num_warps: int,
         target: AcceleratorTarget | None = None,
     ) -> None: ...
@@ -220,11 +226,13 @@ class LinearBackend:
         *,
         activation_fn: str | None,
         input_scale: torch.Tensor | None = None,
+        up_first: bool = False,
         execution_plan: LinearExecutionPlan,
         target: AcceleratorTarget,
         out: PreparedInput | None = None,
     ) -> PreparedInput:
         """Rotate and quantize an input, optionally into caller-owned storage."""
+        validate_up_first(up_first)
         input_2d = input.reshape(-1, input.shape[-1]).contiguous()
         m = input_2d.shape[0]
         leading_shape = input.shape[:-1]
@@ -271,12 +279,13 @@ class LinearBackend:
                 group_size,
                 activation_fn=activation_fn,
                 input_scale=input_scale,
+                up_first=up_first,
                 num_warps=execution_plan.fused_num_warps,
                 target=target,
             )
         else:
             assert _convrot_triton is not None
-            transformed_input = apply_input_activation(input_2d, activation_fn)
+            transformed_input = apply_input_activation(input_2d, activation_fn, up_first=up_first)
             rotated = torch.empty(
                 transformed_input.shape,
                 device=transformed_input.device,
@@ -369,10 +378,12 @@ class LinearBackend:
         *,
         activation_fn: str | None = None,
         input_scale: torch.Tensor | None = None,
+        up_first: bool = False,
         execution_plan: LinearExecutionPlan | None = None,
         target: AcceleratorTarget | None = None,
     ) -> torch.Tensor:
         """Run ConvRot input preparation and INT8 GEMM under one target and plan."""
+        validate_up_first(up_first)
         original_shape = input.shape
         k = weight_qdata.shape[1]
         expected_width = k * input_activation_width(activation_fn)
@@ -397,6 +408,7 @@ class LinearBackend:
             group_size,
             activation_fn=activation_fn,
             input_scale=input_scale,
+            up_first=up_first,
             execution_plan=plan,
             target=target,
         )
@@ -420,6 +432,8 @@ class LinearBackend:
         group_size: int,
         activation_fn: str | None = None,
         input_scale: torch.Tensor | None = None,
+        *,
+        up_first: bool = False,
     ) -> torch.Tensor:
         """Run ConvRot input rotation, quantization, and INT8 GEMM."""
         return self.run_linear(
@@ -430,6 +444,7 @@ class LinearBackend:
             group_size,
             activation_fn=activation_fn,
             input_scale=input_scale,
+            up_first=up_first,
         )
 
     def prepare_input(
@@ -439,10 +454,12 @@ class LinearBackend:
         activation_fn: str | None = None,
         input_scale: torch.Tensor | None = None,
         *,
+        up_first: bool = False,
         out: PreparedInput | None = None,
         target: AcceleratorTarget | None = None,
     ) -> PreparedInput:
         """Apply an optional activation, then rotate and quantize a linear input."""
+        validate_up_first(up_first)
         in_features = input.shape[-1] // input_activation_width(activation_fn)
         target = AcceleratorTarget.from_device(input.device) if target is None else target
         plan = self.policy.select_execution_plan(target, in_features=in_features)
@@ -452,6 +469,7 @@ class LinearBackend:
             group_size,
             activation_fn=activation_fn,
             input_scale=input_scale,
+            up_first=up_first,
             execution_plan=plan,
             target=target,
             out=out,
@@ -578,7 +596,7 @@ class LinearBackend:
             second_projection=second_projection,
             target=target,
         )
-        activated = apply_input_activation(paired, "swiglu").to(logical_dtype)
+        activated = apply_input_activation(paired, "swiglu", up_first=True).to(logical_dtype)
         if out is None:
             return activated
         result.copy_(activated)

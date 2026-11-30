@@ -97,8 +97,11 @@ def test_cpu_linear_supports_pytorch_keyword_and_mixed_argument_forms() -> None:
 
 @pytest.mark.parametrize("with_bias", [False, True])
 @pytest.mark.parametrize("static", [False, True])
-def test_cpu_public_linear_matches_materialized_up_gate_swiglu(
-    with_bias: bool, static: bool
+@pytest.mark.parametrize("up_first", [False, True], ids=["gate-up", "up-gate"])
+def test_cpu_public_linear_matches_materialized_swiglu(
+    with_bias: bool,
+    static: bool,
+    up_first: bool,
 ) -> None:
     torch.manual_seed(45)
     in_features, out_features = 32, 11
@@ -109,13 +112,42 @@ def test_cpu_public_linear_matches_materialized_up_gate_swiglu(
     )
     up = torch.randn(2, 7, in_features)
     gate = torch.randn(2, 7, in_features)
-    activation = torch.cat((up, gate), dim=-1)
+    activation = torch.cat((up, gate), dim=-1) if up_first else torch.cat((gate, up), dim=-1)
     bias = torch.randn(out_features) if with_bias else None
 
     expected = torch.nn.functional.linear(up * torch.nn.functional.silu(gate), weight, bias)
-    actual = convrot_int8_linear(activation, weight, bias, activation_fn="swiglu")
+    actual = convrot_int8_linear(
+        activation,
+        weight,
+        bias,
+        activation_fn="swiglu",
+        up_first=up_first,
+    )
 
     assert torch.equal(actual, expected)
+    swapped = torch.cat((gate, up), dim=-1) if up_first else torch.cat((up, gate), dim=-1)
+    assert not torch.equal(
+        convrot_int8_linear(swapped, weight, bias, activation_fn="swiglu", up_first=up_first),
+        expected,
+    )
+    if not up_first:
+        # Default up_first=False must match [gate | up] ordering.
+        assert torch.equal(
+            convrot_int8_linear(activation, weight, bias, activation_fn="swiglu"),
+            expected,
+        )
+
+
+def test_cpu_public_linear_rejects_non_bool_up_first() -> None:
+    weight = ConvRotInt8Tensor.from_hp(torch.randn(11, 32), group_size=16)
+    activation = torch.randn(2, 64)
+    with pytest.raises(TypeError, match="up_first must be a bool"):
+        convrot_int8_linear(
+            activation,
+            weight,
+            activation_fn="swiglu",
+            up_first=1,  # type: ignore[arg-type]
+        )
 
 
 @pytest.mark.parametrize("with_bias", [False, True])

@@ -47,6 +47,7 @@ def _prepare_static_kernel(
     activation_fn: tl.constexpr,
     blocks_per_program: tl.constexpr,
     high_first: tl.constexpr,
+    up_first: tl.constexpr = False,
 ):
     """Quantize static-scale activations directly into both hardware layouts."""
     block_offsets = tl.program_id(0) * blocks_per_program + tl.arange(0, blocks_per_program)
@@ -62,24 +63,28 @@ def _prepare_static_kernel(
             + scale_columns[:, None] * _NVFP4_BLOCK_SIZE_TL
             + element_offsets[None, :]
         )
-        values = tl.load(
+        first = tl.load(
             input_ptr + input_offsets,
             mask=valid_blocks[:, None],
             other=0.0,
         ).to(tl.float32)
         if activation_fn == "swiglu":
-            gate = tl.load(
+            second = tl.load(
                 input_ptr + input_offsets + output_features,
                 mask=valid_blocks[:, None],
                 other=0.0,
                 eviction_policy="evict_first",
             ).to(tl.float32)
-            values = triton_input_activations.swiglu(values, gate)
+            up = first if up_first else second
+            gate = second if up_first else first
+            values = triton_input_activations.swiglu(up, gate)
         elif activation_fn == "gelu_tanh":
             values = triton_input_activations.gelu_tanh(
-                values,
+                first,
                 "cuda",  # pyright: ignore[reportArgumentType]
             )
+        else:
+            values = first
 
         per_tensor_scale = 1.0
         if per_tensor_scale_ptr is not None:
@@ -141,8 +146,10 @@ def _prepare_static_storage(
     activation_fn: str | None = None,
     out: tuple[torch.Tensor, torch.Tensor] | None = None,
     high_first: bool = False,
+    up_first: bool = False,
     global_scale_out: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    input_activations.validate_up_first(up_first)
     contiguous_input = input.contiguous()
     input_features = int(contiguous_input.shape[-1])
     output_features = input_features // input_activations.input_activation_width(activation_fn)
@@ -167,6 +174,7 @@ def _prepare_static_storage(
             activation_fn=activation_fn,
             blocks_per_program=_PREPARE_BLOCKS,
             high_first=high_first,
+            up_first=up_first,
             num_warps=2,
         )
         return qdata, scale
@@ -177,6 +185,8 @@ def prepare_static(
     per_tensor_scale: torch.Tensor | None,
     activation_fn: str | None = None,
     high_first: bool = False,
+    *,
+    up_first: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Prepare nonempty static NVFP4 storage and an owned global scale; None means unit."""
     global_scale = torch.empty((), device=input.device, dtype=torch.float32)
@@ -185,6 +195,7 @@ def prepare_static(
         per_tensor_scale,
         activation_fn=activation_fn,
         high_first=high_first,
+        up_first=up_first,
         global_scale_out=global_scale,
     )
     return qdata, scale, global_scale
@@ -214,6 +225,7 @@ def _activation_amax_partial_kernel(
     output_features: tl.constexpr,
     activation_fn: tl.constexpr,
     block_size: tl.constexpr,
+    up_first: tl.constexpr = False,
 ):
     """Reduce one tile of activated values into a block-level FP32 amax."""
     offsets = tl.program_id(0).to(tl.int64) * block_size + tl.arange(0, block_size)
@@ -222,11 +234,13 @@ def _activation_amax_partial_kernel(
         input_offsets = (offsets // output_features) * (2 * output_features) + (
             offsets % output_features
         )
-        values = tl.load(input_ptr + input_offsets, mask=valid, other=0.0).to(tl.float32)
-        gate = tl.load(input_ptr + input_offsets + output_features, mask=valid, other=0.0).to(
+        first = tl.load(input_ptr + input_offsets, mask=valid, other=0.0).to(tl.float32)
+        second = tl.load(input_ptr + input_offsets + output_features, mask=valid, other=0.0).to(
             tl.float32
         )
-        values = triton_input_activations.swiglu(values, gate)
+        up = first if up_first else second
+        gate = second if up_first else first
+        values = triton_input_activations.swiglu(up, gate)
     else:
         values = tl.load(input_ptr + offsets, mask=valid, other=0.0).to(tl.float32)
         values = triton_input_activations.gelu_tanh(
@@ -260,10 +274,12 @@ def dynamic_scale(
     input: torch.Tensor,  # noqa: A002 - match linear terminology
     *,
     activation_fn: str | None = None,
+    up_first: bool = False,
     out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Reduce a logical or activated tensor to its exact NVFP4 global scale."""
     input_activations.validate_input_activation(activation_fn)
+    input_activations.validate_up_first(up_first)
     if activation_fn is None:
         return _weights_dynamic_scale(input, out=out)
     rows, output_features = _validate_activated_input(input, activation_fn)
@@ -286,6 +302,7 @@ def dynamic_scale(
             output_features=output_features,
             activation_fn=activation_fn,
             block_size=_ACTIVATION_AMAX_BLOCK_SIZE,
+            up_first=up_first,
             num_warps=8,
         )
         return _weights_dynamic_scale(partial, out=out)
@@ -297,9 +314,11 @@ def prepare_dynamic(
     *,
     out: tuple[torch.Tensor, torch.Tensor] | None = None,
     high_first: bool = False,
+    up_first: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Apply an optional activation, then prepare exact dynamic NVFP4 storage."""
     input_activations.validate_input_activation(activation_fn)
+    input_activations.validate_up_first(up_first)
     rows, output_features = _validate_activated_input(input, activation_fn)
     if output_features < _NVFP4_BLOCK_SIZE or output_features % _NVFP4_BLOCK_SIZE:
         raise ValueError(
@@ -317,13 +336,18 @@ def prepare_dynamic(
         )
     )
     contiguous_input = input.contiguous()
-    per_tensor_scale = dynamic_scale(contiguous_input, activation_fn=activation_fn)
+    per_tensor_scale = dynamic_scale(
+        contiguous_input,
+        activation_fn=activation_fn,
+        up_first=up_first,
+    )
     qdata, scale = _prepare_static_storage(
         contiguous_input,
         per_tensor_scale,
         activation_fn=activation_fn,
         out=output_storage,
         high_first=high_first,
+        up_first=up_first,
     )
     return qdata, scale, per_tensor_scale
 
