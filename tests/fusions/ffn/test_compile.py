@@ -362,7 +362,7 @@ def test_convrot_int8_static_ffn_feeds_unfused_projection_and_cache_isolation() 
         weight = model.down.weight
         ensure_convrot_int8_linear_ops()
         down = torch.ops.piper_kernels.convrot_int8_linear(
-            torch.cat((value, gate), dim=-1),
+            torch.cat((gate, value), dim=-1),
             weight.qdata,
             weight.scale,
             model.down.bias,

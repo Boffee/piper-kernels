@@ -223,6 +223,7 @@ def test_shared_fused_gguf_compiles(target, quant_type):
                 "gguf_quant_type": int(quant_type),
                 "static_scale_ptr": None,
                 "fold_norm_into_scale": False,
+                "up_first": False,
             },
         ),
         target=target,

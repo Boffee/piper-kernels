@@ -173,7 +173,7 @@ def _activation_constexprs(cfg: _CompileConfig, *, active: bool = True) -> dict[
     return {
         "group_size": cfg.group_size,
         "is_gated": act.is_gated if active else False,
-        "gate_first": act.gate_first if active else True,
+        "up_first": act.up_first if active else False,
         "has_gate_bound": active and act.gate_bound is not None,
         "has_up_bound": active and act.up_bound is not None,
         "accelerator_backend": cfg.accel.backend if active else "cuda",
@@ -1066,7 +1066,7 @@ def compile_moe_kernels(  # noqa: PLR0913 - public offline compile contract
     intermediate_size: int = 256,
     group_size: int = 0,
     activation_fn: str = "swiglu",
-    gate_first: bool = True,
+    up_first: bool = False,
     high_first: bool = False,
     has_slot_map: bool = True,
     has_global_scale: bool = True,
@@ -1106,7 +1106,7 @@ def compile_moe_kernels(  # noqa: PLR0913 - public offline compile contract
     )
     activation = _ActivationConfig(
         activation_fn=activation_fn,
-        gate_first=gate_first,
+        up_first=up_first,
         gate_bound=resolved_gate_bound,
         up_bound=resolved_up_bound,
     )

@@ -116,7 +116,7 @@ def materialized_int8(
     assert operands.gate is not None
     gate = linear(operands.input, *operands.gate.arguments(), None, gate_input_scale)
     return linear(
-        torch.cat((up, gate), dim=-1),
+        torch.cat((gate, up), dim=-1),
         *operands.down.arguments(),
         "swiglu",
         down_input_scale,

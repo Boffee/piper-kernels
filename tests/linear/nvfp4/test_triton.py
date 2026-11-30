@@ -227,7 +227,7 @@ def test_dynamic_activation_preparation_matches_fp32_reference_and_reuses_out(
             F.gelu(source.float(), approximate="tanh").abs().amax()
         )
     else:
-        value, gate = source.chunk(2, dim=-1)
+        gate, value = source.chunk(2, dim=-1)
         expected_scale = per_tensor_amax_to_scale(
             (value.float() * F.silu(gate.float())).abs().amax()
         )
@@ -253,6 +253,18 @@ def test_dynamic_activation_preparation_matches_fp32_reference_and_reuses_out(
         activation_fn=activation_fn,
         high_first=high_first,
     )
+    if activation_fn == "swiglu":
+        gate, value = source.chunk(2, dim=-1)
+        swapped = torch.cat((value, gate), dim=-1)
+        swapped_qdata, swapped_scale, swapped_global = nvfp4_triton.prepare_dynamic(
+            swapped,
+            activation_fn="swiglu",
+            high_first=high_first,
+            up_first=True,
+        )
+        assert torch.equal(swapped_qdata, qdata)
+        assert torch.equal(swapped_scale, scale)
+        assert torch.equal(swapped_global, global_scale)
     assert torch.equal(qdata, static_qdata)
     assert torch.equal(scale, static_scale)
 

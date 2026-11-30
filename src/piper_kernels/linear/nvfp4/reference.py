@@ -18,9 +18,10 @@ def prepare_input(
     high_first: bool = False,
     *,
     group_size: int = 0,
+    up_first: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Prepare activations in PyTorch; static None means unit global scale."""
-    activated = apply_input_activation(input, activation_fn)
+    activated = apply_input_activation(input, activation_fn, up_first=up_first)
     if group_size:
         activated = rotate_groups(activated.float(), group_size)
     flattened = activated.reshape(-1, activated.shape[-1]).contiguous()

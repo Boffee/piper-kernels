@@ -35,6 +35,7 @@ def prepare_input(
     activation_fn: str | None = None,
     input_scale: torch.Tensor | None = None,
     *,
+    up_first: bool = False,
     out: PreparedInput | None = None,
 ) -> PreparedInput:
     """Rotate and quantize without requiring a tuned INT8 matrix backend."""
@@ -42,7 +43,7 @@ def prepare_input(
     validate_activation_scale(input_scale, input.device)
     if input.ndim == 0 or input.dtype not in (torch.float16, torch.bfloat16, torch.float32):
         raise ValueError("ConvRot preparation requires floating-point input with a feature axis")
-    value = apply_input_activation(input, activation_fn).contiguous()
+    value = apply_input_activation(input, activation_fn, up_first=up_first).contiguous()
     if value.shape[-1] % group_size:
         raise ValueError("ConvRot preparation width must be divisible by group size")
     shapes = (value.shape, value.shape[:-1])

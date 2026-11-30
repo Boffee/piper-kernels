@@ -78,7 +78,8 @@ see the [validation contract](development.md#validation-contract).
 For explicit activated linears, import `convrot_int8_linear` from
 `piper_kernels.linear.convrot`. Its `activation_fn="gelu_tanh"` applies
 tanh-approximate GELU; `"swiglu"` consumes `[..., 2 * in_features]` ordered as
-`[up | gate]` and computes `up * silu(gate)`. Omitting the argument is ordinary
+`[gate | up]` by default (`up_first=False`) or `[up | gate]` when `up_first=True`
+and computes `silu(gate) * up`. Omitting the argument is ordinary
 linear. Fused preparation uses FP32 arithmetic and may choose neighboring INT8
 codes compared with separately materialized low-precision activations.
 
@@ -238,11 +239,11 @@ expert_to_slot = torch.tensor([2, -1, 0, -1, 3, 1], device=device, dtype=torch.i
 residual_out = torch.zeros_like(hidden_states)
 
 weights = MoEWeights.from_hp(
-    up_gate_hp,  # [num_slots, 2 * I, H] ordered [gate | up] when gate_first=True
+    up_gate_hp,  # [num_slots, 2 * I, H] ordered [gate | up] by default (up_first=False)
     down_hp,  # [num_slots, H, I]
     weight_format="nvfp4_w4a16",
     activation_fn="swiglu",
-    gate_first=True,
+    up_first=False,
 )
 with torch.inference_mode():
     prepared = prepare_moe_input(hidden_states, weights)  # optional reuse across waves
@@ -260,11 +261,11 @@ assert output is residual_out and output.shape == (1, hidden_size)
 assert torch.isfinite(output).all()
 ```
 
-Set `gate_first=False` when checkpoints pack `[up | gate]` halves (matching Piper's linear SwiGLU
-convention), pass `activation_fn="gelu_tanh"` for `tanh`-GELU experts without a paired gate
+Set `up_first=True` when checkpoints pack `[up | gate]` halves instead of the default
+`[gate | up]` layout, pass `activation_fn="gelu_tanh"` for `tanh`-GELU experts without a paired gate
 projection, or pass `activation_fn="swiglu_clamped"` with positive finite `gate_bound` and
 `up_bound` floats to evaluate `silu(min(gate, gate_bound)) * clamp(up, -up_bound, up_bound)` across
-all MoE formats and `gate_first` orders (passing bounds with `"swiglu"` or `"gelu_tanh"` raises
+all MoE formats and `up_first` orders (passing bounds with `"swiglu"` or `"gelu_tanh"` raises
 `ValueError`). `prepare_moe_input` returns an independent snapshot safe to reuse across waves
 even when accumulating into `out=input` (storing FP32 rotated activations for
 `"convrot_nvfp4"`, `"convrot_nvfp4_w4a16"`, and `"convrot_trellis"` across FP16, BF16, and FP32

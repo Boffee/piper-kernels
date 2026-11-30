@@ -22,6 +22,13 @@ def validate_input_activation(activation_fn: str | None) -> None:
         )
 
 
+def validate_up_first(up_first: object) -> bool:
+    """Validate a boolean SwiGLU half-order flag."""
+    if not isinstance(up_first, bool):
+        raise TypeError(f"up_first must be a bool, got {type(up_first).__name__}")
+    return up_first
+
+
 def parse_input_activation(activation_fn: str, *, name: str = "FFN") -> InputActivation:
     """Validate and narrow a required input-activation name."""
     if activation_fn not in _INPUT_ACTIVATIONS:
@@ -40,13 +47,21 @@ def input_activation_width(activation_fn: str | None) -> int:
 def apply_input_activation(
     input: torch.Tensor,  # noqa: A002 - match linear terminology
     activation_fn: str | None,
+    *,
+    up_first: bool = False,
 ) -> torch.Tensor:
-    """Apply a supported activation with FP32 intermediate arithmetic."""
+    """Apply a supported activation with FP32 intermediate arithmetic.
+
+    For ``"swiglu"``, inputs are ordered ``[gate | up]`` by default and
+    ``[up | gate]`` when ``up_first=True``.
+    """
     validate_input_activation(activation_fn)
+    validate_up_first(up_first)
     if activation_fn == "gelu_tanh":
         return torch.nn.functional.gelu(input.float(), approximate="tanh")
     if activation_fn == "swiglu":
-        up, gate = input.float().chunk(2, dim=-1)
+        first, second = input.float().chunk(2, dim=-1)
+        up, gate = (first, second) if up_first else (second, first)
         return up * torch.nn.functional.silu(gate)
     return input
 
@@ -59,4 +74,5 @@ __all__ = [
     "input_activation_width",
     "parse_input_activation",
     "validate_input_activation",
+    "validate_up_first",
 ]

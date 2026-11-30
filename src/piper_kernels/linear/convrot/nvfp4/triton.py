@@ -9,7 +9,7 @@ import torch
 import triton
 import triton.language as tl
 
-from piper_kernels._input_activations import input_activation_width
+from piper_kernels._input_activations import input_activation_width, validate_up_first
 from piper_kernels._input_activations.triton import gelu_tanh, swiglu
 from piper_kernels._triton.runtime import device_context
 from piper_kernels._triton.targets import AcceleratorTarget
@@ -48,18 +48,21 @@ def _load_activated_rotated_tile(
     activation_fn: tl.constexpr,
     accelerator_backend: tl.constexpr,
     block_size: tl.constexpr,
+    up_first: tl.constexpr,
 ):
     """Load, optionally activate, and ConvRot-rotate one group-aligned 1-D tile in FP32."""
     if activation_fn == "swiglu":
         input_offsets = (offsets // features) * (2 * features) + (offsets % features)
-        values = tl.load(input_ptr + input_offsets, mask=valid, other=0.0).to(tl.float32)
-        gate = tl.load(
+        first = tl.load(input_ptr + input_offsets, mask=valid, other=0.0).to(tl.float32)
+        second = tl.load(
             input_ptr + input_offsets + features,
             mask=valid,
             other=0.0,
             eviction_policy="evict_first",
         ).to(tl.float32)
-        values = swiglu(values, gate)
+        up = first if up_first else second
+        gate = second if up_first else first
+        values = swiglu(up, gate)
     else:
         values = tl.load(input_ptr + offsets, mask=valid, other=0.0).to(tl.float32)
         if activation_fn == "gelu_tanh":
@@ -79,6 +82,7 @@ def _rotated_amax_kernel(
     accelerator_backend: tl.constexpr,
     block_size: tl.constexpr,
     tiles_per_program: tl.constexpr,
+    up_first: tl.constexpr,
 ):
     """Reduce post-rotation absolute maxima across block-tiled 1-D slices."""
     program_id = tl.program_id(0).to(tl.int64)
@@ -98,6 +102,7 @@ def _rotated_amax_kernel(
             activation_fn,
             accelerator_backend,
             block_size,
+            up_first,
         )
         rotated = tl.where(valid, rotated, 0.0)
         tile_amax = tl.maximum(tile_amax, tl.max(tl.abs(rotated), axis=0))
@@ -119,6 +124,7 @@ def _rotate_quantize_kernel(
     accelerator_backend: tl.constexpr,
     block_size: tl.constexpr,
     high_first: tl.constexpr,
+    up_first: tl.constexpr,
 ):
     """Apply optional activation and ConvRot rotation, then write hardware-ready NVFP4 storage."""
     start = tl.program_id(0).to(tl.int64) * block_size
@@ -134,6 +140,7 @@ def _rotate_quantize_kernel(
         activation_fn,
         accelerator_backend,
         block_size,
+        up_first,
     )
     block_count: tl.constexpr = block_size // _NVFP4_BLOCK_SIZE_TL
     packed, encoded_scale = encode_nvfp4_blocks(  # pyright: ignore[reportGeneralTypeIssues]
@@ -205,6 +212,7 @@ def _launch_amax(
     group_size: int,
     target: AcceleratorTarget,
     activation_fn: str | None,
+    up_first: bool = False,
     out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     elements = rows * input_features
@@ -222,6 +230,7 @@ def _launch_amax(
             accelerator_backend=target.backend,
             block_size=_AMAX_BLOCK_SIZE,
             tiles_per_program=_AMAX_TILES_PER_PROGRAM,
+            up_first=up_first,
             num_warps=_AMAX_NUM_WARPS,
         )
         return nvfp4_dynamic_scale(partial, out=out)
@@ -238,6 +247,7 @@ def _launch_quantize(
     target: AcceleratorTarget,
     activation_fn: str | None,
     high_first: bool,
+    up_first: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     elements = rows * input_features
     with device_context(contiguous_input.device):
@@ -256,6 +266,7 @@ def _launch_quantize(
             accelerator_backend=target.backend,
             block_size=_QUANTIZE_BLOCK_SIZE,
             high_first=high_first,
+            up_first=up_first,
             num_warps=_QUANTIZE_NUM_WARPS,
         )
         return qdata, scale
@@ -266,9 +277,11 @@ def dynamic_scale(
     group_size: int,
     *,
     activation_fn: str | None = None,
+    up_first: bool = False,
     out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Calculate the exact dynamic scale after optional activation and grouped rotation."""
+    validate_up_first(up_first)
     validated_input, rows, input_features, target = _validate_input(
         input, group_size, activation_fn
     )
@@ -286,6 +299,7 @@ def dynamic_scale(
         group_size,
         target,
         activation_fn,
+        up_first=up_first,
         out=out,
     )
 
@@ -297,6 +311,7 @@ def _prepare_static_checked(
     out: tuple[torch.Tensor, torch.Tensor] | None,
     activation_fn: str | None,
     high_first: bool,
+    up_first: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     raw_input, rows, input_features, target = validated_input
     _validate_per_tensor_scale(per_tensor_scale, raw_input.device)
@@ -312,6 +327,7 @@ def _prepare_static_checked(
         target,
         activation_fn,
         high_first,
+        up_first=up_first,
     )
 
 
@@ -321,8 +337,11 @@ def prepare_static(
     group_size: int,
     activation_fn: str | None = None,
     high_first: bool = False,
+    *,
+    up_first: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Apply an optional activation, then rotate and pack using a supplied scale."""
+    validate_up_first(up_first)
     validated_input = _validate_input(input, group_size, activation_fn)
     qdata, scale = _prepare_static_checked(
         validated_input,
@@ -331,6 +350,7 @@ def prepare_static(
         None,
         activation_fn,
         high_first,
+        up_first=up_first,
     )
     return qdata, scale, per_tensor_scale.clone()
 
@@ -343,8 +363,10 @@ def prepare_static_out(
     high_first: bool = False,
     *,
     activation_fn: str | None = None,
+    up_first: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Optionally activate, rotate, and pack into reusable caller-owned NVFP4 storage."""
+    validate_up_first(up_first)
     validated_input = _validate_input(input, group_size, activation_fn)
     return _prepare_static_checked(
         validated_input,
@@ -353,6 +375,7 @@ def prepare_static_out(
         out,
         activation_fn,
         high_first,
+        up_first=up_first,
     )
 
 
@@ -363,8 +386,10 @@ def prepare_dynamic(
     *,
     out: tuple[torch.Tensor, torch.Tensor] | None = None,
     high_first: bool = False,
+    up_first: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Apply an optional activation, then prepare exact dynamic ConvRot NVFP4 storage."""
+    validate_up_first(up_first)
     raw_input, rows, input_features, target = _validate_input(input, group_size, activation_fn)
     qdata, scale = prepare_activation_storage(
         raw_input,
@@ -381,6 +406,7 @@ def prepare_dynamic(
         group_size,
         target,
         activation_fn,
+        up_first=up_first,
     )
     if nvfp4_layout.has_scale_padding(rows, input_features):
         scale.zero_()
@@ -395,6 +421,7 @@ def prepare_dynamic(
         target,
         activation_fn,
         high_first,
+        up_first=up_first,
     )
     return qdata, scale, per_tensor_scale
 

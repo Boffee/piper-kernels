@@ -229,7 +229,7 @@ def _make_trellis_moe_weights(  # noqa: PLR0913 - test fixture mirrors MoEWeight
     *,
     group_size: int = 64,
     activation_fn: ActivationKind = "swiglu",
-    gate_first: bool = True,
+    up_first: bool = False,
     dtype: torch.dtype = torch.bfloat16,
     device: str | torch.device = "cpu",
     layouts: tuple[TrellisLayoutKind, TrellisLayoutKind] = ("uniform", "uniform"),
@@ -275,7 +275,7 @@ def _make_trellis_moe_weights(  # noqa: PLR0913 - test fixture mirrors MoEWeight
         logical_dtype=dtype,
         group_size=group_size,
         activation_fn=activation_fn,
-        gate_first=gate_first,
+        up_first=up_first,
         up_gate_block_scales=up_bs,
         down_block_scales=dn_bs,
         up_gate_row_widths=up_rw,
@@ -342,7 +342,7 @@ def _decode_trellis_moe_weights_to_int8(weights: MoEWeights) -> MoEWeights:
         logical_dtype=weights.logical_dtype,
         group_size=weights.group_size,
         activation_fn=weights.activation_fn,
-        gate_first=weights.gate_first,
+        up_first=weights.up_first,
         gate_bound=weights.gate_bound,
         up_bound=weights.up_bound,
     )
@@ -356,7 +356,7 @@ def _make_moe_weights(  # noqa: PLR0913 - test fixture mirrors MoEWeights fields
     weight_format: MoEFormat,
     group_size: int = 0,
     activation_fn: ActivationKind = "swiglu",
-    gate_first: bool = True,
+    up_first: bool = False,
     dtype: torch.dtype = torch.bfloat16,
     device: str | torch.device = "cpu",
     seed: int = 101,
@@ -370,7 +370,7 @@ def _make_moe_weights(  # noqa: PLR0913 - test fixture mirrors MoEWeights fields
             intermediate_size,
             group_size=group_size,
             activation_fn=activation_fn,
-            gate_first=gate_first,
+            up_first=up_first,
             dtype=dtype,
             device=device,
             seed=seed,
@@ -392,7 +392,7 @@ def _make_moe_weights(  # noqa: PLR0913 - test fixture mirrors MoEWeights fields
         weight_format=weight_format,
         group_size=group_size,
         activation_fn=activation_fn,
-        gate_first=gate_first,
+        up_first=up_first,
         gate_bound=gate_bound,
         up_bound=up_bound,
     )
@@ -439,7 +439,7 @@ def _reference_for_weights(
         accumulate=accumulate,
         group_size=weights.group_size,
         activation_fn=weights.activation_fn,
-        gate_first=weights.gate_first,
+        up_first=weights.up_first,
         high_first=weights.high_first,
         up_gate_block_scales=(
             None if weights.up_gate_block_scales is None else weights.up_gate_block_scales.cpu()
@@ -586,7 +586,7 @@ def _oracle_slot_output(
             mid = F.linear(x_row.float(), up_t.dequantize(torch.float32))
     if moe_reference.is_gated_activation(weights.activation_fn):
         first, second = mid.chunk(2, dim=-1)
-        gate, up = (first, second) if weights.gate_first else (second, first)
+        up, gate = (first, second) if weights.up_first else (second, first)
         if weights.gate_bound is not None:
             gate = torch.clamp(gate, max=weights.gate_bound)
         if weights.up_bound is not None:
@@ -791,7 +791,7 @@ def test_from_hp_and_from_quantized_zero_copy_slab() -> None:
             down_global_scale=down_gs,
             group_size=weights.group_size,
             activation_fn=weights.activation_fn,
-            gate_first=weights.gate_first,
+            up_first=weights.up_first,
             high_first=weights.high_first,
             act_quant=weights.act_quant,
         )
@@ -815,7 +815,7 @@ def test_from_hp_and_from_quantized_zero_copy_slab() -> None:
                 down_global_scale=down_gs.unsqueeze(-1),  # type: ignore[union-attr]
                 group_size=weights.group_size,
                 activation_fn=weights.activation_fn,
-                gate_first=weights.gate_first,
+                up_first=weights.up_first,
                 high_first=weights.high_first,
                 act_quant=weights.act_quant,
             )
@@ -1054,16 +1054,16 @@ def test_rejected_inplace_calls_preserve_out_version() -> None:
     ],
 )
 @pytest.mark.parametrize(
-    ("activation_fn", "gate_first"),
-    [("swiglu", True), ("swiglu", False), ("gelu_tanh", True)],
+    ("activation_fn", "up_first"),
+    [("swiglu", False), ("swiglu", True), ("gelu_tanh", False)],
 )
 def test_cpu_parity_formats_activations_and_gate_order(
     weight_format: MoEFormat,
     group_size: int,
     activation_fn: ActivationKind,
-    gate_first: bool,
+    up_first: bool,
 ) -> None:
-    torch.manual_seed(30 + group_size + int(gate_first))
+    torch.manual_seed(30 + group_size + int(up_first))
     weights = _make_moe_weights(
         3,
         128,
@@ -1071,7 +1071,7 @@ def test_cpu_parity_formats_activations_and_gate_order(
         weight_format=weight_format,
         group_size=group_size,
         activation_fn=activation_fn,
-        gate_first=gate_first,
+        up_first=up_first,
         dtype=torch.bfloat16,
         seed=40 + group_size,
     )
@@ -1083,7 +1083,7 @@ def test_cpu_parity_formats_activations_and_gate_order(
     oracle = _independent_moe_oracle(x, weights, topk_ids, topk_weights)
     _assert_matches_reference(actual, oracle, weight_format=weight_format, dtype=torch.bfloat16)
 
-    if weight_format == "convrot_int8" and activation_fn == "swiglu" and gate_first:
+    if weight_format == "convrot_int8" and activation_fn == "swiglu" and not up_first:
         w_scale_fp16 = MoEWeights.from_quantized(
             torch.full((1, 128, 64), 1, dtype=torch.int8),
             torch.full((1, 128), 0.125, dtype=torch.float32),
@@ -1102,15 +1102,15 @@ def test_cpu_parity_formats_activations_and_gate_order(
         torch.testing.assert_close(out_fp32_route, oracle_fp32_route, rtol=1e-2, atol=1.0)
 
 
-def test_cpu_gate_first_symmetry_and_high_first_parity() -> None:
+def test_cpu_up_first_symmetry_and_high_first_parity() -> None:
     up_hp, down_hp = _make_dense_weights(2, 128, 128, dtype=torch.float32, seed=55)
     gate_half, up_half = up_hp.chunk(2, dim=1)
     swapped_hp = torch.cat([up_half, gate_half], dim=1).contiguous()
     w_gate_first = MoEWeights.from_hp(
-        up_hp, down_hp, weight_format="convrot_int8", group_size=64, gate_first=True
+        up_hp, down_hp, weight_format="convrot_int8", group_size=64, up_first=False
     )
     w_up_first = MoEWeights.from_hp(
-        swapped_hp, down_hp, weight_format="convrot_int8", group_size=64, gate_first=False
+        swapped_hp, down_hp, weight_format="convrot_int8", group_size=64, up_first=True
     )
     x = torch.randn((1, 128), dtype=torch.float32)
     topk_ids = torch.tensor([[0, 1]], dtype=torch.int64)
@@ -1513,7 +1513,7 @@ def test_cpu_inference_mode_and_direct_custom_ops() -> None:
             weights.down_global_scale,
             group_size=weights.group_size,
             activation_fn=weights.activation_fn,
-            gate_first=weights.gate_first,
+            up_first=weights.up_first,
             high_first=weights.high_first,
         )
     assert torch.equal(bad_out, torch.full((1, 5), 9.0, dtype=torch.float16))
@@ -1614,7 +1614,7 @@ def test_cpu_metadata_and_autocast_edge_cases() -> None:
 
     up_ok, down_ok = _make_dense_weights(1, 64, 64, dtype=torch.float16, seed=131)
     with pytest.raises(TypeError, match="booleans"):
-        MoEWeights.from_hp(up_ok, down_ok, gate_first=1)  # type: ignore[arg-type]
+        MoEWeights.from_hp(up_ok, down_ok, up_first=1)  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="strided"):
         MoEWeights.from_hp(up_ok.to_sparse(), down_ok)
 
@@ -2629,17 +2629,17 @@ def test_offline_amd_compile_matrix_and_fences(
 )
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
 @pytest.mark.parametrize(
-    ("activation_fn", "gate_first"),
-    [("swiglu", True), ("swiglu", False), ("gelu_tanh", True)],
+    ("activation_fn", "up_first"),
+    [("swiglu", False), ("swiglu", True), ("gelu_tanh", False)],
 )
 def test_gpu_moe_matches_reference_nvfp4(
     weight_format: MoEFormat,
     group_size: int,
     dtype: torch.dtype,
     activation_fn: ActivationKind,
-    gate_first: bool,
+    up_first: bool,
 ) -> None:
-    torch.manual_seed(200 + group_size + int(gate_first))
+    torch.manual_seed(200 + group_size + int(up_first))
     weights = _make_moe_weights(
         4,
         256,
@@ -2647,7 +2647,7 @@ def test_gpu_moe_matches_reference_nvfp4(
         weight_format=weight_format,
         group_size=group_size,
         activation_fn=activation_fn,
-        gate_first=gate_first,
+        up_first=up_first,
         dtype=dtype,
         device="cuda",
         seed=210 + group_size,
@@ -2668,15 +2668,15 @@ def test_gpu_moe_matches_reference_nvfp4(
 )
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
 @pytest.mark.parametrize(
-    ("activation_fn", "gate_first"),
-    [("swiglu", True), ("swiglu", False), ("gelu_tanh", True)],
+    ("activation_fn", "up_first"),
+    [("swiglu", False), ("swiglu", True), ("gelu_tanh", False)],
 )
 def test_gpu_moe_matches_reference_int8(
     dtype: torch.dtype,
     activation_fn: ActivationKind,
-    gate_first: bool,
+    up_first: bool,
 ) -> None:
-    torch.manual_seed(240 + int(gate_first))
+    torch.manual_seed(240 + int(up_first))
     weights = _make_moe_weights(
         4,
         256,
@@ -2684,10 +2684,10 @@ def test_gpu_moe_matches_reference_int8(
         weight_format="convrot_int8",
         group_size=64,
         activation_fn=activation_fn,
-        gate_first=gate_first,
+        up_first=up_first,
         dtype=dtype,
         device="cuda",
-        seed=250 + int(gate_first),
+        seed=250 + int(up_first),
     )
     x = torch.randn((1, 256), device="cuda", dtype=dtype)
     topk_ids = torch.tensor([[2, 1, 0]], device="cuda", dtype=torch.int64)
@@ -2704,7 +2704,7 @@ def test_gpu_moe_matches_reference_int8(
     reason="requires NVIDIA SM12x or supported ConvRot INT8 GPU target",
 )
 def test_gpu_moe_tails_splitk_multirow_and_deepseek_anchor() -> None:
-    # 1. Mid-tile gate_first=True + unaligned block_k tails (I=80 g=16 and I=192 g=64)
+    # 1. Mid-tile up_first=False + unaligned block_k tails (I=80 g=16 and I=192 g=64)
     if _INT8_MOE_GPU_AVAILABLE:
         for hidden_size, intermediate_size, group_size in ((128, 80, 16), (256, 192, 64)):
             w_int8 = _make_moe_weights(
@@ -2713,7 +2713,7 @@ def test_gpu_moe_tails_splitk_multirow_and_deepseek_anchor() -> None:
                 intermediate_size,
                 weight_format="convrot_int8",
                 group_size=group_size,
-                gate_first=True,
+                up_first=False,
                 dtype=torch.bfloat16,
                 device="cuda",
                 seed=300 + intermediate_size,
@@ -3980,7 +3980,7 @@ def test_gpu_small_batch_matches_reference(weight_format: MoEFormat, group_size:
                 dtype=dtype,
             )
 
-    for activation_fn, gate_first in (("swiglu", False), ("gelu_tanh", True)):
+    for activation_fn, up_first in (("swiglu", True), ("gelu_tanh", False)):
         w_act = _make_moe_weights(
             4,
             256,
@@ -3988,10 +3988,10 @@ def test_gpu_small_batch_matches_reference(weight_format: MoEFormat, group_size:
             weight_format=weight_format,
             group_size=group_size,
             activation_fn=activation_fn,
-            gate_first=gate_first,
+            up_first=up_first,
             dtype=torch.bfloat16,
             device="cuda",
-            seed=540 + int(gate_first),
+            seed=540 + int(up_first),
         )
         x_act = torch.randn((8, 256), device="cuda", dtype=torch.bfloat16)
         ids_act = torch.randint(0, 4, (8, 3), device="cuda", dtype=torch.int64)
@@ -4441,16 +4441,16 @@ def test_gpu_small_batch_splitk_with_misses(
     ("hidden_size", "intermediate_size", "group_size"), [(128, 80, 16), (256, 192, 64)]
 )
 @pytest.mark.parametrize(
-    ("activation_fn", "gate_first"), [("swiglu", True), ("swiglu", False), ("gelu_tanh", True)]
+    ("activation_fn", "up_first"), [("swiglu", False), ("swiglu", True), ("gelu_tanh", False)]
 )
 def test_gpu_small_batch_int8_unaligned_tails(
     hidden_size: int,
     intermediate_size: int,
     group_size: int,
     activation_fn: ActivationKind,
-    gate_first: bool,
+    up_first: bool,
 ) -> None:
-    torch.manual_seed(780 + intermediate_size + int(gate_first))
+    torch.manual_seed(780 + intermediate_size + int(up_first))
     weights = _make_moe_weights(
         3,
         hidden_size,
@@ -4458,7 +4458,7 @@ def test_gpu_small_batch_int8_unaligned_tails(
         weight_format="convrot_int8",
         group_size=group_size,
         activation_fn=activation_fn,
-        gate_first=gate_first,
+        up_first=up_first,
         dtype=torch.bfloat16,
         device="cuda",
         seed=781 + intermediate_size,
@@ -4880,7 +4880,7 @@ def test_offline_amd_prefill_compile_matrix_and_fences(
 def test_gpu_prefill_matches_reference(weight_format: MoEFormat, group_size: int) -> None:
     torch.manual_seed(800 + group_size)
     # 1. Dense regime (avg_m >= 20 > 16) across dtypes and activations.
-    for activation_fn, gate_first in (("swiglu", True), ("swiglu", False), ("gelu_tanh", True)):
+    for activation_fn, up_first in (("swiglu", False), ("swiglu", True), ("gelu_tanh", False)):
         for dtype in (torch.float16, torch.bfloat16):
             w_dense = _make_moe_weights(
                 2,
@@ -4889,10 +4889,10 @@ def test_gpu_prefill_matches_reference(weight_format: MoEFormat, group_size: int
                 weight_format=weight_format,
                 group_size=group_size,
                 activation_fn=activation_fn,
-                gate_first=gate_first,
+                up_first=up_first,
                 dtype=dtype,
                 device="cuda",
-                seed=810 + group_size + int(gate_first),
+                seed=810 + group_size + int(up_first),
             )
             x = torch.randn((24, 256), device="cuda", dtype=dtype)
             ids = torch.randint(0, 2, (24, 2), device="cuda", dtype=torch.int64)
@@ -5171,7 +5171,7 @@ def test_gpu_prefill_skew_tails_waves_and_launches(
             i_tail,
             weight_format=weight_format,
             group_size=16 if group_size > 0 else 0,
-            gate_first=True,
+            up_first=False,
             dtype=torch.bfloat16,
             device="cuda",
             seed=870 + h_tail,
@@ -6106,7 +6106,7 @@ def test_gpu_trellis_m1_and_batched_parity(
         128,
         group_size=64,
         activation_fn="swiglu",
-        gate_first=(rows != 4),
+        up_first=(rows == 4),
         dtype=torch.bfloat16,
         device="cuda",
         layouts=(up_layout, down_layout),
@@ -6310,7 +6310,7 @@ def test_gpu_trellis_prefill_parity_and_multichunk(
         128,
         group_size=64,
         activation_fn="swiglu" if up_layout != "var2d" else "gelu_tanh",
-        gate_first=(down_layout == "uniform"),
+        up_first=(down_layout != "uniform"),
         dtype=torch.float16 if up_layout == "var2d" else torch.bfloat16,
         device="cuda",
         layouts=(up_layout, down_layout),
@@ -6508,7 +6508,7 @@ def test_gpu_trellis_prefill_intra_expert_row_windowing(
         8192,
         group_size=64,
         activation_fn="swiglu",
-        gate_first=True,
+        up_first=False,
         dtype=torch.bfloat16,
         device="cuda",
         layouts=(up_layout, down_layout),
@@ -7051,7 +7051,7 @@ def test_gpu_trellis_reference_cuda_graph_replay(layout_kind: TrellisLayoutKind)
             accumulate=True,
             group_size=weights.group_size,
             activation_fn=weights.activation_fn,
-            gate_first=weights.gate_first,
+            up_first=weights.up_first,
             up_gate_block_scales=weights.up_gate_block_scales,
             down_block_scales=weights.down_block_scales,
             up_gate_row_widths=weights.up_gate_row_widths,
@@ -7803,7 +7803,7 @@ def test_swiglu_clamped_faketensor_all_formats() -> None:
                 ),
                 group_size=real_w.group_size,
                 activation_fn="swiglu_clamped",
-                gate_first=True,
+                up_first=False,
                 up_gate_block_scales=(
                     None
                     if real_w.up_gate_block_scales is None
@@ -7826,7 +7826,7 @@ def test_swiglu_clamped_faketensor_all_formats() -> None:
             assert fake_out.dtype is torch.bfloat16
 
 
-def test_swiglu_clamped_semantics_asymmetry_and_gate_first_reference() -> None:
+def test_swiglu_clamped_semantics_asymmetry_and_up_first_reference() -> None:
     # Construct exact gate/up values testing:
     # - gate < -gate_bound stays UNCLAMPED (strictly differs from silu(-gate_bound) * up)
     # - gate > gate_bound is capped at gate_bound
@@ -7854,11 +7854,11 @@ def test_swiglu_clamped_semantics_asymmetry_and_gate_first_reference() -> None:
         down_hp,
         weight_format="nvfp4_w4a16",
         activation_fn="swiglu_clamped",
-        gate_first=True,
+        up_first=False,
         gate_bound=gate_bound,
         up_bound=up_bound,
     )
-    # Swap gate and up halves and set gate_first=False -> storage and output must match identically.
+    # Swap gate and up halves and set up_first=True -> storage and output must match identically.
     up_gate_swapped = torch.cat(
         [up_gate_hp[:, inter_size:], up_gate_hp[:, :inter_size]], dim=1
     ).contiguous()
@@ -7867,7 +7867,7 @@ def test_swiglu_clamped_semantics_asymmetry_and_gate_first_reference() -> None:
         down_hp,
         weight_format="nvfp4_w4a16",
         activation_fn="swiglu_clamped",
-        gate_first=False,
+        up_first=True,
         gate_bound=gate_bound,
         up_bound=up_bound,
     )
@@ -7921,7 +7921,7 @@ def test_swiglu_clamped_symfloat_dynamic_compile_and_compile_hashes() -> None:
             weights.up_gate_global_scale,
             weights.down_global_scale,
             activation_fn="swiglu_clamped",
-            gate_first=True,
+            up_first=False,
             gate_bound=bound,
             up_bound=bound,
         )
@@ -7941,7 +7941,7 @@ def test_swiglu_clamped_symfloat_dynamic_compile_and_compile_hashes() -> None:
             weights.up_gate_global_scale,
             weights.down_global_scale,
             activation_fn="swiglu_clamped",
-            gate_first=True,
+            up_first=False,
             gate_bound=bound,
             up_bound=bound,
         )
@@ -8016,10 +8016,10 @@ def test_swiglu_clamped_symfloat_dynamic_compile_and_compile_hashes() -> None:
 
 
 @pytest.mark.parametrize("target", _NVIDIA_TARGETS)
-@pytest.mark.parametrize("gate_first", [True, False])
+@pytest.mark.parametrize("up_first", [False, True])
 def test_offline_nvidia_swiglu_clamped_and_wide_int8_zero_spills(
     target: GPUTarget,
-    gate_first: bool,
+    up_first: bool,
 ) -> None:
     format_cases: list[tuple[MoEFormat, int, int]] = [
         ("convrot_int8", 64, 1),
@@ -8048,7 +8048,7 @@ def test_offline_nvidia_swiglu_clamped_and_wide_int8_zero_spills(
             intermediate_size=256,
             group_size=group_size,
             activation_fn="swiglu_clamped",
-            gate_first=gate_first,
+            up_first=up_first,
             gate_bound=7.0,
             up_bound=7.0,
         )
@@ -8072,18 +8072,18 @@ def test_offline_nvidia_swiglu_clamped_and_wide_int8_zero_spills(
                     intermediate_size=inter_size,
                     group_size=gs,
                     activation_fn=act,
-                    gate_first=gate_first,
+                    up_first=up_first,
                     **bounds,
                 )
                 assert "int8_activate_quant" in compiled
 
 
 @pytest.mark.parametrize(("arch", "warp_size"), _AMD_TARGETS)
-@pytest.mark.parametrize("gate_first", [True, False])
+@pytest.mark.parametrize("up_first", [False, True])
 def test_offline_amd_swiglu_clamped_and_wide_int8_compile(
     arch: str,
     warp_size: int,
-    gate_first: bool,
+    up_first: bool,
 ) -> None:
     target = GPUTarget("hip", arch, warp_size)
     for weight_format, rows in (
@@ -8103,7 +8103,7 @@ def test_offline_amd_swiglu_clamped_and_wide_int8_compile(
             intermediate_size=256,
             group_size=64,
             activation_fn="swiglu_clamped",
-            gate_first=gate_first,
+            up_first=up_first,
             gate_bound=7.0,
             up_bound=7.0,
         )
@@ -8129,7 +8129,7 @@ def test_offline_amd_swiglu_clamped_and_wide_int8_compile(
                     intermediate_size=inter_size,
                     group_size=gs,
                     activation_fn=act,
-                    gate_first=gate_first,
+                    up_first=up_first,
                     **bounds,
                 )
                 assert "int8_activate_quant" in compiled
@@ -8152,12 +8152,12 @@ def test_offline_amd_swiglu_clamped_and_wide_int8_compile(
     ],
 )
 @pytest.mark.parametrize("rows", [1, 4, 64])
-@pytest.mark.parametrize("gate_first", [True, False])
+@pytest.mark.parametrize("up_first", [False, True])
 def test_gpu_swiglu_clamped_parity_all_formats_and_regimes(
     weight_format: MoEFormat,
     group_size: int,
     rows: int,
-    gate_first: bool,
+    up_first: bool,
 ) -> None:
     if weight_format in ("nvfp4", "convrot_nvfp4", "nvfp4_w4a16", "convrot_nvfp4_w4a16") and (
         not _NVFP4_MOE_GPU_AVAILABLE
@@ -8166,7 +8166,7 @@ def test_gpu_swiglu_clamped_parity_all_formats_and_regimes(
     if weight_format == "convrot_int8" and not _INT8_MOE_GPU_AVAILABLE:
         pytest.skip("requires INT8 GPU MoE backend")
 
-    torch.manual_seed(1200 + rows + group_size + int(gate_first))
+    torch.manual_seed(1200 + rows + group_size + int(up_first))
     num_slots, hidden_size, inter_size, top_k = 3, 256, 256, 2
     gate_bound, up_bound = 0.75, 1.25
     weights = _make_moe_weights(
@@ -8176,12 +8176,12 @@ def test_gpu_swiglu_clamped_parity_all_formats_and_regimes(
         weight_format=weight_format,
         group_size=group_size,
         activation_fn="swiglu_clamped",
-        gate_first=gate_first,
+        up_first=up_first,
         gate_bound=gate_bound,
         up_bound=up_bound,
         dtype=torch.bfloat16,
         device="cuda",
-        seed=1210 + rows + int(gate_first),
+        seed=1210 + rows + int(up_first),
     )
     # Input scale 2.5 pushes mid strongly past both +L and -L on gate and up.
     x = torch.randn((rows, hidden_size), device="cuda", dtype=torch.bfloat16) * 2.5
@@ -8216,7 +8216,7 @@ def test_gpu_swiglu_clamped_parity_all_formats_and_regimes(
         down_global_scale=weights.down_global_scale,
         group_size=weights.group_size,
         activation_fn="swiglu",
-        gate_first=weights.gate_first,
+        up_first=weights.up_first,
         high_first=weights.high_first,
         up_gate_block_scales=weights.up_gate_block_scales,
         down_block_scales=weights.down_block_scales,
@@ -8242,7 +8242,7 @@ def test_gpu_swiglu_clamped_parity_all_formats_and_regimes(
 def test_gpu_int8_decoupled_wide_tiled_misses_splitk_compile_and_cuda_graph() -> None:
     torch.manual_seed(1300)
     # 1) Wide intermediate_size=6144 (> 4096 threshold) exercises 2-pass single_tile=False kernel.
-    for gate_first in (True, False):
+    for up_first in (False, True):
         w_wide = _make_moe_weights(
             2,
             256,
@@ -8250,12 +8250,12 @@ def test_gpu_int8_decoupled_wide_tiled_misses_splitk_compile_and_cuda_graph() ->
             weight_format="convrot_int8",
             group_size=64,
             activation_fn="swiglu_clamped",
-            gate_first=gate_first,
+            up_first=up_first,
             gate_bound=1.5,
             up_bound=2.0,
             dtype=torch.bfloat16,
             device="cuda",
-            seed=1301 + int(gate_first),
+            seed=1301 + int(up_first),
         )
         for rows in (1, 4, 32):
             xw = torch.randn((rows, 256), device="cuda", dtype=torch.bfloat16) * 3.5
@@ -8279,7 +8279,7 @@ def test_gpu_int8_decoupled_wide_tiled_misses_splitk_compile_and_cuda_graph() ->
         weight_format="convrot_int8",
         group_size=64,
         activation_fn="swiglu_clamped",
-        gate_first=True,
+        up_first=False,
         gate_bound=2.0,
         up_bound=2.0,
         dtype=torch.bfloat16,
@@ -8314,7 +8314,7 @@ def test_gpu_int8_decoupled_wide_tiled_misses_splitk_compile_and_cuda_graph() ->
         weight_format="convrot_int8",
         group_size=64,
         activation_fn="swiglu_clamped",
-        gate_first=True,
+        up_first=False,
         gate_bound=1.5,
         up_bound=2.5,
         dtype=torch.bfloat16,
@@ -8370,7 +8370,7 @@ def _assert_moe_custom_ops_pass_opcheck(device: str) -> None:
         weight_format="convrot_int8",
         group_size=16,
         activation_fn="swiglu_clamped",
-        gate_first=True,
+        up_first=False,
         gate_bound=3.0,
         up_bound=4.0,
         dtype=torch.bfloat16,
@@ -8385,7 +8385,7 @@ def _assert_moe_custom_ops_pass_opcheck(device: str) -> None:
     full_kwargs = {
         "group_size": w.group_size,
         "activation_fn": "swiglu_clamped",
-        "gate_first": True,
+        "up_first": False,
         "active_slots_hint": 2,
         "gate_bound": 3.0,
         "up_bound": 4.0,

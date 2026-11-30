@@ -108,6 +108,7 @@ def _load_and_store_static_chunk(
     activation_fn: tl.constexpr,
     accelerator_backend: tl.constexpr,
     gguf_quant_type: tl.constexpr,
+    up_first: tl.constexpr = False,
 ):
     chunk_offsets = tl.arange(0, chunk_size)
     values = convrot_backend.load_rotated_chunk(
@@ -123,6 +124,7 @@ def _load_and_store_static_chunk(
         activation_fn,
         accelerator_backend,
         gguf_quant_type,
+        up_first,
     )
     _store_quantized_chunk(
         q_ptr,
@@ -152,6 +154,7 @@ def rotate_quantize_rows_kernel(
     gguf_quant_type: tl.constexpr,
     static_scale_ptr=None,
     fold_norm_into_scale: tl.constexpr = False,
+    up_first: tl.constexpr = False,
 ):
     """Rotate and quantize a row held as one, two, or three group-aligned chunks.
 
@@ -193,6 +196,7 @@ def rotate_quantize_rows_kernel(
             activation_fn,
             accelerator_backend,
             gguf_quant_type,
+            up_first,
         )
         if block1 > 0:
             _load_and_store_static_chunk(
@@ -204,6 +208,7 @@ def rotate_quantize_rows_kernel(
                 activation_fn,
                 accelerator_backend,
                 gguf_quant_type,
+                up_first,
             )
         if block2 > 0:
             _load_and_store_static_chunk(
@@ -215,6 +220,7 @@ def rotate_quantize_rows_kernel(
                 activation_fn,
                 accelerator_backend,
                 gguf_quant_type,
+                up_first,
             )
         tl.store(scale_ptr + row_i64, scale)
         return
@@ -232,6 +238,7 @@ def rotate_quantize_rows_kernel(
         activation_fn,
         accelerator_backend,
         gguf_quant_type,
+        up_first,
     )
     row_max = tl.max(tl.abs(values0).to(tl.float32), axis=0)
     if block1 > 0:
@@ -246,6 +253,7 @@ def rotate_quantize_rows_kernel(
             activation_fn,
             accelerator_backend,
             gguf_quant_type,
+            up_first,
         )
         row_max = tl.maximum(row_max, tl.max(tl.abs(values1).to(tl.float32), axis=0))
     if block2 > 0:
@@ -260,6 +268,7 @@ def rotate_quantize_rows_kernel(
             activation_fn,
             accelerator_backend,
             gguf_quant_type,
+            up_first,
         )
         row_max = tl.maximum(row_max, tl.max(tl.abs(values2).to(tl.float32), axis=0))
 

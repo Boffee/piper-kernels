@@ -73,7 +73,7 @@ class MoEWeights:
     down_global_scale: torch.Tensor | None = None
     group_size: int = 0
     activation_fn: MoEActivation = "swiglu"
-    gate_first: bool = True
+    up_first: bool = False
     high_first: bool = False
     up_gate_block_scales: torch.Tensor | None = None
     down_block_scales: torch.Tensor | None = None
@@ -97,7 +97,7 @@ class MoEWeights:
             down_global_scale=self.down_global_scale,
             group_size=self.group_size,
             activation_fn=self.activation_fn,
-            gate_first=self.gate_first,
+            up_first=self.up_first,
             high_first=self.high_first,
             up_gate_block_scales=self.up_gate_block_scales,
             down_block_scales=self.down_block_scales,
@@ -175,7 +175,7 @@ class MoEWeights:
         down_global_scale: torch.Tensor | None = None,
         group_size: int = 0,
         activation_fn: MoEActivation = "swiglu",
-        gate_first: bool = True,
+        up_first: bool = False,
         high_first: bool = False,
         up_gate_block_scales: torch.Tensor | None = None,
         down_block_scales: torch.Tensor | None = None,
@@ -227,7 +227,7 @@ class MoEWeights:
             down_global_scale=down_global_scale,
             group_size=group_size,
             activation_fn=activation_fn,
-            gate_first=gate_first,
+            up_first=up_first,
             high_first=high_first,
             up_gate_block_scales=up_gate_block_scales,
             down_block_scales=down_block_scales,
@@ -251,7 +251,7 @@ class MoEWeights:
         weight_format: MoEWeightFormat = "nvfp4_w4a16",
         group_size: int = 0,
         activation_fn: MoEActivation = "swiglu",
-        gate_first: bool = True,
+        up_first: bool = False,
         high_first: bool = False,
         compute_per_tensor_scale: bool = True,
         bits_per_weight: float | None = None,
@@ -266,7 +266,7 @@ class MoEWeights:
             weight_format=weight_format,
             group_size=group_size,
             activation_fn=activation_fn,
-            gate_first=gate_first,
+            up_first=up_first,
             high_first=high_first,
             compute_per_tensor_scale=compute_per_tensor_scale,
             bits_per_weight=bits_per_weight,
@@ -302,7 +302,7 @@ class MoEWeights:
             logical_dtype=up_src.dtype,
             group_size=group_size,
             activation_fn=activation_fn,
-            gate_first=gate_first,
+            up_first=up_first,
             high_first=high_first,
             gate_bound=resolved_gate_bound,
             up_bound=resolved_up_bound,
@@ -317,7 +317,7 @@ def _validate_from_hp_inputs(  # noqa: PLR0913 - validates all MoEWeights.from_h
     weight_format: MoEWeightFormat,
     group_size: int,
     activation_fn: MoEActivation,
-    gate_first: bool,
+    up_first: bool,
     high_first: bool,
     compute_per_tensor_scale: bool,
     bits_per_weight: float | None,
@@ -327,11 +327,11 @@ def _validate_from_hp_inputs(  # noqa: PLR0913 - validates all MoEWeights.from_h
 ) -> tuple[float | None, float | None]:
     resolved_bounds = validate_moe_activation_bounds(activation_fn, gate_bound, up_bound)
     if (
-        not isinstance(gate_first, bool)
+        not isinstance(up_first, bool)
         or not isinstance(high_first, bool)
         or not isinstance(compute_per_tensor_scale, bool)
     ):
-        raise TypeError("MoE gate_first, high_first, and compute_per_tensor_scale must be booleans")
+        raise TypeError("MoE up_first, high_first, and compute_per_tensor_scale must be booleans")
     if isinstance(group_size, bool) or not isinstance(group_size, int):
         raise TypeError(f"MoE group_size must be an integer, got {group_size!r}")
     if weight_format != "convrot_trellis" and (

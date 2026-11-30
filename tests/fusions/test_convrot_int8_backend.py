@@ -89,7 +89,7 @@ def test_ffn_uses_operations_with_paired_projection_and_reused_buffers(operation
     gate_result = reference.linear(value, *gate[:2], 16, gate[2])
     up_result = reference.linear(value, *up[:2], 16, up[2])
     expected = reference.linear(
-        torch.cat((up_result, gate_result), dim=-1), *down[:2], 16, down[2], activation_fn="swiglu"
+        torch.cat((gate_result, up_result), dim=-1), *down[:2], 16, down[2], activation_fn="swiglu"
     )
     # Chunked and full-batch CPU arithmetic can differ by FP32 roundoff.
     # Numerical agreement is approximate; dispatch and storage checks below stay exact.
@@ -103,8 +103,8 @@ def test_ffn_uses_operations_with_paired_projection_and_reused_buffers(operation
     assert len({call.kwargs["out"][1].data_ptr() for call in preparations}) == 1
     for index, call in enumerate(backend.linear_prepared.call_args_list):
         if index % 2 == 0:
-            assert call.args[2] is up[0]
-            assert call.kwargs["second_projection"][0] is gate[0]
+            assert call.args[2] is gate[0]
+            assert call.kwargs["second_projection"][0] is up[0]
             assert call.kwargs["out"].shape[-1] == 64
         else:
             assert call.args[2] is down[0]
@@ -124,7 +124,7 @@ def test_ffn_uses_fused_swiglu_operation_and_halves_projection_workspace(operati
         gate_result = reference.linear_prepared(
             qdata, scale, second_weight, second_scale, dtype, second_bias
         )
-        paired = torch.cat((up_result, gate_result), dim=-1)
+        paired = torch.cat((gate_result, up_result), dim=-1)
         out.copy_(apply_activation(paired, "swiglu", dtype=dtype))
         return out
 
@@ -135,7 +135,7 @@ def test_ffn_uses_fused_swiglu_operation_and_halves_projection_workspace(operati
     gate_result = reference.linear(value, *gate[:2], 16, gate[2])
     up_result = reference.linear(value, *up[:2], 16, up[2])
     expected = reference.linear(
-        torch.cat((up_result, gate_result), dim=-1), *down[:2], 16, down[2], activation_fn="swiglu"
+        torch.cat((gate_result, up_result), dim=-1), *down[:2], 16, down[2], activation_fn="swiglu"
     )
     torch.testing.assert_close(actual, expected, rtol=1e-6, atol=1e-8)
     select.assert_called_once_with(value)

@@ -12,7 +12,7 @@ when operands do not meet the selected Gluon kernel's alignment contract.
 import torch
 import triton
 
-from piper_kernels._input_activations import input_activation_width
+from piper_kernels._input_activations import input_activation_width, validate_up_first
 from piper_kernels._residual import ResidualAdd
 from piper_kernels._triton.runtime import device_context
 from piper_kernels._triton.targets import AcceleratorTarget
@@ -45,14 +45,17 @@ def fused_rotate_quantize_input(
     *,
     activation_fn: str | None = None,
     input_scale: torch.Tensor | None = None,
+    up_first: bool = False,
     num_warps: int,
     target: AcceleratorTarget | None = None,
 ) -> None:
     """Rotate and quantize to ``input_qdata`` without a rotated intermediate.
 
     ``input_qdata`` defines the activated row width. SwiGLU requires a raw
-    ``[up | gate]`` input with twice that width.
+    ``[gate | up]`` input (or ``[up | gate]`` when ``up_first=True``) with
+    twice that width.
     """
+    validate_up_first(up_first)
     if input.ndim != 2 or input_qdata.ndim != 2:
         raise ValueError(
             "fused preparation tensors must be 2-D, "
@@ -87,6 +90,7 @@ def fused_rotate_quantize_input(
             static_scale_ptr=input_scale,
             accelerator_backend=target.backend,
             gguf_quant_type=-1,
+            up_first=up_first,
             num_warps=num_warps,
         )
 
