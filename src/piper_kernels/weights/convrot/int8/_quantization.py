@@ -103,7 +103,12 @@ def _validate_conv3d_channels(channels: int) -> None:
         raise ValueError("ConvRot INT8 Conv3D requires power-of-two input channels in [64, 4096]")
 
 
-def validate_activation_scale(scale: torch.Tensor | None, device: torch.device) -> None:
+def validate_activation_scale(
+    scale: torch.Tensor | None,
+    device: torch.device,
+    *,
+    prefix: str = "ConvRot INT8",
+) -> None:
     """Validate optional static activation storage without reading device values.
 
     Finite-positive values are a caller precondition; see docs/development.md#validation-contract.
@@ -111,11 +116,11 @@ def validate_activation_scale(scale: torch.Tensor | None, device: torch.device) 
     if scale is None:
         return
     if scale.ndim != 0 or scale.dtype is not torch.float32 or scale.layout is not torch.strided:
-        raise ValueError("ConvRot INT8 activation scale must be a strided FP32 scalar")
+        raise ValueError(f"{prefix} activation scale must be a strided FP32 scalar")
     if scale.device != device:
-        raise ValueError("ConvRot INT8 activation scale must share the weight device")
+        raise ValueError(f"{prefix} activation scale must share the weight device")
     if scale.requires_grad:
-        raise ValueError("ConvRot INT8 activation scale must not require gradients")
+        raise ValueError(f"{prefix} activation scale must not require gradients")
 
 
 def dequantize_weight(

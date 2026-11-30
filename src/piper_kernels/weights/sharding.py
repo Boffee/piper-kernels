@@ -7,18 +7,18 @@ from typing import NamedTuple, cast
 import torch
 from torch._subclasses.fake_tensor import FakeTensor
 
-from piper_kernels.trellis._layout import (
-    stored_bytes_bounds,
-    validate_block_size,
-)
+from piper_kernels.trellis._layout import validate_block_size
 from piper_kernels.weights._dispatch import QuantizedWeight, require_untransposed
 from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
 from piper_kernels.weights.convrot.trellis.tensor import (
     ConvRotTrellisTensor,
+    row_slice_byte_range,
+    validate_row_widths_values,
 )
 from piper_kernels.weights.convrot.trellis.tensor import (
     validate_storage as validate_trellis_storage,
 )
+from piper_kernels.weights.gguf import GgufTensor
 from piper_kernels.weights.nvfp4 import PiperNVFP4Tensor, _layout
 
 _GPU_GATHER_CHUNK_BYTES = 2 * 1024 * 1024
@@ -68,15 +68,7 @@ def _validate_trellis_row_widths(
     )
     widths_cpu = source_widths.detach().to(device="cpu", dtype=torch.int64)
     if size is not None:
-        min_bytes, max_bytes = stored_bytes_bounds(size)
-        if widths_cpu.numel() > 0:
-            low = int(widths_cpu.min().item())
-            high = int(widths_cpu.max().item())
-            if low < min_bytes or high > max_bytes or bool((widths_cpu % 4 != 0).any()):
-                raise ValueError(
-                    f"trellis variable-row widths for block size {size} must be multiples of 4 in "
-                    f"[{min_bytes}, {max_bytes}] bytes, got [{low}, {high}]"
-                )
+        validate_row_widths_values(widths_cpu, block_size=size)
     return widths_cpu
 
 
@@ -87,8 +79,12 @@ def _row_shard_byte_range_from_widths(
     start: int,
     length: int,
 ) -> ByteRange:
-    offset = int(widths_cpu[:start].sum().item()) * blocks_per_row
-    byte_length = int(widths_cpu[start : start + length].sum().item()) * blocks_per_row
+    offset, byte_length = row_slice_byte_range(
+        widths_cpu,
+        blocks_per_row=blocks_per_row,
+        start=start,
+        length=length,
+    )
     return ByteRange(offset, byte_length)
 
 
@@ -125,7 +121,9 @@ def trellis_row_shard_byte_range(
 
 
 def _validate_partition(weight: QuantizedWeight, dim: int, start: int, length: int) -> int:
-    if not isinstance(weight, (ConvRotInt8Tensor, PiperNVFP4Tensor, ConvRotTrellisTensor)):
+    if not isinstance(
+        weight, (ConvRotInt8Tensor, PiperNVFP4Tensor, ConvRotTrellisTensor, GgufTensor)
+    ):
         raise TypeError("shard_quantized_weight requires a Piper quantized weight")
     if weight.ndim != 2:
         raise NotImplementedError("quantized weight sharding requires a 2-D weight")
@@ -135,6 +133,11 @@ def _validate_partition(weight: QuantizedWeight, dim: int, start: int, length: i
     if dim not in (-2, -1, 0, 1):
         raise IndexError("shard dimension out of range for a 2-D weight")
     dim %= 2
+    if isinstance(weight, GgufTensor) and dim == 1:
+        raise NotImplementedError(
+            "GgufTensor does not support dim=1 column sharding "
+            "(independent column-shard GGUF->INT8 requantization alters row scales and group_size)"
+        )
     if start < 0 or length <= 0 or start + length > weight.shape[dim]:
         raise ValueError("shard must be a nonempty partition within the weight")
     names, _ = weight.__tensor_flatten__()
@@ -267,6 +270,7 @@ def _trellis_shard(
         weight.group_size,
         weight.dtype,
         row_widths=weight.row_widths,
+        act_per_tensor_scale=weight.act_per_tensor_scale,
         require_contiguous=True,
     )
     if dim == 1 and (start % weight.block_size or length % weight.block_size):
@@ -294,6 +298,10 @@ def _trellis_shard(
                 ("scale", scale),
             )
         }
+        if weight.act_per_tensor_scale is not None:
+            tensors["act_per_tensor_scale"] = weight.act_per_tensor_scale.clone(
+                memory_format=torch.contiguous_format
+            )
         return type(weight).__tensor_unflatten__(tensors, metadata, None, None)
 
     blocks_per_row = int(weight.block_scales.shape[1])
@@ -346,6 +354,10 @@ def _trellis_shard(
         "scale": scale.clone(memory_format=torch.contiguous_format),
         "row_widths": row_widths.clone(memory_format=torch.contiguous_format),
     }
+    if weight.act_per_tensor_scale is not None:
+        tensors["act_per_tensor_scale"] = weight.act_per_tensor_scale.clone(
+            memory_format=torch.contiguous_format
+        )
     return type(weight).__tensor_unflatten__(tensors, metadata, None, None)
 
 
@@ -355,14 +367,15 @@ def shard_quantized_weight[Weight: QuantizedWeight](
     """Copy one aligned row or input-channel partition without requantization.
 
     Accepts contiguous, untransposed 2-D ``ConvRotInt8Tensor``,
-    ``PiperNVFP4Tensor``, ``ConvRotNVFP4Tensor``, and ``ConvRotTrellisTensor``
-    (uniform and variable-row ``row_widths``) weights on CPU or CUDA (variable-row
-    Trellis requires materialized ``row_widths``, not ``meta``). ``dim`` is 0
-    (output rows) or 1 (input channels), with negative dimensions also accepted.
-    ``start`` must be nonnegative and ``length`` positive. Input partitions must
-    align to NVFP4's 16-value blocks, Trellis's ``block_size``, and ConvRot groups.
-    NVFP4 accepts ordinary or swizzled FP8 scales, stored flat or in canonical
-    2-D form, and optional scalar FP32 global scales.
+    ``PiperNVFP4Tensor``, ``ConvRotNVFP4Tensor``, ``ConvRotTrellisTensor``
+    (uniform and variable-row ``row_widths``), and ``GgufTensor`` (``dim=0`` only)
+    weights on CPU or CUDA (variable-row Trellis requires materialized
+    ``row_widths``, not ``meta``). ``dim`` is 0 (output rows) or 1 (input
+    channels), with negative dimensions also accepted. ``start`` must be
+    nonnegative and ``length`` positive. Input partitions must align to NVFP4's
+    16-value blocks, Trellis's ``block_size``, and ConvRot groups. NVFP4 accepts
+    ordinary or swizzled FP8 scales, stored flat or in canonical 2-D form, and
+    optional scalar FP32 global scales.
 
     The result owns its tensor storage and retains the concrete wrapper,
     scales, nibble order, rotation, rate layout, and activation-quantization
@@ -377,6 +390,12 @@ def shard_quantized_weight[Weight: QuantizedWeight](
     and global shape metadata.
     """
     dim = _validate_partition(weight, dim, start, length)
+    if isinstance(weight, GgufTensor):
+        _, metadata = weight.__tensor_flatten__()
+        packed = weight.packed.narrow(0, start, length).clone(memory_format=torch.contiguous_format)
+        return cast(
+            Weight, type(weight).__tensor_unflatten__({"packed": packed}, metadata, None, None)
+        )
     if isinstance(weight, ConvRotTrellisTensor):
         return cast(Weight, _trellis_shard(weight, dim, start, length))
     if isinstance(weight, ConvRotInt8Tensor):

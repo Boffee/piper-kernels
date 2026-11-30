@@ -24,6 +24,7 @@ class ConvRotNVFP4Tensor(PiperNVFP4Tensor):
     """Standard NVFP4 weight storage carrying its grouped rotation metadata."""
 
     _update_format_name: ClassVar[str] = "ConvRot NVFP4"
+    _requires_swizzled_for_weight_only: ClassVar[bool] = True
     tensor_attribute_names: ClassVar[list[str]] = [
         *PiperNVFP4Tensor.tensor_attribute_names,
         "group_size",
@@ -208,102 +209,6 @@ class ConvRotNVFP4Tensor(PiperNVFP4Tensor):
             act_quant=act_quant,
             _validate=False,
         )
-
-    @classmethod
-    def from_gguf(  # noqa: PLR0913
-        cls,
-        data: torch.Tensor,
-        *,
-        quant_type: int | None = None,
-        logical_dtype: torch.dtype = torch.bfloat16,
-        block_size: int = _layout.BLOCK_SIZE,
-        per_tensor_scale: torch.Tensor | None = None,
-        compute_per_tensor_scale: bool = False,
-        act_per_tensor_scale: torch.Tensor | None = None,
-        is_swizzled_scales: bool = False,
-        act_quant: NVFP4ActQuant | None = None,
-        group_size: int | None = None,
-        high_first: bool = False,
-    ) -> ConvRotNVFP4Tensor:
-        """Decode packed GGUF storage directly into ConvRot NVFP4 storage.
-
-        Exact SM120 conversion keeps decoded values in registers. Deriving a
-        per-tensor scale performs one small amax pass followed by the packing
-        pass, without allocating a dense weight.
-        """
-        if group_size is None:
-            raise TypeError("ConvRot NVFP4 GGUF conversion requires a group size")
-        validate_group_size(group_size)
-        _layout.validate_nvfp4_options(
-            block_size=block_size,
-            dtype=logical_dtype,
-            is_swizzled_scales=is_swizzled_scales,
-            act_quant=act_quant,
-            high_first=high_first,
-        )
-        if block_size != _layout.BLOCK_SIZE:
-            raise ValueError("ConvRot NVFP4 GGUF conversion requires block size 16")
-        if compute_per_tensor_scale and per_tensor_scale is not None:
-            raise ValueError("NVFP4 from_gguf cannot both compute and receive a per-tensor scale")
-        _layout.validate_nvfp4_global_scales(
-            per_tensor_scale,
-            act_per_tensor_scale,
-            device=data.device,
-            ndim=2,
-            experts=0,
-        )
-        from piper_kernels.weights.convrot.nvfp4._gguf import convert  # noqa: PLC0415
-
-        qdata, scale, effective_per_tensor_scale = convert(
-            data,
-            quant_type=quant_type,
-            logical_dtype=logical_dtype,
-            group_size=group_size,
-            per_tensor_scale=per_tensor_scale,
-            compute_per_tensor_scale=compute_per_tensor_scale,
-            is_swizzled_scales=is_swizzled_scales,
-            high_first=high_first,
-        )
-        return cls(
-            qdata,
-            scale,
-            block_size,
-            logical_dtype,
-            group_size,
-            per_tensor_scale=effective_per_tensor_scale,
-            act_per_tensor_scale=act_per_tensor_scale,
-            is_swizzled_scales=is_swizzled_scales,
-            act_quant=act_quant,
-            high_first=high_first,
-            _validate=False,
-        )
-
-    def copy_from_gguf_(
-        self,
-        data: torch.Tensor,
-        *,
-        quant_type: int | None = None,
-        compute_per_tensor_scale: bool = False,
-    ) -> ConvRotNVFP4Tensor:
-        """Refill this tensor from compatible packed GGUF storage in place."""
-        require_untransposed(self, "copy_from_gguf_")
-        if compute_per_tensor_scale and self.per_tensor_scale is None:
-            raise ValueError("recomputing the NVFP4 scale requires existing scale storage")
-        from piper_kernels.weights.convrot.nvfp4._gguf import convert  # noqa: PLC0415
-
-        convert(
-            data,
-            quant_type=quant_type,
-            logical_dtype=self.dtype,
-            group_size=self.group_size,
-            per_tensor_scale=None if compute_per_tensor_scale else self.per_tensor_scale,
-            compute_per_tensor_scale=compute_per_tensor_scale,
-            is_swizzled_scales=self.is_swizzled_scales,
-            high_first=self.high_first,
-            out=(self.qdata, self.scale),
-            per_tensor_scale_out=self.per_tensor_scale if compute_per_tensor_scale else None,
-        )
-        return self
 
     def _validate_storage_for_export(self) -> None:
         require_untransposed(self, "storage export")

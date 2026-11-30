@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import Any, ClassVar, Literal, Self, cast
 
 import torch
@@ -10,7 +10,14 @@ from torch._guards import detect_fake_mode
 from torch._prims_common import make_contiguous_strides_for
 from torch._subclasses.fake_tensor import FakeTensor
 
-from piper_kernels.weights._dispatch import QuantizedWeight, require_untransposed
+from piper_kernels.weights._dispatch import (
+    QuantizedWeight,
+    RowSlicePlan,
+    SlotSpan,
+    WeightCapabilities,
+    require_untransposed,
+    validate_row_slice_bounds,
+)
 from piper_kernels.weights._fsdp import FSDPWeightMixin, register_fsdp_ops
 from piper_kernels.weights._matmul import register_matrix_ops
 from piper_kernels.weights._update import UpdatableWeightMixin, register_update_ops
@@ -102,6 +109,7 @@ class PiperNVFP4Tensor(FSDPWeightMixin, UpdatableWeightMixin, QuantizedWeight): 
 
     _format_name: ClassVar[str] = "NVFP4"
     _update_format_name: ClassVar[str] = "NVFP4"
+    _requires_swizzled_for_weight_only: ClassVar[bool] = False
 
     tensor_data_names: ClassVar[list[str]] = ["qdata", "scale"]
     tensor_attribute_names: ClassVar[list[str]] = ["block_size", "dtype"]
@@ -319,6 +327,82 @@ class PiperNVFP4Tensor(FSDPWeightMixin, UpdatableWeightMixin, QuantizedWeight): 
     def _validate_storage_for_export(self) -> None:
         require_untransposed(self, "storage export")
         _layout.validate_nvfp4_weight(self)
+
+    @property
+    def capabilities(self) -> WeightCapabilities:
+        """Return meta-safe layout capabilities for this NVFP4 weight."""
+        if self.transposed or self.ndim != 2:
+            return WeightCapabilities(direct_execution=False)
+        valid_block = self.block_size == _layout.BLOCK_SIZE and (
+            self.per_tensor_scale is None or self.per_tensor_scale.ndim == 0
+        )
+        if self.act_quant is None:
+            direct = (
+                valid_block
+                and self.act_per_tensor_scale is None
+                and (self.is_swizzled_scales or not self._requires_swizzled_for_weight_only)
+            )
+        else:
+            direct = valid_block and self.is_swizzled_scales
+        updatable = int(self.shape[0]) > 0 and int(self.shape[1]) > 0
+        return WeightCapabilities(
+            direct_execution=direct,
+            addmm_update=updatable,
+            add_update=updatable,
+            column_sharding=True,
+        )
+
+    def row_slice_plan(
+        self,
+        start: int,
+        end: int,
+        *,
+        cpu_slots: Mapping[str, torch.Tensor] | None = None,
+    ) -> RowSlicePlan:
+        """Return contiguous ``qdata`` and ``scale`` spans for logical rows ``[start, end)``."""
+        rows, cols, _, metadata = validate_row_slice_bounds(self, start, end, cpu_slots=cpu_slots)
+        length = end - start
+        packed_cols = cols // 2
+        qdata_span = SlotSpan(start * packed_cols, (length, packed_cols))
+
+        flat_scale = self.scale.ndim == 1
+        if not self.is_swizzled_scales:
+            scale_cols = cols // self.block_size
+            scale_offset = start * scale_cols
+            scale_shape: tuple[int, ...] = (
+                (length * scale_cols,) if flat_scale else (length, scale_cols)
+            )
+        else:
+            scale_cols = (cols + _layout.SCALE_COLUMN_TILE - 1) // _layout.SCALE_COLUMN_TILE * 16
+            if length == 0:
+                tile_start = (
+                    start // _layout.SCALE_ROW_TILE if start % _layout.SCALE_ROW_TILE == 0 else 0
+                )
+                scale_offset = tile_start * 32 * scale_cols
+                scale_shape = (0,) if flat_scale else (0, scale_cols)
+            else:
+                if start % _layout.SCALE_ROW_TILE != 0 or (
+                    end % _layout.SCALE_ROW_TILE != 0 and end != rows
+                ):
+                    raise NotImplementedError(
+                        f"{type(self).__name__} swizzled row_slice_plan requires "
+                        f"{_layout.SCALE_ROW_TILE}-row-aligned boundaries (or end == {rows}) "
+                        f"without repacking, got [{start}, {end})"
+                    )
+                scale_row_offset = (start // _layout.SCALE_ROW_TILE) * 32
+                scale_rows = ((length + _layout.SCALE_ROW_TILE - 1) // _layout.SCALE_ROW_TILE) * 32
+                scale_offset = scale_row_offset * scale_cols
+                scale_shape = (scale_rows * scale_cols,) if flat_scale else (scale_rows, scale_cols)
+
+        slots: dict[str, SlotSpan | None] = {
+            "qdata": qdata_span,
+            "scale": SlotSpan(scale_offset, scale_shape),
+        }
+        if self.per_tensor_scale is not None:
+            slots["per_tensor_scale"] = None
+        if self.act_per_tensor_scale is not None:
+            slots["act_per_tensor_scale"] = None
+        return RowSlicePlan(slots=slots, metadata=metadata)
 
     def get_hp_scales(self) -> torch.Tensor:
         """Recover canonical FP32 scales, removing swizzled tile padding when enabled."""

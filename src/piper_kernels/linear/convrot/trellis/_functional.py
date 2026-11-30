@@ -54,6 +54,7 @@ def convrot_trellis_linear(
         converted_weight.group_size,
         converted_weight.dtype,
         row_widths=converted_weight.row_widths,
+        act_per_tensor_scale=converted_weight.act_per_tensor_scale,
         require_contiguous=True,
     )
     canonical_bias = validate_linear_operands(

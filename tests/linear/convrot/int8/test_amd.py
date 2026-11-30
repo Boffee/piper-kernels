@@ -15,16 +15,18 @@ from _accelerators import (
 )
 from _compile_capture import TargetCapturePass
 from _oracles import apply_activation, dynamic_quantize_rows, rotate_groups
+from torch._subclasses.fake_tensor import FakeTensorMode
 
 from piper_kernels import compile_options
 from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels.gguf import GGUFQuantizationType
 from piper_kernels.linear.convrot import convrot_int8_linear
 from piper_kernels.linear.convrot.int8 import _backend, _generic, reference
 from piper_kernels.linear.convrot.int8._amd import policy
 from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
-from piper_kernels.weights.convrot.int8 import _gguf as int8_gguf
 from piper_kernels.weights.convrot.int8 import _update as int8_updates
 from piper_kernels.weights.convrot.int8 import triton as int8_weight_triton
+from piper_kernels.weights.gguf import GgufTensor
 
 pytestmark = pytest.mark.skipif(
     sys.platform not in ("linux", "win32"), reason="requires Linux or Windows ROCm"
@@ -46,7 +48,15 @@ def test_amd_selection_and_independent_auxiliary_support(monkeypatch, architectu
     supported = platform in ("linux", "win32")
     assert (_backend.select_linear_backend(value) is not None) is supported
     assert int8_updates._use_triton(value)
-    assert int8_gguf.select_gguf_converter(value) is int8_weight_triton.convert_gguf_out
+    called: list[tuple[object, ...]] = []
+    monkeypatch.setattr(int8_weight_triton, "convert_gguf_out", lambda *args: called.append(args))
+    with FakeTensorMode():
+        gguf = GgufTensor.from_quantized(
+            torch.empty((2, 144), dtype=torch.uint8, device="cuda:0"),
+            quant_type=GGUFQuantizationType.Q4_K,
+        )
+        gguf.transcode_into(gguf.empty_active(ConvRotInt8Tensor, device="cuda:0"))
+    assert len(called) == 1
 
 
 @pytest.mark.parametrize(

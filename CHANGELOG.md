@@ -7,6 +7,19 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Added
 
+- `piper_kernels.weights`: extended `QuantizedWeight` with format-agnostic capability,
+  CPU-slot validation, contiguous row-slicing, and in-place transcoding contracts
+  (`WeightCapabilities`, `SlotSpan`, `RowSlicePlan`, `default_active_type`,
+  `capabilities`, `cpu_validated_slots`, `validate_cpu_slots`, `row_slice_plan`,
+  `empty_active`, `transcode_into`), added `piper_kernels.weights.gguf.GgufTensor`
+  (with `ConvRotInt8Tensor` transcoding and `dim=0` sharding), and added optional
+  `act_per_tensor_scale` preservation and `ConvRotInt8Tensor` transcoding to
+  `ConvRotTrellisTensor`. **Breaking:** removed the superseded `ConvRotInt8Tensor`
+  `from_gguf`, `copy_from_gguf_`, `from_trellis`, and `copy_from_trellis_` methods (in
+  favor of source-owned `empty_active` / `transcode_into` on `GgufTensor` and
+  `ConvRotTrellisTensor`) and removed unused `ConvRotNVFP4Tensor.from_gguf` /
+  `copy_from_gguf_` GGUF-to-NVFP4 transcoding.
+
 - `piper_kernels.linear.convrot.trellis` (NVIDIA SM12x): added a zero-SMEM Gluon
   `FP16×2` continuous A16 GEMV path for uniform `ConvRotTrellisTensor` linear
   (`M = 1..4`, `fp16`/`bf16`, `block_size` in `(64, 128, 192, 256)` up to 6 bpw) using

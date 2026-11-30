@@ -9,9 +9,10 @@ calibration, and model quality.
 | Format | Stored representation | Execution |
 |---|---|---|
 | `ConvRotInt8Tensor` | Grouped rotation, INT8 values, FP32 scale per output | Linear and Conv3D, with optimized NVIDIA/AMD kernels and portable fallback; embedding lookups. |
-| `ConvRotTrellisTensor` | Packed 2–6 bpw trellis bitstreams, UE4M4 block scales, FP32 row scale | Linear (`F.linear`) via Triton kernels on supported NVIDIA/AMD GPUs and CPU fallback. |
+| `ConvRotTrellisTensor` | Packed 2–6 bpw trellis bitstreams, UE4M4 block scales, FP32 row scale, optional static FP32 activation scale | Linear (`F.linear`) via Triton kernels on supported NVIDIA/AMD GPUs and CPU fallback; transcodes into `ConvRotInt8Tensor`. |
 | `PiperNVFP4Tensor` | Packed FP4 values, FP8 block scales, optional FP32 global scale | Native W4A4 linear and fusions target exact NVIDIA SM120; weight-only W4A16 (`act_quant=None`) targets NVIDIA SM12x on GPU and uses a portable CPU reference fallback (unsupported GPUs raise `ValueError`). |
 | `ConvRotNVFP4Tensor` | NVFP4 in a grouped rotated basis | Same SM120 W4A4, SM12x W4A16, and CPU weight-only support (unsupported GPUs raise `ValueError`). |
+| `GgufTensor` | Packed 2-D `uint8` GGUF matrix bytes and normalized `GGUFQuantizationType` | Storage-only wrapper (`direct_execution=False`); transcodes into `ConvRotInt8Tensor` on supported Triton GPUs. |
 
 See [installation](../README.md#installation) for platform setup.
 Weight construction and storage are separate from execution support: being able
@@ -391,18 +392,13 @@ and its `.triton` module.
 
 ## Convert packed GGUF storage
 
-Both ConvRot formats expose `from_gguf(packed_bytes, quant_type=..., group_size=...)`
-and `weight.copy_from_gguf_(packed_bytes, quant_type=...)` on 2-D packed byte
-tensors (omitting `quant_type` if the tensor carries that attribute). The package
-does not parse GGUF files.
-
-Conversion decodes, rotates, and quantizes without a dense temporary weight, and
-`copy_from_gguf_` refills existing storage; INT8 requires Triton GPU support and
-NVFP4 requires exact SM120 (unsupported devices raise). ConvRot NVFP4 accepts the
-same scale and activation options as `from_hp`, including
-`compute_per_tensor_scale=True`. See
-[INT8](../src/piper_kernels/weights/convrot/int8/tensor.py) and
-[NVFP4](../src/piper_kernels/weights/convrot/nvfp4/tensor.py) constructors.
+`piper_kernels.weights.gguf.GgufTensor` wraps contiguous 2-D packed `uint8` GGUF matrix
+storage with a normalized `GGUFQuantizationType` and logical floating-point dtype
+(defaulting to `torch.bfloat16`) via `from_quantized` or `from_storage`, and transcodes
+into `ConvRotInt8Tensor` in place via `empty_active(ConvRotInt8Tensor, device=...)` and
+`transcode_into(target)` on supported Triton GPUs (without allocating a dense weight).
+The package does not parse GGUF files. See
+[GGUF](../src/piper_kernels/weights/gguf/tensor.py).
 
 ## Encode, execute, and decode trellis-coded weights
 
@@ -423,22 +419,18 @@ trellis_weight = ConvRotTrellisTensor.from_trellis_storage(
 )
 output = torch.nn.functional.linear(input, trellis_weight)
 
-# Or decode at load time into ordinary ConvRot INT8 storage:
-int8_weight = ConvRotInt8Tensor.from_trellis(
-    storage.bitstreams,  # uint8 [out, in / 256, 140]
-    storage.block_scales,  # uint8 UE4M4 [out, in / 256]
-    storage.scale,  # float32 [out, 1]
-    block_size=storage.block_size,
-    group_size=256,
-)
-int8_weight.copy_from_trellis_(storage.bitstreams, storage.block_scales, storage.scale)
+# Or transcode into ordinary ConvRot INT8 storage (e.g. for in-place adapter merges):
+int8_weight = trellis_weight.empty_active(ConvRotInt8Tensor, device=trellis_weight.device)
+trellis_weight.transcode_into(int8_weight)
 ```
 
 `ConvRotTrellisTensor` also wraps checkpoint storage zero-copy via
 `ConvRotTrellisTensor.from_quantized(...)`, accepts `TrellisStorage.from_hp`
-arguments directly via `ConvRotTrellisTensor.from_hp(...)`, and supports
-`dequantize()` (returning continuous block-scaled weights without per-weight INT8
-rounding), transposed `mm`/`addmm`/`matmul`, and CPU execution; small-batch execution
+arguments directly via `ConvRotTrellisTensor.from_hp(...)`, preserves an optional
+FP32 scalar `act_per_tensor_scale` across storage transport, transpose, sharding, and
+`ConvRotInt8Tensor` transcoding (direct `F.linear` continues to run A16 / dynamic W8A8),
+and supports `dequantize()` (returning continuous block-scaled weights without per-weight
+INT8 rounding), transposed `mm`/`addmm`/`matmul`, and CPU execution; small-batch execution
 keeps high-precision activations with continuous block-scaled accumulation while
 larger batches decode prescaled INT8 weights for dynamic W8A8 execution on supported
 backends (`F.embedding`, FSDP2, and in-place weight updates are unsupported on
@@ -451,23 +443,24 @@ unrotated second-moment matrix or a reusable `TrellisHessian.from_hessian(hessia
 group_size=...)`) and `hessian_damping` (default `0.1` for raw tensors) for
 Hessian-aware Block-LDLQ encoding, and `piper_kernels.trellis` exports `TrellisHessian`,
 `TrellisLayout`, `resolve_block_size`, and `resolve_layout`.
-`ConvRotTrellisTensor.from_quantized`, `ConvRotInt8Tensor.from_trellis`, and
-`copy_from_trellis_` accept optional `row_widths` (`uint8 [out]`) with 1-D
-row-concatenated `bitstreams` (`uint8 [total_bytes]`), where valid row widths (`2–6` code
-bits per weight plus 4 trailing wrap guard bytes, multiples of 4 in
-`[⌈2·block_size / 32⌉·4 + 4, ⌊6·block_size / 32⌋·4 + 4]`) and bitstream capacity are caller preconditions.
+`ConvRotTrellisTensor.from_quantized` and `from_storage` accept optional `row_widths`
+(`uint8 [out]`) with 1-D row-concatenated `bitstreams` (`uint8 [total_bytes]`), where
+valid row widths (`2–6` code bits per weight plus 4 trailing wrap guard bytes, multiples
+of 4 in `[⌈2·block_size / 32⌉·4 + 4, ⌊6·block_size / 32⌋·4 + 4]`) and bitstream capacity
+are caller preconditions (validatable offline on CPU via `validate_cpu_slots`).
 `TrellisStorage.from_hp` requires an NVIDIA SM80+ GPU and validates finite input weights
-and raw Hessians. GPU decoding and execution require a supported Triton GPU, reuse
-contiguous `scale` storage, and support prescaled INT8 in-place `ConvRotInt8Tensor`
-refills via `copy_from_trellis_`; see
-[trellis format details](../src/piper_kernels/trellis/README.md).
+and raw Hessians. GPU decoding and execution require a supported Triton GPU and support
+prescaled INT8 in-place `ConvRotInt8Tensor` refills via `empty_active` / `transcode_into`;
+see [trellis format details](../src/piper_kernels/trellis/README.md).
 
 ## Shard a quantized weight
 
 `shard_quantized_weight` copies a contiguous untransposed 2-D shard with its own
 packed storage across `ConvRotInt8Tensor`, `PiperNVFP4Tensor`, `ConvRotNVFP4Tensor`,
-and `ConvRotTrellisTensor` (both uniform and variable-row `row_widths`, repacking
-NVFP4 padding and variable-row `dim=1` bitstreams without dequantizing):
+`ConvRotTrellisTensor` (both uniform and variable-row `row_widths`, repacking NVFP4
+padding and variable-row `dim=1` bitstreams without dequantizing), and `GgufTensor`
+(`dim=0` only; `dim=1` raises `NotImplementedError` because independent column-shard
+GGUF→INT8 requantization alters row scales and `group_size`):
 
 ```python
 from piper_kernels.weights.sharding import (
@@ -548,9 +541,10 @@ attention and FFN residual updates fold without recompiles.
 
 ## Storage and checkpoint compatibility
 
-All four quantized weight formats subclass `piper_kernels.weights.QuantizedWeight`,
-which exposes a format-independent zero-copy transport boundary for runtime loaders
-and offloaders:
+All five quantized weight formats subclass `piper_kernels.weights.QuantizedWeight`,
+which exposes a format-independent zero-copy transport, capability, row-slicing, and
+transcoding boundary (exporting `QuantizedWeight`, `WeightCapabilities`, `SlotSpan`,
+and `RowSlicePlan` from `piper_kernels.weights`):
 
 - `tensors, metadata = weight.as_storage()` validates untransposed contiguous
   storage and returns a dictionary of raw storage `torch.Tensor` buffers alongside a
@@ -558,6 +552,22 @@ and offloaders:
 - `type(weight).from_storage(gpu_tensors, metadata)` reconstructs the concrete
   quantized weight zero-copy around caller-owned buffers while enforcing boundary
   metadata and layout preconditions.
+- `weight.capabilities` returns a meta-safe `WeightCapabilities` reporting layout-exact
+  `direct_execution`, `addmm_update`, `add_update`, and `column_sharding`;
+  `weight.default_active_type` returns the default active execution class or `None` for
+  direct execution as `type(weight)`.
+- `weight.cpu_validated_slots` and `weight.validate_cpu_slots(cpu_slots)` validate
+  host-resident metadata slots (such as variable-row Trellis `row_widths`), and
+  `weight.row_slice_plan(start, end, cpu_slots=...)` computes contiguous per-slot
+  `SlotSpan`s and `from_storage`-compatible metadata for 2-D untransposed row slices
+  (including empty intervals and 128-row-aligned swizzled NVFP4; layouts requiring
+  repacking raise `NotImplementedError`).
+- `weight.empty_active(target_type, device=...)` allocates an uninitialized target
+  representation from `meta` or real sources (`target_type=torch.Tensor` denotes
+  contiguous dense in the logical dtype), and `weight.transcode_into(target)` refills
+  compatible same-device GPU target storage in place on the active stream while
+  retaining no references to source scratch (`GgufTensor → ConvRotInt8Tensor` and
+  `ConvRotTrellisTensor → ConvRotInt8Tensor`).
 
 Same-shape `view`/`view_as`, transposes, and matching `as_strided` views share
 storage, and FSDP2 setup also uses an opaque 1-D flat view handle (`view(-1)` or

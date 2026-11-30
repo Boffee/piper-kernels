@@ -309,9 +309,9 @@ class TrellisStorage:
     For a logical ``[out, in]`` weight cut into blocks of ``T = block_size``
     weights, ``bitstreams`` is uint8 ``[out, in / T, bytes]``, ``block_scales`` is
     uint8 UE4M4 ``[out, in / T]`` (pre-scaled multipliers), and ``scale`` is the
-    float32 row scale ``[out, 1]``. Decode them with
-    ``ConvRotInt8Tensor.from_trellis`` or ``copy_from_trellis_``; the package README
-    specifies the format.
+    float32 row scale ``[out, 1]``. Wrap them with ``ConvRotTrellisTensor`` (for
+    direct execution or transcoding into ``ConvRotInt8Tensor`` via ``empty_active``
+    / ``transcode_into``); the package README specifies the format.
     """
 
     bitstreams: torch.Tensor

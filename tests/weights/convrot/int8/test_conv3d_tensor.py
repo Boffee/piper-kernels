@@ -63,7 +63,7 @@ def test_activation_scale_must_share_weight_device():
         )
 
 
-@pytest.mark.parametrize("operation", ["linear", "transpose", "add", "addmm", "gguf"])
+@pytest.mark.parametrize("operation", ["linear", "transpose", "add", "addmm"])
 def test_matrix_operations_reject_convolution_weights(operation):
     weight = ConvRotInt8Tensor.from_hp(torch.ones(4, 64, 3, 3, 3), group_size=64)
     operations = {
@@ -71,7 +71,6 @@ def test_matrix_operations_reject_convolution_weights(operation):
         "transpose": weight.t,
         "add": lambda: weight.add_(torch.ones(4, 64, 3, 3, 3)),
         "addmm": lambda: weight.addmm_(torch.ones(4, 1), torch.ones(1, 64)),
-        "gguf": lambda: weight.copy_from_gguf_(torch.empty(0)),
     }
     with pytest.raises(NotImplementedError, match="2-D"):
         operations[operation]()

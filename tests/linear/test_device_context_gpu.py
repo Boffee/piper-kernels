@@ -11,6 +11,7 @@ from piper_kernels.linear.convrot.nvfp4 import triton as convrot_nvfp4
 from piper_kernels.linear.nvfp4 import triton as nvfp4
 from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
 from piper_kernels.weights.convrot.int8 import triton as int8_weight_triton
+from piper_kernels.weights.gguf import GgufTensor
 from piper_kernels.weights.nvfp4 import triton as nvfp4_primitives
 
 pytestmark = [
@@ -54,9 +55,11 @@ def test_operations_use_operand_device_and_its_current_stream(
 
             def run():
                 if operation.startswith("gguf_"):
-                    weight = ConvRotInt8Tensor.from_gguf(
-                        value.float(), quant_type=GGUFQuantizationType.F32, group_size=256
-                    )
+                    packed = value.float().contiguous().view(torch.uint8)
+                    gguf = GgufTensor.from_quantized(packed, quant_type=GGUFQuantizationType.F32)
+                    weight = gguf.empty_active(ConvRotInt8Tensor, device=execution_device)
+                    assert isinstance(weight, ConvRotInt8Tensor)
+                    gguf.transcode_into(weight)
                     return weight.qdata, weight.scale
                 if operation == "prepare":
                     return _generic.prepare_input(value, 256)

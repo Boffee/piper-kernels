@@ -19,8 +19,9 @@ from piper_kernels.gguf import triton as gguf_backend
 from piper_kernels.stochastic_quantization.triton import stochastic_round_to_int
 from piper_kernels.weights.convrot import triton as convrot_backend
 
-from ._gguf import select_conversion_chunks
+from ._packing import fused_preparation_chunks
 
+_DEFAULT_FUSED_MAX_WIDTH = 8192
 _GGUF_TILE_SIZE = 1024
 _GGUF_MAXIMA_BYTES = 1024 * 1024
 # Amortize GEMM/launch overhead while bounding scratch independently of output rows.
@@ -668,6 +669,15 @@ def _addmm_fused_(
         # Every packing CTA must finish reading the old scales before replacement.
         if tiles > 1:
             scale.copy_(new_scale)
+
+
+def select_conversion_chunks(target: AcceleratorTarget, in_features: int) -> tuple[int, int] | None:
+    """Return fused ``(chunk_count, chunk_size)``, or None for bounded tiled execution."""
+    # Fusion wins for moderate gfx1201 widths. Keep the same conservative
+    # default for other Triton targets without imposing a GPU-model allowlist.
+    if target.is_nvidia_cuda or in_features <= _DEFAULT_FUSED_MAX_WIDTH:
+        return fused_preparation_chunks(in_features)
+    return None
 
 
 def convert_gguf_out(data, quant_type, group_size, qdata, scale):

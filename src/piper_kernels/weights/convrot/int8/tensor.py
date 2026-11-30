@@ -1,11 +1,18 @@
 """Rotated INT8 W8A8 tensor subclass."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import Any, ClassVar, Self
 
 import torch
 
-from piper_kernels.weights._dispatch import QuantizedWeight, require_untransposed
+from piper_kernels.weights._dispatch import (
+    QuantizedWeight,
+    RowSlicePlan,
+    SlotSpan,
+    WeightCapabilities,
+    require_untransposed,
+    validate_row_slice_bounds,
+)
 from piper_kernels.weights._fsdp import FSDPWeightMixin, register_fsdp_ops
 from piper_kernels.weights._matmul import register_matrix_ops
 from piper_kernels.weights._update import UpdatableWeightMixin, register_update_ops
@@ -152,122 +159,6 @@ class ConvRotInt8Tensor(FSDPWeightMixin, UpdatableWeightMixin, QuantizedWeight):
         qdata, scale = quantize_weight(source, group_size)
         return cls(qdata, scale, group_size, source.dtype, act_per_tensor_scale)
 
-    @classmethod
-    def from_gguf(
-        cls,
-        data: torch.Tensor,
-        *,
-        quant_type: int | None = None,
-        group_size: int,
-        logical_dtype: torch.dtype = torch.bfloat16,
-    ) -> "ConvRotInt8Tensor":
-        """Decode packed GGUF storage directly into ConvRot INT8 storage.
-
-        ``quant_type`` may be omitted when ``data`` exposes a ``quant_type``
-        attribute, as piper-offload's GGUF tensor wrapper does. Triton conversion
-        combines GGUF decoding, grouped rotation, and rowwise INT8 quantization
-        without allocating a dense weight, including on ROCm.
-        """
-        from piper_kernels.weights.convrot.int8._gguf import convert  # noqa: PLC0415
-
-        qdata, scale = convert(
-            data,
-            quant_type=quant_type,
-            group_size=group_size,
-            logical_dtype=logical_dtype,
-        )
-        return cls(qdata, scale, group_size, logical_dtype)
-
-    def copy_from_gguf_(
-        self,
-        data: torch.Tensor,
-        *,
-        quant_type: int | None = None,
-    ) -> "ConvRotInt8Tensor":
-        """Refill this tensor from compatible packed GGUF storage in place."""
-        self._require_matrix("copy_from_gguf_")
-        require_untransposed(self, "copy_from_gguf_")
-        from piper_kernels.weights.convrot.int8._gguf import convert  # noqa: PLC0415
-
-        convert(
-            data,
-            quant_type=quant_type,
-            group_size=self.group_size,
-            logical_dtype=self.dtype,
-            out=(self.qdata, self.scale),
-        )
-        return self
-
-    @classmethod
-    def from_trellis(
-        cls,
-        bitstreams: torch.Tensor,
-        block_scales: torch.Tensor,
-        scale: torch.Tensor,
-        *,
-        block_size: int,
-        group_size: int,
-        logical_dtype: torch.dtype = torch.bfloat16,
-        row_widths: torch.Tensor | None = None,
-    ) -> "ConvRotInt8Tensor":
-        """Decode trellis-coded storage directly into ConvRot INT8 storage.
-
-        Each row is stored as ``in / T`` blocks of ``T = block_size``
-        weights (16 to 256). With ``row_widths=None``, ``bitstreams`` is uint8
-        ``[out, in / T, bytes]``, where the bytes per block set the rate: 2 to 6
-        bits per weight. With ``row_widths`` (uint8 ``[out]``), rows may use
-        different 4-byte-aligned rates in ``[ceil(2·T/32)·4 + 4, floor(6·T/32)·4 + 4]``
-        bytes per block and ``bitstreams`` is 1-D uint8 holding the concatenated rows
-        (``(in / T) · sum(row_widths)`` bytes at minimum; both row-width bounds
-        and bitstream capacity are caller preconditions). ``block_scales`` is uint8
-        UE4M4 ``[out, in / T]`` (pre-scaled multipliers), and ``scale`` is the FP32 row
-        scale, ``[out]`` or ``[out, 1]``. The streams already hold the weight rotated for
-        ``group_size``, so decoding produces its INT8 values without rotating;
-        contiguous ``scale`` storage is reused. Decoding is exact by
-        construction, so every backend produces the same INT8 values. It requires a
-        supported Triton accelerator and raises on other devices.
-        """
-        from piper_kernels.weights.convrot.int8._trellis import convert  # noqa: PLC0415
-
-        qdata, row_scale = convert(
-            bitstreams,
-            block_scales,
-            scale,
-            block_size=block_size,
-            group_size=group_size,
-            logical_dtype=logical_dtype,
-            row_widths=row_widths,
-        )
-        return cls(qdata, row_scale, group_size, logical_dtype)
-
-    def copy_from_trellis_(
-        self,
-        bitstreams: torch.Tensor,
-        block_scales: torch.Tensor,
-        scale: torch.Tensor,
-        *,
-        row_widths: torch.Tensor | None = None,
-    ) -> "ConvRotInt8Tensor":
-        """Refill this tensor in place from compatible trellis-coded storage.
-
-        Arguments are as for :meth:`from_trellis`; the block size is this
-        weight's input width over the blocks per row. The streams must encode
-        this weight's shape in the basis of its group size, at any supported
-        uniform or variable-row rate.
-        """
-        self._require_matrix("copy_from_trellis_")
-        require_untransposed(self, "copy_from_trellis_")
-        from piper_kernels.weights.convrot.int8._trellis import convert  # noqa: PLC0415
-
-        convert(
-            bitstreams,
-            block_scales,
-            scale,
-            row_widths=row_widths,
-            out=(self.qdata, self.scale),
-        )
-        return self
-
     def dequantize(self, output_dtype: torch.dtype | None = None) -> torch.Tensor:
         """Recover the logical weight in the unrotated basis and requested dtype."""
         validate_storage(self.qdata, self.scale, self.group_size, self.dtype)
@@ -280,6 +171,45 @@ class ConvRotInt8Tensor(FSDPWeightMixin, UpdatableWeightMixin, QuantizedWeight):
         require_untransposed(self, "storage export")
         validate_storage(self.qdata, self.scale, self.group_size, self.dtype)
         validate_activation_scale(self.act_per_tensor_scale, self.device)
+
+    @property
+    def capabilities(self) -> WeightCapabilities:
+        """Return meta-safe layout capabilities for this ConvRot INT8 weight."""
+        if self.transposed:
+            return WeightCapabilities(direct_execution=False)
+        if self.ndim == 2:
+            return WeightCapabilities(
+                direct_execution=True,
+                addmm_update=True,
+                add_update=True,
+                column_sharding=True,
+            )
+        if self.ndim == 5:
+            return WeightCapabilities(
+                direct_execution=(
+                    self.act_per_tensor_scale is not None
+                    and self.dtype in (torch.float16, torch.float32)
+                ),
+            )
+        return WeightCapabilities(direct_execution=False)
+
+    def row_slice_plan(
+        self,
+        start: int,
+        end: int,
+        *,
+        cpu_slots: Mapping[str, torch.Tensor] | None = None,
+    ) -> RowSlicePlan:
+        """Return contiguous ``qdata`` and ``scale`` spans for logical rows ``[start, end)``."""
+        _, cols, _, metadata = validate_row_slice_bounds(self, start, end, cpu_slots=cpu_slots)
+        length = end - start
+        slots: dict[str, SlotSpan | None] = {
+            "qdata": SlotSpan(start * cols, (length, cols)),
+            "scale": SlotSpan(start, (length, 1)),
+        }
+        if self.act_per_tensor_scale is not None:
+            slots["act_per_tensor_scale"] = None
+        return RowSlicePlan(slots=slots, metadata=metadata)
 
     def _require_matrix(self, operation: str) -> None:
         if self.ndim != 2:

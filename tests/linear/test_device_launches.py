@@ -18,9 +18,8 @@ from piper_kernels.linear.convrot.int8 import _backend, _generic
 from piper_kernels.linear.convrot.int8 import triton as linear_int8_triton
 from piper_kernels.weights.convrot import triton as rotation
 from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
-from piper_kernels.weights.convrot.int8 import _gguf as int8_gguf
 from piper_kernels.weights.convrot.int8 import triton as int8_weight_triton
-from piper_kernels.weights.convrot.nvfp4 import triton as convrot_nvfp4_weight_triton
+from piper_kernels.weights.gguf import GgufTensor
 from piper_kernels.weights.nvfp4 import triton as nvfp4_primitives
 
 amd = _backend._amd_backend
@@ -99,9 +98,8 @@ def launches(monkeypatch):
 
 def test_gguf_and_generic_operations_accept_supported_noncurrent_gpu(launches):
     value = SimpleNamespace(device=torch.device("cuda:0"), shape=(2, 256), numel=lambda: 512)
-    assert int8_gguf.select_gguf_converter(value) is int8_weight_triton.convert_gguf_out
     assert _generic._use_triton(value)
-    assert launches.queries == [0, 0]
+    assert launches.queries == [0]
     assert launches.current == 1
 
 
@@ -117,19 +115,20 @@ def test_gguf_probes_and_launches_on_tensor_device_then_restores_caller(launches
     ):
         launches.watch(int8_weight_triton, name)
     with FakeTensorMode():
-        data = torch.empty(2, 16384 if tiled else 256, device="cuda:0")
+        width = 16384 if tiled else 256
+        packed = torch.empty(2, width * 4, dtype=torch.uint8, device="cuda:0")
+        gguf = GgufTensor.from_quantized(
+            packed, quant_type=GGUFQuantizationType.F32, logical_dtype=torch.bfloat16
+        )
+        weight = gguf.empty_active(ConvRotInt8Tensor, device="cuda:0")
+        assert isinstance(weight, ConvRotInt8Tensor)
         error_context = (
             pytest.raises(RuntimeError, match="simulated kernel failure") if fail else nullcontext()
         )
         with error_context:
-            weight = ConvRotInt8Tensor.from_gguf(
-                data,
-                quant_type=GGUFQuantizationType.F32,
-                group_size=256,
-                logical_dtype=torch.bfloat16,
-            )
+            gguf.transcode_into(weight)
             assert not fail
-            assert weight.qdata.device == data.device
+            assert weight.qdata.device == packed.device
     assert launches.calls
     assert launches.current == 1
     if fail:
@@ -339,24 +338,14 @@ def test_sm120_tma_projections_and_residual_own_device_context(launches, monkeyp
     assert launches.current == 1
 
 
-def test_nvfp4_scale_and_gguf_launchers_own_context(launches):
+def test_nvfp4_scale_launcher_owns_context(launches):
     launches.watch(nvfp4_primitives, "_amax_partial_kernel")
     launches.watch(nvfp4_primitives, "_amax_scale_kernel")
-    launches.watch(convrot_nvfp4_weight_triton, "_rotate_quantize_nvfp4_kernel")
     with FakeTensorMode():
-        value = torch.empty(3, 256, device="cuda:0")
+        value = torch.empty(64, 256, device="cuda:0")
         per_tensor_scale = nvfp4_primitives.dynamic_scale(value)
-        convrot_nvfp4_weight_triton._gguf_prepare_out(
-            value,
-            int(GGUFQuantizationType.F32),
-            256,
-            per_tensor_scale,
-            torch.empty(3, 128, dtype=torch.uint8, device=value.device),
-            torch.empty(3, 16, dtype=torch.float8_e4m3fn, device=value.device),
-            is_swizzled_scales=False,
-            high_first=False,
-        )
-    assert launches.calls[-1] == "_rotate_quantize_nvfp4_kernel"
+        assert per_tensor_scale.device == value.device
+    assert launches.calls == ["_amax_partial_kernel", "_amax_scale_kernel"]
     assert launches.current == 1
 
 
