@@ -5,6 +5,8 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ## [Unreleased]
 
+## [0.9.0rc2] - 2026-11-29
+
 ### Added
 
 - `piper_kernels.weights`: extended `QuantizedWeight` with format-agnostic capability,
