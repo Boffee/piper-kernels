@@ -828,6 +828,79 @@ def _compile_trellis_prefill(
                 gather_free=False,
                 compile_fn=cfg.compile_fn,
             )
+    elif cfg.accel.is_sm12x:
+        from ._nvidia import gluon as _nvidia_gluon  # noqa: PLC0415
+
+        layout = default_layout_for_block_size(cfg.block_size, cfg.bytes_per_block)
+        int8_sched = _policy.select_int8_prefill_schedule(
+            cfg.accel,
+            chunk_rows=chunk_rows,
+            top_k=cfg.top_k,
+            num_slots=cfg.num_slots,
+            active_slots_hint=cfg.active_slots_hint,
+        )
+        nv_plan = _nvidia_policy.select_trellis_gluon_prefill_pair(
+            cfg.accel,
+            chunk_rows=chunk_rows,
+            top_k=cfg.top_k,
+            num_slots=cfg.num_slots,
+            active_slots_hint=cfg.active_slots_hint,
+            fallback_block_m=int8_sched.block_m,
+            hidden_size=cfg.hidden_size,
+            intermediate_size=cfg.intermediate_size,
+            up_gate_out=cfg.up_gate_out,
+            up_block_size=cfg.block_size,
+            down_block_size=cfg.block_size,
+            up_bytes_per_block=0 if cfg.variable_rows else layout.bytes_per_block,
+            down_bytes_per_block=0 if cfg.variable_rows else layout.bytes_per_block,
+            up_variable_rows=cfg.variable_rows,
+            down_variable_rows=cfg.variable_rows,
+        )
+        if nv_plan.bucket_block_m != int8_sched.block_m:
+            compiled["bucket_scatter"] = _compile_kernel(
+                cfg,
+                _routing_triton.moe_prefill_bucket_scatter_kernel,
+                constexprs={
+                    "block_p": _schedule.PREFILL_BUCKET_BLOCK_P,
+                    "block_m": nv_plan.bucket_block_m,
+                },
+            )
+        up_tail = (
+            cfg.variable_rows
+            or (cfg.num_slots * up_slot) % 4 != 0
+            or (per_slot_2d and up_slot % 4 != 0)
+        )
+        dn_tail = (
+            cfg.variable_rows
+            or (cfg.num_slots * dn_slot) % 4 != 0
+            or (per_slot_2d and dn_slot % 4 != 0)
+        )
+        if nv_plan.up_schedule is not None:
+            compiled["trellis_gluon_w8a8_up"] = _nvidia_gluon.compile_moe_gluon_w8a8(
+                cfg.target,
+                schedule=nv_plan.up_schedule,
+                block_size=cfg.block_size,
+                layout=layout,
+                out_dtype=cfg.logical_dtype,
+                variable_rows=cfg.variable_rows,
+                has_slot_offsets=cfg.has_slot_offsets,
+                gather_free=True,
+                has_tail_bytes=up_tail,
+                compile_fn=cfg.compile_fn,
+            )
+        if nv_plan.down_schedule is not None:
+            compiled["trellis_gluon_w8a8_down"] = _nvidia_gluon.compile_moe_gluon_w8a8(
+                cfg.target,
+                schedule=nv_plan.down_schedule,
+                block_size=cfg.block_size,
+                layout=layout,
+                out_dtype=torch.float32,
+                variable_rows=cfg.variable_rows,
+                has_slot_offsets=cfg.has_slot_offsets,
+                gather_free=False,
+                has_tail_bytes=dn_tail,
+                compile_fn=cfg.compile_fn,
+            )
     return compiled
 
 
@@ -1004,6 +1077,141 @@ def _is_rdna4_trellis_high_avg_m(
     )
 
 
+def _compile_sm12x_trellis_decode(
+    cfg: _CompileConfig,
+    *,
+    batched: bool,
+    rows: int,
+) -> dict[str, triton.compiler.CompiledKernel] | None:
+    from ._nvidia import gemv_w8a8 as _nvidia_gemv_w8a8  # noqa: PLC0415
+
+    expected_slots = (
+        min(cfg.num_slots, cfg.active_slots_hint) if cfg.active_slots_hint > 0 else cfg.num_slots
+    )
+    bpb = (
+        0
+        if cfg.variable_rows
+        else default_layout_for_block_size(cfg.block_size, cfg.bytes_per_block).bytes_per_block
+    )
+    num_pairs = rows * cfg.top_k
+    up_sched = _nvidia_policy.select_trellis_w8a8_gemv_schedule(
+        cfg.accel,
+        batched=batched,
+        num_pairs=num_pairs,
+        expected_slots=expected_slots,
+        logical_dtype=cfg.logical_dtype,
+        out_features=cfg.up_gate_out,
+        in_features=cfg.hidden_size,
+        block_size=cfg.block_size,
+        bytes_per_block=bpb,
+        variable_rows=cfg.variable_rows,
+    )
+    dn_sched = _nvidia_policy.select_trellis_w8a8_gemv_schedule(
+        cfg.accel,
+        batched=batched,
+        num_pairs=num_pairs,
+        expected_slots=expected_slots,
+        logical_dtype=cfg.logical_dtype,
+        out_features=cfg.hidden_size,
+        in_features=cfg.intermediate_size,
+        block_size=cfg.block_size,
+        bytes_per_block=bpb,
+        variable_rows=cfg.variable_rows,
+    )
+    if up_sched is None or dn_sched is None:
+        return None
+    bucket_block_m = max(up_sched.block_m, dn_sched.block_m) if batched else _schedule.BATCH_BLOCK_M
+    _, per_slot_2d, _, up_slot, dn_slot = _trellis_stream_meta(cfg)
+    up_tail = (
+        cfg.variable_rows
+        or (cfg.num_slots * up_slot) % 4 != 0
+        or (per_slot_2d and up_slot % 4 != 0)
+    )
+    dn_tail = (
+        cfg.variable_rows
+        or (cfg.num_slots * dn_slot) % 4 != 0
+        or (per_slot_2d and dn_slot % 4 != 0)
+    )
+    compiled: dict[str, triton.compiler.CompiledKernel] = {
+        "trellis_w8a8_gemv_up": _nvidia_gemv_w8a8.compile_moe_w8a8_gemv(
+            cfg.target,
+            schedule=up_sched,
+            block_size=cfg.block_size,
+            bytes_per_block=cfg.bytes_per_block,
+            logical_dtype=cfg.logical_dtype,
+            variable_rows=cfg.variable_rows,
+            has_slot_offsets=cfg.has_slot_offsets,
+            has_slot_map=cfg.has_slot_map,
+            batched=batched,
+            per_expert_input=False,
+            is_splitk=cfg.is_splitk,
+            write_raw_int32=cfg.is_splitk,
+            has_tail_bytes=up_tail,
+            bucket_block_m=bucket_block_m,
+            compile_fn=cfg.compile_fn,
+        ),
+        "trellis_w8a8_gemv_down": _nvidia_gemv_w8a8.compile_moe_w8a8_gemv(
+            cfg.target,
+            schedule=dn_sched,
+            block_size=cfg.block_size,
+            bytes_per_block=cfg.bytes_per_block,
+            logical_dtype=cfg.logical_dtype,
+            variable_rows=cfg.variable_rows,
+            has_slot_offsets=cfg.has_slot_offsets,
+            has_slot_map=cfg.has_slot_map,
+            batched=batched,
+            per_expert_input=True,
+            is_splitk=cfg.is_splitk,
+            write_raw_int32=True,
+            has_tail_bytes=dn_tail,
+            bucket_block_m=bucket_block_m,
+            compile_fn=cfg.compile_fn,
+        ),
+        "int8_activate_quant": _compile_int8_activate_quant(cfg, use_compact_map=False),
+        "weighted_reduce": _compile_reduce(cfg, weighted=True, is_int8=True),
+    }
+    if cfg.is_splitk:
+        compiled["int8_reduce"] = _compile_reduce(cfg, weighted=False, is_int8=True)
+    if batched:
+        compiled["bucket"] = _compile_kernel(
+            cfg,
+            _routing_triton.moe_bucket_tokens_kernel,
+            constexprs={
+                "block_p": triton.next_power_of_2(max(16, num_pairs)),
+                "block_m": bucket_block_m,
+                "has_slot_map": cfg.has_slot_map,
+            },
+            overrides={"expert_to_slot_ptr": _opt_ptr(cfg.has_slot_map, "*i64")},
+        )
+    return compiled
+
+
+def _try_compile_sm12x_trellis(
+    cfg: _CompileConfig,
+    *,
+    has_int8_backend: bool,
+    regime: str,
+    chunk_rows: int,
+    bytes_per_pair: int,
+) -> dict[str, triton.compiler.CompiledKernel] | None:
+    if cfg.weight_format != "convrot_trellis" or not cfg.accel.is_sm12x or not has_int8_backend:
+        return None
+    if regime != "prefill":
+        sm12x_decode = _compile_sm12x_trellis_decode(
+            cfg, batched=(regime == "batched"), rows=chunk_rows
+        )
+        if sm12x_decode is not None:
+            return sm12x_decode
+    if cfg.top_k <= _schedule.PREFILL_MAX_PAIRS:
+        prefill_chunk_rows = (
+            chunk_rows
+            if regime == "prefill"
+            else _schedule.select_prefill_chunk_rows(cfg.rows, cfg.top_k, bytes_per_pair)
+        )
+        return _compile_trellis_prefill(cfg, prefill_chunk_rows)
+    return None
+
+
 def _dispatch_compile(cfg: _CompileConfig) -> dict[str, triton.compiler.CompiledKernel]:
     is_int8 = cfg.weight_format == "convrot_int8"
     is_trellis = cfg.weight_format == "convrot_trellis"
@@ -1030,12 +1238,20 @@ def _dispatch_compile(cfg: _CompileConfig) -> dict[str, triton.compiler.Compiled
     )
     regime, chunk_rows = _schedule.select_moe_execution_regime(cfg.rows, cfg.top_k, bytes_per_pair)
 
-    if _is_rdna4_trellis_high_avg_m(
+    if (
+        sm12x_compiled := _try_compile_sm12x_trellis(
+            cfg,
+            has_int8_backend=has_int8_backend,
+            regime=regime,
+            chunk_rows=chunk_rows,
+            bytes_per_pair=bytes_per_pair,
+        )
+    ) is not None:
+        return sm12x_compiled
+
+    if regime == "prefill" or _is_rdna4_trellis_high_avg_m(
         cfg, regime=regime, is_trellis=is_trellis, has_int8_backend=has_int8_backend
     ):
-        return _compile_trellis_prefill(cfg, chunk_rows)
-
-    if regime == "prefill":
         if is_trellis and has_int8_backend:
             return _compile_trellis_prefill(cfg, chunk_rows)
         if has_int8_backend:

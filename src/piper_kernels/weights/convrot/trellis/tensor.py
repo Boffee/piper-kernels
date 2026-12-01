@@ -287,17 +287,19 @@ class ConvRotTrellisTensor(QuantizedWeight):  # pyright: ignore[reportIncompatib
     with per-row diffs ``row_offsets[r + 1] - row_offsets[r]`` (stored bytes per block,
     including 4 trailing wrap guard bytes) being multiples of 4 in
     ``[ceil(2 * block_size / 32) * 4 + 4, floor(6 * block_size / 32) * 4 + 4]``
-    and ``row_offsets[out] * blocks`` fitting within ``bitstreams``. On AMD RDNA4
-    (``gfx1200``/``gfx1201``), ``F.linear`` executes prescaled rounded INT8 W8A8
-    across all batch sizes (fused ``v_dot4_i32_i8`` GEMV for ``M <= 8``, fused
-    Gluon LDS WMMA for ``M = 9..512``, and chunked scratch-decoded ConvRot INT8
-    GEMM above ``512``). On other targets, small-batch inference (``M <= 4``) and
-    all batch sizes without an optimized ConvRot INT8 W8A8 backend (such as CPU or
-    NVIDIA SM70) use continuous block-scaled accumulation without per-weight INT8
-    rounding, while larger batches execute prescaled rounded INT8 W8A8.
-    ``dequantize()`` always returns continuous block-scaled weights without
-    per-weight INT8 rounding. Wrapping and inference never issue host readbacks or
-    synchronizations.
+    and ``row_offsets[out] * blocks`` fitting within ``bitstreams``. On NVIDIA SM12x
+    and AMD RDNA4 (``gfx1200``/``gfx1201``), ``F.linear`` executes prescaled rounded
+    INT8 W8A8 across all batch sizes, matching ``ConvRotInt8Tensor`` bit-for-bit
+    (zero-SMEM Gluon ``dp4a`` GEMV for ``M = 1..8`` and fused Gluon SMEM ``mma_v2``
+    for ``M = 9..256`` across uniform and variable-row weights on SM12x; fused
+    ``v_dot4_i32_i8`` GEMV for ``M <= 8`` and fused Gluon LDS WMMA for ``M = 9..512``
+    on RDNA4; chunked scratch-decoded ConvRot INT8 GEMM fallback otherwise). On other
+    targets, small-batch inference (``M <= 4``) and all batch sizes without an
+    optimized ConvRot INT8 W8A8 backend (such as CPU or NVIDIA SM70) use continuous
+    block-scaled accumulation without per-weight INT8 rounding, while larger batches
+    execute prescaled rounded INT8 W8A8. ``dequantize()`` always returns continuous
+    block-scaled weights without per-weight INT8 rounding. Wrapping and inference
+    never issue host readbacks or synchronizations.
     """
 
     _format_name: ClassVar[str] = "ConvRot Trellis"

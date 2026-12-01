@@ -1,4 +1,4 @@
-"""NVIDIA SM12x Trellis A16 GEMV, Gluon W8A8 ``mma_v2``, and scratch-budget schedules."""
+"""NVIDIA SM12x Trellis A16, ``dp4a`` W8A8 GEMV, Gluon ``mma_v2``, and scratch schedules."""
 
 from __future__ import annotations
 
@@ -8,10 +8,10 @@ import torch
 
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.linear._splitk import select_split_k
+from piper_kernels.trellis._layout import stored_bytes_bounds
 
 from .._policy import (
     TRELLIS_A16_MAX_BLOCK_M,
-    TRELLIS_DEFAULT_GEMV_MAX_ROWS,
     TRELLIS_DEFAULT_SCRATCH_DECODE_MAX_BYTES,
     TRELLIS_LARGE_SCRATCH_DECODE_MAX_BYTES,
     TRELLIS_LARGE_SCRATCH_MIN_ROWS,
@@ -23,6 +23,7 @@ from .._policy import (
     w8a8_chunk_rows,
 )
 
+NVIDIA_W8A8_GEMV_MAX_ROWS = 8
 NVIDIA_GLUON_W8A8_MAX_ROWS = 256
 _SM12X_GLUON_SUB256_MAX_ROWS = 128
 _SM12X_GLUON_M16_SPLITK_PARTIAL_BYTES = 16 * 1024 * 1024
@@ -142,14 +143,15 @@ def select_schedule(
 
 
 @dataclass(frozen=True, slots=True)
-class NvidiaFp16GemvSchedule:
-    """Resolved NVIDIA SM12x Gluon ``FP16x2`` continuous A16 GEMV launch configuration."""
+class NvidiaW8A8GemvSchedule:
+    """Resolved NVIDIA SM12x zero-SMEM Gluon ``dp4a`` W8A8 GEMV launch configuration."""
 
     block_m: int
     block_k: int
     num_warps: int
     rows_per_warp: int
     split_k: int
+    maxnreg: int | None = None
 
     @property
     def block_n(self) -> int:
@@ -157,7 +159,7 @@ class NvidiaFp16GemvSchedule:
         return self.num_warps * self.rows_per_warp
 
 
-def select_fp16_gemv_schedule(
+def select_w8a8_gemv_schedule(
     target: AcceleratorTarget,
     num_sms: int,
     rows: int,
@@ -168,46 +170,57 @@ def select_fp16_gemv_schedule(
     bytes_per_block: int,
     input_dtype: torch.dtype,
     variable_rows: bool,
-) -> NvidiaFp16GemvSchedule | None:
-    """Select the fused SM12x Gluon ``FP16x2`` A16 GEMV schedule when eligible."""
+) -> NvidiaW8A8GemvSchedule | None:
+    """Select the fused SM12x zero-SMEM Gluon ``dp4a`` W8A8 GEMV schedule when eligible."""
     if (
         not target.is_sm12x
-        or input_dtype not in (torch.float16, torch.bfloat16)
-        or variable_rows
-        or not 1 <= rows <= TRELLIS_DEFAULT_GEMV_MAX_ROWS
+        or input_dtype not in (torch.float16, torch.bfloat16, torch.float32)
+        or not 1 <= rows <= NVIDIA_W8A8_GEMV_MAX_ROWS
         or num_sms <= 0
         or out_features <= 0
         or in_features <= 0
         or block_size not in (64, 128, 192, 256)
         or in_features % block_size != 0
-        or bytes_per_block <= 0
-        or bytes_per_block % 4 != 0
-        or rows * (in_features // 2) >= 2**31
+        or (not variable_rows and (bytes_per_block <= 0 or bytes_per_block % 4 != 0))
+        or rows * out_features >= 2**31
+        or rows * in_features >= 2**31
     ):
         return None
+    blocks_per_row = in_features // block_size
+    if variable_rows:
+        max_width = (6 * block_size) // 8 + 4
+        if out_features * max_width >= 2**31 or out_features * blocks_per_row * max_width >= 2**33:
+            return None
     block_k = 128
     low_n = ((out_features + 3) // 4) <= max(1, num_sms) * 8
-    num_warps, rows_per_warp = (
-        (2, 4)
-        if (low_n and rows == 1 and block_size in (128, 256))
-        else (2, 2)
-        if (block_size == 256 and rows == 4)
-        else (1, 4)
-    )
+    maxnreg: int | None = None
+    if rows >= 5:
+        num_warps, rows_per_warp = (1, 2)
+    elif variable_rows and rows == 4 and block_size == 256:
+        # Cap at 80 regs so variable-row M=4 holds 24 warps/SM with zero spills.
+        num_warps, rows_per_warp, maxnreg = (1, 4, 80)
+    elif variable_rows and block_size == 192 and rows >= 3:
+        num_warps, rows_per_warp = (1, 2)
+    else:
+        num_warps, rows_per_warp = (1, 4)
+
     if low_n:
-        blocks_per_row = in_features // block_size
         block_n = num_warps * rows_per_warp
         n_tiles = (out_features + block_n - 1) // block_n
+        effective_bytes = (
+            ((4 * block_size + 31) // 32) * 4 + 4 if variable_rows else bytes_per_block
+        )
         max_sk = min(
             4 if rows == 1 else 8,
             max(1, (32 * 1024 * 1024) // max(1, rows * out_features * 4)),
+            max(1, (2**31 - 1) // max(1, rows * out_features)),
         )
         raw_sk = (
             select_split_k(
                 num_sms,
                 output_tiles=n_tiles,
                 k_tiles=blocks_per_row,
-                weight_bytes=out_features * blocks_per_row * bytes_per_block,
+                weight_bytes=out_features * blocks_per_row * effective_bytes,
                 min_weight_bytes=TRELLIS_SPLITK_MIN_WEIGHT_BYTES,
                 max_split_k=max_sk,
                 cta_multiplier=32,
@@ -221,12 +234,13 @@ def select_fp16_gemv_schedule(
         split_k = 1 << (max(1, raw_sk).bit_length() - 1)
     else:
         split_k = 1
-    return NvidiaFp16GemvSchedule(
+    return NvidiaW8A8GemvSchedule(
         block_m=rows,
         block_k=block_k,
         num_warps=num_warps,
         rows_per_warp=rows_per_warp,
         split_k=split_k,
+        maxnreg=maxnreg,
     )
 
 
@@ -275,15 +289,14 @@ def select_gluon_w8a8_schedule(
     block_size: int,
     bytes_per_block: int,
     variable_rows: bool,
+    stream_bytes: int | None = None,
 ) -> NvidiaGluonW8A8Schedule | None:
     """Select the fused SM12x Gluon SMEM W8A8 ``mma_v2`` schedule when eligible."""
     if (
         not target.is_sm12x
-        or not TRELLIS_DEFAULT_GEMV_MAX_ROWS < rows <= NVIDIA_GLUON_W8A8_MAX_ROWS
-        or variable_rows
+        or not NVIDIA_W8A8_GEMV_MAX_ROWS < rows <= NVIDIA_GLUON_W8A8_MAX_ROWS
         or block_size not in (64, 128, 192, 256)
-        or bytes_per_block <= 0
-        or bytes_per_block % 4 != 0
+        or (not variable_rows and (bytes_per_block <= 0 or bytes_per_block % 4 != 0))
         or out_features <= 0
         or in_features <= 0
         or in_features % block_size != 0
@@ -304,13 +317,26 @@ def select_gluon_w8a8_schedule(
         max_part_bytes,
     ) = next(entry for entry in _SM12X_GLUON_REGIMES if rows <= entry[0])
     blocks_per_row = in_features // block_size
-    weight_bytes = out_features * blocks_per_row * bytes_per_block
+    if variable_rows:
+        min_stored, max_stored = stored_bytes_bounds(block_size)
+        min_bytes = out_features * blocks_per_row * min_stored
+        if (
+            out_features * max_stored >= 2**31
+            or (stream_bytes is not None and (stream_bytes < min_bytes or stream_bytes >= 2**33))
+            or (stream_bytes is None and out_features * blocks_per_row * max_stored >= 2**33)
+        ):
+            return None
+        weight_bytes = (
+            stream_bytes
+            if stream_bytes is not None
+            else out_features * blocks_per_row * (((4 * block_size + 31) // 32) * 4 + 4)
+        )
+    else:
+        weight_bytes = out_features * blocks_per_row * bytes_per_block
+        if weight_bytes >= 2**31:
+            return None
     padded_rows = ((rows + block_m - 1) // block_m) * block_m
-    if (
-        weight_bytes >= 2**31
-        or padded_rows * in_features >= 2**31
-        or padded_rows * out_features >= 2**31
-    ):
+    if padded_rows * in_features >= 2**31 or padded_rows * out_features >= 2**31:
         return None
 
     output_tiles = ((out_features + block_n - 1) // block_n) * ((rows + block_m - 1) // block_m)
@@ -358,10 +384,11 @@ def select_gluon_w8a8_schedule(
 
 __all__ = [
     "NVIDIA_GLUON_W8A8_MAX_ROWS",
-    "NvidiaFp16GemvSchedule",
+    "NVIDIA_W8A8_GEMV_MAX_ROWS",
     "NvidiaGluonW8A8Schedule",
-    "select_fp16_gemv_schedule",
+    "NvidiaW8A8GemvSchedule",
     "select_gluon_w8a8_schedule",
     "select_schedule",
+    "select_w8a8_gemv_schedule",
     "w8a8_scratch_budget",
 ]

@@ -155,23 +155,6 @@ def select_schedule(
 
 
 @dataclass(frozen=True, slots=True)
-class Fp16GemvLaunch:
-    """Validated shared launch geometry and trellis metadata for ``FP16x2`` A16 GEMV."""
-
-    rows: int
-    out_features: int
-    in_features: int
-    blocks_per_row: int
-    block_size: int
-    bytes_per_block: int
-    step_bits: int
-    num_wide_steps: int
-    variable_rows: bool
-    needs_w2: bool
-    has_bias: bool
-
-
-@dataclass(frozen=True, slots=True)
 class GluonW8A8Launch:
     """Validated shared launch geometry and trellis metadata for Gluon W8A8 kernels."""
 
@@ -240,7 +223,6 @@ __all__ = [
     "TRELLIS_LARGE_SCRATCH_DECODE_MAX_BYTES",
     "TRELLIS_LARGE_SCRATCH_MIN_ROWS",
     "TRELLIS_SPLITK_MIN_WEIGHT_BYTES",
-    "Fp16GemvLaunch",
     "GluonW8A8Launch",
     "TrellisLinearSchedule",
     "default_w8a8_scratch_budget",

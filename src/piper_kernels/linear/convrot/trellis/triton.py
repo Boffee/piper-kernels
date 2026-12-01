@@ -1,16 +1,14 @@
 """Triton hybrid execution for ConvRot Trellis linear.
 
-On AMD RDNA4 (``gfx1200``/``gfx1201``), all batch sizes with an INT8 backend execute
-W8A8 bit-exact with ``ConvRotInt8``: ``M = 1..8`` runs fused in-register INT8
-``v_dot4_i32_i8`` GEMV, ``M = 9..512`` runs fused Gluon LDS W8A8 WMMA, and larger
-batches stream bounded scratch-decoded N chunks through ``ConvRotInt8``. On other
-accelerators, small batches (``M <= 4``) and GPUs without an optimized INT8 backend
-execute fused in-register ``Trellis -> A16`` Split-K GEMV without per-weight INT8
-rounding (using fused Gluon ``FP16x2`` ``shfl.sync`` + ``dp4a`` + ``fma.rn.f16x2`` on
-uniform NVIDIA SM12x for 16-bit inputs with ``block_size`` in ``(64, 128, 192, 256)``,
-and FP32 elsewhere), while larger batches rotate/quantize inputs once and run fused
-Gluon SMEM W8A8 (uniform SM12x ``M = 5..256`` / ``5..128``) or bounded scratch-decoded
-``ConvRotInt8`` W8A8 execution.
+On NVIDIA SM12x and AMD RDNA4 (``gfx1200``/``gfx1201``), all batch sizes with an INT8
+backend execute W8A8 bit-exact with ``ConvRotInt8``: small batches run fused in-register
+INT8 GEMV (zero-SMEM Gluon ``dp4a`` for ``M = 1..8`` on SM12x; fused ``v_dot4_i32_i8`` for
+``M = 1..8`` on RDNA4), medium batches run fused Gluon tensor-core W8A8 (SMEM ``mma_v2``
+for ``M = 9..256`` on SM12x; LDS WMMA for ``M = 9..512`` on RDNA4), and remaining shapes
+stream bounded scratch-decoded N chunks through ``ConvRotInt8``. On other accelerators,
+small batches (``M <= 4``) and GPUs without an optimized INT8 backend execute fused
+in-register ``Trellis -> A16`` Split-K GEMV without per-weight INT8 rounding, while larger
+batches stream bounded scratch-decoded ``ConvRotInt8`` W8A8 chunks.
 """
 
 # Triton's JIT launcher and constexpr options are not fully represented by its typing surface.
@@ -25,24 +23,22 @@ import torch
 import triton
 import triton.language as tl
 
-from piper_kernels._triton.primitives import TRITON_FLOAT_POINTER_TYPES
 from piper_kernels._triton.runtime import device_context
 from piper_kernels._triton.targets import GFX120X_ARCHITECTURES, AcceleratorTarget
 from piper_kernels.linear._dispatch import empty_linear_output
 from piper_kernels.linear._splitk import device_sm_count
 from piper_kernels.linear.convrot.int8 import _backend as convrot_int8_backend
-from piper_kernels.trellis._layout import WRAP_GUARD_BYTES, TrellisLayout, stored_bytes_bounds
+from piper_kernels.trellis._layout import WRAP_GUARD_BYTES, TrellisLayout
 from piper_kernels.trellis.triton import (
     decode_int8_out,
     decode_variable_rows_int8_out,
     gemv_accumulate_k_blocks,
     le_step_bits_4,
 )
-from piper_kernels.weights.convrot.triton import prepare_fp16_input, rotate_input
+from piper_kernels.weights.convrot.triton import rotate_input
 
 from ._policy import (
     TRELLIS_DEFAULT_GEMV_MAX_ROWS,
-    Fp16GemvLaunch,
     prepare_gluon_w8a8_launch,
     select_schedule,
     w8a8_chunk_rows,
@@ -364,148 +360,6 @@ def _launch_splitk_reduce(
         )
 
 
-def _try_launch_a16_fp16(
-    input_2d: torch.Tensor,
-    bitstreams: torch.Tensor,
-    block_scales: torch.Tensor,
-    scale: torch.Tensor,
-    row_offsets: torch.Tensor | None,
-    bias: torch.Tensor | None,
-    output: torch.Tensor,
-    *,
-    block_size: int,
-    group_size: int,
-    target: AcceleratorTarget,
-) -> bool:
-    """Validate shared A16 FP16x2 operands, resolve NVIDIA SM12x schedule, and launch."""
-    if (
-        not target.is_nvidia_cuda
-        or input_2d.ndim != 2
-        or output.ndim != 2
-        or input_2d.dtype not in (torch.float16, torch.bfloat16)
-        or output.dtype != input_2d.dtype
-        or bitstreams.dtype != torch.uint8
-        or block_scales.dtype != torch.uint8
-        or scale.dtype != torch.float32
-        or not input_2d.is_contiguous()
-        or not bitstreams.is_contiguous()
-        or not block_scales.is_contiguous()
-        or not scale.is_contiguous()
-        or not output.is_contiguous()
-        or bitstreams.data_ptr() % 4 != 0
-        or bitstreams.numel() < 4
-        or bitstreams.numel() % 4 != 0
-    ):
-        return False
-
-    rows, in_features = input_2d.shape
-    out_features, blocks_per_row = block_scales.shape
-    variable_rows = row_offsets is not None
-    if (
-        in_features != blocks_per_row * block_size
-        or output.shape != (rows, out_features)
-        or scale.numel() != out_features
-        or (
-            bias is not None
-            and (
-                bias.ndim != 1
-                or bias.shape[0] != out_features
-                or not bias.is_contiguous()
-                or bias.dtype not in TRITON_FLOAT_POINTER_TYPES
-            )
-        )
-    ):
-        return False
-
-    if row_offsets is None:
-        if bitstreams.ndim != 3 or bitstreams.shape[:2] != (out_features, blocks_per_row):
-            return False
-        layout = TrellisLayout.from_storage(block_size, bitstreams.shape[2])
-        bytes_per_block = layout.bytes_per_block
-        step_bits = layout.step_bits
-        num_wide_steps = layout.num_wide_steps
-        needs_w2 = layout.block_bits > 5 * layout.block_size
-    else:
-        min_stored, _ = stored_bytes_bounds(block_size)
-        if (
-            bitstreams.ndim != 1
-            or bitstreams.numel() < out_features * blocks_per_row * min_stored
-            or row_offsets.ndim != 1
-            or row_offsets.shape[0] != out_features + 1
-            or row_offsets.dtype != torch.int32
-            or not row_offsets.is_contiguous()
-        ):
-            return False
-        bytes_per_block = 0
-        step_bits = num_wide_steps = 0
-        needs_w2 = True
-
-    num_sms = device_sm_count(input_2d.device)
-    from ._nvidia import policy as nvidia_policy  # noqa: PLC0415
-
-    nvidia_schedule = nvidia_policy.select_fp16_gemv_schedule(
-        target,
-        num_sms,
-        rows,
-        out_features=out_features,
-        in_features=in_features,
-        block_size=block_size,
-        bytes_per_block=bytes_per_block,
-        input_dtype=input_2d.dtype,
-        variable_rows=variable_rows,
-    )
-    if nvidia_schedule is None:
-        return False
-
-    launch = Fp16GemvLaunch(
-        rows=rows,
-        out_features=out_features,
-        in_features=in_features,
-        blocks_per_row=blocks_per_row,
-        block_size=block_size,
-        bytes_per_block=bytes_per_block,
-        step_bits=step_bits,
-        num_wide_steps=num_wide_steps,
-        variable_rows=variable_rows,
-        needs_w2=needs_w2,
-        has_bias=bias is not None,
-    )
-    x_f16, x_scales = prepare_fp16_input(
-        input_2d,
-        block_size=block_size,
-        group_size=group_size,
-    )
-    row_scale = scale.reshape(-1)
-    is_splitk = nvidia_schedule.split_k > 1
-    out_target = (
-        torch.empty(
-            (nvidia_schedule.split_k, rows, out_features),
-            device=input_2d.device,
-            dtype=torch.float32,
-        )
-        if is_splitk
-        else output
-    )
-    from ._nvidia import gemv_fp16 as nvidia_gemv_fp16  # noqa: PLC0415
-
-    launched = nvidia_gemv_fp16.launch_a16_fp16(
-        x_f16,
-        x_scales,
-        bitstreams,
-        block_scales,
-        row_scale,
-        bias,
-        out_target,
-        launch=launch,
-        schedule=nvidia_schedule,
-    )
-    if launched and is_splitk:
-        _launch_splitk_reduce(
-            out_target, row_scale, bias, output, rows, out_features, nvidia_schedule.split_k
-        )
-    return launched
-
-
 def linear_a16(
     input: torch.Tensor,  # noqa: A002 - match linear terminology
     bitstreams: torch.Tensor,
@@ -530,19 +384,6 @@ def linear_a16(
     input_2d = input.reshape(rows, in_features).contiguous()
     output = torch.empty((rows, out_features), device=input.device, dtype=input.dtype)
     accel = AcceleratorTarget.from_device(input.device) if target is None else target
-    if _try_launch_a16_fp16(
-        input_2d,
-        bitstreams,
-        block_scales,
-        scale,
-        row_offsets,
-        bias,
-        output,
-        block_size=block_size,
-        group_size=group_size,
-        target=accel,
-    ):
-        return output.reshape(*leading_shape, out_features)
 
     rotated = torch.empty((rows, in_features), device=input.device, dtype=torch.float32)
     rotate_input(input_2d, rotated, group_size, num_warps=4)
@@ -737,6 +578,96 @@ def _try_launch_amd_fused_w8a8(
     )
 
 
+def _try_launch_nvidia_fused_w8a8(
+    input_qdata: torch.Tensor,
+    input_scale: torch.Tensor,
+    bitstreams: torch.Tensor,
+    block_scales: torch.Tensor,
+    scale: torch.Tensor,
+    row_offsets: torch.Tensor | None,
+    bias: torch.Tensor | None,
+    output: torch.Tensor,
+    *,
+    num_sms: int,
+    block_size: int,
+    bytes_per_block: int,
+    variable_rows: bool,
+    target: AcceleratorTarget,
+) -> bool:
+    """Resolve SM12x ``dp4a`` W8A8 GEMV or Gluon SMEM ``mma_v2`` schedule and launch."""
+    from ._nvidia import policy as nvidia_policy  # noqa: PLC0415
+
+    m, k = input_qdata.shape
+    n, blocks_per_row = block_scales.shape
+    gemv_schedule = nvidia_policy.select_w8a8_gemv_schedule(
+        target,
+        num_sms,
+        m,
+        out_features=n,
+        in_features=k,
+        block_size=block_size,
+        bytes_per_block=bytes_per_block,
+        input_dtype=output.dtype,
+        variable_rows=variable_rows,
+    )
+    if gemv_schedule is not None:
+        from ._nvidia import gemv_w8a8 as nvidia_gemv_w8a8  # noqa: PLC0415
+
+        return nvidia_gemv_w8a8.launch_w8a8_gemv(
+            input_qdata,
+            input_scale,
+            bitstreams,
+            block_scales,
+            scale,
+            row_offsets,
+            bias,
+            output,
+            block_size=block_size,
+            schedule=gemv_schedule,
+        )
+
+    nvidia_schedule = nvidia_policy.select_gluon_w8a8_schedule(
+        target,
+        num_sms,
+        m,
+        out_features=n,
+        in_features=k,
+        block_size=block_size,
+        bytes_per_block=bytes_per_block,
+        variable_rows=variable_rows,
+        stream_bytes=bitstreams.numel(),
+    )
+    if nvidia_schedule is None:
+        return False
+    launch = prepare_gluon_w8a8_launch(
+        m=m,
+        n=n,
+        k=k,
+        blocks_per_row=blocks_per_row,
+        block_size=block_size,
+        bytes_per_block=bytes_per_block,
+        block_m=nvidia_schedule.block_m,
+        block_n=nvidia_schedule.block_n,
+        has_bias=bias is not None,
+        variable_rows=variable_rows,
+    )
+    from ._nvidia import gluon as nvidia_gluon  # noqa: PLC0415
+
+    bias_arg = bias if bias is not None else output
+    return nvidia_gluon.launch_w8a8(
+        input_qdata,
+        input_scale,
+        bitstreams,
+        block_scales,
+        scale,
+        row_offsets,
+        bias_arg,
+        output,
+        launch=launch,
+        schedule=nvidia_schedule,
+    )
+
+
 def _try_launch_fused_w8a8(
     input_qdata: torch.Tensor,
     input_scale: torch.Tensor,
@@ -777,7 +708,6 @@ def _try_launch_fused_w8a8(
     ):
         return False
 
-    m, k = input_qdata.shape
     n, blocks_per_row = block_scales.shape
 
     variable_rows = row_offsets is not None
@@ -816,45 +746,20 @@ def _try_launch_fused_w8a8(
 
     if not target.is_nvidia_cuda:
         return False
-    from ._nvidia import policy as nvidia_policy  # noqa: PLC0415
-
-    nvidia_schedule = nvidia_policy.select_gluon_w8a8_schedule(
-        target,
-        num_sms,
-        m,
-        out_features=n,
-        in_features=k,
-        block_size=block_size,
-        bytes_per_block=bytes_per_block,
-        variable_rows=variable_rows,
-    )
-    if nvidia_schedule is None:
-        return False
-    launch = prepare_gluon_w8a8_launch(
-        m=m,
-        n=n,
-        k=k,
-        blocks_per_row=blocks_per_row,
-        block_size=block_size,
-        bytes_per_block=bytes_per_block,
-        block_m=nvidia_schedule.block_m,
-        block_n=nvidia_schedule.block_n,
-        has_bias=bias is not None,
-        variable_rows=variable_rows,
-    )
-    from ._nvidia import gluon as nvidia_gluon  # noqa: PLC0415
-
-    bias_arg = bias if bias is not None else output
-    return nvidia_gluon.launch_w8a8(
+    return _try_launch_nvidia_fused_w8a8(
         input_qdata,
         input_scale,
         bitstreams,
         block_scales,
         scale,
-        bias_arg,
+        row_offsets,
+        bias,
         output,
-        launch=launch,
-        schedule=nvidia_schedule,
+        num_sms=num_sms,
+        block_size=block_size,
+        bytes_per_block=bytes_per_block,
+        variable_rows=variable_rows,
+        target=target,
     )
 
 
@@ -956,8 +861,10 @@ def linear(
     """Dispatch ConvRot Trellis linear between fused A16 GEMV and W8A8 execution."""
     rows = math.prod(input.shape[:-1])
     target = AcceleratorTarget.from_device(input.device)
-    use_w8a8 = rows > TRELLIS_DEFAULT_GEMV_MAX_ROWS or target.is_hip_architecture(
-        *GFX120X_ARCHITECTURES
+    use_w8a8 = (
+        rows > TRELLIS_DEFAULT_GEMV_MAX_ROWS
+        or target.is_sm12x
+        or target.is_hip_architecture(*GFX120X_ARCHITECTURES)
     )
     int8_backend = (
         convrot_int8_backend.select_linear_backend(input, target=target) if use_w8a8 else None

@@ -4,7 +4,12 @@ from unittest.mock import patch
 
 import pytest
 import torch
-from _accelerators import exact_sm120_available, rdna4_available, trellis_encoder_available
+from _accelerators import (
+    exact_sm120_available,
+    rdna4_available,
+    sm12x_available,
+    trellis_encoder_available,
+)
 from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.nn import functional as F  # noqa: N812
 
@@ -689,7 +694,7 @@ def test_cuda_variable_row_trellis_multichunk_dim1_shard():
     x = torch.randn(3, 4096, device="cuda", dtype=torch.bfloat16)
     with torch.no_grad():
         actual = F.linear(x, shard)
-        if rdna4_available():
+        if rdna4_available() or sm12x_available(x.device):
             expected = trellis_reference.linear_w8a8(
                 x.cpu(),
                 shard.bitstreams.cpu(),
