@@ -1113,7 +1113,7 @@ def test_trellis_rdna4_regimes_compile_without_spills(
 @pytest.mark.parametrize(
     ("rows", "block_size", "bytes_per_block", "variable_rows", "input_dtype", "bias_dtype"),
     [
-        (8, 64, 36, False, torch.bfloat16, None),
+        (9, 64, 36, False, torch.bfloat16, None),
         (16, 128, 100, False, torch.float16, torch.float16),
         (16, 256, 148, True, torch.bfloat16, None),
         (24, 192, 112, False, torch.float32, torch.float32),
@@ -1130,7 +1130,7 @@ def test_trellis_rdna4_regimes_compile_without_spills(
         (512, 192, 112, True, torch.float16, None),
     ],
     ids=[
-        "m8-bs64-w1-bf16-nobias",
+        "m9-bs64-w1-bf16-nobias",
         "m16-bs128-w2-fp16",
         "m16-bs256-var-bf16-nobias",
         "m24-bs192-w1-fp32",
@@ -1199,6 +1199,7 @@ def test_trellis_rdna4_gluon_w8a8_compiles_without_spills(
         "expect_gluon_splitk",
     ),
     [
+        (8, 4096, 4096, 256, 148, True, torch.bfloat16, torch.bfloat16, False),
         (16, 2048, 14336, 256, 148, False, torch.bfloat16, torch.bfloat16, True),
         (16, 2048, 14336, 256, 196, False, torch.float16, None, True),
         (16, 2048, 14336, 256, 148, True, torch.bfloat16, torch.bfloat16, True),
@@ -1208,6 +1209,7 @@ def test_trellis_rdna4_gluon_w8a8_compiles_without_spills(
         (512, 8192, 4096, 256, 148, True, torch.bfloat16, torch.bfloat16, False),
     ],
     ids=[
+        "m8-var-n-ge-k-bf16",
         "m16-splitk-bk256-w1-bf16",
         "m16-splitk-bk256-w2-fp16-nobias",
         "m16-splitk-bk256-var-bf16",
@@ -1576,7 +1578,10 @@ def test_trellis_sm12x_fp16_gemv_compiles_without_spills(
         (3, 256, 512, 64, 52, torch.bfloat16, torch.float32, False, False),
         (4, 256, 384, 128, 72, torch.float16, torch.float16, False, False),
         (4, 256, 2688, 224, None, torch.bfloat16, torch.bfloat16, False, False),
-        (2, 77, 400, 200, None, torch.bfloat16, None, True, False),
+        (2, 77, 400, 200, None, torch.float32, None, True, False),
+        (4, 8192, 512, 256, None, torch.bfloat16, torch.bfloat16, True, False),
+        (8, 512, 1024, 256, None, torch.bfloat16, torch.bfloat16, True, False),
+        (8, 512, 512, 256, 196, torch.bfloat16, None, False, False),
         (4, 65, 65536, 256, 144, torch.bfloat16, torch.float32, False, True),
     ],
     ids=[
@@ -1585,11 +1590,14 @@ def test_trellis_sm12x_fp16_gemv_compiles_without_spills(
         "m3-bs64-w2-bf16-fp32bias",
         "m4-bs128-w1-fp16",
         "m4-bs224-nonpow2-bf16",
-        "m2-oddn-bs200-var-nobias",
+        "m2-oddn-bs200-var-fp32-nobias",
+        "m4-n8192-bs256-var-nw2-bf16",
+        "m8-n512-k1024-bs256-var-nw2-bf16",
+        "m8-bs256-6bpw-bf16-nobias",
         "m4-n65-k65536-splitk",
     ],
 )
-def test_trellis_rdna4_fp16_gemv_compiles_without_spills(
+def test_trellis_rdna4_int8_gemv_compiles_without_spills(
     arch: str,
     rows: int,
     out_features: int,
@@ -1614,19 +1622,21 @@ def test_trellis_rdna4_fp16_gemv_compiles_without_spills(
         bytes_per_block=bytes_per_block,
         num_sms=32,
     )
-    assert "gemv_fp16" in kernels
-    amdgcn = kernels["gemv_fp16"].asm["amdgcn"]
+    assert "gemv_int8" in kernels
+    assert ("gemv_int8_reduce" in kernels) == expect_splitk
+    amdgcn = kernels["gemv_int8"].asm["amdgcn"]
     sgpr_spill = re.search(r"\.sgpr_spill_count:\s*(\d+)", amdgcn)
-    assert sgpr_spill is not None, f"missing .sgpr_spill_count in {arch} gemv_fp16"
-    assert int(sgpr_spill.group(1)) == 0, f"{arch} gemv_fp16 spilled {sgpr_spill.group(1)} SGPRs"
+    assert sgpr_spill is not None, f"missing .sgpr_spill_count in {arch} gemv_int8"
+    assert int(sgpr_spill.group(1)) == 0, f"{arch} gemv_int8 spilled {sgpr_spill.group(1)} SGPRs"
     lds = re.search(r"\.group_segment_fixed_size:\s*(\d+)", amdgcn)
     assert lds is not None
-    assert int(lds.group(1)) == 0
-    assert "v_dot2_f32_f16" in amdgcn
+    expected_max_lds = 8 if (variable_rows and block_size > 128) else 0
+    assert int(lds.group(1)) <= expected_max_lds
+    assert "v_dot4_i32_i8" in amdgcn
     assert "v_mul_u32_u24" in amdgcn
     assert "v_sad_u8" in amdgcn
-    assert "v_lshl_or_b32" in amdgcn
-    assert "v_pk_add_f16" in amdgcn
+    assert "v_perm_b32" in amdgcn
+    assert "v_rndne_f32" not in amdgcn
     if not variable_rows and (
         bytes_per_block is None or (bytes_per_block - 4) * 8 <= 5 * block_size
     ):
@@ -1639,12 +1649,12 @@ def test_trellis_rdna4_fp16_gemv_compiles_without_spills(
     [
         pytest.param(
             GPUTarget("hip", "gfx1201", 32),
-            2,
-            torch.float32,
+            9,
+            torch.bfloat16,
             256,
             False,
             marks=pytest.mark.skipif(sys.platform != "linux", reason="HIP compiler is Linux-only"),
-            id="rdna4-fp32",
+            id="rdna4-m9",
         ),
         pytest.param(
             GPUTarget("hip", "gfx1201", 32),
@@ -1706,7 +1716,7 @@ def test_trellis_rdna4_fp16_gemv_compiles_without_spills(
         ),
     ],
 )
-def test_trellis_fp16_gemv_excludes_ineligible_configs(
+def test_trellis_fast_gemv_excludes_ineligible_configs(
     target: GPUTarget,
     rows: int,
     input_dtype: torch.dtype,
@@ -1725,6 +1735,7 @@ def test_trellis_fp16_gemv_excludes_ineligible_configs(
         num_sms=170 if target.backend == "cuda" else 64,
     )
     assert "gemv_fp16" not in kernels
+    assert "gemv_int8" not in kernels
 
 
 # ---------------------------------------------------------------------------
@@ -1774,6 +1785,12 @@ def test_gpu_dequantize_matches_cpu_reference(variable_rows: bool, block_size: i
     assert float(norm_rms.max().item()) <= 0.5 + 1e-4
 
 
+def _small_batch_ref_fn(device: torch.device | str | int | None = None):
+    return (
+        trellis_reference.linear_w8a8 if rdna4_available(device) else trellis_reference.linear_a16
+    )
+
+
 @pytest.mark.gpu
 @_gpu
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32], ids=str)
@@ -1798,7 +1815,7 @@ def test_gpu_small_batch_a16_gemv_matches_reference(
     bias = torch.randn(out_features, dtype=torch.float32, device="cuda") if use_bias else None
 
     actual = F.linear(x, weight, bias)
-    expected = trellis_reference.linear_a16(
+    expected = _small_batch_ref_fn()(
         x.cpu(),
         weight.bitstreams.cpu(),
         weight.block_scales.cpu(),
@@ -1833,7 +1850,7 @@ def test_gpu_sm120_aligned_a16_gemv_matches_reference(dtype: torch.dtype, rows: 
     bias = torch.randn(out_features, dtype=dtype, device="cuda")
 
     actual = F.linear(x, weight, bias)
-    expected = trellis_reference.linear_a16(
+    expected = _small_batch_ref_fn()(
         x.cpu(),
         weight.bitstreams.cpu(),
         weight.block_scales.cpu(),
@@ -1903,7 +1920,7 @@ def test_gpu_sm120_aligned_a16_rates_var_and_splitk(
     bias = torch.randn(out_features, dtype=torch.bfloat16, device="cuda")
 
     actual = F.linear(x, weight, bias)
-    expected = trellis_reference.linear_a16(
+    expected = _small_batch_ref_fn()(
         x.cpu(),
         weight.bitstreams.cpu(),
         weight.block_scales.cpu(),
@@ -1935,9 +1952,11 @@ def test_gpu_sm120_aligned_a16_rates_var_and_splitk(
         (2, 63, 256, 64, 64, 52, False, torch.bfloat16),
         (3, 65, 512, 128, 256, 72, False, torch.float16),
         (4, 129, 768, 256, 64, 196, False, torch.bfloat16),
+        (8, 129, 512, 256, 64, 196, False, torch.bfloat16),
         (2, 77, 400, 200, 16, None, True, torch.bfloat16),
         (3, 65, 448, 224, 16, None, True, torch.float16),
         (4, 129, 512, 256, 256, None, True, torch.bfloat16),
+        (8, 129, 512, 256, 256, None, True, torch.float32),
         (1, 63, 448, 224, 16, None, False, torch.float16),
     ],
     ids=[
@@ -1945,13 +1964,15 @@ def test_gpu_sm120_aligned_a16_rates_var_and_splitk(
         "m2-n63-bs64-w2-bf16",
         "m3-n65-bs128-gs256-w1-fp16",
         "m4-n129-bs256-gs64-w2-bf16",
+        "m8-n129-bs256-gs64-6bpw-bf16",
         "m2-n77-bs200-var-bf16",
         "m3-n65-bs224-var-fp16",
         "m4-n129-bs256-var-bf16",
+        "m8-n129-bs256-var-fp32",
         "m1-n63-bs224-uniform-fp16",
     ],
 )
-def test_gpu_rdna4_fp16_gemv_edge_cases_match_reference(
+def test_gpu_rdna4_int8_gemv_edge_cases_match_reference(
     rows: int,
     out_features: int,
     in_features: int,
@@ -1981,6 +2002,19 @@ def test_gpu_rdna4_fp16_gemv_edge_cases_match_reference(
         logical_dtype=dtype,
         row_offsets=None if offsets is None else offsets.cuda(),
     )
+    w_int8 = (
+        _decode_trellis_to_int8(
+            weight.bitstreams,
+            weight.block_scales,
+            weight.scale,
+            block_size=block_size,
+            group_size=group_size,
+            logical_dtype=dtype,
+            row_offsets=weight.row_offsets,
+        )
+        if rdna4_available()
+        else None
+    )
     torch.manual_seed(570 + rows)
     x = torch.randn(rows, in_features, dtype=dtype, device="cuda") * 0.1
     biases: list[torch.Tensor | None] = [
@@ -1989,9 +2023,22 @@ def test_gpu_rdna4_fp16_gemv_edge_cases_match_reference(
         torch.randn(out_features, dtype=torch.float32, device="cuda"),
     ]
     rtol, atol = _tolerance(dtype)
+    ref_fn = (
+        trellis_reference.linear_w8a8
+        if (rdna4_available() or (rows > 4 and convrot_int8_w8a8_available()))
+        else trellis_reference.linear_a16
+    )
     for active_bias in biases:
-        actual = F.linear(x, weight, active_bias)
-        expected = trellis_reference.linear_a16(
+        actual, launched = _record_triton_launches(lambda b=active_bias: F.linear(x, weight, b))
+        if rdna4_available():
+            assert "trellis_int8_dot4_gemv_kernel" in launched
+            assert w_int8 is not None
+            expected_i8 = F.linear(x, w_int8, active_bias)
+            if dtype != torch.float32:
+                assert torch.equal(actual, expected_i8)
+            else:
+                torch.testing.assert_close(actual, expected_i8, rtol=1e-5, atol=1e-5)
+        expected = ref_fn(
             x.cpu(),
             bitstreams,
             block_scales,
@@ -2016,7 +2063,7 @@ def test_gpu_rdna4_fp16_gemv_edge_cases_match_reference(
     ],
     ids=["zeros", "tiny-1e-6", "large-1e4", "spike-k65536"],
 )
-def test_gpu_rdna4_fp16_gemv_extreme_magnitudes_and_spike(
+def test_gpu_rdna4_int8_gemv_extreme_magnitudes_and_spike(
     mode: str,
     rows: int,
     out_features: int,
@@ -2055,7 +2102,7 @@ def test_gpu_rdna4_fp16_gemv_extreme_magnitudes_and_spike(
         x[:, ::block_size] = 1.0
 
     actual = F.linear(x, weight, bias)
-    expected = trellis_reference.linear_a16(
+    expected = _small_batch_ref_fn()(
         x.cpu(),
         bitstreams,
         block_scales,
@@ -2082,7 +2129,7 @@ def test_gpu_rdna4_fp16_gemv_extreme_magnitudes_and_spike(
     ],
     ids=["bs16-exact-repro", "bs256-wide-block"],
 )
-def test_gpu_rdna4_fp16_gemv_large_bf16_unbiased_no_overflow(
+def test_gpu_rdna4_int8_gemv_large_bf16_unbiased_no_overflow(
     rows: int,
     out_features: int,
     in_features: int,
@@ -2106,7 +2153,7 @@ def test_gpu_rdna4_fp16_gemv_large_bf16_unbiased_no_overflow(
     )
     x = torch.full((rows, in_features), float(2**114), dtype=torch.bfloat16, device="cuda")
     actual = F.linear(x, weight)
-    expected = trellis_reference.linear_a16(
+    expected = _small_batch_ref_fn()(
         x.cpu(),
         bitstreams,
         block_scales,
@@ -2172,7 +2219,7 @@ def test_gpu_gemv_variants_rates_nonpow2_and_splitk(
     for active_bias in biases:
         for x in (x_full[0], x_full.view(2, 2, in_features)):
             actual = F.linear(x, weight, active_bias)
-            expected = trellis_reference.linear_a16(
+            expected = _small_batch_ref_fn()(
                 x.cpu(),
                 weight.bitstreams.cpu(),
                 weight.block_scales.cpu(),
@@ -2212,10 +2259,14 @@ def test_gpu_a16_unaligned_stream_xmul4_false_tail_and_splitk_odd_n() -> None:
         torch.manual_seed(541 + rows)
         x = torch.randn(rows, 272, dtype=torch.bfloat16, device="cuda") * 0.1
         actual = F.linear(x, w_unaligned, bias_x)
-        expected = trellis_reference.linear_a16(
+        expected = _small_batch_ref_fn()(x.cpu(), bs_x, sc_x, scale_x, None, bias_x.cpu(), 17, 16)
+        torch.testing.assert_close(actual.cpu(), expected, rtol=rtol, atol=atol)
+        # Also exercise the direct portable A16 op on unaligned/x_mul4=False storage.
+        actual_a16 = linear_a16(x, bs_unaligned, sc_x.cuda(), scale_x.cuda(), None, bias_x, 17, 16)
+        expected_a16 = trellis_reference.linear_a16(
             x.cpu(), bs_x, sc_x, scale_x, None, bias_x.cpu(), 17, 16
         )
-        torch.testing.assert_close(actual.cpu(), expected, rtol=rtol, atol=atol)
+        torch.testing.assert_close(actual_a16.cpu(), expected_a16, rtol=rtol, atol=atol)
 
     # Odd out_features=77 across small-batch cutoffs with minimal aligned blocks.
     w_tail = _make_weight(
@@ -2236,9 +2287,10 @@ def test_gpu_a16_unaligned_stream_xmul4_false_tail_and_splitk_odd_n() -> None:
         x = torch.randn(rows, 16, dtype=torch.bfloat16, device="cuda") * 0.1
         actual = F.linear(x, w_tail, bias_tail)
         ref_fn = (
-            trellis_reference.linear_a16
-            if rows <= a16_cutoff or not convrot_int8_w8a8_available(x.device)
-            else trellis_reference.linear_w8a8
+            trellis_reference.linear_w8a8
+            if rdna4_available(x.device)
+            or (rows > a16_cutoff and convrot_int8_w8a8_available(x.device))
+            else trellis_reference.linear_a16
         )
         expected = ref_fn(
             x.cpu(),
@@ -3406,6 +3458,7 @@ def test_gpu_executes_cleanly_on_non_current_device() -> None:
 
     a16_cutoff = 4
     has_w8a8 = convrot_int8_w8a8_available(weight.device)
+    is_rdna4 = rdna4_available(weight.device)
     for rows in (1, 16):
         x = torch.randn(rows, 512, dtype=torch.bfloat16, device="cuda:1") * 0.1
         out = F.linear(x, weight, bias)
@@ -3422,7 +3475,7 @@ def test_gpu_executes_cleanly_on_non_current_device() -> None:
                 weight.block_size,
                 weight.group_size,
             )
-            if rows > a16_cutoff and has_w8a8
+            if (is_rdna4 or rows > a16_cutoff) and has_w8a8
             else trellis_reference.linear_a16(
                 x.cpu(),
                 weight.bitstreams.cpu(),

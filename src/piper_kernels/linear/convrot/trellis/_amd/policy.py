@@ -1,4 +1,4 @@
-"""AMD RDNA4 Trellis A16 GEMV, Gluon W8A8 WMMA, and scratch-budget schedules."""
+"""AMD RDNA4 Trellis INT8 W8A8 GEMV, Gluon W8A8 WMMA, and scratch-budget schedules."""
 
 from __future__ import annotations
 
@@ -14,7 +14,6 @@ from piper_kernels.linear._splitk import INT8_MIN_SPLITK_WEIGHT_BYTES, select_sp
 from piper_kernels.trellis._layout import MAX_BLOCK_SIZE, stored_bytes_bounds
 
 from .._policy import (
-    TRELLIS_DEFAULT_GEMV_MAX_ROWS,
     TRELLIS_DEFAULT_SCRATCH_DECODE_MAX_BYTES,
     TRELLIS_LARGE_SCRATCH_DECODE_MAX_BYTES,
     TrellisLinearSchedule,
@@ -24,6 +23,7 @@ from .._policy import (
     trellis_block_m,
 )
 
+RDNA4_INT8_GEMV_MAX_ROWS = 8
 RDNA4_GLUON_W8A8_MAX_ROWS = 512
 _RDNA4_LARGE_SCRATCH_MIN_ROWS = 256
 _RDNA4_LARGE_SCRATCH_MIN_IN_FEATURES = 8192
@@ -35,16 +35,32 @@ _GLUON_SPLITK_MAX = 4
 
 
 @dataclass(frozen=True, slots=True)
-class Rdna4Fp16GemvSchedule:
-    """Resolved RDNA4 FP16x2 continuous A16 GEMV launch configuration."""
+class Rdna4Int8GemvSchedule:
+    """Resolved RDNA4 INT8 ``v_dot4_i32_i8`` W8A8 GEMV launch configuration."""
 
     block_m: int
     block_n: int
     num_warps: int
     split_k: int
+    unroll_k: int
 
 
-def select_fp16_gemv_schedule(
+def _int8_gemv_max_rows(
+    *,
+    variable_rows: bool,
+    out_features: int,
+    in_features: int,
+    block_size: int,
+) -> int:
+    """Resolve the RDNA4 INT8 GEMV vs Gluon W8A8 batch-size boundary."""
+    # Variable-rate N >= K projections (up/gate/qkv/o) win on Gluon's CTA-level 3-tier
+    # WMMA path starting at M = 5; uniform and deep-K (N < K) projections win on GEMV up to M = 8.
+    if variable_rows and block_size % 64 == 0 and out_features >= in_features:
+        return 4
+    return RDNA4_INT8_GEMV_MAX_ROWS
+
+
+def select_int8_gemv_schedule(
     target: AcceleratorTarget,
     num_sms: int,
     rows: int,
@@ -55,32 +71,61 @@ def select_fp16_gemv_schedule(
     bytes_per_block: int,
     input_dtype: torch.dtype,
     variable_rows: bool,
-) -> Rdna4Fp16GemvSchedule | None:
-    """Select the fused RDNA4 FP16x2 A16 GEMV schedule when eligible."""
+    stream_bytes: int | None = None,
+) -> Rdna4Int8GemvSchedule | None:
+    """Select the fused RDNA4 INT8 ``v_dot4_i32_i8`` W8A8 GEMV schedule when eligible."""
+    max_rows = _int8_gemv_max_rows(
+        variable_rows=variable_rows,
+        out_features=out_features,
+        in_features=in_features,
+        block_size=block_size,
+    )
     if (
         not target.is_hip_architecture(*GFX120X_ARCHITECTURES)
-        or input_dtype not in (torch.float16, torch.bfloat16)
+        or input_dtype not in (torch.float16, torch.bfloat16, torch.float32)
         or num_sms <= 0
-        or rows <= 0
+        or not 1 <= rows <= max_rows
         or out_features <= 0
         or in_features <= 0
         or block_size < 16
+        or block_size > MAX_BLOCK_SIZE
         or block_size % 4 != 0
         or in_features % block_size != 0
         or (not variable_rows and (bytes_per_block <= 0 or bytes_per_block % 4 != 0))
-        or rows * (in_features // 2) >= 2**31
-        or (rows + min(rows, 4) - 1) // min(rows, 4) > 65535
+        or rows * (in_features // 4) >= 2**31
+        or rows * out_features >= 2**31
     ):
         return None
-    block_m = min(rows, 4)
-    block_n = 1 if (variable_rows or out_features <= 1) else 2
     blocks_per_row = in_features // block_size
-    effective_bytes = ((4 * block_size + 31) // 32) * 4 + 4 if variable_rows else bytes_per_block
-    weight_bytes = out_features * blocks_per_row * effective_bytes
+    if stream_bytes is not None:
+        if stream_bytes < 8 or stream_bytes % 4 != 0 or (stream_bytes >> 2) >= 2**31:
+            return None
+        weight_bytes = stream_bytes
+    else:
+        effective_bytes = (
+            ((4 * block_size + 31) // 32) * 4 + 4 if variable_rows else bytes_per_block
+        )
+        weight_bytes = out_features * blocks_per_row * effective_bytes
+        if weight_bytes < 8 or (weight_bytes >> 2) >= 2**31:
+            return None
+
+    block_m = 1 if rows == 1 else (2 if rows == 2 else (4 if rows <= 4 else 8))
+    block_n = (
+        2 if (out_features >= 2 and (not variable_rows or out_features >= num_sms * 256)) else 1
+    )
+    # Variable-rate blocks >128 hold >32 4-step groups; 2 wave32 warps halve per-lane VGPRs.
+    num_warps = 2 if (variable_rows and block_size > 128) else 1
+    unroll_k = 2 if (block_n == 1 or block_m <= 4) else 1
     split_k = select_generic_split_k(
         num_sms, rows, out_features, blocks_per_row, weight_bytes, block_m, block_n=block_n
     )
-    return Rdna4Fp16GemvSchedule(block_m=block_m, block_n=block_n, num_warps=1, split_k=split_k)
+    return Rdna4Int8GemvSchedule(
+        block_m=block_m,
+        block_n=block_n,
+        num_warps=num_warps,
+        split_k=split_k,
+        unroll_k=unroll_k,
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -146,9 +191,15 @@ def select_gluon_w8a8_schedule(
     stream_bytes: int | None = None,
 ) -> Rdna4GluonW8A8Schedule | None:
     """Select the fused RDNA4 Gluon LDS W8A8 WMMA schedule when eligible."""
+    gemv_max_rows = _int8_gemv_max_rows(
+        variable_rows=variable_rows,
+        out_features=out_features,
+        in_features=in_features,
+        block_size=block_size,
+    )
     if (
         not target.is_hip_architecture(*GFX120X_ARCHITECTURES)
-        or not TRELLIS_DEFAULT_GEMV_MAX_ROWS < rows <= RDNA4_GLUON_W8A8_MAX_ROWS
+        or not gemv_max_rows < rows <= RDNA4_GLUON_W8A8_MAX_ROWS
         or block_size <= 0
         or block_size > MAX_BLOCK_SIZE
         or block_size % 64 != 0
@@ -275,10 +326,11 @@ def select_schedule(
 
 __all__ = [
     "RDNA4_GLUON_W8A8_MAX_ROWS",
-    "Rdna4Fp16GemvSchedule",
+    "RDNA4_INT8_GEMV_MAX_ROWS",
     "Rdna4GluonW8A8Schedule",
-    "select_fp16_gemv_schedule",
+    "Rdna4Int8GemvSchedule",
     "select_gluon_w8a8_schedule",
+    "select_int8_gemv_schedule",
     "select_schedule",
     "w8a8_scratch_budget",
 ]

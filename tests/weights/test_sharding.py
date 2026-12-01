@@ -4,12 +4,13 @@ from unittest.mock import patch
 
 import pytest
 import torch
-from _accelerators import exact_sm120_available, trellis_encoder_available
+from _accelerators import exact_sm120_available, rdna4_available, trellis_encoder_available
 from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.nn import functional as F  # noqa: N812
 
 from piper_kernels import compile_options
 from piper_kernels.gguf import GGUFQuantizationType
+from piper_kernels.linear.convrot.trellis import reference as trellis_reference
 from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
 from piper_kernels.weights.convrot.nvfp4 import ConvRotNVFP4Tensor
 from piper_kernels.weights.convrot.trellis import ConvRotTrellisTensor
@@ -687,12 +688,21 @@ def test_cuda_variable_row_trellis_multichunk_dim1_shard():
 
     x = torch.randn(3, 4096, device="cuda", dtype=torch.bfloat16)
     with torch.no_grad():
-        torch.testing.assert_close(
-            F.linear(x, shard),
-            F.linear(x.float(), reference[:, 4096:]).bfloat16(),
-            rtol=2.5e-2,
-            atol=2.5e-2,
-        )
+        actual = F.linear(x, shard)
+        if rdna4_available():
+            expected = trellis_reference.linear_w8a8(
+                x.cpu(),
+                shard.bitstreams.cpu(),
+                shard.block_scales.cpu(),
+                shard.scale.cpu(),
+                None if shard.row_offsets is None else shard.row_offsets.cpu(),
+                None,
+                shard.block_size,
+                shard.group_size,
+            ).cuda()
+        else:
+            expected = F.linear(x.float(), reference[:, 4096:]).bfloat16()
+        torch.testing.assert_close(actual, expected, rtol=2.5e-2, atol=2.5e-2)
 
 
 def test_gguf_shard_dim0_and_reject_dim1():

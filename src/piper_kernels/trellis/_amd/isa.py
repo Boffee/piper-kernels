@@ -1,4 +1,4 @@
-"""AMD RDNA4 inline-GCN Trellis decode, FP16x2 dot2, and Gluon INT8 primitives."""
+"""AMD RDNA4 inline-GCN Trellis decode, INT8 dot4, and Gluon INT8 primitives."""
 
 # Triton/Gluon inline assembly helpers are typed dynamically by Triton's JIT compiler.
 # ruff: noqa: ANN001, ANN202, PLR0912, PLR0913, PLR0915, PLR0917
@@ -817,43 +817,68 @@ def gluon_w8a8_tile_matmul(
 
 
 @triton.jit
-def decode_fp16x2_pairs_packed32(w0, w1, rel0, d1, d2, d3):
-    """Extract 4 LE states from ``(w0, w1)`` and unpack unbiased ``n_t = S - 510`` ``fp16x2``."""
-    p01, p23, _, _ = tl.inline_asm_elementwise(
-        asm=(
-            "v_alignbit_b32 $0, $5, $4, $6;\n\t"
-            "v_bfe_u32 $2, $0, $7, 16;\n\t"
-            "v_bfe_u32 $1, $0, $8, 16;\n\t"
-            "v_bfe_u32 $3, $0, $9, 16;\n\t"
-            "v_and_b32 $0, 0xffff, $0;\n\t"
-            "v_mul_u32_u24 $0, 0x9e3779, $0;\n\t"
-            "v_mul_u32_u24 $2, 0x9e3779, $2;\n\t"
-            "v_mul_u32_u24 $1, 0x9e3779, $1;\n\t"
-            "v_mul_u32_u24 $3, 0x9e3779, $3;\n\t"
-            "v_sad_u8 $0, $0, 0, 0x6400;\n\t"
-            "v_sad_u8 $2, $2, 0, 0x6400;\n\t"
-            "v_sad_u8 $1, $1, 0, 0x6400;\n\t"
-            "v_sad_u8 $3, $3, 0, 0x6400;\n\t"
-            "v_lshl_or_b32 $0, $2, 16, $0;\n\t"
-            "v_lshl_or_b32 $1, $3, 16, $1;\n\t"
-            "v_pk_add_f16 $0, $0, 0xe5fee5fe;\n\t"
-            "v_pk_add_f16 $1, $1, 0xe5fee5fe;"
-        ),
-        constraints="=&v,=&v,=&v,=&v,v,v,v,v,v,v",
-        args=[w0, w1, rel0, d1, d2, d3],
-        dtype=(tl.uint32, tl.uint32, tl.uint32, tl.uint32),
+def dot4_i32_i8(a, b, acc):
+    """Accumulate packed 4xINT8 dot product into an INT32 accumulator via ``v_dot4_i32_i8``."""
+    return tl.inline_asm_elementwise(
+        asm="v_dot4_i32_i8 $0, $1, $2, $3;",
+        constraints="=v,v,v,v",
+        args=[a, b, acc],
+        dtype=tl.int32,
         is_pure=True,
         pack=1,
     )
-    return p01, p23
 
 
 @triton.jit
-def decode_fp16x2_pairs_from_3words(w0, w1, w2, rel0, d1, d2, rel3):
-    """Extract 4 wide LE states from 3 words in 32-bit ISA and unpack unbiased ``fp16x2`` pairs."""
-    # Compute state3 first while $0..$2 are free, using v_bfe_i32 + v_bfi_b32 so lo3/hi3
-    # never consume live VGPRs or SGPR lane masks outside the inline asm block.
-    p01, p23, _, _ = tl.inline_asm_elementwise(
+def decode_int8_pack4_2w(w0, w1, rel0, d1, d2, d3, sc, cb):
+    """Decode 4 LE states from ``(w0, w1)`` (<= 5.0 bpw), RNE-quantize, and pack 4xINT8 u32."""
+    # Add 0x4b3ffe02 (1.5 * 2^23 - 510) in v_sad_u8 so outputs are exact FP32 bit patterns
+    # for (n_i + 1.5 * 2^23) with zero v_cvt_f32_i32; cb = fma(sc, -12582912.0, 12582912.0).
+    f0, f1, f2, f3 = tl.inline_asm_elementwise(
+        asm=(
+            "v_alignbit_b32 $0, $5, $4, $6;\n\t"
+            "v_bfe_u32 $1, $0, $7, 16;\n\t"
+            "v_bfe_u32 $2, $0, $8, 16;\n\t"
+            "v_bfe_u32 $3, $0, $9, 16;\n\t"
+            "v_and_b32 $0, 0xffff, $0;\n\t"
+            "v_mul_u32_u24 $0, 0x9e3779, $0;\n\t"
+            "v_mul_u32_u24 $1, 0x9e3779, $1;\n\t"
+            "v_mul_u32_u24 $2, 0x9e3779, $2;\n\t"
+            "v_mul_u32_u24 $3, 0x9e3779, $3;\n\t"
+            "v_sad_u8 $0, $0, 0, 0x4b3ffe02;\n\t"
+            "v_sad_u8 $1, $1, 0, 0x4b3ffe02;\n\t"
+            "v_sad_u8 $2, $2, 0, 0x4b3ffe02;\n\t"
+            "v_sad_u8 $3, $3, 0, 0x4b3ffe02;"
+        ),
+        constraints="=&v,=&v,=&v,=&v,v,v,v,v,v,v",
+        args=[w0.to(tl.uint32), w1.to(tl.uint32), rel0, d1, d2, d3],
+        dtype=(tl.float32, tl.float32, tl.float32, tl.float32),
+        is_pure=True,
+        pack=1,
+    )
+    q0 = tl.clamp(tl.fma(f0, sc, cb), 12582785.0, 12583039.0).to(tl.uint32, bitcast=True)
+    q1 = tl.clamp(tl.fma(f1, sc, cb), 12582785.0, 12583039.0).to(tl.uint32, bitcast=True)
+    q2 = tl.clamp(tl.fma(f2, sc, cb), 12582785.0, 12583039.0).to(tl.uint32, bitcast=True)
+    q3 = tl.clamp(tl.fma(f3, sc, cb), 12582785.0, 12583039.0).to(tl.uint32, bitcast=True)
+    packed, _ = tl.inline_asm_elementwise(
+        asm=(
+            "v_perm_b32 $0, $3, $2, 0x00000400;\n\t"
+            "v_perm_b32 $1, $5, $4, 0x00000400;\n\t"
+            "v_perm_b32 $0, $1, $0, 0x05040100;"
+        ),
+        constraints="=&v,=&v,v,v,v,v",
+        args=[q0, q1, q2, q3],
+        dtype=(tl.uint32, tl.uint32),
+        is_pure=True,
+        pack=1,
+    )
+    return packed
+
+
+@triton.jit
+def decode_int8_pack4_3w(w0, w1, w2, rel0, d1, d2, rel3, sc, cb):
+    """Decode 4 LE states across ``(w0, w1, w2)`` (2..6 bpw), RNE-quantize, and pack 4xINT8 u32."""
+    f0, f1, f2, f3 = tl.inline_asm_elementwise(
         asm=(
             "v_bfe_i32 $2, $10, 5, 1;\n\t"
             "v_bfi_b32 $1, $2, $5, $4;\n\t"
@@ -861,62 +886,47 @@ def decode_fp16x2_pairs_from_3words(w0, w1, w2, rel0, d1, d2, rel3):
             "v_alignbit_b32 $3, $2, $1, $10;\n\t"
             "v_and_b32 $3, 0xffff, $3;\n\t"
             "v_alignbit_b32 $0, $5, $4, $7;\n\t"
-            "v_bfe_u32 $2, $0, $8, 16;\n\t"
-            "v_bfe_u32 $1, $0, $9, 16;\n\t"
+            "v_bfe_u32 $1, $0, $8, 16;\n\t"
+            "v_bfe_u32 $2, $0, $9, 16;\n\t"
             "v_and_b32 $0, 0xffff, $0;\n\t"
             "v_mul_u32_u24 $0, 0x9e3779, $0;\n\t"
-            "v_mul_u32_u24 $2, 0x9e3779, $2;\n\t"
             "v_mul_u32_u24 $1, 0x9e3779, $1;\n\t"
+            "v_mul_u32_u24 $2, 0x9e3779, $2;\n\t"
             "v_mul_u32_u24 $3, 0x9e3779, $3;\n\t"
-            "v_sad_u8 $0, $0, 0, 0x6400;\n\t"
-            "v_sad_u8 $2, $2, 0, 0x6400;\n\t"
-            "v_sad_u8 $1, $1, 0, 0x6400;\n\t"
-            "v_sad_u8 $3, $3, 0, 0x6400;\n\t"
-            "v_lshl_or_b32 $0, $2, 16, $0;\n\t"
-            "v_lshl_or_b32 $1, $3, 16, $1;\n\t"
-            "v_pk_add_f16 $0, $0, 0xe5fee5fe;\n\t"
-            "v_pk_add_f16 $1, $1, 0xe5fee5fe;"
+            "v_sad_u8 $0, $0, 0, 0x4b3ffe02;\n\t"
+            "v_sad_u8 $1, $1, 0, 0x4b3ffe02;\n\t"
+            "v_sad_u8 $2, $2, 0, 0x4b3ffe02;\n\t"
+            "v_sad_u8 $3, $3, 0, 0x4b3ffe02;"
         ),
         constraints="=&v,=&v,=&v,=&v,v,v,v,v,v,v,v",
-        args=[w0, w1, w2, rel0, d1, d2, rel3],
-        dtype=(tl.uint32, tl.uint32, tl.uint32, tl.uint32),
+        args=[w0.to(tl.uint32), w1.to(tl.uint32), w2.to(tl.uint32), rel0, d1, d2, rel3],
+        dtype=(tl.float32, tl.float32, tl.float32, tl.float32),
         is_pure=True,
         pack=1,
     )
-    return p01, p23
-
-
-@triton.jit
-def dot2_f32_f16_zero(a, b):
-    """Compute an FP16x2 dot-product pair into a fresh FP32 accumulator."""
-    return tl.inline_asm_elementwise(
-        asm="v_dot2_f32_f16 $0, $1, $2, 0;",
-        constraints="=v,v,v",
-        args=[a, b],
-        dtype=tl.float32,
+    q0 = tl.clamp(tl.fma(f0, sc, cb), 12582785.0, 12583039.0).to(tl.uint32, bitcast=True)
+    q1 = tl.clamp(tl.fma(f1, sc, cb), 12582785.0, 12583039.0).to(tl.uint32, bitcast=True)
+    q2 = tl.clamp(tl.fma(f2, sc, cb), 12582785.0, 12583039.0).to(tl.uint32, bitcast=True)
+    q3 = tl.clamp(tl.fma(f3, sc, cb), 12582785.0, 12583039.0).to(tl.uint32, bitcast=True)
+    packed, _ = tl.inline_asm_elementwise(
+        asm=(
+            "v_perm_b32 $0, $3, $2, 0x00000400;\n\t"
+            "v_perm_b32 $1, $5, $4, 0x00000400;\n\t"
+            "v_perm_b32 $0, $1, $0, 0x05040100;"
+        ),
+        constraints="=&v,=&v,v,v,v,v",
+        args=[q0, q1, q2, q3],
+        dtype=(tl.uint32, tl.uint32),
         is_pure=True,
         pack=1,
     )
-
-
-@triton.jit
-def dot2_f32_f16(a, b, acc):
-    """Accumulate an FP16x2 dot-product pair into ``acc`` in FP32."""
-    return tl.inline_asm_elementwise(
-        asm="v_dot2_f32_f16 $0, $1, $2, $3;",
-        constraints="=v,v,v,v",
-        args=[a, b, acc],
-        dtype=tl.float32,
-        is_pure=True,
-        pack=1,
-    )
+    return packed
 
 
 __all__ = [
-    "decode_fp16x2_pairs_from_3words",
-    "decode_fp16x2_pairs_packed32",
-    "dot2_f32_f16",
-    "dot2_f32_f16_zero",
+    "decode_int8_pack4_2w",
+    "decode_int8_pack4_3w",
+    "dot4_i32_i8",
     "gluon_decode_ue4m4",
     "gluon_w8a8_compiler_options",
     "gluon_w8a8_tile_matmul",

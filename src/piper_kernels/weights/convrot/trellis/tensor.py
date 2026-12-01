@@ -287,15 +287,17 @@ class ConvRotTrellisTensor(QuantizedWeight):  # pyright: ignore[reportIncompatib
     with per-row diffs ``row_offsets[r + 1] - row_offsets[r]`` (stored bytes per block,
     including 4 trailing wrap guard bytes) being multiples of 4 in
     ``[ceil(2 * block_size / 32) * 4 + 4, floor(6 * block_size / 32) * 4 + 4]``
-    and ``row_offsets[out] * blocks`` fitting within ``bitstreams``. Small-batch inference
-    (``M <= 4``), ``dequantize()``, and all batch sizes on targets without an optimized
-    ConvRot INT8 W8A8 backend (such as CPU or NVIDIA SM70) use continuous block-scaled
-    accumulation without per-weight INT8 rounding (fused ``FP16x2`` ``0x6400`` +
-    ``v_dot2_f32_f16`` on RDNA4 for 16-bit inputs; FP32 otherwise), while larger
-    batches with an INT8 backend execute prescaled rounded INT8 W8A8 (via a fused
-    Gluon LDS WMMA kernel on eligible uniform and variable-row RDNA4 workloads,
-    or bounded scratch-decoded chunks through ConvRot INT8 GEMM).
-    Wrapping and inference never issue host readbacks or synchronizations.
+    and ``row_offsets[out] * blocks`` fitting within ``bitstreams``. On AMD RDNA4
+    (``gfx1200``/``gfx1201``), ``F.linear`` executes prescaled rounded INT8 W8A8
+    across all batch sizes (fused ``v_dot4_i32_i8`` GEMV for ``M <= 8``, fused
+    Gluon LDS WMMA for ``M = 9..512``, and chunked scratch-decoded ConvRot INT8
+    GEMM above ``512``). On other targets, small-batch inference (``M <= 4``) and
+    all batch sizes without an optimized ConvRot INT8 W8A8 backend (such as CPU or
+    NVIDIA SM70) use continuous block-scaled accumulation without per-weight INT8
+    rounding, while larger batches execute prescaled rounded INT8 W8A8.
+    ``dequantize()`` always returns continuous block-scaled weights without
+    per-weight INT8 rounding. Wrapping and inference never issue host readbacks or
+    synchronizations.
     """
 
     _format_name: ClassVar[str] = "ConvRot Trellis"

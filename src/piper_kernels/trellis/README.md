@@ -76,32 +76,35 @@ and bytes `[code_bytes, code_bytes + 3]` duplicate bytes `[0, 3]` so every
    `bitcast_f32((c << 19) + ((127 - 15) << 23))`, all 256 byte values finite). Execution
    uses one of two exact paths:
 
-   - **Continuous block-scaled accumulation** (small-batch linear A16 with `M <= 4`,
-     all batches on targets without an optimized ConvRot INT8 W8A8 backend such as CPU
-     or SM70, MoE A16, and `ConvRotTrellisTensor.dequantize()`): skips per-weight
-     INT8 rounding and accumulates `x_t · n_t` per block before multiplying once
-     by `fp32(M_b)` and applying `scale`. On eligible uniform NVIDIA SM12x workloads
-     with 16-bit inputs (`fp16`/`bf16`, `block_size` in `(64, 128, 192, 256)`),
-     linear A16 GEMV (`M <= 4`) runs a zero-SMEM Gluon `FP16x2` kernel using
-     warp-cooperative `shfl.sync.idx.b32` bitstream decode, `dp4a.u32.u32` `0x6400`
-     unbiasing, `fma.rn.f16x2` inner products over packed `x` (`uint64`), 1-subtile/pair
-     bitstream prefetch, and Split-K reduction when beneficial. On AMD RDNA4
-     (`gfx1200`/`gfx1201`) with 16-bit inputs (`fp16`/`bf16`, `block_size >= 16` and
-     `block_size % 4 == 0`), linear A16 GEMV (`M <= 4`) and MoE A16 (`m1` and
-     `batched`, uniform and variable-row) use packed `FP16x2` `0x6400` decoding
-     (`v_sad_u8` + `v_pk_add_f16` + `v_dot2_f32_f16`) with per-block exponent
-     normalization (fusing FP16 block packing after activation/rotation on eligible
-     `down` projections).
-   - **Prescaled rounded INT8** (large-batch W8A8 linear with an INT8 backend at
-     `M >= 5`, MoE prefill, and `ConvRotTrellisTensor.transcode_into(ConvRotInt8Tensor)`):
+   - **Continuous block-scaled accumulation** (non-RDNA4 small-batch linear A16 with
+     `M <= 4`, direct `linear_a16(...)`, all batches on targets without an optimized
+     ConvRot INT8 W8A8 backend such as CPU or SM70, non-RDNA4 MoE A16, and
+     `ConvRotTrellisTensor.dequantize()`): skips per-weight INT8 rounding and
+     accumulates `x_t · n_t` per block before multiplying once by `fp32(M_b)` and
+     applying `scale`. On eligible uniform NVIDIA SM12x workloads with 16-bit inputs
+     (`fp16`/`bf16`, `block_size` in `(64, 128, 192, 256)`), linear A16 GEMV
+     (`M <= 4`) runs a zero-SMEM Gluon `FP16x2` kernel using warp-cooperative
+     `shfl.sync.idx.b32` bitstream decode, `dp4a.u32.u32` `0x6400` unbiasing,
+     `fma.rn.f16x2` inner products over packed `x` (`uint64`), 1-subtile/pair
+     bitstream prefetch, and Split-K reduction when beneficial.
+   - **Prescaled rounded INT8** (all batch sizes on AMD RDNA4, large-batch W8A8 linear
+     with an INT8 backend at `M >= 5`, MoE prefill, and
+     `ConvRotTrellisTensor.transcode_into(ConvRotInt8Tensor)`):
      `q_t = clamp(round_half_even(fp32(n_t) · fp32(M_b)), -127, 127)` in
-     the rotated basis, as for any ConvRot INT8 weight. On eligible uniform NVIDIA
-     SM12x workloads (`M = 5..256` with `block_size == 256` and `M = 5..128` with
-     `block_size` in `(64, 128, 192)`) and eligible AMD RDNA4 workloads (`M = 5..512` in
-     linear or `avg_m <= 512` in MoE prefill, `block_size % 64 == 0`, both uniform and
-     4-byte-aligned variable-row bitstreams), fused Gluon W8A8 tensor-core kernels decode
-     directly into shared memory without a scratch INT8 materialization pass while
-     remaining bit-exact with `ConvRotInt8` (SM12x uses single-FMA `0x4b3ffe02` `dp4a` +
+     the rotated basis, as for any ConvRot INT8 weight. On AMD RDNA4
+     (`gfx1200`/`gfx1201`), low-`M` linear (`M = 1..8`, or `M = 1..4` for `N >= K`
+     variable-row projections with `block_size % 64 == 0`) and MoE decode/batched
+     (`avg_m <= 8`, uniform and variable-row 2-D/1-D `slot_offsets`, `fp16`/`bf16`/`fp32`,
+     `block_size >= 16` and `% 4 == 0`) run a fused INT8 `v_dot4_i32_i8` W8A8 GEMV
+     using `v_sad_u8` (`0x4b3ffe02` magic-float bias) + `fma` + `clamp` + `v_perm_b32`
+     packing with `global_load_b64` and zero spills (switching `variable_rows` blocks
+     `> 128` to 2 wave32 warps to halve per-lane VGPRs). Above that threshold (linear
+     up to `M = 512`, MoE `avg_m = 9..512`, `block_size % 64 == 0`, uniform and
+     4-byte-aligned variable-row) and on eligible uniform NVIDIA SM12x workloads
+     (`M = 5..256` with `block_size == 256` and `M = 5..128` with `block_size` in
+     `(64, 128, 192)`), fused Gluon W8A8 tensor-core kernels decode directly into
+     shared memory without a scratch INT8 materialization pass while remaining
+     bit-exact with `ConvRotInt8` (SM12x uses single-FMA `0x4b3ffe02` `dp4a` +
      warp-cooperative `shfl.sync.idx.b32` single-load decoding into
      `cp.async`-pipelined SMEM for `mma.sync.aligned.m16n8k32` with 2-stage
      pipelining across all supported block sizes `64, 128, 192, 256` up to `6` bpw
