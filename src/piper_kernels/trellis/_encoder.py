@@ -10,7 +10,7 @@ against the format's exact fixed-point INT8 decode ``q = (n * m_b + 128) >> 8``
    ``m · s_c0`` (INT8 error plus trellis error at snapped ``m_b in [1, 63]``) to
    fix the row scale ``p2`` and initial uint8 ``block_scales`` code.
 2. **Coarse cost check:** one cost-only ``FP16x2`` Viterbi pass (``COST_ONLY``,
-   no backpointers or traceback) at ``L_coarse`` (14 for ``k <= 10``, 16 for
+   no backpointers or traceback) at ``L_coarse`` (12 for ``k <= 10``, 14 for
    ``k in {11, 12}``) over the 5 nearest ``m_b`` codes (``radius=2``) picks each
    block's winning ``m_b`` against actual V=2 chained-1MAD trellis dynamics.
 3. **Final L=18 pass & ``m_b`` refit:** QTIP Algorithm 4's wrap overlap over
@@ -56,7 +56,7 @@ _SCALE_REFIT_RADIUS = 8
 _ROW_MULTIPLIERS = tuple(2.0 ** (i / 16) for i in range(-4, 25))
 """Row-scale candidates ``m · s_c0``: 29 values in 4.4% steps from 0.84 to 2.83."""
 _MAX_CHUNK_WEIGHTS = 1 << 24
-_MAX_LDLQ_CHUNK_ROWS = 4096
+_MAX_LDLQ_CHUNK_ROWS = 16384
 _MAX_LDLQ_CHUNK_WEIGHTS = 1 << 27
 
 _MIN_SCALE_TL = tl.constexpr(_MIN_SCALE)
@@ -282,8 +282,8 @@ def _search_and_refit_blocks(
     )
     w_rev_h = w_norm_h.flip(1).contiguous()
 
-    # 2. Cost-only coarse block-scale refinement (L_coarse in {14, 16} so >= 4 overlap bits).
-    coarse_bits = 14 if max(widths) <= 10 else 16
+    # 2. Cost-only coarse block-scale refinement (L_coarse in {12, 14} so >= 2 overlap bits).
+    coarse_bits = 12 if max(widths) <= 10 else 14
     cand_codes = _compute_scale_window(block_codes, _SCALE_SEARCH_RADIUS)
     num_cands = cand_codes.shape[1]
     costs_coarse = run_viterbi(
@@ -295,9 +295,10 @@ def _search_and_refit_blocks(
     ).view(num_cands, num_blocks)
     block_codes = cand_codes.gather(1, costs_coarse.argmin(0)[:, None]).squeeze(1).contiguous()
 
-    # 3. L=18 wrap overlap, constrained L=18 V=2 walk, and fused fixed-point refit.
+    # 3. L=18 wrap overlap (rate-adaptive span: 24 steps at k<=6 down to 12 at k=12),
+    #    constrained L=18 V=2 walk, and fused fixed-point refit.
     half = num_steps // 2
-    span = min(_OVERLAP_WINDOW, half)
+    span = min(half, max(12, min(_OVERLAP_WINDOW, 144 // min(widths))))
     rolled_widths = viterbi_widths[-half:] + viterbi_widths[:-half]
     ov_widths = rolled_widths[half - span : half + span]
     ov_w_h = w_rev_h.roll(half, 1)[:, half - span : half + span, :].contiguous()

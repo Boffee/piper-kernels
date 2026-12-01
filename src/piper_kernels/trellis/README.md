@@ -132,10 +132,13 @@ unrounded FP32 weight path).
     tier (no `tier=0/1/2` or `needs_w2` branches).
 - **NVIDIA SM12x (`sm120`/`sm121`) — Complete & verified on RTX 5090 (`sm120`):**
   - *Persistent FP16×2 V=2 L=18 Viterbi encoder* ([`_nvidia/gluon_forward.py`](_nvidia/gluon_forward.py)):
-    dual-regime persistent kernel (in-place SMEM with `uint16` packed backpointers for
-    `L = 18, min_k ∈ {4, 5}`; ping-pong SMEM with `CHUNK = 8` tiling, `SHIFT` SMEM-load
-    deduplication, and `uint32` packed backpointers for `L = 18, min_k >= 6` and coarse
-    `L ∈ {14, 16}`), bucket-packed directly by the 63 non-zero `m_b = code & 63` values.
+    unified state-major `[2, CAP, PAIRS]` ping-pong kernel with `v4.u32` (128-bit) state
+    loads/stores, `i`-outer / `p`-inner decode amortization (`4` or `12` pairs/CTA selected
+    by batch size), 9-op `dp4a`/`prmt` Fix8+Rnd decode PTX, fused `fma` argmin and warm-up
+    cost PTX, and tight `uint8`/`uint16`/`uint32` backpointers — running in SMEM
+    (`L - min_k <= 10`: `L = 18, min_k >= 8` and coarse `L ∈ {12, 14}`) or zero-SMEM
+    persistent L2 (`L - min_k >= 11`: `L = 18, min_k ∈ {4..7}`), bucket-packed directly by
+    the 63 non-zero `m_b = code & 63` values.
   - *Zero-SMEM Gluon `shfl.sync` + `dp4a.s32.s32` W8A8 GEMV*
     ([`_nvidia/gemv_w8a8.py`](_nvidia/gemv_w8a8.py),
     [`linear/convrot/trellis/_nvidia/gemv_w8a8.py`](../linear/convrot/trellis/_nvidia/gemv_w8a8.py),

@@ -21,6 +21,15 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- `piper_kernels.trellis` (NVIDIA CUDA): accelerated Trellis v4 (`V = 2, L = 18`) encoding
+  (`TrellisStorage.from_hp`) by 1.4×–2.2× on SM120 across both data-free and Block-LDLQ
+  workloads with zero register spills and negligible SQNR delta (`<= 0.01 dB`), using a
+  unified state-major `v4.u32` SMEM / zero-SMEM persistent L2 FP16×2 Viterbi forward with
+  9-op `dp4a`/`prmt` Fix8+Rnd decode PTX, batch-adaptive CTA packing, tighter backpointer
+  widths, `L_coarse ∈ {12, 14}` coarse scale search, rate-adaptive wrap overlap, and larger
+  Block-LDLQ row chunks. Verified live on NVIDIA GeForce RTX 5090 (`sm120`) and CPU/`meta`;
+  non-SM120 CUDA GPUs (`sm80`–`sm90`) were not exercised locally.
+
 - **Breaking:** `piper_kernels.trellis`, `piper_kernels.weights`,
   `piper_kernels.linear.convrot.trellis`, and `piper_kernels.moe`: redesigned the Trellis
   wire format to v4 (`V = 2, L = 18`, chained 24-bit zero-increment hash, guard-free

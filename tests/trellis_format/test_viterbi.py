@@ -107,13 +107,44 @@ def test_viterbi_coarse_cost_only_matches_oracle(name: str) -> None:
     if not gluon.supports_device(torch.device("cuda")):
         pytest.skip("this GPU or Triton release does not run the Trellis v4 persistent forward")
     widths = _WIDTHS[name]
-    state_bits = 14 if max(widths) <= 10 else 16
+    state_bits = 12 if max(widths) <= 10 else 14
     w_norm_h, scale_codes = _make_inputs(widths, seed=100 + list(_WIDTHS).index(name))
     got = gluon.run_viterbi(state_bits, widths, w_norm_h, scale_codes, cost_only=True)
     expected = _pytorch_viterbi_v2_fp16(
         state_bits, widths, w_norm_h, scale_codes, None, cost_only=True
     )
     assert torch.equal(got, expected)
+
+
+@pytest.mark.gpu
+@_nvidia
+@pytest.mark.parametrize(
+    "widths", [(4, 4), (6, 6), (8, 8), (12, 12)], ids=["k4_l2", "k6_l2", "k8_smem", "k12_smem"]
+)
+def test_viterbi_large_batch_matches_small_batch(widths: tuple[int, ...]) -> None:
+    """Exercise the wide-CTA (PAIRS=12) dispatch regime and L2 cost-only oracle."""
+    gluon = _gluon()
+    if not gluon.supports_device(torch.device("cuda")):
+        pytest.skip("this GPU or Triton release does not run the Trellis v4 persistent forward")
+    gen = torch.Generator(device="cuda").manual_seed(999 + widths[0])
+    # Large enough to exceed the PAIRS=12 threshold even on high-SM GPUs (e.g. 170-SM SM120).
+    large_n = 16384
+    w_base = (
+        torch.randn(16, len(widths), 2, generator=gen, device="cuda") * 2.5 * gluon.FP16_SCALE
+    ).to(torch.float16)
+    mb_base = torch.tensor([12, 24, 40, 63], dtype=torch.uint8, device="cuda").repeat(4)
+    w_big = w_base.repeat(large_n // 16, 1, 1).contiguous()
+    mb_big = mb_base.repeat(large_n // 16).contiguous()
+
+    expected_cost = _pytorch_viterbi_v2_fp16(18, widths, w_base, mb_base, None, cost_only=True)
+    got_cost = gluon.run_viterbi(18, widths, w_big, mb_big, cost_only=True)
+    ref_cost = gluon.run_viterbi(18, widths, w_base, mb_base, cost_only=True)
+    assert torch.equal(ref_cost, expected_cost)
+    assert torch.equal(got_cost, ref_cost.repeat(large_n // 16))
+
+    got_walk = gluon.run_viterbi(18, widths, w_big, mb_big, cost_only=False)
+    ref_walk = gluon.run_viterbi(18, widths, w_base, mb_base, cost_only=False)
+    assert torch.equal(got_walk, ref_walk.repeat(large_n // 16, 1))
 
 
 @pytest.mark.gpu
