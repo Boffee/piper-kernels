@@ -758,3 +758,22 @@ def test_amd_wide_k_compile_cudagraph_and_end_to_end_linear(monkeypatch):
     torch.testing.assert_close(
         actual_static_out, expected_static_out, rtol=2 * torch.finfo(torch.bfloat16).eps, atol=1e-5
     )
+
+
+@pytest.mark.gpu
+@_gpu
+@pytest.mark.parametrize("static", [False, True])
+def test_amd_wide_k_large_magnitude_avoids_intermediate_overflow(static):
+    ensure_convrot_int8_linear_ops()
+    stream_rows = _device_streaming_rows()
+    input_scale = torch.tensor(1e36, device="cuda", dtype=torch.float32) if static else None
+    # Cover both small-batch Split-K (rows=2) and large-batch Streaming-K (rows=stream_rows).
+    for rows in (2, stream_rows):
+        value = torch.full((rows, 18944), 1e38, dtype=torch.bfloat16, device="cuda")
+        actual_q, actual_s = torch.ops.piper_kernels.convrot_int8_prepare_input(
+            value, 256, None, input_scale
+        )
+        expected_q, expected_s = reference.prepare_input(value, 256, input_scale)
+        assert actual_s.isfinite().all()
+        assert torch.equal(actual_q, expected_q)
+        assert torch.equal(actual_s, expected_s)

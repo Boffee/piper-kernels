@@ -283,7 +283,6 @@ def _assert_amd_split_k_compiles_without_spills(
         ),
         "block_k": 1024,
         "group_size": 256,
-        "inverse_sqrt_group": 256**-0.5,
         "activation_fn": activation,
         "accelerator_backend": "hip",
         "up_first": up_first,
@@ -367,7 +366,6 @@ def _assert_amd_streaming_rows_compiles_without_spills(
             constexprs={
                 "block_k": 2048,
                 "group_size": 256,
-                "inverse_sqrt_group": 256**-0.5,
                 "activation_fn": activation,
                 "accelerator_backend": "hip",
                 "up_first": up_first,

@@ -413,7 +413,6 @@ def rotate_quantize_split_k_kernel(
     num_tiles,
     block_k: tl.constexpr,
     group_size: tl.constexpr,
-    inverse_sqrt_group: tl.constexpr,
     activation_fn: tl.constexpr,
     accelerator_backend: tl.constexpr,
     up_first: tl.constexpr = False,
@@ -436,10 +435,11 @@ def rotate_quantize_split_k_kernel(
         chunk_offsets,
         block_k,
         group_size,
-        inverse_sqrt_group,
+        1.0,
         activation_fn,
         accelerator_backend,
         up_first,
+        normalize_per_stage=True,
     )
     offsets = chunk_start + chunk_offsets
     valid = offsets < row_width
@@ -510,7 +510,6 @@ def rotate_quantize_streaming_rows_kernel(
     row_width,
     block_k: tl.constexpr,
     group_size: tl.constexpr,
-    inverse_sqrt_group: tl.constexpr,
     activation_fn: tl.constexpr,
     accelerator_backend: tl.constexpr,
     up_first: tl.constexpr = False,
@@ -534,10 +533,11 @@ def rotate_quantize_streaming_rows_kernel(
             chunk_offsets,
             block_k,
             group_size,
-            inverse_sqrt_group,
+            1.0,
             activation_fn,
             accelerator_backend,
             up_first,
+            normalize_per_stage=True,
         )
         row_amax = tl.maximum(row_amax, tl.max(tl.abs(values), axis=0))
 
@@ -557,10 +557,11 @@ def rotate_quantize_streaming_rows_kernel(
             chunk_offsets,
             block_k,
             group_size,
-            inverse_sqrt_group,
+            1.0,
             activation_fn,
             accelerator_backend,
             up_first,
+            normalize_per_stage=True,
         )
         offsets = chunk_start + chunk_offsets
         valid = offsets < row_width
@@ -607,7 +608,6 @@ def split_rotate_quantize_input(
                 num_tiles,
                 block_k=_SPLIT_K_BLOCK_K,
                 group_size=group_size,
-                inverse_sqrt_group=group_size**-0.5,
                 activation_fn=activation_fn,
                 accelerator_backend=resolved.backend,
                 up_first=up_first,
@@ -625,7 +625,6 @@ def split_rotate_quantize_input(
                 k,
                 block_k=_STREAMING_K_BLOCK_K,
                 group_size=group_size,
-                inverse_sqrt_group=group_size**-0.5,
                 activation_fn=activation_fn,
                 accelerator_backend=resolved.backend,
                 up_first=up_first,
@@ -653,7 +652,6 @@ def split_rotate_quantize_input(
                 num_tiles,
                 block_k=_SPLIT_K_BLOCK_K,
                 group_size=group_size,
-                inverse_sqrt_group=group_size**-0.5,
                 activation_fn=activation_fn,
                 accelerator_backend=resolved.backend,
                 up_first=up_first,
