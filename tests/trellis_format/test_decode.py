@@ -156,19 +156,26 @@ def test_little_endian_wrap_guard_bytes_semantics() -> None:
     )
 
 
+def _row_offsets_from_widths(widths: list[int]) -> torch.Tensor:
+    offsets = [0]
+    for width in widths:
+        offsets.append(offsets[-1] + width)
+    return torch.tensor(offsets, dtype=torch.int32)
+
+
 def _random_variable_storage(
     block_size: int, widths: list[int], blocks_per_row: int, seed: int
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     generator = torch.Generator().manual_seed(seed)
     rows = len(widths)
-    row_widths = torch.tensor(widths, dtype=torch.uint8)
-    total_bytes = blocks_per_row * sum(widths)
+    row_offsets = _row_offsets_from_widths(widths)
+    total_bytes = blocks_per_row * int(row_offsets[-1].item())
     bitstreams = torch.randint(0, 256, (total_bytes,), dtype=torch.uint8, generator=generator)
     codes = torch.randint(0, 256, (rows, blocks_per_row), dtype=torch.uint8, generator=generator)
     # Validate row widths through TrellisLayout on host to catch fixture typos.
     for width in widths:
         TrellisLayout.from_storage(block_size, width)
-    return bitstreams, codes, row_widths
+    return bitstreams, codes, row_offsets
 
 
 @pytest.mark.gpu
@@ -196,7 +203,7 @@ def test_triton_variable_rows_matches_reference(
         decode_variable_rows_int8_out,
     )
 
-    bitstreams, scales, row_widths = _random_variable_storage(
+    bitstreams, scales, row_offsets = _random_variable_storage(
         block_size, widths, blocks_per_row, seed=block_size + len(widths)
     )
     values = torch.empty(len(widths), blocks_per_row * block_size, dtype=torch.int8, device="cuda")
@@ -207,34 +214,36 @@ def test_triton_variable_rows_matches_reference(
     decode_variable_rows_int8_out(
         bitstreams.cuda(),
         scales.cuda(),
-        row_widths.cuda(),
+        row_offsets.cuda(),
         block_size,
         values,
     )
     decode_variable_rows_fp32_out(
         bitstreams.cuda(),
         scales.cuda(),
-        row_widths.cuda(),
+        row_offsets.cuda(),
         block_size,
         fp32_values,
     )
 
     expected = trellis_reference.decode_variable_rows_reference(
-        bitstreams, scales, row_widths, block_size
+        bitstreams, scales, row_offsets, block_size
     )
     assert torch.equal(values.cpu(), expected)
     expected_fp32 = trellis_reference.decode_variable_rows_reference(
-        bitstreams, scales, row_widths, block_size, round_int8=False
+        bitstreams, scales, row_offsets, block_size, round_int8=False
     )
     torch.testing.assert_close(fp32_values.cpu(), expected_fp32, rtol=0, atol=0)
 
 
 def test_variable_rows_reference_handles_strided_and_rejects_bad_shapes() -> None:
-    bitstreams, scales, row_widths = _random_variable_storage(256, [68, 144, 196], 2, seed=17)
+    bitstreams, scales, row_offsets = _random_variable_storage(256, [68, 144, 196], 2, seed=17)
     strided = torch.stack((bitstreams, bitstreams), dim=1)[:, 0]
-    expected = trellis_reference.decode_variable_rows_reference(bitstreams, scales, row_widths, 256)
+    expected = trellis_reference.decode_variable_rows_reference(
+        bitstreams, scales, row_offsets, 256
+    )
     assert torch.equal(
-        trellis_reference.decode_variable_rows_reference(strided, scales, row_widths, 256),
+        trellis_reference.decode_variable_rows_reference(strided, scales, row_offsets, 256),
         expected,
     )
 
@@ -248,16 +257,16 @@ def test_variable_rows_reference_handles_strided_and_rejects_bad_shapes() -> Non
     )
     assert torch.equal(
         trellis_reference.decode_variable_rows_reference(
-            packed, scales, row_widths, 256, base_offset=torch.tensor(pad, dtype=torch.int64)
+            packed, scales, row_offsets, 256, base_offset=torch.tensor(pad, dtype=torch.int64)
         ),
         expected,
     )
     zero_expected = trellis_reference.decode_variable_rows_reference(
-        torch.empty((0,), dtype=torch.uint8), scales, row_widths, 256
+        torch.empty((0,), dtype=torch.uint8), scales, row_offsets, 256
     )
     assert torch.equal(
         trellis_reference.decode_variable_rows_reference(
-            bitstreams, scales, row_widths, 256, base_offset=torch.tensor(-5, dtype=torch.int64)
+            bitstreams, scales, row_offsets, 256, base_offset=torch.tensor(-5, dtype=torch.int64)
         ),
         zero_expected,
     )
@@ -265,17 +274,17 @@ def test_variable_rows_reference_handles_strided_and_rejects_bad_shapes() -> Non
         trellis_reference.decode_variable_rows_reference(
             bitstreams,
             scales,
-            row_widths,
+            row_offsets,
             256,
             base_offset=torch.tensor(bitstreams.numel() + 7, dtype=torch.int64),
         ),
         zero_expected,
     )
     with pytest.raises(ValueError, match="invalid variable-row trellis reference input shapes"):
-        trellis_reference.decode_variable_rows_reference(bitstreams, scales, row_widths[:1], 256)
+        trellis_reference.decode_variable_rows_reference(bitstreams, scales, row_offsets[:2], 256)
     with pytest.raises(ValueError, match="base_offset must be a 0-D tensor"):
         trellis_reference.decode_variable_rows_reference(
-            bitstreams, scales, row_widths, 256, base_offset=torch.tensor([0], dtype=torch.int64)
+            bitstreams, scales, row_offsets, 256, base_offset=torch.tensor([0], dtype=torch.int64)
         )
 
 
@@ -293,11 +302,11 @@ def test_triton_variable_rows_bounds_clamp_handles_truncated_bitstreams(
 
     bitstreams = torch.arange(1, 1 + num_bytes, dtype=torch.uint8, device="cuda")
     scales = torch.full((1, 1), 0xC0, dtype=torch.uint8, device="cuda")
-    row_widths = torch.tensor([width], dtype=torch.uint8, device="cuda")
+    row_offsets = torch.tensor([0, width], dtype=torch.int32, device="cuda")
     values = torch.empty(1, block_size, dtype=torch.int8, device="cuda")
 
-    decode_variable_rows_int8_out(bitstreams, scales, row_widths, block_size, values)
+    decode_variable_rows_int8_out(bitstreams, scales, row_offsets, block_size, values)
     expected = trellis_reference.decode_variable_rows_reference(
-        bitstreams.cpu(), scales.cpu(), row_widths.cpu(), block_size
+        bitstreams.cpu(), scales.cpu(), row_offsets.cpu(), block_size
     )
     assert torch.equal(values.cpu(), expected)

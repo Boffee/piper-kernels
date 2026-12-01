@@ -5,6 +5,29 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ## [Unreleased]
 
+### Added
+
+- `piper_kernels.linear.convrot.trellis` and `piper_kernels.moe` (AMD RDNA4): unified and
+  extended fused Gluon LDS W8A8 WMMA execution (`gfx1200`/`gfx1201`) across both uniform
+  and variable-rate Trellis weights up to `M = 512` (linear) and `avg_m = 512` (MoE
+  prefill, 2-D and 1-D `slot_offsets`) with zero-spill 1-stage VGPR-prefetched pipelining,
+  `global_load_b64` / `global_load_b128` vectorization, CTA-level 3-tier rate dispatch,
+  upgraded variable-rate FP16×2 A16 GEMV, and 32-bit 3-word RDNA4 standalone decode while
+  keeping bit-exact `ConvRotInt8` W8A8 parity. Verified live on dual AMD Radeon RX 9070 XT
+  (`gfx1201`, single-GPU and non-current-device multi-GPU, `torch.compile`, and CUDA Graph
+  capture/replay), CPU/`meta`, and offline zero-spill compilation (`gfx1200`/`gfx1201`,
+  `sm120`/`sm121`); live NVIDIA CUDA, live `gfx1200`, non-RDNA4 AMD GPUs, multi-GPU NCCL,
+  and Windows remain unexercised locally.
+
+### Changed
+
+- **Breaking:** `piper_kernels.trellis`, `piper_kernels.weights`,
+  `piper_kernels.linear.convrot.trellis`, and `piper_kernels.moe`: replaced variable-row
+  Trellis `row_widths` (`uint8 [out]` / `[num_slots, out]`) with slice-invariant cumulative
+  `row_offsets` (`int32 [out + 1]` / `[num_slots, out + 1]`), eliminating runtime prefix-sum
+  kernel launches across linear, MoE, and standalone decode while preserving zero-copy
+  `row_slice_plan` slicing.
+
 ## [0.9.0rc2] - 2026-11-29
 
 ### Added

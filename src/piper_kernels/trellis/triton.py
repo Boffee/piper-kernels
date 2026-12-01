@@ -22,7 +22,12 @@ from piper_kernels._triton.primitives import splitk_tile_bounds
 from piper_kernels._triton.runtime import device_context
 from piper_kernels._triton.targets import GFX120X_ARCHITECTURES, AcceleratorTarget
 
-from ._amd.isa import packed32_u24_sad_4_numerators_i32, u24_sad_lcg_numerator_i32
+from ._amd.isa import (
+    pack_4_scaled_int8_u32,
+    packed32_u24_sad_4_numerators_3word_i32,
+    packed32_u24_sad_4_numerators_i32,
+    u24_sad_lcg_numerator_i32,
+)
 from ._layout import (
     CODE_OFFSET,
     LCG_INCREMENT,
@@ -165,6 +170,7 @@ def _decode_words_4(
     ptr_aligned: tl.constexpr,
     evict_first: tl.constexpr = False,
     uniform_aligned: tl.constexpr = False,
+    sbit3=None,
 ):
     """Load LE uint32 words covering a 4-step group and return ``(w0, w1, w2, bit_bias)``."""
     tail_word = 0
@@ -204,8 +210,9 @@ def _decode_words_4(
             has_tail_bytes, ptr_aligned, evict_first=evict_first,
         )  # fmt: skip
     if needs_w2:
+        w2_valid = valid if sbit3 is None else (valid & ((bit_bias + sbit3) > 48))
         w2 = _load_u32_word(
-            u32_ptr, byte_ptr, w0_idx + 2, full_words, limit_bytes, valid, tail_word,
+            u32_ptr, byte_ptr, w0_idx + 2, full_words, limit_bytes, w2_valid, tail_word,
             has_tail_bytes, ptr_aligned, evict_first=evict_first,
         )  # fmt: skip
     else:
@@ -227,10 +234,15 @@ def _decode_nums_from_words(
     use_sad_u8: tl.constexpr = False,
 ):
     """Extract 4 16-bit LE states from ``w0, w1[, w2]`` and return float32 numerators."""
-    if use_sad_u8 and not needs_w2:
-        n0, n1, n2, n3 = packed32_u24_sad_4_numerators_i32(
-            w0, w1, rel0, rel1 - rel0, rel2 - rel0, rel3 - rel0
-        )
+    if use_sad_u8:
+        if not needs_w2:
+            n0, n1, n2, n3 = packed32_u24_sad_4_numerators_i32(
+                w0, w1, rel0, rel1 - rel0, rel2 - rel0, rel3 - rel0
+            )
+        else:
+            n0, n1, n2, n3 = packed32_u24_sad_4_numerators_3word_i32(
+                w0, w1, w2, rel0, rel1 - rel0, rel2 - rel0, rel3
+            )
         return n0.to(tl.float32), n1.to(tl.float32), n2.to(tl.float32), n3.to(tl.float32)
     if use_dp4a and not needs_w2:
         n0, n1, n2, n3 = packed32_dp4a_4_numerators_i32(
@@ -276,7 +288,7 @@ def _decode_group_4_nums(
     w0, w1, w2, bit_bias = _decode_words_4(
         u32_ptr, byte_ptr, base_byte, first_byte, full_words, limit_bytes, valid,
         needs_w2=needs_w2, has_tail_bytes=has_tail_bytes, ptr_aligned=ptr_aligned,
-        evict_first=evict_first, uniform_aligned=uniform_aligned,
+        evict_first=evict_first, uniform_aligned=uniform_aligned, sbit3=sbit3,
     )  # fmt: skip
     return _decode_nums_from_words(
         w0, w1, w2, bit_bias + sbit0, bit_bias + sbit1, bit_bias + sbit2, bit_bias + sbit3,
@@ -589,7 +601,6 @@ def gemv_accumulate_k_blocks(
 
 @triton.jit
 def _resolve_decode_addresses(
-    row_widths,
     row_offsets,
     slot_offsets_ptr,
     blocks,
@@ -598,6 +609,8 @@ def _resolve_decode_addresses(
     denom,
     rows_per_slot,
     slot_bytes,
+    row_start,
+    row_offsets_stride,
     block_mask,
     has_slot_offsets: tl.constexpr,
     per_slot_2d: tl.constexpr,
@@ -605,19 +618,31 @@ def _resolve_decode_addresses(
     """Resolve variable-row block base offsets, byte bounds, and step widths."""
     row = blocks // blocks_per_row
     block_in_row = blocks - row * blocks_per_row
-    width = tl.load(row_widths + row, mask=block_mask, other=0).to(tl.int32)
-    row_offset = tl.load(row_offsets + row, mask=block_mask, other=0).to(tl.int64)
-    within_slot = row_offset * blocks_per_row + block_in_row.to(tl.int64) * width.to(tl.int64)
-    if per_slot_2d:
+    if per_slot_2d or has_slot_offsets:
         local_slot = row // rows_per_slot
+        local_row = row - local_slot * rows_per_slot
+        slot_off_base = local_slot * row_offsets_stride
+        off_idx = slot_off_base + local_row + row_start
+    else:
+        local_slot = row * 0
+        slot_off_base = row * 0
+        off_idx = row + row_start
+    base_off = tl.load(row_offsets + slot_off_base, mask=block_mask, other=0).to(tl.int64)
+    row_offset = tl.load(row_offsets + off_idx, mask=block_mask, other=0).to(tl.int64)
+    row_next = tl.load(row_offsets + off_idx + 1, mask=block_mask, other=0).to(tl.int64)
+    rel_offset = row_offset - base_off
+    width = (row_next - row_offset).to(tl.int32)
+    safe_row_offset = tl.maximum(rel_offset, 0)
+    within_slot = safe_row_offset * blocks_per_row + block_in_row.to(tl.int64) * width.to(tl.int64)
+    valid_row = block_mask & (rel_offset >= 0) & (width > _WRAP_GUARD_BYTES)
+    if per_slot_2d:
         slot_base = local_slot.to(tl.int64) * tl.full((), slot_bytes, tl.int64)
         base_bytes = (slot_base + within_slot)[:, None]
         limit_bytes = tl.minimum(
             slot_base + tl.full((), slot_bytes, tl.int64), bitstreams_bytes.to(tl.int64)
         )[:, None]
-        valid_base = block_mask & (width > _WRAP_GUARD_BYTES)
+        valid_base = valid_row
     elif has_slot_offsets:
-        local_slot = row // rows_per_slot
         raw_slot_base = tl.load(slot_offsets_ptr + local_slot, mask=block_mask, other=0).to(
             tl.int64
         )
@@ -625,11 +650,11 @@ def _resolve_decode_addresses(
         slot_base = tl.where(valid_s, raw_slot_base, 0)
         base_bytes = (slot_base + within_slot)[:, None]
         limit_bytes = bitstreams_bytes.to(tl.int64)
-        valid_base = block_mask & valid_s & (width > _WRAP_GUARD_BYTES)
+        valid_base = valid_row & valid_s
     else:
         base_bytes = within_slot[:, None]
         limit_bytes = bitstreams_bytes.to(tl.int64)
-        valid_base = block_mask & (width > _WRAP_GUARD_BYTES)
+        valid_base = valid_row
     eff_code_bits = tl.maximum(width - _WRAP_GUARD_BYTES, 0) * 8
     eff_step_bits = (eff_code_bits // denom)[:, None]
     eff_wide_steps = eff_code_bits[:, None] - eff_step_bits * denom
@@ -654,20 +679,24 @@ def _store_decoded_group(
     exact_pow2: tl.constexpr,
     q_u32_aligned: tl.constexpr,
     round_int8: tl.constexpr,
+    use_sad_u8: tl.constexpr = False,
 ):
     """Scale decoded 4-step numerators and store as packed INT8 or FP32."""
     v0, v1, v2, v3 = n0 * mult, n1 * mult, n2 * mult, n3 * mult
     if round_int8 and q_u32_aligned:
-        q0 = libdevice.rint(tl.clamp(v0, -127.0, 127.0)).to(tl.int8)
-        q1 = libdevice.rint(tl.clamp(v1, -127.0, 127.0)).to(tl.int8)
-        q2 = libdevice.rint(tl.clamp(v2, -127.0, 127.0)).to(tl.int8)
-        q3 = libdevice.rint(tl.clamp(v3, -127.0, 127.0)).to(tl.int8)
-        packed = (
-            q0.to(tl.uint8).to(tl.uint32)
-            | (q1.to(tl.uint8).to(tl.uint32) << 8)
-            | (q2.to(tl.uint8).to(tl.uint32) << 16)
-            | (q3.to(tl.uint8).to(tl.uint32) << 24)
-        )
+        if use_sad_u8:
+            packed = pack_4_scaled_int8_u32(v0, v1, v2, v3)
+        else:
+            q0 = libdevice.rint(tl.clamp(v0, -127.0, 127.0)).to(tl.int8)
+            q1 = libdevice.rint(tl.clamp(v1, -127.0, 127.0)).to(tl.int8)
+            q2 = libdevice.rint(tl.clamp(v2, -127.0, 127.0)).to(tl.int8)
+            q3 = libdevice.rint(tl.clamp(v3, -127.0, 127.0)).to(tl.int8)
+            packed = (
+                q0.to(tl.uint8).to(tl.uint32)
+                | (q1.to(tl.uint8).to(tl.uint32) << 8)
+                | (q2.to(tl.uint8).to(tl.uint32) << 16)
+                | (q3.to(tl.uint8).to(tl.uint32) << 24)
+            )
         q_u32_ptr = out_ptr.to(tl.pointer_type(tl.uint32))
         dst_u32 = blocks.to(tl.int64)[:, None] * (denom >> 2) + g[None, :]
         tl.store(q_u32_ptr + dst_u32, packed, mask=group_valid)
@@ -692,7 +721,6 @@ def _decode_blocks_le(
     bitstreams,
     block_scales,
     out_ptr,
-    row_widths,
     row_offsets,
     num_blocks,
     blocks_per_row,
@@ -705,6 +733,8 @@ def _decode_blocks_le(
     slot_offsets_ptr,
     rows_per_slot,
     slot_bytes,
+    row_start,
+    row_offsets_stride,
     tile_steps: tl.constexpr,
     tile_blocks: tl.constexpr,
     variable_rows: tl.constexpr,
@@ -740,9 +770,9 @@ def _decode_blocks_le(
     if variable_rows:
         base_bytes, limit_bytes, valid_base, eff_step_bits, eff_wide_steps = (
             _resolve_decode_addresses(
-                row_widths, row_offsets, slot_offsets_ptr, blocks, blocks_per_row,
-                bitstreams_bytes, denom, rows_per_slot, slot_bytes,
-                block_mask, has_slot_offsets, per_slot_2d,
+                row_offsets, slot_offsets_ptr, blocks, blocks_per_row,
+                bitstreams_bytes, denom, rows_per_slot, slot_bytes, row_start,
+                row_offsets_stride, block_mask, has_slot_offsets, per_slot_2d,
             )
         )  # fmt: skip
     else:
@@ -756,6 +786,9 @@ def _decode_blocks_le(
     sbit0 = _le_step_bit(
         first_step[None, :], eff_step_bits, eff_wide_steps, denom, block_size, exact_pow2
     )
+    sbit3 = _le_step_bit(
+        (first_step + 3)[None, :], eff_step_bits, eff_wide_steps, denom, block_size, exact_pow2
+    )
     first_byte = sbit0 >> 3
     decode_valid = (
         valid_base[:, None]
@@ -766,16 +799,13 @@ def _decode_blocks_le(
         bitstreams.to(tl.pointer_type(tl.uint32)), bitstreams, base_bytes, first_byte,
         limit_bytes >> 2, limit_bytes, decode_valid, needs_w2=needs_w2,
         has_tail_bytes=has_tail_bytes, ptr_aligned=ptr_aligned,
-        uniform_aligned=uniform_aligned,
+        uniform_aligned=uniform_aligned, sbit3=sbit3,
     )  # fmt: skip
     sbit1 = _le_step_bit(
         (first_step + 1)[None, :], eff_step_bits, eff_wide_steps, denom, block_size, exact_pow2
     )
     sbit2 = _le_step_bit(
         (first_step + 2)[None, :], eff_step_bits, eff_wide_steps, denom, block_size, exact_pow2
-    )
-    sbit3 = _le_step_bit(
-        (first_step + 3)[None, :], eff_step_bits, eff_wide_steps, denom, block_size, exact_pow2
     )
     n0, n1, n2, n3 = _decode_nums_from_words(
         w0, w1, w2, bit_bias + sbit0, bit_bias + sbit1, bit_bias + sbit2, bit_bias + sbit3,
@@ -790,7 +820,7 @@ def _decode_blocks_le(
     )
     _store_decoded_group(
         out_ptr, blocks, g, first_step, block_mask, group_valid, n0, n1, n2, n3, mult,
-        block_size, denom, exact_pow2, q_u32_aligned, round_int8,
+        block_size, denom, exact_pow2, q_u32_aligned, round_int8, use_sad_u8=use_sad_u8,
     )  # fmt: skip
 
 
@@ -803,13 +833,13 @@ def _decode_blocks_le(
         "step_bits",
         "num_wide_steps",
         "bytes_per_block",
+        "row_start",
     ]
 )
 def decode_int8_kernel(
     bitstreams,
     block_scales,
     qdata,
-    row_widths,
     row_offsets,
     num_blocks,
     blocks_per_row,
@@ -818,6 +848,7 @@ def decode_int8_kernel(
     step_bits,
     num_wide_steps,
     bytes_per_block,
+    row_start,
     tile_steps: tl.constexpr,
     tile_blocks: tl.constexpr,
     variable_rows: tl.constexpr,
@@ -832,13 +863,13 @@ def decode_int8_kernel(
 ):
     """Unified LE decode of uniform or variable-row trellis blocks into INT8 or FP32."""
     _decode_blocks_le(
-        bitstreams, block_scales, qdata, row_widths, row_offsets, num_blocks, blocks_per_row,
+        bitstreams, block_scales, qdata, row_offsets, num_blocks, blocks_per_row,
         bitstreams_bytes, block_size, step_bits, num_wide_steps, bytes_per_block, None, None, 0,
-        0, tile_steps=tile_steps, tile_blocks=tile_blocks, variable_rows=variable_rows,
-        exact_pow2=exact_pow2, filter_active=False, has_slot_offsets=False, per_slot_2d=False,
-        needs_w2=needs_w2, use_dp4a=use_dp4a, has_tail_bytes=has_tail_bytes,
-        ptr_aligned=ptr_aligned, q_u32_aligned=q_u32_aligned, round_int8=round_int8,
-        use_sad_u8=use_sad_u8,
+        0, row_start, 0, tile_steps=tile_steps, tile_blocks=tile_blocks,
+        variable_rows=variable_rows, exact_pow2=exact_pow2, filter_active=False,
+        has_slot_offsets=False, per_slot_2d=False, needs_w2=needs_w2, use_dp4a=use_dp4a,
+        has_tail_bytes=has_tail_bytes, ptr_aligned=ptr_aligned, q_u32_aligned=q_u32_aligned,
+        round_int8=round_int8, use_sad_u8=use_sad_u8,
     )  # fmt: skip
 
 
@@ -853,13 +884,14 @@ def decode_int8_kernel(
         "bytes_per_block",
         "rows_per_slot",
         "slot_bytes",
+        "row_start",
+        "row_offsets_stride",
     ]
 )
 def decode_slots_int8_kernel(
     bitstreams,
     block_scales,
     qdata,
-    row_widths,
     row_offsets,
     active_counts_ptr,
     slot_offsets_ptr,
@@ -872,6 +904,8 @@ def decode_slots_int8_kernel(
     bytes_per_block,
     rows_per_slot,
     slot_bytes,
+    row_start,
+    row_offsets_stride,
     tile_steps: tl.constexpr,
     tile_blocks: tl.constexpr,
     variable_rows: tl.constexpr,
@@ -888,14 +922,14 @@ def decode_slots_int8_kernel(
 ):
     """Unified LE decode of MoE slot-major uniform or variable-row trellis blocks into INT8."""
     _decode_blocks_le(
-        bitstreams, block_scales, qdata, row_widths, row_offsets, num_blocks, blocks_per_row,
+        bitstreams, block_scales, qdata, row_offsets, num_blocks, blocks_per_row,
         bitstreams_bytes, block_size, step_bits, num_wide_steps, bytes_per_block,
-        active_counts_ptr, slot_offsets_ptr, rows_per_slot, slot_bytes, tile_steps=tile_steps,
-        tile_blocks=tile_blocks, variable_rows=variable_rows, exact_pow2=exact_pow2,
-        filter_active=filter_active, has_slot_offsets=has_slot_offsets, per_slot_2d=per_slot_2d,
-        needs_w2=needs_w2, use_dp4a=use_dp4a, has_tail_bytes=has_tail_bytes,
-        ptr_aligned=ptr_aligned, q_u32_aligned=q_u32_aligned, round_int8=True,
-        use_sad_u8=use_sad_u8,
+        active_counts_ptr, slot_offsets_ptr, rows_per_slot, slot_bytes, row_start,
+        row_offsets_stride, tile_steps=tile_steps, tile_blocks=tile_blocks,
+        variable_rows=variable_rows, exact_pow2=exact_pow2, filter_active=filter_active,
+        has_slot_offsets=has_slot_offsets, per_slot_2d=per_slot_2d, needs_w2=needs_w2,
+        use_dp4a=use_dp4a, has_tail_bytes=has_tail_bytes, ptr_aligned=ptr_aligned,
+        q_u32_aligned=q_u32_aligned, round_int8=True, use_sad_u8=use_sad_u8,
     )  # fmt: skip
 
 
@@ -979,7 +1013,6 @@ def _launch_uniform_decode(
             block_scales,
             out,
             None,
-            None,
             num_blocks,
             0,
             bitstreams.numel(),
@@ -987,6 +1020,7 @@ def _launch_uniform_decode(
             layout.step_bits,
             layout.num_wide_steps,
             layout.bytes_per_block,
+            0,
             tile_steps=tile_steps,
             tile_blocks=_BLOCKS_PER_PROGRAM,
             variable_rows=False,
@@ -1025,41 +1059,15 @@ def decode_fp32_out(
     _launch_uniform_decode(bitstreams, block_scales, layout, out, round_int8=False)
 
 
-def compute_row_offsets(row_widths: torch.Tensor) -> torch.Tensor:
-    """Compute per-row byte-offset prefixes (in blocks) for variable-row trellis streams."""
-    rows = row_widths.shape[0]
-    row_offsets = torch.empty(rows, dtype=torch.int64, device=row_widths.device)
-    if rows > 0:
-        row_offsets[:1].zero_()
-    if rows > 1:
-        torch.cumsum(row_widths[:-1], dim=0, dtype=torch.int64, out=row_offsets[1:])
-    return row_offsets
-
-
-def compute_row_offsets_2d(
-    row_widths: torch.Tensor,
-    *,
-    dtype: torch.dtype = torch.int32,
-) -> torch.Tensor:
-    """Compute per-slot byte-offset prefixes (in blocks) for 2-D ``[slots, rows]`` widths."""
-    num_slots, rows = row_widths.shape
-    row_offsets = torch.empty((num_slots, rows), dtype=dtype, device=row_widths.device)
-    if num_slots > 0 and rows > 0:
-        row_offsets[:, :1].zero_()
-    if num_slots > 0 and rows > 1:
-        torch.cumsum(row_widths[:, :-1], dim=1, dtype=dtype, out=row_offsets[:, 1:])
-    return row_offsets
-
-
 def _launch_variable_rows_decode(
     bitstreams: torch.Tensor,
     block_scales: torch.Tensor,
-    row_widths: torch.Tensor,
+    row_offsets: torch.Tensor,
     block_size: int,
     out: torch.Tensor,
     *,
-    row_offsets: torch.Tensor | None = None,
     round_int8: bool,
+    row_start: int = 0,
 ) -> None:
     rows, blocks_per_row = block_scales.shape
     num_blocks = rows * blocks_per_row
@@ -1077,15 +1085,11 @@ def _launch_variable_rows_decode(
         round_int8=round_int8,
     )
     with device_context(bitstreams.device):
-        resolved_row_offsets = (
-            compute_row_offsets(row_widths) if row_offsets is None else row_offsets
-        )
         decode_int8_kernel[grid](
             bitstreams,
             block_scales.view(-1),
             out,
-            row_widths,
-            resolved_row_offsets,
+            row_offsets,
             num_blocks,
             blocks_per_row,
             bitstreams.numel(),
@@ -1093,6 +1097,7 @@ def _launch_variable_rows_decode(
             0,
             0,
             0,
+            row_start,
             tile_steps=tile_steps,
             tile_blocks=_BLOCKS_PER_PROGRAM,
             variable_rows=True,
@@ -1111,45 +1116,44 @@ def _launch_variable_rows_decode(
 def decode_variable_rows_int8_out(
     bitstreams: torch.Tensor,
     block_scales: torch.Tensor,
-    row_widths: torch.Tensor,
+    row_offsets: torch.Tensor,
     block_size: int,
     qdata: torch.Tensor,
     *,
-    row_offsets: torch.Tensor | None = None,
+    row_start: int = 0,
 ) -> None:
     """Decode variable-width row streams ``[total_bytes]`` and uint8 UE4M4 scales ``[R, B]``.
 
-    ``row_widths`` is contiguous uint8 ``[R]`` holding each row's stored bytes per block;
+    ``row_offsets`` is contiguous int32 holding cumulative per-block stored bytes per row
+    (row ``r`` starts at ``(row_offsets[row_start + r] - row_offsets[0]) · B`` and stores
+    ``row_offsets[row_start + r + 1] - row_offsets[row_start + r]`` bytes per block);
     ``qdata`` is contiguous INT8 holding ``R · B · block_size`` values in row-major order.
     """
     _launch_variable_rows_decode(
         bitstreams,
         block_scales,
-        row_widths,
+        row_offsets,
         block_size,
         qdata,
-        row_offsets=row_offsets,
         round_int8=True,
+        row_start=row_start,
     )
 
 
 def decode_variable_rows_fp32_out(
     bitstreams: torch.Tensor,
     block_scales: torch.Tensor,
-    row_widths: torch.Tensor,
+    row_offsets: torch.Tensor,
     block_size: int,
     out: torch.Tensor,
-    *,
-    row_offsets: torch.Tensor | None = None,
 ) -> None:
     """Decode variable-width row streams into unrounded block-scaled FP32 ``out``."""
     _launch_variable_rows_decode(
         bitstreams,
         block_scales,
-        row_widths,
+        row_offsets,
         block_size,
         out,
-        row_offsets=row_offsets,
         round_int8=False,
     )
 
@@ -1160,10 +1164,10 @@ def decode_slots_int8_out(
     q_out: torch.Tensor,
     *,
     block_size: int,
-    row_widths: torch.Tensor | None = None,
+    row_offsets: torch.Tensor | None = None,
     slot_offsets: torch.Tensor | None = None,
     active_counts: torch.Tensor | None = None,
-    row_offsets: torch.Tensor | None = None,
+    row_start: int = 0,
 ) -> None:
     """Decode uniform or variable-row ``[chunk_slots, rows, ...]`` trellis weights to INT8."""
     chunk_slots, rows_per_slot, blocks_per_row = block_scales_u8.shape
@@ -1173,17 +1177,18 @@ def decode_slots_int8_out(
     tile_steps = triton.next_power_of_2(block_size)
     grid = (triton.cdiv(num_blocks, _BLOCKS_PER_PROGRAM),)
     filter_active = active_counts is not None
-    variable_rows = row_widths is not None
+    variable_rows = row_offsets is not None
     has_slot_offsets = variable_rows and slot_offsets is not None
     per_slot_2d = variable_rows and not has_slot_offsets
     if variable_rows:
-        assert row_widths is not None
+        assert row_offsets is not None
         resolved_block_size = block_size
         bitstreams_bytes = bitstreams.numel()
         step_bits = num_wide_steps = bytes_per_block = 0
         slot_bytes = bitstreams.shape[1] if per_slot_2d else 0
+        row_offsets_stride = row_offsets.shape[1] if row_offsets.ndim == 2 else rows_per_slot + 1
         needs_w2 = True
-        row_widths_arg = row_widths.contiguous().view(-1)
+        row_offsets_arg = row_offsets.contiguous().view(-1)
     else:
         layout = TrellisLayout.from_storage(block_size, bitstreams.shape[3])
         resolved_block_size = layout.block_size
@@ -1192,8 +1197,9 @@ def decode_slots_int8_out(
         num_wide_steps = layout.num_wide_steps
         bytes_per_block = layout.bytes_per_block
         slot_bytes = 0
+        row_offsets_stride = 0
         needs_w2 = layout.block_bits > 5 * layout.block_size
-        row_widths_arg = None
+        row_offsets_arg = None
 
     ptr_aligned = bitstreams.is_contiguous() and bitstreams.data_ptr() % 4 == 0
     use_dp4a, use_sad_u8, has_tail_bytes, q_u32_aligned, num_warps = _decode_launch_flags(
@@ -1206,22 +1212,10 @@ def decode_slots_int8_out(
     )
 
     with device_context(bitstreams.device):
-        row_offsets_arg = (
-            None
-            if row_widths is None
-            else (
-                compute_row_offsets_2d(row_widths, dtype=torch.int32)
-                if row_offsets is None
-                else row_offsets
-            )
-            .contiguous()
-            .view(-1)
-        )
         decode_slots_int8_kernel[grid](
             bitstreams,
             block_scales_u8.contiguous().view(-1),
             q_out,
-            row_widths_arg,
             row_offsets_arg,
             active_counts,
             slot_offsets if has_slot_offsets else None,
@@ -1234,6 +1228,8 @@ def decode_slots_int8_out(
             bytes_per_block,
             rows_per_slot,
             slot_bytes,
+            row_start,
+            row_offsets_stride,
             tile_steps=tile_steps,
             tile_blocks=_BLOCKS_PER_PROGRAM,
             variable_rows=variable_rows,
@@ -1252,8 +1248,6 @@ def decode_slots_int8_out(
 
 
 __all__ = [
-    "compute_row_offsets",
-    "compute_row_offsets_2d",
     "decode_fp32_out",
     "decode_int8_kernel",
     "decode_int8_out",

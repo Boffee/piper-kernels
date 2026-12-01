@@ -38,6 +38,7 @@ def _assert_decode_compiles_zero_spills(
         "step_bits": "i32",
         "num_wide_steps": "i32",
         "bytes_per_block": "i32",
+        "row_start": "i32",
     }
     is_rdna4 = target.backend == "hip" and target.arch in ("gfx1200", "gfx1201")
     use_sad_u8 = is_rdna4
@@ -56,10 +57,8 @@ def _assert_decode_compiles_zero_spills(
         "use_sad_u8": use_sad_u8,
     }
     if variable_rows:
-        signature["row_widths"] = "*u8"
-        signature["row_offsets"] = "*i64"
+        signature["row_offsets"] = "*i32"
     else:
-        constexprs["row_widths"] = None
         constexprs["row_offsets"] = None
     if target.backend == "hip":
         compiled = triton.compile(
@@ -71,9 +70,11 @@ def _assert_decode_compiles_zero_spills(
         amdgcn = compiled.asm["amdgcn"]
         assert ("v_sad_u8" in amdgcn) is use_sad_u8
         assert "v_mul_u32_u24" in amdgcn
-        if use_sad_u8 and not needs_w2:
+        if use_sad_u8:
             assert "v_alignbit_b32" in amdgcn
             assert "v_bfe_u32" in amdgcn
+            if round_int8 and q_u32_aligned:
+                assert "v_perm_b32" in amdgcn
         vgpr_spills = re.search(r"\.vgpr_spill_count:\s*(\d+)", amdgcn)
         priv_size = re.search(r"\.private_segment_fixed_size:\s*(\d+)", amdgcn)
         assert vgpr_spills is not None

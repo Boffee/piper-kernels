@@ -83,9 +83,10 @@ def _compile_amd_kernels(  # noqa: PLR0913
         block_size=block_size,
         bytes_per_block=effective_bytes,
         variable_rows=variable_rows,
+        num_sms=num_sms,
     )
     if gluon_schedule is not None:
-        from ._amd.gluon import compile_gluon_w8a8  # noqa: PLC0415
+        from ._amd.gluon import compile_gluon_w8a8, compile_gluon_w8a8_reduce  # noqa: PLC0415
 
         compiled["gluon_w8a8"] = compile_gluon_w8a8(
             target,
@@ -97,8 +98,16 @@ def _compile_amd_kernels(  # noqa: PLR0913
             input_dtype=input_dtype,
             bias_dtype=bias_dtype,
             rows=rows,
+            variable_rows=variable_rows,
             compile_fn=compile_fn,
         )
+        if gluon_schedule.split_k > 1:
+            compiled["gluon_w8a8_reduce"] = compile_gluon_w8a8_reduce(
+                target,
+                input_dtype=input_dtype,
+                bias_dtype=bias_dtype,
+                compile_fn=compile_fn,
+            )
 
 
 def _compile_nvidia_kernels(  # noqa: PLR0913
@@ -268,10 +277,8 @@ def compile_trellis_kernels(  # noqa: PLR0913
         "unroll_k": schedule.unroll_k,
     }
     if variable_rows:
-        gemv_signature["row_widths_ptr"] = "*u8"
-        gemv_signature["row_offsets_ptr"] = "*i64"
+        gemv_signature["row_offsets_ptr"] = "*i32"
     else:
-        gemv_constexprs["row_widths_ptr"] = None
         gemv_constexprs["row_offsets_ptr"] = None
 
     gemv_attrs = {

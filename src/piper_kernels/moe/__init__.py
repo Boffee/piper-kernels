@@ -57,8 +57,10 @@ class MoEWeights:
     """Zero-copy view of expert-major quantized MoE weights stored as ``[num_slots, ...]``.
 
     For ``"convrot_trellis"``, wrapping and dispatch perform no host readbacks: callers must
-    ensure variable-row ``row_widths`` (including 4 wrap guard bytes) are multiples of 4
-    in ``[ceil(2 * block_size / 32) * 4 + 4, floor(6 * block_size / 32) * 4 + 4]`` with each
+    ensure variable-row ``row_offsets`` (int32 ``[num_slots, out + 1]``) starts at 0 per slot
+    with per-row diffs ``row_offsets[s, r + 1] - row_offsets[s, r]`` (stored bytes per block,
+    including 4 wrap guard bytes) being multiples of 4 in
+    ``[ceil(2 * block_size / 32) * 4 + 4, floor(6 * block_size / 32) * 4 + 4]`` with each
     slot fitting in ``slot_bytes`` (2-D) or ``qdata.numel() - slot_offsets[s]`` (1-D), and
     ``slot_offsets`` are non-negative and within ``qdata.numel()``. ``block_scales`` stores
     ``uint8`` pre-scaled UE4M4 multipliers (no NaN encodings exist).
@@ -77,8 +79,8 @@ class MoEWeights:
     high_first: bool = False
     up_gate_block_scales: torch.Tensor | None = None
     down_block_scales: torch.Tensor | None = None
-    up_gate_row_widths: torch.Tensor | None = None
-    down_row_widths: torch.Tensor | None = None
+    up_gate_row_offsets: torch.Tensor | None = None
+    down_row_offsets: torch.Tensor | None = None
     up_gate_slot_offsets: torch.Tensor | None = None
     down_slot_offsets: torch.Tensor | None = None
     up_gate_block_size: int = 0
@@ -101,8 +103,8 @@ class MoEWeights:
             high_first=self.high_first,
             up_gate_block_scales=self.up_gate_block_scales,
             down_block_scales=self.down_block_scales,
-            up_gate_row_widths=self.up_gate_row_widths,
-            down_row_widths=self.down_row_widths,
+            up_gate_row_offsets=self.up_gate_row_offsets,
+            down_row_offsets=self.down_row_offsets,
             up_gate_slot_offsets=self.up_gate_slot_offsets,
             down_slot_offsets=self.down_slot_offsets,
             up_gate_block_size=self.up_gate_block_size,
@@ -179,8 +181,8 @@ class MoEWeights:
         high_first: bool = False,
         up_gate_block_scales: torch.Tensor | None = None,
         down_block_scales: torch.Tensor | None = None,
-        up_gate_row_widths: torch.Tensor | None = None,
-        down_row_widths: torch.Tensor | None = None,
+        up_gate_row_offsets: torch.Tensor | None = None,
+        down_row_offsets: torch.Tensor | None = None,
         up_gate_slot_offsets: torch.Tensor | None = None,
         down_slot_offsets: torch.Tensor | None = None,
         up_gate_block_size: int = 0,
@@ -196,8 +198,8 @@ class MoEWeights:
                 for tensor in (
                     up_gate_block_scales,
                     down_block_scales,
-                    up_gate_row_widths,
-                    down_row_widths,
+                    up_gate_row_offsets,
+                    down_row_offsets,
                     up_gate_slot_offsets,
                     down_slot_offsets,
                 )
@@ -231,8 +233,8 @@ class MoEWeights:
             high_first=high_first,
             up_gate_block_scales=up_gate_block_scales,
             down_block_scales=down_block_scales,
-            up_gate_row_widths=up_gate_row_widths,
-            down_row_widths=down_row_widths,
+            up_gate_row_offsets=up_gate_row_offsets,
+            down_row_offsets=down_row_offsets,
             up_gate_slot_offsets=up_gate_slot_offsets,
             down_slot_offsets=down_slot_offsets,
             up_gate_block_size=up_gate_block_size,

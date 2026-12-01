@@ -53,7 +53,7 @@ def convrot_trellis_linear(
         converted_weight.block_size,
         converted_weight.group_size,
         converted_weight.dtype,
-        row_widths=converted_weight.row_widths,
+        row_offsets=converted_weight.row_offsets,
         act_per_tensor_scale=converted_weight.act_per_tensor_scale,
         require_contiguous=True,
     )
@@ -72,7 +72,7 @@ def convrot_trellis_linear(
         converted_weight.bitstreams,
         converted_weight.block_scales,
         converted_weight.scale,
-        converted_weight.row_widths,
+        converted_weight.row_offsets,
         canonical_bias,
         converted_weight.block_size,
         converted_weight.group_size,

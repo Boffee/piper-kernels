@@ -32,9 +32,8 @@ from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.linear._dispatch import empty_linear_output
 from piper_kernels.linear._splitk import device_sm_count
 from piper_kernels.linear.convrot.int8 import _backend as convrot_int8_backend
-from piper_kernels.trellis._layout import WRAP_GUARD_BYTES, TrellisLayout
+from piper_kernels.trellis._layout import WRAP_GUARD_BYTES, TrellisLayout, stored_bytes_bounds
 from piper_kernels.trellis.triton import (
-    compute_row_offsets,
     decode_int8_out,
     decode_variable_rows_int8_out,
     gemv_accumulate_k_blocks,
@@ -57,7 +56,6 @@ _WRAP_GUARD_BYTES = tl.constexpr(WRAP_GUARD_BYTES)
 
 @triton.jit
 def _trellis_row_params(
-    row_widths_ptr,
     row_offsets_ptr,
     pid_n,
     blocks_per_row,
@@ -72,14 +70,17 @@ def _trellis_row_params(
 ):
     """Resolve per-row bitstream offsets, byte stride, and step bit offsets for GEMV."""
     if variable_rows:
-        width = tl.load(row_widths_ptr + pid_n).to(tl.int32)
+        base_offset = tl.load(row_offsets_ptr).to(tl.int64)
         row_offset = tl.load(row_offsets_ptr + pid_n).to(tl.int64)
-        row_base_bytes = row_offset * blocks_per_row
+        row_next = tl.load(row_offsets_ptr + pid_n + 1).to(tl.int64)
+        rel_offset = row_offset - base_offset
+        width = (row_next - row_offset).to(tl.int32)
+        row_base_bytes = tl.maximum(rel_offset, 0) * blocks_per_row
         width64 = width.to(tl.int64)
         eff_code_bits = tl.maximum(width - _WRAP_GUARD_BYTES, 0) * 8
         eff_step_bits = eff_code_bits // denom
         eff_wide_steps = eff_code_bits - eff_step_bits * denom
-        non_empty = width > _WRAP_GUARD_BYTES
+        non_empty = (rel_offset >= 0) & (width > _WRAP_GUARD_BYTES)
     else:
         width64 = bytes_per_block.to(tl.int64)
         row_base_bytes = pid_n.to(tl.int64) * blocks_per_row * width64
@@ -160,7 +161,6 @@ def trellis_gemv_splitk_kernel(
     block_scales_ptr,
     row_scale_ptr,
     bias_ptr,
-    row_widths_ptr,
     row_offsets_ptr,
     output_ptr,
     rows,
@@ -204,7 +204,6 @@ def trellis_gemv_splitk_kernel(
     denom = tile_steps if exact_pow2 else block_size
     first_step = tl.arange(0, tile_steps // 4) * 4
     row_blk0, row_base0, width64_0, sb0_0, sb0_1, sb0_2, sb0_3, fb0, ne0 = _trellis_row_params(
-        row_widths_ptr,
         row_offsets_ptr,
         n0,
         blocks_per_row,
@@ -224,7 +223,6 @@ def trellis_gemv_splitk_kernel(
         if variable_rows:
             row_blk1, row_base1, width64_1, sb1_0, sb1_1, sb1_2, sb1_3, fb1, ne1_raw = (
                 _trellis_row_params(
-                    row_widths_ptr,
                     row_offsets_ptr,
                     n1,
                     blocks_per_row,
@@ -372,7 +370,7 @@ def _try_launch_a16_fp16(
     bitstreams: torch.Tensor,
     block_scales: torch.Tensor,
     scale: torch.Tensor,
-    row_widths: torch.Tensor | None,
+    row_offsets: torch.Tensor | None,
     bias: torch.Tensor | None,
     output: torch.Tensor,
     *,
@@ -402,7 +400,7 @@ def _try_launch_a16_fp16(
 
     rows, in_features = input_2d.shape
     out_features, blocks_per_row = block_scales.shape
-    variable_rows = row_widths is not None
+    variable_rows = row_offsets is not None
     if (
         in_features != blocks_per_row * block_size
         or output.shape != (rows, out_features)
@@ -419,7 +417,7 @@ def _try_launch_a16_fp16(
     ):
         return False
 
-    if row_widths is None:
+    if row_offsets is None:
         if bitstreams.ndim != 3 or bitstreams.shape[:2] != (out_features, blocks_per_row):
             return False
         layout = TrellisLayout.from_storage(block_size, bitstreams.shape[2])
@@ -428,12 +426,14 @@ def _try_launch_a16_fp16(
         num_wide_steps = layout.num_wide_steps
         needs_w2 = layout.block_bits > 5 * layout.block_size
     else:
+        min_stored, _ = stored_bytes_bounds(block_size)
         if (
             bitstreams.ndim != 1
-            or row_widths.ndim != 1
-            or row_widths.shape[0] != out_features
-            or row_widths.dtype != torch.uint8
-            or not row_widths.is_contiguous()
+            or bitstreams.numel() < out_features * blocks_per_row * min_stored
+            or row_offsets.ndim != 1
+            or row_offsets.shape[0] != out_features + 1
+            or row_offsets.dtype != torch.int32
+            or not row_offsets.is_contiguous()
         ):
             return False
         bytes_per_block = 0
@@ -513,7 +513,7 @@ def _try_launch_a16_fp16(
             bitstreams,
             block_scales,
             row_scale,
-            row_widths,
+            row_offsets,
             bias,
             out_target,
             launch=launch,
@@ -546,7 +546,7 @@ def linear_a16(
     bitstreams: torch.Tensor,
     block_scales: torch.Tensor,
     scale: torch.Tensor,
-    row_widths: torch.Tensor | None,
+    row_offsets: torch.Tensor | None,
     bias: torch.Tensor | None,
     block_size: int,
     group_size: int,
@@ -570,7 +570,7 @@ def linear_a16(
         bitstreams,
         block_scales,
         scale,
-        row_widths,
+        row_offsets,
         bias,
         output,
         block_size=block_size,
@@ -582,7 +582,7 @@ def linear_a16(
     rotated = torch.empty((rows, in_features), device=input.device, dtype=torch.float32)
     rotate_input(input_2d, rotated, group_size, num_warps=4)
 
-    variable_rows = row_widths is not None
+    variable_rows = row_offsets is not None
     if variable_rows:
         step_bits = num_wide_steps = bytes_per_block = 0
         needs_w2 = True
@@ -625,14 +625,12 @@ def linear_a16(
         schedule.split_k,
     )
     with device_context(input.device):
-        row_offsets = compute_row_offsets(row_widths) if row_widths is not None else None
         trellis_gemv_splitk_kernel[grid](
             rotated,
             bitstreams_ptr,
             block_scales,
             row_scale,
             bias,
-            row_widths,
             row_offsets,
             out_target,
             rows,
@@ -677,7 +675,7 @@ def _try_launch_gluon_w8a8(
     bitstreams: torch.Tensor,
     block_scales: torch.Tensor,
     scale: torch.Tensor,
-    row_widths: torch.Tensor | None,
+    row_offsets: torch.Tensor | None,
     bias: torch.Tensor | None,
     output: torch.Tensor,
     *,
@@ -686,9 +684,7 @@ def _try_launch_gluon_w8a8(
 ) -> bool:
     """Validate shared W8A8 operands, resolve vendor schedule, and launch Gluon when eligible."""
     if (
-        row_widths is not None
-        or bitstreams.ndim != 3
-        or input_qdata.ndim != 2
+        input_qdata.ndim != 2
         or output.ndim != 2
         or input_qdata.dtype != torch.int8
         or input_scale.dtype != torch.float32
@@ -707,17 +703,32 @@ def _try_launch_gluon_w8a8(
     m, k = input_qdata.shape
     n, blocks_per_row = block_scales.shape
     if (
-        bitstreams.shape[:2] != (n, blocks_per_row)
-        or output.shape != (m, n)
+        output.shape != (m, n)
         or input_scale.numel() != m
         or scale.numel() != n
         or (bias is not None and (bias.ndim != 1 or bias.shape[0] != n or not bias.is_contiguous()))
     ):
         return False
 
-    bytes_per_block = bitstreams.shape[2]
+    variable_rows = row_offsets is not None
+    if variable_rows:
+        valid_layout = (
+            bitstreams.ndim == 1
+            and row_offsets.ndim == 1
+            and row_offsets.shape[0] == n + 1
+            and row_offsets.dtype == torch.int32
+            and row_offsets.is_contiguous()
+        )
+        bytes_per_block = 0
+    else:
+        valid_layout = bitstreams.ndim == 3 and bitstreams.shape[:2] == (n, blocks_per_row)
+        bytes_per_block = bitstreams.shape[2] if valid_layout else 0
+    if not valid_layout:
+        return False
+
     amd_schedule = None
     nvidia_schedule = None
+    num_sms = device_sm_count(input_qdata.device)
     if target.is_amd_hip:
         from ._amd import policy as amd_policy  # noqa: PLC0415
 
@@ -728,20 +739,22 @@ def _try_launch_gluon_w8a8(
             in_features=k,
             block_size=block_size,
             bytes_per_block=bytes_per_block,
-            variable_rows=False,
+            variable_rows=variable_rows,
+            num_sms=num_sms,
+            stream_bytes=bitstreams.numel(),
         )
     elif target.is_nvidia_cuda:
         from ._nvidia import policy as nvidia_policy  # noqa: PLC0415
 
         nvidia_schedule = nvidia_policy.select_gluon_w8a8_schedule(
             target,
-            device_sm_count(input_qdata.device),
+            num_sms,
             m,
             out_features=n,
             in_features=k,
             block_size=block_size,
             bytes_per_block=bytes_per_block,
-            variable_rows=False,
+            variable_rows=variable_rows,
         )
     schedule = amd_schedule if amd_schedule is not None else nvidia_schedule
     if schedule is None:
@@ -757,8 +770,8 @@ def _try_launch_gluon_w8a8(
         block_m=schedule.block_m,
         block_n=schedule.block_n,
         has_bias=bias is not None,
+        variable_rows=variable_rows,
     )
-    bias_arg = bias if bias is not None else output
     if amd_schedule is not None:
         from ._amd import gluon as amd_gluon  # noqa: PLC0415
 
@@ -768,7 +781,8 @@ def _try_launch_gluon_w8a8(
             bitstreams,
             block_scales,
             scale,
-            bias_arg,
+            row_offsets,
+            bias,
             output,
             launch=launch,
             schedule=amd_schedule,
@@ -777,6 +791,7 @@ def _try_launch_gluon_w8a8(
     from ._nvidia import gluon as nvidia_gluon  # noqa: PLC0415
 
     assert nvidia_schedule is not None
+    bias_arg = bias if bias is not None else output
     return nvidia_gluon.launch_w8a8(
         input_qdata,
         input_scale,
@@ -795,7 +810,7 @@ def _linear_w8a8(
     bitstreams: torch.Tensor,
     block_scales: torch.Tensor,
     scale: torch.Tensor,
-    row_widths: torch.Tensor | None,
+    row_offsets: torch.Tensor | None,
     bias: torch.Tensor | None,
     block_size: int,
     group_size: int,
@@ -824,7 +839,7 @@ def _linear_w8a8(
         bitstreams,
         block_scales,
         scale,
-        row_widths,
+        row_offsets,
         bias,
         output,
         block_size=block_size,
@@ -837,18 +852,14 @@ def _linear_w8a8(
     q_scratch = torch.empty((chunk_rows, in_features), device=input.device, dtype=torch.int8)
     block_scales_u8 = block_scales
 
-    if row_widths is None:
-        layout = TrellisLayout.from_storage(block_size, bitstreams.shape[2])
-        row_offsets = None
-    else:
-        layout = None
-        with device_context(input.device):
-            row_offsets = compute_row_offsets(row_widths)
+    layout = (
+        TrellisLayout.from_storage(block_size, bitstreams.shape[2]) if row_offsets is None else None
+    )
 
     for start in range(0, out_features, chunk_rows):
         end = min(start + chunk_rows, out_features)
         q_view = q_scratch[: end - start]
-        if row_widths is None:
+        if row_offsets is None:
             assert layout is not None
             decode_int8_out(
                 bitstreams[start:end].view(-1, layout.bytes_per_block),
@@ -857,14 +868,13 @@ def _linear_w8a8(
                 q_view,
             )
         else:
-            assert row_offsets is not None
             decode_variable_rows_int8_out(
                 bitstreams,
                 block_scales_u8[start:end],
-                row_widths[start:end],
+                row_offsets,
                 block_size,
                 q_view,
-                row_offsets=row_offsets[start:end],
+                row_start=start,
             )
         chunk_bias = None if bias is None else bias[start:end]
         int8_backend.linear_prepared(
@@ -885,7 +895,7 @@ def linear(
     bitstreams: torch.Tensor,
     block_scales: torch.Tensor,
     scale: torch.Tensor,
-    row_widths: torch.Tensor | None,
+    row_offsets: torch.Tensor | None,
     bias: torch.Tensor | None,
     block_size: int,
     group_size: int,
@@ -904,7 +914,7 @@ def linear(
             bitstreams,
             block_scales,
             scale,
-            row_widths,
+            row_offsets,
             bias,
             block_size,
             group_size,
@@ -916,7 +926,7 @@ def linear(
         bitstreams,
         block_scales,
         scale,
-        row_widths,
+        row_offsets,
         bias,
         block_size,
         group_size,

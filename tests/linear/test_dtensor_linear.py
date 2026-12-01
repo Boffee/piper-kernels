@@ -44,20 +44,21 @@ def _weight(format_name, source, *, high_first=False, dynamic=True):
         scale = (torch.rand(rows, 1, generator=generator) * 0.02 + 0.005).to(source.device)
         if format_name == "trellis_variable":
             widths = (20, 28, 36, 52)
-            row_widths = torch.tensor(
+            row_offsets = torch.zeros(rows + 1, dtype=torch.int32, device=source.device)
+            row_offsets[1:] = torch.tensor(
                 [widths[idx % len(widths)] for idx in range(rows)],
-                dtype=torch.uint8,
+                dtype=torch.int32,
                 device=source.device,
-            )
+            ).cumsum(0)
             bitstreams = torch.randint(
                 0,
                 256,
-                (blocks_per_row * int(row_widths.sum().item()),),
+                (blocks_per_row * int(row_offsets[-1].item()),),
                 dtype=torch.uint8,
                 generator=generator,
             ).to(source.device)
         else:
-            row_widths = None
+            row_offsets = None
             bitstreams = torch.randint(
                 0,
                 256,
@@ -72,7 +73,7 @@ def _weight(format_name, source, *, high_first=False, dynamic=True):
             block_size=block_size,
             group_size=64,
             logical_dtype=source.dtype,
-            row_widths=row_widths,
+            row_offsets=row_offsets,
         )
     result = cls.from_hp(
         source,

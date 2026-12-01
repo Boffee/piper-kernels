@@ -19,7 +19,7 @@ from piper_kernels._triton.runtime import device_context
 from piper_kernels._triton.targets import AcceleratorTarget, rdna4_int8_accumulator_seed
 from piper_kernels.linear._splitk import device_sm_count
 from piper_kernels.linear.convrot.int8.triton import splitk_accumulator_seed
-from piper_kernels.trellis.triton import compute_row_offsets_2d, decode_slots_int8_out
+from piper_kernels.trellis.triton import decode_slots_int8_out
 from piper_kernels.weights.convrot.int8._quantization import dynamic_quantize_rows
 from piper_kernels.weights.convrot.triton import (
     pack_fp16_blocks,
@@ -1126,6 +1126,10 @@ def _run_prefill_int8_proj(
             block_size=trellis.block_size,
             schedule=gluon_schedule,
             accumulator_seed=accumulator_seed,
+            row_offsets=trellis.row_offsets,
+            slot_offsets=trellis.slot_offsets,
+            top_k=top_k,
+            gather_free=gather_free,
         )
         return
 
@@ -1154,19 +1158,14 @@ def _run_prefill_int8_proj(
         window_slot_offsets = (
             None if trellis.slot_offsets is None else trellis.slot_offsets[slot_start:slot_end]
         )
-        window_widths = (
-            None if trellis.row_widths is None else trellis.row_widths[slot_start:slot_end]
-        )
         window_offsets = (
-            None
-            if window_widths is None
-            else compute_row_offsets_2d(window_widths, dtype=torch.int32)
+            None if trellis.row_offsets is None else trellis.row_offsets[slot_start:slot_end]
         )
         for n_start in range(0, out_features, n_chunk):
             n_end = min(n_start + n_chunk, out_features)
             n_rows = n_end - n_start
             q_view = scratch[:window_slots, :n_rows]
-            if trellis.row_widths is None:
+            if trellis.row_offsets is None:
                 chunk_streams = (
                     qdata[slot_start:slot_end, n_start:n_end].contiguous()
                     if n_rows < out_features
@@ -1181,10 +1180,10 @@ def _run_prefill_int8_proj(
                 block_scales_u8[slot_start:slot_end, n_start:n_end],
                 q_view,
                 block_size=trellis.block_size,
-                row_widths=None if window_widths is None else window_widths[:, n_start:n_end],
+                row_offsets=window_offsets,
                 slot_offsets=window_slot_offsets,
                 active_counts=window_counts,
-                row_offsets=None if window_offsets is None else window_offsets[:, n_start:n_end],
+                row_start=n_start,
             )
             _int8_triton.launch_int8_grouped_gemm(
                 x_q,
@@ -1240,11 +1239,21 @@ def _run_int8_prefill_chunk(
         assert w.down_block_scales is not None
         up_bpb = (
             w.up_gate_qdata.shape[3]
-            if (w.up_gate_row_widths is None and w.up_gate_qdata.ndim == 4)
+            if (w.up_gate_row_offsets is None and w.up_gate_qdata.ndim == 4)
             else 0
         )
         dn_bpb = (
-            w.down_qdata.shape[3] if (w.down_row_widths is None and w.down_qdata.ndim == 4) else 0
+            w.down_qdata.shape[3] if (w.down_row_offsets is None and w.down_qdata.ndim == 4) else 0
+        )
+        up_slot_bytes = (
+            w.up_gate_qdata.shape[1]
+            if (w.up_gate_row_offsets is not None and w.up_gate_slot_offsets is None)
+            else w.up_gate_qdata.numel()
+        )
+        dn_slot_bytes = (
+            w.down_qdata.shape[1]
+            if (w.down_row_offsets is not None and w.down_slot_offsets is None)
+            else w.down_qdata.numel()
         )
         gluon_plan = _amd_policy.select_trellis_gluon_prefill_pair(
             ctx.target,
@@ -1260,10 +1269,29 @@ def _run_int8_prefill_chunk(
             down_block_size=w.down_block_size,
             up_bytes_per_block=up_bpb,
             down_bytes_per_block=dn_bpb,
-            up_variable_rows=w.up_gate_row_widths is not None,
-            down_variable_rows=w.down_row_widths is not None,
-            up_eligible=w.up_gate_qdata.data_ptr() % 4 == 0,
-            down_eligible=w.down_qdata.data_ptr() % 4 == 0,
+            up_variable_rows=w.up_gate_row_offsets is not None,
+            down_variable_rows=w.down_row_offsets is not None,
+            up_eligible=(
+                input_q_chunk.data_ptr() % 16 == 0
+                and w.up_gate_qdata.data_ptr() % 4 == 0
+                and w.up_gate_qdata.numel() % 4 == 0
+                and (
+                    w.up_gate_row_offsets is None
+                    or w.up_gate_slot_offsets is not None
+                    or (w.up_gate_qdata.shape[1] % 4 == 0 and w.up_gate_qdata.shape[1] < 2**31)
+                )
+            ),
+            down_eligible=(
+                w.down_qdata.data_ptr() % 4 == 0
+                and w.down_qdata.numel() % 4 == 0
+                and (
+                    w.down_row_offsets is None
+                    or w.down_slot_offsets is not None
+                    or (w.down_qdata.shape[1] % 4 == 0 and w.down_qdata.shape[1] < 2**31)
+                )
+            ),
+            up_stream_bytes=up_slot_bytes,
+            down_stream_bytes=dn_slot_bytes,
         )
         bucket_block_m = gluon_plan.bucket_block_m
         up_gluon = gluon_plan.up_schedule
@@ -1285,24 +1313,8 @@ def _run_int8_prefill_chunk(
         expected_tiles * triton.cdiv(ctx.hidden_size, down_block_n),
     )
 
-    gather_up_free = up_gluon is None
-
-    def _gather(buckets: PrefillBuckets) -> tuple[torch.Tensor, torch.Tensor]:
-        if gather_up_free:
-            return input_q_chunk, input_s_chunk
-        x_compact = torch.empty((num_pairs, ctx.hidden_size), device=device, dtype=torch.int8)
-        x_scale_compact = torch.empty((num_pairs,), device=device, dtype=torch.float32)
-        _launch_moe_prefill_gather(
-            input_q_chunk,
-            input_s_chunk,
-            buckets.compact_to_pair,
-            x_compact,
-            x_scale_compact,
-            ctx.hidden_size,
-            top_k,
-            has_scale=True,
-        )
-        return x_compact, x_scale_compact
+    def _gather(_buckets: PrefillBuckets) -> tuple[torch.Tensor, torch.Tensor]:
+        return input_q_chunk, input_s_chunk
 
     def _up(
         x_compact: tuple[torch.Tensor, torch.Tensor], buckets: PrefillBuckets, mid: torch.Tensor
@@ -1319,7 +1331,7 @@ def _run_int8_prefill_chunk(
             accumulator_seed=up_seed,
             gluon_schedule=up_gluon,
             top_k=top_k,
-            gather_free=gather_up_free,
+            gather_free=True,
         )
 
     def _activate(mid: torch.Tensor, buckets: PrefillBuckets) -> tuple[torch.Tensor, torch.Tensor]:
@@ -1580,7 +1592,7 @@ def _select_rdna4_trellis_fp16_schedule(
     proj = w.trellis_proj(is_down=is_down)
     assert proj is not None
     qdata = w.down_qdata if is_down else w.up_gate_qdata
-    if not qdata.is_contiguous() or qdata.data_ptr() % 4 != 0 or qdata.numel() < 4:
+    if not qdata.is_contiguous() or qdata.data_ptr() % 4 != 0 or qdata.numel() < 8:
         return None
     out_features = ctx.hidden_size if is_down else ctx.up_gate_out
     in_features = ctx.intermediate_size if is_down else ctx.hidden_size
@@ -1601,8 +1613,8 @@ def _select_rdna4_trellis_fp16_schedule(
         out_features=out_features,
         in_features=in_features,
         block_size=proj.block_size,
-        bytes_per_block=0 if proj.row_widths is not None else qdata.shape[3],
-        variable_rows=proj.row_widths is not None,
+        bytes_per_block=0 if proj.row_offsets is not None else qdata.shape[3],
+        variable_rows=proj.row_offsets is not None,
     )
 
 
@@ -1758,7 +1770,7 @@ def _run_trellis_a16_chunk(
                 q,
                 proj.block_scales,
                 rs,
-                proj.row_widths,
+                proj.row_offsets,
                 proj.slot_offsets,
                 proj.block_size,
                 routing,
@@ -1777,7 +1789,7 @@ def _run_trellis_a16_chunk(
             q,
             proj.block_scales,
             rs,
-            proj.row_widths,
+            proj.row_offsets,
             proj.slot_offsets,
             proj.block_size,
             routing,
@@ -1840,7 +1852,7 @@ def _dispatch_trellis_moe(
         up_gate_out=ctx.up_gate_out,
         logical_elem_bytes=out_2d.element_size(),
         group_size=w.group_size,
-        gather_up=ctx.target.is_amd_hip and w.up_gate_row_widths is None,
+        gather_up=False,
     )
     regime, chunk_rows = _schedule.select_moe_execution_regime(rows, top_k, bytes_per_pair)
 
@@ -2058,8 +2070,8 @@ def moe_ffn(
     active_slots_hint: int = 0,
     up_gate_block_scales: torch.Tensor | None = None,
     down_block_scales: torch.Tensor | None = None,
-    up_gate_row_widths: torch.Tensor | None = None,
-    down_row_widths: torch.Tensor | None = None,
+    up_gate_row_offsets: torch.Tensor | None = None,
+    down_row_offsets: torch.Tensor | None = None,
     up_gate_slot_offsets: torch.Tensor | None = None,
     down_slot_offsets: torch.Tensor | None = None,
     up_gate_block_size: int = 0,
@@ -2087,8 +2099,8 @@ def moe_ffn(
                 high_first,
                 up_gate_block_scales,
                 down_block_scales,
-                up_gate_row_widths,
-                down_row_widths,
+                up_gate_row_offsets,
+                down_row_offsets,
                 up_gate_slot_offsets,
                 down_slot_offsets,
                 up_gate_block_size,

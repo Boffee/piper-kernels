@@ -17,12 +17,10 @@ from piper_kernels._triton.primitives import TritonCompileFn, default_triton_com
 from piper_kernels._triton.runtime import device_context
 from piper_kernels.trellis._amd.gemv_fp16 import fp16x2_gemv_accumulate_k_blocks
 from piper_kernels.trellis._layout import TrellisLayout, default_layout_for_block_size
-from piper_kernels.trellis.triton import compute_row_offsets_2d
 
 from .. import _schedule
 from .._routing_triton import ChunkRouting, _resolve_slot, _unpack_2d_tile_pid, moe_2d_tile_grid
 from .._trellis_triton import (
-    _resolve_m1_active_slots,
     _trellis_slot_row_step,
     _trellis_slot_second_row,
 )
@@ -89,7 +87,6 @@ def trellis_moe_fp16x2_gemv_kernel(
     bitstreams_ptr,
     block_scales_ptr,
     row_scale_ptr,
-    row_widths_ptr,
     row_offsets_ptr,
     slot_offsets_ptr,
     topk_ids_ptr,
@@ -164,7 +161,6 @@ def trellis_moe_fp16x2_gemv_kernel(
         m1 = tl.where(v1, sp1 if per_expert_input else (sp1 // top_k), m0)
         m2 = tl.where(v2, sp2 if per_expert_input else (sp2 // top_k), m0)
         m3 = tl.where(v3, sp3 if per_expert_input else (sp3 // top_k), m0)
-        width_slot_idx = bucket_idx.to(tl.int64)
     else:
         slot = _resolve_slot(
             topk_ids_ptr,
@@ -188,7 +184,6 @@ def trellis_moe_fp16x2_gemv_kernel(
         m1 = m0
         m2 = m0
         m3 = m0
-        width_slot_idx = sp0
 
     num_groups: tl.constexpr = tile_steps // 4
     g = tl.arange(0, num_groups)
@@ -197,7 +192,7 @@ def trellis_moe_fp16x2_gemv_kernel(
 
     row_blk0, row_base0, width64_0, limit_bytes, sb0_0, sb0_1, sb0_2, sb0_3, fb0, ne0 = (
         _trellis_slot_row_step(
-            row_widths_ptr, row_offsets_ptr, slot_offsets_ptr, slot, width_slot_idx, n0,
+            row_offsets_ptr, slot_offsets_ptr, slot, n0,
             out_features, blocks_per_row, bitstreams_bytes, denom, block_size, first_step,
             step_bits, num_wide_steps, bytes_per_block, slot_bytes, variable_rows=variable_rows,
             has_slot_offsets=has_slot_offsets, exact_pow2=exact_pow2,
@@ -209,7 +204,7 @@ def trellis_moe_fp16x2_gemv_kernel(
         n1 = tl.minimum(n0 + 1, out_features - 1)
         row_blk1, row_base1, width64_1, sb1_0, sb1_1, sb1_2, sb1_3, _, ne1 = (
             _trellis_slot_second_row(
-                row_widths_ptr, row_offsets_ptr, slot_offsets_ptr, slot, width_slot_idx, n1,
+                row_offsets_ptr, slot_offsets_ptr, slot, n1,
                 n1_in, out_features, blocks_per_row, bitstreams_bytes, denom, block_size,
                 first_step, step_bits, num_wide_steps, bytes_per_block, slot_bytes, width64_0,
                 sb0_0, sb0_1, sb0_2, sb0_3, fb0, variable_rows=variable_rows,
@@ -230,9 +225,7 @@ def trellis_moe_fp16x2_gemv_kernel(
             False,
         )
 
-    uniform_aligned: tl.constexpr = (  # pyright: ignore[reportAssignmentType]
-        (not variable_rows) and (not has_tail_bytes)
-    )
+    word_aligned_rows: tl.constexpr = not has_tail_bytes  # pyright: ignore[reportAssignmentType]
     bs_u32_ptr = bitstreams_ptr.to(tl.pointer_type(tl.uint32))
     a0_0, a0_1, a0_2, a0_3, a1_0, a1_1, a1_2, a1_3 = fp16x2_gemv_accumulate_k_blocks(
         x_u32_ptr,
@@ -270,9 +263,10 @@ def trellis_moe_fp16x2_gemv_kernel(
         block_m=block_m,
         block_n=block_n,
         variable_rows=variable_rows,
-        word_aligned_rows=uniform_aligned,
+        word_aligned_rows=word_aligned_rows,
         needs_w2=needs_w2,
         has_tail_bytes=has_tail_bytes,
+        is_splitk=is_splitk,
     )
 
     _store_moe_fp16_row(
@@ -323,7 +317,7 @@ def launch_trellis_fp16_proj(
     qdata: torch.Tensor,
     block_scales: torch.Tensor,
     row_scale: torch.Tensor,
-    row_widths: torch.Tensor | None,
+    row_offsets: torch.Tensor | None,
     slot_offsets: torch.Tensor | None,
     block_size: int,
     routing: ChunkRouting,
@@ -341,7 +335,7 @@ def launch_trellis_fp16_proj(
     blocks_per_row = block_scales.shape[2]
     tile_steps = triton.next_power_of_2(block_size)
     exact_pow2 = block_size == tile_steps
-    variable_rows = row_widths is not None
+    variable_rows = row_offsets is not None
     has_slot_offsets = slot_offsets is not None
 
     if batched:
@@ -349,29 +343,19 @@ def launch_trellis_fp16_proj(
         assert routing.tile_pair_ids is not None
         sub_tiles = _schedule.BATCH_BLOCK_M // schedule.block_m
         grid_tiles = routing.tile_slots.shape[0] * sub_tiles
-        active_slots = (
-            routing.tile_slots.clamp(0, num_slots - 1).to(torch.int64) if variable_rows else None
-        )
     else:
         grid_tiles = routing.top_k
-        active_slots = (
-            _resolve_m1_active_slots(routing.topk_ids_flat, routing.expert_to_slot, num_slots)
-            if variable_rows
-            else None
-        )
 
     per_slot_2d = variable_rows and not has_slot_offsets
     if variable_rows:
-        assert row_widths is not None
-        assert active_slots is not None
-        active_widths = row_widths.index_select(0, active_slots).contiguous()
-        active_offsets = compute_row_offsets_2d(active_widths, dtype=torch.int32)
+        assert row_offsets is not None
+        row_offsets_arg = row_offsets.contiguous().view(-1)
         slot_bytes = 0 if has_slot_offsets else qdata.shape[1]
         step_bits = num_wide_steps = bytes_per_block = 0
         needs_w2 = True
     else:
         layout = TrellisLayout.from_storage(block_size, qdata.shape[3])
-        active_widths = active_offsets = None
+        row_offsets_arg = None
         slot_bytes = 0
         step_bits = layout.step_bits
         num_wide_steps = layout.num_wide_steps
@@ -379,7 +363,9 @@ def launch_trellis_fp16_proj(
         needs_w2 = layout.block_bits > 5 * layout.block_size
 
     flat_qdata = qdata.view(-1)
-    has_tail_bytes = per_slot_2d or (qdata.numel() % 4 != 0)
+    has_tail_bytes = (qdata.numel() % 4 != 0) or (
+        per_slot_2d and (qdata.shape[1] % 4 != 0 or qdata.shape[1] < 8)
+    )
     grid = moe_2d_tile_grid(
         triton.cdiv(out_features, schedule.block_n),
         grid_tiles,
@@ -394,8 +380,7 @@ def launch_trellis_fp16_proj(
             flat_qdata,
             block_scales,
             row_scale,
-            active_widths,
-            active_offsets,
+            row_offsets_arg,
             slot_offsets,
             None if batched else routing.topk_ids_flat,
             None if batched else routing.expert_to_slot,
@@ -462,7 +447,7 @@ def compile_moe_fp16_gemv(
         "bitstreams_ptr": "*u8",
         "block_scales_ptr": "*u8",
         "row_scale_ptr": "*fp32",
-        **({"row_widths_ptr": "*u8", "row_offsets_ptr": "*i32"} if variable_rows else {}),
+        **({"row_offsets_ptr": "*i32"} if variable_rows else {}),
         **({"slot_offsets_ptr": "*i64"} if variable_rows and has_slot_offsets else {}),
         **({} if batched else {"topk_ids_ptr": "*i64"}),
         **({"expert_to_slot_ptr": "*i64"} if (not batched and has_slot_map) else {}),
@@ -484,7 +469,7 @@ def compile_moe_fp16_gemv(
         "split_k": "i32",
     }
     constexprs: dict[str, object] = {
-        **({} if variable_rows else {"row_widths_ptr": None, "row_offsets_ptr": None}),
+        **({} if variable_rows else {"row_offsets_ptr": None}),
         **({} if (variable_rows and has_slot_offsets) else {"slot_offsets_ptr": None}),
         **({"topk_ids_ptr": None} if batched else {}),
         **({} if (not batched and has_slot_map) else {"expert_to_slot_ptr": None}),

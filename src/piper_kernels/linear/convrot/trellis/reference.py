@@ -14,20 +14,20 @@ from piper_kernels.weights.convrot._rotation import rotate_groups
 def _decode_trellis_qdata(
     bitstreams: torch.Tensor,
     block_scales: torch.Tensor,
-    row_widths: torch.Tensor | None,
+    row_offsets: torch.Tensor | None,
     block_size: int,
     *,
     round_int8: bool = True,
 ) -> torch.Tensor:
     out_features, blocks_per_row = block_scales.shape
     in_features = blocks_per_row * block_size
-    if row_widths is None:
+    if row_offsets is None:
         layout = TrellisLayout.from_storage(block_size, bitstreams.shape[2])
         return decode_reference(bitstreams, block_scales, layout, round_int8=round_int8).reshape(
             out_features, in_features
         )
     return decode_variable_rows_reference(
-        bitstreams, block_scales, row_widths, block_size, round_int8=round_int8
+        bitstreams, block_scales, row_offsets, block_size, round_int8=round_int8
     )
 
 
@@ -36,7 +36,7 @@ def linear_a16(
     bitstreams: torch.Tensor,
     block_scales: torch.Tensor,
     scale: torch.Tensor,
-    row_widths: torch.Tensor | None,
+    row_offsets: torch.Tensor | None,
     bias: torch.Tensor | None,
     block_size: int,
     group_size: int,
@@ -52,7 +52,7 @@ def linear_a16(
     rows = math.prod(leading_shape)
     with torch.amp.autocast(input.device.type, enabled=False):
         qdata = _decode_trellis_qdata(
-            bitstreams, block_scales, row_widths, block_size, round_int8=False
+            bitstreams, block_scales, row_offsets, block_size, round_int8=False
         )
         rotated = rotate_groups(input.reshape(rows, in_features).float(), group_size)
         accumulated = torch.matmul(rotated, qdata.float().T)
@@ -67,7 +67,7 @@ def linear_w8a8(
     bitstreams: torch.Tensor,
     block_scales: torch.Tensor,
     scale: torch.Tensor,
-    row_widths: torch.Tensor | None,
+    row_offsets: torch.Tensor | None,
     bias: torch.Tensor | None,
     block_size: int,
     group_size: int,
@@ -80,7 +80,7 @@ def linear_w8a8(
         return empty
     with torch.amp.autocast(input.device.type, enabled=False):
         qdata = _decode_trellis_qdata(
-            bitstreams, block_scales, row_widths, block_size, round_int8=True
+            bitstreams, block_scales, row_offsets, block_size, round_int8=True
         )
         return int8_reference.linear(input, qdata, scale, group_size, bias)
 

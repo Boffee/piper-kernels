@@ -143,19 +143,19 @@ def _prepare_nvfp4_reference_rows(
 def _decode_trellis_slot(
     qdata: torch.Tensor,
     block_scales: torch.Tensor,
-    row_widths: torch.Tensor | None,
+    row_offsets: torch.Tensor | None,
     slot_offsets: torch.Tensor | None,
     safe_slot_1d: torch.Tensor,
     block_size: int,
 ) -> torch.Tensor:
     slot_block_scales = torch.index_select(block_scales, 0, safe_slot_1d).squeeze(0)
-    if row_widths is None:
+    if row_offsets is None:
         layout = TrellisLayout.from_storage(block_size, qdata.shape[3])
         slot_qdata = torch.index_select(qdata, 0, safe_slot_1d).squeeze(0)
         return decode_reference(slot_qdata, slot_block_scales, layout, round_int8=False).reshape(
             slot_block_scales.shape[0], -1
         )
-    slot_widths = torch.index_select(row_widths, 0, safe_slot_1d).squeeze(0)
+    slot_row_offsets = torch.index_select(row_offsets, 0, safe_slot_1d).squeeze(0)
     if slot_offsets is None:
         stream = torch.index_select(qdata, 0, safe_slot_1d).squeeze(0)
         base_offset = None
@@ -165,7 +165,7 @@ def _decode_trellis_slot(
     return decode_variable_rows_reference(
         stream,
         slot_block_scales,
-        slot_widths,
+        slot_row_offsets,
         block_size,
         base_offset=base_offset,
         round_int8=False,
@@ -225,8 +225,8 @@ def _make_slot_evaluator(
     high_first: bool,
     up_gate_block_scales: torch.Tensor | None,
     down_block_scales: torch.Tensor | None,
-    up_gate_row_widths: torch.Tensor | None,
-    down_row_widths: torch.Tensor | None,
+    up_gate_row_offsets: torch.Tensor | None,
+    down_row_offsets: torch.Tensor | None,
     up_gate_slot_offsets: torch.Tensor | None,
     down_slot_offsets: torch.Tensor | None,
     up_gate_block_size: int,
@@ -244,7 +244,7 @@ def _make_slot_evaluator(
             up_q = _decode_trellis_slot(
                 up_gate_qdata,
                 up_gate_block_scales,
-                up_gate_row_widths,
+                up_gate_row_offsets,
                 up_gate_slot_offsets,
                 safe_slot_1d,
                 up_gate_block_size,
@@ -263,7 +263,7 @@ def _make_slot_evaluator(
             down_q = _decode_trellis_slot(
                 down_qdata,
                 down_block_scales,
-                down_row_widths,
+                down_row_offsets,
                 down_slot_offsets,
                 safe_slot_1d,
                 down_block_size,
@@ -411,8 +411,8 @@ def moe_ffn_reference(
     high_first: bool = False,
     up_gate_block_scales: torch.Tensor | None = None,
     down_block_scales: torch.Tensor | None = None,
-    up_gate_row_widths: torch.Tensor | None = None,
-    down_row_widths: torch.Tensor | None = None,
+    up_gate_row_offsets: torch.Tensor | None = None,
+    down_row_offsets: torch.Tensor | None = None,
     up_gate_slot_offsets: torch.Tensor | None = None,
     down_slot_offsets: torch.Tensor | None = None,
     up_gate_block_size: int = 0,
@@ -456,8 +456,8 @@ def moe_ffn_reference(
             high_first=high_first,
             up_gate_block_scales=up_gate_block_scales,
             down_block_scales=down_block_scales,
-            up_gate_row_widths=up_gate_row_widths,
-            down_row_widths=down_row_widths,
+            up_gate_row_offsets=up_gate_row_offsets,
+            down_row_offsets=down_row_offsets,
             up_gate_slot_offsets=up_gate_slot_offsets,
             down_slot_offsets=down_slot_offsets,
             up_gate_block_size=up_gate_block_size,

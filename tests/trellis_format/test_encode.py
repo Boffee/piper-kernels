@@ -32,7 +32,7 @@ def _decode_trellis_to_int8(
     block_size: int,
     group_size: int,
     logical_dtype: torch.dtype = torch.bfloat16,
-    row_widths: torch.Tensor | None = None,
+    row_offsets: torch.Tensor | None = None,
 ) -> ConvRotInt8Tensor:
     trellis = ConvRotTrellisTensor.from_quantized(
         bitstreams,
@@ -41,7 +41,7 @@ def _decode_trellis_to_int8(
         block_size=block_size,
         group_size=group_size,
         logical_dtype=logical_dtype,
-        row_widths=row_widths,
+        row_offsets=row_offsets,
     )
     target = trellis.empty_active(ConvRotInt8Tensor, device=trellis.device)
     assert isinstance(target, ConvRotInt8Tensor)
@@ -648,7 +648,8 @@ def test_from_hp_ldlq_variable_rows_mixed_rates() -> None:
     factor = TrellisHessian.from_hessian(hessian_cpu, group_size=group_size, device="cuda")
 
     widths = [68 if i < 16 else 116 for i in range(32)]
-    row_widths = torch.tensor(widths, dtype=torch.uint8, device="cuda")
+    row_offsets = torch.zeros(len(widths) + 1, dtype=torch.int32, device="cuda")
+    row_offsets[1:] = torch.tensor(widths, dtype=torch.int32, device="cuda").cumsum(0)
     low_df = TrellisStorage.from_hp(weight[:16], group_size=group_size, bytes_per_block=68)
     hi_df = TrellisStorage.from_hp(weight[16:], group_size=group_size, bytes_per_block=116)
     low_h = TrellisStorage.from_hp(
@@ -672,10 +673,15 @@ def test_from_hp_ldlq_variable_rows_mixed_rates() -> None:
         scale_df,
         block_size=256,
         group_size=group_size,
-        row_widths=row_widths,
+        row_offsets=row_offsets,
     )
     h_int8 = _decode_trellis_to_int8(
-        streams_h, bscales_h, scale_h, block_size=256, group_size=group_size, row_widths=row_widths
+        streams_h,
+        bscales_h,
+        scale_h,
+        block_size=256,
+        group_size=group_size,
+        row_offsets=row_offsets,
     )
     h_direct = ConvRotTrellisTensor.from_quantized(
         streams_h,
@@ -684,7 +690,7 @@ def test_from_hp_ldlq_variable_rows_mixed_rates() -> None:
         block_size=256,
         group_size=group_size,
         logical_dtype=torch.bfloat16,
-        row_widths=row_widths,
+        row_offsets=row_offsets,
     )
     torch.testing.assert_close(
         h_direct.dequantize(torch.float32).cpu(),
