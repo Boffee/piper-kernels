@@ -3751,24 +3751,28 @@ def test_gpu_cuda_graph_replay_slot_updates(weight_format: MoEFormat, group_size
 
 
 @pytest.mark.gpu
-@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="requires at least two GPUs")
+@pytest.mark.skipif(
+    torch.cuda.device_count() < 2 or not (_NVFP4_MOE_GPU_AVAILABLE or _INT8_MOE_GPU_AVAILABLE),
+    reason="requires at least two GPUs with a supported MoE backend",
+)
 def test_gpu_noncurrent_device_preserves_caller_device() -> None:
     torch.manual_seed(470)
+    formats: list[tuple[MoEFormat, int]] = []
+    if _NVFP4_MOE_GPU_AVAILABLE:
+        formats.extend([("nvfp4_w4a16", 0), ("convrot_nvfp4_w4a16", 64)])
+    if _INT8_MOE_GPU_AVAILABLE:
+        formats.append(("convrot_int8", 64))
     with torch.cuda.device(0):
         target_device = torch.device("cuda", 1)
         x = torch.randn((1, 256), device=target_device, dtype=torch.bfloat16)
         ids = torch.tensor([[1, 0]], device=target_device, dtype=torch.int64)
         wts = torch.tensor([[0.55, 0.45]], device=target_device, dtype=torch.bfloat16)
-        for weight_format, group_size in (
-            ("nvfp4_w4a16", 0),
-            ("convrot_nvfp4_w4a16", 64),
-            ("convrot_int8", 64),
-        ):
+        for weight_format, group_size in formats:
             weights = _make_moe_weights(
                 2,
                 256,
                 256,
-                weight_format=weight_format,  # type: ignore[arg-type]
+                weight_format=weight_format,
                 group_size=group_size,
                 dtype=torch.bfloat16,
                 device=target_device,
@@ -3784,7 +3788,7 @@ def test_gpu_noncurrent_device_preserves_caller_device() -> None:
             _assert_matches_reference(
                 actual,
                 expected,
-                weight_format=weight_format,  # type: ignore[arg-type]
+                weight_format=weight_format,
                 dtype=torch.bfloat16,
             )
 
@@ -4663,13 +4667,15 @@ def test_gpu_small_batch_compile_dynamic(weight_format: MoEFormat, group_size: i
 
 
 @pytest.mark.gpu
-@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="requires at least two GPUs")
+@pytest.mark.skipif(
+    torch.cuda.device_count() < 2 or not (_NVFP4_MOE_GPU_AVAILABLE or _INT8_MOE_GPU_AVAILABLE),
+    reason="requires at least two GPUs with a supported MoE backend",
+)
 def test_gpu_small_batch_noncurrent_device() -> None:
     torch.manual_seed(760)
-    formats: list[tuple[MoEFormat, int]] = [
-        ("nvfp4_w4a16", 0),
-        ("convrot_nvfp4_w4a16", 64),
-    ]
+    formats: list[tuple[MoEFormat, int]] = []
+    if _NVFP4_MOE_GPU_AVAILABLE:
+        formats.extend([("nvfp4_w4a16", 0), ("convrot_nvfp4_w4a16", 64)])
     if _INT8_MOE_GPU_AVAILABLE:
         formats.append(("convrot_int8", 64))
 
@@ -5623,13 +5629,15 @@ def test_gpu_prefill_compile_dynamic_all_regimes(weight_format: MoEFormat, group
 
 
 @pytest.mark.gpu
-@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="requires at least two GPUs")
+@pytest.mark.skipif(
+    torch.cuda.device_count() < 2 or not (_NVFP4_MOE_GPU_AVAILABLE or _INT8_MOE_GPU_AVAILABLE),
+    reason="requires at least two GPUs with a supported MoE backend",
+)
 def test_gpu_prefill_noncurrent_device() -> None:
     torch.manual_seed(950)
-    formats: list[tuple[MoEFormat, int]] = [
-        ("nvfp4_w4a16", 0),
-        ("convrot_nvfp4_w4a16", 64),
-    ]
+    formats: list[tuple[MoEFormat, int]] = []
+    if _NVFP4_MOE_GPU_AVAILABLE:
+        formats.extend([("nvfp4_w4a16", 0), ("convrot_nvfp4_w4a16", 64)])
     if _INT8_MOE_GPU_AVAILABLE:
         formats.append(("convrot_int8", 64))
 

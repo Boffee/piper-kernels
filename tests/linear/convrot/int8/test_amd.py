@@ -540,3 +540,240 @@ def test_gfx1201_swiglu_fallback_boundaries_match_reference(rows, width, columns
         )
     else:
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+@pytest.mark.gpu
+@_gpu
+@pytest.mark.parametrize(("width", "group_size"), [(18944, 64), (18944, 256), (28672, 64)])
+@pytest.mark.parametrize(
+    ("activation", "up_first"),
+    [(None, False), ("gelu_tanh", False), ("swiglu", False), ("swiglu", True)],
+)
+@pytest.mark.parametrize("static", [False, True])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_amd_wide_k_split_k_preparation_matches_reference_and_preserves_storage(
+    monkeypatch, width, group_size, activation, up_first, static, dtype
+):
+    ensure_convrot_int8_linear_ops()
+    torch.manual_seed(1103 + width + group_size)
+    raw_width = width * (2 if activation == "swiglu" else 1)
+    value = torch.randn(3, raw_width, device="cuda", dtype=dtype)
+    q_storage = torch.full((3 * width + 7,), 77, device="cuda", dtype=torch.int8)
+    s_storage = torch.full((3 + 7,), -77.0, device="cuda", dtype=torch.float32)
+    output = (q_storage[3:-4].reshape(3, width), s_storage[3:-4].reshape(3))
+    input_scale = torch.tensor(0.035, device="cuda", dtype=torch.float32) if static else None
+
+    launched: list[str] = []
+    monkeypatch.setattr(
+        triton.knobs.runtime,
+        "launch_enter_hook",
+        lambda metadata: launched.append(metadata.get()["name"]),
+    )
+    implementation = _backend.require_linear_backend(value)
+    actual = implementation.prepare_input(
+        value,
+        group_size,
+        activation,
+        input_scale,
+        up_first=up_first,
+        out=output,
+    )
+    assert actual is output
+    assert "rotate_quantize_rows_kernel" not in launched
+    assert launched == (
+        ["rotate_quantize_split_k_kernel"]
+        if static
+        else ["rotate_quantize_split_k_kernel", "quantize_split_k_rows_kernel"]
+    )
+    activated = apply_activation(value.float(), activation, up_first=up_first)
+    expected_q, expected_s = reference.prepare_input(activated, group_size, input_scale)
+    assert (actual[0].short() - expected_q.short()).abs().max().item() <= 1
+    torch.testing.assert_close(
+        actual[1], expected_s, rtol=3e-7 if activation is None else 2e-5, atol=1e-7
+    )
+    assert (q_storage[:3] == 77).all()
+    assert (q_storage[-4:] == 77).all()
+    assert (s_storage[:3] == -77.0).all()
+    assert (s_storage[-4:] == -77.0).all()
+
+
+def _device_streaming_rows() -> int:
+    """Return a batch size guaranteed to exceed the active ROCm device's streaming cutoff."""
+    props = torch.cuda.get_device_properties(torch.cuda.current_device())
+    arch = getattr(props, "gcnArchName", "").split(":", 1)[0].lower()
+    multiplier = 4 if arch.startswith(("gfx11", "gfx12")) else 2
+    return max(256, multiplier * props.multi_processor_count)
+
+
+@pytest.mark.gpu
+@_gpu
+def test_amd_wide_k_streaming_and_chunked_split_k_match_reference(monkeypatch):
+    ensure_convrot_int8_linear_ops()
+    torch.manual_seed(1207)
+    stream_rows = _device_streaming_rows()
+    # Large batch at/above the device's streaming cutoff takes the zero-workspace 1-kernel path.
+    width = 28672
+    group_size = 64
+    value = torch.randn(stream_rows, 2 * width, device="cuda", dtype=torch.bfloat16)
+
+    launched: list[str] = []
+    monkeypatch.setattr(
+        triton.knobs.runtime,
+        "launch_enter_hook",
+        lambda metadata: launched.append(metadata.get()["name"]),
+    )
+    actual_q, actual_s = torch.ops.piper_kernels.convrot_int8_prepare_input(
+        value, group_size, "swiglu"
+    )
+    assert launched == ["rotate_quantize_streaming_rows_kernel"]
+    expected_q, expected_s = reference.prepare_input(
+        apply_activation(value.float(), "swiglu"), group_size
+    )
+    assert (actual_q.short() - expected_q.short()).abs().max().item() <= 1
+    torch.testing.assert_close(actual_s, expected_s, rtol=2e-5, atol=1e-7)
+
+    # Streaming-K also handles non-multiple-of-2048 width, up_first=True, and storage guards.
+    stream_width = 18944
+    stream_x = torch.randn(stream_rows, 2 * stream_width, device="cuda", dtype=torch.bfloat16)
+    q_storage = torch.full((stream_rows * stream_width + 7,), 55, device="cuda", dtype=torch.int8)
+    s_storage = torch.full((stream_rows + 7,), -55.0, device="cuda", dtype=torch.float32)
+    stream_out = (
+        q_storage[3:-4].reshape(stream_rows, stream_width),
+        s_storage[3:-4].reshape(stream_rows),
+    )
+    launched.clear()
+    implementation = _backend.require_linear_backend(stream_x)
+    actual_stream = implementation.prepare_input(
+        stream_x, group_size, "swiglu", up_first=True, out=stream_out
+    )
+    assert actual_stream is stream_out
+    assert launched == ["rotate_quantize_streaming_rows_kernel"]
+    exp_stream_q, exp_stream_s = reference.prepare_input(
+        apply_activation(stream_x.float(), "swiglu", up_first=True), group_size
+    )
+    assert (actual_stream[0].short() - exp_stream_q.short()).abs().max().item() <= 1
+    torch.testing.assert_close(actual_stream[1], exp_stream_s, rtol=2e-5, atol=1e-7)
+    assert (q_storage[:3] == 55).all()
+    assert (q_storage[-4:] == 55).all()
+    assert (s_storage[:3] == -55.0).all()
+    assert (s_storage[-4:] == -55.0).all()
+
+    # Small batch (16 < streaming cutoff on every ROCm GPU) with ultra-wide K
+    # (16 * 589824 * 4 = 36 MiB > 32 MiB cap) exercises multi-chunk 2-stage Split-K batching.
+    chunk_x = torch.randn(16, 589824, device="cuda", dtype=torch.bfloat16)
+    launched.clear()
+    chunk_q, chunk_s = torch.ops.piper_kernels.convrot_int8_prepare_input(chunk_x, 256)
+    assert launched.count("rotate_quantize_split_k_kernel") >= 2
+    assert launched.count("quantize_split_k_rows_kernel") >= 2
+    exp_chunk_q, exp_chunk_s = reference.prepare_input(chunk_x.float(), 256)
+    assert (chunk_q.short() - exp_chunk_q.short()).abs().max().item() <= 1
+    torch.testing.assert_close(chunk_s, exp_chunk_s, rtol=3e-7, atol=1e-7)
+
+
+@pytest.mark.gpu
+@_gpu
+def test_amd_wide_k_compile_cudagraph_and_end_to_end_linear(monkeypatch):
+    ensure_convrot_int8_linear_ops()
+    torch.manual_seed(1208)
+    group_size = 64
+    graph_width = 18944
+    stream_rows = _device_streaming_rows()
+    launched: list[str] = []
+    monkeypatch.setattr(
+        triton.knobs.runtime,
+        "launch_enter_hook",
+        lambda metadata: launched.append(metadata.get()["name"]),
+    )
+
+    # Fullgraph torch.compile and CUDA Graph capture/replay for both Split-K (M=8) and
+    # Streaming-K (M=stream_rows) on a non-multiple-of-2048 width.
+    replay_x: torch.Tensor | None = None
+    replay_ref_q: torch.Tensor | None = None
+    replay_ref_s: torch.Tensor | None = None
+    for batch_rows in (8, stream_rows):
+        graph_x = torch.randn(batch_rows, graph_width, device="cuda", dtype=torch.bfloat16)
+        eager_q, eager_s = torch.ops.piper_kernels.convrot_int8_prepare_input(graph_x, group_size)
+        compiled = torch.compile(
+            lambda t: torch.ops.piper_kernels.convrot_int8_prepare_input(t, group_size),
+            fullgraph=True,
+        )
+        comp_q, comp_s = compiled(graph_x)
+        assert torch.equal(comp_q, eager_q)
+        assert torch.equal(comp_s, eager_s)
+
+        static_x = graph_x.clone()
+        torch.cuda.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            cg_q, cg_s = torch.ops.piper_kernels.convrot_int8_prepare_input(static_x, group_size)
+        replay_x = torch.randn_like(static_x)
+        static_x.copy_(replay_x)
+        graph.replay()
+        torch.cuda.synchronize()
+        replay_ref_q, replay_ref_s = torch.ops.piper_kernels.convrot_int8_prepare_input(
+            replay_x, group_size
+        )
+        assert torch.equal(cg_q, replay_ref_q)
+        assert torch.equal(cg_s, replay_ref_s)
+
+    assert replay_x is not None
+    assert replay_ref_q is not None
+    assert replay_ref_s is not None
+    # End-to-end wide-K convrot_int8_linear (dynamic Streaming-K and static single-pass).
+    weight_q = torch.randint(-127, 128, (96, graph_width), device="cuda", dtype=torch.int8)
+    weight_s = torch.rand(96, 1, device="cuda", dtype=torch.float32) * 0.01
+    bias = torch.randn(96, device="cuda", dtype=torch.bfloat16)
+    weight = ConvRotInt8Tensor.from_quantized(
+        weight_q, weight_s, group_size=group_size, logical_dtype=torch.bfloat16
+    )
+    launched.clear()
+    actual_out = convrot_int8_linear(replay_x, weight, bias)
+    assert "rotate_quantize_streaming_rows_kernel" in launched
+    expected_out = reference.linear_prepared(
+        replay_ref_q, replay_ref_s, weight_q, weight_s, torch.bfloat16, bias
+    )
+    torch.testing.assert_close(
+        actual_out, expected_out, rtol=2 * torch.finfo(torch.bfloat16).eps, atol=1e-5
+    )
+
+    static_scale = torch.tensor(0.035, device="cuda", dtype=torch.float32)
+    static_weight = ConvRotInt8Tensor.from_quantized(
+        weight_q,
+        weight_s,
+        group_size=group_size,
+        logical_dtype=torch.bfloat16,
+        act_per_tensor_scale=static_scale,
+    )
+    launched.clear()
+    actual_static_out = convrot_int8_linear(replay_x, static_weight, bias)
+    assert "rotate_quantize_split_k_kernel" in launched
+    assert "quantize_split_k_rows_kernel" not in launched
+    assert "rotate_quantize_streaming_rows_kernel" not in launched
+    static_q, static_s = torch.ops.piper_kernels.convrot_int8_prepare_input(
+        replay_x, group_size, None, static_scale
+    )
+    expected_static_out = reference.linear_prepared(
+        static_q, static_s, weight_q, weight_s, torch.bfloat16, bias
+    )
+    torch.testing.assert_close(
+        actual_static_out, expected_static_out, rtol=2 * torch.finfo(torch.bfloat16).eps, atol=1e-5
+    )
+
+
+@pytest.mark.gpu
+@_gpu
+@pytest.mark.parametrize("static", [False, True])
+def test_amd_wide_k_large_magnitude_avoids_intermediate_overflow(static):
+    ensure_convrot_int8_linear_ops()
+    stream_rows = _device_streaming_rows()
+    input_scale = torch.tensor(1e36, device="cuda", dtype=torch.float32) if static else None
+    # Cover both small-batch Split-K (rows=2) and large-batch Streaming-K (rows=stream_rows).
+    for rows in (2, stream_rows):
+        value = torch.full((rows, 18944), 1e38, dtype=torch.bfloat16, device="cuda")
+        actual_q, actual_s = torch.ops.piper_kernels.convrot_int8_prepare_input(
+            value, 256, None, input_scale
+        )
+        expected_q, expected_s = reference.prepare_input(value, 256, input_scale)
+        assert actual_s.isfinite().all()
+        assert torch.equal(actual_q, expected_q)
+        assert torch.equal(actual_s, expected_s)

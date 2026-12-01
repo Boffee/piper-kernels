@@ -56,6 +56,147 @@ def test_nvidia_preparation_compiles_without_a_device(architecture, static):
         assert "tt.reduce" not in compiled.asm["ttir"]
 
 
+def _assert_nvidia_split_k_compiles_without_spills(
+    architecture: int, *, dtype: str, activation: str | None, static: bool
+) -> None:
+    if architecture == 75 and dtype == "*bf16":
+        dtype = "*fp16"
+    signature = {
+        "x_ptr": dtype,
+        **(
+            {"q_out_ptr": "*i8", "scale_out_ptr": "*fp32", "static_scale_ptr": "*fp32"}
+            if static
+            else {"rot_out_ptr": "*fp32", "partial_amax_ptr": "*fp32"}
+        ),
+        "rows": "i32",
+        "row_width": "i32",
+        "num_tiles": "i32",
+    }
+    constexprs = {
+        **(
+            {"rot_out_ptr": None, "partial_amax_ptr": None}
+            if static
+            else {"q_out_ptr": None, "scale_out_ptr": None, "static_scale_ptr": None}
+        ),
+        "block_k": 1024,
+        "group_size": 256,
+        "activation_fn": activation,
+        "accelerator_backend": "cuda",
+        "up_first": False,
+        "has_static_scale": static,
+    }
+    compiled, spill_stores = compile_with_spill_stores(
+        ASTSource(kernels_weights.rotate_quantize_split_k_kernel, signature, constexprs=constexprs),
+        GPUTarget("cuda", architecture, 32),
+        {"num_warps": 4},
+    )
+    assert compiled.asm["cubin"]
+    assert spill_stores == 0
+    if static:
+        assert "tt.reduce" not in compiled.asm["ttir"]
+
+
+@pytest.mark.parametrize("architecture", [75, 89, 120])
+@pytest.mark.parametrize(
+    ("dtype", "activation"),
+    [
+        ("*bf16", None),
+        ("*bf16", "swiglu"),
+        ("*fp16", "gelu_tanh"),
+    ],
+)
+@pytest.mark.parametrize("static", [False, True])
+def test_nvidia_split_k_preparation_compiles_without_spills(
+    architecture, dtype, activation, static
+):
+    _assert_nvidia_split_k_compiles_without_spills(
+        architecture, dtype=dtype, activation=activation, static=static
+    )
+
+
+@pytest.mark.parametrize("architecture", [75, 89, 120])
+def test_nvidia_split_k_quantize_rows_compiles_without_spills(architecture):
+    compiled, spill_stores = compile_with_spill_stores(
+        ASTSource(
+            kernels_weights.quantize_split_k_rows_kernel,
+            {
+                "rot_ptr": "*fp32",
+                "partial_amax_ptr": "*fp32",
+                "q_out_ptr": "*i8",
+                "scale_out_ptr": "*fp32",
+                "rows": "i32",
+                "row_width": "i32",
+                "num_tiles": "i32",
+            },
+            constexprs={
+                "block_k": 1024,
+                "reduce_block": 256,
+                "accelerator_backend": "cuda",
+            },
+        ),
+        GPUTarget("cuda", architecture, 32),
+        {"num_warps": 4},
+    )
+    assert compiled.asm["cubin"]
+    assert spill_stores == 0
+
+
+def _assert_nvidia_streaming_rows_compiles_without_spills(
+    architecture: int, *, dtype: str, activation: str | None
+) -> None:
+    if architecture == 75 and dtype == "*bf16":
+        dtype = "*fp16"
+    compiled, spill_stores = compile_with_spill_stores(
+        ASTSource(
+            kernels_weights.rotate_quantize_streaming_rows_kernel,
+            {
+                "x_ptr": dtype,
+                "q_out_ptr": "*i8",
+                "scale_out_ptr": "*fp32",
+                "rows": "i32",
+                "row_width": "i32",
+            },
+            constexprs={
+                "block_k": 2048,
+                "group_size": 256,
+                "activation_fn": activation,
+                "accelerator_backend": "cuda",
+                "up_first": False,
+            },
+        ),
+        GPUTarget("cuda", architecture, 32),
+        {"num_warps": 8},
+    )
+    assert compiled.asm["cubin"]
+    assert spill_stores == 0
+
+
+@pytest.mark.parametrize("architecture", [75, 89, 120])
+@pytest.mark.parametrize(
+    ("dtype", "activation"),
+    [
+        ("*bf16", None),
+        ("*bf16", "swiglu"),
+        ("*fp16", "gelu_tanh"),
+    ],
+)
+def test_nvidia_streaming_rows_preparation_compiles_without_spills(architecture, dtype, activation):
+    _assert_nvidia_streaming_rows_compiles_without_spills(
+        architecture, dtype=dtype, activation=activation
+    )
+
+
+def test_nvidia_wide_k_preparation_sm80_and_sm121_smoke_compile():
+    """Cover sm80 and identical-ISA sm121 target wiring without Cartesian matrices."""
+    for arch in (80, 121):
+        _assert_nvidia_split_k_compiles_without_spills(
+            arch, dtype="*bf16", activation="swiglu", static=False
+        )
+        _assert_nvidia_streaming_rows_compiles_without_spills(
+            arch, dtype="*bf16", activation="swiglu"
+        )
+
+
 @pytest.mark.parametrize(
     "architecture",
     [

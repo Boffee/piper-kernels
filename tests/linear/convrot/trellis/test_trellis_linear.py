@@ -4003,3 +4003,38 @@ def test_gpu_executes_cleanly_on_non_current_device() -> None:
         assert out_uniform.device == torch.device("cuda:1")
         assert torch.cuda.current_device() == 0
         assert torch.equal(out_uniform, F.linear(x_uniform, uniform_int8, bias))
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not rdna4_available(), reason="requires supported RDNA4 GPU")
+@pytest.mark.parametrize("rows", [1, 16])
+def test_rdna4_wide_k_trellis_linear_uses_split_k_preparation(rows: int) -> None:
+    torch.manual_seed(1409 + rows)
+    in_features, out_features = 18944, 128
+    weight = _make_weight(
+        out_features,
+        in_features,
+        block_size=256,
+        group_size=64,
+        dtype=torch.bfloat16,
+        device="cuda",
+        seed=1410,
+    )
+    decoded_int8 = _decode_trellis_to_int8(
+        weight.bitstreams,
+        weight.block_scales,
+        weight.scale,
+        block_size=256,
+        group_size=64,
+        logical_dtype=torch.bfloat16,
+    )
+    x = torch.randn(rows, in_features, dtype=torch.bfloat16, device="cuda") * 0.1
+    bias = torch.randn(out_features, dtype=torch.bfloat16, device="cuda") * 0.05
+
+    actual, launched = _record_triton_launches(lambda: convrot_trellis_linear(x, weight, bias))
+    expected = convrot_int8_linear(x, decoded_int8, bias)
+    assert "rotate_quantize_split_k_kernel" in launched
+    assert "quantize_split_k_rows_kernel" in launched
+    assert "rotate_quantize_rows_kernel" not in launched
+    rtol, atol = _tolerance(torch.bfloat16)
+    torch.testing.assert_close(actual, expected, rtol=rtol, atol=atol)

@@ -22,6 +22,13 @@ from piper_kernels.weights.convrot import triton as convrot_backend
 from ._packing import fused_preparation_chunks
 
 _DEFAULT_FUSED_MAX_WIDTH = 8192
+_SPLIT_K_BLOCK_K = 1024
+_SPLIT_K_REDUCE_BLOCK = 256
+_SPLIT_K_NUM_WARPS = 4
+_SPLIT_K_WORKSPACE_BYTES = 32 * 1024 * 1024
+_STREAMING_K_BLOCK_K = 2048
+_STREAMING_K_NUM_WARPS = 8
+_DEFAULT_STREAMING_MIN_ROWS = 128
 _GGUF_TILE_SIZE = 1024
 _GGUF_MAXIMA_BYTES = 1024 * 1024
 # Amortize GEMM/launch overhead while bounding scratch independently of output rows.
@@ -391,6 +398,279 @@ def quantize_rows_kernel(
     quantized = _quantize_int8(values, scale, accelerator_backend)
     tl.store(q_ptr + row_offset + offsets, quantized, mask=mask)
     tl.store(scale_ptr + row_i64, scale)
+
+
+@triton.jit(do_not_specialize=["rows", "num_tiles"])
+def rotate_quantize_split_k_kernel(
+    x_ptr,
+    rot_out_ptr,
+    partial_amax_ptr,
+    q_out_ptr,
+    scale_out_ptr,
+    static_scale_ptr,
+    rows,
+    row_width,
+    num_tiles,
+    block_k: tl.constexpr,
+    group_size: tl.constexpr,
+    activation_fn: tl.constexpr,
+    accelerator_backend: tl.constexpr,
+    up_first: tl.constexpr = False,
+    has_static_scale: tl.constexpr = False,
+):
+    """Rotate one wide-K tile in parallel; quantize directly if static, else emit tile amax."""
+    row = tl.program_id(0).to(tl.int64)
+    tile = tl.program_id(1)
+    if row >= rows or tile >= num_tiles:
+        return
+    width_i64 = row_width.to(tl.int64)
+    input_row_offset = row * (width_i64 * (2 if activation_fn == "swiglu" else 1))
+    chunk_start = tile * block_k
+    chunk_offsets = tl.arange(0, block_k)
+    values = convrot_backend.load_activated_rotated_chunk(
+        x_ptr,
+        input_row_offset,
+        row_width,
+        chunk_start,
+        chunk_offsets,
+        block_k,
+        group_size,
+        1.0,
+        activation_fn,
+        accelerator_backend,
+        up_first,
+        normalize_per_stage=True,
+    )
+    offsets = chunk_start + chunk_offsets
+    valid = offsets < row_width
+    out_offset = row * width_i64 + offsets.to(tl.int64)
+    if has_static_scale:
+        scale = tl.load(static_scale_ptr)
+        quantized = _quantize_int8(values, scale, accelerator_backend)
+        tl.store(q_out_ptr + out_offset, quantized, mask=valid)
+        if tile == 0:
+            tl.store(scale_out_ptr + row, scale)
+    else:
+        tl.store(rot_out_ptr + out_offset, values, mask=valid)
+        tl.store(
+            partial_amax_ptr + row * num_tiles.to(tl.int64) + tile.to(tl.int64),
+            tl.max(tl.abs(values), axis=0),
+        )
+
+
+@triton.jit(do_not_specialize=["rows", "num_tiles"])
+def quantize_split_k_rows_kernel(
+    rot_ptr,
+    partial_amax_ptr,
+    q_out_ptr,
+    scale_out_ptr,
+    rows,
+    row_width,
+    num_tiles,
+    block_k: tl.constexpr,
+    reduce_block: tl.constexpr,
+    accelerator_backend: tl.constexpr,
+):
+    """Reduce split-K tile amaxes to per-row scales and quantize rotated FP32 tiles."""
+    row = tl.program_id(0).to(tl.int64)
+    tile = tl.program_id(1)
+    if row >= rows or tile >= num_tiles:
+        return
+    amax_base = row * num_tiles.to(tl.int64)
+    row_amax = tl.full((), 0.0, dtype=tl.float32)
+    for t_base in range(0, num_tiles, reduce_block):
+        t_offs = t_base + tl.arange(0, reduce_block)
+        t_valid = t_offs < num_tiles
+        vals_max = tl.load(
+            partial_amax_ptr + amax_base + t_offs.to(tl.int64), mask=t_valid, other=0.0
+        )
+        row_amax = tl.maximum(row_amax, tl.max(vals_max, axis=0))
+    reciprocal_scale: tl.constexpr = accelerator_backend == "hip"
+    row_scale = tl.maximum(
+        int8_scale_from_max(row_amax, reciprocal_scale=reciprocal_scale),
+        1e-30,
+    )
+    if tile == 0:
+        tl.store(scale_out_ptr + row, row_scale)
+    width_i64 = row_width.to(tl.int64)
+    offsets = tile * block_k + tl.arange(0, block_k)
+    valid = offsets < row_width
+    elem_offset = row * width_i64 + offsets.to(tl.int64)
+    values = tl.load(rot_ptr + elem_offset, mask=valid, other=0.0)
+    quantized = _quantize_int8(values, row_scale, accelerator_backend)
+    tl.store(q_out_ptr + elem_offset, quantized, mask=valid)
+
+
+@triton.jit(do_not_specialize=["rows"])
+def rotate_quantize_streaming_rows_kernel(
+    x_ptr,
+    q_out_ptr,
+    scale_out_ptr,
+    rows,
+    row_width,
+    block_k: tl.constexpr,
+    group_size: tl.constexpr,
+    activation_fn: tl.constexpr,
+    accelerator_backend: tl.constexpr,
+    up_first: tl.constexpr = False,
+):
+    """Stream wide rows across K-tiles twice per CTA without intermediate FP32 storage."""
+    row = tl.program_id(0).to(tl.int64)
+    if row >= rows:
+        return
+    width_i64 = row_width.to(tl.int64)
+    input_row_offset = row * (width_i64 * (2 if activation_fn == "swiglu" else 1))
+    out_row_offset = row * width_i64
+    chunk_offsets = tl.arange(0, block_k)
+
+    row_amax = tl.full((), 0.0, dtype=tl.float32)
+    for chunk_start in range(0, row_width, block_k):
+        values = convrot_backend.load_activated_rotated_chunk(
+            x_ptr,
+            input_row_offset,
+            row_width,
+            chunk_start,
+            chunk_offsets,
+            block_k,
+            group_size,
+            1.0,
+            activation_fn,
+            accelerator_backend,
+            up_first,
+            normalize_per_stage=True,
+        )
+        row_amax = tl.maximum(row_amax, tl.max(tl.abs(values), axis=0))
+
+    reciprocal_scale: tl.constexpr = accelerator_backend == "hip"
+    row_scale = tl.maximum(
+        int8_scale_from_max(row_amax, reciprocal_scale=reciprocal_scale),
+        1e-30,
+    )
+    tl.store(scale_out_ptr + row, row_scale)
+
+    for chunk_start in range(0, row_width, block_k):
+        values = convrot_backend.load_activated_rotated_chunk(
+            x_ptr,
+            input_row_offset,
+            row_width,
+            chunk_start,
+            chunk_offsets,
+            block_k,
+            group_size,
+            1.0,
+            activation_fn,
+            accelerator_backend,
+            up_first,
+            normalize_per_stage=True,
+        )
+        offsets = chunk_start + chunk_offsets
+        valid = offsets < row_width
+        quantized = _quantize_int8(values, row_scale, accelerator_backend)
+        tl.store(q_out_ptr + out_row_offset + offsets.to(tl.int64), quantized, mask=valid)
+
+
+def split_rotate_quantize_input(
+    input: torch.Tensor,  # noqa: A002 - match linear terminology
+    input_qdata: torch.Tensor,
+    row_scales: torch.Tensor,
+    group_size: int,
+    *,
+    activation_fn: str | None = None,
+    input_scale: torch.Tensor | None = None,
+    up_first: bool = False,
+    target: AcceleratorTarget | None = None,
+    streaming_min_rows: int = _DEFAULT_STREAMING_MIN_ROWS,
+) -> None:
+    """Rotate and quantize wide rows via single-pass static, streaming-K, or split-K tiling."""
+    resolved = AcceleratorTarget.from_device(input.device) if target is None else target
+    m, k = input_qdata.shape
+    if m == 0:
+        return
+    if k == 0:
+        if input_scale is None:
+            row_scales.fill_(1e-30)
+        else:
+            row_scales.copy_(input_scale.reshape(()).expand_as(row_scales))
+        return
+    num_tiles = triton.cdiv(k, _SPLIT_K_BLOCK_K)
+    has_static = input_scale is not None
+    with device_context(input.device):
+        if has_static:
+            rotate_quantize_split_k_kernel[(m, num_tiles)](
+                input,
+                None,
+                None,
+                input_qdata,
+                row_scales,
+                input_scale,
+                m,
+                k,
+                num_tiles,
+                block_k=_SPLIT_K_BLOCK_K,
+                group_size=group_size,
+                activation_fn=activation_fn,
+                accelerator_backend=resolved.backend,
+                up_first=up_first,
+                has_static_scale=True,
+                num_warps=_SPLIT_K_NUM_WARPS,
+            )
+            return
+
+        if m >= streaming_min_rows:
+            rotate_quantize_streaming_rows_kernel[(m,)](
+                input,
+                input_qdata,
+                row_scales,
+                m,
+                k,
+                block_k=_STREAMING_K_BLOCK_K,
+                group_size=group_size,
+                activation_fn=activation_fn,
+                accelerator_backend=resolved.backend,
+                up_first=up_first,
+                num_warps=_STREAMING_K_NUM_WARPS,
+            )
+            return
+
+        chunk_rows = min(m, max(1, _SPLIT_K_WORKSPACE_BYTES // (k * 4)))
+        rot_buf = torch.empty((chunk_rows, k), device=input.device, dtype=torch.float32)
+        partial_amax = torch.empty(
+            (chunk_rows, num_tiles), device=input.device, dtype=torch.float32
+        )
+        for start in range(0, m, chunk_rows):
+            stop = min(start + chunk_rows, m)
+            n_rows = stop - start
+            rotate_quantize_split_k_kernel[(n_rows, num_tiles)](
+                input[start:stop],
+                rot_buf,
+                partial_amax,
+                None,
+                None,
+                None,
+                n_rows,
+                k,
+                num_tiles,
+                block_k=_SPLIT_K_BLOCK_K,
+                group_size=group_size,
+                activation_fn=activation_fn,
+                accelerator_backend=resolved.backend,
+                up_first=up_first,
+                has_static_scale=False,
+                num_warps=_SPLIT_K_NUM_WARPS,
+            )
+            quantize_split_k_rows_kernel[(n_rows, num_tiles)](
+                rot_buf,
+                partial_amax,
+                input_qdata[start:stop],
+                row_scales[start:stop],
+                n_rows,
+                k,
+                num_tiles,
+                block_k=_SPLIT_K_BLOCK_K,
+                reduce_block=_SPLIT_K_REDUCE_BLOCK,
+                accelerator_backend=resolved.backend,
+                num_warps=_SPLIT_K_NUM_WARPS,
+            )
 
 
 def quantize_input(

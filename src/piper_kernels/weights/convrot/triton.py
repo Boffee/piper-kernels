@@ -72,7 +72,7 @@ def load_activated_rotated_chunk(
     input_ptr,
     input_row_offset,
     row_width,
-    chunk_start: tl.constexpr,
+    chunk_start,
     chunk_offsets,
     chunk_size: tl.constexpr,
     group_size: tl.constexpr,
@@ -80,6 +80,7 @@ def load_activated_rotated_chunk(
     activation_fn: tl.constexpr,
     accelerator_backend: tl.constexpr,
     up_first: tl.constexpr = False,
+    normalize_per_stage: tl.constexpr = False,
 ):
     """Load, optionally activate, and rotate one group-aligned row slice."""
     offsets = chunk_start + chunk_offsets
@@ -110,8 +111,9 @@ def load_activated_rotated_chunk(
     elif activation_fn == "gelu_tanh":
         values = gelu_tanh(values, accelerator_backend)
 
-    values = rotate_hadamard_groups(values, chunk_size, group_size)
-    values *= inverse_sqrt_group
+    values = rotate_hadamard_groups(values, chunk_size, group_size, normalize=normalize_per_stage)
+    if not normalize_per_stage:
+        values *= inverse_sqrt_group
     return values
 
 
@@ -148,7 +150,7 @@ def load_rotated_chunk(
     input_row_offset,
     packed_row_offset,
     row_width,
-    chunk_start: tl.constexpr,
+    chunk_start,
     chunk_offsets,
     chunk_size: tl.constexpr,
     group_size: tl.constexpr,

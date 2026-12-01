@@ -19,6 +19,7 @@ from piper_kernels._input_activations import (
 )
 from piper_kernels._residual import ResidualAdd
 from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels.linear._splitk import device_sm_count
 
 from . import _generic
 from ._amd import policy as amd_policy
@@ -147,11 +148,30 @@ class _LinearKernels(Protocol):
 try:
     from piper_kernels._residual.triton import apply_residual_add
     from piper_kernels.weights.convrot import triton as _convrot_triton
+    from piper_kernels.weights.convrot.int8 import triton as _convrot_int8_triton
 except ModuleNotFoundError as error:
     if error.name != "triton":
         raise
     apply_residual_add = None
     _convrot_triton = None
+    _convrot_int8_triton = None
+
+# Non-fused rows wider than this threshold use split-K / streaming-K tiling so
+# large reductions (e.g., K > 16384 on AMD or K > 49152 on NVIDIA) avoid huge
+# whole-row quantization tiles and unbounded FP32 workspaces while keeping
+# narrow forced-split schedules on the existing single-block path.
+_SPLIT_K_PREPARATION_MIN_WIDTH = 4096
+_DEFAULT_STREAMING_PREPARATION_MIN_ROWS = 128
+
+
+def _streaming_preparation_min_rows(target: AcceleratorTarget, num_sms: int) -> int:
+    """Return the minimum batch size where 1-CTA-per-row streaming saturates the GPU."""
+    if num_sms <= 0:
+        return _DEFAULT_STREAMING_PREPARATION_MIN_ROWS
+    # RDNA3/RDNA4 HIP devices report WGP counts (2 CUs / 4 SIMD32s per WGP),
+    # whereas CDNA and NVIDIA CUDA report per-CU/SM counts.
+    is_rdna = target.is_amd_hip and (target.architecture or "").startswith(("gfx11", "gfx12"))
+    return (4 if is_rdna else 2) * num_sms
 
 
 def _prepare_output_view(
@@ -282,6 +302,21 @@ class LinearBackend:
                 up_first=up_first,
                 num_warps=execution_plan.fused_num_warps,
                 target=target,
+            )
+        elif in_features > _SPLIT_K_PREPARATION_MIN_WIDTH:
+            assert _convrot_int8_triton is not None
+            _convrot_int8_triton.split_rotate_quantize_input(
+                input_2d,
+                input_qdata,
+                row_scales,
+                group_size,
+                activation_fn=activation_fn,
+                input_scale=input_scale,
+                up_first=up_first,
+                target=target,
+                streaming_min_rows=_streaming_preparation_min_rows(
+                    target, device_sm_count(input_2d.device)
+                ),
             )
         else:
             assert _convrot_triton is not None
