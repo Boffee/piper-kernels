@@ -381,3 +381,34 @@ def test_attention_and_fusion_epilogue_launchers_own_context(launches):
         "_residual_add_kernel",
     ]
     assert launches.current == 1
+
+
+@pytest.mark.parametrize(("backend", "width"), [(amd, 18944), (nvidia, 65536)])
+@pytest.mark.parametrize("rows", [4, 1024])
+@pytest.mark.parametrize("static", [False, True])
+@pytest.mark.parametrize("fail", [False, True])
+def test_split_k_preparation_owns_device_context(launches, backend, width, rows, static, fail):
+    launches.backend = "hip" if backend is amd else "cuda"
+    launches.fail = fail
+    launches.watch(int8_weight_triton, "rotate_quantize_split_k_kernel")
+    launches.watch(int8_weight_triton, "quantize_split_k_rows_kernel")
+    launches.watch(int8_weight_triton, "rotate_quantize_streaming_rows_kernel")
+    with FakeTensorMode():
+        value = torch.empty(rows, width, dtype=torch.bfloat16, device="cuda:0")
+        input_scale = torch.empty((), dtype=torch.float32, device="cuda:0") if static else None
+        error_context = (
+            pytest.raises(RuntimeError, match="simulated kernel failure") if fail else nullcontext()
+        )
+        with error_context:
+            qdata, scales = backend.prepare_input(value, 64, input_scale=input_scale)
+            assert not fail
+            assert qdata.device == value.device
+            assert scales.device == value.device
+    if not static and rows >= 1024:
+        expected = ["rotate_quantize_streaming_rows_kernel"]
+    else:
+        expected = ["rotate_quantize_split_k_kernel"]
+        if not static and not fail:
+            expected.append("quantize_split_k_rows_kernel")
+    assert launches.calls == expected
+    assert launches.current == 1

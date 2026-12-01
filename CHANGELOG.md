@@ -21,6 +21,17 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- `piper_kernels.linear.convrot.int8`, `piper_kernels.linear.convrot.trellis`, and
+  `piper_kernels.fusions.ffn`: accelerated wide-`K` ConvRot INT8 input preparation beyond
+  the fused whole-row cutoff (`in_features > 16384` on AMD, `> 49152` on NVIDIA) with
+  fused activation + rotation Split-`K` tiling (single-pass with zero workspace for static
+  scales; 32 MiB bounded workspace for small dynamic batches) and zero-workspace
+  Streaming-`K` row tiling for large dynamic batches (`M` scaled by device SM/WGP count).
+  Verified live on dual AMD Radeon RX 9070 XT (`gfx1201`), CPU/`meta`, and offline
+  zero-spill compilation (`gfx942`/`gfx1100`/`gfx1151`/`gfx1200`/`gfx1201`,
+  `sm75`/`sm80`/`sm89`/`sm120`/`sm121`); live NVIDIA CUDA, non-RDNA4 AMD GPUs, and Windows
+  remain unexercised locally.
+
 - `piper_kernels.trellis` (NVIDIA CUDA): accelerated Trellis v4 (`V = 2, L = 18`) encoding
   (`TrellisStorage.from_hp`) by 1.4×–2.2× on SM120 across both data-free and Block-LDLQ
   workloads with zero register spills and negligible SQNR delta (`<= 0.01 dB`), using a

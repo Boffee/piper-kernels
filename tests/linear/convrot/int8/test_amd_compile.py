@@ -240,6 +240,166 @@ def test_amd_activated_preparation_compiles(
         assert "tt.reduce" not in compiled.asm["ttir"]
 
 
+@pytest.mark.parametrize("architecture", ["gfx942", "gfx1100", "gfx1151", "gfx1201"])
+@pytest.mark.parametrize(
+    ("dtype", "activation"),
+    [
+        ("*bf16", None),
+        ("*bf16", "swiglu"),
+        ("*fp16", "gelu_tanh"),
+    ],
+)
+@pytest.mark.parametrize("static", [False, True])
+def test_amd_split_k_preparation_compiles_without_spills(architecture, dtype, activation, static):
+    _assert_amd_split_k_compiles_without_spills(
+        architecture, dtype=dtype, activation=activation, up_first=False, static=static
+    )
+
+
+def _assert_amd_split_k_compiles_without_spills(
+    architecture: str,
+    *,
+    dtype: str,
+    activation: str | None,
+    up_first: bool,
+    static: bool,
+) -> None:
+    signature = {
+        "x_ptr": dtype,
+        **(
+            {"q_out_ptr": "*i8", "scale_out_ptr": "*fp32", "static_scale_ptr": "*fp32"}
+            if static
+            else {"rot_out_ptr": "*fp32", "partial_amax_ptr": "*fp32"}
+        ),
+        "rows": "i32",
+        "row_width": "i32",
+        "num_tiles": "i32",
+    }
+    constexprs = {
+        **(
+            {"rot_out_ptr": None, "partial_amax_ptr": None}
+            if static
+            else {"q_out_ptr": None, "scale_out_ptr": None, "static_scale_ptr": None}
+        ),
+        "block_k": 1024,
+        "group_size": 256,
+        "inverse_sqrt_group": 256**-0.5,
+        "activation_fn": activation,
+        "accelerator_backend": "hip",
+        "up_first": up_first,
+        "has_static_scale": static,
+    }
+    compiled = triton.compile(
+        ASTSource(kernels_weights.rotate_quantize_split_k_kernel, signature, constexprs=constexprs),
+        target=GPUTarget("hip", architecture, 64 if architecture == "gfx942" else 32),
+        options={"num_warps": 4},
+    )
+    assert compiled.asm["hsaco"]
+    assert "arith.truncf" not in compiled.asm["ttir"]
+    assert ".vgpr_spill_count: 0" in compiled.asm["amdgcn"]
+    assert ".private_segment_fixed_size: 0" in compiled.asm["amdgcn"]
+    if activation == "gelu_tanh":
+        assert "ocml_tanh" not in compiled.asm["llir"]
+    if static:
+        assert "tt.reduce" not in compiled.asm["ttir"]
+
+
+@pytest.mark.parametrize("architecture", ["gfx942", "gfx1100", "gfx1151", "gfx1201"])
+def test_amd_split_k_quantize_rows_compiles_without_spills(architecture):
+    compiled = triton.compile(
+        ASTSource(
+            kernels_weights.quantize_split_k_rows_kernel,
+            {
+                "rot_ptr": "*fp32",
+                "partial_amax_ptr": "*fp32",
+                "q_out_ptr": "*i8",
+                "scale_out_ptr": "*fp32",
+                "rows": "i32",
+                "row_width": "i32",
+                "num_tiles": "i32",
+            },
+            constexprs={
+                "block_k": 1024,
+                "reduce_block": 256,
+                "accelerator_backend": "hip",
+            },
+        ),
+        target=GPUTarget("hip", architecture, 64 if architecture == "gfx942" else 32),
+        options={"num_warps": 4},
+    )
+    assert compiled.asm["hsaco"]
+    assert ".vgpr_spill_count: 0" in compiled.asm["amdgcn"]
+    assert ".private_segment_fixed_size: 0" in compiled.asm["amdgcn"]
+
+
+@pytest.mark.parametrize("architecture", ["gfx942", "gfx1100", "gfx1151", "gfx1201"])
+@pytest.mark.parametrize(
+    ("dtype", "activation"),
+    [
+        ("*bf16", None),
+        ("*bf16", "swiglu"),
+        ("*fp16", "gelu_tanh"),
+    ],
+)
+def test_amd_streaming_rows_preparation_compiles_without_spills(architecture, dtype, activation):
+    _assert_amd_streaming_rows_compiles_without_spills(
+        architecture, dtype=dtype, activation=activation, up_first=False
+    )
+
+
+def _assert_amd_streaming_rows_compiles_without_spills(
+    architecture: str,
+    *,
+    dtype: str,
+    activation: str | None,
+    up_first: bool,
+) -> None:
+    compiled = triton.compile(
+        ASTSource(
+            kernels_weights.rotate_quantize_streaming_rows_kernel,
+            {
+                "x_ptr": dtype,
+                "q_out_ptr": "*i8",
+                "scale_out_ptr": "*fp32",
+                "rows": "i32",
+                "row_width": "i32",
+            },
+            constexprs={
+                "block_k": 2048,
+                "group_size": 256,
+                "inverse_sqrt_group": 256**-0.5,
+                "activation_fn": activation,
+                "accelerator_backend": "hip",
+                "up_first": up_first,
+            },
+        ),
+        target=GPUTarget("hip", architecture, 64 if architecture == "gfx942" else 32),
+        options={"num_warps": 8},
+    )
+    assert compiled.asm["hsaco"]
+    assert "arith.truncf" not in compiled.asm["ttir"]
+    assert ".vgpr_spill_count: 0" in compiled.asm["amdgcn"]
+    assert ".private_segment_fixed_size: 0" in compiled.asm["amdgcn"]
+    if activation == "gelu_tanh":
+        assert "ocml_tanh" not in compiled.asm["llir"]
+
+
+def test_amd_wide_k_preparation_up_first_and_gfx1200_smoke_compile():
+    """Cover up_first=True and identical-ISA gfx1200 target wiring without Cartesian matrices."""
+    _assert_amd_split_k_compiles_without_spills(
+        "gfx1201", dtype="*bf16", activation="swiglu", up_first=True, static=False
+    )
+    _assert_amd_streaming_rows_compiles_without_spills(
+        "gfx1201", dtype="*bf16", activation="swiglu", up_first=True
+    )
+    _assert_amd_split_k_compiles_without_spills(
+        "gfx1200", dtype="*bf16", activation="swiglu", up_first=False, static=False
+    )
+    _assert_amd_streaming_rows_compiles_without_spills(
+        "gfx1200", dtype="*bf16", activation="swiglu", up_first=False
+    )
+
+
 @pytest.mark.parametrize(
     ("output_type", "fuse_swiglu", "full_rows", "has_bias"),
     [

@@ -165,8 +165,8 @@ def test_wide_nvidia_preparation_uses_split_triton_fallback(monkeypatch):
     actual = torch.ops.piper_kernels.convrot_int8_prepare_input(value, 256)
     expected = reference.prepare_input(value, 256)
     assert "rotate_quantize_rows_kernel" not in launched
-    assert "rotate_groups_kernel" in launched
-    assert "quantize_rows_kernel" in launched
+    assert "rotate_quantize_split_k_kernel" in launched
+    assert "quantize_split_k_rows_kernel" in launched
     assert (actual[0].short() - expected[0].short()).abs().max().item() <= 1
     torch.testing.assert_close(actual[1], expected[1], rtol=1e-5, atol=1e-7)
 
