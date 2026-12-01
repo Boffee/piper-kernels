@@ -81,7 +81,6 @@ def trellis_gluon_w8a8_kernel(
     num_warps_cfg: gl.constexpr,
     block_size: gl.constexpr,
     has_bias: gl.constexpr,
-    needs_w2: gl.constexpr,
     accumulator_seed: gl.constexpr,
     variable_rows: gl.constexpr = False,
     write_raw_int32: gl.constexpr = False,
@@ -145,9 +144,9 @@ def trellis_gluon_w8a8_kernel(
         num_warps_cfg=num_warps_cfg,
         block_size=block_size,
         has_bias=has_bias,
-        needs_w2=needs_w2,
         accumulator_seed=accumulator_seed,
         variable_rows=variable_rows,
+        has_align=False,
         write_raw_int32=write_raw_int32,
         gather_free=False,
         b_threads_m=b_threads_m,
@@ -232,7 +231,6 @@ def launch_w8a8(
             num_warps_cfg=schedule.num_warps,
             block_size=launch.block_size,
             has_bias=(not write_raw_int32) and launch.has_bias,
-            needs_w2=launch.needs_w2,
             accumulator_seed=accumulator_seed,
             variable_rows=launch.variable_rows,
             write_raw_int32=write_raw_int32,
@@ -289,7 +287,7 @@ def compile_gluon_w8a8(
         if write_raw_int32
         else (out_ty if bias_dtype is None else TRITON_FLOAT_POINTER_TYPES[bias_dtype])
     )
-    needs_w2 = True if variable_rows else (layout.block_bits > 5 * layout.block_size)
+    del layout
     accel = AcceleratorTarget.from_compiler_target(target)
     blocks_per_row = input_features // block_size
     output_tiles = (
@@ -328,7 +326,6 @@ def compile_gluon_w8a8(
         "num_warps_cfg": schedule.num_warps,
         "block_size": block_size,
         "has_bias": False if write_raw_int32 else (bias_dtype is not None),
-        "needs_w2": needs_w2,
         "accumulator_seed": accumulator_seed,
         "variable_rows": variable_rows,
         "write_raw_int32": write_raw_int32,

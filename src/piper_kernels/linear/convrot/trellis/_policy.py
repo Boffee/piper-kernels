@@ -168,7 +168,6 @@ class GluonW8A8Launch:
     step_bits: int
     num_wide_steps: int
     variable_rows: bool
-    needs_w2: bool
     m_tiles: int
     n_tiles: int
     has_bias: bool
@@ -191,13 +190,11 @@ def prepare_gluon_w8a8_launch(
     if variable_rows:
         layout: TrellisLayout | None = None
         bpb = step_bits = num_wide_steps = 0
-        needs_w2 = True
     else:
         layout = TrellisLayout.from_storage(block_size, bytes_per_block)
         bpb = layout.bytes_per_block
         step_bits = layout.step_bits
         num_wide_steps = layout.num_wide_steps
-        needs_w2 = layout.block_bits > 5 * layout.block_size
     return GluonW8A8Launch(
         m=m,
         n=n,
@@ -209,7 +206,6 @@ def prepare_gluon_w8a8_launch(
         step_bits=step_bits,
         num_wide_steps=num_wide_steps,
         variable_rows=variable_rows,
-        needs_w2=needs_w2,
         m_tiles=(m + block_m - 1) // block_m,
         n_tiles=(n + block_n - 1) // block_n,
         has_bias=has_bias,

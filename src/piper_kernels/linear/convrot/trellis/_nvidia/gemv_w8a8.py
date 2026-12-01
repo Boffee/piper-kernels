@@ -1,4 +1,4 @@
-"""NVIDIA SM12x zero-SMEM Gluon ``dp4a`` W8A8 GEMV kernel and offline compiler."""
+"""NVIDIA SM12x zero-SMEM Gluon ``dp4a`` W8A8 GEMV kernel and offline compiler for Trellis v4."""
 
 # Gluon exposes low-level signatures and layouts that are not modeled by static type checkers.
 # ruff: noqa: ANN001, ANN202, PLR0913, PLR0915, PLR0917
@@ -22,13 +22,12 @@ from piper_kernels._triton.primitives import (
     default_triton_compile,
 )
 from piper_kernels._triton.runtime import device_context
-from piper_kernels.trellis._layout import WRAP_GUARD_BYTES, TrellisLayout
+from piper_kernels.trellis._layout import TrellisLayout
 from piper_kernels.trellis._nvidia.gemv_w8a8 import dp4a_w8a8_gemv_accumulate
+from piper_kernels.trellis._nvidia.isa import is_one_win_layout
 
 from .gluon import REDUCE_BLOCK_N, trellis_gluon_w8a8_reduce_kernel
 from .policy import NvidiaW8A8GemvSchedule
-
-_WRAP_GUARD_BYTES = gl.constexpr(WRAP_GUARD_BYTES)
 
 
 @gluon.jit
@@ -51,12 +50,12 @@ def _store_w8a8_row(
     if is_splitk:
         partial_base = (pid_k.to(gl.int64) * m + m_idx) * n + rn.to(gl.int64)
         gl.store(out_ptr + partial_base, acc_1d, mask=n_mask)
-        return
-    a_sc = gl.load(x_scale_ptr + m_idx)
-    row_scaled = acc_1d.to(gl.float32) * a_sc
-    out = gl.fma(row_scaled, r_sc, bias_val) if has_bias else (row_scaled * r_sc)
-    out_row = gl.full((), m_idx, gl.int64) * n + rn.to(gl.int64)
-    gl.store(out_ptr + out_row, out.to(out_ptr.dtype.element_ty), mask=n_mask)
+    else:
+        a_sc = gl.load(x_scale_ptr + m_idx)
+        row_scaled = acc_1d.to(gl.float32) * a_sc
+        out = gl.fma(row_scaled, r_sc, bias_val) if has_bias else (row_scaled * r_sc)
+        out_row = gl.full((), m_idx, gl.int64) * n + rn.to(gl.int64)
+        gl.store(out_ptr + out_row, out.to(out_ptr.dtype.element_ty), mask=n_mask)
 
 
 @gluon.jit(
@@ -95,10 +94,11 @@ def trellis_dp4a_w8a8_gemv_kernel(
     num_warps_cfg: gl.constexpr,
     has_bias: gl.constexpr,
     variable_rows: gl.constexpr,
-    needs_w2: gl.constexpr,
+    one_win: gl.constexpr,
+    whole_blk: gl.constexpr,
     is_splitk: gl.constexpr,
 ):
-    """Fused SM12x zero-SMEM Gluon ``dp4a`` W8A8 Split-K GEMV (uniform and variable-row)."""
+    """Fused SM12x zero-SMEM Gluon ``dp4a`` W8A8 Split-K GEMV for Trellis v4."""
     gl.static_assert(
         (block_size == 64) | (block_size == 128) | (block_size == 192) | (block_size == 256)
     )
@@ -106,6 +106,7 @@ def trellis_dp4a_w8a8_gemv_kernel(
     gl.static_assert((block_m >= 1) & (block_m <= 8))
 
     block_u32: gl.constexpr = block_size // 4
+    num_steps: gl.constexpr = block_size // 2
     k_u32: gl.constexpr = 32
     block_n: gl.constexpr = rows_per_warp * num_warps_cfg
 
@@ -138,7 +139,6 @@ def trellis_dp4a_w8a8_gemv_kernel(
         bs_u32_ptr = bs_ptr.to(gl.pointer_type(gl.uint32))
         row_bscale_base = rn_safe.to(gl.int64) * blocks_per_row
         zero_b = gl.zeros([block_n, k_u32], gl.uint32, layout=b_layout)
-        zero_bs_col = gl.zeros([1, k_u32], gl.int32, layout=b_layout)
         k_u32_stride = blocks_per_row.to(gl.int64) * block_u32
 
         if variable_rows:
@@ -147,35 +147,37 @@ def trellis_dp4a_w8a8_gemv_kernel(
             row_next = gl.load(row_offsets_ptr + rn_safe + 1).to(gl.int64)
             rel_off = row_off - base_off
             width = (row_next - row_off).to(gl.int32)
-            max_width: gl.constexpr = (6 * block_size) // 8 + _WRAP_GUARD_BYTES
-            valid_w = (width > _WRAP_GUARD_BYTES) & (width <= max_width)
+            max_width: gl.constexpr = (6 * block_size) // 8
+            valid_w = (width >= 4) & (width <= max_width)
             safe_rel_off = gl.maximum(rel_off, 0)
             safe_width = gl.where(valid_w, width, 0)
-            eff_bits = gl.maximum(safe_width - _WRAP_GUARD_BYTES, 0) * 8
-            eff_step_bits = eff_bits // block_size
-            eff_wide_steps = eff_bits - eff_step_bits * block_size
+            eff_bits = safe_width * 8
+            eff_step_bits = eff_bits // num_steps
+            eff_wide_steps = eff_bits - eff_step_bits * num_steps
             row_base_bytes = safe_rel_off * blocks_per_row.to(gl.int64)
             row_end_bytes = row_base_bytes + blocks_per_row.to(gl.int64) * safe_width.to(gl.int64)
-            row_safe = (
+            row_safe_1d = (
                 (base_off >= 0)
                 & (rel_off >= 0)
                 & valid_w
                 & n_mask
                 & (row_end_bytes <= bitstreams_bytes)
-            )[:, None]
-            row_wb = gl.where(row_safe, (row_base_bytes >> 2)[:, None], 0).to(gl.int32)
-            wpb = gl.where(row_safe, (safe_width >> 2)[:, None], 0)
+            )
+            row_safe_2d = row_safe_1d[:, None]
+            row_wb = gl.where(row_safe_2d, (row_base_bytes >> 2)[:, None], 0).to(gl.int32)
+            wpb = gl.where(row_safe_2d, (safe_width >> 2)[:, None], 0)
         else:
             wpb = bytes_per_block >> 2
             row_wb = 0
             eff_step_bits = step_bits
             eff_wide_steps = num_wide_steps
-            row_safe = True
+            row_safe_1d = True
+            row_safe_2d = True
 
         acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7 = dp4a_w8a8_gemv_accumulate(
             acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7,
             bs_u32_ptr, b_scale_ptr, x_u32_ptr,
-            row_bscale_base, zero_bs_col, row_wb, wpb, row_safe, 0, 0, 0, g_u32,
+            row_bscale_base, row_wb, wpb, row_safe_1d, row_safe_2d, 0, 0, 0, g_u32,
             eff_step_bits, eff_wide_steps, zero_b,
             0, k_u32_stride, 2 * k_u32_stride, 3 * k_u32_stride,
             4 * k_u32_stride, 5 * k_u32_stride, 6 * k_u32_stride, 7 * k_u32_stride,
@@ -183,8 +185,11 @@ def trellis_dp4a_w8a8_gemv_kernel(
             block_size=block_size,
             block_m=block_m,
             variable_rows=variable_rows,
-            needs_w2=needs_w2,
+            one_win=one_win,
             has_tail_bytes=False,
+            has_align=False,
+            single_warp=(num_warps_cfg == 1),
+            whole_blk=whole_blk,
         )  # fmt: skip
 
     r_sc = (
@@ -265,14 +270,18 @@ def launch_w8a8_gemv(
     if variable_rows:
         row_offsets_arg = row_offsets.contiguous()
         bytes_per_block = step_bits = num_wide_steps = 0
-        needs_w2 = True
+        one_win = False
+        whole_blk = False
     else:
         layout = TrellisLayout.from_storage(block_size, bitstreams.shape[2])
         row_offsets_arg = None
         bytes_per_block = layout.bytes_per_block
         step_bits = layout.step_bits
         num_wide_steps = layout.num_wide_steps
-        needs_w2 = layout.block_bits > 5 * layout.block_size
+        one_win = is_one_win_layout(block_size, bytes_per_block) and (
+            input_qdata.data_ptr() % 8 == 0
+        )
+        whole_blk = block_size == 256 and bytes_per_block <= 128
 
     is_splitk = schedule.split_k > 1
     has_bias = bias is not None
@@ -280,7 +289,7 @@ def launch_w8a8_gemv(
     n_tiles = triton.cdiv(n, schedule.block_n)
     grid: tuple[int, ...] = (n_tiles, schedule.split_k) if is_splitk else (n_tiles,)
     launch_opts: dict[str, int] = {"num_warps": schedule.num_warps}
-    if schedule.maxnreg is not None:
+    if schedule.maxnreg is not None and (is_splitk or not has_bias):
         launch_opts["maxnreg"] = schedule.maxnreg
 
     with device_context(input_qdata.device):
@@ -313,7 +322,8 @@ def launch_w8a8_gemv(
             num_warps_cfg=schedule.num_warps,
             has_bias=False if is_splitk else has_bias,
             variable_rows=variable_rows,
-            needs_w2=needs_w2,
+            one_win=one_win,
+            whole_blk=whole_blk,
             is_splitk=is_splitk,
             **launch_opts,
         )
@@ -355,7 +365,8 @@ def compile_w8a8_gemv(
     has_bias = bias_dtype is not None
     out_ty = TRITON_FLOAT_POINTER_TYPES[input_dtype]
     bias_ty = out_ty if bias_dtype is None else TRITON_FLOAT_POINTER_TYPES[bias_dtype]
-    needs_w2 = True if variable_rows else (layout.block_bits > 5 * layout.block_size)
+    one_win = (not variable_rows) and is_one_win_layout(block_size, layout.bytes_per_block)
+    whole_blk = (not variable_rows) and block_size == 256 and layout.bytes_per_block <= 128
     signature: dict[str, str] = {
         "x_u32_ptr": "*u32",
         "x_scale_ptr": "*fp32",
@@ -383,7 +394,8 @@ def compile_w8a8_gemv(
         "num_warps_cfg": schedule.num_warps,
         "has_bias": False if is_splitk else has_bias,
         "variable_rows": variable_rows,
-        "needs_w2": needs_w2,
+        "one_win": one_win,
+        "whole_blk": whole_blk,
         "is_splitk": is_splitk,
     }
     attrs = {
@@ -392,7 +404,7 @@ def compile_w8a8_gemv(
         if ty.startswith("*")
     }
     compile_opts: dict[str, int] = {"num_warps": schedule.num_warps}
-    if schedule.maxnreg is not None:
+    if schedule.maxnreg is not None and (is_splitk or not has_bias):
         compile_opts["maxnreg"] = schedule.maxnreg
     compiled: dict[str, triton.compiler.CompiledKernel] = {
         "gemv_w8a8": compile_fn(

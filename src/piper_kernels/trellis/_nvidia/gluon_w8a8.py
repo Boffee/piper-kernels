@@ -1,4 +1,4 @@
-"""Shared NVIDIA SM12x Gluon SMEM W8A8 ``mma_v2`` tile matmul engine for ConvRot Trellis."""
+"""Shared NVIDIA SM12x Gluon SMEM W8A8 ``mma_v2`` tile matmul engine for Trellis v4."""
 
 # Gluon exposes low-level layouts and inline PTX signatures not modeled by static type checkers.
 # ruff: noqa: ANN001, ANN202, PLR0912, PLR0913, PLR0915, PLR0917
@@ -12,40 +12,14 @@ from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 from triton.experimental.gluon.language.nvidia.ampere import async_copy, mma_v2
 
-from .._layout import WRAP_GUARD_BYTES
 from .isa import (
-    gluon_decode_ue4m4,
-    gluon_pack_subtile_meta_shfl,
-    gluon_subtile_meta_shfl,
-    ptx_shfl_decode_4_and_pack_u32_fast,
-    ptx_shfl_decode_4_and_pack_u32_packed,
-    ptx_shfl_decode_4_and_pack_u32_wide,
+    gluon_load_bs_word,
+    gluon_pack_subtile_meta_v2_shfl,
+    gluon_prep_mb_dp4a,
+    gluon_subtile_meta_v2_shfl,
+    ptx_shfl_decode_v2_4w,
+    ptx_shfl_decode_v2_4w_packed,
 )
-
-_WRAP_GUARD_BYTES = gl.constexpr(WRAP_GUARD_BYTES)
-
-
-@gluon.jit
-def _load_bs_word(
-    bs_u32_ptr,
-    w_idx,
-    rem_full_words,
-    tail_word,
-    mask,
-    has_mask: gl.constexpr,
-    has_tail_bytes: gl.constexpr,
-):
-    """Load one warp-segmented ``uint32`` bitstream word with optional tail-byte assembly."""
-    if has_tail_bytes:
-        in_full = (w_idx < rem_full_words) & mask if has_mask else (w_idx < rem_full_words)
-        raw = gl.load(bs_u32_ptr + w_idx, mask=in_full, other=0, eviction_policy="evict_first")
-        is_tail = (w_idx == rem_full_words) & mask if has_mask else (w_idx == rem_full_words)
-        res = gl.where(in_full, raw, gl.where(is_tail, tail_word, 0))
-    elif has_mask:
-        res = gl.load(bs_u32_ptr + w_idx, mask=mask, other=0, eviction_policy="evict_first")
-    else:
-        res = gl.load(bs_u32_ptr + w_idx, eviction_policy="evict_first")
-    return res
 
 
 @gluon.jit
@@ -54,75 +28,70 @@ def _prepare_subtile_meta(
     g_u32,
     step_bits,
     num_wide_steps,
-    bit_align,
+    wpb,
+    row_safe_2d,
     block_k: gl.constexpr,
     block_size: gl.constexpr,
     variable_rows: gl.constexpr,
 ):
-    """Compute subtile bitstream word offsets and decode shift metadata."""
+    """Compute circular guard-free V=2 subtile word offsets and warp-shuffle decode metadata."""
     if variable_rows:
-        meta = gluon_pack_subtile_meta_shfl(
-            sub,
-            g_u32,
-            step_bits,
-            num_wide_steps,
-            bit_align,
-            block_k=block_k,
-            block_size=block_size,
+        meta = gl.where(
+            row_safe_2d,
+            gluon_pack_subtile_meta_v2_shfl(
+                sub,
+                g_u32,
+                step_bits,
+                num_wide_steps,
+                wpb,
+                block_k=block_k,
+                block_size=block_size,
+            ),
+            0,
         )
-        off = (meta >> 25).to(gl.int32)
-        fw, r0, a1, a2, a3 = 0, 0, 0, 0, 0
+        off = (meta >> 20).to(gl.int32)
+        fw0, fw1, r0, d1 = 0, 0, 0, 0
     else:
-        off_1d, fw, r0, a1, a2, a3 = gluon_subtile_meta_shfl(
+        off_1d, fw0, fw1, r0, d1 = gluon_subtile_meta_v2_shfl(
             sub,
             g_u32,
             step_bits,
             num_wide_steps,
+            wpb,
             block_k=block_k,
             block_size=block_size,
         )
         off = off_1d[None, :]
         meta = 0
-    return off, meta, fw, r0, a1, a2, a3
+    return off, meta, fw0, fw1, r0, d1
 
 
 @gluon.jit
 def _decode_shfl(
     w_lane,
     meta,
-    fw_rel,
+    fw0,
+    fw1,
     r0,
-    a1,
-    a2,
-    a3,
+    d1,
     zero_b,
-    b_sc,
+    mb_x4,
+    bias,
     shfl_c: gl.constexpr,
-    needs_w2: gl.constexpr,
     variable_rows: gl.constexpr,
 ):
+    """Decode two V=2 18-bit states into four packed Fix8+Rnd ``int8`` weights per lane."""
     if variable_rows:
-        res = ptx_shfl_decode_4_and_pack_u32_packed(w_lane, meta, b_sc, shfl_c)
-    elif not needs_w2:
-        res = ptx_shfl_decode_4_and_pack_u32_fast(
-            w_lane,
-            fw_rel[None, :] + zero_b,
-            r0[None, :] + zero_b,
-            a1[None, :] + zero_b,
-            a2[None, :] + zero_b,
-            a3[None, :] + zero_b,
-            b_sc,
-            shfl_c,
-        )
+        res = ptx_shfl_decode_v2_4w_packed(w_lane, meta, mb_x4, bias, shfl_c)
     else:
-        res = ptx_shfl_decode_4_and_pack_u32_wide(
+        res = ptx_shfl_decode_v2_4w(
             w_lane,
-            fw_rel[None, :] + zero_b,
+            fw0[None, :] + zero_b,
+            fw1[None, :] + zero_b,
             r0[None, :] + zero_b,
-            a1[None, :] + zero_b,
-            a2[None, :] + zero_b,
-            a3[None, :] + zero_b,
-            b_sc,
+            d1[None, :] + zero_b,
+            mb_x4,
+            bias,
             shfl_c,
         )
     return res
@@ -153,24 +122,23 @@ def _decode_store_mma(
     acc,
     w_lane,
     meta,
-    fw_rel,
+    fw0,
+    fw1,
     r0,
-    a1,
-    a2,
-    a3,
+    d1,
     zero_b,
-    b_sc,
+    mb_x4,
+    bias,
     a_dot_layout: gl.constexpr,
     b_dot_layout: gl.constexpr,
     block_k: gl.constexpr,
     mma_k: gl.constexpr,
     shfl_c: gl.constexpr,
-    needs_w2: gl.constexpr,
     variable_rows: gl.constexpr,
 ):
     # Issue STSM before MMA so decoded weight registers retire without bloating live range.
     packed = _decode_shfl(
-        w_lane, meta, fw_rel, r0, a1, a2, a3, zero_b, b_sc, shfl_c, needs_w2, variable_rows
+        w_lane, meta, fw0, fw1, r0, d1, zero_b, mb_x4, bias, shfl_c, variable_rows
     )
     smem_b_u32_nxt.store(packed)
     acc = _mma_2d(smem_a_cur, smem_b_cur, acc, a_dot_layout, b_dot_layout, block_k, mma_k)
@@ -190,17 +158,19 @@ def _loop_two_subtiles(
     a_m_mask,
     b_scale_ptr,
     row_bscale_base,
-    zero_bs_col,
     bs_u32_ptr,
     row_wb,
     wpb,
-    bit_align,
+    row_safe_1d,
+    row_safe_2d,
+    align_bits,
     rem_full_words,
     tail_word,
     g_u32,
     step_bits,
     num_wide_steps,
     zero_b,
+    zero_b_i32,
     b_start,
     b_end,
     a_dot_layout: gl.constexpr,
@@ -209,46 +179,77 @@ def _loop_two_subtiles(
     block_k: gl.constexpr,
     mma_k: gl.constexpr,
     shfl_c: gl.constexpr,
-    needs_w2: gl.constexpr,
     variable_rows: gl.constexpr,
     has_tail_bytes: gl.constexpr,
+    has_align: gl.constexpr,
 ):
-    off0, meta0, fw0, r0_0, a1_0, a2_0, a3_0 = _prepare_subtile_meta(
-        0, g_u32, step_bits, num_wide_steps, bit_align, block_k, block_size, variable_rows
+    off0, meta0, fw0_0, fw1_0, r0_0, d1_0 = _prepare_subtile_meta(
+        0, g_u32, step_bits, num_wide_steps, wpb, row_safe_2d, block_k, block_size, variable_rows
     )
-    off1, meta1, fw1, r0_1, a1_1, a2_1, a3_1 = _prepare_subtile_meta(
-        1, g_u32, step_bits, num_wide_steps, bit_align, block_k, block_size, variable_rows
+    off1, meta1, fw0_1, fw1_1, r0_1, d1_1 = _prepare_subtile_meta(
+        1, g_u32, step_bits, num_wide_steps, wpb, row_safe_2d, block_k, block_size, variable_rows
     )
-    blk_idx = (row_bscale_base + b_start)[:, None]
     blk_wb = row_wb + b_start * wpb
-    b_sc_u8 = gl.load(b_scale_ptr + blk_idx + zero_bs_col)
-    w_cur = _load_bs_word(
-        bs_u32_ptr, blk_wb + off0, rem_full_words, tail_word, True, False, has_tail_bytes
+    b_sc_u8 = gl.load(b_scale_ptr + row_bscale_base + b_start)
+    w_cur = gluon_load_bs_word(
+        bs_u32_ptr,
+        blk_wb + off0,
+        row_safe_2d,
+        True,
+        rem_full_words,
+        tail_word,
+        align_bits,
+        variable_rows,
+        False,
+        has_tail_bytes,
+        has_align,
     )
-    w_nxt = _load_bs_word(
-        bs_u32_ptr, blk_wb + off1, rem_full_words, tail_word, True, False, has_tail_bytes
+    w_nxt = gluon_load_bs_word(
+        bs_u32_ptr,
+        blk_wb + off1,
+        row_safe_2d,
+        True,
+        rem_full_words,
+        tail_word,
+        align_bits,
+        variable_rows,
+        False,
+        has_tail_bytes,
+        has_align,
     )
     async_copy.async_load(smem_a.index(0), a_ptr + a_row_base + b_start * block_size, mask=a_m_mask)
     async_copy.commit_group()
-    b_sc = gluon_decode_ue4m4(b_sc_u8)
+    mb_x4_1d, bias_1d = gluon_prep_mb_dp4a(b_sc_u8, row_safe_1d, variable_rows)
+    mb_x4 = mb_x4_1d[:, None] + zero_b
+    bias = bias_1d[:, None] + zero_b_i32
     packed = _decode_shfl(
-        w_cur, meta0, fw0, r0_0, a1_0, a2_0, a3_0, zero_b, b_sc, shfl_c, needs_w2, variable_rows
+        w_cur, meta0, fw0_0, fw1_0, r0_0, d1_0, zero_b, mb_x4, bias, shfl_c, variable_rows
     )
     smem_b_u32.index(0).store(packed)
     async_copy.wait_group(0)
     gl.barrier()
 
     for blk in range(b_start, b_end - 1):
-        blk_idx = (row_bscale_base + (blk + 1))[:, None]
-        blk_wb = row_wb + (blk + 1) * wpb
+        nb = blk + 1
+        blk_wb = row_wb + nb * wpb
         async_copy.async_load(
             smem_a.index(1), a_ptr + a_row_base + (blk * block_size + block_k), mask=a_m_mask
         )
         async_copy.commit_group()
-        w_cur = _load_bs_word(
-            bs_u32_ptr, blk_wb + off0, rem_full_words, tail_word, True, False, has_tail_bytes
+        w_cur = gluon_load_bs_word(
+            bs_u32_ptr,
+            blk_wb + off0,
+            row_safe_2d,
+            True,
+            rem_full_words,
+            tail_word,
+            align_bits,
+            variable_rows,
+            False,
+            has_tail_bytes,
+            has_align,
         )
-        b_sc_nxt_u8 = gl.load(b_scale_ptr + blk_idx + zero_bs_col)
+        b_sc_nxt_u8 = gl.load(b_scale_ptr + row_bscale_base + nb)
         acc = _decode_store_mma(
             smem_a.index(0),
             smem_b.index(0),
@@ -256,30 +257,39 @@ def _loop_two_subtiles(
             acc,
             w_nxt,
             meta1,
-            fw1,
+            fw0_1,
+            fw1_1,
             r0_1,
-            a1_1,
-            a2_1,
-            a3_1,
+            d1_1,
             zero_b,
-            b_sc,
+            mb_x4,
+            bias,
             a_dot_layout,
             b_dot_layout,
             block_k,
             mma_k,
             shfl_c,
-            needs_w2,
             variable_rows,
         )
 
-        async_copy.async_load(
-            smem_a.index(0), a_ptr + a_row_base + (blk + 1) * block_size, mask=a_m_mask
-        )
+        async_copy.async_load(smem_a.index(0), a_ptr + a_row_base + nb * block_size, mask=a_m_mask)
         async_copy.commit_group()
-        w_nxt = _load_bs_word(
-            bs_u32_ptr, blk_wb + off1, rem_full_words, tail_word, True, False, has_tail_bytes
+        w_nxt = gluon_load_bs_word(
+            bs_u32_ptr,
+            blk_wb + off1,
+            row_safe_2d,
+            True,
+            rem_full_words,
+            tail_word,
+            align_bits,
+            variable_rows,
+            False,
+            has_tail_bytes,
+            has_align,
         )
-        b_sc = gluon_decode_ue4m4(b_sc_nxt_u8)
+        mb_x4_1d, bias_1d = gluon_prep_mb_dp4a(b_sc_nxt_u8, row_safe_1d, variable_rows)
+        mb_x4 = mb_x4_1d[:, None] + zero_b
+        bias = bias_1d[:, None] + zero_b_i32
         acc = _decode_store_mma(
             smem_a.index(1),
             smem_b.index(1),
@@ -287,19 +297,18 @@ def _loop_two_subtiles(
             acc,
             w_cur,
             meta0,
-            fw0,
+            fw0_0,
+            fw1_0,
             r0_0,
-            a1_0,
-            a2_0,
-            a3_0,
+            d1_0,
             zero_b,
-            b_sc,
+            mb_x4,
+            bias,
             a_dot_layout,
             b_dot_layout,
             block_k,
             mma_k,
             shfl_c,
-            needs_w2,
             variable_rows,
         )
 
@@ -314,19 +323,18 @@ def _loop_two_subtiles(
         acc,
         w_nxt,
         meta1,
-        fw1,
+        fw0_1,
+        fw1_1,
         r0_1,
-        a1_1,
-        a2_1,
-        a3_1,
+        d1_1,
         zero_b,
-        b_sc,
+        mb_x4,
+        bias,
         a_dot_layout,
         b_dot_layout,
         block_k,
         mma_k,
         shfl_c,
-        needs_w2,
         variable_rows,
     )
     return _mma_2d(
@@ -345,17 +353,19 @@ def _loop_single_subtile(
     a_m_mask,
     b_scale_ptr,
     row_bscale_base,
-    zero_bs_col,
     bs_u32_ptr,
     row_wb,
     wpb,
-    bit_align,
+    row_safe_1d,
+    row_safe_2d,
+    align_bits,
     rem_full_words,
     tail_word,
     g_u32,
     step_bits,
     num_wide_steps,
     zero_b,
+    zero_b_i32,
     b_start,
     b_end,
     a_dot_layout: gl.constexpr,
@@ -364,41 +374,59 @@ def _loop_single_subtile(
     block_k: gl.constexpr,
     mma_k: gl.constexpr,
     shfl_c: gl.constexpr,
-    needs_w2: gl.constexpr,
     variable_rows: gl.constexpr,
     has_tail_bytes: gl.constexpr,
+    has_align: gl.constexpr,
 ):
-    off0, meta0, fw0, r0_0, a1_0, a2_0, a3_0 = _prepare_subtile_meta(
-        0, g_u32, step_bits, num_wide_steps, bit_align, block_k, block_size, variable_rows
+    off0, meta0, fw0_0, fw1_0, r0_0, d1_0 = _prepare_subtile_meta(
+        0, g_u32, step_bits, num_wide_steps, wpb, row_safe_2d, block_k, block_size, variable_rows
     )
-    blk_idx0 = (row_bscale_base + b_start)[:, None]
     blk_wb0 = row_wb + b_start * wpb
-    b_sc0_u8 = gl.load(b_scale_ptr + blk_idx0 + zero_bs_col)
-    w0 = _load_bs_word(
-        bs_u32_ptr, blk_wb0 + off0, rem_full_words, tail_word, True, False, has_tail_bytes
+    b_sc0_u8 = gl.load(b_scale_ptr + row_bscale_base + b_start)
+    w0 = gluon_load_bs_word(
+        bs_u32_ptr,
+        blk_wb0 + off0,
+        row_safe_2d,
+        True,
+        rem_full_words,
+        tail_word,
+        align_bits,
+        variable_rows,
+        False,
+        has_tail_bytes,
+        has_align,
     )
     has1 = b_start + 1 < b_end
     blk1 = gl.minimum(b_start + 1, b_end - 1)
-    blk_idx1 = (row_bscale_base + blk1)[:, None]
     blk_wb1 = row_wb + blk1 * wpb
-    b_sc_nxt_u8 = gl.load(b_scale_ptr + blk_idx1 + zero_bs_col, mask=has1, other=0)
-    w_nxt = _load_bs_word(
-        bs_u32_ptr, blk_wb1 + off0, rem_full_words, tail_word, has1, True, has_tail_bytes
+    b_sc_nxt_u8 = gl.load(b_scale_ptr + row_bscale_base + blk1, mask=has1, other=0)
+    w_nxt = gluon_load_bs_word(
+        bs_u32_ptr,
+        blk_wb1 + off0,
+        row_safe_2d,
+        has1,
+        rem_full_words,
+        tail_word,
+        align_bits,
+        variable_rows,
+        True,
+        has_tail_bytes,
+        has_align,
     )
     async_copy.async_load(smem_a.index(0), a_ptr + a_row_base + b_start * block_size, mask=a_m_mask)
     async_copy.commit_group()
+    mb_x4_1d, bias_1d = gluon_prep_mb_dp4a(b_sc0_u8, row_safe_1d, variable_rows)
     p0 = _decode_shfl(
         w0,
         meta0,
-        fw0,
+        fw0_0,
+        fw1_0,
         r0_0,
-        a1_0,
-        a2_0,
-        a3_0,
+        d1_0,
         zero_b,
-        gluon_decode_ue4m4(b_sc0_u8),
+        mb_x4_1d[:, None] + zero_b,
+        bias_1d[:, None] + zero_b_i32,
         shfl_c,
-        needs_w2,
         variable_rows,
     )
     smem_b_u32.index(0).store(p0)
@@ -414,12 +442,22 @@ def _loop_single_subtile(
         async_copy.commit_group()
         has2 = blk + 2 < b_end
         blk2 = gl.minimum(blk + 2, b_end - 1)
-        idx2 = (row_bscale_base + blk2)[:, None]
         wb2 = row_wb + blk2 * wpb
-        w_cur = _load_bs_word(
-            bs_u32_ptr, wb2 + off0, rem_full_words, tail_word, has2, True, has_tail_bytes
+        w_cur = gluon_load_bs_word(
+            bs_u32_ptr,
+            wb2 + off0,
+            row_safe_2d,
+            has2,
+            rem_full_words,
+            tail_word,
+            align_bits,
+            variable_rows,
+            True,
+            has_tail_bytes,
+            has_align,
         )
-        b_sc_u8 = gl.load(b_scale_ptr + idx2 + zero_bs_col, mask=has2, other=0)
+        b_sc_u8 = gl.load(b_scale_ptr + row_bscale_base + blk2, mask=has2, other=0)
+        mb_x4_1d, bias_1d = gluon_prep_mb_dp4a(b_sc_nxt_u8, row_safe_1d, variable_rows)
         acc = _decode_store_mma(
             smem_a.index(stage),
             smem_b.index(stage),
@@ -427,19 +465,18 @@ def _loop_single_subtile(
             acc,
             w_nxt,
             meta0,
-            fw0,
+            fw0_0,
+            fw1_0,
             r0_0,
-            a1_0,
-            a2_0,
-            a3_0,
+            d1_0,
             zero_b,
-            gluon_decode_ue4m4(b_sc_nxt_u8),
+            mb_x4_1d[:, None] + zero_b,
+            bias_1d[:, None] + zero_b_i32,
             a_dot_layout,
             b_dot_layout,
             block_k,
             mma_k,
             shfl_c,
-            needs_w2,
             variable_rows,
         )
         w_nxt = w_cur
@@ -462,17 +499,19 @@ def _loop_three_subtiles(
     a_m_mask,
     b_scale_ptr,
     row_bscale_base,
-    zero_bs_col,
     bs_u32_ptr,
     row_wb,
     wpb,
-    bit_align,
+    row_safe_1d,
+    row_safe_2d,
+    align_bits,
     rem_full_words,
     tail_word,
     g_u32,
     step_bits,
     num_wide_steps,
     zero_b,
+    zero_b_i32,
     b_start,
     b_end,
     a_dot_layout: gl.constexpr,
@@ -481,32 +520,54 @@ def _loop_three_subtiles(
     block_k: gl.constexpr,
     mma_k: gl.constexpr,
     shfl_c: gl.constexpr,
-    needs_w2: gl.constexpr,
     variable_rows: gl.constexpr,
     has_tail_bytes: gl.constexpr,
+    has_align: gl.constexpr,
 ):
-    off0, meta0, fw0, r0_0, a1_0, a2_0, a3_0 = _prepare_subtile_meta(
-        0, g_u32, step_bits, num_wide_steps, bit_align, block_k, block_size, variable_rows
+    off0, meta0, fw0_0, fw1_0, r0_0, d1_0 = _prepare_subtile_meta(
+        0, g_u32, step_bits, num_wide_steps, wpb, row_safe_2d, block_k, block_size, variable_rows
     )
-    off1, meta1, fw1, r0_1, a1_1, a2_1, a3_1 = _prepare_subtile_meta(
-        1, g_u32, step_bits, num_wide_steps, bit_align, block_k, block_size, variable_rows
+    off1, meta1, fw0_1, fw1_1, r0_1, d1_1 = _prepare_subtile_meta(
+        1, g_u32, step_bits, num_wide_steps, wpb, row_safe_2d, block_k, block_size, variable_rows
     )
-    off2, meta2, fw2, r0_2, a1_2, a2_2, a3_2 = _prepare_subtile_meta(
-        2, g_u32, step_bits, num_wide_steps, bit_align, block_k, block_size, variable_rows
+    off2, meta2, fw0_2, fw1_2, r0_2, d1_2 = _prepare_subtile_meta(
+        2, g_u32, step_bits, num_wide_steps, wpb, row_safe_2d, block_k, block_size, variable_rows
     )
-    blk_idx = (row_bscale_base + b_start)[:, None]
     blk_wb = row_wb + b_start * wpb
-    b_sc = gluon_decode_ue4m4(gl.load(b_scale_ptr + blk_idx + zero_bs_col))
-    w_cur = _load_bs_word(
-        bs_u32_ptr, blk_wb + off0, rem_full_words, tail_word, True, False, has_tail_bytes
+    b_sc_u8 = gl.load(b_scale_ptr + row_bscale_base + b_start)
+    w_cur = gluon_load_bs_word(
+        bs_u32_ptr,
+        blk_wb + off0,
+        row_safe_2d,
+        True,
+        rem_full_words,
+        tail_word,
+        align_bits,
+        variable_rows,
+        False,
+        has_tail_bytes,
+        has_align,
     )
-    w_nxt = _load_bs_word(
-        bs_u32_ptr, blk_wb + off1, rem_full_words, tail_word, True, False, has_tail_bytes
+    w_nxt = gluon_load_bs_word(
+        bs_u32_ptr,
+        blk_wb + off1,
+        row_safe_2d,
+        True,
+        rem_full_words,
+        tail_word,
+        align_bits,
+        variable_rows,
+        False,
+        has_tail_bytes,
+        has_align,
     )
     async_copy.async_load(smem_a.index(0), a_ptr + a_row_base + b_start * block_size, mask=a_m_mask)
     async_copy.commit_group()
+    mb_x4_1d, bias_1d = gluon_prep_mb_dp4a(b_sc_u8, row_safe_1d, variable_rows)
+    mb_x4 = mb_x4_1d[:, None] + zero_b
+    bias = bias_1d[:, None] + zero_b_i32
     packed = _decode_shfl(
-        w_cur, meta0, fw0, r0_0, a1_0, a2_0, a3_0, zero_b, b_sc, shfl_c, needs_w2, variable_rows
+        w_cur, meta0, fw0_0, fw1_0, r0_0, d1_0, zero_b, mb_x4, bias, shfl_c, variable_rows
     )
     smem_b_u32.index(0).store(packed)
     async_copy.wait_group(0)
@@ -521,8 +582,18 @@ def _loop_three_subtiles(
             smem_a.index(nxt_stage), a_ptr + a_row_base + (k_blk + block_k), mask=a_m_mask
         )
         async_copy.commit_group()
-        w_cur = _load_bs_word(
-            bs_u32_ptr, blk_wb + off2, rem_full_words, tail_word, True, False, has_tail_bytes
+        w_cur = gluon_load_bs_word(
+            bs_u32_ptr,
+            blk_wb + off2,
+            row_safe_2d,
+            True,
+            rem_full_words,
+            tail_word,
+            align_bits,
+            variable_rows,
+            False,
+            has_tail_bytes,
+            has_align,
         )
         acc = _decode_store_mma(
             smem_a.index(stage),
@@ -531,19 +602,18 @@ def _loop_three_subtiles(
             acc,
             w_nxt,
             meta1,
-            fw1,
+            fw0_1,
+            fw1_1,
             r0_1,
-            a1_1,
-            a2_1,
-            a3_1,
+            d1_1,
             zero_b,
-            b_sc,
+            mb_x4,
+            bias,
             a_dot_layout,
             b_dot_layout,
             block_k,
             mma_k,
             shfl_c,
-            needs_w2,
             variable_rows,
         )
         stage = nxt_stage
@@ -555,12 +625,21 @@ def _loop_three_subtiles(
         async_copy.commit_group()
         has_nxt = blk + 1 < b_end
         nxt_blk = gl.minimum(blk + 1, b_end - 1)
-        nxt_blk_idx = (row_bscale_base + nxt_blk)[:, None]
         nxt_blk_wb = row_wb + nxt_blk * wpb
-        w_nxt = _load_bs_word(
-            bs_u32_ptr, nxt_blk_wb + off0, rem_full_words, tail_word, has_nxt, True, has_tail_bytes
+        w_nxt = gluon_load_bs_word(
+            bs_u32_ptr,
+            nxt_blk_wb + off0,
+            row_safe_2d,
+            has_nxt,
+            rem_full_words,
+            tail_word,
+            align_bits,
+            variable_rows,
+            True,
+            has_tail_bytes,
+            has_align,
         )
-        b_sc_nxt_u8 = gl.load(b_scale_ptr + nxt_blk_idx + zero_bs_col, mask=has_nxt, other=0)
+        b_sc_nxt_u8 = gl.load(b_scale_ptr + row_bscale_base + nxt_blk, mask=has_nxt, other=0)
         acc = _decode_store_mma(
             smem_a.index(stage),
             smem_b.index(stage),
@@ -568,19 +647,18 @@ def _loop_three_subtiles(
             acc,
             w_cur,
             meta2,
-            fw2,
+            fw0_2,
+            fw1_2,
             r0_2,
-            a1_2,
-            a2_2,
-            a3_2,
+            d1_2,
             zero_b,
-            b_sc,
+            mb_x4,
+            bias,
             a_dot_layout,
             b_dot_layout,
             block_k,
             mma_k,
             shfl_c,
-            needs_w2,
             variable_rows,
         )
         stage = nxt_stage
@@ -588,20 +666,28 @@ def _loop_three_subtiles(
         if has_nxt:
             nxt_stage = stage ^ 1
             async_copy.async_load(
-                smem_a.index(nxt_stage), a_ptr + a_row_base + (blk + 1) * block_size, mask=a_m_mask
+                smem_a.index(nxt_stage),
+                a_ptr + a_row_base + (blk + 1) * block_size,
+                mask=a_m_mask,
             )
             async_copy.commit_group()
             w_cur = w_nxt
-            w_nxt = _load_bs_word(
+            w_nxt = gluon_load_bs_word(
                 bs_u32_ptr,
                 nxt_blk_wb + off1,
+                row_safe_2d,
+                True,
                 rem_full_words,
                 tail_word,
-                True,
+                align_bits,
+                variable_rows,
                 False,
                 has_tail_bytes,
+                has_align,
             )
-            b_sc = gluon_decode_ue4m4(b_sc_nxt_u8)
+            mb_x4_1d, bias_1d = gluon_prep_mb_dp4a(b_sc_nxt_u8, row_safe_1d, variable_rows)
+            mb_x4 = mb_x4_1d[:, None] + zero_b
+            bias = bias_1d[:, None] + zero_b_i32
             acc = _decode_store_mma(
                 smem_a.index(stage),
                 smem_b.index(stage),
@@ -609,19 +695,18 @@ def _loop_three_subtiles(
                 acc,
                 w_cur,
                 meta0,
-                fw0,
+                fw0_0,
+                fw1_0,
                 r0_0,
-                a1_0,
-                a2_0,
-                a3_0,
+                d1_0,
                 zero_b,
-                b_sc,
+                mb_x4,
+                bias,
                 a_dot_layout,
                 b_dot_layout,
                 block_k,
                 mma_k,
                 shfl_c,
-                needs_w2,
                 variable_rows,
             )
             stage = nxt_stage
@@ -647,13 +732,14 @@ def gluon_w8a8_tile_matmul(
     tile_len,
     n,
     blocks_per_row,
+    slot_avail_bytes,
     bytes_per_block,
     step_bits,
     num_wide_steps,
     b_start,
     b_end,
     top_k,
-    bit_align,
+    align_bits,
     rem_full_words,
     tail_word,
     block_m: gl.constexpr,
@@ -664,14 +750,15 @@ def gluon_w8a8_tile_matmul(
     warps_n: gl.constexpr,
     block_size: gl.constexpr,
     has_bias: gl.constexpr,
-    needs_w2: gl.constexpr,
     write_raw_int32: gl.constexpr,
     variable_rows: gl.constexpr = False,
     gather_free: gl.constexpr = False,
     has_tail_bytes: gl.constexpr = False,
+    has_align: gl.constexpr = False,
 ):
-    """Decode uniform or variable-row Trellis blocks into SMEM and run SM12x ``mma_v2``."""
+    """Decode uniform or variable-row Trellis v4 blocks into SMEM and run SM12x ``mma_v2``."""
     num_warps_cfg: gl.constexpr = warps_m * warps_n
+    num_steps: gl.constexpr = block_size // 2
     sub_tiles: gl.constexpr = block_size // block_k
     gl.static_assert((sub_tiles == 1) | (sub_tiles == 2) | (sub_tiles == 3))
     k_u32: gl.constexpr = block_k // 4
@@ -740,25 +827,36 @@ def gluon_w8a8_tile_matmul(
 
         row_bscale_base = rn_b_safe * blocks_per_row
         zero_b = gl.zeros([block_n, k_u32], gl.uint32, layout=b_dec_layout)
-        zero_bs_col = gl.zeros([1, k_u32], gl.int32, layout=b_dec_layout)
+        zero_b_i32 = zero_b.to(gl.int32)
 
         if variable_rows:
             base_off = gl.load(row_offsets_ptr).to(gl.int32)
             row_off = gl.load(row_offsets_ptr + rn_b_safe).to(gl.int32)
             row_next = gl.load(row_offsets_ptr + rn_b_safe + 1).to(gl.int32)
-            rel_off = row_off - base_off
-            width = row_next - row_off
-            eff_bits = (width - _WRAP_GUARD_BYTES) * 8
-            eff_step_bits = eff_bits // block_size
-            eff_wide_steps = eff_bits - eff_step_bits * block_size
-            row_wb = ((rel_off >> 2) * blocks_per_row)[:, None]
-            wpb = (width >> 2)[:, None]
+            valid_off = (base_off >= 0) & (row_off >= base_off) & (row_next >= row_off)
+            rel_off = gl.where(valid_off, row_off - base_off, 0)
+            rel_end = gl.where(valid_off, row_next - base_off, 0)
+            width = gl.where(valid_off, row_next - row_off, 0)
+            max_width: gl.constexpr = (6 * block_size) // 8
+            valid_w = valid_off & (width >= 4) & (width <= max_width)
+            safe_width = gl.where(valid_w, width, 0)
+            eff_bits = safe_width * 8
+            eff_step_bits = eff_bits // num_steps
+            eff_wide_steps = eff_bits - eff_step_bits * num_steps
+            row_in_slot_bytes = rel_off.to(gl.int64) * blocks_per_row.to(gl.int64)
+            row_end_in_slot = rel_end.to(gl.int64) * blocks_per_row.to(gl.int64)
+            row_safe_1d = valid_w & (rn_b < n) & (row_end_in_slot <= slot_avail_bytes)
+            row_safe_2d = row_safe_1d[:, None]
+            row_wb = gl.where(row_safe_2d, (row_in_slot_bytes >> 2)[:, None], 0).to(gl.int32)
+            wpb = gl.where(row_safe_2d, (safe_width >> 2)[:, None], 0)
         else:
             words_per_block = bytes_per_block >> 2
             row_wb = (row_bscale_base * words_per_block)[:, None]
             wpb = words_per_block
             eff_step_bits = step_bits
             eff_wide_steps = num_wide_steps
+            row_safe_1d = True
+            row_safe_2d = True
 
         if sub_tiles == 2:
             acc = _loop_two_subtiles(
@@ -771,17 +869,19 @@ def gluon_w8a8_tile_matmul(
                 a_m_mask,
                 b_scale_ptr,
                 row_bscale_base,
-                zero_bs_col,
                 bs_u32_ptr,
                 row_wb,
                 wpb,
-                bit_align,
+                row_safe_1d,
+                row_safe_2d,
+                align_bits,
                 rem_full_words,
                 tail_word,
                 g_u32,
                 eff_step_bits,
                 eff_wide_steps,
                 zero_b,
+                zero_b_i32,
                 b_start,
                 b_end,
                 a_dot_layout,
@@ -790,9 +890,9 @@ def gluon_w8a8_tile_matmul(
                 block_k,
                 mma_k,
                 shfl_c,
-                needs_w2,
                 variable_rows,
                 has_tail_bytes,
+                has_align,
             )
         elif sub_tiles == 1:
             acc = _loop_single_subtile(
@@ -805,17 +905,19 @@ def gluon_w8a8_tile_matmul(
                 a_m_mask,
                 b_scale_ptr,
                 row_bscale_base,
-                zero_bs_col,
                 bs_u32_ptr,
                 row_wb,
                 wpb,
-                bit_align,
+                row_safe_1d,
+                row_safe_2d,
+                align_bits,
                 rem_full_words,
                 tail_word,
                 g_u32,
                 eff_step_bits,
                 eff_wide_steps,
                 zero_b,
+                zero_b_i32,
                 b_start,
                 b_end,
                 a_dot_layout,
@@ -824,9 +926,9 @@ def gluon_w8a8_tile_matmul(
                 block_k,
                 mma_k,
                 shfl_c,
-                needs_w2,
                 variable_rows,
                 has_tail_bytes,
+                has_align,
             )
         else:
             acc = _loop_three_subtiles(
@@ -839,17 +941,19 @@ def gluon_w8a8_tile_matmul(
                 a_m_mask,
                 b_scale_ptr,
                 row_bscale_base,
-                zero_bs_col,
                 bs_u32_ptr,
                 row_wb,
                 wpb,
-                bit_align,
+                row_safe_1d,
+                row_safe_2d,
+                align_bits,
                 rem_full_words,
                 tail_word,
                 g_u32,
                 eff_step_bits,
                 eff_wide_steps,
                 zero_b,
+                zero_b_i32,
                 b_start,
                 b_end,
                 a_dot_layout,
@@ -858,9 +962,9 @@ def gluon_w8a8_tile_matmul(
                 block_k,
                 mma_k,
                 shfl_c,
-                needs_w2,
                 variable_rows,
                 has_tail_bytes,
+                has_align,
             )
 
     offs_m_out = gl.arange(0, block_m, layout=gl.SliceLayout(1, mma_layout))

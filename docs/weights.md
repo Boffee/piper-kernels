@@ -9,7 +9,7 @@ calibration, and model quality.
 | Format | Stored representation | Execution |
 |---|---|---|
 | `ConvRotInt8Tensor` | Grouped rotation, INT8 values, FP32 scale per output | Linear and Conv3D, with optimized NVIDIA/AMD kernels and portable fallback; embedding lookups. |
-| `ConvRotTrellisTensor` | Packed 2–6 bpw trellis bitstreams, UE4M4 block scales, FP32 row scale, optional static FP32 activation scale | Linear (`F.linear`) via Triton kernels on supported NVIDIA/AMD GPUs and CPU fallback; transcodes into `ConvRotInt8Tensor`. |
+| `ConvRotTrellisTensor` | Packed 2–6 bpw V=2 L=18 trellis bitstreams, 6-bit fixed-point block scales, FP32 row scale, optional static FP32 activation scale | Linear (`F.linear`) via Triton/Gluon kernels on supported NVIDIA/AMD GPUs and CPU fallback; transcodes into `ConvRotInt8Tensor`. |
 | `PiperNVFP4Tensor` | Packed FP4 values, FP8 block scales, optional FP32 global scale | Native W4A4 linear and fusions target exact NVIDIA SM120; weight-only W4A16 (`act_quant=None`) targets NVIDIA SM12x on GPU and uses a portable CPU reference fallback (unsupported GPUs raise `ValueError`). |
 | `ConvRotNVFP4Tensor` | NVFP4 in a grouped rotated basis | Same SM120 W4A4, SM12x W4A16, and CPU weight-only support (unsupported GPUs raise `ValueError`). |
 | `GgufTensor` | Packed 2-D `uint8` GGUF matrix bytes and normalized `GGUFQuantizationType` | Storage-only wrapper (`direct_execution=False`); transcodes into `ConvRotInt8Tensor` on supported Triton GPUs. |
@@ -173,7 +173,7 @@ renormalization and transposed weights raise `NotImplementedError`.
 (`"convrot_int8"`), and ConvRot Trellis (`"convrot_trellis"`). Each contiguous slab holds
 `up_gate_qdata`, `up_gate_scale`, `down_qdata`, `down_scale`, optional per-slot `float32` NVFP4
 global scales (`[num_slots]`, `[num_slots, 1]`, or `[num_slots, 1, 1]`), and for ConvRot Trellis
-the per-block UE4M4 scales (`up_gate_block_scales`, `down_block_scales`), independent projection block
+the per-block fixed-point scales (`up_gate_block_scales`, `down_block_scales`), independent projection block
 sizes (`up_gate_block_size`, `down_block_size`), and optional variable-row metadata (`row_offsets`,
 `slot_offsets`), so runtimes can wrap resident slabs or staging buffers zero-copy with
 `MoEWeights.from_quantized`.
@@ -194,10 +194,10 @@ values, `float32` per-row scales (`[num_slots, out]` or `[num_slots, out, 1]`),
 wrap; GPU INT8 kernels target NVIDIA SM80+ and supported AMD ROCm GPUs, while earlier
 CUDA targets and CPU run the portable reference.
 
-ConvRot Trellis (`"convrot_trellis"`) slabs store `uint8` UE4M4 pre-scaled block scales
+ConvRot Trellis (`"convrot_trellis"`) slabs store `uint8` fixed-point block scales (`m_b = code & 63`)
 `[num_slots, out, in / block_size]`, `float32` per-row scales (`[num_slots, out]` or
 `[num_slots, out, 1]`), `group_size` in `{16, 64, 256}`, widths divisible by `block_size` (16..256,
-multiple of 16) and at most `131_071`, and three 4-byte-aligned bitstream layouts independently per projection:
+multiple of 16) and at most `131_071`, and three guard-free 4-byte-aligned bitstream layouts independently per projection:
 
 - Uniform 4-D: `uint8 [num_slots, out, in / block_size, bytes_per_block]` (`row_offsets=None`,
   `slot_offsets=None`).
@@ -207,23 +207,21 @@ multiple of 16) and at most `131_071`, and three 4-byte-aligned bitstream layout
   `slot_offsets: int64 [num_slots]` (packed resident/wave slab with arbitrary per-slot byte offsets).
 
 Caller preconditions (not checked via host readbacks when wrapping or dispatching): all 256
-UE4M4 `block_scales` bytes are finite non-negative multipliers, `row_offsets[:, 0] == 0`, each
+`block_scales` bytes are safe (`m_b = code & 63`), `row_offsets[:, 0] == 0`, each
 variable-row width `row_offsets[s, r + 1] - row_offsets[s, r]` must be a multiple of 4 in
-`[⌈2·block_size / 32⌉·4 + 4, ⌊6·block_size / 32⌋·4 + 4]` (including 4 trailing wrap guard bytes),
+`[⌈2·block_size / 32⌉·4, ⌊6·block_size / 32⌋·4]` (guard-free circular bitstreams),
 each slot's `(in / block_size) · row_offsets[s, out]` must fit within `slot_bytes` (2-D) or
 `qdata.numel() - slot_offsets[s]` (1-D), and `slot_offsets` must be non-negative and within
 `qdata.numel()`. At runtime on NVIDIA SM12x and AMD RDNA4 (`gfx1200`/`gfx1201`), all batch
-sizes match `ConvRotInt8` W8A8 semantics (decoding directly from packed uniform, 2-D, and
-1-D `slot_offsets` slabs without separate INT8 scratch materialization across decode and
-prefill, falling back to a bounded prescaled rounded INT8 scratch workspace for ineligible
-shapes; on RDNA4, decode/batched runs a wave32 Gluon `ds_bpermute_b32` + `v_dot4_i32_i8`
-GEMV with tight `block_m`-matched bucketing, and `prepare_moe_input` emits direct INT8
-`(int8, float32)` snapshots for aligned W8A8-eligible Trellis weights). On other GPUs,
-single-token, small-batch, and non-INT8 targets (such as NVIDIA SM75 and CPU) keep
-high-precision activations via continuous block-scaled FP32 accumulation (no per-weight INT8
-rounding), while larger prefill batches on SM80–SM89 and other supported AMD ROCm GPUs skip
-unrouted slots and stream active slots through a bounded prescaled rounded INT8 scratch
-workspace matching `ConvRotInt8` W8A8 semantics.
+sizes match `ConvRotInt8` W8A8 semantics (on RDNA4, decoding directly from packed uniform, 2-D,
+and 1-D `slot_offsets` slabs via wave32 Gluon `ds_bpermute_b32` + `v_dot4_i32_i8` GEMV for
+decode/batched and Gluon LDS WMMA for prefill, falling back to a bounded INT8 scratch workspace
+for ineligible shapes; `prepare_moe_input` emits direct INT8 `(int8, float32)` snapshots for
+aligned W8A8-eligible Trellis weights). On other GPUs, single-token, small-batch, and non-INT8
+targets (such as NVIDIA SM75 and CPU) keep high-precision activations against the same canonical
+fixed-point INT8 weights, while larger prefill batches on SM80–SM89 and other supported AMD ROCm
+GPUs skip unrouted slots and stream active slots through a bounded INT8 scratch workspace
+matching `ConvRotInt8` W8A8 semantics.
 
 ```python
 import torch
@@ -435,18 +433,18 @@ trellis_weight.transcode_into(int8_weight)
 arguments directly via `ConvRotTrellisTensor.from_hp(...)`, preserves an optional
 FP32 scalar `act_per_tensor_scale` across storage transport, transpose, sharding, and
 `ConvRotInt8Tensor` transcoding (direct `F.linear` continues to run A16 / dynamic W8A8),
-and supports `dequantize()` (returning continuous block-scaled weights without per-weight
-INT8 rounding), transposed `mm`/`addmm`/`matmul`, and CPU execution; on NVIDIA SM12x and
-AMD RDNA4 all batch sizes run dynamic W8A8 matching `ConvRotInt8` directly from packed
-bitstreams (with bounded scratch-decoded INT8 fallback for ineligible shapes), whereas on
-other targets small-batch execution keeps high-precision activations with continuous
-block-scaled accumulation while larger batches decode prescaled INT8 weights for dynamic
-W8A8 execution on supported backends (`F.embedding`, FSDP2, and in-place weight updates
-are unsupported on `ConvRotTrellisTensor`).
+and supports `dequantize()` (decoding the exact canonical Fix8+Rnd INT8 weights bit-exact
+with `ConvRotInt8Tensor`), transposed `mm`/`addmm`/`matmul`, and CPU execution; on NVIDIA
+SM12x and AMD RDNA4 all batch sizes run dynamic W8A8 matching `ConvRotInt8` (on RDNA4
+directly from packed bitstreams, with bounded scratch-decoded INT8 fallback for ineligible
+shapes), whereas on other targets small-batch execution keeps high-precision activations
+against the same canonical INT8 weights while larger batches run dynamic W8A8 on supported
+backends (`F.embedding`, FSDP2, and in-place weight updates are unsupported on
+`ConvRotTrellisTensor`).
 
 A checkpoint stores `(bitstreams, block_scales, scale, block_size, group_size)`.
-`TrellisStorage.from_hp` also accepts a 4-byte-aligned `bytes_per_block` (stored bytes including
-4 wrap guard bytes) instead of `bits_per_weight`, plus optional `hessian` (`[in, in]`
+`TrellisStorage.from_hp` also accepts a guard-free 4-byte-aligned `bytes_per_block` instead
+of `bits_per_weight`, plus optional `hessian` (`[in, in]`
 unrotated second-moment matrix or a reusable `TrellisHessian.from_hessian(hessian,
 group_size=...)`) and `hessian_damping` (default `0.1` for raw tensors) for
 Hessian-aware Block-LDLQ encoding, and `piper_kernels.trellis` exports `TrellisHessian`,
@@ -454,8 +452,8 @@ Hessian-aware Block-LDLQ encoding, and `piper_kernels.trellis` exports `TrellisH
 `ConvRotTrellisTensor.from_quantized` and `from_storage` accept optional `row_offsets`
 (`int32 [out + 1]`) with 1-D row-concatenated `bitstreams` (`uint8 [total_bytes]`), where
 non-negative cumulative offsets (`row_offsets[r] - row_offsets[0]`), valid row widths
-(`row_offsets[r + 1] - row_offsets[r]`, `2–6` code bits per weight plus 4 trailing wrap
-guard bytes, multiples of 4 in `[⌈2·block_size / 32⌉·4 + 4, ⌊6·block_size / 32⌋·4 + 4]`),
+(`row_offsets[r + 1] - row_offsets[r]`, `2–6` code bits per weight, guard-free multiples
+of 4 in `[⌈2·block_size / 32⌉·4, ⌊6·block_size / 32⌋·4]`),
 and bitstream capacity are caller preconditions (validatable offline on CPU via
 `validate_cpu_slots`).
 `TrellisStorage.from_hp` requires an NVIDIA SM80+ GPU and validates finite input weights

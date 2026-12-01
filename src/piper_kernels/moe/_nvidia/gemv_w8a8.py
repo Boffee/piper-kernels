@@ -1,6 +1,6 @@
-"""NVIDIA SM12x zero-SMEM Gluon ``dp4a`` W8A8 MoE GEMV kernel and offline compiler."""
+"""NVIDIA SM12x zero-SMEM Gluon ``dp4a`` W8A8 MoE GEMV kernel and offline compiler (Trellis v4)."""
 
-# Gluon exposes low-level layouts and inline PTX signatures not modeled by static type checkers.
+# Gluon exposes low-level signatures and layouts that are not modeled by static type checkers.
 # ruff: noqa: ANN001, ANN202, PLR0912, PLR0913, PLR0915, PLR0917
 # pyright: reportArgumentType=false, reportAssignmentType=false, reportAttributeAccessIssue=false
 # pyright: reportCallIssue=false, reportGeneralTypeIssues=false
@@ -21,21 +21,17 @@ from piper_kernels._triton.primitives import (
     default_triton_compile,
 )
 from piper_kernels._triton.runtime import device_context
-from piper_kernels.trellis._layout import (
-    WRAP_GUARD_BYTES,
-    TrellisLayout,
-    default_layout_for_block_size,
-)
+from piper_kernels.trellis._layout import TrellisLayout, default_layout_for_block_size
 from piper_kernels.trellis._nvidia.gemv_w8a8 import (
     dp4a_w8a8_gemv_accumulate,
     gluon_load_tail_word,
 )
+from piper_kernels.trellis._nvidia.isa import is_one_win_layout
 
 from .. import _schedule
 from .._routing_triton import ChunkRouting, moe_2d_tile_grid
 from .policy import NvidiaMoeW8A8GemvSchedule
 
-_WRAP_GUARD_BYTES = gl.constexpr(WRAP_GUARD_BYTES)
 _BATCH_BLOCK_M_GL = gl.constexpr(_schedule.BATCH_BLOCK_M)
 
 
@@ -158,7 +154,8 @@ def trellis_moe_dp4a_w8a8_gemv_kernel(
     write_raw_int32: gl.constexpr,
     variable_rows: gl.constexpr,
     has_slot_offsets: gl.constexpr,
-    needs_w2: gl.constexpr,
+    one_win: gl.constexpr,
+    whole_blk: gl.constexpr,
     has_tail_bytes: gl.constexpr,
     bucket_block_m: gl.constexpr = _BATCH_BLOCK_M_GL,
 ):
@@ -170,6 +167,7 @@ def trellis_moe_dp4a_w8a8_gemv_kernel(
     gl.static_assert((block_m >= 1) & (block_m <= 4))
 
     block_u32: gl.constexpr = block_size // 4
+    num_steps: gl.constexpr = block_size // 2
     k_u32: gl.constexpr = 32
     block_n: gl.constexpr = rows_per_warp * num_warps_cfg
 
@@ -251,7 +249,6 @@ def trellis_moe_dp4a_w8a8_gemv_kernel(
         slot_b_scale_ptr = b_scale_ptr + slot_bscale_off
         row_bscale_base = rn_safe.to(gl.int64) * blocks_per_row
         zero_b = gl.zeros([block_n, k_u32], gl.uint32, layout=b_layout)
-        zero_bs_col = gl.zeros([1, k_u32], gl.int32, layout=b_layout)
         k_u32_stride = blocks_per_row.to(gl.int64) * block_u32
 
         if variable_rows:
@@ -272,13 +269,13 @@ def trellis_moe_dp4a_w8a8_gemv_kernel(
             slot_word_base = safe_slot_base >> 2
             slot_bs_u32_ptr = bs_u32_ptr + slot_word_base
             bit_align = ((safe_slot_base & 3).to(gl.int32)) << 3
-            if has_tail_bytes:
-                full_words = bitstreams_bytes >> 2
-                rem_full_words = gl.minimum(full_words - slot_word_base, 0x7FFFFFFF).to(gl.int32)
-                tail_word = gluon_load_tail_word(bs_ptr, full_words, bitstreams_bytes)
-            else:
-                rem_full_words = 0
-                tail_word = 0
+            full_words = bitstreams_bytes >> 2
+            rem_full_words = gl.minimum(full_words - slot_word_base, 0x7FFFFFFF).to(gl.int32)
+            tail_word = (
+                gluon_load_tail_word(bs_ptr, full_words, bitstreams_bytes)
+                if (has_tail_bytes or has_slot_offsets)
+                else 0
+            )
 
             slot_off_base = slot * (out_features.to(gl.int64) + 1)
             off_idx = slot_off_base + rn_safe.to(gl.int64)
@@ -289,34 +286,35 @@ def trellis_moe_dp4a_w8a8_gemv_kernel(
             rel_off = gl.where(valid_off, row_off - base_off, 0)
             rel_end = gl.where(valid_off, row_next - base_off, 0)
             width = gl.where(valid_off, row_next - row_off, 0)
-            max_width: gl.constexpr = (6 * block_size) // 8 + _WRAP_GUARD_BYTES
-            valid_w = valid_off & (width > _WRAP_GUARD_BYTES) & (width <= max_width)
+            max_width: gl.constexpr = (6 * block_size) // 8
+            valid_w = valid_off & (width >= 4) & (width <= max_width)
             safe_width = gl.where(valid_w, width, 0)
-            eff_bits = gl.maximum(safe_width - _WRAP_GUARD_BYTES, 0) * 8
-            eff_step_bits = eff_bits // block_size
-            eff_wide_steps = eff_bits - eff_step_bits * block_size
+            eff_bits = safe_width * 8
+            eff_step_bits = eff_bits // num_steps
+            eff_wide_steps = eff_bits - eff_step_bits * num_steps
             row_in_slot_bytes = rel_off.to(gl.int64) * blocks_per_row.to(gl.int64)
             row_end_bytes = safe_slot_base + rel_end.to(gl.int64) * blocks_per_row.to(gl.int64)
-            row_safe = (valid_slot & valid_w & n_mask & (row_end_bytes <= slot_limit_bytes))[
-                :, None
-            ]
-            row_wb = gl.where(row_safe, (row_in_slot_bytes >> 2)[:, None], 0).to(gl.int32)
-            wpb = gl.where(row_safe, (safe_width >> 2)[:, None], 0)
+            row_safe_1d = valid_slot & valid_w & n_mask & (row_end_bytes <= slot_limit_bytes)
+            row_safe_2d = row_safe_1d[:, None]
+            row_wb = gl.where(row_safe_2d, (row_in_slot_bytes >> 2)[:, None], 0).to(gl.int32)
+            wpb = gl.where(row_safe_2d, (safe_width >> 2)[:, None], 0)
         else:
             wpb = bytes_per_block >> 2
             slot_bs_u32_ptr = bs_u32_ptr + slot_bscale_off * wpb
             row_wb = 0
             eff_step_bits = step_bits
             eff_wide_steps = num_wide_steps
-            row_safe = True
+            row_safe_1d = True
+            row_safe_2d = True
             bit_align = 0
             rem_full_words = 0
             tail_word = 0
 
+        has_align: gl.constexpr = variable_rows and (has_slot_offsets or has_tail_bytes)
         acc0, acc1, acc2, acc3, _, _, _, _ = dp4a_w8a8_gemv_accumulate(
             acc0, acc1, acc2, acc3, acc0, acc0, acc0, acc0,
             slot_bs_u32_ptr, slot_b_scale_ptr, x_u32_ptr,
-            row_bscale_base, zero_bs_col, row_wb, wpb, row_safe, bit_align,
+            row_bscale_base, row_wb, wpb, row_safe_1d, row_safe_2d, bit_align,
             rem_full_words, tail_word, g_u32, eff_step_bits, eff_wide_steps, zero_b,
             m0 * k_u32_stride, m1 * k_u32_stride, m2 * k_u32_stride, m3 * k_u32_stride,
             zero_i64, zero_i64, zero_i64, zero_i64,
@@ -324,8 +322,11 @@ def trellis_moe_dp4a_w8a8_gemv_kernel(
             block_size=block_size,
             block_m=block_m,
             variable_rows=variable_rows,
-            needs_w2=needs_w2,
+            one_win=one_win,
             has_tail_bytes=has_tail_bytes,
+            has_align=has_align,
+            single_warp=(num_warps_cfg == 1),
+            whole_blk=whole_blk,
         )  # fmt: skip
 
     rs = (
@@ -396,7 +397,8 @@ def launch_trellis_w8a8_proj(
         row_offsets_arg = row_offsets.contiguous().view(-1)
         slot_bytes = 0 if has_slot_offsets else qdata.shape[1]
         step_bits = num_wide_steps = bytes_per_block = 0
-        needs_w2 = True
+        one_win = False
+        whole_blk = False
     else:
         layout = TrellisLayout.from_storage(block_size, qdata.shape[3])
         row_offsets_arg = None
@@ -404,7 +406,8 @@ def launch_trellis_w8a8_proj(
         step_bits = layout.step_bits
         num_wide_steps = layout.num_wide_steps
         bytes_per_block = layout.bytes_per_block
-        needs_w2 = layout.block_bits > 5 * layout.block_size
+        one_win = is_one_win_layout(block_size, bytes_per_block) and (x_q.data_ptr() % 8 == 0)
+        whole_blk = block_size == 256 and bytes_per_block <= 128
 
     flat_qdata = qdata.view(-1)
     has_tail_bytes = (
@@ -417,8 +420,11 @@ def launch_trellis_w8a8_proj(
         grid_tiles,
         num_warps=schedule.num_warps,
         is_amd_hip=False,
-        split_k=split_k,
+        split_k=split_k if is_splitk else 1,
     )
+    launch_opts: dict[str, int] = {"num_warps": schedule.num_warps}
+    if schedule.maxnreg is not None and not has_tail_bytes:
+        launch_opts["maxnreg"] = schedule.maxnreg
     with device_context(x_q.device):
         trellis_moe_dp4a_w8a8_gemv_kernel[grid](
             x_q.view(-1).view(torch.uint32),
@@ -458,10 +464,11 @@ def launch_trellis_w8a8_proj(
             write_raw_int32=write_raw_int32,
             variable_rows=variable_rows,
             has_slot_offsets=has_slot_offsets,
-            needs_w2=needs_w2,
+            one_win=one_win,
+            whole_blk=whole_blk,
             has_tail_bytes=has_tail_bytes,
             bucket_block_m=bucket_block_m,
-            num_warps=schedule.num_warps,
+            **launch_opts,
         )
 
 
@@ -485,10 +492,12 @@ def compile_moe_w8a8_gemv(
 ) -> triton.compiler.CompiledKernel:
     """Compile the SM12x zero-SMEM Gluon ``dp4a`` W8A8 MoE GEMV kernel offline."""
     if variable_rows:
-        needs_w2 = True
+        one_win = False
+        whole_blk = False
     else:
         layout = default_layout_for_block_size(block_size, bytes_per_block)
-        needs_w2 = layout.block_bits > 5 * layout.block_size
+        one_win = is_one_win_layout(block_size, layout.bytes_per_block)
+        whole_blk = block_size == 256 and layout.bytes_per_block <= 128
 
     out_ty = "*i32" if write_raw_int32 else TRITON_FLOAT_POINTER_TYPES[logical_dtype]
     signature: dict[str, str] = {
@@ -535,7 +544,8 @@ def compile_moe_w8a8_gemv(
         "write_raw_int32": write_raw_int32,
         "variable_rows": variable_rows,
         "has_slot_offsets": has_slot_offsets,
-        "needs_w2": needs_w2,
+        "one_win": one_win,
+        "whole_blk": whole_blk,
         "has_tail_bytes": has_tail_bytes,
         "bucket_block_m": bucket_block_m,
     }
@@ -544,6 +554,9 @@ def compile_moe_w8a8_gemv(
         for name, ty in signature.items()
         if ty.startswith("*")
     }
+    compile_opts: dict[str, int] = {"num_warps": schedule.num_warps}
+    if schedule.maxnreg is not None and not has_tail_bytes:
+        compile_opts["maxnreg"] = schedule.maxnreg
     return compile_fn(
         GluonASTSource(
             trellis_moe_dp4a_w8a8_gemv_kernel,
@@ -552,7 +565,7 @@ def compile_moe_w8a8_gemv(
             constexprs=constexprs,
         ),
         target,
-        {"num_warps": schedule.num_warps},
+        compile_opts,
     )
 
 

@@ -196,7 +196,6 @@ def select_trellis_schedule(
 
 _SM12X_W8A8_GEMV_BLOCK_SIZES = (64, 128, 192, 256)
 _SM12X_W8A8_GEMV_BLOCK_K = 128
-_SM12X_MAX_VAR_WIDTH_BYTES = 255
 
 
 @dataclass(frozen=True, slots=True)
@@ -207,6 +206,7 @@ class NvidiaMoeW8A8GemvSchedule:
     block_k: int
     num_warps: int
     rows_per_warp: int
+    maxnreg: int | None = None
 
     @property
     def block_n(self) -> int:
@@ -240,11 +240,9 @@ def select_trellis_w8a8_gemv_schedule(
         return None
     if variable_rows:
         blocks_per_row = in_features // block_size
+        _, max_width = stored_bytes_bounds(block_size)
         # Keep per-slot row_offsets (int32) and per-slot word offsets (< 2^31 words) in bounds.
-        if (
-            out_features * _SM12X_MAX_VAR_WIDTH_BYTES >= 2**31
-            or out_features * blocks_per_row * _SM12X_MAX_VAR_WIDTH_BYTES >= 2**33
-        ):
+        if out_features * max_width >= 2**31 or out_features * blocks_per_row * max_width >= 2**33:
             return None
     if not batched:
         block_m = 1
@@ -258,11 +256,13 @@ def select_trellis_w8a8_gemv_schedule(
         )
         num_warps = 4
         rows_per_warp = 4
+    maxnreg = 96 if (not batched and variable_rows and block_size == 256) else None
     return NvidiaMoeW8A8GemvSchedule(
         block_m=block_m,
         block_k=_SM12X_W8A8_GEMV_BLOCK_K,
         num_warps=num_warps,
         rows_per_warp=rows_per_warp,
+        maxnreg=maxnreg,
     )
 
 

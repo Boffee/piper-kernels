@@ -52,18 +52,18 @@ def _decode_trellis_to_int8(
 @pytest.mark.parametrize(
     ("in_features", "bits_per_weight", "layout"),
     [
-        (5120, 4.5, TrellisLayout(256, 1088)),
-        (2688, 4.5, TrellisLayout(224, 960)),
-        (5120, 4.15625, TrellisLayout(256, 1024)),
-        (5120, 4, TrellisLayout(256, 960)),
-        (5120, 3.5, TrellisLayout(256, 832)),
-        (5120, 3.15625, TrellisLayout(256, 768)),
-        (5120, 2.5, TrellisLayout(256, 576)),
-        (5120, 2.15625, TrellisLayout(256, 512)),
-        (5120, 6.16, TrellisLayout(256, 1536)),
-        (336, 4.5, TrellisLayout(112, 448)),
-        (272, 4.5, TrellisLayout(16, 32)),
-        (272, 5.5, TrellisLayout(16, 32)),
+        (5120, 4.5, TrellisLayout(256, 1120)),
+        (2688, 4.5, TrellisLayout(224, 992)),
+        (5120, 4.03125, TrellisLayout(256, 1024)),
+        (5120, 4, TrellisLayout(256, 992)),
+        (5120, 3.5, TrellisLayout(256, 864)),
+        (5120, 3.03125, TrellisLayout(256, 768)),
+        (5120, 2.5, TrellisLayout(256, 608)),
+        (5120, 2.03125, TrellisLayout(256, 512)),
+        (5120, 6.04, TrellisLayout(256, 1536)),
+        (336, 4.5, TrellisLayout(112, 480)),
+        (272, 4.5, TrellisLayout(16, 64)),
+        (272, 5.5, TrellisLayout(16, 64)),
     ],
 )
 def test_resolve_layout_takes_the_most_whole_bytes_within_the_rate(
@@ -75,8 +75,8 @@ def test_resolve_layout_takes_the_most_whole_bytes_within_the_rate(
 @pytest.mark.parametrize(
     ("in_features", "bits_per_weight", "message"),
     [
-        (5120, 2.05, "store 2.15625 to 6.15625 bits per weight"),
-        (5120, 6.3, "store 2.15625 to 6.15625 bits per weight"),
+        (5120, 1.95, "store 2.03125 to 6.03125 bits per weight"),
+        (5120, 6.2, "store 2.03125 to 6.03125 bits per weight"),
         (100, 4.5, "multiple of 16 wide, got 100"),
     ],
 )
@@ -91,6 +91,7 @@ def test_resolve_layout_rejects_unsupported_rates(
     "layout",
     [
         TrellisLayout(256, 512),
+        TrellisLayout(256, 576),
         TrellisLayout(256, 1120),
         TrellisLayout(224, 992),
         TrellisLayout(16, 32),
@@ -102,8 +103,9 @@ def test_pack_states_inverts_the_decoder_windows(layout: TrellisLayout) -> None:
     from piper_kernels.trellis._encoder import pack_states  # noqa: PLC0415 - needs Triton
 
     generator = torch.Generator().manual_seed(0)
-    raw = torch.randint(0, 256, (5, layout.code_bytes), dtype=torch.uint8, generator=generator)
-    bitstreams = torch.cat((raw, raw[:, :4]), dim=1)
+    bitstreams = torch.randint(
+        0, 256, (5, layout.bytes_per_block), dtype=torch.uint8, generator=generator
+    )
 
     assert torch.equal(pack_states(compute_states(bitstreams, layout), layout), bitstreams)
 
@@ -131,7 +133,7 @@ def _sqnr_db(reference: torch.Tensor, approximation: torch.Tensor) -> float:
 
 @pytest.mark.parametrize(
     ("bits_per_weight", "min_sqnr_db"),
-    [(2.15625, 10.5), (2.5, 12.5), (3.5, 18.5), (4.5, 24.5), (5.5, 30.0)],
+    [(2.03125, 10.5), (2.5, 12.5), (3.5, 18.5), (4.5, 24.5), (5.5, 30.0)],
 )
 @pytest.mark.gpu
 @_nvidia
@@ -281,13 +283,13 @@ def test_from_hp_encodes_large_finite_weights_without_overflow() -> None:
 @pytest.mark.parametrize(
     ("cols", "bytes_per_block", "bits_per_weight"),
     [
-        (512, 68, 2.15625),
+        (512, 64, 2.03125),
         (512, 140, 4.5),
-        (448, 60, 2.2),
-        (448, 72, 2.65),
-        (448, 84, 3.1),
+        (448, 56, 2.04),
+        (448, 68, 2.5),
+        (448, 84, 3.04),
         (448, 124, 4.5),
-        (448, 172, 6.2),
+        (448, 168, 6.04),
     ],
 )
 @pytest.mark.gpu
@@ -340,7 +342,7 @@ def test_from_hp_validates_its_arguments(
             "bytes_per_block must be an integer",
         ),
         (
-            {"group_size": 256, "bytes_per_block": 64},
+            {"group_size": 256, "bytes_per_block": 60},
             ValueError,
             "take 64 to 192 code bytes in multiples of 4",
         ),
@@ -350,7 +352,7 @@ def test_from_hp_validates_its_arguments(
             "take 64 to 192 code bytes in multiples of 4",
         ),
         (
-            {"group_size": 256, "bytes_per_block": 200},
+            {"group_size": 256, "bytes_per_block": 196},
             ValueError,
             "take 64 to 192 code bytes in multiples of 4",
         ),
@@ -647,16 +649,16 @@ def test_from_hp_ldlq_variable_rows_mixed_rates() -> None:
     ).cuda()
     factor = TrellisHessian.from_hessian(hessian_cpu, group_size=group_size, device="cuda")
 
-    widths = [68 if i < 16 else 116 for i in range(32)]
+    widths = [64 if i < 16 else 112 for i in range(32)]
     row_offsets = torch.zeros(len(widths) + 1, dtype=torch.int32, device="cuda")
     row_offsets[1:] = torch.tensor(widths, dtype=torch.int32, device="cuda").cumsum(0)
-    low_df = TrellisStorage.from_hp(weight[:16], group_size=group_size, bytes_per_block=68)
-    hi_df = TrellisStorage.from_hp(weight[16:], group_size=group_size, bytes_per_block=116)
+    low_df = TrellisStorage.from_hp(weight[:16], group_size=group_size, bytes_per_block=64)
+    hi_df = TrellisStorage.from_hp(weight[16:], group_size=group_size, bytes_per_block=112)
     low_h = TrellisStorage.from_hp(
-        weight[:16], group_size=group_size, bytes_per_block=68, hessian=factor
+        weight[:16], group_size=group_size, bytes_per_block=64, hessian=factor
     )
     hi_h = TrellisStorage.from_hp(
-        weight[16:], group_size=group_size, bytes_per_block=116, hessian=factor
+        weight[16:], group_size=group_size, bytes_per_block=112, hessian=factor
     )
 
     streams_df = torch.cat((low_df.bitstreams.reshape(-1), hi_df.bitstreams.reshape(-1)))

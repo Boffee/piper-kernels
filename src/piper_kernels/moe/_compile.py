@@ -257,28 +257,56 @@ def _compile_activate_rotate(
 
 
 def _compile_int8_activate_quant(
-    cfg: _CompileConfig, *, use_compact_map: bool
-) -> triton.compiler.CompiledKernel:
+    cfg: _CompileConfig,
+    *,
+    key: str,
+    num_pairs: int,
+    use_compact_map: bool,
+) -> dict[str, triton.compiler.CompiledKernel]:
     eff_slot_map = False if use_compact_map else cfg.has_slot_map
     single_tile, block_k, num_warps = _schedule.select_int8_activate_schedule(cfg.intermediate_size)
-    return _compile_kernel(
-        cfg,
-        _int8_triton.int8_moe_activate_quant_kernel,
-        constexprs={
-            "block_k": block_k,
-            "single_tile": single_tile,
-            **_activation_constexprs(cfg),
-            "has_slot_map": eff_slot_map,
-            "use_compact_map": use_compact_map,
-        },
-        overrides={
-            "mid_ptr": cfg.out_ty,
-            "routing_ids_ptr": "*i32" if use_compact_map else "*i64",
-            "expert_to_slot_ptr": _opt_ptr(eff_slot_map, "*i64"),
-            "q_out_ptr": "*i8",
-        },
-        options={"num_warps": num_warps},
-    )
+    split_i = _schedule.use_int8_activate_split(num_pairs, cfg.intermediate_size)
+    compiled: dict[str, triton.compiler.CompiledKernel] = {
+        key: _compile_kernel(
+            cfg,
+            _int8_triton.int8_moe_activate_quant_kernel,
+            constexprs={
+                "block_k": block_k,
+                "single_tile": False if split_i else single_tile,
+                "split_i": split_i,
+                **_activation_constexprs(cfg),
+                "has_slot_map": eff_slot_map,
+                "use_compact_map": use_compact_map,
+            },
+            overrides={
+                "mid_ptr": cfg.out_ty,
+                "routing_ids_ptr": "*i32" if use_compact_map else "*i64",
+                "expert_to_slot_ptr": _opt_ptr(eff_slot_map, "*i64"),
+                "q_out_ptr": _opt_ptr(not split_i, "*i8"),
+                "rot_out_ptr": _opt_ptr(split_i, "*fp32"),
+                "partial_amax_ptr": _opt_ptr(split_i, "*fp32"),
+            },
+            options={"num_warps": num_warps},
+        )
+    }
+    if split_i:
+        compiled[f"{key}_split"] = _compile_kernel(
+            cfg,
+            _int8_triton.int8_moe_quantize_split_kernel,
+            constexprs={
+                "block_k": block_k,
+                "reduce_block": _schedule.INT8_ACTIVATE_SPLIT_REDUCE_BLOCK,
+                "accelerator_backend": cfg.accel.backend,
+            },
+            overrides={
+                "rot_ptr": "*fp32",
+                "partial_amax_ptr": "*fp32",
+                "q_out_ptr": "*i8",
+                "scale_out_ptr": "*fp32",
+            },
+            options={"num_warps": num_warps},
+        )
+    return compiled
 
 
 def _compile_prefill_gather(
@@ -366,7 +394,14 @@ def _compile_int8_prefill(
         block_m=sched.block_m,
         include_gather=False,
     )
-    compiled["int8_activate_quant"] = _compile_int8_activate_quant(cfg, use_compact_map=True)
+    compiled.update(
+        _compile_int8_activate_quant(
+            cfg,
+            key="int8_activate_quant",
+            num_pairs=chunk_rows * cfg.top_k,
+            use_compact_map=True,
+        )
+    )
     for key, out_ty, out_f, in_f, gather_free in (
         ("int8_grouped_up", cfg.out_ty, cfg.up_gate_out, cfg.hidden_size, True),
         ("int8_grouped_down", "*fp32", cfg.hidden_size, cfg.intermediate_size, False),
@@ -595,7 +630,14 @@ def _compile_int8_decode(
             overrides={**base_ptrs, "output_ptr": out_ty},
             options=opts,
         )
-    compiled["int8_activate_quant"] = _compile_int8_activate_quant(cfg, use_compact_map=False)
+    compiled.update(
+        _compile_int8_activate_quant(
+            cfg,
+            key="int8_activate_quant",
+            num_pairs=num_pairs,
+            use_compact_map=False,
+        )
+    )
     if cfg.is_splitk:
         compiled["int8_reduce"] = _compile_reduce(cfg, weighted=False, is_int8=True)
     compiled["weighted_reduce"] = _compile_reduce(cfg, weighted=True, is_int8=True)
@@ -703,23 +745,22 @@ def _compile_nvfp4_decode(
     return compiled
 
 
-def _trellis_stream_meta(cfg: _CompileConfig) -> tuple[int, bool, bool, int, int]:
+def _trellis_stream_meta(cfg: _CompileConfig) -> tuple[int, bool, int, int]:
     tile_steps = triton.next_power_of_2(cfg.block_size)
     per_slot_2d = cfg.variable_rows and not cfg.has_slot_offsets
     if cfg.variable_rows:
-        return tile_steps, per_slot_2d, True, 1, 1
+        return tile_steps, per_slot_2d, 1, 1
     layout = default_layout_for_block_size(cfg.block_size, cfg.bytes_per_block)
-    needs_w2 = layout.block_bits > 5 * layout.block_size
     up_slot = cfg.up_gate_out * (cfg.hidden_size // cfg.block_size) * layout.bytes_per_block
     dn_slot = cfg.hidden_size * (cfg.intermediate_size // cfg.block_size) * layout.bytes_per_block
-    return tile_steps, per_slot_2d, needs_w2, up_slot, dn_slot
+    return tile_steps, per_slot_2d, up_slot, dn_slot
 
 
 def _compile_trellis_prefill(
     cfg: _CompileConfig, chunk_rows: int
 ) -> dict[str, triton.compiler.CompiledKernel]:
     compiled = _compile_int8_prefill(cfg, chunk_rows, slot_window=True)
-    tile_steps, per_slot_2d, needs_w2, up_slot, dn_slot = _trellis_stream_meta(cfg)
+    tile_steps, per_slot_2d, up_slot, dn_slot = _trellis_stream_meta(cfg)
     stream_bytes = up_slot if (cfg.variable_rows or dn_slot % 4 == 0) else dn_slot
     use_dp4a, use_sad_u8, has_tail_bytes, num_warps = _decode_stream_flags(
         cfg.accel,
@@ -739,7 +780,6 @@ def _compile_trellis_prefill(
             "filter_active": True,
             "has_slot_offsets": cfg.has_slot_offsets,
             "per_slot_2d": per_slot_2d,
-            "needs_w2": needs_w2,
             "use_dp4a": use_dp4a,
             "use_sad_u8": use_sad_u8,
             "has_tail_bytes": has_tail_bytes,
@@ -907,7 +947,7 @@ def _compile_trellis_prefill(
 def _compile_trellis_decode(
     cfg: _CompileConfig, *, batched: bool, rows: int
 ) -> dict[str, triton.compiler.CompiledKernel]:
-    tile_steps, per_slot_2d, needs_w2, up_slot, dn_slot = _trellis_stream_meta(cfg)
+    tile_steps, per_slot_2d, up_slot, dn_slot = _trellis_stream_meta(cfg)
     expected_slots = (
         min(cfg.num_slots, cfg.active_slots_hint) if cfg.active_slots_hint > 0 else cfg.num_slots
     )
@@ -942,7 +982,6 @@ def _compile_trellis_decode(
         "variable_rows": cfg.variable_rows,
         "has_slot_offsets": cfg.has_slot_offsets,
         "exact_pow2": cfg.block_size == tile_steps,
-        "needs_w2": needs_w2,
         "use_dp4a": sched.use_dp4a,
         "use_sad_u8": sched.use_sad_u8,
         "split_x_loads": sched.split_x_loads,
@@ -1055,8 +1094,13 @@ def _compile_trellis_decode(
                     },
                     overrides={"expert_to_slot_ptr": _opt_ptr(cfg.has_slot_map, "*i64")},
                 )
-            compiled["trellis_int8_activate"] = _compile_int8_activate_quant(
-                cfg, use_compact_map=False
+            compiled.update(
+                _compile_int8_activate_quant(
+                    cfg,
+                    key="trellis_int8_activate",
+                    num_pairs=num_pairs,
+                    use_compact_map=False,
+                )
             )
             if cfg.is_splitk:
                 compiled["trellis_int8_reduce"] = _compile_reduce(cfg, weighted=False, is_int8=True)
@@ -1135,7 +1179,7 @@ def _compile_sm12x_trellis_decode(
     if up_sched is None or dn_sched is None:
         return None
     bucket_block_m = max(up_sched.block_m, dn_sched.block_m) if batched else _schedule.BATCH_BLOCK_M
-    _, per_slot_2d, _, up_slot, dn_slot = _trellis_stream_meta(cfg)
+    _, per_slot_2d, up_slot, dn_slot = _trellis_stream_meta(cfg)
     up_tail = (
         cfg.variable_rows
         or (cfg.num_slots * up_slot) % 4 != 0
@@ -1181,7 +1225,12 @@ def _compile_sm12x_trellis_decode(
             bucket_block_m=bucket_block_m,
             compile_fn=cfg.compile_fn,
         ),
-        "int8_activate_quant": _compile_int8_activate_quant(cfg, use_compact_map=False),
+        **_compile_int8_activate_quant(
+            cfg,
+            key="int8_activate_quant",
+            num_pairs=num_pairs,
+            use_compact_map=False,
+        ),
         "weighted_reduce": _compile_reduce(cfg, weighted=True, is_int8=True),
     }
     if cfg.is_splitk:

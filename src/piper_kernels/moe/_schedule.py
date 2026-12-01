@@ -59,6 +59,9 @@ ACTIVATE_BLOCK_SIZE = 256
 INT8_ACTIVATE_MIN_BLOCK_K = 256
 INT8_ACTIVATE_SINGLE_TILE_MAX_WIDTH = 4096
 INT8_ACTIVATE_TILED_BLOCK_K = 1024
+INT8_ACTIVATE_SPLIT_MAX_PAIRS = 128
+INT8_ACTIVATE_SPLIT_MAX_BYTES = 8 * 1024 * 1024
+INT8_ACTIVATE_SPLIT_REDUCE_BLOCK = 256
 
 
 def select_int8_activate_schedule(intermediate_size: int) -> tuple[bool, int, int]:
@@ -69,6 +72,15 @@ def select_int8_activate_schedule(intermediate_size: int) -> tuple[bool, int, in
         num_warps = 8 if block_k >= 4096 else 4
         return True, block_k, num_warps
     return False, INT8_ACTIVATE_TILED_BLOCK_K, 4
+
+
+def use_int8_activate_split(num_pairs: int, intermediate_size: int) -> bool:
+    """Return True when wide-I activation should parallelize across K tiles in 2 stages."""
+    return (
+        intermediate_size > INT8_ACTIVATE_SINGLE_TILE_MAX_WIDTH
+        and 0 < num_pairs <= INT8_ACTIVATE_SPLIT_MAX_PAIRS
+        and num_pairs * intermediate_size * 4 <= INT8_ACTIVATE_SPLIT_MAX_BYTES
+    )
 
 
 @dataclass(frozen=True, slots=True)

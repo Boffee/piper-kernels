@@ -188,28 +188,23 @@ def select_w8a8_gemv_schedule(
         return None
     blocks_per_row = in_features // block_size
     if variable_rows:
-        max_width = (6 * block_size) // 8 + 4
+        _, max_width = stored_bytes_bounds(block_size)
         if out_features * max_width >= 2**31 or out_features * blocks_per_row * max_width >= 2**33:
             return None
     block_k = 128
     low_n = ((out_features + 3) // 4) <= max(1, num_sms) * 8
     maxnreg: int | None = None
-    if rows >= 5:
-        num_warps, rows_per_warp = (1, 2)
-    elif variable_rows and rows == 4 and block_size == 256:
-        # Cap at 80 regs so variable-row M=4 holds 24 warps/SM with zero spills.
-        num_warps, rows_per_warp, maxnreg = (1, 4, 80)
-    elif variable_rows and block_size == 192 and rows >= 3:
+    if rows >= 5 or (variable_rows and block_size == 192 and rows >= 3):
         num_warps, rows_per_warp = (1, 2)
     else:
         num_warps, rows_per_warp = (1, 4)
+    if variable_rows and block_size == 256 and rows <= 3:
+        maxnreg = 80
 
     if low_n:
         block_n = num_warps * rows_per_warp
         n_tiles = (out_features + block_n - 1) // block_n
-        effective_bytes = (
-            ((4 * block_size + 31) // 32) * 4 + 4 if variable_rows else bytes_per_block
-        )
+        effective_bytes = ((4 * block_size + 31) // 32) * 4 if variable_rows else bytes_per_block
         max_sk = min(
             4 if rows == 1 else 8,
             max(1, (32 * 1024 * 1024) // max(1, rows * out_features * 4)),
@@ -329,7 +324,7 @@ def select_gluon_w8a8_schedule(
         weight_bytes = (
             stream_bytes
             if stream_bytes is not None
-            else out_features * blocks_per_row * (((4 * block_size + 31) // 32) * 4 + 4)
+            else out_features * blocks_per_row * (((4 * block_size + 31) // 32) * 4)
         )
     else:
         weight_bytes = out_features * blocks_per_row * bytes_per_block

@@ -27,15 +27,12 @@ from piper_kernels.trellis._amd.gemv_int8 import (
     uniform_gemv_tier_flags,
 )
 from piper_kernels.trellis._layout import (
-    WRAP_GUARD_BYTES,
     TrellisLayout,
     default_layout_for_block_size,
 )
 
 from .._routing_triton import ChunkRouting, moe_2d_tile_grid
 from .policy import Rdna4MoeInt8GemvSchedule
-
-_WRAP_GUARD_GL = gl.constexpr(WRAP_GUARD_BYTES)
 
 
 @gluon.jit
@@ -163,8 +160,8 @@ def trellis_moe_int8_dot4_gemv_kernel(
     variable_rows: gl.constexpr,
     has_slot_offsets: gl.constexpr,
     single_b32: gl.constexpr,
-    tier_3w: gl.constexpr,
-    needs_w2: gl.constexpr,
+    one_win: gl.constexpr,
+    odd_wpb_mode: gl.constexpr,
     has_tail_bytes: gl.constexpr,
     unroll_k: gl.constexpr,
 ):
@@ -256,6 +253,7 @@ def trellis_moe_int8_dot4_gemv_kernel(
 
     bpr64 = blocks_per_row.to(gl.int64)
     out64 = out_features.to(gl.int64)
+    num_steps: gl.constexpr = block_size // 2
     row_blk0 = (slot * out64 + n0_safe) * bpr64
     if variable_rows:
         slot_off_base = slot * (out64 + 1)
@@ -266,10 +264,10 @@ def trellis_moe_int8_dot4_gemv_kernel(
         rel_offset = row_offset - base_offset
         width_bytes = (row_next - row_offset).to(gl.int32)
         safe_row_offset = gl.maximum(rel_offset, 0)
-        valid_row = (rel_offset >= 0) & (width_bytes > _WRAP_GUARD_GL)
-        eff_code_bits = gl.maximum(width_bytes - _WRAP_GUARD_GL, 0) * 8
-        eff_sb = eff_code_bits // block_size
-        eff_ws = eff_code_bits - eff_sb * block_size
+        valid_row = (rel_offset >= 0) & (width_bytes > 0)
+        eff_code_bits = gl.minimum(gl.maximum(width_bytes, 0) * 8, num_steps * 12)
+        eff_sb = eff_code_bits // num_steps
+        eff_ws = eff_code_bits - eff_sb * num_steps
         if has_slot_offsets:
             raw_slot_base = gl.load(slot_offsets_ptr + slot).to(gl.int64)
             valid_base = raw_slot_base >= 0
@@ -335,11 +333,12 @@ def trellis_moe_int8_dot4_gemv_kernel(
         block_n=block_n,
         variable_rows=variable_rows,
         single_b32=single_b32,
-        tier_3w=tier_3w,
-        needs_w2=needs_w2,
+        one_win=one_win,
         has_tail_bytes=has_tail_bytes,
         is_splitk=is_splitk,
         unroll_k=unroll_k,
+        may_be_unaligned=has_slot_offsets,
+        odd_wpb_mode=odd_wpb_mode,
     )  # fmt: skip
 
     for mi in gl.static_range(block_m):
@@ -416,8 +415,8 @@ def launch_trellis_int8_proj(
         slot_bytes = 0 if has_slot_offsets else qdata.shape[1]
         step_bits = num_wide_steps = bytes_per_block = 0
         single_b32 = block_size <= 128
-        tier_3w = True
-        needs_w2 = True
+        one_win = False
+        odd_wpb_mode = 2
     else:
         layout = TrellisLayout.from_storage(block_size, qdata.shape[3])
         row_offsets_arg = None
@@ -425,14 +424,14 @@ def launch_trellis_int8_proj(
         step_bits = layout.step_bits
         num_wide_steps = layout.num_wide_steps
         bytes_per_block = layout.bytes_per_block
-        single_b32, tier_3w, needs_w2 = uniform_gemv_tier_flags(block_size, bytes_per_block)
+        single_b32, one_win, odd_wpb_mode = uniform_gemv_tier_flags(block_size, bytes_per_block)
 
     flat_qdata = qdata.view(-1)
     x_align = 8 if block_size == 256 else 4
     if x_q.data_ptr() % x_align != 0:
         x_q = x_q.clone()
     has_tail_bytes = (qdata.numel() % 4 != 0) or (
-        per_slot_2d and (qdata.shape[1] % 4 != 0 or qdata.shape[1] < 8)
+        per_slot_2d and (qdata.shape[1] % 4 != 0 or qdata.shape[1] < 4)
     )
     grid = moe_2d_tile_grid(
         triton.cdiv(out_features, schedule.block_n),
@@ -479,8 +478,8 @@ def launch_trellis_int8_proj(
             variable_rows=variable_rows,
             has_slot_offsets=has_slot_offsets,
             single_b32=single_b32,
-            tier_3w=tier_3w,
-            needs_w2=needs_w2,
+            one_win=one_win,
+            odd_wpb_mode=odd_wpb_mode,
             has_tail_bytes=has_tail_bytes,
             unroll_k=schedule.unroll_k,
             num_warps=schedule.num_warps,
@@ -507,11 +506,13 @@ def compile_moe_int8_gemv(
     """Compile the RDNA4 Gluon INT8 ``v_dot4_i32_i8`` W8A8 MoE GEMV kernel offline."""
     if variable_rows:
         single_b32 = block_size <= 128
-        tier_3w = True
-        needs_w2 = True
+        one_win = False
+        odd_wpb_mode = 2
     else:
         layout = default_layout_for_block_size(block_size, bytes_per_block)
-        single_b32, tier_3w, needs_w2 = uniform_gemv_tier_flags(block_size, layout.bytes_per_block)
+        single_b32, one_win, odd_wpb_mode = uniform_gemv_tier_flags(
+            block_size, layout.bytes_per_block
+        )
 
     eff_bucket_bm = (
         bucket_block_m if bucket_block_m is not None else (schedule.block_m if batched else 1)
@@ -560,8 +561,8 @@ def compile_moe_int8_gemv(
         "variable_rows": variable_rows,
         "has_slot_offsets": has_slot_offsets,
         "single_b32": single_b32,
-        "tier_3w": tier_3w,
-        "needs_w2": needs_w2,
+        "one_win": one_win,
+        "odd_wpb_mode": odd_wpb_mode,
         "has_tail_bytes": has_tail_bytes,
         "unroll_k": schedule.unroll_k,
     }

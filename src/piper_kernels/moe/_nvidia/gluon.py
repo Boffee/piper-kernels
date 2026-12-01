@@ -1,4 +1,4 @@
-"""NVIDIA SM12x Gluon SMEM W8A8 ``mma_v2`` grouped MoE kernel and offline compiler."""
+"""NVIDIA SM12x Gluon SMEM W8A8 ``mma_v2`` grouped MoE kernel and offline compiler (Trellis v4)."""
 
 # Gluon exposes low-level layouts and inline PTX signatures not modeled by static type checkers.
 # ruff: noqa: ANN001, ANN202, PLR0913, PLR0917
@@ -75,13 +75,12 @@ def trellis_moe_gluon_w8a8_kernel(
     warps_m: gl.constexpr,
     warps_n: gl.constexpr,
     block_size: gl.constexpr,
-    needs_w2: gl.constexpr,
     variable_rows: gl.constexpr = False,
     has_slot_offsets: gl.constexpr = False,
     gather_free: gl.constexpr = False,
     has_tail_bytes: gl.constexpr = False,
 ):
-    """Decode uniform or variable-row MoE Trellis blocks into SMEM and run SM12x ``mma_v2``."""
+    """Decode uniform or variable-row Trellis v4 MoE blocks into SMEM and run SM12x ``mma_v2``."""
     pid_n = gl.program_id(0)
     pid_tile = gl.program_id(1)
     slot = gl.load(tile_slots_ptr + pid_tile).to(gl.int64)
@@ -98,17 +97,22 @@ def trellis_moe_gluon_w8a8_kernel(
             raw_slot_base = gl.load(slot_offsets_ptr + safe_slot).to(gl.int64)
             valid_slot = (raw_slot_base >= 0) & (raw_slot_base < bitstreams_bytes)
             slot_base_bytes = gl.where(valid_slot, raw_slot_base, 0)
-            slot_word_base = slot_base_bytes >> 2
-            bit_align = ((slot_base_bytes & 3).to(gl.int32)) << 3
-            slot_bs_u32_ptr = bs_u32_ptr + slot_word_base
+            slot_avail_bytes = gl.where(valid_slot, bitstreams_bytes - slot_base_bytes, 0)
             blk_end = gl.where(valid_slot, blocks_per_row, 0)
         else:
-            slot_base_bytes = safe_slot * slot_bytes.to(gl.int64)
-            slot_word_base = slot_base_bytes >> 2
-            bit_align = ((slot_base_bytes & 3).to(gl.int32)) << 3
-            slot_bs_u32_ptr = bs_u32_ptr + slot_word_base
-            blk_end = blocks_per_row
-        if has_tail_bytes:
+            raw_slot_base = safe_slot * slot_bytes.to(gl.int64)
+            valid_slot = (raw_slot_base >= 0) & (raw_slot_base < bitstreams_bytes)
+            slot_base_bytes = gl.where(valid_slot, raw_slot_base, 0)
+            slot_avail_bytes = gl.where(
+                valid_slot,
+                gl.minimum(slot_bytes.to(gl.int64), bitstreams_bytes - slot_base_bytes),
+                0,
+            )
+            blk_end = gl.where(valid_slot, blocks_per_row, 0)
+        slot_word_base = slot_base_bytes >> 2
+        bit_align = ((slot_base_bytes & 3).to(gl.int32)) << 3
+        slot_bs_u32_ptr = bs_u32_ptr + slot_word_base
+        if has_tail_bytes or has_slot_offsets:
             full_words = bitstreams_bytes >> 2
             rem_full_words = gl.minimum(full_words - slot_word_base, 0x7FFFFFFF).to(gl.int32)
             tail_word = gluon_load_tail_word(bs_ptr, full_words, bitstreams_bytes)
@@ -120,6 +124,7 @@ def trellis_moe_gluon_w8a8_kernel(
         row_words = blocks_per_row.to(gl.int64) * (bytes_per_block >> 2)
         slot_bs_u32_ptr = bs_u32_ptr + slot_rows * row_words
         slot_roff_ptr = None
+        slot_avail_bytes = bitstreams_bytes
         bit_align = 0
         rem_full_words = 0
         tail_word = 0
@@ -127,6 +132,7 @@ def trellis_moe_gluon_w8a8_kernel(
 
     slot_bscale_ptr = b_scale_ptr + slot_rows * blocks_per_row.to(gl.int64)
     slot_rscale_ptr = r_scale_ptr + slot_rows
+    has_align: gl.constexpr = variable_rows and (has_slot_offsets or has_tail_bytes)
     gluon_w8a8_tile_matmul(
         a_ptr,
         a_scale_ptr,
@@ -142,6 +148,7 @@ def trellis_moe_gluon_w8a8_kernel(
         tile_len,
         out_features,
         blocks_per_row,
+        slot_avail_bytes,
         bytes_per_block,
         step_bits,
         num_wide_steps,
@@ -159,11 +166,11 @@ def trellis_moe_gluon_w8a8_kernel(
         warps_n=warps_n,
         block_size=block_size,
         has_bias=False,
-        needs_w2=needs_w2,
         write_raw_int32=False,
         variable_rows=variable_rows,
         gather_free=gather_free,
         has_tail_bytes=has_tail_bytes,
+        has_align=has_align,
     )
 
 
@@ -191,7 +198,6 @@ def launch_moe_gluon_w8a8(
     if variable_rows:
         assert row_offsets is not None
         bytes_per_block = step_bits = num_wide_steps = 0
-        needs_w2 = True
         slot_bytes = 0 if has_slot_offsets else qdata.shape[1]
         row_offsets_arg = row_offsets.contiguous().view(-1)
     else:
@@ -199,7 +205,6 @@ def launch_moe_gluon_w8a8(
         bytes_per_block = layout.bytes_per_block
         step_bits = layout.step_bits
         num_wide_steps = layout.num_wide_steps
-        needs_w2 = layout.block_bits > 5 * layout.block_size
         slot_bytes = 0
         row_offsets_arg = None
 
@@ -240,7 +245,6 @@ def launch_moe_gluon_w8a8(
             warps_m=schedule.warps_m,
             warps_n=schedule.warps_n,
             block_size=block_size,
-            needs_w2=needs_w2,
             variable_rows=variable_rows,
             has_slot_offsets=has_slot_offsets,
             gather_free=gather_free,
@@ -263,8 +267,8 @@ def compile_moe_gluon_w8a8(
     compile_fn: TritonCompileFn = default_triton_compile,
 ) -> triton.compiler.CompiledKernel:
     """Compile the SM12x Gluon SMEM W8A8 MoE grouped ``mma_v2`` kernel offline for ``target``."""
+    del layout
     out_ty = TRITON_FLOAT_POINTER_TYPES[out_dtype]
-    needs_w2 = True if variable_rows else (layout.block_bits > 5 * layout.block_size)
     eff_slot_offsets = variable_rows and has_slot_offsets
     signature: dict[str, str] = {
         "a_ptr": "*i8",
@@ -299,7 +303,6 @@ def compile_moe_gluon_w8a8(
         "warps_m": schedule.warps_m,
         "warps_n": schedule.warps_n,
         "block_size": block_size,
-        "needs_w2": needs_w2,
         "variable_rows": variable_rows,
         "has_slot_offsets": eff_slot_offsets,
         "gather_free": gather_free,

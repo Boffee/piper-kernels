@@ -1,6 +1,6 @@
-"""NVIDIA SM12x Gluon SMEM W8A8 ``mma_v2`` kernel and compiler for ConvRot Trellis linear."""
+"""NVIDIA SM12x Gluon SMEM W8A8 ``mma_v2`` kernel and compiler for Trellis v4 linear."""
 
-# Gluon exposes low-level signatures and layouts that are not modeled by static type checkers.
+# Gluon exposes low-level layouts and inline PTX signatures not modeled by static type checkers.
 # ruff: noqa: ANN001, ANN202, PLR0913, PLR0917
 # pyright: reportArgumentType=false, reportAssignmentType=false, reportAttributeAccessIssue=false
 # pyright: reportCallIssue=false, reportGeneralTypeIssues=false
@@ -43,6 +43,7 @@ def _mma_k_for_schedule(schedule: NvidiaGluonW8A8Schedule) -> int:
         "m",
         "n",
         "blocks_per_row",
+        "bitstreams_bytes",
         "bytes_per_block",
         "step_bits",
         "num_wide_steps",
@@ -61,6 +62,7 @@ def trellis_gluon_w8a8_kernel(
     m,
     n,
     blocks_per_row,
+    bitstreams_bytes,
     bytes_per_block,
     step_bits,
     num_wide_steps,
@@ -73,11 +75,10 @@ def trellis_gluon_w8a8_kernel(
     warps_n: gl.constexpr,
     block_size: gl.constexpr,
     has_bias: gl.constexpr,
-    needs_w2: gl.constexpr,
     is_splitk: gl.constexpr,
     variable_rows: gl.constexpr = False,
 ):
-    """Decode uniform or variable-row Trellis blocks via ``shfl.sync`` and run SM12x ``mma_v2``."""
+    """Decode uniform or variable-row Trellis v4 blocks via ``shfl.sync`` and run ``mma_v2``."""
     if is_splitk:
         pid_k = gl.program_id(0)
         pid_n = gl.program_id(1)
@@ -114,6 +115,7 @@ def trellis_gluon_w8a8_kernel(
         tile_len,
         n,
         blocks_per_row,
+        bitstreams_bytes,
         bytes_per_block,
         step_bits,
         num_wide_steps,
@@ -131,11 +133,11 @@ def trellis_gluon_w8a8_kernel(
         warps_n=warps_n,
         block_size=block_size,
         has_bias=has_bias,
-        needs_w2=needs_w2,
         write_raw_int32=is_splitk,
         variable_rows=variable_rows,
         gather_free=False,
         has_tail_bytes=False,
+        has_align=False,
     )
 
 
@@ -199,7 +201,7 @@ def launch_w8a8(
 
     is_splitk = schedule.split_k > 1
     mma_k = _mma_k_for_schedule(schedule)
-    grid = (
+    grid: tuple[int, ...] = (
         (schedule.split_k, launch.n_tiles, launch.m_tiles)
         if is_splitk
         else (launch.n_tiles, launch.m_tiles)
@@ -230,6 +232,7 @@ def launch_w8a8(
             launch.m,
             launch.n,
             launch.blocks_per_row,
+            bitstreams.numel(),
             bytes_per_block,
             step_bits,
             num_wide_steps,
@@ -242,7 +245,6 @@ def launch_w8a8(
             warps_n=schedule.warps_n,
             block_size=launch.block_size,
             has_bias=False if is_splitk else launch.has_bias,
-            needs_w2=launch.needs_w2,
             is_splitk=is_splitk,
             variable_rows=launch.variable_rows,
             num_warps=schedule.num_warps,
@@ -276,9 +278,9 @@ def compile_gluon_w8a8(
     compile_fn: TritonCompileFn = default_triton_compile,
 ) -> dict[str, triton.compiler.CompiledKernel]:
     """Compile the SM12x Gluon W8A8 kernel (and Split-K reducer if used) offline."""
+    del layout
     out_ty = TRITON_FLOAT_POINTER_TYPES[input_dtype]
     bias_ty = out_ty if bias_dtype is None else TRITON_FLOAT_POINTER_TYPES[bias_dtype]
-    needs_w2 = True if variable_rows else (layout.block_bits > 5 * layout.block_size)
     is_splitk = schedule.split_k > 1
     has_bias = bias_dtype is not None
 
@@ -294,6 +296,7 @@ def compile_gluon_w8a8(
         "m": "i32",
         "n": "i32",
         "blocks_per_row": "i32",
+        "bitstreams_bytes": "i64",
         "bytes_per_block": "i32",
         "step_bits": "i32",
         "num_wide_steps": "i32",
@@ -309,7 +312,6 @@ def compile_gluon_w8a8(
         "warps_n": schedule.warps_n,
         "block_size": block_size,
         "has_bias": False if is_splitk else has_bias,
-        "needs_w2": needs_w2,
         "is_splitk": is_splitk,
         "variable_rows": variable_rows,
     }

@@ -98,22 +98,20 @@ def select_int8_gemv_schedule(
         return None
     blocks_per_row = in_features // block_size
     if stream_bytes is not None:
-        if stream_bytes < 8 or stream_bytes % 4 != 0 or (stream_bytes >> 2) >= 2**31:
+        if stream_bytes < 4 or stream_bytes % 4 != 0 or (stream_bytes >> 2) >= 2**31:
             return None
         weight_bytes = stream_bytes
     else:
-        effective_bytes = (
-            ((4 * block_size + 31) // 32) * 4 + 4 if variable_rows else bytes_per_block
-        )
+        effective_bytes = ((4 * block_size + 31) // 32) * 4 if variable_rows else bytes_per_block
         weight_bytes = out_features * blocks_per_row * effective_bytes
-        if weight_bytes < 8 or (weight_bytes >> 2) >= 2**31:
+        if weight_bytes < 4 or (weight_bytes >> 2) >= 2**31:
             return None
 
     block_m = 1 if rows == 1 else (2 if rows == 2 else (4 if rows <= 4 else 8))
     # Variable-rate rows run block_n=1 for zero-divergence scalar outer tier dispatch.
     block_n = 1 if variable_rows else (2 if out_features >= 2 else 1)
     num_warps = 1
-    unroll_k = 2 if (block_n == 1 or block_m <= 4) else 1
+    unroll_k = 2
     split_k = select_generic_split_k(
         num_sms, rows, out_features, blocks_per_row, weight_bytes, block_m, block_n=block_n
     )
@@ -217,7 +215,7 @@ def select_gluon_w8a8_schedule(
                 return None
             weight_bytes = stream_bytes
         else:
-            effective_bytes = ((4 * block_size + 31) // 32) * 4 + 4
+            effective_bytes = ((4 * block_size + 31) // 32) * 4
             weight_bytes = out_features * blocks_per_row * effective_bytes
     else:
         if bytes_per_block <= 0 or bytes_per_block % 4 != 0:

@@ -148,7 +148,7 @@ def _make_trellis_uniform() -> ConvRotTrellisTensor:
 
 def _make_trellis_variable_row() -> ConvRotTrellisTensor:
     rows, blocks, block_size = 8, 4, 16
-    widths = torch.tensor([8, 12, 16, 12, 8, 12, 16, 12], dtype=torch.int32)
+    widths = torch.tensor([4, 8, 12, 8, 4, 8, 12, 8], dtype=torch.int32)
     row_offsets = torch.zeros(rows + 1, dtype=torch.int32)
     row_offsets[1:] = widths.cumsum(0)
     total_bytes = int(row_offsets[-1].item()) * blocks
@@ -789,7 +789,7 @@ def _make_meta_trellis(
     scale = torch.empty((rows, 1), dtype=torch.float32, device="meta")
     if variable_rows:
         cpu_widths = torch.tensor(
-            [[8, 12, 16, 12][i % 4] for i in range(rows)],
+            [[4, 8, 12, 8][i % 4] for i in range(rows)],
             dtype=torch.int32,
             device="cpu",
         )
@@ -1107,7 +1107,7 @@ def test_trellis_cpu_slot_validation_meta() -> None:
     short_var, _ = _make_meta_trellis(variable_rows=True, extra_tail_bytes=0)
     with pytest.raises(ValueError, match="shorter than row_offsets requires"):
         short_var.validate_cpu_slots(
-            {"row_offsets": torch.arange(0, 9 * 16, 16, dtype=torch.int32)}
+            {"row_offsets": torch.arange(0, 9 * 12, 12, dtype=torch.int32)}
         )
 
 
@@ -1375,7 +1375,7 @@ def _build_cuda_trellis(
     scale = torch.rand((rows, 1), generator=gen) * 0.05 + 0.01
     act_scale = torch.tensor(act_val, dtype=torch.float32) if with_act_scale else None
     if variable_rows:
-        widths = torch.tensor([[8, 12, 16, 12][i % 4] for i in range(rows)], dtype=torch.int32)
+        widths = torch.tensor([[4, 8, 12, 8][i % 4] for i in range(rows)], dtype=torch.int32)
         row_offsets = torch.zeros((rows + 1,), dtype=torch.int32)
         row_offsets[1:] = widths.cumsum(dim=0)
         bitstreams = torch.randint(

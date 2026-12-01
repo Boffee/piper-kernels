@@ -29,22 +29,26 @@ from ._routing_triton import (
 from .reference import _ActivationConfig
 
 
-@triton.jit(do_not_specialize=["num_pairs", "gate_bound", "up_bound"])
+@triton.jit(do_not_specialize=["num_pairs", "num_tiles", "gate_bound", "up_bound"])
 def int8_moe_activate_quant_kernel(
     mid_ptr,
     routing_ids_ptr,
     expert_to_slot_ptr,
     q_out_ptr,
     scale_out_ptr,
+    rot_out_ptr,
+    partial_amax_ptr,
     intermediate_size,
     num_experts,
     num_slots,
     num_pairs,
+    num_tiles,
     gate_bound,
     up_bound,
     block_k: tl.constexpr,
     group_size: tl.constexpr,
     single_tile: tl.constexpr,
+    split_i: tl.constexpr,
     is_gated: tl.constexpr,
     up_first: tl.constexpr,
     has_gate_bound: tl.constexpr,
@@ -56,6 +60,9 @@ def int8_moe_activate_quant_kernel(
     """Apply MoE activation (with optional bounds), ConvRot Hadamard rotation, and INT8 quant."""
     pair = tl.program_id(0).to(tl.int64)
     if pair >= num_pairs:
+        return
+    tile = tl.program_id(1) if split_i else 0
+    if split_i and tile >= num_tiles:
         return
     if use_compact_map:
         orig_pair = tl.load(routing_ids_ptr + pair)
@@ -71,12 +78,42 @@ def int8_moe_activate_quant_kernel(
         )
         is_inactive = slot < 0
     if is_inactive:
-        tl.store(scale_out_ptr + pair, tl.full((), 1e-30, tl.float32))
+        if (not split_i) or (tile == 0):
+            tl.store(scale_out_ptr + pair, tl.full((), 1e-30, tl.float32))
+            if split_i:
+                tl.store(
+                    partial_amax_ptr + pair * num_tiles.to(tl.int64),
+                    tl.full((), -1.0, tl.float32),
+                )
         return
 
     reciprocal_scale: tl.constexpr = accelerator_backend == "hip"
     inter_i64 = intermediate_size.to(tl.int64)
-    if single_tile:
+    if split_i:
+        k_offs = tile * block_k + tl.arange(0, block_k)
+        k_valid = k_offs < intermediate_size
+        vals = _load_activate_rotate_tile(
+            mid_ptr,
+            pair,
+            k_offs,
+            k_valid,
+            intermediate_size,
+            gate_bound,
+            up_bound,
+            block_k=block_k,
+            group_size=group_size,
+            is_gated=is_gated,
+            up_first=up_first,
+            has_gate_bound=has_gate_bound,
+            has_up_bound=has_up_bound,
+            accelerator_backend=accelerator_backend,
+        )
+        tl.store(rot_out_ptr + pair * inter_i64 + k_offs.to(tl.int64), vals, mask=k_valid)
+        tl.store(
+            partial_amax_ptr + pair * num_tiles.to(tl.int64) + tl.program_id(1).to(tl.int64),
+            tl.max(tl.abs(vals), axis=0),
+        )
+    elif single_tile:
         k_offs = tl.arange(0, block_k)
         k_valid = k_offs < intermediate_size
         vals = _load_activate_rotate_tile(
@@ -103,56 +140,97 @@ def int8_moe_activate_quant_kernel(
         tl.store(scale_out_ptr + pair, row_scale)
         quantized = _quantize_int8(vals, row_scale, accelerator_backend)
         tl.store(q_out_ptr + pair * inter_i64 + k_offs.to(tl.int64), quantized, mask=k_valid)
-        return
+    else:
+        row_amax = tl.full((), 0.0, dtype=tl.float32)
+        for k_base in range(0, intermediate_size, block_k):
+            k_offs = k_base + tl.arange(0, block_k)
+            k_valid = k_offs < intermediate_size
+            vals = _load_activate_rotate_tile(
+                mid_ptr,
+                pair,
+                k_offs,
+                k_valid,
+                intermediate_size,
+                gate_bound,
+                up_bound,
+                block_k=block_k,
+                group_size=group_size,
+                is_gated=is_gated,
+                up_first=up_first,
+                has_gate_bound=has_gate_bound,
+                has_up_bound=has_up_bound,
+                accelerator_backend=accelerator_backend,
+            )
+            row_amax = tl.maximum(row_amax, tl.max(tl.abs(vals), axis=0))
 
-    row_amax = tl.full((), 0.0, dtype=tl.float32)
-    for k_base in range(0, intermediate_size, block_k):
-        k_offs = k_base + tl.arange(0, block_k)
-        k_valid = k_offs < intermediate_size
-        vals = _load_activate_rotate_tile(
-            mid_ptr,
-            pair,
-            k_offs,
-            k_valid,
-            intermediate_size,
-            gate_bound,
-            up_bound,
-            block_k=block_k,
-            group_size=group_size,
-            is_gated=is_gated,
-            up_first=up_first,
-            has_gate_bound=has_gate_bound,
-            has_up_bound=has_up_bound,
-            accelerator_backend=accelerator_backend,
+        row_scale = tl.maximum(
+            int8_scale_from_max(row_amax, reciprocal_scale=reciprocal_scale),
+            1e-30,
         )
-        row_amax = tl.maximum(row_amax, tl.max(tl.abs(vals), axis=0))
+        tl.store(scale_out_ptr + pair, row_scale)
+        for k_base in range(0, intermediate_size, block_k):
+            k_offs = k_base + tl.arange(0, block_k)
+            k_valid = k_offs < intermediate_size
+            vals = _load_activate_rotate_tile(
+                mid_ptr,
+                pair,
+                k_offs,
+                k_valid,
+                intermediate_size,
+                gate_bound,
+                up_bound,
+                block_k=block_k,
+                group_size=group_size,
+                is_gated=is_gated,
+                up_first=up_first,
+                has_gate_bound=has_gate_bound,
+                has_up_bound=has_up_bound,
+                accelerator_backend=accelerator_backend,
+            )
+            quantized = _quantize_int8(vals, row_scale, accelerator_backend)
+            tl.store(q_out_ptr + pair * inter_i64 + k_offs.to(tl.int64), quantized, mask=k_valid)
 
+
+@triton.jit(do_not_specialize=["num_pairs", "num_tiles"])
+def int8_moe_quantize_split_kernel(
+    rot_ptr,
+    partial_amax_ptr,
+    q_out_ptr,
+    scale_out_ptr,
+    intermediate_size,
+    num_pairs,
+    num_tiles,
+    block_k: tl.constexpr,
+    reduce_block: tl.constexpr,
+    accelerator_backend: tl.constexpr,
+):
+    """Finalize row scales from split-I partial amaxes and quantize rotated FP32 tiles."""
+    pair = tl.program_id(0).to(tl.int64)
+    tile = tl.program_id(1)
+    if pair >= num_pairs or tile >= num_tiles:
+        return
+    amax_base = pair * num_tiles.to(tl.int64)
+    if tl.load(partial_amax_ptr + amax_base) < 0.0:
+        return
+    row_amax = tl.full((), 0.0, dtype=tl.float32)
+    for t_base in range(0, num_tiles, reduce_block):
+        t_offs = t_base + tl.arange(0, reduce_block)
+        t_valid = t_offs < num_tiles
+        v = tl.load(partial_amax_ptr + amax_base + t_offs.to(tl.int64), mask=t_valid, other=0.0)
+        row_amax = tl.maximum(row_amax, tl.max(v, axis=0))
+    reciprocal_scale: tl.constexpr = accelerator_backend == "hip"
     row_scale = tl.maximum(
         int8_scale_from_max(row_amax, reciprocal_scale=reciprocal_scale),
         1e-30,
     )
-    tl.store(scale_out_ptr + pair, row_scale)
-    for k_base in range(0, intermediate_size, block_k):
-        k_offs = k_base + tl.arange(0, block_k)
-        k_valid = k_offs < intermediate_size
-        vals = _load_activate_rotate_tile(
-            mid_ptr,
-            pair,
-            k_offs,
-            k_valid,
-            intermediate_size,
-            gate_bound,
-            up_bound,
-            block_k=block_k,
-            group_size=group_size,
-            is_gated=is_gated,
-            up_first=up_first,
-            has_gate_bound=has_gate_bound,
-            has_up_bound=has_up_bound,
-            accelerator_backend=accelerator_backend,
-        )
-        quantized = _quantize_int8(vals, row_scale, accelerator_backend)
-        tl.store(q_out_ptr + pair * inter_i64 + k_offs.to(tl.int64), quantized, mask=k_valid)
+    if tile == 0:
+        tl.store(scale_out_ptr + pair, row_scale)
+    inter_i64 = intermediate_size.to(tl.int64)
+    k_offs = tile * block_k + tl.arange(0, block_k)
+    k_valid = k_offs < intermediate_size
+    vals = tl.load(rot_ptr + pair * inter_i64 + k_offs.to(tl.int64), mask=k_valid, other=0.0)
+    quantized = _quantize_int8(vals, row_scale, accelerator_backend)
+    tl.store(q_out_ptr + pair * inter_i64 + k_offs.to(tl.int64), quantized, mask=k_valid)
 
 
 def launch_int8_activate_quant(
@@ -175,22 +253,78 @@ def launch_int8_activate_quant(
     if num_pairs == 0:
         return
     single_tile, block_k, num_warps = _schedule.select_int8_activate_schedule(intermediate_size)
+    split_i = _schedule.use_int8_activate_split(num_pairs, intermediate_size)
     with device_context(mid.device):
+        if split_i:
+            num_tiles = triton.cdiv(intermediate_size, block_k)
+            rot_buf = torch.empty(
+                (num_pairs, intermediate_size), device=mid.device, dtype=torch.float32
+            )
+            partial_amax = torch.empty(
+                (num_pairs, num_tiles), device=mid.device, dtype=torch.float32
+            )
+            int8_moe_activate_quant_kernel[(num_pairs, num_tiles)](
+                mid,
+                routing_ids,
+                expert_to_slot,
+                None,
+                scale_out,
+                rot_buf,
+                partial_amax,
+                intermediate_size,
+                num_experts,
+                num_slots,
+                num_pairs,
+                num_tiles,
+                activation.gate_bound_value,
+                activation.up_bound_value,
+                block_k=block_k,
+                group_size=group_size,
+                single_tile=False,
+                split_i=True,
+                is_gated=activation.is_gated,
+                up_first=activation.up_first,
+                has_gate_bound=activation.gate_bound is not None,
+                has_up_bound=activation.up_bound is not None,
+                has_slot_map=has_slot_map,
+                use_compact_map=use_compact_map,
+                accelerator_backend=accelerator_backend,
+                num_warps=num_warps,
+            )
+            int8_moe_quantize_split_kernel[(num_pairs, num_tiles)](
+                rot_buf,
+                partial_amax,
+                q_out,
+                scale_out,
+                intermediate_size,
+                num_pairs,
+                num_tiles,
+                block_k=block_k,
+                reduce_block=_schedule.INT8_ACTIVATE_SPLIT_REDUCE_BLOCK,
+                accelerator_backend=accelerator_backend,
+                num_warps=num_warps,
+            )
+            return
+
         int8_moe_activate_quant_kernel[(num_pairs,)](
             mid,
             routing_ids,
             expert_to_slot,
             q_out,
             scale_out,
+            None,
+            None,
             intermediate_size,
             num_experts,
             num_slots,
             num_pairs,
+            1,
             activation.gate_bound_value,
             activation.up_bound_value,
             block_k=block_k,
             group_size=group_size,
             single_tile=single_tile,
+            split_i=False,
             is_gated=activation.is_gated,
             up_first=activation.up_first,
             has_gate_bound=activation.gate_bound is not None,

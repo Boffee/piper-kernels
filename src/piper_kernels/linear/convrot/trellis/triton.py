@@ -28,12 +28,12 @@ from piper_kernels._triton.targets import GFX120X_ARCHITECTURES, AcceleratorTarg
 from piper_kernels.linear._dispatch import empty_linear_output
 from piper_kernels.linear._splitk import device_sm_count
 from piper_kernels.linear.convrot.int8 import _backend as convrot_int8_backend
-from piper_kernels.trellis._layout import WRAP_GUARD_BYTES, TrellisLayout
+from piper_kernels.trellis._layout import TrellisLayout
 from piper_kernels.trellis.triton import (
     decode_int8_out,
     decode_variable_rows_int8_out,
     gemv_accumulate_k_blocks,
-    le_step_bits_4,
+    le_step_bits_2,
 )
 from piper_kernels.weights.convrot.triton import rotate_input
 
@@ -46,7 +46,6 @@ from ._policy import (
 )
 
 REDUCE_BLOCK_N = 256
-_WRAP_GUARD_BYTES = tl.constexpr(WRAP_GUARD_BYTES)
 
 
 @triton.jit
@@ -54,8 +53,8 @@ def _trellis_row_params(
     row_offsets_ptr,
     pid_n,
     blocks_per_row,
-    denom,
-    block_size,
+    denom_steps,
+    num_steps,
     first_step,
     step_bits,
     num_wide_steps,
@@ -63,7 +62,7 @@ def _trellis_row_params(
     variable_rows: tl.constexpr,
     exact_pow2: tl.constexpr,
 ):
-    """Resolve per-row bitstream offsets, byte stride, and step bit offsets for GEMV."""
+    """Resolve per-row bitstream offsets, byte stride, and V=2 circular word indices for GEMV."""
     if variable_rows:
         base_offset = tl.load(row_offsets_ptr).to(tl.int64)
         row_offset = tl.load(row_offsets_ptr + pid_n).to(tl.int64)
@@ -72,30 +71,34 @@ def _trellis_row_params(
         width = (row_next - row_offset).to(tl.int32)
         row_base_bytes = tl.maximum(rel_offset, 0) * blocks_per_row
         width64 = width.to(tl.int64)
-        eff_code_bits = tl.maximum(width - _WRAP_GUARD_BYTES, 0) * 8
-        eff_step_bits = eff_code_bits // denom
-        eff_wide_steps = eff_code_bits - eff_step_bits * denom
-        non_empty = (rel_offset >= 0) & (width > _WRAP_GUARD_BYTES)
+        eff_code_bits = tl.minimum(tl.maximum(width, 0) * 8, denom_steps * 12)
+        eff_step_bits = eff_code_bits // denom_steps
+        eff_wide_steps = eff_code_bits - eff_step_bits * denom_steps
+        wpb = tl.maximum(width >> 2, 1)
+        non_empty = (rel_offset >= 0) & (width > 0)
     else:
         width64 = bytes_per_block.to(tl.int64)
         row_base_bytes = pid_n.to(tl.int64) * blocks_per_row * width64
         eff_step_bits = step_bits
         eff_wide_steps = num_wide_steps
+        wpb = bytes_per_block >> 2
         non_empty = True
-    sbit0, sbit1, sbit2, sbit3 = le_step_bits_4(
-        first_step, eff_step_bits, eff_wide_steps, denom, block_size, exact_pow2
+    sbit0, sbit1 = le_step_bits_2(
+        first_step, eff_step_bits, eff_wide_steps, denom_steps, num_steps, exact_pow2
     )
-    first_byte = sbit0 >> 3
+    fw0 = sbit0 >> 5
+    fw1 = tl.where(fw0 + 1 < wpb, fw0 + 1, 0)
+    rel0 = sbit0 & 31
+    d1 = sbit1 - sbit0
     row_blk_base = pid_n.to(tl.int64) * blocks_per_row
     return (
         row_blk_base,
         row_base_bytes,
         width64,
-        sbit0,
-        sbit1,
-        sbit2,
-        sbit3,
-        first_byte,
+        fw0,
+        fw1,
+        rel0,
+        d1,
         non_empty,
     )
 
@@ -175,7 +178,6 @@ def trellis_gemv_splitk_kernel(
     variable_rows: tl.constexpr,
     exact_pow2: tl.constexpr,
     has_bias: tl.constexpr,
-    needs_w2: tl.constexpr,
     use_dp4a: tl.constexpr,
     has_tail_bytes: tl.constexpr,
     ptr_aligned: tl.constexpr,
@@ -196,14 +198,15 @@ def trellis_gemv_splitk_kernel(
     ms = pid_m * block_m + tl.arange(0, block_m)
     m_mask = ms < rows
 
-    denom = tile_steps if exact_pow2 else block_size
-    first_step = tl.arange(0, tile_steps // 4) * 4
-    row_blk0, row_base0, width64_0, sb0_0, sb0_1, sb0_2, sb0_3, fb0, ne0 = _trellis_row_params(
+    num_steps = block_size >> 1
+    denom_steps = (tile_steps // 2) if exact_pow2 else num_steps
+    first_step = tl.arange(0, tile_steps // 4) * 2
+    row_blk0, row_base0, width64_0, fw0_0, fw1_0, rel0_0, d1_0, ne0 = _trellis_row_params(
         row_offsets_ptr,
         n0,
         blocks_per_row,
-        denom,
-        block_size,
+        denom_steps,
+        num_steps,
         first_step,
         step_bits,
         num_wide_steps,
@@ -216,13 +219,13 @@ def trellis_gemv_splitk_kernel(
         n1_in_bounds = (n0 + 1) < out_features
         n1 = tl.minimum(n0 + 1, out_features - 1)
         if variable_rows:
-            row_blk1, row_base1, width64_1, sb1_0, sb1_1, sb1_2, sb1_3, fb1, ne1_raw = (
+            row_blk1, row_base1, width64_1, fw0_1, fw1_1, rel0_1, d1_1, ne1_raw = (
                 _trellis_row_params(
                     row_offsets_ptr,
                     n1,
                     blocks_per_row,
-                    denom,
-                    block_size,
+                    denom_steps,
+                    num_steps,
                     first_step,
                     step_bits,
                     num_wide_steps,
@@ -236,13 +239,12 @@ def trellis_gemv_splitk_kernel(
             row_blk1 = n1.to(tl.int64) * blocks_per_row
             width64_1 = width64_0
             row_base1 = row_blk1 * width64_1
-            sb1_0, sb1_1, sb1_2, sb1_3, fb1 = sb0_0, sb0_1, sb0_2, sb0_3, fb0
+            fw0_1, fw1_1, rel0_1, d1_1 = fw0_0, fw1_0, rel0_0, d1_0
             ne1 = n1_in_bounds
     else:
         n1_in_bounds = False
         n1 = n0
-        row_blk1, row_base1, width64_1, sb1_0, sb1_1, sb1_2, sb1_3, fb1, ne1 = (
-            None,
+        row_blk1, row_base1, width64_1, fw0_1, fw1_1, rel0_1, d1_1, ne1 = (
             None,
             None,
             None,
@@ -254,16 +256,48 @@ def trellis_gemv_splitk_kernel(
         )
 
     acc0, acc1 = gemv_accumulate_k_blocks(
-        x_rot_ptr, bitstreams_ptr, block_scales_ptr, row_blk0, row_base0, width64_0,
-        sb0_0, sb0_1, sb0_2, sb0_3, fb0, pid_m, ms, m_mask, pid_k, blocks_per_row,
-        bitstreams_bytes.to(tl.int64), block_size, stride_xm, split_k, ne0,
-        row_blk1, row_base1, width64_1, sb1_0, sb1_1, sb1_2, sb1_3, fb1, ne1,
-        tile_steps=tile_steps, block_m=block_m, exact_pow2=exact_pow2, needs_w2=needs_w2,
-        use_dp4a=use_dp4a, has_tail_bytes=has_tail_bytes, ptr_aligned=ptr_aligned,
-        x_mul4=x_mul4, unroll_k=unroll_k, block_n=block_n, use_sad_u8=use_sad_u8,
+        x_rot_ptr,
+        bitstreams_ptr,
+        block_scales_ptr,
+        row_blk0,
+        row_base0,
+        width64_0,
+        fw0_0,
+        fw1_0,
+        rel0_0,
+        d1_0,
+        pid_m,
+        ms,
+        m_mask,
+        pid_k,
+        blocks_per_row,
+        bitstreams_bytes.to(tl.int64),
+        block_size,
+        stride_xm,
+        split_k,
+        ne0,
+        row_blk1,
+        row_base1,
+        width64_1,
+        fw0_1,
+        fw1_1,
+        rel0_1,
+        d1_1,
+        ne1,
+        tile_steps=tile_steps,
+        block_m=block_m,
+        exact_pow2=exact_pow2,
+        use_dp4a=use_dp4a,
+        has_tail_bytes=has_tail_bytes,
+        ptr_aligned=ptr_aligned,
+        may_be_unaligned=False,
+        x_mul4=x_mul4,
+        unroll_k=unroll_k,
+        block_n=block_n,
+        use_sad_u8=use_sad_u8,
         split_x_loads=split_x_loads,
         uniform_aligned=(not variable_rows) and ptr_aligned and (not has_tail_bytes),
-    )  # fmt: skip
+    )
     _store_gemv_row(
         acc0,
         row_scale_ptr,
@@ -391,14 +425,12 @@ def linear_a16(
     variable_rows = row_offsets is not None
     if variable_rows:
         step_bits = num_wide_steps = bytes_per_block = 0
-        needs_w2 = True
         bitstreams_ptr = bitstreams
     else:
         layout = TrellisLayout.from_storage(block_size, bitstreams.shape[2])
         step_bits = layout.step_bits
         num_wide_steps = layout.num_wide_steps
         bytes_per_block = layout.bytes_per_block
-        needs_w2 = layout.block_bits > 5 * layout.block_size
         bitstreams_ptr = bitstreams.view(-1)
 
     tile_steps = triton.next_power_of_2(block_size)
@@ -456,7 +488,6 @@ def linear_a16(
             variable_rows=variable_rows,
             exact_pow2=exact_pow2,
             has_bias=has_bias,
-            needs_w2=needs_w2,
             use_dp4a=schedule.use_dp4a,
             has_tail_bytes=has_tail_bytes,
             ptr_aligned=ptr_aligned,

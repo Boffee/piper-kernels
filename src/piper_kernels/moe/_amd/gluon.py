@@ -67,7 +67,6 @@ def trellis_moe_gluon_w8a8_kernel(
     warps_m: gl.constexpr,
     num_warps_cfg: gl.constexpr,
     block_size: gl.constexpr,
-    needs_w2: gl.constexpr,
     accumulator_seed: gl.constexpr,
     variable_rows: gl.constexpr = False,
     has_slot_offsets: gl.constexpr = False,
@@ -143,9 +142,9 @@ def trellis_moe_gluon_w8a8_kernel(
         num_warps_cfg=num_warps_cfg,
         block_size=block_size,
         has_bias=False,
-        needs_w2=needs_w2,
         accumulator_seed=accumulator_seed,
         variable_rows=variable_rows,
+        has_align=has_slot_offsets,
         write_raw_int32=False,
         gather_free=gather_free,
         b_threads_m=b_threads_m,
@@ -178,7 +177,6 @@ def launch_moe_gluon_w8a8(
     if variable_rows:
         assert row_offsets is not None
         bytes_per_block = step_bits = num_wide_steps = 0
-        needs_w2 = True
         slot_bytes = 0 if has_slot_offsets else qdata.shape[1]
         row_offsets_arg = row_offsets.contiguous().view(-1)
     else:
@@ -186,7 +184,6 @@ def launch_moe_gluon_w8a8(
         bytes_per_block = layout.bytes_per_block
         step_bits = layout.step_bits
         num_wide_steps = layout.num_wide_steps
-        needs_w2 = layout.block_bits > 5 * layout.block_size
         slot_bytes = 0
         row_offsets_arg = None
     total_words = qdata.numel() >> 2
@@ -220,7 +217,6 @@ def launch_moe_gluon_w8a8(
             warps_m=schedule.warps_m,
             num_warps_cfg=schedule.num_warps,
             block_size=block_size,
-            needs_w2=needs_w2,
             accumulator_seed=accumulator_seed,
             variable_rows=variable_rows,
             has_slot_offsets=has_slot_offsets,
@@ -249,8 +245,8 @@ def compile_moe_gluon_w8a8(
     compile_fn: TritonCompileFn = default_triton_compile,
 ) -> triton.compiler.CompiledKernel:
     """Compile the RDNA4 Gluon LDS W8A8 MoE grouped WMMA kernel offline for ``target``."""
+    del layout
     out_ty = TRITON_FLOAT_POINTER_TYPES[out_dtype]
-    needs_w2 = True if variable_rows else (layout.block_bits > 5 * layout.block_size)
     accel = AcceleratorTarget.from_compiler_target(target)
     output_tiles = expected_tiles * triton.cdiv(out_features, schedule.block_n)
     accumulator_seed = rdna4_int8_accumulator_seed(accel, input_features, output_tiles)
@@ -286,7 +282,6 @@ def compile_moe_gluon_w8a8(
         "warps_m": schedule.warps_m,
         "num_warps_cfg": schedule.num_warps,
         "block_size": block_size,
-        "needs_w2": needs_w2,
         "accumulator_seed": accumulator_seed,
         "variable_rows": variable_rows,
         "has_slot_offsets": eff_slot_offsets,

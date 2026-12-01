@@ -191,9 +191,7 @@ def select_trellis_int8_gemv_schedule(
     # Variable-rate rows run block_n=1 for zero-divergence scalar outer tier dispatch.
     block_n = 1 if variable_rows else (2 if out_features >= 2 else 1)
     num_warps = 1
-    unroll_k = (
-        2 if (block_m == 1 or (variable_rows and block_m <= TRELLIS_GEMV_BATCH_BLOCK_M)) else 1
-    )
+    unroll_k = 2
     return Rdna4MoeInt8GemvSchedule(
         block_m=block_m,
         block_n=block_n,
