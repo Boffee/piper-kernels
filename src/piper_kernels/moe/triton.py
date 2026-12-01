@@ -940,52 +940,38 @@ def _dispatch_nvfp4_moe(
         )
 
 
-def _run_int8_chunk(
+def _run_w8a8_chunk(
     ctx: _MoERunContext,
     input_q_chunk: torch.Tensor,
     input_s_chunk: torch.Tensor,
     topk_ids_chunk: torch.Tensor,
     topk_weights_chunk: torch.Tensor,
     out_chunk: torch.Tensor,
-    plan: _Int8ChunkPlan,
+    *,
+    batched: bool,
+    split_k_up: int,
+    split_k_down: int,
+    launch_proj: Callable[
+        [bool, torch.Tensor, torch.Tensor, ChunkRouting, torch.Tensor, int], None
+    ],
 ) -> None:
+    """Shared W8A8 MoE chunk driver: route -> up -> reduce -> act quant -> down -> reduce."""
     device = input_q_chunk.device
     w = ctx.weights
     routing = _build_chunk_routing(
-        topk_ids_chunk, ctx.expert_to_slot, ctx.num_slots, batched=plan.batched
+        topk_ids_chunk, ctx.expert_to_slot, ctx.num_slots, batched=batched
     )
-    block_m = _schedule.BATCH_BLOCK_M if plan.batched else _schedule.INT8_GEMM_BLOCK_M
 
     mid = torch.empty((routing.num_pairs, ctx.up_gate_out), device=device, dtype=out_chunk.dtype)
     up_target = (
         torch.empty(
-            (plan.split_k_up, routing.num_pairs, ctx.up_gate_out), device=device, dtype=torch.int32
+            (split_k_up, routing.num_pairs, ctx.up_gate_out), device=device, dtype=torch.int32
         )
-        if plan.split_k_up > 1
+        if split_k_up > 1
         else mid
     )
-    _int8_triton.launch_int8_proj(
-        input_q_chunk,
-        w.up_gate_qdata,
-        input_s_chunk,
-        w.up_gate_scale,
-        routing,
-        up_target,
-        out_tiles=plan.up_tiles,
-        out_features=ctx.up_gate_out,
-        in_features=ctx.hidden_size,
-        num_slots=ctx.num_slots,
-        split_k=plan.split_k_up,
-        block_m=block_m,
-        schedule=plan.launch_schedule,
-        compiler_options=plan.compiler_options,
-        per_expert_input=False,
-        is_splitk=plan.split_k_up > 1,
-        aligned_nk=plan.up_aligned_nk,
-        accumulator_seed=plan.up_seed,
-        is_amd_hip=ctx.target.is_amd_hip,
-    )
-    if plan.split_k_up > 1:
+    launch_proj(False, input_q_chunk, input_s_chunk, routing, up_target, split_k_up)
+    if split_k_up > 1:
         _launch_splitk_reduce(
             ctx,
             up_target,
@@ -994,7 +980,7 @@ def _run_int8_chunk(
             None,
             routing,
             mid,
-            split_k=plan.split_k_up,
+            split_k=split_k_up,
             is_int8=True,
         )
 
@@ -1017,29 +1003,9 @@ def _run_int8_chunk(
     )
     del mid
     down_partial = torch.empty(
-        (plan.split_k_down, routing.num_pairs, ctx.hidden_size), device=device, dtype=torch.int32
+        (split_k_down, routing.num_pairs, ctx.hidden_size), device=device, dtype=torch.int32
     )
-    _int8_triton.launch_int8_proj(
-        act_q,
-        w.down_qdata,
-        act_s,
-        w.down_scale,
-        routing,
-        down_partial,
-        out_tiles=plan.down_tiles,
-        out_features=ctx.hidden_size,
-        in_features=ctx.intermediate_size,
-        num_slots=ctx.num_slots,
-        split_k=plan.split_k_down,
-        block_m=block_m,
-        schedule=plan.launch_schedule,
-        compiler_options=plan.compiler_options,
-        per_expert_input=True,
-        is_splitk=True,
-        aligned_nk=plan.down_aligned_nk,
-        accumulator_seed=plan.down_seed,
-        is_amd_hip=ctx.target.is_amd_hip,
-    )
+    launch_proj(True, act_q, act_s, routing, down_partial, split_k_down)
     _launch_weighted_reduce(
         ctx,
         down_partial,
@@ -1054,9 +1020,65 @@ def _run_int8_chunk(
         num_slots=ctx.num_slots,
         num_pairs=routing.num_pairs,
         top_k=routing.top_k,
-        split_k=plan.split_k_down,
+        split_k=split_k_down,
         is_int8=True,
         has_slot_map=routing.has_slot_map,
+    )
+
+
+def _run_int8_chunk(
+    ctx: _MoERunContext,
+    input_q_chunk: torch.Tensor,
+    input_s_chunk: torch.Tensor,
+    topk_ids_chunk: torch.Tensor,
+    topk_weights_chunk: torch.Tensor,
+    out_chunk: torch.Tensor,
+    plan: _Int8ChunkPlan,
+) -> None:
+    w = ctx.weights
+    block_m = _schedule.BATCH_BLOCK_M if plan.batched else _schedule.INT8_GEMM_BLOCK_M
+
+    def _launch_int8_step(
+        per_expert_input: bool,
+        x_q: torch.Tensor,
+        x_s: torch.Tensor,
+        routing: ChunkRouting,
+        output: torch.Tensor,
+        split_k: int,
+    ) -> None:
+        _int8_triton.launch_int8_proj(
+            x_q,
+            w.down_qdata if per_expert_input else w.up_gate_qdata,
+            x_s,
+            w.down_scale if per_expert_input else w.up_gate_scale,
+            routing,
+            output,
+            out_tiles=plan.down_tiles if per_expert_input else plan.up_tiles,
+            out_features=ctx.hidden_size if per_expert_input else ctx.up_gate_out,
+            in_features=ctx.intermediate_size if per_expert_input else ctx.hidden_size,
+            num_slots=ctx.num_slots,
+            split_k=split_k,
+            block_m=block_m,
+            schedule=plan.launch_schedule,
+            compiler_options=plan.compiler_options,
+            per_expert_input=per_expert_input,
+            is_splitk=per_expert_input or split_k > 1,
+            aligned_nk=plan.down_aligned_nk if per_expert_input else plan.up_aligned_nk,
+            accumulator_seed=plan.down_seed if per_expert_input else plan.up_seed,
+            is_amd_hip=ctx.target.is_amd_hip,
+        )
+
+    _run_w8a8_chunk(
+        ctx,
+        input_q_chunk,
+        input_s_chunk,
+        topk_ids_chunk,
+        topk_weights_chunk,
+        out_chunk,
+        batched=plan.batched,
+        split_k_up=plan.split_k_up,
+        split_k_down=plan.split_k_down,
+        launch_proj=_launch_int8_step,
     )
 
 
@@ -1647,112 +1669,49 @@ def _run_trellis_int8_chunk(
 ) -> None:
     from ._amd import gemv_int8 as _amd_gemv_int8  # noqa: PLC0415
 
-    device = input_q_chunk.device
     w = ctx.weights
-    up_proj = w.trellis_proj(is_down=False)
-    dn_proj = w.trellis_proj(is_down=True)
-    assert up_proj is not None
-    assert dn_proj is not None
-    routing = _build_chunk_routing(ids_chunk, ctx.expert_to_slot, ctx.num_slots, batched=batched)
 
-    mid = torch.empty((routing.num_pairs, ctx.up_gate_out), device=device, dtype=out_chunk.dtype)
-    up_target = (
-        torch.empty(
-            (split_k_up, routing.num_pairs, ctx.up_gate_out), device=device, dtype=torch.int32
+    def _launch_trellis_int8_step(
+        per_expert_input: bool,
+        x_q: torch.Tensor,
+        x_s: torch.Tensor,
+        routing: ChunkRouting,
+        output: torch.Tensor,
+        split_k: int,
+    ) -> None:
+        proj = w.trellis_proj(is_down=per_expert_input)
+        assert proj is not None
+        _amd_gemv_int8.launch_trellis_int8_proj(
+            x_q,
+            x_s,
+            w.down_qdata if per_expert_input else w.up_gate_qdata,
+            proj.block_scales,
+            w.down_scale if per_expert_input else w.up_gate_scale,
+            proj.row_offsets,
+            proj.slot_offsets,
+            proj.block_size,
+            routing,
+            output,
+            out_features=ctx.hidden_size if per_expert_input else ctx.up_gate_out,
+            num_slots=ctx.num_slots,
+            split_k=split_k,
+            batched=batched,
+            per_expert_input=per_expert_input,
+            is_splitk=per_expert_input or split_k > 1,
+            schedule=down_sched if per_expert_input else up_sched,
         )
-        if split_k_up > 1
-        else mid
-    )
-    _amd_gemv_int8.launch_trellis_int8_proj(
+
+    _run_w8a8_chunk(
+        ctx,
         input_q_chunk,
         input_s_chunk,
-        w.up_gate_qdata,
-        up_proj.block_scales,
-        w.up_gate_scale,
-        up_proj.row_offsets,
-        up_proj.slot_offsets,
-        up_proj.block_size,
-        routing,
-        up_target,
-        out_features=ctx.up_gate_out,
-        num_slots=ctx.num_slots,
-        split_k=split_k_up,
-        batched=batched,
-        per_expert_input=False,
-        is_splitk=split_k_up > 1,
-        schedule=up_sched,
-    )
-    if split_k_up > 1:
-        _launch_splitk_reduce(
-            ctx,
-            up_target,
-            input_s_chunk,
-            w.up_gate_scale,
-            None,
-            routing,
-            mid,
-            split_k=split_k_up,
-            is_int8=True,
-        )
-
-    act_q = torch.empty((routing.num_pairs, ctx.intermediate_size), device=device, dtype=torch.int8)
-    act_s = torch.empty((routing.num_pairs,), device=device, dtype=torch.float32)
-    _int8_triton.launch_int8_activate_quant(
-        mid,
-        routing.topk_ids_flat,
-        routing.expert_to_slot,
-        act_q,
-        act_s,
-        intermediate_size=ctx.intermediate_size,
-        group_size=w.group_size,
-        num_experts=routing.num_experts,
-        num_slots=ctx.num_slots,
-        activation=ctx.activation,
-        has_slot_map=routing.has_slot_map,
-        use_compact_map=False,
-        accelerator_backend=ctx.target.backend,
-    )
-    del mid
-
-    down_partial = torch.empty(
-        (split_k_down, routing.num_pairs, ctx.hidden_size), device=device, dtype=torch.int32
-    )
-    _amd_gemv_int8.launch_trellis_int8_proj(
-        act_q,
-        act_s,
-        w.down_qdata,
-        dn_proj.block_scales,
-        w.down_scale,
-        dn_proj.row_offsets,
-        dn_proj.slot_offsets,
-        dn_proj.block_size,
-        routing,
-        down_partial,
-        out_features=ctx.hidden_size,
-        num_slots=ctx.num_slots,
-        split_k=split_k_down,
-        batched=batched,
-        per_expert_input=True,
-        is_splitk=True,
-        schedule=down_sched,
-    )
-    _launch_weighted_reduce(
-        ctx,
-        down_partial,
-        act_s,
-        w.down_scale,
-        None,
-        routing.topk_ids_flat,
-        routing.expert_to_slot,
-        weights_chunk.reshape(-1),
+        ids_chunk,
+        weights_chunk,
         out_chunk,
-        num_experts=routing.num_experts,
-        num_slots=ctx.num_slots,
-        num_pairs=routing.num_pairs,
-        top_k=routing.top_k,
-        split_k=split_k_down,
-        is_int8=True,
-        has_slot_map=routing.has_slot_map,
+        batched=batched,
+        split_k_up=split_k_up,
+        split_k_down=split_k_down,
+        launch_proj=_launch_trellis_int8_step,
     )
 
 
