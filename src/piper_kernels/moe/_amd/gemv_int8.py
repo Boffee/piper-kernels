@@ -1,7 +1,7 @@
-"""RDNA4 fused FP16x2 (v_sad_u8 + v_pk_add_f16 + v_dot2_f32_f16) continuous A16 MoE GEMV."""
+"""RDNA4 fused INT8 (``v_sad_u8`` + magic-float pack + ``v_dot4_i32_i8``) W8A8 MoE GEMV."""
 
 # Triton JIT kernels and constexpr signatures are not fully modeled by static type checkers.
-# ruff: noqa: ANN001, ANN202, PLR0912, PLR0913, PLR0915, PLR0917
+# ruff: noqa: ANN001, ANN202, PLR0913, PLR0915, PLR0917
 # pyright: reportArgumentType=false, reportCallIssue=false, reportGeneralTypeIssues=false
 # pyright: reportIndexIssue=false, reportOperatorIssue=false
 
@@ -13,28 +13,31 @@ import triton.language as tl
 from triton.backends.compiler import GPUTarget
 from triton.compiler import ASTSource
 
-from piper_kernels._triton.primitives import TritonCompileFn, default_triton_compile
+from piper_kernels._triton.primitives import (
+    TRITON_FLOAT_POINTER_TYPES,
+    TritonCompileFn,
+    default_triton_compile,
+)
 from piper_kernels._triton.runtime import device_context
-from piper_kernels.trellis._amd.gemv_fp16 import fp16x2_gemv_accumulate_k_blocks
+from piper_kernels.trellis._amd.gemv_int8 import int8_dot4_gemv_accumulate_k_blocks
 from piper_kernels.trellis._layout import TrellisLayout, default_layout_for_block_size
 
 from .. import _schedule
 from .._routing_triton import ChunkRouting, _resolve_slot, _unpack_2d_tile_pid, moe_2d_tile_grid
-from .._trellis_triton import (
-    _trellis_slot_row_step,
-    _trellis_slot_second_row,
-)
-from .policy import Rdna4MoeFp16GemvSchedule
+from .._trellis_triton import _trellis_slot_row_step, _trellis_slot_second_row
+from .policy import Rdna4MoeInt8GemvSchedule
 
 _BATCH_BLOCK_M_TL = tl.constexpr(_schedule.BATCH_BLOCK_M)
 
 
 @triton.jit
-def _store_moe_fp16_row(
+def _store_moe_int8_row(
     acc,
+    x_scale_ptr,
     row_scale_ptr,
     output_ptr,
     slot,
+    m_idx,
     safe_pair,
     pair_valid,
     pid_k,
@@ -44,21 +47,23 @@ def _store_moe_fp16_row(
     out_features,
     is_splitk: tl.constexpr,
 ):
-    """Finalize one MoE output scalar for ``(safe_pair, pid_n)`` or store Split-K partial."""
-    total = tl.sum(acc, axis=0)
+    """Finalize one MoE output scalar for ``(safe_pair, pid_n)`` or store Split-K INT32 partial."""
+    total_i32 = tl.sum(acc, axis=0)
     valid = n_valid & pair_valid
     if is_splitk:
         partial_off = (
             pid_k.to(tl.int64) * num_pairs.to(tl.int64) + safe_pair
         ) * out_features + pid_n
-        tl.store(output_ptr + partial_off, total, mask=valid)
+        tl.store(output_ptr + partial_off, total_i32, mask=valid)
     else:
+        xs = tl.load(x_scale_ptr + m_idx, mask=pair_valid, other=0.0).to(tl.float32)
         rs = tl.load(row_scale_ptr + slot * out_features + pid_n, mask=n_valid, other=0.0).to(
             tl.float32
         )
+        val = (total_i32.to(tl.float32) * xs) * rs
         tl.store(
             output_ptr + safe_pair * out_features + pid_n,
-            (total * rs).to(output_ptr.dtype.element_ty),
+            val.to(output_ptr.dtype.element_ty),
             mask=valid,
         )
 
@@ -81,8 +86,8 @@ def _store_moe_fp16_row(
         "split_k",
     ]
 )
-def trellis_moe_fp16x2_gemv_kernel(
-    x_u32_ptr,
+def trellis_moe_int8_dot4_gemv_kernel(
+    xq_u32_ptr,
     x_scale_ptr,
     bitstreams_ptr,
     block_scales_ptr,
@@ -120,19 +125,20 @@ def trellis_moe_fp16x2_gemv_kernel(
     has_slot_offsets: tl.constexpr,
     needs_w2: tl.constexpr,
     has_tail_bytes: tl.constexpr,
+    unroll_k: tl.constexpr,
 ):
-    """Fused RDNA4 FP16x2 continuous A16 Split-K GEMV for ``m1`` and bucketed ``batched`` MoE."""
-    tl.static_assert((block_m >= 1) & (block_m <= 4))
+    """Fused RDNA4 INT8 ``v_dot4_i32_i8`` Split-K W8A8 GEMV for ``m1`` and ``batched`` MoE."""
+    tl.static_assert((block_m >= 1) & (block_m <= 8))
     tl.static_assert((block_n == 1) | (block_n == 2))
-    tl.static_assert((not variable_rows) | (block_n == 1))
 
     n_tiles = tl.cdiv(out_features, block_n)
     pid_n_tile, pid_tile = _unpack_2d_tile_pid(n_tiles)
     if pid_tile >= grid_tiles:
         return
-    pid_k = tl.program_id(2)
+    pid_k = tl.program_id(2) if is_splitk else tl.full((), 0, tl.int32)
     n0 = pid_n_tile * block_n
     n0_in = n0 < out_features
+    n0_safe = tl.minimum(n0, out_features - 1)
 
     zero_i64 = tl.full((), 0, tl.int64)
     if batched:
@@ -151,16 +157,32 @@ def trellis_moe_fp16x2_gemv_kernel(
         v2 = (p2 >= 0) if block_m >= 3 else False
         p3 = tl.load(tile_pair_ids_ptr + pair_base + 3).to(tl.int64) if block_m >= 4 else zero_i64
         v3 = (p3 >= 0) if block_m >= 4 else False
-        if not (v0 | v1 | v2 | v3):
+        p4 = tl.load(tile_pair_ids_ptr + pair_base + 4).to(tl.int64) if block_m >= 5 else zero_i64
+        v4 = (p4 >= 0) if block_m >= 5 else False
+        p5 = tl.load(tile_pair_ids_ptr + pair_base + 5).to(tl.int64) if block_m >= 6 else zero_i64
+        v5 = (p5 >= 0) if block_m >= 6 else False
+        p6 = tl.load(tile_pair_ids_ptr + pair_base + 6).to(tl.int64) if block_m >= 7 else zero_i64
+        v6 = (p6 >= 0) if block_m >= 7 else False
+        p7 = tl.load(tile_pair_ids_ptr + pair_base + 7).to(tl.int64) if block_m >= 8 else zero_i64
+        v7 = (p7 >= 0) if block_m >= 8 else False
+        if not (v0 | v1 | v2 | v3 | v4 | v5 | v6 | v7):
             return
         sp0 = tl.where(v0, p0, 0)
         sp1 = tl.where(v1, p1, 0)
         sp2 = tl.where(v2, p2, 0)
         sp3 = tl.where(v3, p3, 0)
+        sp4 = tl.where(v4, p4, 0)
+        sp5 = tl.where(v5, p5, 0)
+        sp6 = tl.where(v6, p6, 0)
+        sp7 = tl.where(v7, p7, 0)
         m0 = sp0 if per_expert_input else (sp0 // top_k)
         m1 = tl.where(v1, sp1 if per_expert_input else (sp1 // top_k), m0)
         m2 = tl.where(v2, sp2 if per_expert_input else (sp2 // top_k), m0)
         m3 = tl.where(v3, sp3 if per_expert_input else (sp3 // top_k), m0)
+        m4 = tl.where(v4, sp4 if per_expert_input else (sp4 // top_k), m0)
+        m5 = tl.where(v5, sp5 if per_expert_input else (sp5 // top_k), m0)
+        m6 = tl.where(v6, sp6 if per_expert_input else (sp6 // top_k), m0)
+        m7 = tl.where(v7, sp7 if per_expert_input else (sp7 // top_k), m0)
     else:
         slot = _resolve_slot(
             topk_ids_ptr,
@@ -174,30 +196,32 @@ def trellis_moe_fp16x2_gemv_kernel(
             return
         sp0 = pid_tile.to(tl.int64)
         v0 = True
-        sp1 = zero_i64
-        sp2 = zero_i64
-        sp3 = zero_i64
-        v1 = False
-        v2 = False
-        v3 = False
+        sp1, sp2, sp3, sp4, sp5, sp6, sp7 = (
+            zero_i64,
+            zero_i64,
+            zero_i64,
+            zero_i64,
+            zero_i64,
+            zero_i64,
+            zero_i64,
+        )
+        v1, v2, v3, v4, v5, v6, v7 = False, False, False, False, False, False, False
         m0 = sp0 if per_expert_input else zero_i64
-        m1 = m0
-        m2 = m0
-        m3 = m0
+        m1, m2, m3, m4, m5, m6, m7 = m0, m0, m0, m0, m0, m0, m0
 
     num_groups: tl.constexpr = tile_steps // 4
-    g = tl.arange(0, num_groups)
-    first_step = g * 4
+    first_step = tl.arange(0, num_groups) * 4
     denom = tile_steps if exact_pow2 else block_size
 
-    row_blk0, row_base0, width64_0, limit_bytes, sb0_0, sb0_1, sb0_2, sb0_3, fb0, ne0 = (
+    row_blk0, row_base0, width64_0, limit_bytes, sb0_0, sb0_1, sb0_2, sb0_3, fb0, ne0_raw = (
         _trellis_slot_row_step(
-            row_offsets_ptr, slot_offsets_ptr, slot, n0,
+            row_offsets_ptr, slot_offsets_ptr, slot, n0_safe,
             out_features, blocks_per_row, bitstreams_bytes, denom, block_size, first_step,
             step_bits, num_wide_steps, bytes_per_block, slot_bytes, variable_rows=variable_rows,
             has_slot_offsets=has_slot_offsets, exact_pow2=exact_pow2,
         )
     )  # fmt: skip
+    ne0 = ne0_raw & n0_in
 
     if block_n == 2:
         n1_in = (n0 + 1) < out_features
@@ -213,23 +237,18 @@ def trellis_moe_fp16x2_gemv_kernel(
         )  # fmt: skip
     else:
         n1_in = False
-        n1 = n0
-        row_blk1, row_base1, width64_1, sb1_0, sb1_1, sb1_2, sb1_3, ne1 = (
-            row_blk0,
-            row_base0,
-            width64_0,
-            sb0_0,
-            sb0_1,
-            sb0_2,
-            sb0_3,
-            False,
-        )
+        n1 = n0_safe
+        row_blk1, row_base1, width64_1 = row_blk0, row_base0, width64_0
+        sb1_0, sb1_1, sb1_2, sb1_3 = sb0_0, sb0_1, sb0_2, sb0_3
+        ne1 = False
 
     word_aligned_rows: tl.constexpr = not has_tail_bytes  # pyright: ignore[reportAssignmentType]
     bs_u32_ptr = bitstreams_ptr.to(tl.pointer_type(tl.uint32))
-    a0_0, a0_1, a0_2, a0_3, a1_0, a1_1, a1_2, a1_3 = fp16x2_gemv_accumulate_k_blocks(
-        x_u32_ptr,
-        x_scale_ptr,
+    (
+        a0_0, a0_1, a0_2, a0_3, a0_4, a0_5, a0_6, a0_7,
+        a1_0, a1_1, a1_2, a1_3, a1_4, a1_5, a1_6, a1_7,
+    ) = int8_dot4_gemv_accumulate_k_blocks(
+        xq_u32_ptr,
         bs_u32_ptr,
         bitstreams_ptr,
         block_scales_ptr,
@@ -245,6 +264,10 @@ def trellis_moe_fp16x2_gemv_kernel(
         m1,
         m2,
         m3,
+        m4,
+        m5,
+        m6,
+        m7,
         pid_k,
         blocks_per_row,
         limit_bytes,
@@ -267,53 +290,44 @@ def trellis_moe_fp16x2_gemv_kernel(
         needs_w2=needs_w2,
         has_tail_bytes=has_tail_bytes,
         is_splitk=is_splitk,
-    )
-
-    _store_moe_fp16_row(
-        a0_0, row_scale_ptr, output_ptr, slot, sp0, v0, pid_k, n0, n0_in, num_pairs,
-        out_features, is_splitk=is_splitk,
+        unroll_k=unroll_k,
     )  # fmt: skip
-    if block_m >= 2:
-        _store_moe_fp16_row(
-            a0_1, row_scale_ptr, output_ptr, slot, sp1, v1, pid_k, n0, n0_in, num_pairs,
-            out_features, is_splitk=is_splitk,
-        )  # fmt: skip
-    if block_m >= 3:
-        _store_moe_fp16_row(
-            a0_2, row_scale_ptr, output_ptr, slot, sp2, v2, pid_k, n0, n0_in, num_pairs,
-            out_features, is_splitk=is_splitk,
-        )  # fmt: skip
-    if block_m >= 4:
-        _store_moe_fp16_row(
-            a0_3, row_scale_ptr, output_ptr, slot, sp3, v3, pid_k, n0, n0_in, num_pairs,
-            out_features, is_splitk=is_splitk,
-        )  # fmt: skip
 
-    if block_n == 2:
-        _store_moe_fp16_row(
-            a1_0, row_scale_ptr, output_ptr, slot, sp0, v0, pid_k, n1, n1_in, num_pairs,
-            out_features, is_splitk=is_splitk,
+    for mi in tl.static_range(block_m):
+        acc0 = (
+            a0_0 if mi == 0 else a0_1 if mi == 1 else a0_2 if mi == 2 else a0_3 if mi == 3 else
+            a0_4 if mi == 4 else a0_5 if mi == 5 else a0_6 if mi == 6 else a0_7
         )  # fmt: skip
-        if block_m >= 2:
-            _store_moe_fp16_row(
-                a1_1, row_scale_ptr, output_ptr, slot, sp1, v1, pid_k, n1, n1_in, num_pairs,
-                out_features, is_splitk=is_splitk,
+        m_i = (
+            m0 if mi == 0 else m1 if mi == 1 else m2 if mi == 2 else m3 if mi == 3 else
+            m4 if mi == 4 else m5 if mi == 5 else m6 if mi == 6 else m7
+        )  # fmt: skip
+        sp_i = (
+            sp0 if mi == 0 else sp1 if mi == 1 else sp2 if mi == 2 else sp3 if mi == 3 else
+            sp4 if mi == 4 else sp5 if mi == 5 else sp6 if mi == 6 else sp7
+        )  # fmt: skip
+        v_i = (
+            v0 if mi == 0 else v1 if mi == 1 else v2 if mi == 2 else v3 if mi == 3 else
+            v4 if mi == 4 else v5 if mi == 5 else v6 if mi == 6 else v7
+        )  # fmt: skip
+        _store_moe_int8_row(
+            acc0, x_scale_ptr, row_scale_ptr, output_ptr, slot, m_i, sp_i, v_i, pid_k, n0_safe,
+            n0_in, num_pairs, out_features, is_splitk=is_splitk,
+        )  # fmt: skip
+        if block_n == 2:
+            acc1 = (
+                a1_0 if mi == 0 else a1_1 if mi == 1 else a1_2 if mi == 2 else a1_3 if mi == 3 else
+                a1_4 if mi == 4 else a1_5 if mi == 5 else a1_6 if mi == 6 else a1_7
             )  # fmt: skip
-        if block_m >= 3:
-            _store_moe_fp16_row(
-                a1_2, row_scale_ptr, output_ptr, slot, sp2, v2, pid_k, n1, n1_in, num_pairs,
-                out_features, is_splitk=is_splitk,
-            )  # fmt: skip
-        if block_m >= 4:
-            _store_moe_fp16_row(
-                a1_3, row_scale_ptr, output_ptr, slot, sp3, v3, pid_k, n1, n1_in, num_pairs,
-                out_features, is_splitk=is_splitk,
+            _store_moe_int8_row(
+                acc1, x_scale_ptr, row_scale_ptr, output_ptr, slot, m_i, sp_i, v_i, pid_k, n1,
+                n1_in, num_pairs, out_features, is_splitk=is_splitk,
             )  # fmt: skip
 
 
-def launch_trellis_fp16_proj(
-    x_f16: torch.Tensor,
-    x_scales: torch.Tensor,
+def launch_trellis_int8_proj(
+    x_q: torch.Tensor,
+    x_scale: torch.Tensor,
     qdata: torch.Tensor,
     block_scales: torch.Tensor,
     row_scale: torch.Tensor,
@@ -329,9 +343,9 @@ def launch_trellis_fp16_proj(
     batched: bool,
     per_expert_input: bool,
     is_splitk: bool,
-    schedule: Rdna4MoeFp16GemvSchedule,
+    schedule: Rdna4MoeInt8GemvSchedule,
 ) -> None:
-    """Launch the RDNA4 FP16x2 continuous A16 MoE GEMV kernel."""
+    """Launch the RDNA4 INT8 ``v_dot4_i32_i8`` W8A8 MoE GEMV kernel."""
     blocks_per_row = block_scales.shape[2]
     tile_steps = triton.next_power_of_2(block_size)
     exact_pow2 = block_size == tile_steps
@@ -373,10 +387,10 @@ def launch_trellis_fp16_proj(
         is_amd_hip=True,
         split_k=split_k,
     )
-    with device_context(x_f16.device):
-        trellis_moe_fp16x2_gemv_kernel[grid](
-            x_f16.view(torch.uint32),
-            x_scales.view(-1),
+    with device_context(x_q.device):
+        trellis_moe_int8_dot4_gemv_kernel[grid](
+            x_q.view(torch.uint32),
+            x_scale.reshape(-1),
             flat_qdata,
             block_scales,
             row_scale,
@@ -413,16 +427,18 @@ def launch_trellis_fp16_proj(
             has_slot_offsets=has_slot_offsets,
             needs_w2=needs_w2,
             has_tail_bytes=has_tail_bytes,
+            unroll_k=schedule.unroll_k,
             num_warps=schedule.num_warps,
         )
 
 
-def compile_moe_fp16_gemv(
+def compile_moe_int8_gemv(
     target: GPUTarget,
     *,
-    schedule: Rdna4MoeFp16GemvSchedule,
+    schedule: Rdna4MoeInt8GemvSchedule,
     block_size: int,
     bytes_per_block: int | None,
+    logical_dtype: torch.dtype,
     variable_rows: bool,
     has_slot_offsets: bool,
     has_slot_map: bool,
@@ -432,7 +448,7 @@ def compile_moe_fp16_gemv(
     has_tail_bytes: bool,
     compile_fn: TritonCompileFn = default_triton_compile,
 ) -> triton.compiler.CompiledKernel:
-    """Compile the RDNA4 FP16x2 A16 MoE GEMV kernel offline for ``target``."""
+    """Compile the RDNA4 INT8 ``v_dot4_i32_i8`` W8A8 MoE GEMV kernel offline for ``target``."""
     tile_steps = triton.next_power_of_2(block_size)
     exact_pow2 = block_size == tile_steps
     if variable_rows:
@@ -441,8 +457,9 @@ def compile_moe_fp16_gemv(
         layout = default_layout_for_block_size(block_size, bytes_per_block)
         needs_w2 = layout.block_bits > 5 * layout.block_size
 
+    out_ty = "*i32" if is_splitk else TRITON_FLOAT_POINTER_TYPES[logical_dtype]
     signature: dict[str, str] = {
-        "x_u32_ptr": "*u32",
+        "xq_u32_ptr": "*u32",
         "x_scale_ptr": "*fp32",
         "bitstreams_ptr": "*u8",
         "block_scales_ptr": "*u8",
@@ -452,7 +469,7 @@ def compile_moe_fp16_gemv(
         **({} if batched else {"topk_ids_ptr": "*i64"}),
         **({"expert_to_slot_ptr": "*i64"} if (not batched and has_slot_map) else {}),
         **({"tile_slots_ptr": "*i32", "tile_pair_ids_ptr": "*i32"} if batched else {}),
-        "output_ptr": "*fp32",
+        "output_ptr": out_ty,
         "out_features": "i32",
         "blocks_per_row": "i32",
         "bitstreams_bytes": "i64",
@@ -486,15 +503,16 @@ def compile_moe_fp16_gemv(
         "has_slot_offsets": has_slot_offsets,
         "needs_w2": needs_w2,
         "has_tail_bytes": has_tail_bytes,
+        "unroll_k": schedule.unroll_k,
     }
     attrs = {
-        (trellis_moe_fp16x2_gemv_kernel.arg_names.index(name),): [["tt.divisibility", 16]]
+        (trellis_moe_int8_dot4_gemv_kernel.arg_names.index(name),): [["tt.divisibility", 16]]
         for name, ty in signature.items()
         if ty.startswith("*")
     }
     return compile_fn(
         ASTSource(
-            trellis_moe_fp16x2_gemv_kernel,
+            trellis_moe_int8_dot4_gemv_kernel,
             signature,
             attrs=attrs,
             constexprs=constexprs,
@@ -505,7 +523,7 @@ def compile_moe_fp16_gemv(
 
 
 __all__ = [
-    "compile_moe_fp16_gemv",
-    "launch_trellis_fp16_proj",
-    "trellis_moe_fp16x2_gemv_kernel",
+    "compile_moe_int8_gemv",
+    "launch_trellis_int8_proj",
+    "trellis_moe_int8_dot4_gemv_kernel",
 ]

@@ -22,16 +22,18 @@ from .._schedule import (
 
 RDNA4_INT8_PREFILL_SPARSE_MAX_AVG_M = 64
 RDNA4_INT8_PREFILL_MID_MAX_AVG_M = 144
+RDNA4_MOE_INT8_GEMV_MAX_AVG_M = 8
 RDNA4_MOE_GLUON_W8A8_MAX_AVG_M = 512
 
 
 @dataclass(frozen=True, slots=True)
-class Rdna4MoeFp16GemvSchedule:
-    """Resolved RDNA4 FP16x2 continuous A16 MoE GEMV configuration."""
+class Rdna4MoeInt8GemvSchedule:
+    """Resolved RDNA4 INT8 ``v_dot4_i32_i8`` W8A8 MoE GEMV configuration."""
 
     block_m: int
     block_n: int
     num_warps: int
+    unroll_k: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -149,7 +151,7 @@ def select_trellis_schedule(
     )
 
 
-def select_trellis_fp16_gemv_schedule(
+def select_trellis_int8_gemv_schedule(
     target: AcceleratorTarget,
     *,
     batched: bool,
@@ -161,30 +163,39 @@ def select_trellis_fp16_gemv_schedule(
     block_size: int,
     bytes_per_block: int,
     variable_rows: bool,
-) -> Rdna4MoeFp16GemvSchedule | None:
-    """Select the fused RDNA4 FP16x2 A16 MoE GEMV schedule when eligible."""
+) -> Rdna4MoeInt8GemvSchedule | None:
+    """Select the fused RDNA4 INT8 ``v_dot4_i32_i8`` W8A8 MoE GEMV schedule when eligible."""
     if (
         not target.is_hip_architecture(*GFX120X_ARCHITECTURES)
-        or logical_dtype not in (torch.float16, torch.bfloat16)
+        or logical_dtype not in (torch.float16, torch.bfloat16, torch.float32)
         or out_features <= 0
         or in_features <= 0
         or block_size < 16
+        or block_size > MAX_BLOCK_SIZE
         or block_size % 4 != 0
         or in_features % block_size != 0
         or (not variable_rows and (bytes_per_block <= 0 or bytes_per_block % 4 != 0))
     ):
         return None
+    eff_slots = max(1, expected_slots)
+    avg_m = cdiv(num_pairs, eff_slots)
+    if batched and avg_m > RDNA4_MOE_INT8_GEMV_MAX_AVG_M:
+        return None
     if not batched:
         block_m = 1
-    elif num_pairs * 2 <= 3 * max(1, expected_slots):
-        block_m = TRELLIS_GEMV_GFX120X_SPARSE_BLOCK_M
-    else:
+    elif avg_m <= TRELLIS_GEMV_BATCH_BLOCK_M:
         block_m = TRELLIS_GEMV_BATCH_BLOCK_M
-    block_n = 1 if (variable_rows or out_features <= 1) else 2
-    return Rdna4MoeFp16GemvSchedule(
+    else:
+        block_m = RDNA4_MOE_INT8_GEMV_MAX_AVG_M
+    block_n = 1 if (variable_rows and not batched) else (2 if out_features >= 2 else 1)
+    # Batched variable-rate blocks >128 with block_n=2 use 2 wave32 warps to halve per-lane VGPRs.
+    num_warps = 2 if (variable_rows and batched and block_size > 128) else 1
+    unroll_k = (2 if block_m <= TRELLIS_GEMV_BATCH_BLOCK_M else 1) if variable_rows else 1
+    return Rdna4MoeInt8GemvSchedule(
         block_m=block_m,
         block_n=block_n,
-        num_warps=1,
+        num_warps=num_warps,
+        unroll_k=unroll_k,
     )
 
 
@@ -399,13 +410,14 @@ __all__ = [
     "RDNA4_INT8_PREFILL_MID_MAX_AVG_M",
     "RDNA4_INT8_PREFILL_SPARSE_MAX_AVG_M",
     "RDNA4_MOE_GLUON_W8A8_MAX_AVG_M",
-    "Rdna4MoeFp16GemvSchedule",
+    "RDNA4_MOE_INT8_GEMV_MAX_AVG_M",
     "Rdna4MoeGluonPrefillPlan",
     "Rdna4MoeGluonW8A8Schedule",
+    "Rdna4MoeInt8GemvSchedule",
     "select_int8_launch_schedule",
     "select_int8_prefill_schedule",
-    "select_trellis_fp16_gemv_schedule",
     "select_trellis_gluon_prefill_pair",
     "select_trellis_gluon_w8a8_schedule",
+    "select_trellis_int8_gemv_schedule",
     "select_trellis_schedule",
 ]

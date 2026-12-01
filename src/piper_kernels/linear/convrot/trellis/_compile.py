@@ -41,14 +41,13 @@ def _compile_amd_kernels(  # noqa: PLR0913
     variable_rows: bool,
     num_sms: int,
     compile_fn: TritonCompileFn,
-    compile_reduce: Callable[[], triton.compiler.CompiledKernel],
 ) -> None:
     from ._amd.policy import (  # noqa: PLC0415
-        select_fp16_gemv_schedule,
         select_gluon_w8a8_schedule,
+        select_int8_gemv_schedule,
     )
 
-    fp16_schedule = select_fp16_gemv_schedule(
+    int8_gemv_schedule = select_int8_gemv_schedule(
         accel,
         num_sms,
         rows,
@@ -59,12 +58,12 @@ def _compile_amd_kernels(  # noqa: PLR0913
         input_dtype=input_dtype,
         variable_rows=variable_rows,
     )
-    if fp16_schedule is not None:
-        from ._amd.gemv_fp16 import compile_fp16_gemv  # noqa: PLC0415
+    if int8_gemv_schedule is not None:
+        from ._amd.gemv_int8 import compile_int8_gemv  # noqa: PLC0415
 
-        compiled["gemv_fp16"] = compile_fp16_gemv(
+        compiled["gemv_int8"] = compile_int8_gemv(
             target,
-            schedule=fp16_schedule,
+            schedule=int8_gemv_schedule,
             block_size=block_size,
             layout=layout,
             input_dtype=input_dtype,
@@ -72,8 +71,15 @@ def _compile_amd_kernels(  # noqa: PLR0913
             variable_rows=variable_rows,
             compile_fn=compile_fn,
         )
-        if fp16_schedule.split_k > 1 and "reduce" not in compiled:
-            compiled["reduce"] = compile_reduce()
+        if int8_gemv_schedule.split_k > 1:
+            from ._amd.gluon import compile_gluon_w8a8_reduce  # noqa: PLC0415
+
+            compiled["gemv_int8_reduce"] = compile_gluon_w8a8_reduce(
+                target,
+                input_dtype=input_dtype,
+                bias_dtype=bias_dtype,
+                compile_fn=compile_fn,
+            )
 
     gluon_schedule = select_gluon_w8a8_schedule(
         accel,
@@ -349,7 +355,6 @@ def compile_trellis_kernels(  # noqa: PLR0913
             variable_rows=variable_rows,
             num_sms=num_sms,
             compile_fn=compile_fn,
-            compile_reduce=compile_reduce,
         )
     elif accel.is_nvidia_cuda:
         _compile_nvidia_kernels(

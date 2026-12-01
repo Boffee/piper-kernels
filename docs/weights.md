@@ -212,13 +212,15 @@ variable-row width `row_offsets[s, r + 1] - row_offsets[s, r]` must be a multipl
 `[⌈2·block_size / 32⌉·4 + 4, ⌊6·block_size / 32⌋·4 + 4]` (including 4 trailing wrap guard bytes),
 each slot's `(in / block_size) · row_offsets[s, out]` must fit within `slot_bytes` (2-D) or
 `qdata.numel() - slot_offsets[s]` (1-D), and `slot_offsets` must be non-negative and within
-`qdata.numel()`. At runtime, single-token, small-batch, and non-INT8 GPUs (such as NVIDIA
-SM75) keep high-precision activations via fused in-register A16 execution with continuous
-block-scaled FP32 accumulation (no per-weight INT8 rounding), while larger prefill batches
-on SM80+ and supported AMD ROCm GPUs skip unrouted slots and match `ConvRotInt8` W8A8
-semantics (decoding directly on supported AMD RDNA4 uniform and variable-row workloads without
-separate INT8 scratch materialization, or streaming active slots through a bounded prescaled
-rounded INT8 scratch workspace otherwise).
+`qdata.numel()`. At runtime on AMD RDNA4 (`gfx1200`/`gfx1201`), all batch sizes match
+`ConvRotInt8` W8A8 semantics (fused INT8 `v_dot4_i32_i8` GEMV for `avg_m <= 8`, fused Gluon
+LDS W8A8 WMMA for `avg_m = 9..512` without separate INT8 scratch materialization, or bounded
+scratch-decoded INT8 workspace above `512`). On other GPUs, single-token, small-batch, and
+non-INT8 GPUs (such as NVIDIA SM75) keep high-precision activations via fused in-register A16
+execution with continuous block-scaled FP32 accumulation (no per-weight INT8 rounding), while
+larger prefill batches on SM80+ and other supported AMD ROCm GPUs skip unrouted slots and
+stream active slots through a bounded prescaled rounded INT8 scratch workspace matching
+`ConvRotInt8` W8A8 semantics.
 
 ```python
 import torch
@@ -431,11 +433,12 @@ arguments directly via `ConvRotTrellisTensor.from_hp(...)`, preserves an optiona
 FP32 scalar `act_per_tensor_scale` across storage transport, transpose, sharding, and
 `ConvRotInt8Tensor` transcoding (direct `F.linear` continues to run A16 / dynamic W8A8),
 and supports `dequantize()` (returning continuous block-scaled weights without per-weight
-INT8 rounding), transposed `mm`/`addmm`/`matmul`, and CPU execution; small-batch execution
-keeps high-precision activations with continuous block-scaled accumulation while
-larger batches decode prescaled INT8 weights for dynamic W8A8 execution on supported
-backends (`F.embedding`, FSDP2, and in-place weight updates are unsupported on
-`ConvRotTrellisTensor`).
+INT8 rounding), transposed `mm`/`addmm`/`matmul`, and CPU execution; on AMD RDNA4 all batch
+sizes run dynamic W8A8 matching `ConvRotInt8` (fused `v_dot4_i32_i8` GEMV for `M <= 8` and
+Gluon LDS WMMA for `M = 9..512`), whereas on other targets small-batch execution keeps
+high-precision activations with continuous block-scaled accumulation while larger batches
+decode prescaled INT8 weights for dynamic W8A8 execution on supported backends (`F.embedding`,
+FSDP2, and in-place weight updates are unsupported on `ConvRotTrellisTensor`).
 
 A checkpoint stores `(bitstreams, block_scales, scale, block_size, group_size)`.
 `TrellisStorage.from_hp` also accepts a 4-byte-aligned `bytes_per_block` (stored bytes including

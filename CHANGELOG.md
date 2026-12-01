@@ -21,6 +21,17 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- `piper_kernels.linear.convrot.trellis` and `piper_kernels.moe` (AMD RDNA4): replaced
+  the RDNA4 `FP16x2` (`v_dot2_f32_f16`) continuous A16 GEMV paths with a shared fused
+  INT8 `v_dot4_i32_i8` W8A8 GEMV (`M = 1..8` linear, or `M = 1..4` for `N >= K`
+  variable-rate projections with `block_size % 64 == 0`; `avg_m <= 8` MoE;
+  `fp16`/`bf16`/`fp32`; uniform and variable-rate 2-D/1-D `slot_offsets`, matching
+  `ConvRotInt8` bit-exact) and routed larger low-batch shapes directly to fused Gluon
+  W8A8 WMMA, removing the superseded RDNA4 `FP16x2` GEMV modules and ISA helpers.
+  Verified live on dual AMD Radeon RX 9070 XT (`gfx1201`), CPU/`meta`, and offline
+  zero-spill compilation (`gfx1200`/`gfx1201`, `sm120`/`sm121`); live NVIDIA CUDA, live
+  `gfx1200`, non-RDNA4 AMD GPUs, multi-GPU NCCL, and Windows remain unexercised locally.
+
 - **Breaking:** `piper_kernels.trellis`, `piper_kernels.weights`,
   `piper_kernels.linear.convrot.trellis`, and `piper_kernels.moe`: replaced variable-row
   Trellis `row_widths` (`uint8 [out]` / `[num_slots, out]`) with slice-invariant cumulative
