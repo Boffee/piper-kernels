@@ -1784,6 +1784,7 @@ def _run_trellis_int8_chunk(
         batched=batched,
         split_k_up=split_k_up,
         split_k_down=split_k_down,
+        bucket_block_m=up_sched.block_m if batched else _schedule.BATCH_BLOCK_M,
         launch_proj=_launch_trellis_int8_step,
     )
 
@@ -1858,6 +1859,7 @@ def _try_dispatch_rdna4_trellis_int8(
     ids_2d: torch.Tensor,
     weights_2d: torch.Tensor,
     prepared_data: torch.Tensor | None,
+    prepared_scale: torch.Tensor | None,
     out_2d: torch.Tensor,
     *,
     int8_backend: LinearBackend,
@@ -1891,7 +1893,7 @@ def _try_dispatch_rdna4_trellis_int8(
     inp_q_2d, inp_s_1d = _prepare_int8_input_gpu(
         input_2d,
         prepared_data,
-        None,
+        prepared_scale,
         ctx.weights.group_size,
         target=ctx.target,
         int8_backend=int8_backend,
@@ -1911,12 +1913,6 @@ def _try_dispatch_rdna4_trellis_int8(
             assert chunk_pair is not None
             up_sched, down_sched = chunk_pair
             weight_buckets = min(
-                _schedule.max_bucket_tiles(num_pairs, ctx.num_slots, _schedule.BATCH_BLOCK_M),
-                _schedule.expected_bucket_tiles(
-                    num_pairs, ctx.num_slots, ctx.active_slots_hint, batched=True
-                ),
-            )
-            active_proj_tiles = min(
                 _schedule.max_bucket_tiles(num_pairs, ctx.num_slots, up_sched.block_m),
                 _schedule.expected_bucket_tiles(
                     num_pairs,
@@ -1926,6 +1922,7 @@ def _try_dispatch_rdna4_trellis_int8(
                     batched=True,
                 ),
             )
+            active_proj_tiles = weight_buckets
         else:
             up_sched, down_sched = int8_pair
             weight_buckets = _schedule.expected_bucket_tiles(
@@ -2006,6 +2003,7 @@ def _dispatch_nvidia_trellis_w8a8_decode(
     ids_2d: torch.Tensor,
     weights_2d: torch.Tensor,
     prepared_data: torch.Tensor | None,
+    prepared_scale: torch.Tensor | None,
     out_2d: torch.Tensor,
     *,
     int8_backend: LinearBackend,
@@ -2032,7 +2030,7 @@ def _dispatch_nvidia_trellis_w8a8_decode(
     inp_q_2d, inp_s_1d = _prepare_int8_input_gpu(
         input_2d,
         prepared_data,
-        None,
+        prepared_scale,
         w.group_size,
         target=ctx.target,
         int8_backend=int8_backend,
@@ -2126,6 +2124,7 @@ def _try_dispatch_sm12x_trellis_moe(
     ids_2d: torch.Tensor,
     weights_2d: torch.Tensor,
     prepared_data: torch.Tensor | None,
+    prepared_scale: torch.Tensor | None,
     out_2d: torch.Tensor,
     *,
     int8_backend: LinearBackend,
@@ -2153,6 +2152,7 @@ def _try_dispatch_sm12x_trellis_moe(
                 ids_2d,
                 weights_2d,
                 prepared_data,
+                prepared_scale,
                 out_2d,
                 int8_backend=int8_backend,
                 batched=(regime == "batched"),
@@ -2176,7 +2176,7 @@ def _try_dispatch_sm12x_trellis_moe(
             ids_2d,
             weights_2d,
             prepared_data,
-            None,
+            prepared_scale,
             out_2d,
             int8_backend=int8_backend,
             chunk_rows=prefill_chunk_rows,
@@ -2191,6 +2191,7 @@ def _dispatch_trellis_moe(
     ids_2d: torch.Tensor,
     weights_2d: torch.Tensor,
     prepared_data: torch.Tensor | None,
+    prepared_scale: torch.Tensor | None,
     out_2d: torch.Tensor,
 ) -> None:
     from piper_kernels.linear.convrot.int8 import _backend as int8_backend_mod  # noqa: PLC0415
@@ -2233,6 +2234,7 @@ def _dispatch_trellis_moe(
             ids_2d,
             weights_2d,
             prepared_data,
+            prepared_scale,
             out_2d,
             int8_backend=int8_backend,
             regime=regime,
@@ -2265,7 +2267,7 @@ def _dispatch_trellis_moe(
             ids_2d,
             weights_2d,
             prepared_data,
-            None,
+            prepared_scale,
             out_2d,
             int8_backend=int8_backend,
             chunk_rows=chunk_rows,
@@ -2294,6 +2296,7 @@ def _dispatch_trellis_moe(
             ids_2d,
             weights_2d,
             prepared_data,
+            prepared_scale,
             out_2d,
             int8_backend=int8_backend,
             batched=batched,
@@ -2331,7 +2334,16 @@ def _dispatch_trellis_moe(
             max(1, down_slot_bytes * active_slots),
         )
 
-    prep_full = None if prepared_data is None else prepared_data.reshape(rows, ctx.hidden_size)
+    prep_full = (
+        None
+        if prepared_data is None
+        else (
+            prepared_data.reshape(rows, ctx.hidden_size).float()
+            * prepared_scale.reshape(rows, 1).float()
+            if prepared_scale is not None
+            else prepared_data.reshape(rows, ctx.hidden_size)
+        )
+    )
     for start in range(0, rows, a16_chunk_rows):
         end = min(start + a16_chunk_rows, rows)
         chunk_n = end - start
@@ -2435,7 +2447,9 @@ def run_moe_ffn(
         activation=w.activation,
     )
     if w.up_gate_block_scales is not None:
-        _dispatch_trellis_moe(ctx, input_2d, ids_2d, weights_2d, ops.prepared_data, out_2d)
+        _dispatch_trellis_moe(
+            ctx, input_2d, ids_2d, weights_2d, ops.prepared_data, ops.prepared_scale, out_2d
+        )
     elif w.up_gate_qdata.dtype is torch.int8:
         _dispatch_int8_moe(
             ctx, input_2d, ids_2d, weights_2d, ops.prepared_data, ops.prepared_scale, out_2d

@@ -216,11 +216,14 @@ each slot's `(in / block_size) · row_offsets[s, out]` must fit within `slot_byt
 sizes match `ConvRotInt8` W8A8 semantics (decoding directly from packed uniform, 2-D, and
 1-D `slot_offsets` slabs without separate INT8 scratch materialization across decode and
 prefill, falling back to a bounded prescaled rounded INT8 scratch workspace for ineligible
-shapes). On other GPUs, single-token, small-batch, and non-INT8 targets (such as NVIDIA
-SM75 and CPU) keep high-precision activations via continuous block-scaled FP32 accumulation
-(no per-weight INT8 rounding), while larger prefill batches on SM80–SM89 and other
-supported AMD ROCm GPUs skip unrouted slots and stream active slots through a bounded
-prescaled rounded INT8 scratch workspace matching `ConvRotInt8` W8A8 semantics.
+shapes; on RDNA4, decode/batched runs a wave32 Gluon `ds_bpermute_b32` + `v_dot4_i32_i8`
+GEMV with tight `block_m`-matched bucketing, and `prepare_moe_input` emits direct INT8
+`(int8, float32)` snapshots for aligned W8A8-eligible Trellis weights). On other GPUs,
+single-token, small-batch, and non-INT8 targets (such as NVIDIA SM75 and CPU) keep
+high-precision activations via continuous block-scaled FP32 accumulation (no per-weight INT8
+rounding), while larger prefill batches on SM80–SM89 and other supported AMD ROCm GPUs skip
+unrouted slots and stream active slots through a bounded prescaled rounded INT8 scratch
+workspace matching `ConvRotInt8` W8A8 semantics.
 
 ```python
 import torch

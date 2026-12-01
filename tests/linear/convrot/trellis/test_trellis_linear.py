@@ -1820,9 +1820,9 @@ def test_trellis_rdna4_int8_gemv_compiles_without_spills(
     assert int(sgpr_spill.group(1)) == 0, f"{arch} gemv_int8 spilled {sgpr_spill.group(1)} SGPRs"
     lds = re.search(r"\.group_segment_fixed_size:\s*(\d+)", amdgcn)
     assert lds is not None
-    expected_max_lds = 8 if (variable_rows and block_size > 128) else 0
-    assert int(lds.group(1)) <= expected_max_lds
+    assert int(lds.group(1)) == 0
     assert "v_dot4_i32_i8" in amdgcn
+    assert "ds_bpermute_b32" in amdgcn
     assert "v_mul_u32_u24" in amdgcn
     assert "v_sad_u8" in amdgcn
     assert "v_perm_b32" in amdgcn
@@ -2262,6 +2262,10 @@ def test_gpu_sm120_aligned_a16_rates_var_and_splitk(
         (4, 129, 512, 256, 256, None, True, torch.bfloat16),
         (8, 129, 512, 256, 256, None, True, torch.float32),
         (1, 63, 448, 224, 16, None, False, torch.float16),
+        (1, 65, 512, 256, 64, 132, False, torch.bfloat16),
+        (2, 65, 512, 256, 64, 180, False, torch.bfloat16),
+        (1, 65, 512, 256, 64, 188, False, torch.float16),
+        (1, 65, 512, 128, 64, 96, False, torch.bfloat16),
     ],
     ids=[
         "m1-n1-bs16-w2-fp16",
@@ -2274,6 +2278,10 @@ def test_gpu_sm120_aligned_a16_rates_var_and_splitk(
         "m4-n129-bs256-var-bf16",
         "m8-n129-bs256-var-fp32",
         "m1-n63-bs224-uniform-fp16",
+        "m1-n65-bs256-bpb132-oddwpb-bf16",
+        "m2-n65-bs256-bpb180-55bpw-bf16",
+        "m1-n65-bs256-bpb188-575bpw-fp16",
+        "m1-n65-bs128-bpb96-575bpw-bf16",
     ],
 )
 def test_gpu_rdna4_int8_gemv_edge_cases_match_reference(

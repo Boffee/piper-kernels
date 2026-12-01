@@ -108,15 +108,25 @@ and bytes `[code_bytes, code_bytes + 3]` duplicate bytes `[0, 3]` so every
          and `mma.sync.aligned.m16n8k32` without scratch INT8 materialization.
          Ineligible shapes (such as `block_size=224`, `M > 256`, or `avg_m > 512`)
          fall back seamlessly to bounded scratch-decoded `ConvRotInt8` GEMM.
-     - **AMD RDNA4 (`gfx1200`/`gfx1201`):** low-`M` linear (`M = 1..8`, or
-       `M = 1..4` for `N >= K` variable-row projections with `block_size % 64 == 0`)
-       and MoE decode/batched (`avg_m <= 8`, uniform and variable-row 2-D/1-D
-       `slot_offsets`, `fp16`/`bf16`/`fp32`, `block_size >= 16` and `% 4 == 0`)
-       run a fused INT8 `v_dot4_i32_i8` W8A8 GEMV (`v_sad_u8` + `0x4b3ffe02` +
-       `v_perm_b32` + `global_load_b64`, zero spills); above that threshold up to
-       `M = 512` (linear) and `avg_m = 512` (MoE prefill, `block_size % 64 == 0`,
-       uniform and 4-byte-aligned variable-row), 1-stage VGPR-prefetched Gluon
-       LDS WMMA executes directly without scratch INT8 materialization.
+     - **AMD RDNA4 (`gfx1200`/`gfx1201`):**
+       - *Zero-LDS Gluon wave32 `ds_bpermute_b32` + `v_dot4_i32_i8` W8A8 GEMV*
+         ([`_amd/gemv_int8.py`](_amd/gemv_int8.py)): serves low-`M` linear
+         (`M = 1..8`, or `M = 1..4` for `N >= K` variable-row projections with
+         `block_size % 64 == 0`) and MoE decode/batched (`avg_m <= 8`, uniform
+         and variable-row 2-D/1-D `slot_offsets`, `fp16`/`bf16`/`fp32`,
+         `block_size >= 16` and `% 4 == 0`) with coalesced block loads
+         (`global_load_b32` for `<= 32` words/block, `global_load_b64` above),
+         in-register `ds_bpermute_b32` cross-lane routing, `v_sad_u8` (`0x4b3ffe02`)
+         + `fma` + `clamp` + `v_perm_b32` packing, zero spills, and scalar-tiered
+         zero-divergence variable-row dispatch (`block_n = 1` for variable rows,
+         `block_n = 2` for uniform); batched MoE buckets tightly to `block_m = 4`
+         (`avg_m <= 3`) or `block_m = 8` (`4 <= avg_m <= 8`), and `prepare_moe_input`
+         emits direct INT8 `(int8, float32)` snapshots for aligned RDNA4 Trellis
+         MoE weights.
+       - *Fused Gluon LDS W8A8 WMMA*: above that threshold up to `M = 512` (linear)
+         and `avg_m = 512` (MoE prefill, `block_size % 64 == 0`, uniform and
+         4-byte-aligned variable-row), 1-stage VGPR-prefetched Gluon LDS WMMA
+         executes directly without scratch INT8 materialization.
 
 Products are single IEEE FP32 multiplies of exactly representable values, so CUDA,
 HIP, and the PyTorch reference match by construction (all `256` `UE4M4` byte codes are

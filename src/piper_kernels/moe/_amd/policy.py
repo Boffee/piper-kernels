@@ -22,6 +22,7 @@ from .._schedule import (
 
 RDNA4_INT8_PREFILL_SPARSE_MAX_AVG_M = 64
 RDNA4_INT8_PREFILL_MID_MAX_AVG_M = 144
+RDNA4_MOE_INT8_GEMV_SPARSE_MAX_AVG_M = 3
 RDNA4_MOE_INT8_GEMV_MAX_AVG_M = 8
 RDNA4_MOE_GLUON_W8A8_MAX_AVG_M = 512
 
@@ -183,14 +184,16 @@ def select_trellis_int8_gemv_schedule(
         return None
     if not batched:
         block_m = 1
-    elif avg_m <= TRELLIS_GEMV_BATCH_BLOCK_M:
+    elif avg_m <= RDNA4_MOE_INT8_GEMV_SPARSE_MAX_AVG_M:
         block_m = TRELLIS_GEMV_BATCH_BLOCK_M
     else:
         block_m = RDNA4_MOE_INT8_GEMV_MAX_AVG_M
-    block_n = 1 if (variable_rows and not batched) else (2 if out_features >= 2 else 1)
-    # Batched variable-rate blocks >128 with block_n=2 use 2 wave32 warps to halve per-lane VGPRs.
-    num_warps = 2 if (variable_rows and batched and block_size > 128) else 1
-    unroll_k = (2 if block_m <= TRELLIS_GEMV_BATCH_BLOCK_M else 1) if variable_rows else 1
+    # Variable-rate rows run block_n=1 for zero-divergence scalar outer tier dispatch.
+    block_n = 1 if variable_rows else (2 if out_features >= 2 else 1)
+    num_warps = 1
+    unroll_k = (
+        2 if (block_m == 1 or (variable_rows and block_m <= TRELLIS_GEMV_BATCH_BLOCK_M)) else 1
+    )
     return Rdna4MoeInt8GemvSchedule(
         block_m=block_m,
         block_n=block_n,
@@ -411,6 +414,7 @@ __all__ = [
     "RDNA4_INT8_PREFILL_SPARSE_MAX_AVG_M",
     "RDNA4_MOE_GLUON_W8A8_MAX_AVG_M",
     "RDNA4_MOE_INT8_GEMV_MAX_AVG_M",
+    "RDNA4_MOE_INT8_GEMV_SPARSE_MAX_AVG_M",
     "Rdna4MoeGluonPrefillPlan",
     "Rdna4MoeGluonW8A8Schedule",
     "Rdna4MoeInt8GemvSchedule",

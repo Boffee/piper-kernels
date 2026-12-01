@@ -1011,6 +1011,7 @@ def _compile_trellis_decode(
             int8_dn_tail = (cfg.num_slots * dn_slot) % 4 != 0 or (
                 per_slot_2d and (dn_slot % 4 != 0 or dn_slot < 8)
             )
+            bucket_bm = up_int8.block_m if batched else 1
             compiled["trellis_int8_gemv_up"] = _amd_gemv_int8.compile_moe_int8_gemv(
                 cfg.target,
                 schedule=up_int8,
@@ -1024,6 +1025,7 @@ def _compile_trellis_decode(
                 per_expert_input=False,
                 is_splitk=cfg.is_splitk,
                 has_tail_bytes=int8_up_tail,
+                bucket_block_m=bucket_bm,
                 compile_fn=cfg.compile_fn,
             )
             compiled["trellis_int8_gemv_down"] = _amd_gemv_int8.compile_moe_int8_gemv(
@@ -1039,8 +1041,20 @@ def _compile_trellis_decode(
                 per_expert_input=True,
                 is_splitk=True,
                 has_tail_bytes=int8_dn_tail,
+                bucket_block_m=bucket_bm,
                 compile_fn=cfg.compile_fn,
             )
+            if batched and bucket_bm != _schedule.BATCH_BLOCK_M:
+                compiled["trellis_int8_bucket"] = _compile_kernel(
+                    cfg,
+                    _routing_triton.moe_bucket_tokens_kernel,
+                    constexprs={
+                        "block_p": triton.next_power_of_2(max(16, num_pairs)),
+                        "block_m": bucket_bm,
+                        "has_slot_map": cfg.has_slot_map,
+                    },
+                    overrides={"expert_to_slot_ptr": _opt_ptr(cfg.has_slot_map, "*i64")},
+                )
             compiled["trellis_int8_activate"] = _compile_int8_activate_quant(
                 cfg, use_compact_map=False
             )

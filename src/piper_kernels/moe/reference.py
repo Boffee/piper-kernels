@@ -238,7 +238,13 @@ def _make_slot_evaluator(
     rows, hidden_size = input_2d.shape
     if up_gate_block_scales is not None:
         assert down_block_scales is not None
-        active_2d = _prepare_nvfp4_reference_rows(input_2d, prepared_data, group_size)
+        if prepared_data is not None and prepared_scale is not None:
+            active_2d = (
+                prepared_data.reshape(rows, hidden_size).float()
+                * prepared_scale.reshape(rows, 1).float()
+            )
+        else:
+            active_2d = _prepare_nvfp4_reference_rows(input_2d, prepared_data, group_size)
 
         def eval_trellis(row_index: int, safe_slot_1d: torch.Tensor) -> torch.Tensor:
             up_q = _decode_trellis_slot(
