@@ -49,6 +49,7 @@ if TYPE_CHECKING:
     from piper_kernels.linear.convrot.int8._backend import LinearBackend, LinearExecutionPlan
 
     from ._amd.policy import Rdna4MoeGluonW8A8Schedule, Rdna4MoeInt8GemvSchedule
+    from ._nvidia.policy import NvidiaMoeGluonW8A8Schedule, NvidiaMoeW8A8GemvSchedule
 
 
 @dataclass(frozen=True, slots=True)
@@ -188,18 +189,18 @@ def _launch_moe_bucket(
     topk_ids_flat: torch.Tensor,
     expert_to_slot: torch.Tensor | None,
     num_slots: int,
+    *,
+    block_m: int = _schedule.BATCH_BLOCK_M,
 ) -> tuple[torch.Tensor, torch.Tensor, int]:
-    """Group ``topk_ids_flat`` hits into fixed ``_schedule.BATCH_BLOCK_M`` slot tiles on GPU."""
+    """Group ``topk_ids_flat`` hits into fixed ``block_m`` slot tiles on GPU."""
     device = topk_ids_flat.device
     num_pairs = topk_ids_flat.shape[0]
-    max_tiles = _schedule.max_bucket_tiles(num_pairs, num_slots, _schedule.BATCH_BLOCK_M)
+    max_tiles = _schedule.max_bucket_tiles(num_pairs, num_slots, block_m)
     block_p = triton.next_power_of_2(max(16, num_pairs))
     has_slot_map = expert_to_slot is not None
     num_experts = expert_to_slot.shape[0] if expert_to_slot is not None else num_slots
     tile_slots = torch.empty((max_tiles,), device=device, dtype=torch.int32)
-    tile_pair_ids = torch.full(
-        (max_tiles, _schedule.BATCH_BLOCK_M), -1, device=device, dtype=torch.int32
-    )
+    tile_pair_ids = torch.full((max_tiles, block_m), -1, device=device, dtype=torch.int32)
     with device_context(device):
         moe_bucket_tokens_kernel[(1,)](
             topk_ids_flat,
@@ -211,7 +212,7 @@ def _launch_moe_bucket(
             num_pairs,
             max_tiles,
             block_p=block_p,
-            block_m=_schedule.BATCH_BLOCK_M,
+            block_m=block_m,
             has_slot_map=has_slot_map,
             num_warps=4,
         )
@@ -224,11 +225,12 @@ def _build_chunk_routing(
     num_slots: int,
     *,
     batched: bool,
+    bucket_block_m: int = _schedule.BATCH_BLOCK_M,
 ) -> ChunkRouting:
     chunk_rows, top_k = topk_ids_chunk.shape
     topk_ids_flat = topk_ids_chunk.reshape(-1)
     tile_slots, tile_pair_ids = (
-        _launch_moe_bucket(topk_ids_flat, expert_to_slot, num_slots)[:2]
+        _launch_moe_bucket(topk_ids_flat, expert_to_slot, num_slots, block_m=bucket_block_m)[:2]
         if batched
         else (None, None)
     )
@@ -954,12 +956,17 @@ def _run_w8a8_chunk(
     launch_proj: Callable[
         [bool, torch.Tensor, torch.Tensor, ChunkRouting, torch.Tensor, int], None
     ],
+    bucket_block_m: int = _schedule.BATCH_BLOCK_M,
 ) -> None:
     """Shared W8A8 MoE chunk driver: route -> up -> reduce -> act quant -> down -> reduce."""
     device = input_q_chunk.device
     w = ctx.weights
     routing = _build_chunk_routing(
-        topk_ids_chunk, ctx.expert_to_slot, ctx.num_slots, batched=batched
+        topk_ids_chunk,
+        ctx.expert_to_slot,
+        ctx.num_slots,
+        batched=batched,
+        bucket_block_m=bucket_block_m,
     )
 
     mid = torch.empty((routing.num_pairs, ctx.up_gate_out), device=device, dtype=out_chunk.dtype)
@@ -1093,7 +1100,7 @@ def _run_prefill_int8_proj(
     schedule: _schedule.Int8PrefillSchedule,
     compiler_options: dict[str, object],
     accumulator_seed: int,
-    gluon_schedule: Rdna4MoeGluonW8A8Schedule | None = None,
+    gluon_schedule: Rdna4MoeGluonW8A8Schedule | NvidiaMoeGluonW8A8Schedule | None = None,
     top_k: int = 1,
     gather_free: bool = False,
 ) -> None:
@@ -1126,9 +1133,29 @@ def _run_prefill_int8_proj(
         return
 
     if gluon_schedule is not None:
-        from ._amd import gluon as _amd_gluon  # noqa: PLC0415
+        if ctx.target.is_amd_hip:
+            from ._amd import gluon as _amd_gluon  # noqa: PLC0415
 
-        _amd_gluon.launch_moe_gluon_w8a8(
+            _amd_gluon.launch_moe_gluon_w8a8(
+                x_q,
+                x_scale,
+                qdata,
+                trellis.block_scales,
+                scale,
+                buckets,
+                output,
+                block_size=trellis.block_size,
+                schedule=gluon_schedule,  # type: ignore[arg-type]
+                accumulator_seed=accumulator_seed,
+                row_offsets=trellis.row_offsets,
+                slot_offsets=trellis.slot_offsets,
+                top_k=top_k,
+                gather_free=gather_free,
+            )
+            return
+        from ._nvidia import gluon as _nvidia_gluon  # noqa: PLC0415
+
+        _nvidia_gluon.launch_moe_gluon_w8a8(
             x_q,
             x_scale,
             qdata,
@@ -1137,8 +1164,7 @@ def _run_prefill_int8_proj(
             buckets,
             output,
             block_size=trellis.block_size,
-            schedule=gluon_schedule,
-            accumulator_seed=accumulator_seed,
+            schedule=gluon_schedule,  # type: ignore[arg-type]
             row_offsets=trellis.row_offsets,
             slot_offsets=trellis.slot_offsets,
             top_k=top_k,
@@ -1243,11 +1269,11 @@ def _run_int8_prefill_chunk(
     compiler_options = _int8_triton.int8_prefill_compiler_options(schedule)
     bucket_block_m = schedule.block_m
     up_block_n = down_block_n = schedule.block_n
-    up_gluon: Rdna4MoeGluonW8A8Schedule | None = None
-    dn_gluon: Rdna4MoeGluonW8A8Schedule | None = None
-    if ctx.weights.up_gate_block_scales is not None and ctx.target.is_amd_hip:
-        from ._amd import policy as _amd_policy  # noqa: PLC0415
-
+    up_gluon: Rdna4MoeGluonW8A8Schedule | NvidiaMoeGluonW8A8Schedule | None = None
+    dn_gluon: Rdna4MoeGluonW8A8Schedule | NvidiaMoeGluonW8A8Schedule | None = None
+    if ctx.weights.up_gate_block_scales is not None and (
+        ctx.target.is_amd_hip or ctx.target.is_sm12x
+    ):
         w = ctx.weights
         assert w.down_block_scales is not None
         up_bpb = (
@@ -1258,57 +1284,104 @@ def _run_int8_prefill_chunk(
         dn_bpb = (
             w.down_qdata.shape[3] if (w.down_row_offsets is None and w.down_qdata.ndim == 4) else 0
         )
-        up_slot_bytes = (
-            w.up_gate_qdata.shape[1]
-            if (w.up_gate_row_offsets is not None and w.up_gate_slot_offsets is None)
-            else w.up_gate_qdata.numel()
-        )
-        dn_slot_bytes = (
-            w.down_qdata.shape[1]
-            if (w.down_row_offsets is not None and w.down_slot_offsets is None)
-            else w.down_qdata.numel()
-        )
-        gluon_plan = _amd_policy.select_trellis_gluon_prefill_pair(
-            ctx.target,
-            chunk_rows=chunk_rows,
-            top_k=top_k,
-            num_slots=ctx.num_slots,
-            active_slots_hint=ctx.active_slots_hint,
-            fallback_block_m=schedule.block_m,
-            hidden_size=ctx.hidden_size,
-            intermediate_size=ctx.intermediate_size,
-            up_gate_out=ctx.up_gate_out,
-            up_block_size=w.up_gate_block_size,
-            down_block_size=w.down_block_size,
-            up_bytes_per_block=up_bpb,
-            down_bytes_per_block=dn_bpb,
-            up_variable_rows=w.up_gate_row_offsets is not None,
-            down_variable_rows=w.down_row_offsets is not None,
-            up_eligible=(
-                input_q_chunk.data_ptr() % 16 == 0
-                and w.up_gate_qdata.data_ptr() % 4 == 0
-                and w.up_gate_qdata.numel() % 4 == 0
-                and (
-                    w.up_gate_row_offsets is None
-                    or w.up_gate_slot_offsets is not None
-                    or (w.up_gate_qdata.shape[1] % 4 == 0 and w.up_gate_qdata.shape[1] < 2**31)
-                )
-            ),
-            down_eligible=(
-                w.down_qdata.data_ptr() % 4 == 0
-                and w.down_qdata.numel() % 4 == 0
-                and (
-                    w.down_row_offsets is None
-                    or w.down_slot_offsets is not None
-                    or (w.down_qdata.shape[1] % 4 == 0 and w.down_qdata.shape[1] < 2**31)
-                )
-            ),
-            up_stream_bytes=up_slot_bytes,
-            down_stream_bytes=dn_slot_bytes,
-        )
-        bucket_block_m = gluon_plan.bucket_block_m
-        up_gluon = gluon_plan.up_schedule
-        dn_gluon = gluon_plan.down_schedule
+        if ctx.target.is_amd_hip:
+            from ._amd import policy as _amd_policy  # noqa: PLC0415
+
+            up_slot_bytes = (
+                w.up_gate_qdata.shape[1]
+                if (w.up_gate_row_offsets is not None and w.up_gate_slot_offsets is None)
+                else w.up_gate_qdata.numel()
+            )
+            dn_slot_bytes = (
+                w.down_qdata.shape[1]
+                if (w.down_row_offsets is not None and w.down_slot_offsets is None)
+                else w.down_qdata.numel()
+            )
+            amd_plan = _amd_policy.select_trellis_gluon_prefill_pair(
+                ctx.target,
+                chunk_rows=chunk_rows,
+                top_k=top_k,
+                num_slots=ctx.num_slots,
+                active_slots_hint=ctx.active_slots_hint,
+                fallback_block_m=schedule.block_m,
+                hidden_size=ctx.hidden_size,
+                intermediate_size=ctx.intermediate_size,
+                up_gate_out=ctx.up_gate_out,
+                up_block_size=w.up_gate_block_size,
+                down_block_size=w.down_block_size,
+                up_bytes_per_block=up_bpb,
+                down_bytes_per_block=dn_bpb,
+                up_variable_rows=w.up_gate_row_offsets is not None,
+                down_variable_rows=w.down_row_offsets is not None,
+                up_eligible=(
+                    input_q_chunk.data_ptr() % 16 == 0
+                    and w.up_gate_qdata.data_ptr() % 4 == 0
+                    and w.up_gate_qdata.numel() % 4 == 0
+                    and (
+                        w.up_gate_row_offsets is None
+                        or w.up_gate_slot_offsets is not None
+                        or (w.up_gate_qdata.shape[1] % 4 == 0 and w.up_gate_qdata.shape[1] < 2**31)
+                    )
+                ),
+                down_eligible=(
+                    w.down_qdata.data_ptr() % 4 == 0
+                    and w.down_qdata.numel() % 4 == 0
+                    and (
+                        w.down_row_offsets is None
+                        or w.down_slot_offsets is not None
+                        or (w.down_qdata.shape[1] % 4 == 0 and w.down_qdata.shape[1] < 2**31)
+                    )
+                ),
+                up_stream_bytes=up_slot_bytes,
+                down_stream_bytes=dn_slot_bytes,
+            )
+            bucket_block_m = amd_plan.bucket_block_m
+            up_gluon = amd_plan.up_schedule
+            dn_gluon = amd_plan.down_schedule
+        else:
+            up_slot_bytes_opt = (
+                w.up_gate_qdata.shape[1]
+                if (w.up_gate_row_offsets is not None and w.up_gate_slot_offsets is None)
+                else None
+            )
+            dn_slot_bytes_opt = (
+                w.down_qdata.shape[1]
+                if (w.down_row_offsets is not None and w.down_slot_offsets is None)
+                else None
+            )
+            nv_plan = _nvidia_policy.select_trellis_gluon_prefill_pair(
+                ctx.target,
+                chunk_rows=chunk_rows,
+                top_k=top_k,
+                num_slots=ctx.num_slots,
+                active_slots_hint=ctx.active_slots_hint,
+                fallback_block_m=schedule.block_m,
+                hidden_size=ctx.hidden_size,
+                intermediate_size=ctx.intermediate_size,
+                up_gate_out=ctx.up_gate_out,
+                up_block_size=w.up_gate_block_size,
+                down_block_size=w.down_block_size,
+                up_bytes_per_block=up_bpb,
+                down_bytes_per_block=dn_bpb,
+                up_variable_rows=w.up_gate_row_offsets is not None,
+                down_variable_rows=w.down_row_offsets is not None,
+                up_eligible=(
+                    input_q_chunk.data_ptr() % 16 == 0
+                    and w.up_gate_qdata.is_contiguous()
+                    and w.up_gate_qdata.data_ptr() % 4 == 0
+                    and w.up_gate_qdata.numel() >= 4
+                ),
+                down_eligible=(
+                    w.down_qdata.is_contiguous()
+                    and w.down_qdata.data_ptr() % 4 == 0
+                    and w.down_qdata.numel() >= 4
+                ),
+                up_stream_bytes=up_slot_bytes_opt,
+                down_stream_bytes=dn_slot_bytes_opt,
+            )
+            bucket_block_m = nv_plan.bucket_block_m
+            up_gluon = nv_plan.up_schedule
+            dn_gluon = nv_plan.down_schedule
         if up_gluon is not None:
             up_block_n = up_gluon.block_n
         if dn_gluon is not None:
@@ -1889,6 +1962,229 @@ def _try_dispatch_rdna4_trellis_int8(
     return True
 
 
+def _select_nvidia_trellis_w8a8_decode_pair(
+    ctx: _MoERunContext,
+    *,
+    batched: bool,
+    num_pairs: int,
+    expected_slots: int,
+    logical_dtype: torch.dtype,
+) -> tuple[NvidiaMoeW8A8GemvSchedule, NvidiaMoeW8A8GemvSchedule] | None:
+    if not ctx.target.is_sm12x:
+        return None
+    w = ctx.weights
+    schedules: list[NvidiaMoeW8A8GemvSchedule] = []
+    for is_down, qdata, out_f, in_f in (
+        (False, w.up_gate_qdata, ctx.up_gate_out, ctx.hidden_size),
+        (True, w.down_qdata, ctx.hidden_size, ctx.intermediate_size),
+    ):
+        proj = w.trellis_proj(is_down=is_down)
+        assert proj is not None
+        if not qdata.is_contiguous() or qdata.data_ptr() % 4 != 0 or qdata.numel() < 4:
+            return None
+        sched = _nvidia_policy.select_trellis_w8a8_gemv_schedule(
+            ctx.target,
+            batched=batched,
+            num_pairs=num_pairs,
+            expected_slots=expected_slots,
+            logical_dtype=logical_dtype,
+            out_features=out_f,
+            in_features=in_f,
+            block_size=proj.block_size,
+            bytes_per_block=0 if proj.row_offsets is not None else qdata.shape[3],
+            variable_rows=proj.row_offsets is not None,
+        )
+        if sched is None:
+            return None
+        schedules.append(sched)
+    return schedules[0], schedules[1]
+
+
+def _dispatch_nvidia_trellis_w8a8_decode(
+    ctx: _MoERunContext,
+    input_2d: torch.Tensor,
+    ids_2d: torch.Tensor,
+    weights_2d: torch.Tensor,
+    prepared_data: torch.Tensor | None,
+    out_2d: torch.Tensor,
+    *,
+    int8_backend: LinearBackend,
+    batched: bool,
+    chunk_rows: int,
+    up_sched: NvidiaMoeW8A8GemvSchedule,
+    down_sched: NvidiaMoeW8A8GemvSchedule,
+    up_blocks: int,
+    down_blocks: int,
+    num_sms: int,
+) -> None:
+    from ._nvidia import gemv_w8a8 as _nvidia_gemv_w8a8  # noqa: PLC0415
+
+    w = ctx.weights
+    rows = input_2d.shape[0]
+    top_k = ids_2d.shape[1]
+    up_slot_bytes = w.up_gate_qdata.numel() // max(1, ctx.num_slots)
+    down_slot_bytes = w.down_qdata.numel() // max(1, ctx.num_slots)
+    up_prep_plan = (
+        None
+        if prepared_data is not None
+        else int8_backend.policy.select_execution_plan(ctx.target, in_features=ctx.hidden_size)
+    )
+    inp_q_2d, inp_s_1d = _prepare_int8_input_gpu(
+        input_2d,
+        prepared_data,
+        None,
+        w.group_size,
+        target=ctx.target,
+        int8_backend=int8_backend,
+        up_prep_plan=up_prep_plan,
+    )
+    bucket_block_m = (
+        max(up_sched.block_m, down_sched.block_m) if batched else _schedule.BATCH_BLOCK_M
+    )
+
+    def _launch_nvidia_step(
+        per_expert_input: bool,
+        x_q: torch.Tensor,
+        x_s: torch.Tensor,
+        routing: ChunkRouting,
+        output: torch.Tensor,
+        split_k: int,
+    ) -> None:
+        proj = w.trellis_proj(is_down=per_expert_input)
+        assert proj is not None
+        _nvidia_gemv_w8a8.launch_trellis_w8a8_proj(
+            x_q,
+            x_s,
+            w.down_qdata if per_expert_input else w.up_gate_qdata,
+            proj.block_scales,
+            w.down_scale if per_expert_input else w.up_gate_scale,
+            proj.row_offsets,
+            proj.slot_offsets,
+            proj.block_size,
+            routing,
+            output,
+            out_features=ctx.hidden_size if per_expert_input else ctx.up_gate_out,
+            num_slots=ctx.num_slots,
+            split_k=split_k,
+            batched=batched,
+            per_expert_input=per_expert_input,
+            is_splitk=split_k > 1,
+            write_raw_int32=per_expert_input or split_k > 1,
+            schedule=down_sched if per_expert_input else up_sched,
+        )
+
+    for start in range(0, rows, chunk_rows):
+        end = min(start + chunk_rows, rows)
+        num_pairs = (end - start) * top_k
+        if batched:
+            active_tiles = min(
+                _schedule.max_bucket_tiles(num_pairs, ctx.num_slots, bucket_block_m),
+                _schedule.expected_bucket_tiles(
+                    num_pairs,
+                    ctx.num_slots,
+                    ctx.active_slots_hint,
+                    block_m=bucket_block_m,
+                    batched=True,
+                ),
+            )
+        else:
+            active_tiles = _schedule.expected_bucket_tiles(
+                top_k, ctx.num_slots, ctx.active_slots_hint, batched=False
+            )
+        split_k_up = _schedule.select_trellis_split_k(
+            num_sms,
+            active_tiles,
+            triton.cdiv(ctx.up_gate_out, up_sched.block_n),
+            up_blocks,
+            max(1, up_slot_bytes * active_tiles),
+        )
+        split_k_down = _schedule.select_trellis_split_k(
+            num_sms,
+            active_tiles,
+            triton.cdiv(ctx.hidden_size, down_sched.block_n),
+            down_blocks,
+            max(1, down_slot_bytes * active_tiles),
+        )
+        _run_w8a8_chunk(
+            ctx,
+            inp_q_2d[start:end],
+            inp_s_1d[start:end],
+            ids_2d[start:end],
+            weights_2d[start:end],
+            out_2d[start:end],
+            batched=batched,
+            split_k_up=split_k_up,
+            split_k_down=split_k_down,
+            launch_proj=_launch_nvidia_step,
+            bucket_block_m=bucket_block_m,
+        )
+
+
+def _try_dispatch_sm12x_trellis_moe(
+    ctx: _MoERunContext,
+    input_2d: torch.Tensor,
+    ids_2d: torch.Tensor,
+    weights_2d: torch.Tensor,
+    prepared_data: torch.Tensor | None,
+    out_2d: torch.Tensor,
+    *,
+    int8_backend: LinearBackend,
+    regime: str,
+    chunk_rows: int,
+    bytes_per_pair: int,
+    expected_slots: int,
+    up_blocks: int,
+    down_blocks: int,
+    num_sms: int,
+) -> bool:
+    rows, top_k = input_2d.shape[0], ids_2d.shape[1]
+    if regime != "prefill":
+        w8a8_pair = _select_nvidia_trellis_w8a8_decode_pair(
+            ctx,
+            batched=(regime == "batched"),
+            num_pairs=chunk_rows * top_k,
+            expected_slots=expected_slots,
+            logical_dtype=out_2d.dtype,
+        )
+        if w8a8_pair is not None:
+            _dispatch_nvidia_trellis_w8a8_decode(
+                ctx,
+                input_2d,
+                ids_2d,
+                weights_2d,
+                prepared_data,
+                out_2d,
+                int8_backend=int8_backend,
+                batched=(regime == "batched"),
+                chunk_rows=chunk_rows,
+                up_sched=w8a8_pair[0],
+                down_sched=w8a8_pair[1],
+                up_blocks=up_blocks,
+                down_blocks=down_blocks,
+                num_sms=num_sms,
+            )
+            return True
+    if top_k <= _schedule.PREFILL_MAX_PAIRS:
+        prefill_chunk_rows = (
+            chunk_rows
+            if regime == "prefill"
+            else _schedule.select_prefill_chunk_rows(rows, top_k, bytes_per_pair)
+        )
+        _dispatch_int8_prefill_chunks(
+            ctx,
+            input_2d,
+            ids_2d,
+            weights_2d,
+            prepared_data,
+            None,
+            out_2d,
+            int8_backend=int8_backend,
+            chunk_rows=prefill_chunk_rows,
+        )
+        return True
+    return False
+
+
 def _dispatch_trellis_moe(
     ctx: _MoERunContext,
     input_2d: torch.Tensor,
@@ -1924,10 +2220,32 @@ def _dispatch_trellis_moe(
         gather_up=False,
     )
     regime, chunk_rows = _schedule.select_moe_execution_regime(rows, top_k, bytes_per_pair)
-
     expected_slots = (
         min(ctx.num_slots, ctx.active_slots_hint) if ctx.active_slots_hint > 0 else ctx.num_slots
     )
+
+    if (
+        ctx.target.is_sm12x
+        and int8_backend is not None
+        and _try_dispatch_sm12x_trellis_moe(
+            ctx,
+            input_2d,
+            ids_2d,
+            weights_2d,
+            prepared_data,
+            out_2d,
+            int8_backend=int8_backend,
+            regime=regime,
+            chunk_rows=chunk_rows,
+            bytes_per_pair=bytes_per_pair,
+            expected_slots=expected_slots,
+            up_blocks=up_blocks,
+            down_blocks=down_blocks,
+            num_sms=num_sms,
+        )
+    ):
+        return
+
     rdna4_high_avg_m = False
     if (
         regime == "batched"

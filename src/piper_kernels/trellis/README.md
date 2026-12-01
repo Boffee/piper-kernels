@@ -76,39 +76,47 @@ and bytes `[code_bytes, code_bytes + 3]` duplicate bytes `[0, 3]` so every
    `bitcast_f32((c << 19) + ((127 - 15) << 23))`, all 256 byte values finite). Execution
    uses one of two exact paths:
 
-   - **Continuous block-scaled accumulation** (non-RDNA4 small-batch linear A16 with
-     `M <= 4`, direct `linear_a16(...)`, all batches on targets without an optimized
-     ConvRot INT8 W8A8 backend such as CPU or SM70, non-RDNA4 MoE A16, and
-     `ConvRotTrellisTensor.dequantize()`): skips per-weight INT8 rounding and
-     accumulates `x_t · n_t` per block before multiplying once by `fp32(M_b)` and
-     applying `scale`. On eligible uniform NVIDIA SM12x workloads with 16-bit inputs
-     (`fp16`/`bf16`, `block_size` in `(64, 128, 192, 256)`), linear A16 GEMV
-     (`M <= 4`) runs a zero-SMEM Gluon `FP16x2` kernel using warp-cooperative
-     `shfl.sync.idx.b32` bitstream decode, `dp4a.u32.u32` `0x6400` unbiasing,
-     `fma.rn.f16x2` inner products over packed `x` (`uint64`), 1-subtile/pair
-     bitstream prefetch, and Split-K reduction when beneficial.
-   - **Prescaled rounded INT8** (all batch sizes on AMD RDNA4, large-batch W8A8 linear
-     with an INT8 backend at `M >= 5`, MoE prefill, and
+   - **Continuous block-scaled accumulation** (`ConvRotTrellisTensor.dequantize()`,
+     direct `linear_a16(...)`, small-batch linear A16 with `M <= 4` and MoE A16
+     decode on targets other than NVIDIA SM12x and AMD RDNA4, and all batches on
+     targets without an optimized ConvRot INT8 W8A8 backend such as CPU or SM70):
+     skips per-weight INT8 rounding and accumulates `x_t · n_t` per block before
+     multiplying once by `fp32(M_b)` and applying `scale`.
+   - **Prescaled rounded INT8** (all batch sizes `M >= 1` for linear and MoE on
+     NVIDIA SM12x and AMD RDNA4; large-batch W8A8 linear with `M >= 5` and MoE
+     prefill on other INT8-capable GPUs; and
      `ConvRotTrellisTensor.transcode_into(ConvRotInt8Tensor)`):
-     `q_t = clamp(round_half_even(fp32(n_t) · fp32(M_b)), -127, 127)` in
-     the rotated basis, as for any ConvRot INT8 weight. On AMD RDNA4
-     (`gfx1200`/`gfx1201`), low-`M` linear (`M = 1..8`, or `M = 1..4` for `N >= K`
-     variable-row projections with `block_size % 64 == 0`) and MoE decode/batched
-     (`avg_m <= 8`, uniform and variable-row 2-D/1-D `slot_offsets`, `fp16`/`bf16`/`fp32`,
-     `block_size >= 16` and `% 4 == 0`) run a fused INT8 `v_dot4_i32_i8` W8A8 GEMV
-     using `v_sad_u8` (`0x4b3ffe02` magic-float bias) + `fma` + `clamp` + `v_perm_b32`
-     packing with `global_load_b64` and zero spills (switching `variable_rows` blocks
-     `> 128` to 2 wave32 warps to halve per-lane VGPRs). Above that threshold (linear
-     up to `M = 512`, MoE `avg_m = 9..512`, `block_size % 64 == 0`, uniform and
-     4-byte-aligned variable-row) and on eligible uniform NVIDIA SM12x workloads
-     (`M = 5..256` with `block_size == 256` and `M = 5..128` with `block_size` in
-     `(64, 128, 192)`), fused Gluon W8A8 tensor-core kernels decode directly into
-     shared memory without a scratch INT8 materialization pass while remaining
-     bit-exact with `ConvRotInt8` (SM12x uses single-FMA `0x4b3ffe02` `dp4a` +
-     warp-cooperative `shfl.sync.idx.b32` single-load decoding into
-     `cp.async`-pipelined SMEM for `mma.sync.aligned.m16n8k32` with 2-stage
-     pipelining across all supported block sizes `64, 128, 192, 256` up to `6` bpw
-     and L2-bounded `int32` Split-K; RDNA4 uses 1-stage VGPR-prefetched LDS WMMA).
+     `q_t = clamp(round_half_even(fp32(n_t) · fp32(M_b)), -127, 127)` in the rotated
+     basis, matching `ConvRotInt8` bit-for-bit across every batch size without an
+     `M = 4 -> 5` numerical transition on SM12x or RDNA4.
+     - **NVIDIA SM12x (`sm120`/`sm121`):**
+       - *Zero-SMEM Gluon `dp4a` W8A8 GEMV* ([`_nvidia/gemv_w8a8.py`](_nvidia/gemv_w8a8.py)):
+         serves dense linear `M = 1..8` and MoE `m1`/`batched` decode across
+         `fp16`/`bf16`/`fp32`, `block_size` in `(64, 128, 192, 256)` up to 6 bpw,
+         and uniform / 2-D variable-row / 1-D variable-row + arbitrary 1-byte
+         `slot_offsets` (with warp-cooperative `shfl.sync.idx.b32`, 31-bit
+         5-bit-aligned per-row metadata with `shf.r.wrap.b32` on variable-row
+         streams consuming `row_offsets` directly, single-FMA `0x4b3ffe02`
+         `dp4a.u32.u32` + `prmt.b32` INT8 packing, `dp4a.s32.s32` accumulation,
+         compact `bucket_block_m` MoE bucketing, and `int32` Split-K reduction).
+       - *Fused Gluon SMEM W8A8 `mma_v2`* ([`_nvidia/gluon_w8a8.py`](_nvidia/gluon_w8a8.py)):
+         serves dense linear `M = 9..256` (`block_size == 256`; `M = 9..128` for
+         `64, 128, 192`) and MoE prefill (`avg_m <= 512`, gather-free `up_gate`,
+         all 4 `avg_m` tiers `16, 32, 64, 128`) across both uniform and
+         variable-row weights (including 1-D `slot_offsets` with 1-byte alignment)
+         using `cp.async`-pipelined SMEM, `shfl.sync.idx.b32` single-load decode,
+         and `mma.sync.aligned.m16n8k32` without scratch INT8 materialization.
+         Ineligible shapes (such as `block_size=224`, `M > 256`, or `avg_m > 512`)
+         fall back seamlessly to bounded scratch-decoded `ConvRotInt8` GEMM.
+     - **AMD RDNA4 (`gfx1200`/`gfx1201`):** low-`M` linear (`M = 1..8`, or
+       `M = 1..4` for `N >= K` variable-row projections with `block_size % 64 == 0`)
+       and MoE decode/batched (`avg_m <= 8`, uniform and variable-row 2-D/1-D
+       `slot_offsets`, `fp16`/`bf16`/`fp32`, `block_size >= 16` and `% 4 == 0`)
+       run a fused INT8 `v_dot4_i32_i8` W8A8 GEMV (`v_sad_u8` + `0x4b3ffe02` +
+       `v_perm_b32` + `global_load_b64`, zero spills); above that threshold up to
+       `M = 512` (linear) and `avg_m = 512` (MoE prefill, `block_size % 64 == 0`,
+       uniform and 4-byte-aligned variable-row), 1-stage VGPR-prefetched Gluon
+       LDS WMMA executes directly without scratch INT8 materialization.
 
 Products are single IEEE FP32 multiplies of exactly representable values, so CUDA,
 HIP, and the PyTorch reference match by construction (all `256` `UE4M4` byte codes are
@@ -198,14 +206,20 @@ ops, and either rounds to packed 4x INT8 or writes unrounded block-scaled FP32. 
 runtime integer division, and one compiled kernel serves uniform rates (and one serves
 variable rows).
 
-On an RTX 5090 (`sm120`, cold-L2), it decodes at **925–956 G weights/s** on uniform
-`14336×4096` 256-weight blocks and **538–819 G weights/s** on variable-row streams
-(`4096×2688` at 538 Gw/s eager/graph; `4096×4096` at 746 Gw/s eager / 819 Gw/s CUDA Graph),
-consuming packed bytes well above pinned PCIe copy bandwidth. Small-batch linear A16
-execution fuses the same 4-step little-endian decode into registers with continuous
-block-scaled accumulation, reaching **1055 GB/s** (`0.0307 ms`) cold-L2 on
-`14336×4096` `M = 1` at 4.5 bpw. Wave64 targets such as `gfx942` have compile coverage only.
-[`_reference.py`](_reference.py) is the PyTorch oracle.
+On an RTX 5090 (`sm120`, cold-L2), standalone decoding runs at **925–956 G weights/s**
+on uniform `14336×4096` 256-weight blocks and **538–819 G weights/s** on variable-row
+streams (`4096×2688` at 538 Gw/s eager/graph; `4096×4096` at 746 Gw/s eager / 819 Gw/s
+CUDA Graph), consuming packed bytes well above pinned PCIe copy bandwidth. Under cold-L2
+CUDA Graph replay on RTX 5090 (~4 bpw, `bf16`, `block_size=256`), unified SM12x W8A8
+reaches **1,316 GB/s** (`98.3 µs` uniform / `102.4 µs` variable-row, `1.04×` V/U) on
+`28672×8192` `M = 1` (`1.56×` faster than `ConvRotInt8` at `153.6 µs`), **114.7 / 125.0 µs**
+at `M = 8`, and **221.2 / 206.8 µs** at `M = 128` (`0.94×` V/U, `1.00×` V/U on
+`14336×4096` `block_size=128` at `M = 32..64`); on MoE (`E = 16, k = 2, H = 4096, I = 2048`),
+unified SM12x W8A8 reaches **41.0 µs** uniform / **43.0 µs** var1d at `M = 1` (`1.90×` faster
+than `ConvRotInt8` at `77.8 µs`) and **229–1,540 µs** uniform / **260–1,693 µs** var1d
+across prefill `M = 32..4096` (`1.24×–1.82×` faster than scratch-decoded W8A8). Wave64
+targets such as `gfx942` have compile coverage only. [`_reference.py`](_reference.py) is
+the PyTorch oracle.
 
 ## Encode implementation
 

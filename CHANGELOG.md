@@ -21,6 +21,18 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- `piper_kernels.linear.convrot.trellis` and `piper_kernels.moe` (NVIDIA SM12x): replaced
+  the SM12x `FP16×2` continuous A16 GEMV path with a shared zero-SMEM Gluon `dp4a.s32.s32`
+  W8A8 GEMV (`M = 1..8` linear; `m1`/`batched` MoE) and extended fused Gluon SMEM W8A8
+  `mma_v2` to variable-row linear (`M = 9..256` at `block_size=256`, `M = 9..128` at
+  `64/128/192`) and MoE prefill (`avg_m <= 512`, uniform, 2-D, and 1-D `slot_offsets`)
+  across `fp16`/`bf16`/`fp32`, unifying SM12x ConvRot Trellis linear and MoE on bit-exact
+  `ConvRotInt8` W8A8 semantics across all batch sizes and removing all remaining `FP16×2`
+  GEMV scaffolding. Verified live on NVIDIA GeForce RTX 5090 (`sm120`, eager,
+  `torch.compile`, and CUDA Graph capture/replay), CPU/`meta`, and offline zero-spill
+  compilation (`sm120`/`sm121`, `gfx1200`/`gfx1201`); live `sm121`, non-SM12x CUDA, live
+  AMD ROCm, multi-GPU, and Windows remain unexercised locally.
+
 - `piper_kernels.linear.convrot.trellis` and `piper_kernels.moe` (AMD RDNA4): replaced
   the RDNA4 `FP16x2` (`v_dot2_f32_f16`) continuous A16 GEMV paths with a shared fused
   INT8 `v_dot4_i32_i8` W8A8 GEMV (`M = 1..8` linear, or `M = 1..4` for `N >= K`

@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
-
 import torch
 import triton
 from triton.backends.compiler import GPUTarget
@@ -132,14 +130,13 @@ def _compile_nvidia_kernels(  # noqa: PLR0913
     variable_rows: bool,
     num_sms: int,
     compile_fn: TritonCompileFn,
-    compile_reduce: Callable[[], triton.compiler.CompiledKernel],
 ) -> None:
     from ._nvidia.policy import (  # noqa: PLC0415
-        select_fp16_gemv_schedule,
         select_gluon_w8a8_schedule,
+        select_w8a8_gemv_schedule,
     )
 
-    fp16_schedule = select_fp16_gemv_schedule(
+    gemv_w8a8_schedule = select_w8a8_gemv_schedule(
         accel,
         num_sms,
         rows,
@@ -150,20 +147,21 @@ def _compile_nvidia_kernels(  # noqa: PLR0913
         input_dtype=input_dtype,
         variable_rows=variable_rows,
     )
-    if fp16_schedule is not None:
-        from ._nvidia.gemv_fp16 import compile_fp16_gemv  # noqa: PLC0415
+    if gemv_w8a8_schedule is not None:
+        from ._nvidia.gemv_w8a8 import compile_w8a8_gemv  # noqa: PLC0415
 
-        compiled["gemv_fp16"] = compile_fp16_gemv(
-            target,
-            schedule=fp16_schedule,
-            block_size=block_size,
-            layout=layout,
-            input_dtype=input_dtype,
-            bias_dtype=bias_dtype,
-            compile_fn=compile_fn,
+        compiled.update(
+            compile_w8a8_gemv(
+                target,
+                schedule=gemv_w8a8_schedule,
+                block_size=block_size,
+                layout=layout,
+                input_dtype=input_dtype,
+                bias_dtype=bias_dtype,
+                variable_rows=variable_rows,
+                compile_fn=compile_fn,
+            )
         )
-        if fp16_schedule.split_k > 1 and "reduce" not in compiled:
-            compiled["reduce"] = compile_reduce()
 
     gluon_schedule = select_gluon_w8a8_schedule(
         accel,
@@ -186,6 +184,7 @@ def _compile_nvidia_kernels(  # noqa: PLR0913
                 layout=layout,
                 input_dtype=input_dtype,
                 bias_dtype=bias_dtype,
+                variable_rows=variable_rows,
                 compile_fn=compile_fn,
             )
         )
@@ -372,7 +371,6 @@ def compile_trellis_kernels(  # noqa: PLR0913
             variable_rows=variable_rows,
             num_sms=num_sms,
             compile_fn=compile_fn,
-            compile_reduce=compile_reduce,
         )
     return compiled
 
