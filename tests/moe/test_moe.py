@@ -8715,7 +8715,7 @@ def test_offline_nvidia_swiglu_clamped_and_wide_int8_zero_spills(
             up_bound=7.0,
         )
 
-    # Wide intermediate_size up to 131_056 must compile int8_activate_quant with 0 spills.
+    # Wide intermediate_size up to 131_056 must compile activate_quant (+ split pass) cleanly.
     for inter_size, gs in ((130_816, 256), (131_056, 16)):
         for act in ("swiglu", "swiglu_clamped", "gelu_tanh"):
             bounds = (
@@ -8738,6 +8738,7 @@ def test_offline_nvidia_swiglu_clamped_and_wide_int8_zero_spills(
                     **bounds,
                 )
                 assert "int8_activate_quant" in compiled
+                assert ("int8_activate_quant_split" in compiled) == (rows == 1)
 
 
 @pytest.mark.parametrize(("arch", "warp_size"), _AMD_TARGETS)
@@ -8795,9 +8796,30 @@ def test_offline_amd_swiglu_clamped_and_wide_int8_compile(
                     **bounds,
                 )
                 assert "int8_activate_quant" in compiled
+                assert ("int8_activate_quant_split" in compiled) == (rows == 1)
                 _assert_clean_amd_compile(
                     compiled["int8_activate_quant"], arch, check_vgpr_spills=True
                 )
+                if rows == 1:
+                    _assert_clean_amd_compile(
+                        compiled["int8_activate_quant_split"], arch, check_vgpr_spills=True
+                    )
+    compiled_wide_trellis = moe_triton.compile_moe_kernels(
+        target,
+        weight_format="convrot_trellis",
+        logical_dtype=torch.bfloat16,
+        rows=1,
+        top_k=2,
+        hidden_size=256,
+        intermediate_size=14_336,
+        group_size=64,
+        activation_fn="swiglu",
+        up_first=up_first,
+    )
+    if "trellis_int8_activate" in compiled_wide_trellis:
+        assert "trellis_int8_activate_split" in compiled_wide_trellis
+        for key in ("trellis_int8_activate", "trellis_int8_activate_split"):
+            _assert_clean_amd_compile(compiled_wide_trellis[key], arch, check_vgpr_spills=True)
 
 
 @pytest.mark.gpu
@@ -8903,7 +8925,8 @@ def test_gpu_swiglu_clamped_parity_all_formats_and_regimes(
 @pytest.mark.skipif(not _INT8_MOE_GPU_AVAILABLE, reason="requires INT8 GPU MoE backend")
 def test_gpu_int8_decoupled_wide_tiled_misses_splitk_compile_and_cuda_graph() -> None:
     torch.manual_seed(1300)
-    # 1) Wide intermediate_size=6144 (> 4096 threshold) exercises 2-pass single_tile=False kernel.
+    # 1) Wide intermediate_size (> 4096 threshold) exercises both split-I (num_pairs <= 128)
+    # and the 2-pass single-CTA fallback (num_pairs > 128), plus partial-tail width 4608.
     for up_first in (False, True):
         w_wide = _make_moe_weights(
             2,
@@ -8919,7 +8942,7 @@ def test_gpu_int8_decoupled_wide_tiled_misses_splitk_compile_and_cuda_graph() ->
             device="cuda",
             seed=1301 + int(up_first),
         )
-        for rows in (1, 4, 32):
+        for rows in (1, 4, 32, 65):
             xw = torch.randn((rows, 256), device="cuda", dtype=torch.bfloat16) * 3.5
             idsw = torch.randint(0, 2, (rows, 2), device="cuda", dtype=torch.int64)
             wtsw = torch.full((rows, 2), 0.5, device="cuda", dtype=torch.bfloat16)
@@ -8927,6 +8950,7 @@ def test_gpu_int8_decoupled_wide_tiled_misses_splitk_compile_and_cuda_graph() ->
                 lambda xw=xw, w_wide=w_wide, idsw=idsw, wtsw=wtsw: moe_ffn(xw, w_wide, idsw, wtsw)
             )
             assert "int8_moe_activate_quant_kernel" in launches_w
+            assert ("int8_moe_quantize_split_kernel" in launches_w) == (rows * 2 <= 128)
             assert "rotate_quantize_rows_kernel" not in launches_w[1:]
             expected_w = _reference_for_weights(xw, w_wide, idsw, wtsw)
             _assert_matches_reference(
@@ -9022,6 +9046,106 @@ def test_gpu_int8_decoupled_wide_tiled_misses_splitk_compile_and_cuda_graph() ->
             weight_format="convrot_int8",
             dtype=torch.bfloat16,
         )
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not _INT8_MOE_GPU_AVAILABLE, reason="requires INT8 GPU MoE backend")
+def test_gpu_int8_wide_split_i_partial_tail_misses_trellis_and_cuda_graph() -> None:
+    torch.manual_seed(1305)
+    slot_map = torch.tensor([0, -1, 1], device="cuda", dtype=torch.int64)
+    w_tail = _make_moe_weights(
+        2,
+        256,
+        4608,
+        weight_format="convrot_int8",
+        group_size=64,
+        activation_fn="swiglu",
+        up_first=False,
+        dtype=torch.bfloat16,
+        device="cuda",
+        seed=1305,
+    )
+    for rows in (1, 4, 24):
+        xt = torch.randn((rows, 256), device="cuda", dtype=torch.bfloat16) * 2.5
+        ids_miss = torch.tensor([[1, 2]] * rows, device="cuda", dtype=torch.int64)
+        ids_all_miss = torch.full((rows, 2), 1, device="cuda", dtype=torch.int64)
+        wtst = torch.tensor([[0.7, 0.3]] * rows, device="cuda", dtype=torch.bfloat16)
+        actual, launches = _record_triton_launches(
+            lambda xt=xt, ids_miss=ids_miss, wtst=wtst: moe_ffn(
+                xt, w_tail, ids_miss, wtst, expert_to_slot=slot_map
+            )
+        )
+        assert "int8_moe_quantize_split_kernel" in launches
+        expected = _reference_for_weights(xt, w_tail, ids_miss, wtst, expert_to_slot=slot_map)
+        _assert_matches_reference(
+            actual, expected, weight_format="convrot_int8", dtype=torch.bfloat16
+        )
+        out_acc = torch.full((rows, 256), 1.25, device="cuda", dtype=torch.bfloat16)
+        ref_acc = _reference_for_weights(
+            xt,
+            w_tail,
+            ids_all_miss,
+            wtst,
+            expert_to_slot=slot_map,
+            out=out_acc,
+            accumulate=True,
+        )
+        moe_ffn(
+            xt,
+            w_tail,
+            ids_all_miss,
+            wtst,
+            expert_to_slot=slot_map,
+            out=out_acc,
+            accumulate=True,
+        )
+        torch.testing.assert_close(out_acc, ref_acc.to("cuda"), rtol=1e-4, atol=1e-4)
+
+    for rows in (1, 24):
+        x_buf = torch.randn((rows, 256), device="cuda", dtype=torch.bfloat16) * 3.0
+        ids_buf = torch.randint(0, 2, (rows, 2), device="cuda", dtype=torch.int64)
+        wts_buf = torch.full((rows, 2), 0.5, device="cuda", dtype=torch.bfloat16)
+        out_buf = torch.empty_like(x_buf)
+        moe_ffn(x_buf, w_tail, ids_buf, wts_buf, out=out_buf)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            moe_ffn(x_buf, w_tail, ids_buf, wts_buf, out=out_buf)
+        x_buf.copy_(torch.randn_like(x_buf) * 3.0)
+        graph.replay()
+        torch.cuda.synchronize()
+        _assert_matches_reference(
+            out_buf,
+            _reference_for_weights(x_buf, w_tail, ids_buf, wts_buf),
+            weight_format="convrot_int8",
+            dtype=torch.bfloat16,
+        )
+
+    if _is_rdna4_gpu() or _is_sm12x_gpu():
+        w_trellis = _make_moe_weights(
+            2,
+            576,
+            4608,
+            weight_format="convrot_trellis",
+            group_size=64,
+            activation_fn="swiglu",
+            up_first=False,
+            dtype=torch.bfloat16,
+            device="cuda",
+            seed=1306,
+        )
+        int8_equiv = _decode_trellis_moe_weights_to_int8(w_trellis)
+        for rows in (1, 24):
+            xtr = torch.randn((rows, 576), device="cuda", dtype=torch.bfloat16) * 2.0
+            idstr = torch.randint(0, 2, (rows, 2), device="cuda", dtype=torch.int64)
+            wtstr = torch.full((rows, 2), 0.5, device="cuda", dtype=torch.bfloat16)
+            actual_tr, launches_tr = _record_triton_launches(
+                lambda xtr=xtr, idstr=idstr, wtstr=wtstr: moe_ffn(xtr, w_trellis, idstr, wtstr)
+            )
+            assert "int8_moe_quantize_split_kernel" in launches_tr
+            expected_tr = _reference_for_weights(xtr, int8_equiv, idstr, wtstr)
+            _assert_matches_reference(
+                actual_tr, expected_tr, weight_format="convrot_int8", dtype=torch.bfloat16
+            )
 
 
 def _assert_moe_custom_ops_pass_opcheck(device: str) -> None:
