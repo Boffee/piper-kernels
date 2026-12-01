@@ -597,16 +597,24 @@ def test_amd_wide_k_split_k_preparation_matches_reference_and_preserves_storage(
     assert (s_storage[-4:] == -77.0).all()
 
 
+def _device_streaming_rows() -> int:
+    """Return a batch size guaranteed to exceed the active ROCm device's streaming cutoff."""
+    props = torch.cuda.get_device_properties(torch.cuda.current_device())
+    arch = getattr(props, "gcnArchName", "").split(":", 1)[0].lower()
+    multiplier = 4 if arch.startswith(("gfx11", "gfx12")) else 2
+    return max(256, multiplier * props.multi_processor_count)
+
+
 @pytest.mark.gpu
 @_gpu
 def test_amd_wide_k_streaming_and_chunked_split_k_match_reference(monkeypatch):
     ensure_convrot_int8_linear_ops()
     torch.manual_seed(1207)
-    # Large batch (M=350 >= 4*WGPs on RDNA4) takes the zero-workspace 1-kernel Streaming-K path.
+    stream_rows = _device_streaming_rows()
+    # Large batch at/above the device's streaming cutoff takes the zero-workspace 1-kernel path.
     width = 28672
-    rows = 350
     group_size = 64
-    value = torch.randn(rows, 2 * width, device="cuda", dtype=torch.bfloat16)
+    value = torch.randn(stream_rows, 2 * width, device="cuda", dtype=torch.bfloat16)
 
     launched: list[str] = []
     monkeypatch.setattr(
@@ -626,7 +634,6 @@ def test_amd_wide_k_streaming_and_chunked_split_k_match_reference(monkeypatch):
 
     # Streaming-K also handles non-multiple-of-2048 width, up_first=True, and storage guards.
     stream_width = 18944
-    stream_rows = 256
     stream_x = torch.randn(stream_rows, 2 * stream_width, device="cuda", dtype=torch.bfloat16)
     q_storage = torch.full((stream_rows * stream_width + 7,), 55, device="cuda", dtype=torch.int8)
     s_storage = torch.full((stream_rows + 7,), -55.0, device="cuda", dtype=torch.float32)
@@ -651,9 +658,9 @@ def test_amd_wide_k_streaming_and_chunked_split_k_match_reference(monkeypatch):
     assert (s_storage[:3] == -55.0).all()
     assert (s_storage[-4:] == -55.0).all()
 
-    # Small batch with ultra-wide K (80 * 131072 * 4 = 40 MiB > 32 MiB cap) exercises
-    # multi-chunk 2-stage Split-K row batching.
-    chunk_x = torch.randn(80, 131072, device="cuda", dtype=torch.bfloat16)
+    # Small batch (16 < streaming cutoff on every ROCm GPU) with ultra-wide K
+    # (16 * 589824 * 4 = 36 MiB > 32 MiB cap) exercises multi-chunk 2-stage Split-K batching.
+    chunk_x = torch.randn(16, 589824, device="cuda", dtype=torch.bfloat16)
     launched.clear()
     chunk_q, chunk_s = torch.ops.piper_kernels.convrot_int8_prepare_input(chunk_x, 256)
     assert launched.count("rotate_quantize_split_k_kernel") >= 2
@@ -670,6 +677,7 @@ def test_amd_wide_k_compile_cudagraph_and_end_to_end_linear(monkeypatch):
     torch.manual_seed(1208)
     group_size = 64
     graph_width = 18944
+    stream_rows = _device_streaming_rows()
     launched: list[str] = []
     monkeypatch.setattr(
         triton.knobs.runtime,
@@ -678,11 +686,11 @@ def test_amd_wide_k_compile_cudagraph_and_end_to_end_linear(monkeypatch):
     )
 
     # Fullgraph torch.compile and CUDA Graph capture/replay for both Split-K (M=8) and
-    # Streaming-K (M=256) on a non-multiple-of-2048 width.
+    # Streaming-K (M=stream_rows) on a non-multiple-of-2048 width.
     replay_x: torch.Tensor | None = None
     replay_ref_q: torch.Tensor | None = None
     replay_ref_s: torch.Tensor | None = None
-    for batch_rows in (8, 256):
+    for batch_rows in (8, stream_rows):
         graph_x = torch.randn(batch_rows, graph_width, device="cuda", dtype=torch.bfloat16)
         eager_q, eager_s = torch.ops.piper_kernels.convrot_int8_prepare_input(graph_x, group_size)
         compiled = torch.compile(
