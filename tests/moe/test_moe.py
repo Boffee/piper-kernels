@@ -185,6 +185,10 @@ def _make_trellis_proj_slab(
 
     low_bytes = ((2 * block_size + 31) // 32) * 4
     high_bytes = ((6 * block_size) // 32) * 4
+    if bits_per_weight <= 4.0:
+        high_bytes = max(
+            low_bytes, min(high_bytes, resolve_layout(block_size, bits_per_weight).bytes_per_block)
+        )
     num_choices = (high_bytes - low_bytes) // 4 + 1
     # Vary widths across both rows and slots (especially making 1-D slot totals asymmetric).
     row_widths = (
@@ -5679,8 +5683,9 @@ def _assert_sm12x_trellis_w8a8_gemv_ptx(
     assert "bar.sync" not in ptx
     assert "shfl.sync.idx.b32" in ptx
     assert "dp4a.s32.s32" in ptx
-    assert "dp4a.u32.u32" in ptx
+    assert "dp4a.s32.u32" in ptx
     assert "prmt.b32" in ptx
+    assert "cvt.rni.s32.f32" not in ptx
     assert ("shf.r.wrap.b32" if variable_rows else "shf.r.clamp.b32") in ptx
 
 
@@ -5691,8 +5696,9 @@ def _assert_sm12x_trellis_gluon_ptx(
     ptx = kernel.asm["ptx"]
     assert "mma.sync.aligned" in ptx
     assert "shfl.sync.idx.b32" in ptx
-    assert "dp4a.u32.u32" in ptx
+    assert "dp4a.s32.u32" in ptx
     assert "prmt.b32" in ptx
+    assert "cvt.rni.s32.f32" not in ptx
     assert "cp.async" in ptx
     assert ("shf.r.wrap.b32" if variable_rows else "shf.r.clamp.b32") in ptx
 
@@ -5757,15 +5763,13 @@ def test_offline_nvidia_trellis_compile_zero_spills(
     )
     assert {"trellis_fp16_gemv_up", "trellis_fp16_gemv_down"}.isdisjoint(compiled)
     if target.arch in (120, 121):
-        # Trellis v4 SM12x Gluon W8A8 MoE fast paths are stubbed pending the parallel
-        # NVIDIA port; verify the working v4 decoded-INT8 fallback compiles cleanly.
-        assert {"trellis_decode", "int8_grouped_up", "int8_grouped_down"}.issubset(compiled)
-        assert {
-            "trellis_w8a8_gemv_up",
-            "trellis_w8a8_gemv_down",
-            "trellis_gluon_w8a8_up",
-            "trellis_gluon_w8a8_down",
-        }.isdisjoint(compiled)
+        _assert_sm12x_trellis_compiled_keys(
+            compiled,
+            regime=regime,
+            block_size=block_size,
+            split_k=split_k,
+            variable_rows=variable_rows,
+        )
     elif regime == "prefill" and target.arch >= 80:
         assert {"trellis_decode", "int8_grouped_up", "int8_grouped_down"}.issubset(compiled)
         assert {
@@ -6084,7 +6088,6 @@ def test_offline_rdna4_trellis_moe_fast_paths_and_exclusions() -> None:
         )
 
 
-@pytest.mark.skip(reason="Trellis v4 NVIDIA SM12x Gluon W8A8 MoE pending parallel port")
 def test_offline_nvidia_sm12x_trellis_w8a8_fast_paths_and_exclusions() -> None:
     sm120 = GPUTarget("cuda", 120, 32)
     sm121 = GPUTarget("cuda", 121, 32)
@@ -6107,14 +6110,15 @@ def test_offline_nvidia_sm12x_trellis_w8a8_fast_paths_and_exclusions() -> None:
 
     # 1. Eligible SM12x decode shapes (m1 + batched, uniform/var2d/var1d, bs=64/128/192/256,
     #    bf16/fp16/fp32) compile zero-spill, zero-SMEM dp4a W8A8 MoE GEMV kernels.
-    for target, rows, bs, hidden, inter, var_rows, has_so, dtype in (
-        (sm120, 1, 64, 256, 256, False, False, torch.bfloat16),
-        (sm120, 4, 128, 256, 256, True, True, torch.float16),
-        (sm120, 1, 192, 384, 384, True, False, torch.float32),
-        (sm120, 8, 192, 384, 384, True, True, torch.bfloat16),
-        (sm120, 8, 256, 512, 512, True, True, torch.bfloat16),
-        (sm121, 1, 256, 512, 512, True, True, torch.bfloat16),
-        (sm121, 8, 192, 384, 384, True, True, torch.float16),
+    for target, rows, bs, hidden, inter, var_rows, has_so, split_k, dtype in (
+        (sm120, 1, 64, 256, 256, False, False, 2, torch.bfloat16),
+        (sm120, 4, 128, 256, 256, True, True, 1, torch.float16),
+        (sm120, 1, 192, 384, 384, True, False, 2, torch.float32),
+        (sm120, 8, 192, 384, 384, True, True, 1, torch.bfloat16),
+        (sm120, 1, 256, 512, 512, True, True, 1, torch.bfloat16),
+        (sm120, 8, 256, 512, 512, True, True, 1, torch.bfloat16),
+        (sm121, 1, 256, 512, 512, True, True, 2, torch.bfloat16),
+        (sm121, 8, 192, 384, 384, True, True, 1, torch.float16),
     ):
         compiled = _compile_nvidia_and_assert_clean(
             target,
@@ -6129,10 +6133,10 @@ def test_offline_nvidia_sm12x_trellis_w8a8_fast_paths_and_exclusions() -> None:
             block_size=bs,
             variable_rows=var_rows,
             has_slot_offsets=has_so,
-            split_k=2 if rows == 1 else 1,
+            split_k=split_k,
         )
         assert (w8a8_gemv_keys | {"int8_activate_quant", "weighted_reduce"}).issubset(compiled)
-        assert ("int8_reduce" in compiled) is (rows == 1)
+        assert ("int8_reduce" in compiled) is (split_k > 1)
         assert fp16_keys.isdisjoint(compiled)
         assert gluon_keys.isdisjoint(compiled)
         for name in w8a8_gemv_keys:
@@ -7226,6 +7230,30 @@ def test_gpu_sm120_trellis_w8a8_decode_and_prefill_bit_exact() -> None:
             64,
             64,
             6.0,
+            torch.bfloat16,
+            False,
+            "swiglu",
+        ),
+        (
+            "uniform_onewin_2bpw_bs256",
+            ("uniform", "uniform"),
+            512,
+            256,
+            256,
+            256,
+            2.1,
+            torch.bfloat16,
+            False,
+            "swiglu",
+        ),
+        (
+            "var1d_le4bpw_bs256",
+            ("var1d", "var1d"),
+            768,
+            768,
+            256,
+            256,
+            3.5,
             torch.bfloat16,
             False,
             "swiglu",
