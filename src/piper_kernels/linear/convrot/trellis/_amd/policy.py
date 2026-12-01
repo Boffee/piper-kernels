@@ -6,7 +6,12 @@ from dataclasses import dataclass
 
 import torch
 
-from piper_kernels._triton.targets import GFX120X_ARCHITECTURES, AcceleratorTarget
+from piper_kernels._triton.targets import (
+    GFX120X_ARCHITECTURES,
+    AcceleratorTarget,
+)
+from piper_kernels.linear._splitk import INT8_MIN_SPLITK_WEIGHT_BYTES, select_split_k
+from piper_kernels.trellis._layout import MAX_BLOCK_SIZE, stored_bytes_bounds
 
 from .._policy import (
     TRELLIS_DEFAULT_GEMV_MAX_ROWS,
@@ -19,9 +24,14 @@ from .._policy import (
     trellis_block_m,
 )
 
-RDNA4_GLUON_W8A8_MAX_ROWS = 256
+RDNA4_GLUON_W8A8_MAX_ROWS = 512
 _RDNA4_LARGE_SCRATCH_MIN_ROWS = 256
 _RDNA4_LARGE_SCRATCH_MIN_IN_FEATURES = 8192
+_GLUON_SPLITK_MAX_ROWS = 32
+_GLUON_SPLITK_MIN_IN_FEATURES = 8192
+_GLUON_SPLITK_MIN_BLOCKS_PER_ROW = 8
+_GLUON_SPLITK_TARGET_WARPS_PER_SM = 16
+_GLUON_SPLITK_MAX = 4
 
 
 @dataclass(frozen=True, slots=True)
@@ -59,6 +69,7 @@ def select_fp16_gemv_schedule(
         or in_features % block_size != 0
         or (not variable_rows and (bytes_per_block <= 0 or bytes_per_block % 4 != 0))
         or rows * (in_features // 2) >= 2**31
+        or (rows + min(rows, 4) - 1) // min(rows, 4) > 65535
     ):
         return None
     block_m = min(rows, 4)
@@ -74,12 +85,52 @@ def select_fp16_gemv_schedule(
 
 @dataclass(frozen=True, slots=True)
 class Rdna4GluonW8A8Schedule:
-    """Resolved RDNA4 1-stage Gluon LDS W8A8 WMMA launch configuration."""
+    """Resolved RDNA4 Gluon LDS W8A8 WMMA launch configuration."""
 
     block_m: int
     block_n: int
     warps_m: int
     num_warps: int
+    block_k: int = 64
+    split_k: int = 1
+    group_m: int = 0
+    b_threads_m: int = 2
+    decode_pos: int = 0
+    evict_b: bool = False
+
+
+def _resolve_gluon_w8a8_tile(
+    rows: int, block_size: int
+) -> tuple[int, int, int, int, int, int, int, bool, int]:
+    """Resolve RDNA4 Gluon W8A8 tile, warp, decode position, eviction, and L2 swizzle config."""
+    div128 = block_size % 128 == 0
+    if rows <= 16:
+        cfg = (
+            (16, 32, 1, 4, block_size, 1, 0, True, 0)
+            if block_size in (128, 256)
+            else (16, 64, 1, 4, 64, 2, 0, True, 0)
+        )
+    elif rows <= 32:
+        cfg = (
+            (32, 32, 2, 4, 256, 1, 0, True, 0)
+            if block_size == 256
+            else (
+                (32, 64, 2, 8, 128, 2, 0, True, 0)
+                if block_size == 128
+                else (32, 64, 2, 4, 64, 2, 0, True, 0)
+            )
+        )
+    elif rows <= 64:
+        cfg = (64, 64, 4, 8, 128 if div128 else 64, 2, 0, True, 0)
+    elif rows <= 128:
+        cfg = (128, 64, 4, 8, 128 if div128 else 64, 2, 0 if div128 else 1, False, 4)
+    elif rows <= 256:
+        cfg = (
+            (256, 64, 8, 16, 128, 2, 0, False, 4) if div128 else (256, 64, 4, 8, 64, 2, 1, False, 4)
+        )
+    else:
+        cfg = (512, 128, 16, 32, 64, 2, 1, False, 4)
+    return cfg
 
 
 def select_gluon_w8a8_schedule(
@@ -91,35 +142,88 @@ def select_gluon_w8a8_schedule(
     block_size: int,
     bytes_per_block: int,
     variable_rows: bool,
+    num_sms: int = 32,
+    stream_bytes: int | None = None,
 ) -> Rdna4GluonW8A8Schedule | None:
     """Select the fused RDNA4 Gluon LDS W8A8 WMMA schedule when eligible."""
     if (
         not target.is_hip_architecture(*GFX120X_ARCHITECTURES)
         or not TRELLIS_DEFAULT_GEMV_MAX_ROWS < rows <= RDNA4_GLUON_W8A8_MAX_ROWS
-        or variable_rows
         or block_size <= 0
+        or block_size > MAX_BLOCK_SIZE
         or block_size % 64 != 0
-        or bytes_per_block <= 0
-        or bytes_per_block % 4 != 0
         or out_features <= 0
         or in_features <= 0
         or in_features % block_size != 0
-    ):
-        return None
-    blocks_per_row = in_features // block_size
-    if (
-        out_features * blocks_per_row * bytes_per_block >= 2**31
         or rows * in_features >= 2**31
         or rows * out_features >= 2**31
     ):
         return None
-    if rows <= 16:
-        return Rdna4GluonW8A8Schedule(block_m=16, block_n=64, warps_m=1, num_warps=4)
-    if rows <= 32:
-        return Rdna4GluonW8A8Schedule(block_m=32, block_n=64, warps_m=2, num_warps=4)
-    if rows <= 64:
-        return Rdna4GluonW8A8Schedule(block_m=64, block_n=64, warps_m=4, num_warps=8)
-    return Rdna4GluonW8A8Schedule(block_m=128, block_n=64, warps_m=4, num_warps=8)
+    blocks_per_row = in_features // block_size
+    if variable_rows:
+        min_stored, _ = stored_bytes_bounds(block_size)
+        min_bytes = out_features * blocks_per_row * min_stored
+        if stream_bytes is not None:
+            if stream_bytes < min_bytes or stream_bytes % 4 != 0 or stream_bytes >= 2**31:
+                return None
+            weight_bytes = stream_bytes
+        else:
+            effective_bytes = ((4 * block_size + 31) // 32) * 4 + 4
+            weight_bytes = out_features * blocks_per_row * effective_bytes
+    else:
+        if bytes_per_block <= 0 or bytes_per_block % 4 != 0:
+            return None
+        weight_bytes = out_features * blocks_per_row * bytes_per_block
+    if weight_bytes >= 2**31:
+        return None
+
+    (
+        block_m,
+        block_n,
+        warps_m,
+        num_warps,
+        block_k,
+        b_threads_m,
+        decode_pos,
+        evict_b,
+        group_m,
+    ) = _resolve_gluon_w8a8_tile(rows, block_size)
+
+    output_tiles = ((rows + block_m - 1) // block_m) * ((out_features + block_n - 1) // block_n)
+    split_k = (
+        select_split_k(
+            num_sms,
+            output_tiles=output_tiles,
+            k_tiles=blocks_per_row,
+            weight_bytes=weight_bytes,
+            min_weight_bytes=INT8_MIN_SPLITK_WEIGHT_BYTES,
+            max_split_k=_GLUON_SPLITK_MAX,
+            cta_multiplier=_GLUON_SPLITK_TARGET_WARPS_PER_SM // num_warps,
+            min_k_tiles=_GLUON_SPLITK_MIN_BLOCKS_PER_ROW,
+            min_tiles_per_split=4,
+            round_up=True,
+        )
+        if (
+            rows <= _GLUON_SPLITK_MAX_ROWS
+            and num_sms > 0
+            and in_features >= _GLUON_SPLITK_MIN_IN_FEATURES
+        )
+        else 1
+    )
+    if split_k > 1:
+        group_m = 0
+    return Rdna4GluonW8A8Schedule(
+        block_m=block_m,
+        block_n=block_n,
+        warps_m=warps_m,
+        num_warps=num_warps,
+        block_k=block_k,
+        split_k=split_k,
+        group_m=group_m,
+        b_threads_m=b_threads_m,
+        decode_pos=decode_pos,
+        evict_b=evict_b,
+    )
 
 
 def w8a8_scratch_budget(target: AcceleratorTarget, rows: int, in_features: int) -> int:

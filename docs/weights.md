@@ -174,7 +174,7 @@ renormalization and transposed weights raise `NotImplementedError`.
 `up_gate_qdata`, `up_gate_scale`, `down_qdata`, `down_scale`, optional per-slot `float32` NVFP4
 global scales (`[num_slots]`, `[num_slots, 1]`, or `[num_slots, 1, 1]`), and for ConvRot Trellis
 the per-block UE4M4 scales (`up_gate_block_scales`, `down_block_scales`), independent projection block
-sizes (`up_gate_block_size`, `down_block_size`), and optional variable-row metadata (`row_widths`,
+sizes (`up_gate_block_size`, `down_block_size`), and optional variable-row metadata (`row_offsets`,
 `slot_offsets`), so runtimes can wrap resident slabs or staging buffers zero-copy with
 `MoEWeights.from_quantized`.
 
@@ -199,25 +199,25 @@ ConvRot Trellis (`"convrot_trellis"`) slabs store `uint8` UE4M4 pre-scaled block
 `[num_slots, out, 1]`), `group_size` in `{16, 64, 256}`, widths divisible by `block_size` (16..256,
 multiple of 16) and at most `131_071`, and three 4-byte-aligned bitstream layouts independently per projection:
 
-- Uniform 4-D: `uint8 [num_slots, out, in / block_size, bytes_per_block]` (`row_widths=None`,
+- Uniform 4-D: `uint8 [num_slots, out, in / block_size, bytes_per_block]` (`row_offsets=None`,
   `slot_offsets=None`).
-- Variable-row 2-D: `uint8 [num_slots, slot_bytes]` with `row_widths: uint8 [num_slots, out]` and
+- Variable-row 2-D: `uint8 [num_slots, slot_bytes]` with `row_offsets: int32 [num_slots, out + 1]` and
   `slot_offsets=None` (per-slot uniform stride for CPU-offloaded slot swapping).
-- Variable-row 1-D: `uint8 [total_bytes]` with `row_widths: uint8 [num_slots, out]` and
+- Variable-row 1-D: `uint8 [total_bytes]` with `row_offsets: int32 [num_slots, out + 1]` and
   `slot_offsets: int64 [num_slots]` (packed resident/wave slab with arbitrary per-slot byte offsets).
 
 Caller preconditions (not checked via host readbacks when wrapping or dispatching): all 256
-UE4M4 `block_scales` bytes are finite non-negative multipliers, each variable-row width
-must be a multiple of 4 in `[⌈2·block_size / 32⌉·4 + 4, ⌊6·block_size / 32⌋·4 + 4]`
-(including 4 trailing wrap guard bytes), each slot's `(in / block_size) · sum(row_widths[s])`
-must fit within `slot_bytes` (2-D) or
+UE4M4 `block_scales` bytes are finite non-negative multipliers, `row_offsets[:, 0] == 0`, each
+variable-row width `row_offsets[s, r + 1] - row_offsets[s, r]` must be a multiple of 4 in
+`[⌈2·block_size / 32⌉·4 + 4, ⌊6·block_size / 32⌋·4 + 4]` (including 4 trailing wrap guard bytes),
+each slot's `(in / block_size) · row_offsets[s, out]` must fit within `slot_bytes` (2-D) or
 `qdata.numel() - slot_offsets[s]` (1-D), and `slot_offsets` must be non-negative and within
 `qdata.numel()`. At runtime, single-token, small-batch, and non-INT8 GPUs (such as NVIDIA
 SM75) keep high-precision activations via fused in-register A16 execution with continuous
 block-scaled FP32 accumulation (no per-weight INT8 rounding), while larger prefill batches
 on SM80+ and supported AMD ROCm GPUs skip unrouted slots and match `ConvRotInt8` W8A8
-semantics (decoding directly on supported AMD RDNA4 uniform workloads without separate
-INT8 scratch materialization, or streaming active slots through a bounded prescaled
+semantics (decoding directly on supported AMD RDNA4 uniform and variable-row workloads without
+separate INT8 scratch materialization, or streaming active slots through a bounded prescaled
 rounded INT8 scratch workspace otherwise).
 
 ```python
@@ -444,11 +444,13 @@ unrotated second-moment matrix or a reusable `TrellisHessian.from_hessian(hessia
 group_size=...)`) and `hessian_damping` (default `0.1` for raw tensors) for
 Hessian-aware Block-LDLQ encoding, and `piper_kernels.trellis` exports `TrellisHessian`,
 `TrellisLayout`, `resolve_block_size`, and `resolve_layout`.
-`ConvRotTrellisTensor.from_quantized` and `from_storage` accept optional `row_widths`
-(`uint8 [out]`) with 1-D row-concatenated `bitstreams` (`uint8 [total_bytes]`), where
-valid row widths (`2–6` code bits per weight plus 4 trailing wrap guard bytes, multiples
-of 4 in `[⌈2·block_size / 32⌉·4 + 4, ⌊6·block_size / 32⌋·4 + 4]`) and bitstream capacity
-are caller preconditions (validatable offline on CPU via `validate_cpu_slots`).
+`ConvRotTrellisTensor.from_quantized` and `from_storage` accept optional `row_offsets`
+(`int32 [out + 1]`) with 1-D row-concatenated `bitstreams` (`uint8 [total_bytes]`), where
+non-negative cumulative offsets (`row_offsets[r] - row_offsets[0]`), valid row widths
+(`row_offsets[r + 1] - row_offsets[r]`, `2–6` code bits per weight plus 4 trailing wrap
+guard bytes, multiples of 4 in `[⌈2·block_size / 32⌉·4 + 4, ⌊6·block_size / 32⌋·4 + 4]`),
+and bitstream capacity are caller preconditions (validatable offline on CPU via
+`validate_cpu_slots`).
 `TrellisStorage.from_hp` requires an NVIDIA SM80+ GPU and validates finite input weights
 and raw Hessians. GPU decoding and execution require a supported Triton GPU and support
 prescaled INT8 in-place `ConvRotInt8Tensor` refills via `empty_active` / `transcode_into`;
@@ -458,7 +460,7 @@ see [trellis format details](../src/piper_kernels/trellis/README.md).
 
 `shard_quantized_weight` copies a contiguous untransposed 2-D shard with its own
 packed storage across `ConvRotInt8Tensor`, `PiperNVFP4Tensor`, `ConvRotNVFP4Tensor`,
-`ConvRotTrellisTensor` (both uniform and variable-row `row_widths`, repacking NVFP4
+`ConvRotTrellisTensor` (both uniform and variable-row `row_offsets`, repacking NVFP4
 padding and variable-row `dim=1` bitstreams without dequantizing), and `GgufTensor`
 (`dim=0` only; `dim=1` raises `NotImplementedError` because independent column-shard
 GGUF→INT8 requantization alters row scales and `group_size`):
@@ -471,16 +473,16 @@ from piper_kernels.weights.sharding import (
 
 row_shard = shard_quantized_weight(int8_weight, dim=0, start=0, length=64)
 byte_span = trellis_row_shard_byte_range(
-    row_widths, blocks_per_row=in_features // block_size, start=0, length=64
+    row_offsets, blocks_per_row=in_features // block_size, start=0, length=64
 )
 ```
 
 `dim=0` splits output rows at any nonempty interval (`trellis_row_shard_byte_range`
 returns `ByteRange(offset, length)` inside 1-D variable-row `bitstreams` from
-`row_widths` alone, enabling zero-materialization Direct I/O `Shard(0)` reads; pass
+`row_offsets` alone, enabling zero-materialization Direct I/O `Shard(0)` reads; pass
 `block_size` to also validate 2–6 bpw width bounds). `dim=1` aligns both `start`
 and `length` to ConvRot groups, 16-value NVFP4 blocks, and Trellis `block_size`.
-Variable-row Trellis requires materialized `row_widths` (not `device="meta"`).
+Variable-row Trellis requires materialized `row_offsets` (not `device="meta"`).
 NVFP4 accepts flat/canonical and ordinary/swizzled scales, though execution requires its
 supported layout. Direct narrow/slice
 views and DTensor redistribution are unsupported. For DTensor, install the local
@@ -558,7 +560,7 @@ and `RowSlicePlan` from `piper_kernels.weights`):
   `weight.default_active_type` returns the default active execution class or `None` for
   direct execution as `type(weight)`.
 - `weight.cpu_validated_slots` and `weight.validate_cpu_slots(cpu_slots)` validate
-  host-resident metadata slots (such as variable-row Trellis `row_widths`), and
+  host-resident metadata slots (such as variable-row Trellis `row_offsets`), and
   `weight.row_slice_plan(start, end, cpu_slots=...)` computes contiguous per-slot
   `SlotSpan`s and `from_storage`-compatible metadata for 2-D untransposed row slices
   (including empty intervals and 128-row-aligned swizzled NVFP4; layouts requiring

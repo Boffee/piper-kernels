@@ -309,9 +309,11 @@ def _build_shared_arena_moe_and_kv(
         in_blocks = in_features // block_size
         low_b = ((2 * block_size + 31) // 32) * 4 + 4
         high_b = ((6 * block_size) // 32) * 4 + 4
-        choices = torch.arange(low_b, high_b + 1, 4, dtype=torch.uint8)
+        choices = torch.arange(low_b, high_b + 1, 4, dtype=torch.int32)
         rw = choices[torch.randint(0, choices.numel(), (num_experts, out_dim), generator=gen)]
-        totals = [int(rw[slot].sum().item()) * in_blocks for slot in range(num_experts)]
+        ro = torch.zeros((num_experts, out_dim + 1), dtype=torch.int32)
+        ro[:, 1:] = rw.cumsum(dim=1)
+        totals = [int(ro[slot, -1].item()) * in_blocks for slot in range(num_experts)]
         offsets: list[int] = []
         chunks: list[torch.Tensor] = []
         cursor = 0
@@ -328,12 +330,12 @@ def _build_shared_arena_moe_and_kv(
             torch.cat(chunks),
             bs,
             scale,
-            rw.to(device),
+            ro.to(device),
             torch.tensor(offsets, dtype=torch.int64, device=device),
         )
 
-    up_qd_cpu, up_bs_t, up_sc, up_rw, up_so = _pack_1d_proj(up_out, hidden_size, up_bs)
-    dn_qd_cpu, dn_bs_t, dn_sc, dn_rw, dn_so = _pack_1d_proj(hidden_size, intermediate_size, dn_bs)
+    up_qd_cpu, up_bs_t, up_sc, up_ro, up_so = _pack_1d_proj(up_out, hidden_size, up_bs)
+    dn_qd_cpu, dn_bs_t, dn_sc, dn_ro, dn_so = _pack_1d_proj(hidden_size, intermediate_size, dn_bs)
 
     kv_slot_pair_bytes = 2 * kv_heads * KV_CHUNK_TOKENS * head_dim
     up_bytes = up_qd_cpu.numel()
@@ -371,8 +373,8 @@ def _build_shared_arena_moe_and_kv(
         group_size=64,
         up_gate_block_scales=up_bs_t,
         down_block_scales=dn_bs_t,
-        up_gate_row_widths=up_rw,
-        down_row_widths=dn_rw,
+        up_gate_row_offsets=up_ro,
+        down_row_offsets=dn_ro,
         up_gate_slot_offsets=up_so,
         down_slot_offsets=dn_so,
         up_gate_block_size=up_bs,

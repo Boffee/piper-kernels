@@ -23,11 +23,13 @@ def _sample_trellis_weight(*, variable_rows: bool = False) -> ConvRotTrellisTens
     )
     scale = torch.rand(rows, 1, generator=generator) * 0.05 + 1e-3
     if variable_rows:
-        row_widths = torch.tensor([8, 12, 16, 12, 8, 12, 16, 12], dtype=torch.uint8)
+        widths = torch.tensor([8, 12, 16, 12, 8, 12, 16, 12], dtype=torch.int32)
+        row_offsets = torch.zeros(rows + 1, dtype=torch.int32)
+        row_offsets[1:] = widths.cumsum(0)
         bitstreams = torch.randint(
             0,
             256,
-            (blocks_per_row * int(row_widths.sum().item()),),
+            (blocks_per_row * int(row_offsets[-1].item()),),
             dtype=torch.uint8,
             generator=generator,
         )
@@ -37,7 +39,7 @@ def _sample_trellis_weight(*, variable_rows: bool = False) -> ConvRotTrellisTens
             scale,
             block_size=block_size,
             group_size=group_size,
-            row_widths=row_widths,
+            row_offsets=row_offsets,
         )
     bitstreams = torch.randint(
         0, 256, (rows, blocks_per_row, 12), dtype=torch.uint8, generator=generator

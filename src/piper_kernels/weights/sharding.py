@@ -13,7 +13,7 @@ from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
 from piper_kernels.weights.convrot.trellis.tensor import (
     ConvRotTrellisTensor,
     row_slice_byte_range,
-    validate_row_widths_values,
+    validate_row_offsets_values,
 )
 from piper_kernels.weights.convrot.trellis.tensor import (
     validate_storage as validate_trellis_storage,
@@ -32,55 +32,59 @@ class ByteRange(NamedTuple):
     length: int
 
 
-def _validate_trellis_row_widths(
-    row_widths: torch.Tensor,
+def _validate_trellis_row_offsets(
+    row_offsets: torch.Tensor,
     *,
     block_size: int | None,
     start: int | None = None,
     length: int | None = None,
-) -> torch.Tensor:
-    if not isinstance(row_widths, torch.Tensor):
+) -> tuple[torch.Tensor, torch.Tensor]:
+    if not isinstance(row_offsets, torch.Tensor):
         raise TypeError(
-            f"ConvRot Trellis row_widths must be a torch.Tensor, got {type(row_widths).__name__}"
+            f"ConvRot Trellis row_offsets must be a torch.Tensor, got {type(row_offsets).__name__}"
         )
-    if row_widths.layout is not torch.strided:
-        raise ValueError("ConvRot Trellis row_widths must use strided layout")
-    if row_widths.ndim != 1 or row_widths.dtype is not torch.uint8:
+    if row_offsets.layout is not torch.strided:
+        raise ValueError("ConvRot Trellis row_offsets must use strided layout")
+    if (
+        row_offsets.ndim != 1
+        or row_offsets.dtype is not torch.int32
+        or int(row_offsets.shape[0]) < 1
+    ):
         raise ValueError(
-            "ConvRot Trellis row_widths must be a 1-D uint8 tensor, "
-            f"got {row_widths.dtype} {tuple(row_widths.shape)}"
+            "ConvRot Trellis row_offsets must be a non-empty 1-D int32 tensor, "
+            f"got {row_offsets.dtype} {tuple(row_offsets.shape)}"
         )
+    num_rows = int(row_offsets.shape[0]) - 1
     size = None if block_size is None else validate_block_size(block_size)
     if (
         start is not None
         and length is not None
-        and (start < 0 or length <= 0 or start + length > int(row_widths.shape[0]))
+        and (start < 0 or length <= 0 or start + length > num_rows)
     ):
-        raise ValueError("row shard must be a nonempty partition within row_widths")
-    if row_widths.device.type == "meta" or isinstance(row_widths, FakeTensor):
+        raise ValueError("row shard must be a nonempty partition within row_offsets")
+    if row_offsets.device.type == "meta" or isinstance(row_offsets, FakeTensor):
         raise NotImplementedError(
-            "ConvRot Trellis variable-row byte ranges require materialized row_widths"
+            "ConvRot Trellis variable-row byte ranges require materialized row_offsets"
         )
-    source_widths = (
-        row_widths[: start + length]
+    source_offsets = (
+        row_offsets[: start + length + 1]
         if size is None and start is not None and length is not None
-        else row_widths
+        else row_offsets
     )
-    widths_cpu = source_widths.detach().to(device="cpu", dtype=torch.int64)
-    if size is not None:
-        validate_row_widths_values(widths_cpu, block_size=size)
-    return widths_cpu
+    offsets_cpu = source_offsets.detach().to(device="cpu", dtype=torch.int64)
+    widths_cpu = validate_row_offsets_values(offsets_cpu, block_size=size)
+    return offsets_cpu, widths_cpu
 
 
-def _row_shard_byte_range_from_widths(
-    widths_cpu: torch.Tensor,
+def _row_shard_byte_range_from_offsets(
+    offsets_cpu: torch.Tensor,
     *,
     blocks_per_row: int,
     start: int,
     length: int,
 ) -> ByteRange:
     offset, byte_length = row_slice_byte_range(
-        widths_cpu,
+        offsets_cpu,
         blocks_per_row=blocks_per_row,
         start=start,
         length=length,
@@ -89,7 +93,7 @@ def _row_shard_byte_range_from_widths(
 
 
 def trellis_row_shard_byte_range(
-    row_widths: torch.Tensor,
+    row_offsets: torch.Tensor,
     *,
     blocks_per_row: int,
     start: int,
@@ -106,14 +110,14 @@ def trellis_row_shard_byte_range(
         raise TypeError("blocks_per_row, start, and length must be concrete integers")
     if blocks_per_row <= 0:
         raise ValueError(f"blocks_per_row must be positive, got {blocks_per_row}")
-    widths_cpu = _validate_trellis_row_widths(
-        row_widths,
+    offsets_cpu, _ = _validate_trellis_row_offsets(
+        row_offsets,
         block_size=block_size,
         start=start,
         length=length,
     )
-    return _row_shard_byte_range_from_widths(
-        widths_cpu,
+    return _row_shard_byte_range_from_offsets(
+        offsets_cpu,
         blocks_per_row=blocks_per_row,
         start=start,
         length=length,
@@ -269,7 +273,7 @@ def _trellis_shard(
         weight.block_size,
         weight.group_size,
         weight.dtype,
-        row_widths=weight.row_widths,
+        row_offsets=weight.row_offsets,
         act_per_tensor_scale=weight.act_per_tensor_scale,
         require_contiguous=True,
     )
@@ -281,7 +285,7 @@ def _trellis_shard(
     block_start = start // weight.block_size
     block_length = length // weight.block_size
 
-    if weight.row_widths is None:
+    if weight.row_offsets is None:
         if dim == 0:
             bitstreams = weight.bitstreams.narrow(0, start, length)
             block_scales = weight.block_scales.narrow(0, start, length)
@@ -306,14 +310,14 @@ def _trellis_shard(
 
     blocks_per_row = int(weight.block_scales.shape[1])
     if dim == 0:
-        widths_cpu = _validate_trellis_row_widths(
-            weight.row_widths,
+        offsets_cpu, _ = _validate_trellis_row_offsets(
+            weight.row_offsets,
             block_size=None,
             start=start,
             length=length,
         )
-        byte_range = _row_shard_byte_range_from_widths(
-            widths_cpu,
+        byte_range = _row_shard_byte_range_from_offsets(
+            offsets_cpu,
             blocks_per_row=blocks_per_row,
             start=start,
             length=length,
@@ -321,7 +325,7 @@ def _trellis_shard(
         required_end = byte_range.offset + byte_range.length
         if required_end > weight.bitstreams.numel():
             raise ValueError(
-                "ConvRot Trellis variable-row bitstreams is shorter than row_widths requires: "
+                "ConvRot Trellis variable-row bitstreams is shorter than row_offsets requires: "
                 f"need {required_end} bytes, got {weight.bitstreams.numel()}"
             )
         bitstreams = weight.bitstreams.narrow(0, byte_range.offset, byte_range.length).clone(
@@ -329,13 +333,16 @@ def _trellis_shard(
         )
         block_scales = weight.block_scales.narrow(0, start, length)
         scale = weight.scale.narrow(0, start, length)
-        row_widths = weight.row_widths.narrow(0, start, length)
+        start_offset = int(offsets_cpu[start].item())
+        row_offsets = (weight.row_offsets.narrow(0, start, length + 1) - start_offset).to(
+            torch.int32
+        )
     else:
-        widths_cpu = _validate_trellis_row_widths(weight.row_widths, block_size=None)
-        total_required = int(widths_cpu.sum().item()) * blocks_per_row
+        offsets_cpu, widths_cpu = _validate_trellis_row_offsets(weight.row_offsets, block_size=None)
+        total_required = int((offsets_cpu[-1] - offsets_cpu[0]).item()) * blocks_per_row
         if total_required > weight.bitstreams.numel():
             raise ValueError(
-                "ConvRot Trellis variable-row bitstreams is shorter than row_widths requires: "
+                "ConvRot Trellis variable-row bitstreams is shorter than row_offsets requires: "
                 f"need {total_required} bytes, got {weight.bitstreams.numel()}"
             )
         bitstreams = _gather_variable_row_blocks(
@@ -347,12 +354,12 @@ def _trellis_shard(
         )
         block_scales = weight.block_scales.narrow(1, block_start, block_length)
         scale = weight.scale
-        row_widths = weight.row_widths
+        row_offsets = weight.row_offsets
     tensors = {
         "bitstreams": bitstreams,
         "block_scales": block_scales.clone(memory_format=torch.contiguous_format),
         "scale": scale.clone(memory_format=torch.contiguous_format),
-        "row_widths": row_widths.clone(memory_format=torch.contiguous_format),
+        "row_offsets": row_offsets.clone(memory_format=torch.contiguous_format),
     }
     if weight.act_per_tensor_scale is not None:
         tensors["act_per_tensor_scale"] = weight.act_per_tensor_scale.clone(
@@ -368,9 +375,9 @@ def shard_quantized_weight[Weight: QuantizedWeight](
 
     Accepts contiguous, untransposed 2-D ``ConvRotInt8Tensor``,
     ``PiperNVFP4Tensor``, ``ConvRotNVFP4Tensor``, ``ConvRotTrellisTensor``
-    (uniform and variable-row ``row_widths``), and ``GgufTensor`` (``dim=0`` only)
+    (uniform and variable-row ``row_offsets``), and ``GgufTensor`` (``dim=0`` only)
     weights on CPU or CUDA (variable-row Trellis requires materialized
-    ``row_widths``, not ``meta``). ``dim`` is 0 (output rows) or 1 (input
+    ``row_offsets``, not ``meta``). ``dim`` is 0 (output rows) or 1 (input
     channels), with negative dimensions also accepted. ``start`` must be
     nonnegative and ``length`` positive. Input partitions must align to NVFP4's
     16-value blocks, Trellis's ``block_size``, and ConvRot groups. NVFP4 accepts

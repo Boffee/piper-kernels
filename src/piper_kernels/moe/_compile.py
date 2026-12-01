@@ -748,13 +748,12 @@ def _compile_trellis_prefill(
         },
         overrides={
             "qdata": "*i8",
-            "row_widths": _opt_ptr(cfg.variable_rows, "*u8"),
             "row_offsets": _opt_ptr(cfg.variable_rows, "*i32"),
             "slot_offsets_ptr": _opt_ptr(cfg.has_slot_offsets, "*i64"),
         },
         options={"num_warps": num_warps},
     )
-    if cfg.accel.is_amd_hip and not cfg.variable_rows:
+    if cfg.accel.is_amd_hip:
         from ._amd import gluon as _amd_gluon  # noqa: PLC0415
         from ._amd import policy as _amd_policy  # noqa: PLC0415
 
@@ -778,10 +777,10 @@ def _compile_trellis_prefill(
             up_gate_out=cfg.up_gate_out,
             up_block_size=cfg.block_size,
             down_block_size=cfg.block_size,
-            up_bytes_per_block=layout.bytes_per_block,
-            down_bytes_per_block=layout.bytes_per_block,
-            up_variable_rows=False,
-            down_variable_rows=False,
+            up_bytes_per_block=0 if cfg.variable_rows else layout.bytes_per_block,
+            down_bytes_per_block=0 if cfg.variable_rows else layout.bytes_per_block,
+            up_variable_rows=cfg.variable_rows,
+            down_variable_rows=cfg.variable_rows,
         )
         if gluon_plan.bucket_block_m != int8_sched.block_m:
             compiled["bucket_scatter"] = _compile_kernel(
@@ -800,7 +799,6 @@ def _compile_trellis_prefill(
             batched=True,
         )
         if gluon_plan.up_schedule is not None:
-            compiled["gather"] = _compile_prefill_gather(cfg, gather_ty="*i8", is_int8=True)
             compiled["trellis_gluon_w8a8_up"] = _amd_gluon.compile_moe_gluon_w8a8(
                 cfg.target,
                 schedule=gluon_plan.up_schedule,
@@ -810,6 +808,9 @@ def _compile_trellis_prefill(
                 layout=layout,
                 out_dtype=cfg.logical_dtype,
                 expected_tiles=expected_tiles,
+                variable_rows=cfg.variable_rows,
+                has_slot_offsets=cfg.has_slot_offsets,
+                gather_free=True,
                 compile_fn=cfg.compile_fn,
             )
         if gluon_plan.down_schedule is not None:
@@ -822,6 +823,9 @@ def _compile_trellis_prefill(
                 layout=layout,
                 out_dtype=torch.float32,
                 expected_tiles=expected_tiles,
+                variable_rows=cfg.variable_rows,
+                has_slot_offsets=cfg.has_slot_offsets,
+                gather_free=False,
                 compile_fn=cfg.compile_fn,
             )
     return compiled
@@ -848,7 +852,6 @@ def _compile_trellis_decode(
         )
     )
     gemv_ptrs: dict[str, str | None] = {
-        "row_widths_ptr": _opt_ptr(cfg.variable_rows, "*u8"),
         "row_offsets_ptr": _opt_ptr(cfg.variable_rows, "*i32"),
         "slot_offsets_ptr": _opt_ptr(cfg.has_slot_offsets, "*i64"),
         "topk_ids_ptr": _opt_ptr(not batched, "*i64"),
@@ -929,6 +932,12 @@ def _compile_trellis_decode(
             variable_rows=cfg.variable_rows,
         )
         use_fused_pack = cfg.block_size == tile_steps and cfg.block_size >= cfg.group_size
+        fp16_up_tail = (cfg.num_slots * up_slot) % 4 != 0 or (
+            per_slot_2d and (up_slot % 4 != 0 or up_slot < 8)
+        )
+        fp16_dn_tail = (cfg.num_slots * dn_slot) % 4 != 0 or (
+            per_slot_2d and (dn_slot % 4 != 0 or dn_slot < 8)
+        )
         if up_fp16 is not None:
             compiled["trellis_fp16_gemv_up"] = _amd_gemv_fp16.compile_moe_fp16_gemv(
                 cfg.target,
@@ -941,7 +950,7 @@ def _compile_trellis_decode(
                 batched=batched,
                 per_expert_input=False,
                 is_splitk=cfg.is_splitk,
-                has_tail_bytes=up_tail,
+                has_tail_bytes=fp16_up_tail,
                 compile_fn=cfg.compile_fn,
             )
         if up_fp16 is not None and use_fused_pack:
@@ -972,7 +981,7 @@ def _compile_trellis_decode(
                 batched=batched,
                 per_expert_input=True,
                 is_splitk=True,
-                has_tail_bytes=dn_tail,
+                has_tail_bytes=fp16_dn_tail,
                 compile_fn=cfg.compile_fn,
             )
             if use_fused_pack:
@@ -1008,8 +1017,7 @@ def _dispatch_compile(cfg: _CompileConfig) -> dict[str, triton.compiler.Compiled
         logical_elem_bytes=cfg.logical_dtype.itemsize,
         group_size=cfg.group_size,
         is_nvfp4_w4a4=is_nvfp4_w4a4,
-        gather_up=(is_trellis and cfg.accel.is_amd_hip and not cfg.variable_rows)
-        or not has_int8_backend,
+        gather_up=not has_int8_backend,
     )
     regime, chunk_rows = _schedule.select_moe_execution_regime(cfg.rows, cfg.top_k, bytes_per_pair)
 

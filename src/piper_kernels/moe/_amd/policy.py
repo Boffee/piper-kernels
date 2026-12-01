@@ -7,6 +7,7 @@ from dataclasses import dataclass
 import torch
 
 from piper_kernels._triton.targets import GFX120X_ARCHITECTURES, AcceleratorTarget
+from piper_kernels.trellis._layout import MAX_BLOCK_SIZE, stored_bytes_bounds
 
 from .._schedule import (
     TRELLIS_GEMV_BATCH_BLOCK_M,
@@ -21,7 +22,7 @@ from .._schedule import (
 
 RDNA4_INT8_PREFILL_SPARSE_MAX_AVG_M = 64
 RDNA4_INT8_PREFILL_MID_MAX_AVG_M = 144
-RDNA4_MOE_GLUON_W8A8_MAX_AVG_M = 192
+RDNA4_MOE_GLUON_W8A8_MAX_AVG_M = 512
 
 
 @dataclass(frozen=True, slots=True)
@@ -35,12 +36,16 @@ class Rdna4MoeFp16GemvSchedule:
 
 @dataclass(frozen=True, slots=True)
 class Rdna4MoeGluonW8A8Schedule:
-    """Resolved RDNA4 1-stage Gluon LDS W8A8 WMMA MoE grouped GEMM configuration."""
+    """Resolved RDNA4 Gluon LDS W8A8 WMMA MoE grouped GEMM configuration."""
 
     block_m: int
     block_n: int
     warps_m: int
     num_warps: int
+    block_k: int = 64
+    b_threads_m: int = 2
+    decode_pos: int = 0
+    evict_b: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -183,12 +188,42 @@ def select_trellis_fp16_gemv_schedule(
     )
 
 
-_GLUON_W8A8_TIERS: dict[int, Rdna4MoeGluonW8A8Schedule] = {
-    16: Rdna4MoeGluonW8A8Schedule(block_m=16, block_n=64, warps_m=1, num_warps=4),
-    32: Rdna4MoeGluonW8A8Schedule(block_m=32, block_n=64, warps_m=2, num_warps=4),
-    64: Rdna4MoeGluonW8A8Schedule(block_m=64, block_n=128, warps_m=2, num_warps=8),
-    128: Rdna4MoeGluonW8A8Schedule(block_m=128, block_n=128, warps_m=4, num_warps=8),
-}
+def _resolve_gluon_w8a8_tier(tier: int, block_size: int) -> Rdna4MoeGluonW8A8Schedule | None:
+    """Resolve RDNA4 Gluon W8A8 MoE tile, K-chunk, and cache policy for ``(tier, block_size)``."""
+    div128 = block_size % 128 == 0
+    if tier == 16:
+        cfg = (
+            (16, 32, 1, 4, block_size, 1, 0)
+            if block_size in (128, 256)
+            else (16, 64, 1, 4, 64, 2, 0)
+        )
+    elif tier == 32:
+        cfg = (
+            (32, 32, 2, 4, 256, 1, 0)
+            if block_size == 256
+            else ((32, 64, 2, 8, 128, 2, 0) if block_size == 128 else (32, 64, 2, 4, 64, 2, 0))
+        )
+    elif tier == 64:
+        cfg = (64, 64, 4, 8, 128 if div128 else 64, 2, 0)
+    elif tier == 128:
+        cfg = (128, 64, 4, 8, 128 if div128 else 64, 2, 0 if div128 else 1)
+    elif tier == 256:
+        cfg = (256, 64, 4, 8, 64, 2, 1)
+    elif tier == 512:
+        cfg = (512, 128, 16, 32, 64, 2, 1)
+    else:
+        return None
+    block_m, block_n, warps_m, num_warps, block_k, b_threads_m, decode_pos = cfg
+    return Rdna4MoeGluonW8A8Schedule(
+        block_m=block_m,
+        block_n=block_n,
+        warps_m=warps_m,
+        num_warps=num_warps,
+        block_k=block_k,
+        b_threads_m=b_threads_m,
+        decode_pos=decode_pos,
+        evict_b=True,
+    )
 
 
 def select_trellis_gluon_w8a8_schedule(  # noqa: PLR0913 - mirrors MoE prefill eligibility inputs
@@ -204,29 +239,35 @@ def select_trellis_gluon_w8a8_schedule(  # noqa: PLR0913 - mirrors MoE prefill e
     bytes_per_block: int,
     variable_rows: bool,
     bucket_block_m: int | None = None,
+    stream_bytes: int | None = None,
 ) -> Rdna4MoeGluonW8A8Schedule | None:
     """Select the fused RDNA4 Gluon LDS W8A8 MoE WMMA schedule when eligible."""
+    num_pairs = chunk_rows * top_k
     if (
         not target.is_hip_architecture(*GFX120X_ARCHITECTURES)
-        or variable_rows
         or block_size <= 0
+        or block_size > MAX_BLOCK_SIZE
         or block_size % 64 != 0
-        or bytes_per_block <= 0
-        or bytes_per_block % 4 != 0
         or out_features <= 0
         or in_features <= 0
         or in_features % block_size != 0
         or num_slots <= 0
         or chunk_rows <= 0
         or top_k <= 0
+        or num_pairs * in_features >= 2**31
+        or num_pairs * out_features >= 2**31
     ):
         return None
     blocks_per_row = in_features // block_size
-    num_pairs = chunk_rows * top_k
-    if (
-        out_features * blocks_per_row * bytes_per_block >= 2**31
-        or num_pairs * in_features >= 2**31
-        or num_pairs * out_features >= 2**31
+    if variable_rows:
+        min_stored, _ = stored_bytes_bounds(block_size)
+        min_bytes = out_features * blocks_per_row * min_stored
+        if stream_bytes is not None and (stream_bytes < min_bytes or stream_bytes >= 2**33):
+            return None
+    elif (
+        bytes_per_block <= 0
+        or bytes_per_block % 4 != 0
+        or out_features * blocks_per_row * bytes_per_block >= 2**31
     ):
         return None
     eff_slots = min(num_slots, active_slots_hint) if active_slots_hint > 0 else num_slots
@@ -235,9 +276,17 @@ def select_trellis_gluon_w8a8_schedule(  # noqa: PLR0913 - mirrors MoE prefill e
         return None
 
     if bucket_block_m is not None:
-        return _GLUON_W8A8_TIERS.get(bucket_block_m)
-    tier = 16 if avg_m <= 16 else (32 if avg_m <= 32 else (64 if avg_m <= 64 else 128))
-    return _GLUON_W8A8_TIERS[tier]
+        return _resolve_gluon_w8a8_tier(bucket_block_m, block_size)
+    tier = (
+        16
+        if avg_m <= 16
+        else (
+            32
+            if avg_m <= 32
+            else (64 if avg_m <= 64 else (128 if avg_m <= 128 else (256 if avg_m <= 256 else 512)))
+        )
+    )
+    return _resolve_gluon_w8a8_tier(tier, block_size)
 
 
 def select_trellis_gluon_prefill_pair(  # noqa: PLR0913 - pairs up/down prefill eligibility
@@ -259,6 +308,8 @@ def select_trellis_gluon_prefill_pair(  # noqa: PLR0913 - pairs up/down prefill 
     down_variable_rows: bool,
     up_eligible: bool = True,
     down_eligible: bool = True,
+    up_stream_bytes: int | None = None,
+    down_stream_bytes: int | None = None,
 ) -> Rdna4MoeGluonPrefillPlan:
     """Resolve aligned RDNA4 Gluon W8A8 schedules and bucket tile height for one chunk."""
     up_gluon = (
@@ -273,6 +324,7 @@ def select_trellis_gluon_prefill_pair(  # noqa: PLR0913 - pairs up/down prefill 
             block_size=up_block_size,
             bytes_per_block=up_bytes_per_block,
             variable_rows=up_variable_rows,
+            stream_bytes=up_stream_bytes,
         )
         if up_eligible
         else None
@@ -289,6 +341,7 @@ def select_trellis_gluon_prefill_pair(  # noqa: PLR0913 - pairs up/down prefill 
             block_size=down_block_size,
             bytes_per_block=down_bytes_per_block,
             variable_rows=down_variable_rows,
+            stream_bytes=down_stream_bytes,
         )
         if down_eligible
         else None
@@ -312,6 +365,7 @@ def select_trellis_gluon_prefill_pair(  # noqa: PLR0913 - pairs up/down prefill 
             bytes_per_block=up_bytes_per_block,
             variable_rows=up_variable_rows,
             bucket_block_m=fallback_block_m,
+            stream_bytes=up_stream_bytes,
         )
         if up_gluon is not None
         else None
@@ -329,6 +383,7 @@ def select_trellis_gluon_prefill_pair(  # noqa: PLR0913 - pairs up/down prefill 
             bytes_per_block=down_bytes_per_block,
             variable_rows=down_variable_rows,
             bucket_block_m=fallback_block_m,
+            stream_bytes=down_stream_bytes,
         )
         if dn_gluon is not None
         else None

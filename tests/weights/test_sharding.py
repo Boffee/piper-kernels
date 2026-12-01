@@ -82,14 +82,16 @@ def _trellis_weight(
     )
     scale = torch.rand(rows, 1, generator=generator) * 0.02 + 0.005
     if variable_rows:
-        row_widths = torch.tensor(
+        widths_t = torch.tensor(
             [widths[idx % len(widths)] for idx in range(rows)],
-            dtype=torch.uint8,
+            dtype=torch.int32,
         )
-        total_bytes = blocks_per_row * int(row_widths.sum().item()) + extra_tail_bytes
+        row_offsets = torch.zeros(rows + 1, dtype=torch.int32)
+        row_offsets[1:] = widths_t.cumsum(0)
+        total_bytes = blocks_per_row * int(row_offsets[-1].item()) + extra_tail_bytes
         bitstreams = torch.randint(0, 256, (total_bytes,), dtype=torch.uint8, generator=generator)
     else:
-        row_widths = None
+        row_offsets = None
         bytes_per_block = widths[0]
         bitstreams = torch.randint(
             0, 256, (rows, blocks_per_row, bytes_per_block), dtype=torch.uint8, generator=generator
@@ -101,7 +103,7 @@ def _trellis_weight(
         block_size=block_size,
         group_size=group_size,
         logical_dtype=dtype,
-        row_widths=row_widths,
+        row_offsets=row_offsets,
     )
     return weight if device == "cpu" else weight.to(device)
 
@@ -418,12 +420,12 @@ def test_trellis_row_shard_byte_range_and_validation():
         widths=(20, 24, 28, 36, 52),
         extra_tail_bytes=11,
     )
-    assert full.row_widths is not None
+    assert full.row_offsets is not None
     blocks_per_row = full.shape[1] // full.block_size
     expected_full = full.dequantize(torch.float32)
 
     span = trellis_row_shard_byte_range(
-        full.row_widths,
+        full.row_offsets,
         blocks_per_row=blocks_per_row,
         start=2,
         length=5,
@@ -435,68 +437,78 @@ def test_trellis_row_shard_byte_range_and_validation():
 
     _, metadata = full.as_storage()
     # Reconstruct the row shard from only the sliced byte span (simulated FileSlice read).
+    shard_offsets = (full.row_offsets[2:8] - full.row_offsets[2]).to(torch.int32).clone()
     file_slice_weight = ConvRotTrellisTensor.from_storage(
         {
             "bitstreams": full.bitstreams[offset : offset + byte_len].clone(),
             "block_scales": full.block_scales[2:7].clone(),
             "scale": full.scale[2:7].clone(),
-            "row_widths": full.row_widths[2:7].clone(),
+            "row_offsets": shard_offsets,
         },
         metadata,
     )
     torch.testing.assert_close(file_slice_weight.dequantize(torch.float32), expected_full[2:7])
     assert trellis_row_shard_byte_range(
-        full.row_widths, blocks_per_row=blocks_per_row, start=0, length=10
-    ) == ByteRange(0, blocks_per_row * int(full.row_widths.sum().item()))
-    strided_widths = torch.stack((full.row_widths, full.row_widths), dim=1)[:, 0]
+        full.row_offsets, blocks_per_row=blocks_per_row, start=0, length=10
+    ) == ByteRange(0, blocks_per_row * int(full.row_offsets[-1].item()))
+    strided_offsets = torch.stack((full.row_offsets, full.row_offsets), dim=1)[:, 0]
     assert trellis_row_shard_byte_range(
-        strided_widths,
+        strided_offsets,
         blocks_per_row=blocks_per_row,
         start=2,
         length=5,
         block_size=full.block_size,
     ) == ByteRange(offset, byte_len)
 
-    for bad_widths, err, msg in (
-        ([18, 22], TypeError, "row_widths must be a torch.Tensor"),
-        (torch.tensor([18, 22], dtype=torch.int32), ValueError, "1-D uint8 tensor"),
-        (torch.tensor([[20, 24]], dtype=torch.uint8), ValueError, "1-D uint8 tensor"),
-        (torch.tensor([16, 24], dtype=torch.uint8), ValueError, "variable-row widths"),
-        (torch.tensor([20, 56], dtype=torch.uint8), ValueError, "variable-row widths"),
-        (torch.tensor([22, 24], dtype=torch.uint8), ValueError, "variable-row widths"),
+    for bad_offsets, err, msg in (
+        ([0, 20, 44], TypeError, "row_offsets must be a torch.Tensor"),
+        (torch.tensor([0, 20, 44], dtype=torch.uint8), ValueError, "1-D int32 tensor"),
+        (torch.tensor([[0, 20, 44]], dtype=torch.int32), ValueError, "1-D int32 tensor"),
+        (torch.tensor([-4, 20, 44], dtype=torch.int32), ValueError, "non-negative"),
+        (torch.tensor([0, 24, 20], dtype=torch.int32), ValueError, "variable-row widths"),
+        (torch.tensor([0, 16, 40], dtype=torch.int32), ValueError, "variable-row widths"),
+        (torch.tensor([0, 20, 76], dtype=torch.int32), ValueError, "variable-row widths"),
+        (torch.tensor([0, 22, 46], dtype=torch.int32), ValueError, "variable-row widths"),
         (
-            torch.empty((4,), dtype=torch.uint8, device="meta"),
+            torch.empty((5,), dtype=torch.int32, device="meta"),
             NotImplementedError,
             "materialized",
         ),
     ):
         with pytest.raises(err, match=msg):
             trellis_row_shard_byte_range(
-                bad_widths,  # type: ignore[arg-type]
+                bad_offsets,  # type: ignore[arg-type]
                 blocks_per_row=blocks_per_row,
                 start=0,
                 length=1,
                 block_size=64,
             )
+    with pytest.raises(ValueError, match="non-decreasing"):
+        trellis_row_shard_byte_range(
+            torch.tensor([0, 24, 20], dtype=torch.int32),
+            blocks_per_row=blocks_per_row,
+            start=0,
+            length=2,
+        )
     with pytest.raises(TypeError, match="concrete integers"):
         trellis_row_shard_byte_range(
-            full.row_widths,
+            full.row_offsets,
             blocks_per_row=True,
             start=0,
             length=1,  # type: ignore[arg-type]
         )
     for kw, msg in (
         ({"blocks_per_row": 0, "start": 0, "length": 1}, "blocks_per_row must be positive"),
-        ({"blocks_per_row": blocks_per_row, "start": -1, "length": 2}, "within row_widths"),
-        ({"blocks_per_row": blocks_per_row, "start": 0, "length": 0}, "within row_widths"),
-        ({"blocks_per_row": blocks_per_row, "start": 8, "length": 4}, "within row_widths"),
+        ({"blocks_per_row": blocks_per_row, "start": -1, "length": 2}, "within row_offsets"),
+        ({"blocks_per_row": blocks_per_row, "start": 0, "length": 0}, "within row_offsets"),
+        ({"blocks_per_row": blocks_per_row, "start": 8, "length": 4}, "within row_offsets"),
         (
             {"blocks_per_row": blocks_per_row, "start": 0, "length": 2, "block_size": 512},
             "16 to 256",
         ),
     ):
         with pytest.raises(ValueError, match=msg):
-            trellis_row_shard_byte_range(full.row_widths, **kw)
+            trellis_row_shard_byte_range(full.row_offsets, **kw)
 
 
 def test_trellis_sharding_boundary_rejections_and_meta():
@@ -511,9 +523,9 @@ def test_trellis_sharding_boundary_rejections_and_meta():
     _, metadata = full.as_storage()
 
     with FakeTensorMode():
-        fake_widths = torch.ones((4,), dtype=torch.uint8)
+        fake_offsets = torch.arange(5, dtype=torch.int32) * 20
         with pytest.raises(NotImplementedError, match="materialized"):
-            trellis_row_shard_byte_range(fake_widths, blocks_per_row=4, start=0, length=2)
+            trellis_row_shard_byte_range(fake_offsets, blocks_per_row=4, start=0, length=2)
 
     truncated = ConvRotTrellisTensor.from_quantized(
         full.bitstreams[:-15].clone(),
@@ -521,11 +533,11 @@ def test_trellis_sharding_boundary_rejections_and_meta():
         full.scale,
         block_size=full.block_size,
         group_size=full.group_size,
-        row_widths=full.row_widths,
+        row_offsets=full.row_offsets,
     )
-    with pytest.raises(ValueError, match="shorter than row_widths requires"):
+    with pytest.raises(ValueError, match="shorter than row_offsets requires"):
         shard_quantized_weight(truncated, dim=0, start=6, length=2)
-    with pytest.raises(ValueError, match="shorter than row_widths requires"):
+    with pytest.raises(ValueError, match="shorter than row_offsets requires"):
         shard_quantized_weight(truncated, dim=1, start=0, length=128)
     with pytest.raises(NotImplementedError, match="transposed"):
         shard_quantized_weight(full.t(), dim=0, start=0, length=2)
@@ -540,13 +552,13 @@ def test_trellis_sharding_boundary_rejections_and_meta():
     )
     assert shard_quantized_weight(out_of_range, dim=0, start=1, length=2).shape == (2, 256)
     assert shard_quantized_weight(out_of_range, dim=1, start=64, length=128).shape == (4, 128)
-    assert out_of_range.row_widths is not None
+    assert out_of_range.row_offsets is not None
     assert trellis_row_shard_byte_range(
-        out_of_range.row_widths, blocks_per_row=4, start=1, length=2
+        out_of_range.row_offsets, blocks_per_row=4, start=1, length=2
     ) == ByteRange(4, 12)
     with pytest.raises(ValueError, match="variable-row widths"):
         trellis_row_shard_byte_range(
-            out_of_range.row_widths, blocks_per_row=4, start=1, length=2, block_size=64
+            out_of_range.row_offsets, blocks_per_row=4, start=1, length=2, block_size=64
         )
 
     noncontig_var = _trellis_weight(
@@ -656,12 +668,12 @@ def test_cuda_variable_row_trellis_multichunk_dim1_shard():
         device="cuda",
         seed=211,
     )
-    assert full.row_widths is not None
+    assert full.row_offsets is not None
     span = trellis_row_shard_byte_range(
-        full.row_widths, blocks_per_row=128, start=256, length=512, block_size=64
+        full.row_offsets, blocks_per_row=128, start=256, length=512, block_size=64
     )
     assert span == trellis_row_shard_byte_range(
-        full.row_widths.cpu(), blocks_per_row=128, start=256, length=512, block_size=64
+        full.row_offsets.cpu(), blocks_per_row=128, start=256, length=512, block_size=64
     )
     row_shard = shard_quantized_weight(full, dim=0, start=256, length=512)
     assert torch.equal(
@@ -706,7 +718,7 @@ def test_trellis_shard_preserves_and_clones_act_per_tensor_scale(variable_rows, 
         block_size=base.block_size,
         group_size=base.group_size,
         logical_dtype=base.dtype,
-        row_widths=base.row_widths,
+        row_offsets=base.row_offsets,
         act_per_tensor_scale=act_scale,
     )
     length = full.shape[dim] // 2

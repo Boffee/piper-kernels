@@ -36,16 +36,16 @@ stored for ConvRot INT8 already. Because each tensor's rate comes from its own
 shape, rates can differ between tensors.
 
 `ConvRotTrellisTensor.from_quantized` and `from_storage` also accept a variable-row
-layout via `row_widths`
-(`uint8 [out]`): `bitstreams` becomes 1-D `uint8 [total_bytes]`, storing each row
-`r`'s `in / T` blocks of `row_widths[r]` stored bytes back-to-back with row byte
-offsets `(in / T) · prefix_sum(row_widths)`. Each row width must be a multiple of 4 in
-`[⌈2·T / 32⌉·4 + 4, ⌊6·T / 32⌋·4 + 4]` and `(in / T) · sum(row_widths)` must fit within
-`bitstreams.numel()`; both are caller preconditions (no host readback or
-synchronization at decode time). `"convrot_trellis"` MoE 2-D and 1-D
-variable-row slabs follow the same per-slot `row_widths` bounds and require
-non-negative `slot_offsets` whose per-slot ranges fit within
-`bitstreams.numel()`.
+layout via `row_offsets` (`int32 [out + 1]`): `bitstreams` becomes 1-D `uint8 [total_bytes]`,
+storing each row `r`'s `in / T` blocks of `width_r = row_offsets[r + 1] - row_offsets[r]`
+stored bytes back-to-back starting at byte `(in / T) · (row_offsets[r] - row_offsets[0])`.
+`row_offsets` must be non-negative and non-decreasing, each row width must be a multiple of
+4 in `[⌈2·T / 32⌉·4 + 4, ⌊6·T / 32⌋·4 + 4]`, and
+`(in / T) · (row_offsets[out] - row_offsets[0])` must fit within `bitstreams.numel()`; these
+are caller preconditions (no host readback or synchronization at decode time).
+`"convrot_trellis"` MoE 2-D and 1-D variable-row slabs follow the same per-slot
+`row_offsets` (`int32 [num_slots, out + 1]`) bounds and require non-negative `slot_offsets`
+whose per-slot ranges fit within `bitstreams.numel()`.
 
 `piper_kernels.trellis` exports `TrellisHessian`, `TrellisLayout`, `resolve_block_size`,
 and `resolve_layout` alongside `TrellisStorage`.
@@ -97,15 +97,15 @@ and bytes `[code_bytes, code_bytes + 3]` duplicate bytes `[0, 3]` so every
      `q_t = clamp(round_half_even(fp32(n_t) · fp32(M_b)), -127, 127)` in
      the rotated basis, as for any ConvRot INT8 weight. On eligible uniform NVIDIA
      SM12x workloads (`M = 5..256` with `block_size == 256` and `M = 5..128` with
-     `block_size` in `(64, 128, 192)`) and eligible uniform AMD RDNA4
-     workloads (`M = 5..256` in linear or `avg_m <= 192` in MoE prefill,
-     `block_size % 64 == 0`), fused Gluon W8A8 tensor-core kernels decode directly
-     into shared memory without a scratch INT8 materialization pass while remaining
-     bit-exact with `ConvRotInt8` (SM12x uses single-FMA `0x4b3ffe02` `dp4a` +
+     `block_size` in `(64, 128, 192)`) and eligible AMD RDNA4 workloads (`M = 5..512` in
+     linear or `avg_m <= 512` in MoE prefill, `block_size % 64 == 0`, both uniform and
+     4-byte-aligned variable-row bitstreams), fused Gluon W8A8 tensor-core kernels decode
+     directly into shared memory without a scratch INT8 materialization pass while
+     remaining bit-exact with `ConvRotInt8` (SM12x uses single-FMA `0x4b3ffe02` `dp4a` +
      warp-cooperative `shfl.sync.idx.b32` single-load decoding into
      `cp.async`-pipelined SMEM for `mma.sync.aligned.m16n8k32` with 2-stage
      pipelining across all supported block sizes `64, 128, 192, 256` up to `6` bpw
-     and L2-bounded `int32` Split-K).
+     and L2-bounded `int32` Split-K; RDNA4 uses 1-stage VGPR-prefetched LDS WMMA).
 
 Products are single IEEE FP32 multiplies of exactly representable values, so CUDA,
 HIP, and the PyTorch reference match by construction (all `256` `UE4M4` byte codes are
@@ -188,9 +188,9 @@ on AMD RDNA4) via one unified little-endian kernel (`decode_int8_kernel` /
 unmasked aligned `(w0, w1)` loads on uniform aligned streams), extracts 16-bit windows
 and computes 1MAD byte sums (`packed32` `shf.r.clamp.b32 + 3× bfe.u32` + `dp4a.s32.u32` via
 [`_nvidia/isa.py`](_nvidia/isa.py) on CUDA when `code_bytes <= 5 · T / 8`, `dp4a.s32.u32`
-elsewhere on CUDA, `packed32` `v_alignbit_b32 + 3× v_bfe_u32` + `v_mul_u32_u24 + v_sad_u8`
-via [`_amd/isa.py`](_amd/isa.py) on AMD RDNA4 for `code_bytes <= 5 · T / 8`, and pure-Triton
-byte masking elsewhere), decodes pre-scaled UE4M4 multipliers via 2 portable integer
+elsewhere on CUDA, 32-bit `v_alignbit_b32 + v_bfe_u32 + v_mul_u32_u24 + v_sad_u8` and
+`v_perm_b32` INT8 packing via [`_amd/isa.py`](_amd/isa.py) across both 2-word and 3-word
+rates on AMD RDNA4, and pure-Triton byte masking elsewhere), decodes pre-scaled UE4M4 multipliers via 2 portable integer
 ops, and either rounds to packed 4x INT8 or writes unrounded block-scaled FP32. Power-of-2 block sizes specialize away
 runtime integer division, and one compiled kernel serves uniform rates (and one serves
 variable rows).

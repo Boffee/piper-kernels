@@ -14,7 +14,6 @@ import triton.language as tl
 from piper_kernels._triton.runtime import device_context
 from piper_kernels.trellis._layout import WRAP_GUARD_BYTES, TrellisLayout
 from piper_kernels.trellis.triton import (
-    compute_row_offsets_2d,
     gemv_accumulate_k_blocks,
     le_step_bits_4,
 )
@@ -28,11 +27,9 @@ _BATCH_BLOCK_M_TL = tl.constexpr(_schedule.BATCH_BLOCK_M)
 
 @triton.jit
 def _trellis_slot_row_params(
-    row_widths_ptr,
     row_offsets_ptr,
     slot_offsets_ptr,
     slot,
-    width_slot_idx,
     pid_n,
     out_features,
     blocks_per_row,
@@ -47,10 +44,16 @@ def _trellis_slot_row_params(
 ):
     """Resolve slot/row bitstream offsets, byte bounds, and LE step widths for MoE GEMV."""
     if variable_rows:
-        width_idx = width_slot_idx * out_features + pid_n
-        width = tl.load(row_widths_ptr + width_idx).to(tl.int32)
-        row_offset = tl.load(row_offsets_ptr + width_idx).to(tl.int64)
+        slot_off_base = slot * (out_features.to(tl.int64) + 1)
+        off_idx = slot_off_base + pid_n
+        base_offset = tl.load(row_offsets_ptr + slot_off_base).to(tl.int64)
+        row_offset = tl.load(row_offsets_ptr + off_idx).to(tl.int64)
+        row_next = tl.load(row_offsets_ptr + off_idx + 1).to(tl.int64)
+        rel_offset = row_offset - base_offset
+        width = (row_next - row_offset).to(tl.int32)
         width64 = width.to(tl.int64)
+        safe_row_offset = tl.maximum(rel_offset, 0)
+        valid_row = (rel_offset >= 0) & (width > _WRAP_GUARD_BYTES)
         eff_code_bits = tl.maximum(width - _WRAP_GUARD_BYTES, 0) * 8
         eff_step_bits = eff_code_bits // denom
         eff_wide_steps = eff_code_bits - eff_step_bits * denom
@@ -58,16 +61,16 @@ def _trellis_slot_row_params(
             raw_slot_base = tl.load(slot_offsets_ptr + slot).to(tl.int64)
             valid_base = raw_slot_base >= 0
             slot_base = tl.where(valid_base, raw_slot_base, 0)
-            row_base_bytes = slot_base + row_offset * blocks_per_row
+            row_base_bytes = slot_base + safe_row_offset * blocks_per_row
             limit_bytes = tl.where(valid_base, bitstreams_bytes.to(tl.int64), 0)
-            non_empty = valid_base & (width > _WRAP_GUARD_BYTES)
+            non_empty = valid_base & valid_row
         else:
             slot_base = slot * slot_bytes.to(tl.int64)
-            row_base_bytes = slot_base + row_offset * blocks_per_row
+            row_base_bytes = slot_base + safe_row_offset * blocks_per_row
             limit_bytes = tl.minimum(
                 slot_base + slot_bytes.to(tl.int64), bitstreams_bytes.to(tl.int64)
             )
-            non_empty = width > _WRAP_GUARD_BYTES
+            non_empty = valid_row
     else:
         width64 = bytes_per_block.to(tl.int64)
         row_base_bytes = (slot * out_features.to(tl.int64) + pid_n) * blocks_per_row * width64
@@ -80,11 +83,9 @@ def _trellis_slot_row_params(
 
 @triton.jit
 def _trellis_slot_row_step(
-    row_widths_ptr,
     row_offsets_ptr,
     slot_offsets_ptr,
     slot,
-    width_slot_idx,
     pid_n,
     out_features,
     blocks_per_row,
@@ -102,7 +103,7 @@ def _trellis_slot_row_step(
 ):
     """Resolve one MoE trellis output row's storage offsets and 4-step bit indices."""
     row_base, width64, limit_bytes, esb, ews, non_empty = _trellis_slot_row_params(
-        row_widths_ptr, row_offsets_ptr, slot_offsets_ptr, slot, width_slot_idx, pid_n,
+        row_offsets_ptr, slot_offsets_ptr, slot, pid_n,
         out_features, blocks_per_row, bitstreams_bytes, denom, step_bits, num_wide_steps,
         bytes_per_block, slot_bytes, variable_rows=variable_rows, has_slot_offsets=has_slot_offsets,
     )  # fmt: skip
@@ -113,11 +114,9 @@ def _trellis_slot_row_step(
 
 @triton.jit
 def _trellis_slot_second_row(
-    row_widths_ptr,
     row_offsets_ptr,
     slot_offsets_ptr,
     slot,
-    width_slot_idx,
     n1,
     n1_in_bounds,
     out_features,
@@ -144,7 +143,7 @@ def _trellis_slot_second_row(
     if variable_rows:
         row_blk1, row_base1, width64_1, _, sb1_0, sb1_1, sb1_2, sb1_3, fb1, ne1_raw = (
             _trellis_slot_row_step(
-                row_widths_ptr, row_offsets_ptr, slot_offsets_ptr, slot, width_slot_idx, n1,
+                row_offsets_ptr, slot_offsets_ptr, slot, n1,
                 out_features, blocks_per_row, bitstreams_bytes, denom, block_size, first_step,
                 step_bits, num_wide_steps, bytes_per_block, slot_bytes, variable_rows=True,
                 has_slot_offsets=has_slot_offsets, exact_pow2=exact_pow2,
@@ -218,7 +217,6 @@ def trellis_moe_gemv_kernel(
     bitstreams_ptr,
     block_scales_ptr,
     row_scale_ptr,
-    row_widths_ptr,
     row_offsets_ptr,
     slot_offsets_ptr,
     topk_ids_ptr,
@@ -286,7 +284,6 @@ def trellis_moe_gemv_kernel(
         safe_pairs = tl.where(m_mask, pair_ids, 0).to(tl.int64)
         ms = safe_pairs if per_expert_input else (safe_pairs // top_k)
         m0 = tl.full((), 0, tl.int64)
-        width_slot_idx = bucket_idx.to(tl.int64)
     else:
         slot = _resolve_slot(
             topk_ids_ptr,
@@ -302,14 +299,13 @@ def trellis_moe_gemv_kernel(
         safe_pairs = tl.full((1,), pid_tile, tl.int64)
         m0 = pid_tile.to(tl.int64) if per_expert_input else tl.full((), 0, tl.int64)
         ms = tl.full((1,), pid_tile if per_expert_input else 0, tl.int64)
-        width_slot_idx = pid_tile.to(tl.int64)
 
     denom = tile_steps if exact_pow2 else block_size
     first_step = tl.arange(0, tile_steps // 4) * 4
 
     row_blk0, row_base0, width64_0, limit_bytes, sb0_0, sb0_1, sb0_2, sb0_3, fb0, ne0 = (
         _trellis_slot_row_step(
-            row_widths_ptr, row_offsets_ptr, slot_offsets_ptr, slot, width_slot_idx, n0,
+            row_offsets_ptr, slot_offsets_ptr, slot, n0,
             out_features, blocks_per_row, bitstreams_bytes, denom, block_size, first_step,
             step_bits, num_wide_steps, bytes_per_block, slot_bytes, variable_rows=variable_rows,
             has_slot_offsets=has_slot_offsets, exact_pow2=exact_pow2,
@@ -321,7 +317,7 @@ def trellis_moe_gemv_kernel(
         n1 = tl.minimum(n0 + 1, out_features - 1)
         row_blk1, row_base1, width64_1, sb1_0, sb1_1, sb1_2, sb1_3, fb1, ne1 = (
             _trellis_slot_second_row(
-                row_widths_ptr, row_offsets_ptr, slot_offsets_ptr, slot, width_slot_idx, n1,
+                row_offsets_ptr, slot_offsets_ptr, slot, n1,
                 n1_in_bounds, out_features, blocks_per_row, bitstreams_bytes, denom, block_size,
                 first_step, step_bits, num_wide_steps, bytes_per_block, slot_bytes, width64_0,
                 sb0_0, sb0_1, sb0_2, sb0_3, fb0, variable_rows=variable_rows,
@@ -365,27 +361,12 @@ def trellis_moe_gemv_kernel(
         )  # fmt: skip
 
 
-def _resolve_m1_active_slots(
-    topk_ids_flat: torch.Tensor,
-    expert_to_slot: torch.Tensor | None,
-    num_slots: int,
-) -> torch.Tensor:
-    if expert_to_slot is None:
-        return topk_ids_flat.to(torch.int64).clamp(0, num_slots - 1)
-    num_experts = expert_to_slot.shape[0]
-    in_range = (topk_ids_flat >= 0) & (topk_ids_flat < num_experts)
-    safe_experts = torch.where(in_range, topk_ids_flat.to(torch.int64), 0)
-    slots = expert_to_slot.index_select(0, safe_experts).to(torch.int64)
-    valid = in_range & (slots >= 0) & (slots < num_slots)
-    return torch.where(valid, slots, 0)
-
-
 def launch_trellis_proj(
     x_rot: torch.Tensor,
     qdata: torch.Tensor,
     block_scales: torch.Tensor,
     row_scale: torch.Tensor,
-    row_widths: torch.Tensor | None,
+    row_offsets: torch.Tensor | None,
     slot_offsets: torch.Tensor | None,
     block_size: int,
     routing: ChunkRouting,
@@ -404,7 +385,7 @@ def launch_trellis_proj(
     blocks_per_row = block_scales.shape[2]
     tile_steps = triton.next_power_of_2(block_size)
     exact_pow2 = block_size == tile_steps
-    variable_rows = row_widths is not None
+    variable_rows = row_offsets is not None
     has_slot_offsets = slot_offsets is not None
 
     if batched:
@@ -412,29 +393,19 @@ def launch_trellis_proj(
         assert routing.tile_pair_ids is not None
         sub_tiles = _schedule.BATCH_BLOCK_M // schedule.block_m
         grid_tiles = routing.tile_slots.shape[0] * sub_tiles
-        active_slots = (
-            routing.tile_slots.clamp(0, num_slots - 1).to(torch.int64) if variable_rows else None
-        )
     else:
         grid_tiles = routing.top_k
-        active_slots = (
-            _resolve_m1_active_slots(routing.topk_ids_flat, routing.expert_to_slot, num_slots)
-            if variable_rows
-            else None
-        )
 
     per_slot_2d = variable_rows and not has_slot_offsets
     if variable_rows:
-        assert row_widths is not None
-        assert active_slots is not None
-        active_widths = row_widths.index_select(0, active_slots).contiguous()
-        active_offsets = compute_row_offsets_2d(active_widths, dtype=torch.int32)
+        assert row_offsets is not None
+        row_offsets_arg = row_offsets.contiguous().view(-1)
         slot_bytes = 0 if has_slot_offsets else qdata.shape[1]
         step_bits = num_wide_steps = bytes_per_block = 0
         needs_w2 = True
     else:
         layout = TrellisLayout.from_storage(block_size, qdata.shape[3])
-        active_widths = active_offsets = None
+        row_offsets_arg = None
         slot_bytes = 0
         step_bits = layout.step_bits
         num_wide_steps = layout.num_wide_steps
@@ -459,8 +430,7 @@ def launch_trellis_proj(
             flat_qdata,
             block_scales,
             row_scale,
-            active_widths,
-            active_offsets,
+            row_offsets_arg,
             slot_offsets,
             None if batched else routing.topk_ids_flat,
             None if batched else routing.expert_to_slot,

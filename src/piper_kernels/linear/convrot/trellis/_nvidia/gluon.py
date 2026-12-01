@@ -895,7 +895,7 @@ def launch_w8a8(
     schedule: NvidiaGluonW8A8Schedule,
 ) -> bool:
     """Launch SM12x Gluon SMEM W8A8 ``mma_v2`` when aligned; return False to fall back."""
-    if input_qdata.data_ptr() % 16 != 0 or bitstreams.data_ptr() % 4 != 0:
+    if input_qdata.data_ptr() % 16 != 0 or bitstreams.data_ptr() % 4 != 0 or launch.layout is None:
         return False
 
     is_splitk = schedule.split_k > 1

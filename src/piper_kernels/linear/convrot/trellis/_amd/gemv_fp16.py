@@ -21,7 +21,7 @@ from piper_kernels._triton.primitives import (
 from piper_kernels._triton.runtime import device_context
 from piper_kernels.trellis._amd.gemv_fp16 import fp16x2_gemv_accumulate_k_blocks
 from piper_kernels.trellis._layout import WRAP_GUARD_BYTES, TrellisLayout
-from piper_kernels.trellis.triton import compute_row_offsets, le_step_bits_4
+from piper_kernels.trellis.triton import le_step_bits_4
 
 from .._policy import Fp16GemvLaunch
 from .policy import Rdna4Fp16GemvSchedule
@@ -78,7 +78,6 @@ def trellis_fp16x2_gemv_kernel(
     bscale_u8_ptr,
     rscale_ptr,
     bias_ptr,
-    row_widths_ptr,
     row_offsets_ptr,
     out_ptr,
     rows,
@@ -104,11 +103,9 @@ def trellis_fp16x2_gemv_kernel(
     tl.static_assert((block_n == 1) | (block_n == 2))
     tl.static_assert((not variable_rows) | (block_n == 1))
 
-    n_tiles = tl.cdiv(out_features, block_n)
-    pid_mn = tl.program_id(0)
-    pid_n = (pid_mn % n_tiles) * block_n
-    pid_m = pid_mn // n_tiles
-    pid_k = tl.program_id(1)
+    pid_n = tl.program_id(0) * block_n
+    pid_m = tl.program_id(1)
+    pid_k = tl.program_id(2) if is_splitk else tl.full((), 0, tl.int32)
     n0_in = pid_n < out_features
 
     num_groups: tl.constexpr = tile_steps // 4
@@ -117,14 +114,17 @@ def trellis_fp16x2_gemv_kernel(
 
     row0_blk = pid_n.to(tl.int64) * blocks_per_row
     if variable_rows:
-        width = tl.load(row_widths_ptr + pid_n, mask=n0_in, other=0).to(tl.int32)
+        base_off_bytes = tl.load(row_offsets_ptr).to(tl.int64)
         row_off_bytes = tl.load(row_offsets_ptr + pid_n, mask=n0_in, other=0).to(tl.int64)
-        row_base0 = row_off_bytes * blocks_per_row
+        row_next_bytes = tl.load(row_offsets_ptr + pid_n + 1, mask=n0_in, other=0).to(tl.int64)
+        rel_off_bytes = row_off_bytes - base_off_bytes
+        width = (row_next_bytes - row_off_bytes).to(tl.int32)
+        row_base0 = tl.maximum(rel_off_bytes, 0) * blocks_per_row
         width64_0 = width.to(tl.int64)
         eff_code_bits = tl.maximum(width - _WRAP_GUARD, 0) * 8
         eff_step_bits = eff_code_bits // denom
         eff_wide_steps = eff_code_bits - eff_step_bits * denom
-        non_empty0 = n0_in & (width > _WRAP_GUARD)
+        non_empty0 = n0_in & (rel_off_bytes >= 0) & (width > _WRAP_GUARD)
     else:
         width64_0 = words_per_block.to(tl.int64) << 2
         row_base0 = row0_blk * width64_0
@@ -190,6 +190,7 @@ def trellis_fp16x2_gemv_kernel(
         word_aligned_rows=True,
         needs_w2=needs_w2,
         has_tail_bytes=False,
+        is_splitk=is_splitk,
     )
 
     rs0 = 1.0 if is_splitk else tl.load(rscale_ptr + pid_n, mask=n0_in, other=0.0)
@@ -242,7 +243,7 @@ def launch_a16_fp16(
     bitstreams: torch.Tensor,
     block_scales: torch.Tensor,
     row_scale: torch.Tensor,
-    row_widths: torch.Tensor | None,
+    row_offsets: torch.Tensor | None,
     bias: torch.Tensor | None,
     out_target: torch.Tensor,
     *,
@@ -250,19 +251,18 @@ def launch_a16_fp16(
     schedule: Rdna4Fp16GemvSchedule,
 ) -> bool:
     """Launch RDNA4 FP16x2 continuous A16 GEMV when aligned; return False to fall back."""
-    if bitstreams.data_ptr() % 4 != 0 or x_f16.data_ptr() % 4 != 0:
+    if bitstreams.data_ptr() % 4 != 0 or x_f16.data_ptr() % 4 != 0 or bitstreams.numel() < 8:
         return False
 
     tile_steps = triton.next_power_of_2(launch.block_size)
     exact_pow2 = launch.block_size == tile_steps
     is_splitk = schedule.split_k > 1
     grid = (
-        triton.cdiv(launch.out_features, schedule.block_n)
-        * triton.cdiv(launch.rows, schedule.block_m),
+        triton.cdiv(launch.out_features, schedule.block_n),
+        triton.cdiv(launch.rows, schedule.block_m),
         schedule.split_k,
     )
     with device_context(x_f16.device):
-        row_offsets = compute_row_offsets(row_widths) if row_widths is not None else None
         trellis_fp16x2_gemv_kernel[grid](
             x_f16.view(torch.uint32),
             x_scales.view(-1),
@@ -270,7 +270,6 @@ def launch_a16_fp16(
             block_scales,
             row_scale,
             bias,
-            row_widths,
             row_offsets,
             out_target,
             launch.rows,
@@ -326,7 +325,7 @@ def compile_fp16_gemv(
         "bscale_u8_ptr": "*u8",
         "rscale_ptr": "*fp32",
         **({} if bias_dtype is None else {"bias_ptr": TRITON_FLOAT_POINTER_TYPES[bias_dtype]}),
-        **({"row_widths_ptr": "*u8", "row_offsets_ptr": "*i64"} if variable_rows else {}),
+        **({"row_offsets_ptr": "*i32"} if variable_rows else {}),
         "out_ptr": out_ty,
         "rows": "i32",
         "out_features": "i32",
@@ -340,7 +339,7 @@ def compile_fp16_gemv(
     }
     constexprs: dict[str, object] = {
         **({"bias_ptr": None} if bias_dtype is None else {}),
-        **({} if variable_rows else {"row_widths_ptr": None, "row_offsets_ptr": None}),
+        **({} if variable_rows else {"row_offsets_ptr": None}),
         "tile_steps": tile_steps,
         "exact_pow2": exact_pow2,
         "block_m": schedule.block_m,

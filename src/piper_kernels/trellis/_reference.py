@@ -112,7 +112,7 @@ def decode_reference(
 def decode_variable_rows_reference(
     bitstreams: torch.Tensor,
     block_scales: torch.Tensor,
-    row_widths: torch.Tensor,
+    row_offsets: torch.Tensor,
     block_size: int,
     *,
     base_offset: torch.Tensor | None = None,
@@ -121,15 +121,18 @@ def decode_variable_rows_reference(
     """Decoded values ``[rows, blocks * block_size]`` for variable-width rows.
 
     ``bitstreams`` is 1-D uint8 containing concatenated rows of ``blocks``
-    blocks each (optionally starting at scalar ``base_offset``), where row
-    ``r`` stores ``row_widths[r]`` bytes per block (including ``WRAP_GUARD_BYTES``),
-    and ``block_scales`` is ``[rows, blocks]`` uint8 (pre-scaled UE4M4).
+    blocks each (optionally starting at scalar ``base_offset``), where
+    ``row_offsets`` is int32 ``[rows + 1]`` holding cumulative per-block stored
+    bytes (row ``r`` starts at ``(row_offsets[r] - row_offsets[0]) * blocks``
+    and stores ``row_offsets[r + 1] - row_offsets[r]`` bytes per block including
+    ``WRAP_GUARD_BYTES``), and ``block_scales`` is ``[rows, blocks]`` uint8
+    (pre-scaled UE4M4).
     """
     validate_block_size(block_size)
     if (
         bitstreams.ndim != 1
         or block_scales.ndim != 2
-        or tuple(row_widths.shape) != (block_scales.shape[0],)
+        or tuple(row_offsets.shape) != (block_scales.shape[0] + 1,)
     ):
         raise ValueError("invalid variable-row trellis reference input shapes")
     if base_offset is not None and base_offset.ndim != 0:
@@ -149,8 +152,10 @@ def decode_variable_rows_reference(
         )
         return values.reshape(rows, -1)
 
-    widths = row_widths.to(torch.int64)
-    row_prefix = torch.cumsum(widths, dim=0) - widths
+    offsets_i64 = row_offsets.to(torch.int64)
+    base_row_off = offsets_i64[0]
+    row_prefix = offsets_i64[:-1] - base_row_off
+    widths = offsets_i64[1:] - offsets_i64[:-1]
     row_base = row_prefix * blocks_per_row
     if base_offset is not None:
         raw_base = base_offset.to(device=device, dtype=torch.int64)
@@ -173,7 +178,7 @@ def decode_variable_rows_reference(
 
     byte0 = offsets >> 3
     bit_in_byte = offsets & 7
-    valid_width = widths[:, None, None] > WRAP_GUARD_BYTES
+    valid_width = (row_prefix[:, None, None] >= 0) & (widths[:, None, None] > WRAP_GUARD_BYTES)
     max_idx = total_bytes - 1
     loaded_bytes: list[torch.Tensor] = []
     for delta in (0, 1, 2):

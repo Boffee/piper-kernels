@@ -47,7 +47,7 @@ _PREVALIDATED_STATE: ContextVar[
 @dataclass(frozen=True, slots=True)
 class _TrellisProjMeta:
     block_scales: torch.Tensor
-    row_widths: torch.Tensor | None
+    row_offsets: torch.Tensor | None
     slot_offsets: torch.Tensor | None
     block_size: int
 
@@ -66,8 +66,8 @@ class _MoEWeightStorage:
     high_first: bool = False
     up_gate_block_scales: torch.Tensor | None = None
     down_block_scales: torch.Tensor | None = None
-    up_gate_row_widths: torch.Tensor | None = None
-    down_row_widths: torch.Tensor | None = None
+    up_gate_row_offsets: torch.Tensor | None = None
+    down_row_offsets: torch.Tensor | None = None
     up_gate_slot_offsets: torch.Tensor | None = None
     down_slot_offsets: torch.Tensor | None = None
     up_gate_block_size: int = 0
@@ -93,8 +93,8 @@ class _MoEWeightStorage:
                 for tensor in (
                     self.up_gate_block_scales,
                     self.down_block_scales,
-                    self.up_gate_row_widths,
-                    self.down_row_widths,
+                    self.up_gate_row_offsets,
+                    self.down_row_offsets,
                     self.up_gate_slot_offsets,
                     self.down_slot_offsets,
                 )
@@ -109,7 +109,7 @@ class _MoEWeightStorage:
             return None
         return _TrellisProjMeta(
             block_scales=block_scales,
-            row_widths=self.down_row_widths if is_down else self.up_gate_row_widths,
+            row_offsets=self.down_row_offsets if is_down else self.up_gate_row_offsets,
             slot_offsets=self.down_slot_offsets if is_down else self.up_gate_slot_offsets,
             block_size=self.down_block_size if is_down else self.up_gate_block_size,
         )
@@ -124,8 +124,8 @@ class _MoEWeightStorage:
             self.down_global_scale,
             self.up_gate_block_scales,
             self.down_block_scales,
-            self.up_gate_row_widths,
-            self.down_row_widths,
+            self.up_gate_row_offsets,
+            self.down_row_offsets,
             self.up_gate_slot_offsets,
             self.down_slot_offsets,
         )
@@ -218,8 +218,8 @@ class _MoEOperands:
             self.active_slots_hint,
             w.up_gate_block_scales,
             w.down_block_scales,
-            w.up_gate_row_widths,
-            w.down_row_widths,
+            w.up_gate_row_offsets,
+            w.down_row_offsets,
             w.up_gate_slot_offsets,
             w.down_slot_offsets,
             w.up_gate_block_size,
@@ -392,7 +392,7 @@ def _validate_trellis_projection(
     qdata: torch.Tensor,
     block_scales: torch.Tensor,
     scale: torch.Tensor,
-    row_widths: torch.Tensor | None,
+    row_offsets: torch.Tensor | None,
     slot_offsets: torch.Tensor | None,
     block_size: int | torch.SymInt,
     num_slots: int,
@@ -433,9 +433,9 @@ def _validate_trellis_projection(
             f"{(num_slots, out_features)}, got {scale.dtype} {tuple(scale.shape)}"
         )
 
-    if row_widths is None:
+    if row_offsets is None:
         if slot_offsets is not None:
-            raise ValueError(f"ConvRot Trellis MoE {name}_slot_offsets requires {name}_row_widths")
+            raise ValueError(f"ConvRot Trellis MoE {name}_slot_offsets requires {name}_row_offsets")
         if qdata.ndim != 4 or tuple(qdata.shape[:3]) != (num_slots, out_features, expected_blocks):
             raise ValueError(
                 f"ConvRot Trellis MoE uniform {name}_qdata must have shape "
@@ -453,11 +453,14 @@ def _validate_trellis_projection(
                 )
         return resolved_block_size
 
-    _require_strided_contiguous(row_widths, name=f"{name}_row_widths", device=device)
-    if row_widths.dtype is not torch.uint8 or tuple(row_widths.shape) != (num_slots, out_features):
+    _require_strided_contiguous(row_offsets, name=f"{name}_row_offsets", device=device)
+    if row_offsets.dtype is not torch.int32 or tuple(row_offsets.shape) != (
+        num_slots,
+        out_features + 1,
+    ):
         raise ValueError(
-            f"ConvRot Trellis MoE {name}_row_widths must be uint8 with shape "
-            f"{(num_slots, out_features)}, got {row_widths.dtype} {tuple(row_widths.shape)}"
+            f"ConvRot Trellis MoE {name}_row_offsets must be int32 with shape "
+            f"{(num_slots, out_features + 1)}, got {row_offsets.dtype} {tuple(row_offsets.shape)}"
         )
     if slot_offsets is None:
         if qdata.ndim != 2 or qdata.shape[0] != num_slots:
@@ -542,7 +545,7 @@ def _validate_weight_storage(
             qdata=weights.up_gate_qdata,
             block_scales=weights.up_gate_block_scales,
             scale=weights.up_gate_scale,
-            row_widths=weights.up_gate_row_widths,
+            row_offsets=weights.up_gate_row_offsets,
             slot_offsets=weights.up_gate_slot_offsets,
             block_size=weights.up_gate_block_size,
             num_slots=num_slots,
@@ -555,7 +558,7 @@ def _validate_weight_storage(
             qdata=weights.down_qdata,
             block_scales=weights.down_block_scales,
             scale=weights.down_scale,
-            row_widths=weights.down_row_widths,
+            row_offsets=weights.down_row_offsets,
             slot_offsets=weights.down_slot_offsets,
             block_size=resolved_down_bs,
             num_slots=num_slots,
@@ -995,8 +998,8 @@ def _run_moe_ffn(ops: _MoEOperands) -> torch.Tensor:
         high_first=w.high_first,
         up_gate_block_scales=w.up_gate_block_scales,
         down_block_scales=w.down_block_scales,
-        up_gate_row_widths=w.up_gate_row_widths,
-        down_row_widths=w.down_row_widths,
+        up_gate_row_offsets=w.up_gate_row_offsets,
+        down_row_offsets=w.down_row_offsets,
         up_gate_slot_offsets=w.up_gate_slot_offsets,
         down_slot_offsets=w.down_slot_offsets,
         up_gate_block_size=w.up_gate_block_size,
@@ -1028,8 +1031,8 @@ def moe_ffn(
     active_slots_hint: int = 0,
     up_gate_block_scales: torch.Tensor | None = None,
     down_block_scales: torch.Tensor | None = None,
-    up_gate_row_widths: torch.Tensor | None = None,
-    down_row_widths: torch.Tensor | None = None,
+    up_gate_row_offsets: torch.Tensor | None = None,
+    down_row_offsets: torch.Tensor | None = None,
     up_gate_slot_offsets: torch.Tensor | None = None,
     down_slot_offsets: torch.Tensor | None = None,
     up_gate_block_size: int = 0,
@@ -1057,8 +1060,8 @@ def moe_ffn(
                 high_first,
                 up_gate_block_scales,
                 down_block_scales,
-                up_gate_row_widths,
-                down_row_widths,
+                up_gate_row_offsets,
+                down_row_offsets,
                 up_gate_slot_offsets,
                 down_slot_offsets,
                 up_gate_block_size,
@@ -1108,8 +1111,8 @@ def moe_ffn_(
     active_slots_hint: int = 0,
     up_gate_block_scales: torch.Tensor | None = None,
     down_block_scales: torch.Tensor | None = None,
-    up_gate_row_widths: torch.Tensor | None = None,
-    down_row_widths: torch.Tensor | None = None,
+    up_gate_row_offsets: torch.Tensor | None = None,
+    down_row_offsets: torch.Tensor | None = None,
     up_gate_slot_offsets: torch.Tensor | None = None,
     down_slot_offsets: torch.Tensor | None = None,
     up_gate_block_size: int = 0,
@@ -1137,8 +1140,8 @@ def moe_ffn_(
                 high_first,
                 up_gate_block_scales,
                 down_block_scales,
-                up_gate_row_widths,
-                down_row_widths,
+                up_gate_row_offsets,
+                down_row_offsets,
                 up_gate_slot_offsets,
                 down_slot_offsets,
                 up_gate_block_size,
