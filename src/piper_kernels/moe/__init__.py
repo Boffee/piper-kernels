@@ -10,7 +10,9 @@ import torch
 from torch._guards import detect_fake_mode
 
 from piper_kernels._triton import runtime
+from piper_kernels._triton.targets import GFX120X_ARCHITECTURES, AcceleratorTarget
 from piper_kernels.trellis._layout import (
+    MAX_BLOCK_SIZE,
     TrellisLayout,
     resolve_block_size,
     resolve_layout,
@@ -592,6 +594,56 @@ def _validate_input_tensor(input: torch.Tensor, weights: MoEWeights) -> int:  # 
     return math.prod(input.shape[:-1])
 
 
+def _is_rdna4_trellis_int8_proj_eligible(
+    qdata: torch.Tensor,
+    row_offsets: torch.Tensor | None,
+    block_size: int,
+    *,
+    check_alignment: bool,
+) -> bool:
+    if (
+        block_size < 16
+        or block_size > MAX_BLOCK_SIZE
+        or block_size % 4 != 0
+        or qdata.numel() < 8
+        or not qdata.is_contiguous()
+    ):
+        return False
+    if row_offsets is None and (qdata.ndim != 4 or qdata.shape[3] <= 0 or qdata.shape[3] % 4 != 0):
+        return False
+    return (not check_alignment) or (qdata.data_ptr() % 4 == 0)
+
+
+def _supports_rdna4_trellis_int8_prep(device: torch.device, weights: MoEWeights) -> bool:
+    """Return whether ``prepare_moe_input`` should emit direct W8A8 INT8 for RDNA4 Trellis."""
+    if (
+        weights.weight_format != "convrot_trellis"
+        or weights.group_size <= 0
+        or device.type != "cuda"
+        or getattr(torch.version, "hip", None) is None
+    ):
+        return False
+    is_compiling = torch.compiler.is_compiling()
+    if not is_compiling and detect_fake_mode() is not None:
+        return False
+    if not is_compiling and not runtime.supports_device(device):
+        return False
+    if not AcceleratorTarget.from_device(device).is_hip_architecture(*GFX120X_ARCHITECTURES):
+        return False
+    check_align = not is_compiling
+    return _is_rdna4_trellis_int8_proj_eligible(
+        weights.up_gate_qdata,
+        weights.up_gate_row_offsets,
+        weights.up_gate_block_size,
+        check_alignment=check_align,
+    ) and _is_rdna4_trellis_int8_proj_eligible(
+        weights.down_qdata,
+        weights.down_row_offsets,
+        weights.down_block_size,
+        check_alignment=check_align,
+    )
+
+
 def prepare_moe_input(
     input: torch.Tensor,  # noqa: A002 - match linear terminology
     weights: MoEWeights,
@@ -599,7 +651,9 @@ def prepare_moe_input(
     """Prepare/rotate/quantize ``input`` once for reuse across MoE waves or splits."""
     rows = _validate_input_tensor(input, weights)
     hidden_size = weights.hidden_size
-    is_int8 = weights.weight_format == "convrot_int8"
+    is_int8 = weights.weight_format == "convrot_int8" or _supports_rdna4_trellis_int8_prep(
+        input.device, weights
+    )
     input_2d = input.resolve_neg().resolve_conj().reshape(rows, hidden_size).contiguous()
     if is_int8:
         if rows == 0:
@@ -667,12 +721,23 @@ def _unwrap_prepared_input(
 ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
     if prepared_input is None:
         return None, None
-    is_int8 = weights.weight_format == "convrot_int8"
     if (
-        prepared_input.is_int8 is not is_int8
-        or prepared_input.group_size != weights.group_size
+        prepared_input.group_size != weights.group_size
         or prepared_input.logical_dtype is not weights.logical_dtype
     ):
+        raise ValueError("MoE prepared_input does not match weights")
+    if weights.weight_format == "convrot_trellis":
+        if prepared_input.is_int8:
+            if prepared_input.data.dtype is not torch.int8 or prepared_input.scale is None:
+                raise ValueError("MoE INT8 prepared_input requires int8 data and scale")
+        else:
+            if prepared_input.scale is not None:
+                raise ValueError("MoE prepared_input scale must be None")
+            if prepared_input.data.dtype is torch.int8:
+                raise ValueError("MoE prepared_input does not match weights")
+        return prepared_input.data, prepared_input.scale
+    is_int8 = weights.weight_format == "convrot_int8"
+    if prepared_input.is_int8 is not is_int8:
         raise ValueError("MoE prepared_input does not match weights")
     if not is_int8 and prepared_input.scale is not None:
         raise ValueError("MoE prepared_input scale must be None")

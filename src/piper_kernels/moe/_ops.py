@@ -709,7 +709,9 @@ def _validate_op_operands(ops: _MoEOperands) -> tuple[_MoEWeightKind, int, int]:
         )
         if tuple(ops.prepared_data.shape) != (rows, hidden_size):
             raise ValueError("MoE prepared_input does not match input shape")
-        if weight_format == "convrot_int8":
+        if weight_format == "convrot_int8" or (
+            weight_format == "convrot_trellis" and ops.prepared_data.dtype is torch.int8
+        ):
             if ops.prepared_data.dtype is not torch.int8:
                 raise ValueError("ConvRot INT8 prepared_input data must be int8")
             if ops.prepared_scale is None or ops.prepared_scale.dtype is not torch.float32:

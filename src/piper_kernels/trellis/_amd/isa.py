@@ -816,25 +816,92 @@ def gluon_w8a8_tile_matmul(
     )
 
 
-@triton.jit
-def dot4_i32_i8(a, b, acc):
-    """Accumulate packed 4xINT8 dot product into an INT32 accumulator via ``v_dot4_i32_i8``."""
-    return tl.inline_asm_elementwise(
-        asm="v_dot4_i32_i8 $0, $1, $2, $3;",
-        constraints="=v,v,v,v",
-        args=[a, b, acc],
-        dtype=tl.int32,
+@gluon.jit
+def gluon_bpermute2_1src(src, a0, a1):
+    """Batch 2 wave32 cross-lane register reads from 1 source with a single DS wait."""
+    return gl.inline_asm_elementwise(
+        asm=("ds_bpermute_b32 $0, $3, $2;\n\tds_bpermute_b32 $1, $4, $2;\n\ts_wait_dscnt 0x0;"),
+        constraints="=&v,=&v,v,v,v",
+        args=[src.to(gl.uint32), a0, a1],
+        dtype=(gl.uint32, gl.uint32),
         is_pure=True,
         pack=1,
     )
 
 
-@triton.jit
-def decode_int8_pack4_2w(w0, w1, rel0, d1, d2, d3, sc, cb):
+@gluon.jit
+def gluon_bpermute3_1src(src, a0, a1, a2):
+    """Batch 3 wave32 cross-lane register reads from 1 source with a single DS wait."""
+    return gl.inline_asm_elementwise(
+        asm=(
+            "ds_bpermute_b32 $0, $4, $3;\n\t"
+            "ds_bpermute_b32 $1, $5, $3;\n\t"
+            "ds_bpermute_b32 $2, $6, $3;\n\t"
+            "s_wait_dscnt 0x0;"
+        ),
+        constraints="=&v,=&v,=&v,v,v,v,v",
+        args=[src.to(gl.uint32), a0, a1, a2],
+        dtype=(gl.uint32, gl.uint32, gl.uint32),
+        is_pure=True,
+        pack=1,
+    )
+
+
+@gluon.jit
+def gluon_bpermute4_1src(src, a0, a1, a2, a3):
+    """Batch 4 wave32 cross-lane register reads from 1 source with a single DS wait."""
+    return gl.inline_asm_elementwise(
+        asm=(
+            "ds_bpermute_b32 $0, $5, $4;\n\t"
+            "ds_bpermute_b32 $1, $6, $4;\n\t"
+            "ds_bpermute_b32 $2, $7, $4;\n\t"
+            "ds_bpermute_b32 $3, $8, $4;\n\t"
+            "s_wait_dscnt 0x0;"
+        ),
+        constraints="=&v,=&v,=&v,=&v,v,v,v,v,v",
+        args=[src.to(gl.uint32), a0, a1, a2, a3],
+        dtype=(gl.uint32, gl.uint32, gl.uint32, gl.uint32),
+        is_pure=True,
+        pack=1,
+    )
+
+
+@gluon.jit
+def gluon_bpermute4_2src(we, wo, ae_a, ao_a, ae_b, ao_b):
+    """Batch 4 wave32 cross-lane register reads from ``(we, wo)`` with a single DS wait."""
+    return gl.inline_asm_elementwise(
+        asm=(
+            "ds_bpermute_b32 $0, $6, $4;\n\t"
+            "ds_bpermute_b32 $1, $7, $5;\n\t"
+            "ds_bpermute_b32 $2, $8, $4;\n\t"
+            "ds_bpermute_b32 $3, $9, $5;\n\t"
+            "s_wait_dscnt 0x0;"
+        ),
+        constraints="=&v,=&v,=&v,=&v,v,v,v,v,v,v",
+        args=[we.to(gl.uint32), wo.to(gl.uint32), ae_a, ao_a, ae_b, ao_b],
+        dtype=(gl.uint32, gl.uint32, gl.uint32, gl.uint32),
+        is_pure=True,
+        pack=1,
+    )
+
+
+@gluon.jit
+def gluon_dot4_i32_i8(a, b, acc):
+    """Accumulate packed 4xINT8 dot product into an INT32 accumulator via ``v_dot4_i32_i8``."""
+    return gl.inline_asm_elementwise(
+        asm="v_dot4_i32_i8 $0, $1, $2, $3;",
+        constraints="=v,v,v,v",
+        args=[a, b, acc],
+        dtype=gl.int32,
+        is_pure=True,
+        pack=1,
+    )
+
+
+@gluon.jit
+def gluon_decode_int8_pack4_2w(w0, w1, rel0, d1, d2, d3, sc, cb):
     """Decode 4 LE states from ``(w0, w1)`` (<= 5.0 bpw), RNE-quantize, and pack 4xINT8 u32."""
-    # Add 0x4b3ffe02 (1.5 * 2^23 - 510) in v_sad_u8 so outputs are exact FP32 bit patterns
-    # for (n_i + 1.5 * 2^23) with zero v_cvt_f32_i32; cb = fma(sc, -12582912.0, 12582912.0).
-    f0, f1, f2, f3 = tl.inline_asm_elementwise(
+    f0, f1, f2, f3 = gl.inline_asm_elementwise(
         asm=(
             "v_alignbit_b32 $0, $5, $4, $6;\n\t"
             "v_bfe_u32 $1, $0, $7, 16;\n\t"
@@ -851,34 +918,18 @@ def decode_int8_pack4_2w(w0, w1, rel0, d1, d2, d3, sc, cb):
             "v_sad_u8 $3, $3, 0, 0x4b3ffe02;"
         ),
         constraints="=&v,=&v,=&v,=&v,v,v,v,v,v,v",
-        args=[w0.to(tl.uint32), w1.to(tl.uint32), rel0, d1, d2, d3],
-        dtype=(tl.float32, tl.float32, tl.float32, tl.float32),
+        args=[w0.to(gl.uint32), w1.to(gl.uint32), rel0, d1, d2, d3],
+        dtype=(gl.float32, gl.float32, gl.float32, gl.float32),
         is_pure=True,
         pack=1,
     )
-    q0 = tl.clamp(tl.fma(f0, sc, cb), 12582785.0, 12583039.0).to(tl.uint32, bitcast=True)
-    q1 = tl.clamp(tl.fma(f1, sc, cb), 12582785.0, 12583039.0).to(tl.uint32, bitcast=True)
-    q2 = tl.clamp(tl.fma(f2, sc, cb), 12582785.0, 12583039.0).to(tl.uint32, bitcast=True)
-    q3 = tl.clamp(tl.fma(f3, sc, cb), 12582785.0, 12583039.0).to(tl.uint32, bitcast=True)
-    packed, _ = tl.inline_asm_elementwise(
-        asm=(
-            "v_perm_b32 $0, $3, $2, 0x00000400;\n\t"
-            "v_perm_b32 $1, $5, $4, 0x00000400;\n\t"
-            "v_perm_b32 $0, $1, $0, 0x05040100;"
-        ),
-        constraints="=&v,=&v,v,v,v,v",
-        args=[q0, q1, q2, q3],
-        dtype=(tl.uint32, tl.uint32),
-        is_pure=True,
-        pack=1,
-    )
-    return packed
+    return _gluon_pack_4_q_u32(f0, f1, f2, f3, sc, cb)
 
 
-@triton.jit
-def decode_int8_pack4_3w(w0, w1, w2, rel0, d1, d2, rel3, sc, cb):
+@gluon.jit
+def gluon_decode_int8_pack4_3w(w0, w1, w2, rel0, d1, d2, rel3, sc, cb):
     """Decode 4 LE states across ``(w0, w1, w2)`` (2..6 bpw), RNE-quantize, and pack 4xINT8 u32."""
-    f0, f1, f2, f3 = tl.inline_asm_elementwise(
+    f0, f1, f2, f3 = gl.inline_asm_elementwise(
         asm=(
             "v_bfe_i32 $2, $10, 5, 1;\n\t"
             "v_bfi_b32 $1, $2, $5, $4;\n\t"
@@ -899,35 +950,23 @@ def decode_int8_pack4_3w(w0, w1, w2, rel0, d1, d2, rel3, sc, cb):
             "v_sad_u8 $3, $3, 0, 0x4b3ffe02;"
         ),
         constraints="=&v,=&v,=&v,=&v,v,v,v,v,v,v,v",
-        args=[w0.to(tl.uint32), w1.to(tl.uint32), w2.to(tl.uint32), rel0, d1, d2, rel3],
-        dtype=(tl.float32, tl.float32, tl.float32, tl.float32),
+        args=[w0.to(gl.uint32), w1.to(gl.uint32), w2.to(gl.uint32), rel0, d1, d2, rel3],
+        dtype=(gl.float32, gl.float32, gl.float32, gl.float32),
         is_pure=True,
         pack=1,
     )
-    q0 = tl.clamp(tl.fma(f0, sc, cb), 12582785.0, 12583039.0).to(tl.uint32, bitcast=True)
-    q1 = tl.clamp(tl.fma(f1, sc, cb), 12582785.0, 12583039.0).to(tl.uint32, bitcast=True)
-    q2 = tl.clamp(tl.fma(f2, sc, cb), 12582785.0, 12583039.0).to(tl.uint32, bitcast=True)
-    q3 = tl.clamp(tl.fma(f3, sc, cb), 12582785.0, 12583039.0).to(tl.uint32, bitcast=True)
-    packed, _ = tl.inline_asm_elementwise(
-        asm=(
-            "v_perm_b32 $0, $3, $2, 0x00000400;\n\t"
-            "v_perm_b32 $1, $5, $4, 0x00000400;\n\t"
-            "v_perm_b32 $0, $1, $0, 0x05040100;"
-        ),
-        constraints="=&v,=&v,v,v,v,v",
-        args=[q0, q1, q2, q3],
-        dtype=(tl.uint32, tl.uint32),
-        is_pure=True,
-        pack=1,
-    )
-    return packed
+    return _gluon_pack_4_q_u32(f0, f1, f2, f3, sc, cb)
 
 
 __all__ = [
-    "decode_int8_pack4_2w",
-    "decode_int8_pack4_3w",
-    "dot4_i32_i8",
+    "gluon_bpermute2_1src",
+    "gluon_bpermute3_1src",
+    "gluon_bpermute4_1src",
+    "gluon_bpermute4_2src",
+    "gluon_decode_int8_pack4_2w",
+    "gluon_decode_int8_pack4_3w",
     "gluon_decode_ue4m4",
+    "gluon_dot4_i32_i8",
     "gluon_w8a8_compiler_options",
     "gluon_w8a8_tile_matmul",
     "pack_4_scaled_int8_u32",

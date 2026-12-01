@@ -110,11 +110,9 @@ def select_int8_gemv_schedule(
             return None
 
     block_m = 1 if rows == 1 else (2 if rows == 2 else (4 if rows <= 4 else 8))
-    block_n = (
-        2 if (out_features >= 2 and (not variable_rows or out_features >= num_sms * 256)) else 1
-    )
-    # Variable-rate blocks >128 hold >32 4-step groups; 2 wave32 warps halve per-lane VGPRs.
-    num_warps = 2 if (variable_rows and block_size > 128) else 1
+    # Variable-rate rows run block_n=1 for zero-divergence scalar outer tier dispatch.
+    block_n = 1 if variable_rows else (2 if out_features >= 2 else 1)
+    num_warps = 1
     unroll_k = 2 if (block_n == 1 or block_m <= 4) else 1
     split_k = select_generic_split_k(
         num_sms, rows, out_features, blocks_per_row, weight_bytes, block_m, block_n=block_n

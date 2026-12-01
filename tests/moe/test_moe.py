@@ -2110,10 +2110,24 @@ def test_cpu_trellis_aliasing_and_autograd_guards() -> None:
     for bad_prep in (
         PreparedMoEInput(
             data=torch.zeros((1, 128), dtype=torch.int8),
+            scale=None,
+            logical_dtype=torch.bfloat16,
+            group_size=64,
+            is_int8=True,
+        ),
+        PreparedMoEInput(
+            data=torch.zeros((1, 128), dtype=torch.float32),
             scale=torch.ones((1,), dtype=torch.float32),
             logical_dtype=torch.bfloat16,
             group_size=64,
             is_int8=True,
+        ),
+        PreparedMoEInput(
+            data=torch.zeros((1, 128), dtype=torch.int8),
+            scale=None,
+            logical_dtype=torch.bfloat16,
+            group_size=64,
+            is_int8=False,
         ),
         PreparedMoEInput(
             data=torch.zeros((1, 128), dtype=torch.float32),
@@ -2126,6 +2140,17 @@ def test_cpu_trellis_aliasing_and_autograd_guards() -> None:
         with pytest.raises(ValueError, match=r"(prepared_input|scale must be None)"):
             moe_ffn(x, weights, ids, wts, out=out, accumulate=True, prepared_input=bad_prep)
         assert torch.equal(out, before)
+
+    # Valid INT8 prepared_input is accepted by ConvRot Trellis reference execution.
+    valid_int8_prep = PreparedMoEInput(
+        data=torch.zeros((1, 128), dtype=torch.int8),
+        scale=torch.ones((1,), dtype=torch.float32),
+        logical_dtype=torch.bfloat16,
+        group_size=64,
+        is_int8=True,
+    )
+    int8_prep_out = moe_ffn(x, weights, ids, wts, prepared_input=valid_int8_prep)
+    assert torch.equal(int8_prep_out, torch.zeros_like(x))
 
     # Autograd guard on scale.
     with torch.enable_grad():
@@ -5795,8 +5820,14 @@ def _assert_amd_trellis_compiled_kernels(
                 assert instr in amdgcn
             assert "v_rndne_f32" not in amdgcn
         elif name.startswith("trellis_int8_gemv"):
-            assert kernel.metadata.shared <= 8
-            for instr in ("v_dot4_i32_i8", "v_perm_b32", "v_sad_u8", "v_mul_u32_u24"):
+            assert kernel.metadata.shared == 0
+            for instr in (
+                "v_dot4_i32_i8",
+                "ds_bpermute_b32",
+                "v_perm_b32",
+                "v_sad_u8",
+                "v_mul_u32_u24",
+            ):
                 assert instr in amdgcn
             assert "v_rndne_f32" not in amdgcn
         elif name in ("trellis_decode", "trellis_gemv_up", "trellis_gemv_down"):
@@ -5889,6 +5920,7 @@ def test_offline_rdna4_trellis_dense_batched_compiles_zero_spills(
         "trellis_int8_gemv_down",
         "trellis_int8_activate",
         "trellis_int8_weighted_reduce",
+        "trellis_int8_bucket",
         "bucket",
     }.issubset(compiled)
     _assert_amd_trellis_compiled_kernels(compiled, "gfx1201")
@@ -5971,6 +6003,7 @@ def test_offline_rdna4_trellis_moe_fast_paths_and_exclusions() -> None:
         "trellis_int8_activate",
         "trellis_int8_reduce",
         "trellis_int8_weighted_reduce",
+        "trellis_int8_bucket",
         "trellis_gluon_w8a8_up",
         "trellis_gluon_w8a8_down",
     }
@@ -6063,6 +6096,7 @@ def test_offline_nvidia_sm12x_trellis_w8a8_fast_paths_and_exclusions() -> None:
         "trellis_int8_activate",
         "trellis_int8_reduce",
         "trellis_int8_weighted_reduce",
+        "trellis_int8_bucket",
     }
     w8a8_gemv_keys = {"trellis_w8a8_gemv_up", "trellis_w8a8_gemv_down"}
     gluon_keys = {"trellis_gluon_w8a8_up", "trellis_gluon_w8a8_down"}
@@ -7100,6 +7134,11 @@ def test_gpu_rdna4_trellis_decode_int8_dot4_edge_cases() -> None:
             ids = torch.randint(0, 4, (rows, 2), device="cuda", dtype=torch.int64)
             wts = (torch.rand((rows, 2), device="cuda", dtype=dtype) + 0.1).to(dtype)
             prep = prepare_moe_input(x, w) if use_prep else None
+            if prep is not None:
+                assert prep.is_int8 is True
+                assert prep.data.dtype is torch.int8
+                assert prep.scale is not None
+                assert prep.scale.dtype is torch.float32
             actual, launches = _record_triton_launches(
                 lambda x=x, w=w, ids=ids, wts=wts, prep=prep: moe_ffn(
                     x, w, ids, wts, prepared_input=prep
@@ -7108,7 +7147,7 @@ def test_gpu_rdna4_trellis_decode_int8_dot4_edge_cases() -> None:
             assert sum("trellis_moe_int8_dot4_gemv_kernel" in name for name in launches) >= 2
             assert not any("trellis_moe_gemv_kernel" in name for name in launches)
             expected_i8 = moe_ffn(x, w_int8, ids, wts)
-            if dtype != torch.float32 and not use_prep:
+            if dtype != torch.float32:
                 assert torch.equal(actual, expected_i8)
             _assert_trellis_decode_matches_oracle(actual, x, w, ids, wts)
 
@@ -7154,6 +7193,12 @@ def test_gpu_rdna4_trellis_decode_int8_dot4_edge_cases() -> None:
         )
         assert sum("trellis_moe_gemv_kernel" in name for name in launches_mis) >= 2
         assert not any("trellis_moe_int8_dot4_gemv_kernel" in name for name in launches_mis)
+        prep_mis = prepare_moe_input(x_mis, w_mis)
+        assert prep_mis.is_int8 is False
+        assert prep_mis.data.dtype is torch.float32
+        assert prep_mis.scale is None
+        out_mis_prep = moe_ffn(x_mis, w_mis, ids_mis, wts_mis, prepared_input=prep_mis)
+        assert torch.equal(out_mis_prep, out_mis)
         _assert_matches_reference(
             out_mis,
             _reference_for_weights(x_mis, w_mis, ids_mis, wts_mis),
