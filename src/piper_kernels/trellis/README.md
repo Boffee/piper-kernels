@@ -119,10 +119,13 @@ unrounded FP32 weight path).
   - *Zero-LDS Gluon wave32 `ds_bpermute_b32` + `v_dot4_i32_i8` W8A8 GEMV*
     ([`_amd/gemv_int8.py`](_amd/gemv_int8.py)): serves low-`M` linear (`M = 1..8`, or
     `M = 1..4` for `N >= K` variable-row projections) and MoE decode/batched
-    (`avg_m <= 8`, uniform, 2-D, and 1-D `slot_offsets`). Uses the `one_win` 2-`bpermute`
+    (`avg_m <= 8`, uniform, 2-D, and 1-D `slot_offsets`). Uses 2-stage software-prefetched
+    K-block pipelining (`unroll_k = 2`), fused 2-row `ds_bpermute_b32` + 8-weight
+    `v_perm_b32` packing on `block_n = 2` `single_b32` / `one_win` tiers, the `one_win`
     4-state fast path at `<= 2.25 bpw`, 4-`bpermute` interleaved `gluon_decode_v2_8w_int8`
     (`V2-ch4s`) above `2.25 bpw`, and mirrors `W[0]` into unused `wo[wpb >> 1]` on odd-word
-    `b64` rates so circular wrap stays branchless inside the inner loop.
+    `b64` rates (statically specialized via `odd_wpb_mode`) so circular wrap stays
+    branchless inside the inner loop.
   - *Fused Gluon LDS W8A8 WMMA* ([`_amd/isa.py`](_amd/isa.py)): serves linear `M = 9..512`
     and MoE prefill `avg_m <= 512` (`block_size % 64 == 0`, uniform and variable-row
     including unaligned 1-D `slot_offsets`) with a single circular 2-word Fix8+Rnd decode

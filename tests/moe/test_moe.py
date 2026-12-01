@@ -6899,7 +6899,7 @@ def test_gpu_trellis_prefill_intra_expert_row_windowing(
 def test_gpu_rdna4_trellis_prefill_gluon_w8a8_bit_exact() -> None:
     # Cover all 6 M-tiers (avg_m=8, 24, 48, 96, 192, 256, 512), uniform + var2d + var1d
     # (both 4B-aligned and unaligned mod-4 slot_offsets), non-multiple-of-128 out_features,
-    # and needs_w2={False, True}.
+    # and rates up to 6.0 bpw.
     cases: list[
         tuple[
             int,
@@ -7113,9 +7113,9 @@ def test_gpu_convrot_int8_gather_free_prefill_tiers_and_trellis_parity() -> None
 )
 def test_gpu_rdna4_trellis_decode_int8_dot4_edge_cases() -> None:
     torch.manual_seed(9860)
-    # 6 bpw (needs_w2=True), block_size=16, variable 1D/2D with prepared_input, and FP32.
+    # 6.0 bpw, block_size=16, variable 1D/2D with prepared_input, and FP32.
     specs = [
-        ("needs_w2_6bpw", ("uniform", "uniform"), 64, 64, 6.0, torch.bfloat16, False),
+        ("uniform_6bpw", ("uniform", "uniform"), 64, 64, 6.0, torch.bfloat16, False),
         ("down_bs16", ("uniform", "uniform"), 64, 16, 6.0, torch.float16, False),
         ("var1d_fp16_prep", ("var1d", "var1d"), None, None, 4.5, torch.float16, True),
         ("var2d_bf16_prep", ("var2d", "var2d"), None, None, 4.5, torch.bfloat16, True),
@@ -7223,7 +7223,7 @@ def test_gpu_sm120_trellis_w8a8_decode_and_prefill_bit_exact() -> None:
     #    uniform/var2d/var1d (aligned & 1B unaligned slot_offsets), prepared_input, activations.
     decode_specs = [
         (
-            "needs_w2_6bpw_bs64",
+            "uniform_6bpw_bs64",
             ("uniform", "uniform"),
             256,
             128,

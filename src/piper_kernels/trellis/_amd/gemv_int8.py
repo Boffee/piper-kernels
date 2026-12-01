@@ -391,7 +391,7 @@ def _load_step_weights(
     single_b32: gl.constexpr,
     has_tail_bytes: gl.constexpr,
 ):
-    """Load block ``b`` bitstreams and UE4M4 scales for 1 or 2 output rows."""
+    """Load block ``b`` bitstreams and 6-bit fixed-point block scales for 1 or 2 output rows."""
     b64 = b.to(gl.int64)
     if has_tail_bytes:
         we0, wo0 = _load_block_bytes(

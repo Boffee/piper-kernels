@@ -27,10 +27,12 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
   circular blocks with `WRAP_GUARD_BYTES = 0`, 6-bit fixed-point integer `block_scales`
   `m_b = code & 63`, and one canonical INT8 weight representation across decode,
   dequantize, linear, and MoE—requiring even `block_size` in `[16, 256]`). Updated shared
-  Triton, AMD RDNA4 (`gfx1200`/`gfx1201`), and NVIDIA SM12x (`sm120`/`sm121`, including
-  persistent V=2 L=18 FP16×2 Viterbi, zero-SMEM `dp4a` W8A8 GEMV with `one_win` and
-  2-stage whole-block prefetch, and single-tier SMEM `mma_v2`) linear and MoE kernels to
-  the unified v4 decoder.
+  Triton, AMD RDNA4 (`gfx1200`/`gfx1201`, with 2-stage prefetched and fused 2-row
+  `ds_bpermute_b32` W8A8 GEMV and single-tier LDS WMMA), and NVIDIA SM12x (`sm120`/`sm121`,
+  including persistent V=2 L=18 FP16×2 Viterbi, zero-SMEM `dp4a` W8A8 GEMV with `one_win`
+  and 2-stage whole-block prefetch, and single-tier SMEM `mma_v2`) linear and MoE kernels
+  to the unified v4 decoder, and parallelized wide-`I` (`intermediate_size > 4096`) MoE
+  INT8 activation and quantization in two stages across `K` tiles.
 
 - `piper_kernels.linear.convrot.trellis` and `piper_kernels.moe` (NVIDIA SM12x): replaced
   the SM12x `FP16×2` continuous A16 GEMV path with a shared zero-SMEM Gluon `dp4a.s32.s32`
