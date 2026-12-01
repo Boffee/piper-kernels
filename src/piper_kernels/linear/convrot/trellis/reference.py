@@ -16,19 +16,13 @@ def _decode_trellis_qdata(
     block_scales: torch.Tensor,
     row_offsets: torch.Tensor | None,
     block_size: int,
-    *,
-    round_int8: bool = True,
 ) -> torch.Tensor:
     out_features, blocks_per_row = block_scales.shape
     in_features = blocks_per_row * block_size
     if row_offsets is None:
         layout = TrellisLayout.from_storage(block_size, bitstreams.shape[2])
-        return decode_reference(bitstreams, block_scales, layout, round_int8=round_int8).reshape(
-            out_features, in_features
-        )
-    return decode_variable_rows_reference(
-        bitstreams, block_scales, row_offsets, block_size, round_int8=round_int8
-    )
+        return decode_reference(bitstreams, block_scales, layout).reshape(out_features, in_features)
+    return decode_variable_rows_reference(bitstreams, block_scales, row_offsets, block_size)
 
 
 def linear_a16(
@@ -51,9 +45,7 @@ def linear_a16(
     leading_shape = input.shape[:-1]
     rows = math.prod(leading_shape)
     with torch.amp.autocast(input.device.type, enabled=False):
-        qdata = _decode_trellis_qdata(
-            bitstreams, block_scales, row_offsets, block_size, round_int8=False
-        )
+        qdata = _decode_trellis_qdata(bitstreams, block_scales, row_offsets, block_size)
         rotated = rotate_groups(input.reshape(rows, in_features).float(), group_size)
         accumulated = torch.matmul(rotated, qdata.float().T)
         accumulated.mul_(scale.reshape(1, out_features).to(torch.float32))
@@ -79,9 +71,7 @@ def linear_w8a8(
     if empty is not None:
         return empty
     with torch.amp.autocast(input.device.type, enabled=False):
-        qdata = _decode_trellis_qdata(
-            bitstreams, block_scales, row_offsets, block_size, round_int8=True
-        )
+        qdata = _decode_trellis_qdata(bitstreams, block_scales, row_offsets, block_size)
         return int8_reference.linear(input, qdata, scale, group_size, bias)
 
 

@@ -75,7 +75,7 @@ def _trellis_weight(
     block_size=64,
     group_size=64,
     variable_rows=False,
-    widths=(20, 24, 28, 36, 44, 52),
+    widths=(16, 20, 24, 32, 40, 48),
     extra_tail_bytes=0,
     dtype=torch.bfloat16,
     device="cpu",
@@ -315,8 +315,8 @@ def test_cuda_quantized_linear_composition(cls, high_first, compiled, creation_d
     [
         (False, (28,), 0),
         (True, (28,), 0),
-        (True, (20, 24, 28, 36, 44, 52), 0),
-        (True, (20, 24, 32, 52), 19),
+        (True, (16, 20, 24, 32, 40, 48), 0),
+        (True, (16, 20, 28, 48), 19),
     ],
 )
 def test_trellis_sharding_preserves_full_weight_and_linear(variable_rows, widths, extra_tail_bytes):
@@ -380,7 +380,7 @@ def test_trellis_full_extent_nested_and_lcm_alignment(variable_rows):
         block_size=224,
         group_size=64,
         variable_rows=variable_rows,
-        widths=(60, 84, 116, 144, 172) if variable_rows else (116,),
+        widths=(56, 80, 112, 140, 168) if variable_rows else (112,),
     )
     reference = full.dequantize(torch.float32)
 
@@ -423,7 +423,7 @@ def test_trellis_row_shard_byte_range_and_validation():
         block_size=64,
         group_size=64,
         variable_rows=True,
-        widths=(20, 24, 28, 36, 52),
+        widths=(16, 20, 24, 32, 48),
         extra_tail_bytes=11,
     )
     assert full.row_offsets is not None
@@ -472,8 +472,8 @@ def test_trellis_row_shard_byte_range_and_validation():
         (torch.tensor([[0, 20, 44]], dtype=torch.int32), ValueError, "1-D int32 tensor"),
         (torch.tensor([-4, 20, 44], dtype=torch.int32), ValueError, "non-negative"),
         (torch.tensor([0, 24, 20], dtype=torch.int32), ValueError, "variable-row widths"),
-        (torch.tensor([0, 16, 40], dtype=torch.int32), ValueError, "variable-row widths"),
-        (torch.tensor([0, 20, 76], dtype=torch.int32), ValueError, "variable-row widths"),
+        (torch.tensor([0, 12, 36], dtype=torch.int32), ValueError, "variable-row widths"),
+        (torch.tensor([0, 20, 72], dtype=torch.int32), ValueError, "variable-row widths"),
         (torch.tensor([0, 22, 46], dtype=torch.int32), ValueError, "variable-row widths"),
         (
             torch.empty((5,), dtype=torch.int32, device="meta"),
@@ -524,7 +524,7 @@ def test_trellis_sharding_boundary_rejections_and_meta():
         block_size=64,
         group_size=64,
         variable_rows=True,
-        widths=(20, 28, 36, 52),
+        widths=(16, 24, 32, 48),
     )
     _, metadata = full.as_storage()
 
@@ -573,7 +573,7 @@ def test_trellis_sharding_boundary_rejections_and_meta():
         block_size=64,
         group_size=64,
         variable_rows=True,
-        widths=(20, 28, 36, 52),
+        widths=(16, 24, 32, 48),
     )
     noncontig_var.bitstreams = torch.empty(noncontig_var.bitstreams.numel() * 2, dtype=torch.uint8)[
         ::2
@@ -619,7 +619,7 @@ def test_cuda_trellis_linear_composition(mode, compiled, creation_device):
             block_size=64,
             group_size=64,
             variable_rows=mode == "variable",
-            widths=(20, 28, 36, 52) if mode == "variable" else (36,),
+            widths=(16, 24, 32, 48) if mode == "variable" else (36,),
             device=creation_device,
         )
     bias = torch.randn(384, device="cuda", dtype=torch.bfloat16)
@@ -669,7 +669,7 @@ def test_cuda_variable_row_trellis_multichunk_dim1_shard():
         block_size=64,
         group_size=64,
         variable_rows=True,
-        widths=(28, 36, 44, 52),
+        widths=(24, 32, 40, 48),
         extra_tail_bytes=37,
         device="cuda",
         seed=211,

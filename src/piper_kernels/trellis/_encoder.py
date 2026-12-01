@@ -1,20 +1,22 @@
-"""Coarse-to-fine trellis encoder: rotated FP32 rows to trellis-coded blocks.
+"""Coarse-to-fine Trellis v4 encoder: rotated FP32 rows to V=2 L=18 trellis blocks.
 
 The encoder minimizes each block's squared weight error (data-free, no Hessian)
-against the format's exact INT8 decode in three stages:
+against the format's exact fixed-point INT8 decode ``q = (n * m_b + 128) >> 8``
+(``m_b in [1, 63]``) in three stages:
 
 1. **Analytical scale selection** (fused Triton): a 17-point log-grid search of a
    Bennett-style 1MAD distortion + tail-clipping proxy picks each block's target
-   scale ``best_s`` and capped peak, then scores all 29 row-scale multipliers
-   ``m · s_c0`` (INT8 error plus trellis error at UE4M4-snapped block multipliers) to
-   fix the row scale ``p2`` and initial uint8 UE4M4 ``block_scales`` code.
-2. **Coarse L=12 cost check:** one cost-only ``FP16x2`` Viterbi pass (``COST_ONLY``,
-   no backpointers or traceback) over the 5 nearest UE4M4 values (``radius=2``) picks
-   each block's winning UE4M4 multiplier against actual 1MAD trellis dynamics.
-3. **Final L=16 pass & UE4M4 refit:** QTIP Algorithm 4's wrap overlap over the ``2 · 32``
-   positions around the boundary (skipping backpointer writes on the first 32 steps),
-   one constrained 16-bit ``FP16x2`` Viterbi pass, and a fused FP32 refit over the 33
-   nearest UE4M4 multipliers for the winning walk.
+   scale ``best_s`` and capped peak, then scores 29 row-scale multipliers
+   ``m · s_c0`` (INT8 error plus trellis error at snapped ``m_b in [1, 63]``) to
+   fix the row scale ``p2`` and initial uint8 ``block_scales`` code.
+2. **Coarse cost check:** one cost-only ``FP16x2`` Viterbi pass (``COST_ONLY``,
+   no backpointers or traceback) at ``L_coarse`` (14 for ``k <= 10``, 16 for
+   ``k in {11, 12}``) over the 5 nearest ``m_b`` codes (``radius=2``) picks each
+   block's winning ``m_b`` against actual V=2 chained-1MAD trellis dynamics.
+3. **Final L=18 pass & ``m_b`` refit:** QTIP Algorithm 4's wrap overlap over
+   ``2 · span`` V=2 steps around the boundary, one constrained 18-bit ``FP16x2``
+   Viterbi pass, and a fused exact integer refit over the 17 nearest ``m_b`` codes
+   (``radius=8``) for the winning walk.
 """
 
 # Triton's JIT launcher and constexpr arguments are not fully represented by its
@@ -34,22 +36,23 @@ from triton.language.extra import libdevice
 from piper_kernels._triton.runtime import device_context
 
 from ._layout import (
+    BLOCK_SCALE_MASK,
+    BLOCK_SCALE_ROUND,
+    BLOCK_SCALE_SHIFT,
     CODE_DIVISOR,
     CODE_RECIPROCAL,
     STATE_BITS,
-    UE4M4_MIN_POSITIVE,
-    WRAP_GUARD_BYTES,
+    VECTOR_DIM,
     TrellisLayout,
 )
 from ._nvidia.gluon_forward import FP16_SCALE, run_viterbi
-from ._reference import decode_states, decode_ue4m4, encode_ue4m4
-from .triton import _decode_lcg_numerator_i32
+from ._reference import decode_states
+from .triton import _decode_lcg_numerator_pair_i32
 
 _MIN_SCALE = 1e-8
-_COARSE_STATE_BITS = 12
-_OVERLAP_WINDOW = 32
-_UE4M4_SEARCH_RADIUS = 2
-_UE4M4_REFIT_RADIUS = 16
+_OVERLAP_WINDOW = 24
+_SCALE_SEARCH_RADIUS = 2
+_SCALE_REFIT_RADIUS = 8
 _ROW_MULTIPLIERS = tuple(2.0 ** (i / 16) for i in range(-4, 25))
 """Row-scale candidates ``m · s_c0``: 29 values in 4.4% steps from 0.84 to 2.83."""
 _MAX_CHUNK_WEIGHTS = 1 << 24
@@ -57,18 +60,24 @@ _MAX_LDLQ_CHUNK_ROWS = 4096
 _MAX_LDLQ_CHUNK_WEIGHTS = 1 << 27
 
 _MIN_SCALE_TL = tl.constexpr(_MIN_SCALE)
+_BLOCK_SCALE_ROUND_TL = tl.constexpr(BLOCK_SCALE_ROUND)
+_BLOCK_SCALE_SHIFT_TL = tl.constexpr(BLOCK_SCALE_SHIFT)
+_MAX_STD_Q = CODE_DIVISOR * (BLOCK_SCALE_MASK / float(1 << BLOCK_SCALE_SHIFT))
 
 
-def _round_ue4m4_positive(mult: torch.Tensor) -> torch.Tensor:
-    """Round pre-scaled multipliers to positive uint8 UE4M4 codes in ``[1, 255]``."""
-    return encode_ue4m4(mult.clamp(min=UE4M4_MIN_POSITIVE))
+def _round_block_scale_positive(mult: torch.Tensor) -> torch.Tensor:
+    """Round pre-scaled multipliers ``M_b`` to positive fixed-point codes ``m_b in [1, 63]``."""
+    return (
+        torch.round(mult * float(1 << BLOCK_SCALE_SHIFT)).clamp(1, BLOCK_SCALE_MASK).to(torch.uint8)
+    )
 
 
-def _compute_ue4m4_window(codes: torch.Tensor, radius: int) -> tuple[torch.Tensor, torch.Tensor]:
-    """Positive UE4M4 codes and FP32 multipliers within ``radius`` steps of ``codes``."""
+def _compute_scale_window(codes: torch.Tensor, radius: int) -> torch.Tensor:
+    """Positive fixed-point ``m_b`` codes in ``[1, 63]`` within ``radius`` steps of ``codes``."""
     offsets = torch.arange(-radius, radius + 1, device=codes.device, dtype=torch.int32)
-    cand_codes = (codes.to(torch.int32).unsqueeze(-1) + offsets).clamp(1, 255).to(torch.uint8)
-    return cand_codes, decode_ue4m4(cand_codes)
+    return (
+        (codes.to(torch.int32).unsqueeze(-1) + offsets).clamp(1, BLOCK_SCALE_MASK).to(torch.uint8)
+    )
 
 
 @triton.jit
@@ -90,7 +99,6 @@ def _estimate_block_scales_kernel(
     w = tl.load(w_ptr + bid * block_size + t, mask=mask, other=0.0).to(tl.float32)
     w_abs = tl.abs(w)
     amax = tl.max(w_abs, axis=0)
-    # Normalize by block amax before squaring so large finite weights never overflow FP32.
     u_scale = tl.maximum(amax, _MIN_SCALE_TL)
     u_abs = w_abs / u_scale
     u_amax = amax / u_scale  # pyright: ignore[reportOperatorIssue]
@@ -137,8 +145,6 @@ def _score_row_multipliers_kernel(
     if bid >= num_blocks:
         return
     row = bid // blocks_per_row
-    # Normalize by a constant positive scale for this row so argmin is invariant and
-    # large finite weights never overflow FP32 squaring.
     s0 = tl.load(sc_ptr + row * num_mults).to(tl.float32)
     t = tl.arange(0, tile_t)
     mask = t < block_size
@@ -148,7 +154,7 @@ def _score_row_multipliers_kernel(
     for m in range(num_mults):
         sc = tl.load(sc_ptr + row * num_mults + m)
         eff_s = tl.load(eff_s_ptr + bid * num_mults + m)
-        q = tl.minimum(tl.maximum(libdevice.nearbyint(w / sc), -127.0), 127.0)
+        q = tl.minimum(tl.maximum(libdevice.nearbyint(w / sc), -126.0), 126.0)
         sc_n = sc / s0
         eff_n = eff_s / s0
         d_i8 = tl.where(mask, wn - q * sc_n, 0.0)
@@ -162,36 +168,40 @@ def _score_row_multipliers_kernel(
 
 
 @triton.jit
-def _refit_ue4m4_kernel(
+def _refit_block_scale_kernel(
     w_ptr,
     states_ptr,
     p2_ptr,
-    window_ptr,
+    window_codes_ptr,
     out_idx_ptr,
     num_blocks,
-    block_size: tl.constexpr,
-    tile_t: tl.constexpr,
+    num_steps: tl.constexpr,
+    tile_steps: tl.constexpr,
     num_cands: tl.constexpr,
 ):
-    """Best UE4M4 multiplier index in ``window`` for the fixed ``states`` walk (FP32)."""
+    """Best fixed-point ``m_b`` index in ``window_codes`` for the fixed V=2 ``states`` walk."""
     bid = tl.program_id(0)
     if bid >= num_blocks:
         return
-    t = tl.arange(0, tile_t)
-    mask = t < block_size
-    w = tl.load(w_ptr + bid * block_size + t, mask=mask, other=0.0).to(tl.float32)
-    st = tl.load(states_ptr + bid * block_size + t, mask=mask, other=0).to(tl.uint32)
-    n = _decode_lcg_numerator_i32(st, use_dp4a=True).to(tl.float32)
+    t = tl.arange(0, tile_steps)
+    mask = t < num_steps
+    w0 = tl.load(w_ptr + bid * (num_steps * 2) + t * 2, mask=mask, other=0.0).to(tl.float32)
+    w1 = tl.load(w_ptr + bid * (num_steps * 2) + t * 2 + 1, mask=mask, other=0.0).to(tl.float32)
+    st = tl.load(states_ptr + bid * num_steps + t, mask=mask, other=0).to(tl.uint32)
+    n0, n1 = _decode_lcg_numerator_pair_i32(st, use_dp4a=True)
     p2 = tl.load(p2_ptr + bid).to(tl.float32)
-    w_scaled = w / p2
+    w0_scaled = w0 / p2
+    w1_scaled = w1 / p2
 
     best_err = tl.full((), float("inf"), tl.float32)
     best_idx = tl.full((), num_cands // 2, tl.int32)
     for c in range(num_cands):
-        mult = tl.load(window_ptr + bid * num_cands + c)
-        q = tl.minimum(tl.maximum(libdevice.rint(n * mult), -127.0), 127.0)
-        d = tl.where(mask, w_scaled - q, 0.0)
-        err = tl.sum(d * d, axis=0)
+        mb = tl.load(window_codes_ptr + bid * num_cands + c).to(tl.int32)
+        q0 = ((n0 * mb + _BLOCK_SCALE_ROUND_TL) >> _BLOCK_SCALE_SHIFT_TL).to(tl.float32)
+        q1 = ((n1 * mb + _BLOCK_SCALE_ROUND_TL) >> _BLOCK_SCALE_SHIFT_TL).to(tl.float32)
+        d0 = tl.where(mask, w0_scaled - q0, 0.0)
+        d1 = tl.where(mask, w1_scaled - q1, 0.0)
+        err = tl.sum(d0 * d0 + d1 * d1, axis=0)
         better = err < best_err
         best_err = tl.where(better, err, best_err)
         best_idx = tl.where(better, c, best_idx)
@@ -218,13 +228,17 @@ def _estimate_initial_scales(
             w, best_s, cap_amax, num_blocks, c_q, block_size=block_size, tile_t=tile_t, num_warps=4
         )
 
-    s_c0 = (cap_amax.view(rows, blocks_per_row).amax(-1) / 127.0).clamp(min=_MIN_SCALE)
+    s_from_rms = best_s.view(rows, blocks_per_row).amax(-1) / _MAX_STD_Q
+    s_from_amax = cap_amax.view(rows, blocks_per_row).amax(-1) / 126.0
+    s_c0 = torch.maximum(s_from_rms, s_from_amax).clamp(min=_MIN_SCALE)
     multipliers = torch.tensor(_ROW_MULTIPLIERS, dtype=torch.float32, device=device)
     sc_all = (s_c0[:, None] * multipliers[None, :]).contiguous()
     sc_blk = sc_all.repeat_interleave(blocks_per_row, dim=0)
     ratio = best_s[:, None] / sc_blk
-    cand_codes = _round_ue4m4_positive(ratio * CODE_RECIPROCAL)
-    eff_s = (decode_ue4m4(cand_codes) * (CODE_DIVISOR * sc_blk)).contiguous()
+    cand_codes = _round_block_scale_positive(ratio * CODE_RECIPROCAL)
+    eff_s = (
+        cand_codes.to(torch.float32) * (CODE_DIVISOR / float(1 << BLOCK_SCALE_SHIFT)) * sc_blk
+    ).contiguous()
 
     blk_errs = torch.empty(num_blocks, len(_ROW_MULTIPLIERS), dtype=torch.float32, device=device)
     with device_context(device):
@@ -244,7 +258,7 @@ def _estimate_initial_scales(
     best_m = blk_errs.view(rows, blocks_per_row, len(_ROW_MULTIPLIERS)).double().sum(1).argmin(-1)
     row_scale = sc_all.gather(1, best_m[:, None]).squeeze(1)
     p2 = row_scale.repeat_interleave(blocks_per_row)
-    block_codes = _round_ue4m4_positive((best_s / p2) * CODE_RECIPROCAL)
+    block_codes = _round_block_scale_positive((best_s / p2) * CODE_RECIPROCAL)
     return row_scale, p2, block_codes
 
 
@@ -254,60 +268,63 @@ def _search_and_refit_blocks(
     block_codes: torch.Tensor,
     layout: TrellisLayout,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Stages 2 and 3: L=12 scale search, wrap-overlap L=16 Viterbi, and UE4M4 refit."""
-    block_size = layout.block_size
+    """Stages 2 and 3: coarse scale search, wrap-overlap L=18 V=2 Viterbi, and ``m_b`` refit."""
+    num_steps = layout.num_steps
     num_blocks = w_flat.shape[0]
     widths = layout.compute_step_widths()
-    # Reversing step order aligns Viterbi's left-shift transitions with little-endian windows.
+    # Reversing step order aligns Viterbi's left-shift transitions with little-endian windows;
+    # keep the (w0, w1) pair order intact within each V=2 step.
     viterbi_widths = (widths[0], *widths[:0:-1])
-    w_norm_h = ((w_flat / p2_flat[:, None]).clamp(-256.0, 256.0) * FP16_SCALE).to(torch.float16)
+    w_norm_h = (
+        ((w_flat / p2_flat[:, None]).clamp(-256.0, 256.0) * FP16_SCALE)
+        .to(torch.float16)
+        .view(num_blocks, num_steps, VECTOR_DIM)
+    )
     w_rev_h = w_norm_h.flip(1).contiguous()
 
-    # 2. Cost-only L=12 UE4M4 block-multiplier refinement (no backpointers).
-    cand_codes, cand_mults = _compute_ue4m4_window(block_codes, _UE4M4_SEARCH_RADIUS)
+    # 2. Cost-only coarse block-scale refinement (L_coarse in {14, 16} so >= 4 overlap bits).
+    coarse_bits = 14 if max(widths) <= 10 else 16
+    cand_codes = _compute_scale_window(block_codes, _SCALE_SEARCH_RADIUS)
     num_cands = cand_codes.shape[1]
-    costs_12 = run_viterbi(
-        _COARSE_STATE_BITS,
+    costs_coarse = run_viterbi(
+        coarse_bits,
         viterbi_widths,
-        w_rev_h.repeat(num_cands, 1),
-        cand_mults.T.reshape(-1).contiguous(),
+        w_rev_h.repeat(num_cands, 1, 1),
+        cand_codes.T.reshape(-1).contiguous(),
         cost_only=True,
     ).view(num_cands, num_blocks)
-    block_codes = cand_codes.gather(1, costs_12.argmin(0)[:, None]).squeeze(1).contiguous()
-    alpha_16 = decode_ue4m4(block_codes).contiguous()
+    block_codes = cand_codes.gather(1, costs_coarse.argmin(0)[:, None]).squeeze(1).contiguous()
 
-    # 3. L=16 wrap overlap, constrained L=16 walk, and fused UE4M4 refit.
-    half = block_size // 2
+    # 3. L=18 wrap overlap, constrained L=18 V=2 walk, and fused fixed-point refit.
+    half = num_steps // 2
     span = min(_OVERLAP_WINDOW, half)
     rolled_widths = viterbi_widths[-half:] + viterbi_widths[:-half]
     ov_widths = rolled_widths[half - span : half + span]
-    ov_w_h = w_rev_h.roll(half, 1)[:, half - span : half + span].contiguous()
+    ov_w_h = w_rev_h.roll(half, 1)[:, half - span : half + span, :].contiguous()
     ov_states = run_viterbi(
-        STATE_BITS, ov_widths, ov_w_h, alpha_16, cost_only=False, write_bp_from=span
+        STATE_BITS, ov_widths, ov_w_h, block_codes, cost_only=False, write_bp_from=span
     )
     overlap = (ov_states[:, 0] >> viterbi_widths[0]).contiguous()
 
     v_states = run_viterbi(
-        STATE_BITS, viterbi_widths, w_rev_h, alpha_16, overlap, cost_only=False, write_bp_from=0
+        STATE_BITS, viterbi_widths, w_rev_h, block_codes, overlap, cost_only=False, write_bp_from=0
     )
     states = v_states.flip(1).contiguous()
 
-    refit_codes, refit_mults = _compute_ue4m4_window(block_codes, _UE4M4_REFIT_RADIUS)
-    refit_mults = refit_mults.contiguous()
+    refit_codes = _compute_scale_window(block_codes, _SCALE_REFIT_RADIUS).contiguous()
     best_idx = torch.empty(num_blocks, dtype=torch.int32, device=w_flat.device)
     with device_context(w_flat.device):
-        _refit_ue4m4_kernel[(num_blocks,)](
+        _refit_block_scale_kernel[(num_blocks,)](
             w_flat,
             states,
             p2_flat,
-            refit_mults,
+            refit_codes,
             best_idx,
             num_blocks,
-            block_size=block_size,
-            tile_t=triton.next_power_of_2(block_size),
-            num_cands=refit_mults.shape[1],
+            num_steps=num_steps,
+            tile_steps=triton.next_power_of_2(num_steps),
+            num_cands=refit_codes.shape[1],
             num_warps=4,
-            enable_fp_fusion=False,
         )
     final_codes = refit_codes.gather(1, best_idx[:, None].long()).squeeze(1).contiguous()
     return states, final_codes
@@ -362,13 +379,12 @@ def _encode_rows_ldlq(
                 tile_t=tile_t,
                 num_warps=4,
             )
-        block_codes = _round_ue4m4_positive((best_s / row_scale) * CODE_RECIPROCAL)
+        block_codes = _round_block_scale_positive((best_s / row_scale) * CODE_RECIPROCAL)
         states, final_codes = _search_and_refit_blocks(w_block, row_scale, block_codes, layout)
         bitstreams[:, block_idx, :] = pack_states(states, layout)
         block_scales[:, block_idx] = final_codes
         if block_idx > 0:
             q_block = decode_states(states, final_codes).to(torch.float32)
-            # Use original rotated weights so (W_orig - W_hat) @ L_tilde = W_target - W_hat.
             delta_block = w_rows[:, start:end] - q_block * row_scale[:, None]
             w_work[:, :start].addmm_(delta_block, feedback[start:end, :start])
 
@@ -396,17 +412,14 @@ def _build_pack_tables(
 
 
 def pack_states(states: torch.Tensor, layout: TrellisLayout) -> torch.Tensor:
-    """Little-endian bitstreams ``[N, bytes_per_block]`` uint8 with trailing guard bytes."""
+    """Guard-free little-endian bitstreams ``[N, code_bytes]`` uint8 from 18-bit ``states``."""
     source_index, shift_amount = _build_pack_tables(layout, states.device)
     narrow = states.to(torch.int32)
     code_bytes = layout.code_bytes
-    packed = torch.zeros(
-        states.shape[0], layout.bytes_per_block, dtype=torch.int32, device=states.device
-    )
+    packed = torch.zeros(states.shape[0], code_bytes, dtype=torch.int32, device=states.device)
     for bit in range(8):
         value = (narrow[:, source_index[:, bit]] >> shift_amount[:, bit]) & 1
-        packed[:, :code_bytes] |= value << bit
-    packed[:, code_bytes : code_bytes + WRAP_GUARD_BYTES] = packed[:, :WRAP_GUARD_BYTES]
+        packed |= value << bit
     return packed.to(torch.uint8)
 
 
@@ -416,11 +429,11 @@ def encode_matrix(
     *,
     feedback: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Trellis-coded storage of a rotated FP32 matrix ``[R, K]`` on an SM80+ CUDA device.
+    """Trellis v4 storage of a rotated FP32 matrix ``[R, K]`` on an SM80+ CUDA device.
 
     Returns ``(bitstreams [R, K/T, bytes] uint8, block_scales [R, K/T] uint8,
     scale [R, 1] float32)``. When ``feedback`` is supplied, encodes blocks from right to left
-    via Block-LDLQ error propagation. The values must be finite.
+    via Block-LDLQ error feedback. The values must be finite.
     """
     rows, cols = rotated.shape
     blocks_per_row = cols // layout.block_size
@@ -428,8 +441,8 @@ def encode_matrix(
     bitstreams = torch.empty(
         rows, blocks_per_row, layout.bytes_per_block, dtype=torch.uint8, device=device
     )
-    block_scales = torch.empty(rows, blocks_per_row, dtype=torch.uint8, device=device)
-    scale = torch.empty(rows, 1, dtype=torch.float32, device=device)
+    block_scales = torch.empty((rows, blocks_per_row), dtype=torch.uint8, device=device)
+    scale = torch.empty((rows, 1), dtype=torch.float32, device=device)
     if feedback is None:
         chunk_rows = max(1, _MAX_CHUNK_WEIGHTS // cols)
         for start_row in range(0, rows, chunk_rows):

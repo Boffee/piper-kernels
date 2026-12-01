@@ -152,7 +152,7 @@ def _decode_trellis_slot(
     if row_offsets is None:
         layout = TrellisLayout.from_storage(block_size, qdata.shape[3])
         slot_qdata = torch.index_select(qdata, 0, safe_slot_1d).squeeze(0)
-        return decode_reference(slot_qdata, slot_block_scales, layout, round_int8=False).reshape(
+        return decode_reference(slot_qdata, slot_block_scales, layout).reshape(
             slot_block_scales.shape[0], -1
         )
     slot_row_offsets = torch.index_select(row_offsets, 0, safe_slot_1d).squeeze(0)
@@ -168,7 +168,6 @@ def _decode_trellis_slot(
         slot_row_offsets,
         block_size,
         base_offset=base_offset,
-        round_int8=False,
     )
 
 

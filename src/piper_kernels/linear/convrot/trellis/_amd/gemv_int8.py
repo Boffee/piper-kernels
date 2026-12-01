@@ -29,12 +29,10 @@ from piper_kernels.trellis._amd.gemv_int8 import (
     gluon_int8_dot4_gemv_accumulate_k_blocks,
     uniform_gemv_tier_flags,
 )
-from piper_kernels.trellis._layout import WRAP_GUARD_BYTES, TrellisLayout
+from piper_kernels.trellis._layout import TrellisLayout
 
 from .._policy import GluonW8A8Launch
 from .policy import Rdna4Int8GemvSchedule
-
-_WRAP_GUARD_GL = gl.constexpr(WRAP_GUARD_BYTES)
 
 
 @gluon.jit
@@ -102,8 +100,7 @@ def trellis_int8_dot4_gemv_kernel(
     is_splitk: gl.constexpr,
     has_bias: gl.constexpr,
     single_b32: gl.constexpr,
-    tier_3w: gl.constexpr,
-    needs_w2: gl.constexpr,
+    one_win: gl.constexpr,
     unroll_k: gl.constexpr,
 ):
     """Fused RDNA4 wave32 ``ds_bpermute_b32`` + ``v_dot4_i32_i8`` Split-K W8A8 Linear GEMV."""
@@ -117,6 +114,7 @@ def trellis_int8_dot4_gemv_kernel(
     n0 = gl.minimum(pid_n, out_features - 1)
     bpr64 = blocks_per_row.to(gl.int64)
     row0_blk = n0.to(gl.int64) * bpr64
+    num_steps: gl.constexpr = block_size // 2
 
     if variable_rows:
         base_off = gl.load(row_offsets_ptr).to(gl.int64)
@@ -125,10 +123,10 @@ def trellis_int8_dot4_gemv_kernel(
         rel_off = row_off - base_off
         width_bytes = (row_next - row_off).to(gl.int32)
         row0_base = gl.maximum(rel_off, 0) * bpr64
-        eff_code_bits = gl.maximum(width_bytes - _WRAP_GUARD_GL, 0) * 8
-        eff_sb = eff_code_bits // block_size
-        eff_ws = eff_code_bits - eff_sb * block_size
-        ne0 = n0_in & (rel_off >= 0) & (width_bytes > _WRAP_GUARD_GL)
+        eff_code_bits = gl.minimum(gl.maximum(width_bytes, 0) * 8, num_steps * 12)
+        eff_sb = eff_code_bits // num_steps
+        eff_ws = eff_code_bits - eff_sb * num_steps
+        ne0 = n0_in & (rel_off >= 0) & (width_bytes > 0)
     else:
         width_bytes = bytes_per_block
         row0_base = row0_blk * bytes_per_block.to(gl.int64)
@@ -189,11 +187,11 @@ def trellis_int8_dot4_gemv_kernel(
         block_n=block_n,
         variable_rows=variable_rows,
         single_b32=single_b32,
-        tier_3w=tier_3w,
-        needs_w2=needs_w2,
+        one_win=one_win,
         has_tail_bytes=False,
         is_splitk=is_splitk,
         unroll_k=unroll_k,
+        may_be_unaligned=False,
     )  # fmt: skip
 
     rs0 = gl.load(rscale_ptr + n0, mask=n0_in, other=0.0) if not is_splitk else 0.0
@@ -248,19 +246,16 @@ def launch_w8a8_gemv(
     if (
         bitstreams.data_ptr() % 4 != 0
         or input_qdata.data_ptr() % x_align != 0
-        or bitstreams.numel() < 8
+        or bitstreams.numel() < 4
         or bitstreams.numel() % 4 != 0
     ):
         return False
 
     if launch.variable_rows:
         single_b32 = launch.block_size <= 128
-        tier_3w = True
-        needs_w2 = True
+        one_win = False
     else:
-        single_b32, tier_3w, needs_w2 = uniform_gemv_tier_flags(
-            launch.block_size, launch.bytes_per_block
-        )
+        single_b32, one_win = uniform_gemv_tier_flags(launch.block_size, launch.bytes_per_block)
 
     is_splitk = schedule.split_k > 1
     row_scale = scale.reshape(-1)
@@ -307,8 +302,7 @@ def launch_w8a8_gemv(
             is_splitk=is_splitk,
             has_bias=(not is_splitk) and launch.has_bias,
             single_b32=single_b32,
-            tier_3w=tier_3w,
-            needs_w2=needs_w2,
+            one_win=one_win,
             unroll_k=schedule.unroll_k,
             num_warps=schedule.num_warps,
         )
@@ -358,10 +352,9 @@ def compile_int8_gemv(
     has_bias = (not is_splitk) and (bias_dtype is not None)
     if variable_rows:
         single_b32 = block_size <= 128
-        tier_3w = True
-        needs_w2 = True
+        one_win = False
     else:
-        single_b32, tier_3w, needs_w2 = uniform_gemv_tier_flags(block_size, layout.bytes_per_block)
+        single_b32, one_win = uniform_gemv_tier_flags(block_size, layout.bytes_per_block)
 
     signature: dict[str, str] = {
         "xq_u32_ptr": "*u32",
@@ -391,8 +384,7 @@ def compile_int8_gemv(
         "is_splitk": is_splitk,
         "has_bias": has_bias,
         "single_b32": single_b32,
-        "tier_3w": tier_3w,
-        "needs_w2": needs_w2,
+        "one_win": one_win,
         "unroll_k": schedule.unroll_k,
     }
     attrs = {

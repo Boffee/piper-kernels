@@ -60,12 +60,12 @@ class MoEWeights:
 
     For ``"convrot_trellis"``, wrapping and dispatch perform no host readbacks: callers must
     ensure variable-row ``row_offsets`` (int32 ``[num_slots, out + 1]``) starts at 0 per slot
-    with per-row diffs ``row_offsets[s, r + 1] - row_offsets[s, r]`` (stored bytes per block,
-    including 4 wrap guard bytes) being multiples of 4 in
-    ``[ceil(2 * block_size / 32) * 4 + 4, floor(6 * block_size / 32) * 4 + 4]`` with each
+    with per-row diffs ``row_offsets[s, r + 1] - row_offsets[s, r]`` (guard-free stored bytes
+    per block) being multiples of 4 in
+    ``[ceil(2 * block_size / 32) * 4, floor(6 * block_size / 32) * 4]`` with each
     slot fitting in ``slot_bytes`` (2-D) or ``qdata.numel() - slot_offsets[s]`` (1-D), and
     ``slot_offsets`` are non-negative and within ``qdata.numel()``. ``block_scales`` stores
-    ``uint8`` pre-scaled UE4M4 multipliers (no NaN encodings exist).
+    ``uint8`` fixed-point block scales ``m_b = code & 63`` (all 256 byte values are valid).
     """
 
     up_gate_qdata: torch.Tensor

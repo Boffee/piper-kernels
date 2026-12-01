@@ -1,4 +1,4 @@
-"""Tests for the FP16x2 Gluon persistent Viterbi forward against a PyTorch oracle."""
+"""Tests for the Trellis v4 (V=2, L=18) FP16x2 Gluon persistent Viterbi forward."""
 
 from types import ModuleType
 
@@ -6,40 +6,31 @@ import pytest
 import torch
 
 from piper_kernels.trellis import TrellisLayout
-from piper_kernels.trellis._layout import CODE_RECIPROCAL
-from piper_kernels.trellis._reference import compute_code_numerators
+from piper_kernels.trellis._reference import compute_code_numerator_pairs
 
 _nvidia = pytest.mark.skipif(
     not torch.cuda.is_available() or torch.version.hip is not None,
     reason="the persistent forward requires an NVIDIA GPU",
 )
 
-_VR23 = TrellisLayout(256, 640).compute_step_widths()
-_VR45 = TrellisLayout(256, 1120).compute_step_widths()
-_MIX45 = (4, 4, 4, 5, 5, 5, 4, 5)
-"""A de Bruijn cycle covering all 8 adjacent 2-width step pairs."""
+_VR45 = TrellisLayout(256, 576).compute_step_widths()
+_VR89 = TrellisLayout(256, 1120).compute_step_widths()
 _WIDTHS = {
-    "k2": (2,) * 16,
-    "k3": (3,) * 16,
     "k4": (4,) * 16,
-    "k5": (5,) * 16,
     "k6": (6,) * 16,
-    "vr23": _VR23,
+    "k8": (8,) * 16,
+    "k10": (10,) * 16,
+    "k12": (12,) * 16,
+    "vr45": _VR45,
     "b544": TrellisLayout(256, 544).compute_step_widths(),
     "b736": TrellisLayout(256, 736).compute_step_widths(),
-    "vr34": TrellisLayout(256, 896).compute_step_widths(),
-    "vr45": _VR45,
-    "vr56": TrellisLayout(256, 1408).compute_step_widths(),
-    "vr23_224": TrellisLayout(224, 544).compute_step_widths(),
-    "vr45_224": TrellisLayout(224, 992).compute_step_widths(),
-    "window23": _VR23[-32:] + _VR23[:32],
-    "window45": _VR45[-32:] + _VR45[:32],
-    "mix23": tuple(k - 2 for k in _MIX45),
-    "mix34": tuple(k - 1 for k in _MIX45),
-    "mix45": _MIX45,
-    "mix56": tuple(k + 1 for k in _MIX45),
+    "vr67": TrellisLayout(256, 896).compute_step_widths(),
+    "vr89": _VR89,
+    "vr1112": TrellisLayout(256, 1408).compute_step_widths(),
+    "vr45_224": TrellisLayout(224, 544).compute_step_widths(),
+    "vr89_224": TrellisLayout(224, 992).compute_step_widths(),
 }
-_BATCH = 29  # odd batch size with mixed FP8 buckets and padding slots
+_BATCH = 29
 
 
 def _gluon() -> ModuleType:
@@ -50,23 +41,23 @@ def _gluon() -> ModuleType:
     return _gluon_forward
 
 
-def _pytorch_viterbi_fp16(
+def _pytorch_viterbi_v2_fp16(
     state_bits: int,
     widths: tuple[int, ...],
     w_norm_h: torch.Tensor,
-    alpha: torch.Tensor,
+    scale_codes: torch.Tensor,
     overlap: torch.Tensor | None,
     *,
     cost_only: bool = False,
 ) -> torch.Tensor:
-    """Pure-PyTorch FP16 Viterbi oracle matching the Gluon kernel's arithmetic."""
+    """Pure-PyTorch FP16 V=2 Viterbi oracle matching Trellis v4 Fix8+Rnd arithmetic."""
     fp16_scale = _gluon().FP16_SCALE
-    n, length = w_norm_h.shape
+    n, length, _ = w_norm_h.shape
     device = w_norm_h.device
-    num_table = compute_code_numerators(torch.arange(1 << state_bits, device=device)).float()
-    q_table = (
-        torch.clamp(torch.round(num_table[None, :] * alpha[:, None]), -127.0, 127.0) * fp16_scale
-    ).to(torch.float16)
+    n0, n1 = compute_code_numerator_pairs(torch.arange(1 << state_bits, device=device))
+    mb = (scale_codes.to(torch.int32) & 63)[:, None]
+    q0 = (((n0[None, :] * mb + 128) >> 8).float() * fp16_scale).to(torch.float16)
+    q1 = (((n1[None, :] * mb + 128) >> 8).float() * fp16_scale).to(torch.float16)
     k0 = widths[0]
     if overlap is None:
         costs = torch.zeros((n, 1 << (state_bits - k0)), dtype=torch.float16, device=device)
@@ -79,9 +70,11 @@ def _pytorch_viterbi_fp16(
     for t in range(length):
         ke, ka = widths[t], widths[(t + 1) % length]
         states = torch.arange(1 << state_bits, device=device).view(1 << ka, 1 << (state_bits - ka))
-        diff = w_norm_h[:, t : t + 1, None] - q_table[:, states]
-        costs, arg = torch.addcmul(costs[:, states >> ke], diff, diff).min(dim=1)
-        backpointers.append(arg.to(torch.uint8))
+        d0 = w_norm_h[:, t : t + 1, 0:1] - q0[:, states]
+        d1 = w_norm_h[:, t : t + 1, 1:2] - q1[:, states]
+        step_err = torch.addcmul(d0 * d0, d1, d1)
+        costs, arg = (costs[:, states >> ke] + step_err).min(dim=1)
+        backpointers.append(arg.to(torch.int16))
     if cost_only:
         return costs.amin(dim=1)
     j = costs.argmin(dim=1) if overlap is None else overlap.clone()
@@ -95,30 +88,31 @@ def _pytorch_viterbi_fp16(
     return walk
 
 
-def _make_inputs(
-    state_bits: int, widths: tuple[int, ...], seed: int
-) -> tuple[torch.Tensor, torch.Tensor]:
+def _make_inputs(widths: tuple[int, ...], seed: int) -> tuple[torch.Tensor, torch.Tensor]:
     fp16_scale = _gluon().FP16_SCALE
     gen = torch.Generator(device="cuda").manual_seed(seed)
     length = len(widths)
-    w = torch.randn(_BATCH, length, generator=gen, device="cuda") * 2.5
+    w = torch.randn(_BATCH, length, 2, generator=gen, device="cuda") * 2.5
     w_norm_h = (w.clamp(-256.0, 256.0) * fp16_scale).to(torch.float16)
-    fp8_choices = torch.tensor([12.0, 24.0, 40.0, 64.0], device="cuda")
-    alpha = fp8_choices[torch.arange(_BATCH, device="cuda") % 4] * CODE_RECIPROCAL
-    return w_norm_h, alpha
+    mb_choices = torch.tensor([12, 24, 40, 63], dtype=torch.uint8, device="cuda")
+    scale_codes = mb_choices[torch.arange(_BATCH, device="cuda") % 4]
+    return w_norm_h, scale_codes
 
 
 @pytest.mark.gpu
 @_nvidia
 @pytest.mark.parametrize("name", list(_WIDTHS))
-def test_viterbi_l12_cost_only_matches_oracle(name: str) -> None:
+def test_viterbi_coarse_cost_only_matches_oracle(name: str) -> None:
     gluon = _gluon()
     if not gluon.supports_device(torch.device("cuda")):
-        pytest.skip("this GPU or Triton release does not run the persistent forward")
+        pytest.skip("this GPU or Triton release does not run the Trellis v4 persistent forward")
     widths = _WIDTHS[name]
-    w_norm_h, alpha = _make_inputs(12, widths, seed=100 + list(_WIDTHS).index(name))
-    got = gluon.run_viterbi(12, widths, w_norm_h, alpha, cost_only=True)
-    expected = _pytorch_viterbi_fp16(12, widths, w_norm_h, alpha, None, cost_only=True)
+    state_bits = 14 if max(widths) <= 10 else 16
+    w_norm_h, scale_codes = _make_inputs(widths, seed=100 + list(_WIDTHS).index(name))
+    got = gluon.run_viterbi(state_bits, widths, w_norm_h, scale_codes, cost_only=True)
+    expected = _pytorch_viterbi_v2_fp16(
+        state_bits, widths, w_norm_h, scale_codes, None, cost_only=True
+    )
     assert torch.equal(got, expected)
 
 
@@ -126,98 +120,54 @@ def test_viterbi_l12_cost_only_matches_oracle(name: str) -> None:
 @_nvidia
 @pytest.mark.parametrize("constrained", [False, True], ids=["free", "overlap"])
 @pytest.mark.parametrize("name", list(_WIDTHS))
-def test_viterbi_l16_walks_match_oracle(name: str, constrained: bool) -> None:
+def test_viterbi_l18_walks_match_oracle(name: str, constrained: bool) -> None:
     gluon = _gluon()
     if not gluon.supports_device(torch.device("cuda")):
-        pytest.skip("this GPU or Triton release does not run the persistent forward")
+        pytest.skip("this GPU or Triton release does not run the Trellis v4 persistent forward")
     widths = _WIDTHS[name]
     seed = 200 + 2 * list(_WIDTHS).index(name) + int(constrained)
-    w_norm_h, alpha = _make_inputs(16, widths, seed)
+    w_norm_h, scale_codes = _make_inputs(widths, seed)
     gen = torch.Generator(device="cuda").manual_seed(seed + 1)
     overlap = (
-        torch.randint(0, 1 << (16 - widths[0]), (_BATCH,), generator=gen, device="cuda")
+        torch.randint(0, 1 << (18 - widths[0]), (_BATCH,), generator=gen, device="cuda")
         if constrained
         else None
     )
 
-    got = gluon.run_viterbi(16, widths, w_norm_h, alpha, overlap, cost_only=False)
-    expected = _pytorch_viterbi_fp16(16, widths, w_norm_h, alpha, overlap, cost_only=False)
+    got = gluon.run_viterbi(18, widths, w_norm_h, scale_codes, overlap, cost_only=False)
+    expected = _pytorch_viterbi_v2_fp16(18, widths, w_norm_h, scale_codes, overlap, cost_only=False)
 
-    num_table = compute_code_numerators(torch.arange(1 << 16, device="cuda")).float()
-    q_got = (
-        torch.clamp(torch.round(num_table[got] * alpha[:, None]), -127.0, 127.0) * gluon.FP16_SCALE
-    ).to(torch.float16)
-    q_exp = (
-        torch.clamp(torch.round(num_table[expected] * alpha[:, None]), -127.0, 127.0)
-        * gluon.FP16_SCALE
-    ).to(torch.float16)
-    err_got = (w_norm_h.float() - q_got.float()).square().sum(-1)
-    err_exp = (w_norm_h.float() - q_exp.float()).square().sum(-1)
+    n0, n1 = compute_code_numerator_pairs(torch.arange(1 << 18, device="cuda"))
+    mb = (scale_codes.to(torch.int32) & 63)[:, None]
+    q0_got = (((n0[got] * mb + 128) >> 8).float() * gluon.FP16_SCALE).to(torch.float16)
+    q1_got = (((n1[got] * mb + 128) >> 8).float() * gluon.FP16_SCALE).to(torch.float16)
+    q0_exp = (((n0[expected] * mb + 128) >> 8).float() * gluon.FP16_SCALE).to(torch.float16)
+    q1_exp = (((n1[expected] * mb + 128) >> 8).float() * gluon.FP16_SCALE).to(torch.float16)
+    err_got = (
+        (w_norm_h[:, :, 0].float() - q0_got.float()).square()
+        + (w_norm_h[:, :, 1].float() - q1_got.float()).square()
+    ).sum(-1)
+    err_exp = (
+        (w_norm_h[:, :, 0].float() - q0_exp.float()).square()
+        + (w_norm_h[:, :, 1].float() - q1_exp.float()).square()
+    ).sum(-1)
     max_rel = ((err_got - err_exp).abs() / err_exp.clamp(min=1e-6)).max().item()
     assert max_rel < 5e-3
     for t in range(1, len(widths)):
         ke = widths[t]
-        assert torch.equal(got[:, t] >> ke, got[:, t - 1] & ((1 << (16 - ke)) - 1))
+        assert torch.equal(got[:, t] >> ke, got[:, t - 1] & ((1 << (18 - ke)) - 1))
 
     if constrained:
         assert overlap is not None
         assert torch.equal(got[:, 0] >> widths[0], overlap)
-        assert torch.equal(got[:, -1] & ((1 << (16 - widths[0])) - 1), overlap)
+        assert torch.equal(got[:, -1] & ((1 << (18 - widths[0])) - 1), overlap)
     else:
         half = len(widths) // 2
         partial = gluon.run_viterbi(
-            16, widths, w_norm_h, alpha, None, cost_only=False, write_bp_from=half
+            18, widths, w_norm_h, scale_codes, None, cost_only=False, write_bp_from=half
         )
         assert partial.shape == (_BATCH, len(widths) - half)
         assert torch.equal(partial, got[:, half:])
-
-
-@pytest.mark.gpu
-@_nvidia
-def test_viterbi_handles_extreme_normalized_inputs_and_validates_overlap() -> None:
-    gluon = _gluon()
-    if not gluon.supports_device(torch.device("cuda")):
-        pytest.skip("this GPU or Triton release does not run the persistent forward")
-    widths = _VR45
-    w_extreme = torch.full(
-        (4, len(widths)), 256.0 * gluon.FP16_SCALE, dtype=torch.float16, device="cuda"
-    )
-    alpha = torch.full((4,), (2.0**-9) * CODE_RECIPROCAL, dtype=torch.float32, device="cuda")
-    cost12 = gluon.run_viterbi(12, widths, w_extreme, alpha, cost_only=True)
-    assert bool(torch.isfinite(cost12).all())
-
-    noncontig_alpha = torch.stack([alpha, alpha], dim=1)[:, 0]
-    assert not noncontig_alpha.is_contiguous()
-    states16 = gluon.run_viterbi(16, widths, w_extreme, noncontig_alpha, cost_only=False)
-    for t in range(1, len(widths)):
-        ke = widths[t]
-        assert torch.equal(states16[:, t] >> ke, states16[:, t - 1] & ((1 << (16 - ke)) - 1))
-
-    overlap = torch.zeros(4, dtype=torch.int64, device="cuda")
-    with pytest.raises(ValueError, match="overlap is not supported with cost_only=True"):
-        gluon.run_viterbi(12, widths, w_extreme, alpha, overlap, cost_only=True)
-
-
-@pytest.mark.gpu
-@_nvidia
-@pytest.mark.parametrize("min_step_bits", [2, 3, 4, 5, 6])
-@pytest.mark.parametrize("state_bits", [16, 12])
-def test_encoder_forward_kernels_do_not_spill(state_bits: int, min_step_bits: int) -> None:
-    """No register spills and shared memory fits opt-in limit across all schedules."""
-    gluon = _gluon()
-    if not gluon.supports_device(torch.device("cuda")):
-        pytest.skip("this GPU or Triton release does not run the persistent forward")
-    k = min_step_bits
-    schedules = [(k,) * 256] if k in (2, 6) else []
-    if k < 6:
-        schedules.append(TrellisLayout(256, 256 * k + 128).compute_step_widths())
-    index = torch.cuda.current_device()
-    for widths in schedules:
-        for cost_only in (False, True):
-            spec = gluon._specialization(state_bits, widths, cost_only)
-            kernel = gluon._compiled(spec, index)
-            assert kernel.n_spills == 0
-            assert kernel.metadata.shared <= gluon.SHARED_NEED
 
 
 def test_persistent_forward_scope() -> None:

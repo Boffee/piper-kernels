@@ -129,8 +129,8 @@ def test_trellis_transcode_rejects_cpu_storage() -> None:
 @pytest.mark.parametrize(
     ("change", "message"),
     [
-        (lambda b, s, r: (b[..., :64], s, r), "take 64 to 192 code bytes in multiples of 4"),
-        (lambda b, s, r: (b[..., :143], s, r), "take 64 to 192 code bytes in multiples of 4"),
+        (lambda b, s, r: (b[..., :60], s, r), "take 64 to 192 code bytes in multiples of 4"),
+        (lambda b, s, r: (b[..., :139], s, r), "take 64 to 192 code bytes in multiples of 4"),
         (lambda b, s, r: (b.view(3, -1), s, r), "must be a 3-D uint8 tensor"),
         (lambda b, s, r: (b, s.float(), r), "block_scales must be uint8"),
         (lambda b, s, r: (b, s[:, :1], r), r"block_scales must be .* with shape \(3, 2\)"),
@@ -185,11 +185,11 @@ def _variable_storage(
 @pytest.mark.parametrize(
     ("block_size", "widths", "blocks_per_row", "noncontiguous"),
     [
-        (256, (68, 84, 100, 132, 144, 180), 2, False),
-        (224, (60, 72, 88, 116, 144, 172), 2, False),
+        (256, (64, 80, 96, 128, 144, 176), 2, False),
+        (224, (56, 68, 84, 112, 140, 168), 2, False),
         (256, (144,), 3, False),
         (256, (), 2, False),
-        (256, (68, 144, 196), 2, True),
+        (256, (64, 144, 192), 2, True),
     ],
 )
 def test_trellis_variable_rows_matches_rectangular_and_reference(
@@ -305,7 +305,7 @@ def test_trellis_variable_rows_rejects_incompatible_shape_without_mutating() -> 
 def test_from_hp_bytes_per_block_round_trips_through_variable_row_trellis() -> None:
     weight = (torch.randn(8, 512, generator=torch.Generator().manual_seed(7)) * 0.02).cuda()
     weight = weight.to(torch.bfloat16)
-    widths = [68, 84, 100, 132, 144, 180, 68, 196]
+    widths = [64, 80, 96, 128, 144, 176, 64, 192]
     widths_t = torch.tensor(widths, dtype=torch.int32, device="cuda")
     row_offsets = _row_offsets_from_widths(widths).cuda()
     blocks_per_row = 2

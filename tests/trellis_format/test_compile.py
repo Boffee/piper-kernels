@@ -1,4 +1,4 @@
-"""Compile coverage for trellis decode and encode kernels across target families."""
+"""Compile coverage for Trellis v4 decode and encode kernels across target families."""
 
 import re
 import sys
@@ -20,17 +20,14 @@ def _assert_decode_compiles_zero_spills(
     tile_steps: int,
     variable_rows: bool,
     exact_pow2: bool,
-    round_int8: bool,
-    needs_w2: bool,
     has_tail_bytes: bool,
     ptr_aligned: bool,
     q_u32_aligned: bool,
 ) -> None:
-    out_ptr_ty = "*i8" if round_int8 else "*fp32"
     signature = {
         "bitstreams": "*u8",
         "block_scales": "*u8",
-        "qdata": out_ptr_ty,
+        "qdata": "*i8",
         "num_blocks": "i32",
         "blocks_per_row": "i32",
         "bitstreams_bytes": "i64",
@@ -48,12 +45,10 @@ def _assert_decode_compiles_zero_spills(
         "tile_blocks": 4,
         "variable_rows": variable_rows,
         "exact_pow2": exact_pow2,
-        "needs_w2": needs_w2,
         "use_dp4a": target.backend == "cuda",
         "has_tail_bytes": has_tail_bytes,
         "ptr_aligned": ptr_aligned,
         "q_u32_aligned": q_u32_aligned,
-        "round_int8": round_int8,
         "use_sad_u8": use_sad_u8,
     }
     if variable_rows:
@@ -73,7 +68,8 @@ def _assert_decode_compiles_zero_spills(
         if use_sad_u8:
             assert "v_alignbit_b32" in amdgcn
             assert "v_bfe_u32" in amdgcn
-            if round_int8 and q_u32_aligned:
+            if q_u32_aligned:
+                assert "v_mad_i32_i24" in amdgcn
                 assert "v_perm_b32" in amdgcn
         vgpr_spills = re.search(r"\.vgpr_spill_count:\s*(\d+)", amdgcn)
         priv_size = re.search(r"\.private_segment_fixed_size:\s*(\d+)", amdgcn)
@@ -90,18 +86,16 @@ def _assert_decode_compiles_zero_spills(
     ptx = compiled.asm["ptx"]
     assert ptx
     assert "dp4a.s32.u32" in ptx
-    if not needs_w2:
-        assert "shf.r.clamp.b32" in ptx
-        assert "bfe.u32" in ptx
+    assert "shf.r.clamp.b32" in ptx
+    assert "bfe.u32" in ptx
     assert spills == 0
 
 
 @pytest.mark.parametrize(
-    ("variable_rows", "exact_pow2", "round_int8", "needs_w2"),
+    ("variable_rows", "exact_pow2"),
     [
-        pytest.param(False, True, True, False, id="uniform-pow2-int8"),
-        pytest.param(True, False, True, True, id="var-nonpow2-int8"),
-        pytest.param(True, False, False, True, id="var-nonpow2-fp32"),
+        pytest.param(False, True, id="uniform-pow2"),
+        pytest.param(True, False, id="var-nonpow2"),
     ],
 )
 @pytest.mark.parametrize(
@@ -117,19 +111,15 @@ def test_decode_kernel_compiles(
     target: GPUTarget,
     variable_rows: bool,
     exact_pow2: bool,
-    round_int8: bool,
-    needs_w2: bool,
 ) -> None:
     _assert_decode_compiles_zero_spills(
         target,
         tile_steps=256,
         variable_rows=variable_rows,
         exact_pow2=exact_pow2,
-        round_int8=round_int8,
-        needs_w2=needs_w2,
         has_tail_bytes=variable_rows,
         ptr_aligned=True,
-        q_u32_aligned=round_int8,
+        q_u32_aligned=True,
     )
 
 
@@ -139,8 +129,6 @@ def test_decode_kernel_compiles(
         "tile_steps",
         "variable_rows",
         "exact_pow2",
-        "round_int8",
-        "needs_w2",
         "has_tail_bytes",
         "ptr_aligned",
         "q_u32_aligned",
@@ -151,80 +139,36 @@ def test_decode_kernel_compiles(
             64,
             False,
             True,
-            True,
-            True,
             False,
             True,
             True,
-            id="sm120-t64-u-pow2-i8-w2",
+            id="sm120-t64-u-pow2",
         ),
         pytest.param(
             GPUTarget("cuda", 120, 32),
             64,
             True,
             False,
-            False,
-            True,
             True,
             True,
             False,
-            id="sm120-t64-var-nonpow2-fp32",
+            id="sm120-t64-var-nonpow2-q-unaligned",
         ),
         pytest.param(
             GPUTarget("cuda", 120, 32),
             128,
             False,
             False,
-            True,
-            False,
             False,
             True,
             True,
-            id="sm120-t128-u-nonpow2-i8",
-        ),
-        pytest.param(
-            GPUTarget("cuda", 120, 32),
-            128,
-            True,
-            True,
-            False,
-            True,
-            True,
-            True,
-            False,
-            id="sm120-t128-var-pow2-fp32",
-        ),
-        pytest.param(
-            GPUTarget("cuda", 120, 32),
-            256,
-            False,
-            True,
-            True,
-            True,
-            False,
-            True,
-            True,
-            id="sm120-t256-u-pow2-i8-w2",
-        ),
-        pytest.param(
-            GPUTarget("cuda", 120, 32),
-            256,
-            False,
-            False,
-            False,
-            False,
-            True,
-            True,
-            False,
-            id="sm120-t256-u-nonpow2-fp32",
+            id="sm120-t128-u-nonpow2",
         ),
         pytest.param(
             GPUTarget("cuda", 120, 32),
             256,
             True,
             False,
-            True,
-            True,
             True,
             False,
             True,
@@ -237,8 +181,6 @@ def test_decode_kernel_compiles(
             False,
             True,
             True,
-            True,
-            True,
             False,
             id="sm120-t256-var-q-unaligned",
         ),
@@ -247,34 +189,28 @@ def test_decode_kernel_compiles(
             256,
             False,
             True,
-            True,
-            False,
             False,
             True,
             True,
             marks=_HIP,
-            id="gfx942-t256-u-pow2-i8",
+            id="gfx942-t256-u-pow2",
         ),
         pytest.param(
             GPUTarget("hip", "gfx1201", 32),
             256,
             False,
             True,
-            True,
-            False,
             False,
             True,
             True,
             marks=_HIP,
-            id="gfx1201-t256-u-pow2-i8-aligned",
+            id="gfx1201-t256-u-pow2-aligned",
         ),
         pytest.param(
             GPUTarget("hip", "gfx1201", 32),
             256,
             True,
             False,
-            True,
-            True,
             True,
             False,
             False,
@@ -288,8 +224,6 @@ def test_decode_kernel_variant_paths_compile(
     tile_steps: int,
     variable_rows: bool,
     exact_pow2: bool,
-    round_int8: bool,
-    needs_w2: bool,
     has_tail_bytes: bool,
     ptr_aligned: bool,
     q_u32_aligned: bool,
@@ -299,8 +233,6 @@ def test_decode_kernel_variant_paths_compile(
         tile_steps=tile_steps,
         variable_rows=variable_rows,
         exact_pow2=exact_pow2,
-        round_int8=round_int8,
-        needs_w2=needs_w2,
         has_tail_bytes=has_tail_bytes,
         ptr_aligned=ptr_aligned,
         q_u32_aligned=q_u32_aligned,
@@ -313,7 +245,6 @@ _NVIDIA_SM80_TARGETS = [GPUTarget("cuda", architecture, 32) for architecture in 
 @pytest.mark.parametrize("target", _NVIDIA_SM80_TARGETS, ids=lambda target: f"cuda-{target.arch}")
 def test_encoder_triton_kernels_compile(target: GPUTarget) -> None:
     from piper_kernels.trellis import _encoder  # noqa: PLC0415
-    from piper_kernels.trellis._nvidia import gluon_forward as _gluon_forward  # noqa: PLC0415
 
     sources = [
         (
@@ -348,94 +279,21 @@ def test_encoder_triton_kernels_compile(target: GPUTarget) -> None:
         ),
         (
             ASTSource(
-                _encoder._refit_ue4m4_kernel,
+                _encoder._refit_block_scale_kernel,
                 {
                     "w_ptr": "*fp32",
                     "states_ptr": "*i64",
                     "p2_ptr": "*fp32",
-                    "window_ptr": "*fp32",
+                    "window_codes_ptr": "*u8",
                     "out_idx_ptr": "*i32",
                     "num_blocks": "i32",
                 },
-                constexprs={"block_size": 256, "tile_t": 256, "num_cands": 33},
+                constexprs={"num_steps": 128, "tile_steps": 128, "num_cands": 17},
             ),
             {"num_warps": 4, "enable_fp_fusion": False},
-        ),
-        (
-            ASTSource(
-                _gluon_forward._traceback_kernel,
-                {
-                    "bp_pair_ptr": "*u16",
-                    "slot_ptr": "*i64",
-                    "j_ptr": "*i64",
-                    "widths_ptr": "*i64",
-                    "states_ptr": "*i64",
-                    "batch": "i32",
-                    "num_pairs": "i32",
-                },
-                constexprs={
-                    "length": 256,
-                    "trace_steps": 256,
-                    "state_bits": 16,
-                    "width": 4096,
-                    "lb": 4,
-                    "block": 64,
-                },
-            ),
-            {"num_warps": 2},
         ),
     ]
     for source, options in sources:
         compiled, spills = compile_with_spill_stores(source, target=target, options=options)
         assert compiled.asm["ptx"]
         assert spills == 0
-
-
-@pytest.mark.parametrize("architecture", [80, 86, 89, 120])
-@pytest.mark.parametrize(("state_bits", "cost_only"), [(16, False), (12, True)])
-@pytest.mark.parametrize("step_widths", [(2,), (2, 3), (3, 4), (4, 5), (5, 6), (6,)], ids=str)
-def test_encoder_persistent_forward_compiles(
-    architecture: int, state_bits: int, cost_only: bool, step_widths: tuple[int, ...]
-) -> None:
-    from triton.experimental.gluon._runtime import GluonASTSource  # noqa: PLC0415
-
-    from piper_kernels.trellis._nvidia import gluon_forward as _gluon_forward  # noqa: PLC0415
-
-    widths = step_widths * (256 // len(step_widths))
-    arguments = _gluon_forward._compile_args(
-        *_gluon_forward._specialization(state_bits, widths, cost_only=cost_only)
-    )
-    num_warps = arguments.pop("num_warps")
-    signature = {
-        "w_pair_ptr": "*u32",
-        "alpha_cta_ptr": "*fp32",
-        "start_pair_ptr": "*i32",
-        "kinds_ptr": "*i32",
-        "out_ptr": "*u32",
-        "bp_pair_ptr": "*u16",
-        **dict.fromkeys(
-            ("num_pairs", "length", "outputs", "k0", "constrained", "write_bp_from"), "i32"
-        ),
-    }
-    kernel = _gluon_forward._forward_kernel
-    aligned = (
-        "w_pair_ptr",
-        "alpha_cta_ptr",
-        "start_pair_ptr",
-        "kinds_ptr",
-        "out_ptr",
-        "bp_pair_ptr",
-    )
-    compiled, spills = compile_with_spill_stores(
-        GluonASTSource(
-            kernel,
-            signature,
-            attrs={(kernel.arg_names.index(name),): [["tt.divisibility", 16]] for name in aligned},
-            constexprs=arguments,
-        ),
-        target=GPUTarget("cuda", architecture, 32),
-        options={"num_warps": num_warps},
-    )
-    assert compiled.asm["ptx"]
-    assert spills == 0
-    assert compiled.metadata.shared <= _gluon_forward.SHARED_NEED

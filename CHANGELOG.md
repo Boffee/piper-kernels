@@ -21,6 +21,15 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- **Breaking:** `piper_kernels.trellis`, `piper_kernels.weights`,
+  `piper_kernels.linear.convrot.trellis`, and `piper_kernels.moe`: redesigned the Trellis
+  wire format to v4 (`V = 2, L = 18`, chained 24-bit zero-increment hash, guard-free
+  circular blocks with `WRAP_GUARD_BYTES = 0`, 6-bit fixed-point integer `block_scales`
+  `m_b = code & 63`, and one canonical INT8 weight representation across decode,
+  dequantize, linear, and MoE—requiring even `block_size` in `[16, 256]`). Updated shared
+  Triton and AMD RDNA4 (`gfx1200`/`gfx1201`) linear and MoE kernels to the unified v4
+  decoder, and froze the NVIDIA SM12x handoff contract for the parallel NVIDIA port.
+
 - `piper_kernels.linear.convrot.trellis` and `piper_kernels.moe` (NVIDIA SM12x): replaced
   the SM12x `FP16×2` continuous A16 GEMV path with a shared zero-SMEM Gluon `dp4a.s32.s32`
   W8A8 GEMV (`M = 1..8` linear; `m1`/`batched` MoE) and extended fused Gluon SMEM W8A8

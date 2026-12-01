@@ -703,23 +703,22 @@ def _compile_nvfp4_decode(
     return compiled
 
 
-def _trellis_stream_meta(cfg: _CompileConfig) -> tuple[int, bool, bool, int, int]:
+def _trellis_stream_meta(cfg: _CompileConfig) -> tuple[int, bool, int, int]:
     tile_steps = triton.next_power_of_2(cfg.block_size)
     per_slot_2d = cfg.variable_rows and not cfg.has_slot_offsets
     if cfg.variable_rows:
-        return tile_steps, per_slot_2d, True, 1, 1
+        return tile_steps, per_slot_2d, 1, 1
     layout = default_layout_for_block_size(cfg.block_size, cfg.bytes_per_block)
-    needs_w2 = layout.block_bits > 5 * layout.block_size
     up_slot = cfg.up_gate_out * (cfg.hidden_size // cfg.block_size) * layout.bytes_per_block
     dn_slot = cfg.hidden_size * (cfg.intermediate_size // cfg.block_size) * layout.bytes_per_block
-    return tile_steps, per_slot_2d, needs_w2, up_slot, dn_slot
+    return tile_steps, per_slot_2d, up_slot, dn_slot
 
 
 def _compile_trellis_prefill(
     cfg: _CompileConfig, chunk_rows: int
 ) -> dict[str, triton.compiler.CompiledKernel]:
     compiled = _compile_int8_prefill(cfg, chunk_rows, slot_window=True)
-    tile_steps, per_slot_2d, needs_w2, up_slot, dn_slot = _trellis_stream_meta(cfg)
+    tile_steps, per_slot_2d, up_slot, dn_slot = _trellis_stream_meta(cfg)
     stream_bytes = up_slot if (cfg.variable_rows or dn_slot % 4 == 0) else dn_slot
     use_dp4a, use_sad_u8, has_tail_bytes, num_warps = _decode_stream_flags(
         cfg.accel,
@@ -739,7 +738,6 @@ def _compile_trellis_prefill(
             "filter_active": True,
             "has_slot_offsets": cfg.has_slot_offsets,
             "per_slot_2d": per_slot_2d,
-            "needs_w2": needs_w2,
             "use_dp4a": use_dp4a,
             "use_sad_u8": use_sad_u8,
             "has_tail_bytes": has_tail_bytes,
@@ -907,7 +905,7 @@ def _compile_trellis_prefill(
 def _compile_trellis_decode(
     cfg: _CompileConfig, *, batched: bool, rows: int
 ) -> dict[str, triton.compiler.CompiledKernel]:
-    tile_steps, per_slot_2d, needs_w2, up_slot, dn_slot = _trellis_stream_meta(cfg)
+    tile_steps, per_slot_2d, up_slot, dn_slot = _trellis_stream_meta(cfg)
     expected_slots = (
         min(cfg.num_slots, cfg.active_slots_hint) if cfg.active_slots_hint > 0 else cfg.num_slots
     )
@@ -942,7 +940,6 @@ def _compile_trellis_decode(
         "variable_rows": cfg.variable_rows,
         "has_slot_offsets": cfg.has_slot_offsets,
         "exact_pow2": cfg.block_size == tile_steps,
-        "needs_w2": needs_w2,
         "use_dp4a": sched.use_dp4a,
         "use_sad_u8": sched.use_sad_u8,
         "split_x_loads": sched.split_x_loads,
@@ -1135,7 +1132,7 @@ def _compile_sm12x_trellis_decode(
     if up_sched is None or dn_sched is None:
         return None
     bucket_block_m = max(up_sched.block_m, dn_sched.block_m) if batched else _schedule.BATCH_BLOCK_M
-    _, per_slot_2d, _, up_slot, dn_slot = _trellis_stream_meta(cfg)
+    _, per_slot_2d, up_slot, dn_slot = _trellis_stream_meta(cfg)
     up_tail = (
         cfg.variable_rows
         or (cfg.num_slots * up_slot) % 4 != 0

@@ -227,7 +227,6 @@ def compile_trellis_kernels(  # noqa: PLR0913
     layout = default_layout_for_block_size(block_size, bytes_per_block)
     effective_bytes = layout.bytes_per_block
     weight_bytes = out_features * blocks_per_row * effective_bytes
-    needs_w2 = True if variable_rows else (layout.block_bits > 5 * layout.block_size)
 
     tile_steps = triton.next_power_of_2(block_size)
     accel = AcceleratorTarget.from_compiler_target(target)
@@ -272,7 +271,6 @@ def compile_trellis_kernels(  # noqa: PLR0913
         "variable_rows": variable_rows,
         "exact_pow2": exact_pow2,
         "has_bias": has_bias,
-        "needs_w2": needs_w2,
         "use_dp4a": schedule.use_dp4a,
         "use_sad_u8": schedule.use_sad_u8,
         "split_x_loads": schedule.split_x_loads,

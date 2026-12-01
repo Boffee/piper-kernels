@@ -275,31 +275,24 @@ def validate_storage(
 
 
 class ConvRotTrellisTensor(QuantizedWeight):  # pyright: ignore[reportIncompatibleMethodOverride]
-    """Trellis-coded ConvRot 2-D linear weight for direct ``F.linear`` execution.
+    """Trellis v4 coded ConvRot 2-D linear weight for direct ``F.linear`` execution.
 
     Stores the same packed tensors encoded by :class:`~piper_kernels.trellis.TrellisStorage`:
-    ``bitstreams`` (uint8 ``[out, blocks, bytes]`` with 4-byte-aligned blocks for uniform
-    rates, or 1-D uint8 ``[total_bytes]`` with ``row_offsets`` int32 ``[out + 1]`` for
-    variable-row rates), ``block_scales`` (uint8 UE4M4 ``[out, blocks]`` storing pre-scaled
-    multipliers), and ``scale`` (float32 ``[out, 1]``).
+    ``bitstreams`` (uint8 ``[out, blocks, bytes]`` with guard-free 4-byte-aligned blocks
+    for uniform rates, or 1-D uint8 ``[total_bytes]`` with ``row_offsets`` int32
+    ``[out + 1]`` for variable-row rates), ``block_scales`` (uint8 ``[out, blocks]`` whose
+    low 6 bits hold fixed-point block scale ``m_b = code & 63``), and ``scale`` (float32
+    ``[out, 1]``).
 
     Caller preconditions match trellis decoding: variable-row ``row_offsets`` starts at 0
-    with per-row diffs ``row_offsets[r + 1] - row_offsets[r]`` (stored bytes per block,
-    including 4 trailing wrap guard bytes) being multiples of 4 in
-    ``[ceil(2 * block_size / 32) * 4 + 4, floor(6 * block_size / 32) * 4 + 4]``
-    and ``row_offsets[out] * blocks`` fitting within ``bitstreams``. On NVIDIA SM12x
-    and AMD RDNA4 (``gfx1200``/``gfx1201``), ``F.linear`` executes prescaled rounded
-    INT8 W8A8 across all batch sizes, matching ``ConvRotInt8Tensor`` bit-for-bit
-    (zero-SMEM Gluon ``dp4a`` GEMV for ``M = 1..8`` and fused Gluon SMEM ``mma_v2``
-    for ``M = 9..256`` across uniform and variable-row weights on SM12x; fused
-    ``v_dot4_i32_i8`` GEMV for ``M <= 8`` and fused Gluon LDS WMMA for ``M = 9..512``
-    on RDNA4; chunked scratch-decoded ConvRot INT8 GEMM fallback otherwise). On other
-    targets, small-batch inference (``M <= 4``) and all batch sizes without an
-    optimized ConvRot INT8 W8A8 backend (such as CPU or NVIDIA SM70) use continuous
-    block-scaled accumulation without per-weight INT8 rounding, while larger batches
-    execute prescaled rounded INT8 W8A8. ``dequantize()`` always returns continuous
-    block-scaled weights without per-weight INT8 rounding. Wrapping and inference
-    never issue host readbacks or synchronizations.
+    with per-row diffs ``row_offsets[r + 1] - row_offsets[r]`` (guard-free code bytes per
+    block) being multiples of 4 in
+    ``[ceil(2 * block_size / 32) * 4, floor(6 * block_size / 32) * 4]``
+    and ``row_offsets[out] * blocks`` fitting within ``bitstreams``. Every execution path
+    and ``dequantize()`` decode the exact same canonical INT8 weights
+    ``q = (n * (block_scale & 63) + 128) >> 8`` in ``[-126, 126]``, matching
+    ``ConvRotInt8Tensor`` bit-for-bit across CPU, AMD RDNA4, and NVIDIA SM12x. Wrapping
+    and inference never issue host readbacks or synchronizations.
     """
 
     _format_name: ClassVar[str] = "ConvRot Trellis"
@@ -517,21 +510,21 @@ class ConvRotTrellisTensor(QuantizedWeight):  # pyright: ignore[reportIncompatib
 
         if runtime.supports_device(self.device):
             from piper_kernels.trellis.triton import (  # noqa: PLC0415
-                decode_fp32_out,
-                decode_variable_rows_fp32_out,
+                decode_int8_out,
+                decode_variable_rows_int8_out,
             )
 
-            values = torch.empty((rows, in_features), device=self.device, dtype=torch.float32)
+            values = torch.empty((rows, in_features), device=self.device, dtype=torch.int8)
             if self.row_offsets is None:
                 assert layout is not None
-                decode_fp32_out(
+                decode_int8_out(
                     self.bitstreams.view(-1, layout.bytes_per_block),
                     self.block_scales.view(-1),
                     layout,
                     values,
                 )
             else:
-                decode_variable_rows_fp32_out(
+                decode_variable_rows_int8_out(
                     self.bitstreams,
                     self.block_scales,
                     self.row_offsets,
@@ -542,9 +535,9 @@ class ConvRotTrellisTensor(QuantizedWeight):  # pyright: ignore[reportIncompatib
             from piper_kernels.trellis._reference import decode_reference  # noqa: PLC0415
 
             assert layout is not None
-            values = decode_reference(
-                self.bitstreams, self.block_scales, layout, round_int8=False
-            ).reshape(rows, in_features)
+            values = decode_reference(self.bitstreams, self.block_scales, layout).reshape(
+                rows, in_features
+            )
         else:
             from piper_kernels.trellis._reference import (  # noqa: PLC0415
                 decode_variable_rows_reference,
@@ -555,7 +548,6 @@ class ConvRotTrellisTensor(QuantizedWeight):  # pyright: ignore[reportIncompatib
                 self.block_scales,
                 self.row_offsets,
                 self.block_size,
-                round_int8=False,
             )
 
         with torch.amp.autocast(values.device.type, enabled=False):
