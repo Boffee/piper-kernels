@@ -101,6 +101,7 @@ def trellis_int8_dot4_gemv_kernel(
     has_bias: gl.constexpr,
     single_b32: gl.constexpr,
     one_win: gl.constexpr,
+    odd_wpb_mode: gl.constexpr,
     unroll_k: gl.constexpr,
 ):
     """Fused RDNA4 wave32 ``ds_bpermute_b32`` + ``v_dot4_i32_i8`` Split-K W8A8 Linear GEMV."""
@@ -192,6 +193,7 @@ def trellis_int8_dot4_gemv_kernel(
         is_splitk=is_splitk,
         unroll_k=unroll_k,
         may_be_unaligned=False,
+        odd_wpb_mode=odd_wpb_mode,
     )  # fmt: skip
 
     rs0 = gl.load(rscale_ptr + n0, mask=n0_in, other=0.0) if not is_splitk else 0.0
@@ -254,8 +256,11 @@ def launch_w8a8_gemv(
     if launch.variable_rows:
         single_b32 = launch.block_size <= 128
         one_win = False
+        odd_wpb_mode = 2
     else:
-        single_b32, one_win = uniform_gemv_tier_flags(launch.block_size, launch.bytes_per_block)
+        single_b32, one_win, odd_wpb_mode = uniform_gemv_tier_flags(
+            launch.block_size, launch.bytes_per_block
+        )
 
     is_splitk = schedule.split_k > 1
     row_scale = scale.reshape(-1)
@@ -303,6 +308,7 @@ def launch_w8a8_gemv(
             has_bias=(not is_splitk) and launch.has_bias,
             single_b32=single_b32,
             one_win=one_win,
+            odd_wpb_mode=odd_wpb_mode,
             unroll_k=schedule.unroll_k,
             num_warps=schedule.num_warps,
         )
@@ -353,8 +359,11 @@ def compile_int8_gemv(
     if variable_rows:
         single_b32 = block_size <= 128
         one_win = False
+        odd_wpb_mode = 2
     else:
-        single_b32, one_win = uniform_gemv_tier_flags(block_size, layout.bytes_per_block)
+        single_b32, one_win, odd_wpb_mode = uniform_gemv_tier_flags(
+            block_size, layout.bytes_per_block
+        )
 
     signature: dict[str, str] = {
         "xq_u32_ptr": "*u32",
@@ -385,6 +394,7 @@ def compile_int8_gemv(
         "has_bias": has_bias,
         "single_b32": single_b32,
         "one_win": one_win,
+        "odd_wpb_mode": odd_wpb_mode,
         "unroll_k": schedule.unroll_k,
     }
     attrs = {

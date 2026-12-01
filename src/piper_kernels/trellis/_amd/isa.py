@@ -181,6 +181,27 @@ def _gluon_pack_byte1_4w(p0, p1, p2, p3):
 
 
 @gluon.jit
+def _gluon_pack_byte1_8w(p0, p1, p2, p3, p4, p5, p6, p7):
+    """Pack byte 1 of eight signed ``n * m_b + 128`` values into two 4xINT8 ``uint32`` words."""
+    pa, pb, _, _ = gl.inline_asm_elementwise(
+        asm=(
+            "v_perm_b32 $0, $5, $4, 0x00000501;\n\t"
+            "v_perm_b32 $2, $7, $6, 0x00000501;\n\t"
+            "v_perm_b32 $1, $9, $8, 0x00000501;\n\t"
+            "v_perm_b32 $3, $11, $10, 0x00000501;\n\t"
+            "v_perm_b32 $0, $2, $0, 0x05040100;\n\t"
+            "v_perm_b32 $1, $3, $1, 0x05040100;"
+        ),
+        constraints="=&v,=&v,=&v,=&v,v,v,v,v,v,v,v,v",
+        args=[p0, p1, p2, p3, p4, p5, p6, p7],
+        dtype=(gl.uint32, gl.uint32, gl.uint32, gl.uint32),
+        is_pure=True,
+        pack=1,
+    )
+    return pa, pb
+
+
+@gluon.jit
 def gluon_unpack4_states_18(w0, w1, rel0, d1, d2, d3):
     """Unpack 4 consecutive 18-bit states from ``(w0, w1)`` when ``d3 <= 14`` (<= 2.25 bpw)."""
     return gl.inline_asm_elementwise(
@@ -306,7 +327,7 @@ def gluon_decode_v2_8w_int8(s0, s1, s2, s3, mb_i32, rnd_v32):
         is_pure=True,
         pack=1,
     )
-    return _gluon_pack_byte1_4w(p0, p1, p2, p3), _gluon_pack_byte1_4w(p4, p5, p6, p7)
+    return _gluon_pack_byte1_8w(p0, p1, p2, p3, p4, p5, p6, p7)
 
 
 @gluon.jit
@@ -857,6 +878,25 @@ def gluon_bpermute2_1src(src, a0, a1):
 
 
 @gluon.jit
+def gluon_bpermute2_2row_1src(src0, src1, a0, a1):
+    """Batch 4 wave32 cross-lane reads across 2 rows from 1 source each with a single DS wait."""
+    return gl.inline_asm_elementwise(
+        asm=(
+            "ds_bpermute_b32 $0, $6, $4;\n\t"
+            "ds_bpermute_b32 $1, $7, $4;\n\t"
+            "ds_bpermute_b32 $2, $6, $5;\n\t"
+            "ds_bpermute_b32 $3, $7, $5;\n\t"
+            "s_wait_dscnt 0x0;"
+        ),
+        constraints="=&v,=&v,=&v,=&v,v,v,v,v",
+        args=[src0.to(gl.uint32), src1.to(gl.uint32), a0, a1],
+        dtype=(gl.uint32, gl.uint32, gl.uint32, gl.uint32),
+        is_pure=True,
+        pack=1,
+    )
+
+
+@gluon.jit
 def gluon_bpermute4_1src(src, a0, a1, a2, a3):
     """Batch 4 wave32 cross-lane register reads from 1 source with a single DS wait."""
     return gl.inline_asm_elementwise(
@@ -870,6 +910,38 @@ def gluon_bpermute4_1src(src, a0, a1, a2, a3):
         constraints="=&v,=&v,=&v,=&v,v,v,v,v,v",
         args=[src.to(gl.uint32), a0, a1, a2, a3],
         dtype=(gl.uint32, gl.uint32, gl.uint32, gl.uint32),
+        is_pure=True,
+        pack=1,
+    )
+
+
+@gluon.jit
+def gluon_bpermute4_2row_1src(src0, src1, a0, a1, a2, a3):
+    """Batch 8 wave32 cross-lane reads across 2 rows from 1 source each with a single DS wait."""
+    return gl.inline_asm_elementwise(
+        asm=(
+            "ds_bpermute_b32 $0, $10, $8;\n\t"
+            "ds_bpermute_b32 $1, $11, $8;\n\t"
+            "ds_bpermute_b32 $2, $12, $8;\n\t"
+            "ds_bpermute_b32 $3, $13, $8;\n\t"
+            "ds_bpermute_b32 $4, $10, $9;\n\t"
+            "ds_bpermute_b32 $5, $11, $9;\n\t"
+            "ds_bpermute_b32 $6, $12, $9;\n\t"
+            "ds_bpermute_b32 $7, $13, $9;\n\t"
+            "s_wait_dscnt 0x0;"
+        ),
+        constraints="=&v,=&v,=&v,=&v,=&v,=&v,=&v,=&v,v,v,v,v,v,v",
+        args=[src0.to(gl.uint32), src1.to(gl.uint32), a0, a1, a2, a3],
+        dtype=(
+            gl.uint32,
+            gl.uint32,
+            gl.uint32,
+            gl.uint32,
+            gl.uint32,
+            gl.uint32,
+            gl.uint32,
+            gl.uint32,
+        ),
         is_pure=True,
         pack=1,
     )
@@ -909,7 +981,9 @@ def gluon_dot4_i32_i8(a, b, acc):
 
 __all__ = [
     "gluon_bpermute2_1src",
+    "gluon_bpermute2_2row_1src",
     "gluon_bpermute4_1src",
+    "gluon_bpermute4_2row_1src",
     "gluon_bpermute4_2src",
     "gluon_decode_v2_4w_int8",
     "gluon_decode_v2_8w_int8",

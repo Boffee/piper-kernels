@@ -161,6 +161,7 @@ def trellis_moe_int8_dot4_gemv_kernel(
     has_slot_offsets: gl.constexpr,
     single_b32: gl.constexpr,
     one_win: gl.constexpr,
+    odd_wpb_mode: gl.constexpr,
     has_tail_bytes: gl.constexpr,
     unroll_k: gl.constexpr,
 ):
@@ -337,6 +338,7 @@ def trellis_moe_int8_dot4_gemv_kernel(
         is_splitk=is_splitk,
         unroll_k=unroll_k,
         may_be_unaligned=has_slot_offsets,
+        odd_wpb_mode=odd_wpb_mode,
     )  # fmt: skip
 
     for mi in gl.static_range(block_m):
@@ -414,6 +416,7 @@ def launch_trellis_int8_proj(
         step_bits = num_wide_steps = bytes_per_block = 0
         single_b32 = block_size <= 128
         one_win = False
+        odd_wpb_mode = 2
     else:
         layout = TrellisLayout.from_storage(block_size, qdata.shape[3])
         row_offsets_arg = None
@@ -421,7 +424,7 @@ def launch_trellis_int8_proj(
         step_bits = layout.step_bits
         num_wide_steps = layout.num_wide_steps
         bytes_per_block = layout.bytes_per_block
-        single_b32, one_win = uniform_gemv_tier_flags(block_size, bytes_per_block)
+        single_b32, one_win, odd_wpb_mode = uniform_gemv_tier_flags(block_size, bytes_per_block)
 
     flat_qdata = qdata.view(-1)
     x_align = 8 if block_size == 256 else 4
@@ -476,6 +479,7 @@ def launch_trellis_int8_proj(
             has_slot_offsets=has_slot_offsets,
             single_b32=single_b32,
             one_win=one_win,
+            odd_wpb_mode=odd_wpb_mode,
             has_tail_bytes=has_tail_bytes,
             unroll_k=schedule.unroll_k,
             num_warps=schedule.num_warps,
@@ -503,9 +507,12 @@ def compile_moe_int8_gemv(
     if variable_rows:
         single_b32 = block_size <= 128
         one_win = False
+        odd_wpb_mode = 2
     else:
         layout = default_layout_for_block_size(block_size, bytes_per_block)
-        single_b32, one_win = uniform_gemv_tier_flags(block_size, layout.bytes_per_block)
+        single_b32, one_win, odd_wpb_mode = uniform_gemv_tier_flags(
+            block_size, layout.bytes_per_block
+        )
 
     eff_bucket_bm = (
         bucket_block_m if bucket_block_m is not None else (schedule.block_m if batched else 1)
@@ -555,6 +562,7 @@ def compile_moe_int8_gemv(
         "has_slot_offsets": has_slot_offsets,
         "single_b32": single_b32,
         "one_win": one_win,
+        "odd_wpb_mode": odd_wpb_mode,
         "has_tail_bytes": has_tail_bytes,
         "unroll_k": schedule.unroll_k,
     }

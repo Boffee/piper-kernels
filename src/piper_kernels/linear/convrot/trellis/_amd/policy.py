@@ -111,7 +111,7 @@ def select_int8_gemv_schedule(
     # Variable-rate rows run block_n=1 for zero-divergence scalar outer tier dispatch.
     block_n = 1 if variable_rows else (2 if out_features >= 2 else 1)
     num_warps = 1
-    unroll_k = 2 if (block_n == 1 or block_m <= 4) else 1
+    unroll_k = 2
     split_k = select_generic_split_k(
         num_sms, rows, out_features, blocks_per_row, weight_bytes, block_m, block_n=block_n
     )
