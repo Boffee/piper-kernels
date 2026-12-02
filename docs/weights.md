@@ -217,10 +217,10 @@ dense path with optional `chunk_rows` chunking.
 (`"nvfp4_w4a16"`), ConvRot NVFP4 W4A16 (`"convrot_nvfp4_w4a16"`), dynamic NVFP4 (`"nvfp4"`,
 `"convrot_nvfp4"`, or `act_quant="dynamic"` on `MoEWeights.from_quantized`), ConvRot INT8 W8A8
 (`"convrot_int8"`), and ConvRot Trellis (`"convrot_trellis"`). Each contiguous slab holds
-`up_gate_qdata`, `up_gate_scale`, `down_qdata`, `down_scale`, optional per-slot `float32` NVFP4
+`gate_up_qdata`, `gate_up_scale`, `down_qdata`, `down_scale`, optional per-slot `float32` NVFP4
 global scales (`[num_slots]`, `[num_slots, 1]`, or `[num_slots, 1, 1]`), and for ConvRot Trellis
-the per-block fixed-point scales (`up_gate_block_scales`, `down_block_scales`), independent projection block
-sizes (`up_gate_block_size`, `down_block_size`), and optional variable-row metadata (`row_offsets`,
+the per-block fixed-point scales (`gate_up_block_scales`, `down_block_scales`), independent projection block
+sizes (`gate_up_block_size`, `down_block_size`), and optional variable-row metadata (`row_offsets`,
 `slot_offsets`), so runtimes can wrap resident slabs or staging buffers zero-copy with
 `MoEWeights.from_quantized`.
 
@@ -275,7 +275,7 @@ from piper_kernels.moe import MoEWeights, moe_ffn, prepare_moe_input
 
 device = "cuda" if torch.cuda.is_available() else "cpu"
 num_slots, hidden_size, intermediate_size = 4, 128, 128
-up_gate_hp = torch.randn(
+gate_up_hp = torch.randn(
     num_slots, 2 * intermediate_size, hidden_size, device=device, dtype=torch.bfloat16
 )
 down_hp = torch.randn(
@@ -288,7 +288,7 @@ expert_to_slot = torch.tensor([2, -1, 0, -1, 3, 1], device=device, dtype=torch.i
 residual_out = torch.zeros_like(hidden_states)
 
 weights = MoEWeights.from_hp(
-    up_gate_hp,  # [num_slots, 2 * I, H] ordered [gate | up] by default (up_first=False)
+    gate_up_hp,  # [num_slots, 2 * I, H] ordered [gate | up] by default (up_first=False)
     down_hp,  # [num_slots, H, I]
     weight_format="nvfp4_w4a16",
     activation_fn="swiglu",

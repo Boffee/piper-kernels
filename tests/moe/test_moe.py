@@ -128,7 +128,7 @@ def _make_dense_weights(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     generator = torch.Generator(device="cpu").manual_seed(seed)
     up_out = intermediate_size * (2 if moe_reference.is_gated_activation(activation_fn) else 1)
-    up_gate_hp = (
+    gate_up_hp = (
         torch.randn((num_slots, up_out, hidden_size), generator=generator, dtype=dtype)
         * (hidden_size**-0.5)
     ).to(device)
@@ -136,7 +136,7 @@ def _make_dense_weights(
         torch.randn((num_slots, hidden_size, intermediate_size), generator=generator, dtype=dtype)
         * (intermediate_size**-0.5)
     ).to(device)
-    return up_gate_hp, down_hp
+    return gate_up_hp, down_hp
 
 
 def _trellis_block_scales(shape: tuple[int, ...], generator: torch.Generator) -> torch.Tensor:
@@ -288,13 +288,13 @@ def _make_trellis_moe_weights(  # noqa: PLR0913 - test fixture mirrors MoEWeight
         group_size=group_size,
         activation_fn=activation_fn,
         up_first=up_first,
-        up_gate_block_scales=up_bs,
+        gate_up_block_scales=up_bs,
         down_block_scales=dn_bs,
-        up_gate_row_offsets=up_ro,
+        gate_up_row_offsets=up_ro,
         down_row_offsets=dn_ro,
-        up_gate_slot_offsets=up_so,
+        gate_up_slot_offsets=up_so,
         down_slot_offsets=dn_so,
-        up_gate_block_size=resolved_up_bs,
+        gate_up_block_size=resolved_up_bs,
         down_block_size=resolved_dn_bs,
         gate_bound=gate_bound,
         up_bound=up_bound,
@@ -302,16 +302,16 @@ def _make_trellis_moe_weights(  # noqa: PLR0913 - test fixture mirrors MoEWeight
 
 
 def _decode_trellis_moe_weights_to_int8(weights: MoEWeights) -> MoEWeights:
-    assert weights.up_gate_block_scales is not None
+    assert weights.gate_up_block_scales is not None
     assert weights.down_block_scales is not None
     num_slots = weights.num_slots
     up_int8: list[torch.Tensor] = []
     dn_int8: list[torch.Tensor] = []
     for slot in range(num_slots):
         up_stream = (
-            weights.up_gate_qdata[slot]
-            if weights.up_gate_slot_offsets is None
-            else weights.up_gate_qdata[int(weights.up_gate_slot_offsets[slot].item()) :]
+            weights.gate_up_qdata[slot]
+            if weights.gate_up_slot_offsets is None
+            else weights.gate_up_qdata[int(weights.gate_up_slot_offsets[slot].item()) :]
         )
         dn_stream = (
             weights.down_qdata[slot]
@@ -320,14 +320,14 @@ def _decode_trellis_moe_weights_to_int8(weights: MoEWeights) -> MoEWeights:
         )
         up_trellis = ConvRotTrellisTensor.from_quantized(
             up_stream,
-            weights.up_gate_block_scales[slot],
-            weights.up_gate_scale[slot],
-            block_size=weights.up_gate_block_size,
+            weights.gate_up_block_scales[slot],
+            weights.gate_up_scale[slot],
+            block_size=weights.gate_up_block_size,
             group_size=weights.group_size,
             logical_dtype=weights.logical_dtype,
             row_offsets=None
-            if weights.up_gate_row_offsets is None
-            else weights.up_gate_row_offsets[slot],
+            if weights.gate_up_row_offsets is None
+            else weights.gate_up_row_offsets[slot],
         )
         up_t = up_trellis.empty_active(ConvRotInt8Tensor, device=up_trellis.device)
         assert isinstance(up_t, ConvRotInt8Tensor)
@@ -350,7 +350,7 @@ def _decode_trellis_moe_weights_to_int8(weights: MoEWeights) -> MoEWeights:
         dn_int8.append(dn_t.qdata)
     return MoEWeights.from_quantized(
         torch.stack(up_int8).contiguous(),
-        weights.up_gate_scale.contiguous(),
+        weights.gate_up_scale.contiguous(),
         torch.stack(dn_int8).contiguous(),
         weights.down_scale.contiguous(),
         logical_dtype=weights.logical_dtype,
@@ -391,7 +391,7 @@ def _make_moe_weights(  # noqa: PLR0913 - test fixture mirrors MoEWeights fields
             gate_bound=gate_bound,
             up_bound=up_bound,
         )
-    up_gate_hp, down_hp = _make_dense_weights(
+    gate_up_hp, down_hp = _make_dense_weights(
         num_slots,
         hidden_size,
         intermediate_size,
@@ -401,7 +401,7 @@ def _make_moe_weights(  # noqa: PLR0913 - test fixture mirrors MoEWeights fields
         seed=seed,
     )
     return MoEWeights.from_hp(
-        up_gate_hp,
+        gate_up_hp,
         down_hp,
         weight_format=weight_format,
         group_size=group_size,
@@ -440,11 +440,11 @@ def _reference_for_weights(
         x.cpu(),
         topk_ids.cpu(),
         topk_weights.cpu(),
-        weights.up_gate_qdata.cpu(),
-        weights.up_gate_scale.cpu(),
+        weights.gate_up_qdata.cpu(),
+        weights.gate_up_scale.cpu(),
         weights.down_qdata.cpu(),
         weights.down_scale.cpu(),
-        None if weights.up_gate_global_scale is None else weights.up_gate_global_scale.cpu(),
+        None if weights.gate_up_global_scale is None else weights.gate_up_global_scale.cpu(),
         None if weights.down_global_scale is None else weights.down_global_scale.cpu(),
         None if expert_to_slot is None else expert_to_slot.cpu(),
         prepared_data,
@@ -455,25 +455,25 @@ def _reference_for_weights(
         activation_fn=weights.activation_fn,
         up_first=weights.up_first,
         high_first=weights.high_first,
-        up_gate_block_scales=(
-            None if weights.up_gate_block_scales is None else weights.up_gate_block_scales.cpu()
+        gate_up_block_scales=(
+            None if weights.gate_up_block_scales is None else weights.gate_up_block_scales.cpu()
         ),
         down_block_scales=(
             None if weights.down_block_scales is None else weights.down_block_scales.cpu()
         ),
-        up_gate_row_offsets=(
-            None if weights.up_gate_row_offsets is None else weights.up_gate_row_offsets.cpu()
+        gate_up_row_offsets=(
+            None if weights.gate_up_row_offsets is None else weights.gate_up_row_offsets.cpu()
         ),
         down_row_offsets=(
             None if weights.down_row_offsets is None else weights.down_row_offsets.cpu()
         ),
-        up_gate_slot_offsets=(
-            None if weights.up_gate_slot_offsets is None else weights.up_gate_slot_offsets.cpu()
+        gate_up_slot_offsets=(
+            None if weights.gate_up_slot_offsets is None else weights.gate_up_slot_offsets.cpu()
         ),
         down_slot_offsets=(
             None if weights.down_slot_offsets is None else weights.down_slot_offsets.cpu()
         ),
-        up_gate_block_size=weights.up_gate_block_size,
+        gate_up_block_size=weights.gate_up_block_size,
         down_block_size=weights.down_block_size,
         act_quant=resolved_act_quant,  # type: ignore[arg-type]
         gate_bound=weights.gate_bound,
@@ -515,12 +515,12 @@ def _oracle_slot_output(
     slot: int,
 ) -> torch.Tensor:
     if weights.weight_format == "convrot_trellis":
-        assert weights.up_gate_block_scales is not None
+        assert weights.gate_up_block_scales is not None
         assert weights.down_block_scales is not None
         up_stream = (
-            weights.up_gate_qdata[slot].cpu()
-            if weights.up_gate_slot_offsets is None
-            else weights.up_gate_qdata[int(weights.up_gate_slot_offsets[slot].item()) :].cpu()
+            weights.gate_up_qdata[slot].cpu()
+            if weights.gate_up_slot_offsets is None
+            else weights.gate_up_qdata[int(weights.gate_up_slot_offsets[slot].item()) :].cpu()
         )
         dn_stream = (
             weights.down_qdata[slot].cpu()
@@ -529,15 +529,15 @@ def _oracle_slot_output(
         )
         up_t = ConvRotTrellisTensor.from_quantized(
             up_stream,
-            weights.up_gate_block_scales[slot].cpu(),
-            weights.up_gate_scale[slot].cpu(),
-            block_size=weights.up_gate_block_size,
+            weights.gate_up_block_scales[slot].cpu(),
+            weights.gate_up_scale[slot].cpu(),
+            block_size=weights.gate_up_block_size,
             group_size=weights.group_size,
             logical_dtype=weights.logical_dtype,
             row_offsets=(
                 None
-                if weights.up_gate_row_offsets is None
-                else weights.up_gate_row_offsets[slot].cpu()
+                if weights.gate_up_row_offsets is None
+                else weights.gate_up_row_offsets[slot].cpu()
             ),
         )
         down_t = ConvRotTrellisTensor.from_quantized(
@@ -554,8 +554,8 @@ def _oracle_slot_output(
         mid = F.linear(x_row.float(), up_t.dequantize(torch.float32))
     elif weights.weight_format == "convrot_int8":
         up_w = ConvRotInt8Tensor.from_quantized(
-            weights.up_gate_qdata[slot].cpu(),
-            weights.up_gate_scale[slot].cpu(),
+            weights.gate_up_qdata[slot].cpu(),
+            weights.gate_up_scale[slot].cpu(),
             group_size=weights.group_size,
             logical_dtype=weights.logical_dtype,
         )
@@ -569,8 +569,8 @@ def _oracle_slot_output(
     else:
         up_gs = (
             None
-            if weights.up_gate_global_scale is None
-            else weights.up_gate_global_scale[slot].cpu()
+            if weights.gate_up_global_scale is None
+            else weights.gate_up_global_scale[slot].cpu()
         )
         down_gs = (
             None if weights.down_global_scale is None else weights.down_global_scale[slot].cpu()
@@ -578,8 +578,8 @@ def _oracle_slot_output(
         if weights.act_quant == "dynamic":
             mid = nvfp4_ref.linear(
                 x_row,
-                weights.up_gate_qdata[slot].cpu(),
-                weights.up_gate_scale[slot].cpu(),
+                weights.gate_up_qdata[slot].cpu(),
+                weights.gate_up_scale[slot].cpu(),
                 up_gs,
                 None,
                 None,
@@ -590,8 +590,8 @@ def _oracle_slot_output(
         else:
             up_t = _oracle_nvfp4_tensor(
                 weights,
-                weights.up_gate_qdata[slot].cpu(),
-                weights.up_gate_scale[slot].cpu(),
+                weights.gate_up_qdata[slot].cpu(),
+                weights.gate_up_scale[slot].cpu(),
                 up_gs,
             )
             down_t = _oracle_nvfp4_tensor(
@@ -778,9 +778,9 @@ def test_from_hp_and_from_quantized_zero_copy_slab() -> None:
         assert weights.intermediate_size == 192
 
         up_scale = (
-            weights.up_gate_scale.unsqueeze(-1)
+            weights.gate_up_scale.unsqueeze(-1)
             if weight_format == "convrot_int8"
-            else weights.up_gate_scale
+            else weights.gate_up_scale
         )
         down_scale = (
             weights.down_scale.unsqueeze(-1)
@@ -789,19 +789,19 @@ def test_from_hp_and_from_quantized_zero_copy_slab() -> None:
         )
         up_gs = (
             None
-            if weights.up_gate_global_scale is None
-            else weights.up_gate_global_scale.unsqueeze(-1)
+            if weights.gate_up_global_scale is None
+            else weights.gate_up_global_scale.unsqueeze(-1)
         )
         down_gs = (
             None if weights.down_global_scale is None else weights.down_global_scale.unsqueeze(-1)
         )
         wrapped = MoEWeights.from_quantized(
-            weights.up_gate_qdata,
+            weights.gate_up_qdata,
             up_scale,
             weights.down_qdata,
             down_scale,
             logical_dtype=weights.logical_dtype,
-            up_gate_global_scale=up_gs,
+            gate_up_global_scale=up_gs,
             down_global_scale=down_gs,
             group_size=weights.group_size,
             activation_fn=weights.activation_fn,
@@ -810,22 +810,22 @@ def test_from_hp_and_from_quantized_zero_copy_slab() -> None:
             act_quant=weights.act_quant,
         )
         assert wrapped.weight_format == weight_format
-        assert wrapped.up_gate_qdata.data_ptr() == weights.up_gate_qdata.data_ptr()
-        assert wrapped.up_gate_scale.data_ptr() == weights.up_gate_scale.data_ptr()
+        assert wrapped.gate_up_qdata.data_ptr() == weights.gate_up_qdata.data_ptr()
+        assert wrapped.gate_up_scale.data_ptr() == weights.gate_up_scale.data_ptr()
         assert wrapped.down_qdata.data_ptr() == weights.down_qdata.data_ptr()
         assert wrapped.down_scale.data_ptr() == weights.down_scale.data_ptr()
-        if weights.up_gate_global_scale is not None:
-            assert wrapped.up_gate_global_scale is not None
+        if weights.gate_up_global_scale is not None:
+            assert wrapped.gate_up_global_scale is not None
             assert (
-                wrapped.up_gate_global_scale.data_ptr() == weights.up_gate_global_scale.data_ptr()
+                wrapped.gate_up_global_scale.data_ptr() == weights.gate_up_global_scale.data_ptr()
             )
             wrapped_3d = MoEWeights.from_quantized(
-                weights.up_gate_qdata,
+                weights.gate_up_qdata,
                 up_scale,
                 weights.down_qdata,
                 down_scale,
                 logical_dtype=weights.logical_dtype,
-                up_gate_global_scale=up_gs.unsqueeze(-1),  # type: ignore[union-attr]
+                gate_up_global_scale=up_gs.unsqueeze(-1),  # type: ignore[union-attr]
                 down_global_scale=down_gs.unsqueeze(-1),  # type: ignore[union-attr]
                 group_size=weights.group_size,
                 activation_fn=weights.activation_fn,
@@ -833,10 +833,10 @@ def test_from_hp_and_from_quantized_zero_copy_slab() -> None:
                 high_first=weights.high_first,
                 act_quant=weights.act_quant,
             )
-            assert wrapped_3d.up_gate_global_scale is not None
+            assert wrapped_3d.gate_up_global_scale is not None
             assert (
-                wrapped_3d.up_gate_global_scale.data_ptr()
-                == weights.up_gate_global_scale.data_ptr()
+                wrapped_3d.gate_up_global_scale.data_ptr()
+                == weights.gate_up_global_scale.data_ptr()
             )
 
 
@@ -860,8 +860,8 @@ def test_nvfp4_w4a4_format_and_act_quant_validation_errors() -> None:
     for bad_aq in ("static", 123):
         with pytest.raises(ValueError, match="act_quant"):
             MoEWeights.from_quantized(
-                nvfp4_weights.up_gate_qdata,
-                nvfp4_weights.up_gate_scale,
+                nvfp4_weights.gate_up_qdata,
+                nvfp4_weights.gate_up_scale,
                 nvfp4_weights.down_qdata,
                 nvfp4_weights.down_scale,
                 logical_dtype=nvfp4_weights.logical_dtype,
@@ -870,8 +870,8 @@ def test_nvfp4_w4a4_format_and_act_quant_validation_errors() -> None:
             )
     with pytest.raises(ValueError, match="act_quant"):
         MoEWeights.from_quantized(
-            weights.up_gate_qdata,
-            weights.up_gate_scale,
+            weights.gate_up_qdata,
+            weights.gate_up_scale,
             weights.down_qdata,
             weights.down_scale,
             logical_dtype=weights.logical_dtype,
@@ -881,15 +881,15 @@ def test_nvfp4_w4a4_format_and_act_quant_validation_errors() -> None:
     trellis_w = _make_trellis_moe_weights(2, 128, 128, group_size=64, dtype=torch.bfloat16, seed=23)
     with pytest.raises(ValueError, match="act_quant"):
         MoEWeights.from_quantized(
-            trellis_w.up_gate_qdata,
-            trellis_w.up_gate_scale,
+            trellis_w.gate_up_qdata,
+            trellis_w.gate_up_scale,
             trellis_w.down_qdata,
             trellis_w.down_scale,
             logical_dtype=trellis_w.logical_dtype,
             group_size=trellis_w.group_size,
-            up_gate_block_scales=trellis_w.up_gate_block_scales,
+            gate_up_block_scales=trellis_w.gate_up_block_scales,
             down_block_scales=trellis_w.down_block_scales,
-            up_gate_block_size=trellis_w.up_gate_block_size,
+            gate_up_block_size=trellis_w.gate_up_block_size,
             down_block_size=trellis_w.down_block_size,
             act_quant="dynamic",
         )
@@ -1027,7 +1027,7 @@ def test_rejected_inplace_calls_preserve_out_version() -> None:
     x = torch.randn((1, 128), dtype=torch.bfloat16)
     topk_ids = torch.tensor([[0, 1]], dtype=torch.int64)
     topk_weights = torch.tensor([[0.6, 0.4]], dtype=torch.bfloat16)
-    alias_out = weights.up_gate_scale[0, :64].view(torch.bfloat16).view(1, 128)
+    alias_out = weights.gate_up_scale[0, :64].view(torch.bfloat16).view(1, 128)
 
     # Rejected mutating calls never bump out._version or break saved autograd graphs.
     for ctx_factory in (torch.enable_grad, torch.no_grad, torch.inference_mode):
@@ -1518,12 +1518,12 @@ def test_cpu_inference_mode_and_direct_custom_ops() -> None:
             x,
             ids[:, :0],
             wts[:, :0],
-            weights.up_gate_qdata,
-            weights.up_gate_scale,
+            weights.gate_up_qdata,
+            weights.gate_up_scale,
             weights.down_qdata,
             weights.down_scale,
             bad_out,
-            weights.up_gate_global_scale,
+            weights.gate_up_global_scale,
             weights.down_global_scale,
             group_size=weights.group_size,
             activation_fn=weights.activation_fn,
@@ -1552,11 +1552,11 @@ def test_cpu_inference_mode_and_direct_custom_ops() -> None:
             x,
             ids,
             wts,
-            weights.up_gate_qdata,
-            weights.up_gate_scale,
+            weights.gate_up_qdata,
+            weights.gate_up_scale,
             weights.down_qdata,
             weights.down_scale,
-            weights.up_gate_global_scale,
+            weights.gate_up_global_scale,
             weights.down_global_scale,
             prepared_scale=torch.ones((1,), dtype=torch.float32),
             group_size=16,
@@ -1569,11 +1569,11 @@ def test_cpu_inference_mode_and_direct_custom_ops() -> None:
                 x.clone().requires_grad_(True),
                 ids,
                 wts,
-                weights.up_gate_qdata,
-                weights.up_gate_scale,
+                weights.gate_up_qdata,
+                weights.gate_up_scale,
                 weights.down_qdata,
                 weights.down_scale,
-                weights.up_gate_global_scale,
+                weights.gate_up_global_scale,
                 weights.down_global_scale,
                 group_size=weights.group_size,
             )
@@ -1583,12 +1583,12 @@ def test_cpu_inference_mode_and_direct_custom_ops() -> None:
                 x,
                 ids,
                 wts,
-                weights.up_gate_qdata,
-                weights.up_gate_scale,
+                weights.gate_up_qdata,
+                weights.gate_up_scale,
                 weights.down_qdata,
                 weights.down_scale,
                 grad_out,
-                weights.up_gate_global_scale,
+                weights.gate_up_global_scale,
                 weights.down_global_scale,
                 group_size=weights.group_size,
             )
@@ -1808,10 +1808,10 @@ import torch
 from piper_kernels.moe import MoEWeights, moe_ffn, prepare_moe_input
 
 torch.manual_seed(7)
-up_gate_hp = torch.randn((3, 256, 128), dtype=torch.bfloat16) * 0.1
+gate_up_hp = torch.randn((3, 256, 128), dtype=torch.bfloat16) * 0.1
 down_hp = torch.randn((3, 128, 128), dtype=torch.bfloat16) * 0.1
 int8_weights = MoEWeights.from_hp(
-    up_gate_hp, down_hp, weight_format="convrot_int8", group_size=64
+    gate_up_hp, down_hp, weight_format="convrot_int8", group_size=64
 )
 x = torch.randn((1, 128), dtype=torch.bfloat16)
 topk_ids = torch.tensor([[0, 2, 1]], dtype=torch.int64)
@@ -1832,7 +1832,7 @@ res_int8 = moe_ffn(
 assert res_int8 is out
 assert torch.isfinite(res_int8).all()
 
-nvfp4_weights = MoEWeights.from_hp(up_gate_hp, down_hp, weight_format="nvfp4_w4a16")
+nvfp4_weights = MoEWeights.from_hp(gate_up_hp, down_hp, weight_format="nvfp4_w4a16")
 res_nvfp4 = moe_ffn(x, nvfp4_weights, topk_ids, topk_weights, expert_to_slot=slot_map)
 assert torch.isfinite(res_nvfp4).all()
 """
@@ -1877,7 +1877,7 @@ def test_cpu_trellis_layouts_dtypes_block_sizes(
     assert weights.num_slots == 3
     assert weights.hidden_size == 256
     assert weights.intermediate_size == 128
-    assert weights.up_gate_block_size == 256
+    assert weights.gate_up_block_size == 256
     assert weights.down_block_size == 128
 
     x = torch.randn((2, 256), dtype=dtype)
@@ -1901,7 +1901,7 @@ def test_cpu_trellis_layouts_dtypes_block_sizes(
             layouts=("var1d", "var2d"),
             seed=151,
         )
-        assert weights_224.up_gate_block_size == 224
+        assert weights_224.gate_up_block_size == 224
         assert weights_224.down_block_size == 224
         x_224 = torch.randn((1, 448), dtype=dtype)
         ids_224 = torch.tensor([[1, 0]], dtype=torch.int64)
@@ -1924,8 +1924,8 @@ def test_cpu_trellis_validation_and_empty_hp() -> None:
     )
     assert empty_w.weight_format == "convrot_trellis"
     assert empty_w.num_slots == 0
-    assert empty_w.up_gate_qdata.ndim == 4
-    assert empty_w.up_gate_block_size == 256
+    assert empty_w.gate_up_qdata.ndim == 4
+    assert empty_w.gate_up_block_size == 256
     assert empty_w.down_block_size == 256
 
     up_hp, dn_hp = _make_dense_weights(1, 256, 256, dtype=torch.bfloat16, seed=153)
@@ -1957,123 +1957,123 @@ def test_cpu_trellis_validation_and_empty_hp() -> None:
     # Storage and metadata validation errors.
     with pytest.raises(ValueError, match="high_first"):
         MoEWeights.from_quantized(
-            weights.up_gate_qdata,
-            weights.up_gate_scale,
+            weights.gate_up_qdata,
+            weights.gate_up_scale,
             weights.down_qdata,
             weights.down_scale,
             logical_dtype=torch.bfloat16,
             group_size=64,
             high_first=True,
-            up_gate_block_scales=weights.up_gate_block_scales,
+            gate_up_block_scales=weights.gate_up_block_scales,
             down_block_scales=weights.down_block_scales,
-            up_gate_row_offsets=weights.up_gate_row_offsets,
+            gate_up_row_offsets=weights.gate_up_row_offsets,
             down_row_offsets=weights.down_row_offsets,
-            up_gate_slot_offsets=weights.up_gate_slot_offsets,
+            gate_up_slot_offsets=weights.gate_up_slot_offsets,
             down_slot_offsets=weights.down_slot_offsets,
-            up_gate_block_size=128,
+            gate_up_block_size=128,
             down_block_size=128,
         )
     with pytest.raises(ValueError, match="global scales"):
         MoEWeights.from_quantized(
-            weights.up_gate_qdata,
-            weights.up_gate_scale,
+            weights.gate_up_qdata,
+            weights.gate_up_scale,
             weights.down_qdata,
             weights.down_scale,
             logical_dtype=torch.bfloat16,
             group_size=64,
-            up_gate_global_scale=torch.ones((2,), dtype=torch.float32),
-            up_gate_block_scales=weights.up_gate_block_scales,
+            gate_up_global_scale=torch.ones((2,), dtype=torch.float32),
+            gate_up_block_scales=weights.gate_up_block_scales,
             down_block_scales=weights.down_block_scales,
-            up_gate_row_offsets=weights.up_gate_row_offsets,
+            gate_up_row_offsets=weights.gate_up_row_offsets,
             down_row_offsets=weights.down_row_offsets,
-            up_gate_slot_offsets=weights.up_gate_slot_offsets,
+            gate_up_slot_offsets=weights.gate_up_slot_offsets,
             down_slot_offsets=weights.down_slot_offsets,
-            up_gate_block_size=128,
+            gate_up_block_size=128,
             down_block_size=128,
         )
     with pytest.raises(ValueError, match="slot_offsets requires"):
         MoEWeights.from_quantized(
-            weights.up_gate_qdata,
-            weights.up_gate_scale,
+            weights.gate_up_qdata,
+            weights.gate_up_scale,
             weights.down_qdata,
             weights.down_scale,
             logical_dtype=torch.bfloat16,
             group_size=64,
-            up_gate_block_scales=weights.up_gate_block_scales,
+            gate_up_block_scales=weights.gate_up_block_scales,
             down_block_scales=weights.down_block_scales,
-            up_gate_row_offsets=None,
+            gate_up_row_offsets=None,
             down_row_offsets=weights.down_row_offsets,
-            up_gate_slot_offsets=weights.up_gate_slot_offsets,
+            gate_up_slot_offsets=weights.gate_up_slot_offsets,
             down_slot_offsets=weights.down_slot_offsets,
-            up_gate_block_size=128,
+            gate_up_block_size=128,
             down_block_size=128,
         )
     with pytest.raises(ValueError, match="2-D variable-row"):
         MoEWeights.from_quantized(
-            weights.up_gate_qdata,
-            weights.up_gate_scale,
+            weights.gate_up_qdata,
+            weights.gate_up_scale,
             weights.down_qdata.reshape(-1),
             weights.down_scale,
             logical_dtype=torch.bfloat16,
             group_size=64,
-            up_gate_block_scales=weights.up_gate_block_scales,
+            gate_up_block_scales=weights.gate_up_block_scales,
             down_block_scales=weights.down_block_scales,
-            up_gate_row_offsets=weights.up_gate_row_offsets,
+            gate_up_row_offsets=weights.gate_up_row_offsets,
             down_row_offsets=weights.down_row_offsets,
-            up_gate_slot_offsets=weights.up_gate_slot_offsets,
+            gate_up_slot_offsets=weights.gate_up_slot_offsets,
             down_slot_offsets=None,
-            up_gate_block_size=128,
+            gate_up_block_size=128,
             down_block_size=128,
         )
     with pytest.raises(ValueError, match="1-D variable-row"):
         MoEWeights.from_quantized(
-            weights.up_gate_qdata.unsqueeze(0),
-            weights.up_gate_scale,
+            weights.gate_up_qdata.unsqueeze(0),
+            weights.gate_up_scale,
             weights.down_qdata,
             weights.down_scale,
             logical_dtype=torch.bfloat16,
             group_size=64,
-            up_gate_block_scales=weights.up_gate_block_scales,
+            gate_up_block_scales=weights.gate_up_block_scales,
             down_block_scales=weights.down_block_scales,
-            up_gate_row_offsets=weights.up_gate_row_offsets,
+            gate_up_row_offsets=weights.gate_up_row_offsets,
             down_row_offsets=weights.down_row_offsets,
-            up_gate_slot_offsets=weights.up_gate_slot_offsets,
+            gate_up_slot_offsets=weights.gate_up_slot_offsets,
             down_slot_offsets=weights.down_slot_offsets,
-            up_gate_block_size=128,
+            gate_up_block_size=128,
             down_block_size=128,
         )
     with pytest.raises(ValueError, match="slot_offsets must be int64"):
         MoEWeights.from_quantized(
-            weights.up_gate_qdata,
-            weights.up_gate_scale,
+            weights.gate_up_qdata,
+            weights.gate_up_scale,
             weights.down_qdata.reshape(-1),
             weights.down_scale,
             logical_dtype=torch.bfloat16,
             group_size=64,
-            up_gate_block_scales=weights.up_gate_block_scales,
+            gate_up_block_scales=weights.gate_up_block_scales,
             down_block_scales=weights.down_block_scales,
-            up_gate_row_offsets=weights.up_gate_row_offsets,
+            gate_up_row_offsets=weights.gate_up_row_offsets,
             down_row_offsets=weights.down_row_offsets,
-            up_gate_slot_offsets=weights.up_gate_slot_offsets,
+            gate_up_slot_offsets=weights.gate_up_slot_offsets,
             down_slot_offsets=torch.zeros((2,), dtype=torch.int32),
-            up_gate_block_size=128,
+            gate_up_block_size=128,
             down_block_size=128,
         )
 
     bad_offset_w = MoEWeights.from_quantized(
-        weights.up_gate_qdata,
-        weights.up_gate_scale,
+        weights.gate_up_qdata,
+        weights.gate_up_scale,
         weights.down_qdata,
         weights.down_scale,
         logical_dtype=torch.bfloat16,
         group_size=64,
-        up_gate_block_scales=weights.up_gate_block_scales,
+        gate_up_block_scales=weights.gate_up_block_scales,
         down_block_scales=weights.down_block_scales,
-        up_gate_row_offsets=weights.up_gate_row_offsets,
+        gate_up_row_offsets=weights.gate_up_row_offsets,
         down_row_offsets=weights.down_row_offsets,
-        up_gate_slot_offsets=torch.tensor([-1, 0], dtype=torch.int64),
+        gate_up_slot_offsets=torch.tensor([-1, 0], dtype=torch.int64),
         down_slot_offsets=weights.down_slot_offsets,
-        up_gate_block_size=128,
+        gate_up_block_size=128,
         down_block_size=128,
     )
     # Negative slot_offsets violate caller preconditions (no host readback); fallback clamps safely.
@@ -2152,46 +2152,46 @@ def test_cpu_trellis_aliasing_and_autograd_guards() -> None:
 
     # Autograd guard on scale.
     with torch.enable_grad():
-        assert weights.up_gate_block_scales is not None
+        assert weights.gate_up_block_scales is not None
         with pytest.raises(RuntimeError, match="autograd"):
             torch.ops.piper_kernels.moe_ffn(
                 x,
                 ids,
                 wts,
-                weights.up_gate_qdata,
-                weights.up_gate_scale.clone().requires_grad_(True),
+                weights.gate_up_qdata,
+                weights.gate_up_scale.clone().requires_grad_(True),
                 weights.down_qdata,
                 weights.down_scale,
                 group_size=64,
-                up_gate_block_scales=weights.up_gate_block_scales,
+                gate_up_block_scales=weights.gate_up_block_scales,
                 down_block_scales=weights.down_block_scales,
-                up_gate_row_offsets=weights.up_gate_row_offsets,
+                gate_up_row_offsets=weights.gate_up_row_offsets,
                 down_row_offsets=weights.down_row_offsets,
-                up_gate_slot_offsets=weights.up_gate_slot_offsets,
+                gate_up_slot_offsets=weights.gate_up_slot_offsets,
                 down_slot_offsets=weights.down_slot_offsets,
-                up_gate_block_size=128,
+                gate_up_block_size=128,
                 down_block_size=128,
             )
 
     # Out aliasing any trellis metadata tensor is rejected before mutation.
     buf = torch.ones((4096,), dtype=torch.uint8)
     out_alias = buf[:256].view(torch.bfloat16).view(1, 128)
-    assert weights.up_gate_block_scales is not None
+    assert weights.gate_up_block_scales is not None
     assert weights.down_block_scales is not None
-    assert weights.up_gate_row_offsets is not None
+    assert weights.gate_up_row_offsets is not None
     assert weights.down_row_offsets is not None
-    assert weights.up_gate_slot_offsets is not None
+    assert weights.gate_up_slot_offsets is not None
     alias_bs_up = buf[:512].view(2, 256, 1)
     alias_bs_dn = buf[:256].view(2, 128, 1)
     alias_ro_up = buf[: 2 * 257 * 4].view(torch.int32).view(2, 257)
     alias_ro_dn = buf[: 2 * 129 * 4].view(torch.int32).view(2, 129)
     alias_so = buf[:16].view(torch.int64).zero_()
     alias_cases: list[dict[str, object]] = [
-        {"up_gate_block_scales": alias_bs_up},
+        {"gate_up_block_scales": alias_bs_up},
         {"down_block_scales": alias_bs_dn},
-        {"up_gate_row_offsets": alias_ro_up},
+        {"gate_up_row_offsets": alias_ro_up},
         {"down_row_offsets": alias_ro_dn},
-        {"up_gate_slot_offsets": alias_so},
+        {"gate_up_slot_offsets": alias_so},
         {
             "down_row_offsets": alias_ro_dn,
             "down_slot_offsets": alias_so,
@@ -2200,34 +2200,34 @@ def test_cpu_trellis_aliasing_and_autograd_guards() -> None:
     ]
     for overrides in alias_cases:
         w_alias = MoEWeights.from_quantized(
-            overrides.get("up_gate_qdata", weights.up_gate_qdata),  # type: ignore[arg-type]
-            weights.up_gate_scale,
+            overrides.get("gate_up_qdata", weights.gate_up_qdata),  # type: ignore[arg-type]
+            weights.gate_up_scale,
             overrides.get("down_qdata", weights.down_qdata),  # type: ignore[arg-type]
             weights.down_scale,
             logical_dtype=torch.bfloat16,
             group_size=64,
-            up_gate_block_scales=overrides.get(
-                "up_gate_block_scales",
-                weights.up_gate_block_scales,  # type: ignore[arg-type]
+            gate_up_block_scales=overrides.get(
+                "gate_up_block_scales",
+                weights.gate_up_block_scales,  # type: ignore[arg-type]
             ),
             down_block_scales=overrides.get(
                 "down_block_scales",
                 weights.down_block_scales,  # type: ignore[arg-type]
             ),
-            up_gate_row_offsets=overrides.get(
-                "up_gate_row_offsets",
-                weights.up_gate_row_offsets,  # type: ignore[arg-type]
+            gate_up_row_offsets=overrides.get(
+                "gate_up_row_offsets",
+                weights.gate_up_row_offsets,  # type: ignore[arg-type]
             ),
             down_row_offsets=overrides.get(
                 "down_row_offsets",
                 weights.down_row_offsets,  # type: ignore[arg-type]
             ),
-            up_gate_slot_offsets=overrides.get(
-                "up_gate_slot_offsets",
-                weights.up_gate_slot_offsets,  # type: ignore[arg-type]
+            gate_up_slot_offsets=overrides.get(
+                "gate_up_slot_offsets",
+                weights.gate_up_slot_offsets,  # type: ignore[arg-type]
             ),
             down_slot_offsets=overrides.get("down_slot_offsets", None),  # type: ignore[arg-type]
-            up_gate_block_size=128,
+            gate_up_block_size=128,
             down_block_size=128,
         )
         snapshot = buf.clone()
@@ -2297,13 +2297,13 @@ def test_cpu_trellis_prepared_waves_misses_and_meta() -> None:
         torch.empty((2, 128), dtype=torch.float32, device="meta"),
         logical_dtype=torch.bfloat16,
         group_size=64,
-        up_gate_block_scales=torch.empty((2, 256, 1), dtype=torch.uint8, device="meta"),
+        gate_up_block_scales=torch.empty((2, 256, 1), dtype=torch.uint8, device="meta"),
         down_block_scales=torch.empty((2, 128, 1), dtype=torch.uint8, device="meta"),
-        up_gate_row_offsets=torch.empty((2, 257), dtype=torch.int32, device="meta"),
+        gate_up_row_offsets=torch.empty((2, 257), dtype=torch.int32, device="meta"),
         down_row_offsets=torch.empty((2, 129), dtype=torch.int32, device="meta"),
-        up_gate_slot_offsets=torch.empty((2,), dtype=torch.int64, device="meta"),
+        gate_up_slot_offsets=torch.empty((2,), dtype=torch.int64, device="meta"),
         down_slot_offsets=torch.empty((2,), dtype=torch.int64, device="meta"),
-        up_gate_block_size=128,
+        gate_up_block_size=128,
         down_block_size=128,
     )
     meta_x = torch.empty((2, 128), dtype=torch.bfloat16, device="meta")
@@ -3072,12 +3072,12 @@ def test_gpu_launch_canary_nvfp4_and_int8() -> None:
         # Split-K post_scale must run after Split-K reduction so canceling K-halves yield 0,
         # not NaN.
         w_sk_cancel = MoEWeights.from_quantized(
-            torch.full_like(w_nvfp4_up.up_gate_qdata[:1], 0x77),
-            torch.ones_like(w_nvfp4_up.up_gate_scale[:1].float()).to(torch.float8_e4m3fn),
+            torch.full_like(w_nvfp4_up.gate_up_qdata[:1], 0x77),
+            torch.ones_like(w_nvfp4_up.gate_up_scale[:1].float()).to(torch.float8_e4m3fn),
             torch.full_like(w_nvfp4_up.down_qdata[:1], 0x11),
             torch.ones_like(w_nvfp4_up.down_scale[:1].float()).to(torch.float8_e4m3fn),
             logical_dtype=torch.float32,
-            up_gate_global_scale=torch.full((1,), 100.0, device="cuda", dtype=torch.float32),
+            gate_up_global_scale=torch.full((1,), 100.0, device="cuda", dtype=torch.float32),
             down_global_scale=torch.ones((1,), device="cuda", dtype=torch.float32),
         )
         # Use an exact power of two so odd Split-K partitions cancel to 0 without FP32 ULP drift
@@ -3378,12 +3378,12 @@ def test_gpu_edge_layout_aliasing_and_inference_guards() -> None:
                 buf[:1],
                 ids_2d[:1, :0],
                 wts_2d[:1, :0],
-                weights.up_gate_qdata,
-                weights.up_gate_scale,
+                weights.gate_up_qdata,
+                weights.gate_up_scale,
                 weights.down_qdata,
                 weights.down_scale,
                 bad_out,
-                weights.up_gate_global_scale,
+                weights.gate_up_global_scale,
                 weights.down_global_scale,
                 group_size=weights.group_size,
             )
@@ -3400,8 +3400,8 @@ def test_gpu_edge_layout_aliasing_and_inference_guards() -> None:
         if weight_format == "convrot_int8":
             orig_scale = weights.down_scale.clone()
             f32_w = MoEWeights.from_quantized(
-                weights.up_gate_qdata,
-                weights.up_gate_scale,
+                weights.gate_up_qdata,
+                weights.gate_up_scale,
                 weights.down_qdata,
                 weights.down_scale,
                 logical_dtype=torch.float32,
@@ -3465,9 +3465,9 @@ def test_gpu_nvfp4_scale_extremes_and_bf16_parity() -> None:
     w_shape = _make_moe_weights(
         1, 16, 16, weight_format="nvfp4_w4a16", dtype=torch.float32, device="cuda", seed=441
     )
-    q_max = torch.full_like(w_shape.up_gate_qdata, 0x77)
+    q_max = torch.full_like(w_shape.gate_up_qdata, 0x77)
     dq_max = torch.full_like(w_shape.down_qdata, 0x77)
-    ones_f8 = torch.ones_like(w_shape.up_gate_scale.float()).to(torch.float8_e4m3fn)
+    ones_f8 = torch.ones_like(w_shape.gate_up_scale.float()).to(torch.float8_e4m3fn)
     d_ones_f8 = torch.ones_like(w_shape.down_scale.float()).to(torch.float8_e4m3fn)
     x_huge = torch.full((1, 16), 1e37, device="cuda", dtype=torch.float32)
     h_ids = torch.zeros((1, 1), device="cuda", dtype=torch.int64)
@@ -3475,11 +3475,11 @@ def test_gpu_nvfp4_scale_extremes_and_bf16_parity() -> None:
 
     w_zero_blk = MoEWeights.from_quantized(
         q_max,
-        torch.zeros_like(w_shape.up_gate_scale),
+        torch.zeros_like(w_shape.gate_up_scale),
         dq_max,
         d_ones_f8,
         logical_dtype=torch.float32,
-        up_gate_global_scale=torch.ones((1,), device="cuda", dtype=torch.float32),
+        gate_up_global_scale=torch.ones((1,), device="cuda", dtype=torch.float32),
         down_global_scale=torch.ones((1,), device="cuda", dtype=torch.float32),
     )
     assert torch.equal(moe_ffn(x_huge, w_zero_blk, h_ids, h_wts), torch.zeros_like(x_huge))
@@ -3490,7 +3490,7 @@ def test_gpu_nvfp4_scale_extremes_and_bf16_parity() -> None:
         dq_max,
         d_ones_f8,
         logical_dtype=torch.float32,
-        up_gate_global_scale=torch.full((1,), 1e-30, device="cuda", dtype=torch.float32),
+        gate_up_global_scale=torch.full((1,), 1e-30, device="cuda", dtype=torch.float32),
         down_global_scale=torch.full((1,), 1e-30, device="cuda", dtype=torch.float32),
     )
     actual_tiny = moe_ffn(x_huge, w_tiny_gs, h_ids, h_wts)
@@ -3504,21 +3504,21 @@ def test_gpu_nvfp4_scale_extremes_and_bf16_parity() -> None:
         dq_max,
         d_ones_f8,
         logical_dtype=torch.float32,
-        up_gate_global_scale=torch.zeros((1,), device="cuda", dtype=torch.float32),
+        gate_up_global_scale=torch.zeros((1,), device="cuda", dtype=torch.float32),
         down_global_scale=torch.ones((1,), device="cuda", dtype=torch.float32),
     )
     assert torch.equal(moe_ffn(x_huge, w_zero_gs, h_ids, h_wts), torch.zeros_like(x_huge))
 
     # Case 3 extreme: max E4M3 block scale (448) and huge global scale (1e37) with tiny input.
-    max_f8 = torch.full_like(w_shape.up_gate_scale.float(), 448.0).to(torch.float8_e4m3fn)
+    max_f8 = torch.full_like(w_shape.gate_up_scale.float(), 448.0).to(torch.float8_e4m3fn)
     d_max_f8 = torch.full_like(w_shape.down_scale.float(), 1.0).to(torch.float8_e4m3fn)
     w_huge_gs = MoEWeights.from_quantized(
-        torch.full_like(w_shape.up_gate_qdata, 0x22),
+        torch.full_like(w_shape.gate_up_qdata, 0x22),
         max_f8,
         dq_max,
         d_max_f8,
         logical_dtype=torch.bfloat16,
-        up_gate_global_scale=torch.full((1,), 1e37, device="cuda", dtype=torch.float32),
+        gate_up_global_scale=torch.full((1,), 1e37, device="cuda", dtype=torch.float32),
         down_global_scale=torch.ones((1,), device="cuda", dtype=torch.float32),
     )
     x_tiny = torch.full((1, 16), 1e-37, device="cuda", dtype=torch.bfloat16)
@@ -3528,14 +3528,14 @@ def test_gpu_nvfp4_scale_extremes_and_bf16_parity() -> None:
     torch.testing.assert_close(actual_huge_gs, expected_huge_gs.to("cuda"), rtol=2e-2, atol=1e-3)
 
     # Case 4 extreme: representable tiny NVFP4 weight (block 2^-9 * global 2^-141 * code 6).
-    s_rep_f8 = torch.full_like(w_shape.up_gate_scale.float(), 2.0**-9).to(torch.float8_e4m3fn)
+    s_rep_f8 = torch.full_like(w_shape.gate_up_scale.float(), 2.0**-9).to(torch.float8_e4m3fn)
     w_rep_tiny = MoEWeights.from_quantized(
         q_max,
         s_rep_f8,
         dq_max,
         d_ones_f8,
         logical_dtype=torch.float32,
-        up_gate_global_scale=torch.full((1,), 2.0**-141, device="cuda", dtype=torch.float32),
+        gate_up_global_scale=torch.full((1,), 2.0**-141, device="cuda", dtype=torch.float32),
         down_global_scale=torch.ones((1,), device="cuda", dtype=torch.float32),
     )
     x_rep = torch.full((1, 16), 3e38, device="cuda", dtype=torch.float32)
@@ -3580,12 +3580,12 @@ def test_gpu_convrot_nvfp4_rotation_range_and_bf16_parity() -> None:
         seed=444,
     )
     w_act_1e38 = MoEWeights.from_quantized(
-        torch.full_like(gelu_shape.up_gate_qdata, 0x11),
-        torch.ones_like(gelu_shape.up_gate_scale.float()).to(torch.float8_e4m3fn),
+        torch.full_like(gelu_shape.gate_up_qdata, 0x11),
+        torch.ones_like(gelu_shape.gate_up_scale.float()).to(torch.float8_e4m3fn),
         torch.full_like(gelu_shape.down_qdata, 0x11),
         torch.ones_like(gelu_shape.down_scale.float()).to(torch.float8_e4m3fn),
         logical_dtype=torch.float32,
-        up_gate_global_scale=torch.ones((1,), device="cuda", dtype=torch.float32),
+        gate_up_global_scale=torch.ones((1,), device="cuda", dtype=torch.float32),
         down_global_scale=torch.full((1,), 1e-10, device="cuda", dtype=torch.float32),
         group_size=16,
         activation_fn="gelu_tanh",
@@ -4264,9 +4264,9 @@ def test_gpu_small_batch_big_k_fallback_and_global_scales() -> None:
     w_gs_base = _make_moe_weights(
         2, 64, 64, weight_format="nvfp4_w4a16", dtype=torch.float32, device="cuda", seed=650
     )
-    q_max = torch.full_like(w_gs_base.up_gate_qdata, 0x77)
+    q_max = torch.full_like(w_gs_base.gate_up_qdata, 0x77)
     dq_max = torch.full_like(w_gs_base.down_qdata, 0x77)
-    ones_f8 = torch.ones_like(w_gs_base.up_gate_scale.float()).to(torch.float8_e4m3fn)
+    ones_f8 = torch.ones_like(w_gs_base.gate_up_scale.float()).to(torch.float8_e4m3fn)
     d_ones_f8 = torch.ones_like(w_gs_base.down_scale.float()).to(torch.float8_e4m3fn)
     w_zero_tiny = MoEWeights.from_quantized(
         q_max,
@@ -4274,7 +4274,7 @@ def test_gpu_small_batch_big_k_fallback_and_global_scales() -> None:
         dq_max,
         d_ones_f8,
         logical_dtype=torch.float32,
-        up_gate_global_scale=torch.tensor([0.0, 1e-30], device="cuda", dtype=torch.float32),
+        gate_up_global_scale=torch.tensor([0.0, 1e-30], device="cuda", dtype=torch.float32),
         down_global_scale=torch.tensor([1.0, 1e-30], device="cuda", dtype=torch.float32),
     )
     w_fp16_base = _make_moe_weights(
@@ -4288,12 +4288,12 @@ def test_gpu_small_batch_big_k_fallback_and_global_scales() -> None:
         seed=651,
     )
     w_fp16_tiny = MoEWeights.from_quantized(
-        torch.full_like(w_fp16_base.up_gate_qdata, 0x77),
-        torch.full_like(w_fp16_base.up_gate_scale.float(), 448.0).to(torch.float8_e4m3fn),
+        torch.full_like(w_fp16_base.gate_up_qdata, 0x77),
+        torch.full_like(w_fp16_base.gate_up_scale.float(), 448.0).to(torch.float8_e4m3fn),
         torch.full_like(w_fp16_base.down_qdata, 0x77),
         torch.full_like(w_fp16_base.down_scale.float(), 448.0).to(torch.float8_e4m3fn),
         logical_dtype=torch.float16,
-        up_gate_global_scale=torch.tensor([0.0, 1e-8], device="cuda", dtype=torch.float32),
+        gate_up_global_scale=torch.tensor([0.0, 1e-8], device="cuda", dtype=torch.float32),
         down_global_scale=torch.tensor([1.0, 1e4], device="cuda", dtype=torch.float32),
         activation_fn="gelu_tanh",
     )
@@ -5240,9 +5240,9 @@ def test_gpu_prefill_extreme_global_scales() -> None:
     w_base = _make_moe_weights(
         2, 64, 64, weight_format="nvfp4_w4a16", dtype=torch.float32, device="cuda", seed=881
     )
-    q_max = torch.full_like(w_base.up_gate_qdata, 0x77)
+    q_max = torch.full_like(w_base.gate_up_qdata, 0x77)
     dq_max = torch.full_like(w_base.down_qdata, 0x77)
-    ones_f8 = torch.ones_like(w_base.up_gate_scale.float()).to(torch.float8_e4m3fn)
+    ones_f8 = torch.ones_like(w_base.gate_up_scale.float()).to(torch.float8_e4m3fn)
     d_ones_f8 = torch.ones_like(w_base.down_scale.float()).to(torch.float8_e4m3fn)
     w_zero_tiny = MoEWeights.from_quantized(
         q_max,
@@ -5250,7 +5250,7 @@ def test_gpu_prefill_extreme_global_scales() -> None:
         dq_max,
         d_ones_f8,
         logical_dtype=torch.float32,
-        up_gate_global_scale=torch.tensor([0.0, 1e-30], device="cuda", dtype=torch.float32),
+        gate_up_global_scale=torch.tensor([0.0, 1e-30], device="cuda", dtype=torch.float32),
         down_global_scale=torch.tensor([1.0, 1e-30], device="cuda", dtype=torch.float32),
     )
     w_fp16_base = _make_moe_weights(
@@ -5264,12 +5264,12 @@ def test_gpu_prefill_extreme_global_scales() -> None:
         seed=882,
     )
     w_fp16_tiny = MoEWeights.from_quantized(
-        torch.full_like(w_fp16_base.up_gate_qdata, 0x77),
-        torch.full_like(w_fp16_base.up_gate_scale.float(), 448.0).to(torch.float8_e4m3fn),
+        torch.full_like(w_fp16_base.gate_up_qdata, 0x77),
+        torch.full_like(w_fp16_base.gate_up_scale.float(), 448.0).to(torch.float8_e4m3fn),
         torch.full_like(w_fp16_base.down_qdata, 0x77),
         torch.full_like(w_fp16_base.down_scale.float(), 448.0).to(torch.float8_e4m3fn),
         logical_dtype=torch.float16,
-        up_gate_global_scale=torch.tensor([0.0, 1e-8], device="cuda", dtype=torch.float32),
+        gate_up_global_scale=torch.tensor([0.0, 1e-8], device="cuda", dtype=torch.float32),
         down_global_scale=torch.tensor([1.0, 1e4], device="cuda", dtype=torch.float32),
         activation_fn="gelu_tanh",
     )
@@ -6625,12 +6625,12 @@ def _assert_trellis_prefill_multiwindow_dispatch() -> None:
     grouped_launches = [name for name in launches_m if "int8_moe_grouped_gemm_kernel" in name]
     gluon_launches = [name for name in launches_m if "trellis_moe_gluon_w8a8_kernel" in name]
     if sm80_plus_available():
-        # SM12x routes both var1d up_gate and uniform down through fused Gluon W8A8.
+        # SM12x routes both var1d gate_up and uniform down through fused Gluon W8A8.
         assert len(decode_launches) == 0
         assert len(grouped_launches) == 0
         assert len(gluon_launches) == 2
     elif _is_rdna4_gpu():
-        # var1d up_gate uses >=2 decode+GEMM windows; uniform down uses 1 Gluon W8A8 launch.
+        # var1d gate_up uses >=2 decode+GEMM windows; uniform down uses 1 Gluon W8A8 launch.
         assert len(decode_launches) >= 2
         assert len(grouped_launches) == len(decode_launches)
         assert len(gluon_launches) == 1
@@ -6847,7 +6847,7 @@ def test_gpu_trellis_prefill_intra_expert_row_windowing(
     down_layout: TrellisLayoutKind,
 ) -> None:
     torch.manual_seed(976 + int(up_layout == "var1d"))
-    # Single expert where up_gate=72 MiB (>64 MiB) and down=36 MiB (>32 MiB) trigger row windowing.
+    # Single expert where gate_up=72 MiB (>64 MiB) and down=36 MiB (>32 MiB) trigger row windowing.
     weights = _make_trellis_moe_weights(
         1,
         4608,
@@ -7193,20 +7193,20 @@ def test_gpu_rdna4_trellis_decode_int8_dot4_edge_cases() -> None:
         up_block_size=64,
         down_block_size=64,
     )
-    pad = torch.empty(w_base.up_gate_qdata.numel() + 16, dtype=torch.uint8, device="cuda")
+    pad = torch.empty(w_base.gate_up_qdata.numel() + 16, dtype=torch.uint8, device="cuda")
     off = 1 if pad.data_ptr() % 4 == 0 else 0
-    misaligned_up = pad[off : off + w_base.up_gate_qdata.numel()].view_as(w_base.up_gate_qdata)
-    misaligned_up.copy_(w_base.up_gate_qdata)
+    misaligned_up = pad[off : off + w_base.gate_up_qdata.numel()].view_as(w_base.gate_up_qdata)
+    misaligned_up.copy_(w_base.gate_up_qdata)
     w_mis = MoEWeights.from_quantized(
         misaligned_up,
-        w_base.up_gate_scale,
+        w_base.gate_up_scale,
         w_base.down_qdata,
         w_base.down_scale,
         logical_dtype=torch.bfloat16,
         group_size=64,
-        up_gate_block_scales=w_base.up_gate_block_scales,
+        gate_up_block_scales=w_base.gate_up_block_scales,
         down_block_scales=w_base.down_block_scales,
-        up_gate_block_size=64,
+        gate_up_block_size=64,
         down_block_size=64,
     )
     for rows in (1, 4):
@@ -7471,25 +7471,25 @@ def test_gpu_sm120_trellis_w8a8_cuda_graph_shifted_offsets_and_fallback() -> Non
         assert torch.equal(sout, moe_ffn(sx, w_graph_i8, sids, swts))
 
     # 2. Slice-invariant non-zero per-slot row_offsets[:, 0] on both dp4a decode and Gluon prefill.
-    assert w_graph.up_gate_row_offsets is not None
+    assert w_graph.gate_up_row_offsets is not None
     assert w_graph.down_row_offsets is not None
     up_shift = torch.tensor([[16], [32], [48], [64]], device="cuda", dtype=torch.int32)
     dn_shift = torch.tensor([[12], [24], [36], [48]], device="cuda", dtype=torch.int32)
     w_shifted = MoEWeights.from_quantized(
-        w_graph.up_gate_qdata,
-        w_graph.up_gate_scale,
+        w_graph.gate_up_qdata,
+        w_graph.gate_up_scale,
         w_graph.down_qdata,
         w_graph.down_scale,
         logical_dtype=torch.bfloat16,
         group_size=64,
         activation_fn="swiglu",
-        up_gate_row_offsets=w_graph.up_gate_row_offsets + up_shift,
+        gate_up_row_offsets=w_graph.gate_up_row_offsets + up_shift,
         down_row_offsets=w_graph.down_row_offsets + dn_shift,
-        up_gate_slot_offsets=w_graph.up_gate_slot_offsets,
+        gate_up_slot_offsets=w_graph.gate_up_slot_offsets,
         down_slot_offsets=w_graph.down_slot_offsets,
-        up_gate_block_scales=w_graph.up_gate_block_scales,
+        gate_up_block_scales=w_graph.gate_up_block_scales,
         down_block_scales=w_graph.down_block_scales,
-        up_gate_block_size=256,
+        gate_up_block_size=256,
         down_block_size=64,
     )
     for rows, expect_kernel in (
@@ -7800,8 +7800,8 @@ def test_gpu_trellis_reference_cuda_graph_replay(layout_kind: TrellisLayoutKind)
             x_buf,
             ids_buf,
             wts_buf,
-            weights.up_gate_qdata,
-            weights.up_gate_scale,
+            weights.gate_up_qdata,
+            weights.gate_up_scale,
             weights.down_qdata,
             weights.down_scale,
             expert_to_slot=slot_map_buf,
@@ -7810,13 +7810,13 @@ def test_gpu_trellis_reference_cuda_graph_replay(layout_kind: TrellisLayoutKind)
             group_size=weights.group_size,
             activation_fn=weights.activation_fn,
             up_first=weights.up_first,
-            up_gate_block_scales=weights.up_gate_block_scales,
+            gate_up_block_scales=weights.gate_up_block_scales,
             down_block_scales=weights.down_block_scales,
-            up_gate_row_offsets=weights.up_gate_row_offsets,
+            gate_up_row_offsets=weights.gate_up_row_offsets,
             down_row_offsets=weights.down_row_offsets,
-            up_gate_slot_offsets=weights.up_gate_slot_offsets,
+            gate_up_slot_offsets=weights.gate_up_slot_offsets,
             down_slot_offsets=weights.down_slot_offsets,
-            up_gate_block_size=weights.up_gate_block_size,
+            gate_up_block_size=weights.gate_up_block_size,
             down_block_size=weights.down_block_size,
         )
 
@@ -8080,7 +8080,7 @@ def test_gpu_m1_top_k_exceeds_cuda_grid_y_limit() -> None:
             dtype=torch.bfloat16,
         )
 
-        # Wide H triggers Split-K on up_gate and exercises flattened moe_splitk_reduce_kernel.
+        # Wide H triggers Split-K on gate_up and exercises flattened moe_splitk_reduce_kernel.
         if torch.cuda.get_device_properties(0).multi_processor_count >= 32:
             w_splitk = _make_moe_weights(
                 2,
@@ -8131,15 +8131,15 @@ def test_gpu_nvfp4_moe_rejects_unsupported_targets_without_mutation_or_fallback(
         )
         gpu_weights.append(
             MoEWeights.from_quantized(
-                cpu_w.up_gate_qdata.cuda(),
-                cpu_w.up_gate_scale.cuda(),
+                cpu_w.gate_up_qdata.cuda(),
+                cpu_w.gate_up_scale.cuda(),
                 cpu_w.down_qdata.cuda(),
                 cpu_w.down_scale.cuda(),
                 logical_dtype=torch.bfloat16,
-                up_gate_global_scale=(
+                gate_up_global_scale=(
                     None
-                    if cpu_w.up_gate_global_scale is None
-                    else cpu_w.up_gate_global_scale.cuda()
+                    if cpu_w.gate_up_global_scale is None
+                    else cpu_w.gate_up_global_scale.cuda()
                 ),
                 down_global_scale=(
                     None if cpu_w.down_global_scale is None else cpu_w.down_global_scale.cuda()
@@ -8316,12 +8316,12 @@ def test_gpu_nvfp4_w4a4_hybrid_regimes_dense_tile_and_extreme_scales(
             2, 64, 64, weight_format="nvfp4", dtype=torch.float32, device="cuda", seed=1030
         )
         w_extreme = MoEWeights.from_quantized(
-            torch.full_like(w_base32.up_gate_qdata, 0x77),
-            torch.ones_like(w_base32.up_gate_scale.float()).to(torch.float8_e4m3fn),
+            torch.full_like(w_base32.gate_up_qdata, 0x77),
+            torch.ones_like(w_base32.gate_up_scale.float()).to(torch.float8_e4m3fn),
             torch.full_like(w_base32.down_qdata, 0x77),
             torch.ones_like(w_base32.down_scale.float()).to(torch.float8_e4m3fn),
             logical_dtype=torch.float32,
-            up_gate_global_scale=torch.tensor([0.0, 1e-30], device="cuda", dtype=torch.float32),
+            gate_up_global_scale=torch.tensor([0.0, 1e-30], device="cuda", dtype=torch.float32),
             down_global_scale=torch.tensor([1.0, 1e-30], device="cuda", dtype=torch.float32),
             act_quant="dynamic",
         )
@@ -8363,11 +8363,11 @@ def test_swiglu_clamped_validation_bounds_out_version_and_linear_isolation() -> 
                     x,
                     ids,
                     wts,
-                    w_base.up_gate_qdata,
-                    w_base.up_gate_scale,
+                    w_base.gate_up_qdata,
+                    w_base.gate_up_scale,
                     w_base.down_qdata,
                     w_base.down_scale,
-                    w_base.up_gate_global_scale,
+                    w_base.gate_up_global_scale,
                     w_base.down_global_scale,
                     activation_fn=plain_act,
                     gate_bound=bad_pair[0],
@@ -8397,12 +8397,12 @@ def test_swiglu_clamped_validation_bounds_out_version_and_linear_isolation() -> 
             )
         with pytest.raises(ValueError, match="requires both"):
             MoEWeights.from_quantized(
-                w_base.up_gate_qdata,
-                w_base.up_gate_scale,
+                w_base.gate_up_qdata,
+                w_base.gate_up_scale,
                 w_base.down_qdata,
                 w_base.down_scale,
                 logical_dtype=torch.float32,
-                up_gate_global_scale=w_base.up_gate_global_scale,
+                gate_up_global_scale=w_base.gate_up_global_scale,
                 down_global_scale=w_base.down_global_scale,
                 activation_fn="swiglu_clamped",
                 gate_bound=missing_pair[0],
@@ -8424,11 +8424,11 @@ def test_swiglu_clamped_validation_bounds_out_version_and_linear_isolation() -> 
                 x,
                 ids,
                 wts,
-                w_base.up_gate_qdata,
-                w_base.up_gate_scale,
+                w_base.gate_up_qdata,
+                w_base.gate_up_scale,
                 w_base.down_qdata,
                 w_base.down_scale,
-                w_base.up_gate_global_scale,
+                w_base.gate_up_global_scale,
                 w_base.down_global_scale,
                 activation_fn="swiglu_clamped",
                 gate_bound=2.0,
@@ -8438,12 +8438,12 @@ def test_swiglu_clamped_validation_bounds_out_version_and_linear_isolation() -> 
     for bad_type in (True, False, 1j, "1.0", torch.tensor(1.0)):
         with pytest.raises(TypeError):
             MoEWeights.from_quantized(
-                w_base.up_gate_qdata,
-                w_base.up_gate_scale,
+                w_base.gate_up_qdata,
+                w_base.gate_up_scale,
                 w_base.down_qdata,
                 w_base.down_scale,
                 logical_dtype=torch.float32,
-                up_gate_global_scale=w_base.up_gate_global_scale,
+                gate_up_global_scale=w_base.gate_up_global_scale,
                 down_global_scale=w_base.down_global_scale,
                 activation_fn="swiglu_clamped",
                 gate_bound=bad_type,  # type: ignore[arg-type]
@@ -8459,12 +8459,12 @@ def test_swiglu_clamped_validation_bounds_out_version_and_linear_isolation() -> 
             x,
             ids,
             wts,
-            w_base.up_gate_qdata,
-            w_base.up_gate_scale,
+            w_base.gate_up_qdata,
+            w_base.gate_up_scale,
             w_base.down_qdata,
             w_base.down_scale,
             out,
-            w_base.up_gate_global_scale,
+            w_base.gate_up_global_scale,
             w_base.down_global_scale,
             activation_fn="swiglu_clamped",
             gate_bound=-2.0,
@@ -8480,12 +8480,12 @@ def test_swiglu_clamped_validation_bounds_out_version_and_linear_isolation() -> 
                 x,
                 ids,
                 wts,
-                w_base.up_gate_qdata,
-                w_base.up_gate_scale,
+                w_base.gate_up_qdata,
+                w_base.gate_up_scale,
                 w_base.down_qdata,
                 w_base.down_scale,
                 inf_out,
-                w_base.up_gate_global_scale,
+                w_base.gate_up_global_scale,
                 w_base.down_global_scale,
                 activation_fn="swiglu_clamped",
                 gate_bound=-2.0,
@@ -8532,15 +8532,15 @@ def test_swiglu_clamped_faketensor_all_formats() -> None:
             fake_ids = fake_mode.from_tensor(ids)
             fake_wts = fake_mode.from_tensor(wts_bf16)
             fake_w = MoEWeights.from_quantized(
-                fake_mode.from_tensor(real_w.up_gate_qdata),
-                fake_mode.from_tensor(real_w.up_gate_scale),
+                fake_mode.from_tensor(real_w.gate_up_qdata),
+                fake_mode.from_tensor(real_w.gate_up_scale),
                 fake_mode.from_tensor(real_w.down_qdata),
                 fake_mode.from_tensor(real_w.down_scale),
                 logical_dtype=torch.bfloat16,
-                up_gate_global_scale=(
+                gate_up_global_scale=(
                     None
-                    if real_w.up_gate_global_scale is None
-                    else fake_mode.from_tensor(real_w.up_gate_global_scale)
+                    if real_w.gate_up_global_scale is None
+                    else fake_mode.from_tensor(real_w.gate_up_global_scale)
                 ),
                 down_global_scale=(
                     None
@@ -8550,17 +8550,17 @@ def test_swiglu_clamped_faketensor_all_formats() -> None:
                 group_size=real_w.group_size,
                 activation_fn="swiglu_clamped",
                 up_first=False,
-                up_gate_block_scales=(
+                gate_up_block_scales=(
                     None
-                    if real_w.up_gate_block_scales is None
-                    else fake_mode.from_tensor(real_w.up_gate_block_scales)
+                    if real_w.gate_up_block_scales is None
+                    else fake_mode.from_tensor(real_w.gate_up_block_scales)
                 ),
                 down_block_scales=(
                     None
                     if real_w.down_block_scales is None
                     else fake_mode.from_tensor(real_w.down_block_scales)
                 ),
-                up_gate_block_size=real_w.up_gate_block_size,
+                gate_up_block_size=real_w.gate_up_block_size,
                 down_block_size=real_w.down_block_size,
                 act_quant=real_w.act_quant,
                 gate_bound=5.0,
@@ -8581,8 +8581,8 @@ def test_swiglu_clamped_semantics_asymmetry_and_up_first_reference() -> None:
     hidden_size, inter_size = 64, 64
     gate_bound, up_bound = 2.0, 3.5
 
-    # Drive mid = x @ W_up_gate^T directly with orthogonal-unit slice on first 4 coords.
-    up_gate_hp = torch.zeros((1, 2 * inter_size, hidden_size), dtype=torch.float32)
+    # Drive mid = x @ W_gate_up^T directly with orthogonal-unit slice on first 4 coords.
+    gate_up_hp = torch.zeros((1, 2 * inter_size, hidden_size), dtype=torch.float32)
     down_hp = torch.eye(hidden_size, inter_size, dtype=torch.float32).unsqueeze(0)
 
     # Row 0: gate = -10.0 (< -gate_bound -> unclamped!), up = 8.0 (> up_bound -> clamped to 3.5)
@@ -8592,11 +8592,11 @@ def test_swiglu_clamped_semantics_asymmetry_and_up_first_reference() -> None:
     gate_vals = torch.tensor([-10.0, 10.0, -1.5, 1.5], dtype=torch.float32)
     up_vals = torch.tensor([8.0, -8.0, 2.0, -2.0], dtype=torch.float32)
     for idx in range(4):
-        up_gate_hp[0, idx, idx] = gate_vals[idx]
-        up_gate_hp[0, inter_size + idx, idx] = up_vals[idx]
+        gate_up_hp[0, idx, idx] = gate_vals[idx]
+        gate_up_hp[0, inter_size + idx, idx] = up_vals[idx]
 
     w_gf_true = MoEWeights.from_hp(
-        up_gate_hp,
+        gate_up_hp,
         down_hp,
         weight_format="nvfp4_w4a16",
         activation_fn="swiglu_clamped",
@@ -8605,11 +8605,11 @@ def test_swiglu_clamped_semantics_asymmetry_and_up_first_reference() -> None:
         up_bound=up_bound,
     )
     # Swap gate and up halves and set up_first=True -> storage and output must match identically.
-    up_gate_swapped = torch.cat(
-        [up_gate_hp[:, inter_size:], up_gate_hp[:, :inter_size]], dim=1
+    gate_up_swapped = torch.cat(
+        [gate_up_hp[:, inter_size:], gate_up_hp[:, :inter_size]], dim=1
     ).contiguous()
     w_gf_false = MoEWeights.from_hp(
-        up_gate_swapped,
+        gate_up_swapped,
         down_hp,
         weight_format="nvfp4_w4a16",
         activation_fn="swiglu_clamped",
@@ -8660,11 +8660,11 @@ def test_swiglu_clamped_symfloat_dynamic_compile_and_compile_hashes() -> None:
             inp,
             ids,
             wts,
-            weights.up_gate_qdata,
-            weights.up_gate_scale,
+            weights.gate_up_qdata,
+            weights.gate_up_scale,
             weights.down_qdata,
             weights.down_scale,
-            weights.up_gate_global_scale,
+            weights.gate_up_global_scale,
             weights.down_global_scale,
             activation_fn="swiglu_clamped",
             up_first=False,
@@ -8680,11 +8680,11 @@ def test_swiglu_clamped_symfloat_dynamic_compile_and_compile_hashes() -> None:
             x,
             ids,
             wts,
-            weights.up_gate_qdata,
-            weights.up_gate_scale,
+            weights.gate_up_qdata,
+            weights.gate_up_scale,
             weights.down_qdata,
             weights.down_scale,
-            weights.up_gate_global_scale,
+            weights.gate_up_global_scale,
             weights.down_global_scale,
             activation_fn="swiglu_clamped",
             up_first=False,
@@ -8977,24 +8977,24 @@ def test_gpu_swiglu_clamped_parity_all_formats_and_regimes(
 
     # Confirm clamp materially altered output relative to unclamped swiglu.
     unclamped = MoEWeights.from_quantized(
-        weights.up_gate_qdata,
-        weights.up_gate_scale,
+        weights.gate_up_qdata,
+        weights.gate_up_scale,
         weights.down_qdata,
         weights.down_scale,
         logical_dtype=weights.logical_dtype,
-        up_gate_global_scale=weights.up_gate_global_scale,
+        gate_up_global_scale=weights.gate_up_global_scale,
         down_global_scale=weights.down_global_scale,
         group_size=weights.group_size,
         activation_fn="swiglu",
         up_first=weights.up_first,
         high_first=weights.high_first,
-        up_gate_block_scales=weights.up_gate_block_scales,
+        gate_up_block_scales=weights.gate_up_block_scales,
         down_block_scales=weights.down_block_scales,
-        up_gate_row_offsets=weights.up_gate_row_offsets,
+        gate_up_row_offsets=weights.gate_up_row_offsets,
         down_row_offsets=weights.down_row_offsets,
-        up_gate_slot_offsets=weights.up_gate_slot_offsets,
+        gate_up_slot_offsets=weights.gate_up_slot_offsets,
         down_slot_offsets=weights.down_slot_offsets,
-        up_gate_block_size=weights.up_gate_block_size,
+        gate_up_block_size=weights.gate_up_block_size,
         down_block_size=weights.down_block_size,
         act_quant=weights.act_quant,
     )
@@ -9252,7 +9252,7 @@ def _assert_moe_custom_ops_pass_opcheck(device: str) -> None:
     x = torch.randn((3, 64), device=device, dtype=torch.bfloat16)
     ids = torch.tensor([[0, 1], [1, 2], [2, 0]], device=device, dtype=torch.int32)
     wts = torch.tensor([[0.6, 0.4], [0.5, 0.5], [0.7, 0.3]], device=device, dtype=torch.float32)
-    base_args = (x, ids, wts, w.up_gate_qdata, w.up_gate_scale, w.down_qdata, w.down_scale)
+    base_args = (x, ids, wts, w.gate_up_qdata, w.gate_up_scale, w.down_qdata, w.down_scale)
     min_kwargs = {"group_size": w.group_size}
     full_kwargs = {
         "group_size": w.group_size,

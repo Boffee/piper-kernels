@@ -162,7 +162,7 @@ def _load_activate_rotate_tile(
     round_to_logical: tl.constexpr = False,
     logical_ref_ptr=None,
 ):
-    """Load up/gate intermediates, apply activation (+ bounds), and optional ConvRot."""
+    """Load gate/up intermediates, apply activation (+ bounds), and optional ConvRot."""
     inter_i64 = intermediate_size.to(tl.int64)
     k_offs_i64 = k_offs.to(tl.int64)
     if is_gated:
@@ -338,7 +338,7 @@ def moe_splitk_reduce_kernel(
     post_scale_only: tl.constexpr = True,
     has_row_scale: tl.constexpr = False,
 ):
-    """Deterministically reduce Split-K up/gate partials across active slots."""
+    """Deterministically reduce Split-K gate/up partials across active slots."""
     n_tiles = tl.cdiv(out_features, block_n)
     pid_n, k_idx = _unpack_2d_tile_pid(n_tiles)
     if k_idx >= num_pairs:

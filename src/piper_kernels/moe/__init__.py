@@ -68,24 +68,24 @@ class MoEWeights:
     ``uint8`` fixed-point block scales ``m_b = code & 63`` (all 256 byte values are valid).
     """
 
-    up_gate_qdata: torch.Tensor
-    up_gate_scale: torch.Tensor
+    gate_up_qdata: torch.Tensor
+    gate_up_scale: torch.Tensor
     down_qdata: torch.Tensor
     down_scale: torch.Tensor
     logical_dtype: torch.dtype
-    up_gate_global_scale: torch.Tensor | None = None
+    gate_up_global_scale: torch.Tensor | None = None
     down_global_scale: torch.Tensor | None = None
     group_size: int = 0
     activation_fn: MoEActivation = "swiglu"
     up_first: bool = False
     high_first: bool = False
-    up_gate_block_scales: torch.Tensor | None = None
+    gate_up_block_scales: torch.Tensor | None = None
     down_block_scales: torch.Tensor | None = None
-    up_gate_row_offsets: torch.Tensor | None = None
+    gate_up_row_offsets: torch.Tensor | None = None
     down_row_offsets: torch.Tensor | None = None
-    up_gate_slot_offsets: torch.Tensor | None = None
+    gate_up_slot_offsets: torch.Tensor | None = None
     down_slot_offsets: torch.Tensor | None = None
-    up_gate_block_size: int = 0
+    gate_up_block_size: int = 0
     down_block_size: int = 0
     act_quant: MoEActQuant | None = None
     gate_bound: float | None = None
@@ -93,23 +93,23 @@ class MoEWeights:
 
     def _weight_storage(self) -> _ops._MoEWeightStorage:
         return _ops._MoEWeightStorage(
-            up_gate_qdata=self.up_gate_qdata,
-            up_gate_scale=self.up_gate_scale,
+            gate_up_qdata=self.gate_up_qdata,
+            gate_up_scale=self.gate_up_scale,
             down_qdata=self.down_qdata,
             down_scale=self.down_scale,
-            up_gate_global_scale=self.up_gate_global_scale,
+            gate_up_global_scale=self.gate_up_global_scale,
             down_global_scale=self.down_global_scale,
             group_size=self.group_size,
             activation_fn=self.activation_fn,
             up_first=self.up_first,
             high_first=self.high_first,
-            up_gate_block_scales=self.up_gate_block_scales,
+            gate_up_block_scales=self.gate_up_block_scales,
             down_block_scales=self.down_block_scales,
-            up_gate_row_offsets=self.up_gate_row_offsets,
+            gate_up_row_offsets=self.gate_up_row_offsets,
             down_row_offsets=self.down_row_offsets,
-            up_gate_slot_offsets=self.up_gate_slot_offsets,
+            gate_up_slot_offsets=self.gate_up_slot_offsets,
             down_slot_offsets=self.down_slot_offsets,
-            up_gate_block_size=self.up_gate_block_size,
+            gate_up_block_size=self.gate_up_block_size,
             down_block_size=self.down_block_size,
             act_quant=self.act_quant,
             gate_bound=self.gate_bound,
@@ -131,9 +131,9 @@ class MoEWeights:
     @property
     def weight_format(self) -> MoEWeightFormat:
         """Return the storage format identifier."""
-        if self.up_gate_block_scales is not None or self.down_block_scales is not None:
+        if self.gate_up_block_scales is not None or self.down_block_scales is not None:
             return "convrot_trellis"
-        if self.up_gate_qdata.dtype is torch.int8:
+        if self.gate_up_qdata.dtype is torch.int8:
             return "convrot_int8"
         if self.act_quant == "dynamic":
             return "convrot_nvfp4" if self.group_size > 0 else "nvfp4"
@@ -158,7 +158,7 @@ class MoEWeights:
         """Return the per-expert FFN intermediate width ``I``."""
         if self.down_block_scales is not None:
             return self.down_block_scales.shape[2] * self.down_block_size
-        factor = 2 if self.up_gate_qdata.dtype is torch.uint8 else 1
+        factor = 2 if self.gate_up_qdata.dtype is torch.uint8 else 1
         return self.down_qdata.shape[2] * factor
 
     @property
@@ -169,25 +169,25 @@ class MoEWeights:
     @classmethod
     def from_quantized(  # noqa: PLR0913 - flat storage constructor mirrors fields
         cls,
-        up_gate_qdata: torch.Tensor,
-        up_gate_scale: torch.Tensor,
+        gate_up_qdata: torch.Tensor,
+        gate_up_scale: torch.Tensor,
         down_qdata: torch.Tensor,
         down_scale: torch.Tensor,
         *,
         logical_dtype: torch.dtype,
-        up_gate_global_scale: torch.Tensor | None = None,
+        gate_up_global_scale: torch.Tensor | None = None,
         down_global_scale: torch.Tensor | None = None,
         group_size: int = 0,
         activation_fn: MoEActivation = "swiglu",
         up_first: bool = False,
         high_first: bool = False,
-        up_gate_block_scales: torch.Tensor | None = None,
+        gate_up_block_scales: torch.Tensor | None = None,
         down_block_scales: torch.Tensor | None = None,
-        up_gate_row_offsets: torch.Tensor | None = None,
+        gate_up_row_offsets: torch.Tensor | None = None,
         down_row_offsets: torch.Tensor | None = None,
-        up_gate_slot_offsets: torch.Tensor | None = None,
+        gate_up_slot_offsets: torch.Tensor | None = None,
         down_slot_offsets: torch.Tensor | None = None,
-        up_gate_block_size: int = 0,
+        gate_up_block_size: int = 0,
         down_block_size: int = 0,
         act_quant: MoEActQuant | None = None,
         gate_bound: float | None = None,
@@ -198,48 +198,48 @@ class MoEWeights:
             any(
                 tensor is not None
                 for tensor in (
-                    up_gate_block_scales,
+                    gate_up_block_scales,
                     down_block_scales,
-                    up_gate_row_offsets,
+                    gate_up_row_offsets,
                     down_row_offsets,
-                    up_gate_slot_offsets,
+                    gate_up_slot_offsets,
                     down_slot_offsets,
                 )
             )
-            or up_gate_block_size != 0
+            or gate_up_block_size != 0
             or down_block_size != 0
         )
-        if has_trellis or up_gate_qdata.dtype is torch.int8:
-            if up_gate_scale.ndim == 3 and up_gate_scale.shape[2] == 1:
-                up_gate_scale = up_gate_scale.squeeze(2)
+        if has_trellis or gate_up_qdata.dtype is torch.int8:
+            if gate_up_scale.ndim == 3 and gate_up_scale.shape[2] == 1:
+                gate_up_scale = gate_up_scale.squeeze(2)
             if down_scale.ndim == 3 and down_scale.shape[2] == 1:
                 down_scale = down_scale.squeeze(2)
         else:
-            up_gate_global_scale = _normalize_nvfp4_global_scale(
-                up_gate_global_scale, name="up_gate_global_scale"
+            gate_up_global_scale = _normalize_nvfp4_global_scale(
+                gate_up_global_scale, name="gate_up_global_scale"
             )
             down_global_scale = _normalize_nvfp4_global_scale(
                 down_global_scale, name="down_global_scale"
             )
         return cls(
-            up_gate_qdata=up_gate_qdata,
-            up_gate_scale=up_gate_scale,
+            gate_up_qdata=gate_up_qdata,
+            gate_up_scale=gate_up_scale,
             down_qdata=down_qdata,
             down_scale=down_scale,
             logical_dtype=logical_dtype,
-            up_gate_global_scale=up_gate_global_scale,
+            gate_up_global_scale=gate_up_global_scale,
             down_global_scale=down_global_scale,
             group_size=group_size,
             activation_fn=activation_fn,
             up_first=up_first,
             high_first=high_first,
-            up_gate_block_scales=up_gate_block_scales,
+            gate_up_block_scales=gate_up_block_scales,
             down_block_scales=down_block_scales,
-            up_gate_row_offsets=up_gate_row_offsets,
+            gate_up_row_offsets=gate_up_row_offsets,
             down_row_offsets=down_row_offsets,
-            up_gate_slot_offsets=up_gate_slot_offsets,
+            gate_up_slot_offsets=gate_up_slot_offsets,
             down_slot_offsets=down_slot_offsets,
-            up_gate_block_size=up_gate_block_size,
+            gate_up_block_size=gate_up_block_size,
             down_block_size=down_block_size,
             act_quant=act_quant,
             gate_bound=gate_bound,
@@ -249,7 +249,7 @@ class MoEWeights:
     @classmethod
     def from_hp(  # noqa: PLR0913 - flat quantization entry mirrors MoEWeights fields
         cls,
-        up_gate_hp: torch.Tensor,
+        gate_up_hp: torch.Tensor,
         down_hp: torch.Tensor,
         *,
         weight_format: MoEWeightFormat = "nvfp4_w4a16",
@@ -263,9 +263,9 @@ class MoEWeights:
         gate_bound: float | None = None,
         up_bound: float | None = None,
     ) -> MoEWeights:
-        """Quantize ``[S, up_gate_out, H]`` and ``[S, H, I]`` weights into slot storage."""
+        """Quantize ``[S, gate_up_out, H]`` and ``[S, H, I]`` weights into slot storage."""
         resolved_gate_bound, resolved_up_bound = _validate_from_hp_inputs(
-            up_gate_hp,
+            gate_up_hp,
             down_hp,
             weight_format=weight_format,
             group_size=group_size,
@@ -278,7 +278,7 @@ class MoEWeights:
             gate_bound=gate_bound,
             up_bound=up_bound,
         )
-        up_src = up_gate_hp.detach()
+        up_src = gate_up_hp.detach()
         down_src = down_hp.detach()
         if not (bool(torch.isfinite(up_src).all()) and bool(torch.isfinite(down_src).all())):
             raise ValueError("cannot quantize non-finite MoE weights")
@@ -315,7 +315,7 @@ class MoEWeights:
 
 
 def _validate_from_hp_inputs(  # noqa: PLR0913 - validates all MoEWeights.from_hp kwargs
-    up_gate_hp: torch.Tensor,
+    gate_up_hp: torch.Tensor,
     down_hp: torch.Tensor,
     *,
     weight_format: MoEWeightFormat,
@@ -342,24 +342,24 @@ def _validate_from_hp_inputs(  # noqa: PLR0913 - validates all MoEWeights.from_h
         bits_per_weight is not None or bytes_per_block is not None
     ):
         raise ValueError("bits_per_weight and bytes_per_block apply only to convrot_trellis")
-    if up_gate_hp.layout is not torch.strided or down_hp.layout is not torch.strided:
+    if gate_up_hp.layout is not torch.strided or down_hp.layout is not torch.strided:
         raise ValueError("MoE from_hp weights must use strided layout")
-    if up_gate_hp.ndim != 3 or down_hp.ndim != 3:
+    if gate_up_hp.ndim != 3 or down_hp.ndim != 3:
         raise ValueError("MoE from_hp requires 3-D [num_slots, out, in] tensors")
-    logical_dtype = up_gate_hp.dtype
+    logical_dtype = gate_up_hp.dtype
     if logical_dtype not in _SUPPORTED_LOGICAL_DTYPES or down_hp.dtype is not logical_dtype:
         raise ValueError("MoE from_hp weights must share fp16, bf16, or fp32 dtype")
-    if up_gate_hp.device != down_hp.device or up_gate_hp.device.type == "meta":
+    if gate_up_hp.device != down_hp.device or gate_up_hp.device.type == "meta":
         raise ValueError("MoE from_hp weights must share a non-meta device")
     num_slots, hidden_size, intermediate_size = down_hp.shape
-    up_gate_out = intermediate_size * (2 if is_gated_activation(activation_fn) else 1)
+    gate_up_out = intermediate_size * (2 if is_gated_activation(activation_fn) else 1)
     if (
-        num_slots != up_gate_hp.shape[0]
+        num_slots != gate_up_hp.shape[0]
         or hidden_size <= 0
         or intermediate_size <= 0
-        or tuple(up_gate_hp.shape) != (num_slots, up_gate_out, hidden_size)
+        or tuple(gate_up_hp.shape) != (num_slots, gate_up_out, hidden_size)
     ):
-        raise ValueError("MoE from_hp up_gate_hp and down_hp shapes are incompatible")
+        raise ValueError("MoE from_hp gate_up_hp and down_hp shapes are incompatible")
     _ops.validate_named_weight_format(
         weight_format,
         group_size=group_size,
@@ -397,19 +397,19 @@ def _quantize_hp_trellis(
     down_blocks = intermediate_size // down_layout.block_size
     if num_slots == 0:
         return {
-            "up_gate_qdata": up_src.new_empty(
+            "gate_up_qdata": up_src.new_empty(
                 (0, up_out, up_blocks, up_layout.bytes_per_block), dtype=torch.uint8
             ),
-            "up_gate_scale": up_src.new_empty((0, up_out), dtype=torch.float32),
+            "gate_up_scale": up_src.new_empty((0, up_out), dtype=torch.float32),
             "down_qdata": down_src.new_empty(
                 (0, hidden_size, down_blocks, down_layout.bytes_per_block), dtype=torch.uint8
             ),
             "down_scale": down_src.new_empty((0, hidden_size), dtype=torch.float32),
-            "up_gate_block_scales": up_src.new_empty((0, up_out, up_blocks), dtype=torch.uint8),
+            "gate_up_block_scales": up_src.new_empty((0, up_out, up_blocks), dtype=torch.uint8),
             "down_block_scales": down_src.new_empty(
                 (0, hidden_size, down_blocks), dtype=torch.uint8
             ),
-            "up_gate_block_size": up_layout.block_size,
+            "gate_up_block_size": up_layout.block_size,
             "down_block_size": down_layout.block_size,
         }
     from piper_kernels.trellis import TrellisStorage  # noqa: PLC0415
@@ -428,13 +428,13 @@ def _quantize_hp_trellis(
             for src in (up_src, down_src)
         )
     return {
-        "up_gate_qdata": torch.stack([item.bitstreams for item in up_items]).contiguous(),
-        "up_gate_scale": torch.stack([item.scale for item in up_items]).squeeze(-1).contiguous(),
+        "gate_up_qdata": torch.stack([item.bitstreams for item in up_items]).contiguous(),
+        "gate_up_scale": torch.stack([item.scale for item in up_items]).squeeze(-1).contiguous(),
         "down_qdata": torch.stack([item.bitstreams for item in down_items]).contiguous(),
         "down_scale": torch.stack([item.scale for item in down_items]).squeeze(-1).contiguous(),
-        "up_gate_block_scales": torch.stack([item.block_scales for item in up_items]).contiguous(),
+        "gate_up_block_scales": torch.stack([item.block_scales for item in up_items]).contiguous(),
         "down_block_scales": torch.stack([item.block_scales for item in down_items]).contiguous(),
-        "up_gate_block_size": up_layout.block_size,
+        "gate_up_block_size": up_layout.block_size,
         "down_block_size": down_layout.block_size,
     }
 
@@ -449,8 +449,8 @@ def _quantize_hp_int8(
     up_out = up_src.shape[1]
     if num_slots == 0:
         return {
-            "up_gate_qdata": up_src.new_empty((0, up_out, hidden_size), dtype=torch.int8),
-            "up_gate_scale": up_src.new_empty((0, up_out), dtype=torch.float32),
+            "gate_up_qdata": up_src.new_empty((0, up_out, hidden_size), dtype=torch.int8),
+            "gate_up_scale": up_src.new_empty((0, up_out), dtype=torch.float32),
             "down_qdata": down_src.new_empty((0, hidden_size, intermediate_size), dtype=torch.int8),
             "down_scale": down_src.new_empty((0, hidden_size), dtype=torch.float32),
         }
@@ -466,8 +466,8 @@ def _quantize_hp_int8(
     if not (bool(torch.isfinite(up_scale).all()) and bool(torch.isfinite(down_scale).all())):
         raise ValueError("ConvRot INT8 quantization produced non-finite scales")
     return {
-        "up_gate_qdata": torch.stack([pair[0] for pair in up_pairs]).contiguous(),
-        "up_gate_scale": up_scale,
+        "gate_up_qdata": torch.stack([pair[0] for pair in up_pairs]).contiguous(),
+        "gate_up_scale": up_scale,
         "down_qdata": torch.stack([pair[0] for pair in down_pairs]).contiguous(),
         "down_scale": down_scale,
     }
@@ -555,11 +555,11 @@ def _quantize_hp_nvfp4(
         compute_per_tensor_scale=compute_per_tensor_scale,
     )
     return {
-        "up_gate_qdata": up_q,
-        "up_gate_scale": up_s,
+        "gate_up_qdata": up_q,
+        "gate_up_scale": up_s,
         "down_qdata": down_q,
         "down_scale": down_s,
-        "up_gate_global_scale": up_gs,
+        "gate_up_global_scale": up_gs,
         "down_global_scale": down_gs,
         "act_quant": act_quant,
     }
@@ -634,9 +634,9 @@ def _supports_trellis_int8_prep(device: torch.device, weights: MoEWeights) -> bo
         return False
     check_align = not is_compiling
     return _is_rdna4_trellis_int8_proj_eligible(
-        weights.up_gate_qdata,
-        weights.up_gate_row_offsets,
-        weights.up_gate_block_size,
+        weights.gate_up_qdata,
+        weights.gate_up_row_offsets,
+        weights.gate_up_block_size,
         check_alignment=check_align,
     ) and _is_rdna4_trellis_int8_proj_eligible(
         weights.down_qdata,

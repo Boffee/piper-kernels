@@ -62,7 +62,7 @@ class _MoERunContext:
     num_slots: int
     hidden_size: int
     intermediate_size: int
-    up_gate_out: int
+    gate_up_out: int
     activation: _ActivationConfig
 
 
@@ -307,7 +307,7 @@ def _launch_splitk_reduce(
 ) -> None:
     block_n = _schedule.INT8_REDUCE_BLOCK_N if is_int8 else _schedule.NVFP4_REDUCE_BLOCK_N
     reduce_grid = moe_2d_tile_grid(
-        triton.cdiv(ctx.up_gate_out, block_n),
+        triton.cdiv(ctx.gate_up_out, block_n),
         routing.num_pairs,
         num_warps=4,
         is_amd_hip=ctx.target.is_amd_hip,
@@ -321,7 +321,7 @@ def _launch_splitk_reduce(
             routing.topk_ids_flat,
             routing.expert_to_slot,
             output,
-            ctx.up_gate_out,
+            ctx.gate_up_out,
             routing.num_experts,
             ctx.num_slots,
             routing.num_pairs,
@@ -411,7 +411,7 @@ def _run_prefill_pipeline[TIn, TAct](
         topk_ids_chunk.reshape(-1), ctx.expert_to_slot, ctx.num_slots, block_m
     )
     up_input = gather_up_input(buckets)
-    mid = torch.empty((num_pairs, ctx.up_gate_out), device=device, dtype=mid_dtype)
+    mid = torch.empty((num_pairs, ctx.gate_up_out), device=device, dtype=mid_dtype)
     run_up(up_input, buckets, mid)
     del up_input
     act = activate(mid, buckets)
@@ -458,16 +458,16 @@ def _run_a16_chunk(
     routing = _build_chunk_routing(
         topk_ids_chunk, ctx.expert_to_slot, ctx.num_slots, batched=batched
     )
-    has_row_scale = w.up_gate_block_scales is not None
-    up_row_scale = w.up_gate_scale if has_row_scale else None
+    has_row_scale = w.gate_up_block_scales is not None
+    up_row_scale = w.gate_up_scale if has_row_scale else None
     down_row_scale = w.down_scale if has_row_scale else None
-    up_global_scale = None if has_row_scale else w.up_gate_global_scale
+    up_global_scale = None if has_row_scale else w.gate_up_global_scale
     down_global_scale = None if has_row_scale else w.down_global_scale
 
-    mid = torch.empty((routing.num_pairs, ctx.up_gate_out), device=device, dtype=torch.float32)
+    mid = torch.empty((routing.num_pairs, ctx.gate_up_out), device=device, dtype=torch.float32)
     up_target = (
         torch.empty(
-            (split_k_up, routing.num_pairs, ctx.up_gate_out), device=device, dtype=torch.float32
+            (split_k_up, routing.num_pairs, ctx.gate_up_out), device=device, dtype=torch.float32
         )
         if split_k_up > 1
         else mid
@@ -609,12 +609,12 @@ def _run_nvfp4_prefill_chunk(
     ) -> None:
         _nvfp4_triton.launch_nvfp4_grouped_gemm(
             x,
-            w.down_qdata if is_down else w.up_gate_qdata,
-            w.down_scale if is_down else w.up_gate_scale,
-            w.down_global_scale if is_down else w.up_gate_global_scale,
+            w.down_qdata if is_down else w.gate_up_qdata,
+            w.down_scale if is_down else w.gate_up_scale,
+            w.down_global_scale if is_down else w.gate_up_global_scale,
             buckets,
             out,
-            out_features=ctx.hidden_size if is_down else ctx.up_gate_out,
+            out_features=ctx.hidden_size if is_down else ctx.gate_up_out,
             in_features=ctx.intermediate_size if is_down else ctx.hidden_size,
             scale_cols=scales.down_cols if is_down else scales.up_cols,
             scale_stride=scales.down_stride if is_down else scales.up_stride,
@@ -720,12 +720,12 @@ def _run_nvfp4_w4a4_prefill_chunk(
     ) -> None:
         _nvfp4_triton.launch_nvfp4_w4a4_grouped_gemm(
             *inp,
-            w.down_qdata if is_down else w.up_gate_qdata,
-            w.down_scale if is_down else w.up_gate_scale,
-            w.down_global_scale if is_down else w.up_gate_global_scale,
+            w.down_qdata if is_down else w.gate_up_qdata,
+            w.down_scale if is_down else w.gate_up_scale,
+            w.down_global_scale if is_down else w.gate_up_global_scale,
             buckets,
             out,
-            out_features=ctx.hidden_size if is_down else ctx.up_gate_out,
+            out_features=ctx.hidden_size if is_down else ctx.gate_up_out,
             in_features=ctx.intermediate_size if is_down else ctx.hidden_size,
             scale_cols=scales.down_cols if is_down else scales.up_cols,
             scale_stride=scales.down_stride if is_down else scales.up_stride,
@@ -778,7 +778,7 @@ def _dispatch_nvfp4_moe(
     w = ctx.weights
     scales = _Nvfp4ScaleMeta(
         up_cols=int(triton.cdiv(ctx.hidden_size, nvfp4_layout.SCALE_COLUMN_TILE)),
-        up_stride=w.up_gate_scale.shape[1] * w.up_gate_scale.shape[2],
+        up_stride=w.gate_up_scale.shape[1] * w.gate_up_scale.shape[2],
         down_cols=int(triton.cdiv(ctx.intermediate_size, nvfp4_layout.SCALE_COLUMN_TILE)),
         down_stride=w.down_scale.shape[1] * w.down_scale.shape[2],
     )
@@ -788,7 +788,7 @@ def _dispatch_nvfp4_moe(
         is_int8=False,
         hidden_size=ctx.hidden_size,
         intermediate_size=ctx.intermediate_size,
-        up_gate_out=ctx.up_gate_out,
+        gate_up_out=ctx.gate_up_out,
         logical_elem_bytes=input_2d.element_size(),
         group_size=w.group_size,
         is_nvfp4_w4a4=is_w4a4,
@@ -835,7 +835,7 @@ def _dispatch_nvfp4_moe(
         split_k_up = _schedule.select_nvfp4_split_k(
             num_sms,
             active_slots,
-            ctx.up_gate_out,
+            ctx.gate_up_out,
             ctx.hidden_size,
             block_n=m1_schedule.block_n,
             block_k=m1_schedule.block_k,
@@ -870,7 +870,7 @@ def _dispatch_nvfp4_moe(
             split_k_up = _schedule.select_nvfp4_split_k(
                 num_sms,
                 tiles,
-                ctx.up_gate_out,
+                ctx.gate_up_out,
                 ctx.hidden_size,
                 block_n=batched_schedule.block_n,
                 block_k=batched_schedule.block_k,
@@ -894,9 +894,9 @@ def _dispatch_nvfp4_moe(
             sched: _schedule.Nvfp4M1Schedule | _schedule.Nvfp4BatchedSchedule = active_schedule,
         ) -> None:
             if not per_expert_input:
-                q, s, gs = w.up_gate_qdata, w.up_gate_scale, w.up_gate_global_scale
+                q, s, gs = w.gate_up_qdata, w.gate_up_scale, w.gate_up_global_scale
                 n_out, n_in, sc, ss = (
-                    ctx.up_gate_out,
+                    ctx.gate_up_out,
                     ctx.hidden_size,
                     scales.up_cols,
                     scales.up_stride,
@@ -969,10 +969,10 @@ def _run_w8a8_chunk(
         bucket_block_m=bucket_block_m,
     )
 
-    mid = torch.empty((routing.num_pairs, ctx.up_gate_out), device=device, dtype=out_chunk.dtype)
+    mid = torch.empty((routing.num_pairs, ctx.gate_up_out), device=device, dtype=out_chunk.dtype)
     up_target = (
         torch.empty(
-            (split_k_up, routing.num_pairs, ctx.up_gate_out), device=device, dtype=torch.int32
+            (split_k_up, routing.num_pairs, ctx.gate_up_out), device=device, dtype=torch.int32
         )
         if split_k_up > 1
         else mid
@@ -983,7 +983,7 @@ def _run_w8a8_chunk(
             ctx,
             up_target,
             input_s_chunk,
-            w.up_gate_scale,
+            w.gate_up_scale,
             None,
             routing,
             mid,
@@ -1055,13 +1055,13 @@ def _run_int8_chunk(
     ) -> None:
         _int8_triton.launch_int8_proj(
             x_q,
-            w.down_qdata if per_expert_input else w.up_gate_qdata,
+            w.down_qdata if per_expert_input else w.gate_up_qdata,
             x_s,
-            w.down_scale if per_expert_input else w.up_gate_scale,
+            w.down_scale if per_expert_input else w.gate_up_scale,
             routing,
             output,
             out_tiles=plan.down_tiles if per_expert_input else plan.up_tiles,
-            out_features=ctx.hidden_size if per_expert_input else ctx.up_gate_out,
+            out_features=ctx.hidden_size if per_expert_input else ctx.gate_up_out,
             in_features=ctx.intermediate_size if per_expert_input else ctx.hidden_size,
             num_slots=ctx.num_slots,
             split_k=split_k,
@@ -1105,10 +1105,10 @@ def _run_prefill_int8_proj(
     gather_free: bool = False,
 ) -> None:
     w = ctx.weights
-    qdata = w.down_qdata if is_down else w.up_gate_qdata
-    scale = w.down_scale if is_down else w.up_gate_scale
+    qdata = w.down_qdata if is_down else w.gate_up_qdata
+    scale = w.down_scale if is_down else w.gate_up_scale
     trellis = w.trellis_proj(is_down=is_down)
-    out_features = ctx.hidden_size if is_down else ctx.up_gate_out
+    out_features = ctx.hidden_size if is_down else ctx.gate_up_out
     in_features = ctx.intermediate_size if is_down else ctx.hidden_size
 
     if trellis is None:
@@ -1271,14 +1271,14 @@ def _run_int8_prefill_chunk(
     up_block_n = down_block_n = schedule.block_n
     up_gluon: Rdna4MoeGluonW8A8Schedule | NvidiaMoeGluonW8A8Schedule | None = None
     dn_gluon: Rdna4MoeGluonW8A8Schedule | NvidiaMoeGluonW8A8Schedule | None = None
-    if ctx.weights.up_gate_block_scales is not None and (
+    if ctx.weights.gate_up_block_scales is not None and (
         ctx.target.is_amd_hip or ctx.target.cuda_capability_at_least(8, 0)
     ):
         w = ctx.weights
         assert w.down_block_scales is not None
         up_bpb = (
-            w.up_gate_qdata.shape[3]
-            if (w.up_gate_row_offsets is None and w.up_gate_qdata.ndim == 4)
+            w.gate_up_qdata.shape[3]
+            if (w.gate_up_row_offsets is None and w.gate_up_qdata.ndim == 4)
             else 0
         )
         dn_bpb = (
@@ -1288,9 +1288,9 @@ def _run_int8_prefill_chunk(
             from ._amd import policy as _amd_policy  # noqa: PLC0415
 
             up_slot_bytes = (
-                w.up_gate_qdata.shape[1]
-                if (w.up_gate_row_offsets is not None and w.up_gate_slot_offsets is None)
-                else w.up_gate_qdata.numel()
+                w.gate_up_qdata.shape[1]
+                if (w.gate_up_row_offsets is not None and w.gate_up_slot_offsets is None)
+                else w.gate_up_qdata.numel()
             )
             dn_slot_bytes = (
                 w.down_qdata.shape[1]
@@ -1306,21 +1306,21 @@ def _run_int8_prefill_chunk(
                 fallback_block_m=schedule.block_m,
                 hidden_size=ctx.hidden_size,
                 intermediate_size=ctx.intermediate_size,
-                up_gate_out=ctx.up_gate_out,
-                up_block_size=w.up_gate_block_size,
+                gate_up_out=ctx.gate_up_out,
+                up_block_size=w.gate_up_block_size,
                 down_block_size=w.down_block_size,
                 up_bytes_per_block=up_bpb,
                 down_bytes_per_block=dn_bpb,
-                up_variable_rows=w.up_gate_row_offsets is not None,
+                up_variable_rows=w.gate_up_row_offsets is not None,
                 down_variable_rows=w.down_row_offsets is not None,
                 up_eligible=(
                     input_q_chunk.data_ptr() % 16 == 0
-                    and w.up_gate_qdata.data_ptr() % 4 == 0
-                    and w.up_gate_qdata.numel() % 4 == 0
+                    and w.gate_up_qdata.data_ptr() % 4 == 0
+                    and w.gate_up_qdata.numel() % 4 == 0
                     and (
-                        w.up_gate_row_offsets is None
-                        or w.up_gate_slot_offsets is not None
-                        or (w.up_gate_qdata.shape[1] % 4 == 0 and w.up_gate_qdata.shape[1] < 2**31)
+                        w.gate_up_row_offsets is None
+                        or w.gate_up_slot_offsets is not None
+                        or (w.gate_up_qdata.shape[1] % 4 == 0 and w.gate_up_qdata.shape[1] < 2**31)
                     )
                 ),
                 down_eligible=(
@@ -1340,8 +1340,8 @@ def _run_int8_prefill_chunk(
             dn_gluon = amd_plan.down_schedule
         else:
             up_slot_bytes_opt = (
-                w.up_gate_qdata.shape[1]
-                if (w.up_gate_row_offsets is not None and w.up_gate_slot_offsets is None)
+                w.gate_up_qdata.shape[1]
+                if (w.gate_up_row_offsets is not None and w.gate_up_slot_offsets is None)
                 else None
             )
             dn_slot_bytes_opt = (
@@ -1358,18 +1358,18 @@ def _run_int8_prefill_chunk(
                 fallback_block_m=schedule.block_m,
                 hidden_size=ctx.hidden_size,
                 intermediate_size=ctx.intermediate_size,
-                up_gate_out=ctx.up_gate_out,
-                up_block_size=w.up_gate_block_size,
+                gate_up_out=ctx.gate_up_out,
+                up_block_size=w.gate_up_block_size,
                 down_block_size=w.down_block_size,
                 up_bytes_per_block=up_bpb,
                 down_bytes_per_block=dn_bpb,
-                up_variable_rows=w.up_gate_row_offsets is not None,
+                up_variable_rows=w.gate_up_row_offsets is not None,
                 down_variable_rows=w.down_row_offsets is not None,
                 up_eligible=(
                     input_q_chunk.data_ptr() % 16 == 0
-                    and w.up_gate_qdata.is_contiguous()
-                    and w.up_gate_qdata.data_ptr() % 4 == 0
-                    and w.up_gate_qdata.numel() >= 4
+                    and w.gate_up_qdata.is_contiguous()
+                    and w.gate_up_qdata.data_ptr() % 4 == 0
+                    and w.gate_up_qdata.numel() >= 4
                 ),
                 down_eligible=(
                     w.down_qdata.is_contiguous()
@@ -1391,7 +1391,7 @@ def _run_int8_prefill_chunk(
         num_pairs, ctx.num_slots, ctx.active_slots_hint, block_m=bucket_block_m, batched=True
     )
     up_seed = rdna4_int8_accumulator_seed(
-        ctx.target, ctx.hidden_size, expected_tiles * triton.cdiv(ctx.up_gate_out, up_block_n)
+        ctx.target, ctx.hidden_size, expected_tiles * triton.cdiv(ctx.gate_up_out, up_block_n)
     )
     down_seed = rdna4_int8_accumulator_seed(
         ctx.target,
@@ -1559,7 +1559,7 @@ def _dispatch_int8_moe(
         is_int8=True,
         hidden_size=ctx.hidden_size,
         intermediate_size=ctx.intermediate_size,
-        up_gate_out=ctx.up_gate_out,
+        gate_up_out=ctx.gate_up_out,
         logical_elem_bytes=out_2d.element_size(),
         group_size=ctx.weights.group_size,
         gather_up=False,
@@ -1593,7 +1593,7 @@ def _dispatch_int8_moe(
     block_k = launch_schedule.block_k
     num_sms = device_sm_count(device)
     split_k_up = _schedule.select_int8_split_k(
-        num_sms, expected_tiles, ctx.up_gate_out, ctx.hidden_size, block_k
+        num_sms, expected_tiles, ctx.gate_up_out, ctx.hidden_size, block_k
     )
     split_k_down = _schedule.select_int8_split_k(
         num_sms, expected_tiles, ctx.hidden_size, ctx.intermediate_size, block_k
@@ -1610,7 +1610,7 @@ def _dispatch_int8_moe(
         up_seed=splitk_accumulator_seed(
             ctx.target,
             rows=seed_rows,
-            out_features=ctx.up_gate_out,
+            out_features=ctx.gate_up_out,
             in_features=ctx.hidden_size,
             block_m=_schedule.INT8_GEMM_BLOCK_M,
             block_n=_schedule.INT8_GEMM_BLOCK_N,
@@ -1630,13 +1630,13 @@ def _dispatch_int8_moe(
             split_k=split_k_down,
         ),
         up_aligned_nk=(
-            ctx.up_gate_out % _schedule.INT8_GEMM_BLOCK_N == 0 and ctx.hidden_size % block_k == 0
+            ctx.gate_up_out % _schedule.INT8_GEMM_BLOCK_N == 0 and ctx.hidden_size % block_k == 0
         ),
         down_aligned_nk=(
             ctx.hidden_size % _schedule.INT8_GEMM_BLOCK_N == 0
             and ctx.intermediate_size % block_k == 0
         ),
-        up_tiles=triton.cdiv(ctx.up_gate_out, _schedule.INT8_GEMM_BLOCK_N),
+        up_tiles=triton.cdiv(ctx.gate_up_out, _schedule.INT8_GEMM_BLOCK_N),
         down_tiles=triton.cdiv(ctx.hidden_size, _schedule.INT8_GEMM_BLOCK_N),
     )
 
@@ -1676,10 +1676,10 @@ def _select_rdna4_trellis_int8_schedule(
     w = ctx.weights
     proj = w.trellis_proj(is_down=is_down)
     assert proj is not None
-    qdata = w.down_qdata if is_down else w.up_gate_qdata
+    qdata = w.down_qdata if is_down else w.gate_up_qdata
     if not qdata.is_contiguous() or qdata.data_ptr() % 4 != 0 or qdata.numel() < 8:
         return None
-    out_features = ctx.hidden_size if is_down else ctx.up_gate_out
+    out_features = ctx.hidden_size if is_down else ctx.gate_up_out
     in_features = ctx.intermediate_size if is_down else ctx.hidden_size
     from ._amd import policy as _amd_policy  # noqa: PLC0415
 
@@ -1757,15 +1757,15 @@ def _run_trellis_int8_chunk(
         _amd_gemv_int8.launch_trellis_int8_proj(
             x_q,
             x_s,
-            w.down_qdata if per_expert_input else w.up_gate_qdata,
+            w.down_qdata if per_expert_input else w.gate_up_qdata,
             proj.block_scales,
-            w.down_scale if per_expert_input else w.up_gate_scale,
+            w.down_scale if per_expert_input else w.gate_up_scale,
             proj.row_offsets,
             proj.slot_offsets,
             proj.block_size,
             routing,
             output,
-            out_features=ctx.hidden_size if per_expert_input else ctx.up_gate_out,
+            out_features=ctx.hidden_size if per_expert_input else ctx.gate_up_out,
             num_slots=ctx.num_slots,
             split_k=split_k,
             batched=batched,
@@ -1814,9 +1814,9 @@ def _run_trellis_a16_chunk(
     ) -> None:
         proj = w.trellis_proj(is_down=per_expert_input)
         assert proj is not None
-        q = w.down_qdata if per_expert_input else w.up_gate_qdata
-        rs = w.down_scale if per_expert_input else w.up_gate_scale
-        n_out = ctx.hidden_size if per_expert_input else ctx.up_gate_out
+        q = w.down_qdata if per_expert_input else w.gate_up_qdata
+        rs = w.down_scale if per_expert_input else w.gate_up_scale
+        n_out = ctx.hidden_size if per_expert_input else ctx.gate_up_out
         n_in = ctx.intermediate_size if per_expert_input else ctx.hidden_size
         _trellis_triton.launch_trellis_proj(
             x,
@@ -1932,7 +1932,7 @@ def _try_dispatch_rdna4_trellis_int8(
         split_k_up = _schedule.select_trellis_split_k(
             num_sms,
             active_proj_tiles,
-            triton.cdiv(ctx.up_gate_out, up_sched.block_n),
+            triton.cdiv(ctx.gate_up_out, up_sched.block_n),
             up_blocks,
             max(1, up_slot_bytes * weight_buckets),
         )
@@ -1972,7 +1972,7 @@ def _select_nvidia_trellis_w8a8_decode_pair(
     w = ctx.weights
     schedules: list[NvidiaMoeW8A8GemvSchedule] = []
     for is_down, qdata, out_f, in_f in (
-        (False, w.up_gate_qdata, ctx.up_gate_out, ctx.hidden_size),
+        (False, w.gate_up_qdata, ctx.gate_up_out, ctx.hidden_size),
         (True, w.down_qdata, ctx.hidden_size, ctx.intermediate_size),
     ):
         proj = w.trellis_proj(is_down=is_down)
@@ -2020,7 +2020,7 @@ def _dispatch_nvidia_trellis_w8a8_decode(
     w = ctx.weights
     rows = input_2d.shape[0]
     top_k = ids_2d.shape[1]
-    up_slot_bytes = w.up_gate_qdata.numel() // max(1, ctx.num_slots)
+    up_slot_bytes = w.gate_up_qdata.numel() // max(1, ctx.num_slots)
     down_slot_bytes = w.down_qdata.numel() // max(1, ctx.num_slots)
     up_prep_plan = (
         None
@@ -2053,15 +2053,15 @@ def _dispatch_nvidia_trellis_w8a8_decode(
         _nvidia_gemv_w8a8.launch_trellis_w8a8_proj(
             x_q,
             x_s,
-            w.down_qdata if per_expert_input else w.up_gate_qdata,
+            w.down_qdata if per_expert_input else w.gate_up_qdata,
             proj.block_scales,
-            w.down_scale if per_expert_input else w.up_gate_scale,
+            w.down_scale if per_expert_input else w.gate_up_scale,
             proj.row_offsets,
             proj.slot_offsets,
             proj.block_size,
             routing,
             output,
-            out_features=ctx.hidden_size if per_expert_input else ctx.up_gate_out,
+            out_features=ctx.hidden_size if per_expert_input else ctx.gate_up_out,
             num_slots=ctx.num_slots,
             split_k=split_k,
             batched=batched,
@@ -2092,7 +2092,7 @@ def _dispatch_nvidia_trellis_w8a8_decode(
         split_k_up = _schedule.select_trellis_split_k(
             num_sms,
             active_tiles,
-            triton.cdiv(ctx.up_gate_out, up_sched.block_n),
+            triton.cdiv(ctx.gate_up_out, up_sched.block_n),
             up_blocks,
             max(1, up_slot_bytes * active_tiles),
         )
@@ -2197,13 +2197,13 @@ def _dispatch_trellis_moe(
     from piper_kernels.linear.convrot.int8 import _backend as int8_backend_mod  # noqa: PLC0415
 
     w = ctx.weights
-    assert w.up_gate_block_scales is not None
+    assert w.gate_up_block_scales is not None
     assert w.down_block_scales is not None
     device = input_2d.device
     num_sms = device_sm_count(device)
     rows = input_2d.shape[0]
     top_k = ids_2d.shape[1]
-    up_blocks = w.up_gate_block_scales.shape[2]
+    up_blocks = w.gate_up_block_scales.shape[2]
     down_blocks = w.down_block_scales.shape[2]
 
     int8_backend = (
@@ -2215,7 +2215,7 @@ def _dispatch_trellis_moe(
         is_int8=int8_backend is not None,
         hidden_size=ctx.hidden_size,
         intermediate_size=ctx.intermediate_size,
-        up_gate_out=ctx.up_gate_out,
+        gate_up_out=ctx.gate_up_out,
         logical_elem_bytes=out_2d.element_size(),
         group_size=w.group_size,
         gather_up=False,
@@ -2284,7 +2284,7 @@ def _dispatch_trellis_moe(
         a16_chunk_rows = chunk_rows
         batched = regime == "batched"
 
-    up_slot_bytes = w.up_gate_qdata.numel() // max(1, ctx.num_slots)
+    up_slot_bytes = w.gate_up_qdata.numel() // max(1, ctx.num_slots)
     down_slot_bytes = w.down_qdata.numel() // max(1, ctx.num_slots)
 
     if (
@@ -2322,7 +2322,7 @@ def _dispatch_trellis_moe(
         split_k_up = _schedule.select_trellis_split_k(
             num_sms,
             active_slots,
-            triton.cdiv(ctx.up_gate_out, schedule.block_n),
+            triton.cdiv(ctx.gate_up_out, schedule.block_n),
             up_blocks,
             max(1, up_slot_bytes * active_slots),
         )
@@ -2375,7 +2375,7 @@ def _dispatch_trellis_moe(
             split_k_up = _schedule.select_trellis_split_k(
                 num_sms,
                 active_proj_tiles,
-                triton.cdiv(ctx.up_gate_out, schedule.block_n),
+                triton.cdiv(ctx.gate_up_out, schedule.block_n),
                 up_blocks,
                 max(1, up_slot_bytes * weight_buckets),
             )
@@ -2421,18 +2421,18 @@ def run_moe_ffn(
     weights_2d = ops.topk_weights.reshape(rows, top_k).contiguous()
     resolved_target = AcceleratorTarget.from_device(inp.device) if target is None else target
 
-    if w.up_gate_block_scales is not None:
+    if w.gate_up_block_scales is not None:
         assert w.down_block_scales is not None
         num_slots = w.down_block_scales.shape[0]
         intermediate_size = w.down_block_scales.shape[2] * w.down_block_size
-        up_gate_out = w.up_gate_block_scales.shape[1]
-    elif w.up_gate_qdata.dtype is torch.int8:
+        gate_up_out = w.gate_up_block_scales.shape[1]
+    elif w.gate_up_qdata.dtype is torch.int8:
         num_slots, _, intermediate_size = w.down_qdata.shape
-        up_gate_out = w.up_gate_qdata.shape[1]
+        gate_up_out = w.gate_up_qdata.shape[1]
     else:
         num_slots, _, packed_inter = w.down_qdata.shape
         intermediate_size = 2 * packed_inter
-        up_gate_out = w.up_gate_qdata.shape[1]
+        gate_up_out = w.gate_up_qdata.shape[1]
 
     ctx = _MoERunContext(
         weights=w,
@@ -2443,14 +2443,14 @@ def run_moe_ffn(
         num_slots=num_slots,
         hidden_size=hidden_size,
         intermediate_size=intermediate_size,
-        up_gate_out=up_gate_out,
+        gate_up_out=gate_up_out,
         activation=w.activation,
     )
-    if w.up_gate_block_scales is not None:
+    if w.gate_up_block_scales is not None:
         _dispatch_trellis_moe(
             ctx, input_2d, ids_2d, weights_2d, ops.prepared_data, ops.prepared_scale, out_2d
         )
-    elif w.up_gate_qdata.dtype is torch.int8:
+    elif w.gate_up_qdata.dtype is torch.int8:
         _dispatch_int8_moe(
             ctx, input_2d, ids_2d, weights_2d, ops.prepared_data, ops.prepared_scale, out_2d
         )
@@ -2463,11 +2463,11 @@ def moe_ffn(
     input: torch.Tensor,  # noqa: A002 - match linear terminology
     topk_ids: torch.Tensor,
     topk_weights: torch.Tensor,
-    up_gate_qdata: torch.Tensor,
-    up_gate_scale: torch.Tensor,
+    gate_up_qdata: torch.Tensor,
+    gate_up_scale: torch.Tensor,
     down_qdata: torch.Tensor,
     down_scale: torch.Tensor,
-    up_gate_global_scale: torch.Tensor | None = None,
+    gate_up_global_scale: torch.Tensor | None = None,
     down_global_scale: torch.Tensor | None = None,
     expert_to_slot: torch.Tensor | None = None,
     prepared_data: torch.Tensor | None = None,
@@ -2481,13 +2481,13 @@ def moe_ffn(
     up_first: bool = False,
     high_first: bool = False,
     active_slots_hint: int = 0,
-    up_gate_block_scales: torch.Tensor | None = None,
+    gate_up_block_scales: torch.Tensor | None = None,
     down_block_scales: torch.Tensor | None = None,
-    up_gate_row_offsets: torch.Tensor | None = None,
+    gate_up_row_offsets: torch.Tensor | None = None,
     down_row_offsets: torch.Tensor | None = None,
-    up_gate_slot_offsets: torch.Tensor | None = None,
+    gate_up_slot_offsets: torch.Tensor | None = None,
     down_slot_offsets: torch.Tensor | None = None,
-    up_gate_block_size: int = 0,
+    gate_up_block_size: int = 0,
     down_block_size: int = 0,
     act_quant: str | None = None,
     gate_bound: float | None = None,
@@ -2500,23 +2500,23 @@ def moe_ffn(
             topk_ids,
             topk_weights,
             _ops._MoEWeightStorage(
-                up_gate_qdata,
-                up_gate_scale,
+                gate_up_qdata,
+                gate_up_scale,
                 down_qdata,
                 down_scale,
-                up_gate_global_scale,
+                gate_up_global_scale,
                 down_global_scale,
                 group_size,
                 activation_fn,
                 up_first,
                 high_first,
-                up_gate_block_scales,
+                gate_up_block_scales,
                 down_block_scales,
-                up_gate_row_offsets,
+                gate_up_row_offsets,
                 down_row_offsets,
-                up_gate_slot_offsets,
+                gate_up_slot_offsets,
                 down_slot_offsets,
-                up_gate_block_size,
+                gate_up_block_size,
                 down_block_size,
                 act_quant,
                 gate_bound,

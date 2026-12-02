@@ -208,13 +208,13 @@ def _nvfp4_w4a4_row_proj(
 
 def _make_slot_evaluator(
     input_2d: torch.Tensor,
-    up_gate_qdata: torch.Tensor,
-    up_gate_scale: torch.Tensor,
+    gate_up_qdata: torch.Tensor,
+    gate_up_scale: torch.Tensor,
     down_qdata: torch.Tensor,
     down_scale: torch.Tensor,
     *,
     logical_dtype: torch.dtype,
-    up_gate_global_scale: torch.Tensor | None,
+    gate_up_global_scale: torch.Tensor | None,
     down_global_scale: torch.Tensor | None,
     prepared_data: torch.Tensor | None,
     prepared_scale: torch.Tensor | None,
@@ -222,20 +222,20 @@ def _make_slot_evaluator(
     activation_fn: str,
     up_first: bool,
     high_first: bool,
-    up_gate_block_scales: torch.Tensor | None,
+    gate_up_block_scales: torch.Tensor | None,
     down_block_scales: torch.Tensor | None,
-    up_gate_row_offsets: torch.Tensor | None,
+    gate_up_row_offsets: torch.Tensor | None,
     down_row_offsets: torch.Tensor | None,
-    up_gate_slot_offsets: torch.Tensor | None,
+    gate_up_slot_offsets: torch.Tensor | None,
     down_slot_offsets: torch.Tensor | None,
-    up_gate_block_size: int,
+    gate_up_block_size: int,
     down_block_size: int,
     act_quant: str | None = None,
     gate_bound: float | None = None,
     up_bound: float | None = None,
 ) -> Callable[[int, torch.Tensor], torch.Tensor]:
     rows, hidden_size = input_2d.shape
-    if up_gate_block_scales is not None:
+    if gate_up_block_scales is not None:
         assert down_block_scales is not None
         if prepared_data is not None and prepared_scale is not None:
             active_2d = (
@@ -247,14 +247,14 @@ def _make_slot_evaluator(
 
         def eval_trellis(row_index: int, safe_slot_1d: torch.Tensor) -> torch.Tensor:
             up_q = _decode_trellis_slot(
-                up_gate_qdata,
-                up_gate_block_scales,
-                up_gate_row_offsets,
-                up_gate_slot_offsets,
+                gate_up_qdata,
+                gate_up_block_scales,
+                gate_up_row_offsets,
+                gate_up_slot_offsets,
                 safe_slot_1d,
-                up_gate_block_size,
+                gate_up_block_size,
             )
-            up_s = torch.index_select(up_gate_scale, 0, safe_slot_1d).squeeze(0)
+            up_s = torch.index_select(gate_up_scale, 0, safe_slot_1d).squeeze(0)
             up_w = up_q.float() * up_s.unsqueeze(1)
             mid = active_2d[row_index : row_index + 1].float() @ up_w.t()
             activated = _activate_intermediate(
@@ -279,7 +279,7 @@ def _make_slot_evaluator(
 
         return eval_trellis
 
-    if up_gate_qdata.dtype is torch.int8:
+    if gate_up_qdata.dtype is torch.int8:
         from piper_kernels.linear.convrot.int8 import reference as int8_ref  # noqa: PLC0415
 
         if prepared_data is None:
@@ -291,8 +291,8 @@ def _make_slot_evaluator(
             input_s_1d = prepared_scale.reshape(rows)
 
         def eval_int8(row_index: int, safe_slot_1d: torch.Tensor) -> torch.Tensor:
-            up_q = torch.index_select(up_gate_qdata, 0, safe_slot_1d).squeeze(0)
-            up_s = torch.index_select(up_gate_scale, 0, safe_slot_1d).squeeze(0)
+            up_q = torch.index_select(gate_up_qdata, 0, safe_slot_1d).squeeze(0)
+            up_s = torch.index_select(gate_up_scale, 0, safe_slot_1d).squeeze(0)
             down_q_w = torch.index_select(down_qdata, 0, safe_slot_1d).squeeze(0)
             down_s_w = torch.index_select(down_scale, 0, safe_slot_1d).squeeze(0)
             mid = int8_ref.linear_prepared(
@@ -325,14 +325,14 @@ def _make_slot_evaluator(
     active_2d = _prepare_nvfp4_reference_rows(input_2d, prepared_data, group_size)
 
     def eval_nvfp4(row_index: int, safe_slot_1d: torch.Tensor) -> torch.Tensor:
-        up_q = torch.index_select(up_gate_qdata, 0, safe_slot_1d).squeeze(0)
-        up_s = torch.index_select(up_gate_scale, 0, safe_slot_1d).squeeze(0)
+        up_q = torch.index_select(gate_up_qdata, 0, safe_slot_1d).squeeze(0)
+        up_s = torch.index_select(gate_up_scale, 0, safe_slot_1d).squeeze(0)
         down_q = torch.index_select(down_qdata, 0, safe_slot_1d).squeeze(0)
         down_s = torch.index_select(down_scale, 0, safe_slot_1d).squeeze(0)
         up_gs = (
             None
-            if up_gate_global_scale is None
-            else torch.index_select(up_gate_global_scale, 0, safe_slot_1d).squeeze(0)
+            if gate_up_global_scale is None
+            else torch.index_select(gate_up_global_scale, 0, safe_slot_1d).squeeze(0)
         )
         down_gs = (
             None
@@ -398,11 +398,11 @@ def moe_ffn_reference(
     input: torch.Tensor,  # noqa: A002 - match linear terminology
     topk_ids: torch.Tensor,
     topk_weights: torch.Tensor,
-    up_gate_qdata: torch.Tensor,
-    up_gate_scale: torch.Tensor,
+    gate_up_qdata: torch.Tensor,
+    gate_up_scale: torch.Tensor,
     down_qdata: torch.Tensor,
     down_scale: torch.Tensor,
-    up_gate_global_scale: torch.Tensor | None = None,
+    gate_up_global_scale: torch.Tensor | None = None,
     down_global_scale: torch.Tensor | None = None,
     expert_to_slot: torch.Tensor | None = None,
     prepared_data: torch.Tensor | None = None,
@@ -414,13 +414,13 @@ def moe_ffn_reference(
     activation_fn: str = "swiglu",
     up_first: bool = False,
     high_first: bool = False,
-    up_gate_block_scales: torch.Tensor | None = None,
+    gate_up_block_scales: torch.Tensor | None = None,
     down_block_scales: torch.Tensor | None = None,
-    up_gate_row_offsets: torch.Tensor | None = None,
+    gate_up_row_offsets: torch.Tensor | None = None,
     down_row_offsets: torch.Tensor | None = None,
-    up_gate_slot_offsets: torch.Tensor | None = None,
+    gate_up_slot_offsets: torch.Tensor | None = None,
     down_slot_offsets: torch.Tensor | None = None,
-    up_gate_block_size: int = 0,
+    gate_up_block_size: int = 0,
     down_block_size: int = 0,
     act_quant: str | None = None,
     gate_bound: float | None = None,
@@ -446,12 +446,12 @@ def moe_ffn_reference(
     with _autocast_disabled(input.device):
         eval_slot = _make_slot_evaluator(
             input.reshape(rows, hidden_size),
-            up_gate_qdata,
-            up_gate_scale,
+            gate_up_qdata,
+            gate_up_scale,
             down_qdata,
             down_scale,
             logical_dtype=input.dtype,
-            up_gate_global_scale=up_gate_global_scale,
+            gate_up_global_scale=gate_up_global_scale,
             down_global_scale=down_global_scale,
             prepared_data=prepared_data,
             prepared_scale=prepared_scale,
@@ -459,13 +459,13 @@ def moe_ffn_reference(
             activation_fn=activation_fn,
             up_first=up_first,
             high_first=high_first,
-            up_gate_block_scales=up_gate_block_scales,
+            gate_up_block_scales=gate_up_block_scales,
             down_block_scales=down_block_scales,
-            up_gate_row_offsets=up_gate_row_offsets,
+            gate_up_row_offsets=gate_up_row_offsets,
             down_row_offsets=down_row_offsets,
-            up_gate_slot_offsets=up_gate_slot_offsets,
+            gate_up_slot_offsets=gate_up_slot_offsets,
             down_slot_offsets=down_slot_offsets,
-            up_gate_block_size=up_gate_block_size,
+            gate_up_block_size=gate_up_block_size,
             down_block_size=down_block_size,
             act_quant=act_quant,
             gate_bound=resolved_gate_bound,

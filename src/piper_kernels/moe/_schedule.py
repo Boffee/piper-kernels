@@ -197,7 +197,7 @@ def prefill_bytes_per_pair(
     is_int8: bool,
     hidden_size: int,
     intermediate_size: int,
-    up_gate_out: int,
+    gate_up_out: int,
     logical_elem_bytes: int,
     group_size: int,
     is_nvfp4_w4a4: bool = False,
@@ -206,19 +206,19 @@ def prefill_bytes_per_pair(
     """Estimate peak-live temporary workspace bytes required per routed `(token, k)` pair."""
     if is_nvfp4_w4a4:
         up_in = hidden_size // 2 + hidden_size // 16 + 4
-        mid = up_gate_out * logical_elem_bytes
+        mid = gate_up_out * logical_elem_bytes
         act = intermediate_size // 2 + intermediate_size // 16 + 4
         down = hidden_size * 4
         return max(up_in + mid, mid + act, act + down)
     if is_int8:
         up_in = (hidden_size + 4) if gather_up else 0
-        mid = up_gate_out * logical_elem_bytes
+        mid = gate_up_out * logical_elem_bytes
         act = intermediate_size + 4
         down = hidden_size * 4
         return max(up_in + mid, mid + act, act + down)
     active_elem_bytes = 4 if group_size > 0 else logical_elem_bytes
     up_in = hidden_size * active_elem_bytes
-    mid = up_gate_out * 4
+    mid = gate_up_out * 4
     act = intermediate_size * active_elem_bytes
     down = hidden_size * 4
     return max(up_in + mid, mid + act, act + down)
