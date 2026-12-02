@@ -212,16 +212,18 @@ def test_compile_options_preserve_existing_pre_grad_pass_and_are_idempotent():
 
     options = minimax_h3_vae_convrot_int8_conv3d_compile_options({"pre_grad_custom_pass": existing})
     repeated = minimax_h3_vae_convrot_int8_conv3d_compile_options(options)
-    assert repeated == compile_options(options, linear=False, conv3d=True) == options
+    assert repeated == compile_options(options, conv3d=True) == options
     assert repeated["pre_grad_custom_pass"] == (existing, _H3_PRE_GRAD_PASS)
 
 
 def test_encoder_and_decoder_options_are_independent_and_composable():
-    decoder = compile_options()
+    decoder = compile_options(attention=True)
     encoder = minimax_h3_vae_convrot_int8_conv3d_compile_options()
     assert "pre_grad_custom_pass" not in decoder
     assert "post_grad_custom_pre_pass" not in encoder
-    assert minimax_h3_vae_convrot_int8_conv3d_compile_options(decoder) == compile_options(encoder)
+    assert minimax_h3_vae_convrot_int8_conv3d_compile_options(decoder) == compile_options(
+        encoder, attention=True
+    )
     assert decoder["post_grad_custom_pre_pass"]
     assert isinstance(encoder["pre_grad_custom_pass"], tuple)
     assert len(encoder["pre_grad_custom_pass"]) == 1

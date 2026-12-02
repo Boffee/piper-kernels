@@ -486,12 +486,10 @@ def build_mixed_quantized_attention_output_graph(
 def run_nvfp4_passes(
     graph: torch.fx.Graph,
     monkeypatch: pytest.MonkeyPatch,
-    *,
-    linear: bool = True,
 ) -> None:
     """Run the unified NVFP4 + ConvRot NVFP4 sparse-Piper pass pipeline on a fake graph."""
     mock_cuda_target(monkeypatch, (12, 0))
-    passes = compile_options(linear=linear, attention=True)["post_grad_custom_pre_pass"]
+    passes = compile_options(attention=True)["post_grad_custom_pre_pass"]
     assert isinstance(passes, tuple)
     for compiler_pass in passes:
         compiler_pass(graph, is_inference=True)

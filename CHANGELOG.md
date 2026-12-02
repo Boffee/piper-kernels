@@ -69,6 +69,13 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- **Breaking:** Removed the legacy FX linear compiler pass (`linear` flag from
+  `piper_kernels.compile_options(...)`, `piper_kernels.linear.{_preparation_sharing,_input_activation_compile}`,
+  `piper_kernels.linear.convrot.int8.{_compile,_distributed_compile}`, and
+  `piper_kernels.linear.nvfp4._compile`). Call `piper_kernels.linear.{prepare_linear_input, linear_prepared, linear_projections}`
+  directly for shared linear input preparation and fused input activations; `compile_options()`
+  with no flags enabled no longer installs a post-grad pass.
+
 - **Breaking:** Renamed `piper_kernels.moe` weight storage fields, constructor arguments,
   and `piper_kernels::moe_ffn` / `piper_kernels::moe_ffn_` schema parameters from
   `up_gate_*` (`up_gate_qdata`, `up_gate_scale`, `up_gate_global_scale`,

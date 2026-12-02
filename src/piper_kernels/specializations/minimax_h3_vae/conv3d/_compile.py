@@ -237,7 +237,7 @@ def minimax_h3_vae_convrot_int8_conv3d_compile_options(
     options: Mapping[str, object] | None = None,
 ) -> dict[str, object]:
     """Enable Conv3D padding followed by H3 encoder fusion."""
-    return add_pre_grad_hook(compile_options(options, linear=False, conv3d=True), _HOOK)
+    return add_pre_grad_hook(compile_options(options, conv3d=True), _HOOK)
 
 
 __all__ = ["minimax_h3_vae_convrot_int8_conv3d_compile_options"]

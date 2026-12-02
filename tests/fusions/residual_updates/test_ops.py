@@ -16,7 +16,7 @@ def _ensure_residual_add_op():
         holder.meta["val"] = torch.empty((1, 8, 16), device="cuda:0", dtype=torch.bfloat16)
         graph.call_function(torch.ops.aten.copy_.default, (holder, holder))
         graph.output(None)
-        passes = compile_options(linear=False, residual_updates=True)["post_grad_custom_pre_pass"]
+        passes = compile_options(residual_updates=True)["post_grad_custom_pre_pass"]
         assert isinstance(passes, tuple)
         for compiler_pass in passes:
             compiler_pass(graph, is_inference=True)

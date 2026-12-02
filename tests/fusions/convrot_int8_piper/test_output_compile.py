@@ -18,7 +18,7 @@ from .test_compile import (
 
 
 def _run_post_grad_passes(graph: torch.fx.Graph, *, attention_output: bool = False) -> None:
-    passes = compile_options(linear=False, attention=True, attention_output=attention_output)[
+    passes = compile_options(attention=True, attention_output=attention_output)[
         "post_grad_custom_pre_pass"
     ]
     assert isinstance(passes, tuple)

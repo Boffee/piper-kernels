@@ -49,6 +49,7 @@ from ._distributed_helpers import (
 
 _ = fake_triton_device
 _ops = torch.ops.piper_kernels
+_c10d = torch.ops._c10d_functional
 _aten = torch.ops.aten
 
 _DENSE_KEY_OP = "piper_kernels.convrot_int8_piper_project_key.default"
@@ -406,6 +407,101 @@ def test_dense_distributed_output_pre_mutation_validation(monkeypatch: pytest.Mo
         assert comm_calls == 0
 
 
+def test_distributed_reduce_scatter_schema_binds_keyword_arguments(
+    fake_triton_device: None,
+) -> None:
+    """Reduce-scatter compiler rewrites bind aten/c10d arguments by schema, not position."""
+    with FakeTensorMode():
+        rs_graph = torch.fx.Graph()
+        names = (
+            "iq",
+            "isc",
+            "qw",
+            "qs",
+            "cos",
+            "sin",
+            "k0",
+            "k1",
+            "k2",
+            "v0",
+            "v1",
+            "v2",
+            "v3",
+            "ow",
+            "os",
+        )
+        p = {name: rs_graph.placeholder(name) for name in names}
+        attn_out = rs_graph.call_function(
+            _ops.convrot_int8_piper_projected_query_attention_output.default,
+            args=(
+                p["iq"],
+                p["isc"],
+                p["qw"],
+                p["qs"],
+                None,
+                p["cos"],
+                p["sin"],
+                1e-5,
+                0.088,
+                None,
+                p["k0"],
+                p["k1"],
+                p["k2"],
+                p["v0"],
+                p["v1"],
+                p["v2"],
+                p["v3"],
+                256,
+                False,
+                torch.bfloat16,
+                p["ow"],
+                p["os"],
+                None,
+                64,
+                None,
+            ),
+            kwargs={"head_dim": 64},
+        )
+        attn_out.meta["val"] = torch.empty((2, 256, 128), device=DEVICE, dtype=torch.bfloat16)
+        split_rs = rs_graph.call_function(
+            _aten.split.Tensor, args=(attn_out,), kwargs={"split_size": 128, "dim": 1}
+        )
+        chunks_rs = tuple(
+            torch.empty((2, 128, 128), device=DEVICE, dtype=torch.bfloat16) for _ in range(2)
+        )
+        split_rs.meta["val"] = chunks_rs
+        r0 = rs_graph.call_function(operator.getitem, args=(split_rs, 0))
+        r1 = rs_graph.call_function(operator.getitem, args=(split_rs, 1))
+        r0.meta["val"], r1.meta["val"] = chunks_rs
+        cat_rs = rs_graph.call_function(_aten.cat.default, kwargs={"tensors": [r0, r1], "dim": 0})
+        cat_rs.meta["val"] = torch.empty((4, 128, 128), device=DEVICE, dtype=torch.bfloat16)
+        rs = rs_graph.call_function(
+            _c10d.reduce_scatter_tensor.default,
+            args=(cat_rs,),
+            kwargs={"reduce_op": "sum", "group_size": 2, "group_name": "0"},
+        )
+        rs_val = torch.empty((2, 128, 128), device=DEVICE, dtype=torch.bfloat16)
+        rs.meta["val"] = rs_val
+        wait_rs = rs_graph.call_function(_c10d.wait_tensor.default, kwargs={"tensor": rs})
+        wait_rs.meta["val"] = rs_val
+        rs_graph.output(wait_rs)
+
+        run_post_grad_pass(rs_graph, attention_output=True)
+        rs_graph.lint()
+        rs_targets = [n.target for n in rs_graph.nodes if n.op == "call_function"]
+        assert _c10d.reduce_scatter_tensor.default not in rs_targets
+        assert any(
+            n.target is _ops.convrot_int8_piper_projected_query_attention_output.default
+            and n.kwargs.get("comm_group_size") == 2
+            and n.kwargs.get("comm_group_name") == "0"
+            for n in rs_graph.nodes
+        )
+        assert not any(
+            n.target is AUTO_FUNCTIONALIZED and n.args and n.args[0] is DENSE_RESIDUAL_ADD
+            for n in rs_graph.nodes
+        )
+
+
 def _build_dense_compile_options(capture: FunctionalTargetCapturePass | None) -> dict[str, Any]:
     opts = compile_options(attention_output=True, residual_updates=True)
     return opts if capture is None else capture.wrap_options(opts)
@@ -488,8 +584,6 @@ def check_dense_dynamic_tpsp_blocks(
         assert path_counts == {"peer_exchanges": 1, "fallback": 0}
 
     assert capture.calls == 1
-    assert "_c10d_functional.all_gather_into_tensor_coalesced.default" in capture.target_names
-    assert "_c10d_functional.all_gather_into_tensor.default" not in capture.target_names
     assert "_c10d_functional.reduce_scatter_tensor.default" not in capture.target_names
     assert _DENSE_KEY_OP in capture.target_names
     assert _DENSE_VALUE_OP in capture.target_names
@@ -897,8 +991,6 @@ def _check_dense_fp16_bias(
         assert rel < 0.02, f"dense fp16+bias rel_l2={rel}"
     assert path_counts == {"peer_exchanges": 1, "fallback": 0}
     assert capture.calls == 1
-    assert "_c10d_functional.all_gather_into_tensor_coalesced.default" in capture.target_names
-    assert "_c10d_functional.all_gather_into_tensor.default" not in capture.target_names
     assert "_c10d_functional.reduce_scatter_tensor.default" not in capture.target_names
     assert _DENSE_KEY_OP in capture.target_names
     assert _DENSE_VALUE_OP in capture.target_names

@@ -16,7 +16,7 @@ from piper_kernels import compile_options
 
 def _run_projection_view_pass(graph: torch.fx.Graph) -> bool:
     before = str(graph)
-    for compiler_pass in compile_options()["post_grad_custom_pre_pass"]:
+    for compiler_pass in compile_options(attention=True)["post_grad_custom_pre_pass"]:
         compiler_pass(graph, is_inference=True)
     return str(graph) != before
 
@@ -58,8 +58,8 @@ def test_mixed_linear_formats_share_one_batched_input_cast(device):
             torch.ones(32, 64).to(torch.float8_e4m3fn),
         )
     module = make_fx(projections, tracing_mode="fake")(*args)
-    (linear_pass,) = compile_options()["post_grad_custom_pre_pass"]
-    linear_pass(module.graph, is_inference=True)
+    (attention_pass,) = compile_options(attention=True)["post_grad_custom_pre_pass"]
+    attention_pass(module.graph, is_inference=True)
     module.graph.lint()
     (cast,) = module.graph.find_nodes(
         op="call_function", target=torch.ops.prims.convert_element_type.default

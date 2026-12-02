@@ -17,9 +17,9 @@ from _compile_capture import TargetCapturePass
 from _oracles import apply_activation, dynamic_quantize_rows, rotate_groups
 from torch._subclasses.fake_tensor import FakeTensorMode
 
-from piper_kernels import compile_options
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.gguf import GGUFQuantizationType
+from piper_kernels.linear import linear_projections
 from piper_kernels.linear.convrot import convrot_int8_linear
 from piper_kernels.linear.convrot.int8 import _backend, _generic, reference
 from piper_kernels.linear.convrot.int8._amd import policy
@@ -434,7 +434,7 @@ def test_amd_compiled_shared_preparation(monkeypatch):
     value = torch.randn(17, 256, device="cuda", dtype=torch.bfloat16)
 
     def project(value):
-        return torch.nn.functional.linear(value, weight), torch.nn.functional.linear(value, other)
+        return linear_projections(value, [weight, other])
 
     expected = project(value)
     capture = TargetCapturePass()
@@ -444,7 +444,7 @@ def test_amd_compiled_shared_preparation(monkeypatch):
         "launch_enter_hook",
         lambda metadata: launched.append(metadata.get()["name"]),
     )
-    call = torch.compile(project, fullgraph=True, options=capture.wrap_options(compile_options()))
+    call = torch.compile(project, fullgraph=True, options=capture.wrap_options({}))
     call(value)
     launched.clear()
     actual = call(value)

@@ -103,14 +103,6 @@ def _make_nvfp4_weight(
     return base.to(device)
 
 
-def _run_pre_passes(module: torch.fx.GraphModule) -> None:
-    passes = compile_options(linear=True)["post_grad_custom_pre_pass"]
-    assert isinstance(passes, tuple)
-    for compiler_pass in passes:
-        compiler_pass(module.graph, is_inference=True)
-    module.recompile()
-
-
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
 @pytest.mark.parametrize("group_size", [0, 16, 64, 256])
 @pytest.mark.parametrize("high_first", [False, True])
@@ -328,7 +320,6 @@ def test_meta_weight_only_linear_supports_shapes_and_preserves_unsplit_graph(
         return F.linear(x, weight, bias), F.linear(x, weight, None)
 
     module = make_fx(fn)(input_value)
-    _run_pre_passes(module)
     target_names = [str(node.target) for node in module.graph.nodes if node.op == "call_function"]
     assert target_names.count("piper_kernels.nvfp4_linear.default") == 2
     assert not any(
@@ -336,67 +327,6 @@ def test_meta_weight_only_linear_supports_shapes_and_preserves_unsplit_graph(
         for name in target_names
         for blocked in ("prepare_input", "linear_prepared", "nvfp4_ffn")
     )
-
-
-@pytest.mark.parametrize("group_size", [0, 64])
-def test_meta_weight_only_ffn_is_not_folded_into_w4a4_ffn(group_size: int) -> None:
-    def _meta_w(out_f: int, in_f: int) -> PiperNVFP4Tensor:
-        q = torch.empty(out_f, in_f // 2, dtype=torch.uint8, device="meta")
-        s = torch.empty(
-            ((out_f + 127) // 128) * 32,
-            ((in_f + 63) // 64) * 16,
-            dtype=torch.float8_e4m3fn,
-            device="meta",
-        )
-        gs = torch.empty((), device="meta")
-        if group_size > 0:
-            return ConvRotNVFP4Tensor(q, s, 16, torch.bfloat16, group_size, gs, None, True, None)
-        return PiperNVFP4Tensor(q, s, 16, torch.bfloat16, gs, None, True, None)
-
-    w_gate = _meta_w(512, 256)
-    w_up = _meta_w(512, 256)
-    w_down = _meta_w(256, 512)
-    x = torch.empty(64, 256, dtype=torch.bfloat16, device="meta")
-
-    def swiglu_ffn(inp: torch.Tensor) -> torch.Tensor:
-        return F.linear(F.silu(F.linear(inp, w_gate)) * F.linear(inp, w_up), w_down)
-
-    module = make_fx(swiglu_ffn)(x)
-    _run_pre_passes(module)
-    target_names = [str(node.target) for node in module.graph.nodes if node.op == "call_function"]
-    assert not any(
-        blocked in name
-        for name in target_names
-        for blocked in ("prepare_input", "linear_prepared", "nvfp4_ffn")
-    )
-
-
-@pytest.mark.parametrize("group_size", [0, 64])
-@pytest.mark.parametrize("rows", [1, 8, 16, 17])
-def test_meta_w4a4_linear_preserves_prepare_split_for_small_m(
-    group_size: int,
-    rows: int,
-) -> None:
-    q = torch.empty(128, 128, dtype=torch.uint8, device="meta")
-    s = torch.empty(32, 64, dtype=torch.float8_e4m3fn, device="meta")
-    gs = torch.empty((), device="meta")
-    if group_size > 0:
-        w: PiperNVFP4Tensor = ConvRotNVFP4Tensor(
-            q, s, 16, torch.bfloat16, group_size, gs, None, True, "dynamic"
-        )
-    else:
-        w = PiperNVFP4Tensor(q, s, 16, torch.bfloat16, gs, None, True, "dynamic")
-    x = torch.empty(rows, 256, dtype=torch.bfloat16, device="meta")
-
-    def repeated(inp: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        return F.linear(inp, w), F.linear(inp, w)
-
-    module = make_fx(repeated)(x)
-    _run_pre_passes(module)
-    targets = [node.target for node in module.graph.nodes if node.op == "call_function"]
-    assert torch.ops.piper_kernels.nvfp4_linear.default not in targets
-    assert targets.count(torch.ops.piper_kernels.nvfp4_prepare_input.default) == 1
-    assert targets.count(torch.ops.piper_kernels.nvfp4_linear_prepared.default) == 2
 
 
 @pytest.mark.parametrize("group_size", [0, 64])
@@ -519,7 +449,7 @@ def test_attention_output_pass_skips_weight_only_linear(
         graph.output(projected)
     torch.fx.GraphModule({}, graph)
 
-    passes = compile_options(linear=False, attention=True)["post_grad_custom_pre_pass"]
+    passes = compile_options(attention=True)["post_grad_custom_pre_pass"]
     assert isinstance(passes, tuple)
     for compiler_pass in passes:
         compiler_pass(graph, is_inference=True)

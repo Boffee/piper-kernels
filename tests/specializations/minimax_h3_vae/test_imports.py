@@ -88,7 +88,7 @@ with torch.inference_mode():
     assert torch.isfinite(output).all()
 
 assert 'piper_kernels.conv3d.convrot.int8._compile' not in sys.modules
-generic_options = compile_options(linear=False, conv3d=True)
+generic_options = compile_options(conv3d=True)
 assert generic_options['pre_grad_custom_pass']
 assert 'post_grad_custom_pre_pass' not in generic_options
 assert 'piper_kernels.conv3d.convrot.int8._compile' not in sys.modules

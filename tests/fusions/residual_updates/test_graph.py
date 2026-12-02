@@ -40,7 +40,7 @@ def test_call_functional_returns_the_new_base_of_a_wrapped_mutation(monkeypatch)
         graph.call_function(_aten.copy_.default, (base, total))
         graph.output(None)
 
-        passes = compile_options(linear=False, residual_updates=True)["post_grad_custom_pre_pass"]
+        passes = compile_options(residual_updates=True)["post_grad_custom_pre_pass"]
         assert isinstance(passes, tuple)
         for compiler_pass in passes:
             compiler_pass(graph, is_inference=True)

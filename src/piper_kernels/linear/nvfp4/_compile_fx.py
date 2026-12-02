@@ -259,41 +259,6 @@ def validated_prepared_linear(
         return None
 
 
-def emit_prepared_linear(
-    graph: torch.fx.Graph,
-    prepared: PreparedInputNodes,
-    operands: SemanticLinearNodes,
-) -> torch.fx.Node:
-    """Emit the prepared equivalent of one validated semantic linear."""
-    input_qdata, input_scale, input_per_tensor_scale, leading_shape = prepared
-    input_value = node_tensor_metadata(operands.input)
-    weight_value = node_tensor_metadata(operands.weight_qdata)
-    assert input_value is not None
-    assert weight_value is not None
-    projected = graph.call_function(
-        torch.ops.piper_kernels.nvfp4_linear_prepared.default,
-        args=(
-            input_qdata,
-            input_scale,
-            input_per_tensor_scale,
-            operands.weight_qdata,
-            operands.weight_scale,
-            operands.weight_per_tensor_scale,
-            operands.bias,
-            input_value.dtype,
-        ),
-    )
-    projected.meta["val"] = input_value.new_empty(
-        (input_qdata.meta["val"].shape[0], weight_value.shape[0])
-    )
-    if len(leading_shape) == 1:
-        return projected
-    return graph.call_function(
-        torch.ops.aten.reshape.default,
-        args=(projected, (*leading_shape, weight_value.shape[0])),
-    )
-
-
 def emit_prepared_input(
     graph: torch.fx.Graph,
     input_node: torch.fx.Node,
@@ -333,7 +298,6 @@ __all__ = [
     "PreparedLinearNodes",
     "SemanticLinearNodes",
     "emit_prepared_input",
-    "emit_prepared_linear",
     "validated_prepared_linear",
     "validated_semantic_linear",
 ]

@@ -27,7 +27,6 @@ from torch.nn import functional as F  # noqa: N812
 from torch.testing._internal.distributed.fake_pg import FakeStore
 from torch.utils._python_dispatch import TorchDispatchMode
 
-from piper_kernels import compile_options
 from piper_kernels.ffn import ffn
 from piper_kernels.gguf import GGUFQuantizationType
 from piper_kernels.linear import linear_prepared, prepare_linear_input
@@ -1164,7 +1163,7 @@ def test_gpu_ffn_fullgraph_dynamic_compile_reuses_single_frame(
         lambda inp: ffn(inp, gu, down),
         fullgraph=True,
         dynamic=True,
-        options=capture.wrap_options(compile_options()),
+        options=capture.wrap_options({}),
     )
 
     with torch.no_grad():
@@ -1213,7 +1212,7 @@ def test_gpu_ffn_inplace_residual_compile_emits_update_op(
         ),
         fullgraph=True,
         dynamic=True,
-        options=capture.wrap_options(compile_options()),
+        options=capture.wrap_options({}),
     )
 
     with torch.no_grad():

@@ -73,7 +73,7 @@ def _unit_transform_graph(dtype, affine, *, full_rotary=False):
 
 
 def _fold_attention_graph(graph: torch.fx.Graph) -> None:
-    passes = compile_options(linear=False, attention=True)["post_grad_custom_pre_pass"]
+    passes = compile_options(attention=True)["post_grad_custom_pre_pass"]
     assert isinstance(passes, tuple)
     for compiler_pass in passes:
         compiler_pass(graph, is_inference=True)

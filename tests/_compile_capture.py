@@ -29,8 +29,8 @@ class TargetCapturePass(CustomInferenceAwareGraphPass):
 
     def wrap_options(self, options: dict[str, object]) -> dict[str, object]:
         """Copy fusion options and append this capture after their post-grad passes."""
-        passes = options["post_grad_custom_pre_pass"]
-        assert isinstance(passes, tuple)
+        raw = options.get("post_grad_custom_pre_pass")
+        passes = () if raw is None else tuple(raw) if isinstance(raw, (list, tuple)) else (raw,)
         return {**options, "post_grad_custom_pre_pass": (*passes, self)}
 
     @property

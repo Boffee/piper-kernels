@@ -115,14 +115,12 @@ def _compute_package_source_hash() -> bytes:
 
 @dataclass(frozen=True)
 class _PiperPostGradPass(CustomInferenceAwareGraphPass):
-    """Single phase-ordered post-grad Inductor pass covering all Piper rewrites.
+    """Single phase-ordered post-grad Inductor pass covering remaining Piper rewrites.
 
     Phase 0: residual updates; Phase 1: ConvRot INT8 attention;
-    Phase 2: linear preparation sharing and quantized all-gather hoisting;
-    Phase 3: NVFP4 sparse attention and opt-in dense attention output.
+    Phase 2: NVFP4 sparse attention and opt-in dense attention output.
     """
 
-    linear: bool = True
     attention: bool = False
     attention_output: bool = False
     residual_updates: bool = False
@@ -130,9 +128,8 @@ class _PiperPostGradPass(CustomInferenceAwareGraphPass):
     def __post_init__(self) -> None:
         object.__setattr__(self, "attention", self.attention or self.attention_output)
 
-    def _config_key(self) -> tuple[bool, bool, bool, bool]:
+    def _config_key(self) -> tuple[bool, bool, bool]:
         return (
-            self.linear,
             self.attention,
             self.attention_output,
             self.residual_updates,
@@ -141,13 +138,11 @@ class _PiperPostGradPass(CustomInferenceAwareGraphPass):
     def merge(
         self,
         *,
-        linear: bool = False,
         attention: bool = False,
         attention_output: bool = False,
         residual_updates: bool = False,
     ) -> _PiperPostGradPass:
         return _PiperPostGradPass(
-            linear=self.linear or linear,
             attention=self.attention or attention,
             attention_output=self.attention_output or attention_output,
             residual_updates=self.residual_updates or residual_updates,
@@ -181,25 +176,7 @@ class _PiperPostGradPass(CustomInferenceAwareGraphPass):
             changed = fold_sparse_attention(graph, normalize_inputs=normalize_inputs) or changed
         return changed
 
-    def _run_phase2(self, graph: torch.fx.Graph, op_names: set[str]) -> bool:
-        if not self.linear:
-            return False
-        int8 = "piper_kernels::convrot_int8_linear" in op_names
-        nvfp4 = "piper_kernels::nvfp4_linear" in op_names
-        changed = False
-        if int8 or "piper_kernels::convrot_int8_prepare_input" in op_names:
-            from piper_kernels.linear.convrot.int8._compile import fold_linear  # noqa: PLC0415
-
-            changed = fold_linear(graph) or changed
-        if nvfp4:
-            from piper_kernels.linear.nvfp4._compile import (  # noqa: PLC0415
-                fold_linear as fold_nvfp4,
-            )
-
-            changed = fold_nvfp4(graph) or changed
-        return changed
-
-    def _run_phase3(self, graph: torch.fx.Graph, op_names: set[str]) -> None:
+    def _run_phase2(self, graph: torch.fx.Graph, op_names: set[str]) -> None:
         if self.attention and (
             ((op_names & _SPARSE_ATTN_OPS) and (op_names & _NVFP4_LINEAR_OPS))
             or "piper_kernels::nvfp4_sparse_piper_projected_query_attention_output" in op_names
@@ -227,7 +204,7 @@ class _PiperPostGradPass(CustomInferenceAwareGraphPass):
 
             fold_residual_updates(graph)
         normalized = False
-        if (self.linear or self.attention) and (op_names & _SEMANTIC_LINEAR_OPS):
+        if self.attention and (op_names & _SEMANTIC_LINEAR_OPS):
             from piper_kernels.linear._compile_fx import coalesce_input_casts  # noqa: PLC0415
             from piper_kernels.linear._projection_views import (  # noqa: PLC0415
                 normalize_projection_views,
@@ -240,9 +217,7 @@ class _PiperPostGradPass(CustomInferenceAwareGraphPass):
             normalized = True
         if self._run_phase1(graph, op_names, normalize_inputs=not normalized):
             op_names = _graph_op_names(graph)
-        if self._run_phase2(graph, op_names):
-            op_names = _graph_op_names(graph)
-        self._run_phase3(graph, op_names)
+        self._run_phase2(graph, op_names)
 
     def uuid(self) -> bytes:
         return compute_compile_pass_uuid(self)
@@ -324,7 +299,6 @@ def _install_or_merge[PassT: (_PiperPostGradPass, _PiperPreGradPass)](
 def compile_options(
     options: Mapping[str, object] | None = None,
     *,
-    linear: bool = True,
     attention: bool = False,
     attention_output: bool = False,
     residual_updates: bool = False,
@@ -337,7 +311,6 @@ def compile_options(
     passes, preserving unrelated caller passes and options.
     """
     flags = {
-        "linear": linear,
         "attention": attention,
         "attention_output": attention_output,
         "residual_updates": residual_updates,
@@ -348,14 +321,13 @@ def compile_options(
             raise TypeError(f"{name} must be boolean")
 
     combined = dict(options) if options is not None else {}
-    has_post = linear or attention or attention_output or residual_updates
+    has_post = attention or attention_output or residual_updates
     merged_post = _install_or_merge(
         combined,
         _POST_GRAD_PRE_PASS,
         _PiperPostGradPass,
         lambda existing: (
             existing.merge(
-                linear=linear,
                 attention=attention,
                 attention_output=attention_output,
                 residual_updates=residual_updates,
@@ -363,7 +335,6 @@ def compile_options(
             if existing is not None
             else (
                 _PiperPostGradPass(
-                    linear=linear,
                     attention=attention,
                     attention_output=attention_output,
                     residual_updates=residual_updates,

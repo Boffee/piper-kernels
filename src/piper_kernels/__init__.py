@@ -27,7 +27,6 @@ from .recurrent import causal_conv1d, rms_norm
 def compile_options(
     options: Mapping[str, object] | None = None,
     *,
-    linear: bool = True,
     attention: bool = False,
     attention_output: bool = False,
     residual_updates: bool = False,
@@ -42,9 +41,6 @@ def compile_options(
 
     Args:
         options: Existing Inductor options mapping to copy and extend.
-        linear: Share quantized linear input preparation, fold exclusive
-            ``tanh``-GELU linear inputs, and hoist ConvRot INT8 preparation
-            ahead of sequence all-gathers.
         attention: Fuse ConvRot INT8 dense Piper Q/K/V projections, ConvRot
             INT8 sparse Piper Q/K/V/output/distributed blocks, and NVFP4 /
             ConvRot NVFP4 sparse Piper Q/K/V/output blocks.
@@ -69,7 +65,6 @@ def compile_options(
 
     return build_compile_options(
         options,
-        linear=linear,
         attention=attention,
         attention_output=attention_output,
         residual_updates=residual_updates,
