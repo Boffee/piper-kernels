@@ -31,6 +31,7 @@ from torch.distributed.tensor.parallel import (
 from torch.nn import functional as F  # noqa: N812
 
 from piper_kernels import compile_options, piper_attention
+from piper_kernels.ffn import ffn
 from piper_kernels.weights import QuantizedWeight
 from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
 from piper_kernels.weights.convrot.nvfp4 import ConvRotNVFP4Tensor
@@ -973,18 +974,21 @@ class _QuantizedSwiGLUFFN(nn.Module):
         device: torch.device,
     ) -> None:
         super().__init__()
-        self.up = nn.Linear(_HIDDEN, _INTERMEDIATE, bias=False, dtype=torch.bfloat16)
-        self.gate = nn.Linear(_HIDDEN, _INTERMEDIATE, bias=False, dtype=torch.bfloat16)
+        self.gate_up = nn.Linear(_HIDDEN, 2 * _INTERMEDIATE, bias=False, dtype=torch.bfloat16)
         self.down = nn.Linear(_INTERMEDIATE, _HIDDEN, bias=False, dtype=torch.bfloat16)
-        for name in ("up", "gate", "down"):
+        fused = {
+            "gate_up": torch.cat((weights["gate"], weights["up"]), dim=0),
+            "down": weights["down"],
+        }
+        for name in ("gate_up", "down"):
             layer = getattr(self, name)
             qweight = ConvRotInt8Tensor.from_hp(
-                weights[name], group_size=64, act_per_tensor_scale=act_per_tensor_scale
+                fused[name], group_size=64, act_per_tensor_scale=act_per_tensor_scale
             ).to(device)
             layer.weight = nn.Parameter(qweight, requires_grad=False)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.down(F.silu(self.gate(x)) * self.up(x))
+        return ffn(x, self.gate_up.weight, self.down.weight)
 
 
 class _StackedFFN(nn.Module):
@@ -1011,7 +1015,15 @@ class _ResidualFFN(nn.Module):
         self.gate_table = nn.Parameter(gate_table.to(device), requires_grad=False)
 
     def forward(self, hidden: torch.Tensor, gate_indices: torch.Tensor) -> torch.Tensor:
-        return hidden.copy_(hidden + self.gate_table[gate_indices] * self.ff(hidden))
+        return ffn(
+            hidden,
+            self.ff.gate_up.weight,
+            self.ff.down.weight,
+            residual=hidden,
+            residual_gate=self.gate_table,
+            residual_gate_indices=gate_indices,
+            out=hidden,
+        )
 
 
 class _RMSNorm(nn.Module):
@@ -1230,9 +1242,9 @@ def _check_gpu_cpu_offload(
         reshard_after_forward=True,
         offload_policy=CPUOffloadPolicy(pin_memory=True),
     )
-    sharded_up = fsdp_offload.up.weight.to_local()
-    assert sharded_up.device.type == "cpu"
-    assert sharded_up.is_pinned()
+    sharded_gate_up = fsdp_offload.gate_up.weight.to_local()
+    assert sharded_gate_up.device.type == "cpu"
+    assert sharded_gate_up.is_pinned()
     for _ in range(3):
         x = torch.randn(1, 32, _HIDDEN, device=device, dtype=torch.bfloat16)
         torch.testing.assert_close(fsdp_offload(x), ref_offload(x), rtol=0, atol=0)
@@ -1247,7 +1259,7 @@ def _check_gpu_compile(
     ref_res = _ResidualFFN(w0, gates, device=device)
     ref_compiled = torch.compile(
         ref_res,
-        options=TargetCapturePass().wrap_options(compile_options(ffn=True, residual_updates=True)),
+        options=TargetCapturePass().wrap_options(compile_options(residual_updates=True)),
     )
     gi = torch.arange(128, device=device, dtype=torch.int64) % 4
 
@@ -1260,7 +1272,7 @@ def _check_gpu_compile(
     cap_inner = FunctionalTargetCapturePass()
     inner_mod.forward = torch.compile(
         inner_mod.forward,
-        options=cap_inner.wrap_options(compile_options(ffn=True, residual_updates=True)),
+        options=cap_inner.wrap_options(compile_options(residual_updates=True)),
     )
 
     outer_mod = _ResidualFFN(w0, gates, device=device)
@@ -1268,7 +1280,7 @@ def _check_gpu_compile(
     cap_outer = FunctionalTargetCapturePass()
     outer_compiled = torch.compile(
         outer_mod,
-        options=cap_outer.wrap_options(compile_options(ffn=True, residual_updates=True)),
+        options=cap_outer.wrap_options(compile_options(residual_updates=True)),
     )
 
     for mod_fn in (inner_mod, outer_compiled):
@@ -1331,9 +1343,7 @@ def _check_gpu_hybrid_tpsp_fsdp(
     fully_shard(hybrid_block.ff_res, mesh=mesh, reshard_after_forward=True)
 
     cap_hybrid = _MultiGraphCapturePass()
-    hybrid_opts = compile_options(
-        ffn=True, attention=True, attention_output=True, residual_updates=True
-    )
+    hybrid_opts = compile_options(attention=True, attention_output=True, residual_updates=True)
     compiled_hybrid = torch.compile(
         hybrid_block,
         options=cap_hybrid.wrap_options(hybrid_opts),

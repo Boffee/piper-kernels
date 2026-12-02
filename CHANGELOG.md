@@ -7,6 +7,21 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Added
 
+- `piper_kernels.ffn`: added unified direct `ffn(input, gate_up_weight, down_weight, ...)`
+  operator supporting dense floating-point weights (with autograd), `ConvRotInt8Tensor`,
+  `ConvRotTrellisTensor` (uniform and variable-row), `PiperNVFP4Tensor` (W4A4 and W4A16),
+  and `ConvRotNVFP4Tensor` (W4A4 and W4A16), including mixed `gate_up`/`down` pairs,
+  replicated and tensor-parallel `DTensor` operands, single fused `gate_up_weight`
+  (`[gate | up]` by default or `[up | gate]` via `up_first=True` for `"swiglu"`, `[I, H]`
+  for `"gelu_tanh"`), optional bounded-workspace chunking (`chunk_rows`), and optional
+  gated/indexed residual updates (`residual`, `residual_gate`, `residual_gate_indices`,
+  `out=residual` in-place). Dispatches homogeneous `ConvRotInt8Tensor` and SM120 W4A4
+  NVFP4/ConvRot NVFP4 pairs onto bounded-workspace chunked FFN kernels eagerly and under
+  `torch.compile(fullgraph=True, dynamic=True)` / CUDA Graphs without adding custom
+  operators. Verified live on NVIDIA GeForce RTX 5090 (`sm120`), CPU/`meta`,
+  `FakeTensorMode`, and Triton-free environments; live SM70/SM80–SM90, SM121, AMD ROCm,
+  multi-GPU NCCL/FSDP2, and Windows remain unexercised locally.
+
 - `piper_kernels.recurrent`: added pure-Triton parameterized causal depthwise `causal_conv1d`
   (`dilation >= 1`, `kernel_size >= 1`, optional bias and `silu`, strided `[B, T, C]` inputs,
   caller-owned shift-buffer `conv_state` with optional 1-D `state_indices`, and single-pass
@@ -53,6 +68,11 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
   and Windows remain unexercised locally.
 
 ### Changed
+
+- **Breaking:** Removed the legacy FX FFN rewrite package `piper_kernels.fusions.ffn` and
+  the `ffn` flag from `piper_kernels.compile_options(...)`. Call `piper_kernels.ffn.ffn`
+  directly with fused `gate_up_weight` (and optional `residual`/`out=residual` arguments)
+  instead of relying on post-grad FX FFN pattern matching.
 
 - `piper_kernels.moe.prepare_moe_input` (NVIDIA SM80+): extended direct W8A8 INT8
   `(int8, float32)` snapshot preparation for `convrot_trellis` weights from AMD RDNA4 to

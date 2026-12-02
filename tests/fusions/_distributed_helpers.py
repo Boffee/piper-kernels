@@ -35,6 +35,7 @@ from piper_kernels import (
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.attention.kernels.sparse_piper.layout import ValueFormat
 from piper_kernels.attention.piper_attention._quantized_dispatch import select_qk_quantization
+from piper_kernels.ffn import ffn
 from piper_kernels.fusions import residual_updates
 from piper_kernels.fusions.convrot_int8_piper import output as dense_output
 from piper_kernels.fusions.convrot_int8_sparse_piper import output as sparse_output
@@ -153,7 +154,6 @@ def run_post_grad_pass(
     """Apply public ``compile_options`` post-grad passes to ``graph``."""
     passes = compile_options(
         linear=linear,
-        ffn=False,
         attention=attention,
         attention_output=attention_output,
     )["post_grad_custom_pre_pass"]
@@ -406,18 +406,33 @@ class RotaryAttn(nn.Module):
 
 
 class SwiGLUFFN(nn.Module):
-    """Minimal SwiGLU MLP matching FFN fusion patterns."""
+    """Minimal fused-gate_up SwiGLU MLP using direct ``piper_kernels.ffn``."""
 
     def __init__(self) -> None:
         super().__init__()
-        self.gate_proj = nn.Linear(LIVE_HIDDEN, LIVE_INTERMEDIATE, bias=False, dtype=torch.bfloat16)
-        self.value_proj = nn.Linear(
-            LIVE_HIDDEN, LIVE_INTERMEDIATE, bias=False, dtype=torch.bfloat16
+        self.gate_up_proj = nn.Linear(
+            LIVE_HIDDEN, 2 * LIVE_INTERMEDIATE, bias=False, dtype=torch.bfloat16
         )
         self.down_proj = nn.Linear(LIVE_INTERMEDIATE, LIVE_HIDDEN, bias=False, dtype=torch.bfloat16)
 
-    def forward(self, hidden: torch.Tensor) -> torch.Tensor:
-        return self.down_proj(F.silu(self.gate_proj(hidden)) * self.value_proj(hidden))
+    def forward(
+        self,
+        hidden: torch.Tensor,
+        *,
+        residual: torch.Tensor | None = None,
+        residual_gate: torch.Tensor | None = None,
+        residual_gate_indices: torch.Tensor | None = None,
+        out: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        return ffn(
+            hidden,
+            self.gate_up_proj.weight,
+            self.down_proj.weight,
+            residual=residual,
+            residual_gate=residual_gate,
+            residual_gate_indices=residual_gate_indices,
+            out=out,
+        )
 
 
 class LiveBlock(nn.Module):
@@ -449,8 +464,16 @@ class LiveBlock(nn.Module):
             if self.sparse
             else self.attn(hidden, cos, sin)
         )
-        hidden = hidden + self.attn_gates[gate_indices] * attn_out
-        return hidden + self.ffn_gates[gate_indices] * self.ff(hidden)
+        hidden.copy_(hidden + self.attn_gates[gate_indices] * attn_out)
+        if hidden.shape[0] == 1:
+            return self.ff(
+                hidden,
+                residual=hidden,
+                residual_gate=self.ffn_gates,
+                residual_gate_indices=gate_indices,
+                out=hidden,
+            )
+        return hidden.copy_(hidden + self.ffn_gates[gate_indices] * self.ff(hidden))
 
 
 def quantize_module_linears(

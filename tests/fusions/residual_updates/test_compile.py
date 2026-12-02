@@ -8,15 +8,12 @@ from torch._dynamo.utils import ReinplaceCounters
 from torch.nn import functional as F  # noqa: N812
 
 from piper_kernels import compile_options, piper_attention
+from piper_kernels.ffn import ffn
+from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
 
 from ..convrot_int8_piper.test_compile import _available
 from ..convrot_int8_sparse_piper._helpers import output_available as _sparse_output_available
 from ..convrot_int8_sparse_piper.test_compile import _SparseProjectionAttentionOutput
-from ..ffn._helpers import (
-    Int8GatedUpdates,
-    Int8SwiGluFfn,
-    make_int8_gated_update_arguments,
-)
 
 _ATTENTION_OUTPUT_OP = "convrot_int8_piper_projected_query_attention_output"
 _ATTENTION_RESIDUAL_ADD_OP = "convrot_int8_piper_projected_query_attention_residual_add_"
@@ -34,8 +31,52 @@ def _target_count(capture: TargetCapturePass, op_name: str) -> int:
     return 0 if packet is None else capture.targets.count(packet.default)
 
 
-class _Ffn(Int8SwiGluFfn):
+class _Ffn(torch.nn.Module):
+    input_features = 256
+    intermediate_features = 512
     output_features = 256
+
+    def __init__(self, *, activation_fn: str = "swiglu") -> None:
+        super().__init__()
+        self.activation_fn = activation_fn
+        gate_up_rows = (
+            self.intermediate_features
+            if activation_fn == "gelu_tanh"
+            else 2 * self.intermediate_features
+        )
+        self.gate_up = torch.nn.Parameter(
+            ConvRotInt8Tensor.from_quantized(
+                torch.randint(
+                    -127,
+                    128,
+                    (gate_up_rows, self.input_features),
+                    device="cuda",
+                    dtype=torch.int8,
+                ),
+                torch.rand((gate_up_rows, 1), device="cuda").mul_(0.002).add_(0.0005),
+                group_size=64,
+                logical_dtype=torch.bfloat16,
+            ),
+            requires_grad=False,
+        )
+        self.down = torch.nn.Parameter(
+            ConvRotInt8Tensor.from_quantized(
+                torch.randint(
+                    -127,
+                    128,
+                    (self.output_features, self.intermediate_features),
+                    device="cuda",
+                    dtype=torch.int8,
+                ),
+                torch.rand((self.output_features, 1), device="cuda").mul_(0.002).add_(0.0005),
+                group_size=64,
+                logical_dtype=torch.bfloat16,
+            ),
+            requires_grad=False,
+        )
+
+    def forward(self, hidden: torch.Tensor) -> torch.Tensor:
+        return ffn(hidden, self.gate_up, self.down, activation_fn=self.activation_fn)  # type: ignore[arg-type]
 
 
 class _ResidualBlock(torch.nn.Module):
@@ -78,7 +119,7 @@ class _ResidualBlock(torch.nn.Module):
         # Keep the large random FFN from dominating, so the attention update matters.
         modulation[:, 5 * self.width :].mul_(0.01)
         self.register_buffer("modulation", modulation.mul_(0.1))
-        self.ffn = _Ffn(promote_gate=True, reverse_multiply=True, bias_dtype=None)
+        self.ffn = _Ffn()
         self.cross = None
         if cross_update:
             self.cross = torch.nn.Linear(
@@ -153,7 +194,7 @@ class _SparseResidualBlock(torch.nn.Module):
         modulation = torch.randn(3, 6 * self.width, device="cuda", dtype=torch.bfloat16)
         modulation[:, 5 * self.width :].mul_(0.01)
         self.register_buffer("modulation", modulation.mul_(0.1))
-        self.ffn = _Ffn(promote_gate=True, reverse_multiply=True, bias_dtype=None)
+        self.ffn = _Ffn()
 
     def forward(self, hidden, gate_indices):
         shift, scale, attention_gate, ffn_shift, ffn_scale, ffn_gate = self.modulation.split(
@@ -169,12 +210,13 @@ class _SparseResidualBlock(torch.nn.Module):
 
 def _options(capture, *, fuse_output=True, residual_updates_first=False):
     if residual_updates_first:
-        options = compile_options(compile_options(residual_updates=True), ffn=True)
-        options = compile_options(options, attention=True, attention_output=fuse_output)
-    else:
         options = compile_options(
-            compile_options(ffn=True), attention=True, attention_output=fuse_output
+            compile_options(residual_updates=True),
+            attention=True,
+            attention_output=fuse_output,
         )
+    else:
+        options = compile_options(attention=True, attention_output=fuse_output)
         options = compile_options(options, residual_updates=True)
     return capture.wrap_options(options)
 
@@ -225,10 +267,10 @@ def test_copy_back_block_updates_its_input_in_place(residual_updates_first):
 
     # Dense attention adds in two head slices; see convrot_int8_piper/test_head_slices.py.
     assert _target_count(capture, _ATTENTION_RESIDUAL_ADD_OP) == 2
-    assert _target_count(capture, _FFN_UPDATE_OP) == 1
+    assert _target_count(capture, _FFN_OP) == 1
     assert _target_count(capture, _ATTENTION_OUTPUT_OP) == 0
-    assert _target_count(capture, _FFN_OP) == 0
-    assert _target_count(capture, _RESIDUAL_ADD_OP) == 0
+    assert _target_count(capture, _FFN_UPDATE_OP) == 0
+    assert _target_count(capture, _RESIDUAL_ADD_OP) == 1
 
 
 @pytest.mark.gpu
@@ -236,7 +278,7 @@ def test_copy_back_block_updates_its_input_in_place(residual_updates_first):
 def test_sparse_attention_output_is_computed_inside_its_residual_add():
     model = _SparseResidualBlock()
     capture = FunctionalTargetCapturePass()
-    options = compile_options(ffn=True, attention=True)
+    options = compile_options(attention=True)
     hidden = torch.randn(1, model.sequence_length, model.width, device="cuda", dtype=torch.bfloat16)
     gate_indices = torch.randint(0, 3, (model.sequence_length,), device="cuda")
     torch._dynamo.reset()
@@ -266,9 +308,10 @@ def test_sparse_attention_output_is_computed_inside_its_residual_add():
     # Half the output projection's input is not a whole ConvRot group, so the add runs
     # as one slice; see convrot_int8_sparse_piper/test_head_slices.py.
     assert _target_count(capture, _SPARSE_ATTENTION_RESIDUAL_ADD_OP) == 1
-    assert _target_count(capture, _FFN_UPDATE_OP) == 1
+    assert _target_count(capture, _FFN_OP) == 1
     assert _target_count(capture, _SPARSE_ATTENTION_OUTPUT_OP) == 0
-    assert _target_count(capture, _RESIDUAL_ADD_OP) == 0
+    assert _target_count(capture, _FFN_UPDATE_OP) == 0
+    assert _target_count(capture, _RESIDUAL_ADD_OP) == 1
 
 
 @pytest.mark.gpu
@@ -280,10 +323,10 @@ def test_unfused_attention_output_stays_materialized_before_its_add():
 
     _assert_updates_input_in_place(model, compiled)
 
-    assert _target_count(capture, _RESIDUAL_ADD_OP) == 1
-    assert _target_count(capture, _FFN_UPDATE_OP) == 1
+    assert _target_count(capture, _RESIDUAL_ADD_OP) == 2
+    assert _target_count(capture, _FFN_OP) == 1
     assert _target_count(capture, _ATTENTION_RESIDUAL_ADD_OP) == 0
-    assert _target_count(capture, _FFN_OP) == 0
+    assert _target_count(capture, _FFN_UPDATE_OP) == 0
 
 
 @pytest.mark.gpu
@@ -296,41 +339,46 @@ def test_every_gated_update_on_the_path_to_the_copy_adds_in_place():
     _assert_updates_input_in_place(model, compiled)
 
     assert _target_count(capture, _ATTENTION_RESIDUAL_ADD_OP) == 2
-    assert _target_count(capture, _RESIDUAL_ADD_OP) == 1
-    assert _target_count(capture, _FFN_UPDATE_OP) == 1
-
-
-def _compiled_without_rewrite(model, *arguments):
-    """Run ``model`` with ordinary ConvRot INT8 linears, which round like the fused FFN."""
-    torch._dynamo.reset()
-    with torch.no_grad():
-        return torch.compile(model, fullgraph=True, options=compile_options())(*arguments)
+    assert _target_count(capture, _RESIDUAL_ADD_OP) == 2
+    assert _target_count(capture, _FFN_OP) == 1
 
 
 @pytest.mark.gpu
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA or ROCm")
 def test_ffn_output_read_elsewhere_stays_materialized_before_its_add():
-    model = Int8GatedUpdates(activation="gelu_tanh", expose="ffn")
+    torch.manual_seed(1401)
+    ffn_mod = _Ffn(activation_fn="gelu_tanh")
     capture = FunctionalTargetCapturePass()
-    options = compile_options(ffn=True, residual_updates=True)
+    options = compile_options(residual_updates=True)
+
+    def model(base, update, ffn_input, update_gate, ffn_gate, gate_indices):
+        ffn_out = ffn_mod(ffn_input)
+        output = base + update_gate[gate_indices] * update + ffn_gate[gate_indices] * ffn_out
+        return output, ffn_out
 
     def copy_back(base, *operands):
-        output, ffn = model(base, *operands)
-        return base.copy_(output), ffn
+        output, ffn_out = model(base, *operands)
+        return base.copy_(output), ffn_out
 
     torch._dynamo.reset()
     compiled = torch.compile(
         copy_back, fullgraph=True, dynamic=True, options=capture.wrap_options(options)
     )
-    arguments = make_int8_gated_update_arguments(model, 129)
-    base = arguments[0]
-    expected, expected_ffn = _compiled_without_rewrite(model, base.clone(), *arguments[1:])
+    rows = 129
+    base = torch.randn(1, rows, ffn_mod.output_features, device="cuda", dtype=torch.bfloat16)
+    update = torch.randn_like(base) * 0.1
+    ffn_input = torch.randn(1, rows, ffn_mod.input_features, device="cuda", dtype=torch.bfloat16)
+    update_gate = torch.randn(3, ffn_mod.output_features, device="cuda", dtype=torch.bfloat16) * 0.1
+    ffn_gate = torch.randn(3, ffn_mod.output_features, device="cuda", dtype=torch.bfloat16) * 0.1
+    gate_indices = torch.randint(0, 3, (rows,), device="cuda")
+    operands = (update, ffn_input, update_gate, ffn_gate, gate_indices)
     with torch.no_grad():
-        result, ffn = compiled(*arguments)
+        expected, expected_ffn = model(base.clone(), *operands)
+        result, ffn_out = compiled(base, *operands)
 
     assert result.data_ptr() == base.data_ptr()
     assert _relative_l2(base, expected) < 0.01
-    assert _relative_l2(ffn, expected_ffn) < 0.01
+    assert _relative_l2(ffn_out, expected_ffn) < 0.01
     assert _target_count(capture, _RESIDUAL_ADD_OP) == 2
     assert _target_count(capture, _FFN_UPDATE_OP) == 0
     assert _target_count(capture, _FFN_OP) == 1
@@ -356,7 +404,8 @@ def test_input_read_after_an_update_is_copied_instead_of_overwritten():
     # Inductor copies the input before the attention add, then adds into that copy.
     assert ReinplaceCounters.get_total_missed() == 1
     assert _target_count(capture, _ATTENTION_RESIDUAL_ADD_OP) == 2
-    assert _target_count(capture, _FFN_UPDATE_OP) == 1
+    assert _target_count(capture, _FFN_OP) == 1
+    assert _target_count(capture, _RESIDUAL_ADD_OP) == 1
 
 
 @pytest.mark.gpu
@@ -374,7 +423,8 @@ def test_block_without_copy_back_keeps_its_input():
     torch.testing.assert_close(hidden, original, atol=0, rtol=0)
     assert _target_count(capture, _ATTENTION_RESIDUAL_ADD_OP) == 0
     assert _target_count(capture, _ATTENTION_OUTPUT_OP) == 1
-    assert _target_count(capture, _FFN_UPDATE_OP) == 1
+    assert _target_count(capture, _FFN_OP) == 1
+    assert _target_count(capture, _FFN_UPDATE_OP) == 0
 
 
 def test_compile_options_merge_residual_updates_and_disable_buffer_reuse():
@@ -386,8 +436,8 @@ def test_compile_options_merge_residual_updates_and_disable_buffer_reuse():
     assert len(passes) == 1
     assert combined["allow_buffer_reuse"] is False
     # Repeated composition merges flags into the same unified pass without duplicating it.
-    later = compile_options(compile_options(combined, ffn=True), residual_updates=True)
+    later = compile_options(compile_options(combined, linear=True), residual_updates=True)
     later_passes = later["post_grad_custom_pre_pass"]
     assert isinstance(later_passes, tuple)
     assert len(later_passes) == 1
-    assert later == compile_options(ffn=True, attention_output=True, residual_updates=True)
+    assert later == compile_options(linear=True, attention_output=True, residual_updates=True)

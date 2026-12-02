@@ -15,6 +15,7 @@ from torch.distributed.tensor import DTensor, Partial, Replicate, Shard
 from torch.nn import functional as F  # noqa: N812
 
 from piper_kernels import compile_options
+from piper_kernels.ffn import ffn
 from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
 from piper_kernels.weights.convrot.nvfp4 import ConvRotNVFP4Tensor
 from piper_kernels.weights.nvfp4 import PiperNVFP4Tensor
@@ -31,9 +32,9 @@ pytestmark = [
 ]
 
 _FFN_OPTIONS = {
-    "convrot_int8": partial(compile_options, ffn=True),
-    "nvfp4": partial(compile_options, ffn=True),
-    "convrot_nvfp4": partial(compile_options, ffn=True),
+    "convrot_int8": compile_options,
+    "nvfp4": compile_options,
+    "convrot_nvfp4": compile_options,
 }
 _GELU_FFN_OPTIONS = _FFN_OPTIONS
 _ATTENTION_OPTIONS = {
@@ -41,8 +42,8 @@ _ATTENTION_OPTIONS = {
     "nvfp4": partial(compile_options, attention=True),
     "convrot_nvfp4": partial(compile_options, attention=True),
 }
-_FFN_PROJECTIONS = ("gate", "value", "down")
-_GELU_FFN_PROJECTIONS = ("up", "down")
+_FFN_PROJECTIONS = ("gate_up", "down")
+_GELU_FFN_PROJECTIONS = ("gate_up", "down")
 _ATTENTION_PROJECTIONS = ("query", "key", "value", "output")
 
 
@@ -130,14 +131,11 @@ class _FFN(torch.nn.Module):
         *,
         bias=False,
         high_first=False,
-        expose_gate=False,
         intermediate_features=512,
     ):
         super().__init__()
-        self.expose_gate = expose_gate
         for name, output_features, input_features in (
-            ("gate", intermediate_features, 256),
-            ("value", intermediate_features, 256),
+            ("gate_up", 2 * intermediate_features, 256),
             ("down", 256, intermediate_features),
         ):
             source = (
@@ -156,16 +154,21 @@ class _FFN(torch.nn.Module):
             setattr(self, name, layer)
 
     def forward(self, value):
-        gate = self.gate(value)
-        result = self.down(F.silu(gate) * self.value(value))
-        return (result, gate) if self.expose_gate else result
+        return ffn(
+            value,
+            self.gate_up.weight,
+            self.down.weight,
+            gate_up_bias=self.gate_up.bias,
+            down_bias=self.down.bias,
+            activation_fn="swiglu",
+        )
 
 
 class _GeluFFN(torch.nn.Module):
     def __init__(self, format_name, *, bias=False, intermediate_features=512):
         super().__init__()
         for name, output_features, input_features in (
-            ("up", intermediate_features, 256),
+            ("gate_up", intermediate_features, 256),
             ("down", 256, intermediate_features),
         ):
             source = (
@@ -185,7 +188,14 @@ class _GeluFFN(torch.nn.Module):
             setattr(self, name, layer)
 
     def forward(self, value):
-        return self.down(F.gelu(self.up(value), approximate="tanh"))
+        return ffn(
+            value,
+            self.gate_up.weight,
+            self.down.weight,
+            gate_up_bias=self.gate_up.bias,
+            down_bias=self.down.bias,
+            activation_fn="gelu_tanh",
+        )
 
 
 def _weight(format_name, source, *, high_first=False):
@@ -284,23 +294,6 @@ def test_dtensor_ffn_reuses_symbolic_leading_dimensions(mesh, format_name):
             torch.testing.assert_close(actual, reference, rtol=0, atol=0)
     _assert_ffn_fused(capture, format_name)
     assert capture.calls == 1
-
-
-@pytest.mark.parametrize("format_name", tuple(_FFN_OPTIONS))
-def test_dtensor_ffn_preserves_externally_used_gate(mesh, format_name):
-    torch.manual_seed(111)
-    model = _FFN(format_name, expose_gate=True).eval()
-    distributed = _distributed_ffn(model, mesh)
-    value = torch.randn(1, 192, 256, device="cuda", dtype=torch.bfloat16)
-    with torch.no_grad():
-        local, local_capture = _compile_with_capture(model, _FFN_OPTIONS[format_name])
-        expected = local(value)
-        compiled, capture = _compile_with_capture(distributed, _FFN_OPTIONS[format_name])
-        actual = compiled(_replicate(value, mesh))
-    assert _ffn_target(format_name) not in local_capture.target_names
-    assert _ffn_target(format_name) not in capture.target_names
-    for output, reference in zip(actual, expected, strict=True):
-        torch.testing.assert_close(output.to_local(), reference, rtol=0, atol=0)
 
 
 def _attention(format_name):

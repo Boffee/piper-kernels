@@ -126,7 +126,7 @@ scratch spills, LDS) on a small canary set before sweeping.
   follow [Fixing kernel bugs](../AGENTS.md#fixing-kernel-bugs).
 - **Compiler rewrite.** Inspect the compiled graph to confirm which operations
   fused or stayed separate. Compare the result with the equivalent eager operation.
-  The [FFN rewrite tests](../tests/fusions/ffn/test_compile.py) show both checks.
+  The [residual-update rewrite tests](../tests/fusions/residual_updates/test_compile.py) show both checks.
 - **Performance claim.** Measure the claimed metric before and after the change
   on the same workload and hardware. Verify output quality using the
   [benchmark guide](../benchmarks/README.md#measurements-and-outcomes).

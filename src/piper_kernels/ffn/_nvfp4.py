@@ -20,9 +20,9 @@ from piper_kernels._input_activations import (
     InputActivation,
     input_activation_width,
     parse_input_activation,
+    validate_up_first,
 )
 from piper_kernels._residual import ResidualAdd, validate_residual_add
-from piper_kernels.linear._storage import same_tensor_storage
 from piper_kernels.linear.nvfp4 import _validation as nvfp4_validation
 from piper_kernels.weights.nvfp4 import _layout as nvfp4_layout
 
@@ -55,7 +55,7 @@ def _prepared_bytes_per_row(features: int) -> int:
 
 def default_chunk_rows(
     input: torch.Tensor,  # noqa: A002 - match linear terminology
-    up_weight_qdata: torch.Tensor,
+    gate_up_weight_qdata: torch.Tensor,
     down_weight_qdata: torch.Tensor,
     activation_fn: InputActivation,
     *,
@@ -63,21 +63,21 @@ def default_chunk_rows(
 ) -> int:
     """Return bounded row chunk size for standard and ConvRot NVFP4 FFNs.
 
-    Bounds reusable workspace (shared source/activated NVFP4 buffers, up/gate
+    Bounds reusable workspace (shared source/activated NVFP4 buffers, gate/up
     projection scratch, and standalone residual scratch when wider than the
-    up/gate workspace) to 256 MiB across both ``gelu_tanh`` and ``swiglu``.
+    gate/up workspace) to 256 MiB across both ``gelu_tanh`` and ``swiglu``.
     Falls back to ``DEFAULT_CHUNK_ROWS`` when feature widths are symbolic.
     """
     activation_width = input_activation_width(activation_fn)
-    input_features = 2 * up_weight_qdata.shape[1]
-    intermediate_features = up_weight_qdata.shape[0]
+    input_features = 2 * gate_up_weight_qdata.shape[1]
+    projection_features = gate_up_weight_qdata.shape[0]
     output_features = down_weight_qdata.shape[0]
     if not all(
         isinstance(features, int)
-        for features in (input_features, intermediate_features, output_features)
+        for features in (input_features, projection_features, output_features)
     ):
         return DEFAULT_CHUNK_ROWS
-    projection_features = activation_width * intermediate_features
+    intermediate_features = projection_features // activation_width
     preparation_bytes = max(
         _prepared_bytes_per_row(input_features),
         _prepared_bytes_per_row(intermediate_features),
@@ -91,12 +91,6 @@ def default_chunk_rows(
     bytes_per_row = preparation_bytes + projection_bytes + projected_output_bytes
     rows = _WORKSPACE_LIMIT_BYTES // bytes_per_row
     return max(_CHUNK_ROW_GRANULARITY, rows // _CHUNK_ROW_GRANULARITY * _CHUNK_ROW_GRANULARITY)
-
-
-def _dimension_matches(left: int | torch.SymInt, right: int | torch.SymInt) -> bool:
-    if isinstance(left, int) and isinstance(right, int):
-        return left == right
-    return str(left) == str(right)
 
 
 def _validate_rotation_group(
@@ -117,14 +111,14 @@ def _validate_rotation_group(
 
 
 def _build_operands(
-    up_weight_qdata: torch.Tensor,
-    up_weight_scale: torch.Tensor,
-    up_weight_per_tensor_scale: torch.Tensor | None,
-    up_activation_per_tensor_scale: torch.Tensor | None,
-    up_bias: torch.Tensor | None,
-    up_dynamic_activation_scale: bool,
-    up_group_size: int | None,
-    up_high_first: bool,
+    gate_up_weight_qdata: torch.Tensor,
+    gate_up_weight_scale: torch.Tensor,
+    gate_up_weight_per_tensor_scale: torch.Tensor | None,
+    gate_up_activation_per_tensor_scale: torch.Tensor | None,
+    gate_up_bias: torch.Tensor | None,
+    gate_up_dynamic_activation_scale: bool,
+    gate_up_group_size: int | None,
+    gate_up_high_first: bool,
     down_weight_qdata: torch.Tensor,
     down_weight_scale: torch.Tensor,
     down_weight_per_tensor_scale: torch.Tensor | None,
@@ -134,25 +128,19 @@ def _build_operands(
     down_group_size: int | None,
     down_high_first: bool,
     activation_fn: str,
-    gate_weight_qdata: torch.Tensor | None,
-    gate_weight_scale: torch.Tensor | None,
-    gate_weight_per_tensor_scale: torch.Tensor | None,
-    gate_activation_per_tensor_scale: torch.Tensor | None,
-    gate_bias: torch.Tensor | None,
-    gate_dynamic_activation_scale: bool,
-    gate_group_size: int | None,
-    gate_high_first: bool,
-) -> tuple[InputActivation, tuple[LinearOperands, ...], LinearOperands]:
+    up_first: bool,
+) -> tuple[InputActivation, LinearOperands, LinearOperands]:
+    validate_up_first(up_first)
     activation = parse_input_activation(activation_fn, name="NVFP4 FFN")
-    up = LinearOperands(
-        up_weight_qdata,
-        up_weight_scale,
-        up_weight_per_tensor_scale,
-        up_activation_per_tensor_scale,
-        up_bias,
-        up_dynamic_activation_scale,
-        up_group_size,
-        up_high_first,
+    gate_up = LinearOperands(
+        gate_up_weight_qdata,
+        gate_up_weight_scale,
+        gate_up_weight_per_tensor_scale,
+        gate_up_activation_per_tensor_scale,
+        gate_up_bias,
+        gate_up_dynamic_activation_scale,
+        gate_up_group_size,
+        gate_up_high_first,
     )
     down = LinearOperands(
         down_weight_qdata,
@@ -164,88 +152,50 @@ def _build_operands(
         down_group_size,
         down_high_first,
     )
-    if activation == "gelu_tanh":
-        if any(
-            value is not None
-            for value in (
-                gate_weight_qdata,
-                gate_weight_scale,
-                gate_weight_per_tensor_scale,
-                gate_activation_per_tensor_scale,
-                gate_bias,
-                gate_group_size,
-            )
-        ):
-            raise ValueError("NVFP4 gelu_tanh FFN does not accept gate projection operands")
-        return activation, (up,), down
-    if gate_weight_qdata is None or gate_weight_scale is None:
-        raise ValueError("NVFP4 swiglu FFN requires gate_weight_qdata and gate_weight_scale")
-    gate = LinearOperands(
-        gate_weight_qdata,
-        gate_weight_scale,
-        gate_weight_per_tensor_scale,
-        gate_activation_per_tensor_scale,
-        gate_bias,
-        gate_dynamic_activation_scale,
-        gate_group_size,
-        gate_high_first,
-    )
-    return activation, (up, gate), down
+    return activation, gate_up, down
 
 
 def validate_ffn(
     input: torch.Tensor,  # noqa: A002 - match linear terminology
-    sources: tuple[LinearOperands, ...],
+    gate_up: LinearOperands,
     down: LinearOperands,
     activation_fn: InputActivation,
     chunk_rows: int,
+    *,
+    up_first: bool = False,
 ) -> tuple[int | torch.SymInt, int | torch.SymInt, int | torch.SymInt]:
     """Validate bounded NVFP4 FFN metadata and return its logical dimensions."""
+    validate_up_first(up_first)
     if input.ndim == 0 or input.layout is not torch.strided or not input.is_contiguous():
         raise ValueError("NVFP4 FFN input must be a non-scalar contiguous strided tensor")
-    expected_sources = input_activation_width(activation_fn)
-    if len(sources) != expected_sources:
-        raise ValueError(
-            f"NVFP4 {activation_fn} FFN requires {expected_sources} source projection(s)"
-        )
-    if any(source.group_size != sources[0].group_size for source in sources[1:]):
-        raise ValueError(
-            "NVFP4 source projections must share a group size or both disable rotation"
-        )
-    if any(source.high_first != sources[0].high_first for source in sources[1:]):
-        raise ValueError("NVFP4 source projections must share nibble ordering")
-    source_shapes = tuple(
-        nvfp4_validation.validate_semantic_linear(
-            input,
-            source.weight_qdata,
-            source.weight_scale,
-            source.weight_per_tensor_scale,
-            source.activation_per_tensor_scale,
-            source.bias,
-            source.dynamic_activation_scale,
-            f"NVFP4 FFN source projection {index}",
-        )
-        for index, source in enumerate(sources)
+    shape = nvfp4_validation.validate_semantic_linear(
+        input,
+        gate_up.weight_qdata,
+        gate_up.weight_scale,
+        gate_up.weight_per_tensor_scale,
+        gate_up.activation_per_tensor_scale,
+        gate_up.bias,
+        gate_up.dynamic_activation_scale,
+        "NVFP4 FFN gate_up projection",
     )
     if input.dtype not in (torch.float16, torch.bfloat16):
         raise ValueError("NVFP4 FFN requires FP16 or BF16 activations")
     if (
         isinstance(chunk_rows, bool)
         or not isinstance(chunk_rows, (int, torch.SymInt))
-        or chunk_rows < nvfp4_layout.SCALE_ROW_TILE
-        or chunk_rows % nvfp4_layout.SCALE_ROW_TILE
+        or chunk_rows < 1
     ):
-        raise ValueError("NVFP4 FFN chunk_rows must be a positive multiple of 128")
-    shape = source_shapes[0]
-    if any(
-        not _dimension_matches(source_shape.rows, shape.rows)
-        or not _dimension_matches(source_shape.input_features, shape.input_features)
-        or not _dimension_matches(source_shape.output_features, shape.output_features)
-        for source_shape in source_shapes[1:]
-    ):
-        raise ValueError("NVFP4 FFN source projections must have matching shapes")
-    _validate_rotation_group(shape.input_features, sources[0].group_size, "source")
-    intermediate_features = shape.output_features
+        raise ValueError("NVFP4 FFN chunk_rows must be a positive integer")
+
+    activation_width = input_activation_width(activation_fn)
+    projection_features = shape.output_features
+    if isinstance(projection_features, int) and projection_features % activation_width:
+        raise ValueError(
+            f"NVFP4 {activation_fn} FFN gate_up output features {projection_features} "
+            f"must be divisible by {activation_width}"
+        )
+    intermediate_features = projection_features // activation_width
+    _validate_rotation_group(shape.input_features, gate_up.group_size, "source")
     _validate_rotation_group(intermediate_features, down.group_size, "activated")
     nvfp4_validation.validate_activation_scale(
         down.activation_per_tensor_scale,
@@ -262,7 +212,7 @@ def validate_ffn(
         device=input.device,
         name="NVFP4 FFN down projection",
     )
-    linears = (*sources, down)
+    linears = (gate_up, down)
     differentiable_tensors = (
         input,
         *(linear.weight_scale for linear in linears),
@@ -282,14 +232,21 @@ def validate_ffn(
     return shape.rows, intermediate_features, output_features
 
 
-def _source_dynamic_scale(input: torch.Tensor, group_size: int | None) -> torch.Tensor:  # noqa: A002
-    if group_size is None:
-        from piper_kernels.weights.nvfp4 import triton as nvfp4_primitives  # noqa: PLC0415
+def _source_per_tensor_scale(
+    input: torch.Tensor,  # noqa: A002 - match linear terminology
+    gate_up: LinearOperands,
+) -> torch.Tensor:
+    if gate_up.dynamic_activation_scale:
+        if gate_up.group_size is None:
+            from piper_kernels.weights.nvfp4 import triton as nvfp4_primitives  # noqa: PLC0415
 
-        return nvfp4_primitives.dynamic_scale(input)
-    from piper_kernels.linear.convrot.nvfp4 import triton as convrot_backend  # noqa: PLC0415
+            return nvfp4_primitives.dynamic_scale(input)
+        from piper_kernels.linear.convrot.nvfp4 import triton as convrot_backend  # noqa: PLC0415
 
-    return convrot_backend.dynamic_scale(input, group_size)
+        return convrot_backend.dynamic_scale(input, gate_up.group_size)
+    if gate_up.activation_per_tensor_scale is not None:
+        return gate_up.activation_per_tensor_scale
+    return input.new_ones((), dtype=torch.float32)
 
 
 def _prepare_source_chunk(
@@ -329,6 +286,7 @@ def _prepare_activated_chunk(
     out: tuple[torch.Tensor, torch.Tensor],
     *,
     high_first: bool,
+    up_first: bool,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     if group_size is None:
         from piper_kernels.linear.nvfp4 import triton as nvfp4_backend  # noqa: PLC0415
@@ -339,6 +297,7 @@ def _prepare_activated_chunk(
                 activation_fn,
                 out=out,
                 high_first=high_first,
+                up_first=up_first,
             )
         assert activation_per_tensor_scale is not None
         qdata, scale = nvfp4_backend._prepare_static_storage(
@@ -347,6 +306,7 @@ def _prepare_activated_chunk(
             activation_fn=activation_fn,
             out=out,
             high_first=high_first,
+            up_first=up_first,
         )
         return qdata, scale, activation_per_tensor_scale
 
@@ -359,6 +319,7 @@ def _prepare_activated_chunk(
             activation_fn,
             out=out,
             high_first=high_first,
+            up_first=up_first,
         )
     assert activation_per_tensor_scale is not None
     qdata, scale = convrot_backend.prepare_static_out(
@@ -368,6 +329,7 @@ def _prepare_activated_chunk(
         out,
         high_first=high_first,
         activation_fn=activation_fn,
+        up_first=up_first,
     )
     return qdata, scale, activation_per_tensor_scale
 
@@ -396,68 +358,25 @@ def _project_affine_chunk(
     )
 
 
-def _source_per_tensor_scales(
-    input: torch.Tensor,  # noqa: A002 - match linear terminology
-    sources: tuple[LinearOperands, ...],
-) -> tuple[torch.Tensor, ...]:
-    dynamic_scale: torch.Tensor | None = None
-    unit_scale: torch.Tensor | None = None
-    group_size = sources[0].group_size
-    scales = []
-    for source in sources:
-        if source.dynamic_activation_scale:
-            if dynamic_scale is None:
-                dynamic_scale = _source_dynamic_scale(input, group_size)
-            scales.append(dynamic_scale)
-        elif source.activation_per_tensor_scale is not None:
-            scales.append(source.activation_per_tensor_scale)
-        else:
-            if unit_scale is None:
-                unit_scale = input.new_ones((), dtype=torch.float32)
-            scales.append(unit_scale)
-    return tuple(scales)
-
-
-def run_chunked_ffn(
-    input: torch.Tensor,  # noqa: A002 - match linear terminology
-    sources: tuple[LinearOperands, ...],
-    down: LinearOperands,
-    activation_fn: InputActivation,
-    chunk_rows: int,
+def _allocate_workspaces(
     *,
-    residual_add: ResidualAdd | None = None,
-) -> torch.Tensor:
-    """Project, activate, and down-project row chunks with topology-sized workspaces."""
-    dimensions = validate_ffn(input, sources, down, activation_fn, chunk_rows)
-    if any(not isinstance(dimension, int) for dimension in dimensions):
-        raise ValueError("NVFP4 FFN execution requires concrete dimensions")
-    rows, intermediate_features, output_features = cast(tuple[int, int, int], dimensions)
-    if residual_add is not None:
-        validate_residual_add(input, residual_add, output_features)
-
-    leading_shape = input.shape[:-1]
-    input_features = input.shape[-1]
-    input_2d = input.view(rows, input_features)
-    source_per_tensor_scales = _source_per_tensor_scales(input, sources)
-    shared_input_preparation = all(
-        same_tensor_storage(source_per_tensor_scales[0], per_tensor_scale)
-        for per_tensor_scale in source_per_tensor_scales[1:]
-    )
-    down_activation_scale = (
-        input.new_ones((), dtype=torch.float32)
-        if not down.dynamic_activation_scale and down.activation_per_tensor_scale is None
-        else down.activation_per_tensor_scale
-    )
-    output = (
-        torch.empty((*leading_shape, output_features), device=input.device, dtype=input.dtype)
-        if residual_add is None
-        else residual_add.output
-    )
-    output_2d = output.view(rows, output_features)
-    workspace_rows = min(rows, chunk_rows)
+    device: torch.device,
+    dtype: torch.dtype,
+    workspace_rows: int,
+    input_features: int,
+    intermediate_features: int,
+    projection_features: int,
+    output_features: int,
+    adds_residual: bool,
+) -> tuple[
+    tuple[torch.Tensor, torch.Tensor],
+    tuple[torch.Tensor, torch.Tensor],
+    torch.Tensor,
+    torch.Tensor | None,
+]:
     qdata_buffer = torch.empty(
         workspace_rows * (max(input_features, intermediate_features) // 2),
-        device=input.device,
+        device=device,
         dtype=torch.uint8,
     )
     source_scale_elements = math.prod(
@@ -468,7 +387,7 @@ def run_chunked_ffn(
     )
     scale_buffer = torch.empty(
         max(source_scale_elements, activated_scale_elements),
-        device=input.device,
+        device=device,
         dtype=torch.float8_e4m3fn,
     )
     source_storage = (
@@ -484,55 +403,106 @@ def run_chunked_ffn(
         scale_buffer,
     )
     projection_workspace = torch.empty(
-        (workspace_rows, len(sources) * intermediate_features),
-        device=input.device,
-        dtype=input.dtype,
+        (workspace_rows, projection_features),
+        device=device,
+        dtype=dtype,
     )
     projected_workspace = None
+    if adds_residual:
+        projected_workspace = (
+            projection_workspace[:, :output_features]
+            if output_features <= projection_features
+            else torch.empty((workspace_rows, output_features), device=device, dtype=dtype)
+        )
+    return source_storage, activated_storage, projection_workspace, projected_workspace
+
+
+def run_chunked_ffn(
+    input: torch.Tensor,  # noqa: A002 - match linear terminology
+    gate_up: LinearOperands,
+    down: LinearOperands,
+    activation_fn: InputActivation,
+    chunk_rows: int,
+    *,
+    up_first: bool = False,
+    residual_add: ResidualAdd | None = None,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Project, activate, and down-project row chunks with topology-sized workspaces."""
+    dimensions = validate_ffn(input, gate_up, down, activation_fn, chunk_rows, up_first=up_first)
+    if any(not isinstance(dimension, int) for dimension in dimensions):
+        raise ValueError("NVFP4 FFN execution requires concrete dimensions")
+    rows, intermediate_features, output_features = cast(tuple[int, int, int], dimensions)
+    if residual_add is not None:
+        validate_residual_add(input, residual_add, output_features)
+
+    leading_shape = input.shape[:-1]
+    input_features = input.shape[-1]
+    input_2d = input.view(rows, input_features)
+    source_scale = _source_per_tensor_scale(input, gate_up)
+    down_activation_scale = (
+        input.new_ones((), dtype=torch.float32)
+        if not down.dynamic_activation_scale and down.activation_per_tensor_scale is None
+        else down.activation_per_tensor_scale
+    )
+    if residual_add is not None:
+        output = residual_add.output
+    elif out is not None:
+        expected_shape = (*leading_shape, output_features)
+        if (
+            out.shape != expected_shape
+            or out.dtype is not input.dtype
+            or out.device != input.device
+            or out.layout is not torch.strided
+            or not out.is_contiguous()
+        ):
+            raise ValueError(
+                "NVFP4 FFN out must be a contiguous strided tensor matching "
+                f"shape {expected_shape}, dtype {input.dtype}, and device {input.device}"
+            )
+        output = out
+    else:
+        output = torch.empty(
+            (*leading_shape, output_features), device=input.device, dtype=input.dtype
+        )
+    output_2d = output.view(rows, output_features)
+    source_storage, activated_storage, projection_workspace, projected_workspace = (
+        _allocate_workspaces(
+            device=input.device,
+            dtype=input.dtype,
+            workspace_rows=min(rows, chunk_rows),
+            input_features=input_features,
+            intermediate_features=intermediate_features,
+            projection_features=gate_up.weight_qdata.shape[0],
+            output_features=output_features,
+            adds_residual=residual_add is not None,
+        )
+    )
     apply_residual = None
     if residual_add is not None:
         from piper_kernels._residual.triton import apply_residual_add  # noqa: PLC0415
 
         apply_residual = apply_residual_add
-        projection_columns = projection_workspace.shape[1]
-        projected_workspace = (
-            projection_workspace[:, :output_features]
-            if output_features <= projection_columns
-            else torch.empty(
-                (workspace_rows, output_features),
-                device=input.device,
-                dtype=input.dtype,
-            )
-        )
 
-    source_group_size = sources[0].group_size
-    source_high_first = sources[0].high_first
     for start in range(0, rows, chunk_rows):
         stop = min(start + chunk_rows, rows)
         chunk_row_count = stop - start
         projections = projection_workspace[:chunk_row_count]
-        prepared_source: tuple[torch.Tensor, torch.Tensor] | None = None
-        # Reverse (up, gate) to canonical [gate | up] column ordering for SwiGLU preparation.
-        for index, (source, per_tensor_scale) in enumerate(
-            reversed(tuple(zip(sources, source_per_tensor_scales, strict=True)))
-        ):
-            if prepared_source is None or not shared_input_preparation:
-                prepared_source = _prepare_source_chunk(
-                    input_2d[start:stop],
-                    per_tensor_scale,
-                    source_group_size,
-                    source_storage,
-                    high_first=source_high_first,
-                )
-            offset = index * intermediate_features
-            _project_affine_chunk(
-                prepared_source[0],
-                prepared_source[1],
-                per_tensor_scale,
-                source,
-                chunk_row_count,
-                projections[:, offset : offset + intermediate_features],
-            )
+        prepared_qdata, prepared_scale = _prepare_source_chunk(
+            input_2d[start:stop],
+            source_scale,
+            gate_up.group_size,
+            source_storage,
+            high_first=gate_up.high_first,
+        )
+        _project_affine_chunk(
+            prepared_qdata,
+            prepared_scale,
+            source_scale,
+            gate_up,
+            chunk_row_count,
+            projections,
+        )
         down_qdata, down_scale, down_per_tensor_scale = _prepare_activated_chunk(
             projections,
             activation_fn,
@@ -541,6 +511,7 @@ def run_chunked_ffn(
             down.group_size,
             activated_storage,
             high_first=down.high_first,
+            up_first=up_first,
         )
         if residual_add is None:
             down_target = output_2d[start:stop]
@@ -564,14 +535,14 @@ def run_chunked_ffn(
 @torch.library.custom_op("piper_kernels::nvfp4_ffn", mutates_args=())
 def nvfp4_ffn_op(
     input: torch.Tensor,  # noqa: A002 - match linear terminology
-    up_weight_qdata: torch.Tensor,
-    up_weight_scale: torch.Tensor,
-    up_weight_per_tensor_scale: torch.Tensor | None,
-    up_activation_per_tensor_scale: torch.Tensor | None,
-    up_bias: torch.Tensor | None,
-    up_dynamic_activation_scale: bool,
-    up_group_size: int | None,
-    up_high_first: bool,
+    gate_up_weight_qdata: torch.Tensor,
+    gate_up_weight_scale: torch.Tensor,
+    gate_up_weight_per_tensor_scale: torch.Tensor | None,
+    gate_up_activation_per_tensor_scale: torch.Tensor | None,
+    gate_up_bias: torch.Tensor | None,
+    gate_up_dynamic_activation_scale: bool,
+    gate_up_group_size: int | None,
+    gate_up_high_first: bool,
     down_weight_qdata: torch.Tensor,
     down_weight_scale: torch.Tensor,
     down_weight_per_tensor_scale: torch.Tensor | None,
@@ -582,25 +553,18 @@ def nvfp4_ffn_op(
     down_high_first: bool,
     activation_fn: str,
     chunk_rows: int,
-    gate_weight_qdata: torch.Tensor | None = None,
-    gate_weight_scale: torch.Tensor | None = None,
-    gate_weight_per_tensor_scale: torch.Tensor | None = None,
-    gate_activation_per_tensor_scale: torch.Tensor | None = None,
-    gate_bias: torch.Tensor | None = None,
-    gate_dynamic_activation_scale: bool = False,
-    gate_group_size: int | None = None,
-    gate_high_first: bool = False,
+    up_first: bool = False,
 ) -> torch.Tensor:
     """Run a bounded-workspace standard or ConvRot NVFP4 GELU-tanh or SwiGLU FFN."""
-    activation, sources, down = _build_operands(
-        up_weight_qdata,
-        up_weight_scale,
-        up_weight_per_tensor_scale,
-        up_activation_per_tensor_scale,
-        up_bias,
-        up_dynamic_activation_scale,
-        up_group_size,
-        up_high_first,
+    activation, gate_up, down = _build_operands(
+        gate_up_weight_qdata,
+        gate_up_weight_scale,
+        gate_up_weight_per_tensor_scale,
+        gate_up_activation_per_tensor_scale,
+        gate_up_bias,
+        gate_up_dynamic_activation_scale,
+        gate_up_group_size,
+        gate_up_high_first,
         down_weight_qdata,
         down_weight_scale,
         down_weight_per_tensor_scale,
@@ -610,29 +574,22 @@ def nvfp4_ffn_op(
         down_group_size,
         down_high_first,
         activation_fn,
-        gate_weight_qdata,
-        gate_weight_scale,
-        gate_weight_per_tensor_scale,
-        gate_activation_per_tensor_scale,
-        gate_bias,
-        gate_dynamic_activation_scale,
-        gate_group_size,
-        gate_high_first,
+        up_first,
     )
-    return run_chunked_ffn(input, sources, down, activation, chunk_rows)
+    return run_chunked_ffn(input, gate_up, down, activation, chunk_rows, up_first=up_first)
 
 
 @nvfp4_ffn_op.register_fake
 def _nvfp4_ffn_op_fake(
     input: torch.Tensor,  # noqa: A002 - match linear terminology
-    up_weight_qdata: torch.Tensor,
-    up_weight_scale: torch.Tensor,
-    up_weight_per_tensor_scale: torch.Tensor | None,
-    up_activation_per_tensor_scale: torch.Tensor | None,
-    up_bias: torch.Tensor | None,
-    up_dynamic_activation_scale: bool,
-    up_group_size: int | None,
-    up_high_first: bool,
+    gate_up_weight_qdata: torch.Tensor,
+    gate_up_weight_scale: torch.Tensor,
+    gate_up_weight_per_tensor_scale: torch.Tensor | None,
+    gate_up_activation_per_tensor_scale: torch.Tensor | None,
+    gate_up_bias: torch.Tensor | None,
+    gate_up_dynamic_activation_scale: bool,
+    gate_up_group_size: int | None,
+    gate_up_high_first: bool,
     down_weight_qdata: torch.Tensor,
     down_weight_scale: torch.Tensor,
     down_weight_per_tensor_scale: torch.Tensor | None,
@@ -643,24 +600,17 @@ def _nvfp4_ffn_op_fake(
     down_high_first: bool,
     activation_fn: str,
     chunk_rows: int,
-    gate_weight_qdata: torch.Tensor | None = None,
-    gate_weight_scale: torch.Tensor | None = None,
-    gate_weight_per_tensor_scale: torch.Tensor | None = None,
-    gate_activation_per_tensor_scale: torch.Tensor | None = None,
-    gate_bias: torch.Tensor | None = None,
-    gate_dynamic_activation_scale: bool = False,
-    gate_group_size: int | None = None,
-    gate_high_first: bool = False,
+    up_first: bool = False,
 ) -> torch.Tensor:
-    activation, sources, down = _build_operands(
-        up_weight_qdata,
-        up_weight_scale,
-        up_weight_per_tensor_scale,
-        up_activation_per_tensor_scale,
-        up_bias,
-        up_dynamic_activation_scale,
-        up_group_size,
-        up_high_first,
+    activation, gate_up, down = _build_operands(
+        gate_up_weight_qdata,
+        gate_up_weight_scale,
+        gate_up_weight_per_tensor_scale,
+        gate_up_activation_per_tensor_scale,
+        gate_up_bias,
+        gate_up_dynamic_activation_scale,
+        gate_up_group_size,
+        gate_up_high_first,
         down_weight_qdata,
         down_weight_scale,
         down_weight_per_tensor_scale,
@@ -670,16 +620,11 @@ def _nvfp4_ffn_op_fake(
         down_group_size,
         down_high_first,
         activation_fn,
-        gate_weight_qdata,
-        gate_weight_scale,
-        gate_weight_per_tensor_scale,
-        gate_activation_per_tensor_scale,
-        gate_bias,
-        gate_dynamic_activation_scale,
-        gate_group_size,
-        gate_high_first,
+        up_first,
     )
-    output_features = validate_ffn(input, sources, down, activation, chunk_rows)[2]
+    output_features = validate_ffn(input, gate_up, down, activation, chunk_rows, up_first=up_first)[
+        2
+    ]
     return input.new_empty((*input.shape[:-1], output_features))
 
 
@@ -689,14 +634,14 @@ def _nvfp4_ffn_op_fake(
 )
 def nvfp4_ffn_update_op(
     input: torch.Tensor,  # noqa: A002 - match linear terminology
-    up_weight_qdata: torch.Tensor,
-    up_weight_scale: torch.Tensor,
-    up_weight_per_tensor_scale: torch.Tensor | None,
-    up_activation_per_tensor_scale: torch.Tensor | None,
-    up_bias: torch.Tensor | None,
-    up_dynamic_activation_scale: bool,
-    up_group_size: int | None,
-    up_high_first: bool,
+    gate_up_weight_qdata: torch.Tensor,
+    gate_up_weight_scale: torch.Tensor,
+    gate_up_weight_per_tensor_scale: torch.Tensor | None,
+    gate_up_activation_per_tensor_scale: torch.Tensor | None,
+    gate_up_bias: torch.Tensor | None,
+    gate_up_dynamic_activation_scale: bool,
+    gate_up_group_size: int | None,
+    gate_up_high_first: bool,
     down_weight_qdata: torch.Tensor,
     down_weight_scale: torch.Tensor,
     down_weight_per_tensor_scale: torch.Tensor | None,
@@ -713,31 +658,18 @@ def nvfp4_ffn_update_op(
     chunk_rows: int,
     base: torch.Tensor | None = None,
     update_gate: torch.Tensor | None = None,
-    gate_weight_qdata: torch.Tensor | None = None,
-    gate_weight_scale: torch.Tensor | None = None,
-    gate_weight_per_tensor_scale: torch.Tensor | None = None,
-    gate_activation_per_tensor_scale: torch.Tensor | None = None,
-    gate_bias: torch.Tensor | None = None,
-    gate_dynamic_activation_scale: bool = False,
-    gate_group_size: int | None = None,
-    gate_high_first: bool = False,
+    up_first: bool = False,
 ) -> None:
-    """Update ``output`` in place with a gated NVFP4/ConvRot-NVFP4 FFN residual sum.
-
-    When ``base`` and ``update_gate`` are omitted, adds ``ffn_gate[i] * ffn(input)``
-    into ``output`` (which serves as ``base`` without aliasing another operand).
-    When provided, writes ``base + update_gate[i] * output + ffn_gate[i] * ffn(input)``
-    over ``output``.
-    """
-    activation, sources, down = _build_operands(
-        up_weight_qdata,
-        up_weight_scale,
-        up_weight_per_tensor_scale,
-        up_activation_per_tensor_scale,
-        up_bias,
-        up_dynamic_activation_scale,
-        up_group_size,
-        up_high_first,
+    """Update ``output`` in place with a gated NVFP4/ConvRot-NVFP4 FFN residual sum."""
+    activation, gate_up, down = _build_operands(
+        gate_up_weight_qdata,
+        gate_up_weight_scale,
+        gate_up_weight_per_tensor_scale,
+        gate_up_activation_per_tensor_scale,
+        gate_up_bias,
+        gate_up_dynamic_activation_scale,
+        gate_up_group_size,
+        gate_up_high_first,
         down_weight_qdata,
         down_weight_scale,
         down_weight_per_tensor_scale,
@@ -747,14 +679,7 @@ def nvfp4_ffn_update_op(
         down_group_size,
         down_high_first,
         activation_fn,
-        gate_weight_qdata,
-        gate_weight_scale,
-        gate_weight_per_tensor_scale,
-        gate_activation_per_tensor_scale,
-        gate_bias,
-        gate_dynamic_activation_scale,
-        gate_group_size,
-        gate_high_first,
+        up_first,
     )
     residual_add = ResidualAdd.from_update(
         output,
@@ -765,20 +690,28 @@ def nvfp4_ffn_update_op(
         python_indexing,
         name="NVFP4 FFN",
     )
-    run_chunked_ffn(input, sources, down, activation, chunk_rows, residual_add=residual_add)
+    run_chunked_ffn(
+        input,
+        gate_up,
+        down,
+        activation,
+        chunk_rows,
+        up_first=up_first,
+        residual_add=residual_add,
+    )
 
 
 @nvfp4_ffn_update_op.register_fake
 def _nvfp4_ffn_update_op_fake(
     input: torch.Tensor,  # noqa: A002 - match linear terminology
-    up_weight_qdata: torch.Tensor,
-    up_weight_scale: torch.Tensor,
-    up_weight_per_tensor_scale: torch.Tensor | None,
-    up_activation_per_tensor_scale: torch.Tensor | None,
-    up_bias: torch.Tensor | None,
-    up_dynamic_activation_scale: bool,
-    up_group_size: int | None,
-    up_high_first: bool,
+    gate_up_weight_qdata: torch.Tensor,
+    gate_up_weight_scale: torch.Tensor,
+    gate_up_weight_per_tensor_scale: torch.Tensor | None,
+    gate_up_activation_per_tensor_scale: torch.Tensor | None,
+    gate_up_bias: torch.Tensor | None,
+    gate_up_dynamic_activation_scale: bool,
+    gate_up_group_size: int | None,
+    gate_up_high_first: bool,
     down_weight_qdata: torch.Tensor,
     down_weight_scale: torch.Tensor,
     down_weight_per_tensor_scale: torch.Tensor | None,
@@ -795,24 +728,17 @@ def _nvfp4_ffn_update_op_fake(
     chunk_rows: int,
     base: torch.Tensor | None = None,
     update_gate: torch.Tensor | None = None,
-    gate_weight_qdata: torch.Tensor | None = None,
-    gate_weight_scale: torch.Tensor | None = None,
-    gate_weight_per_tensor_scale: torch.Tensor | None = None,
-    gate_activation_per_tensor_scale: torch.Tensor | None = None,
-    gate_bias: torch.Tensor | None = None,
-    gate_dynamic_activation_scale: bool = False,
-    gate_group_size: int | None = None,
-    gate_high_first: bool = False,
+    up_first: bool = False,
 ) -> None:
-    activation, sources, down = _build_operands(
-        up_weight_qdata,
-        up_weight_scale,
-        up_weight_per_tensor_scale,
-        up_activation_per_tensor_scale,
-        up_bias,
-        up_dynamic_activation_scale,
-        up_group_size,
-        up_high_first,
+    activation, gate_up, down = _build_operands(
+        gate_up_weight_qdata,
+        gate_up_weight_scale,
+        gate_up_weight_per_tensor_scale,
+        gate_up_activation_per_tensor_scale,
+        gate_up_bias,
+        gate_up_dynamic_activation_scale,
+        gate_up_group_size,
+        gate_up_high_first,
         down_weight_qdata,
         down_weight_scale,
         down_weight_per_tensor_scale,
@@ -822,16 +748,11 @@ def _nvfp4_ffn_update_op_fake(
         down_group_size,
         down_high_first,
         activation_fn,
-        gate_weight_qdata,
-        gate_weight_scale,
-        gate_weight_per_tensor_scale,
-        gate_activation_per_tensor_scale,
-        gate_bias,
-        gate_dynamic_activation_scale,
-        gate_group_size,
-        gate_high_first,
+        up_first,
     )
-    output_features = validate_ffn(input, sources, down, activation, chunk_rows)[2]
+    output_features = validate_ffn(input, gate_up, down, activation, chunk_rows, up_first=up_first)[
+        2
+    ]
     residual_add = ResidualAdd.from_update(
         output,
         base,

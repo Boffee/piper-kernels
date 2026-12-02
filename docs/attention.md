@@ -371,16 +371,16 @@ matchers, storage contracts, and bounded-window internals.
 
 ### Update a residual stream in place
 
-When a compiled block writes gated attention and FFN outputs back into its
+When a compiled block writes gated attention (or other residual) outputs back into its
 residual input via `hidden.copy_(...)`, `compile_options(residual_updates=True)`
 computes eligible additions in place without allocating intermediate full-size
-output buffers:
+output buffers (for FFNs, pass `residual=hidden, out=hidden` directly to
+`piper_kernels.ffn.ffn`):
 
 ```python
 from piper_kernels import compile_options
 
 options = compile_options(
-    ffn=True,
     attention=True,
     attention_output=True,
     residual_updates=True,
@@ -397,7 +397,7 @@ compiled = torch.compile(update_block, fullgraph=True, options=options)
 Returning `hidden.copy_(...)` declares that the caller will not read `hidden` (or
 any view of it) after the call; if the block reads the original input afterward,
 Inductor inserts a copy instead. Per-token indexed gates
-(`base + gate[indices] * update`) and eligible ConvRot/NVFP4 FFN, Q-projected
+(`base + gate[indices] * update`) and eligible Q-projected
 ConvRot INT8 attention outputs, and Q-projected NVFP4 / ConvRot NVFP4 sparse
 attention outputs fold into the add; row-broadcast gates stay unchanged. In-place
 adds round separately per update (ConvRot INT8 uses fused 16-bit

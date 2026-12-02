@@ -506,7 +506,7 @@ def test_rewrite_sym_size_users_negative_dims_and_static_int(fake_triton_device:
 
 
 def _build_compile_options(capture: FunctionalTargetCapturePass) -> dict[str, Any]:
-    opts = compile_options(ffn=True, attention=True, residual_updates=True)
+    opts = compile_options(attention=True, residual_updates=True)
     return capture.wrap_options(opts)
 
 
@@ -627,7 +627,7 @@ def _compile_sparse_block(
     parallelize_attention_module(block, mesh, sparse=True)
     capture = FunctionalTargetCapturePass()
     compiled = torch.compile(
-        lambda h, c, s, gi, bl, cg: h.copy_(block(h, c, s, gi, bl, cg)),
+        block,
         dynamic=dynamic,
         options=_build_compile_options(capture),
     )
@@ -894,7 +894,7 @@ def _check_standalone(
     cap_sa = FunctionalTargetCapturePass()
     compiled_sa = torch.compile(
         standalone,
-        options=cap_sa.wrap_options(compile_options(ffn=True, attention=True)),
+        options=cap_sa.wrap_options(compile_options(attention=True)),
     )
     torch.manual_seed(505)
     sa_h = torch.randn(1, seq, LIVE_HIDDEN, dtype=torch.bfloat16)
@@ -908,7 +908,7 @@ def _check_standalone(
     if rank == 0:
         sa_ref = _WrapStandalone(LIVE_HEADS).to(device).eval()
         quantize_module_linears(sa_ref, weights, norms, device=device)
-        sa_ref_opts = compile_options(ffn=True, attention=True)
+        sa_ref_opts = compile_options(attention=True)
         compiled_sa_ref = torch.compile(sa_ref, options=sa_ref_opts)
         ref_sa_out = compiled_sa_ref(sa_h.to(device), cos_all, sin_all)
         rel = rel_l2(gathered_sa, ref_sa_out)
@@ -1182,9 +1182,7 @@ def _2gpu_block_worker(rank: int, world: int, store_path: str, backend: str) -> 
             "attn.to_k": torch.randn(LIVE_HIDDEN, LIVE_HIDDEN, dtype=torch.bfloat16) * scale,
             "attn.to_v": torch.randn(LIVE_HIDDEN, LIVE_HIDDEN, dtype=torch.bfloat16) * scale,
             "attn.to_out.0": torch.randn(LIVE_HIDDEN, LIVE_HIDDEN, dtype=torch.bfloat16) * scale,
-            "ff.gate_proj": torch.randn(LIVE_INTERMEDIATE, LIVE_HIDDEN, dtype=torch.bfloat16)
-            * scale,
-            "ff.value_proj": torch.randn(LIVE_INTERMEDIATE, LIVE_HIDDEN, dtype=torch.bfloat16)
+            "ff.gate_up_proj": torch.randn(2 * LIVE_INTERMEDIATE, LIVE_HIDDEN, dtype=torch.bfloat16)
             * scale,
             "ff.down_proj": torch.randn(LIVE_HIDDEN, LIVE_INTERMEDIATE, dtype=torch.bfloat16)
             * scale,
@@ -1202,9 +1200,9 @@ def _2gpu_block_worker(rank: int, world: int, store_path: str, backend: str) -> 
             if rank == 0:
                 ref_block = LiveBlock(LIVE_HEADS, sparse=True).to(device).eval()
                 quantize_module_linears(ref_block, weights, norms, device=device)
-                ref_opts = compile_options(ffn=True, attention=True, residual_updates=True)
+                ref_opts = compile_options(attention=True, residual_updates=True)
                 ref_fn = torch.compile(
-                    lambda h, c, s, gi, bl, cg: h.copy_(ref_block(h, c, s, gi, bl, cg)),
+                    ref_block,
                     dynamic=True,
                     options=ref_opts,
                 )

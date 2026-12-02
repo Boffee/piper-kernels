@@ -108,7 +108,7 @@ def test_amd_projection_support_is_limited_to_linux_and_windows_rdna4(monkeypatc
         )
         projected.meta["val"] = torch.empty((1, 128, 384), dtype=torch.bfloat16, device="cuda:0")
         graph.output(projected)
-    passes = compile_options(linear=False, ffn=False, attention=True)["post_grad_custom_pre_pass"]
+    passes = compile_options(linear=False, attention=True)["post_grad_custom_pre_pass"]
     assert isinstance(passes, tuple)
     for compiler_pass in passes:
         compiler_pass(graph, is_inference=True)

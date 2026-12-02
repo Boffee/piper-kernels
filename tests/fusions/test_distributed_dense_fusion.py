@@ -407,7 +407,7 @@ def test_dense_distributed_output_pre_mutation_validation(monkeypatch: pytest.Mo
 
 
 def _build_dense_compile_options(capture: FunctionalTargetCapturePass | None) -> dict[str, Any]:
-    opts = compile_options(ffn=True, attention_output=True, residual_updates=True)
+    opts = compile_options(attention_output=True, residual_updates=True)
     return opts if capture is None else capture.wrap_options(opts)
 
 
@@ -437,7 +437,7 @@ def _compile_dense_block(
     parallelize_attention_module(block, mesh, sparse=False)
     capture = FunctionalTargetCapturePass()
     compiled = torch.compile(
-        lambda h, c, s, gi: h.copy_(block(h, c, s, gi)),
+        block,
         dynamic=dynamic,
         options=_build_dense_compile_options(capture),
     )
@@ -464,7 +464,7 @@ def check_dense_dynamic_tpsp_blocks(
         ref_block = LiveBlock(LIVE_HEADS, sparse=False, is_causal=False).to(device).eval()
         quantize_module_linears(ref_block, weights, norms, device=device)
         ref_fn = torch.compile(
-            lambda h, c, s, gi: h.copy_(ref_block(h, c, s, gi)),
+            ref_block,
             dynamic=True,
             options=_build_dense_compile_options(None),
         )
@@ -521,13 +521,13 @@ def check_dense_causal_and_unaligned(
         rc_block = LiveBlock(LIVE_HEADS, sparse=False, is_causal=True).to(device).eval()
         quantize_module_linears(rc_block, weights, norms, device=device)
         ref_causal = torch.compile(
-            lambda h, c, s, gi: h.copy_(rc_block(h, c, s, gi)),
+            rc_block,
             options=_build_dense_compile_options(None),
         )
         rn_block = LiveBlock(LIVE_HEADS, sparse=False, is_causal=False).to(device).eval()
         quantize_module_linears(rn_block, weights, norms, device=device)
         ref_noncausal = torch.compile(
-            lambda h, c, s, gi: h.copy_(rn_block(h, c, s, gi)),
+            rn_block,
             options=_build_dense_compile_options(None),
         )
 
@@ -598,7 +598,7 @@ def check_dense_batched_and_standalone(
         ref_b2 = LiveBlock(LIVE_HEADS, sparse=False).to(device).eval()
         quantize_module_linears(ref_b2, weights, norms, device=device)
         ref_b2_fn = torch.compile(
-            lambda h, c, s, gi: h.copy_(ref_b2(h, c, s, gi)),
+            ref_b2,
             options=_build_dense_compile_options(None),
         )
         rh_b2 = full_h_b2.clone().to(device)
@@ -632,7 +632,7 @@ def check_dense_batched_and_standalone(
     )
     parallelize_attention_module(sa_mod, mesh, sparse=False)
     cap_sa = FunctionalTargetCapturePass()
-    sa_opts = compile_options(ffn=True, attention_output=True)
+    sa_opts = compile_options(attention_output=True)
     compiled_sa = torch.compile(sa_mod, options=cap_sa.wrap_options(sa_opts))
     torch.manual_seed(1404)
     sa_h = torch.randn(1, seq, LIVE_HIDDEN, dtype=torch.bfloat16)

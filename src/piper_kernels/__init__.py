@@ -28,7 +28,6 @@ def compile_options(
     options: Mapping[str, object] | None = None,
     *,
     linear: bool = True,
-    ffn: bool = False,
     attention: bool = False,
     attention_output: bool = False,
     residual_updates: bool = False,
@@ -46,9 +45,6 @@ def compile_options(
         linear: Share quantized linear input preparation, fold exclusive
             ``tanh``-GELU linear inputs, and hoist ConvRot INT8 preparation
             ahead of sequence all-gathers.
-        ffn: Fuse ConvRot INT8, NVFP4, and ConvRot NVFP4 SwiGLU and
-            ``tanh``-GELU FFNs (including indexed gated updates and copy-back
-            in-place residual adds).
         attention: Fuse ConvRot INT8 dense Piper Q/K/V projections, ConvRot
             INT8 sparse Piper Q/K/V/output/distributed blocks, and NVFP4 /
             ConvRot NVFP4 sparse Piper Q/K/V/output blocks.
@@ -74,7 +70,6 @@ def compile_options(
     return build_compile_options(
         options,
         linear=linear,
-        ffn=ffn,
         attention=attention,
         attention_output=attention_output,
         residual_updates=residual_updates,
