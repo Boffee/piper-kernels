@@ -56,7 +56,7 @@ class _CompileConfig:
     active_slots_hint: int
     hidden_size: int
     intermediate_size: int
-    up_gate_out: int
+    gate_up_out: int
     group_size: int
     activation: _ActivationConfig
     high_first: bool
@@ -403,7 +403,7 @@ def _compile_int8_prefill(
         )
     )
     for key, out_ty, out_f, in_f, gather_free in (
-        ("int8_grouped_up", cfg.out_ty, cfg.up_gate_out, cfg.hidden_size, True),
+        ("int8_grouped_up", cfg.out_ty, cfg.gate_up_out, cfg.hidden_size, True),
         ("int8_grouped_down", "*fp32", cfg.hidden_size, cfg.intermediate_size, False),
     ):
         seed = rdna4_int8_accumulator_seed(
@@ -480,7 +480,7 @@ def _compile_nvfp4_prefill(
     compiled = _compile_prefill_utilities(
         cfg, gather_ty=cfg.active_ty, is_int8=False, block_m=sched.block_m
     )
-    up_div16 = _nvfp4_div16_ints(cfg.up_gate_out, cfg.hidden_size)
+    up_div16 = _nvfp4_div16_ints(cfg.gate_up_out, cfg.hidden_size)
     down_div16 = _nvfp4_div16_ints(cfg.hidden_size, cfg.intermediate_size)
     up_kernel = _compile_grouped(up_div16)
     if down_div16 == up_div16:
@@ -548,7 +548,7 @@ def _compile_nvfp4_w4a4_prefill(
     }
     gemm_opts: dict[str, object] = {"num_warps": sched.num_warps, "num_stages": sched.num_stages}
     for key, out_ty, out_f, in_f in (
-        ("nvfp4_w4a4_grouped_up", cfg.out_ty, cfg.up_gate_out, cfg.hidden_size),
+        ("nvfp4_w4a4_grouped_up", cfg.out_ty, cfg.gate_up_out, cfg.hidden_size),
         ("nvfp4_w4a4_grouped_down", "*fp32", cfg.hidden_size, cfg.intermediate_size),
     ):
         compiled[key] = _compile_kernel(
@@ -600,7 +600,7 @@ def _compile_int8_decode(
             False,
             cfg.is_splitk,
             "*i32" if cfg.is_splitk else cfg.out_ty,
-            cfg.up_gate_out,
+            cfg.gate_up_out,
             cfg.hidden_size,
         ),
         ("int8_matmul_down", True, True, "*i32", cfg.hidden_size, cfg.intermediate_size),
@@ -722,7 +722,7 @@ def _compile_nvfp4_decode(
     }
     compiled: dict[str, triton.compiler.CompiledKernel] = {}
     for key, per_expert, is_splitk, out_f, in_f in (
-        ("nvfp4_gemv_up", False, cfg.is_splitk, cfg.up_gate_out, cfg.hidden_size),
+        ("nvfp4_gemv_up", False, cfg.is_splitk, cfg.gate_up_out, cfg.hidden_size),
         ("nvfp4_gemv_down", True, True, cfg.hidden_size, cfg.intermediate_size),
     ):
         compiled[key] = _compile_kernel(
@@ -751,7 +751,7 @@ def _trellis_stream_meta(cfg: _CompileConfig) -> tuple[int, bool, int, int]:
     if cfg.variable_rows:
         return tile_steps, per_slot_2d, 1, 1
     layout = default_layout_for_block_size(cfg.block_size, cfg.bytes_per_block)
-    up_slot = cfg.up_gate_out * (cfg.hidden_size // cfg.block_size) * layout.bytes_per_block
+    up_slot = cfg.gate_up_out * (cfg.hidden_size // cfg.block_size) * layout.bytes_per_block
     dn_slot = cfg.hidden_size * (cfg.intermediate_size // cfg.block_size) * layout.bytes_per_block
     return tile_steps, per_slot_2d, up_slot, dn_slot
 
@@ -814,7 +814,7 @@ def _compile_trellis_prefill(
             fallback_block_m=int8_sched.block_m,
             hidden_size=cfg.hidden_size,
             intermediate_size=cfg.intermediate_size,
-            up_gate_out=cfg.up_gate_out,
+            gate_up_out=cfg.gate_up_out,
             up_block_size=cfg.block_size,
             down_block_size=cfg.block_size,
             up_bytes_per_block=0 if cfg.variable_rows else layout.bytes_per_block,
@@ -842,7 +842,7 @@ def _compile_trellis_prefill(
             compiled["trellis_gluon_w8a8_up"] = _amd_gluon.compile_moe_gluon_w8a8(
                 cfg.target,
                 schedule=gluon_plan.up_schedule,
-                out_features=cfg.up_gate_out,
+                out_features=cfg.gate_up_out,
                 input_features=cfg.hidden_size,
                 block_size=cfg.block_size,
                 layout=layout,
@@ -888,7 +888,7 @@ def _compile_trellis_prefill(
             fallback_block_m=int8_sched.block_m,
             hidden_size=cfg.hidden_size,
             intermediate_size=cfg.intermediate_size,
-            up_gate_out=cfg.up_gate_out,
+            gate_up_out=cfg.gate_up_out,
             up_block_size=cfg.block_size,
             down_block_size=cfg.block_size,
             up_bytes_per_block=0 if cfg.variable_rows else layout.bytes_per_block,
@@ -1025,7 +1025,7 @@ def _compile_trellis_decode(
             num_pairs=num_pairs,
             expected_slots=expected_slots,
             logical_dtype=cfg.logical_dtype,
-            out_features=cfg.up_gate_out,
+            out_features=cfg.gate_up_out,
             in_features=cfg.hidden_size,
             block_size=cfg.block_size,
             bytes_per_block=int8_bpb,
@@ -1158,7 +1158,7 @@ def _compile_sm12x_trellis_decode(
         num_pairs=num_pairs,
         expected_slots=expected_slots,
         logical_dtype=cfg.logical_dtype,
-        out_features=cfg.up_gate_out,
+        out_features=cfg.gate_up_out,
         in_features=cfg.hidden_size,
         block_size=cfg.block_size,
         bytes_per_block=bpb,
@@ -1297,7 +1297,7 @@ def _dispatch_compile(cfg: _CompileConfig) -> dict[str, triton.compiler.Compiled
         is_int8=has_int8_backend,
         hidden_size=cfg.hidden_size,
         intermediate_size=cfg.intermediate_size,
-        up_gate_out=cfg.up_gate_out,
+        gate_up_out=cfg.gate_up_out,
         logical_elem_bytes=cfg.logical_dtype.itemsize,
         group_size=cfg.group_size,
         is_nvfp4_w4a4=is_nvfp4_w4a4,
@@ -1428,7 +1428,7 @@ def compile_moe_kernels(  # noqa: PLR0913 - public offline compile contract
             active_slots_hint=active_slots_hint,
             hidden_size=hidden_size,
             intermediate_size=intermediate_size,
-            up_gate_out=intermediate_size * (2 if activation.is_gated else 1),
+            gate_up_out=intermediate_size * (2 if activation.is_gated else 1),
             group_size=group_size,
             activation=activation,
             high_first=high_first,

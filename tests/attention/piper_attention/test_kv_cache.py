@@ -371,13 +371,13 @@ def _build_shared_arena_moe_and_kv(
         dn_sc,
         logical_dtype=torch.bfloat16,
         group_size=64,
-        up_gate_block_scales=up_bs_t,
+        gate_up_block_scales=up_bs_t,
         down_block_scales=dn_bs_t,
-        up_gate_row_offsets=up_ro,
+        gate_up_row_offsets=up_ro,
         down_row_offsets=dn_ro,
-        up_gate_slot_offsets=up_so,
+        gate_up_slot_offsets=up_so,
         down_slot_offsets=dn_so,
-        up_gate_block_size=up_bs,
+        gate_up_block_size=up_bs,
         down_block_size=dn_bs,
     )
     pool = PiperKVChunkPool.from_tensors(

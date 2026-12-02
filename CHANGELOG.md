@@ -69,6 +69,13 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- **Breaking:** Renamed `piper_kernels.moe` weight storage fields, constructor arguments,
+  and `piper_kernels::moe_ffn` / `piper_kernels::moe_ffn_` schema parameters from
+  `up_gate_*` (`up_gate_qdata`, `up_gate_scale`, `up_gate_global_scale`,
+  `up_gate_block_scales`, `up_gate_row_offsets`, `up_gate_slot_offsets`,
+  `up_gate_block_size`, `up_gate_hp`) to `gate_up_*` to match the default `[gate | up]`
+  layout (`up_first=False`) shared with `piper_kernels.ffn` and `piper_kernels.linear`.
+
 - **Breaking:** Removed the legacy FX FFN rewrite package `piper_kernels.fusions.ffn` and
   the `ffn` flag from `piper_kernels.compile_options(...)`. Call `piper_kernels.ffn.ffn`
   directly with fused `gate_up_weight` (and optional `residual`/`out=residual` arguments)
