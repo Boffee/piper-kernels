@@ -18,6 +18,7 @@ from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.gguf import triton as gguf_backend
 from piper_kernels.stochastic_quantization.triton import stochastic_round_to_int
 from piper_kernels.weights.convrot import triton as convrot_backend
+from piper_kernels.weights.convrot.triton import rotate_hadamard_groups
 
 from ._packing import fused_preparation_chunks
 
@@ -697,6 +698,361 @@ def quantize_input(
             static_scale_ptr=input_scale,
             num_warps=num_warps,
         )
+
+
+_FUSED_NORM_SINGLE_PASS_MAX_WIDTH = 8192
+_FUSED_NORM_TWO_PASS_BLOCK_K = 2048
+
+
+@triton.jit
+def _load_and_update_residual(
+    x_ptr,
+    res_ptr,
+    x_row_off,
+    r_row_off,
+    offs_i64,
+    mask,
+    has_residual: tl.constexpr,
+):
+    vals = tl.load(x_ptr + x_row_off + offs_i64, mask=mask, other=0.0).to(tl.float32)
+    if has_residual:
+        r_vals = tl.load(res_ptr + r_row_off + offs_i64, mask=mask, other=0.0).to(tl.float32)
+        h_vals = (vals + r_vals).to(res_ptr.dtype.element_ty)
+        tl.store(res_ptr + r_row_off + offs_i64, h_vals, mask=mask)
+        vals = h_vals.to(tl.float32)
+    return vals
+
+
+@triton.jit
+def _apply_norm_scale_gate(
+    vals,
+    w_ptr,
+    gate_ptr,
+    g_row_off,
+    offs_i64,
+    sw,
+    mask,
+    weight_offset,
+    has_norm_weight: tl.constexpr,
+    has_norm_weight_offset: tl.constexpr,
+    has_norm_gate: tl.constexpr,
+    gate_is_sigmoid: tl.constexpr,
+):
+    if has_norm_weight:
+        w_vals = tl.load(w_ptr + offs_i64 * sw, mask=mask, other=0.0).to(tl.float32)
+        if has_norm_weight_offset:
+            w_vals = w_vals + weight_offset
+        vals = vals * w_vals
+    if has_norm_gate:
+        g_vals = tl.load(gate_ptr + g_row_off + offs_i64, mask=mask, other=0.0).to(tl.float32)
+        g_act = tl.sigmoid(g_vals) if gate_is_sigmoid else (g_vals * tl.sigmoid(g_vals))
+        vals = vals * g_act
+    return tl.where(mask, vals, 0.0)
+
+
+@triton.jit
+def _rms_norm_rotate_quantize_two_pass(
+    x_ptr,
+    res_ptr,
+    w_ptr,
+    gate_ptr,
+    q_ptr,
+    scale_ptr,
+    static_scale_ptr,
+    row,
+    row_width,
+    x_row_off,
+    r_row_off,
+    g_row_off,
+    out_row_off,
+    sw,
+    eps,
+    weight_offset,
+    group_size: tl.constexpr,
+    has_residual: tl.constexpr,
+    has_rms_norm: tl.constexpr,
+    has_norm_weight: tl.constexpr,
+    has_norm_weight_offset: tl.constexpr,
+    has_norm_gate: tl.constexpr,
+    gate_is_sigmoid: tl.constexpr,
+    has_static_scale: tl.constexpr,
+    block_k: tl.constexpr,
+    accelerator_backend: tl.constexpr,
+    reciprocal_scale: tl.constexpr,
+):
+    # Linearity of Hadamard rotation lets Pass 1 measure the unnormalized rotated row maximum
+    # alongside sum_sq, then scale by inv_rms once before Pass 2 quantizes.
+    sum_sq = tl.full((), 0.0, dtype=tl.float32)
+    row_amax = tl.full((), 0.0, dtype=tl.float32)
+    chunk_offsets = tl.arange(0, block_k)
+    for chunk_start in range(0, row_width, block_k):
+        offs = chunk_start + chunk_offsets
+        offs_i64 = offs.to(tl.int64)
+        mask = offs < row_width
+        vals = _load_and_update_residual(
+            x_ptr, res_ptr, x_row_off, r_row_off, offs_i64, mask, has_residual
+        )
+        if has_rms_norm:
+            sum_sq += tl.sum(vals * vals, axis=0)
+        if not has_static_scale:
+            y_vals = (
+                _apply_norm_scale_gate(
+                    vals,
+                    w_ptr,
+                    gate_ptr,
+                    g_row_off,
+                    offs_i64,
+                    sw,
+                    mask,
+                    weight_offset,
+                    has_norm_weight,
+                    has_norm_weight_offset,
+                    has_norm_gate,
+                    gate_is_sigmoid,
+                )
+                if has_rms_norm
+                else tl.where(mask, vals, 0.0)
+            )
+            rot = rotate_hadamard_groups(y_vals, block_k, group_size, normalize=True)
+            row_amax = tl.maximum(row_amax, tl.max(tl.abs(rot), axis=0))
+
+    inv_rms = (
+        tl.rsqrt(sum_sq / row_width + eps) if has_rms_norm else tl.full((), 1.0, dtype=tl.float32)
+    )
+    if has_static_scale:
+        scale = tl.load(static_scale_ptr)
+    else:
+        scale = tl.maximum(int8_scale_from_max(row_amax * inv_rms, reciprocal_scale), 1e-30)
+    tl.store(scale_ptr + row, scale)
+
+    src_ptr = res_ptr if has_residual else x_ptr
+    src_row_off = r_row_off if has_residual else x_row_off
+    for chunk_start in range(0, row_width, block_k):
+        offs = chunk_start + chunk_offsets
+        offs_i64 = offs.to(tl.int64)
+        mask = offs < row_width
+        vals = tl.load(src_ptr + src_row_off + offs_i64, mask=mask, other=0.0).to(tl.float32)
+        if has_rms_norm:
+            vals = _apply_norm_scale_gate(
+                vals * inv_rms,
+                w_ptr,
+                gate_ptr,
+                g_row_off,
+                offs_i64,
+                sw,
+                mask,
+                weight_offset,
+                has_norm_weight,
+                has_norm_weight_offset,
+                has_norm_gate,
+                gate_is_sigmoid,
+            )
+        else:
+            vals = tl.where(mask, vals, 0.0)
+        rot = rotate_hadamard_groups(vals, block_k, group_size, normalize=True)
+        quantized = _quantize_int8(rot, scale, accelerator_backend)
+        tl.store(q_ptr + out_row_off + offs_i64, quantized, mask=mask)
+
+
+@triton.jit(do_not_specialize=["rows"])
+def rms_norm_rotate_quantize_rows_kernel(
+    x_ptr,
+    res_ptr,
+    w_ptr,
+    gate_ptr,
+    q_ptr,
+    scale_ptr,
+    static_scale_ptr,
+    rows,
+    row_width,
+    sx_row,
+    sr_row,
+    sw,
+    sg_row,
+    eps,
+    weight_offset,
+    group_size: tl.constexpr,
+    has_residual: tl.constexpr,
+    has_rms_norm: tl.constexpr,
+    has_norm_weight: tl.constexpr,
+    has_norm_weight_offset: tl.constexpr,
+    has_norm_gate: tl.constexpr,
+    gate_is_sigmoid: tl.constexpr,
+    has_static_scale: tl.constexpr,
+    single_pass: tl.constexpr,
+    block_k: tl.constexpr,
+    accelerator_backend: tl.constexpr,
+    reciprocal_scale: tl.constexpr = False,
+):
+    """Fuse optional in-place residual add, generalized RMSNorm, ConvRot, and INT8 quantize."""
+    row = tl.program_id(0).to(tl.int64)
+    if row >= rows:
+        return
+    width_i64 = row_width.to(tl.int64)
+    x_row_off = row * sx_row.to(tl.int64)
+    r_row_off = row * sr_row.to(tl.int64)
+    g_row_off = row * sg_row.to(tl.int64)
+    out_row_off = row * width_i64
+
+    if single_pass:
+        offs = tl.arange(0, block_k)
+        offs_i64 = offs.to(tl.int64)
+        mask = offs < row_width
+        vals = _load_and_update_residual(
+            x_ptr, res_ptr, x_row_off, r_row_off, offs_i64, mask, has_residual
+        )
+        if has_rms_norm:
+            inv_rms = tl.rsqrt(tl.sum(vals * vals, axis=0) / row_width + eps)
+            vals = _apply_norm_scale_gate(
+                vals * inv_rms,
+                w_ptr,
+                gate_ptr,
+                g_row_off,
+                offs_i64,
+                sw,
+                mask,
+                weight_offset,
+                has_norm_weight,
+                has_norm_weight_offset,
+                has_norm_gate,
+                gate_is_sigmoid,
+            )
+        else:
+            vals = tl.where(mask, vals, 0.0)
+        rotated = rotate_hadamard_groups(vals, block_k, group_size, normalize=True)
+        if has_static_scale:
+            scale = tl.load(static_scale_ptr)
+        else:
+            row_amax = tl.max(tl.abs(rotated), axis=0)
+            scale = tl.maximum(int8_scale_from_max(row_amax, reciprocal_scale), 1e-30)
+        quantized = _quantize_int8(rotated, scale, accelerator_backend)
+        tl.store(q_ptr + out_row_off + offs_i64, quantized, mask=mask)
+        tl.store(scale_ptr + row, scale)
+        return
+
+    _rms_norm_rotate_quantize_two_pass(
+        x_ptr,
+        res_ptr,
+        w_ptr,
+        gate_ptr,
+        q_ptr,
+        scale_ptr,
+        static_scale_ptr,
+        row,
+        row_width,
+        x_row_off,
+        r_row_off,
+        g_row_off,
+        out_row_off,
+        sw,
+        eps,
+        weight_offset,
+        group_size=group_size,
+        has_residual=has_residual,
+        has_rms_norm=has_rms_norm,
+        has_norm_weight=has_norm_weight,
+        has_norm_weight_offset=has_norm_weight_offset,
+        has_norm_gate=has_norm_gate,
+        gate_is_sigmoid=gate_is_sigmoid,
+        has_static_scale=has_static_scale,
+        block_k=block_k,
+        accelerator_backend=accelerator_backend,
+        reciprocal_scale=reciprocal_scale,
+    )
+
+
+def rms_norm_rotate_quantize_input(
+    input_2d: torch.Tensor,
+    group_size: int,
+    *,
+    residual_2d: torch.Tensor | None = None,
+    has_rms_norm: bool = True,
+    norm_weight: torch.Tensor | None = None,
+    norm_eps: float = 1e-6,
+    norm_weight_offset: float = 0.0,
+    norm_gate_2d: torch.Tensor | None = None,
+    norm_gate_type: str = "silu",
+    input_scale: torch.Tensor | None = None,
+    target: AcceleratorTarget | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Launch fused (residual_add +) rms_norm + ConvRot + INT8 quantization on GPU."""
+    resolved = AcceleratorTarget.from_device(input_2d.device) if target is None else target
+    rows, row_width = input_2d.shape
+    q_out = torch.empty((rows, row_width), device=input_2d.device, dtype=torch.int8)
+    scale_out = torch.empty((rows,), device=input_2d.device, dtype=torch.float32)
+    if isinstance(rows, int) and rows == 0:
+        return q_out, scale_out
+
+    row_width_int = int(row_width)
+    single_pass = row_width_int <= _FUSED_NORM_SINGLE_PASS_MAX_WIDTH
+    if single_pass:
+        block_k = max(group_size, triton.next_power_of_2(row_width_int))
+        if block_k <= 256:
+            num_warps = 2
+        elif block_k <= 1024:
+            num_warps = 4
+        elif block_k <= 4096:
+            num_warps = 8
+        else:
+            num_warps = 16
+    else:
+        block_k = _FUSED_NORM_TWO_PASS_BLOCK_K
+        num_warps = 8
+
+    has_residual = residual_2d is not None
+    has_norm_weight = has_rms_norm and norm_weight is not None
+    has_norm_weight_offset = has_norm_weight and (
+        torch.compiler.is_compiling()
+        or isinstance(norm_weight_offset, torch.SymFloat)
+        or norm_weight_offset != 0.0
+    )
+    has_norm_gate = has_rms_norm and norm_gate_2d is not None
+    has_static_scale = input_scale is not None
+
+    # Pass already-mutated q_out for unused residual and scale_out for unused static_scale so
+    # Dynamo never falsely marks read-only inputs as mutated.
+    res_arg = residual_2d if residual_2d is not None else q_out
+    w_arg = norm_weight if norm_weight is not None else input_2d
+    g_arg = norm_gate_2d if norm_gate_2d is not None else input_2d
+    static_arg = input_scale if input_scale is not None else scale_out
+
+    sx_row = input_2d.stride(0)
+    sr_row = residual_2d.stride(0) if residual_2d is not None else row_width_int
+    sw = norm_weight.stride(0) if norm_weight is not None else 0
+    sg_row = norm_gate_2d.stride(0) if norm_gate_2d is not None else row_width_int
+
+    with device_context(input_2d.device):
+        rms_norm_rotate_quantize_rows_kernel[(rows,)](
+            input_2d,
+            res_arg,
+            w_arg,
+            g_arg,
+            q_out,
+            scale_out,
+            static_arg,
+            rows,
+            row_width_int,
+            sx_row,
+            sr_row,
+            sw,
+            sg_row,
+            norm_eps,
+            norm_weight_offset,
+            group_size=group_size,
+            has_residual=has_residual,
+            has_rms_norm=has_rms_norm,
+            has_norm_weight=has_norm_weight,
+            has_norm_weight_offset=has_norm_weight_offset,
+            has_norm_gate=has_norm_gate,
+            gate_is_sigmoid=norm_gate_type == "sigmoid",
+            has_static_scale=has_static_scale,
+            single_pass=single_pass,
+            block_k=block_k,
+            accelerator_backend=resolved.backend,
+            reciprocal_scale=resolved.is_amd_hip,
+            num_warps=num_warps,
+        )
+    return q_out, scale_out
 
 
 @triton.jit

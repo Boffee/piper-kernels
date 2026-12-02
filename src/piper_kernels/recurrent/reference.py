@@ -198,8 +198,9 @@ def rms_norm_reference(
     gate_type: NormGateType = "silu",
     eps: float = 1e-6,
     weight_offset: float = 0.0,
+    residual: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Portable FP32-accumulated reference for plain and gated RMSNorm."""
+    """Portable FP32-accumulated reference for plain, gated, and residual-add RMSNorm."""
     with _autocast_disabled(x.device):
         if x.numel() == 0:
             out = x.to(torch.float32) * 0.0
@@ -209,7 +210,12 @@ def rms_norm_reference(
                 out = out + gate.to(torch.float32) * 0.0
             return out.to(x.dtype)
 
-        x_f32 = x.to(torch.float32)
+        if residual is not None:
+            updated = (residual.to(torch.float32) + x.to(torch.float32)).to(residual.dtype)
+            residual.copy_(updated)
+            x_f32 = updated.to(torch.float32)
+        else:
+            x_f32 = x.to(torch.float32)
         inv_rms = torch.rsqrt(x_f32.pow(2).mean(dim=-1, keepdim=True) + eps)
         out = x_f32 * inv_rms
         if weight is not None:

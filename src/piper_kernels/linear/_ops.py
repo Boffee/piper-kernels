@@ -32,8 +32,11 @@ from ._storage import same_tensor_storage
 
 if TYPE_CHECKING:
     from piper_kernels.moe._functional import MoEWeights
+    from piper_kernels.recurrent.reference import NormGateType
     from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
     from piper_kernels.weights.convrot.trellis import ConvRotTrellisTensor
+
+_VALID_NORM_GATE_TYPES = frozenset({"silu", "sigmoid"})
 
 type PreparedInputFormat = Literal[
     "dense",
@@ -79,6 +82,159 @@ class PreparedInput:
     scale: torch.Tensor | None = None
     group_size: int = 0
     input_scale_source: torch.Tensor | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _NormSpec:
+    """Validated optional residual-add and RMSNorm specification for input preparation."""
+
+    residual: torch.Tensor | None
+    has_rms_norm: bool
+    weight: torch.Tensor | None
+    eps: float
+    weight_offset: float
+    gate: torch.Tensor | None
+    gate_type: NormGateType
+
+
+def _check_norm_options(
+    *,
+    activation_fn: InputActivation | None,
+    up_first: bool,
+    residual: torch.Tensor | None,
+    norm_weight: torch.Tensor | None,
+    norm_eps: float | None,
+    norm_weight_offset: float | None,
+    norm_gate: torch.Tensor | None,
+    norm_gate_type: str,
+) -> tuple[bool, bool]:
+    if norm_gate_type not in _VALID_NORM_GATE_TYPES:
+        raise ValueError(
+            f"norm_gate_type must be one of {sorted(_VALID_NORM_GATE_TYPES)}, "
+            f"got {norm_gate_type!r}"
+        )
+    has_rms_norm = any(
+        arg is not None for arg in (norm_weight, norm_eps, norm_weight_offset, norm_gate)
+    )
+    has_any = has_rms_norm or residual is not None
+    if not has_any:
+        return False, False
+    if activation_fn is not None or up_first:
+        raise ValueError("Cannot combine residual or norm_* options with activation_fn or up_first")
+    for name, tensor in (
+        ("residual", residual),
+        ("norm_weight", norm_weight),
+        ("norm_gate", norm_gate),
+    ):
+        if tensor is not None and (
+            not isinstance(tensor, torch.Tensor) or isinstance(tensor, QuantizedWeight)
+        ):
+            raise TypeError(f"{name} must be a dense torch.Tensor, got {type(tensor).__name__}")
+    return True, has_rms_norm
+
+
+def _parse_norm_spec(
+    input: torch.Tensor,  # noqa: A002
+    *,
+    has_rms_norm: bool,
+    residual: torch.Tensor | None,
+    norm_weight: torch.Tensor | None,
+    norm_eps: float | None,
+    norm_weight_offset: float | None,
+    norm_gate: torch.Tensor | None,
+    norm_gate_type: NormGateType,
+    reject_autograd: bool,
+    operator: str,
+) -> _NormSpec:
+    from piper_kernels.recurrent import _ops as recurrent_ops  # noqa: PLC0415
+
+    if has_rms_norm:
+        resolved_eps, resolved_offset = recurrent_ops._validate_rms_norm(
+            input,
+            norm_weight,
+            norm_gate,
+            norm_gate_type,
+            norm_eps,
+            norm_weight_offset,
+            residual,
+        )
+    else:
+        assert residual is not None
+        if input.dtype not in (torch.float16, torch.bfloat16, torch.float32):
+            raise ValueError(
+                f"residual add requires float16, bfloat16, or float32 input, got {input.dtype}"
+            )
+        recurrent_ops._validate_rms_norm_residual(residual, x=input)
+        resolved_eps = 1e-6
+        resolved_offset = 0.0
+    if reject_autograd or residual is not None:
+        recurrent_ops._reject_autograd(input, norm_weight, norm_gate, residual, operator=operator)
+    return _NormSpec(
+        residual=residual,
+        has_rms_norm=has_rms_norm,
+        weight=norm_weight,
+        eps=resolved_eps,
+        weight_offset=resolved_offset,
+        gate=norm_gate,
+        gate_type=norm_gate_type,
+    )
+
+
+def _can_view_2d(tensor: torch.Tensor) -> bool:
+    """Return whether ``tensor`` is zero-copy 2-D-viewable with unit last stride."""
+    if tensor.ndim < 1 or tensor.stride(-1) != 1:
+        return False
+    if tensor.ndim <= 2 or tensor.is_contiguous():
+        return True
+    prev_stride: int | torch.SymInt | None = None
+    for dim, stride in zip(tensor.shape[:-1], tensor.stride()[:-1], strict=True):
+        if not isinstance(dim, torch.SymInt) and dim == 1:
+            continue
+        if prev_stride is not None and prev_stride != dim * stride:
+            return False
+        prev_stride = stride
+    return True
+
+
+def _as_2d_view(
+    tensor: torch.Tensor,
+    rows: int | torch.SymInt,
+    width: int | torch.SymInt,
+) -> torch.Tensor:
+    if tensor.ndim == 2:
+        return tensor
+    if tensor.ndim == 1:
+        return tensor.unsqueeze(0)
+    return tensor.view(rows, width)
+
+
+def _apply_norm_or_residual_fallback(
+    input: torch.Tensor,  # noqa: A002
+    norm_spec: _NormSpec,
+) -> torch.Tensor:
+    if norm_spec.has_rms_norm:
+        from piper_kernels.recurrent import _ops as recurrent_ops  # noqa: PLC0415
+
+        with _autocast_disabled(input.device):
+            return recurrent_ops.rms_norm(
+                input,
+                norm_spec.weight,
+                gate=norm_spec.gate,
+                gate_type=norm_spec.gate_type,
+                eps=norm_spec.eps,
+                weight_offset=norm_spec.weight_offset,
+                residual=norm_spec.residual,
+            )
+    residual = norm_spec.residual
+    assert residual is not None
+    if input.device.type == "meta" or (
+        not isinstance(input.numel(), torch.SymInt) and input.numel() == 0
+    ):
+        return torch.empty(input.shape, dtype=input.dtype, device=input.device)
+    with _autocast_disabled(input.device):
+        updated = (residual.to(torch.float32) + input.to(torch.float32)).to(residual.dtype)
+        residual.copy_(updated)
+        return updated
 
 
 def _autocast_disabled(device: torch.device) -> AbstractContextManager[object]:
@@ -200,6 +356,90 @@ def _prepare_dense_activation(
     )
 
 
+def _try_fused_convrot_int8_norm(
+    input: torch.Tensor,  # noqa: A002
+    *,
+    logical_dtype: torch.dtype,
+    leading_shape: tuple[int | torch.SymInt, ...],
+    in_features: int | torch.SymInt,
+    rows: int | torch.SymInt,
+    group_size: int,
+    input_scale_source: torch.Tensor | None,
+    norm_spec: _NormSpec,
+) -> PreparedInput | None:
+    is_compiling = torch.compiler.is_compiling()
+    is_standalone_fake = (not is_compiling) and _in_fake_mode()
+    triton_ok = (
+        input.device.type == "cuda"
+        and not is_standalone_fake
+        and not isinstance(in_features, torch.SymInt)
+        and _can_view_2d(input)
+        and (norm_spec.residual is None or _can_view_2d(norm_spec.residual))
+        and (norm_spec.gate is None or _can_view_2d(norm_spec.gate))
+    )
+    if triton_ok and not is_compiling:
+        read_tensors = tuple(
+            t
+            for t in (input, norm_spec.weight, norm_spec.gate, input_scale_source)
+            if t is not None
+        )
+        if any(t.is_neg() or t.is_conj() for t in read_tensors):
+            triton_ok = False
+    if not (triton_ok and (is_compiling or runtime.supports_device(input.device))):
+        return None
+    try:
+        from piper_kernels.weights.convrot.int8 import triton as int8_triton  # noqa: PLC0415
+    except ModuleNotFoundError as error:
+        if error.name != "triton":
+            raise
+        return None
+
+    inp = torch.resolve_neg(torch.resolve_conj(input)) if is_compiling else input
+    n_weight = (
+        torch.resolve_neg(torch.resolve_conj(norm_spec.weight))
+        if is_compiling and norm_spec.weight is not None
+        else norm_spec.weight
+    )
+    n_gate = (
+        torch.resolve_neg(torch.resolve_conj(norm_spec.gate))
+        if is_compiling and norm_spec.gate is not None
+        else norm_spec.gate
+    )
+    static_scale = (
+        torch.resolve_neg(torch.resolve_conj(input_scale_source))
+        if is_compiling and input_scale_source is not None
+        else input_scale_source
+    )
+    inp_2d = _as_2d_view(inp, rows, in_features)
+    res_2d = (
+        None if norm_spec.residual is None else _as_2d_view(norm_spec.residual, rows, in_features)
+    )
+    gate_2d = None if n_gate is None else _as_2d_view(n_gate, rows, in_features)
+    with _autocast_disabled(input.device):
+        q_2d, s_1d = int8_triton.rms_norm_rotate_quantize_input(
+            inp_2d,
+            group_size,
+            residual_2d=res_2d,
+            has_rms_norm=norm_spec.has_rms_norm,
+            norm_weight=n_weight,
+            norm_eps=norm_spec.eps,
+            norm_weight_offset=norm_spec.weight_offset,
+            norm_gate_2d=gate_2d,
+            norm_gate_type=norm_spec.gate_type,
+            input_scale=static_scale,
+        )
+    return PreparedInput(
+        format="convrot_int8",
+        data=q_2d.view((*leading_shape, in_features)),
+        logical_dtype=logical_dtype,
+        leading_shape=leading_shape,
+        in_features=in_features,
+        scale=s_1d.view(leading_shape),
+        group_size=group_size,
+        input_scale_source=input_scale_source,
+    )
+
+
 def _prepare_convrot_int8(
     input: torch.Tensor,  # noqa: A002
     *,
@@ -210,12 +450,46 @@ def _prepare_convrot_int8(
     activation_fn: InputActivation | None = None,
     input_scale_source: torch.Tensor | None = None,
     up_first: bool = False,
+    norm_spec: _NormSpec | None = None,
 ) -> PreparedInput:
+    if norm_spec is not None:
+        rows = math.prod(leading_shape)
+        if (
+            input.device.type == "meta"
+            or (not isinstance(rows, torch.SymInt) and rows == 0)
+            or (not isinstance(in_features, torch.SymInt) and in_features == 0)
+        ):
+            return PreparedInput(
+                format="convrot_int8",
+                data=input.new_empty((*leading_shape, in_features), dtype=torch.int8),
+                logical_dtype=logical_dtype,
+                leading_shape=leading_shape,
+                in_features=in_features,
+                scale=input.new_empty(leading_shape, dtype=torch.float32),
+                group_size=group_size,
+                input_scale_source=input_scale_source,
+            )
+        fused = _try_fused_convrot_int8_norm(
+            input,
+            logical_dtype=logical_dtype,
+            leading_shape=leading_shape,
+            in_features=in_features,
+            rows=rows,
+            group_size=group_size,
+            input_scale_source=input_scale_source,
+            norm_spec=norm_spec,
+        )
+        if fused is not None:
+            return fused
+        source = _apply_norm_or_residual_fallback(input, norm_spec)
+    else:
+        source = input
+
     from piper_kernels.linear.convrot.int8 import _ops as int8_ops  # noqa: PLC0415
 
-    with _autocast_disabled(input.device):
+    with _autocast_disabled(source.device):
         qdata, row_scales = int8_ops.prepare_input(
-            input,
+            source,
             group_size,
             activation_fn,
             input_scale_source,
@@ -233,57 +507,16 @@ def _prepare_convrot_int8(
     )
 
 
-def _prepare_moe_weights_input(
+def _prepare_moe_convrot_rotated(
     input: torch.Tensor,  # noqa: A002
     weights: MoEWeights,
     *,
-    activation_fn: InputActivation | None,
-    up_first: bool,
+    leading_shape: tuple[int | torch.SymInt, ...],
+    rows: int | torch.SymInt,
+    is_empty: bool,
+    norm_spec: _NormSpec | None,
 ) -> PreparedInput:
-    if activation_fn is not None:
-        raise ValueError("MoE input preparation does not support activation_fn")
-    if up_first:
-        raise ValueError("MoE input preparation does not support up_first=True")
-    if input.ndim < 2 or input.shape[-1] != weights.hidden_size:
-        raise ValueError(
-            f"MoE input must have shape [..., {weights.hidden_size}], got {tuple(input.shape)}"
-        )
-    if input.dtype is not weights.logical_dtype:
-        raise ValueError(
-            f"MoE input dtype {input.dtype} must match weight logical_dtype {weights.logical_dtype}"
-        )
-    if input.device != weights.device:
-        raise ValueError(f"MoE input device {input.device} must match weights on {weights.device}")
-    if torch.is_grad_enabled() and input.requires_grad:
-        raise RuntimeError("MoE FFN is inference-only and does not support gradients on input")
-
-    leading_shape = tuple(input.shape[:-1])
     hidden_size = weights.hidden_size
-    rows = math.prod(leading_shape)
-    is_empty = isinstance(rows, int) and rows == 0
-    is_int8 = weights.weight_format == "convrot_int8" or weights._supports_trellis_int8_prep(
-        input.device
-    )
-    resolved = input.resolve_neg().resolve_conj().contiguous()
-    if is_int8:
-        if is_empty:
-            return PreparedInput(
-                format="convrot_int8",
-                data=input.new_empty((*leading_shape, hidden_size), dtype=torch.int8),
-                logical_dtype=weights.logical_dtype,
-                leading_shape=leading_shape,
-                in_features=hidden_size,
-                scale=input.new_empty(leading_shape, dtype=torch.float32),
-                group_size=weights.group_size,
-            )
-        return _prepare_convrot_int8(
-            resolved,
-            logical_dtype=weights.logical_dtype,
-            leading_shape=leading_shape,
-            in_features=hidden_size,
-            group_size=weights.group_size,
-        )
-
     if is_empty:
         return PreparedInput(
             format="convrot_rotated",
@@ -293,6 +526,8 @@ def _prepare_moe_weights_input(
             in_features=hidden_size,
             group_size=weights.group_size,
         )
+    source = _apply_norm_or_residual_fallback(input, norm_spec) if norm_spec is not None else input
+    resolved = source.resolve_neg().resolve_conj().contiguous()
     if (
         input.device.type == "cuda"
         and not torch.compiler.is_compiling()
@@ -322,6 +557,71 @@ def _prepare_moe_weights_input(
     )
 
 
+def _prepare_moe_weights_input(
+    input: torch.Tensor,  # noqa: A002
+    weights: MoEWeights,
+    *,
+    activation_fn: InputActivation | None,
+    up_first: bool,
+    norm_spec: _NormSpec | None,
+) -> PreparedInput:
+    if activation_fn is not None:
+        raise ValueError("MoE input preparation does not support activation_fn")
+    if up_first:
+        raise ValueError("MoE input preparation does not support up_first=True")
+    if input.ndim < 2 or input.shape[-1] != weights.hidden_size:
+        raise ValueError(
+            f"MoE input must have shape [..., {weights.hidden_size}], got {tuple(input.shape)}"
+        )
+    if input.dtype is not weights.logical_dtype:
+        raise ValueError(
+            f"MoE input dtype {input.dtype} must match weight logical_dtype {weights.logical_dtype}"
+        )
+    if input.device != weights.device:
+        raise ValueError(f"MoE input device {input.device} must match weights on {weights.device}")
+    if torch.is_grad_enabled() and input.requires_grad:
+        raise RuntimeError("MoE FFN is inference-only and does not support gradients on input")
+
+    leading_shape = tuple(input.shape[:-1])
+    hidden_size = weights.hidden_size
+    rows = math.prod(leading_shape)
+    is_empty = isinstance(rows, int) and rows == 0
+    is_int8 = weights.weight_format == "convrot_int8" or weights._supports_trellis_int8_prep(
+        input.device
+    )
+    if is_int8:
+        if is_empty:
+            return PreparedInput(
+                format="convrot_int8",
+                data=input.new_empty((*leading_shape, hidden_size), dtype=torch.int8),
+                logical_dtype=weights.logical_dtype,
+                leading_shape=leading_shape,
+                in_features=hidden_size,
+                scale=input.new_empty(leading_shape, dtype=torch.float32),
+                group_size=weights.group_size,
+            )
+        prep_input = (
+            input if norm_spec is not None else input.resolve_neg().resolve_conj().contiguous()
+        )
+        return _prepare_convrot_int8(
+            prep_input,
+            logical_dtype=weights.logical_dtype,
+            leading_shape=leading_shape,
+            in_features=hidden_size,
+            group_size=weights.group_size,
+            norm_spec=norm_spec,
+        )
+
+    return _prepare_moe_convrot_rotated(
+        input,
+        weights,
+        leading_shape=leading_shape,
+        rows=rows,
+        is_empty=is_empty,
+        norm_spec=norm_spec,
+    )
+
+
 def _prepare_validated_input(
     converted_input: torch.Tensor,
     converted_weight: torch.Tensor,
@@ -329,6 +629,7 @@ def _prepare_validated_input(
     in_features: int | torch.SymInt,
     activation_fn: InputActivation | None,
     up_first: bool,
+    norm_spec: _NormSpec | None = None,
 ) -> PreparedInput:
     if _is_convrot_int8(converted_weight):
         return _prepare_convrot_int8(
@@ -340,6 +641,7 @@ def _prepare_validated_input(
             activation_fn=activation_fn,
             input_scale_source=converted_weight.act_per_tensor_scale,
             up_first=up_first,
+            norm_spec=norm_spec,
         )
 
     if _is_convrot_trellis(converted_weight):
@@ -353,7 +655,10 @@ def _prepare_validated_input(
                 activation_fn=activation_fn,
                 input_scale_source=None,
                 up_first=up_first,
+                norm_spec=norm_spec,
             )
+        if norm_spec is not None:
+            converted_input = _apply_norm_or_residual_fallback(converted_input, norm_spec)
         return _prepare_dense_activation(
             converted_input,
             converted_weight.dtype,
@@ -362,6 +667,9 @@ def _prepare_validated_input(
             activation_fn,
             up_first,
         )
+
+    if norm_spec is not None:
+        converted_input = _apply_norm_or_residual_fallback(converted_input, norm_spec)
 
     return _prepare_dense_activation(
         converted_input,
@@ -379,6 +687,12 @@ def prepare_input(
     *,
     activation_fn: InputActivation | None = None,
     up_first: bool = False,
+    residual: torch.Tensor | None = None,
+    norm_weight: torch.Tensor | None = None,
+    norm_eps: float | None = None,
+    norm_weight_offset: float | None = None,
+    norm_gate: torch.Tensor | None = None,
+    norm_gate_type: NormGateType = "silu",
 ) -> PreparedInput:
     """Prepare ``input`` once for reuse across compatible linear, FFN, and MoE operators.
 
@@ -389,22 +703,67 @@ def prepare_input(
     INT8 ``MoEWeights`` with matching ``group_size``, enabling a single
     preparation pass to feed sibling projections, dense FFNs, and routed MoE
     experts.
+
+    When ``residual`` and/or any ``norm_*`` option (``norm_weight``, ``norm_eps``,
+    ``norm_weight_offset``, ``norm_gate``) is provided (mutually exclusive with
+    ``activation_fn``/``up_first``), applies optional in-place FP32-accumulated
+    residual addition (``residual = (residual + input).to(residual.dtype)``,
+    inference-only) and optional generalized RMSNorm before encoding the snapshot.
+    Callers supplying ``residual`` must ensure it has no internal element aliasing
+    and does not overlap ``norm_weight``, ``norm_gate``, weight storage, or
+    partially-overlapping views of ``input`` (an identical full alias
+    ``residual is input`` is allowed); these aliasing preconditions are not scanned
+    at runtime. For ``ConvRotInt8Tensor`` and SM80+/RDNA4 ``ConvRotTrellisTensor``
+    / MoE weights on supported GPUs, ``(residual_add +) rms_norm (+ gate) + ConvRot
+    + INT8 quantize`` runs as a single fused Triton kernel.
     """
     validated_input = _validate_input_metadata(input, "prepare_input")
     validate_input_activation(activation_fn)
     validate_up_first(up_first)
+    has_norm_or_residual, has_rms_norm = _check_norm_options(
+        activation_fn=activation_fn,
+        up_first=up_first,
+        residual=residual,
+        norm_weight=norm_weight,
+        norm_eps=norm_eps,
+        norm_weight_offset=norm_weight_offset,
+        norm_gate=norm_gate,
+        norm_gate_type=norm_gate_type,
+    )
     if _is_moe_weights(weight):
+        moe_norm_spec = (
+            _parse_norm_spec(
+                validated_input,
+                has_rms_norm=has_rms_norm,
+                residual=residual,
+                norm_weight=norm_weight,
+                norm_eps=norm_eps,
+                norm_weight_offset=norm_weight_offset,
+                norm_gate=norm_gate,
+                norm_gate_type=norm_gate_type,
+                reject_autograd=True,
+                operator="MoE input preparation",
+            )
+            if has_norm_or_residual
+            else None
+        )
         return _prepare_moe_weights_input(
             validated_input,
             weight,
             activation_fn=activation_fn,
             up_first=up_first,
+            norm_spec=moe_norm_spec,
         )
     weight = _validate_supported_weight(weight)
     autocast_dtype = linear_autocast_dtype(validated_input)
     input_dtype = _autocast_effective_dtype(
         validated_input, validated_input.device.type, autocast_dtype
     )
+    if residual is not None and input_dtype is not validated_input.dtype:
+        raise ValueError(
+            f"residual cannot be used when autocast casts input from "
+            f"{validated_input.dtype} to {input_dtype}"
+        )
     weight_dtype = _autocast_effective_dtype(weight, validated_input.device.type, autocast_dtype)
     in_features = _validate_prepare_metadata(
         validated_input,
@@ -420,6 +779,22 @@ def prepare_input(
         weight_dtype=weight_dtype,
     )
     converted_input = _cast_for_autocast(validated_input, input_dtype)
+    norm_spec = (
+        _parse_norm_spec(
+            converted_input,
+            has_rms_norm=has_rms_norm,
+            residual=residual,
+            norm_weight=norm_weight,
+            norm_eps=norm_eps,
+            norm_weight_offset=norm_weight_offset,
+            norm_gate=norm_gate,
+            norm_gate_type=norm_gate_type,
+            reject_autograd=isinstance(weight, QuantizedWeight) or residual is not None,
+            operator="prepare_input",
+        )
+        if has_norm_or_residual
+        else None
+    )
     converted_weight = _cast_for_autocast(weight, weight_dtype)
     return _prepare_validated_input(
         converted_input,
@@ -428,6 +803,7 @@ def prepare_input(
         in_features,
         activation_fn,
         up_first,
+        norm_spec,
     )
 
 
@@ -784,10 +1160,13 @@ def _normalize_projection(spec: LinearProjectionSpec) -> tuple[torch.Tensor, tor
     raise TypeError("Each projection must be a weight tensor or a (weight, bias) pair")
 
 
+type _PrepDescriptor = tuple[PreparedInputFormat, torch.dtype, int, torch.Tensor | None]
+
+
 def _weight_prep_descriptor(
     device: torch.device,
     weight: torch.Tensor,
-) -> tuple[PreparedInputFormat, torch.dtype, int, torch.Tensor | None]:
+) -> _PrepDescriptor:
     if _is_convrot_int8(weight):
         return (
             "convrot_int8",
@@ -802,62 +1181,51 @@ def _weight_prep_descriptor(
     return ("dense", weight.dtype, 0, None)
 
 
+def _descriptors_match(left: _PrepDescriptor, right: _PrepDescriptor) -> bool:
+    l_fmt, l_dtype, l_gs, l_scale = left
+    r_fmt, r_dtype, r_gs, r_scale = right
+    return (
+        l_fmt == r_fmt
+        and l_dtype is r_dtype
+        and l_gs == r_gs
+        and same_tensor_storage(l_scale, r_scale)
+    )
+
+
 def _find_matching_prepared(
-    cache: list[
-        tuple[
-            tuple[PreparedInputFormat, torch.dtype, int, torch.Tensor | None],
-            PreparedInput,
-        ]
-    ],
-    descriptor: tuple[PreparedInputFormat, torch.dtype, int, torch.Tensor | None],
+    cache: list[tuple[_PrepDescriptor, PreparedInput]],
+    descriptor: _PrepDescriptor,
 ) -> PreparedInput | None:
-    fmt, dtype, gs, scale_src = descriptor
-    for (c_fmt, c_dtype, c_gs, c_scale), prepared in cache:
-        if (
-            c_fmt == fmt
-            and c_dtype is dtype
-            and c_gs == gs
-            and same_tensor_storage(c_scale, scale_src)
-        ):
+    for cached_descriptor, prepared in cache:
+        if _descriptors_match(cached_descriptor, descriptor):
             return prepared
     return None
 
 
-def linear_projections(
-    input: torch.Tensor,  # noqa: A002 - match linear terminology
-    projections: Sequence[LinearProjectionSpec],
+def _validate_projection_siblings(
+    validated_input: torch.Tensor,
+    normalized: Sequence[tuple[torch.Tensor, torch.Tensor | None]],
     *,
-    activation_fn: InputActivation | None = None,
-    up_first: bool = False,
-) -> tuple[torch.Tensor, ...]:
-    """Run multiple sibling linear projections sharing ``input`` with shared preparation.
-
-    Each element of ``projections`` is either a 2-D weight tensor or a
-    ``(weight, bias)`` tuple. Sibling weights sharing the same preparation contract
-    (including mixed ``ConvRotInt8Tensor`` and ``ConvRotTrellisTensor`` weights with
-    matching ``group_size`` on SM80+ or RDNA4) share a single input preparation call.
-    """
-    validated_input = _validate_input_metadata(input, "linear_projections")
-    if isinstance(projections, torch.Tensor):
-        raise TypeError("projections must be a sequence of weights or (weight, bias) pairs")
-    validate_input_activation(activation_fn)
-    validate_up_first(up_first)
-    normalized = [_normalize_projection(spec) for spec in projections]
-    if not normalized:
-        return ()
-
-    # Validate all sibling metadata up front before allocating or casting any tensor.
-    autocast_dtype = linear_autocast_dtype(validated_input)
-    input_dtype = _autocast_effective_dtype(
-        validated_input, validated_input.device.type, autocast_dtype
-    )
-    leading_shape = tuple(validated_input.shape[:-1])
+    autocast_dtype: torch.dtype | None,
+    input_dtype: torch.dtype,
+    activation_fn: InputActivation | None,
+) -> tuple[
+    list[
+        tuple[
+            torch.Tensor, torch.dtype, torch.Tensor | None, torch.dtype | None, int | torch.SymInt
+        ]
+    ],
+    bool,
+]:
     validated_specs: list[
         tuple[
             torch.Tensor, torch.dtype, torch.Tensor | None, torch.dtype | None, int | torch.SymInt
         ]
     ] = []
+    any_quantized = False
     for weight, bias in normalized:
+        if isinstance(weight, QuantizedWeight):
+            any_quantized = True
         weight_dtype = _autocast_effective_dtype(
             weight, validated_input.device.type, autocast_dtype
         )
@@ -883,15 +1251,24 @@ def linear_projections(
         )
         _validate_weight_contract(validated_input.device, weight, bias, weight_dtype=weight_dtype)
         validated_specs.append((weight, weight_dtype, bias, bias_dtype, in_features))
+    return validated_specs, any_quantized
 
-    converted_input = _cast_for_autocast(validated_input, input_dtype)
-    cache: list[
+
+def _convert_projection_specs(
+    device: torch.device,
+    validated_specs: Sequence[
         tuple[
-            tuple[PreparedInputFormat, torch.dtype, int, torch.Tensor | None],
-            PreparedInput,
+            torch.Tensor, torch.dtype, torch.Tensor | None, torch.dtype | None, int | torch.SymInt
         ]
+    ],
+) -> tuple[
+    list[tuple[torch.Tensor, torch.Tensor | None, int | torch.SymInt, _PrepDescriptor]],
+    int,
+]:
+    prepared_specs: list[
+        tuple[torch.Tensor, torch.Tensor | None, int | torch.SymInt, _PrepDescriptor]
     ] = []
-    outputs: list[torch.Tensor] = []
+    unique_descriptors: list[_PrepDescriptor] = []
     for weight, weight_dtype, bias, bias_dtype, in_features in validated_specs:
         converted_weight = _cast_for_autocast(weight, weight_dtype)
         converted_bias = (
@@ -904,16 +1281,131 @@ def linear_projections(
             if converted_bias is None or not isinstance(converted_weight, QuantizedWeight)
             else converted_bias.contiguous()
         )
-        descriptor = _weight_prep_descriptor(converted_input.device, converted_weight)
+        descriptor = _weight_prep_descriptor(device, converted_weight)
+        if not any(_descriptors_match(existing, descriptor) for existing in unique_descriptors):
+            unique_descriptors.append(descriptor)
+        prepared_specs.append((converted_weight, canonical_bias, in_features, descriptor))
+    return prepared_specs, len(unique_descriptors)
+
+
+def linear_projections(
+    input: torch.Tensor,  # noqa: A002 - match linear terminology
+    projections: Sequence[LinearProjectionSpec],
+    *,
+    activation_fn: InputActivation | None = None,
+    up_first: bool = False,
+    residual: torch.Tensor | None = None,
+    norm_weight: torch.Tensor | None = None,
+    norm_eps: float | None = None,
+    norm_weight_offset: float | None = None,
+    norm_gate: torch.Tensor | None = None,
+    norm_gate_type: NormGateType = "silu",
+) -> tuple[torch.Tensor, ...]:
+    """Run multiple sibling linear projections sharing ``input`` with shared preparation.
+
+    Each element of ``projections`` is either a 2-D weight tensor or a
+    ``(weight, bias)`` tuple. Sibling weights sharing the same preparation contract
+    (including mixed ``ConvRotInt8Tensor`` and ``ConvRotTrellisTensor`` weights with
+    matching ``group_size`` on SM80+ or RDNA4) share a single input preparation call.
+
+    Optional ``residual`` and ``norm_*`` arguments follow the same contract as
+    :func:`prepare_input` (including disjoint ``residual`` storage from sibling
+    weights and biases): when all siblings share one preparation descriptor,
+    ``(residual_add +) rms_norm`` fuses directly into that single preparation pass;
+    when siblings span multiple preparation formats, the residual update and RMSNorm
+    run once up front so ``residual`` is never double-added.
+    """
+    validated_input = _validate_input_metadata(input, "linear_projections")
+    if isinstance(projections, torch.Tensor):
+        raise TypeError("projections must be a sequence of weights or (weight, bias) pairs")
+    validate_input_activation(activation_fn)
+    validate_up_first(up_first)
+    has_norm_or_residual, has_rms_norm = _check_norm_options(
+        activation_fn=activation_fn,
+        up_first=up_first,
+        residual=residual,
+        norm_weight=norm_weight,
+        norm_eps=norm_eps,
+        norm_weight_offset=norm_weight_offset,
+        norm_gate=norm_gate,
+        norm_gate_type=norm_gate_type,
+    )
+    normalized = [_normalize_projection(spec) for spec in projections]
+    autocast_dtype = linear_autocast_dtype(validated_input)
+    input_dtype = _autocast_effective_dtype(
+        validated_input, validated_input.device.type, autocast_dtype
+    )
+    if residual is not None and input_dtype is not validated_input.dtype:
+        raise ValueError(
+            f"residual cannot be used when autocast casts input from "
+            f"{validated_input.dtype} to {input_dtype}"
+        )
+
+    # Validate all sibling metadata up front before mutating, allocating, or casting any tensor.
+    validated_specs, any_quantized = _validate_projection_siblings(
+        validated_input,
+        normalized,
+        autocast_dtype=autocast_dtype,
+        input_dtype=input_dtype,
+        activation_fn=activation_fn,
+    )
+    converted_input = _cast_for_autocast(validated_input, input_dtype)
+    norm_spec = (
+        _parse_norm_spec(
+            converted_input,
+            has_rms_norm=has_rms_norm,
+            residual=residual,
+            norm_weight=norm_weight,
+            norm_eps=norm_eps,
+            norm_weight_offset=norm_weight_offset,
+            norm_gate=norm_gate,
+            norm_gate_type=norm_gate_type,
+            reject_autograd=any_quantized or residual is not None,
+            operator="linear_projections",
+        )
+        if has_norm_or_residual
+        else None
+    )
+    if not normalized:
+        if norm_spec is not None and norm_spec.residual is not None:
+            _apply_norm_or_residual_fallback(
+                converted_input,
+                _NormSpec(
+                    residual=norm_spec.residual,
+                    has_rms_norm=False,
+                    weight=None,
+                    eps=1e-6,
+                    weight_offset=0.0,
+                    gate=None,
+                    gate_type="silu",
+                ),
+            )
+        return ()
+
+    prepared_specs, num_unique_descriptors = _convert_projection_specs(
+        converted_input.device, validated_specs
+    )
+    if norm_spec is not None and num_unique_descriptors > 1:
+        prep_input = _apply_norm_or_residual_fallback(converted_input, norm_spec)
+        prep_norm_spec: _NormSpec | None = None
+    else:
+        prep_input = converted_input
+        prep_norm_spec = norm_spec
+
+    leading_shape = tuple(validated_input.shape[:-1])
+    cache: list[tuple[_PrepDescriptor, PreparedInput]] = []
+    outputs: list[torch.Tensor] = []
+    for converted_weight, canonical_bias, in_features, descriptor in prepared_specs:
         prepared = _find_matching_prepared(cache, descriptor)
         if prepared is None:
             prepared = _prepare_validated_input(
-                converted_input,
+                prep_input,
                 converted_weight,
                 leading_shape,
                 in_features,
                 activation_fn,
                 up_first,
+                prep_norm_spec,
             )
             cache.append((descriptor, prepared))
         outputs.append(
