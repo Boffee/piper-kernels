@@ -95,6 +95,20 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- **Breaking:** Unified 3-D convolution behind top-level `piper_kernels.conv3d.conv3d(input, weight, bias=None, *, stride=(1, 1, 1), padding=(0, 0, 0), spatial_padding_mode="zeros", norm_weight=None, norm_bias=None, norm_groups=None, norm_eps=1e-5, activation_fn=None, residual=None)`
+  across dense floating-point `torch.Tensor` weights (with autograd) and static-scale 5-D
+  `ConvRotInt8Tensor` weights (`F.conv3d` / `nn.Conv3d` tensor-subclass dispatch remains
+  supported), accepting PyTorch `int`, 3-tuple `(T, H, W)`, or `F.pad`-order 6-tuple
+  `(W_left, W_right, H_top, H_bottom, T_front, T_back)` padding with `"zeros"` / `"reflect"`
+  spatial borders and optional fused framewise GroupNorm + SiLU + residual addition.
+  Merged `piper_kernels::convrot_int8_group_norm_silu_conv3d` into
+  `piper_kernels::convrot_int8_conv3d`, and removed the legacy `ConvRotInt8Conv3d` module
+  wrapper, `piper_kernels.conv3d.convrot.int8.{conv3d, group_norm_silu_conv3d, SpatialPadding}`,
+  `piper_kernels.specializations.minimax_h3_vae`, the Conv3D pre-grad FX pass
+  (`compile_options(conv3d=True)`, `piper_kernels.conv3d.convrot.int8._compile`), and
+  pre-grad compiler hook plumbing (`_PiperPreGradPass`, `GraphPassHook`,
+  `add_pre_grad_hook`).
+
 - **Breaking:** Removed runtime CPU and unsupported-GPU `reference.py` compute fallbacks and
   remaining optional-Triton import guards across `piper_kernels.attention` (`piper_attention`,
   `sage_attention_2pp`, `SparsePiperAttention`, `freeze_kv_chunks_`, `piper_attention_decode`)

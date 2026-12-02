@@ -20,7 +20,7 @@ from piper_kernels import (
     sage_attention_2pp,
     sparse_piper_coarse_residual,
 )
-from piper_kernels.conv3d.convrot.int8 import group_norm_silu_conv3d
+from piper_kernels.conv3d import conv3d
 from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
 
 _INVALID_POSITIVE_FLOATS = (0.0, -1.0, math.inf, -math.inf, math.nan)
@@ -293,7 +293,7 @@ def test_sparse_piper_attention_rejects_invalid_scales_eager_and_dynamic() -> No
 
 @pytest.mark.gpu
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA or ROCm GPU")
-def test_group_norm_silu_conv3d_compiles_with_dynamic_epsilon() -> None:
+def test_conv3d_group_norm_silu_compiles_with_dynamic_epsilon() -> None:
     generator = torch.Generator(device="cuda").manual_seed(1204)
     input_tensor = torch.randn(
         1, 64, 1, 3, 3, dtype=torch.float16, device="cuda", generator=generator
@@ -307,14 +307,15 @@ def test_group_norm_silu_conv3d_compiles_with_dynamic_epsilon() -> None:
     )
 
     def run(inp: torch.Tensor, epsilon: float) -> torch.Tensor:
-        return group_norm_silu_conv3d(
+        return conv3d(
             inp,
-            norm_weight,
-            norm_bias,
-            4,
-            epsilon,
             weight,
-            padding="none",
+            padding=(0, 0, 0, 0, 2, 0),
+            norm_weight=norm_weight,
+            norm_bias=norm_bias,
+            norm_groups=4,
+            norm_eps=epsilon,
+            activation_fn="silu",
         )
 
     compiled = torch.compile(run, backend="eager", fullgraph=True, dynamic=True)
@@ -326,7 +327,7 @@ def test_group_norm_silu_conv3d_compiles_with_dynamic_epsilon() -> None:
 
 @pytest.mark.gpu
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA or ROCm GPU")
-def test_group_norm_silu_conv3d_rejects_invalid_epsilon_eager_and_dynamic() -> None:
+def test_conv3d_group_norm_silu_rejects_invalid_epsilon_eager_and_dynamic() -> None:
     input_tensor = torch.randn(1, 64, 1, 3, 3, dtype=torch.float16, device="cuda")
     norm_weight = torch.ones(64, dtype=torch.float32, device="cuda")
     norm_bias = torch.zeros(64, dtype=torch.float32, device="cuda")
@@ -337,15 +338,45 @@ def test_group_norm_silu_conv3d_rejects_invalid_epsilon_eager_and_dynamic() -> N
     )
 
     def run(inp: torch.Tensor, epsilon: float) -> torch.Tensor:
-        return group_norm_silu_conv3d(
+        return conv3d(
             inp,
-            norm_weight,
-            norm_bias,
-            4,
-            epsilon,
             weight,
-            padding="none",
+            padding=(0, 0, 0, 0, 2, 0),
+            norm_weight=norm_weight,
+            norm_bias=norm_bias,
+            norm_groups=4,
+            norm_eps=epsilon,
+            activation_fn="silu",
         )
+
+    _assert_rejects_invalid_positive_scalars(
+        lambda fn, epsilon: fn(input_tensor, epsilon),
+        run,
+        warm_values=(1e-5, 1e-4),
+    )
+
+
+def test_dense_conv3d_group_norm_silu_dynamic_epsilon_and_rejection() -> None:
+    input_tensor = torch.randn(1, 8, 1, 3, 3, dtype=torch.float32)
+    norm_weight = torch.ones(8, dtype=torch.float32)
+    norm_bias = torch.zeros(8, dtype=torch.float32)
+    weight = torch.randn(4, 8, 3, 3, 3, dtype=torch.float32) * 0.1
+
+    def run(inp: torch.Tensor, epsilon: float) -> torch.Tensor:
+        return conv3d(
+            inp,
+            weight,
+            padding=(0, 0, 0, 0, 2, 0),
+            norm_weight=norm_weight,
+            norm_bias=norm_bias,
+            norm_groups=4,
+            norm_eps=epsilon,
+            activation_fn="silu",
+        )
+
+    compiled = torch.compile(run, backend="eager", fullgraph=True, dynamic=True)
+    for epsilon in (1e-5, 1e-4, 1e-3):
+        torch.testing.assert_close(compiled(input_tensor, epsilon), run(input_tensor, epsilon))
 
     _assert_rejects_invalid_positive_scalars(
         lambda fn, epsilon: fn(input_tensor, epsilon),

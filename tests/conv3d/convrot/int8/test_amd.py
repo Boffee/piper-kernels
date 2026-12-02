@@ -7,7 +7,8 @@ import torch
 from _accelerators import rdna4_available
 from torch.nn import functional
 
-from piper_kernels.conv3d.convrot.int8 import _policy, conv3d, group_norm_silu_conv3d, reference
+from piper_kernels.conv3d import conv3d
+from piper_kernels.conv3d.convrot.int8 import _policy, reference
 from piper_kernels.conv3d.convrot.int8 import triton as shared
 from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
 
@@ -127,10 +128,23 @@ def test_native_dispatch_and_graph_capture_use_live_scale(monkeypatch, fused, ch
 
     def run():
         if fused:
-            return group_norm_silu_conv3d(
-                activation, norm_weight, norm_bias, 8, 1e-6, weight, padding="reflect"
+            return conv3d(
+                activation,
+                weight,
+                padding=(1, 1, 1, 1, 2, 0),
+                spatial_padding_mode="reflect",
+                norm_weight=norm_weight,
+                norm_bias=norm_bias,
+                norm_groups=8,
+                norm_eps=1e-6,
+                activation_fn="silu",
             )
-        return conv3d(activation, weight, padding="reflect")
+        return conv3d(
+            activation,
+            weight,
+            padding=(1, 1, 1, 1, 2, 0),
+            spatial_padding_mode="reflect",
+        )
 
     operands = (weight.qdata, weight.scale, None, 64, weight.act_per_tensor_scale, (1, 1, 1))
     flags = {"padding": (1, 1, 1, 1, 2, 0), "spatial_reflection": True, "residual": None}
@@ -264,10 +278,23 @@ def test_dynamic_fullgraph_convolution(fused):
 
     def run(activation):
         if fused:
-            return group_norm_silu_conv3d(
-                activation, norm_weight, norm_bias, 8, 1e-6, weight, padding="reflect"
+            return conv3d(
+                activation,
+                weight,
+                padding=(1, 1, 1, 1, 2, 0),
+                spatial_padding_mode="reflect",
+                norm_weight=norm_weight,
+                norm_bias=norm_bias,
+                norm_groups=8,
+                norm_eps=1e-6,
+                activation_fn="silu",
             )
-        return conv3d(activation, weight, padding="reflect")
+        return conv3d(
+            activation,
+            weight,
+            padding=(1, 1, 1, 1, 2, 0),
+            spatial_padding_mode="reflect",
+        )
 
     compiled = torch.compile(run, dynamic=True, fullgraph=True)
     for frames, height, width in ((2, 5, 7), (3, 7, 9)):

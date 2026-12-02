@@ -1,13 +1,11 @@
 """Unified phase-ordered Inductor compiler pipeline for Piper Kernels.
 
 Public callers configure compilation through :func:`piper_kernels.compile_options`,
-which installs at most one post-grad pass (:class:`_PiperPostGradPass`) and one
-pre-grad pass (:class:`_PiperPreGradPass`) without mutating caller options or
-duplicating passes across repeated calls. Model-specific pre-grad specializations attach
-via :func:`add_pre_grad_hook` so core stays model-agnostic. Every pass hashes both the
-package source tree and its active configuration tuple into ``uuid()``, and imports
-rewrite modules lazily inside ``__call__`` only when matching operators appear in the FX
-graph.
+which installs at most one post-grad pass (:class:`_PiperPostGradPass`) without
+mutating caller options or duplicating passes across repeated calls. The pass
+hashes both the package source tree and its active configuration tuple into
+``uuid()``, and imports rewrite modules lazily inside ``__call__`` only when
+matching operators appear in the FX graph.
 """
 
 from __future__ import annotations
@@ -15,19 +13,17 @@ from __future__ import annotations
 import functools
 import hashlib
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 
 import torch
 from torch._inductor.custom_graph_pass import (
-    CustomGraphPass,
     CustomInferenceAwareGraphPass,
     CustomPassBase,
 )
 
 from piper_kernels._source_hash import package_source_digest
 
-_PRE_GRAD_PASS = "pre_grad_custom_pass"
 _POST_GRAD_PRE_PASS = "post_grad_custom_pre_pass"
 
 _SEMANTIC_LINEAR_OPS = frozenset(
@@ -61,25 +57,12 @@ _SPARSE_INT8_OPS = _SPARSE_ATTN_OPS | frozenset(
 )
 
 
-@dataclass(frozen=True, slots=True)
-class GraphPassHook:
-    """One keyed extension rewrite attached to a unified Piper compiler pass."""
-
-    key: str
-    apply: Callable[[torch.fx.Graph], object] = field(compare=False, repr=False)
-
-
 def _graph_op_names(graph: torch.fx.Graph) -> set[str]:
     return {
         node.target._schema.name
         for node in graph.nodes
         if node.op == "call_function" and isinstance(node.target, torch._ops.OpOverload)
     }
-
-
-def _dedupe_hooks(hooks: tuple[GraphPassHook, ...]) -> tuple[GraphPassHook, ...]:
-    by_key = {hook.key: hook for hook in hooks}
-    return tuple(by_key[key] for key in sorted(by_key))
 
 
 def compute_compile_pass_uuid(
@@ -207,65 +190,18 @@ class _PiperPostGradPass(CustomInferenceAwareGraphPass):
         return compute_compile_pass_uuid(self)
 
 
-@dataclass(frozen=True)
-class _PiperPreGradPass(CustomGraphPass):
-    """Single pre-grad Inductor pass covering Conv3D padding and specialization hooks."""
-
-    conv3d: bool = False
-    hooks: tuple[GraphPassHook, ...] = ()
-
-    def __post_init__(self) -> None:
-        object.__setattr__(self, "hooks", _dedupe_hooks(self.hooks))
-
-    def _config_key(self) -> tuple[bool, tuple[str, ...]]:
-        return (self.conv3d, tuple(hook.key for hook in self.hooks))
-
-    def merge(
-        self, *, conv3d: bool = False, hooks: tuple[GraphPassHook, ...] = ()
-    ) -> _PiperPreGradPass:
-        return _PiperPreGradPass(conv3d=self.conv3d or conv3d, hooks=(*self.hooks, *hooks))
-
-    def __call__(self, graph: torch.fx.Graph) -> None:
-        if torch.is_grad_enabled():
-            return
-        if self.conv3d and _has_conv3d_ops(graph):
-            from piper_kernels.conv3d.convrot.int8._compile import fuse_padding  # noqa: PLC0415
-
-            fuse_padding(graph)
-        for hook in self.hooks:
-            hook.apply(graph)
-
-    def uuid(self) -> bytes:
-        return compute_compile_pass_uuid(self)
-
-
-def _has_conv3d_ops(graph: torch.fx.Graph) -> bool:
-    return any(
-        node.op == "call_function"
-        and (
-            node.target is torch.nn.functional.conv3d
-            or (
-                isinstance(node.target, torch._ops.OpOverload)
-                and node.target._schema.name == "piper_kernels::convrot_int8_conv3d"
-            )
-        )
-        for node in graph.nodes
-    )
-
-
-def _install_or_merge[PassT: (_PiperPostGradPass, _PiperPreGradPass)](
+def _install_or_merge(
     combined: dict[str, object],
     option_key: str,
-    pass_type: type[PassT],
-    merge_fn: Callable[[PassT | None], PassT | None],
-) -> PassT | None:
+    merge_fn: Callable[[_PiperPostGradPass | None], _PiperPostGradPass | None],
+) -> _PiperPostGradPass | None:
     raw = combined.get(option_key)
     passes = () if raw is None else tuple(raw) if isinstance(raw, (list, tuple)) else (raw,)
     existing_index = next(
-        (idx for idx, item in enumerate(passes) if isinstance(item, pass_type)), None
+        (idx for idx, item in enumerate(passes) if isinstance(item, _PiperPostGradPass)), None
     )
     existing = passes[existing_index] if existing_index is not None else None
-    assert existing is None or isinstance(existing, pass_type)
+    assert existing is None or isinstance(existing, _PiperPostGradPass)
     merged = merge_fn(existing)
     if merged is None:
         return None
@@ -275,7 +211,7 @@ def _install_or_merge[PassT: (_PiperPostGradPass, _PiperPreGradPass)](
         combined[option_key] = tuple(
             merged if idx == existing_index else item
             for idx, item in enumerate(passes)
-            if idx == existing_index or not isinstance(item, pass_type)
+            if idx == existing_index or not isinstance(item, _PiperPostGradPass)
         )
     return merged
 
@@ -286,19 +222,17 @@ def compile_options(
     attention: bool = False,
     attention_output: bool = False,
     residual_updates: bool = False,
-    conv3d: bool = False,
 ) -> dict[str, object]:
     """Return Inductor compile options with Piper Kernels' unified compiler pipeline.
 
     Repeated calls merge (union) enabled flags into one phase-ordered post-grad
-    pass and one pre-grad pass without mutating ``options`` or duplicating
-    passes, preserving unrelated caller passes and options.
+    pass without mutating ``options`` or duplicating passes, preserving unrelated
+    caller passes and options.
     """
     flags = {
         "attention": attention,
         "attention_output": attention_output,
         "residual_updates": residual_updates,
-        "conv3d": conv3d,
     }
     for name, value in flags.items():
         if not isinstance(value, bool):
@@ -309,7 +243,6 @@ def compile_options(
     merged_post = _install_or_merge(
         combined,
         _POST_GRAD_PRE_PASS,
-        _PiperPostGradPass,
         lambda existing: (
             existing.merge(
                 attention=attention,
@@ -330,43 +263,11 @@ def compile_options(
     )
     if merged_post is not None and merged_post.residual_updates:
         combined["allow_buffer_reuse"] = False
-    _install_or_merge(
-        combined,
-        _PRE_GRAD_PASS,
-        _PiperPreGradPass,
-        lambda existing: (
-            existing.merge(conv3d=conv3d)
-            if existing is not None
-            else (_PiperPreGradPass(conv3d=True) if conv3d else None)
-        ),
-    )
-    return combined
-
-
-def add_pre_grad_hook(
-    options: Mapping[str, object] | None,
-    hook: GraphPassHook,
-) -> dict[str, object]:
-    """Attach a pre-grad hook to the unified pre-grad pass without mutating options."""
-    combined = dict(options) if options is not None else {}
-    _install_or_merge(
-        combined,
-        _PRE_GRAD_PASS,
-        _PiperPreGradPass,
-        lambda existing: (
-            existing.merge(hooks=(hook,))
-            if existing is not None
-            else _PiperPreGradPass(hooks=(hook,))
-        ),
-    )
     return combined
 
 
 __all__ = [
-    "GraphPassHook",
     "_PiperPostGradPass",
-    "_PiperPreGradPass",
-    "add_pre_grad_hook",
     "compile_options",
     "compute_compile_pass_uuid",
 ]

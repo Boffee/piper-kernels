@@ -20,18 +20,16 @@ All package paths below are under [`src/piper_kernels`](../src/piper_kernels):
 | `linear/`, `conv3d/`, `moe/` | Operators consuming weight formats, references, and backend dispatch |
 | `recurrent/` | Pure-Triton causal depthwise conv1d, Gated DeltaNet, generalized RMSNorm, and decay gates |
 | `fusions/` | Composed operations and compiler rewrites sharing preparation or intermediates |
-| `compiler.py`, `_residual/`, `_input_activations/`, `_inductor_options.py` | Shared FX schema/hook API, private contracts, and compiler options |
+| `compiler.py`, `_residual/`, `_input_activations/`, `_inductor_options.py` | Shared FX schema API, private contracts, and compiler options |
 | `_triton/`, `attention/kernels/` | Triton target/runtime facts, compiler workarounds, shared GPU primitives |
 | `gguf/`, `trellis/`, `stochastic_quantization/` | Packed GGUF decoding, trellis encoding/decoding, rounding arithmetic |
-| `specializations/` | Legacy model-specific integrations (must not expand; keep core generic) |
 
 `_triton/` has zero internal dependencies. Shared private root packages import
 `__init__.py` without Triton (Triton code lives in `triton.py`), and `weights/`
-separates Triton-free math from `triton.py`. Existing `specializations/` is legacy
-and must not expand; `trellis/` keeps generic format-level GPU encoding (`from_hp`
-and caller-supplied second-moment inputs) alongside its decode kernels, while
-calibration capture and model-level bit allocation live in external tooling. `tests/`
-mirrors this tree.
+separates Triton-free math from `triton.py`. `trellis/` keeps generic format-level
+GPU encoding (`from_hp` and caller-supplied second-moment inputs) alongside its
+decode kernels, while calibration capture and model-level bit allocation live in
+external tooling. `tests/` mirrors this tree.
 
 ## Code conventions
 
@@ -104,9 +102,7 @@ FX matching with schema argument binding via [`compiler.py`](../src/piper_kernel
 rather than standalone `*_compile_options` passes, `2^k` `PatternMatcherPass` loops, or
 positional arg-count checks. Combine `compute_compile_pass_uuid(self)` from
 [`_inductor_options.py`](../src/piper_kernels/_inductor_options.py) with any active
-configuration flags in `uuid()` so unified passes remain cache-safe, and register any
-model-specific pre-grad hooks through `piper_kernels.compiler` (`GraphPassHook`,
-`add_pre_grad_hook`).
+configuration flags in `uuid()` so unified passes remain cache-safe.
 
 ## Performance tuning
 
