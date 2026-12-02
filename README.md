@@ -19,7 +19,7 @@ pip install piper-kernels
 ```
 
 The base package requires only PyTorch and includes all quantized weight formats
-(ConvRot INT8, ConvRot Trellis, NVFP4, and ConvRot NVFP4). An optional extra provides
+(ConvRot INT8, ConvRot Trellis, and storage-only GGUF). An optional extra provides
 Windows Triton support:
 
 | Extra | Use |

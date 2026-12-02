@@ -7,38 +7,22 @@ import torch
 from torch.nn import functional as F  # noqa: N812
 
 from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
-from piper_kernels.weights.convrot.nvfp4 import ConvRotNVFP4Tensor
-from piper_kernels.weights.nvfp4 import PiperNVFP4Tensor
-
-_WEIGHT_FORMATS = [
-    pytest.param(ConvRotInt8Tensor, False, id="int8"),
-    pytest.param(PiperNVFP4Tensor, False, id="nvfp4_low_first"),
-    pytest.param(PiperNVFP4Tensor, True, id="nvfp4_high_first"),
-    pytest.param(ConvRotNVFP4Tensor, False, id="convrot_nvfp4_low_first"),
-    pytest.param(ConvRotNVFP4Tensor, True, id="convrot_nvfp4_high_first"),
-]
 
 
-def _weight(cls, high_first=False):
+def _weight():
     torch.manual_seed(106)
     # The output dimension deliberately cannot be a ConvRot feature dimension.
     source = torch.randn(7, 64, dtype=torch.bfloat16)
-    result = cls.from_hp(source, **({} if cls is PiperNVFP4Tensor else {"group_size": 64}))
-    if high_first:
-        result.qdata = (((result.qdata & 0x0F) << 4) | (result.qdata >> 4)).to(torch.uint8)
-        result.high_first = True
-    return result
+    return ConvRotInt8Tensor.from_hp(source, group_size=64)
 
 
-@pytest.fixture(params=[ConvRotInt8Tensor, PiperNVFP4Tensor, ConvRotNVFP4Tensor])
-def weight(request):
-    return _weight(request.param)
+@pytest.fixture
+def weight():
+    return _weight()
 
 
-@pytest.mark.parametrize(("cls", "high_first"), _WEIGHT_FORMATS)
 @pytest.mark.parametrize("operation", ["t", "transpose", "negative", "mT", "permute", "aten"])
-def test_transpose_preserves_weight_metadata_and_aliases(cls, high_first, operation):
-    weight = _weight(cls, high_first)
+def test_transpose_preserves_weight_metadata_and_aliases(weight, operation):
     operations = {
         "t": lambda w: w.t(),
         "transpose": lambda w: w.transpose(0, 1),
@@ -55,10 +39,7 @@ def test_transpose_preserves_weight_metadata_and_aliases(cls, high_first, operat
     assert torch._C._is_alias_of(transposed, weight)
     for name in weight.__tensor_flatten__()[0]:
         assert torch._C._is_alias_of(getattr(transposed, name), getattr(weight, name))
-    if isinstance(weight, PiperNVFP4Tensor):
-        assert transposed.high_first == high_first
-    if hasattr(weight, "group_size"):
-        assert transposed.group_size == weight.group_size
+    assert transposed.group_size == weight.group_size
     assert torch.equal(transposed.dequantize(), weight.dequantize().t())
     assert torch.equal(transposed.dequantize(torch.float32), weight.dequantize(torch.float32).t())
     round_trip = transposed.t()
@@ -159,7 +140,7 @@ def test_unsupported_slicing_cannot_drop_wrapper(weight, operation):
 
 @pytest.mark.parametrize("bias_dtype", [torch.bfloat16, torch.float32])
 def test_portable_addmm_preserves_linear_output_dtype(bias_dtype):
-    weight = _weight(ConvRotInt8Tensor)
+    weight = _weight()
     activation = torch.randn(3, 64, dtype=weight.dtype)
     bias = torch.randn(7, dtype=bias_dtype)
     actual = torch.addmm(bias, activation, weight.t())
@@ -188,14 +169,11 @@ def test_addmm_rejects_non_linear_arguments(weight, alpha, beta, bias_shape):
         torch.addmm(bias, activation, weight.t(), alpha=alpha, beta=beta)
 
 
-@pytest.mark.parametrize("cls", [ConvRotInt8Tensor, PiperNVFP4Tensor])
 @pytest.mark.parametrize("shape", [(64,), (3, 64), (2, 3, 64)])
 @pytest.mark.parametrize("compiled", [False, True])
-def test_portable_matmul_with_transposed_input(cls, shape, compiled):
+def test_portable_matmul_with_transposed_input(shape, compiled):
     torch.manual_seed(106)
-    weight = cls.from_hp(
-        torch.randn(7, 64), **({"group_size": 64} if cls is ConvRotInt8Tensor else {})
-    )
+    weight = ConvRotInt8Tensor.from_hp(torch.randn(7, 64), group_size=64)
     activation = torch.randn((*shape[:-1], 128))[..., ::2]
     matmul = torch.matmul
     if compiled:
@@ -220,23 +198,9 @@ def test_int8_checkpoint_without_transpose_metadata_still_reconstructs():
     assert torch.equal(actual.dequantize(), weight.dequantize())
 
 
-@pytest.mark.parametrize(("cls", "high_first"), _WEIGHT_FORMATS)
 @pytest.mark.parametrize("rows", [0, 1])
-def test_transpose_empty_and_single_row_weights(cls, rows, high_first):
-    if cls is ConvRotInt8Tensor:
-        weight = cls.from_hp(torch.randn(rows, 64, dtype=torch.bfloat16), group_size=64)
-    else:
-        # TorchAO also accepts scales stored as a flat tensor.
-        weight = cls(
-            torch.randint(0, 256, (rows, 32), dtype=torch.uint8),
-            torch.ones(rows * 4, dtype=torch.float8_e4m3fn),
-            16,
-            torch.bfloat16,
-            high_first=high_first,
-            **({"group_size": 64} if cls is ConvRotNVFP4Tensor else {}),
-        )
+def test_transpose_empty_and_single_row_weights(rows):
+    weight = ConvRotInt8Tensor.from_hp(torch.randn(rows, 64, dtype=torch.bfloat16), group_size=64)
     transposed = weight.t()
     assert transposed.stride() == weight.stride()[::-1]
     assert torch.equal(transposed.dequantize(), weight.dequantize().t())
-    if isinstance(weight, PiperNVFP4Tensor):
-        assert torch.equal(transposed.get_hp_scales(), weight.get_hp_scales())

@@ -3,9 +3,8 @@
 import pytest
 import torch
 from _accelerators import (
+    convrot_int8_w8a8_available,
     ensure_convrot_int8_linear_ops,
-    ensure_nvfp4_linear_ops,
-    exact_sm120_available,
 )
 from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.fx.experimental.proxy_tensor import make_fx
@@ -21,32 +20,24 @@ def _run_projection_view_pass(graph: torch.fx.Graph) -> bool:
     return str(graph) != before
 
 
-_TARGETS = ["convrot_int8", "nvfp4", "convrot_nvfp4"]
-
-
-def _linear_op(name: str):
-    if name == "convrot_int8":
-        ensure_convrot_int8_linear_ops()
-        return torch.ops.piper_kernels.convrot_int8_linear
-    ensure_nvfp4_linear_ops()
-    return torch.ops.piper_kernels.nvfp4_linear
+def _linear_op():
+    ensure_convrot_int8_linear_ops()
+    return torch.ops.piper_kernels.convrot_int8_linear
 
 
 @pytest.mark.parametrize("device", ["meta", pytest.param("cuda", marks=pytest.mark.gpu)])
-def test_mixed_linear_formats_share_one_batched_input_cast(device):
-    if device == "cuda" and not exact_sm120_available():
-        pytest.skip("CUDA execution requires SM120 for NVFP4")
+def test_sibling_convrot_int8_projections_share_one_batched_input_cast(device):
+    if device == "cuda" and not convrot_int8_w8a8_available():
+        pytest.skip("CUDA execution requires a ConvRot INT8 W8A8 backend")
 
-    def projections(source, int8_weight, int8_scale, fp4_weight, fp4_scale):
-        def project(target, *operands):
+    def projections(source, weight_a, scale_a, weight_b, scale_b):
+        def project(weight, scale):
             cast = torch.ops.prims.convert_element_type.default(source, torch.bfloat16)
-            return target(cast.flatten(0, 1), *operands).reshape(2, 16, 128)
+            return _linear_op()(cast.flatten(0, 1), weight, scale, None, 64).reshape(2, 16, 128)
 
-        fp4_args = (fp4_weight, fp4_scale, None, None, None, True)
         return (
-            project(_linear_op("convrot_int8"), int8_weight, int8_scale, None, 64),
-            project(_linear_op("nvfp4"), *fp4_args),
-            project(_linear_op("convrot_nvfp4"), *fp4_args, False, False, 64),
+            project(weight_a, scale_a),
+            project(weight_b, scale_b),
         )
 
     with torch.device(device):
@@ -54,8 +45,8 @@ def test_mixed_linear_formats_share_one_batched_input_cast(device):
             torch.randn(2, 16, 256),
             torch.randint(-127, 128, (128, 256), dtype=torch.int8),
             torch.full((128, 1), 0.01),
-            torch.randint(256, (128, 128), dtype=torch.uint8),
-            torch.ones(32, 64).to(torch.float8_e4m3fn),
+            torch.randint(-127, 128, (128, 256), dtype=torch.int8),
+            torch.full((128, 1), 0.02),
         )
     module = make_fx(projections, tracing_mode="fake")(*args)
     (attention_pass,) = compile_options(attention=True)["post_grad_custom_pre_pass"]
@@ -70,7 +61,7 @@ def test_mixed_linear_formats_share_one_batched_input_cast(device):
     torch.testing.assert_close(module(*args), projections(*args), rtol=0, atol=0)
 
 
-def _graph(target, source_shape=(2, 3, 64), *, reshape=torch.ops.aten.reshape.default):
+def _graph(source_shape=(2, 3, 64), *, reshape=torch.ops.aten.reshape.default):
     graph = torch.fx.Graph()
     source = graph.placeholder("source")
     source.meta["val"] = torch.empty(source_shape, dtype=torch.bfloat16)
@@ -79,12 +70,8 @@ def _graph(target, source_shape=(2, 3, 64), *, reshape=torch.ops.aten.reshape.de
     rows = source.meta["val"].numel() // source_shape[-1]
     flattened = graph.call_function(reshape, (source, (-1, source_shape[-1])))
     flattened.meta["val"] = source.meta["val"].reshape(rows, source_shape[-1])
-    if target == "convrot_int8":
-        args = (flattened, weight, scale, None, 64)
-    else:
-        args = (flattened, weight, scale, None, None, None, True)
-        args += (True, False, 64) if target == "convrot_nvfp4" else (True,)
-    linear = graph.call_function(_linear_op(target).default, args)
+    args = (flattened, weight, scale, None, 64)
+    linear = graph.call_function(_linear_op().default, args)
     linear.meta["val"] = torch.empty((rows, 128), dtype=torch.bfloat16)
     leading_dimensions = tuple(
         graph.call_function(torch.ops.aten.sym_size.int, (source, index))
@@ -99,7 +86,6 @@ def _graph(target, source_shape=(2, 3, 64), *, reshape=torch.ops.aten.reshape.de
     return graph, source, flattened, linear, restored
 
 
-@pytest.mark.parametrize("target", _TARGETS)
 @pytest.mark.parametrize("shape", [(6, 64), (2, 3, 64), (2, 3, 4, 64), (0, 3, 64)])
 @pytest.mark.parametrize(
     "reshape",
@@ -109,8 +95,8 @@ def _graph(target, source_shape=(2, 3, 64), *, reshape=torch.ops.aten.reshape.de
         pytest.param(torch.ops.aten._unsafe_view.default, id="unsafe_view"),
     ],
 )
-def test_normalization_preserves_projection_operands_and_output_metadata(target, shape, reshape):
-    graph, source, flattened, linear, restored = _graph(target, shape, reshape=reshape)
+def test_normalization_preserves_projection_operands_and_output_metadata(shape, reshape):
+    graph, source, flattened, linear, restored = _graph(shape, reshape=reshape)
     operands = linear.args[1:]
     output_value = restored.meta["val"]
 
@@ -125,12 +111,11 @@ def test_normalization_preserves_projection_operands_and_output_metadata(target,
     graph.lint()
 
 
-@pytest.mark.parametrize("target", _TARGETS)
-def test_symbolic_leading_dimensions_do_not_add_guards(target):
+def test_symbolic_leading_dimensions_do_not_add_guards():
     shape_env = ShapeEnv()
     with FakeTensorMode(shape_env=shape_env):
         batch, tokens = (shape_env.create_unbacked_symint() for _ in range(2))
-        graph, source, _, linear, restored = _graph(target, (batch, tokens, 64))
+        graph, source, _, linear, restored = _graph((batch, tokens, 64))
         output_value = restored.meta["val"]
         guards = tuple(shape_env.guards)
         assert _run_projection_view_pass(graph)
@@ -139,10 +124,9 @@ def test_symbolic_leading_dimensions_do_not_add_guards(target):
         assert tuple(shape_env.guards) == guards
 
 
-@pytest.mark.parametrize("target", _TARGETS)
 @pytest.mark.parametrize("consumer", ["input_view", "linear", "restored"])
-def test_external_consumers_keep_their_shapes(target, consumer):
-    graph, source, flattened, linear, restored = _graph(target)
+def test_external_consumers_keep_their_shapes(consumer):
+    graph, source, flattened, linear, restored = _graph()
     exposed = {"input_view": flattened, "linear": linear, "restored": restored}[consumer]
     output = list(graph.nodes)[-1]
     with graph.inserting_before(output):
@@ -165,7 +149,7 @@ def test_external_consumers_keep_their_shapes(target, consumer):
     "failure", ["feature_axis", "leading_order", "noncontiguous", "dtype", "missing_metadata"]
 )
 def test_unsupported_reshape_layouts_remain_unchanged(failure):
-    graph, source, flattened, linear, restored = _graph("convrot_int8")
+    graph, source, flattened, linear, restored = _graph()
     if failure == "feature_axis":
         flattened.args = (source, (3, 128))
         flattened.meta["val"] = source.meta["val"].reshape(3, 128)
@@ -184,7 +168,7 @@ def test_unsupported_reshape_layouts_remain_unchanged(failure):
 
 
 def test_attention_head_reshape_is_preserved():
-    graph, _, _, linear, restored = _graph("convrot_int8")
+    graph, _, _, linear, restored = _graph()
     output = list(graph.nodes)[-1]
     with graph.inserting_before(output):
         heads = graph.call_function(torch.ops.aten.reshape.default, (restored, (2, 3, 2, 64)))

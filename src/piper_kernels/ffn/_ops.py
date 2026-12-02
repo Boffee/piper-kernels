@@ -27,9 +27,7 @@ from .reference import apply_residual, dense_ffn_slice
 if TYPE_CHECKING:
     from piper_kernels.linear._ops import PreparedInput
     from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
-    from piper_kernels.weights.convrot.nvfp4 import ConvRotNVFP4Tensor
     from piper_kernels.weights.convrot.trellis import ConvRotTrellisTensor
-    from piper_kernels.weights.nvfp4 import PiperNVFP4Tensor
 
 _GENERIC_WORKSPACE_LIMIT_BYTES = 512 * 1_024 * 1_024
 _GENERIC_CHUNK_GRANULARITY = 128
@@ -81,16 +79,6 @@ def _is_convrot_trellis(weight: object) -> TypeGuard[ConvRotTrellisTensor]:
     return _is_loaded_instance(
         weight, "piper_kernels.weights.convrot.trellis.tensor", "ConvRotTrellisTensor"
     )
-
-
-def _is_convrot_nvfp4(weight: object) -> TypeGuard[ConvRotNVFP4Tensor]:
-    return _is_loaded_instance(
-        weight, "piper_kernels.weights.convrot.nvfp4.tensor", "ConvRotNVFP4Tensor"
-    )
-
-
-def _is_nvfp4(weight: object) -> TypeGuard[PiperNVFP4Tensor]:
-    return _is_loaded_instance(weight, "piper_kernels.weights.nvfp4.tensor", "PiperNVFP4Tensor")
 
 
 def _autocast_dtype(input: torch.Tensor) -> torch.dtype | None:  # noqa: A002
@@ -217,7 +205,6 @@ def _protect_aliased_operands(
     if prepared_input is not None:
         prep_data = prepared_input.data
         prep_scale = prepared_input.scale
-        prep_pts = prepared_input.per_tensor_scale
         changed = False
         if _tensors_may_overlap(out, prep_data) and (
             pre_copies_residual or not _is_aligned_inplace_pair(out, prep_data)
@@ -227,15 +214,11 @@ def _protect_aliased_operands(
         if prep_scale is not None and _tensors_may_overlap(out, prep_scale):
             prep_scale = prep_scale.clone(memory_format=torch.contiguous_format)
             changed = True
-        if prep_pts is not None and _tensors_may_overlap(out, prep_pts):
-            prep_pts = prep_pts.clone(memory_format=torch.contiguous_format)
-            changed = True
         if changed:
             prepared_input = replace(
                 prepared_input,
                 data=prep_data,
                 scale=prep_scale,
-                per_tensor_scale=prep_pts,
             )
     if (
         residual is not None
@@ -267,7 +250,7 @@ def _validate_supported_weight(weight: object, label: str) -> torch.Tensor:
     if not isinstance(weight, torch.Tensor):
         raise TypeError(f"FFN {label} weight must be a torch.Tensor, got {type(weight).__name__}")
     if isinstance(weight, QuantizedWeight):
-        if not (_is_convrot_int8(weight) or _is_convrot_trellis(weight) or _is_nvfp4(weight)):
+        if not (_is_convrot_int8(weight) or _is_convrot_trellis(weight)):
             raise TypeError(
                 f"FFN does not support quantized {label} weight type {type(weight).__name__}"
             )
@@ -448,43 +431,6 @@ def _validate_quantized_weight_storage(
         ):
             raise RuntimeError("Quantized FFN is inference-only and does not support autograd")
         return
-    if _is_nvfp4(weight):
-        from piper_kernels.linear.nvfp4 import _validation as nvfp4_validation  # noqa: PLC0415
-        from piper_kernels.weights.nvfp4 import _layout as nvfp4_layout  # noqa: PLC0415
-
-        require_swizzled = weight.act_quant is not None or _is_convrot_nvfp4(weight)
-        if not (
-            weight_dtype in (torch.float16, torch.bfloat16, torch.float32)
-            and weight.ndim == 2
-            and weight.block_size == nvfp4_layout.BLOCK_SIZE
-            and (weight.is_swizzled_scales if require_swizzled else True)
-            and (weight.per_tensor_scale is None or weight.per_tensor_scale.ndim == 0)
-        ):
-            raise ValueError(
-                "NVFP4 FFN requires matching floating-point dense activation and "
-                "canonical block-16 NVFP4 weight"
-            )
-        if weight.act_quant is not None:
-            group_size = weight.group_size if _is_convrot_nvfp4(weight) else 0
-            name = "ConvRot NVFP4 FFN" if group_size else "NVFP4 FFN"
-            in_features = weight.shape[1]
-            if isinstance(in_features, int) and (in_features < 16 or in_features % 16):
-                raise ValueError(f"{name} input features must be a positive multiple of 16")
-            if group_size and isinstance(in_features, int) and in_features % group_size:
-                raise ValueError(
-                    f"ConvRot NVFP4 FFN features {in_features} must be divisible by group size "
-                    f"{group_size}"
-                )
-            nvfp4_validation.validate_activation_scale(
-                weight.act_per_tensor_scale,
-                weight.act_quant == "dynamic",
-                device,
-                name,
-            )
-        if torch.is_grad_enabled() and (
-            weight.per_tensor_scale is not None and weight.per_tensor_scale.requires_grad
-        ):
-            raise RuntimeError("Quantized FFN is inference-only and does not support autograd")
 
 
 def _can_use_fused_residual(
@@ -754,172 +700,6 @@ def _run_convrot_int8_fast_path(  # noqa: PLR0913
     )
 
 
-def _run_nvfp4_fast_path(  # noqa: PLR0913
-    converted_input: torch.Tensor,
-    gate_up: PiperNVFP4Tensor,
-    down: PiperNVFP4Tensor,
-    gate_up_bias: torch.Tensor | None,
-    down_bias: torch.Tensor | None,
-    activation_fn: InputActivation,
-    up_first: bool,
-    *,
-    leading_shape: tuple[int | torch.SymInt, ...],
-    rows: int | torch.SymInt,
-    out_features: int | torch.SymInt,
-    residual: torch.Tensor | None,
-    residual_gate: torch.Tensor | None,
-    residual_gate_indices: torch.Tensor | None,
-    python_indexing: bool,
-    out: torch.Tensor | None,
-    chunk_rows: int | None,
-    prepared_input: PreparedInput | None,
-) -> torch.Tensor:
-    from piper_kernels.linear.nvfp4._functional import canonical_weight_scale  # noqa: PLC0415
-
-    from . import _nvfp4 as nvfp4_ffn  # noqa: PLC0415
-
-    contiguous_input = converted_input.contiguous()
-    canonical_gu_bias = None if gate_up_bias is None else gate_up_bias.contiguous()
-    canonical_down_bias = None if down_bias is None else down_bias.contiguous()
-    prepared_triple: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
-    if prepared_input is not None:
-        assert prepared_input.scale is not None
-        assert prepared_input.per_tensor_scale is not None
-        prepared_triple = (
-            prepared_input.data,
-            prepared_input.scale,
-            prepared_input.per_tensor_scale,
-        )
-    gu_scale = canonical_weight_scale(gate_up)
-    down_scale = canonical_weight_scale(down)
-    gu_group = gate_up.group_size if _is_convrot_nvfp4(gate_up) else None
-    down_group = down.group_size if _is_convrot_nvfp4(down) else None
-    gu_dynamic = gate_up.act_quant == "dynamic"
-    down_dynamic = down.act_quant == "dynamic"
-    resolved_chunk_rows = (
-        nvfp4_ffn.default_chunk_rows(
-            contiguous_input,
-            gate_up.qdata,
-            down.qdata,
-            activation_fn,
-            adds_residual=residual is not None,
-        )
-        if chunk_rows is None
-        else chunk_rows
-    )
-    gu_operands = nvfp4_ffn.LinearOperands(
-        gate_up.qdata,
-        gu_scale,
-        gate_up.per_tensor_scale,
-        gate_up.act_per_tensor_scale,
-        canonical_gu_bias,
-        gu_dynamic,
-        gu_group,
-        gate_up.high_first,
-    )
-    down_operands = nvfp4_ffn.LinearOperands(
-        down.qdata,
-        down_scale,
-        down.per_tensor_scale,
-        down.act_per_tensor_scale,
-        canonical_down_bias,
-        down_dynamic,
-        down_group,
-        down.high_first,
-    )
-    compiled_prepared_args = () if prepared_triple is None else prepared_triple
-    ops = _ChunkedFastPath(
-        validate=lambda: (
-            nvfp4_ffn.validate_ffn(
-                contiguous_input,
-                gu_operands,
-                down_operands,
-                activation_fn,
-                resolved_chunk_rows,
-                up_first=up_first,
-            ),
-            None
-            if prepared_triple is None
-            else nvfp4_ffn._validate_prepared_input(contiguous_input, *prepared_triple),
-        ),
-        run_eager=lambda target_out, residual_add: nvfp4_ffn.run_chunked_ffn(
-            contiguous_input,
-            gu_operands,
-            down_operands,
-            activation_fn,
-            resolved_chunk_rows,
-            up_first=up_first,
-            residual_add=residual_add,
-            out=target_out,
-            prepared_input=prepared_triple,
-        ),
-        run_compiled_plain=lambda: nvfp4_ffn.nvfp4_ffn_op(
-            contiguous_input,
-            gate_up.qdata,
-            gu_scale,
-            gate_up.per_tensor_scale,
-            gate_up.act_per_tensor_scale,
-            canonical_gu_bias,
-            gu_dynamic,
-            gu_group,
-            gate_up.high_first,
-            down.qdata,
-            down_scale,
-            down.per_tensor_scale,
-            down.act_per_tensor_scale,
-            canonical_down_bias,
-            down_dynamic,
-            down_group,
-            down.high_first,
-            activation_fn,
-            resolved_chunk_rows,
-            up_first,
-            *compiled_prepared_args,
-        ),
-        run_compiled_update=lambda target, fused: nvfp4_ffn.nvfp4_ffn_update_op(
-            contiguous_input,
-            gate_up.qdata,
-            gu_scale,
-            gate_up.per_tensor_scale,
-            gate_up.act_per_tensor_scale,
-            canonical_gu_bias,
-            gu_dynamic,
-            gu_group,
-            gate_up.high_first,
-            down.qdata,
-            down_scale,
-            down.per_tensor_scale,
-            down.act_per_tensor_scale,
-            canonical_down_bias,
-            down_dynamic,
-            down_group,
-            down.high_first,
-            activation_fn,
-            target,
-            fused.gate,
-            fused.gate_indices,
-            fused.python_indexing,
-            resolved_chunk_rows,
-            None,
-            None,
-            up_first,
-            *compiled_prepared_args,
-        ),
-    )
-    return _run_chunked_fast_path(
-        contiguous_input,
-        ops,
-        leading_shape=leading_shape,
-        rows=rows,
-        out_features=out_features,
-        residual=residual,
-        residual_gate=residual_gate,
-        residual_gate_indices=residual_gate_indices,
-        python_indexing=python_indexing,
-        out=out,
-    )
-
-
 def _generic_default_chunk_rows(
     input: torch.Tensor,  # noqa: A002
     projection_features: int | torch.SymInt,
@@ -944,28 +724,16 @@ def _slice_prepared_input(
     if prepared.format == "dense":
         data_2d = prepared.data.reshape(rows, prepared.in_features)
         return replace(prepared, data=data_2d[start:stop], leading_shape=(chunk_len,))
-    if prepared.format == "convrot_int8":
-        assert prepared.scale is not None
-        data_2d = prepared.data.view(rows, prepared.in_features)
-        scale_1d = prepared.scale.view(rows)
-        return replace(
-            prepared,
-            data=data_2d[start:stop],
-            scale=scale_1d[start:stop],
-            leading_shape=(chunk_len,),
-        )
+    assert prepared.format == "convrot_int8"
     assert prepared.scale is not None
-    from piper_kernels.linear.nvfp4 import _storage as nvfp4_storage  # noqa: PLC0415
-    from piper_kernels.weights.nvfp4 import _layout as nvfp4_layout  # noqa: PLC0415
-
-    chunk_qdata, chunk_scale = nvfp4_storage.prepared_input_chunk(
-        prepared.data,
-        prepared.scale,
-        start,
-        stop,
+    data_2d = prepared.data.view(rows, prepared.in_features)
+    scale_1d = prepared.scale.view(rows)
+    return replace(
+        prepared,
+        data=data_2d[start:stop],
+        scale=scale_1d[start:stop],
+        leading_shape=(chunk_len,),
     )
-    chunk_scale = chunk_scale.view(nvfp4_layout.scale_shape(chunk_len, prepared.in_features))
-    return replace(prepared, data=chunk_qdata, scale=chunk_scale, leading_shape=(chunk_len,))
 
 
 def _run_generic_ffn_slice(
@@ -1032,17 +800,6 @@ def _run_generic_ffn(  # noqa: PLR0913
     is_compiling = torch.compiler.is_compiling()
     default_chunk = _generic_default_chunk_rows(converted_input, gate_up_weight.shape[0])
     resolved_chunk = default_chunk if chunk_rows is None else chunk_rows
-    if (
-        prepared_input is not None
-        and prepared_input.format in ("nvfp4", "convrot_nvfp4")
-        and isinstance(rows, int)
-        and rows > resolved_chunk
-        and resolved_chunk % _GENERIC_CHUNK_GRANULARITY != 0
-    ):
-        resolved_chunk = max(
-            _GENERIC_CHUNK_GRANULARITY,
-            (resolved_chunk // _GENERIC_CHUNK_GRANULARITY) * _GENERIC_CHUNK_GRANULARITY,
-        )
     should_chunk = (
         isinstance(rows, int)
         and rows > resolved_chunk
@@ -1241,25 +998,6 @@ def _can_use_convrot_int8_fast_path(
     return int8_backend.select_linear_backend(converted_input) is not None
 
 
-def _can_use_nvfp4_fast_path(
-    converted_input: torch.Tensor,
-    gate_up_weight: torch.Tensor,
-    down_weight: torch.Tensor,
-) -> bool:
-    if not (_is_nvfp4(gate_up_weight) and _is_nvfp4(down_weight)):
-        return False
-    if gate_up_weight.act_quant is None or down_weight.act_quant is None:
-        return False
-    if converted_input.device.type != "cuda" or converted_input.dtype not in (
-        torch.float16,
-        torch.bfloat16,
-    ):
-        return False
-    from piper_kernels._triton.targets import AcceleratorTarget  # noqa: PLC0415
-
-    return AcceleratorTarget.from_device(converted_input.device).is_cuda_capability(12, 0)
-
-
 def _validate_prepared_input(
     prepared_input: PreparedInput | None,
     *,
@@ -1283,7 +1021,6 @@ def _validate_prepared_input(
     prepared_tensors = (
         prepared_input.data,
         prepared_input.scale,
-        prepared_input.per_tensor_scale,
     )
     if any(_is_dtensor(tensor) for tensor in prepared_tensors):
         raise TypeError(
@@ -1508,8 +1245,7 @@ def ffn(  # noqa: PLR0913
     """Run a dense, quantized, or mixed-format feed-forward network with fused ``gate_up``.
 
     Supports dense floating-point weights (with autograd when ``out=None``),
-    ``ConvRotInt8Tensor``, ``ConvRotTrellisTensor``, ``PiperNVFP4Tensor`` (W4A4 and
-    W4A16), and ``ConvRotNVFP4Tensor`` (W4A4 and W4A16), including mixed
+    ``ConvRotInt8Tensor``, and ``ConvRotTrellisTensor``, including mixed
     ``gate_up`` / ``down`` combinations.
 
     For ``activation_fn="swiglu"``, ``gate_up_weight`` has shape ``[2 * I, H]``,
@@ -1599,29 +1335,6 @@ def ffn(  # noqa: PLR0913
         assert _is_convrot_int8(converted_gu)
         assert _is_convrot_int8(converted_down)
         return _run_convrot_int8_fast_path(
-            converted_input,
-            converted_gu,
-            converted_down,
-            converted_gu_bias,
-            converted_down_bias,
-            spec.activation_fn,
-            up_first,
-            leading_shape=spec.leading_shape,
-            rows=spec.rows,
-            out_features=spec.out_features,
-            residual=residual,
-            residual_gate=residual_gate,
-            residual_gate_indices=residual_gate_indices,
-            python_indexing=python_indexing,
-            out=out,
-            chunk_rows=chunk_rows,
-            prepared_input=prepared_input,
-        )
-
-    if _can_use_nvfp4_fast_path(converted_input, converted_gu, converted_down):
-        assert _is_nvfp4(converted_gu)
-        assert _is_nvfp4(converted_down)
-        return _run_nvfp4_fast_path(
             converted_input,
             converted_gu,
             converted_down,

@@ -333,14 +333,7 @@ def _copy_dispatch(
         )
     for name, dst_val in dst_tensors.items():
         src_val = src_tensors[name]
-        fp8_scale_reshape = (
-            name == "scale"
-            and dst_val.dtype is torch.float8_e4m3fn
-            and dst_val.numel() == src_val.numel()
-        )
-        if dst_val.dtype is not src_val.dtype or (
-            tuple(dst_val.shape) != tuple(src_val.shape) and not fp8_scale_reshape
-        ):
+        if dst_val.dtype is not src_val.dtype or tuple(dst_val.shape) != tuple(src_val.shape):
             raise ValueError(
                 f"quantized weight storage tensor {name!r} mismatch in "
                 f"{type(dst_weight).__name__} copy_: "
@@ -350,12 +343,7 @@ def _copy_dispatch(
     for name, dst_val in dst_tensors.items():
         src_val = src_tensors[name]
         if dst_val is not src_val:
-            src_copy = (
-                src_val.view(dst_val.shape)
-                if tuple(src_val.shape) != tuple(dst_val.shape)
-                else src_val
-            )
-            dst_val.copy_(src_copy, non_blocking=non_blocking)
+            dst_val.copy_(src_val, non_blocking=non_blocking)
     return cast(torch.Tensor, dst_weight)
 
 

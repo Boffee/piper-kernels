@@ -4,8 +4,7 @@ import operator
 
 import pytest
 import torch
-from _accelerators import ensure_nvfp4_linear_ops, mock_cuda_target
-from _oracles import nvfp4_scale_shape
+from _accelerators import ensure_convrot_int8_linear_ops, mock_cuda_target
 from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.fx.experimental.symbolic_shapes import ShapeEnv
 
@@ -15,10 +14,8 @@ from piper_kernels.fusions.convrot_int8_piper import key as _dense_key  # noqa: 
 from piper_kernels.fusions.convrot_int8_piper import query as _dense_query  # noqa: F401
 from piper_kernels.fusions.convrot_int8_sparse_piper import key as int8_key
 from piper_kernels.fusions.convrot_int8_sparse_piper import query as int8_query
-from piper_kernels.fusions.nvfp4_sparse_piper import key as nvfp4_key
-from piper_kernels.fusions.nvfp4_sparse_piper import query as nvfp4_query
 
-_ = (int8_key, int8_query, nvfp4_key, nvfp4_query)
+_ = (int8_key, int8_query)
 _ACTIVATION_DTYPES = (torch.float16, torch.bfloat16)
 _NORM_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 _SLICE_END = torch.iinfo(torch.int64).max
@@ -274,7 +271,7 @@ def _build_norm_rope(
     )
 
 
-def _nvfp4_sparse_graph(
+def _convrot_int8_sparse_graph(
     dtype: torch.dtype,
     *,
     affine: bool = True,
@@ -286,8 +283,8 @@ def _nvfp4_sparse_graph(
     sin_spec: tuple[tuple[int, ...], torch.dtype, str, tuple[int, ...] | None] | None = None,
     escape_norm: bool = False,
 ) -> torch.fx.Graph:
-    """Build a complete fake NVFP4 sparse-attention FX graph exercising Q/K/V folding."""
-    ensure_nvfp4_linear_ops()
+    """Build a complete fake ConvRot INT8 sparse-attention FX graph exercising Q/K/V folding."""
+    ensure_convrot_int8_linear_ops()
     graph = torch.fx.Graph()
     device = "cuda:0"
     heads, head_dim = 2, 128
@@ -315,24 +312,17 @@ def _nvfp4_sparse_graph(
             wq = _placeholder(
                 graph,
                 f"{prefix}_wq",
-                torch.empty((heads * head_dim, 128), device=device, dtype=torch.uint8),
+                torch.empty((heads * head_dim, 256), device=device, dtype=torch.int8),
             )
             ws = _placeholder(
                 graph,
                 f"{prefix}_ws",
-                torch.empty(
-                    nvfp4_scale_shape(heads * head_dim, 256),
-                    device=device,
-                    dtype=torch.float8_e4m3fn,
-                ),
-            )
-            wgs = _placeholder(
-                graph, f"{prefix}_wgs", torch.empty((), device=device, dtype=torch.float32)
+                torch.empty((heads * head_dim, 1), device=device, dtype=torch.float32),
             )
             proj = _node(
                 graph,
-                torch.ops.piper_kernels.nvfp4_linear.default,
-                (hidden, wq, ws, wgs, None, None, True, False),
+                torch.ops.piper_kernels.convrot_int8_linear.default,
+                (hidden, wq, ws, None, 256, None, None),
                 torch.empty((1, 192, heads * head_dim), device=device, dtype=dtype),
             )
             projections.append(proj)
@@ -440,36 +430,40 @@ def test_transform_matcher_supports_canonical_full_rope(dtype, affine):
 
 @pytest.mark.parametrize("dtype", _ACTIVATION_DTYPES)
 @pytest.mark.parametrize("affine", [False, True])
-def test_nvfp4_sparse_graph_folds_norm_rope(monkeypatch, dtype, affine):
+def test_convrot_int8_sparse_graph_folds_norm_rope(monkeypatch, dtype, affine):
     mock_cuda_target(monkeypatch, (12, 0))
-    graph = _nvfp4_sparse_graph(dtype, affine=affine)
+    graph = _convrot_int8_sparse_graph(dtype, affine=affine)
     _fold_attention_graph(graph)
     targets = [node.target for node in graph.nodes if node.op == "call_function"]
-    assert targets.count(torch.ops.piper_kernels.nvfp4_sparse_piper_project_query.default) == 1
+    assert (
+        targets.count(torch.ops.piper_kernels.convrot_int8_sparse_piper_project_query.default) == 1
+    )
     query_node = next(
         node
         for node in graph.nodes
-        if node.target is torch.ops.piper_kernels.nvfp4_sparse_piper_project_query.default
+        if node.target is torch.ops.piper_kernels.convrot_int8_sparse_piper_project_query.default
     )
-    assert (query_node.args[7] is not None) is affine
+    assert (query_node.args[4] is not None) is affine
 
 
-def test_nvfp4_sparse_graph_rejects_escaping_normalized_intermediate(monkeypatch):
+def test_convrot_int8_sparse_graph_rejects_escaping_normalized_intermediate(monkeypatch):
     mock_cuda_target(monkeypatch, (12, 0))
-    graph = _nvfp4_sparse_graph(torch.bfloat16, affine=True, escape_norm=True)
+    graph = _convrot_int8_sparse_graph(torch.bfloat16, affine=True, escape_norm=True)
     _fold_attention_graph(graph)
     targets = [node.target for node in graph.nodes if node.op == "call_function"]
-    assert torch.ops.piper_kernels.nvfp4_sparse_piper_project_query.default not in targets
+    assert torch.ops.piper_kernels.convrot_int8_sparse_piper_project_query.default not in targets
 
 
 @pytest.mark.parametrize("dtype", _ACTIVATION_DTYPES)
 @pytest.mark.parametrize("affine", [False, True])
-def test_nvfp4_sparse_graph_supports_canonical_full_rope(monkeypatch, dtype, affine):
+def test_convrot_int8_sparse_graph_supports_canonical_full_rope(monkeypatch, dtype, affine):
     mock_cuda_target(monkeypatch, (12, 0))
-    graph = _nvfp4_sparse_graph(dtype, affine=affine, rotary_dim=None, half_rotary_dim=64)
+    graph = _convrot_int8_sparse_graph(dtype, affine=affine, rotary_dim=None, half_rotary_dim=64)
     _fold_attention_graph(graph)
     targets = [node.target for node in graph.nodes if node.op == "call_function"]
-    assert targets.count(torch.ops.piper_kernels.nvfp4_sparse_piper_project_query.default) == 1
+    assert (
+        targets.count(torch.ops.piper_kernels.convrot_int8_sparse_piper_project_query.default) == 1
+    )
 
 
 @pytest.mark.parametrize("dtype", [None, *_NORM_DTYPES])
@@ -489,10 +483,12 @@ def test_rmsnorm_guard_accepts_metadata_without_tensor_contents(monkeypatch, dty
     )
     mock_cuda_target(monkeypatch, (12, 0))
     norm_spec = None if dtype is None else ((128,), dtype, "cuda:0", None)
-    fx_graph = _nvfp4_sparse_graph(torch.bfloat16, affine=dtype is not None, norm_spec=norm_spec)
+    fx_graph = _convrot_int8_sparse_graph(
+        torch.bfloat16, affine=dtype is not None, norm_spec=norm_spec
+    )
     _fold_attention_graph(fx_graph)
     targets = [node.target for node in fx_graph.nodes if node.op == "call_function"]
-    assert torch.ops.piper_kernels.nvfp4_sparse_piper_project_query.default in targets
+    assert torch.ops.piper_kernels.convrot_int8_sparse_piper_project_query.default in targets
 
 
 @pytest.mark.parametrize("epsilon", [True, 0, -1, float("inf"), float("nan"), None])
@@ -506,10 +502,12 @@ def test_rmsnorm_guard_rejects_invalid_python_epsilon(monkeypatch, epsilon):
     )
     if epsilon is not None:
         mock_cuda_target(monkeypatch, (12, 0))
-        graph = _nvfp4_sparse_graph(torch.bfloat16, affine=False, norm_epsilon=epsilon)
+        graph = _convrot_int8_sparse_graph(torch.bfloat16, affine=False, norm_epsilon=epsilon)
         _fold_attention_graph(graph)
         targets = [node.target for node in graph.nodes if node.op == "call_function"]
-        assert torch.ops.piper_kernels.nvfp4_sparse_piper_project_query.default not in targets
+        assert (
+            torch.ops.piper_kernels.convrot_int8_sparse_piper_project_query.default not in targets
+        )
 
 
 @pytest.mark.parametrize("invalid", ["dtype", "width", "stride", "device", "missing", "node"])
@@ -539,10 +537,14 @@ def test_rmsnorm_guard_rejects_invalid_weight_metadata(monkeypatch, invalid):
             "stride": ((128,), torch.float32, "cuda:0", (2,)),
             "device": ((128,), torch.float32, "cpu", None),
         }
-        fx_graph = _nvfp4_sparse_graph(torch.bfloat16, affine=True, norm_spec=spec_map[invalid])
+        fx_graph = _convrot_int8_sparse_graph(
+            torch.bfloat16, affine=True, norm_spec=spec_map[invalid]
+        )
         _fold_attention_graph(fx_graph)
         targets = [n.target for n in fx_graph.nodes if n.op == "call_function"]
-        assert torch.ops.piper_kernels.nvfp4_sparse_piper_project_query.default not in targets
+        assert (
+            torch.ops.piper_kernels.convrot_int8_sparse_piper_project_query.default not in targets
+        )
 
 
 @pytest.mark.parametrize(
@@ -578,7 +580,7 @@ def test_rope_guard_preserves_static_width_checks(monkeypatch, rotary_dim, half_
     if not isinstance(rotary_dim, bool) and valid:
         mock_cuda_target(monkeypatch, (12, 0))
         cos_spec = ((192, rotary_dim), torch.float32, "cuda:0", None)
-        fx_graph = _nvfp4_sparse_graph(
+        fx_graph = _convrot_int8_sparse_graph(
             torch.bfloat16,
             affine=True,
             rotary_dim=None if rotary_dim == 128 else rotary_dim,
@@ -588,7 +590,7 @@ def test_rope_guard_preserves_static_width_checks(monkeypatch, rotary_dim, half_
         )
         _fold_attention_graph(fx_graph)
         targets = [node.target for node in fx_graph.nodes if node.op == "call_function"]
-        assert torch.ops.piper_kernels.nvfp4_sparse_piper_project_query.default in targets
+        assert torch.ops.piper_kernels.convrot_int8_sparse_piper_project_query.default in targets
 
 
 @pytest.mark.parametrize(
@@ -628,7 +630,7 @@ def test_rope_guard_rejects_invalid_table_metadata(monkeypatch, invalid):
             "stride": ((192, 96), torch.float32, "cuda:0", (192, 2)),
             "device": ((192, 96), torch.float32, "cpu", None),
         }
-        fx_graph = _nvfp4_sparse_graph(
+        fx_graph = _convrot_int8_sparse_graph(
             torch.bfloat16,
             affine=True,
             cos_spec=cos_map[invalid],
@@ -636,7 +638,9 @@ def test_rope_guard_rejects_invalid_table_metadata(monkeypatch, invalid):
         )
         _fold_attention_graph(fx_graph)
         targets = [node.target for node in fx_graph.nodes if node.op == "call_function"]
-        assert torch.ops.piper_kernels.nvfp4_sparse_piper_project_query.default not in targets
+        assert (
+            torch.ops.piper_kernels.convrot_int8_sparse_piper_project_query.default not in targets
+        )
 
 
 def test_rope_guard_preserves_symbolic_dimensions_without_adding_shape_guards():
@@ -763,45 +767,25 @@ def test_invalid_or_ambiguous_head_width_is_rejected(shape, head_dim, exc, messa
             )
 
 
-@pytest.mark.parametrize("family", ["int8", "nvfp4"])
 @pytest.mark.parametrize("operation", ["query", "key"])
 @pytest.mark.parametrize("head_dim", [64, 128])
-def test_weightless_projection_fake_kernel_keeps_the_explicit_head_width(
-    family, operation, head_dim
-):
+def test_weightless_projection_fake_kernel_keeps_the_explicit_head_width(operation, head_dim):
     rows, heads, width = 193, 2, 256
     with torch.device("meta"):
-        if family == "int8":
-            prepared = (
-                torch.empty((1, rows, width), dtype=torch.int8),
-                torch.empty((1, rows), dtype=torch.float32),
-                torch.empty((heads * head_dim, width), dtype=torch.int8),
-                torch.empty((heads * head_dim, 1), dtype=torch.float32),
-            )
-            op = (
-                torch.ops.piper_kernels.convrot_int8_sparse_piper_project_query.default
-                if operation == "query"
-                else torch.ops.piper_kernels.convrot_int8_sparse_piper_project_key.default
-            )
-        else:
-            prepared = (
-                torch.empty((rows, width // 2), dtype=torch.uint8),
-                torch.empty((64, 64), dtype=torch.float8_e4m3fn),
-                torch.empty((), dtype=torch.float32),
-                torch.empty((heads * head_dim, width // 2), dtype=torch.uint8),
-                torch.empty((64, 64), dtype=torch.float8_e4m3fn),
-                None,
-                None,
-            )
-            op = (
-                torch.ops.piper_kernels.nvfp4_sparse_piper_project_query.default
-                if operation == "query"
-                else torch.ops.piper_kernels.nvfp4_sparse_piper_project_key.default
-            )
+        prepared = (
+            torch.empty((1, rows, width), dtype=torch.int8),
+            torch.empty((1, rows), dtype=torch.float32),
+            torch.empty((heads * head_dim, width), dtype=torch.int8),
+            torch.empty((heads * head_dim, 1), dtype=torch.float32),
+        )
+        op = (
+            torch.ops.piper_kernels.convrot_int8_sparse_piper_project_query.default
+            if operation == "query"
+            else torch.ops.piper_kernels.convrot_int8_sparse_piper_project_key.default
+        )
         cos = torch.empty((rows, head_dim // 2), dtype=torch.float32)
         sin = torch.empty_like(cos)
-    policy = (head_dim**-0.5,) if operation == "query" else ()
-    policy += (128, 0) if family == "nvfp4" else (0,)
+    policy = (head_dim**-0.5, 0) if operation == "query" else (0,)
     args = (*prepared, None, cos, sin, 1e-5, *policy)
     with pytest.raises(ValueError, match="explicit head_dim"):
         op(*args)

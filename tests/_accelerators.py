@@ -95,14 +95,6 @@ def blackwell_cuda_available() -> bool:
     ).cuda_capability_at_least(10)
 
 
-def w4a16_nvfp4_available() -> bool:
-    """Return whether the default GPU supports weight-only W4A16 NVFP4 execution."""
-    return (
-        torch.cuda.is_available()
-        and AcceleratorTarget.from_device(torch.device("cuda")).supports_nvfp4_w4a16
-    )
-
-
 def trellis_moe_available() -> bool:
     """Return whether the default GPU supports ConvRot Trellis MoE execution."""
     return (
@@ -182,23 +174,6 @@ def ensure_convrot_int8_linear_ops() -> None:
         torch.empty(32, 1, dtype=torch.float32, device="meta"),
         group_size=64,
         logical_dtype=torch.bfloat16,
-    )
-    with torch.no_grad():
-        F.linear(torch.empty(0, 64, dtype=torch.bfloat16, device="meta"), weight)
-
-
-def ensure_nvfp4_linear_ops() -> None:
-    """Register NVFP4 linear custom ops via public ``F.linear`` without ConvRot registration."""
-    if hasattr(torch.ops.piper_kernels, "nvfp4_linear"):
-        return
-    from piper_kernels.weights.nvfp4 import PiperNVFP4Tensor  # noqa: PLC0415 - keep import lazy
-
-    weight = PiperNVFP4Tensor.from_quantized(
-        torch.empty(128, 32, dtype=torch.uint8, device="meta"),
-        torch.empty(32, 16, dtype=torch.float8_e4m3fn, device="meta"),
-        logical_dtype=torch.bfloat16,
-        is_swizzled_scales=True,
-        act_quant="dynamic",
     )
     with torch.no_grad():
         F.linear(torch.empty(0, 64, dtype=torch.bfloat16, device="meta"), weight)

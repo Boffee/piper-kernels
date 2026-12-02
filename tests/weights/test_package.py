@@ -9,10 +9,8 @@ import torch
 
 from piper_kernels.gguf import GGUFQuantizationType
 from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
-from piper_kernels.weights.convrot.nvfp4 import ConvRotNVFP4Tensor
 from piper_kernels.weights.convrot.trellis import ConvRotTrellisTensor
 from piper_kernels.weights.gguf import GgufTensor
-from piper_kernels.weights.nvfp4 import PiperNVFP4Tensor
 
 
 def _sample_trellis_weight(*, variable_rows: bool = False) -> ConvRotTrellisTensor:
@@ -67,28 +65,19 @@ class NoLinear(importlib.abc.MetaPathFinder):
 sys.meta_path.insert(0, NoLinear())
 from piper_kernels.gguf import GGUFQuantizationType
 from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
-from piper_kernels.weights.convrot.nvfp4 import ConvRotNVFP4Tensor
 from piper_kernels.weights.convrot.trellis import ConvRotTrellisTensor
 from piper_kernels.weights.gguf import GgufTensor
-from piper_kernels.weights.nvfp4 import PiperNVFP4Tensor
 from piper_kernels.weights.sharding import shard_quantized_weight
 
-# All formats share the same import barrier, with fresh weights for each case.
-for weight_type, kwargs in (
-    (ConvRotInt8Tensor, {"group_size": 16}),
-    (PiperNVFP4Tensor, {"compute_per_tensor_scale": True}),
-    (ConvRotNVFP4Tensor, {"group_size": 16, "compute_per_tensor_scale": True}),
-):
-    print(f"checking {weight_type.__name__}", flush=True)
-    source = torch.randn(8, 64)
-    weight = weight_type.from_hp(source, **kwargs)
-    assert weight.dequantize().shape == source.shape
-    assert weight.clone().float().shape == source.shape
-    assert shard_quantized_weight(weight, dim=0, start=0, length=4).shape == (4, 64)
-    weight.add_(torch.ones_like(source), alpha=0.25)
-    weight.addmm_(torch.ones(8, 2), torch.ones(2, 64), alpha=0.125)
-    assert torch.isfinite(weight.dequantize()).all()
-    assert not any(name.startswith("piper_kernels.linear") for name in sys.modules)
+source = torch.randn(8, 64)
+weight = ConvRotInt8Tensor.from_hp(source, group_size=16)
+assert weight.dequantize().shape == source.shape
+assert weight.clone().float().shape == source.shape
+assert shard_quantized_weight(weight, dim=0, start=0, length=4).shape == (4, 64)
+weight.add_(torch.ones_like(source), alpha=0.25)
+weight.addmm_(torch.ones(8, 2), torch.ones(2, 64), alpha=0.125)
+assert torch.isfinite(weight.dequantize()).all()
+assert not any(name.startswith("piper_kernels.linear") for name in sys.modules)
 
 trellis = ConvRotTrellisTensor.from_quantized(
     torch.randint(0, 256, (8, 4, 12), dtype=torch.uint8),
@@ -120,8 +109,6 @@ assert not any(name.startswith("piper_kernels.linear") for name in sys.modules)
     "weight_type",
     [
         ConvRotInt8Tensor,
-        PiperNVFP4Tensor,
-        ConvRotNVFP4Tensor,
         "convrot_trellis_uniform",
         "convrot_trellis_variable",
         GgufTensor,
@@ -142,11 +129,8 @@ def test_mmap_checkpoint_and_parameter_assignment_preserve_storage(tmp_path, wei
         expected_type = GgufTensor
     else:
         source = torch.randn(8, 64)
-        kwargs = {} if weight_type is PiperNVFP4Tensor else {"group_size": 16}
-        if weight_type is not ConvRotInt8Tensor:
-            kwargs.update(compute_per_tensor_scale=True, act_per_tensor_scale=torch.tensor(0.125))
-        weight = weight_type.from_hp(source, **kwargs)
-        expected_type = weight_type
+        weight = ConvRotInt8Tensor.from_hp(source, group_size=16)
+        expected_type = ConvRotInt8Tensor
     checkpoint = tmp_path / "weight.pt"
     torch.save({"weight": weight}, checkpoint)
     safe_types = (
@@ -178,8 +162,6 @@ def test_mmap_checkpoint_and_parameter_assignment_preserve_storage(tmp_path, wei
         ("piper_kernels.linear.convrot", "ConvRotTrellisTensor"),
         ("piper_kernels.linear.convrot.int8", "ConvRotInt8Tensor"),
         ("piper_kernels.linear.convrot.int8", "ConvRotTrellisTensor"),
-        ("piper_kernels.linear.convrot.nvfp4", "ConvRotNVFP4Tensor"),
-        ("piper_kernels.linear.nvfp4", "PiperNVFP4Tensor"),
     ],
 )
 def test_tensor_exports_live_only_in_weight_packages(module, name):

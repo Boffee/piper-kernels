@@ -137,11 +137,6 @@ class AcceleratorTarget:
         return self.cuda_capability_at_least(8, 9)
 
     @property
-    def supports_nvfp4_w4a16(self) -> bool:
-        """Return whether NVFP4 W4A16 execution is supported on this target."""
-        return self.is_sm12x
-
-    @property
     def supports_trellis_moe(self) -> bool:
         """Return whether ConvRot Trellis MoE GPU execution is supported on this target."""
         return (self.is_nvidia_cuda and self.cuda_capability_at_least(7, 5)) or (

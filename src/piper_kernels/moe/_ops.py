@@ -28,14 +28,10 @@ from piper_kernels.weights.convrot._rotation import validate_group_size
 
 from . import reference
 
-type _MoEWeightKind = Literal["nvfp4", "convrot_int8", "convrot_trellis"]
+type _MoEWeightKind = Literal["convrot_int8", "convrot_trellis"]
 
 _SUPPORTED_LOGICAL_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 _SUPPORTED_WEIGHT_FORMATS = (
-    "nvfp4",
-    "convrot_nvfp4",
-    "nvfp4_w4a16",
-    "convrot_nvfp4_w4a16",
     "convrot_int8",
     "convrot_trellis",
 )
@@ -58,12 +54,9 @@ class _MoEWeightStorage:
     gate_up_scale: torch.Tensor
     down_qdata: torch.Tensor
     down_scale: torch.Tensor
-    gate_up_global_scale: torch.Tensor | None = None
-    down_global_scale: torch.Tensor | None = None
     group_size: int = 0
     activation_fn: str = "swiglu"
     up_first: bool = False
-    high_first: bool = False
     gate_up_block_scales: torch.Tensor | None = None
     down_block_scales: torch.Tensor | None = None
     gate_up_row_offsets: torch.Tensor | None = None
@@ -72,7 +65,6 @@ class _MoEWeightStorage:
     down_slot_offsets: torch.Tensor | None = None
     gate_up_block_size: int = 0
     down_block_size: int = 0
-    act_quant: str | None = None
     gate_bound: float | None = None
     up_bound: float | None = None
 
@@ -120,8 +112,6 @@ class _MoEWeightStorage:
             self.gate_up_scale,
             self.down_qdata,
             self.down_scale,
-            self.gate_up_global_scale,
-            self.down_global_scale,
             self.gate_up_block_scales,
             self.down_block_scales,
             self.gate_up_row_offsets,
@@ -131,12 +121,11 @@ class _MoEWeightStorage:
         )
 
 
-_OP_MID_DEFAULTS: tuple[object, ...] = (None, None, None, None, None)
+_OP_MID_DEFAULTS: tuple[object, ...] = (None, None, None)
 _OP_TAIL_DEFAULTS: tuple[object, ...] = (
     0,
     "swiglu",
     False,
-    False,
     0,
     None,
     None,
@@ -146,7 +135,6 @@ _OP_TAIL_DEFAULTS: tuple[object, ...] = (
     None,
     0,
     0,
-    None,
     None,
     None,
 )
@@ -176,20 +164,20 @@ class _MoEOperands:
         req = 8 if inplace else 7
         a: Any = args + defaults[len(args) - req :]
         if inplace:
-            out, mid, acc, tail = a[7], a[8:13], a[13], a[14:]
+            out, mid, acc, tail = a[7], a[8:11], a[11], a[12:]
         else:
-            out, mid, acc, tail = None, a[7:12], False, a[12:]
+            out, mid, acc, tail = None, a[7:10], False, a[10:]
         return cls(
             input=a[0],
             topk_ids=a[1],
             topk_weights=a[2],
-            weights=_MoEWeightStorage(*a[3:7], *mid[:2], *tail[:4], *tail[5:]),
-            expert_to_slot=mid[2],
-            prepared_data=mid[3],
-            prepared_scale=mid[4],
+            weights=_MoEWeightStorage(*a[3:7], *tail[:3], *tail[4:]),
+            expert_to_slot=mid[0],
+            prepared_data=mid[1],
+            prepared_scale=mid[2],
             out=out,
             accumulate=acc,
-            active_slots_hint=tail[4],
+            active_slots_hint=tail[3],
         )
 
     def op_args(self, *, inplace: bool) -> tuple[Any, ...]:
@@ -204,8 +192,6 @@ class _MoEOperands:
             w.down_scale,
         )
         mid: tuple[Any, ...] = (
-            w.gate_up_global_scale,
-            w.down_global_scale,
             self.expert_to_slot,
             self.prepared_data,
             self.prepared_scale,
@@ -214,7 +200,6 @@ class _MoEOperands:
             w.group_size,
             w.activation_fn,
             w.up_first,
-            w.high_first,
             self.active_slots_hint,
             w.gate_up_block_scales,
             w.down_block_scales,
@@ -224,7 +209,6 @@ class _MoEOperands:
             w.down_slot_offsets,
             w.gate_up_block_size,
             w.down_block_size,
-            w.act_quant,
             w.gate_bound,
             w.up_bound,
         )
@@ -253,27 +237,12 @@ class _MoEOperands:
             w.group_size,
             w.activation_fn,
             w.up_first,
-            w.high_first,
             self.active_slots_hint,
             w.gate_up_block_size,
             w.down_block_size,
-            w.act_quant,
             w.gate_bound,
             w.up_bound,
         )
-
-
-def _validate_nvfp4_widths(group_size: int, hidden_size: int, intermediate_size: int) -> None:
-    from piper_kernels.weights.nvfp4 import _layout as nvfp4_layout  # noqa: PLC0415
-
-    if hidden_size % nvfp4_layout.BLOCK_SIZE or intermediate_size % nvfp4_layout.BLOCK_SIZE:
-        raise ValueError("NVFP4 MoE hidden_size and intermediate_size must be multiples of 16")
-    if group_size != 0:
-        validate_group_size(group_size)
-        if hidden_size % group_size or intermediate_size % group_size:
-            raise ValueError(
-                f"ConvRot NVFP4 MoE dimensions must be divisible by group_size {group_size}"
-            )
 
 
 def _validate_convrot_widths(
@@ -299,7 +268,6 @@ def validate_named_weight_format(
     group_size: int,
     hidden_size: int,
     intermediate_size: int,
-    high_first: bool,
     accel: AcceleratorTarget | None = None,
     block_size: int | None = None,
     variable_rows: bool = False,
@@ -309,24 +277,8 @@ def validate_named_weight_format(
     """Validate named MoE format constraints shared by ``from_hp`` and offline compilation."""
     if weight_format not in _SUPPORTED_WEIGHT_FORMATS:
         raise ValueError(f"Unsupported MoE weight_format {weight_format!r}")
-    if weight_format in ("nvfp4", "convrot_nvfp4", "nvfp4_w4a16", "convrot_nvfp4_w4a16"):
-        if accel is not None and not accel.supports_nvfp4_w4a16:
-            raise ValueError(
-                "NVFP4 MoE requires NVIDIA SM12x "
-                f"(use ConvRot INT8 or ConvRot Trellis on other GPUs), got {accel}"
-            )
-        if weight_format in ("nvfp4", "nvfp4_w4a16"):
-            if group_size != 0:
-                suggested = "convrot_nvfp4" if weight_format == "nvfp4" else "convrot_nvfp4_w4a16"
-                raise ValueError(f"{weight_format} requires group_size=0; use {suggested}")
-        elif group_size == 0:
-            raise ValueError(f"{weight_format} requires group_size in (16, 64, 256)")
-        _validate_nvfp4_widths(group_size, hidden_size, intermediate_size)
-        return
 
     label = "ConvRot INT8 MoE" if weight_format == "convrot_int8" else "ConvRot Trellis MoE"
-    if high_first:
-        raise ValueError(f"{label} weights do not support high_first")
     if (
         weight_format == "convrot_int8"
         and accel is not None
@@ -367,23 +319,6 @@ def _require_strided_contiguous(
         raise ValueError(f"{name} must be contiguous per expert slot")
     if tensor.is_neg() or tensor.is_conj():
         raise ValueError(f"{name} must not use negated or conjugated views")
-
-
-def _validate_global_scale(
-    scale: torch.Tensor | None,
-    *,
-    name: str,
-    num_slots: int,
-    device: torch.device,
-) -> None:
-    if scale is None:
-        return
-    if scale.dtype is not torch.float32 or tuple(scale.shape) != (num_slots,):
-        raise ValueError(
-            f"{name} must be float32 with shape {(num_slots,)}, "
-            f"got {scale.dtype} {tuple(scale.shape)}"
-        )
-    _require_strided_contiguous(scale, name=name, device=device)
 
 
 def _validate_trellis_projection(
@@ -490,12 +425,8 @@ def _validate_weight_storage(
     reference.validate_moe_activation_bounds(
         weights.activation_fn, weights.gate_bound, weights.up_bound
     )
-    if not isinstance(weights.up_first, bool) or not isinstance(weights.high_first, bool):
-        raise TypeError("MoE up_first and high_first must be booleans")
-    if weights.act_quant is not None and (
-        type(weights.act_quant) is not str or weights.act_quant != "dynamic"
-    ):
-        raise ValueError(f"MoE act_quant must be None or 'dynamic', got {weights.act_quant!r}")
+    if not isinstance(weights.up_first, bool):
+        raise TypeError("MoE up_first must be a boolean")
     group_size = weights.group_size
     if isinstance(group_size, bool) or not isinstance(group_size, (int, torch.SymInt)):
         raise TypeError(f"MoE group_size must be an integer, got {group_size!r}")
@@ -504,13 +435,7 @@ def _validate_weight_storage(
 
     device = weights.gate_up_qdata.device
     if weights.has_trellis:
-        if weights.high_first:
-            raise ValueError("ConvRot Trellis MoE weights do not support high_first nibble packing")
-        if weights.act_quant is not None:
-            raise ValueError("ConvRot Trellis MoE weights do not support NVFP4 act_quant")
         validate_group_size(group_size)
-        if weights.gate_up_global_scale is not None or weights.down_global_scale is not None:
-            raise ValueError("ConvRot Trellis MoE weights do not use per-expert global scales")
         if (
             weights.gate_up_block_scales is None
             or weights.down_block_scales is None
@@ -581,51 +506,8 @@ def _validate_weight_storage(
     ):
         _require_strided_contiguous(tensor, name=name, device=device)
 
-    if weights.gate_up_qdata.dtype is torch.uint8:
-        from piper_kernels.weights.nvfp4 import _layout as nvfp4_layout  # noqa: PLC0415
-
-        num_slots, hidden_size, packed_intermediate = weights.down_qdata.shape
-        intermediate_size = 2 * packed_intermediate
-        if hidden_size <= 0 or intermediate_size <= 0:
-            raise ValueError("MoE hidden_size and intermediate_size must be positive")
-        _validate_nvfp4_widths(group_size, hidden_size, intermediate_size)
-        gate_up_out = intermediate_size * (2 if weights.activation.is_gated else 1)
-        expected_up_scale = (num_slots, *nvfp4_layout.scale_shape(gate_up_out, hidden_size))
-        expected_down_scale = (
-            num_slots,
-            *nvfp4_layout.scale_shape(hidden_size, intermediate_size),
-        )
-        if (
-            weights.down_qdata.dtype is not torch.uint8
-            or weights.gate_up_scale.dtype is not torch.float8_e4m3fn
-            or weights.down_scale.dtype is not torch.float8_e4m3fn
-            or tuple(weights.gate_up_qdata.shape) != (num_slots, gate_up_out, hidden_size // 2)
-            or tuple(weights.gate_up_scale.shape) != expected_up_scale
-            or tuple(weights.down_scale.shape) != expected_down_scale
-        ):
-            raise ValueError("NVFP4 MoE weight storage shapes or dtypes are invalid")
-        _validate_global_scale(
-            weights.gate_up_global_scale,
-            name="gate_up_global_scale",
-            num_slots=num_slots,
-            device=device,
-        )
-        _validate_global_scale(
-            weights.down_global_scale,
-            name="down_global_scale",
-            num_slots=num_slots,
-            device=device,
-        )
-        return "nvfp4", num_slots, hidden_size, intermediate_size, device
-
     if weights.gate_up_qdata.dtype is torch.int8:
-        if weights.high_first:
-            raise ValueError("ConvRot INT8 MoE weights do not support high_first nibble packing")
-        if weights.act_quant is not None:
-            raise ValueError("ConvRot INT8 MoE weights do not support NVFP4 act_quant")
         validate_group_size(group_size)
-        if weights.gate_up_global_scale is not None or weights.down_global_scale is not None:
-            raise ValueError("ConvRot INT8 MoE weights do not use per-expert global scales")
         num_slots, hidden_size, intermediate_size = weights.down_qdata.shape
         if hidden_size <= 0 or intermediate_size <= 0:
             raise ValueError("MoE hidden_size and intermediate_size must be positive")
@@ -643,8 +525,8 @@ def _validate_weight_storage(
         return "convrot_int8", num_slots, hidden_size, intermediate_size, device
 
     raise ValueError(
-        f"MoE gate_up_qdata must be uint8 (NVFP4/Trellis) or int8 (ConvRot INT8), "
-        f"got {weights.gate_up_qdata.dtype}"
+        "MoE gate_up_qdata must be int8 (ConvRot INT8) or uint8 with Trellis block scales "
+        f"(ConvRot Trellis), got {weights.gate_up_qdata.dtype}"
     )
 
 
@@ -779,8 +661,6 @@ def _reject_autograd(ops: _MoEOperands) -> None:
         for tensor in (
             w.gate_up_scale,
             w.down_scale,
-            w.gate_up_global_scale,
-            w.down_global_scale,
             w.gate_up_block_scales,
             w.down_block_scales,
         )
@@ -851,23 +731,9 @@ def _reject_weight_aliasing(ops: _MoEOperands) -> None:
             raise ValueError("MoE out tensor must not alias weight storage")
 
 
-def _validate_nvfp4_gpu_device(device: torch.device, weight_format: _MoEWeightKind) -> None:
-    if (
-        device.type == "cuda"
-        and weight_format == "nvfp4"
-        and not AcceleratorTarget.from_device(device).supports_nvfp4_w4a16
-    ):
-        raise ValueError(
-            "NVFP4 MoE GPU execution requires NVIDIA SM12x "
-            "(use ConvRot INT8 or ConvRot Trellis on other GPUs)"
-        )
-
-
 def _validate_before_mutating(ops: _MoEOperands) -> tuple[_MoEWeightKind, int, int]:
     validated = _validate_op_operands(ops)
-    weight_format, _, _ = validated
     if ops.input.device.type != "meta":
-        _validate_nvfp4_gpu_device(ops.input.device, weight_format)
         _reject_weight_aliasing(ops)
     return validated
 
@@ -906,9 +772,7 @@ def _resolve_gpu_target(
         from piper_kernels.linear.convrot.int8 import _backend as int8_backend  # noqa: PLC0415
 
         return target if int8_backend.select_linear_backend_for_target(target) is not None else None
-    if weight_format == "convrot_trellis":
-        return target if target.supports_trellis_moe else None
-    return target if target.supports_nvfp4_w4a16 else None
+    return target if target.supports_trellis_moe else None
 
 
 def _is_eager_execution(ops: _MoEOperands) -> bool:
@@ -924,10 +788,8 @@ def _run_moe_ffn(ops: _MoEOperands) -> torch.Tensor:
         weight_format, num_slots, rows = prevalidated
     else:
         weight_format, num_slots, rows = _validate_op_operands(ops)
-        if is_concrete:
-            _validate_nvfp4_gpu_device(ops.input.device, weight_format)
-            if ops.out is not None:
-                _reject_weight_aliasing(ops)
+        if is_concrete and ops.out is not None:
+            _reject_weight_aliasing(ops)
 
     out = ops.out
     top_k = ops.topk_ids.shape[-1]
@@ -986,8 +848,6 @@ def _run_moe_ffn(ops: _MoEOperands) -> torch.Tensor:
         w.gate_up_scale,
         w.down_qdata,
         w.down_scale,
-        w.gate_up_global_scale,
-        w.down_global_scale,
         expert_to_slot,
         prepared_data,
         prepared_scale,
@@ -996,7 +856,6 @@ def _run_moe_ffn(ops: _MoEOperands) -> torch.Tensor:
         group_size=w.group_size,
         activation_fn=w.activation_fn,
         up_first=w.up_first,
-        high_first=w.high_first,
         gate_up_block_scales=w.gate_up_block_scales,
         down_block_scales=w.down_block_scales,
         gate_up_row_offsets=w.gate_up_row_offsets,
@@ -1005,7 +864,6 @@ def _run_moe_ffn(ops: _MoEOperands) -> torch.Tensor:
         down_slot_offsets=w.down_slot_offsets,
         gate_up_block_size=w.gate_up_block_size,
         down_block_size=w.down_block_size,
-        act_quant=w.act_quant,
         gate_bound=w.gate_bound,
         up_bound=w.up_bound,
     )
@@ -1020,15 +878,12 @@ def moe_ffn(
     gate_up_scale: torch.Tensor,
     down_qdata: torch.Tensor,
     down_scale: torch.Tensor,
-    gate_up_global_scale: torch.Tensor | None = None,
-    down_global_scale: torch.Tensor | None = None,
     expert_to_slot: torch.Tensor | None = None,
     prepared_data: torch.Tensor | None = None,
     prepared_scale: torch.Tensor | None = None,
     group_size: int = 0,
     activation_fn: str = "swiglu",
     up_first: bool = False,
-    high_first: bool = False,
     active_slots_hint: int = 0,
     gate_up_block_scales: torch.Tensor | None = None,
     down_block_scales: torch.Tensor | None = None,
@@ -1038,7 +893,6 @@ def moe_ffn(
     down_slot_offsets: torch.Tensor | None = None,
     gate_up_block_size: int = 0,
     down_block_size: int = 0,
-    act_quant: str | None = None,
     gate_bound: float | None = None,
     up_bound: float | None = None,
 ) -> torch.Tensor:
@@ -1053,12 +907,9 @@ def moe_ffn(
                 gate_up_scale,
                 down_qdata,
                 down_scale,
-                gate_up_global_scale,
-                down_global_scale,
                 group_size,
                 activation_fn,
                 up_first,
-                high_first,
                 gate_up_block_scales,
                 down_block_scales,
                 gate_up_row_offsets,
@@ -1067,7 +918,6 @@ def moe_ffn(
                 down_slot_offsets,
                 gate_up_block_size,
                 down_block_size,
-                act_quant,
                 gate_bound,
                 up_bound,
             ),
@@ -1099,8 +949,6 @@ def moe_ffn_(
     down_qdata: torch.Tensor,
     down_scale: torch.Tensor,
     out: torch.Tensor,
-    gate_up_global_scale: torch.Tensor | None = None,
-    down_global_scale: torch.Tensor | None = None,
     expert_to_slot: torch.Tensor | None = None,
     prepared_data: torch.Tensor | None = None,
     prepared_scale: torch.Tensor | None = None,
@@ -1108,7 +956,6 @@ def moe_ffn_(
     group_size: int = 0,
     activation_fn: str = "swiglu",
     up_first: bool = False,
-    high_first: bool = False,
     active_slots_hint: int = 0,
     gate_up_block_scales: torch.Tensor | None = None,
     down_block_scales: torch.Tensor | None = None,
@@ -1118,7 +965,6 @@ def moe_ffn_(
     down_slot_offsets: torch.Tensor | None = None,
     gate_up_block_size: int = 0,
     down_block_size: int = 0,
-    act_quant: str | None = None,
     gate_bound: float | None = None,
     up_bound: float | None = None,
 ) -> None:
@@ -1133,12 +979,9 @@ def moe_ffn_(
                 gate_up_scale,
                 down_qdata,
                 down_scale,
-                gate_up_global_scale,
-                down_global_scale,
                 group_size,
                 activation_fn,
                 up_first,
-                high_first,
                 gate_up_block_scales,
                 down_block_scales,
                 gate_up_row_offsets,
@@ -1147,7 +990,6 @@ def moe_ffn_(
                 down_slot_offsets,
                 gate_up_block_size,
                 down_block_size,
-                act_quant,
                 gate_bound,
                 up_bound,
             ),

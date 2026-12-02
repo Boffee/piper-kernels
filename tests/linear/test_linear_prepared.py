@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import math
 from collections.abc import Callable
 from typing import TypeVar
 
@@ -10,7 +9,6 @@ import pytest
 import torch
 from _accelerators import (
     convrot_int8_w8a8_available,
-    exact_sm120_available,
     forbid_device_probes,
     forbid_triton_driver,
     mock_cuda_target,
@@ -33,10 +31,8 @@ from piper_kernels.linear import (
 from piper_kernels.linear.convrot import convrot_int8_linear
 from piper_kernels.trellis import resolve_layout
 from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
-from piper_kernels.weights.convrot.nvfp4 import ConvRotNVFP4Tensor
 from piper_kernels.weights.convrot.trellis import ConvRotTrellisTensor
 from piper_kernels.weights.gguf import GgufTensor
-from piper_kernels.weights.nvfp4 import PiperNVFP4Tensor
 
 _T = TypeVar("_T")
 
@@ -45,7 +41,6 @@ _trellis_w8a8 = pytest.mark.skipif(
     not (sm80_plus_available() or rdna4_available()),
     reason="requires NVIDIA SM80+ or AMD RDNA4 for Trellis W8A8 prepared linear",
 )
-_sm120 = pytest.mark.skipif(not exact_sm120_available(), reason="requires exact NVIDIA SM120")
 _int8_gpu = pytest.mark.skipif(
     not convrot_int8_w8a8_available(),
     reason="requires an optimized ConvRot INT8 GPU backend",
@@ -139,63 +134,6 @@ def _decode_trellis_as_int8(weight: ConvRotTrellisTensor) -> ConvRotInt8Tensor:
     return target
 
 
-def _make_nvfp4_weight(
-    out_features: int,
-    in_features: int,
-    *,
-    dtype: torch.dtype = torch.bfloat16,
-    device: str | torch.device = "cpu",
-    act_quant: str | None = "dynamic",
-    act_per_tensor_scale: torch.Tensor | None = None,
-    group_size: int | None = None,
-    high_first: bool = False,
-    seed: int = 23,
-) -> PiperNVFP4Tensor:
-    generator = torch.Generator(device="cpu").manual_seed(seed)
-    dense = torch.randn((out_features, in_features), dtype=dtype, generator=generator).to(device)
-    if group_size is None:
-        base = PiperNVFP4Tensor.from_hp(
-            dense,
-            compute_per_tensor_scale=True,
-            is_swizzled_scales=True,
-            act_quant=act_quant,
-            act_per_tensor_scale=act_per_tensor_scale,
-        )
-        if not high_first:
-            return base
-        return PiperNVFP4Tensor.from_quantized(
-            base.qdata,
-            base.scale,
-            per_tensor_scale=base.per_tensor_scale,
-            logical_dtype=base.dtype,
-            is_swizzled_scales=base.is_swizzled_scales,
-            act_quant=base.act_quant,
-            act_per_tensor_scale=base.act_per_tensor_scale,
-            high_first=True,
-        )
-    base_rot = ConvRotNVFP4Tensor.from_hp(
-        dense,
-        group_size=group_size,
-        compute_per_tensor_scale=True,
-        is_swizzled_scales=True,
-        act_quant=act_quant,
-        act_per_tensor_scale=act_per_tensor_scale,
-    )
-    if not high_first:
-        return base_rot
-    return ConvRotNVFP4Tensor.from_quantized(
-        base_rot.qdata,
-        base_rot.scale,
-        per_tensor_scale=base_rot.per_tensor_scale,
-        group_size=base_rot.group_size,
-        logical_dtype=base_rot.dtype,
-        is_swizzled_scales=base_rot.is_swizzled_scales,
-        act_quant=base_rot.act_quant,
-        act_per_tensor_scale=base_rot.act_per_tensor_scale,
-        high_first=True,
-    )
-
-
 def _record_triton_launches(fn: Callable[[], _T]) -> tuple[_T, list[str]]:
     import triton  # noqa: PLC0415
 
@@ -238,9 +176,7 @@ def test_linear_prepared_imports_and_runs_without_triton() -> None:
     )
     from piper_kernels.trellis import resolve_layout
     from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
-    from piper_kernels.weights.convrot.nvfp4 import ConvRotNVFP4Tensor
     from piper_kernels.weights.convrot.trellis import ConvRotTrellisTensor
-    from piper_kernels.weights.nvfp4 import PiperNVFP4Tensor
 
     torch.manual_seed(0)
     x = torch.randn(4, 64, dtype=torch.bfloat16)
@@ -255,28 +191,15 @@ def test_linear_prepared_imports_and_runs_without_triton() -> None:
         group_size=64,
         logical_dtype=torch.bfloat16,
     )
-    w_nvfp4 = PiperNVFP4Tensor.from_hp(
-        torch.randn(32, 64, dtype=torch.bfloat16),
-        compute_per_tensor_scale=True,
-        is_swizzled_scales=True,
-        act_quant="dynamic",
-    )
-    w_cnvfp4_w4a16 = ConvRotNVFP4Tensor.from_hp(
-        torch.randn(32, 64, dtype=torch.bfloat16),
-        group_size=64,
-        compute_per_tensor_scale=True,
-        is_swizzled_scales=True,
-        act_quant=None,
-    )
 
     prep = prepare_input(x, w_int8)
     assert isinstance(prep, PreparedInput)
     assert prep.format == "convrot_int8"
     assert torch.allclose(linear_prepared(prep, w_int8), F.linear(x, w_int8), atol=1e-4, rtol=1e-4)
 
-    outs = linear_projections(x, [w_dense, w_int8, w_trellis, w_nvfp4, w_cnvfp4_w4a16])
-    assert len(outs) == 5
-    for out, w in zip(outs, (w_dense, w_int8, w_trellis, w_nvfp4, w_cnvfp4_w4a16), strict=True):
+    outs = linear_projections(x, [w_dense, w_int8, w_trellis])
+    assert len(outs) == 3
+    for out, w in zip(outs, (w_dense, w_int8, w_trellis), strict=True):
         assert torch.allclose(out, F.linear(x, w), atol=1e-3, rtol=1e-3)
     """
     run_without_triton(script)
@@ -442,62 +365,6 @@ def test_convrot_trellis_prepare_and_projections_cpu(
     assert out_w8a8.dtype is torch.bfloat16
 
 
-@pytest.mark.parametrize("group_size", [None, 64])
-@pytest.mark.parametrize("act_quant", [None, "dynamic", "static"])
-@pytest.mark.parametrize(
-    ("activation_fn", "up_first"),
-    [(None, False), ("swiglu", False), ("swiglu", True)],
-)
-def test_nvfp4_prepare_and_projections_cpu(
-    group_size: int | None,
-    act_quant: str | None,
-    activation_fn: str | None,
-    up_first: bool,
-) -> None:
-    torch.manual_seed(29)
-    k = 64
-    width = k * (2 if activation_fn == "swiglu" else 1)
-    act_scale = torch.tensor(0.5, dtype=torch.float32) if act_quant == "static" else None
-    w1 = _make_nvfp4_weight(
-        32, k, act_quant=act_quant, act_per_tensor_scale=act_scale, group_size=group_size, seed=1
-    )
-    w2 = _make_nvfp4_weight(
-        16, k, act_quant=act_quant, act_per_tensor_scale=act_scale, group_size=group_size, seed=2
-    )
-    b1 = torch.randn(32, dtype=torch.float32)
-
-    for shape in ((2, 3, width), (0, width)):
-        x = torch.randn(shape, dtype=torch.bfloat16)
-        prep = prepare_input(x, w1, activation_fn=activation_fn, up_first=up_first)
-        if act_quant is None:
-            assert prep.format == "dense"
-        else:
-            assert prep.format == ("convrot_nvfp4" if group_size else "nvfp4")
-
-        o1, o2 = linear_projections(
-            x, [(w1, b1), w2], activation_fn=activation_fn, up_first=up_first
-        )
-        assert o1.shape == (*shape[:-1], 32)
-        assert o2.shape == (*shape[:-1], 16)
-        assert torch.equal(o1, linear_prepared(prep, w1, b1))
-        assert torch.equal(o2, linear_prepared(prep, w2))
-        if math.prod(shape[:-1]) > 0:
-            if act_quant is None:
-                expected_act = _apply_reference_activation(x, activation_fn, up_first=up_first)
-                assert torch.equal(o1, F.linear(expected_act, w1, b1))
-                assert torch.equal(o2, F.linear(expected_act, w2))
-            elif group_size is None:
-                ref_in = (
-                    x
-                    if activation_fn is None
-                    else _apply_reference_activation_fp32(x, activation_fn, up_first=up_first)
-                )
-                ref_w1 = w1 if activation_fn is None else w1.to(torch.float32)
-                ref_w2 = w2 if activation_fn is None else w2.to(torch.float32)
-                assert torch.equal(o1, F.linear(ref_in, ref_w1, b1).to(x.dtype))
-                assert torch.equal(o2, F.linear(ref_in, ref_w2).to(x.dtype))
-
-
 def test_mixed_projections_and_empty_sequence_cpu() -> None:
     torch.manual_seed(31)
     x = torch.randn(3, 64, dtype=torch.bfloat16)
@@ -506,11 +373,9 @@ def test_mixed_projections_and_empty_sequence_cpu() -> None:
     w_dense = torch.randn(16, 64, dtype=torch.bfloat16)
     w_int8 = ConvRotInt8Tensor.from_hp(torch.randn(24, 64, dtype=torch.bfloat16), group_size=64)
     w_trellis = _make_trellis_weight(16, 64, block_size=64, group_size=64)
-    w_nvfp4 = _make_nvfp4_weight(32, 64, act_quant="dynamic")
-    w_w4a16 = _make_nvfp4_weight(32, 64, act_quant=None)
 
-    outs = linear_projections(x, [w_dense, w_int8, w_trellis, w_nvfp4, w_w4a16])
-    for out, weight in zip(outs, (w_dense, w_int8, w_trellis, w_nvfp4, w_w4a16), strict=True):
+    outs = linear_projections(x, [w_dense, w_int8, w_trellis])
+    for out, weight in zip(outs, (w_dense, w_int8, w_trellis), strict=True):
         assert torch.allclose(out, F.linear(x, weight), atol=1e-3, rtol=1e-3)
 
 
@@ -542,37 +407,13 @@ def test_meta_prepare_linear_and_projections(
         group_size=64,
         logical_dtype=torch.bfloat16,
     )
-    w_nvfp4 = PiperNVFP4Tensor.from_quantized(
-        torch.empty(128, k // 2, dtype=torch.uint8, device="meta"),
-        torch.empty(32, 16, dtype=torch.float8_e4m3fn, device="meta"),
-        logical_dtype=torch.bfloat16,
-        is_swizzled_scales=True,
-        act_quant="dynamic",
-    )
-    w_cnvfp4 = ConvRotNVFP4Tensor.from_quantized(
-        torch.empty(128, k // 2, dtype=torch.uint8, device="meta"),
-        torch.empty(32, 16, dtype=torch.float8_e4m3fn, device="meta"),
-        group_size=64,
-        logical_dtype=torch.bfloat16,
-        is_swizzled_scales=True,
-        act_quant="dynamic",
-    )
-    w_w4a16 = PiperNVFP4Tensor.from_quantized(
-        torch.empty(128, k // 2, dtype=torch.uint8, device="meta"),
-        torch.empty(32, 16, dtype=torch.float8_e4m3fn, device="meta"),
-        logical_dtype=torch.bfloat16,
-        is_swizzled_scales=True,
-        act_quant=None,
-    )
 
     probe = forbid_device_probes(monkeypatch)
     with forbid_triton_driver() as guard:
-        outs = linear_projections(
-            x, [w_dense, w_int8, w_trellis, w_nvfp4, w_cnvfp4, w_w4a16], activation_fn=activation_fn
-        )
+        outs = linear_projections(x, [w_dense, w_int8, w_trellis], activation_fn=activation_fn)
     assert probe.call_count == 0
     assert guard.call_count == 0
-    expected_n = (16, 32, 24, 128, 128, 128)
+    expected_n = (16, 32, 24)
     for out, n in zip(outs, expected_n, strict=True):
         assert out.device.type == "meta"
         assert out.shape == (2, 3, n)
@@ -603,25 +444,10 @@ def test_fake_tensor_mode_avoids_driver_probes(
             group_size=64,
             logical_dtype=torch.bfloat16,
         )
-        w_nvfp4 = PiperNVFP4Tensor.from_quantized(
-            torch.empty(128, k // 2, dtype=torch.uint8, device=device),
-            torch.empty(32, 16, dtype=torch.float8_e4m3fn, device=device),
-            logical_dtype=torch.bfloat16,
-            is_swizzled_scales=True,
-            act_quant="dynamic",
-        )
-        w_cnvfp4 = ConvRotNVFP4Tensor.from_quantized(
-            torch.empty(128, k // 2, dtype=torch.uint8, device=device),
-            torch.empty(32, 16, dtype=torch.float8_e4m3fn, device=device),
-            group_size=64,
-            logical_dtype=torch.bfloat16,
-            is_swizzled_scales=True,
-            act_quant="dynamic",
-        )
-        outs = linear_projections(x, [w_dense, w_int8, w_trellis, w_nvfp4, w_cnvfp4])
+        outs = linear_projections(x, [w_dense, w_int8, w_trellis])
     assert probe.call_count == 0
     assert guard.call_count == 0
-    for out, n in zip(outs, (16, 32, 24, 128, 128), strict=True):
+    for out, n in zip(outs, (16, 32, 24), strict=True):
         assert out.device.type == device
         assert out.shape == (4, n)
         assert out.dtype is torch.bfloat16
@@ -699,14 +525,10 @@ def test_linear_prepared_incompatibility_errors_cpu() -> None:
         torch.randn(16, k, dtype=torch.bfloat16), group_size=64, act_per_tensor_scale=scale_b
     )
     w_trellis = _make_trellis_weight(16, k, block_size=64, group_size=64)
-    w_nvfp4_dyn = _make_nvfp4_weight(32, k, act_quant="dynamic")
-    w_nvfp4_hf = _make_nvfp4_weight(32, k, act_quant="dynamic", high_first=True)
-    w_cnvfp4_dyn = _make_nvfp4_weight(32, k, act_quant="dynamic", group_size=64)
 
     prep_dense = prepare_input(x, w_dense)
     prep_int8_64 = prepare_input(x, w_int8_64)
     prep_int8_static = prepare_input(x, w_int8_static_a)
-    prep_nvfp4 = prepare_input(x, w_nvfp4_dyn)
 
     with pytest.raises(TypeError, match="PreparedInput"):
         linear_prepared(x, w_dense)  # type: ignore[arg-type]
@@ -722,12 +544,6 @@ def test_linear_prepared_incompatibility_errors_cpu() -> None:
         linear_prepared(prep_int8_static, w_int8_static_b)
     with pytest.raises(ValueError, match="incompatible"):
         linear_prepared(prep_int8_static, w_trellis)
-    with pytest.raises(ValueError, match="incompatible"):
-        linear_prepared(prep_nvfp4, w_trellis)
-    with pytest.raises(ValueError, match="incompatible"):
-        linear_prepared(prep_nvfp4, w_cnvfp4_dyn)
-    with pytest.raises(ValueError, match="incompatible"):
-        linear_prepared(prep_nvfp4, w_nvfp4_hf)
     with pytest.raises(ValueError, match="width"):
         linear_prepared(prep_dense, torch.randn(16, 32, dtype=torch.bfloat16))
     with pytest.raises(ValueError, match="logical dtype"):
@@ -907,101 +723,6 @@ def test_activated_prepared_linear_gpu(activation_fn: str, up_first: bool) -> No
     assert torch.allclose(od, F.linear(expected_act, w_dense), atol=1e-2, rtol=1e-2)
 
 
-@_sm120
-@pytest.mark.parametrize(
-    ("activation_fn", "up_first"),
-    [(None, False), ("gelu_tanh", False), ("swiglu", False), ("swiglu", True)],
-)
-def test_nvfp4_and_convrot_nvfp4_prepared_and_projections_gpu(
-    activation_fn: str | None,
-    up_first: bool,
-) -> None:
-    torch.manual_seed(59)
-    device = torch.device("cuda")
-    k = 256
-    width = k * (2 if activation_fn == "swiglu" else 1)
-    x = torch.randn(16, width, device=device, dtype=torch.bfloat16)
-
-    w_nv1 = _make_nvfp4_weight(128, k, device=device, act_quant="dynamic", seed=1)
-    w_nv2 = _make_nvfp4_weight(128, k, device=device, act_quant="dynamic", seed=2)
-    b_nv1 = torch.randn(128, device=device, dtype=torch.bfloat16)
-    scale_s = torch.tensor(0.5, device=device, dtype=torch.float32)
-    w_nv_s1 = _make_nvfp4_weight(
-        128, k, device=device, act_quant="static", act_per_tensor_scale=scale_s, seed=3
-    )
-    w_nv_s2 = _make_nvfp4_weight(
-        128, k, device=device, act_quant="static", act_per_tensor_scale=scale_s, seed=4
-    )
-    w_cnv1 = _make_nvfp4_weight(128, k, device=device, act_quant="dynamic", group_size=64, seed=5)
-    w_cnv2 = _make_nvfp4_weight(128, k, device=device, act_quant="dynamic", group_size=64, seed=6)
-    w_w4a16 = _make_nvfp4_weight(128, k, device=device, act_quant=None, seed=7)
-
-    # Verify single prep launch across matching dynamic NVFP4 siblings
-    _ = linear_projections(
-        x, [(w_nv1, b_nv1), w_nv2], activation_fn=activation_fn, up_first=up_first
-    )
-    (o1, o2), launches = _record_triton_launches(
-        lambda: linear_projections(
-            x, [(w_nv1, b_nv1), w_nv2], activation_fn=activation_fn, up_first=up_first
-        )
-    )
-    _, single_nv_launches = _record_triton_launches(
-        lambda: prepare_input(x, w_nv1, activation_fn=activation_fn, up_first=up_first)
-    )
-    assert len(single_nv_launches) > 0
-    assert len(launches) == len(single_nv_launches), (launches, single_nv_launches)
-
-    # Verify single prep launch across matching ConvRot NVFP4 siblings
-    _ = linear_projections(x, [w_cnv1, w_cnv2], activation_fn=activation_fn, up_first=up_first)
-    (c1, c2), c_launches = _record_triton_launches(
-        lambda: linear_projections(
-            x, [w_cnv1, w_cnv2], activation_fn=activation_fn, up_first=up_first
-        )
-    )
-    _, single_c_launches = _record_triton_launches(
-        lambda: prepare_input(x, w_cnv1, activation_fn=activation_fn, up_first=up_first)
-    )
-    assert len(single_c_launches) > 0
-    assert len(c_launches) == len(single_c_launches), (c_launches, single_c_launches)
-
-    # Static NVFP4 siblings + W4A16
-    s1, s2, a16 = linear_projections(
-        x, [w_nv_s1, w_nv_s2, w_w4a16], activation_fn=activation_fn, up_first=up_first
-    )
-    if activation_fn is None:
-        assert torch.equal(o1, F.linear(x, w_nv1, b_nv1))
-        assert torch.equal(o2, F.linear(x, w_nv2))
-        assert torch.equal(c1, F.linear(x, w_cnv1))
-        assert torch.equal(c2, F.linear(x, w_cnv2))
-        assert torch.equal(s1, F.linear(x, w_nv_s1))
-        assert torch.equal(s2, F.linear(x, w_nv_s2))
-        assert torch.equal(a16, F.linear(x, w_w4a16))
-    else:
-        expected_act = _apply_reference_activation(x, activation_fn, up_first=up_first)
-        expected_act_fp32 = _apply_reference_activation_fp32(x, activation_fn, up_first=up_first)
-        assert torch.allclose(a16, F.linear(expected_act, w_w4a16), atol=1e-2, rtol=1e-2)
-        assert torch.allclose(
-            o1,
-            F.linear(expected_act_fp32, w_nv1.to(torch.float32), b_nv1).to(x.dtype),
-            atol=5e-2,
-            rtol=5e-2,
-        )
-        assert torch.allclose(
-            c1,
-            F.linear(expected_act_fp32, w_cnv1.to(torch.float32)).to(x.dtype),
-            atol=5e-2,
-            rtol=5e-2,
-        )
-
-    # Empty batch on GPU
-    x_empty = torch.randn(0, width, device=device, dtype=torch.bfloat16)
-    e1, e2 = linear_projections(
-        x_empty, [w_nv1, w_cnv1], activation_fn=activation_fn, up_first=up_first
-    )
-    assert e1.shape == (0, 128)
-    assert e2.shape == (0, 128)
-
-
 @_trellis_w8a8
 def test_autocast_parity_gpu() -> None:
     torch.manual_seed(61)
@@ -1140,29 +861,6 @@ def test_torch_compile_fullgraph_dynamic_and_single_prep_gpu() -> None:
     assert torch.allclose(cd1, F.linear(x1, w_dense), atol=1e-2, rtol=1e-2)
 
 
-@_sm120
-def test_torch_compile_fullgraph_dynamic_nvfp4_gpu() -> None:
-    torch.manual_seed(73)
-    device = torch.device("cuda")
-    w_nv1 = _make_nvfp4_weight(128, 256, device=device, act_quant="dynamic", seed=1)
-    w_nv2 = _make_nvfp4_weight(128, 256, device=device, act_quant="dynamic", seed=2)
-    w_cnv = _make_nvfp4_weight(128, 256, device=device, act_quant="dynamic", group_size=64, seed=3)
-
-    counter = CompileCounterWithBackend("inductor")
-
-    def fn(inp: torch.Tensor) -> tuple[torch.Tensor, ...]:
-        return linear_projections(inp, [w_nv1, w_nv2, w_cnv])
-
-    compiled = torch.compile(fn, backend=counter, fullgraph=True, dynamic=True)
-    for rows in (2, 8, 16):
-        xi = torch.randn(rows, 256, device=device, dtype=torch.bfloat16)
-        o1, o2, oc = compiled(xi)
-        assert torch.equal(o1, F.linear(xi, w_nv1))
-        assert torch.equal(o2, F.linear(xi, w_nv2))
-        assert torch.equal(oc, F.linear(xi, w_cnv))
-    assert counter.frame_count == 1
-
-
 @_trellis_w8a8
 def test_cudagraph_capture_and_replay_gpu() -> None:
     torch.manual_seed(79)
@@ -1281,6 +979,11 @@ def test_torch_compile_convrot_int8_preserves_portable_fallback_on_sm70_gpu(
     )
     b1 = torch.randn(64, device=device, dtype=torch.bfloat16)
 
+    # Initialize Triton driver before stubbing get_device_capability so CUDADriver
+    # binds the real capability.
+    import triton  # noqa: PLC0415
+
+    assert triton.runtime.driver.active is not None
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _device=None: (7, 0))
 
     captured_targets: list[object] = []
@@ -1433,35 +1136,6 @@ def test_torch_compile_preserves_scale_alias_reuse_and_guards_soundness_gpu() ->
         arg_reuse_fn(x_test, w1, w_distinct)
 
 
-@_sm120
-def test_torch_compile_preserves_nvfp4_scale_alias_reuse_gpu() -> None:
-    torch.manual_seed(103)
-    device = torch.device("cuda")
-    base_scale = torch.tensor([0.5, 0.8], device=device, dtype=torch.float32)
-    w1 = _make_nvfp4_weight(
-        128, 256, device=device, act_quant="static", act_per_tensor_scale=base_scale[0], seed=1
-    )
-    w2 = _make_nvfp4_weight(
-        128,
-        256,
-        device=device,
-        act_quant="static",
-        act_per_tensor_scale=base_scale[0].view(()),
-        seed=2,
-    )
-
-    @torch.compile(fullgraph=True, dynamic=True)
-    def fn(inp: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        prep = prepare_input(inp, w1)
-        return linear_prepared(prep, w1), linear_prepared(prep, w2)
-
-    for rows in (3, 8, 16):
-        xi = torch.randn(rows, 256, device=device, dtype=torch.bfloat16)
-        o1, o2 = fn(xi)
-        assert torch.equal(o1, F.linear(xi, w1))
-        assert torch.equal(o2, F.linear(xi, w2))
-
-
 def test_torch_compile_dense_nn_parameter_fullgraph() -> None:
     torch.manual_seed(104)
     w = torch.nn.Parameter(torch.randn(16, 32, dtype=torch.float32))
@@ -1529,13 +1203,20 @@ def test_unified_prepare_input_shared_across_linear_ffn_and_moe_cpu() -> None:
         prepare_input(x2d, moe_weights, up_first=True)
 
     # convrot_rotated snapshot is valid for MoE but rejected by linear_prepared and ffn.
-    cnv_moe = MoEWeights.from_hp(
-        torch.randn(slots, 2 * inter, hidden, dtype=torch.bfloat16) * 0.1,
-        torch.randn(slots, hidden, inter, dtype=torch.bfloat16) * 0.1,
-        weight_format="convrot_nvfp4_w4a16",
+    bpb = resolve_layout(64, 4.0).bytes_per_block
+    trellis_moe = MoEWeights.from_quantized(
+        torch.randint(0, 256, (slots, 2 * inter, 1, bpb), dtype=torch.uint8),
+        torch.full((slots, 2 * inter), 0.02, dtype=torch.float32),
+        torch.randint(0, 256, (slots, hidden, 1, bpb), dtype=torch.uint8),
+        torch.full((slots, hidden), 0.02, dtype=torch.float32),
+        logical_dtype=torch.bfloat16,
         group_size=64,
+        gate_up_block_scales=torch.randint(1, 64, (slots, 2 * inter, 1), dtype=torch.uint8),
+        down_block_scales=torch.randint(1, 64, (slots, hidden, 1), dtype=torch.uint8),
+        gate_up_block_size=64,
+        down_block_size=64,
     )
-    rot_prep = prepare_input(x2d, cnv_moe)
+    rot_prep = prepare_input(x2d, trellis_moe)
     assert rot_prep.format == "convrot_rotated"
     assert rot_prep.scale is None
     with pytest.raises(ValueError, match="incompatible"):

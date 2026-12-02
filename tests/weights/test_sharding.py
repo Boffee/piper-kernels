@@ -5,7 +5,7 @@ from unittest.mock import patch
 import pytest
 import torch
 from _accelerators import (
-    exact_sm120_available,
+    convrot_int8_w8a8_available,
     rdna4_available,
     sm80_plus_available,
     trellis_encoder_available,
@@ -17,41 +17,19 @@ from piper_kernels import compile_options
 from piper_kernels.gguf import GGUFQuantizationType
 from piper_kernels.linear.convrot.trellis import reference as trellis_reference
 from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
-from piper_kernels.weights.convrot.nvfp4 import ConvRotNVFP4Tensor
 from piper_kernels.weights.convrot.trellis import ConvRotTrellisTensor
 from piper_kernels.weights.gguf import GgufTensor
-from piper_kernels.weights.nvfp4 import PiperNVFP4Tensor
 from piper_kernels.weights.sharding import (
     ByteRange,
     shard_quantized_weight,
     trellis_row_shard_byte_range,
 )
 
-_WRAPPERS = (ConvRotInt8Tensor, PiperNVFP4Tensor, ConvRotNVFP4Tensor)
-_FORMATS = [(ConvRotInt8Tensor, False, False)] + [
-    (cls, swizzled, high_first)
-    for cls in (PiperNVFP4Tensor, ConvRotNVFP4Tensor)
-    for swizzled in (False, True)
-    for high_first in (False, True)
-]
 
-
-def _weight(cls, *, rows=32, features=128, swizzled=False, high_first=False, group_size=64):
+def _weight(*, rows=32, features=128, group_size=64):
     torch.manual_seed(113)
     source = torch.randn(rows, features, dtype=torch.bfloat16)
-    options = {"group_size": group_size} if cls is not PiperNVFP4Tensor else {}
-    if cls is not ConvRotInt8Tensor:
-        options.update(
-            compute_per_tensor_scale=True,
-            is_swizzled_scales=swizzled,
-            act_per_tensor_scale=torch.tensor(0.002),
-            act_quant="static",
-        )
-    weight = cls.from_hp(source, **options)
-    if high_first:
-        weight.qdata = (((weight.qdata & 0x0F) << 4) | (weight.qdata >> 4)).to(torch.uint8)
-        weight.high_first = True
-    return weight
+    return ConvRotInt8Tensor.from_hp(source, group_size=group_size)
 
 
 def _assert_metadata_and_ownership(shard, full):
@@ -64,8 +42,6 @@ def _assert_metadata_and_ownership(shard, full):
         assert original.dtype == selected.dtype
         assert selected.is_contiguous()
         assert not torch._C._is_alias_of(original, selected)
-        if name in ("per_tensor_scale", "act_per_tensor_scale"):
-            torch.testing.assert_close(selected, original, rtol=0, atol=0)
 
 
 def _trellis_weight(
@@ -114,20 +90,24 @@ def _trellis_weight(
     return weight if device == "cpu" else weight.to(device)
 
 
-@pytest.mark.parametrize(("cls", "swizzled", "high_first"), _FORMATS)
 @pytest.mark.parametrize("rows", [32, 258])
-@pytest.mark.parametrize("flat_scales", [False, True])
-def test_both_halves_preserve_full_weight(cls, swizzled, high_first, rows, flat_scales):
-    full = _weight(cls, rows=rows, swizzled=swizzled, high_first=high_first)
-    if cls is not ConvRotInt8Tensor and flat_scales:
-        full.scale = full.scale.flatten()
+def test_both_halves_preserve_full_weight(rows):
+    full = _weight(rows=rows)
     reference = full.dequantize(torch.float32)
     for dim in (0, 1):
         length = full.shape[dim] // 2
         for start in (0, length):
             with (
-                patch.object(cls, "dequantize", side_effect=AssertionError("must not dequantize")),
-                patch.object(cls, "from_hp", side_effect=AssertionError("must not requantize")),
+                patch.object(
+                    ConvRotInt8Tensor,
+                    "dequantize",
+                    side_effect=AssertionError("must not dequantize"),
+                ),
+                patch.object(
+                    ConvRotInt8Tensor,
+                    "from_hp",
+                    side_effect=AssertionError("must not requantize"),
+                ),
             ):
                 shard = shard_quantized_weight(full, dim=dim, start=start, length=length)
             _assert_metadata_and_ownership(shard, full)
@@ -137,19 +117,17 @@ def test_both_halves_preserve_full_weight(cls, swizzled, high_first, rows, flat_
                 rtol=0,
                 atol=0,
             )
-            packed_divisor = 2 if cls is not ConvRotInt8Tensor and dim == 1 else 1
             torch.testing.assert_close(
                 shard.qdata,
-                full.qdata.narrow(dim, start // packed_divisor, length // packed_divisor),
+                full.qdata.narrow(dim, start, length),
                 rtol=0,
                 atol=0,
             )
 
 
-@pytest.mark.parametrize("cls", _WRAPPERS)
 @pytest.mark.parametrize("group_size", [16, 64, 256])
-def test_complete_rotation_groups_and_nested_shards(cls, group_size):
-    full = _weight(cls, features=1024, group_size=group_size, swizzled=True)
+def test_complete_rotation_groups_and_nested_shards(group_size):
+    full = _weight(features=1024, group_size=group_size)
     first = shard_quantized_weight(full, dim=-1, start=512, length=512)
     second = shard_quantized_weight(first, dim=-1, start=group_size, length=group_size)
     shard = shard_quantized_weight(second, dim=-2, start=3, length=1)
@@ -162,9 +140,8 @@ def test_complete_rotation_groups_and_nested_shards(cls, group_size):
     )
 
 
-@pytest.mark.parametrize("cls", _WRAPPERS)
-def test_full_extent_is_an_independent_copy(cls):
-    full = _weight(cls, swizzled=True)
+def test_full_extent_is_an_independent_copy():
+    full = _weight()
     reference = full.dequantize(torch.float32)
     shard = shard_quantized_weight(full, dim=0, start=0, length=full.shape[0])
     _assert_metadata_and_ownership(shard, full)
@@ -173,9 +150,8 @@ def test_full_extent_is_an_independent_copy(cls):
     torch.testing.assert_close(full.dequantize(torch.float32), reference, rtol=0, atol=0)
 
 
-@pytest.mark.parametrize(("cls", "swizzled", "high_first"), _FORMATS)
-def test_dequantized_linear_composition(cls, swizzled, high_first):
-    full = _weight(cls, swizzled=swizzled, high_first=high_first)
+def test_dequantized_linear_composition():
+    full = _weight()
     activation = torch.randn(7, 128)
     bias = torch.randn(32)
     expected = F.linear(activation, full.dequantize(torch.float32), bias)
@@ -191,7 +167,6 @@ def test_dequantized_linear_composition(cls, swizzled, high_first):
         torch.testing.assert_close(actual, expected, rtol=1e-5, atol=2e-5)
 
 
-@pytest.mark.parametrize("cls", _WRAPPERS)
 @pytest.mark.parametrize(
     ("dim", "start", "length", "error", "message"),
     [
@@ -207,40 +182,19 @@ def test_dequantized_linear_composition(cls, swizzled, high_first):
         (1, 0, 63, ValueError, "align"),
     ],
 )
-def test_invalid_partition_is_rejected(cls, dim, start, length, error, message):
+def test_invalid_partition_is_rejected(dim, start, length, error, message):
     with pytest.raises(error, match=message):
-        shard_quantized_weight(_weight(cls), dim=dim, start=start, length=length)
+        shard_quantized_weight(_weight(), dim=dim, start=start, length=length)
 
 
-@pytest.mark.parametrize("cls", [ConvRotInt8Tensor, ConvRotNVFP4Tensor])
-def test_cut_inside_rotation_group_is_rejected(cls):
+def test_cut_inside_rotation_group_is_rejected():
     with pytest.raises(ValueError, match="rotation group size 64"):
-        shard_quantized_weight(_weight(cls), dim=1, start=16, length=64)
+        shard_quantized_weight(_weight(), dim=1, start=16, length=64)
 
 
-@pytest.mark.parametrize("cls", _WRAPPERS)
-def test_transposed_partition_is_rejected(cls):
+def test_transposed_partition_is_rejected():
     with pytest.raises(NotImplementedError, match="transposed"):
-        shard_quantized_weight(_weight(cls).t(), dim=0, start=0, length=16)
-
-
-@pytest.mark.parametrize(
-    "bad_layout", ["strided", "scale_shape", "per_expert", "block_size", "rank"]
-)
-def test_unsupported_nvfp4_layout_is_rejected(bad_layout):
-    full = _weight(PiperNVFP4Tensor, swizzled=True)
-    if bad_layout == "strided":
-        full.qdata = full.qdata[:, ::2]
-    elif bad_layout == "scale_shape":
-        full.scale = full.scale.flatten()[:-1]
-    elif bad_layout == "per_expert":
-        full.per_tensor_scale = torch.ones(1, 1, 1)
-    elif bad_layout == "block_size":
-        full.block_size = 32
-    else:
-        full = PiperNVFP4Tensor.from_hp(torch.randn(2, 32, 128, dtype=torch.bfloat16))
-    with pytest.raises(NotImplementedError):
-        shard_quantized_weight(full, dim=0, start=0, length=16)
+        shard_quantized_weight(_weight().t(), dim=0, start=0, length=16)
 
 
 def test_dense_tensor_is_rejected():
@@ -248,40 +202,13 @@ def test_dense_tensor_is_rejected():
         shard_quantized_weight(torch.randn(32, 128), dim=0, start=0, length=16)
 
 
-@pytest.mark.parametrize("cls", [PiperNVFP4Tensor, ConvRotNVFP4Tensor])
-def test_nvfp4_without_global_scales(cls):
-    full = cls.from_hp(
-        torch.randn(32, 128, dtype=torch.bfloat16),
-        **({"group_size": 64} if cls is ConvRotNVFP4Tensor else {}),
-    )
-    for dim in (0, 1):
-        length = full.shape[dim] // 2
-        shard = shard_quantized_weight(full, dim=dim, start=length, length=length)
-        assert shard.per_tensor_scale is None
-        assert shard.act_per_tensor_scale is None
-        assert shard.act_quant is None
-        torch.testing.assert_close(
-            shard.dequantize(torch.float32),
-            full.dequantize(torch.float32).narrow(dim, length, length),
-            rtol=0,
-            atol=0,
-        )
-
-
 @pytest.mark.gpu
-@pytest.mark.parametrize(
-    ("cls", "high_first"),
-    [(ConvRotInt8Tensor, False)]
-    + [(cls, high) for cls in (PiperNVFP4Tensor, ConvRotNVFP4Tensor) for high in (False, True)],
-)
 @pytest.mark.parametrize("compiled", [False, True])
 @pytest.mark.parametrize("creation_device", ["cpu", "cuda"])
-def test_cuda_quantized_linear_composition(cls, high_first, compiled, creation_device):
-    if not exact_sm120_available():
-        pytest.skip("requires an SM120 CUDA device")
-    full = _weight(cls, rows=384, features=512, swizzled=True, high_first=high_first).to(
-        creation_device
-    )
+def test_cuda_quantized_linear_composition(compiled, creation_device):
+    if not convrot_int8_w8a8_available():
+        pytest.skip("requires a supported ConvRot INT8 GPU backend")
+    full = _weight(rows=384, features=512).to(creation_device)
     activation = torch.randn(32, 512, device="cuda", dtype=torch.bfloat16)
     bias = torch.randn(384, device="cuda", dtype=torch.bfloat16)
     linear = F.linear
@@ -304,8 +231,7 @@ def test_cuda_quantized_linear_composition(cls, high_first, compiled, creation_d
                     torch.testing.assert_close(actual, F.linear(x, shard, b), rtol=0, atol=0)
                 outputs.append(actual.float())
             combined = torch.cat(outputs, dim=-1) if dim == 0 else outputs[0] + outputs[1] + bias
-            # INT8 dynamically quantizes each local activation row. NVFP4 uses
-            # a fixed activation scale here; both formats round local outputs.
+            # INT8 dynamically quantizes each local activation row and rounds local outputs.
             relative_error = (combined - expected).norm() / expected.norm()
             assert relative_error < 0.015
 

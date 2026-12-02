@@ -5,7 +5,6 @@ from __future__ import annotations
 import math
 
 import torch
-from _accelerators import ensure_nvfp4_linear_ops
 from torch.nn import functional as F  # noqa: N812
 
 
@@ -70,25 +69,3 @@ def dynamic_quantize_rows(value: torch.Tensor) -> tuple[torch.Tensor, torch.Tens
     scale = (value.float().abs().amax(dim=-1, keepdim=True) / 127.0).clamp(min=1e-30)
     qdata = (value.float() / scale).round().clamp(-128, 127).to(torch.int8)
     return qdata, scale
-
-
-def nvfp4_scale_shape(rows: int, features: int) -> torch.Size:
-    """Return swizzled NVFP4 block-scale shape matching ``PiperNVFP4Tensor``."""
-    return torch.Size((((rows + 127) // 128) * 32, ((features + 63) // 64) * 16))
-
-
-def per_tensor_amax_to_scale(amax: torch.Tensor) -> torch.Tensor:
-    """Convert an absolute-maximum tensor to an NVFP4 per-tensor scale."""
-    return amax.to(torch.float32) / (448.0 * 6.0)
-
-
-def prepare_nvfp4_input(*args, **kwargs):
-    """Register and call ``torch.ops.piper_kernels.nvfp4_prepare_input``."""
-    ensure_nvfp4_linear_ops()
-    return torch.ops.piper_kernels.nvfp4_prepare_input(*args, **kwargs)
-
-
-def nvfp4_linear_prepared(*args):
-    """Register and call ``torch.ops.piper_kernels.nvfp4_linear_prepared``."""
-    ensure_nvfp4_linear_ops()
-    return torch.ops.piper_kernels.nvfp4_linear_prepared(*args)

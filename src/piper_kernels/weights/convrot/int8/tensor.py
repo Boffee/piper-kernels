@@ -34,7 +34,7 @@ class ConvRotInt8Tensor(UpdatableWeightMixin, QuantizedWeight):  # pyright: igno
 
     Convolution execution requires a finite positive FP32 scalar tensor in
     ``act_per_tensor_scale``, on the weight device. It is checkpoint storage,
-    moved and serialized with the weight, as in ConvRot NVFP4. Linear execution
+    moved and serialized with the weight. Linear execution
     uses this scale when present, or dynamic per-row scaling when it is None.
     Calibrate the input after any activation and rotation for the chosen group size.
     Weight conversion and dequantization alone do not need an activation scale.

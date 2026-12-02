@@ -10,8 +10,6 @@ calibration, and model quality.
 |---|---|---|
 | `ConvRotInt8Tensor` | Grouped rotation, INT8 values, FP32 scale per output | Linear and Conv3D, with optimized NVIDIA/AMD kernels and portable fallback; embedding lookups. |
 | `ConvRotTrellisTensor` | Packed 2–6 bpw V=2 L=18 trellis bitstreams, 6-bit fixed-point block scales, FP32 row scale, optional static FP32 activation scale | Linear (`F.linear`) via Triton/Gluon kernels on supported NVIDIA/AMD GPUs and CPU fallback; row-only embedding lookups; transcodes into `ConvRotInt8Tensor`. |
-| `PiperNVFP4Tensor` | Packed FP4 values, FP8 block scales, optional FP32 global scale | Native W4A4 linear and fusions target exact NVIDIA SM120; weight-only W4A16 (`act_quant=None`) targets NVIDIA SM12x on GPU and uses a portable CPU reference fallback (unsupported GPUs raise `ValueError`). |
-| `ConvRotNVFP4Tensor` | NVFP4 in a grouped rotated basis | Same SM120 W4A4, SM12x W4A16, and CPU weight-only support (unsupported GPUs raise `ValueError`). |
 | `GgufTensor` | Packed 2-D `uint8` GGUF matrix bytes and normalized `GGUFQuantizationType` | Storage-only wrapper (`direct_execution=False`); transcodes into `ConvRotInt8Tensor` on supported Triton GPUs. |
 
 See [installation](../README.md#installation) for platform setup.
@@ -83,63 +81,6 @@ and computes `silu(gate) * up`. Omitting the argument is ordinary
 linear. Fused preparation uses FP32 arithmetic and may choose neighboring INT8
 codes compared with separately materialized low-precision activations.
 
-## Construct and run NVFP4
-
-This complete example supports both full W4A4 execution (requires an NVIDIA SM120
-GPU) and weight-only W4A16 execution (`act_quant=None`, supported on NVIDIA SM12x and
-CPU/`meta`; unsupported GPUs raise `ValueError` and should use ConvRot INT8 or ConvRot
-Trellis instead). The native path requires 16-value blocks, swizzled
-scales, and FP16, BF16, or FP32 activations matching the logical weight dtype.
-ConvRot input widths must also divide into rotation groups.
-
-```python
-import torch
-import torch.nn.functional as F
-from piper_kernels.weights.nvfp4 import PiperNVFP4Tensor
-from piper_kernels.weights.convrot.nvfp4 import ConvRotNVFP4Tensor
-
-dense_weight = torch.randn(128, 256, device="cuda", dtype=torch.bfloat16)
-x = torch.randn(2, 256, device="cuda", dtype=torch.bfloat16)
-options = dict(
-    compute_per_tensor_scale=True,
-    is_swizzled_scales=True,
-    act_quant="dynamic",
-)
-nvfp4_weight = PiperNVFP4Tensor.from_hp(dense_weight, **options)
-rotated_weight = ConvRotNVFP4Tensor.from_hp(dense_weight, group_size=64, **options)
-with torch.inference_mode():
-    output = F.linear(x, nvfp4_weight)
-    rotated_output = F.linear(x, rotated_weight)
-assert output.shape == rotated_output.shape == (2, 128)
-```
-
-For W4A16 weight-only execution on SM12x, CPU, and `meta`, construct
-the same tensors with `act_quant=None` and `act_per_tensor_scale=None` (calling GPU
-W4A16 on pre-SM12x CUDA or AMD ROCm GPUs raises `ValueError`). Set `act_quant="dynamic"` or `act_quant="static"` on
-SM120 when you want W4A4 activations, including compiled FFN and sparse attention fusions.
-
-`compute_per_tensor_scale=True` computes the weight global scale (after rotation
-for ConvRot; mutually exclusive with `per_tensor_scale`). For static activation
-scaling, pass `act_quant="static"` and a finite positive FP32 scalar
-`act_per_tensor_scale` on the weight device calibrated in the stored basis;
-omitting it fixes unit global scaling (`1.0`, still computing 16-value block
-scales). The same scale contract applies to NVFP4/ConvRot FFN and sparse output
-fusions; see [compilation](#compile-a-model) for preparation sharing.
-
-Zero scales decode a block as zero without NaNs, and independent vs fused backends need
-not agree bitwise.
-
-To wrap existing packed NVFP4 storage without copying contiguous buffers, use
-`from_quantized`:
-- `PiperNVFP4Tensor.from_quantized(qdata, scale, logical_dtype=..., is_swizzled_scales=..., act_quant=..., high_first=...)`
-- `ConvRotNVFP4Tensor.from_quantized(qdata, scale, group_size=..., logical_dtype=..., ...)`
-(see [ordinary NVFP4](../src/piper_kernels/weights/nvfp4/tensor.py) and
-[ConvRot NVFP4](../src/piper_kernels/weights/convrot/nvfp4/tensor.py) for fields, and
-[NVFP4 reference](../src/piper_kernels/linear/nvfp4/reference.py) for `linear` /
-`linear_w4a16` numerical checks). Native W4A4 ConvRot NVFP4 requires SM120, weight-only
-W4A16 requires SM12x on GPU (CPU/`meta` remain supported for portable reference and
-checkpoint tooling), and unsupported GPUs or unmet constraints raise.
-
 ## Look up embedding rows
 
 A 2-D `ConvRotInt8Tensor` or `ConvRotTrellisTensor` (uniform or variable-row) also serves
@@ -168,8 +109,7 @@ renormalization and transposed weights raise `NotImplementedError`.
 ## Run a feed-forward network (FFN)
 
 `piper_kernels.ffn.ffn` runs a unified feed-forward network across dense floating-point
-weights, `ConvRotInt8Tensor`, `ConvRotTrellisTensor`, `PiperNVFP4Tensor` (W4A4 and
-W4A16), and `ConvRotNVFP4Tensor` (W4A4 and W4A16), including mixed `gate_up`/`down`
+weights, `ConvRotInt8Tensor`, and `ConvRotTrellisTensor`, including mixed `gate_up`/`down`
 weight formats on plain local tensors (callers manage sharding and collectives outside
 `ffn`).
 
@@ -203,42 +143,28 @@ with torch.inference_mode():
     )
 ```
 
-On supported GPUs, homogeneous `ConvRotInt8Tensor` and SM120 W4A4 NVFP4 / ConvRot NVFP4
-pairs run bounded-workspace chunked FFN kernels (both eagerly and under
-`torch.compile(fullgraph=True, dynamic=True)` and CUDA Graphs) with fused residual
-epilogues; `ConvRotTrellisTensor`, W4A16 NVFP4, mixed pairs, dense weights (with full
-autograd when `out=None`), and CPU/`meta` run through the shared prepared-linear or
-dense path with optional `chunk_rows` chunking.
+On supported GPUs, homogeneous `ConvRotInt8Tensor` pairs run bounded-workspace chunked
+FFN kernels (both eagerly and under `torch.compile(fullgraph=True, dynamic=True)` and
+CUDA Graphs) with fused residual epilogues; `ConvRotTrellisTensor`, mixed pairs, dense
+weights (with full autograd when `out=None`), and CPU/`meta` run through the shared
+prepared-linear or dense path with optional `chunk_rows` chunking.
 
 ## Run a quantized MoE FFN
 
 `piper_kernels.moe` provides offload-first single-token (`M = 1`), small-batch, and prefill
-(`M > 1`) execution across expert-major quantized slabs stored as `[num_slots, ...]`: NVFP4 W4A16
-(`"nvfp4_w4a16"`), ConvRot NVFP4 W4A16 (`"convrot_nvfp4_w4a16"`), dynamic NVFP4 (`"nvfp4"`,
-`"convrot_nvfp4"`, or `act_quant="dynamic"` on `MoEWeights.from_quantized`), ConvRot INT8 W8A8
-(`"convrot_int8"`), and ConvRot Trellis (`"convrot_trellis"`). Each contiguous slab holds
-`gate_up_qdata`, `gate_up_scale`, `down_qdata`, `down_scale`, optional per-slot `float32` NVFP4
-global scales (`[num_slots]`, `[num_slots, 1]`, or `[num_slots, 1, 1]`), and for ConvRot Trellis
-the per-block fixed-point scales (`gate_up_block_scales`, `down_block_scales`), independent projection block
-sizes (`gate_up_block_size`, `down_block_size`), and optional variable-row metadata (`row_offsets`,
-`slot_offsets`), so runtimes can wrap resident slabs or staging buffers zero-copy with
+(`M > 1`) execution across expert-major quantized slabs stored as `[num_slots, ...]`:
+ConvRot INT8 W8A8 (`"convrot_int8"`) and ConvRot Trellis (`"convrot_trellis"`). Each
+contiguous slab holds `gate_up_qdata`, `gate_up_scale`, `down_qdata`, `down_scale`, and
+for ConvRot Trellis the per-block fixed-point scales (`gate_up_block_scales`,
+`down_block_scales`), independent projection block sizes (`gate_up_block_size`,
+`down_block_size`), and optional variable-row metadata (`row_offsets`, `slot_offsets`),
+so runtimes can wrap resident slabs or staging buffers zero-copy with
 `MoEWeights.from_quantized`.
 
-NVFP4 slabs use packed `uint8` nibbles and finite (`0x7F`/`0xFF` NaN bytes excluded;
-non-negative finite required for `act_quant="dynamic"` because Blackwell `.ue4m3` scale operands
-ignore the sign bit) `SWIZZLE_32_4_4` `float8_e4m3fn` 16-value block scales on widths divisible
-by 16 (and `group_size` for ConvRot). `"nvfp4"` and `"convrot_nvfp4"` share the exact same packed
-weight storage as `"nvfp4_w4a16"` / `"convrot_nvfp4_w4a16"`, keeping high-precision W4A16 execution
-for single-token (`M = 1`) and small-batch (`M <= 16` and `M * top_k <= 1024`) decode while
-switching prefill onto native SM12x Blackwell FP4 (`tl.dot_scaled`) W4A4 grouped GEMMs with
-per-row dynamic activation quantization (fusing optional ConvRot rotation and `swiglu`,
-`swiglu_clamped`, or `gelu_tanh` activation). GPU NVFP4 MoE execution targets NVIDIA SM12x (`ValueError` on other GPUs), while CPU
-and `meta` remain supported (evaluating per-row dynamic W4A4 reference semantics when
-`act_quant="dynamic"`). ConvRot INT8 slabs use `int8`
-values, `float32` per-row scales (`[num_slots, out]` or `[num_slots, out, 1]`),
-`group_size` in `{16, 64, 256}`, and widths up to `131_071` so INT32 accumulators never
-wrap; GPU INT8 kernels target NVIDIA SM80+ and supported AMD ROCm GPUs, while earlier
-CUDA targets and CPU run the portable reference.
+ConvRot INT8 slabs use `int8` values, `float32` per-row scales (`[num_slots, out]` or
+`[num_slots, out, 1]`), `group_size` in `{16, 64, 256}`, and widths up to `131_071` so
+INT32 accumulators never wrap; GPU INT8 kernels target NVIDIA SM80+ and supported AMD
+ROCm GPUs, while earlier CUDA targets and CPU run the portable reference.
 
 ConvRot Trellis (`"convrot_trellis"`) slabs store `uint8` fixed-point block scales (`m_b = code & 63`)
 `[num_slots, out, in / block_size]`, `float32` per-row scales (`[num_slots, out]` or
@@ -290,7 +216,8 @@ residual_out = torch.zeros_like(hidden_states)
 weights = MoEWeights.from_hp(
     gate_up_hp,  # [num_slots, 2 * I, H] ordered [gate | up] by default (up_first=False)
     down_hp,  # [num_slots, H, I]
-    weight_format="nvfp4_w4a16",
+    weight_format="convrot_int8",
+    group_size=64,
     activation_fn="swiglu",
     up_first=False,
 )
@@ -316,13 +243,13 @@ projection, or pass `activation_fn="swiglu_clamped"` with positive finite `gate_
 `up_bound` floats to evaluate `silu(min(gate, gate_bound)) * clamp(up, -up_bound, up_bound)` across
 all MoE formats and `up_first` orders (passing bounds with `"swiglu"` or `"gelu_tanh"` raises
 `ValueError`). `prepare_input` with `MoEWeights` returns an independent `PreparedInput` snapshot
-safe to reuse across waves even when accumulating into `out=input` (storing FP32 rotated activations
-with `format="convrot_rotated"` for `"convrot_nvfp4"`, `"convrot_nvfp4_w4a16"`, and non-INT8
-`"convrot_trellis"` paths across FP16, BF16, and FP32 inputs, avoiding redundant rotation during
-both W4A16 decode and W4A4 prefill). Calling
-`moe_ffn` without `out` returns a freshly allocated contiguous tensor; multi-row (`M > 1`) calls
-compact and batch active expert slots on-device across NVFP4 W4A4/W4A16, ConvRot INT8, and ConvRot
-Trellis (chunked under a bounded workspace for large prompts).
+safe to reuse across waves even when accumulating into `out=input` (storing `(int8, float32)`
+rotated quantized activations with `format="convrot_int8"` for `"convrot_int8"` and W8A8-eligible
+`"convrot_trellis"`, and FP32 rotated activations with `format="convrot_rotated"` for non-INT8
+`"convrot_trellis"` paths across FP16, BF16, and FP32 inputs). Calling `moe_ffn` without `out`
+returns a freshly allocated contiguous tensor; multi-row (`M > 1`) calls compact and batch active
+expert slots on-device across ConvRot INT8 and ConvRot Trellis (chunked under a bounded workspace
+for large prompts).
 Caller-supplied `out` must match input
 shape/dtype/device, have `stride(-1) == 1` with disjoint rows (`out.view(rows, H).stride(0) >= H`
 when `rows > 1`), must not use negated/conjugated views or alias weight storage, and must be
@@ -408,7 +335,7 @@ and graph reuse remain enabled). There is no hidden prepared-weight cache.
 
 ## Merge an adapter
 
-All three 2-D formats support untransposed inference-only in-place updates
+2-D `ConvRotInt8Tensor` supports untransposed inference-only in-place updates
 (`addmm_` for `beta * weight + alpha * (mat1 @ mat2)`; `add_` for
 `beta * weight + alpha * update` where Piper adds optional `beta`). Updates
 preserve the wrapper and activation calibration while overwriting existing
@@ -532,8 +459,7 @@ q, k, v = linear_projections(x, [(w_q, b_q), (w_k, b_k), (w_v, b_v)])
 ```
 
 - Supported targets for `prepare_input` are dense floating-point 2-D `torch.Tensor`,
-  `ConvRotInt8Tensor`, `ConvRotTrellisTensor`, `PiperNVFP4Tensor` (W4A4 and W4A16),
-  `ConvRotNVFP4Tensor` (W4A4 and W4A16), and `MoEWeights`.
+  `ConvRotInt8Tensor`, `ConvRotTrellisTensor`, and `MoEWeights`.
 - `prepare_input` (for 2-D linear weights) and `linear_projections` also accept `activation_fn`
   (`None`, `"gelu_tanh"`, or `"swiglu"`) and `up_first: bool = False`, fusing
   activation, rotation, and quantization into a single preparation pass where supported.
@@ -546,18 +472,18 @@ q, k, v = linear_projections(x, [(w_q, b_q), (w_k, b_k), (w_v, b_v)])
   older GPUs, `ConvRotTrellisTensor` prepares a dense activation (`format="dense"`) while
   ConvRot `MoEWeights` prepare FP32 rotated activations (`format="convrot_rotated"`).
 - `linear_projections` validates all sibling operands up front, deduplicates preparation
-  by `(format, logical_dtype, group_size, act_quant, high_first, input_scale_source)`,
+  by `(format, logical_dtype, group_size, input_scale_source)`,
   and supports `meta`, `FakeTensorMode`, `torch.compile(fullgraph=True, dynamic=True)`,
   `torch.autocast`, and CUDA Graph capture/replay.
 
 ## Shard a quantized weight
 
 `shard_quantized_weight` copies a contiguous untransposed 2-D shard with its own
-packed storage across `ConvRotInt8Tensor`, `PiperNVFP4Tensor`, `ConvRotNVFP4Tensor`,
-`ConvRotTrellisTensor` (both uniform and variable-row `row_offsets`, repacking NVFP4
-padding and variable-row `dim=1` bitstreams without dequantizing), and `GgufTensor`
-(`dim=0` only; `dim=1` raises `NotImplementedError` because independent column-shard
-GGUF→INT8 requantization alters row scales and `group_size`):
+packed storage across `ConvRotInt8Tensor`, `ConvRotTrellisTensor` (both uniform and
+variable-row `row_offsets`, repacking variable-row `dim=1` bitstreams without
+dequantizing), and `GgufTensor` (`dim=0` only; `dim=1` raises `NotImplementedError`
+because independent column-shard GGUF→INT8 requantization alters row scales and
+`group_size`):
 
 ```python
 from piper_kernels.weights.sharding import (
@@ -575,15 +501,14 @@ byte_span = trellis_row_shard_byte_range(
 returns `ByteRange(offset, length)` inside 1-D variable-row `bitstreams` from
 `row_offsets` alone, enabling zero-materialization Direct I/O `Shard(0)` reads; pass
 `block_size` to also validate 2–6 bpw width bounds). `dim=1` aligns both `start`
-and `length` to ConvRot groups, 16-value NVFP4 blocks, and Trellis `block_size`.
+and `length` to ConvRot groups and Trellis `block_size`.
 Variable-row Trellis requires materialized `row_offsets` (not `device="meta"`).
-NVFP4 accepts flat/canonical and ordinary/swizzled scales, though execution requires its
-supported layout. Direct narrow/slice views are unsupported. Distributed sharding,
+Direct narrow/slice views are unsupported. Distributed sharding,
 collectives, and multi-device orchestration live outside `piper_kernels`.
 
 ## Storage and checkpoint compatibility
 
-All five quantized weight formats subclass `piper_kernels.weights.QuantizedWeight`,
+All three quantized weight formats subclass `piper_kernels.weights.QuantizedWeight`,
 which exposes a format-independent zero-copy transport, capability, row-slicing, and
 transcoding boundary (exporting `QuantizedWeight`, `WeightCapabilities`, `SlotSpan`,
 and `RowSlicePlan` from `piper_kernels.weights`):
@@ -602,8 +527,7 @@ and `RowSlicePlan` from `piper_kernels.weights`):
   host-resident metadata slots (such as variable-row Trellis `row_offsets`), and
   `weight.row_slice_plan(start, end, cpu_slots=...)` computes contiguous per-slot
   `SlotSpan`s and `from_storage`-compatible metadata for 2-D untransposed row slices
-  (including empty intervals and 128-row-aligned swizzled NVFP4; layouts requiring
-  repacking raise `NotImplementedError`).
+  (including empty intervals; layouts requiring repacking raise `NotImplementedError`).
 - `weight.empty_active(target_type, device=...)` allocates an uninitialized target
   representation from `meta` or real sources (`target_type=torch.Tensor` denotes
   contiguous dense in the logical dtype), and `weight.transcode_into(target)` refills

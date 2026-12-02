@@ -128,7 +128,7 @@ def _resolve_slot_tensor(
     return safe_slot_1d, is_hit
 
 
-def _prepare_nvfp4_reference_rows(
+def _prepare_trellis_reference_rows(
     input_2d: torch.Tensor,
     prepared_data: torch.Tensor | None,
     group_size: int,
@@ -171,41 +171,6 @@ def _decode_trellis_slot(
     )
 
 
-def _nvfp4_w4a4_row_proj(
-    row_fp32: torch.Tensor,
-    weight_qdata: torch.Tensor,
-    weight_scale: torch.Tensor,
-    weight_global_scale: torch.Tensor | None,
-    *,
-    high_first: bool,
-    proj_group_size: int,
-    output_dtype: torch.dtype,
-) -> torch.Tensor:
-    from piper_kernels.linear.nvfp4 import reference as nvfp4_ref  # noqa: PLC0415
-    from piper_kernels.weights.nvfp4._quantization import dequantize_nvfp4  # noqa: PLC0415
-
-    a_q, a_s, a_rs = nvfp4_ref.prepare_input(
-        row_fp32,
-        None,
-        dynamic_activation_scale=True,
-        high_first=high_first,
-        group_size=proj_group_size,
-    )
-    acc = (
-        dequantize_nvfp4(a_q, a_s, swizzled=True, high_first=high_first)
-        @ dequantize_nvfp4(weight_qdata, weight_scale, swizzled=True, high_first=high_first).T
-    )
-    a_rs_f = a_rs.to(device=acc.device, dtype=torch.float32)
-    if weight_global_scale is not None:
-        b_gs = weight_global_scale.to(device=acc.device, dtype=torch.float32)
-        combine = (a_rs_f.abs() < 1.0) != (b_gs.abs() < 1.0)
-        scaled = torch.where(combine, acc * (a_rs_f * b_gs), (acc * a_rs_f) * b_gs)
-        result = torch.where((a_rs_f == 0.0) | (b_gs == 0.0), torch.zeros_like(acc), scaled)
-    else:
-        result = torch.where(a_rs_f == 0.0, torch.zeros_like(acc), acc * a_rs_f)
-    return result.to(output_dtype)
-
-
 def _make_slot_evaluator(
     input_2d: torch.Tensor,
     gate_up_qdata: torch.Tensor,
@@ -214,14 +179,11 @@ def _make_slot_evaluator(
     down_scale: torch.Tensor,
     *,
     logical_dtype: torch.dtype,
-    gate_up_global_scale: torch.Tensor | None,
-    down_global_scale: torch.Tensor | None,
     prepared_data: torch.Tensor | None,
     prepared_scale: torch.Tensor | None,
     group_size: int,
     activation_fn: str,
     up_first: bool,
-    high_first: bool,
     gate_up_block_scales: torch.Tensor | None,
     down_block_scales: torch.Tensor | None,
     gate_up_row_offsets: torch.Tensor | None,
@@ -230,7 +192,6 @@ def _make_slot_evaluator(
     down_slot_offsets: torch.Tensor | None,
     gate_up_block_size: int,
     down_block_size: int,
-    act_quant: str | None = None,
     gate_bound: float | None = None,
     up_bound: float | None = None,
 ) -> Callable[[int, torch.Tensor], torch.Tensor]:
@@ -243,7 +204,7 @@ def _make_slot_evaluator(
                 * prepared_scale.reshape(rows, 1).float()
             )
         else:
-            active_2d = _prepare_nvfp4_reference_rows(input_2d, prepared_data, group_size)
+            active_2d = _prepare_trellis_reference_rows(input_2d, prepared_data, group_size)
 
         def eval_trellis(row_index: int, safe_slot_1d: torch.Tensor) -> torch.Tensor:
             up_q = _decode_trellis_slot(
@@ -279,100 +240,27 @@ def _make_slot_evaluator(
 
         return eval_trellis
 
-    if gate_up_qdata.dtype is torch.int8:
-        from piper_kernels.linear.convrot.int8 import reference as int8_ref  # noqa: PLC0415
+    from piper_kernels.linear.convrot.int8 import reference as int8_ref  # noqa: PLC0415
 
-        if prepared_data is None:
-            input_q_2d, input_s_1d = int8_ref.prepare_input(input_2d, group_size)
-        else:
-            if prepared_scale is None:
-                raise ValueError("ConvRot INT8 prepared_data requires prepared_scale")
-            input_q_2d = prepared_data.reshape(rows, hidden_size)
-            input_s_1d = prepared_scale.reshape(rows)
+    if prepared_data is None:
+        input_q_2d, input_s_1d = int8_ref.prepare_input(input_2d, group_size)
+    else:
+        if prepared_scale is None:
+            raise ValueError("ConvRot INT8 prepared_data requires prepared_scale")
+        input_q_2d = prepared_data.reshape(rows, hidden_size)
+        input_s_1d = prepared_scale.reshape(rows)
 
-        def eval_int8(row_index: int, safe_slot_1d: torch.Tensor) -> torch.Tensor:
-            up_q = torch.index_select(gate_up_qdata, 0, safe_slot_1d).squeeze(0)
-            up_s = torch.index_select(gate_up_scale, 0, safe_slot_1d).squeeze(0)
-            down_q_w = torch.index_select(down_qdata, 0, safe_slot_1d).squeeze(0)
-            down_s_w = torch.index_select(down_scale, 0, safe_slot_1d).squeeze(0)
-            mid = int8_ref.linear_prepared(
-                input_q_2d[row_index : row_index + 1],
-                input_s_1d[row_index : row_index + 1],
-                up_q,
-                up_s,
-                logical_dtype,
-            )
-            activated = _activate_intermediate(
-                mid,
-                activation_fn,
-                up_first=up_first,
-                gate_bound=gate_bound,
-                up_bound=up_bound,
-            )
-            down_q, down_s = int8_ref.prepare_input(activated, group_size)
-            return int8_ref.linear_prepared(
-                down_q,
-                down_s,
-                down_q_w,
-                down_s_w,
-                torch.float32,
-            )
-
-        return eval_int8
-
-    from piper_kernels.linear.nvfp4 import reference as nvfp4_ref  # noqa: PLC0415
-
-    active_2d = _prepare_nvfp4_reference_rows(input_2d, prepared_data, group_size)
-
-    def eval_nvfp4(row_index: int, safe_slot_1d: torch.Tensor) -> torch.Tensor:
+    def eval_int8(row_index: int, safe_slot_1d: torch.Tensor) -> torch.Tensor:
         up_q = torch.index_select(gate_up_qdata, 0, safe_slot_1d).squeeze(0)
         up_s = torch.index_select(gate_up_scale, 0, safe_slot_1d).squeeze(0)
-        down_q = torch.index_select(down_qdata, 0, safe_slot_1d).squeeze(0)
-        down_s = torch.index_select(down_scale, 0, safe_slot_1d).squeeze(0)
-        up_gs = (
-            None
-            if gate_up_global_scale is None
-            else torch.index_select(gate_up_global_scale, 0, safe_slot_1d).squeeze(0)
-        )
-        down_gs = (
-            None
-            if down_global_scale is None
-            else torch.index_select(down_global_scale, 0, safe_slot_1d).squeeze(0)
-        )
-        if act_quant == "dynamic":
-            mid = _nvfp4_w4a4_row_proj(
-                active_2d[row_index : row_index + 1].float(),
-                up_q,
-                up_s,
-                up_gs,
-                high_first=high_first,
-                proj_group_size=0,
-                output_dtype=logical_dtype,
-            )
-            activated = _activate_intermediate(
-                mid,
-                activation_fn,
-                up_first=up_first,
-                gate_bound=gate_bound,
-                up_bound=up_bound,
-            )
-            return _nvfp4_w4a4_row_proj(
-                activated,
-                down_q,
-                down_s,
-                down_gs,
-                high_first=high_first,
-                proj_group_size=group_size,
-                output_dtype=torch.float32,
-            )
-        mid = nvfp4_ref.linear_w4a16(
-            active_2d[row_index : row_index + 1].float(),
+        down_q_w = torch.index_select(down_qdata, 0, safe_slot_1d).squeeze(0)
+        down_s_w = torch.index_select(down_scale, 0, safe_slot_1d).squeeze(0)
+        mid = int8_ref.linear_prepared(
+            input_q_2d[row_index : row_index + 1],
+            input_s_1d[row_index : row_index + 1],
             up_q,
             up_s,
-            up_gs,
-            None,
-            high_first=high_first,
-            group_size=0,
+            logical_dtype,
         )
         activated = _activate_intermediate(
             mid,
@@ -380,18 +268,17 @@ def _make_slot_evaluator(
             up_first=up_first,
             gate_bound=gate_bound,
             up_bound=up_bound,
-        ).to(logical_dtype)
-        return nvfp4_ref.linear_w4a16(
-            activated.float(),
+        )
+        down_q, down_s = int8_ref.prepare_input(activated, group_size)
+        return int8_ref.linear_prepared(
             down_q,
             down_s,
-            down_gs,
-            None,
-            high_first=high_first,
-            group_size=group_size,
+            down_q_w,
+            down_s_w,
+            torch.float32,
         )
 
-    return eval_nvfp4
+    return eval_int8
 
 
 def moe_ffn_reference(
@@ -402,8 +289,6 @@ def moe_ffn_reference(
     gate_up_scale: torch.Tensor,
     down_qdata: torch.Tensor,
     down_scale: torch.Tensor,
-    gate_up_global_scale: torch.Tensor | None = None,
-    down_global_scale: torch.Tensor | None = None,
     expert_to_slot: torch.Tensor | None = None,
     prepared_data: torch.Tensor | None = None,
     prepared_scale: torch.Tensor | None = None,
@@ -413,7 +298,6 @@ def moe_ffn_reference(
     group_size: int = 0,
     activation_fn: str = "swiglu",
     up_first: bool = False,
-    high_first: bool = False,
     gate_up_block_scales: torch.Tensor | None = None,
     down_block_scales: torch.Tensor | None = None,
     gate_up_row_offsets: torch.Tensor | None = None,
@@ -422,7 +306,6 @@ def moe_ffn_reference(
     down_slot_offsets: torch.Tensor | None = None,
     gate_up_block_size: int = 0,
     down_block_size: int = 0,
-    act_quant: str | None = None,
     gate_bound: float | None = None,
     up_bound: float | None = None,
 ) -> torch.Tensor:
@@ -451,14 +334,11 @@ def moe_ffn_reference(
             down_qdata,
             down_scale,
             logical_dtype=input.dtype,
-            gate_up_global_scale=gate_up_global_scale,
-            down_global_scale=down_global_scale,
             prepared_data=prepared_data,
             prepared_scale=prepared_scale,
             group_size=group_size,
             activation_fn=activation_fn,
             up_first=up_first,
-            high_first=high_first,
             gate_up_block_scales=gate_up_block_scales,
             down_block_scales=down_block_scales,
             gate_up_row_offsets=gate_up_row_offsets,
@@ -467,7 +347,6 @@ def moe_ffn_reference(
             down_slot_offsets=down_slot_offsets,
             gate_up_block_size=gate_up_block_size,
             down_block_size=down_block_size,
-            act_quant=act_quant,
             gate_bound=resolved_gate_bound,
             up_bound=resolved_up_bound,
         )

@@ -7,21 +7,9 @@ from typing import Literal
 
 from piper_kernels.linear._splitk import select_int8_split_k_for_tiles, select_split_k
 
-NVFP4_GEMV_BLOCK_N = 16
-NVFP4_GEMV_NUM_WARPS = 4
-NVFP4_SM120_GEMV_BLOCK_K = 512
-NVFP4_SM120_M1_SPLITK_CTA_MULT = 3
-NVFP4_SM120_DOT_NUM_WARPS = 4
-NVFP4_DOT_NUM_WARPS_CUDA = 8
-NVFP4_DOT_BLOCK_N = 64
-NVFP4_DOT_BLOCK_K = 128
-NVFP4_REDUCE_BLOCK_N = 128
-NVFP4_MAX_SPLIT_K = 16
-NVFP4_MIN_SPLITK_WEIGHT_BYTES = 4 * 1024 * 1024
-
 INT8_GEMM_BLOCK_M = 16
 INT8_GEMM_BLOCK_N = 64
-INT8_REDUCE_BLOCK_N = 128
+SPLITK_REDUCE_BLOCK_N = 128
 
 TRELLIS_GEMV_BATCH_BLOCK_M = 4
 TRELLIS_GEMV_GFX120X_SPARSE_BLOCK_M = 2
@@ -40,14 +28,6 @@ PREFILL_MAX_PAIRS = 65_535
 PREFILL_BUCKET_BLOCK_P = 256
 PREFILL_GATHER_BLOCK_K = 256
 PREFILL_GROUP_M = 8
-PREFILL_NVFP4_SPARSE_BLOCK_M = 16
-PREFILL_NVFP4_DENSE_BLOCK_M = 32
-PREFILL_NVFP4_SPARSE_BLOCK_N = 64
-PREFILL_NVFP4_BLOCK_K = 64
-NVFP4_SM120_PREFILL_BLOCK_K = 128
-PREFILL_NVFP4_W4A4_DENSE_THRESHOLD = 128
-NVFP4_W4A4_QUANT_BLOCK_K = 256
-NVFP4_W4A4_GATHER_BLOCK_BYTES = 512
 PREFILL_INT8_SPARSE_BLOCK_M = 16
 PREFILL_INT8_DENSE_BLOCK_M = 64
 PREFILL_INT8_SPARSE_BLOCK_N = 64
@@ -81,53 +61,6 @@ def use_int8_activate_split(num_pairs: int, intermediate_size: int) -> bool:
         and 0 < num_pairs <= INT8_ACTIVATE_SPLIT_MAX_PAIRS
         and num_pairs * intermediate_size * 4 <= INT8_ACTIVATE_SPLIT_MAX_BYTES
     )
-
-
-@dataclass(frozen=True, slots=True)
-class Nvfp4M1Schedule:
-    """Single-token NVFP4 MoE projection tiling and Split-K sizing schedule."""
-
-    block_n: int
-    block_k: int
-    num_warps: int
-    splitk_cta_multiplier: int
-
-
-@dataclass(frozen=True, slots=True)
-class Nvfp4BatchedSchedule:
-    """Small-batch NVFP4 MoE projection schedule."""
-
-    use_dot: bool
-    cast_fp32_to_bf16: bool
-    post_scale_only: bool
-    block_n: int
-    block_k: int
-    num_warps: int
-    single_dot: bool
-
-
-@dataclass(frozen=True, slots=True)
-class Nvfp4PrefillSchedule:
-    """Grouped prefill NVFP4 MoE projection schedule."""
-
-    cast_fp32_to_bf16: bool
-    force_fp32_dot: bool
-    block_m: int
-    block_n: int
-    block_k: int
-    num_warps: int
-    single_dot: bool
-
-
-@dataclass(frozen=True, slots=True)
-class Nvfp4W4A4PrefillSchedule:
-    """Grouped prefill NVFP4 W4A4 ``tl.dot_scaled`` MoE projection schedule."""
-
-    block_m: int
-    block_n: int
-    block_k: int
-    num_warps: int
-    num_stages: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -200,16 +133,9 @@ def prefill_bytes_per_pair(
     gate_up_out: int,
     logical_elem_bytes: int,
     group_size: int,
-    is_nvfp4_w4a4: bool = False,
     gather_up: bool = True,
 ) -> int:
     """Estimate peak-live temporary workspace bytes required per routed `(token, k)` pair."""
-    if is_nvfp4_w4a4:
-        up_in = hidden_size // 2 + hidden_size // 16 + 4
-        mid = gate_up_out * logical_elem_bytes
-        act = intermediate_size // 2 + intermediate_size // 16 + 4
-        down = hidden_size * 4
-        return max(up_in + mid, mid + act, act + down)
     if is_int8:
         up_in = (hidden_size + 4) if gather_up else 0
         mid = gate_up_out * logical_elem_bytes
@@ -260,31 +186,6 @@ def select_prefill_block_m(
     eff_slots = min(num_slots, active_slots_hint) if active_slots_hint > 0 else num_slots
     avg_m = cdiv(chunk_rows * top_k, max(1, eff_slots))
     return sparse_m if avg_m <= sparse_m else dense_m
-
-
-def select_nvfp4_split_k(
-    num_sms: int,
-    active_tiles: int,
-    out_features: int,
-    in_features: int,
-    *,
-    block_n: int = NVFP4_GEMV_BLOCK_N,
-    block_k: int = NVFP4_SM120_GEMV_BLOCK_K,
-    cta_multiplier: int = 8,
-) -> int:
-    """Select Split-K count for NVFP4 MoE projections."""
-    return select_split_k(
-        num_sms,
-        output_tiles=active_tiles * cdiv(out_features, block_n),
-        k_tiles=cdiv(in_features, block_k),
-        weight_bytes=active_tiles * out_features * (in_features // 2),
-        min_weight_bytes=NVFP4_MIN_SPLITK_WEIGHT_BYTES,
-        max_split_k=NVFP4_MAX_SPLIT_K,
-        cta_multiplier=cta_multiplier,
-        min_k_tiles=8,
-        min_tiles_per_split=4,
-        round_up=True,
-    )
 
 
 def select_int8_split_k(

@@ -33,7 +33,6 @@ _POST_GRAD_PRE_PASS = "post_grad_custom_pre_pass"
 _SEMANTIC_LINEAR_OPS = frozenset(
     {
         "piper_kernels::convrot_int8_linear",
-        "piper_kernels::nvfp4_linear",
     }
 )
 _DENSE_ATTN_OPS = frozenset(
@@ -58,12 +57,6 @@ _SPARSE_INT8_OPS = _SPARSE_ATTN_OPS | frozenset(
     {
         "piper_kernels::convrot_int8_sparse_piper_project_key",
         "piper_kernels::convrot_int8_sparse_piper_projected_query_attention_output",
-    }
-)
-_NVFP4_LINEAR_OPS = frozenset(
-    {
-        "piper_kernels::nvfp4_linear_prepared",
-        "piper_kernels::nvfp4_linear",
     }
 )
 
@@ -118,7 +111,7 @@ class _PiperPostGradPass(CustomInferenceAwareGraphPass):
     """Single phase-ordered post-grad Inductor pass covering remaining Piper rewrites.
 
     Phase 0: residual updates; Phase 1: ConvRot INT8 attention;
-    Phase 2: NVFP4 sparse attention and opt-in dense attention output.
+    Phase 2: opt-in dense attention output.
     """
 
     attention: bool = False
@@ -177,15 +170,6 @@ class _PiperPostGradPass(CustomInferenceAwareGraphPass):
         return changed
 
     def _run_phase2(self, graph: torch.fx.Graph, op_names: set[str]) -> None:
-        if self.attention and (
-            ((op_names & _SPARSE_ATTN_OPS) and (op_names & _NVFP4_LINEAR_OPS))
-            or "piper_kernels::nvfp4_sparse_piper_projected_query_attention_output" in op_names
-        ):
-            from piper_kernels.fusions.nvfp4_sparse_piper._compile import (  # noqa: PLC0415
-                fold_sparse_attention,
-            )
-
-            fold_sparse_attention(graph)
         if self.attention_output and (op_names & _DENSE_OUT_OPS):
             from piper_kernels.fusions.convrot_int8_piper._compile import (  # noqa: PLC0415
                 fold_attention_output,

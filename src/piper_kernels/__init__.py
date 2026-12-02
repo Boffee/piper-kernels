@@ -41,9 +41,8 @@ def compile_options(
 
     Args:
         options: Existing Inductor options mapping to copy and extend.
-        attention: Fuse ConvRot INT8 dense Piper Q/K/V projections, ConvRot
-            INT8 sparse Piper Q/K/V/output blocks, and NVFP4 / ConvRot NVFP4
-            sparse Piper Q/K/V/output blocks.
+        attention: Fuse ConvRot INT8 dense Piper Q/K/V projections and ConvRot
+            INT8 sparse Piper Q/K/V/output blocks.
         attention_output: Opt-in bounded attention-to-output projection (plus
             in-place residual folding) for dense ConvRot INT8 Piper attention.
             Implies ``attention=True``.

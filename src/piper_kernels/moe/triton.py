@@ -26,9 +26,8 @@ from piper_kernels.linear.convrot.int8.triton import splitk_accumulator_seed
 from piper_kernels.trellis.triton import decode_slots_int8_out
 from piper_kernels.weights.convrot.int8._quantization import dynamic_quantize_rows
 from piper_kernels.weights.convrot.triton import rotate_input
-from piper_kernels.weights.nvfp4 import _layout as nvfp4_layout
 
-from . import _int8_triton, _nvfp4_triton, _ops, _policy, _schedule, _trellis_triton
+from . import _int8_triton, _ops, _policy, _schedule, _trellis_triton
 from ._compile import compile_moe_kernels
 from ._nvidia import policy as _nvidia_policy
 from ._routing_triton import (
@@ -64,14 +63,6 @@ class _MoERunContext:
     intermediate_size: int
     gate_up_out: int
     activation: _ActivationConfig
-
-
-@dataclass(frozen=True, slots=True)
-class _Nvfp4ScaleMeta:
-    up_cols: int
-    up_stride: int
-    down_cols: int
-    down_stride: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -296,16 +287,14 @@ def _launch_splitk_reduce(
     partial: torch.Tensor,
     input_scale: torch.Tensor | None,
     weight_scale: torch.Tensor | None,
-    weight_global_scale: torch.Tensor | None,
     routing: ChunkRouting,
     output: torch.Tensor,
     *,
     split_k: int,
     is_int8: bool,
-    post_scale_only: bool = True,
     has_row_scale: bool = False,
 ) -> None:
-    block_n = _schedule.INT8_REDUCE_BLOCK_N if is_int8 else _schedule.NVFP4_REDUCE_BLOCK_N
+    block_n = _schedule.SPLITK_REDUCE_BLOCK_N
     reduce_grid = moe_2d_tile_grid(
         triton.cdiv(ctx.gate_up_out, block_n),
         routing.num_pairs,
@@ -317,7 +306,6 @@ def _launch_splitk_reduce(
             partial,
             input_scale,
             weight_scale,
-            weight_global_scale,
             routing.topk_ids_flat,
             routing.expert_to_slot,
             output,
@@ -330,8 +318,6 @@ def _launch_splitk_reduce(
             block_n=block_n,
             is_int8=is_int8,
             has_slot_map=routing.has_slot_map,
-            has_global_scale=weight_global_scale is not None,
-            post_scale_only=post_scale_only,
             has_row_scale=has_row_scale,
             num_warps=4,
         )
@@ -342,7 +328,6 @@ def _launch_weighted_reduce(
     down_partial: torch.Tensor,
     input_scale: torch.Tensor | None,
     weight_scale: torch.Tensor | None,
-    weight_global_scale: torch.Tensor | None,
     routing_ids: torch.Tensor,
     expert_to_slot: torch.Tensor | None,
     topk_weights_flat: torch.Tensor,
@@ -355,7 +340,6 @@ def _launch_weighted_reduce(
     split_k: int,
     is_int8: bool,
     has_slot_map: bool,
-    post_scale_only: bool = True,
     use_compact_map: bool = False,
     has_row_scale: bool = False,
 ) -> None:
@@ -366,7 +350,6 @@ def _launch_weighted_reduce(
             down_partial,
             input_scale,
             weight_scale,
-            weight_global_scale,
             routing_ids,
             topk_weights_flat,
             expert_to_slot,
@@ -382,8 +365,6 @@ def _launch_weighted_reduce(
             is_int8=is_int8,
             has_slot_map=has_slot_map,
             accumulate=ctx.accumulate,
-            has_global_scale=weight_global_scale is not None,
-            post_scale_only=post_scale_only,
             use_compact_map=use_compact_map,
             has_row_scale=has_row_scale,
             num_warps=4,
@@ -424,7 +405,6 @@ def _run_prefill_pipeline[TIn, TAct](
         down_out,
         None,
         None,
-        None,
         buckets.pair_to_compact,
         None,
         topk_weights_chunk.reshape(-1),
@@ -450,7 +430,6 @@ def _run_a16_chunk(
     batched: bool,
     split_k_up: int,
     split_k_down: int,
-    post_scale_only: bool,
     launch_proj: Callable[[bool, torch.Tensor, ChunkRouting, torch.Tensor, int], None],
 ) -> None:
     device = active_x_chunk.device
@@ -458,12 +437,6 @@ def _run_a16_chunk(
     routing = _build_chunk_routing(
         topk_ids_chunk, ctx.expert_to_slot, ctx.num_slots, batched=batched
     )
-    has_row_scale = w.gate_up_block_scales is not None
-    up_row_scale = w.gate_up_scale if has_row_scale else None
-    down_row_scale = w.down_scale if has_row_scale else None
-    up_global_scale = None if has_row_scale else w.gate_up_global_scale
-    down_global_scale = None if has_row_scale else w.down_global_scale
-
     mid = torch.empty((routing.num_pairs, ctx.gate_up_out), device=device, dtype=torch.float32)
     up_target = (
         torch.empty(
@@ -482,14 +455,12 @@ def _run_a16_chunk(
             ctx,
             up_target,
             None,
-            up_row_scale,
-            up_global_scale,
+            w.gate_up_scale,
             routing,
             mid,
             split_k=split_k_up,
             is_int8=False,
-            post_scale_only=post_scale_only,
-            has_row_scale=has_row_scale,
+            has_row_scale=True,
         )
     act_dtype = torch.float32 if w.group_size > 0 else out_chunk.dtype
     act = torch.empty((routing.num_pairs, ctx.intermediate_size), device=device, dtype=act_dtype)
@@ -510,8 +481,7 @@ def _run_a16_chunk(
         ctx,
         down_partial,
         None,
-        down_row_scale,
-        down_global_scale,
+        w.down_scale,
         routing.topk_ids_flat,
         routing.expert_to_slot,
         topk_weights_chunk.reshape(-1),
@@ -523,8 +493,7 @@ def _run_a16_chunk(
         split_k=split_k_down,
         is_int8=False,
         has_slot_map=routing.has_slot_map,
-        post_scale_only=post_scale_only,
-        has_row_scale=has_row_scale,
+        has_row_scale=True,
     )
 
 
@@ -563,383 +532,6 @@ def _iter_a16_chunks(
             group_size,
         )
         yield active_chunk, ids_2d[start:end], weights_2d[start:end], out_2d[start:end]
-
-
-def _run_nvfp4_prefill_chunk(
-    ctx: _MoERunContext,
-    active_x_chunk: torch.Tensor,
-    topk_ids_chunk: torch.Tensor,
-    topk_weights_chunk: torch.Tensor,
-    out_chunk: torch.Tensor,
-    scales: _Nvfp4ScaleMeta,
-) -> None:
-    device = active_x_chunk.device
-    chunk_rows = active_x_chunk.shape[0]
-    top_k = topk_ids_chunk.shape[1]
-    num_pairs = chunk_rows * top_k
-    w = ctx.weights
-    schedule = _nvidia_policy.select_nvfp4_prefill_schedule(
-        ctx.target,
-        chunk_rows=chunk_rows,
-        top_k=top_k,
-        num_slots=ctx.num_slots,
-        active_slots_hint=ctx.active_slots_hint,
-        active_dtype=active_x_chunk.dtype,
-        logical_dtype=out_chunk.dtype,
-    )
-
-    def _gather(buckets: PrefillBuckets) -> torch.Tensor:
-        x_compact = torch.empty(
-            (num_pairs, ctx.hidden_size), device=device, dtype=active_x_chunk.dtype
-        )
-        _launch_moe_prefill_gather(
-            active_x_chunk,
-            None,
-            buckets.compact_to_pair,
-            x_compact,
-            None,
-            ctx.hidden_size,
-            top_k,
-            has_scale=False,
-        )
-        return x_compact
-
-    def _proj(
-        x: torch.Tensor, buckets: PrefillBuckets, out: torch.Tensor, *, is_down: bool
-    ) -> None:
-        _nvfp4_triton.launch_nvfp4_grouped_gemm(
-            x,
-            w.down_qdata if is_down else w.gate_up_qdata,
-            w.down_scale if is_down else w.gate_up_scale,
-            w.down_global_scale if is_down else w.gate_up_global_scale,
-            buckets,
-            out,
-            out_features=ctx.hidden_size if is_down else ctx.gate_up_out,
-            in_features=ctx.intermediate_size if is_down else ctx.hidden_size,
-            scale_cols=scales.down_cols if is_down else scales.up_cols,
-            scale_stride=scales.down_stride if is_down else scales.up_stride,
-            schedule=schedule,
-            high_first=w.high_first,
-        )
-
-    def _activate(mid: torch.Tensor, buckets: PrefillBuckets) -> torch.Tensor:
-        act_dtype = torch.float32 if w.group_size > 0 else out_chunk.dtype
-        act = torch.empty((num_pairs, ctx.intermediate_size), device=device, dtype=act_dtype)
-        _launch_activate_rotate(
-            ctx,
-            mid,
-            act,
-            out_chunk,
-            buckets.compact_to_pair,
-            None,
-            num_experts=num_pairs,
-            num_slots=num_pairs,
-            num_pairs=num_pairs,
-            has_slot_map=False,
-        )
-        return act
-
-    _run_prefill_pipeline(
-        ctx,
-        topk_ids_chunk,
-        topk_weights_chunk,
-        out_chunk,
-        block_m=schedule.block_m,
-        mid_dtype=torch.float32,
-        gather_up_input=_gather,
-        run_up=lambda x, b, o: _proj(x, b, o, is_down=False),
-        activate=_activate,
-        run_down=lambda x, b, o: _proj(x, b, o, is_down=True),
-    )
-
-
-def _run_nvfp4_w4a4_prefill_chunk(
-    ctx: _MoERunContext,
-    src_chunk: torch.Tensor,
-    topk_ids_chunk: torch.Tensor,
-    topk_weights_chunk: torch.Tensor,
-    out_chunk: torch.Tensor,
-    scales: _Nvfp4ScaleMeta,
-    *,
-    input_is_rotated: bool,
-) -> None:
-    device = src_chunk.device
-    chunk_rows = src_chunk.shape[0]
-    top_k = topk_ids_chunk.shape[1]
-    num_pairs = chunk_rows * top_k
-    packed_hidden = ctx.hidden_size // 2
-    w = ctx.weights
-    schedule = _nvidia_policy.select_nvfp4_w4a4_prefill_schedule(
-        ctx.target,
-        chunk_rows=chunk_rows,
-        top_k=top_k,
-        num_slots=ctx.num_slots,
-        active_slots_hint=ctx.active_slots_hint,
-    )
-
-    def _alloc_fp4_rows(
-        row_count: int, width: int
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        return (
-            torch.empty((row_count, width // 2), device=device, dtype=torch.uint8),
-            torch.empty((row_count, width // 16), device=device, dtype=torch.float8_e4m3fn),
-            torch.empty((row_count,), device=device, dtype=torch.float32),
-        )
-
-    def _gather(buckets: PrefillBuckets) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        x_q, x_sc, x_rs = _alloc_fp4_rows(chunk_rows, ctx.hidden_size)
-        _nvfp4_triton.launch_nvfp4_quant(
-            src_chunk,
-            x_q,
-            x_sc,
-            x_rs,
-            width=ctx.hidden_size,
-            group_size=0 if input_is_rotated else w.group_size,
-            high_first=w.high_first,
-        )
-        x_q_c, x_sc_c, x_rs_c = _alloc_fp4_rows(num_pairs, ctx.hidden_size)
-        _nvfp4_triton.launch_nvfp4_gather(
-            x_q,
-            x_sc,
-            x_rs,
-            buckets.compact_to_pair,
-            x_q_c,
-            x_sc_c,
-            x_rs_c,
-            packed_k=packed_hidden,
-            top_k=top_k,
-        )
-        return x_q_c, x_sc_c, x_rs_c
-
-    def _proj(
-        inp: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
-        buckets: PrefillBuckets,
-        out: torch.Tensor,
-        *,
-        is_down: bool,
-    ) -> None:
-        _nvfp4_triton.launch_nvfp4_w4a4_grouped_gemm(
-            *inp,
-            w.down_qdata if is_down else w.gate_up_qdata,
-            w.down_scale if is_down else w.gate_up_scale,
-            w.down_global_scale if is_down else w.gate_up_global_scale,
-            buckets,
-            out,
-            out_features=ctx.hidden_size if is_down else ctx.gate_up_out,
-            in_features=ctx.intermediate_size if is_down else ctx.hidden_size,
-            scale_cols=scales.down_cols if is_down else scales.up_cols,
-            scale_stride=scales.down_stride if is_down else scales.up_stride,
-            schedule=schedule,
-        )
-
-    def _activate(
-        mid: torch.Tensor, buckets: PrefillBuckets
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        act_q, act_sc, act_rs = _alloc_fp4_rows(num_pairs, ctx.intermediate_size)
-        _nvfp4_triton.launch_nvfp4_quant(
-            mid,
-            act_q,
-            act_sc,
-            act_rs,
-            width=ctx.intermediate_size,
-            group_size=w.group_size,
-            high_first=w.high_first,
-            compact_to_pair=buckets.compact_to_pair,
-            activation=ctx.activation,
-            accelerator_backend=ctx.target.backend,
-        )
-        return act_q, act_sc, act_rs
-
-    _run_prefill_pipeline(
-        ctx,
-        topk_ids_chunk,
-        topk_weights_chunk,
-        out_chunk,
-        block_m=schedule.block_m,
-        mid_dtype=out_chunk.dtype,
-        gather_up_input=_gather,
-        run_up=lambda x, b, o: _proj(x, b, o, is_down=False),
-        activate=_activate,
-        run_down=lambda x, b, o: _proj(x, b, o, is_down=True),
-    )
-
-
-def _dispatch_nvfp4_moe(
-    ctx: _MoERunContext,
-    input_2d: torch.Tensor,
-    ids_2d: torch.Tensor,
-    weights_2d: torch.Tensor,
-    prepared_data: torch.Tensor | None,
-    out_2d: torch.Tensor,
-) -> None:
-    device = input_2d.device
-    rows = input_2d.shape[0]
-    top_k = ids_2d.shape[1]
-    w = ctx.weights
-    scales = _Nvfp4ScaleMeta(
-        up_cols=int(triton.cdiv(ctx.hidden_size, nvfp4_layout.SCALE_COLUMN_TILE)),
-        up_stride=w.gate_up_scale.shape[1] * w.gate_up_scale.shape[2],
-        down_cols=int(triton.cdiv(ctx.intermediate_size, nvfp4_layout.SCALE_COLUMN_TILE)),
-        down_stride=w.down_scale.shape[1] * w.down_scale.shape[2],
-    )
-    is_w4a4 = w.act_quant == "dynamic"
-
-    bytes_per_pair = _schedule.prefill_bytes_per_pair(
-        is_int8=False,
-        hidden_size=ctx.hidden_size,
-        intermediate_size=ctx.intermediate_size,
-        gate_up_out=ctx.gate_up_out,
-        logical_elem_bytes=input_2d.element_size(),
-        group_size=w.group_size,
-        is_nvfp4_w4a4=is_w4a4,
-    )
-    regime, chunk_rows = _schedule.select_moe_execution_regime(rows, top_k, bytes_per_pair)
-
-    if regime == "prefill":
-        if is_w4a4:
-            prep_full = (
-                None if prepared_data is None else prepared_data.reshape(rows, ctx.hidden_size)
-            )
-            input_is_rotated = prep_full is not None and w.group_size > 0
-            for start in range(0, rows, chunk_rows):
-                end = min(start + chunk_rows, rows)
-                src_chunk = (
-                    input_2d[start:end] if prep_full is None else prep_full[start:end]
-                ).contiguous()
-                _run_nvfp4_w4a4_prefill_chunk(
-                    ctx,
-                    src_chunk,
-                    ids_2d[start:end],
-                    weights_2d[start:end],
-                    out_2d[start:end],
-                    scales,
-                    input_is_rotated=input_is_rotated,
-                )
-            return
-        for active_chunk, ids_chunk, weights_chunk, out_chunk in _iter_a16_chunks(
-            input_2d, ids_2d, weights_2d, out_2d, prepared_data, w.group_size, chunk_rows
-        ):
-            _run_nvfp4_prefill_chunk(ctx, active_chunk, ids_chunk, weights_chunk, out_chunk, scales)
-        return
-
-    batched = regime == "batched"
-    split_k_up = split_k_down = 1
-    m1_schedule = _nvidia_policy.select_nvfp4_m1_schedule(ctx.target)
-    active_schedule: _schedule.Nvfp4M1Schedule | _schedule.Nvfp4BatchedSchedule = m1_schedule
-    post_scale_only = True
-    num_sms = device_sm_count(device)
-    if not batched:
-        active_slots = _schedule.expected_bucket_tiles(
-            top_k, ctx.num_slots, ctx.active_slots_hint, batched=False
-        )
-        split_k_up = _schedule.select_nvfp4_split_k(
-            num_sms,
-            active_slots,
-            ctx.gate_up_out,
-            ctx.hidden_size,
-            block_n=m1_schedule.block_n,
-            block_k=m1_schedule.block_k,
-            cta_multiplier=m1_schedule.splitk_cta_multiplier,
-        )
-        split_k_down = _schedule.select_nvfp4_split_k(
-            num_sms,
-            active_slots,
-            ctx.hidden_size,
-            ctx.intermediate_size,
-            block_n=m1_schedule.block_n,
-            block_k=m1_schedule.block_k,
-            cta_multiplier=m1_schedule.splitk_cta_multiplier,
-        )
-
-    for active_chunk, ids_chunk, weights_chunk, out_chunk in _iter_a16_chunks(
-        input_2d, ids_2d, weights_2d, out_2d, prepared_data, w.group_size, chunk_rows
-    ):
-        if batched:
-            chunk_n = active_chunk.shape[0]
-            batched_schedule = _nvidia_policy.select_nvfp4_batched_schedule(
-                ctx.target,
-                rows=chunk_n,
-                active_dtype=active_chunk.dtype,
-                logical_dtype=out_chunk.dtype,
-            )
-            active_schedule = batched_schedule
-            post_scale_only = batched_schedule.post_scale_only
-            tiles = _schedule.expected_bucket_tiles(
-                chunk_n * top_k, ctx.num_slots, ctx.active_slots_hint, batched=True
-            )
-            split_k_up = _schedule.select_nvfp4_split_k(
-                num_sms,
-                tiles,
-                ctx.gate_up_out,
-                ctx.hidden_size,
-                block_n=batched_schedule.block_n,
-                block_k=batched_schedule.block_k,
-            )
-            split_k_down = _schedule.select_nvfp4_split_k(
-                num_sms,
-                tiles,
-                ctx.hidden_size,
-                ctx.intermediate_size,
-                block_n=batched_schedule.block_n,
-                block_k=batched_schedule.block_k,
-            )
-
-        def _launch_nvfp4_step(
-            per_expert_input: bool,
-            x: torch.Tensor,
-            routing: ChunkRouting,
-            output: torch.Tensor,
-            split_k: int,
-            *,
-            sched: _schedule.Nvfp4M1Schedule | _schedule.Nvfp4BatchedSchedule = active_schedule,
-        ) -> None:
-            if not per_expert_input:
-                q, s, gs = w.gate_up_qdata, w.gate_up_scale, w.gate_up_global_scale
-                n_out, n_in, sc, ss = (
-                    ctx.gate_up_out,
-                    ctx.hidden_size,
-                    scales.up_cols,
-                    scales.up_stride,
-                )
-            else:
-                q, s, gs = w.down_qdata, w.down_scale, w.down_global_scale
-                n_out, n_in, sc, ss = (
-                    ctx.hidden_size,
-                    ctx.intermediate_size,
-                    scales.down_cols,
-                    scales.down_stride,
-                )
-            _nvfp4_triton.launch_nvfp4_proj(
-                x,
-                q,
-                s,
-                gs,
-                routing,
-                output,
-                out_features=n_out,
-                in_features=n_in,
-                scale_cols=sc,
-                scale_stride=ss,
-                num_slots=ctx.num_slots,
-                split_k=split_k,
-                schedule=sched,
-                high_first=w.high_first,
-                per_expert_input=per_expert_input,
-                is_splitk=per_expert_input or split_k > 1,
-            )
-
-        _run_a16_chunk(
-            ctx,
-            active_chunk,
-            ids_chunk,
-            weights_chunk,
-            out_chunk,
-            batched=batched,
-            split_k_up=split_k_up,
-            split_k_down=split_k_down,
-            post_scale_only=post_scale_only,
-            launch_proj=_launch_nvfp4_step,
-        )
 
 
 def _run_w8a8_chunk(
@@ -984,7 +576,6 @@ def _run_w8a8_chunk(
             up_target,
             input_s_chunk,
             w.gate_up_scale,
-            None,
             routing,
             mid,
             split_k=split_k_up,
@@ -1018,7 +609,6 @@ def _run_w8a8_chunk(
         down_partial,
         act_s,
         w.down_scale,
-        None,
         routing.topk_ids_flat,
         routing.expert_to_slot,
         topk_weights_chunk.reshape(-1),
@@ -1848,7 +1438,6 @@ def _run_trellis_a16_chunk(
         batched=batched,
         split_k_up=split_k_up,
         split_k_down=split_k_down,
-        post_scale_only=True,
         launch_proj=_launch_trellis_step,
     )
 
@@ -2426,12 +2015,8 @@ def run_moe_ffn(
         num_slots = w.down_block_scales.shape[0]
         intermediate_size = w.down_block_scales.shape[2] * w.down_block_size
         gate_up_out = w.gate_up_block_scales.shape[1]
-    elif w.gate_up_qdata.dtype is torch.int8:
-        num_slots, _, intermediate_size = w.down_qdata.shape
-        gate_up_out = w.gate_up_qdata.shape[1]
     else:
-        num_slots, _, packed_inter = w.down_qdata.shape
-        intermediate_size = 2 * packed_inter
+        num_slots, _, intermediate_size = w.down_qdata.shape
         gate_up_out = w.gate_up_qdata.shape[1]
 
     ctx = _MoERunContext(
@@ -2450,12 +2035,10 @@ def run_moe_ffn(
         _dispatch_trellis_moe(
             ctx, input_2d, ids_2d, weights_2d, ops.prepared_data, ops.prepared_scale, out_2d
         )
-    elif w.gate_up_qdata.dtype is torch.int8:
+    else:
         _dispatch_int8_moe(
             ctx, input_2d, ids_2d, weights_2d, ops.prepared_data, ops.prepared_scale, out_2d
         )
-    else:
-        _dispatch_nvfp4_moe(ctx, input_2d, ids_2d, weights_2d, ops.prepared_data, out_2d)
     return result
 
 
@@ -2467,8 +2050,6 @@ def moe_ffn(
     gate_up_scale: torch.Tensor,
     down_qdata: torch.Tensor,
     down_scale: torch.Tensor,
-    gate_up_global_scale: torch.Tensor | None = None,
-    down_global_scale: torch.Tensor | None = None,
     expert_to_slot: torch.Tensor | None = None,
     prepared_data: torch.Tensor | None = None,
     prepared_scale: torch.Tensor | None = None,
@@ -2479,7 +2060,6 @@ def moe_ffn(
     group_size: int = 0,
     activation_fn: str = "swiglu",
     up_first: bool = False,
-    high_first: bool = False,
     active_slots_hint: int = 0,
     gate_up_block_scales: torch.Tensor | None = None,
     down_block_scales: torch.Tensor | None = None,
@@ -2489,7 +2069,6 @@ def moe_ffn(
     down_slot_offsets: torch.Tensor | None = None,
     gate_up_block_size: int = 0,
     down_block_size: int = 0,
-    act_quant: str | None = None,
     gate_bound: float | None = None,
     up_bound: float | None = None,
 ) -> torch.Tensor:
@@ -2504,12 +2083,9 @@ def moe_ffn(
                 gate_up_scale,
                 down_qdata,
                 down_scale,
-                gate_up_global_scale,
-                down_global_scale,
                 group_size,
                 activation_fn,
                 up_first,
-                high_first,
                 gate_up_block_scales,
                 down_block_scales,
                 gate_up_row_offsets,
@@ -2518,7 +2094,6 @@ def moe_ffn(
                 down_slot_offsets,
                 gate_up_block_size,
                 down_block_size,
-                act_quant,
                 gate_bound,
                 up_bound,
             ),

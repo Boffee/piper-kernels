@@ -28,7 +28,6 @@ from piper_kernels.trellis.triton import _decode_stream_flags, decode_slots_int8
 
 from . import (
     _int8_triton,
-    _nvfp4_triton,
     _ops,
     _policy,
     _routing_triton,
@@ -59,9 +58,7 @@ class _CompileConfig:
     gate_up_out: int
     group_size: int
     activation: _ActivationConfig
-    high_first: bool
     has_slot_map: bool
-    has_global_scale: bool
     split_k: int
     accumulate: bool
     block_size: int
@@ -88,10 +85,8 @@ _EXACT_ARG_TYPES: dict[str, str] = {
     "up_bound": "fp32",
     "bitstreams_bytes": "i64",
     "topk_ids_ptr": "*i64",
-    "sc_out_ptr": "*fp8e4nv",
 }
 _SUFFIX_ARG_TYPES: tuple[tuple[tuple[str, ...], str], ...] = (
-    (("_sc_ptr",), "*fp8e4nv"),
     (("_q_ptr", "bitstreams", "bitstreams_ptr", "block_scales", "block_scales_ptr"), "*u8"),
     (("_scale_ptr", "_rs_ptr", "_gs_ptr", "scale_out_ptr", "x_rot_ptr"), "*fp32"),
     (("_ptr",), "*i32"),
@@ -158,15 +153,6 @@ def _compile_kernel(
     return cfg.compile_fn(src, cfg.target, dict(options or {"num_warps": 4}))
 
 
-def _nvfp4_div16_ints(out_features: int, in_features: int) -> tuple[str, ...]:
-    extra = ["expert_scale_stride"]
-    if out_features % 16 == 0:
-        extra.append("out_features")
-    if (in_features // 2) % 16 == 0:
-        extra.append("packed_k")
-    return tuple(extra)
-
-
 def _opt_ptr(flag: bool, ty: str) -> str | None:
     return ty if flag else None
 
@@ -188,33 +174,23 @@ def _compile_reduce(
     *,
     weighted: bool,
     is_int8: bool,
-    has_global_scale: bool = False,
-    post_scale_only: bool = True,
     use_compact_map: bool = False,
     has_row_scale: bool = False,
 ) -> triton.compiler.CompiledKernel:
     eff_int8 = False if use_compact_map else is_int8
     eff_slot_map = False if use_compact_map else cfg.has_slot_map
-    eff_global = False if (use_compact_map or eff_int8) else has_global_scale
     eff_row = False if (use_compact_map or eff_int8) else has_row_scale
-    block_n = (
-        _schedule.WEIGHTED_REDUCE_BLOCK_N
-        if weighted
-        else (_schedule.INT8_REDUCE_BLOCK_N if eff_int8 else _schedule.NVFP4_REDUCE_BLOCK_N)
-    )
+    block_n = _schedule.WEIGHTED_REDUCE_BLOCK_N if weighted else _schedule.SPLITK_REDUCE_BLOCK_N
     constexprs: dict[str, object] = {
         "block_n": block_n,
         "is_int8": eff_int8,
         "has_slot_map": eff_slot_map,
-        "has_global_scale": eff_global,
-        "post_scale_only": True if (use_compact_map or eff_int8) else post_scale_only,
         "has_row_scale": eff_row,
     }
     overrides: dict[str, str | None] = {
         "partial_ptr": "*i32" if eff_int8 else "*fp32",
         "input_scale_ptr": _opt_ptr(eff_int8, "*fp32"),
         "weight_scale_ptr": _opt_ptr(eff_int8 or eff_row, "*fp32"),
-        "weight_global_scale_ptr": _opt_ptr(eff_global, "*fp32"),
         "topk_ids_ptr": "*i32" if use_compact_map else "*i64",
         "expert_to_slot_ptr": _opt_ptr(eff_slot_map, "*i64"),
         "output_ptr": cfg.out_ty if (weighted or eff_int8) else "*fp32",
@@ -434,135 +410,6 @@ def _compile_int8_prefill(
     return compiled
 
 
-def _compile_nvfp4_prefill(
-    cfg: _CompileConfig, chunk_rows: int
-) -> dict[str, triton.compiler.CompiledKernel]:
-    sched = _nvidia_policy.select_nvfp4_prefill_schedule(
-        cfg.accel,
-        chunk_rows=chunk_rows,
-        top_k=cfg.top_k,
-        num_slots=cfg.num_slots,
-        active_slots_hint=cfg.active_slots_hint,
-        active_dtype=cfg.active_dtype,
-        logical_dtype=cfg.logical_dtype,
-    )
-    constexprs: dict[str, object] = {
-        "block_m": sched.block_m,
-        "block_n": sched.block_n,
-        "block_k": sched.block_k,
-        "group_m": _schedule.PREFILL_GROUP_M,
-        "high_first": cfg.high_first,
-        "has_global_scale": cfg.has_global_scale,
-        "cast_fp32_to_bf16": sched.cast_fp32_to_bf16,
-        "force_fp32_dot": sched.force_fp32_dot,
-        "single_dot": sched.single_dot,
-    }
-    overrides: dict[str, str | None] = {
-        "input_ptr": cfg.active_ty,
-        "weight_ptr": "*u8",
-        "weight_scale_ptr": "*u8",
-        "weight_global_scale_ptr": _opt_ptr(cfg.has_global_scale, "*fp32"),
-        "output_ptr": "*fp32",
-    }
-    opts: dict[str, object] = {"num_warps": sched.num_warps, "num_stages": 1}
-
-    def _compile_grouped(div16: tuple[str, ...]) -> triton.compiler.CompiledKernel:
-        return _compile_kernel(
-            cfg,
-            _nvfp4_triton.nvfp4_moe_grouped_gemm_kernel,
-            constexprs=constexprs,
-            overrides=overrides,
-            options=opts,
-            div16_ints=div16,
-            align_ptrs=True,
-        )
-
-    compiled = _compile_prefill_utilities(
-        cfg, gather_ty=cfg.active_ty, is_int8=False, block_m=sched.block_m
-    )
-    up_div16 = _nvfp4_div16_ints(cfg.gate_up_out, cfg.hidden_size)
-    down_div16 = _nvfp4_div16_ints(cfg.hidden_size, cfg.intermediate_size)
-    up_kernel = _compile_grouped(up_div16)
-    if down_div16 == up_div16:
-        compiled["nvfp4_grouped"] = up_kernel
-    else:
-        compiled["nvfp4_grouped_up"] = up_kernel
-        compiled["nvfp4_grouped_down"] = _compile_grouped(down_div16)
-    compiled["activate_rotate"] = _compile_activate_rotate(
-        cfg, active_ty=cfg.active_ty, use_compact_map=True
-    )
-    return compiled
-
-
-def _compile_nvfp4_w4a4_prefill(
-    cfg: _CompileConfig, chunk_rows: int
-) -> dict[str, triton.compiler.CompiledKernel]:
-    sched = _nvidia_policy.select_nvfp4_w4a4_prefill_schedule(
-        cfg.accel,
-        chunk_rows=chunk_rows,
-        top_k=cfg.top_k,
-        num_slots=cfg.num_slots,
-        active_slots_hint=cfg.active_slots_hint,
-    )
-    compiled = _compile_prefill_utilities(
-        cfg, gather_ty=cfg.out_ty, is_int8=False, block_m=sched.block_m, include_gather=False
-    )
-    for key, activate, div16 in (
-        (
-            "nvfp4_row_quant",
-            False,
-            ("width", "src_row_stride") if cfg.hidden_size % 16 == 0 else (),
-        ),
-        ("nvfp4_activate_quant", True, ("width",) if cfg.intermediate_size % 16 == 0 else ()),
-    ):
-        compiled[key] = _compile_kernel(
-            cfg,
-            _nvfp4_triton.nvfp4_moe_row_quant_kernel,
-            constexprs={
-                "block_k": _schedule.NVFP4_W4A4_QUANT_BLOCK_K,
-                "high_first": cfg.high_first,
-                "activate": activate,
-                **_activation_constexprs(cfg, active=activate),
-            },
-            overrides={
-                "src_ptr": cfg.out_ty,
-                "q_out_ptr": "*u8",
-                "compact_to_pair_ptr": _opt_ptr(activate, "*i32"),
-            },
-            div16_ints=div16,
-            align_ptrs=True,
-        )
-    compiled["nvfp4_gather"] = _compile_kernel(
-        cfg,
-        _nvfp4_triton.nvfp4_moe_gather_kernel,
-        constexprs={"block_bytes": _schedule.NVFP4_W4A4_GATHER_BLOCK_BYTES},
-        div16_ints=("packed_k",) if (cfg.hidden_size // 2) % 16 == 0 else (),
-        align_ptrs=True,
-    )
-    gemm_const: dict[str, object] = {
-        "block_m": sched.block_m,
-        "block_n": sched.block_n,
-        "block_k": sched.block_k,
-        "group_m": _schedule.PREFILL_GROUP_M,
-        "has_global_scale": cfg.has_global_scale,
-    }
-    gemm_opts: dict[str, object] = {"num_warps": sched.num_warps, "num_stages": sched.num_stages}
-    for key, out_ty, out_f, in_f in (
-        ("nvfp4_w4a4_grouped_up", cfg.out_ty, cfg.gate_up_out, cfg.hidden_size),
-        ("nvfp4_w4a4_grouped_down", "*fp32", cfg.hidden_size, cfg.intermediate_size),
-    ):
-        compiled[key] = _compile_kernel(
-            cfg,
-            _nvfp4_triton.nvfp4_w4a4_moe_grouped_gemm_kernel,
-            constexprs=gemm_const,
-            overrides={"output_ptr": out_ty, "b_gs_ptr": _opt_ptr(cfg.has_global_scale, "*fp32")},
-            options=gemm_opts,
-            div16_ints=_nvfp4_div16_ints(out_f, in_f),
-            align_ptrs=True,
-        )
-    return compiled
-
-
 def _compile_int8_decode(
     cfg: _CompileConfig, *, batched: bool, num_pairs: int
 ) -> dict[str, triton.compiler.CompiledKernel]:
@@ -650,8 +497,6 @@ def _compile_a16_epilogue(
     *,
     reduce_key: str,
     active_ty: str,
-    has_global_scale: bool = False,
-    post_scale_only: bool = True,
     has_row_scale: bool = False,
 ) -> None:
     if cfg.is_splitk:
@@ -659,8 +504,6 @@ def _compile_a16_epilogue(
             cfg,
             weighted=False,
             is_int8=False,
-            has_global_scale=has_global_scale,
-            post_scale_only=post_scale_only,
             has_row_scale=has_row_scale,
         )
     compiled["activate_rotate"] = _compile_activate_rotate(
@@ -670,79 +513,8 @@ def _compile_a16_epilogue(
         cfg,
         weighted=True,
         is_int8=False,
-        has_global_scale=has_global_scale,
-        post_scale_only=post_scale_only,
         has_row_scale=has_row_scale,
     )
-
-
-def _compile_nvfp4_decode(
-    cfg: _CompileConfig, *, batched: bool, rows: int
-) -> dict[str, triton.compiler.CompiledKernel]:
-    if batched:
-        sched = _nvidia_policy.select_nvfp4_batched_schedule(
-            cfg.accel, rows=rows, active_dtype=cfg.active_dtype, logical_dtype=cfg.logical_dtype
-        )
-        post_scale_only = sched.post_scale_only
-        kernel_fn: _JitKernel = _nvfp4_triton.nvfp4_moe_batched_gemv_kernel
-        mode_ptrs: dict[str, str | None] = {}
-        mode_const: dict[str, object] = {
-            "block_m": _schedule.BATCH_BLOCK_M,
-            "block_n": sched.block_n,
-            "block_k": sched.block_k,
-            "use_dot": sched.use_dot,
-            "cast_fp32_to_bf16": sched.cast_fp32_to_bf16,
-            "single_dot": sched.single_dot,
-        }
-        gemv_opts: dict[str, object] = {"num_warps": sched.num_warps, "num_stages": 1}
-    else:
-        m1 = _nvidia_policy.select_nvfp4_m1_schedule(cfg.accel)
-        post_scale_only = True
-        kernel_fn = _nvfp4_triton.nvfp4_moe_m1_gemv_kernel
-        mode_ptrs = {"expert_to_slot_ptr": _opt_ptr(cfg.has_slot_map, "*i64")}
-        mode_const = {
-            "block_n": m1.block_n,
-            "block_k": m1.block_k,
-            "has_slot_map": cfg.has_slot_map,
-        }
-        gemv_opts = {"num_warps": m1.num_warps}
-
-    base_ptrs: dict[str, str | None] = {
-        "input_ptr": cfg.active_ty,
-        "weight_ptr": "*u8",
-        "weight_scale_ptr": "*u8",
-        "weight_global_scale_ptr": _opt_ptr(cfg.has_global_scale, "*fp32"),
-        "output_ptr": "*fp32",
-        **mode_ptrs,
-    }
-    base_const: dict[str, object] = {
-        **mode_const,
-        "high_first": cfg.high_first,
-        "has_global_scale": cfg.has_global_scale,
-    }
-    compiled: dict[str, triton.compiler.CompiledKernel] = {}
-    for key, per_expert, is_splitk, out_f, in_f in (
-        ("nvfp4_gemv_up", False, cfg.is_splitk, cfg.gate_up_out, cfg.hidden_size),
-        ("nvfp4_gemv_down", True, True, cfg.hidden_size, cfg.intermediate_size),
-    ):
-        compiled[key] = _compile_kernel(
-            cfg,
-            kernel_fn,
-            constexprs={**base_const, "per_expert_input": per_expert, "is_splitk": is_splitk},
-            overrides=base_ptrs,
-            options=gemv_opts,
-            div16_ints=_nvfp4_div16_ints(out_f, in_f),
-            align_ptrs=True,
-        )
-    _compile_a16_epilogue(
-        compiled,
-        cfg,
-        reduce_key="nvfp4_reduce",
-        active_ty=cfg.active_ty,
-        has_global_scale=cfg.has_global_scale,
-        post_scale_only=post_scale_only,
-    )
-    return compiled
 
 
 def _trellis_stream_meta(cfg: _CompileConfig) -> tuple[int, bool, int, int]:
@@ -1282,7 +1054,6 @@ def _try_compile_sm12x_trellis(
 def _dispatch_compile(cfg: _CompileConfig) -> dict[str, triton.compiler.CompiledKernel]:
     is_int8 = cfg.weight_format == "convrot_int8"
     is_trellis = cfg.weight_format == "convrot_trellis"
-    is_nvfp4_w4a4 = cfg.weight_format in ("nvfp4", "convrot_nvfp4")
 
     has_int8_backend = is_int8
     if is_trellis:
@@ -1300,7 +1071,6 @@ def _dispatch_compile(cfg: _CompileConfig) -> dict[str, triton.compiler.Compiled
         gate_up_out=cfg.gate_up_out,
         logical_elem_bytes=cfg.logical_dtype.itemsize,
         group_size=cfg.group_size,
-        is_nvfp4_w4a4=is_nvfp4_w4a4,
         gather_up=not has_int8_backend,
     )
     regime, chunk_rows = _schedule.select_moe_execution_regime(cfg.rows, cfg.top_k, bytes_per_pair)
@@ -1323,10 +1093,6 @@ def _dispatch_compile(cfg: _CompileConfig) -> dict[str, triton.compiler.Compiled
             return _compile_trellis_prefill(cfg, chunk_rows)
         if has_int8_backend:
             return _compile_int8_prefill(cfg, chunk_rows)
-        if is_nvfp4_w4a4:
-            return _compile_nvfp4_w4a4_prefill(cfg, chunk_rows)
-        if not is_trellis:
-            return _compile_nvfp4_prefill(cfg, chunk_rows)
         a16_rows = min(
             cfg.rows,
             _schedule.BATCH_MAX_ROWS,
@@ -1340,10 +1106,8 @@ def _dispatch_compile(cfg: _CompileConfig) -> dict[str, triton.compiler.Compiled
     num_pairs = a16_rows * cfg.top_k
     if is_trellis:
         compiled = _compile_trellis_decode(cfg, batched=batched, rows=a16_rows)
-    elif is_int8:
-        compiled = _compile_int8_decode(cfg, batched=batched, num_pairs=num_pairs)
     else:
-        compiled = _compile_nvfp4_decode(cfg, batched=batched, rows=chunk_rows)
+        compiled = _compile_int8_decode(cfg, batched=batched, num_pairs=num_pairs)
     if batched:
         compiled["bucket"] = _compile_kernel(
             cfg,
@@ -1361,7 +1125,7 @@ def _dispatch_compile(cfg: _CompileConfig) -> dict[str, triton.compiler.Compiled
 def compile_moe_kernels(  # noqa: PLR0913 - public offline compile contract
     target: GPUTarget,
     *,
-    weight_format: str = "nvfp4_w4a16",
+    weight_format: str = "convrot_int8",
     logical_dtype: torch.dtype = torch.bfloat16,
     rows: int = 1,
     top_k: int = 1,
@@ -1369,12 +1133,10 @@ def compile_moe_kernels(  # noqa: PLR0913 - public offline compile contract
     active_slots_hint: int = 0,
     hidden_size: int = 256,
     intermediate_size: int = 256,
-    group_size: int = 0,
+    group_size: int = 64,
     activation_fn: str = "swiglu",
     up_first: bool = False,
-    high_first: bool = False,
     has_slot_map: bool = True,
-    has_global_scale: bool = True,
     split_k: int = 1,
     accumulate: bool = False,
     block_size: int = 256,
@@ -1402,7 +1164,6 @@ def compile_moe_kernels(  # noqa: PLR0913 - public offline compile contract
         group_size=group_size,
         hidden_size=hidden_size,
         intermediate_size=intermediate_size,
-        high_first=high_first,
         accel=accel,
         block_size=block_size,
         variable_rows=variable_rows,
@@ -1431,9 +1192,7 @@ def compile_moe_kernels(  # noqa: PLR0913 - public offline compile contract
             gate_up_out=intermediate_size * (2 if activation.is_gated else 1),
             group_size=group_size,
             activation=activation,
-            high_first=high_first,
             has_slot_map=has_slot_map,
-            has_global_scale=has_global_scale,
             split_k=split_k,
             accumulate=accumulate,
             block_size=block_size,

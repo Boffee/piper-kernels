@@ -14,7 +14,6 @@ import triton
 import triton.language as tl
 
 from piper_kernels._input_activations.triton import gelu_tanh, swiglu
-from piper_kernels.linear.nvfp4._w4a16_triton import split_global_scale
 from piper_kernels.weights.convrot.triton import rotate_hadamard_groups
 
 _CUDA_MAX_GRID_X = 0x7FFF_FFFF
@@ -265,7 +264,6 @@ def _reduce_splitk_slot_value(
     partial_ptr,
     input_scale_ptr,
     weight_scale_ptr,
-    weight_global_scale_ptr,
     pair_idx,
     slot,
     offs_n_i64,
@@ -275,8 +273,6 @@ def _reduce_splitk_slot_value(
     split_k,
     block_n: tl.constexpr,
     is_int8: tl.constexpr,
-    has_global_scale: tl.constexpr,
-    post_scale_only: tl.constexpr,
     has_row_scale: tl.constexpr = False,
     top_k=1,
     scale_by_token: tl.constexpr = False,
@@ -307,12 +303,6 @@ def _reduce_splitk_slot_value(
             other=0.0,
         ).to(tl.float32)
         return expert_val * w_scale
-    if has_global_scale:
-        global_scale = tl.load(weight_global_scale_ptr + slot).to(tl.float32)
-        if post_scale_only:
-            _, post_scale = split_global_scale(global_scale)
-            return expert_val * post_scale
-        return expert_val * global_scale
     return expert_val
 
 
@@ -321,7 +311,6 @@ def moe_splitk_reduce_kernel(
     partial_ptr,
     input_scale_ptr,
     weight_scale_ptr,
-    weight_global_scale_ptr,
     topk_ids_ptr,
     expert_to_slot_ptr,
     output_ptr,
@@ -334,8 +323,6 @@ def moe_splitk_reduce_kernel(
     block_n: tl.constexpr,
     is_int8: tl.constexpr,
     has_slot_map: tl.constexpr,
-    has_global_scale: tl.constexpr = False,
-    post_scale_only: tl.constexpr = True,
     has_row_scale: tl.constexpr = False,
 ):
     """Deterministically reduce Split-K gate/up partials across active slots."""
@@ -362,7 +349,6 @@ def moe_splitk_reduce_kernel(
         partial_ptr,
         input_scale_ptr,
         weight_scale_ptr,
-        weight_global_scale_ptr,
         k_idx.to(tl.int64),
         slot,
         offs_n_i64,
@@ -372,8 +358,6 @@ def moe_splitk_reduce_kernel(
         split_k,
         block_n,
         is_int8,
-        has_global_scale,
-        post_scale_only,
         has_row_scale,
         top_k=top_k,
         scale_by_token=is_int8,
@@ -387,7 +371,6 @@ def moe_m1_weighted_reduce_kernel(
     partial_ptr,
     input_scale_ptr,
     weight_scale_ptr,
-    weight_global_scale_ptr,
     topk_ids_ptr,
     topk_weights_ptr,
     expert_to_slot_ptr,
@@ -403,8 +386,6 @@ def moe_m1_weighted_reduce_kernel(
     is_int8: tl.constexpr,
     has_slot_map: tl.constexpr,
     accumulate: tl.constexpr,
-    has_global_scale: tl.constexpr = False,
-    post_scale_only: tl.constexpr = True,
     use_compact_map: tl.constexpr = False,
     has_row_scale: tl.constexpr = False,
 ):
@@ -447,7 +428,6 @@ def moe_m1_weighted_reduce_kernel(
                     partial_ptr,
                     input_scale_ptr,
                     weight_scale_ptr,
-                    weight_global_scale_ptr,
                     pair_idx,
                     slot,
                     offs_n_i64,
@@ -457,8 +437,6 @@ def moe_m1_weighted_reduce_kernel(
                     split_k,
                     block_n,
                     is_int8,
-                    has_global_scale,
-                    post_scale_only,
                     has_row_scale,
                 )
                 router_weight = tl.load(topk_weights_ptr + pair_idx).to(tl.float32)

@@ -1,6 +1,6 @@
 """Bounded-workspace ConvRot INT8 feed-forward network runner and custom ops.
 
-This module imports without Triton or NVFP4. Runtime dispatch selects the active
+This module imports without Triton. Runtime dispatch selects the active
 ConvRot INT8 linear backend once per call and reuses chunk workspaces across
 both ``gelu_tanh`` and ``swiglu`` (with ``up_first`` ordering) on a single fused
 ``gate_up`` weight.

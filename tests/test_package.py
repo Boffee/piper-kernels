@@ -18,14 +18,11 @@ import piper_kernels.ffn
 import piper_kernels.fusions
 import piper_kernels.fusions.convrot_int8_piper
 import piper_kernels.fusions.convrot_int8_sparse_piper
-import piper_kernels.fusions.nvfp4_sparse_piper
 import piper_kernels.fusions.residual_updates
 import piper_kernels.linear
 import piper_kernels.linear.convrot
 import piper_kernels.linear.convrot.int8
-import piper_kernels.linear.convrot.nvfp4
 import piper_kernels.linear.convrot.trellis
-import piper_kernels.linear.nvfp4
 import piper_kernels.moe
 import piper_kernels.recurrent
 from piper_kernels import (
@@ -50,7 +47,6 @@ from piper_kernels import (
 )
 from piper_kernels.ffn import ffn
 from piper_kernels.linear.convrot import convrot_int8_linear
-from piper_kernels.linear.convrot.nvfp4 import convrot_nvfp4_linear
 from piper_kernels.linear.convrot.trellis import convrot_trellis_linear
 from piper_kernels.weights import (
     QuantizedWeight,
@@ -61,7 +57,6 @@ from piper_kernels.weights import (
 )
 from piper_kernels.weights.convrot import SUPPORTED_GROUP_SIZES
 from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
-from piper_kernels.weights.convrot.nvfp4 import ConvRotNVFP4Tensor
 from piper_kernels.weights.gguf import GgufTensor
 
 
@@ -172,11 +167,6 @@ weight.addmm_(torch.ones(7, 2), torch.ones(2, 32))
 assert torch.isfinite(weight.dequantize()).all()
 assert "triton" not in sys.modules
 torch.cuda.get_device_capability, torch.cuda.get_device_properties = orig_cap, orig_prop
-from piper_kernels.weights.nvfp4 import PiperNVFP4Tensor
-nv = PiperNVFP4Tensor.from_hp(torch.ones(4, 32, dtype=torch.bfloat16))
-nv.add_(torch.ones(4, 32, dtype=torch.bfloat16))
-nv.addmm_(torch.ones(4, 2, dtype=torch.bfloat16), torch.ones(2, 32, dtype=torch.bfloat16))
-assert torch.isfinite(nv.dequantize()).all() and "triton" not in sys.modules
 """
     subprocess.run([sys.executable, "-c", script], check=True)
 
@@ -311,22 +301,18 @@ def test_subpackages_keep_compiler_modules_lazy_on_import() -> None:
     script = """
 import sys
 import piper_kernels.linear.convrot
-import piper_kernels.linear.nvfp4
-import piper_kernels.linear.convrot.nvfp4
 import piper_kernels.linear.convrot.trellis
 import piper_kernels.ffn
 import piper_kernels.moe
 import piper_kernels.fusions.residual_updates
 import piper_kernels.fusions.convrot_int8_piper
 import piper_kernels.fusions.convrot_int8_sparse_piper
-import piper_kernels.fusions.nvfp4_sparse_piper
 
 for forbidden in (
     "piper_kernels.compiler",
     "piper_kernels._inductor_options",
     "piper_kernels.linear.convrot.trellis._compile",
     "piper_kernels.ffn._convrot_int8",
-    "piper_kernels.ffn._nvfp4",
     "piper_kernels.moe._compile",
     "piper_kernels.moe.triton",
     "piper_kernels.fusions.residual_updates._compile",
@@ -334,8 +320,6 @@ for forbidden in (
     "piper_kernels.fusions.convrot_int8_piper._output_compile",
     "piper_kernels.fusions.convrot_int8_sparse_piper._compile",
     "piper_kernels.fusions.convrot_int8_sparse_piper._output_compile",
-    "piper_kernels.fusions.nvfp4_sparse_piper._compile",
-    "piper_kernels.fusions.nvfp4_sparse_piper._output_compile",
 ):
     assert forbidden not in sys.modules, f"unexpected eager import: {forbidden}"
 """
@@ -412,27 +396,19 @@ def test_public_packages_import() -> None:
         "piper_kernels.attention.sparse_piper_attention"
     )
     assert piper_kernels.fusions.__name__ == "piper_kernels.fusions"
-    assert piper_kernels.fusions.nvfp4_sparse_piper.__name__ == (
-        "piper_kernels.fusions.nvfp4_sparse_piper"
-    )
     assert piper_kernels.fusions.convrot_int8_sparse_piper.__name__ == (
         "piper_kernels.fusions.convrot_int8_sparse_piper"
     )
     assert piper_kernels.linear.__name__ == "piper_kernels.linear"
     assert piper_kernels.linear.convrot.__name__ == "piper_kernels.linear.convrot"
     assert piper_kernels.linear.convrot.int8.__name__ == "piper_kernels.linear.convrot.int8"
-    assert piper_kernels.linear.convrot.nvfp4.__name__ == "piper_kernels.linear.convrot.nvfp4"
     assert piper_kernels.weights.convrot.SUPPORTED_GROUP_SIZES is SUPPORTED_GROUP_SIZES
     assert piper_kernels.weights.convrot.int8.ConvRotInt8Tensor is ConvRotInt8Tensor
-    assert piper_kernels.weights.convrot.nvfp4.ConvRotNVFP4Tensor is ConvRotNVFP4Tensor
     assert piper_kernels.linear.convrot.convrot_int8_linear is convrot_int8_linear
-    assert piper_kernels.linear.convrot.nvfp4.convrot_nvfp4_linear is convrot_nvfp4_linear
     assert convrot_int8_linear.__module__ == "piper_kernels.linear.convrot.int8._functional"
     assert not hasattr(piper_kernels.linear.convrot, "convrot_linear")
     assert not hasattr(piper_kernels.linear.convrot, "convrot_compile_options")
     assert not hasattr(piper_kernels.linear.convrot, "convrot_int8_compile_options")
-    assert not hasattr(piper_kernels.linear.nvfp4, "nvfp4_compile_options")
-    assert not hasattr(piper_kernels.linear.convrot.nvfp4, "convrot_nvfp4_compile_options")
     assert not hasattr(piper_kernels.conv3d.convrot.int8, "convrot_int8_conv3d_compile_options")
     assert not hasattr(piper_kernels.fusions.residual_updates, "residual_updates_compile_options")
     assert not hasattr(
@@ -441,9 +417,6 @@ def test_public_packages_import() -> None:
     assert not hasattr(
         piper_kernels.fusions.convrot_int8_sparse_piper, "convrot_int8_sparse_piper_compile_options"
     )
-    assert not hasattr(
-        piper_kernels.fusions.nvfp4_sparse_piper, "nvfp4_sparse_piper_compile_options"
-    )
     assert not hasattr(piper_kernels.linear.convrot.int8, "convrot_int8_linear")
     assert not hasattr(piper_kernels.linear.convrot, "linear_input_act")
     assert not hasattr(piper_kernels.linear.convrot.int8, "linear_input_act")
@@ -451,13 +424,6 @@ def test_public_packages_import() -> None:
         "convrot_int8_linear",
     ]
     assert not hasattr(piper_kernels.linear.convrot.int8, "ConvRotInt8Tensor")
-    assert piper_kernels.linear.convrot.nvfp4.__all__ == [
-        "convrot_nvfp4_linear",
-        "dynamic_scale",
-        "prepare_dynamic",
-        "prepare_static",
-        "prepare_static_out",
-    ]
 
 
 def test_recurrent_package_exports() -> None:
@@ -506,7 +472,6 @@ def test_linear_prepared_public_exports() -> None:
         "piper_kernels.linear._input_activation_compile",
         "piper_kernels.linear.convrot.int8._compile",
         "piper_kernels.linear.convrot.int8._distributed_compile",
-        "piper_kernels.linear.nvfp4._compile",
     ):
         with pytest.raises(ModuleNotFoundError) as error:
             importlib.import_module(removed)
@@ -516,7 +481,6 @@ def test_linear_prepared_public_exports() -> None:
 def test_moe_package_exports() -> None:
     assert piper_kernels.moe.__name__ == "piper_kernels.moe"
     assert piper_kernels.moe.__all__ == [
-        "MoEActQuant",
         "MoEActivation",
         "MoEWeightFormat",
         "MoEWeights",
@@ -606,3 +570,34 @@ def test_removed_distributed_and_fsdp_modules_are_absent() -> None:
             importlib.import_module(removed)
         assert error.value.name == removed
     assert not hasattr(torch.ops.piper_kernels, "convrot_int8_sparse_piper_gather_project_kv")
+
+
+def test_removed_nvfp4_modules_and_ops_are_absent() -> None:
+    for removed in (
+        "piper_kernels.weights.nvfp4",
+        "piper_kernels.weights.convrot.nvfp4",
+        "piper_kernels.linear.nvfp4",
+        "piper_kernels.linear.convrot.nvfp4",
+        "piper_kernels.ffn._nvfp4",
+        "piper_kernels.moe._nvfp4_triton",
+        "piper_kernels.fusions.nvfp4_sparse_piper",
+    ):
+        with pytest.raises(ModuleNotFoundError) as error:
+            importlib.import_module(removed)
+        assert error.value.name == removed
+    for op_name in (
+        "nvfp4_linear",
+        "nvfp4_prepare_input",
+        "nvfp4_linear_prepared",
+        "nvfp4_add_",
+        "nvfp4_addmm_",
+        "nvfp4_ffn",
+        "nvfp4_ffn_update_",
+        "nvfp4_sparse_piper_project_query",
+        "nvfp4_sparse_piper_project_key",
+        "nvfp4_sparse_piper_project_value",
+        "nvfp4_sparse_piper_attention_output",
+        "nvfp4_sparse_piper_projected_query_attention_output",
+        "nvfp4_sparse_piper_projected_query_attention_residual_add",
+    ):
+        assert not hasattr(torch.ops.piper_kernels, op_name)
