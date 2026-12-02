@@ -1712,6 +1712,43 @@ def test_ffn_prepared_input_cpu_matches_direct(
         torch.testing.assert_close(chunked_wide, unchunked_wide, rtol=1e-2, atol=1e-2)
 
 
+def test_ffn_prepared_nvfp4_chunked_runs_without_triton() -> None:
+    run_without_triton("""
+import sys
+import torch
+from piper_kernels.ffn import ffn
+from piper_kernels.linear import prepare_input
+from piper_kernels.weights.convrot.nvfp4 import ConvRotNVFP4Tensor
+from piper_kernels.weights.nvfp4 import PiperNVFP4Tensor
+
+torch.manual_seed(988)
+x = torch.randn(130, 64, dtype=torch.bfloat16) * 0.25
+for weight_cls, extra in (
+    (PiperNVFP4Tensor, {}),
+    (ConvRotNVFP4Tensor, {"group_size": 64}),
+):
+    gu = weight_cls.from_hp(
+        torch.randn(128, 64, dtype=torch.bfloat16) * 0.05,
+        compute_per_tensor_scale=True,
+        is_swizzled_scales=True,
+        act_quant="dynamic",
+        **extra,
+    )
+    down = weight_cls.from_hp(
+        torch.randn(64, 64, dtype=torch.bfloat16) * 0.05,
+        compute_per_tensor_scale=True,
+        is_swizzled_scales=True,
+        act_quant="dynamic",
+        **extra,
+    )
+    prep = prepare_input(x, gu)
+    unchunked = ffn(x, gu, down, prepared_input=prep)
+    chunked = ffn(x, gu, down, chunk_rows=128, prepared_input=prep)
+    torch.testing.assert_close(chunked, unchunked, rtol=1e-2, atol=1e-2)
+assert not any(mod == "triton" or mod.startswith("triton.") for mod in sys.modules)
+""")
+
+
 def test_ffn_prepared_input_dense_autograd_aliasing_meta_and_validation() -> None:
     torch.manual_seed(986)
     in_features, inter_features, out_features = 64, 64, 64

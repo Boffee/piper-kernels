@@ -571,9 +571,9 @@ def run_chunked_ffn(
 
     slice_prepared = None
     if prepared_source_qdata is not None:
-        from piper_kernels.linear.nvfp4 import _projection as nvfp4_projection  # noqa: PLC0415
+        from piper_kernels.linear.nvfp4 import _storage as nvfp4_storage  # noqa: PLC0415
 
-        slice_prepared = nvfp4_projection.prepared_input_chunk
+        slice_prepared = nvfp4_storage.prepared_input_chunk
 
     for start in range(0, rows, chunk_rows):
         stop = min(start + chunk_rows, rows)

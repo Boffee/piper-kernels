@@ -955,14 +955,16 @@ def _slice_prepared_input(
             leading_shape=(chunk_len,),
         )
     assert prepared.scale is not None
-    from piper_kernels.linear.nvfp4 import _projection as nvfp4_projection  # noqa: PLC0415
+    from piper_kernels.linear.nvfp4 import _storage as nvfp4_storage  # noqa: PLC0415
+    from piper_kernels.weights.nvfp4 import _layout as nvfp4_layout  # noqa: PLC0415
 
-    chunk_qdata, chunk_scale = nvfp4_projection.prepared_input_chunk(
+    chunk_qdata, chunk_scale = nvfp4_storage.prepared_input_chunk(
         prepared.data,
         prepared.scale,
         start,
         stop,
     )
+    chunk_scale = chunk_scale.view(nvfp4_layout.scale_shape(chunk_len, prepared.in_features))
     return replace(prepared, data=chunk_qdata, scale=chunk_scale, leading_shape=(chunk_len,))
 
 
