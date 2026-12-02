@@ -147,6 +147,29 @@ def _validate_norm(
     )
 
 
+def _validate_optional_norm(
+    input: torch.Tensor,  # noqa: A002
+    norm_weight: torch.Tensor | None,
+    norm_bias: torch.Tensor | None,
+    norm_groups: int,
+    norm_epsilon: float,
+) -> bool:
+    if norm_weight is None and norm_bias is None and norm_groups == 0:
+        return False
+    if (
+        norm_weight is None
+        or norm_bias is None
+        or isinstance(norm_groups, bool)
+        or norm_groups == 0
+    ):
+        raise ValueError(
+            "ConvRot INT8 Conv3D framewise GroupNorm requires norm_weight, norm_bias, "
+            "and positive norm_groups"
+        )
+    _validate_norm(input, norm_weight, norm_bias, norm_groups, norm_epsilon)
+    return True
+
+
 def _validate_inference(tensors: Sequence[torch.Tensor | None]) -> None:
     """Reject autograd at the public boundary, before custom-op redispatch disables it."""
     if torch.is_grad_enabled() and any(
@@ -176,7 +199,7 @@ def _require_native_backend(input: torch.Tensor) -> AcceleratorTarget:  # noqa: 
     "piper_kernels::convrot_int8_conv3d",
     mutates_args=(),
 )
-def _conv3d_op(
+def _conv3d_op(  # noqa: PLR0913, PLR0917
     input: torch.Tensor,  # noqa: A002
     weight_qdata: torch.Tensor,
     weight_scale: torch.Tensor,
@@ -187,7 +210,22 @@ def _conv3d_op(
     padding: list[int],
     spatial_reflection: bool,
     residual: torch.Tensor | None,
+    norm_weight: torch.Tensor | None = None,
+    norm_bias: torch.Tensor | None = None,
+    norm_groups: int = 0,
+    norm_epsilon: float = 1e-5,
 ) -> torch.Tensor:
+    has_norm = norm_weight is not None or norm_bias is not None or norm_groups != 0
+    if has_norm and (
+        norm_weight is None
+        or norm_bias is None
+        or isinstance(norm_groups, bool)
+        or norm_groups <= 0
+    ):
+        raise ValueError(
+            "ConvRot INT8 Conv3D framewise GroupNorm requires norm_weight, norm_bias, "
+            "and positive norm_groups"
+        )
     stride_tuple = cast(tuple[int, int, int], tuple(stride))
     padding_tuple = cast(Padding, tuple(padding))
     target = _require_native_backend(input)
@@ -195,10 +233,31 @@ def _conv3d_op(
         input,
         weight_qdata,
         stride_tuple,
-        group_norm=False,
+        group_norm=has_norm,
         padding=padding_tuple,
         target=target,
     )
+    if has_norm:
+        assert norm_weight is not None
+        assert norm_bias is not None
+        return _triton_backend.group_norm_silu_conv3d(
+            input,
+            norm_weight,
+            norm_bias,
+            norm_groups,
+            norm_epsilon,
+            weight_qdata,
+            weight_scale,
+            bias,
+            group_size,
+            input_scale,
+            stride_tuple,
+            execution_plan=plan,
+            accelerator_backend=target.backend,
+            padding=padding_tuple,
+            spatial_reflection=spatial_reflection,
+            residual=residual,
+        )
     return _triton_backend.conv3d(
         input,
         weight_qdata,
@@ -216,7 +275,7 @@ def _conv3d_op(
 
 
 @_conv3d_op.register_fake
-def _conv3d_fake(
+def _conv3d_fake(  # noqa: PLR0913, PLR0917
     input: torch.Tensor,  # noqa: A002
     weight_qdata: torch.Tensor,
     weight_scale: torch.Tensor,
@@ -227,6 +286,10 @@ def _conv3d_fake(
     padding: list[int],
     spatial_reflection: bool,
     residual: torch.Tensor | None,
+    norm_weight: torch.Tensor | None = None,
+    norm_bias: torch.Tensor | None = None,
+    norm_groups: int = 0,
+    norm_epsilon: float = 1e-5,
 ) -> torch.Tensor:
     shape = _validate_common(
         input,
@@ -240,88 +303,5 @@ def _conv3d_fake(
         spatial_reflection,
         residual,
     )
-    return input.new_empty(shape, dtype=torch.float16)
-
-
-@torch.library.custom_op(
-    "piper_kernels::convrot_int8_group_norm_silu_conv3d",
-    mutates_args=(),
-)
-def _group_norm_silu_conv3d_op(  # noqa: PLR0913, PLR0917
-    input: torch.Tensor,  # noqa: A002
-    norm_weight: torch.Tensor,
-    norm_bias: torch.Tensor,
-    norm_groups: int,
-    norm_epsilon: float,
-    weight_qdata: torch.Tensor,
-    weight_scale: torch.Tensor,
-    bias: torch.Tensor | None,
-    group_size: int,
-    input_scale: torch.Tensor,
-    stride: list[int],
-    padding: list[int],
-    spatial_reflection: bool,
-    residual: torch.Tensor | None,
-) -> torch.Tensor:
-    stride_tuple = cast(tuple[int, int, int], tuple(stride))
-    padding_tuple = cast(Padding, tuple(padding))
-    target = _require_native_backend(input)
-    plan = _policy.default_execution_plan(
-        input,
-        weight_qdata,
-        stride_tuple,
-        group_norm=True,
-        padding=padding_tuple,
-        target=target,
-    )
-    return _triton_backend.group_norm_silu_conv3d(
-        input,
-        norm_weight,
-        norm_bias,
-        norm_groups,
-        norm_epsilon,
-        weight_qdata,
-        weight_scale,
-        bias,
-        group_size,
-        input_scale,
-        stride_tuple,
-        execution_plan=plan,
-        accelerator_backend=target.backend,
-        padding=padding_tuple,
-        spatial_reflection=spatial_reflection,
-        residual=residual,
-    )
-
-
-@_group_norm_silu_conv3d_op.register_fake
-def _group_norm_silu_conv3d_fake(  # noqa: PLR0913, PLR0917
-    input: torch.Tensor,  # noqa: A002
-    norm_weight: torch.Tensor,
-    norm_bias: torch.Tensor,
-    norm_groups: int,
-    norm_epsilon: float,
-    weight_qdata: torch.Tensor,
-    weight_scale: torch.Tensor,
-    bias: torch.Tensor | None,
-    group_size: int,
-    input_scale: torch.Tensor,
-    stride: list[int],
-    padding: list[int],
-    spatial_reflection: bool,
-    residual: torch.Tensor | None,
-) -> torch.Tensor:
-    shape = _validate_common(
-        input,
-        weight_qdata,
-        weight_scale,
-        bias,
-        group_size,
-        input_scale,
-        stride,
-        cast(Padding, tuple(padding)),
-        spatial_reflection,
-        residual,
-    )
-    _validate_norm(input, norm_weight, norm_bias, norm_groups, norm_epsilon)
+    _validate_optional_norm(input, norm_weight, norm_bias, norm_groups, norm_epsilon)
     return input.new_empty(shape, dtype=torch.float16)

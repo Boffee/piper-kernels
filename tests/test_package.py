@@ -180,14 +180,12 @@ options = piper_kernels.compile_options(
     attention=True,
     attention_output=True,
     residual_updates=True,
-    conv3d=True,
 )
 assert options["allow_buffer_reuse"] is False
+assert "pre_grad_custom_pass" not in options
 post = options["post_grad_custom_pre_pass"]
-pre = options["pre_grad_custom_pass"]
 assert isinstance(post, tuple) and len(post) == 1
-assert isinstance(pre, tuple) and len(pre) == 1
-assert post[0].uuid() != pre[0].uuid()
+assert post[0].uuid()
 
 for forbidden_prefix in (
     "torchao",
@@ -266,6 +264,7 @@ def test_convrot_int8_fusion_packages_have_explicit_names(family: str) -> None:
 def test_subpackages_keep_compiler_modules_lazy_on_import() -> None:
     script = """
 import sys
+import piper_kernels.conv3d
 import piper_kernels.linear.convrot
 import piper_kernels.linear.convrot.trellis
 import piper_kernels.ffn
@@ -277,6 +276,7 @@ import piper_kernels.fusions.convrot_int8_sparse_piper
 for forbidden in (
     "piper_kernels.compiler",
     "piper_kernels._inductor_options",
+    "piper_kernels.conv3d.convrot.int8.triton",
     "piper_kernels.linear.convrot.trellis._compile",
     "piper_kernels.ffn._convrot_int8",
     "piper_kernels.moe._compile",
@@ -469,8 +469,6 @@ def test_compiler_module_public_exports_and_lazy_imports() -> None:
     import piper_kernels.compiler as compiler
 
     assert set(compiler.__all__) == {
-        "GraphPassHook",
-        "add_pre_grad_hook",
         "argument_metadata",
         "bind_arguments",
         "bind_call",
@@ -488,12 +486,12 @@ def test_compiler_module_public_exports_and_lazy_imports() -> None:
         "schema_name",
     ):
         assert callable(getattr(compiler, name))
+    assert not hasattr(compiler, "GraphPassHook")
+    assert not hasattr(compiler, "add_pre_grad_hook")
     assert "piper_kernels._inductor_options" not in sys.modules
     assert not any(mod.startswith("piper_kernels.linear") for mod in sys.modules)
 
     assert callable(compiler.compile_options)
-    assert callable(compiler.add_pre_grad_hook)
-    assert compiler.GraphPassHook is not None
     assert not any(mod.startswith("piper_kernels.linear") for mod in sys.modules)
     """
     subprocess.run([sys.executable, "-c", textwrap.dedent(script)], check=True)
@@ -567,3 +565,25 @@ def test_removed_nvfp4_modules_and_ops_are_absent() -> None:
         "nvfp4_sparse_piper_projected_query_attention_residual_add",
     ):
         assert not hasattr(torch.ops.piper_kernels, op_name)
+
+
+def test_conv3d_public_exports_and_removed_h3_specializations() -> None:
+    assert piper_kernels.conv3d.__all__ == [
+        "SpatialPaddingMode",
+        "conv3d",
+    ]
+    for name in piper_kernels.conv3d.__all__:
+        assert hasattr(piper_kernels.conv3d, name)
+    for removed_attr in ("ConvRotInt8Conv3d", "SpatialPadding", "conv3d", "group_norm_silu_conv3d"):
+        assert not hasattr(piper_kernels.conv3d.convrot.int8, removed_attr)
+    for removed in (
+        "piper_kernels.specializations",
+        "piper_kernels.specializations.minimax_h3_vae",
+        "piper_kernels.conv3d.convrot.int8._compile",
+        "piper_kernels.conv3d.convrot.int8.module",
+    ):
+        with pytest.raises(ModuleNotFoundError) as error:
+            importlib.import_module(removed)
+        assert error.value.name is not None
+        assert removed.startswith(error.value.name)
+    assert not hasattr(torch.ops.piper_kernels, "convrot_int8_group_norm_silu_conv3d")

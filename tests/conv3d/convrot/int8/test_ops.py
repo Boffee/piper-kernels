@@ -4,13 +4,14 @@ import pytest
 import torch
 
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.conv3d.convrot.int8 import _policy, conv3d, group_norm_silu_conv3d, reference
+from piper_kernels.conv3d import SpatialPaddingMode, conv3d
+from piper_kernels.conv3d.convrot.int8 import _policy, reference
 from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
 
-_CAUSAL_PADDING = {
-    "none": (0, 0, 0, 0, 2, 0),
-    "reflect": (1, 1, 1, 1, 2, 0),
-    "reflect_right": (0, 1, 0, 1, 2, 0),
+_CAUSAL_PADDING: dict[str, tuple[tuple[int, int, int, int, int, int], SpatialPaddingMode]] = {
+    "none": ((0, 0, 0, 0, 2, 0), "zeros"),
+    "reflect": ((1, 1, 1, 1, 2, 0), "reflect"),
+    "reflect_right": ((0, 1, 0, 1, 2, 0), "reflect"),
 }
 
 
@@ -53,16 +54,19 @@ def _weight(
 
 
 @pytest.mark.parametrize(
-    ("padding", "stride", "expected"),
+    ("padding", "spatial_mode", "stride", "expected"),
     [
-        ("reflect", (1, 1, 1), (2, 32, 5, 16, 18)),
-        ("reflect_right", (1, 2, 2), (2, 32, 5, 8, 9)),
-        ("none", (1, 1, 1), (2, 32, 5, 14, 16)),
+        ((1, 1, 1, 1, 2, 0), "reflect", (1, 1, 1), (2, 32, 5, 16, 18)),
+        ((0, 1, 0, 1, 2, 0), "reflect", (1, 2, 2), (2, 32, 5, 8, 9)),
+        ((0, 0, 0, 0, 2, 0), "zeros", (1, 1, 1), (2, 32, 5, 14, 16)),
+        ((1, 1, 1), "zeros", (1, 1, 1), (2, 32, 5, 16, 18)),
+        (1, "reflect", (1, 1, 1), (2, 32, 5, 16, 18)),
     ],
 )
 @pytest.mark.parametrize("dtype", [torch.float16, torch.float32])
 def test_fake_conv3d_preserves_shape_and_output_dtype(
-    padding: str,
+    padding: int | tuple[int, int, int] | tuple[int, int, int, int, int, int],
+    spatial_mode: SpatialPaddingMode,
     stride: tuple[int, int, int],
     expected: tuple[int, ...],
     dtype: torch.dtype,
@@ -75,7 +79,8 @@ def test_fake_conv3d_preserves_shape_and_output_dtype(
         input,
         _packed(qdata, scale, input_scale=0.01),
         stride=stride,
-        padding=padding,  # pyright: ignore[reportArgumentType]
+        padding=padding,
+        spatial_padding_mode=spatial_mode,
     )
 
     assert output.shape == expected
@@ -89,13 +94,14 @@ def test_conv3d_rejects_unsupported_input_dtype() -> None:
         conv3d(
             torch.empty(1, 128, 3, 8, 8, dtype=torch.float64),
             _packed(qdata, scale, input_scale=0.01),
-            padding="reflect",
+            padding=(1, 1, 1, 1, 2, 0),
+            spatial_padding_mode="reflect",
         )
 
 
 @pytest.mark.parametrize("device", ["cpu", "meta"])
 @pytest.mark.parametrize(
-    ("shape", "padding", "message"),
+    ("shape", "padding_key", "message"),
     [
         ((1, 128, 0, 4, 4), "reflect", "dimensions must be positive"),
         ((1, 128, 1, 1, 4), "reflect", "smaller than height and width"),
@@ -105,7 +111,8 @@ def test_conv3d_rejects_unsupported_input_dtype() -> None:
         ((1, 8192, 1, 4, 4), "reflect", "power-of-two"),
     ],
 )
-def test_eager_and_fake_reject_unsupported_shapes(device, shape, padding, message):
+def test_eager_and_fake_reject_unsupported_shapes(device, shape, padding_key, message):
+    pads, mode = _CAUSAL_PADDING[padding_key]
     with pytest.raises(ValueError, match=message):
         conv3d(
             torch.empty(shape, device=device, dtype=torch.float16),
@@ -113,7 +120,8 @@ def test_eager_and_fake_reject_unsupported_shapes(device, shape, padding, messag
                 torch.empty(1, 3, 3, 3, shape[1], device=device, dtype=torch.int8),
                 torch.ones(1, device=device),
             ),
-            padding=padding,
+            padding=pads,
+            spatial_padding_mode=mode,
         )
 
 
@@ -137,9 +145,28 @@ def test_custom_ops_schema_fake_and_dynamic_compile_contracts(dtype):
     )
     torch.library.opcheck(torch.ops.piper_kernels.convrot_int8_conv3d.default, (input, *conv_args))
     torch.library.opcheck(
-        torch.ops.piper_kernels.convrot_int8_group_norm_silu_conv3d.default,
-        (input, torch.ones(64, device="cuda"), torch.zeros(64, device="cuda"), 8, 1e-6, *conv_args),
+        torch.ops.piper_kernels.convrot_int8_conv3d.default,
+        (
+            input,
+            *conv_args,
+            torch.ones(64, device="cuda"),
+            torch.zeros(64, device="cuda"),
+            8,
+            1e-6,
+        ),
     )
+
+
+def test_merged_custom_op_rejects_partial_norm_arguments() -> None:
+    x = torch.empty(1, 64, 2, 3, 3, device="meta", dtype=torch.float16)
+    qdata = torch.empty(4, 3, 3, 3, 64, device="meta", dtype=torch.int8)
+    scale = torch.empty(4, 1, device="meta")
+    input_scale = torch.empty((), device="meta")
+    base = (x, qdata, scale, None, 64, input_scale, [1, 1, 1], [1, 1, 1, 1, 2, 0], True, None)
+    with pytest.raises(ValueError, match="norm_weight, norm_bias, and positive norm_groups"):
+        torch.ops.piper_kernels.convrot_int8_conv3d.default(*base, torch.empty(64, device="meta"))
+    with pytest.raises(ValueError, match="norm_weight, norm_bias, and positive norm_groups"):
+        torch.ops.piper_kernels.convrot_int8_conv3d.default(*base, None, None, 8, 1e-6)
 
 
 @pytest.mark.parametrize("fused", [False, True])
@@ -154,20 +181,29 @@ def test_public_convolution_rejects_autograd_before_custom_op_dispatch(fused, gr
     tensors[gradient].requires_grad_()
     weight = torch.zeros(4, 3, 3, 3, 64, dtype=torch.int8)
     args = (_packed(weight, tensors["weight_scale"]), tensors["bias"])
+    pads, mode = _CAUSAL_PADDING["reflect"]
 
     def run():
         if fused:
-            return group_norm_silu_conv3d(
+            return conv3d(
                 tensors["input"],
-                torch.ones(64),
-                torch.zeros(64),
-                8,
-                1e-6,
                 *args,
-                padding="reflect",
+                padding=pads,
+                spatial_padding_mode=mode,
+                norm_weight=torch.ones(64),
+                norm_bias=torch.zeros(64),
+                norm_groups=8,
+                norm_eps=1e-6,
+                activation_fn="silu",
                 residual=tensors["residual"],
             )
-        return conv3d(tensors["input"], *args, padding="reflect", residual=tensors["residual"])
+        return conv3d(
+            tensors["input"],
+            *args,
+            padding=pads,
+            spatial_padding_mode=mode,
+            residual=tensors["residual"],
+        )
 
     with torch.enable_grad(), pytest.raises(RuntimeError, match="inference-only"):
         run()
@@ -179,22 +215,25 @@ def test_public_convolution_rejects_autograd_before_custom_op_dispatch(fused, gr
 def test_public_fusion_rejects_trainable_normalization(gradient):
     affine = {"weight": torch.ones(64), "bias": torch.zeros(64)}
     affine[gradient].requires_grad_()
+    pads, mode = _CAUSAL_PADDING["reflect"]
     with torch.enable_grad(), pytest.raises(RuntimeError, match="inference-only"):
-        group_norm_silu_conv3d(
+        conv3d(
             torch.zeros(1, 64, 1, 3, 3, dtype=torch.float16),
-            affine["weight"],
-            affine["bias"],
-            8,
-            1e-6,
             _packed(torch.zeros(4, 3, 3, 3, 64, dtype=torch.int8), torch.ones(4)),
-            padding="reflect",
+            padding=pads,
+            spatial_padding_mode=mode,
+            norm_weight=affine["weight"],
+            norm_bias=affine["bias"],
+            norm_groups=8,
+            norm_eps=1e-6,
+            activation_fn="silu",
         )
 
 
 @pytest.mark.gpu
 @pytest.mark.skipif(not _native_available(), reason="requires a native Conv3D backend")
 @pytest.mark.parametrize(
-    ("shape", "outputs", "padding", "stride", "residual_mode"),
+    ("shape", "outputs", "padding_key", "stride", "residual_mode"),
     [
         ((1, 128, 3, 16, 16), 128, "reflect", (1, 1, 1), "strided"),
         ((1, 128, 3, 17, 19), 256, "reflect_right", (1, 2, 2), None),
@@ -210,7 +249,7 @@ def test_public_fusion_rejects_trainable_normalization(gradient):
 def test_triton_conv3d_matches_reference(
     shape: tuple[int, ...],
     outputs: int,
-    padding: str,
+    padding_key: str,
     stride: tuple[int, int, int],
     residual_mode: str | None,
     dtype: torch.dtype,
@@ -223,12 +262,10 @@ def test_triton_conv3d_matches_reference(
     weight = _weight(outputs, channels, device="cuda")
     bias = torch.randn(outputs * 2, device="cuda", dtype=torch.float16)[::2].mul_(0.01)
     group_size = 64 if channels <= 128 else 256
-    symmetric = padding == "reflect"
-    right = padding == "reflect_right"
-    spatial = 2 if symmetric else int(right)
-    output_frames = (frames - 1) // stride[0] + 1
-    output_height = (input.shape[3] + spatial - 3) // stride[1] + 1
-    output_width = (input.shape[4] + spatial - 3) // stride[2] + 1
+    pads, mode = _CAUSAL_PADDING[padding_key]
+    output_frames = (frames + pads[4] + pads[5] - 3) // stride[0] + 1
+    output_height = (input.shape[3] + pads[2] + pads[3] - 3) // stride[1] + 1
+    output_width = (input.shape[4] + pads[0] + pads[1] - 3) // stride[2] + 1
     if residual_mode == "contiguous":
         residual = torch.randn(
             batch,
@@ -262,7 +299,8 @@ def test_triton_conv3d_matches_reference(
             weight,
             bias,
             stride=stride,
-            padding=padding,  # pyright: ignore[reportArgumentType]
+            padding=pads,
+            spatial_padding_mode=mode,
             residual=residual,
         )
         expected = reference.conv3d(
@@ -273,11 +311,51 @@ def test_triton_conv3d_matches_reference(
             group_size,
             weight.act_per_tensor_scale,
             stride,
-            padding=_CAUSAL_PADDING[padding],
-            spatial_reflection=symmetric or right,
+            padding=pads,
+            spatial_reflection=mode == "reflect",
             residual=residual,
         )
 
+    torch.testing.assert_close(actual, expected, atol=4e-3, rtol=4e-3)
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not _native_available(), reason="requires a native Conv3D backend")
+@pytest.mark.parametrize(
+    ("padding", "pad6", "spatial_mode"),
+    [
+        (1, (1, 1, 1, 1, 1, 1), "zeros"),
+        ((1, 1, 1), (1, 1, 1, 1, 1, 1), "reflect"),
+        ((0, 1, 1), (1, 1, 1, 1, 0, 0), "zeros"),
+    ],
+)
+def test_triton_conv3d_symmetric_and_non_causal_padding_matches_reference(
+    padding, pad6, spatial_mode
+) -> None:
+    torch.manual_seed(404)
+    input = torch.randn(1, 64, 4, 6, 7, device="cuda", dtype=torch.float16)  # noqa: A001
+    weight = _weight(32, 64, device="cuda")
+    bias = torch.randn(32, device="cuda", dtype=torch.float16).mul_(0.01)
+    with torch.no_grad():
+        actual = conv3d(
+            input,
+            weight,
+            bias,
+            padding=padding,
+            spatial_padding_mode=spatial_mode,
+        )
+        expected = reference.conv3d(
+            input,
+            weight.qdata,
+            weight.scale,
+            bias,
+            64,
+            weight.act_per_tensor_scale,
+            (1, 1, 1),
+            padding=pad6,
+            spatial_reflection=spatial_mode == "reflect",
+            residual=None,
+        )
     torch.testing.assert_close(actual, expected, atol=4e-3, rtol=4e-3)
 
 
@@ -297,17 +375,20 @@ def test_triton_group_norm_silu_conv3d_matches_reference(channels, height, width
     weight = _weight(32, channels, device="cuda")
     bias = torch.randn(64, device="cuda", dtype=torch.float16)[::2].mul_(0.01)
     group_size = 64 if channels <= 128 else 256
+    pads, mode = _CAUSAL_PADDING["reflect"]
 
     with torch.no_grad():
-        actual = group_norm_silu_conv3d(
+        actual = conv3d(
             input,
-            norm_weight,
-            norm_bias,
-            32,
-            1e-6,
             weight,
             bias,
-            padding="reflect",
+            padding=pads,
+            spatial_padding_mode=mode,
+            norm_weight=norm_weight,
+            norm_bias=norm_bias,
+            norm_groups=32,
+            norm_eps=1e-6,
+            activation_fn="silu",
         )
         expected = reference.group_norm_silu_conv3d(
             input,
@@ -321,7 +402,7 @@ def test_triton_group_norm_silu_conv3d_matches_reference(channels, height, width
             group_size,
             weight.act_per_tensor_scale,
             (1, 1, 1),
-            padding=(1, 1, 1, 1, 2, 0),
+            padding=pads,
             spatial_reflection=True,
             residual=None,
         )
@@ -379,10 +460,9 @@ def test_unaligned_contiguous_weight_uses_pointer_loads():
     assert unaligned.is_contiguous()
     assert unaligned.data_ptr() % 16 != 0
     args = (activation, unaligned, scale, None, 64, weight.act_per_tensor_scale, (1, 1, 1))
-    actual = conv3d(activation, _packed(unaligned, scale), padding="reflect")
-    expected = reference.conv3d(
-        *args, padding=(1, 1, 1, 1, 2, 0), spatial_reflection=True, residual=None
-    )
+    pads, mode = _CAUSAL_PADDING["reflect"]
+    actual = conv3d(activation, _packed(unaligned, scale), padding=pads, spatial_padding_mode=mode)
+    expected = reference.conv3d(*args, padding=pads, spatial_reflection=True, residual=None)
     torch.testing.assert_close(actual, expected, atol=4e-3, rtol=4e-3)
 
 
@@ -395,7 +475,7 @@ def _nvidia_native_available() -> bool:
 @pytest.mark.gpu
 @pytest.mark.skipif(not _nvidia_native_available(), reason="requires a native NVIDIA backend")
 @pytest.mark.parametrize(
-    ("shape", "outputs", "padding", "stride", "fused", "tile"),
+    ("shape", "outputs", "padding_key", "stride", "fused", "tile"),
     [
         ((1, 128, 3, 32, 32), 256, "reflect", (1, 1, 1), False, (64, 128, 128, 4, 3)),
         ((1, 256, 3, 16, 16), 128, "reflect", (1, 1, 1), True, (64, 64, 128, 4, 3)),
@@ -404,7 +484,7 @@ def _nvidia_native_available() -> bool:
     ],
 )
 def test_sm8x_tiles_match_reference_and_production_on_any_nvidia_gpu(
-    shape, outputs, padding, stride, fused, tile
+    shape, outputs, padding_key, stride, fused, tile
 ):
     from piper_kernels.conv3d.convrot.int8 import triton as backend  # noqa: PLC0415
 
@@ -416,9 +496,9 @@ def test_sm8x_tiles_match_reference_and_production_on_any_nvidia_gpu(
     norm_weight = 1 + 0.1 * torch.randn(channels, device="cuda")
     norm_bias = 0.1 * torch.randn(channels, device="cuda")
     group_size = 64 if channels <= 128 else 256
-    symmetric, right = padding == "reflect", padding == "reflect_right"
+    pads, mode = _CAUSAL_PADDING[padding_key]
     operands = (weight.qdata, weight.scale, bias, group_size, weight.act_per_tensor_scale, stride)
-    flags = {"padding": _CAUSAL_PADDING[padding], "spatial_reflection": symmetric or right}
+    flags = {"padding": pads, "spatial_reflection": mode == "reflect"}
     norm = (activation, norm_weight, norm_bias, 32, 1e-6)
     sm8x = _policy.default_execution_plan(
         activation,
@@ -426,7 +506,7 @@ def test_sm8x_tiles_match_reference_and_production_on_any_nvidia_gpu(
         stride,
         target=AcceleratorTarget("cuda", "sm89"),
         group_norm=fused,
-        padding=flags["padding"],
+        padding=pads,
     )
     assert sm8x.convolution == tile
 
@@ -440,7 +520,19 @@ def test_sm8x_tiles_match_reference_and_production_on_any_nvidia_gpu(
                 residual=None,
                 **flags,
             )
-            production = group_norm_silu_conv3d(*norm, weight, bias, stride=stride, padding=padding)
+            production = conv3d(
+                activation,
+                weight,
+                bias,
+                stride=stride,
+                padding=pads,
+                spatial_padding_mode=mode,
+                norm_weight=norm_weight,
+                norm_bias=norm_bias,
+                norm_groups=32,
+                norm_eps=1e-6,
+                activation_fn="silu",
+            )
             expected = reference.group_norm_silu_conv3d(*norm, *operands, residual=None, **flags)
         else:
             actual = backend.conv3d(
@@ -451,9 +543,69 @@ def test_sm8x_tiles_match_reference_and_production_on_any_nvidia_gpu(
                 residual=None,
                 **flags,
             )
-            production = conv3d(activation, weight, bias, stride=stride, padding=padding)
+            production = conv3d(
+                activation,
+                weight,
+                bias,
+                stride=stride,
+                padding=pads,
+                spatial_padding_mode=mode,
+            )
             expected = reference.conv3d(activation, *operands, residual=None, **flags)
 
     # INT32 accumulation is exact, so every NVIDIA tile gives the production bits.
     assert torch.equal(actual, production)
     torch.testing.assert_close(actual, expected, atol=4e-3, rtol=4e-3)
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not _native_available(), reason="requires a native Conv3D backend")
+@pytest.mark.parametrize("fused", [False, True])
+@pytest.mark.parametrize("with_residual", [False, True])
+def test_triton_conv3d_inductor_fullgraph_dynamic_compile(fused: bool, with_residual: bool) -> None:
+    torch._dynamo.reset()
+    weight = _weight(16, 64, device="cuda")
+    bias = torch.randn(16, device="cuda", dtype=torch.float16).mul_(0.01)
+    norm_weight = torch.ones(64, device="cuda")
+    norm_bias = torch.zeros(64, device="cuda")
+
+    def run(activation: torch.Tensor, residual: torch.Tensor | None) -> torch.Tensor:
+        if fused:
+            return conv3d(
+                activation,
+                weight,
+                bias,
+                padding=(1, 1, 1, 1, 2, 0),
+                spatial_padding_mode="reflect",
+                norm_weight=norm_weight,
+                norm_bias=norm_bias,
+                norm_groups=8,
+                norm_eps=1e-6,
+                activation_fn="silu",
+                residual=residual,
+            )
+        return conv3d(
+            activation,
+            weight,
+            bias,
+            padding=(1, 1, 1, 1, 2, 0),
+            spatial_padding_mode="reflect",
+            residual=residual,
+        )
+
+    compiled = torch.compile(run, fullgraph=True, dynamic=True)
+    with torch.no_grad():
+        for frames, height, width in ((2, 5, 7), (3, 7, 9)):
+            activation = torch.randn(
+                1, 64, frames, height, width, device="cuda", dtype=torch.float16
+            )
+            residual = (
+                torch.randn(1, 16, frames, height, width, device="cuda", dtype=torch.float16).mul_(
+                    0.1
+                )
+                if with_residual
+                else None
+            )
+            torch.testing.assert_close(
+                compiled(activation, residual), run(activation, residual), atol=0, rtol=0
+            )

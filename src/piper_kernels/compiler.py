@@ -1,9 +1,9 @@
-"""Shared FX schema-binding helpers and compiler hook registration for Piper Kernels.
+"""Shared FX schema-binding helpers and compiler options for Piper Kernels.
 
 Generic FX helpers in this module rely only on PyTorch FX primitives so packages
-and model specializations can trace, bind, and emit schemas without eagerly importing
-``torch._inductor``, ``triton``, or operator subpackages. Compiler-pass hooks and
-``compile_options`` resolve lazily from :mod:`piper_kernels._inductor_options`.
+can trace, bind, and emit schemas without eagerly importing ``torch._inductor``,
+``triton``, or operator subpackages. ``compile_options`` resolves lazily from
+:mod:`piper_kernels._inductor_options`.
 """
 
 from __future__ import annotations
@@ -16,7 +16,7 @@ import torch
 from torch.fx.node import Argument
 
 if TYPE_CHECKING:
-    from piper_kernels._inductor_options import GraphPassHook, add_pre_grad_hook, compile_options
+    from piper_kernels._inductor_options import compile_options
 
 
 def schema_name(node: object) -> str | None:
@@ -76,20 +76,11 @@ def argument_metadata(value: Argument) -> object:
     return value.meta.get("val") if isinstance(value, torch.fx.Node) else value
 
 
-def node_tensor_metadata(value: object, *, pre_grad: bool = False) -> torch.Tensor | None:
-    """Return tensor metadata when ``value`` is a metadata-bearing FX node.
-
-    With ``pre_grad=False`` (default), reads post-AOT ``meta["val"]`` only so
-    post-grad passes fail closed. With ``pre_grad=True``, prefers pre-grad
-    ``meta["example_value"]`` before falling back to ``meta["val"]``.
-    """
+def node_tensor_metadata(value: object) -> torch.Tensor | None:
+    """Return post-AOT tensor metadata (``meta["val"]``) when ``value`` is an FX node."""
     if not isinstance(value, torch.fx.Node):
         return None
-    metadata = (
-        value.meta.get("example_value", value.meta.get("val"))
-        if pre_grad
-        else value.meta.get("val")
-    )
+    metadata = value.meta.get("val")
     return metadata if isinstance(metadata, torch.Tensor) else None
 
 
@@ -125,8 +116,8 @@ def call_in_schema_order(
 
 
 def __getattr__(name: str) -> object:
-    """Load Inductor options and pre-grad hook helpers lazily on attribute access."""
-    if name in ("GraphPassHook", "add_pre_grad_hook", "compile_options"):
+    """Load Inductor options lazily on attribute access."""
+    if name == "compile_options":
         options = import_module("._inductor_options", __package__)
         value = getattr(options, name)
         globals()[name] = value
@@ -135,8 +126,6 @@ def __getattr__(name: str) -> object:
 
 
 __all__ = [
-    "GraphPassHook",
-    "add_pre_grad_hook",
     "argument_metadata",
     "bind_arguments",
     "bind_call",

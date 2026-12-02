@@ -55,7 +55,8 @@ def test_target_policy_selection(monkeypatch, target, supported, platform):
 @pytest.mark.parametrize("fused", [False, True])
 def test_custom_op_rejects_cpu_and_unsupported_gpu(monkeypatch, fused):
     activation = torch.zeros(1, 64, 1, 3, 3, dtype=torch.float16)
-    tail = (
+    base = (
+        activation,
         torch.zeros(4, 3, 3, 3, 64, dtype=torch.int8),
         torch.ones(4, 1),
         None,
@@ -66,14 +67,9 @@ def test_custom_op_rejects_cpu_and_unsupported_gpu(monkeypatch, fused):
         True,
         None,
     )
-    args = (
-        (activation, torch.ones(64), torch.zeros(64), 8, 1e-6, *tail)
-        if fused
-        else (activation, *tail)
-    )
-    op = _ops._group_norm_silu_conv3d_op if fused else _ops._conv3d_op
+    args = (*base, torch.ones(64), torch.zeros(64), 8, 1e-6) if fused else base
     with pytest.raises(ValueError, match="requires a supported CUDA or ROCm GPU"):
-        op(*args)
+        _ops._conv3d_op(*args)
 
     mock_cuda_target(monkeypatch, (7, 5))
     with FakeTensorMode():

@@ -43,7 +43,7 @@ construction/storage/offload (`from_hp`, `from_quantized`, `from_storage`,
 `as_storage`, `dequantize`, sharding, row-slice planning, pinning),
 `PiperKVChunkPool` / `kv_chunk_storage_specs` host staging, `merge_attention_lse`,
 `sparse_piper_coarse_residual`, row-only quantized `F.embedding` lookups
-(including `mmap` host tables), plain dense `torch.Tensor` linear/FFN calls,
+(including `mmap` host tables), plain dense `torch.Tensor` linear/FFN/Conv3D calls,
 `meta`/`FakeTensorMode` tracing, and `reference.py` parity oracles.
 
 ## Quick start

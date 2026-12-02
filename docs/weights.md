@@ -297,27 +297,49 @@ Unbatched inputs, transposed convolutions, other kernel sizes, and BF16 autocast
 are unsupported (FP16 autocast casts eligible FP32 inputs/bias while keeping FP16
 output). Results approximate floating-point convolution.
 
-For causal video convolution, pad two preceding zero frames with `F.pad` and call
-`F.conv3d(..., padding=0)` (applying any spatial reflection separately). The
-`ConvRotInt8Conv3d` / `conv3d` convenience APIs in `piper_kernels.conv3d.convrot.int8` add two
-causal zero frames automatically, accept `padding="none"|"reflect"|"reflect_right"`
-(`height, width > 1`), retain FP32 input precision under autocast, and accept an
-optional FP16 residual.
+For asymmetric or causal padding, spatial reflection borders, optional fused
+framewise GroupNorm + SiLU, or fused residual addition across dense floating-point
+or static-scale `ConvRotInt8Tensor` weights, call `piper_kernels.conv3d.conv3d`
+directly:
 
-Both APIs work under `torch.compile`; `compile_options(conv3d=True)`
-additionally fuses explicit zero/spatial-reflection padding chains. See the
-[Conv3D implementation](../src/piper_kernels/conv3d/convrot/int8/triton.py),
-[padding compiler pass](../src/piper_kernels/conv3d/convrot/int8/_compile.py),
-and the [MiniMax-H3 encoder specialization](../src/piper_kernels/specializations/minimax_h3_vae/conv3d/README.md).
+```python
+from piper_kernels.conv3d import conv3d
+
+# Causal 3x3x3 convolution with 2 zero-padded past frames and symmetric spatial reflection
+output = conv3d(
+    activation,
+    conv_weight,
+    padding=(1, 1, 1, 1, 2, 0),  # F.pad order: (W_l, W_r, H_t, H_b, T_f, T_b)
+    spatial_padding_mode="reflect",
+    norm_weight=norm_weight,
+    norm_bias=norm_bias,
+    norm_groups=32,
+    norm_eps=1e-6,
+    activation_fn="silu",
+    residual=residual,
+)
+```
+
+`padding` accepts an `int`, a symmetric 3-tuple `(T, H, W)`, or an explicit
+`F.pad`-order 6-tuple `(W_left, W_right, H_top, H_bottom, T_front, T_back)`.
+Temporal borders always zero-pad; spatial borders use `spatial_padding_mode`
+(`"zeros"` or `"reflect"`, requiring spatial padding strictly smaller than
+`height`/`width`). `ConvRotInt8Tensor` execution retains FP32 input precision
+under autocast and returns FP16 on supported GPUs; dense `torch.Tensor` weights
+run standard PyTorch ops with autograd. Both `F.conv3d` and
+`piper_kernels.conv3d.conv3d` work under `torch.compile` directly. See the
+[Conv3D implementation](../src/piper_kernels/conv3d/convrot/int8/triton.py).
 The sections below (updates, GGUF, trellis, sharding) cover 2-D weights only.
 
 ## Compile a model
 
 Operators work with `torch.compile` directly; for shared input preparation and
 fused input activations (`gelu_tanh`, `swiglu`), call `piper_kernels.linear.{prepare_input, linear_prepared, linear_projections}`
-or `piper_kernels.ffn.ffn` directly. Pass `piper_kernels.compile_options` through
-`torch.compile(options=...)` (without `mode`) to enable remaining attention, residual,
-or Conv3D graph rewrites while leaving unmatched ops unchanged:
+or `piper_kernels.ffn.ffn`, and for fused Conv3D padding / framewise GroupNorm + SiLU /
+residual addition, call `piper_kernels.conv3d.conv3d` directly. Pass
+`piper_kernels.compile_options` through `torch.compile(options=...)` (without `mode`)
+to enable remaining attention or residual graph rewrites while leaving unmatched ops
+unchanged:
 
 ```python
 from piper_kernels import compile_options
@@ -332,8 +354,6 @@ pipeline (regardless of call order) while preserving unrelated Inductor options:
   [attention](attention.md#compile-and-fuse-projections).
 - **Residual updates (`residual_updates=True`)**: folds copy-back gated residual updates
   in place (for FFNs, call `piper_kernels.ffn.ffn(..., residual=h, out=h)` directly).
-- **Conv3D (`conv3d=True`)**: fuses explicit zero/spatial-reflection padding
-  chains before ConvRot INT8 Conv3D.
 
 Static INT8 weights bypass AOTAutograd's persistent disk cache (Inductor caching
 and graph reuse remain enabled). There is no hidden prepared-weight cache.

@@ -1,10 +1,13 @@
 """Standard Conv3D geometry and tensor dispatch must not assume causal padding."""
 
+import json
+
 import pytest
 import torch
 from torch.nn import functional
 
-from piper_kernels.conv3d.convrot.int8 import conv3d, reference
+from piper_kernels.conv3d import conv3d
+from piper_kernels.conv3d.convrot.int8 import reference
 from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
 
 DEVICES = [
@@ -71,24 +74,23 @@ def test_standard_conv3d_matches_quantized_oracle(device, stride, padding):
 
 @pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize(
-    ("stride", "spatial"),
+    ("stride", "pads", "spatial_mode"),
     [
-        ((1, 1, 1), "reflect"),
-        ((2, 2, 2), "reflect_right"),
-        ((3, 1, 2), "none"),
+        ((1, 1, 1), (1, 1, 1, 1, 2, 0), "reflect"),
+        ((2, 2, 2), (0, 1, 0, 1, 2, 0), "reflect"),
+        ((3, 1, 2), (0, 0, 0, 0, 2, 0), "zeros"),
     ],
 )
-def test_explicit_h3_padding_matches_causal_api(device, stride, spatial):
+def test_explicit_causal_padding_matches_unified_conv3d(device, stride, pads, spatial_mode):
     weight = _weight(device)
     x = torch.randn(1, 64, 4, 5, 7, device=device, dtype=torch.float16)
     padded = x
-    if spatial != "none":
-        pads = (1, 1, 1, 1, 0, 0) if spatial == "reflect" else (0, 1, 0, 1, 0, 0)
-        padded = functional.pad(x, pads, mode="reflect")
-    padded = functional.pad(padded, (0, 0, 0, 0, 2, 0))
+    if any(pads[:4]):
+        padded = functional.pad(x, (*pads[:4], 0, 0), mode=spatial_mode)
+    padded = functional.pad(padded, (0, 0, 0, 0, *pads[4:]))
     with torch.inference_mode():
         actual = functional.conv3d(padded, weight, stride=stride, padding=0)
-        expected = conv3d(x, weight, stride=stride, padding=spatial)
+        expected = conv3d(x, weight, stride=stride, padding=pads, spatial_padding_mode=spatial_mode)
     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
     assert actual.shape[2] == (x.shape[2] - 1) // stride[0] + 1
 
@@ -201,6 +203,35 @@ def test_mmap_weight_in_standard_module_keeps_storage(tmp_path):
     for name in ("qdata", "scale", "act_per_tensor_scale"):
         assert getattr(layer.weight, name).data_ptr() == getattr(state["weight"], name).data_ptr()
         assert not getattr(layer.weight, name).untyped_storage().resizable()
+
+
+def test_safetensors_weight_in_standard_module_keeps_mapped_storage(tmp_path):
+    safetensors = pytest.importorskip("safetensors")
+    safetensors_torch = pytest.importorskip("safetensors.torch")
+    path = tmp_path / "conv.safetensors"
+    original = _weight()
+    names, metadata = original.__tensor_flatten__()
+    metadata["dtype"] = str(metadata["dtype"]).removeprefix("torch.")
+    safetensors_torch.save_file(
+        {name: getattr(original, name) for name in names},
+        path,
+        metadata={"weight": json.dumps(metadata)},
+    )
+    with safetensors.safe_open(path, framework="pt", device="cpu") as checkpoint:
+        tensors = {name: checkpoint.get_tensor(name) for name in checkpoint.keys()}  # noqa: SIM118
+        metadata = json.loads(checkpoint.metadata()["weight"])
+        weight = ConvRotInt8Tensor.from_quantized(
+            **tensors,
+            group_size=metadata["group_size"],
+            logical_dtype=getattr(torch, metadata["dtype"]),
+        )
+        layer = torch.nn.Conv3d(64, 16, 3, bias=False, device="meta")
+        layer.weight = torch.nn.Parameter(weight, requires_grad=False)
+        for name in names:
+            assert getattr(layer.weight, name).data_ptr() == tensors[name].data_ptr()
+            assert not getattr(layer.weight, name).untyped_storage().resizable()
+    del tensors
+    assert layer.weight.dequantize().shape == (16, 64, 3, 3, 3)
 
 
 @pytest.mark.parametrize("device", DEVICES)

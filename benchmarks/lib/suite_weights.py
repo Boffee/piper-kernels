@@ -286,7 +286,7 @@ def _conv3d(case: Conv3DCase, device: torch.device, format_name: WeightFormat) -
             value = F.pad(value, (1, 1, 1, 1, 0, 0), mode="reflect")
             return F.conv3d(F.pad(value, (0, 0, 0, 0, 2, 0)), weight)
     else:
-        from piper_kernels.conv3d.convrot.int8 import conv3d, group_norm_silu_conv3d
+        from piper_kernels.conv3d import conv3d
         from piper_kernels.linear.convrot.int8 import reference
         from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
 
@@ -308,10 +308,23 @@ def _conv3d(case: Conv3DCase, device: torch.device, format_name: WeightFormat) -
 
         def run() -> torch.Tensor:
             if case.group_norm_silu:
-                return group_norm_silu_conv3d(
-                    activation, norm_weight, norm_bias, 32, 1e-6, weight, padding="reflect"
+                return conv3d(
+                    activation,
+                    weight,
+                    padding=(1, 1, 1, 1, 2, 0),
+                    spatial_padding_mode="reflect",
+                    norm_weight=norm_weight,
+                    norm_bias=norm_bias,
+                    norm_groups=32,
+                    norm_eps=1e-6,
+                    activation_fn="silu",
                 )
-            return conv3d(activation, weight, padding="reflect")
+            return conv3d(
+                activation,
+                weight,
+                padding=(1, 1, 1, 1, 2, 0),
+                spatial_padding_mode="reflect",
+            )
 
     def check(actual: torch.Tensor) -> QualityCheck:
         validate_output_metadata(

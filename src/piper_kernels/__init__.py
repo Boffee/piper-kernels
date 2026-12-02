@@ -30,14 +30,13 @@ def compile_options(
     attention: bool = False,
     attention_output: bool = False,
     residual_updates: bool = False,
-    conv3d: bool = False,
 ) -> dict[str, object]:
     """Lazily return Inductor compile options for Piper Kernels' unified compiler pipeline.
 
     Pass the returned mapping to ``torch.compile(..., options=...)`` without
     also supplying its mutually exclusive ``mode`` argument. Repeated calls
-    union enabled flags into one phase-ordered post-grad pass and one pre-grad
-    pass without mutating ``options`` or duplicating passes.
+    union enabled flags into one phase-ordered post-grad pass without mutating
+    ``options`` or duplicating passes.
 
     Args:
         options: Existing Inductor options mapping to copy and extend.
@@ -49,8 +48,6 @@ def compile_options(
         residual_updates: Rewrite copy-back gated residual sums
             (``hidden.copy_(...)``) into functional in-place adds and set
             ``allow_buffer_reuse=False``.
-        conv3d: Install pre-grad ConvRot INT8 Conv3D zero/spatial-reflection
-            padding fusion.
     """
     try:
         from ._inductor_options import (  # noqa: PLC0415 - keep Inductor imports lazy
@@ -67,7 +64,6 @@ def compile_options(
         attention=attention,
         attention_output=attention_output,
         residual_updates=residual_updates,
-        conv3d=conv3d,
     )
 
 
