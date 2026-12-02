@@ -155,6 +155,71 @@ def _load_virtual_2d_f32(
 
 
 @triton.jit
+def _commit_conv_state(
+    b,
+    slot,
+    valid_slot,
+    state_len,
+    p_len,
+    seq_len,
+    offs_c,
+    c_mask,
+    state_ptr,
+    stride_sb,
+    stride_st,
+    stride_sc,
+    pend_ptr,
+    stride_pb,
+    stride_pt,
+    stride_pc,
+    x_ptr,
+    stride_xb,
+    stride_xt,
+    stride_xc,
+    has_pending: tl.constexpr,
+    commit_x: tl.constexpr,
+    block_c: tl.constexpr,
+):
+    """Shift ``conv_state[slot]`` forward in ascending ``s`` order without RAW hazards."""
+    commit_steps = p_len + (seq_len if commit_x else 0)
+    if valid_slot and (commit_steps > 0):
+        for s in range(state_len):
+            src_idx = commit_steps + s
+            tok_raw = _load_virtual_1d(
+                src_idx,
+                b,
+                slot,
+                valid_slot,
+                state_len,
+                p_len,
+                seq_len,
+                offs_c,
+                c_mask,
+                state_ptr,
+                stride_sb,
+                stride_st,
+                stride_sc,
+                pend_ptr,
+                stride_pb,
+                stride_pt,
+                stride_pc,
+                x_ptr,
+                stride_xb,
+                stride_xt,
+                stride_xc,
+                has_state=True,
+                has_pending=has_pending,
+                to_f32=False,
+                block_c=block_c,
+            )
+            tl.store(
+                state_ptr + slot * stride_sb + s * stride_st + offs_c * stride_sc,
+                tok_raw,
+                mask=c_mask,
+            )
+
+
+@triton.jit
 def causal_conv1d_step_kernel(
     x_ptr,
     w_ptr,
@@ -273,42 +338,31 @@ def causal_conv1d_step_kernel(
 
     # Commit state in ascending s order: commit_steps + s >= s avoids RAW hazards.
     if has_state and (commit_x or has_pending):
-        commit_steps = p_len + (seq_len if commit_x else 0)
-        if valid_slot and (commit_steps > 0):
-            for s in range(state_len):
-                src_idx = commit_steps + s
-                tok_raw = _load_virtual_1d(
-                    src_idx,
-                    b,
-                    slot,
-                    valid_slot,
-                    state_len,
-                    p_len,
-                    seq_len,
-                    offs_c,
-                    c_mask,
-                    state_ptr,
-                    stride_sb,
-                    stride_st,
-                    stride_sc,
-                    pend_ptr,
-                    stride_pb,
-                    stride_pt,
-                    stride_pc,
-                    x_ptr,
-                    stride_xb,
-                    stride_xt,
-                    stride_xc,
-                    has_state=has_state,
-                    has_pending=has_pending,
-                    to_f32=False,
-                    block_c=block_c,
-                )
-                tl.store(
-                    state_ptr + slot * stride_sb + s * stride_st + offs_c * stride_sc,
-                    tok_raw,
-                    mask=c_mask,
-                )
+        _commit_conv_state(
+            b,
+            slot,
+            valid_slot,
+            state_len,
+            p_len,
+            seq_len,
+            offs_c,
+            c_mask,
+            state_ptr,
+            stride_sb,
+            stride_st,
+            stride_sc,
+            pend_ptr,
+            stride_pb,
+            stride_pt,
+            stride_pc,
+            x_ptr,
+            stride_xb,
+            stride_xt,
+            stride_xc,
+            has_pending=has_pending,
+            commit_x=commit_x,
+            block_c=block_c,
+        )
 
 
 @triton.jit
@@ -478,42 +532,31 @@ def causal_conv1d_commit_state_kernel(
     else:
         p_len = tl.full((), 0, dtype=tl.int64)
 
-    commit_steps = p_len + (seq_len if commit_x else 0)
-    if valid_slot and (commit_steps > 0):
-        for s in range(state_len):
-            src_idx = commit_steps + s
-            tok_raw = _load_virtual_1d(
-                src_idx,
-                b,
-                slot,
-                valid_slot,
-                state_len,
-                p_len,
-                seq_len,
-                offs_c,
-                c_mask,
-                state_ptr,
-                stride_sb,
-                stride_st,
-                stride_sc,
-                pend_ptr,
-                stride_pb,
-                stride_pt,
-                stride_pc,
-                x_ptr,
-                stride_xb,
-                stride_xt,
-                stride_xc,
-                has_state=True,
-                has_pending=has_pending,
-                to_f32=False,
-                block_c=block_c,
-            )
-            tl.store(
-                state_ptr + slot * stride_sb + s * stride_st + offs_c * stride_sc,
-                tok_raw,
-                mask=c_mask,
-            )
+    _commit_conv_state(
+        b,
+        slot,
+        valid_slot,
+        state_len,
+        p_len,
+        seq_len,
+        offs_c,
+        c_mask,
+        state_ptr,
+        stride_sb,
+        stride_st,
+        stride_sc,
+        pend_ptr,
+        stride_pb,
+        stride_pt,
+        stride_pc,
+        x_ptr,
+        stride_xb,
+        stride_xt,
+        stride_xc,
+        has_pending=has_pending,
+        commit_x=commit_x,
+        block_c=block_c,
+    )
 
 
 def causal_conv1d_triton(

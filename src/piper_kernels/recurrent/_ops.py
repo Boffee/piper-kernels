@@ -436,8 +436,11 @@ def causal_conv1d(
             ``commit=True`` or ``pending_x`` is provided.
         state_indices: Optional 1-D ``int32`` slot mapping of shape ``[batch]`` into
             ``conv_state``; indices ``< 0`` or ``>= num_slots`` are treated as zero
-            initial history and skipped on writeback. When ``None``, row ``b`` maps to
-            ``conv_state[b]``.
+            initial history and skipped on writeback. For mutating calls (``commit=True``
+            or ``pending_x`` provided), valid in-range slot indices within a batch must
+            be distinct (an unchecked caller precondition to avoid inference-time content
+            scans or host readbacks; duplicate out-of-range guard slots are allowed).
+            When ``None``, row ``b`` maps to ``conv_state[b]``.
         pending_x: Optional uncommitted draft tokens ``[batch, pending_cap, channels]``
             from a prior speculative verify pass (must be paired with ``pending_len``).
         pending_len: Optional 1-D ``int32`` accepted prefix counts ``[batch]`` clamped
@@ -581,11 +584,10 @@ def rms_norm(
     resolved_eps, resolved_offset = _validate_rms_norm(
         x, weight, gate, gate_type, eps, weight_offset
     )
-    if x.device.type == "meta" or x.numel() == 0:
-        return torch.empty(x.shape, dtype=x.dtype, device=x.device)
-
     all_tensors = tuple(t for t in (x, weight, gate) if t is not None)
     needs_grad = torch.is_grad_enabled() and any(t.requires_grad for t in all_tensors)
+    if (x.device.type == "meta" or x.numel() == 0) and not needs_grad:
+        return torch.empty(x.shape, dtype=x.dtype, device=x.device)
     is_compiling = torch.compiler.is_compiling()
     is_standalone_fake = (not is_compiling) and (detect_fake_mode(all_tensors) is not None)
     hidden_dim = x.shape[-1]

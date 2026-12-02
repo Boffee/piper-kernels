@@ -193,10 +193,15 @@ def rms_norm_reference(
     weight_offset: float = 0.0,
 ) -> torch.Tensor:
     """Portable FP32-accumulated reference for plain and gated RMSNorm."""
-    if x.numel() == 0:
-        return torch.empty_like(x)
-
     with _autocast_disabled(x.device):
+        if x.numel() == 0:
+            out = x.to(torch.float32) * 0.0
+            if weight is not None:
+                out = out + weight.to(torch.float32) * 0.0
+            if gate is not None:
+                out = out + gate.to(torch.float32) * 0.0
+            return out.to(x.dtype)
+
         x_f32 = x.to(torch.float32)
         inv_rms = torch.rsqrt(x_f32.pow(2).mean(dim=-1, keepdim=True) + eps)
         out = x_f32 * inv_rms

@@ -213,12 +213,14 @@ def test_rms_norm_autograd_meta_empty_validation_and_triton_free() -> None:
     torch.testing.assert_close(w.grad, w_ref.grad, rtol=1e-5, atol=1e-5)
     torch.testing.assert_close(g.grad, g_ref.grad, rtol=1e-5, atol=1e-5)
 
-    # Meta and empty tensor edges.
+    # Meta and empty tensor edges (non-grad).
     meta_y = rms_norm(torch.empty((2, 3, 128), device="meta", dtype=torch.bfloat16))
     assert meta_y.device.type == "meta"
     assert meta_y.shape == (2, 3, 128)
+    assert not meta_y.requires_grad
     empty_y = rms_norm(torch.empty((2, 0, 128), dtype=torch.bfloat16))
     assert empty_y.shape == (2, 0, 128)
+    assert not empty_y.requires_grad
 
     # Validation errors.
     with pytest.raises(TypeError, match=r"torch\.Tensor"):
@@ -238,6 +240,51 @@ def test_rms_norm_autograd_meta_empty_validation_and_triton_free() -> None:
         "y = rms_norm(torch.randn(2, 32), torch.ones(32), gate=g, gate_type='sigmoid'); "
         "assert y.shape == (2, 32)"
     )
+
+
+def test_rms_norm_empty_and_meta_autograd_connectivity() -> None:
+    for fn in (rms_norm, rms_norm_reference):
+        x_e = torch.empty((0, 64), dtype=torch.bfloat16, requires_grad=True)
+        w_e = torch.randn(64, dtype=torch.float32, requires_grad=True)
+        g_e = torch.empty((0, 64), dtype=torch.bfloat16, requires_grad=True)
+        y_e = fn(x_e, w_e, gate=g_e, gate_type="sigmoid")
+        assert y_e.requires_grad
+        assert y_e.grad_fn is not None
+        y_e.sum().backward()
+        assert x_e.grad is not None
+        assert x_e.grad.shape == (0, 64)
+        assert w_e.grad is not None
+        torch.testing.assert_close(w_e.grad, torch.zeros_like(w_e))
+        assert g_e.grad is not None
+        assert g_e.grad.shape == (0, 64)
+
+    # Frozen empty input with trainable weight only, and zero hidden_dim.
+    w_only = torch.randn(64, dtype=torch.float32, requires_grad=True)
+    y_w = rms_norm(torch.empty((0, 64), dtype=torch.float32), w_only)
+    assert y_w.requires_grad
+    assert y_w.grad_fn is not None
+    y_w.sum().backward()
+    assert w_only.grad is not None
+    torch.testing.assert_close(w_only.grad, torch.zeros_like(w_only))
+
+    x_d0 = torch.empty((2, 0), dtype=torch.float32, requires_grad=True)
+    w_d0 = torch.empty((0,), dtype=torch.float32, requires_grad=True)
+    y_d0 = rms_norm(x_d0, w_d0)
+    assert y_d0.requires_grad
+    y_d0.sum().backward()
+    assert x_d0.grad is not None
+    assert x_d0.grad.shape == (2, 0)
+    assert w_d0.grad is not None
+    assert w_d0.grad.shape == (0,)
+
+    for meta_shape in ((2, 3, 64), (0, 64)):
+        mx = torch.empty(meta_shape, device="meta", dtype=torch.float32, requires_grad=True)
+        mw = torch.empty((64,), device="meta", dtype=torch.float32, requires_grad=True)
+        my = rms_norm(mx, mw)
+        assert my.device.type == "meta"
+        assert my.shape == meta_shape
+        assert my.requires_grad
+        assert my.grad_fn is not None
 
 
 @pytest.mark.parametrize(
