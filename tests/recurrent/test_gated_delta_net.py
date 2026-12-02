@@ -505,6 +505,60 @@ def test_gated_delta_net_packed_strided_qkv_and_state_indices_guards(
 
 
 @pytest.mark.parametrize("device", _DEVICES)
+def test_gated_delta_net_pending_replay_preserves_invalid_slot_outputs_for_long_seq(
+    device: str,
+) -> None:
+    """Out-of-range state_indices still retain pending replay for outputs when seq_len >= 16."""
+    batch, seq_len, h_k, h_v, d_k, d_v = 3, 20, 2, 4, 32, 32
+    q, k, v, g, beta = _make_inputs(
+        batch, seq_len, h_k, h_v, d_k, d_v, device=device, dtype=torch.float32, seed=781
+    )
+    _, pk, pv, pg, pb = _make_inputs(
+        batch, 3, h_k, h_v, d_k, d_v, device=device, dtype=torch.float32, seed=782
+    )
+    p_len = torch.tensor([2, 3, 1], device=device, dtype=torch.int32)
+    state_pool = torch.randn((4, h_v, d_k, d_v), device=device, dtype=torch.float32) * 0.1
+    state_ref = state_pool.clone()
+    guard_before = state_pool[[0, 2, 3]].clone()
+    indices = torch.tensor([-1, 1, 99], device=device, dtype=torch.int32)
+
+    with torch.inference_mode():
+        actual = gated_delta_net(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            state=state_pool,
+            state_indices=indices,
+            pending_key=pk,
+            pending_value=pv,
+            pending_g=pg,
+            pending_beta=pb,
+            pending_len=p_len,
+            commit=False,
+        )
+        expected = gated_delta_net_reference(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            state=state_ref,
+            state_indices=indices,
+            pending_key=pk,
+            pending_value=pv,
+            pending_g=pg,
+            pending_beta=pb,
+            pending_len=p_len,
+            commit=False,
+        )
+    torch.testing.assert_close(actual, expected, rtol=1e-4, atol=1e-4)
+    torch.testing.assert_close(state_pool, state_ref, rtol=1e-4, atol=1e-4)
+    assert torch.equal(state_pool[[0, 2, 3]], guard_before)
+
+
+@pytest.mark.parametrize("device", _DEVICES)
 def test_gated_delta_net_opcheck_and_compile_fullgraph_dynamic(device: str) -> None:
     q, k, v, g, beta = _make_inputs(2, 5, 2, 4, 64, 64, device=device, dtype=torch.bfloat16)
     state = torch.zeros((2, 4, 64, 64), device=device, dtype=torch.float32)

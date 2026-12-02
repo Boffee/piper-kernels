@@ -529,8 +529,10 @@ def gated_delta_net(  # noqa: PLR0913 - unified decode/prefill/MTP operator sign
         key: Key tensor matching ``query`` shape, dtype, and device.
         value: Value tensor ``[batch, seq_len, h_v, d_v]`` with ``h_v % h_k == 0``
             (native GQA head sharing) matching ``query`` dtype and device.
-        g: Optional log-decay tensor ``[batch, seq_len, h_v]`` in ``query.dtype`` or
-            ``float32`` (typically ``<= 0``); pass ``None`` for plain DeltaNet (no decay).
+        g: Optional non-positive log-decay tensor ``[batch, seq_len, h_v]`` in
+            ``query.dtype`` or ``float32`` (caller precondition: ``g <= 0``; positive
+            values may overflow chunk-level exponentials on GPU chunked prefill). Pass
+            ``None`` for plain DeltaNet (no decay).
         beta: Update gate tensor ``[batch, seq_len, h_v]`` in ``query.dtype`` or ``float32``.
         scale: Optional query scaling factor; defaults to ``d_k ** -0.5``.
         use_qk_l2norm: Whether to apply FP32 L2 normalization to ``query`` and ``key``
@@ -548,8 +550,9 @@ def gated_delta_net(  # noqa: PLR0913 - unified decode/prefill/MTP operator sign
             guard slots are allowed). When ``None``, row ``b`` maps to ``state[b]``.
         pending_key: Optional uncommitted draft keys ``[batch, pending_cap, h_k, d_k]``.
         pending_value: Optional uncommitted draft values ``[batch, pending_cap, h_v, d_v]``.
-        pending_g: Optional uncommitted draft log-decay ``[batch, pending_cap, h_v]``
-            (required iff ``g`` is not ``None`` when pending replay is provided).
+        pending_g: Optional uncommitted draft non-positive log-decay
+            ``[batch, pending_cap, h_v]`` (required iff ``g`` is not ``None`` when
+            pending replay is provided; caller precondition ``pending_g <= 0``).
         pending_beta: Optional uncommitted draft update gates ``[batch, pending_cap, h_v]``.
         pending_len: Optional 1-D ``int32`` accepted prefix counts ``[batch]`` clamped to
             ``[0, pending_cap]``, replayed into ``state`` before evaluating ``query/key/value``.

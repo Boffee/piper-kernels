@@ -1402,7 +1402,13 @@ def gated_delta_net_triton(
     if seq_len == 0 and not (has_state and has_pending):
         return output
 
-    if seq_len < _CHUNK_MIN_SEQ_LEN or d_k > _CHUNK_MAX_DK:
+    # Keep indexed pending replay on the fused recurrent path so out-of-range guard
+    # slots retain their replayed state in registers while skipping state writeback.
+    if (
+        seq_len < _CHUNK_MIN_SEQ_LEN
+        or d_k > _CHUNK_MAX_DK
+        or (has_pending and has_state and state_indices is not None)
+    ):
         _launch_gdn_recurrent(
             query,
             key,
