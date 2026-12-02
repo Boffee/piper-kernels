@@ -1460,3 +1460,20 @@ def test_torch_compile_preserves_nvfp4_scale_alias_reuse_gpu() -> None:
         o1, o2 = fn(xi)
         assert torch.equal(o1, F.linear(xi, w1))
         assert torch.equal(o2, F.linear(xi, w2))
+
+
+def test_torch_compile_dense_nn_parameter_fullgraph() -> None:
+    torch.manual_seed(104)
+    w = torch.nn.Parameter(torch.randn(16, 32, dtype=torch.float32))
+    b = torch.nn.Parameter(torch.randn(16, dtype=torch.float32))
+    x = torch.randn(4, 32, dtype=torch.float32)
+
+    @torch.compile(fullgraph=True, backend="eager")
+    def fn(inp: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor) -> torch.Tensor:
+        prep = prepare_linear_input(inp, weight)
+        y1 = linear_prepared(prep, weight, bias)
+        (y2,) = linear_projections(inp, [(weight, bias)])
+        return y1 + y2
+
+    expected = 2.0 * F.linear(x, w, b)
+    torch.testing.assert_close(fn(x, w, b), expected)
