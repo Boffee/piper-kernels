@@ -15,7 +15,7 @@ _BENCHMARKS_ROOT = _REPO_ROOT / "benchmarks"
 
 # Legacy surface-area ceilings in src/piper_kernels (lower as refactors land).
 _MAX_FUSION_PACKAGES = 6
-_MAX_CUSTOM_OPS = 50
+_MAX_CUSTOM_OPS = 49
 _MAX_COMPILER_PASSES = 2
 _MAX_PATTERN_MATCHER_PASSES = 0
 
@@ -36,12 +36,12 @@ _BENCHMARK_PRIVATE_IMPORT_MAX: dict[str, int] = {
 }
 
 # Legacy private piper_kernels import totals in tests/ (lower as tests decouple).
-_MAX_TEST_PRIVATE_IMPORT_FILES = 90
-_MAX_TEST_PRIVATE_IMPORTS = 285
+_MAX_TEST_PRIVATE_IMPORT_FILES = 88
+_MAX_TEST_PRIVATE_IMPORTS = 277
 
 # Legacy private-global monkeypatch totals in tests/ (lower as tests decouple).
-_MAX_TEST_PRIVATE_MONKEYPATCH_FILES = 18
-_MAX_TEST_PRIVATE_MONKEYPATCHES = 52
+_MAX_TEST_PRIVATE_MONKEYPATCH_FILES = 17
+_MAX_TEST_PRIVATE_MONKEYPATCHES = 48
 
 _PASS_BASE_NAMES = frozenset(
     {

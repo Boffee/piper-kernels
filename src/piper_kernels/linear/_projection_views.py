@@ -91,10 +91,8 @@ def _normalize_projection_view(restore: torch.fx.Node) -> bool:
 def normalize_projection_views(graph: torch.fx.Graph) -> bool:
     """Lift feature-preserving row reshapes through Piper semantic linears.
 
-    DTensor's local linear decomposition flattens leading dimensions and then
-    restores them. Rebuild the batched linear before preparation or fusion so
-    FFN and attention matchers can use the same graph as ordinary local inputs.
-    Attention head reshapes and communication operators remain in place.
+    Rebuilds flattened leading dimensions before attention fusion so matchers
+    see canonical batched linear projections while leaving head reshapes intact.
     """
     changed = False
     for node in list(graph.nodes):

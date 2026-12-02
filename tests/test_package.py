@@ -5,6 +5,7 @@ import subprocess
 import sys
 
 import pytest
+import torch
 from _accelerators import run_without_triton
 
 import piper_kernels
@@ -113,8 +114,6 @@ from piper_kernels.linear.convrot import convrot_int8_linear
 from piper_kernels.linear.convrot.int8 import _backend, _generic, _ops
 import piper_kernels.fusions.convrot_int8_sparse_piper._backend as sparse_proj_backend
 from piper_kernels._residual import ResidualAdd, validate_residual_add
-from piper_kernels._distributed import _fx as distributed_fx
-assert hasattr(distributed_fx, "has_c10d_collectives")
 residual_input = torch.ones(2, 32)
 validate_residual_add(
     residual_input,
@@ -335,11 +334,8 @@ for forbidden in (
     "piper_kernels.fusions.convrot_int8_piper._output_compile",
     "piper_kernels.fusions.convrot_int8_sparse_piper._compile",
     "piper_kernels.fusions.convrot_int8_sparse_piper._output_compile",
-    "piper_kernels.fusions.convrot_int8_sparse_piper._distributed_compile",
     "piper_kernels.fusions.nvfp4_sparse_piper._compile",
     "piper_kernels.fusions.nvfp4_sparse_piper._output_compile",
-    "piper_kernels._distributed._fx",
-    "piper_kernels._distributed._peer_exchange",
 ):
     assert forbidden not in sys.modules, f"unexpected eager import: {forbidden}"
 """
@@ -588,3 +584,19 @@ def test_weights_public_exports() -> None:
     assert hasattr(sharding, "ByteRange")
     assert hasattr(sharding, "shard_quantized_weight")
     assert hasattr(sharding, "trellis_row_shard_byte_range")
+
+
+def test_removed_distributed_and_fsdp_modules_are_absent() -> None:
+    for removed in (
+        "piper_kernels._distributed",
+        "piper_kernels.weights._fsdp",
+        "piper_kernels.fusions.attention._distributed_fold",
+        "piper_kernels.fusions.convrot_int8_piper.distributed_output",
+        "piper_kernels.fusions.convrot_int8_sparse_piper._distributed_compile",
+        "piper_kernels.fusions.convrot_int8_sparse_piper.distributed_output",
+        "piper_kernels.fusions.convrot_int8_sparse_piper.kv_gather",
+    ):
+        with pytest.raises(ModuleNotFoundError) as error:
+            importlib.import_module(removed)
+        assert error.value.name == removed
+    assert not hasattr(torch.ops.piper_kernels, "convrot_int8_sparse_piper_gather_project_kv")

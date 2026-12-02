@@ -21,7 +21,7 @@ from piper_kernels.linear._compile_fx import coalesce_input_casts
 from piper_kernels.linear.convrot.int8 import _backend as linear_backend
 from piper_kernels.linear.convrot.int8 import _compile_fx
 
-from . import _backend, _distributed_compile, _output_compile
+from . import _backend, _output_compile
 from . import key as key_operators  # noqa: F401 - registers the K projection
 from . import value as value_operators  # noqa: F401 - registers the V projections
 
@@ -347,9 +347,8 @@ _HEAD_SLICING = head_slices.HeadSlicing(
     columns="weight_qdata",
     once=("bias",),
     alignment="group_size",
-    # A materialized coarse gate holds heads along its third dimension; distributed ops
-    # reduce-scatter across ranks and run unsliced.
-    unsliceable=("coarse_gate", "comm_group_size"),
+    # A materialized coarse gate holds heads along its third dimension.
+    unsliceable=("coarse_gate",),
     # At H3's shape, the add's routing scores and coarse-gate windows bring it up to the
     # K projection's peak, so full-size windows would raise the peak for little speed.
     widened_window_rows=None,
@@ -359,7 +358,7 @@ _HEAD_SLICING = head_slices.HeadSlicing(
 
 
 def fold_sparse_attention(graph: torch.fx.Graph, *, normalize_inputs: bool = True) -> bool:
-    """Fold ConvRot INT8 projections, output projections, residuals, and collectives."""
+    """Fold ConvRot INT8 projections, output projections, and residual adds."""
     changed = False
     if normalize_inputs:
         changed = projection_views.normalize_projection_views(graph)
@@ -372,8 +371,6 @@ def fold_sparse_attention(graph: torch.fx.Graph, *, normalize_inputs: bool = Tru
         _ops.convrot_int8_sparse_piper_projected_query_attention_residual_add_.default,
         _HEAD_SLICING,
     )
-    post_changed = _distributed_compile.fold_distributed_attention_output(graph) or post_changed
-    post_changed = _distributed_compile.fold_prepare_gather_project_kv(graph) or post_changed
     if post_changed:
         # Drop the operands that only the replaced output read.
         graph.eliminate_dead_code()

@@ -42,11 +42,11 @@ def compile_options(
     Args:
         options: Existing Inductor options mapping to copy and extend.
         attention: Fuse ConvRot INT8 dense Piper Q/K/V projections, ConvRot
-            INT8 sparse Piper Q/K/V/output/distributed blocks, and NVFP4 /
-            ConvRot NVFP4 sparse Piper Q/K/V/output blocks.
+            INT8 sparse Piper Q/K/V/output blocks, and NVFP4 / ConvRot NVFP4
+            sparse Piper Q/K/V/output blocks.
         attention_output: Opt-in bounded attention-to-output projection (plus
-            in-place residual and sequence-parallel reduce-scatter folding) for
-            dense ConvRot INT8 Piper attention. Implies ``attention=True``.
+            in-place residual folding) for dense ConvRot INT8 Piper attention.
+            Implies ``attention=True``.
         residual_updates: Rewrite copy-back gated residual sums
             (``hidden.copy_(...)``) into functional in-place adds and set
             ``allow_buffer_reuse=False``.

@@ -391,10 +391,8 @@ def shard_quantized_weight[Weight: QuantizedWeight](
     selected blocks. No high-precision weight is materialized. This is a copy
     operation; ordinary slice/narrow views remain unsupported.
 
-    For DTensor integration, install the result with ``DTensor.from_local``
-    before applying a matching ``ColwiseParallel`` or ``RowwiseParallel``
-    plan. See docs/weights.md#shard-a-quantized-weight for device movement
-    and global shape metadata.
+    See docs/weights.md#shard-a-quantized-weight for partitioning and alignment
+    details.
     """
     dim = _validate_partition(weight, dim, start, length)
     if isinstance(weight, GgufTensor):

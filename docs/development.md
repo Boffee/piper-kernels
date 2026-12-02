@@ -20,7 +20,7 @@ All package paths below are under [`src/piper_kernels`](../src/piper_kernels):
 | `linear/`, `conv3d/`, `moe/` | Operators consuming weight formats, references, and backend dispatch |
 | `recurrent/` | Pure-Triton causal depthwise conv1d, Gated DeltaNet, generalized RMSNorm, and decay gates |
 | `fusions/` | Composed operations and compiler rewrites sharing preparation or intermediates |
-| `compiler.py`, `_distributed/`, `_residual/`, `_input_activations/`, `_inductor_options.py` | Shared FX schema/hook API, private contracts, and compiler options |
+| `compiler.py`, `_residual/`, `_input_activations/`, `_inductor_options.py` | Shared FX schema/hook API, private contracts, and compiler options |
 | `_triton/`, `attention/kernels/` | Triton target/runtime facts, compiler workarounds, shared GPU primitives |
 | `gguf/`, `trellis/`, `stochastic_quantization/` | Packed GGUF decoding, trellis encoding/decoding, rounding arithmetic |
 | `specializations/` | Legacy model-specific integrations (must not expand; keep core generic) |

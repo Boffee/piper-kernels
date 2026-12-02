@@ -482,7 +482,7 @@ SM80+ and AMD RDNA4 all batch sizes run dynamic W8A8 matching `ConvRotInt8` (dir
 packed bitstreams via fused Gluon W8A8 kernels, with bounded scratch-decoded INT8 fallback
 for ineligible shapes), whereas on other targets small-batch execution keeps high-precision
 activations against the same canonical INT8 weights while larger batches run dynamic W8A8 on
-supported backends (FSDP2 and in-place weight updates are unsupported on
+supported backends (in-place weight updates are unsupported on
 `ConvRotTrellisTensor`).
 
 A checkpoint stores `(bitstreams, block_scales, scale, block_size, group_size)`.
@@ -573,63 +573,8 @@ returns `ByteRange(offset, length)` inside 1-D variable-row `bitstreams` from
 and `length` to ConvRot groups, 16-value NVFP4 blocks, and Trellis `block_size`.
 Variable-row Trellis requires materialized `row_offsets` (not `device="meta"`).
 NVFP4 accepts flat/canonical and ordinary/swizzled scales, though execution requires its
-supported layout. Direct narrow/slice
-views and DTensor redistribution are unsupported. For DTensor, install the local
-shard **before** `parallelize_module`:
-
-```python
-from torch.distributed.tensor import DTensor, Shard
-from torch.distributed.tensor.parallel import ColwiseParallel, RowwiseParallel, parallelize_module
-
-dim = 0  # 0: output rows; 1: input channels
-assert full_weight.shape[dim] % mesh.size() == 0
-length = full_weight.shape[dim] // mesh.size()
-local_weight = shard_quantized_weight(
-    full_weight, dim=dim, start=mesh.get_local_rank() * length, length=length
-).to(mesh.device_type)
-distributed_weight = DTensor.from_local(
-    local_weight,
-    mesh,
-    [Shard(dim)],
-    run_check=False,
-    shape=full_weight.shape,
-    stride=full_weight.stride(),
-)
-out_features, in_features = full_weight.shape
-distributed_layer = torch.nn.Linear(in_features, out_features, bias=False, device="meta")
-distributed_layer.weight = torch.nn.Parameter(distributed_weight, requires_grad=False)
-plan = ColwiseParallel() if dim == 0 else RowwiseParallel()
-distributed_layer = parallelize_module(distributed_layer, mesh, plan)
-```
-
-Use `Shard(0)` bias for `dim=0` and `Replicate()` for `dim=1`. Sequence-sharded
-(`Shard(1)`) ConvRot INT8 linears and dense (`attention_output=True`) or sparse
-Piper attention fusions fold `PrepareModuleInput`/`RowwiseParallel(output_layouts=Shard(1))`
-collectives automatically (and fold reduce-scatters into two-step in-place residual adds
-with `residual_updates=True`); see
-[sequence-parallel output collectives](../src/piper_kernels/fusions/convrot_int8_piper/README.md#sequence-parallel-output-collectives)
-for alignment and fallback details. For other fused sharded blocks, keep full heads or
-FFN intermediate shards local, unwrap activations around fusions, keep collectives
-outside, and compare against the local **fused** output.
-
-Contiguous untransposed 2-D `ConvRotInt8Tensor`, `PiperNVFP4Tensor`, and
-`ConvRotNVFP4Tensor` weights also work with PyTorch FSDP2 (`torch.distributed.fsdp.fully_shard`)
-using even `dim=0` sharding (`out_features % shard_world_size == 0`), including
-`set_modules_to_forward_prefetch`, `reshard_after_forward`, `MixedPrecisionPolicy`
-(updating the logical floating dtype without requantizing), `CPUOffloadPolicy` (including
-`pin_memory=True`), 2-D FSDP + TP, and `compile_options(...)`. All-gather payloads stay
-zero-copy for ConvRot INT8, unswizzled NVFP4, and 128-row-aligned swizzled NVFP4
-(`local_rows % 128 == 0`); when swizzled `local_rows % 128 != 0`, FSDP2 hooks
-unswizzle block scales for the collective and reswizzle into FSDP-managed scale storage.
-For `device="meta"` initialization, install `device="meta"` quantized weight wrappers
-**before** calling `fully_shard(...)` (FSDP2 detects `fsdp_pre_all_gather` during module
-wrapping), then load local shards with `shard_quantized_weight(..., dim=0)`,
-`DTensor.from_local(..., [Shard(0)])`, and `load_state_dict(..., assign=True)`. Under `torch.compile(..., options=compile_options(residual_updates=True))`,
-`fully_shard` places a graph boundary around its unshard/reshard hooks; wrap the
-residual-updating FFN submodule (calling `piper_kernels.ffn.ffn(..., residual=hidden, out=hidden)`)
-with `fully_shard` (and commit attention's in-place residual before entering it in hybrid
-TP+SP Attention + FSDP2 FFN blocks) so both attention and FFN residual updates execute
-without recompiles.
+supported layout. Direct narrow/slice views are unsupported. Distributed sharding,
+collectives, and multi-device orchestration live outside `piper_kernels`.
 
 ## Storage and checkpoint compatibility
 
@@ -662,13 +607,10 @@ and `RowSlicePlan` from `piper_kernels.weights`):
   `ConvRotTrellisTensor → ConvRotInt8Tensor`).
 
 Same-shape `view`/`view_as`, transposes, and matching `as_strided` views share
-storage, and FSDP2 setup also uses an opaque 1-D flat view handle (`view(-1)` or
-`view_as` to 1-D on untransposed 2-D weights, rejecting compute ops), full-extent
-`dim=0` `narrow`/`slice` aliases, even `dim=0` `split`, `new_zeros`, same-layout
-`copy_`, and `is_pinned`/`pin_memory`; partial slices and other shape/layout ops
-remain unsupported. Transposed weights only support
-activation GEMMs (no `.contiguous()`, in-place updates, or `F.linear` reuse).
-DTensor `mm`/`addmm` supports linear `alpha=beta=1` with vector bias.
+storage, alongside same-layout `copy_` and `is_pinned`/`pin_memory`; slices and
+shape-changing views are unsupported. Transposed weights only support activation
+GEMMs (`mm`/`addmm`/`matmul` with linear `alpha=beta=1` and vector bias; no
+`.contiguous()`, in-place updates, or `F.linear` reuse).
 
 Floating conversions reuse packed storage while updating the logical dtype (same
 contracts under `torch.no_grad()` and `torch.inference_mode()`). Use

@@ -66,7 +66,7 @@ def _torch_matmul_dispatch(
 
 
 def register_matrix_ops(cls: type[QuantizedWeight]) -> None:
-    """Keep DTensor's transpose/mm/addmm decomposition on Piper's linear path."""
+    """Route transpose + mm/matmul/addmm decompositions onto Piper's linear path."""
     aten = torch.ops.aten
     cls.implements([aten.mm.default, aten.matmul.default, aten.addmm.default])(
         _matrix_product_dispatch
