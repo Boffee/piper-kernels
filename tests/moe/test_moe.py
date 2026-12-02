@@ -36,9 +36,9 @@ from piper_kernels.linear.nvfp4 import reference as nvfp4_ref
 from piper_kernels.moe import (
     MoEActivation,
     MoEWeights,
-    PreparedMoEInput,
+    PreparedInput,
     moe_ffn,
-    prepare_moe_input,
+    prepare_input,
 )
 from piper_kernels.moe import reference as moe_reference
 from piper_kernels.moe import triton as moe_triton
@@ -422,7 +422,7 @@ def _reference_for_weights(
     topk_weights: torch.Tensor,
     *,
     expert_to_slot: torch.Tensor | None = None,
-    prepared_input: PreparedMoEInput | None = None,
+    prepared_input: PreparedInput | None = None,
     out: torch.Tensor | None = None,
     accumulate: bool = False,
     act_quant: str | object | None = _UNSET_ACT_QUANT,
@@ -922,27 +922,33 @@ def test_validation_errors_leave_caller_out_untouched() -> None:
             out=torch.empty((1, 256), dtype=torch.bfloat16)[:, ::2],
         )
 
-    prep_int8 = prepare_moe_input(x, weights)
-    bad_dtype_prep = PreparedMoEInput(
+    prep_int8 = prepare_input(x, weights)
+    bad_dtype_prep = PreparedInput(
+        format="convrot_int8",
         data=prep_int8.data.to(torch.float32),
         scale=prep_int8.scale,
         logical_dtype=weights.logical_dtype,
+        leading_shape=(1,),
+        in_features=128,
         group_size=weights.group_size,
-        is_int8=True,
     )
-    bad_noncontig_prep = PreparedMoEInput(
+    bad_noncontig_prep = PreparedInput(
+        format="convrot_int8",
         data=torch.zeros((1, 256), dtype=torch.int8)[:, ::2],
         scale=prep_int8.scale,
         logical_dtype=weights.logical_dtype,
+        leading_shape=(1,),
+        in_features=128,
         group_size=weights.group_size,
-        is_int8=True,
     )
-    bad_missing_scale = PreparedMoEInput(
+    bad_missing_scale = PreparedInput(
+        format="convrot_int8",
         data=prep_int8.data,
         scale=None,
         logical_dtype=weights.logical_dtype,
+        leading_shape=(1,),
+        in_features=128,
         group_size=weights.group_size,
-        is_int8=True,
     )
     for bad_prep in (bad_dtype_prep, bad_noncontig_prep, bad_missing_scale):
         with pytest.raises(ValueError, match="prepared_input"):
@@ -958,12 +964,14 @@ def test_validation_errors_leave_caller_out_untouched() -> None:
         assert torch.equal(out.view(torch.uint16), before_bits)
 
     x_fp16 = torch.randn((1, 128), dtype=torch.float16)
-    bad_fp16_prep = PreparedMoEInput(
+    bad_fp16_prep = PreparedInput(
+        format="convrot_rotated",
         data=torch.zeros((1, 128), dtype=torch.float16),
         scale=None,
         logical_dtype=torch.float16,
+        leading_shape=(1,),
+        in_features=128,
         group_size=64,
-        is_int8=False,
     )
     with pytest.raises(ValueError, match="prepared_input"):
         moe_ffn(
@@ -999,12 +1007,14 @@ def test_validation_errors_leave_caller_out_untouched() -> None:
                 nvfp4_weights,
                 topk_ids,
                 topk_weights.to(torch.float16),
-                prepared_input=PreparedMoEInput(
+                prepared_input=PreparedInput(
+                    format="convrot_rotated",
                     data=torch.zeros((1, 128), dtype=torch.float32, requires_grad=True),
                     scale=None,
                     logical_dtype=torch.float16,
+                    leading_shape=(1,),
+                    in_features=128,
                     group_size=64,
-                    is_int8=False,
                 ),
             )
         with pytest.raises(RuntimeError, match="gradients"):
@@ -1243,7 +1253,7 @@ def test_cpu_two_wave_prepared_input_accumulation(
     wave1_map = torch.tensor([0, -1, 1, -1, -1, -1], dtype=torch.int64)
     wave2_map = torch.tensor([-1, -1, -1, 2, -1, 3], dtype=torch.int64)
 
-    prepared = prepare_moe_input(x, weights)
+    prepared = prepare_input(x, weights)
     expected = moe_ffn(
         x, weights, topk_ids, topk_weights, expert_to_slot=full_map, prepared_input=prepared
     )
@@ -1273,9 +1283,9 @@ def test_cpu_two_wave_prepared_input_accumulation(
     atol = 1e-3 if weight_format != "convrot_int8" else 1e-2
     torch.testing.assert_close(acc, expected, rtol=rtol, atol=atol)
 
-    # PreparedMoEInput owns an independent snapshot even when wave 1 writes out=x.
+    # PreparedInput owns an independent snapshot even when wave 1 writes out=x.
     x_inout = x.clone()
-    prepared_inout = prepare_moe_input(x_inout, weights)
+    prepared_inout = prepare_input(x_inout, weights)
     moe_ffn(
         x_inout,
         weights,
@@ -1444,7 +1454,7 @@ def test_cpu_aliasing_guards() -> None:
 
     buf_prep = torch.randn((4, 64), dtype=torch.float32)
     x_prep_shift = buf_prep[:-1]
-    prep_shift = prepare_moe_input(x_prep_shift, w_nv)
+    prep_shift = prepare_input(x_prep_shift, w_nv)
     out_prep_shift = buf_prep[1:]
     expected_prep_shift = _reference_for_weights(
         x_prep_shift, w_nv, ids3, wts3, prepared_input=prep_shift
@@ -1460,11 +1470,28 @@ def test_cpu_aliasing_guards() -> None:
     moe_ffn(x1, w_nv, ids1, wts_alias_buf[:, :2], out=wts_alias_buf, accumulate=False)
     assert torch.equal(wts_alias_buf, expected_alias)
 
-    # Exact M=1 in-place out is input stays valid.
+    # Exact M=1 in-place out is input stays valid (including aliased dense PreparedInput).
     x_inplace = x1.clone()
     expected_m1_inplace = _reference_for_weights(x_inplace, w_nv, ids1, wts3[:1])
     assert moe_ffn(x_inplace, w_nv, ids1, wts3[:1], out=x_inplace) is x_inplace
     assert torch.equal(x_inplace, expected_m1_inplace)
+
+    x_alias_prep = x1.clone()
+    dense_router = torch.randn((2, 64), dtype=torch.float32)
+    aliased_dense_prep = prepare_input(x_alias_prep, dense_router)
+    assert aliased_dense_prep.data is x_alias_prep
+    assert (
+        moe_ffn(
+            x_alias_prep,
+            w_nv,
+            ids1,
+            wts3[:1],
+            out=x_alias_prep,
+            prepared_input=aliased_dense_prep,
+        )
+        is x_alias_prep
+    )
+    assert torch.equal(x_alias_prep, expected_m1_inplace)
 
     # out aliasing weight storage is rejected before mutation (including empty routing).
     aliased_scale_backing = torch.ones((2, 64), dtype=torch.float32)
@@ -1539,12 +1566,14 @@ def test_cpu_inference_mode_and_direct_custom_ops() -> None:
             weights,
             ids,
             wts,
-            prepared_input=PreparedMoEInput(
+            prepared_input=PreparedInput(
+                format="convrot_rotated",
                 data=torch.zeros((1, 64), dtype=torch.float32),
                 scale=torch.ones((1,), dtype=torch.float32, requires_grad=True),
                 logical_dtype=torch.float16,
+                leading_shape=(1,),
+                in_features=64,
                 group_size=16,
-                is_int8=False,
             ),
         )
     with pytest.raises(ValueError, match="scale must be None"):
@@ -1686,13 +1715,13 @@ def test_cpu_autocast_and_bf16_rounding_parity() -> None:
     ids_ac = torch.zeros((1, 1), dtype=torch.int64)
     wts_ac = torch.ones((1, 1), dtype=torch.float32)
     with torch.autocast(device_type="cpu", dtype=torch.bfloat16):
-        prep_autocast = prepare_moe_input(x, weights)
+        prep_autocast = prepare_input(x, weights)
         assert prep_autocast.data.dtype is torch.float32
         out_autocast = moe_ffn(x, weights, ids, wts, prepared_input=prep_autocast)
         assert out_autocast.dtype is torch.float16
         assert torch.equal(out_autocast, moe_ffn(x, weights, ids, wts))
 
-        prep_int8_ac = prepare_moe_input(x_ac, w_int8_ac)
+        prep_int8_ac = prepare_input(x_ac, w_int8_ac)
         out_int8_ac = moe_ffn(x_ac, w_int8_ac, ids_ac, wts_ac, prepared_input=prep_int8_ac)
         assert torch.equal(out_int8_ac, moe_ffn(x_ac, w_int8_ac, ids_ac, wts_ac))
 
@@ -1708,14 +1737,14 @@ def test_cpu_autocast_and_bf16_rounding_parity() -> None:
     )
     x_round = torch.zeros((1, 16), dtype=torch.bfloat16)
     x_round[0, :4] = torch.tensor([-515.0, -517.0, 257.0, -259.0], dtype=torch.bfloat16)
-    prep_bf16 = prepare_moe_input(x_round, w_bf16)
+    prep_bf16 = prepare_input(x_round, w_bf16)
     assert prep_bf16.data.dtype is torch.float32
     assert torch.equal(
         moe_ffn(x_round, w_bf16, ids, wts.to(torch.bfloat16), prepared_input=prep_bf16),
         moe_ffn(x_round, w_bf16, ids, wts.to(torch.bfloat16)),
     )
 
-    # FakeTensorMode covers prepare_moe_input and moe_ffn across supported formats.
+    # FakeTensorMode covers prepare_input and moe_ffn across supported formats.
     for fmt, gs in (
         ("nvfp4", 0),
         ("convrot_nvfp4", 64),
@@ -1736,7 +1765,7 @@ def test_cpu_autocast_and_bf16_rounding_parity() -> None:
             fx = torch.empty((1, 64), dtype=torch.bfloat16)
             fids = torch.empty((1, 2), dtype=torch.int64)
             fwts = torch.empty((1, 2), dtype=torch.bfloat16)
-            fprep = prepare_moe_input(fx, w_fmt)
+            fprep = prepare_input(fx, w_fmt)
             fout = moe_ffn(fx, w_fmt, fids, fwts, prepared_input=fprep)
             assert fout.shape == (1, 64)
             assert fout.dtype is torch.bfloat16
@@ -1774,9 +1803,9 @@ def _install_module_blocker(blocked_roots):
 _install_module_blocker(("triton", "torchao"))
 import torch
 
-from piper_kernels.moe import MoEWeights, PreparedMoEInput, moe_ffn, prepare_moe_input
+from piper_kernels.moe import MoEWeights, PreparedInput, moe_ffn, prepare_input
 
-assert PreparedMoEInput.__name__ == "PreparedMoEInput"
+assert PreparedInput.__name__ == "PreparedInput"
 weights = MoEWeights.from_quantized(
     torch.zeros((2, 256, 128), dtype=torch.int8),
     torch.ones((2, 256), dtype=torch.float32),
@@ -1786,7 +1815,7 @@ weights = MoEWeights.from_quantized(
     group_size=64,
 )
 assert weights.num_slots == 2
-assert callable(prepare_moe_input)
+assert callable(prepare_input)
 assert callable(moe_ffn)
 """
     )
@@ -1805,7 +1834,7 @@ assert callable(moe_ffn)
 _install_module_blocker(("triton",))
 import torch
 
-from piper_kernels.moe import MoEWeights, moe_ffn, prepare_moe_input
+from piper_kernels.moe import MoEWeights, moe_ffn, prepare_input
 
 torch.manual_seed(7)
 gate_up_hp = torch.randn((3, 256, 128), dtype=torch.bfloat16) * 0.1
@@ -1817,7 +1846,7 @@ x = torch.randn((1, 128), dtype=torch.bfloat16)
 topk_ids = torch.tensor([[0, 2, 1]], dtype=torch.int64)
 topk_weights = torch.tensor([[0.5, 0.5, 0.25]], dtype=torch.bfloat16)
 slot_map = torch.tensor([1, -1, 0], dtype=torch.int64)
-prep = prepare_moe_input(x, int8_weights)
+prep = prepare_input(x, int8_weights)
 out = torch.full((1, 128), 0.25, dtype=torch.bfloat16)
 res_int8 = moe_ffn(
     x,
@@ -2106,33 +2135,41 @@ def test_cpu_trellis_aliasing_and_autograd_guards() -> None:
 
     # Prepared input validation & leaving caller out untouched.
     for bad_prep in (
-        PreparedMoEInput(
+        PreparedInput(
+            format="convrot_int8",
             data=torch.zeros((1, 128), dtype=torch.int8),
             scale=None,
             logical_dtype=torch.bfloat16,
+            leading_shape=(1,),
+            in_features=128,
             group_size=64,
-            is_int8=True,
         ),
-        PreparedMoEInput(
+        PreparedInput(
+            format="convrot_int8",
             data=torch.zeros((1, 128), dtype=torch.float32),
             scale=torch.ones((1,), dtype=torch.float32),
             logical_dtype=torch.bfloat16,
+            leading_shape=(1,),
+            in_features=128,
             group_size=64,
-            is_int8=True,
         ),
-        PreparedMoEInput(
+        PreparedInput(
+            format="convrot_rotated",
             data=torch.zeros((1, 128), dtype=torch.int8),
             scale=None,
             logical_dtype=torch.bfloat16,
+            leading_shape=(1,),
+            in_features=128,
             group_size=64,
-            is_int8=False,
         ),
-        PreparedMoEInput(
+        PreparedInput(
+            format="convrot_rotated",
             data=torch.zeros((1, 128), dtype=torch.float32),
             scale=torch.ones((1,), dtype=torch.float32),
             logical_dtype=torch.bfloat16,
+            leading_shape=(1,),
+            in_features=128,
             group_size=64,
-            is_int8=False,
         ),
     ):
         with pytest.raises(ValueError, match=r"(prepared_input|scale must be None)"):
@@ -2140,12 +2177,14 @@ def test_cpu_trellis_aliasing_and_autograd_guards() -> None:
         assert torch.equal(out, before)
 
     # Valid INT8 prepared_input is accepted by ConvRot Trellis reference execution.
-    valid_int8_prep = PreparedMoEInput(
+    valid_int8_prep = PreparedInput(
+        format="convrot_int8",
         data=torch.zeros((1, 128), dtype=torch.int8),
         scale=torch.ones((1,), dtype=torch.float32),
         logical_dtype=torch.bfloat16,
+        leading_shape=(1,),
+        in_features=128,
         group_size=64,
-        is_int8=True,
     )
     int8_prep_out = moe_ffn(x, weights, ids, wts, prepared_input=valid_int8_prep)
     assert torch.equal(int8_prep_out, torch.zeros_like(x))
@@ -2252,7 +2291,7 @@ def test_cpu_trellis_prepared_waves_misses_and_meta() -> None:
         ids = torch.tensor([[0, 2], [1, 3], [-1, 5]], dtype=torch.int64)
         wts = torch.tensor([[0.6, 0.4], [0.5, 0.5], [0.2, 0.8]], dtype=torch.bfloat16)
         slot_map = torch.tensor([2, 0, -1, 3], dtype=torch.int64)
-        prep = prepare_moe_input(x, w)
+        prep = prepare_input(x, w)
         assert prep.data.dtype is torch.float32
         assert prep.scale is None
         out = torch.full((3, 128), 1.0, dtype=torch.bfloat16)
@@ -2285,7 +2324,7 @@ def test_cpu_trellis_prepared_waves_misses_and_meta() -> None:
         fx = torch.empty((2, 128), dtype=torch.bfloat16)
         fids = torch.empty((2, 2), dtype=torch.int64)
         fwts = torch.empty((2, 2), dtype=torch.bfloat16)
-        fprep = prepare_moe_input(fx, w_1d)
+        fprep = prepare_input(fx, w_1d)
         fout = moe_ffn(fx, w_1d, fids, fwts, prepared_input=fprep)
         assert fout.shape == (2, 128)
         assert fout.dtype is torch.bfloat16
@@ -2980,7 +3019,7 @@ def test_gpu_two_wave_prepared_input_accumulation(
     wave1_map = torch.tensor([0, -1, 1, -1, -1, -1], device="cuda", dtype=torch.int64)
     wave2_map = torch.tensor([-1, -1, -1, 2, -1, 3], device="cuda", dtype=torch.int64)
 
-    prepared = prepare_moe_input(x, weights)
+    prepared = prepare_input(x, weights)
     expected = moe_ffn(x, weights, ids, wts, expert_to_slot=full_map, prepared_input=prepared)
     acc = torch.empty_like(x)
     moe_ffn(
@@ -3007,9 +3046,9 @@ def test_gpu_two_wave_prepared_input_accumulation(
     atol = 1e-3 if weight_format != "convrot_int8" else 1e-2
     torch.testing.assert_close(acc, expected, rtol=rtol, atol=atol)
 
-    # PreparedMoEInput owns an independent snapshot even when wave 1 writes out=x.
+    # PreparedInput owns an independent snapshot even when wave 1 writes out=x.
     x_inout = x.clone()
-    prepared_inout = prepare_moe_input(x_inout, weights)
+    prepared_inout = prepare_input(x_inout, weights)
     moe_ffn(
         x_inout,
         weights,
@@ -3195,7 +3234,7 @@ def test_gpu_faketensor_prepare_and_ffn(weight_format: MoEFormat, group_size: in
         fx = torch.empty((1, 128), device="cuda", dtype=torch.bfloat16)
         fids = torch.empty((1, 2), device="cuda", dtype=torch.int64)
         fwts = torch.empty((1, 2), device="cuda", dtype=torch.bfloat16)
-        fprep = prepare_moe_input(fx, weights)
+        fprep = prepare_input(fx, weights)
         fout = moe_ffn(fx, weights, fids, fwts, prepared_input=fprep)
         assert fout.shape == (1, 128)
         assert fout.dtype is torch.bfloat16
@@ -3260,7 +3299,7 @@ def test_gpu_torch_compile_fullgraph(weight_format: MoEFormat, group_size: int) 
         return moe_ffn(inp, weights, r_ids, r_wts, expert_to_slot=slot_map)
 
     def run_prepared(inp: torch.Tensor, r_ids: torch.Tensor, r_wts: torch.Tensor) -> torch.Tensor:
-        prep = prepare_moe_input(inp, weights)
+        prep = prepare_input(inp, weights)
         return moe_ffn(inp, weights, r_ids, r_wts, expert_to_slot=slot_map, prepared_input=prep)
 
     def run_inplace(
@@ -3445,7 +3484,7 @@ def test_gpu_numerical_overflow_zero_scale_and_bf16_parity() -> None:
     w_wide = MoEWeights.from_hp(up_w_wide, down_w_wide, weight_format="convrot_int8", group_size=16)
     wide_ids = torch.zeros((1, 1), device="cuda", dtype=torch.int64)
     wide_wts = torch.ones((1, 1), device="cuda", dtype=torch.float16)
-    prep_wide = prepare_moe_input(x_wide, w_wide)
+    prep_wide = prepare_input(x_wide, w_wide)
     assert prep_wide.scale is not None
     assert torch.isfinite(prep_wide.scale).all()
     actual_wide = moe_ffn(x_wide, w_wide, wide_ids, wide_wts, prepared_input=prep_wide)
@@ -3552,7 +3591,7 @@ def test_gpu_convrot_nvfp4_rotation_range_and_bf16_parity() -> None:
     h_ids = torch.zeros((1, 1), device="cuda", dtype=torch.int64)
     h_wts = torch.ones((1, 1), device="cuda", dtype=torch.float32)
 
-    # ConvRot NVFP4 1e38 rotation stays finite across prepare_moe_input and activate_rotate.
+    # ConvRot NVFP4 1e38 rotation stays finite across prepare_input and activate_rotate.
     w_rot = _make_moe_weights(
         1,
         16,
@@ -3564,7 +3603,7 @@ def test_gpu_convrot_nvfp4_rotation_range_and_bf16_parity() -> None:
         seed=442,
     )
     x_1e38 = torch.full((1, 16), 1e38, device="cuda", dtype=torch.float32)
-    prep_1e38 = prepare_moe_input(x_1e38, w_rot)
+    prep_1e38 = prepare_input(x_1e38, w_rot)
     assert torch.isfinite(prep_1e38.data).all()
     torch.testing.assert_close(prep_1e38.data, x_1e38, rtol=1e-5, atol=1e2)
 
@@ -3614,7 +3653,7 @@ def test_gpu_convrot_nvfp4_rotation_range_and_bf16_parity() -> None:
     x_round[0, :4] = torch.tensor(
         [-515.0, -517.0, 257.0, -259.0], device="cuda", dtype=torch.bfloat16
     )
-    prep_bf16 = prepare_moe_input(x_round, w_bf16)
+    prep_bf16 = prepare_input(x_round, w_bf16)
     assert prep_bf16.data.dtype is torch.float32
     b_ids = torch.tensor([[0, 1]], device="cuda", dtype=torch.int64)
     b_wts = torch.tensor([[0.6, 0.4]], device="cuda", dtype=torch.bfloat16)
@@ -3772,7 +3811,7 @@ def test_gpu_noncurrent_device_preserves_caller_device() -> None:
                 device=target_device,
                 seed=471 + group_size,
             )
-            prepared = prepare_moe_input(x, weights)
+            prepared = prepare_input(x, weights)
             assert torch.cuda.current_device() == 0
             assert prepared.data.device == target_device
             actual = moe_ffn(x, weights, ids, wts, prepared_input=prepared)
@@ -3971,7 +4010,7 @@ def test_gpu_small_batch_matches_reference(weight_format: MoEFormat, group_size:
     wts_wave = torch.full((6, 4), 0.25, device="cuda", dtype=torch.bfloat16)
     wave1 = torch.tensor([3, -1, 1, -1, -1, -1], device="cuda", dtype=torch.int64)
     wave2 = torch.tensor([-1, -1, -1, -1, 0, 2], device="cuda", dtype=torch.int64)
-    prep = prepare_moe_input(x_wave, weights)
+    prep = prepare_input(x_wave, weights)
     expected_full = moe_ffn(
         x_wave, weights, ids_wave, wts_wave, expert_to_slot=slot_map, prepared_input=prep
     )
@@ -4587,7 +4626,7 @@ def test_gpu_small_batch_compile_dynamic(weight_format: MoEFormat, group_size: i
         out_buf: torch.Tensor,
         hint: int,
     ) -> torch.Tensor:
-        prep = prepare_moe_input(inp, weights)
+        prep = prepare_input(inp, weights)
         return moe_ffn(
             inp,
             weights,
@@ -4689,7 +4728,7 @@ def test_gpu_small_batch_noncurrent_device() -> None:
                 device=target_device,
                 seed=760 + group_size,
             )
-            prepared = prepare_moe_input(x_d1, w_d1)
+            prepared = prepare_input(x_d1, w_d1)
             assert torch.cuda.current_device() == 0
             assert prepared.data.device == target_device
             actual = moe_ffn(x_d1, w_d1, ids_d1, wts_d1, prepared_input=prepared)
@@ -5157,7 +5196,7 @@ def test_gpu_prefill_skew_tails_waves_and_launches(
     )
 
     x_wave = x_mix.clone()
-    prep = prepare_moe_input(x_wave, w)
+    prep = prepare_input(x_wave, w)
     slot_w0 = torch.tensor([0, -1, 1, -1], device="cuda", dtype=torch.int64)
     slot_w1 = torch.tensor([-1, 0, -1, 2], device="cuda", dtype=torch.int64)
     exp_w0 = _reference_for_weights(
@@ -5582,7 +5621,7 @@ def test_gpu_prefill_compile_dynamic_all_regimes(weight_format: MoEFormat, group
         out_buf: torch.Tensor,
         hint: int,
     ) -> torch.Tensor:
-        prep = prepare_moe_input(inp, weights)
+        prep = prepare_input(inp, weights)
         return moe_ffn(
             inp,
             weights,
@@ -5651,7 +5690,7 @@ def test_gpu_prefill_noncurrent_device() -> None:
                 device=target_device,
                 seed=950 + group_size,
             )
-            prepared = prepare_moe_input(x_d1, w_d1)
+            prepared = prepare_input(x_d1, w_d1)
             assert torch.cuda.current_device() == 0
             assert prepared.data.device == target_device
             actual = moe_ffn(x_d1, w_d1, ids_d1, wts_d1, prepared_input=prepared)
@@ -6479,7 +6518,7 @@ def test_gpu_trellis_m1_and_batched_parity(
         assert torch.equal(out_view, torch.full_like(out_view, 2.5))
         assert torch.isnan(backing[:, 256:]).all()
 
-        prep = prepare_moe_input(x, weights)
+        prep = prepare_input(x, weights)
         wave1 = torch.tensor([1, -1, 0, -1, -1, -1], device="cuda", dtype=torch.int64)
         wave2 = torch.tensor([-1, -1, -1, 3, -1, 2], device="cuda", dtype=torch.int64)
         acc = torch.full_like(x, 0.5)
@@ -6701,7 +6740,7 @@ def test_gpu_trellis_prefill_parity_and_multichunk(
     )
 
     # Prepared input reuse across prefill waves with accumulate=True.
-    prep = prepare_moe_input(x, weights)
+    prep = prepare_input(x, weights)
     wave1 = torch.tensor([1, -1, 0, -1, -1, -1, -1, -1], device="cuda", dtype=torch.int64)
     wave2 = torch.tensor([-1, -1, -1, 3, -1, 2, -1, -1], device="cuda", dtype=torch.int64)
     out_acc = torch.full_like(x, 0.75)
@@ -6728,7 +6767,7 @@ def test_gpu_trellis_prefill_parity_and_multichunk(
     )
     if _INT8_MOE_GPU_AVAILABLE:
         int8_oracle = _decode_trellis_moe_weights_to_int8(weights)
-        prep_i8 = prepare_moe_input(x, int8_oracle)
+        prep_i8 = prepare_input(x, int8_oracle)
         moe_ffn(
             x,
             int8_oracle,
@@ -6812,7 +6851,7 @@ def test_gpu_trellis_prefill_edge_cases() -> None:
 
     direct = moe_ffn(x, weights, ids_i32, wts, expert_to_slot=map_i32)
     _assert_trellis_prefill_matches_oracle(direct, x, weights, ids_i32, wts, expert_to_slot=map_i32)
-    prep = prepare_moe_input(x, weights)
+    prep = prepare_input(x, weights)
     alias_out = x.clone()
     moe_ffn(
         alias_out,
@@ -7162,9 +7201,9 @@ def test_gpu_rdna4_trellis_decode_int8_dot4_edge_cases() -> None:
             x = torch.randn((rows, 256), device="cuda", dtype=dtype) * 0.25
             ids = torch.randint(0, 4, (rows, 2), device="cuda", dtype=torch.int64)
             wts = (torch.rand((rows, 2), device="cuda", dtype=dtype) + 0.1).to(dtype)
-            prep = prepare_moe_input(x, w) if use_prep else None
+            prep = prepare_input(x, w) if use_prep else None
             if prep is not None:
-                assert prep.is_int8 is True
+                assert prep.format == "convrot_int8"
                 assert prep.data.dtype is torch.int8
                 assert prep.scale is not None
                 assert prep.scale.dtype is torch.float32
@@ -7222,8 +7261,8 @@ def test_gpu_rdna4_trellis_decode_int8_dot4_edge_cases() -> None:
         )
         assert sum("trellis_moe_gemv_kernel" in name for name in launches_mis) >= 2
         assert not any("trellis_moe_int8_dot4_gemv_kernel" in name for name in launches_mis)
-        prep_mis = prepare_moe_input(x_mis, w_mis)
-        assert prep_mis.is_int8 is False
+        prep_mis = prepare_input(x_mis, w_mis)
+        assert prep_mis.format == "convrot_rotated"
         assert prep_mis.data.dtype is torch.float32
         assert prep_mis.scale is None
         out_mis_prep = moe_ffn(x_mis, w_mis, ids_mis, wts_mis, prepared_input=prep_mis)
@@ -7236,8 +7275,8 @@ def test_gpu_rdna4_trellis_decode_int8_dot4_edge_cases() -> None:
         )
 
 
-def _assert_trellis_int8_prepared(prep: PreparedMoEInput, rows: int, hidden: int) -> None:
-    assert prep.is_int8 is True
+def _assert_trellis_int8_prepared(prep: PreparedInput, rows: int, hidden: int) -> None:
+    assert prep.format == "convrot_int8"
     assert prep.data.shape == (rows, hidden)
     assert prep.data.dtype is torch.int8
     assert prep.scale is not None
@@ -7350,7 +7389,7 @@ def test_gpu_sm120_trellis_w8a8_decode_and_prefill_bit_exact() -> None:
             x = torch.randn((rows, hidden), device="cuda", dtype=dtype) * 0.25
             ids = torch.randint(0, 4, (rows, 2), device="cuda", dtype=torch.int64)
             wts = (torch.rand((rows, 2), device="cuda", dtype=dtype) + 0.1).to(dtype)
-            prep = prepare_moe_input(x, w) if use_prep else None
+            prep = prepare_input(x, w) if use_prep else None
             if prep is not None:
                 _assert_trellis_int8_prepared(prep, rows, hidden)
             actual, launches = _record_triton_launches(
@@ -7416,7 +7455,7 @@ def test_gpu_sm120_trellis_w8a8_decode_and_prefill_bit_exact() -> None:
         assert not any("moe_prefill_gather_kernel" in name for name in launches)
         assert torch.equal(actual, moe_ffn(x, w_int8, ids, wts)), f"prefill idx={idx} rows={rows}"
         if idx in (0, 3):
-            prep = prepare_moe_input(x, w)
+            prep = prepare_input(x, w)
             _assert_trellis_int8_prepared(prep, rows, hidden)
             actual_prep, prep_launches = _record_triton_launches(
                 lambda x=x, w=w, ids=ids, wts=wts, prep=prep: moe_ffn(
@@ -7534,7 +7573,7 @@ def test_gpu_sm120_trellis_w8a8_cuda_graph_shifted_offsets_and_fallback() -> Non
         assert not any("trellis_moe_dp4a_w8a8_gemv_kernel" in name for name in launches_fb)
         assert not any("trellis_moe_gluon_w8a8_kernel" in name for name in launches_fb)
         assert torch.equal(out_fb, moe_ffn(x_fb, w_224_i8, ids_fb, wts_fb))
-        prep_fb = prepare_moe_input(x_fb, w_224)
+        prep_fb = prepare_input(x_fb, w_224)
         _assert_trellis_int8_prepared(prep_fb, rows, 448)
         out_fb_prep, launches_fb_prep = _record_triton_launches(
             lambda x_fb=x_fb, ids_fb=ids_fb, wts_fb=wts_fb, prep_fb=prep_fb: moe_ffn(
@@ -7547,7 +7586,7 @@ def test_gpu_sm120_trellis_w8a8_cuda_graph_shifted_offsets_and_fallback() -> Non
 
 @pytest.mark.gpu
 @pytest.mark.skipif(not sm80_plus_available(), reason="requires NVIDIA SM80+ GPU")
-def test_gpu_sm80_trellis_prepare_moe_input_zero_rows_and_capability_gate(
+def test_gpu_sm80_trellis_prepare_input_zero_rows_and_capability_gate(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     w_224 = _make_trellis_moe_weights(
@@ -7563,19 +7602,19 @@ def test_gpu_sm80_trellis_prepare_moe_input_zero_rows_and_capability_gate(
         down_block_size=224,
     )
     x_zero = torch.empty((0, 448), device="cuda", dtype=torch.bfloat16)
-    _assert_trellis_int8_prepared(prepare_moe_input(x_zero, w_224), 0, 448)
+    _assert_trellis_int8_prepared(prepare_input(x_zero, w_224), 0, 448)
 
     x_cap = torch.randn((2, 448), device="cuda", dtype=torch.bfloat16) * 0.25
     with monkeypatch.context() as mp:
         mock_cuda_target(mp, (7, 5))
-        prep_sm75 = prepare_moe_input(x_cap, w_224)
-        assert prep_sm75.is_int8 is False
+        prep_sm75 = prepare_input(x_cap, w_224)
+        assert prep_sm75.format == "convrot_rotated"
         assert prep_sm75.data.dtype is torch.float32
         assert prep_sm75.scale is None
     for cap in ((8, 0), (8, 6), (8, 9), (9, 0)):
         with monkeypatch.context() as mp:
             mock_cuda_target(mp, cap)
-            _assert_trellis_int8_prepared(prepare_moe_input(x_cap, w_224), 2, 448)
+            _assert_trellis_int8_prepared(prepare_input(x_cap, w_224), 2, 448)
 
 
 @pytest.mark.gpu
@@ -7645,7 +7684,7 @@ def test_gpu_trellis_compile_dynamic_all_regimes(layout_kind: TrellisLayoutKind)
         r_wts: torch.Tensor,
         out_buf: torch.Tensor,
     ) -> torch.Tensor:
-        prep = prepare_moe_input(inp, weights)
+        prep = prepare_input(inp, weights)
         return moe_ffn(
             inp,
             weights,
@@ -9001,8 +9040,8 @@ def test_gpu_swiglu_clamped_parity_all_formats_and_regimes(
     out_unclamped = moe_ffn(x, unclamped, ids, wts)
     assert float((actual.float() - out_unclamped.float()).abs().max().item()) > 0.5
 
-    # Verify prepare_moe_input reuse matches direct execution.
-    prep = prepare_moe_input(x, weights)
+    # Verify prepare_input reuse matches direct execution.
+    prep = prepare_input(x, weights)
     actual_prep = moe_ffn(x, weights, ids, wts, prepared_input=prep)
     torch.testing.assert_close(actual_prep, actual, rtol=1e-3, atol=1e-3)
 

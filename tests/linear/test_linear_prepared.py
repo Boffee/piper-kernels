@@ -25,10 +25,10 @@ from torch.utils._python_dispatch import TorchDispatchMode
 
 from piper_kernels.gguf import GGUFQuantizationType
 from piper_kernels.linear import (
-    PreparedLinearInput,
+    PreparedInput,
     linear_prepared,
     linear_projections,
-    prepare_linear_input,
+    prepare_input,
 )
 from piper_kernels.linear.convrot import convrot_int8_linear
 from piper_kernels.trellis import resolve_layout
@@ -231,10 +231,10 @@ def test_linear_prepared_imports_and_runs_without_triton() -> None:
     import torch.nn.functional as F
 
     from piper_kernels.linear import (
-        PreparedLinearInput,
+        PreparedInput,
         linear_prepared,
         linear_projections,
-        prepare_linear_input,
+        prepare_input,
     )
     from piper_kernels.trellis import resolve_layout
     from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
@@ -269,8 +269,8 @@ def test_linear_prepared_imports_and_runs_without_triton() -> None:
         act_quant=None,
     )
 
-    prep = prepare_linear_input(x, w_int8)
-    assert isinstance(prep, PreparedLinearInput)
+    prep = prepare_input(x, w_int8)
+    assert isinstance(prep, PreparedInput)
     assert prep.format == "convrot_int8"
     assert torch.allclose(linear_prepared(prep, w_int8), F.linear(x, w_int8), atol=1e-4, rtol=1e-4)
 
@@ -303,8 +303,8 @@ def test_dense_prepare_linear_and_projections_cpu(
     w2 = torch.randn(16, k, dtype=dtype)
     w_empty = torch.randn(0, k, dtype=dtype)
 
-    prep = prepare_linear_input(x, w1, activation_fn=activation_fn, up_first=up_first)
-    assert isinstance(prep, PreparedLinearInput)
+    prep = prepare_input(x, w1, activation_fn=activation_fn, up_first=up_first)
+    assert isinstance(prep, PreparedInput)
     assert prep.format == "dense"
     assert prep.logical_dtype is dtype
     assert prep.leading_shape == leading_shape
@@ -378,7 +378,7 @@ def test_convrot_int8_prepare_and_projections_cpu(
 
     for shape in ((2, 3, width), (0, width)):
         x = torch.randn(shape, dtype=torch.bfloat16)
-        prep = prepare_linear_input(x, w1, activation_fn=activation_fn, up_first=up_first)
+        prep = prepare_input(x, w1, activation_fn=activation_fn, up_first=up_first)
         assert prep.format == "convrot_int8"
         assert prep.data.dtype is torch.int8
         assert prep.scale is not None
@@ -416,7 +416,7 @@ def test_convrot_trellis_prepare_and_projections_cpu(
     bias = torch.randn(16, dtype=torch.float32)
     x = torch.randn(3, width, dtype=torch.bfloat16)
 
-    prep = prepare_linear_input(x, w_trellis, activation_fn=activation_fn, up_first=up_first)
+    prep = prepare_input(x, w_trellis, activation_fn=activation_fn, up_first=up_first)
     assert prep.format == "dense"
     out = linear_prepared(prep, w_trellis, bias)
     expected_act = _apply_reference_activation(x, activation_fn, up_first=up_first)
@@ -425,17 +425,17 @@ def test_convrot_trellis_prepare_and_projections_cpu(
     # Empty batch on CPU
     x_empty = torch.randn(0, width, dtype=torch.bfloat16)
     out_empty = linear_prepared(
-        prepare_linear_input(x_empty, w_trellis, activation_fn=activation_fn, up_first=up_first),
+        prepare_input(x_empty, w_trellis, activation_fn=activation_fn, up_first=up_first),
         w_trellis,
         bias,
     )
     assert out_empty.shape == (0, 16)
     assert out_empty.dtype is torch.bfloat16
 
-    # Explicit convrot_int8 PreparedLinearInput from matching dynamic ConvRotInt8Tensor also works
+    # Explicit convrot_int8 PreparedInput from matching dynamic ConvRotInt8Tensor also works
     # on CPU through the portable W8A8 reference path.
     w_int8 = ConvRotInt8Tensor.from_hp(torch.randn(16, k, dtype=torch.bfloat16), group_size=64)
-    int8_prep = prepare_linear_input(x, w_int8, activation_fn=activation_fn, up_first=up_first)
+    int8_prep = prepare_input(x, w_int8, activation_fn=activation_fn, up_first=up_first)
     assert int8_prep.format == "convrot_int8"
     out_w8a8 = linear_prepared(int8_prep, w_trellis, bias)
     assert out_w8a8.shape == (3, 16)
@@ -468,7 +468,7 @@ def test_nvfp4_prepare_and_projections_cpu(
 
     for shape in ((2, 3, width), (0, width)):
         x = torch.randn(shape, dtype=torch.bfloat16)
-        prep = prepare_linear_input(x, w1, activation_fn=activation_fn, up_first=up_first)
+        prep = prepare_input(x, w1, activation_fn=activation_fn, up_first=up_first)
         if act_quant is None:
             assert prep.format == "dense"
         else:
@@ -644,29 +644,29 @@ def test_prepare_operand_and_projection_validation_cpu() -> None:
     )
 
     with pytest.raises(TypeError, match="dense tensor"):
-        prepare_linear_input(w_int8_64, w_dense)
+        prepare_input(w_int8_64, w_dense)
     with pytest.raises(TypeError, match="does not support quantized weight type"):
-        prepare_linear_input(x, w_gguf)
+        prepare_input(x, w_gguf)
     with pytest.raises(NotImplementedError, match="transposed"):
-        prepare_linear_input(x, w_int8_64.T)
+        prepare_input(x, w_int8_64.T)
     with pytest.raises(ValueError, match="2-D"):
-        prepare_linear_input(x, torch.randn(4, 16, k, dtype=torch.bfloat16))
+        prepare_input(x, torch.randn(4, 16, k, dtype=torch.bfloat16))
     with pytest.raises(ValueError, match="non-scalar floating-point"):
-        prepare_linear_input(torch.tensor(1.0, dtype=torch.bfloat16), w_dense)
+        prepare_input(torch.tensor(1.0, dtype=torch.bfloat16), w_dense)
     with pytest.raises(ValueError, match="non-scalar floating-point"):
-        prepare_linear_input(torch.zeros(4, k, dtype=torch.int8), w_dense)
+        prepare_input(torch.zeros(4, k, dtype=torch.int8), w_dense)
     with pytest.raises(ValueError, match="features"):
-        prepare_linear_input(torch.randn(4, k + 1, dtype=torch.bfloat16), w_dense)
+        prepare_input(torch.randn(4, k + 1, dtype=torch.bfloat16), w_dense)
     with pytest.raises(ValueError, match="logical dtype"):
-        prepare_linear_input(torch.randn(4, k, dtype=torch.float32), w_int8_64)
+        prepare_input(torch.randn(4, k, dtype=torch.float32), w_int8_64)
     with pytest.raises(ValueError, match="unsupported input activation"):
-        prepare_linear_input(x, w_dense, activation_fn="relu")  # type: ignore[arg-type]
+        prepare_input(x, w_dense, activation_fn="relu")  # type: ignore[arg-type]
     with pytest.raises(TypeError, match="up_first"):
-        prepare_linear_input(x, w_dense, up_first=1)  # type: ignore[arg-type]
+        prepare_input(x, w_dense, up_first=1)  # type: ignore[arg-type]
 
     x_grad = x.detach().clone().requires_grad_(True)
     with pytest.raises(RuntimeError, match="autograd"):
-        prepare_linear_input(x_grad, w_int8_64)
+        prepare_input(x_grad, w_int8_64)
     with pytest.raises(RuntimeError, match="autograd"):
         linear_projections(
             x, [(w_int8_64, torch.randn(16, dtype=torch.float32, requires_grad=True))]
@@ -703,12 +703,12 @@ def test_linear_prepared_incompatibility_errors_cpu() -> None:
     w_nvfp4_hf = _make_nvfp4_weight(32, k, act_quant="dynamic", high_first=True)
     w_cnvfp4_dyn = _make_nvfp4_weight(32, k, act_quant="dynamic", group_size=64)
 
-    prep_dense = prepare_linear_input(x, w_dense)
-    prep_int8_64 = prepare_linear_input(x, w_int8_64)
-    prep_int8_static = prepare_linear_input(x, w_int8_static_a)
-    prep_nvfp4 = prepare_linear_input(x, w_nvfp4_dyn)
+    prep_dense = prepare_input(x, w_dense)
+    prep_int8_64 = prepare_input(x, w_int8_64)
+    prep_int8_static = prepare_input(x, w_int8_static_a)
+    prep_nvfp4 = prepare_input(x, w_nvfp4_dyn)
 
-    with pytest.raises(TypeError, match="PreparedLinearInput"):
+    with pytest.raises(TypeError, match="PreparedInput"):
         linear_prepared(x, w_dense)  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="incompatible"):
         linear_prepared(prep_int8_64, w_dense)
@@ -764,7 +764,7 @@ def test_trellis_prepared_linear_gpu_bit_exact_and_zero_redundant_prep(
     bias = torch.randn(128, device=device, dtype=torch.float32)
     x = torch.randn(rows, 256, device=device, dtype=dtype)
 
-    prep = prepare_linear_input(x, w)
+    prep = prepare_input(x, w)
     assert prep.format == "convrot_int8"
     assert prep.data.dtype is torch.int8
     assert prep.scale is not None
@@ -796,7 +796,7 @@ def test_trellis_prepared_linear_gpu_3d_and_scratch_fallback(block_size: int) ->
     )
     x = torch.randn(2, 5, in_features, device=device, dtype=torch.bfloat16)
 
-    prep = prepare_linear_input(x, w)
+    prep = prepare_input(x, w)
     assert prep.format == "convrot_int8"
     out = linear_prepared(prep, w)
     assert out.shape == (2, 5, 64)
@@ -946,7 +946,7 @@ def test_nvfp4_and_convrot_nvfp4_prepared_and_projections_gpu(
         )
     )
     _, single_nv_launches = _record_triton_launches(
-        lambda: prepare_linear_input(x, w_nv1, activation_fn=activation_fn, up_first=up_first)
+        lambda: prepare_input(x, w_nv1, activation_fn=activation_fn, up_first=up_first)
     )
     assert len(single_nv_launches) > 0
     assert len(launches) == len(single_nv_launches), (launches, single_nv_launches)
@@ -959,7 +959,7 @@ def test_nvfp4_and_convrot_nvfp4_prepared_and_projections_gpu(
         )
     )
     _, single_c_launches = _record_triton_launches(
-        lambda: prepare_linear_input(x, w_cnv1, activation_fn=activation_fn, up_first=up_first)
+        lambda: prepare_input(x, w_cnv1, activation_fn=activation_fn, up_first=up_first)
     )
     assert len(single_c_launches) > 0
     assert len(c_launches) == len(single_c_launches), (c_launches, single_c_launches)
@@ -1055,7 +1055,7 @@ def test_trellis_cuda_capability_gate(
     w = _make_trellis_weight(64, 256, block_size=256, group_size=256, device=device)
 
     mock_cuda_target(monkeypatch, capability)
-    prep = prepare_linear_input(x, w)
+    prep = prepare_input(x, w)
     assert prep.format == expected_format
 
 
@@ -1073,7 +1073,7 @@ def test_opcheck_convrot_trellis_linear_raw_and_prepared_gpu(
     )
     bias = torch.randn(64, device=device, dtype=torch.bfloat16) if with_bias else None
     x = torch.randn(16, 256, device=device, dtype=torch.bfloat16)
-    prep = prepare_linear_input(x, w)
+    prep = prepare_input(x, w)
     assert prep.format == "convrot_int8"
     assert prep.scale is not None
 
@@ -1332,7 +1332,7 @@ def test_scale_alias_compatibility_on_meta_and_fake_tensor(mode: str) -> None:
             act_per_tensor_scale=base[1],
         )
         x = torch.empty(4, 64, dtype=torch.bfloat16, device="meta")
-        prep = prepare_linear_input(x, w1)
+        prep = prepare_input(x, w1)
         out = linear_prepared(prep, w2)
         assert out.shape == (4, 16)
         with pytest.raises(ValueError, match="incompatible"):
@@ -1363,7 +1363,7 @@ def test_scale_alias_compatibility_on_meta_and_fake_tensor(mode: str) -> None:
             act_per_tensor_scale=base[1],
         )
         x = torch.empty(4, 64, dtype=torch.bfloat16, device="cuda")
-        prep = prepare_linear_input(x, w1)
+        prep = prepare_input(x, w1)
         out = linear_prepared(prep, w2)
         assert out.shape == (4, 16)
         with pytest.raises(ValueError, match="incompatible"):
@@ -1392,11 +1392,11 @@ def test_torch_compile_preserves_scale_alias_reuse_and_guards_soundness_gpu() ->
         act_per_tensor_scale=distinct_scale,
     )
 
-    # 1. Explicit prepare_linear_input + linear_prepared across aliased scale views under compile.
+    # 1. Explicit prepare_input + linear_prepared across aliased scale views under compile.
     counter = CompileCounterWithBackend("inductor")
 
     def reuse_fn(inp: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        prep = prepare_linear_input(inp, w1)
+        prep = prepare_input(inp, w1)
         return linear_prepared(prep, w1), linear_prepared(prep, w2)
 
     compiled_reuse = torch.compile(reuse_fn, backend=counter, fullgraph=True, dynamic=True)
@@ -1425,7 +1425,7 @@ def test_torch_compile_preserves_scale_alias_reuse_and_guards_soundness_gpu() ->
     def arg_reuse_fn(
         inp: torch.Tensor, wa: ConvRotInt8Tensor, wb: ConvRotInt8Tensor
     ) -> torch.Tensor:
-        prep = prepare_linear_input(inp, wa)
+        prep = prepare_input(inp, wa)
         return linear_prepared(prep, wb)
 
     assert torch.equal(arg_reuse_fn(x_test, w1, w2), F.linear(x_test, w2))
@@ -1452,7 +1452,7 @@ def test_torch_compile_preserves_nvfp4_scale_alias_reuse_gpu() -> None:
 
     @torch.compile(fullgraph=True, dynamic=True)
     def fn(inp: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        prep = prepare_linear_input(inp, w1)
+        prep = prepare_input(inp, w1)
         return linear_prepared(prep, w1), linear_prepared(prep, w2)
 
     for rows in (3, 8, 16):
@@ -1470,10 +1470,289 @@ def test_torch_compile_dense_nn_parameter_fullgraph() -> None:
 
     @torch.compile(fullgraph=True, backend="eager")
     def fn(inp: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor) -> torch.Tensor:
-        prep = prepare_linear_input(inp, weight)
+        prep = prepare_input(inp, weight)
         y1 = linear_prepared(prep, weight, bias)
         (y2,) = linear_projections(inp, [(weight, bias)])
         return y1 + y2
 
     expected = 2.0 * F.linear(x, w, b)
     torch.testing.assert_close(fn(x, w, b), expected)
+
+
+def test_unified_prepare_input_shared_across_linear_ffn_and_moe_cpu() -> None:
+    from piper_kernels.ffn import ffn  # noqa: PLC0415
+    from piper_kernels.moe import MoEWeights, moe_ffn  # noqa: PLC0415
+
+    torch.manual_seed(105)
+    hidden, inter, slots = 64, 64, 3
+    w_router = ConvRotInt8Tensor.from_hp(
+        torch.randn(slots, hidden, dtype=torch.bfloat16) * 0.1, group_size=64
+    )
+    w_shared_gu = ConvRotInt8Tensor.from_hp(
+        torch.randn(2 * inter, hidden, dtype=torch.bfloat16) * 0.1, group_size=64
+    )
+    w_shared_down = ConvRotInt8Tensor.from_hp(
+        torch.randn(hidden, inter, dtype=torch.bfloat16) * 0.1, group_size=64
+    )
+    moe_weights = MoEWeights.from_hp(
+        torch.randn(slots, 2 * inter, hidden, dtype=torch.bfloat16) * 0.1,
+        torch.randn(slots, hidden, inter, dtype=torch.bfloat16) * 0.1,
+        weight_format="convrot_int8",
+        group_size=64,
+    )
+
+    for shape in ((2, hidden), (2, 3, hidden)):
+        x = torch.randn(shape, dtype=torch.bfloat16) * 0.25
+        topk_ids = torch.randint(0, slots, (*shape[:-1], 2), dtype=torch.int64)
+        topk_weights = torch.full((*shape[:-1], 2), 0.5, dtype=torch.bfloat16)
+
+        prep = prepare_input(x, moe_weights)
+        assert isinstance(prep, PreparedInput)
+        assert prep.format == "convrot_int8"
+        assert prep.data.shape == shape
+        assert prep.scale is not None
+        assert prep.scale.shape == shape[:-1]
+
+        router_out = linear_prepared(prep, w_router)
+        shared_out = ffn(x, w_shared_gu, w_shared_down, prepared_input=prep)
+        routed_out = moe_ffn(x, moe_weights, topk_ids, topk_weights, prepared_input=prep)
+
+        assert torch.equal(router_out, F.linear(x, w_router))
+        assert torch.equal(shared_out, ffn(x, w_shared_gu, w_shared_down))
+        assert torch.equal(routed_out, moe_ffn(x, moe_weights, topk_ids, topk_weights))
+
+    # Validation boundaries between MoE and linear/FFN preparation contracts.
+    x2d = torch.randn(2, hidden, dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="activation_fn"):
+        prepare_input(x2d, moe_weights, activation_fn="swiglu")
+    with pytest.raises(ValueError, match="up_first"):
+        prepare_input(x2d, moe_weights, up_first=True)
+
+    # convrot_rotated snapshot is valid for MoE but rejected by linear_prepared and ffn.
+    cnv_moe = MoEWeights.from_hp(
+        torch.randn(slots, 2 * inter, hidden, dtype=torch.bfloat16) * 0.1,
+        torch.randn(slots, hidden, inter, dtype=torch.bfloat16) * 0.1,
+        weight_format="convrot_nvfp4_w4a16",
+        group_size=64,
+    )
+    rot_prep = prepare_input(x2d, cnv_moe)
+    assert rot_prep.format == "convrot_rotated"
+    assert rot_prep.scale is None
+    with pytest.raises(ValueError, match="incompatible"):
+        linear_prepared(rot_prep, w_router)
+    with pytest.raises(ValueError, match="incompatible"):
+        ffn(x2d, w_shared_gu, w_shared_down, prepared_input=rot_prep)
+
+    # Static-scaled ConvRot INT8 PreparedInput is rejected by dynamic-only MoE.
+    w_static = ConvRotInt8Tensor.from_hp(
+        torch.randn(slots, hidden, dtype=torch.bfloat16) * 0.1,
+        group_size=64,
+        act_per_tensor_scale=torch.tensor(0.25, dtype=torch.float32),
+    )
+    static_prep = prepare_input(x2d, w_static)
+    ids2d = torch.zeros((2, 1), dtype=torch.int64)
+    wts2d = torch.ones((2, 1), dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="prepared_input"):
+        moe_ffn(x2d, moe_weights, ids2d, wts2d, prepared_input=static_prep)
+
+
+def _make_shared_moe_block_weights(
+    moe_kind: str,
+    *,
+    hidden: int,
+    inter: int,
+    slots: int,
+    device: torch.device,
+) -> tuple[ConvRotInt8Tensor, torch.Tensor, torch.Tensor, object]:
+    from piper_kernels.moe import MoEWeights  # noqa: PLC0415
+
+    w_router = ConvRotInt8Tensor.from_hp(
+        torch.randn(slots, hidden, dtype=torch.bfloat16) * 0.05, group_size=256
+    ).to(device)
+    if moe_kind == "convrot_int8":
+        w_shared_gu: torch.Tensor = ConvRotInt8Tensor.from_hp(
+            torch.randn(2 * inter, hidden, dtype=torch.bfloat16) * 0.05, group_size=256
+        ).to(device)
+        w_shared_down: torch.Tensor = ConvRotInt8Tensor.from_hp(
+            torch.randn(hidden, inter, dtype=torch.bfloat16) * 0.05, group_size=256
+        ).to(device)
+        moe_weights = MoEWeights.from_hp(
+            torch.randn(slots, 2 * inter, hidden, device=device, dtype=torch.bfloat16) * 0.05,
+            torch.randn(slots, hidden, inter, device=device, dtype=torch.bfloat16) * 0.05,
+            weight_format="convrot_int8",
+            group_size=256,
+        )
+        return w_router, w_shared_gu, w_shared_down, moe_weights
+
+    w_shared_gu = _make_trellis_weight(
+        2 * inter, hidden, block_size=256, group_size=256, device=device, seed=31
+    )
+    w_shared_down = _make_trellis_weight(
+        hidden, inter, block_size=256, group_size=256, device=device, seed=32
+    )
+    bpb = resolve_layout(256, 4.0).bytes_per_block
+    moe_weights = MoEWeights.from_quantized(
+        torch.randint(0, 256, (slots, 2 * inter, 1, bpb), device=device, dtype=torch.uint8),
+        torch.full((slots, 2 * inter), 0.02, device=device, dtype=torch.float32),
+        torch.randint(0, 256, (slots, hidden, 1, bpb), device=device, dtype=torch.uint8),
+        torch.full((slots, hidden), 0.02, device=device, dtype=torch.float32),
+        logical_dtype=torch.bfloat16,
+        group_size=256,
+        gate_up_block_scales=torch.randint(
+            1, 64, (slots, 2 * inter, 1), device=device, dtype=torch.uint8
+        ),
+        down_block_scales=torch.randint(
+            1, 64, (slots, hidden, 1), device=device, dtype=torch.uint8
+        ),
+        gate_up_block_size=256,
+        down_block_size=256,
+    )
+    return w_router, w_shared_gu, w_shared_down, moe_weights
+
+
+def _assert_shared_moe_block_compile_and_cudagraph(
+    x: torch.Tensor,
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    w_router: ConvRotInt8Tensor,
+    w_shared_gu: torch.Tensor,
+    w_shared_down: torch.Tensor,
+    moe_weights: object,
+    *,
+    slots: int,
+) -> None:
+    from piper_kernels.ffn import ffn  # noqa: PLC0415
+    from piper_kernels.moe import MoEWeights, moe_ffn  # noqa: PLC0415
+
+    assert isinstance(moe_weights, MoEWeights)
+    hidden = x.shape[-1]
+    device = x.device
+
+    @torch.compile(fullgraph=True, dynamic=True)
+    def compiled_block(
+        inp: torch.Tensor, ids: torch.Tensor, wts: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        p = prepare_input(inp, moe_weights)
+        r = linear_prepared(p, w_router)
+        shared = ffn(inp, w_shared_gu, w_shared_down, prepared_input=p)
+        routed = moe_ffn(inp, moe_weights, ids, wts, prepared_input=p)
+        return r, (shared.float() + routed.float()).to(inp.dtype)
+
+    for rows in (3, 7):
+        xi = torch.randn(rows, hidden, device=device, dtype=torch.bfloat16) * 0.25
+        ids_i = torch.randint(0, slots, (rows, 2), device=device, dtype=torch.int64)
+        wts_i = torch.full((rows, 2), 0.5, device=device, dtype=torch.bfloat16)
+        r_c, y_c = compiled_block(xi, ids_i, wts_i)
+        assert torch.equal(r_c, F.linear(xi, w_router))
+        ref_y = (
+            ffn(xi, w_shared_gu, w_shared_down).float()
+            + moe_ffn(xi, moe_weights, ids_i, wts_i).float()
+        ).to(xi.dtype)
+        torch.testing.assert_close(y_c, ref_y, rtol=1e-2, atol=1e-2)
+
+    static_x = x.clone()
+    static_ids = topk_ids.clone()
+    static_wts = topk_weights.clone()
+    static_out = torch.empty_like(static_x)
+    graph = torch.cuda.CUDAGraph()
+    torch.cuda.synchronize()
+    with torch.cuda.graph(graph):
+        p_g = prepare_input(static_x, moe_weights)
+        ffn(static_x, w_shared_gu, w_shared_down, out=static_out, prepared_input=p_g)
+        moe_ffn(
+            static_x,
+            moe_weights,
+            static_ids,
+            static_wts,
+            out=static_out,
+            accumulate=True,
+            prepared_input=p_g,
+        )
+    static_x.copy_(torch.randn_like(static_x) * 0.25)
+    graph.replay()
+    torch.cuda.synchronize()
+    expected_g = ffn(static_x, w_shared_gu, w_shared_down)
+    expected_g = moe_ffn(
+        static_x, moe_weights, static_ids, static_wts, out=expected_g, accumulate=True
+    )
+    assert torch.equal(static_out, expected_g)
+
+
+@_trellis_w8a8
+@pytest.mark.parametrize("moe_kind", ["convrot_int8", "convrot_trellis"])
+def test_unified_prepare_input_shared_across_linear_ffn_and_moe_gpu(moe_kind: str) -> None:
+    from piper_kernels.ffn import ffn  # noqa: PLC0415
+    from piper_kernels.moe import MoEWeights, moe_ffn  # noqa: PLC0415
+
+    torch.manual_seed(106)
+    device = torch.device("cuda")
+    hidden, inter, slots = 256, 256, 4
+    w_router, w_shared_gu, w_shared_down, moe_weights_obj = _make_shared_moe_block_weights(
+        moe_kind, hidden=hidden, inter=inter, slots=slots, device=device
+    )
+    assert isinstance(moe_weights_obj, MoEWeights)
+    moe_weights = moe_weights_obj
+
+    x = torch.randn(4, hidden, device=device, dtype=torch.bfloat16) * 0.25
+    topk_ids = torch.randint(0, slots, (4, 2), device=device, dtype=torch.int64)
+    topk_weights = torch.full((4, 2), 0.5, device=device, dtype=torch.bfloat16)
+
+    # Warm up Triton compilation before measuring launch counts.
+    prep = prepare_input(x, moe_weights)
+    assert prep.format == "convrot_int8"
+    _ = linear_prepared(prep, w_router)
+    _ = ffn(x, w_shared_gu, w_shared_down)
+    _ = ffn(x, w_shared_gu, w_shared_down, prepared_input=prep)
+    _ = moe_ffn(x, moe_weights, topk_ids, topk_weights)
+    _ = moe_ffn(x, moe_weights, topk_ids, topk_weights, prepared_input=prep)
+
+    def _count_preps(fn: Callable[[], _T]) -> tuple[_T, int]:
+        out, launches = _record_triton_launches(fn)
+        return out, len([name for name in launches if _is_int8_prep_kernel(name)])
+
+    p, prep_count = _count_preps(lambda: prepare_input(x, moe_weights))
+    assert prep_count == 1
+    router_out, router_preps = _count_preps(lambda: linear_prepared(p, w_router))
+    assert router_preps == 0
+    expected_shared, ffn_direct_preps = _count_preps(lambda: ffn(x, w_shared_gu, w_shared_down))
+    shared_out, ffn_reused_preps = _count_preps(
+        lambda: ffn(x, w_shared_gu, w_shared_down, prepared_input=p)
+    )
+    assert ffn_reused_preps == ffn_direct_preps - 1
+    expected_block, moe_direct_preps = _count_preps(
+        lambda: moe_ffn(
+            x,
+            moe_weights,
+            topk_ids,
+            topk_weights,
+            out=expected_shared.clone(),
+            accumulate=True,
+        )
+    )
+    block_out, moe_reused_preps = _count_preps(
+        lambda: moe_ffn(
+            x,
+            moe_weights,
+            topk_ids,
+            topk_weights,
+            out=shared_out.clone(),
+            accumulate=True,
+            prepared_input=p,
+        )
+    )
+    assert moe_reused_preps == moe_direct_preps - 1
+
+    assert torch.equal(router_out, F.linear(x, w_router))
+    assert torch.equal(shared_out, expected_shared)
+    assert torch.equal(block_out, expected_block)
+
+    _assert_shared_moe_block_compile_and_cudagraph(
+        x,
+        topk_ids,
+        topk_weights,
+        w_router,
+        w_shared_gu,
+        w_shared_down,
+        moe_weights,
+        slots=slots,
+    )

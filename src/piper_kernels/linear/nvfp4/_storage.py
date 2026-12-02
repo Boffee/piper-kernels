@@ -1,11 +1,41 @@
-"""Allocation of prepared NVFP4 activation storage."""
+"""Allocation and chunk slicing of prepared NVFP4 activation storage."""
 
 from typing import cast
 
 import torch
 
 from piper_kernels._input_activations import input_activation_width
-from piper_kernels.weights.nvfp4._layout import has_scale_padding, qdata_shape, scale_shape
+from piper_kernels.weights.nvfp4._layout import (
+    BLOCK_SIZE,
+    SCALE_COLUMN_TILE,
+    SCALE_ROW_TILE,
+    has_scale_padding,
+    qdata_shape,
+    scale_shape,
+)
+
+_SCALE_ELEMENTS_PER_TILE = SCALE_ROW_TILE * SCALE_COLUMN_TILE // BLOCK_SIZE
+
+
+def prepared_input_chunk(
+    input_qdata: torch.Tensor,
+    scale: torch.Tensor,
+    row_start: int,
+    row_end: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return aligned packed-data and swizzled-scale views for one row chunk."""
+    rows = input_qdata.shape[0]
+    input_features = 2 * input_qdata.shape[1]
+    if not 0 <= row_start < row_end <= rows:
+        raise ValueError("NVFP4 projection chunk is outside the prepared input")
+    if row_start % SCALE_ROW_TILE or (row_end != rows and row_end % SCALE_ROW_TILE):
+        raise ValueError("NVFP4 projection chunks must align to 128-row scale blocks")
+    column_blocks = (input_features + SCALE_COLUMN_TILE - 1) // SCALE_COLUMN_TILE
+    elements_per_row_block = column_blocks * _SCALE_ELEMENTS_PER_TILE
+    start = row_start // SCALE_ROW_TILE * elements_per_row_block
+    end_block = (row_end + SCALE_ROW_TILE - 1) // SCALE_ROW_TILE
+    end = end_block * elements_per_row_block
+    return input_qdata[row_start:row_end], scale.flatten()[start:end]
 
 
 def prepared_input_metadata(

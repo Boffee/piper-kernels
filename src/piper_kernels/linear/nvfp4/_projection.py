@@ -9,34 +9,13 @@ import torch
 from piper_kernels.weights.nvfp4 import _layout
 
 from . import triton as triton_backend
+from ._storage import prepared_input_chunk
 
-_SCALE_ELEMENTS_PER_TILE = _layout.SCALE_ROW_TILE * _layout.SCALE_COLUMN_TILE // _layout.BLOCK_SIZE
 _BLOCKWISE_RECIPE = torch.nn.functional.ScalingType.BlockWise1x16.value
 _TENSORWISE_RECIPE = torch.nn.functional.ScalingType.TensorWise.value
 _SCALE_SWIZZLE = torch.nn.functional.SwizzleType.SWIZZLE_32_4_4.value
 _NO_SWIZZLE = torch.nn.functional.SwizzleType.NO_SWIZZLE.value
 _FP32_WORKSPACE_BYTES = 32 * 1024 * 1024
-
-
-def prepared_input_chunk(
-    input_qdata: torch.Tensor,
-    scale: torch.Tensor,
-    row_start: int,
-    row_end: int,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Return aligned packed-data and swizzled-scale views for one row chunk."""
-    rows = input_qdata.shape[0]
-    input_features = 2 * input_qdata.shape[1]
-    if not 0 <= row_start < row_end <= rows:
-        raise ValueError("NVFP4 projection chunk is outside the prepared input")
-    if row_start % _layout.SCALE_ROW_TILE or (row_end != rows and row_end % _layout.SCALE_ROW_TILE):
-        raise ValueError("NVFP4 projection chunks must align to 128-row scale blocks")
-    column_blocks = (input_features + _layout.SCALE_COLUMN_TILE - 1) // _layout.SCALE_COLUMN_TILE
-    elements_per_row_block = column_blocks * _SCALE_ELEMENTS_PER_TILE
-    start = row_start // _layout.SCALE_ROW_TILE * elements_per_row_block
-    end_block = (row_end + _layout.SCALE_ROW_TILE - 1) // _layout.SCALE_ROW_TILE
-    end = end_block * elements_per_row_block
-    return input_qdata[row_start:row_end], scale.flatten()[start:end]
 
 
 def _projection_chunk(
