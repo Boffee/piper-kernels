@@ -32,7 +32,6 @@ from ._routing import (
     packed_routes_from_sequences,
     packed_routes_from_summaries,
 )
-from .reference import reference_sparse_piper_attention
 
 
 class SparsePiperAttention(torch.nn.Module):
@@ -253,6 +252,11 @@ def _run_sparse_piper_attention(  # noqa: PLR0913
 ) -> torch.Tensor:
     """Execute validated sparse routing outside Dynamo tracing."""
     backend = _backend.select_attention_backend(query)
+    if backend is None:
+        raise ValueError(
+            "Sparse Piper Attention requires a supported NVIDIA SM80+ or AMD RDNA4 GPU, "
+            f"got {query.device}"
+        )
     sparse_key_rows = sparse_key_blocks * _BLOCK_ROWS
     query_head_major = query.transpose(1, 2)
     key_head_major = key.transpose(1, 2)
@@ -265,11 +269,9 @@ def _run_sparse_piper_attention(  # noqa: PLR0913
         )
     # Take min/max routing summaries from the Q/K quantization pass
     # unless this call keeps every block, which needs no summaries at all.
-    fuse_summaries = (
-        backend is not None
-        and not layout.keeps_all_blocks(sparse_key_blocks)
-        and _backend.use_fused_operand_preparation(query_head_major, key_head_major, routing_mode)
-    )
+    fuse_summaries = not layout.keeps_all_blocks(
+        sparse_key_blocks
+    ) and _backend.use_fused_operand_preparation(query_head_major, key_head_major, routing_mode)
     if not fuse_summaries:
         routes = packed_routes_from_sequences(
             query_head_major,
@@ -277,21 +279,10 @@ def _run_sparse_piper_attention(  # noqa: PLR0913
             layout,
             routing_mode,
             block_lengths,
-            skip_dense_routing=backend is not None and backend.skip_dense_routing,
+            skip_dense_routing=backend.skip_dense_routing,
             force_tile_mask=force_tile_mask,
             validate=False,
         )
-        if backend is None:
-            return reference_sparse_piper_attention(
-                query,
-                key,
-                value,
-                routes,
-                sparse_key_blocks=sparse_key_blocks,
-                scale=scale,
-                block_lengths=block_lengths,
-                sparse_query_blocks=sparse_query_blocks,
-            )
         value_head_major = value.transpose(1, 2)
         output = torch.empty_like(query, memory_format=torch.contiguous_format)
         prepared = backend.prepare(
@@ -309,7 +300,6 @@ def _run_sparse_piper_attention(  # noqa: PLR0913
             bind=backend.bind_context,
         )
     else:
-        assert backend is not None
         operands = backend.prepare(
             query_head_major,
             scale,
@@ -401,4 +391,9 @@ def _sparse_piper_attention_op_fake(
     _force_tile_counts: torch.Tensor | None = None,
 ) -> torch.Tensor:
     validate_routing_mode(routing_mode)
+    if query.device.type not in ("cuda", "meta"):
+        raise ValueError(
+            "Sparse Piper Attention requires a supported NVIDIA SM80+ or AMD RDNA4 GPU, "
+            f"got {query.device}"
+        )
     return torch.empty_like(query, memory_format=torch.contiguous_format)

@@ -7,7 +7,9 @@ import torch
 
 from piper_kernels._triton.targets import GFX120X_ARCHITECTURES, AcceleratorTarget
 
+from ._amd.gluon import run_attention as amd_attention
 from ._nvidia import policy as nvidia_policy
+from ._nvidia.triton import _run_piper_attention as nvidia_attention
 
 
 class AttentionImplementation(Protocol):
@@ -25,21 +27,6 @@ class AttentionImplementation(Protocol):
         window_right: int | None = None,
         return_lse: bool = False,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]: ...
-
-
-try:
-    from ._nvidia.triton import _run_piper_attention as nvidia_attention
-except ModuleNotFoundError as error:
-    if error.name != "triton":
-        raise
-    nvidia_attention = None
-
-try:
-    from ._amd.gluon import run_attention as amd_attention
-except ModuleNotFoundError as error:
-    if error.name != "triton":
-        raise
-    amd_attention = None
 
 
 def supports_amd_target(target: AcceleratorTarget) -> bool:
@@ -84,7 +71,7 @@ def validate_prefill_backend(
 
 
 def select_backend(target: AcceleratorTarget) -> AttentionImplementation | None:
-    """Return a native implementation or preserve the portable fallback."""
+    """Return the native implementation for ``target``, or ``None`` when unsupported."""
     if nvidia_policy.supports_target(target):
         return nvidia_attention
     if supports_amd_target(target):

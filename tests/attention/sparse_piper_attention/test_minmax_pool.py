@@ -2,6 +2,7 @@
 
 import pytest
 import torch
+from _accelerators import sparse_piper_native_available
 
 from piper_kernels import (
     SparsePiperAttention,
@@ -19,13 +20,21 @@ from piper_kernels.attention.sparse_piper_attention._routing import (
     packed_routes_from_summaries,
     sequence_block_summaries,
 )
+from piper_kernels.attention.sparse_piper_attention.reference import (
+    reference_sparse_piper_attention,
+)
 
 
+@pytest.mark.gpu
+@pytest.mark.skipif(
+    not sparse_piper_native_available(64),
+    reason="requires a native sparse-attention backend",
+)
 def test_exact_score_ties_prefer_lower_key_index() -> None:
-    query = torch.zeros((1, 5 * 64, 1, 64), dtype=torch.bfloat16)
+    query = torch.zeros((1, 5 * 64, 1, 64), dtype=torch.bfloat16, device="cuda")
     key = torch.zeros_like(query)
     value = (
-        torch.arange(5, dtype=torch.bfloat16)
+        torch.arange(5, dtype=torch.bfloat16, device="cuda")
         .repeat_interleave(64)[None, :, None, None]
         .expand_as(query)
         .contiguous()
@@ -34,7 +43,7 @@ def test_exact_score_ties_prefer_lower_key_index() -> None:
         query, key, value, sparse_key_blocks=4, sparse_query_blocks=2, scale=1e-4
     )
     expected = torch.full((2 * 64,), 5.0 / 3.0)
-    torch.testing.assert_close(actual[0, : 2 * 64, 0, 0].float(), expected, atol=0.05, rtol=0)
+    torch.testing.assert_close(actual[0, : 2 * 64, 0, 0].float().cpu(), expected, atol=0.05, rtol=0)
 
 
 @pytest.mark.parametrize("padded", [False, True])
@@ -270,7 +279,14 @@ def test_native_packed_routes_match_the_portable_exact_policy(
     value = torch.randn_like(key)
     attention = SparsePiperAttention((1 / 4, 3 / 4, 1.0), routing="minmax")
 
-    expected = attention(query, key, value, sparse_key_blocks=4)
+    expected = reference_sparse_piper_attention(
+        query,
+        key,
+        value,
+        head_keep_ratios=(1 / 4, 3 / 4, 1.0),
+        sparse_key_blocks=4,
+        routing="minmax",
+    )
     actual = attention(query.cuda(), key.cuda(), value.cuda(), sparse_key_blocks=4)
     torch.testing.assert_close(actual.cpu().float(), expected.float(), atol=0.05, rtol=0.02)
 

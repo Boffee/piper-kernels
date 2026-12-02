@@ -3,13 +3,13 @@
 from typing import Literal, overload
 
 import torch
+from torch._guards import detect_fake_mode
 
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels._validation import validate_nonnegative_int
 from piper_kernels.attention._validation import validate_attention_inputs
 
 from . import _backend
-from .reference import reference_piper_attention
 
 _INT64_MAX = (1 << 63) - 1
 
@@ -50,7 +50,10 @@ def _triton_piper_attention(
     eff_left, eff_right = _decode_op_window(window_left, window_right)
     backend = _backend.select_backend(AcceleratorTarget.from_device(query.device))
     if backend is None:
-        raise RuntimeError(f"native Piper Attention is unavailable on {query.device}")
+        raise ValueError(
+            f"Piper Attention requires a supported NVIDIA SM8x/SM12x or AMD RDNA4 GPU, "
+            f"got {query.device}"
+        )
     result = backend(
         query,
         key,
@@ -130,10 +133,6 @@ def _validate_inputs(
         )
     )
     return converted_scale, resolved_left, resolved_right
-
-
-def _supports_triton(target: AcceleratorTarget) -> bool:
-    return _backend.select_backend(target) is not None
 
 
 @overload
@@ -219,10 +218,10 @@ def piper_attention(
     K and V are centered independently per 1024-token chunk across all modes,
     making KV preparation token-sharding friendly across 1024-token shard
     boundaries while eliminating global cross-token reductions.
-    Native backends cover NVIDIA SM8x/SM12x and AMD RDNA4 (gfx1200/gfx1201)
-    with the required backend installed. Other configurations use a slower
-    reference for the same quantized algorithm, not exact floating-point SDPA.
-    Cross-backend bitwise equality is not promised.
+    Native backends cover NVIDIA SM8x/SM12x and AMD RDNA4 (gfx1200/gfx1201).
+    CPU and unsupported GPU devices raise ``ValueError`` (``meta`` and CUDA
+    ``FakeTensorMode`` shape tracing remain supported). Cross-backend bitwise
+    equality is not promised.
     """
     converted_scale, resolved_left, resolved_right = _validate_inputs(
         query,
@@ -234,29 +233,35 @@ def piper_attention(
         window_right,
         return_lse,
     )
-    target = AcceleratorTarget.from_device(query.device)
-    if _supports_triton(target):
-        output, lse = _triton_piper_attention(
-            query,
-            key,
-            value,
-            converted_scale,
-            is_causal,
-            resolved_left,
-            resolved_right,
-            return_lse,
+    if query.device.type != "meta":
+        is_compiling = torch.compiler.is_compiling()
+        is_standalone_fake = (not is_compiling) and (
+            detect_fake_mode((query, key, value)) is not None
         )
-        return (output, lse) if return_lse else output
-    return reference_piper_attention(
+        if is_standalone_fake:
+            if query.device.type != "cuda":
+                raise ValueError(
+                    "Piper Attention requires a supported NVIDIA SM8x/SM12x or AMD RDNA4 GPU, "
+                    f"got {query.device}"
+                )
+        else:
+            target = AcceleratorTarget.from_device(query.device)
+            if _backend.select_backend(target) is None:
+                raise ValueError(
+                    "Piper Attention requires a supported NVIDIA SM8x/SM12x or AMD RDNA4 GPU, "
+                    f"got {query.device}"
+                )
+    output, lse = _triton_piper_attention(
         query,
         key,
         value,
         converted_scale,
         is_causal,
-        window_left=window_left,
-        window_right=window_right,
-        return_lse=return_lse,
+        resolved_left,
+        resolved_right,
+        return_lse,
     )
+    return (output, lse) if return_lse else output
 
 
 __all__ = ["piper_attention"]

@@ -37,19 +37,25 @@ def test_package_root_exports_attention(name: str, attention) -> None:
     ],
     ids=["piper", "sage"],
 )
-def test_public_api_uses_portable_reference_on_cpu(attention, reference) -> None:
+def test_public_api_rejects_cpu_and_supports_meta(attention, reference) -> None:
     torch.manual_seed(50)
     query = torch.randn(1, 1, 9, 64, dtype=torch.float16)
     key = torch.randn(1, 1, 11, 64, dtype=torch.float16)
     value = torch.randn_like(key)
 
-    with torch.no_grad():
-        output = attention(query, key, value, scale=0.2)
+    with torch.no_grad(), pytest.raises(ValueError, match="requires a supported"):
+        attention(query, key, value, scale=0.2)
 
-    assert output.shape == query.shape
-    assert output.dtype is query.dtype
     expected = reference(query, key, value, scale=0.2, is_causal=False)
-    torch.testing.assert_close(output, expected, atol=0, rtol=0)
+    assert expected.shape == query.shape
+    assert expected.dtype is query.dtype
+
+    meta_q = torch.empty_like(query, device="meta")
+    meta_k = torch.empty_like(key, device="meta")
+    meta_out = attention(meta_q, meta_k, meta_k, scale=0.2)
+    assert meta_out.device.type == "meta"
+    assert meta_out.shape == query.shape
+    assert meta_out.dtype is query.dtype
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.int8])

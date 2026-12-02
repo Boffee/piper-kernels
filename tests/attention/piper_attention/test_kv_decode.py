@@ -141,6 +141,7 @@ def _populate_test_pool(
     device: torch.device,
     dtype: torch.dtype,
     seed: int,
+    use_reference: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     torch.manual_seed(seed)
     kv_heads = int(pool.kv_heads)
@@ -149,8 +150,54 @@ def _populate_test_pool(
     keys = torch.randn((num_new, kv_heads, KV_CHUNK_TOKENS, head_dim), device=device, dtype=dtype)
     vals = torch.randn((num_new, kv_heads, KV_CHUNK_TOKENS, head_dim), device=device, dtype=dtype)
     slot_tensor = torch.tensor(slot_ids, device=device, dtype=torch.int32)
-    freeze_kv_chunks_(keys, vals, pool, slot_tensor)
+    if use_reference:
+        freeze_kv_chunks_reference(
+            keys,
+            vals,
+            pool.key_int8,
+            pool.key_scale,
+            pool.key_center,
+            pool.value_int8,
+            pool.value_scale,
+            pool.value_mean,
+            slot_tensor,
+        )
+    else:
+        freeze_kv_chunks_(keys, vals, pool, slot_tensor)
     return keys, vals
+
+
+def _reference_decode(
+    query: torch.Tensor,
+    pool: PiperKVChunkPool,
+    chunk_to_slot: torch.Tensor | None,
+    num_chunks: torch.Tensor,
+    *,
+    tail_key: torch.Tensor | None = None,
+    tail_value: torch.Tensor | None = None,
+    tail_len: torch.Tensor | None = None,
+    scale: float | None = None,
+    is_causal: bool = True,
+    pack_wmma: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    resolved_scale = query.shape[-1] ** -0.5 if scale is None else scale
+    return piper_attention_decode_reference(
+        query,
+        pool.key_int8,
+        pool.key_scale,
+        pool.key_center,
+        pool.value_int8,
+        pool.value_scale,
+        pool.value_mean,
+        chunk_to_slot,
+        num_chunks,
+        tail_key=tail_key,
+        tail_value=tail_value,
+        tail_len=tail_len,
+        scale=resolved_scale,
+        is_causal=is_causal,
+        pack_wmma=pack_wmma,
+    )
 
 
 def _make_sentinel_tail(
@@ -369,36 +416,30 @@ def test_real_scalar_validation_contracts() -> None:
         )(q_full[..., :64])
     assert "OverflowError" not in str(exc_info.value)
     torch._dynamo.reset()
-    tk_f = torch.ones((2, 2, 2, 64), dtype=torch.bfloat16)
-    tk_f[:, :, 1] = 2.0
+    meta_pool = PiperKVChunkPool.empty(2, 2, 64, device="meta")
+    meta_q = torch.empty((2, 4, 3, 64), device="meta", dtype=torch.bfloat16)
+    meta_c2s = torch.empty((2, 2), device="meta", dtype=torch.int32)
+    meta_nc = torch.empty((2,), device="meta", dtype=torch.int32)
+    meta_tk = torch.empty((2, 2, 2, 64), device="meta", dtype=torch.bfloat16)
     comp_frac_o, comp_frac_l = torch.compile(
         lambda x: piper_attention_decode(
             x,
-            pool,
-            c2s,
-            c2s.new_tensor([0, 0]),
-            tail_key=tk_f,
-            tail_value=tk_f,
-            tail_len=c2s.new_tensor([2, 2]),
+            meta_pool,
+            meta_c2s,
+            meta_nc,
+            tail_key=meta_tk,
+            tail_value=meta_tk,
+            tail_len=meta_nc,
             scale=fractions.Fraction(1, 2),  # type: ignore[arg-type]
             return_lse=True,
         ),
         backend="aot_eager",
         fullgraph=True,
-    )(q_full[..., :64])
-    ref_frac_o, ref_frac_l = piper_attention_decode(
-        q_full[..., :64],
-        pool,
-        c2s,
-        c2s.new_tensor([0, 0]),
-        tail_key=tk_f,
-        tail_value=tk_f,
-        tail_len=c2s.new_tensor([2, 2]),
-        scale=0.5,
-        return_lse=True,
-    )
-    torch.testing.assert_close(comp_frac_o, ref_frac_o, atol=0.0, rtol=0.0)
-    torch.testing.assert_close(comp_frac_l, ref_frac_l, atol=0.0, rtol=0.0)
+    )(meta_q)
+    assert comp_frac_o.is_meta
+    assert comp_frac_o.shape == meta_q.shape
+    assert comp_frac_l.is_meta
+    assert comp_frac_l.shape == (2, 4, 3)
 
     try:
         import numpy as np  # noqa: PLC0415 - skipped when running without NumPy
@@ -591,7 +632,6 @@ def test_functorch_compiled_ad_and_torch_function_mode() -> None:
     q = torch.randn((2, 4, 3, 64), dtype=torch.bfloat16)
     c2s = torch.tensor([[0, 1], [1, -1]], dtype=torch.int32)
     nc = torch.tensor([2, 1], dtype=torch.int32)
-    q_grad = q.clone().requires_grad_(True)
 
     with pytest.raises(RuntimeError, match="autograd"):
         torch.func.vjp(lambda q_in: piper_attention_decode(q_in, pool, c2s, nc), q)
@@ -652,8 +692,12 @@ def test_functorch_compiled_ad_and_torch_function_mode() -> None:
                 args = (self.swap_q, *args[1:])
             return func(*args, **(kwargs or {}))
 
+    meta_pool = PiperKVChunkPool.empty(2, 2, 64, device="meta")
+    meta_q = torch.empty((2, 4, 3, 64), device="meta", dtype=torch.bfloat16)
+    meta_c2s = torch.empty((2, 2), device="meta", dtype=torch.int32)
+    meta_nc = torch.empty((2,), device="meta", dtype=torch.int32)
     with _RecordingMode() as mode:
-        piper_attention_decode(q, pool, c2s, nc)
+        piper_attention_decode(meta_q, meta_pool, meta_c2s, meta_nc)
     assert torch.ops.piper_kernels.piper_attention_decode.default in mode.seen
 
     with _RecordingMode(swap_q=q.float()), pytest.raises(ValueError, match="query"):
@@ -664,10 +708,26 @@ def test_functorch_compiled_ad_and_torch_function_mode() -> None:
     ):
         piper_attention_decode(q, pool, c2s, nc)
 
+    with torch.no_grad():
+        res = piper_attention_decode(
+            meta_q.clone().requires_grad_(True), meta_pool, meta_c2s, meta_nc
+        )
+        assert not res.requires_grad
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA/ROCm GPU")
+def test_gpu_torch_function_mode_head_dim_swap_and_fraction_scale() -> None:
+    device = torch.device("cuda")
+    pool_64 = PiperKVChunkPool.empty(2, 2, 64, device=device)
+    q_64 = torch.randn((2, 4, 3, 64), device=device, dtype=torch.bfloat16)
+    c2s = torch.tensor([[0, 1], [1, -1]], device=device, dtype=torch.int32)
+    nc = torch.tensor([2, 1], device=device, dtype=torch.int32)
+
     # Swapping query + pool from head_dim=64 to 128 with scale=None resolves 128**-0.5 post-swap.
-    pool_128 = PiperKVChunkPool.empty(2, 2, 128, device="cpu")
-    _populate_test_pool(pool_128, [0, 1], device=torch.device("cpu"), dtype=torch.bfloat16, seed=83)
-    q_128 = torch.randn((2, 4, 3, 128), dtype=torch.bfloat16)
+    pool_128 = PiperKVChunkPool.empty(2, 2, 128, device=device)
+    _populate_test_pool(pool_128, [0, 1], device=device, dtype=torch.bfloat16, seed=83)
+    q_128 = torch.randn((2, 4, 3, 128), device=device, dtype=torch.bfloat16)
 
     class _SwapHeadDimMode(TorchFunctionMode):
         def __torch_function__(
@@ -691,7 +751,7 @@ def test_functorch_compiled_ad_and_torch_function_mode() -> None:
             return func(*args, **(kwargs or {}))
 
     with _SwapHeadDimMode():
-        swapped_o, swapped_l = piper_attention_decode(q, pool, c2s, nc, return_lse=True)
+        swapped_o, swapped_l = piper_attention_decode(q_64, pool_64, c2s, nc, return_lse=True)
     ref_128_o, ref_128_l = piper_attention_decode(q_128, pool_128, c2s, nc, return_lse=True)
     stale_128_o, _ = piper_attention_decode(
         q_128, pool_128, c2s, nc, scale=64**-0.5, return_lse=True
@@ -700,9 +760,37 @@ def test_functorch_compiled_ad_and_torch_function_mode() -> None:
     torch.testing.assert_close(swapped_l, ref_128_l, atol=0.0, rtol=0.0)
     assert not torch.allclose(swapped_o, stale_128_o)
 
-    with torch.no_grad():
-        res = piper_attention_decode(q_grad, pool, c2s, nc)
-        assert not res.requires_grad
+    torch._dynamo.reset()
+    tk_f = torch.ones((2, 2, 2, 64), device=device, dtype=torch.bfloat16)
+    tk_f[:, :, 1] = 2.0
+    comp_frac_o, comp_frac_l = torch.compile(
+        lambda x: piper_attention_decode(
+            x,
+            pool_64,
+            c2s,
+            c2s.new_tensor([0, 0]),
+            tail_key=tk_f,
+            tail_value=tk_f,
+            tail_len=c2s.new_tensor([2, 2]),
+            scale=fractions.Fraction(1, 2),  # type: ignore[arg-type]
+            return_lse=True,
+        ),
+        backend="aot_eager",
+        fullgraph=True,
+    )(q_64)
+    ref_frac_o, ref_frac_l = piper_attention_decode(
+        q_64,
+        pool_64,
+        c2s,
+        c2s.new_tensor([0, 0]),
+        tail_key=tk_f,
+        tail_value=tk_f,
+        tail_len=c2s.new_tensor([2, 2]),
+        scale=0.5,
+        return_lse=True,
+    )
+    torch.testing.assert_close(comp_frac_o, ref_frac_o, atol=0.0, rtol=0.0)
+    torch.testing.assert_close(comp_frac_l, ref_frac_l, atol=0.0, rtol=0.0)
 
 
 def test_merge_attention_lse_validation_and_edge_cases() -> None:
@@ -931,7 +1019,7 @@ def test_merge_attention_lse_autograd_and_edge_shapes() -> None:
 @pytest.mark.parametrize("head_dim", [64, 128])
 @pytest.mark.parametrize("kv_dtype", [torch.int8, torch.uint8])
 @pytest.mark.parametrize("gqa_layout", [(2, 2), (2, 6), (1, 4)])
-def test_cpu_frozen_tail_mtp_gqa_and_sentinels(
+def test_reference_frozen_tail_mtp_gqa_and_sentinels(
     dtype: torch.dtype,
     head_dim: int,
     kv_dtype: torch.dtype,
@@ -944,7 +1032,7 @@ def test_cpu_frozen_tail_mtp_gqa_and_sentinels(
     pool = _make_strided_pool(num_slots, kv_heads, head_dim, device="cpu", kv_dtype=kv_dtype)
     # Leave slot 0 untouched with NaN sentinels; populate slots [1, 3, 4].
     k_frozen, v_frozen = _populate_test_pool(
-        pool, [1, 3, 4], device=torch.device("cpu"), dtype=dtype, seed=101
+        pool, [1, 3, 4], device=torch.device("cpu"), dtype=dtype, seed=101, use_reference=True
     )
     slot_keys = {
         1: (k_frozen[0], v_frozen[0]),
@@ -972,7 +1060,7 @@ def test_cpu_frozen_tail_mtp_gqa_and_sentinels(
     )
 
     for is_causal in (True, False):
-        out_default = piper_attention_decode(
+        out, lse = _reference_decode(
             query,
             pool,
             chunk_to_slot,
@@ -982,18 +1070,6 @@ def test_cpu_frozen_tail_mtp_gqa_and_sentinels(
             tail_len=tail_len,
             is_causal=is_causal,
         )
-        out, lse = piper_attention_decode(
-            query,
-            pool,
-            chunk_to_slot,
-            num_chunks,
-            tail_key=tail_key,
-            tail_value=tail_value,
-            tail_len=tail_len,
-            is_causal=is_causal,
-            return_lse=True,
-        )
-        torch.testing.assert_close(out, out_default, atol=0.0, rtol=0.0)
         assert out.shape == (batch, q_heads, seq_q, head_dim)
         assert out.dtype is dtype
         assert lse.shape == (batch, q_heads, seq_q)
@@ -1008,10 +1084,10 @@ def test_cpu_frozen_tail_mtp_gqa_and_sentinels(
             assert torch.isfinite(lse).all()
 
         # Verify against standalone wave merge (frozen chunks wave + tail wave).
-        out_f, lse_f = piper_attention_decode(
-            query, pool, chunk_to_slot, num_chunks, is_causal=is_causal, return_lse=True
+        out_f, lse_f = _reference_decode(
+            query, pool, chunk_to_slot, num_chunks, is_causal=is_causal
         )
-        out_t, lse_t = piper_attention_decode(
+        out_t, lse_t = _reference_decode(
             query,
             pool,
             None,
@@ -1020,7 +1096,6 @@ def test_cpu_frozen_tail_mtp_gqa_and_sentinels(
             tail_value=tail_value,
             tail_len=tail_len,
             is_causal=is_causal,
-            return_lse=True,
         )
         merged_out, merged_lse = merge_attention_lse([out_f, out_t], [lse_f, lse_t])
         tol = 2e-2 if dtype is torch.bfloat16 else 5e-3
@@ -1040,7 +1115,7 @@ def test_cpu_frozen_tail_mtp_gqa_and_sentinels(
             scale=head_dim**-0.5,
             is_causal=causal_flag,
         )
-        out_cmp, lse_cmp = piper_attention_decode(
+        out_cmp, lse_cmp = _reference_decode(
             query[:2],
             pool,
             chunk_to_slot[:2],
@@ -1049,7 +1124,6 @@ def test_cpu_frozen_tail_mtp_gqa_and_sentinels(
             tail_value=tail_value[:2],
             tail_len=tail_len[:2],
             is_causal=causal_flag,
-            return_lse=True,
         )
         cos = fn.cosine_similarity(out_cmp.float().reshape(-1), sdpa.float().reshape(-1), dim=0)
         assert float(cos) > 0.99
@@ -1067,7 +1141,7 @@ def test_cpu_frozen_tail_mtp_gqa_and_sentinels(
             scale=head_dim**-0.5,
             is_causal=causal_flag,
         )
-        out_tail_exact, lse_tail_exact = piper_attention_decode(
+        out_tail_exact, lse_tail_exact = _reference_decode(
             query,
             pool,
             None,
@@ -1076,35 +1150,32 @@ def test_cpu_frozen_tail_mtp_gqa_and_sentinels(
             tail_value=tail_value,
             tail_len=tail_len,
             is_causal=causal_flag,
-            return_lse=True,
         )
         torch.testing.assert_close(out_tail_exact, sdpa_tail, atol=2e-2, rtol=2e-2)
         torch.testing.assert_close(lse_tail_exact, sdpa_tail_lse, atol=5e-4, rtol=5e-4)
 
 
-def test_cpu_empty_tail_only_chunk_map_none_and_wmma_reference() -> None:
+def test_reference_empty_tail_only_chunk_map_none_and_wmma() -> None:
     device = torch.device("cpu")
     pool = PiperKVChunkPool.empty(3, 2, 64, device=device)
-    _populate_test_pool(pool, [0, 1, 2], device=device, dtype=torch.float16, seed=77)
+    _populate_test_pool(
+        pool, [0, 1, 2], device=device, dtype=torch.float16, seed=77, use_reference=True
+    )
     q = torch.randn((2, 6, 2, 64), dtype=torch.float16)
     nc = torch.tensor([2, 3], dtype=torch.int32)
 
     # Direct chunk_to_slot=None must match explicit [[0, 1], [0, 1, 2]].
-    out_none, lse_none = piper_attention_decode(q, pool, None, nc, return_lse=True)
+    out_none, lse_none = _reference_decode(q, pool, None, nc)
     explicit = torch.tensor([[0, 1, 2], [0, 1, 2]], dtype=torch.int32)
-    out_exp, lse_exp = piper_attention_decode(q, pool, explicit, nc, return_lse=True)
+    out_exp, lse_exp = _reference_decode(q, pool, explicit, nc)
     torch.testing.assert_close(out_none, out_exp, atol=0.0, rtol=0.0)
     torch.testing.assert_close(lse_none, lse_exp, atol=0.0, rtol=0.0)
-
-    # Active chunks hint must not alter outputs.
-    out_hint = piper_attention_decode(q, pool, explicit, nc, active_chunks_hint=1)
-    torch.testing.assert_close(out_hint, out_exp, atol=0.0, rtol=0.0)
 
     # tail_cap == 0 is a valid empty tail (with frozen chunks and with empty pool).
     empty_tk = torch.empty((2, 2, 0, 64), device=device, dtype=torch.float16)
     empty_tv = torch.empty_like(empty_tk)
     zero_tl = torch.zeros((2,), device=device, dtype=torch.int32)
-    out_tc0, lse_tc0 = piper_attention_decode(
+    out_tc0, lse_tc0 = _reference_decode(
         q,
         pool,
         explicit,
@@ -1112,7 +1183,6 @@ def test_cpu_empty_tail_only_chunk_map_none_and_wmma_reference() -> None:
         tail_key=empty_tk,
         tail_value=empty_tv,
         tail_len=zero_tl,
-        return_lse=True,
     )
     torch.testing.assert_close(out_tc0, out_exp, atol=0.0, rtol=0.0)
     torch.testing.assert_close(lse_tc0, lse_exp, atol=0.0, rtol=0.0)
@@ -1120,7 +1190,7 @@ def test_cpu_empty_tail_only_chunk_map_none_and_wmma_reference() -> None:
     # Empty context & empty pool & tail_cap == 0 produce output=0, lse=-inf.
     empty_pool = PiperKVChunkPool.empty(0, 2, 64, device=device)
     zero_nc = torch.zeros((2,), dtype=torch.int32)
-    out_empty, lse_empty = piper_attention_decode(
+    out_empty, lse_empty = _reference_decode(
         q,
         empty_pool,
         None,
@@ -1128,14 +1198,13 @@ def test_cpu_empty_tail_only_chunk_map_none_and_wmma_reference() -> None:
         tail_key=empty_tk,
         tail_value=empty_tv,
         tail_len=zero_tl,
-        return_lse=True,
     )
     assert (out_empty == 0.0).all()
     assert (lse_empty == -float("inf")).all()
 
     # batch == 0 returns empty tensors with matching metadata.
     q0 = q[:0]
-    out0, lse0 = piper_attention_decode(q0, pool, None, zero_nc[:0], return_lse=True)
+    out0, lse0 = _reference_decode(q0, pool, None, zero_nc[:0])
     assert out0.shape == (0, 6, 2, 64)
     assert lse0.shape == (0, 6, 2)
     assert out0.dtype is torch.float16
@@ -1159,27 +1228,26 @@ def test_cpu_empty_tail_only_chunk_map_none_and_wmma_reference() -> None:
         pack_wmma=True,
     )
     plain_pool = PiperKVChunkPool.empty(1, 2, 64, device=device)
-    freeze_kv_chunks_(k0, v0, plain_pool, s0)
-    nc1 = torch.ones((2,), dtype=torch.int32)
-    out_p, lse_p = piper_attention_decode(q, plain_pool, None, nc1, return_lse=True)
-    out_w, lse_w = piper_attention_decode_reference(
-        q,
-        wmma_pool.key_int8,
-        wmma_pool.key_scale,
-        wmma_pool.key_center,
-        wmma_pool.value_int8,
-        wmma_pool.value_scale,
-        wmma_pool.value_mean,
-        None,
-        nc1,
-        scale=64**-0.5,
-        pack_wmma=True,
+    freeze_kv_chunks_reference(
+        k0,
+        v0,
+        plain_pool.key_int8,
+        plain_pool.key_scale,
+        plain_pool.key_center,
+        plain_pool.value_int8,
+        plain_pool.value_scale,
+        plain_pool.value_mean,
+        s0,
+        pack_wmma=False,
     )
+    nc1 = torch.ones((2,), dtype=torch.int32)
+    out_p, lse_p = _reference_decode(q, plain_pool, None, nc1)
+    out_w, lse_w = _reference_decode(q, wmma_pool, None, nc1, pack_wmma=True)
     torch.testing.assert_close(out_w, out_p, atol=0.0, rtol=0.0)
     torch.testing.assert_close(lse_w, lse_p, atol=0.0, rtol=0.0)
 
 
-def test_cpu_tail_only_sm8x_1024_and_custom_scale() -> None:
+def test_reference_tail_only_sm8x_1024_and_custom_scale() -> None:
     torch.manual_seed(78)
     device = torch.device("cpu")
     q = torch.randn((2, 6, 2, 64), dtype=torch.float16)
@@ -1190,7 +1258,7 @@ def test_cpu_tail_only_sm8x_1024_and_custom_scale() -> None:
     tk_only = torch.randn((2, 2, 11, 64), device=device, dtype=torch.float16)
     tv_only = torch.randn_like(tk_only)
     tl_only = torch.tensor([9, 5], device=device, dtype=torch.int32)
-    out_tail_only, lse_tail_only = piper_attention_decode(
+    out_tail_only, lse_tail_only = _reference_decode(
         q,
         empty_pool,
         None,
@@ -1198,7 +1266,6 @@ def test_cpu_tail_only_sm8x_1024_and_custom_scale() -> None:
         tail_key=tk_only,
         tail_value=tv_only,
         tail_len=tl_only,
-        return_lse=True,
     )
     sdpa_tail_only, sdpa_tail_lse = _exact_fp32_attention(
         q,
@@ -1215,16 +1282,14 @@ def test_cpu_tail_only_sm8x_1024_and_custom_scale() -> None:
     torch.testing.assert_close(out_tail_only, sdpa_tail_only, atol=1e-2, rtol=1e-2)
     torch.testing.assert_close(lse_tail_only, sdpa_tail_lse, atol=5e-4, rtol=5e-4)
 
-    # Functional key_scales == 1024 (SM8x layout) CPU decode & custom scale parity.
+    # Functional key_scales == 1024 (SM8x layout) reference decode & custom scale parity.
     pool_1024 = _make_strided_pool(2, 2, 64, device=device, kv_dtype=torch.int8, key_scales=1024)
     k1024, v1024 = _populate_test_pool(
-        pool_1024, [0, 1], device=device, dtype=torch.float16, seed=79
+        pool_1024, [0, 1], device=device, dtype=torch.float16, seed=79, use_reference=True
     )
     slot_1024 = {0: (k1024[0], v1024[0]), 1: (k1024[1], v1024[1])}
     nc_1024 = torch.tensor([2, 1], dtype=torch.int32)
-    out_1024, lse_1024 = piper_attention_decode(
-        q, pool_1024, None, nc_1024, scale=0.5, return_lse=True
-    )
+    out_1024, lse_1024 = _reference_decode(q, pool_1024, None, nc_1024, scale=0.5)
     sdpa_1024, sdpa_lse_1024 = _exact_fp32_attention(
         q,
         slot_1024,
@@ -1242,73 +1307,29 @@ def test_cpu_tail_only_sm8x_1024_and_custom_scale() -> None:
     )
     assert float(cos_1024) > 0.99
     torch.testing.assert_close(lse_1024, sdpa_lse_1024, atol=1e-1, rtol=5e-2)
-    out_default_s = piper_attention_decode(q, pool_1024, None, nc_1024)
+    out_default_s, _ = _reference_decode(q, pool_1024, None, nc_1024)
     assert not torch.allclose(out_1024, out_default_s)
 
 
-def test_cpu_opcheck_meta_and_faketensor(
+def test_cpu_decode_rejected_and_meta_faketensor_zero_probes(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    pool = PiperKVChunkPool.empty(5, 2, 64, device="cpu", kv_dtype=torch.uint8)
-    _populate_test_pool(
-        pool, [0, 1, 2, 3, 4], device=torch.device("cpu"), dtype=torch.bfloat16, seed=91
-    )
-    q = torch.randn((2, 6, 3, 64), dtype=torch.bfloat16)
-    c2s = torch.tensor([[1, 3], [3, -1]], dtype=torch.int32)
-    nc = torch.tensor([2, 1], dtype=torch.int32)
-    tk = torch.randn((2, 2, 9, 64), dtype=torch.bfloat16)
-    tv = torch.randn_like(tk)
-    tl = torch.tensor([4, 9], dtype=torch.int32)
-
-    res_full = torch.library.opcheck(
-        torch.ops.piper_kernels.piper_attention_decode.default,
-        (
-            q,
-            pool.key_int8,
-            pool.key_scale,
-            pool.key_center,
-            pool.value_int8,
-            pool.value_scale,
-            pool.value_mean,
-            c2s,
-            nc,
-            tk,
-            tv,
-            tl,
-            0.125,
-            True,
-            0,
-        ),
-        test_utils=_OPCHECK_UTILS,
-    )
-    assert set(res_full.values()) == {"SUCCESS"}
-
-    res_min = torch.library.opcheck(
-        torch.ops.piper_kernels.piper_attention_decode.default,
-        (
-            q,
-            pool.key_int8,
-            pool.key_scale,
-            pool.key_center,
-            pool.value_int8,
-            pool.value_scale,
-            pool.value_mean,
-            None,
-            nc,
-            None,
-            None,
-            None,
-            None,
-            False,
-            2,
-        ),
-        test_utils=_OPCHECK_UTILS,
-    )
-    assert set(res_min.values()) == {"SUCCESS"}
-
-    # Meta device & FakeTensor execution must perform zero device/driver probes.
+    # CPU runtime execution and FakeTensorMode CPU tracing reject cleanly without device probes.
     probe = forbid_device_probes(monkeypatch)
     with forbid_triton_driver():
+        cpu_pool = PiperKVChunkPool.empty(2, 2, 64, device="cpu", kv_dtype=torch.uint8)
+        cpu_q = torch.randn((2, 4, 3, 64), dtype=torch.bfloat16)
+        cpu_nc = torch.tensor([2, 1], dtype=torch.int32)
+        with pytest.raises(ValueError, match="requires a supported CUDA or ROCm GPU"):
+            piper_attention_decode(cpu_q, cpu_pool, None, cpu_nc)
+        with FakeTensorMode(shape_env=ShapeEnv()):
+            fake_cpu_pool = PiperKVChunkPool.empty(2, 2, 64, device="cpu", kv_dtype=torch.uint8)
+            fake_cpu_q = torch.empty((2, 4, 3, 64), device="cpu", dtype=torch.bfloat16)
+            fake_cpu_nc = torch.empty((2,), device="cpu", dtype=torch.int32)
+            with pytest.raises(ValueError, match="requires a supported CUDA or ROCm GPU"):
+                piper_attention_decode(fake_cpu_q, fake_cpu_pool, None, fake_cpu_nc)
+
+        # Meta device & CUDA FakeTensor execution must perform zero device/driver probes.
         meta_pool = PiperKVChunkPool.empty(2, 2, 64, device="meta", kv_dtype=torch.uint8)
         meta_out, meta_lse = piper_attention_decode(
             torch.empty((2, 4, 3, 64), device="meta", dtype=torch.bfloat16),
@@ -1365,15 +1386,105 @@ def test_cpu_opcheck_meta_and_faketensor(
     probe.assert_not_called()
 
 
-def test_faketensor_overlap_and_unbacked_symint() -> None:
-    pool = PiperKVChunkPool.empty(5, 2, 64, device="cpu", kv_dtype=torch.uint8)
-    _populate_test_pool(
-        pool, [0, 1, 2, 3, 4], device=torch.device("cpu"), dtype=torch.bfloat16, seed=91
-    )
-    q = torch.randn((2, 6, 3, 64), dtype=torch.bfloat16)
-    c2s = torch.tensor([[1, 3], [3, -1]], dtype=torch.int32)
-    nc = torch.tensor([2, 1], dtype=torch.int32)
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA/ROCm GPU")
+def test_gpu_opcheck_and_unbacked_hint_compile() -> None:
+    device = torch.device("cuda")
+    pool = PiperKVChunkPool.empty(5, 2, 64, device=device, kv_dtype=torch.uint8)
+    _populate_test_pool(pool, [0, 1, 2, 3, 4], device=device, dtype=torch.bfloat16, seed=91)
+    q = torch.randn((2, 6, 3, 64), device=device, dtype=torch.bfloat16)
+    c2s = torch.tensor([[1, 3], [3, -1]], device=device, dtype=torch.int32)
+    nc = torch.tensor([2, 1], device=device, dtype=torch.int32)
+    tk = torch.randn((2, 2, 9, 64), device=device, dtype=torch.bfloat16)
+    tv = torch.randn_like(tk)
+    tl = torch.tensor([4, 9], device=device, dtype=torch.int32)
 
+    res_full = torch.library.opcheck(
+        torch.ops.piper_kernels.piper_attention_decode.default,
+        (
+            q,
+            pool.key_int8,
+            pool.key_scale,
+            pool.key_center,
+            pool.value_int8,
+            pool.value_scale,
+            pool.value_mean,
+            c2s,
+            nc,
+            tk,
+            tv,
+            tl,
+            0.125,
+            True,
+            0,
+        ),
+        test_utils=_OPCHECK_UTILS,
+    )
+    assert set(res_full.values()) == {"SUCCESS"}
+
+    res_min = torch.library.opcheck(
+        torch.ops.piper_kernels.piper_attention_decode.default,
+        (
+            q,
+            pool.key_int8,
+            pool.key_scale,
+            pool.key_center,
+            pool.value_int8,
+            pool.value_scale,
+            pool.value_mean,
+            None,
+            nc,
+            None,
+            None,
+            None,
+            None,
+            False,
+            2,
+        ),
+        test_utils=_OPCHECK_UTILS,
+    )
+    assert set(res_min.values()) == {"SUCCESS"}
+
+    def _compile_unbacked_hint(
+        q_in: torch.Tensor,
+        c2s_in: torch.Tensor,
+        nc_in: torch.Tensor,
+        hint_in: torch.Tensor,
+        *pool_tensors: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        dyn_pool = PiperKVChunkPool.from_tensors(*pool_tensors)
+        return piper_attention_decode(
+            q_in,
+            dyn_pool,
+            c2s_in,
+            nc_in,
+            active_chunks_hint=int(hint_in.item()),
+            return_lse=True,
+        )
+
+    torch._dynamo.reset()
+    compiled_unbacked = torch.compile(_compile_unbacked_hint, backend="aot_eager", fullgraph=True)
+    with torch.no_grad():
+        comp_u_out, comp_u_lse = compiled_unbacked(
+            q,
+            c2s,
+            nc,
+            torch.tensor(2, device=device, dtype=torch.int32),
+            pool.key_int8,
+            pool.key_scale,
+            pool.key_center,
+            pool.value_int8,
+            pool.value_scale,
+            pool.value_mean,
+        )
+        ref_u_out, ref_u_lse = piper_attention_decode(
+            q, pool, c2s, nc, active_chunks_hint=2, return_lse=True
+        )
+        torch.testing.assert_close(comp_u_out, ref_u_out, atol=0.0, rtol=0.0)
+        torch.testing.assert_close(comp_u_lse, ref_u_lse, atol=0.0, rtol=0.0)
+
+
+def test_faketensor_overlap_and_unbacked_symint() -> None:
     with pytest.MonkeyPatch.context() as mp:
         probe = forbid_device_probes(mp)
         with forbid_triton_driver():
@@ -1409,123 +1520,6 @@ def test_faketensor_overlap_and_unbacked_symint() -> None:
                 assert u_out.shape == (2, 4, 3, 64)
                 assert u_lse.shape == (2, 4, 3)
         probe.assert_not_called()
-
-    def _compile_unbacked_hint(
-        q_in: torch.Tensor,
-        c2s_in: torch.Tensor,
-        nc_in: torch.Tensor,
-        hint_in: torch.Tensor,
-        *pool_tensors: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        dyn_pool = PiperKVChunkPool.from_tensors(*pool_tensors)
-        return piper_attention_decode(
-            q_in,
-            dyn_pool,
-            c2s_in,
-            nc_in,
-            active_chunks_hint=int(hint_in.item()),
-            return_lse=True,
-        )
-
-    torch._dynamo.reset()
-    compiled_unbacked = torch.compile(_compile_unbacked_hint, backend="aot_eager", fullgraph=True)
-    with torch.no_grad():
-        comp_u_out, comp_u_lse = compiled_unbacked(
-            q,
-            c2s,
-            nc,
-            torch.tensor(2, dtype=torch.int32),
-            pool.key_int8,
-            pool.key_scale,
-            pool.key_center,
-            pool.value_int8,
-            pool.value_scale,
-            pool.value_mean,
-        )
-        ref_u_out, ref_u_lse = piper_attention_decode(
-            q, pool, c2s, nc, active_chunks_hint=2, return_lse=True
-        )
-        torch.testing.assert_close(comp_u_out, ref_u_out, atol=0.0, rtol=0.0)
-        torch.testing.assert_close(comp_u_lse, ref_u_lse, atol=0.0, rtol=0.0)
-
-
-def test_cpu_dynamic_compile() -> None:
-    num_slots = 7
-    pool = PiperKVChunkPool.empty(num_slots, 2, 64, device="cpu", kv_dtype=torch.uint8)
-    _populate_test_pool(
-        pool, list(range(num_slots)), device=torch.device("cpu"), dtype=torch.bfloat16, seed=91
-    )
-
-    # Dynamic torch.compile over two calls with distinct dynamic dims >= 2.
-    def _compiled_fn(
-        q_in: torch.Tensor,
-        c2s_in: torch.Tensor,
-        nc_in: torch.Tensor,
-        tk_in: torch.Tensor,
-        tv_in: torch.Tensor,
-        tl_in: torch.Tensor,
-        *pool_tensors: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        dyn_pool = PiperKVChunkPool.from_tensors(*pool_tensors)
-        out_chunks, lse_chunks = piper_attention_decode(
-            q_in, dyn_pool, c2s_in, nc_in, return_lse=True, active_chunks_hint=c2s_in.shape[1]
-        )
-        out_tail, lse_tail = piper_attention_decode(
-            q_in,
-            dyn_pool,
-            None,
-            torch.zeros_like(nc_in),
-            tail_key=tk_in,
-            tail_value=tv_in,
-            tail_len=tl_in,
-            return_lse=True,
-        )
-        return merge_attention_lse([out_chunks, out_tail], [lse_chunks, lse_tail])
-
-    backends = ("aot_eager", "inductor") if _HAS_CPU_INDUCTOR else ("aot_eager",)
-    for backend in backends:
-        torch._dynamo.reset()
-        counter = CompileCounterWithBackend(backend)
-        compiled = torch.compile(_compiled_fn, backend=counter, fullgraph=True, dynamic=True)
-        with torch.no_grad():
-            # Avoid fixed dims (2 kv_heads, 6 q_heads, 7 num_slots, 64 head_dim) and collisions.
-            for batch, seq_q, max_c, tail_cap in ((3, 4, 5, 11), (4, 5, 3, 17)):
-                q_d = torch.randn((batch, 6, seq_q, 64), dtype=torch.bfloat16)
-                c2s_d = torch.randint(-1, num_slots, (batch, max_c), dtype=torch.int32)
-                nc_d = torch.full((batch,), max_c, dtype=torch.int32)
-                tk_d = torch.randn((batch, 2, tail_cap, 64), dtype=torch.bfloat16)
-                tv_d = torch.randn_like(tk_d)
-                tl_d = torch.full((batch,), tail_cap - 1, dtype=torch.int32)
-
-                actual_o, actual_l = compiled(
-                    q_d,
-                    c2s_d,
-                    nc_d,
-                    tk_d,
-                    tv_d,
-                    tl_d,
-                    pool.key_int8,
-                    pool.key_scale,
-                    pool.key_center,
-                    pool.value_int8,
-                    pool.value_scale,
-                    pool.value_mean,
-                )
-                ref_oc, ref_lc = piper_attention_decode(q_d, pool, c2s_d, nc_d, return_lse=True)
-                ref_ot, ref_lt = piper_attention_decode(
-                    q_d,
-                    pool,
-                    None,
-                    torch.zeros_like(nc_d),
-                    tail_key=tk_d,
-                    tail_value=tv_d,
-                    tail_len=tl_d,
-                    return_lse=True,
-                )
-                exp_o, exp_l = merge_attention_lse([ref_oc, ref_ot], [ref_lc, ref_lt])
-                torch.testing.assert_close(actual_o, exp_o, atol=1e-3, rtol=1e-3)
-                torch.testing.assert_close(actual_l, exp_l, atol=1e-5, rtol=1e-5)
-        assert counter.frame_count == 1
 
 
 @pytest.mark.gpu
@@ -2249,7 +2243,6 @@ def test_gpu_cudagraph_replay(head_dim: int) -> None:
 
 
 _DEVICE_PARAMS = [
-    "cpu",
     pytest.param(
         "cuda",
         marks=[

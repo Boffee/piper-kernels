@@ -9,8 +9,7 @@ import torch
 
 from piper_kernels import SparsePiperAttention, piper_attention, sage_attention_2pp
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.attention.piper_attention.dispatch import _supports_triton as supports_piper
-from piper_kernels.attention.sage_attention_2pp.dispatch import _supports_triton as supports_sage
+from piper_kernels.attention.piper_attention import _backend as piper_attention_backend
 from piper_kernels.attention.sparse_piper_attention._backend import (
     require_attention_backend,
     select_attention_backend,
@@ -35,6 +34,16 @@ from .inputs import sample_indices
 from .providers import Implementation, Operation
 from .quality import QualityCheck, measure_quality, validate_output_metadata
 from .sparse_piper import reference_prepared_query
+
+
+def supports_piper(target: AcceleratorTarget) -> bool:
+    """Return whether ``target`` has a native dense Piper Attention backend."""
+    return piper_attention_backend.select_backend(target) is not None
+
+
+def supports_sage(target: AcceleratorTarget) -> bool:
+    """Return whether ``target`` has a native SageAttention2++ FP8 backend."""
+    return target.supports_fp8_fp16_mma
 
 
 def make_inputs(case: AttentionCase, device: torch.device) -> AttentionInputs:

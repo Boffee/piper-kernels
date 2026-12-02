@@ -2,8 +2,11 @@
 
 Piper's attention operators approximate attention through quantization. Choose the
 operator for your model's semantics, then check quality on representative inputs.
-The portable fallbacks preserve each operator's quantized algorithm; they are
-slow correctness paths, not exact PyTorch SDPA replacements.
+All quantized attention compute operators (`piper_attention`, `sage_attention_2pp`,
+`SparsePiperAttention`, `freeze_kv_chunks_`, and `piper_attention_decode`) require
+a supported GPU and raise `ValueError` on CPU or unsupported GPUs before mutating
+caller-owned storage (`meta` and CUDA `FakeTensorMode` shape tracing remain
+supported; `reference.py` modules provide parity oracles, not runtime fallbacks).
 
 | Operator | Use when | Q/K/V layout | Input dtype |
 |---|---|---|---|
@@ -23,13 +26,15 @@ also return FP32 natural-log `lse` via `return_lse=True`.
 
 ## Dense attention
 
-This example runs on CPU or GPU. Unsupported accelerators use the portable path.
+This example runs on a supported GPU (`piper_attention` requires NVIDIA SM8x/SM12x
+or AMD RDNA4; `sage_attention_2pp` requires NVIDIA FP8 tensor cores with FP16
+accumulation). CPU and unsupported GPUs raise `ValueError`.
 
 ```python
 import torch
 from piper_kernels import piper_attention, sage_attention_2pp
 
-device = "cuda" if torch.cuda.is_available() else "cpu"
+device = "cuda"
 q = torch.randn(1, 4, 65, 64, device=device, dtype=torch.float16)
 k = torch.randn(1, 2, 97, 64, device=device, dtype=torch.float16)
 v = torch.randn_like(k)
@@ -65,8 +70,9 @@ future tokens in later chunks never affect earlier outputs (tokens sharing a cau
 chunk share its local statistics). Sage uses INT8 Q/K and FP8 probabilities/V with
 FP16 accumulation. Their numerical results are not interchangeable.
 
-Dense Piper has native NVIDIA SM8x/SM12x and AMD RDNA4 backends. Sage's optimized
-path requires NVIDIA FP8 tensor cores with FP16 accumulation. See
+Dense Piper requires NVIDIA SM8x/SM12x or AMD RDNA4 (`gfx1200`/`gfx1201`).
+Sage requires NVIDIA FP8 tensor cores with FP16 accumulation
+(SM89/SM90/SM120/SM121). CPU and unsupported GPUs raise `ValueError`. See
 [`_quantization.py`](../src/piper_kernels/attention/piper_attention/_quantization.py),
 [`_nvidia/policy.py`](../src/piper_kernels/attention/piper_attention/_nvidia/policy.py),
 and [`_amd/gluon.py`](../src/piper_kernels/attention/piper_attention/_amd/gluon.py)
@@ -82,7 +88,7 @@ uses sequence-major tensors and one keep ratio per **query** head.
 import torch
 from piper_kernels import SparsePiperAttention
 
-device = "cuda" if torch.cuda.is_available() else "cpu"
+device = "cuda"
 q = torch.randn(1, 193, 4, 64, device=device, dtype=torch.bfloat16)
 k = torch.randn(1, 193, 2, 64, device=device, dtype=torch.bfloat16)
 v = torch.randn_like(k)
@@ -123,9 +129,11 @@ attention. Output keeps that physical layout, and padded query outputs are
 unspecified: gather only valid rows. Supplying valid length values is the caller's
 responsibility under the [validation contract](development.md#validation-contract).
 
-Native sparse backends cover NVIDIA SM8x/SM120 and AMD RDNA4. Other devices run the
-portable quantized reference. There is a separate exact sparse reference for
-quality comparisons; it is not the fallback used by this API.
+Native sparse backends cover NVIDIA SM8x/SM120 and AMD RDNA4 (`gfx1200`/`gfx1201`).
+CPU and unsupported GPUs raise `ValueError` (`meta` and CUDA `FakeTensorMode` shape
+tracing remain supported). Quantized and exact sparse references live in
+[`reference.py`](../src/piper_kernels/attention/sparse_piper_attention/reference.py)
+for parity testing, not runtime fallbacks.
 
 ### Caller-forced tiles (experimental)
 
@@ -146,7 +154,8 @@ lengths or force capacities in `torch.compile`, mark those dimensions with
 
 ### Coarse residual
 
-`sparse_piper_coarse_residual` returns a separate branch residual: it derives
+`sparse_piper_coarse_residual` returns a separate branch residual (pure PyTorch,
+runnable on CPU and GPU): it derives
 mean/minmax block scores, mean-pools `V`, expands to token rows, and multiplies
 the supplied gate directly without applying an activation. Q/K/V and the gate
 must match in shape (equal head counts) with matching query dtype/device on the
@@ -166,7 +175,7 @@ stored persistently in a global layer-shared `PiperKVChunkPool` via
 import torch
 from piper_kernels import PiperKVChunkPool, freeze_kv_chunks_, kv_chunk_storage_specs
 
-device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+device = torch.device("cuda")
 specs = kv_chunk_storage_specs(
     num_slots=8, kv_heads=4, head_dim=128, device=device, kv_dtype=torch.uint8
 )
@@ -200,11 +209,14 @@ Pool and operator contract:
   uses target-specific ordering (WMMA-packed on RDNA4 `gfx1200`/`gfx1201`, unpermuted
   elsewhere), and on GPU (`cuda` / ROCm) both `freeze_kv_chunks_` and
   `piper_attention_decode` enforce the active GPU's required `key_scale` width (`1024`
-  on NVIDIA SM8x, `16` on other supported GPUs), while portable CPU execution accepts
-  both `16` and `1024`. When allocating CPU staging buffers for GPU host-DMA
-  swapping, pass the target GPU `device` (or `"sm80"` / `"sm120"` / `"gfx1201"`) to
-  `kv_chunk_storage_specs` instead of `None`/`"cpu"`; frozen slab bytes are portable across
-  devices in the same target family, not across differing target families.
+  on NVIDIA SM8x, `16` on other supported GPUs). `PiperKVChunkPool` and
+  `kv_chunk_storage_specs` remain supported on CPU for host staging and offload, while
+  `freeze_kv_chunks_` and `piper_attention_decode` require a supported CUDA/ROCm GPU and
+  raise `ValueError` on CPU or unsupported devices before mutating `pool`. When allocating
+  CPU staging buffers for GPU host-DMA swapping, pass the target GPU `device` (or `"sm80"`
+  / `"sm120"` / `"gfx1201"`) to `kv_chunk_storage_specs` instead of `None`/`"cpu"`;
+  frozen slab bytes are portable across devices in the same target family, not across
+  differing target families.
 - **Shared byte arenas and strided `stride(0)`:** `key_int8` and `value_int8` accept
   either `torch.int8` (default) or `torch.uint8` so callers managing dynamic shared byte
   arenas (such as interleaved `[num_slots, 2, kv_heads, 1024, head_dim]` views and
@@ -236,11 +248,11 @@ Pool and operator contract:
       chunked INT8-Q/UINT8-P alongside a K1024/V1024 chunk-centered quantized live tail
       (supporting arbitrary non-64-aligned causal offsets `active_tail - seq_q`,
       zero-copy pool reads, and two-wave FP32 LSE merging).
-  - For CPU reference or GPUs without native quantized tensor-core Piper support (e.g.,
+  - On supported CUDA/ROCm GPUs without native quantized tensor-core Piper support (e.g.,
     SM75, SM90, SM100, `gfx942`, `gfx1100`, `gfx1151`), `piper_attention_decode` keeps
     queries and softmax probabilities in FP32 while dequantizing frozen INT8 K/V slots
-    (approximating FP32 SDPA rather than INT8-Q/UINT8-P), running native Triton Split-KV
-    kernels on GPU and the portable FP32-accumulation reference elsewhere.
+    (approximating FP32 SDPA rather than INT8-Q/UINT8-P) via native Triton Split-KV
+    kernels; CPU and unsupported devices raise `ValueError`.
   All paths share the same operator API, zero host readbacks,
   `torch.compile(fullgraph=True, dynamic=True)`, and CUDA Graph capture support. Native
   INT8-Q/UINT8-P frozen pool execution approximates FP32 SDPA within INT8/UINT8 Piper
@@ -296,7 +308,7 @@ from piper_kernels import (
     piper_attention_decode,
 )
 
-device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+device = torch.device("cuda")
 pool = PiperKVChunkPool.empty(num_slots=4, kv_heads=2, head_dim=64, device=device)
 
 with torch.inference_mode():

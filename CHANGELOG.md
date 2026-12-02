@@ -95,6 +95,18 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- **Breaking:** Removed runtime CPU and unsupported-GPU `reference.py` compute fallbacks and
+  remaining optional-Triton import guards across `piper_kernels.attention` (`piper_attention`,
+  `sage_attention_2pp`, `SparsePiperAttention`, `freeze_kv_chunks_`, `piper_attention_decode`)
+  and `piper_kernels.fusions` (`convrot_int8_piper`, `convrot_int8_sparse_piper`,
+  `residual_updates`). Attention compute operators and `piper_kernels::residual_add_` now
+  validate operand metadata, aliasing, and autograd/InferenceMode constraints up front and
+  raise `ValueError` on CPU or unsupported GPUs before mutating caller-owned outputs or KV
+  pools. CPU remains supported for `PiperKVChunkPool` / `kv_chunk_storage_specs` host staging,
+  `merge_attention_lse`, `sparse_piper_coarse_residual` (`coarse.py`), `meta` and CUDA
+  `FakeTensorMode` shape tracing, offline `triton.compile` checks, and `reference.py` parity
+  oracles.
+
 - **Breaking:** Made Triton 3.9 an unconditional runtime dependency (removed the optional
   `[triton]` packaging extra; `triton-windows>=3.9,<3.10` is now a core Windows dependency while
   Linux uses the matching Triton bundled with CUDA/ROCm PyTorch) and removed runtime CPU and

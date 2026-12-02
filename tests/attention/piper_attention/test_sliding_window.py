@@ -5,6 +5,7 @@ import math
 import pytest
 import torch
 import triton
+from _accelerators import piper_attention_native_available
 
 from piper_kernels import (
     PiperKVChunkPool,
@@ -16,6 +17,10 @@ from piper_kernels import (
 )
 
 _REQUIRES_CUDA = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+_REQUIRES_NATIVE_PIPER = pytest.mark.skipif(
+    not piper_attention_native_available(),
+    reason="requires native Piper Attention GPU (NVIDIA SM8x/SM12x or AMD RDNA4)",
+)
 
 
 def _explicit_dense_reference(
@@ -156,11 +161,13 @@ def test_dense_piper_attention_rejects_invalid_window_args(
         piper_attention(q, k, v, **kwargs)  # type: ignore[arg-type]
 
 
+@pytest.mark.gpu
+@_REQUIRES_NATIVE_PIPER
 def test_dense_piper_attention_causal_caps_positive_window_right() -> None:
     torch.manual_seed(77)
-    q = torch.randn(1, 2, 16, 64, dtype=torch.bfloat16)
-    k = torch.randn(1, 2, 16, 64, dtype=torch.bfloat16)
-    v = torch.randn(1, 2, 16, 64, dtype=torch.bfloat16)
+    q = torch.randn(1, 2, 16, 64, device="cuda", dtype=torch.bfloat16)
+    k = torch.randn(1, 2, 16, 64, device="cuda", dtype=torch.bfloat16)
+    v = torch.randn(1, 2, 16, 64, device="cuda", dtype=torch.bfloat16)
     out_capped, lse_capped = piper_attention(
         q, k, v, is_causal=True, window_left=4, window_right=8, return_lse=True
     )
@@ -197,10 +204,8 @@ def test_cached_decode_rejects_invalid_window_args() -> None:
 # --- Dense piper_attention sliding window & return_lse ---
 
 
-@pytest.mark.parametrize(
-    "device",
-    ["cpu", pytest.param("cuda", marks=_REQUIRES_CUDA)],
-)
+@pytest.mark.gpu
+@_REQUIRES_NATIVE_PIPER
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 @pytest.mark.parametrize("head_dim", [64, 128])
 @pytest.mark.parametrize(
@@ -217,7 +222,6 @@ def test_cached_decode_rejects_invalid_window_args() -> None:
     ],
 )
 def test_dense_sliding_window_and_lse_matches_reference(
-    device: str,
     dtype: torch.dtype,
     head_dim: int,
     seq_q: int,
@@ -226,13 +230,11 @@ def test_dense_sliding_window_and_lse_matches_reference(
     window_left: int | None,
     window_right: int | None,
 ) -> None:
-    if device == "cpu" and seq_q > 65:
-        pytest.skip("keep CPU reference test fast")
     torch.manual_seed(42 + seq_q + seq_k + head_dim)
     batch, q_heads, kv_heads = 2, 6, 2
-    q = torch.randn(batch, q_heads, seq_q, head_dim, device=device, dtype=dtype)
-    k = torch.randn(batch, kv_heads, seq_k, head_dim, device=device, dtype=dtype)
-    v = torch.randn(batch, kv_heads, seq_k, head_dim, device=device, dtype=dtype)
+    q = torch.randn(batch, q_heads, seq_q, head_dim, device="cuda", dtype=dtype)
+    k = torch.randn(batch, kv_heads, seq_k, head_dim, device="cuda", dtype=dtype)
+    v = torch.randn(batch, kv_heads, seq_k, head_dim, device="cuda", dtype=dtype)
 
     out, lse = piper_attention(
         q,
@@ -275,7 +277,8 @@ def test_dense_sliding_window_and_lse_matches_reference(
         torch.testing.assert_close(lse[non_empty], ref_lse[non_empty], atol=0.08, rtol=0.05)
 
 
-@_REQUIRES_CUDA
+@pytest.mark.gpu
+@_REQUIRES_NATIVE_PIPER
 @pytest.mark.parametrize("seq_len", [1023, 1024, 1025, 2049])
 def test_dense_window_chunk_and_tile_boundaries_empty_first_tile_cuda(seq_len: int) -> None:
     torch.manual_seed(900 + seq_len)
@@ -293,7 +296,8 @@ def test_dense_window_chunk_and_tile_boundaries_empty_first_tile_cuda(seq_len: i
     torch.testing.assert_close(lse, ref_lse, atol=0.08, rtol=0.05)
 
 
-@_REQUIRES_CUDA
+@pytest.mark.gpu
+@_REQUIRES_NATIVE_PIPER
 def test_dense_bshd_strided_layout_with_window_and_lse() -> None:
     torch.manual_seed(177)
     q_bshd = torch.randn(2, 193, 6, 128, device="cuda", dtype=torch.bfloat16)
@@ -308,7 +312,8 @@ def test_dense_bshd_strided_layout_with_window_and_lse() -> None:
     torch.testing.assert_close(lse, ref_lse, atol=0.08, rtol=0.05)
 
 
-@_REQUIRES_CUDA
+@pytest.mark.gpu
+@_REQUIRES_NATIVE_PIPER
 def test_dense_left_none_right_zero_matches_is_causal() -> None:
     torch.manual_seed(314)
     q = torch.randn(2, 4, 129, 128, device="cuda", dtype=torch.bfloat16)
@@ -320,7 +325,8 @@ def test_dense_left_none_right_zero_matches_is_causal() -> None:
     torch.testing.assert_close(lse_w, lse_c, atol=2e-2, rtol=2e-2)
 
 
-@_REQUIRES_CUDA
+@pytest.mark.gpu
+@_REQUIRES_NATIVE_PIPER
 def test_dense_torch_compile_window_and_lse_fullgraph_dynamic() -> None:
     torch.manual_seed(512)
 
@@ -417,7 +423,8 @@ def _build_pool_and_inputs(
     return q, pool, chunk_to_slot, num_chunks_t, tail_k, tail_v, tail_len_t, full_keys, full_values
 
 
-@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=_REQUIRES_CUDA)])
+@pytest.mark.gpu
+@_REQUIRES_CUDA
 @pytest.mark.parametrize("seq_q", [1, 5, 65, 129])
 @pytest.mark.parametrize(
     ("window_left", "window_right", "is_causal"),
@@ -429,19 +436,16 @@ def _build_pool_and_inputs(
     ],
 )
 def test_cached_decode_sliding_window_matches_reference(
-    device: str,
     seq_q: int,
     window_left: int | None,
     window_right: int | None,
     is_causal: bool,
 ) -> None:
-    if device == "cpu" and seq_q > 5:
-        pytest.skip("keep CPU cached reference test fast")
     torch.manual_seed(1200 + seq_q + (window_left or 0))
     chunk_counts = [2, 1]
     tail_lens = [37, 0] if seq_q == 1 else [max(seq_q, 65), max(seq_q, 32)]
     q, pool, c2s, nc, tk, tv, tl, full_k, full_v = _build_pool_and_inputs(
-        device=device,
+        device="cuda",
         dtype=torch.bfloat16,
         head_dim=128,
         chunk_counts=chunk_counts,
@@ -742,7 +746,8 @@ def test_merge_attention_lse_torch_compile_single_triton_launch() -> None:
 # --- ConvRot INT8 Piper FX guard safety ---
 
 
-@_REQUIRES_CUDA
+@pytest.mark.gpu
+@_REQUIRES_NATIVE_PIPER
 def test_convrot_int8_piper_compile_does_not_fuse_window_or_lse() -> None:
     torch.manual_seed(999)
     hidden = torch.randn(1, 65, 256, device="cuda", dtype=torch.bfloat16)
@@ -764,8 +769,10 @@ def test_convrot_int8_piper_compile_does_not_fuse_window_or_lse() -> None:
     torch.testing.assert_close(actual, expected, atol=1e-2, rtol=1e-2)
 
 
-@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=_REQUIRES_CUDA)])
-def test_large_int64_max_windows_do_not_overflow(device: str) -> None:
+@pytest.mark.gpu
+@_REQUIRES_NATIVE_PIPER
+def test_large_int64_max_windows_do_not_overflow() -> None:
+    device = "cuda"
     int64_max = (1 << 63) - 1
     torch.manual_seed(1234)
     q = torch.randn(1, 4, 128, 64, device=device, dtype=torch.bfloat16)

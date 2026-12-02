@@ -7,6 +7,9 @@ from _compile_capture import TargetCapturePass
 
 import piper_kernels
 from piper_kernels import SparsePiperAttention
+from piper_kernels.attention.sparse_piper_attention.reference import (
+    reference_sparse_piper_attention,
+)
 
 
 def _inputs(
@@ -26,24 +29,26 @@ def test_public_api_exports_sparse_attention_backend() -> None:
     assert piper_kernels.SparsePiperAttention is SparsePiperAttention
 
 
-@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.gpu)])
+@pytest.mark.gpu
 @pytest.mark.parametrize("head_dim", [64, 128])
 @pytest.mark.parametrize("ratio", [0.5, 1.0])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.float32])
-def test_attention_preserves_dtype_and_accuracy(device, head_dim, ratio, dtype):
-    if device == "cuda" and not sparse_piper_native_available(head_dim):
+def test_attention_preserves_dtype_and_accuracy(head_dim, ratio, dtype):
+    if not sparse_piper_native_available(head_dim):
         pytest.skip("requires a native sparse-attention backend")
-    operands = tuple(tensor.to(dtype) for tensor in _inputs(device, 193, head_dim))
+    operands = tuple(tensor.to(dtype) for tensor in _inputs("cuda", 193, head_dim))
     attention = SparsePiperAttention((ratio, ratio))
     actual = attention(*operands, sparse_key_blocks=3)
     assert actual.dtype is dtype
     assert actual.shape == operands[0].shape
     assert torch.isfinite(actual).all()
-    if device == "cuda":
-        # Compare native quantized attention with the portable unquantized path.
-        expected = attention(*(tensor.cpu() for tensor in operands), sparse_key_blocks=3)
-        relative_error = (actual.cpu().float() - expected.float()).norm() / expected.float().norm()
-        assert relative_error < 0.03
+    expected = reference_sparse_piper_attention(
+        *(tensor.cpu() for tensor in operands),
+        head_keep_ratios=(ratio, ratio),
+        sparse_key_blocks=3,
+    )
+    relative_error = (actual.cpu().float() - expected.float()).norm() / expected.float().norm()
+    assert relative_error < 0.03
 
     # An intermediate store in a narrower dtype (BF16 for FP16; FP16 or BF16
     # for FP32) rounds this value to 1, while 2^-12 stays well above RDNA4's
@@ -75,10 +80,15 @@ def test_routing_policy_is_validated_at_construction() -> None:
         SparsePiperAttention((1.0,), routing="unknown")
 
 
+@pytest.mark.gpu
+@pytest.mark.skipif(
+    not sparse_piper_native_available(),
+    reason="requires a native sparse-attention backend",
+)
 @pytest.mark.parametrize("routing", ["mean", "minmax"])
 def test_dense_suffix_is_included_for_prefix_and_suffix_queries(routing: str) -> None:
     shape = (1, 3 * 64, 2, 128)
-    query = torch.zeros(shape, dtype=torch.bfloat16)
+    query = torch.zeros(shape, dtype=torch.bfloat16, device="cuda")
     key = torch.zeros_like(query)
     value = torch.empty_like(query)
     value[:, :64] = 1
@@ -89,23 +99,24 @@ def test_dense_suffix_is_included_for_prefix_and_suffix_queries(routing: str) ->
     with torch.no_grad():
         output = attention(query, key, value, sparse_key_blocks=2)
 
-    expected_by_head = torch.tensor([5.5, 13 / 3], dtype=torch.bfloat16)
+    expected_by_head = torch.tensor([5.5, 13 / 3], dtype=torch.bfloat16, device="cuda")
     assert output.shape == query.shape
-    torch.testing.assert_close(output, expected_by_head[None, None, :, None].expand_as(output))
+    torch.testing.assert_close(
+        output, expected_by_head[None, None, :, None].expand_as(output), atol=0.04, rtol=0
+    )
 
 
-@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.gpu)])
+@pytest.mark.gpu
 @pytest.mark.parametrize("sparse_query_blocks", [0, 2, 3])
 @pytest.mark.parametrize("head_dim", [64, 128])
 def test_dense_query_suffix_bypasses_sparse_routes(
-    device: str,
     head_dim: int,
     sparse_query_blocks: int,
 ) -> None:
-    if device == "cuda" and not sparse_piper_native_available():
+    if not sparse_piper_native_available(head_dim):
         pytest.skip("requires a native sparse-attention backend")
     shape = (1, 3 * 64, 1, head_dim)
-    query = torch.zeros(shape, dtype=torch.bfloat16, device=device)
+    query = torch.zeros(shape, dtype=torch.bfloat16, device="cuda")
     key = torch.zeros_like(query)
     value = torch.empty_like(query)
     value[:, :64] = 1
@@ -142,8 +153,13 @@ def test_sparse_query_block_boundary_is_validated(sparse_query_blocks: object) -
         )
 
 
+@pytest.mark.gpu
+@pytest.mark.skipif(
+    not sparse_piper_native_available(),
+    reason="requires a native sparse-attention backend",
+)
 def test_backend_accepts_sparse_prefix_length_changes_without_derived_state() -> None:
-    query, key, value = _inputs()
+    query, key, value = _inputs("cuda")
     attention = SparsePiperAttention((0.5, 0.5))
 
     with torch.no_grad():
@@ -153,12 +169,15 @@ def test_backend_accepts_sparse_prefix_length_changes_without_derived_state() ->
     assert one_block.shape == two_blocks.shape == query.shape
 
 
+@pytest.mark.gpu
 @pytest.mark.parametrize("sequence_length", [64, 65, 127, 128, 129, 181, 191, 192, 193])
 @pytest.mark.parametrize("head_dim", [64, 128])
 def test_public_contract_accepts_ragged_logical_lengths(
     sequence_length: int, head_dim: int
 ) -> None:
-    query, key, value = _inputs(sequence_length=sequence_length, head_dim=head_dim)
+    if not sparse_piper_native_available(head_dim):
+        pytest.skip("requires a native sparse-attention backend")
+    query, key, value = _inputs("cuda", sequence_length=sequence_length, head_dim=head_dim)
     attention = SparsePiperAttention((0.5, 1.0))
 
     with torch.no_grad():
@@ -174,10 +193,15 @@ def test_public_contract_accepts_ragged_logical_lengths(
     assert torch.isfinite(output).all()
 
 
+@pytest.mark.gpu
+@pytest.mark.skipif(
+    not sparse_piper_native_available(),
+    reason="requires a native sparse-attention backend",
+)
 def test_partial_dense_suffix_attends_only_valid_rows() -> None:
     sequence_length = 65
     shape = (1, sequence_length, 2, 128)
-    query = torch.zeros(shape, dtype=torch.bfloat16)
+    query = torch.zeros(shape, dtype=torch.bfloat16, device="cuda")
     key = torch.zeros_like(query)
     value = torch.ones_like(query)
     value[:, -1] = 10
@@ -190,19 +214,18 @@ def test_partial_dense_suffix_attends_only_valid_rows() -> None:
     torch.testing.assert_close(output, expected, atol=0.015625, rtol=0)
 
 
+@pytest.mark.gpu
 @pytest.mark.parametrize("routing", ["mean", "minmax"])
-@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.gpu)])
 @pytest.mark.parametrize("head_dim", [64, 128])
 def test_internal_block_lengths_make_padded_values_unobservable(
     routing: str,
-    device: str,
     head_dim: int,
 ) -> None:
-    if device == "cuda" and not sparse_piper_native_available():
+    if not sparse_piper_native_available(head_dim):
         pytest.skip("requires a native sparse-attention backend")
-    query, key, value = _inputs(device=device, head_dim=head_dim)
-    block_lengths = torch.tensor([64, 17, 51], device=device, dtype=torch.int32)
-    valid_rows = torch.arange(query.shape[1], device=device) % 64
+    query, key, value = _inputs(device="cuda", head_dim=head_dim)
+    block_lengths = torch.tensor([64, 17, 51], device="cuda", dtype=torch.int32)
+    valid_rows = torch.arange(query.shape[1], device="cuda") % 64
     valid_rows = valid_rows < block_lengths.repeat_interleave(64)
     corrupted = [tensor.clone() for tensor in (query, key, value)]
     for tensor in corrupted:
@@ -318,14 +341,14 @@ def test_native_matches_the_portable_quantized_reference(
     ratios: tuple[float, float],
 ) -> None:
     query, key, value = _inputs(head_dim=head_dim)
-    cpu_attention = SparsePiperAttention(ratios)
     cuda_attention = SparsePiperAttention(ratios)
 
     with torch.no_grad():
-        reference = cpu_attention(
+        reference = reference_sparse_piper_attention(
             query,
             key,
             value,
+            head_keep_ratios=ratios,
             sparse_key_blocks=sparse_key_blocks,
         )
         actual = cuda_attention(
@@ -357,10 +380,11 @@ def test_native_ragged_lengths_match_the_portable_reference(
     sparse_key_blocks = sequence_length // 64
 
     with torch.no_grad():
-        expected = attention(
+        expected = reference_sparse_piper_attention(
             query,
             key,
             value,
+            head_keep_ratios=(0.5, 1.0),
             sparse_key_blocks=sparse_key_blocks,
         )
         actual = attention(
@@ -398,6 +422,11 @@ def test_operator_is_opaque_to_a_full_compile_graph(routing: str) -> None:
     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
 
+@pytest.mark.gpu
+@pytest.mark.skipif(
+    not sparse_piper_native_available(),
+    reason="requires a native sparse-attention backend",
+)
 @pytest.mark.parametrize("forced", [False, True])
 def test_compiled_attention_reuses_ratio_profiles(forced: bool) -> None:
     class Model(torch.nn.Module):
@@ -411,11 +440,11 @@ def test_compiled_attention_reuses_ratio_profiles(forced: bool) -> None:
             )
 
     model = Model()
-    operands = _inputs()
+    operands = _inputs("cuda")
     force_tiles = (
         {
-            "force_tile_ids": torch.full((3, 1), 2, dtype=torch.int32),
-            "force_tile_counts": torch.ones(3, dtype=torch.int32),
+            "force_tile_ids": torch.full((3, 1), 2, device="cuda", dtype=torch.int32),
+            "force_tile_counts": torch.ones(3, device="cuda", dtype=torch.int32),
         }
         if forced
         else {}
@@ -439,7 +468,10 @@ def test_compiled_attention_reuses_ratio_profiles(forced: bool) -> None:
 
 
 @pytest.mark.gpu
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA graphs")
+@pytest.mark.skipif(
+    not sparse_piper_native_available(),
+    reason="requires a native sparse-attention backend",
+)
 @pytest.mark.parametrize("forced", [False, True])
 def test_automatic_cuda_graphs_do_not_replay_an_earlier_ratio_profile(forced: bool) -> None:
     class Model(torch.nn.Module):

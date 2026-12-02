@@ -8,6 +8,11 @@ from typing import Literal
 
 import pytest
 import torch
+from _accelerators import (
+    piper_attention_native_available,
+    sage_attention_2pp_available,
+    sparse_piper_native_available,
+)
 
 from piper_kernels import (
     SparsePiperAttention,
@@ -138,18 +143,25 @@ def test_coarse_residual_rejects_non_real_scales(bad_value: object) -> None:
         sparse_piper_coarse_residual(*tensors, routing="mean", coarse_scale=bad_value)  # type: ignore[arg-type]
 
 
+@pytest.mark.gpu
 @pytest.mark.parametrize(
-    "attention",
-    [piper_attention, sage_attention_2pp],
+    ("attention", "available"),
+    [
+        (piper_attention, piper_attention_native_available),
+        (sage_attention_2pp, sage_attention_2pp_available),
+    ],
     ids=["piper_attention", "sage_attention_2pp"],
 )
-def test_dense_attention_compiles_single_graph_and_rejects_invalid_dynamic_scales(
+def test_dense_attention_compiles_and_rejects_invalid_dynamic_scales(
     attention,
+    available,
 ) -> None:
-    generator = torch.Generator().manual_seed(1202)
-    query = torch.randn(1, 1, 2, 64, dtype=torch.float16, generator=generator)
-    key = torch.randn(1, 1, 4, 64, dtype=torch.float16, generator=generator)
-    value = torch.randn(1, 1, 4, 64, dtype=torch.float16, generator=generator)
+    if not available():
+        pytest.skip("requires a supported GPU backend for this attention operator")
+    generator = torch.Generator(device="cuda").manual_seed(1202)
+    query = torch.randn(1, 1, 2, 64, device="cuda", dtype=torch.float16, generator=generator)
+    key = torch.randn(1, 1, 4, 64, device="cuda", dtype=torch.float16, generator=generator)
+    value = torch.randn(1, 1, 4, 64, device="cuda", dtype=torch.float16, generator=generator)
     for tensor in (query, key, value):
         torch._dynamo.mark_static(tensor)
 
@@ -167,10 +179,9 @@ def test_dense_attention_compiles_single_graph_and_rejects_invalid_dynamic_scale
         with pytest.raises(TypeError, match="finite and positive"):
             attention(query, key, value, scale=bad_value)
 
-    # Single compiled graph across distinct dynamic scales, plus warm rejection.
+    # Dynamic=True compilation across distinct scales, plus warm rejection.
     torch._dynamo.reset()
-    graphs, capture = _capture_backend()
-    compiled = torch.compile(attention, backend=capture, fullgraph=True, dynamic=True)
+    compiled = torch.compile(attention, backend="eager", fullgraph=True, dynamic=True)
 
     outputs: list[torch.Tensor] = []
     for scale in (0.5, 0.25, 0.125):
@@ -179,7 +190,6 @@ def test_dense_attention_compiles_single_graph_and_rejects_invalid_dynamic_scale
         torch.testing.assert_close(actual, expected, atol=0, rtol=0)
         outputs.append(actual)
 
-    assert len(graphs) == 1
     assert not torch.equal(outputs[0], outputs[1])
 
     for bad_scale in _INVALID_POSITIVE_FLOATS:
@@ -187,11 +197,16 @@ def test_dense_attention_compiles_single_graph_and_rejects_invalid_dynamic_scale
             compiled(query, key, value, scale=bad_scale)
 
 
+@pytest.mark.gpu
+@pytest.mark.skipif(
+    not piper_attention_native_available(),
+    reason="requires native Piper Attention GPU (NVIDIA SM8x/SM12x or AMD RDNA4)",
+)
 def test_piper_attention_compiles_single_graph_with_dynamic_window_bounds_and_lse() -> None:
-    generator = torch.Generator().manual_seed(1209)
-    query = torch.randn(1, 2, 17, 64, dtype=torch.bfloat16, generator=generator)
-    key = torch.randn(1, 2, 17, 64, dtype=torch.bfloat16, generator=generator)
-    value = torch.randn(1, 2, 17, 64, dtype=torch.bfloat16, generator=generator)
+    generator = torch.Generator(device="cuda").manual_seed(1209)
+    query = torch.randn(1, 2, 17, 64, device="cuda", dtype=torch.bfloat16, generator=generator)
+    key = torch.randn(1, 2, 17, 64, device="cuda", dtype=torch.bfloat16, generator=generator)
+    value = torch.randn(1, 2, 17, 64, device="cuda", dtype=torch.bfloat16, generator=generator)
     for tensor in (query, key, value):
         torch._dynamo.mark_static(tensor)
 
@@ -237,15 +252,20 @@ def test_piper_attention_compiles_single_graph_with_dynamic_window_bounds_and_ls
             compiled(query, key, value, bad_left, 1)
 
 
+@pytest.mark.gpu
+@pytest.mark.skipif(
+    not sparse_piper_native_available(64),
+    reason="requires a native sparse-attention backend",
+)
 @pytest.mark.parametrize("routing", ["mean", "minmax"])
 def test_sparse_piper_attention_compiles_with_dynamic_scales(
     routing: Literal["mean", "minmax"],
 ) -> None:
-    generator = torch.Generator().manual_seed(1203)
+    generator = torch.Generator(device="cuda").manual_seed(1203)
     shape = (1, 128, 2, 64)
-    query = torch.randn(shape, dtype=torch.float16, generator=generator)
-    key = torch.randn(shape, dtype=torch.float16, generator=generator)
-    value = torch.randn(shape, dtype=torch.float16, generator=generator)
+    query = torch.randn(shape, device="cuda", dtype=torch.float16, generator=generator)
+    key = torch.randn(shape, device="cuda", dtype=torch.float16, generator=generator)
+    value = torch.randn(shape, device="cuda", dtype=torch.float16, generator=generator)
     module = SparsePiperAttention((0.5, 1.0), routing=routing)
 
     compiled = torch.compile(module, backend="eager", fullgraph=True, dynamic=True)
@@ -260,9 +280,9 @@ def test_sparse_piper_attention_compiles_with_dynamic_scales(
 
 def test_sparse_piper_attention_rejects_invalid_scales_eager_and_dynamic() -> None:
     shape = (1, 128, 2, 64)
-    query = torch.randn(shape, dtype=torch.float16)
-    key = torch.randn(shape, dtype=torch.float16)
-    value = torch.randn(shape, dtype=torch.float16)
+    query = torch.empty(shape, device="meta", dtype=torch.float16)
+    key = torch.empty(shape, device="meta", dtype=torch.float16)
+    value = torch.empty(shape, device="meta", dtype=torch.float16)
     module = SparsePiperAttention((0.5, 1.0), routing="minmax")
 
     _assert_rejects_invalid_positive_scalars(

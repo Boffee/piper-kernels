@@ -1,4 +1,4 @@
-"""Sparse Piper Attention with NVIDIA, AMD, and portable inference backends."""
+"""Sparse Piper Attention for supported NVIDIA and AMD GPUs."""
 
 from .coarse import (
     apply_coarse_attention_residual,

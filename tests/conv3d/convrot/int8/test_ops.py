@@ -1,7 +1,5 @@
 """Static-scale ConvRot INT8 convolution contracts and kernel correctness."""
 
-import importlib.util
-
 import pytest
 import torch
 
@@ -17,10 +15,8 @@ _CAUSAL_PADDING = {
 
 
 def _native_available() -> bool:
-    return (
-        torch.cuda.is_available()
-        and importlib.util.find_spec("triton") is not None
-        and _policy.supports_target(AcceleratorTarget.from_device(torch.device("cuda")))
+    return torch.cuda.is_available() and _policy.supports_target(
+        AcceleratorTarget.from_device(torch.device("cuda"))
     )
 
 

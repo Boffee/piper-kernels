@@ -1,9 +1,6 @@
 """Pipeline comparisons preserve operation identity, graph evidence, and bounded storage."""
 
-import subprocess
-import sys
 from dataclasses import replace
-from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 from weakref import ref
@@ -74,44 +71,6 @@ def test_unsupported_device_does_not_allocate_inputs_or_models(monkeypatch):
     assert len(implementations) == 2
     assert all(item.unsupported_reason for item in implementations)
     unexpected.assert_not_called()
-
-
-@pytest.mark.parametrize("dependency", ["triton"])
-def test_all_family_discovery_reports_missing_optional_dependencies(dependency):
-    script = """
-import sys
-sys.path.insert(0, sys.argv[1])
-# A None module entry blocks imports and makes find_spec report the missing package.
-dependency = sys.argv[2]
-sys.modules[dependency] = None
-import torch
-from lib.cases import PipelineCase, diagnostic_cases, named_case
-from lib.suite import implementations
-
-for case in diagnostic_cases():
-    providers = implementations(case, torch.device("cpu"))
-    assert providers
-    if isinstance(case, PipelineCase):
-        assert all(provider.unsupported_reason for provider in providers)
-# A visible accelerator must still reject a missing dependency before native imports/allocation.
-torch.cuda.is_available = lambda: True
-providers = implementations(named_case("pipeline-small"), torch.device("cuda"))
-assert all(dependency in provider.unsupported_reason.lower() for provider in providers)
-assert sys.modules[dependency] is None
-"""
-    result = subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            script,
-            str(Path(__file__).resolve().parents[2] / "benchmarks"),
-            dependency,
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert result.returncode == 0, result.stderr
 
 
 def test_sparse_gqa_fusion_is_not_advertised_as_native(monkeypatch):
