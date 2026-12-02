@@ -536,7 +536,9 @@ def gated_delta_net(  # noqa: PLR0913 - unified decode/prefill/MTP operator sign
         beta: Update gate tensor ``[batch, seq_len, h_v]`` in ``query.dtype`` or ``float32``.
         scale: Optional query scaling factor; defaults to ``d_k ** -0.5``.
         use_qk_l2norm: Whether to apply FP32 L2 normalization to ``query`` and ``key``
-            (and ``pending_key``) prior to recurrence.
+            (and ``pending_key``) prior to recurrence. When ``False``, callers must pass
+            well-conditioned keys (e.g., pre-normalized with ``beta * ||k||_2^2 < 2``) so
+            the chunked WY triangular inverse remains stable.
         l2norm_eps: Non-negative epsilon for L2 normalization; defaults to ``1e-6``.
         state: Optional caller-owned recurrent state ``[num_slots, h_v, d_k, d_v]`` in
             ``float32`` (recommended), ``bfloat16``, or ``float16`` with contiguous ``d_v``

@@ -357,6 +357,8 @@ def gdn_chunk_kkt_cumsum_kernel(
             mask=t_mask,
             other=0.0,
         ).to(tl.float32)
+        # Clamp at FP32 exp underflow (-104 -> exp=0) so hard resets keep local cumsum diffs intact.
+        g_val = tl.maximum(g_val, -104.0)
         g_cum = tl.cumsum(g_val, axis=0)
         tl.store(
             g_cum_ptr + b * stride_gcb + offs_t * stride_gct + hv * stride_gch,

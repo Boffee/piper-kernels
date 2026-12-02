@@ -557,6 +557,18 @@ def test_gated_delta_net_pending_replay_preserves_invalid_slot_outputs_for_long_
     torch.testing.assert_close(state_pool, state_ref, rtol=1e-4, atol=1e-4)
     assert torch.equal(state_pool[[0, 2, 3]], guard_before)
 
+    # Large negative hard-reset gate (g=-1e8) preserves subsequent local decay in chunked prefill.
+    q_r = torch.ones((1, 16, 1, 16), device=device, dtype=torch.float32)
+    k_r = torch.ones((1, 16, 1, 16), device=device, dtype=torch.float32) * (16**-0.5)
+    v_r = torch.ones((1, 16, 1, 16), device=device, dtype=torch.float32)
+    b_r = torch.full((1, 16, 1), 0.5, device=device, dtype=torch.float32)
+    g_r = torch.full((1, 16, 1), -1.0, device=device, dtype=torch.float32)
+    g_r[:, 0, :] = -1e8
+    with torch.inference_mode():
+        o_r = gated_delta_net(q_r, k_r, v_r, g_r, b_r, use_qk_l2norm=False, scale=1.0)
+        o_r_ref = gated_delta_net_reference(q_r, k_r, v_r, g_r, b_r, use_qk_l2norm=False, scale=1.0)
+    torch.testing.assert_close(o_r, o_r_ref, rtol=1e-4, atol=1e-4)
+
 
 @pytest.mark.parametrize("device", _DEVICES)
 def test_gated_delta_net_opcheck_and_compile_fullgraph_dynamic(device: str) -> None:
