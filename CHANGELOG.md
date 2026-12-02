@@ -80,6 +80,17 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- **Breaking:** Removed PyTorch `DTensor`/`FSDP2` weight hooks and distributed collective
+  plumbing (`piper_kernels.weights._fsdp`, opaque 1-D flat views, full-extent `dim=0`
+  slices, `piper_kernels._distributed`, `piper_kernels.fusions.attention._distributed_fold`,
+  `piper_kernels.fusions.convrot_int8_piper.distributed_output`,
+  `piper_kernels.fusions.convrot_int8_sparse_piper.{_distributed_compile,distributed_output,kv_gather}`,
+  `piper_kernels::convrot_int8_sparse_piper_gather_project_kv`, and `comm_group_size` /
+  `comm_group_name` parameters on attention-output custom ops). `piper_kernels` stays
+  strictly single-device while retaining local weight-slicing helpers in
+  `piper_kernels.weights.sharding` (`shard_quantized_weight`, `trellis_row_shard_byte_range`,
+  `ByteRange`).
+
 - **Breaking:** Removed the legacy FX linear compiler pass (`linear` flag from
   `piper_kernels.compile_options(...)`, `piper_kernels.linear.{_preparation_sharing,_input_activation_compile}`,
   `piper_kernels.linear.convrot.int8.{_compile,_distributed_compile}`, and

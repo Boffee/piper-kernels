@@ -364,9 +364,6 @@ def test_unsupported_block1_operations_raise_not_implemented() -> None:
     weight = _make_weight(4, 256, block_size=256, group_size=64)
     x = torch.randn(2, 256, dtype=torch.bfloat16)
 
-    assert not hasattr(weight, "fsdp_pre_all_gather")
-    assert not hasattr(weight, "fsdp_post_all_gather")
-
     for call in (
         lambda: F.embedding(torch.tensor([0, 2]), weight.t()),
         lambda: F.embedding(torch.tensor([0, 2]), weight, max_norm=1.0),

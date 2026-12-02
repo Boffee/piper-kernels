@@ -18,7 +18,6 @@ from piper_kernels.weights._dispatch import (
     require_untransposed,
     validate_row_slice_bounds,
 )
-from piper_kernels.weights._fsdp import FSDPWeightMixin, register_fsdp_ops
 from piper_kernels.weights._matmul import register_matrix_ops
 from piper_kernels.weights._update import UpdatableWeightMixin, register_update_ops
 from piper_kernels.weights._views import register_view_ops
@@ -104,7 +103,7 @@ def _quantize_hp_tensors(
     return qdata, scales, per_tensor_scale
 
 
-class PiperNVFP4Tensor(FSDPWeightMixin, UpdatableWeightMixin, QuantizedWeight):  # pyright: ignore[reportIncompatibleMethodOverride]
+class PiperNVFP4Tensor(UpdatableWeightMixin, QuantizedWeight):  # pyright: ignore[reportIncompatibleMethodOverride]
     """NVFP4 weight storage, quantization metadata, and tensor dispatch hooks."""
 
     _format_name: ClassVar[str] = "NVFP4"
@@ -162,7 +161,7 @@ class PiperNVFP4Tensor(FSDPWeightMixin, UpdatableWeightMixin, QuantizedWeight): 
         transposed = qdata.stride(-2) < qdata.stride(-1)
         shape = _layout.tensor_size_fp4x2_to_hp(tuple(qdata.shape), transposed=transposed)
         # Reconstruct logical strides independently of packed storage strides so
-        # transposes expose reversed logical strides to DTensor and AOTAutograd.
+        # transposes expose reversed logical strides to AOTAutograd.
         canonical_shape = (*shape[:-2], shape[-1], shape[-2]) if transposed else shape
         strides = make_contiguous_strides_for(cast(Any, canonical_shape))
         if transposed:
@@ -447,7 +446,6 @@ class PiperNVFP4Tensor(FSDPWeightMixin, UpdatableWeightMixin, QuantizedWeight): 
 
 
 register_view_ops(PiperNVFP4Tensor)
-register_fsdp_ops(PiperNVFP4Tensor)
 register_matrix_ops(PiperNVFP4Tensor)
 register_update_ops(PiperNVFP4Tensor, format_name=PiperNVFP4Tensor._update_format_name)
 

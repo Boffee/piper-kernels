@@ -394,7 +394,6 @@ class QuantizedWeight(torch.Tensor):
 
     _format_name: ClassVar[str]
     _contiguous_memory_format_only: ClassVar[bool] = False
-    _supports_flat_1d_view: ClassVar[bool] = False
     _validates_storage_in_new: ClassVar[bool] = False
     _ATEN_OP_TABLE: ClassVar[dict[Any, Callable[..., Any]]] = {}
     _TORCH_FN_TABLE: ClassVar[dict[Any, Callable[..., Any]]] = {}

@@ -13,7 +13,6 @@ from piper_kernels.weights._dispatch import (
     require_untransposed,
     validate_row_slice_bounds,
 )
-from piper_kernels.weights._fsdp import FSDPWeightMixin, register_fsdp_ops
 from piper_kernels.weights._matmul import register_matrix_ops
 from piper_kernels.weights._update import UpdatableWeightMixin, register_update_ops
 from piper_kernels.weights._views import register_view_ops
@@ -25,7 +24,7 @@ from piper_kernels.weights.convrot.int8._quantization import (
 )
 
 
-class ConvRotInt8Tensor(FSDPWeightMixin, UpdatableWeightMixin, QuantizedWeight):  # pyright: ignore[reportIncompatibleMethodOverride]
+class ConvRotInt8Tensor(UpdatableWeightMixin, QuantizedWeight):  # pyright: ignore[reportIncompatibleMethodOverride]
     """INT8 rotated weight with per-output scale and logical floating dtype.
 
     Use :meth:`from_quantized` for existing quantized storage or :meth:`from_hp`
@@ -239,7 +238,6 @@ class ConvRotInt8Tensor(FSDPWeightMixin, UpdatableWeightMixin, QuantizedWeight):
 
 
 register_view_ops(ConvRotInt8Tensor)
-register_fsdp_ops(ConvRotInt8Tensor)
 register_matrix_ops(ConvRotInt8Tensor)
 register_update_ops(ConvRotInt8Tensor, format_name=ConvRotInt8Tensor._update_format_name)
 

@@ -18,7 +18,6 @@ from piper_kernels.attention.kernels.qk_quantization.int8.sage.reference import 
 )
 from piper_kernels.attention.piper_attention import _quantized_dispatch
 from piper_kernels.compiler import bind_call, node_tensor_metadata
-from piper_kernels.fusions.attention import _distributed_fold as distributed_fold
 from piper_kernels.fusions.attention import _head_slices as head_slices
 from piper_kernels.fusions.attention import _projected_qk_compile as projected_compile
 from piper_kernels.fusions.attention import _residual_fold as residual_fold
@@ -511,7 +510,7 @@ _HEAD_SLICING = head_slices.HeadSlicing(
     columns="weight_qdata",
     once=("bias",),
     alignment="group_size",
-    unsliceable=("comm_group_size",),
+    unsliceable=(),
     # Dense launches lose efficiency at half the heads, and at H3's shape the add has
     # room below the K projection's peak, so full-size windows add little peak.
     widened_window_rows="query_chunk_rows",
@@ -519,17 +518,8 @@ _HEAD_SLICING = head_slices.HeadSlicing(
 )
 
 
-def fold_distributed_attention_output(graph: torch.fx.Graph) -> bool:
-    """Fold ``projected_query_attention_output -> reduce_scatter -> (optional) residual_add_``."""
-    return distributed_fold.fold_distributed_projected_output(
-        graph,
-        output_op=_kernels.convrot_int8_piper_projected_query_attention_output.default,
-        residual_op=_kernels.convrot_int8_piper_projected_query_attention_residual_add_.default,
-    )
-
-
 def fold_attention_output(graph: torch.fx.Graph) -> bool:
-    """Fold dense attention output projections, residual adds, and reduce-scatters."""
+    """Fold dense attention output projections and residual adds."""
     changed = _output_compile.fold_attention_output(graph)
     if changed:
         # Drop the replaced attention, so the fused output alone reads its K and V.
@@ -543,7 +533,6 @@ def fold_attention_output(graph: torch.fx.Graph) -> bool:
         )
         or changed
     )
-    changed = fold_distributed_attention_output(graph) or changed
     if changed:
         graph.eliminate_dead_code()
         graph.lint()
@@ -553,5 +542,4 @@ def fold_attention_output(graph: torch.fx.Graph) -> bool:
 __all__ = [
     "fold_attention_output",
     "fold_attention_projections",
-    "fold_distributed_attention_output",
 ]
