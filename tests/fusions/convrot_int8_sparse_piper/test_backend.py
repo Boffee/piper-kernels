@@ -51,7 +51,7 @@ _DEFAULT_PROFILE = SparsePiperAttention((0.5, 1.0))._ratio_profile
 
 
 def _apply_attention_passes(graph: torch.fx.Graph) -> list[object]:
-    passes = compile_options(linear=False, ffn=False, attention=True)["post_grad_custom_pre_pass"]
+    passes = compile_options(linear=False, attention=True)["post_grad_custom_pre_pass"]
     assert isinstance(passes, tuple)
     for compiler_pass in passes:
         compiler_pass(graph, is_inference=True)

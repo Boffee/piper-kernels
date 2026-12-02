@@ -194,135 +194,79 @@ def _linear(case: LinearCase, device: torch.device, format_name: LinearFormat) -
 
 
 def _ffn_reference(
-    source: torch.Tensor, weights: list[torch.Tensor], activation: str
+    source: torch.Tensor, gate_up: torch.Tensor, down: torch.Tensor, activation: str
 ) -> torch.Tensor:
-    projected = F.linear(source.double(), weights[0].double())
+    projected = F.linear(source.double(), gate_up.double())
     if activation == "gelu":
         activated = F.gelu(projected, approximate="tanh")
     else:
-        activated = projected * F.silu(F.linear(source.double(), weights[1].double()))
-    return F.linear(activated, weights[-1].double())
+        gate, up = projected.chunk(2, dim=-1)
+        activated = F.silu(gate) * up
+    return F.linear(activated, down.double())
 
 
 def _int8_ffn_reference(
-    source: torch.Tensor, weights: list[torch.Tensor], activation: str
+    source: torch.Tensor, gate_up: torch.Tensor, down: torch.Tensor, activation: str
 ) -> torch.Tensor:
     """Chain portable W8A8 projections with the fused FFN's FP32 activation boundary."""
     from piper_kernels.linear.convrot.int8 import reference
     from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
 
-    packed = [cast(ConvRotInt8Tensor, weight) for weight in weights]
-    projections = torch.cat(
-        [
-            reference.linear(source, weight.qdata.cpu(), weight.scale.cpu(), weight.group_size)
-            for weight in packed[:-1]
-        ],
-        dim=-1,
+    packed_gu = cast(ConvRotInt8Tensor, gate_up)
+    packed_down = cast(ConvRotInt8Tensor, down)
+    projections = reference.linear(
+        source, packed_gu.qdata.cpu(), packed_gu.scale.cpu(), packed_gu.group_size
     )
-    down = packed[-1]
     return reference.linear(
         projections,
-        down.qdata.cpu(),
-        down.scale.cpu(),
-        down.group_size,
+        packed_down.qdata.cpu(),
+        packed_down.scale.cpu(),
+        packed_down.group_size,
         activation_fn="gelu_tanh" if activation == "gelu" else "swiglu",
-        up_first=activation == "swiglu",
     )
 
 
 def _ffn_launch(
     source: torch.Tensor,
-    weights: list[torch.Tensor],
+    gate_up: torch.Tensor,
+    down: torch.Tensor,
     case: FFNCase,
     format_name: WeightFormat,
-) -> tuple[Callable[[], torch.Tensor], int | None]:
+) -> Callable[[], torch.Tensor]:
     if format_name == "torch":
 
         def run() -> torch.Tensor:
-            up = F.linear(source, weights[0])
-            activated = (
-                F.gelu(up, approximate="tanh")
-                if case.activation == "gelu"
-                else up * F.silu(F.linear(source, weights[1]))
-            )
-            return F.linear(activated, weights[-1])
+            projected = F.linear(source, gate_up)
+            if case.activation == "gelu":
+                activated = F.gelu(projected, approximate="tanh")
+            else:
+                gate, up = projected.chunk(2, dim=-1)
+                activated = F.silu(gate) * up
+            return F.linear(activated, down)
 
-        return run, None
+        return run
+    from piper_kernels.ffn import ffn
+
     activation_fn = "gelu_tanh" if case.activation == "gelu" else "swiglu"
-    if format_name == "convrot_int8":
-        from piper_kernels.fusions.ffn import _convrot_int8 as int8_ffn
-        from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
-
-        packed = [cast(ConvRotInt8Tensor, weight) for weight in weights]
-        linears = tuple(
-            int8_ffn.LinearOperands(weight.qdata, weight.scale, None, weight.group_size, None)
-            for weight in packed
-        )
-        chunk_rows = int8_ffn.default_chunk_rows(
-            source, packed[0].qdata, packed[-1].qdata, activation_fn, adds_residual=False
-        )
-        return partial(
-            int8_ffn.run_chunked_ffn,
-            source,
-            linears[:-1],
-            linears[-1],
-            activation_fn,
-            chunk_rows,
-        ), chunk_rows
-
-    from piper_kernels.fusions.ffn import _nvfp4 as nvfp4_ffn
-    from piper_kernels.weights.convrot.nvfp4 import ConvRotNVFP4Tensor
-    from piper_kernels.weights.nvfp4 import PiperNVFP4Tensor
-
-    nv_weights = [cast(PiperNVFP4Tensor, weight) for weight in weights]
-    groups = [
-        cast(ConvRotNVFP4Tensor, weight).group_size if format_name == "convrot_nvfp4" else None
-        for weight in nv_weights
-    ]
-    nv_linears = tuple(
-        nvfp4_ffn.LinearOperands(
-            weight.qdata,
-            weight.scale,
-            weight.per_tensor_scale,
-            None,
-            None,
-            True,
-            group,
-            weight.high_first,
-        )
-        for weight, group in zip(nv_weights, groups, strict=True)
-    )
-    chunk_rows = nvfp4_ffn.default_chunk_rows(
-        source, nv_weights[0].qdata, nv_weights[-1].qdata, activation_fn, adds_residual=False
-    )
-    return partial(
-        nvfp4_ffn.run_chunked_ffn,
-        source,
-        nv_linears[:-1],
-        nv_linears[-1],
-        activation_fn,
-        chunk_rows,
-    ), chunk_rows
+    return partial(ffn, source, gate_up, down, activation_fn=activation_fn)
 
 
 def _ffn(case: FFNCase, device: torch.device, format_name: WeightFormat) -> Operation:
     dtype = getattr(torch, case.dtype)
     source = normal_tensor((case.rows, case.width), dtype=dtype, device=_CPU, seed=case.seed)
-    shapes = [(case.intermediate, case.width)] * (1 if case.activation == "gelu" else 2)
-    shapes.append((case.width, case.intermediate))
-    dense = [
-        _dense_weight(rows, columns, dtype, case.seed + index + 1)
-        for index, (rows, columns) in enumerate(shapes)
-    ]
+    gate_up_rows = case.intermediate if case.activation == "gelu" else 2 * case.intermediate
+    gate_up_dense = _dense_weight(gate_up_rows, case.width, dtype, case.seed + 1)
+    down_dense = _dense_weight(case.width, case.intermediate, dtype, case.seed + 2)
     selected = sample_indices(case.rows, device=_CPU)
-    expected = _ffn_reference(source[selected], dense, case.activation)
-    weights = [_pack_weight(weight, format_name, device) for weight in dense]
+    expected = _ffn_reference(source[selected], gate_up_dense, down_dense, case.activation)
+    gate_up = _pack_weight(gate_up_dense, format_name, device)
+    down = _pack_weight(down_dense, format_name, device)
     quantized_expected = (
-        _int8_ffn_reference(source[selected], weights, case.activation)
+        _int8_ffn_reference(source[selected], gate_up, down, case.activation)
         if format_name == "convrot_int8"
         else None
     )
-    run, chunk_rows = _ffn_launch(source.to(device), weights, case, format_name)
+    run = _ffn_launch(source.to(device), gate_up, down, case, format_name)
 
     def check(actual: torch.Tensor) -> QualityCheck:
         validate_output_metadata(actual, (case.rows, case.width), dtype)
@@ -358,7 +302,6 @@ def _ffn(case: FFNCase, device: torch.device, format_name: WeightFormat) -> Oper
             "down_group_size": _group_size(case.intermediate)
             if format_name.startswith("convrot")
             else None,
-            "chunk_rows": chunk_rows,
             "bias": False,
         },
     )

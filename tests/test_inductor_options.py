@@ -74,7 +74,7 @@ def test_compile_pass_uuid_changes_with_any_package_source(tmp_path: Path) -> No
         package,
         ignore=shutil.ignore_patterns("__pycache__"),
     )
-    compiler_pass = _PiperPostGradPass(linear=True, ffn=True, attention=True)
+    compiler_pass = _PiperPostGradPass(linear=True, attention=True)
     copied = _load_inductor_options(package).compute_compile_pass_uuid(compiler_pass)
     assert copied == compiler_pass.uuid()
 
@@ -85,13 +85,12 @@ def test_compile_pass_uuid_changes_with_any_package_source(tmp_path: Path) -> No
 
 
 def test_distinct_feature_combinations_produce_distinct_uuids() -> None:
-    seen: dict[tuple[bool, bool, bool, bool, bool], bytes] = {}
-    for linear, ffn, attention, attention_output, residual_updates in itertools.product(
-        (False, True), repeat=5
+    seen: dict[tuple[bool, bool, bool, bool], bytes] = {}
+    for linear, attention, attention_output, residual_updates in itertools.product(
+        (False, True), repeat=4
     ):
         opts = compile_options(
             linear=linear,
-            ffn=ffn,
             attention=attention,
             attention_output=attention_output,
             residual_updates=residual_updates,
@@ -99,7 +98,6 @@ def test_distinct_feature_combinations_produce_distinct_uuids() -> None:
         passes = opts.get("post_grad_custom_pre_pass")
         effective = (
             linear,
-            ffn,
             attention or attention_output,
             attention_output,
             residual_updates,
@@ -134,7 +132,6 @@ def test_distinct_feature_combinations_produce_distinct_uuids() -> None:
 def test_uuid_and_options_are_invariant_to_composition_call_order() -> None:
     direct = compile_options(
         linear=True,
-        ffn=True,
         attention=True,
         attention_output=True,
         residual_updates=True,
@@ -145,13 +142,11 @@ def test_uuid_and_options_are_invariant_to_composition_call_order() -> None:
             compile_options(linear=False, conv3d=True),
             residual_updates=True,
         ),
-        ffn=True,
         attention_output=True,
     )
     order_b = compile_options(
         compile_options(
             compile_options(attention_output=True),
-            ffn=True,
             conv3d=True,
         ),
         residual_updates=True,
@@ -180,8 +175,8 @@ def test_compile_options_compose_without_mutating_or_duplicating() -> None:
         "pre_grad_custom_pass": existing_before,
     }
 
-    combined = compile_options(original_options, ffn=True, conv3d=True)
-    repeated = compile_options(combined, ffn=True, conv3d=True)
+    combined = compile_options(original_options, linear=True, conv3d=True)
+    repeated = compile_options(combined, linear=True, conv3d=True)
 
     assert original_options["post_grad_custom_pre_pass"] == [existing_before]
     assert original_options["pre_grad_custom_pass"] is existing_before
@@ -211,7 +206,7 @@ def test_compile_options_compose_without_mutating_or_duplicating() -> None:
     assert merged_passes[0] is existing_before
     assert merged_passes[2] is existing_after
     assert isinstance(merged_passes[1], _PiperPostGradPass)
-    assert merged_passes[1].ffn is True
+    assert merged_passes[1].linear is True
     assert merged_passes[1].attention is True
     assert merged_passes[1].residual_updates is True
     assert merged["allow_buffer_reuse"] is False
@@ -231,7 +226,7 @@ def test_hooks_deduplicate_and_order_deterministically() -> None:
 
 @pytest.mark.parametrize(
     "flag",
-    ["linear", "ffn", "attention", "attention_output", "residual_updates", "conv3d"],
+    ["linear", "attention", "attention_output", "residual_updates", "conv3d"],
 )
 def test_compile_options_rejects_non_boolean_flags(flag: str) -> None:
     with pytest.raises(TypeError, match="boolean"):

@@ -593,7 +593,7 @@ def test_trellis_swiglu_ffn_compile_skips_int8_fx_passes(device: str) -> None:
     compiled = torch.compile(
         trellis_ffn,
         fullgraph=True,
-        options=capture.wrap_options(compile_options(ffn=True, attention=True)),
+        options=capture.wrap_options(compile_options(attention=True)),
     )
     actual = compiled(x)
     assert isinstance(actual, torch.Tensor)

@@ -165,6 +165,51 @@ assert vectors.shape == (1, 3, 256)
 `padding_idx` affects only gradients, so it does not change a lookup. `max_norm`
 renormalization and transposed weights raise `NotImplementedError`.
 
+## Run a feed-forward network (FFN)
+
+`piper_kernels.ffn.ffn` runs a unified feed-forward network across dense floating-point
+weights, `ConvRotInt8Tensor`, `ConvRotTrellisTensor`, `PiperNVFP4Tensor` (W4A4 and
+W4A16), and `ConvRotNVFP4Tensor` (W4A4 and W4A16), including mixed `gate_up`/`down`
+weight formats on plain local tensors (callers manage sharding and collectives outside
+`ffn`).
+
+For `activation_fn="swiglu"` (default), `gate_up_weight` is a single fused `[2 * I, H]`
+matrix ordered as `[gate | up]` when `up_first=False` (default) or `[up | gate]` when
+`up_first=True`. For `activation_fn="gelu_tanh"`, `gate_up_weight` has shape `[I, H]`.
+
+```python
+import torch
+from piper_kernels.ffn import ffn
+from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
+
+gate_up = ConvRotInt8Tensor.from_hp(
+    torch.randn(1024, 256, dtype=torch.bfloat16), group_size=64
+).cuda()
+down = ConvRotInt8Tensor.from_hp(torch.randn(256, 512, dtype=torch.bfloat16), group_size=64).cuda()
+hidden = torch.randn(1, 128, 256, device="cuda", dtype=torch.bfloat16)
+gate = torch.randn(4, 256, device="cuda", dtype=torch.bfloat16)
+indices = torch.randint(0, 4, (128,), device="cuda", dtype=torch.int32)
+
+with torch.inference_mode():
+    # Optional in-place gated residual update with bounded workspace chunking:
+    ffn(
+        hidden,
+        gate_up,
+        down,
+        residual=hidden,
+        residual_gate=gate,
+        residual_gate_indices=indices,
+        out=hidden,
+    )
+```
+
+On supported GPUs, homogeneous `ConvRotInt8Tensor` and SM120 W4A4 NVFP4 / ConvRot NVFP4
+pairs run bounded-workspace chunked FFN kernels (both eagerly and under
+`torch.compile(fullgraph=True, dynamic=True)` and CUDA Graphs) with fused residual
+epilogues; `ConvRotTrellisTensor`, W4A16 NVFP4, mixed pairs, dense weights (with full
+autograd when `out=None`), and CPU/`meta` run through the shared prepared-linear or
+dense path with optional `chunk_rows` chunking.
+
 ## Run a quantized MoE FFN
 
 `piper_kernels.moe` provides offload-first single-token (`M = 1`), small-batch, and prefill
@@ -350,11 +395,8 @@ pipeline (regardless of call order) while preserving unrelated Inductor options:
 
 - **Linears (`linear=True`, default)**: shares input preparation across compatible
   ConvRot INT8, NVFP4, and ConvRot NVFP4 linears (INT8 also fuses exclusive
-  `tanh`-GELU inputs) while preserving static/dynamic scales.
-- **FFNs (`ffn=True`)**: fuses FP16/BF16 ConvRot INT8, NVFP4, and ConvRot NVFP4
-  SwiGLU and exclusive `tanh`-GELU FFNs while preserving scales. When updating a
-  residual stream, enable `residual_updates=True` (see
-  [in-place residual updates](attention.md#update-a-residual-stream-in-place)).
+  `tanh`-GELU inputs) while preserving static/dynamic scales. For direct FFN execution
+  and fused in-place residual updates, call `piper_kernels.ffn.ffn` directly.
 - **Attention (`attention=True`, `attention_output=True`)**: see
   [attention](attention.md#compile-and-fuse-projections).
 - **Conv3D (`conv3d=True`)**: fuses explicit zero/spatial-reflection padding
@@ -582,12 +624,12 @@ unswizzle block scales for the collective and reswizzle into FSDP-managed scale 
 For `device="meta"` initialization, install `device="meta"` quantized weight wrappers
 **before** calling `fully_shard(...)` (FSDP2 detects `fsdp_pre_all_gather` during module
 wrapping), then load local shards with `shard_quantized_weight(..., dim=0)`,
-`DTensor.from_local(..., [Shard(0)])`, and `load_state_dict(..., assign=True)`. Under
-`torch.compile(..., options=compile_options(ffn=True, residual_updates=True))`,
+`DTensor.from_local(..., [Shard(0)])`, and `load_state_dict(..., assign=True)`. Under `torch.compile(..., options=compile_options(residual_updates=True))`,
 `fully_shard` places a graph boundary around its unshard/reshard hooks; wrap the
-residual-updating FFN submodule with `fully_shard` (and commit attention's in-place
-residual before entering it in hybrid TP+SP Attention + FSDP2 FFN blocks) so both
-attention and FFN residual updates fold without recompiles.
+residual-updating FFN submodule (calling `piper_kernels.ffn.ffn(..., residual=hidden, out=hidden)`)
+with `fully_shard` (and commit attention's in-place residual before entering it in hybrid
+TP+SP Attention + FSDP2 FFN blocks) so both attention and FFN residual updates execute
+without recompiles.
 
 ## Storage and checkpoint compatibility
 

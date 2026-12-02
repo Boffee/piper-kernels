@@ -104,7 +104,7 @@ def _make_nvfp4_weight(
 
 
 def _run_pre_passes(module: torch.fx.GraphModule) -> None:
-    passes = compile_options(linear=True, ffn=True)["post_grad_custom_pre_pass"]
+    passes = compile_options(linear=True)["post_grad_custom_pre_pass"]
     assert isinstance(passes, tuple)
     for compiler_pass in passes:
         compiler_pass(module.graph, is_inference=True)

@@ -13,10 +13,10 @@ import piper_kernels.attention.piper_attention
 import piper_kernels.attention.sage_attention_2pp
 import piper_kernels.attention.sparse_piper_attention
 import piper_kernels.conv3d.convrot.int8
+import piper_kernels.ffn
 import piper_kernels.fusions
 import piper_kernels.fusions.convrot_int8_piper
 import piper_kernels.fusions.convrot_int8_sparse_piper
-import piper_kernels.fusions.ffn
 import piper_kernels.fusions.nvfp4_sparse_piper
 import piper_kernels.fusions.residual_updates
 import piper_kernels.linear
@@ -44,6 +44,7 @@ from piper_kernels import (
     sage_attention_2pp,
     sparse_piper_coarse_residual,
 )
+from piper_kernels.ffn import ffn
 from piper_kernels.linear.convrot import convrot_int8_linear
 from piper_kernels.linear.convrot.nvfp4 import convrot_nvfp4_linear
 from piper_kernels.linear.convrot.trellis import convrot_trellis_linear
@@ -65,6 +66,15 @@ def test_removed_convrot_root_package_is_not_importable() -> None:
         importlib.import_module("piper_kernels.convrot")
 
     assert error.value.name == "piper_kernels.convrot"
+
+
+def test_ffn_package_exports_and_legacy_fusion_removed() -> None:
+    assert piper_kernels.ffn.__name__ == "piper_kernels.ffn"
+    assert piper_kernels.ffn.ffn is ffn
+    assert piper_kernels.ffn.__all__ == ["ffn"]
+    with pytest.raises(ModuleNotFoundError) as error:
+        importlib.import_module("piper_kernels.fusions.ffn")
+    assert error.value.name == "piper_kernels.fusions.ffn"
 
 
 def test_convrot_int8_shared_ops_preserve_cpu_imports_without_triton() -> None:
@@ -197,7 +207,6 @@ assert "piper_kernels._inductor_options" not in sys.modules
 
 options = piper_kernels.compile_options(
     linear=True,
-    ffn=True,
     attention=True,
     attention_output=True,
     residual_updates=True,
@@ -304,7 +313,7 @@ import piper_kernels.linear.convrot
 import piper_kernels.linear.nvfp4
 import piper_kernels.linear.convrot.nvfp4
 import piper_kernels.linear.convrot.trellis
-import piper_kernels.fusions.ffn
+import piper_kernels.ffn
 import piper_kernels.fusions.residual_updates
 import piper_kernels.fusions.convrot_int8_piper
 import piper_kernels.fusions.convrot_int8_sparse_piper
@@ -318,7 +327,8 @@ for forbidden in (
     "piper_kernels.linear.convrot.int8._distributed_compile",
     "piper_kernels.linear.convrot.trellis._compile",
     "piper_kernels.linear.nvfp4._compile",
-    "piper_kernels.fusions.ffn._compile",
+    "piper_kernels.ffn._convrot_int8",
+    "piper_kernels.ffn._nvfp4",
     "piper_kernels.fusions.residual_updates._compile",
     "piper_kernels.fusions.convrot_int8_piper._compile",
     "piper_kernels.fusions.convrot_int8_piper._output_compile",
@@ -425,7 +435,6 @@ def test_public_packages_import() -> None:
     assert not hasattr(piper_kernels.linear.nvfp4, "nvfp4_compile_options")
     assert not hasattr(piper_kernels.linear.convrot.nvfp4, "convrot_nvfp4_compile_options")
     assert not hasattr(piper_kernels.conv3d.convrot.int8, "convrot_int8_conv3d_compile_options")
-    assert not hasattr(piper_kernels.fusions.ffn, "ffn_compile_options")
     assert not hasattr(piper_kernels.fusions.residual_updates, "residual_updates_compile_options")
     assert not hasattr(
         piper_kernels.fusions.convrot_int8_piper, "convrot_int8_piper_compile_options"

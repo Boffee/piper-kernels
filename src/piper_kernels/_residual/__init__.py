@@ -11,6 +11,8 @@ from dataclasses import dataclass
 
 import torch
 
+from piper_kernels._triton import runtime as triton_runtime
+
 
 @dataclass(frozen=True, slots=True)
 class ReusableUpdate:
@@ -145,3 +147,40 @@ def validate_residual_add(
     tensors = (residual_add.base, *gates, *(() if reusable is None else (reusable.update,)))
     if torch.is_grad_enabled() and any(tensor.requires_grad for tensor in tensors):
         raise RuntimeError("residual adds are inference-only and do not support autograd")
+
+
+def apply_residual_add(
+    projection: torch.Tensor,
+    residual_add: ResidualAdd,
+    row_offset: int = 0,
+) -> torch.Tensor:
+    """Apply a validated ``ResidualAdd`` via Triton when supported or PyTorch otherwise."""
+    if triton_runtime.supports_device(projection.device):
+        from . import triton as triton_residual  # noqa: PLC0415 - optional GPU backend
+
+        return triton_residual.apply_residual_add(projection, residual_add, row_offset)
+
+    features = projection.shape[-1]
+    projection_rows = projection.view(-1, features)
+    rows = projection_rows.shape[0]
+    base = residual_add.base.view(-1, features)[row_offset : row_offset + rows]
+    output = residual_add.output.view(-1, features)[row_offset : row_offset + rows]
+    if projection.numel():
+        indices = residual_add.gate_indices[row_offset : row_offset + rows]
+        if residual_add.python_indexing:
+            gate_idx = torch.where(indices < 0, indices + residual_add.gate.shape[0], indices)
+        else:
+            gate_idx = indices
+        total = base.float() + (
+            residual_add.gate.index_select(0, gate_idx).float() * projection_rows.float()
+        )
+        reusable = residual_add.reusable
+        if reusable is not None:
+            reusable_idx = (
+                torch.where(indices < 0, indices + reusable.gate.shape[0], indices)
+                if residual_add.python_indexing
+                else indices
+            )
+            total = total + reusable.gate.index_select(0, reusable_idx).float() * output.float()
+        output.copy_(total.to(output.dtype))
+    return output.view(projection.shape)

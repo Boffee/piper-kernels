@@ -36,12 +36,6 @@ _SEMANTIC_LINEAR_OPS = frozenset(
         "piper_kernels::nvfp4_linear",
     }
 )
-_FFN_OPS = _SEMANTIC_LINEAR_OPS | frozenset(
-    {
-        "piper_kernels::convrot_int8_ffn",
-        "piper_kernels::nvfp4_ffn",
-    }
-)
 _DENSE_ATTN_OPS = frozenset(
     {
         "piper_kernels::piper_attention",
@@ -123,13 +117,12 @@ def _compute_package_source_hash() -> bytes:
 class _PiperPostGradPass(CustomInferenceAwareGraphPass):
     """Single phase-ordered post-grad Inductor pass covering all Piper rewrites.
 
-    Phase 0: residual updates; Phase 1: semantic FFN and ConvRot INT8 attention;
+    Phase 0: residual updates; Phase 1: ConvRot INT8 attention;
     Phase 2: linear preparation sharing and quantized all-gather hoisting;
     Phase 3: NVFP4 sparse attention and opt-in dense attention output.
     """
 
     linear: bool = True
-    ffn: bool = False
     attention: bool = False
     attention_output: bool = False
     residual_updates: bool = False
@@ -137,10 +130,9 @@ class _PiperPostGradPass(CustomInferenceAwareGraphPass):
     def __post_init__(self) -> None:
         object.__setattr__(self, "attention", self.attention or self.attention_output)
 
-    def _config_key(self) -> tuple[bool, bool, bool, bool, bool]:
+    def _config_key(self) -> tuple[bool, bool, bool, bool]:
         return (
             self.linear,
-            self.ffn,
             self.attention,
             self.attention_output,
             self.residual_updates,
@@ -150,14 +142,12 @@ class _PiperPostGradPass(CustomInferenceAwareGraphPass):
         self,
         *,
         linear: bool = False,
-        ffn: bool = False,
         attention: bool = False,
         attention_output: bool = False,
         residual_updates: bool = False,
     ) -> _PiperPostGradPass:
         return _PiperPostGradPass(
             linear=self.linear or linear,
-            ffn=self.ffn or ffn,
             attention=self.attention or attention,
             attention_output=self.attention_output or attention_output,
             residual_updates=self.residual_updates or residual_updates,
@@ -170,13 +160,9 @@ class _PiperPostGradPass(CustomInferenceAwareGraphPass):
         *,
         normalize_inputs: bool,
     ) -> bool:
-        changed = False
-        if self.ffn and (op_names & _FFN_OPS):
-            from piper_kernels.fusions.ffn._compile import fold_ffns  # noqa: PLC0415
-
-            changed = fold_ffns(graph) or changed
         if not self.attention:
-            return changed
+            return False
+        changed = False
         if (op_names & _DENSE_ATTN_OPS) and "piper_kernels::convrot_int8_linear" in op_names:
             from piper_kernels.fusions.convrot_int8_piper._compile import (  # noqa: PLC0415
                 fold_attention_projections,
@@ -241,7 +227,7 @@ class _PiperPostGradPass(CustomInferenceAwareGraphPass):
 
             fold_residual_updates(graph)
         normalized = False
-        if (self.linear or self.ffn or self.attention) and (op_names & _SEMANTIC_LINEAR_OPS):
+        if (self.linear or self.attention) and (op_names & _SEMANTIC_LINEAR_OPS):
             from piper_kernels.linear._compile_fx import coalesce_input_casts  # noqa: PLC0415
             from piper_kernels.linear._projection_views import (  # noqa: PLC0415
                 normalize_projection_views,
@@ -339,7 +325,6 @@ def compile_options(
     options: Mapping[str, object] | None = None,
     *,
     linear: bool = True,
-    ffn: bool = False,
     attention: bool = False,
     attention_output: bool = False,
     residual_updates: bool = False,
@@ -353,7 +338,6 @@ def compile_options(
     """
     flags = {
         "linear": linear,
-        "ffn": ffn,
         "attention": attention,
         "attention_output": attention_output,
         "residual_updates": residual_updates,
@@ -364,7 +348,7 @@ def compile_options(
             raise TypeError(f"{name} must be boolean")
 
     combined = dict(options) if options is not None else {}
-    has_post = linear or ffn or attention or attention_output or residual_updates
+    has_post = linear or attention or attention_output or residual_updates
     merged_post = _install_or_merge(
         combined,
         _POST_GRAD_PRE_PASS,
@@ -372,7 +356,6 @@ def compile_options(
         lambda existing: (
             existing.merge(
                 linear=linear,
-                ffn=ffn,
                 attention=attention,
                 attention_output=attention_output,
                 residual_updates=residual_updates,
@@ -381,7 +364,6 @@ def compile_options(
             else (
                 _PiperPostGradPass(
                     linear=linear,
-                    ffn=ffn,
                     attention=attention,
                     attention_output=attention_output,
                     residual_updates=residual_updates,
