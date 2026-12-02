@@ -19,6 +19,7 @@ def _prepare_compiled(
     high_first: bool = False,
     *,
     group_size: int | None = None,
+    up_first: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Apply the activation and pack NVFP4 input in the requested rotation basis."""
     if input.numel() == 0:
@@ -31,27 +32,35 @@ def _prepare_compiled(
             activation_fn,
             high_first,
             group_size=group_size or 0,
+            up_first=up_first,
         )
     if group_size is None:
         from . import triton as nvfp4_triton  # noqa: PLC0415
 
         input_activations.validate_input_activation(activation_fn)
         if dynamic_activation_scale:
-            return nvfp4_triton.prepare_dynamic(input, activation_fn, high_first=high_first)
+            return nvfp4_triton.prepare_dynamic(
+                input, activation_fn, high_first=high_first, up_first=up_first
+            )
         return nvfp4_triton.prepare_static(
-            input, activation_per_tensor_scale, activation_fn, high_first
+            input, activation_per_tensor_scale, activation_fn, high_first, up_first=up_first
         )
 
     from piper_kernels.linear.convrot.nvfp4 import triton as convrot_triton  # noqa: PLC0415
 
     if dynamic_activation_scale:
         return convrot_triton.prepare_dynamic(
-            input, group_size, activation_fn, high_first=high_first
+            input, group_size, activation_fn, high_first=high_first, up_first=up_first
         )
     if activation_per_tensor_scale is None:
         activation_per_tensor_scale = input.new_ones((), dtype=torch.float32)
     return convrot_triton.prepare_static(
-        input, activation_per_tensor_scale, group_size, activation_fn, high_first
+        input,
+        activation_per_tensor_scale,
+        group_size,
+        activation_fn,
+        high_first,
+        up_first=up_first,
     )
 
 
@@ -70,7 +79,7 @@ def _execute_prepared(
         device=input_qdata.device,
         dtype=logical_dtype,
     )
-    if input_qdata.shape[0] == 0:
+    if input_qdata.shape[0] == 0 or weight_qdata.shape[0] == 0:
         return output
     from . import _projection  # noqa: PLC0415
 
@@ -220,7 +229,9 @@ def _prepare_input_fake(
     _high_first: bool = False,
     *,
     group_size: int | None = None,
+    up_first: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    input_activations.validate_up_first(up_first)
     if group_size is not None:
         validate_group_size(group_size)
         if input.ndim == 0:

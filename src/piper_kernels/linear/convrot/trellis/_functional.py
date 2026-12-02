@@ -5,6 +5,7 @@ from typing import Any
 
 import torch
 
+from piper_kernels.linear import _bias
 from piper_kernels.linear._dispatch import (
     apply_linear_autocast,
     bind_linear_arguments,
@@ -80,6 +81,99 @@ def convrot_trellis_linear(
     )
 
 
+def _validate_trellis_prepared_bias(
+    bias: torch.Tensor | None,
+    *,
+    out_features: int,
+    device: torch.device,
+) -> torch.Tensor | None:
+    if bias is None:
+        return None
+    if not isinstance(bias, torch.Tensor):
+        raise TypeError(f"ConvRot linear bias must be a tensor or None, got {type(bias).__name__}")
+    if tuple(bias.shape) != (out_features,):
+        raise ValueError(
+            f"ConvRot linear bias must have shape {(out_features,)}, got {tuple(bias.shape)}"
+        )
+    if bias.device != device:
+        raise ValueError(
+            f"ConvRot input, weight, and bias must share a device, got {device}/{bias.device}"
+        )
+    _bias.validate_dtype(bias, "ConvRot linear")
+    if bias.layout is not torch.strided:
+        raise ValueError("ConvRot linear bias must use strided layout")
+    return bias.contiguous()
+
+
+def convrot_trellis_linear_prepared(
+    input_qdata: torch.Tensor,
+    input_scale: torch.Tensor,
+    weight: ConvRotTrellisTensor,
+    bias: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Apply a ConvRot Trellis weight to a rotated, quantized INT8 activation."""
+    if not isinstance(input_qdata, torch.Tensor) or not isinstance(input_scale, torch.Tensor):
+        raise TypeError("Prepared ConvRot Trellis linear requires tensor input_qdata and scale")
+    if not isinstance(weight, ConvRotTrellisTensor):
+        raise TypeError("Prepared ConvRot Trellis linear requires a ConvRotTrellisTensor weight")
+    require_untransposed(weight, "linear")
+    out_features, in_features, _ = validate_trellis_storage(
+        weight.bitstreams,
+        weight.block_scales,
+        weight.scale,
+        weight.block_size,
+        weight.group_size,
+        weight.dtype,
+        row_offsets=weight.row_offsets,
+        act_per_tensor_scale=weight.act_per_tensor_scale,
+        require_contiguous=True,
+    )
+    weight_device = weight.bitstreams.device
+    if input_qdata.ndim == 0 or input_qdata.shape[-1] != in_features:
+        actual = 0 if input_qdata.ndim == 0 else input_qdata.shape[-1]
+        raise ValueError(
+            f"Prepared ConvRot Trellis input has {actual} features, expected {in_features}"
+        )
+    if input_qdata.dtype is not torch.int8 or input_qdata.layout is not torch.strided:
+        raise ValueError("Prepared ConvRot Trellis input_qdata must be strided int8")
+    if input_scale.dtype is not torch.float32 or input_scale.layout is not torch.strided:
+        raise ValueError("Prepared ConvRot Trellis input_scale must be strided float32")
+    if tuple(input_scale.shape) != tuple(input_qdata.shape[:-1]):
+        raise ValueError(
+            f"Prepared ConvRot Trellis input_scale shape {tuple(input_scale.shape)} "
+            f"must match leading input shape {tuple(input_qdata.shape[:-1])}"
+        )
+    if input_qdata.device != weight_device or input_scale.device != weight_device:
+        raise ValueError(
+            "Prepared ConvRot Trellis input, scale, and weight must share a device, "
+            f"got {input_qdata.device}/{input_scale.device}/{weight_device}"
+        )
+    canonical_bias = _validate_trellis_prepared_bias(
+        bias, out_features=out_features, device=weight_device
+    )
+    if torch.is_grad_enabled() and (
+        input_scale.requires_grad
+        or weight.scale.requires_grad
+        or weight.block_scales.requires_grad
+        or (canonical_bias is not None and canonical_bias.requires_grad)
+    ):
+        raise RuntimeError(
+            "ConvRot linear does not support autograd; detach its inputs or use no_grad"
+        )
+    return _ops.linear(
+        input_qdata,
+        weight.bitstreams,
+        weight.block_scales,
+        weight.scale,
+        weight.row_offsets,
+        canonical_bias,
+        weight.block_size,
+        weight.group_size,
+        input_scale,
+        weight.dtype,
+    )
+
+
 def linear_dispatch(
     _func: Callable[..., torch.Tensor],
     _types: tuple[type, ...],
@@ -96,4 +190,4 @@ def linear_dispatch(
     return convrot_trellis_linear(linear_input, weight, bias)
 
 
-__all__ = ["convrot_trellis_linear", "linear_dispatch"]
+__all__ = ["convrot_trellis_linear", "convrot_trellis_linear_prepared", "linear_dispatch"]
