@@ -4,19 +4,50 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Callable
+from functools import partial
 
 import torch
 
-from piper_kernels.recurrent import causal_conv1d, rms_norm
-from piper_kernels.recurrent.reference import causal_conv1d_reference, rms_norm_reference
+from piper_kernels.recurrent import (
+    causal_conv1d,
+    gated_delta_net,
+    rms_norm,
+    softplus_decay_gates,
+)
+from piper_kernels.recurrent.reference import (
+    causal_conv1d_reference,
+    gated_delta_net_reference,
+    rms_norm_reference,
+    softplus_decay_gates_reference,
+)
 
 
-def _bench_us(fn: Callable[[], object], *, warmup: int = 20, iters: int = 100) -> float:
+def _bench_us(
+    fn: Callable[[], object],
+    *,
+    warmup: int = 20,
+    iters: int = 100,
+    cudagraph: bool = False,
+) -> float:
     for _ in range(warmup):
         fn()
     torch.cuda.synchronize()
     start = torch.cuda.Event(enable_timing=True)
     end = torch.cuda.Event(enable_timing=True)
+    if cudagraph:
+        graph = torch.cuda.CUDAGraph()
+        replay_batch = 10
+        with torch.cuda.graph(graph):
+            for _ in range(replay_batch):
+                fn()
+        torch.cuda.synchronize()
+        outer = max(1, iters // replay_batch)
+        start.record()
+        for _ in range(outer):
+            graph.replay()
+        end.record()
+        torch.cuda.synchronize()
+        return start.elapsed_time(end) * 1e3 / (outer * replay_batch)
     start.record()
     for _ in range(iters):
         fn()
@@ -125,16 +156,145 @@ def _bench_rms_norm(dtype: torch.dtype) -> None:
         )
 
 
+def _bench_gdn(dtype: torch.dtype, *, cudagraph: bool = False) -> None:
+    print(f"\n=== gated_delta_net ({dtype}) ===")
+    cases = [
+        ("Qwen4 decode M=1 (16->48, 128)", 1, 1, 16, 48, 128, 128, False),
+        ("Qwen4 decode M=1 (16->32, 128)", 1, 1, 16, 32, 128, 128, False),
+        ("Qwen4 MTP verify K=4+replay (48)", 1, 4, 16, 48, 128, 128, True),
+        ("Qwen4 prefill T=512 (16->48)", 1, 512, 16, 48, 128, 128, False),
+        ("Qwen4 prefill T=2048 (16->48)", 1, 2048, 16, 48, 128, 128, False),
+        ("Qwen4 prefill T=4096 (16->48)", 1, 4096, 16, 48, 128, 128, False),
+    ]
+    for label, batch, seq_len, h_k, h_v, d_k, d_v, with_pending in cases:
+        q = torch.randn(batch, seq_len, h_k, d_k, device="cuda", dtype=dtype)
+        k = torch.randn(batch, seq_len, h_k, d_k, device="cuda", dtype=dtype)
+        v = torch.randn(batch, seq_len, h_v, d_v, device="cuda", dtype=dtype)
+        g = -torch.nn.functional.softplus(
+            torch.randn(batch, seq_len, h_v, device="cuda", dtype=torch.float32)
+        )
+        beta = torch.sigmoid(torch.randn(batch, seq_len, h_v, device="cuda", dtype=torch.float32))
+        state = torch.randn(batch, h_v, d_k, d_v, device="cuda", dtype=torch.float32) * 0.1
+        pk = torch.randn(batch, 4, h_k, d_k, device="cuda", dtype=dtype) if with_pending else None
+        pv = torch.randn(batch, 4, h_v, d_v, device="cuda", dtype=dtype) if with_pending else None
+        pg = (
+            -torch.nn.functional.softplus(
+                torch.randn(batch, 4, h_v, device="cuda", dtype=torch.float32)
+            )
+            if with_pending
+            else None
+        )
+        pb = (
+            torch.sigmoid(torch.randn(batch, 4, h_v, device="cuda", dtype=torch.float32))
+            if with_pending
+            else None
+        )
+        pl = torch.full((batch,), 3, device="cuda", dtype=torch.int32) if with_pending else None
+        commit = not with_pending
+
+        iters = 100 if seq_len <= 16 else 25
+        warmup = 20 if seq_len <= 16 else 5
+        run_triton = partial(
+            gated_delta_net,
+            q,
+            k,
+            v,
+            g,
+            beta,
+            state=state,
+            pending_key=pk,
+            pending_value=pv,
+            pending_g=pg,
+            pending_beta=pb,
+            pending_len=pl,
+            commit=commit,
+        )
+        run_ref = partial(
+            gated_delta_net_reference,
+            q,
+            k,
+            v,
+            g,
+            beta,
+            state=state,
+            pending_key=pk,
+            pending_value=pv,
+            pending_g=pg,
+            pending_beta=pb,
+            pending_len=pl,
+            commit=commit,
+        )
+
+        with torch.inference_mode():
+            triton_us = _bench_us(run_triton, warmup=warmup, iters=iters, cudagraph=cudagraph)
+            if seq_len <= 512:
+                ref_us = _bench_us(
+                    run_ref,
+                    warmup=2,
+                    iters=5 if seq_len > 16 else 20,
+                    cudagraph=cudagraph and seq_len <= 16,
+                )
+                ref_str = f"ref={ref_us:8.1f} us  speedup={ref_us / triton_us:6.1f}x"
+            else:
+                ref_str = f"tokens/s={batch * seq_len / (triton_us * 1e-6) / 1e6:5.2f}M"
+
+        state_rw_bytes = 2 * state.numel() * state.element_size()
+        io_bytes = (
+            (2 * q.numel() + 2 * v.numel()) * q.element_size()
+            + 2 * beta.numel() * beta.element_size()
+            + state_rw_bytes
+        )
+        bw_gbs = io_bytes / (triton_us * 1e-6) / 1e9
+        print(f"  {label:36s}: triton={triton_us:7.1f} us  {ref_str}  eff_bw={bw_gbs:6.1f} GB/s")
+
+
+def _bench_decay_gates(dtype: torch.dtype, *, cudagraph: bool = False) -> None:
+    print(f"\n=== softplus_decay_gates ({dtype}) ===")
+    for label, shape in (
+        ("GDN gates M=1 (H=48)", (1, 1, 48)),
+        ("GDN gates K=4 (H=48)", (1, 4, 48)),
+        ("GDN gates T=2048 (H=48)", (1, 2048, 48)),
+        ("GDN gates T=2048 B=8 (H=48)", (8, 2048, 48)),
+    ):
+        a = torch.randn(shape, device="cuda", dtype=dtype)
+        b = torch.randn(shape, device="cuda", dtype=dtype)
+        a_log = torch.randn(shape[-1], device="cuda", dtype=torch.float32) * 0.2
+        dt_bias = torch.randn(shape[-1], device="cuda", dtype=torch.float32) * 0.1
+        with torch.inference_mode():
+            triton_us = _bench_us(
+                lambda a_=a, b_=b, al_=a_log, dt_=dt_bias: softplus_decay_gates(a_, b_, al_, dt_),
+                cudagraph=cudagraph,
+            )
+            ref_us = _bench_us(
+                lambda a_=a, b_=b, al_=a_log, dt_=dt_bias: softplus_decay_gates_reference(
+                    a_, b_, al_, dt_
+                ),
+                warmup=5,
+                iters=25,
+                cudagraph=cudagraph,
+            )
+        rw_bytes = 2 * a.numel() * a.element_size() + 2 * a.numel() * 4
+        bw_gbs = rw_bytes / (triton_us * 1e-6) / 1e9
+        print(
+            f"  {label:36s}: triton={triton_us:7.1f} us  ref={ref_us:8.1f} us  "
+            f"speedup={ref_us / triton_us:5.1f}x  eff_bw={bw_gbs:6.1f} GB/s"
+        )
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Benchmark piper_kernels.recurrent operators")
     parser.add_argument("--dtype", choices=("bf16", "fp16", "fp32"), default="bf16")
+    parser.add_argument("--cudagraph", action="store_true", help="Time inside CUDA Graph replay")
     args = parser.parse_args()
     if not torch.cuda.is_available():
         raise SystemExit("CUDA/ROCm GPU required for benchmarks/bench_recurrent.py")
     dtype = {"bf16": torch.bfloat16, "fp16": torch.float16, "fp32": torch.float32}[args.dtype]
-    print(f"Device: {torch.cuda.get_device_name(0)} | PyTorch {torch.__version__}")
+    mode = "CUDA Graph" if args.cudagraph else "eager"
+    print(f"Device: {torch.cuda.get_device_name(0)} | PyTorch {torch.__version__} | {mode}")
     _bench_conv1d(dtype)
     _bench_rms_norm(dtype)
+    _bench_gdn(dtype, cudagraph=args.cudagraph)
+    _bench_decay_gates(dtype, cudagraph=args.cudagraph)
 
 
 if __name__ == "__main__":

@@ -21,7 +21,7 @@ from .attention.sparse_piper_attention import (
     mean_pool_block_values,
     sparse_piper_coarse_residual,
 )
-from .recurrent import causal_conv1d, rms_norm
+from .recurrent import causal_conv1d, gated_delta_net, rms_norm, softplus_decay_gates
 
 
 def compile_options(
@@ -81,6 +81,7 @@ __all__ = [
     "coarse_attention_residual",
     "compile_options",
     "freeze_kv_chunks_",
+    "gated_delta_net",
     "kv_chunk_storage_specs",
     "mean_pool_block_values",
     "merge_attention_lse",
@@ -88,5 +89,6 @@ __all__ = [
     "piper_attention_decode",
     "rms_norm",
     "sage_attention_2pp",
+    "softplus_decay_gates",
     "sparse_piper_coarse_residual",
 ]

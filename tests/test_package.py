@@ -36,6 +36,7 @@ from piper_kernels import (
     coarse_attention_residual,
     compile_options,
     freeze_kv_chunks_,
+    gated_delta_net,
     kv_chunk_storage_specs,
     mean_pool_block_values,
     merge_attention_lse,
@@ -43,6 +44,7 @@ from piper_kernels import (
     piper_attention_decode,
     rms_norm,
     sage_attention_2pp,
+    softplus_decay_gates,
     sparse_piper_coarse_residual,
 )
 from piper_kernels.ffn import ffn
@@ -392,6 +394,7 @@ def test_public_packages_import() -> None:
         "coarse_attention_residual",
         "compile_options",
         "freeze_kv_chunks_",
+        "gated_delta_net",
         "kv_chunk_storage_specs",
         "mean_pool_block_values",
         "merge_attention_lse",
@@ -399,6 +402,7 @@ def test_public_packages_import() -> None:
         "piper_attention_decode",
         "rms_norm",
         "sage_attention_2pp",
+        "softplus_decay_gates",
         "sparse_piper_coarse_residual",
     ]
     assert piper_kernels.attention.__name__ == "piper_kernels.attention"
@@ -463,14 +467,20 @@ def test_public_packages_import() -> None:
 def test_recurrent_package_exports() -> None:
     assert piper_kernels.recurrent.__name__ == "piper_kernels.recurrent"
     assert piper_kernels.causal_conv1d is causal_conv1d
+    assert piper_kernels.gated_delta_net is gated_delta_net
     assert piper_kernels.rms_norm is rms_norm
+    assert piper_kernels.softplus_decay_gates is softplus_decay_gates
     assert piper_kernels.recurrent.causal_conv1d is causal_conv1d
+    assert piper_kernels.recurrent.gated_delta_net is gated_delta_net
     assert piper_kernels.recurrent.rms_norm is rms_norm
+    assert piper_kernels.recurrent.softplus_decay_gates is softplus_decay_gates
     assert piper_kernels.recurrent.__all__ == [
         "ConvActivation",
         "NormGateType",
         "causal_conv1d",
+        "gated_delta_net",
         "rms_norm",
+        "softplus_decay_gates",
     ]
 
 
