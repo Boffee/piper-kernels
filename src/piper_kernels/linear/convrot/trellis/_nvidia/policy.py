@@ -1,4 +1,4 @@
-"""NVIDIA SM12x Trellis A16, ``dp4a`` W8A8 GEMV, Gluon ``mma_v2``, and scratch schedules."""
+"""NVIDIA SM80+ Trellis A16, ``dp4a`` W8A8 GEMV, Gluon ``mma_v2``, and scratch schedules."""
 
 from __future__ import annotations
 
@@ -144,7 +144,7 @@ def select_schedule(
 
 @dataclass(frozen=True, slots=True)
 class NvidiaW8A8GemvSchedule:
-    """Resolved NVIDIA SM12x zero-SMEM Gluon ``dp4a`` W8A8 GEMV launch configuration."""
+    """Resolved NVIDIA SM80+ zero-SMEM Gluon ``dp4a`` W8A8 GEMV launch configuration."""
 
     block_m: int
     block_k: int
@@ -171,9 +171,9 @@ def select_w8a8_gemv_schedule(
     input_dtype: torch.dtype,
     variable_rows: bool,
 ) -> NvidiaW8A8GemvSchedule | None:
-    """Select the fused SM12x zero-SMEM Gluon ``dp4a`` W8A8 GEMV schedule when eligible."""
+    """Select the fused SM80+ zero-SMEM Gluon ``dp4a`` W8A8 GEMV schedule when eligible."""
     if (
-        not target.is_sm12x
+        not target.cuda_capability_at_least(8, 0)
         or input_dtype not in (torch.float16, torch.bfloat16, torch.float32)
         or not 1 <= rows <= NVIDIA_W8A8_GEMV_MAX_ROWS
         or num_sms <= 0
@@ -198,7 +198,7 @@ def select_w8a8_gemv_schedule(
         num_warps, rows_per_warp = (1, 2)
     else:
         num_warps, rows_per_warp = (1, 4)
-    if variable_rows and block_size == 256 and rows <= 3:
+    if target.is_sm12x and variable_rows and block_size == 256 and rows <= 3:
         maxnreg = 80
 
     if low_n:
@@ -241,7 +241,7 @@ def select_w8a8_gemv_schedule(
 
 @dataclass(frozen=True, slots=True)
 class NvidiaGluonW8A8Schedule:
-    """Resolved NVIDIA SM12x Gluon SMEM W8A8 ``mma_v2`` launch configuration."""
+    """Resolved NVIDIA SM80+ Gluon SMEM W8A8 ``mma_v2`` launch configuration."""
 
     block_m: int
     block_n: int
@@ -286,9 +286,9 @@ def select_gluon_w8a8_schedule(
     variable_rows: bool,
     stream_bytes: int | None = None,
 ) -> NvidiaGluonW8A8Schedule | None:
-    """Select the fused SM12x Gluon SMEM W8A8 ``mma_v2`` schedule when eligible."""
+    """Select the fused SM80+ Gluon SMEM W8A8 ``mma_v2`` schedule when eligible."""
     if (
-        not target.is_sm12x
+        not target.cuda_capability_at_least(8, 0)
         or not NVIDIA_W8A8_GEMV_MAX_ROWS < rows <= NVIDIA_GLUON_W8A8_MAX_ROWS
         or block_size not in (64, 128, 192, 256)
         or (not variable_rows and (bytes_per_block <= 0 or bytes_per_block % 4 != 0))

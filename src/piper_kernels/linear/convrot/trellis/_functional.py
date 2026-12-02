@@ -27,16 +27,16 @@ def convrot_trellis_linear(
     """Apply a ConvRot Trellis linear projection to a floating-point activation.
 
     Validates input, weight storage, optional bias, and autograd contracts once at
-    the boundary without host readbacks. On NVIDIA SM12x and AMD RDNA4
+    the boundary without host readbacks. On NVIDIA SM80+ and AMD RDNA4
     (``gfx1200``/``gfx1201``), all batch sizes execute prescaled rounded INT8 W8A8
     matching ``ConvRotInt8`` directly from Trellis bitstreams (zero-SMEM Gluon
-    ``dp4a`` W8A8 GEMV for ``M = 1..8`` and fused Gluon SMEM ``mma_v2`` for
-    ``M = 9..256`` on SM12x; fused ``v_dot4_i32_i8`` GEMV for ``M <= 8`` and fused
-    Gluon LDS WMMA for ``M = 9..512`` on RDNA4; chunked scratch-decoded
-    ``ConvRotInt8`` GEMM elsewhere). On other targets, small batches (``M <= 4``)
-    and targets without an optimized ConvRot INT8 W8A8 backend run continuous
-    block-scaled FP32 accumulation, while larger batches with an INT8 backend run
-    chunked scratch-decoded ConvRot INT8 W8A8 GEMM.
+    ``dp4a`` W8A8 GEMV for ``M = 1..8`` and fused Gluon SMEM ``async_copy`` +
+    ``mma_v2`` for ``M = 9..256`` on SM80+; fused ``v_dot4_i32_i8`` GEMV for
+    ``M <= 8`` and fused Gluon LDS WMMA for ``M = 9..512`` on RDNA4; chunked
+    scratch-decoded ``ConvRotInt8`` GEMM elsewhere). On other targets, small
+    batches (``M <= 4``) and targets without an optimized ConvRot INT8 W8A8
+    backend run continuous block-scaled FP32 accumulation, while larger batches
+    with an INT8 backend run chunked scratch-decoded ConvRot INT8 W8A8 GEMM.
     """
     if not isinstance(input, torch.Tensor) or not isinstance(weight, ConvRotTrellisTensor):
         raise TypeError(

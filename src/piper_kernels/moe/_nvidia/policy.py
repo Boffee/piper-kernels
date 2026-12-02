@@ -200,7 +200,7 @@ _SM12X_W8A8_GEMV_BLOCK_K = 128
 
 @dataclass(frozen=True, slots=True)
 class NvidiaMoeW8A8GemvSchedule:
-    """Resolved NVIDIA SM12x zero-SMEM Gluon ``dp4a`` W8A8 MoE GEMV configuration."""
+    """Resolved NVIDIA SM80+ zero-SMEM Gluon ``dp4a`` W8A8 MoE GEMV configuration."""
 
     block_m: int
     block_k: int
@@ -227,9 +227,9 @@ def select_trellis_w8a8_gemv_schedule(
     bytes_per_block: int,
     variable_rows: bool,
 ) -> NvidiaMoeW8A8GemvSchedule | None:
-    """Select the fused SM12x zero-SMEM Gluon ``dp4a`` W8A8 MoE GEMV schedule when eligible."""
+    """Select the fused SM80+ zero-SMEM Gluon ``dp4a`` W8A8 MoE GEMV schedule when eligible."""
     if (
-        not target.is_sm12x
+        not target.cuda_capability_at_least(8, 0)
         or logical_dtype not in (torch.float16, torch.bfloat16, torch.float32)
         or out_features <= 0
         or in_features <= 0
@@ -246,7 +246,11 @@ def select_trellis_w8a8_gemv_schedule(
             return None
     if not batched:
         block_m = 1
-        num_warps = 1
+        # Consumer SM8x (SM86/SM87/SM89) caps at 16 CTAs/SM (vs 32 on SM80/SM90 and 24 on SM12x);
+        # 2 warps/CTA doubles warp occupancy (32 vs 16 warps/SM) and eliminates ptxas spills.
+        num_warps = (
+            2 if (target.is_cuda_capability(8) and not target.is_cuda_capability(8, 0)) else 1
+        )
         rows_per_warp = 4
     else:
         block_m = (
@@ -256,7 +260,9 @@ def select_trellis_w8a8_gemv_schedule(
         )
         num_warps = 4
         rows_per_warp = 4
-    maxnreg = 96 if (not batched and variable_rows and block_size == 256) else None
+    maxnreg = (
+        96 if (target.is_sm12x and not batched and variable_rows and block_size == 256) else None
+    )
     return NvidiaMoeW8A8GemvSchedule(
         block_m=block_m,
         block_k=_SM12X_W8A8_GEMV_BLOCK_K,
@@ -271,7 +277,7 @@ NVIDIA_MOE_GLUON_W8A8_MAX_AVG_M = 512
 
 @dataclass(frozen=True, slots=True)
 class NvidiaMoeGluonW8A8Schedule:
-    """Resolved NVIDIA SM12x Gluon SMEM W8A8 ``mma_v2`` MoE grouped GEMM configuration."""
+    """Resolved NVIDIA SM80+ Gluon SMEM W8A8 ``mma_v2`` MoE grouped GEMM configuration."""
 
     block_m: int
     block_n: int
@@ -287,7 +293,7 @@ class NvidiaMoeGluonW8A8Schedule:
 
 @dataclass(frozen=True, slots=True)
 class NvidiaMoeGluonPrefillPlan:
-    """Resolved NVIDIA SM12x Gluon W8A8 prefill schedules and shared bucket row height."""
+    """Resolved NVIDIA SM80+ Gluon W8A8 prefill schedules and shared bucket row height."""
 
     bucket_block_m: int
     up_schedule: NvidiaMoeGluonW8A8Schedule | None
@@ -333,10 +339,10 @@ def select_trellis_gluon_w8a8_schedule(  # noqa: PLR0913 - mirrors MoE prefill e
     bucket_block_m: int | None = None,
     stream_bytes: int | None = None,
 ) -> NvidiaMoeGluonW8A8Schedule | None:
-    """Select the fused SM12x Gluon SMEM W8A8 ``mma_v2`` MoE schedule when eligible."""
+    """Select the fused SM80+ Gluon SMEM W8A8 ``mma_v2`` MoE schedule when eligible."""
     num_pairs = chunk_rows * top_k
     if (
-        not target.is_sm12x
+        not target.cuda_capability_at_least(8, 0)
         or block_size not in _SM12X_W8A8_GEMV_BLOCK_SIZES
         or out_features <= 0
         or in_features <= 0
@@ -396,7 +402,7 @@ def select_trellis_gluon_prefill_pair(  # noqa: PLR0913 - pairs up/down prefill 
     up_stream_bytes: int | None = None,
     down_stream_bytes: int | None = None,
 ) -> NvidiaMoeGluonPrefillPlan:
-    """Resolve aligned SM12x Gluon W8A8 schedules and bucket tile height for one prefill chunk."""
+    """Resolve aligned SM80+ Gluon W8A8 schedules and bucket tile height for one prefill chunk."""
     up_gluon = (
         select_trellis_gluon_w8a8_schedule(
             target,

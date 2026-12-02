@@ -868,7 +868,7 @@ def _compile_trellis_prefill(
                 gather_free=False,
                 compile_fn=cfg.compile_fn,
             )
-    elif cfg.accel.is_sm12x:
+    elif cfg.accel.cuda_capability_at_least(8, 0):
         from ._nvidia import gluon as _nvidia_gluon  # noqa: PLC0415
 
         layout = default_layout_for_block_size(cfg.block_size, cfg.bytes_per_block)
@@ -1257,7 +1257,11 @@ def _try_compile_sm12x_trellis(
     chunk_rows: int,
     bytes_per_pair: int,
 ) -> dict[str, triton.compiler.CompiledKernel] | None:
-    if cfg.weight_format != "convrot_trellis" or not cfg.accel.is_sm12x or not has_int8_backend:
+    if (
+        cfg.weight_format != "convrot_trellis"
+        or not cfg.accel.cuda_capability_at_least(8, 0)
+        or not has_int8_backend
+    ):
         return None
     if regime != "prefill":
         sm12x_decode = _compile_sm12x_trellis_decode(

@@ -1,4 +1,4 @@
-"""Shared NVIDIA SM12x Gluon ``dp4a`` W8A8 GEMV decode and MAC loops for Trellis v4."""
+"""Shared NVIDIA SM80+ Gluon ``dp4a`` W8A8 GEMV decode and MAC loops for Trellis v4."""
 
 # Gluon exposes low-level layouts and inline PTX signatures not modeled by static type checkers.
 # ruff: noqa: ANN001, ANN202, PLR0913, PLR0915, PLR0917
@@ -1124,7 +1124,7 @@ def dp4a_w8a8_gemv_accumulate(
     single_warp: gl.constexpr = True,
     whole_blk: gl.constexpr = False,
 ):  # fmt: skip
-    """Run SM12x zero-SMEM Gluon ``dp4a`` W8A8 GEMV loop for ``block_size`` in 64..256."""
+    """Run SM80+ zero-SMEM Gluon ``dp4a`` W8A8 GEMV loop for ``block_size`` in 64..256."""
     gl.static_assert(
         (block_size == 64) | (block_size == 128) | (block_size == 192) | (block_size == 256)
     )

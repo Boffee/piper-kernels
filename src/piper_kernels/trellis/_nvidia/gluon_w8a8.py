@@ -1,4 +1,4 @@
-"""Shared NVIDIA SM12x Gluon SMEM W8A8 ``mma_v2`` tile matmul engine for Trellis v4."""
+"""Shared NVIDIA SM80+ Gluon SMEM W8A8 ``mma_v2`` tile matmul engine for Trellis v4."""
 
 # Gluon exposes low-level layouts and inline PTX signatures not modeled by static type checkers.
 # ruff: noqa: ANN001, ANN202, PLR0912, PLR0913, PLR0915, PLR0917
@@ -756,7 +756,7 @@ def gluon_w8a8_tile_matmul(
     has_tail_bytes: gl.constexpr = False,
     has_align: gl.constexpr = False,
 ):
-    """Decode uniform or variable-row Trellis v4 blocks into SMEM and run SM12x ``mma_v2``."""
+    """Decode uniform or variable-row Trellis v4 blocks into SMEM and run SM80+ ``mma_v2``."""
     num_warps_cfg: gl.constexpr = warps_m * warps_n
     num_steps: gl.constexpr = block_size // 2
     sub_tiles: gl.constexpr = block_size // block_k

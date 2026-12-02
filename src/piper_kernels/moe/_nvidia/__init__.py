@@ -1,1 +1,1 @@
-"""NVIDIA MoE execution planning and SM12x ConvRot Trellis Gluon W8A8 kernels."""
+"""NVIDIA MoE execution planning and SM80+ ConvRot Trellis Gluon W8A8 kernels."""

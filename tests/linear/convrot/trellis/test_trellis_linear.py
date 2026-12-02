@@ -17,7 +17,7 @@ from _accelerators import (
     rdna4_available,
     rocm_fences_only_lds,
     run_without_triton,
-    sm12x_available,
+    sm80_plus_available,
 )
 from _compile_capture import TargetCapturePass
 from _nvidia_resources import capture_cuda_spill_stores
@@ -680,7 +680,7 @@ def test_sm12x_gluon_w8a8_policy_is_triton_free_and_bounded() -> None:
             assert (sched.split_k & (sched.split_k - 1)) == 0
             assert sched.split_k * rows * out_features * 4 <= 32 * 1024 * 1024
 
-        for cc in (120, 121):
+        for cc in (80, 86, 89, 90, 120, 121):
             accel = AcceleratorTarget("cuda", f"sm{cc}")
             for rows in (1, 2, 3, 4, 5, 8):
                 for block_size, in_features, bpb in (
@@ -706,6 +706,8 @@ def test_sm12x_gluon_w8a8_policy_is_triton_free_and_bounded() -> None:
                                     variable_rows=var_rows,
                                 )
                                 _assert_gemv_contract(sched, rows, out_features)
+                                if cc < 120:
+                                    assert sched.maxnreg is None
 
             for rows, out_f, in_f, bs, bpb, dtype, var_rows in (
                 (0, 4096, 4096, 256, 144, torch.bfloat16, False),
@@ -791,7 +793,7 @@ def test_sm12x_gluon_w8a8_policy_is_triton_free_and_bounded() -> None:
                     variable_rows=var_rows,
                 ) is None
 
-        for cc_other, sms in ((80, 108), (89, 128)):
+        for cc_other, sms in ((75, 68),):
             other = AcceleratorTarget("cuda", f"sm{cc_other}")
             assert select_w8a8_gemv_schedule(
                 other,
@@ -1356,18 +1358,11 @@ def test_trellis_rdna4_gluon_w8a8_splitk_and_highcta_compile_without_spills(
             id="cdna3-gfx942",
         ),
         pytest.param(
-            GPUTarget("cuda", 80, 32),
+            GPUTarget("cuda", 75, 32),
             16,
             256,
             False,
-            id="cuda-sm80",
-        ),
-        pytest.param(
-            GPUTarget("cuda", 89, 32),
-            16,
-            256,
-            False,
-            id="cuda-sm89",
+            id="cuda-sm75",
         ),
         pytest.param(
             GPUTarget("cuda", 120, 32),
@@ -1530,6 +1525,31 @@ def test_trellis_gluon_w8a8_excludes_ineligible_configs(
         pytest.param(
             (120, 256, 14336, 4096, 256, None, torch.bfloat16, torch.bfloat16, True, False, False),
             id="sm120-m256-bs256-var-unsplit",
+        ),
+        # SM80/SM86/SM89/SM90 canaries covering Split-K, unsplit, 6 bpw, and variable-row codegen.
+        pytest.param(
+            (80, 64, 5120, 14336, 256, 144, torch.bfloat16, torch.bfloat16, False, False, True),
+            id="sm80-m64-bs256-splitk-canary",
+        ),
+        pytest.param(
+            (80, 256, 14336, 4096, 256, None, torch.bfloat16, torch.bfloat16, True, False, False),
+            id="sm80-m256-bs256-var-unsplit-canary",
+        ),
+        pytest.param(
+            (86, 64, 5120, 14336, 256, None, torch.bfloat16, torch.bfloat16, True, False, True),
+            id="sm86-m64-bs256-var-splitk-canary",
+        ),
+        pytest.param(
+            (89, 128, 14336, 4224, 192, 144, torch.bfloat16, None, False, False, False),
+            id="sm89-m128-bs192-6bpw-unsplit-canary",
+        ),
+        pytest.param(
+            (90, 64, 5120, 14336, 256, None, torch.bfloat16, torch.bfloat16, True, False, True),
+            id="sm90-m64-bs256-var-splitk-canary",
+        ),
+        pytest.param(
+            (90, 256, 14336, 4096, 256, 192, torch.float16, None, False, False, False),
+            id="sm90-m256-bs256-6bpw-unsplit-canary",
         ),
         # SM121 canaries covering fast-path Split-K, 6 bpw, and variable-row codegen.
         pytest.param(
@@ -1712,6 +1732,23 @@ def test_trellis_sm12x_gluon_w8a8_compiles_without_spills(
         pytest.param(
             (120, 8, 4096, 4096, 256, None, torch.bfloat16, torch.float32, True, True, True),
             id="sm120-m8-bs256-var-splitk",
+        ),
+        # SM80/SM86/SM89/SM90 canaries covering zero-spill unsplit, Split-K, and variable-row GEMV.
+        pytest.param(
+            (80, 1, 4096, 4096, 256, None, torch.bfloat16, torch.bfloat16, True, False, True),
+            id="sm80-m1-bs256-var-splitk-canary",
+        ),
+        pytest.param(
+            (86, 1, 14336, 4096, 256, None, torch.bfloat16, torch.bfloat16, True, False, False),
+            id="sm86-m1-bs256-var-unsplit-canary",
+        ),
+        pytest.param(
+            (89, 8, 4096, 4224, 192, 144, torch.bfloat16, torch.bfloat16, False, False, True),
+            id="sm89-m8-bs192-6bpw-splitk-canary",
+        ),
+        pytest.param(
+            (90, 4, 4096, 4096, 256, None, torch.float16, torch.float32, True, False, True),
+            id="sm90-m4-bs256-var-splitk-canary",
         ),
         # SM121 canaries covering fast Split-K and wide/variable-row bs=192/256 M=1..8 codegen.
         pytest.param(
@@ -1967,12 +2004,12 @@ def test_trellis_fast_gemv_excludes_ineligible_configs(
             id="rdna4-gfx1201",
         ),
         pytest.param(
-            GPUTarget("cuda", 89, 32),
+            GPUTarget("cuda", 75, 32),
             2,
             torch.bfloat16,
             256,
             False,
-            id="cuda-89",
+            id="cuda-75",
         ),
         pytest.param(
             GPUTarget("cuda", 120, 32),
@@ -2085,12 +2122,12 @@ def _assert_gpu_small_batch_matches(
     *,
     atol_scale: float = 1.0,
 ) -> None:
-    """Assert ``F.linear`` matches unified W8A8 on SM12x/RDNA4 or A16 elsewhere."""
+    """Assert ``F.linear`` matches unified W8A8 on SM80+/RDNA4 or A16 elsewhere."""
     actual = F.linear(x, weight, bias)
     assert torch.isfinite(actual).all()
     rtol, atol = _tolerance(x.dtype)
     atol *= atol_scale
-    if sm12x_available(x.device):
+    if sm80_plus_available(x.device):
         w_int8 = _decode_trellis_to_int8(
             weight.bitstreams,
             weight.block_scales,
@@ -2142,7 +2179,7 @@ def test_gpu_small_batch_a16_gemv_matches_reference(
     bias = torch.randn(out_features, dtype=torch.float32, device="cuda") if use_bias else None
 
     _assert_gpu_small_batch_matches(x, weight, bias)
-    if sm12x_available(x.device) or rdna4_available(x.device):
+    if sm80_plus_available(x.device) or rdna4_available(x.device):
         actual_a16 = linear_a16(
             x, weight.bitstreams, weight.block_scales, weight.scale, None, bias, 256, 256
         )
@@ -2181,7 +2218,7 @@ def test_gpu_sm120_aligned_a16_gemv_matches_reference(dtype: torch.dtype, rows: 
     bias = torch.randn(out_features, dtype=dtype, device="cuda")
 
     _assert_gpu_small_batch_matches(x, weight, bias)
-    if sm12x_available(x.device) or rdna4_available(x.device):
+    if sm80_plus_available(x.device) or rdna4_available(x.device):
         actual_a16 = linear_a16(
             x, weight.bitstreams, weight.block_scales, weight.scale, None, bias, 256, 256
         )
@@ -2257,7 +2294,7 @@ def test_gpu_sm120_aligned_a16_rates_var_and_splitk(
     bias = torch.randn(out_features, dtype=torch.bfloat16, device="cuda")
 
     _assert_gpu_small_batch_matches(x, weight, bias)
-    if sm12x_available(x.device) or rdna4_available(x.device):
+    if sm80_plus_available(x.device) or rdna4_available(x.device):
         actual_a16 = linear_a16(
             x,
             weight.bitstreams,
@@ -2374,7 +2411,7 @@ def test_gpu_rdna4_int8_gemv_edge_cases_match_reference(
             logical_dtype=dtype,
             row_offsets=weight.row_offsets,
         )
-        if rdna4_available() or sm12x_available(weight.device)
+        if rdna4_available() or sm80_plus_available(weight.device)
         else None
     )
     torch.manual_seed(570 + rows)
@@ -2389,19 +2426,19 @@ def test_gpu_rdna4_int8_gemv_edge_cases_match_reference(
         trellis_reference.linear_w8a8
         if (
             rdna4_available()
-            or sm12x_available(x.device)
+            or sm80_plus_available(x.device)
             or (rows > 4 and convrot_int8_w8a8_available())
         )
         else trellis_reference.linear_a16
     )
     for active_bias in biases:
         actual, launched = _record_triton_launches(lambda b=active_bias: F.linear(x, weight, b))
-        if rdna4_available() or sm12x_available(x.device):
+        if rdna4_available() or sm80_plus_available(x.device):
             if rdna4_available():
                 assert "trellis_int8_dot4_gemv_kernel" in launched
             assert w_int8 is not None
             expected_i8 = F.linear(x, w_int8, active_bias)
-            if sm12x_available(x.device) or dtype != torch.float32:
+            if sm80_plus_available(x.device) or dtype != torch.float32:
                 assert torch.equal(actual, expected_i8)
             else:
                 torch.testing.assert_close(actual, expected_i8, rtol=1e-5, atol=1e-5)
@@ -2606,7 +2643,7 @@ def test_gpu_a16_unaligned_stream_xmul4_false_tail_and_splitk_odd_n() -> None:
     )
     assert w_tail.bitstreams.numel() % 4 == 0
     bias_tail = torch.randn(77, dtype=torch.bfloat16, device="cuda")
-    a16_cutoff = 0 if sm12x_available(w_tail.device) else 4
+    a16_cutoff = 0 if sm80_plus_available(w_tail.device) else 4
     for rows in (1, 4, 8):
         torch.manual_seed(546 + rows)
         x = torch.randn(rows, 16, dtype=torch.bfloat16, device="cuda") * 0.1
@@ -2927,7 +2964,7 @@ def test_gpu_rdna4_gluon_w8a8_edge_cases_match_int8(
 
 
 @pytest.mark.gpu
-@pytest.mark.skipif(not exact_sm120_available(), reason="requires NVIDIA SM120 GPU")
+@pytest.mark.skipif(not sm80_plus_available(), reason="requires NVIDIA SM80+ GPU")
 @pytest.mark.parametrize(
     (
         "rows",
@@ -3055,7 +3092,8 @@ def test_gpu_sm120_gluon_w8a8_launches_and_matches_int8(
     for active_bias in biases:
         actual, launched = _record_triton_launches(lambda b=active_bias: F.linear(x, w_trellis, b))
         assert "trellis_gluon_w8a8_kernel" in launched
-        assert ("trellis_gluon_w8a8_reduce_kernel" in launched) is splitk
+        if exact_sm120_available():
+            assert ("trellis_gluon_w8a8_reduce_kernel" in launched) is splitk
         assert torch.equal(actual, F.linear(x, w_int8, active_bias))
 
     if variable_rows and rows == 32 and block_size == 256 and not splitk:
@@ -3087,7 +3125,7 @@ def test_gpu_sm120_gluon_w8a8_launches_and_matches_int8(
 
 
 @pytest.mark.gpu
-@pytest.mark.skipif(not exact_sm120_available(), reason="requires NVIDIA SM120 GPU")
+@pytest.mark.skipif(not sm80_plus_available(), reason="requires NVIDIA SM80+ GPU")
 @pytest.mark.parametrize(
     ("rows", "out_features", "in_features", "block_size", "group_size", "bpb", "use_var"),
     [
@@ -3146,7 +3184,7 @@ def test_gpu_sm120_gluon_w8a8_ineligible_fallbacks(
 
 
 @pytest.mark.gpu
-@pytest.mark.skipif(not exact_sm120_available(), reason="requires NVIDIA SM120 GPU")
+@pytest.mark.skipif(not sm80_plus_available(), reason="requires NVIDIA SM80+ GPU")
 def test_gpu_sm120_gluon_w8a8_compile_and_cuda_graph() -> None:
     w_dyn = _make_weight(
         2048, 8448, block_size=256, group_size=256, bytes_per_block=148, device="cuda", seed=940
@@ -3220,7 +3258,7 @@ def test_gpu_sm120_gluon_w8a8_compile_and_cuda_graph() -> None:
 
 
 @pytest.mark.gpu
-@pytest.mark.skipif(not exact_sm120_available(), reason="requires NVIDIA SM120 GPU")
+@pytest.mark.skipif(not sm80_plus_available(), reason="requires NVIDIA SM80+ GPU")
 def test_gpu_sm120_gluon_w8a8_misaligned_bitstream_fallback() -> None:
     bitstreams, block_scales, scale, _ = _make_trellis_inputs(
         4096, 4096, block_size=256, bytes_per_block=148, seed=960
@@ -3255,7 +3293,7 @@ def test_gpu_sm120_gluon_w8a8_misaligned_bitstream_fallback() -> None:
 
 
 @pytest.mark.gpu
-@pytest.mark.skipif(not exact_sm120_available(), reason="requires NVIDIA SM120 GPU")
+@pytest.mark.skipif(not sm80_plus_available(), reason="requires NVIDIA SM80+ GPU")
 @pytest.mark.parametrize(
     (
         "rows",
@@ -3384,7 +3422,8 @@ def test_gpu_sm120_w8a8_gemv_launches_and_matches_int8(
     for active_bias in biases:
         actual, launched = _record_triton_launches(lambda b=active_bias: F.linear(x, weight, b))
         assert "trellis_dp4a_w8a8_gemv_kernel" in launched
-        assert ("trellis_gluon_w8a8_reduce_kernel" in launched) is splitk
+        if exact_sm120_available():
+            assert ("trellis_gluon_w8a8_reduce_kernel" in launched) is splitk
         assert torch.equal(actual, F.linear(x, w_int8, active_bias))
 
     if variable_rows and rows == 1 and block_size == 256 and not splitk and out_features >= 64:
@@ -3416,7 +3455,7 @@ def test_gpu_sm120_w8a8_gemv_launches_and_matches_int8(
 
 
 @pytest.mark.gpu
-@pytest.mark.skipif(not exact_sm120_available(), reason="requires NVIDIA SM120 GPU")
+@pytest.mark.skipif(not sm80_plus_available(), reason="requires NVIDIA SM80+ GPU")
 def test_gpu_sm120_w8a8_gemv_ineligible_fallbacks() -> None:
     rtol_bf16, atol_bf16 = _tolerance(torch.bfloat16)
 
@@ -3526,7 +3565,7 @@ def test_gpu_sm120_w8a8_gemv_ineligible_fallbacks() -> None:
 
 
 @pytest.mark.gpu
-@pytest.mark.skipif(not exact_sm120_available(), reason="requires NVIDIA SM120 GPU")
+@pytest.mark.skipif(not sm80_plus_available(), reason="requires NVIDIA SM80+ GPU")
 def test_gpu_sm120_w8a8_gemv_compile_and_cuda_graph() -> None:
     w_dyn = _make_weight(
         512, 512, block_size=256, group_size=256, bytes_per_block=148, device="cuda", seed=1020
@@ -3591,7 +3630,8 @@ def test_gpu_sm120_w8a8_gemv_compile_and_cuda_graph() -> None:
                 lambda x_=static_x, w_=w_g, b_=bias_g: F.linear(x_, w_, b_)
             )
             assert "trellis_dp4a_w8a8_gemv_kernel" in launched
-            assert ("trellis_gluon_w8a8_reduce_kernel" in launched) is expect_sk
+            if exact_sm120_available():
+                assert ("trellis_gluon_w8a8_reduce_kernel" in launched) is expect_sk
             torch.cuda.synchronize()
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph):
@@ -3945,7 +3985,7 @@ def test_gpu_executes_cleanly_on_non_current_device() -> None:
     assert deq.device == torch.device("cuda:1")
     assert torch.cuda.current_device() == 0
 
-    a16_cutoff = 0 if sm12x_available(weight.device) else 4
+    a16_cutoff = 0 if sm80_plus_available(weight.device) else 4
     has_w8a8 = convrot_int8_w8a8_available(weight.device)
     is_rdna4 = rdna4_available(weight.device)
     for rows in (1, 16):

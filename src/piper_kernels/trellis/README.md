@@ -130,7 +130,7 @@ unrounded FP32 weight path).
     and MoE prefill `avg_m <= 512` (`block_size % 64 == 0`, uniform and variable-row
     including unaligned 1-D `slot_offsets`) with a single circular 2-word Fix8+Rnd decode
     tier (no `tier=0/1/2` or `needs_w2` branches).
-- **NVIDIA SM12x (`sm120`/`sm121`) — Complete & verified on RTX 5090 (`sm120`):**
+- **NVIDIA SM80+ (`sm80`–`sm121`) — Verified live on RTX 5090 (`sm120`) and offline on `sm80`/`sm86`/`sm89`/`sm90`/`sm121`:**
   - *Persistent FP16×2 V=2 L=18 Viterbi encoder* ([`_nvidia/gluon_forward.py`](_nvidia/gluon_forward.py)):
     unified state-major `[2, CAP, PAIRS]` ping-pong kernel with `v4.u32` (128-bit) state
     loads/stores, `i`-outer / `p`-inner decode amortization (`4` or `12` pairs/CTA selected
@@ -151,13 +151,15 @@ unrounded FP32 weight path).
     `bs = 256 <= 4.0 bpw` (uniform and single-warp `variable_rows` via warp-local
     `max(wpb) <= 32`), `bs = 128`, and `bs = 64`, and mirrors `W[0]` into the free final
     lane of wrapping subtiles above `4.0 bpw`.
-  - *Fused Gluon SMEM W8A8 `mma_v2`*
+  - *Fused Gluon SMEM `async_copy` + `mma_v2` W8A8*
     ([`_nvidia/gluon_w8a8.py`](_nvidia/gluon_w8a8.py),
     [`linear/convrot/trellis/_nvidia/gluon.py`](../linear/convrot/trellis/_nvidia/gluon.py),
     [`moe/_nvidia/gluon.py`](../moe/_nvidia/gluon.py)): serves linear `M = 9..256`
-    (`block_size = 256`; `M = 9..128` for `64/128/192`) and MoE prefill (`avg_m <= 512`,
-    uniform, 2-D, and 1-D unaligned `slot_offsets`) with a single circular 2-word
-    Fix8+Rnd decode tier feeding `mma.sync.aligned.m16n8k32` (no `needs_w2` tier).
+    (`block_size = 256`; `M = 9..128` for `64/128/192`, with `group_m = 8` L2 tile
+    swizzling) and MoE prefill (`avg_m <= 512`, uniform, 2-D, and 1-D unaligned
+    `slot_offsets`) with a single circular 2-word Fix8+Rnd decode tier and Ampere
+    `cp.async` activation pipelining feeding `mma.sync.aligned.m16n8k32` (no `needs_w2`
+    tier).
 
 ## Layout limits
 
