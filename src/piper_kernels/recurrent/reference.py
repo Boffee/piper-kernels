@@ -62,33 +62,35 @@ def _gather_virtual_tokens(
     return result
 
 
-def _read_conv_state_rows(
-    x: torch.Tensor,
-    conv_state: torch.Tensor | None,
-    state_indices: torch.Tensor | None,
+def _read_state_rows(
+    batch: int,
+    tail_shape: tuple[int, ...],
     *,
-    state_len: int,
+    dtype: torch.dtype,
+    device: torch.device,
+    state: torch.Tensor | None,
+    state_indices: torch.Tensor | None,
 ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None, int]:
-    batch, _, channels = x.shape
-    device = x.device
-    if conv_state is None or state_len == 0:
-        return x.new_zeros((batch, state_len, channels)), None, None, 0
+    """Gather initial per-batch state rows without host readbacks."""
+    if state is None or any(dim == 0 for dim in tail_shape):
+        return torch.zeros((batch, *tail_shape), dtype=dtype, device=device), None, None, 0
     if state_indices is None:
-        return conv_state.clone(), None, None, conv_state.shape[0]
-    num_slots = conv_state.shape[0]
+        return state.to(dtype).clone(), None, None, state.shape[0]
+    num_slots = state.shape[0]
     idx_i64 = state_indices.to(torch.int64)
     if num_slots == 0:
         valid_slot = torch.zeros((batch,), dtype=torch.bool, device=device)
-        return x.new_zeros((batch, state_len, channels)), valid_slot, None, 0
+        return torch.zeros((batch, *tail_shape), dtype=dtype, device=device), valid_slot, None, 0
     valid_slot = (idx_i64 >= 0) & (idx_i64 < num_slots)
     safe_slots = idx_i64.clamp(0, num_slots - 1)
-    gathered = conv_state.index_select(0, safe_slots)
-    old_state = torch.where(valid_slot[:, None, None], gathered, 0)
+    gathered = state.index_select(0, safe_slots).to(dtype)
+    mask_shape = (batch, *((1,) * len(tail_shape)))
+    old_state = torch.where(valid_slot.view(mask_shape), gathered, 0)
     return old_state, valid_slot, safe_slots, num_slots
 
 
-def _write_conv_state_rows(
-    conv_state: torch.Tensor,
+def _write_state_rows(
+    state: torch.Tensor,
     new_state: torch.Tensor,
     state_indices: torch.Tensor | None,
     *,
@@ -96,21 +98,21 @@ def _write_conv_state_rows(
     safe_slots: torch.Tensor | None,
     num_slots: int,
 ) -> None:
+    """Write updated per-batch state rows back into ``state`` without host readbacks."""
+    cast_state = new_state.to(state.dtype)
     if state_indices is None:
-        conv_state.copy_(new_state)
+        state.copy_(cast_state)
         return
     if num_slots == 0:
         return
     assert valid_slot is not None
     assert safe_slots is not None
-    state_len = conv_state.shape[1]
-    channels = conv_state.shape[2]
     # Route invalid slots into an appended dummy slot so they never collide with slot 0.
-    dummy = conv_state.new_zeros((1, state_len, channels))
-    padded = torch.cat((conv_state, dummy), dim=0)
+    dummy = state.new_zeros((1, *state.shape[1:]))
+    padded = torch.cat((state, dummy), dim=0)
     dst_slots = torch.where(valid_slot, safe_slots, num_slots)
-    padded.index_copy_(0, dst_slots, new_state)
-    conv_state.copy_(padded[:num_slots])
+    padded.index_copy_(0, dst_slots, cast_state)
+    state.copy_(padded[:num_slots])
 
 
 def causal_conv1d_reference(
@@ -136,8 +138,13 @@ def causal_conv1d_reference(
         return torch.empty_like(x)
 
     device = x.device
-    old_state, valid_slot, safe_slots, num_slots = _read_conv_state_rows(
-        x, conv_state, state_indices, state_len=state_len
+    old_state, valid_slot, safe_slots, num_slots = _read_state_rows(
+        batch,
+        (state_len, channels),
+        dtype=x.dtype,
+        device=device,
+        state=conv_state,
+        state_indices=state_indices,
     )
     if pending_x is None:
         p_len = torch.zeros((batch,), dtype=torch.int64, device=device)
@@ -170,8 +177,8 @@ def causal_conv1d_reference(
             state_pos = commit_steps.unsqueeze(1) + s_offs.unsqueeze(0)
             new_state = _gather_virtual_tokens(
                 state_pos, old_state, pending_x, x, state_len=state_len, p_len=p_len
-            ).to(conv_state.dtype)
-            _write_conv_state_rows(
+            )
+            _write_state_rows(
                 conv_state,
                 new_state,
                 state_indices,
@@ -218,9 +225,200 @@ def rms_norm_reference(
         return out.to(x.dtype)
 
 
+def _l2_normalize_f32(x: torch.Tensor, eps: float) -> torch.Tensor:
+    return x * torch.rsqrt((x * x).sum(dim=-1, keepdim=True) + eps)
+
+
+def _gdn_step_f32(
+    s: torch.Tensor,
+    k_t: torch.Tensor,
+    v_t: torch.Tensor,
+    g_t: torch.Tensor | None,
+    beta_t: torch.Tensor,
+) -> torch.Tensor:
+    if g_t is not None:
+        s = s * torch.exp(g_t).unsqueeze(-1).unsqueeze(-1)
+    kv_mem = (s * k_t.unsqueeze(-1)).sum(dim=-2)
+    delta = (v_t - kv_mem) * beta_t.unsqueeze(-1)
+    return s + k_t.unsqueeze(-1) * delta.unsqueeze(-2)
+
+
+def _replay_gdn_pending(
+    s: torch.Tensor,
+    pending_key: torch.Tensor,
+    pending_value: torch.Tensor,
+    pending_g: torch.Tensor | None,
+    pending_beta: torch.Tensor,
+    pending_len: torch.Tensor,
+    *,
+    gqa_ratio: int,
+    use_qk_l2norm: bool,
+    l2norm_eps: float,
+) -> torch.Tensor:
+    batch = pending_key.shape[0]
+    p_cap = pending_key.shape[1]
+    p_len = pending_len.to(torch.int64).clamp(0, p_cap)
+    pk = pending_key.to(torch.float32)
+    if use_qk_l2norm:
+        pk = _l2_normalize_f32(pk, l2norm_eps)
+    if gqa_ratio > 1:
+        pk = pk.repeat_interleave(gqa_ratio, dim=2)
+    pv = pending_value.to(torch.float32)
+    pg = pending_g.to(torch.float32) if pending_g is not None else None
+    pb = pending_beta.to(torch.float32)
+    for p_idx in range(p_cap):
+        active = (p_idx < p_len).view(batch, 1, 1, 1)
+        s_next = _gdn_step_f32(
+            s,
+            pk[:, p_idx],
+            pv[:, p_idx],
+            pg[:, p_idx] if pg is not None else None,
+            pb[:, p_idx],
+        )
+        s = torch.where(active, s_next, s)
+    return s
+
+
+def gated_delta_net_reference(  # noqa: PLR0913 - schema matches public gated_delta_net API
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    g: torch.Tensor | None,
+    beta: torch.Tensor,
+    *,
+    scale: float | None = None,
+    use_qk_l2norm: bool = True,
+    l2norm_eps: float = 1e-6,
+    state: torch.Tensor | None = None,
+    state_indices: torch.Tensor | None = None,
+    pending_key: torch.Tensor | None = None,
+    pending_value: torch.Tensor | None = None,
+    pending_g: torch.Tensor | None = None,
+    pending_beta: torch.Tensor | None = None,
+    pending_len: torch.Tensor | None = None,
+    commit: bool = True,
+) -> torch.Tensor:
+    """Step-by-step FP32-accumulated reference for Gated DeltaNet (independent of WY algebra)."""
+    batch, seq_len, h_k, d_k = query.shape
+    h_v = value.shape[2]
+    d_v = value.shape[3]
+    device = query.device
+    resolved_scale = (d_k**-0.5) if scale is None else scale
+
+    if batch == 0:
+        return torch.empty((0, seq_len, h_v, d_v), dtype=query.dtype, device=device)
+
+    gqa_ratio = h_v // h_k
+    with _autocast_disabled(device):
+        s, valid_slot, safe_slots, num_slots = _read_state_rows(
+            batch,
+            (h_v, d_k, d_v),
+            dtype=torch.float32,
+            device=device,
+            state=state,
+            state_indices=state_indices,
+        )
+
+        if pending_key is not None:
+            assert pending_value is not None
+            assert pending_beta is not None
+            assert pending_len is not None
+            s = _replay_gdn_pending(
+                s,
+                pending_key,
+                pending_value,
+                pending_g,
+                pending_beta,
+                pending_len,
+                gqa_ratio=gqa_ratio,
+                use_qk_l2norm=use_qk_l2norm,
+                l2norm_eps=l2norm_eps,
+            )
+            if state is not None and not commit and pending_key.shape[1] > 0:
+                _write_state_rows(
+                    state,
+                    s,
+                    state_indices,
+                    valid_slot=valid_slot,
+                    safe_slots=safe_slots,
+                    num_slots=num_slots,
+                )
+
+        if seq_len == 0:
+            output = torch.empty((batch, 0, h_v, d_v), dtype=query.dtype, device=device)
+        else:
+            q_f32 = query.to(torch.float32)
+            k_f32 = key.to(torch.float32)
+            if use_qk_l2norm:
+                q_f32 = _l2_normalize_f32(q_f32, l2norm_eps)
+                k_f32 = _l2_normalize_f32(k_f32, l2norm_eps)
+            q_f32 = q_f32 * resolved_scale
+            if gqa_ratio > 1:
+                q_f32 = q_f32.repeat_interleave(gqa_ratio, dim=2)
+                k_f32 = k_f32.repeat_interleave(gqa_ratio, dim=2)
+            v_f32 = value.to(torch.float32)
+            g_f32 = g.to(torch.float32) if g is not None else None
+            b_f32 = beta.to(torch.float32)
+
+            outputs: list[torch.Tensor] = []
+            for t in range(seq_len):
+                s = _gdn_step_f32(
+                    s,
+                    k_f32[:, t],
+                    v_f32[:, t],
+                    g_f32[:, t] if g_f32 is not None else None,
+                    b_f32[:, t],
+                )
+                o_t = (s * q_f32[:, t].unsqueeze(-1)).sum(dim=-2)
+                outputs.append(o_t.to(query.dtype))
+            output = torch.stack(outputs, dim=1)
+
+        if (
+            state is not None
+            and commit
+            and (seq_len > 0 or (pending_key is not None and pending_key.shape[1] > 0))
+        ):
+            _write_state_rows(
+                state,
+                s,
+                state_indices,
+                valid_slot=valid_slot,
+                safe_slots=safe_slots,
+                num_slots=num_slots,
+            )
+
+    return output
+
+
+def softplus_decay_gates_reference(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    a_log: torch.Tensor,
+    dt_bias: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Portable differentiable FP32 reference for GDN/Mamba decay and update gates."""
+    with _autocast_disabled(a.device):
+        if a.numel() == 0:
+            g_out = a.to(torch.float32) * 0.0 + a_log.to(torch.float32) * 0.0
+            if dt_bias is not None:
+                g_out = g_out + dt_bias.to(torch.float32) * 0.0
+            beta_out = b.to(torch.float32) * 0.0
+            return g_out, beta_out
+
+        x = a.to(torch.float32)
+        if dt_bias is not None:
+            x = x + dt_bias.to(torch.float32)
+        softplus_x = F.softplus(x, beta=1.0, threshold=20.0)
+        g = -torch.exp(a_log.to(torch.float32)) * softplus_x
+        beta = torch.sigmoid(b.to(torch.float32))
+        return g, beta
+
+
 __all__ = [
     "ConvActivation",
     "NormGateType",
     "causal_conv1d_reference",
+    "gated_delta_net_reference",
     "rms_norm_reference",
+    "softplus_decay_gates_reference",
 ]

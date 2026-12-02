@@ -7,6 +7,17 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Added
 
+- `piper_kernels.recurrent`: added pure-Triton `gated_delta_net` (`piper_kernels::gated_delta_net`,
+  unifying fused recurrent decode / MTP speculative verify with pending-token replay and chunked
+  WY parallel prefill across native GQA `H_v % H_k == 0`, independent `D_k`/`D_v`, optional
+  `g=None` plain DeltaNet, optional Q/K L2 normalization, `fp32`/`bf16`/`fp16` state pools with
+  optional 1-D `state_indices`, and zero-copy strided packed-QKV views) and zero-`custom_op`
+  fused `softplus_decay_gates` (`g = -exp(a_log) * softplus(a + dt_bias)`, `beta = sigmoid(b)`
+  in FP32 across strided split/interleaved views). Verified live on AMD Radeon RX 9070 XT
+  (`gfx1201`, multi-GPU, `torch.compile`, CUDA Graph capture/replay), CPU/`meta`, and offline
+  zero-spill compilation (`cuda` `sm80`/`sm89`/`sm120`, `hip` `gfx942`/`gfx1201`); live NVIDIA
+  CUDA, non-RDNA4 AMD GPUs, and Windows remain unexercised locally.
+
 - `piper_kernels.ffn`: added unified direct `ffn(input, gate_up_weight, down_weight, ...)`
   operator supporting dense floating-point weights (with autograd), `ConvRotInt8Tensor`,
   `ConvRotTrellisTensor` (uniform and variable-row), `PiperNVFP4Tensor` (W4A4 and W4A16),
