@@ -953,7 +953,11 @@ def softplus_decay_gates_kernel(
         a_val = a_val + dt_val
 
     safe_a = tl.where(a_val > 20.0, 0.0, a_val)
-    softplus_a = tl.where(a_val > 20.0, a_val, tl.log(1.0 + tl.exp(safe_a)))
+    exp_a = tl.exp(safe_a)
+    # Higham cancellation-free log1p(exp_a): exact across the entire FP32 negative tail.
+    one_plus = 1.0 + exp_a
+    log1p_exp = tl.where(one_plus == 1.0, exp_a, exp_a * (tl.log(one_plus) / (one_plus - 1.0)))
+    softplus_a = tl.where(a_val > 20.0, a_val, log1p_exp)
     g_val = -tl.exp(a_log_val) * softplus_a
     beta_val = tl.sigmoid(b_val)
 

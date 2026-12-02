@@ -705,6 +705,15 @@ def test_softplus_decay_gates_parity_strided_and_overflow_safe(
             torch.testing.assert_close(g_act, g_ref, rtol=1e-5, atol=1e-5)
             torch.testing.assert_close(beta_act, beta_ref, rtol=1e-5, atol=1e-5)
 
+        # Negative-tail cancellation guard across the full FP32 negative range.
+        if dtype is torch.float32 and not with_bias:
+            a_neg = torch.tensor([[-30.0, -20.0, -15.0, -10.0, -5.0, 0.0, 25.0]], device=device)
+            b_neg = torch.zeros_like(a_neg)
+            a_log_pos = torch.tensor([30.0, 20.0, 15.0, 10.0, 5.0, 0.0, 0.0], device=device)
+            g_tail, _ = softplus_decay_gates(a_neg, b_neg, a_log_pos)
+            g_tail_ref, _ = softplus_decay_gates_reference(a_neg, b_neg, a_log_pos)
+            torch.testing.assert_close(g_tail, g_tail_ref, rtol=1e-5, atol=1e-5)
+
 
 @pytest.mark.parametrize("device", _DEVICES)
 def test_softplus_decay_gates_compile_and_autograd_connectivity(device: str) -> None:

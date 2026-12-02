@@ -560,7 +560,10 @@ def gated_delta_net(  # noqa: PLR0913 - unified decode/prefill/MTP operator sign
 
     Returns:
         Output activations of shape ``[batch, seq_len, h_v, d_v]`` in ``query.dtype``.
-        Accumulates state transitions in FP32 and never issues host readbacks.
+        Accumulates state transitions in FP32 and never issues host readbacks. On GPU
+        chunked prefill (``seq_len >= 16``, ``d_k <= 128``), intermediate chunk states
+        cast to ``query.dtype`` for tensor-core matmuls; use ``bfloat16`` or ``float32``
+        inputs when FP32 state entries may exceed ``float16`` range.
     """
     tensors = (
         query,
