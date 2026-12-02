@@ -80,6 +80,36 @@ def decode_reference(
     return decode_states(states, block_scales)
 
 
+def _resolve_variable_row_spans(
+    row_offsets: torch.Tensor,
+    blocks_per_row: int,
+    total_bytes: int,
+    *,
+    base_offset: torch.Tensor | None,
+    row_indices: torch.Tensor | None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int | torch.Tensor]:
+    """Return ``(row_prefix, widths, row_base, stream_limit)`` for all or indexed rows."""
+    base_row_off = row_offsets[0].to(torch.int64)
+    if row_indices is None:
+        offsets_i64 = row_offsets.to(torch.int64)
+        row_start = offsets_i64[:-1]
+        row_end = offsets_i64[1:]
+    else:
+        row_start = row_offsets[:-1].index_select(0, row_indices).to(torch.int64)
+        row_end = row_offsets[1:].index_select(0, row_indices).to(torch.int64)
+    row_prefix = row_start - base_row_off
+    widths = row_end - row_start
+    row_base = row_prefix * blocks_per_row
+    if base_offset is not None:
+        raw_base = base_offset.to(device=row_offsets.device, dtype=torch.int64)
+        valid_base = raw_base >= 0
+        row_base = row_base + torch.where(valid_base, raw_base, 0)
+        stream_limit: int | torch.Tensor = torch.where(valid_base, total_bytes, 0)
+    else:
+        stream_limit = total_bytes
+    return row_prefix, widths, row_base, stream_limit
+
+
 def decode_variable_rows_reference(
     bitstreams: torch.Tensor,
     block_scales: torch.Tensor,
@@ -87,23 +117,27 @@ def decode_variable_rows_reference(
     block_size: int,
     *,
     base_offset: torch.Tensor | None = None,
+    row_indices: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Decoded INT8 values ``[rows, blocks * block_size]`` for variable-width rows.
 
     ``bitstreams`` is 1-D uint8 containing concatenated guard-free rows of ``blocks``
     blocks each (optionally starting at scalar ``base_offset``), where ``row_offsets``
-    is int32 ``[rows + 1]`` holding cumulative per-block stored bytes (row ``r`` starts
-    at ``(row_offsets[r] - row_offsets[0]) * blocks`` and stores
+    is int32 ``[total_rows + 1]`` holding cumulative per-block stored bytes (row ``r``
+    starts at ``(row_offsets[r] - row_offsets[0]) * blocks`` and stores
     ``row_offsets[r + 1] - row_offsets[r]`` bytes per block), and ``block_scales`` is
-    ``[rows, blocks]`` uint8 (``m_b = code & 63``).
+    ``[rows, blocks]`` uint8 (``m_b = code & 63``). When ``row_indices`` (1-D ``[rows]``)
+    is provided, only those indexed rows are gathered and decoded without copying the
+    full offset table or unselected bitstreams.
     """
     validate_block_size(block_size)
-    if (
-        bitstreams.ndim != 1
-        or block_scales.ndim != 2
-        or tuple(row_offsets.shape) != (block_scales.shape[0] + 1,)
-    ):
+    if bitstreams.ndim != 1 or block_scales.ndim != 2 or row_offsets.ndim != 1:
         raise ValueError("invalid variable-row trellis reference input shapes")
+    if row_indices is None:
+        if tuple(row_offsets.shape) != (block_scales.shape[0] + 1,):
+            raise ValueError("invalid variable-row trellis reference input shapes")
+    elif row_indices.ndim != 1 or row_indices.shape[0] != block_scales.shape[0]:
+        raise ValueError("invalid variable-row trellis reference row_indices shape")
     if base_offset is not None and base_offset.ndim != 0:
         raise ValueError("base_offset must be a 0-D tensor")
     rows, blocks_per_row = block_scales.shape
@@ -116,18 +150,13 @@ def decode_variable_rows_reference(
         states = torch.zeros((rows, blocks_per_row, num_steps), dtype=torch.int64, device=device)
         return decode_states(states, block_scales).reshape(rows, -1)
 
-    offsets_i64 = row_offsets.to(torch.int64)
-    base_row_off = offsets_i64[0]
-    row_prefix = offsets_i64[:-1] - base_row_off
-    widths = offsets_i64[1:] - offsets_i64[:-1]
-    row_base = row_prefix * blocks_per_row
-    if base_offset is not None:
-        raw_base = base_offset.to(device=device, dtype=torch.int64)
-        valid_base = raw_base >= 0
-        row_base = row_base + torch.where(valid_base, raw_base, 0)
-        stream_limit: int | torch.Tensor = torch.where(valid_base, total_bytes, 0)
-    else:
-        stream_limit = total_bytes
+    row_prefix, widths, row_base, stream_limit = _resolve_variable_row_spans(
+        row_offsets,
+        blocks_per_row,
+        total_bytes,
+        base_offset=base_offset,
+        row_indices=row_indices,
+    )
 
     block_idx = torch.arange(blocks_per_row, device=device, dtype=torch.int64)
     block_base = row_base[:, None] + block_idx[None, :] * widths[:, None]

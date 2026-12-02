@@ -7,6 +7,15 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Added
 
+- `piper_kernels.weights.convrot.trellis`: added row-only quantized `F.embedding` /
+  `nn.Embedding` lookup (`aten.embedding.default`) for untransposed uniform and
+  variable-row `ConvRotTrellisTensor` tables across CPU (including `mmap` host buffers),
+  GPU, `meta`, and `torch.compile(fullgraph=True)` without decoding unselected rows or
+  adding custom operators. Verified live on AMD Radeon RX 9070 XT (`gfx1201`, multi-GPU),
+  CPU/`meta`, and offline zero-spill compilation (`cuda` `sm70`/`sm75`/`sm80`/`sm120`,
+  `hip` `gfx942`/`gfx1201`); live NVIDIA CUDA, non-RDNA4 AMD GPUs, and Windows remain
+  unexercised locally.
+
 - `piper_kernels.linear.convrot.trellis` and `piper_kernels.moe` (AMD RDNA4): unified and
   extended fused Gluon LDS W8A8 WMMA execution (`gfx1200`/`gfx1201`) across both uniform
   and variable-rate Trellis weights up to `M = 512` (linear) and `avg_m = 512` (MoE

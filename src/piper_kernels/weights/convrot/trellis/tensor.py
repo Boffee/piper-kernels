@@ -275,7 +275,7 @@ def validate_storage(
 
 
 class ConvRotTrellisTensor(QuantizedWeight):  # pyright: ignore[reportIncompatibleMethodOverride]
-    """Trellis v4 coded ConvRot 2-D linear weight for direct ``F.linear`` execution.
+    """Trellis v4 coded ConvRot 2-D weight for direct ``F.linear`` and ``F.embedding`` execution.
 
     Stores the same packed tensors encoded by :class:`~piper_kernels.trellis.TrellisStorage`:
     ``bitstreams`` (uint8 ``[out, blocks, bytes]`` with guard-free 4-byte-aligned blocks
@@ -479,6 +479,79 @@ class ConvRotTrellisTensor(QuantizedWeight):  # pyright: ignore[reportIncompatib
             act_per_tensor_scale=act_per_tensor_scale,
         )
 
+    def _decode_rows_to_int8(
+        self,
+        *,
+        n_rows: int | torch.SymInt,
+        in_features: int,
+        layout: TrellisLayout | None,
+        block_scales: torch.Tensor,
+        row_indices: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Decode all rows (``row_indices=None``) or only the indexed rows into INT8."""
+        use_triton = (
+            runtime.supports_device(self.device)
+            and not isinstance(self.bitstreams, FakeTensor)
+            and detect_fake_mode() is None
+        )
+        if use_triton:
+            from piper_kernels.trellis.triton import (  # noqa: PLC0415
+                decode_int8_out,
+                decode_variable_rows_int8_out,
+            )
+
+            values = torch.empty((n_rows, in_features), device=self.device, dtype=torch.int8)
+            if self.row_offsets is None:
+                assert layout is not None
+                bitstreams = (
+                    self.bitstreams
+                    if row_indices is None
+                    else self.bitstreams.index_select(0, row_indices)
+                )
+                decode_int8_out(
+                    bitstreams.view(-1, layout.bytes_per_block),
+                    block_scales.view(-1),
+                    layout,
+                    values,
+                )
+            else:
+                decode_variable_rows_int8_out(
+                    self.bitstreams,
+                    block_scales,
+                    self.row_offsets,
+                    self.block_size,
+                    values,
+                    row_indices=row_indices,
+                )
+            return values
+        if self.row_offsets is None:
+            from piper_kernels.trellis._reference import decode_reference  # noqa: PLC0415
+
+            resolved_layout = (
+                layout
+                if layout is not None
+                else TrellisLayout.from_storage(self.block_size, int(self.bitstreams.shape[2]))
+            )
+            bitstreams = (
+                self.bitstreams
+                if row_indices is None
+                else self.bitstreams.index_select(0, row_indices)
+            )
+            return decode_reference(bitstreams, block_scales, resolved_layout).reshape(
+                n_rows, in_features
+            )
+        from piper_kernels.trellis._reference import (  # noqa: PLC0415
+            decode_variable_rows_reference,
+        )
+
+        return decode_variable_rows_reference(
+            self.bitstreams,
+            block_scales,
+            self.row_offsets,
+            self.block_size,
+            row_indices=row_indices,
+        )
+
     def dequantize(self, output_dtype: torch.dtype | None = None) -> torch.Tensor:
         """Recover the logical weight in the unrotated basis and requested dtype."""
         if output_dtype is None:
@@ -508,48 +581,12 @@ class ConvRotTrellisTensor(QuantizedWeight):  # pyright: ignore[reportIncompatib
         ):
             return self.bitstreams.new_empty(self.shape, dtype=output_dtype)
 
-        if runtime.supports_device(self.device):
-            from piper_kernels.trellis.triton import (  # noqa: PLC0415
-                decode_int8_out,
-                decode_variable_rows_int8_out,
-            )
-
-            values = torch.empty((rows, in_features), device=self.device, dtype=torch.int8)
-            if self.row_offsets is None:
-                assert layout is not None
-                decode_int8_out(
-                    self.bitstreams.view(-1, layout.bytes_per_block),
-                    self.block_scales.view(-1),
-                    layout,
-                    values,
-                )
-            else:
-                decode_variable_rows_int8_out(
-                    self.bitstreams,
-                    self.block_scales,
-                    self.row_offsets,
-                    self.block_size,
-                    values,
-                )
-        elif self.row_offsets is None:
-            from piper_kernels.trellis._reference import decode_reference  # noqa: PLC0415
-
-            assert layout is not None
-            values = decode_reference(self.bitstreams, self.block_scales, layout).reshape(
-                rows, in_features
-            )
-        else:
-            from piper_kernels.trellis._reference import (  # noqa: PLC0415
-                decode_variable_rows_reference,
-            )
-
-            values = decode_variable_rows_reference(
-                self.bitstreams,
-                self.block_scales,
-                self.row_offsets,
-                self.block_size,
-            )
-
+        values = self._decode_rows_to_int8(
+            n_rows=rows,
+            in_features=in_features,
+            layout=layout,
+            block_scales=self.block_scales,
+        )
         with torch.amp.autocast(values.device.type, enabled=False):
             result = dequantize_weight(values, self.scale, self.group_size, output_dtype)
         return result.t() if self.transposed else result
@@ -785,11 +822,54 @@ ConvRotTrellisTensor.implements(
     [
         torch.ops.aten.add_.Tensor,
         torch.ops.aten.addmm_.default,
-        torch.ops.aten.embedding.default,
         torch.ops.aten.new_zeros.default,
         torch.ops.aten.split.Tensor,
     ]
 )(unsupported_operation_dispatch)
+
+
+@ConvRotTrellisTensor.implements(torch.ops.aten.embedding.default)
+def _embedding_dispatch(
+    _func: Callable[..., torch.Tensor],
+    _types: tuple[type, ...],
+    args: tuple[Any, ...],
+    _kwargs: dict[str, Any],
+) -> torch.Tensor:
+    """Decode and dequantize only the looked-up Trellis rows, never the full table.
+
+    The remaining arguments (``padding_idx``, ``scale_grad_by_freq``, ``sparse``) affect
+    only gradients, which frozen quantized weights do not have.
+    """
+    weight, indices = args[0], args[1]
+    assert isinstance(weight, ConvRotTrellisTensor)
+    require_untransposed(weight, "embedding")
+    _, in_features, layout = validate_storage(
+        weight.bitstreams,
+        weight.block_scales,
+        weight.scale,
+        weight.block_size,
+        weight.group_size,
+        weight.dtype,
+        row_offsets=weight.row_offsets,
+        act_per_tensor_scale=weight.act_per_tensor_scale,
+        require_contiguous=True,
+    )
+    rows = indices.reshape(-1)
+    selected_scale = weight.scale.index_select(0, rows)
+    n_rows = rows.shape[0]
+    if weight.device.type == "meta" or n_rows == 0 or in_features == 0:
+        return weight.bitstreams.new_empty((*indices.shape, in_features), dtype=weight.dtype)
+    selected_block_scales = weight.block_scales.index_select(0, rows)
+    values = weight._decode_rows_to_int8(
+        n_rows=n_rows,
+        in_features=in_features,
+        layout=layout,
+        block_scales=selected_block_scales,
+        row_indices=rows,
+    )
+    with torch.amp.autocast(values.device.type, enabled=False):
+        result = dequantize_weight(values, selected_scale, weight.group_size, weight.dtype)
+    return result.view(*indices.shape, in_features)
 
 
 @ConvRotTrellisTensor.implements(torch.ops.aten.linear.default)

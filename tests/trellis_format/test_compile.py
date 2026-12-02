@@ -23,6 +23,7 @@ def _assert_decode_compiles_zero_spills(
     has_tail_bytes: bool,
     ptr_aligned: bool,
     q_u32_aligned: bool,
+    has_row_indices: bool = False,
 ) -> None:
     signature = {
         "bitstreams": "*u8",
@@ -50,11 +51,16 @@ def _assert_decode_compiles_zero_spills(
         "ptr_aligned": ptr_aligned,
         "q_u32_aligned": q_u32_aligned,
         "use_sad_u8": use_sad_u8,
+        "has_row_indices": has_row_indices,
     }
     if variable_rows:
         signature["row_offsets"] = "*i32"
     else:
         constexprs["row_offsets"] = None
+    if has_row_indices:
+        signature["row_indices"] = "*i64"
+    else:
+        constexprs["row_indices"] = None
     if target.backend == "hip":
         compiled = triton.compile(
             ASTSource(decode_int8_kernel, signature, constexprs=constexprs),
@@ -92,10 +98,11 @@ def _assert_decode_compiles_zero_spills(
 
 
 @pytest.mark.parametrize(
-    ("variable_rows", "exact_pow2"),
+    ("variable_rows", "exact_pow2", "has_row_indices"),
     [
-        pytest.param(False, True, id="uniform-pow2"),
-        pytest.param(True, False, id="var-nonpow2"),
+        pytest.param(False, True, False, id="uniform-pow2"),
+        pytest.param(True, False, False, id="var-nonpow2"),
+        pytest.param(True, False, True, id="var-row-indices"),
     ],
 )
 @pytest.mark.parametrize(
@@ -111,6 +118,7 @@ def test_decode_kernel_compiles(
     target: GPUTarget,
     variable_rows: bool,
     exact_pow2: bool,
+    has_row_indices: bool,
 ) -> None:
     _assert_decode_compiles_zero_spills(
         target,
@@ -120,6 +128,7 @@ def test_decode_kernel_compiles(
         has_tail_bytes=variable_rows,
         ptr_aligned=True,
         q_u32_aligned=True,
+        has_row_indices=has_row_indices,
     )
 
 
