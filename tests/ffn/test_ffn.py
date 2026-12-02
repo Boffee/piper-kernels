@@ -7,6 +7,7 @@ from typing import TypeVar
 
 import pytest
 import torch
+import torch.distributed as dist
 from _accelerators import (
     convrot_int8_w8a8_available,
     exact_sm120_available,
@@ -20,7 +21,10 @@ from _accelerators import (
 from _compile_capture import FunctionalTargetCapturePass, TargetCapturePass
 from torch._dynamo.testing import CompileCounterWithBackend
 from torch._subclasses.fake_tensor import FakeTensorMode
+from torch.distributed.device_mesh import DeviceMesh
+from torch.distributed.tensor import DTensor, Replicate
 from torch.nn import functional as F  # noqa: N812
+from torch.testing._internal.distributed.fake_pg import FakeStore
 from torch.utils._python_dispatch import TorchDispatchMode
 
 from piper_kernels import compile_options
@@ -1505,3 +1509,142 @@ def test_gpu_validation_failure_does_not_mutate_out(kind: str) -> None:
             out=out,
         )
     assert torch.all(out == -42.0)
+
+
+@pytest.mark.parametrize("chunk_rows", [None, 1])
+def test_aliased_out_protects_input_and_operands_cpu(chunk_rows: int | None) -> None:
+    torch.manual_seed(980)
+    gu = torch.randn(32, 16, dtype=torch.float32) * 0.2
+    down = torch.randn(16, 16, dtype=torch.float32) * 0.2
+
+    # Case 1: out is input while residual is a separate zero tensor.
+    x = torch.randn(4, 16, dtype=torch.float32)
+    residual = torch.zeros_like(x)
+    expected = _reference_ffn(x, gu, down, residual=residual)
+    x_buf = x.clone()
+    actual = ffn(x_buf, gu, down, residual=residual, out=x_buf, chunk_rows=chunk_rows)
+    assert actual is x_buf
+    torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-5)
+
+    # Case 2: out is a shifted overlapping view of input.
+    buf = torch.randn(6, 16, dtype=torch.float32)
+    expected_shifted = _reference_ffn(buf[:-1].clone(), gu, down)
+    actual_shifted = ffn(buf[:-1], gu, down, out=buf[1:], chunk_rows=chunk_rows)
+    assert actual_shifted.data_ptr() == buf[1:].data_ptr()
+    torch.testing.assert_close(actual_shifted, expected_shifted, rtol=1e-5, atol=1e-5)
+
+    # Case 3: out aliases residual_gate.
+    x3 = torch.randn(4, 16, dtype=torch.float32)
+    r3 = torch.randn(4, 16, dtype=torch.float32)
+    gate3 = torch.randn(4, 16, dtype=torch.float32)
+    expected_gate = _reference_ffn(x3, gu, down, residual=r3, residual_gate=gate3)
+    gate3_buf = gate3.clone()
+    actual_gate = ffn(
+        x3, gu, down, residual=r3, residual_gate=gate3_buf, out=gate3_buf, chunk_rows=chunk_rows
+    )
+    assert actual_gate is gate3_buf
+    torch.testing.assert_close(actual_gate, expected_gate, rtol=1e-5, atol=1e-5)
+
+
+@_gpu
+@_sm120
+@pytest.mark.gpu
+@pytest.mark.parametrize("kind", ["convrot_int8", "convrot_nvfp4_w4a4"])
+@pytest.mark.parametrize("compiled", [False, True])
+def test_gpu_aliased_out_input_with_separate_residual(kind: str, compiled: bool) -> None:
+    torch.manual_seed(981)
+    hidden, intermediate = 256, 256
+    dtype = torch.bfloat16
+    gu = _make_weight(kind, 2 * intermediate, hidden, dtype=dtype, device="cuda", seed=982)
+    down = _make_weight(kind, hidden, intermediate, dtype=dtype, device="cuda", seed=983)
+    x = torch.randn(1, 32, hidden, device="cuda", dtype=dtype) * 0.2
+    residual = torch.zeros_like(x)
+
+    chunk_rows = None if compiled else 16
+    with torch.no_grad():
+        expected = ffn(x.clone(), gu, down, residual=residual.clone(), chunk_rows=chunk_rows)
+        if compiled:
+            torch.compiler.reset()
+            fn = torch.compile(
+                lambda inp, res: ffn(inp, gu, down, residual=res, out=inp.view_as(inp)),
+                fullgraph=True,
+                dynamic=True,
+            )
+            x_buf = x.clone()
+            actual = fn(x_buf, residual)
+        else:
+            x_buf = x.clone()
+            actual = ffn(x_buf, gu, down, residual=residual, out=x_buf, chunk_rows=chunk_rows)
+    assert actual.data_ptr() == x_buf.data_ptr()
+    assert expected.abs().max().item() > 0.0
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("empty_kind", ["zero_rows", "zero_out_features"])
+def test_cpu_dense_empty_ffn_preserves_autograd(empty_kind: str) -> None:
+    rows = 0 if empty_kind == "zero_rows" else 3
+    out_features = 12 if empty_kind == "zero_rows" else 0
+    x = torch.randn(rows, 16, dtype=torch.float64, requires_grad=True)
+    gu = torch.randn(32, 16, dtype=torch.float64, requires_grad=True)
+    down = torch.randn(out_features, 16, dtype=torch.float64, requires_grad=True)
+    gu_b = torch.randn(32, dtype=torch.float64, requires_grad=True)
+    down_b = torch.randn(out_features, dtype=torch.float64, requires_grad=True)
+    res = torch.randn(rows, out_features, dtype=torch.float64, requires_grad=True)
+    gate = torch.randn(out_features, dtype=torch.float64, requires_grad=True)
+
+    out = ffn(
+        x,
+        gu,
+        down,
+        gate_up_bias=gu_b,
+        down_bias=down_b,
+        residual=res,
+        residual_gate=gate,
+    )
+    assert out.shape == (rows, out_features)
+    assert out.requires_grad
+    grads = torch.autograd.grad(out.sum(), (x, gu, down, gu_b, down_b, res, gate))
+    for tensor, grad in zip((x, gu, down, gu_b, down_b, res, gate), grads, strict=True):
+        assert grad.shape == tensor.shape
+        assert torch.all(grad == 0)
+
+
+@_gpu
+@pytest.mark.gpu
+def test_gpu_dense_chunked_residual_works_without_triton() -> None:
+    run_without_triton("""
+import sys
+import torch
+from piper_kernels.ffn import ffn
+
+torch.manual_seed(984)
+x = torch.randn(4, 32, device="cuda", dtype=torch.bfloat16)
+gu = torch.randn(64, 32, device="cuda", dtype=torch.bfloat16) * 0.1
+down = torch.randn(16, 32, device="cuda", dtype=torch.bfloat16) * 0.1
+res = torch.randn(4, 16, device="cuda", dtype=torch.bfloat16)
+gate = torch.randn(16, device="cuda", dtype=torch.bfloat16)
+
+with torch.no_grad():
+    unchunked = ffn(x, gu, down, residual=res, residual_gate=gate)
+    chunked = ffn(x, gu, down, residual=res, residual_gate=gate, chunk_rows=1)
+torch.testing.assert_close(chunked, unchunked, rtol=1e-2, atol=1e-2)
+assert not any(mod == "triton" or mod.startswith("triton.") for mod in sys.modules)
+""")
+
+
+def test_ffn_rejects_dtensor_operands() -> None:
+    if not dist.is_available():
+        pytest.skip("requires torch.distributed")
+    created_pg = not dist.is_initialized()
+    if created_pg:
+        dist.init_process_group("fake", store=FakeStore(), rank=0, world_size=1)
+    try:
+        mesh = DeviceMesh("cpu", [0])
+        dx = DTensor.from_local(torch.randn(2, 16), mesh, [Replicate()], run_check=False)
+        gu = torch.randn(32, 16)
+        down = torch.randn(16, 16)
+        with pytest.raises(TypeError, match="plain local tensors"):
+            ffn(dx, gu, down)
+    finally:
+        if created_pg and dist.is_initialized():
+            dist.destroy_process_group()

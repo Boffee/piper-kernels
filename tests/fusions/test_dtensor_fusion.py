@@ -1,4 +1,4 @@
-"""Ordinary DTensor boundaries retain the same local FFN and attention fusions."""
+"""Ordinary DTensor boundaries retain the same local attention fusions."""
 
 import copy
 from datetime import timedelta
@@ -15,10 +15,6 @@ from torch.distributed.tensor import DTensor, Partial, Replicate, Shard
 from torch.nn import functional as F  # noqa: N812
 
 from piper_kernels import compile_options
-from piper_kernels.ffn import ffn
-from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
-from piper_kernels.weights.convrot.nvfp4 import ConvRotNVFP4Tensor
-from piper_kernels.weights.nvfp4 import PiperNVFP4Tensor
 
 from .convrot_int8_sparse_piper.test_compile import _MeanPoolSparseProjectionAttentionOutput
 from .nvfp4_sparse_piper.test_compile import _SparseProjectionAttentionOutput
@@ -31,19 +27,11 @@ pytestmark = [
     ),
 ]
 
-_FFN_OPTIONS = {
-    "convrot_int8": compile_options,
-    "nvfp4": compile_options,
-    "convrot_nvfp4": compile_options,
-}
-_GELU_FFN_OPTIONS = _FFN_OPTIONS
 _ATTENTION_OPTIONS = {
     "convrot_int8": partial(compile_options, attention=True),
     "nvfp4": partial(compile_options, attention=True),
     "convrot_nvfp4": partial(compile_options, attention=True),
 }
-_FFN_PROJECTIONS = ("gate_up", "down")
-_GELU_FFN_PROJECTIONS = ("gate_up", "down")
 _ATTENTION_PROJECTIONS = ("query", "key", "value", "output")
 
 
@@ -66,10 +54,6 @@ def _compile_with_capture(model, options_fn):
     options["post_grad_custom_pre_pass"] = (*options["post_grad_custom_pre_pass"], capture)
     torch.compiler.reset()
     return torch.compile(model, fullgraph=True, options=options), capture
-
-
-def _replicate(value, mesh):
-    return DTensor.from_local(value, mesh, [Replicate()], run_check=False)
 
 
 def _distribute_parameters(layer, mesh, placement=None):
@@ -99,22 +83,6 @@ class _ProjectionBoundary(torch.nn.Module):
         return self.layer(distributed).to_local()
 
 
-def _distributed_ffn(model, mesh, *, sharded=False):
-    distributed = copy.deepcopy(model)
-    for name in _FFN_PROJECTIONS:
-        placement = Shard(1 if name == "down" else 0) if sharded else Replicate()
-        _distribute_parameters(getattr(distributed, name), mesh, placement)
-    return distributed
-
-
-def _distributed_gelu_ffn(model, mesh, *, sharded=False):
-    distributed = copy.deepcopy(model)
-    for name in _GELU_FFN_PROJECTIONS:
-        placement = Shard(1 if name == "down" else 0) if sharded else Replicate()
-        _distribute_parameters(getattr(distributed, name), mesh, placement)
-    return distributed
-
-
 def _distributed_attention(model, mesh, *, projections=_ATTENTION_PROJECTIONS, sharded=False):
     distributed = copy.deepcopy(model)
     for name in projections:
@@ -124,176 +92,11 @@ def _distributed_attention(model, mesh, *, projections=_ATTENTION_PROJECTIONS, s
     return distributed
 
 
-class _FFN(torch.nn.Module):
-    def __init__(
-        self,
-        format_name,
-        *,
-        bias=False,
-        high_first=False,
-        intermediate_features=512,
-    ):
-        super().__init__()
-        for name, output_features, input_features in (
-            ("gate_up", 2 * intermediate_features, 256),
-            ("down", 256, intermediate_features),
-        ):
-            source = (
-                torch.randn(output_features, input_features, device="cuda", dtype=torch.bfloat16)
-                * 0.02
-            )
-            layer = torch.nn.Linear(input_features, output_features, bias=False, device="meta")
-            layer.weight = torch.nn.Parameter(
-                _weight(format_name, source, high_first=high_first), requires_grad=False
-            )
-            if bias:
-                layer.bias = torch.nn.Parameter(
-                    torch.randn(output_features, device="cuda", dtype=torch.float32) * 0.01,
-                    requires_grad=False,
-                )
-            setattr(self, name, layer)
-
-    def forward(self, value):
-        return ffn(
-            value,
-            self.gate_up.weight,
-            self.down.weight,
-            gate_up_bias=self.gate_up.bias,
-            down_bias=self.down.bias,
-            activation_fn="swiglu",
-        )
-
-
-class _GeluFFN(torch.nn.Module):
-    def __init__(self, format_name, *, bias=False, intermediate_features=512):
-        super().__init__()
-        for name, output_features, input_features in (
-            ("gate_up", intermediate_features, 256),
-            ("down", 256, intermediate_features),
-        ):
-            source = (
-                torch.randn(output_features, input_features, device="cuda", dtype=torch.bfloat16)
-                * 0.02
-            )
-            layer = torch.nn.Linear(input_features, output_features, bias=False, device="meta")
-            layer.weight = torch.nn.Parameter(
-                _weight(format_name, source, high_first=format_name != "convrot_int8"),
-                requires_grad=False,
-            )
-            if bias:
-                layer.bias = torch.nn.Parameter(
-                    torch.randn(output_features, device="cuda", dtype=torch.float32) * 0.01,
-                    requires_grad=False,
-                )
-            setattr(self, name, layer)
-
-    def forward(self, value):
-        return ffn(
-            value,
-            self.gate_up.weight,
-            self.down.weight,
-            gate_up_bias=self.gate_up.bias,
-            down_bias=self.down.bias,
-            activation_fn="gelu_tanh",
-        )
-
-
-def _weight(format_name, source, *, high_first=False):
-    if format_name == "convrot_int8":
-        return ConvRotInt8Tensor.from_hp(source, group_size=64)
-    cls = PiperNVFP4Tensor if format_name == "nvfp4" else ConvRotNVFP4Tensor
-    weight = cls.from_hp(
-        source,
-        compute_per_tensor_scale=True,
-        is_swizzled_scales=True,
-        act_quant="dynamic",
-        **({"group_size": 64} if cls is ConvRotNVFP4Tensor else {}),
-    )
-    if high_first:
-        weight.qdata = (((weight.qdata & 0x0F) << 4) | (weight.qdata >> 4)).to(torch.uint8)
-        weight.high_first = True
-    return weight
-
-
-def _ffn_target(format_name):
-    return (
-        "piper_kernels.convrot_int8_ffn.default"
-        if format_name == "convrot_int8"
-        else "piper_kernels.nvfp4_ffn.default"
-    )
-
-
-def _assert_ffn_fused(capture, format_name):
-    assert capture.target_names.count(_ffn_target(format_name)) == 1
-    _assert_no_separate_linears(capture)
-
-
-def _assert_gelu_ffn_fused(capture, format_name):
-    assert capture.target_names.count(_ffn_target(format_name)) == 1
-    _assert_no_separate_linears(capture)
-
-
 def _assert_no_separate_linears(capture):
     assert not any(
         target.endswith(("_linear.default", "_linear_prepared.default"))
         for target in capture.target_names
     )
-
-
-@pytest.mark.parametrize("format_name", tuple(_FFN_OPTIONS))
-@pytest.mark.parametrize("shape", [(192, 256), (1, 192, 256), (2, 3, 64, 256)])
-def test_dtensor_ffn_selects_local_fused_operator(mesh, format_name, shape):
-    torch.manual_seed(109)
-    model = _FFN(format_name, bias=True, high_first=format_name != "convrot_int8").eval()
-    distributed = _distributed_ffn(model, mesh)
-    value = torch.randn(shape, device="cuda", dtype=torch.bfloat16)
-    with torch.no_grad():
-        local, local_capture = _compile_with_capture(model, _FFN_OPTIONS[format_name])
-        expected = local(value)
-        _assert_ffn_fused(local_capture, format_name)
-        compiled, capture = _compile_with_capture(distributed, _FFN_OPTIONS[format_name])
-        actual = compiled(_replicate(value, mesh)).to_local()
-    _assert_ffn_fused(capture, format_name)
-    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
-
-
-@pytest.mark.parametrize("format_name", tuple(_GELU_FFN_OPTIONS))
-def test_dtensor_gelu_ffn_selects_local_fused_operator(mesh, format_name):
-    torch.manual_seed(117)
-    model = _GeluFFN(format_name, bias=True).eval()
-    distributed = _distributed_gelu_ffn(model, mesh)
-    value = torch.randn(2, 3, 64, 256, device="cuda", dtype=torch.bfloat16)
-    with torch.no_grad():
-        local, local_capture = _compile_with_capture(model, _GELU_FFN_OPTIONS[format_name])
-        expected = local(value)
-        _assert_gelu_ffn_fused(local_capture, format_name)
-        compiled, capture = _compile_with_capture(
-            distributed,
-            _GELU_FFN_OPTIONS[format_name],
-        )
-        actual = compiled(_replicate(value, mesh)).to_local()
-    _assert_gelu_ffn_fused(capture, format_name)
-    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
-
-
-@pytest.mark.parametrize("format_name", tuple(_FFN_OPTIONS))
-def test_dtensor_ffn_reuses_symbolic_leading_dimensions(mesh, format_name):
-    torch.manual_seed(110)
-    model = _FFN(format_name).eval()
-    distributed = _distributed_ffn(model, mesh)
-    values = [torch.randn(2, rows, 256, device="cuda", dtype=torch.bfloat16) for rows in (129, 193)]
-    with torch.no_grad():
-        local, _ = _compile_with_capture(model, _FFN_OPTIONS[format_name])
-        expected = [local(value) for value in values]
-        compiled, capture = _compile_with_capture(distributed, _FFN_OPTIONS[format_name])
-        for value, reference in zip(values, expected, strict=True):
-            dx = _replicate(value, mesh)
-            torch._dynamo.mark_dynamic(dx, 1)
-            torch._dynamo.mark_dynamic(dx._local_tensor, 1)
-            actual = compiled(dx).to_local()
-            torch.testing.assert_close(actual, reference, rtol=0, atol=0)
-    _assert_ffn_fused(capture, format_name)
-    assert capture.calls == 1
 
 
 def _attention(format_name):
@@ -414,57 +217,6 @@ def _check_partial_output(local, expected, cpu_mesh):
     torch.testing.assert_close(actual, full_expected, rtol=0, atol=0)
 
 
-def _check_sharded_ffn(format_name, mesh, cpu_mesh):
-    model = _FFN(
-        format_name, intermediate_features=256, high_first=format_name != "convrot_int8"
-    ).eval()
-    distributed = _distributed_ffn(model, mesh, sharded=True)
-    # Each rank owns a different intermediate-width shard of the weights.
-    torch.manual_seed(114)
-    value = torch.randn(1, 192, 256, device="cuda", dtype=torch.bfloat16)
-    with torch.no_grad():
-        local, local_capture = _compile_with_capture(model, _FFN_OPTIONS[format_name])
-        expected = local(value)
-        _assert_ffn_fused(local_capture, format_name)
-        compiled, capture = _compile_with_capture(distributed, _FFN_OPTIONS[format_name])
-        for streamed in (False, True):
-            if streamed:
-                for name in _FFN_PROJECTIONS:
-                    layer = getattr(distributed, name)
-                    # Stream fresh storage with the same quantization metadata.
-                    weight = getattr(model, name).weight.detach().cpu().cuda()
-                    placement = Shard(1) if name == "down" else Shard(0)
-                    layer.weight = torch.nn.Parameter(
-                        DTensor.from_local(weight, mesh, [placement], run_check=False),
-                        requires_grad=False,
-                    )
-            result = compiled(_replicate(value, mesh))
-            assert result.placements == (Partial(),)
-            _check_partial_output(result.to_local(), expected, cpu_mesh)
-    _assert_ffn_fused(capture, format_name)
-    assert capture.calls == 1
-
-
-def _check_sharded_gelu_ffn(format_name, mesh, cpu_mesh):
-    model = _GeluFFN(format_name, intermediate_features=256).eval()
-    distributed = _distributed_gelu_ffn(model, mesh, sharded=True)
-    torch.manual_seed(118)
-    value = torch.randn(1, 192, 256, device="cuda", dtype=torch.bfloat16)
-    with torch.no_grad():
-        local, local_capture = _compile_with_capture(model, _GELU_FFN_OPTIONS[format_name])
-        expected = local(value)
-        _assert_gelu_ffn_fused(local_capture, format_name)
-        compiled, capture = _compile_with_capture(
-            distributed,
-            _GELU_FFN_OPTIONS[format_name],
-        )
-        result = compiled(_replicate(value, mesh))
-    assert result.placements == (Partial(),)
-    _check_partial_output(result.to_local(), expected, cpu_mesh)
-    _assert_gelu_ffn_fused(capture, format_name)
-    assert capture.calls == 1
-
-
 def _check_sharded_attention(format_name, mesh, cpu_mesh):
     model = _attention(format_name)
     # Each rank owns complete local heads; output projection consumes only
@@ -497,19 +249,14 @@ def _two_rank_fusions(rank, store_path):
     try:
         mesh = DeviceMesh("cuda", [0, 1])
         cpu_mesh = DeviceMesh("cpu", [0, 1])
-        for format_name in _FFN_OPTIONS:
-            for check in (
-                _check_sharded_ffn,
-                _check_sharded_gelu_ffn,
-                _check_sharded_attention,
-            ):
-                torch.manual_seed(116 + rank)
-                try:
-                    check(format_name, mesh, cpu_mesh)
-                except Exception as error:
-                    raise AssertionError(
-                        f"rank={rank}, format={format_name}, check={check.__name__}: {error}"
-                    ) from error
+        for format_name in _ATTENTION_OPTIONS:
+            torch.manual_seed(116 + rank)
+            try:
+                _check_sharded_attention(format_name, mesh, cpu_mesh)
+            except Exception as error:
+                raise AssertionError(
+                    f"rank={rank}, format={format_name}, check=_check_sharded_attention: {error}"
+                ) from error
     finally:
         dist.destroy_process_group()
 

@@ -170,7 +170,8 @@ renormalization and transposed weights raise `NotImplementedError`.
 `piper_kernels.ffn.ffn` runs a unified feed-forward network across dense floating-point
 weights, `ConvRotInt8Tensor`, `ConvRotTrellisTensor`, `PiperNVFP4Tensor` (W4A4 and
 W4A16), and `ConvRotNVFP4Tensor` (W4A4 and W4A16), including mixed `gate_up`/`down`
-weight formats as well as replicated and tensor-parallel `DTensor` operands.
+weight formats on plain local tensors (callers manage sharding and collectives outside
+`ffn`).
 
 For `activation_fn="swiglu"` (default), `gate_up_weight` is a single fused `[2 * I, H]`
 matrix ordered as `[gate | up]` when `up_first=False` (default) or `[up | gate]` when

@@ -11,12 +11,12 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
   operator supporting dense floating-point weights (with autograd), `ConvRotInt8Tensor`,
   `ConvRotTrellisTensor` (uniform and variable-row), `PiperNVFP4Tensor` (W4A4 and W4A16),
   and `ConvRotNVFP4Tensor` (W4A4 and W4A16), including mixed `gate_up`/`down` pairs,
-  replicated and tensor-parallel `DTensor` operands, single fused `gate_up_weight`
-  (`[gate | up]` by default or `[up | gate]` via `up_first=True` for `"swiglu"`, `[I, H]`
-  for `"gelu_tanh"`), optional bounded-workspace chunking (`chunk_rows`), and optional
-  gated/indexed residual updates (`residual`, `residual_gate`, `residual_gate_indices`,
-  `out=residual` in-place). Dispatches homogeneous `ConvRotInt8Tensor` and SM120 W4A4
-  NVFP4/ConvRot NVFP4 pairs onto bounded-workspace chunked FFN kernels eagerly and under
+  single fused `gate_up_weight` (`[gate | up]` by default or `[up | gate]` via
+  `up_first=True` for `"swiglu"`, `[I, H]` for `"gelu_tanh"`), optional bounded-workspace
+  chunking (`chunk_rows`), and optional gated/indexed residual updates (`residual`,
+  `residual_gate`, `residual_gate_indices`, `out=residual` in-place). Dispatches
+  homogeneous `ConvRotInt8Tensor` and SM120 W4A4 NVFP4/ConvRot NVFP4 pairs onto
+  bounded-workspace chunked FFN kernels eagerly and under
   `torch.compile(fullgraph=True, dynamic=True)` / CUDA Graphs without adding custom
   operators. Verified live on NVIDIA GeForce RTX 5090 (`sm120`), CPU/`meta`,
   `FakeTensorMode`, and Triton-free environments; live SM70/SM80–SM90, SM121, AMD ROCm,
