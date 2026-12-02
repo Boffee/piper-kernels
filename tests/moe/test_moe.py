@@ -7236,6 +7236,15 @@ def test_gpu_rdna4_trellis_decode_int8_dot4_edge_cases() -> None:
         )
 
 
+def _assert_trellis_int8_prepared(prep: PreparedMoEInput, rows: int, hidden: int) -> None:
+    assert prep.is_int8 is True
+    assert prep.data.shape == (rows, hidden)
+    assert prep.data.dtype is torch.int8
+    assert prep.scale is not None
+    assert prep.scale.shape == (rows,)
+    assert prep.scale.dtype is torch.float32
+
+
 @pytest.mark.gpu
 @pytest.mark.skipif(not sm80_plus_available(), reason="requires NVIDIA SM80+ GPU")
 def test_gpu_sm120_trellis_w8a8_decode_and_prefill_bit_exact() -> None:
@@ -7342,6 +7351,8 @@ def test_gpu_sm120_trellis_w8a8_decode_and_prefill_bit_exact() -> None:
             ids = torch.randint(0, 4, (rows, 2), device="cuda", dtype=torch.int64)
             wts = (torch.rand((rows, 2), device="cuda", dtype=dtype) + 0.1).to(dtype)
             prep = prepare_moe_input(x, w) if use_prep else None
+            if prep is not None:
+                _assert_trellis_int8_prepared(prep, rows, hidden)
             actual, launches = _record_triton_launches(
                 lambda x=x, w=w, ids=ids, wts=wts, prep=prep: moe_ffn(
                     x, w, ids, wts, prepared_input=prep
@@ -7349,6 +7360,8 @@ def test_gpu_sm120_trellis_w8a8_decode_and_prefill_bit_exact() -> None:
             )
             assert sum("trellis_moe_dp4a_w8a8_gemv_kernel" in name for name in launches) >= 2
             assert not any("trellis_moe_gemv_kernel" in name for name in launches)
+            if prep is not None:
+                assert not any("rotate" in name or "quantize_rows" in name for name in launches)
             assert torch.equal(actual, moe_ffn(x, w_int8, ids, wts)), f"{label} rows={rows}"
 
     # 2. Prefill: Gluon SMEM mma_v2 across all 4 avg_m tiers (16, 32, 64, 128), bs=64/128/192/256,
@@ -7402,6 +7415,17 @@ def test_gpu_sm120_trellis_w8a8_decode_and_prefill_bit_exact() -> None:
         assert not any("decode_slots_int8_kernel" in name for name in launches)
         assert not any("moe_prefill_gather_kernel" in name for name in launches)
         assert torch.equal(actual, moe_ffn(x, w_int8, ids, wts)), f"prefill idx={idx} rows={rows}"
+        if idx in (0, 3):
+            prep = prepare_moe_input(x, w)
+            _assert_trellis_int8_prepared(prep, rows, hidden)
+            actual_prep, prep_launches = _record_triton_launches(
+                lambda x=x, w=w, ids=ids, wts=wts, prep=prep: moe_ffn(
+                    x, w, ids, wts, prepared_input=prep
+                )
+            )
+            assert sum("trellis_moe_gluon_w8a8_kernel" in name for name in prep_launches) == 2
+            assert not any("rotate" in name or "quantize_rows" in name for name in prep_launches)
+            assert torch.equal(actual_prep, actual), f"prefill prep idx={idx} rows={rows}"
 
 
 @pytest.mark.gpu
@@ -7510,6 +7534,48 @@ def test_gpu_sm120_trellis_w8a8_cuda_graph_shifted_offsets_and_fallback() -> Non
         assert not any("trellis_moe_dp4a_w8a8_gemv_kernel" in name for name in launches_fb)
         assert not any("trellis_moe_gluon_w8a8_kernel" in name for name in launches_fb)
         assert torch.equal(out_fb, moe_ffn(x_fb, w_224_i8, ids_fb, wts_fb))
+        prep_fb = prepare_moe_input(x_fb, w_224)
+        _assert_trellis_int8_prepared(prep_fb, rows, 448)
+        out_fb_prep, launches_fb_prep = _record_triton_launches(
+            lambda x_fb=x_fb, ids_fb=ids_fb, wts_fb=wts_fb, prep_fb=prep_fb: moe_ffn(
+                x_fb, w_224, ids_fb, wts_fb, prepared_input=prep_fb
+            )
+        )
+        assert not any("rotate" in name or "quantize_rows" in name for name in launches_fb_prep)
+        assert torch.equal(out_fb_prep, out_fb)
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not sm80_plus_available(), reason="requires NVIDIA SM80+ GPU")
+def test_gpu_sm80_trellis_prepare_moe_input_zero_rows_and_capability_gate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    w_224 = _make_trellis_moe_weights(
+        2,
+        448,
+        224,
+        group_size=16,
+        dtype=torch.bfloat16,
+        device="cuda",
+        layouts=("var1d", "var2d"),
+        seed=9895,
+        up_block_size=224,
+        down_block_size=224,
+    )
+    x_zero = torch.empty((0, 448), device="cuda", dtype=torch.bfloat16)
+    _assert_trellis_int8_prepared(prepare_moe_input(x_zero, w_224), 0, 448)
+
+    x_cap = torch.randn((2, 448), device="cuda", dtype=torch.bfloat16) * 0.25
+    with monkeypatch.context() as mp:
+        mock_cuda_target(mp, (7, 5))
+        prep_sm75 = prepare_moe_input(x_cap, w_224)
+        assert prep_sm75.is_int8 is False
+        assert prep_sm75.data.dtype is torch.float32
+        assert prep_sm75.scale is None
+    for cap in ((8, 0), (8, 6), (8, 9), (9, 0)):
+        with monkeypatch.context() as mp:
+            mock_cuda_target(mp, cap)
+            _assert_trellis_int8_prepared(prepare_moe_input(x_cap, w_224), 2, 448)
 
 
 @pytest.mark.gpu
