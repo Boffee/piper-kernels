@@ -468,7 +468,10 @@ q, k, v = linear_projections(x, [(w_q, b_q), (w_k, b_k), (w_v, b_v)])
   `norm_eps`, `norm_weight_offset`, `norm_gate`, `norm_gate_type`), mutually exclusive with
   `activation_fn`/`up_first`. When `residual` is provided (inference-only), `residual` is updated
   in place to `(residual.float() + input.float()).to(residual.dtype)` before normalization and
-  encoding, matching `piper_kernels.rms_norm(..., residual=residual)`. On supported GPUs,
+  encoding, matching `piper_kernels.rms_norm(..., residual=residual)` (`residual` must have no
+  internal element aliasing and must not overlap weights, biases, `norm_weight`, `norm_gate`, or
+  partially-overlapping views of `input`; an identical full alias `residual is input` is allowed,
+  and these aliasing preconditions are not scanned at runtime). On supported GPUs,
   `ConvRotInt8Tensor` and SM80+/RDNA4 `ConvRotTrellisTensor` / ConvRot `MoEWeights` execute
   `(residual_add +) rms_norm (+ gate) + ConvRot + INT8 quantize` in a single fused Triton kernel
   (and heterogeneous `linear_projections` run the residual update and RMSNorm once up front so

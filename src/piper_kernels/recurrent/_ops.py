@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import contextlib
-import math
 from collections.abc import Iterator
 from contextvars import ContextVar
 
@@ -497,130 +496,7 @@ def causal_conv1d(
         )
 
 
-_MAX_EXACT_OVERLAP_SPAN = 1 << 20
-
-
-def _bitset_union_disjoint(base: int, count: int, stride: int) -> int | None:
-    """Return ``union_{k=0}^{count-1} (base << (k * stride))``, or ``None`` on collision."""
-    acc = 0
-    acc_elems = 0
-    cur = base
-    cur_elems = 1
-    rem = count
-    while rem > 0:
-        if rem & 1:
-            shifted = cur << (acc_elems * stride)
-            if acc & shifted:
-                return None
-            acc |= shifted
-            acc_elems += cur_elems
-        rem >>= 1
-        if rem > 0:
-            shifted_cur = cur << (cur_elems * stride)
-            if cur & shifted_cur:
-                return None
-            cur |= shifted_cur
-            cur_elems <<= 1
-    return acc
-
-
-def _reduce_stride_axes(pairs: list[tuple[int, int]]) -> list[tuple[int, int]]:
-    """Peel decoupled outer/inner axes and divide by common stride GCD until fixed point."""
-    reduced = sorted(pairs)
-    while len(reduced) > 1:
-        prefix_span = sum((n - 1) * s for s, n in reduced[:-1])
-        if reduced[-1][0] > prefix_span:
-            reduced.pop()
-            continue
-        suffix_gcd = math.gcd(*(s for s, _ in reduced[1:]))
-        if (reduced[0][1] - 1) * reduced[0][0] < suffix_gcd:
-            reduced.pop(0)
-            continue
-        common_gcd = math.gcd(*(s for s, _ in reduced))
-        if common_gcd > 1:
-            reduced = [(s // common_gcd, n) for s, n in reduced]
-            continue
-        break
-    return reduced
-
-
-def _has_pairwise_stride_collision(pairs: list[tuple[int, int]]) -> bool:
-    for idx, (s_i, n_i) in enumerate(pairs):
-        for s_j, n_j in pairs[idx + 1 :]:
-            g = math.gcd(s_i, s_j)
-            if (s_j // g) < n_i and (s_i // g) < n_j:
-                return True
-    return False
-
-
-def _coupled_axes_overlap(reduced: list[tuple[int, int]]) -> bool:
-    if len(reduced) <= 1:
-        return False
-    total_span = sum((n - 1) * s for s, n in reduced) + 1
-    if (
-        total_span < math.prod(n for _, n in reduced)
-        or _has_pairwise_stride_collision(reduced)
-        or total_span > _MAX_EXACT_OVERLAP_SPAN
-    ):
-        return True
-    seen = 1
-    for stride, size in reduced:
-        merged = _bitset_union_disjoint(seen, size, stride)
-        if merged is None:
-            return True
-        seen = merged
-    return False
-
-
-def _has_internal_overlap(tensor: torch.Tensor) -> bool:
-    """Soundly check whether a concrete strided tensor maps multiple indices to one offset.
-
-    Returns ``False`` only when all element offsets are proven distinct (via O(ndim)
-    axis peeling and GCD reduction for standard views, or an exact binary-doubling
-    bitset check for coupled multi-axis ``as_strided`` layouts within the bounded span).
-    Fails closed (returns ``True``) if an adversarial coupled layout exceeds the exact
-    span budget.
-    """
-    if tensor.is_contiguous():
-        return False
-    shape = tensor.shape
-    strides = tensor.stride()
-    if (
-        any(isinstance(d, torch.SymInt) for d in shape)
-        or any(isinstance(s, torch.SymInt) for s in strides)
-        or any(size == 0 for size in shape)
-    ):
-        return False
-    pairs: list[tuple[int, int]] = []
-    for size, stride in zip(shape, strides, strict=True):
-        if size > 1:
-            if stride <= 0:
-                return True
-            pairs.append((int(stride), int(size)))
-    return _coupled_axes_overlap(_reduce_stride_axes(pairs))
-
-
-def _is_identical_element_layout(a: torch.Tensor, b: torch.Tensor) -> bool:
-    if a is b:
-        return True
-    if isinstance(a, FakeTensor) or isinstance(b, FakeTensor) or a.device.type == "meta":
-        return False
-    return bool(
-        a.dtype is b.dtype
-        and tuple(a.shape) == tuple(b.shape)
-        and tuple(a.stride()) == tuple(b.stride())
-        and a.storage_offset() == b.storage_offset()
-        and a.untyped_storage().data_ptr() == b.untyped_storage().data_ptr()
-    )
-
-
-def _validate_rms_norm_residual(
-    residual: torch.Tensor,
-    *,
-    x: torch.Tensor,
-    weight: torch.Tensor | None,
-    gate: torch.Tensor | None,
-) -> None:
+def _validate_rms_norm_residual(residual: torch.Tensor, *, x: torch.Tensor) -> None:
     _require_strided(residual, name="residual", allow_neg_conj=False)
     if residual.device != x.device:
         raise ValueError(f"residual must be on {x.device}, got {residual.device}")
@@ -638,15 +514,18 @@ def _validate_rms_norm_residual(
         raise RuntimeError(
             "Inplace update to inference tensor outside InferenceMode is not allowed."
         )
-    if not torch.compiler.is_compiling():
-        if _has_internal_overlap(residual):
-            raise ValueError("residual must not have overlapping storage")
-        if weight is not None and _tensors_may_overlap(residual, weight):
-            raise ValueError("weight must not overlap residual in storage")
-        if gate is not None and _tensors_may_overlap(residual, gate):
-            raise ValueError("gate must not overlap residual in storage")
-        if _tensors_may_overlap(residual, x) and not _is_identical_element_layout(residual, x):
-            raise ValueError("x must not partially overlap residual in storage")
+    if (
+        not torch.compiler.is_compiling()
+        and not residual.is_contiguous()
+        and not any(isinstance(d, torch.SymInt) for d in residual.shape)
+        and not any(isinstance(s, torch.SymInt) for s in residual.stride())
+        and residual.numel() > 0
+        and any(
+            size > 1 and stride <= 0
+            for size, stride in zip(residual.shape, residual.stride(), strict=True)
+        )
+    ):
+        raise ValueError("residual must not use broadcast or negative strides")
 
 
 def _validate_rms_norm_tensors(
@@ -683,7 +562,7 @@ def _validate_rms_norm_tensors(
             raise ValueError(f"gate shape {tuple(gate.shape)} must match x shape {tuple(x.shape)}")
 
     if residual is not None:
-        _validate_rms_norm_residual(residual, x=x, weight=weight, gate=gate)
+        _validate_rms_norm_residual(residual, x=x)
 
 
 def _validate_rms_norm(
@@ -740,9 +619,13 @@ def rms_norm(
     (``gate_type="silu"`` or ``"sigmoid"``), and fused in-place residual addition
     (``residual`` updated in place to ``(residual + x).to(residual.dtype)`` before
     normalization; inference-only) across arbitrary ``[..., hidden_dim]`` shapes
-    (``eps`` defaults to ``1e-6``). Runs a single fused Triton kernel on supported GPUs
-    (eager, CUDA Graph, and ``torch.compile``) and a portable PyTorch reference on CPU,
-    ``meta``, or autograd paths (when ``residual=None``).
+    (``eps`` defaults to ``1e-6``). Callers supplying ``residual`` must ensure its
+    elements do not internally alias and its storage is disjoint from ``weight``,
+    ``gate``, and partially-overlapping views of ``x`` (an identical full alias
+    ``residual is x`` is allowed); these aliasing preconditions are not scanned at
+    runtime. Runs a single fused Triton kernel on supported GPUs (eager, CUDA Graph,
+    and ``torch.compile``) and a portable PyTorch reference on CPU, ``meta``, or
+    autograd paths (when ``residual=None``).
     """
     resolved_eps, resolved_offset = _validate_rms_norm(
         x, weight, gate, gate_type, eps, weight_offset, residual

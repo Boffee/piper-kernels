@@ -2116,20 +2116,22 @@ def test_prepare_input_fused_norm_validation_and_autograd() -> None:
     with pytest.raises(TypeError, match=r"dense torch\.Tensor"):
         prepare_input(x, w_dense, norm_gate=w_i8)
 
-    w_overlap = torch.randn(4, k, dtype=torch.bfloat16)
-    w_overlap_orig = w_overlap.clone()
-    with pytest.raises(ValueError, match="weight must not overlap residual"):
-        prepare_input(x, w_overlap, residual=w_overlap, norm_weight=nw)
-    with pytest.raises(ValueError, match="weight must not overlap residual"):
-        linear_projections(x, [w_overlap], residual=w_overlap, norm_weight=nw)
-    torch.testing.assert_close(w_overlap, w_overlap_orig, rtol=0.0, atol=0.0)
-    with pytest.raises(ValueError, match="bias must not overlap residual"):
-        linear_projections(
-            torch.randn(1, k, dtype=torch.bfloat16),
-            [(torch.randn(k, k, dtype=torch.bfloat16), h[0])],
-            residual=h[:1],
-            norm_weight=nw,
-        )
+    with pytest.raises(ValueError, match="broadcast or negative strides"):
+        prepare_input(x, w_dense, residual=h[:1].expand(4, k), norm_weight=nw)
+    with pytest.raises(ValueError, match="broadcast or negative strides"):
+        linear_projections(x, [w_dense], residual=h[:1].expand(4, k), norm_weight=nw)
+
+    # Non-overlapping interleaved strided views succeed on prepare_input.
+    inter_res = torch.as_strided(torch.randn(16, dtype=torch.bfloat16), (3, 2), (2, 3))
+    inter_res_ref = inter_res.clone()
+    inter_x = torch.randn(3, 2, dtype=torch.bfloat16)
+    inter_nw = torch.randn(2, dtype=torch.bfloat16)
+    p_inter = prepare_input(
+        inter_x, torch.randn(4, 2, dtype=torch.bfloat16), residual=inter_res, norm_weight=inter_nw
+    )
+    exp_inter = rms_norm_reference(inter_x, inter_nw, residual=inter_res_ref)
+    torch.testing.assert_close(inter_res, inter_res_ref, rtol=0.0, atol=0.0)
+    torch.testing.assert_close(p_inter.data, exp_inter, rtol=1e-2, atol=1e-2)
 
     # Autograd rejected on quantized weights and residual; preserved on dense read-only.
     with pytest.raises(RuntimeError, match="autograd"):
@@ -2148,63 +2150,6 @@ def test_prepare_input_fused_norm_validation_and_autograd() -> None:
     assert x_grad.grad is not None
     assert nw_grad.grad is not None
     assert w_fp32.grad is not None
-
-
-def test_prepare_input_fused_norm_trellis_scale_alias_and_interleaved_residual() -> None:
-    torch.manual_seed(752)
-    k = 64
-    h_fp32_alias = torch.randn(4, k, dtype=torch.float32)
-    h_fp32_alias_orig = h_fp32_alias.clone()
-    w_trellis_base = _make_trellis_weight(
-        16, k, block_size=k, group_size=k, dtype=torch.float32, device="cpu"
-    )
-    w_trellis_alias = ConvRotTrellisTensor.from_quantized(
-        w_trellis_base.bitstreams,
-        w_trellis_base.block_scales,
-        w_trellis_base.scale,
-        block_size=w_trellis_base.block_size,
-        group_size=w_trellis_base.group_size,
-        logical_dtype=torch.float32,
-        act_per_tensor_scale=h_fp32_alias[0, 0],
-    )
-    with pytest.raises(ValueError, match="weight must not overlap residual"):
-        prepare_input(
-            torch.randn_like(h_fp32_alias),
-            w_trellis_alias,
-            residual=h_fp32_alias,
-            norm_weight=torch.randn(k, dtype=torch.float32),
-        )
-    with pytest.raises(ValueError, match="weight must not overlap residual"):
-        linear_projections(
-            torch.randn_like(h_fp32_alias),
-            [w_trellis_alias],
-            residual=h_fp32_alias,
-            norm_weight=torch.randn(k, dtype=torch.float32),
-        )
-    torch.testing.assert_close(h_fp32_alias, h_fp32_alias_orig, rtol=0.0, atol=0.0)
-
-    # Distinct interleaved residual strides ((3, 2) with strides (2, 3)) are accepted,
-    # while multi-axis collisions ((2, 2, 2) with strides (2, 3, 5)) are rejected before mutation.
-    inter_buf = torch.randn(16, dtype=torch.bfloat16)
-    inter_res = torch.as_strided(inter_buf, (3, 2), (2, 3))
-    inter_res_ref = inter_res.clone()
-    inter_x = torch.randn(3, 2, dtype=torch.bfloat16)
-    inter_nw = torch.randn(2, dtype=torch.bfloat16)
-    inter_w = torch.randn(4, 2, dtype=torch.bfloat16)
-    p_inter = prepare_input(inter_x, inter_w, residual=inter_res, norm_weight=inter_nw)
-    exp_inter = rms_norm_reference(inter_x, inter_nw, residual=inter_res_ref)
-    torch.testing.assert_close(inter_res, inter_res_ref, rtol=0.0, atol=0.0)
-    torch.testing.assert_close(p_inter.data, exp_inter, rtol=1e-2, atol=1e-2)
-
-    multi_buf = torch.randn(16, dtype=torch.bfloat16)
-    multi_buf_orig = multi_buf.clone()
-    multi_res = torch.as_strided(multi_buf, (2, 2, 2), (2, 3, 5))
-    multi_x = torch.randn(2, 2, 2, dtype=torch.bfloat16)
-    with pytest.raises(ValueError, match="overlapping storage"):
-        prepare_input(multi_x, inter_w, residual=multi_res, norm_weight=inter_nw)
-    with pytest.raises(ValueError, match="overlapping storage"):
-        linear_projections(multi_x, [inter_w], residual=multi_res, norm_weight=inter_nw)
-    torch.testing.assert_close(multi_buf, multi_buf_orig, rtol=0.0, atol=0.0)
 
 
 def test_prepare_input_fused_norm_meta_empty_and_autocast() -> None:

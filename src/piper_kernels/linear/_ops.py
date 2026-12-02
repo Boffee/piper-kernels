@@ -164,7 +164,7 @@ def _parse_norm_spec(
             raise ValueError(
                 f"residual add requires float16, bfloat16, or float32 input, got {input.dtype}"
             )
-        recurrent_ops._validate_rms_norm_residual(residual, x=input, weight=None, gate=None)
+        recurrent_ops._validate_rms_norm_residual(residual, x=input)
         resolved_eps = 1e-6
         resolved_offset = 0.0
     if reject_autograd or residual is not None:
@@ -178,33 +178,6 @@ def _parse_norm_spec(
         gate=norm_gate,
         gate_type=norm_gate_type,
     )
-
-
-def _weight_storage_tensors(weight: torch.Tensor) -> tuple[torch.Tensor | None, ...]:
-    if _is_convrot_int8(weight):
-        return (weight.qdata, weight.scale, weight.act_per_tensor_scale)
-    if _is_convrot_trellis(weight):
-        return (
-            weight.bitstreams,
-            weight.block_scales,
-            weight.scale,
-            weight.row_offsets,
-            weight.act_per_tensor_scale,
-        )
-    return (weight,)
-
-
-def _validate_residual_disjoint(
-    residual: torch.Tensor,
-    tensors: Sequence[tuple[str, torch.Tensor | None]],
-) -> None:
-    if torch.compiler.is_compiling():
-        return
-    from piper_kernels.recurrent import _ops as recurrent_ops  # noqa: PLC0415
-
-    for name, tensor in tensors:
-        if tensor is not None and recurrent_ops._tensors_may_overlap(residual, tensor):
-            raise ValueError(f"{name} must not overlap residual in storage")
 
 
 def _can_view_2d(tensor: torch.Tensor) -> bool:
@@ -534,21 +507,6 @@ def _prepare_convrot_int8(
     )
 
 
-def _moe_storage_tensors(weights: MoEWeights) -> tuple[torch.Tensor | None, ...]:
-    return (
-        weights.gate_up_qdata,
-        weights.gate_up_scale,
-        weights.down_qdata,
-        weights.down_scale,
-        weights.gate_up_block_scales,
-        weights.down_block_scales,
-        weights.gate_up_row_offsets,
-        weights.down_row_offsets,
-        weights.gate_up_slot_offsets,
-        weights.down_slot_offsets,
-    )
-
-
 def _prepare_moe_convrot_rotated(
     input: torch.Tensor,  # noqa: A002
     weights: MoEWeights,
@@ -623,11 +581,6 @@ def _prepare_moe_weights_input(
         raise ValueError(f"MoE input device {input.device} must match weights on {weights.device}")
     if torch.is_grad_enabled() and input.requires_grad:
         raise RuntimeError("MoE FFN is inference-only and does not support gradients on input")
-    if norm_spec is not None and norm_spec.residual is not None:
-        _validate_residual_disjoint(
-            norm_spec.residual,
-            tuple(("weight", tensor) for tensor in _moe_storage_tensors(weights)),
-        )
 
     leading_shape = tuple(input.shape[:-1])
     hidden_size = weights.hidden_size
@@ -756,9 +709,13 @@ def prepare_input(
     ``activation_fn``/``up_first``), applies optional in-place FP32-accumulated
     residual addition (``residual = (residual + input).to(residual.dtype)``,
     inference-only) and optional generalized RMSNorm before encoding the snapshot.
-    For ``ConvRotInt8Tensor`` and SM80+/RDNA4 ``ConvRotTrellisTensor`` / MoE
-    weights on supported GPUs, ``(residual_add +) rms_norm (+ gate) + ConvRot +
-    INT8 quantize`` runs as a single fused Triton kernel.
+    Callers supplying ``residual`` must ensure it has no internal element aliasing
+    and does not overlap ``norm_weight``, ``norm_gate``, weight storage, or
+    partially-overlapping views of ``input`` (an identical full alias
+    ``residual is input`` is allowed); these aliasing preconditions are not scanned
+    at runtime. For ``ConvRotInt8Tensor`` and SM80+/RDNA4 ``ConvRotTrellisTensor``
+    / MoE weights on supported GPUs, ``(residual_add +) rms_norm (+ gate) + ConvRot
+    + INT8 quantize`` runs as a single fused Triton kernel.
     """
     validated_input = _validate_input_metadata(input, "prepare_input")
     validate_input_activation(activation_fn)
@@ -838,11 +795,6 @@ def prepare_input(
         if has_norm_or_residual
         else None
     )
-    if norm_spec is not None and norm_spec.residual is not None:
-        _validate_residual_disjoint(
-            norm_spec.residual,
-            tuple(("weight", tensor) for tensor in _weight_storage_tensors(weight)),
-        )
     converted_weight = _cast_for_autocast(weight, weight_dtype)
     return _prepare_validated_input(
         converted_input,
@@ -1357,7 +1309,8 @@ def linear_projections(
     matching ``group_size`` on SM80+ or RDNA4) share a single input preparation call.
 
     Optional ``residual`` and ``norm_*`` arguments follow the same contract as
-    :func:`prepare_input`: when all siblings share one preparation descriptor,
+    :func:`prepare_input` (including disjoint ``residual`` storage from sibling
+    weights and biases): when all siblings share one preparation descriptor,
     ``(residual_add +) rms_norm`` fuses directly into that single preparation pass;
     when siblings span multiple preparation formats, the residual update and RMSNorm
     run once up front so ``residual`` is never double-added.
@@ -1428,12 +1381,6 @@ def linear_projections(
                 ),
             )
         return ()
-
-    if norm_spec is not None and norm_spec.residual is not None:
-        disjoint_checks = [
-            ("weight", t) for weight, _ in normalized for t in _weight_storage_tensors(weight)
-        ] + [("bias", bias) for _, bias in normalized]
-        _validate_residual_disjoint(norm_spec.residual, disjoint_checks)
 
     prepared_specs, num_unique_descriptors = _convert_projection_specs(
         converted_input.device, validated_specs

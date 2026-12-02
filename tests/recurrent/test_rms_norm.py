@@ -258,7 +258,7 @@ def test_rms_norm_residual_strided_alias_and_fallbacks(device: str) -> None:
             torch.testing.assert_close(alias_x, alias_ref, rtol=0.0, atol=0.0)
             torch.testing.assert_close(actual_a, expected_a, rtol=1e-2, atol=1e-2)
 
-        # Non-overlapping interleaved strides that fail sorted-span must still succeed.
+        # Non-overlapping interleaved strided views succeed on both CPU and GPU.
         inter_buf = torch.randn(64, device=device, dtype=torch.bfloat16)
         for inter_shape, inter_strides in (
             ((3, 2), (2, 3)),
@@ -499,32 +499,8 @@ def test_rms_norm_residual_validation_meta_empty_and_triton_free() -> None:
         rms_norm(x, w, residual=torch.randn(4, 64, dtype=torch.float32))
     with pytest.raises(ValueError, match="negated or conjugated"):
         rms_norm(x, w, residual=torch._neg_view(h))
-    with pytest.raises(ValueError, match="overlapping storage"):
+    with pytest.raises(ValueError, match="broadcast or negative strides"):
         rms_norm(x, w, residual=h[:1].expand(4, 64))
-    overlap_buf = torch.randn(64, dtype=torch.bfloat16)
-    overlap_buf_orig = overlap_buf.clone()
-    for bad_shape, bad_strides in (
-        ((3, 2), (2, 2)),
-        ((3, 2), (1, 2)),
-        ((2, 2, 2), (2, 3, 5)),
-        ((3, 2, 4), (6, 8, 1)),
-    ):
-        with pytest.raises(ValueError, match="overlapping storage"):
-            rms_norm(
-                torch.randn(bad_shape, dtype=torch.bfloat16),
-                torch.randn(bad_shape[-1], dtype=torch.bfloat16),
-                residual=torch.as_strided(overlap_buf, bad_shape, bad_strides),
-            )
-    torch.testing.assert_close(overlap_buf, overlap_buf_orig, rtol=0.0, atol=0.0)
-    with pytest.raises(ValueError, match="weight must not overlap residual"):
-        rms_norm(x, h[0], residual=h)
-    with pytest.raises(ValueError, match="gate must not overlap residual"):
-        rms_norm(x, w, gate=h, residual=h)
-    buf = torch.randn(5, 64, dtype=torch.bfloat16)
-    buf_orig = buf.clone()
-    with pytest.raises(ValueError, match="partially overlap residual"):
-        rms_norm(buf[:4], w, residual=buf[1:5])
-    torch.testing.assert_close(buf, buf_orig, rtol=0.0, atol=0.0)
 
     # Autograd rejected whenever residual is supplied.
     with pytest.raises(RuntimeError, match="autograd"):
