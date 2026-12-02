@@ -161,6 +161,13 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
   kernel launches across linear, MoE, and standalone decode while preserving zero-copy
   `row_slice_plan` slicing.
 
+### Fixed
+
+- `piper_kernels.linear`: replaced `__mro__` iteration in lazy weight-type checks with
+  `sys.modules.get` + `isinstance`, fixing `torch.compile(fullgraph=True)` graph breaks
+  (`missing tp_iter`) when passing dense `nn.Parameter` weights to `prepare_linear_input`,
+  `linear_prepared`, or `linear_projections`.
+
 ## [0.9.0rc2] - 2026-11-29
 
 ### Added

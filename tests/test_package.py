@@ -25,6 +25,7 @@ import piper_kernels.linear.convrot.int8
 import piper_kernels.linear.convrot.nvfp4
 import piper_kernels.linear.convrot.trellis
 import piper_kernels.linear.nvfp4
+import piper_kernels.moe
 import piper_kernels.recurrent
 from piper_kernels import (
     PiperKVChunkPool,
@@ -314,6 +315,7 @@ import piper_kernels.linear.nvfp4
 import piper_kernels.linear.convrot.nvfp4
 import piper_kernels.linear.convrot.trellis
 import piper_kernels.ffn
+import piper_kernels.moe
 import piper_kernels.fusions.residual_updates
 import piper_kernels.fusions.convrot_int8_piper
 import piper_kernels.fusions.convrot_int8_sparse_piper
@@ -329,6 +331,8 @@ for forbidden in (
     "piper_kernels.linear.nvfp4._compile",
     "piper_kernels.ffn._convrot_int8",
     "piper_kernels.ffn._nvfp4",
+    "piper_kernels.moe._compile",
+    "piper_kernels.moe.triton",
     "piper_kernels.fusions.residual_updates._compile",
     "piper_kernels.fusions.convrot_int8_piper._compile",
     "piper_kernels.fusions.convrot_int8_piper._output_compile",
@@ -494,6 +498,21 @@ def test_linear_prepared_public_exports() -> None:
     ]
     for name in piper_kernels.linear.__all__:
         assert hasattr(piper_kernels.linear, name)
+
+
+def test_moe_package_exports() -> None:
+    assert piper_kernels.moe.__name__ == "piper_kernels.moe"
+    assert piper_kernels.moe.__all__ == [
+        "MoEActQuant",
+        "MoEActivation",
+        "MoEWeightFormat",
+        "MoEWeights",
+        "PreparedMoEInput",
+        "moe_ffn",
+        "prepare_moe_input",
+    ]
+    for name in piper_kernels.moe.__all__:
+        assert hasattr(piper_kernels.moe, name)
 
 
 def test_compiler_module_public_exports_and_lazy_imports() -> None:
