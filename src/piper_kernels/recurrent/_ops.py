@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import contextlib
+import math
 from collections.abc import Iterator
 from contextvars import ContextVar
+from typing import Literal
 
 import torch
 from torch._guards import detect_fake_mode
@@ -496,10 +498,95 @@ def causal_conv1d(
         )
 
 
+def _internal_overlap_status(tensor: torch.Tensor) -> Literal["no", "yes", "too_hard"]:
+    """Classify internal storage overlap of a concrete strided tensor.
+
+    Returns ``"no"`` when the sorted-span criterion proves all element offsets are
+    distinct, ``"yes"`` when non-positive or pairwise-GCD-colliding strides prove
+    multiple indices share an offset, and ``"too_hard"`` when neither proof applies.
+    """
+    if tensor.is_contiguous():
+        return "no"
+    pairs: list[tuple[int, int]] = []
+    for size, stride in zip(tensor.shape, tensor.stride(), strict=True):
+        if isinstance(size, torch.SymInt) or isinstance(stride, torch.SymInt) or size == 0:
+            return "no"
+        if size > 1:
+            if stride <= 0:
+                return "yes"
+            pairs.append((stride, size))
+    pairs.sort()
+    max_offset = 0
+    sorted_disjoint = True
+    for stride, size in pairs:
+        if stride <= max_offset:
+            sorted_disjoint = False
+            break
+        max_offset += (size - 1) * stride
+    if sorted_disjoint:
+        return "no"
+    for idx, (s_i, n_i) in enumerate(pairs):
+        for s_j, n_j in pairs[idx + 1 :]:
+            g = math.gcd(s_i, s_j)
+            if (s_j // g) < n_i and (s_i // g) < n_j:
+                return "yes"
+    return "too_hard"
+
+
+def _is_identical_element_layout(a: torch.Tensor, b: torch.Tensor) -> bool:
+    if a is b:
+        return True
+    if isinstance(a, FakeTensor) or isinstance(b, FakeTensor) or a.device.type == "meta":
+        return False
+    return bool(
+        a.dtype is b.dtype
+        and tuple(a.shape) == tuple(b.shape)
+        and tuple(a.stride()) == tuple(b.stride())
+        and a.storage_offset() == b.storage_offset()
+        and a.untyped_storage().data_ptr() == b.untyped_storage().data_ptr()
+    )
+
+
+def _validate_rms_norm_residual(
+    residual: torch.Tensor,
+    *,
+    x: torch.Tensor,
+    weight: torch.Tensor | None,
+    gate: torch.Tensor | None,
+) -> None:
+    _require_strided(residual, name="residual", allow_neg_conj=False)
+    if residual.device != x.device:
+        raise ValueError(f"residual must be on {x.device}, got {residual.device}")
+    if residual.dtype is not x.dtype:
+        raise ValueError(f"residual dtype must match x ({x.dtype}), got {residual.dtype}")
+    if tuple(residual.shape) != tuple(x.shape):
+        raise ValueError(
+            f"residual shape {tuple(residual.shape)} must match x shape {tuple(x.shape)}"
+        )
+    if (
+        not torch.compiler.is_compiling()
+        and residual.is_inference()
+        and not torch.is_inference_mode_enabled()
+    ):
+        raise RuntimeError(
+            "Inplace update to inference tensor outside InferenceMode is not allowed."
+        )
+    if not torch.compiler.is_compiling():
+        if _internal_overlap_status(residual) == "yes":
+            raise ValueError("residual must not have overlapping storage")
+        if weight is not None and _tensors_may_overlap(residual, weight):
+            raise ValueError("weight must not overlap residual in storage")
+        if gate is not None and _tensors_may_overlap(residual, gate):
+            raise ValueError("gate must not overlap residual in storage")
+        if _tensors_may_overlap(residual, x) and not _is_identical_element_layout(residual, x):
+            raise ValueError("x must not partially overlap residual in storage")
+
+
 def _validate_rms_norm_tensors(
     x: torch.Tensor,
     weight: torch.Tensor | None,
     gate: torch.Tensor | None,
+    residual: torch.Tensor | None,
     resolved_offset: float,
 ) -> None:
     hidden_dim = x.shape[-1]
@@ -528,6 +615,9 @@ def _validate_rms_norm_tensors(
         if tuple(gate.shape) != tuple(x.shape):
             raise ValueError(f"gate shape {tuple(gate.shape)} must match x shape {tuple(x.shape)}")
 
+    if residual is not None:
+        _validate_rms_norm_residual(residual, x=x, weight=weight, gate=gate)
+
 
 def _validate_rms_norm(
     x: torch.Tensor,
@@ -536,6 +626,7 @@ def _validate_rms_norm(
     gate_type: str,
     eps: float | None,
     weight_offset: float | None,
+    residual: torch.Tensor | None = None,
 ) -> tuple[float, float]:
     _require_strided(x, name="x", allow_neg_conj=True)
     if x.ndim < 1:
@@ -559,7 +650,9 @@ def _validate_rms_norm(
         if weight_offset is None
         else validate_finite_float(weight_offset, "rms_norm weight_offset must be a finite float")
     )
-    _validate_rms_norm_tensors(x, weight, gate, resolved_offset)
+    _validate_rms_norm_tensors(x, weight, gate, residual, resolved_offset)
+    if residual is not None:
+        _reject_autograd(x, weight, gate, residual, operator="rms_norm with residual")
     return resolved_eps, resolved_offset
 
 
@@ -571,20 +664,23 @@ def rms_norm(
     gate_type: NormGateType = "silu",
     eps: float | None = None,
     weight_offset: float | None = None,
+    residual: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Apply FP32-accumulated RMSNorm with optional scale weight and output gate.
+    """Apply FP32-accumulated RMSNorm with optional in-place residual add, scale, and gate.
 
     Supports plain RMSNorm (``gate=None``), zero-centered ``(weight_offset + weight)``
-    scaling (e.g. ``weight_offset=1.0``; defaults to ``0.0``), and gated RMSNorm
-    (``gate_type="silu"`` or ``"sigmoid"``) across arbitrary ``[..., hidden_dim]``
-    shapes (``eps`` defaults to ``1e-6``). Runs a single fused Triton kernel on
-    supported GPUs (eager, CUDA Graph, and ``torch.compile``) and a differentiable
-    portable PyTorch reference on CPU, ``meta``, or autograd paths.
+    scaling (e.g. ``weight_offset=1.0``; defaults to ``0.0``), gated RMSNorm
+    (``gate_type="silu"`` or ``"sigmoid"``), and fused in-place residual addition
+    (``residual`` updated in place to ``(residual + x).to(residual.dtype)`` before
+    normalization; inference-only) across arbitrary ``[..., hidden_dim]`` shapes
+    (``eps`` defaults to ``1e-6``). Runs a single fused Triton kernel on supported GPUs
+    (eager, CUDA Graph, and ``torch.compile``) and a portable PyTorch reference on CPU,
+    ``meta``, or autograd paths (when ``residual=None``).
     """
     resolved_eps, resolved_offset = _validate_rms_norm(
-        x, weight, gate, gate_type, eps, weight_offset
+        x, weight, gate, gate_type, eps, weight_offset, residual
     )
-    all_tensors = tuple(t for t in (x, weight, gate) if t is not None)
+    all_tensors = tuple(t for t in (x, weight, gate, residual) if t is not None)
     needs_grad = torch.is_grad_enabled() and any(t.requires_grad for t in all_tensors)
     if (x.device.type == "meta" or x.numel() == 0) and not needs_grad:
         return torch.empty(x.shape, dtype=x.dtype, device=x.device)
@@ -598,9 +694,12 @@ def rms_norm(
         and (not isinstance(hidden_dim, torch.SymInt))
         and (x.stride(-1) == 1)
         and (gate is None or gate.stride(-1) == 1)
+        and (residual is None or residual.stride(-1) == 1)
     )
     if triton_ok and not is_compiling:
-        triton_ok = not any(t.is_neg() or t.is_conj() for t in all_tensors)
+        triton_ok = not any(t.is_neg() or t.is_conj() for t in all_tensors) and (
+            residual is None or _internal_overlap_status(residual) == "no"
+        )
     if triton_ok and (is_compiling or runtime.supports_device(x.device)):
         if is_compiling:
             x = torch.resolve_neg(torch.resolve_conj(x))
@@ -614,7 +713,7 @@ def rms_norm(
             if error.name != "triton":
                 raise
         else:
-            if triton_norm.can_launch_rms_norm(x, gate):
+            if triton_norm.can_launch_rms_norm(x, gate, residual):
                 return triton_norm.rms_norm_triton(
                     x,
                     weight,
@@ -622,6 +721,7 @@ def rms_norm(
                     gate_type=gate_type,
                     eps=resolved_eps,
                     weight_offset=resolved_offset,
+                    residual=residual,
                 )
 
     return rms_norm_reference(
@@ -631,6 +731,7 @@ def rms_norm(
         gate_type=gate_type,
         eps=resolved_eps,
         weight_offset=resolved_offset,
+        residual=residual,
     )
 
 

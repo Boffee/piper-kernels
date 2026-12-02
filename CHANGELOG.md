@@ -7,6 +7,21 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Added
 
+- `piper_kernels.recurrent` & `piper_kernels.linear` / `piper_kernels.moe`: added optional
+  in-place FP32-accumulated residual addition (`residual`) to `rms_norm`, and optional fused
+  `(residual_add +) rms_norm (+ gate)` (`residual`, `norm_weight`, `norm_eps`,
+  `norm_weight_offset`, `norm_gate`, `norm_gate_type`) to `prepare_input` (2-D weights and
+  `MoEWeights`) and `linear_projections` without adding custom operators. On supported GPUs,
+  `ConvRotInt8Tensor` and SM80+/RDNA4 `ConvRotTrellisTensor` / ConvRot `MoEWeights` execute
+  `(residual_add +) rms_norm (+ gate) + ConvRot + INT8 quantize` in a single zero-spill Triton
+  kernel (`rms_norm_rotate_quantize_rows_kernel`, single-pass up to `K = 8192` and two-pass
+  streaming for wider rows), while heterogeneous `linear_projections` apply the residual update
+  and RMSNorm once up front so `residual` is never double-added. Verified live on AMD Radeon
+  RX 9070 XT (`gfx1201`, single-GPU and non-current-device multi-GPU, `torch.compile`, CUDA
+  Graph capture/replay), CPU/`meta`, `FakeTensorMode`, Triton-free environments, and offline
+  zero-spill compilation (`cuda` `sm75`/`sm80`/`sm89`/`sm120`, `hip` `gfx942`/`gfx1201`); live
+  NVIDIA CUDA, non-RDNA4 AMD GPUs, and Windows remain unexercised locally.
+
 - `piper_kernels.recurrent`: added pure-Triton `gated_delta_net` (`piper_kernels::gated_delta_net`,
   unifying fused recurrent decode / MTP speculative verify with pending-token replay and chunked
   WY parallel prefill across native GQA `H_v % H_k == 0`, independent `D_k`/`D_v`, optional

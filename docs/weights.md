@@ -463,6 +463,16 @@ q, k, v = linear_projections(x, [(w_q, b_q), (w_k, b_k), (w_v, b_v)])
 - `prepare_input` (for 2-D linear weights) and `linear_projections` also accept `activation_fn`
   (`None`, `"gelu_tanh"`, or `"swiglu"`) and `up_first: bool = False`, fusing
   activation, rotation, and quantization into a single preparation pass where supported.
+- `prepare_input` (for both 2-D linear weights and `MoEWeights`) and `linear_projections` also
+  accept optional fused pre-norm and in-place residual-add parameters (`residual`, `norm_weight`,
+  `norm_eps`, `norm_weight_offset`, `norm_gate`, `norm_gate_type`), mutually exclusive with
+  `activation_fn`/`up_first`. When `residual` is provided (inference-only), `residual` is updated
+  in place to `(residual.float() + input.float()).to(residual.dtype)` before normalization and
+  encoding, matching `piper_kernels.rms_norm(..., residual=residual)`. On supported GPUs,
+  `ConvRotInt8Tensor` and SM80+/RDNA4 `ConvRotTrellisTensor` / ConvRot `MoEWeights` execute
+  `(residual_add +) rms_norm (+ gate) + ConvRot + INT8 quantize` in a single fused Triton kernel
+  (and heterogeneous `linear_projections` run the residual update and RMSNorm once up front so
+  `residual` is never double-added).
 - On NVIDIA SM80+ and AMD RDNA4 (`gfx1200`/`gfx1201`), `ConvRotTrellisTensor` and aligned
   ConvRot Trellis `MoEWeights` prepare the exact same dynamic rotated INT8 `(int8, float32)`
   snapshot (`format="convrot_int8"`) as dynamic `ConvRotInt8Tensor` / ConvRot INT8 `MoEWeights`

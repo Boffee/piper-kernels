@@ -8,6 +8,7 @@ from functools import partial
 
 import torch
 
+from piper_kernels.linear import prepare_input
 from piper_kernels.recurrent import (
     causal_conv1d,
     gated_delta_net,
@@ -20,6 +21,7 @@ from piper_kernels.recurrent.reference import (
     rms_norm_reference,
     softplus_decay_gates_reference,
 )
+from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
 
 
 def _bench_us(
@@ -113,8 +115,8 @@ def _bench_conv1d(dtype: torch.dtype) -> None:
         )
 
 
-def _bench_rms_norm(dtype: torch.dtype) -> None:
-    print("\n=== rms_norm (BF16) ===")
+def _bench_rms_norm(dtype: torch.dtype, *, cudagraph: bool = False) -> None:
+    print(f"\n=== rms_norm ({dtype}) ===")
     cases = [
         ("GDN gated sigmoid M=1 (48x128)", (1, 1, 48, 128), "sigmoid"),
         ("GDN gated sigmoid K=4 (48x128)", (1, 4, 48, 128), "sigmoid"),
@@ -135,7 +137,8 @@ def _bench_rms_norm(dtype: torch.dtype) -> None:
                     w_,
                     gate=g_,
                     gate_type=gt_,  # type: ignore[arg-type]
-                )
+                ),
+                cudagraph=cudagraph,
             )
             ref_us = _bench_us(
                 lambda x_=x, w_=w, g_=gate, gt_=gt: rms_norm_reference(
@@ -146,6 +149,7 @@ def _bench_rms_norm(dtype: torch.dtype) -> None:
                 ),
                 warmup=5,
                 iters=25,
+                cudagraph=cudagraph,
             )
         rw_mult = 3 if gate is not None else 2
         rw_bytes = (rw_mult * x.numel() + dim) * x.element_size()
@@ -154,6 +158,71 @@ def _bench_rms_norm(dtype: torch.dtype) -> None:
             f"  {label:36s}: triton={triton_us:7.1f} us  ref={ref_us:8.1f} us  "
             f"speedup={ref_us / triton_us:5.1f}x  eff_bw={bw_gbs:6.1f} GB/s"
         )
+
+    print(f"\n=== rms_norm + in-place residual ({dtype}) ===")
+    for dim in (4096, 5120, 8192):
+        w = torch.randn(dim, device="cuda", dtype=dtype)
+        for rows in (1, 4, 512):
+            # Scale delta down so repeated in-place replays stay finite in low precision.
+            x = torch.randn(rows, dim, device="cuda", dtype=dtype) * 1e-3
+            h_fused = torch.randn(rows, dim, device="cuda", dtype=dtype)
+            h_unfused = h_fused.clone()
+            with torch.inference_mode():
+                fused_us = _bench_us(
+                    lambda x_=x, w_=w, h_=h_fused: rms_norm(x_, w_, weight_offset=1.0, residual=h_),
+                    cudagraph=cudagraph,
+                )
+                unfused_us = _bench_us(
+                    lambda x_=x, w_=w, h_=h_unfused: (
+                        h_.add_(x_),
+                        rms_norm(h_, w_, weight_offset=1.0),
+                    ),
+                    cudagraph=cudagraph,
+                )
+            print(
+                f"  D={dim:4d} M={rows:3d}: fused={fused_us:6.2f} us  "
+                f"unfused={unfused_us:6.2f} us  speedup={unfused_us / fused_us:4.2f}x"
+            )
+
+
+def _bench_fused_prepare_input(dtype: torch.dtype, *, cudagraph: bool = False) -> None:
+    print(f"\n=== fused prepare_input (residual + rms_norm + ConvRot INT8, {dtype}) ===")
+    for dim in (2048, 4096, 5120, 8192):
+        w_i8 = ConvRotInt8Tensor.from_hp(
+            torch.randn(256, dim, device="cuda", dtype=dtype) * 0.05, group_size=256
+        )
+        nw = torch.randn(dim, device="cuda", dtype=dtype)
+        for rows in (1, 4, 512):
+            x = torch.randn(rows, dim, device="cuda", dtype=dtype) * 1e-3
+            h1 = torch.randn(rows, dim, device="cuda", dtype=dtype)
+            h2 = h1.clone()
+            h3 = h1.clone()
+            with torch.inference_mode():
+                fused_us = _bench_us(
+                    lambda x_=x, w_=w_i8, nw_=nw, h_=h1: prepare_input(
+                        x_, w_, residual=h_, norm_weight=nw_, norm_weight_offset=1.0
+                    ),
+                    cudagraph=cudagraph,
+                )
+                two_op_us = _bench_us(
+                    lambda x_=x, w_=w_i8, nw_=nw, h_=h2: prepare_input(
+                        rms_norm(x_, nw_, weight_offset=1.0, residual=h_), w_
+                    ),
+                    cudagraph=cudagraph,
+                )
+                three_op_us = _bench_us(
+                    lambda x_=x, w_=w_i8, nw_=nw, h_=h3: (
+                        h_.add_(x_),
+                        prepare_input(rms_norm(h_, nw_, weight_offset=1.0), w_),
+                    ),
+                    cudagraph=cudagraph,
+                )
+            print(
+                f"  K={dim:4d} M={rows:3d}: 1-op={fused_us:6.2f} us  "
+                f"2-op={two_op_us:6.2f} us  3-op={three_op_us:6.2f} us  "
+                f"speedup={three_op_us / fused_us:4.2f}x (vs 3-op) / "
+                f"{two_op_us / fused_us:4.2f}x (vs 2-op)"
+            )
 
 
 def _bench_gdn(dtype: torch.dtype, *, cudagraph: bool = False) -> None:
@@ -292,7 +361,8 @@ def main() -> None:
     mode = "CUDA Graph" if args.cudagraph else "eager"
     print(f"Device: {torch.cuda.get_device_name(0)} | PyTorch {torch.__version__} | {mode}")
     _bench_conv1d(dtype)
-    _bench_rms_norm(dtype)
+    _bench_rms_norm(dtype, cudagraph=args.cudagraph)
+    _bench_fused_prepare_input(dtype, cudagraph=args.cudagraph)
     _bench_gdn(dtype, cudagraph=args.cudagraph)
     _bench_decay_gates(dtype, cudagraph=args.cudagraph)
 
