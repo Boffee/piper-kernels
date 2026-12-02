@@ -8,6 +8,11 @@ import torch
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.attention.kernels.sparse_piper.layout import SUPPORTED_HEAD_DIMS, ValueFormat
 
+from . import _routes_triton as _route_backend
+from . import _scores_triton as _score_backend
+from . import _summaries_triton as _summary_backend
+from . import triton as preparation
+from ._amd import gluon as amd_gluon
 from ._amd import policy as amd_policy
 from ._contracts import (
     _MEAN_ROUTING,
@@ -18,93 +23,32 @@ from ._contracts import (
     SequenceSummaries,
     build_portable_force_tile_bitmask,
 )
+from ._nvidia import gluon as nvidia_gluon
 from ._nvidia import policy as nvidia_policy
 
-try:
-    from . import triton as preparation
-except ModuleNotFoundError as error:
-    if error.name is None or not error.name.startswith("triton"):
-        raise
-    preparation = None
-
-try:
-    from ._nvidia import gluon as nvidia_gluon
-except ModuleNotFoundError as error:
-    if error.name is None or not error.name.startswith("triton"):
-        raise
-    nvidia_gluon = None
-
-try:
-    from ._amd import gluon as amd_gluon
-except ModuleNotFoundError as error:
-    if error.name is None or not error.name.startswith("triton"):
-        raise
-    amd_gluon = None
-
-_nvidia_tma_attention = (
-    AttentionBackend(
-        prepare=preparation._prepare_sparse_piper_operands,
-        value_format=ValueFormat.TRANSPOSED,
-        bind=nvidia_gluon.bind_tma_context,
-    )
-    if preparation is not None and nvidia_gluon is not None
-    else None
+_nvidia_tma_attention = AttentionBackend(
+    prepare=preparation._prepare_sparse_piper_operands,
+    value_format=ValueFormat.TRANSPOSED,
+    bind=nvidia_gluon.bind_tma_context,
 )
-_nvidia_tma_attention_skip_dense_routing = (
-    replace(_nvidia_tma_attention, skip_dense_routing=True)
-    if _nvidia_tma_attention is not None
-    else None
+_nvidia_tma_attention_skip_dense_routing = replace(_nvidia_tma_attention, skip_dense_routing=True)
+_nvidia_async_copy_attention = AttentionBackend(
+    prepare=preparation._prepare_sparse_piper_operands,
+    value_format=ValueFormat.TRANSPOSED,
+    bind=nvidia_gluon.bind_async_copy_context,
 )
-_nvidia_async_copy_attention = (
-    AttentionBackend(
-        prepare=preparation._prepare_sparse_piper_operands,
-        value_format=ValueFormat.TRANSPOSED,
-        bind=nvidia_gluon.bind_async_copy_context,
-    )
-    if preparation is not None and nvidia_gluon is not None
-    else None
+_nvidia_async_copy_attention_skip_dense_routing = replace(
+    _nvidia_async_copy_attention, skip_dense_routing=True
 )
-_nvidia_async_copy_attention_skip_dense_routing = (
-    replace(_nvidia_async_copy_attention, skip_dense_routing=True)
-    if _nvidia_async_copy_attention is not None
-    else None
-)
-_amd_attention = (
-    AttentionBackend(
-        prepare=partial(
-            preparation._prepare_sparse_piper_operands,
-            value_format=ValueFormat.AMD_WMMA,
-            launch_kernels=amd_gluon.launch_operand_preparation,
-        ),
+_amd_attention = AttentionBackend(
+    prepare=partial(
+        preparation._prepare_sparse_piper_operands,
         value_format=ValueFormat.AMD_WMMA,
-        bind=amd_gluon.bind_context,
-    )
-    if preparation is not None and amd_gluon is not None
-    else None
+        launch_kernels=amd_gluon.launch_operand_preparation,
+    ),
+    value_format=ValueFormat.AMD_WMMA,
+    bind=amd_gluon.bind_context,
 )
-
-
-try:
-    from . import _routes_triton as _route_backend
-except ModuleNotFoundError as error:
-    if error.name is None or not error.name.startswith("triton"):
-        raise
-    _route_backend = None
-
-try:
-    from . import _summaries_triton as _summary_backend
-except ModuleNotFoundError as error:
-    if error.name is None or not error.name.startswith("triton"):
-        raise
-    _summary_backend = None
-
-
-try:
-    from . import _scores_triton as _score_backend
-except ModuleNotFoundError as error:
-    if error.name is None or not error.name.startswith("triton"):
-        raise
-    _score_backend = None
 
 
 def select_attention_backend(
@@ -112,13 +56,7 @@ def select_attention_backend(
     *,
     target: AcceleratorTarget | None = None,
 ) -> AttentionBackend | None:
-    """Return native execution or let the caller use the quantized reference."""
-    if (
-        _nvidia_tma_attention is None
-        and _nvidia_async_copy_attention is None
-        and _amd_attention is None
-    ):
-        return None
+    """Return the native attention backend for ``query``'s device, or ``None``."""
     target = AcceleratorTarget.from_device(query.device) if target is None else target
     # Device probes and pre-projection activations do not have an attention head axis.
     head_dim = query.shape[-1] if query.ndim == 4 else 128
@@ -135,7 +73,7 @@ def select_attention_backend(
             if amd_policy.supports_target(target) and head_dim in SUPPORTED_HEAD_DIMS
             else None
         )
-    if backend is not None and nvidia_policy.skip_dense_routing(head_dim):
+    if nvidia_policy.skip_dense_routing(head_dim):
         return full_keep_backend
     return backend
 
@@ -156,8 +94,6 @@ def select_route_selector(
     target: AcceleratorTarget | None = None,
 ) -> SelectRoutes | None:
     """Select route acceleration independently of the attention kernel."""
-    if _route_backend is None:
-        return None
     target = AcceleratorTarget.from_device(routes.device) if target is None else target
     if not (nvidia_policy.supports_target(target) or amd_policy.supports_target(target)):
         return None
@@ -172,8 +108,6 @@ def select_minmax_scores(
     target: AcceleratorTarget | None = None,
 ) -> MinmaxScores | None:
     """Use tiled FP32 scoring for D128 min/max summaries on RDNA4 and SM120."""
-    if _score_backend is None:
-        return None
     tensors = query_summary, key_primary, key_aux
     if any(
         tensor.ndim != 4
@@ -210,7 +144,7 @@ def select_minmax_scores(
 
 def fill_full_keep_routes(routes: torch.Tensor, sparse_key_blocks: int) -> None:
     """Materialize the known all-block route list on the selected device."""
-    if _route_backend is not None and select_route_selector(routes) is not None:
+    if select_route_selector(routes) is not None:
         _route_backend.fill_full_keep_routes(routes, sparse_key_blocks)
     else:
         blocks = torch.arange(sparse_key_blocks, device=routes.device, dtype=torch.int32)
@@ -231,7 +165,7 @@ def use_fused_operand_preparation(
     Mean routing keeps its existing reduction order: a different FP32 sum can
     change routes tied within a ULP. SM120 also keeps its faster short-row path.
     """
-    if preparation is None or routing_mode == _MEAN_ROUTING:
+    if routing_mode == _MEAN_ROUTING:
         return False
     if not (
         query.device == key.device
@@ -246,9 +180,7 @@ def use_fused_operand_preparation(
     target = AcceleratorTarget.from_device(query.device) if target is None else target
     if nvidia_policy.uses_tensor_descriptors(target):
         return nvidia_policy.use_sm120_fused_preparation(query.shape[-1], query.shape[2])
-    return nvidia_policy.uses_async_copies(target) or (
-        amd_gluon is not None and amd_policy.supports_target(target)
-    )
+    return nvidia_policy.uses_async_copies(target) or amd_policy.supports_target(target)
 
 
 def select_sequence_summaries(
@@ -259,8 +191,6 @@ def select_sequence_summaries(
     target: AcceleratorTarget | None = None,
 ) -> SequenceSummaries | None:
     """Select native Q/K summaries for a supported device, layout, and dtype."""
-    if _summary_backend is None:
-        return None
     if torch.is_grad_enabled() and (query.requires_grad or key.requires_grad):
         return None
     if not (
@@ -292,6 +222,6 @@ def build_force_tile_bitmask(
     ids: torch.Tensor, counts: torch.Tensor, sparse_key_blocks: int
 ) -> torch.Tensor:
     """Build call-local membership once, then share it across heads and score chunks."""
-    if _route_backend is not None and select_route_selector(ids) is not None:
+    if select_route_selector(ids) is not None:
         return _route_backend.build_force_tile_bitmask(ids, counts, sparse_key_blocks)
     return build_portable_force_tile_bitmask(ids, counts, sparse_key_blocks)

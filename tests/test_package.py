@@ -150,7 +150,7 @@ torch.cuda.get_device_capability, torch.cuda.get_device_properties = orig_cap, o
     subprocess.run([sys.executable, "-c", script], check=True)
 
 
-def test_compile_options_is_lazy_and_triton_torchao_free() -> None:
+def test_compile_options_is_lazy_and_torchao_free() -> None:
     script = """
 import builtins
 import importlib.util
@@ -158,7 +158,7 @@ import sys
 
 original_import = builtins.__import__
 original_find_spec = importlib.util.find_spec
-blocked = ("triton", "torchao")
+blocked = ("torchao",)
 
 def guarded_import(name, *args, **kwargs):
     if any(name == pkg or name.startswith(pkg + ".") for pkg in blocked):
@@ -190,7 +190,6 @@ assert isinstance(pre, tuple) and len(pre) == 1
 assert post[0].uuid() != pre[0].uuid()
 
 for forbidden_prefix in (
-    "triton",
     "torchao",
     "piper_kernels.linear",
     "piper_kernels.conv3d",
@@ -205,65 +204,53 @@ for forbidden_prefix in (
     subprocess.run([sys.executable, "-c", script], check=True)
 
 
-def test_kv_cache_cpu_fallback_remains_usable_without_triton() -> None:
-    script = """
-import builtins
-import importlib.util
-import sys
-import torch
+def test_kv_cache_cpu_storage_and_rejection_contracts() -> None:
+    specs = kv_chunk_storage_specs(2, 2, 64, device="cpu", kv_dtype=torch.uint8)
+    assert specs["key_scale"] == ((2, 2, 16), torch.float32)
+    pool = PiperKVChunkPool.empty(2, 2, 64, device="cpu", kv_dtype=torch.uint8)
+    pool_versions = (
+        pool.key_int8._version,
+        pool.key_scale._version,
+        pool.key_center._version,
+        pool.value_int8._version,
+        pool.value_scale._version,
+        pool.value_mean._version,
+    )
+    key = torch.randn(1, 2, 1024, 64, dtype=torch.bfloat16)
+    value = torch.randn_like(key)
+    slots = torch.tensor([1], dtype=torch.int32)
+    with pytest.raises(ValueError, match="requires a supported CUDA or ROCm GPU"):
+        freeze_kv_chunks_(key, value, pool, slots)
+    assert (
+        pool.key_int8._version,
+        pool.key_scale._version,
+        pool.key_center._version,
+        pool.value_int8._version,
+        pool.value_scale._version,
+        pool.value_mean._version,
+    ) == pool_versions
 
-original_import = builtins.__import__
-original_find_spec = importlib.util.find_spec
+    q = torch.randn(1, 4, 2, 64, dtype=torch.bfloat16)
+    c2s = torch.tensor([[1]], dtype=torch.int32)
+    nc = torch.tensor([1], dtype=torch.int32)
+    tk = torch.randn(1, 2, 4, 64, dtype=torch.bfloat16)
+    tv = torch.randn_like(tk)
+    tl = torch.tensor([4], dtype=torch.int32)
+    with pytest.raises(ValueError, match="requires a supported CUDA or ROCm GPU"):
+        piper_attention_decode(
+            q, pool, c2s, nc, tail_key=tk, tail_value=tv, tail_len=tl, return_lse=True
+        )
 
-def guarded_import(name, *args, **kwargs):
-    if name == "triton" or name.startswith("triton."):
-        raise ModuleNotFoundError(f"{name} intentionally unavailable", name=name)
-    return original_import(name, *args, **kwargs)
-
-def guarded_find_spec(name, *args, **kwargs):
-    if name == "triton" or name.startswith("triton."):
-        return None
-    return original_find_spec(name, *args, **kwargs)
-
-builtins.__import__ = guarded_import
-importlib.util.find_spec = guarded_find_spec
-
-from piper_kernels import (
-    PiperKVChunkPool,
-    freeze_kv_chunks_,
-    kv_chunk_storage_specs,
-    merge_attention_lse,
-    piper_attention_decode,
-)
-
-specs = kv_chunk_storage_specs(2, 2, 64, device="cpu", kv_dtype=torch.uint8)
-assert specs["key_scale"] == ((2, 2, 16), torch.float32)
-pool = PiperKVChunkPool.empty(2, 2, 64, device="cpu", kv_dtype=torch.uint8)
-key = torch.randn(1, 2, 1024, 64, dtype=torch.bfloat16)
-value = torch.randn_like(key)
-slots = torch.tensor([1], dtype=torch.int32)
-freeze_kv_chunks_(key, value, pool, slots)
-q = torch.randn(1, 4, 2, 64, dtype=torch.bfloat16)
-c2s = torch.tensor([[1]], dtype=torch.int32)
-nc = torch.tensor([1], dtype=torch.int32)
-tk = torch.randn(1, 2, 4, 64, dtype=torch.bfloat16)
-tv = torch.randn_like(tk)
-tl = torch.tensor([4], dtype=torch.int32)
-out, lse = piper_attention_decode(
-    q, pool, c2s, nc, tail_key=tk, tail_value=tv, tail_len=tl, return_lse=True
-)
-merged_out, merged_lse = merge_attention_lse(
-    [out, torch.full_like(out, float("nan"))],
-    [lse, torch.full_like(lse, -float("inf"))],
-)
-assert merged_out.shape == q.shape
-assert merged_lse.shape == lse.shape
-assert torch.isfinite(merged_out).all()
-assert torch.isfinite(merged_lse).all()
-assert "triton" not in sys.modules
-assert not any(mod == "triton" or mod.startswith("triton.") for mod in sys.modules)
-"""
-    subprocess.run([sys.executable, "-c", script], check=True)
+    out = torch.randn_like(q)
+    lse = torch.randn(1, 4, 2, dtype=torch.float32)
+    merged_out, merged_lse = merge_attention_lse(
+        [out, torch.full_like(out, float("nan"))],
+        [lse, torch.full_like(lse, -float("inf"))],
+    )
+    assert merged_out.shape == q.shape
+    assert merged_lse.shape == lse.shape
+    assert torch.isfinite(merged_out).all()
+    assert torch.isfinite(merged_lse).all()
 
 
 @pytest.mark.parametrize("family", ["sparse_piper", "projection"])

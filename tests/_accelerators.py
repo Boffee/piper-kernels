@@ -1,9 +1,6 @@
 """Accelerator gates and public hardware-probe mocks shared by tests."""
 
-import importlib.util
-import subprocess
 import sys
-import textwrap
 from collections.abc import Iterator
 from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
@@ -116,10 +113,6 @@ def trellis_encoder_available() -> bool:
     )
 
 
-def _triton_available() -> bool:
-    return importlib.util.find_spec("triton") is not None
-
-
 def sm89_available() -> bool:
     """Return whether the default CUDA device is an NVIDIA SM89 GPU."""
     return torch.cuda.is_available() and AcceleratorTarget.from_device(
@@ -135,9 +128,22 @@ def nvidia_cuda_available() -> bool:
     )
 
 
+def piper_attention_native_available() -> bool:
+    """Return whether the default device supports native dense Piper Attention kernels."""
+    return uint8_int8_mma_available() or rdna4_available()
+
+
+def sage_attention_2pp_available() -> bool:
+    """Return whether the default CUDA device supports SageAttention2++ FP8 kernels."""
+    return (
+        torch.cuda.is_available()
+        and AcceleratorTarget.from_device(torch.device("cuda")).supports_fp8_fp16_mma
+    )
+
+
 def sparse_piper_native_available(head_dim: int = 128) -> bool:
     """Return whether the default device supports native sparse Piper attention kernels."""
-    return _triton_available() and (
+    return (
         exact_sm120_available() or sm8x_available() or (rdna4_available() and head_dim in (64, 128))
     )
 
@@ -149,10 +155,8 @@ def convrot_int8_sparse_projection_available(head_dim: int = 128) -> bool:
 
 def convrot_int8_dense_projection_available(head_dim: int = 128) -> bool:
     """Return whether the default device supports fused ConvRot INT8 dense Q/K/V projections."""
-    return (
-        _triton_available()
-        and head_dim in (64, 128)
-        and (exact_sm120_available() or sm89_available() or rdna4_available())
+    return head_dim in (64, 128) and (
+        exact_sm120_available() or sm89_available() or rdna4_available()
     )
 
 
@@ -236,13 +240,7 @@ def forbid_device_probes(
 def forbid_triton_driver(message: str = "unexpected Triton driver access") -> Iterator[Mock]:
     """Fail if code accesses Triton's active driver, including cached JIT references."""
     guard = Mock(side_effect=AssertionError(message))
-    try:
-        import triton  # noqa: PLC0415 - keep tests._accelerators importable without Triton
-    except ModuleNotFoundError as exc:
-        if exc.name != "triton":
-            raise
-        yield guard
-        return
+    import triton  # noqa: PLC0415 - keep tests._accelerators importable without eager Triton import
 
     driver = triton.runtime.driver
     previous = getattr(driver, "_active", None)
@@ -276,38 +274,3 @@ def mock_triton_driver(
         get_current_target=lambda: SimpleNamespace(backend=backend, arch=arch),
     )
     monkeypatch.setattr(triton.runtime, "driver", SimpleNamespace(active=driver))
-
-
-def run_without_triton(script: str, *args: str) -> None:
-    """Execute ``script`` in a fresh Python subprocess with Triton imports blocked."""
-    prefix = textwrap.dedent(
-        """
-        import builtins as _builtins
-        import importlib.util as _importlib_util
-        import sys as _sys
-
-        _original_import = _builtins.__import__
-        _original_find_spec = _importlib_util.find_spec
-
-        def _without_triton(name, *import_args, **import_kwargs):
-            if name == "triton" or name.startswith("triton."):
-                raise ModuleNotFoundError("Triton intentionally unavailable", name="triton")
-            return _original_import(name, *import_args, **import_kwargs)
-
-        def _find_spec(name, *spec_args, **spec_kwargs):
-            if name == "triton" or name.startswith("triton."):
-                return None
-            return _original_find_spec(name, *spec_args, **spec_kwargs)
-
-        _builtins.__import__ = _without_triton
-        _importlib_util.find_spec = _find_spec
-        """
-    )
-    suffix = '\nassert "triton" not in _sys.modules\n'
-    result = subprocess.run(
-        [sys.executable, "-c", prefix + textwrap.dedent(script) + suffix, *args],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert result.returncode == 0, result.stdout + result.stderr

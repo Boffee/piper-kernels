@@ -102,6 +102,8 @@ def _residual_add_op(
     for each, wrapping negative values under ``python_indexing``.
     """
     residual_add = _validate(base, update, gate, gate_indices, python_indexing)
+    if base.device.type != "cuda" or not runtime.supports_device(base.device):
+        raise ValueError(f"residual_add_ requires a supported CUDA or ROCm GPU, got {base.device}")
     if base.numel() == 0:
         return
     apply_residual_add(update, residual_add)

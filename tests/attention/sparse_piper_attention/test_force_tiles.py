@@ -114,8 +114,11 @@ def test_forced_routes_leave_coarse_attention_unchanged(device):
     assert set(result.routes.indices[0, 0, :2].cpu().tolist()) == {6, 7}
 
 
+@pytest.mark.gpu
+@pytest.mark.skipif(not sparse_piper_native_available(), reason="requires native sparse attention")
 @pytest.mark.parametrize("routing", ["mean", "minmax"])
-def test_public_forced_routes_and_dense_query_suffix(device, routing):
+def test_public_forced_routes_and_dense_query_suffix(routing):
+    device = torch.device("cuda", 0)
     q = torch.zeros(1, 9 * 64, 2, 64, device=device, dtype=torch.bfloat16)
     v = (
         torch.arange(9, device=device)
@@ -145,7 +148,10 @@ def test_public_forced_routes_and_dense_query_suffix(device, routing):
     )
 
 
-def test_changing_forced_data_reuses_one_compiled_graph(device):
+@pytest.mark.gpu
+@pytest.mark.skipif(not sparse_piper_native_available(), reason="requires native sparse attention")
+def test_changing_forced_data_reuses_one_compiled_graph():
+    device = torch.device("cuda", 0)
     attention = SparsePiperAttention((0.25,))
     q = torch.zeros(1, 8 * 64, 1, 64, device=device)
     v = (
@@ -177,9 +183,12 @@ def test_changing_forced_data_reuses_one_compiled_graph(device):
     assert len(graphs) == 1
 
 
+@pytest.mark.gpu
+@pytest.mark.skipif(not sparse_piper_native_available(), reason="requires native sparse attention")
 @pytest.mark.parametrize("routing", ["mean", "minmax"])
 @pytest.mark.parametrize("ratio", [0.34, 1.0])
-def test_empty_forces_and_full_keep_match_baseline_with_gqa(device, routing, ratio):
+def test_empty_forces_and_full_keep_match_baseline_with_gqa(routing, ratio):
+    device = torch.device("cuda", 0)
     q = torch.randn(1, 193, 2, 64, device=device, dtype=torch.bfloat16)
     k = torch.randn(1, 193, 1, 64, device=device, dtype=torch.bfloat16)
     v = torch.randn_like(k)

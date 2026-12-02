@@ -70,22 +70,21 @@ class _ForbidRoutingOps(TorchDispatchMode):
 @pytest.mark.parametrize("routing", ["minmax", "mean"])
 @pytest.mark.parametrize("head_dim", [64, 128])
 @pytest.mark.parametrize("ratio", [0.999, 1.0])
-def test_full_keep_cpu_skips_selection_and_matches_score_selected_head(routing, head_dim, ratio):
+def test_full_keep_cpu_routing_skips_selection_and_emits_canonical_routes(routing, head_dim, ratio):
     torch.manual_seed(701)
-    query = torch.randn(1, 193, 2, head_dim, dtype=torch.bfloat16)
-    key = torch.randn_like(query)
-    value = torch.randn_like(query)
+    query = torch.randn(1, 2, 193, head_dim, dtype=torch.bfloat16)
+    key = torch.randn(1, 2, 192, head_dim, dtype=torch.bfloat16)
     full_keep = SparsePiperAttention((ratio, ratio), routing=routing)
     assert full_keep.resolve_head_keep_blocks(3) == (3, 3)
 
-    mixed = SparsePiperAttention((1.0, 0.5), routing=routing)
-    expected = mixed(query, key, value, sparse_key_blocks=3)
+    layout = _resolve_route_layout(_normalize_head_keep_ratios((ratio, ratio)), 3, query.device)
     with (
-        forbid_triton_driver("CPU full keep invoked GPU kernels"),
+        forbid_triton_driver("CPU full-keep routing invoked GPU kernels"),
         _ForbidRoutingOps(_SELECTION_OPS),
     ):
-        actual = full_keep(query, key, value, sparse_key_blocks=3)
-    torch.testing.assert_close(actual[:, :, :1], expected[:, :, :1], atol=0, rtol=0)
+        routes = _routing.packed_routes_from_sequences(query, key, layout, full_keep._routing_mode)
+    expected = torch.tensor([0, 1, 2] * 2, dtype=torch.uint16).expand(1, 4, 6)
+    torch.testing.assert_close(routes.indices, expected, atol=0, rtol=0)
 
 
 @pytest.mark.parametrize("head_dim", [64, 128])
@@ -120,10 +119,7 @@ def test_full_keep_preserves_coarse_residual_without_selection(head_dim):
         coarse = sparse_piper_coarse_residual(
             query, key, value, coarse_gate, routing="mean", coarse_scale=head_dim**-0.5
         )
-        full_keep = SparsePiperAttention((1.0, 1.0), routing="mean")(
-            query, key, value, sparse_key_blocks=2, scale=head_dim**-0.5
-        )
-    assert coarse.shape == full_keep.shape == shape
+    assert coarse.shape == shape
     assert torch.isfinite(coarse).all()
 
 

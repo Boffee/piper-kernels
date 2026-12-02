@@ -8,9 +8,9 @@ from torch._subclasses.fake_tensor import FakeTensorMode
 from piper_kernels import SparsePiperAttention, piper_attention
 
 
-@pytest.fixture(params=["cpu", pytest.param("cuda", marks=pytest.mark.gpu)])
+@pytest.fixture(params=[pytest.param("cuda", marks=pytest.mark.gpu)])
 def device(request):
-    if request.param == "cuda" and not torch.cuda.is_available():
+    if not torch.cuda.is_available():
         pytest.skip("requires GPU")
     return request.param
 

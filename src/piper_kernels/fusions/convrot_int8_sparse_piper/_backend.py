@@ -7,24 +7,11 @@ from piper_kernels.attention.sparse_piper_attention import _backend as attention
 from piper_kernels.linear.convrot.int8 import _backend as linear_backend
 from piper_kernels.linear.convrot.int8._backend import LinearBackend
 
+from ._amd import gluon as _amd_projection
 from ._amd import policy as amd_policy
 from ._interfaces import ProjectionBackend
+from ._nvidia import gluon as _nvidia_projection
 from ._nvidia import policy as nvidia_policy
-
-try:
-    from ._nvidia import gluon as _nvidia_projection
-except ModuleNotFoundError as error:
-    if error.name != "triton":
-        raise
-    _nvidia_projection = None
-
-
-try:
-    from ._amd import gluon as _amd_projection
-except ModuleNotFoundError as error:
-    if error.name != "triton":
-        raise
-    _amd_projection = None
 
 
 def select_projection_backend(
@@ -34,8 +21,6 @@ def select_projection_backend(
     target: AcceleratorTarget | None = None,
 ) -> ProjectionBackend | None:
     """Select fused Q/K/V execution, independently of standalone linear support."""
-    if _nvidia_projection is None and _amd_projection is None:
-        return None
     target = AcceleratorTarget.from_device(input.device) if target is None else target
     if nvidia_policy.supports_target(target):
         return _nvidia_projection

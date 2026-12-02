@@ -2,6 +2,7 @@
 
 import pytest
 import torch
+from _accelerators import sparse_piper_native_available
 
 from piper_kernels import (
     SparsePiperAttention,
@@ -11,52 +12,62 @@ from piper_kernels import (
 
 
 def _block_indexed_values(
-    total_blocks: int, heads: int, head_dim: int, dtype: torch.dtype
+    total_blocks: int, heads: int, head_dim: int, dtype: torch.dtype, *, device: str = "cpu"
 ) -> torch.Tensor:
     return (
-        torch.arange(total_blocks, dtype=dtype)
+        torch.arange(total_blocks, dtype=dtype, device=device)
         .repeat_interleave(64)[None, :, None, None]
         .expand(1, total_blocks * 64, heads, head_dim)
         .contiguous()
     )
 
 
+@pytest.mark.gpu
+@pytest.mark.skipif(
+    not sparse_piper_native_available(64),
+    reason="requires a native sparse-attention backend",
+)
 def test_mean_routing_uses_per_head_mean_dot_products() -> None:
-    query = torch.zeros((1, 4 * 64, 2, 64), dtype=torch.bfloat16)
-    query[:, :64, 0, :2] = torch.tensor([1.0, 0.0])
-    query[:, 64:128, 0, :2] = torch.tensor([0.0, 1.0])
-    query[:, :64, 1, :2] = torch.tensor([-1.0, 0.0])
-    query[:, 64:128, 1, :2] = torch.tensor([0.0, -1.0])
+    query = torch.zeros((1, 4 * 64, 2, 64), dtype=torch.bfloat16, device="cuda")
+    query[:, :64, 0, :2] = torch.tensor([1.0, 0.0], device="cuda")
+    query[:, 64:128, 0, :2] = torch.tensor([0.0, 1.0], device="cuda")
+    query[:, :64, 1, :2] = torch.tensor([-1.0, 0.0], device="cuda")
+    query[:, 64:128, 1, :2] = torch.tensor([0.0, -1.0], device="cuda")
 
     key = torch.zeros_like(query)
     for k_block, vec in enumerate(([1.0, 0.0], [0.0, 1.0], [2.0, 2.0])):
-        key[:, k_block * 64 : (k_block + 1) * 64, 0, :2] = torch.tensor(vec)
+        key[:, k_block * 64 : (k_block + 1) * 64, 0, :2] = torch.tensor(vec, device="cuda")
     for k_block, vec in enumerate(([1.0, 0.0], [0.0, 1.0], [-2.0, -2.0])):
-        key[:, k_block * 64 : (k_block + 1) * 64, 1, :2] = torch.tensor(vec)
+        key[:, k_block * 64 : (k_block + 1) * 64, 1, :2] = torch.tensor(vec, device="cuda")
 
-    value = _block_indexed_values(4, 2, 64, torch.bfloat16)
+    value = _block_indexed_values(4, 2, 64, torch.bfloat16, device="cuda")
     actual = SparsePiperAttention((1 / 3, 2 / 3), routing="mean")(
         query, key, value, sparse_key_blocks=3, sparse_query_blocks=2, scale=1e-4
     )
     # Head 0 keeps block {2} (+ dense block 3); head 1 keeps {1, 2} (+ dense block 3).
-    q0 = actual[0, :64, :, 0].float().mean(0)
+    q0 = actual[0, :64, :, 0].float().mean(0).cpu()
     torch.testing.assert_close(q0, torch.tensor([2.5, (1.0 + 2.0 + 3.0) / 3.0]), atol=0.05, rtol=0)
     # Query block 1 keeps block {2} on head 0 and {0, 2} on head 1 (+ dense block 3).
-    q1 = actual[0, 64:128, :, 0].float().mean(0)
+    q1 = actual[0, 64:128, :, 0].float().mean(0).cpu()
     torch.testing.assert_close(q1, torch.tensor([2.5, (0.0 + 2.0 + 3.0) / 3.0]), atol=0.05, rtol=0)
 
 
+@pytest.mark.gpu
+@pytest.mark.skipif(
+    not sparse_piper_native_available(64),
+    reason="requires a native sparse-attention backend",
+)
 def test_exact_score_ties_prefer_lower_key_index() -> None:
-    query = torch.zeros((1, 5 * 64, 1, 64), dtype=torch.bfloat16)
+    query = torch.zeros((1, 5 * 64, 1, 64), dtype=torch.bfloat16, device="cuda")
     key = torch.zeros_like(query)
-    value = _block_indexed_values(5, 1, 64, torch.bfloat16)
+    value = _block_indexed_values(5, 1, 64, torch.bfloat16, device="cuda")
 
     actual = SparsePiperAttention((0.5,), routing="mean")(
         query, key, value, sparse_key_blocks=4, sparse_query_blocks=2, scale=1e-4
     )
     # Keep 2 of 4 blocks on exact zero ties -> {0, 1} + dense block 4 -> average 5/3.
     expected = torch.full((2 * 64,), 5.0 / 3.0)
-    torch.testing.assert_close(actual[0, : 2 * 64, 0, 0].float(), expected, atol=0.05, rtol=0)
+    torch.testing.assert_close(actual[0, : 2 * 64, 0, 0].float().cpu(), expected, atol=0.05, rtol=0)
 
 
 def test_ragged_query_mean_uses_only_logical_rows() -> None:

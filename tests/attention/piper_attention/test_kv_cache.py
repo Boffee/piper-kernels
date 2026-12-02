@@ -3,9 +3,6 @@
 from __future__ import annotations
 
 import math
-import os
-import shutil
-import sys
 from collections.abc import Callable
 from typing import Any
 
@@ -34,7 +31,10 @@ from piper_kernels import (
     piper_attention,
 )
 from piper_kernels.attention.piper_attention.kv_cache import KV_CHUNK_TOKENS
-from piper_kernels.attention.piper_attention.reference import freeze_kv_chunks_reference
+from piper_kernels.attention.piper_attention.reference import (
+    freeze_kv_chunks_reference,
+    reference_piper_attention,
+)
 from piper_kernels.moe import MoEWeights, moe_ffn
 from piper_kernels.trellis import resolve_block_size
 
@@ -744,8 +744,12 @@ def test_finite_slot_different_stride_arena_disjointness_and_collision(
         k_in = torch.randn((num_slots - 1, 1, KV_CHUNK_TOKENS, 64), dtype=torch.bfloat16)
         v_in = torch.randn_like(k_in)
         slot_ids = torch.arange(num_slots - 1, dtype=torch.int32)
-        with torch.no_grad():
+        versions_before = _pool_versions(pool)
+        with pytest.raises(ValueError, match="requires a supported CUDA or ROCm GPU"):
             freeze_kv_chunks_(k_in, v_in, pool, slot_ids)
+        assert _pool_versions(pool) == versions_before
+        _assert_pools_exact(pool, sentinel)
+        with torch.no_grad():
             freeze_kv_chunks_reference(
                 k_in,
                 v_in,
@@ -757,8 +761,7 @@ def test_finite_slot_different_stride_arena_disjointness_and_collision(
                 ref.value_mean,
                 slot_ids,
             )
-        _assert_pools_exact(pool, ref)
-        _assert_slot_equal(pool, sentinel, num_slots - 1)
+        _assert_slot_equal(ref, sentinel, num_slots - 1)
         torch.testing.assert_close(arena[pad_mask], pad_snap, atol=0, rtol=0)
 
     base_col = PiperKVChunkPool.empty(collide_count, 1, 64, device="cpu", kv_dtype=torch.uint8)
@@ -833,12 +836,25 @@ def test_meta_and_zero_slot_pools() -> None:
 
     zero_specs = kv_chunk_storage_specs(0, 2, 64, device="cpu", kv_dtype=torch.uint8)
     assert zero_specs["key_int8"][0][0] == 0
+    zero_meta_pool = PiperKVChunkPool.empty(0, 2, 64, device="meta", kv_dtype=torch.uint8)
+    with forbid_triton_driver():
+        freeze_kv_chunks_(
+            torch.empty((2, 2, KV_CHUNK_TOKENS, 64), device="meta", dtype=torch.bfloat16),
+            torch.empty((2, 2, KV_CHUNK_TOKENS, 64), device="meta", dtype=torch.bfloat16),
+            zero_meta_pool,
+            torch.empty((2,), device="meta", dtype=torch.int32),
+        )
     zero_pool = PiperKVChunkPool.empty(0, 2, 64, device="cpu", kv_dtype=torch.uint8)
     k0 = torch.randn((2, 2, KV_CHUNK_TOKENS, 64), dtype=torch.bfloat16)
     v0 = torch.randn_like(k0)
     s0 = torch.tensor([0, 1], dtype=torch.int32)
-    with forbid_triton_driver():
+    versions_before = _pool_versions(zero_pool)
+    with (
+        forbid_triton_driver(),
+        pytest.raises(ValueError, match="requires a supported CUDA or ROCm GPU"),
+    ):
         freeze_kv_chunks_(k0, v0, zero_pool, s0)
+    assert _pool_versions(zero_pool) == versions_before
 
 
 @pytest.mark.parametrize("use_inference_mode", [False, True])
@@ -908,10 +924,14 @@ def test_freeze_rejects_overlapping_inputs_and_accepts_disjoint_arena() -> None:
     )
     _fill_pool_sentinels(pool_arena)
     slots = torch.tensor([1], dtype=torch.int32)
-    freeze_kv_chunks_(k_disjoint, torch.zeros_like(k_disjoint), pool_arena, slots)
-
     snap = _clone_pool(pool_arena)
     versions_before = _pool_versions(pool_arena)
+    # Disjoint inputs pass overlap validation and then hit the CPU-device guard before mutating.
+    with pytest.raises(ValueError, match="requires a supported CUDA or ROCm GPU"):
+        freeze_kv_chunks_(k_disjoint, torch.zeros_like(k_disjoint), pool_arena, slots)
+    assert _pool_versions(pool_arena) == versions_before
+    _assert_pools_exact(pool_arena, snap)
+
     overlap_k = arena[: 1 * 2 * 1024 * 64 * 2].view(torch.bfloat16).view(1, 2, 1024, 64)
     overlap_slots = pool_arena.key_scale[0, 0, :4].view(torch.int32)[:1]
     with pytest.raises(ValueError, match="must not overlap key_int8"):
@@ -922,8 +942,12 @@ def test_freeze_rejects_overlapping_inputs_and_accepts_disjoint_arena() -> None:
     _assert_pools_exact(pool_arena, snap)
 
 
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA/ROCm GPU")
 def test_freeze_interleaved_strided_inputs_in_shared_arena() -> None:
     torch.manual_seed(913)
+    device = torch.device("cuda")
+    is_rdna4 = rdna4_available()
     num_slots = 2
     kv_heads = 1
     head_dim = 64
@@ -931,9 +955,11 @@ def test_freeze_interleaved_strided_inputs_in_shared_arena() -> None:
     chunk_bf16_bytes = chunk_u8_bytes * 2
     stride_bytes = chunk_bf16_bytes + chunk_u8_bytes
 
-    base = PiperKVChunkPool.empty(num_slots, kv_heads, head_dim, device="cpu", kv_dtype=torch.uint8)
-    arena_k = torch.empty(num_slots * stride_bytes, dtype=torch.uint8)
-    arena_v = torch.empty(num_slots * stride_bytes, dtype=torch.uint8)
+    base = PiperKVChunkPool.empty(
+        num_slots, kv_heads, head_dim, device=device, kv_dtype=torch.uint8
+    )
+    arena_k = torch.empty(num_slots * stride_bytes, device=device, dtype=torch.uint8)
+    arena_v = torch.empty(num_slots * stride_bytes, device=device, dtype=torch.uint8)
     # Place 2-chunk BF16 inputs at [0, 131072), [196608, 327680) interleaved with
     # uint8 pool slots at [131072, 196608), [327680, 393216) in the same arena.
     k_in = arena_k.view(torch.bfloat16).as_strided(
@@ -971,7 +997,7 @@ def test_freeze_interleaved_strided_inputs_in_shared_arena() -> None:
     )
     _fill_pool_sentinels(pool)
     ref = _clone_pool(pool)
-    slots = torch.tensor([0, 1], dtype=torch.int32)
+    slots = torch.tensor([0, 1], device=device, dtype=torch.int32)
     with torch.no_grad():
         freeze_kv_chunks_(k_in, v_in, pool, slots)
         freeze_kv_chunks_reference(
@@ -984,8 +1010,9 @@ def test_freeze_interleaved_strided_inputs_in_shared_arena() -> None:
             ref.value_scale,
             ref.value_mean,
             slots,
+            pack_wmma=is_rdna4,
         )
-    _assert_pools_exact(pool, ref)
+    _assert_pools_close_triton(pool, ref)
     torch.testing.assert_close(k_in, k_snap, atol=0, rtol=0)
     torch.testing.assert_close(v_in, v_snap, atol=0, rtol=0)
 
@@ -1003,8 +1030,12 @@ def test_freeze_interleaved_strided_inputs_in_shared_arena() -> None:
     _assert_pools_exact(pool, snap)
 
 
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA/ROCm GPU")
 def test_freeze_multi_dim_strided_input_in_shared_arena() -> None:
     torch.manual_seed(914)
+    device = torch.device("cuda")
+    is_rdna4 = rdna4_available()
     head_dim = 64
     head_bytes_bf16 = KV_CHUNK_TOKENS * head_dim * 2
     slot_pool_bytes = 2 * KV_CHUNK_TOKENS * head_dim
@@ -1012,8 +1043,8 @@ def test_freeze_multi_dim_strided_input_in_shared_arena() -> None:
     slot_stride_2 = head_stride_bytes + head_bytes_bf16
 
     # Pool slot [131072, 262144) sits inside k_multi's stride(1) gap between head 0 and head 1.
-    base2 = PiperKVChunkPool.empty(2, 2, head_dim, device="cpu", kv_dtype=torch.uint8)
-    arena2 = torch.empty(2 * slot_stride_2, dtype=torch.uint8)
+    base2 = PiperKVChunkPool.empty(2, 2, head_dim, device=device, kv_dtype=torch.uint8)
+    arena2 = torch.empty(2 * slot_stride_2, device=device, dtype=torch.uint8)
     k_multi = arena2.view(torch.bfloat16).as_strided(
         (2, 2, KV_CHUNK_TOKENS, head_dim),
         (slot_stride_2 // 2, head_stride_bytes // 2, head_dim, 1),
@@ -1034,8 +1065,8 @@ def test_freeze_multi_dim_strided_input_in_shared_arena() -> None:
         base2.value_mean,
     )
     _fill_pool_sentinels(pool2)
-    v_multi = torch.randn((2, 2, KV_CHUNK_TOKENS, head_dim), dtype=torch.bfloat16)
-    slots = torch.tensor([0, 1], dtype=torch.int32)
+    v_multi = torch.randn((2, 2, KV_CHUNK_TOKENS, head_dim), device=device, dtype=torch.bfloat16)
+    slots = torch.tensor([0, 1], device=device, dtype=torch.int32)
     ref2 = _clone_pool(pool2)
     with torch.no_grad():
         freeze_kv_chunks_(k_multi, v_multi, pool2, slots)
@@ -1049,8 +1080,9 @@ def test_freeze_multi_dim_strided_input_in_shared_arena() -> None:
             ref2.value_scale,
             ref2.value_mean,
             slots,
+            pack_wmma=is_rdna4,
         )
-    _assert_pools_exact(pool2, ref2)
+    _assert_pools_close_triton(pool2, ref2)
 
 
 def test_freeze_rejects_inference_pool_outside_inference_mode() -> None:
@@ -1060,11 +1092,12 @@ def test_freeze_rejects_inference_pool_outside_inference_mode() -> None:
         inf_pool = PiperKVChunkPool.empty(2, 2, 64, device="cpu", kv_dtype=torch.uint8)
         _fill_pool_sentinels(inf_pool)
         mixed_inf_value_mean = inf_pool.value_mean
+        meta_inf_pool = PiperKVChunkPool.empty(2, 2, 64, device="meta", kv_dtype=torch.uint8)
         freeze_kv_chunks_(
-            torch.randn((1, 2, KV_CHUNK_TOKENS, 64), dtype=torch.bfloat16),
-            torch.randn((1, 2, KV_CHUNK_TOKENS, 64), dtype=torch.bfloat16),
-            inf_pool,
-            torch.tensor([0], dtype=torch.int32),
+            torch.empty((1, 2, KV_CHUNK_TOKENS, 64), device="meta", dtype=torch.bfloat16),
+            torch.empty((1, 2, KV_CHUNK_TOKENS, 64), device="meta", dtype=torch.bfloat16),
+            meta_inf_pool,
+            torch.empty((1,), device="meta", dtype=torch.int32),
         )
 
     mixed_pool = PiperKVChunkPool.from_tensors(
@@ -1089,12 +1122,26 @@ def test_freeze_rejects_inference_pool_outside_inference_mode() -> None:
     torch.testing.assert_close(mixed_inf_value_mean, inf_snap, atol=0, rtol=0)
 
 
+@pytest.mark.parametrize(
+    "device",
+    [
+        "meta",
+        pytest.param(
+            "cuda",
+            marks=[
+                pytest.mark.gpu,
+                pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA/ROCm GPU"),
+            ],
+        ),
+    ],
+)
 @pytest.mark.parametrize("use_inference_mode", [False, True])
 def test_freeze_torch_function_mode_swap_cannot_bypass_validation(
+    device: str,
     use_inference_mode: bool,
 ) -> None:
-    base = PiperKVChunkPool.empty(2, 2, 64, device="cpu", kv_dtype=torch.uint8)
-    arena = torch.empty(2 * 2 * KV_CHUNK_TOKENS * 64 + 256 * 1024, dtype=torch.uint8)
+    base = PiperKVChunkPool.empty(2, 2, 64, device=device, kv_dtype=torch.uint8)
+    arena = torch.empty(2 * 2 * KV_CHUNK_TOKENS * 64 + 256 * 1024, device=device, dtype=torch.uint8)
     pool_arena = PiperKVChunkPool.from_tensors(
         arena[: 2 * 2 * KV_CHUNK_TOKENS * 64].view(2, 2, KV_CHUNK_TOKENS, 64),
         base.key_scale,
@@ -1103,13 +1150,15 @@ def test_freeze_torch_function_mode_swap_cannot_bypass_validation(
         base.value_scale,
         base.value_mean,
     )
-    _fill_pool_sentinels(pool_arena)
-    snap = _clone_pool(pool_arena)
+    snap: PiperKVChunkPool | None = None
+    if device != "meta":
+        _fill_pool_sentinels(pool_arena)
+        snap = _clone_pool(pool_arena)
     versions_before = _pool_versions(pool_arena)
 
-    k_ok = torch.randn((1, 2, KV_CHUNK_TOKENS, 64), dtype=torch.bfloat16)
-    v_ok = torch.randn_like(k_ok)
-    slots_ok = torch.tensor([0], dtype=torch.int32)
+    k_ok = torch.empty((1, 2, KV_CHUNK_TOKENS, 64), device=device, dtype=torch.bfloat16)
+    v_ok = torch.empty_like(k_ok)
+    slots_ok = torch.empty((1,), device=device, dtype=torch.int32)
     overlap_k = (
         arena[: 1 * 2 * KV_CHUNK_TOKENS * 64 * 2]
         .view(torch.bfloat16)
@@ -1136,7 +1185,7 @@ def test_freeze_torch_function_mode_swap_cannot_bypass_validation(
             freeze_kv_chunks_(k_ok, v_ok, pool_arena, slots_ok)
         if not use_inference_mode:
             with forward_ad.dual_level():
-                k_dual = forward_ad.make_dual(k_ok, torch.ones_like(k_ok))
+                k_dual = forward_ad.make_dual(k_ok, torch.empty_like(k_ok))
                 with pytest.raises(RuntimeError, match="inference-only"):
                     freeze_kv_chunks_(k_dual, v_ok, pool_arena, slots_ok)
                 with _SwapKeyMode(k_dual), pytest.raises(RuntimeError, match="inference-only"):
@@ -1150,7 +1199,8 @@ def test_freeze_torch_function_mode_swap_cannot_bypass_validation(
 
     if not use_inference_mode:
         assert _pool_versions(pool_arena) == versions_before
-    _assert_pools_exact(pool_arena, snap)
+    if snap is not None:
+        _assert_pools_exact(pool_arena, snap)
 
 
 def _cpu_math_sdpa(query: torch.Tensor, key: torch.Tensor, value: torch.Tensor) -> torch.Tensor:
@@ -1163,7 +1213,7 @@ def _cpu_math_sdpa(query: torch.Tensor, key: torch.Tensor, value: torch.Tensor) 
 @pytest.mark.parametrize("head_dim", [64, 128])
 @pytest.mark.parametrize("kv_dtype", [torch.int8, torch.uint8])
 @pytest.mark.parametrize("key_scales", [16, 1024])
-def test_freeze_cpu_reference_parity_and_miss_skipping(
+def test_freeze_reference_parity_and_miss_skipping(
     dtype: torch.dtype,
     head_dim: int,
     kv_dtype: torch.dtype,
@@ -1194,7 +1244,17 @@ def test_freeze_cpu_reference_parity_and_miss_skipping(
     slot_ids = torch.tensor([0, -1, 3, num_slots], dtype=torch.int32)
 
     with torch.amp.autocast(device_type="cpu", dtype=dtype):
-        freeze_kv_chunks_(key_proj, val_proj, pool, slot_ids)
+        freeze_kv_chunks_reference(
+            key_proj,
+            val_proj,
+            pool.key_int8,
+            pool.key_scale,
+            pool.key_center,
+            pool.value_int8,
+            pool.value_scale,
+            pool.value_mean,
+            slot_ids,
+        )
 
     for untouched in (1, 2, 4):
         _assert_slot_equal(pool, sentinel_pool, untouched)
@@ -1215,7 +1275,9 @@ def test_freeze_cpu_reference_parity_and_miss_skipping(
     v_gqa = v3_rec.to(dtype).repeat_interleave(2, dim=1)
     reconstructed_attn = _cpu_math_sdpa(q, k_gqa, v_gqa)
     if key_scales == 16:
-        actual_attn = piper_attention(q, key_proj[2:3], val_proj[2:3], is_causal=True)
+        actual_attn = reference_piper_attention(
+            q, key_proj[2:3], val_proj[2:3], head_dim**-0.5, is_causal=True
+        )
         torch.testing.assert_close(actual_attn, reconstructed_attn, atol=8e-2, rtol=5e-2)
     else:
         exact_attn = _cpu_math_sdpa(
@@ -1227,14 +1289,19 @@ def test_freeze_cpu_reference_parity_and_miss_skipping(
 
     # Direct broadcast zero-stride inputs, all-zeros, and 2**100 constant V scale-floor test.
     if key_scales == 16:
-        freeze_kv_chunks_(
+        freeze_kv_chunks_reference(
             val_expand,
             torch.full(
                 (1, kv_heads, 1, head_dim),
                 2.0**100 if dtype is torch.bfloat16 else 0.0,
                 dtype=dtype,
             ).expand(1, kv_heads, KV_CHUNK_TOKENS, head_dim),
-            pool,
+            pool.key_int8,
+            pool.key_scale,
+            pool.key_center,
+            pool.value_int8,
+            pool.value_scale,
+            pool.value_mean,
             torch.tensor([2], dtype=torch.int32),
         )
         assert torch.isfinite(pool.value_scale[2]).all()
@@ -1259,94 +1326,54 @@ def test_freeze_cpu_reference_parity_and_miss_skipping(
         _, v_wmma_rec = _dequantize_slot(wmma_pool, 1, pack_wmma=True)
         torch.testing.assert_close(v_wmma_rec, v3_rec, atol=0.0, rtol=0.0)
 
-    # num_new == 0 is a clean no-op.
+    # num_new == 0 is a clean no-op in the reference.
     snap = _clone_pool(pool)
     empty_k = torch.empty((0, kv_heads, KV_CHUNK_TOKENS, head_dim), dtype=dtype)
     empty_v = torch.empty_like(empty_k)
     empty_slots = torch.empty((0,), dtype=torch.int32)
     with forbid_triton_driver():
-        freeze_kv_chunks_(empty_k, empty_v, pool, empty_slots)
-    _assert_pools_exact(pool, snap)
-
-
-def test_cpu_opcheck_and_standalone_dynamic_compile() -> None:
-    pool = PiperKVChunkPool.empty(4, 2, 64, device="cpu", kv_dtype=torch.uint8)
-    k = torch.randn((2, 2, KV_CHUNK_TOKENS, 64), dtype=torch.bfloat16)
-    v = torch.randn_like(k)
-    slots = torch.tensor([2, -1], dtype=torch.int32)
-    res = torch.library.opcheck(
-        torch.ops.piper_kernels.piper_kv_freeze_.default,
-        (
-            k,
-            v,
+        freeze_kv_chunks_reference(
+            empty_k,
+            empty_v,
             pool.key_int8,
             pool.key_scale,
             pool.key_center,
             pool.value_int8,
             pool.value_scale,
             pool.value_mean,
-            slots,
-        ),
-        test_utils=_OPCHECK_UTILS,
-    )
-    assert set(res.values()) == {"SUCCESS"}
+            empty_slots,
+        )
+    _assert_pools_exact(pool, snap)
 
-    def _fn(
-        k_in: torch.Tensor,
-        v_in: torch.Tensor,
-        ki8: torch.Tensor,
-        ks: torch.Tensor,
-        kc: torch.Tensor,
-        vi8: torch.Tensor,
-        vs: torch.Tensor,
-        vm: torch.Tensor,
-        s_in: torch.Tensor,
-    ) -> torch.Tensor:
-        dyn_pool = PiperKVChunkPool.from_tensors(ki8, ks, kc, vi8, vs, vm)
-        freeze_kv_chunks_(k_in, v_in, dyn_pool, s_in)
-        return ks.sum()
 
-    has_cpu_inductor = (
-        sys.platform != "win32" or shutil.which(os.environ.get("CXX", "cl")) is not None
-    )
-    backends = ("aot_eager", "inductor") if has_cpu_inductor else ("aot_eager",)
+def test_cpu_freeze_rejected_without_mutating_pool(monkeypatch: pytest.MonkeyPatch) -> None:
+    forbid_device_probes(monkeypatch, "CPU freeze rejection must not probe hardware")
+    pool = PiperKVChunkPool.empty(4, 2, 64, device="cpu", kv_dtype=torch.uint8)
+    _fill_pool_sentinels(pool)
+    snap = _clone_pool(pool)
+    versions_before = _pool_versions(pool)
+    k = torch.randn((2, 2, KV_CHUNK_TOKENS, 64), dtype=torch.bfloat16)
+    v = torch.randn_like(k)
+    slots = torch.tensor([2, -1], dtype=torch.int32)
 
-    for backend in backends:
-        torch._dynamo.reset()
-        counter = CompileCounterWithBackend(backend)
-        compiled = torch.compile(_fn, backend=counter, fullgraph=True, dynamic=True)
-        with torch.no_grad():
-            for num_slots, slot_list in ((5, [0, 3, 1]), (8, [5, -1, 2, 0])):
-                p = PiperKVChunkPool.empty(num_slots, 2, 64, device="cpu", kv_dtype=torch.uint8)
-                _fill_pool_sentinels(p)
-                p_ref = _clone_pool(p)
-                kk = torch.randn((len(slot_list), 2, KV_CHUNK_TOKENS, 64), dtype=torch.bfloat16)
-                vv = torch.randn_like(kk)
-                ss = torch.tensor(slot_list, dtype=torch.int32)
-                compiled(
-                    kk,
-                    vv,
-                    p.key_int8,
-                    p.key_scale,
-                    p.key_center,
-                    p.value_int8,
-                    p.value_scale,
-                    p.value_mean,
-                    ss,
-                )
-                freeze_kv_chunks_reference(
-                    kk,
-                    vv,
-                    p_ref.key_int8,
-                    p_ref.key_scale,
-                    p_ref.key_center,
-                    p_ref.value_int8,
-                    p_ref.value_scale,
-                    p_ref.value_mean,
-                    ss,
-                )
-                _assert_pools_exact(p, p_ref)
-        assert counter.frame_count == 1
+    with (
+        forbid_triton_driver("CPU freeze rejection must not launch Triton"),
+        pytest.raises(ValueError, match="requires a supported CUDA or ROCm GPU"),
+    ):
+        freeze_kv_chunks_(k, v, pool, slots)
+    assert _pool_versions(pool) == versions_before
+    _assert_pools_exact(pool, snap)
+
+    with (
+        forbid_triton_driver("CPU fake freeze rejection must not launch Triton"),
+        FakeTensorMode(),
+    ):
+        fake_pool = PiperKVChunkPool.empty(2, 2, 64, device="cpu", kv_dtype=torch.uint8)
+        fake_k = torch.empty((1, 2, KV_CHUNK_TOKENS, 64), device="cpu", dtype=torch.bfloat16)
+        fake_v = torch.empty_like(fake_k)
+        fake_s = torch.empty((1,), device="cpu", dtype=torch.int32)
+        with pytest.raises(ValueError, match="requires a supported CUDA or ROCm GPU"):
+            freeze_kv_chunks_(fake_k, fake_v, fake_pool, fake_s)
 
 
 @pytest.mark.gpu

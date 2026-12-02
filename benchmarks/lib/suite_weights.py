@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import importlib.util
 from collections.abc import Callable
 from functools import partial
 from typing import Literal, cast
@@ -36,8 +35,6 @@ def _support(
         return None
     if device.type != "cuda" or not torch.cuda.is_available():
         return "native implementation requires a supported CUDA or ROCm accelerator"
-    if importlib.util.find_spec("triton") is None:
-        return "native implementation requires Triton"
     if convolution:
         from piper_kernels.conv3d.convrot.int8 import _policy
 

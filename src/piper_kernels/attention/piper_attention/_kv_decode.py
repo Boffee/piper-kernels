@@ -99,7 +99,7 @@ def _validate_lse_waves(
     return ref_shape, ref_dtype, ref_device
 
 
-def merge_attention_lse(  # noqa: PLR0915
+def merge_attention_lse(
     outputs: Sequence[torch.Tensor],
     lses: Sequence[torch.Tensor],
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -142,45 +142,37 @@ def merge_attention_lse(  # noqa: PLR0915
         if is_compiling:
             outputs = [torch.resolve_neg(torch.resolve_conj(t)) for t in outputs]
             lses = [torch.resolve_neg(torch.resolve_conj(t)) for t in lses]
-        lse_merge = None
         if is_compiling or runtime.supports_device(ref_device):
-            try:
-                from . import _lse_merge as lse_merge_mod  # noqa: PLC0415
+            from . import _lse_merge  # noqa: PLC0415
 
-                lse_merge = lse_merge_mod
-            except ModuleNotFoundError as error:
-                if error.name != "triton":
-                    raise
-        head_dim = ref_shape[-1]
-        if (
-            lse_merge is not None
-            and head_dim > 0
-            and lse_merge.can_launch_merge_attention_lse(outputs, lses)
-        ):
-            total_rows = 1
-            for dim in ref_shape[:-1]:
-                total_rows *= dim
-            merged_out = torch.empty(ref_shape, device=ref_device, dtype=ref_dtype)
-            merged_lse = torch.empty(ref_shape[:-1], device=ref_device, dtype=torch.float32)
-            if total_rows == 0:
-                return merged_out, merged_lse
-            if len(outputs) <= 8:
-                lse_merge.launch_merge_attention_lse_chunk(outputs, lses, merged_out, merged_lse)
-                return merged_out, merged_lse
-            remaining_out = list(outputs)
-            remaining_lse = list(lses)
-            while len(remaining_out) > 8:
-                acc_out = torch.empty(ref_shape, device=ref_device, dtype=torch.float32)
-                acc_lse = torch.empty(ref_shape[:-1], device=ref_device, dtype=torch.float32)
-                lse_merge.launch_merge_attention_lse_chunk(
-                    remaining_out[:7], remaining_lse[:7], acc_out, acc_lse
+            head_dim = ref_shape[-1]
+            if head_dim > 0 and _lse_merge.can_launch_merge_attention_lse(outputs, lses):
+                total_rows = 1
+                for dim in ref_shape[:-1]:
+                    total_rows *= dim
+                merged_out = torch.empty(ref_shape, device=ref_device, dtype=ref_dtype)
+                merged_lse = torch.empty(ref_shape[:-1], device=ref_device, dtype=torch.float32)
+                if total_rows == 0:
+                    return merged_out, merged_lse
+                if len(outputs) <= 8:
+                    _lse_merge.launch_merge_attention_lse_chunk(
+                        outputs, lses, merged_out, merged_lse
+                    )
+                    return merged_out, merged_lse
+                remaining_out = list(outputs)
+                remaining_lse = list(lses)
+                while len(remaining_out) > 8:
+                    acc_out = torch.empty(ref_shape, device=ref_device, dtype=torch.float32)
+                    acc_lse = torch.empty(ref_shape[:-1], device=ref_device, dtype=torch.float32)
+                    _lse_merge.launch_merge_attention_lse_chunk(
+                        remaining_out[:7], remaining_lse[:7], acc_out, acc_lse
+                    )
+                    remaining_out = [acc_out, *remaining_out[7:]]
+                    remaining_lse = [acc_lse, *remaining_lse[7:]]
+                _lse_merge.launch_merge_attention_lse_chunk(
+                    remaining_out, remaining_lse, merged_out, merged_lse
                 )
-                remaining_out = [acc_out, *remaining_out[7:]]
-                remaining_lse = [acc_lse, *remaining_lse[7:]]
-            lse_merge.launch_merge_attention_lse_chunk(
-                remaining_out, remaining_lse, merged_out, merged_lse
-            )
-            return merged_out, merged_lse
+                return merged_out, merged_lse
 
     autocast_ctx = (
         torch.amp.autocast(device_type=ref_device.type, enabled=False)
@@ -425,7 +417,16 @@ def _validate_decode_inputs(  # noqa: PLR0913, PLR0917
         allow_symint=True,
     )
 
+    if device.type not in ("cuda", "meta"):
+        raise ValueError(
+            f"piper_attention_decode requires a supported CUDA or ROCm GPU, got {device}"
+        )
     config = _resolve_checked_config(device, key_scales) if check_target else None
+    if check_target and device.type == "cuda" and not runtime.supports_device(device):
+        raise ValueError(
+            f"piper_attention_decode requires a supported CUDA or ROCm GPU, got {device}"
+        )
+
     return config, resolved_scale
 
 
@@ -496,36 +497,14 @@ def _piper_attention_decode_op(  # noqa: PLR0913, PLR0917
         )
 
     assert config is not None
-    if runtime.supports_device(query.device):
-        if config.prefill_backend is not None:
-            from . import _kv_prefill  # noqa: PLC0415 - GPU-only Triton dependency
+    if not runtime.supports_device(query.device):
+        raise ValueError(
+            f"piper_attention_decode requires a supported CUDA or ROCm GPU, got {query.device}"
+        )
+    if config.prefill_backend is not None:
+        from . import _kv_prefill  # noqa: PLC0415 - GPU-only Triton dependency
 
-            return _kv_prefill.run_chunked_prefill(
-                query,
-                key_int8,
-                key_scale,
-                key_center,
-                value_int8,
-                value_scale,
-                value_mean,
-                chunk_to_slot,
-                num_chunks,
-                tail_key=tail_key,
-                tail_value=tail_value,
-                tail_len=tail_len,
-                scale=resolved_scale,
-                is_causal=is_causal,
-                grouped_qk=config.grouped_qk,
-                pack_wmma=config.pack_wmma,
-                active_chunks_hint=active_chunks_hint,
-                prefill_backend=config.prefill_backend,
-                target=config.target,
-                window_left=window_left,
-                window_right=window_right,
-            )
-        from . import triton as _decode_triton  # noqa: PLC0415 - GPU-only Triton dependency
-
-        return _decode_triton.piper_attention_decode_triton(
+        return _kv_prefill.run_chunked_prefill(
             query,
             key_int8,
             key_scale,
@@ -543,14 +522,14 @@ def _piper_attention_decode_op(  # noqa: PLR0913, PLR0917
             grouped_qk=config.grouped_qk,
             pack_wmma=config.pack_wmma,
             active_chunks_hint=active_chunks_hint,
+            prefill_backend=config.prefill_backend,
             target=config.target,
             window_left=window_left,
             window_right=window_right,
         )
+    from . import triton as _decode_triton  # noqa: PLC0415 - GPU-only Triton dependency
 
-    from .reference import piper_attention_decode_reference  # noqa: PLC0415 - lazy CPU fallback
-
-    return piper_attention_decode_reference(
+    return _decode_triton.piper_attention_decode_triton(
         query,
         key_int8,
         key_scale,
@@ -565,7 +544,10 @@ def _piper_attention_decode_op(  # noqa: PLR0913, PLR0917
         tail_len=tail_len,
         scale=resolved_scale,
         is_causal=is_causal,
+        grouped_qk=config.grouped_qk,
         pack_wmma=config.pack_wmma,
+        active_chunks_hint=active_chunks_hint,
+        target=config.target,
         window_left=window_left,
         window_right=window_right,
     )
@@ -831,11 +813,12 @@ def piper_attention_decode(  # noqa: PLR0913
           - For ``seq_q >= 64`` (chunked prefill), frozen pool slots pair with a
             K1024/V1024 chunk-centered quantized live tail and normalized FP32
             two-wave LSE merging.
-        - On CPU or fallback GPUs without native quantized tensor-core Piper
+        - On other supported Triton GPUs without native quantized tensor-core Piper
           support (e.g. SM75/SM90/SM100, ``gfx942``, ``gfx1100``, ``gfx1151``),
           ``piper_attention_decode`` keeps queries and softmax weights in FP32
-          while dequantizing pool slots, running native Triton Split-KV kernels on
-          GPU and the portable FP32-accumulation reference elsewhere.
+          while dequantizing pool slots, running native Triton Split-KV kernels.
+        - CPU execution raises ``ValueError`` (``meta`` and CUDA ``FakeTensorMode``
+          tracing remain supported).
         Numerical contracts: on SM8x/SM12x and RDNA4, native INT8-Q/UINT8-P
         frozen pool execution approximates FP32 SDPA within INT8/UINT8 Piper
         quantization error across all ``seq_q >= 1`` rather than matching

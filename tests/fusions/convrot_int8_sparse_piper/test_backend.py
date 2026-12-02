@@ -1,7 +1,5 @@
 """Sparse fusion owns tensor contracts; selected operations own execution."""
 
-import importlib.abc
-import importlib.util
 import operator
 import sys
 from contextlib import nullcontext
@@ -350,40 +348,6 @@ def test_selectors_resolve_operand_device_not_current_device(monkeypatch, is_hip
     assert ops.convrot_int8_sparse_piper_attention_output.default in output_targets
     assert probe.call_count >= 2
     assert all(call.args == (device,) for call in probe.call_args_list)
-
-
-class _MissingModuleFinder(importlib.abc.MetaPathFinder):
-    def __init__(self, blocked_name: str, error: ModuleNotFoundError) -> None:
-        self._blocked_name = blocked_name
-        self._error = error
-
-    def find_spec(self, fullname, path=None, target=None):
-        if fullname == self._blocked_name:
-            raise self._error
-
-
-@pytest.mark.parametrize("missing", ["triton", "triton.language.extra.cuda", "triton_extra", None])
-@pytest.mark.parametrize("vendor", ["_nvidia", "_amd"])
-def test_projection_import_only_tolerates_absent_top_level_triton(monkeypatch, missing, vendor):
-    package = "piper_kernels.fusions.convrot_int8_sparse_piper"
-    fullname = f"{package}.{vendor}.gluon"
-    error = ModuleNotFoundError("missing dependency", name=missing)
-    vendor_pkg = sys.modules.get(f"{package}.{vendor}")
-    if vendor_pkg is not None:
-        monkeypatch.delitem(vendor_pkg.__dict__, "gluon", raising=False)
-    monkeypatch.delitem(sys.modules, fullname, raising=False)
-    monkeypatch.setattr(sys, "meta_path", [_MissingModuleFinder(fullname, error), *sys.meta_path])
-    spec = importlib.util.spec_from_file_location(_backend.__name__, _backend.__file__)
-    assert spec is not None
-    assert spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    if missing == "triton":
-        spec.loader.exec_module(module)
-        assert getattr(module, f"{vendor}_projection") is None
-    else:
-        with pytest.raises(ModuleNotFoundError) as caught:
-            spec.loader.exec_module(module)
-        assert caught.value is error
 
 
 @pytest.mark.parametrize("operation", ["query", "key", "value"])

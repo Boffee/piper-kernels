@@ -33,26 +33,29 @@ and storage-only GGUF) and requires Triton unconditionally:
   and its matching GPU device packages; see
   [AMD validation coverage](docs/environments.md#rocm).
 
-Quantized compute operators (`linear`, `ffn`, `moe`, `conv3d`, in-place weight
-updates) and Triton recurrent kernels (`causal_conv1d`, `gated_delta_net`,
-`rms_norm`, `softplus_decay_gates`) require a supported CUDA or ROCm GPU and raise
-`ValueError` on CPU or unsupported GPUs before mutating caller-owned outputs or
-state. CPU support is retained for weight construction/storage/offload
-(`from_hp`, `from_quantized`, `from_storage`, `as_storage`, `dequantize`,
-sharding, row-slice planning, pinning), row-only quantized `F.embedding` lookups
+Quantized compute operators (`attention`, `linear`, `ffn`, `moe`, `conv3d`,
+in-place weight updates, `freeze_kv_chunks_`, `piper_attention_decode`,
+`residual_add_`) and Triton recurrent kernels (`causal_conv1d`,
+`gated_delta_net`, `rms_norm`, `softplus_decay_gates`) require a supported CUDA
+or ROCm GPU and raise `ValueError` on CPU or unsupported GPUs before mutating
+caller-owned outputs, KV pools, or state. CPU support is retained for weight
+construction/storage/offload (`from_hp`, `from_quantized`, `from_storage`,
+`as_storage`, `dequantize`, sharding, row-slice planning, pinning),
+`PiperKVChunkPool` / `kv_chunk_storage_specs` host staging, `merge_attention_lse`,
+`sparse_piper_coarse_residual`, row-only quantized `F.embedding` lookups
 (including `mmap` host tables), plain dense `torch.Tensor` linear/FFN calls,
 `meta`/`FakeTensorMode` tracing, and `reference.py` parity oracles.
 
 ## Quick start
 
-This runs dense Piper Attention on CUDA when available and on CPU otherwise.
-Inputs use `[batch, heads, sequence, head_dim]` layout:
+This runs dense Piper Attention on a supported GPU (NVIDIA SM8x/SM12x or AMD
+RDNA4). Inputs use `[batch, heads, sequence, head_dim]` layout:
 
 ```python
 import torch
 from piper_kernels import piper_attention
 
-device = "cuda" if torch.cuda.is_available() else "cpu"
+device = "cuda"
 query, key, value = (
     torch.randn(1, 2, 128, 64, device=device, dtype=torch.bfloat16) for _ in range(3)
 )
@@ -63,11 +66,11 @@ with torch.inference_mode():
 print(output.shape)  # torch.Size([1, 2, 128, 64])
 ```
 
-Supported GPUs with the required backend installed use an optimized path;
-other configurations use the slower reference for the same quantized algorithm.
-Both approximate floating-point attention, and compiler fusions can change
-rounding. Measure numerical quality and full-operator latency on your workload;
-see [attention](docs/attention.md) for input and backend support.
+Quantized attention approximates floating-point attention, and compiler fusions
+can change rounding. CPU and unsupported GPUs raise `ValueError` (`meta` and
+CUDA `FakeTensorMode` shape tracing remain supported). Measure numerical quality
+and full-operator latency on your workload; see [attention](docs/attention.md)
+for input and backend support.
 
 ## Guides
 

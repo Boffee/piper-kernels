@@ -1,12 +1,11 @@
 """Tests for shared accelerator gates and hardware-probe test helpers."""
 
-import subprocess
-import sys
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 import torch
+import triton
+import triton.runtime.jit as triton_jit
 from _accelerators import (
     exact_sm120_available,
     forbid_device_probes,
@@ -73,9 +72,6 @@ def test_forbid_device_probes_and_triton_driver_mock(monkeypatch):
         torch.cuda.get_device_properties(torch.device("cuda:0"))
     assert probe.call_count == 2
 
-    triton = pytest.importorskip("triton")
-    import triton.runtime.jit as triton_jit  # noqa: PLC0415
-
     with forbid_triton_driver("no triton") as guard:
         with pytest.raises(AssertionError, match="no triton"):
             triton_jit.driver.active.get_current_device()
@@ -87,20 +83,3 @@ def test_forbid_device_probes_and_triton_driver_mock(monkeypatch):
     assert (target.backend, target.arch) == ("cuda", 120)
     with torch.cuda.device(torch.device("cuda:1")):
         pass
-
-
-def test_accelerators_helper_is_importable_without_triton() -> None:
-    tests_dir = Path(__file__).resolve().parent
-    script = f"""
-import builtins, sys
-orig_import = builtins.__import__
-def without_triton(name, *args, **kwargs):
-    if name == "triton" or name.startswith("triton."):
-        raise ModuleNotFoundError("Triton intentionally unavailable", name="triton")
-    return orig_import(name, *args, **kwargs)
-builtins.__import__ = without_triton
-sys.path.insert(0, {str(tests_dir)!r})
-import _accelerators
-assert "triton" not in sys.modules
-"""
-    subprocess.run([sys.executable, "-c", script], check=True)

@@ -128,7 +128,13 @@ def _validate_freeze_before_mutating(
                 if _input_overlaps_pool_tensor(read_tensor, pool_tensor):
                     raise ValueError(f"{read_name} must not overlap {pool_name} in storage")
 
-    return _resolve_checked_config(device, key_scales) if check_target else None
+    if device.type not in ("cuda", "meta"):
+        raise ValueError(f"freeze_kv_chunks_ requires a supported CUDA or ROCm GPU, got {device}")
+    config = _resolve_checked_config(device, key_scales) if check_target else None
+    if check_target and device.type == "cuda" and not runtime.supports_device(device):
+        raise ValueError(f"freeze_kv_chunks_ requires a supported CUDA or ROCm GPU, got {device}")
+
+    return config
 
 
 @torch.library.custom_op(
@@ -179,36 +185,23 @@ def _piper_kv_freeze_op(
         return
 
     assert config is not None
-    if runtime.supports_device(key.device):
-        from . import _quantization  # noqa: PLC0415 - GPU-only Triton/Gluon dependency
-
-        _quantization.freeze_kv_chunks_gpu(
-            key,
-            value,
-            slot_ids,
-            key_int8.view(torch.int8),
-            key_scale,
-            key_center,
-            value_int8.view(torch.int8),
-            value_scale,
-            value_mean,
-            grouped_qk=config.grouped_qk,
-            pack_wmma=config.pack_wmma,
+    if not runtime.supports_device(key.device):
+        raise ValueError(
+            f"freeze_kv_chunks_ requires a supported CUDA or ROCm GPU, got {key.device}"
         )
-        return
+    from . import _quantization  # noqa: PLC0415 - GPU-only Triton/Gluon dependency
 
-    from .reference import freeze_kv_chunks_reference  # noqa: PLC0415 - lazy CPU fallback
-
-    freeze_kv_chunks_reference(
+    _quantization.freeze_kv_chunks_gpu(
         key,
         value,
-        key_int8,
+        slot_ids,
+        key_int8.view(torch.int8),
         key_scale,
         key_center,
-        value_int8,
+        value_int8.view(torch.int8),
         value_scale,
         value_mean,
-        slot_ids,
+        grouped_qk=config.grouped_qk,
         pack_wmma=config.pack_wmma,
     )
 
@@ -296,8 +289,9 @@ def freeze_kv_chunks_(
 
     Backends & graphs:
         Executes native Triton K1024/V1024 quantization kernels on supported GPU targets
-        and the portable PyTorch reference on CPU or fallback devices. Supports
-        ``torch.compile(..., fullgraph=True, dynamic=True)`` and CUDA Graph capture;
+        and raises ``ValueError`` on CPU or unsupported GPUs before mutating ``pool``
+        (``PiperKVChunkPool`` storage allocation remains supported on CPU for host staging).
+        Supports ``torch.compile(..., fullgraph=True, dynamic=True)`` and CUDA Graph capture;
         inference-only (rejects tensors requiring gradients when grad is enabled and
         forward-AD dual tensors).
     """

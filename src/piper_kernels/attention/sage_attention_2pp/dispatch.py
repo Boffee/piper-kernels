@@ -1,18 +1,12 @@
 """Validation and backend selection for SageAttention2++."""
 
 import torch
+from torch._guards import detect_fake_mode
 
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.attention._validation import validate_attention_inputs
 
-from .reference import reference_sage_attention_2pp
-
-try:
-    from .triton import triton_sage_attention_2pp as _triton_sage_attention_2pp
-except ModuleNotFoundError as exc:
-    if exc.name != "triton":
-        raise
-    _triton_sage_attention_2pp = None
+from .triton import triton_sage_attention_2pp as _triton_sage_attention_2pp
 
 
 def _validate_inputs(
@@ -30,10 +24,6 @@ def _validate_inputs(
         scale,
         is_causal,
     )
-
-
-def _supports_triton(target: AcceleratorTarget) -> bool:
-    return _triton_sage_attention_2pp is not None and target.supports_fp8_fp16_mma
 
 
 def sage_attention_2pp(
@@ -63,14 +53,24 @@ def sage_attention_2pp(
     ``torch.no_grad()`` / ``torch.inference_mode()`` when they require gradients.
 
     INT8 Q/K, FP8 probabilities/V, and FP16 tile accumulation approximate
-    floating-point attention. The optimized backend requires NVIDIA FP8 tensor
-    cores with FP16 accumulation and the Triton backend installed. Other
-    configurations use a slower reference for the same quantized algorithm,
-    not exact floating-point SDPA. Cross-backend bitwise equality is not promised.
+    floating-point attention. Execution requires NVIDIA FP8 tensor cores with
+    FP16 accumulation (SM89/SM90/SM120/SM121); CPU and unsupported GPUs raise
+    ``ValueError`` (``meta`` and CUDA ``FakeTensorMode`` shape tracing remain
+    supported). Cross-backend bitwise equality is not promised.
     """
     converted_scale = _validate_inputs(query, key, value, scale, is_causal)
+    if query.device.type == "meta":
+        return torch.empty_like(query, memory_format=torch.contiguous_format)
+    is_compiling = torch.compiler.is_compiling()
+    if not is_compiling and detect_fake_mode((query, key, value)) is not None:
+        if query.device.type != "cuda":
+            raise ValueError(
+                f"SageAttention2++ requires a supported NVIDIA FP8 GPU, got {query.device}"
+            )
+        return torch.empty_like(query, memory_format=torch.contiguous_format)
     target = AcceleratorTarget.from_device(query.device)
-    if _supports_triton(target):
-        assert _triton_sage_attention_2pp is not None
-        return _triton_sage_attention_2pp(query, key, value, converted_scale, is_causal)
-    return reference_sage_attention_2pp(query, key, value, converted_scale, is_causal)
+    if not target.supports_fp8_fp16_mma:
+        raise ValueError(
+            f"SageAttention2++ requires a supported NVIDIA FP8 GPU, got {query.device}"
+        )
+    return _triton_sage_attention_2pp(query, key, value, converted_scale, is_causal)

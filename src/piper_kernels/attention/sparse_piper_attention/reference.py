@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 import torch
 
 from piper_kernels.attention.kernels.qk_quantization.int8.sage.reference import (
@@ -9,8 +11,9 @@ from piper_kernels.attention.kernels.qk_quantization.int8.sage.reference import 
 )
 from piper_kernels.attention.kernels.sparse_piper.layout import TILE_ROWS as _BLOCK_ROWS
 
-from ._contracts import valid_block_rows
-from ._routing import PackedRoutes
+from ._budget import _normalize_head_keep_ratios, _resolve_route_layout
+from ._contracts import routing_mode_from_name, valid_block_rows
+from ._routing import PackedRoutes, packed_routes_from_sequences
 
 _RECURRENCE_ROWS = 128
 _P_UINT8_RANGE = 255.0
@@ -120,16 +123,46 @@ def _quantize_query_key(
     )
 
 
+def _resolve_reference_routes(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    routes: PackedRoutes | None,
+    *,
+    sparse_key_blocks: int,
+    head_keep_ratios: Sequence[float] | None,
+    routing: str,
+    block_lengths: torch.Tensor | None,
+) -> PackedRoutes:
+    if routes is not None:
+        return routes
+    if head_keep_ratios is None:
+        raise ValueError("either routes or head_keep_ratios must be provided")
+    layout = _resolve_route_layout(
+        _normalize_head_keep_ratios(head_keep_ratios),
+        sparse_key_blocks,
+        query.device,
+    )
+    return packed_routes_from_sequences(
+        query.transpose(1, 2),
+        key[:, : sparse_key_blocks * _BLOCK_ROWS].transpose(1, 2),
+        layout,
+        routing_mode_from_name(routing),
+        block_lengths,
+    )
+
+
 def reference_sparse_piper_attention(  # noqa: PLR0915
     query: torch.Tensor,
     key: torch.Tensor,
     value: torch.Tensor,
-    routes: PackedRoutes,
+    routes: PackedRoutes | None = None,
     *,
     sparse_key_blocks: int,
-    scale: float,
+    scale: float | None = None,
     block_lengths: torch.Tensor | None = None,
     sparse_query_blocks: int | None = None,
+    head_keep_ratios: Sequence[float] | None = None,
+    routing: str = "minmax",
 ) -> torch.Tensor:
     """Evaluate the selected quantized Sparse Piper algorithm in PyTorch.
 
@@ -139,6 +172,16 @@ def reference_sparse_piper_attention(  # noqa: PLR0915
     and a pre-rounding FP32 denominator. It is a correctness reference, not a
     fast fallback.
     """
+    resolved_routes = _resolve_reference_routes(
+        query,
+        key,
+        routes,
+        sparse_key_blocks=sparse_key_blocks,
+        head_keep_ratios=head_keep_ratios,
+        routing=routing,
+        block_lengths=block_lengths,
+    )
+    resolved_scale = query.shape[-1] ** -0.5 if scale is None else scale
     batch, sequence, heads, head_dim = query.shape
     query_blocks = (sequence + _BLOCK_ROWS - 1) // _BLOCK_ROWS
     query_head_major = query.transpose(1, 2)
@@ -180,14 +223,14 @@ def reference_sparse_piper_attention(  # noqa: PLR0915
         valid_tile_rows,
     )
     output = torch.empty_like(query_head_major)
-    route_head_offsets = routes.route_head_offsets.detach().cpu().tolist()
+    route_head_offsets = resolved_routes.route_head_offsets.detach().cpu().tolist()
 
     for batch_index in range(batch):
         for head in range(heads):
             kv_head = head // (heads // key.shape[2])
             for query_block in range(query_blocks):
                 key_indices, tile_indices, valid_keys = _active_indices(
-                    routes,
+                    resolved_routes,
                     batch=batch_index,
                     head=head,
                     query_block=query_block,
@@ -240,7 +283,7 @@ def reference_sparse_piper_attention(  # noqa: PLR0915
                     k_bias = (
                         (block_query.float() @ pair_rotated_centers.mT)
                         * block_query_scale[:, None]
-                        * scale
+                        * resolved_scale
                     ).repeat_interleave(_BLOCK_ROWS, dim=-1)[:, : pair_stop - pair_start]
                     integer_scores = (
                         block_query.float() @ selected_key[pair_start:pair_stop].float().mT
@@ -249,7 +292,7 @@ def reference_sparse_piper_attention(  # noqa: PLR0915
                         integer_scores
                         * block_query_scale[:, None]
                         * selected_key_scale[None, pair_start:pair_stop]
-                        * scale
+                        * resolved_scale
                         + k_bias
                     )
                     if valid_keys is not None:

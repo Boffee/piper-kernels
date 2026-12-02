@@ -1,4 +1,4 @@
-"""Sparse orchestration target selection, fallback, and fake execution contracts."""
+"""Sparse orchestration target selection, rejection, and fake execution contracts."""
 
 import sys
 from dataclasses import replace
@@ -13,13 +13,11 @@ from _accelerators import (
     forbid_triton_driver,
     mock_cuda_target,
     mock_rocm_target,
-    run_without_triton,
     sparse_piper_native_available,
 )
 from torch._subclasses.fake_tensor import FakeTensorMode
-from torch.nn.attention import SDPBackend, sdpa_kernel
 
-from piper_kernels import SparsePiperAttention
+from piper_kernels import SparsePiperAttention, sparse_piper_coarse_residual
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.attention.kernels.sparse_piper.layout import ValueFormat
 from piper_kernels.attention.sparse_piper_attention import (
@@ -49,8 +47,6 @@ from piper_kernels.attention.sparse_piper_attention import (
     ],
 )
 def test_attention_selection_uses_operand_target(monkeypatch, head_dim, backend, arch_or_cap, kind):
-    if _backend.nvidia_gluon is None or _backend.amd_gluon is None:
-        pytest.skip("requires Triton import")
     device = "cpu"
     if backend == "cuda":
         mock_cuda_target(monkeypatch, arch_or_cap)
@@ -92,10 +88,20 @@ def test_fake_dispatch_avoids_hardware_probes(monkeypatch):
         assert output.is_contiguous()
 
 
+def test_fake_cpu_dispatch_rejects_without_hardware_probes(monkeypatch):
+    forbid_device_probes(monkeypatch, "CPU fake dispatch must not inspect hardware")
+    attention = SparsePiperAttention((0.5,))
+    with (
+        forbid_triton_driver("CPU fake dispatch must not launch Triton"),
+        FakeTensorMode(),
+    ):
+        query = torch.empty(1, 128, 1, 128, device="cpu", dtype=torch.bfloat16)
+        with pytest.raises(ValueError, match="requires a supported"):
+            attention(query, query, query, sparse_key_blocks=2)
+
+
 @pytest.mark.parametrize("is_hip", [False, True])
 def test_selectors_resolve_operand_device_not_current_device(monkeypatch, is_hip):
-    if _backend.nvidia_gluon is None or _backend.amd_gluon is None:
-        pytest.skip("requires Triton import")
     operand_device = torch.device("cuda:1")
     monkeypatch.setattr(
         torch.cuda,
@@ -123,71 +129,49 @@ def test_selectors_resolve_operand_device_not_current_device(monkeypatch, is_hip
     assert all(call.args == (operand_device,) for call in probe.call_args_list)
 
 
-def test_unsupported_attention_uses_reference_without_native_preparation(monkeypatch):
-    forbid_device_probes(monkeypatch, "CPU fallback must not probe hardware")
-    torch.manual_seed(986)
+def test_cpu_attention_rejected_without_device_probes_or_triton_launch(monkeypatch):
+    forbid_device_probes(monkeypatch, "CPU rejection must not probe hardware")
     query, key, value = [torch.randn(1, 128, 1, 128, dtype=torch.bfloat16) for _ in range(3)]
-    with forbid_triton_driver("CPU sparse fallback must not launch Triton"):
-        full = SparsePiperAttention((1.0,))(query, key, value, sparse_key_blocks=2)
-        sparse = SparsePiperAttention((0.5,))(query, key, value, sparse_key_blocks=2)
-    # The math oracle avoids native BF16 CPU SDPA crashes on Windows runners.
-    with sdpa_kernel(SDPBackend.MATH):
-        sdpa = torch.nn.functional.scaled_dot_product_attention(
-            query.transpose(1, 2), key.transpose(1, 2), value.transpose(1, 2)
-        ).transpose(1, 2)
-    assert full.shape == query.shape
-    assert full.dtype == query.dtype
-    assert full.is_contiguous()
-    assert torch.isfinite(full).all()
-    assert (full.float() - sdpa.float()).norm() / sdpa.float().norm() < 0.05
-    assert sparse.shape == query.shape
-    assert sparse.dtype == query.dtype
-    assert sparse.is_contiguous()
-    assert torch.isfinite(sparse).all()
-    assert sparse.abs().max() > 0
+    with (
+        forbid_triton_driver("CPU rejection must not launch Triton"),
+        pytest.raises(ValueError, match="requires a supported"),
+    ):
+        SparsePiperAttention((0.5,))(query, key, value, sparse_key_blocks=2)
+    with forbid_triton_driver("meta dispatch must not launch Triton"):
+        meta = torch.empty(1, 128, 1, 128, device="meta", dtype=torch.bfloat16)
+        meta_out = SparsePiperAttention((0.5,))(meta, meta, meta, sparse_key_blocks=2)
+    assert meta_out.device.type == "meta"
+    assert meta_out.shape == meta.shape
+    assert meta_out.dtype == meta.dtype
 
 
-def test_public_fallback_and_coarse_residual_work_without_triton():
-    run_without_triton(
-        """
-import sys
-import torch
-from piper_kernels import SparsePiperAttention, sparse_piper_coarse_residual
-
-torch.cuda.get_device_capability = lambda *_a: (_ for _ in ()).throw(AssertionError("probe"))
-torch.cuda.get_device_properties = lambda *_a: (_ for _ in ()).throw(AssertionError("probe"))
-query = torch.zeros(1, 128, 1, 128, dtype=torch.bfloat16)
-assert torch.equal(SparsePiperAttention((0.5,))(query, query, query, sparse_key_blocks=2), query)
-assert torch.equal(
-    sparse_piper_coarse_residual(
-        query, query, query, query, routing="mean", coarse_scale=128**-0.5
-    ),
-    query,
-)
-assert not any(name == "triton" or name.startswith("triton.") for name in sys.modules)
-"""
-    )
+def test_coarse_residual_runs_on_cpu_without_device_probes(monkeypatch):
+    forbid_device_probes(monkeypatch, "CPU coarse residual must not probe hardware")
+    query = torch.zeros(1, 128, 1, 128, dtype=torch.bfloat16)
+    with forbid_triton_driver("CPU coarse residual must not launch Triton"):
+        out = sparse_piper_coarse_residual(
+            query, query, query, query, routing="mean", coarse_scale=128**-0.5
+        )
+    assert torch.equal(out, query)
 
 
 @pytest.mark.gpu
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA or ROCm")
 @pytest.mark.parametrize("routing", ["mean", "minmax"])
 @pytest.mark.parametrize("sequence_length", [128, 193, 320])
-def test_unsupported_gpu_retains_portable_attention(routing, sequence_length):
+def test_unsupported_gpu_rejects_attention_without_triton_launch(routing, sequence_length):
     if sparse_piper_native_available():
         pytest.skip("this test exercises devices without a native sparse-attention backend")
-    torch.manual_seed(987)
-    operands = [torch.randn(1, sequence_length, 1, 128, dtype=torch.bfloat16) for _ in range(3)]
-    device_operands = [operand.to("cuda") for operand in operands]
+    operands = [
+        torch.randn(1, sequence_length, 1, 128, device="cuda", dtype=torch.bfloat16)
+        for _ in range(3)
+    ]
     attention = SparsePiperAttention((0.5,), routing=routing)
-    expected = attention(*operands, sparse_key_blocks=2, sparse_query_blocks=1)
-    with forbid_triton_driver("unsupported GPU fallback must not launch Triton"):
-        actual = attention(*device_operands, sparse_key_blocks=2, sparse_query_blocks=1)
-    assert actual.device == device_operands[0].device
-    assert actual.is_contiguous()
-    assert torch.isfinite(actual).all()
-    error = (actual.cpu().float() - expected.float()).norm() / expected.float().norm()
-    assert error < 0.02
+    with (
+        forbid_triton_driver("unsupported GPU rejection must not launch Triton"),
+        pytest.raises(ValueError, match="requires a supported"),
+    ):
+        attention(*operands, sparse_key_blocks=2, sparse_query_blocks=1)
 
 
 def test_empty_sparse_key_and_non_divisible_gqa_rejected_without_launch():
@@ -249,7 +233,6 @@ def _prepared_attention(
     )
 
 
-@pytest.mark.skipif(_backend._score_backend is None, reason="requires Triton import")
 @pytest.mark.parametrize(
     ("target", "supported"),
     [
@@ -264,7 +247,6 @@ def _prepared_attention(
     ],
 )
 def test_score_selection_is_independent_and_uses_operand_target(target, supported):
-    assert _backend._score_backend is not None
     summary = torch.empty(1, 2, 32, 128)
     selected = _backend.select_minmax_scores(summary, summary, summary, target=target)
     if not supported:
@@ -283,14 +265,12 @@ def test_score_selection_is_independent_and_uses_operand_target(target, supporte
         assert 128 % schedule.block_k == 0
 
 
-@pytest.mark.skipif(_backend._score_backend is None, reason="requires Triton import")
 @pytest.mark.parametrize(
     "target",
     [AcceleratorTarget("hip", "gfx1201"), AcceleratorTarget("cuda", "sm120")],
 )
 @pytest.mark.parametrize("query_heads_per_kv_head", [1, 3])
 def test_score_selection_accepts_large_query_chunks(target, query_heads_per_kv_head):
-    assert _backend._score_backend is not None
     primary = torch.empty(1, 2, 17, 128)
     block_ms = []
     for query_blocks in (1, 32, 65, 128, 384, 385):
@@ -306,10 +286,6 @@ def test_score_selection_accepts_large_query_chunks(target, query_heads_per_kv_h
     assert block_ms[-1] > block_ms[0]
 
 
-@pytest.mark.skipif(
-    _backend._route_backend is None or _backend._summary_backend is None,
-    reason="requires Triton import",
-)
 @pytest.mark.parametrize(
     ("target", "routes_supported", "summaries_supported"),
     [
@@ -330,8 +306,6 @@ def test_score_selection_accepts_large_query_chunks(target, query_heads_per_kv_h
 def test_auxiliary_selection_is_independent_of_attention(
     target, routes_supported, summaries_supported, dtype
 ):
-    assert _backend._route_backend is not None
-    assert _backend._summary_backend is not None
     query = torch.empty(1, 1, 128, 128, dtype=dtype)
     routes = torch.empty(1, 2, 1, dtype=torch.uint16)
     assert _backend.select_route_selector(routes, target=target) is (
@@ -342,10 +316,6 @@ def test_auxiliary_selection_is_independent_of_attention(
     )
 
 
-@pytest.mark.skipif(
-    _backend.preparation is None or _backend._summary_backend is None,
-    reason="requires Triton import",
-)
 def test_fused_operand_preparation_follows_summary_support():
     sm89 = AcceleratorTarget("cuda", "sm89")
     query = torch.empty(1, 1, 128, 128, dtype=torch.bfloat16)
@@ -362,7 +332,6 @@ def test_fused_operand_preparation_follows_summary_support():
     )
 
 
-@pytest.mark.skipif(_backend.preparation is None, reason="requires Triton import")
 def test_mean_pool_routing_keeps_the_separate_summary_pass():
     """Only min/max summaries reduce order-independently, so only they may fuse."""
     sm89 = AcceleratorTarget("cuda", "sm89")
@@ -379,7 +348,6 @@ def test_mean_pool_routing_keeps_the_separate_summary_pass():
     )
 
 
-@pytest.mark.skipif(_backend._score_backend is None, reason="requires Triton import")
 @pytest.mark.parametrize(
     "invalid",
     [
@@ -419,7 +387,6 @@ def test_score_selection_rejects_unsupported_shapes(monkeypatch, invalid):
         assert _backend.select_minmax_scores(query, primary, auxiliary) is None
 
 
-@pytest.mark.skipif(_backend._score_backend is None, reason="requires Triton import")
 @pytest.mark.parametrize("invalid", ["dtype", "query_stride", "key_stride", "device"])
 def test_score_selection_rejects_unsupported_storage(monkeypatch, invalid):
     mock_cuda_target(monkeypatch, (12, 0))
@@ -440,7 +407,6 @@ def test_score_selection_rejects_unsupported_storage(monkeypatch, invalid):
         assert _backend.select_minmax_scores(query, primary, auxiliary) is None
 
 
-@pytest.mark.skipif(_backend._score_backend is None, reason="requires Triton import")
 @pytest.mark.parametrize("operand", [0, 1, 2], ids=["query", "primary", "auxiliary"])
 def test_score_selection_preserves_autograd(monkeypatch, operand):
     mock_cuda_target(monkeypatch, (12, 0))
@@ -454,7 +420,6 @@ def test_score_selection_preserves_autograd(monkeypatch, operand):
             assert _backend.select_minmax_scores(*operands) is None
 
 
-@pytest.mark.skipif(_backend._summary_backend is None, reason="requires Triton import")
 @pytest.mark.parametrize(
     "invalid", ["dtype", "width", "stride", "key_dtype", "device", "noncontiguous_block_lengths"]
 )
@@ -480,7 +445,6 @@ def test_summary_selection_preserves_tensor_constraints(monkeypatch, invalid):
         assert _backend.select_sequence_summaries(query, key, block_lengths) is None
 
 
-@pytest.mark.skipif(_backend._summary_backend is None, reason="requires Triton import")
 @pytest.mark.parametrize("grad_operand", ["query", "key"])
 def test_summary_selection_preserves_autograd(monkeypatch, grad_operand):
     mock_cuda_target(monkeypatch, (12, 0))
@@ -575,9 +539,6 @@ def test_quantized_unsupported_backend_rejects_before_allocating_routes(monkeypa
         _quantized_dispatch._prepare_quantized_sparse_piper_context(**arguments)
 
 
-@pytest.mark.skipif(
-    _backend.nvidia_gluon is None or _backend.amd_gluon is None, reason="requires Triton import"
-)
 @pytest.mark.parametrize("value_format", list(ValueFormat))
 @pytest.mark.parametrize("defect", [None, "shape", "dtype", "strides"])
 def test_context_requires_the_consumers_value_storage(monkeypatch, value_format, defect):
@@ -638,7 +599,6 @@ def test_context_requires_the_consumers_value_storage(monkeypatch, value_format,
             assert bound.context.value_format is value_format
 
 
-@pytest.mark.skipif(_backend.nvidia_gluon is None, reason="requires Triton import")
 @pytest.mark.parametrize(
     ("defect", "message"),
     [
@@ -678,9 +638,6 @@ def test_context_rejects_invalid_storage_before_binding(monkeypatch, defect, mes
             )
 
 
-@pytest.mark.skipif(
-    _backend.nvidia_gluon is None or _backend.amd_gluon is None, reason="requires Triton import"
-)
 def test_backend_rejects_mismatched_producer_format_before_binding(monkeypatch):
     mock_cuda_target(monkeypatch, (12, 0))
     with FakeTensorMode():
@@ -692,11 +649,9 @@ def test_backend_rejects_mismatched_producer_format_before_binding(monkeypatch):
             nvidia_backend.bind_context(amd_context)
 
 
-@pytest.mark.skipif(_backend.nvidia_gluon is None, reason="requires Triton import")
 @pytest.mark.parametrize("binder", ["bind_tma_context", "bind_async_copy_context"])
 def test_nvidia_rejects_d128_empty_routes_before_device_execution(monkeypatch, binder):
     native = _backend.nvidia_gluon
-    assert native is not None
     with FakeTensorMode():
         prepared = _prepared_attention(128, 0, device="cuda:0")
         output = torch.empty(1, 1, 128, 128, device="cuda:0", dtype=torch.bfloat16)
@@ -707,14 +662,12 @@ def test_nvidia_rejects_d128_empty_routes_before_device_execution(monkeypatch, b
     enter_device.assert_not_called()
 
 
-@pytest.mark.skipif(_backend.nvidia_gluon is None, reason="requires Triton import")
 @pytest.mark.parametrize("operand", ["query", "key", "value"])
 @pytest.mark.parametrize("defect", ["noncontiguous", "misaligned"])
 def test_async_copy_rejects_uncopyable_storage_before_device_execution(
     monkeypatch, operand, defect
 ):
     native = _backend.nvidia_gluon
-    assert native is not None
     prepared = _prepared_attention(128, 2)
     tensor = {
         "query": prepared.query.data,
@@ -746,11 +699,9 @@ def test_async_copy_rejects_uncopyable_storage_before_device_execution(
     enter_device.assert_not_called()
 
 
-@pytest.mark.skipif(_backend.amd_gluon is None, reason="requires Triton import")
 @pytest.mark.parametrize("head_dim", [64, 128])
 def test_amd_rejects_unsupported_context_before_parameters_or_launch(monkeypatch, head_dim):
     native = _backend.amd_gluon
-    assert native is not None
     with FakeTensorMode():
         prepared = _prepared_attention(head_dim, 0, device="cuda:0")
         output = torch.empty(1, 1, 128, head_dim, device="cuda:0", dtype=torch.bfloat16)

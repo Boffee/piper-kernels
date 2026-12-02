@@ -11,7 +11,6 @@ from _accelerators import (
     forbid_triton_driver,
     mock_cuda_target,
     mock_rocm_target,
-    run_without_triton,
 )
 from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.utils._python_dispatch import TorchDispatchMode
@@ -19,16 +18,8 @@ from torch.utils._python_dispatch import TorchDispatchMode
 from piper_kernels import kv_chunk_storage_specs, piper_attention
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.attention.piper_attention import _backend, _validation
-from piper_kernels.attention.piper_attention.reference import reference_piper_attention
-
-try:
-    from piper_kernels.attention.piper_attention._amd import gluon as _amd_gluon
-    from piper_kernels.attention.piper_attention._nvidia import triton as _nvidia_triton
-except ModuleNotFoundError as error:
-    if error.name != "triton":
-        raise
-    _amd_gluon = None
-    _nvidia_triton = None
+from piper_kernels.attention.piper_attention._amd import gluon as _amd_gluon
+from piper_kernels.attention.piper_attention._nvidia import triton as _nvidia_triton
 
 
 class _CustomOpRecorder(TorchDispatchMode):
@@ -40,7 +31,7 @@ class _CustomOpRecorder(TorchDispatchMode):
         return func(*args, **(kwargs or {}))
 
 
-def _run_fake_piper_attention() -> bool:
+def _assert_fake_cuda_emits_custom_op() -> None:
     with (
         forbid_triton_driver("fake dispatch must not launch Triton"),
         FakeTensorMode(),
@@ -51,7 +42,7 @@ def _run_fake_piper_attention() -> bool:
         assert output.shape == query.shape
         assert output.dtype == query.dtype
         assert output.device == query.device
-    return torch.ops.piper_kernels.piper_attention.default not in recorder.ops
+    assert torch.ops.piper_kernels.piper_attention.default in recorder.ops
 
 
 @pytest.mark.parametrize("architecture", ["gfx1200", "gfx1201", "gfx942", "gfx1100", "sm120", None])
@@ -63,9 +54,6 @@ def test_amd_target_gate(monkeypatch, architecture, platform):
     expected_native = platform in ("linux", "win32") and architecture in ("gfx1200", "gfx1201")
     assert _backend.supports_amd_target(target) is expected_native
     assert _backend.select_backend(target) is (_backend.amd_attention if expected_native else None)
-    if _amd_gluon is not None:
-        used_fallback = _run_fake_piper_attention()
-        assert used_fallback is (not expected_native)
 
 
 @pytest.mark.parametrize(
@@ -89,45 +77,51 @@ def test_nvidia_target_gate(
     assert _backend.select_backend(target) is (
         _backend.nvidia_attention if expected_native else None
     )
-    if _nvidia_triton is not None:
-        used_fallback = _run_fake_piper_attention()
-        assert used_fallback is (not expected_native)
     specs = kv_chunk_storage_specs(1, 2, 64, device=architecture)
     assert specs["key_scale"][0] == (1, 2, expected_key_scales)
 
 
-@pytest.mark.parametrize("backend", ["cpu", "meta"])
-def test_non_gpu_targets_retain_fallback(backend):
-    if backend == "cpu":
-        torch.manual_seed(7)
-        query, key, value = [
-            torch.randn(1, 2, 8, 64, device="cpu", dtype=torch.bfloat16) for _ in range(3)
-        ]
-    else:
-        query = key = value = torch.empty(1, 2, 8, 64, device="meta", dtype=torch.bfloat16)
+def test_cpu_rejected_and_meta_supported(monkeypatch):
+    forbid_device_probes(monkeypatch, "CPU/meta execution must not inspect hardware")
+    torch.manual_seed(7)
+    cpu_q, cpu_k, cpu_v = [
+        torch.randn(1, 2, 8, 64, device="cpu", dtype=torch.bfloat16) for _ in range(3)
+    ]
     with (
-        forbid_triton_driver("non-GPU execution must not launch Triton"),
+        forbid_triton_driver("CPU rejection must not launch Triton"),
+        pytest.raises(ValueError, match="requires a supported"),
+    ):
+        piper_attention(cpu_q, cpu_k, cpu_v)
+
+    meta_q = torch.empty(1, 2, 8, 64, device="meta", dtype=torch.bfloat16)
+    with (
+        forbid_triton_driver("meta execution must not launch Triton"),
         _CustomOpRecorder() as rec,
     ):
-        output = piper_attention(query, key, value)
-    assert torch.ops.piper_kernels.piper_attention.default not in rec.ops
-    assert output.shape == query.shape
-    assert output.dtype == query.dtype
-    assert output.device == query.device
-    if backend == "cpu":
-        assert torch.equal(
-            output,
-            reference_piper_attention(query, key, value, 64**-0.5, False),
-        )
+        output = piper_attention(meta_q, meta_q, meta_q)
+    assert torch.ops.piper_kernels.piper_attention.default in rec.ops
+    assert output.shape == meta_q.shape
+    assert output.dtype == meta_q.dtype
+    assert output.device == meta_q.device
 
 
 def test_fake_execution_and_empty_batch_do_not_launch_backend(monkeypatch):
     forbid_device_probes(monkeypatch, "fake execution must not inspect hardware")
     with forbid_triton_driver("fake execution must not launch kernels"):
+        _assert_fake_cuda_emits_custom_op()
+
+        meta_empty = torch.empty(0, 6, 65, 64, device="meta", dtype=torch.bfloat16)
+        assert piper_attention(meta_empty, meta_empty, meta_empty).shape == meta_empty.shape
+
         cpu_empty = torch.empty(0, 6, 65, 64, dtype=torch.bfloat16)
-        assert piper_attention(cpu_empty, cpu_empty, cpu_empty).shape == cpu_empty.shape
+        with pytest.raises(ValueError, match="requires a supported"):
+            piper_attention(cpu_empty, cpu_empty, cpu_empty)
 
         with FakeTensorMode():
+            cpu_fake = torch.empty(1, 2, 16, 64, device="cpu", dtype=torch.bfloat16)
+            with pytest.raises(ValueError, match="requires a supported"):
+                piper_attention(cpu_fake, cpu_fake, cpu_fake)
+
             query = torch.empty(2, 193, 6, 128, device="cuda:0", dtype=torch.bfloat16).transpose(
                 1, 2
             )
@@ -148,23 +142,17 @@ def test_fake_execution_and_empty_batch_do_not_launch_backend(monkeypatch):
             assert empty_out.shape == empty.shape
 
 
-def test_dense_cpu_fallback_remains_usable_without_triton():
-    run_without_triton(
-        """
-import sys
-import torch
-from piper_kernels import piper_attention
+def test_direct_custom_op_rejects_cpu_and_unsupported_gpu(monkeypatch):
+    cpu_q = torch.zeros(1, 3, 5, 64, dtype=torch.float16)
+    cpu_k = torch.zeros(1, 1, 7, 64, dtype=cpu_q.dtype)
+    with (
+        forbid_triton_driver("CPU custom op rejection must not launch Triton"),
+        pytest.raises(ValueError, match="requires a supported"),
+    ):
+        torch.ops.piper_kernels.piper_attention.default(cpu_q, cpu_k, cpu_k, 64**-0.5, False)
 
-cpu_query = torch.zeros(1, 3, 5, 64, dtype=torch.float16)
-cpu_key = torch.zeros(1, 1, 7, 64, dtype=cpu_query.dtype)
-assert torch.equal(piper_attention(cpu_query, cpu_key, cpu_key), cpu_query)
-
-meta_query = torch.empty(1, 3, 5, 64, device="meta", dtype=torch.float16)
-meta_key = torch.empty(1, 1, 7, 64, device="meta", dtype=torch.float16)
-assert piper_attention(meta_query, meta_key, meta_key).shape == meta_query.shape
-assert not any(name == "triton" or name.startswith("triton.") for name in sys.modules)
-"""
-    )
+    mock_cuda_target(monkeypatch, (7, 5))
+    assert _backend.select_backend(AcceleratorTarget("cuda", "sm75")) is None
 
 
 def _fake_prepared_operands(*, block_m: int | None, query_length: int = 193, key_length: int = 257):

@@ -8,7 +8,6 @@ without retaining a second full output or constructing quadratic FP references.
 
 from __future__ import annotations
 
-import importlib.util
 import uuid
 from functools import partial
 from typing import TYPE_CHECKING, Any, cast
@@ -329,8 +328,6 @@ class CaptureFusion(CustomInferenceAwareGraphPass):
 def _unsupported_reason(case: PipelineCase, device: torch.device) -> str | None:  # noqa: PLR0911
     if device.type != "cuda" or not torch.cuda.is_available():
         return "requires native projection and attention backends on a supported accelerator"
-    if importlib.util.find_spec("triton") is None:
-        return "native pipeline requires Triton"
     if case.dtype not in ("float16", "bfloat16"):
         return "pipeline projections require FP16 or BF16"
     if case.head_dim not in (64, 128) or case.width % _GROUP_SIZE:
