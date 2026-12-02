@@ -144,7 +144,7 @@ jobs:
         run: uv python install 3.14
 
       - name: Install Windows test environment
-        run: uv sync --locked --no-dev --group test --extra triton
+        run: uv sync --locked --no-dev --group test
 
       - name: Verify Windows Triton selection
         run: >-

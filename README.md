@@ -12,33 +12,36 @@ for its model runtime.
 
 ## Installation
 
-Requires Python 3.14 or newer and PyTorch 2.15 or newer.
+Requires Python 3.14 or newer, PyTorch 2.15 or newer, and Triton 3.9.
 
 ```bash
 pip install piper-kernels
 ```
 
-The base package requires only PyTorch and includes all quantized weight formats
-(ConvRot INT8, ConvRot Trellis, and storage-only GGUF). An optional extra provides
-Windows Triton support:
+The package includes all quantized weight formats (ConvRot INT8, ConvRot Trellis,
+and storage-only GGUF) and requires Triton unconditionally:
 
-| Extra | Use |
-|---|---|
-| `triton` | Optimized GPU backends |
+- **Linux:** install the CUDA or ROCm PyTorch build and its matching Triton 3.9
+  package first (`triton` on CUDA or `pytorch-triton-rocm` on ROCm).
+- **64-bit Windows:** `pip install piper-kernels` installs Triton 3.9 automatically
+  through [`triton-windows`](https://github.com/triton-lang/triton-windows).
+  Execution needs Windows 10 or 11, a supported GPU with a current driver, and
+  the Visual C++ Redistributable for Visual Studio 2015–2022. For NVIDIA,
+  `triton-windows` bundles the CUDA toolchain and TinyCC; no separate CUDA toolkit
+  or Visual Studio installation is needed. For AMD, use
+  [TheRock's ROCm PyTorch build](https://github.com/ROCm/TheRock/blob/main/RELEASES.md)
+  and its matching GPU device packages; see
+  [AMD validation coverage](docs/environments.md#rocm).
 
-For example, install `"piper-kernels[triton]"` on Windows or `piper-kernels` on Linux.
-On Linux, install the CUDA or ROCm PyTorch build and its matching Triton first; the
-extra does not install Linux Triton.
-
-On 64-bit Windows, the `triton` extra selects Triton 3.9 through
-[`triton-windows`](https://github.com/triton-lang/triton-windows). Optimized
-execution needs Windows 10 or 11, a supported GPU with a current driver, and
-the Visual C++ Redistributable for Visual Studio 2015–2022. For NVIDIA,
-`triton-windows` bundles the CUDA toolchain and TinyCC; no separate CUDA toolkit
-or Visual Studio installation is needed. For AMD, use
-[TheRock's ROCm PyTorch build](https://github.com/ROCm/TheRock/blob/main/RELEASES.md)
-and its matching GPU device packages; see
-[AMD validation coverage](docs/environments.md#rocm).
+Quantized compute operators (`linear`, `ffn`, `moe`, `conv3d`, in-place weight
+updates) and Triton recurrent kernels (`causal_conv1d`, `gated_delta_net`,
+`rms_norm`, `softplus_decay_gates`) require a supported CUDA or ROCm GPU and raise
+`ValueError` on CPU or unsupported GPUs before mutating caller-owned outputs or
+state. CPU support is retained for weight construction/storage/offload
+(`from_hp`, `from_quantized`, `from_storage`, `as_storage`, `dequantize`,
+sharding, row-slice planning, pinning), row-only quantized `F.embedding` lookups
+(including `mmap` host tables), plain dense `torch.Tensor` linear/FFN calls,
+`meta`/`FakeTensorMode` tracing, and `reference.py` parity oracles.
 
 ## Quick start
 

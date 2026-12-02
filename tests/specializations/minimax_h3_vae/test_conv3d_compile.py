@@ -64,18 +64,24 @@ class _Block(torch.nn.Module):
 
 def _args(padding="reflect_right", device="cpu"):
     size = 2 if padding == "reflect_right" else 4
+    alloc = torch.empty if device == "meta" else torch.randn
     return (
-        torch.randn(2, 64, 3, 4, 4, device=device, dtype=torch.float16),
-        torch.randn(2, 64, 3, size, size, device=device, dtype=torch.float16),
+        alloc(2, 64, 3, 4, 4, device=device, dtype=torch.float16),
+        alloc(2, 64, 3, size, size, device=device, dtype=torch.float16),
     )
+
+
+def _export_device() -> str:
+    return "cuda" if torch.cuda.is_available() else "meta"
 
 
 @pytest.mark.parametrize("static", [False, True])
 @pytest.mark.parametrize("padding", ["reflect", "reflect_right"])
 @pytest.mark.parametrize("standard", [False, True])
 def test_export_fuses_framewise_norm_silu_padding_and_residual(padding, standard, static):
-    block = _Block(padding=padding, standard=standard)
-    args = _args(padding)
+    device = _export_device()
+    block = _Block(padding=padding, standard=standard).to(device=device)
+    args = _args(padding, device=device)
     with torch.no_grad():
         graph_module = torch._dynamo.export(block, assume_static_by_default=static)(
             *args
@@ -88,26 +94,28 @@ def test_export_fuses_framewise_norm_silu_padding_and_residual(padding, standard
         assert functional.group_norm not in targets
         assert functional.silu not in targets
         assert torch._C._nn.pad not in targets
-        actual = graph_module(*args)
-        expected = group_norm_silu_conv3d(
-            args[0],
-            block.norm.weight,
-            block.norm.bias,
-            8,
-            1e-6,
-            block.conv.weight,
-            stride=block.conv.stride,
-            padding=padding,
-            residual=args[1],
-        )
-    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+        if device == "cuda":
+            actual = graph_module(*args)
+            expected = group_norm_silu_conv3d(
+                args[0],
+                block.norm.weight,
+                block.norm.bias,
+                8,
+                1e-6,
+                block.conv.weight,
+                stride=block.conv.stride,
+                padding=padding,
+                residual=args[1],
+            )
+            torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
 
 @pytest.mark.parametrize("static", [False, True])
 @pytest.mark.parametrize("options", [{"framewise": False}, {"shared": True}])
 def test_pass_preserves_temporal_group_norm_and_shared_activation(options, static):
-    block = _Block(**options)
-    args = _args()
+    device = _export_device()
+    block = _Block(**options).to(device=device)
+    args = _args(device=device)
     with torch.no_grad():
         graph_module = torch._dynamo.export(block, assume_static_by_default=static)(
             *args
@@ -120,8 +128,10 @@ def test_pass_preserves_temporal_group_norm_and_shared_activation(options, stati
 
 
 def test_pass_does_not_rewrite_with_gradients_enabled():
-    block = _Block()
-    graph_module = torch._dynamo.export(block, assume_static_by_default=True)(*_args()).graph_module
+    block = _Block().to(device="meta")
+    graph_module = torch._dynamo.export(block, assume_static_by_default=True)(
+        *_args(device="meta")
+    ).graph_module
     original = str(graph_module.graph)
     _H3_PRE_GRAD_PASS(graph_module.graph)
     assert str(graph_module.graph) == original
@@ -130,7 +140,6 @@ def test_pass_does_not_rewrite_with_gradients_enabled():
 @pytest.mark.parametrize(
     "device",
     [
-        "cpu",
         pytest.param(
             "cuda",
             marks=[
@@ -234,7 +243,6 @@ def test_encoder_and_decoder_options_are_independent_and_composable():
 @pytest.mark.parametrize(
     "device",
     [
-        "cpu",
         pytest.param(
             "cuda",
             marks=[
@@ -301,8 +309,9 @@ def test_dynamic_fusions_reuse_graphs_across_shapes_and_strides(device, tile_vie
 
 @pytest.mark.parametrize("static", [False, True])
 def test_residual_broadcast_stays_outside_fused_convolution(static):
-    block = _Block()
-    x, residual = _args()
+    device = _export_device()
+    block = _Block().to(device=device)
+    x, residual = _args(device=device)
     residual = residual[:, :, :, :1, :1]
     with torch.no_grad():
         gm = torch._dynamo.export(block, assume_static_by_default=static)(x, residual).graph_module
@@ -310,20 +319,21 @@ def test_residual_broadcast_stays_outside_fused_convolution(static):
         gm.recompile()
         fused = next(node for node in gm.graph.nodes if node.target == _FUSED)
         assert fused.args[-1] is None
-        expected = (
-            group_norm_silu_conv3d(
-                x,
-                block.norm.weight,
-                block.norm.bias,
-                8,
-                1e-6,
-                block.conv.weight,
-                stride=block.conv.stride,
-                padding="reflect_right",
+        if device == "cuda":
+            expected = (
+                group_norm_silu_conv3d(
+                    x,
+                    block.norm.weight,
+                    block.norm.bias,
+                    8,
+                    1e-6,
+                    block.conv.weight,
+                    stride=block.conv.stride,
+                    padding="reflect_right",
+                )
+                + residual
             )
-            + residual
-        )
-        torch.testing.assert_close(gm(x, residual), expected, atol=0, rtol=0)
+            torch.testing.assert_close(gm(x, residual), expected, atol=0, rtol=0)
 
 
 class _FunctionalBlock(torch.nn.Module):
@@ -413,8 +423,11 @@ def test_schema_bound_fuses_positional_and_keyword_norm_and_residual(
     residual_call: str,
     silu_call: str,
 ) -> None:
-    block = _FunctionalBlock(norm_call=norm_call, residual_call=residual_call, silu_call=silu_call)
-    x, residual = _args()
+    device = _export_device()
+    block = _FunctionalBlock(
+        norm_call=norm_call, residual_call=residual_call, silu_call=silu_call
+    ).to(device=device)
+    x, residual = _args(device=device)
     with torch.no_grad():
         gm = torch._dynamo.export(block, assume_static_by_default=False)(x, residual).graph_module
         _H3_PRE_GRAD_PASS(gm.graph)
@@ -425,23 +438,27 @@ def test_schema_bound_fuses_positional_and_keyword_norm_and_residual(
         assert functional.group_norm not in targets
         assert functional.silu not in targets
         assert torch.add not in targets
-        expected = group_norm_silu_conv3d(
-            x,
-            block.norm_weight,
-            block.norm_bias,
-            8,
-            expected_eps,
-            block.conv.weight,
-            stride=block.conv.stride,
-            padding="reflect_right",
-            residual=residual,
-        )
-        torch.testing.assert_close(gm(x, residual), expected, atol=0, rtol=0)
+        if device == "cuda":
+            expected = group_norm_silu_conv3d(
+                x,
+                block.norm_weight,
+                block.norm_bias,
+                8,
+                expected_eps,
+                block.conv.weight,
+                stride=block.conv.stride,
+                padding="reflect_right",
+                residual=residual,
+            )
+            torch.testing.assert_close(gm(x, residual), expected, atol=0, rtol=0)
 
 
 def test_keyword_conv_node_fuses_norm_and_residual() -> None:
-    block = _FunctionalBlock(norm_call="keyword", residual_call="torch_add_keyword")
-    x, residual = _args()
+    device = _export_device()
+    block = _FunctionalBlock(norm_call="keyword", residual_call="torch_add_keyword").to(
+        device=device
+    )
+    x, residual = _args(device=device)
     with torch.no_grad():
         gm = torch._dynamo.export(block, assume_static_by_default=True)(x, residual).graph_module
         conv_node = next(node for node in gm.graph.nodes if node.target == _CONV)
@@ -463,18 +480,19 @@ def test_keyword_conv_node_fuses_norm_and_residual() -> None:
         assert _CONV not in targets
         assert functional.group_norm not in targets
         assert torch.add not in targets
-        expected = group_norm_silu_conv3d(
-            x,
-            block.norm_weight,
-            block.norm_bias,
-            8,
-            1e-6,
-            block.conv.weight,
-            stride=block.conv.stride,
-            padding="reflect_right",
-            residual=residual,
-        )
-        torch.testing.assert_close(gm(x, residual), expected, atol=0, rtol=0)
+        if device == "cuda":
+            expected = group_norm_silu_conv3d(
+                x,
+                block.norm_weight,
+                block.norm_bias,
+                8,
+                1e-6,
+                block.conv.weight,
+                stride=block.conv.stride,
+                padding="reflect_right",
+                residual=residual,
+            )
+            torch.testing.assert_close(gm(x, residual), expected, atol=0, rtol=0)
 
 
 @pytest.mark.parametrize(
@@ -492,8 +510,11 @@ def test_non_fusable_norm_silu_or_scaled_residual_stays_separate(
     expect_fused_norm: bool,
     expect_fused_residual: bool,
 ) -> None:
-    block = _FunctionalBlock(norm_call=norm_call, residual_call=residual_call, silu_call=silu_call)
-    x, residual = _args()
+    device = _export_device()
+    block = _FunctionalBlock(
+        norm_call=norm_call, residual_call=residual_call, silu_call=silu_call
+    ).to(device=device)
+    x, residual = _args(device=device)
     with torch.no_grad():
         gm = torch._dynamo.export(block, assume_static_by_default=True)(x, residual).graph_module
         _H3_PRE_GRAD_PASS(gm.graph)
@@ -504,46 +525,47 @@ def test_non_fusable_norm_silu_or_scaled_residual_stays_separate(
         assert (_CONV in targets) is (not expect_fused_norm)
         conv_or_fused = next(node for node in gm.graph.nodes if node.target in (_CONV, _FUSED))
         assert (conv_or_fused.args[-1] is not None) is expect_fused_residual
-        if expect_fused_norm:
-            expected = torch.add(
-                group_norm_silu_conv3d(
-                    x,
-                    block.norm_weight,
-                    block.norm_bias,
-                    8,
-                    1e-6,
+        if device == "cuda":
+            if expect_fused_norm:
+                expected = torch.add(
+                    group_norm_silu_conv3d(
+                        x,
+                        block.norm_weight,
+                        block.norm_bias,
+                        8,
+                        1e-6,
+                        block.conv.weight,
+                        stride=block.conv.stride,
+                        padding="reflect_right",
+                    ),
+                    residual,
+                    alpha=2.0,
+                )
+            else:
+                batch, channels, frames, height, width = x.shape
+                folded = (
+                    x.permute(0, 2, 1, 3, 4)
+                    .contiguous()
+                    .view(batch * frames, channels, 1, height, width)
+                )
+                normed = (
+                    functional.group_norm(folded, 8, eps=1e-6)
+                    if norm_call == "no_affine"
+                    else functional.group_norm(
+                        folded, 8, weight=block.norm_weight, bias=block.norm_bias, eps=1e-6
+                    )
+                )
+                activated = functional.silu(
+                    normed.view(batch, frames, channels, height, width)
+                    .permute(0, 2, 1, 3, 4)
+                    .contiguous(),
+                    inplace=silu_call == "inplace",
+                )
+                expected = conv3d(
+                    activated,
                     block.conv.weight,
                     stride=block.conv.stride,
                     padding="reflect_right",
-                ),
-                residual,
-                alpha=2.0,
-            )
-        else:
-            batch, channels, frames, height, width = x.shape
-            folded = (
-                x.permute(0, 2, 1, 3, 4)
-                .contiguous()
-                .view(batch * frames, channels, 1, height, width)
-            )
-            normed = (
-                functional.group_norm(folded, 8, eps=1e-6)
-                if norm_call == "no_affine"
-                else functional.group_norm(
-                    folded, 8, weight=block.norm_weight, bias=block.norm_bias, eps=1e-6
+                    residual=residual,
                 )
-            )
-            activated = functional.silu(
-                normed.view(batch, frames, channels, height, width)
-                .permute(0, 2, 1, 3, 4)
-                .contiguous(),
-                inplace=silu_call == "inplace",
-            )
-            expected = conv3d(
-                activated,
-                block.conv.weight,
-                stride=block.conv.stride,
-                padding="reflect_right",
-                residual=residual,
-            )
-        torch.testing.assert_close(gm(x, residual), expected, atol=0, rtol=0)
+            torch.testing.assert_close(gm(x, residual), expected, atol=0, rtol=0)

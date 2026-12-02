@@ -901,23 +901,12 @@ def linear_prepared(
         AcceleratorTarget.from_device(input_qdata.device) if target is None else target
     )
     int8_backend = convrot_int8_backend.select_linear_backend(input_qdata, target=resolved_target)
-    if int8_backend is not None:
-        return _linear_w8a8_prepared(
-            input_qdata,
-            input_scale,
-            bitstreams,
-            block_scales,
-            scale,
-            row_offsets,
-            bias,
-            block_size,
-            logical_dtype,
-            int8_backend=int8_backend,
-            target=resolved_target,
+    if int8_backend is None:
+        raise ValueError(
+            "Prepared INT8 ConvRot Trellis linear requires a supported ConvRot INT8 GPU backend, "
+            f"got {input_qdata.device}"
         )
-    from . import reference  # noqa: PLC0415
-
-    return reference.linear_w8a8_prepared(
+    return _linear_w8a8_prepared(
         input_qdata,
         input_scale,
         bitstreams,
@@ -927,6 +916,8 @@ def linear_prepared(
         bias,
         block_size,
         logical_dtype,
+        int8_backend=int8_backend,
+        target=resolved_target,
     )
 
 

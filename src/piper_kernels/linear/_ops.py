@@ -387,12 +387,7 @@ def _try_fused_convrot_int8_norm(
             triton_ok = False
     if not (triton_ok and (is_compiling or runtime.supports_device(input.device))):
         return None
-    try:
-        from piper_kernels.weights.convrot.int8 import triton as int8_triton  # noqa: PLC0415
-    except ModuleNotFoundError as error:
-        if error.name != "triton":
-            raise
-        return None
+    from piper_kernels.weights.convrot.int8 import triton as int8_triton  # noqa: PLC0415
 
     inp = torch.resolve_neg(torch.resolve_conj(input)) if is_compiling else input
     n_weight = (
@@ -452,6 +447,11 @@ def _prepare_convrot_int8(
     up_first: bool = False,
     norm_spec: _NormSpec | None = None,
 ) -> PreparedInput:
+    if input.device.type not in ("cuda", "meta"):
+        raise ValueError(
+            "ConvRot INT8 input preparation requires a supported CUDA or ROCm GPU, "
+            f"got {input.device}"
+        )
     if norm_spec is not None:
         rows = math.prod(leading_shape)
         if (
@@ -517,7 +517,7 @@ def _prepare_moe_convrot_rotated(
     norm_spec: _NormSpec | None,
 ) -> PreparedInput:
     hidden_size = weights.hidden_size
-    if is_empty:
+    if is_empty or input.device.type == "meta":
         return PreparedInput(
             format="convrot_rotated",
             data=input.new_empty((*leading_shape, hidden_size), dtype=torch.float32),
@@ -526,14 +526,15 @@ def _prepare_moe_convrot_rotated(
             in_features=hidden_size,
             group_size=weights.group_size,
         )
+    is_compiling = torch.compiler.is_compiling()
+    is_fake = _in_fake_mode() or isinstance(input, FakeTensor) or _is_fake_tensor(input)
+    if not is_compiling and not is_fake and not runtime.supports_device(input.device):
+        raise ValueError(
+            f"MoE input preparation requires a supported CUDA or ROCm GPU, got {input.device}"
+        )
     source = _apply_norm_or_residual_fallback(input, norm_spec) if norm_spec is not None else input
     resolved = source.resolve_neg().resolve_conj().contiguous()
-    if (
-        input.device.type == "cuda"
-        and not torch.compiler.is_compiling()
-        and not _in_fake_mode()
-        and runtime.supports_device(input.device)
-    ):
+    if not is_compiling and not is_fake:
         from piper_kernels.weights.convrot.triton import rotate_input  # noqa: PLC0415
 
         assert isinstance(rows, int)
@@ -581,6 +582,10 @@ def _prepare_moe_weights_input(
         raise ValueError(f"MoE input device {input.device} must match weights on {weights.device}")
     if torch.is_grad_enabled() and input.requires_grad:
         raise RuntimeError("MoE FFN is inference-only and does not support gradients on input")
+    if input.device.type not in ("cuda", "meta"):
+        raise ValueError(
+            f"MoE input preparation requires a supported CUDA or ROCm GPU, got {input.device}"
+        )
 
     leading_shape = tuple(input.shape[:-1])
     hidden_size = weights.hidden_size
@@ -645,6 +650,11 @@ def _prepare_validated_input(
         )
 
     if _is_convrot_trellis(converted_weight):
+        if converted_input.device.type not in ("cuda", "meta"):
+            raise ValueError(
+                "ConvRot Trellis input preparation requires a supported CUDA or ROCm GPU, "
+                f"got {converted_input.device}"
+            )
         if _supports_trellis_int8_linear_prep(converted_input.device):
             return _prepare_convrot_int8(
                 converted_input,
@@ -898,15 +908,16 @@ def _execute_convrot_int8_prepared(
         return prepared.data.new_empty(
             (*prepared.leading_shape, weight.shape[0]), dtype=prepared.logical_dtype
         )
+    if prepared.data.device.type != "cuda":
+        raise ValueError(
+            f"ConvRot INT8 linear requires a supported CUDA or ROCm GPU, got {prepared.data.device}"
+        )
     from piper_kernels.linear.convrot.int8 import _backend as int8_backend  # noqa: PLC0415
     from piper_kernels.linear.convrot.int8 import _ops as int8_ops  # noqa: PLC0415
-    from piper_kernels.linear.convrot.int8 import reference as int8_ref  # noqa: PLC0415
 
     is_compiling = torch.compiler.is_compiling()
-    if (
-        not is_compiling
-        and prepared.data.device.type == "cuda"
-        and (isinstance(prepared.data, FakeTensor) or _is_fake_tensor(prepared.data))
+    if not is_compiling and (
+        isinstance(prepared.data, FakeTensor) or _is_fake_tensor(prepared.data)
     ):
         return int8_ops.linear_prepared(
             prepared.data,
@@ -916,27 +927,7 @@ def _execute_convrot_int8_prepared(
             canonical_bias,
             prepared.logical_dtype,
         )
-    backend = (
-        None
-        if prepared.data.device.type == "cpu"
-        else int8_backend.select_linear_backend(prepared.data)
-    )
-    if backend is None:
-        if (not isinstance(weight.shape[0], torch.SymInt) and weight.shape[0] == 0) or (
-            not any(isinstance(dim, torch.SymInt) for dim in prepared.leading_shape)
-            and math.prod(prepared.leading_shape) == 0
-        ):
-            return prepared.data.new_empty(
-                (*prepared.leading_shape, weight.shape[0]), dtype=prepared.logical_dtype
-            )
-        return int8_ref.linear_prepared(
-            prepared.data,
-            prepared.scale,
-            weight.qdata,
-            weight.scale,
-            prepared.logical_dtype,
-            canonical_bias,
-        )
+    backend = int8_backend.require_linear_backend(prepared.data)
     if is_compiling:
         return int8_ops.linear_prepared(
             prepared.data,
@@ -1366,6 +1357,23 @@ def linear_projections(
         if has_norm_or_residual
         else None
     )
+    if any_quantized:
+        if validated_input.device.type not in ("cuda", "meta"):
+            raise ValueError(
+                "Quantized linear projections require a supported CUDA or ROCm GPU, "
+                f"got {validated_input.device}"
+            )
+        if (
+            validated_input.device.type == "cuda"
+            and (
+                torch.compiler.is_compiling()
+                or not (isinstance(validated_input, FakeTensor) or _is_fake_tensor(validated_input))
+            )
+            and any(_is_convrot_int8(weight) for weight, _ in normalized)
+        ):
+            from piper_kernels.linear.convrot.int8 import _backend as int8_backend  # noqa: PLC0415
+
+            int8_backend.require_linear_backend(validated_input)
     if not normalized:
         if norm_spec is not None and norm_spec.residual is not None:
             _apply_norm_or_residual_fallback(

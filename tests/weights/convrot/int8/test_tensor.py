@@ -263,7 +263,7 @@ def test_activation_scale_survives_tensor_lifecycle(operation, shape):
     torch.testing.assert_close(result.dequantize(torch.float32), weight.dequantize(torch.float32))
 
 
-def test_static_linear_scale_survives_transpose_and_weight_updates():
+def test_static_linear_scale_survives_transpose():
     input_scale = torch.tensor(0.02)
     weight = ConvRotInt8Tensor.from_hp(
         torch.randn(4, 64), group_size=64, act_per_tensor_scale=input_scale
@@ -271,11 +271,20 @@ def test_static_linear_scale_survives_transpose_and_weight_updates():
     transposed = weight.t()
     assert transposed.act_per_tensor_scale is input_scale
     assert transposed.t().act_per_tensor_scale is input_scale
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA or ROCm GPU")
+def test_static_linear_scale_survives_weight_updates():
+    input_scale = torch.tensor(0.02, device="cuda")
+    weight = ConvRotInt8Tensor.from_hp(
+        torch.randn(4, 64, device="cuda"), group_size=64, act_per_tensor_scale=input_scale
+    )
     expected = weight.clone()
     expected.act_per_tensor_scale = None
     for value in (weight, expected):
-        value.add_(torch.ones(4, 64))
-        value.addmm_(torch.ones(4, 2), torch.ones(2, 64))
+        value.add_(torch.ones(4, 64, device="cuda"))
+        value.addmm_(torch.ones(4, 2, device="cuda"), torch.ones(2, 64, device="cuda"))
     torch.testing.assert_close(weight.qdata, expected.qdata)
     torch.testing.assert_close(weight.scale, expected.scale)
     assert weight.act_per_tensor_scale is input_scale

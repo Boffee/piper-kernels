@@ -95,6 +95,19 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- **Breaking:** Made Triton 3.9 an unconditional runtime dependency (removed the optional
+  `[triton]` packaging extra; `triton-windows>=3.9,<3.10` is now a core Windows dependency while
+  Linux uses the matching Triton bundled with CUDA/ROCm PyTorch) and removed runtime CPU and
+  unsupported-GPU `reference.py` compute fallbacks across core compute operators
+  (`weights.convrot.int8` `add_`/`addmm_`, `linear`, `ffn`, `moe`, `conv3d`, and `recurrent`).
+  Quantized compute operators and Triton recurrent kernels now validate operand metadata,
+  aliasing, and autograd constraints up front and raise `ValueError` on CPU or unsupported GPUs
+  before mutating caller-owned outputs or state. CPU remains supported for weight construction,
+  storage/offload, sharding, row-slice planning, `dequantize()`, row-only quantized
+  `F.embedding` lookups (including `mmap` host tables), plain dense `torch.Tensor` linear/FFN
+  execution, `meta`/`FakeTensorMode` tracing, offline `triton.compile` checks, and `reference.py`
+  parity oracles.
+
 - **Breaking:** Removed NVFP4 and ConvRot NVFP4 across `piper_kernels` (`piper_kernels.weights.nvfp4`,
   `piper_kernels.weights.convrot.nvfp4`, `piper_kernels.linear.nvfp4`,
   `piper_kernels.linear.convrot.nvfp4`, `piper_kernels.fusions.nvfp4_sparse_piper`,

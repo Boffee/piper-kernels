@@ -15,7 +15,6 @@ from _accelerators import (
     forbid_triton_driver,
     mock_cuda_target,
     rdna4_available,
-    run_without_triton,
     sm80_plus_available,
 )
 from _nvidia_resources import compile_with_spill_stores
@@ -164,66 +163,66 @@ def _is_int8_prep_kernel(name: str) -> bool:
 
 
 # ---------------------------------------------------------------------------
-# Triton-free import & portable CPU contracts
+# CPU dense contracts & quantized/fused-norm CPU rejection
 # ---------------------------------------------------------------------------
 
 
-def test_linear_prepared_imports_and_runs_without_triton() -> None:
-    script = """
-    import torch
-    import torch.nn.functional as F
-
-    from piper_kernels.linear import (
-        PreparedInput,
-        linear_prepared,
-        linear_projections,
-        prepare_input,
-    )
-    from piper_kernels.trellis import resolve_layout
-    from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
-    from piper_kernels.weights.convrot.trellis import ConvRotTrellisTensor
-
+def test_linear_prepared_cpu_rejects_quantized_and_fused_norm_without_mutation() -> None:
     torch.manual_seed(0)
     x = torch.randn(4, 64, dtype=torch.bfloat16)
     w_dense = torch.randn(32, 64, dtype=torch.bfloat16)
     w_int8 = ConvRotInt8Tensor.from_hp(torch.randn(32, 64, dtype=torch.bfloat16), group_size=64)
-    bpb = resolve_layout(64, 4.0).bytes_per_block
-    w_trellis = ConvRotTrellisTensor.from_quantized(
-        torch.randint(0, 256, (16, 1, bpb), dtype=torch.uint8),
-        torch.randint(1, 64, (16, 1), dtype=torch.uint8),
-        torch.full((16, 1), 0.1, dtype=torch.float32),
-        block_size=64,
-        group_size=64,
-        logical_dtype=torch.bfloat16,
-    )
-
-    prep = prepare_input(x, w_int8)
-    assert isinstance(prep, PreparedInput)
-    assert prep.format == "convrot_int8"
-    assert torch.allclose(linear_prepared(prep, w_int8), F.linear(x, w_int8), atol=1e-4, rtol=1e-4)
-
-    outs = linear_projections(x, [w_dense, w_int8, w_trellis])
-    assert len(outs) == 3
-    for out, w in zip(outs, (w_dense, w_int8, w_trellis), strict=True):
-        assert torch.allclose(out, F.linear(x, w), atol=1e-3, rtol=1e-3)
-
-    h = torch.randn_like(x)
-    h_ref = h.clone()
+    w_trellis = _make_trellis_weight(16, 64, block_size=64, group_size=64)
     nw = torch.randn(64, dtype=torch.bfloat16)
-    expected_h = (h_ref.float() + x.float()).to(h_ref.dtype)
-    p_norm = prepare_input(x, w_int8, residual=h, norm_weight=nw, norm_weight_offset=1.0)
-    assert torch.equal(h, expected_h)
-    assert p_norm.format == "convrot_int8"
+
+    # Plain dense linear preparation and empty projection sequences remain supported on CPU.
+    assert linear_projections(x, ()) == ()
+    prep_dense = prepare_input(x, w_dense)
+    assert prep_dense.format == "dense"
+    assert torch.equal(linear_prepared(prep_dense, w_dense), F.linear(x, w_dense))
+
+    for call in (
+        lambda: prepare_input(x, w_int8),
+        lambda: prepare_input(x, w_trellis),
+        lambda: linear_projections(x, [w_dense, w_int8, w_trellis]),
+    ):
+        with pytest.raises(ValueError, match=r"requires? a supported CUDA or ROCm GPU"):
+            call()
+
+    # Quantized / fused-norm rejections must never mutate caller-owned residual storage.
+    h1 = torch.randn_like(x)
+    h1_orig = h1.clone()
+    h1_ver = h1._version
+    with pytest.raises(ValueError, match="requires a supported CUDA or ROCm GPU"):
+        prepare_input(x, w_int8, residual=h1, norm_weight=nw, norm_weight_offset=1.0)
+    assert torch.equal(h1, h1_orig)
+    assert h1._version == h1_ver
 
     h2 = torch.randn_like(x)
-    expected_h2 = (h2.float() + x.float()).to(h2.dtype)
-    outs_norm = linear_projections(
-        x, [w_dense, w_int8, w_trellis], residual=h2, norm_weight=nw, norm_weight_offset=1.0
-    )
-    assert len(outs_norm) == 3
-    assert torch.equal(h2, expected_h2)
-    """
-    run_without_triton(script)
+    h2_orig = h2.clone()
+    h2_ver = h2._version
+    with pytest.raises(ValueError, match="require a supported CUDA or ROCm GPU"):
+        linear_projections(
+            x, [w_dense, w_int8, w_trellis], residual=h2, norm_weight=nw, norm_weight_offset=1.0
+        )
+    assert torch.equal(h2, h2_orig)
+    assert h2._version == h2_ver
+
+    h3 = torch.randn_like(x)
+    h3_orig = h3.clone()
+    h3_ver = h3._version
+    with pytest.raises(ValueError, match="require a supported CUDA or ROCm GPU"):
+        linear_projections(x, [w_dense, w_int8], residual=h3)
+    assert torch.equal(h3, h3_orig)
+    assert h3._version == h3_ver
+
+    h4 = torch.randn_like(x)
+    h4_orig = h4.clone()
+    h4_ver = h4._version
+    with pytest.raises(ValueError, match="requires a supported CUDA or ROCm GPU"):
+        prepare_input(x, w_dense, residual=h4, norm_weight=nw)
+    assert torch.equal(h4, h4_orig)
+    assert h4._version == h4_ver
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32, torch.float64])
@@ -286,42 +285,45 @@ def test_dense_prepared_preserves_autograd_cpu() -> None:
     assert w2.grad is not None
 
 
+@pytest.mark.gpu
+@_int8_gpu
 @pytest.mark.parametrize("group_size", [16, 64])
 @pytest.mark.parametrize("static_scale", [False, True])
 @pytest.mark.parametrize(
     ("activation_fn", "up_first"),
     [(None, False), ("gelu_tanh", False), ("swiglu", False), ("swiglu", True)],
 )
-def test_convrot_int8_prepare_and_projections_cpu(
+def test_convrot_int8_prepare_and_projections_gpu(
     group_size: int,
     static_scale: bool,
     activation_fn: str | None,
     up_first: bool,
 ) -> None:
     torch.manual_seed(13)
+    device = torch.device("cuda")
     k = 64
     width = k * (2 if activation_fn == "swiglu" else 1)
-    scale_a = torch.tensor(0.04, dtype=torch.float32) if static_scale else None
-    scale_b = torch.tensor(0.07, dtype=torch.float32) if static_scale else None
+    scale_a = torch.tensor(0.04, device=device, dtype=torch.float32) if static_scale else None
+    scale_b = torch.tensor(0.07, device=device, dtype=torch.float32) if static_scale else None
     w1 = ConvRotInt8Tensor.from_hp(
-        torch.randn(32, k, dtype=torch.bfloat16),
+        torch.randn(32, k, device=device, dtype=torch.bfloat16),
         group_size=group_size,
         act_per_tensor_scale=scale_a,
     )
     w2 = ConvRotInt8Tensor.from_hp(
-        torch.randn(16, k, dtype=torch.bfloat16),
+        torch.randn(16, k, device=device, dtype=torch.bfloat16),
         group_size=group_size,
         act_per_tensor_scale=scale_a,
     )
     w3 = ConvRotInt8Tensor.from_hp(
-        torch.randn(16, k, dtype=torch.bfloat16),
+        torch.randn(16, k, device=device, dtype=torch.bfloat16),
         group_size=group_size,
         act_per_tensor_scale=scale_b,
     )
-    b1 = torch.randn(32, dtype=torch.float32)
+    b1 = torch.randn(32, device=device, dtype=torch.float32)
 
     for shape in ((2, 3, width), (0, width)):
-        x = torch.randn(shape, dtype=torch.bfloat16)
+        x = torch.randn(shape, device=device, dtype=torch.bfloat16)
         prep = prepare_input(x, w1, activation_fn=activation_fn, up_first=up_first)
         assert prep.format == "convrot_int8"
         assert prep.data.dtype is torch.int8
@@ -341,33 +343,39 @@ def test_convrot_int8_prepare_and_projections_cpu(
         assert torch.equal(o3, r3)
 
 
+@pytest.mark.gpu
+@_trellis_w8a8
 @pytest.mark.parametrize("variable_rows", [False, True])
 @pytest.mark.parametrize(
     ("activation_fn", "up_first"),
     [(None, False), ("gelu_tanh", False), ("swiglu", False), ("swiglu", True)],
 )
-def test_convrot_trellis_prepare_and_projections_cpu(
+def test_convrot_trellis_prepare_and_projections_gpu(
     variable_rows: bool,
     activation_fn: str | None,
     up_first: bool,
 ) -> None:
     torch.manual_seed(19)
+    device = torch.device("cuda")
     k = 64
     width = k * (2 if activation_fn == "swiglu" else 1)
     w_trellis = _make_trellis_weight(
-        16, k, block_size=64, group_size=64, variable_rows=variable_rows
+        16, k, block_size=64, group_size=64, device=device, variable_rows=variable_rows
     )
-    bias = torch.randn(16, dtype=torch.float32)
-    x = torch.randn(3, width, dtype=torch.bfloat16)
+    bias = torch.randn(16, device=device, dtype=torch.float32)
+    x = torch.randn(3, width, device=device, dtype=torch.bfloat16)
 
     prep = prepare_input(x, w_trellis, activation_fn=activation_fn, up_first=up_first)
-    assert prep.format == "dense"
+    assert prep.format == "convrot_int8"
     out = linear_prepared(prep, w_trellis, bias)
-    expected_act = _apply_reference_activation(x, activation_fn, up_first=up_first)
-    assert torch.equal(out, F.linear(expected_act, w_trellis, bias))
+    w_trellis_int8 = _decode_trellis_as_int8(w_trellis)
+    expected = convrot_int8_linear(
+        x, w_trellis_int8, bias, activation_fn=activation_fn, up_first=up_first
+    )
+    assert torch.equal(out, expected)
 
-    # Empty batch on CPU
-    x_empty = torch.randn(0, width, dtype=torch.bfloat16)
+    # Empty batch on GPU
+    x_empty = torch.randn(0, width, device=device, dtype=torch.bfloat16)
     out_empty = linear_prepared(
         prepare_input(x_empty, w_trellis, activation_fn=activation_fn, up_first=up_first),
         w_trellis,
@@ -376,24 +384,29 @@ def test_convrot_trellis_prepare_and_projections_cpu(
     assert out_empty.shape == (0, 16)
     assert out_empty.dtype is torch.bfloat16
 
-    # Explicit convrot_int8 PreparedInput from matching dynamic ConvRotInt8Tensor also works
-    # on CPU through the portable W8A8 reference path.
-    w_int8 = ConvRotInt8Tensor.from_hp(torch.randn(16, k, dtype=torch.bfloat16), group_size=64)
+    # Explicit convrot_int8 PreparedInput from matching dynamic ConvRotInt8Tensor works directly.
+    w_int8 = ConvRotInt8Tensor.from_hp(
+        torch.randn(16, k, device=device, dtype=torch.bfloat16), group_size=64
+    )
     int8_prep = prepare_input(x, w_int8, activation_fn=activation_fn, up_first=up_first)
     assert int8_prep.format == "convrot_int8"
     out_w8a8 = linear_prepared(int8_prep, w_trellis, bias)
-    assert out_w8a8.shape == (3, 16)
-    assert out_w8a8.dtype is torch.bfloat16
+    assert torch.equal(out_w8a8, out)
 
 
-def test_mixed_projections_and_empty_sequence_cpu() -> None:
+@pytest.mark.gpu
+@_int8_gpu
+def test_mixed_projections_and_empty_sequence_gpu() -> None:
     torch.manual_seed(31)
-    x = torch.randn(3, 64, dtype=torch.bfloat16)
+    device = torch.device("cuda")
+    x = torch.randn(3, 64, device=device, dtype=torch.bfloat16)
     assert linear_projections(x, ()) == ()
 
-    w_dense = torch.randn(16, 64, dtype=torch.bfloat16)
-    w_int8 = ConvRotInt8Tensor.from_hp(torch.randn(24, 64, dtype=torch.bfloat16), group_size=64)
-    w_trellis = _make_trellis_weight(16, 64, block_size=64, group_size=64)
+    w_dense = torch.randn(16, 64, device=device, dtype=torch.bfloat16)
+    w_int8 = ConvRotInt8Tensor.from_hp(
+        torch.randn(24, 64, device=device, dtype=torch.bfloat16), group_size=64
+    )
+    w_trellis = _make_trellis_weight(16, 64, block_size=64, group_size=64, device=device)
 
     outs = linear_projections(x, [w_dense, w_int8, w_trellis])
     for out, weight in zip(outs, (w_dense, w_int8, w_trellis), strict=True):
@@ -451,24 +464,30 @@ def test_fake_tensor_mode_avoids_driver_probes(
     with forbid_triton_driver() as guard, FakeTensorMode():
         x = torch.empty(4, k, dtype=torch.bfloat16, device=device)
         w_dense = torch.empty(16, k, dtype=torch.bfloat16, device=device)
-        w_int8 = ConvRotInt8Tensor.from_quantized(
-            torch.empty(32, k, dtype=torch.int8, device=device),
-            torch.empty(32, 1, dtype=torch.float32, device=device),
-            group_size=64,
-            logical_dtype=torch.bfloat16,
-        )
-        w_trellis = ConvRotTrellisTensor.from_quantized(
-            torch.empty(24, 1, bpb, dtype=torch.uint8, device=device),
-            torch.empty(24, 1, dtype=torch.uint8, device=device),
-            torch.empty(24, 1, dtype=torch.float32, device=device),
-            block_size=64,
-            group_size=64,
-            logical_dtype=torch.bfloat16,
-        )
-        outs = linear_projections(x, [w_dense, w_int8, w_trellis])
+        if device == "cpu":
+            projections: list[torch.Tensor] = [w_dense]
+            expected_n: tuple[int, ...] = (16,)
+        else:
+            w_int8 = ConvRotInt8Tensor.from_quantized(
+                torch.empty(32, k, dtype=torch.int8, device=device),
+                torch.empty(32, 1, dtype=torch.float32, device=device),
+                group_size=64,
+                logical_dtype=torch.bfloat16,
+            )
+            w_trellis = ConvRotTrellisTensor.from_quantized(
+                torch.empty(24, 1, bpb, dtype=torch.uint8, device=device),
+                torch.empty(24, 1, dtype=torch.uint8, device=device),
+                torch.empty(24, 1, dtype=torch.float32, device=device),
+                block_size=64,
+                group_size=64,
+                logical_dtype=torch.bfloat16,
+            )
+            projections = [w_dense, w_int8, w_trellis]
+            expected_n = (16, 32, 24)
+        outs = linear_projections(x, projections)
     assert probe.call_count == 0
     assert guard.call_count == 0
-    for out, n in zip(outs, (16, 32, 24), strict=True):
+    for out, n in zip(outs, expected_n, strict=True):
         assert out.device.type == device
         assert out.shape == (4, n)
         assert out.dtype is torch.bfloat16
@@ -539,17 +558,32 @@ def test_linear_prepared_incompatibility_errors_cpu() -> None:
     w_int8_16 = ConvRotInt8Tensor.from_hp(torch.randn(16, k, dtype=torch.bfloat16), group_size=16)
     scale_a = torch.tensor(0.05, dtype=torch.float32)
     scale_b = torch.tensor(0.05, dtype=torch.float32)
-    w_int8_static_a = ConvRotInt8Tensor.from_hp(
-        torch.randn(16, k, dtype=torch.bfloat16), group_size=64, act_per_tensor_scale=scale_a
-    )
     w_int8_static_b = ConvRotInt8Tensor.from_hp(
         torch.randn(16, k, dtype=torch.bfloat16), group_size=64, act_per_tensor_scale=scale_b
     )
     w_trellis = _make_trellis_weight(16, k, block_size=64, group_size=64)
 
     prep_dense = prepare_input(x, w_dense)
-    prep_int8_64 = prepare_input(x, w_int8_64)
-    prep_int8_static = prepare_input(x, w_int8_static_a)
+    prep_int8_64 = PreparedInput(
+        format="convrot_int8",
+        data=torch.zeros(4, k, dtype=torch.int8),
+        logical_dtype=torch.bfloat16,
+        leading_shape=(4,),
+        in_features=k,
+        scale=torch.ones(4, dtype=torch.float32),
+        group_size=64,
+        input_scale_source=None,
+    )
+    prep_int8_static = PreparedInput(
+        format="convrot_int8",
+        data=torch.zeros(4, k, dtype=torch.int8),
+        logical_dtype=torch.bfloat16,
+        leading_shape=(4,),
+        in_features=k,
+        scale=torch.ones(4, dtype=torch.float32),
+        group_size=64,
+        input_scale_source=scale_a,
+    )
 
     with pytest.raises(TypeError, match="PreparedInput"):
         linear_prepared(x, w_dense)  # type: ignore[arg-type]
@@ -933,8 +967,8 @@ class _InputCastCounter(TorchDispatchMode):
 def test_autocast_linear_projections_casts_input_once_cpu() -> None:
     torch.manual_seed(83)
     x_fp32 = torch.randn(6, 64, dtype=torch.float32)
-    w1 = ConvRotInt8Tensor.from_hp(torch.randn(32, 64, dtype=torch.bfloat16), group_size=64)
-    w2 = ConvRotInt8Tensor.from_hp(torch.randn(16, 64, dtype=torch.bfloat16), group_size=64)
+    w1 = torch.randn(32, 64, dtype=torch.float32)
+    w2 = torch.randn(16, 64, dtype=torch.float32)
     w3 = torch.randn(24, 64, dtype=torch.float32)
     b3 = torch.randn(24, dtype=torch.float32)
 
@@ -943,11 +977,12 @@ def test_autocast_linear_projections_casts_input_once_cpu() -> None:
         o1, o2, o3 = linear_projections(x_fp32, [w1, w2, (w3, b3)])
     assert counter.count == 1
     with torch.autocast("cpu", dtype=torch.bfloat16):
-        assert torch.equal(o1, F.linear(x_fp32, w1))
-        assert torch.equal(o2, F.linear(x_fp32, w2))
+        assert torch.allclose(o1, F.linear(x_fp32, w1), atol=1e-3, rtol=1e-3)
+        assert torch.allclose(o2, F.linear(x_fp32, w2), atol=1e-3, rtol=1e-3)
         assert torch.allclose(o3, F.linear(x_fp32, w3, b3), atol=1e-3, rtol=1e-3)
 
     # Failing validation on a later sibling performs zero input casts.
+    w_int8 = ConvRotInt8Tensor.from_hp(torch.randn(32, 64, dtype=torch.bfloat16), group_size=64)
     bad_w = torch.randn(16, 32, dtype=torch.bfloat16)
     fail_counter = _InputCastCounter(x_fp32)
     with (
@@ -955,7 +990,7 @@ def test_autocast_linear_projections_casts_input_once_cpu() -> None:
         fail_counter,
         pytest.raises(ValueError, match="features"),
     ):
-        linear_projections(x_fp32, [w1, bad_w])
+        linear_projections(x_fp32, [w_int8, bad_w])
     assert fail_counter.count == 0
 
 
@@ -985,7 +1020,8 @@ def test_autocast_linear_projections_casts_input_once_gpu() -> None:
 
 
 @_gpu
-def test_torch_compile_convrot_int8_preserves_portable_fallback_on_sm70_gpu(
+@pytest.mark.gpu
+def test_sm70_rejects_convrot_int8_linear_projections_gpu(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     if torch.version.hip is not None:
@@ -1007,27 +1043,21 @@ def test_torch_compile_convrot_int8_preserves_portable_fallback_on_sm70_gpu(
     assert triton.runtime.driver.active is not None
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _device=None: (7, 0))
 
-    captured_targets: list[object] = []
+    xi = torch.randn(4, 128, device=device, dtype=torch.bfloat16)
+    h = torch.randn_like(xi)
+    h_orig = h.clone()
+    h_ver = h._version
+    with pytest.raises(ValueError, match="unavailable"):
+        linear_projections(xi, [(w1, b1), w2], residual=h)
+    assert torch.equal(h, h_orig)
+    assert h._version == h_ver
 
-    def _capture_eager(
-        gm: torch.fx.GraphModule, _example_inputs: list[torch.Tensor]
-    ) -> torch.fx.GraphModule:
-        captured_targets.extend(
-            node.target for node in gm.graph.nodes if node.op == "call_function"
-        )
-        return gm
-
-    @torch.compile(backend=_capture_eager, fullgraph=True, dynamic=True)
+    @torch.compile(backend="eager", fullgraph=True, dynamic=True)
     def compiled_fn(inp: torch.Tensor) -> tuple[torch.Tensor, ...]:
         return linear_projections(inp, [(w1, b1), w2])
 
-    for rows in (2, 4, 8):
-        xi = torch.randn(rows, 128, device=device, dtype=torch.bfloat16)
-        c1, c2 = compiled_fn(xi)
-        e1, e2 = linear_projections(xi, [(w1, b1), w2])
-        assert torch.allclose(c1, e1, atol=1e-2, rtol=1e-2)
-        assert torch.allclose(c2, e2, atol=1e-2, rtol=1e-2)
-    assert torch.ops.piper_kernels.convrot_int8_linear_prepared.default not in captured_targets
+    with pytest.raises((ValueError, torch._dynamo.exc.Unsupported), match="unavailable"):
+        compiled_fn(xi)
 
 
 @pytest.mark.parametrize("mode", ["meta", "fake"])
@@ -1174,7 +1204,7 @@ def test_torch_compile_dense_nn_parameter_fullgraph() -> None:
     torch.testing.assert_close(fn(x, w, b), expected)
 
 
-def test_unified_prepare_input_shared_across_linear_ffn_and_moe_cpu() -> None:
+def test_unified_prepare_input_validation_boundaries_cpu() -> None:
     from piper_kernels.ffn import ffn  # noqa: PLC0415
     from piper_kernels.moe import MoEWeights, moe_ffn  # noqa: PLC0415
 
@@ -1196,62 +1226,42 @@ def test_unified_prepare_input_shared_across_linear_ffn_and_moe_cpu() -> None:
         group_size=64,
     )
 
-    for shape in ((2, hidden), (2, 3, hidden)):
-        x = torch.randn(shape, dtype=torch.bfloat16) * 0.25
-        topk_ids = torch.randint(0, slots, (*shape[:-1], 2), dtype=torch.int64)
-        topk_weights = torch.full((*shape[:-1], 2), 0.5, dtype=torch.bfloat16)
-
-        prep = prepare_input(x, moe_weights)
-        assert isinstance(prep, PreparedInput)
-        assert prep.format == "convrot_int8"
-        assert prep.data.shape == shape
-        assert prep.scale is not None
-        assert prep.scale.shape == shape[:-1]
-
-        router_out = linear_prepared(prep, w_router)
-        shared_out = ffn(x, w_shared_gu, w_shared_down, prepared_input=prep)
-        routed_out = moe_ffn(x, moe_weights, topk_ids, topk_weights, prepared_input=prep)
-
-        assert torch.equal(router_out, F.linear(x, w_router))
-        assert torch.equal(shared_out, ffn(x, w_shared_gu, w_shared_down))
-        assert torch.equal(routed_out, moe_ffn(x, moe_weights, topk_ids, topk_weights))
-
     # Validation boundaries between MoE and linear/FFN preparation contracts.
     x2d = torch.randn(2, hidden, dtype=torch.bfloat16)
     with pytest.raises(ValueError, match="activation_fn"):
         prepare_input(x2d, moe_weights, activation_fn="swiglu")
     with pytest.raises(ValueError, match="up_first"):
         prepare_input(x2d, moe_weights, up_first=True)
+    with pytest.raises(ValueError, match="requires a supported CUDA or ROCm GPU"):
+        prepare_input(x2d, moe_weights)
 
     # convrot_rotated snapshot is valid for MoE but rejected by linear_prepared and ffn.
-    bpb = resolve_layout(64, 4.0).bytes_per_block
-    trellis_moe = MoEWeights.from_quantized(
-        torch.randint(0, 256, (slots, 2 * inter, 1, bpb), dtype=torch.uint8),
-        torch.full((slots, 2 * inter), 0.02, dtype=torch.float32),
-        torch.randint(0, 256, (slots, hidden, 1, bpb), dtype=torch.uint8),
-        torch.full((slots, hidden), 0.02, dtype=torch.float32),
+    rot_prep = PreparedInput(
+        format="convrot_rotated",
+        data=torch.zeros(2, hidden, dtype=torch.float32),
         logical_dtype=torch.bfloat16,
+        leading_shape=(2,),
+        in_features=hidden,
+        scale=None,
         group_size=64,
-        gate_up_block_scales=torch.randint(1, 64, (slots, 2 * inter, 1), dtype=torch.uint8),
-        down_block_scales=torch.randint(1, 64, (slots, hidden, 1), dtype=torch.uint8),
-        gate_up_block_size=64,
-        down_block_size=64,
     )
-    rot_prep = prepare_input(x2d, trellis_moe)
-    assert rot_prep.format == "convrot_rotated"
-    assert rot_prep.scale is None
     with pytest.raises(ValueError, match="incompatible"):
         linear_prepared(rot_prep, w_router)
     with pytest.raises(ValueError, match="incompatible"):
         ffn(x2d, w_shared_gu, w_shared_down, prepared_input=rot_prep)
 
     # Static-scaled ConvRot INT8 PreparedInput is rejected by dynamic-only MoE.
-    w_static = ConvRotInt8Tensor.from_hp(
-        torch.randn(slots, hidden, dtype=torch.bfloat16) * 0.1,
+    static_scale = torch.tensor(0.25, dtype=torch.float32)
+    static_prep = PreparedInput(
+        format="convrot_int8",
+        data=torch.zeros(2, hidden, dtype=torch.int8),
+        logical_dtype=torch.bfloat16,
+        leading_shape=(2,),
+        in_features=hidden,
+        scale=torch.ones(2, dtype=torch.float32),
         group_size=64,
-        act_per_tensor_scale=torch.tensor(0.25, dtype=torch.float32),
+        input_scale_source=static_scale,
     )
-    static_prep = prepare_input(x2d, w_static)
     ids2d = torch.zeros((2, 1), dtype=torch.int64)
     wts2d = torch.ones((2, 1), dtype=torch.bfloat16)
     with pytest.raises(ValueError, match="prepared_input"):
@@ -1546,10 +1556,8 @@ def _assert_fused_int8_snapshot_close(actual: PreparedInput, expected: PreparedI
     torch.testing.assert_close(actual.scale, expected.scale, rtol=1e-4, atol=1e-5)
 
 
-@pytest.mark.parametrize(
-    "device",
-    ["cpu", pytest.param("cuda", marks=[pytest.mark.gpu, _int8_gpu])],
-)
+@pytest.mark.gpu
+@_int8_gpu
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
 @pytest.mark.parametrize(
     ("with_residual", "with_weight", "weight_offset", "gate_mode", "with_eps_only"),
@@ -1563,7 +1571,6 @@ def _assert_fused_int8_snapshot_close(actual: PreparedInput, expected: PreparedI
     ],
 )
 def test_prepare_input_fused_norm_and_residual_contracts(
-    device: str,
     dtype: torch.dtype,
     with_residual: bool,
     with_weight: bool,
@@ -1571,6 +1578,7 @@ def test_prepare_input_fused_norm_and_residual_contracts(
     gate_mode: NormGateType | None,
     with_eps_only: bool,
 ) -> None:
+    device = "cuda"
     torch.manual_seed(701)
     k = 256
     x = torch.randn(3, 4, k, device=device, dtype=dtype) * 0.5
@@ -1830,11 +1838,10 @@ def test_prepare_input_fused_norm_1d_and_strided_views_gpu() -> None:
         )
 
 
-@pytest.mark.parametrize(
-    "device",
-    ["cpu", pytest.param("cuda", marks=[pytest.mark.gpu, _int8_gpu])],
-)
-def test_linear_projections_fused_norm_and_residual(device: str) -> None:
+@pytest.mark.gpu
+@_int8_gpu
+def test_linear_projections_fused_norm_and_residual() -> None:
+    device = "cuda"
     torch.manual_seed(731)
     k = 256
     x = torch.randn(3, 4, k, device=device, dtype=torch.bfloat16) * 0.5
@@ -2121,19 +2128,7 @@ def test_prepare_input_fused_norm_validation_and_autograd() -> None:
     with pytest.raises(ValueError, match="broadcast or negative strides"):
         linear_projections(x, [w_dense], residual=h[:1].expand(4, k), norm_weight=nw)
 
-    # Non-overlapping interleaved strided views succeed on prepare_input.
-    inter_res = torch.as_strided(torch.randn(16, dtype=torch.bfloat16), (3, 2), (2, 3))
-    inter_res_ref = inter_res.clone()
-    inter_x = torch.randn(3, 2, dtype=torch.bfloat16)
-    inter_nw = torch.randn(2, dtype=torch.bfloat16)
-    p_inter = prepare_input(
-        inter_x, torch.randn(4, 2, dtype=torch.bfloat16), residual=inter_res, norm_weight=inter_nw
-    )
-    exp_inter = rms_norm_reference(inter_x, inter_nw, residual=inter_res_ref)
-    torch.testing.assert_close(inter_res, inter_res_ref, rtol=0.0, atol=0.0)
-    torch.testing.assert_close(p_inter.data, exp_inter, rtol=1e-2, atol=1e-2)
-
-    # Autograd rejected on quantized weights and residual; preserved on dense read-only.
+    # Autograd rejected on quantized weights and residual without mutating residual.
     with pytest.raises(RuntimeError, match="autograd"):
         prepare_input(x, w_i8, norm_weight=nw.clone().requires_grad_(True))
     with pytest.raises(RuntimeError, match="autograd"):
@@ -2142,9 +2137,35 @@ def test_prepare_input_fused_norm_validation_and_autograd() -> None:
         linear_projections(x, [w_dense], residual=h, norm_weight=nw.clone().requires_grad_(True))
     torch.testing.assert_close(h, h_orig, rtol=0.0, atol=0.0)
 
-    x_grad = torch.randn(3, k, dtype=torch.float32, requires_grad=True)
-    nw_grad = torch.randn(k, dtype=torch.float32, requires_grad=True)
-    w_fp32 = torch.randn(16, k, dtype=torch.float32, requires_grad=True)
+
+@pytest.mark.gpu
+@_gpu
+def test_prepare_input_fused_norm_interleaved_and_dense_autograd_gpu() -> None:
+    torch.manual_seed(752)
+    device = torch.device("cuda")
+    k = 64
+
+    # Non-overlapping interleaved strided views succeed on prepare_input.
+    inter_res = torch.as_strided(
+        torch.randn(16, device=device, dtype=torch.bfloat16), (3, 2), (2, 3)
+    )
+    inter_res_ref = inter_res.clone()
+    inter_x = torch.randn(3, 2, device=device, dtype=torch.bfloat16)
+    inter_nw = torch.randn(2, device=device, dtype=torch.bfloat16)
+    p_inter = prepare_input(
+        inter_x,
+        torch.randn(4, 2, device=device, dtype=torch.bfloat16),
+        residual=inter_res,
+        norm_weight=inter_nw,
+    )
+    exp_inter = rms_norm_reference(inter_x, inter_nw, residual=inter_res_ref)
+    torch.testing.assert_close(inter_res, inter_res_ref, rtol=0.0, atol=0.0)
+    torch.testing.assert_close(p_inter.data, exp_inter, rtol=1e-2, atol=1e-2)
+
+    # Dense read-only RMSNorm preparation preserves autograd on GPU.
+    x_grad = torch.randn(3, k, device=device, dtype=torch.float32, requires_grad=True)
+    nw_grad = torch.randn(k, device=device, dtype=torch.float32, requires_grad=True)
+    w_fp32 = torch.randn(16, k, device=device, dtype=torch.float32, requires_grad=True)
     p_grad = prepare_input(x_grad, w_fp32, norm_weight=nw_grad, norm_weight_offset=1.0)
     linear_prepared(p_grad, w_fp32).sum().backward()
     assert x_grad.grad is not None
@@ -2168,8 +2189,6 @@ def test_prepare_input_fused_norm_meta_empty_and_autocast() -> None:
             prepare_input(x_fp32, w_dense, residual=h_fp32, norm_weight=nw)
         with pytest.raises(ValueError, match="autocast"):
             linear_projections(x_fp32, [w_dense], residual=h_fp32, norm_weight=nw)
-        p_amp = prepare_input(x_fp32, w_dense, norm_weight=nw)
-        assert p_amp.logical_dtype is torch.bfloat16
     torch.testing.assert_close(h_fp32, h_fp32_orig, rtol=0.0, atol=0.0)
 
     meta_x = torch.empty(2, 3, k, device="meta", dtype=torch.bfloat16)
@@ -2187,13 +2206,23 @@ def test_prepare_input_fused_norm_meta_empty_and_autocast() -> None:
     assert p_meta.scale is not None
     assert p_meta.scale.shape == (2, 3)
 
+    p_meta_empty = prepare_input(
+        torch.empty(0, k, device="meta", dtype=torch.bfloat16),
+        meta_w,
+        residual=torch.empty(0, k, device="meta", dtype=torch.bfloat16),
+        norm_weight=meta_nw,
+    )
+    assert p_meta_empty.data.shape == (0, k)
+    assert p_meta_empty.scale is not None
+    assert p_meta_empty.scale.shape == (0,)
+
     with FakeTensorMode():
-        fx = torch.empty(2, 3, k, dtype=torch.bfloat16)
-        fh = torch.empty(2, 3, k, dtype=torch.bfloat16)
-        fnw = torch.empty(k, dtype=torch.bfloat16)
+        fx = torch.empty(2, 3, k, device="cuda", dtype=torch.bfloat16)
+        fh = torch.empty(2, 3, k, device="cuda", dtype=torch.bfloat16)
+        fnw = torch.empty(k, device="cuda", dtype=torch.bfloat16)
         fw = ConvRotInt8Tensor.from_quantized(
-            torch.empty(32, k, dtype=torch.int8),
-            torch.empty(32, 1, dtype=torch.float32),
+            torch.empty(32, k, device="cuda", dtype=torch.int8),
+            torch.empty(32, 1, device="cuda", dtype=torch.float32),
             group_size=64,
             logical_dtype=torch.bfloat16,
         )
@@ -2202,10 +2231,8 @@ def test_prepare_input_fused_norm_meta_empty_and_autocast() -> None:
 
     empty_x = torch.empty(0, k, dtype=torch.bfloat16)
     empty_h = torch.empty(0, k, dtype=torch.bfloat16)
-    p_empty = prepare_input(empty_x, w_i8, residual=empty_h, norm_weight=nw)
-    assert p_empty.data.shape == (0, k)
-    assert p_empty.scale is not None
-    assert p_empty.scale.shape == (0,)
+    with pytest.raises(ValueError, match="requires a supported CUDA or ROCm GPU"):
+        prepare_input(empty_x, w_i8, residual=empty_h, norm_weight=nw)
 
 
 @_int8_gpu

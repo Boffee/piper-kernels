@@ -18,7 +18,7 @@ def linear(
     input_scale: torch.Tensor | None = None,
     logical_dtype: torch.dtype | None = None,
 ) -> torch.Tensor:
-    """Dispatch the stable ConvRot Trellis linear op to Triton or the portable reference.
+    """Dispatch the stable ConvRot Trellis linear op to Triton.
 
     When ``input_scale`` is supplied, ``input`` is an already rotated and quantized
     ``int8`` activation matching ``piper_kernels::convrot_int8_prepare_input`` and
@@ -34,23 +34,13 @@ def linear(
             )
         if input.device.type == "meta":
             return input.new_empty((*input.shape[:-1], block_scales.shape[0]), dtype=logical_dtype)
-        if runtime.supports_device(input.device):
-            from . import triton as trellis_triton  # noqa: PLC0415
-
-            return trellis_triton.linear_prepared(
-                input,
-                input_scale,
-                bitstreams,
-                block_scales,
-                scale,
-                row_offsets,
-                bias,
-                block_size,
-                logical_dtype,
+        if not runtime.supports_device(input.device):
+            raise ValueError(
+                f"ConvRot Trellis linear requires a supported CUDA or ROCm GPU, got {input.device}"
             )
-        from . import reference  # noqa: PLC0415
+        from . import triton as trellis_triton  # noqa: PLC0415
 
-        return reference.linear_w8a8_prepared(
+        return trellis_triton.linear_prepared(
             input,
             input_scale,
             bitstreams,
@@ -63,22 +53,13 @@ def linear(
         )
     if input.device.type == "meta":
         return input.new_empty((*input.shape[:-1], block_scales.shape[0]))
-    if runtime.supports_device(input.device):
-        from . import triton as trellis_triton  # noqa: PLC0415
-
-        return trellis_triton.linear(
-            input,
-            bitstreams,
-            block_scales,
-            scale,
-            row_offsets,
-            bias,
-            block_size,
-            group_size,
+    if not runtime.supports_device(input.device):
+        raise ValueError(
+            f"ConvRot Trellis linear requires a supported CUDA or ROCm GPU, got {input.device}"
         )
-    from . import reference  # noqa: PLC0415
+    from . import triton as trellis_triton  # noqa: PLC0415
 
-    return reference.linear_a16(
+    return trellis_triton.linear(
         input,
         bitstreams,
         block_scales,

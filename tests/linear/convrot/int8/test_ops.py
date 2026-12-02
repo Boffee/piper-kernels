@@ -18,8 +18,10 @@ from torch.nn import functional as F  # noqa: N812
 
 from piper_kernels.linear.convrot import convrot_int8_linear
 from piper_kernels.linear.convrot.int8 import _backend, _functional, _ops, reference
-from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor, _update
-from piper_kernels.weights.convrot.int8 import _update_reference as int8_update_reference
+from piper_kernels.weights.convrot.int8 import (  # noqa: F401 - registers update ops
+    ConvRotInt8Tensor,
+    _update,
+)
 
 
 class _RecordingBackend:
@@ -127,7 +129,6 @@ def _operands(
 @pytest.mark.parametrize(
     ("device", "width", "group_size", "dtype"),
     [
-        ("cpu", 32, 16, torch.float32),
         pytest.param(
             "cuda",
             256,
@@ -146,9 +147,9 @@ def test_eager_validated_linear_uses_shared_op(
     monkeypatch, activation_fn, device, width, group_size, dtype
 ):
     value, weight, bias = _operands(
-        rows=8 if device == "cuda" else 2,
+        rows=8,
         width=width,
-        outputs=64 if device == "cuda" else 7,
+        outputs=64,
         group_size=group_size,
         dtype=dtype,
         device=device,
@@ -157,23 +158,28 @@ def test_eager_validated_linear_uses_shared_op(
         value = torch.cat((value, value / 2), dim=-1)
 
     launched: list[str] = []
-    if device == "cuda":
-        monkeypatch.setattr(
-            triton.knobs.runtime,
-            "launch_enter_hook",
-            lambda metadata: launched.append(metadata.get()["name"]),
-        )
+    monkeypatch.setattr(
+        triton.knobs.runtime,
+        "launch_enter_hook",
+        lambda metadata: launched.append(metadata.get()["name"]),
+    )
 
     actual = convrot_int8_linear(value, weight, bias, activation_fn=activation_fn)
     expected = reference.linear(
         value, weight.qdata, weight.scale, group_size, bias, activation_fn=activation_fn
     )
 
-    if device == "cpu":
-        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
-    else:
-        torch.testing.assert_close(actual, expected, rtol=2e-2, atol=2e-2)
-        assert launched
+    torch.testing.assert_close(actual, expected, rtol=2e-2, atol=2e-2)
+    assert launched
+
+
+@pytest.mark.parametrize("activation_fn", [None, "gelu_tanh", "swiglu"])
+def test_convrot_int8_linear_rejects_cpu(activation_fn):
+    value, weight, bias = _operands(rows=2, width=32, outputs=7, group_size=16)
+    if activation_fn == "swiglu":
+        value = torch.cat((value, value / 2), dim=-1)
+    with pytest.raises(ValueError, match="requires a supported CUDA or ROCm GPU"):
+        convrot_int8_linear(value, weight, bias, activation_fn=activation_fn)
 
 
 @pytest.mark.parametrize("device", ["cpu", "meta"])
@@ -230,9 +236,6 @@ def test_compiled_prepared_linear_resolves_backend_at_execution(monkeypatch):
 @pytest.mark.parametrize("static", [False, True])
 def test_fake_schemas_need_no_implementation(monkeypatch, static):
     ensure_convrot_int8_linear_ops()
-    ConvRotInt8Tensor.from_quantized(
-        torch.zeros(2, 16, dtype=torch.int8), torch.ones(2, 1), group_size=16
-    ).add_(torch.zeros(2, 16, dtype=torch.bfloat16))
     forbid_device_probes(monkeypatch, "fake propagation inspected hardware")
 
     def check(device: str) -> None:
@@ -274,28 +277,6 @@ def test_fake_schemas_need_no_implementation(monkeypatch, static):
         check("meta")
         with FakeTensorMode():
             check("cuda:0")
-
-
-@pytest.mark.parametrize("operation", ["add", "addmm"])
-def test_linear_only_implementation_preserves_weight_update_fallback(monkeypatch, operation):
-    implementation = _RecordingBackend()
-    monkeypatch.setattr(_backend, "select_linear_backend", lambda value: implementation)
-    _value, weight, _bias = _operands()
-    expected_weight, expected_scale = weight.qdata.clone(), weight.scale.clone()
-    delta = torch.ones_like(weight.qdata, dtype=torch.float32)
-    if operation == "add":
-        assert not _update._use_triton(weight.qdata)
-        _update.add_(weight.qdata, weight.scale, torch.float32, 16, delta)
-        int8_update_reference.add_(expected_weight, expected_scale, delta, 16, 1.0, 1.0)
-    else:
-        assert not _update._use_triton(weight.qdata)
-        mat1, mat2 = torch.ones(7, 2), torch.ones(2, 32)
-        _update.addmm_(weight.qdata, weight.scale, torch.float32, 16, mat1, mat2)
-        int8_update_reference.addmm_(expected_weight, expected_scale, mat1, mat2, 16, 1.0, 1.0)
-
-    assert torch.equal(weight.qdata, expected_weight)
-    assert torch.equal(weight.scale, expected_scale)
-    assert implementation.calls == []
 
 
 def test_explicit_optimized_ops_fail_if_no_implementation_exists():

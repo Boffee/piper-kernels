@@ -2,10 +2,6 @@
 
 from __future__ import annotations
 
-import importlib
-from types import ModuleType
-from typing import cast
-
 import torch
 
 from piper_kernels._triton import runtime
@@ -18,36 +14,17 @@ from piper_kernels.weights._update import (
 from piper_kernels.weights.convrot.int8._quantization import validate_storage
 
 from . import _update_reference as reference
-
-_UNLOADED = object()
-_triton_backend: ModuleType | object | None = _UNLOADED
+from . import triton as _triton_backend
 
 
-def _load_triton_backend() -> ModuleType | None:
-    """Import the Triton backend lazily on first accelerator execution."""
-    global _triton_backend  # noqa: PLW0603
-    if _triton_backend is _UNLOADED:
-        try:
-            _triton_backend = importlib.import_module(f"{__package__}.triton")
-        except ModuleNotFoundError as error:
-            if error.name != "triton":
-                raise
-            _triton_backend = None
-    return cast(ModuleType | None, _triton_backend)
-
-
-def _select_triton_backend(device: torch.device) -> ModuleType | None:
-    """Return the Triton update backend for a supported accelerator, else None."""
+def _require_triton_device(device: torch.device, operation: str) -> None:
     if not runtime.supports_device(device):
-        return None
-    return _load_triton_backend()
+        raise ValueError(f"{operation} requires a supported CUDA or ROCm GPU, got {device}")
 
 
 def _use_triton(value: torch.Tensor) -> bool:
-    """Route bounded accelerator rows to the custom op; keep CPU and wide rows on PyTorch."""
-    return (
-        value.device.type not in ("cpu", "meta") and value.numel() != 0 and value.shape[-1] <= 16384
-    )
+    """Route bounded accelerator rows to the custom op; keep wide GPU rows on PyTorch."""
+    return value.numel() != 0 and value.shape[-1] <= 16384
 
 
 @torch.library.custom_op(
@@ -64,14 +41,11 @@ def _addmm_op(
     alpha: float,
     rounding_seed: int | None = None,
 ) -> None:
-    """Apply an in-place ConvRot INT8 matrix-product update on Triton or reference."""
+    """Apply an in-place ConvRot INT8 matrix-product update on Triton."""
     if (beta == 1 and alpha == 0) or qdata.numel() == 0:
         return
-    backend = _select_triton_backend(qdata.device)
-    if backend is not None:
-        backend.addmm_(qdata, scale, mat1, mat2, group_size, beta, alpha, rounding_seed)
-    else:
-        reference.addmm_(qdata, scale, mat1, mat2, group_size, beta, alpha, rounding_seed)
+    _require_triton_device(qdata.device, "ConvRot INT8 addmm_")
+    _triton_backend.addmm_(qdata, scale, mat1, mat2, group_size, beta, alpha, rounding_seed)
 
 
 @_addmm_op.register_fake
@@ -103,14 +77,11 @@ def _add_op(
     # PyTorch Inductor passes it in alpha's position.
     beta: float = 1.0,
 ) -> None:
-    """Apply an in-place ConvRot INT8 dense update on Triton or reference."""
+    """Apply an in-place ConvRot INT8 dense update on Triton."""
     if (beta == 1 and alpha == 0) or qdata.numel() == 0:
         return
-    backend = _select_triton_backend(qdata.device)
-    if backend is not None:
-        backend.add_(qdata, scale, update, group_size, beta, alpha, rounding_seed)
-    else:
-        reference.add_(qdata, scale, update, group_size, beta, alpha, rounding_seed)
+    _require_triton_device(qdata.device, "ConvRot INT8 add_")
+    _triton_backend.add_(qdata, scale, update, group_size, beta, alpha, rounding_seed)
 
 
 @_add_op.register_fake
@@ -198,6 +169,8 @@ def add_(
     beta_float = validate_real_scalar(beta, "beta", operation=operation)
     alpha_float = validate_real_scalar(alpha, "alpha", operation=operation)
     seed = narrow_rounding_seed(rounding_seed, operation=operation)
+    if qdata.device.type != "cuda":
+        raise ValueError(f"{operation} requires a supported CUDA or ROCm GPU, got {qdata.device}")
     if (beta_float == 1 and alpha_float == 0) or qdata.numel() == 0:
         return
     if _use_triton(qdata):
@@ -240,6 +213,8 @@ def addmm_(
     beta_float = validate_real_scalar(beta, "beta", operation=operation)
     alpha_float = validate_real_scalar(alpha, "alpha", operation=operation)
     seed = narrow_rounding_seed(rounding_seed, operation=operation)
+    if qdata.device.type != "cuda":
+        raise ValueError(f"{operation} requires a supported CUDA or ROCm GPU, got {qdata.device}")
     if (beta_float == 1 and alpha_float == 0) or qdata.numel() == 0:
         return
     if _use_triton(qdata):

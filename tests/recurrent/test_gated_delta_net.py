@@ -8,7 +8,6 @@ import sys
 import pytest
 import torch
 import triton
-from _accelerators import run_without_triton
 from _nvidia_resources import compile_with_spill_stores
 from torch._dynamo.testing import CompileCounterWithBackend
 from triton.backends.compiler import GPUTarget
@@ -34,7 +33,6 @@ _gpu = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA o
 _HIP = pytest.mark.skipif(sys.platform != "linux", reason="HIP compiler is Linux-only")
 
 _DEVICES = [
-    "cpu",
     pytest.param("cuda", marks=[pytest.mark.gpu, _gpu]),
 ]
 
@@ -673,10 +671,11 @@ def test_gated_delta_net_cudagraph_and_noncurrent_device() -> None:
             torch.testing.assert_close(st1, st1_ref, rtol=3e-2, atol=3e-2)
 
 
-def test_gated_delta_net_validation_meta_and_triton_free() -> None:
+def test_gated_delta_net_validation_meta_and_cpu_rejection() -> None:
     q, k, v, g, beta = _make_inputs(2, 4, 2, 4, 64, 64, device="cpu", dtype=torch.float32)
     state = torch.randn((2, 4, 64, 64), dtype=torch.float32)
     state_before = state.clone()
+    version_before = state._version
 
     with pytest.raises(TypeError, match=r"torch\.Tensor"):
         gated_delta_net([1.0], k, v, g, beta)  # type: ignore[arg-type]
@@ -710,7 +709,12 @@ def test_gated_delta_net_validation_meta_and_triton_free() -> None:
         inf_state = torch.zeros((2, 4, 64, 64), dtype=torch.float32)
     with pytest.raises(RuntimeError, match="InferenceMode"):
         gated_delta_net(q, k, v, g, beta, state=inf_state)
+
+    # CPU runtime execution is rejected before mutating state.
+    with pytest.raises(ValueError, match="requires a supported CUDA or ROCm GPU"):
+        gated_delta_net(q, k, v, g, beta, state=state)
     assert torch.equal(state, state_before)
+    assert state._version == version_before
 
     # Meta tensor shape/dtype inference.
     mq = torch.empty((2, 5, 2, 64), device="meta", dtype=torch.bfloat16)
@@ -723,14 +727,24 @@ def test_gated_delta_net_validation_meta_and_triton_free() -> None:
     assert mo.shape == (2, 5, 6, 96)
     assert mo.dtype is torch.bfloat16
 
-    run_without_triton(
-        "import torch; from piper_kernels import gated_delta_net, softplus_decay_gates; "
-        "a = torch.randn(2, 3, 4); b = torch.randn(2, 3, 4); "
-        "g, beta = softplus_decay_gates(a, b, torch.zeros(4), torch.zeros(4)); "
-        "q = torch.randn(2, 3, 2, 16); k = torch.randn(2, 3, 2, 16); v = torch.randn(2, 3, 4, 16); "
-        "o = gated_delta_net(q, k, v, g, beta); "
-        "assert o.shape == (2, 3, 4, 16)"
-    )
+
+def test_softplus_decay_gates_validation_meta_and_cpu_rejection() -> None:
+    with pytest.raises(TypeError, match=r"torch\.Tensor"):
+        softplus_decay_gates([1.0], torch.randn(4), torch.randn(4))  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="match a shape"):
+        softplus_decay_gates(torch.randn(2, 4), torch.randn(2, 8), torch.randn(4))
+    with pytest.raises(ValueError, match="a_log"):
+        softplus_decay_gates(torch.randn(2, 4), torch.randn(2, 4), torch.randn(8))
+    with pytest.raises(ValueError, match="requires a supported CUDA or ROCm GPU"):
+        softplus_decay_gates(torch.randn(2, 4), torch.randn(2, 4), torch.zeros(4))
+    for meta_shape in ((2, 4, 48), (0, 48)):
+        ma = torch.empty(meta_shape, device="meta", dtype=torch.float32, requires_grad=True)
+        mb_g = torch.empty(meta_shape, device="meta", dtype=torch.float32, requires_grad=True)
+        mal = torch.empty((48,), device="meta", dtype=torch.float32, requires_grad=True)
+        mg, mbeta = softplus_decay_gates(ma, mb_g, mal)
+        assert mg.device.type == "meta"
+        assert mg.requires_grad
+        assert mbeta.requires_grad
 
 
 @pytest.mark.parametrize("device", _DEVICES)

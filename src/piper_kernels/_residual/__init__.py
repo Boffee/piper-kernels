@@ -1,7 +1,7 @@
 """Residual-update operands and metadata validation shared by operators and fusions.
 
-This module imports without Triton. Entry points validate once; internal chunk
-execution relies on that contract and never examines index or gate contents.
+Entry points validate once; internal chunk execution relies on that contract and
+never examines index or gate contents.
 """
 
 from __future__ import annotations
@@ -156,7 +156,7 @@ def apply_residual_add(
 ) -> torch.Tensor:
     """Apply a validated ``ResidualAdd`` via Triton when supported or PyTorch otherwise."""
     if triton_runtime.supports_device(projection.device):
-        from . import triton as triton_residual  # noqa: PLC0415 - optional GPU backend
+        from . import triton as triton_residual  # noqa: PLC0415 - keep GPU kernels lazy on CPU
 
         return triton_residual.apply_residual_add(projection, residual_add, row_offset)
 

@@ -2,6 +2,7 @@
 
 import pytest
 import torch
+from _accelerators import convrot_int8_w8a8_available
 
 from piper_kernels.linear.convrot import convrot_int8_linear
 from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
@@ -86,6 +87,8 @@ def test_linear_rejects_invalid_bias_contract(
         _call_linear(input_activation, activation, weight, bias)
 
 
+@pytest.mark.gpu
+@pytest.mark.skipif(not convrot_int8_w8a8_available(), reason="requires INT8 linear backend")
 @pytest.mark.parametrize("input_activation", [None, "gelu_tanh", "swiglu"])
 @pytest.mark.parametrize("bias_dtype", [torch.float16, torch.bfloat16, torch.float32])
 def test_linear_accepts_independent_bias_dtype(
@@ -93,10 +96,10 @@ def test_linear_accepts_independent_bias_dtype(
     bias_dtype: torch.dtype,
 ) -> None:
     torch.manual_seed(122)
-    weight = _weight(dtype=torch.bfloat16)
+    weight = _weight(device="cuda", dtype=torch.bfloat16)
     input_factor = 2 if input_activation == "swiglu" else 1
-    activation = torch.randn(3, input_factor * 32, dtype=torch.bfloat16)
-    bias = torch.randn(7, dtype=bias_dtype)
+    activation = torch.randn(3, input_factor * 32, device="cuda", dtype=torch.bfloat16)
+    bias = torch.randn(7, device="cuda", dtype=bias_dtype)
 
     result = _call_linear(input_activation, activation, weight, bias)
 
@@ -128,14 +131,15 @@ def test_linear_rejects_autograd_inputs_but_allows_no_grad(
     input_activation: str | None,
     grad_input: str,
 ) -> None:
-    weight = _weight(scale_requires_grad=grad_input == "scale")
+    weight = _weight(device="meta", scale_requires_grad=grad_input == "scale")
     input_factor = 2 if input_activation == "swiglu" else 1
-    activation = torch.randn(
+    activation = torch.empty(
         3,
         input_factor * 32,
+        device="meta",
         requires_grad=grad_input == "activation",
     )
-    bias = torch.randn(7, requires_grad=grad_input == "bias")
+    bias = torch.empty(7, device="meta", requires_grad=grad_input == "bias")
 
     with pytest.raises(RuntimeError, match="does not support autograd"):
         _call_linear(input_activation, activation, weight, bias)
@@ -146,6 +150,8 @@ def test_linear_rejects_autograd_inputs_but_allows_no_grad(
     assert result.shape == (3, 7)
 
 
+@pytest.mark.gpu
+@pytest.mark.skipif(not convrot_int8_w8a8_available(), reason="requires INT8 linear backend")
 @pytest.mark.parametrize("compiled", [False, True])
 @pytest.mark.parametrize("autocast_dtype", [torch.bfloat16, torch.float16])
 def test_autocast_linear_under_inference_mode_matches_no_grad(
@@ -154,9 +160,9 @@ def test_autocast_linear_under_inference_mode_matches_no_grad(
 ) -> None:
     torch.manual_seed(163)
     # The BF16 weight covers both an unchanged and a changed logical dtype.
-    weight = _weight(dtype=torch.bfloat16)
-    activation = torch.randn(3, 32)  # FP32, as a LayerNorm produces under autocast.
-    bias = torch.randn(7)
+    weight = _weight(device="cuda", dtype=torch.bfloat16)
+    activation = torch.randn(3, 32, device="cuda")  # FP32, as a LayerNorm produces under autocast.
+    bias = torch.randn(7, device="cuda")
 
     def projection(value: torch.Tensor) -> torch.Tensor:
         return torch.nn.functional.linear(value, weight, bias)
@@ -164,20 +170,22 @@ def test_autocast_linear_under_inference_mode_matches_no_grad(
     call = torch.compile(projection, fullgraph=True) if compiled else projection
     results = []
     for grad_mode in (torch.no_grad, torch.inference_mode):
-        with grad_mode(), torch.autocast("cpu", dtype=autocast_dtype):
+        with grad_mode(), torch.autocast("cuda", dtype=autocast_dtype):
             results.append(call(activation))
 
     assert results[1].dtype is autocast_dtype
     assert torch.equal(results[1], results[0])
 
 
+@pytest.mark.gpu
+@pytest.mark.skipif(not convrot_int8_w8a8_available(), reason="requires INT8 linear backend")
 @pytest.mark.parametrize("input_activation", [None, "gelu_tanh", "swiglu"])
 def test_linear_accepts_noncontiguous_vector_bias(input_activation: str | None) -> None:
     torch.manual_seed(121)
-    weight = _weight()
+    weight = _weight(device="cuda")
     input_factor = 2 if input_activation == "swiglu" else 1
-    activation = torch.randn(3, input_factor * 32)
-    bias = torch.randn(14)[::2]
+    activation = torch.randn(3, input_factor * 32, device="cuda")
+    bias = torch.randn(14, device="cuda")[::2]
     assert not bias.is_contiguous()
 
     expected = _call_linear(input_activation, activation, weight, bias.contiguous())
@@ -194,8 +202,8 @@ def test_addmm_rejects_grad_enabled_scale_but_allows_no_grad() -> None:
     with pytest.raises(RuntimeError, match="does not support autograd"):
         weight.addmm_(mat1, mat2)
 
-    with torch.no_grad():
-        assert weight.addmm_(mat1, mat2) is weight
+    with torch.no_grad(), pytest.raises(ValueError, match="requires a supported CUDA or ROCm GPU"):
+        weight.addmm_(mat1, mat2)
 
 
 def test_add_rejects_grad_enabled_scale_but_allows_no_grad() -> None:
@@ -205,8 +213,8 @@ def test_add_rejects_grad_enabled_scale_but_allows_no_grad() -> None:
     with pytest.raises(RuntimeError, match="does not support autograd"):
         weight.add_(update)
 
-    with torch.no_grad():
-        assert weight.add_(update) is weight
+    with torch.no_grad(), pytest.raises(ValueError, match="requires a supported CUDA or ROCm GPU"):
+        weight.add_(update)
 
 
 @pytest.mark.parametrize("storage_name", ["qdata", "scale"])

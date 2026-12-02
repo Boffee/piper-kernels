@@ -107,12 +107,15 @@ def test_view_of_weight_created_outside_inference_mode_matches_no_grad(weight, v
     assert torch.equal(actual.dequantize(torch.float32), expected.dequantize(torch.float32))
 
 
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA or ROCm GPU")
 def test_matmul_with_transposed_weight_matches_no_grad(weight):
     torch.manual_seed(164)
-    activation = torch.randn(3, 64, dtype=torch.bfloat16)
+    gpu_weight = weight.to("cuda")
+    activation = torch.randn(3, 64, dtype=torch.bfloat16, device="cuda")
     with torch.no_grad():
-        expected = activation @ weight.t()
+        expected = activation @ gpu_weight.t()
     with torch.inference_mode():
-        actual = activation @ weight.t()
+        actual = activation @ gpu_weight.t()
 
     assert torch.equal(actual, expected)

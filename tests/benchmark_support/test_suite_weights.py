@@ -59,13 +59,15 @@ def test_linear_sampled_reference_detects_changed_values(bias):
     assert operation.check(output).metrics.relative_l2_error > quality.relative_l2_limit
 
 
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires an accelerator")
 def test_int8_linear_reports_quantized_correctness_separately_from_fp_quality():
     case = LinearCase(id="quantized", rows=7, in_features=64, out_features=96, bias=True)
-    operation = _linear(case, torch.device("cpu"), "convrot_int8")
+    operation = _linear(case, torch.device("cuda"), "convrot_int8")
     with torch.inference_mode():
         quality = operation.check(operation.run())
     assert quality.metrics.relative_l2_error > 0
-    assert quality.comparisons["portable_quantized_linear"].relative_l2_error == 0
+    assert quality.comparisons["portable_quantized_linear"].relative_l2_error < 0.01
     with torch.inference_mode():
         corrupted = operation.run() + 1
     with pytest.raises(ValueError, match="quantized reference"):
@@ -97,9 +99,22 @@ def test_convolution_neighborhoods_match_full_causal_reflection_padding():
 
 
 @pytest.mark.parametrize("group_norm", [False, True])
-@pytest.mark.parametrize("format_name", ["torch", "convrot_int8"])
+@pytest.mark.parametrize(
+    ("format_name", "device"),
+    [
+        ("torch", "cpu"),
+        pytest.param(
+            "convrot_int8",
+            "cuda",
+            marks=[
+                pytest.mark.gpu,
+                pytest.mark.skipif(not torch.cuda.is_available(), reason="requires an accelerator"),
+            ],
+        ),
+    ],
+)
 def test_convolution_quality_reference_covers_quantization_and_framewise_norm(
-    group_norm, format_name
+    group_norm, format_name, device
 ):
     case = Conv3DCase(
         id="conv",
@@ -112,7 +127,7 @@ def test_convolution_quality_reference_covers_quantization_and_framewise_norm(
         out_channels=8,
         group_norm_silu=group_norm,
     )
-    operation = _conv3d(case, torch.device("cpu"), format_name)
+    operation = _conv3d(case, torch.device(device), format_name)
     with torch.inference_mode():
         output = operation.run()
     quality = operation.check(output)
@@ -120,7 +135,7 @@ def test_convolution_quality_reference_covers_quantization_and_framewise_norm(
     assert quality.sample_count == quality.total_count
     assert quality.metrics.relative_l2_error < quality.relative_l2_limit
     if format_name == "convrot_int8":
-        assert quality.comparisons["portable_quantized_convolution"].relative_l2_error < 0.001
+        assert quality.comparisons["portable_quantized_convolution"].relative_l2_error < 0.01
 
 
 @pytest.mark.gpu

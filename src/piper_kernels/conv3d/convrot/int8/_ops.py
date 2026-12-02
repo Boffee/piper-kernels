@@ -1,15 +1,13 @@
 """Stable ConvRot INT8 convolution schemas, validation, and runtime dispatch.
 
-Custom operators remain portable because pre-grad padding fusion can emit them
-on both CPU and GPU. Fake implementations share the metadata checks run at the
-functional boundary, and Triton is loaded lazily only for supported accelerators.
+Fake implementations share the metadata checks run at the functional boundary,
+and runtime execution dispatches directly to the native Triton kernels on
+supported CUDA/ROCm GPUs.
 """
 
 from __future__ import annotations
 
-import importlib
 from collections.abc import Sequence
-from types import ModuleType
 from typing import cast
 
 import torch
@@ -21,7 +19,8 @@ from piper_kernels.weights.convrot.int8._quantization import (
     validate_storage,
 )
 
-from . import _policy, reference
+from . import _policy
+from . import triton as _triton_backend
 from ._policy import Padding, output_shape
 
 
@@ -156,18 +155,21 @@ def _validate_inference(tensors: Sequence[torch.Tensor | None]) -> None:
         raise RuntimeError("ConvRot INT8 Conv3D is inference-only and does not support autograd")
 
 
-def _select_native_backend(input: torch.Tensor) -> tuple[ModuleType, AcceleratorTarget] | None:  # noqa: A002
-    """Return the shared Triton module and target when supported, else None for reference."""
+def _select_native_backend(input: torch.Tensor) -> tuple[object, AcceleratorTarget] | None:  # noqa: A002
+    """Return the shared Triton module and target when supported, else None."""
     target = AcceleratorTarget.from_device(input.device)
     if not _policy.supports_target(target):
         return None
-    try:
-        backend = importlib.import_module(f"{__package__}.triton")
-    except ModuleNotFoundError as error:
-        if error.name != "triton":
-            raise
-        return None
-    return backend, target
+    return _triton_backend, target
+
+
+def _require_native_backend(input: torch.Tensor) -> AcceleratorTarget:  # noqa: A002
+    native = _select_native_backend(input)
+    if native is None:
+        raise ValueError(
+            f"ConvRot INT8 Conv3D requires a supported CUDA or ROCm GPU, got {input.device}"
+        )
+    return native[1]
 
 
 @torch.library.custom_op(
@@ -188,32 +190,16 @@ def _conv3d_op(
 ) -> torch.Tensor:
     stride_tuple = cast(tuple[int, int, int], tuple(stride))
     padding_tuple = cast(Padding, tuple(padding))
-    native = _select_native_backend(input)
-    if native is not None:
-        backend, target = native
-        plan = _policy.default_execution_plan(
-            input,
-            weight_qdata,
-            stride_tuple,
-            group_norm=False,
-            padding=padding_tuple,
-            target=target,
-        )
-        return backend.conv3d(
-            input,
-            weight_qdata,
-            weight_scale,
-            bias,
-            group_size,
-            input_scale,
-            stride_tuple,
-            execution_plan=plan,
-            accelerator_backend=target.backend,
-            padding=padding_tuple,
-            spatial_reflection=spatial_reflection,
-            residual=residual,
-        )
-    return reference.conv3d(
+    target = _require_native_backend(input)
+    plan = _policy.default_execution_plan(
+        input,
+        weight_qdata,
+        stride_tuple,
+        group_norm=False,
+        padding=padding_tuple,
+        target=target,
+    )
+    return _triton_backend.conv3d(
         input,
         weight_qdata,
         weight_scale,
@@ -221,6 +207,8 @@ def _conv3d_op(
         group_size,
         input_scale,
         stride_tuple,
+        execution_plan=plan,
+        accelerator_backend=target.backend,
         padding=padding_tuple,
         spatial_reflection=spatial_reflection,
         residual=residual,
@@ -277,36 +265,16 @@ def _group_norm_silu_conv3d_op(  # noqa: PLR0913, PLR0917
 ) -> torch.Tensor:
     stride_tuple = cast(tuple[int, int, int], tuple(stride))
     padding_tuple = cast(Padding, tuple(padding))
-    native = _select_native_backend(input)
-    if native is not None:
-        backend, target = native
-        plan = _policy.default_execution_plan(
-            input,
-            weight_qdata,
-            stride_tuple,
-            group_norm=True,
-            padding=padding_tuple,
-            target=target,
-        )
-        return backend.group_norm_silu_conv3d(
-            input,
-            norm_weight,
-            norm_bias,
-            norm_groups,
-            norm_epsilon,
-            weight_qdata,
-            weight_scale,
-            bias,
-            group_size,
-            input_scale,
-            stride_tuple,
-            execution_plan=plan,
-            accelerator_backend=target.backend,
-            padding=padding_tuple,
-            spatial_reflection=spatial_reflection,
-            residual=residual,
-        )
-    return reference.group_norm_silu_conv3d(
+    target = _require_native_backend(input)
+    plan = _policy.default_execution_plan(
+        input,
+        weight_qdata,
+        stride_tuple,
+        group_norm=True,
+        padding=padding_tuple,
+        target=target,
+    )
+    return _triton_backend.group_norm_silu_conv3d(
         input,
         norm_weight,
         norm_bias,
@@ -318,6 +286,8 @@ def _group_norm_silu_conv3d_op(  # noqa: PLR0913, PLR0917
         group_size,
         input_scale,
         stride_tuple,
+        execution_plan=plan,
+        accelerator_backend=target.backend,
         padding=padding_tuple,
         spatial_reflection=spatial_reflection,
         residual=residual,

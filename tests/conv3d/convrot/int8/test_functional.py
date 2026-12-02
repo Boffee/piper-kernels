@@ -8,7 +8,6 @@ from piper_kernels.conv3d.convrot.int8 import conv3d, reference
 from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
 
 DEVICES = [
-    "cpu",
     pytest.param(
         "cuda",
         marks=[
@@ -94,13 +93,15 @@ def test_explicit_h3_padding_matches_causal_api(device, stride, spatial):
     assert actual.shape[2] == (x.shape[2] - 1) // stride[0] + 1
 
 
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @pytest.mark.parametrize("inference", [False, True])
 @pytest.mark.parametrize(
     "operation", ["functional", "module", "conv3d", "padding", "convolution", "_convolution"]
 )
 def test_standard_dispatch_routes(operation, inference):
-    weight = _weight()
-    x = torch.randn(1, 64, 4, 5, 5, dtype=torch.float16)
+    weight = _weight("cuda")
+    x = torch.randn(1, 64, 4, 5, 5, device="cuda", dtype=torch.float16)
     args = (x, weight, None, [1, 1, 1], [0, 0, 0], [1, 1, 1])
     with torch.no_grad(), torch.inference_mode(inference):
         if operation == "functional":
@@ -122,7 +123,7 @@ def test_standard_dispatch_routes(operation, inference):
             actual = torch.ops.aten._convolution.default(
                 *args, False, [0, 0, 0], 1, False, False, True, True
             )
-    torch.testing.assert_close(actual, _oracle(x, weight), atol=0, rtol=0)
+    torch.testing.assert_close(actual, _oracle(x, weight), atol=2e-3, rtol=2e-3)
 
 
 @pytest.mark.parametrize("device", DEVICES)
@@ -194,7 +195,8 @@ def test_mmap_weight_in_standard_module_keeps_storage(tmp_path):
     layer = torch.nn.Conv3d(64, 16, 3, bias=False, device="meta")
     layer.load_state_dict(state, assign=True)
     layer.requires_grad_(False)
-    with torch.no_grad():
+    assert layer.weight.dequantize().shape == (16, 64, 3, 3, 3)
+    with torch.no_grad(), pytest.raises(ValueError, match="requires a supported"):
         layer(torch.randn(1, 64, 3, 4, 4))
     for name in ("qdata", "scale", "act_per_tensor_scale"):
         assert getattr(layer.weight, name).data_ptr() == getattr(state["weight"], name).data_ptr()

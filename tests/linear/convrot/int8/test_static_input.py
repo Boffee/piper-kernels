@@ -2,19 +2,20 @@
 
 import pytest
 import torch
-from _accelerators import ensure_convrot_int8_linear_ops
+from _accelerators import convrot_int8_w8a8_available, ensure_convrot_int8_linear_ops
 from _oracles import rotate_groups
 
 from piper_kernels import compile_options
 from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
 
 _DEVICES = [
-    "cpu",
     pytest.param(
         "cuda",
         marks=[
             pytest.mark.gpu,
-            pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA or ROCm"),
+            pytest.mark.skipif(
+                not convrot_int8_w8a8_available(), reason="requires INT8 linear backend"
+            ),
         ],
     ),
 ]

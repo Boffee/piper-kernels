@@ -1823,6 +1823,27 @@ def test_swiglu_linear_runs_under_fullgraph_compile_with_noncontiguous_input(row
     assert torch.equal(actual, expected)
 
 
+def _reference_requantize_update(
+    qdata: torch.Tensor,
+    scale: torch.Tensor,
+    update: torch.Tensor,
+    *,
+    group_size: int,
+    beta: float,
+    alpha: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    rotated_before = qdata.to(torch.float32) * scale
+    rotated_merged = beta * rotated_before + alpha * rotate_groups(update.float(), group_size)
+    max_abs = rotated_merged.abs().amax(dim=1, keepdim=True)
+    expected_scale = torch.where(max_abs > 0, max_abs / 127.0, torch.ones_like(max_abs))
+    expected_qdata = torch.where(
+        max_abs > 0,
+        torch.round(rotated_merged / expected_scale).clamp(-127, 127),
+        torch.zeros_like(rotated_merged),
+    ).to(torch.int8)
+    return expected_qdata, expected_scale
+
+
 @pytest.mark.gpu
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA or ROCm GPU is not available")
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
@@ -1837,19 +1858,25 @@ def test_triton_addmm_matches_gpu_reference(
     mat1 = torch.randn(96, 8, dtype=dtype, device="cuda")
     mat2 = torch.randn(8, 64, dtype=dtype, device="cuda")
     actual = ConvRotInt8Tensor.from_hp(weight, group_size=64)
-    expected = actual.cpu()
+    expected_qdata, expected_scale = _reference_requantize_update(
+        actual.qdata.cpu(),
+        actual.scale.cpu(),
+        mat1.cpu().float() @ mat2.cpu().float(),
+        group_size=64,
+        beta=beta,
+        alpha=alpha,
+    )
 
-    expected.addmm_(mat1.cpu(), mat2.cpu(), beta=beta, alpha=alpha)
     result = actual.addmm_(mat1, mat2, beta=beta, alpha=alpha)
 
     assert result is actual
     qdata_error = (
-        actual.qdata.to(torch.int16) - expected.qdata.to(actual.qdata.device, torch.int16)
+        actual.qdata.to(torch.int16) - expected_qdata.to(actual.qdata.device, torch.int16)
     ).abs()
     assert qdata_error.max().item() <= 2
     assert torch.allclose(
         actual.scale,
-        expected.scale.to(actual.scale.device),
+        expected_scale.to(actual.scale.device),
         rtol=2 * torch.finfo(dtype).eps,
         atol=1e-7,
     )
@@ -1864,19 +1891,25 @@ def test_triton_add_matches_gpu_reference(dtype: torch.dtype, beta: float, alpha
     weight = torch.randn(96, 64, dtype=dtype, device="cuda")
     update = torch.randn_like(weight)
     actual = ConvRotInt8Tensor.from_hp(weight, group_size=64)
-    expected = actual.cpu()
+    expected_qdata, expected_scale = _reference_requantize_update(
+        actual.qdata.cpu(),
+        actual.scale.cpu(),
+        update.cpu(),
+        group_size=64,
+        beta=beta,
+        alpha=alpha,
+    )
 
-    expected.add_(update.cpu(), beta=beta, alpha=alpha)
     result = actual.add_(update, beta=beta, alpha=alpha)
 
     assert result is actual
     qdata_error = (
-        actual.qdata.to(torch.int16) - expected.qdata.to(actual.qdata.device, torch.int16)
+        actual.qdata.to(torch.int16) - expected_qdata.to(actual.qdata.device, torch.int16)
     ).abs()
     assert qdata_error.max().item() <= 2
     assert torch.allclose(
         actual.scale,
-        expected.scale.to(actual.scale.device),
+        expected_scale.to(actual.scale.device),
         rtol=2 * torch.finfo(dtype).eps,
         atol=1e-7,
     )
@@ -1985,13 +2018,18 @@ def test_triton_addmm_handles_underflowing_float16_scale() -> None:
         group_size=16,
         logical_dtype=torch.float16,
     )
-    expected = actual.cpu()
-
-    expected.addmm_(mat1.cpu(), mat2.cpu(), beta=0)
+    expected_qdata, expected_scale = _reference_requantize_update(
+        actual.qdata.cpu(),
+        actual.scale.cpu(),
+        mat1.cpu().float() @ mat2.cpu().float(),
+        group_size=16,
+        beta=0,
+        alpha=1.0,
+    )
     actual.addmm_(mat1, mat2, beta=0)
 
-    assert torch.equal(actual.qdata, expected.qdata.to(actual.qdata.device))
-    assert torch.equal(actual.scale, expected.scale.to(actual.scale.device))
+    assert torch.equal(actual.qdata, expected_qdata.to(actual.qdata.device))
+    assert torch.equal(actual.scale, expected_scale.to(actual.scale.device))
     assert actual.qdata[0, 0] == 127
     assert torch.count_nonzero(actual.qdata[0, 1:]) == 0
 

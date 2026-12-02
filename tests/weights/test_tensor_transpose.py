@@ -138,11 +138,13 @@ def test_unsupported_slicing_cannot_drop_wrapper(weight, operation):
         weight[index]
 
 
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA or ROCm GPU")
 @pytest.mark.parametrize("bias_dtype", [torch.bfloat16, torch.float32])
-def test_portable_addmm_preserves_linear_output_dtype(bias_dtype):
-    weight = _weight()
-    activation = torch.randn(3, 64, dtype=weight.dtype)
-    bias = torch.randn(7, dtype=bias_dtype)
+def test_addmm_preserves_linear_output_dtype(bias_dtype):
+    weight = _weight().to("cuda")
+    activation = torch.randn(3, 64, dtype=weight.dtype, device="cuda")
+    bias = torch.randn(7, dtype=bias_dtype, device="cuda")
     actual = torch.addmm(bias, activation, weight.t())
     expected = F.linear(activation, weight, bias)
     assert actual.dtype is weight.dtype
@@ -169,12 +171,14 @@ def test_addmm_rejects_non_linear_arguments(weight, alpha, beta, bias_shape):
         torch.addmm(bias, activation, weight.t(), alpha=alpha, beta=beta)
 
 
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA or ROCm GPU")
 @pytest.mark.parametrize("shape", [(64,), (3, 64), (2, 3, 64)])
 @pytest.mark.parametrize("compiled", [False, True])
-def test_portable_matmul_with_transposed_input(shape, compiled):
+def test_matmul_with_transposed_input(shape, compiled):
     torch.manual_seed(106)
-    weight = ConvRotInt8Tensor.from_hp(torch.randn(7, 64), group_size=64)
-    activation = torch.randn((*shape[:-1], 128))[..., ::2]
+    weight = ConvRotInt8Tensor.from_hp(torch.randn(7, 64, device="cuda"), group_size=64)
+    activation = torch.randn((*shape[:-1], 128), device="cuda")[..., ::2]
     matmul = torch.matmul
     if compiled:
         torch.compiler.reset()

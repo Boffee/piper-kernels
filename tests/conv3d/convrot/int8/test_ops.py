@@ -121,17 +121,19 @@ def test_eager_and_fake_reject_unsupported_shapes(device, shape, padding, messag
         )
 
 
+@pytest.mark.gpu
+@pytest.mark.skipif(not _native_available(), reason="requires a native Conv3D backend")
 @pytest.mark.parametrize("dtype", [torch.float16, torch.float32])
 def test_custom_ops_schema_fake_and_dynamic_compile_contracts(dtype):
-    input = torch.randn(1, 64, 2, 3, 3, dtype=dtype)  # noqa: A001
-    qdata = torch.zeros(4, 3, 3, 3, 64, dtype=torch.int8)
-    scale = torch.ones(4, 1)
+    input = torch.randn(1, 64, 2, 3, 3, device="cuda", dtype=dtype)  # noqa: A001
+    qdata = torch.zeros(4, 3, 3, 3, 64, device="cuda", dtype=torch.int8)
+    scale = torch.ones(4, 1, device="cuda")
     conv_args = (
         qdata,
         scale,
         None,
         64,
-        torch.tensor(0.02),
+        torch.tensor(0.02, device="cuda"),
         [1, 1, 1],
         [1, 1, 1, 1, 2, 0],
         True,
@@ -140,7 +142,7 @@ def test_custom_ops_schema_fake_and_dynamic_compile_contracts(dtype):
     torch.library.opcheck(torch.ops.piper_kernels.convrot_int8_conv3d.default, (input, *conv_args))
     torch.library.opcheck(
         torch.ops.piper_kernels.convrot_int8_group_norm_silu_conv3d.default,
-        (input, torch.ones(64), torch.zeros(64), 8, 1e-6, *conv_args),
+        (input, torch.ones(64, device="cuda"), torch.zeros(64, device="cuda"), 8, 1e-6, *conv_args),
     )
 
 
@@ -173,8 +175,8 @@ def test_public_convolution_rejects_autograd_before_custom_op_dispatch(fused, gr
 
     with torch.enable_grad(), pytest.raises(RuntimeError, match="inference-only"):
         run()
-    with torch.no_grad():
-        assert not run().requires_grad
+    with torch.no_grad(), pytest.raises(ValueError, match="requires a supported"):
+        run()
 
 
 @pytest.mark.parametrize("gradient", ["weight", "bias"])
