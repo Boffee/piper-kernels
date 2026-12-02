@@ -462,6 +462,47 @@ and raw Hessians. GPU decoding and execution require a supported Triton GPU and 
 prescaled INT8 in-place `ConvRotInt8Tensor` refills via `empty_active` / `transcode_into`;
 see [trellis format details](../src/piper_kernels/trellis/README.md).
 
+## Shared input preparation and sibling projections
+
+When multiple sibling projections read the same activation (such as Q/K/V, gate/up,
+or mixed dense and quantized heads), use `piper_kernels.linear` to rotate and quantize
+the activation once and reuse the prepared snapshot across compatible weights:
+
+```python
+from piper_kernels.linear import (
+    PreparedLinearInput,
+    linear_prepared,
+    linear_projections,
+    prepare_linear_input,
+)
+
+# Explicit snapshot reuse across compatible siblings:
+prepared: PreparedLinearInput = prepare_linear_input(x, w_q)
+q = linear_prepared(prepared, w_q, b_q)
+k = linear_prepared(prepared, w_k, b_k)
+v = linear_prepared(prepared, w_v, b_v)
+
+# Or run arbitrary homogeneous or mixed sibling weights in one call:
+q, k, v = linear_projections(x, [(w_q, b_q), (w_k, b_k), (w_v, b_v)])
+```
+
+- Supported weight types are dense floating-point `torch.Tensor`, `ConvRotInt8Tensor`,
+  `ConvRotTrellisTensor`, `PiperNVFP4Tensor` (W4A4 and W4A16), and
+  `ConvRotNVFP4Tensor` (W4A4 and W4A16).
+- `prepare_linear_input` and `linear_projections` also accept `activation_fn`
+  (`None`, `"gelu_tanh"`, or `"swiglu"`) and `up_first: bool = False`, fusing
+  activation, rotation, and quantization into a single preparation pass where supported.
+- On NVIDIA SM80+ and AMD RDNA4 (`gfx1200`/`gfx1201`), `ConvRotTrellisTensor` prepares
+  the exact same dynamic rotated INT8 `(int8, float32)` snapshot (`format="convrot_int8"`)
+  as a dynamic `ConvRotInt8Tensor` with matching `group_size`, so mixed Trellis + INT8
+  sibling projections share a single preparation kernel with bit-exact `F.linear` parity.
+  On CPU and older GPUs, `ConvRotTrellisTensor` prepares a dense activation (`format="dense"`)
+  matching its A16 execution path.
+- `linear_projections` validates all sibling operands up front, deduplicates preparation
+  by `(format, logical_dtype, group_size, act_quant, high_first, input_scale_source)`,
+  and supports `meta`, `FakeTensorMode`, `torch.compile(fullgraph=True, dynamic=True)`,
+  `torch.autocast`, and CUDA Graph capture/replay.
+
 ## Shard a quantized weight
 
 `shard_quantized_weight` copies a contiguous untransposed 2-D shard with its own

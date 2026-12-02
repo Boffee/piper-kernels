@@ -455,6 +455,19 @@ def test_convrot_trellis_package_exports() -> None:
     ]
 
 
+def test_linear_prepared_public_exports() -> None:
+    assert piper_kernels.linear.__all__ == [
+        "LinearProjectionSpec",
+        "PreparedLinearFormat",
+        "PreparedLinearInput",
+        "linear_prepared",
+        "linear_projections",
+        "prepare_linear_input",
+    ]
+    for name in piper_kernels.linear.__all__:
+        assert hasattr(piper_kernels.linear, name)
+
+
 def test_compiler_module_public_exports_and_lazy_imports() -> None:
     script = """
     import sys

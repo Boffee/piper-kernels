@@ -7,6 +7,20 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Added
 
+- `piper_kernels.linear`: added unified format-polymorphic input preparation and shared
+  sibling projection APIs (`PreparedLinearInput`, `prepare_linear_input`,
+  `linear_prepared`, `linear_projections`, `PreparedLinearFormat`, `LinearProjectionSpec`)
+  supporting dense `torch.Tensor`, `ConvRotInt8Tensor`, `ConvRotTrellisTensor`,
+  `PiperNVFP4Tensor` (W4A4 and W4A16), and `ConvRotNVFP4Tensor` (W4A4 and W4A16), plus
+  prepared INT8 execution on `piper_kernels::convrot_trellis_linear` without adding new
+  custom operators. On NVIDIA SM80+ and AMD RDNA4, `ConvRotTrellisTensor` shares the
+  exact dynamic rotated INT8 snapshot with matching `ConvRotInt8Tensor` weights across
+  mixed sibling projections, optional fused input activations (`gelu_tanh`, `swiglu` with
+  `up_first`), `torch.compile(fullgraph=True, dynamic=True)`, and CUDA Graphs. Verified
+  live on NVIDIA GeForce RTX 5090 (`sm120`), CPU/`meta`, `FakeTensorMode`, and
+  Triton-free environments; live SM80–SM90, SM121, AMD ROCm, and Windows remain
+  unexercised locally.
+
 - `piper_kernels.weights.convrot.trellis`: added row-only quantized `F.embedding` /
   `nn.Embedding` lookup (`aten.embedding.default`) for untransposed uniform and
   variable-row `ConvRotTrellisTensor` tables across CPU (including `mmap` host buffers),

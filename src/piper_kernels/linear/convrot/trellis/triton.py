@@ -794,37 +794,41 @@ def _try_launch_fused_w8a8(
     )
 
 
-def _linear_w8a8(
-    input: torch.Tensor,  # noqa: A002 - match linear terminology
+def _linear_w8a8_prepared(
+    input_qdata: torch.Tensor,
+    input_scale: torch.Tensor,
     bitstreams: torch.Tensor,
     block_scales: torch.Tensor,
     scale: torch.Tensor,
     row_offsets: torch.Tensor | None,
     bias: torch.Tensor | None,
     block_size: int,
-    group_size: int,
+    logical_dtype: torch.dtype,
     *,
     int8_backend: convrot_int8_backend.LinearBackend,
     target: AcceleratorTarget | None = None,
 ) -> torch.Tensor:
-    """Execute prefill ConvRot Trellis linear via bounded N-chunked scratch decode + W8A8."""
+    """Execute ConvRot Trellis W8A8 linear on a rotated, quantized INT8 input."""
     out_features, blocks_per_row = block_scales.shape
     in_features = blocks_per_row * block_size
-    empty = empty_linear_output(input, out_features, in_features, bias)
-    if empty is not None:
-        return empty
-    leading_shape = input.shape[:-1]
+    leading_shape = input_qdata.shape[:-1]
     rows = math.prod(leading_shape)
-    resolved_target = AcceleratorTarget.from_device(input.device) if target is None else target
-
-    input_2d = input.reshape(rows, in_features).contiguous()
-    output = torch.empty((rows, out_features), device=input.device, dtype=input.dtype)
-    input_qdata, input_scale = int8_backend.prepare_input(
-        input_2d, group_size, target=resolved_target
+    if rows == 0 or out_features == 0:
+        return input_qdata.new_empty((*leading_shape, out_features), dtype=logical_dtype)
+    if in_features == 0:
+        if bias is None:
+            return input_qdata.new_zeros((*leading_shape, out_features), dtype=logical_dtype)
+        return bias.to(logical_dtype).expand(*leading_shape, out_features).clone()
+    resolved_target = (
+        AcceleratorTarget.from_device(input_qdata.device) if target is None else target
     )
+
+    q_2d = input_qdata.reshape(rows, in_features).contiguous()
+    s_1d = input_scale.reshape(rows).contiguous()
+    output = torch.empty((rows, out_features), device=input_qdata.device, dtype=logical_dtype)
     if _try_launch_fused_w8a8(
-        input_qdata,
-        input_scale,
+        q_2d,
+        s_1d,
         bitstreams,
         block_scales,
         scale,
@@ -838,7 +842,7 @@ def _linear_w8a8(
 
     scratch_budget = w8a8_scratch_budget(resolved_target, rows, in_features, out_features)
     chunk_rows = w8a8_chunk_rows(scratch_budget, out_features, in_features)
-    q_scratch = torch.empty((chunk_rows, in_features), device=input.device, dtype=torch.int8)
+    q_scratch = torch.empty((chunk_rows, in_features), device=input_qdata.device, dtype=torch.int8)
     block_scales_u8 = block_scales
 
     layout = (
@@ -867,16 +871,105 @@ def _linear_w8a8(
             )
         chunk_bias = None if bias is None else bias[start:end]
         int8_backend.linear_prepared(
-            input_qdata,
-            input_scale,
+            q_2d,
+            s_1d,
             q_view,
             scale[start:end],
             chunk_bias,
-            input.dtype,
+            logical_dtype,
             out=output[:, start:end],
             target=resolved_target,
         )
     return output.reshape(*leading_shape, out_features)
+
+
+def linear_prepared(
+    input_qdata: torch.Tensor,
+    input_scale: torch.Tensor,
+    bitstreams: torch.Tensor,
+    block_scales: torch.Tensor,
+    scale: torch.Tensor,
+    row_offsets: torch.Tensor | None,
+    bias: torch.Tensor | None,
+    block_size: int,
+    logical_dtype: torch.dtype,
+    *,
+    target: AcceleratorTarget | None = None,
+) -> torch.Tensor:
+    """Execute ConvRot Trellis W8A8 linear on an already prepared INT8 input."""
+    resolved_target = (
+        AcceleratorTarget.from_device(input_qdata.device) if target is None else target
+    )
+    int8_backend = convrot_int8_backend.select_linear_backend(input_qdata, target=resolved_target)
+    if int8_backend is not None:
+        return _linear_w8a8_prepared(
+            input_qdata,
+            input_scale,
+            bitstreams,
+            block_scales,
+            scale,
+            row_offsets,
+            bias,
+            block_size,
+            logical_dtype,
+            int8_backend=int8_backend,
+            target=resolved_target,
+        )
+    from . import reference  # noqa: PLC0415
+
+    return reference.linear_w8a8_prepared(
+        input_qdata,
+        input_scale,
+        bitstreams,
+        block_scales,
+        scale,
+        row_offsets,
+        bias,
+        block_size,
+        logical_dtype,
+    )
+
+
+def _linear_w8a8(
+    input: torch.Tensor,  # noqa: A002 - match linear terminology
+    bitstreams: torch.Tensor,
+    block_scales: torch.Tensor,
+    scale: torch.Tensor,
+    row_offsets: torch.Tensor | None,
+    bias: torch.Tensor | None,
+    block_size: int,
+    group_size: int,
+    *,
+    int8_backend: convrot_int8_backend.LinearBackend,
+    target: AcceleratorTarget | None = None,
+) -> torch.Tensor:
+    """Execute prefill ConvRot Trellis linear via fused W8A8 or chunked scratch decode."""
+    out_features, blocks_per_row = block_scales.shape
+    in_features = blocks_per_row * block_size
+    empty = empty_linear_output(input, out_features, in_features, bias)
+    if empty is not None:
+        return empty
+    leading_shape = input.shape[:-1]
+    rows = math.prod(leading_shape)
+    resolved_target = AcceleratorTarget.from_device(input.device) if target is None else target
+
+    input_2d = input.reshape(rows, in_features).contiguous()
+    input_qdata, input_scale = int8_backend.prepare_input(
+        input_2d, group_size, target=resolved_target
+    )
+    return _linear_w8a8_prepared(
+        input_qdata.reshape(*leading_shape, in_features),
+        input_scale.reshape(leading_shape),
+        bitstreams,
+        block_scales,
+        scale,
+        row_offsets,
+        bias,
+        block_size,
+        input.dtype,
+        int8_backend=int8_backend,
+        target=resolved_target,
+    )
 
 
 def linear(
@@ -930,6 +1023,7 @@ __all__ = [
     "REDUCE_BLOCK_N",
     "linear",
     "linear_a16",
+    "linear_prepared",
     "trellis_gemv_splitk_kernel",
     "trellis_splitk_reduce_kernel",
 ]

@@ -61,8 +61,10 @@ def linear_prepared(
     logical_dtype: torch.dtype,
 ) -> torch.Tensor:
     """Dequantize block scales, accumulate and apply affine terms in FP32, then cast."""
-    if input_qdata.shape[0] == 0:
-        return input_qdata.new_empty((0, weight_qdata.shape[0]), dtype=logical_dtype)
+    if input_qdata.shape[0] == 0 or weight_qdata.shape[0] == 0:
+        return input_qdata.new_empty(
+            (input_qdata.shape[0], weight_qdata.shape[0]), dtype=logical_dtype
+        )
 
     # Both operands have the same nibble ordering, so their dot product also
     # agrees when each adjacent pair is swapped in both dequantized tensors.
