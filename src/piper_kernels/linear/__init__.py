@@ -23,10 +23,7 @@ from piper_kernels._input_activations import (
 from piper_kernels._triton import runtime
 from piper_kernels._triton.targets import GFX120X_ARCHITECTURES, AcceleratorTarget
 from piper_kernels.linear import _bias
-from piper_kernels.linear._dispatch import (
-    apply_linear_autocast,
-    linear_autocast_dtype,
-)
+from piper_kernels.linear._dispatch import linear_autocast_dtype
 from piper_kernels.linear._storage import same_tensor_storage
 from piper_kernels.weights._dispatch import QuantizedWeight
 from piper_kernels.weights._views import require_untransposed
@@ -127,47 +124,62 @@ def _validate_supported_weight(weight: object) -> torch.Tensor:
     return weight
 
 
-def _validate_prepare_operands(
+def _autocast_effective_dtype(
+    tensor: torch.Tensor,
+    device_type: str,
+    autocast_dtype: torch.dtype | None,
+) -> torch.dtype:
+    if (
+        autocast_dtype is not None
+        and tensor.is_floating_point()
+        and tensor.device.type == device_type
+        and tensor.dtype is not torch.float64
+    ):
+        return autocast_dtype
+    return tensor.dtype
+
+
+def _cast_for_autocast(tensor: torch.Tensor, target_dtype: torch.dtype) -> torch.Tensor:
+    return tensor if tensor.dtype is target_dtype else tensor.to(dtype=target_dtype)
+
+
+def _validate_input_metadata(input: object, caller: str) -> torch.Tensor:  # noqa: A002
+    if not isinstance(input, torch.Tensor) or isinstance(input, QuantizedWeight):
+        raise TypeError(f"{caller} requires a dense tensor input")
+    if input.ndim == 0 or not input.is_floating_point():
+        raise ValueError("Linear input must be a non-scalar floating-point tensor")
+    if input.layout is not torch.strided:
+        raise ValueError("Linear input must use strided layout")
+    return input
+
+
+def _validate_prepare_metadata(
     input: torch.Tensor,  # noqa: A002
     weight: torch.Tensor,
+    *,
+    input_dtype: torch.dtype,
+    weight_dtype: torch.dtype,
     activation_fn: InputActivation | None,
-    up_first: bool,
-) -> tuple[torch.Tensor, torch.Tensor, tuple[int | torch.SymInt, ...], int | torch.SymInt]:
-    if not isinstance(input, torch.Tensor) or isinstance(input, QuantizedWeight):
-        raise TypeError("prepare_linear_input requires a dense tensor input")
-    validate_input_activation(activation_fn)
-    validate_up_first(up_first)
-    weight = _validate_supported_weight(weight)
-    converted_input, converted_weight, _ = apply_linear_autocast(input, weight, None)
-    if converted_input.ndim == 0 or not converted_input.is_floating_point():
-        raise ValueError("Linear input must be a non-scalar floating-point tensor")
-    if converted_input.layout is not torch.strided:
-        raise ValueError("Linear input must use strided layout")
-    in_features = converted_weight.shape[1]
+) -> int | torch.SymInt:
+    in_features = weight.shape[1]
     expected_features = in_features * input_activation_width(activation_fn)
-    if converted_input.shape[-1] != expected_features:
+    if input.shape[-1] != expected_features:
         raise ValueError(
-            f"Linear input has {converted_input.shape[-1]} features, expected {expected_features}"
+            f"Linear input has {input.shape[-1]} features, expected {expected_features}"
         )
-    if converted_input.device != converted_weight.device:
+    if input.device != weight.device:
         raise ValueError(
-            "Linear input and weight must share a device, "
-            f"got {converted_input.device}/{converted_weight.device}"
+            f"Linear input and weight must share a device, got {input.device}/{weight.device}"
         )
-    if converted_input.dtype is not converted_weight.dtype:
+    if input_dtype is not weight_dtype:
         raise ValueError(
-            "Linear input must match the weight's logical dtype, "
-            f"got {converted_input.dtype}/{converted_weight.dtype}"
+            f"Linear input must match the weight's logical dtype, got {input_dtype}/{weight_dtype}"
         )
-    if (
-        isinstance(converted_weight, QuantizedWeight)
-        and torch.is_grad_enabled()
-        and converted_input.requires_grad
-    ):
+    if isinstance(weight, QuantizedWeight) and torch.is_grad_enabled() and input.requires_grad:
         raise RuntimeError(
             "Quantized linear does not support autograd; detach inputs or use no_grad"
         )
-    return converted_input, converted_weight, tuple(converted_input.shape[:-1]), in_features
+    return in_features
 
 
 def _prepare_dense_activation(
@@ -244,26 +256,14 @@ def _prepare_nvfp4(
     )
 
 
-def prepare_linear_input(
-    input: torch.Tensor,  # noqa: A002 - match linear terminology
-    weight: torch.Tensor,
-    *,
-    activation_fn: InputActivation | None = None,
-    up_first: bool = False,
+def _prepare_validated_input(
+    converted_input: torch.Tensor,
+    converted_weight: torch.Tensor,
+    leading_shape: tuple[int | torch.SymInt, ...],
+    in_features: int | torch.SymInt,
+    activation_fn: InputActivation | None,
+    up_first: bool,
 ) -> PreparedLinearInput:
-    """Prepare ``input`` once for reuse across compatible linear projections.
-
-    Supports dense floating-point weights, ``ConvRotInt8Tensor``,
-    ``ConvRotTrellisTensor``, ``PiperNVFP4Tensor``, and ``ConvRotNVFP4Tensor``.
-    On NVIDIA SM80+ and AMD RDNA4, ``ConvRotTrellisTensor`` emits the exact same
-    rotated INT8 snapshot as dynamic ``ConvRotInt8Tensor`` with matching
-    ``group_size``, enabling shared preparation across mixed sibling projections.
-    """
-    converted_input, converted_weight, leading_shape, in_features = _validate_prepare_operands(
-        input, weight, activation_fn, up_first
-    )
-    _validate_weight_contract(converted_input, converted_weight, None)
-
     if _is_convrot_int8(converted_weight):
         from piper_kernels.linear.convrot.int8 import _ops as int8_ops  # noqa: PLC0415
 
@@ -337,65 +337,90 @@ def prepare_linear_input(
     )
 
 
-def _cast_weight_bias_for_autocast(
-    device: torch.device,
+def prepare_linear_input(
+    input: torch.Tensor,  # noqa: A002 - match linear terminology
     weight: torch.Tensor,
-    bias: torch.Tensor | None,
-) -> tuple[torch.Tensor, torch.Tensor | None]:
-    dtype = linear_autocast_dtype(weight)
-    if dtype is None or weight.device.type != device.type:
-        return weight, bias
-    converted_weight = (
-        weight.to(dtype=dtype)
-        if weight.is_floating_point() and weight.dtype is not torch.float64
-        else weight
+    *,
+    activation_fn: InputActivation | None = None,
+    up_first: bool = False,
+) -> PreparedLinearInput:
+    """Prepare ``input`` once for reuse across compatible linear projections.
+
+    Supports dense floating-point weights, ``ConvRotInt8Tensor``,
+    ``ConvRotTrellisTensor``, ``PiperNVFP4Tensor``, and ``ConvRotNVFP4Tensor``.
+    On NVIDIA SM80+ and AMD RDNA4, ``ConvRotTrellisTensor`` emits the exact same
+    rotated INT8 snapshot as dynamic ``ConvRotInt8Tensor`` with matching
+    ``group_size``, enabling shared preparation across mixed sibling projections.
+    """
+    validated_input = _validate_input_metadata(input, "prepare_linear_input")
+    validate_input_activation(activation_fn)
+    validate_up_first(up_first)
+    weight = _validate_supported_weight(weight)
+    autocast_dtype = linear_autocast_dtype(validated_input)
+    input_dtype = _autocast_effective_dtype(
+        validated_input, validated_input.device.type, autocast_dtype
     )
-    converted_bias = (
-        None
-        if bias is None
-        else (
-            bias.to(dtype=dtype)
-            if bias.is_floating_point()
-            and bias.device.type == device.type
-            and bias.dtype is not torch.float64
-            else bias
-        )
+    weight_dtype = _autocast_effective_dtype(weight, validated_input.device.type, autocast_dtype)
+    in_features = _validate_prepare_metadata(
+        validated_input,
+        weight,
+        input_dtype=input_dtype,
+        weight_dtype=weight_dtype,
+        activation_fn=activation_fn,
     )
-    return converted_weight, converted_bias
+    _validate_weight_contract(
+        validated_input.device,
+        weight,
+        None,
+        weight_dtype=weight_dtype,
+    )
+    converted_input = _cast_for_autocast(validated_input, input_dtype)
+    converted_weight = _cast_for_autocast(weight, weight_dtype)
+    return _prepare_validated_input(
+        converted_input,
+        converted_weight,
+        tuple(converted_input.shape[:-1]),
+        in_features,
+        activation_fn,
+        up_first,
+    )
 
 
-def _validate_prepared_bias(
+def _validate_bias_metadata(
     bias: torch.Tensor | None,
     *,
     out_features: int | torch.SymInt,
     device: torch.device,
+    bias_dtype: torch.dtype | None,
     name: str,
     dense_dtype: torch.dtype | None = None,
-) -> torch.Tensor | None:
+) -> None:
     if bias is None:
-        return None
+        return
     if not isinstance(bias, torch.Tensor) or isinstance(bias, QuantizedWeight):
         raise TypeError(f"{name} bias must be a dense tensor or None, got {type(bias).__name__}")
     if tuple(bias.shape) != (out_features,):
         raise ValueError(f"{name} bias must have shape {(out_features,)}, got {tuple(bias.shape)}")
     if bias.device != device:
         raise ValueError(f"{name} bias must share device {device}, got {bias.device}")
+    effective_dtype = bias.dtype if bias_dtype is None else bias_dtype
     if dense_dtype is not None:
-        if bias.dtype is not dense_dtype:
+        if effective_dtype is not dense_dtype:
             raise ValueError(
-                f"{name} bias dtype {bias.dtype} must match weight dtype {dense_dtype}"
+                f"{name} bias dtype {effective_dtype} must match weight dtype {dense_dtype}"
             )
-    else:
+    elif effective_dtype not in (torch.float16, torch.bfloat16, torch.float32):
         _bias.validate_dtype(bias, name)
     if bias.layout is not torch.strided:
         raise ValueError(f"{name} bias must use strided layout")
-    return bias if dense_dtype is not None else bias.contiguous()
 
 
 def _validate_weight_contract(
-    input: torch.Tensor,  # noqa: A002
+    device: torch.device,
     weight: torch.Tensor,
     bias: torch.Tensor | None,
+    *,
+    weight_dtype: torch.dtype,
 ) -> None:
     if _is_convrot_int8(weight):
         from piper_kernels.weights.convrot.int8._quantization import (  # noqa: PLC0415
@@ -406,8 +431,8 @@ def _validate_weight_contract(
         )
 
         weight._require_matrix("linear")
-        validate_int8_storage(weight.qdata, weight.scale, weight.group_size, weight.dtype)
-        validate_int8_activation_scale(weight.act_per_tensor_scale, input.device)
+        validate_int8_storage(weight.qdata, weight.scale, weight.group_size, weight_dtype)
+        validate_int8_activation_scale(weight.act_per_tensor_scale, device)
         if torch.is_grad_enabled() and (
             weight.scale.requires_grad or (bias is not None and bias.requires_grad)
         ):
@@ -426,7 +451,7 @@ def _validate_weight_contract(
             weight.scale,
             weight.block_size,
             weight.group_size,
-            weight.dtype,
+            weight_dtype,
             row_offsets=weight.row_offsets,
             act_per_tensor_scale=weight.act_per_tensor_scale,
             require_contiguous=True,
@@ -442,12 +467,16 @@ def _validate_weight_contract(
         return
     if _is_nvfp4(weight):
         from piper_kernels.linear.nvfp4 import _validation as nvfp4_validation  # noqa: PLC0415
-        from piper_kernels.linear.nvfp4._functional import (  # noqa: PLC0415
-            supports_common_nvfp4_linear,
-        )
+        from piper_kernels.weights.nvfp4 import _layout as nvfp4_layout  # noqa: PLC0415
 
         require_swizzled = weight.act_quant is not None
-        if not supports_common_nvfp4_linear(input, weight, require_swizzled=require_swizzled):
+        if not (
+            weight_dtype in (torch.float16, torch.bfloat16, torch.float32)
+            and weight.ndim == 2
+            and weight.block_size == nvfp4_layout.BLOCK_SIZE
+            and (weight.is_swizzled_scales if require_swizzled else True)
+            and (weight.per_tensor_scale is None or weight.per_tensor_scale.ndim == 0)
+        ):
             raise ValueError(
                 "NVFP4 linear requires matching floating-point dense activation and "
                 "canonical block-16 NVFP4 weight"
@@ -466,7 +495,7 @@ def _validate_weight_contract(
             nvfp4_validation.validate_activation_scale(
                 weight.act_per_tensor_scale,
                 weight.act_quant == "dynamic",
-                input.device,
+                device,
                 name,
             )
         if torch.is_grad_enabled() and (
@@ -478,39 +507,12 @@ def _validate_weight_contract(
             )
 
 
-def _linear_prepared_convrot_int8(
+def _execute_convrot_int8_prepared(
     prepared: PreparedLinearInput,
     weight: ConvRotInt8Tensor,
-    bias: torch.Tensor | None,
+    canonical_bias: torch.Tensor | None,
 ) -> torch.Tensor:
-    if (
-        prepared.format != "convrot_int8"
-        or prepared.scale is None
-        or prepared.group_size != weight.group_size
-        or not same_tensor_storage(prepared.input_scale_source, weight.act_per_tensor_scale)
-    ):
-        raise ValueError("Prepared linear input is incompatible with ConvRotInt8Tensor weight")
-    from piper_kernels.weights.convrot.int8._quantization import (  # noqa: PLC0415
-        validate_activation_scale as validate_int8_activation_scale,
-    )
-    from piper_kernels.weights.convrot.int8._quantization import (  # noqa: PLC0415
-        validate_storage as validate_int8_storage,
-    )
-
-    weight._require_matrix("linear")
-    validate_int8_storage(weight.qdata, weight.scale, weight.group_size, weight.dtype)
-    validate_int8_activation_scale(weight.act_per_tensor_scale, weight.device)
-    canonical_bias = _validate_prepared_bias(
-        bias, out_features=weight.shape[0], device=weight.device, name="ConvRot linear"
-    )
-    if torch.is_grad_enabled() and (
-        prepared.scale.requires_grad
-        or weight.scale.requires_grad
-        or (canonical_bias is not None and canonical_bias.requires_grad)
-    ):
-        raise RuntimeError(
-            "ConvRot linear does not support autograd; detach its inputs or use no_grad"
-        )
+    assert prepared.scale is not None
     if prepared.data.device.type == "meta":
         return prepared.data.new_empty(
             (*prepared.leading_shape, weight.shape[0]), dtype=prepared.logical_dtype
@@ -519,10 +521,11 @@ def _linear_prepared_convrot_int8(
     from piper_kernels.linear.convrot.int8 import _ops as int8_ops  # noqa: PLC0415
     from piper_kernels.linear.convrot.int8 import reference as int8_ref  # noqa: PLC0415
 
-    if prepared.data.device.type == "cuda" and (
-        torch.compiler.is_compiling()
-        or isinstance(prepared.data, FakeTensor)
-        or _is_fake_tensor(prepared.data)
+    is_compiling = torch.compiler.is_compiling()
+    if (
+        not is_compiling
+        and prepared.data.device.type == "cuda"
+        and (isinstance(prepared.data, FakeTensor) or _is_fake_tensor(prepared.data))
     ):
         return int8_ops.linear_prepared(
             prepared.data,
@@ -538,7 +541,7 @@ def _linear_prepared_convrot_int8(
         else int8_backend.select_linear_backend(prepared.data)
     )
     if backend is None:
-        if weight.shape[0] == 0 or (
+        if (not isinstance(weight.shape[0], torch.SymInt) and weight.shape[0] == 0) or (
             not any(isinstance(dim, torch.SymInt) for dim in prepared.leading_shape)
             and math.prod(prepared.leading_shape) == 0
         ):
@@ -553,6 +556,15 @@ def _linear_prepared_convrot_int8(
             prepared.logical_dtype,
             canonical_bias,
         )
+    if is_compiling:
+        return int8_ops.linear_prepared(
+            prepared.data,
+            prepared.scale,
+            weight.qdata,
+            weight.scale,
+            canonical_bias,
+            prepared.logical_dtype,
+        )
     return backend.linear_prepared(
         prepared.data,
         prepared.scale,
@@ -563,44 +575,15 @@ def _linear_prepared_convrot_int8(
     )
 
 
-def _linear_prepared_nvfp4(
+def _execute_nvfp4_prepared(
     prepared: PreparedLinearInput,
     weight: PiperNVFP4Tensor,
-    bias: torch.Tensor | None,
+    canonical_bias: torch.Tensor | None,
 ) -> torch.Tensor:
     if weight.act_quant is None:
-        if prepared.format != "dense":
-            raise ValueError(
-                f"Prepared input format {prepared.format!r} is incompatible with W4A16 NVFP4 weight"
-            )
-        return F.linear(prepared.data, weight, bias)
-    group_size = weight.group_size if _is_convrot_nvfp4(weight) else 0
-    expected_format: PreparedLinearFormat = "convrot_nvfp4" if group_size else "nvfp4"
-    if (
-        prepared.format != expected_format
-        or prepared.scale is None
-        or prepared.per_tensor_scale is None
-        or prepared.group_size != group_size
-        or prepared.act_quant != weight.act_quant
-        or prepared.high_first != weight.high_first
-        or not same_tensor_storage(prepared.input_scale_source, weight.act_per_tensor_scale)
-    ):
-        raise ValueError(
-            f"Prepared linear input is incompatible with {type(weight).__name__} weight"
-        )
-    if not weight.is_swizzled_scales:
-        raise ValueError("NVFP4 prepared linear requires canonical swizzled scales")
-    canonical_bias = _validate_prepared_bias(
-        bias, out_features=weight.shape[0], device=weight.device, name="NVFP4 linear"
-    )
-    if torch.is_grad_enabled() and (
-        prepared.per_tensor_scale.requires_grad
-        or (weight.per_tensor_scale is not None and weight.per_tensor_scale.requires_grad)
-        or (canonical_bias is not None and canonical_bias.requires_grad)
-    ):
-        raise RuntimeError(
-            "NVFP4 linear does not support autograd; detach its inputs or use no_grad"
-        )
+        return F.linear(prepared.data, weight, canonical_bias)
+    assert prepared.scale is not None
+    assert prepared.per_tensor_scale is not None
     from piper_kernels.linear.nvfp4._functional import canonical_weight_scale  # noqa: PLC0415
 
     weight_scale = canonical_weight_scale(weight)
@@ -633,6 +616,143 @@ def _linear_prepared_nvfp4(
     return result_2d.reshape(*prepared.leading_shape, weight.shape[0])
 
 
+def _execute_validated_linear_prepared(
+    prepared: PreparedLinearInput,
+    weight: torch.Tensor,
+    canonical_bias: torch.Tensor | None,
+) -> torch.Tensor:
+    if _is_convrot_int8(weight):
+        return _execute_convrot_int8_prepared(prepared, weight, canonical_bias)
+
+    if _is_convrot_trellis(weight):
+        if prepared.format == "convrot_int8":
+            assert prepared.scale is not None
+            from piper_kernels.linear.convrot.trellis import _ops as trellis_ops  # noqa: PLC0415
+
+            return trellis_ops.linear(
+                prepared.data,
+                weight.bitstreams,
+                weight.block_scales,
+                weight.scale,
+                weight.row_offsets,
+                canonical_bias,
+                weight.block_size,
+                weight.group_size,
+                prepared.scale,
+                weight.dtype,
+            )
+        from piper_kernels.linear.convrot.trellis import _ops as trellis_ops  # noqa: PLC0415
+
+        return trellis_ops.linear(
+            prepared.data,
+            weight.bitstreams,
+            weight.block_scales,
+            weight.scale,
+            weight.row_offsets,
+            canonical_bias,
+            weight.block_size,
+            weight.group_size,
+        )
+
+    if _is_nvfp4(weight):
+        return _execute_nvfp4_prepared(prepared, weight, canonical_bias)
+
+    return F.linear(prepared.data, weight, canonical_bias)
+
+
+def _validate_prepared_int8_snapshot(
+    prepared: PreparedLinearInput,
+    *,
+    group_size: int,
+    expected_scale_source: torch.Tensor | None,
+    weight_type_name: str,
+) -> None:
+    if (
+        prepared.format != "convrot_int8"
+        or prepared.scale is None
+        or prepared.data.dtype is not torch.int8
+        or prepared.scale.dtype is not torch.float32
+        or prepared.scale.device != prepared.data.device
+        or tuple(prepared.scale.shape) != tuple(prepared.leading_shape)
+        or prepared.group_size != group_size
+        or not same_tensor_storage(prepared.input_scale_source, expected_scale_source)
+    ):
+        raise ValueError(f"Prepared linear input is incompatible with {weight_type_name} weight")
+    if torch.is_grad_enabled() and prepared.scale.requires_grad:
+        raise RuntimeError(
+            "ConvRot linear does not support autograd; detach its inputs or use no_grad"
+        )
+
+
+def _validate_prepared_nvfp4_snapshot(
+    prepared: PreparedLinearInput,
+    weight: PiperNVFP4Tensor,
+) -> None:
+    if weight.act_quant is None:
+        if prepared.format != "dense":
+            raise ValueError(
+                f"Prepared input format {prepared.format!r} is incompatible with W4A16 NVFP4 weight"
+            )
+        return
+    group_size = weight.group_size if _is_convrot_nvfp4(weight) else 0
+    expected_format: PreparedLinearFormat = "convrot_nvfp4" if group_size else "nvfp4"
+    if (
+        prepared.format != expected_format
+        or prepared.scale is None
+        or prepared.per_tensor_scale is None
+        or prepared.group_size != group_size
+        or prepared.act_quant != weight.act_quant
+        or prepared.high_first != weight.high_first
+        or not same_tensor_storage(prepared.input_scale_source, weight.act_per_tensor_scale)
+    ):
+        raise ValueError(
+            f"Prepared linear input is incompatible with {type(weight).__name__} weight"
+        )
+    if torch.is_grad_enabled() and prepared.per_tensor_scale.requires_grad:
+        raise RuntimeError(
+            "NVFP4 linear does not support autograd; detach its inputs or use no_grad"
+        )
+
+
+def _validate_prepared_compatibility(
+    prepared: PreparedLinearInput,
+    weight: torch.Tensor,
+) -> None:
+    if _is_convrot_int8(weight):
+        _validate_prepared_int8_snapshot(
+            prepared,
+            group_size=weight.group_size,
+            expected_scale_source=weight.act_per_tensor_scale,
+            weight_type_name="ConvRotInt8Tensor",
+        )
+        return
+    if _is_convrot_trellis(weight):
+        if prepared.format == "convrot_int8":
+            _validate_prepared_int8_snapshot(
+                prepared,
+                group_size=weight.group_size,
+                expected_scale_source=None,
+                weight_type_name="ConvRotTrellisTensor",
+            )
+            return
+        if prepared.format == "dense":
+            if torch.is_grad_enabled() and prepared.data.requires_grad:
+                raise RuntimeError(
+                    "ConvRot linear does not support autograd; detach its inputs or use no_grad"
+                )
+            return
+        raise ValueError(
+            f"Prepared input format {prepared.format!r} is incompatible with ConvRotTrellisTensor"
+        )
+    if _is_nvfp4(weight):
+        _validate_prepared_nvfp4_snapshot(prepared, weight)
+        return
+    if prepared.format != "dense":
+        raise ValueError(
+            f"Prepared input format {prepared.format!r} is incompatible with dense weight"
+        )
+
+
 def linear_prepared(
     prepared: PreparedLinearInput,
     weight: torch.Tensor,
@@ -646,7 +766,13 @@ def linear_prepared(
         not isinstance(bias, torch.Tensor) or isinstance(bias, QuantizedWeight)
     ):
         raise TypeError(f"Linear bias must be a dense tensor or None, got {type(bias).__name__}")
-    weight, bias = _cast_weight_bias_for_autocast(prepared.data.device, weight, bias)
+    autocast_dtype = linear_autocast_dtype(weight)
+    weight_dtype = _autocast_effective_dtype(weight, prepared.data.device.type, autocast_dtype)
+    bias_dtype = (
+        None
+        if bias is None
+        else _autocast_effective_dtype(bias, prepared.data.device.type, autocast_dtype)
+    )
     if weight.device != prepared.data.device:
         raise ValueError(
             f"Prepared input and weight must share a device, "
@@ -657,48 +783,34 @@ def linear_prepared(
             f"Weight input features {weight.shape[1]} must match prepared input width "
             f"{prepared.in_features}"
         )
-    if weight.dtype is not prepared.logical_dtype:
+    if weight_dtype is not prepared.logical_dtype:
         raise ValueError(
-            f"Weight logical dtype {weight.dtype} must match prepared input dtype "
+            f"Weight logical dtype {weight_dtype} must match prepared input dtype "
             f"{prepared.logical_dtype}"
         )
+    _validate_prepared_compatibility(prepared, weight)
+    _validate_bias_metadata(
+        bias,
+        out_features=weight.shape[0],
+        device=weight.device,
+        bias_dtype=bias_dtype,
+        name="Linear",
+        dense_dtype=(None if isinstance(weight, QuantizedWeight) else weight_dtype),
+    )
+    _validate_weight_contract(prepared.data.device, weight, bias, weight_dtype=weight_dtype)
 
-    if _is_convrot_int8(weight):
-        return _linear_prepared_convrot_int8(prepared, weight, bias)
-
-    if _is_convrot_trellis(weight):
-        if prepared.format == "convrot_int8":
-            if (
-                prepared.scale is None
-                or prepared.group_size != weight.group_size
-                or prepared.input_scale_source is not None
-            ):
-                raise ValueError(
-                    "Prepared linear input is incompatible with ConvRotTrellisTensor weight"
-                )
-            from piper_kernels.linear.convrot.trellis._functional import (  # noqa: PLC0415
-                convrot_trellis_linear_prepared,
-            )
-
-            return convrot_trellis_linear_prepared(prepared.data, prepared.scale, weight, bias)
-        if prepared.format == "dense":
-            from piper_kernels.linear.convrot.trellis import (  # noqa: PLC0415
-                convrot_trellis_linear,
-            )
-
-            return convrot_trellis_linear(prepared.data, weight, bias)
-        raise ValueError(
-            f"Prepared input format {prepared.format!r} is incompatible with ConvRotTrellisTensor"
-        )
-
-    if _is_nvfp4(weight):
-        return _linear_prepared_nvfp4(prepared, weight, bias)
-
-    if prepared.format != "dense":
-        raise ValueError(
-            f"Prepared input format {prepared.format!r} is incompatible with dense weight"
-        )
-    return F.linear(prepared.data, weight, bias)
+    converted_weight = _cast_for_autocast(weight, weight_dtype)
+    converted_bias = (
+        None
+        if bias is None
+        else _cast_for_autocast(bias, bias_dtype if bias_dtype is not None else bias.dtype)
+    )
+    canonical_bias = (
+        converted_bias
+        if converted_bias is None or not isinstance(converted_weight, QuantizedWeight)
+        else converted_bias.contiguous()
+    )
+    return _execute_validated_linear_prepared(prepared, converted_weight, canonical_bias)
 
 
 def _normalize_projection(spec: LinearProjectionSpec) -> tuple[torch.Tensor, torch.Tensor | None]:
@@ -788,8 +900,7 @@ def linear_projections(
     (including mixed ``ConvRotInt8Tensor`` and ``ConvRotTrellisTensor`` weights with
     matching ``group_size`` on SM80+ or RDNA4) share a single input preparation call.
     """
-    if not isinstance(input, torch.Tensor) or isinstance(input, QuantizedWeight):
-        raise TypeError("linear_projections requires a dense tensor input")
+    validated_input = _validate_input_metadata(input, "linear_projections")
     if isinstance(projections, torch.Tensor):
         raise TypeError("projections must be a sequence of weights or (weight, bias) pairs")
     validate_input_activation(activation_fn)
@@ -798,32 +909,45 @@ def linear_projections(
     if not normalized:
         return ()
 
-    # Validate all sibling operands up front before launching any preparation or projection.
-    validated_pairs: list[tuple[torch.Tensor, torch.Tensor | None]] = []
+    # Validate all sibling metadata up front before allocating or casting any tensor.
+    autocast_dtype = linear_autocast_dtype(validated_input)
+    input_dtype = _autocast_effective_dtype(
+        validated_input, validated_input.device.type, autocast_dtype
+    )
+    leading_shape = tuple(validated_input.shape[:-1])
+    validated_specs: list[
+        tuple[
+            torch.Tensor, torch.dtype, torch.Tensor | None, torch.dtype | None, int | torch.SymInt
+        ]
+    ] = []
     for weight, bias in normalized:
-        converted_input, converted_weight, _, _ = _validate_prepare_operands(
-            input, weight, activation_fn, up_first
+        weight_dtype = _autocast_effective_dtype(
+            weight, validated_input.device.type, autocast_dtype
         )
-        converted_bias = (
+        in_features = _validate_prepare_metadata(
+            validated_input,
+            weight,
+            input_dtype=input_dtype,
+            weight_dtype=weight_dtype,
+            activation_fn=activation_fn,
+        )
+        bias_dtype = (
             None
             if bias is None
-            else _cast_weight_bias_for_autocast(input.device, converted_weight, bias)[1]
+            else _autocast_effective_dtype(bias, validated_input.device.type, autocast_dtype)
         )
-        if converted_bias is not None:
-            _validate_prepared_bias(
-                converted_bias,
-                out_features=converted_weight.shape[0],
-                device=converted_weight.device,
-                name="Linear",
-                dense_dtype=(
-                    None
-                    if isinstance(converted_weight, QuantizedWeight)
-                    else converted_weight.dtype
-                ),
-            )
-        _validate_weight_contract(converted_input, converted_weight, converted_bias)
-        validated_pairs.append((converted_weight, converted_bias))
+        _validate_bias_metadata(
+            bias,
+            out_features=weight.shape[0],
+            device=weight.device,
+            bias_dtype=bias_dtype,
+            name="Linear",
+            dense_dtype=(None if isinstance(weight, QuantizedWeight) else weight_dtype),
+        )
+        _validate_weight_contract(validated_input.device, weight, bias, weight_dtype=weight_dtype)
+        validated_specs.append((weight, weight_dtype, bias, bias_dtype, in_features))
 
+    converted_input = _cast_for_autocast(validated_input, input_dtype)
     cache: list[
         tuple[
             tuple[PreparedLinearFormat, torch.dtype, int, str | None, bool, torch.Tensor | None],
@@ -831,15 +955,33 @@ def linear_projections(
         ]
     ] = []
     outputs: list[torch.Tensor] = []
-    for weight, bias in validated_pairs:
-        descriptor = _weight_prep_descriptor(input.device, weight)
+    for weight, weight_dtype, bias, bias_dtype, in_features in validated_specs:
+        converted_weight = _cast_for_autocast(weight, weight_dtype)
+        converted_bias = (
+            None
+            if bias is None
+            else _cast_for_autocast(bias, bias_dtype if bias_dtype is not None else bias.dtype)
+        )
+        canonical_bias = (
+            converted_bias
+            if converted_bias is None or not isinstance(converted_weight, QuantizedWeight)
+            else converted_bias.contiguous()
+        )
+        descriptor = _weight_prep_descriptor(converted_input.device, converted_weight)
         prepared = _find_matching_prepared(cache, descriptor)
         if prepared is None:
-            prepared = prepare_linear_input(
-                input, weight, activation_fn=activation_fn, up_first=up_first
+            prepared = _prepare_validated_input(
+                converted_input,
+                converted_weight,
+                leading_shape,
+                in_features,
+                activation_fn,
+                up_first,
             )
             cache.append((descriptor, prepared))
-        outputs.append(linear_prepared(prepared, weight, bias))
+        outputs.append(
+            _execute_validated_linear_prepared(prepared, converted_weight, canonical_bias)
+        )
     return tuple(outputs)
 
 

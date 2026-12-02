@@ -21,6 +21,7 @@ from _accelerators import (
 from torch._dynamo.testing import CompileCounterWithBackend
 from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.nn import functional as F  # noqa: N812
+from torch.utils._python_dispatch import TorchDispatchMode
 
 from piper_kernels.gguf import GGUFQuantizationType
 from piper_kernels.linear import (
@@ -1191,3 +1192,271 @@ def test_cudagraph_capture_and_replay_gpu() -> None:
         assert torch.equal(out_t, F.linear(new_x, w_trellis))
         assert torch.equal(out_i, F.linear(new_x, w_int8))
         assert torch.allclose(out_d, F.linear(new_x, w_dense), atol=1e-2, rtol=1e-2)
+
+
+class _InputCastCounter(TorchDispatchMode):
+    def __init__(self, target: torch.Tensor) -> None:
+        self.target = target
+        self.count = 0
+
+    def __torch_dispatch__(
+        self,
+        func: object,
+        types: tuple[type, ...],
+        args: tuple[object, ...] = (),
+        kwargs: dict[str, object] | None = None,
+    ) -> object:
+        if func is torch.ops.aten._to_copy.default and args and args[0] is self.target:
+            self.count += 1
+        return func(*args, **(kwargs or {}))  # type: ignore[operator]
+
+
+def test_autocast_linear_projections_casts_input_once_cpu() -> None:
+    torch.manual_seed(83)
+    x_fp32 = torch.randn(6, 64, dtype=torch.float32)
+    w1 = ConvRotInt8Tensor.from_hp(torch.randn(32, 64, dtype=torch.bfloat16), group_size=64)
+    w2 = ConvRotInt8Tensor.from_hp(torch.randn(16, 64, dtype=torch.bfloat16), group_size=64)
+    w3 = torch.randn(24, 64, dtype=torch.float32)
+    b3 = torch.randn(24, dtype=torch.float32)
+
+    counter = _InputCastCounter(x_fp32)
+    with torch.autocast("cpu", dtype=torch.bfloat16), counter:
+        o1, o2, o3 = linear_projections(x_fp32, [w1, w2, (w3, b3)])
+    assert counter.count == 1
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        assert torch.equal(o1, F.linear(x_fp32, w1))
+        assert torch.equal(o2, F.linear(x_fp32, w2))
+        assert torch.allclose(o3, F.linear(x_fp32, w3, b3), atol=1e-3, rtol=1e-3)
+
+    # Failing validation on a later sibling performs zero input casts.
+    bad_w = torch.randn(16, 32, dtype=torch.bfloat16)
+    fail_counter = _InputCastCounter(x_fp32)
+    with (
+        torch.autocast("cpu", dtype=torch.bfloat16),
+        fail_counter,
+        pytest.raises(ValueError, match="features"),
+    ):
+        linear_projections(x_fp32, [w1, bad_w])
+    assert fail_counter.count == 0
+
+
+@_trellis_w8a8
+def test_autocast_linear_projections_casts_input_once_gpu() -> None:
+    torch.manual_seed(89)
+    device = torch.device("cuda")
+    x_fp32 = torch.randn(8, 256, device=device, dtype=torch.float32)
+    wq = _make_trellis_weight(
+        64, 256, block_size=256, group_size=256, dtype=torch.bfloat16, device=device, seed=1
+    )
+    wk = _make_trellis_weight(
+        64, 256, block_size=256, group_size=256, dtype=torch.bfloat16, device=device, seed=2
+    )
+    wv = ConvRotInt8Tensor.from_hp(
+        torch.randn(64, 256, device=device, dtype=torch.bfloat16), group_size=256
+    )
+
+    counter = _InputCastCounter(x_fp32)
+    with torch.autocast("cuda", dtype=torch.bfloat16), counter:
+        oq, ok, ov = linear_projections(x_fp32, [wq, wk, wv])
+    assert counter.count == 1
+    with torch.autocast("cuda", dtype=torch.bfloat16):
+        assert torch.equal(oq, F.linear(x_fp32, wq))
+        assert torch.equal(ok, F.linear(x_fp32, wk))
+        assert torch.equal(ov, F.linear(x_fp32, wv))
+
+
+@_gpu
+def test_torch_compile_convrot_int8_preserves_portable_fallback_on_sm70_gpu(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    if torch.version.hip is not None:
+        pytest.skip("SM70 capability mock runs on NVIDIA CUDA builds")
+    torch.manual_seed(97)
+    device = torch.device("cuda")
+    w1 = ConvRotInt8Tensor.from_hp(
+        torch.randn(64, 128, device=device, dtype=torch.bfloat16), group_size=64
+    )
+    w2 = ConvRotInt8Tensor.from_hp(
+        torch.randn(32, 128, device=device, dtype=torch.bfloat16), group_size=64
+    )
+    b1 = torch.randn(64, device=device, dtype=torch.bfloat16)
+
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _device=None: (7, 0))
+
+    captured_targets: list[object] = []
+
+    def _capture_eager(
+        gm: torch.fx.GraphModule, _example_inputs: list[torch.Tensor]
+    ) -> torch.fx.GraphModule:
+        captured_targets.extend(
+            node.target for node in gm.graph.nodes if node.op == "call_function"
+        )
+        return gm
+
+    @torch.compile(backend=_capture_eager, fullgraph=True, dynamic=True)
+    def compiled_fn(inp: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        return linear_projections(inp, [(w1, b1), w2])
+
+    for rows in (2, 4, 8):
+        xi = torch.randn(rows, 128, device=device, dtype=torch.bfloat16)
+        c1, c2 = compiled_fn(xi)
+        e1, e2 = linear_projections(xi, [(w1, b1), w2])
+        assert torch.allclose(c1, e1, atol=1e-2, rtol=1e-2)
+        assert torch.allclose(c2, e2, atol=1e-2, rtol=1e-2)
+    assert torch.ops.piper_kernels.convrot_int8_linear_prepared.default not in captured_targets
+
+
+@pytest.mark.parametrize("mode", ["meta", "fake"])
+def test_scale_alias_compatibility_on_meta_and_fake_tensor(mode: str) -> None:
+    if mode == "meta":
+        base = torch.empty(2, dtype=torch.float32, device="meta")
+        w1 = ConvRotInt8Tensor.from_quantized(
+            torch.empty(32, 64, dtype=torch.int8, device="meta"),
+            torch.empty(32, 1, dtype=torch.float32, device="meta"),
+            group_size=64,
+            logical_dtype=torch.bfloat16,
+            act_per_tensor_scale=base[0],
+        )
+        w2 = ConvRotInt8Tensor.from_quantized(
+            torch.empty(16, 64, dtype=torch.int8, device="meta"),
+            torch.empty(16, 1, dtype=torch.float32, device="meta"),
+            group_size=64,
+            logical_dtype=torch.bfloat16,
+            act_per_tensor_scale=base[0].view(()),
+        )
+        w_other = ConvRotInt8Tensor.from_quantized(
+            torch.empty(16, 64, dtype=torch.int8, device="meta"),
+            torch.empty(16, 1, dtype=torch.float32, device="meta"),
+            group_size=64,
+            logical_dtype=torch.bfloat16,
+            act_per_tensor_scale=base[1],
+        )
+        x = torch.empty(4, 64, dtype=torch.bfloat16, device="meta")
+        prep = prepare_linear_input(x, w1)
+        out = linear_prepared(prep, w2)
+        assert out.shape == (4, 16)
+        with pytest.raises(ValueError, match="incompatible"):
+            linear_prepared(prep, w_other)
+        return
+
+    with FakeTensorMode():
+        base = torch.empty(2, dtype=torch.float32, device="cuda")
+        w1 = ConvRotInt8Tensor.from_quantized(
+            torch.empty(32, 64, dtype=torch.int8, device="cuda"),
+            torch.empty(32, 1, dtype=torch.float32, device="cuda"),
+            group_size=64,
+            logical_dtype=torch.bfloat16,
+            act_per_tensor_scale=base[0],
+        )
+        w2 = ConvRotInt8Tensor.from_quantized(
+            torch.empty(16, 64, dtype=torch.int8, device="cuda"),
+            torch.empty(16, 1, dtype=torch.float32, device="cuda"),
+            group_size=64,
+            logical_dtype=torch.bfloat16,
+            act_per_tensor_scale=base[0].view(()),
+        )
+        w_other = ConvRotInt8Tensor.from_quantized(
+            torch.empty(16, 64, dtype=torch.int8, device="cuda"),
+            torch.empty(16, 1, dtype=torch.float32, device="cuda"),
+            group_size=64,
+            logical_dtype=torch.bfloat16,
+            act_per_tensor_scale=base[1],
+        )
+        x = torch.empty(4, 64, dtype=torch.bfloat16, device="cuda")
+        prep = prepare_linear_input(x, w1)
+        out = linear_prepared(prep, w2)
+        assert out.shape == (4, 16)
+        with pytest.raises(ValueError, match="incompatible"):
+            linear_prepared(prep, w_other)
+
+
+@_int8_gpu
+def test_torch_compile_preserves_scale_alias_reuse_and_guards_soundness_gpu() -> None:
+    torch.manual_seed(101)
+    device = torch.device("cuda")
+    base_scale = torch.tensor([0.05, 0.08], device=device, dtype=torch.float32)
+    distinct_scale = torch.tensor(0.05, device=device, dtype=torch.float32)
+    w1 = ConvRotInt8Tensor.from_hp(
+        torch.randn(64, 256, device=device, dtype=torch.bfloat16),
+        group_size=256,
+        act_per_tensor_scale=base_scale[0],
+    )
+    w2 = ConvRotInt8Tensor.from_hp(
+        torch.randn(64, 256, device=device, dtype=torch.bfloat16),
+        group_size=256,
+        act_per_tensor_scale=base_scale[0].view(()),
+    )
+    w_distinct = ConvRotInt8Tensor.from_hp(
+        torch.randn(64, 256, device=device, dtype=torch.bfloat16),
+        group_size=256,
+        act_per_tensor_scale=distinct_scale,
+    )
+
+    # 1. Explicit prepare_linear_input + linear_prepared across aliased scale views under compile.
+    counter = CompileCounterWithBackend("inductor")
+
+    def reuse_fn(inp: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        prep = prepare_linear_input(inp, w1)
+        return linear_prepared(prep, w1), linear_prepared(prep, w2)
+
+    compiled_reuse = torch.compile(reuse_fn, backend=counter, fullgraph=True, dynamic=True)
+    for rows in (3, 8, 16):
+        xi = torch.randn(rows, 256, device=device, dtype=torch.bfloat16)
+        (y1, y2), launches = _record_triton_launches(lambda xi=xi: compiled_reuse(xi))
+        assert len([n for n in launches if _is_int8_prep_kernel(n)]) == 1, (rows, launches)
+        assert torch.equal(y1, F.linear(xi, w1))
+        assert torch.equal(y2, F.linear(xi, w2))
+    assert counter.frame_count == 1
+
+    # 2. linear_projections shares one prep across aliased scale views under compile.
+    @torch.compile(fullgraph=True, dynamic=True)
+    def proj_fn(inp: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        return linear_projections(inp, [w1, w2])
+
+    x_test = torch.randn(8, 256, device=device, dtype=torch.bfloat16)
+    _ = proj_fn(x_test)
+    (p1, p2), proj_launches = _record_triton_launches(lambda: proj_fn(x_test))
+    assert len([n for n in proj_launches if _is_int8_prep_kernel(n)]) == 1, proj_launches
+    assert torch.equal(p1, F.linear(x_test, w1))
+    assert torch.equal(p2, F.linear(x_test, w2))
+
+    # 3. Guard soundness: compiling with aliased arg weights must still reject non-aliased weights.
+    @torch.compile(fullgraph=True)
+    def arg_reuse_fn(
+        inp: torch.Tensor, wa: ConvRotInt8Tensor, wb: ConvRotInt8Tensor
+    ) -> torch.Tensor:
+        prep = prepare_linear_input(inp, wa)
+        return linear_prepared(prep, wb)
+
+    assert torch.equal(arg_reuse_fn(x_test, w1, w2), F.linear(x_test, w2))
+    with pytest.raises((ValueError, torch._dynamo.exc.Unsupported), match="incompatible"):
+        arg_reuse_fn(x_test, w1, w_distinct)
+
+
+@_sm120
+def test_torch_compile_preserves_nvfp4_scale_alias_reuse_gpu() -> None:
+    torch.manual_seed(103)
+    device = torch.device("cuda")
+    base_scale = torch.tensor([0.5, 0.8], device=device, dtype=torch.float32)
+    w1 = _make_nvfp4_weight(
+        128, 256, device=device, act_quant="static", act_per_tensor_scale=base_scale[0], seed=1
+    )
+    w2 = _make_nvfp4_weight(
+        128,
+        256,
+        device=device,
+        act_quant="static",
+        act_per_tensor_scale=base_scale[0].view(()),
+        seed=2,
+    )
+
+    @torch.compile(fullgraph=True, dynamic=True)
+    def fn(inp: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        prep = prepare_linear_input(inp, w1)
+        return linear_prepared(prep, w1), linear_prepared(prep, w2)
+
+    for rows in (3, 8, 16):
+        xi = torch.randn(rows, 256, device=device, dtype=torch.bfloat16)
+        o1, o2 = fn(xi)
+        assert torch.equal(o1, F.linear(xi, w1))
+        assert torch.equal(o2, F.linear(xi, w2))
