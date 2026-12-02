@@ -1,4 +1,4 @@
-"""NVIDIA SM12x zero-SMEM Gluon ``dp4a`` W8A8 GEMV kernel and offline compiler for Trellis v4."""
+"""NVIDIA SM80+ zero-SMEM Gluon ``dp4a`` W8A8 GEMV kernel and offline compiler for Trellis v4."""
 
 # Gluon exposes low-level signatures and layouts that are not modeled by static type checkers.
 # ruff: noqa: ANN001, ANN202, PLR0913, PLR0915, PLR0917
@@ -98,7 +98,7 @@ def trellis_dp4a_w8a8_gemv_kernel(
     whole_blk: gl.constexpr,
     is_splitk: gl.constexpr,
 ):
-    """Fused SM12x zero-SMEM Gluon ``dp4a`` W8A8 Split-K GEMV for Trellis v4."""
+    """Fused SM80+ zero-SMEM Gluon ``dp4a`` W8A8 Split-K GEMV for Trellis v4."""
     gl.static_assert(
         (block_size == 64) | (block_size == 128) | (block_size == 192) | (block_size == 256)
     )
@@ -255,7 +255,7 @@ def launch_w8a8_gemv(
     block_size: int,
     schedule: NvidiaW8A8GemvSchedule,
 ) -> bool:
-    """Launch SM12x zero-SMEM Gluon ``dp4a`` W8A8 GEMV when aligned; return False to fall back."""
+    """Launch SM80+ zero-SMEM Gluon ``dp4a`` W8A8 GEMV when aligned; return False to fall back."""
     if (
         input_qdata.data_ptr() % 4 != 0
         or bitstreams.data_ptr() % 4 != 0
@@ -355,9 +355,9 @@ def compile_w8a8_gemv(
     variable_rows: bool = False,
     compile_fn: TritonCompileFn = default_triton_compile,
 ) -> dict[str, triton.compiler.CompiledKernel]:
-    """Compile the SM12x zero-SMEM Gluon ``dp4a`` W8A8 GEMV (and Split-K reducer) offline."""
+    """Compile the SM80+ zero-SMEM Gluon ``dp4a`` W8A8 GEMV (and Split-K reducer) offline."""
     if input_dtype not in TRITON_FLOAT_POINTER_TYPES:
-        raise ValueError(f"Unsupported SM12x W8A8 GEMV input dtype: {input_dtype}")
+        raise ValueError(f"Unsupported SM80+ W8A8 GEMV input dtype: {input_dtype}")
     if bias_dtype is not None and bias_dtype not in TRITON_FLOAT_POINTER_TYPES:
         raise ValueError(f"Unsupported Trellis bias dtype: {bias_dtype}")
 

@@ -21,6 +21,17 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- `piper_kernels.linear.convrot.trellis` and `piper_kernels.moe` (NVIDIA SM80+): extended
+  the fused zero-SMEM Gluon `dp4a` W8A8 GEMV (`M = 1..8` linear; `m1`/`batched` MoE) and
+  Ampere `async_copy` + `mma_v2` Gluon SMEM W8A8 kernels (`M = 9..256` linear; `avg_m <= 512`
+  MoE prefill, uniform/2-D/1-D `slot_offsets`) from SM12x to all NVIDIA SM80+ GPUs
+  (`sm80`/`sm86`/`sm89`/`sm90`/`sm120`/`sm121`), gated SM12x-specific `maxnreg` caps and
+  selected 2-warp `m1` MoE decode on consumer SM8x (`sm86`/`sm89`, 16 CTAs/SM cap) so
+  SM80–SM90 compile cleanly without register spills, and added `group_m = 8` L2 tile
+  swizzling to dense Trellis Gluon W8A8. Verified live on NVIDIA GeForce RTX 5090 (`sm120`),
+  CPU/`meta`, and offline CUBIN compilation across `sm80`/`sm86`/`sm89`/`sm90`/`sm120`/`sm121`;
+  live `sm80`–`sm90` and `sm121` GPUs were not exercised locally.
+
 - `piper_kernels.linear.convrot.int8`, `piper_kernels.linear.convrot.trellis`, and
   `piper_kernels.fusions.ffn`: accelerated wide-`K` ConvRot INT8 input preparation beyond
   the fused whole-row cutoff (`in_features > 16384` on AMD, `> 49152` on NVIDIA) with

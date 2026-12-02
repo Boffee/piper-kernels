@@ -1,4 +1,4 @@
-"""NVIDIA SM12x Gluon SMEM W8A8 ``mma_v2`` grouped MoE kernel and offline compiler (Trellis v4)."""
+"""NVIDIA SM80+ Gluon SMEM W8A8 ``mma_v2`` grouped MoE kernel and offline compiler (Trellis v4)."""
 
 # Gluon exposes low-level layouts and inline PTX signatures not modeled by static type checkers.
 # ruff: noqa: ANN001, ANN202, PLR0913, PLR0917
@@ -80,7 +80,7 @@ def trellis_moe_gluon_w8a8_kernel(
     gather_free: gl.constexpr = False,
     has_tail_bytes: gl.constexpr = False,
 ):
-    """Decode uniform or variable-row Trellis v4 MoE blocks into SMEM and run SM12x ``mma_v2``."""
+    """Decode uniform or variable-row Trellis v4 MoE blocks into SMEM and run SM80+ ``mma_v2``."""
     pid_n = gl.program_id(0)
     pid_tile = gl.program_id(1)
     slot = gl.load(tile_slots_ptr + pid_tile).to(gl.int64)
@@ -190,7 +190,7 @@ def launch_moe_gluon_w8a8(
     top_k: int = 1,
     gather_free: bool = False,
 ) -> None:
-    """Launch SM12x Gluon SMEM W8A8 grouped ``mma_v2`` MoE kernel for ``schedule``."""
+    """Launch SM80+ Gluon SMEM W8A8 grouped ``mma_v2`` MoE kernel for ``schedule``."""
     _num_slots, out_features, blocks_per_row = block_scales.shape
     variable_rows = row_offsets is not None
     has_slot_offsets = variable_rows and slot_offsets is not None
@@ -266,7 +266,7 @@ def compile_moe_gluon_w8a8(
     has_tail_bytes: bool = False,
     compile_fn: TritonCompileFn = default_triton_compile,
 ) -> triton.compiler.CompiledKernel:
-    """Compile the SM12x Gluon SMEM W8A8 MoE grouped ``mma_v2`` kernel offline for ``target``."""
+    """Compile the SM80+ Gluon SMEM W8A8 MoE grouped ``mma_v2`` kernel offline for ``target``."""
     del layout
     out_ty = TRITON_FLOAT_POINTER_TYPES[out_dtype]
     eff_slot_offsets = variable_rows and has_slot_offsets

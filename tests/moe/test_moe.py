@@ -19,6 +19,7 @@ from _accelerators import (
     mock_cuda_target,
     mock_rocm_target,
     rocm_fences_only_lds,
+    sm80_plus_available,
     trellis_moe_available,
     w4a16_nvfp4_available,
 )
@@ -72,13 +73,6 @@ def _is_rdna4_gpu() -> bool:
     return arch in ("gfx1200", "gfx1201")
 
 
-def _is_sm12x_gpu() -> bool:
-    if torch.version.hip is not None or not torch.cuda.is_available():
-        return False
-    major, minor = torch.cuda.get_device_capability(0)
-    return major == 12 and minor in (0, 1)
-
-
 _SM75_SHARED_MEMORY_LIMIT = 64 * 1024
 _SM120_SHARED_MEMORY_LIMIT = 99 * 1024
 _NVIDIA_TARGETS = [
@@ -118,7 +112,7 @@ def _compile_nvidia_and_assert_clean(
         assert spills_by_hash[kernel.hash] <= limit
         assert kernel.metadata.shared <= smem_limit
         if check_int8_mma and name.startswith(("int8_matmul", "int8_grouped")):
-            assert "mma.sync" in ptx
+            assert "mma.sync" in ptx or "wgmma.mma_async" in ptx
     return compiled
 
 
@@ -5770,7 +5764,7 @@ def test_offline_nvidia_trellis_compile_zero_spills(
         has_slot_offsets=has_slot_offsets,
     )
     assert {"trellis_fp16_gemv_up", "trellis_fp16_gemv_down"}.isdisjoint(compiled)
-    if target.arch in (120, 121):
+    if target.arch >= 80:
         _assert_sm12x_trellis_compiled_keys(
             compiled,
             regime=regime,
@@ -5778,14 +5772,6 @@ def test_offline_nvidia_trellis_compile_zero_spills(
             split_k=split_k,
             variable_rows=variable_rows,
         )
-    elif regime == "prefill" and target.arch >= 80:
-        assert {"trellis_decode", "int8_grouped_up", "int8_grouped_down"}.issubset(compiled)
-        assert {
-            "trellis_w8a8_gemv_up",
-            "trellis_w8a8_gemv_down",
-            "trellis_gluon_w8a8_up",
-            "trellis_gluon_w8a8_down",
-        }.isdisjoint(compiled)
     else:
         assert {"trellis_gemv_up", "trellis_gemv_down"}.issubset(compiled)
         assert {
@@ -6097,9 +6083,13 @@ def test_offline_rdna4_trellis_moe_fast_paths_and_exclusions() -> None:
 
 
 def test_offline_nvidia_sm12x_trellis_w8a8_fast_paths_and_exclusions() -> None:
+    sm75 = GPUTarget("cuda", 75, 32)
+    sm80 = GPUTarget("cuda", 80, 32)
+    sm86 = GPUTarget("cuda", 86, 32)
+    sm89 = GPUTarget("cuda", 89, 32)
+    sm90 = GPUTarget("cuda", 90, 32)
     sm120 = GPUTarget("cuda", 120, 32)
     sm121 = GPUTarget("cuda", 121, 32)
-    sm89 = GPUTarget("cuda", 89, 32)
     fp16_keys = {
         "trellis_fp16_gemv_up",
         "trellis_fp16_gemv_down",
@@ -6116,9 +6106,13 @@ def test_offline_nvidia_sm12x_trellis_w8a8_fast_paths_and_exclusions() -> None:
     w8a8_gemv_keys = {"trellis_w8a8_gemv_up", "trellis_w8a8_gemv_down"}
     gluon_keys = {"trellis_gluon_w8a8_up", "trellis_gluon_w8a8_down"}
 
-    # 1. Eligible SM12x decode shapes (m1 + batched, uniform/var2d/var1d, bs=64/128/192/256,
+    # 1. Eligible SM80+ decode shapes (m1 + batched, uniform/var2d/var1d, bs=64/128/192/256,
     #    bf16/fp16/fp32) compile zero-spill, zero-SMEM dp4a W8A8 MoE GEMV kernels.
     for target, rows, bs, hidden, inter, var_rows, has_so, split_k, dtype in (
+        (sm80, 1, 256, 512, 512, True, True, 2, torch.bfloat16),
+        (sm86, 8, 256, 512, 512, True, True, 1, torch.bfloat16),
+        (sm89, 1, 192, 384, 384, True, False, 1, torch.float16),
+        (sm90, 1, 256, 512, 512, True, True, 2, torch.bfloat16),
         (sm120, 1, 64, 256, 256, False, False, 2, torch.bfloat16),
         (sm120, 4, 128, 256, 256, True, True, 1, torch.float16),
         (sm120, 1, 192, 384, 384, True, False, 2, torch.float32),
@@ -6150,9 +6144,15 @@ def test_offline_nvidia_sm12x_trellis_w8a8_fast_paths_and_exclusions() -> None:
         for name in w8a8_gemv_keys:
             _assert_sm12x_trellis_w8a8_gemv_ptx(compiled[name], variable_rows=var_rows)
 
-    # 2. Eligible SM12x prefill shapes across all 4 avg_m tiers (16, 32, 64, 128), bs=64..256,
+    # 2. Eligible SM80+ prefill shapes across all 4 avg_m tiers (16, 32, 64, 128), bs=64..256,
     #    uniform/var2d/var1d, bf16/fp16/fp32 compile zero-spill Gluon SMEM mma_v2 kernels.
     for target, rows, bs, hidden, inter, var_rows, has_so, dtype in (
+        (sm80, 32, 64, 256, 256, True, True, torch.bfloat16),
+        (sm80, 512, 256, 512, 512, True, True, torch.bfloat16),
+        (sm86, 128, 128, 256, 256, True, True, torch.float16),
+        (sm89, 512, 256, 512, 512, False, False, torch.bfloat16),
+        (sm90, 32, 64, 256, 256, False, False, torch.bfloat16),
+        (sm90, 512, 256, 512, 512, True, True, torch.bfloat16),
         (sm120, 32, 64, 256, 256, False, False, torch.bfloat16),
         (sm120, 32, 64, 256, 256, True, False, torch.bfloat16),
         (sm120, 128, 128, 256, 256, True, True, torch.float16),
@@ -6184,7 +6184,7 @@ def test_offline_nvidia_sm12x_trellis_w8a8_fast_paths_and_exclusions() -> None:
         for name in gluon_keys:
             _assert_sm12x_trellis_gluon_ptx(compiled[name], variable_rows=var_rows)
 
-    # 3. Exclusions: avg_m > 512 prefill, unsupported block_size (224/16), and SM89.
+    # 3. Exclusions: avg_m > 512 prefill, unsupported block_size (224/16), and SM75.
     all_fast = fp16_keys | w8a8_gemv_keys | gluon_keys
     for target, ex_kwargs in (
         (
@@ -6225,8 +6225,8 @@ def test_offline_nvidia_sm12x_trellis_w8a8_fast_paths_and_exclusions() -> None:
             },
         ),
         (sm120, {"rows": 1, "logical_dtype": torch.bfloat16, "block_size": 16, "group_size": 16}),
-        (sm89, {"rows": 1, "logical_dtype": torch.bfloat16, "block_size": 256, "group_size": 64}),
-        (sm89, {"rows": 32, "logical_dtype": torch.bfloat16, "block_size": 64, "group_size": 64}),
+        (sm75, {"rows": 1, "logical_dtype": torch.bfloat16, "block_size": 256, "group_size": 64}),
+        (sm75, {"rows": 32, "logical_dtype": torch.bfloat16, "block_size": 64, "group_size": 64}),
     ):
         compiled_ex = moe_triton.compile_moe_kernels(
             target,
@@ -6284,10 +6284,22 @@ def test_offline_trellis_compile_validation_errors() -> None:
 
 
 def test_offline_trellis_non_multiple_of_16_block_size_compiles() -> None:
+    sm75 = GPUTarget("cuda", 75, 32)
     sm80 = GPUTarget("cuda", 80, 32)
     sm120 = GPUTarget("cuda", 120, 32)
+    decode_sm75 = _compile_nvidia_and_assert_clean(
+        sm75,
+        weight_format="convrot_trellis",
+        rows=1,
+        top_k=2,
+        hidden_size=3200,
+        intermediate_size=3200,
+        group_size=64,
+        block_size=200,
+    )
     decode_sm80 = _compile_nvidia_and_assert_clean(
         sm80,
+        check_int8_mma=True,
         weight_format="convrot_trellis",
         rows=1,
         top_k=2,
@@ -6318,7 +6330,8 @@ def test_offline_trellis_non_multiple_of_16_block_size_compiles() -> None:
         group_size=64,
         block_size=200,
     )
-    assert {"trellis_gemv_up", "trellis_gemv_down"}.issubset(decode_sm80)
+    assert {"trellis_gemv_up", "trellis_gemv_down"}.issubset(decode_sm75)
+    assert {"trellis_decode", "int8_grouped_up", "int8_grouped_down"}.issubset(decode_sm80)
     assert {"trellis_decode", "int8_grouped_up", "int8_grouped_down"}.issubset(decode_sm120)
     assert {"trellis_decode", "int8_grouped_up", "int8_grouped_down"}.issubset(prefill_compiled)
 
@@ -6377,7 +6390,7 @@ def _assert_trellis_decode_matches_oracle(
     accumulate: bool = False,
     rdna4_device: bool | None = None,
 ) -> None:
-    use_w8a8 = (_is_rdna4_gpu() or _is_sm12x_gpu()) if rdna4_device is None else rdna4_device
+    use_w8a8 = (_is_rdna4_gpu() or sm80_plus_available()) if rdna4_device is None else rdna4_device
     if use_w8a8 and _INT8_MOE_GPU_AVAILABLE:
         _assert_trellis_prefill_matches_oracle(
             actual,
@@ -6445,7 +6458,7 @@ def test_gpu_trellis_m1_and_batched_parity(
 
     expected_gemv = (
         "trellis_moe_dp4a_w8a8_gemv_kernel"
-        if _is_sm12x_gpu()
+        if sm80_plus_available()
         else ("trellis_moe_int8_dot4_gemv_kernel" if _is_rdna4_gpu() else "trellis_moe_gemv_kernel")
     )
     out, launches = _record_triton_launches(
@@ -6584,7 +6597,7 @@ def test_gpu_trellis_single_slot_high_tile_batched_parity() -> None:
     # avg_m = 16 > 8 routes to Gluon W8A8 on RDNA4; SM12x runs dp4a W8A8 GEMV; others run A16 GEMV.
     expected_kernel = (
         "trellis_moe_dp4a_w8a8_gemv_kernel"
-        if _is_sm12x_gpu()
+        if sm80_plus_available()
         else ("trellis_moe_gluon_w8a8_kernel" if _is_rdna4_gpu() else "trellis_moe_gemv_kernel")
     )
     out_hi, launches_hi = _record_triton_launches(lambda: moe_ffn(x_hi, w_hi, ids_hi, wts_hi))
@@ -6611,7 +6624,7 @@ def _assert_trellis_prefill_multiwindow_dispatch() -> None:
     decode_launches = [name for name in launches_m if "decode_slots_int8_kernel" in name]
     grouped_launches = [name for name in launches_m if "int8_moe_grouped_gemm_kernel" in name]
     gluon_launches = [name for name in launches_m if "trellis_moe_gluon_w8a8_kernel" in name]
-    if _is_sm12x_gpu():
+    if sm80_plus_available():
         # SM12x routes both var1d up_gate and uniform down through fused Gluon W8A8.
         assert len(decode_launches) == 0
         assert len(grouped_launches) == 0
@@ -6625,7 +6638,7 @@ def _assert_trellis_prefill_multiwindow_dispatch() -> None:
         assert len(decode_launches) >= 3  # >=2 up windows + >=1 down window
         assert len(grouped_launches) >= 3
     _assert_trellis_prefill_matches_oracle(out_m, x_m, w_multi, ids_m, wts_m)
-    if _is_sm12x_gpu():
+    if sm80_plus_available():
         # Non-Gluon bs=224 (6 * 5824 * 2016 = 67 MiB) still exercises multi-window scratch.
         w_scratch = _make_trellis_moe_weights(
             6,
@@ -6864,7 +6877,7 @@ def test_gpu_trellis_prefill_intra_expert_row_windowing(
     grouped_launches = [name for name in launches if "int8_moe_grouped_gemm_kernel" in name]
     gluon_launches = [name for name in launches if "trellis_moe_gluon_w8a8_kernel" in name]
     if _INT8_MOE_GPU_AVAILABLE and (
-        _is_sm12x_gpu() or (_is_rdna4_gpu() and up_layout == "uniform")
+        sm80_plus_available() or (_is_rdna4_gpu() and up_layout == "uniform")
     ):
         assert len(gluon_launches) == 2
         assert len(decode_launches) == 0
@@ -7224,7 +7237,7 @@ def test_gpu_rdna4_trellis_decode_int8_dot4_edge_cases() -> None:
 
 
 @pytest.mark.gpu
-@pytest.mark.skipif(not exact_sm120_available(), reason="requires NVIDIA SM120 GPU")
+@pytest.mark.skipif(not sm80_plus_available(), reason="requires NVIDIA SM80+ GPU")
 def test_gpu_sm120_trellis_w8a8_decode_and_prefill_bit_exact() -> None:
     torch.manual_seed(9875)
     # 1. Decode (m1 & batched): dp4a W8A8 GEMV across bs=64/128/192/256, bf16/fp16/fp32,
@@ -7392,7 +7405,7 @@ def test_gpu_sm120_trellis_w8a8_decode_and_prefill_bit_exact() -> None:
 
 
 @pytest.mark.gpu
-@pytest.mark.skipif(not exact_sm120_available(), reason="requires NVIDIA SM120 GPU")
+@pytest.mark.skipif(not sm80_plus_available(), reason="requires NVIDIA SM80+ GPU")
 def test_gpu_sm120_trellis_w8a8_cuda_graph_shifted_offsets_and_fallback() -> None:
     torch.manual_seed(9885)
     # 1. Large out_features (> 2048 rows) + CUDA Graph capture/replay across decode & prefill var1d.
@@ -7510,10 +7523,7 @@ def test_gpu_trellis_executes_cleanly_on_non_current_device() -> None:
     dev1 = torch.device("cuda:1")
     dev1_arch = getattr(torch.cuda.get_device_properties(1), "gcnArchName", "").split(":", 1)[0]
     dev1_rdna4 = torch.version.hip is not None and dev1_arch in ("gfx1200", "gfx1201")
-    dev1_sm12x = torch.version.hip is None and torch.cuda.get_device_capability(1) in (
-        (12, 0),
-        (12, 1),
-    )
+    dev1_sm80_plus = sm80_plus_available(dev1)
 
     for layout_idx, layouts in enumerate([("uniform", "uniform"), ("var1d", "var2d")]):
         w = _make_trellis_moe_weights(
@@ -7533,9 +7543,9 @@ def test_gpu_trellis_executes_cleanly_on_non_current_device() -> None:
             out = moe_ffn(x, w, ids, wts)
             assert out.device == dev1
             assert torch.cuda.current_device() == 0
-            if rows >= 24 or dev1_sm12x:
+            if rows >= 24 or dev1_sm80_plus:
                 _assert_trellis_prefill_matches_oracle(out, x, w, ids, wts)
-                if (dev1_sm12x or (layouts == ("uniform", "uniform") and dev1_rdna4)) and (
+                if (dev1_sm80_plus or (layouts == ("uniform", "uniform") and dev1_rdna4)) and (
                     _INT8_MOE_GPU_AVAILABLE
                 ):
                     expected_i8 = moe_ffn(x, _decode_trellis_moe_weights_to_int8(w), ids, wts)
@@ -7931,7 +7941,7 @@ def test_gpu_m1_top_k_exceeds_cuda_grid_y_limit() -> None:
     torch.manual_seed(1001)
     expected_trellis_gemv = (
         "trellis_moe_dp4a_w8a8_gemv_kernel"
-        if _is_sm12x_gpu()
+        if sm80_plus_available()
         else ("trellis_moe_int8_dot4_gemv_kernel" if _is_rdna4_gpu() else "trellis_moe_gemv_kernel")
     )
     formats: list[tuple[MoEFormat, int, int, int, str]] = [
@@ -7969,7 +7979,7 @@ def test_gpu_m1_top_k_exceeds_cuda_grid_y_limit() -> None:
         assert expected_kernel in launches
         assert "moe_m1_weighted_reduce_kernel" in launches
         uses_int8_act = weight_format == "convrot_int8" or (
-            weight_format == "convrot_trellis" and (_is_rdna4_gpu() or _is_sm12x_gpu())
+            weight_format == "convrot_trellis" and (_is_rdna4_gpu() or sm80_plus_available())
         )
         assert (
             "int8_moe_activate_quant_kernel" if uses_int8_act else "moe_m1_activate_rotate_kernel"
@@ -8881,8 +8891,10 @@ def test_gpu_swiglu_clamped_parity_all_formats_and_regimes(
     wts = torch.softmax(torch.randn((rows, top_k), device="cuda"), dim=-1).to(torch.bfloat16)
 
     actual = moe_ffn(x, weights, ids, wts)
-    if weight_format == "convrot_trellis" and (rows >= 17 or _is_rdna4_gpu() or _is_sm12x_gpu()):
-        # ConvRot Trellis executes via W8A8 (all batch sizes on SM12x/RDNA4; prefill elsewhere).
+    if weight_format == "convrot_trellis" and (
+        rows >= 17 or _is_rdna4_gpu() or sm80_plus_available()
+    ):
+        # ConvRot Trellis executes via W8A8 (all batch sizes on SM80+/RDNA4; prefill elsewhere).
         int8_equiv = _decode_trellis_moe_weights_to_int8(weights)
         expected = _reference_for_weights(x, int8_equiv, ids, wts)
         _assert_matches_reference(
@@ -9128,7 +9140,7 @@ def test_gpu_int8_wide_split_i_partial_tail_misses_trellis_and_cuda_graph() -> N
             dtype=torch.bfloat16,
         )
 
-    if _is_rdna4_gpu() or _is_sm12x_gpu():
+    if _is_rdna4_gpu() or sm80_plus_available():
         w_trellis = _make_moe_weights(
             2,
             576,

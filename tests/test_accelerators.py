@@ -15,6 +15,7 @@ from _accelerators import (
     mock_rocm_target,
     mock_triton_driver,
     rocm_fences_only_lds,
+    sm80_plus_available,
 )
 
 
@@ -29,6 +30,16 @@ def test_sm120_gate_distinguishes_rocm_from_cuda(monkeypatch, hip):
         lambda _device: SimpleNamespace(gcnArchName="gfx1201"),
     )
     assert exact_sm120_available() is (hip is None)
+    assert sm80_plus_available() is (hip is None)
+
+
+@pytest.mark.parametrize(
+    ("capability", "expected"), [((7, 5), False), ((8, 0), True), ((9, 0), True)]
+)
+def test_sm80_plus_gate_checks_capability(monkeypatch, capability, expected):
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    mock_cuda_target(monkeypatch, capability)
+    assert sm80_plus_available() is expected
 
 
 def test_target_mocks_accept_zero_or_one_device_args_and_stub_device_guard(monkeypatch):

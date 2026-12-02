@@ -38,6 +38,15 @@ def sm12x_available(device: torch.device | str | int | None = None) -> bool:
     return AcceleratorTarget.from_device(_resolve_cuda_device(device)).is_sm12x
 
 
+def sm80_plus_available(device: torch.device | str | int | None = None) -> bool:
+    """Return whether ``device`` (default CUDA device) is NVIDIA SM80+."""
+    if not torch.cuda.is_available():
+        return False
+    return AcceleratorTarget.from_device(_resolve_cuda_device(device)).cuda_capability_at_least(
+        8, 0
+    )
+
+
 def sm8x_available() -> bool:
     """Return whether the default CUDA device is an NVIDIA SM8x GPU."""
     return torch.cuda.is_available() and AcceleratorTarget.from_device(

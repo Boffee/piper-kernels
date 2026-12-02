@@ -1272,7 +1272,7 @@ def _run_int8_prefill_chunk(
     up_gluon: Rdna4MoeGluonW8A8Schedule | NvidiaMoeGluonW8A8Schedule | None = None
     dn_gluon: Rdna4MoeGluonW8A8Schedule | NvidiaMoeGluonW8A8Schedule | None = None
     if ctx.weights.up_gate_block_scales is not None and (
-        ctx.target.is_amd_hip or ctx.target.is_sm12x
+        ctx.target.is_amd_hip or ctx.target.cuda_capability_at_least(8, 0)
     ):
         w = ctx.weights
         assert w.down_block_scales is not None
@@ -1967,7 +1967,7 @@ def _select_nvidia_trellis_w8a8_decode_pair(
     expected_slots: int,
     logical_dtype: torch.dtype,
 ) -> tuple[NvidiaMoeW8A8GemvSchedule, NvidiaMoeW8A8GemvSchedule] | None:
-    if not ctx.target.is_sm12x:
+    if not ctx.target.cuda_capability_at_least(8, 0):
         return None
     w = ctx.weights
     schedules: list[NvidiaMoeW8A8GemvSchedule] = []
@@ -2226,7 +2226,7 @@ def _dispatch_trellis_moe(
     )
 
     if (
-        ctx.target.is_sm12x
+        ctx.target.cuda_capability_at_least(8, 0)
         and int8_backend is not None
         and _try_dispatch_sm12x_trellis_moe(
             ctx,

@@ -212,16 +212,16 @@ variable-row width `row_offsets[s, r + 1] - row_offsets[s, r]` must be a multipl
 `[⌈2·block_size / 32⌉·4, ⌊6·block_size / 32⌋·4]` (guard-free circular bitstreams),
 each slot's `(in / block_size) · row_offsets[s, out]` must fit within `slot_bytes` (2-D) or
 `qdata.numel() - slot_offsets[s]` (1-D), and `slot_offsets` must be non-negative and within
-`qdata.numel()`. At runtime on NVIDIA SM12x and AMD RDNA4 (`gfx1200`/`gfx1201`), all batch
-sizes match `ConvRotInt8` W8A8 semantics (on RDNA4, decoding directly from packed uniform, 2-D,
-and 1-D `slot_offsets` slabs via wave32 Gluon `ds_bpermute_b32` + `v_dot4_i32_i8` GEMV for
-decode/batched and Gluon LDS WMMA for prefill, falling back to a bounded INT8 scratch workspace
-for ineligible shapes; `prepare_moe_input` emits direct INT8 `(int8, float32)` snapshots for
-aligned W8A8-eligible Trellis weights). On other GPUs, single-token, small-batch, and non-INT8
-targets (such as NVIDIA SM75 and CPU) keep high-precision activations against the same canonical
-fixed-point INT8 weights, while larger prefill batches on SM80–SM89 and other supported AMD ROCm
-GPUs skip unrouted slots and stream active slots through a bounded INT8 scratch workspace
-matching `ConvRotInt8` W8A8 semantics.
+`qdata.numel()`. At runtime on NVIDIA SM80+ and AMD RDNA4 (`gfx1200`/`gfx1201`), all batch
+sizes match `ConvRotInt8` W8A8 semantics (decoding directly from packed uniform, 2-D, and 1-D
+`slot_offsets` slabs via fused Gluon W8A8 GEMV for decode/batched and Gluon SMEM/LDS MMA/WMMA
+for prefill, falling back to a bounded INT8 scratch workspace for ineligible shapes; on RDNA4,
+`prepare_moe_input` emits direct INT8 `(int8, float32)` snapshots for aligned W8A8-eligible
+Trellis weights). On other GPUs, single-token, small-batch, and non-INT8 targets (such as
+NVIDIA SM75 and CPU) keep high-precision activations against the same canonical fixed-point
+INT8 weights, while larger prefill batches on other supported AMD ROCm GPUs skip unrouted
+slots and stream active slots through a bounded INT8 scratch workspace matching `ConvRotInt8`
+W8A8 semantics.
 
 ```python
 import torch
@@ -435,11 +435,11 @@ FP32 scalar `act_per_tensor_scale` across storage transport, transpose, sharding
 `ConvRotInt8Tensor` transcoding (direct `F.linear` continues to run A16 / dynamic W8A8),
 and supports `dequantize()` (decoding the exact canonical Fix8+Rnd INT8 weights bit-exact
 with `ConvRotInt8Tensor`), transposed `mm`/`addmm`/`matmul`, and CPU execution; on NVIDIA
-SM12x and AMD RDNA4 all batch sizes run dynamic W8A8 matching `ConvRotInt8` (on RDNA4
-directly from packed bitstreams, with bounded scratch-decoded INT8 fallback for ineligible
-shapes), whereas on other targets small-batch execution keeps high-precision activations
-against the same canonical INT8 weights while larger batches run dynamic W8A8 on supported
-backends (`F.embedding`, FSDP2, and in-place weight updates are unsupported on
+SM80+ and AMD RDNA4 all batch sizes run dynamic W8A8 matching `ConvRotInt8` (directly from
+packed bitstreams via fused Gluon W8A8 kernels, with bounded scratch-decoded INT8 fallback
+for ineligible shapes), whereas on other targets small-batch execution keeps high-precision
+activations against the same canonical INT8 weights while larger batches run dynamic W8A8 on
+supported backends (`F.embedding`, FSDP2, and in-place weight updates are unsupported on
 `ConvRotTrellisTensor`).
 
 A checkpoint stores `(bitstreams, block_scales, scale, block_size, group_size)`.

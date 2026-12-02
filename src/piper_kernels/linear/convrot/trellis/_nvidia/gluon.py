@@ -1,4 +1,4 @@
-"""NVIDIA SM12x Gluon SMEM W8A8 ``mma_v2`` kernel and compiler for Trellis v4 linear."""
+"""NVIDIA SM80+ Gluon SMEM W8A8 ``mma_v2`` kernel and compiler for Trellis v4 linear."""
 
 # Gluon exposes low-level layouts and inline PTX signatures not modeled by static type checkers.
 # ruff: noqa: ANN001, ANN202, PLR0913, PLR0917
@@ -30,6 +30,7 @@ from .._policy import GluonW8A8Launch
 from .policy import NvidiaGluonW8A8Schedule
 
 REDUCE_BLOCK_N = 128
+_GROUP_M = gl.constexpr(8)
 _MMA_K = 32
 _MMA_K_128 = 64
 
@@ -79,14 +80,21 @@ def trellis_gluon_w8a8_kernel(
     variable_rows: gl.constexpr = False,
 ):
     """Decode uniform or variable-row Trellis v4 blocks via ``shfl.sync`` and run ``mma_v2``."""
+    num_pid_m = (m + block_m - 1) // block_m
+    num_pid_n = (n + block_n - 1) // block_n
     if is_splitk:
         pid_k = gl.program_id(0)
-        pid_n = gl.program_id(1)
-        pid_m = gl.program_id(2)
+        pid = gl.program_id(1)
     else:
         pid_k = 0
-        pid_n = gl.program_id(0)
-        pid_m = gl.program_id(1)
+        pid = gl.program_id(0)
+    num_pid_in_group = _GROUP_M * num_pid_n
+    group_id = pid // num_pid_in_group
+    first_pid_m = group_id * _GROUP_M
+    group_size_m = gl.minimum(num_pid_m - first_pid_m, _GROUP_M)
+    pid_in_group = pid - group_id * num_pid_in_group
+    pid_m = first_pid_m + (pid_in_group % group_size_m)
+    pid_n = pid_in_group // group_size_m
 
     m_start = pid_m * block_m
     tile_len = m - m_start
@@ -188,7 +196,7 @@ def launch_w8a8(
     launch: GluonW8A8Launch,
     schedule: NvidiaGluonW8A8Schedule,
 ) -> bool:
-    """Launch SM12x Gluon SMEM W8A8 ``mma_v2`` when aligned; return False to fall back."""
+    """Launch SM80+ Gluon SMEM W8A8 ``mma_v2`` when aligned; return False to fall back."""
     if (
         input_qdata.data_ptr() % 16 != 0
         or bitstreams.data_ptr() % 4 != 0
@@ -202,9 +210,9 @@ def launch_w8a8(
     is_splitk = schedule.split_k > 1
     mma_k = _mma_k_for_schedule(schedule)
     grid: tuple[int, ...] = (
-        (schedule.split_k, launch.n_tiles, launch.m_tiles)
+        (schedule.split_k, launch.m_tiles * launch.n_tiles)
         if is_splitk
-        else (launch.n_tiles, launch.m_tiles)
+        else (launch.m_tiles * launch.n_tiles,)
     )
     bytes_per_block = 0 if launch.layout is None else launch.layout.bytes_per_block
     step_bits = 0 if launch.layout is None else launch.layout.step_bits
@@ -277,7 +285,7 @@ def compile_gluon_w8a8(
     variable_rows: bool = False,
     compile_fn: TritonCompileFn = default_triton_compile,
 ) -> dict[str, triton.compiler.CompiledKernel]:
-    """Compile the SM12x Gluon W8A8 kernel (and Split-K reducer if used) offline."""
+    """Compile the SM80+ Gluon W8A8 kernel (and Split-K reducer if used) offline."""
     del layout
     out_ty = TRITON_FLOAT_POINTER_TYPES[input_dtype]
     bias_ty = out_ty if bias_dtype is None else TRITON_FLOAT_POINTER_TYPES[bias_dtype]

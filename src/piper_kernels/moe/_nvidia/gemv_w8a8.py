@@ -1,4 +1,4 @@
-"""NVIDIA SM12x zero-SMEM Gluon ``dp4a`` W8A8 MoE GEMV kernel and offline compiler (Trellis v4)."""
+"""NVIDIA SM80+ zero-SMEM Gluon ``dp4a`` W8A8 MoE GEMV kernel and offline compiler (Trellis v4)."""
 
 # Gluon exposes low-level signatures and layouts that are not modeled by static type checkers.
 # ruff: noqa: ANN001, ANN202, PLR0912, PLR0913, PLR0915, PLR0917
@@ -159,7 +159,7 @@ def trellis_moe_dp4a_w8a8_gemv_kernel(
     has_tail_bytes: gl.constexpr,
     bucket_block_m: gl.constexpr = _BATCH_BLOCK_M_GL,
 ):
-    """Fused SM12x zero-SMEM Gluon ``dp4a`` W8A8 Split-K GEMV for ``m1`` and ``batched`` MoE."""
+    """Fused SM80+ zero-SMEM Gluon ``dp4a`` W8A8 Split-K GEMV for ``m1`` and ``batched`` MoE."""
     gl.static_assert(
         (block_size == 64) | (block_size == 128) | (block_size == 192) | (block_size == 256)
     )
@@ -376,7 +376,7 @@ def launch_trellis_w8a8_proj(
     write_raw_int32: bool,
     schedule: NvidiaMoeW8A8GemvSchedule,
 ) -> None:
-    """Launch the SM12x zero-SMEM Gluon ``dp4a`` W8A8 MoE GEMV kernel."""
+    """Launch the SM80+ zero-SMEM Gluon ``dp4a`` W8A8 MoE GEMV kernel."""
     blocks_per_row = block_scales.shape[2]
     variable_rows = row_offsets is not None
     has_slot_offsets = slot_offsets is not None
@@ -490,7 +490,7 @@ def compile_moe_w8a8_gemv(
     bucket_block_m: int = _schedule.BATCH_BLOCK_M,
     compile_fn: TritonCompileFn = default_triton_compile,
 ) -> triton.compiler.CompiledKernel:
-    """Compile the SM12x zero-SMEM Gluon ``dp4a`` W8A8 MoE GEMV kernel offline."""
+    """Compile the SM80+ zero-SMEM Gluon ``dp4a`` W8A8 MoE GEMV kernel offline."""
     if variable_rows:
         one_win = False
         whole_blk = False

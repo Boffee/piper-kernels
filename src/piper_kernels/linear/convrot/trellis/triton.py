@@ -894,7 +894,7 @@ def linear(
     target = AcceleratorTarget.from_device(input.device)
     use_w8a8 = (
         rows > TRELLIS_DEFAULT_GEMV_MAX_ROWS
-        or target.is_sm12x
+        or target.cuda_capability_at_least(8, 0)
         or target.is_hip_architecture(*GFX120X_ARCHITECTURES)
     )
     int8_backend = (
