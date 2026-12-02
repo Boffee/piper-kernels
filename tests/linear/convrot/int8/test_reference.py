@@ -2,6 +2,7 @@
 
 import pytest
 import torch
+from _accelerators import convrot_int8_w8a8_available
 from _oracles import rotate_groups
 from torch._subclasses.fake_tensor import FakeTensor, FakeTensorMode
 
@@ -49,19 +50,13 @@ def test_int8_normalization_avoids_bfloat16_double_rounding(device) -> None:
         torch.testing.assert_close(output_scale, scale)
 
 
-def test_cpu_linear_matches_explicit_w8a8_reference() -> None:
+def test_reference_linear_matches_explicit_w8a8_math() -> None:
     torch.manual_seed(4)
     group_size, in_features, out_features = 16, 32, 11
     weight = torch.randn(out_features, in_features)
     rotated_weight = rotate_groups(weight, group_size)
     weight_scale = (rotated_weight.abs().amax(dim=1, keepdim=True) / 127.0).clamp(min=1e-30)
     weight_qdata = (rotated_weight / weight_scale).round().clamp(-128, 127).to(torch.int8)
-    wrapped = ConvRotInt8Tensor.from_quantized(
-        weight_qdata,
-        weight_scale,
-        group_size=group_size,
-        logical_dtype=torch.float32,
-    )
     activation = torch.randn(7, in_features)
     bias = torch.randn(out_features)
 
@@ -71,14 +66,17 @@ def test_cpu_linear_matches_explicit_w8a8_reference() -> None:
     accumulated = input_qdata.to(torch.int32) @ weight_qdata.T.to(torch.int32)
     expected = accumulated.float() * input_scale * weight_scale.T + bias
 
-    assert torch.equal(torch.nn.functional.linear(activation, wrapped, bias), expected)
+    actual = linear(activation, weight_qdata, weight_scale, group_size, bias)
+    assert torch.equal(actual, expected)
 
 
-def test_cpu_linear_supports_pytorch_keyword_and_mixed_argument_forms() -> None:
+@pytest.mark.gpu
+@pytest.mark.skipif(not convrot_int8_w8a8_available(), reason="requires INT8 linear backend")
+def test_linear_supports_pytorch_keyword_and_mixed_argument_forms() -> None:
     torch.manual_seed(5)
-    weight = ConvRotInt8Tensor.from_hp(torch.randn(11, 32), group_size=16)
-    activation = torch.randn(7, 32)
-    bias = torch.randn(11)
+    weight = ConvRotInt8Tensor.from_hp(torch.randn(11, 32, device="cuda"), group_size=16)
+    activation = torch.randn(7, 32, device="cuda")
+    bias = torch.randn(11, device="cuda")
     expected = torch.nn.functional.linear(activation, weight, bias)
     expected_without_bias = torch.nn.functional.linear(activation, weight)
 
@@ -98,42 +96,70 @@ def test_cpu_linear_supports_pytorch_keyword_and_mixed_argument_forms() -> None:
 @pytest.mark.parametrize("with_bias", [False, True])
 @pytest.mark.parametrize("static", [False, True])
 @pytest.mark.parametrize("up_first", [False, True], ids=["gate-up", "up-gate"])
-def test_cpu_public_linear_matches_materialized_swiglu(
+def test_reference_linear_matches_materialized_swiglu(
     with_bias: bool,
     static: bool,
     up_first: bool,
 ) -> None:
     torch.manual_seed(45)
     in_features, out_features = 32, 11
+    input_scale = torch.tensor(0.005) if static else None
     weight = ConvRotInt8Tensor.from_hp(
         torch.randn(out_features, in_features),
         group_size=16,
-        act_per_tensor_scale=torch.tensor(0.005) if static else None,
+        act_per_tensor_scale=input_scale,
     )
     up = torch.randn(2, 7, in_features)
     gate = torch.randn(2, 7, in_features)
     activation = torch.cat((up, gate), dim=-1) if up_first else torch.cat((gate, up), dim=-1)
     bias = torch.randn(out_features) if with_bias else None
 
-    expected = torch.nn.functional.linear(up * torch.nn.functional.silu(gate), weight, bias)
-    actual = convrot_int8_linear(
+    expected = linear(
+        up * torch.nn.functional.silu(gate),
+        weight.qdata,
+        weight.scale,
+        weight.group_size,
+        bias,
+        input_scale=input_scale,
+    )
+    actual = linear(
         activation,
-        weight,
+        weight.qdata,
+        weight.scale,
+        weight.group_size,
         bias,
         activation_fn="swiglu",
+        input_scale=input_scale,
         up_first=up_first,
     )
 
     assert torch.equal(actual, expected)
     swapped = torch.cat((gate, up), dim=-1) if up_first else torch.cat((up, gate), dim=-1)
     assert not torch.equal(
-        convrot_int8_linear(swapped, weight, bias, activation_fn="swiglu", up_first=up_first),
+        linear(
+            swapped,
+            weight.qdata,
+            weight.scale,
+            weight.group_size,
+            bias,
+            activation_fn="swiglu",
+            input_scale=input_scale,
+            up_first=up_first,
+        ),
         expected,
     )
     if not up_first:
         # Default up_first=False must match [gate | up] ordering.
         assert torch.equal(
-            convrot_int8_linear(activation, weight, bias, activation_fn="swiglu"),
+            linear(
+                activation,
+                weight.qdata,
+                weight.scale,
+                weight.group_size,
+                bias,
+                activation_fn="swiglu",
+                input_scale=input_scale,
+            ),
             expected,
         )
 
@@ -152,32 +178,46 @@ def test_cpu_public_linear_rejects_non_bool_up_first() -> None:
 
 @pytest.mark.parametrize("with_bias", [False, True])
 @pytest.mark.parametrize("static", [False, True])
-def test_cpu_public_linear_matches_materialized_gelu_tanh(with_bias: bool, static: bool) -> None:
+def test_reference_linear_matches_materialized_gelu_tanh(with_bias: bool, static: bool) -> None:
     torch.manual_seed(47)
     in_features, out_features = 32, 11
+    input_scale = torch.tensor(0.005) if static else None
     weight = ConvRotInt8Tensor.from_hp(
         torch.randn(out_features, in_features),
         group_size=16,
-        act_per_tensor_scale=torch.tensor(0.005) if static else None,
+        act_per_tensor_scale=input_scale,
     )
     activation = torch.randn(2, 7, in_features)
     bias = torch.randn(out_features) if with_bias else None
 
-    expected = torch.nn.functional.linear(
+    expected = linear(
         torch.nn.functional.gelu(activation, approximate="tanh"),
-        weight,
+        weight.qdata,
+        weight.scale,
+        weight.group_size,
         bias,
+        input_scale=input_scale,
     )
-    actual = convrot_int8_linear(activation, weight, bias, activation_fn="gelu_tanh")
+    actual = linear(
+        activation,
+        weight.qdata,
+        weight.scale,
+        weight.group_size,
+        bias,
+        activation_fn="gelu_tanh",
+        input_scale=input_scale,
+    )
 
     assert torch.equal(actual, expected)
 
 
+@pytest.mark.gpu
+@pytest.mark.skipif(not convrot_int8_w8a8_available(), reason="requires INT8 linear backend")
 def test_public_linear_supports_keyword_arguments() -> None:
     torch.manual_seed(124)
-    weight = ConvRotInt8Tensor.from_hp(torch.randn(11, 32), group_size=16)
-    input_tensor = torch.randn(2, 64)
-    bias = torch.randn(11)
+    weight = ConvRotInt8Tensor.from_hp(torch.randn(11, 32, device="cuda"), group_size=16)
+    input_tensor = torch.randn(2, 64, device="cuda")
+    bias = torch.randn(11, device="cuda")
 
     expected = linear(
         input_tensor,
@@ -194,7 +234,7 @@ def test_public_linear_supports_keyword_arguments() -> None:
         activation_fn="swiglu",
     )
 
-    assert torch.equal(actual, expected)
+    torch.testing.assert_close(actual, expected, rtol=1e-4, atol=1e-4)
 
 
 def test_public_linear_propagates_meta_metadata() -> None:
@@ -215,26 +255,20 @@ def test_public_linear_propagates_meta_metadata() -> None:
 
 
 def test_public_linear_supports_fake_tensors() -> None:
-    warm_weight = ConvRotInt8Tensor.from_quantized(
-        torch.empty(1, 16, dtype=torch.int8),
-        torch.ones(1, 1, dtype=torch.float32),
-        group_size=16,
-        logical_dtype=torch.float32,
-    )
-    convrot_int8_linear(torch.empty(1, 16), warm_weight)
     with FakeTensorMode():
         weight = ConvRotInt8Tensor.from_quantized(
-            torch.empty(11, 32, dtype=torch.int8),
-            torch.empty(11, 1, dtype=torch.float32),
+            torch.empty(11, 32, dtype=torch.int8, device="cuda"),
+            torch.empty(11, 1, dtype=torch.float32, device="cuda"),
             group_size=16,
             logical_dtype=torch.float32,
         )
-        activation = torch.empty(2, 7, 64)
+        activation = torch.empty(2, 7, 64, device="cuda")
         result = convrot_int8_linear(activation, weight, activation_fn="swiglu")
 
     assert isinstance(result, FakeTensor)
     assert result.shape == (2, 7, 11)
     assert result.dtype is torch.float32
+    assert result.device.type == "cuda"
 
 
 def test_meta_linear_and_input_activation_run_under_torch_compile() -> None:
@@ -272,12 +306,14 @@ def test_meta_linear_and_input_activation_run_under_torch_compile() -> None:
     assert regular.device.type == fused.device.type == "meta"
 
 
+@pytest.mark.gpu
+@pytest.mark.skipif(not convrot_int8_w8a8_available(), reason="requires INT8 linear backend")
 @pytest.mark.parametrize("activation_fn", ["gelu_tanh", "swiglu"])
-def test_cpu_public_linear_runs_under_torch_compile(activation_fn: str) -> None:
+def test_public_linear_runs_under_torch_compile(activation_fn: str) -> None:
     torch.manual_seed(46)
-    weight = ConvRotInt8Tensor.from_hp(torch.randn(11, 32), group_size=16)
-    activation = torch.randn(7, 64 if activation_fn == "swiglu" else 32)
-    bias = torch.randn(11)
+    weight = ConvRotInt8Tensor.from_hp(torch.randn(11, 32, device="cuda"), group_size=16)
+    activation = torch.randn(7, 64 if activation_fn == "swiglu" else 32, device="cuda")
+    bias = torch.randn(11, device="cuda")
 
     def apply_activation(
         value: torch.Tensor,
@@ -312,10 +348,12 @@ def test_public_linear_rejects_unknown_activation() -> None:
         )
 
 
+@pytest.mark.gpu
+@pytest.mark.skipif(not convrot_int8_w8a8_available(), reason="requires INT8 linear backend")
 def test_public_linear_defaults_to_ordinary_linear() -> None:
-    weight = ConvRotInt8Tensor.from_hp(torch.randn(11, 32), group_size=16)
-    activation = torch.randn(7, 32)
-    bias = torch.randn(11)
+    weight = ConvRotInt8Tensor.from_hp(torch.randn(11, 32, device="cuda"), group_size=16)
+    activation = torch.randn(7, 32, device="cuda")
+    bias = torch.randn(11, device="cuda")
 
     expected = torch.nn.functional.linear(activation, weight, bias)
     actual = convrot_int8_linear(activation, weight, bias)

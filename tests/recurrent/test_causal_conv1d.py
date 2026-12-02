@@ -8,7 +8,6 @@ import sys
 import pytest
 import torch
 import triton
-from _accelerators import run_without_triton
 from _nvidia_resources import compile_with_spill_stores
 from torch._dynamo.testing import CompileCounterWithBackend
 from torch.nn import functional as F  # noqa: N812
@@ -28,7 +27,6 @@ _multi_gpu = pytest.mark.skipif(torch.cuda.device_count() < 2, reason="requires 
 _HIP = pytest.mark.skipif(sys.platform != "linux", reason="HIP compiler is Linux-only")
 
 _DEVICES = [
-    "cpu",
     pytest.param("cuda", marks=[pytest.mark.gpu, _gpu]),
 ]
 
@@ -457,11 +455,12 @@ def test_causal_conv1d_cudagraph_and_noncurrent_device() -> None:
             assert torch.equal(s1, s1_ref)
 
 
-def test_causal_conv1d_validation_before_mutation_and_triton_free_import() -> None:
+def test_causal_conv1d_validation_meta_and_cpu_rejection() -> None:
     x = torch.randn(2, 4, 64)
     w = torch.randn(64, 4)
     state = torch.randn(2, 3, 64)
     state_before = state.clone()
+    version_before = state._version
 
     with pytest.raises(TypeError, match=r"torch\.Tensor"):
         causal_conv1d([1.0], w)  # type: ignore[arg-type]
@@ -482,15 +481,21 @@ def test_causal_conv1d_validation_before_mutation_and_triton_free_import() -> No
         inf_state = torch.zeros(2, 3, 64)
     with pytest.raises(RuntimeError, match="InferenceMode"):
         causal_conv1d(x, w, conv_state=inf_state)
-    assert torch.equal(state, state_before)
 
-    # Cold CPU import without Triton installed.
-    run_without_triton(
-        "import torch; from piper_kernels import causal_conv1d; "
-        "x = torch.randn(1, 4, 32); w = torch.randn(32, 4); "
-        "y = causal_conv1d(x, w, dilation=3, activation='silu'); "
-        "assert y.shape == (1, 4, 32)"
-    )
+    # CPU runtime execution is rejected before mutating conv_state.
+    with pytest.raises(ValueError, match="requires a supported CUDA or ROCm GPU"):
+        causal_conv1d(x, w, conv_state=state)
+    assert torch.equal(state, state_before)
+    assert state._version == version_before
+
+    # Meta device shape/dtype propagation runs without a GPU.
+    meta_x = torch.empty((2, 7, 64), device="meta", dtype=torch.bfloat16)
+    meta_w = torch.empty((64, 4), device="meta", dtype=torch.bfloat16)
+    meta_s = torch.empty((2, 9, 64), device="meta", dtype=torch.bfloat16)
+    meta_y = causal_conv1d(meta_x, meta_w, dilation=3, conv_state=meta_s)
+    assert meta_y.device.type == "meta"
+    assert meta_y.shape == (2, 7, 64)
+    assert meta_y.dtype is torch.bfloat16
 
 
 def _assert_zero_spills(

@@ -8,13 +8,15 @@ calibration, and model quality.
 
 | Format | Stored representation | Execution |
 |---|---|---|
-| `ConvRotInt8Tensor` | Grouped rotation, INT8 values, FP32 scale per output | Linear and Conv3D, with optimized NVIDIA/AMD kernels and portable fallback; embedding lookups. |
-| `ConvRotTrellisTensor` | Packed 2–6 bpw V=2 L=18 trellis bitstreams, 6-bit fixed-point block scales, FP32 row scale, optional static FP32 activation scale | Linear (`F.linear`) via Triton/Gluon kernels on supported NVIDIA/AMD GPUs and CPU fallback; row-only embedding lookups; transcodes into `ConvRotInt8Tensor`. |
+| `ConvRotInt8Tensor` | Grouped rotation, INT8 values, FP32 scale per output | Linear, FFN, MoE, Conv3D, and in-place weight updates on supported NVIDIA/AMD GPUs; row-only embedding lookups on CPU (`mmap`) and GPU. |
+| `ConvRotTrellisTensor` | Packed 2–6 bpw V=2 L=18 trellis bitstreams, 6-bit fixed-point block scales, FP32 row scale, optional static FP32 activation scale | Linear (`F.linear`), FFN, and MoE via Triton/Gluon kernels on supported NVIDIA/AMD GPUs; row-only embedding lookups on CPU (`mmap`) and GPU; transcodes into `ConvRotInt8Tensor`. |
 | `GgufTensor` | Packed 2-D `uint8` GGUF matrix bytes and normalized `GGUFQuantizationType` | Storage-only wrapper (`direct_execution=False`); transcodes into `ConvRotInt8Tensor` on supported Triton GPUs. |
 
 See [installation](../README.md#installation) for platform setup.
-Weight construction and storage are separate from execution support: being able
-to load a format does not imply a fast kernel on that device.
+Weight construction, CPU storage/offload, `dequantize`, and `F.embedding` are
+separate from quantized compute execution: quantized `F.linear`, `ffn`, `moe_ffn`,
+`F.conv3d`, and in-place weight updates require a supported CUDA or ROCm GPU and
+raise `ValueError` on CPU or unsupported GPUs.
 
 ## Run a ConvRot INT8 linear
 
@@ -23,7 +25,7 @@ import torch
 import torch.nn.functional as F
 from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
 
-device = "cuda" if torch.cuda.is_available() else "cpu"
+device = "cuda"
 dense_weight = torch.randn(128, 256, device=device, dtype=torch.bfloat16)
 x = torch.randn(2, 256, device=device, dtype=torch.bfloat16)
 int8_weight = ConvRotInt8Tensor.from_hp(dense_weight, group_size=64)
@@ -145,9 +147,11 @@ with torch.inference_mode():
 
 On supported GPUs, homogeneous `ConvRotInt8Tensor` pairs run bounded-workspace chunked
 FFN kernels (both eagerly and under `torch.compile(fullgraph=True, dynamic=True)` and
-CUDA Graphs) with fused residual epilogues; `ConvRotTrellisTensor`, mixed pairs, dense
-weights (with full autograd when `out=None`), and CPU/`meta` run through the shared
-prepared-linear or dense path with optional `chunk_rows` chunking.
+CUDA Graphs) with fused residual epilogues; `ConvRotTrellisTensor` and mixed quantized
+pairs run through the GPU prepared-linear path with optional `chunk_rows` chunking
+(raising `ValueError` on CPU or unsupported GPUs before mutating `out` or `residual`).
+Plain dense `torch.Tensor` weights run standard PyTorch `F.linear` on CPU, GPU, or `meta`
+(with full autograd when `out=None`).
 
 ## Run a quantized MoE FFN
 
@@ -163,8 +167,8 @@ so runtimes can wrap resident slabs or staging buffers zero-copy with
 
 ConvRot INT8 slabs use `int8` values, `float32` per-row scales (`[num_slots, out]` or
 `[num_slots, out, 1]`), `group_size` in `{16, 64, 256}`, and widths up to `131_071` so
-INT32 accumulators never wrap; GPU INT8 kernels target NVIDIA SM80+ and supported AMD
-ROCm GPUs, while earlier CUDA targets and CPU run the portable reference.
+INT32 accumulators never wrap; execution requires NVIDIA SM80+ or a supported AMD
+ROCm GPU (raising `ValueError` on CPU or unsupported GPUs).
 
 ConvRot Trellis (`"convrot_trellis"`) slabs store `uint8` fixed-point block scales (`m_b = code & 63`)
 `[num_slots, out, in / block_size]`, `float32` per-row scales (`[num_slots, out]` or
@@ -189,17 +193,18 @@ sizes match `ConvRotInt8` W8A8 semantics (decoding directly from packed uniform,
 `slot_offsets` slabs via fused Gluon W8A8 GEMV for decode/batched and Gluon SMEM/LDS MMA/WMMA
 for prefill, falling back to a bounded INT8 scratch workspace for ineligible shapes;
 `prepare_input` emits direct INT8 `(int8, float32)` snapshots on NVIDIA SM80+ and for
-aligned W8A8-eligible Trellis weights on RDNA4). On other GPUs, single-token, small-batch,
-and non-INT8 targets (such as NVIDIA SM75 and CPU) keep high-precision activations against
-the same canonical fixed-point INT8 weights, while larger prefill batches on other supported
-AMD ROCm GPUs skip unrouted slots and stream active slots through a bounded INT8 scratch
-workspace matching `ConvRotInt8` W8A8 semantics.
+aligned W8A8-eligible Trellis weights on RDNA4). On other supported GPUs (such as NVIDIA
+SM75 or non-RDNA4 ROCm), single-token and small-batch execution keeps high-precision
+activations against the same canonical fixed-point INT8 weights, while larger prefill
+batches on supported AMD ROCm GPUs skip unrouted slots and stream active slots through a
+bounded INT8 scratch workspace matching `ConvRotInt8` W8A8 semantics. Execution on CPU
+raises `ValueError` (host slabs can still be constructed, inspected, and staged on CPU).
 
 ```python
 import torch
 from piper_kernels.moe import MoEWeights, moe_ffn, prepare_input
 
-device = "cuda" if torch.cuda.is_available() else "cpu"
+device = "cuda"
 num_slots, hidden_size, intermediate_size = 4, 128, 128
 gate_up_hp = torch.randn(
     num_slots, 2 * intermediate_size, hidden_size, device=device, dtype=torch.bfloat16
@@ -269,7 +274,7 @@ import torch
 from torch.nn import functional as F
 from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
 
-device = "cuda" if torch.cuda.is_available() else "cpu"
+device = "cuda"
 kernel = torch.randn(16, 64, 3, 3, 3, device=device, dtype=torch.float16)
 # Illustrative scale; use a calibrated value for a real checkpoint.
 input_scale = torch.tensor(0.05, device=device, dtype=torch.float32)
@@ -354,8 +359,9 @@ with torch.no_grad():
     int8_weight.addmm_(lora_b, lora_a, alpha=0.1, rounding_seed=42)
 ```
 
-Where supported on Triton, `addmm_` avoids a full dense update allocation, falling back
-to dense PyTorch elsewhere (lower scratch does not guarantee higher speed).
+In-place updates (`add_`, `addmm_`) require a supported CUDA or ROCm GPU and run
+via Triton (`addmm_` avoids a full dense update allocation; CPU calls raise
+`ValueError` before mutating `qdata` or `scale`).
 
 Pass an unsigned 64-bit `rounding_seed` for stochastic code rounding without
 touching global RNG (reproducible per backend/device only; Dynamo compiles
@@ -405,13 +411,14 @@ arguments directly via `ConvRotTrellisTensor.from_hp(...)`, preserves an optiona
 FP32 scalar `act_per_tensor_scale` across storage transport, transpose, sharding, and
 `ConvRotInt8Tensor` transcoding (direct `F.linear` continues to run A16 / dynamic W8A8),
 and supports `dequantize()` (decoding the exact canonical Fix8+Rnd INT8 weights bit-exact
-with `ConvRotInt8Tensor`), transposed `mm`/`addmm`/`matmul`, and CPU execution; on NVIDIA
+with `ConvRotInt8Tensor`) and transposed `mm`/`addmm`/`matmul` on GPU; on NVIDIA
 SM80+ and AMD RDNA4 all batch sizes run dynamic W8A8 matching `ConvRotInt8` (directly from
 packed bitstreams via fused Gluon W8A8 kernels, with bounded scratch-decoded INT8 fallback
-for ineligible shapes), whereas on other targets small-batch execution keeps high-precision
+for ineligible shapes), whereas on other supported GPUs small-batch execution keeps high-precision
 activations against the same canonical INT8 weights while larger batches run dynamic W8A8 on
-supported backends (in-place weight updates are unsupported on
-`ConvRotTrellisTensor`).
+supported backends (CPU linear execution raises `ValueError`, while CPU storage, sharding,
+`dequantize()`, and row-only `F.embedding` remain supported; in-place weight updates are
+unsupported on `ConvRotTrellisTensor`).
 
 A checkpoint stores `(bitstreams, block_scales, scale, block_size, group_size)`.
 `TrellisStorage.from_hp` also accepts a guard-free 4-byte-aligned `bytes_per_block` instead
@@ -481,9 +488,11 @@ q, k, v = linear_projections(x, [(w_q, b_q), (w_k, b_k), (w_v, b_v)])
   snapshot (`format="convrot_int8"`) as dynamic `ConvRotInt8Tensor` / ConvRot INT8 `MoEWeights`
   with matching `group_size`. A single `prepare_input` call can be passed to `linear_prepared`,
   `piper_kernels.ffn.ffn(..., prepared_input=prepared)`, and
-  `piper_kernels.moe.moe_ffn(..., prepared_input=prepared)` with bit-exact parity. On CPU and
-  older GPUs, `ConvRotTrellisTensor` prepares a dense activation (`format="dense"`) while
-  ConvRot `MoEWeights` prepare FP32 rotated activations (`format="convrot_rotated"`).
+  `piper_kernels.moe.moe_ffn(..., prepared_input=prepared)` with bit-exact parity. On GPUs
+  without Trellis W8A8 support (such as NVIDIA SM75), `ConvRotTrellisTensor` prepares a dense
+  activation (`format="dense"`) while ConvRot `MoEWeights` prepare FP32 rotated activations
+  (`format="convrot_rotated"`). Quantized input preparation and fused `norm_*` options raise
+  `ValueError` on CPU without mutating `residual`.
 - `linear_projections` validates all sibling operands up front, deduplicates preparation
   by `(format, logical_dtype, group_size, input_scale_source)`,
   and supports `meta`, `FakeTensorMode`, `torch.compile(fullgraph=True, dynamic=True)`,

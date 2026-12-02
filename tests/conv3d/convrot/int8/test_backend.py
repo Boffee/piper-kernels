@@ -1,10 +1,8 @@
 """Convolution dispatch and unified target launch policy contracts."""
 
-import importlib.abc
 import math
 import sys
 from functools import partial
-from unittest.mock import Mock
 
 import pytest
 import torch
@@ -12,7 +10,7 @@ from _accelerators import mock_cuda_target
 from torch._subclasses.fake_tensor import FakeTensorMode
 
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.conv3d.convrot.int8 import _ops, _policy, reference
+from piper_kernels.conv3d.convrot.int8 import _ops, _policy
 
 _plan = partial(
     _policy.select_execution_plan,
@@ -54,25 +52,8 @@ def test_target_policy_selection(monkeypatch, target, supported, platform):
     assert _policy.supports_target(target) is expected
 
 
-def test_missing_triton_uses_reference(monkeypatch):
-    mock_cuda_target(monkeypatch, (12, 0))
-    with FakeTensorMode():
-        operand = torch.empty(0, device="cuda:0")
-    monkeypatch.delitem(sys.modules, "piper_kernels.conv3d.convrot.int8.triton", raising=False)
-    for loaded in [name for name in sys.modules if name == "triton" or name.startswith("triton.")]:
-        monkeypatch.delitem(sys.modules, loaded)
-
-    class _WithoutTriton(importlib.abc.MetaPathFinder):
-        def find_spec(self, fullname, path=None, target=None):
-            if fullname == "triton" or fullname.startswith("triton."):
-                raise ModuleNotFoundError("Triton intentionally unavailable", name="triton")
-
-    monkeypatch.setattr(sys, "meta_path", [_WithoutTriton(), *sys.meta_path])
-    assert _ops._select_native_backend(operand) is None
-
-
 @pytest.mark.parametrize("fused", [False, True])
-def test_custom_op_uses_selected_backend_or_reference(monkeypatch, fused):
+def test_custom_op_rejects_cpu_and_unsupported_gpu(monkeypatch, fused):
     activation = torch.zeros(1, 64, 1, 3, 3, dtype=torch.float16)
     tail = (
         torch.zeros(4, 3, 3, 3, 64, dtype=torch.int8),
@@ -90,21 +71,15 @@ def test_custom_op_uses_selected_backend_or_reference(monkeypatch, fused):
         if fused
         else (activation, *tail)
     )
-    name = "group_norm_silu_conv3d" if fused else "conv3d"
     op = _ops._group_norm_silu_conv3d_op if fused else _ops._conv3d_op
-    expected = torch.zeros(1, 4, 1, 3, 3, dtype=torch.float16)
-    implementation = Mock()
-    getattr(implementation, name).return_value = expected
-    select = Mock(return_value=(implementation, AcceleratorTarget("cuda", "sm120")))
-    monkeypatch.setattr(_ops, "_select_native_backend", select)
-    torch.testing.assert_close(op(*args), expected)
-    select.assert_called_once_with(activation)
-    getattr(implementation, name).assert_called_once()
-    select.return_value = None
-    fallback = Mock(return_value=expected)
-    monkeypatch.setattr(reference, name, fallback)
-    torch.testing.assert_close(op(*args), expected)
-    fallback.assert_called_once()
+    with pytest.raises(ValueError, match="requires a supported CUDA or ROCm GPU"):
+        op(*args)
+
+    mock_cuda_target(monkeypatch, (7, 5))
+    with FakeTensorMode():
+        operand = torch.empty(0, device="cuda:0")
+    with pytest.raises(ValueError, match="requires a supported CUDA or ROCm GPU"):
+        _ops._require_native_backend(operand)
 
 
 def test_sm120_convolution_schedule_contracts():

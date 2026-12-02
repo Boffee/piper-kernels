@@ -3,10 +3,10 @@
 import importlib
 import subprocess
 import sys
+import textwrap
 
 import pytest
 import torch
-from _accelerators import run_without_triton
 
 import piper_kernels
 import piper_kernels.attention
@@ -76,27 +76,9 @@ def test_ffn_package_exports_and_legacy_fusion_removed() -> None:
     assert error.value.name == "piper_kernels.fusions.ffn"
 
 
-def test_convrot_int8_shared_ops_preserve_cpu_imports_without_triton() -> None:
+def test_convrot_int8_shared_ops_avoid_cuda_probes_and_reject_cpu_compute() -> None:
     script = """
-import builtins
-import importlib.util
 import sys
-
-original_import = builtins.__import__
-original_find_spec = importlib.util.find_spec
-
-def without_triton(name, *args, **kwargs):
-    if name == "triton" or name.startswith("triton."):
-        raise ModuleNotFoundError("Triton intentionally unavailable", name="triton")
-    return original_import(name, *args, **kwargs)
-
-def find_spec(name, *args, **kwargs):
-    if name == "triton" or name.startswith("triton."):
-        return None
-    return original_find_spec(name, *args, **kwargs)
-
-builtins.__import__ = without_triton
-importlib.util.find_spec = find_spec
 
 import torch
 orig_cap = torch.cuda.get_device_capability
@@ -120,21 +102,12 @@ weight = ConvRotInt8Tensor.from_quantized(
     torch.ones(7, 32, dtype=torch.int8), torch.ones(7, 1),
     group_size=16, logical_dtype=torch.float32,
 )
-result = convrot_int8_linear(torch.ones(2, 32), weight)
-assert result.shape == (2, 7)
 assert _backend.select_linear_backend(torch.ones(1)) is None
-assert _backend.select_linear_backend_for_target(AcceleratorTarget("cuda", "sm120")) is None
-assert _backend.select_linear_backend_for_target(AcceleratorTarget("hip", "gfx1201")) is None
+assert _backend.select_linear_backend_for_target(AcceleratorTarget("cuda", "sm120")) is not None
+assert _backend.select_linear_backend_for_target(AcceleratorTarget("hip", "gfx1201")) is not None
 assert sparse_proj_backend.select_projection_backend(torch.ones(1)) is None
-assert (
-    sparse_proj_backend.select_projection_backend(
-        torch.ones(1), target=AcceleratorTarget("cuda", "sm120")
-    )
-    is None
-)
-assert "triton" not in sys.modules
 assert hasattr(torch.ops.piper_kernels, "convrot_int8_prepare_input")
-assert _generic._triton_backend is None
+assert _generic._triton_backend is not None
 from piper_kernels.fusions.convrot_int8_projection._validation import validate_qk_projection_inputs
 assert validate_qk_projection_inputs(
     torch.ones(1, 64, 32, dtype=torch.int8),
@@ -147,11 +120,8 @@ assert validate_qk_projection_inputs(
     norm_epsilon=1e-6,
     name="Q",
 ) == (1, 64, 1)
-assert "piper_kernels.fusions.convrot_int8_projection.triton" not in sys.modules
-assert "piper_kernels.fusions.attention.triton" not in sys.modules
 assert "piper_kernels.fusions.attention._projected_qk_compile" not in sys.modules
 assert "piper_kernels.linear._compile_fx" not in sys.modules
-assert "triton" not in sys.modules
 from piper_kernels.attention.piper_attention._nvidia import policy as n_pol
 from piper_kernels.attention.sage_attention_2pp import _policy as s_pol
 sm120 = AcceleratorTarget("cuda", "sm120")
@@ -159,13 +129,22 @@ n_plan = n_pol.select_execution_plan(sm120, head_dim=128, is_causal=False, query
 s_plan = s_pol.select_execution_plan(sm120, candidate_block_m=128, head_dim=128, is_causal=False)
 assert isinstance(n_plan, n_pol.PiperAttentionExecutionPlan)
 assert isinstance(s_plan, s_pol.SageAttention2ppExecutionPlan)
-assert "triton" not in sys.modules
-prepared, scales = _ops.prepare_input(torch.ones(2, 32), 16)
-assert prepared.shape == (2, 32) and scales.shape == (2,)
-weight.add_(torch.ones(7, 32))
-weight.addmm_(torch.ones(7, 2), torch.ones(2, 32))
-assert torch.isfinite(weight.dequantize()).all()
-assert "triton" not in sys.modules
+qdata_before = weight.qdata.clone()
+scale_before = weight.scale.clone()
+for call in (
+    lambda: convrot_int8_linear(torch.ones(2, 32), weight),
+    lambda: _ops.prepare_input(torch.ones(2, 32), 16),
+    lambda: weight.add_(torch.ones(7, 32)),
+    lambda: weight.addmm_(torch.ones(7, 2), torch.ones(2, 32)),
+):
+    try:
+        call()
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("expected ValueError on CPU compute")
+assert torch.equal(weight.qdata, qdata_before)
+assert torch.equal(weight.scale, scale_before)
 torch.cuda.get_device_capability, torch.cuda.get_device_properties = orig_cap, orig_prop
 """
     subprocess.run([sys.executable, "-c", script], check=True)
@@ -530,7 +509,7 @@ def test_compiler_module_public_exports_and_lazy_imports() -> None:
     assert compiler.GraphPassHook is not None
     assert not any(mod.startswith("piper_kernels.linear") for mod in sys.modules)
     """
-    run_without_triton(script)
+    subprocess.run([sys.executable, "-c", textwrap.dedent(script)], check=True)
 
 
 def test_weights_public_exports() -> None:

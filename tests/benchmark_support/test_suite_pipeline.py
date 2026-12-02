@@ -49,12 +49,15 @@ def test_projection_preserves_dtype_and_reproducible_packed_storage(dtype):
     torch.testing.assert_close(first.weight.scale, second.weight.scale, atol=0, rtol=0)
 
 
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires an accelerator")
 @pytest.mark.parametrize("keep_ratio", [None, 0.5])
 def test_pipeline_uses_case_dimensions_and_query_head_budget(keep_ratio):
+    device = torch.device("cuda")
     case = _case(keep_ratio=keep_ratio)
-    model = pipeline.Pipeline(case, torch.device("cpu"))
-    hidden = torch.randn(1, case.sequence, case.width, dtype=torch.bfloat16)
-    angles = torch.randn(case.sequence, case.rotary_dim)
+    model = pipeline.Pipeline(case, device)
+    hidden = torch.randn(1, case.sequence, case.width, dtype=torch.bfloat16, device=device)
+    angles = torch.randn(case.sequence, case.rotary_dim, device=device)
     with torch.no_grad():
         result = model(hidden, angles.cos(), angles.sin())
     assert result.shape == hidden.shape
@@ -256,6 +259,9 @@ def test_fused_pipeline_build_resets_dynamo_across_cases(monkeypatch):
     def compile_eager(model, *, fullgraph=False, options=None, **_kwargs):
         return original_compile(model, fullgraph=fullgraph, backend="eager")
 
+    monkeypatch.setattr(
+        pipeline.Pipeline, "forward", lambda self, hidden, cos, sin: torch.zeros_like(hidden)
+    )
     monkeypatch.setattr(
         pipeline.Pipeline, "materialized", lambda self, hidden, cos, sin: torch.zeros_like(hidden)
     )

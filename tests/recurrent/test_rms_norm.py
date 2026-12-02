@@ -8,7 +8,6 @@ import sys
 import pytest
 import torch
 import triton
-from _accelerators import run_without_triton
 from _nvidia_resources import compile_with_spill_stores
 from torch._dynamo.testing import CompileCounterWithBackend
 from triton.backends.compiler import GPUTarget
@@ -22,7 +21,6 @@ _gpu = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA o
 _HIP = pytest.mark.skipif(sys.platform != "linux", reason="HIP compiler is Linux-only")
 
 _DEVICES = [
-    "cpu",
     pytest.param("cuda", marks=[pytest.mark.gpu, _gpu]),
 ]
 
@@ -378,10 +376,12 @@ def test_rms_norm_cudagraph_and_noncurrent_device() -> None:
             torch.testing.assert_close(y1, y1_ref, rtol=1e-2, atol=1e-2)
 
 
-def test_rms_norm_autograd_meta_empty_validation_and_triton_free() -> None:
-    x = torch.randn(2, 4, 64, dtype=torch.float32, requires_grad=True)
-    w = torch.randn(64, dtype=torch.float32, requires_grad=True)
-    g = torch.randn(2, 4, 64, dtype=torch.float32, requires_grad=True)
+@pytest.mark.gpu
+@_gpu
+def test_rms_norm_autograd_and_empty_edges() -> None:
+    x = torch.randn(2, 4, 64, device="cuda", dtype=torch.float32, requires_grad=True)
+    w = torch.randn(64, device="cuda", dtype=torch.float32, requires_grad=True)
+    g = torch.randn(2, 4, 64, device="cuda", dtype=torch.float32, requires_grad=True)
     x_ref = x.detach().clone().requires_grad_(True)
     w_ref = w.detach().clone().requires_grad_(True)
     g_ref = g.detach().clone().requires_grad_(True)
@@ -400,14 +400,76 @@ def test_rms_norm_autograd_meta_empty_validation_and_triton_free() -> None:
     torch.testing.assert_close(w.grad, w_ref.grad, rtol=1e-5, atol=1e-5)
     torch.testing.assert_close(g.grad, g_ref.grad, rtol=1e-5, atol=1e-5)
 
-    # Meta and empty tensor edges (non-grad).
+
+@pytest.mark.gpu
+@_gpu
+def test_rms_norm_empty_edges_gpu() -> None:
+    # Empty tensor edges (non-grad and residual).
+    empty_y = rms_norm(torch.empty((2, 0, 128), device="cuda", dtype=torch.bfloat16))
+    assert empty_y.shape == (2, 0, 128)
+    assert not empty_y.requires_grad
+    empty_x = torch.empty((2, 0, 64), device="cuda", dtype=torch.bfloat16)
+    empty_h = torch.empty((2, 0, 64), device="cuda", dtype=torch.bfloat16)
+    empty_w = torch.randn(64, device="cuda", dtype=torch.bfloat16)
+    assert rms_norm(empty_x, empty_w, residual=empty_h).shape == (2, 0, 64)
+
+    # Empty autograd connectivity on GPU.
+    x_e = torch.empty((0, 64), device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    w_e = torch.randn(64, device="cuda", dtype=torch.float32, requires_grad=True)
+    g_e = torch.empty((0, 64), device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    y_e = rms_norm(x_e, w_e, gate=g_e, gate_type="sigmoid")
+    assert y_e.requires_grad
+    assert y_e.grad_fn is not None
+    y_e.sum().backward()
+    assert x_e.grad is not None
+    assert x_e.grad.shape == (0, 64)
+    assert w_e.grad is not None
+    torch.testing.assert_close(w_e.grad, torch.zeros_like(w_e))
+    assert g_e.grad is not None
+    assert g_e.grad.shape == (0, 64)
+
+    w_only = torch.randn(64, device="cuda", dtype=torch.float32, requires_grad=True)
+    y_w = rms_norm(torch.empty((0, 64), device="cuda", dtype=torch.float32), w_only)
+    assert y_w.requires_grad
+    assert y_w.grad_fn is not None
+    y_w.sum().backward()
+    assert w_only.grad is not None
+    torch.testing.assert_close(w_only.grad, torch.zeros_like(w_only))
+
+    x_d0 = torch.empty((2, 0), device="cuda", dtype=torch.float32, requires_grad=True)
+    w_d0 = torch.empty((0,), device="cuda", dtype=torch.float32, requires_grad=True)
+    y_d0 = rms_norm(x_d0, w_d0)
+    assert y_d0.requires_grad
+    y_d0.sum().backward()
+    assert x_d0.grad is not None
+    assert x_d0.grad.shape == (2, 0)
+    assert w_d0.grad is not None
+    assert w_d0.grad.shape == (0,)
+
+
+def test_rms_norm_validation_meta_and_cpu_rejection() -> None:
+    # Meta device propagation (with and without autograd).
     meta_y = rms_norm(torch.empty((2, 3, 128), device="meta", dtype=torch.bfloat16))
     assert meta_y.device.type == "meta"
     assert meta_y.shape == (2, 3, 128)
     assert not meta_y.requires_grad
-    empty_y = rms_norm(torch.empty((2, 0, 128), dtype=torch.bfloat16))
-    assert empty_y.shape == (2, 0, 128)
-    assert not empty_y.requires_grad
+    for meta_shape in ((2, 3, 64), (0, 64)):
+        mx = torch.empty(meta_shape, device="meta", dtype=torch.float32, requires_grad=True)
+        mw = torch.empty((64,), device="meta", dtype=torch.float32, requires_grad=True)
+        my = rms_norm(mx, mw)
+        assert my.device.type == "meta"
+        assert my.shape == meta_shape
+        assert my.requires_grad
+        assert my.grad_fn is not None
+
+    # Reference empty autograd connectivity stays covered on CPU.
+    x_e = torch.empty((0, 64), dtype=torch.bfloat16, requires_grad=True)
+    w_e = torch.randn(64, dtype=torch.float32, requires_grad=True)
+    g_e = torch.empty((0, 64), dtype=torch.bfloat16, requires_grad=True)
+    y_e = rms_norm_reference(x_e, w_e, gate=g_e, gate_type="sigmoid")
+    y_e.sum().backward()
+    assert w_e.grad is not None
+    torch.testing.assert_close(w_e.grad, torch.zeros_like(w_e))
 
     # Validation errors.
     with pytest.raises(TypeError, match=r"torch\.Tensor"):
@@ -421,74 +483,24 @@ def test_rms_norm_autograd_meta_empty_validation_and_triton_free() -> None:
     with pytest.raises(ValueError, match="gate shape"):
         rms_norm(torch.randn(2, 64), gate=torch.randn(2, 32))
 
-    run_without_triton(
-        "import torch; from piper_kernels import rms_norm; "
-        "g = torch.randn(2, 32); "
-        "y = rms_norm(torch.randn(2, 32), torch.ones(32), gate=g, gate_type='sigmoid'); "
-        "assert y.shape == (2, 32)"
-    )
+    # CPU runtime execution is rejected.
+    with pytest.raises(ValueError, match="requires a supported CUDA or ROCm GPU"):
+        rms_norm(torch.randn(2, 64), torch.ones(64))
 
 
-def test_rms_norm_empty_and_meta_autograd_connectivity() -> None:
-    for fn in (rms_norm, rms_norm_reference):
-        x_e = torch.empty((0, 64), dtype=torch.bfloat16, requires_grad=True)
-        w_e = torch.randn(64, dtype=torch.float32, requires_grad=True)
-        g_e = torch.empty((0, 64), dtype=torch.bfloat16, requires_grad=True)
-        y_e = fn(x_e, w_e, gate=g_e, gate_type="sigmoid")
-        assert y_e.requires_grad
-        assert y_e.grad_fn is not None
-        y_e.sum().backward()
-        assert x_e.grad is not None
-        assert x_e.grad.shape == (0, 64)
-        assert w_e.grad is not None
-        torch.testing.assert_close(w_e.grad, torch.zeros_like(w_e))
-        assert g_e.grad is not None
-        assert g_e.grad.shape == (0, 64)
-
-    # Frozen empty input with trainable weight only, and zero hidden_dim.
-    w_only = torch.randn(64, dtype=torch.float32, requires_grad=True)
-    y_w = rms_norm(torch.empty((0, 64), dtype=torch.float32), w_only)
-    assert y_w.requires_grad
-    assert y_w.grad_fn is not None
-    y_w.sum().backward()
-    assert w_only.grad is not None
-    torch.testing.assert_close(w_only.grad, torch.zeros_like(w_only))
-
-    x_d0 = torch.empty((2, 0), dtype=torch.float32, requires_grad=True)
-    w_d0 = torch.empty((0,), dtype=torch.float32, requires_grad=True)
-    y_d0 = rms_norm(x_d0, w_d0)
-    assert y_d0.requires_grad
-    y_d0.sum().backward()
-    assert x_d0.grad is not None
-    assert x_d0.grad.shape == (2, 0)
-    assert w_d0.grad is not None
-    assert w_d0.grad.shape == (0,)
-
-    for meta_shape in ((2, 3, 64), (0, 64)):
-        mx = torch.empty(meta_shape, device="meta", dtype=torch.float32, requires_grad=True)
-        mw = torch.empty((64,), device="meta", dtype=torch.float32, requires_grad=True)
-        my = rms_norm(mx, mw)
-        assert my.device.type == "meta"
-        assert my.shape == meta_shape
-        assert my.requires_grad
-        assert my.grad_fn is not None
-
-
-def test_rms_norm_residual_validation_meta_empty_and_triton_free() -> None:
+def test_rms_norm_residual_validation_meta_and_cpu_rejection() -> None:
     x = torch.randn(4, 64, dtype=torch.bfloat16)
     h = torch.randn(4, 64, dtype=torch.bfloat16)
     h_orig = h.clone()
+    h_version = h._version
     w = torch.randn(64, dtype=torch.bfloat16)
 
-    # Meta and empty edges skip residual mutation cleanly.
+    # Meta edge propagates shape/dtype cleanly without a GPU.
     meta_x = torch.empty((2, 3, 128), device="meta", dtype=torch.bfloat16)
     meta_h = torch.empty((2, 3, 128), device="meta", dtype=torch.bfloat16)
     meta_y = rms_norm(meta_x, residual=meta_h)
     assert meta_y.device.type == "meta"
     assert meta_y.shape == (2, 3, 128)
-    empty_x = torch.empty((2, 0, 64), dtype=torch.bfloat16)
-    empty_h = torch.empty((2, 0, 64), dtype=torch.bfloat16)
-    assert rms_norm(empty_x, w, residual=empty_h).shape == (2, 0, 64)
 
     # Validation errors must never mutate residual.
     with pytest.raises(TypeError, match=r"torch\.Tensor"):
@@ -517,16 +529,12 @@ def test_rms_norm_residual_validation_meta_empty_and_triton_free() -> None:
     with pytest.raises(RuntimeError, match="InferenceMode"):
         rms_norm(x, w, residual=inf_h)
     torch.testing.assert_close(inf_h, inf_h_orig, rtol=0.0, atol=0.0)
-    torch.testing.assert_close(h, h_orig, rtol=0.0, atol=0.0)
 
-    run_without_triton(
-        "import torch; from piper_kernels import rms_norm; "
-        "x = torch.randn(2, 32, dtype=torch.bfloat16); "
-        "h = torch.randn_like(x); "
-        "expected_h = (h.float() + x.float()).to(h.dtype); "
-        "y = rms_norm(x, torch.ones(32, dtype=torch.bfloat16), weight_offset=1.0, residual=h); "
-        "assert y.shape == (2, 32) and torch.equal(h, expected_h)"
-    )
+    # CPU runtime execution is rejected before mutating residual.
+    with pytest.raises(ValueError, match="requires a supported CUDA or ROCm GPU"):
+        rms_norm(x, w, weight_offset=1.0, residual=h)
+    torch.testing.assert_close(h, h_orig, rtol=0.0, atol=0.0)
+    assert h._version == h_version
 
 
 @pytest.mark.parametrize(

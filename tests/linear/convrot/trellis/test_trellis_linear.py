@@ -18,7 +18,6 @@ from _accelerators import (
     exact_sm120_available,
     rdna4_available,
     rocm_fences_only_lds,
-    run_without_triton,
     sm80_plus_available,
 )
 from _compile_capture import TargetCapturePass
@@ -354,6 +353,31 @@ def test_views_transpose_conversion_serialization_and_matmul_contracts() -> None
     assert loaded.transposed
     assert torch.equal(loaded.dequantize(torch.float32), weight.t().dequantize(torch.float32))
 
+    for call in (
+        lambda: F.linear(x, weight),
+        lambda: x @ weight.t(),
+        lambda: torch.mm(x, weight.t()),
+        lambda: torch.addmm(bias, x, weight.t()),
+    ):
+        with pytest.raises(ValueError, match="requires a supported CUDA or ROCm GPU"):
+            call()
+
+
+@pytest.mark.gpu
+@_gpu
+def test_gpu_matmul_and_addmm_contracts() -> None:
+    weight = _make_weight(
+        7,
+        256,
+        block_size=128,
+        group_size=64,
+        dtype=torch.bfloat16,
+        device="cuda",
+        row_widths=_variable_row_widths(7, 128),
+    )
+    x = torch.randn(3, 256, dtype=torch.bfloat16, device="cuda")
+    bias = torch.randn(7, dtype=torch.float32, device="cuda")
+
     expected = F.linear(x, weight)
     assert torch.equal(x @ weight.t(), expected)
     assert torch.equal(torch.mm(x, weight.t()), expected)
@@ -481,10 +505,10 @@ def test_meta_and_fake_tensor_shape_inference(variable_rows: bool) -> None:
             block_size=128,
             group_size=64,
             dtype=torch.float16,
-            device="cpu",
+            device="cuda",
             row_widths=row_widths,
         )
-        fake_x = torch.empty(5, 256, dtype=torch.float16)
+        fake_x = torch.empty(5, 256, dtype=torch.float16, device="cuda")
         fake_out = F.linear(fake_x, fake_w)
         assert fake_out.shape == (5, 6)
         assert fake_out.dtype is torch.float16
@@ -497,7 +521,7 @@ def test_meta_and_fake_tensor_shape_inference(variable_rows: bool) -> None:
     ("block_size", "in_features", "group_size"),
     [(256, 256, 64), (224, 448, 16), (16, 64, 16)],
 )
-def test_cpu_linear_matches_dequantized_reference(
+def test_reference_linear_matches_dequantized(
     dtype: torch.dtype,
     variable_rows: bool,
     block_size: int,
@@ -519,28 +543,55 @@ def test_cpu_linear_matches_dequantized_reference(
 
     for input_shape in ((in_features,), (2, 3, in_features)):
         x = torch.randn(input_shape, dtype=dtype)
-        actual = convrot_trellis_linear(x, weight, bias)
-        assert torch.equal(actual, convrot_int8_linear(x, weight, bias))
-        assert torch.equal(actual, F.linear(x, weight, bias))
+        actual = trellis_reference.linear_a16(
+            x,
+            weight.bitstreams,
+            weight.block_scales,
+            weight.scale,
+            weight.row_offsets,
+            bias,
+            block_size,
+            group_size,
+        )
         expected = F.linear(x.float(), weight.dequantize(torch.float32), bias).to(dtype)
         rtol, atol = _tolerance(dtype)
         torch.testing.assert_close(actual, expected, rtol=rtol, atol=atol)
 
     # Empty dimensions
-    assert F.linear(torch.empty(0, in_features, dtype=dtype), weight).shape == (0, out_features)
+    assert trellis_reference.linear_a16(
+        torch.empty(0, in_features, dtype=dtype),
+        weight.bitstreams,
+        weight.block_scales,
+        weight.scale,
+        weight.row_offsets,
+        None,
+        block_size,
+        group_size,
+    ).shape == (0, out_features)
     empty_w = _make_weight(
         out_features, 0, block_size=block_size, group_size=group_size, dtype=dtype
     )
     assert torch.equal(
-        F.linear(torch.randn(2, 0, dtype=dtype), empty_w, bias),
+        trellis_reference.linear_a16(
+            torch.randn(2, 0, dtype=dtype),
+            empty_w.bitstreams,
+            empty_w.block_scales,
+            empty_w.scale,
+            empty_w.row_offsets,
+            bias,
+            block_size,
+            group_size,
+        ),
         bias.to(dtype).expand(2, out_features),
     )
 
 
-def test_cpu_autocast_and_aot_eager_compile() -> None:
-    weight = _make_weight(6, 256, block_size=128, group_size=64, dtype=torch.float32)
-    x = torch.randn(4, 256, dtype=torch.bfloat16)
-    with torch.amp.autocast("cpu", dtype=torch.bfloat16):
+@pytest.mark.gpu
+@_gpu
+def test_gpu_autocast_and_aot_eager_compile() -> None:
+    weight = _make_weight(6, 256, block_size=128, group_size=64, dtype=torch.float32, device="cuda")
+    x = torch.randn(4, 256, dtype=torch.bfloat16, device="cuda")
+    with torch.amp.autocast("cuda", dtype=torch.bfloat16):
         auto_out = F.linear(x, weight)
     assert auto_out.dtype is torch.bfloat16
     torch.testing.assert_close(
@@ -559,15 +610,14 @@ def test_cpu_autocast_and_aot_eager_compile() -> None:
         dynamic=True,
     )
     for rows in (3, 12):
-        inp = torch.randn(rows, 256, dtype=torch.bfloat16)
+        inp = torch.randn(rows, 256, dtype=torch.bfloat16, device="cuda")
         torch.testing.assert_close(compiled(inp), F.linear(inp, bf16_weight), rtol=0, atol=0)
 
 
-@pytest.mark.parametrize(
-    "device",
-    ["cpu", pytest.param("cuda", marks=[pytest.mark.gpu, _gpu])],
-)
-def test_trellis_swiglu_ffn_compile_skips_int8_fx_passes(device: str) -> None:
+@pytest.mark.gpu
+@_gpu
+def test_trellis_swiglu_ffn_compile_skips_int8_fx_passes() -> None:
+    device = "cuda"
     w_up = _make_weight(
         64, 128, block_size=128, group_size=64, dtype=torch.bfloat16, device=device, seed=141
     )
@@ -603,7 +653,7 @@ def test_trellis_swiglu_ffn_compile_skips_int8_fx_passes(device: str) -> None:
     assert piper_targets == [torch.ops.piper_kernels.convrot_trellis_linear.default] * 3
 
 
-def test_public_convrot_trellis_linear_contract_and_triton_free_cpu() -> None:
+def test_public_convrot_trellis_linear_contract_and_cpu_rejection() -> None:
     int8_weight = ConvRotInt8Tensor.from_quantized(
         torch.ones(8, 64, dtype=torch.int8),
         torch.ones(8, 1, dtype=torch.float32),
@@ -616,110 +666,108 @@ def test_public_convrot_trellis_linear_contract_and_triton_free_cpu() -> None:
     with pytest.raises(TypeError, match="ConvRotTrellisTensor"):
         convrot_trellis_linear(x, torch.randn(8, 64, dtype=torch.bfloat16))  # type: ignore[arg-type]
 
-    script = """
-        import torch
-        from torch.nn import functional as F
-
-        from piper_kernels.linear.convrot import convrot_int8_linear
-        from piper_kernels.linear.convrot.trellis import convrot_trellis_linear, reference
-        from piper_kernels.weights.convrot.trellis import ConvRotTrellisTensor
-
-        torch.manual_seed(149)
-        bs = torch.randint(0, 256, (8, 4, 8), dtype=torch.uint8)
-        sc = torch.full((8, 4), 0x80, dtype=torch.uint8)
-        scale = torch.full((8, 1), 0.05, dtype=torch.float32)
-        weight = ConvRotTrellisTensor.from_quantized(
-            bs, sc, scale, block_size=16, group_size=16, logical_dtype=torch.bfloat16
-        )
-        x = torch.randn(3, 64, dtype=torch.bfloat16)
-        bias = torch.randn(8, dtype=torch.float32)
-        out = convrot_trellis_linear(x, weight, bias)
-        expected = reference.linear_a16(x, bs, sc, scale, None, bias, 16, 16)
-        assert torch.equal(out, expected)
-        assert torch.equal(F.linear(x, weight, bias), expected)
-        assert torch.equal(convrot_int8_linear(x, weight, bias), expected)
-    """
-    run_without_triton(script)
+    torch.manual_seed(149)
+    bs = torch.randint(0, 256, (8, 4, 8), dtype=torch.uint8)
+    sc = torch.full((8, 4), 0x80, dtype=torch.uint8)
+    scale = torch.full((8, 1), 0.05, dtype=torch.float32)
+    weight = ConvRotTrellisTensor.from_quantized(
+        bs, sc, scale, block_size=16, group_size=16, logical_dtype=torch.bfloat16
+    )
+    x3 = torch.randn(3, 64, dtype=torch.bfloat16)
+    bias = torch.randn(8, dtype=torch.float32)
+    for call in (
+        lambda: convrot_trellis_linear(x3, weight, bias),
+        lambda: F.linear(x3, weight, bias),
+        lambda: convrot_int8_linear(x3, weight, bias),
+    ):
+        with pytest.raises(ValueError, match="requires a supported CUDA or ROCm GPU"):
+            call()
+    expected = trellis_reference.linear_a16(x3, bs, sc, scale, None, bias, 16, 16)
+    assert expected.shape == (3, 8)
 
 
-def test_sm12x_gluon_w8a8_policy_is_triton_free_and_bounded() -> None:
-    script = """
-        import torch
+def _assert_gluon_w8a8_contract(
+    sched: object, rows: int, out_features: int, block_size: int
+) -> None:
+    assert sched is not None
+    assert sched.block_m > 0  # type: ignore[attr-defined]
+    assert sched.block_n > 0  # type: ignore[attr-defined]
+    assert sched.block_k in (64, 128)  # type: ignore[attr-defined]
+    assert block_size % sched.block_k == 0  # type: ignore[attr-defined]
+    assert block_size // sched.block_k in (1, 2, 3)  # type: ignore[attr-defined]
+    assert sched.warps_m > 0  # type: ignore[attr-defined]
+    assert sched.warps_n > 0  # type: ignore[attr-defined]
+    assert sched.num_warps == sched.warps_m * sched.warps_n  # type: ignore[attr-defined]
+    assert sched.split_k >= 1  # type: ignore[attr-defined]
+    assert (sched.split_k & (sched.split_k - 1)) == 0  # type: ignore[attr-defined]
+    assert sched.split_k * rows * out_features * 4 <= 32 * 1024 * 1024  # type: ignore[attr-defined]
+    padded_rows = ((rows + sched.block_m - 1) // sched.block_m) * sched.block_m  # type: ignore[attr-defined]
+    assert ((sched.split_k - 1) * rows + padded_rows) * out_features < 2**31  # type: ignore[attr-defined]
 
-        from piper_kernels._triton.targets import AcceleratorTarget
-        from piper_kernels.linear.convrot.trellis._nvidia.policy import (
-            NVIDIA_GLUON_W8A8_MAX_ROWS,
-            NVIDIA_W8A8_GEMV_MAX_ROWS,
-            select_gluon_w8a8_schedule,
-            select_w8a8_gemv_schedule,
-        )
 
-        assert NVIDIA_W8A8_GEMV_MAX_ROWS == 8
-        assert NVIDIA_GLUON_W8A8_MAX_ROWS == 256
+def _assert_w8a8_gemv_contract(sched: object, rows: int, out_features: int) -> None:
+    assert sched is not None
+    assert sched.block_m >= rows  # type: ignore[attr-defined]
+    assert sched.block_n > 0  # type: ignore[attr-defined]
+    assert sched.block_k > 0  # type: ignore[attr-defined]
+    assert sched.num_warps > 0  # type: ignore[attr-defined]
+    assert (sched.num_warps & (sched.num_warps - 1)) == 0  # type: ignore[attr-defined]
+    assert sched.rows_per_warp > 0  # type: ignore[attr-defined]
+    assert sched.block_n == sched.num_warps * sched.rows_per_warp  # type: ignore[attr-defined]
+    assert sched.split_k >= 1  # type: ignore[attr-defined]
+    assert (sched.split_k & (sched.split_k - 1)) == 0  # type: ignore[attr-defined]
+    assert sched.split_k * rows * out_features * 4 <= 32 * 1024 * 1024  # type: ignore[attr-defined]
 
-        def _assert_contract(sched, rows: int, out_features: int, block_size: int) -> None:
-            assert sched is not None
-            assert sched.block_m > 0 and sched.block_n > 0
-            assert sched.block_k in (64, 128)
-            assert block_size % sched.block_k == 0
-            assert block_size // sched.block_k in (1, 2, 3)
-            assert sched.warps_m > 0 and sched.warps_n > 0
-            assert sched.num_warps == sched.warps_m * sched.warps_n
-            assert sched.split_k >= 1
-            assert (sched.split_k & (sched.split_k - 1)) == 0
-            assert sched.split_k * rows * out_features * 4 <= 32 * 1024 * 1024
-            padded_rows = ((rows + sched.block_m - 1) // sched.block_m) * sched.block_m
-            assert ((sched.split_k - 1) * rows + padded_rows) * out_features < 2**31
 
-        def _assert_gemv_contract(sched, rows: int, out_features: int) -> None:
-            assert sched is not None
-            assert sched.block_m >= rows and sched.block_n > 0 and sched.block_k > 0
-            assert sched.num_warps > 0 and (sched.num_warps & (sched.num_warps - 1)) == 0
-            assert sched.rows_per_warp > 0
-            assert sched.block_n == sched.num_warps * sched.rows_per_warp
-            assert sched.split_k >= 1
-            assert (sched.split_k & (sched.split_k - 1)) == 0
-            assert sched.split_k * rows * out_features * 4 <= 32 * 1024 * 1024
+def test_sm12x_gluon_w8a8_policy_is_bounded() -> None:
+    from piper_kernels._triton.targets import AcceleratorTarget  # noqa: PLC0415
+    from piper_kernels.linear.convrot.trellis._nvidia import (  # noqa: PLC0415
+        policy as nvidia_policy,
+    )
 
-        for cc in (80, 86, 89, 90, 120, 121):
-            accel = AcceleratorTarget("cuda", f"sm{cc}")
-            for rows in (1, 2, 3, 4, 5, 8):
-                for block_size, in_features, bpb in (
-                    (64, 4096, 36),
-                    (128, 4096, 96),
-                    (192, 4608, 108),
-                    (256, 4096, 64),
-                    (256, 4096, 144),
-                    (256, 14336, 192),
-                ):
-                    for dtype in (torch.float16, torch.bfloat16, torch.float32):
-                        for out_features in (1024, 4096, 14336):
-                            for var_rows in (False, True):
-                                sched = select_w8a8_gemv_schedule(
-                                    accel,
-                                    170,
-                                    rows,
-                                    out_features=out_features,
-                                    in_features=in_features,
-                                    block_size=block_size,
-                                    bytes_per_block=0 if var_rows else bpb,
-                                    input_dtype=dtype,
-                                    variable_rows=var_rows,
-                                )
-                                _assert_gemv_contract(sched, rows, out_features)
-                                if cc < 120:
-                                    assert sched.maxnreg is None
+    assert nvidia_policy.NVIDIA_W8A8_GEMV_MAX_ROWS == 8
+    assert nvidia_policy.NVIDIA_GLUON_W8A8_MAX_ROWS == 256
 
-            for rows, out_f, in_f, bs, bpb, dtype, var_rows in (
-                (0, 4096, 4096, 256, 144, torch.bfloat16, False),
-                (9, 4096, 4096, 256, 144, torch.bfloat16, False),
-                (9, 4096, 4096, 256, 0, torch.bfloat16, True),
-                (2, 4096, 4480, 224, 128, torch.bfloat16, False),
-                (2, 4096, 4480, 224, 0, torch.bfloat16, True),
-                (2, 4096, 4096, 256, 146, torch.bfloat16, False),
-                (4, 4096, 2**30, 256, 144, torch.bfloat16, False),
+    def _check_gemv(accel: AcceleratorTarget, cc: int) -> None:
+        for rows in (1, 2, 3, 4, 5, 8):
+            for block_size, in_features, bpb in (
+                (64, 4096, 36),
+                (128, 4096, 96),
+                (192, 4608, 108),
+                (256, 4096, 64),
+                (256, 4096, 144),
+                (256, 14336, 192),
             ):
-                assert select_w8a8_gemv_schedule(
+                for dtype in (torch.float16, torch.bfloat16, torch.float32):
+                    for out_features in (1024, 4096, 14336):
+                        for var_rows in (False, True):
+                            sched = nvidia_policy.select_w8a8_gemv_schedule(
+                                accel,
+                                170,
+                                rows,
+                                out_features=out_features,
+                                in_features=in_features,
+                                block_size=block_size,
+                                bytes_per_block=0 if var_rows else bpb,
+                                input_dtype=dtype,
+                                variable_rows=var_rows,
+                            )
+                            _assert_w8a8_gemv_contract(sched, rows, out_features)
+                            if cc < 120:
+                                assert sched is not None
+                                assert sched.maxnreg is None
+
+        for rows, out_f, in_f, bs, bpb, dtype, var_rows in (
+            (0, 4096, 4096, 256, 144, torch.bfloat16, False),
+            (9, 4096, 4096, 256, 144, torch.bfloat16, False),
+            (9, 4096, 4096, 256, 0, torch.bfloat16, True),
+            (2, 4096, 4480, 224, 128, torch.bfloat16, False),
+            (2, 4096, 4480, 224, 0, torch.bfloat16, True),
+            (2, 4096, 4096, 256, 146, torch.bfloat16, False),
+            (4, 4096, 2**30, 256, 144, torch.bfloat16, False),
+        ):
+            assert (
+                nvidia_policy.select_w8a8_gemv_schedule(
                     accel,
                     170,
                     rows,
@@ -729,61 +777,65 @@ def test_sm12x_gluon_w8a8_policy_is_triton_free_and_bounded() -> None:
                     bytes_per_block=bpb,
                     input_dtype=dtype,
                     variable_rows=var_rows,
-                ) is None
+                )
+                is None
+            )
 
-            for rows in (9, 16, 32, 64, 96, 128):
-                for block_size, in_features, bpb in (
-                    (64, 4096, 36),
-                    (128, 4096, 96),
-                    (192, 4608, 108),
-                    (256, 4096, 144),
-                    (256, 14336, 192),
-                ):
-                    for out_features in (4096, 14336):
-                        if out_features == 14336 and in_features == 14336:
-                            continue
-                        for var_rows in (False, True):
-                            sched = select_gluon_w8a8_schedule(
-                                accel,
-                                170,
-                                rows,
-                                out_features=out_features,
-                                in_features=in_features,
-                                block_size=block_size,
-                                bytes_per_block=0 if var_rows else bpb,
-                                variable_rows=var_rows,
-                            )
-                            _assert_contract(sched, rows, out_features, block_size)
-
-            for rows in (129, 192, 256):
-                for bpb in (144, 192):
-                    for out_features, in_features in ((4096, 4096), (4096, 14336), (14336, 4096)):
-                        for var_rows in (False, True):
-                            sched = select_gluon_w8a8_schedule(
-                                accel,
-                                170,
-                                rows,
-                                out_features=out_features,
-                                in_features=in_features,
-                                block_size=256,
-                                bytes_per_block=0 if var_rows else bpb,
-                                variable_rows=var_rows,
-                            )
-                            _assert_contract(sched, rows, out_features, 256)
-
-            for rows, out_f, in_f, bs, bpb, var_rows in (
-                (8, 4096, 4096, 256, 144, False),
-                (8, 4096, 4096, 256, 0, True),
-                (257, 4096, 4096, 256, 144, False),
-                (257, 4096, 4096, 256, 0, True),
-                (129, 14336, 4096, 64, 36, False),
-                (129, 14336, 4096, 128, 96, False),
-                (129, 14336, 4224, 192, 108, False),
-                (16, 4096, 4480, 320, 184, False),
-                (16, 4096, 4480, 224, 0, True),
-                (129, 8, 8_388_608, 256, 144, False),
+    def _check_gluon(accel: AcceleratorTarget) -> None:
+        for rows in (9, 16, 32, 64, 96, 128):
+            for block_size, in_features, bpb in (
+                (64, 4096, 36),
+                (128, 4096, 96),
+                (192, 4608, 108),
+                (256, 4096, 144),
+                (256, 14336, 192),
             ):
-                assert select_gluon_w8a8_schedule(
+                for out_features in (4096, 14336):
+                    if out_features == 14336 and in_features == 14336:
+                        continue
+                    for var_rows in (False, True):
+                        sched = nvidia_policy.select_gluon_w8a8_schedule(
+                            accel,
+                            170,
+                            rows,
+                            out_features=out_features,
+                            in_features=in_features,
+                            block_size=block_size,
+                            bytes_per_block=0 if var_rows else bpb,
+                            variable_rows=var_rows,
+                        )
+                        _assert_gluon_w8a8_contract(sched, rows, out_features, block_size)
+
+        for rows in (129, 192, 256):
+            for bpb in (144, 192):
+                for out_features, in_features in ((4096, 4096), (4096, 14336), (14336, 4096)):
+                    for var_rows in (False, True):
+                        sched = nvidia_policy.select_gluon_w8a8_schedule(
+                            accel,
+                            170,
+                            rows,
+                            out_features=out_features,
+                            in_features=in_features,
+                            block_size=256,
+                            bytes_per_block=0 if var_rows else bpb,
+                            variable_rows=var_rows,
+                        )
+                        _assert_gluon_w8a8_contract(sched, rows, out_features, 256)
+
+        for rows, out_f, in_f, bs, bpb, var_rows in (
+            (8, 4096, 4096, 256, 144, False),
+            (8, 4096, 4096, 256, 0, True),
+            (257, 4096, 4096, 256, 144, False),
+            (257, 4096, 4096, 256, 0, True),
+            (129, 14336, 4096, 64, 36, False),
+            (129, 14336, 4096, 128, 96, False),
+            (129, 14336, 4224, 192, 108, False),
+            (16, 4096, 4480, 320, 184, False),
+            (16, 4096, 4480, 224, 0, True),
+            (129, 8, 8_388_608, 256, 144, False),
+        ):
+            assert (
+                nvidia_policy.select_gluon_w8a8_schedule(
                     accel,
                     170,
                     rows,
@@ -792,11 +844,19 @@ def test_sm12x_gluon_w8a8_policy_is_triton_free_and_bounded() -> None:
                     block_size=bs,
                     bytes_per_block=bpb,
                     variable_rows=var_rows,
-                ) is None
+                )
+                is None
+            )
 
-        for cc_other, sms in ((75, 68),):
-            other = AcceleratorTarget("cuda", f"sm{cc_other}")
-            assert select_w8a8_gemv_schedule(
+    for cc in (80, 86, 89, 90, 120, 121):
+        accel = AcceleratorTarget("cuda", f"sm{cc}")
+        _check_gemv(accel, cc)
+        _check_gluon(accel)
+
+    for cc_other, sms in ((75, 68),):
+        other = AcceleratorTarget("cuda", f"sm{cc_other}")
+        assert (
+            nvidia_policy.select_w8a8_gemv_schedule(
                 other,
                 sms,
                 2,
@@ -806,8 +866,11 @@ def test_sm12x_gluon_w8a8_policy_is_triton_free_and_bounded() -> None:
                 bytes_per_block=144,
                 input_dtype=torch.bfloat16,
                 variable_rows=False,
-            ) is None
-            assert select_gluon_w8a8_schedule(
+            )
+            is None
+        )
+        assert (
+            nvidia_policy.select_gluon_w8a8_schedule(
                 other,
                 sms,
                 16,
@@ -816,9 +879,9 @@ def test_sm12x_gluon_w8a8_policy_is_triton_free_and_bounded() -> None:
                 block_size=256,
                 bytes_per_block=144,
                 variable_rows=False,
-            ) is None
-    """
-    run_without_triton(script)
+            )
+            is None
+        )
 
 
 def test_copy_and_pin_contracts() -> None:

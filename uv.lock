@@ -418,10 +418,6 @@ source = { editable = "." }
 dependencies = [
     { name = "torch", version = "2.15.0", source = { registry = "https://pypi.org/simple" }, marker = "sys_platform != 'linux' and sys_platform != 'win32'" },
     { name = "torch", version = "2.15.0+cu132", source = { registry = "https://download.pytorch.org/whl/cu132" }, marker = "sys_platform == 'linux' or sys_platform == 'win32'" },
-]
-
-[package.optional-dependencies]
-triton = [
     { name = "triton-windows", marker = "sys_platform == 'win32'" },
 ]
 
@@ -434,7 +430,6 @@ benchmark = [
 ]
 dev = [
     { name = "filelock" },
-    { name = "piper-kernels", extra = ["triton"] },
     { name = "pre-commit" },
     { name = "pyright" },
     { name = "pytest" },
@@ -451,9 +446,8 @@ test = [
 requires-dist = [
     { name = "torch", marker = "sys_platform != 'linux' and sys_platform != 'win32'", specifier = ">=2.15" },
     { name = "torch", marker = "sys_platform == 'linux' or sys_platform == 'win32'", specifier = ">=2.15", index = "https://download.pytorch.org/whl/cu132" },
-    { name = "triton-windows", marker = "sys_platform == 'win32' and extra == 'triton'", specifier = ">=3.9,<3.10" },
+    { name = "triton-windows", marker = "sys_platform == 'win32'", specifier = ">=3.9,<3.10" },
 ]
-provides-extras = ["triton"]
 
 [package.metadata.requires-dev]
 benchmark = [
@@ -464,7 +458,6 @@ benchmark = [
 ]
 dev = [
     { name = "filelock", specifier = ">=3.12" },
-    { name = "piper-kernels", extras = ["triton"] },
     { name = "pre-commit", specifier = ">=4.0" },
     { name = "pyright", specifier = ">=1.1.409" },
     { name = "pytest", specifier = "~=9.0" },

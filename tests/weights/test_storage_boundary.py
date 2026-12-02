@@ -146,8 +146,7 @@ def test_storage_boundary_round_trip_and_offload_cpu(
         for name in copied_buffers
     )
     if isinstance(weight, ConvRotInt8Tensor) and weight.ndim == 2:
-        x = torch.randn(3, weight.shape[1], dtype=weight.dtype)
-        torch.testing.assert_close(F.linear(x, offloaded), F.linear(x, weight), rtol=0, atol=0)
+        torch.testing.assert_close(offloaded.dequantize(), weight.dequantize(), rtol=0, atol=0)
 
 
 def test_storage_boundary_meta_template_round_trip() -> None:
@@ -161,8 +160,7 @@ def test_storage_boundary_meta_template_round_trip() -> None:
     for name, dst in dest_tensors.items():
         dst.copy_(cpu_tensors[name])
     materialized = ConvRotInt8Tensor.from_storage(dest_tensors, metadata)
-    x = torch.randn(2, source.shape[1], dtype=source.dtype)
-    torch.testing.assert_close(F.linear(x, materialized), F.linear(x, source), rtol=0, atol=0)
+    torch.testing.assert_close(materialized.dequantize(), source.dequantize(), rtol=0, atol=0)
 
 
 def test_storage_boundary_rejects_invalid_inputs() -> None:
@@ -385,23 +383,13 @@ def _assert_nonfoldable_3d_views_match(
                     torch.testing.assert_close(compiled_out, expected, rtol=0, atol=0)
 
 
-@pytest.mark.parametrize(
-    "builder",
-    [
-        lambda: _make_int8_2d(device="cpu", static_act=False),
-        lambda: _make_int8_2d(device="cpu", static_act=True),
-    ],
-)
-def test_nonfoldable_3d_activation_views_cpu(builder: Callable[[], QuantizedWeight]) -> None:
-    _assert_nonfoldable_3d_views_match(builder(), compiled=False)
-
-
 @pytest.mark.gpu
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA or ROCm GPU")
 @pytest.mark.parametrize(
     ("requirement", "builder"),
     [
         ("cuda", lambda: _make_int8_2d(device="cuda", static_act=False)),
+        ("cuda", lambda: _make_int8_2d(device="cuda", static_act=True)),
         ("cuda", lambda: _make_trellis_uniform().to("cuda")),
         ("cuda", lambda: _make_trellis_variable_row().to("cuda")),
         (

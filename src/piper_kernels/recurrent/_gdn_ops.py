@@ -20,7 +20,7 @@ from ._ops import (
     _tensors_may_overlap,
     _validate_int32_1d,
 )
-from .reference import gated_delta_net_reference, softplus_decay_gates_reference
+from .reference import softplus_decay_gates_reference
 
 _VALIDATED_GDN: ContextVar[tuple[int, ...] | None] = ContextVar(
     "piper_gated_delta_net_validated_state", default=None
@@ -399,31 +399,19 @@ def _gated_delta_net_op(  # noqa: PLR0913, PLR0917 - PyTorch custom_op schema re
     if query.device.type == "meta":
         return torch.empty((batch, seq_len, h_v, d_v), dtype=query.dtype, device=query.device)
 
+    if not runtime.supports_device(query.device):
+        raise ValueError(
+            f"gated_delta_net requires a supported CUDA or ROCm GPU, got {query.device}"
+        )
+
     resolved_scale = (d_k**-0.5) if scale is None else scale
-    if runtime.supports_device(query.device):
-        from . import triton_gdn  # noqa: PLC0415 - lazy GPU Triton dependency
+    from . import triton_gdn  # noqa: PLC0415
 
-        if triton_gdn.can_launch_gdn_triton(d_k):
-            return triton_gdn.gated_delta_net_triton(
-                query,
-                key,
-                value,
-                g,
-                beta,
-                scale=resolved_scale,
-                use_qk_l2norm=use_qk_l2norm,
-                l2norm_eps=l2norm_eps,
-                state=state,
-                state_indices=state_indices,
-                pending_key=pending_key,
-                pending_value=pending_value,
-                pending_g=pending_g,
-                pending_beta=pending_beta,
-                pending_len=pending_len,
-                commit=commit,
-            )
-
-    return gated_delta_net_reference(
+    if not triton_gdn.can_launch_gdn_triton(d_k):
+        raise ValueError(
+            f"gated_delta_net requires 1 <= d_k <= 256 for Triton execution, got d_k={d_k}"
+        )
+    return triton_gdn.gated_delta_net_triton(
         query,
         key,
         value,
@@ -603,6 +591,10 @@ def gated_delta_net(  # noqa: PLR0913 - unified decode/prefill/MTP operator sign
         pending_len,
         commit,
     )
+    if query.device.type not in ("cuda", "meta"):
+        raise ValueError(
+            f"gated_delta_net requires a supported CUDA or ROCm GPU, got {query.device}"
+        )
     if _is_fake_or_compiling(tensors):
         return torch.ops.piper_kernels.gated_delta_net.default(
             query,
@@ -696,10 +688,14 @@ def softplus_decay_gates(
     Computes ``g = -exp(a_log) * softplus(a + dt_bias)`` (overflow-safe threshold ``20.0``)
     and ``beta = sigmoid(b)`` in ``float32`` across arbitrary ``[..., num_heads]`` shapes
     and strided slices (including zero-copy views of packed ``in_proj_ab`` projections).
-    Runs a single Triton kernel on supported GPUs (eager, CUDA Graph, and ``torch.compile``)
-    and a differentiable portable PyTorch reference on CPU, ``meta``, or autograd paths.
+    Runs a single Triton kernel on supported GPUs (eager, CUDA Graph, and ``torch.compile``),
+    with GPU PyTorch fallback for autograd and non-Triton layouts.
     """
     _validate_softplus_decay_gates(a, b, a_log, dt_bias)
+    if a.device.type not in ("cuda", "meta"):
+        raise ValueError(
+            f"softplus_decay_gates requires a supported CUDA or ROCm GPU, got {a.device}"
+        )
     all_tensors = tuple(t for t in (a, b, a_log, dt_bias) if t is not None)
     needs_grad = torch.is_grad_enabled() and any(t.requires_grad for t in all_tensors)
     if (a.device.type == "meta" or a.numel() == 0) and not needs_grad:
@@ -710,6 +706,16 @@ def softplus_decay_gates(
 
     is_compiling = torch.compiler.is_compiling()
     is_standalone_fake = (not is_compiling) and (detect_fake_mode(all_tensors) is not None)
+    if (
+        a.device.type == "cuda"
+        and not is_compiling
+        and not is_standalone_fake
+        and not needs_grad
+        and not runtime.supports_device(a.device)
+    ):
+        raise ValueError(
+            f"softplus_decay_gates requires a supported CUDA or ROCm GPU, got {a.device}"
+        )
     num_heads = a.shape[-1]
     triton_ok = (
         (a.device.type == "cuda")
@@ -719,21 +725,17 @@ def softplus_decay_gates(
     )
     if triton_ok and not is_compiling:
         triton_ok = not any(t.is_neg() or t.is_conj() for t in all_tensors)
-    if triton_ok and (is_compiling or runtime.supports_device(a.device)):
+    if triton_ok:
         if is_compiling:
             a = torch.resolve_neg(torch.resolve_conj(a))
             b = torch.resolve_neg(torch.resolve_conj(b))
             a_log = torch.resolve_neg(torch.resolve_conj(a_log))
             if dt_bias is not None:
                 dt_bias = torch.resolve_neg(torch.resolve_conj(dt_bias))
-        try:
-            from . import triton_gdn  # noqa: PLC0415 - lazy GPU Triton dependency
-        except ModuleNotFoundError as error:
-            if error.name != "triton":
-                raise
-        else:
-            if triton_gdn.can_launch_softplus_decay_gates(a, b):
-                return triton_gdn.softplus_decay_gates_triton(a, b, a_log, dt_bias)
+        from . import triton_gdn  # noqa: PLC0415
+
+        if triton_gdn.can_launch_softplus_decay_gates(a, b):
+            return triton_gdn.softplus_decay_gates_triton(a, b, a_log, dt_bias)
 
     return softplus_decay_gates_reference(a, b, a_log, dt_bias)
 

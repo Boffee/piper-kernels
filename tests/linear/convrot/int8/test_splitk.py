@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import subprocess
-import sys
 from collections.abc import Callable
 
 import pytest
@@ -325,47 +323,3 @@ def test_gpu_splitk_noncurrent_device_preserves_caller_device() -> None:
             None,
         ).to(target_device)
         assert torch.equal(actual, expected)
-
-
-def test_cpu_convrot_int8_linear_runs_without_triton() -> None:
-    script = """
-import builtins
-import importlib.util
-import sys
-
-original_import = builtins.__import__
-original_find_spec = importlib.util.find_spec
-
-def without_triton(name, *args, **kwargs):
-    if name == "triton" or name.startswith("triton."):
-        raise ModuleNotFoundError("Triton intentionally unavailable", name="triton")
-    return original_import(name, *args, **kwargs)
-
-def find_spec(name, *args, **kwargs):
-    if name == "triton" or name.startswith("triton."):
-        return None
-    return original_find_spec(name, *args, **kwargs)
-
-builtins.__import__ = without_triton
-importlib.util.find_spec = find_spec
-
-import torch
-from torch.nn import functional as F
-
-from piper_kernels.linear.convrot.int8 import reference
-from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
-
-torch.manual_seed(440)
-qdata = torch.randint(-127, 128, (64, 256), dtype=torch.int8)
-scale = torch.rand((64, 1), dtype=torch.float32) * 0.01
-bias = torch.randn(64, dtype=torch.bfloat16) * 0.1
-weight = ConvRotInt8Tensor.from_quantized(
-    qdata, scale, group_size=256, logical_dtype=torch.bfloat16
-)
-activation = torch.randn((3, 256), dtype=torch.bfloat16)
-actual = F.linear(activation, weight, bias)
-expected = reference.linear(activation, qdata, scale, 256, bias)
-assert torch.equal(actual, expected)
-assert "triton" not in sys.modules
-"""
-    subprocess.run([sys.executable, "-c", script], check=True)

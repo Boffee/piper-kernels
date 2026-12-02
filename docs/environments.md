@@ -23,7 +23,7 @@ pytest starts).
 ## ROCm
 
 For ROCm development, create an isolated environment with matching ROCm PyTorch,
-Triton, package extras, and the `test` group dependencies from
+Triton, and the `test` group dependencies from
 [`pyproject.toml`](../pyproject.toml). Do not use `uv sync` to provision it.
 
 Validated Linux RX 9070 XT (`gfx1201`) setup with stable ROCm 10.2.0, PyTorch

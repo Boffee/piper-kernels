@@ -61,6 +61,7 @@ def prepare_input(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Dispatch the stable prepare_input operation to a supported implementation."""
     validate_up_first(up_first)
+    input_activation_width(activation_fn)
     return _backend.select_preparation_backend(input).prepare_input(
         input, group_size, activation_fn, input_scale, up_first=up_first
     )

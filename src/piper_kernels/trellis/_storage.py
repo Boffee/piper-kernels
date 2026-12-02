@@ -23,12 +23,9 @@ def _require_encoder_device(device: torch.device) -> None:
     target = AcceleratorTarget.from_device(device)
     supported = target.is_nvidia_cuda and runtime.supports_device(device)
     if supported:
-        try:
-            from ._nvidia import gluon_forward  # noqa: PLC0415 - Triton/Gluon is optional
+        from ._nvidia import gluon_forward  # noqa: PLC0415 - keep NVIDIA Gluon lazy off CUDA
 
-            supported = gluon_forward.supports_device(device)
-        except ImportError:
-            supported = False
+        supported = gluon_forward.supports_device(device)
     if not supported:
         raise ValueError(
             "trellis encoding requires an NVIDIA CUDA device (SM80+) with Triton 3.9+, "
@@ -396,7 +393,7 @@ class TrellisStorage:
                     device=source.device,
                 )
 
-            from ._encoder import encode_matrix  # noqa: PLC0415 - Triton is optional
+            from ._encoder import encode_matrix  # noqa: PLC0415 - keep encoder kernels lazy
 
             bitstreams, block_scales, scale = encode_matrix(rotated, layout, feedback=feedback)
         return cls(bitstreams, block_scales, scale, layout.block_size)

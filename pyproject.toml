@@ -16,6 +16,10 @@ classifiers = [
 ]
 dependencies = [
     "torch>=2.15",
+    # Linux PyTorch distributions supply their matching CUDA or ROCm Triton.
+    # On Windows, triton-windows must match the Triton release PyTorch's
+    # compiler targets: 3.9 for PyTorch 2.15.
+    "triton-windows>=3.9,<3.10; sys_platform == 'win32'",
 ]
 
 [project.urls]
@@ -23,14 +27,6 @@ Homepage = "https://github.com/Boffee/piper-kernels"
 Repository = "https://github.com/Boffee/piper-kernels.git"
 Issues = "https://github.com/Boffee/piper-kernels/issues"
 Changelog = "https://github.com/Boffee/piper-kernels/blob/main/CHANGELOG.md"
-
-[project.optional-dependencies]
-triton = [
-    # Linux PyTorch distributions supply their matching CUDA or ROCm Triton.
-    # On Windows, triton-windows must match the Triton release PyTorch's
-    # compiler targets: 3.9 for PyTorch 2.15.
-    "triton-windows>=3.9,<3.10; sys_platform == 'win32'",
-]
 
 [build-system]
 requires = ["uv_build>=0.9.8,<0.10.0"]
@@ -50,7 +46,6 @@ test = [
 ]
 dev = [
     { include-group = "test" },
-    "piper-kernels[triton]",
     "pre-commit>=4.0",
     "pyright>=1.1.409",
     "ruff>=0.14.3",

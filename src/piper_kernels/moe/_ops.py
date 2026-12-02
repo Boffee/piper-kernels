@@ -735,6 +735,8 @@ def _validate_before_mutating(ops: _MoEOperands) -> tuple[_MoEWeightKind, int, i
     validated = _validate_op_operands(ops)
     if ops.input.device.type != "meta":
         _reject_weight_aliasing(ops)
+        if _is_eager_execution(ops):
+            _require_gpu_target(ops.input.device, validated[0])
     return validated
 
 
@@ -775,6 +777,18 @@ def _resolve_gpu_target(
     return target if target.supports_trellis_moe else None
 
 
+def _require_gpu_target(
+    device: torch.device,
+    weight_format: _MoEWeightKind,
+) -> AcceleratorTarget:
+    target = _resolve_gpu_target(device, weight_format)
+    if target is None:
+        raise ValueError(
+            f"MoE FFN ({weight_format}) requires a supported CUDA or ROCm GPU, got {device}"
+        )
+    return target
+
+
 def _is_eager_execution(ops: _MoEOperands) -> bool:
     tensors = (ops.input,) if ops.out is None else (ops.input, ops.out)
     return not torch.compiler.is_compiling() and detect_fake_mode(tensors) is None
@@ -790,6 +804,8 @@ def _run_moe_ffn(ops: _MoEOperands) -> torch.Tensor:
         weight_format, num_slots, rows = _validate_op_operands(ops)
         if is_concrete and ops.out is not None:
             _reject_weight_aliasing(ops)
+
+    target = _require_gpu_target(ops.input.device, weight_format)
 
     out = ops.out
     top_k = ops.topk_ids.shape[-1]
@@ -822,50 +838,19 @@ def _run_moe_ffn(ops: _MoEOperands) -> torch.Tensor:
         if rows > 1 and _tensors_overlap(out, resolved_input):
             resolved_input = resolved_input.clone()
 
-    target = _resolve_gpu_target(resolved_input.device, weight_format)
-    if target is not None:
-        from . import triton as moe_triton  # noqa: PLC0415
+    from . import triton as moe_triton  # noqa: PLC0415
 
-        return moe_triton.run_moe_ffn(
-            replace(
-                ops,
-                input=resolved_input,
-                topk_ids=topk_ids,
-                topk_weights=topk_weights,
-                expert_to_slot=expert_to_slot,
-                prepared_data=prepared_data,
-                prepared_scale=prepared_scale,
-            ),
-            target=target,
-        )
-
-    w = ops.weights
-    return reference.moe_ffn_reference(
-        resolved_input,
-        topk_ids,
-        topk_weights,
-        w.gate_up_qdata,
-        w.gate_up_scale,
-        w.down_qdata,
-        w.down_scale,
-        expert_to_slot,
-        prepared_data,
-        prepared_scale,
-        out,
-        accumulate=ops.accumulate,
-        group_size=w.group_size,
-        activation_fn=w.activation_fn,
-        up_first=w.up_first,
-        gate_up_block_scales=w.gate_up_block_scales,
-        down_block_scales=w.down_block_scales,
-        gate_up_row_offsets=w.gate_up_row_offsets,
-        down_row_offsets=w.down_row_offsets,
-        gate_up_slot_offsets=w.gate_up_slot_offsets,
-        down_slot_offsets=w.down_slot_offsets,
-        gate_up_block_size=w.gate_up_block_size,
-        down_block_size=w.down_block_size,
-        gate_bound=w.gate_bound,
-        up_bound=w.up_bound,
+    return moe_triton.run_moe_ffn(
+        replace(
+            ops,
+            input=resolved_input,
+            topk_ids=topk_ids,
+            topk_weights=topk_weights,
+            expert_to_slot=expert_to_slot,
+            prepared_data=prepared_data,
+            prepared_scale=prepared_scale,
+        ),
+        target=target,
     )
 
 
@@ -935,7 +920,12 @@ def moe_ffn(
 def _moe_ffn_fake(*args: object) -> torch.Tensor:
     ops = _MoEOperands.from_op_args(*args, inplace=False)
     _reject_autograd(ops)
-    _validate_op_operands(ops)
+    weight_format, _, _ = _validate_op_operands(ops)
+    if ops.input.device.type not in ("cuda", "meta"):
+        raise ValueError(
+            f"MoE FFN ({weight_format}) requires a supported CUDA or ROCm GPU, "
+            f"got {ops.input.device}"
+        )
     return torch.empty_like(ops.input, memory_format=torch.contiguous_format)
 
 
@@ -1007,8 +997,13 @@ def moe_ffn_(
 def _moe_ffn_inplace_fake(*args: object) -> None:
     ops = _MoEOperands.from_op_args(*args, inplace=True)
     _reject_autograd(ops)
-    _validate_op_operands(ops)
+    weight_format, _, _ = _validate_op_operands(ops)
     _reject_weight_aliasing(ops)
+    if ops.input.device.type not in ("cuda", "meta"):
+        raise ValueError(
+            f"MoE FFN ({weight_format}) requires a supported CUDA or ROCm GPU, "
+            f"got {ops.input.device}"
+        )
 
 
 @torch.library.impl("piper_kernels::moe_ffn", "Autograd")

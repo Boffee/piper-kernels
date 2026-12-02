@@ -1,8 +1,8 @@
 """Shared host orchestration and target selection for ConvRot INT8 linear execution.
 
-This module imports without Triton. Vendor modules supply Triton-free policy
-selection and GPU kernel launchers; shared buffer allocation, operand reshaping,
-validation, and residual-epilogue fallback live once in :class:`LinearBackend`.
+Vendor modules supply policy selection and GPU kernel launchers; shared buffer
+allocation, operand reshaping, validation, and residual-epilogue fallback live
+once in :class:`LinearBackend`.
 """
 
 from __future__ import annotations
@@ -18,12 +18,17 @@ from piper_kernels._input_activations import (
     validate_up_first,
 )
 from piper_kernels._residual import ResidualAdd
+from piper_kernels._residual.triton import apply_residual_add
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.linear._splitk import device_sm_count
+from piper_kernels.weights.convrot import triton as _convrot_triton
+from piper_kernels.weights.convrot.int8 import triton as _convrot_int8_triton
 
 from . import _generic
 from ._amd import policy as amd_policy
+from ._amd import triton as _amd_kernels
 from ._nvidia import policy as nvidia_policy
+from ._nvidia import triton as _nvidia_kernels
 from ._plan import LinearExecutionPlan
 
 type PreparedInput = tuple[torch.Tensor, torch.Tensor]
@@ -144,17 +149,6 @@ class _LinearKernels(Protocol):
         target: AcceleratorTarget,
     ) -> bool: ...
 
-
-try:
-    from piper_kernels._residual.triton import apply_residual_add
-    from piper_kernels.weights.convrot import triton as _convrot_triton
-    from piper_kernels.weights.convrot.int8 import triton as _convrot_int8_triton
-except ModuleNotFoundError as error:
-    if error.name != "triton":
-        raise
-    apply_residual_add = None
-    _convrot_triton = None
-    _convrot_int8_triton = None
 
 # Non-fused rows wider than this threshold use split-K / streaming-K tiling so
 # large reductions (e.g., K > 16384 on AMD or K > 49152 on NVIDIA) avoid huge
@@ -304,7 +298,6 @@ class LinearBackend:
                 target=target,
             )
         elif in_features > _SPLIT_K_PREPARATION_MIN_WIDTH:
-            assert _convrot_int8_triton is not None
             _convrot_int8_triton.split_rotate_quantize_input(
                 input_2d,
                 input_qdata,
@@ -319,7 +312,6 @@ class LinearBackend:
                 ),
             )
         else:
-            assert _convrot_triton is not None
             transformed_input = apply_input_activation(input_2d, activation_fn, up_first=up_first)
             rotated = torch.empty(
                 transformed_input.shape,
@@ -692,35 +684,16 @@ class LinearBackend:
             out=projection_scratch,
             target=target,
         )
-        assert apply_residual_add is not None
         return apply_residual_add(projection, residual_add, row_offset)
 
 
 # Dynamic backend slots accept test doubles in unit tests.
-_nvidia_backend: Any = None
-_amd_backend: Any = None
-
-try:
-    from ._nvidia import triton as _nvidia_kernels
-except ModuleNotFoundError as error:
-    if error.name != "triton":
-        raise
-else:
-    _nvidia_backend = LinearBackend(nvidia_policy, _nvidia_kernels)
-
-try:
-    from ._amd import triton as _amd_kernels
-except ModuleNotFoundError as error:
-    if error.name != "triton":
-        raise
-else:
-    _amd_backend = LinearBackend(amd_policy, _amd_kernels)
+_nvidia_backend: Any = LinearBackend(nvidia_policy, _nvidia_kernels)
+_amd_backend: Any = LinearBackend(amd_policy, _amd_kernels)
 
 
 def select_linear_backend_for_target(target: AcceleratorTarget) -> LinearBackend | None:
     """Select the optimized backend for an explicit accelerator target, or None."""
-    if _nvidia_backend is None and _amd_backend is None:
-        return None
     if nvidia_policy.supports_target(target):
         return _nvidia_backend
     return _amd_backend if amd_policy.supports_target(target) else None
@@ -731,9 +704,7 @@ def select_linear_backend(
     *,
     target: AcceleratorTarget | None = None,
 ) -> LinearBackend | None:
-    """Select compatible linear/preparation/projection operations, or a portable fallback."""
-    if _nvidia_backend is None and _amd_backend is None:
-        return None
+    """Select compatible linear/preparation/projection operations, or None."""
     resolved_target = AcceleratorTarget.from_device(input.device) if target is None else target
     return select_linear_backend_for_target(resolved_target)
 

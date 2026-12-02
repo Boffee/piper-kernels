@@ -21,7 +21,6 @@ from piper_kernels.weights.convrot.int8 import _quantization as int8_quantizatio
 from piper_kernels.weights.convrot.int8 import _update as int8_updates
 
 _DEVICES = [
-    "cpu",
     pytest.param(
         "cuda",
         marks=[
@@ -30,16 +29,16 @@ _DEVICES = [
         ],
     ),
 ]
+_STORAGE_DEVICES = ["cpu", *_DEVICES]
 
 
 @pytest.mark.parametrize("device", ["cuda", "xpu", "mps", "privateuseone"])
 def test_generic_update_selection_does_not_query_architecture(monkeypatch, device):
     value = SimpleNamespace(device=torch.device(device), shape=(2, 256), numel=lambda: 512)
-    monkeypatch.setattr(_backend, "_nvidia_backend", None)
-    monkeypatch.setattr(_backend, "_amd_backend", None)
     forbid_device_probes(monkeypatch, "architecture queried")
     assert int8_updates._use_triton(value)
-    assert _backend.select_preparation_backend(value) is _generic
+    if device != "cuda":
+        assert _backend.select_preparation_backend(value) is _generic
 
 
 def test_generic_package_exports_preparation():
@@ -111,7 +110,7 @@ def test_generic_preparation_matches_math_and_preserves_output_storage(
     assert (s_storage[-4:] == -99).all()
 
 
-@pytest.mark.parametrize("device", _DEVICES)
+@pytest.mark.parametrize("device", _STORAGE_DEVICES)
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
 @pytest.mark.parametrize("group_size", [16, 64, 256])
 def test_generic_quantize_dequantize_roundtrip(device, dtype, group_size):
@@ -171,19 +170,30 @@ def test_wide_nvidia_preparation_uses_split_triton_fallback(monkeypatch):
     torch.testing.assert_close(actual[1], expected[1], rtol=1e-5, atol=1e-7)
 
 
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA or ROCm GPU")
 @pytest.mark.parametrize("shape", [(0, 256), (2, 0)])
 @pytest.mark.parametrize("static", [False, True])
 def test_empty_preparation_does_not_launch(monkeypatch, shape, static):
-    input_scale = torch.tensor(0.02) if static else None
-    qdata, scale = _generic.prepare_input(torch.empty(shape), 256, input_scale=input_scale)
+    input_scale = torch.tensor(0.02, device="cuda") if static else None
+    qdata, scale = _generic.prepare_input(
+        torch.empty(shape, device="cuda"), 256, input_scale=input_scale
+    )
     assert qdata.shape == shape
     assert scale.shape == shape[:-1]
     assert (scale == (0.02 if static else 1e-30)).all()
 
+
+def test_empty_triton_preparation_does_not_probe_device(monkeypatch):
     out = (torch.empty(0, 64, dtype=torch.int8), torch.empty(0))
     forbid_device_probes(monkeypatch, "empty GPU preparation queried hardware")
     with forbid_triton_driver("empty GPU preparation touched Triton"):
         assert generic_triton.prepare_input(torch.empty(0, 64), 16, out=out) is out
+
+
+def test_generic_preparation_rejects_cpu():
+    with pytest.raises(ValueError, match="requires a supported CUDA or ROCm GPU"):
+        _generic.prepare_input(torch.ones(2, 32), 16)
 
 
 def test_generic_preparation_rejects_incompatible_outputs():

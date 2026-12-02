@@ -74,8 +74,18 @@ weight = ConvRotInt8Tensor.from_hp(source, group_size=16)
 assert weight.dequantize().shape == source.shape
 assert weight.clone().float().shape == source.shape
 assert shard_quantized_weight(weight, dim=0, start=0, length=4).shape == (4, 64)
-weight.add_(torch.ones_like(source), alpha=0.25)
-weight.addmm_(torch.ones(8, 2), torch.ones(2, 64), alpha=0.125)
+for call in (
+    lambda: weight.add_(torch.ones_like(source), alpha=0.25),
+    lambda: weight.addmm_(torch.ones(8, 2), torch.ones(2, 64), alpha=0.125),
+):
+    try:
+        call()
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("expected ValueError for CPU weight update")
+assert hasattr(torch.ops.piper_kernels, "convrot_int8_add_")
+assert hasattr(torch.ops.piper_kernels, "convrot_int8_addmm_")
 assert torch.isfinite(weight.dequantize()).all()
 assert not any(name.startswith("piper_kernels.linear") for name in sys.modules)
 

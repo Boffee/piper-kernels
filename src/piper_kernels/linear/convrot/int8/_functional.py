@@ -24,7 +24,7 @@ from piper_kernels.weights.convrot.int8._quantization import (
 )
 from piper_kernels.weights.convrot.trellis import ConvRotTrellisTensor
 
-from . import _backend, _ops, reference
+from . import _backend, _ops
 
 
 def _validate_linear(
@@ -84,19 +84,24 @@ def linear(
     )
     if input.device.type == "meta":
         return input.new_empty((*input.shape[:-1], qdata.shape[0]))
-    backend = _backend.select_linear_backend(input)
-    if backend is None:
-        return reference.linear(
+    if input.device.type != "cuda":
+        raise ValueError(
+            f"ConvRot INT8 linear requires a supported CUDA or ROCm GPU, got {input.device}"
+        )
+    is_compiling = torch.compiler.is_compiling()
+    if not is_compiling and isinstance(input, FakeTensor):
+        return _ops.linear(
             input,
             qdata,
             scale,
-            group_size,
             bias,
-            activation_fn=activation_fn,
-            input_scale=input_scale,
-            up_first=up_first,
+            group_size,
+            activation_fn,
+            input_scale,
+            up_first,
         )
-    if torch.compiler.is_compiling() or isinstance(input, FakeTensor):
+    backend = _backend.require_linear_backend(input)
+    if is_compiling:
         return _ops.linear(
             input,
             qdata,

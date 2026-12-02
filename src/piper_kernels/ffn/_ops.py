@@ -1049,6 +1049,37 @@ def _validate_prepared_input(
     return prepared_tensors
 
 
+def _validate_quantized_ffn_device(
+    input: torch.Tensor,  # noqa: A002 - match linear terminology
+    gate_up_weight: torch.Tensor,
+    down_weight: torch.Tensor,
+) -> None:
+    has_quantized_weight = isinstance(gate_up_weight, QuantizedWeight) or isinstance(
+        down_weight, QuantizedWeight
+    )
+    if not has_quantized_weight:
+        return
+    if input.device.type not in ("cuda", "meta"):
+        raise ValueError(f"Quantized FFN requires a supported CUDA or ROCm GPU, got {input.device}")
+    is_compiling = torch.compiler.is_compiling()
+    if input.device.type == "cuda" and (
+        is_compiling or (not isinstance(input, FakeTensor) and detect_fake_mode() is None)
+    ):
+        if _is_convrot_int8(gate_up_weight) or _is_convrot_int8(down_weight):
+            from piper_kernels.linear.convrot.int8 import _backend as int8_backend  # noqa: PLC0415
+
+            int8_backend.require_linear_backend(input)
+        if not is_compiling and (
+            _is_convrot_trellis(gate_up_weight) or _is_convrot_trellis(down_weight)
+        ):
+            from piper_kernels._triton import runtime as triton_runtime  # noqa: PLC0415
+
+            if not triton_runtime.supports_device(input.device):
+                raise ValueError(
+                    f"ConvRot Trellis FFN requires a supported CUDA or ROCm GPU, got {input.device}"
+                )
+
+
 def _validate_ffn(  # noqa: PLR0913
     input: torch.Tensor,  # noqa: A002 - match linear terminology
     gate_up_weight: torch.Tensor,
@@ -1210,6 +1241,7 @@ def _validate_ffn(  # noqa: PLR0913
         raise RuntimeError("Quantized FFN is inference-only and does not support autograd")
     if requires_grad and out is not None:
         raise RuntimeError("FFN with out= does not support autograd")
+    _validate_quantized_ffn_device(input, gate_up_weight, down_weight)
 
     return _ValidatedFfn(
         activation_fn=parsed_activation,

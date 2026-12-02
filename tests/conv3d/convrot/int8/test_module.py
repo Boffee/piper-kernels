@@ -53,8 +53,7 @@ def test_mmap_state_dict_assign_retains_all_weight_storage(tmp_path):
         assert not storage.untyped_storage().resizable()
     assert loaded.bias.data_ptr() == state["bias"].data_ptr()
     del state
-    result = loaded(torch.ones(1, 64, 3, 4, 4, dtype=torch.float16))
-    torch.testing.assert_close(result, torch.zeros(1, 8, 2, 2, 2, dtype=torch.float16))
+    assert torch.count_nonzero(loaded.weight.dequantize()) == 0
 
 
 def test_safetensors_loading_keeps_mapped_storage_after_file_context_closes(tmp_path):
@@ -82,7 +81,7 @@ def test_safetensors_loading_keeps_mapped_storage_after_file_context_closes(tmp_
             assert getattr(loaded.weight, name).data_ptr() == tensors[name].data_ptr()
             assert not getattr(loaded.weight, name).untyped_storage().resizable()
     del tensors
-    assert torch.count_nonzero(loaded(torch.ones(1, 64, 3, 4, 4, dtype=torch.float16))) == 0
+    assert torch.count_nonzero(loaded.weight.dequantize()) == 0
 
 
 def test_layer_requires_static_conv3d_weight():

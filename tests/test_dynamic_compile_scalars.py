@@ -271,15 +271,19 @@ def test_sparse_piper_attention_rejects_invalid_scales_eager_and_dynamic() -> No
     )
 
 
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA or ROCm GPU")
 def test_group_norm_silu_conv3d_compiles_with_dynamic_epsilon() -> None:
-    generator = torch.Generator().manual_seed(1204)
-    input_tensor = torch.randn(1, 64, 1, 3, 3, dtype=torch.float16, generator=generator)
-    norm_weight = torch.ones(64, dtype=torch.float32)
-    norm_bias = torch.zeros(64, dtype=torch.float32)
+    generator = torch.Generator(device="cuda").manual_seed(1204)
+    input_tensor = torch.randn(
+        1, 64, 1, 3, 3, dtype=torch.float16, device="cuda", generator=generator
+    )
+    norm_weight = torch.ones(64, dtype=torch.float32, device="cuda")
+    norm_bias = torch.zeros(64, dtype=torch.float32, device="cuda")
     weight = ConvRotInt8Tensor.from_hp(
-        torch.randn(4, 64, 3, 3, 3, dtype=torch.float16, generator=generator),
+        torch.randn(4, 64, 3, 3, 3, dtype=torch.float16, device="cuda", generator=generator),
         group_size=64,
-        act_per_tensor_scale=torch.tensor(0.25, dtype=torch.float32),
+        act_per_tensor_scale=torch.tensor(0.25, dtype=torch.float32, device="cuda"),
     )
 
     def run(inp: torch.Tensor, epsilon: float) -> torch.Tensor:
@@ -300,14 +304,16 @@ def test_group_norm_silu_conv3d_compiles_with_dynamic_epsilon() -> None:
         torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
 
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA or ROCm GPU")
 def test_group_norm_silu_conv3d_rejects_invalid_epsilon_eager_and_dynamic() -> None:
-    input_tensor = torch.randn(1, 64, 1, 3, 3, dtype=torch.float16)
-    norm_weight = torch.ones(64, dtype=torch.float32)
-    norm_bias = torch.zeros(64, dtype=torch.float32)
+    input_tensor = torch.randn(1, 64, 1, 3, 3, dtype=torch.float16, device="cuda")
+    norm_weight = torch.ones(64, dtype=torch.float32, device="cuda")
+    norm_bias = torch.zeros(64, dtype=torch.float32, device="cuda")
     weight = ConvRotInt8Tensor.from_hp(
-        torch.randn(4, 64, 3, 3, 3, dtype=torch.float16),
+        torch.randn(4, 64, 3, 3, 3, dtype=torch.float16, device="cuda"),
         group_size=64,
-        act_per_tensor_scale=torch.tensor(0.25, dtype=torch.float32),
+        act_per_tensor_scale=torch.tensor(0.25, dtype=torch.float32, device="cuda"),
     )
 
     def run(inp: torch.Tensor, epsilon: float) -> torch.Tensor:

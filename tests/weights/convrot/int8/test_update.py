@@ -1,8 +1,5 @@
 """ConvRot INT8 updates preserve logical values, packed storage, and replay."""
 
-from types import SimpleNamespace
-from unittest.mock import Mock
-
 import pytest
 import torch
 from _oracles import rotate_groups
@@ -10,13 +7,12 @@ from _oracles import rotate_groups
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
 from piper_kernels.weights.convrot.int8 import _update as int8_updates
-from piper_kernels.weights.convrot.int8 import _update_reference as int8_update_reference
 
 _GPU_MARKS = [
     pytest.mark.gpu,
     pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA or ROCm GPU"),
 ]
-_DEVICES = ["cpu", pytest.param("cuda", marks=_GPU_MARKS)]
+_DEVICES = [pytest.param("cuda", marks=_GPU_MARKS)]
 
 
 @pytest.mark.parametrize("device", ["cpu", "meta"])
@@ -54,15 +50,17 @@ def test_update_storage_entrypoints_reject_convolution_weights(device, operation
         direct_calls[operation]()
 
 
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA or ROCm GPU")
 @pytest.mark.parametrize(("beta", "alpha"), [(1, 1), (0.25, 1.75), (0, -0.5)])
 def test_addmm_updates_logical_weight_and_requantizes_in_place(
     beta: float,
     alpha: float,
 ) -> None:
     torch.manual_seed(21)
-    weight = torch.randn(7, 32)
-    mat1 = torch.randn(7, 5)
-    mat2 = torch.randn(5, 32)
+    weight = torch.randn(7, 32, device="cuda")
+    mat1 = torch.randn(7, 5, device="cuda")
+    mat2 = torch.randn(5, 32, device="cuda")
     wrapped = ConvRotInt8Tensor.from_hp(weight, group_size=16)
     qdata = wrapped.qdata
     scale = wrapped.scale
@@ -81,6 +79,8 @@ def test_addmm_updates_logical_weight_and_requantizes_in_place(
     assert torch.allclose(wrapped.scale, expected.scale, rtol=1e-6, atol=1e-7)
 
 
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA or ROCm GPU")
 @pytest.mark.parametrize("group_size", [16, 64, 256])
 @pytest.mark.parametrize(("beta", "alpha"), [(1, 1), (0.25, 0.25), (-1, -0.5), (0, 0.5)])
 def test_add_updates_logical_weight_and_requantizes_in_place(
@@ -89,7 +89,7 @@ def test_add_updates_logical_weight_and_requantizes_in_place(
     alpha: float,
 ) -> None:
     torch.manual_seed(22 + group_size)
-    weight = torch.randn(7, 256)
+    weight = torch.randn(7, 256, device="cuda")
     update = torch.randn_like(weight)
     wrapped = ConvRotInt8Tensor.from_hp(weight, group_size=group_size)
     qdata = wrapped.qdata
@@ -109,11 +109,13 @@ def test_add_updates_logical_weight_and_requantizes_in_place(
     assert torch.allclose(wrapped.scale, expected.scale, rtol=1e-6, atol=1e-7)
 
 
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA or ROCm GPU")
 def test_aten_add_tensor_dispatches_to_convrot_update() -> None:
     torch.manual_seed(23)
-    wrapped = ConvRotInt8Tensor.from_hp(torch.randn(7, 32), group_size=16)
+    wrapped = ConvRotInt8Tensor.from_hp(torch.randn(7, 32, device="cuda"), group_size=16)
     expected = wrapped.clone()
-    update = torch.randn(7, 32)
+    update = torch.randn(7, 32, device="cuda")
 
     expected.add_(update, alpha=0.25)
     result = torch.ops.aten.add_.Tensor(wrapped, update, alpha=0.25)
@@ -123,11 +125,15 @@ def test_aten_add_tensor_dispatches_to_convrot_update() -> None:
     assert torch.equal(wrapped.scale, expected.scale)
 
 
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA or ROCm GPU")
 @pytest.mark.parametrize("operation", ["add_", "addmm_"])
 def test_no_op_does_not_requantize_storage(operation: str) -> None:
-    wrapped = ConvRotInt8Tensor.from_hp(torch.randn(7, 32), group_size=16)
+    wrapped = ConvRotInt8Tensor.from_hp(torch.randn(7, 32, device="cuda"), group_size=16)
     operands = (
-        (torch.randn(7, 32),) if operation == "add_" else (torch.randn(7, 5), torch.randn(5, 32))
+        (torch.randn(7, 32, device="cuda"),)
+        if operation == "add_"
+        else (torch.randn(7, 5, device="cuda"), torch.randn(5, 32, device="cuda"))
     )
     storage = (wrapped.qdata, wrapped.scale)
     before = [(tensor.clone(), tensor._version) for tensor in storage]
@@ -145,13 +151,14 @@ def _stochastic_update_fixture(
     *,
     rows: int = 128,
     cols: int = 128,
+    device: str = "cpu",
 ) -> tuple[ConvRotInt8Tensor, torch.Tensor]:
-    rotated_update = torch.ones(rows, cols, dtype=torch.bfloat16)
+    rotated_update = torch.ones(rows, cols, dtype=torch.bfloat16, device=device)
     rotated_update[:, -1] = 2.0
     update = rotate_groups(rotated_update, 16)
     weight = ConvRotInt8Tensor.from_quantized(
-        torch.zeros(rows, cols, dtype=torch.int8),
-        torch.ones(rows, 1, dtype=torch.float32),
+        torch.zeros(rows, cols, dtype=torch.int8, device=device),
+        torch.ones(rows, 1, dtype=torch.float32, device=device),
         group_size=16,
         logical_dtype=torch.bfloat16,
     )
@@ -162,29 +169,32 @@ def _stochastic_addmm_fixture(
     *,
     rows: int = 128,
     cols: int = 128,
+    device: str = "cpu",
 ) -> tuple[ConvRotInt8Tensor, torch.Tensor, torch.Tensor]:
-    weight, update = _stochastic_update_fixture(rows=rows, cols=cols)
-    return weight, torch.eye(rows, dtype=torch.bfloat16), update
+    weight, update = _stochastic_update_fixture(rows=rows, cols=cols, device=device)
+    return weight, torch.eye(rows, dtype=torch.bfloat16, device=device), update
 
 
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA or ROCm GPU")
 @pytest.mark.parametrize("operation", ["add_", "addmm_"])
 def test_stochastic_rounding_replays_without_consuming_global_rng(operation: str) -> None:
     seed = (1 << 64) - 1
     make_case = _stochastic_update_fixture if operation == "add_" else _stochastic_addmm_fixture
-    first, *operands = make_case()
+    first, *operands = make_case(device="cuda")
     options = {"beta": 0}
     replay = first.clone()
     other = first.clone()
     deterministic = first.clone()
     torch.manual_seed(1701)
-    rng_before = torch.random.get_rng_state()
+    rng_before = torch.cuda.get_rng_state()
 
     getattr(first, operation)(*operands, rounding_seed=seed, **options)
     getattr(replay, operation)(*operands, rounding_seed=seed, **options)
     getattr(other, operation)(*operands, rounding_seed=seed - 1, **options)
     getattr(deterministic, operation)(*operands, **options)
 
-    assert torch.equal(torch.random.get_rng_state(), rng_before)
+    assert torch.equal(torch.cuda.get_rng_state(), rng_before)
     assert torch.equal(first.qdata, replay.qdata)
     assert torch.equal(first.scale, replay.scale)
     assert not torch.equal(first.qdata, other.qdata)
@@ -192,8 +202,10 @@ def test_stochastic_rounding_replays_without_consuming_global_rng(operation: str
     assert torch.equal(first.scale, deterministic.scale)
 
 
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA or ROCm GPU")
 def test_addmm_stochastic_rounding_uses_unbiased_fp32_scaled_probability() -> None:
-    weight, mat1, mat2 = _stochastic_addmm_fixture(rows=256, cols=256)
+    weight, mat1, mat2 = _stochastic_addmm_fixture(rows=256, cols=256, device="cuda")
 
     weight.addmm_(mat1, mat2, beta=0, rounding_seed=12345)
 
@@ -282,14 +294,29 @@ def test_updates_reject_autograd_inputs(operation: str) -> None:
     with pytest.raises(RuntimeError, match="does not support autograd"):
         update(*operands)
 
-    with torch.no_grad():
-        assert update(*operands) is wrapped
+
+@pytest.mark.parametrize("operation", ["add_", "addmm_"])
+@pytest.mark.parametrize("alpha", [1.0, 0.0])
+def test_updates_reject_cpu_without_mutation(operation: str, alpha: float) -> None:
+    wrapped = ConvRotInt8Tensor.from_hp(torch.randn(7, 32), group_size=16)
+    operands = (
+        (torch.randn(7, 32),) if operation == "add_" else (torch.randn(7, 5), torch.randn(5, 32))
+    )
+    qdata_before = wrapped.qdata.clone()
+    scale_before = wrapped.scale.clone()
+    versions = (wrapped.qdata._version, wrapped.scale._version)
+
+    with pytest.raises(ValueError, match="requires a supported CUDA or ROCm GPU"):
+        getattr(wrapped, operation)(*operands, alpha=alpha)
+
+    assert torch.equal(wrapped.qdata, qdata_before)
+    assert torch.equal(wrapped.scale, scale_before)
+    assert (wrapped.qdata._version, wrapped.scale._version) == versions
 
 
 @pytest.mark.parametrize(
     ("device", "fallback"),
     [
-        pytest.param("cpu", False, id="cpu-reference"),
         pytest.param("cuda", False, marks=_GPU_MARKS, id="gpu"),
         pytest.param("cuda", True, marks=_GPU_MARKS, id="gpu-fallback"),
     ],
@@ -569,27 +596,6 @@ def test_addmm_zero_coefficients_and_rank(device):
     weight.scale.fill_(float("nan"))
     weight.addmm_(left, right, beta=0)
     torch.testing.assert_close(weight.dequantize(), torch.ones(3, 320, device=device))
-
-
-def test_execution_error_is_not_retried_after_an_inplace_update(monkeypatch):
-    qdata, scale = torch.zeros(2, 32, dtype=torch.int8), torch.ones(2, 1)
-
-    def partial_update(*args, **kwargs):
-        qdata.fill_(3)
-        raise RuntimeError("kernel execution failed")
-
-    fallback = Mock(side_effect=AssertionError("unsafe retry"))
-    monkeypatch.setattr(int8_updates, "_use_triton", lambda value: True)
-    monkeypatch.setattr(
-        int8_updates,
-        "_select_triton_backend",
-        lambda _device: SimpleNamespace(add_=partial_update),
-    )
-    monkeypatch.setattr(int8_update_reference, "add_", fallback)
-    with pytest.raises(RuntimeError, match="kernel execution failed"):
-        int8_updates.add_(qdata, scale, torch.float32, 16, torch.ones(2, 32), beta=1.0, alpha=1.0)
-    assert (qdata == 3).all()
-    fallback.assert_not_called()
 
 
 @pytest.mark.parametrize("device", _DEVICES)

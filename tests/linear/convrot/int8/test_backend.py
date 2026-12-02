@@ -33,18 +33,8 @@ nvidia_kernels = nvidia.kernels
 
 
 def _ensure_convrot_int8_update_ops() -> None:
-    if hasattr(torch.ops.piper_kernels, "convrot_int8_add_") and hasattr(
-        torch.ops.piper_kernels, "convrot_int8_addmm_"
-    ):
-        return
-    weight = ConvRotInt8Tensor.from_quantized(
-        torch.empty(0, 16, dtype=torch.int8),
-        torch.empty(0, 1, dtype=torch.float32),
-        group_size=16,
-        logical_dtype=torch.float32,
-    )
-    weight.add_(torch.empty(0, 16))
-    weight.addmm_(torch.empty(0, 0), torch.empty(0, 16))
+    assert hasattr(torch.ops.piper_kernels, "convrot_int8_add_")
+    assert hasattr(torch.ops.piper_kernels, "convrot_int8_addmm_")
 
 
 @pytest.mark.parametrize(
@@ -732,7 +722,6 @@ def test_validated_operations_call_the_selected_implementation(monkeypatch, oper
             if is_add
             else (torch.zeros(7, 3, device="cuda:0"), torch.zeros(3, 32, device="cuda:0"))
         )
-        monkeypatch.setattr(_update, "_select_triton_backend", lambda _device: implementation)
         with RecordUpdateOp():
             getattr(_update, operation)(
                 qdata,
@@ -744,7 +733,6 @@ def test_validated_operations_call_the_selected_implementation(monkeypatch, oper
                 alpha=2,
                 rounding_seed=2**64 - 1,
             )
-    execute.assert_not_called()
     assert len(update_calls) == 1
     call_args, call_kwargs = update_calls[0]
     expected_tensors = (qdata, scale, *operands)
@@ -762,8 +750,8 @@ def test_validated_operations_call_the_selected_implementation(monkeypatch, oper
     cpu_scale = torch.ones(7, 1)
     cpu_operands = (torch.zeros(7, 32),) if is_add else (torch.zeros(7, 3), torch.zeros(3, 32))
     cpu_tensors = (cpu_qdata, cpu_scale, *cpu_operands)
-    expected_op(*cpu_tensors, *call_args[len(expected_tensors) :], **call_kwargs)
-    execute.assert_called_once_with(*cpu_tensors, 16, 0.25 if is_add else 3.0, 2.0, -1)
+    with pytest.raises(ValueError, match="requires a supported CUDA or ROCm GPU"):
+        expected_op(*cpu_tensors, *call_args[len(expected_tensors) :], **call_kwargs)
 
 
 @pytest.mark.gpu

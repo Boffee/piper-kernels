@@ -16,7 +16,6 @@ from piper_kernels._validation import validate_finite_float, validate_nonnegativ
 from .reference import (
     ConvActivation,
     NormGateType,
-    causal_conv1d_reference,
     rms_norm_reference,
 )
 
@@ -343,24 +342,13 @@ def _causal_conv1d_op(
     if x.device.type == "meta":
         return torch.empty(x.shape, dtype=x.dtype, device=x.device)
 
+    if not runtime.supports_device(x.device):
+        raise ValueError(f"causal_conv1d requires a supported CUDA or ROCm GPU, got {x.device}")
+
     act: ConvActivation = "silu" if activation == "silu" else "none"
-    if runtime.supports_device(x.device):
-        from . import triton_conv1d  # noqa: PLC0415 - lazy GPU Triton dependency
+    from . import triton_conv1d  # noqa: PLC0415
 
-        return triton_conv1d.causal_conv1d_triton(
-            x,
-            weight_2d,
-            bias,
-            dilation=dilation,
-            activation=act,
-            conv_state=conv_state,
-            state_indices=state_indices,
-            pending_x=pending_x,
-            pending_len=pending_len,
-            commit=commit,
-        )
-
-    return causal_conv1d_reference(
+    return triton_conv1d.causal_conv1d_triton(
         x,
         weight_2d,
         bias,
@@ -468,6 +456,8 @@ def causal_conv1d(
         pending_len,
         commit,
     )
+    if x.device.type not in ("cuda", "meta"):
+        raise ValueError(f"causal_conv1d requires a supported CUDA or ROCm GPU, got {x.device}")
     if _is_fake_or_compiling(tensors):
         return torch.ops.piper_kernels.causal_conv1d.default(
             x,
@@ -624,18 +614,28 @@ def rms_norm(
     ``gate``, and partially-overlapping views of ``x`` (an identical full alias
     ``residual is x`` is allowed); these aliasing preconditions are not scanned at
     runtime. Runs a single fused Triton kernel on supported GPUs (eager, CUDA Graph,
-    and ``torch.compile``) and a portable PyTorch reference on CPU, ``meta``, or
-    autograd paths (when ``residual=None``).
+    and ``torch.compile``), with GPU PyTorch fallback for autograd (when
+    ``residual=None``) and non-Triton layouts.
     """
     resolved_eps, resolved_offset = _validate_rms_norm(
         x, weight, gate, gate_type, eps, weight_offset, residual
     )
+    if x.device.type not in ("cuda", "meta"):
+        raise ValueError(f"rms_norm requires a supported CUDA or ROCm GPU, got {x.device}")
     all_tensors = tuple(t for t in (x, weight, gate, residual) if t is not None)
     needs_grad = torch.is_grad_enabled() and any(t.requires_grad for t in all_tensors)
     if (x.device.type == "meta" or x.numel() == 0) and not needs_grad:
         return torch.empty(x.shape, dtype=x.dtype, device=x.device)
     is_compiling = torch.compiler.is_compiling()
     is_standalone_fake = (not is_compiling) and (detect_fake_mode(all_tensors) is not None)
+    if (
+        x.device.type == "cuda"
+        and not is_compiling
+        and not is_standalone_fake
+        and not needs_grad
+        and not runtime.supports_device(x.device)
+    ):
+        raise ValueError(f"rms_norm requires a supported CUDA or ROCm GPU, got {x.device}")
     hidden_dim = x.shape[-1]
     triton_ok = (
         (x.device.type == "cuda")
@@ -648,29 +648,25 @@ def rms_norm(
     )
     if triton_ok and not is_compiling:
         triton_ok = not any(t.is_neg() or t.is_conj() for t in all_tensors)
-    if triton_ok and (is_compiling or runtime.supports_device(x.device)):
+    if triton_ok:
         if is_compiling:
             x = torch.resolve_neg(torch.resolve_conj(x))
             if weight is not None:
                 weight = torch.resolve_neg(torch.resolve_conj(weight))
             if gate is not None:
                 gate = torch.resolve_neg(torch.resolve_conj(gate))
-        try:
-            from . import triton_norm  # noqa: PLC0415 - lazy GPU Triton dependency
-        except ModuleNotFoundError as error:
-            if error.name != "triton":
-                raise
-        else:
-            if triton_norm.can_launch_rms_norm(x, gate, residual):
-                return triton_norm.rms_norm_triton(
-                    x,
-                    weight,
-                    gate=gate,
-                    gate_type=gate_type,
-                    eps=resolved_eps,
-                    weight_offset=resolved_offset,
-                    residual=residual,
-                )
+        from . import triton_norm  # noqa: PLC0415
+
+        if triton_norm.can_launch_rms_norm(x, gate, residual):
+            return triton_norm.rms_norm_triton(
+                x,
+                weight,
+                gate=gate,
+                gate_type=gate_type,
+                eps=resolved_eps,
+                weight_offset=resolved_offset,
+                residual=residual,
+            )
 
     return rms_norm_reference(
         x,
