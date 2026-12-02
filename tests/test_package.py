@@ -491,14 +491,16 @@ def test_convrot_trellis_package_exports() -> None:
 def test_linear_prepared_public_exports() -> None:
     assert piper_kernels.linear.__all__ == [
         "LinearProjectionSpec",
-        "PreparedLinearFormat",
-        "PreparedLinearInput",
+        "PreparedInput",
+        "PreparedInputFormat",
         "linear_prepared",
         "linear_projections",
-        "prepare_linear_input",
+        "prepare_input",
     ]
     for name in piper_kernels.linear.__all__:
         assert hasattr(piper_kernels.linear, name)
+    for removed_attr in ("PreparedLinearFormat", "PreparedLinearInput", "prepare_linear_input"):
+        assert not hasattr(piper_kernels.linear, removed_attr)
     for removed in (
         "piper_kernels.linear._preparation_sharing",
         "piper_kernels.linear._input_activation_compile",
@@ -518,12 +520,16 @@ def test_moe_package_exports() -> None:
         "MoEActivation",
         "MoEWeightFormat",
         "MoEWeights",
-        "PreparedMoEInput",
+        "PreparedInput",
         "moe_ffn",
-        "prepare_moe_input",
+        "prepare_input",
     ]
     for name in piper_kernels.moe.__all__:
         assert hasattr(piper_kernels.moe, name)
+    for removed_attr in ("PreparedMoEInput", "prepare_moe_input"):
+        assert not hasattr(piper_kernels.moe, removed_attr)
+    assert piper_kernels.moe.PreparedInput is piper_kernels.linear.PreparedInput
+    assert piper_kernels.moe.prepare_input is piper_kernels.linear.prepare_input
 
 
 def test_compiler_module_public_exports_and_lazy_imports() -> None:

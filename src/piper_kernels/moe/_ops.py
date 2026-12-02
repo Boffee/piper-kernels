@@ -953,13 +953,12 @@ def _run_moe_ffn(ops: _MoEOperands) -> torch.Tensor:
             topk_weights = topk_weights.clone()
         if expert_to_slot is not None and _tensors_overlap(out, expert_to_slot):
             expert_to_slot = expert_to_slot.clone()
-        if rows > 1:
-            if _tensors_overlap(out, resolved_input):
-                resolved_input = resolved_input.clone()
-            if prepared_data is not None and _tensors_overlap(out, prepared_data):
-                prepared_data = prepared_data.clone()
-            if prepared_scale is not None and _tensors_overlap(out, prepared_scale):
-                prepared_scale = prepared_scale.clone()
+        if prepared_data is not None and _tensors_overlap(out, prepared_data):
+            prepared_data = prepared_data.clone()
+        if prepared_scale is not None and _tensors_overlap(out, prepared_scale):
+            prepared_scale = prepared_scale.clone()
+        if rows > 1 and _tensors_overlap(out, resolved_input):
+            resolved_input = resolved_input.clone()
 
     target = _resolve_gpu_target(resolved_input.device, weight_format)
     if target is not None:

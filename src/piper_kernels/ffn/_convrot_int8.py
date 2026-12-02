@@ -205,6 +205,105 @@ def validate_ffn(
     return input_features, intermediate_features, output_features
 
 
+def _validate_prepared_input(
+    input: torch.Tensor,  # noqa: A002 - match linear terminology
+    prepared_qdata: torch.Tensor | None,
+    prepared_scale: torch.Tensor | None,
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    if (prepared_qdata is None) != (prepared_scale is None):
+        raise ValueError("ConvRot INT8 FFN prepared_qdata and prepared_scale must be paired")
+    if prepared_qdata is None:
+        return None
+    assert prepared_scale is not None
+    if (
+        prepared_qdata.dtype is not torch.int8
+        or prepared_qdata.device != input.device
+        or prepared_qdata.layout is not torch.strided
+        or not prepared_qdata.is_contiguous()
+        or tuple(prepared_qdata.shape) != tuple(input.shape)
+    ):
+        raise ValueError(
+            "ConvRot INT8 FFN prepared_qdata must be contiguous INT8 matching input shape/device"
+        )
+    if (
+        prepared_scale.dtype is not torch.float32
+        or prepared_scale.device != input.device
+        or prepared_scale.layout is not torch.strided
+        or not prepared_scale.is_contiguous()
+        or tuple(prepared_scale.shape) != tuple(input.shape[:-1])
+    ):
+        raise ValueError(
+            "ConvRot INT8 FFN prepared_scale must be contiguous FP32 matching input leading shape"
+        )
+    if torch.is_grad_enabled() and prepared_scale.requires_grad:
+        raise RuntimeError("ConvRot INT8 FFN is inference-only and does not support autograd")
+    return prepared_qdata, prepared_scale
+
+
+def _resolve_output_tensor(
+    input: torch.Tensor,  # noqa: A002 - match linear terminology
+    leading_shape: tuple[int, ...],
+    output_features: int,
+    residual_add: ResidualAdd | None,
+    out: torch.Tensor | None,
+) -> torch.Tensor:
+    if residual_add is not None:
+        return residual_add.output
+    if out is None:
+        return torch.empty(
+            (*leading_shape, output_features), device=input.device, dtype=input.dtype
+        )
+    expected_shape = (*leading_shape, output_features)
+    if (
+        out.shape != expected_shape
+        or out.dtype is not input.dtype
+        or out.device != input.device
+        or out.layout is not torch.strided
+        or not out.is_contiguous()
+    ):
+        raise ValueError(
+            "ConvRot INT8 FFN out must be a contiguous strided tensor matching "
+            f"shape {expected_shape}, dtype {input.dtype}, and device {input.device}"
+        )
+    return out
+
+
+def _probe_fused_swiglu(
+    backend: _backend.LinearBackend,
+    gate_up: LinearOperands,
+    activation_fn: InputActivation,
+    intermediate_features: int,
+    logical_dtype: torch.dtype,
+    capacity: int,
+    *,
+    up_first: bool,
+) -> tuple[
+    bool,
+    tuple[torch.Tensor, torch.Tensor, torch.Tensor | None] | None,
+    tuple[torch.Tensor, torch.Tensor, torch.Tensor | None] | None,
+]:
+    if activation_fn != "swiglu":
+        return False, None, None
+    first = (
+        gate_up.weight_qdata[:intermediate_features],
+        gate_up.weight_scale[:intermediate_features],
+        None if gate_up.bias is None else gate_up.bias[:intermediate_features],
+    )
+    second = (
+        gate_up.weight_qdata[intermediate_features:],
+        gate_up.weight_scale[intermediate_features:],
+        None if gate_up.bias is None else gate_up.bias[intermediate_features:],
+    )
+    up_half, gate_half = (first, second) if up_first else (second, first)
+    fused_swiglu = backend.supports_prepared_swiglu(
+        up_half[0],
+        gate_half[0],
+        logical_dtype,
+        rows=capacity,
+    )
+    return fused_swiglu, up_half, gate_half
+
+
 def run_chunked_ffn(
     input: torch.Tensor,  # noqa: A002 - match linear terminology
     gate_up: LinearOperands,
@@ -215,6 +314,7 @@ def run_chunked_ffn(
     up_first: bool = False,
     residual_add: ResidualAdd | None = None,
     out: torch.Tensor | None = None,
+    prepared_input: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> torch.Tensor:
     """Project, activate, and down-project row chunks with topology-sized workspaces."""
     input_features, intermediate_features, output_features = validate_ffn(
@@ -225,58 +325,36 @@ def run_chunked_ffn(
         chunk_rows,
         up_first=up_first,
     )
+    validated_prepared = (
+        None
+        if prepared_input is None
+        else _validate_prepared_input(input, prepared_input[0], prepared_input[1])
+    )
     if residual_add is not None:
         validate_residual_add(input, residual_add, output_features)
     backend = _backend.require_linear_backend(input)
-    leading_shape = input.shape[:-1]
+    leading_shape = tuple(input.shape[:-1])
     rows = math.prod(leading_shape)
     capacity = min(rows, chunk_rows)
     input_2d = input.view(rows, input_features)
-    if residual_add is not None:
-        output = residual_add.output
-    elif out is not None:
-        expected_shape = (*leading_shape, output_features)
-        if (
-            out.shape != expected_shape
-            or out.dtype is not input.dtype
-            or out.device != input.device
-            or out.layout is not torch.strided
-            or not out.is_contiguous()
-        ):
-            raise ValueError(
-                "ConvRot INT8 FFN out must be a contiguous strided tensor matching "
-                f"shape {expected_shape}, dtype {input.dtype}, and device {input.device}"
-            )
-        output = out
-    else:
-        output = torch.empty(
-            (*leading_shape, output_features), device=input.device, dtype=input.dtype
-        )
+    source_q_2d = (
+        None if validated_prepared is None else validated_prepared[0].view(rows, input_features)
+    )
+    source_s_1d = None if validated_prepared is None else validated_prepared[1].view(rows)
+    output = _resolve_output_tensor(input, leading_shape, output_features, residual_add, out)
     output_2d = output.view(rows, output_features)
 
     # For SwiGLU, split contiguous [0:I] / [I:2*I] halves zero-copy to probe the fused
     # prepared-SwiGLU kernel (which halves the projection workspace from 2*I to I).
-    up_half: tuple[torch.Tensor, torch.Tensor, torch.Tensor | None] | None = None
-    gate_half: tuple[torch.Tensor, torch.Tensor, torch.Tensor | None] | None = None
-    fused_swiglu = False
-    if activation_fn == "swiglu":
-        first = (
-            gate_up.weight_qdata[:intermediate_features],
-            gate_up.weight_scale[:intermediate_features],
-            None if gate_up.bias is None else gate_up.bias[:intermediate_features],
-        )
-        second = (
-            gate_up.weight_qdata[intermediate_features:],
-            gate_up.weight_scale[intermediate_features:],
-            None if gate_up.bias is None else gate_up.bias[intermediate_features:],
-        )
-        up_half, gate_half = (first, second) if up_first else (second, first)
-        fused_swiglu = backend.supports_prepared_swiglu(
-            up_half[0],
-            gate_half[0],
-            input.dtype,
-            rows=capacity,
-        )
+    fused_swiglu, up_half, gate_half = _probe_fused_swiglu(
+        backend,
+        gate_up,
+        activation_fn,
+        intermediate_features,
+        input.dtype,
+        capacity,
+        up_first=up_first,
+    )
 
     projection_features = intermediate_features if fused_swiglu else gate_up.weight_qdata.shape[0]
     projection_workspace = torch.empty(
@@ -291,8 +369,13 @@ def run_chunked_ffn(
         if residual_add is not None and output_features <= projection_features
         else None
     )
+    prepared_width = (
+        intermediate_features
+        if source_q_2d is not None
+        else max(input_features, intermediate_features)
+    )
     prepared_storage = torch.empty(
-        capacity * max(input_features, intermediate_features),
+        capacity * prepared_width,
         device=input.device,
         dtype=torch.int8,
     )
@@ -301,25 +384,31 @@ def run_chunked_ffn(
     for start in range(0, rows, chunk_rows):
         stop = min(start + chunk_rows, rows)
         chunk_row_count = stop - start
-        prepared_input = prepared_storage[: chunk_row_count * input_features].view(
-            chunk_row_count,
-            input_features,
-        )
         prepared_scale = scale_storage[:chunk_row_count]
         projections = projection_workspace[:chunk_row_count]
 
-        backend.prepare_input(
-            input_2d[start:stop],
-            gate_up.group_size,
-            input_scale=gate_up.input_scale,
-            out=(prepared_input, prepared_scale),
-        )
+        if source_q_2d is not None:
+            assert source_s_1d is not None
+            chunk_input_q = source_q_2d[start:stop]
+            chunk_input_s = source_s_1d[start:stop]
+        else:
+            chunk_input_q = prepared_storage[: chunk_row_count * input_features].view(
+                chunk_row_count,
+                input_features,
+            )
+            chunk_input_s = prepared_scale
+            backend.prepare_input(
+                input_2d[start:stop],
+                gate_up.group_size,
+                input_scale=gate_up.input_scale,
+                out=(chunk_input_q, chunk_input_s),
+            )
         if fused_swiglu:
             assert up_half is not None
             assert gate_half is not None
             backend.linear_prepared_swiglu(
-                prepared_input,
-                prepared_scale,
+                chunk_input_q,
+                chunk_input_s,
                 up_half[0],
                 up_half[1],
                 up_half[2],
@@ -329,8 +418,8 @@ def run_chunked_ffn(
             )
         else:
             backend.linear_prepared(
-                prepared_input,
-                prepared_scale,
+                chunk_input_q,
+                chunk_input_s,
                 gate_up.weight_qdata,
                 gate_up.weight_scale,
                 gate_up.bias,
@@ -392,6 +481,8 @@ def convrot_int8_ffn_op(
     gate_up_input_scale: torch.Tensor | None = None,
     down_input_scale: torch.Tensor | None = None,
     up_first: bool = False,
+    prepared_qdata: torch.Tensor | None = None,
+    prepared_scale: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Run a bounded-workspace ConvRot INT8 GELU-tanh or SwiGLU FFN."""
     activation, gate_up, down = _build_operands(
@@ -408,7 +499,16 @@ def convrot_int8_ffn_op(
         down_input_scale,
         up_first,
     )
-    return run_chunked_ffn(input, gate_up, down, activation, chunk_rows, up_first=up_first)
+    prepared = _validate_prepared_input(input, prepared_qdata, prepared_scale)
+    return run_chunked_ffn(
+        input,
+        gate_up,
+        down,
+        activation,
+        chunk_rows,
+        up_first=up_first,
+        prepared_input=prepared,
+    )
 
 
 @convrot_int8_ffn_op.register_fake
@@ -427,6 +527,8 @@ def _convrot_int8_ffn_op_fake(
     gate_up_input_scale: torch.Tensor | None = None,
     down_input_scale: torch.Tensor | None = None,
     up_first: bool = False,
+    prepared_qdata: torch.Tensor | None = None,
+    prepared_scale: torch.Tensor | None = None,
 ) -> torch.Tensor:
     activation, gate_up, down = _build_operands(
         gate_up_weight_qdata,
@@ -445,6 +547,7 @@ def _convrot_int8_ffn_op_fake(
     output_features = validate_ffn(input, gate_up, down, activation, chunk_rows, up_first=up_first)[
         2
     ]
+    _validate_prepared_input(input, prepared_qdata, prepared_scale)
     return input.new_empty((*input.shape[:-1], output_features))
 
 
@@ -473,6 +576,8 @@ def convrot_int8_ffn_update_op(
     gate_up_input_scale: torch.Tensor | None = None,
     down_input_scale: torch.Tensor | None = None,
     up_first: bool = False,
+    prepared_qdata: torch.Tensor | None = None,
+    prepared_scale: torch.Tensor | None = None,
 ) -> None:
     """Update ``output`` in place with a gated ConvRot INT8 FFN residual sum."""
     activation, gate_up, down = _build_operands(
@@ -489,6 +594,7 @@ def convrot_int8_ffn_update_op(
         down_input_scale,
         up_first,
     )
+    prepared = _validate_prepared_input(input, prepared_qdata, prepared_scale)
     residual_add = ResidualAdd.from_update(
         output,
         base,
@@ -506,6 +612,7 @@ def convrot_int8_ffn_update_op(
         chunk_rows,
         up_first=up_first,
         residual_add=residual_add,
+        prepared_input=prepared,
     )
 
 
@@ -531,6 +638,8 @@ def _convrot_int8_ffn_update_op_fake(
     gate_up_input_scale: torch.Tensor | None = None,
     down_input_scale: torch.Tensor | None = None,
     up_first: bool = False,
+    prepared_qdata: torch.Tensor | None = None,
+    prepared_scale: torch.Tensor | None = None,
 ) -> None:
     activation, gate_up, down = _build_operands(
         gate_up_weight_qdata,
@@ -549,6 +658,7 @@ def _convrot_int8_ffn_update_op_fake(
     output_features = validate_ffn(input, gate_up, down, activation, chunk_rows, up_first=up_first)[
         2
     ]
+    _validate_prepared_input(input, prepared_qdata, prepared_scale)
     residual_add = ResidualAdd.from_update(
         output,
         base,

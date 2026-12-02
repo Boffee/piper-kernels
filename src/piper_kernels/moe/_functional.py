@@ -11,13 +11,13 @@ from torch._guards import detect_fake_mode
 
 from piper_kernels._triton import runtime
 from piper_kernels._triton.targets import GFX120X_ARCHITECTURES, AcceleratorTarget
+from piper_kernels.linear._ops import PreparedInput, prepare_input
 from piper_kernels.trellis._layout import (
     MAX_BLOCK_SIZE,
     TrellisLayout,
     resolve_block_size,
     resolve_layout,
 )
-from piper_kernels.weights.convrot._rotation import rotate_groups
 
 from . import _ops
 from .reference import (
@@ -313,6 +313,33 @@ class MoEWeights:
             **storage_kwargs,
         )
 
+    def _supports_trellis_int8_prep(self, device: torch.device) -> bool:
+        """Return whether ``prepare_input`` should emit direct W8A8 INT8 for Trellis."""
+        if self.weight_format != "convrot_trellis" or self.group_size <= 0 or device.type != "cuda":
+            return False
+        is_compiling = torch.compiler.is_compiling()
+        if not is_compiling and detect_fake_mode() is not None:
+            return False
+        if not is_compiling and not runtime.supports_device(device):
+            return False
+        target = AcceleratorTarget.from_device(device)
+        if target.cuda_capability_at_least(8, 0):
+            return True
+        if not target.is_hip_architecture(*GFX120X_ARCHITECTURES):
+            return False
+        check_align = not is_compiling
+        return _is_rdna4_trellis_int8_proj_eligible(
+            self.gate_up_qdata,
+            self.gate_up_row_offsets,
+            self.gate_up_block_size,
+            check_alignment=check_align,
+        ) and _is_rdna4_trellis_int8_proj_eligible(
+            self.down_qdata,
+            self.down_row_offsets,
+            self.down_block_size,
+            check_alignment=check_align,
+        )
+
 
 def _validate_from_hp_inputs(  # noqa: PLR0913 - validates all MoEWeights.from_hp kwargs
     gate_up_hp: torch.Tensor,
@@ -565,35 +592,6 @@ def _quantize_hp_nvfp4(
     }
 
 
-@dataclass(frozen=True, slots=True)
-class PreparedMoEInput:
-    """Reusable prepared activation shared across resident/streamed MoE waves."""
-
-    data: torch.Tensor
-    scale: torch.Tensor | None
-    logical_dtype: torch.dtype
-    group_size: int
-    is_int8: bool
-
-
-def _validate_input_tensor(input: torch.Tensor, weights: MoEWeights) -> int:  # noqa: A002
-    if input.ndim < 2 or input.shape[-1] != weights.hidden_size:
-        raise ValueError(
-            f"MoE input must have shape [..., {weights.hidden_size}], got {tuple(input.shape)}"
-        )
-    if input.dtype is not weights.logical_dtype:
-        raise ValueError(
-            f"MoE input dtype {input.dtype} must match weight logical_dtype {weights.logical_dtype}"
-        )
-    if input.device != weights.device:
-        raise ValueError(f"MoE input device {input.device} must match weights on {weights.device}")
-    if input.layout is not torch.strided:
-        raise ValueError("MoE input must use strided layout")
-    if torch.is_grad_enabled() and input.requires_grad:
-        raise RuntimeError("MoE FFN is inference-only and does not support gradients on input")
-    return math.prod(input.shape[:-1])
-
-
 def _is_rdna4_trellis_int8_proj_eligible(
     qdata: torch.Tensor,
     row_offsets: torch.Tensor | None,
@@ -614,136 +612,106 @@ def _is_rdna4_trellis_int8_proj_eligible(
     return (not check_alignment) or (qdata.data_ptr() % 4 == 0)
 
 
-def _supports_trellis_int8_prep(device: torch.device, weights: MoEWeights) -> bool:
-    """Return whether ``prepare_moe_input`` should emit direct W8A8 INT8 for Trellis."""
-    if (
-        weights.weight_format != "convrot_trellis"
-        or weights.group_size <= 0
-        or device.type != "cuda"
-    ):
-        return False
-    is_compiling = torch.compiler.is_compiling()
-    if not is_compiling and detect_fake_mode() is not None:
-        return False
-    if not is_compiling and not runtime.supports_device(device):
-        return False
-    target = AcceleratorTarget.from_device(device)
-    if target.cuda_capability_at_least(8, 0):
-        return True
-    if not target.is_hip_architecture(*GFX120X_ARCHITECTURES):
-        return False
-    check_align = not is_compiling
-    return _is_rdna4_trellis_int8_proj_eligible(
-        weights.gate_up_qdata,
-        weights.gate_up_row_offsets,
-        weights.gate_up_block_size,
-        check_alignment=check_align,
-    ) and _is_rdna4_trellis_int8_proj_eligible(
-        weights.down_qdata,
-        weights.down_row_offsets,
-        weights.down_block_size,
-        check_alignment=check_align,
-    )
-
-
-def prepare_moe_input(
-    input: torch.Tensor,  # noqa: A002 - match linear terminology
+def _unwrap_int8_prepared_input(
+    prepared_input: PreparedInput,
+    *,
+    expected_leading: tuple[int | torch.SymInt, ...],
+    rows: int | torch.SymInt,
+    data_2d: torch.Tensor,
     weights: MoEWeights,
-) -> PreparedMoEInput:
-    """Prepare/rotate/quantize ``input`` once for reuse across MoE waves or splits."""
-    rows = _validate_input_tensor(input, weights)
-    hidden_size = weights.hidden_size
-    is_int8 = weights.weight_format == "convrot_int8" or _supports_trellis_int8_prep(
-        input.device, weights
-    )
-    input_2d = input.resolve_neg().resolve_conj().reshape(rows, hidden_size).contiguous()
-    if is_int8:
-        if rows == 0:
-            return PreparedMoEInput(
-                data=input.new_empty((0, hidden_size), dtype=torch.int8),
-                scale=input.new_empty((0,), dtype=torch.float32),
-                logical_dtype=weights.logical_dtype,
-                group_size=weights.group_size,
-                is_int8=True,
-            )
-        from piper_kernels.linear.convrot.int8 import _ops as int8_ops  # noqa: PLC0415
+) -> tuple[torch.Tensor, torch.Tensor]:
+    if (
+        prepared_input.data.dtype is not torch.int8
+        or prepared_input.scale is None
+        or prepared_input.scale.dtype is not torch.float32
+        or prepared_input.scale.device != weights.device
+        or prepared_input.scale.layout is not torch.strided
+        or not prepared_input.scale.is_contiguous()
+        or tuple(prepared_input.scale.shape) != expected_leading
+    ):
+        raise ValueError("MoE INT8 prepared_input requires contiguous int8 data and float32 scale")
+    return data_2d, prepared_input.scale.view(rows)
 
-        with _autocast_disabled(input.device):
-            data, scale = int8_ops.prepare_input(input_2d, weights.group_size)
-        return PreparedMoEInput(
-            data=data,
-            scale=scale,
-            logical_dtype=weights.logical_dtype,
-            group_size=weights.group_size,
-            is_int8=True,
+
+def _unwrap_unscaled_prepared_input(
+    prepared_input: PreparedInput,
+    *,
+    expected_format: str,
+    expected_dtype: torch.dtype,
+    expected_group_size: int,
+    data_2d: torch.Tensor,
+) -> tuple[torch.Tensor, None]:
+    if prepared_input.format != expected_format or prepared_input.group_size != expected_group_size:
+        raise ValueError("MoE prepared_input does not match weights")
+    if prepared_input.scale is not None:
+        raise ValueError("MoE prepared_input scale must be None")
+    if prepared_input.data.dtype is not expected_dtype:
+        raise ValueError(
+            f"MoE prepared_input data must be {expected_dtype}, got {prepared_input.data.dtype}"
         )
-
-    if weights.group_size > 0:
-        if rows == 0:
-            return PreparedMoEInput(
-                data=input.new_empty((0, hidden_size), dtype=torch.float32),
-                scale=None,
-                logical_dtype=weights.logical_dtype,
-                group_size=weights.group_size,
-                is_int8=False,
-            )
-        if (
-            input.device.type == "cuda"
-            and not torch.compiler.is_compiling()
-            and detect_fake_mode() is None
-            and runtime.supports_device(input.device)
-        ):
-            from piper_kernels.weights.convrot.triton import rotate_input  # noqa: PLC0415
-
-            rotated = torch.empty((rows, hidden_size), device=input.device, dtype=torch.float32)
-            rotate_input(input_2d, rotated, weights.group_size, num_warps=4)
-        else:
-            with _autocast_disabled(input.device):
-                rotated = rotate_groups(input_2d.float(), weights.group_size)
-        return PreparedMoEInput(
-            data=rotated,
-            scale=None,
-            logical_dtype=weights.logical_dtype,
-            group_size=weights.group_size,
-            is_int8=False,
-        )
-
-    return PreparedMoEInput(
-        data=input_2d.clone(),
-        scale=None,
-        logical_dtype=weights.logical_dtype,
-        group_size=0,
-        is_int8=False,
-    )
+    return data_2d, None
 
 
 def _unwrap_prepared_input(
-    prepared_input: PreparedMoEInput | None,
+    prepared_input: PreparedInput | None,
+    input: torch.Tensor,  # noqa: A002 - match linear terminology
     weights: MoEWeights,
 ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
     if prepared_input is None:
         return None, None
+    if not isinstance(prepared_input, PreparedInput):
+        raise TypeError(f"Expected PreparedInput or None, got {type(prepared_input).__name__}")
+    expected_leading = tuple(input.shape[:-1])
     if (
-        prepared_input.group_size != weights.group_size
+        tuple(prepared_input.leading_shape) != expected_leading
+        or prepared_input.in_features != weights.hidden_size
         or prepared_input.logical_dtype is not weights.logical_dtype
+        or prepared_input.data.device != weights.device
+        or prepared_input.input_scale_source is not None
     ):
         raise ValueError("MoE prepared_input does not match weights")
-    if weights.weight_format == "convrot_trellis":
-        if prepared_input.is_int8:
-            if prepared_input.data.dtype is not torch.int8 or prepared_input.scale is None:
-                raise ValueError("MoE INT8 prepared_input requires int8 data and scale")
-        else:
-            if prepared_input.scale is not None:
-                raise ValueError("MoE prepared_input scale must be None")
-            if prepared_input.data.dtype is torch.int8:
-                raise ValueError("MoE prepared_input does not match weights")
-        return prepared_input.data, prepared_input.scale
-    is_int8 = weights.weight_format == "convrot_int8"
-    if prepared_input.is_int8 is not is_int8:
-        raise ValueError("MoE prepared_input does not match weights")
-    if not is_int8 and prepared_input.scale is not None:
-        raise ValueError("MoE prepared_input scale must be None")
-    return prepared_input.data, prepared_input.scale
+    expected_data_shape = (*expected_leading, weights.hidden_size)
+    if (
+        prepared_input.data.layout is not torch.strided
+        or not prepared_input.data.is_contiguous()
+        or tuple(prepared_input.data.shape) != expected_data_shape
+    ):
+        raise ValueError("MoE prepared_input data must be contiguous and match input shape")
+    rows = math.prod(expected_leading)
+    data_2d = prepared_input.data.view(rows, weights.hidden_size)
+
+    if weights.weight_format == "convrot_int8" or (
+        weights.weight_format == "convrot_trellis" and prepared_input.format == "convrot_int8"
+    ):
+        if (
+            prepared_input.format != "convrot_int8"
+            or prepared_input.group_size != weights.group_size
+        ):
+            raise ValueError("MoE prepared_input does not match weights")
+        return _unwrap_int8_prepared_input(
+            prepared_input,
+            expected_leading=expected_leading,
+            rows=rows,
+            data_2d=data_2d,
+            weights=weights,
+        )
+
+    if weights.group_size > 0:
+        return _unwrap_unscaled_prepared_input(
+            prepared_input,
+            expected_format="convrot_rotated",
+            expected_dtype=torch.float32,
+            expected_group_size=weights.group_size,
+            data_2d=data_2d,
+        )
+
+    return _unwrap_unscaled_prepared_input(
+        prepared_input,
+        expected_format="dense",
+        expected_dtype=weights.logical_dtype,
+        expected_group_size=0,
+        data_2d=data_2d,
+    )
 
 
 def moe_ffn(
@@ -755,7 +723,7 @@ def moe_ffn(
     expert_to_slot: torch.Tensor | None = None,
     out: torch.Tensor | None = None,
     accumulate: bool = False,
-    prepared_input: PreparedMoEInput | None = None,
+    prepared_input: PreparedInput | None = None,
     active_slots_hint: int | None = None,
 ) -> torch.Tensor:
     """Execute a routed MoE FFN with optional slot indirection and in-place accumulation."""
@@ -768,7 +736,7 @@ def moe_ffn(
             f"MoE input dtype {input.dtype} must match weight logical_dtype {weights.logical_dtype}"
         )
 
-    prepared_data, prepared_scale = _unwrap_prepared_input(prepared_input, weights)
+    prepared_data, prepared_scale = _unwrap_prepared_input(prepared_input, input, weights)
 
     if active_slots_hint is None:
         hint = 0
@@ -802,7 +770,7 @@ __all__ = [
     "MoEActivation",
     "MoEWeightFormat",
     "MoEWeights",
-    "PreparedMoEInput",
+    "PreparedInput",
     "moe_ffn",
-    "prepare_moe_input",
+    "prepare_input",
 ]

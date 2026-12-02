@@ -29,7 +29,7 @@ from torch.utils._python_dispatch import TorchDispatchMode
 
 from piper_kernels.ffn import ffn
 from piper_kernels.gguf import GGUFQuantizationType
-from piper_kernels.linear import linear_prepared, prepare_linear_input
+from piper_kernels.linear import linear_prepared, prepare_input
 from piper_kernels.trellis import resolve_layout
 from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
 from piper_kernels.weights.convrot.nvfp4 import ConvRotNVFP4Tensor
@@ -78,9 +78,9 @@ def _reference_ffn(  # noqa: PLR0913
             activated = (F.silu(gate) * up).to(projected.dtype)
         output = F.linear(activated, down_weight, down_bias)
     else:
-        prep_in = prepare_linear_input(x, gate_up_weight)
+        prep_in = prepare_input(x, gate_up_weight)
         projected = linear_prepared(prep_in, gate_up_weight, gate_up_bias)
-        prep_act = prepare_linear_input(
+        prep_act = prepare_input(
             projected,
             down_weight,
             activation_fn=activation_fn,  # type: ignore[arg-type]
@@ -1647,3 +1647,258 @@ def test_ffn_rejects_dtensor_operands() -> None:
     finally:
         if created_pg and dist.is_initialized():
             dist.destroy_process_group()
+
+
+@pytest.mark.parametrize(
+    ("gu_kind", "down_kind"),
+    [
+        ("dense", "dense"),
+        ("convrot_int8", "convrot_int8"),
+        ("convrot_trellis", "convrot_trellis"),
+        ("convrot_trellis_var", "convrot_int8"),
+        ("nvfp4_w4a4", "nvfp4_w4a4"),
+        ("convrot_nvfp4_w4a4", "convrot_nvfp4_w4a4"),
+        ("nvfp4_w4a16", "dense"),
+    ],
+)
+@pytest.mark.parametrize("activation_fn", ["swiglu", "gelu_tanh"])
+def test_ffn_prepared_input_cpu_matches_direct(
+    gu_kind: str,
+    down_kind: str,
+    activation_fn: str,
+) -> None:
+    torch.manual_seed(985)
+    in_features, inter_features, out_features = 64, 64, 64
+    gu_out = inter_features * (2 if activation_fn == "swiglu" else 1)
+    gu = _make_weight(gu_kind, gu_out, in_features, dtype=torch.bfloat16, device="cpu", seed=1)
+    down = _make_weight(
+        down_kind, out_features, inter_features, dtype=torch.bfloat16, device="cpu", seed=2
+    )
+    x = torch.randn(3, 2, in_features, dtype=torch.bfloat16) * 0.25
+    res = torch.randn(3, 2, out_features, dtype=torch.bfloat16) * 0.25
+    prep = prepare_input(x, gu)
+
+    expected = ffn(x, gu, down, activation_fn=activation_fn)  # type: ignore[arg-type]
+    actual = ffn(x, gu, down, activation_fn=activation_fn, prepared_input=prep)  # type: ignore[arg-type]
+    assert torch.equal(actual, expected)
+
+    # Whole-tensor prepared dynamic NVFP4 carries one global per-tensor scale across all rows,
+    # whereas un-prepared generic chunking re-measures dynamic per-tensor amax per chunk.
+    expected_res = ffn(
+        x,
+        gu,
+        down,
+        activation_fn=activation_fn,  # type: ignore[arg-type]
+        residual=res,
+        chunk_rows=None if gu_kind.endswith("_w4a4") else 2,
+    )
+    actual_res = ffn(
+        x,
+        gu,
+        down,
+        activation_fn=activation_fn,  # type: ignore[arg-type]
+        residual=res,
+        chunk_rows=2,
+        prepared_input=prep,
+    )
+    assert torch.equal(actual_res, expected_res)
+
+    if gu_kind == "nvfp4_w4a4" and activation_fn == "swiglu":
+        # Exercise 128-row scale-block slicing of NVFP4 PreparedInput across multiple chunks.
+        x_wide = torch.randn(130, in_features, dtype=torch.bfloat16) * 0.25
+        prep_wide = prepare_input(x_wide, gu)
+        unchunked_wide = ffn(x_wide, gu, down, prepared_input=prep_wide)
+        chunked_wide = ffn(x_wide, gu, down, chunk_rows=128, prepared_input=prep_wide)
+        torch.testing.assert_close(chunked_wide, unchunked_wide, rtol=1e-2, atol=1e-2)
+
+
+def test_ffn_prepared_input_dense_autograd_aliasing_meta_and_validation() -> None:
+    torch.manual_seed(986)
+    in_features, inter_features, out_features = 64, 64, 64
+    gu = torch.randn(2 * inter_features, in_features, dtype=torch.float64, requires_grad=True)
+    down = torch.randn(out_features, inter_features, dtype=torch.float64, requires_grad=True)
+    x = torch.randn(5, in_features, dtype=torch.float64, requires_grad=True)
+    prep = prepare_input(x, gu)
+
+    out_direct = ffn(x, gu, down, chunk_rows=2)
+    out_prep = ffn(x, gu, down, chunk_rows=2, prepared_input=prep)
+    torch.testing.assert_close(out_prep, out_direct)
+    grads_direct = torch.autograd.grad(out_direct.sum(), (x, gu, down), retain_graph=True)
+    grads_prep = torch.autograd.grad(out_prep.sum(), (x, gu, down))
+    for g_a, g_b in zip(grads_prep, grads_direct, strict=True):
+        torch.testing.assert_close(g_a, g_b)
+
+    # Aliasing protection when out overlaps prepared_input storage.
+    buf = torch.randn(5, in_features, dtype=torch.bfloat16)
+    gu_bf = gu.detach().to(torch.bfloat16)
+    down_bf = down.detach().to(torch.bfloat16)
+    x_shift = buf[:-1]
+    out_shift = buf[1:]
+    prep_shift = prepare_input(x_shift, gu_bf)
+    expected_shift = ffn(x_shift.clone(), gu_bf, down_bf, chunk_rows=2)
+    actual_shift = ffn(
+        x_shift, gu_bf, down_bf, out=out_shift, chunk_rows=2, prepared_input=prep_shift
+    )
+    assert actual_shift is out_shift
+    assert torch.equal(actual_shift, expected_shift)
+
+    # Validation errors.
+    w_i8 = _make_weight(
+        "convrot_int8", 2 * inter_features, in_features, dtype=torch.bfloat16, device="cpu", seed=3
+    )
+    w_i8_down = _make_weight(
+        "convrot_int8", out_features, inter_features, dtype=torch.bfloat16, device="cpu", seed=4
+    )
+    w_i8_16 = _make_weight(
+        "convrot_int8",
+        2 * inter_features,
+        in_features,
+        dtype=torch.bfloat16,
+        device="cpu",
+        seed=5,
+        group_size=16,
+    )
+    x_bf = torch.randn(3, in_features, dtype=torch.bfloat16)
+    prep_i8 = prepare_input(x_bf, w_i8)
+    with pytest.raises(TypeError, match="PreparedInput"):
+        ffn(x_bf, w_i8, w_i8_down, prepared_input=x_bf)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="shape"):
+        ffn(
+            torch.randn(4, in_features, dtype=torch.bfloat16),
+            w_i8,
+            w_i8_down,
+            prepared_input=prep_i8,
+        )
+    with pytest.raises(ValueError, match="logical_dtype"):
+        ffn(
+            torch.randn(3, in_features, dtype=torch.float32),
+            gu.detach().float(),
+            down.detach().float(),
+            prepared_input=prepare_input(x_bf, gu_bf),
+        )
+    with pytest.raises(ValueError, match="incompatible"):
+        ffn(x_bf, w_i8_16, w_i8_down, prepared_input=prep_i8)
+
+    # Meta and FakeTensorMode accept valid prepared_input and reject mismatched ones.
+    x_meta = torch.empty((2, in_features), device="meta", dtype=torch.bfloat16)
+    gu_meta = torch.empty((2 * inter_features, in_features), device="meta", dtype=torch.bfloat16)
+    down_meta = torch.empty((out_features, inter_features), device="meta", dtype=torch.bfloat16)
+    prep_meta = prepare_input(x_meta, gu_meta)
+    assert ffn(x_meta, gu_meta, down_meta, prepared_input=prep_meta).shape == (2, out_features)
+    with FakeTensorMode():
+        fx = torch.empty((2, in_features), dtype=torch.bfloat16)
+        fgu = torch.empty((2 * inter_features, in_features), dtype=torch.bfloat16)
+        fdown = torch.empty((out_features, inter_features), dtype=torch.bfloat16)
+        fprep = prepare_input(fx, fgu)
+        assert ffn(fx, fgu, fdown, prepared_input=fprep).shape == (2, out_features)
+
+
+@_int8_gpu
+@pytest.mark.gpu
+@pytest.mark.parametrize("activation_fn", ["swiglu", "gelu_tanh"])
+def test_gpu_convrot_int8_ffn_prepared_input_eager_compiled_and_launch_count(
+    activation_fn: str,
+) -> None:
+    import triton  # noqa: PLC0415
+
+    torch.manual_seed(987)
+    device = torch.device("cuda")
+    in_features, inter_features, out_features = 256, 256, 256
+    gu_out = inter_features * (2 if activation_fn == "swiglu" else 1)
+    gu = _make_weight(
+        "convrot_int8",
+        gu_out,
+        in_features,
+        dtype=torch.bfloat16,
+        device=device,
+        seed=11,
+        group_size=256,
+    )
+    down = _make_weight(
+        "convrot_int8",
+        out_features,
+        inter_features,
+        dtype=torch.bfloat16,
+        device=device,
+        seed=12,
+        group_size=256,
+    )
+    x = torch.randn(6, in_features, device=device, dtype=torch.bfloat16) * 0.25
+    res = torch.randn(6, out_features, device=device, dtype=torch.bfloat16) * 0.25
+    prep = prepare_input(x, gu)
+
+    # Eager (chunked + unchunked + residual in-place) matches direct execution bit-for-bit.
+    expected = ffn(x, gu, down, activation_fn=activation_fn, chunk_rows=4)  # type: ignore[arg-type]
+    actual = ffn(
+        x,
+        gu,
+        down,
+        activation_fn=activation_fn,  # type: ignore[arg-type]
+        chunk_rows=4,
+        prepared_input=prep,
+    )
+    assert torch.equal(actual, expected)
+
+    res_direct = res.clone()
+    res_prep = res.clone()
+    ffn(
+        x,
+        gu,
+        down,
+        activation_fn=activation_fn,  # type: ignore[arg-type]
+        residual=res_direct,
+        out=res_direct,
+    )
+    ffn(
+        x,
+        gu,
+        down,
+        activation_fn=activation_fn,  # type: ignore[arg-type]
+        residual=res_prep,
+        out=res_prep,
+        prepared_input=prep,
+    )
+    assert torch.equal(res_prep, res_direct)
+
+    # Confirm prepared_input eliminates the gate_up input preparation launch on GPU.
+    def _count_prep_launches(fn: Callable[[], torch.Tensor]) -> int:
+        launched: list[str] = []
+
+        def _hook(meta: object) -> None:
+            get_fn = getattr(meta, "get", None)
+            data = get_fn() if callable(get_fn) else None
+            if isinstance(data, dict) and "name" in data:
+                launched.append(str(data["name"]))
+
+        triton.knobs.runtime.launch_enter_hook.add(_hook)
+        try:
+            fn()
+        finally:
+            triton.knobs.runtime.launch_enter_hook.remove(_hook)
+        return len([n for n in launched if any(tok in n.lower() for tok in ("rotate", "quantize"))])
+
+    direct_preps = _count_prep_launches(lambda: ffn(x, gu, down, activation_fn=activation_fn))  # type: ignore[arg-type]
+    reused_preps = _count_prep_launches(
+        lambda: ffn(x, gu, down, activation_fn=activation_fn, prepared_input=prep)  # type: ignore[arg-type]
+    )
+    assert reused_preps == direct_preps - 1
+
+    # Fullgraph dynamic torch.compile with prepared_input for both plain and residual update ops.
+    @torch.compile(fullgraph=True, dynamic=True)
+    def compiled_plain(inp: torch.Tensor) -> torch.Tensor:
+        p = prepare_input(inp, gu)
+        return ffn(inp, gu, down, activation_fn=activation_fn, prepared_input=p)  # type: ignore[arg-type]
+
+    @torch.compile(fullgraph=True, dynamic=True)
+    def compiled_res(inp: torch.Tensor, base: torch.Tensor) -> torch.Tensor:
+        p = prepare_input(inp, gu)
+        return ffn(inp, gu, down, activation_fn=activation_fn, residual=base, prepared_input=p)  # type: ignore[arg-type]
+
+    for rows in (3, 9):
+        xi = torch.randn(rows, in_features, device=device, dtype=torch.bfloat16) * 0.25
+        bi = torch.randn(rows, out_features, device=device, dtype=torch.bfloat16) * 0.25
+        assert torch.equal(compiled_plain(xi), ffn(xi, gu, down, activation_fn=activation_fn))  # type: ignore[arg-type]
+        assert torch.equal(
+            compiled_res(xi, bi),
+            ffn(xi, gu, down, activation_fn=activation_fn, residual=bi),  # type: ignore[arg-type]
+        )

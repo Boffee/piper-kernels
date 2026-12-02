@@ -5,9 +5,9 @@ from ._functional import (
     MoEActQuant,
     MoEWeightFormat,
     MoEWeights,
-    PreparedMoEInput,
+    PreparedInput,
     moe_ffn,
-    prepare_moe_input,
+    prepare_input,
 )
 
 __all__ = [
@@ -15,7 +15,7 @@ __all__ = [
     "MoEActivation",
     "MoEWeightFormat",
     "MoEWeights",
-    "PreparedMoEInput",
+    "PreparedInput",
     "moe_ffn",
-    "prepare_moe_input",
+    "prepare_input",
 ]

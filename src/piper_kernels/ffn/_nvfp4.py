@@ -417,6 +417,107 @@ def _allocate_workspaces(
     return source_storage, activated_storage, projection_workspace, projected_workspace
 
 
+def _validate_prepared_input(
+    input: torch.Tensor,  # noqa: A002 - match linear terminology
+    prepared_qdata: torch.Tensor | None,
+    prepared_scale: torch.Tensor | None,
+    prepared_per_tensor_scale: torch.Tensor | None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
+    present = [
+        tensor is not None for tensor in (prepared_qdata, prepared_scale, prepared_per_tensor_scale)
+    ]
+    if any(present) and not all(present):
+        raise ValueError(
+            "NVFP4 FFN prepared_qdata, prepared_scale, and prepared_per_tensor_scale "
+            "must all be provided or all omitted"
+        )
+    if prepared_qdata is None:
+        return None
+    assert prepared_scale is not None
+    assert prepared_per_tensor_scale is not None
+    rows = math.prod(input.shape[:-1])
+    input_features = input.shape[-1]
+    expected_qshape = nvfp4_layout.qdata_shape(rows, input_features)
+    expected_sshape = nvfp4_layout.scale_shape(rows, input_features)
+    if (
+        prepared_qdata.dtype is not torch.uint8
+        or prepared_qdata.device != input.device
+        or prepared_qdata.layout is not torch.strided
+        or not prepared_qdata.is_contiguous()
+        or tuple(prepared_qdata.shape) != tuple(expected_qshape)
+    ):
+        raise ValueError("NVFP4 FFN prepared_qdata must be contiguous uint8 matching input shape")
+    if (
+        prepared_scale.dtype is not torch.float8_e4m3fn
+        or prepared_scale.device != input.device
+        or prepared_scale.layout is not torch.strided
+        or not prepared_scale.is_contiguous()
+        or tuple(prepared_scale.shape) != tuple(expected_sshape)
+    ):
+        raise ValueError("NVFP4 FFN prepared_scale must be contiguous float8_e4m3fn matching input")
+    if (
+        prepared_per_tensor_scale.dtype is not torch.float32
+        or prepared_per_tensor_scale.device != input.device
+        or prepared_per_tensor_scale.layout is not torch.strided
+        or prepared_per_tensor_scale.ndim != 0
+    ):
+        raise ValueError("NVFP4 FFN prepared_per_tensor_scale must be a scalar FP32 tensor")
+    if torch.is_grad_enabled() and prepared_per_tensor_scale.requires_grad:
+        raise RuntimeError("NVFP4 FFN is inference-only and does not support autograd")
+    return prepared_qdata, prepared_scale, prepared_per_tensor_scale
+
+
+def _resolve_output_tensor(
+    input: torch.Tensor,  # noqa: A002 - match linear terminology
+    leading_shape: tuple[int, ...],
+    output_features: int,
+    residual_add: ResidualAdd | None,
+    out: torch.Tensor | None,
+) -> torch.Tensor:
+    if residual_add is not None:
+        return residual_add.output
+    if out is None:
+        return torch.empty(
+            (*leading_shape, output_features), device=input.device, dtype=input.dtype
+        )
+    expected_shape = (*leading_shape, output_features)
+    if (
+        out.shape != expected_shape
+        or out.dtype is not input.dtype
+        or out.device != input.device
+        or out.layout is not torch.strided
+        or not out.is_contiguous()
+    ):
+        raise ValueError(
+            "NVFP4 FFN out must be a contiguous strided tensor matching "
+            f"shape {expected_shape}, dtype {input.dtype}, and device {input.device}"
+        )
+    return out
+
+
+def _resolve_source_state(
+    input: torch.Tensor,  # noqa: A002 - match linear terminology
+    gate_up: LinearOperands,
+    rows: int,
+    chunk_rows: int,
+    prepared_input: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None,
+) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor, int]:
+    validated_prepared = (
+        None
+        if prepared_input is None
+        else _validate_prepared_input(
+            input, prepared_input[0], prepared_input[1], prepared_input[2]
+        )
+    )
+    if validated_prepared is None:
+        return None, None, _source_per_tensor_scale(input, gate_up), chunk_rows
+    prepared_qdata, prepared_scale, source_scale = validated_prepared
+    tile = nvfp4_layout.SCALE_ROW_TILE
+    if rows > chunk_rows and chunk_rows % tile != 0:
+        chunk_rows = max(tile, (chunk_rows // tile) * tile)
+    return prepared_qdata, prepared_scale, source_scale, chunk_rows
+
+
 def run_chunked_ffn(
     input: torch.Tensor,  # noqa: A002 - match linear terminology
     gate_up: LinearOperands,
@@ -427,6 +528,7 @@ def run_chunked_ffn(
     up_first: bool = False,
     residual_add: ResidualAdd | None = None,
     out: torch.Tensor | None = None,
+    prepared_input: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
 ) -> torch.Tensor:
     """Project, activate, and down-project row chunks with topology-sized workspaces."""
     dimensions = validate_ffn(input, gate_up, down, activation_fn, chunk_rows, up_first=up_first)
@@ -436,35 +538,18 @@ def run_chunked_ffn(
     if residual_add is not None:
         validate_residual_add(input, residual_add, output_features)
 
-    leading_shape = input.shape[:-1]
+    leading_shape = tuple(input.shape[:-1])
     input_features = input.shape[-1]
     input_2d = input.view(rows, input_features)
-    source_scale = _source_per_tensor_scale(input, gate_up)
+    prepared_source_qdata, prepared_source_scale, source_scale, chunk_rows = _resolve_source_state(
+        input, gate_up, rows, chunk_rows, prepared_input
+    )
     down_activation_scale = (
         input.new_ones((), dtype=torch.float32)
         if not down.dynamic_activation_scale and down.activation_per_tensor_scale is None
         else down.activation_per_tensor_scale
     )
-    if residual_add is not None:
-        output = residual_add.output
-    elif out is not None:
-        expected_shape = (*leading_shape, output_features)
-        if (
-            out.shape != expected_shape
-            or out.dtype is not input.dtype
-            or out.device != input.device
-            or out.layout is not torch.strided
-            or not out.is_contiguous()
-        ):
-            raise ValueError(
-                "NVFP4 FFN out must be a contiguous strided tensor matching "
-                f"shape {expected_shape}, dtype {input.dtype}, and device {input.device}"
-            )
-        output = out
-    else:
-        output = torch.empty(
-            (*leading_shape, output_features), device=input.device, dtype=input.dtype
-        )
+    output = _resolve_output_tensor(input, leading_shape, output_features, residual_add, out)
     output_2d = output.view(rows, output_features)
     source_storage, activated_storage, projection_workspace, projected_workspace = (
         _allocate_workspaces(
@@ -484,17 +569,33 @@ def run_chunked_ffn(
 
         apply_residual = apply_residual_add
 
+    slice_prepared = None
+    if prepared_source_qdata is not None:
+        from piper_kernels.linear.nvfp4 import _projection as nvfp4_projection  # noqa: PLC0415
+
+        slice_prepared = nvfp4_projection.prepared_input_chunk
+
     for start in range(0, rows, chunk_rows):
         stop = min(start + chunk_rows, rows)
         chunk_row_count = stop - start
         projections = projection_workspace[:chunk_row_count]
-        prepared_qdata, prepared_scale = _prepare_source_chunk(
-            input_2d[start:stop],
-            source_scale,
-            gate_up.group_size,
-            source_storage,
-            high_first=gate_up.high_first,
-        )
+        if prepared_source_qdata is not None:
+            assert prepared_source_scale is not None
+            assert slice_prepared is not None
+            prepared_qdata, prepared_scale = slice_prepared(
+                prepared_source_qdata,
+                prepared_source_scale,
+                start,
+                stop,
+            )
+        else:
+            prepared_qdata, prepared_scale = _prepare_source_chunk(
+                input_2d[start:stop],
+                source_scale,
+                gate_up.group_size,
+                source_storage,
+                high_first=gate_up.high_first,
+            )
         _project_affine_chunk(
             prepared_qdata,
             prepared_scale,
@@ -554,6 +655,9 @@ def nvfp4_ffn_op(
     activation_fn: str,
     chunk_rows: int,
     up_first: bool = False,
+    prepared_qdata: torch.Tensor | None = None,
+    prepared_scale: torch.Tensor | None = None,
+    prepared_per_tensor_scale: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Run a bounded-workspace standard or ConvRot NVFP4 GELU-tanh or SwiGLU FFN."""
     activation, gate_up, down = _build_operands(
@@ -576,7 +680,18 @@ def nvfp4_ffn_op(
         activation_fn,
         up_first,
     )
-    return run_chunked_ffn(input, gate_up, down, activation, chunk_rows, up_first=up_first)
+    prepared = _validate_prepared_input(
+        input, prepared_qdata, prepared_scale, prepared_per_tensor_scale
+    )
+    return run_chunked_ffn(
+        input,
+        gate_up,
+        down,
+        activation,
+        chunk_rows,
+        up_first=up_first,
+        prepared_input=prepared,
+    )
 
 
 @nvfp4_ffn_op.register_fake
@@ -601,6 +716,9 @@ def _nvfp4_ffn_op_fake(
     activation_fn: str,
     chunk_rows: int,
     up_first: bool = False,
+    prepared_qdata: torch.Tensor | None = None,
+    prepared_scale: torch.Tensor | None = None,
+    prepared_per_tensor_scale: torch.Tensor | None = None,
 ) -> torch.Tensor:
     activation, gate_up, down = _build_operands(
         gate_up_weight_qdata,
@@ -625,6 +743,7 @@ def _nvfp4_ffn_op_fake(
     output_features = validate_ffn(input, gate_up, down, activation, chunk_rows, up_first=up_first)[
         2
     ]
+    _validate_prepared_input(input, prepared_qdata, prepared_scale, prepared_per_tensor_scale)
     return input.new_empty((*input.shape[:-1], output_features))
 
 
@@ -659,6 +778,9 @@ def nvfp4_ffn_update_op(
     base: torch.Tensor | None = None,
     update_gate: torch.Tensor | None = None,
     up_first: bool = False,
+    prepared_qdata: torch.Tensor | None = None,
+    prepared_scale: torch.Tensor | None = None,
+    prepared_per_tensor_scale: torch.Tensor | None = None,
 ) -> None:
     """Update ``output`` in place with a gated NVFP4/ConvRot-NVFP4 FFN residual sum."""
     activation, gate_up, down = _build_operands(
@@ -681,6 +803,9 @@ def nvfp4_ffn_update_op(
         activation_fn,
         up_first,
     )
+    prepared = _validate_prepared_input(
+        input, prepared_qdata, prepared_scale, prepared_per_tensor_scale
+    )
     residual_add = ResidualAdd.from_update(
         output,
         base,
@@ -698,6 +823,7 @@ def nvfp4_ffn_update_op(
         chunk_rows,
         up_first=up_first,
         residual_add=residual_add,
+        prepared_input=prepared,
     )
 
 
@@ -729,6 +855,9 @@ def _nvfp4_ffn_update_op_fake(
     base: torch.Tensor | None = None,
     update_gate: torch.Tensor | None = None,
     up_first: bool = False,
+    prepared_qdata: torch.Tensor | None = None,
+    prepared_scale: torch.Tensor | None = None,
+    prepared_per_tensor_scale: torch.Tensor | None = None,
 ) -> None:
     activation, gate_up, down = _build_operands(
         gate_up_weight_qdata,
@@ -753,6 +882,7 @@ def _nvfp4_ffn_update_op_fake(
     output_features = validate_ffn(input, gate_up, down, activation, chunk_rows, up_first=up_first)[
         2
     ]
+    _validate_prepared_input(input, prepared_qdata, prepared_scale, prepared_per_tensor_scale)
     residual_add = ResidualAdd.from_update(
         output,
         base,

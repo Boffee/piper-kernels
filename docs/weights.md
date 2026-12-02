@@ -262,7 +262,7 @@ each slot's `(in / block_size) · row_offsets[s, out]` must fit within `slot_byt
 sizes match `ConvRotInt8` W8A8 semantics (decoding directly from packed uniform, 2-D, and 1-D
 `slot_offsets` slabs via fused Gluon W8A8 GEMV for decode/batched and Gluon SMEM/LDS MMA/WMMA
 for prefill, falling back to a bounded INT8 scratch workspace for ineligible shapes;
-`prepare_moe_input` emits direct INT8 `(int8, float32)` snapshots on NVIDIA SM80+ and for
+`prepare_input` emits direct INT8 `(int8, float32)` snapshots on NVIDIA SM80+ and for
 aligned W8A8-eligible Trellis weights on RDNA4). On other GPUs, single-token, small-batch,
 and non-INT8 targets (such as NVIDIA SM75 and CPU) keep high-precision activations against
 the same canonical fixed-point INT8 weights, while larger prefill batches on other supported
@@ -271,7 +271,7 @@ workspace matching `ConvRotInt8` W8A8 semantics.
 
 ```python
 import torch
-from piper_kernels.moe import MoEWeights, moe_ffn, prepare_moe_input
+from piper_kernels.moe import MoEWeights, moe_ffn, prepare_input
 
 device = "cuda" if torch.cuda.is_available() else "cpu"
 num_slots, hidden_size, intermediate_size = 4, 128, 128
@@ -295,7 +295,7 @@ weights = MoEWeights.from_hp(
     up_first=False,
 )
 with torch.inference_mode():
-    prepared = prepare_moe_input(hidden_states, weights)  # optional reuse across waves
+    prepared = prepare_input(hidden_states, weights)  # optional reuse across waves/FFN/linear
     output = moe_ffn(
         hidden_states,
         weights,
@@ -315,10 +315,11 @@ Set `up_first=True` when checkpoints pack `[up | gate]` halves instead of the de
 projection, or pass `activation_fn="swiglu_clamped"` with positive finite `gate_bound` and
 `up_bound` floats to evaluate `silu(min(gate, gate_bound)) * clamp(up, -up_bound, up_bound)` across
 all MoE formats and `up_first` orders (passing bounds with `"swiglu"` or `"gelu_tanh"` raises
-`ValueError`). `prepare_moe_input` returns an independent snapshot safe to reuse across waves
-even when accumulating into `out=input` (storing FP32 rotated activations for
-`"convrot_nvfp4"`, `"convrot_nvfp4_w4a16"`, and `"convrot_trellis"` across FP16, BF16, and FP32
-inputs, avoiding redundant rotation during both W4A16 decode and W4A4 prefill). Calling
+`ValueError`). `prepare_input` with `MoEWeights` returns an independent `PreparedInput` snapshot
+safe to reuse across waves even when accumulating into `out=input` (storing FP32 rotated activations
+with `format="convrot_rotated"` for `"convrot_nvfp4"`, `"convrot_nvfp4_w4a16"`, and non-INT8
+`"convrot_trellis"` paths across FP16, BF16, and FP32 inputs, avoiding redundant rotation during
+both W4A16 decode and W4A4 prefill). Calling
 `moe_ffn` without `out` returns a freshly allocated contiguous tensor; multi-row (`M > 1`) calls
 compact and batch active expert slots on-device across NVFP4 W4A4/W4A16, ConvRot INT8, and ConvRot
 Trellis (chunked under a bounded workspace for large prompts).
@@ -380,8 +381,8 @@ The sections below (updates, GGUF, trellis, sharding) cover 2-D weights only.
 
 ## Compile a model
 
-Operators work with `torch.compile` directly; for shared linear input preparation and
-fused input activations (`gelu_tanh`, `swiglu`), call `piper_kernels.linear.{prepare_linear_input, linear_prepared, linear_projections}`
+Operators work with `torch.compile` directly; for shared input preparation and
+fused input activations (`gelu_tanh`, `swiglu`), call `piper_kernels.linear.{prepare_input, linear_prepared, linear_projections}`
 or `piper_kernels.ffn.ffn` directly. Pass `piper_kernels.compile_options` through
 `torch.compile(options=...)` (without `mode`) to enable remaining attention, residual,
 or Conv3D graph rewrites while leaving unmatched ops unchanged:
@@ -506,20 +507,22 @@ see [trellis format details](../src/piper_kernels/trellis/README.md).
 
 ## Shared input preparation and sibling projections
 
-When multiple sibling projections read the same activation (such as Q/K/V, gate/up,
-or mixed dense and quantized heads), use `piper_kernels.linear` to rotate and quantize
-the activation once and reuse the prepared snapshot across compatible weights:
+When multiple sibling projections, dense FFNs, or routed MoE waves read the same activation
+(such as Q/K/V, gate/up, or router + shared expert + routed experts in an MoE block), use
+`prepare_input` (exported identically from both `piper_kernels.linear` and `piper_kernels.moe`)
+to rotate and quantize the activation once and reuse the resulting `PreparedInput` across
+compatible weights:
 
 ```python
 from piper_kernels.linear import (
-    PreparedLinearInput,
+    PreparedInput,
     linear_prepared,
     linear_projections,
-    prepare_linear_input,
+    prepare_input,
 )
 
-# Explicit snapshot reuse across compatible siblings:
-prepared: PreparedLinearInput = prepare_linear_input(x, w_q)
+# Explicit snapshot reuse across compatible siblings (and ffn / moe_ffn):
+prepared: PreparedInput = prepare_input(x, w_q)
 q = linear_prepared(prepared, w_q, b_q)
 k = linear_prepared(prepared, w_k, b_k)
 v = linear_prepared(prepared, w_v, b_v)
@@ -528,18 +531,20 @@ v = linear_prepared(prepared, w_v, b_v)
 q, k, v = linear_projections(x, [(w_q, b_q), (w_k, b_k), (w_v, b_v)])
 ```
 
-- Supported weight types are dense floating-point `torch.Tensor`, `ConvRotInt8Tensor`,
-  `ConvRotTrellisTensor`, `PiperNVFP4Tensor` (W4A4 and W4A16), and
-  `ConvRotNVFP4Tensor` (W4A4 and W4A16).
-- `prepare_linear_input` and `linear_projections` also accept `activation_fn`
+- Supported targets for `prepare_input` are dense floating-point 2-D `torch.Tensor`,
+  `ConvRotInt8Tensor`, `ConvRotTrellisTensor`, `PiperNVFP4Tensor` (W4A4 and W4A16),
+  `ConvRotNVFP4Tensor` (W4A4 and W4A16), and `MoEWeights`.
+- `prepare_input` (for 2-D linear weights) and `linear_projections` also accept `activation_fn`
   (`None`, `"gelu_tanh"`, or `"swiglu"`) and `up_first: bool = False`, fusing
   activation, rotation, and quantization into a single preparation pass where supported.
-- On NVIDIA SM80+ and AMD RDNA4 (`gfx1200`/`gfx1201`), `ConvRotTrellisTensor` prepares
-  the exact same dynamic rotated INT8 `(int8, float32)` snapshot (`format="convrot_int8"`)
-  as a dynamic `ConvRotInt8Tensor` with matching `group_size`, so mixed Trellis + INT8
-  sibling projections share a single preparation kernel with bit-exact `F.linear` parity.
-  On CPU and older GPUs, `ConvRotTrellisTensor` prepares a dense activation (`format="dense"`)
-  matching its A16 execution path.
+- On NVIDIA SM80+ and AMD RDNA4 (`gfx1200`/`gfx1201`), `ConvRotTrellisTensor` and aligned
+  ConvRot Trellis `MoEWeights` prepare the exact same dynamic rotated INT8 `(int8, float32)`
+  snapshot (`format="convrot_int8"`) as dynamic `ConvRotInt8Tensor` / ConvRot INT8 `MoEWeights`
+  with matching `group_size`. A single `prepare_input` call can be passed to `linear_prepared`,
+  `piper_kernels.ffn.ffn(..., prepared_input=prepared)`, and
+  `piper_kernels.moe.moe_ffn(..., prepared_input=prepared)` with bit-exact parity. On CPU and
+  older GPUs, `ConvRotTrellisTensor` prepares a dense activation (`format="dense"`) while
+  ConvRot `MoEWeights` prepare FP32 rotated activations (`format="convrot_rotated"`).
 - `linear_projections` validates all sibling operands up front, deduplicates preparation
   by `(format, logical_dtype, group_size, act_quant, high_first, input_scale_source)`,
   and supports `meta`, `FakeTensorMode`, `torch.compile(fullgraph=True, dynamic=True)`,

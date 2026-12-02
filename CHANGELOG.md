@@ -80,6 +80,18 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- **Breaking:** Unified `piper_kernels.linear.{PreparedLinearInput, PreparedLinearFormat, prepare_linear_input}`
+  and `piper_kernels.moe.{PreparedMoEInput, prepare_moe_input}` into a single `PreparedInput`,
+  `PreparedInputFormat`, and `prepare_input(input, weight, ...)` contract (exported identically
+  from both `piper_kernels.linear` and `piper_kernels.moe`), and added `prepared_input: PreparedInput | None = None`
+  reuse to `piper_kernels.ffn.ffn` across dense, ConvRot INT8, ConvRot Trellis, NVFP4, ConvRot NVFP4,
+  and mixed pairs without adding custom operators. One `prepare_input` snapshot can now feed
+  `linear_prepared`, `ffn`, and `moe_ffn` (including 3-D+ leading shapes and shared ConvRot INT8 /
+  ConvRot Trellis W8A8 snapshots across router, shared expert, and routed MoE experts). Verified
+  live on AMD Radeon RX 9070 XT (`gfx1201`, eager, `torch.compile`, CUDA Graph capture/replay),
+  CPU/`meta`, `FakeTensorMode`, and Triton-free environments; live NVIDIA CUDA, non-RDNA4 AMD GPUs,
+  and Windows remain unexercised locally.
+
 - **Breaking:** Removed PyTorch `DTensor`/`FSDP2` weight hooks and distributed collective
   plumbing (`piper_kernels.weights._fsdp`, opaque 1-D flat views, full-extent `dim=0`
   slices, `piper_kernels._distributed`, `piper_kernels.fusions.attention._distributed_fold`,
