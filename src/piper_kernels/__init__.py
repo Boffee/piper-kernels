@@ -21,6 +21,7 @@ from .attention.sparse_piper_attention import (
     mean_pool_block_values,
     sparse_piper_coarse_residual,
 )
+from .recurrent import causal_conv1d, rms_norm
 
 
 def compile_options(
@@ -85,6 +86,7 @@ __all__ = [
     "PiperKVChunkPool",
     "SparsePiperAttention",
     "apply_coarse_attention_residual",
+    "causal_conv1d",
     "coarse_attention",
     "coarse_attention_residual",
     "compile_options",
@@ -94,6 +96,7 @@ __all__ = [
     "merge_attention_lse",
     "piper_attention",
     "piper_attention_decode",
+    "rms_norm",
     "sage_attention_2pp",
     "sparse_piper_coarse_residual",
 ]

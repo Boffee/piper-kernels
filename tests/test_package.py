@@ -25,10 +25,12 @@ import piper_kernels.linear.convrot.int8
 import piper_kernels.linear.convrot.nvfp4
 import piper_kernels.linear.convrot.trellis
 import piper_kernels.linear.nvfp4
+import piper_kernels.recurrent
 from piper_kernels import (
     PiperKVChunkPool,
     SparsePiperAttention,
     apply_coarse_attention_residual,
+    causal_conv1d,
     coarse_attention,
     coarse_attention_residual,
     compile_options,
@@ -38,6 +40,7 @@ from piper_kernels import (
     merge_attention_lse,
     piper_attention,
     piper_attention_decode,
+    rms_norm,
     sage_attention_2pp,
     sparse_piper_coarse_residual,
 )
@@ -375,6 +378,7 @@ def test_public_packages_import() -> None:
         "PiperKVChunkPool",
         "SparsePiperAttention",
         "apply_coarse_attention_residual",
+        "causal_conv1d",
         "coarse_attention",
         "coarse_attention_residual",
         "compile_options",
@@ -384,6 +388,7 @@ def test_public_packages_import() -> None:
         "merge_attention_lse",
         "piper_attention",
         "piper_attention_decode",
+        "rms_norm",
         "sage_attention_2pp",
         "sparse_piper_coarse_residual",
     ]
@@ -444,6 +449,20 @@ def test_public_packages_import() -> None:
         "prepare_dynamic",
         "prepare_static",
         "prepare_static_out",
+    ]
+
+
+def test_recurrent_package_exports() -> None:
+    assert piper_kernels.recurrent.__name__ == "piper_kernels.recurrent"
+    assert piper_kernels.causal_conv1d is causal_conv1d
+    assert piper_kernels.rms_norm is rms_norm
+    assert piper_kernels.recurrent.causal_conv1d is causal_conv1d
+    assert piper_kernels.recurrent.rms_norm is rms_norm
+    assert piper_kernels.recurrent.__all__ == [
+        "ConvActivation",
+        "NormGateType",
+        "causal_conv1d",
+        "rms_norm",
     ]
 
 

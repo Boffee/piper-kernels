@@ -7,6 +7,16 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Added
 
+- `piper_kernels.recurrent`: added pure-Triton parameterized causal depthwise `causal_conv1d`
+  (`dilation >= 1`, `kernel_size >= 1`, optional bias and `silu`, strided `[B, T, C]` inputs,
+  caller-owned shift-buffer `conv_state` with optional 1-D `state_indices`, and single-pass
+  speculative verify / pending-token replay) and zero-`custom_op` generalized `rms_norm`
+  (optional scale weight, `weight_offset`, and `"silu"` / `"sigmoid"` output gating across
+  arbitrary leading strides). Verified live on AMD Radeon RX 9070 XT (`gfx1201`, multi-GPU,
+  `torch.compile`, CUDA Graph capture/replay), CPU/`meta`, and offline zero-spill compilation
+  (`cuda` `sm75`/`sm80`/`sm120`, `hip` `gfx942`/`gfx1201`); live NVIDIA CUDA, non-RDNA4 AMD
+  GPUs, and Windows remain unexercised locally.
+
 - `piper_kernels.linear`: added unified format-polymorphic input preparation and shared
   sibling projection APIs (`PreparedLinearInput`, `prepare_linear_input`,
   `linear_prepared`, `linear_projections`, `PreparedLinearFormat`, `LinearProjectionSpec`)
