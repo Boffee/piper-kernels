@@ -10,7 +10,6 @@ from piper_kernels.compiler import bind_arguments, schema_name
 SEMANTIC_LINEAR_NAMES = frozenset(
     {
         "piper_kernels::convrot_int8_linear",
-        "piper_kernels::nvfp4_linear",
     }
 )
 

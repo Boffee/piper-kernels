@@ -19,7 +19,6 @@ from piper_kernels.weights.convrot.trellis.tensor import (
     validate_storage as validate_trellis_storage,
 )
 from piper_kernels.weights.gguf import GgufTensor
-from piper_kernels.weights.nvfp4 import PiperNVFP4Tensor, _layout
 
 _GPU_GATHER_CHUNK_BYTES = 2 * 1024 * 1024
 _INT32_MAX = (1 << 31) - 1
@@ -125,9 +124,7 @@ def trellis_row_shard_byte_range(
 
 
 def _validate_partition(weight: QuantizedWeight, dim: int, start: int, length: int) -> int:
-    if not isinstance(
-        weight, (ConvRotInt8Tensor, PiperNVFP4Tensor, ConvRotTrellisTensor, GgufTensor)
-    ):
+    if not isinstance(weight, (ConvRotInt8Tensor, ConvRotTrellisTensor, GgufTensor)):
         raise TypeError("shard_quantized_weight requires a Piper quantized weight")
     if weight.ndim != 2:
         raise NotImplementedError("quantized weight sharding requires a 2-D weight")
@@ -152,36 +149,6 @@ def _validate_partition(weight: QuantizedWeight, dim: int, start: int, length: i
         if start % group_size or length % group_size:
             raise ValueError(f"input-channel shards must align to rotation group size {group_size}")
     return dim
-
-
-def _nvfp4_scales(weight: PiperNVFP4Tensor, dim: int, start: int, length: int) -> torch.Tensor:
-    rows, features = weight.shape
-    canonical_scale = _layout.validate_nvfp4_weight(
-        weight,
-        allowed_ndims=(2,),
-        error_type=NotImplementedError,
-        prefix="NVFP4 sharding",
-    )
-    if dim == 1 and (start % weight.block_size or length % weight.block_size):
-        raise ValueError("NVFP4 input-channel shards must align to 16-value quantization blocks")
-
-    # Rearrange bytes so this also works on CPUs with limited FP8 operations.
-    # Only block scales are unpacked; the FP4 weight payload stays quantized.
-    scale_bytes = canonical_scale.view(torch.uint8)
-    plain = (
-        _layout.from_blocked(scale_bytes, rows, features // weight.block_size)
-        if weight.is_swizzled_scales
-        else scale_bytes
-    )
-    divisor = weight.block_size if dim == 1 else 1
-    selected = plain.narrow(dim, start // divisor, length // divisor)
-    if weight.is_swizzled_scales:
-        shard_rows = length if dim == 0 else rows
-        shard_features = length if dim == 1 else features
-        selected = _layout.to_blocked(selected).view(
-            _layout.scale_shape(shard_rows, shard_features)
-        )
-    return selected.view(weight.scale.dtype)
 
 
 def _gather_variable_row_blocks(
@@ -374,22 +341,18 @@ def shard_quantized_weight[Weight: QuantizedWeight](
     """Copy one aligned row or input-channel partition without requantization.
 
     Accepts contiguous, untransposed 2-D ``ConvRotInt8Tensor``,
-    ``PiperNVFP4Tensor``, ``ConvRotNVFP4Tensor``, ``ConvRotTrellisTensor``
-    (uniform and variable-row ``row_offsets``), and ``GgufTensor`` (``dim=0`` only)
-    weights on CPU or CUDA (variable-row Trellis requires materialized
-    ``row_offsets``, not ``meta``). ``dim`` is 0 (output rows) or 1 (input
-    channels), with negative dimensions also accepted. ``start`` must be
-    nonnegative and ``length`` positive. Input partitions must align to NVFP4's
-    16-value blocks, Trellis's ``block_size``, and ConvRot groups. NVFP4 accepts
-    ordinary or swizzled FP8 scales, stored flat or in canonical 2-D form, and
-    optional scalar FP32 global scales.
+    ``ConvRotTrellisTensor`` (uniform and variable-row ``row_offsets``), and
+    ``GgufTensor`` (``dim=0`` only) weights on CPU or CUDA (variable-row Trellis
+    requires materialized ``row_offsets``, not ``meta``). ``dim`` is 0 (output
+    rows) or 1 (input channels), with negative dimensions also accepted.
+    ``start`` must be nonnegative and ``length`` positive. Input partitions must
+    align to Trellis's ``block_size`` and ConvRot groups.
 
     The result owns its tensor storage and retains the concrete wrapper,
-    scales, nibble order, rotation, rate layout, and activation-quantization
-    configuration. NVFP4 block scales are repacked with fresh padding, and
-    variable-row Trellis ``dim=1`` bitstreams are repacked from each row's
-    selected blocks. No high-precision weight is materialized. This is a copy
-    operation; ordinary slice/narrow views remain unsupported.
+    scales, rotation, and rate layout configuration. Variable-row Trellis
+    ``dim=1`` bitstreams are repacked from each row's selected blocks. No
+    high-precision weight is materialized. This is a copy operation; ordinary
+    slice/narrow views remain unsupported.
 
     See docs/weights.md#shard-a-quantized-weight for partitioning and alignment
     details.
@@ -405,17 +368,12 @@ def shard_quantized_weight[Weight: QuantizedWeight](
         return cast(Weight, _trellis_shard(weight, dim, start, length))
     if isinstance(weight, ConvRotInt8Tensor):
         scale = weight.scale.narrow(0, start, length) if dim == 0 else weight.scale
-        divisor = 1
-    elif isinstance(weight, PiperNVFP4Tensor):
-        scale = _nvfp4_scales(weight, dim, start, length)
-        divisor = 2 if dim == 1 else 1
     else:
         raise TypeError("shard_quantized_weight requires a Piper quantized weight")
-    qdata = weight.qdata.narrow(dim, start // divisor, length // divisor)
+    qdata = weight.qdata.narrow(dim, start, length)
     names, metadata = weight.__tensor_flatten__()
     tensors = {name: getattr(weight, name) for name in names}
     tensors.update(qdata=qdata, scale=scale)
-    # Copy every tensor, including global scales, at the ownership boundary.
     tensors = {
         name: value.clone(memory_format=torch.contiguous_format) for name, value in tensors.items()
     }

@@ -20,7 +20,6 @@ def test_cpu_supports_no_nvidia_tensor_core_features() -> None:
     assert not target.is_exact_sm120
     assert not target.supports_uint8_int8_mma
     assert not target.supports_fp8_fp16_mma
-    assert not target.supports_nvfp4_w4a16
     assert not target.supports_trellis_moe
 
 
@@ -77,8 +76,6 @@ def test_cuda_capability_matching_distinguishes_family_and_exact_target() -> Non
     assert target.supports_fp8_fp16_mma
     assert not AcceleratorTarget(backend="hip").is_cuda_capability(12)
     assert not AcceleratorTarget(backend="hip").cuda_capability_at_least(7, 5)
-    assert not AcceleratorTarget(backend="hip", architecture="gfx942").supports_nvfp4_w4a16
-    assert not AcceleratorTarget(backend="hip", architecture="gfx1201").supports_nvfp4_w4a16
     assert not AcceleratorTarget(backend="hip", architecture="gfx90a").supports_trellis_moe
     assert AcceleratorTarget(backend="hip", architecture="gfx1201").supports_trellis_moe is (
         sys.platform in ("linux", "win32")
@@ -97,7 +94,6 @@ def test_cuda_capability_matching_distinguishes_family_and_exact_target() -> Non
         assert cuda_target.is_blackwell_cuda is blackwell_expected
         assert cuda_target.is_sm12x is sm12x_expected
         assert cuda_target.is_exact_sm120 is exact_sm120_expected
-        assert cuda_target.supports_nvfp4_w4a16 is sm12x_expected
         assert cuda_target.supports_trellis_moe is trellis_expected
 
 
@@ -150,4 +146,3 @@ def test_rocm_preserves_normalized_architecture_without_nvidia_features(
     assert target.cuda_capability is None
     assert not target.supports_uint8_int8_mma
     assert not target.supports_fp8_fp16_mma
-    assert not target.supports_nvfp4_w4a16

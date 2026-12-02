@@ -82,9 +82,9 @@ Each requested implementation produces an outcome:
 - `failed`: an unexpected error or failed correctness check. The command exits
   unsuccessfully; this is not a skipped measurement.
 
-Native support follows the library. For example, NVFP4 requires NVIDIA SM120,
-and SageAttention2++ has no native AMD implementation. Unsupported providers
-remain visible instead of being replaced by portable execution under their name.
+Native support follows the library. For example, SageAttention2++ has no native
+AMD implementation. Unsupported providers remain visible instead of being
+replaced by portable execution under their name.
 
 Quality checks cover complete outputs for nonfinite values and deterministic
 samples for numerical error. Attention samples retain the full key/value

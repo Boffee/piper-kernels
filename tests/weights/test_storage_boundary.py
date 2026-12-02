@@ -10,15 +10,10 @@ import sys
 import weakref
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
 
 import pytest
 import torch
-from _accelerators import (
-    exact_sm120_available,
-    trellis_encoder_available,
-    w4a16_nvfp4_available,
-)
+from _accelerators import trellis_encoder_available
 from torch import nn
 from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.nn import functional as F  # noqa: N812
@@ -30,17 +25,9 @@ from piper_kernels.gguf import GGUF_QUANT_SIZES, GGUFQuantizationType
 from piper_kernels.trellis import TrellisStorage
 from piper_kernels.weights import QuantizedWeight, RowSlicePlan, SlotSpan, WeightCapabilities
 from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
-from piper_kernels.weights.convrot.nvfp4 import ConvRotNVFP4Tensor
 from piper_kernels.weights.convrot.trellis import ConvRotTrellisTensor
 from piper_kernels.weights.gguf import GgufTensor
-from piper_kernels.weights.nvfp4 import PiperNVFP4Tensor
 from piper_kernels.weights.sharding import shard_quantized_weight
-
-_NON_EMPTY_META_SWIZZLED_SCALE_SHAPE = (32, 64)
-
-
-def _swap_nibbles(qdata: torch.Tensor) -> torch.Tensor:
-    return (((qdata & 0x0F) << 4) | (qdata >> 4)).to(torch.uint8)
 
 
 def _make_int8_2d(*, device: str = "cpu", static_act: bool = False) -> ConvRotInt8Tensor:
@@ -60,74 +47,6 @@ def _make_int8_conv3d(*, device: str = "cpu") -> ConvRotInt8Tensor:
         group_size=16,
         logical_dtype=torch.float16,
         act_per_tensor_scale=act_scale,
-    )
-
-
-def _make_nvfp4_2d(
-    *,
-    convrot: bool = False,
-    device: str = "cpu",
-    act_quant: str | None = None,
-    high_first: bool = False,
-    swizzled: bool = True,
-    flat_scale: bool = False,
-) -> PiperNVFP4Tensor:
-    torch.manual_seed(23)
-    dense = torch.randn(128, 256, device=device, dtype=torch.bfloat16) * 0.25
-    act_scale = (
-        torch.tensor(0.125, device=device, dtype=torch.float32) if act_quant == "static" else None
-    )
-    options: dict[str, Any] = {
-        "compute_per_tensor_scale": True,
-        "act_per_tensor_scale": act_scale,
-        "is_swizzled_scales": swizzled,
-        "act_quant": act_quant,
-    }
-    if convrot:
-        base: PiperNVFP4Tensor = ConvRotNVFP4Tensor.from_hp(dense, group_size=64, **options)
-    else:
-        base = PiperNVFP4Tensor.from_hp(dense, **options)
-    if not high_first and not flat_scale:
-        return base
-    qdata = _swap_nibbles(base.qdata) if high_first else base.qdata
-    scale = base.scale.reshape(-1) if flat_scale else base.scale
-    if isinstance(base, ConvRotNVFP4Tensor):
-        return ConvRotNVFP4Tensor.from_quantized(
-            qdata,
-            scale,
-            group_size=base.group_size,
-            logical_dtype=base.dtype,
-            block_size=base.block_size,
-            per_tensor_scale=base.per_tensor_scale,
-            act_per_tensor_scale=base.act_per_tensor_scale,
-            is_swizzled_scales=base.is_swizzled_scales,
-            act_quant=base.act_quant,
-            high_first=high_first,
-        )
-    return PiperNVFP4Tensor.from_quantized(
-        qdata,
-        scale,
-        logical_dtype=base.dtype,
-        block_size=base.block_size,
-        per_tensor_scale=base.per_tensor_scale,
-        act_per_tensor_scale=base.act_per_tensor_scale,
-        is_swizzled_scales=base.is_swizzled_scales,
-        act_quant=base.act_quant,
-        high_first=high_first,
-    )
-
-
-def _make_nvfp4_3d_moe() -> PiperNVFP4Tensor:
-    experts, rows, features = 2, 128, 256
-    qdata = torch.randint(0, 256, (experts, rows, features // 2), dtype=torch.uint8)
-    scale = torch.ones((experts, *_NON_EMPTY_META_SWIZZLED_SCALE_SHAPE), dtype=torch.float8_e4m3fn)
-    per_tensor_scale = torch.full((experts, 1, 1), 0.125, dtype=torch.float32)
-    return PiperNVFP4Tensor.from_quantized(
-        qdata,
-        scale,
-        logical_dtype=torch.bfloat16,
-        per_tensor_scale=per_tensor_scale,
-        is_swizzled_scales=True,
     )
 
 
@@ -205,17 +124,6 @@ def _assert_zero_copy_storage_round_trip(weight: QuantizedWeight) -> QuantizedWe
         lambda: _make_int8_2d(static_act=False),
         lambda: _make_int8_2d(static_act=True),
         _make_int8_conv3d,
-        lambda: _make_nvfp4_2d(act_quant=None),
-        lambda: _make_nvfp4_2d(act_quant="static"),
-        lambda: _make_nvfp4_2d(act_quant="dynamic"),
-        lambda: _make_nvfp4_2d(act_quant=None, high_first=True),
-        lambda: _make_nvfp4_2d(act_quant=None, swizzled=False),
-        lambda: _make_nvfp4_2d(act_quant=None, swizzled=True, flat_scale=True),
-        _make_nvfp4_3d_moe,
-        lambda: _make_nvfp4_2d(convrot=True, act_quant=None),
-        lambda: _make_nvfp4_2d(convrot=True, act_quant="static"),
-        lambda: _make_nvfp4_2d(convrot=True, act_quant="dynamic"),
-        lambda: _make_nvfp4_2d(convrot=True, act_quant=None, high_first=True),
         _make_trellis_uniform,
         _make_trellis_variable_row,
     ],
@@ -240,23 +148,19 @@ def test_storage_boundary_round_trip_and_offload_cpu(
     if isinstance(weight, ConvRotInt8Tensor) and weight.ndim == 2:
         x = torch.randn(3, weight.shape[1], dtype=weight.dtype)
         torch.testing.assert_close(F.linear(x, offloaded), F.linear(x, weight), rtol=0, atol=0)
-    elif isinstance(weight, PiperNVFP4Tensor) and weight.ndim == 2 and weight.act_quant is None:
-        if weight.is_swizzled_scales and weight.scale.ndim == 2:
-            x = torch.randn(3, weight.shape[1], dtype=weight.dtype)
-            torch.testing.assert_close(F.linear(x, offloaded), F.linear(x, weight), rtol=0, atol=0)
 
 
 def test_storage_boundary_meta_template_round_trip() -> None:
-    source = _make_nvfp4_2d(convrot=True, act_quant=None, high_first=True)
+    source = _make_int8_2d(static_act=True)
     cpu_tensors, metadata = source.as_storage()
     meta_tensors = {name: torch.empty_like(buf, device="meta") for name, buf in cpu_tensors.items()}
-    meta_weight = ConvRotNVFP4Tensor.from_storage(meta_tensors, metadata)
+    meta_weight = ConvRotInt8Tensor.from_storage(meta_tensors, metadata)
     assert meta_weight.device.type == "meta"
 
     dest_tensors = {name: torch.empty_like(buf, device="cpu") for name, buf in meta_tensors.items()}
     for name, dst in dest_tensors.items():
         dst.copy_(cpu_tensors[name])
-    materialized = ConvRotNVFP4Tensor.from_storage(dest_tensors, metadata)
+    materialized = ConvRotInt8Tensor.from_storage(dest_tensors, metadata)
     x = torch.randn(2, source.shape[1], dtype=source.dtype)
     torch.testing.assert_close(F.linear(x, materialized), F.linear(x, source), rtol=0, atol=0)
 
@@ -265,71 +169,54 @@ def test_storage_boundary_rejects_invalid_inputs() -> None:
     with pytest.raises(TypeError, match="concrete subclass"):
         QuantizedWeight.from_storage({}, {})
 
-    weight = _make_nvfp4_2d(act_quant="static")
+    weight = _make_int8_2d(static_act=True)
     with pytest.raises(NotImplementedError, match="transposed"):
         weight.t().as_storage()
 
     tensors, metadata = weight.as_storage()
 
     with pytest.raises(TypeError, match="mapping"):
-        PiperNVFP4Tensor.from_storage(list(tensors.items()), metadata)  # type: ignore[arg-type]
+        ConvRotInt8Tensor.from_storage(list(tensors.items()), metadata)  # type: ignore[arg-type]
     with pytest.raises(TypeError, match="mapping"):
-        PiperNVFP4Tensor.from_storage(tensors, list(metadata.items()))  # type: ignore[arg-type]
+        ConvRotInt8Tensor.from_storage(tensors, list(metadata.items()))  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="transposed"):
-        PiperNVFP4Tensor.from_storage(tensors, {**metadata, "transposed": False})
+        ConvRotInt8Tensor.from_storage(tensors, {**metadata, "transposed": False})
     with pytest.raises(ValueError, match="missing required tensors"):
-        PiperNVFP4Tensor.from_storage({"qdata": tensors["qdata"]}, metadata)
+        ConvRotInt8Tensor.from_storage({"qdata": tensors["qdata"]}, metadata)
     with pytest.raises(ValueError, match="unexpected tensors"):
-        PiperNVFP4Tensor.from_storage({**tensors, "extra": torch.empty(1)}, metadata)
+        ConvRotInt8Tensor.from_storage({**tensors, "extra": torch.empty(1)}, metadata)
     with pytest.raises(TypeError, match=r"plain torch\.Tensor"):
-        PiperNVFP4Tensor.from_storage({**tensors, "qdata": weight}, metadata)
+        ConvRotInt8Tensor.from_storage({**tensors, "qdata": weight}, metadata)
     with pytest.raises(TypeError, match=r"plain torch\.Tensor"):
-        PiperNVFP4Tensor.from_storage({**tensors, "per_tensor_scale": "bad"}, metadata)  # type: ignore[dict-item]
+        ConvRotInt8Tensor.from_storage({**tensors, "act_per_tensor_scale": "bad"}, metadata)  # type: ignore[dict-item]
     with pytest.raises(ValueError, match="missing required metadata"):
-        PiperNVFP4Tensor.from_storage(tensors, {"dtype": metadata["dtype"]})
+        ConvRotInt8Tensor.from_storage(tensors, {"dtype": metadata["dtype"]})
     with pytest.raises(ValueError, match="unexpected metadata"):
-        PiperNVFP4Tensor.from_storage(tensors, {**metadata, "unknown": 1})
+        ConvRotInt8Tensor.from_storage(tensors, {**metadata, "unknown": 1})
     with pytest.raises(TypeError, match="must not contain tensors"):
-        PiperNVFP4Tensor.from_storage(tensors, {**metadata, "dtype": torch.empty(1)})
+        ConvRotInt8Tensor.from_storage(tensors, {**metadata, "dtype": torch.empty(1)})
     with pytest.raises(ValueError, match="contiguous"):
-        PiperNVFP4Tensor.from_storage(
-            {**tensors, "qdata": torch.empty(128, 256, dtype=torch.uint8)[:, ::2]},
+        ConvRotInt8Tensor.from_storage(
+            {**tensors, "qdata": torch.empty(32, 128, dtype=torch.int8)[:, ::2]},
             metadata,
         )
     with pytest.raises(ValueError, match="device"):
-        PiperNVFP4Tensor.from_storage(
+        ConvRotInt8Tensor.from_storage(
             {**tensors, "scale": tensors["scale"].to("meta")},
             metadata,
         )
-    with pytest.raises(ValueError, match="uint8"):
-        PiperNVFP4Tensor.from_storage(
-            {**tensors, "qdata": tensors["qdata"].to(torch.int8)},
+    with pytest.raises(ValueError, match="int8"):
+        ConvRotInt8Tensor.from_storage(
+            {**tensors, "qdata": tensors["qdata"].to(torch.uint8)},
             metadata,
         )
-    with pytest.raises(ValueError, match="scale shape"):
-        PiperNVFP4Tensor.from_storage(
-            {**tensors, "scale": torch.ones(16, 16, dtype=torch.float8_e4m3fn)},
+    with pytest.raises(ValueError, match="scale"):
+        ConvRotInt8Tensor.from_storage(
+            {**tensors, "scale": torch.ones(16, 1, dtype=torch.float32)},
             metadata,
-        )
-
-    convrot_w = _make_nvfp4_2d(convrot=True, act_quant="static")
-    _, conv_meta = convrot_w.as_storage()
-    with pytest.raises(ValueError, match="two-dimensional"):
-        ConvRotNVFP4Tensor.from_storage(
-            {
-                "qdata": torch.randint(0, 256, (2, 128, 128), dtype=torch.uint8),
-                "scale": torch.ones((2, 32, 64), dtype=torch.float8_e4m3fn),
-            },
-            {**conv_meta, "act_quant": None},
         )
     with pytest.raises(ValueError, match="divisible"):
-        ConvRotNVFP4Tensor.from_storage(
-            {
-                "qdata": torch.randint(0, 256, (128, 96), dtype=torch.uint8),
-                "scale": torch.ones((32, 48), dtype=torch.float8_e4m3fn),
-            },
-            {**conv_meta, "group_size": 256, "act_quant": None},
-        )
+        ConvRotInt8Tensor.from_storage(tensors, {**metadata, "group_size": 256})
 
     trellis_var = _make_trellis_variable_row()
     t_tensors, t_meta = trellis_var.as_storage()
@@ -345,17 +232,12 @@ def test_storage_boundary_rejects_invalid_inputs() -> None:
 
 def test_stable_cache_key_covers_flattened_storage_across_formats() -> None:
     int8 = _make_int8_2d(static_act=False)
-    nvfp4 = _make_nvfp4_2d(act_quant="dynamic")
-    convrot_nvfp4 = _make_nvfp4_2d(convrot=True, act_quant="dynamic")
     trellis_uni = _make_trellis_uniform()
     trellis_var = _make_trellis_variable_row()
 
-    keys = {
-        weight._stable_hash_for_caching()
-        for weight in (int8, nvfp4, convrot_nvfp4, trellis_uni, trellis_var)
-    }
-    assert len(keys) == 5
-    for weight in (int8, nvfp4, convrot_nvfp4, trellis_uni, trellis_var):
+    keys = {weight._stable_hash_for_caching() for weight in (int8, trellis_uni, trellis_var)}
+    assert len(keys) == 3
+    for weight in (int8, trellis_uni, trellis_var):
         assert weight._stable_hash_for_caching() != weight.t()._stable_hash_for_caching()
         assert (
             weight._stable_hash_for_caching() != weight.to(torch.float16)._stable_hash_for_caching()
@@ -379,7 +261,6 @@ assert pathlib.Path(piper_kernels.__file__).resolve().is_relative_to(
     pathlib.Path(sys.argv[1]).resolve()
 )
 from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
-from piper_kernels.weights.convrot.nvfp4 import ConvRotNVFP4Tensor
 from piper_kernels.weights.convrot.trellis import ConvRotTrellisTensor
 
 weights = (
@@ -396,13 +277,6 @@ weights = (
         block_size=16,
         group_size=16,
         logical_dtype=torch.bfloat16,
-    ),
-    ConvRotNVFP4Tensor.from_quantized(
-        torch.zeros(128, 128, dtype=torch.uint8),
-        torch.ones(32, 64, dtype=torch.float8_e4m3fn),
-        group_size=64,
-        logical_dtype=torch.bfloat16,
-        is_swizzled_scales=True,
     ),
 )
 for weight in weights:
@@ -425,117 +299,9 @@ for weight in weights:
         text=True,
     ).stdout.splitlines()
 
-    assert len(before) == len(after) == 3
+    assert len(before) == len(after) == 2
     for prev, curr in zip(before, after, strict=True):
         assert curr != prev
-
-
-def test_nvfp4_from_hp_scale_and_w4a16_linear_boundaries() -> None:
-    with pytest.raises(ValueError, match="high-precision weight"):
-        PiperNVFP4Tensor.from_hp(torch.randn(16, dtype=torch.bfloat16))
-
-    dense = torch.randn(32, 64, dtype=torch.bfloat16)
-    for cls, extra in ((PiperNVFP4Tensor, {}), (ConvRotNVFP4Tensor, {"group_size": 16})):
-        with pytest.raises(ValueError, match="act_per_tensor_scale"):
-            cls.from_hp(
-                dense, act_per_tensor_scale=torch.tensor(0.5, dtype=torch.bfloat16), **extra
-            )
-        with pytest.raises(ValueError, match="act_per_tensor_scale"):
-            cls.from_hp(dense, act_per_tensor_scale=torch.empty((), device="meta"), **extra)
-        with pytest.raises(ValueError, match="per_tensor_scale"):
-            cls.from_hp(dense, per_tensor_scale=torch.ones(2, dtype=torch.float32), **extra)
-        with pytest.raises(ValueError, match="both compute and receive"):
-            cls.from_hp(
-                dense,
-                per_tensor_scale=torch.tensor(1.0),
-                compute_per_tensor_scale=True,
-                **extra,
-            )
-
-    w_with_act = PiperNVFP4Tensor.from_hp(
-        dense,
-        compute_per_tensor_scale=True,
-        act_per_tensor_scale=torch.tensor(0.5),
-        is_swizzled_scales=True,
-        act_quant=None,
-    )
-    x = torch.randn(2, 64, dtype=torch.bfloat16)
-    with pytest.raises(ValueError, match="weight-only execution does not accept activation scales"):
-        F.linear(x, w_with_act)
-
-    moe = _make_nvfp4_3d_moe()
-    with pytest.raises(ValueError, match="2-D"):
-        F.linear(torch.randn(2, 256, dtype=torch.bfloat16), moe)
-
-    unswizzled = PiperNVFP4Tensor.from_hp(dense, compute_per_tensor_scale=True, act_quant=None)
-    torch.testing.assert_close(
-        F.linear(x, unswizzled), F.linear(x, unswizzled.dequantize()), rtol=0, atol=0
-    )
-
-
-def test_flat_1d_swizzled_scale_linear_and_copy_cpu() -> None:
-    x = torch.randn(3, 256, dtype=torch.bfloat16)
-    for convrot in (False, True):
-        base = _make_nvfp4_2d(convrot=convrot, act_quant=None)
-        flat = type(base).from_storage(
-            {**base.as_storage()[0], "scale": base.scale.reshape(-1)},
-            base.as_storage()[1],
-        )
-        torch.testing.assert_close(F.linear(x, flat), F.linear(x, base), rtol=0, atol=0)
-
-        dst_2d = base.clone()
-        dst_flat = flat.clone()
-        dst_flat.copy_(base)
-        dst_2d.copy_(flat)
-        torch.testing.assert_close(F.linear(x, dst_flat), F.linear(x, base), rtol=0, atol=0)
-        torch.testing.assert_close(F.linear(x, dst_2d), F.linear(x, base), rtol=0, atol=0)
-
-
-def test_nvfp4_from_quantized_contract() -> None:
-    qdata = torch.randint(0, 256, (128, 128), dtype=torch.uint8)
-    scale = torch.ones(_NON_EMPTY_META_SWIZZLED_SCALE_SHAPE, dtype=torch.float8_e4m3fn)
-    plain = PiperNVFP4Tensor.from_quantized(
-        qdata,
-        scale,
-        is_swizzled_scales=True,
-        high_first=True,
-        act_quant="dynamic",
-    )
-    assert plain.qdata is qdata
-    assert plain.scale is scale
-    assert plain.high_first is True
-    assert plain.act_quant == "dynamic"
-
-    strided = torch.arange(128 * 256, dtype=torch.uint8).reshape(128, 256)[:, ::2]
-    assert not strided.is_contiguous()
-    canonical = ConvRotNVFP4Tensor.from_quantized(
-        strided,
-        scale,
-        group_size=64,
-        is_swizzled_scales=True,
-        act_quant=None,
-    )
-    assert canonical.qdata.is_contiguous()
-    assert torch.equal(canonical.qdata, strided.contiguous())
-    assert canonical.scale is scale
-    assert canonical.act_quant is None
-
-    for bad_act_quant in ("invalid", True):
-        with pytest.raises(ValueError, match="act_quant"):
-            PiperNVFP4Tensor.from_quantized(
-                qdata,
-                scale,
-                is_swizzled_scales=True,
-                act_quant=bad_act_quant,  # type: ignore[arg-type]
-            )
-
-    with pytest.raises(ValueError, match="group size"):
-        ConvRotNVFP4Tensor.from_quantized(
-            torch.randint(0, 256, (128, 96), dtype=torch.uint8),
-            torch.ones((32, 48), dtype=torch.float8_e4m3fn),
-            group_size=256,
-            is_swizzled_scales=True,
-        )
 
 
 @pytest.mark.gpu
@@ -560,21 +326,6 @@ def test_storage_boundary_round_trip_and_offload_cuda() -> None:
             trellis_from_hp.dequantize(), trellis_from_store.dequantize(), rtol=0, atol=0
         )
         linear_weights.append(trellis_from_hp)
-    if w4a16_nvfp4_available():
-        linear_weights.extend(
-            [
-                _make_nvfp4_2d(device="cuda", act_quant=None, high_first=True),
-                _make_nvfp4_2d(convrot=True, device="cuda", act_quant=None, high_first=True),
-            ]
-        )
-    if exact_sm120_available():
-        linear_weights.extend(
-            [
-                _make_nvfp4_2d(device="cuda", act_quant="static", high_first=True),
-                _make_nvfp4_2d(device="cuda", act_quant="dynamic"),
-                _make_nvfp4_2d(convrot=True, device="cuda", act_quant="dynamic"),
-            ]
-        )
     for weight in linear_weights:
         rebuilt = _assert_zero_copy_storage_round_trip(weight)
         tensors, metadata = weight.as_storage()
@@ -639,9 +390,6 @@ def _assert_nonfoldable_3d_views_match(
     [
         lambda: _make_int8_2d(device="cpu", static_act=False),
         lambda: _make_int8_2d(device="cpu", static_act=True),
-        lambda: _make_nvfp4_2d(device="cpu", act_quant=None, high_first=False),
-        lambda: _make_nvfp4_2d(device="cpu", act_quant=None, high_first=True),
-        lambda: _make_nvfp4_2d(convrot=True, device="cpu", act_quant=None, high_first=True),
     ],
 )
 def test_nonfoldable_3d_activation_views_cpu(builder: Callable[[], QuantizedWeight]) -> None:
@@ -656,14 +404,6 @@ def test_nonfoldable_3d_activation_views_cpu(builder: Callable[[], QuantizedWeig
         ("cuda", lambda: _make_int8_2d(device="cuda", static_act=False)),
         ("cuda", lambda: _make_trellis_uniform().to("cuda")),
         ("cuda", lambda: _make_trellis_variable_row().to("cuda")),
-        ("w4a16", lambda: _make_nvfp4_2d(device="cuda", act_quant=None, high_first=True)),
-        ("sm120", lambda: _make_nvfp4_2d(device="cuda", act_quant="static", high_first=True)),
-        ("sm120", lambda: _make_nvfp4_2d(device="cuda", act_quant="dynamic")),
-        (
-            "w4a16",
-            lambda: _make_nvfp4_2d(convrot=True, device="cuda", act_quant=None, high_first=True),
-        ),
-        ("sm120", lambda: _make_nvfp4_2d(convrot=True, device="cuda", act_quant="dynamic")),
         (
             "trellis_encode",
             lambda: ConvRotTrellisTensor.from_hp(
@@ -677,38 +417,10 @@ def test_nonfoldable_3d_activation_views_cpu(builder: Callable[[], QuantizedWeig
 def test_nonfoldable_3d_activation_views_cuda(
     requirement: str, builder: Callable[[], QuantizedWeight]
 ) -> None:
-    if requirement == "sm120" and not exact_sm120_available():
-        pytest.skip("requires exact NVIDIA SM120")
-    if requirement == "w4a16" and not w4a16_nvfp4_available():
-        pytest.skip("requires NVIDIA SM12x")
     if requirement == "trellis_encode" and not trellis_encoder_available():
         pytest.skip("requires NVIDIA SM80+ Trellis encoding support")
     torch.manual_seed(31)
     _assert_nonfoldable_3d_views_match(builder(), compiled=True)
-
-
-@pytest.mark.gpu
-@pytest.mark.skipif(not exact_sm120_available(), reason="requires exact NVIDIA SM120")
-def test_nvfp4_flat_scales_and_w4a16_boundaries_cuda() -> None:
-    x = torch.randn(4, 256, device="cuda", dtype=torch.bfloat16)
-    for convrot in (False, True):
-        for act_quant in (None, "static", "dynamic"):
-            base = _make_nvfp4_2d(convrot=convrot, device="cuda", act_quant=act_quant)
-            tensors, metadata = base.as_storage()
-            flat = type(base).from_storage(
-                {**tensors, "scale": tensors["scale"].reshape(-1)}, metadata
-            )
-            torch.testing.assert_close(F.linear(x, flat), F.linear(x, base), rtol=0, atol=0)
-
-    w_with_act = PiperNVFP4Tensor.from_hp(
-        torch.randn(32, 64, device="cuda", dtype=torch.bfloat16),
-        compute_per_tensor_scale=True,
-        act_per_tensor_scale=torch.tensor(0.5, device="cuda"),
-        is_swizzled_scales=True,
-        act_quant=None,
-    )
-    with pytest.raises(ValueError, match="weight-only execution does not accept activation scales"):
-        F.linear(torch.randn(2, 64, device="cuda", dtype=torch.bfloat16), w_with_act)
 
 
 def _apply_row_slice_plan(
@@ -936,55 +648,6 @@ def test_capabilities_int8_trellis_and_gguf_meta_and_cpu() -> None:
     assert gguf.capabilities == WeightCapabilities(direct_execution=False)
 
 
-@pytest.mark.parametrize("cls", [PiperNVFP4Tensor, ConvRotNVFP4Tensor])
-@pytest.mark.parametrize("swizzled", [False, True])
-@pytest.mark.parametrize("act_quant", [None, "static", "dynamic"])
-@pytest.mark.parametrize("with_act_scale", [False, True])
-@pytest.mark.parametrize("rows", [128, 0])
-def test_capabilities_nvfp4_layout_exact(
-    cls: type[PiperNVFP4Tensor],
-    swizzled: bool,
-    act_quant: str | None,
-    with_act_scale: bool,
-    rows: int,
-) -> None:
-    if cls is PiperNVFP4Tensor and not swizzled and act_quant is None and not with_act_scale:
-        assert _make_nvfp4_3d_moe().capabilities == WeightCapabilities(direct_execution=False)
-    extra_meta = {"group_size": 64} if cls is ConvRotNVFP4Tensor else {}
-    scale_shape = (32 if rows else 0, 64) if swizzled else (rows, 16)
-    tensors: dict[str, torch.Tensor] = {
-        "qdata": torch.empty((rows, 128), dtype=torch.uint8, device="meta"),
-        "scale": torch.empty(scale_shape, dtype=torch.float8_e4m3fn, device="meta"),
-    }
-    if with_act_scale:
-        tensors["act_per_tensor_scale"] = torch.empty((), dtype=torch.float32, device="meta")
-    w = cls.from_storage(
-        tensors,
-        {
-            "block_size": 16,
-            "dtype": torch.bfloat16,
-            "is_swizzled_scales": swizzled,
-            "act_quant": act_quant,
-            "high_first": False,
-            **extra_meta,
-        },
-    )
-    if act_quant is None:
-        expected_direct = (not with_act_scale) and (swizzled or cls is PiperNVFP4Tensor)
-    else:
-        expected_direct = swizzled
-    expected_update = rows > 0
-    assert w.default_active_type is None
-    assert w.capabilities == WeightCapabilities(
-        direct_execution=expected_direct,
-        addmm_update=expected_update,
-        add_update=expected_update,
-        column_sharding=True,
-    )
-    if rows > 0:
-        assert w.t().capabilities == WeightCapabilities(direct_execution=False)
-
-
 def test_gguf_tensor_storage_empty_active_and_error_paths_meta() -> None:
     # Canonical group_size selection: 256, 64, 16, and rejection for incompatible width.
     for quant_type, width, expected_group in (
@@ -1028,7 +691,7 @@ def test_gguf_tensor_storage_empty_active_and_error_paths_meta() -> None:
 
     # Unsupported target types vs malformed arguments.
     gguf = _make_gguf_matrix(4, 256, device="meta")
-    for unsupported in (torch.Tensor, GgufTensor, PiperNVFP4Tensor, ConvRotTrellisTensor):
+    for unsupported in (torch.Tensor, GgufTensor, ConvRotTrellisTensor):
         with pytest.raises(NotImplementedError):
             gguf.empty_active(unsupported, device="meta")
     with pytest.raises(TypeError):
@@ -1222,52 +885,8 @@ def test_row_slice_plan_int8_gguf_and_trellis_meta_and_cpu() -> None:
     assert full_plan.slots["bitstreams"] == SlotSpan(0, (var_base.bitstreams.numel(),))
 
 
-@pytest.mark.parametrize("convrot", [False, True])
-@pytest.mark.parametrize("swizzled", [False, True])
-@pytest.mark.parametrize("flat_scale", [False, True])
-def test_row_slice_plan_nvfp4_and_errors(convrot: bool, swizzled: bool, flat_scale: bool) -> None:
-    dense = torch.randn(200, 256, dtype=torch.bfloat16) * 0.25
-    opts: dict[str, Any] = {
-        "compute_per_tensor_scale": True,
-        "is_swizzled_scales": swizzled,
-        "act_quant": "static" if swizzled else None,
-        "act_per_tensor_scale": torch.tensor(0.5) if swizzled else None,
-    }
-    base_nv: PiperNVFP4Tensor = (
-        ConvRotNVFP4Tensor.from_hp(dense, group_size=64, **opts)
-        if convrot
-        else PiperNVFP4Tensor.from_hp(dense, **opts)
-    )
-    if flat_scale:
-        t_dict, m_dict = base_nv.as_storage()
-        base_nv = type(base_nv).from_storage(
-            {**t_dict, "scale": t_dict["scale"].reshape(-1)}, m_dict
-        )
-    meta_nv = base_nv.to("meta")
-    intervals = (
-        ((0, 0), (128, 128), (5, 5), (0, 128), (128, 200), (0, 200))
-        if swizzled
-        else ((0, 0), (5, 5), (200, 200), (3, 77), (128, 200), (0, 200))
-    )
-    for start, end in intervals:
-        plan = meta_nv.row_slice_plan(start, end)
-        sliced = _apply_row_slice_plan(base_nv, plan)
-        assert sliced.shape == (end - start, 256)
-        assert sliced.scale.ndim == (1 if flat_scale else 2)
-        if end > start:
-            torch.testing.assert_close(
-                sliced.dequantize(), base_nv.dequantize()[start:end], rtol=0, atol=0
-            )
-    if swizzled:
-        for bad_start, bad_end in ((0, 100), (64, 128), (64, 200), (1, 129)):
-            with pytest.raises(NotImplementedError, match="128-row-aligned"):
-                meta_nv.row_slice_plan(bad_start, bad_end)
-
-
 def test_row_slice_plan_rejects_invalid_ranks_transpose_and_bounds() -> None:
     gguf_meta = _make_gguf_matrix(10, 256, device="meta")
-    with pytest.raises(NotImplementedError, match="2-D"):
-        _make_nvfp4_3d_moe().row_slice_plan(0, 1)
     with pytest.raises(NotImplementedError, match="2-D"):
         _make_int8_conv3d().row_slice_plan(0, 4)
     with pytest.raises(NotImplementedError, match="transposed"):

@@ -7,12 +7,9 @@ from piper_kernels import piper_attention, sage_attention_2pp
 from piper_kernels._triton import runtime
 from piper_kernels.gguf import GGUFQuantizationType
 from piper_kernels.linear.convrot.int8 import _backend, _generic
-from piper_kernels.linear.convrot.nvfp4 import triton as convrot_nvfp4
-from piper_kernels.linear.nvfp4 import triton as nvfp4
 from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
 from piper_kernels.weights.convrot.int8 import triton as int8_weight_triton
 from piper_kernels.weights.gguf import GgufTensor
-from piper_kernels.weights.nvfp4 import triton as nvfp4_primitives
 
 pytestmark = [
     pytest.mark.gpu,
@@ -109,10 +106,8 @@ def test_operations_use_operand_device_and_its_current_stream(
         assert torch.cuda.current_stream(execution_device) == original_stream
 
 
-@pytest.mark.parametrize(
-    "operation", ["piper_attention", "sage_attention", "nvfp4", "convrot_nvfp4"]
-)
-def test_nvidia_attention_and_preparation_use_operand_context(execution_device, operation):
+@pytest.mark.parametrize("operation", ["piper_attention", "sage_attention"])
+def test_nvidia_attention_uses_operand_context(execution_device, operation):
     if torch.version.hip is not None or torch.cuda.get_device_capability(execution_device) != (
         12,
         0,
@@ -128,14 +123,7 @@ def test_nvidia_attention_and_preparation_use_operand_context(execution_device, 
             def run():
                 if operation == "piper_attention":
                     return (piper_attention(query, key, value, scale=128**-0.5, is_causal=False),)
-                if operation == "sage_attention":
-                    return (
-                        sage_attention_2pp(query, key, value, scale=128**-0.5, is_causal=False),
-                    )
-                matrix = value.reshape(-1, 256)
-                if operation == "convrot_nvfp4":
-                    return convrot_nvfp4.prepare_dynamic(matrix, 256)
-                return nvfp4.prepare_static(matrix, nvfp4_primitives.dynamic_scale(matrix))
+                return (sage_attention_2pp(query, key, value, scale=128**-0.5, is_causal=False),)
 
             expected = run()
             with torch.cuda.device(0):

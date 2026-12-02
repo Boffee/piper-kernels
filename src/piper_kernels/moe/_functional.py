@@ -27,31 +27,9 @@ from .reference import (
     validate_moe_activation_bounds,
 )
 
-type MoEActQuant = Literal["dynamic"]
-type MoEWeightFormat = Literal[
-    "nvfp4",
-    "convrot_nvfp4",
-    "nvfp4_w4a16",
-    "convrot_nvfp4_w4a16",
-    "convrot_int8",
-    "convrot_trellis",
-]
+type MoEWeightFormat = Literal["convrot_int8", "convrot_trellis"]
 
 _SUPPORTED_LOGICAL_DTYPES = _ops._SUPPORTED_LOGICAL_DTYPES
-
-
-def _normalize_nvfp4_global_scale(
-    scale: torch.Tensor | None,
-    *,
-    name: str,
-) -> torch.Tensor | None:
-    if scale is None or scale.ndim == 1:
-        return scale
-    if scale.ndim == 2 and scale.shape[1] == 1:
-        return scale.squeeze(1)
-    if scale.ndim == 3 and scale.shape[1:] == (1, 1):
-        return scale.squeeze(2).squeeze(1)
-    raise ValueError(f"{name} must have shape [num_slots]")
 
 
 @dataclass(frozen=True, slots=True)
@@ -73,12 +51,9 @@ class MoEWeights:
     down_qdata: torch.Tensor
     down_scale: torch.Tensor
     logical_dtype: torch.dtype
-    gate_up_global_scale: torch.Tensor | None = None
-    down_global_scale: torch.Tensor | None = None
     group_size: int = 0
     activation_fn: MoEActivation = "swiglu"
     up_first: bool = False
-    high_first: bool = False
     gate_up_block_scales: torch.Tensor | None = None
     down_block_scales: torch.Tensor | None = None
     gate_up_row_offsets: torch.Tensor | None = None
@@ -87,7 +62,6 @@ class MoEWeights:
     down_slot_offsets: torch.Tensor | None = None
     gate_up_block_size: int = 0
     down_block_size: int = 0
-    act_quant: MoEActQuant | None = None
     gate_bound: float | None = None
     up_bound: float | None = None
 
@@ -97,12 +71,9 @@ class MoEWeights:
             gate_up_scale=self.gate_up_scale,
             down_qdata=self.down_qdata,
             down_scale=self.down_scale,
-            gate_up_global_scale=self.gate_up_global_scale,
-            down_global_scale=self.down_global_scale,
             group_size=self.group_size,
             activation_fn=self.activation_fn,
             up_first=self.up_first,
-            high_first=self.high_first,
             gate_up_block_scales=self.gate_up_block_scales,
             down_block_scales=self.down_block_scales,
             gate_up_row_offsets=self.gate_up_row_offsets,
@@ -111,7 +82,6 @@ class MoEWeights:
             down_slot_offsets=self.down_slot_offsets,
             gate_up_block_size=self.gate_up_block_size,
             down_block_size=self.down_block_size,
-            act_quant=self.act_quant,
             gate_bound=self.gate_bound,
             up_bound=self.up_bound,
         )
@@ -133,11 +103,7 @@ class MoEWeights:
         """Return the storage format identifier."""
         if self.gate_up_block_scales is not None or self.down_block_scales is not None:
             return "convrot_trellis"
-        if self.gate_up_qdata.dtype is torch.int8:
-            return "convrot_int8"
-        if self.act_quant == "dynamic":
-            return "convrot_nvfp4" if self.group_size > 0 else "nvfp4"
-        return "convrot_nvfp4_w4a16" if self.group_size > 0 else "nvfp4_w4a16"
+        return "convrot_int8"
 
     @property
     def num_slots(self) -> int:
@@ -158,8 +124,7 @@ class MoEWeights:
         """Return the per-expert FFN intermediate width ``I``."""
         if self.down_block_scales is not None:
             return self.down_block_scales.shape[2] * self.down_block_size
-        factor = 2 if self.gate_up_qdata.dtype is torch.uint8 else 1
-        return self.down_qdata.shape[2] * factor
+        return self.down_qdata.shape[2]
 
     @property
     def device(self) -> torch.device:
@@ -175,12 +140,9 @@ class MoEWeights:
         down_scale: torch.Tensor,
         *,
         logical_dtype: torch.dtype,
-        gate_up_global_scale: torch.Tensor | None = None,
-        down_global_scale: torch.Tensor | None = None,
         group_size: int = 0,
         activation_fn: MoEActivation = "swiglu",
         up_first: bool = False,
-        high_first: bool = False,
         gate_up_block_scales: torch.Tensor | None = None,
         down_block_scales: torch.Tensor | None = None,
         gate_up_row_offsets: torch.Tensor | None = None,
@@ -189,50 +151,23 @@ class MoEWeights:
         down_slot_offsets: torch.Tensor | None = None,
         gate_up_block_size: int = 0,
         down_block_size: int = 0,
-        act_quant: MoEActQuant | None = None,
         gate_bound: float | None = None,
         up_bound: float | None = None,
     ) -> MoEWeights:
         """Wrap existing expert-major quantized storage without copying."""
-        has_trellis = (
-            any(
-                tensor is not None
-                for tensor in (
-                    gate_up_block_scales,
-                    down_block_scales,
-                    gate_up_row_offsets,
-                    down_row_offsets,
-                    gate_up_slot_offsets,
-                    down_slot_offsets,
-                )
-            )
-            or gate_up_block_size != 0
-            or down_block_size != 0
-        )
-        if has_trellis or gate_up_qdata.dtype is torch.int8:
-            if gate_up_scale.ndim == 3 and gate_up_scale.shape[2] == 1:
-                gate_up_scale = gate_up_scale.squeeze(2)
-            if down_scale.ndim == 3 and down_scale.shape[2] == 1:
-                down_scale = down_scale.squeeze(2)
-        else:
-            gate_up_global_scale = _normalize_nvfp4_global_scale(
-                gate_up_global_scale, name="gate_up_global_scale"
-            )
-            down_global_scale = _normalize_nvfp4_global_scale(
-                down_global_scale, name="down_global_scale"
-            )
+        if gate_up_scale.ndim == 3 and gate_up_scale.shape[2] == 1:
+            gate_up_scale = gate_up_scale.squeeze(2)
+        if down_scale.ndim == 3 and down_scale.shape[2] == 1:
+            down_scale = down_scale.squeeze(2)
         return cls(
             gate_up_qdata=gate_up_qdata,
             gate_up_scale=gate_up_scale,
             down_qdata=down_qdata,
             down_scale=down_scale,
             logical_dtype=logical_dtype,
-            gate_up_global_scale=gate_up_global_scale,
-            down_global_scale=down_global_scale,
             group_size=group_size,
             activation_fn=activation_fn,
             up_first=up_first,
-            high_first=high_first,
             gate_up_block_scales=gate_up_block_scales,
             down_block_scales=down_block_scales,
             gate_up_row_offsets=gate_up_row_offsets,
@@ -241,23 +176,20 @@ class MoEWeights:
             down_slot_offsets=down_slot_offsets,
             gate_up_block_size=gate_up_block_size,
             down_block_size=down_block_size,
-            act_quant=act_quant,
             gate_bound=gate_bound,
             up_bound=up_bound,
         )
 
     @classmethod
-    def from_hp(  # noqa: PLR0913 - flat quantization entry mirrors MoEWeights fields
+    def from_hp(
         cls,
         gate_up_hp: torch.Tensor,
         down_hp: torch.Tensor,
         *,
-        weight_format: MoEWeightFormat = "nvfp4_w4a16",
-        group_size: int = 0,
+        weight_format: MoEWeightFormat = "convrot_int8",
+        group_size: int = 64,
         activation_fn: MoEActivation = "swiglu",
         up_first: bool = False,
-        high_first: bool = False,
-        compute_per_tensor_scale: bool = True,
         bits_per_weight: float | None = None,
         bytes_per_block: int | None = None,
         gate_bound: float | None = None,
@@ -271,8 +203,6 @@ class MoEWeights:
             group_size=group_size,
             activation_fn=activation_fn,
             up_first=up_first,
-            high_first=high_first,
-            compute_per_tensor_scale=compute_per_tensor_scale,
             bits_per_weight=bits_per_weight,
             bytes_per_block=bytes_per_block,
             gate_bound=gate_bound,
@@ -291,23 +221,13 @@ class MoEWeights:
                 bits_per_weight=bits_per_weight,
                 bytes_per_block=bytes_per_block,
             )
-        elif weight_format == "convrot_int8":
-            storage_kwargs = _quantize_hp_int8(up_src, down_src, group_size=group_size)
         else:
-            storage_kwargs = _quantize_hp_nvfp4(
-                up_src,
-                down_src,
-                group_size=group_size,
-                high_first=high_first,
-                compute_per_tensor_scale=compute_per_tensor_scale,
-                act_quant="dynamic" if weight_format in ("nvfp4", "convrot_nvfp4") else None,
-            )
+            storage_kwargs = _quantize_hp_int8(up_src, down_src, group_size=group_size)
         return cls(
             logical_dtype=up_src.dtype,
             group_size=group_size,
             activation_fn=activation_fn,
             up_first=up_first,
-            high_first=high_first,
             gate_bound=resolved_gate_bound,
             up_bound=resolved_up_bound,
             **storage_kwargs,
@@ -341,7 +261,7 @@ class MoEWeights:
         )
 
 
-def _validate_from_hp_inputs(  # noqa: PLR0913 - validates all MoEWeights.from_hp kwargs
+def _validate_from_hp_inputs(
     gate_up_hp: torch.Tensor,
     down_hp: torch.Tensor,
     *,
@@ -349,20 +269,14 @@ def _validate_from_hp_inputs(  # noqa: PLR0913 - validates all MoEWeights.from_h
     group_size: int,
     activation_fn: MoEActivation,
     up_first: bool,
-    high_first: bool,
-    compute_per_tensor_scale: bool,
     bits_per_weight: float | None,
     bytes_per_block: int | None,
     gate_bound: float | None,
     up_bound: float | None,
 ) -> tuple[float | None, float | None]:
     resolved_bounds = validate_moe_activation_bounds(activation_fn, gate_bound, up_bound)
-    if (
-        not isinstance(up_first, bool)
-        or not isinstance(high_first, bool)
-        or not isinstance(compute_per_tensor_scale, bool)
-    ):
-        raise TypeError("MoE up_first, high_first, and compute_per_tensor_scale must be booleans")
+    if not isinstance(up_first, bool):
+        raise TypeError("MoE up_first must be a boolean")
     if isinstance(group_size, bool) or not isinstance(group_size, int):
         raise TypeError(f"MoE group_size must be an integer, got {group_size!r}")
     if weight_format != "convrot_trellis" and (
@@ -392,7 +306,6 @@ def _validate_from_hp_inputs(  # noqa: PLR0913 - validates all MoEWeights.from_h
         group_size=group_size,
         hidden_size=hidden_size,
         intermediate_size=intermediate_size,
-        high_first=high_first,
     )
     if weight_format == "convrot_trellis" and (bits_per_weight is None) == (
         bytes_per_block is None
@@ -497,98 +410,6 @@ def _quantize_hp_int8(
         "gate_up_scale": up_scale,
         "down_qdata": torch.stack([pair[0] for pair in down_pairs]).contiguous(),
         "down_scale": down_scale,
-    }
-
-
-def _quantize_nvfp4_batch(
-    source: torch.Tensor,
-    *,
-    group_size: int,
-    high_first: bool,
-    compute_per_tensor_scale: bool,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
-    from piper_kernels.weights.convrot.nvfp4 import ConvRotNVFP4Tensor  # noqa: PLC0415
-    from piper_kernels.weights.nvfp4 import PiperNVFP4Tensor  # noqa: PLC0415
-    from piper_kernels.weights.nvfp4 import _layout as nvfp4_layout  # noqa: PLC0415
-
-    num_slots, out_features, in_features = source.shape
-    if num_slots == 0:
-        gs = source.new_empty((0,), dtype=torch.float32) if compute_per_tensor_scale else None
-        return (
-            source.new_empty((0, out_features, in_features // 2), dtype=torch.uint8),
-            source.new_empty(
-                (0, *nvfp4_layout.scale_shape(out_features, in_features)),
-                dtype=torch.float8_e4m3fn,
-            ),
-            gs,
-        )
-    q_list: list[torch.Tensor] = []
-    s_list: list[torch.Tensor] = []
-    gs_list: list[torch.Tensor] = []
-    with _autocast_disabled(source.device):
-        for slot in range(num_slots):
-            slot_source = source[slot]
-            if group_size > 0:
-                quantized_weight = ConvRotNVFP4Tensor.from_hp(
-                    slot_source,
-                    group_size=group_size,
-                    compute_per_tensor_scale=compute_per_tensor_scale,
-                    is_swizzled_scales=True,
-                    act_quant=None,
-                )
-            else:
-                quantized_weight = PiperNVFP4Tensor.from_hp(
-                    slot_source,
-                    compute_per_tensor_scale=compute_per_tensor_scale,
-                    is_swizzled_scales=True,
-                    act_quant=None,
-                )
-            qdata = quantized_weight.qdata
-            if high_first:
-                qdata = nvfp4_layout.swap_packed_pairs(qdata)
-            q_list.append(qdata)
-            s_list.append(quantized_weight.scale)
-            if compute_per_tensor_scale:
-                assert quantized_weight.per_tensor_scale is not None
-                gs_list.append(quantized_weight.per_tensor_scale)
-    stacked_scales = torch.stack(s_list).contiguous()
-    global_scales = torch.stack(gs_list).contiguous() if compute_per_tensor_scale else None
-    if not bool(torch.isfinite(stacked_scales.float()).all()) or (
-        global_scales is not None and not bool(torch.isfinite(global_scales).all())
-    ):
-        raise ValueError("NVFP4 quantization produced non-finite scales")
-    return torch.stack(q_list).contiguous(), stacked_scales, global_scales
-
-
-def _quantize_hp_nvfp4(
-    up_src: torch.Tensor,
-    down_src: torch.Tensor,
-    *,
-    group_size: int,
-    high_first: bool,
-    compute_per_tensor_scale: bool,
-    act_quant: MoEActQuant | None = None,
-) -> dict[str, Any]:
-    up_q, up_s, up_gs = _quantize_nvfp4_batch(
-        up_src,
-        group_size=group_size,
-        high_first=high_first,
-        compute_per_tensor_scale=compute_per_tensor_scale,
-    )
-    down_q, down_s, down_gs = _quantize_nvfp4_batch(
-        down_src,
-        group_size=group_size,
-        high_first=high_first,
-        compute_per_tensor_scale=compute_per_tensor_scale,
-    )
-    return {
-        "gate_up_qdata": up_q,
-        "gate_up_scale": up_s,
-        "down_qdata": down_q,
-        "down_scale": down_s,
-        "gate_up_global_scale": up_gs,
-        "down_global_scale": down_gs,
-        "act_quant": act_quant,
     }
 
 
@@ -766,7 +587,6 @@ def moe_ffn(
 
 
 __all__ = [
-    "MoEActQuant",
     "MoEActivation",
     "MoEWeightFormat",
     "MoEWeights",

@@ -20,24 +20,8 @@ from .quality import QualityCheck, QualityMetrics, measure_quality, validate_out
 # Optional format and kernel imports stay inside the selected implementation.
 # ruff: noqa: PLC0415
 
-type WeightFormat = Literal["torch", "convrot_int8", "nvfp4", "convrot_nvfp4"]
-type LinearFormat = Literal[
-    "torch",
-    "convrot_int8",
-    "nvfp4",
-    "convrot_nvfp4",
-    "nvfp4_w4a16",
-    "convrot_nvfp4_w4a16",
-]
-_FORMATS: tuple[WeightFormat, ...] = ("torch", "convrot_int8", "nvfp4", "convrot_nvfp4")
-_LINEAR_FORMATS: tuple[LinearFormat, ...] = (
-    "torch",
-    "convrot_int8",
-    "nvfp4",
-    "convrot_nvfp4",
-    "nvfp4_w4a16",
-    "convrot_nvfp4_w4a16",
-)
+type WeightFormat = Literal["torch", "convrot_int8"]
+_FORMATS: tuple[WeightFormat, ...] = ("torch", "convrot_int8")
 _CPU = torch.device("cpu")
 
 
@@ -46,7 +30,7 @@ def _group_size(width: int) -> int:
 
 
 def _support(
-    format_name: LinearFormat, device: torch.device, *, convolution: bool = False
+    format_name: WeightFormat, device: torch.device, *, convolution: bool = False
 ) -> str | None:
     if format_name == "torch":
         return None
@@ -54,27 +38,15 @@ def _support(
         return "native implementation requires a supported CUDA or ROCm accelerator"
     if importlib.util.find_spec("triton") is None:
         return "native implementation requires Triton"
-    target = AcceleratorTarget.from_device(device)
-    reason: str | None = None
-    if format_name == "convrot_int8":
-        if convolution:
-            from piper_kernels.conv3d.convrot.int8 import _policy
+    if convolution:
+        from piper_kernels.conv3d.convrot.int8 import _policy
 
-            supported = _policy.supports_target(target)
-        else:
-            from piper_kernels.linear.convrot.int8 import _backend as linear_backend
+        supported = _policy.supports_target(AcceleratorTarget.from_device(device))
+    else:
+        from piper_kernels.linear.convrot.int8 import _backend as linear_backend
 
-            supported = (
-                linear_backend.select_linear_backend(torch.empty(0, device=device)) is not None
-            )
-        if not supported:
-            reason = "no native ConvRot INT8 backend for this accelerator"
-    elif format_name in ("nvfp4_w4a16", "convrot_nvfp4_w4a16"):
-        if not target.supports_nvfp4_w4a16:
-            reason = "native W4A16 NVFP4 execution requires NVIDIA SM12x"
-    elif not target.is_cuda_capability(12, 0):
-        reason = "native NVFP4 execution requires exact NVIDIA SM120"
-    return reason
+        supported = linear_backend.select_linear_backend(torch.empty(0, device=device)) is not None
+    return None if supported else "no native ConvRot INT8 backend for this accelerator"
 
 
 def _dense_weight(rows: int, columns: int, dtype: torch.dtype, seed: int) -> torch.Tensor:
@@ -82,33 +54,13 @@ def _dense_weight(rows: int, columns: int, dtype: torch.dtype, seed: int) -> tor
 
 
 def _pack_weight(
-    weight: torch.Tensor, format_name: LinearFormat, device: torch.device
+    weight: torch.Tensor, format_name: WeightFormat, device: torch.device
 ) -> torch.Tensor:
     if format_name == "torch":
         return weight.to(device)
-    if format_name == "convrot_int8":
-        from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
+    from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
 
-        return ConvRotInt8Tensor.from_hp(weight, group_size=_group_size(weight.shape[1])).to(device)
-    from piper_kernels.weights.convrot.nvfp4 import ConvRotNVFP4Tensor
-    from piper_kernels.weights.nvfp4 import PiperNVFP4Tensor
-
-    activation = None if format_name in ("nvfp4_w4a16", "convrot_nvfp4_w4a16") else "dynamic"
-
-    if format_name in ("convrot_nvfp4", "convrot_nvfp4_w4a16"):
-        return ConvRotNVFP4Tensor.from_hp(
-            weight,
-            group_size=_group_size(weight.shape[1]),
-            compute_per_tensor_scale=True,
-            is_swizzled_scales=True,
-            act_quant=activation,
-        ).to(device)
-    return PiperNVFP4Tensor.from_hp(
-        weight,
-        compute_per_tensor_scale=True,
-        is_swizzled_scales=True,
-        act_quant=activation,
-    ).to(device)
+    return ConvRotInt8Tensor.from_hp(weight, group_size=_group_size(weight.shape[1])).to(device)
 
 
 def _quantized_comparison(actual: torch.Tensor, expected: torch.Tensor) -> QualityMetrics:
@@ -118,7 +70,7 @@ def _quantized_comparison(actual: torch.Tensor, expected: torch.Tensor) -> Quali
     return metrics
 
 
-def _linear(case: LinearCase, device: torch.device, format_name: LinearFormat) -> Operation:
+def _linear(case: LinearCase, device: torch.device, format_name: WeightFormat) -> Operation:
     dtype = getattr(torch, case.dtype)
     source = normal_tensor((case.rows, case.in_features), dtype=dtype, device=_CPU, seed=case.seed)
     dense = _dense_weight(case.out_features, case.in_features, dtype, case.seed + 1)
@@ -141,22 +93,6 @@ def _linear(case: LinearCase, device: torch.device, format_name: LinearFormat) -
         quantized_expected = reference.linear(
             source[selected], packed.qdata.cpu(), packed.scale.cpu(), packed.group_size, bias
         )
-    elif format_name in ("nvfp4_w4a16", "convrot_nvfp4_w4a16"):
-        from piper_kernels.linear.nvfp4 import reference
-        from piper_kernels.weights.convrot.nvfp4 import ConvRotNVFP4Tensor
-        from piper_kernels.weights.nvfp4 import PiperNVFP4Tensor
-
-        packed = cast(PiperNVFP4Tensor, weight)
-        group_size = packed.group_size if isinstance(packed, ConvRotNVFP4Tensor) else 0
-        quantized_expected = reference.linear_w4a16(
-            source[selected],
-            packed.qdata.cpu(),
-            packed.scale.cpu(),
-            None if packed.per_tensor_scale is None else packed.per_tensor_scale.cpu(),
-            bias,
-            high_first=packed.high_first,
-            group_size=group_size,
-        )
     activation = source.to(device)
     device_bias = None if bias is None else bias.to(device)
 
@@ -173,7 +109,7 @@ def _linear(case: LinearCase, device: torch.device, format_name: LinearFormat) -
             "fp64_linear_from_original_weights",
             sampled.numel(),
             actual.numel(),
-            0.25 if "nvfp4" in format_name else 0.05,
+            0.05,
             comparisons,
         )
 
@@ -182,12 +118,8 @@ def _linear(case: LinearCase, device: torch.device, format_name: LinearFormat) -
         check,
         {
             "format": format_name,
-            "activation_scaling": None
-            if format_name in ("torch", "nvfp4_w4a16", "convrot_nvfp4_w4a16")
-            else "dynamic",
-            "group_size": _group_size(case.in_features)
-            if format_name.startswith("convrot")
-            else None,
+            "activation_scaling": None if format_name == "torch" else "dynamic",
+            "group_size": _group_size(case.in_features) if format_name == "convrot_int8" else None,
             "bias": case.bias,
         },
     )
@@ -285,7 +217,7 @@ def _ffn(case: FFNCase, device: torch.device, format_name: WeightFormat) -> Oper
             "fp64_ffn_from_original_weights",
             sampled.numel(),
             actual.numel(),
-            0.35 if "nvfp4" in format_name else 0.1,
+            0.1,
             comparisons,
         )
 
@@ -296,11 +228,9 @@ def _ffn(case: FFNCase, device: torch.device, format_name: WeightFormat) -> Oper
             "format": format_name,
             "activation": case.activation,
             "activation_scaling": None if format_name == "torch" else "dynamic",
-            "source_group_size": _group_size(case.width)
-            if format_name.startswith("convrot")
-            else None,
+            "source_group_size": _group_size(case.width) if format_name == "convrot_int8" else None,
             "down_group_size": _group_size(case.intermediate)
-            if format_name.startswith("convrot")
+            if format_name == "convrot_int8"
             else None,
             "bias": False,
         },
@@ -436,7 +366,7 @@ def implementations(
             Implementation(
                 name, partial(_conv3d, case, device, name), _support(name, device, convolution=True)
             )
-            for name in ("torch", "convrot_int8")
+            for name in _FORMATS
         ]
     if isinstance(case, FFNCase):
         return [
@@ -445,5 +375,5 @@ def implementations(
         ]
     return [
         Implementation(name, partial(_linear, case, device, name), _support(name, device))
-        for name in _LINEAR_FORMATS
+        for name in _FORMATS
     ]

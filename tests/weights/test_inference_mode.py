@@ -9,9 +9,7 @@ import pytest
 import torch
 
 from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
-from piper_kernels.weights.convrot.nvfp4 import ConvRotNVFP4Tensor
 from piper_kernels.weights.convrot.trellis import ConvRotTrellisTensor
-from piper_kernels.weights.nvfp4 import PiperNVFP4Tensor
 
 _GRAD_MODES = [
     pytest.param(torch.no_grad, id="no_grad"),
@@ -19,9 +17,7 @@ _GRAD_MODES = [
 ]
 
 
-@pytest.fixture(
-    params=[ConvRotInt8Tensor, ConvRotTrellisTensor, PiperNVFP4Tensor, ConvRotNVFP4Tensor]
-)
+@pytest.fixture(params=[ConvRotInt8Tensor, ConvRotTrellisTensor])
 def weight(request):
     torch.manual_seed(163)
     cls = request.param
@@ -35,7 +31,7 @@ def weight(request):
             logical_dtype=torch.bfloat16,
         )
     source = torch.randn(32, 64, dtype=torch.bfloat16)
-    return cls.from_hp(source, **({} if cls is PiperNVFP4Tensor else {"group_size": 64}))
+    return cls.from_hp(source, group_size=64)
 
 
 @pytest.mark.parametrize("grad_mode", _GRAD_MODES)
@@ -112,8 +108,6 @@ def test_view_of_weight_created_outside_inference_mode_matches_no_grad(weight, v
 
 
 def test_matmul_with_transposed_weight_matches_no_grad(weight):
-    if isinstance(weight, ConvRotNVFP4Tensor):
-        pytest.skip("ConvRot NVFP4 linear requires SM120 operands")
     torch.manual_seed(164)
     activation = torch.randn(3, 64, dtype=torch.bfloat16)
     with torch.no_grad():

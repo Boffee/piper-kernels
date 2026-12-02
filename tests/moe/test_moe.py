@@ -17,11 +17,9 @@ from _accelerators import (
     exact_sm120_available,
     forbid_triton_driver,
     mock_cuda_target,
-    mock_rocm_target,
     rocm_fences_only_lds,
     sm80_plus_available,
     trellis_moe_available,
-    w4a16_nvfp4_available,
 )
 from _nvidia_resources import capture_cuda_spill_stores
 from torch._dynamo.testing import CompileCounter
@@ -32,7 +30,6 @@ from triton.compiler.compiler import LazyDict
 
 from piper_kernels import compile_options
 from piper_kernels.linear.convrot import convrot_int8_linear
-from piper_kernels.linear.nvfp4 import reference as nvfp4_ref
 from piper_kernels.moe import (
     MoEActivation,
     MoEWeights,
@@ -44,15 +41,9 @@ from piper_kernels.moe import reference as moe_reference
 from piper_kernels.moe import triton as moe_triton
 from piper_kernels.trellis import resolve_block_size, resolve_layout
 from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
-from piper_kernels.weights.convrot.nvfp4 import ConvRotNVFP4Tensor
 from piper_kernels.weights.convrot.trellis import ConvRotTrellisTensor
-from piper_kernels.weights.nvfp4 import PiperNVFP4Tensor
 
 MoEFormat = Literal[
-    "nvfp4",
-    "convrot_nvfp4",
-    "nvfp4_w4a16",
-    "convrot_nvfp4_w4a16",
     "convrot_int8",
     "convrot_trellis",
 ]
@@ -60,7 +51,6 @@ TrellisLayoutKind = Literal["uniform", "var2d", "var1d"]
 ActivationKind = MoEActivation
 
 _TRELLIS_MOE_GPU_AVAILABLE = trellis_moe_available()
-_NVFP4_MOE_GPU_AVAILABLE = w4a16_nvfp4_available()
 _INT8_MOE_GPU_AVAILABLE = _TRELLIS_MOE_GPU_AVAILABLE and (
     torch.version.hip is not None or torch.cuda.get_device_capability()[0] >= 8
 )
@@ -368,7 +358,7 @@ def _make_moe_weights(  # noqa: PLR0913 - test fixture mirrors MoEWeights fields
     intermediate_size: int,
     *,
     weight_format: MoEFormat,
-    group_size: int = 0,
+    group_size: int = 64,
     activation_fn: ActivationKind = "swiglu",
     up_first: bool = False,
     dtype: torch.dtype = torch.bfloat16,
@@ -412,9 +402,6 @@ def _make_moe_weights(  # noqa: PLR0913 - test fixture mirrors MoEWeights fields
     )
 
 
-_UNSET_ACT_QUANT = object()
-
-
 def _reference_for_weights(
     x: torch.Tensor,
     weights: MoEWeights,
@@ -425,16 +412,12 @@ def _reference_for_weights(
     prepared_input: PreparedInput | None = None,
     out: torch.Tensor | None = None,
     accumulate: bool = False,
-    act_quant: str | object | None = _UNSET_ACT_QUANT,
 ) -> torch.Tensor:
     prepared_data = None if prepared_input is None else prepared_input.data.cpu()
     prepared_scale = (
         None
         if (prepared_input is None or prepared_input.scale is None)
         else prepared_input.scale.cpu()
-    )
-    resolved_act_quant = (
-        weights.act_quant if act_quant is _UNSET_ACT_QUANT else act_quant  # type: ignore[assignment]
     )
     return moe_reference.moe_ffn_reference(
         x.cpu(),
@@ -444,8 +427,6 @@ def _reference_for_weights(
         weights.gate_up_scale.cpu(),
         weights.down_qdata.cpu(),
         weights.down_scale.cpu(),
-        None if weights.gate_up_global_scale is None else weights.gate_up_global_scale.cpu(),
-        None if weights.down_global_scale is None else weights.down_global_scale.cpu(),
         None if expert_to_slot is None else expert_to_slot.cpu(),
         prepared_data,
         prepared_scale,
@@ -454,7 +435,6 @@ def _reference_for_weights(
         group_size=weights.group_size,
         activation_fn=weights.activation_fn,
         up_first=weights.up_first,
-        high_first=weights.high_first,
         gate_up_block_scales=(
             None if weights.gate_up_block_scales is None else weights.gate_up_block_scales.cpu()
         ),
@@ -475,37 +455,8 @@ def _reference_for_weights(
         ),
         gate_up_block_size=weights.gate_up_block_size,
         down_block_size=weights.down_block_size,
-        act_quant=resolved_act_quant,  # type: ignore[arg-type]
         gate_bound=weights.gate_bound,
         up_bound=weights.up_bound,
-    )
-
-
-def _oracle_nvfp4_tensor(
-    weights: MoEWeights,
-    qdata: torch.Tensor,
-    scale: torch.Tensor,
-    global_scale: torch.Tensor | None,
-) -> PiperNVFP4Tensor:
-    if weights.group_size > 0:
-        return ConvRotNVFP4Tensor(
-            qdata,
-            scale,
-            16,
-            weights.logical_dtype,
-            weights.group_size,
-            per_tensor_scale=global_scale,
-            is_swizzled_scales=True,
-            high_first=weights.high_first,
-        )
-    return PiperNVFP4Tensor(
-        qdata,
-        scale,
-        16,
-        weights.logical_dtype,
-        per_tensor_scale=global_scale,
-        is_swizzled_scales=True,
-        high_first=weights.high_first,
     )
 
 
@@ -552,7 +503,7 @@ def _oracle_slot_output(
             ),
         )
         mid = F.linear(x_row.float(), up_t.dequantize(torch.float32))
-    elif weights.weight_format == "convrot_int8":
+    else:
         up_w = ConvRotInt8Tensor.from_quantized(
             weights.gate_up_qdata[slot].cpu(),
             weights.gate_up_scale[slot].cpu(),
@@ -566,38 +517,6 @@ def _oracle_slot_output(
             logical_dtype=torch.float32,
         )
         mid = F.linear(x_row, up_w).float()
-    else:
-        up_gs = (
-            None
-            if weights.gate_up_global_scale is None
-            else weights.gate_up_global_scale[slot].cpu()
-        )
-        down_gs = (
-            None if weights.down_global_scale is None else weights.down_global_scale[slot].cpu()
-        )
-        if weights.act_quant == "dynamic":
-            mid = nvfp4_ref.linear(
-                x_row,
-                weights.gate_up_qdata[slot].cpu(),
-                weights.gate_up_scale[slot].cpu(),
-                up_gs,
-                None,
-                None,
-                dynamic_activation_scale=True,
-                high_first=weights.high_first,
-                group_size=weights.group_size,
-            ).float()
-        else:
-            up_t = _oracle_nvfp4_tensor(
-                weights,
-                weights.gate_up_qdata[slot].cpu(),
-                weights.gate_up_scale[slot].cpu(),
-                up_gs,
-            )
-            down_t = _oracle_nvfp4_tensor(
-                weights, weights.down_qdata[slot].cpu(), weights.down_scale[slot].cpu(), down_gs
-            )
-            mid = F.linear(x_row.float(), up_t.dequantize(torch.float32))
     if moe_reference.is_gated_activation(weights.activation_fn):
         first, second = mid.chunk(2, dim=-1)
         up, gate = (first, second) if weights.up_first else (second, first)
@@ -610,18 +529,6 @@ def _oracle_slot_output(
         activated = F.gelu(mid, approximate="tanh")
     if weights.weight_format == "convrot_int8":
         return F.linear(activated, down_w)[0]
-    if weights.act_quant == "dynamic":
-        return nvfp4_ref.linear(
-            activated,
-            weights.down_qdata[slot].cpu(),
-            weights.down_scale[slot].cpu(),
-            down_gs,
-            None,
-            None,
-            dynamic_activation_scale=True,
-            high_first=weights.high_first,
-            group_size=weights.group_size,
-        )[0]
     activated_q = activated.to(weights.logical_dtype)
     return F.linear(activated_q.float(), down_t.dequantize(torch.float32))[0]
 
@@ -636,7 +543,7 @@ def _independent_moe_oracle(
     out: torch.Tensor | None = None,
     accumulate: bool = False,
 ) -> torch.Tensor:
-    """Compose public ConvRot/NVFP4 per-expert projections independently from moe.reference."""
+    """Compose public ConvRot per-expert projections independently from moe.reference."""
     x_cpu = x.detach().cpu()
     ids_cpu = topk_ids.detach().cpu()
     wts_cpu = topk_weights.detach().cpu()
@@ -684,19 +591,6 @@ def _assert_matches_reference(
     expected_dev = expected.to(actual.device)
     assert actual.dtype is dtype
     assert torch.isfinite(actual).all()
-    if weight_format in ("nvfp4", "convrot_nvfp4"):
-        row_actual = actual.float().reshape(-1, actual.shape[-1])
-        row_expected = expected_dev.float().reshape(-1, expected_dev.shape[-1])
-        denom = row_expected.norm(dim=-1).clamp_min(1e-6)
-        row_rel = (row_actual - row_expected).norm(dim=-1) / denom
-        tight_tol = 2e-3 if dtype is torch.float32 else 2.5e-2
-        overall_rel = (row_actual - row_expected).norm() / row_expected.norm().clamp_min(1e-6)
-        if row_rel.shape[0] <= 2:
-            assert float(row_rel.max()) < tight_tol
-        else:
-            assert float(row_rel.median()) < tight_tol
-        assert float(overall_rel) < 0.08
-        return
     if weight_format == "convrot_int8":
         denom = expected_dev.float().norm().clamp_min(1e-6)
         rel_l2 = (actual.float() - expected_dev.float()).norm() / denom
@@ -753,154 +647,43 @@ def _assert_clean_amd_compile(
 
 
 def test_from_hp_and_from_quantized_zero_copy_slab() -> None:
-    for weight_format, group_size in (
-        ("nvfp4", 0),
-        ("convrot_nvfp4", 64),
-        ("nvfp4_w4a16", 0),
-        ("convrot_nvfp4_w4a16", 64),
-        ("convrot_int8", 64),
-    ):
-        weights = _make_moe_weights(
-            4,
-            128,
-            192,
-            weight_format=weight_format,  # type: ignore[arg-type]
-            group_size=group_size,
-            dtype=torch.bfloat16,
-            seed=10 + group_size,
-        )
-        assert weights.weight_format == weight_format
-        assert weights.act_quant == (
-            "dynamic" if weight_format in ("nvfp4", "convrot_nvfp4") else None
-        )
-        assert weights.num_slots == 4
-        assert weights.hidden_size == 128
-        assert weights.intermediate_size == 192
-
-        up_scale = (
-            weights.gate_up_scale.unsqueeze(-1)
-            if weight_format == "convrot_int8"
-            else weights.gate_up_scale
-        )
-        down_scale = (
-            weights.down_scale.unsqueeze(-1)
-            if weight_format == "convrot_int8"
-            else weights.down_scale
-        )
-        up_gs = (
-            None
-            if weights.gate_up_global_scale is None
-            else weights.gate_up_global_scale.unsqueeze(-1)
-        )
-        down_gs = (
-            None if weights.down_global_scale is None else weights.down_global_scale.unsqueeze(-1)
-        )
-        wrapped = MoEWeights.from_quantized(
-            weights.gate_up_qdata,
-            up_scale,
-            weights.down_qdata,
-            down_scale,
-            logical_dtype=weights.logical_dtype,
-            gate_up_global_scale=up_gs,
-            down_global_scale=down_gs,
-            group_size=weights.group_size,
-            activation_fn=weights.activation_fn,
-            up_first=weights.up_first,
-            high_first=weights.high_first,
-            act_quant=weights.act_quant,
-        )
-        assert wrapped.weight_format == weight_format
-        assert wrapped.gate_up_qdata.data_ptr() == weights.gate_up_qdata.data_ptr()
-        assert wrapped.gate_up_scale.data_ptr() == weights.gate_up_scale.data_ptr()
-        assert wrapped.down_qdata.data_ptr() == weights.down_qdata.data_ptr()
-        assert wrapped.down_scale.data_ptr() == weights.down_scale.data_ptr()
-        if weights.gate_up_global_scale is not None:
-            assert wrapped.gate_up_global_scale is not None
-            assert (
-                wrapped.gate_up_global_scale.data_ptr() == weights.gate_up_global_scale.data_ptr()
-            )
-            wrapped_3d = MoEWeights.from_quantized(
-                weights.gate_up_qdata,
-                up_scale,
-                weights.down_qdata,
-                down_scale,
-                logical_dtype=weights.logical_dtype,
-                gate_up_global_scale=up_gs.unsqueeze(-1),  # type: ignore[union-attr]
-                down_global_scale=down_gs.unsqueeze(-1),  # type: ignore[union-attr]
-                group_size=weights.group_size,
-                activation_fn=weights.activation_fn,
-                up_first=weights.up_first,
-                high_first=weights.high_first,
-                act_quant=weights.act_quant,
-            )
-            assert wrapped_3d.gate_up_global_scale is not None
-            assert (
-                wrapped_3d.gate_up_global_scale.data_ptr()
-                == weights.gate_up_global_scale.data_ptr()
-            )
-
-
-def test_nvfp4_w4a4_format_and_act_quant_validation_errors() -> None:
-    up_hp, down_hp = _make_dense_weights(2, 128, 128, dtype=torch.bfloat16, seed=19)
-    with pytest.raises(ValueError, match="group_size=0"):
-        MoEWeights.from_hp(up_hp, down_hp, weight_format="nvfp4", group_size=64)
-    with pytest.raises(ValueError, match="group_size=0"):
-        MoEWeights.from_hp(up_hp, down_hp, weight_format="nvfp4_w4a16", group_size=64)
-    with pytest.raises(ValueError, match="group_size in"):
-        MoEWeights.from_hp(up_hp, down_hp, weight_format="convrot_nvfp4", group_size=0)
-    with pytest.raises(ValueError, match="group_size in"):
-        MoEWeights.from_hp(up_hp, down_hp, weight_format="convrot_nvfp4_w4a16", group_size=0)
-
     weights = _make_moe_weights(
-        3, 128, 128, weight_format="convrot_int8", group_size=64, dtype=torch.bfloat16, seed=21
+        4,
+        128,
+        192,
+        weight_format="convrot_int8",
+        group_size=64,
+        dtype=torch.bfloat16,
+        seed=74,
     )
-    nvfp4_weights = _make_moe_weights(
-        3, 128, 128, weight_format="convrot_nvfp4_w4a16", group_size=64, dtype=torch.float16
+    assert weights.weight_format == "convrot_int8"
+    assert weights.num_slots == 4
+    assert weights.hidden_size == 128
+    assert weights.intermediate_size == 192
+
+    wrapped = MoEWeights.from_quantized(
+        weights.gate_up_qdata,
+        weights.gate_up_scale.unsqueeze(-1),
+        weights.down_qdata,
+        weights.down_scale.unsqueeze(-1),
+        logical_dtype=weights.logical_dtype,
+        group_size=weights.group_size,
+        activation_fn=weights.activation_fn,
+        up_first=weights.up_first,
     )
-    for bad_aq in ("static", 123):
-        with pytest.raises(ValueError, match="act_quant"):
-            MoEWeights.from_quantized(
-                nvfp4_weights.gate_up_qdata,
-                nvfp4_weights.gate_up_scale,
-                nvfp4_weights.down_qdata,
-                nvfp4_weights.down_scale,
-                logical_dtype=nvfp4_weights.logical_dtype,
-                group_size=nvfp4_weights.group_size,
-                act_quant=bad_aq,  # type: ignore[arg-type]
-            )
-    with pytest.raises(ValueError, match="act_quant"):
-        MoEWeights.from_quantized(
-            weights.gate_up_qdata,
-            weights.gate_up_scale,
-            weights.down_qdata,
-            weights.down_scale,
-            logical_dtype=weights.logical_dtype,
-            group_size=weights.group_size,
-            act_quant="dynamic",
-        )
-    trellis_w = _make_trellis_moe_weights(2, 128, 128, group_size=64, dtype=torch.bfloat16, seed=23)
-    with pytest.raises(ValueError, match="act_quant"):
-        MoEWeights.from_quantized(
-            trellis_w.gate_up_qdata,
-            trellis_w.gate_up_scale,
-            trellis_w.down_qdata,
-            trellis_w.down_scale,
-            logical_dtype=trellis_w.logical_dtype,
-            group_size=trellis_w.group_size,
-            gate_up_block_scales=trellis_w.gate_up_block_scales,
-            down_block_scales=trellis_w.down_block_scales,
-            gate_up_block_size=trellis_w.gate_up_block_size,
-            down_block_size=trellis_w.down_block_size,
-            act_quant="dynamic",
-        )
+    assert wrapped.weight_format == "convrot_int8"
+    assert wrapped.gate_up_qdata.data_ptr() == weights.gate_up_qdata.data_ptr()
+    assert wrapped.gate_up_scale.data_ptr() == weights.gate_up_scale.data_ptr()
+    assert wrapped.down_qdata.data_ptr() == weights.down_qdata.data_ptr()
+    assert wrapped.down_scale.data_ptr() == weights.down_scale.data_ptr()
 
 
 def test_validation_errors_leave_caller_out_untouched() -> None:
     weights = _make_moe_weights(
         3, 128, 128, weight_format="convrot_int8", group_size=64, dtype=torch.bfloat16, seed=21
     )
-    nvfp4_weights = _make_moe_weights(
-        3, 128, 128, weight_format="convrot_nvfp4_w4a16", group_size=64, dtype=torch.float16
+    trellis_weights = _make_trellis_moe_weights(
+        3, 128, 128, group_size=64, dtype=torch.float16, seed=22
     )
     x = torch.randn((1, 128), dtype=torch.bfloat16)
     topk_ids = torch.tensor([[0, 1]], dtype=torch.int64)
@@ -976,7 +759,7 @@ def test_validation_errors_leave_caller_out_untouched() -> None:
     with pytest.raises(ValueError, match="prepared_input"):
         moe_ffn(
             x_fp16,
-            nvfp4_weights,
+            trellis_weights,
             topk_ids,
             topk_weights.to(torch.float16),
             prepared_input=bad_fp16_prep,
@@ -1004,7 +787,7 @@ def test_validation_errors_leave_caller_out_untouched() -> None:
         with pytest.raises(RuntimeError, match="autograd"):
             moe_ffn(
                 x_fp16,
-                nvfp4_weights,
+                trellis_weights,
                 topk_ids,
                 topk_weights.to(torch.float16),
                 prepared_input=PreparedInput(
@@ -1069,10 +852,6 @@ def test_rejected_inplace_calls_preserve_out_version() -> None:
 @pytest.mark.parametrize(
     ("weight_format", "group_size"),
     [
-        ("nvfp4", 0),
-        ("convrot_nvfp4", 64),
-        ("nvfp4_w4a16", 0),
-        ("convrot_nvfp4_w4a16", 64),
         ("convrot_int8", 64),
         ("convrot_trellis", 64),
     ],
@@ -1126,7 +905,7 @@ def test_cpu_parity_formats_activations_and_gate_order(
         torch.testing.assert_close(out_fp32_route, oracle_fp32_route, rtol=1e-2, atol=1.0)
 
 
-def test_cpu_up_first_symmetry_and_high_first_parity() -> None:
+def test_cpu_up_first_symmetry() -> None:
     up_hp, down_hp = _make_dense_weights(2, 128, 128, dtype=torch.float32, seed=55)
     gate_half, up_half = up_hp.chunk(2, dim=1)
     swapped_hp = torch.cat([up_half, gate_half], dim=1).contiguous()
@@ -1143,25 +922,10 @@ def test_cpu_up_first_symmetry_and_high_first_parity() -> None:
     out_up_first = moe_ffn(x, w_up_first, topk_ids, topk_weights)
     torch.testing.assert_close(out_gate_first, out_up_first, rtol=1e-5, atol=1e-5)
 
-    hf_up_hp, hf_down_hp = _make_dense_weights(2, 128, 128, dtype=torch.float16, seed=56)
-    w_high_first = MoEWeights.from_hp(
-        hf_up_hp,
-        hf_down_hp,
-        weight_format="convrot_nvfp4_w4a16",
-        group_size=64,
-        high_first=True,
-    )
-    x16 = torch.randn((1, 128), dtype=torch.float16)
-    actual_hf = moe_ffn(x16, w_high_first, topk_ids, topk_weights.to(torch.float16))
-    expected_hf = _reference_for_weights(
-        x16, w_high_first, topk_ids, topk_weights.to(torch.float16)
-    )
-    assert torch.equal(actual_hf, expected_hf)
-
 
 def test_cpu_slot_indirection_misses_accumulate_and_strided_out() -> None:
     weights = _make_moe_weights(
-        4, 128, 128, weight_format="nvfp4_w4a16", dtype=torch.float32, seed=71
+        4, 128, 128, weight_format="convrot_int8", group_size=64, dtype=torch.float32, seed=71
     )
     x = torch.randn((1, 128), dtype=torch.float32)
     expert_to_slot = torch.tensor([2, -1, 0, -1, 3, -1], dtype=torch.int32)
@@ -1224,10 +988,6 @@ def test_cpu_slot_indirection_misses_accumulate_and_strided_out() -> None:
 @pytest.mark.parametrize(
     ("weight_format", "group_size"),
     [
-        ("nvfp4", 0),
-        ("convrot_nvfp4", 64),
-        ("nvfp4_w4a16", 0),
-        ("convrot_nvfp4_w4a16", 64),
         ("convrot_int8", 64),
         ("convrot_trellis", 64),
     ],
@@ -1385,9 +1145,8 @@ def test_cpu_empty_meta_and_multi_row() -> None:
 
 def test_cpu_noncontiguous_inputs_and_overlapping_out() -> None:
     for weight_format, group_size in (
-        ("nvfp4_w4a16", 0),
-        ("convrot_nvfp4_w4a16", 64),
         ("convrot_int8", 64),
+        ("convrot_trellis", 64),
     ):
         torch.manual_seed(115 + group_size)
         weights = _make_moe_weights(
@@ -1416,21 +1175,23 @@ def test_cpu_noncontiguous_inputs_and_overlapping_out() -> None:
         assert torch.equal(out_3d, _reference_for_weights(x_3d_t, weights, ids_3d, wts_3d))
 
     # Reject overlapping output rows before mutation.
-    w_nv = _make_moe_weights(2, 64, 64, weight_format="nvfp4_w4a16", dtype=torch.float32, seed=120)
+    w_overlap = _make_moe_weights(
+        2, 64, 64, weight_format="convrot_int8", group_size=64, dtype=torch.float32, seed=120
+    )
     x3 = torch.randn((3, 64), dtype=torch.float32)
     ids3 = torch.tensor([[0, 1], [1, 0], [0, 0]], dtype=torch.int64)
     wts3 = torch.tensor([[0.5, 0.5], [0.2, 0.8], [0.9, 0.1]], dtype=torch.float32)
 
     expand_backing = torch.full((1, 64), 3.25, dtype=torch.float32)
     with pytest.raises(ValueError, match="overlap"):
-        moe_ffn(x3, w_nv, ids3, wts3, out=expand_backing.expand(3, 64), accumulate=False)
+        moe_ffn(x3, w_overlap, ids3, wts3, out=expand_backing.expand(3, 64), accumulate=False)
     assert torch.equal(expand_backing, torch.full((1, 64), 3.25, dtype=torch.float32))
 
     half_stride_backing = torch.full((4, 64), 2.5, dtype=torch.float32)
     with pytest.raises(ValueError, match="overlap"):
         moe_ffn(
             x3,
-            w_nv,
+            w_overlap,
             ids3,
             wts3,
             out=torch.as_strided(half_stride_backing, (3, 64), (32, 1)),
@@ -1440,7 +1201,7 @@ def test_cpu_noncontiguous_inputs_and_overlapping_out() -> None:
 
 
 def test_cpu_aliasing_guards() -> None:
-    w_nv = _make_moe_weights(2, 64, 64, weight_format="nvfp4_w4a16", dtype=torch.float32, seed=122)
+    w_tr = _make_trellis_moe_weights(2, 64, 64, group_size=64, dtype=torch.float32, seed=122)
     ids3 = torch.tensor([[0, 1], [1, 0], [0, 0]], dtype=torch.int64)
     wts3 = torch.tensor([[0.5, 0.5], [0.2, 0.8], [0.9, 0.1]], dtype=torch.float32)
 
@@ -1448,46 +1209,44 @@ def test_cpu_aliasing_guards() -> None:
     buf = torch.randn((4, 64), dtype=torch.float32)
     x_shift = buf[:-1]
     out_shift = buf[1:]
-    expected_shift = _reference_for_weights(x_shift, w_nv, ids3, wts3)
-    moe_ffn(x_shift, w_nv, ids3, wts3, out=out_shift, accumulate=False)
+    expected_shift = _reference_for_weights(x_shift, w_tr, ids3, wts3)
+    moe_ffn(x_shift, w_tr, ids3, wts3, out=out_shift, accumulate=False)
     assert torch.equal(out_shift, expected_shift)
 
     buf_prep = torch.randn((4, 64), dtype=torch.float32)
     x_prep_shift = buf_prep[:-1]
-    prep_shift = prepare_input(x_prep_shift, w_nv)
+    prep_shift = prepare_input(x_prep_shift, w_tr)
     out_prep_shift = buf_prep[1:]
     expected_prep_shift = _reference_for_weights(
-        x_prep_shift, w_nv, ids3, wts3, prepared_input=prep_shift
+        x_prep_shift, w_tr, ids3, wts3, prepared_input=prep_shift
     )
-    moe_ffn(x_prep_shift, w_nv, ids3, wts3, out=out_prep_shift, prepared_input=prep_shift)
+    moe_ffn(x_prep_shift, w_tr, ids3, wts3, out=out_prep_shift, prepared_input=prep_shift)
     assert torch.equal(out_prep_shift, expected_prep_shift)
 
     # out aliasing routing weights preserves routing reads.
     wts_alias_buf = torch.tensor([[0.6, 0.4] + [0.0] * 62], dtype=torch.float32)
     x1 = torch.randn((1, 64), dtype=torch.float32)
     ids1 = torch.tensor([[0, 1]], dtype=torch.int64)
-    expected_alias = _reference_for_weights(x1, w_nv, ids1, wts_alias_buf[:, :2].clone())
-    moe_ffn(x1, w_nv, ids1, wts_alias_buf[:, :2], out=wts_alias_buf, accumulate=False)
+    expected_alias = _reference_for_weights(x1, w_tr, ids1, wts_alias_buf[:, :2].clone())
+    moe_ffn(x1, w_tr, ids1, wts_alias_buf[:, :2], out=wts_alias_buf, accumulate=False)
     assert torch.equal(wts_alias_buf, expected_alias)
 
-    # Exact M=1 in-place out is input stays valid (including aliased dense PreparedInput).
+    # Exact M=1 in-place out is input stays valid (including with PreparedInput).
     x_inplace = x1.clone()
-    expected_m1_inplace = _reference_for_weights(x_inplace, w_nv, ids1, wts3[:1])
-    assert moe_ffn(x_inplace, w_nv, ids1, wts3[:1], out=x_inplace) is x_inplace
+    expected_m1_inplace = _reference_for_weights(x_inplace, w_tr, ids1, wts3[:1])
+    assert moe_ffn(x_inplace, w_tr, ids1, wts3[:1], out=x_inplace) is x_inplace
     assert torch.equal(x_inplace, expected_m1_inplace)
 
     x_alias_prep = x1.clone()
-    dense_router = torch.randn((2, 64), dtype=torch.float32)
-    aliased_dense_prep = prepare_input(x_alias_prep, dense_router)
-    assert aliased_dense_prep.data is x_alias_prep
+    prep_inplace = prepare_input(x_alias_prep, w_tr)
     assert (
         moe_ffn(
             x_alias_prep,
-            w_nv,
+            w_tr,
             ids1,
             wts3[:1],
             out=x_alias_prep,
-            prepared_input=aliased_dense_prep,
+            prepared_input=prep_inplace,
         )
         is x_alias_prep
     )
@@ -1518,9 +1277,16 @@ def test_cpu_aliasing_guards() -> None:
 
 
 def test_cpu_inference_mode_and_direct_custom_ops() -> None:
-    weights = _make_moe_weights(
-        2, 64, 64, weight_format="convrot_nvfp4_w4a16", group_size=16, dtype=torch.float16, seed=130
-    )
+    weights = _make_trellis_moe_weights(2, 64, 64, group_size=16, dtype=torch.float16, seed=130)
+    trellis_kwargs = {
+        "group_size": weights.group_size,
+        "activation_fn": weights.activation_fn,
+        "up_first": weights.up_first,
+        "gate_up_block_scales": weights.gate_up_block_scales,
+        "down_block_scales": weights.down_block_scales,
+        "gate_up_block_size": weights.gate_up_block_size,
+        "down_block_size": weights.down_block_size,
+    }
     x = torch.randn((1, 64), dtype=torch.float16)
     ids = torch.tensor([[0, 1]], dtype=torch.int64)
     wts = torch.tensor([[0.6, 0.4]], dtype=torch.float16)
@@ -1550,16 +1316,11 @@ def test_cpu_inference_mode_and_direct_custom_ops() -> None:
             weights.down_qdata,
             weights.down_scale,
             bad_out,
-            weights.gate_up_global_scale,
-            weights.down_global_scale,
-            group_size=weights.group_size,
-            activation_fn=weights.activation_fn,
-            up_first=weights.up_first,
-            high_first=weights.high_first,
+            **trellis_kwargs,
         )
     assert torch.equal(bad_out, torch.full((1, 5), 9.0, dtype=torch.float16))
 
-    # Dangling prepared_scale and NVFP4 non-None scale rejection.
+    # Dangling prepared_scale and non-INT8 non-None scale rejection.
     with torch.enable_grad(), pytest.raises(ValueError, match="scale must be None"):
         moe_ffn(
             x,
@@ -1585,10 +1346,8 @@ def test_cpu_inference_mode_and_direct_custom_ops() -> None:
             weights.gate_up_scale,
             weights.down_qdata,
             weights.down_scale,
-            weights.gate_up_global_scale,
-            weights.down_global_scale,
             prepared_scale=torch.ones((1,), dtype=torch.float32),
-            group_size=16,
+            **trellis_kwargs,
         )
 
     # Direct custom ops also enforce inference-only autograd guards.
@@ -1602,9 +1361,7 @@ def test_cpu_inference_mode_and_direct_custom_ops() -> None:
                 weights.gate_up_scale,
                 weights.down_qdata,
                 weights.down_scale,
-                weights.gate_up_global_scale,
-                weights.down_global_scale,
-                group_size=weights.group_size,
+                **trellis_kwargs,
             )
         grad_out = torch.ones_like(x, requires_grad=True)
         with pytest.raises(RuntimeError, match="gradients"):
@@ -1617,9 +1374,7 @@ def test_cpu_inference_mode_and_direct_custom_ops() -> None:
                 weights.down_qdata,
                 weights.down_scale,
                 grad_out,
-                weights.gate_up_global_scale,
-                weights.down_global_scale,
-                group_size=weights.group_size,
+                **trellis_kwargs,
             )
         assert torch.equal(grad_out, torch.ones_like(grad_out))
         assert grad_out._version == 0
@@ -1627,7 +1382,7 @@ def test_cpu_inference_mode_and_direct_custom_ops() -> None:
 
 def test_cpu_metadata_and_autocast_edge_cases() -> None:
     weights = _make_moe_weights(
-        2, 64, 64, weight_format="convrot_nvfp4_w4a16", group_size=16, dtype=torch.float16, seed=132
+        2, 64, 64, weight_format="convrot_int8", group_size=16, dtype=torch.float16, seed=132
     )
     x = torch.randn((1, 64), dtype=torch.float16)
     ids = torch.tensor([[0, 1]], dtype=torch.int64)
@@ -1656,35 +1411,23 @@ def test_cpu_metadata_and_autocast_edge_cases() -> None:
     )
 
     up_ok, down_ok = _make_dense_weights(1, 64, 64, dtype=torch.float16, seed=131)
-    with pytest.raises(TypeError, match="booleans"):
+    with pytest.raises(TypeError, match="boolean"):
         MoEWeights.from_hp(up_ok, down_ok, up_first=1)  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="strided"):
         MoEWeights.from_hp(up_ok.to_sparse(), down_ok)
 
-    # Post-rotation overflow in from_hp raises ValueError even with compute_per_tensor_scale=False.
+    # Post-rotation overflow in from_hp raises ValueError.
     sign16 = torch.tensor(
         [1, 1, 1, -1, 1, 1, 1, -1, 1, 1, 1, -1, -1, -1, -1, 1], dtype=torch.float32
     )
     up_overflow = sign16.repeat(1, 32, 1) * 1e38
     down_small = torch.ones((1, 16, 16), dtype=torch.float32) * 0.1
-    for fmt in ("convrot_int8", "convrot_nvfp4_w4a16"):
-        with pytest.raises(ValueError, match="non-finite"):
-            MoEWeights.from_hp(
-                up_overflow,
-                down_small,
-                weight_format=fmt,  # type: ignore[arg-type]
-                group_size=16,
-                compute_per_tensor_scale=False,
-            )
-    with pytest.raises(ValueError, match="non-finite"):
-        ConvRotNVFP4Tensor.from_hp(up_overflow[0], group_size=16, compute_per_tensor_scale=False)
     with pytest.raises(ValueError, match="non-finite"):
         MoEWeights.from_hp(
             up_overflow,
             down_small,
-            weight_format="convrot_nvfp4_w4a16",
+            weight_format="convrot_int8",
             group_size=16,
-            compute_per_tensor_scale=True,
         )
 
     # INT8 reduction width limit on meta device (K > 131_071 rejected).
@@ -1700,9 +1443,7 @@ def test_cpu_metadata_and_autocast_edge_cases() -> None:
 
 
 def test_cpu_autocast_and_bf16_rounding_parity() -> None:
-    weights = _make_moe_weights(
-        2, 64, 64, weight_format="convrot_nvfp4_w4a16", group_size=16, dtype=torch.float16, seed=132
-    )
+    weights = _make_trellis_moe_weights(2, 64, 64, group_size=16, dtype=torch.float16, seed=132)
     x = torch.randn((1, 64), dtype=torch.float16)
     ids = torch.tensor([[0, 1]], dtype=torch.int64)
     wts = torch.tensor([[0.6, 0.4]], dtype=torch.float16)
@@ -1725,12 +1466,11 @@ def test_cpu_autocast_and_bf16_rounding_parity() -> None:
         out_int8_ac = moe_ffn(x_ac, w_int8_ac, ids_ac, wts_ac, prepared_input=prep_int8_ac)
         assert torch.equal(out_int8_ac, moe_ffn(x_ac, w_int8_ac, ids_ac, wts_ac))
 
-    # BF16 ConvRot NVFP4 prepared vs unprepared parity on a rounding-sensitive group-16 vector.
-    w_bf16 = _make_moe_weights(
+    # BF16 ConvRot Trellis prepared vs unprepared parity on a rounding-sensitive group-16 vector.
+    w_bf16 = _make_trellis_moe_weights(
         2,
         16,
         16,
-        weight_format="convrot_nvfp4_w4a16",
         group_size=16,
         dtype=torch.bfloat16,
         seed=133,
@@ -1746,11 +1486,8 @@ def test_cpu_autocast_and_bf16_rounding_parity() -> None:
 
     # FakeTensorMode covers prepare_input and moe_ffn across supported formats.
     for fmt, gs in (
-        ("nvfp4", 0),
-        ("convrot_nvfp4", 64),
-        ("nvfp4_w4a16", 0),
-        ("convrot_nvfp4_w4a16", 64),
         ("convrot_int8", 64),
+        ("convrot_trellis", 64),
     ):
         w_fmt = _make_moe_weights(
             2,
@@ -1860,10 +1597,6 @@ res_int8 = moe_ffn(
 )
 assert res_int8 is out
 assert torch.isfinite(res_int8).all()
-
-nvfp4_weights = MoEWeights.from_hp(gate_up_hp, down_hp, weight_format="nvfp4_w4a16")
-res_nvfp4 = moe_ffn(x, nvfp4_weights, topk_ids, topk_weights, expert_to_slot=slot_map)
-assert torch.isfinite(res_nvfp4).all()
 """
     )
     cpu_result = subprocess.run(
@@ -1984,42 +1717,6 @@ def test_cpu_trellis_validation_and_empty_hp() -> None:
         seed=154,
     )
     # Storage and metadata validation errors.
-    with pytest.raises(ValueError, match="high_first"):
-        MoEWeights.from_quantized(
-            weights.gate_up_qdata,
-            weights.gate_up_scale,
-            weights.down_qdata,
-            weights.down_scale,
-            logical_dtype=torch.bfloat16,
-            group_size=64,
-            high_first=True,
-            gate_up_block_scales=weights.gate_up_block_scales,
-            down_block_scales=weights.down_block_scales,
-            gate_up_row_offsets=weights.gate_up_row_offsets,
-            down_row_offsets=weights.down_row_offsets,
-            gate_up_slot_offsets=weights.gate_up_slot_offsets,
-            down_slot_offsets=weights.down_slot_offsets,
-            gate_up_block_size=128,
-            down_block_size=128,
-        )
-    with pytest.raises(ValueError, match="global scales"):
-        MoEWeights.from_quantized(
-            weights.gate_up_qdata,
-            weights.gate_up_scale,
-            weights.down_qdata,
-            weights.down_scale,
-            logical_dtype=torch.bfloat16,
-            group_size=64,
-            gate_up_global_scale=torch.ones((2,), dtype=torch.float32),
-            gate_up_block_scales=weights.gate_up_block_scales,
-            down_block_scales=weights.down_block_scales,
-            gate_up_row_offsets=weights.gate_up_row_offsets,
-            down_row_offsets=weights.down_row_offsets,
-            gate_up_slot_offsets=weights.gate_up_slot_offsets,
-            down_slot_offsets=weights.down_slot_offsets,
-            gate_up_block_size=128,
-            down_block_size=128,
-        )
     with pytest.raises(ValueError, match="slot_offsets requires"):
         MoEWeights.from_quantized(
             weights.gate_up_qdata,
@@ -2353,89 +2050,26 @@ def test_cpu_trellis_prepared_waves_misses_and_meta() -> None:
     assert meta_out.shape == (2, 128)
 
 
-@pytest.mark.parametrize(
-    ("target", "weight_format", "group_size", "logical_dtype"),
-    [
-        (target, weight_format, group_size, logical_dtype)
-        for target in _NVIDIA_TARGETS
-        for weight_format, group_size, logical_dtype in (
-            ("nvfp4_w4a16", 0, torch.bfloat16),
-            ("convrot_nvfp4_w4a16", 64, torch.float16),
-            ("convrot_int8", 256, torch.bfloat16),
-        )
-        if weight_format == "convrot_int8" or target.arch // 10 == 12
-    ],
-)
+@pytest.mark.parametrize("target", _NVIDIA_TARGETS)
 @pytest.mark.parametrize(("split_k", "accumulate"), [(1, False), (2, True)])
 def test_offline_nvidia_compile_zero_spills(
     target: GPUTarget,
-    weight_format: MoEFormat,
-    group_size: int,
-    logical_dtype: torch.dtype,
     split_k: int,
     accumulate: bool,
 ) -> None:
     compiled = _compile_nvidia_and_assert_clean(
         target,
         check_int8_mma=True,
-        weight_format=weight_format,
-        logical_dtype=logical_dtype,
+        weight_format="convrot_int8",
+        logical_dtype=torch.bfloat16,
         hidden_size=5120,
         intermediate_size=2304,
-        group_size=group_size,
+        group_size=256,
         split_k=split_k,
         accumulate=accumulate,
     )
-    expected_prefix = "int8_matmul_" if weight_format == "convrot_int8" else "nvfp4_gemv_"
-    assert f"{expected_prefix}up" in compiled
-    assert f"{expected_prefix}down" in compiled
-    if weight_format != "convrot_int8":
-        for key in ("nvfp4_gemv_up", "nvfp4_gemv_down"):
-            ptx = compiled[key].asm["ptx"]
-            assert "cvt.rn.f16x2.e2m1x2" in ptx
-            assert "cvt.rn.bf16x2.e2m1x2" not in ptx
-            assert "ld.global.v4" in ptx or "cp.async.cg.shared.global" in ptx
-
-
-@pytest.mark.parametrize(
-    "target",
-    [
-        GPUTarget("cuda", 75, 32),
-        GPUTarget("cuda", 80, 32),
-        GPUTarget("cuda", 89, 32),
-        GPUTarget("cuda", 90, 32),
-        GPUTarget("cuda", 100, 32),
-        GPUTarget("hip", "gfx942", 64),
-        GPUTarget("hip", "gfx1201", 32),
-    ],
-)
-@pytest.mark.parametrize(
-    ("weight_format", "group_size"),
-    [
-        ("nvfp4", 0),
-        ("convrot_nvfp4", 64),
-        ("nvfp4_w4a16", 0),
-        ("convrot_nvfp4_w4a16", 64),
-    ],
-)
-@pytest.mark.parametrize("rows", [1, 8, 128])
-def test_offline_nvfp4_compile_rejects_unsupported_targets(
-    target: GPUTarget,
-    weight_format: MoEFormat,
-    group_size: int,
-    rows: int,
-) -> None:
-    with pytest.raises(ValueError, match="SM12x"):
-        moe_triton.compile_moe_kernels(
-            target,
-            weight_format=weight_format,
-            logical_dtype=torch.bfloat16,
-            rows=rows,
-            top_k=6,
-            hidden_size=1024,
-            intermediate_size=512,
-            group_size=group_size,
-        )
+    assert "int8_matmul_up" in compiled
+    assert "int8_matmul_down" in compiled
 
 
 def test_offline_compile_validation_and_sm120_routing() -> None:
@@ -2462,30 +2096,22 @@ def test_offline_compile_validation_and_sm120_routing() -> None:
             intermediate_size=64,
             group_size=64,
         )
-    with pytest.raises(ValueError, match="multiples of 16"):
-        moe_triton.compile_moe_kernels(
-            sm120,
-            weight_format="nvfp4_w4a16",
-            hidden_size=24,
-            intermediate_size=64,
-            group_size=0,
-        )
     with pytest.raises(ValueError, match="must be positive"):
         moe_triton.compile_moe_kernels(sm120, rows=0)
 
     for prefill_rows, prefill_top_k in ((17, 6), (16, 65)):
         routed = _compile_nvidia_and_assert_clean(sm120, rows=prefill_rows, top_k=prefill_top_k)
-        assert "nvfp4_grouped" in routed
+        assert "int8_grouped_up" in routed
         assert "bucket_count" in routed
 
     wide_sm120 = _compile_nvidia_and_assert_clean(sm120, rows=20000, top_k=6)
-    assert "nvfp4_grouped" in wide_sm120
+    assert "int8_grouped_up" in wide_sm120
 
     wide_chunk_sm120 = moe_triton.compile_moe_kernels(
         sm120,
-        weight_format="convrot_nvfp4_w4a16",
+        weight_format="convrot_int8",
         logical_dtype=torch.bfloat16,
-        rows=2048,
+        rows=4096,
         top_k=6,
         num_slots=512,
         hidden_size=8192,
@@ -2494,118 +2120,30 @@ def test_offline_compile_validation_and_sm120_routing() -> None:
     )
     small_chunk_sm120 = moe_triton.compile_moe_kernels(
         sm120,
-        weight_format="convrot_nvfp4_w4a16",
+        weight_format="convrot_int8",
         logical_dtype=torch.bfloat16,
-        rows=1365,
+        rows=2426,
         top_k=6,
         num_slots=512,
         hidden_size=8192,
         intermediate_size=4096,
         group_size=64,
     )
-    assert wide_chunk_sm120["nvfp4_grouped"].hash == small_chunk_sm120["nvfp4_grouped"].hash
+    assert wide_chunk_sm120["int8_grouped_up"].hash == small_chunk_sm120["int8_grouped_up"].hash
     assert wide_chunk_sm120["bucket_scatter"].hash == small_chunk_sm120["bucket_scatter"].hash
-
-    wide_w4a4_sm120 = moe_triton.compile_moe_kernels(
-        sm120,
-        weight_format="convrot_nvfp4",
-        logical_dtype=torch.bfloat16,
-        rows=4096,
-        top_k=6,
-        num_slots=128,
-        hidden_size=8192,
-        intermediate_size=4096,
-        group_size=64,
-    )
-    small_w4a4_sm120 = moe_triton.compile_moe_kernels(
-        sm120,
-        weight_format="convrot_nvfp4",
-        logical_dtype=torch.bfloat16,
-        rows=2550,
-        top_k=6,
-        num_slots=128,
-        hidden_size=8192,
-        intermediate_size=4096,
-        group_size=64,
-    )
-    assert (
-        wide_w4a4_sm120["nvfp4_w4a4_grouped_up"].hash
-        == small_w4a4_sm120["nvfp4_w4a4_grouped_up"].hash
-    )
-    assert (
-        wide_w4a4_sm120["nvfp4_w4a4_grouped_down"].hash
-        == small_w4a4_sm120["nvfp4_w4a4_grouped_down"].hash
-    )
-
-    m1_w4a4 = _compile_nvidia_and_assert_clean(
-        sm120,
-        weight_format="convrot_nvfp4",
-        group_size=64,
-        rows=1,
-        top_k=6,
-        hidden_size=512,
-        intermediate_size=512,
-    )
-    assert "nvfp4_gemv_up" in m1_w4a4
-    assert "bucket" not in m1_w4a4
-    batched_w4a4 = _compile_nvidia_and_assert_clean(
-        sm120,
-        weight_format="nvfp4",
-        group_size=0,
-        rows=8,
-        top_k=6,
-        hidden_size=512,
-        intermediate_size=512,
-    )
-    assert {"nvfp4_gemv_up", "nvfp4_gemv_down", "bucket"}.issubset(batched_w4a4)
 
     for smoke_rows in (1, 8, 128):
         smoke = _compile_nvidia_and_assert_clean(
             sm121,
-            weight_format="nvfp4_w4a16",
+            weight_format="convrot_int8",
             logical_dtype=torch.bfloat16,
             rows=smoke_rows,
             top_k=6,
             hidden_size=1024,
             intermediate_size=512,
-            group_size=0,
+            group_size=64,
         )
         assert smoke
-
-    # Asymmetric NVFP4 prefill widths compile distinct up/down packed_k alignment specializations.
-    asym_nvfp4 = _compile_nvidia_and_assert_clean(
-        sm120,
-        weight_format="nvfp4_w4a16",
-        logical_dtype=torch.bfloat16,
-        rows=64,
-        top_k=2,
-        hidden_size=48,
-        intermediate_size=64,
-        group_size=0,
-    )
-    sym48_nvfp4 = moe_triton.compile_moe_kernels(
-        sm120,
-        weight_format="nvfp4_w4a16",
-        logical_dtype=torch.bfloat16,
-        rows=64,
-        top_k=2,
-        hidden_size=48,
-        intermediate_size=48,
-        group_size=0,
-    )
-    sym64_nvfp4 = moe_triton.compile_moe_kernels(
-        sm120,
-        weight_format="nvfp4_w4a16",
-        logical_dtype=torch.bfloat16,
-        rows=64,
-        top_k=2,
-        hidden_size=64,
-        intermediate_size=64,
-        group_size=0,
-    )
-    assert asym_nvfp4["nvfp4_grouped_up"].hash == sym48_nvfp4["nvfp4_grouped"].hash
-    assert asym_nvfp4["nvfp4_grouped_down"].hash == sym64_nvfp4["nvfp4_grouped"].hash
-    assert asym_nvfp4["nvfp4_grouped_up"].hash != asym_nvfp4["nvfp4_grouped_down"].hash
 
     if sys.platform == "linux":
         gfx1201 = GPUTarget("hip", "gfx1201", 32)
@@ -2701,45 +2239,6 @@ def test_offline_amd_compile_matrix_and_fences(
 
 
 @pytest.mark.gpu
-@pytest.mark.skipif(not _NVFP4_MOE_GPU_AVAILABLE, reason="requires NVIDIA SM12x")
-@pytest.mark.parametrize(
-    ("weight_format", "group_size"), [("nvfp4_w4a16", 0), ("convrot_nvfp4_w4a16", 64)]
-)
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
-@pytest.mark.parametrize(
-    ("activation_fn", "up_first"),
-    [("swiglu", False), ("swiglu", True), ("gelu_tanh", False)],
-)
-def test_gpu_moe_matches_reference_nvfp4(
-    weight_format: MoEFormat,
-    group_size: int,
-    dtype: torch.dtype,
-    activation_fn: ActivationKind,
-    up_first: bool,
-) -> None:
-    torch.manual_seed(200 + group_size + int(up_first))
-    weights = _make_moe_weights(
-        4,
-        256,
-        256,
-        weight_format=weight_format,
-        group_size=group_size,
-        activation_fn=activation_fn,
-        up_first=up_first,
-        dtype=dtype,
-        device="cuda",
-        seed=210 + group_size,
-    )
-    x = torch.randn((1, 256), device="cuda", dtype=dtype)
-    topk_ids = torch.tensor([[3, 0, 2]], device="cuda", dtype=torch.int64)
-    topk_weights = torch.tensor([[0.5, 0.3, 0.2]], device="cuda", dtype=dtype)
-
-    actual = moe_ffn(x, weights, topk_ids, topk_weights)
-    expected = _reference_for_weights(x, weights, topk_ids, topk_weights)
-    _assert_matches_reference(actual, expected, weight_format=weight_format, dtype=dtype)
-
-
-@pytest.mark.gpu
 @pytest.mark.skipif(
     not _INT8_MOE_GPU_AVAILABLE,
     reason="requires supported ConvRot INT8 GPU target (ROCm or NVIDIA SM80+)",
@@ -2778,86 +2277,55 @@ def test_gpu_moe_matches_reference_int8(
 
 @pytest.mark.gpu
 @pytest.mark.skipif(
-    not (_NVFP4_MOE_GPU_AVAILABLE or _INT8_MOE_GPU_AVAILABLE),
-    reason="requires NVIDIA SM12x or supported ConvRot INT8 GPU target",
+    not _INT8_MOE_GPU_AVAILABLE,
+    reason="requires supported ConvRot INT8 GPU target (ROCm or NVIDIA SM80+)",
 )
 def test_gpu_moe_tails_splitk_multirow_and_deepseek_anchor() -> None:
     # 1. Mid-tile up_first=False + unaligned block_k tails (I=80 g=16 and I=192 g=64)
-    if _INT8_MOE_GPU_AVAILABLE:
-        for hidden_size, intermediate_size, group_size in ((128, 80, 16), (256, 192, 64)):
-            w_int8 = _make_moe_weights(
-                2,
-                hidden_size,
-                intermediate_size,
-                weight_format="convrot_int8",
-                group_size=group_size,
-                up_first=False,
-                dtype=torch.bfloat16,
-                device="cuda",
-                seed=300 + intermediate_size,
-            )
-            x = torch.randn((1, hidden_size), device="cuda", dtype=torch.bfloat16)
-            ids = torch.tensor([[1, 0]], device="cuda", dtype=torch.int64)
-            wts = torch.tensor([[0.6, 0.4]], device="cuda", dtype=torch.bfloat16)
-            _assert_matches_reference(
-                moe_ffn(x, w_int8, ids, wts),
-                _reference_for_weights(x, w_int8, ids, wts),
-                weight_format="convrot_int8",
-                dtype=torch.bfloat16,
-            )
-
-    # 2. high_first=True and compute_per_tensor_scale=False
-    if _NVFP4_MOE_GPU_AVAILABLE:
-        for high_first, two_level in ((True, True), (False, False)):
-            hf_up, hf_down = _make_dense_weights(
-                2, 256, 256, dtype=torch.float16, device="cuda", seed=310 + int(high_first)
-            )
-            w_nvfp4 = MoEWeights.from_hp(
-                hf_up,
-                hf_down,
-                weight_format="convrot_nvfp4_w4a16",
-                group_size=64,
-                high_first=high_first,
-                compute_per_tensor_scale=two_level,
-            )
-            x16 = torch.randn((1, 256), device="cuda", dtype=torch.float16)
-            ids = torch.tensor([[0, 1]], device="cuda", dtype=torch.int64)
-            wts = torch.tensor([[0.55, 0.45]], device="cuda", dtype=torch.float16)
-            _assert_matches_reference(
-                moe_ffn(x16, w_nvfp4, ids, wts),
-                _reference_for_weights(x16, w_nvfp4, ids, wts),
-                weight_format="convrot_nvfp4_w4a16",
-                dtype=torch.float16,
-            )
-
-    # 3. Narrow Split-K + M=2 multi-row across NVFP4 and INT8
-    narrow_formats: list[tuple[MoEFormat, int]] = []
-    if _NVFP4_MOE_GPU_AVAILABLE:
-        narrow_formats.append(("nvfp4_w4a16", 0))
-    if _INT8_MOE_GPU_AVAILABLE:
-        narrow_formats.append(("convrot_int8", 256))
-    for weight_format, group_size in narrow_formats:
-        w_narrow = _make_moe_weights(
+    for hidden_size, intermediate_size, group_size in ((128, 80, 16), (256, 192, 64)):
+        w_int8 = _make_moe_weights(
             2,
-            4096,
-            256,
-            weight_format=weight_format,
+            hidden_size,
+            intermediate_size,
+            weight_format="convrot_int8",
             group_size=group_size,
+            up_first=False,
             dtype=torch.bfloat16,
             device="cuda",
-            seed=320 + group_size,
+            seed=300 + intermediate_size,
         )
-        x2 = torch.randn((2, 4096), device="cuda", dtype=torch.bfloat16)
-        ids2 = torch.tensor([[0, 1], [1, 0]], device="cuda", dtype=torch.int64)
-        wts2 = torch.tensor([[0.7, 0.3], [0.2, 0.8]], device="cuda", dtype=torch.bfloat16)
+        x = torch.randn((1, hidden_size), device="cuda", dtype=torch.bfloat16)
+        ids = torch.tensor([[1, 0]], device="cuda", dtype=torch.int64)
+        wts = torch.tensor([[0.6, 0.4]], device="cuda", dtype=torch.bfloat16)
         _assert_matches_reference(
-            moe_ffn(x2, w_narrow, ids2, wts2),
-            _reference_for_weights(x2, w_narrow, ids2, wts2),
-            weight_format=weight_format,
+            moe_ffn(x, w_int8, ids, wts),
+            _reference_for_weights(x, w_int8, ids, wts),
+            weight_format="convrot_int8",
             dtype=torch.bfloat16,
         )
 
-    # 4. DeepSeek anchor decode shape H=5120, I=2304, top_k=6.
+    # 2. Narrow Split-K + M=2 multi-row
+    w_narrow = _make_moe_weights(
+        2,
+        4096,
+        256,
+        weight_format="convrot_int8",
+        group_size=256,
+        dtype=torch.bfloat16,
+        device="cuda",
+        seed=576,
+    )
+    x2 = torch.randn((2, 4096), device="cuda", dtype=torch.bfloat16)
+    ids2 = torch.tensor([[0, 1], [1, 0]], device="cuda", dtype=torch.int64)
+    wts2 = torch.tensor([[0.7, 0.3], [0.2, 0.8]], device="cuda", dtype=torch.bfloat16)
+    _assert_matches_reference(
+        moe_ffn(x2, w_narrow, ids2, wts2),
+        _reference_for_weights(x2, w_narrow, ids2, wts2),
+        weight_format="convrot_int8",
+        dtype=torch.bfloat16,
+    )
+
+    # 3. DeepSeek anchor decode shape H=5120, I=2304, top_k=6.
     torch.manual_seed(330)
     up_hp = torch.randn((6, 4608, 5120), device="cuda", dtype=torch.bfloat16) * (5120**-0.5)
     down_hp = torch.randn((6, 5120, 2304), device="cuda", dtype=torch.bfloat16) * (2304**-0.5)
@@ -2866,75 +2334,33 @@ def test_gpu_moe_tails_splitk_multirow_and_deepseek_anchor() -> None:
         [[0.25, 0.2, 0.18, 0.15, 0.12, 0.10]], device="cuda", dtype=torch.bfloat16
     )
     x_ds = torch.randn((1, 5120), device="cuda", dtype=torch.bfloat16)
-    ds_formats: list[tuple[MoEFormat, int]] = []
-    if _NVFP4_MOE_GPU_AVAILABLE:
-        ds_formats.append(("nvfp4_w4a16", 0))
-    if _INT8_MOE_GPU_AVAILABLE:
-        ds_formats.append(("convrot_int8", 256))
-    for weight_format, group_size in ds_formats:
-        w_ds = MoEWeights.from_hp(
-            up_hp,
-            down_hp,
-            weight_format=weight_format,
-            group_size=group_size,  # type: ignore[arg-type]
-        )
-        actual_ds = moe_ffn(x_ds, w_ds, ds_ids, ds_wts)
-        expected_ds = _reference_for_weights(x_ds, w_ds, ds_ids, ds_wts)
-        _assert_matches_reference(
-            actual_ds,
-            expected_ds,
-            weight_format=weight_format,  # type: ignore[arg-type]
-            dtype=torch.bfloat16,
-        )
+    w_ds = MoEWeights.from_hp(up_hp, down_hp, weight_format="convrot_int8", group_size=256)
+    actual_ds = moe_ffn(x_ds, w_ds, ds_ids, ds_wts)
+    expected_ds = _reference_for_weights(x_ds, w_ds, ds_ids, ds_wts)
+    _assert_matches_reference(
+        actual_ds,
+        expected_ds,
+        weight_format="convrot_int8",
+        dtype=torch.bfloat16,
+    )
 
 
 @pytest.mark.gpu
 @pytest.mark.skipif(
-    not (_NVFP4_MOE_GPU_AVAILABLE or _INT8_MOE_GPU_AVAILABLE),
-    reason="requires NVIDIA SM12x or supported ConvRot INT8 GPU target",
+    not _INT8_MOE_GPU_AVAILABLE,
+    reason="requires supported ConvRot INT8 GPU target (ROCm or NVIDIA SM80+)",
 )
-@pytest.mark.parametrize(
-    ("weight_format", "group_size"),
-    [
-        pytest.param(
-            "nvfp4_w4a16",
-            0,
-            marks=pytest.mark.skipif(
-                not _NVFP4_MOE_GPU_AVAILABLE,
-                reason="requires NVIDIA SM12x",
-            ),
-        ),
-        pytest.param(
-            "convrot_nvfp4_w4a16",
-            64,
-            marks=pytest.mark.skipif(
-                not _NVFP4_MOE_GPU_AVAILABLE,
-                reason="requires NVIDIA SM12x",
-            ),
-        ),
-        pytest.param(
-            "convrot_int8",
-            64,
-            marks=pytest.mark.skipif(
-                not _INT8_MOE_GPU_AVAILABLE,
-                reason="requires supported ConvRot INT8 GPU target (ROCm or NVIDIA SM80+)",
-            ),
-        ),
-    ],
-)
-def test_gpu_slot_indirection_misses_accumulate_and_strided_out(
-    weight_format: MoEFormat, group_size: int
-) -> None:
-    torch.manual_seed(360 + group_size)
+def test_gpu_slot_indirection_misses_accumulate_and_strided_out() -> None:
+    torch.manual_seed(424)
     weights = _make_moe_weights(
         4,
         256,
         256,
-        weight_format=weight_format,
-        group_size=group_size,
+        weight_format="convrot_int8",
+        group_size=64,
         dtype=torch.bfloat16,
         device="cuda",
-        seed=361 + group_size,
+        seed=425,
     )
     x = torch.randn((1, 256), device="cuda", dtype=torch.bfloat16)
     slot_map = torch.tensor([3, -1, 1, -1, 0, -1], device="cuda", dtype=torch.int32)
@@ -2949,7 +2375,7 @@ def test_gpu_slot_indirection_misses_accumulate_and_strided_out(
     )
     actual = moe_ffn(x, weights, ids, wts, expert_to_slot=slot_map, out=out_view, accumulate=True)
     assert actual is out_view
-    _assert_matches_reference(actual, expected, weight_format=weight_format, dtype=torch.bfloat16)
+    _assert_matches_reference(actual, expected, weight_format="convrot_int8", dtype=torch.bfloat16)
     assert torch.isnan(backing[:, 256:]).all()
 
     neg_zero_backing = torch.full((1, 272), float("nan"), device="cuda", dtype=torch.bfloat16)
@@ -2965,51 +2391,20 @@ def test_gpu_slot_indirection_misses_accumulate_and_strided_out(
 
 @pytest.mark.gpu
 @pytest.mark.skipif(
-    not (_NVFP4_MOE_GPU_AVAILABLE or _INT8_MOE_GPU_AVAILABLE),
-    reason="requires NVIDIA SM12x or supported ConvRot INT8 GPU target",
+    not _INT8_MOE_GPU_AVAILABLE,
+    reason="requires supported ConvRot INT8 GPU target (ROCm or NVIDIA SM80+)",
 )
-@pytest.mark.parametrize(
-    ("weight_format", "group_size"),
-    [
-        pytest.param(
-            "nvfp4_w4a16",
-            0,
-            marks=pytest.mark.skipif(
-                not _NVFP4_MOE_GPU_AVAILABLE,
-                reason="requires NVIDIA SM12x",
-            ),
-        ),
-        pytest.param(
-            "convrot_nvfp4_w4a16",
-            64,
-            marks=pytest.mark.skipif(
-                not _NVFP4_MOE_GPU_AVAILABLE,
-                reason="requires NVIDIA SM12x",
-            ),
-        ),
-        pytest.param(
-            "convrot_int8",
-            64,
-            marks=pytest.mark.skipif(
-                not _INT8_MOE_GPU_AVAILABLE,
-                reason="requires supported ConvRot INT8 GPU target (ROCm or NVIDIA SM80+)",
-            ),
-        ),
-    ],
-)
-def test_gpu_two_wave_prepared_input_accumulation(
-    weight_format: MoEFormat, group_size: int
-) -> None:
-    torch.manual_seed(380 + group_size)
+def test_gpu_two_wave_prepared_input_accumulation() -> None:
+    torch.manual_seed(444)
     weights = _make_moe_weights(
         4,
         256,
         256,
-        weight_format=weight_format,
-        group_size=group_size,
+        weight_format="convrot_int8",
+        group_size=64,
         dtype=torch.float16,
         device="cuda",
-        seed=381 + group_size,
+        seed=445,
     )
     x = torch.randn((1, 256), device="cuda", dtype=torch.float16)
     ids = torch.tensor([[0, 2, 3, 5]], device="cuda", dtype=torch.int64)
@@ -3042,9 +2437,7 @@ def test_gpu_two_wave_prepared_input_accumulation(
         accumulate=True,
         prepared_input=prepared,
     )
-    rtol = 1e-3 if weight_format != "convrot_int8" else 1e-2
-    atol = 1e-3 if weight_format != "convrot_int8" else 1e-2
-    torch.testing.assert_close(acc, expected, rtol=rtol, atol=atol)
+    torch.testing.assert_close(acc, expected, rtol=1e-2, atol=1e-2)
 
     # PreparedInput owns an independent snapshot even when wave 1 writes out=x.
     x_inout = x.clone()
@@ -3069,119 +2462,65 @@ def test_gpu_two_wave_prepared_input_accumulation(
         accumulate=True,
         prepared_input=prepared_inout,
     )
-    torch.testing.assert_close(x_inout, expected, rtol=rtol, atol=atol)
+    torch.testing.assert_close(x_inout, expected, rtol=1e-2, atol=1e-2)
 
 
 @pytest.mark.gpu
 @pytest.mark.skipif(
-    not (_NVFP4_MOE_GPU_AVAILABLE or _INT8_MOE_GPU_AVAILABLE),
-    reason="requires NVIDIA SM12x or supported ConvRot INT8 GPU target",
+    not _INT8_MOE_GPU_AVAILABLE,
+    reason="requires supported ConvRot INT8 GPU target (ROCm or NVIDIA SM80+)",
 )
-def test_gpu_launch_canary_nvfp4_and_int8() -> None:
+def test_gpu_launch_canary_int8() -> None:
     torch.manual_seed(400)
     ids = torch.tensor([[0, 1]], device="cuda", dtype=torch.int64)
     wts = torch.tensor([[0.6, 0.4]], device="cuda", dtype=torch.bfloat16)
 
-    # Up-projection Split-K canary (H=16384, I=256 for NVFP4; H=16384, I=512 for INT8).
+    # Up-projection Split-K canary (H=16384, I=512 for INT8).
     x_up = torch.randn((1, 16384), device="cuda", dtype=torch.bfloat16)
-    if _NVFP4_MOE_GPU_AVAILABLE:
-        w_nvfp4_up = _make_moe_weights(
-            2,
-            16384,
-            256,
-            weight_format="nvfp4_w4a16",
-            dtype=torch.bfloat16,
-            device="cuda",
-            seed=401,
-        )
-        ref_nvfp4_up = _reference_for_weights(x_up, w_nvfp4_up, ids, wts)
-        nvfp4_first, nvfp4_launches = _record_triton_launches(
-            lambda: moe_ffn(x_up, w_nvfp4_up, ids, wts, active_slots_hint=1)
-        )
-        nvfp4_second = moe_ffn(x_up, w_nvfp4_up, ids, wts, active_slots_hint=1)
-        assert torch.equal(nvfp4_first, nvfp4_second)
-        _assert_matches_reference(
-            nvfp4_first, ref_nvfp4_up, weight_format="nvfp4_w4a16", dtype=torch.bfloat16
-        )
-        assert "nvfp4_moe_m1_gemv_kernel" in nvfp4_launches
-        assert "moe_splitk_reduce_kernel" in nvfp4_launches
-        assert "moe_m1_activate_rotate_kernel" in nvfp4_launches
-        assert "moe_m1_weighted_reduce_kernel" in nvfp4_launches
-
-        # Split-K post_scale must run after Split-K reduction so canceling K-halves yield 0,
-        # not NaN.
-        w_sk_cancel = MoEWeights.from_quantized(
-            torch.full_like(w_nvfp4_up.gate_up_qdata[:1], 0x77),
-            torch.ones_like(w_nvfp4_up.gate_up_scale[:1].float()).to(torch.float8_e4m3fn),
-            torch.full_like(w_nvfp4_up.down_qdata[:1], 0x11),
-            torch.ones_like(w_nvfp4_up.down_scale[:1].float()).to(torch.float8_e4m3fn),
-            logical_dtype=torch.float32,
-            gate_up_global_scale=torch.full((1,), 100.0, device="cuda", dtype=torch.float32),
-            down_global_scale=torch.ones((1,), device="cuda", dtype=torch.float32),
-        )
-        # Use an exact power of two so odd Split-K partitions cancel to 0 without FP32 ULP drift
-        # (which SwiGLU would otherwise square to inf) while pre-reduce post_scale still overflows.
-        x_cancel = torch.empty((1, 16384), device="cuda", dtype=torch.float32)
-        x_cancel[:, :8192] = 2.0**110
-        x_cancel[:, 8192:] = -(2.0**110)
-        ids8 = torch.tensor([[0] + [99] * 7], device="cuda", dtype=torch.int64)
-        wts8 = torch.ones((1, 8), device="cuda", dtype=torch.float32)
-        res_hint1 = moe_ffn(x_cancel, w_sk_cancel, ids8, wts8, active_slots_hint=1)
-        res_hint8 = moe_ffn(x_cancel, w_sk_cancel, ids8, wts8, active_slots_hint=8)
-        assert torch.equal(res_hint1, torch.zeros_like(x_cancel))
-        assert torch.equal(res_hint8, torch.zeros_like(x_cancel))
-
-    if _INT8_MOE_GPU_AVAILABLE:
-        w_int8_up = _make_moe_weights(
-            2,
-            16384,
-            512,
-            weight_format="convrot_int8",
-            group_size=256,
-            dtype=torch.bfloat16,
-            device="cuda",
-            seed=402,
-        )
-        ref_int8_up = _reference_for_weights(x_up, w_int8_up, ids, wts)
-        int8_first, int8_launches = _record_triton_launches(
-            lambda: moe_ffn(x_up, w_int8_up, ids, wts, active_slots_hint=1)
-        )
-        int8_second = moe_ffn(x_up, w_int8_up, ids, wts, active_slots_hint=1)
-        assert torch.equal(int8_first, int8_second)
-        _assert_matches_reference(
-            int8_first, ref_int8_up, weight_format="convrot_int8", dtype=torch.bfloat16
-        )
-        assert "int8_moe_m1_matmul_kernel" in int8_launches
-        assert "moe_splitk_reduce_kernel" in int8_launches
-        assert "moe_m1_weighted_reduce_kernel" in int8_launches
+    w_int8_up = _make_moe_weights(
+        2,
+        16384,
+        512,
+        weight_format="convrot_int8",
+        group_size=256,
+        dtype=torch.bfloat16,
+        device="cuda",
+        seed=402,
+    )
+    ref_int8_up = _reference_for_weights(x_up, w_int8_up, ids, wts)
+    int8_first, int8_launches = _record_triton_launches(
+        lambda: moe_ffn(x_up, w_int8_up, ids, wts, active_slots_hint=1)
+    )
+    int8_second = moe_ffn(x_up, w_int8_up, ids, wts, active_slots_hint=1)
+    assert torch.equal(int8_first, int8_second)
+    _assert_matches_reference(
+        int8_first, ref_int8_up, weight_format="convrot_int8", dtype=torch.bfloat16
+    )
+    assert "int8_moe_m1_matmul_kernel" in int8_launches
+    assert "moe_splitk_reduce_kernel" in int8_launches
+    assert "moe_m1_weighted_reduce_kernel" in int8_launches
 
     # Down-projection Split-K parity and repeatability (H=512, I=16384, active_slots_hint=1).
     x_down = torch.randn((1, 512), device="cuda", dtype=torch.bfloat16)
-    down_formats: list[tuple[MoEFormat, int]] = []
-    if _NVFP4_MOE_GPU_AVAILABLE:
-        down_formats.append(("nvfp4_w4a16", 0))
-    if _INT8_MOE_GPU_AVAILABLE:
-        down_formats.append(("convrot_int8", 256))
-    for fmt, gs in down_formats:
-        w_down = _make_moe_weights(
-            2,
-            512,
-            16384,
-            weight_format=fmt,
-            group_size=gs,
-            dtype=torch.bfloat16,
-            device="cuda",
-            seed=405 + gs,
-        )
-        res_1 = moe_ffn(x_down, w_down, ids, wts, active_slots_hint=1)
-        res_2 = moe_ffn(x_down, w_down, ids, wts, active_slots_hint=1)
-        assert torch.equal(res_1, res_2)
-        _assert_matches_reference(
-            res_1,
-            _reference_for_weights(x_down, w_down, ids, wts),
-            weight_format=fmt,
-            dtype=torch.bfloat16,
-        )
+    w_down = _make_moe_weights(
+        2,
+        512,
+        16384,
+        weight_format="convrot_int8",
+        group_size=256,
+        dtype=torch.bfloat16,
+        device="cuda",
+        seed=661,
+    )
+    res_1 = moe_ffn(x_down, w_down, ids, wts, active_slots_hint=1)
+    res_2 = moe_ffn(x_down, w_down, ids, wts, active_slots_hint=1)
+    assert torch.equal(res_1, res_2)
+    _assert_matches_reference(
+        res_1,
+        _reference_for_weights(x_down, w_down, ids, wts),
+        weight_format="convrot_int8",
+        dtype=torch.bfloat16,
+    )
 
 
 @pytest.mark.gpu
@@ -3192,22 +2531,6 @@ def test_gpu_launch_canary_nvfp4_and_int8() -> None:
 @pytest.mark.parametrize(
     ("weight_format", "group_size"),
     [
-        pytest.param(
-            "nvfp4_w4a16",
-            0,
-            marks=pytest.mark.skipif(
-                not _NVFP4_MOE_GPU_AVAILABLE,
-                reason="requires NVIDIA SM12x",
-            ),
-        ),
-        pytest.param(
-            "convrot_nvfp4_w4a16",
-            64,
-            marks=pytest.mark.skipif(
-                not _NVFP4_MOE_GPU_AVAILABLE,
-                reason="requires NVIDIA SM12x",
-            ),
-        ),
         ("convrot_trellis", 64),
         pytest.param(
             "convrot_int8",
@@ -3250,22 +2573,6 @@ def test_gpu_faketensor_prepare_and_ffn(weight_format: MoEFormat, group_size: in
 @pytest.mark.parametrize(
     ("weight_format", "group_size"),
     [
-        pytest.param(
-            "nvfp4_w4a16",
-            0,
-            marks=pytest.mark.skipif(
-                not _NVFP4_MOE_GPU_AVAILABLE,
-                reason="requires NVIDIA SM12x",
-            ),
-        ),
-        pytest.param(
-            "convrot_nvfp4_w4a16",
-            64,
-            marks=pytest.mark.skipif(
-                not _NVFP4_MOE_GPU_AVAILABLE,
-                reason="requires NVIDIA SM12x",
-            ),
-        ),
         ("convrot_trellis", 64),
         pytest.param(
             "convrot_int8",
@@ -3333,134 +2640,121 @@ def test_gpu_torch_compile_fullgraph(weight_format: MoEFormat, group_size: int) 
 
 @pytest.mark.gpu
 @pytest.mark.skipif(
-    not (_NVFP4_MOE_GPU_AVAILABLE or _INT8_MOE_GPU_AVAILABLE),
-    reason="requires NVIDIA SM12x or supported ConvRot INT8 GPU target",
+    not _INT8_MOE_GPU_AVAILABLE,
+    reason="requires supported ConvRot INT8 GPU target (ROCm or NVIDIA SM80+)",
 )
 def test_gpu_edge_layout_aliasing_and_inference_guards() -> None:
     torch.manual_seed(435)
-    edge_formats: list[tuple[MoEFormat, int]] = []
-    if _NVFP4_MOE_GPU_AVAILABLE:
-        edge_formats.append(("nvfp4_w4a16", 0))
-    if _INT8_MOE_GPU_AVAILABLE:
-        edge_formats.append(("convrot_int8", 64))
-    for weight_format, group_size in edge_formats:
-        weights = _make_moe_weights(
-            3,
-            64,
-            64,
-            weight_format=weight_format,
-            group_size=group_size,
-            dtype=torch.bfloat16,
-            device="cuda",
-            seed=436 + group_size,
+    weight_format: MoEFormat = "convrot_int8"
+    group_size = 64
+    weights = _make_moe_weights(
+        3,
+        64,
+        64,
+        weight_format=weight_format,
+        group_size=group_size,
+        dtype=torch.bfloat16,
+        device="cuda",
+        seed=436 + group_size,
+    )
+    x_2d_t = torch.randn((64, 3), device="cuda", dtype=torch.bfloat16).t()
+    ids_2d = torch.tensor([[0, 2], [1, 0], [2, 1]], device="cuda", dtype=torch.int64)
+    wts_2d = torch.tensor([[0.6, 0.4], [0.5, 0.5], [0.3, 0.7]], device="cuda", dtype=torch.bfloat16)
+    out_2d = moe_ffn(x_2d_t, weights, ids_2d, wts_2d)
+    assert out_2d.is_contiguous()
+    _assert_matches_reference(
+        out_2d,
+        _reference_for_weights(x_2d_t, weights, ids_2d, wts_2d),
+        weight_format=weight_format,
+        dtype=torch.bfloat16,
+    )
+
+    x_3d_t = torch.randn((2, 3, 64), device="cuda", dtype=torch.bfloat16).transpose(0, 1)
+    ids_3d = torch.tensor(
+        [[[0, 1], [1, 2]], [[2, 0], [0, 2]], [[1, 0], [2, 1]]],
+        device="cuda",
+        dtype=torch.int64,
+    )
+    wts_3d = torch.full((3, 2, 2), 0.5, device="cuda", dtype=torch.bfloat16)
+    out_3d = moe_ffn(x_3d_t, weights, ids_3d, wts_3d)
+    assert out_3d.shape == (3, 2, 64)
+    assert out_3d.is_contiguous()
+    _assert_matches_reference(
+        out_3d,
+        _reference_for_weights(x_3d_t, weights, ids_3d, wts_3d),
+        weight_format=weight_format,
+        dtype=torch.bfloat16,
+    )
+
+    # Shifted buf[:-1] / buf[1:] aliasing.
+    buf = torch.randn((4, 64), device="cuda", dtype=torch.bfloat16)
+    x_shift = buf[:-1]
+    out_shift = buf[1:]
+    expected_shift = _reference_for_weights(x_shift, weights, ids_2d, wts_2d)
+    moe_ffn(x_shift, weights, ids_2d, wts_2d, out=out_shift)
+    _assert_matches_reference(
+        out_shift,
+        expected_shift,
+        weight_format=weight_format,
+        dtype=torch.bfloat16,
+    )
+
+    # Inference-tensor out outside inference_mode fails before any GPU write.
+    with torch.inference_mode():
+        inf_out = torch.full((2, 64), 5.0, device="cuda", dtype=torch.bfloat16)
+    for empty_k in (False, True):
+        r_ids = ids_2d[:2, :0] if empty_k else ids_2d[:2]
+        r_wts = wts_2d[:2, :0] if empty_k else wts_2d[:2]
+        with pytest.raises(RuntimeError, match="InferenceMode"):
+            moe_ffn(buf[:2], weights, r_ids, r_wts, out=inf_out, accumulate=False)
+        assert torch.equal(inf_out, torch.full((2, 64), 5.0, device="cuda", dtype=torch.bfloat16))
+
+    # Direct custom-op validation before GPU mutation and _neg_view rejection on out.
+    bad_out = torch.full((1, 5), 8.0, device="cuda", dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="out tensor"):
+        torch.ops.piper_kernels.moe_ffn_(
+            buf[:1],
+            ids_2d[:1, :0],
+            wts_2d[:1, :0],
+            weights.gate_up_qdata,
+            weights.gate_up_scale,
+            weights.down_qdata,
+            weights.down_scale,
+            bad_out,
+            group_size=weights.group_size,
         )
-        x_2d_t = torch.randn((64, 3), device="cuda", dtype=torch.bfloat16).t()
-        ids_2d = torch.tensor([[0, 2], [1, 0], [2, 1]], device="cuda", dtype=torch.int64)
-        wts_2d = torch.tensor(
-            [[0.6, 0.4], [0.5, 0.5], [0.3, 0.7]], device="cuda", dtype=torch.bfloat16
-        )
-        out_2d = moe_ffn(x_2d_t, weights, ids_2d, wts_2d)
-        assert out_2d.is_contiguous()
-        _assert_matches_reference(
-            out_2d,
-            _reference_for_weights(x_2d_t, weights, ids_2d, wts_2d),
-            weight_format=weight_format,  # type: ignore[arg-type]
-            dtype=torch.bfloat16,
-        )
+    assert torch.equal(bad_out, torch.full((1, 5), 8.0, device="cuda", dtype=torch.bfloat16))
 
-        x_3d_t = torch.randn((2, 3, 64), device="cuda", dtype=torch.bfloat16).transpose(0, 1)
-        ids_3d = torch.tensor(
-            [[[0, 1], [1, 2]], [[2, 0], [0, 2]], [[1, 0], [2, 1]]],
-            device="cuda",
-            dtype=torch.int64,
-        )
-        wts_3d = torch.full((3, 2, 2), 0.5, device="cuda", dtype=torch.bfloat16)
-        out_3d = moe_ffn(x_3d_t, weights, ids_3d, wts_3d)
-        assert out_3d.shape == (3, 2, 64)
-        assert out_3d.is_contiguous()
-        _assert_matches_reference(
-            out_3d,
-            _reference_for_weights(x_3d_t, weights, ids_3d, wts_3d),
-            weight_format=weight_format,  # type: ignore[arg-type]
-            dtype=torch.bfloat16,
-        )
+    neg_backing = torch.full((1, 64), 3.0, device="cuda", dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="negated or conjugated"):
+        moe_ffn(buf[:1], weights, ids_2d[:1], wts_2d[:1], out=torch._neg_view(neg_backing))
+    assert torch.equal(neg_backing, torch.full((1, 64), 3.0, device="cuda", dtype=torch.bfloat16))
 
-        # Shifted buf[:-1] / buf[1:] aliasing.
-        buf = torch.randn((4, 64), device="cuda", dtype=torch.bfloat16)
-        x_shift = buf[:-1]
-        out_shift = buf[1:]
-        expected_shift = _reference_for_weights(x_shift, weights, ids_2d, wts_2d)
-        moe_ffn(x_shift, weights, ids_2d, wts_2d, out=out_shift)
-        _assert_matches_reference(
-            out_shift,
-            expected_shift,
-            weight_format=weight_format,  # type: ignore[arg-type]
-            dtype=torch.bfloat16,
-        )
+    # Compiled aot_eager rejects out aliasing weight storage before overwriting it.
+    orig_scale = weights.down_scale.clone()
+    f32_w = MoEWeights.from_quantized(
+        weights.gate_up_qdata,
+        weights.gate_up_scale,
+        weights.down_qdata,
+        weights.down_scale,
+        logical_dtype=torch.float32,
+        group_size=weights.group_size,
+    )
+    f32_x = torch.randn((2, 64), device="cuda", dtype=torch.float32)
+    f32_w_wts = torch.tensor([[0.6, 0.4], [0.5, 0.5]], device="cuda", dtype=torch.float32)
 
-        # Inference-tensor out outside inference_mode fails before any GPU write.
-        with torch.inference_mode():
-            inf_out = torch.full((2, 64), 5.0, device="cuda", dtype=torch.bfloat16)
-        for empty_k in (False, True):
-            r_ids = ids_2d[:2, :0] if empty_k else ids_2d[:2]
-            r_wts = wts_2d[:2, :0] if empty_k else wts_2d[:2]
-            with pytest.raises(RuntimeError, match="InferenceMode"):
-                moe_ffn(buf[:2], weights, r_ids, r_wts, out=inf_out, accumulate=False)
-            assert torch.equal(
-                inf_out, torch.full((2, 64), 5.0, device="cuda", dtype=torch.bfloat16)
-            )
+    @torch.compile(fullgraph=True, backend="aot_eager")
+    def gpu_alias_out(
+        inp: torch.Tensor,
+        alias_w: MoEWeights = f32_w,
+        alias_ids: torch.Tensor = ids_2d[:2],
+        alias_wts: torch.Tensor = f32_w_wts,
+    ) -> torch.Tensor:
+        return moe_ffn(inp, alias_w, alias_ids, alias_wts, out=alias_w.down_scale[1:])
 
-        # Direct custom-op validation before GPU mutation and _neg_view rejection on out.
-        bad_out = torch.full((1, 5), 8.0, device="cuda", dtype=torch.bfloat16)
-        with pytest.raises(ValueError, match="out tensor"):
-            torch.ops.piper_kernels.moe_ffn_(
-                buf[:1],
-                ids_2d[:1, :0],
-                wts_2d[:1, :0],
-                weights.gate_up_qdata,
-                weights.gate_up_scale,
-                weights.down_qdata,
-                weights.down_scale,
-                bad_out,
-                weights.gate_up_global_scale,
-                weights.down_global_scale,
-                group_size=weights.group_size,
-            )
-        assert torch.equal(bad_out, torch.full((1, 5), 8.0, device="cuda", dtype=torch.bfloat16))
-
-        neg_backing = torch.full((1, 64), 3.0, device="cuda", dtype=torch.bfloat16)
-        with pytest.raises(ValueError, match="negated or conjugated"):
-            moe_ffn(buf[:1], weights, ids_2d[:1], wts_2d[:1], out=torch._neg_view(neg_backing))
-        assert torch.equal(
-            neg_backing, torch.full((1, 64), 3.0, device="cuda", dtype=torch.bfloat16)
-        )
-
-        # Compiled aot_eager rejects out aliasing weight storage before overwriting it.
-        if weight_format == "convrot_int8":
-            orig_scale = weights.down_scale.clone()
-            f32_w = MoEWeights.from_quantized(
-                weights.gate_up_qdata,
-                weights.gate_up_scale,
-                weights.down_qdata,
-                weights.down_scale,
-                logical_dtype=torch.float32,
-                group_size=weights.group_size,
-            )
-            f32_x = torch.randn((2, 64), device="cuda", dtype=torch.float32)
-            f32_w_wts = torch.tensor([[0.6, 0.4], [0.5, 0.5]], device="cuda", dtype=torch.float32)
-
-            @torch.compile(fullgraph=True, backend="aot_eager")
-            def gpu_alias_out(
-                inp: torch.Tensor,
-                alias_w: MoEWeights = f32_w,
-                alias_ids: torch.Tensor = ids_2d[:2],
-                alias_wts: torch.Tensor = f32_w_wts,
-            ) -> torch.Tensor:
-                return moe_ffn(inp, alias_w, alias_ids, alias_wts, out=alias_w.down_scale[1:])
-
-            with pytest.raises(Exception, match="alias weight storage"):
-                gpu_alias_out(f32_x)
-            assert torch.equal(weights.down_scale, orig_scale)
+    with pytest.raises(Exception, match="alias weight storage"):
+        gpu_alias_out(f32_x)
+    assert torch.equal(weights.down_scale, orig_scale)
 
 
 @pytest.mark.gpu
@@ -3493,173 +2787,6 @@ def test_gpu_numerical_overflow_zero_scale_and_bf16_parity() -> None:
     assert float(actual_wide.abs().max()) > 0.0
     _assert_matches_reference(
         actual_wide, expected_wide, weight_format="convrot_int8", dtype=torch.float16
-    )
-
-
-@pytest.mark.gpu
-@pytest.mark.skipif(not _NVFP4_MOE_GPU_AVAILABLE, reason="requires NVIDIA SM12x")
-def test_gpu_nvfp4_scale_extremes_and_bf16_parity() -> None:
-    torch.manual_seed(441)
-    # 1. NVFP4 zero block scale, tiny 1e-30, zero, and extreme 1e37 global scales.
-    w_shape = _make_moe_weights(
-        1, 16, 16, weight_format="nvfp4_w4a16", dtype=torch.float32, device="cuda", seed=441
-    )
-    q_max = torch.full_like(w_shape.gate_up_qdata, 0x77)
-    dq_max = torch.full_like(w_shape.down_qdata, 0x77)
-    ones_f8 = torch.ones_like(w_shape.gate_up_scale.float()).to(torch.float8_e4m3fn)
-    d_ones_f8 = torch.ones_like(w_shape.down_scale.float()).to(torch.float8_e4m3fn)
-    x_huge = torch.full((1, 16), 1e37, device="cuda", dtype=torch.float32)
-    h_ids = torch.zeros((1, 1), device="cuda", dtype=torch.int64)
-    h_wts = torch.ones((1, 1), device="cuda", dtype=torch.float32)
-
-    w_zero_blk = MoEWeights.from_quantized(
-        q_max,
-        torch.zeros_like(w_shape.gate_up_scale),
-        dq_max,
-        d_ones_f8,
-        logical_dtype=torch.float32,
-        gate_up_global_scale=torch.ones((1,), device="cuda", dtype=torch.float32),
-        down_global_scale=torch.ones((1,), device="cuda", dtype=torch.float32),
-    )
-    assert torch.equal(moe_ffn(x_huge, w_zero_blk, h_ids, h_wts), torch.zeros_like(x_huge))
-
-    w_tiny_gs = MoEWeights.from_quantized(
-        q_max,
-        ones_f8,
-        dq_max,
-        d_ones_f8,
-        logical_dtype=torch.float32,
-        gate_up_global_scale=torch.full((1,), 1e-30, device="cuda", dtype=torch.float32),
-        down_global_scale=torch.full((1,), 1e-30, device="cuda", dtype=torch.float32),
-    )
-    actual_tiny = moe_ffn(x_huge, w_tiny_gs, h_ids, h_wts)
-    expected_tiny = _reference_for_weights(x_huge, w_tiny_gs, h_ids, h_wts)
-    assert torch.isfinite(actual_tiny).all()
-    torch.testing.assert_close(actual_tiny, expected_tiny.to("cuda"), rtol=1e-4, atol=1e-4)
-
-    w_zero_gs = MoEWeights.from_quantized(
-        q_max,
-        ones_f8,
-        dq_max,
-        d_ones_f8,
-        logical_dtype=torch.float32,
-        gate_up_global_scale=torch.zeros((1,), device="cuda", dtype=torch.float32),
-        down_global_scale=torch.ones((1,), device="cuda", dtype=torch.float32),
-    )
-    assert torch.equal(moe_ffn(x_huge, w_zero_gs, h_ids, h_wts), torch.zeros_like(x_huge))
-
-    # Case 3 extreme: max E4M3 block scale (448) and huge global scale (1e37) with tiny input.
-    max_f8 = torch.full_like(w_shape.gate_up_scale.float(), 448.0).to(torch.float8_e4m3fn)
-    d_max_f8 = torch.full_like(w_shape.down_scale.float(), 1.0).to(torch.float8_e4m3fn)
-    w_huge_gs = MoEWeights.from_quantized(
-        torch.full_like(w_shape.gate_up_qdata, 0x22),
-        max_f8,
-        dq_max,
-        d_max_f8,
-        logical_dtype=torch.bfloat16,
-        gate_up_global_scale=torch.full((1,), 1e37, device="cuda", dtype=torch.float32),
-        down_global_scale=torch.ones((1,), device="cuda", dtype=torch.float32),
-    )
-    x_tiny = torch.full((1, 16), 1e-37, device="cuda", dtype=torch.bfloat16)
-    actual_huge_gs = moe_ffn(x_tiny, w_huge_gs, h_ids, h_wts.to(torch.bfloat16))
-    expected_huge_gs = _reference_for_weights(x_tiny, w_huge_gs, h_ids, h_wts.to(torch.bfloat16))
-    assert torch.isfinite(actual_huge_gs).all()
-    torch.testing.assert_close(actual_huge_gs, expected_huge_gs.to("cuda"), rtol=2e-2, atol=1e-3)
-
-    # Case 4 extreme: representable tiny NVFP4 weight (block 2^-9 * global 2^-141 * code 6).
-    s_rep_f8 = torch.full_like(w_shape.gate_up_scale.float(), 2.0**-9).to(torch.float8_e4m3fn)
-    w_rep_tiny = MoEWeights.from_quantized(
-        q_max,
-        s_rep_f8,
-        dq_max,
-        d_ones_f8,
-        logical_dtype=torch.float32,
-        gate_up_global_scale=torch.full((1,), 2.0**-141, device="cuda", dtype=torch.float32),
-        down_global_scale=torch.ones((1,), device="cuda", dtype=torch.float32),
-    )
-    x_rep = torch.full((1, 16), 3e38, device="cuda", dtype=torch.float32)
-    actual_rep = moe_ffn(x_rep, w_rep_tiny, h_ids, h_wts)
-    expected_rep = _reference_for_weights(x_rep, w_rep_tiny, h_ids, h_wts).to("cuda")
-    assert float(actual_rep.abs().min()) > 0.0
-    torch.testing.assert_close(actual_rep, expected_rep, rtol=1e-4, atol=1e-6)
-
-
-@pytest.mark.gpu
-@pytest.mark.skipif(not _NVFP4_MOE_GPU_AVAILABLE, reason="requires NVIDIA SM12x")
-def test_gpu_convrot_nvfp4_rotation_range_and_bf16_parity() -> None:
-    torch.manual_seed(442)
-    h_ids = torch.zeros((1, 1), device="cuda", dtype=torch.int64)
-    h_wts = torch.ones((1, 1), device="cuda", dtype=torch.float32)
-
-    # ConvRot NVFP4 1e38 rotation stays finite across prepare_input and activate_rotate.
-    w_rot = _make_moe_weights(
-        1,
-        16,
-        16,
-        weight_format="convrot_nvfp4_w4a16",
-        group_size=16,
-        dtype=torch.float32,
-        device="cuda",
-        seed=442,
-    )
-    x_1e38 = torch.full((1, 16), 1e38, device="cuda", dtype=torch.float32)
-    prep_1e38 = prepare_input(x_1e38, w_rot)
-    assert torch.isfinite(prep_1e38.data).all()
-    torch.testing.assert_close(prep_1e38.data, x_1e38, rtol=1e-5, atol=1e2)
-
-    gelu_shape = _make_moe_weights(
-        1,
-        16,
-        16,
-        weight_format="convrot_nvfp4_w4a16",
-        group_size=16,
-        activation_fn="gelu_tanh",
-        dtype=torch.float32,
-        device="cuda",
-        seed=444,
-    )
-    w_act_1e38 = MoEWeights.from_quantized(
-        torch.full_like(gelu_shape.gate_up_qdata, 0x11),
-        torch.ones_like(gelu_shape.gate_up_scale.float()).to(torch.float8_e4m3fn),
-        torch.full_like(gelu_shape.down_qdata, 0x11),
-        torch.ones_like(gelu_shape.down_scale.float()).to(torch.float8_e4m3fn),
-        logical_dtype=torch.float32,
-        gate_up_global_scale=torch.ones((1,), device="cuda", dtype=torch.float32),
-        down_global_scale=torch.full((1,), 1e-10, device="cuda", dtype=torch.float32),
-        group_size=16,
-        activation_fn="gelu_tanh",
-    )
-    x_act_1e38 = torch.full((1, 16), 1.25e37, device="cuda", dtype=torch.float32)
-    out_rot = moe_ffn(x_act_1e38, w_act_1e38, h_ids, h_wts)
-    assert torch.isfinite(out_rot).all()
-    torch.testing.assert_close(
-        out_rot,
-        _reference_for_weights(x_act_1e38, w_act_1e38, h_ids, h_wts).to("cuda"),
-        rtol=1e-4,
-        atol=1e-4,
-    )
-
-    w_bf16 = _make_moe_weights(
-        2,
-        16,
-        16,
-        weight_format="convrot_nvfp4_w4a16",
-        group_size=16,
-        dtype=torch.bfloat16,
-        device="cuda",
-        seed=443,
-    )
-    x_round = torch.zeros((1, 16), device="cuda", dtype=torch.bfloat16)
-    x_round[0, :4] = torch.tensor(
-        [-515.0, -517.0, 257.0, -259.0], device="cuda", dtype=torch.bfloat16
-    )
-    prep_bf16 = prepare_input(x_round, w_bf16)
-    assert prep_bf16.data.dtype is torch.float32
-    b_ids = torch.tensor([[0, 1]], device="cuda", dtype=torch.int64)
-    b_wts = torch.tensor([[0.6, 0.4]], device="cuda", dtype=torch.bfloat16)
-    assert torch.equal(
-        moe_ffn(x_round, w_bf16, b_ids, b_wts, prepared_input=prep_bf16),
-        moe_ffn(x_round, w_bf16, b_ids, b_wts),
     )
 
 
@@ -3704,41 +2831,20 @@ def test_gpu_sm75_int8_falls_back_cleanly_in_cuda_graph(monkeypatch: pytest.Monk
 
 @pytest.mark.gpu
 @pytest.mark.skipif(
-    not (_NVFP4_MOE_GPU_AVAILABLE or _INT8_MOE_GPU_AVAILABLE),
-    reason="requires NVIDIA SM12x or supported ConvRot INT8 GPU target",
+    not _INT8_MOE_GPU_AVAILABLE,
+    reason="requires supported ConvRot INT8 GPU target (ROCm or NVIDIA SM80+)",
 )
-@pytest.mark.parametrize(
-    ("weight_format", "group_size"),
-    [
-        pytest.param(
-            "nvfp4_w4a16",
-            0,
-            marks=pytest.mark.skipif(
-                not _NVFP4_MOE_GPU_AVAILABLE,
-                reason="requires NVIDIA SM12x",
-            ),
-        ),
-        pytest.param(
-            "convrot_int8",
-            64,
-            marks=pytest.mark.skipif(
-                not _INT8_MOE_GPU_AVAILABLE,
-                reason="requires supported ConvRot INT8 GPU target (ROCm or NVIDIA SM80+)",
-            ),
-        ),
-    ],
-)
-def test_gpu_cuda_graph_replay_slot_updates(weight_format: MoEFormat, group_size: int) -> None:
-    torch.manual_seed(450 + group_size)
+def test_gpu_cuda_graph_replay_slot_updates() -> None:
+    torch.manual_seed(514)
     weights = _make_moe_weights(
         4,
         256,
         256,
-        weight_format=weight_format,
-        group_size=group_size,
+        weight_format="convrot_int8",
+        group_size=64,
         dtype=torch.bfloat16,
         device="cuda",
-        seed=451 + group_size,
+        seed=515,
     )
     x = torch.randn((1, 256), device="cuda", dtype=torch.bfloat16)
     ids = torch.tensor([[0, 2]], device="cuda", dtype=torch.int64)
@@ -3785,68 +2891,45 @@ def test_gpu_cuda_graph_replay_slot_updates(weight_format: MoEFormat, group_size
 
 @pytest.mark.gpu
 @pytest.mark.skipif(
-    torch.cuda.device_count() < 2 or not (_NVFP4_MOE_GPU_AVAILABLE or _INT8_MOE_GPU_AVAILABLE),
+    torch.cuda.device_count() < 2 or not _INT8_MOE_GPU_AVAILABLE,
     reason="requires at least two GPUs with a supported MoE backend",
 )
 def test_gpu_noncurrent_device_preserves_caller_device() -> None:
     torch.manual_seed(470)
-    formats: list[tuple[MoEFormat, int]] = []
-    if _NVFP4_MOE_GPU_AVAILABLE:
-        formats.extend([("nvfp4_w4a16", 0), ("convrot_nvfp4_w4a16", 64)])
-    if _INT8_MOE_GPU_AVAILABLE:
-        formats.append(("convrot_int8", 64))
     with torch.cuda.device(0):
         target_device = torch.device("cuda", 1)
         x = torch.randn((1, 256), device=target_device, dtype=torch.bfloat16)
         ids = torch.tensor([[1, 0]], device=target_device, dtype=torch.int64)
         wts = torch.tensor([[0.55, 0.45]], device=target_device, dtype=torch.bfloat16)
-        for weight_format, group_size in formats:
-            weights = _make_moe_weights(
-                2,
-                256,
-                256,
-                weight_format=weight_format,
-                group_size=group_size,
-                dtype=torch.bfloat16,
-                device=target_device,
-                seed=471 + group_size,
-            )
-            prepared = prepare_input(x, weights)
-            assert torch.cuda.current_device() == 0
-            assert prepared.data.device == target_device
-            actual = moe_ffn(x, weights, ids, wts, prepared_input=prepared)
-            assert torch.cuda.current_device() == 0
-            assert actual.device == target_device
-            expected = _reference_for_weights(x, weights, ids, wts)
-            _assert_matches_reference(
-                actual,
-                expected,
-                weight_format=weight_format,
-                dtype=torch.bfloat16,
-            )
-
-
-@pytest.mark.parametrize(
-    ("target", "weight_format", "group_size", "logical_dtype"),
-    [
-        (target, weight_format, group_size, logical_dtype)
-        for target in _NVIDIA_TARGETS
-        for weight_format, group_size, logical_dtype in (
-            ("nvfp4_w4a16", 0, torch.bfloat16),
-            ("nvfp4_w4a16", 0, torch.float16),
-            ("convrot_nvfp4_w4a16", 64, torch.bfloat16),
-            ("convrot_nvfp4_w4a16", 64, torch.float16),
-            ("convrot_int8", 256, torch.bfloat16),
+        weights = _make_moe_weights(
+            2,
+            256,
+            256,
+            weight_format="convrot_int8",
+            group_size=64,
+            dtype=torch.bfloat16,
+            device=target_device,
+            seed=535,
         )
-        if weight_format == "convrot_int8" or target.arch // 10 == 12
-    ],
-)
+        prepared = prepare_input(x, weights)
+        assert torch.cuda.current_device() == 0
+        assert prepared.data.device == target_device
+        actual = moe_ffn(x, weights, ids, wts, prepared_input=prepared)
+        assert torch.cuda.current_device() == 0
+        assert actual.device == target_device
+        expected = _reference_for_weights(x, weights, ids, wts)
+        _assert_matches_reference(
+            actual,
+            expected,
+            weight_format="convrot_int8",
+            dtype=torch.bfloat16,
+        )
+
+
+@pytest.mark.parametrize("target", _NVIDIA_TARGETS)
 @pytest.mark.parametrize(("rows", "split_k", "accumulate"), [(4, 1, False), (8, 2, True)])
 def test_offline_nvidia_small_batch_compile_zero_spills(
     target: GPUTarget,
-    weight_format: MoEFormat,
-    group_size: int,
-    logical_dtype: torch.dtype,
     rows: int,
     split_k: int,
     accumulate: bool,
@@ -3854,35 +2937,19 @@ def test_offline_nvidia_small_batch_compile_zero_spills(
     compiled = _compile_nvidia_and_assert_clean(
         target,
         check_int8_mma=True,
-        weight_format=weight_format,
-        logical_dtype=logical_dtype,
+        weight_format="convrot_int8",
+        logical_dtype=torch.bfloat16,
         rows=rows,
         top_k=6,
         hidden_size=5120,
         intermediate_size=2304,
-        group_size=group_size,
+        group_size=256,
         split_k=split_k,
         accumulate=accumulate,
     )
     assert "bucket" in compiled
-    expected_prefix = "int8_matmul_" if weight_format == "convrot_int8" else "nvfp4_gemv_"
-    assert f"{expected_prefix}up" in compiled
-    assert f"{expected_prefix}down" in compiled
-    if weight_format != "convrot_int8":
-        expect_bf16_cvt = rows > 4 and logical_dtype is torch.bfloat16
-        expected_sm120_cvt = "cvt.rn.bf16x2.e2m1x2" if expect_bf16_cvt else "cvt.rn.f16x2.e2m1x2"
-        other_sm120_cvt = "cvt.rn.f16x2.e2m1x2" if expect_bf16_cvt else "cvt.rn.bf16x2.e2m1x2"
-        expect_single_dot = rows > 4 and (
-            logical_dtype is torch.bfloat16
-            or (weight_format == "nvfp4_w4a16" and logical_dtype is torch.float16)
-        )
-        for key in ("nvfp4_gemv_up", "nvfp4_gemv_down"):
-            ptx = compiled[key].asm["ptx"]
-            assert expected_sm120_cvt in ptx
-            assert other_sm120_cvt not in ptx
-            assert "ld.global.v4" in ptx or "cp.async.cg.shared.global" in ptx
-            if expect_single_dot:
-                assert len(re.findall(r"\btt\.dot\b", compiled[key].asm["ttir"])) == 1
+    assert "int8_matmul_up" in compiled
+    assert "int8_matmul_down" in compiled
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="ROCm HIP compiler is Linux-only")
@@ -3945,39 +3012,12 @@ def test_offline_amd_small_batch_compile_matrix_and_fences(
 
 @pytest.mark.gpu
 @pytest.mark.skipif(
-    not (_NVFP4_MOE_GPU_AVAILABLE or _INT8_MOE_GPU_AVAILABLE),
-    reason="requires NVIDIA SM12x or supported ConvRot INT8 GPU target",
+    not _INT8_MOE_GPU_AVAILABLE,
+    reason="requires supported ConvRot INT8 GPU target (ROCm or NVIDIA SM80+)",
 )
-@pytest.mark.parametrize(
-    ("weight_format", "group_size"),
-    [
-        pytest.param(
-            "nvfp4_w4a16",
-            0,
-            marks=pytest.mark.skipif(
-                not _NVFP4_MOE_GPU_AVAILABLE,
-                reason="requires NVIDIA SM12x",
-            ),
-        ),
-        pytest.param(
-            "convrot_nvfp4_w4a16",
-            64,
-            marks=pytest.mark.skipif(
-                not _NVFP4_MOE_GPU_AVAILABLE,
-                reason="requires NVIDIA SM12x",
-            ),
-        ),
-        pytest.param(
-            "convrot_int8",
-            64,
-            marks=pytest.mark.skipif(
-                not _INT8_MOE_GPU_AVAILABLE,
-                reason="requires supported ConvRot INT8 GPU target (ROCm or NVIDIA SM80+)",
-            ),
-        ),
-    ],
-)
-def test_gpu_small_batch_matches_reference(weight_format: MoEFormat, group_size: int) -> None:
+def test_gpu_small_batch_matches_reference() -> None:
+    weight_format: MoEFormat = "convrot_int8"
+    group_size = 64
     torch.manual_seed(500 + group_size)
     weights = _make_moe_weights(
         4,
@@ -4085,87 +3125,15 @@ def test_gpu_small_batch_matches_reference(weight_format: MoEFormat, group_size:
             dtype=torch.bfloat16,
         )
 
-    if weight_format != "convrot_int8":
-        for hf_dtype in (torch.bfloat16, torch.float16):
-            hf_up, hf_down = _make_dense_weights(
-                4, 256, 256, dtype=hf_dtype, device="cuda", seed=560
-            )
-            w_hf = MoEWeights.from_hp(
-                hf_up,
-                hf_down,
-                weight_format=weight_format,
-                group_size=group_size,
-                high_first=True,
-            )
-            for hf_rows in (8,) if hf_dtype is torch.bfloat16 else (4, 8):
-                x_hf = torch.randn((hf_rows, 256), device="cuda", dtype=hf_dtype)
-                ids_hf = torch.randint(0, 4, (hf_rows, 3), device="cuda", dtype=torch.int64)
-                wts_hf = torch.rand((hf_rows, 3), device="cuda", dtype=hf_dtype) + 0.1
-                _assert_matches_reference(
-                    moe_ffn(x_hf, w_hf, ids_hf, wts_hf),
-                    _reference_for_weights(x_hf, w_hf, ids_hf, wts_hf),
-                    weight_format=weight_format,
-                    dtype=hf_dtype,
-                )
-    if weight_format == "nvfp4_w4a16":
-        w_unaligned = _make_moe_weights(
-            4,
-            80,
-            48,
-            weight_format=weight_format,
-            dtype=torch.bfloat16,
-            device="cuda",
-            seed=570,
-        )
-        for u_rows in (4, 8):
-            x_u = torch.randn((u_rows, 80), device="cuda", dtype=torch.bfloat16)
-            ids_u = torch.randint(0, 4, (u_rows, 3), device="cuda", dtype=torch.int64)
-            wts_u = torch.rand((u_rows, 3), device="cuda", dtype=torch.bfloat16) + 0.1
-            _assert_matches_reference(
-                moe_ffn(x_u, w_unaligned, ids_u, wts_u),
-                _reference_for_weights(x_u, w_unaligned, ids_u, wts_u),
-                weight_format=weight_format,
-                dtype=torch.bfloat16,
-            )
-
 
 @pytest.mark.gpu
 @pytest.mark.skipif(
-    not (_NVFP4_MOE_GPU_AVAILABLE or _INT8_MOE_GPU_AVAILABLE),
-    reason="requires NVIDIA SM12x or supported ConvRot INT8 GPU target",
+    not _INT8_MOE_GPU_AVAILABLE,
+    reason="requires supported ConvRot INT8 GPU target (ROCm or NVIDIA SM80+)",
 )
-@pytest.mark.parametrize(
-    ("weight_format", "group_size"),
-    [
-        pytest.param(
-            "nvfp4_w4a16",
-            0,
-            marks=pytest.mark.skipif(
-                not _NVFP4_MOE_GPU_AVAILABLE,
-                reason="requires NVIDIA SM12x",
-            ),
-        ),
-        pytest.param(
-            "convrot_nvfp4_w4a16",
-            64,
-            marks=pytest.mark.skipif(
-                not _NVFP4_MOE_GPU_AVAILABLE,
-                reason="requires NVIDIA SM12x",
-            ),
-        ),
-        pytest.param(
-            "convrot_int8",
-            64,
-            marks=pytest.mark.skipif(
-                not _INT8_MOE_GPU_AVAILABLE,
-                reason="requires supported ConvRot INT8 GPU target (ROCm or NVIDIA SM80+)",
-            ),
-        ),
-    ],
-)
-def test_gpu_small_batch_edge_cases_and_launch_counts(
-    weight_format: MoEFormat, group_size: int
-) -> None:
+def test_gpu_small_batch_edge_cases_and_launch_counts() -> None:
+    weight_format: MoEFormat = "convrot_int8"
+    group_size = 64
     torch.manual_seed(600 + group_size)
     w = _make_moe_weights(
         3,
@@ -4271,21 +3239,27 @@ def test_gpu_small_batch_edge_cases_and_launch_counts(
         )
         assert launches.count("moe_bucket_tokens_kernel") == 1
         assert launches.count("moe_m1_weighted_reduce_kernel") == 1
-        if weight_format == "convrot_int8":
-            assert launches.count("int8_moe_batched_matmul_kernel") == 2
-            assert "int8_moe_m1_matmul_kernel" not in launches
-        else:
-            assert launches.count("nvfp4_moe_batched_gemv_kernel") == 2
-            assert "nvfp4_moe_m1_gemv_kernel" not in launches
+        assert launches.count("int8_moe_batched_matmul_kernel") == 2
+        assert "int8_moe_m1_matmul_kernel" not in launches
 
 
 @pytest.mark.gpu
-@pytest.mark.skipif(not _NVFP4_MOE_GPU_AVAILABLE, reason="requires NVIDIA SM12x")
-def test_gpu_small_batch_big_k_fallback_and_global_scales() -> None:
+@pytest.mark.skipif(
+    not _INT8_MOE_GPU_AVAILABLE,
+    reason="requires supported ConvRot INT8 GPU target (ROCm or NVIDIA SM80+)",
+)
+def test_gpu_small_batch_big_k_fallback() -> None:
     torch.manual_seed(640)
     # rows=2, top_k=513 (> _BUCKET_MAX_PAIRS) routes cleanly through prefill bucketing.
     w_tiny = _make_moe_weights(
-        2, 16, 16, weight_format="nvfp4_w4a16", dtype=torch.bfloat16, device="cuda", seed=640
+        2,
+        16,
+        16,
+        weight_format="convrot_int8",
+        group_size=16,
+        dtype=torch.bfloat16,
+        device="cuda",
+        seed=640,
     )
     x_bigk = torch.randn((2, 16), device="cuda", dtype=torch.bfloat16)
     ids_bigk = (
@@ -4295,96 +3269,20 @@ def test_gpu_small_batch_big_k_fallback_and_global_scales() -> None:
     _assert_matches_reference(
         moe_ffn(x_bigk, w_tiny, ids_bigk, wts_bigk),
         _reference_for_weights(x_bigk, w_tiny, ids_bigk, wts_bigk),
-        weight_format="nvfp4_w4a16",
+        weight_format="convrot_int8",
         dtype=torch.bfloat16,
     )
-
-    # Extreme NVFP4 global scales (0.0, 1e-30, and FP16 1e-8) at M=4 and M=8.
-    w_gs_base = _make_moe_weights(
-        2, 64, 64, weight_format="nvfp4_w4a16", dtype=torch.float32, device="cuda", seed=650
-    )
-    q_max = torch.full_like(w_gs_base.gate_up_qdata, 0x77)
-    dq_max = torch.full_like(w_gs_base.down_qdata, 0x77)
-    ones_f8 = torch.ones_like(w_gs_base.gate_up_scale.float()).to(torch.float8_e4m3fn)
-    d_ones_f8 = torch.ones_like(w_gs_base.down_scale.float()).to(torch.float8_e4m3fn)
-    w_zero_tiny = MoEWeights.from_quantized(
-        q_max,
-        ones_f8,
-        dq_max,
-        d_ones_f8,
-        logical_dtype=torch.float32,
-        gate_up_global_scale=torch.tensor([0.0, 1e-30], device="cuda", dtype=torch.float32),
-        down_global_scale=torch.tensor([1.0, 1e-30], device="cuda", dtype=torch.float32),
-    )
-    w_fp16_base = _make_moe_weights(
-        2,
-        64,
-        64,
-        weight_format="nvfp4_w4a16",
-        activation_fn="gelu_tanh",
-        dtype=torch.float16,
-        device="cuda",
-        seed=651,
-    )
-    w_fp16_tiny = MoEWeights.from_quantized(
-        torch.full_like(w_fp16_base.gate_up_qdata, 0x77),
-        torch.full_like(w_fp16_base.gate_up_scale.float(), 448.0).to(torch.float8_e4m3fn),
-        torch.full_like(w_fp16_base.down_qdata, 0x77),
-        torch.full_like(w_fp16_base.down_scale.float(), 448.0).to(torch.float8_e4m3fn),
-        logical_dtype=torch.float16,
-        gate_up_global_scale=torch.tensor([0.0, 1e-8], device="cuda", dtype=torch.float32),
-        down_global_scale=torch.tensor([1.0, 1e4], device="cuda", dtype=torch.float32),
-        activation_fn="gelu_tanh",
-    )
-    for rows_gs in (4, 8):
-        ids_gs = torch.tensor([[0, 1]], device="cuda", dtype=torch.int64).repeat(rows_gs, 1)
-        wts_gs = torch.ones((rows_gs, 2), device="cuda", dtype=torch.float32)
-        x_huge = torch.full((rows_gs, 64), 1e37, device="cuda", dtype=torch.float32)
-        actual_32 = moe_ffn(x_huge, w_zero_tiny, ids_gs, wts_gs)
-        expected_32 = _reference_for_weights(x_huge, w_zero_tiny, ids_gs, wts_gs).to("cuda")
-        assert torch.isfinite(actual_32).all()
-        assert float(actual_32.abs().min()) > 0.0
-        torch.testing.assert_close(actual_32, expected_32, rtol=1e-4, atol=1e-4)
-
-        x_fp16_sub = torch.full((rows_gs, 64), 2e-4, device="cuda", dtype=torch.float16)
-        wts_16 = torch.ones((rows_gs, 2), device="cuda", dtype=torch.float16)
-        actual_16 = moe_ffn(x_fp16_sub, w_fp16_tiny, ids_gs, wts_16)
-        expected_16 = _reference_for_weights(x_fp16_sub, w_fp16_tiny, ids_gs, wts_16).to("cuda")
-        assert torch.isfinite(actual_16).all()
-        assert float(actual_16.abs().min()) > 0.0
-        torch.testing.assert_close(actual_16, expected_16, rtol=2e-2, atol=1e-4)
 
 
 @pytest.mark.gpu
 @pytest.mark.skipif(
-    not (_NVFP4_MOE_GPU_AVAILABLE or _INT8_MOE_GPU_AVAILABLE),
-    reason="requires NVIDIA SM12x or supported ConvRot INT8 GPU target",
-)
-@pytest.mark.parametrize(
-    ("weight_format", "group_size"),
-    [
-        pytest.param(
-            "nvfp4_w4a16",
-            0,
-            marks=pytest.mark.skipif(
-                not _NVFP4_MOE_GPU_AVAILABLE,
-                reason="requires NVIDIA SM12x",
-            ),
-        ),
-        pytest.param(
-            "convrot_int8",
-            64,
-            marks=pytest.mark.skipif(
-                not _INT8_MOE_GPU_AVAILABLE,
-                reason="requires supported ConvRot INT8 GPU target (ROCm or NVIDIA SM80+)",
-            ),
-        ),
-    ],
+    not _INT8_MOE_GPU_AVAILABLE,
+    reason="requires supported ConvRot INT8 GPU target (ROCm or NVIDIA SM80+)",
 )
 @pytest.mark.parametrize("rows", [4, 8])
-def test_gpu_small_batch_cuda_graph_replay(
-    weight_format: MoEFormat, group_size: int, rows: int
-) -> None:
+def test_gpu_small_batch_cuda_graph_replay(rows: int) -> None:
+    weight_format: MoEFormat = "convrot_int8"
+    group_size = 64
     torch.manual_seed(700 + group_size + rows)
     weights = _make_moe_weights(
         4,
@@ -4435,55 +3333,13 @@ def test_gpu_small_batch_cuda_graph_replay(
 
 @pytest.mark.gpu
 @pytest.mark.skipif(
-    not (_NVFP4_MOE_GPU_AVAILABLE or _INT8_MOE_GPU_AVAILABLE),
-    reason="requires NVIDIA SM12x or supported ConvRot INT8 GPU target",
+    not _INT8_MOE_GPU_AVAILABLE,
+    reason="requires supported ConvRot INT8 GPU target (ROCm or NVIDIA SM80+)",
 )
-@pytest.mark.parametrize(
-    ("weight_format", "group_size", "dtype"),
-    [
-        pytest.param(
-            "nvfp4_w4a16",
-            0,
-            torch.bfloat16,
-            marks=pytest.mark.skipif(
-                not _NVFP4_MOE_GPU_AVAILABLE,
-                reason="requires NVIDIA SM12x",
-            ),
-        ),
-        pytest.param(
-            "nvfp4_w4a16",
-            0,
-            torch.float16,
-            marks=pytest.mark.skipif(
-                not _NVFP4_MOE_GPU_AVAILABLE,
-                reason="requires NVIDIA SM12x",
-            ),
-        ),
-        pytest.param(
-            "convrot_nvfp4_w4a16",
-            256,
-            torch.bfloat16,
-            marks=pytest.mark.skipif(
-                not _NVFP4_MOE_GPU_AVAILABLE,
-                reason="requires NVIDIA SM12x",
-            ),
-        ),
-        pytest.param(
-            "convrot_int8",
-            256,
-            torch.bfloat16,
-            marks=pytest.mark.skipif(
-                not _INT8_MOE_GPU_AVAILABLE,
-                reason="requires supported ConvRot INT8 GPU target (ROCm or NVIDIA SM80+)",
-            ),
-        ),
-    ],
-)
-def test_gpu_small_batch_splitk_with_misses(
-    weight_format: MoEFormat,
-    group_size: int,
-    dtype: torch.dtype,
-) -> None:
+def test_gpu_small_batch_splitk_with_misses() -> None:
+    weight_format: MoEFormat = "convrot_int8"
+    group_size = 256
+    dtype = torch.bfloat16
     torch.manual_seed(770 + group_size)
     weights = _make_moe_weights(
         2,
@@ -4559,39 +3415,12 @@ def test_gpu_small_batch_int8_unaligned_tails(
 
 @pytest.mark.gpu
 @pytest.mark.skipif(
-    not (_NVFP4_MOE_GPU_AVAILABLE or _INT8_MOE_GPU_AVAILABLE),
-    reason="requires NVIDIA SM12x or supported ConvRot INT8 GPU target",
+    not _INT8_MOE_GPU_AVAILABLE,
+    reason="requires supported ConvRot INT8 GPU target (ROCm or NVIDIA SM80+)",
 )
-@pytest.mark.parametrize(
-    ("weight_format", "group_size"),
-    [
-        pytest.param(
-            "nvfp4_w4a16",
-            0,
-            marks=pytest.mark.skipif(
-                not _NVFP4_MOE_GPU_AVAILABLE,
-                reason="requires NVIDIA SM12x",
-            ),
-        ),
-        pytest.param(
-            "convrot_nvfp4_w4a16",
-            64,
-            marks=pytest.mark.skipif(
-                not _NVFP4_MOE_GPU_AVAILABLE,
-                reason="requires NVIDIA SM12x",
-            ),
-        ),
-        pytest.param(
-            "convrot_int8",
-            64,
-            marks=pytest.mark.skipif(
-                not _INT8_MOE_GPU_AVAILABLE,
-                reason="requires supported ConvRot INT8 GPU target (ROCm or NVIDIA SM80+)",
-            ),
-        ),
-    ],
-)
-def test_gpu_small_batch_compile_dynamic(weight_format: MoEFormat, group_size: int) -> None:
+def test_gpu_small_batch_compile_dynamic() -> None:
+    weight_format: MoEFormat = "convrot_int8"
+    group_size = 64
     torch.manual_seed(720 + group_size)
     weights = _make_moe_weights(
         4,
@@ -4701,157 +3530,63 @@ def test_gpu_small_batch_compile_dynamic(weight_format: MoEFormat, group_size: i
 
 @pytest.mark.gpu
 @pytest.mark.skipif(
-    torch.cuda.device_count() < 2 or not (_NVFP4_MOE_GPU_AVAILABLE or _INT8_MOE_GPU_AVAILABLE),
+    torch.cuda.device_count() < 2 or not _INT8_MOE_GPU_AVAILABLE,
     reason="requires at least two GPUs with a supported MoE backend",
 )
 def test_gpu_small_batch_noncurrent_device() -> None:
     torch.manual_seed(760)
-    formats: list[tuple[MoEFormat, int]] = []
-    if _NVFP4_MOE_GPU_AVAILABLE:
-        formats.extend([("nvfp4_w4a16", 0), ("convrot_nvfp4_w4a16", 64)])
-    if _INT8_MOE_GPU_AVAILABLE:
-        formats.append(("convrot_int8", 64))
-
     with torch.cuda.device(0):
         target_device = torch.device("cuda", 1)
         x_d1 = torch.randn((8, 256), device=target_device, dtype=torch.bfloat16)
         ids_d1 = torch.randint(0, 2, (8, 2), device=target_device, dtype=torch.int64)
         wts_d1 = torch.rand((8, 2), device=target_device, dtype=torch.bfloat16) + 0.1
-        for weight_format, group_size in formats:
-            w_d1 = _make_moe_weights(
-                2,
-                256,
-                256,
-                weight_format=weight_format,
-                group_size=group_size,
-                dtype=torch.bfloat16,
-                device=target_device,
-                seed=760 + group_size,
-            )
-            prepared = prepare_input(x_d1, w_d1)
-            assert torch.cuda.current_device() == 0
-            assert prepared.data.device == target_device
-            actual = moe_ffn(x_d1, w_d1, ids_d1, wts_d1, prepared_input=prepared)
-            assert torch.cuda.current_device() == 0
-            assert actual.device == target_device
-            expected = _reference_for_weights(x_d1, w_d1, ids_d1, wts_d1)
-            _assert_matches_reference(
-                actual, expected, weight_format=weight_format, dtype=torch.bfloat16
-            )
-
-
-@pytest.mark.parametrize(
-    ("target", "weight_format", "group_size", "logical_dtype"),
-    [
-        (target, weight_format, group_size, logical_dtype)
-        for target in _NVIDIA_TARGETS
-        for weight_format, group_size, logical_dtype in (
-            ("nvfp4_w4a16", 0, torch.bfloat16),
-            ("nvfp4_w4a16", 0, torch.float16),
-            ("nvfp4_w4a16", 0, torch.float32),
-            ("convrot_nvfp4_w4a16", 64, torch.bfloat16),
-            ("convrot_nvfp4_w4a16", 64, torch.float16),
-            ("convrot_int8", 256, torch.bfloat16),
+        w_d1 = _make_moe_weights(
+            2,
+            256,
+            256,
+            weight_format="convrot_int8",
+            group_size=64,
+            dtype=torch.bfloat16,
+            device=target_device,
+            seed=824,
         )
-        if weight_format == "convrot_int8" or target.arch // 10 == 12
-    ],
-)
+        prepared = prepare_input(x_d1, w_d1)
+        assert torch.cuda.current_device() == 0
+        assert prepared.data.device == target_device
+        actual = moe_ffn(x_d1, w_d1, ids_d1, wts_d1, prepared_input=prepared)
+        assert torch.cuda.current_device() == 0
+        assert actual.device == target_device
+        expected = _reference_for_weights(x_d1, w_d1, ids_d1, wts_d1)
+        _assert_matches_reference(
+            actual, expected, weight_format="convrot_int8", dtype=torch.bfloat16
+        )
+
+
+@pytest.mark.parametrize("target", _NVIDIA_TARGETS)
 @pytest.mark.parametrize(("rows", "accumulate"), [(128, False), (256, True)])
 def test_offline_nvidia_prefill_compile_zero_spills(
     target: GPUTarget,
-    weight_format: MoEFormat,
-    group_size: int,
-    logical_dtype: torch.dtype,
     rows: int,
     accumulate: bool,
 ) -> None:
     compiled = _compile_nvidia_and_assert_clean(
         target,
         check_int8_mma=True,
-        weight_format=weight_format,
-        logical_dtype=logical_dtype,
+        weight_format="convrot_int8",
+        logical_dtype=torch.bfloat16,
         rows=rows,
         top_k=6,
         num_slots=64,
         hidden_size=5120,
         intermediate_size=2304,
-        group_size=group_size,
+        group_size=256,
         accumulate=accumulate,
     )
     for key in ("bucket_count", "bucket_scatter", "weighted_reduce"):
         assert key in compiled
-    if weight_format == "convrot_int8":
-        assert "gather" not in compiled
-        assert "int8_grouped_up" in compiled
-        assert "int8_grouped_down" in compiled
-    else:
-        assert "gather" in compiled
-        assert "nvfp4_grouped" in compiled
-        assert "activate_rotate" in compiled
-        expect_bf16_cvt = logical_dtype is torch.bfloat16
-        expected_sm120_cvt = "cvt.rn.bf16x2.e2m1x2" if expect_bf16_cvt else "cvt.rn.f16x2.e2m1x2"
-        other_sm120_cvt = "cvt.rn.f16x2.e2m1x2" if expect_bf16_cvt else "cvt.rn.bf16x2.e2m1x2"
-        expect_single_dot = logical_dtype is torch.bfloat16 or (
-            weight_format == "nvfp4_w4a16" and logical_dtype is torch.float16
-        )
-        ptx = compiled["nvfp4_grouped"].asm["ptx"]
-        assert expected_sm120_cvt in ptx
-        assert other_sm120_cvt not in ptx
-        assert "ld.global.v4" in ptx or "cp.async.cg.shared.global" in ptx
-        assert len(re.findall(r"\btt\.dot\b", compiled["nvfp4_grouped"].asm["ttir"])) == (
-            1 if expect_single_dot else 2
-        )
-
-
-@pytest.mark.parametrize("target", [GPUTarget("cuda", 120, 32), GPUTarget("cuda", 121, 32)])
-@pytest.mark.parametrize(
-    ("weight_format", "group_size"),
-    [("nvfp4", 0), ("convrot_nvfp4", 64)],
-)
-@pytest.mark.parametrize("logical_dtype", [torch.bfloat16, torch.float16, torch.float32])
-@pytest.mark.parametrize(("rows", "num_slots"), [(64, 64), (512, 16)])
-@pytest.mark.parametrize(
-    ("activation_fn", "has_global_scale"), [("swiglu", True), ("gelu_tanh", False)]
-)
-def test_offline_nvidia_nvfp4_w4a4_prefill_compile_zero_spills(
-    target: GPUTarget,
-    weight_format: MoEFormat,
-    group_size: int,
-    logical_dtype: torch.dtype,
-    rows: int,
-    num_slots: int,
-    activation_fn: ActivationKind,
-    has_global_scale: bool,
-) -> None:
-    compiled = _compile_nvidia_and_assert_clean(
-        target,
-        weight_format=weight_format,
-        logical_dtype=logical_dtype,
-        rows=rows,
-        top_k=6,
-        num_slots=num_slots,
-        hidden_size=5120,
-        intermediate_size=2304,
-        group_size=group_size,
-        activation_fn=activation_fn,
-        has_global_scale=has_global_scale,
-        accumulate=not has_global_scale,
-    )
-    expected_keys = (
-        "bucket_count",
-        "bucket_scatter",
-        "weighted_reduce",
-        "nvfp4_row_quant",
-        "nvfp4_gather",
-        "nvfp4_activate_quant",
-        "nvfp4_w4a4_grouped_up",
-        "nvfp4_w4a4_grouped_down",
-    )
-    for key in expected_keys:
-        assert key in compiled
-    for key in ("nvfp4_w4a4_grouped_up", "nvfp4_w4a4_grouped_down"):
-        ptx = compiled[key].asm["ptx"]
-        assert "mma.sync.aligned.m16n8k64.row.col.kind::mxf4nvf4.block_scale.scale_vec::4X" in ptx
+    assert "gather" not in compiled
+    assert "int8_grouped_up" in compiled
+    assert "int8_grouped_down" in compiled
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="ROCm HIP compiler is Linux-only")
@@ -4913,55 +3648,12 @@ def test_offline_amd_prefill_compile_matrix_and_fences(
 
 @pytest.mark.gpu
 @pytest.mark.skipif(
-    not (_NVFP4_MOE_GPU_AVAILABLE or _INT8_MOE_GPU_AVAILABLE),
-    reason="requires NVIDIA SM12x or supported ConvRot INT8 GPU target",
+    not _INT8_MOE_GPU_AVAILABLE,
+    reason="requires supported ConvRot INT8 GPU target (ROCm or NVIDIA SM80+)",
 )
-@pytest.mark.parametrize(
-    ("weight_format", "group_size"),
-    [
-        pytest.param(
-            "nvfp4",
-            0,
-            marks=pytest.mark.skipif(
-                not _NVFP4_MOE_GPU_AVAILABLE,
-                reason="requires NVIDIA SM12x",
-            ),
-        ),
-        pytest.param(
-            "convrot_nvfp4",
-            64,
-            marks=pytest.mark.skipif(
-                not _NVFP4_MOE_GPU_AVAILABLE,
-                reason="requires NVIDIA SM12x",
-            ),
-        ),
-        pytest.param(
-            "nvfp4_w4a16",
-            0,
-            marks=pytest.mark.skipif(
-                not _NVFP4_MOE_GPU_AVAILABLE,
-                reason="requires NVIDIA SM12x",
-            ),
-        ),
-        pytest.param(
-            "convrot_nvfp4_w4a16",
-            64,
-            marks=pytest.mark.skipif(
-                not _NVFP4_MOE_GPU_AVAILABLE,
-                reason="requires NVIDIA SM12x",
-            ),
-        ),
-        pytest.param(
-            "convrot_int8",
-            64,
-            marks=pytest.mark.skipif(
-                not _INT8_MOE_GPU_AVAILABLE,
-                reason="requires supported ConvRot INT8 GPU target (ROCm or NVIDIA SM80+)",
-            ),
-        ),
-    ],
-)
-def test_gpu_prefill_matches_reference(weight_format: MoEFormat, group_size: int) -> None:
+def test_gpu_prefill_matches_reference() -> None:
+    weight_format: MoEFormat = "convrot_int8"
+    group_size = 64
     torch.manual_seed(800 + group_size)
     # 1. Dense regime (avg_m >= 20 > 16) across dtypes and activations.
     for activation_fn, up_first in (("swiglu", False), ("swiglu", True), ("gelu_tanh", False)):
@@ -5025,7 +3717,7 @@ def test_gpu_prefill_matches_reference(weight_format: MoEFormat, group_size: int
         dtype=torch.bfloat16,
     )
 
-    # 3. FP32 logical dtype + high_first=True (NVFP4).
+    # 3. FP32 logical dtype.
     w_f32 = _make_moe_weights(
         2,
         256,
@@ -5045,98 +3737,28 @@ def test_gpu_prefill_matches_reference(weight_format: MoEFormat, group_size: int
         weight_format=weight_format,
         dtype=torch.float32,
     )
-    if weight_format != "convrot_int8":
-        hf_dtype = torch.bfloat16 if weight_format in ("nvfp4", "nvfp4_w4a16") else torch.float16
-        hf_up, hf_dn = _make_dense_weights(2, 256, 256, dtype=hf_dtype, device="cuda", seed=835)
-        w_hf = MoEWeights.from_hp(
-            hf_up, hf_dn, weight_format=weight_format, group_size=group_size, high_first=True
-        )
-        x_hf = torch.randn((24, 256), device="cuda", dtype=hf_dtype)
-        wts_hf = wts_sp[:24] if hf_dtype is torch.bfloat16 else wts_sp[:24].half()
-        _assert_matches_reference(
-            moe_ffn(x_hf, w_hf, ids_sp[:24] % 2, wts_hf),
-            _reference_for_weights(x_hf, w_hf, ids_sp[:24] % 2, wts_hf),
-            weight_format=weight_format,
-            dtype=hf_dtype,
-        )
 
 
-def _assert_prefill_launch_counts(launches: list[str], weight_format: MoEFormat) -> None:
+def _assert_prefill_launch_counts(launches: list[str]) -> None:
     for k_name in (
         "moe_prefill_bucket_count_kernel",
         "moe_prefill_bucket_scatter_kernel",
         "moe_m1_weighted_reduce_kernel",
     ):
         assert launches.count(k_name) == 1
-    if weight_format in ("nvfp4", "convrot_nvfp4"):
-        assert launches.count("nvfp4_moe_row_quant_kernel") == 2
-        assert launches.count("nvfp4_moe_gather_kernel") == 1
-        assert launches.count("nvfp4_w4a4_moe_grouped_gemm_kernel") == 2
-        assert "nvfp4_moe_grouped_gemm_kernel" not in launches
-        assert "nvfp4_moe_batched_gemv_kernel" not in launches
-    elif weight_format == "convrot_int8":
-        assert "moe_prefill_gather_kernel" not in launches
-        assert launches.count("int8_moe_grouped_gemm_kernel") == 2
-        assert "int8_moe_batched_matmul_kernel" not in launches
-    else:
-        assert launches.count("moe_prefill_gather_kernel") == 1
-        assert launches.count("nvfp4_moe_grouped_gemm_kernel") == 2
-        assert "nvfp4_moe_batched_gemv_kernel" not in launches
+    assert "moe_prefill_gather_kernel" not in launches
+    assert launches.count("int8_moe_grouped_gemm_kernel") == 2
+    assert "int8_moe_batched_matmul_kernel" not in launches
 
 
 @pytest.mark.gpu
 @pytest.mark.skipif(
-    not (_NVFP4_MOE_GPU_AVAILABLE or _INT8_MOE_GPU_AVAILABLE),
-    reason="requires NVIDIA SM12x or supported ConvRot INT8 GPU target",
+    not _INT8_MOE_GPU_AVAILABLE,
+    reason="requires supported ConvRot INT8 GPU target (ROCm or NVIDIA SM80+)",
 )
-@pytest.mark.parametrize(
-    ("weight_format", "group_size"),
-    [
-        pytest.param(
-            "nvfp4",
-            0,
-            marks=pytest.mark.skipif(
-                not _NVFP4_MOE_GPU_AVAILABLE,
-                reason="requires NVIDIA SM12x",
-            ),
-        ),
-        pytest.param(
-            "convrot_nvfp4",
-            64,
-            marks=pytest.mark.skipif(
-                not _NVFP4_MOE_GPU_AVAILABLE,
-                reason="requires NVIDIA SM12x",
-            ),
-        ),
-        pytest.param(
-            "nvfp4_w4a16",
-            0,
-            marks=pytest.mark.skipif(
-                not _NVFP4_MOE_GPU_AVAILABLE,
-                reason="requires NVIDIA SM12x",
-            ),
-        ),
-        pytest.param(
-            "convrot_nvfp4_w4a16",
-            64,
-            marks=pytest.mark.skipif(
-                not _NVFP4_MOE_GPU_AVAILABLE,
-                reason="requires NVIDIA SM12x",
-            ),
-        ),
-        pytest.param(
-            "convrot_int8",
-            64,
-            marks=pytest.mark.skipif(
-                not _INT8_MOE_GPU_AVAILABLE,
-                reason="requires supported ConvRot INT8 GPU target (ROCm or NVIDIA SM80+)",
-            ),
-        ),
-    ],
-)
-def test_gpu_prefill_skew_tails_waves_and_launches(
-    weight_format: MoEFormat, group_size: int
-) -> None:
+def test_gpu_prefill_skew_tails_waves_and_launches() -> None:
+    weight_format: MoEFormat = "convrot_int8"
+    group_size = 64
     torch.manual_seed(850 + group_size)
     w = _make_moe_weights(
         3,
@@ -5157,7 +3779,7 @@ def test_gpu_prefill_skew_tails_waves_and_launches(
             x_skew, w, ids_skew, wts_skew, expert_to_slot=torch.tensor([1, 2, 0], device="cuda")
         )
     )
-    _assert_prefill_launch_counts(launches, weight_format)
+    _assert_prefill_launch_counts(launches)
     _assert_matches_reference(
         actual_skew,
         _reference_for_weights(
@@ -5272,111 +3894,13 @@ def test_gpu_prefill_skew_tails_waves_and_launches(
 
 
 @pytest.mark.gpu
-@pytest.mark.skipif(not _NVFP4_MOE_GPU_AVAILABLE, reason="requires NVIDIA SM12x")
-def test_gpu_prefill_extreme_global_scales() -> None:
-    torch.manual_seed(880)
-    # Extreme NVFP4 global scales (0.0, 1e-30, and FP16 1e-8) in dense M=36 prefill.
-    w_base = _make_moe_weights(
-        2, 64, 64, weight_format="nvfp4_w4a16", dtype=torch.float32, device="cuda", seed=881
-    )
-    q_max = torch.full_like(w_base.gate_up_qdata, 0x77)
-    dq_max = torch.full_like(w_base.down_qdata, 0x77)
-    ones_f8 = torch.ones_like(w_base.gate_up_scale.float()).to(torch.float8_e4m3fn)
-    d_ones_f8 = torch.ones_like(w_base.down_scale.float()).to(torch.float8_e4m3fn)
-    w_zero_tiny = MoEWeights.from_quantized(
-        q_max,
-        ones_f8,
-        dq_max,
-        d_ones_f8,
-        logical_dtype=torch.float32,
-        gate_up_global_scale=torch.tensor([0.0, 1e-30], device="cuda", dtype=torch.float32),
-        down_global_scale=torch.tensor([1.0, 1e-30], device="cuda", dtype=torch.float32),
-    )
-    w_fp16_base = _make_moe_weights(
-        2,
-        64,
-        64,
-        weight_format="nvfp4_w4a16",
-        activation_fn="gelu_tanh",
-        dtype=torch.float16,
-        device="cuda",
-        seed=882,
-    )
-    w_fp16_tiny = MoEWeights.from_quantized(
-        torch.full_like(w_fp16_base.gate_up_qdata, 0x77),
-        torch.full_like(w_fp16_base.gate_up_scale.float(), 448.0).to(torch.float8_e4m3fn),
-        torch.full_like(w_fp16_base.down_qdata, 0x77),
-        torch.full_like(w_fp16_base.down_scale.float(), 448.0).to(torch.float8_e4m3fn),
-        logical_dtype=torch.float16,
-        gate_up_global_scale=torch.tensor([0.0, 1e-8], device="cuda", dtype=torch.float32),
-        down_global_scale=torch.tensor([1.0, 1e4], device="cuda", dtype=torch.float32),
-        activation_fn="gelu_tanh",
-    )
-    ids_gs = torch.tensor([[0, 1]], device="cuda", dtype=torch.int64).repeat(36, 1)
-    wts_gs = torch.ones((36, 2), device="cuda", dtype=torch.float32)
-    x_huge = torch.full((36, 64), 1e37, device="cuda", dtype=torch.float32)
-    actual_32 = moe_ffn(x_huge, w_zero_tiny, ids_gs, wts_gs)
-    expected_32 = _reference_for_weights(x_huge, w_zero_tiny, ids_gs, wts_gs).to("cuda")
-    assert torch.isfinite(actual_32).all()
-    assert float(actual_32.abs().min()) > 0.0
-    torch.testing.assert_close(actual_32, expected_32, rtol=1e-4, atol=1e-4)
-
-    x_fp16_sub = torch.full((36, 64), 2e-4, device="cuda", dtype=torch.float16)
-    wts_16 = torch.ones((36, 2), device="cuda", dtype=torch.float16)
-    actual_16 = moe_ffn(x_fp16_sub, w_fp16_tiny, ids_gs, wts_16)
-    expected_16 = _reference_for_weights(x_fp16_sub, w_fp16_tiny, ids_gs, wts_16).to("cuda")
-    assert torch.isfinite(actual_16).all()
-    assert float(actual_16.abs().min()) > 0.0
-    torch.testing.assert_close(actual_16, expected_16, rtol=2e-2, atol=1e-4)
-
-
-@pytest.mark.gpu
-@pytest.mark.parametrize(
-    ("weight_format", "group_size"),
-    [
-        pytest.param(
-            "nvfp4",
-            0,
-            marks=pytest.mark.skipif(
-                not _NVFP4_MOE_GPU_AVAILABLE,
-                reason="requires NVIDIA SM12x",
-            ),
-        ),
-        pytest.param(
-            "convrot_nvfp4",
-            64,
-            marks=pytest.mark.skipif(
-                not _NVFP4_MOE_GPU_AVAILABLE,
-                reason="requires NVIDIA SM12x",
-            ),
-        ),
-        pytest.param(
-            "nvfp4_w4a16",
-            0,
-            marks=pytest.mark.skipif(
-                not _NVFP4_MOE_GPU_AVAILABLE,
-                reason="requires NVIDIA SM12x",
-            ),
-        ),
-        pytest.param(
-            "convrot_nvfp4_w4a16",
-            64,
-            marks=pytest.mark.skipif(
-                not _NVFP4_MOE_GPU_AVAILABLE,
-                reason="requires NVIDIA SM12x",
-            ),
-        ),
-        pytest.param(
-            "convrot_int8",
-            256,
-            marks=pytest.mark.skipif(
-                not _INT8_MOE_GPU_AVAILABLE,
-                reason="requires supported ConvRot INT8 GPU target (ROCm or NVIDIA SM80+)",
-            ),
-        ),
-    ],
+@pytest.mark.skipif(
+    not _INT8_MOE_GPU_AVAILABLE,
+    reason="requires supported ConvRot INT8 GPU target (ROCm or NVIDIA SM80+)",
 )
-def test_gpu_prefill_multichunk(weight_format: MoEFormat, group_size: int) -> None:
+def test_gpu_prefill_multichunk() -> None:
+    weight_format: MoEFormat = "convrot_int8"
+    group_size = 256
     # Natural multi-chunk prefill (M=600, top_k=64, H=4096, I=1024 exceeds 512 MiB workspace).
     torch.manual_seed(890 + group_size)
     w_mc = _make_moe_weights(
@@ -5426,55 +3950,12 @@ def test_gpu_prefill_multichunk(weight_format: MoEFormat, group_size: int) -> No
 
 @pytest.mark.gpu
 @pytest.mark.skipif(
-    not (_NVFP4_MOE_GPU_AVAILABLE or _INT8_MOE_GPU_AVAILABLE),
-    reason="requires NVIDIA SM12x or supported ConvRot INT8 GPU target",
+    not _INT8_MOE_GPU_AVAILABLE,
+    reason="requires supported ConvRot INT8 GPU target (ROCm or NVIDIA SM80+)",
 )
-@pytest.mark.parametrize(
-    ("weight_format", "group_size"),
-    [
-        pytest.param(
-            "nvfp4",
-            0,
-            marks=pytest.mark.skipif(
-                not _NVFP4_MOE_GPU_AVAILABLE,
-                reason="requires NVIDIA SM12x",
-            ),
-        ),
-        pytest.param(
-            "convrot_nvfp4",
-            64,
-            marks=pytest.mark.skipif(
-                not _NVFP4_MOE_GPU_AVAILABLE,
-                reason="requires NVIDIA SM12x",
-            ),
-        ),
-        pytest.param(
-            "nvfp4_w4a16",
-            0,
-            marks=pytest.mark.skipif(
-                not _NVFP4_MOE_GPU_AVAILABLE,
-                reason="requires NVIDIA SM12x",
-            ),
-        ),
-        pytest.param(
-            "convrot_nvfp4_w4a16",
-            64,
-            marks=pytest.mark.skipif(
-                not _NVFP4_MOE_GPU_AVAILABLE,
-                reason="requires NVIDIA SM12x",
-            ),
-        ),
-        pytest.param(
-            "convrot_int8",
-            64,
-            marks=pytest.mark.skipif(
-                not _INT8_MOE_GPU_AVAILABLE,
-                reason="requires supported ConvRot INT8 GPU target (ROCm or NVIDIA SM80+)",
-            ),
-        ),
-    ],
-)
-def test_gpu_prefill_cuda_graph_replay(weight_format: MoEFormat, group_size: int) -> None:
+def test_gpu_prefill_cuda_graph_replay() -> None:
+    weight_format: MoEFormat = "convrot_int8"
+    group_size = 64
     torch.manual_seed(900 + group_size)
     weights = _make_moe_weights(
         4,
@@ -5550,55 +4031,12 @@ def test_gpu_prefill_cuda_graph_replay(weight_format: MoEFormat, group_size: int
 
 @pytest.mark.gpu
 @pytest.mark.skipif(
-    not (_NVFP4_MOE_GPU_AVAILABLE or _INT8_MOE_GPU_AVAILABLE),
-    reason="requires NVIDIA SM12x or supported ConvRot INT8 GPU target",
+    not _INT8_MOE_GPU_AVAILABLE,
+    reason="requires supported ConvRot INT8 GPU target (ROCm or NVIDIA SM80+)",
 )
-@pytest.mark.parametrize(
-    ("weight_format", "group_size"),
-    [
-        pytest.param(
-            "nvfp4",
-            0,
-            marks=pytest.mark.skipif(
-                not _NVFP4_MOE_GPU_AVAILABLE,
-                reason="requires NVIDIA SM12x",
-            ),
-        ),
-        pytest.param(
-            "convrot_nvfp4",
-            64,
-            marks=pytest.mark.skipif(
-                not _NVFP4_MOE_GPU_AVAILABLE,
-                reason="requires NVIDIA SM12x",
-            ),
-        ),
-        pytest.param(
-            "nvfp4_w4a16",
-            0,
-            marks=pytest.mark.skipif(
-                not _NVFP4_MOE_GPU_AVAILABLE,
-                reason="requires NVIDIA SM12x",
-            ),
-        ),
-        pytest.param(
-            "convrot_nvfp4_w4a16",
-            64,
-            marks=pytest.mark.skipif(
-                not _NVFP4_MOE_GPU_AVAILABLE,
-                reason="requires NVIDIA SM12x",
-            ),
-        ),
-        pytest.param(
-            "convrot_int8",
-            64,
-            marks=pytest.mark.skipif(
-                not _INT8_MOE_GPU_AVAILABLE,
-                reason="requires supported ConvRot INT8 GPU target (ROCm or NVIDIA SM80+)",
-            ),
-        ),
-    ],
-)
-def test_gpu_prefill_compile_dynamic_all_regimes(weight_format: MoEFormat, group_size: int) -> None:
+def test_gpu_prefill_compile_dynamic_all_regimes() -> None:
+    weight_format: MoEFormat = "convrot_int8"
+    group_size = 64
     torch.manual_seed(920 + group_size)
     weights = _make_moe_weights(
         4,
@@ -5663,43 +4101,36 @@ def test_gpu_prefill_compile_dynamic_all_regimes(weight_format: MoEFormat, group
 
 @pytest.mark.gpu
 @pytest.mark.skipif(
-    torch.cuda.device_count() < 2 or not (_NVFP4_MOE_GPU_AVAILABLE or _INT8_MOE_GPU_AVAILABLE),
+    torch.cuda.device_count() < 2 or not _INT8_MOE_GPU_AVAILABLE,
     reason="requires at least two GPUs with a supported MoE backend",
 )
 def test_gpu_prefill_noncurrent_device() -> None:
     torch.manual_seed(950)
-    formats: list[tuple[MoEFormat, int]] = []
-    if _NVFP4_MOE_GPU_AVAILABLE:
-        formats.extend([("nvfp4_w4a16", 0), ("convrot_nvfp4_w4a16", 64)])
-    if _INT8_MOE_GPU_AVAILABLE:
-        formats.append(("convrot_int8", 64))
-
     with torch.cuda.device(0):
         target_device = torch.device("cuda", 1)
         x_d1 = torch.randn((32, 256), device=target_device, dtype=torch.bfloat16)
         ids_d1 = torch.randint(0, 2, (32, 2), device=target_device, dtype=torch.int64)
         wts_d1 = torch.rand((32, 2), device=target_device, dtype=torch.bfloat16) + 0.1
-        for weight_format, group_size in formats:
-            w_d1 = _make_moe_weights(
-                2,
-                256,
-                256,
-                weight_format=weight_format,
-                group_size=group_size,
-                dtype=torch.bfloat16,
-                device=target_device,
-                seed=950 + group_size,
-            )
-            prepared = prepare_input(x_d1, w_d1)
-            assert torch.cuda.current_device() == 0
-            assert prepared.data.device == target_device
-            actual = moe_ffn(x_d1, w_d1, ids_d1, wts_d1, prepared_input=prepared)
-            assert torch.cuda.current_device() == 0
-            assert actual.device == target_device
-            expected = _reference_for_weights(x_d1, w_d1, ids_d1, wts_d1)
-            _assert_matches_reference(
-                actual, expected, weight_format=weight_format, dtype=torch.bfloat16
-            )
+        w_d1 = _make_moe_weights(
+            2,
+            256,
+            256,
+            weight_format="convrot_int8",
+            group_size=64,
+            dtype=torch.bfloat16,
+            device=target_device,
+            seed=1014,
+        )
+        prepared = prepare_input(x_d1, w_d1)
+        assert torch.cuda.current_device() == 0
+        assert prepared.data.device == target_device
+        actual = moe_ffn(x_d1, w_d1, ids_d1, wts_d1, prepared_input=prepared)
+        assert torch.cuda.current_device() == 0
+        assert actual.device == target_device
+        expected = _reference_for_weights(x_d1, w_d1, ids_d1, wts_d1)
+        _assert_matches_reference(
+            actual, expected, weight_format="convrot_int8", dtype=torch.bfloat16
+        )
 
 
 _NVIDIA_TRELLIS_TARGETS = [GPUTarget("cuda", 75, 32), *_NVIDIA_TARGETS]
@@ -6279,10 +4710,6 @@ def test_offline_nvidia_sm12x_trellis_w8a8_fast_paths_and_exclusions() -> None:
 
 def test_offline_trellis_compile_validation_errors() -> None:
     sm80 = GPUTarget("cuda", 80, 32)
-    with pytest.raises(ValueError, match="high_first"):
-        moe_triton.compile_moe_kernels(
-            sm80, weight_format="convrot_trellis", group_size=64, high_first=True
-        )
     with pytest.raises(ValueError, match="variable_rows=True"):
         moe_triton.compile_moe_kernels(
             sm80,
@@ -7895,15 +6322,10 @@ def test_gpu_trellis_reference_cuda_graph_replay(layout_kind: TrellisLayoutKind)
         (target, weight_format, group_size)
         for target in _NVIDIA_TRELLIS_TARGETS
         for weight_format, group_size in (
-            ("nvfp4_w4a16", 0),
-            ("convrot_nvfp4_w4a16", 64),
             ("convrot_trellis", 64),
             ("convrot_int8", 64),
         )
         if not (target.arch < 80 and weight_format == "convrot_int8")
-        and not (
-            target.arch // 10 != 12 and weight_format in ("nvfp4_w4a16", "convrot_nvfp4_w4a16")
-        )
     ],
 )
 @pytest.mark.parametrize(("rows", "split_k"), [(1, 2), (256, 1)])
@@ -7957,14 +6379,10 @@ def test_offline_nvidia_int8_unaligned_nk_compile_zero_spills(
         (target, weight_format, group_size)
         for target in _NVIDIA_TRELLIS_TARGETS
         for weight_format, group_size in (
-            ("nvfp4_w4a16", 0),
             ("convrot_trellis", 64),
             ("convrot_int8", 64),
         )
         if not (target.arch < 80 and weight_format == "convrot_int8")
-        and not (
-            target.arch // 10 != 12 and weight_format in ("nvfp4_w4a16", "convrot_nvfp4_w4a16")
-        )
     ],
 )
 def test_offline_nvidia_batched_block_p_1024_compile_zero_spills(
@@ -7989,7 +6407,7 @@ def test_offline_nvidia_batched_block_p_1024_compile_zero_spills(
 
 @pytest.mark.parametrize(
     ("weight_format", "group_size"),
-    [("nvfp4_w4a16", 0), ("convrot_trellis", 64), ("convrot_int8", 64)],
+    [("convrot_trellis", 64), ("convrot_int8", 64)],
 )
 @pytest.mark.parametrize(("rows", "split_k"), [(1, 2), (4, 1), (256, 1)])
 def test_offline_optional_null_pointers_compile_zero_spills(
@@ -8000,8 +6418,6 @@ def test_offline_optional_null_pointers_compile_zero_spills(
 ) -> None:
     for target in _NVIDIA_TRELLIS_TARGETS:
         if target.arch < 80 and weight_format == "convrot_int8":
-            continue
-        if target.arch // 10 != 12 and weight_format == "nvfp4_w4a16":
             continue
         _compile_nvidia_and_assert_clean(
             target,
@@ -8014,10 +6430,9 @@ def test_offline_optional_null_pointers_compile_zero_spills(
             intermediate_size=512,
             group_size=group_size,
             has_slot_map=False,
-            has_global_scale=False,
             split_k=split_k,
         )
-    if sys.platform == "linux" and weight_format != "nvfp4_w4a16":
+    if sys.platform == "linux":
         amd_target = GPUTarget("hip", "gfx1201", 32)
         compiled = moe_triton.compile_moe_kernels(
             amd_target,
@@ -8029,7 +6444,6 @@ def test_offline_optional_null_pointers_compile_zero_spills(
             intermediate_size=512,
             group_size=group_size,
             has_slot_map=False,
-            has_global_scale=False,
             split_k=split_k,
         )
         for name, kernel in compiled.items():
@@ -8054,8 +6468,6 @@ def test_gpu_m1_top_k_exceeds_cuda_grid_y_limit() -> None:
         # Wide H on ConvRot Trellis M1 (down_proj grid_x * blockDim.x exceeds HIP grid_size_x).
         ("convrot_trellis", 64, 4096, 256, expected_trellis_gemv),
     ]
-    if _NVFP4_MOE_GPU_AVAILABLE:
-        formats.append(("nvfp4_w4a16", 0, 64, 64, "nvfp4_moe_m1_gemv_kernel"))
     if _INT8_MOE_GPU_AVAILABLE:
         formats.append(("convrot_int8", 64, 64, 64, "int8_moe_m1_matmul_kernel"))
 
@@ -8099,23 +6511,30 @@ def test_gpu_m1_top_k_exceeds_cuda_grid_y_limit() -> None:
                 dtype=torch.bfloat16,
             )
 
-    if _NVFP4_MOE_GPU_AVAILABLE:
+    if _INT8_MOE_GPU_AVAILABLE:
         # rows=2, top_k=70_000 triggers _select_moe_execution_regime prefill-to-M1 fallback.
-        w_nvfp4 = _make_moe_weights(
-            2, 64, 64, weight_format="nvfp4_w4a16", dtype=torch.bfloat16, device="cuda", seed=1005
+        w_int8 = _make_moe_weights(
+            2,
+            64,
+            64,
+            weight_format="convrot_int8",
+            group_size=64,
+            dtype=torch.bfloat16,
+            device="cuda",
+            seed=1005,
         )
         x_two = torch.randn((2, 64), device="cuda", dtype=torch.bfloat16)
         ids_two = ids.repeat(2, 1)
         wts_two = wts.repeat(2, 1)
         actual_two, launches_two = _record_triton_launches(
-            lambda: moe_ffn(x_two, w_nvfp4, ids_two, wts_two, active_slots_hint=2)
+            lambda: moe_ffn(x_two, w_int8, ids_two, wts_two, active_slots_hint=2)
         )
-        assert "nvfp4_moe_m1_gemv_kernel" in launches_two
+        assert "int8_moe_m1_matmul_kernel" in launches_two
         assert "moe_m1_weighted_reduce_kernel" in launches_two
         _assert_matches_reference(
             actual_two,
-            _independent_moe_oracle(x_two, w_nvfp4, ids_two, wts_two),
-            weight_format="nvfp4_w4a16",
+            _independent_moe_oracle(x_two, w_int8, ids_two, wts_two),
+            weight_format="convrot_int8",
             dtype=torch.bfloat16,
         )
 
@@ -8123,102 +6542,27 @@ def test_gpu_m1_top_k_exceeds_cuda_grid_y_limit() -> None:
         if torch.cuda.get_device_properties(0).multi_processor_count >= 32:
             w_splitk = _make_moe_weights(
                 2,
-                8192,
+                16384,
                 256,
-                weight_format="nvfp4_w4a16",
+                weight_format="convrot_int8",
+                group_size=256,
                 dtype=torch.bfloat16,
                 device="cuda",
                 seed=1006,
             )
-            x_splitk = torch.randn((1, 8192), device="cuda", dtype=torch.bfloat16)
+            x_splitk = torch.randn((1, 16384), device="cuda", dtype=torch.bfloat16)
             actual_sk, launches_sk = _record_triton_launches(
                 lambda: moe_ffn(x_splitk, w_splitk, ids, wts, active_slots_hint=2)
             )
-            assert "nvfp4_moe_m1_gemv_kernel" in launches_sk
+            assert "int8_moe_m1_matmul_kernel" in launches_sk
             assert "moe_splitk_reduce_kernel" in launches_sk
-            assert "moe_m1_activate_rotate_kernel" in launches_sk
+            assert "int8_moe_activate_quant_kernel" in launches_sk
             _assert_matches_reference(
                 actual_sk,
                 _independent_moe_oracle(x_splitk, w_splitk, ids, wts),
-                weight_format="nvfp4_w4a16",
+                weight_format="convrot_int8",
                 dtype=torch.bfloat16,
             )
-
-
-@pytest.mark.gpu
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA/ROCm GPU")
-def test_gpu_nvfp4_moe_rejects_unsupported_targets_without_mutation_or_fallback(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    torch.manual_seed(1010)
-    gpu_weights: list[MoEWeights] = []
-    for fmt, gs in (
-        ("nvfp4", 0),
-        ("convrot_nvfp4", 64),
-        ("nvfp4_w4a16", 0),
-        ("convrot_nvfp4_w4a16", 64),
-    ):
-        cpu_w = _make_moe_weights(
-            2,
-            64,
-            64,
-            weight_format=fmt,  # type: ignore[arg-type]
-            group_size=gs,
-            dtype=torch.bfloat16,
-            device="cpu",
-            seed=1010 + gs,
-        )
-        gpu_weights.append(
-            MoEWeights.from_quantized(
-                cpu_w.gate_up_qdata.cuda(),
-                cpu_w.gate_up_scale.cuda(),
-                cpu_w.down_qdata.cuda(),
-                cpu_w.down_scale.cuda(),
-                logical_dtype=torch.bfloat16,
-                gate_up_global_scale=(
-                    None
-                    if cpu_w.gate_up_global_scale is None
-                    else cpu_w.gate_up_global_scale.cuda()
-                ),
-                down_global_scale=(
-                    None if cpu_w.down_global_scale is None else cpu_w.down_global_scale.cuda()
-                ),
-                group_size=gs,
-                act_quant=cpu_w.act_quant,
-            )
-        )
-
-    def _fail_reference(*_args: object, **_kwargs: object) -> torch.Tensor:
-        raise AssertionError("unexpected reference fallback on unsupported GPU target")
-
-    monkeypatch.setattr(moe_reference, "moe_ffn_reference", _fail_reference)
-    for spec in ((7, 5), (8, 9), "gfx1201"):
-        if isinstance(spec, tuple):
-            mock_cuda_target(monkeypatch, spec)
-        else:
-            mock_rocm_target(monkeypatch, spec)
-        for weights in gpu_weights:
-            for rows in (2, 0):
-                x = torch.randn((rows, 64), device="cuda", dtype=torch.bfloat16)
-                ids = torch.zeros((rows, 2), device="cuda", dtype=torch.int64)
-                wts = torch.full((rows, 2), 0.5, device="cuda", dtype=torch.bfloat16)
-                with pytest.raises(ValueError, match="SM12x"):
-                    moe_ffn(x, weights, ids, wts)
-
-                out = torch.full((rows, 64), 7.0, device="cuda", dtype=torch.bfloat16)
-                expected_out = out.clone()
-                prev_version = out._version
-                with pytest.raises(ValueError, match="SM12x"):
-                    moe_ffn(x, weights, ids, wts, out=out)
-                assert out._version == prev_version
-                assert torch.equal(out, expected_out)
-
-                with torch.inference_mode():
-                    inf_out = torch.full((rows, 64), 7.0, device="cuda", dtype=torch.bfloat16)
-                    expected_inf = inf_out.clone()
-                    with pytest.raises(ValueError, match="SM12x"):
-                        moe_ffn(x, weights, ids, wts, out=inf_out)
-                    assert torch.equal(inf_out, expected_inf)
 
 
 @pytest.mark.gpu
@@ -8258,7 +6602,7 @@ def test_gpu_sm70_trellis_gelu_tanh_falls_back_to_reference(
 def test_compile_dynamic_active_slots_hint_single_frame() -> None:
     torch.manual_seed(1015)
     weights = _make_moe_weights(
-        4, 64, 64, weight_format="nvfp4_w4a16", dtype=torch.float32, seed=1016
+        4, 64, 64, weight_format="convrot_int8", group_size=64, dtype=torch.float32, seed=1016
     )
 
     def _fn(inp: torch.Tensor, ids: torch.Tensor, wts: torch.Tensor) -> torch.Tensor:
@@ -8274,109 +6618,16 @@ def test_compile_dynamic_active_slots_hint_single_frame() -> None:
         actual = compiled(x, ids, wts)
         expected = _reference_for_weights(x, weights, ids, wts)
         _assert_matches_reference(
-            actual, expected, weight_format="nvfp4_w4a16", dtype=torch.float32
+            actual, expected, weight_format="convrot_int8", dtype=torch.float32
         )
     assert counter.frame_count == 1
     torch._dynamo.reset()
 
 
-@pytest.mark.gpu
-@pytest.mark.skipif(not _NVFP4_MOE_GPU_AVAILABLE, reason="requires NVIDIA SM12x")
-@pytest.mark.parametrize(("weight_format", "group_size"), [("nvfp4", 0), ("convrot_nvfp4", 64)])
-def test_gpu_nvfp4_w4a4_hybrid_regimes_dense_tile_and_extreme_scales(
-    weight_format: MoEFormat, group_size: int
-) -> None:
-    torch.manual_seed(1020 + group_size)
-    num_slots, hidden_size, inter_size = 3, 128, 128
-    up_hp, down_hp = _make_dense_weights(
-        num_slots,
-        hidden_size,
-        inter_size,
-        dtype=torch.bfloat16,
-        device="cuda",
-        seed=1025 + group_size,
-    )
-    w_dyn = MoEWeights.from_hp(up_hp, down_hp, weight_format=weight_format, group_size=group_size)
-    w_a16_fmt: MoEFormat = "convrot_nvfp4_w4a16" if group_size > 0 else "nvfp4_w4a16"
-    w_a16 = MoEWeights.from_hp(up_hp, down_hp, weight_format=w_a16_fmt, group_size=group_size)
-
-    # M=1 and batched decode keep W4A16 execution; prefill switches to W4A4 (including dense BM=64).
-    for rows in (1, 8):
-        x_dec = torch.randn((rows, hidden_size), device="cuda", dtype=torch.bfloat16)
-        ids_dec = torch.randint(0, num_slots, (rows, 2), device="cuda", dtype=torch.int64)
-        wts_dec = torch.softmax(torch.randn((rows, 2), device="cuda"), dim=-1).to(torch.bfloat16)
-        out_dyn, launches_dec = _record_triton_launches(
-            lambda x_dec=x_dec, ids_dec=ids_dec, wts_dec=wts_dec: moe_ffn(
-                x_dec, w_dyn, ids_dec, wts_dec
-            )
-        )
-        out_a16 = moe_ffn(x_dec, w_a16, ids_dec, wts_dec)
-        assert "nvfp4_w4a4_moe_grouped_gemm_kernel" not in launches_dec
-        torch.testing.assert_close(out_dyn, out_a16, rtol=1e-3, atol=1e-3)
-
-    # Dense prefill (256 * 2 / 3 > 128 -> BM=64), with an all-zero input row and global_scale=None.
-    x_dense = torch.randn((256, hidden_size), device="cuda", dtype=torch.bfloat16)
-    x_dense[0].zero_()
-    x_dense[-1].zero_()
-    ids_dense = torch.randint(0, num_slots, (256, 2), device="cuda", dtype=torch.int64)
-    wts_dense = torch.softmax(torch.randn((256, 2), device="cuda"), dim=-1).to(torch.bfloat16)
-    out_dense, launches_dense = _record_triton_launches(
-        lambda: moe_ffn(x_dense, w_dyn, ids_dense, wts_dense)
-    )
-    assert launches_dense.count("nvfp4_w4a4_moe_grouped_gemm_kernel") == 2
-    ref_w4a4 = _reference_for_weights(x_dense, w_dyn, ids_dense, wts_dense)
-    ref_w4a16 = _reference_for_weights(x_dense, w_a16, ids_dense, wts_dense)
-    _assert_matches_reference(
-        out_dense, ref_w4a4, weight_format=weight_format, dtype=torch.bfloat16
-    )
-    assert torch.equal(out_dense[0], torch.zeros_like(out_dense[0]))
-    assert torch.equal(out_dense[-1], torch.zeros_like(out_dense[-1]))
-    # Confirm actual W4A4 quantization noise (not a silent W4A16 fallback).
-    diff_vs_a16 = (out_dense.float() - ref_w4a16.to("cuda").float()).norm() / ref_w4a16.to(
-        "cuda"
-    ).float().norm().clamp_min(1e-6)
-    assert float(diff_vs_a16) > 1e-2
-
-    # Extreme global scales (0.0, 1e-30, and 1e37 inputs) and per-tensor weight global scale=None.
-    w_no_gs = MoEWeights.from_hp(
-        up_hp,
-        down_hp,
-        weight_format=weight_format,
-        group_size=group_size,
-        compute_per_tensor_scale=False,
-    )
-    out_no_gs = moe_ffn(x_dense[:32], w_no_gs, ids_dense[:32], wts_dense[:32])
-    ref_no_gs = _reference_for_weights(x_dense[:32], w_no_gs, ids_dense[:32], wts_dense[:32])
-    _assert_matches_reference(
-        out_no_gs, ref_no_gs, weight_format=weight_format, dtype=torch.bfloat16
-    )
-    if group_size == 0:
-        w_base32 = _make_moe_weights(
-            2, 64, 64, weight_format="nvfp4", dtype=torch.float32, device="cuda", seed=1030
-        )
-        w_extreme = MoEWeights.from_quantized(
-            torch.full_like(w_base32.gate_up_qdata, 0x77),
-            torch.ones_like(w_base32.gate_up_scale.float()).to(torch.float8_e4m3fn),
-            torch.full_like(w_base32.down_qdata, 0x77),
-            torch.ones_like(w_base32.down_scale.float()).to(torch.float8_e4m3fn),
-            logical_dtype=torch.float32,
-            gate_up_global_scale=torch.tensor([0.0, 1e-30], device="cuda", dtype=torch.float32),
-            down_global_scale=torch.tensor([1.0, 1e-30], device="cuda", dtype=torch.float32),
-            act_quant="dynamic",
-        )
-        x_huge = torch.full((36, 64), 1e37, device="cuda", dtype=torch.float32)
-        ids_gs = torch.tensor([[0, 1]], device="cuda", dtype=torch.int64).repeat(36, 1)
-        wts_gs = torch.ones((36, 2), device="cuda", dtype=torch.float32)
-        actual_ext = moe_ffn(x_huge, w_extreme, ids_gs, wts_gs)
-        expected_ext = _reference_for_weights(x_huge, w_extreme, ids_gs, wts_gs).to("cuda")
-        assert torch.isfinite(actual_ext).all()
-        torch.testing.assert_close(actual_ext, expected_ext, rtol=1e-4, atol=1e-4)
-
-
 def test_swiglu_clamped_validation_bounds_out_version_and_linear_isolation() -> None:
     torch.manual_seed(1100)
     w_base = _make_moe_weights(
-        2, 64, 64, weight_format="nvfp4_w4a16", dtype=torch.float32, seed=1101
+        2, 64, 64, weight_format="convrot_int8", group_size=64, dtype=torch.float32, seed=1101
     )
     x = torch.randn((2, 64), dtype=torch.float32)
     ids = torch.tensor([[0, 1], [1, 0]], dtype=torch.int64)
@@ -8392,7 +6643,8 @@ def test_swiglu_clamped_validation_bounds_out_version_and_linear_isolation() -> 
                 MoEWeights.from_hp(
                     up_hp,
                     down_hp,
-                    weight_format="nvfp4_w4a16",
+                    weight_format="convrot_int8",
+                    group_size=64,
                     activation_fn=plain_act,
                     gate_bound=bad_pair[0],
                     up_bound=bad_pair[1],
@@ -8406,8 +6658,7 @@ def test_swiglu_clamped_validation_bounds_out_version_and_linear_isolation() -> 
                     w_base.gate_up_scale,
                     w_base.down_qdata,
                     w_base.down_scale,
-                    w_base.gate_up_global_scale,
-                    w_base.down_global_scale,
+                    group_size=64,
                     activation_fn=plain_act,
                     gate_bound=bad_pair[0],
                     up_bound=bad_pair[1],
@@ -8429,7 +6680,8 @@ def test_swiglu_clamped_validation_bounds_out_version_and_linear_isolation() -> 
             MoEWeights.from_hp(
                 up_hp,
                 down_hp,
-                weight_format="nvfp4_w4a16",
+                weight_format="convrot_int8",
+                group_size=64,
                 activation_fn="swiglu_clamped",
                 gate_bound=missing_pair[0],
                 up_bound=missing_pair[1],
@@ -8441,8 +6693,7 @@ def test_swiglu_clamped_validation_bounds_out_version_and_linear_isolation() -> 
                 w_base.down_qdata,
                 w_base.down_scale,
                 logical_dtype=torch.float32,
-                gate_up_global_scale=w_base.gate_up_global_scale,
-                down_global_scale=w_base.down_global_scale,
+                group_size=64,
                 activation_fn="swiglu_clamped",
                 gate_bound=missing_pair[0],
                 up_bound=missing_pair[1],
@@ -8453,7 +6704,8 @@ def test_swiglu_clamped_validation_bounds_out_version_and_linear_isolation() -> 
             MoEWeights.from_hp(
                 up_hp,
                 down_hp,
-                weight_format="nvfp4_w4a16",
+                weight_format="convrot_int8",
+                group_size=64,
                 activation_fn="swiglu_clamped",
                 gate_bound=bad_val,
                 up_bound=2.0,
@@ -8467,8 +6719,7 @@ def test_swiglu_clamped_validation_bounds_out_version_and_linear_isolation() -> 
                 w_base.gate_up_scale,
                 w_base.down_qdata,
                 w_base.down_scale,
-                w_base.gate_up_global_scale,
-                w_base.down_global_scale,
+                group_size=64,
                 activation_fn="swiglu_clamped",
                 gate_bound=2.0,
                 up_bound=bad_val,
@@ -8482,8 +6733,7 @@ def test_swiglu_clamped_validation_bounds_out_version_and_linear_isolation() -> 
                 w_base.down_qdata,
                 w_base.down_scale,
                 logical_dtype=torch.float32,
-                gate_up_global_scale=w_base.gate_up_global_scale,
-                down_global_scale=w_base.down_global_scale,
+                group_size=64,
                 activation_fn="swiglu_clamped",
                 gate_bound=bad_type,  # type: ignore[arg-type]
                 up_bound=2.0,
@@ -8503,8 +6753,7 @@ def test_swiglu_clamped_validation_bounds_out_version_and_linear_isolation() -> 
             w_base.down_qdata,
             w_base.down_scale,
             out,
-            w_base.gate_up_global_scale,
-            w_base.down_global_scale,
+            group_size=64,
             activation_fn="swiglu_clamped",
             gate_bound=-2.0,
             up_bound=2.0,
@@ -8524,8 +6773,7 @@ def test_swiglu_clamped_validation_bounds_out_version_and_linear_isolation() -> 
                 w_base.down_qdata,
                 w_base.down_scale,
                 inf_out,
-                w_base.gate_up_global_scale,
-                w_base.down_global_scale,
+                group_size=64,
                 activation_fn="swiglu_clamped",
                 gate_bound=-2.0,
                 up_bound=2.0,
@@ -8547,10 +6795,6 @@ def test_swiglu_clamped_faketensor_all_formats() -> None:
     x_bf16 = torch.randn(2, 64, dtype=torch.bfloat16)
     wts_bf16 = torch.full((2, 2), 0.5, dtype=torch.bfloat16)
     for weight_format, group_size in (
-        ("nvfp4", 0),
-        ("convrot_nvfp4", 64),
-        ("nvfp4_w4a16", 0),
-        ("convrot_nvfp4_w4a16", 64),
         ("convrot_int8", 64),
         ("convrot_trellis", 64),
     ):
@@ -8576,16 +6820,6 @@ def test_swiglu_clamped_faketensor_all_formats() -> None:
                 fake_mode.from_tensor(real_w.down_qdata),
                 fake_mode.from_tensor(real_w.down_scale),
                 logical_dtype=torch.bfloat16,
-                gate_up_global_scale=(
-                    None
-                    if real_w.gate_up_global_scale is None
-                    else fake_mode.from_tensor(real_w.gate_up_global_scale)
-                ),
-                down_global_scale=(
-                    None
-                    if real_w.down_global_scale is None
-                    else fake_mode.from_tensor(real_w.down_global_scale)
-                ),
                 group_size=real_w.group_size,
                 activation_fn="swiglu_clamped",
                 up_first=False,
@@ -8601,7 +6835,6 @@ def test_swiglu_clamped_faketensor_all_formats() -> None:
                 ),
                 gate_up_block_size=real_w.gate_up_block_size,
                 down_block_size=real_w.down_block_size,
-                act_quant=real_w.act_quant,
                 gate_bound=5.0,
                 up_bound=6.0,
             )
@@ -8637,7 +6870,8 @@ def test_swiglu_clamped_semantics_asymmetry_and_up_first_reference() -> None:
     w_gf_true = MoEWeights.from_hp(
         gate_up_hp,
         down_hp,
-        weight_format="nvfp4_w4a16",
+        weight_format="convrot_int8",
+        group_size=64,
         activation_fn="swiglu_clamped",
         up_first=False,
         gate_bound=gate_bound,
@@ -8650,7 +6884,8 @@ def test_swiglu_clamped_semantics_asymmetry_and_up_first_reference() -> None:
     w_gf_false = MoEWeights.from_hp(
         gate_up_swapped,
         down_hp,
-        weight_format="nvfp4_w4a16",
+        weight_format="convrot_int8",
+        group_size=64,
         activation_fn="swiglu_clamped",
         up_first=True,
         gate_bound=gate_bound,
@@ -8673,7 +6908,7 @@ def test_swiglu_clamped_semantics_asymmetry_and_up_first_reference() -> None:
     # Explicitly confirm gate < -gate_bound was NOT clamped to -gate_bound on coordinate 0:
     expected_unclamped_neg_gate = float(F.silu(torch.tensor(-10.0)) * up_bound)
     wrong_clamped_neg_gate = float(F.silu(torch.tensor(-gate_bound)) * up_bound)
-    assert abs(float(out_true[0, 0].item()) - expected_unclamped_neg_gate) < 1e-4
+    assert abs(float(out_true[0, 0].item()) - expected_unclamped_neg_gate) < 0.05
     assert abs(float(out_true[0, 0].item()) - wrong_clamped_neg_gate) > 0.25
 
 
@@ -8683,7 +6918,8 @@ def test_swiglu_clamped_symfloat_dynamic_compile_and_compile_hashes() -> None:
         3,
         64,
         64,
-        weight_format="nvfp4_w4a16",
+        weight_format="convrot_int8",
+        group_size=64,
         activation_fn="swiglu_clamped",
         gate_bound=3.0,
         up_bound=4.0,
@@ -8703,8 +6939,7 @@ def test_swiglu_clamped_symfloat_dynamic_compile_and_compile_hashes() -> None:
             weights.gate_up_scale,
             weights.down_qdata,
             weights.down_scale,
-            weights.gate_up_global_scale,
-            weights.down_global_scale,
+            group_size=64,
             activation_fn="swiglu_clamped",
             up_first=False,
             gate_bound=bound,
@@ -8723,8 +6958,7 @@ def test_swiglu_clamped_symfloat_dynamic_compile_and_compile_hashes() -> None:
             weights.gate_up_scale,
             weights.down_qdata,
             weights.down_scale,
-            weights.gate_up_global_scale,
-            weights.down_global_scale,
+            group_size=64,
             activation_fn="swiglu_clamped",
             up_first=False,
             gate_bound=bound,
@@ -8761,15 +6995,16 @@ def test_swiglu_clamped_symfloat_dynamic_compile_and_compile_hashes() -> None:
     torch._dynamo.reset()
 
     # Kernel hash invariance across (gate_bound, up_bound) values vs swiglu specialization.
+    sm75 = GPUTarget("cuda", 75, 32)
     sm120 = GPUTarget("cuda", 120, 32)
-    for fmt, gs, rows, key in (
-        ("nvfp4_w4a16", 0, 1, "activate_rotate"),
-        ("convrot_nvfp4", 64, 64, "nvfp4_activate_quant"),
-        ("convrot_int8", 64, 64, "int8_activate_quant"),
-        ("convrot_int8", 64, 1, "int8_activate_quant"),
+    for target, fmt, gs, rows, key in (
+        (sm75, "convrot_trellis", 64, 1, "activate_rotate"),
+        (sm120, "convrot_trellis", 64, 1, "int8_activate_quant"),
+        (sm120, "convrot_int8", 64, 64, "int8_activate_quant"),
+        (sm120, "convrot_int8", 64, 1, "int8_activate_quant"),
     ):
         c_plain = moe_triton.compile_moe_kernels(
-            sm120,
+            target,
             weight_format=fmt,
             group_size=gs,
             rows=rows,
@@ -8777,7 +7012,7 @@ def test_swiglu_clamped_symfloat_dynamic_compile_and_compile_hashes() -> None:
             activation_fn="swiglu",
         )
         c_b1 = moe_triton.compile_moe_kernels(
-            sm120,
+            target,
             weight_format=fmt,
             group_size=gs,
             rows=rows,
@@ -8787,7 +7022,7 @@ def test_swiglu_clamped_symfloat_dynamic_compile_and_compile_hashes() -> None:
             up_bound=6.0,
         )
         c_b2 = moe_triton.compile_moe_kernels(
-            sm120,
+            target,
             weight_format=fmt,
             group_size=gs,
             rows=rows,
@@ -8813,15 +7048,6 @@ def test_offline_nvidia_swiglu_clamped_and_wide_int8_zero_spills(
         ("convrot_trellis", 64, 1),
         ("convrot_trellis", 64, 64),
     ]
-    if target.arch >= 120:
-        format_cases.extend(
-            [
-                ("nvfp4_w4a16", 0, 1),
-                ("convrot_nvfp4_w4a16", 64, 64),
-                ("nvfp4", 0, 64),
-                ("convrot_nvfp4", 64, 64),
-            ]
-        )
     for weight_format, group_size, rows in format_cases:
         _compile_nvidia_and_assert_clean(
             target,
@@ -8950,10 +7176,6 @@ def test_offline_amd_swiglu_clamped_and_wide_int8_compile(
 @pytest.mark.parametrize(
     ("weight_format", "group_size"),
     [
-        ("nvfp4_w4a16", 0),
-        ("convrot_nvfp4_w4a16", 64),
-        ("nvfp4", 0),
-        ("convrot_nvfp4", 64),
         ("convrot_int8", 64),
         ("convrot_trellis", 64),
     ],
@@ -8966,10 +7188,6 @@ def test_gpu_swiglu_clamped_parity_all_formats_and_regimes(
     rows: int,
     up_first: bool,
 ) -> None:
-    if weight_format in ("nvfp4", "convrot_nvfp4", "nvfp4_w4a16", "convrot_nvfp4_w4a16") and (
-        not _NVFP4_MOE_GPU_AVAILABLE
-    ):
-        pytest.skip("requires NVIDIA SM12x")
     if weight_format == "convrot_int8" and not _INT8_MOE_GPU_AVAILABLE:
         pytest.skip("requires INT8 GPU MoE backend")
 
@@ -9006,10 +7224,7 @@ def test_gpu_swiglu_clamped_parity_all_formats_and_regimes(
             actual, expected, weight_format="convrot_int8", dtype=torch.bfloat16
         )
     else:
-        ref_act_quant = (
-            None if (weights.act_quant == "dynamic" and rows < 17) else weights.act_quant
-        )
-        expected = _reference_for_weights(x, weights, ids, wts, act_quant=ref_act_quant)
+        expected = _reference_for_weights(x, weights, ids, wts)
         _assert_matches_reference(
             actual, expected, weight_format=weight_format, dtype=torch.bfloat16
         )
@@ -9021,12 +7236,9 @@ def test_gpu_swiglu_clamped_parity_all_formats_and_regimes(
         weights.down_qdata,
         weights.down_scale,
         logical_dtype=weights.logical_dtype,
-        gate_up_global_scale=weights.gate_up_global_scale,
-        down_global_scale=weights.down_global_scale,
         group_size=weights.group_size,
         activation_fn="swiglu",
         up_first=weights.up_first,
-        high_first=weights.high_first,
         gate_up_block_scales=weights.gate_up_block_scales,
         down_block_scales=weights.down_block_scales,
         gate_up_row_offsets=weights.gate_up_row_offsets,
@@ -9035,7 +7247,6 @@ def test_gpu_swiglu_clamped_parity_all_formats_and_regimes(
         down_slot_offsets=weights.down_slot_offsets,
         gate_up_block_size=weights.gate_up_block_size,
         down_block_size=weights.down_block_size,
-        act_quant=weights.act_quant,
     )
     out_unclamped = moe_ffn(x, unclamped, ids, wts)
     assert float((actual.float() - out_unclamped.float()).abs().max().item()) > 0.5

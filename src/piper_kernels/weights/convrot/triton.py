@@ -1,7 +1,7 @@
 """ConvRot rotation in Triton and the row loaders that feed it.
 
-The portable contract is in ``_rotation``. ConvRot INT8 and NVFP4 weight
-conversion and activation preparation share these primitives.
+The portable contract is in ``_rotation``. ConvRot weight conversion and
+activation preparation share these primitives.
 """
 
 # Triton's JIT launcher and constexpr options are not fully represented in its typing surface.

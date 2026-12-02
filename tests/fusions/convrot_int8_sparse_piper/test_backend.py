@@ -13,7 +13,6 @@ import torch
 import triton
 from _accelerators import (
     ensure_convrot_int8_linear_ops,
-    ensure_nvfp4_linear_ops,
     forbid_device_probes,
     forbid_triton_driver,
     mock_cuda_target,
@@ -42,9 +41,8 @@ from piper_kernels.fusions.convrot_int8_sparse_piper import (
 )
 from piper_kernels.fusions.convrot_int8_sparse_piper import triton as shared_triton
 from piper_kernels.fusions.convrot_int8_sparse_piper._amd import gluon as amd
-from piper_kernels.fusions.nvfp4_sparse_piper import output as nvfp4_output
 
-_ = (key, nvfp4_output, output, query, value)
+_ = (key, output, query, value)
 _MEAN_ROUTING = 1
 _MINMAX_ROUTING = 0
 _DEFAULT_PROFILE = SparsePiperAttention((0.5, 1.0))._ratio_profile
@@ -208,12 +206,8 @@ def _sparse_output_graph(
     group_size: int = 16,
     bad_bias: bool = False,
     head_dim: int = 128,
-    use_nvfp4_linear: bool = False,
-    nvfp4_dynamic: bool = False,
 ) -> torch.fx.Graph:
     ensure_convrot_int8_linear_ops()
-    if use_nvfp4_linear:
-        ensure_nvfp4_linear_ops()
     graph = torch.fx.Graph()
     with FakeTensorMode():
         operand_specs = (
@@ -245,29 +239,13 @@ def _sparse_output_graph(
             torch.ops.aten.reshape.default, args=(attention, (1, 128, width))
         )
         reshaped.meta["val"] = torch.empty((1, 128, width), dtype=torch.bfloat16, device=device)
-        if use_nvfp4_linear:
-            wq = _fx_placeholder(graph, "weight_qdata", (384, width // 2), torch.uint8, device)
-            ws = _fx_placeholder(graph, "weight_scale", (96, 64), torch.float8_e4m3fn, device)
-            wgs = _fx_placeholder(graph, "weight_global_scale", (), torch.float32, device)
-            act_scale = (
-                None
-                if nvfp4_dynamic
-                else _fx_placeholder(graph, "act_scale", (), torch.float32, device)
-            )
-            projected = graph.call_function(
-                torch.ops.piper_kernels.nvfp4_linear.default,
-                (reshaped, wq, ws, wgs, act_scale, None, nvfp4_dynamic, False),
-            )
-        else:
-            weight = _fx_placeholder(graph, "weight", (384, width), torch.int8, device)
-            scale = _fx_placeholder(graph, "scale", (384, 1), torch.float32, device)
-            bias = (
-                _fx_placeholder(graph, "bias", (383,), torch.float32, device) if bad_bias else None
-            )
-            projected = graph.call_function(
-                torch.ops.piper_kernels.convrot_int8_linear.default,
-                (reshaped, weight, scale, bias, group_size),
-            )
+        weight = _fx_placeholder(graph, "weight", (384, width), torch.int8, device)
+        scale = _fx_placeholder(graph, "scale", (384, 1), torch.float32, device)
+        bias = _fx_placeholder(graph, "bias", (383,), torch.float32, device) if bad_bias else None
+        projected = graph.call_function(
+            torch.ops.piper_kernels.convrot_int8_linear.default,
+            (reshaped, weight, scale, bias, group_size),
+        )
         projected.meta["val"] = torch.empty((1, 128, 384), dtype=torch.bfloat16, device=device)
         graph.output(projected)
     return graph
@@ -715,31 +693,13 @@ def test_query_projection_range_validation_rejects_invalid_windows(
     allocate.assert_not_called()
 
 
-@pytest.mark.parametrize("dynamic_activation_scale", [False, True])
-def test_shared_output_validation_has_no_target_policy_but_nvfp4_still_does(
-    monkeypatch, dynamic_activation_scale
-):
+def test_shared_output_validation_accepts_rocm_target(monkeypatch):
     _mock_target(monkeypatch, "hip", "gfx1201", platform="linux")
     convrot_targets = _apply_attention_passes(_sparse_output_graph(device="cuda:0"))
     assert (
         torch.ops.piper_kernels.convrot_int8_sparse_piper_attention_output.default
         in convrot_targets
     )
-    nvfp4_rocm_targets = _apply_attention_passes(
-        _sparse_output_graph(
-            device="cuda:0", use_nvfp4_linear=True, nvfp4_dynamic=dynamic_activation_scale
-        )
-    )
-    nvfp4_op = torch.ops.piper_kernels.nvfp4_sparse_piper_attention_output.default
-    assert nvfp4_op not in nvfp4_rocm_targets
-
-    mock_cuda_target(monkeypatch, (12, 0))
-    nvfp4_sm120_targets = _apply_attention_passes(
-        _sparse_output_graph(
-            device="cuda:0", use_nvfp4_linear=True, nvfp4_dynamic=dynamic_activation_scale
-        )
-    )
-    assert nvfp4_op in nvfp4_sm120_targets
 
 
 def _projection_match(head_dim, input_features=256, device="cpu"):

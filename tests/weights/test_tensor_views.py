@@ -5,34 +5,19 @@ import torch
 
 from piper_kernels.gguf import GGUFQuantizationType
 from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
-from piper_kernels.weights.convrot.nvfp4 import ConvRotNVFP4Tensor
 from piper_kernels.weights.gguf import GgufTensor
-from piper_kernels.weights.nvfp4 import PiperNVFP4Tensor
 
 
 def _weight(wrapper, rows=32):
-    if wrapper is ConvRotInt8Tensor:
-        return wrapper.from_quantized(
-            torch.zeros(rows, 64, dtype=torch.int8),
-            torch.ones(rows, 1),
-            group_size=64,
-            logical_dtype=torch.float16,
-        )
-    return wrapper(
-        torch.zeros(rows, 32, dtype=torch.uint8),
-        torch.ones(rows, 4, dtype=torch.float8_e4m3fn),
-        16,
-        torch.float16,
-        **({"group_size": 64} if wrapper is ConvRotNVFP4Tensor else {}),
-        per_tensor_scale=torch.tensor(0.25),
-        act_per_tensor_scale=torch.tensor(0.5),
-        is_swizzled_scales=False,
-        act_quant="dynamic",
-        high_first=True,
+    return wrapper.from_quantized(
+        torch.zeros(rows, 64, dtype=torch.int8),
+        torch.ones(rows, 1),
+        group_size=64,
+        logical_dtype=torch.float16,
     )
 
 
-@pytest.fixture(params=[ConvRotInt8Tensor, PiperNVFP4Tensor, ConvRotNVFP4Tensor])
+@pytest.fixture(params=[ConvRotInt8Tensor])
 def wrapper(request):
     return request.param
 

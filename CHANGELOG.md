@@ -80,6 +80,14 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- **Breaking:** Removed NVFP4 and ConvRot NVFP4 across `piper_kernels` (`piper_kernels.weights.nvfp4`,
+  `piper_kernels.weights.convrot.nvfp4`, `piper_kernels.linear.nvfp4`,
+  `piper_kernels.linear.convrot.nvfp4`, `piper_kernels.fusions.nvfp4_sparse_piper`,
+  `piper_kernels.ffn._nvfp4`, `piper_kernels.moe._nvfp4_triton`, `MoEActQuant`, NVFP4 MoE
+  formats/fields/schema parameters, and all 13 `piper_kernels::nvfp4_*` custom ops). Core
+  quantized formats now focus strictly on `ConvRotInt8Tensor`, `ConvRotTrellisTensor`, and
+  storage-only `GgufTensor`.
+
 - **Breaking:** Unified `piper_kernels.linear.{PreparedLinearInput, PreparedLinearFormat, prepare_linear_input}`
   and `piper_kernels.moe.{PreparedMoEInput, prepare_moe_input}` into a single `PreparedInput`,
   `PreparedInputFormat`, and `prepare_input(input, weight, ...)` contract (exported identically

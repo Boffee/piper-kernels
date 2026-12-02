@@ -20,7 +20,6 @@ from piper_kernels.weights.convrot import triton as rotation
 from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
 from piper_kernels.weights.convrot.int8 import triton as int8_weight_triton
 from piper_kernels.weights.gguf import GgufTensor
-from piper_kernels.weights.nvfp4 import triton as nvfp4_primitives
 
 amd = _backend._amd_backend
 nvidia = _backend._nvidia_backend
@@ -335,17 +334,6 @@ def test_sm120_tma_projections_and_residual_own_device_context(launches, monkeyp
             nvidia.linear_prepared_residual(value, scale, weight, weight_scale, None, residual)
     assert descriptor_contexts == [0, 0, 0, 0, 0]
     assert launches.calls == ["_int8_tma_matmul_kernel", "_int8_tma_residual_matmul_kernel"]
-    assert launches.current == 1
-
-
-def test_nvfp4_scale_launcher_owns_context(launches):
-    launches.watch(nvfp4_primitives, "_amax_partial_kernel")
-    launches.watch(nvfp4_primitives, "_amax_scale_kernel")
-    with FakeTensorMode():
-        value = torch.empty(64, 256, device="cuda:0")
-        per_tensor_scale = nvfp4_primitives.dynamic_scale(value)
-        assert per_tensor_scale.device == value.device
-    assert launches.calls == ["_amax_partial_kernel", "_amax_scale_kernel"]
     assert launches.current == 1
 
 

@@ -2,42 +2,27 @@
 
 import pytest
 import torch
-from _accelerators import exact_sm120_available
+from _accelerators import convrot_int8_sparse_output_available
 from _compile_capture import TargetCapturePass
 
 from piper_kernels import SparsePiperAttention, compile_options
 
 from ._accuracy import assert_fusion_output_close
 from .convrot_int8_sparse_piper import test_compile as int8_cases
-from .nvfp4_sparse_piper import test_compile as nvfp4_cases
 
 
 @pytest.mark.gpu
 @pytest.mark.skipif(
-    not exact_sm120_available(),
-    reason="all three sparse projection families require NVIDIA SM120",
+    not convrot_int8_sparse_output_available(),
+    reason="ConvRot INT8 sparse projection and output fusion requires supported GPU",
 )
 @pytest.mark.parametrize("cudagraphs", [False, True])
-@pytest.mark.parametrize("weight_format", ["convrot_int8", "nvfp4", "convrot_nvfp4"])
-def test_sparse_projection_and_output_reuse_graph_across_profiles(
-    weight_format: str, cudagraphs: bool
-) -> None:
+def test_sparse_projection_and_output_reuse_graph_across_profiles(cudagraphs: bool) -> None:
     torch.manual_seed(300)
-    if weight_format == "convrot_int8":
-        model_type = int8_cases._SparseProjectionAttentionOutput
-    else:
-        model_type = nvfp4_cases._SparseProjectionAttentionOutput
     options = compile_options(attention=True)
-    if weight_format == "convrot_int8":
-        model = model_type(sequence_length=1024, sparse_key_blocks=12).eval()
-    else:
-        group_size = None if weight_format == "nvfp4" else 64
-        model = model_type(
-            dynamic=False,
-            group_size=group_size,
-            sequence_length=1024,
-            sparse_key_blocks=12,
-        ).eval()
+    model = int8_cases._SparseProjectionAttentionOutput(
+        sequence_length=1024, sparse_key_blocks=12
+    ).eval()
     inputs = torch.randn(
         (model.batch, model.sequence_length, model.input_features),
         device="cuda",
@@ -57,12 +42,9 @@ def test_sparse_projection_and_output_reuse_graph_across_profiles(
     with int8_cases._reset_attention_kernel_cache() as attention_kernel, torch.no_grad():
         for profile in profiles:
             model.sparse_attention = SparsePiperAttention(profile, routing="mean")
-            if weight_format == "convrot_int8":
-                expected, _attention = int8_cases._run_explicit_attention_output(
-                    model, inputs, model.cos, model.sin, model.sparse_key_blocks
-                )
-            else:
-                expected = nvfp4_cases._run_explicit_attention_output(model, inputs)
+            expected, _attention = int8_cases._run_explicit_attention_output(
+                model, inputs, model.cos, model.sin, model.sparse_key_blocks
+            )
             actual = compiled(inputs)
             assert_fusion_output_close(actual, expected)
             current_count = int8_cases._compiled_specialization_count(attention_kernel)
@@ -71,10 +53,8 @@ def test_sparse_projection_and_output_reuse_graph_across_profiles(
                 assert specialization_count > 0
             assert current_count == specialization_count
     assert capture.calls == 1
-    prefix = "convrot_int8" if weight_format == "convrot_int8" else "nvfp4"
-    target = getattr(
-        torch.ops.piper_kernels,
-        f"{prefix}_sparse_piper_projected_query_attention_output",
-    ).default
+    target = (
+        torch.ops.piper_kernels.convrot_int8_sparse_piper_projected_query_attention_output.default
+    )
     assert capture.targets.count(target) == 1
     assert torch.ops.piper_kernels.sparse_piper_attention.default not in capture.targets

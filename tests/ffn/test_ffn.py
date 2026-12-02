@@ -10,7 +10,6 @@ import torch
 import torch.distributed as dist
 from _accelerators import (
     convrot_int8_w8a8_available,
-    exact_sm120_available,
     forbid_device_probes,
     forbid_triton_driver,
     mock_cuda_target,
@@ -32,10 +31,8 @@ from piper_kernels.gguf import GGUFQuantizationType
 from piper_kernels.linear import linear_prepared, prepare_input
 from piper_kernels.trellis import resolve_layout
 from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
-from piper_kernels.weights.convrot.nvfp4 import ConvRotNVFP4Tensor
 from piper_kernels.weights.convrot.trellis import ConvRotTrellisTensor
 from piper_kernels.weights.gguf import GgufTensor
-from piper_kernels.weights.nvfp4 import PiperNVFP4Tensor
 
 _T = TypeVar("_T")
 
@@ -44,7 +41,6 @@ _trellis_w8a8 = pytest.mark.skipif(
     not (sm80_plus_available() or rdna4_available()),
     reason="requires NVIDIA SM80+ or AMD RDNA4 for Trellis W8A8",
 )
-_sm120 = pytest.mark.skipif(not exact_sm120_available(), reason="requires exact NVIDIA SM120")
 _int8_gpu = pytest.mark.skipif(
     not convrot_int8_w8a8_available(),
     reason="requires an optimized ConvRot INT8 GPU backend",
@@ -66,9 +62,9 @@ def _reference_ffn(  # noqa: PLR0913
     python_indexing: bool = True,
 ) -> torch.Tensor:
     """Reference FFN matching the unified operator's quantized/dense contract."""
-    if not isinstance(
-        gate_up_weight, (ConvRotInt8Tensor, ConvRotTrellisTensor, PiperNVFP4Tensor)
-    ) and not isinstance(down_weight, (ConvRotInt8Tensor, ConvRotTrellisTensor, PiperNVFP4Tensor)):
+    if not isinstance(gate_up_weight, (ConvRotInt8Tensor, ConvRotTrellisTensor)) and not isinstance(
+        down_weight, (ConvRotInt8Tensor, ConvRotTrellisTensor)
+    ):
         projected = F.linear(x, gate_up_weight, gate_up_bias)
         if activation_fn == "gelu_tanh":
             activated = F.gelu(projected.float(), approximate="tanh").to(projected.dtype)
@@ -117,7 +113,6 @@ def _make_weight(
     seed: int,
     group_size: int = 64,
     static_scale: float | None = None,
-    high_first: bool = False,
 ) -> torch.Tensor:
     torch.manual_seed(seed)
     source = torch.randn(out_features, in_features, dtype=dtype, device="cpu") * 0.05
@@ -175,29 +170,6 @@ def _make_weight(
             row_offsets=None if row_offsets is None else row_offsets.to(device),
             act_per_tensor_scale=None if act_scale is None else act_scale.to(device),
         )
-    if kind in ("nvfp4_w4a4", "convrot_nvfp4_w4a4", "nvfp4_w4a16", "convrot_nvfp4_w4a16"):
-        is_convrot = kind.startswith("convrot_")
-        is_w4a4 = kind.endswith("_w4a4")
-        act_quant = ("static" if static_scale is not None else "dynamic") if is_w4a4 else None
-        act_scale = (
-            torch.tensor(static_scale, dtype=torch.float32)
-            if (is_w4a4 and static_scale is not None)
-            else None
-        )
-        cls = ConvRotNVFP4Tensor if is_convrot else PiperNVFP4Tensor
-        kwargs: dict[str, object] = {
-            "compute_per_tensor_scale": True,
-            "is_swizzled_scales": is_w4a4 or is_convrot,
-            "act_quant": act_quant,
-            "act_per_tensor_scale": act_scale,
-        }
-        if is_convrot:
-            kwargs["group_size"] = group_size
-        weight = cls.from_hp(source, **kwargs)  # type: ignore[arg-type]
-        if high_first:
-            weight.qdata = (((weight.qdata & 0x0F) << 4) | (weight.qdata >> 4)).to(torch.uint8)
-            weight.high_first = True
-        return weight.to(device)
     raise AssertionError(f"unknown weight kind {kind!r}")
 
 
@@ -240,9 +212,7 @@ for forbidden in (
     "triton",
     "piper_kernels.linear",
     "piper_kernels.ffn._convrot_int8",
-    "piper_kernels.ffn._nvfp4",
     "piper_kernels.weights.convrot",
-    "piper_kernels.weights.nvfp4",
     "torch.distributed.tensor",
 ):
     assert not any(
@@ -258,9 +228,7 @@ assert out_dense.shape == (2, 5, 64)
 
 from piper_kernels.trellis import resolve_layout
 from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
-from piper_kernels.weights.convrot.nvfp4 import ConvRotNVFP4Tensor
 from piper_kernels.weights.convrot.trellis import ConvRotTrellisTensor
-from piper_kernels.weights.nvfp4 import PiperNVFP4Tensor
 
 gu_i8 = ConvRotInt8Tensor.from_hp(gu_dense, group_size=64)
 down_i8 = ConvRotInt8Tensor.from_hp(down_dense, group_size=64)
@@ -285,14 +253,6 @@ down_tr = ConvRotTrellisTensor.from_quantized(
 )
 assert ffn(x, gu_tr, down_tr).shape == (2, 5, 64)
 assert ffn(x, gu_tr, down_i8).shape == (2, 5, 64)
-
-gu_nv = PiperNVFP4Tensor.from_hp(
-    gu_dense, compute_per_tensor_scale=True, is_swizzled_scales=True, act_quant="dynamic"
-)
-down_cnv = ConvRotNVFP4Tensor.from_hp(
-    down_dense, group_size=64, compute_per_tensor_scale=True, is_swizzled_scales=True
-)
-assert ffn(x, gu_nv, down_cnv).shape == (2, 5, 64)
 
 assert not any(mod == "triton" or mod.startswith("triton.") for mod in sys.modules)
 """)
@@ -488,14 +448,9 @@ def test_cpu_empty_ffn_returns_empty_without_launching(shape: tuple[int, ...]) -
         ("convrot_int8", "convrot_int8"),
         ("convrot_trellis", "convrot_trellis"),
         ("convrot_trellis_var", "convrot_trellis_var"),
-        ("nvfp4_w4a4", "nvfp4_w4a4"),
-        ("convrot_nvfp4_w4a4", "convrot_nvfp4_w4a4"),
-        ("nvfp4_w4a16", "nvfp4_w4a16"),
-        ("convrot_nvfp4_w4a16", "convrot_nvfp4_w4a16"),
         ("convrot_trellis", "convrot_int8"),
         ("convrot_int8", "dense"),
-        ("dense", "nvfp4_w4a16"),
-        ("convrot_trellis", "convrot_nvfp4_w4a16"),
+        ("dense", "convrot_trellis"),
     ],
 )
 @pytest.mark.parametrize(
@@ -560,8 +515,6 @@ def test_cpu_quantized_and_mixed_ffn_matches_reference(
         ("dense", "dense"),
         ("convrot_int8", "convrot_int8"),
         ("convrot_trellis", "convrot_trellis"),
-        ("nvfp4_w4a4", "nvfp4_w4a4"),
-        ("convrot_nvfp4_w4a4", "convrot_nvfp4_w4a4"),
         ("convrot_trellis", "convrot_int8"),
     ],
 )
@@ -864,135 +817,6 @@ def test_gpu_convrot_int8_ffn_residual_and_out_contracts(
 
 
 # ---------------------------------------------------------------------------
-# GPU NVFP4 & ConvRot NVFP4 (W4A4 + W4A16) contracts
-# ---------------------------------------------------------------------------
-
-
-@_gpu
-@_sm120
-@pytest.mark.gpu
-@pytest.mark.parametrize(
-    ("gu_kind", "down_kind"),
-    [
-        ("nvfp4_w4a4", "nvfp4_w4a4"),
-        ("convrot_nvfp4_w4a4", "convrot_nvfp4_w4a4"),
-        ("nvfp4_w4a4", "convrot_nvfp4_w4a4"),
-    ],
-)
-@pytest.mark.parametrize(
-    ("activation_fn", "up_first"),
-    [("swiglu", False), ("swiglu", True), ("gelu_tanh", False)],
-)
-@pytest.mark.parametrize("static_scale", [None, 0.25])
-@pytest.mark.parametrize("high_first", [False, True])
-def test_gpu_nvfp4_w4a4_ffn_matches_reference(
-    gu_kind: str,
-    down_kind: str,
-    activation_fn: str,
-    up_first: bool,
-    static_scale: float | None,
-    high_first: bool,
-) -> None:
-    hidden, intermediate, out_features = 256, 256, 128
-    gu_rows = intermediate if activation_fn == "gelu_tanh" else 2 * intermediate
-    dtype = torch.bfloat16
-    torch.manual_seed(701)
-    x = torch.randn(2, 65, hidden, device="cuda", dtype=dtype) * 0.2
-    gu = _make_weight(
-        gu_kind,
-        gu_rows,
-        hidden,
-        dtype=dtype,
-        device="cuda",
-        seed=702,
-        static_scale=static_scale,
-        high_first=high_first,
-    )
-    down = _make_weight(
-        down_kind,
-        out_features,
-        intermediate,
-        dtype=dtype,
-        device="cuda",
-        seed=703,
-        static_scale=static_scale,
-        high_first=high_first,
-    )
-    gu_bias = torch.randn(gu_rows, device="cuda", dtype=torch.float32) * 0.02
-    down_bias = torch.randn(out_features, device="cuda", dtype=dtype) * 0.02
-    residual = torch.randn(2, 65, out_features, device="cuda", dtype=dtype) * 0.5
-    residual_orig = residual.clone()
-    gate = torch.randn(3, out_features, device="cuda", dtype=dtype) * 0.5
-    indices = torch.randint(-3, 3, (130,), device="cuda", dtype=torch.int64)
-
-    with torch.no_grad():
-        expected = _reference_ffn(
-            x,
-            gu,
-            down,
-            gate_up_bias=gu_bias,
-            down_bias=down_bias,
-            activation_fn=activation_fn,
-            up_first=up_first,
-            residual=residual_orig,
-            residual_gate=gate,
-            residual_gate_indices=indices,
-            python_indexing=True,
-        )
-        # Non-128 chunk_rows must work consistently across all backends.
-        actual = ffn(
-            x,
-            gu,
-            down,
-            gate_up_bias=gu_bias,
-            down_bias=down_bias,
-            activation_fn=activation_fn,  # type: ignore[arg-type]
-            up_first=up_first,
-            residual=residual,
-            residual_gate=gate,
-            residual_gate_indices=indices,
-            python_indexing=True,
-            out=residual,
-            chunk_rows=64,
-        )
-    assert actual.data_ptr() == residual.data_ptr()
-    rel_l2 = ((actual.float() - expected.float()).norm() / expected.float().norm()).item()
-    assert rel_l2 < 2e-2
-
-
-@_gpu
-@pytest.mark.gpu
-@pytest.mark.parametrize("kind", ["nvfp4_w4a16", "convrot_nvfp4_w4a16"])
-@pytest.mark.parametrize("activation_fn", ["swiglu", "gelu_tanh"])
-def test_gpu_nvfp4_w4a16_ffn_matches_reference(kind: str, activation_fn: str) -> None:
-    hidden, intermediate, out_features = 256, 256, 128
-    gu_rows = intermediate if activation_fn == "gelu_tanh" else 2 * intermediate
-    dtype = torch.bfloat16
-    torch.manual_seed(720)
-    x = torch.randn(2, 33, hidden, device="cuda", dtype=dtype) * 0.2
-    gu = _make_weight(kind, gu_rows, hidden, dtype=dtype, device="cuda", seed=721)
-    down = _make_weight(kind, out_features, intermediate, dtype=dtype, device="cuda", seed=722)
-    residual = torch.randn(2, 33, out_features, device="cuda", dtype=dtype) * 0.3
-
-    with torch.no_grad():
-        expected = _reference_ffn(
-            x, gu, down, activation_fn=activation_fn, residual=residual.clone()
-        )
-        actual = ffn(
-            x,
-            gu,
-            down,
-            activation_fn=activation_fn,  # type: ignore[arg-type]
-            residual=residual,
-            out=residual,
-            chunk_rows=32,
-        )
-    assert actual.data_ptr() == residual.data_ptr()
-    rel_l2 = ((actual.float() - expected.float()).norm() / expected.float().norm()).item()
-    assert rel_l2 < 1e-2
-
-
-# ---------------------------------------------------------------------------
 # GPU ConvRot Trellis & Mixed-Format FFN contracts
 # ---------------------------------------------------------------------------
 
@@ -1058,7 +882,6 @@ def test_gpu_convrot_trellis_ffn_matches_reference(
         ("convrot_int8", "convrot_trellis"),
         ("convrot_trellis", "dense"),
         ("dense", "convrot_int8"),
-        ("nvfp4_w4a16", "dense"),
     ],
 )
 def test_gpu_mixed_format_ffn_matches_reference(gu_kind: str, down_kind: str) -> None:
@@ -1135,14 +958,13 @@ def test_sm70_compiled_convrot_int8_ffn_falls_back_cleanly(
 
 
 @_gpu
-@_sm120
+@_int8_gpu
+@_trellis_w8a8
 @pytest.mark.gpu
 @pytest.mark.parametrize(
     ("gu_kind", "down_kind", "expected_op"),
     [
         ("convrot_int8", "convrot_int8", "piper_kernels.convrot_int8_ffn.default"),
-        ("nvfp4_w4a4", "nvfp4_w4a4", "piper_kernels.nvfp4_ffn.default"),
-        ("convrot_nvfp4_w4a4", "convrot_nvfp4_w4a4", "piper_kernels.nvfp4_ffn.default"),
         ("convrot_trellis", "convrot_trellis", "piper_kernels.convrot_trellis_linear.default"),
         ("convrot_trellis", "convrot_int8", "piper_kernels.convrot_trellis_linear.default"),
     ],
@@ -1178,24 +1000,15 @@ def test_gpu_ffn_fullgraph_dynamic_compile_reuses_single_frame(
 
 
 @_gpu
-@_sm120
+@_int8_gpu
 @pytest.mark.gpu
-@pytest.mark.parametrize(
-    ("kind", "expected_update_op"),
-    [
-        ("convrot_int8", "piper_kernels.convrot_int8_ffn_update_.default"),
-        ("nvfp4_w4a4", "piper_kernels.nvfp4_ffn_update_.default"),
-        ("convrot_nvfp4_w4a4", "piper_kernels.nvfp4_ffn_update_.default"),
-    ],
-)
-def test_gpu_ffn_inplace_residual_compile_emits_update_op(
-    kind: str,
-    expected_update_op: str,
-) -> None:
+def test_gpu_ffn_inplace_residual_compile_emits_update_op() -> None:
     hidden, intermediate = 256, 256
     dtype = torch.bfloat16
-    gu = _make_weight(kind, 2 * intermediate, hidden, dtype=dtype, device="cuda", seed=930)
-    down = _make_weight(kind, hidden, intermediate, dtype=dtype, device="cuda", seed=931)
+    gu = _make_weight(
+        "convrot_int8", 2 * intermediate, hidden, dtype=dtype, device="cuda", seed=930
+    )
+    down = _make_weight("convrot_int8", hidden, intermediate, dtype=dtype, device="cuda", seed=931)
     gate = torch.randn(4, hidden, device="cuda", dtype=dtype) * 0.2
 
     capture = FunctionalTargetCapturePass()
@@ -1232,18 +1045,19 @@ def test_gpu_ffn_inplace_residual_compile_emits_update_op(
             torch.testing.assert_close(x, expected, rtol=1e-2, atol=1e-2)
 
     assert capture.calls == 1
-    assert expected_update_op in capture.target_names
+    assert "piper_kernels.convrot_int8_ffn_update_.default" in capture.target_names
 
 
 @_gpu
-@_sm120
+@_int8_gpu
 @pytest.mark.gpu
-@pytest.mark.parametrize("kind", ["convrot_int8", "convrot_nvfp4_w4a4"])
-def test_gpu_ffn_custom_ops_pass_opcheck(kind: str) -> None:
+def test_gpu_ffn_custom_ops_pass_opcheck() -> None:
     hidden, intermediate = 256, 256
     dtype = torch.bfloat16
-    gu = _make_weight(kind, 2 * intermediate, hidden, dtype=dtype, device="cuda", seed=940)
-    down = _make_weight(kind, hidden, intermediate, dtype=dtype, device="cuda", seed=941)
+    gu = _make_weight(
+        "convrot_int8", 2 * intermediate, hidden, dtype=dtype, device="cuda", seed=940
+    )
+    down = _make_weight("convrot_int8", hidden, intermediate, dtype=dtype, device="cuda", seed=941)
     x = torch.randn(1, 65, hidden, device="cuda", dtype=dtype) * 0.2
     gate = torch.randn(3, hidden, device="cuda", dtype=dtype) * 0.2
     indices = torch.randint(0, 3, (65,), device="cuda", dtype=torch.int32)
@@ -1267,31 +1081,11 @@ def test_gpu_ffn_custom_ops_pass_opcheck(kind: str) -> None:
             fullgraph=True,
         )(x.clone(), indices)
 
-    if kind == "convrot_int8":
-        assert isinstance(gu, ConvRotInt8Tensor)
-        assert isinstance(down, ConvRotInt8Tensor)
-        for up_first in (False, True):
-            torch.library.opcheck(
-                torch.ops.piper_kernels.convrot_int8_ffn.default,
-                (
-                    x,
-                    gu.qdata,
-                    gu.scale,
-                    None,
-                    gu.group_size,
-                    down.qdata,
-                    down.scale,
-                    None,
-                    down.group_size,
-                    "swiglu",
-                    64,
-                    None,
-                    None,
-                    up_first,
-                ),
-            )
+    assert isinstance(gu, ConvRotInt8Tensor)
+    assert isinstance(down, ConvRotInt8Tensor)
+    for up_first in (False, True):
         torch.library.opcheck(
-            torch.ops.piper_kernels.convrot_int8_ffn_update_.default,
+            torch.ops.piper_kernels.convrot_int8_ffn.default,
             (
                 x,
                 gu.qdata,
@@ -1303,96 +1097,49 @@ def test_gpu_ffn_custom_ops_pass_opcheck(kind: str) -> None:
                 None,
                 down.group_size,
                 "swiglu",
-                x.clone(),
-                gate,
-                indices,
-                True,
                 64,
                 None,
                 None,
-                None,
-                None,
-                False,
+                up_first,
             ),
         )
-    else:
-        assert isinstance(gu, ConvRotNVFP4Tensor)
-        assert isinstance(down, ConvRotNVFP4Tensor)
-        nvfp4_opcheck_utils = (
-            "test_autograd_registration",
-            "test_faketensor",
-            "test_aot_dispatch_static",
-        )
-        for up_first in (False, True):
-            torch.library.opcheck(
-                torch.ops.piper_kernels.nvfp4_ffn.default,
-                (
-                    x,
-                    gu.qdata,
-                    gu.scale,
-                    gu.per_tensor_scale,
-                    None,
-                    None,
-                    True,
-                    gu.group_size,
-                    gu.high_first,
-                    down.qdata,
-                    down.scale,
-                    down.per_tensor_scale,
-                    None,
-                    None,
-                    True,
-                    down.group_size,
-                    down.high_first,
-                    "swiglu",
-                    64,
-                    up_first,
-                ),
-                test_utils=nvfp4_opcheck_utils,
-            )
-        torch.library.opcheck(
-            torch.ops.piper_kernels.nvfp4_ffn_update_.default,
-            (
-                x,
-                gu.qdata,
-                gu.scale,
-                gu.per_tensor_scale,
-                None,
-                None,
-                True,
-                gu.group_size,
-                gu.high_first,
-                down.qdata,
-                down.scale,
-                down.per_tensor_scale,
-                None,
-                None,
-                True,
-                down.group_size,
-                down.high_first,
-                "swiglu",
-                x.clone(),
-                gate,
-                indices,
-                True,
-                64,
-                None,
-                None,
-                False,
-            ),
-            test_utils=nvfp4_opcheck_utils,
-        )
+    torch.library.opcheck(
+        torch.ops.piper_kernels.convrot_int8_ffn_update_.default,
+        (
+            x,
+            gu.qdata,
+            gu.scale,
+            None,
+            gu.group_size,
+            down.qdata,
+            down.scale,
+            None,
+            down.group_size,
+            "swiglu",
+            x.clone(),
+            gate,
+            indices,
+            True,
+            64,
+            None,
+            None,
+            None,
+            None,
+            False,
+        ),
+    )
 
 
 @_gpu
-@_sm120
+@_int8_gpu
 @pytest.mark.gpu
-@pytest.mark.parametrize("kind", ["convrot_int8", "convrot_nvfp4_w4a4"])
-def test_gpu_ffn_cuda_graph_capture_and_replay(kind: str) -> None:
+def test_gpu_ffn_cuda_graph_capture_and_replay() -> None:
     hidden, intermediate = 256, 256
     dtype = torch.bfloat16
-    gu = _make_weight(kind, 2 * intermediate, hidden, dtype=dtype, device="cuda", seed=950)
-    down = _make_weight(kind, hidden, intermediate, dtype=dtype, device="cuda", seed=951)
+    gu = _make_weight(
+        "convrot_int8", 2 * intermediate, hidden, dtype=dtype, device="cuda", seed=950
+    )
+    down = _make_weight("convrot_int8", hidden, intermediate, dtype=dtype, device="cuda", seed=951)
     gate = torch.randn(3, hidden, device="cuda", dtype=dtype) * 0.2
     indices = torch.randint(0, 3, (128,), device="cuda", dtype=torch.int32)
 
@@ -1443,9 +1190,10 @@ def test_gpu_ffn_cuda_graph_capture_and_replay(kind: str) -> None:
 
 
 @_gpu
-@_sm120
+@_int8_gpu
+@_trellis_w8a8
 @pytest.mark.gpu
-def test_gpu_mixed_int8_and_convrot_nvfp4_and_noncontiguous_inputs() -> None:
+def test_gpu_mixed_int8_and_trellis_and_noncontiguous_inputs() -> None:
     torch.manual_seed(960)
     hidden, intermediate, out_features = 256, 256, 128
     dtype = torch.bfloat16
@@ -1462,8 +1210,8 @@ def test_gpu_mixed_int8_and_convrot_nvfp4_and_noncontiguous_inputs() -> None:
     down_i8 = _make_weight(
         "convrot_int8", out_features, intermediate, dtype=dtype, device="cuda", seed=962
     )
-    down_nv = _make_weight(
-        "convrot_nvfp4_w4a4", out_features, intermediate, dtype=dtype, device="cuda", seed=963
+    down_tr = _make_weight(
+        "convrot_trellis", out_features, intermediate, dtype=dtype, device="cuda", seed=963
     )
 
     with torch.no_grad():
@@ -1474,8 +1222,8 @@ def test_gpu_mixed_int8_and_convrot_nvfp4_and_noncontiguous_inputs() -> None:
         ).item()
         assert rel_i8 < 1e-2
 
-        actual_mixed = ffn(x, gu_i8, down_nv, residual=res)
-        expected_mixed = _reference_ffn(x.contiguous(), gu_i8, down_nv, residual=res.contiguous())
+        actual_mixed = ffn(x, gu_i8, down_tr, residual=res)
+        expected_mixed = _reference_ffn(x.contiguous(), gu_i8, down_tr, residual=res.contiguous())
         rel_mixed = (
             (actual_mixed.float() - expected_mixed.float()).norm() / expected_mixed.float().norm()
         ).item()
@@ -1483,15 +1231,16 @@ def test_gpu_mixed_int8_and_convrot_nvfp4_and_noncontiguous_inputs() -> None:
 
 
 @_gpu
-@_sm120
+@_int8_gpu
 @pytest.mark.gpu
-@pytest.mark.parametrize("kind", ["convrot_int8", "convrot_nvfp4_w4a4"])
-def test_gpu_validation_failure_does_not_mutate_out(kind: str) -> None:
+def test_gpu_validation_failure_does_not_mutate_out() -> None:
     hidden, intermediate = 256, 256
     dtype = torch.bfloat16
     x = torch.randn(1, 32, hidden, device="cuda", dtype=dtype)
-    gu = _make_weight(kind, 2 * intermediate, hidden, dtype=dtype, device="cuda", seed=970)
-    down = _make_weight(kind, hidden, intermediate, dtype=dtype, device="cuda", seed=971)
+    gu = _make_weight(
+        "convrot_int8", 2 * intermediate, hidden, dtype=dtype, device="cuda", seed=970
+    )
+    down = _make_weight("convrot_int8", hidden, intermediate, dtype=dtype, device="cuda", seed=971)
     residual = torch.ones(1, 32, hidden, device="cuda", dtype=dtype)
     out = torch.full((1, 32, hidden), -42.0, device="cuda", dtype=dtype)
     bad_indices = torch.zeros(31, device="cuda", dtype=torch.int32)
@@ -1546,16 +1295,17 @@ def test_aliased_out_protects_input_and_operands_cpu(chunk_rows: int | None) -> 
 
 
 @_gpu
-@_sm120
+@_int8_gpu
 @pytest.mark.gpu
-@pytest.mark.parametrize("kind", ["convrot_int8", "convrot_nvfp4_w4a4"])
 @pytest.mark.parametrize("compiled", [False, True])
-def test_gpu_aliased_out_input_with_separate_residual(kind: str, compiled: bool) -> None:
+def test_gpu_aliased_out_input_with_separate_residual(compiled: bool) -> None:
     torch.manual_seed(981)
     hidden, intermediate = 256, 256
     dtype = torch.bfloat16
-    gu = _make_weight(kind, 2 * intermediate, hidden, dtype=dtype, device="cuda", seed=982)
-    down = _make_weight(kind, hidden, intermediate, dtype=dtype, device="cuda", seed=983)
+    gu = _make_weight(
+        "convrot_int8", 2 * intermediate, hidden, dtype=dtype, device="cuda", seed=982
+    )
+    down = _make_weight("convrot_int8", hidden, intermediate, dtype=dtype, device="cuda", seed=983)
     x = torch.randn(1, 32, hidden, device="cuda", dtype=dtype) * 0.2
     residual = torch.zeros_like(x)
 
@@ -1656,9 +1406,6 @@ def test_ffn_rejects_dtensor_operands() -> None:
         ("convrot_int8", "convrot_int8"),
         ("convrot_trellis", "convrot_trellis"),
         ("convrot_trellis_var", "convrot_int8"),
-        ("nvfp4_w4a4", "nvfp4_w4a4"),
-        ("convrot_nvfp4_w4a4", "convrot_nvfp4_w4a4"),
-        ("nvfp4_w4a16", "dense"),
     ],
 )
 @pytest.mark.parametrize("activation_fn", ["swiglu", "gelu_tanh"])
@@ -1682,15 +1429,13 @@ def test_ffn_prepared_input_cpu_matches_direct(
     actual = ffn(x, gu, down, activation_fn=activation_fn, prepared_input=prep)  # type: ignore[arg-type]
     assert torch.equal(actual, expected)
 
-    # Whole-tensor prepared dynamic NVFP4 carries one global per-tensor scale across all rows,
-    # whereas un-prepared generic chunking re-measures dynamic per-tensor amax per chunk.
     expected_res = ffn(
         x,
         gu,
         down,
         activation_fn=activation_fn,  # type: ignore[arg-type]
         residual=res,
-        chunk_rows=None if gu_kind.endswith("_w4a4") else 2,
+        chunk_rows=2,
     )
     actual_res = ffn(
         x,
@@ -1702,51 +1447,6 @@ def test_ffn_prepared_input_cpu_matches_direct(
         prepared_input=prep,
     )
     assert torch.equal(actual_res, expected_res)
-
-    if gu_kind == "nvfp4_w4a4" and activation_fn == "swiglu":
-        # Exercise 128-row scale-block slicing of NVFP4 PreparedInput across multiple chunks.
-        x_wide = torch.randn(130, in_features, dtype=torch.bfloat16) * 0.25
-        prep_wide = prepare_input(x_wide, gu)
-        unchunked_wide = ffn(x_wide, gu, down, prepared_input=prep_wide)
-        chunked_wide = ffn(x_wide, gu, down, chunk_rows=128, prepared_input=prep_wide)
-        torch.testing.assert_close(chunked_wide, unchunked_wide, rtol=1e-2, atol=1e-2)
-
-
-def test_ffn_prepared_nvfp4_chunked_runs_without_triton() -> None:
-    run_without_triton("""
-import sys
-import torch
-from piper_kernels.ffn import ffn
-from piper_kernels.linear import prepare_input
-from piper_kernels.weights.convrot.nvfp4 import ConvRotNVFP4Tensor
-from piper_kernels.weights.nvfp4 import PiperNVFP4Tensor
-
-torch.manual_seed(988)
-x = torch.randn(130, 64, dtype=torch.bfloat16) * 0.25
-for weight_cls, extra in (
-    (PiperNVFP4Tensor, {}),
-    (ConvRotNVFP4Tensor, {"group_size": 64}),
-):
-    gu = weight_cls.from_hp(
-        torch.randn(128, 64, dtype=torch.bfloat16) * 0.05,
-        compute_per_tensor_scale=True,
-        is_swizzled_scales=True,
-        act_quant="dynamic",
-        **extra,
-    )
-    down = weight_cls.from_hp(
-        torch.randn(64, 64, dtype=torch.bfloat16) * 0.05,
-        compute_per_tensor_scale=True,
-        is_swizzled_scales=True,
-        act_quant="dynamic",
-        **extra,
-    )
-    prep = prepare_input(x, gu)
-    unchunked = ffn(x, gu, down, prepared_input=prep)
-    chunked = ffn(x, gu, down, chunk_rows=128, prepared_input=prep)
-    torch.testing.assert_close(chunked, unchunked, rtol=1e-2, atol=1e-2)
-assert not any(mod == "triton" or mod.startswith("triton.") for mod in sys.modules)
-""")
 
 
 def test_ffn_prepared_input_dense_autograd_aliasing_meta_and_validation() -> None:

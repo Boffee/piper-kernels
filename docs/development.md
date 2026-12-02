@@ -65,8 +65,8 @@ device moves included):
   preconditions: never add host readbacks (`.item()`, `.cpu()`, `bool(tensor)`),
   synchronizations, scans, validation kernels, or extra allocations in inference,
   compilation, or weight wrapping.
-- Offline quantizers/converters (such as `from_hp(..., compute_per_tensor_scale=True)`)
-  may validate derived scales as documented, and valid-input algorithmic guards (such as
+- Offline quantizers/converters (such as `TrellisStorage.from_hp(...)`) may validate
+  inputs and derived scales as documented, and valid-input algorithmic guards (such as
   all-zero dynamic scaling) are still required.
 - Validate metadata before mutating in-place or caller-owned storage (`out=`, in-place
   updates, fused residuals), never retry after a launch may have mutated output, and
@@ -88,14 +88,14 @@ files by role rather than GPU generation:
 
 - **Shared operator modules:** public dispatch, `_ops.py`, `reference.py`, shared
   `triton.py` (parameterized by `tl.constexpr`), and sibling modules when a file covers
-  multiple distinct concerns (such as offline compile harnesses, W4A4 vs. W4A16 paths, or
-  separate format kernels in `moe/`).
+  multiple distinct concerns (such as offline compile harnesses or separate format
+  kernels in `moe/`).
 - **`_nvidia/` and `_amd/`:**
   - `policy.py` — per-architecture schedules (e.g., SM75/SM8x/SM120 or CDNA3/RDNA4),
     importable without Triton (`select_execution_plan(...)`, `default_execution_plan(...)`,
     `execution_plan` / `schedule` naming).
   - `isa.py` (when needed) — vendor inline-assembly or hardware-intrinsic decode/pack
-    primitives (such as SM120 `e2m1x2` PTX) isolated from portable Triton code.
+    primitives (such as Trellis PTX/GCN decode helpers) isolated from portable Triton code.
   - Divergent kernel modules (such as `gluon_tma.py`, `gluon_async_copy.py`, or `gluon.py`)
     only when the GPU loop genuinely diverges at the programming-model or ISA level.
 

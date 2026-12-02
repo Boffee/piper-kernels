@@ -139,7 +139,7 @@ across heads, so recompute when the profile or `sparse_key_blocks` changes), and
 active IDs unique in `[0, sparse_key_blocks)`.
 
 IDs and counts can update in place at fixed shapes without recompiling (zeros disable
-forcing), explicit CUDA graphs replay updated buffers, and compatible ConvRot/NVFP4
+forcing), explicit CUDA graphs replay updated buffers, and compatible ConvRot INT8
 fusions preserve forced routing (coarse residual is unaffected). For dynamic sequence
 lengths or force capacities in `torch.compile`, mark those dimensions with
 `torch._dynamo.mark_dynamic` on inputs and force tensors (head counts/dims stay fixed).
@@ -354,18 +354,17 @@ For quantized projection/output fusion, pass `piper_kernels.compile_options` to
 ```python
 from piper_kernels import compile_options
 
-# Dense or sparse projection fusions (ConvRot INT8, NVFP4, ConvRot NVFP4):
+# Dense or sparse ConvRot INT8 projection fusions:
 options = compile_options(attention=True)
 # Add bounded dense ConvRot INT8 attention-to-output fusion (off by default):
 options = compile_options(attention=True, attention_output=True)
 ```
 
-`attention=True` folds eligible ConvRot INT8 dense/sparse and NVFP4 / ConvRot
-NVFP4 sparse Piper projection patterns (including sparse bounded output fusion);
-`attention_output=True` additionally enables bounded dense ConvRot INT8
-attention-to-output fusion (and implies `attention=True`). ConvRot INT8 dense
-fusion supports MHA/GQA and targets NVIDIA SM89/SM120 and AMD RDNA4; sparse
-targets SM8x/SM120 and RDNA4 (NVFP4 / ConvRot NVFP4 target SM120). See the
+`attention=True` folds eligible ConvRot INT8 dense and sparse Piper projection
+patterns (including sparse bounded output fusion); `attention_output=True`
+additionally enables bounded dense ConvRot INT8 attention-to-output fusion (and
+implies `attention=True`). ConvRot INT8 dense fusion supports MHA/GQA and targets
+NVIDIA SM89/SM120 and AMD RDNA4; sparse targets SM8x/SM120 and RDNA4. See the
 [fusion guide](../src/piper_kernels/fusions/convrot_int8_piper/README.md) for
 matchers, storage contracts, and bounded-window internals.
 
@@ -397,10 +396,9 @@ compiled = torch.compile(update_block, fullgraph=True, options=options)
 Returning `hidden.copy_(...)` declares that the caller will not read `hidden` (or
 any view of it) after the call; if the block reads the original input afterward,
 Inductor inserts a copy instead. Per-token indexed gates
-(`base + gate[indices] * update`) and eligible Q-projected
-ConvRot INT8 attention outputs, and Q-projected NVFP4 / ConvRot NVFP4 sparse
-attention outputs fold into the add; row-broadcast gates stay unchanged. In-place
-adds round separately per update (ConvRot INT8 uses fused 16-bit
+(`base + gate[indices] * update`) and eligible Q-projected ConvRot INT8 attention
+outputs fold into the add; row-broadcast gates stay unchanged. In-place adds round
+separately per update (ConvRot INT8 uses fused 16-bit
 [residual epilogues](../src/piper_kernels/linear/convrot/int8/_nvidia/gluon_tma.py)
 on SM120 and RDNA4).
 
