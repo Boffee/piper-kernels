@@ -21,6 +21,12 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- `piper_kernels.moe.prepare_moe_input` (NVIDIA SM80+): extended direct W8A8 INT8
+  `(int8, float32)` snapshot preparation for `convrot_trellis` weights from AMD RDNA4 to
+  all NVIDIA SM80+ GPUs (`sm80`–`sm121`), eliminating redundant per-wave quantization and
+  4x larger FP32 prepared buffers across decode, batched, prefill, multi-wave reuse, and
+  `torch.compile`.
+
 - `piper_kernels.linear.convrot.trellis` and `piper_kernels.moe` (NVIDIA SM80+): extended
   the fused zero-SMEM Gluon `dp4a` W8A8 GEMV (`M = 1..8` linear; `m1`/`batched` MoE) and
   Ampere `async_copy` + `mma_v2` Gluon SMEM W8A8 kernels (`M = 9..256` linear; `avg_m <= 512`

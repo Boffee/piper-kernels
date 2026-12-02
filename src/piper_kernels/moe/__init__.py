@@ -614,13 +614,12 @@ def _is_rdna4_trellis_int8_proj_eligible(
     return (not check_alignment) or (qdata.data_ptr() % 4 == 0)
 
 
-def _supports_rdna4_trellis_int8_prep(device: torch.device, weights: MoEWeights) -> bool:
-    """Return whether ``prepare_moe_input`` should emit direct W8A8 INT8 for RDNA4 Trellis."""
+def _supports_trellis_int8_prep(device: torch.device, weights: MoEWeights) -> bool:
+    """Return whether ``prepare_moe_input`` should emit direct W8A8 INT8 for Trellis."""
     if (
         weights.weight_format != "convrot_trellis"
         or weights.group_size <= 0
         or device.type != "cuda"
-        or getattr(torch.version, "hip", None) is None
     ):
         return False
     is_compiling = torch.compiler.is_compiling()
@@ -628,7 +627,10 @@ def _supports_rdna4_trellis_int8_prep(device: torch.device, weights: MoEWeights)
         return False
     if not is_compiling and not runtime.supports_device(device):
         return False
-    if not AcceleratorTarget.from_device(device).is_hip_architecture(*GFX120X_ARCHITECTURES):
+    target = AcceleratorTarget.from_device(device)
+    if target.cuda_capability_at_least(8, 0):
+        return True
+    if not target.is_hip_architecture(*GFX120X_ARCHITECTURES):
         return False
     check_align = not is_compiling
     return _is_rdna4_trellis_int8_proj_eligible(
@@ -651,7 +653,7 @@ def prepare_moe_input(
     """Prepare/rotate/quantize ``input`` once for reuse across MoE waves or splits."""
     rows = _validate_input_tensor(input, weights)
     hidden_size = weights.hidden_size
-    is_int8 = weights.weight_format == "convrot_int8" or _supports_rdna4_trellis_int8_prep(
+    is_int8 = weights.weight_format == "convrot_int8" or _supports_trellis_int8_prep(
         input.device, weights
     )
     input_2d = input.resolve_neg().resolve_conj().reshape(rows, hidden_size).contiguous()
