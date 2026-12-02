@@ -9,7 +9,7 @@ calibration, and model quality.
 | Format | Stored representation | Execution |
 |---|---|---|
 | `ConvRotInt8Tensor` | Grouped rotation, INT8 values, FP32 scale per output | Linear and Conv3D, with optimized NVIDIA/AMD kernels and portable fallback; embedding lookups. |
-| `ConvRotTrellisTensor` | Packed 2–6 bpw V=2 L=18 trellis bitstreams, 6-bit fixed-point block scales, FP32 row scale, optional static FP32 activation scale | Linear (`F.linear`) via Triton/Gluon kernels on supported NVIDIA/AMD GPUs and CPU fallback; transcodes into `ConvRotInt8Tensor`. |
+| `ConvRotTrellisTensor` | Packed 2–6 bpw V=2 L=18 trellis bitstreams, 6-bit fixed-point block scales, FP32 row scale, optional static FP32 activation scale | Linear (`F.linear`) via Triton/Gluon kernels on supported NVIDIA/AMD GPUs and CPU fallback; row-only embedding lookups; transcodes into `ConvRotInt8Tensor`. |
 | `PiperNVFP4Tensor` | Packed FP4 values, FP8 block scales, optional FP32 global scale | Native W4A4 linear and fusions target exact NVIDIA SM120; weight-only W4A16 (`act_quant=None`) targets NVIDIA SM12x on GPU and uses a portable CPU reference fallback (unsupported GPUs raise `ValueError`). |
 | `ConvRotNVFP4Tensor` | NVFP4 in a grouped rotated basis | Same SM120 W4A4, SM12x W4A16, and CPU weight-only support (unsupported GPUs raise `ValueError`). |
 | `GgufTensor` | Packed 2-D `uint8` GGUF matrix bytes and normalized `GGUFQuantizationType` | Storage-only wrapper (`direct_execution=False`); transcodes into `ConvRotInt8Tensor` on supported Triton GPUs. |
@@ -142,11 +142,12 @@ checkpoint tooling), and unsupported GPUs or unmet constraints raise.
 
 ## Look up embedding rows
 
-A 2-D ConvRot INT8 weight also serves as an `nn.Embedding` or `F.embedding` table of
-shape `[num_embeddings, embedding_dim]`. A lookup selects the requested rows' INT8
-values and scales, then dequantizes only those rows into the logical dtype and original
-basis; the table is never decoded whole. The rotation stays within each row, so rows
-decode independently.
+A 2-D `ConvRotInt8Tensor` or `ConvRotTrellisTensor` (uniform or variable-row) also serves
+as an `nn.Embedding` or `F.embedding` table of shape `[num_embeddings, embedding_dim]` on
+CPU (including `mmap` or pinned host buffers) and GPU. A lookup gathers and decodes only
+the requested rows, then dequantizes them into the logical dtype and original basis; the
+table is never decoded whole. The rotation stays within each row, so rows decode
+independently.
 
 ```python
 import torch
@@ -439,7 +440,7 @@ SM80+ and AMD RDNA4 all batch sizes run dynamic W8A8 matching `ConvRotInt8` (dir
 packed bitstreams via fused Gluon W8A8 kernels, with bounded scratch-decoded INT8 fallback
 for ineligible shapes), whereas on other targets small-batch execution keeps high-precision
 activations against the same canonical INT8 weights while larger batches run dynamic W8A8 on
-supported backends (`F.embedding`, FSDP2, and in-place weight updates are unsupported on
+supported backends (FSDP2 and in-place weight updates are unsupported on
 `ConvRotTrellisTensor`).
 
 A checkpoint stores `(bitstreams, block_scales, scale, block_size, group_size)`.

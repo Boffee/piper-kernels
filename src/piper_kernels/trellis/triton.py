@@ -611,6 +611,7 @@ def gemv_accumulate_k_blocks(
 def _resolve_decode_addresses(
     row_offsets,
     slot_offsets_ptr,
+    row_indices_ptr,
     blocks,
     blocks_per_row,
     bitstreams_bytes,
@@ -622,6 +623,7 @@ def _resolve_decode_addresses(
     block_mask,
     has_slot_offsets: tl.constexpr,
     per_slot_2d: tl.constexpr,
+    has_row_indices: tl.constexpr = False,
 ):
     """Resolve variable-row block base offsets, byte bounds, word count, and V=2 step widths."""
     row = blocks // blocks_per_row
@@ -631,6 +633,10 @@ def _resolve_decode_addresses(
         local_row = row - local_slot * rows_per_slot
         slot_off_base = local_slot * row_offsets_stride
         off_idx = slot_off_base + local_row + row_start
+    elif has_row_indices:
+        local_slot = row * 0
+        slot_off_base = row * 0
+        off_idx = tl.load(row_indices_ptr + row, mask=block_mask, other=0).to(tl.int64)
     else:
         local_slot = row * 0
         slot_off_base = row * 0
@@ -746,6 +752,8 @@ def _decode_blocks_le(
     ptr_aligned: tl.constexpr,
     q_u32_aligned: tl.constexpr,
     use_sad_u8: tl.constexpr = False,
+    row_indices_ptr=None,
+    has_row_indices: tl.constexpr = False,
 ):
     blocks = tl.program_id(0) * tile_blocks + tl.arange(0, tile_blocks)
     block_mask = blocks < num_blocks
@@ -775,6 +783,7 @@ def _decode_blocks_le(
             _resolve_decode_addresses(
                 row_offsets,
                 slot_offsets_ptr,
+                row_indices_ptr,
                 blocks,
                 blocks_per_row,
                 bitstreams_bytes,
@@ -786,6 +795,7 @@ def _decode_blocks_le(
                 block_mask,
                 has_slot_offsets,
                 per_slot_2d,
+                has_row_indices=has_row_indices,
             )
         )
     else:
@@ -887,6 +897,8 @@ def decode_int8_kernel(
     ptr_aligned: tl.constexpr,
     q_u32_aligned: tl.constexpr,
     use_sad_u8: tl.constexpr = False,
+    row_indices=None,
+    has_row_indices: tl.constexpr = False,
 ):
     """Unified LE decode of uniform or variable-row Trellis v4 blocks into INT8."""
     _decode_blocks_le(
@@ -919,6 +931,8 @@ def decode_int8_kernel(
         ptr_aligned=ptr_aligned,
         q_u32_aligned=q_u32_aligned,
         use_sad_u8=use_sad_u8,
+        row_indices_ptr=row_indices,
+        has_row_indices=has_row_indices,
     )
 
 
@@ -1108,15 +1122,32 @@ def decode_variable_rows_int8_out(
     qdata: torch.Tensor,
     *,
     row_start: int = 0,
+    row_indices: torch.Tensor | None = None,
 ) -> None:
     """Decode variable-width row streams ``[total_bytes]`` and fixed-point scales ``[R, B]``.
 
     ``row_offsets`` is contiguous int32 holding cumulative per-block stored bytes per row
-    (row ``r`` starts at ``(row_offsets[row_start + r] - row_offsets[0]) · B`` and stores
-    ``row_offsets[row_start + r + 1] - row_offsets[row_start + r]`` bytes per block);
-    ``qdata`` is contiguous INT8 holding ``R · B · block_size`` values in row-major order.
+    (row ``r`` starts at ``(row_offsets[src] - row_offsets[0]) · B`` and stores
+    ``row_offsets[src + 1] - row_offsets[src]`` bytes per block, where ``src`` is
+    ``row_indices[r]`` when provided or ``row_start + r`` otherwise); ``qdata`` is
+    contiguous INT8 holding ``R · B · block_size`` values in row-major order.
     """
     rows, blocks_per_row = block_scales.shape
+    if row_indices is not None:
+        if row_start != 0:
+            raise ValueError(
+                "decode_variable_rows_int8_out cannot combine row_indices with row_start"
+            )
+        if row_indices.ndim != 1 or row_indices.shape[0] != rows:
+            raise ValueError(
+                f"decode_variable_rows_int8_out expects 1-D row_indices of length {rows}, "
+                f"got {tuple(row_indices.shape)}"
+            )
+        if row_indices.device != bitstreams.device:
+            raise ValueError(
+                f"decode_variable_rows_int8_out expects row_indices on {bitstreams.device}, "
+                f"got {row_indices.device}"
+            )
     num_blocks = rows * blocks_per_row
     if num_blocks == 0:
         return
@@ -1130,6 +1161,7 @@ def decode_variable_rows_int8_out(
         variable_rows=True,
         ptr_aligned=ptr_aligned,
     )
+    row_indices_arg = None if row_indices is None else row_indices.to(torch.int64).contiguous()
     with device_context(bitstreams.device):
         decode_int8_kernel[grid](
             bitstreams,
@@ -1153,6 +1185,8 @@ def decode_variable_rows_int8_out(
             ptr_aligned=ptr_aligned,
             q_u32_aligned=q_u32_aligned,
             use_sad_u8=use_sad_u8,
+            row_indices=row_indices_arg,
+            has_row_indices=row_indices_arg is not None,
             num_warps=num_warps,
         )
 
