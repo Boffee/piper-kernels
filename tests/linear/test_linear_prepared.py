@@ -2183,7 +2183,8 @@ def test_prepare_input_fused_norm_trellis_scale_alias_and_interleaved_residual()
         )
     torch.testing.assert_close(h_fp32_alias, h_fp32_alias_orig, rtol=0.0, atol=0.0)
 
-    # Distinct interleaved residual strides ((3, 2) with strides (2, 3)) are accepted.
+    # Distinct interleaved residual strides ((3, 2) with strides (2, 3)) are accepted,
+    # while multi-axis collisions ((2, 2, 2) with strides (2, 3, 5)) are rejected before mutation.
     inter_buf = torch.randn(16, dtype=torch.bfloat16)
     inter_res = torch.as_strided(inter_buf, (3, 2), (2, 3))
     inter_res_ref = inter_res.clone()
@@ -2194,6 +2195,16 @@ def test_prepare_input_fused_norm_trellis_scale_alias_and_interleaved_residual()
     exp_inter = rms_norm_reference(inter_x, inter_nw, residual=inter_res_ref)
     torch.testing.assert_close(inter_res, inter_res_ref, rtol=0.0, atol=0.0)
     torch.testing.assert_close(p_inter.data, exp_inter, rtol=1e-2, atol=1e-2)
+
+    multi_buf = torch.randn(16, dtype=torch.bfloat16)
+    multi_buf_orig = multi_buf.clone()
+    multi_res = torch.as_strided(multi_buf, (2, 2, 2), (2, 3, 5))
+    multi_x = torch.randn(2, 2, 2, dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="overlapping storage"):
+        prepare_input(multi_x, inter_w, residual=multi_res, norm_weight=inter_nw)
+    with pytest.raises(ValueError, match="overlapping storage"):
+        linear_projections(multi_x, [inter_w], residual=multi_res, norm_weight=inter_nw)
+    torch.testing.assert_close(multi_buf, multi_buf_orig, rtol=0.0, atol=0.0)
 
 
 def test_prepare_input_fused_norm_meta_empty_and_autocast() -> None:

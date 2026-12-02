@@ -6,7 +6,6 @@ import contextlib
 import math
 from collections.abc import Iterator
 from contextvars import ContextVar
-from typing import Literal
 
 import torch
 from torch._guards import detect_fake_mode
@@ -498,39 +497,107 @@ def causal_conv1d(
         )
 
 
-def _internal_overlap_status(tensor: torch.Tensor) -> Literal["no", "yes", "too_hard"]:
-    """Classify internal storage overlap of a concrete strided tensor.
+_MAX_EXACT_OVERLAP_SPAN = 1 << 20
 
-    Returns ``"no"`` when the sorted-span criterion proves all element offsets are
-    distinct, ``"yes"`` when non-positive or pairwise-GCD-colliding strides prove
-    multiple indices share an offset, and ``"too_hard"`` when neither proof applies.
-    """
-    if tensor.is_contiguous():
-        return "no"
-    pairs: list[tuple[int, int]] = []
-    for size, stride in zip(tensor.shape, tensor.stride(), strict=True):
-        if isinstance(size, torch.SymInt) or isinstance(stride, torch.SymInt) or size == 0:
-            return "no"
-        if size > 1:
-            if stride <= 0:
-                return "yes"
-            pairs.append((stride, size))
-    pairs.sort()
-    max_offset = 0
-    sorted_disjoint = True
-    for stride, size in pairs:
-        if stride <= max_offset:
-            sorted_disjoint = False
-            break
-        max_offset += (size - 1) * stride
-    if sorted_disjoint:
-        return "no"
+
+def _bitset_union_disjoint(base: int, count: int, stride: int) -> int | None:
+    """Return ``union_{k=0}^{count-1} (base << (k * stride))``, or ``None`` on collision."""
+    acc = 0
+    acc_elems = 0
+    cur = base
+    cur_elems = 1
+    rem = count
+    while rem > 0:
+        if rem & 1:
+            shifted = cur << (acc_elems * stride)
+            if acc & shifted:
+                return None
+            acc |= shifted
+            acc_elems += cur_elems
+        rem >>= 1
+        if rem > 0:
+            shifted_cur = cur << (cur_elems * stride)
+            if cur & shifted_cur:
+                return None
+            cur |= shifted_cur
+            cur_elems <<= 1
+    return acc
+
+
+def _reduce_stride_axes(pairs: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    """Peel decoupled outer/inner axes and divide by common stride GCD until fixed point."""
+    reduced = sorted(pairs)
+    while len(reduced) > 1:
+        prefix_span = sum((n - 1) * s for s, n in reduced[:-1])
+        if reduced[-1][0] > prefix_span:
+            reduced.pop()
+            continue
+        suffix_gcd = math.gcd(*(s for s, _ in reduced[1:]))
+        if (reduced[0][1] - 1) * reduced[0][0] < suffix_gcd:
+            reduced.pop(0)
+            continue
+        common_gcd = math.gcd(*(s for s, _ in reduced))
+        if common_gcd > 1:
+            reduced = [(s // common_gcd, n) for s, n in reduced]
+            continue
+        break
+    return reduced
+
+
+def _has_pairwise_stride_collision(pairs: list[tuple[int, int]]) -> bool:
     for idx, (s_i, n_i) in enumerate(pairs):
         for s_j, n_j in pairs[idx + 1 :]:
             g = math.gcd(s_i, s_j)
             if (s_j // g) < n_i and (s_i // g) < n_j:
-                return "yes"
-    return "too_hard"
+                return True
+    return False
+
+
+def _coupled_axes_overlap(reduced: list[tuple[int, int]]) -> bool:
+    if len(reduced) <= 1:
+        return False
+    total_span = sum((n - 1) * s for s, n in reduced) + 1
+    if (
+        total_span < math.prod(n for _, n in reduced)
+        or _has_pairwise_stride_collision(reduced)
+        or total_span > _MAX_EXACT_OVERLAP_SPAN
+    ):
+        return True
+    seen = 1
+    for stride, size in reduced:
+        merged = _bitset_union_disjoint(seen, size, stride)
+        if merged is None:
+            return True
+        seen = merged
+    return False
+
+
+def _has_internal_overlap(tensor: torch.Tensor) -> bool:
+    """Soundly check whether a concrete strided tensor maps multiple indices to one offset.
+
+    Returns ``False`` only when all element offsets are proven distinct (via O(ndim)
+    axis peeling and GCD reduction for standard views, or an exact binary-doubling
+    bitset check for coupled multi-axis ``as_strided`` layouts within the bounded span).
+    Fails closed (returns ``True``) if an adversarial coupled layout exceeds the exact
+    span budget.
+    """
+    if tensor.is_contiguous():
+        return False
+    shape = tensor.shape
+    strides = tensor.stride()
+    if (
+        any(isinstance(d, torch.SymInt) for d in shape)
+        or any(isinstance(s, torch.SymInt) for s in strides)
+        or any(size == 0 for size in shape)
+    ):
+        return False
+    pairs: list[tuple[int, int]] = []
+    for size, stride in zip(shape, strides, strict=True):
+        if size > 1:
+            if stride <= 0:
+                return True
+            pairs.append((int(stride), int(size)))
+    return _coupled_axes_overlap(_reduce_stride_axes(pairs))
 
 
 def _is_identical_element_layout(a: torch.Tensor, b: torch.Tensor) -> bool:
@@ -572,7 +639,7 @@ def _validate_rms_norm_residual(
             "Inplace update to inference tensor outside InferenceMode is not allowed."
         )
     if not torch.compiler.is_compiling():
-        if _internal_overlap_status(residual) == "yes":
+        if _has_internal_overlap(residual):
             raise ValueError("residual must not have overlapping storage")
         if weight is not None and _tensors_may_overlap(residual, weight):
             raise ValueError("weight must not overlap residual in storage")
@@ -697,9 +764,7 @@ def rms_norm(
         and (residual is None or residual.stride(-1) == 1)
     )
     if triton_ok and not is_compiling:
-        triton_ok = not any(t.is_neg() or t.is_conj() for t in all_tensors) and (
-            residual is None or _internal_overlap_status(residual) == "no"
-        )
+        triton_ok = not any(t.is_neg() or t.is_conj() for t in all_tensors)
     if triton_ok and (is_compiling or runtime.supports_device(x.device)):
         if is_compiling:
             x = torch.resolve_neg(torch.resolve_conj(x))

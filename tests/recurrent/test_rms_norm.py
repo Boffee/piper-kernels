@@ -259,25 +259,20 @@ def test_rms_norm_residual_strided_alias_and_fallbacks(device: str) -> None:
             torch.testing.assert_close(actual_a, expected_a, rtol=1e-2, atol=1e-2)
 
         # Non-overlapping interleaved strides that fail sorted-span must still succeed.
-        buf_2d = torch.randn(16, device=device, dtype=torch.bfloat16)
-        res_inter = torch.as_strided(buf_2d, (3, 2), (2, 3))
-        res_inter_ref = res_inter.clone()
-        x_inter = torch.randn(3, 2, device=device, dtype=torch.bfloat16)
-        w_inter = torch.randn(2, device=device, dtype=torch.bfloat16)
-        out_inter = rms_norm(x_inter, w_inter, residual=res_inter)
-        exp_inter = rms_norm_reference(x_inter, w_inter, residual=res_inter_ref)
-        torch.testing.assert_close(res_inter, res_inter_ref, rtol=0.0, atol=0.0)
-        torch.testing.assert_close(out_inter, exp_inter, rtol=1e-2, atol=1e-2)
-
-        buf_3d = torch.randn(64, device=device, dtype=torch.bfloat16)
-        res_inter3 = torch.as_strided(buf_3d, (3, 2, 4), (8, 12, 1))
-        res_inter3_ref = res_inter3.clone()
-        x_inter3 = torch.randn(3, 2, 4, device=device, dtype=torch.bfloat16)
-        w_inter3 = torch.randn(4, device=device, dtype=torch.bfloat16)
-        out_inter3 = rms_norm(x_inter3, w_inter3, residual=res_inter3)
-        exp_inter3 = rms_norm_reference(x_inter3, w_inter3, residual=res_inter3_ref)
-        torch.testing.assert_close(res_inter3, res_inter3_ref, rtol=0.0, atol=0.0)
-        torch.testing.assert_close(out_inter3, exp_inter3, rtol=1e-2, atol=1e-2)
+        inter_buf = torch.randn(64, device=device, dtype=torch.bfloat16)
+        for inter_shape, inter_strides in (
+            ((3, 2), (2, 3)),
+            ((3, 2, 4), (8, 12, 1)),
+            ((2, 2, 2), (2, 3, 6)),
+        ):
+            res_inter = torch.as_strided(inter_buf, inter_shape, inter_strides)
+            res_inter_ref = res_inter.clone()
+            x_inter = torch.randn(inter_shape, device=device, dtype=torch.bfloat16)
+            w_inter = torch.randn(inter_shape[-1], device=device, dtype=torch.bfloat16)
+            out_inter = rms_norm(x_inter, w_inter, residual=res_inter)
+            exp_inter = rms_norm_reference(x_inter, w_inter, residual=res_inter_ref)
+            torch.testing.assert_close(res_inter, res_inter_ref, rtol=0.0, atol=0.0)
+            torch.testing.assert_close(out_inter, exp_inter, rtol=1e-2, atol=1e-2)
 
 
 @pytest.mark.parametrize("device", _DEVICES)
@@ -506,14 +501,19 @@ def test_rms_norm_residual_validation_meta_empty_and_triton_free() -> None:
         rms_norm(x, w, residual=torch._neg_view(h))
     with pytest.raises(ValueError, match="overlapping storage"):
         rms_norm(x, w, residual=h[:1].expand(4, 64))
-    overlap_buf = torch.randn(16, dtype=torch.bfloat16)
+    overlap_buf = torch.randn(64, dtype=torch.bfloat16)
     overlap_buf_orig = overlap_buf.clone()
-    for bad_strides in ((2, 2), (1, 2)):
+    for bad_shape, bad_strides in (
+        ((3, 2), (2, 2)),
+        ((3, 2), (1, 2)),
+        ((2, 2, 2), (2, 3, 5)),
+        ((3, 2, 4), (6, 8, 1)),
+    ):
         with pytest.raises(ValueError, match="overlapping storage"):
             rms_norm(
-                torch.randn(3, 2, dtype=torch.bfloat16),
-                torch.randn(2, dtype=torch.bfloat16),
-                residual=torch.as_strided(overlap_buf, (3, 2), bad_strides),
+                torch.randn(bad_shape, dtype=torch.bfloat16),
+                torch.randn(bad_shape[-1], dtype=torch.bfloat16),
+                residual=torch.as_strided(overlap_buf, bad_shape, bad_strides),
             )
     torch.testing.assert_close(overlap_buf, overlap_buf_orig, rtol=0.0, atol=0.0)
     with pytest.raises(ValueError, match="weight must not overlap residual"):
