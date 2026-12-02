@@ -14,7 +14,7 @@ _CONV = torch.ops.piper_kernels.convrot_int8_conv3d.default
 
 
 def _run_padding_pass(graph: torch.fx.Graph) -> None:
-    passes = compile_options(linear=False, conv3d=True)["pre_grad_custom_pass"]
+    passes = compile_options(conv3d=True)["pre_grad_custom_pass"]
     assert isinstance(passes, tuple)
     for compiler_pass in passes:
         compiler_pass(graph)
@@ -113,9 +113,7 @@ def test_padding_fusion_preserves_autocast_rounding(device, scope):
     x = torch.randn(1, 64, 2, 4, 6, device=device)
     bias = torch.randn(16, device=device)
     weight = _weight(device)
-    compiled = torch.compile(
-        run, fullgraph=True, options=compile_options(linear=False, conv3d=True)
-    )
+    compiled = torch.compile(run, fullgraph=True, options=compile_options(conv3d=True))
     with torch.no_grad(), torch.autocast(device, dtype=torch.float16, enabled=scope != "inner"):
         expected = run(x, weight, bias)
         torch.testing.assert_close(compiled(x, weight, bias), expected, atol=0, rtol=0)
@@ -128,9 +126,9 @@ def test_padding_options_composition_and_no_float_weight_rewrite():
     def existing(graph):
         pass
 
-    options = compile_options({"pre_grad_custom_pass": existing}, linear=False, conv3d=True)
-    expected_pass = compile_options(linear=False, conv3d=True)["pre_grad_custom_pass"][0]
-    assert compile_options(options, linear=False, conv3d=True)["pre_grad_custom_pass"] == (
+    options = compile_options({"pre_grad_custom_pass": existing}, conv3d=True)
+    expected_pass = compile_options(conv3d=True)["pre_grad_custom_pass"][0]
+    assert compile_options(options, conv3d=True)["pre_grad_custom_pass"] == (
         existing,
         expected_pass,
     )

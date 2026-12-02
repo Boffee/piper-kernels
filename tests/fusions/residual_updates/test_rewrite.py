@@ -13,7 +13,7 @@ _AUTO_FUNCTIONALIZED = torch.ops.higher_order.auto_functionalized
 
 
 def _run_residual_pass(graph: torch.fx.Graph) -> None:
-    passes = compile_options(linear=False, residual_updates=True)["post_grad_custom_pre_pass"]
+    passes = compile_options(residual_updates=True)["post_grad_custom_pre_pass"]
     assert isinstance(passes, tuple)
     for compiler_pass in passes:
         compiler_pass(graph, is_inference=True)

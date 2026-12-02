@@ -49,7 +49,7 @@ _GROUP_SIZES = [pytest.param(None, id="nvfp4"), pytest.param(64, id="convrot64")
 
 
 def _run_attention_pass(graph: torch.fx.Graph) -> None:
-    passes = compile_options(linear=False, attention=True)[_POST_GRAD_PRE_PASS]
+    passes = compile_options(attention=True)[_POST_GRAD_PRE_PASS]
     assert isinstance(passes, tuple)
     for compiler_pass in passes:
         compiler_pass(graph, is_inference=True)
@@ -557,7 +557,7 @@ def test_compile_options_install_idempotent_passes() -> None:
 
 
 @pytest.mark.parametrize("sparse_first", [False, True])
-def test_compile_options_compose_with_linear_options(sparse_first: bool) -> None:
+def test_compile_options_compose_idempotently(sparse_first: bool) -> None:
     if sparse_first:
         options = compile_options(compile_options(attention=True))
     else:
@@ -589,26 +589,9 @@ def test_prepared_projection_family_fuses_without_materializing_linears(
     )
     mock_cuda_target(monkeypatch, (12, 0))
 
-    (linear_pass,) = compile_options()[_POST_GRAD_PRE_PASS]
-    linear_pass(graph, is_inference=True)
-    expected_prepare = torch.ops.piper_kernels.nvfp4_prepare_input.default
-    prepared_targets = [node.target for node in graph.nodes if node.op == "call_function"]
-    preparations = graph.find_nodes(op="call_function", target=expected_prepare)
-    assert len(preparations) == preparation_count
-    for node in preparations:
-        fake_args = torch.fx.map_arg(node.args, lambda arg: arg.meta["val"])
-        assert node.kwargs.get("group_size") == group_size
-        expected = expected_prepare(*fake_args, **node.kwargs)
-        for value, output in zip(node.meta["val"], expected, strict=True):
-            assert (value.shape, value.dtype) == (output.shape, output.dtype)
-        for getitem in node.users:
-            value = getitem.meta["val"]
-            output = expected[getitem.args[1]]
-            assert (value.shape, value.dtype) == (output.shape, output.dtype)
-    assert prepared_targets.count(torch.ops.piper_kernels.nvfp4_linear_prepared.default) == 3
-
     _run_attention_pass(graph)
 
+    expected_prepare = torch.ops.piper_kernels.nvfp4_prepare_input.default
     targets = [node.target for node in graph.nodes if node.op == "call_function"]
     assert targets.count(expected_prepare) == preparation_count
     assert targets.count(torch.ops.piper_kernels.nvfp4_sparse_piper_project_query.default) == 1
@@ -623,18 +606,16 @@ def test_prepared_projection_family_fuses_without_materializing_linears(
 
 @pytest.mark.parametrize("group_size", _GROUP_SIZES)
 @pytest.mark.parametrize(
-    ("linear_enabled", "distinct_query_input", "expected_prepares"),
+    ("distinct_query_input", "expected_prepares"),
     [
-        (False, False, 1),
-        (True, True, 2),
-        (False, True, 2),
+        (False, 1),
+        (True, 2),
     ],
-    ids=["semantic-only", "cross-attention", "cross-attention-semantic-only"],
+    ids=["self-attention", "cross-attention"],
 )
 def test_semantic_and_cross_attention_projections_fuse_cleanly(
     monkeypatch: pytest.MonkeyPatch,
     group_size: int | None,
-    linear_enabled: bool,
     distinct_query_input: bool,
     expected_prepares: int,
 ) -> None:
@@ -644,7 +625,7 @@ def test_semantic_and_cross_attention_projections_fuse_cleanly(
         group_size=group_size,
         distinct_query_input=distinct_query_input,
     )
-    run_nvfp4_passes(graph, monkeypatch, linear=linear_enabled)
+    run_nvfp4_passes(graph, monkeypatch)
 
     targets = [node.target for node in graph.nodes if node.op == "call_function"]
     expected_prepare = torch.ops.piper_kernels.nvfp4_prepare_input.default
@@ -1820,9 +1801,7 @@ def test_forced_inputs_survive_residual_add_fold(monkeypatch: pytest.MonkeyPatch
 
     mock_cuda_target(monkeypatch, (12, 0))
     mock_triton_driver(monkeypatch, backend="cuda", arch=120)
-    passes = compile_options(linear=True, attention=True, residual_updates=True)[
-        "post_grad_custom_pre_pass"
-    ]
+    passes = compile_options(attention=True, residual_updates=True)["post_grad_custom_pre_pass"]
     assert isinstance(passes, tuple)
     for compiler_pass in passes:
         compiler_pass(graph, is_inference=True)
@@ -1897,9 +1876,7 @@ def test_prefolded_projected_query_attention_output_folds_residual_add_without_s
 
     mock_cuda_target(monkeypatch, (12, 0))
     mock_triton_driver(monkeypatch, backend="cuda", arch=120)
-    passes = compile_options(linear=False, attention=True, residual_updates=True)[
-        "post_grad_custom_pre_pass"
-    ]
+    passes = compile_options(attention=True, residual_updates=True)["post_grad_custom_pre_pass"]
     assert isinstance(passes, tuple)
     for compiler_pass in passes:
         compiler_pass(graph, is_inference=True)

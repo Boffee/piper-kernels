@@ -207,7 +207,6 @@ import piper_kernels
 assert "piper_kernels._inductor_options" not in sys.modules
 
 options = piper_kernels.compile_options(
-    linear=True,
     attention=True,
     attention_output=True,
     residual_updates=True,
@@ -324,11 +323,7 @@ import piper_kernels.fusions.nvfp4_sparse_piper
 for forbidden in (
     "piper_kernels.compiler",
     "piper_kernels._inductor_options",
-    "piper_kernels.linear._preparation_sharing",
-    "piper_kernels.linear.convrot.int8._compile",
-    "piper_kernels.linear.convrot.int8._distributed_compile",
     "piper_kernels.linear.convrot.trellis._compile",
-    "piper_kernels.linear.nvfp4._compile",
     "piper_kernels.ffn._convrot_int8",
     "piper_kernels.ffn._nvfp4",
     "piper_kernels.moe._compile",
@@ -498,6 +493,16 @@ def test_linear_prepared_public_exports() -> None:
     ]
     for name in piper_kernels.linear.__all__:
         assert hasattr(piper_kernels.linear, name)
+    for removed in (
+        "piper_kernels.linear._preparation_sharing",
+        "piper_kernels.linear._input_activation_compile",
+        "piper_kernels.linear.convrot.int8._compile",
+        "piper_kernels.linear.convrot.int8._distributed_compile",
+        "piper_kernels.linear.nvfp4._compile",
+    ):
+        with pytest.raises(ModuleNotFoundError) as error:
+            importlib.import_module(removed)
+        assert error.value.name == removed
 
 
 def test_moe_package_exports() -> None:

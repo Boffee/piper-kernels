@@ -754,7 +754,7 @@ def _run_explicit_attention_output(  # noqa: PLR0913
     return projected, attention
 
 
-def test_compile_options_merge_attention_and_linear_without_duplication() -> None:
+def test_compile_options_merge_attention_without_duplication() -> None:
     options = compile_options({"max_autotune": True}, attention=True)
     assert options["max_autotune"] is True
     passes = options[_POST_GRAD_PRE_PASS]
@@ -767,12 +767,12 @@ def test_compile_options_merge_attention_and_linear_without_duplication() -> Non
 def test_compile_options_preserve_unrelated_pass_order() -> None:
     before_convrot = object()
     after_convrot = object()
-    linear_pass = compile_options()[_POST_GRAD_PRE_PASS][0]  # type: ignore[index]
+    residual_pass = compile_options(residual_updates=True)[_POST_GRAD_PRE_PASS][0]  # type: ignore[index]
     options = compile_options(
-        {_POST_GRAD_PRE_PASS: (before_convrot, linear_pass, after_convrot)},
+        {_POST_GRAD_PRE_PASS: (before_convrot, residual_pass, after_convrot)},
         attention=True,
     )
-    expected = compile_options(attention=True)[_POST_GRAD_PRE_PASS][0]  # type: ignore[index]
+    expected = compile_options(attention=True, residual_updates=True)[_POST_GRAD_PRE_PASS][0]  # type: ignore[index]
     assert options[_POST_GRAD_PRE_PASS] == (before_convrot, expected, after_convrot)
     assert compile_options(options, attention=True) == options
 
@@ -1881,7 +1881,7 @@ def test_sparse_piper_projection_fails_closed_for_strided_rope() -> None:
         torch.ops.piper_kernels.sparse_piper_attention_from_quantized.default not in capture.targets
     )
     assert capture.targets.count(torch.ops.piper_kernels.sparse_piper_attention.default) == 1
-    assert capture.targets.count(torch.ops.piper_kernels.convrot_int8_linear_prepared.default) == 3
+    assert capture.targets.count(torch.ops.piper_kernels.convrot_int8_linear.default) == 3
 
 
 @pytest.mark.gpu

@@ -436,8 +436,8 @@ def test_compile_options_merge_residual_updates_and_disable_buffer_reuse():
     assert len(passes) == 1
     assert combined["allow_buffer_reuse"] is False
     # Repeated composition merges flags into the same unified pass without duplicating it.
-    later = compile_options(compile_options(combined, linear=True), residual_updates=True)
+    later = compile_options(compile_options(combined, attention=True), residual_updates=True)
     later_passes = later["post_grad_custom_pre_pass"]
     assert isinstance(later_passes, tuple)
     assert len(later_passes) == 1
-    assert later == compile_options(linear=True, attention_output=True, residual_updates=True)
+    assert later == compile_options(attention_output=True, residual_updates=True)

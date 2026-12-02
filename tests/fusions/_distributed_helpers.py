@@ -76,7 +76,7 @@ def residual_add_op() -> torch._ops.OpOverload:
         total = graph.call_function(_aten.add.Tensor, (base, scaled))
         graph.call_function(_aten.copy_.default, (base, total))
         graph.output(None)
-        passes = compile_options(linear=False, residual_updates=True)["post_grad_custom_pre_pass"]
+        passes = compile_options(residual_updates=True)["post_grad_custom_pre_pass"]
         assert isinstance(passes, tuple)
         for compiler_pass in passes:
             compiler_pass(graph, is_inference=True)
@@ -147,13 +147,11 @@ def fake_triton_device(monkeypatch: pytest.MonkeyPatch) -> None:
 def run_post_grad_pass(
     graph: torch.fx.Graph,
     *,
-    linear: bool = False,
     attention: bool = False,
     attention_output: bool = False,
 ) -> None:
     """Apply public ``compile_options`` post-grad passes to ``graph``."""
     passes = compile_options(
-        linear=linear,
         attention=attention,
         attention_output=attention_output,
     )["post_grad_custom_pre_pass"]

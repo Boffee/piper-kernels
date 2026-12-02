@@ -380,25 +380,25 @@ The sections below (updates, GGUF, trellis, sharding) cover 2-D weights only.
 
 ## Compile a model
 
-Operators work with `torch.compile` directly; pass `piper_kernels.compile_options`
-through `torch.compile(options=...)` (without `mode`) to share input preparation
-or fuse blocks while leaving unmatched ops unchanged:
+Operators work with `torch.compile` directly; for shared linear input preparation and
+fused input activations (`gelu_tanh`, `swiglu`), call `piper_kernels.linear.{prepare_linear_input, linear_prepared, linear_projections}`
+or `piper_kernels.ffn.ffn` directly. Pass `piper_kernels.compile_options` through
+`torch.compile(options=...)` (without `mode`) to enable remaining attention, residual,
+or Conv3D graph rewrites while leaving unmatched ops unchanged:
 
 ```python
 from piper_kernels import compile_options
 
-compiled_layer = torch.compile(linear_layer, options=compile_options())
+compiled_block = torch.compile(block, options=compile_options(attention=True))
 ```
 
 Repeated calls compose by unioning enabled flags into one phase-ordered compiler
 pipeline (regardless of call order) while preserving unrelated Inductor options:
 
-- **Linears (`linear=True`, default)**: shares input preparation across compatible
-  ConvRot INT8, NVFP4, and ConvRot NVFP4 linears (INT8 also fuses exclusive
-  `tanh`-GELU inputs) while preserving static/dynamic scales. For direct FFN execution
-  and fused in-place residual updates, call `piper_kernels.ffn.ffn` directly.
 - **Attention (`attention=True`, `attention_output=True`)**: see
   [attention](attention.md#compile-and-fuse-projections).
+- **Residual updates (`residual_updates=True`)**: folds copy-back gated residual updates
+  in place (for FFNs, call `piper_kernels.ffn.ffn(..., residual=h, out=h)` directly).
 - **Conv3D (`conv3d=True`)**: fuses explicit zero/spatial-reflection padding
   chains before ConvRot INT8 Conv3D.
 

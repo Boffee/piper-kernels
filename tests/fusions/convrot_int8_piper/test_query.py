@@ -417,7 +417,7 @@ def test_projection_selector_uses_validated_targets(monkeypatch, backend, archit
         mock_cuda_target(monkeypatch, architecture)
     elif backend == "hip":
         mock_rocm_target(monkeypatch, architecture)
-    passes = compile_options(linear=False, attention=True)["post_grad_custom_pre_pass"]
+    passes = compile_options(attention=True)["post_grad_custom_pre_pass"]
     assert isinstance(passes, tuple)
     for head_dim, expected in ((64, supported), (32, False)):
         graph = _semantic_query_graph(

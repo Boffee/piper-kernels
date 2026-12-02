@@ -74,7 +74,7 @@ def test_compile_pass_uuid_changes_with_any_package_source(tmp_path: Path) -> No
         package,
         ignore=shutil.ignore_patterns("__pycache__"),
     )
-    compiler_pass = _PiperPostGradPass(linear=True, attention=True)
+    compiler_pass = _PiperPostGradPass(attention=True)
     copied = _load_inductor_options(package).compute_compile_pass_uuid(compiler_pass)
     assert copied == compiler_pass.uuid()
 
@@ -85,19 +85,15 @@ def test_compile_pass_uuid_changes_with_any_package_source(tmp_path: Path) -> No
 
 
 def test_distinct_feature_combinations_produce_distinct_uuids() -> None:
-    seen: dict[tuple[bool, bool, bool, bool], bytes] = {}
-    for linear, attention, attention_output, residual_updates in itertools.product(
-        (False, True), repeat=4
-    ):
+    seen: dict[tuple[bool, bool, bool], bytes] = {}
+    for attention, attention_output, residual_updates in itertools.product((False, True), repeat=3):
         opts = compile_options(
-            linear=linear,
             attention=attention,
             attention_output=attention_output,
             residual_updates=residual_updates,
         )
         passes = opts.get("post_grad_custom_pre_pass")
         effective = (
-            linear,
             attention or attention_output,
             attention_output,
             residual_updates,
@@ -117,11 +113,9 @@ def test_distinct_feature_combinations_produce_distinct_uuids() -> None:
     assert len(set(seen.values())) == len(seen)
 
     pre_configs = [
-        compile_options(linear=False, conv3d=True),
+        compile_options(conv3d=True),
         minimax_h3_vae_convrot_int8_conv3d_compile_options(),
-        minimax_h3_vae_convrot_int8_conv3d_compile_options(
-            compile_options(linear=False, conv3d=True)
-        ),
+        minimax_h3_vae_convrot_int8_conv3d_compile_options(compile_options(conv3d=True)),
     ]
     padding, h3, combined = (opts["pre_grad_custom_pass"][0].uuid() for opts in pre_configs)  # type: ignore[index]
     assert h3 == combined
@@ -131,7 +125,6 @@ def test_distinct_feature_combinations_produce_distinct_uuids() -> None:
 
 def test_uuid_and_options_are_invariant_to_composition_call_order() -> None:
     direct = compile_options(
-        linear=True,
         attention=True,
         attention_output=True,
         residual_updates=True,
@@ -139,7 +132,7 @@ def test_uuid_and_options_are_invariant_to_composition_call_order() -> None:
     )
     order_a = compile_options(
         compile_options(
-            compile_options(linear=False, conv3d=True),
+            compile_options(conv3d=True),
             residual_updates=True,
         ),
         attention_output=True,
@@ -175,8 +168,8 @@ def test_compile_options_compose_without_mutating_or_duplicating() -> None:
         "pre_grad_custom_pass": existing_before,
     }
 
-    combined = compile_options(original_options, linear=True, conv3d=True)
-    repeated = compile_options(combined, linear=True, conv3d=True)
+    combined = compile_options(original_options, attention=True, conv3d=True)
+    repeated = compile_options(combined, attention=True, conv3d=True)
 
     assert original_options["post_grad_custom_pre_pass"] == [existing_before]
     assert original_options["pre_grad_custom_pass"] is existing_before
@@ -199,15 +192,15 @@ def test_compile_options_compose_without_mutating_or_duplicating() -> None:
     # Merging into an options dict with trailing unrelated passes updates the Piper pass in place.
     with_trailing = dict(combined)
     with_trailing["post_grad_custom_pre_pass"] = (*post_passes, existing_after)
-    merged = compile_options(with_trailing, attention=True, residual_updates=True)
+    merged = compile_options(with_trailing, attention_output=True, residual_updates=True)
     merged_passes = merged["post_grad_custom_pre_pass"]
     assert isinstance(merged_passes, tuple)
     assert len(merged_passes) == 3
     assert merged_passes[0] is existing_before
     assert merged_passes[2] is existing_after
     assert isinstance(merged_passes[1], _PiperPostGradPass)
-    assert merged_passes[1].linear is True
     assert merged_passes[1].attention is True
+    assert merged_passes[1].attention_output is True
     assert merged_passes[1].residual_updates is True
     assert merged["allow_buffer_reuse"] is False
 
@@ -226,8 +219,14 @@ def test_hooks_deduplicate_and_order_deterministically() -> None:
 
 @pytest.mark.parametrize(
     "flag",
-    ["linear", "attention", "attention_output", "residual_updates", "conv3d"],
+    ["attention", "attention_output", "residual_updates", "conv3d"],
 )
 def test_compile_options_rejects_non_boolean_flags(flag: str) -> None:
     with pytest.raises(TypeError, match="boolean"):
         compile_options(**{flag: 1})  # type: ignore[arg-type]
+
+
+def test_compile_options_rejects_removed_linear_flag() -> None:
+    assert compile_options() == {}
+    with pytest.raises(TypeError, match="linear"):
+        compile_options(linear=True)  # type: ignore[call-arg]

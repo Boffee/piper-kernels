@@ -29,7 +29,7 @@ _ = (key_projection, query, value_projection)
 
 
 def _fold_attention_projections(graph: torch.fx.Graph) -> None:
-    passes = compile_options(linear=False, attention=True)["post_grad_custom_pre_pass"]
+    passes = compile_options(attention=True)["post_grad_custom_pre_pass"]
     assert isinstance(passes, tuple)
     for compiler_pass in passes:
         compiler_pass(graph, is_inference=True)
@@ -226,7 +226,7 @@ def test_unrecognized_or_unsupported_region_stays_unchanged(  # noqa: PLR0912
         negated.target = torch.ops.aten.clone.default
     before = str(graph)
 
-    compiler_pass = compile_options(linear=False, attention=True)["post_grad_custom_pre_pass"][0]
+    compiler_pass = compile_options(attention=True)["post_grad_custom_pre_pass"][0]
     compiler_pass(graph, is_inference=invalid != "training")
 
     assert str(graph) == before
@@ -234,23 +234,25 @@ def test_unrecognized_or_unsupported_region_stays_unchanged(  # noqa: PLR0912
 
 def test_compile_options_preserve_external_order_and_are_idempotent():
     before, after = object(), object()
-    linear_pass = compile_options()["post_grad_custom_pre_pass"][0]
+    residual_pass = compile_options(residual_updates=True)["post_grad_custom_pre_pass"][0]
     original = {
         "max_autotune": True,
-        "post_grad_custom_pre_pass": [before, linear_pass, after],
+        "post_grad_custom_pre_pass": [before, residual_pass, after],
     }
     options = compile_options(original, attention=True)
-    expected_pass = compile_options(attention=True)["post_grad_custom_pre_pass"][0]
+    expected_pass = compile_options(attention=True, residual_updates=True)[
+        "post_grad_custom_pre_pass"
+    ][0]
     assert options["post_grad_custom_pre_pass"] == (before, expected_pass, after)
     assert options["max_autotune"] is True
-    assert original["post_grad_custom_pre_pass"] == [before, linear_pass, after]
+    assert original["post_grad_custom_pre_pass"] == [before, residual_pass, after]
     assert compile_options(options, attention=True) == options
 
 
 def test_output_pipeline_is_explicit_and_preserves_pass_order():
     before, after = object(), object()
-    linear_pass = compile_options()["post_grad_custom_pre_pass"][0]
-    original = {"post_grad_custom_pre_pass": [before, linear_pass, after]}
+    residual_pass = compile_options(residual_updates=True)["post_grad_custom_pre_pass"][0]
+    original = {"post_grad_custom_pre_pass": [before, residual_pass, after]}
     default = compile_options(original, attention=True)
     enabled = compile_options(original, attention_output=True)
     default_pass = default["post_grad_custom_pre_pass"][1]
@@ -260,7 +262,7 @@ def test_output_pipeline_is_explicit_and_preserves_pass_order():
     assert enabled_pass.attention is True
     assert enabled_pass.attention_output is True
     assert compile_options(enabled, attention_output=True) == enabled
-    assert original["post_grad_custom_pre_pass"] == [before, linear_pass, after]
+    assert original["post_grad_custom_pre_pass"] == [before, residual_pass, after]
     assert enabled_pass.uuid() != default_pass.uuid()
     with pytest.raises(TypeError, match="boolean"):
         compile_options(attention_output=1)

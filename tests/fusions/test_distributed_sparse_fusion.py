@@ -15,12 +15,6 @@ from _compile_capture import FunctionalTargetCapturePass
 from torch import nn
 from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.distributed.device_mesh import DeviceMesh, init_device_mesh
-from torch.distributed.tensor.parallel import (
-    ColwiseParallel,
-    PrepareModuleInput,
-    parallelize_module,
-)
-from torch.distributed.tensor.placement_types import Replicate, Shard
 
 from piper_kernels import SparsePiperAttention, compile_options
 from piper_kernels.fusions.convrot_int8_sparse_piper import key, kv_gather, value
@@ -508,98 +502,6 @@ def test_rewrite_sym_size_users_negative_dims_and_static_int(fake_triton_device:
 def _build_compile_options(capture: FunctionalTargetCapturePass) -> dict[str, Any]:
     opts = compile_options(attention=True, residual_updates=True)
     return capture.wrap_options(opts)
-
-
-def _check_quantized_all_gather_sibling_linears(
-    mesh: DeviceMesh,
-    pg: dist.ProcessGroup,
-    rank: int,
-    world: int,
-    device: torch.device,
-) -> None:
-    class _SiblingPair(nn.Module):
-        def __init__(self) -> None:
-            super().__init__()
-            self.proj_a = nn.Linear(LIVE_HIDDEN, LIVE_HIDDEN, bias=True, dtype=torch.bfloat16)
-            self.proj_b = nn.Linear(LIVE_HIDDEN, LIVE_HIDDEN, bias=True, dtype=torch.bfloat16)
-
-        def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-            return self.proj_a(x), self.proj_b(x)
-
-    class _WrapPair(nn.Module):
-        def __init__(self) -> None:
-            super().__init__()
-            self.pair = _SiblingPair()
-
-        def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-            return self.pair(x)
-
-    torch.manual_seed(77)
-    pair_weights = {
-        "pair.proj_a": torch.randn(LIVE_HIDDEN, LIVE_HIDDEN, dtype=torch.bfloat16) * 0.02,
-        "pair.proj_b": torch.randn(LIVE_HIDDEN, LIVE_HIDDEN, dtype=torch.bfloat16) * 0.02,
-    }
-    pair_biases = {
-        "pair.proj_a": torch.randn(LIVE_HIDDEN, dtype=torch.bfloat16) * 0.05,
-        "pair.proj_b": torch.randn(LIVE_HIDDEN, dtype=torch.bfloat16) * 0.05,
-    }
-
-    dist_mod = _WrapPair().to(device).eval()
-    quantize_module_linears(
-        dist_mod,
-        pair_weights,
-        {},
-        biases=pair_biases,
-        mesh=mesh,
-        rank=rank,
-        world=world,
-        device=device,
-        colwise_names=frozenset({"pair.proj_a", "pair.proj_b"}),
-    )
-    parallelize_module(
-        dist_mod,
-        mesh,
-        {
-            "pair": PrepareModuleInput(
-                input_layouts=(Shard(1),),
-                desired_input_layouts=(Replicate(),),
-                use_local_output=True,
-            ),
-            "pair.proj_a": ColwiseParallel(),
-            "pair.proj_b": ColwiseParallel(),
-        },
-        src_data_rank=None,
-    )
-    capture = FunctionalTargetCapturePass()
-    compiled_dist = torch.compile(dist_mod, options=capture.wrap_options(compile_options()))
-
-    ref_fn = None
-    if rank == 0:
-        ref_mod = _WrapPair().to(device).eval()
-        quantize_module_linears(ref_mod, pair_weights, {}, biases=pair_biases, device=device)
-        ref_fn = torch.compile(ref_mod, options=compile_options())
-
-    seq = 256
-    local_seq = seq // world
-    mine = slice(rank * local_seq, (rank + 1) * local_seq)
-    torch.manual_seed(88)
-    full_x = torch.randn(1, seq, LIVE_HIDDEN, dtype=torch.bfloat16)
-    out_a, out_b = compiled_dist(full_x[:, mine].contiguous().to(device))
-    parts_a = [torch.empty_like(out_a) for _ in range(world)]
-    parts_b = [torch.empty_like(out_b) for _ in range(world)]
-    dist.all_gather(parts_a, out_a.contiguous(), group=pg)
-    dist.all_gather(parts_b, out_b.contiguous(), group=pg)
-    if rank == 0:
-        assert ref_fn is not None
-        ref_a, ref_b = ref_fn(full_x.to(device))
-        assert rel_l2(torch.cat(parts_a, dim=-1), ref_a) < 0.005
-        assert rel_l2(torch.cat(parts_b, dim=-1), ref_b) < 0.005
-
-    assert capture.calls == 1
-    assert "piper_kernels.convrot_int8_prepare_input.default" in capture.target_names
-    assert "piper_kernels.convrot_int8_linear_prepared.default" in capture.target_names
-    assert "_c10d_functional.all_gather_into_tensor_coalesced.default" in capture.target_names
-    assert "_c10d_functional.all_gather_into_tensor.default" not in capture.target_names
 
 
 def _compile_sparse_block(
@@ -1207,7 +1109,6 @@ def _2gpu_block_worker(rank: int, world: int, store_path: str, backend: str) -> 
                     options=ref_opts,
                 )
 
-            _check_quantized_all_gather_sibling_linears(mesh, pg, rank, world, device)
             _check_dynamic_tpsp_blocks(
                 mesh, pg, rank, world, device, weights, norms, cos_all, sin_all, ref_fn
             )
