@@ -256,6 +256,8 @@ def _trellis_attention_ref(  # noqa: PLR0912, PLR0913, PLR0915
             k_all = torch.cat(k_parts, dim=0)
             v_all = torch.cat(v_parts, dim=0)
             valid_tok = torch.cat(valid_parts, dim=0)
+            k_all = torch.where(valid_tok[:, None], k_all, 0.0)
+            v_all = torch.where(valid_tok[:, None], v_all, 0.0)
             total_kv = k_all.shape[0]
 
             scores = torch.einsum("gsd,td->gst", q_grp, k_all) * sm_scale
@@ -1652,3 +1654,80 @@ def test_trellis_multi_gpu_non_current_device_preserves_device_state() -> None:
     with pytest.raises(ValueError, match="must have shape"):
         freeze_trellis_kv_pages_(k[:, :1], v, pool, pids)
     assert torch.cuda.current_device() == 0
+
+
+@pytest.mark.gpu
+@_REQUIRE_RDNA4
+def test_trellis_invalid_ids_ignore_poisoned_page_zero() -> None:
+    """Invalid page/block IDs must not propagate NaNs from uninitialized page 0."""
+    dev = torch.device("cuda")
+    pool = TrellisKVPagePool.empty(2, 2, 128, page_tokens=16, key_bpw=4, value_bpw=4, device=dev)
+    pool.key_scale[0].fill_(float("nan"))
+    pool.value_scale[0].fill_(float("nan"))
+
+    k, v = _make_structured_kv(1, 2, 16, 128, device=dev, dtype=torch.bfloat16, seed=81)
+    freeze_trellis_kv_pages_(k, v, pool, torch.tensor([1], dtype=torch.int32, device=dev))
+
+    q = _make_peaky_query(k, 1, 8, 2, seed=82)
+    tk = torch.randn((1, 2, 16, 128), device=dev, dtype=torch.bfloat16)
+    tv = torch.randn_like(tk)
+    tl = torch.tensor([7], dtype=torch.int32, device=dev)
+
+    def _assert_matches(
+        page_table: torch.Tensor | None,
+        num_pages: torch.Tensor | None = None,
+        *,
+        block_indices: torch.Tensor | None = None,
+        num_blocks: torch.Tensor | None = None,
+        with_tail: bool = False,
+        lse_tol: float = 0.05,
+    ) -> None:
+        tail_kw = {"tail_key": tk, "tail_value": tv, "tail_len": tl} if with_tail else {}
+        out, lse = trellis_attention_decode(
+            q,
+            pool,
+            page_table,
+            num_pages,
+            block_indices=block_indices,
+            num_blocks=num_blocks,
+            return_lse=True,
+            **tail_kw,
+        )
+        ref, rlse = _trellis_attention_ref(
+            q,
+            pool,
+            page_table,
+            num_pages,
+            block_indices=block_indices,
+            num_blocks=num_blocks,
+            **tail_kw,
+        )
+        for tensor in (out, lse, ref, rlse):
+            assert torch.isfinite(tensor).all()
+        assert _cosine_sim(out, ref) >= 0.9999
+        assert (lse - rlse).abs().max().item() <= lse_tol
+
+    # Dense: invalid page IDs alongside valid page 1 + live tail, and tail-only with invalid page
+    _assert_matches(
+        torch.tensor([[-1, 1, 99]], dtype=torch.int32, device=dev),
+        torch.tensor([3], dtype=torch.int32, device=dev),
+        with_tail=True,
+    )
+    _assert_matches(
+        torch.tensor([[-1]], dtype=torch.int32, device=dev),
+        torch.tensor([1], dtype=torch.int32, device=dev),
+        with_tail=True,
+        lse_tol=1e-3,
+    )
+    # Sparse physical (blocks 4..5 live in page 1) and sparse logical (logical page 0 -> -1)
+    _assert_matches(
+        None,
+        block_indices=torch.tensor([[-1, 4, 5, 99]], dtype=torch.int32, device=dev),
+        num_blocks=torch.tensor([4], dtype=torch.int32, device=dev),
+    )
+    _assert_matches(
+        torch.tensor([[-1, 1]], dtype=torch.int32, device=dev),
+        block_indices=torch.tensor([[0, 4, 5, -1, 99]], dtype=torch.int32, device=dev),
+        num_blocks=torch.tensor([5], dtype=torch.int32, device=dev),
+        with_tail=True,
+    )

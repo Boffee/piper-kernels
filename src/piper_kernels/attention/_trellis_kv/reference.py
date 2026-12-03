@@ -249,6 +249,8 @@ def trellis_kv_attention_reference(  # noqa: PLR0912, PLR0913, PLR0915
             k_all = torch.cat(k_parts, dim=0)  # [total_kv, D]
             v_all = torch.cat(v_parts, dim=0)
             valid_tok = torch.cat(valid_parts, dim=0)  # [total_kv]
+            k_all = torch.where(valid_tok[:, None], k_all, 0.0)
+            v_all = torch.where(valid_tok[:, None], v_all, 0.0)
             total_kv = k_all.shape[0]
 
             scores = torch.einsum("gsd,td->gst", q_grp, k_all) * resolved_scale
