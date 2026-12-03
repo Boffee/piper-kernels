@@ -4,14 +4,20 @@ from __future__ import annotations
 
 import math
 from collections.abc import Sequence
+from dataclasses import dataclass
+from typing import Literal
 
 import torch
 from torch._subclasses.fake_tensor import FakeTensor
 
+from piper_kernels._validation import validate_finite_float
+
 from ._mailbox import CollectiveMailbox, _require_int
 from ._triton import (
+    can_fuse_all_reduce_rows,
     launch_all_gather,
     launch_all_reduce,
+    launch_all_reduce_fused_rows,
     launch_all_to_all,
     launch_barrier,
     launch_broadcast,
@@ -20,6 +26,8 @@ from ._triton import (
 
 _SUPPORTED_REDUCE_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 _SUPPORTED_COPY_ELEMENT_SIZES = (1, 2, 4, 8)
+_VALID_NORM_GATE_TYPES = frozenset({"silu", "sigmoid"})
+NormGateType = Literal["silu", "sigmoid"]
 
 
 def _validate_mailbox(mailbox: object) -> CollectiveMailbox:
@@ -96,23 +104,36 @@ def _validate_out_arg(
     )
     if tuple(result.shape) != expected_shape:
         raise ValueError(f"out must have shape {expected_shape}, got {tuple(result.shape)}")
-    if result.is_inference() and not torch.is_inference_mode_enabled():
-        raise RuntimeError("Cannot mutate an inference tensor outside InferenceMode")
-    if result._is_view() and torch.is_inference_mode_enabled() and not result.is_inference():
-        raise RuntimeError("Cannot mutate a non-inference tensor view in inference_mode")
+    _check_tensor_mutability(result, name="out")
     return result
 
 
-def _storage_byte_span(tensor: torch.Tensor) -> tuple[int, int, int] | None:
-    """Return ``(storage_ptr, start_byte, end_byte)`` or ``None`` if empty/fake/meta."""
-    if tensor.numel() == 0 or isinstance(tensor, FakeTensor) or tensor.device.type == "meta":
+def _tensor_storage_key(tensor: torch.Tensor) -> int | None:
+    """Return a storage identity key (data_ptr for real tensors, _cdata for FakeTensors)."""
+    if tensor.device.type == "meta":
         return None
+    if isinstance(tensor, FakeTensor):
+        if (
+            isinstance(tensor.storage_offset(), torch.SymInt)
+            or any(isinstance(d, torch.SymInt) for d in tensor.shape)
+            or any(isinstance(s, torch.SymInt) for s in tensor.stride())
+        ):
+            return None
+        return int(tensor.untyped_storage()._cdata)
     ptr = tensor.untyped_storage().data_ptr()
-    if ptr == 0:
+    return None if ptr == 0 else int(ptr)
+
+
+def _storage_byte_span(tensor: torch.Tensor) -> tuple[int, int, int] | None:
+    """Return ``(storage_key, start_byte, end_byte)`` or ``None`` if empty/meta/symbolic."""
+    if tensor.numel() == 0:
+        return None
+    key = _tensor_storage_key(tensor)
+    if key is None:
         return None
     start = int(tensor.storage_offset()) * tensor.element_size()
     end = start + int(tensor.numel()) * tensor.element_size()
-    return ptr, start, end
+    return key, start, end
 
 
 def _spans_overlap(a: tuple[int, int, int] | None, b: tuple[int, int, int] | None) -> bool:
@@ -172,57 +193,231 @@ def _validate_splits(
     return [_require_int(s, name=f"{name}[{i}]", minimum=0) for i, s in enumerate(splits)]
 
 
-def all_reduce(
-    tensor: torch.Tensor,
-    mailbox: CollectiveMailbox,
+def _check_tensor_mutability(tensor: torch.Tensor, *, name: str) -> None:
+    if tensor.is_inference() and not torch.is_inference_mode_enabled():
+        raise RuntimeError(f"Cannot mutate inference {name} outside InferenceMode")
+    if tensor._is_view() and torch.is_inference_mode_enabled() and not tensor.is_inference():
+        raise RuntimeError(f"Cannot mutate a non-inference {name} view in inference_mode")
+
+
+def _can_view_2d_unit_last(tensor: torch.Tensor) -> bool:
+    if tensor.ndim < 1 or tensor.stride(-1) != 1:
+        return False
+    if tensor.ndim <= 2 or tensor.is_contiguous():
+        return True
+    prev_stride: int | None = None
+    for dim, stride in zip(tensor.shape[:-1], tensor.stride()[:-1], strict=True):
+        if dim == 1:
+            continue
+        if prev_stride is not None and prev_stride != dim * stride:
+            return False
+        prev_stride = stride
+    return True
+
+
+def _as_2d_view(tensor: torch.Tensor, rows: int, width: int) -> torch.Tensor:
+    if tensor.ndim == 2:
+        return tensor
+    if tensor.ndim == 1:
+        return tensor.unsqueeze(0)
+    return tensor.view(rows, width)
+
+
+def _strided_byte_span(tensor: torch.Tensor) -> tuple[int, int, int] | None:
+    """Return conservative ``(storage_key, start_byte, end_byte)`` for any strided tensor."""
+    if tensor.numel() == 0:
+        return None
+    key = _tensor_storage_key(tensor)
+    if key is None:
+        return None
+    elem_bytes = tensor.element_size()
+    start = int(tensor.storage_offset()) * elem_bytes
+    span = sum((s - 1) * st for s, st in zip(tensor.shape, tensor.stride(), strict=True) if s > 0)
+    return key, start, start + (span + 1) * elem_bytes
+
+
+def _validate_aux_tensor(
+    tensor: object,
     *,
-    out: torch.Tensor | None = None,
-    timeout_ns: int | None = None,
+    name: str,
+    device: torch.device,
+    allowed_dtypes: tuple[torch.dtype, ...],
+    expected_shape: tuple[int, ...],
 ) -> torch.Tensor:
-    """Compute an FP32-accumulated SUM all-reduce across ranks via ``mailbox``.
+    if not isinstance(tensor, torch.Tensor):
+        raise TypeError(f"{name} must be a torch.Tensor, got {type(tensor).__name__}")
+    if tensor.layout is not torch.strided:
+        raise ValueError(f"{name} must use strided layout")
+    if tensor.is_neg() or tensor.is_conj():
+        raise ValueError(f"{name} must not use negated or conjugated views")
+    if torch.is_grad_enabled() and tensor.requires_grad:
+        raise RuntimeError(
+            "piper_kernels.collectives does not support autograd; wrap calls in inference_mode()"
+        )
+    if tensor.device != device:
+        raise ValueError(f"{name} must be on {device}, got {tensor.device}")
+    if tensor.dtype not in allowed_dtypes:
+        raise ValueError(f"{name} dtype must be one of {allowed_dtypes}, got {tensor.dtype}")
+    if tuple(tensor.shape) != expected_shape:
+        raise ValueError(f"{name} must have shape {expected_shape}, got {tuple(tensor.shape)}")
+    return tensor
 
-    Supports ``float16``, ``bfloat16``, and ``float32`` contiguous GPU tensors of
-    arbitrary size (single-chunk register-resident path for decode payloads, automatic
-    multi-chunk streaming for larger tensors). In-place execution (``out is tensor``)
-    is supported; partial aliasing between ``tensor`` and ``out`` is rejected before
-    launch.
 
-    On a peer timeout, any timed-out block skips writing its slice to ``out`` and
-    latches the failing monotonic step into ``mailbox.status`` (leaving ``out``
-    untouched when a peer never enters the collective). If a peer stalls mid-launch
-    or during a multi-chunk transfer, blocks or chunks whose peer handshake already
-    completed may have written their slices to ``out``, so callers must treat ``out``
-    contents as unspecified once ``mailbox.status != 0``. Subsequent launches on the
-    same mailbox short-circuit immediately so captured CUDA/HIP Graphs exit safely
-    without triggering driver timeouts. Zero-element tensors return immediately
-    without synchronizing peers or advancing ``mailbox.state``.
-    """
-    mb = _validate_mailbox(mailbox)
-    resolved_timeout = _resolve_timeout_ns(mb, timeout_ns)
-    inp = _validate_tensor_arg(
-        tensor,
-        name="tensor",
-        device=mb.device,
-        supported_dtypes=_SUPPORTED_REDUCE_DTYPES,
+def _validate_residual_arg(
+    residual: object,
+    *,
+    inp: torch.Tensor,
+    w_span: tuple[int, int, int] | None,
+    g_span: tuple[int, int, int] | None,
+) -> tuple[torch.Tensor, tuple[int, int, int] | None]:
+    res = _validate_aux_tensor(
+        residual,
+        name="residual",
+        device=inp.device,
+        allowed_dtypes=(inp.dtype,),
+        expected_shape=tuple(inp.shape),
+    )
+    _check_tensor_mutability(res, name="residual")
+    if res.numel() > 0 and any(
+        size > 1 and stride <= 0 for size, stride in zip(res.shape, res.stride(), strict=True)
+    ):
+        raise ValueError("residual must not use broadcast or negative strides")
+    if not _can_view_2d_unit_last(res):
+        raise ValueError("residual must be contiguous or 2-D row-strided with unit last stride")
+    res_span = _strided_byte_span(res)
+    inp_span = _storage_byte_span(inp)
+    if _spans_overlap(inp_span, res_span) and inp_span != res_span:
+        raise ValueError(
+            "residual must either be disjoint from tensor or match its exact storage span"
+        )
+    if _spans_overlap(res_span, w_span) or _spans_overlap(res_span, g_span):
+        raise ValueError("residual must be disjoint from norm_weight and norm_gate")
+    return res, res_span
+
+
+@dataclass(frozen=True, slots=True)
+class _AllReduceEpilogue:
+    residual: torch.Tensor | None
+    has_rms_norm: bool
+    norm_weight: torch.Tensor | None
+    norm_eps: float
+    norm_weight_offset: float
+    norm_gate: torch.Tensor | None
+    norm_gate_type: NormGateType
+    out_is_residual: bool
+
+
+def _validate_all_reduce_epilogue(
+    inp: torch.Tensor,
+    out_tensor: torch.Tensor | None,
+    *,
+    residual: torch.Tensor | None,
+    norm_weight: torch.Tensor | None,
+    norm_eps: float | None,
+    norm_weight_offset: float | None,
+    norm_gate: torch.Tensor | None,
+    norm_gate_type: NormGateType,
+) -> _AllReduceEpilogue | None:
+    """Validate optional fused residual/RMSNorm args for :func:`all_reduce`."""
+    if norm_gate_type not in _VALID_NORM_GATE_TYPES:
+        raise ValueError(
+            f"norm_gate_type must be one of {sorted(_VALID_NORM_GATE_TYPES)}, "
+            f"got {norm_gate_type!r}"
+        )
+    has_rms_norm = any(
+        arg is not None for arg in (norm_weight, norm_eps, norm_weight_offset, norm_gate)
+    )
+    if not has_rms_norm and residual is None:
+        return None
+    if inp.ndim < 1:
+        raise ValueError("all_reduce with residual or norm_* requires tensor with ndim >= 1")
+
+    resolved_eps = (
+        1e-6
+        if norm_eps is None
+        else validate_finite_float(norm_eps, "norm_eps must be finite and non-negative")
+    )
+    if resolved_eps < 0.0:
+        raise ValueError(f"norm_eps must be non-negative, got {resolved_eps}")
+    resolved_offset = (
+        0.0
+        if norm_weight_offset is None
+        else validate_finite_float(norm_weight_offset, "norm_weight_offset must be a finite float")
+    )
+    if resolved_offset != 0.0 and norm_weight is None:
+        raise ValueError("norm_weight_offset requires norm_weight to be provided")
+
+    allowed_aux_dtypes = (inp.dtype, torch.float32)
+    w_span = (
+        _strided_byte_span(
+            _validate_aux_tensor(
+                norm_weight,
+                name="norm_weight",
+                device=inp.device,
+                allowed_dtypes=allowed_aux_dtypes,
+                expected_shape=(inp.shape[-1],),
+            )
+        )
+        if norm_weight is not None
+        else None
+    )
+    g_span = (
+        _strided_byte_span(
+            _validate_aux_tensor(
+                norm_gate,
+                name="norm_gate",
+                device=inp.device,
+                allowed_dtypes=allowed_aux_dtypes,
+                expected_shape=tuple(inp.shape),
+            )
+        )
+        if norm_gate is not None
+        else None
+    )
+    res_span = (
+        _validate_residual_arg(residual, inp=inp, w_span=w_span, g_span=g_span)[1]
+        if residual is not None
+        else None
     )
 
-    if out is not None:
-        result = _validate_out_arg(
-            out,
-            device=mb.device,
-            expected_shape=tuple(inp.shape),
-            expected_dtype=inp.dtype,
-        )
-        _check_disjoint_or_exact(inp, result)
-    else:
-        result = torch.empty_like(inp)
+    out_is_residual = False
+    if out_tensor is not None:
+        out_span = _storage_byte_span(out_tensor)
+        if _spans_overlap(out_span, w_span) or _spans_overlap(out_span, g_span):
+            raise ValueError("out must be disjoint from norm_weight and norm_gate")
+        if res_span is not None and _spans_overlap(out_span, res_span):
+            if has_rms_norm or out_span != res_span:
+                raise ValueError(
+                    "out must be disjoint from residual when norm_* is enabled "
+                    "and must not partially overlap residual"
+                )
+            out_is_residual = True
 
-    if inp.numel() == 0:
-        return result
+    return _AllReduceEpilogue(
+        residual=residual,
+        has_rms_norm=has_rms_norm,
+        norm_weight=norm_weight,
+        norm_eps=resolved_eps,
+        norm_weight_offset=resolved_offset,
+        norm_gate=norm_gate,
+        norm_gate_type=norm_gate_type,
+        out_is_residual=out_is_residual,
+    )
 
+
+def _all_reduce_epilogue_fallback(
+    inp: torch.Tensor,
+    out_tensor: torch.Tensor | None,
+    mb: CollectiveMailbox,
+    epilogue: _AllReduceEpilogue,
+    *,
+    timeout_ns: int,
+) -> torch.Tensor:
+    # Reduce into a fresh buffer so residual/input aliasing is never clobbered before adding.
+    reduced = torch.empty_like(inp)
     launch_all_reduce(
         inp,
-        result,
+        reduced,
         mb.data_ptrs,
         mb.flag_ptrs,
         mb.state,
@@ -233,11 +428,190 @@ def all_reduce(
         flag_row_stride=mb.specs.flag_row_stride,
         max_blocks=mb.specs.max_blocks,
         is_p2p_push=mb.transport == "p2p_push",
+        timeout_ns=timeout_ns,
+    )
+    if epilogue.has_rms_norm:
+        from piper_kernels.ops._recurrent import _ops as recurrent_ops  # noqa: PLC0415
+
+        normed = recurrent_ops.rms_norm(
+            reduced,
+            epilogue.norm_weight,
+            gate=epilogue.norm_gate,
+            gate_type=epilogue.norm_gate_type,
+            eps=epilogue.norm_eps,
+            weight_offset=epilogue.norm_weight_offset,
+            residual=epilogue.residual,
+        )
+        if epilogue.residual is not None:
+            torch.autograd.graph.increment_version(epilogue.residual)
+        if out_tensor is not None:
+            out_tensor.copy_(normed)
+            return out_tensor
+        return normed
+
+    assert epilogue.residual is not None
+    updated = (epilogue.residual.to(torch.float32) + reduced.to(torch.float32)).to(
+        epilogue.residual.dtype
+    )
+    epilogue.residual.copy_(updated)
+    if out_tensor is not None:
+        if not epilogue.out_is_residual:
+            out_tensor.copy_(updated)
+        return out_tensor
+    return updated
+
+
+def all_reduce(
+    tensor: torch.Tensor,
+    mailbox: CollectiveMailbox,
+    *,
+    out: torch.Tensor | None = None,
+    residual: torch.Tensor | None = None,
+    norm_weight: torch.Tensor | None = None,
+    norm_eps: float | None = None,
+    norm_weight_offset: float | None = None,
+    norm_gate: torch.Tensor | None = None,
+    norm_gate_type: NormGateType = "silu",
+    timeout_ns: int | None = None,
+) -> torch.Tensor:
+    """Compute an FP32-accumulated SUM all-reduce across ranks via ``mailbox``.
+
+    Supports ``float16``, ``bfloat16``, and ``float32`` contiguous GPU tensors of
+    arbitrary size (single-chunk register-resident path for decode payloads, automatic
+    multi-chunk streaming for larger tensors). In-place execution (``out is tensor``)
+    is supported; partial aliasing between ``tensor`` and ``out`` is rejected before
+    launch.
+
+    When ``residual`` and/or any ``norm_*`` option (``norm_weight``, ``norm_eps``,
+    ``norm_weight_offset``, ``norm_gate``) is provided, updates ``residual`` in place
+    to ``(residual + reduced).to(residual.dtype)`` and/or applies FP32-accumulated
+    generalized RMSNorm before writing the output. For decode shapes that fit in one
+    mailbox slot with ``rows <= mailbox.specs.max_blocks`` and ``hidden_dim <= 8192``,
+    ``all_reduce (+ residual_add) (+ rms_norm)`` runs in a single 1-CTA-per-row
+    Triton kernel; larger shapes fall back transparently to chunked ``all_reduce``
+    followed by the epilogue.
+
+    On a peer timeout, any timed-out block skips writing its slice to ``out`` (and
+    on the single-CTA-per-row fused path skips mutating ``residual``) and latches the
+    failing monotonic step into ``mailbox.status`` (leaving ``out`` and ``residual``
+    untouched when a peer never enters the collective on the single-chunk path). Once
+    ``mailbox.status != 0``, callers must treat ``out`` and ``residual`` contents as
+    unspecified. Subsequent launches on the same mailbox short-circuit immediately so
+    captured CUDA/HIP Graphs exit safely without triggering driver timeouts.
+    Zero-element tensors return immediately without synchronizing peers, advancing
+    ``mailbox.state``, or mutating ``residual``.
+    """
+    mb = _validate_mailbox(mailbox)
+    resolved_timeout = _resolve_timeout_ns(mb, timeout_ns)
+    inp = _validate_tensor_arg(
+        tensor,
+        name="tensor",
+        device=mb.device,
+        supported_dtypes=_SUPPORTED_REDUCE_DTYPES,
+    )
+
+    out_tensor: torch.Tensor | None = None
+    if out is not None:
+        out_tensor = _validate_out_arg(
+            out,
+            device=mb.device,
+            expected_shape=tuple(inp.shape),
+            expected_dtype=inp.dtype,
+        )
+        _check_disjoint_or_exact(inp, out_tensor)
+
+    epilogue = _validate_all_reduce_epilogue(
+        inp,
+        out_tensor,
+        residual=residual,
+        norm_weight=norm_weight,
+        norm_eps=norm_eps,
+        norm_weight_offset=norm_weight_offset,
+        norm_gate=norm_gate,
+        norm_gate_type=norm_gate_type,
+    )
+
+    if inp.numel() == 0:
+        return out_tensor if out_tensor is not None else torch.empty_like(inp)
+
+    if epilogue is None:
+        result = out_tensor if out_tensor is not None else torch.empty_like(inp)
+        launch_all_reduce(
+            inp,
+            result,
+            mb.data_ptrs,
+            mb.flag_ptrs,
+            mb.state,
+            rank=mb.rank,
+            world_size=mb.world_size,
+            slot_bytes=mb.specs.slot_bytes,
+            num_slots=mb.specs.num_slots,
+            flag_row_stride=mb.specs.flag_row_stride,
+            max_blocks=mb.specs.max_blocks,
+            is_p2p_push=mb.transport == "p2p_push",
+            timeout_ns=resolved_timeout,
+        )
+        if out_tensor is not None:
+            torch.autograd.graph.increment_version(result)
+        return result
+
+    hidden_dim = inp.shape[-1]
+    rows = inp.numel() // hidden_dim
+    if can_fuse_all_reduce_rows(
+        rows,
+        hidden_dim,
+        inp.element_size(),
+        slot_bytes=mb.specs.slot_bytes,
+        max_blocks=mb.specs.max_blocks,
+    ):
+        result = out_tensor if out_tensor is not None else torch.empty_like(inp)
+        gate_2d: torch.Tensor | None = None
+        if epilogue.norm_gate is not None:
+            gate_src = (
+                epilogue.norm_gate
+                if _can_view_2d_unit_last(epilogue.norm_gate)
+                else epilogue.norm_gate.contiguous()
+            )
+            gate_2d = _as_2d_view(gate_src, rows, hidden_dim)
+        launch_all_reduce_fused_rows(
+            _as_2d_view(inp, rows, hidden_dim),
+            _as_2d_view(result, rows, hidden_dim),
+            mb.data_ptrs,
+            mb.flag_ptrs,
+            mb.state,
+            residual_2d=(
+                None
+                if epilogue.residual is None
+                else _as_2d_view(epilogue.residual, rows, hidden_dim)
+            ),
+            has_rms_norm=epilogue.has_rms_norm,
+            norm_weight=epilogue.norm_weight,
+            norm_eps=epilogue.norm_eps,
+            norm_weight_offset=epilogue.norm_weight_offset,
+            norm_gate_2d=gate_2d,
+            norm_gate_type=epilogue.norm_gate_type,
+            store_out=not epilogue.out_is_residual,
+            rank=mb.rank,
+            world_size=mb.world_size,
+            slot_bytes=mb.specs.slot_bytes,
+            num_slots=mb.specs.num_slots,
+            flag_row_stride=mb.specs.flag_row_stride,
+            is_p2p_push=mb.transport == "p2p_push",
+            timeout_ns=resolved_timeout,
+        )
+        if epilogue.residual is not None:
+            torch.autograd.graph.increment_version(epilogue.residual)
+        if out_tensor is not None and not epilogue.out_is_residual:
+            torch.autograd.graph.increment_version(result)
+        return result
+
+    return _all_reduce_epilogue_fallback(
+        inp,
+        out_tensor,
+        mb,
+        epilogue,
         timeout_ns=resolved_timeout,
     )
-    if out is not None:
-        torch.autograd.graph.increment_version(result)
-    return result
 
 
 def reduce_scatter(

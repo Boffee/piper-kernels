@@ -217,8 +217,8 @@ def assert_compiled_zero_spills_and_isa(
             assert "global_wb scope:SCOPE_SYS" in amdgcn
             assert "global_inv scope:SCOPE_SYS" in amdgcn
             if expect_vec16:
-                assert "global_load_b128" in amdgcn
-                assert "global_store_b128" in amdgcn
+                assert re.search(r"\b(?:global|buffer)_load_b128\b", amdgcn)
+                assert re.search(r"\b(?:global|buffer)_store_b128\b", amdgcn)
         else:
             assert "buffer_wbl2 sc0 sc1" in amdgcn
             assert "buffer_inv sc0 sc1" in amdgcn

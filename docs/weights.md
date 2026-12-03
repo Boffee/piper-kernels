@@ -482,16 +482,22 @@ q, k, v = linear_projections(x, [(w_q, b_q), (w_k, b_k), (w_v, b_v)])
 - `prepare_input` (for both 2-D linear weights and `MoEWeights`) and `linear_projections` also
   accept optional fused pre-norm and in-place residual-add parameters (`residual`, `norm_weight`,
   `norm_eps`, `norm_weight_offset`, `norm_gate`, `norm_gate_type`), mutually exclusive with
-  `activation_fn`/`up_first`. When `residual` is provided (inference-only), `residual` is updated
-  in place to `(residual.float() + input.float()).to(residual.dtype)` before normalization and
-  encoding, matching `piper_kernels.rms_norm(..., residual=residual)` (`residual` must have no
-  internal element aliasing and must not overlap weights, biases, `norm_weight`, `norm_gate`, or
-  partially-overlapping views of `input`; an identical full alias `residual is input` is allowed,
-  and these aliasing preconditions are not scanned at runtime). On supported GPUs,
-  `ConvRotInt8Tensor` and SM80+/RDNA4 `ConvRotTrellisTensor` / ConvRot `MoEWeights` execute
-  `(residual_add +) rms_norm (+ gate) + ConvRot + INT8 quantize` in a single fused Triton kernel
-  (and heterogeneous `linear_projections` run the residual update and RMSNorm once up front so
-  `residual` is never double-added).
+  `activation_fn`/`up_first`, as well as optional GPU collective parameters (`mailbox`,
+  `collective_timeout_ns`) for single-node tensor parallelism (`prepare_input` also accepts
+  `norm_out` to materialize the pre-rotation normalized hidden state for MoE routers while emitting
+  the rotated INT8 snapshot for experts). When `residual` is provided (inference-only), `residual`
+  is updated in place to `(residual.float() + x.float()).to(residual.dtype)` (where `x` is the
+  all-reduced tensor when `mailbox` is provided) before normalization and encoding, matching
+  `piper_kernels.rms_norm(..., residual=residual)` (`residual` and `norm_out` must have no internal
+  element aliasing and must not overlap weights, biases, `norm_weight`, `norm_gate`, each other, or
+  partially-overlapping views of `input`; an identical full alias with `input` is allowed). On
+  supported GPUs, `ConvRotInt8Tensor` and SM80+/RDNA4 `ConvRotTrellisTensor` / ConvRot `MoEWeights`
+  execute `(residual_add +) rms_norm (+ gate + norm_out) + ConvRot + INT8 quantize` in a single
+  fused Triton kernel, and when `mailbox` is supplied for decode shapes fitting one mailbox slot
+  (`rows <= mailbox.specs.max_blocks`, `K <= 8192`), fuse all five stages (`all_reduce` through
+  INT8 quantization) into one 1-CTA-per-row kernel with transparent two-kernel fallback (`all_reduce`
+  + fused norm/rotate/quantize) for wider/prefill shapes. Heterogeneous `linear_projections` apply
+  the collective, residual update, and RMSNorm once up front so `residual` is never double-added.
 - On NVIDIA SM80+ and AMD RDNA4 (`gfx1200`/`gfx1201`), `ConvRotTrellisTensor` and aligned
   ConvRot Trellis `MoEWeights` prepare the exact same dynamic rotated INT8 `(int8, float32)`
   snapshot (`format="convrot_int8"`) as dynamic `ConvRotInt8Tensor` / ConvRot INT8 `MoEWeights`
