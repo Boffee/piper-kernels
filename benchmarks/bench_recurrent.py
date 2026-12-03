@@ -58,8 +58,8 @@ def _bench_us(
     return start.elapsed_time(end) * 1e3 / iters
 
 
-def _bench_conv1d(dtype: torch.dtype) -> None:
-    print("\n=== causal_conv1d (BF16) ===")
+def _bench_conv1d(dtype: torch.dtype, *, cudagraph: bool = False) -> None:
+    print(f"\n=== causal_conv1d ({dtype}) ===")
     cases = [
         ("GDN decode M=1", 1, 1, 8192, 4, 1, "silu", False),
         ("GDN MTP verify K=4+replay", 1, 4, 8192, 4, 1, "silu", True),
@@ -88,7 +88,8 @@ def _bench_conv1d(dtype: torch.dtype) -> None:
                     pending_x=px_,
                     pending_len=pl_,
                     commit=c_,
-                )
+                ),
+                cudagraph=cudagraph,
             )
             ref_us = _bench_us(
                 lambda x_=x, w_=w, s_=state, px_=px, pl_=pl, d_=d, a_=act, c_=commit: (
@@ -105,6 +106,7 @@ def _bench_conv1d(dtype: torch.dtype) -> None:
                 ),
                 warmup=5,
                 iters=25,
+                cudagraph=cudagraph,
             )
         elem = x.element_size()
         rw_bytes = (2 * batch * seq_len * channels + 2 * batch * state_len * channels) * elem
@@ -360,7 +362,7 @@ def main() -> None:
     dtype = {"bf16": torch.bfloat16, "fp16": torch.float16, "fp32": torch.float32}[args.dtype]
     mode = "CUDA Graph" if args.cudagraph else "eager"
     print(f"Device: {torch.cuda.get_device_name(0)} | PyTorch {torch.__version__} | {mode}")
-    _bench_conv1d(dtype)
+    _bench_conv1d(dtype, cudagraph=args.cudagraph)
     _bench_rms_norm(dtype, cudagraph=args.cudagraph)
     _bench_fused_prepare_input(dtype, cudagraph=args.cudagraph)
     _bench_gdn(dtype, cudagraph=args.cudagraph)

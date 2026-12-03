@@ -14,19 +14,11 @@ from triton.backends.compiler import GPUTarget
 from triton.compiler import ASTSource
 
 from piper_kernels import gated_delta_net, softplus_decay_gates
+from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels.ops._recurrent import triton_gdn
 from piper_kernels.ops._recurrent.reference import (
     gated_delta_net_reference,
     softplus_decay_gates_reference,
-)
-from piper_kernels.ops._recurrent.triton_gdn import (
-    gdn_chunk_kkt_cumsum_kernel,
-    gdn_chunk_output_kernel,
-    gdn_chunk_solve_tril_kernel,
-    gdn_chunk_state_scan_kernel,
-    gdn_chunk_wy_kernel,
-    gdn_prepare_qk_kernel,
-    gdn_recurrent_kernel,
-    softplus_decay_gates_kernel,
 )
 
 _gpu = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA or ROCm")
@@ -569,6 +561,80 @@ def test_gated_delta_net_pending_replay_preserves_invalid_slot_outputs_for_long_
 
 
 @pytest.mark.parametrize("device", _DEVICES)
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+def test_gated_delta_net_chunked_strong_decay_and_adversarial_keys(
+    device: str,
+    dtype: torch.dtype,
+) -> None:
+    """Cover strong negative decay (FP16 exp(G) range) and all-positive keys (WY inverse)."""
+    # 1. Strong negative decay across chunks (verifies BF16 pre-decay vs FP16 post-decay parity).
+    q, k, v, _, beta = _make_inputs(2, 70, 2, 4, 128, 128, device=device, dtype=dtype, seed=785)
+    g_strong = torch.full((2, 70, 4), -0.6, device=device, dtype=torch.float32)
+    state_init = torch.randn((2, 4, 128, 128), device=device, dtype=torch.float32) * 0.25
+    st_act = state_init.clone()
+    st_ref = state_init.clone()
+    with torch.inference_mode():
+        out_act = gated_delta_net(q, k, v, g_strong, beta, state=st_act, commit=True)
+        out_ref = gated_delta_net_reference(q, k, v, g_strong, beta, state=st_ref, commit=True)
+    rtol, atol = _gdn_tol(dtype)
+    torch.testing.assert_close(out_act, out_ref, rtol=rtol, atol=atol)
+    torch.testing.assert_close(st_act, st_ref, rtol=rtol, atol=atol)
+
+    # 2. Adversarial all-positive L2-normalized keys with beta=1 and no decay (stresses solve_tril).
+    gen = torch.Generator(device="cpu").manual_seed(786)
+    q_pos = torch.rand((1, 64, 2, 128), generator=gen, dtype=torch.float32).to(
+        device=device, dtype=dtype
+    )
+    k_pos = torch.rand((1, 64, 2, 128), generator=gen, dtype=torch.float32).to(
+        device=device, dtype=dtype
+    )
+    v_pos = torch.randn((1, 64, 4, 128), generator=gen, dtype=torch.float32).to(
+        device=device, dtype=dtype
+    )
+    b_one = torch.ones((1, 64, 4), device=device, dtype=torch.float32)
+    with torch.inference_mode():
+        o_pos = gated_delta_net(q_pos, k_pos, v_pos, None, b_one, use_qk_l2norm=True)
+        o_pos_ref = gated_delta_net_reference(q_pos, k_pos, v_pos, None, b_one, use_qk_l2norm=True)
+    torch.testing.assert_close(o_pos, o_pos_ref, rtol=rtol, atol=atol)
+
+    # 3. FP16 large canceling WY residual: U overflows FP16 (-73728) before u - ws (-57344) cancels.
+    if dtype is torch.float16:
+        q_c = torch.zeros((1, 16, 1, 16), device=device, dtype=torch.float16)
+        q_c[:, :, :, 0] = 1.0
+        k_c = torch.zeros((1, 16, 1, 16), device=device, dtype=torch.float16)
+        k_c[0, 0, 0, 0] = 1.0
+        k_c[0, 1, 0, 0] = 0.5
+        k_c[0, 1, 0, 1] = 0.5
+        v_c = torch.zeros((1, 16, 1, 16), device=device, dtype=torch.float16)
+        v_c[0, 0, 0, 0] = 49152.0
+        v_c[0, 1, 0, 0] = -49152.0
+        b_c = torch.ones((1, 16, 1), device=device, dtype=torch.float32)
+        st_c = torch.zeros((1, 1, 16, 16), device=device, dtype=torch.float32)
+        st_c[0, 0, 0, 0] = 49152.0
+        st_c[0, 0, 1, 0] = -32768.0
+        st_c_ref = st_c.clone()
+        with torch.inference_mode():
+            o_c = gated_delta_net(
+                q_c, k_c, v_c, None, b_c, scale=1.0, use_qk_l2norm=False, state=st_c, commit=True
+            )
+            o_c_ref = gated_delta_net_reference(
+                q_c,
+                k_c,
+                v_c,
+                None,
+                b_c,
+                scale=1.0,
+                use_qk_l2norm=False,
+                state=st_c_ref,
+                commit=True,
+            )
+        assert torch.isfinite(o_c).all()
+        assert torch.isfinite(st_c).all()
+        torch.testing.assert_close(o_c, o_c_ref, rtol=1e-3, atol=1e-3)
+        torch.testing.assert_close(st_c, st_c_ref, rtol=1e-3, atol=1e-3)
+
+
+@pytest.mark.parametrize("device", _DEVICES)
 def test_gated_delta_net_opcheck_and_compile_fullgraph_dynamic(device: str) -> None:
     q, k, v, g, beta = _make_inputs(2, 5, 2, 4, 64, 64, device=device, dtype=torch.bfloat16)
     state = torch.zeros((2, 4, 64, 64), device=device, dtype=torch.float32)
@@ -620,8 +686,9 @@ def test_gated_delta_net_opcheck_and_compile_fullgraph_dynamic(device: str) -> N
 
 @pytest.mark.gpu
 @_gpu
-def test_gated_delta_net_cudagraph_and_noncurrent_device() -> None:
-    q, k, v, g, beta = _make_inputs(2, 4, 2, 6, 128, 128, device="cuda", dtype=torch.bfloat16)
+@pytest.mark.parametrize("seq_len", [4, 70], ids=["recurrent", "chunked"])
+def test_gated_delta_net_cudagraph_and_noncurrent_device(seq_len: int) -> None:
+    q, k, v, g, beta = _make_inputs(2, seq_len, 2, 6, 128, 128, device="cuda", dtype=torch.bfloat16)
     assert g is not None
     state = torch.zeros((2, 6, 128, 128), device="cuda", dtype=torch.float32)
     state_init = torch.randn_like(state) * 0.1
@@ -637,7 +704,7 @@ def test_gated_delta_net_cudagraph_and_noncurrent_device() -> None:
             cg_out = gated_delta_net(q, k, v, g, beta, state=state, commit=True)
 
         q2, k2, v2, g2, b2 = _make_inputs(
-            2, 4, 2, 6, 128, 128, device="cuda", dtype=torch.bfloat16, seed=811
+            2, seq_len, 2, 6, 128, 128, device="cuda", dtype=torch.bfloat16, seed=811 + seq_len
         )
         assert g2 is not None
         q.copy_(q2)
@@ -654,7 +721,7 @@ def test_gated_delta_net_cudagraph_and_noncurrent_device() -> None:
         torch.testing.assert_close(cg_out, ref_out, rtol=3e-2, atol=3e-2)
         torch.testing.assert_close(state, ref_state, rtol=3e-2, atol=3e-2)
 
-    if torch.cuda.device_count() >= 2:
+    if seq_len == 4 and torch.cuda.device_count() >= 2:
         with torch.cuda.device(0):
             dev1 = torch.device("cuda", 1)
             q1, k1, v1, g1, b1 = _make_inputs(
@@ -908,7 +975,14 @@ def _assert_zero_spills(
     assert spills == 0
 
 
-def _gdn_zero_spill_specs() -> list[tuple[ASTSource, int, int | None]]:
+def _gdn_zero_spill_specs(target: GPUTarget) -> list[tuple[ASTSource, int, int | None]]:
+    accel = AcceleratorTarget.from_compiler_target(target)
+    rec_bv, rec_nw = triton_gdn._select_recurrent_schedule(accel, 128)
+    sched_bf16 = triton_gdn._select_chunk_schedule(
+        accel, dtype=torch.bfloat16, block_k=128, d_v=128
+    )
+    sched_fp16 = triton_gdn._select_chunk_schedule(accel, dtype=torch.float16, block_k=128, d_v=128)
+
     rec_sig = {
         "q_ptr": "*bf16",
         "k_ptr": "*bf16",
@@ -1029,14 +1103,14 @@ def _gdn_zero_spill_specs() -> list[tuple[ASTSource, int, int | None]]:
         ),
     }
     wy_sig = {
-        "t_ptr": "*fp32",
+        "t_ptr": "*bf16",
         "k_ptr": "*bf16",
         "v_ptr": "*bf16",
         "g_cum_ptr": "*fp32",
         "beta_ptr": "*fp32",
         "w_ptr": "*bf16",
         "u_ptr": "*fp32",
-        **dict.fromkeys(("seq_len", "h_v", "d_k", "d_v", "gqa_ratio", "num_v_tiles"), "i32"),
+        **dict.fromkeys(("seq_len", "h_v", "d_k", "d_v", "gqa_ratio"), "i32"),
         **dict.fromkeys(
             (
                 "stride_tbh",
@@ -1139,6 +1213,22 @@ def _gdn_zero_spill_specs() -> list[tuple[ASTSource, int, int | None]]:
             "i64",
         ),
     }
+    out_fp16_sig = {
+        **out_sig,
+        "q_ptr": "*fp16",
+        "k_ptr": "*fp16",
+        "h_ptr": "*fp16",
+        "v_new_ptr": "*fp16",
+        "o_ptr": "*fp16",
+    }
+    tril_sig = {
+        "a_ptr": "*fp32",
+        "t_ptr": "*bf16",
+        **dict.fromkeys(
+            ("stride_abh", "stride_ac", "stride_ar", "stride_tbh", "stride_tc", "stride_tr"),
+            "i64",
+        ),
+    }
     gate_sig = {
         "a_ptr": "*bf16",
         "b_ptr": "*bf16",
@@ -1169,7 +1259,7 @@ def _gdn_zero_spill_specs() -> list[tuple[ASTSource, int, int | None]]:
     return [
         (
             ASTSource(
-                gdn_recurrent_kernel,
+                triton_gdn.gdn_recurrent_kernel,
                 rec_sig,
                 constexprs={
                     "has_g": True,
@@ -1179,24 +1269,28 @@ def _gdn_zero_spill_specs() -> list[tuple[ASTSource, int, int | None]]:
                     "has_pending": True,
                     "commit_x": True,
                     "block_k": 128,
-                    "block_v": 32,
+                    "block_v": rec_bv,
                 },
             ),
-            4,
+            rec_nw,
             None,
         ),
         (
             ASTSource(
-                gdn_prepare_qk_kernel,
+                triton_gdn.gdn_prepare_qk_kernel,
                 prep_sig,
-                constexprs={"use_qk_l2norm": True, "block_k": 128},
+                constexprs={
+                    "use_qk_l2norm": True,
+                    "block_t": sched_bf16.prep_block_t,
+                    "block_k": 128,
+                },
             ),
-            2,
+            sched_bf16.prep_warps,
             None,
         ),
         (
             ASTSource(
-                gdn_chunk_kkt_cumsum_kernel,
+                triton_gdn.gdn_chunk_kkt_cumsum_kernel,
                 kkt_sig,
                 constexprs={"has_g": True, "is_fp32": False, "chunk_size": 64, "block_k": 128},
             ),
@@ -1205,25 +1299,30 @@ def _gdn_zero_spill_specs() -> list[tuple[ASTSource, int, int | None]]:
         ),
         (
             ASTSource(
-                gdn_chunk_solve_tril_kernel,
-                {"a_ptr": "*fp32", "stride_abh": "i64", "stride_ac": "i64", "stride_ar": "i64"},
+                triton_gdn.gdn_chunk_solve_tril_kernel,
+                tril_sig,
                 constexprs={},
             ),
-            4,
+            sched_bf16.tril_warps,
             None,
         ),
         (
             ASTSource(
-                gdn_chunk_wy_kernel,
+                triton_gdn.gdn_chunk_wy_kernel,
                 wy_sig,
-                constexprs={"has_g": True, "is_fp32": False, "chunk_size": 64, "block_d": 64},
+                constexprs={
+                    "has_g": True,
+                    "is_fp32": False,
+                    "chunk_size": 64,
+                    "block_d": sched_bf16.wy_block_d,
+                },
             ),
-            4,
-            1,
+            sched_bf16.wy_warps,
+            sched_bf16.wy_stages,
         ),
         (
             ASTSource(
-                gdn_chunk_state_scan_kernel,
+                triton_gdn.gdn_chunk_state_scan_kernel,
                 scan_sig,
                 constexprs={
                     "has_g": True,
@@ -1231,32 +1330,50 @@ def _gdn_zero_spill_specs() -> list[tuple[ASTSource, int, int | None]]:
                     "has_state_indices": True,
                     "commit_x": True,
                     "is_fp32": False,
-                    "has_k2": True,
+                    "has_k2": False,
                     "chunk_size": 64,
-                    "block_v": 16,
+                    "slice_k": 128,
+                    "block_v": sched_bf16.scan_block_v,
                 },
             ),
-            8,
-            1,
+            sched_bf16.scan_warps,
+            sched_bf16.scan_stages,
         ),
         (
             ASTSource(
-                gdn_chunk_output_kernel,
+                triton_gdn.gdn_chunk_output_kernel,
                 out_sig,
                 constexprs={
                     "has_g": True,
                     "is_fp32": False,
+                    "pre_decay_q": sched_bf16.out_pre_decay_q,
                     "chunk_size": 64,
-                    "block_k": 64,
-                    "block_v": 32,
+                    "block_k": sched_bf16.out_block_k,
+                    "block_v": sched_bf16.out_block_v,
                 },
             ),
-            8,
-            1,
+            sched_bf16.out_warps,
+            sched_bf16.out_stages,
         ),
         (
             ASTSource(
-                softplus_decay_gates_kernel,
+                triton_gdn.gdn_chunk_output_kernel,
+                out_fp16_sig,
+                constexprs={
+                    "has_g": True,
+                    "is_fp32": False,
+                    "pre_decay_q": sched_fp16.out_pre_decay_q,
+                    "chunk_size": 64,
+                    "block_k": sched_fp16.out_block_k,
+                    "block_v": sched_fp16.out_block_v,
+                },
+            ),
+            sched_fp16.out_warps,
+            sched_fp16.out_stages,
+        ),
+        (
+            ASTSource(
+                triton_gdn.softplus_decay_gates_kernel,
                 gate_sig,
                 constexprs={"is_2d_strided": False, "has_dt_bias": True, "block_h": 64},
             ),
@@ -1276,5 +1393,5 @@ def _gdn_zero_spill_specs() -> list[tuple[ASTSource, int, int | None]]:
     ids=lambda t: f"{t.backend}-{t.arch}",
 )
 def test_gdn_and_gate_kernels_compile_zero_spills(target: GPUTarget) -> None:
-    for source, num_warps, num_stages in _gdn_zero_spill_specs():
+    for source, num_warps, num_stages in _gdn_zero_spill_specs(target):
         _assert_zero_spills(source, target=target, num_warps=num_warps, num_stages=num_stages)
