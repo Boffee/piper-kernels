@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 
+from .attention import projected_attention
 from .attention.piper_attention import (
     PiperKVChunkPool,
     freeze_kv_chunks_,
@@ -81,6 +82,7 @@ __all__ = [
     "merge_attention_lse",
     "piper_attention",
     "piper_attention_decode",
+    "projected_attention",
     "rms_norm",
     "softplus_decay_gates",
     "sparse_piper_coarse_residual",

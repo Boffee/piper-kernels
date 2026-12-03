@@ -10,6 +10,7 @@ supported; `reference.py` modules provide parity oracles, not runtime fallbacks)
 
 | Operator | Use when | Q/K/V layout | Input dtype |
 |---|---|---|---|
+| `projected_attention` | Full stateless attention block (Q/K/V/O projections, optional QK-Norm, RoPE, dense/sparse attention, bounded query chunking, head slicing, residual update) | `[batch, sequence, features]` | FP16, BF16 (FP32/FP64 dense) |
 | `piper_attention` | Every query attends all keys, or causal / sliding-window attention is needed | `[batch, heads, sequence, features]` | FP16, BF16 |
 | `piper_attention_decode` | Decoding, MTP verification, or offset-causal chunked prefill against a frozen `PiperKVChunkPool` plus live tail | Query `[batch, q_heads, seq_q, features]`; chunked pool + `[batch, kv_heads, tail_cap, features]` | FP16, BF16 |
 | `SparsePiperAttention` | The model supplies a block layout and per-head sparse budgets | `[batch, sequence, heads, features]` | FP16, BF16, FP32 |
@@ -345,6 +346,81 @@ with torch.inference_mode():
     )
     merged_out, merged_lse = merge_attention_lse([out_frozen, out_tail], [lse_frozen, lse_tail])
 ```
+
+## Projected attention
+
+`projected_attention` (exported from `piper_kernels` and `piper_kernels.attention`) runs a
+complete stateless attention block—Q/K/V projections, optional per-head Q/K RMSNorm and
+split-half RoPE, dense or sparse attention, output projection, and optional gated/indexed
+residual updates—behind one format-polymorphic call without FX graph pattern matching:
+
+```python
+import torch
+from piper_kernels import SparsePiperAttention, projected_attention
+from piper_kernels.linear import prepare_input
+
+# Dense or cross-attention with ConvRotInt8Tensor / ConvRotTrellisTensor / dense weights:
+prep = prepare_input(hidden, q_weight, norm_weight=attn_norm_weight, norm_eps=1e-5)
+projected_attention(
+    hidden,
+    q_weight,
+    k_weight,
+    v_weight,
+    o_weight,
+    head_dim=128,
+    q_norm_weight=q_norm,
+    k_norm_weight=k_norm,
+    cos=cos,
+    sin=sin,
+    residual=hidden,
+    residual_gate=gate,
+    residual_gate_indices=gate_indices,
+    out=hidden,  # in-place residual update
+    chunk_rows=8192,  # bounded query-window chunk size
+    head_slices=2,  # halve peak K/V activation memory
+    prepared_input=prep,  # reuse fused norm+rotation snapshot
+)
+
+# Sparse DiT block with fused chunked coarse-gate projection:
+projected_attention(
+    hidden,
+    q_weight,
+    k_weight,
+    v_weight,
+    o_weight,
+    head_dim=128,
+    q_norm_weight=q_norm,
+    k_norm_weight=k_norm,
+    cos=cos,
+    sin=sin,
+    sparse=SparsePiperAttention(keep_ratios, routing="minmax"),
+    sparse_key_blocks=num_key_blocks,
+    block_lengths=block_lengths,
+    coarse_gate_weight=coarse_gate_weight,
+    coarse_scale=coarse_scale,
+    residual=hidden,
+    residual_gate=gate,
+    residual_gate_indices=gate_indices,
+    out=hidden,
+    head_slices=2,
+)
+```
+
+Key contracts:
+
+- **Weight formats & autograd:** Accepts dense floating-point `torch.Tensor` weights (with
+  autograd when `sparse=None` and `out=None`), `ConvRotInt8Tensor`, and
+  `ConvRotTrellisTensor`, including mixed combinations. Quantized or sparse calls and
+  `out != None` are inference-only (`RuntimeError` under autograd); quantized weights
+  require a supported GPU (`ValueError` on CPU; `meta` tracing is supported).
+- **Direct ConvRot INT8 fast paths:** Homogeneous `ConvRotInt8Tensor` blocks with per-head
+  Q/K RMSNorm and split-half RoPE on supported GPUs (SM89/SM120 and AMD RDNA4; MHA for
+  sparse, MHA/GQA and self/cross-attention for dense) dispatch directly to fused
+  direct-to-INT8 Q/K/V projection, bounded `chunk_rows` query-window attention-to-output
+  projection, optional `head_slices` K/V slicing, and fused residual epilogues—eagerly and
+  under `torch.compile(fullgraph=True, dynamic=True)`.
+- **Modular KV-cached LLM decode:** Keep stateful KV-cached attention modular with
+  `prepare_input`, `linear_projections`, `freeze_kv_chunks_`, and `piper_attention_decode`.
 
 ## Compile and fuse projections
 
