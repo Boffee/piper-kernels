@@ -23,8 +23,6 @@ of ``g = -exp(a_log) * softplus(a + dt_bias)`` and ``beta = sigmoid(b)``.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-
 import torch
 import triton
 import triton.language as tl
@@ -32,6 +30,8 @@ import triton.language as tl
 from piper_kernels._triton.runtime import device_context
 from piper_kernels._triton.targets import AcceleratorTarget
 
+from ._nvidia import policy as _nvidia_policy
+from ._nvidia.policy import GdnChunkSchedule
 from .triton_norm import _collapse_outer_dims
 
 _CHUNK_SIZE = 64
@@ -40,35 +40,10 @@ _CHUNK_MAX_DK = 128
 _RECURRENT_MAX_DK = 256
 
 
-@dataclass(frozen=True, slots=True)
-class _GdnChunkSchedule:
-    """Target-aware launch schedule for chunked GDN prefill kernels."""
-
-    prep_block_t: int
-    prep_warps: int
-    tril_warps: int
-    wy_block_d: int
-    wy_warps: int
-    wy_stages: int
-    scan_block_v: int
-    scan_warps: int
-    scan_stages: int
-    out_pre_decay_q: bool
-    out_block_k: int
-    out_block_v: int
-    out_warps: int
-    out_stages: int
-
-
 def _select_recurrent_schedule(target: AcceleratorTarget, block_k: int) -> tuple[int, int]:
     """Return ``(block_v, num_warps)`` for ``gdn_recurrent_kernel`` on ``target``."""
-    if target.is_nvidia_cuda and target.cuda_capability_at_least(8, 0):
-        if block_k <= 64:
-            return 32, 2
-        if block_k <= 128:
-            # 16-wide FP32 V tiles (64B coalesced) double CTA parallelism across 82-170 SMs.
-            return 16, 2
-        return 16, 4
+    if _nvidia_policy.supports_target(target):
+        return _nvidia_policy.select_gdn_recurrent_schedule(target, block_k)
     return (16 if block_k > 128 else 32), 4
 
 
@@ -78,82 +53,28 @@ def _select_chunk_schedule(
     dtype: torch.dtype,
     block_k: int,
     d_v: int,
-) -> _GdnChunkSchedule:
+) -> GdnChunkSchedule:
     """Resolve zero-spill chunked GDN prefill tiling, warps, and pipelining for ``target``."""
-    is_fp32 = dtype is torch.float32
+    if _nvidia_policy.supports_target(target):
+        return _nvidia_policy.select_gdn_chunk_schedule(
+            target, dtype=dtype, block_k=block_k, d_v=d_v
+        )
     is_bf16 = dtype is torch.bfloat16
-    is_sm80_plus = target.is_nvidia_cuda and target.cuda_capability_at_least(8, 0)
-
-    if is_sm80_plus:
-        prep_block_t = 16
-        prep_warps = 4
-        tril_warps = 2
-        wy_block_d = 64
-        wy_warps = 4 if is_fp32 else 8
-        wy_stages = 1
-        if is_fp32:
-            scan_block_v = 16
-            scan_warps = 8
-            scan_stages = 1
-            out_pre_decay_q = False
-            out_block_k = 64
-            out_block_v = 32
-            out_warps = 8
-            out_stages = 1
-        else:
-            if block_k <= 64:
-                scan_block_v = 32
-                scan_warps = 4
-                scan_stages = 2
-            else:
-                scan_block_v = 16
-                scan_warps = 4
-                # SM80 ptxas needs num_stages=2 to avoid register spills at block_k=128;
-                # SM86/SM89/SM12x stay 0-spill and ~20% faster at num_stages=1 (higher occupancy).
-                scan_stages = 2 if target.is_cuda_capability(8, 0) else 1
-            if is_bf16:
-                out_pre_decay_q = True
-                out_block_k = 32
-                out_block_v = 128 if d_v > 64 else 64
-                out_warps = 8
-                out_stages = 3
-            else:
-                out_pre_decay_q = False
-                out_block_k = 32
-                out_block_v = 64
-                out_warps = 8
-                out_stages = 2
-    else:
-        prep_block_t = 8
-        prep_warps = 4
-        tril_warps = 4
-        wy_block_d = 64
-        wy_warps = 4
-        wy_stages = 1
-        scan_block_v = 16
-        scan_warps = 8
-        scan_stages = 1
-        out_pre_decay_q = is_bf16
-        out_block_k = 64
-        out_block_v = 64 if is_bf16 else 32
-        out_warps = 8
-        out_stages = 1
-
-    return _GdnChunkSchedule(
-        prep_block_t=prep_block_t,
-        prep_warps=prep_warps,
-        tril_warps=tril_warps,
-        wy_block_d=wy_block_d,
-        wy_warps=wy_warps,
-        wy_stages=wy_stages,
-        scan_block_v=scan_block_v,
-        scan_warps=scan_warps,
-        scan_stages=scan_stages,
-        out_pre_decay_q=out_pre_decay_q,
-        out_block_k=out_block_k,
-        out_block_v=out_block_v,
-        out_warps=out_warps,
-        out_stages=out_stages,
+    return GdnChunkSchedule(
+        prep_block_t=8,
+        prep_warps=4,
+        tril_warps=4,
+        wy_block_d=64,
+        wy_warps=4,
+        wy_stages=1,
+        scan_block_v=16,
+        scan_warps=8,
+        scan_stages=1,
+        out_pre_decay_q=is_bf16,
+        out_block_k=64,
+        out_block_v=64 if is_bf16 else 32,
+        out_warps=8,
+        out_stages=1,
     )
 
 
@@ -1384,7 +1305,11 @@ def _launch_gdn_chunked(
         device=device,
     )
     w_buf = torch.empty((batch, h_v, seq_len, d_k), dtype=dtype, device=device).transpose(1, 2)
-    u_buf = torch.empty((batch, h_v, seq_len, d_v), dtype=dtype, device=device).transpose(1, 2)
+    # Keep U in FP32 until after u_tile - ws subtraction so large canceling residuals do not
+    # overflow FP16 or lose mantissa precision before subtracting the prior-state term.
+    u_buf = torch.empty((batch, h_v, seq_len, d_v), dtype=torch.float32, device=device).transpose(
+        1, 2
+    )
     h_buf = torch.empty((batch * h_v, num_chunks, d_k, d_v), dtype=dtype, device=device)
     v_new_buf = torch.empty((batch, h_v, seq_len, d_v), dtype=dtype, device=device).transpose(1, 2)
 

@@ -597,6 +597,42 @@ def test_gated_delta_net_chunked_strong_decay_and_adversarial_keys(
         o_pos_ref = gated_delta_net_reference(q_pos, k_pos, v_pos, None, b_one, use_qk_l2norm=True)
     torch.testing.assert_close(o_pos, o_pos_ref, rtol=rtol, atol=atol)
 
+    # 3. FP16 large canceling WY residual: U overflows FP16 (-73728) before u - ws (-57344) cancels.
+    if dtype is torch.float16:
+        q_c = torch.zeros((1, 16, 1, 16), device=device, dtype=torch.float16)
+        q_c[:, :, :, 0] = 1.0
+        k_c = torch.zeros((1, 16, 1, 16), device=device, dtype=torch.float16)
+        k_c[0, 0, 0, 0] = 1.0
+        k_c[0, 1, 0, 0] = 0.5
+        k_c[0, 1, 0, 1] = 0.5
+        v_c = torch.zeros((1, 16, 1, 16), device=device, dtype=torch.float16)
+        v_c[0, 0, 0, 0] = 49152.0
+        v_c[0, 1, 0, 0] = -49152.0
+        b_c = torch.ones((1, 16, 1), device=device, dtype=torch.float32)
+        st_c = torch.zeros((1, 1, 16, 16), device=device, dtype=torch.float32)
+        st_c[0, 0, 0, 0] = 49152.0
+        st_c[0, 0, 1, 0] = -32768.0
+        st_c_ref = st_c.clone()
+        with torch.inference_mode():
+            o_c = gated_delta_net(
+                q_c, k_c, v_c, None, b_c, scale=1.0, use_qk_l2norm=False, state=st_c, commit=True
+            )
+            o_c_ref = gated_delta_net_reference(
+                q_c,
+                k_c,
+                v_c,
+                None,
+                b_c,
+                scale=1.0,
+                use_qk_l2norm=False,
+                state=st_c_ref,
+                commit=True,
+            )
+        assert torch.isfinite(o_c).all()
+        assert torch.isfinite(st_c).all()
+        torch.testing.assert_close(o_c, o_c_ref, rtol=1e-3, atol=1e-3)
+        torch.testing.assert_close(st_c, st_c_ref, rtol=1e-3, atol=1e-3)
+
 
 @pytest.mark.parametrize("device", _DEVICES)
 def test_gated_delta_net_opcheck_and_compile_fullgraph_dynamic(device: str) -> None:
@@ -1073,7 +1109,7 @@ def _gdn_zero_spill_specs(target: GPUTarget) -> list[tuple[ASTSource, int, int |
         "g_cum_ptr": "*fp32",
         "beta_ptr": "*fp32",
         "w_ptr": "*bf16",
-        "u_ptr": "*bf16",
+        "u_ptr": "*fp32",
         **dict.fromkeys(("seq_len", "h_v", "d_k", "d_v", "gqa_ratio"), "i32"),
         **dict.fromkeys(
             (
@@ -1106,7 +1142,7 @@ def _gdn_zero_spill_specs(target: GPUTarget) -> list[tuple[ASTSource, int, int |
     scan_sig = {
         "k_ptr": "*bf16",
         "w_ptr": "*bf16",
-        "u_ptr": "*bf16",
+        "u_ptr": "*fp32",
         "g_cum_ptr": "*fp32",
         "state_ptr": "*fp32",
         "state_idx_ptr": "*i32",
