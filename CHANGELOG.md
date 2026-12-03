@@ -5,6 +5,8 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ## [Unreleased]
 
+## [0.9.0rc4] - 2026-12-03
+
 ### Changed
 
 - `piper_kernels.attention`: **Breaking:** added explicit `attention: ProjectedAttentionBackend = "piper"`
@@ -2037,7 +2039,10 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 - Initial ConvRot INT8 tensor, reference implementation, Triton backend, and in-place
   low-rank update support.
 
-[Unreleased]: https://github.com/Boffee/piper-kernels/compare/v0.9.0rc1...HEAD
+[Unreleased]: https://github.com/Boffee/piper-kernels/compare/v0.9.0rc4...HEAD
+[0.9.0rc4]: https://github.com/Boffee/piper-kernels/compare/v0.9.0rc3...v0.9.0rc4
+[0.9.0rc3]: https://github.com/Boffee/piper-kernels/compare/v0.9.0rc2...v0.9.0rc3
+[0.9.0rc2]: https://github.com/Boffee/piper-kernels/compare/v0.9.0rc1...v0.9.0rc2
 [0.9.0rc1]: https://github.com/Boffee/piper-kernels/compare/v0.8.0rc8...v0.9.0rc1
 [0.8.0rc8]: https://github.com/Boffee/piper-kernels/compare/v0.8.0rc7...v0.8.0rc8
 [0.8.0rc7]: https://github.com/Boffee/piper-kernels/compare/v0.8.0rc6...v0.8.0rc7
