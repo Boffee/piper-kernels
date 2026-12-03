@@ -6,18 +6,21 @@ import sys
 from dataclasses import dataclass
 
 import torch
+from torch._guards import detect_fake_mode
+from torch.autograd import forward_ad
 
 from piper_kernels._triton import runtime
 from piper_kernels._triton.targets import GFX120X_ARCHITECTURES, AcceleratorTarget
-from piper_kernels.attention._piper._kv_overlap import (
+
+from ._overlap import (
+    _input_overlaps_pool_tensor,
     _slot_spans_overlap,
     _SymInt,
     _validate_slot_strided,
 )
-from piper_kernels.attention._piper._kv_pool import (
-    _require_int,
-    _require_tensors,
-)
+
+_INT64_MAX = (1 << 63) - 1
+_SUPPORTED_KEY_DTYPES = (torch.float16, torch.bfloat16)
 
 TRELLIS_KV_STATE_BITS = 11
 TRELLIS_KV_SUPPORTED_HEAD_DIMS = (128, 256)
@@ -53,6 +56,316 @@ _TRELLIS_POOL_FIELD_NAMES = (
     "value_seeds",
     "value_scale",
 )
+
+
+def _require_tensor(value: object, *, name: str) -> torch.Tensor:
+    if not isinstance(value, torch.Tensor):
+        raise TypeError(f"{name} must be a torch.Tensor, got {type(value).__name__}")
+    return value
+
+
+def _require_tensors(
+    pairs: tuple[tuple[str, object], ...],
+    *,
+    allow_none: bool = False,
+) -> None:
+    for name, value in pairs:
+        if allow_none and value is None:
+            continue
+        if not isinstance(value, torch.Tensor):
+            suffix = " or None" if allow_none else ""
+            raise TypeError(f"{name} must be a torch.Tensor{suffix}, got {type(value).__name__}")
+
+
+def _describe_invalid_value(value: object) -> str:
+    if isinstance(value, torch.Tensor):
+        return f"Tensor(shape={tuple(value.shape)}, dtype={value.dtype})"
+    return type(value).__name__
+
+
+def _require_bool(value: object, *, name: str) -> bool:
+    if not isinstance(value, bool):
+        raise TypeError(f"{name} must be a bool, got {_describe_invalid_value(value)}")
+    return value
+
+
+def _require_int(
+    value: object,
+    *,
+    name: str,
+    minimum: int = 0,
+    maximum: int | None = None,
+    allow_symint: bool = False,
+) -> _SymInt:
+    allowed = (int, torch.SymInt) if allow_symint else (int,)
+    if isinstance(value, bool) or not isinstance(value, allowed):
+        raise TypeError(f"{name} must be an integer, got {_describe_invalid_value(value)}")
+    if isinstance(value, torch.SymInt) or torch.compiler.is_compiling():
+        torch._check(value >= minimum, lambda: f"{name} must be >= {minimum}")
+        if maximum is not None:
+            torch._check(value <= maximum, lambda: f"{name} must be <= {maximum}")
+        return value
+    if value < minimum:
+        raise ValueError(f"{name} must be >= {minimum}, got {value}")
+    if maximum is not None and value > maximum:
+        raise ValueError(f"{name} must be <= {maximum}, got {value}")
+    return value
+
+
+def _is_fake_or_compiling(tensors: tuple[torch.Tensor, ...]) -> bool:
+    return torch.compiler.is_compiling() or detect_fake_mode(tensors) is not None
+
+
+def _reject_autograd(
+    *tensors: torch.Tensor | None,
+    operator: str,
+) -> None:
+    has_reverse_grad = torch.is_grad_enabled() and any(
+        isinstance(tensor, torch.Tensor) and tensor.requires_grad for tensor in tensors
+    )
+    has_forward_grad = any(
+        isinstance(tensor, torch.Tensor) and forward_ad.unpack_dual(tensor).tangent is not None
+        for tensor in tensors
+    )
+    if has_reverse_grad or has_forward_grad:
+        raise RuntimeError(f"{operator} is inference-only and does not support autograd")
+
+
+def _normalize_window_arg(value: int | None, *, name: str) -> _SymInt:
+    if value is None:
+        return -1
+    return _require_int(value, name=name, minimum=0, maximum=_INT64_MAX, allow_symint=True)
+
+
+def _validate_strided_tensor(
+    tensor: object,
+    *,
+    name: str,
+    device: torch.device,
+    dtype: torch.dtype | tuple[torch.dtype, ...],
+    dtype_label: str,
+    ndim: int | None = None,
+    ndim_desc: str | None = None,
+    last_dim_contiguous: bool = False,
+) -> torch.Tensor:
+    checked = _require_tensor(tensor, name=name)
+    if checked.device != device:
+        raise ValueError(f"{name} must be on {device}, got {checked.device}")
+    valid_dtype = checked.dtype in dtype if isinstance(dtype, tuple) else checked.dtype is dtype
+    if not valid_dtype:
+        raise ValueError(f"{name} must use {dtype_label}, got {checked.dtype}")
+    if checked.layout is not torch.strided:
+        raise ValueError(f"{name} must use strided layout")
+    if checked.is_neg() or checked.is_conj():
+        raise ValueError(f"{name} must not use negated or conjugated views")
+    if ndim is not None and checked.ndim != ndim:
+        desc = f"{ndim} dims" if ndim_desc is None else ndim_desc
+        raise ValueError(f"{name} must have {desc}, got {tuple(checked.shape)}")
+    if last_dim_contiguous and checked.stride(-1) != 1:
+        raise ValueError(f"{name} head dimension must be contiguous")
+    return checked
+
+
+def _validate_int32_1d(
+    tensor: torch.Tensor,
+    *,
+    name: str,
+    device: torch.device,
+    length: _SymInt,
+) -> None:
+    _validate_strided_tensor(
+        tensor,
+        name=name,
+        device=device,
+        dtype=torch.int32,
+        dtype_label="int32",
+    )
+    if tuple(tensor.shape) != (length,):
+        raise ValueError(f"{name} must have shape ({length},), got {tuple(tensor.shape)}")
+    if not tensor.is_contiguous():
+        raise ValueError(f"{name} must be contiguous")
+
+
+def _validate_freeze_kv_input(
+    tensor: torch.Tensor,
+    *,
+    name: str,
+    device: torch.device,
+    kv_heads: _SymInt,
+    head_dim: _SymInt,
+    num_new: _SymInt,
+    tokens_per_slot: _SymInt,
+) -> None:
+    _validate_strided_tensor(
+        tensor,
+        name=name,
+        device=device,
+        dtype=_SUPPORTED_KEY_DTYPES,
+        dtype_label="float16 or bfloat16",
+        ndim=4,
+        ndim_desc=f"shape [num_new, kv_heads, {tokens_per_slot}, head_dim]",
+        last_dim_contiguous=True,
+    )
+    expected_shape = (num_new, kv_heads, tokens_per_slot, head_dim)
+    if tuple(tensor.shape) != expected_shape:
+        raise ValueError(f"{name} must have shape {expected_shape}, got {tuple(tensor.shape)}")
+
+
+def _validate_freeze_common(
+    key: torch.Tensor,
+    value: torch.Tensor,
+    slot_ids: torch.Tensor,
+    *,
+    pool_field_names: tuple[str, ...],
+    pool_tensors: tuple[torch.Tensor, ...],
+    device: torch.device,
+    kv_heads: _SymInt,
+    head_dim: _SymInt,
+    tokens_per_slot: _SymInt,
+    ids_name: str,
+) -> None:
+    if not torch.is_inference_mode_enabled():
+        for pool_name, pool_tensor in zip(pool_field_names, pool_tensors, strict=True):
+            if pool_tensor.is_inference():
+                raise RuntimeError(
+                    f"Inplace update to inference tensor {pool_name} outside InferenceMode "
+                    "is not allowed."
+                )
+
+    _require_tensors((("key", key), ("value", value), (ids_name, slot_ids)))
+    if key.ndim != 4:
+        raise ValueError(
+            f"key must have shape [num_new, kv_heads, {tokens_per_slot}, head_dim], "
+            f"got {tuple(key.shape)}"
+        )
+
+    num_new = key.shape[0]
+    _validate_freeze_kv_input(
+        key,
+        name="key",
+        device=device,
+        kv_heads=kv_heads,
+        head_dim=head_dim,
+        num_new=num_new,
+        tokens_per_slot=tokens_per_slot,
+    )
+    _validate_freeze_kv_input(
+        value,
+        name="value",
+        device=device,
+        kv_heads=kv_heads,
+        head_dim=head_dim,
+        num_new=num_new,
+        tokens_per_slot=tokens_per_slot,
+    )
+    if value.dtype is not key.dtype:
+        raise ValueError(f"key ({key.dtype}) and value ({value.dtype}) must share a dtype")
+    _validate_int32_1d(slot_ids, name=ids_name, device=device, length=num_new)
+
+    if not torch.compiler.is_compiling():
+        for read_name, read_tensor in (("key", key), ("value", value), (ids_name, slot_ids)):
+            for pool_name, pool_tensor in zip(pool_field_names, pool_tensors, strict=True):
+                if _input_overlaps_pool_tensor(read_tensor, pool_tensor):
+                    raise ValueError(f"{read_name} must not overlap {pool_name} in storage")
+
+
+def _validate_decode_query(
+    query: torch.Tensor,
+    *,
+    device: torch.device,
+    kv_heads: _SymInt,
+    head_dim: _SymInt,
+) -> _SymInt:
+    _validate_strided_tensor(
+        query,
+        name="query",
+        device=device,
+        dtype=_SUPPORTED_KEY_DTYPES,
+        dtype_label="float16 or bfloat16",
+        ndim=4,
+        ndim_desc="4 dims [batch, q_heads, seq_q, head_dim]",
+        last_dim_contiguous=True,
+    )
+
+    batch, q_heads, seq_q, q_head_dim = query.shape
+    if batch < 0:
+        raise ValueError(f"query batch must be >= 0, got {batch}")
+    if q_heads < 1 or q_heads % kv_heads != 0:
+        raise ValueError(
+            f"query heads ({q_heads}) must be positive and divisible by kv_heads ({kv_heads})"
+        )
+    if seq_q < 1:
+        raise ValueError(f"query sequence length must be >= 1, got {seq_q}")
+    if q_head_dim != head_dim:
+        raise ValueError(f"query head_dim ({q_head_dim}) must match pool head_dim ({head_dim})")
+    return batch
+
+
+def _validate_decode_tail_kv(
+    tensor: torch.Tensor,
+    *,
+    name: str,
+    device: torch.device,
+    dtype: torch.dtype,
+    batch: _SymInt,
+    kv_heads: _SymInt,
+    head_dim: _SymInt,
+) -> None:
+    _validate_strided_tensor(
+        tensor,
+        name=name,
+        device=device,
+        dtype=dtype,
+        dtype_label=f"query dtype ({dtype})",
+        ndim=4,
+        ndim_desc="4 dims [batch, kv_heads, tail_cap, head_dim]",
+        last_dim_contiguous=True,
+    )
+    if tensor.shape[0] != batch or tensor.shape[1] != kv_heads or tensor.shape[3] != head_dim:
+        raise ValueError(
+            f"{name} must have batch={batch}, kv_heads={kv_heads}, head_dim={head_dim}, "
+            f"got {tuple(tensor.shape)}"
+        )
+
+
+def _validate_decode_tail(
+    tail_key: torch.Tensor | None,
+    tail_value: torch.Tensor | None,
+    tail_len: torch.Tensor | None,
+    *,
+    device: torch.device,
+    dtype: torch.dtype,
+    batch: _SymInt,
+    kv_heads: _SymInt,
+    head_dim: _SymInt,
+) -> None:
+    present = (tail_key is not None, tail_value is not None, tail_len is not None)
+    if any(present) and not all(present):
+        raise ValueError(
+            "tail_key, tail_value, and tail_len must all be provided together or all omitted"
+        )
+    if not all(present):
+        return
+    assert tail_key is not None
+    assert tail_value is not None
+    assert tail_len is not None
+
+    for name, tensor in (("tail_key", tail_key), ("tail_value", tail_value)):
+        _validate_decode_tail_kv(
+            tensor,
+            name=name,
+            device=device,
+            dtype=dtype,
+            batch=batch,
+            kv_heads=kv_heads,
+            head_dim=head_dim,
+        )
+    if tail_value.shape[2] != tail_key.shape[2]:
+        raise ValueError(
+            f"tail_value length ({tail_value.shape[2]}) must match tail_key ({tail_key.shape[2]})"
+        )
+    _require_tensor(tail_len, name="tail_len")
+    _validate_int32_1d(tail_len, name="tail_len", device=device, length=batch)
 
 
 def supports_rdna4_trellis_kv(device: torch.device) -> bool:

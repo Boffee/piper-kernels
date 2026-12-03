@@ -26,19 +26,13 @@ from piper_kernels import (
     linear_projections,
     moe_ffn,
     piper_attention,
-    piper_attention_decode,
     prepare_input,
     projected_attention,
     rms_norm,
     softplus_decay_gates,
     sparse_piper_coarse_residual,
 )
-from piper_kernels.attention import (
-    PiperKVChunkPool,
-    freeze_kv_chunks_,
-    kv_chunk_storage_specs,
-    merge_attention_lse,
-)
+from piper_kernels.attention import merge_attention_lse
 from piper_kernels.weights import (
     SUPPORTED_GROUP_SIZES,
     ByteRange,
@@ -69,7 +63,6 @@ def test_public_package_exports_and_canonical_identities() -> None:
         "moe_ffn",
         "ops",
         "piper_attention",
-        "piper_attention_decode",
         "prepare_input",
         "projected_attention",
         "rms_norm",
@@ -79,16 +72,12 @@ def test_public_package_exports_and_canonical_identities() -> None:
     ]
 
     assert piper_kernels.attention.__all__ == [
-        "PiperKVChunkPool",
         "ProjectedAttentionBackend",
         "SparsePiperAttention",
         "TrellisKVPagePool",
-        "freeze_kv_chunks_",
         "freeze_trellis_kv_pages_",
-        "kv_chunk_storage_specs",
         "merge_attention_lse",
         "piper_attention",
-        "piper_attention_decode",
         "projected_attention",
         "sparse_piper_coarse_residual",
         "trellis_attention_decode",
@@ -161,7 +150,6 @@ def test_public_package_exports_and_canonical_identities() -> None:
     for name, obj in (
         ("SparsePiperAttention", SparsePiperAttention),
         ("piper_attention", piper_attention),
-        ("piper_attention_decode", piper_attention_decode),
         ("projected_attention", projected_attention),
         ("sparse_piper_coarse_residual", sparse_piper_coarse_residual),
     ):
@@ -198,7 +186,7 @@ def test_public_package_exports_and_canonical_identities() -> None:
     ):
         assert getattr(piper_kernels.weights, name) is obj
 
-    # Domain-only symbols are not leaked onto root.
+    # Domain-only and retired symbols are not leaked onto root.
     for non_root in (
         "PiperKVChunkPool",
         "ProjectedAttentionBackend",
@@ -207,6 +195,7 @@ def test_public_package_exports_and_canonical_identities() -> None:
         "freeze_trellis_kv_pages_",
         "kv_chunk_storage_specs",
         "merge_attention_lse",
+        "piper_attention_decode",
         "trellis_attention_decode",
         "trellis_kv_storage_specs",
         "ConvRotInt8Tensor",
@@ -231,6 +220,10 @@ def test_public_package_exports_and_canonical_identities() -> None:
     for attr in ("GgufTensor", "validate_storage"):
         assert not hasattr(piper_kernels.weights.gguf, attr)
     for attr in (
+        "PiperKVChunkPool",
+        "freeze_kv_chunks_",
+        "kv_chunk_storage_specs",
+        "piper_attention_decode",
         "mean_pool_block_values",
         "coarse_attention",
         "apply_coarse_attention_residual",
@@ -301,43 +294,8 @@ def test_import_avoids_cuda_probes_is_torchao_free_and_rejects_cpu_compute() -> 
     subprocess.run([sys.executable, "-c", textwrap.dedent(script)], check=True)
 
 
-def test_kv_cache_cpu_storage_and_rejection_contracts() -> None:
-    specs = kv_chunk_storage_specs(2, 2, 64, device="cpu", kv_dtype=torch.uint8)
-    assert specs["key_scale"] == ((2, 2, 16), torch.float32)
-    pool = PiperKVChunkPool.empty(2, 2, 64, device="cpu", kv_dtype=torch.uint8)
-    pool_versions = (
-        pool.key_int8._version,
-        pool.key_scale._version,
-        pool.key_center._version,
-        pool.value_int8._version,
-        pool.value_scale._version,
-        pool.value_mean._version,
-    )
-    key = torch.randn(1, 2, 1024, 64, dtype=torch.bfloat16)
-    value = torch.randn_like(key)
-    slots = torch.tensor([1], dtype=torch.int32)
-    with pytest.raises(ValueError, match="requires a supported CUDA or ROCm GPU"):
-        freeze_kv_chunks_(key, value, pool, slots)
-    assert (
-        pool.key_int8._version,
-        pool.key_scale._version,
-        pool.key_center._version,
-        pool.value_int8._version,
-        pool.value_scale._version,
-        pool.value_mean._version,
-    ) == pool_versions
-
+def test_merge_attention_lse_cpu_contract() -> None:
     q = torch.randn(1, 4, 2, 64, dtype=torch.bfloat16)
-    c2s = torch.tensor([[1]], dtype=torch.int32)
-    nc = torch.tensor([1], dtype=torch.int32)
-    tk = torch.randn(1, 2, 4, 64, dtype=torch.bfloat16)
-    tv = torch.randn_like(tk)
-    tl = torch.tensor([4], dtype=torch.int32)
-    with pytest.raises(ValueError, match="requires a supported CUDA or ROCm GPU"):
-        piper_attention_decode(
-            q, pool, c2s, nc, tail_key=tk, tail_value=tv, tail_len=tl, return_lse=True
-        )
-
     out = torch.randn_like(q)
     lse = torch.randn(1, 4, 2, dtype=torch.float32)
     merged_out, merged_lse = merge_attention_lse(

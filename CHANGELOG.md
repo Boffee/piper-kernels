@@ -20,6 +20,16 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
   RX 9070 XT `gfx1201`, while live NVIDIA CUDA, non-RDNA4 AMD GPUs, and Windows remain
   unexercised locally).
 
+### Removed
+
+- `piper_kernels.attention` / `piper_kernels`: **Breaking:** retired the 1024-token
+  chunk-centered INT8 KV cache (`PiperKVChunkPool`, `kv_chunk_storage_specs`,
+  `freeze_kv_chunks_`, `piper_attention_decode`, and the
+  `piper_kernels::freeze_kv_chunks_` / `piper_kernels::piper_attention_decode` custom
+  ops), superseded by `TrellisKVPagePool` (`freeze_trellis_kv_pages_` and
+  `trellis_attention_decode`). `merge_attention_lse` remains exported from
+  `piper_kernels.attention` with its fused Triton GPU path intact.
+
 ## [0.9.0rc4] - 2026-12-03
 
 ### Changed

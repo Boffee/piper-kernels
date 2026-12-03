@@ -6,7 +6,6 @@ from . import attention, collectives, ops, weights
 from .attention import (
     SparsePiperAttention,
     piper_attention,
-    piper_attention_decode,
     projected_attention,
     sparse_piper_coarse_residual,
 )
@@ -36,7 +35,6 @@ __all__ = [
     "moe_ffn",
     "ops",
     "piper_attention",
-    "piper_attention_decode",
     "prepare_input",
     "projected_attention",
     "rms_norm",

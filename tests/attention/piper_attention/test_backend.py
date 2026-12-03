@@ -17,7 +17,6 @@ from torch.utils._python_dispatch import TorchDispatchMode
 
 from piper_kernels import piper_attention
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.attention import kv_chunk_storage_specs
 from piper_kernels.attention._piper import (
     _backend,
     _validation,
@@ -61,28 +60,24 @@ def test_amd_target_gate(monkeypatch, architecture, platform):
 
 
 @pytest.mark.parametrize(
-    ("architecture", "capability", "expected_native", "expected_key_scales"),
+    ("architecture", "capability", "expected_native"),
     [
-        ("sm75", (7, 5), False, 16),
-        ("sm80", (8, 0), True, 1024),
-        ("sm86", (8, 6), True, 1024),
-        ("sm89", (8, 9), True, 1024),
-        ("sm90", (9, 0), False, 16),
-        ("sm100", (10, 0), False, 16),
-        ("sm120", (12, 0), True, 16),
-        ("sm121", (12, 1), True, 16),
+        ("sm75", (7, 5), False),
+        ("sm80", (8, 0), True),
+        ("sm86", (8, 6), True),
+        ("sm89", (8, 9), True),
+        ("sm90", (9, 0), False),
+        ("sm100", (10, 0), False),
+        ("sm120", (12, 0), True),
+        ("sm121", (12, 1), True),
     ],
 )
-def test_nvidia_target_gate(
-    monkeypatch, architecture, capability, expected_native, expected_key_scales
-):
+def test_nvidia_target_gate(monkeypatch, architecture, capability, expected_native):
     mock_cuda_target(monkeypatch, capability)
     target = AcceleratorTarget("cuda", architecture)
     assert _backend.select_backend(target) is (
         _backend.nvidia_attention if expected_native else None
     )
-    specs = kv_chunk_storage_specs(1, 2, 64, device=architecture)
-    assert specs["key_scale"][0] == (1, 2, expected_key_scales)
 
 
 def test_cpu_rejected_and_meta_supported(monkeypatch):

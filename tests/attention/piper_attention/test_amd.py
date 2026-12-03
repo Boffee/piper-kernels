@@ -8,10 +8,6 @@ from _accelerators import rdna4_available
 from _compile_capture import TargetCapturePass
 
 from piper_kernels import piper_attention
-from piper_kernels.attention import (
-    PiperKVChunkPool,
-    freeze_kv_chunks_,
-)
 from piper_kernels.attention._piper._amd import gluon as amd_gluon
 from piper_kernels.attention._piper.reference import reference_piper_attention
 
@@ -487,7 +483,7 @@ def test_prepare_context_extreme_constant_and_zero_inputs(head_dim: int, length:
 
 
 @pytest.mark.parametrize("head_dim", [64, 128])
-def test_prepare_context_and_freeze_cancelling_extreme_values_stay_finite(head_dim: int) -> None:
+def test_prepare_context_cancelling_extreme_values_stay_finite(head_dim: int) -> None:
     for neg_offset in (1, 8):
         tensor = torch.zeros((1, 1, 1024, head_dim), device="cuda", dtype=torch.bfloat16)
         tensor[:, :, 0::64, :] = 2.0**124
@@ -498,15 +494,6 @@ def test_prepare_context_and_freeze_cancelling_extreme_values_stay_finite(head_d
         assert torch.isfinite(context.value_mean).all()
         assert torch.equal(context.key_center, torch.zeros_like(context.key_center))
         assert torch.equal(context.value_mean, torch.zeros_like(context.value_mean))
-
-        pool = PiperKVChunkPool.empty(num_slots=1, kv_heads=1, head_dim=head_dim, device="cuda")
-        slots = torch.tensor([0], device="cuda", dtype=torch.int32)
-        with torch.inference_mode():
-            freeze_kv_chunks_(tensor, tensor, pool, slots)
-        assert torch.isfinite(pool.key_center).all()
-        assert torch.isfinite(pool.value_mean).all()
-        assert torch.equal(pool.key_center, torch.zeros_like(pool.key_center))
-        assert torch.equal(pool.value_mean, torch.zeros_like(pool.value_mean))
 
     subnormal = torch.full((1, 1, 1024, head_dim), 2.0**-133, device="cuda", dtype=torch.bfloat16)
     sub_context = amd_gluon.prepare_context(subnormal, subnormal, is_causal=False)

@@ -211,11 +211,10 @@ def _fold_chunk_value_mean(
     split_pv_head_dim: tl.constexpr,
     head_dim: tl.constexpr,
     guard_zero: tl.constexpr,
-    active_mask=None,
 ):
     """Fold one K1024 chunk's softmax mass times its V mean into the FP32 numerator."""
     chunk_weight_codes = (chunk_denom * _P_UINT8_RANGE)[:, None]
-    zero_guard = ((chunk_denom > 0.0) if active_mask is None else active_mask)[:, None]
+    zero_guard = (chunk_denom > 0.0)[:, None]
     if split_pv_head_dim:
         half_head_dim: tl.constexpr = head_dim // 2
         accumulator_low, accumulator_high = numerator

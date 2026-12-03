@@ -13,7 +13,7 @@ from triton.backends.compiler import GPUTarget
 from triton.experimental.gluon._runtime import GluonASTSource
 
 from piper_kernels._triton import amd_compiler_workarounds
-from piper_kernels.attention._piper import _kv_compile
+from piper_kernels.attention._piper import _compile
 from piper_kernels.attention._piper._amd import gluon as amd_gluon
 
 pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="ROCm support is Linux-only")
@@ -39,17 +39,13 @@ def _compile_dense_kernel(
         "window_mode": resolved_mode,
         "wide_query_offsets": wide,
         "wide_context_offsets": wide,
-        "key_lengths_ptr": None,
         "store_lse": store_lse,
-        "has_key_lengths": False,
-        "offset_causal_from_key_length": False,
     }
     if not store_lse:
         constants["lse_ptr"] = None
     kernel = amd_gluon._dense_piper_kernel
     signature = {name: "i32" for name in kernel.arg_names if name not in constants}
     signature["lse_ptr"] = "*fp32" if store_lse else "constexpr"
-    signature["key_lengths_ptr"] = "constexpr"
     if wide:
         signature["window_left"] = "i64"
         signature["window_right"] = "i64"
@@ -191,124 +187,6 @@ def _assert_zero_spills_amdgcn(compiled, *, check_sgpr_spills: bool = True) -> s
     return amdgcn
 
 
-def _assert_zero_spill_amd_prefill(compiled, *, check_sgpr_spills: bool = True) -> None:
-    amdgcn = _assert_zero_spills_amdgcn(compiled, check_sgpr_spills=check_sgpr_spills)
-    instructions = [
-        line.replace(" ", "") for line in amdgcn.splitlines() if "v_wmma_i32_16x16x16_iu8" in line
-    ]
-    assert any("0x3e22f983neg_lo:[1,1,0]" in line for line in instructions)
-    assert any("0x3e22f983neg_lo:[1,0,0]" in line for line in instructions)
-    assert all(",0neg_lo:[1,0,0]" not in line for line in instructions)
-    assert all("clamp" not in line for line in instructions)
-    if torch.version.hip is not None or not amd_compiler_workarounds.UNPINNED_WARP_PIPELINE_ATTRS:
-        assert "global_load_b64" not in amdgcn
-
-
-def _assert_zero_spill_amd_decode(compiled, *, expected_wmma: str | None = None) -> None:
-    amdgcn = _assert_zero_spills_amdgcn(compiled)
-    if expected_wmma is not None:
-        assert expected_wmma in amdgcn
-
-
-@pytest.mark.parametrize("head_dim", [64, 128])
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
-@pytest.mark.parametrize(("has_chunk_map", "is_causal"), [(False, False), (True, True)])
-@pytest.mark.parametrize("has_chunk_splits", [False, True])
-@pytest.mark.parametrize("per_row_query_scale", [False, True])
-def test_amd_prefill_compilation_zero_spills(
-    head_dim: int,
-    dtype: torch.dtype,
-    has_chunk_map: bool,
-    is_causal: bool,
-    has_chunk_splits: bool,
-    per_row_query_scale: bool,
-) -> None:
-    frozen, tail = _kv_compile.compile_amd_prefill_kernels(
-        GPUTarget("hip", "gfx1201", 32),
-        dtype=dtype,
-        head_dim=head_dim,
-        has_chunk_map=has_chunk_map,
-        is_causal=is_causal,
-        has_chunk_splits=has_chunk_splits,
-        per_row_query_scale=per_row_query_scale,
-    )
-    _assert_zero_spill_amd_prefill(frozen)
-    _assert_zero_spill_amd_prefill(tail)
-
-
-def test_amd_prefill_gfx1200_smoke() -> None:
-    for wide_pool in (False, True):
-        for has_chunk_splits in (False, True):
-            frozen, tail = _kv_compile.compile_amd_prefill_kernels(
-                GPUTarget("hip", "gfx1200", 32),
-                dtype=torch.bfloat16,
-                head_dim=128,
-                has_chunk_map=True,
-                is_causal=True,
-                wide_pool=wide_pool,
-                has_chunk_splits=has_chunk_splits,
-            )
-            _assert_zero_spill_amd_prefill(frozen)
-            _assert_zero_spill_amd_prefill(tail)
-
-
-@pytest.mark.parametrize("head_dim", [64, 128])
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
-@pytest.mark.parametrize("wide_pool", [False, True])
-@pytest.mark.parametrize("contiguous_inputs", [True, False])
-def test_amd_kv_decode_compilation_zero_spills(
-    head_dim: int,
-    dtype: torch.dtype,
-    wide_pool: bool,
-    contiguous_inputs: bool,
-) -> None:
-    frozen, tail, reduce_k = _kv_compile.compile_kv_decode_kernels(
-        GPUTarget("hip", "gfx1201", 32),
-        dtype=dtype,
-        head_dim=head_dim,
-        wide_pool=wide_pool,
-        contiguous_inputs=contiguous_inputs,
-    )
-    tail_wmma = "v_wmma_f32_16x16x16_f16" if dtype is torch.float16 else "v_wmma_f32_16x16x16_bf16"
-    _assert_zero_spill_amd_prefill(frozen)
-    _assert_zero_spill_amd_decode(tail, expected_wmma=tail_wmma)
-    _assert_zero_spill_amd_decode(reduce_k)
-
-
-def test_amd_kv_decode_gfx1200_smoke() -> None:
-    for head_dim in (64, 128):
-        for wide_pool in (False, True):
-            for reduce_vectorize_splits in (False, True):
-                frozen, tail, reduce_k = _kv_compile.compile_kv_decode_kernels(
-                    GPUTarget("hip", "gfx1200", 32),
-                    dtype=torch.bfloat16,
-                    head_dim=head_dim,
-                    wide_pool=wide_pool,
-                    reduce_vectorize_splits=reduce_vectorize_splits,
-                )
-                _assert_zero_spill_amd_prefill(frozen)
-                _assert_zero_spill_amd_decode(tail, expected_wmma="v_wmma_f32_16x16x16_bf16")
-                _assert_zero_spill_amd_decode(reduce_k)
-
-
-@pytest.mark.parametrize("head_dim", [64, 128])
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
-@pytest.mark.parametrize("contiguous_inputs", [True, False])
-def test_amd_kv_decode_vectorized_reduce_zero_spills(
-    head_dim: int,
-    dtype: torch.dtype,
-    contiguous_inputs: bool,
-) -> None:
-    _frozen, _tail, reduce_k = _kv_compile.compile_kv_decode_kernels(
-        GPUTarget("hip", "gfx1201", 32),
-        dtype=dtype,
-        head_dim=head_dim,
-        contiguous_inputs=contiguous_inputs,
-        reduce_vectorize_splits=True,
-    )
-    _assert_zero_spill_amd_decode(reduce_k)
-
-
 @pytest.mark.parametrize("head_dim", [64, 128])
 @pytest.mark.parametrize("store_lse", [False, True])
 def test_dense_amd_windowed_compile_zero_spills(head_dim: int, store_lse: bool) -> None:
@@ -329,27 +207,11 @@ def test_dense_amd_windowed_compile_zero_spills(head_dim: int, store_lse: bool) 
 
 
 @pytest.mark.parametrize("head_dim", [64, 128])
-def test_amd_prefill_windowed_with_tail_zero_spills(head_dim: int) -> None:
-    frozen, tail = _kv_compile.compile_amd_prefill_kernels(
-        GPUTarget("hip", "gfx1201", 32),
-        dtype=torch.bfloat16,
-        head_dim=head_dim,
-        has_chunk_map=True,
-        is_causal=True,
-        window_mode="windowed",
-        has_tail=True,
-    )
-    # Windowed + tail scalar bounds overflow RDNA4's SGPR budget with 0 VGPR/scratch spills.
-    _assert_zero_spill_amd_prefill(frozen, check_sgpr_spills=False)
-    _assert_zero_spill_amd_prefill(tail, check_sgpr_spills=False)
-
-
-@pytest.mark.parametrize("head_dim", [64, 128])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 def test_dense_amd_k1024_v1024_compile_zero_spills(head_dim: int, dtype: torch.dtype) -> None:
     target = GPUTarget("hip", "gfx1201", 32)
     for mask_heads in (False, True) if head_dim == 64 else (False,):
-        key_compiled, value_compiled = _kv_compile.compile_amd_dense_quantize_kernels(
+        key_compiled, value_compiled = _compile.compile_amd_dense_quantize_kernels(
             target,
             dtype=dtype,
             head_dim=head_dim,
@@ -363,26 +225,11 @@ def test_dense_amd_k1024_v1024_compile_zero_spills(head_dim: int, dtype: torch.d
         assert "global_store_b64" in value_gcn
 
 
-def test_amd_kv_freeze_and_k1024_gfx1200_smoke() -> None:
-    key_compiled, value_compiled = _kv_compile.compile_amd_dense_quantize_kernels(
+def test_dense_amd_k1024_v1024_gfx1200_smoke() -> None:
+    key_compiled, value_compiled = _compile.compile_amd_dense_quantize_kernels(
         GPUTarget("hip", "gfx1200", 32),
         dtype=torch.bfloat16,
         head_dim=128,
     )
     assert "ds_swizzle_b32" in _assert_zero_spills_amdgcn(key_compiled, check_sgpr_spills=True)
     assert "global_store_b64" in _assert_zero_spills_amdgcn(value_compiled, check_sgpr_spills=True)
-
-    for head_dim in (64, 128):
-        for compile_pair in (
-            _kv_compile.compile_kv_freeze_kernels,
-            _kv_compile.compile_kv_tail_quantize_kernels,
-        ):
-            frozen_k, frozen_v = compile_pair(
-                GPUTarget("hip", "gfx1201", 32),
-                dtype=torch.bfloat16,
-                head_dim=head_dim,
-            )
-            assert "ds_swizzle_b32" in _assert_zero_spills_amdgcn(frozen_k, check_sgpr_spills=True)
-            assert "global_store_b64" in _assert_zero_spills_amdgcn(
-                frozen_v, check_sgpr_spills=True
-            )
