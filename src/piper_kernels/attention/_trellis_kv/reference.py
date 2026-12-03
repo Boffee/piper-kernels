@@ -169,11 +169,15 @@ def trellis_kv_attention_reference(  # noqa: PLR0912, PLR0913, PLR0915
                 if active_blks > 0:
                     blk_ids = row_blks.to(torch.int64)
                     if page_table is not None:
-                        logical_p = blk_ids // blks4_per_page
-                        in_tbl = (blk_ids >= 0) & (logical_p < max_pages)
-                        safe_lp = torch.where(in_tbl, logical_p, 0)
-                        phys_p = page_table[b, safe_lp].to(torch.int64)
-                        valid_blk = in_tbl & (phys_p >= 0) & (phys_p < num_pool_pages)
+                        if max_pages > 0:
+                            logical_p = blk_ids // blks4_per_page
+                            in_tbl = (blk_ids >= 0) & (logical_p < max_pages)
+                            safe_lp = torch.where(in_tbl, logical_p, 0)
+                            phys_p = page_table[b, safe_lp].to(torch.int64)
+                            valid_blk = in_tbl & (phys_p >= 0) & (phys_p < num_pool_pages)
+                        else:
+                            phys_p = torch.zeros_like(blk_ids)
+                            valid_blk = torch.zeros_like(blk_ids, dtype=torch.bool)
                     else:
                         phys_p = blk_ids // blks4_per_page
                         valid_blk = (blk_ids >= 0) & (phys_p < num_pool_pages)

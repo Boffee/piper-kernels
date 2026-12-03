@@ -180,11 +180,15 @@ def _trellis_attention_ref(  # noqa: PLR0912, PLR0913, PLR0915
                 if active_blks > 0:
                     blk_ids = row_blks.to(torch.int64)
                     if page_table is not None:
-                        logical_p = blk_ids // blks4_per_page
-                        in_tbl = (blk_ids >= 0) & (logical_p < max_pages)
-                        safe_lp = torch.where(in_tbl, logical_p, 0)
-                        phys_p = page_table[b, safe_lp].to(torch.int64)
-                        valid_blk = in_tbl & (phys_p >= 0) & (phys_p < num_pool_pages)
+                        if max_pages > 0:
+                            logical_p = blk_ids // blks4_per_page
+                            in_tbl = (blk_ids >= 0) & (logical_p < max_pages)
+                            safe_lp = torch.where(in_tbl, logical_p, 0)
+                            phys_p = page_table[b, safe_lp].to(torch.int64)
+                            valid_blk = in_tbl & (phys_p >= 0) & (phys_p < num_pool_pages)
+                        else:
+                            phys_p = torch.zeros_like(blk_ids)
+                            valid_blk = torch.zeros_like(blk_ids, dtype=torch.bool)
                     else:
                         phys_p = blk_ids // blks4_per_page
                         valid_blk = (blk_ids >= 0) & (phys_p < num_pool_pages)
@@ -1518,6 +1522,49 @@ def test_trellis_strided_inputs_all_zero_kv_and_sinks_guards() -> None:
     ref2, rlse2 = _trellis_attention_ref(q, pool, pt2, np_t)
     assert _cosine_sim(out2, ref2) >= 0.9999
     assert (lse2 - rlse2).abs().max().item() <= 0.05
+
+    # Sparse decode with empty page_table [B, 0] and positive num_blocks (sinks-only & tail-only)
+    empty_pt = torch.empty((1, 0), dtype=torch.int32, device=dev)
+    bi_pos = torch.tensor([[0, 1, 2, 3]], dtype=torch.int32, device=dev)
+    nb_pos = torch.tensor([4], dtype=torch.int32, device=dev)
+    out_ep, lse_ep = trellis_attention_decode(
+        q, pool, empty_pt, block_indices=bi_pos, num_blocks=nb_pos, sinks=sinks, return_lse=True
+    )
+    ref_ep, rlse_ep = _trellis_attention_ref(
+        q, pool, empty_pt, block_indices=bi_pos, num_blocks=nb_pos, sinks=sinks
+    )
+    assert (out_ep == 0.0).all()
+    assert torch.allclose(lse_ep, rlse_ep, atol=1e-4)
+    assert torch.equal(out_ep, ref_ep)
+
+    tk = torch.randn((1, 2, 16, 128), device=dev, dtype=torch.bfloat16)
+    tv = torch.randn_like(tk)
+    tl = torch.tensor([11], dtype=torch.int32, device=dev)
+    out_ept, lse_ept = trellis_attention_decode(
+        q,
+        pool,
+        empty_pt,
+        block_indices=bi_pos,
+        num_blocks=nb_pos,
+        tail_key=tk,
+        tail_value=tv,
+        tail_len=tl,
+        sinks=sinks,
+        return_lse=True,
+    )
+    ref_ept, rlse_ept = _trellis_attention_ref(
+        q,
+        pool,
+        empty_pt,
+        block_indices=bi_pos,
+        num_blocks=nb_pos,
+        tail_key=tk,
+        tail_value=tv,
+        tail_len=tl,
+        sinks=sinks,
+    )
+    assert _cosine_sim(out_ept, ref_ept) >= 0.9999
+    assert (lse_ept - rlse_ept).abs().max().item() <= 1e-3
 
 
 @pytest.mark.gpu

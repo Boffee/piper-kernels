@@ -25,7 +25,6 @@ from ..triton import (
 )
 
 _ID_SHARED = gl.constexpr(gl.SwizzledSharedLayout(1, 1, 1, [0]))
-_LLVM_FN_ATTRS = lds_only_fence_options(True)["llvm_fn_attrs"]
 
 # Register-safe in-place 8-lane biased PV accumulator update:
 # updates acc[i] <- acc[i] * alpha + (pv_biased[i] * 2^26 - 10680707.0) * pv_scale.
@@ -1628,7 +1627,7 @@ def run_trellis_kv_attention_rdna4(
     max_blocks = int(block_indices.shape[-1]) if block_indices is not None else 0
     tail_cap = int(tail_key.shape[2]) if tail_key is not None else 0
 
-    has_frozen = (num_pool_pages > 0) and (max_blocks > 0 if is_sparse else max_pages > 0)
+    has_frozen = (num_pool_pages > 0) and (max_pages > 0) and (not is_sparse or max_blocks > 0)
     has_tail = (
         tail_key is not None and tail_value is not None and tail_len is not None and tail_cap > 0
     )
@@ -1793,7 +1792,7 @@ def run_trellis_kv_attention_rdna4(
                 V_BPW=value_bpw,
                 L_BITS=TRELLIS_KV_STATE_BITS,
                 num_warps=num_warps,
-                llvm_fn_attrs=_LLVM_FN_ATTRS,
+                **lds_only_fence_options(True),
             )
 
         m_pad_tail = 1
