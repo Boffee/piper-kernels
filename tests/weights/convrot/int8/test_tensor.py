@@ -1,12 +1,14 @@
 """Tests for the ConvRot tensor representation."""
 
+from collections.abc import Callable
+
 import pytest
 import torch
 from _oracles import rotate_groups
 from torch.nn import functional as F  # noqa: N812
+from torch.profiler import ProfilerActivity, profile
 
 from piper_kernels.weights import ConvRotInt8Tensor
-from piper_kernels.weights._convrot.int8 import tensor as tensor_module
 
 
 def test_dequantize_unrotates_the_stored_weight() -> None:
@@ -291,6 +293,25 @@ def test_static_linear_scale_survives_weight_updates():
     assert input_scale.item() == pytest.approx(0.02)
 
 
+def _profile_embedding_allocations(fn: Callable[[], torch.Tensor]) -> tuple[torch.Tensor, int, int]:
+    """Return ``(result, max_single_alloc_bytes, total_alloc_bytes)`` across CPU and device."""
+    with (
+        torch.inference_mode(),
+        profile(activities=[ProfilerActivity.CPU], profile_memory=True) as prof,
+    ):
+        result = fn()
+    events = prof.events()
+    max_alloc = max(
+        (max(event.self_cpu_memory_usage, event.self_device_memory_usage) for event in events),
+        default=0,
+    )
+    total_alloc = sum(
+        max(0, event.self_cpu_memory_usage) + max(0, event.self_device_memory_usage)
+        for event in events
+    )
+    return result, max_alloc, total_alloc
+
+
 @pytest.mark.parametrize(
     "device",
     [
@@ -314,34 +335,53 @@ def test_static_linear_scale_survives_weight_updates():
     ],
 )
 def test_embedding_dequantizes_only_the_looked_up_rows(
-    monkeypatch,
     device: str,
     width: int,
     group_size: int,
     dtype: torch.dtype,
 ) -> None:
     torch.manual_seed(309 + width)
-    table = ConvRotInt8Tensor.from_hp(
-        torch.randn(20, width, dtype=dtype, device=device), group_size=group_size
+    num_base = 20
+    reps = 256
+    base_table = ConvRotInt8Tensor.from_hp(
+        torch.randn(num_base, width, dtype=dtype, device=device), group_size=group_size
     )
-    embedding = torch.nn.Embedding(20, width, padding_idx=0, device="meta")
-    embedding.weight = torch.nn.Parameter(table, requires_grad=False)
-    ids = torch.tensor([[2, 1, 2, 0], [6, 9, 4, 5]], device=device)
-    expected = table.dequantize()[ids]
-    decoded_rows: list[int] = []
+    large_table = ConvRotInt8Tensor.from_quantized(
+        base_table.qdata.repeat(reps, 1),
+        base_table.scale.repeat(reps, 1),
+        group_size=group_size,
+        logical_dtype=dtype,
+    )
+    num_embeddings = num_base * reps
+    embedding = torch.nn.Embedding(num_embeddings, width, padding_idx=0, device="meta")
+    embedding.weight = torch.nn.Parameter(large_table, requires_grad=False)
+    base_ids = torch.tensor([[2, 1, 2, 0], [6, 9, 4, 5]], device=device)
+    ids = base_ids + torch.tensor(
+        [[0, num_base * 100, 0, 0], [num_base * 200, 0, 0, 0]], device=device
+    )
+    expected = base_table.dequantize()[base_ids]
 
-    def dequantize_weight(qdata: torch.Tensor, *args: object) -> torch.Tensor:
-        decoded_rows.append(qdata.shape[0])
-        return original(qdata, *args)
-
-    original = tensor_module.dequantize_weight
-    monkeypatch.setattr(tensor_module, "dequantize_weight", dequantize_weight)
+    # Warm up caches / JIT kernels so measured allocations reflect steady-state lookup work.
     with torch.inference_mode():
-        actual = embedding(ids)
+        _ = embedding(ids)
+    if device == "cuda":
+        torch.cuda.synchronize()
 
-    assert decoded_rows == [ids.numel()]
+    actual, max_alloc, total_alloc = _profile_embedding_allocations(lambda: embedding(ids))
+    full_dequant_fp32_bytes = num_embeddings * width * 4
+
     assert actual.dtype is dtype
     assert torch.equal(actual, expected)
+    assert max_alloc < full_dequant_fp32_bytes // 4
+    assert total_alloc < full_dequant_fp32_bytes
+    if device == "cuda":
+        torch.cuda.synchronize()
+        torch.cuda.reset_peak_memory_stats()
+        before = torch.cuda.memory_allocated()
+        with torch.inference_mode():
+            _ = embedding(ids)
+        torch.cuda.synchronize()
+        assert torch.cuda.max_memory_allocated() - before < full_dequant_fp32_bytes // 4
 
 
 def test_compiled_embedding_matches_eager() -> None:

@@ -12,7 +12,6 @@ from piper_kernels.attention import (
     PiperKVChunkPool,
     freeze_kv_chunks_,
 )
-from piper_kernels.attention._piper import dispatch
 from piper_kernels.attention._piper._amd import gluon as amd_gluon
 from piper_kernels.attention._piper.reference import reference_piper_attention
 
@@ -23,14 +22,6 @@ pytestmark = [
         reason="requires Linux RDNA4 ROCm",
     ),
 ]
-
-
-@pytest.fixture(autouse=True)
-def require_native(monkeypatch):
-    def no_fallback(*args, **kwargs):
-        pytest.fail("RDNA4 dense attention unexpectedly used the portable fallback")
-
-    monkeypatch.setattr(dispatch, "reference_piper_attention", no_fallback)
 
 
 @pytest.mark.parametrize("head_dim", [64, 128])

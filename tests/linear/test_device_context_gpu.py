@@ -2,6 +2,7 @@
 
 import pytest
 import torch
+import triton
 
 from piper_kernels import piper_attention
 from piper_kernels._triton import runtime
@@ -10,7 +11,6 @@ from piper_kernels.ops._linear.convrot.int8 import (
     _generic,
 )
 from piper_kernels.weights import ConvRotInt8Tensor, GgufTensor
-from piper_kernels.weights._convrot.int8 import triton as int8_weight_triton
 from piper_kernels.weights.gguf import GGUFQuantizationType
 
 pytestmark = [
@@ -29,39 +29,67 @@ def execution_device(request):
     return device
 
 
+def _transcode_gguf_checked(
+    value: torch.Tensor, execution_device: torch.device, *, tiled: bool
+) -> tuple[torch.Tensor, torch.Tensor]:
+    packed = value.float().contiguous().view(torch.uint8)
+    gguf = GgufTensor.from_quantized(packed, quant_type=GGUFQuantizationType.F32)
+    weight = gguf.empty_active(ConvRotInt8Tensor, device=execution_device)
+    assert isinstance(weight, ConvRotInt8Tensor)
+    launched: list[str] = []
+
+    def record(metadata) -> None:
+        launched.append(metadata.get()["name"])
+
+    triton.knobs.runtime.launch_enter_hook.add(record)
+    try:
+        gguf.transcode_into(weight)
+    finally:
+        triton.knobs.runtime.launch_enter_hook.remove(record)
+    if tiled:
+        assert "convert_gguf_tiles_kernel" in launched
+        assert "rotate_quantize_rows_kernel" not in launched
+    else:
+        assert "rotate_quantize_rows_kernel" in launched
+    return weight.qdata, weight.scale
+
+
 @pytest.mark.parametrize(
     "operation", ["gguf_fused", "gguf_tiled", "prepare", "add", "addmm", "paired_projection"]
 )
-def test_operations_use_operand_device_and_its_current_stream(
-    monkeypatch, execution_device, operation
-):
-    if operation == "gguf_tiled":
-        monkeypatch.setattr(
-            int8_weight_triton, "select_conversion_chunks", lambda target, width: None
-        )
-
+def test_operations_use_operand_device_and_its_current_stream(execution_device, operation):
     with torch.cuda.device(0):
         original_stream = torch.cuda.current_stream(execution_device)
         stream = torch.cuda.Stream(device=execution_device)
         with torch.cuda.stream(stream):
-            value = torch.randn(129, 256, device=execution_device, dtype=torch.bfloat16)
-            qdata, scale = _generic.prepare_input(value, 256)
-            update = torch.randn_like(value) * 0.01
-            mat1, mat2 = value[:, :16].contiguous(), value[:16].contiguous()
-            backend = _backend.select_linear_backend(value)
+            # Exceeds both NVIDIA (49152) and AMD (8192) fused GGUF row limits so
+            # gguf_tiled exercises the tiled converter naturally without monkeypatching.
+            value_shape = (2, 49408) if operation == "gguf_tiled" else (129, 256)
+            value = torch.randn(value_shape, device=execution_device, dtype=torch.bfloat16)
+            qdata, scale = (
+                (None, None) if operation == "gguf_tiled" else _generic.prepare_input(value, 256)
+            )
+            update = torch.randn_like(value) * 0.01 if operation == "add" else None
+            mat1, mat2 = (
+                (value[:, :16].contiguous(), value[:16].contiguous())
+                if operation == "addmm"
+                else (None, None)
+            )
+            backend = (
+                _backend.select_linear_backend(value) if operation == "paired_projection" else None
+            )
             if operation == "paired_projection" and backend is None:
                 pytest.skip("requires a tuned INT8 matrix backend")
 
             def run():
                 if operation.startswith("gguf_"):
-                    packed = value.float().contiguous().view(torch.uint8)
-                    gguf = GgufTensor.from_quantized(packed, quant_type=GGUFQuantizationType.F32)
-                    weight = gguf.empty_active(ConvRotInt8Tensor, device=execution_device)
-                    assert isinstance(weight, ConvRotInt8Tensor)
-                    gguf.transcode_into(weight)
-                    return weight.qdata, weight.scale
+                    return _transcode_gguf_checked(
+                        value, execution_device, tiled=operation == "gguf_tiled"
+                    )
                 if operation == "prepare":
                     return _generic.prepare_input(value, 256)
+                assert qdata is not None
+                assert scale is not None
                 if operation in ("add", "addmm"):
                     output, output_scale = qdata.clone(), scale.clone()
                     weight = ConvRotInt8Tensor.from_quantized(
@@ -71,8 +99,11 @@ def test_operations_use_operand_device_and_its_current_stream(
                         logical_dtype=value.dtype,
                     )
                     if operation == "add":
+                        assert update is not None
                         weight.add_(update, beta=1.0, alpha=0.5)
                     else:
+                        assert mat1 is not None
+                        assert mat2 is not None
                         weight.addmm_(mat1, mat2, beta=1.0, alpha=0.5)
                     return output, output_scale
                 assert backend is not None

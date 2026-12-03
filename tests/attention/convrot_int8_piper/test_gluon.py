@@ -1,5 +1,6 @@
 """SM89 and SM120 project dense D128 heads with Gluon kernels, and other shapes with Triton."""
 
+import sys
 from contextlib import nullcontext
 from dataclasses import replace
 from unittest.mock import MagicMock, Mock
@@ -393,6 +394,7 @@ def _compile_dense_kernel(architecture, operation, variant, *, input_features, u
         assert all("f32" in line and "bf16" in line for line in truncations)
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="offline compiler coverage on Linux")
 @pytest.mark.parametrize("architecture", [89, 120])
 @pytest.mark.parametrize(("operation", "variant"), _COMPILE_VARIANTS)
 def test_gluon_kernels_compile_for_two_programs_per_sm(architecture, operation, variant):
@@ -401,6 +403,7 @@ def test_gluon_kernels_compile_for_two_programs_per_sm(architecture, operation, 
     )
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="offline compiler coverage on Linux")
 @pytest.mark.parametrize("input_features", [_INPUT_FEATURES, 4096])
 @pytest.mark.parametrize(("operation", "variant"), _COMPILE_VARIANTS)
 def test_sm120_tma_kernels_compile_for_two_programs_per_sm(input_features, operation, variant):

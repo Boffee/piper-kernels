@@ -3,13 +3,11 @@
 import json
 import subprocess
 
-import pytest
-
-triton = pytest.importorskip("triton")
-import triton.language as tl  # noqa: E402
-from _nvidia_resources import _SPILL_STORES_SIDECAR, compile_with_spill_stores  # noqa: E402
-from triton.backends.compiler import GPUTarget  # noqa: E402
-from triton.compiler import ASTSource  # noqa: E402
+import triton
+import triton.language as tl
+from _nvidia_resources import _SPILL_STORES_SIDECAR, compile_with_spill_stores
+from triton.backends.compiler import GPUTarget
+from triton.compiler import ASTSource
 
 
 @triton.jit

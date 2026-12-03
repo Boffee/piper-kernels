@@ -6,8 +6,10 @@ from weakref import ref
 
 import pytest
 import torch
+from _accelerators import mock_cuda_target
 from lib import suite_pipeline as pipeline
 from lib.cases import PipelineCase
+from torch._subclasses.fake_tensor import FakeTensorMode
 
 from piper_kernels.attention._convrot_int8_piper import output as dense_output
 from piper_kernels.attention._convrot_int8_sparse_piper import output as sparse_output
@@ -68,8 +70,10 @@ def test_unsupported_device_does_not_allocate_inputs_or_models(monkeypatch):
 
 
 def test_sparse_gqa_fusion_is_not_advertised_as_native(monkeypatch):
-    monkeypatch.setattr(pipeline, "_unsupported_reason", lambda *args: None)
-    implementations = pipeline.implementations(_case(keep_ratio=0.5), torch.device("cuda"))
+    mock_cuda_target(monkeypatch, (12, 0))
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    with FakeTensorMode():
+        implementations = pipeline.implementations(_case(keep_ratio=0.5), torch.device("cuda:0"))
     assert implementations[0].unsupported_reason is None
     assert "equal Q/KV heads" in implementations[1].unsupported_reason
 

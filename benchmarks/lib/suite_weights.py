@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from functools import partial
-from typing import Literal, cast
+from typing import Literal, Protocol, cast
 
 import torch
 from torch.nn import functional as F  # noqa: N812
@@ -22,6 +22,32 @@ from .quality import QualityCheck, QualityMetrics, measure_quality, validate_out
 type WeightFormat = Literal["torch", "convrot_int8"]
 _FORMATS: tuple[WeightFormat, ...] = ("torch", "convrot_int8")
 _CPU = torch.device("cpu")
+
+
+class _Int8Reference(Protocol):
+    def linear(
+        self,
+        input: torch.Tensor,  # noqa: A002
+        weight_qdata: torch.Tensor,
+        weight_scale: torch.Tensor,
+        group_size: int,
+        bias: torch.Tensor | None = None,
+        *,
+        activation_fn: str | None = None,
+    ) -> torch.Tensor: ...
+
+    def prepare_input(
+        self,
+        input: torch.Tensor,  # noqa: A002
+        group_size: int,
+        input_scale: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]: ...
+
+
+def _int8_reference() -> _Int8Reference:
+    from piper_kernels.ops._linear.convrot.int8 import reference
+
+    return reference
 
 
 def _group_size(width: int) -> int:
@@ -83,11 +109,10 @@ def _linear(case: LinearCase, device: torch.device, format_name: WeightFormat) -
     weight = _pack_weight(dense, format_name, device)
     quantized_expected = None
     if format_name == "convrot_int8":
-        from piper_kernels.ops._linear.convrot.int8 import reference
         from piper_kernels.weights import ConvRotInt8Tensor
 
         packed = cast(ConvRotInt8Tensor, weight)
-        quantized_expected = reference.linear(
+        quantized_expected = _int8_reference().linear(
             source[selected], packed.qdata.cpu(), packed.scale.cpu(), packed.group_size, bias
         )
     activation = source.to(device)
@@ -138,9 +163,9 @@ def _int8_ffn_reference(
     source: torch.Tensor, gate_up: torch.Tensor, down: torch.Tensor, activation: str
 ) -> torch.Tensor:
     """Chain portable W8A8 projections with the fused FFN's FP32 activation boundary."""
-    from piper_kernels.ops._linear.convrot.int8 import reference
     from piper_kernels.weights import ConvRotInt8Tensor
 
+    reference = _int8_reference()
     packed_gu = cast(ConvRotInt8Tensor, gate_up)
     packed_down = cast(ConvRotInt8Tensor, down)
     projections = reference.linear(
@@ -287,7 +312,6 @@ def _conv3d(case: Conv3DCase, device: torch.device, format_name: WeightFormat) -
             return F.conv3d(F.pad(value, (0, 0, 0, 0, 2, 0)), weight)
     else:
         from piper_kernels.ops import conv3d
-        from piper_kernels.ops._linear.convrot.int8 import reference
         from piper_kernels.weights import ConvRotInt8Tensor
 
         group = _group_size(case.channels)
@@ -295,7 +319,7 @@ def _conv3d(case: Conv3DCase, device: torch.device, format_name: WeightFormat) -
         packed = ConvRotInt8Tensor.from_hp(
             dense, group_size=group, act_per_tensor_scale=input_scale
         )
-        quantized_patches, _ = reference.prepare_input(patches, group, input_scale)
+        quantized_patches, _ = _int8_reference().prepare_input(patches, group, input_scale)
         quantized_expected = (
             quantized_patches.flatten(1).double() @ packed.qdata.flatten(1).double().T
         )

@@ -1,7 +1,6 @@
 """Generic INT8 math works without tuned accelerator policies or exact cross-device rounding."""
 
 from types import SimpleNamespace
-from unittest.mock import Mock
 
 import pytest
 import torch
@@ -10,6 +9,7 @@ from _accelerators import (
     ensure_convrot_int8_linear_ops,
     forbid_device_probes,
     forbid_triton_driver,
+    mock_cuda_target,
     mock_rocm_target,
 )
 from _oracles import apply_activation, rotate_groups
@@ -132,10 +132,21 @@ def test_generic_quantize_dequantize_roundtrip(device, dtype, group_size):
 
 @pytest.mark.parametrize("device", _DEVICES)
 def test_generic_preparation_custom_op_compiles_without_tuned_backend(monkeypatch, device):
-    monkeypatch.setattr(_backend, "_amd_backend", None)
-    monkeypatch.setattr(_backend, "_nvidia_backend", None)
+    if torch.version.hip is not None:
+        mock_rocm_target(monkeypatch, "gfx1036")
+    else:
+        mock_cuda_target(monkeypatch, (7, 0))
+    launched: list[str] = []
+    monkeypatch.setattr(
+        triton.knobs.runtime,
+        "launch_enter_hook",
+        lambda metadata: launched.append(metadata.get()["name"]),
+    )
     value = torch.randn(3, 768, device=device)
     expected = _ops.prepare_input(value, 256)
+    assert "rotate_quantize_rows_kernel" not in launched
+    assert "rotate_groups_kernel" in launched
+    assert "quantize_rows_kernel" in launched
     actual = torch.compile(_ops.prepare_input, fullgraph=True)(value, 256)
     for a, b in zip(actual, expected, strict=True):
         torch.testing.assert_close(a, b, rtol=0, atol=0)
@@ -143,10 +154,15 @@ def test_generic_preparation_custom_op_compiles_without_tuned_backend(monkeypatc
 
 @pytest.mark.parametrize("device", _DEVICES)
 def test_wide_generic_preparation_uses_bounded_fallback(monkeypatch, device):
-    unsupported = Mock(side_effect=AssertionError("wide row launched Triton"))
-    monkeypatch.setattr(generic_triton, "prepare_input", unsupported)
+    launched: list[str] = []
+    monkeypatch.setattr(
+        triton.knobs.runtime,
+        "launch_enter_hook",
+        lambda metadata: launched.append(metadata.get()["name"]),
+    )
     value = torch.randn(2, 32768, device=device, dtype=torch.bfloat16)
     actual = _generic.prepare_input(value, 256)
+    assert "quantize_rows_kernel" not in launched
     expected = reference.prepare_input(value, 256)
     for a, b in zip(actual, expected, strict=True):
         torch.testing.assert_close(a, b, rtol=0, atol=0)

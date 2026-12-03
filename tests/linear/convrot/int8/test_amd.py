@@ -77,9 +77,8 @@ def test_amd_policy_rejects_unvalidated_targets(target):
         policy.select_execution_plan(target, in_features=256)
 
 
-def test_amd_missing_runtime_falls_back(monkeypatch):
-    monkeypatch.setattr(_backend, "_amd_backend", None)
-    mock_rocm_target(monkeypatch, "gfx1201")
+def test_amd_unvalidated_arch_falls_back_to_generic_preparation(monkeypatch):
+    mock_rocm_target(monkeypatch, "gfx1036")
     value = SimpleNamespace(device=torch.device("cuda"), shape=(2, 256), numel=lambda: 512)
     assert _backend.select_linear_backend(value) is None
     assert _backend.select_preparation_backend(value) is _generic
