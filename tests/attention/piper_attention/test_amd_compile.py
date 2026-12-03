@@ -13,7 +13,7 @@ from triton.backends.compiler import GPUTarget
 from triton.experimental.gluon._runtime import GluonASTSource
 
 from piper_kernels._triton import amd_compiler_workarounds
-from piper_kernels.attention._piper import _kv_compile
+from piper_kernels.attention._piper import _compile
 from piper_kernels.attention._piper._amd import gluon as amd_gluon
 
 pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="ROCm support is Linux-only")
@@ -39,17 +39,13 @@ def _compile_dense_kernel(
         "window_mode": resolved_mode,
         "wide_query_offsets": wide,
         "wide_context_offsets": wide,
-        "key_lengths_ptr": None,
         "store_lse": store_lse,
-        "has_key_lengths": False,
-        "offset_causal_from_key_length": False,
     }
     if not store_lse:
         constants["lse_ptr"] = None
     kernel = amd_gluon._dense_piper_kernel
     signature = {name: "i32" for name in kernel.arg_names if name not in constants}
     signature["lse_ptr"] = "*fp32" if store_lse else "constexpr"
-    signature["key_lengths_ptr"] = "constexpr"
     if wide:
         signature["window_left"] = "i64"
         signature["window_right"] = "i64"
@@ -215,7 +211,7 @@ def test_dense_amd_windowed_compile_zero_spills(head_dim: int, store_lse: bool) 
 def test_dense_amd_k1024_v1024_compile_zero_spills(head_dim: int, dtype: torch.dtype) -> None:
     target = GPUTarget("hip", "gfx1201", 32)
     for mask_heads in (False, True) if head_dim == 64 else (False,):
-        key_compiled, value_compiled = _kv_compile.compile_amd_dense_quantize_kernels(
+        key_compiled, value_compiled = _compile.compile_amd_dense_quantize_kernels(
             target,
             dtype=dtype,
             head_dim=head_dim,
@@ -230,7 +226,7 @@ def test_dense_amd_k1024_v1024_compile_zero_spills(head_dim: int, dtype: torch.d
 
 
 def test_dense_amd_k1024_v1024_gfx1200_smoke() -> None:
-    key_compiled, value_compiled = _kv_compile.compile_amd_dense_quantize_kernels(
+    key_compiled, value_compiled = _compile.compile_amd_dense_quantize_kernels(
         GPUTarget("hip", "gfx1200", 32),
         dtype=torch.bfloat16,
         head_dim=128,

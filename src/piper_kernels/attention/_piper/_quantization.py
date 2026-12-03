@@ -65,8 +65,7 @@ def _quantize_key_k1024_body(
     out_base,
     scale_base,
     center_base,
-    in_chunk,
-    out_chunk,
+    chunk,
     key_length,
     storage_key_length,
     scale_groups,
@@ -75,7 +74,7 @@ def _quantize_key_k1024_body(
     grouped_qk: tl.constexpr,
     head_dim: tl.constexpr,
 ):
-    chunk_start = in_chunk * _TL_CENTER_CHUNK
+    chunk_start = chunk * _TL_CENTER_CHUNK
     valid_count = tl.maximum(tl.minimum(_TL_CENTER_CHUNK, key_length - chunk_start), 0)
     active_tiles = tl.cdiv(valid_count, _TL_BLOCK_N)
     offsets_tile = tl.arange(0, _TL_BLOCK_N)
@@ -98,20 +97,17 @@ def _quantize_key_k1024_body(
         (head_dim,),
     )
     tl.store(
-        center_base + out_chunk * head_dim + offsets_d,
+        center_base + chunk * head_dim + offsets_d,
         rotated_mean,
     )
 
-    base_in_tile = in_chunk * _TL_TILES_PER_CHUNK
-    base_out_tile = out_chunk * _TL_TILES_PER_CHUNK
+    base_tile = chunk * _TL_TILES_PER_CHUNK
     for tile_idx in tl.range(0, active_tiles, disable_licm=True):  # pyright: ignore[reportGeneralTypeIssues]
-        in_tile = base_in_tile + tile_idx
-        out_tile = base_out_tile + tile_idx
-        in_rows = in_tile * _TL_BLOCK_N + offsets_tile
-        out_rows = out_tile * _TL_BLOCK_N + offsets_tile
-        valid = in_rows < key_length
+        tile = base_tile + tile_idx
+        rows = tile * _TL_BLOCK_N + offsets_tile
+        valid = rows < key_length
         values = tl.load(
-            key_base + in_rows[:, None] * stride_kn + offsets_d[None, :],
+            key_base + rows[:, None] * stride_kn + offsets_d[None, :],
             mask=valid[:, None],
             other=0.0,
         ).to(tl.float32)
@@ -121,7 +117,7 @@ def _quantize_key_k1024_body(
             maximum = tl.max(tl.max(tl.abs(rotated), axis=1), axis=0)
             tile_scale = maximum / _INT8_RANGE + _SCALE_EPSILON
             quantized = qk_quantization.round_to_int8(rotated / tile_scale)
-            tl.store(scale_base + out_tile, tile_scale, mask=out_tile < scale_groups)
+            tl.store(scale_base + tile, tile_scale, mask=tile < scale_groups)
         else:
             grouped = tl.reshape(rotated, (8, 4, 2, head_dim))
             thread_max = tl.max(tl.max(tl.max(tl.abs(grouped), axis=3), axis=2), axis=0)
@@ -131,11 +127,11 @@ def _quantize_key_k1024_body(
                 (_TL_BLOCK_N,),
             )
             quantized = qk_quantization.round_to_int8(rotated / row_scales[:, None])
-            tl.store(scale_base + out_rows, row_scales, mask=out_rows < scale_groups)
+            tl.store(scale_base + rows, row_scales, mask=rows < scale_groups)
         tl.store(
-            out_base + out_rows[:, None] * stride_on + offsets_d[None, :],
+            out_base + rows[:, None] * stride_on + offsets_d[None, :],
             quantized,
-            mask=(out_rows < storage_key_length)[:, None],
+            mask=(rows < storage_key_length)[:, None],
         )
 
 
@@ -144,7 +140,6 @@ def _quantize_key_k1024_body(
         "key_length",
         "storage_key_length",
         "scale_groups",
-        "num_slots",
     ]
 )
 def _quantize_key_k1024_kernel(
@@ -152,11 +147,9 @@ def _quantize_key_k1024_kernel(
     output_ptr,
     scale_ptr,
     center_ptr,
-    slot_ids_ptr,
     key_length,
     storage_key_length,
     scale_groups,
-    num_slots,
     stride_kb,
     stride_kh,
     stride_kn,
@@ -168,55 +161,26 @@ def _quantize_key_k1024_kernel(
     stride_cb,
     stride_ch,
     grouped_qk: tl.constexpr,
-    scatter_slots: tl.constexpr,
     head_dim: tl.constexpr,
-    has_key_lengths: tl.constexpr = False,  # pyright: ignore[reportArgumentType]
 ):
     """Compute one K1024 chunk's rotated mean and center/quantize its keys in one CTA."""
-    tl.static_assert(not (scatter_slots and has_key_lengths))
     chunk = tl.program_id(0).to(tl.int64)
     head = tl.program_id(1).to(tl.int64)
     batch = tl.program_id(2).to(tl.int64)
-    if scatter_slots:
-        slot = tl.load(slot_ids_ptr + chunk).to(tl.int64)
-        if (slot >= 0) & (slot < num_slots):
-            zero_chunk = tl.zeros((), dtype=tl.int64)
-            _quantize_key_k1024_body(
-                key_ptr + chunk * stride_kb + head * stride_kh,
-                output_ptr + slot * stride_ob + head * stride_oh,
-                scale_ptr + slot * stride_sb + head * stride_sh,
-                center_ptr + slot * stride_cb + head * stride_ch,
-                zero_chunk,
-                zero_chunk,
-                key_length,
-                storage_key_length,
-                scale_groups,
-                stride_kn,
-                stride_on,
-                grouped_qk=grouped_qk,
-                head_dim=head_dim,
-            )
-    else:
-        active_key_length = (
-            tl.minimum(tl.maximum(tl.load(slot_ids_ptr + batch), 0), key_length)
-            if has_key_lengths
-            else key_length
-        )
-        _quantize_key_k1024_body(
-            key_ptr + batch * stride_kb + head * stride_kh,
-            output_ptr + batch * stride_ob + head * stride_oh,
-            scale_ptr + batch * stride_sb + head * stride_sh,
-            center_ptr + batch * stride_cb + head * stride_ch,
-            chunk,
-            chunk,
-            active_key_length,
-            storage_key_length,
-            scale_groups,
-            stride_kn,
-            stride_on,
-            grouped_qk=grouped_qk,
-            head_dim=head_dim,
-        )
+    _quantize_key_k1024_body(
+        key_ptr + batch * stride_kb + head * stride_kh,
+        output_ptr + batch * stride_ob + head * stride_oh,
+        scale_ptr + batch * stride_sb + head * stride_sh,
+        center_ptr + batch * stride_cb + head * stride_ch,
+        chunk,
+        key_length,
+        storage_key_length,
+        scale_groups,
+        stride_kn,
+        stride_on,
+        grouped_qk=grouped_qk,
+        head_dim=head_dim,
+    )
 
 
 @triton.jit
@@ -226,8 +190,7 @@ def _quantize_value_k1024_body(
     scale_multiplier_base,
     log_scale_base,
     value_mean_base,
-    in_chunk,
-    out_chunk,
+    chunk,
     key_length,
     storage_key_length,
     meta_storage_length,
@@ -235,11 +198,9 @@ def _quantize_value_k1024_body(
     stride_od,
     stride_ok,
     store_log_scale: tl.constexpr,
-    scale_by_p_range: tl.constexpr,
-    tile_layout: tl.constexpr,
     head_dim: tl.constexpr,
 ):
-    chunk_start = in_chunk * _TL_CENTER_CHUNK
+    chunk_start = chunk * _TL_CENTER_CHUNK
     valid_count = tl.maximum(tl.minimum(_TL_CENTER_CHUNK, key_length - chunk_start), 0)
     active_tiles = tl.cdiv(valid_count, _TL_BLOCK_N)
     offsets_tile = tl.arange(0, _TL_BLOCK_N)
@@ -258,46 +219,32 @@ def _quantize_value_k1024_body(
 
     value_mean = value_sum / tl.maximum(valid_count, 1).to(tl.float32)
     tl.store(
-        value_mean_base + out_chunk * head_dim + offsets_d,
+        value_mean_base + chunk * head_dim + offsets_d,
         value_mean,
     )
     scale_floor = tl.max(tl.abs(value_mean), axis=0) * _VALUE_MEAN_SCALE_FLOOR
 
-    base_in_tile = in_chunk * _TL_TILES_PER_CHUNK
-    base_out_tile = out_chunk * _TL_TILES_PER_CHUNK
+    base_tile = chunk * _TL_TILES_PER_CHUNK
     for tile_idx in tl.range(0, active_tiles, disable_licm=True):  # pyright: ignore[reportGeneralTypeIssues]
-        in_tile = base_in_tile + tile_idx
-        out_tile = base_out_tile + tile_idx
-        in_rows = in_tile * _TL_BLOCK_N + offsets_tile
-        out_rows = out_tile * _TL_BLOCK_N + offsets_tile
-        valid = in_rows < key_length
+        tile = base_tile + tile_idx
+        rows = tile * _TL_BLOCK_N + offsets_tile
+        valid = rows < key_length
         values = tl.load(
-            value_base + in_rows[:, None] * stride_vn + offsets_d[None, :],
+            value_base + rows[:, None] * stride_vn + offsets_d[None, :],
             mask=valid[:, None],
             other=0.0,
         ).to(tl.float32)
         centered = tl.where(valid[:, None], values - value_mean[None, :], 0.0)
         codes, scales = quantize_value_rows(centered, scale_floor)
-        meta_mask = out_rows < meta_storage_length
-        stored_scale = scales * _P_UINT8_RANGE if scale_by_p_range else scales
-        tl.store(scale_multiplier_base + out_rows, stored_scale, mask=meta_mask)
+        meta_mask = rows < meta_storage_length
+        tl.store(scale_multiplier_base + rows, scales * _P_UINT8_RANGE, mask=meta_mask)
         if store_log_scale:
-            tl.store(log_scale_base + out_rows, tl.log2(scales), mask=meta_mask)
-        transposed = tl.trans(codes)
-        if tile_layout:
-            tl.store(
-                out_base
-                + out_tile * head_dim * _TL_BLOCK_N
-                + offsets_d[:, None] * _TL_BLOCK_N
-                + offsets_tile[None, :],
-                transposed,
-            )
-        else:
-            tl.store(
-                out_base + offsets_d[:, None] * stride_od + out_rows[None, :] * stride_ok,
-                transposed,
-                mask=(out_rows < storage_key_length)[None, :],
-            )
+            tl.store(log_scale_base + rows, tl.log2(scales), mask=meta_mask)
+        tl.store(
+            out_base + offsets_d[:, None] * stride_od + rows[None, :] * stride_ok,
+            tl.trans(codes),
+            mask=(rows < storage_key_length)[None, :],
+        )
 
 
 # Unspecializing ``stride_od`` prevents output-padding alignment from altering the
@@ -308,7 +255,6 @@ def _quantize_value_k1024_body(
         "key_length",
         "storage_key_length",
         "meta_storage_length",
-        "num_slots",
         "stride_od",
     ]
 )
@@ -318,11 +264,9 @@ def _quantize_value_k1024_kernel(
     scale_multiplier_ptr,
     log_scale_ptr,
     value_mean_ptr,
-    slot_ids_ptr,
     key_length,
     storage_key_length,
     meta_storage_length,
-    num_slots,
     stride_vb,
     stride_vh,
     stride_vn,
@@ -335,67 +279,29 @@ def _quantize_value_k1024_kernel(
     stride_cb,
     stride_ch,
     store_log_scale: tl.constexpr,
-    scale_by_p_range: tl.constexpr,
-    tile_layout: tl.constexpr,
-    scatter_slots: tl.constexpr,
     head_dim: tl.constexpr,
-    has_key_lengths: tl.constexpr = False,  # pyright: ignore[reportArgumentType]
 ):
     """Center and quantize one V1024 chunk per CTA without partial workspace."""
-    tl.static_assert(not (scatter_slots and has_key_lengths))
     chunk = tl.program_id(0).to(tl.int64)
     head = tl.program_id(1).to(tl.int64)
     batch = tl.program_id(2).to(tl.int64)
-    if scatter_slots:
-        slot = tl.load(slot_ids_ptr + chunk).to(tl.int64)
-        if (slot >= 0) & (slot < num_slots):
-            zero_chunk = tl.zeros((), dtype=tl.int64)
-            meta_offset = slot * stride_mb + head * stride_mh
-            _quantize_value_k1024_body(
-                value_ptr + chunk * stride_vb + head * stride_vh,
-                output_ptr + slot * stride_ob + head * stride_oh,
-                scale_multiplier_ptr + meta_offset,
-                log_scale_ptr + meta_offset,
-                value_mean_ptr + slot * stride_cb + head * stride_ch,
-                zero_chunk,
-                zero_chunk,
-                key_length,
-                storage_key_length,
-                meta_storage_length,
-                stride_vn,
-                stride_od,
-                stride_ok,
-                store_log_scale=store_log_scale,
-                scale_by_p_range=scale_by_p_range,
-                tile_layout=tile_layout,
-                head_dim=head_dim,
-            )
-    else:
-        meta_offset = batch * stride_mb + head * stride_mh
-        active_key_length = (
-            tl.minimum(tl.maximum(tl.load(slot_ids_ptr + batch), 0), key_length)
-            if has_key_lengths
-            else key_length
-        )
-        _quantize_value_k1024_body(
-            value_ptr + batch * stride_vb + head * stride_vh,
-            output_ptr + batch * stride_ob + head * stride_oh,
-            scale_multiplier_ptr + meta_offset,
-            log_scale_ptr + meta_offset,
-            value_mean_ptr + batch * stride_cb + head * stride_ch,
-            chunk,
-            chunk,
-            active_key_length,
-            storage_key_length,
-            meta_storage_length,
-            stride_vn,
-            stride_od,
-            stride_ok,
-            store_log_scale=store_log_scale,
-            scale_by_p_range=scale_by_p_range,
-            tile_layout=tile_layout,
-            head_dim=head_dim,
-        )
+    meta_offset = batch * stride_mb + head * stride_mh
+    _quantize_value_k1024_body(
+        value_ptr + batch * stride_vb + head * stride_vh,
+        output_ptr + batch * stride_ob + head * stride_oh,
+        scale_multiplier_ptr + meta_offset,
+        log_scale_ptr + meta_offset,
+        value_mean_ptr + batch * stride_cb + head * stride_ch,
+        chunk,
+        key_length,
+        storage_key_length,
+        meta_storage_length,
+        stride_vn,
+        stride_od,
+        stride_ok,
+        store_log_scale=store_log_scale,
+        head_dim=head_dim,
+    )
 
 
 def prepare_chunk_centered_key(
@@ -405,7 +311,6 @@ def prepare_chunk_centered_key(
     storage_key_length: int,
     scale_storage_length: int | None = None,
     out: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
-    key_lengths: torch.Tensor | None = None,
     use_amd_gluon: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Quantize K1024-centered keys and return (key_int8, key_scale, key_center)."""
@@ -456,7 +361,6 @@ def prepare_chunk_centered_key(
             key_center,
             storage_key_length=storage_key_length,
             key_strides=key_strides,
-            key_lengths=key_lengths,
         )
         return key_int8, key_scale, key_center
 
@@ -466,28 +370,15 @@ def prepare_chunk_centered_key(
             key_int8,
             key_scale,
             key_center,
-            key_int8 if key_lengths is None else key_lengths,
             key_length,
             storage_key_length,
             key_scale.shape[2],
-            0,
             *key_strides,
             grouped_qk=grouped,
-            scatter_slots=False,
             head_dim=head_dim,
-            has_key_lengths=key_lengths is not None,
             num_warps=4,
         )
     return key_int8, key_scale, key_center
-
-
-def _value_quantize_num_warps(
-    head_dim: int,
-    *,
-    tile_layout: bool,
-    has_key_lengths: bool,
-) -> int:
-    return 8 if (head_dim == 128 and tile_layout and has_key_lengths) else 4
 
 
 def prepare_chunk_centered_value(
@@ -497,10 +388,7 @@ def prepare_chunk_centered_value(
     store_log_scale: bool,
     scale_storage_length: int | None = None,
     log_scale_dtype: torch.dtype = torch.float16,
-    tile_layout: bool = False,
     pack_wmma: bool = False,
-    scale_by_p_range: bool = True,
-    key_lengths: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Quantize V1024-centered values in one pass without sequence-wide reductions."""
     if pack_wmma and store_log_scale:
@@ -508,10 +396,9 @@ def prepare_chunk_centered_value(
     batch, heads, key_length, head_dim = value.shape
     chunk_count = int(triton.cdiv(key_length, CENTER_CHUNK))
     meta_length = key_length if scale_storage_length is None else scale_storage_length
-    use_tile_layout = tile_layout or pack_wmma
     value_shape = (
         (batch, heads, storage_key_length // _BLOCK_N, head_dim, _BLOCK_N)
-        if use_tile_layout
+        if pack_wmma
         else (batch, heads, head_dim, storage_key_length)
     )
     value_int8 = torch.empty(value_shape, device=value.device, dtype=torch.int8)
@@ -529,8 +416,6 @@ def prepare_chunk_centered_value(
     if batch == 0 or heads == 0 or chunk_count == 0:
         return value_int8, value_scale_multiplier, value_log_scale, value_mean
 
-    stride_od = head_dim * _BLOCK_N if use_tile_layout else value_int8.stride(2)
-    stride_ok = 1 if use_tile_layout else value_int8.stride(3)
     value_strides = (
         0 if batch <= 1 else value.stride(0),
         0 if heads <= 1 else value.stride(1),
@@ -553,9 +438,7 @@ def prepare_chunk_centered_value(
             value_scale_multiplier,
             value_mean,
             meta_storage_length=meta_length,
-            scale_by_p_range=scale_by_p_range,
             value_strides=value_strides,
-            key_lengths=key_lengths,
         )
         return value_int8, value_scale_multiplier, value_log_scale, value_mean
 
@@ -566,25 +449,15 @@ def prepare_chunk_centered_value(
             value_scale_multiplier,
             value_log_scale,
             value_mean,
-            value_int8 if key_lengths is None else key_lengths,
             key_length,
             storage_key_length,
             meta_length,
-            0,
             *value_strides[:5],
-            stride_od,
-            stride_ok,
+            value_int8.stride(2),
+            value_int8.stride(3),
             *value_strides[5:],
             store_log_scale=store_log_scale,
-            scale_by_p_range=scale_by_p_range,
-            tile_layout=use_tile_layout,
-            scatter_slots=False,
             head_dim=head_dim,
-            has_key_lengths=key_lengths is not None,
-            num_warps=_value_quantize_num_warps(
-                head_dim,
-                tile_layout=use_tile_layout,
-                has_key_lengths=key_lengths is not None,
-            ),
+            num_warps=4,
         )
     return value_int8, value_scale_multiplier, value_log_scale, value_mean

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable
 from typing import Any, Protocol
 
 import torch
@@ -17,26 +17,29 @@ from ._lse_merge import (
     _merge_two_attention_waves_kernel,
 )
 
-_KEY_DIV16_BASE = frozenset(
+_KEY_DIV16_STRIDES = frozenset(
     {
-        "output_ptr",
-        "scale_ptr",
-        "center_ptr",
+        "stride_kb",
+        "stride_kh",
+        "stride_kn",
         "stride_ob",
         "stride_oh",
         "stride_on",
+        "stride_sh",
+        "stride_cb",
         "stride_ch",
     }
 )
-_VALUE_DIV16_BASE = frozenset(
+_VALUE_DIV16_STRIDES = frozenset(
     {
-        "output_ptr",
-        "scale_multiplier_ptr",
-        "log_scale_ptr",
-        "value_mean_ptr",
+        "stride_vb",
+        "stride_vh",
+        "stride_vn",
         "stride_ob",
         "stride_oh",
+        "stride_mb",
         "stride_mh",
+        "stride_cb",
         "stride_ch",
     }
 )
@@ -47,26 +50,20 @@ def compile_pointer_attrs(
     signature: dict[str, str],
     *,
     div16_names: frozenset[str] = frozenset(),
-    all_strides_div16: bool = False,
-    pointer_range_32: bool = True,
 ) -> dict[tuple[int, ...], list[list[object]]]:
     """Attach live pointer divisibility/range attrs and selected stride attrs."""
-    ptr_attrs: list[list[object]] = [["tt.divisibility", 16]]
-    if pointer_range_32:
-        ptr_attrs.append(["tt.pointer_range", 32])
+    ptr_attrs: list[list[object]] = [["tt.divisibility", 16], ["tt.pointer_range", 32]]
     attrs: dict[tuple[int, ...], list[list[object]]] = {}
     for idx, name in enumerate(arg_names):
         ty = signature.get(name)
         if isinstance(ty, str) and ty.startswith("*"):
             attrs[(idx,)] = list(ptr_attrs)
-        elif ty is not None and (
-            name in div16_names or (all_strides_div16 and name.startswith("stride_"))
-        ):
+        elif ty is not None and name in div16_names:
             attrs[(idx,)] = [["tt.divisibility", 16]]
     return attrs
 
 
-def validate_kv_compile_args(dtype: torch.dtype, head_dim: int) -> str:
+def validate_compile_args(dtype: torch.dtype, head_dim: int) -> str:
     """Validate offline compile dtype/head_dim and return the Triton pointer dtype stem."""
     if dtype not in (torch.float16, torch.bfloat16):
         raise ValueError(f"dtype must be float16 or bfloat16, got {dtype}")
@@ -84,27 +81,14 @@ def build_kernel_source(
     *,
     constants: dict[str, object],
     overrides: dict[str, str],
-    attrs: Mapping[tuple[int, ...], object] | None = None,
     gluon: bool = False,
     div16_names: frozenset[str] = frozenset(),
-    all_strides_div16: bool = False,
-    pointer_range_32: bool = True,
 ) -> object:
     """Construct a Triton ASTSource or GluonASTSource with i32 defaults and pointer attrs."""
     arg_names: list[str] = list(kernel.arg_names)
     sig: dict[str, str] = {name: "i32" for name in arg_names if name not in constants}
     sig.update(overrides)
-    resolved_attrs: Any = (
-        compile_pointer_attrs(
-            arg_names,
-            sig,
-            div16_names=div16_names,
-            all_strides_div16=all_strides_div16,
-            pointer_range_32=pointer_range_32,
-        )
-        if attrs is None
-        else attrs
-    )
+    resolved_attrs: Any = compile_pointer_attrs(arg_names, sig, div16_names=div16_names)
     jit_fn: Any = kernel
     if gluon:
         return GluonASTSource(jit_fn, sig, constexprs=constants, attrs=resolved_attrs)
@@ -124,14 +108,12 @@ def compile_amd_dense_quantize_kernels(
         quantization as amd_quantization,
     )
 
-    triton_dtype = validate_kv_compile_args(dtype, head_dim)
+    triton_dtype = validate_compile_args(dtype, head_dim)
     compiler = triton.compile if compile_fn is None else compile_fn
     key_source = build_kernel_source(
         amd_quantization._prepare_key_k1024_kernel,
         constants={
-            "scatter_slots": False,
             "head_dim": head_dim,
-            "has_key_lengths": False,
             "mask_heads": mask_heads,
             "aligned_16b": True,
         },
@@ -140,19 +122,14 @@ def compile_amd_dense_quantize_kernels(
             "output_ptr": "*i8",
             "scale_ptr": "*fp32",
             "center_ptr": "*fp32",
-            "slot_ids_ptr": "*i32",
         },
         gluon=True,
-        div16_names=_KEY_DIV16_BASE
-        | {"stride_cb", "stride_kb", "stride_kh", "stride_kn", "stride_sh"},
+        div16_names=_KEY_DIV16_STRIDES,
     )
     value_source = build_kernel_source(
         amd_quantization._prepare_value_k1024_kernel,
         constants={
-            "scale_by_p_range": True,
-            "scatter_slots": False,
             "head_dim": head_dim,
-            "has_key_lengths": False,
             "mask_heads": mask_heads,
             "aligned_16b": True,
         },
@@ -161,11 +138,9 @@ def compile_amd_dense_quantize_kernels(
             "output_ptr": "*i8",
             "scale_multiplier_ptr": "*fp32",
             "value_mean_ptr": "*fp32",
-            "slot_ids_ptr": "*i32",
         },
         gluon=True,
-        div16_names=_VALUE_DIV16_BASE
-        | {"stride_mb", "stride_cb", "stride_vb", "stride_vh", "stride_vn"},
+        div16_names=_VALUE_DIV16_STRIDES,
     )
     gluon_options: dict[str, object] = {
         "num_warps": 8,
@@ -185,7 +160,6 @@ def compile_merge_attention_lse_kernel(  # noqa: PLR0912
     head_dim: int = 128,
     num_waves: int = 2,
     is_contiguous: bool = True,
-    in_place_0: bool = True,
     compile_fn: Callable[[object, object, dict[str, object]], object] | None = None,
 ) -> object:
     """Offline-compile the unified 1..8-wave LSE merge kernel for ``target``."""
@@ -204,7 +178,6 @@ def compile_merge_attention_lse_kernel(  # noqa: PLR0912
         "exact_d": exact_d,
         "num_waves": num_waves,
         "is_contiguous": is_contiguous,
-        "in_place_0": in_place_0,
     }
     overrides: dict[str, str] = {
         "out_dst_ptr": f"*{triton_dtype}",

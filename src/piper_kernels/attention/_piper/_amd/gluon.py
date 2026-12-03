@@ -99,7 +99,7 @@ def _unfused_mul(a, b):
 
 
 @gluon.jit
-def _softmax_tile_from_smem(scores, block_max, scale, smem_mult, local_tile, row_active=None):
+def _softmax_tile_from_smem(scores, block_max, scale, smem_mult, local_tile):
     """Consume K64 scores in 16-column fragments while gathering V multipliers from LDS."""
     fragments = four_fragments(scores)
     row_layout: gl.constexpr = block_max.type.layout
@@ -120,12 +120,7 @@ def _softmax_tile_from_smem(scores, block_max, scale, smem_mult, local_tile, row
                 gl.fma(scores_fragment, scale_local[:, :, None], -max_local[:, :, None])
             )
         total = gl.convert_layout(gl.sum(probabilities, 2), row_layout)
-        active = None
-        if row_active is not None:
-            active = gl.convert_layout(row_active, max_local.type.layout)[:, :, None]
-        packed_fragments += (
-            pack_scaled_probabilities(probabilities, mult_local[:, None, :], active),
-        )
+        packed_fragments += (pack_scaled_probabilities(probabilities, mult_local[:, None, :]),)
         sums += (total,)
         with gl.amd.warp_pipeline_stage("softmax", priority=0):
             pass
@@ -311,9 +306,9 @@ def _dense_tile_step(
 
 
 @gluon.jit
-def _fold_safe_value_mean(numerator, chunk_denom, value_mean, chunk_has_block=None):
+def _fold_safe_value_mean(numerator, chunk_denom, value_mean):
     """Fold non-empty K1024 value means into the FP32 numerator."""
-    active = (chunk_denom > 0.0) if chunk_has_block is None else chunk_has_block
+    active = chunk_denom > 0.0
     return numerator + gl.where(
         active[:, :, None],
         (chunk_denom * 255.0)[:, :, None] * value_mean[:, None, :],
@@ -389,32 +384,20 @@ def _dense_piper_kernel(  # noqa: PLR0912, PLR0915
     wide_query_offsets: gl.constexpr,
     wide_context_offsets: gl.constexpr,
     lse_ptr=None,
-    key_lengths_ptr=None,
     stride_lb=0,
     stride_lh=0,
     store_lse: gl.constexpr = False,
-    has_key_lengths: gl.constexpr = False,
-    offset_causal_from_key_length: gl.constexpr = False,
     window_left=-1,
     window_right=-1,
 ):
     is_causal_mode: gl.constexpr = window_mode == "causal"
     is_windowed_mode: gl.constexpr = window_mode == "windowed"
-    safe_softmax: gl.constexpr = store_lse or has_key_lengths or is_windowed_mode
-    peel_boundary: gl.constexpr = (
-        (head_dim == 128)
-        and (not is_windowed_mode)
-        and (not offset_causal_from_key_length)
-        and (not has_key_lengths)
-    )
+    safe_softmax: gl.constexpr = store_lse or is_windowed_mode
+    peel_boundary: gl.constexpr = (head_dim == 128) and (not is_windowed_mode)
     head = gl.program_id(1).to(gl.int64)
     batch = gl.program_id(2).to(gl.int64)
     batch_head = batch * heads + head
     kv_batch_head = batch * (heads // query_heads_per_kv_head) + head // query_heads_per_kv_head
-    if has_key_lengths:
-        key_length = gl.minimum(gl.maximum(gl.load(key_lengths_ptr + batch), 0), key_length)
-    if offset_causal_from_key_length and window_mode != "none":
-        global_query_start = key_length - query_rows
     # Launch causal query blocks longest-prefix-first to prevent tail-wave imbalance.
     query_block = (
         (gl.num_programs(0) - 1 - gl.program_id(0)) if is_causal_mode else gl.program_id(0)

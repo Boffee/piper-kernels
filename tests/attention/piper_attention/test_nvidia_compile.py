@@ -19,9 +19,8 @@ from triton.experimental.gluon._runtime import GluonASTSource
 
 from piper_kernels._triton.mixed_int8 import _MixedInt8StageHook
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.attention._kernels.qk_quantization.int8.sage import triton as sage_q
 from piper_kernels.attention._piper import (
-    _kv_compile,
+    _compile,
     _quantization,
 )
 from piper_kernels.attention._piper._nvidia.gluon_async_copy import _dense_piper_attention_kernel
@@ -247,11 +246,7 @@ def test_nvidia_dense_store_lse_non_windowed_compile(monkeypatch, head_dim, wind
 def test_nvidia_value_preparation_accepts_runtime_head_count(architecture, head_dim):
     constants = {
         "store_log_scale": True,
-        "scale_by_p_range": True,
-        "tile_layout": False,
-        "scatter_slots": False,
         "head_dim": head_dim,
-        "has_key_lengths": False,
     }
     kernel = _quantization._quantize_value_k1024_kernel
     signature = {name: "i32" for name in kernel.arg_names if name not in constants}
@@ -261,7 +256,6 @@ def test_nvidia_value_preparation_accepts_runtime_head_count(architecture, head_
         scale_multiplier_ptr="*fp32",
         log_scale_ptr="*fp16",
         value_mean_ptr="*fp32",
-        slot_ids_ptr="*i8",
     )
     compiled = triton.compile(
         ASTSource(kernel, signature, constexprs=constants),
@@ -271,7 +265,7 @@ def test_nvidia_value_preparation_accepts_runtime_head_count(architecture, head_
     assert compiled.asm["cubin"]
 
 
-_KV_COMPILE_TARGETS = (
+_MERGE_COMPILE_TARGETS = (
     GPUTarget("cuda", 75, 32),
     GPUTarget("cuda", 80, 32),
     GPUTarget("cuda", 86, 32),
@@ -326,38 +320,7 @@ def _assert_zero_spill_kernels(
             assert int(priv_size.group(1)) == 0
 
 
-_NVIDIA_QUERY_TARGETS = (
-    GPUTarget("cuda", 80, 32),
-    GPUTarget("cuda", 86, 32),
-    GPUTarget("cuda", 89, 32),
-    GPUTarget("cuda", 120, 32),
-)
-
-
-@pytest.mark.parametrize("target", _NVIDIA_QUERY_TARGETS, ids=lambda t: f"{t.backend}-{t.arch}")
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
-@pytest.mark.parametrize("head_dim", [64, 128])
-def test_per_row_query_quantize_compile_zero_spills(
-    target: GPUTarget,
-    dtype: torch.dtype,
-    head_dim: int,
-) -> None:
-    triton_dtype = _kv_compile.validate_kv_compile_args(dtype, head_dim)
-    source = _kv_compile.build_kernel_source(
-        sage_q.quantize_query_per_thread_kernel,
-        constants={"head_dim": head_dim, "per_row": True},
-        overrides={
-            "query_ptr": f"*{triton_dtype}",
-            "output_ptr": "*i8",
-            "scale_ptr": "*fp32",
-            "softmax_scale": "fp32",
-        },
-    )
-    _, spills = compile_with_spill_stores(source, target, {"num_warps": 4})  # type: ignore[arg-type]
-    assert spills == 0
-
-
-@pytest.mark.parametrize("target", _KV_COMPILE_TARGETS, ids=lambda t: f"{t.backend}-{t.arch}")
+@pytest.mark.parametrize("target", _MERGE_COMPILE_TARGETS, ids=lambda t: f"{t.backend}-{t.arch}")
 @pytest.mark.parametrize("num_waves", [1, 2, 8])
 @pytest.mark.parametrize("is_contiguous", [True, False])
 def test_merge_attention_lse_9_target_compile_zero_spills(
@@ -369,13 +332,12 @@ def test_merge_attention_lse_9_target_compile_zero_spills(
         target,
         1,
         lambda compile_fn: (
-            _kv_compile.compile_merge_attention_lse_kernel(
+            _compile.compile_merge_attention_lse_kernel(
                 target,
                 dtype=torch.bfloat16,
                 head_dim=128 if is_contiguous else 96,
                 num_waves=num_waves,
                 is_contiguous=is_contiguous,
-                in_place_0=False,
                 compile_fn=compile_fn,
             ),
         ),

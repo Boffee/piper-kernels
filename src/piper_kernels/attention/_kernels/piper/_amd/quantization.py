@@ -87,7 +87,6 @@ _K1024_DO_NOT_SPECIALIZE = (
     "key_length",
     "storage_key_length",
     "scale_groups",
-    "num_slots",
     "heads",
     "stride_kb",
     "stride_kh",
@@ -103,7 +102,6 @@ _K1024_DO_NOT_SPECIALIZE = (
 _V1024_DO_NOT_SPECIALIZE = (
     "key_length",
     "meta_storage_length",
-    "num_slots",
     "heads",
     "stride_vb",
     "stride_vh",
@@ -456,28 +454,6 @@ def store_summary_vec(
         gl.store(output_ptr + offsets, summary)
 
 
-@gluon.jit
-def _compute_per_row_query_scales(
-    raw_abs_max,
-    sequence_first_row,
-    row_offsets,
-    logical_sequence_length,
-    scale_factor,
-    mask_rows: gl.constexpr,
-):
-    """Mask empty or zero-norm per-row query scales before INT8 division and base-2 storage."""
-    raw_div = raw_abs_max / GL_INT8_RANGE
-    row_indices = sequence_first_row + row_offsets
-    inactive = raw_div == 0.0
-    if mask_rows:
-        inactive = inactive | (row_indices >= logical_sequence_length)
-    return (
-        row_indices,
-        gl.where(inactive, 1.0, raw_div),
-        gl.where(inactive, 0.0, raw_div * scale_factor),
-    )
-
-
 @gluon.jit(do_not_specialize=PREP_COMMON_DO_NOT_SPECIALIZE)
 def _prepare_query_kernel(
     query_ptr,
@@ -499,7 +475,6 @@ def _prepare_query_kernel(
     mask_rows: gl.constexpr,
     mask_heads: gl.constexpr,
     aligned_16b: gl.constexpr,
-    per_row: gl.constexpr = False,
 ):
     """Quantize queries with signed Hadamard rotation and optional min+max summaries."""
     batch_index, tile_index, head_base, batch_head_index = resolve_vec_tile_ids(
@@ -551,45 +526,26 @@ def _prepare_query_kernel(
     sequence_first_row = tile_index_64 * GL_TILE_ROWS
 
     if head_dim == 64:
-        if per_row:
-            grouped = gl.reshape(rotated, [64, 2, 64])
-            row_max = gl.max(gl.abs(grouped), axis=2)
-            head_offsets = gl.arange(0, 2, gl.SliceLayout(0, row_max.type.layout))  # pyright: ignore[reportAttributeAccessIssue]
-            row_indices, raw_scale, stored_scale = _compute_per_row_query_scales(
-                row_max,
-                sequence_first_row,
-                gl.arange(0, 64, gl.SliceLayout(1, row_max.type.layout))[:, None],  # pyright: ignore[reportAttributeAccessIssue]
-                logical_sequence_length,
-                scale_factor,
-                mask_rows=mask_rows,
-            )
-            query_codes = gl.reshape(round_to_int8(grouped / raw_scale[:, :, None]), [64, 128])
-            scale_offsets = (batch_head_64 + head_offsets[None, :].to(gl.int64)) * (
-                storage_tiles_64 * GL_TILE_ROWS
-            ) + row_indices
-        else:
-            grouped = gl.reshape(rotated, [2, GL_QUERY_SCALE_ROWS, 2, 64])
-            raw_scale = compute_int8_scale(gl.max(gl.max(gl.abs(grouped), axis=3), axis=1))
-            group_offsets = gl.arange(0, 2, gl.SliceLayout(1, raw_scale.type.layout))
-            head_offsets = gl.arange(0, 2, gl.SliceLayout(0, raw_scale.type.layout))
-            # Standalone Q32 scale masking follows logical sequence bounds even under block_lengths.
-            raw_scale, stored_scale = mask_query_group_scales(
-                raw_scale,
-                group_offsets,
-                sequence_first_row,
-                logical_sequence_length,
-                GL_TILE_ROWS,
-                scale_factor,
-                mask_rows=mask_rows,
-                mask_block_lengths=False,
-                two_heads=True,
-            )
-            query_codes = gl.reshape(
-                round_to_int8(grouped / raw_scale[:, None, :, None]), [64, 128]
-            )
-            scale_offsets = (batch_head_64 + head_offsets[None, :].to(gl.int64)) * (
-                storage_tiles_64 * 2
-            ) + (tile_index_64 * 2 + group_offsets[:, None])
+        grouped = gl.reshape(rotated, [2, GL_QUERY_SCALE_ROWS, 2, 64])
+        raw_scale = compute_int8_scale(gl.max(gl.max(gl.abs(grouped), axis=3), axis=1))
+        group_offsets = gl.arange(0, 2, gl.SliceLayout(1, raw_scale.type.layout))
+        head_offsets = gl.arange(0, 2, gl.SliceLayout(0, raw_scale.type.layout))
+        # Standalone Q32 scale masking follows logical sequence bounds even under block_lengths.
+        raw_scale, stored_scale = mask_query_group_scales(
+            raw_scale,
+            group_offsets,
+            sequence_first_row,
+            logical_sequence_length,
+            GL_TILE_ROWS,
+            scale_factor,
+            mask_rows=mask_rows,
+            mask_block_lengths=False,
+            two_heads=True,
+        )
+        query_codes = gl.reshape(round_to_int8(grouped / raw_scale[:, None, :, None]), [64, 128])
+        scale_offsets = (batch_head_64 + head_offsets[None, :].to(gl.int64)) * (
+            storage_tiles_64 * 2
+        ) + (tile_index_64 * 2 + group_offsets[:, None])
         if mask_heads:
             gl.store(
                 query_scale_ptr + scale_offsets,
@@ -599,37 +555,22 @@ def _prepare_query_kernel(
         else:
             gl.store(query_scale_ptr + scale_offsets, stored_scale)
     else:
-        if per_row:
-            row_max = gl.max(gl.abs(rotated), axis=1)
-            row_indices, raw_scale, stored_scale = _compute_per_row_query_scales(
-                row_max,
-                sequence_first_row,
-                gl.arange(0, 64, row_max.type.layout),  # pyright: ignore[reportAttributeAccessIssue]
-                logical_sequence_length,
-                scale_factor,
-                mask_rows=mask_rows,
-            )
-            query_codes = round_to_int8(rotated / raw_scale[:, None])
-            scale_offsets = batch_head_64 * (storage_tiles_64 * GL_TILE_ROWS) + row_indices
-        else:
-            grouped = gl.reshape(rotated, [2, GL_QUERY_SCALE_ROWS, 128])
-            raw_scale = compute_int8_scale(gl.max(gl.max(gl.abs(grouped), axis=2), axis=1))
-            group_offsets = gl.arange(0, 2, raw_scale.type.layout)
-            raw_scale, stored_scale = mask_query_group_scales(
-                raw_scale,
-                group_offsets,
-                sequence_first_row,
-                logical_sequence_length,
-                GL_TILE_ROWS,
-                scale_factor,
-                mask_rows=mask_rows,
-                mask_block_lengths=False,
-                two_heads=False,
-            )
-            query_codes = gl.reshape(round_to_int8(grouped / raw_scale[:, None, None]), [64, 128])
-            scale_offsets = batch_head_64 * (storage_tiles_64 * 2) + (
-                tile_index_64 * 2 + group_offsets
-            )
+        grouped = gl.reshape(rotated, [2, GL_QUERY_SCALE_ROWS, 128])
+        raw_scale = compute_int8_scale(gl.max(gl.max(gl.abs(grouped), axis=2), axis=1))
+        group_offsets = gl.arange(0, 2, raw_scale.type.layout)
+        raw_scale, stored_scale = mask_query_group_scales(
+            raw_scale,
+            group_offsets,
+            sequence_first_row,
+            logical_sequence_length,
+            GL_TILE_ROWS,
+            scale_factor,
+            mask_rows=mask_rows,
+            mask_block_lengths=False,
+            two_heads=False,
+        )
+        query_codes = gl.reshape(round_to_int8(grouped / raw_scale[:, None, None]), [64, 128])
+        scale_offsets = batch_head_64 * (storage_tiles_64 * 2) + (tile_index_64 * 2 + group_offsets)
         gl.store(query_scale_ptr + scale_offsets, stored_scale)
 
     store_head_major_vec(
@@ -650,7 +591,6 @@ def prepare_query(
     scale: float,
     *,
     storage_sequence_length: int,
-    per_row: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Quantize queries with signed Hadamard rotation into padded head-major storage."""
     batch, heads, logical_sequence_length, head_dim = query.shape
@@ -661,7 +601,7 @@ def prepare_query(
         dtype=torch.int8,
     )
     query_scale = torch.empty(
-        (batch, heads, storage_sequence_length if per_row else storage_tiles * 2),
+        (batch, heads, storage_tiles * 2),
         device=query.device,
         dtype=torch.float32,
     )
@@ -695,7 +635,6 @@ def prepare_query(
             logical_sequence_length != storage_sequence_length,
             head_dim == 64 and (heads % 2 != 0),
             is_aligned_16b(query),
-            per_row=per_row,
             num_warps=8,
             num_stages=1,
             llvm_fn_attrs=PREP_LLVM_FN_ATTRS,
@@ -714,13 +653,12 @@ def _store_chunk_summary_vec(
     head_base,
     heads,
     head_dim: gl.constexpr,
-    scatter_slots: gl.constexpr,
     mask_heads: gl.constexpr,
 ):
     """Store one ``[128]`` FP32 K/V chunk summary into strided chunk storage."""
     columns = gl.arange(0, 128, summary.type.layout)
     outer_base = out_outer * stride_cb.to(gl.int64)
-    chunk_offset = 0 if scatter_slots else out_chunk.to(gl.int64) * head_dim
+    chunk_offset = out_chunk.to(gl.int64) * head_dim
     if head_dim == 64:
         local_head = columns // 64
         head_index = (head_base + local_head).to(gl.int64)
@@ -741,17 +679,16 @@ def _accumulate_chunk_mean_vec(
     input_ptr,
     in_outer,
     head_base,
-    in_tile_base,
+    tile_base,
     full_tiles,
     has_partial_tile,
     stride_b,
     stride_h,
     stride_n,
-    active_key_length,
+    key_length,
     valid_count,
     heads,
     head_dim: gl.constexpr,
-    scatter_slots: gl.constexpr,
     mask_heads: gl.constexpr,
     aligned_16b: gl.constexpr,
 ):
@@ -760,17 +697,16 @@ def _accumulate_chunk_mean_vec(
     inv_count = 1.0 / gl.maximum(valid_count, 1).to(gl.float32)
     mean_acc = gl.zeros([64, 128], gl.float32, VEC_TILE_LAYOUT)
     for tile in range(full_tiles):
-        tile_index = tile if scatter_slots else in_tile_base + tile
         values, _row_valid = load_tile_vec(
             input_ptr,
             in_outer,
             head_base,
-            tile_index,
+            tile_base + tile,
             stride_b,
             stride_h,
             stride_n,
             input_ptr,
-            active_key_length,
+            key_length,
             heads,
             head_dim,
             False,
@@ -779,18 +715,17 @@ def _accumulate_chunk_mean_vec(
             aligned_16b,
         )
         mean_acc = gl.fma(values, inv_count, mean_acc)
-    if (not scatter_slots) and has_partial_tile:
-        partial_index = in_tile_base + full_tiles
+    if has_partial_tile:
         values, _row_valid = load_tile_vec(
             input_ptr,
             in_outer,
             head_base,
-            partial_index,
+            tile_base + full_tiles,
             stride_b,
             stride_h,
             stride_n,
             input_ptr,
-            active_key_length,
+            key_length,
             heads,
             head_dim,
             False,
@@ -809,11 +744,10 @@ def _quantize_key_k1024_tile(
     output_ptr,
     scale_ptr,
     mean_bcast,
-    in_outer,
-    out_outer,
+    batch,
+    batch_64,
     head_base,
-    in_tile,
-    out_tile,
+    tile_index,
     stride_kb,
     stride_kh,
     stride_kn,
@@ -822,12 +756,11 @@ def _quantize_key_k1024_tile(
     stride_on,
     stride_sb,
     stride_sh,
-    active_key_length,
+    key_length,
     storage_key_length,
     scale_groups,
     heads,
     head_dim: gl.constexpr,
-    scatter_slots: gl.constexpr,
     mask_rows: gl.constexpr,
     mask_heads: gl.constexpr,
     aligned_16b: gl.constexpr,
@@ -835,14 +768,14 @@ def _quantize_key_k1024_tile(
     """Center, rotate, quantize, and store one ``[64, 128]`` K64 tile."""
     values, row_valid = load_tile_vec(
         key_ptr,
-        in_outer,
+        batch,
         head_base,
-        in_tile,
+        tile_index,
         stride_kb,
         stride_kh,
         stride_kn,
         key_ptr,
-        active_key_length,
+        key_length,
         heads,
         head_dim,
         False,
@@ -856,15 +789,15 @@ def _quantize_key_k1024_tile(
         centered = gl.where(row_mask[:, None], centered, 0.0)
     rotated = apply_signed_hadamard_vec(centered, head_dim)
 
-    out_tile_64 = out_tile.to(gl.int64)
-    scale_base = out_outer * stride_sb.to(gl.int64) + out_tile_64
+    tile_64 = tile_index.to(gl.int64)
+    scale_base = batch_64 * stride_sb.to(gl.int64) + tile_64
     if head_dim == 64:
         rotated_heads = gl.reshape(rotated, [64, 2, 64])
         key_scale = compute_int8_scale(gl.max(gl.max(gl.abs(rotated_heads), axis=2), axis=0))
         key_codes = gl.reshape(round_to_int8(rotated_heads / key_scale[None, :, None]), [64, 128])
         scale_heads = gl.arange(0, 2, key_scale.type.layout)
         scale_offsets = scale_base + (head_base + scale_heads).to(gl.int64) * stride_sh.to(gl.int64)
-        if scatter_slots or (out_tile_64 < scale_groups.to(gl.int64)):
+        if tile_64 < scale_groups.to(gl.int64):
             if mask_heads:
                 gl.store(
                     scale_ptr + scale_offsets,
@@ -877,14 +810,14 @@ def _quantize_key_k1024_tile(
         key_scale = compute_int8_scale(gl.max(gl.max(gl.abs(rotated), axis=1), axis=0))
         key_codes = round_to_int8(rotated / key_scale)
         scale_offset = scale_base + head_base.to(gl.int64) * stride_sh.to(gl.int64)
-        if scatter_slots or (out_tile_64 < scale_groups.to(gl.int64)):
+        if tile_64 < scale_groups.to(gl.int64):
             gl.store(scale_ptr + scale_offset, key_scale)
 
     layout: gl.constexpr = key_codes.type.layout
     rows_local = gl.arange(0, 64, gl.SliceLayout(1, layout))
     columns = gl.arange(0, 128, gl.SliceLayout(0, layout))
-    out_rows = out_tile_64 * GL_TILE_ROWS + rows_local
-    out_base = out_outer * stride_ob.to(gl.int64) + out_rows[:, None] * stride_on.to(gl.int64)
+    out_rows = tile_64 * GL_TILE_ROWS + rows_local
+    out_base = batch_64 * stride_ob.to(gl.int64) + out_rows[:, None] * stride_on.to(gl.int64)
     if head_dim == 64:
         local_head = columns // 64
         out_offsets = (
@@ -974,11 +907,10 @@ def _quantize_value_k1024_tile(
     scale_multiplier_ptr,
     mean_bcast,
     scale_floor,
-    in_outer,
-    out_outer,
+    batch,
+    batch_64,
     head_base,
-    in_tile,
-    out_tile,
+    tile_index,
     stride_vb,
     stride_vh,
     stride_vn,
@@ -986,11 +918,9 @@ def _quantize_value_k1024_tile(
     stride_oh,
     stride_mb,
     stride_mh,
-    active_key_length,
+    key_length,
     meta_storage_length,
     heads,
-    scale_by_p_range: gl.constexpr,
-    scatter_slots: gl.constexpr,
     head_dim: gl.constexpr,
     mask_rows: gl.constexpr,
     mask_heads: gl.constexpr,
@@ -999,14 +929,14 @@ def _quantize_value_k1024_tile(
     """Center, quantize, and pack one ``[64, 128]`` V64 tile into AMD-WMMA layout."""
     values, row_valid = load_tile_vec(
         value_ptr,
-        in_outer,
+        batch,
         head_base,
-        in_tile,
+        tile_index,
         stride_vb,
         stride_vh,
         stride_vn,
         value_ptr,
-        active_key_length,
+        key_length,
         heads,
         head_dim,
         False,
@@ -1019,8 +949,8 @@ def _quantize_value_k1024_tile(
         row_mask = gl.convert_layout(row_valid, gl.SliceLayout(1, centered.type.layout))
         centered = gl.where(row_mask[:, None], centered, 0.0)
 
-    out_tile_64 = out_tile.to(gl.int64)
-    meta_base = out_outer * stride_mb.to(gl.int64) + out_tile_64 * GL_TILE_ROWS
+    tile_64 = tile_index.to(gl.int64)
+    meta_base = batch_64 * stride_mb.to(gl.int64) + tile_64 * GL_TILE_ROWS
     if head_dim == 64:
         centered_heads = gl.reshape(centered, [64, 2, 64])
         residual_scale = compute_int8_scale(gl.max(gl.abs(centered_heads), axis=2))
@@ -1030,15 +960,15 @@ def _quantize_value_k1024_tile(
         scale_layout: gl.constexpr = value_scale.type.layout
         meta_rows = gl.arange(0, 64, gl.SliceLayout(1, scale_layout))
         scale_heads = gl.arange(0, 2, gl.SliceLayout(0, scale_layout))
-        out_rows = out_tile_64 * GL_TILE_ROWS + meta_rows
+        out_rows = tile_64 * GL_TILE_ROWS + meta_rows
         scale_offsets = (
             meta_base
             + (head_base + scale_heads[None, :]).to(gl.int64) * stride_mh.to(gl.int64)
             + meta_rows[:, None]
         )
-        stored_scale = value_scale * GL_P_UINT8_RANGE if scale_by_p_range else value_scale
+        stored_scale = value_scale * GL_P_UINT8_RANGE
         head_valid = (head_base + scale_heads) < heads
-        if (not scatter_slots) and mask_rows:
+        if mask_rows:
             row_meta_mask = out_rows < meta_storage_length.to(gl.int64)
             meta_mask = (
                 row_meta_mask[:, None] & head_valid[None, :]
@@ -1055,10 +985,10 @@ def _quantize_value_k1024_tile(
         value_scale = gl.maximum(residual_scale, scale_floor)
         value_codes = round_to_int8(centered / value_scale[:, None])
         meta_rows = gl.arange(0, 64, value_scale.type.layout)
-        out_rows = out_tile_64 * GL_TILE_ROWS + meta_rows
+        out_rows = tile_64 * GL_TILE_ROWS + meta_rows
         scale_offsets = meta_base + head_base.to(gl.int64) * stride_mh.to(gl.int64) + meta_rows
-        stored_scale = value_scale * GL_P_UINT8_RANGE if scale_by_p_range else value_scale
-        if (not scatter_slots) and mask_rows:
+        stored_scale = value_scale * GL_P_UINT8_RANGE
+        if mask_rows:
             gl.store(
                 scale_multiplier_ptr + scale_offsets,
                 stored_scale,
@@ -1070,9 +1000,9 @@ def _quantize_value_k1024_tile(
     _store_value_wmma_tile(
         output_ptr,
         value_codes,
-        out_outer,
+        batch_64,
         head_base,
-        out_tile_64,
+        tile_64,
         stride_ob,
         stride_oh,
         heads,
@@ -1083,28 +1013,17 @@ def _quantize_value_k1024_tile(
 
 
 @gluon.jit
-def _resolve_chunk_bounds(
-    slot_ids_ptr,
-    batch,
-    chunk,
-    key_length,
-    has_key_lengths: gl.constexpr,
-):
-    """Resolve active length, valid token count, and tile range for a dense/tail chunk."""
-    active_key_length = (
-        gl.minimum(gl.maximum(gl.load(slot_ids_ptr + batch), 0), key_length)
-        if has_key_lengths
-        else key_length
-    )
+def _resolve_chunk_bounds(chunk, key_length):
+    """Resolve valid token count and tile range for a dense K1024/V1024 chunk."""
     chunk_start = chunk.to(gl.int64) * GL_CENTER_CHUNK
     valid_count = gl.maximum(
-        gl.minimum(GL_CENTER_CHUNK, active_key_length.to(gl.int64) - chunk_start),
+        gl.minimum(GL_CENTER_CHUNK, key_length.to(gl.int64) - chunk_start),
         0,
     ).to(gl.int32)
     full_tiles = valid_count // GL_TILE_ROWS
     has_partial_tile = (valid_count % GL_TILE_ROWS) != 0
     tile_base = chunk.to(gl.int64) * GL_TILES_PER_CHUNK
-    return active_key_length, valid_count, full_tiles, has_partial_tile, tile_base
+    return valid_count, full_tiles, has_partial_tile, tile_base
 
 
 @gluon.jit(do_not_specialize=_K1024_DO_NOT_SPECIALIZE)
@@ -1113,11 +1032,9 @@ def _prepare_key_k1024_kernel(
     output_ptr,
     scale_ptr,
     center_ptr,
-    slot_ids_ptr,
     key_length,
     storage_key_length,
     scale_groups,
-    num_slots,
     stride_kb,
     stride_kh,
     stride_kn,
@@ -1129,142 +1046,110 @@ def _prepare_key_k1024_kernel(
     stride_cb,
     stride_ch,
     heads,
-    scatter_slots: gl.constexpr,
     head_dim: gl.constexpr,
-    has_key_lengths: gl.constexpr,
     mask_heads: gl.constexpr,
     aligned_16b: gl.constexpr,
 ):
     """Center per K1024 chunk, rotate with signed Hadamard, and store K64 INT8 keys on RDNA4."""
-    gl.static_assert(not (scatter_slots and has_key_lengths))
     chunk = gl.program_id(0)
     column_block = gl.program_id(1)
     batch = gl.program_id(2)
+    batch_64 = batch.to(gl.int64)
     heads_per_program: gl.constexpr = 128 // head_dim
     head_base = column_block * heads_per_program
+    valid_count, full_tiles, has_partial_tile, tile_base = _resolve_chunk_bounds(chunk, key_length)
 
-    if scatter_slots:
-        slot = gl.load(slot_ids_ptr + chunk)
-        active_chunk = (slot >= 0) & (slot < num_slots)
-        in_outer = chunk
-        out_outer = slot.to(gl.int64)
-        active_key_length = GL_CENTER_CHUNK
-        valid_count = GL_CENTER_CHUNK
-        full_tiles = GL_TILES_PER_CHUNK
-        has_partial_tile = False
-        in_tile_base = 0
-        out_tile_base = 0
-    else:
-        active_chunk = True
-        in_outer = batch
-        out_outer = batch.to(gl.int64)
-        active_key_length, valid_count, full_tiles, has_partial_tile, in_tile_base = (
-            _resolve_chunk_bounds(slot_ids_ptr, batch, chunk, key_length, has_key_lengths)
-        )
-        out_tile_base = in_tile_base
+    _key_mean, mean_bcast = _accumulate_chunk_mean_vec(
+        key_ptr,
+        batch,
+        head_base,
+        tile_base,
+        full_tiles,
+        has_partial_tile,
+        stride_kb,
+        stride_kh,
+        stride_kn,
+        key_length,
+        valid_count,
+        heads,
+        head_dim,
+        mask_heads,
+        aligned_16b,
+    )
+    # Rotate row 0 only before reducing across warps to avoid 64x overflow on 2^124 inputs.
+    mean_tile = gl.zeros([64, 128], gl.float32, VEC_TILE_LAYOUT) + mean_bcast[None, :]
+    rotated_mean_tile = apply_signed_hadamard_vec(mean_tile, head_dim)
+    rows_local = gl.arange(0, 64, gl.SliceLayout(1, VEC_TILE_LAYOUT))
+    rotated_mean = reduce_column_mean_vec(
+        gl.where((rows_local == 0)[:, None], rotated_mean_tile, 0.0), 1.0
+    )
+    _store_chunk_summary_vec(
+        center_ptr,
+        rotated_mean,
+        batch_64,
+        chunk,
+        stride_cb,
+        stride_ch,
+        head_base,
+        heads,
+        head_dim,
+        mask_heads,
+    )
 
-    if active_chunk:
-        _key_mean, mean_bcast = _accumulate_chunk_mean_vec(
+    for tile in range(full_tiles):
+        _quantize_key_k1024_tile(
             key_ptr,
-            in_outer,
+            output_ptr,
+            scale_ptr,
+            mean_bcast,
+            batch,
+            batch_64,
             head_base,
-            in_tile_base,
-            full_tiles,
-            has_partial_tile,
+            tile_base + tile,
             stride_kb,
             stride_kh,
             stride_kn,
-            active_key_length,
-            valid_count,
+            stride_ob,
+            stride_oh,
+            stride_on,
+            stride_sb,
+            stride_sh,
+            key_length,
+            storage_key_length,
+            scale_groups,
             heads,
             head_dim,
-            scatter_slots,
+            False,
             mask_heads,
             aligned_16b,
         )
-        # Rotate row 0 only before reducing across warps to avoid 64x overflow on 2^124 inputs.
-        mean_tile = gl.zeros([64, 128], gl.float32, VEC_TILE_LAYOUT) + mean_bcast[None, :]
-        rotated_mean_tile = apply_signed_hadamard_vec(mean_tile, head_dim)
-        rows_local = gl.arange(0, 64, gl.SliceLayout(1, VEC_TILE_LAYOUT))
-        rotated_mean = reduce_column_mean_vec(
-            gl.where((rows_local == 0)[:, None], rotated_mean_tile, 0.0), 1.0
-        )
-        _store_chunk_summary_vec(
-            center_ptr,
-            rotated_mean,
-            out_outer,
-            chunk,
-            stride_cb,
-            stride_ch,
+    if has_partial_tile:
+        _quantize_key_k1024_tile(
+            key_ptr,
+            output_ptr,
+            scale_ptr,
+            mean_bcast,
+            batch,
+            batch_64,
             head_base,
+            tile_base + full_tiles,
+            stride_kb,
+            stride_kh,
+            stride_kn,
+            stride_ob,
+            stride_oh,
+            stride_on,
+            stride_sb,
+            stride_sh,
+            key_length,
+            storage_key_length,
+            scale_groups,
             heads,
             head_dim,
-            scatter_slots,
+            True,
             mask_heads,
+            aligned_16b,
         )
-
-        for tile in range(full_tiles):
-            in_tile = tile if scatter_slots else in_tile_base + tile
-            out_tile = tile if scatter_slots else out_tile_base + tile
-            _quantize_key_k1024_tile(
-                key_ptr,
-                output_ptr,
-                scale_ptr,
-                mean_bcast,
-                in_outer,
-                out_outer,
-                head_base,
-                in_tile,
-                out_tile,
-                stride_kb,
-                stride_kh,
-                stride_kn,
-                stride_ob,
-                stride_oh,
-                stride_on,
-                stride_sb,
-                stride_sh,
-                active_key_length,
-                storage_key_length,
-                scale_groups,
-                heads,
-                head_dim,
-                scatter_slots,
-                False,
-                mask_heads,
-                aligned_16b,
-            )
-        if (not scatter_slots) and has_partial_tile:
-            in_tile = in_tile_base + full_tiles
-            out_tile = out_tile_base + full_tiles
-            _quantize_key_k1024_tile(
-                key_ptr,
-                output_ptr,
-                scale_ptr,
-                mean_bcast,
-                in_outer,
-                out_outer,
-                head_base,
-                in_tile,
-                out_tile,
-                stride_kb,
-                stride_kh,
-                stride_kn,
-                stride_ob,
-                stride_oh,
-                stride_on,
-                stride_sb,
-                stride_sh,
-                active_key_length,
-                storage_key_length,
-                scale_groups,
-                heads,
-                head_dim,
-                scatter_slots,
-                True,
-                mask_heads,
-                aligned_16b,
-            )
 
 
 @gluon.jit(do_not_specialize=_V1024_DO_NOT_SPECIALIZE)
@@ -1273,10 +1158,8 @@ def _prepare_value_k1024_kernel(
     output_ptr,
     scale_multiplier_ptr,
     value_mean_ptr,
-    slot_ids_ptr,
     key_length,
     meta_storage_length,
-    num_slots,
     stride_vb,
     stride_vh,
     stride_vn,
@@ -1287,142 +1170,107 @@ def _prepare_value_k1024_kernel(
     stride_cb,
     stride_ch,
     heads,
-    scale_by_p_range: gl.constexpr,
-    scatter_slots: gl.constexpr,
     head_dim: gl.constexpr,
-    has_key_lengths: gl.constexpr,
     mask_heads: gl.constexpr,
     aligned_16b: gl.constexpr,
 ):
     """Center per V1024 chunk and quantize into packed AMD-WMMA V storage on RDNA4."""
-    gl.static_assert(not (scatter_slots and has_key_lengths))
     chunk = gl.program_id(0)
     column_block = gl.program_id(1)
     batch = gl.program_id(2)
+    batch_64 = batch.to(gl.int64)
     heads_per_program: gl.constexpr = 128 // head_dim
     head_base = column_block * heads_per_program
+    valid_count, full_tiles, has_partial_tile, tile_base = _resolve_chunk_bounds(chunk, key_length)
 
-    if scatter_slots:
-        slot = gl.load(slot_ids_ptr + chunk)
-        active_chunk = (slot >= 0) & (slot < num_slots)
-        in_outer = chunk
-        out_outer = slot.to(gl.int64)
-        active_key_length = GL_CENTER_CHUNK
-        valid_count = GL_CENTER_CHUNK
-        full_tiles = GL_TILES_PER_CHUNK
-        has_partial_tile = False
-        in_tile_base = 0
-        out_tile_base = 0
-    else:
-        active_chunk = True
-        in_outer = batch
-        out_outer = batch.to(gl.int64)
-        active_key_length, valid_count, full_tiles, has_partial_tile, in_tile_base = (
-            _resolve_chunk_bounds(slot_ids_ptr, batch, chunk, key_length, has_key_lengths)
+    value_mean, mean_bcast = _accumulate_chunk_mean_vec(
+        value_ptr,
+        batch,
+        head_base,
+        tile_base,
+        full_tiles,
+        has_partial_tile,
+        stride_vb,
+        stride_vh,
+        stride_vn,
+        key_length,
+        valid_count,
+        heads,
+        head_dim,
+        mask_heads,
+        aligned_16b,
+    )
+    _store_chunk_summary_vec(
+        value_mean_ptr,
+        value_mean,
+        batch_64,
+        chunk,
+        stride_cb,
+        stride_ch,
+        head_base,
+        heads,
+        head_dim,
+        mask_heads,
+    )
+    if head_dim == 64:
+        scale_floor = (
+            gl.max(gl.abs(gl.reshape(mean_bcast, [2, 64])), axis=1) * GL_VALUE_MEAN_SCALE_FLOOR
         )
-        out_tile_base = in_tile_base
+    else:
+        scale_floor = gl.max(gl.abs(mean_bcast), axis=0) * GL_VALUE_MEAN_SCALE_FLOOR
 
-    if active_chunk:
-        value_mean, mean_bcast = _accumulate_chunk_mean_vec(
+    for tile in range(full_tiles):
+        _quantize_value_k1024_tile(
             value_ptr,
-            in_outer,
+            output_ptr,
+            scale_multiplier_ptr,
+            mean_bcast,
+            scale_floor,
+            batch,
+            batch_64,
             head_base,
-            in_tile_base,
-            full_tiles,
-            has_partial_tile,
+            tile_base + tile,
             stride_vb,
             stride_vh,
             stride_vn,
-            active_key_length,
-            valid_count,
+            stride_ob,
+            stride_oh,
+            stride_mb,
+            stride_mh,
+            key_length,
+            meta_storage_length,
             heads,
             head_dim,
-            scatter_slots,
+            False,
             mask_heads,
             aligned_16b,
         )
-        _store_chunk_summary_vec(
-            value_mean_ptr,
-            value_mean,
-            out_outer,
-            chunk,
-            stride_cb,
-            stride_ch,
+    if has_partial_tile:
+        _quantize_value_k1024_tile(
+            value_ptr,
+            output_ptr,
+            scale_multiplier_ptr,
+            mean_bcast,
+            scale_floor,
+            batch,
+            batch_64,
             head_base,
+            tile_base + full_tiles,
+            stride_vb,
+            stride_vh,
+            stride_vn,
+            stride_ob,
+            stride_oh,
+            stride_mb,
+            stride_mh,
+            key_length,
+            meta_storage_length,
             heads,
             head_dim,
-            scatter_slots,
+            True,
             mask_heads,
+            aligned_16b,
         )
-        if head_dim == 64:
-            scale_floor = (
-                gl.max(gl.abs(gl.reshape(mean_bcast, [2, 64])), axis=1) * GL_VALUE_MEAN_SCALE_FLOOR
-            )
-        else:
-            scale_floor = gl.max(gl.abs(mean_bcast), axis=0) * GL_VALUE_MEAN_SCALE_FLOOR
-
-        for tile in range(full_tiles):
-            in_tile = tile if scatter_slots else in_tile_base + tile
-            out_tile = tile if scatter_slots else out_tile_base + tile
-            _quantize_value_k1024_tile(
-                value_ptr,
-                output_ptr,
-                scale_multiplier_ptr,
-                mean_bcast,
-                scale_floor,
-                in_outer,
-                out_outer,
-                head_base,
-                in_tile,
-                out_tile,
-                stride_vb,
-                stride_vh,
-                stride_vn,
-                stride_ob,
-                stride_oh,
-                stride_mb,
-                stride_mh,
-                active_key_length,
-                meta_storage_length,
-                heads,
-                scale_by_p_range,
-                scatter_slots,
-                head_dim,
-                False,
-                mask_heads,
-                aligned_16b,
-            )
-        if (not scatter_slots) and has_partial_tile:
-            in_tile = in_tile_base + full_tiles
-            out_tile = out_tile_base + full_tiles
-            _quantize_value_k1024_tile(
-                value_ptr,
-                output_ptr,
-                scale_multiplier_ptr,
-                mean_bcast,
-                scale_floor,
-                in_outer,
-                out_outer,
-                head_base,
-                in_tile,
-                out_tile,
-                stride_vb,
-                stride_vh,
-                stride_vn,
-                stride_ob,
-                stride_oh,
-                stride_mb,
-                stride_mh,
-                active_key_length,
-                meta_storage_length,
-                heads,
-                scale_by_p_range,
-                scatter_slots,
-                head_dim,
-                True,
-                mask_heads,
-                aligned_16b,
-            )
 
 
 def launch_prepare_key_k1024(
@@ -1433,7 +1281,6 @@ def launch_prepare_key_k1024(
     *,
     storage_key_length: int,
     key_strides: tuple[int, ...],
-    key_lengths: torch.Tensor | None = None,
 ) -> None:
     """Launch RDNA4 Gluon K1024-centered key quantization from normalized strides."""
     batch, heads, key_length, head_dim = key.shape
@@ -1455,16 +1302,12 @@ def launch_prepare_key_k1024(
             key_int8,
             key_scale,
             key_center,
-            key_int8 if key_lengths is None else key_lengths,
             key_length,
             storage_key_length,
             key_scale.shape[2],
-            0,
             *key_strides,
             heads,
-            scatter_slots=False,
             head_dim=head_dim,
-            has_key_lengths=key_lengths is not None,
             mask_heads=head_dim == 64 and (heads % 2 != 0),
             aligned_16b=aligned,
             num_warps=8,
@@ -1480,9 +1323,7 @@ def launch_prepare_value_k1024(
     value_mean: torch.Tensor,
     *,
     meta_storage_length: int,
-    scale_by_p_range: bool,
     value_strides: tuple[int, ...],
-    key_lengths: torch.Tensor | None = None,
 ) -> None:
     """Launch RDNA4 Gluon V1024-centered WMMA value quantization from normalized strides."""
     batch, heads, key_length, head_dim = value.shape
@@ -1503,16 +1344,11 @@ def launch_prepare_value_k1024(
             value_int8,
             value_scale_multiplier,
             value_mean,
-            value_int8 if key_lengths is None else key_lengths,
             key_length,
             meta_storage_length,
-            0,
             *value_strides,
             heads,
-            scale_by_p_range=scale_by_p_range,
-            scatter_slots=False,
             head_dim=head_dim,
-            has_key_lengths=key_lengths is not None,
             mask_heads=head_dim == 64 and (heads % 2 != 0),
             aligned_16b=aligned,
             num_warps=8,

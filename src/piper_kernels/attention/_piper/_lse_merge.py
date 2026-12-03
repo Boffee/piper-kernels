@@ -68,16 +68,14 @@ def _reduce_wave_lse(
     has_any,
     max_l,
     is_contiguous: tl.constexpr,
-    allow_pos_inf: tl.constexpr,
 ):
     lse = _load_wave_lse(lse_ptr, row, idx, sl, is_contiguous)
-    pos_inf = lse == float("inf")
-    is_nan = (lse != lse) | (tl.full((), False, dtype=tl.int1) if allow_pos_inf else pos_inf)
+    is_nan = (lse != lse) | (lse == float("inf"))
     valid = (lse != -float("inf")) & (~is_nan)
     has_nan = has_nan | is_nan
     has_any = has_any | valid
-    max_l = tl.maximum(max_l, tl.where(valid & (~pos_inf), lse, -float("inf")))
-    return lse, valid, pos_inf, has_nan, has_any, max_l
+    max_l = tl.maximum(max_l, tl.where(valid, lse, -float("inf")))
+    return lse, valid, has_nan, has_any, max_l
 
 
 @triton.jit
@@ -260,8 +258,6 @@ def _merge_two_attention_waves_kernel(  # noqa: PLR0912, PLR0915
     exact_d: tl.constexpr,
     num_waves: tl.constexpr,
     is_contiguous: tl.constexpr,
-    in_place_0: tl.constexpr,
-    single_pos_inf_wins: tl.constexpr = False,
 ):
     """Merge 1..8 attention waves and natural-log LSE values into ``(out_dst, lse_dst)``."""
     row = tl.program_id(0).to(tl.int64)
@@ -325,10 +321,8 @@ def _merge_two_attention_waves_kernel(  # noqa: PLR0912, PLR0915
 
     l_vals = ()
     v_vals = ()
-    pos_inf_vals = ()
-    allow_pos_inf: tl.constexpr = single_pos_inf_wins and (num_waves == 2)
     for w in tl.static_range(num_waves):
-        l_w, v_w, pos_inf_w, has_nan, has_any, max_l = _reduce_wave_lse(
+        l_w, v_w, has_nan, has_any, max_l = _reduce_wave_lse(
             wave_lses[w],
             row,
             idx,
@@ -337,95 +331,87 @@ def _merge_two_attention_waves_kernel(  # noqa: PLR0912, PLR0915
             has_any,
             max_l,
             is_contiguous,
-            allow_pos_inf,
         )
         l_vals += (l_w,)
         v_vals += (v_w,)
-        pos_inf_vals += (pos_inf_w,)
 
-    if allow_pos_inf:
-        has_nan = has_nan | (pos_inf_vals[0] & pos_inf_vals[1])
-        two_a_wins = (v_vals[0] & (~v_vals[1])) | (pos_inf_vals[0] & (~pos_inf_vals[1]))
-        two_b_wins = ((~v_vals[0]) & v_vals[1]) | (pos_inf_vals[1] & (~pos_inf_vals[0]))
-    elif num_waves == 2:
+    if num_waves == 2:
         two_a_wins = v_vals[0] & (~v_vals[1])
         two_b_wins = (~v_vals[0]) & v_vals[1]
     else:
         two_a_wins = tl.full((), False, dtype=tl.int1)
         two_b_wins = tl.full((), False, dtype=tl.int1)
 
-    skip_inplace = (two_a_wins & (~has_nan)) if (in_place_0 and num_waves == 2) else False
-    if not skip_inplace:
-        if has_nan:
-            tl.store(lse_dst_ptr + row, float("nan"))
-            _store_wave_fill(out_dst_ptr, row, head_dim, float("nan"), block_d, exact_d)
-        elif not has_any:
-            tl.store(lse_dst_ptr + row, -float("inf"))
-            _store_wave_fill(out_dst_ptr, row, head_dim, 0.0, block_d, exact_d)
-        elif num_waves == 1 or ((num_waves == 2) and two_a_wins):
-            tl.store(lse_dst_ptr + row, l_vals[0])
-            _store_wave_copy(
-                out_dst_ptr,
-                wave_outs[0],
-                row,
-                head_dim,
-                idx,
-                wave_so[0],
-                block_d,
-                exact_d,
-                is_contiguous,
-            )
-        elif (num_waves == 2) and two_b_wins:
-            tl.store(lse_dst_ptr + row, l_vals[1])
-            _store_wave_copy(
-                out_dst_ptr,
-                wave_outs[1],
-                row,
-                head_dim,
-                idx,
-                wave_so[1],
-                block_d,
-                exact_d,
-                is_contiguous,
-            )
-        else:
-            w_vals = ()
-            denom = tl.zeros((), dtype=tl.float32)
+    if has_nan:
+        tl.store(lse_dst_ptr + row, float("nan"))
+        _store_wave_fill(out_dst_ptr, row, head_dim, float("nan"), block_d, exact_d)
+    elif not has_any:
+        tl.store(lse_dst_ptr + row, -float("inf"))
+        _store_wave_fill(out_dst_ptr, row, head_dim, 0.0, block_d, exact_d)
+    elif num_waves == 1 or ((num_waves == 2) and two_a_wins):
+        tl.store(lse_dst_ptr + row, l_vals[0])
+        _store_wave_copy(
+            out_dst_ptr,
+            wave_outs[0],
+            row,
+            head_dim,
+            idx,
+            wave_so[0],
+            block_d,
+            exact_d,
+            is_contiguous,
+        )
+    elif (num_waves == 2) and two_b_wins:
+        tl.store(lse_dst_ptr + row, l_vals[1])
+        _store_wave_copy(
+            out_dst_ptr,
+            wave_outs[1],
+            row,
+            head_dim,
+            idx,
+            wave_so[1],
+            block_d,
+            exact_d,
+            is_contiguous,
+        )
+    else:
+        w_vals = ()
+        denom = tl.zeros((), dtype=tl.float32)
+        for w in tl.static_range(num_waves):
+            w_w = tl.where(v_vals[w], tl.math.exp(l_vals[w] - max_l), 0.0)
+            w_vals += (w_w,)
+            denom = w_w if w == 0 else (denom + w_w)
+
+        merged_lse = max_l + tl.math.log(denom)
+        tl.store(lse_dst_ptr + row, merged_lse)
+
+        nw_vals = ()
+        for w in tl.static_range(num_waves):
+            nw_vals += (w_vals[w] / denom,)
+
+        for d_start in range(0, 1 if exact_d else head_dim, block_d):
+            offs_d = d_start + tl.arange(0, block_d)
+            d_mask = True if exact_d else (offs_d < head_dim)
+            acc = tl.zeros((block_d,), dtype=tl.float32)
             for w in tl.static_range(num_waves):
-                w_w = tl.where(v_vals[w], tl.math.exp(l_vals[w] - max_l), 0.0)
-                w_vals += (w_w,)
-                denom = w_w if w == 0 else (denom + w_w)
-
-            merged_lse = max_l + tl.math.log(denom)
-            tl.store(lse_dst_ptr + row, merged_lse)
-
-            nw_vals = ()
-            for w in tl.static_range(num_waves):
-                nw_vals += (w_vals[w] / denom,)
-
-            for d_start in range(0, 1 if exact_d else head_dim, block_d):
-                offs_d = d_start + tl.arange(0, block_d)
-                d_mask = True if exact_d else (offs_d < head_dim)
-                acc = tl.zeros((block_d,), dtype=tl.float32)
-                for w in tl.static_range(num_waves):
-                    acc = _accum_wave_out(
-                        acc,
-                        nw_vals[w],
-                        v_vals[w],
-                        wave_outs[w],
-                        row,
-                        offs_d,
-                        head_dim,
-                        idx,
-                        wave_so[w],
-                        d_mask,
-                        is_contiguous,
-                    )
-                tl.store(
-                    out_dst_ptr + row * head_dim + offs_d,
-                    acc.to(out_dst_ptr.dtype.element_ty),
-                    mask=d_mask,
+                acc = _accum_wave_out(
+                    acc,
+                    nw_vals[w],
+                    v_vals[w],
+                    wave_outs[w],
+                    row,
+                    offs_d,
+                    head_dim,
+                    idx,
+                    wave_so[w],
+                    d_mask,
+                    is_contiguous,
                 )
+            tl.store(
+                out_dst_ptr + row * head_dim + offs_d,
+                acc.to(out_dst_ptr.dtype.element_ty),
+                mask=d_mask,
+            )
 
 
 def _coalesce_4d_strides(
@@ -483,9 +469,6 @@ def launch_merge_attention_lse_chunk(
     lses: Sequence[torch.Tensor],
     out_dst: torch.Tensor,
     lse_dst: torch.Tensor,
-    *,
-    in_place_0: bool = False,
-    single_pos_inf_wins: bool = False,
 ) -> None:
     """Merge 1..8 waves into contiguous ``(out_dst, lse_dst)`` in one Triton launch."""
     num_waves = len(outputs)
@@ -538,8 +521,6 @@ def launch_merge_attention_lse_chunk(
             exact_d=exact_d,
             num_waves=num_waves,
             is_contiguous=is_contiguous,
-            in_place_0=in_place_0,
-            single_pos_inf_wins=single_pos_inf_wins,
             num_warps=REDUCE_NUM_WARPS,
         )
 

@@ -22,7 +22,6 @@ from ._validation import normalize_window_bounds
 
 _CENTER_CHUNK = 1024
 _PV_BLOCK = 64
-_PV_TILES_PER_CHUNK = _CENTER_CHUNK // _PV_BLOCK
 _P_UINT8_RANGE = 255.0
 _V_INT8_RANGE = 127.0
 _SCALE_EPSILON = 1e-7
@@ -34,11 +33,6 @@ def _disable_autocast(device: torch.device) -> contextlib.AbstractContextManager
     if torch.amp.is_autocast_available(device.type):
         return torch.amp.autocast(device_type=device.type, enabled=False)
     return contextlib.nullcontext()
-
-
-def _wmma_token_perm(device: torch.device) -> torch.Tensor:
-    tokens = torch.arange(_PV_BLOCK, device=device, dtype=torch.int64)
-    return (tokens & ~24) | ((tokens & 8) << 1) | ((tokens & 16) >> 1)
 
 
 def _advance_winner_frame(
