@@ -19,6 +19,7 @@ _SUITE = (
     "tests/attention/piper_attention/test_trellis_kv.py",
     "tests/attention/test_gqa.py",
     "tests/attention/test_projected_attention.py",
+    "tests/attention/test_sparse_indexer.py",
     "tests/attention/sparse_piper_attention/test_amd_fragments.py",
     "tests/conv3d",
     "tests/linear/convrot/int8/test_amd.py",
