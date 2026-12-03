@@ -1,1 +1,1 @@
-"""Shared runtime, Triton, and compiler helpers for attention fusions."""
+"""Shared runtime and Triton helpers for attention fusions."""

@@ -264,9 +264,9 @@ def test_sparse_piper_coarse_residual_minmax_compiles_with_dynamic_block_lengths
     second = compiled(torch.tensor([63, 18], dtype=torch.int32))
 
     assert len(captured_graphs) == 1
-    targets = [node.target for node in captured_graphs[0].graph.nodes if node.op == "call_function"]
-    assert targets == [torch.ops.piper_kernels.sparse_piper_coarse_residual.default]
     assert not torch.equal(first, second)
+    torch.testing.assert_close(first, run(torch.tensor([64, 17], dtype=torch.int32)))
+    torch.testing.assert_close(second, run(torch.tensor([63, 18], dtype=torch.int32)))
 
 
 @pytest.mark.gpu

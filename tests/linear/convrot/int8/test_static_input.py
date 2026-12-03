@@ -5,7 +5,6 @@ import torch
 from _accelerators import convrot_int8_w8a8_available, ensure_convrot_int8_linear_ops
 from _oracles import rotate_groups
 
-from piper_kernels import compile_options
 from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
 
 _DEVICES = [
@@ -73,7 +72,7 @@ def test_compiled_weight_observes_static_scale_mutation(device):
         act_per_tensor_scale=input_scale,
     )
     value = torch.randn(7, 512, device=device, dtype=weight.dtype) * 4
-    compiled = torch.compile(torch.nn.functional.linear, fullgraph=True, options=compile_options())
+    compiled = torch.compile(torch.nn.functional.linear, fullgraph=True)
     with torch.inference_mode():
         first = compiled(value, weight)
         torch.testing.assert_close(first, torch.nn.functional.linear(value, weight), rtol=0, atol=0)

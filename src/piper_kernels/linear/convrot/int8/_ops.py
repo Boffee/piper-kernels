@@ -1,7 +1,7 @@
 """Stable ConvRot INT8 custom-op schemas with runtime implementation selection.
 
 Fake implementations describe shared tensor contracts without selecting hardware.
-Runtime bodies resolve implementations again, including after compiler rewrites.
+Runtime bodies resolve implementations at dispatch time.
 """
 
 import torch

@@ -28,7 +28,6 @@ from torch.nn import functional as F  # noqa: N812
 from torch.profiler import ProfilerActivity, profile
 from triton.backends.compiler import GPUTarget
 
-from piper_kernels import compile_options
 from piper_kernels.linear.convrot import convrot_int8_linear
 from piper_kernels.linear.convrot.trellis import convrot_trellis_linear
 from piper_kernels.linear.convrot.trellis import reference as trellis_reference
@@ -616,7 +615,7 @@ def test_gpu_autocast_and_aot_eager_compile() -> None:
 
 @pytest.mark.gpu
 @_gpu
-def test_trellis_swiglu_ffn_compile_skips_int8_fx_passes() -> None:
+def test_trellis_swiglu_ffn_compiles_with_trellis_linear_ops() -> None:
     device = "cuda"
     w_up = _make_weight(
         64, 128, block_size=128, group_size=64, dtype=torch.bfloat16, device=device, seed=141
@@ -640,7 +639,7 @@ def test_trellis_swiglu_ffn_compile_skips_int8_fx_passes() -> None:
     compiled = torch.compile(
         trellis_ffn,
         fullgraph=True,
-        options=capture.wrap_options(compile_options(attention=True)),
+        options=capture.wrap_options({}),
     )
     actual = compiled(x)
     assert isinstance(actual, torch.Tensor)

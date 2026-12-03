@@ -1,4 +1,4 @@
-"""Shared custom ops dispatch eagerly and after real Inductor rewrites."""
+"""Shared custom ops dispatch eagerly and under torch.compile."""
 
 import pytest
 import torch

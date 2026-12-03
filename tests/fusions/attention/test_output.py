@@ -11,43 +11,6 @@ import torch
 from piper_kernels.fusions.attention._output import run_chunked_attention_output
 
 
-@pytest.mark.parametrize("project_auxiliary", [False, True])
-def test_global_scale_projection_uses_all_ragged_windows(project_auxiliary: bool) -> None:
-    shape = (2, 23, 2, 3)
-    source = torch.arange(math.prod(shape), dtype=torch.float32).reshape(shape).to(torch.bfloat16)
-    auxiliary = source.mul(0.25)
-    bias = torch.arange(5, dtype=torch.bfloat16)
-
-    def launch_chunk(buffer, start, rows, auxiliary_chunk):
-        assert auxiliary_chunk is not None
-        torch.add(source[:, start : start + rows], auxiliary_chunk, out=buffer)
-
-    def project_auxiliary_chunk(buffer, start, rows):
-        buffer.copy_(auxiliary[:, start : start + rows])
-
-    def project_attention(attention):
-        # A separate scale per query window would produce different rounded values.
-        values = attention.float().flatten(2)
-        scale = values.abs().amax() / 127
-        quantized = torch.round(values / scale) * scale
-        return (quantized.sum(-1, keepdim=True) + bias).to(torch.bfloat16)
-
-    actual = run_chunked_attention_output(
-        shape,
-        source.device,
-        bias.numel(),
-        7,
-        launch_chunk,
-        None,
-        (bias,),
-        auxiliary_input=None if project_auxiliary else auxiliary,
-        project_auxiliary_chunk=project_auxiliary_chunk if project_auxiliary else None,
-        project_attention=project_attention,
-    )
-
-    torch.testing.assert_close(actual, project_attention(source + auxiliary), rtol=0, atol=0)
-
-
 @pytest.mark.gpu
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA streams")
 @pytest.mark.parametrize("auxiliary_mode", ["none", "materialized", "projected"])

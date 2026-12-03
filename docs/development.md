@@ -20,8 +20,8 @@ All package paths below are under [`src/piper_kernels`](../src/piper_kernels):
 | `linear/`, `conv3d/`, `moe/` | Operators consuming weight formats, references, and backend dispatch |
 | `recurrent/` | Pure-Triton causal depthwise conv1d, Gated DeltaNet, generalized RMSNorm, and decay gates |
 | `collectives/` | GPU-driven pure-Triton low-latency collectives (`all_reduce`, `barrier`) over caller-owned symmetric mailboxes |
-| `fusions/` | Composed operations and compiler rewrites sharing preparation or intermediates |
-| `compiler.py`, `_residual/`, `_input_activations/`, `_inductor_options.py` | Shared FX schema API, private contracts, and compiler options |
+| `fusions/` | Fused ConvRot INT8 projection and attention-output kernels backing `projected_attention` |
+| `_residual/`, `_input_activations/` | Shared private residual-add and input-activation contracts |
 | `_triton/`, `attention/kernels/` | Triton target/runtime facts, compiler workarounds, shared GPU primitives |
 | `gguf/`, `trellis/`, `stochastic_quantization/` | Packed GGUF decoding, trellis encoding/decoding, rounding arithmetic |
 
@@ -98,12 +98,9 @@ files by role rather than GPU generation:
   - Divergent kernel modules (such as `gluon_tma.py`, `gluon_async_copy.py`, or `gluon.py`)
     only when the GPU loop genuinely diverges at the programming-model or ISA level.
 
-Put Inductor post-grad rewrites into a unified phase-ordered pipeline using anchor-based
-FX matching with schema argument binding via [`compiler.py`](../src/piper_kernels/compiler.py)
-rather than standalone `*_compile_options` passes, `2^k` `PatternMatcherPass` loops, or
-positional arg-count checks. Combine `compute_compile_pass_uuid(self)` from
-[`_inductor_options.py`](../src/piper_kernels/_inductor_options.py) with any active
-configuration flags in `uuid()` so unified passes remain cache-safe.
+Fused operators (`projected_attention`, `ffn`, `linear_projections`, `conv3d`)
+dispatch directly through public format-polymorphic APIs without Inductor FX
+graph passes.
 
 ## Performance tuning
 
@@ -121,9 +118,8 @@ scratch spills, LDS) on a small canary set before sweeping.
   Run examples whose executable steps changed.
 - **Operator or kernel.** Exercise the affected path on its target. For a regression,
   follow [Fixing kernel bugs](../AGENTS.md#fixing-kernel-bugs).
-- **Compiler rewrite.** Inspect the compiled graph to confirm which operations
-  fused or stayed separate. Compare the result with the equivalent eager operation.
-  The [residual-update rewrite tests](../tests/fusions/residual_updates/test_compile.py) show both checks.
+- **Compiled graph.** Verify `torch.compile(..., fullgraph=True)` captures the
+  expected custom ops and matches eager execution.
 - **Performance claim.** Measure the claimed metric before and after the change
   on the same workload and hardware. Verify output quality using the
   [benchmark guide](../benchmarks/README.md#measurements-and-outcomes).

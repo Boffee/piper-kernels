@@ -254,9 +254,9 @@ def test_sparse_piper_coarse_residual_compiles_with_dynamic_block_lengths() -> N
     second = compiled(torch.tensor([63, 18], dtype=torch.int32))
 
     assert len(captured_graphs) == 1
-    targets = [node.target for node in captured_graphs[0].graph.nodes if node.op == "call_function"]
-    assert targets == [torch.ops.piper_kernels.sparse_piper_coarse_residual.default]
     assert not torch.equal(first, second)
+    torch.testing.assert_close(first, run(torch.tensor([64, 17], dtype=torch.int32)))
+    torch.testing.assert_close(second, run(torch.tensor([63, 18], dtype=torch.int32)))
 
 
 def test_residual_expands_each_coarse_row_over_its_fine_query_block() -> None:
@@ -380,7 +380,7 @@ def test_sparse_piper_coarse_residual_rejects_noncontiguous_block_lengths(
         if compile_function
         else sparse_piper_coarse_residual
     )
-    expected_error = torch._dynamo.exc.TorchRuntimeError if compile_function else ValueError
+    expected_error = torch._dynamo.exc.Unsupported if compile_function else ValueError
     with pytest.raises(expected_error, match="contiguous"):
         fn(
             *tensors,
@@ -408,7 +408,7 @@ def test_sparse_piper_coarse_residual_rejects_noncontiguous_feature_stride(
         if compile_function
         else sparse_piper_coarse_residual
     )
-    expected_error = torch._dynamo.exc.TorchRuntimeError if compile_function else ValueError
+    expected_error = torch._dynamo.exc.Unsupported if compile_function else ValueError
     with pytest.raises(expected_error, match="features must be contiguous"):
         fn(query, key, value, coarse_gate, routing="minmax", coarse_scale=0.25)
 
@@ -425,7 +425,7 @@ def test_sparse_piper_coarse_residual_rejects_empty_sequence_or_zero_heads(
         if compile_function
         else sparse_piper_coarse_residual
     )
-    expected_error = torch._dynamo.exc.TorchRuntimeError if compile_function else ValueError
+    expected_error = torch._dynamo.exc.Unsupported if compile_function else ValueError
     with pytest.raises(expected_error, match="nonempty sequence and head dimensions"):
         fn(*tensors, routing="mean", coarse_scale=0.25)
 

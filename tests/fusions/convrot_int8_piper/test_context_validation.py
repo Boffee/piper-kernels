@@ -89,6 +89,17 @@ def test_value_rejects_bad_metadata_without_tensor_operations(invalid):
         value._validate_inputs(*operands, bias, head_dim, causal)
 
 
+def _validate_native_context(operands):
+    dispatch.validate_quantized_context(
+        *operands[2:9],
+        query_shape=(operands[0].shape[0], operands[0].shape[1], operands[9], operands[0].shape[3]),
+        query_device=operands[0].device,
+        key_length=operands[10],
+        is_causal=operands[11],
+        output_dtype=operands[12],
+    )
+
+
 @pytest.mark.parametrize(
     "invalid",
     [
@@ -139,15 +150,7 @@ def test_quantized_context_rejects_bad_metadata_without_tensor_operations(invali
     elif invalid == "grad":
         operands[6].requires_grad_()
     with _MetadataOnly(), pytest.raises((ValueError, TypeError, RuntimeError)):
-        dispatch._validate_quantized(*operands)
-
-
-def test_quantized_context_rejects_mixed_qk_granularities():
-    operands = _native_inputs()
-    # Per-row Q scales beside K64-group K scales.
-    operands[1] = torch.empty(2, 4, 128)
-    with _MetadataOnly(), pytest.raises(ValueError, match="share one granularity"):
-        dispatch._validate_quantized(*operands)
+        _validate_native_context(operands)
 
 
 @pytest.mark.parametrize("number", [0.0, -1.0, float("nan"), float("inf")])
@@ -156,7 +159,7 @@ def test_tensor_contents_remain_caller_preconditions(number):
     for index in (1, 3, 4, 6, 7, 8):
         operands[index].fill_(number)
     with _MetadataOnly():
-        assert dispatch._validate_quantized(*operands) == (2, 4, 65, 64)
+        _validate_native_context(operands)
     projection = _inputs()
     projection[1].fill_(number)
     projection[3].fill_(number)
@@ -180,14 +183,6 @@ def test_fake_outputs_only_and_empty_execution_skips_target(monkeypatch, batch):
             assert prepared_key[2].shape == (batch, 2, 1, 64)
             assert prepared_value[0].shape == (batch, 2, 64, 128)
             assert prepared_value[3].shape == (batch, 2, 1, 64)
-        native = _native_inputs(batch=batch, device="cuda:0")
-        with _OutputOnly():
-            assert dispatch._piper_attention_from_quantized_fake(*native).shape == (
-                batch,
-                4,
-                65,
-                64,
-            )
         if batch == 0:
             with torch.no_grad():
                 assert (
@@ -202,4 +197,3 @@ def test_fake_outputs_only_and_empty_execution_skips_target(monkeypatch, batch):
                     ].numel()
                     == 0
                 )
-                assert dispatch._piper_attention_from_quantized_op._init_fn(*native).numel() == 0

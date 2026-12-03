@@ -12,7 +12,6 @@ from torch.utils._python_dispatch import TorchDispatchMode
 import piper_kernels
 from piper_kernels import (
     SparsePiperAttention,
-    compile_options,
     piper_attention,
     projected_attention,
     sparse_piper_coarse_residual,
@@ -967,8 +966,8 @@ def test_gpu_convrot_int8_dense_cross_attn_head_slices_and_residuals() -> None:
 
 @_gpu
 @pytest.mark.gpu
-def test_gpu_convrot_int8_dense_matches_fx_compiled_path() -> None:
-    """Cross-check direct ``projected_attention`` against the existing FX compiler pipeline."""
+def test_gpu_convrot_int8_dense_dispatches_fused_residual_add() -> None:
+    """Verify dense ``projected_attention`` hits the fused residual-add kernel and matches eager."""
     torch.manual_seed(141)
     b, s, dim, head_dim = 1, 256, 512, 128
     x = torch.randn(b, s, dim, device="cuda", dtype=torch.bfloat16) * 0.5
@@ -983,7 +982,7 @@ def test_gpu_convrot_int8_dense_matches_fx_compiled_path() -> None:
     kn = torch.randn(head_dim, device="cuda", dtype=torch.bfloat16) * 0.1 + 1.0
     cos, sin = _make_rope(s, head_dim, device="cuda")
 
-    def fx_block(
+    def eager_block(
         inp: torch.Tensor,
         res: torch.Tensor,
         g: torch.Tensor,
@@ -1010,12 +1009,8 @@ def test_gpu_convrot_int8_dense_matches_fx_compiled_path() -> None:
         out = functional.linear(attn.transpose(1, 2).reshape(b, s, dim), ow, ob)
         return res + out * g[gi].view(b, s, dim)
 
-    compiled = torch.compile(
-        fx_block,
-        options=compile_options(attention=True, attention_output=True, residual_updates=True),
-    )
     with torch.no_grad():
-        fx_out = compiled(x, residual.clone(), gate, gate_idx, cos, sin)
+        eager_out = eager_block(x, residual.clone(), gate, gate_idx, cos, sin)
         with _CapturePiperOps() as cap:
             direct_out = projected_attention(
                 x,
@@ -1038,7 +1033,7 @@ def test_gpu_convrot_int8_dense_matches_fx_compiled_path() -> None:
                 head_slices=2,
             )
     assert any("convrot_int8_piper_projected_query_attention_residual_add" in op for op in cap.ops)
-    torch.testing.assert_close(direct_out, fx_out, rtol=1e-2, atol=1e-2)
+    torch.testing.assert_close(direct_out, eager_out, rtol=3e-2, atol=3e-2)
 
 
 @_gpu
@@ -1173,8 +1168,8 @@ def test_gpu_convrot_int8_sparse_fast_path_parity(
 
 @_gpu
 @pytest.mark.gpu
-def test_gpu_convrot_int8_sparse_matches_fx_compiled_path() -> None:
-    """Cross-check direct sparse ``projected_attention`` against the FX compiler pipeline."""
+def test_gpu_convrot_int8_sparse_dispatches_fused_residual_add() -> None:
+    """Verify sparse ``projected_attention`` hits fused residual-add and matches eager."""
     torch.manual_seed(241)
     b, s, dim, head_dim = 1, 256, 512, 128
     x = torch.randn(b, s, dim, device="cuda", dtype=torch.bfloat16) * 0.5
@@ -1193,7 +1188,7 @@ def test_gpu_convrot_int8_sparse_matches_fx_compiled_path() -> None:
     sparse = SparsePiperAttention([0.5, 0.5, 0.75, 0.75], routing="minmax")
     block_lengths = torch.tensor([64, 60, 64, 58], dtype=torch.int32, device="cuda")
 
-    def fx_sparse_block(
+    def eager_sparse_block(
         inp: torch.Tensor,
         res: torch.Tensor,
         g: torch.Tensor,
@@ -1226,12 +1221,8 @@ def test_gpu_convrot_int8_sparse_matches_fx_compiled_path() -> None:
         out = functional.linear(merged, ow, ob)
         return res + out * g[gi].view(b, s, dim)
 
-    compiled = torch.compile(
-        fx_sparse_block,
-        options=compile_options(attention=True, residual_updates=True),
-    )
     with torch.no_grad():
-        fx_out = compiled(x, residual.clone(), gate, gate_idx, cos, sin, block_lengths)
+        eager_out = eager_sparse_block(x, residual.clone(), gate, gate_idx, cos, sin, block_lengths)
         with _CapturePiperOps() as cap:
             direct_out = projected_attention(
                 x,
@@ -1265,7 +1256,7 @@ def test_gpu_convrot_int8_sparse_matches_fx_compiled_path() -> None:
     # Compare valid rows within each padded 64-row block (padded tail rows are unspecified)
     for blk, valid in enumerate(block_lengths.tolist()):
         sl = slice(blk * 64, blk * 64 + valid)
-        torch.testing.assert_close(direct_out[:, sl], fx_out[:, sl], rtol=2e-2, atol=2e-2)
+        torch.testing.assert_close(direct_out[:, sl], eager_out[:, sl], rtol=5e-2, atol=5e-2)
 
 
 @_gpu

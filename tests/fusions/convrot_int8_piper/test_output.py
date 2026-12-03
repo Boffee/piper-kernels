@@ -5,9 +5,10 @@ import torch
 from _accelerators import ensure_convrot_int8_linear_ops
 from torch._subclasses.fake_tensor import FakeTensorMode
 
+from piper_kernels.attention.piper_attention import _quantized_dispatch as dispatch
 from piper_kernels.fusions.convrot_int8_piper import _backend, key, output, query, value
 
-from .test_query import _NATIVE, _operands, _qk_quantization
+from .test_query import _NATIVE, _launch_query_projection, _operands, _qk_quantization
 
 _ = (key, query, value)
 
@@ -69,13 +70,22 @@ def _arguments(
 
 
 def _reference(args, head_dim):
-    q, qs = torch.ops.piper_kernels.convrot_int8_piper_project_query.default(
+    q, qs = _launch_query_projection(
         *args[:10], head_dim=head_dim, qk_quantization=_qk_quantization(args[0].device)
     )
     ensure_convrot_int8_linear_ops()
-    attended = torch.ops.piper_kernels.piper_attention_from_quantized.default(
-        q, qs, *args[10:17], args[0].shape[1], *args[17:20]
+    context = dispatch.prepare_quantized_context(
+        *args[10:17],
+        query_length=args[0].shape[1],
+        key_length=args[17],
+        is_causal=args[18],
     )
+    attended = torch.empty(
+        (args[0].shape[0], q.shape[1], args[0].shape[1], head_dim),
+        device=q.device,
+        dtype=args[19],
+    )
+    dispatch.launch_quantized_attention_into(context, q, qs, attended)
     rows = attended.transpose(1, 2).reshape(args[0].shape[0], args[0].shape[1], -1)
     return torch.ops.piper_kernels.convrot_int8_linear.default(rows, *args[20:24], None, args[24])
 
@@ -121,7 +131,7 @@ def test_chunked_output_matches_materialized_fused_attention(
 @pytest.mark.parametrize("granularity", ["per_warp", "per_thread"])
 def test_projected_query_windows_keep_global_rope_positions(head_dim, granularity):
     args = _operands("cuda", sequence=321, head_dim=head_dim)
-    full = torch.ops.piper_kernels.convrot_int8_piper_project_query.default(
+    full = _launch_query_projection(
         *args, 1e-6, head_dim**-0.5, head_dim=head_dim, qk_quantization=granularity
     )
     backend = _backend.select_projection_backend(args[0], head_dim=head_dim)

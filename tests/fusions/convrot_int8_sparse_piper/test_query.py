@@ -137,7 +137,7 @@ def test_fused_query_projection_matches_the_fp32_composed_contract(
         "softmax_scale": head_dim**-0.5,
     }
 
-    actual_query, actual_scale, actual_summary = query_fusion._project_query_op(
+    actual_query, actual_scale, actual_summary = query_fusion._launch_query_projection_range(
         *operands.as_tuple()[:4],
         operands.norm_weight if affine else None,
         *operands.as_tuple()[5:],
@@ -179,7 +179,7 @@ def test_mean_pool_query_projection_emits_exact_valid_prefix_means(
 ) -> None:
     operands = _random_operands(sequence_length=sequence_length)
 
-    actual_query, actual_scale, actual_mean = query_fusion._project_query_op(
+    actual_query, actual_scale, actual_mean = query_fusion._launch_query_projection_range(
         *operands.as_tuple(),
         1e-6,
         128**-0.5,
@@ -200,7 +200,7 @@ def test_mean_pool_query_projection_emits_exact_valid_prefix_means(
 def test_fused_query_projection_supports_multiple_q64_blocks() -> None:
     operands = _random_operands(sequence_length=128, input_features=256, heads=3)
 
-    query, query_scale, query_summary = query_fusion._project_query_op(
+    query, query_scale, query_summary = query_fusion._launch_query_projection_range(
         *operands.as_tuple(),
         1e-6,
         128**-0.5,
@@ -228,7 +228,7 @@ def test_query_projection_range_uses_local_storage_and_global_rope_positions(
         chunk_start=start,
         chunk_rows=rows,
     )
-    expected = query_fusion._project_query_op(
+    expected = query_fusion._launch_query_projection_range(
         operands.input_qdata[:, start : start + rows],
         operands.input_scale[:, start : start + rows],
         operands.weight_qdata,
@@ -261,78 +261,18 @@ def test_fused_query_projection_ignores_internal_padding(
     corrupted_scale[:, ~valid_rows] = 100
     arguments = (*operands.as_tuple()[2:], 1e-6, 128**-0.5, routing_mode, block_lengths)
 
-    expected = query_fusion._project_query_op(
+    expected = query_fusion._launch_query_projection_range(
         operands.input_qdata,
         operands.input_scale,
         *arguments,
     )
-    actual = query_fusion._project_query_op(
+    actual = query_fusion._launch_query_projection_range(
         corrupted_qdata,
         corrupted_scale,
         *arguments,
     )
 
     assert all(torch.equal(left, right) for left, right in zip(actual, expected, strict=True))
-
-
-@pytest.mark.gpu
-@pytest.mark.skipif(not projection_available(), reason="requires fused sparse projection support")
-@pytest.mark.parametrize("with_bias", [False, True])
-def test_fused_query_projection_custom_op_passes_opcheck(with_bias: bool) -> None:
-    operands = _random_operands()
-    bias = torch.randn(256, device="cuda") if with_bias else None
-
-    result = torch.library.opcheck(
-        query_fusion._project_query_op,
-        (*operands.as_tuple(), 1e-6, 128**-0.5, _MINMAX_ROUTING),
-        kwargs={"bias": bias},
-    )
-
-    assert set(result.values()) == {"SUCCESS"}
-
-    mean_result = torch.library.opcheck(
-        query_fusion._project_query_op,
-        (*operands.as_tuple(), 1e-6, 128**-0.5, _MEAN_ROUTING),
-        kwargs={"bias": bias},
-    )
-    assert set(mean_result.values()) == {"SUCCESS"}
-
-
-@pytest.mark.gpu
-@pytest.mark.skipif(not projection_available(), reason="requires fused sparse projection support")
-def test_fused_query_projection_is_a_fullgraph_compile_boundary() -> None:
-    operands = _random_operands()
-
-    def prepare(*args: torch.Tensor) -> tuple[torch.Tensor, ...]:
-        return query_fusion._project_query_op(*args, 1e-6, 128**-0.5, _MINMAX_ROUTING)
-
-    expected = prepare(*operands.as_tuple())
-    compiled = torch.compile(prepare, backend="eager", fullgraph=True)
-    actual = compiled(*operands.as_tuple())
-
-    assert all(torch.equal(a, b) for a, b in zip(actual, expected, strict=True))
-
-
-def test_fused_query_projection_fake_kernel_propagates_shapes() -> None:
-    query, query_scale, query_summary = query_fusion._project_query_op(
-        torch.empty((2, 128, 272), device="meta", dtype=torch.int8),
-        torch.empty((2, 128), device="meta", dtype=torch.float32),
-        torch.empty((3 * 128, 272), device="meta", dtype=torch.int8),
-        torch.empty((3 * 128, 1), device="meta", dtype=torch.float32),
-        torch.empty((128,), device="meta", dtype=torch.bfloat16),
-        torch.empty((128, 96), device="meta", dtype=torch.float32),
-        torch.empty((128, 96), device="meta", dtype=torch.float32),
-        1e-6,
-        128**-0.5,
-        _MINMAX_ROUTING,
-    )
-
-    assert query.shape == (2, 3, 128, 128)
-    assert query.dtype is torch.int8
-    assert query_scale.shape == (2, 3, 4)
-    assert query_scale.dtype is torch.float32
-    assert query_summary.shape == (2, 3, 2, 128)
-    assert query_summary.dtype is torch.float32
 
 
 @pytest.mark.gpu

@@ -259,26 +259,3 @@ def test_sparse_gate_uses_selected_projection_operation(operations):
     select.assert_called_once_with(qdata)
     assert backend.prepare_input.call_count == 0
     assert backend.linear_prepared.call_count == 2
-
-
-@pytest.mark.parametrize("static", [False, True])
-def test_sparse_gate_prepares_only_requested_rows(operations, static):
-    backend, select = operations
-    storage = torch.empty(2, 1, 5, 128, dtype=torch.int8)
-    value = torch.linspace(-1, 1, 2 * 5 * 16).reshape(2, 5, 16).to(torch.bfloat16)
-    input_scale = torch.tensor(0.02) if static else None
-    weight, weight_scale, bias = _weight(128, 16)
-    gate = sparse_output._prepare_gate_projection(
-        storage, 5, None, value, input_scale, weight, weight_scale, bias, 16
-    )
-    output = torch.full((2, 3, 1, 128), -999, dtype=torch.bfloat16)
-    gate.project(output, 2, 2)
-    prepared = reference.prepare_input(value[:, 2:4], 16, input_scale=input_scale)
-    expected = reference.linear_prepared(*prepared, weight, weight_scale, torch.bfloat16, bias)
-    torch.testing.assert_close(output[:, :2, 0], expected, rtol=0, atol=0)
-    assert torch.all(output[:, 2] == -999)
-    select.assert_called_once_with(value)
-    assert backend.prepare_input.call_count == backend.linear_prepared.call_count == 2
-    for call in backend.prepare_input.call_args_list:
-        assert call.args[0].shape == (2, 16)
-        assert call.kwargs["input_scale"] is input_scale

@@ -14,9 +14,9 @@ _TESTS_ROOT = _REPO_ROOT / "tests"
 _BENCHMARKS_ROOT = _REPO_ROOT / "benchmarks"
 
 # Legacy surface-area ceilings in src/piper_kernels (lower as refactors land).
-_MAX_FUSION_PACKAGES = 5
-_MAX_CUSTOM_OPS = 34
-_MAX_COMPILER_PASSES = 1
+_MAX_FUSION_PACKAGES = 4
+_MAX_CUSTOM_OPS = 25
+_MAX_COMPILER_PASSES = 0
 _MAX_PATTERN_MATCHER_PASSES = 0
 
 # Legacy tests that inspect src/ ASTs (empty: zero AST tests outside this file).
@@ -28,19 +28,19 @@ _TRITON_ALWAYS_COMPILE_ALLOWLIST = frozenset({"tests/_nvidia_resources.py"})
 # Legacy private piper_kernels imports in benchmarks/ (lower/delete on cleanup).
 _BENCHMARK_PRIVATE_IMPORT_MAX: dict[str, int] = {
     "benchmarks/lib/suite_attention.py": 8,
-    "benchmarks/lib/suite_pipeline.py": 11,
+    "benchmarks/lib/suite_pipeline.py": 5,
     "benchmarks/lib/suite_weights.py": 3,
     "benchmarks/tune_convrot_int8_linear.py": 2,
     "benchmarks/tune_piper_attention.py": 4,
 }
 
 # Legacy private piper_kernels import totals in tests/ (lower as tests decouple).
-_MAX_TEST_PRIVATE_IMPORT_FILES = 83
-_MAX_TEST_PRIVATE_IMPORTS = 259
+_MAX_TEST_PRIVATE_IMPORT_FILES = 79
+_MAX_TEST_PRIVATE_IMPORTS = 249
 
 # Legacy private-global monkeypatch totals in tests/ (lower as tests decouple).
 _MAX_TEST_PRIVATE_MONKEYPATCH_FILES = 16
-_MAX_TEST_PRIVATE_MONKEYPATCHES = 40
+_MAX_TEST_PRIVATE_MONKEYPATCHES = 35
 
 _PASS_BASE_NAMES = frozenset(
     {

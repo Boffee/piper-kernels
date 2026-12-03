@@ -9,7 +9,6 @@ from _accelerators import piper_attention_native_available
 
 from piper_kernels import (
     PiperKVChunkPool,
-    compile_options,
     freeze_kv_chunks_,
     merge_attention_lse,
     piper_attention,
@@ -760,9 +759,7 @@ def test_convrot_int8_piper_compile_does_not_fuse_window_or_lse() -> None:
         out, _lse = piper_attention(proj, k, v, is_causal=True, window_left=15, return_lse=True)
         return out
 
-    compiled = torch.compile(
-        _windowed_model, fullgraph=True, options=compile_options(attention=True)
-    )
+    compiled = torch.compile(_windowed_model, fullgraph=True)
     with torch.no_grad():
         actual = compiled(hidden, key, value)
         expected = _windowed_model(hidden, key, value)

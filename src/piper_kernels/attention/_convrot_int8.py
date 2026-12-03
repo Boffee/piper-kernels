@@ -664,7 +664,6 @@ def _run_sparse_slices(
             w.o.act_per_tensor_scale,
             sp.force_tile_ids,
             sp.force_tile_counts,
-            input_group_size=None,
             head_slice_index=idx,
             num_head_slices=slices,
         )
@@ -808,7 +807,6 @@ def try_run_sparse(input: torch.Tensor, plan: _AttentionPlan) -> torch.Tensor | 
             w.o.act_per_tensor_scale,
             sp.force_tile_ids,
             sp.force_tile_counts,
-            input_group_size=None,
             output_dtype=input.dtype,
         )
     return apply_optional_residual(

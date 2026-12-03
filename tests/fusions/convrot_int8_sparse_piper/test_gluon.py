@@ -217,7 +217,7 @@ def test_public_sparse_ops_dispatch_gluon_and_tail_launches_on_hardware(
 
     def run_op(ops, lengths):
         if operation == "query":
-            return torch.ops.piper_kernels.convrot_int8_sparse_piper_project_query.default(
+            return query._launch_query_projection_range(
                 *ops, 1e-5, 128**-0.5, _MINMAX_ROUTING, lengths, head_dim=128
             )
         if operation == "key":
