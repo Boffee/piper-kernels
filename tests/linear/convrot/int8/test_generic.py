@@ -14,11 +14,16 @@ from _accelerators import (
 )
 from _oracles import apply_activation, rotate_groups
 
-from piper_kernels.linear.convrot.int8 import _backend, _generic, _ops, reference
-from piper_kernels.linear.convrot.int8._generic import triton as generic_triton
-from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
-from piper_kernels.weights.convrot.int8 import _quantization as int8_quantization
-from piper_kernels.weights.convrot.int8 import _update as int8_updates
+from piper_kernels.ops._linear.convrot.int8 import (
+    _backend,
+    _generic,
+    _ops,
+    reference,
+)
+from piper_kernels.ops._linear.convrot.int8._generic import triton as generic_triton
+from piper_kernels.weights import ConvRotInt8Tensor
+from piper_kernels.weights._convrot.int8 import _quantization as int8_quantization
+from piper_kernels.weights._convrot.int8 import _update as int8_updates
 
 _DEVICES = [
     pytest.param(

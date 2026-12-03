@@ -19,8 +19,8 @@ from torch._subclasses.fake_tensor import FakeTensorMode
 
 from piper_kernels import SparsePiperAttention, sparse_piper_coarse_residual
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.attention.kernels.sparse_piper.layout import ValueFormat
-from piper_kernels.attention.sparse_piper_attention import (
+from piper_kernels.attention._kernels.sparse_piper.layout import ValueFormat
+from piper_kernels.attention._sparse_piper import (
     _backend,
     _contracts,
     _prepared,

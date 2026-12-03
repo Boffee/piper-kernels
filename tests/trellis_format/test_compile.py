@@ -9,7 +9,7 @@ from _nvidia_resources import compile_with_spill_stores
 from triton.backends.compiler import GPUTarget
 from triton.compiler import ASTSource
 
-from piper_kernels.trellis.triton import decode_int8_kernel
+from piper_kernels.weights.trellis._triton import decode_int8_kernel
 
 _HIP = pytest.mark.skipif(sys.platform != "linux", reason="HIP compiler is Linux-only")
 
@@ -253,7 +253,7 @@ _NVIDIA_SM80_TARGETS = [GPUTarget("cuda", architecture, 32) for architecture in 
 
 @pytest.mark.parametrize("target", _NVIDIA_SM80_TARGETS, ids=lambda target: f"cuda-{target.arch}")
 def test_encoder_triton_kernels_compile(target: GPUTarget) -> None:
-    from piper_kernels.trellis import _encoder  # noqa: PLC0415
+    from piper_kernels.weights.trellis import _encoder  # noqa: PLC0415
 
     sources = [
         (

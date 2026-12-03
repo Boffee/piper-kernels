@@ -16,12 +16,14 @@ from _oracles import apply_activation
 from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.nn import functional as F  # noqa: N812
 
-from piper_kernels.linear.convrot import convrot_int8_linear
-from piper_kernels.linear.convrot.int8 import _backend, _functional, _ops, reference
-from piper_kernels.weights.convrot.int8 import (  # noqa: F401 - registers update ops
-    ConvRotInt8Tensor,
-    _update,
+from piper_kernels.ops import linear_projections
+from piper_kernels.ops._linear.convrot.int8 import (
+    _backend,
+    _functional,
+    _ops,
+    reference,
 )
+from piper_kernels.weights import ConvRotInt8Tensor
 
 
 class _RecordingBackend:
@@ -164,7 +166,7 @@ def test_eager_validated_linear_uses_shared_op(
         lambda metadata: launched.append(metadata.get()["name"]),
     )
 
-    actual = convrot_int8_linear(value, weight, bias, activation_fn=activation_fn)
+    (actual,) = linear_projections(value, [(weight, bias)], activation_fn=activation_fn)
     expected = reference.linear(
         value, weight.qdata, weight.scale, group_size, bias, activation_fn=activation_fn
     )
@@ -178,8 +180,8 @@ def test_convrot_int8_linear_rejects_cpu(activation_fn):
     value, weight, bias = _operands(rows=2, width=32, outputs=7, group_size=16)
     if activation_fn == "swiglu":
         value = torch.cat((value, value / 2), dim=-1)
-    with pytest.raises(ValueError, match="requires a supported CUDA or ROCm GPU"):
-        convrot_int8_linear(value, weight, bias, activation_fn=activation_fn)
+    with pytest.raises(ValueError, match="require a supported CUDA or ROCm GPU"):
+        linear_projections(value, [(weight, bias)], activation_fn=activation_fn)
 
 
 @pytest.mark.parametrize("device", ["cpu", "meta"])

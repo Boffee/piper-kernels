@@ -19,15 +19,23 @@ from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.nn import functional as F  # noqa: N812
 
 import piper_kernels
-import piper_kernels.gguf as gguf_pkg
 import piper_kernels.weights as weights_pkg
-from piper_kernels.gguf import GGUF_QUANT_SIZES, GGUFQuantizationType
-from piper_kernels.trellis import TrellisStorage
-from piper_kernels.weights import QuantizedWeight, RowSlicePlan, SlotSpan, WeightCapabilities
-from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
-from piper_kernels.weights.convrot.trellis import ConvRotTrellisTensor
-from piper_kernels.weights.gguf import GgufTensor
-from piper_kernels.weights.sharding import shard_quantized_weight
+import piper_kernels.weights.gguf as gguf_pkg
+from piper_kernels.weights import (
+    ConvRotInt8Tensor,
+    ConvRotTrellisTensor,
+    GgufTensor,
+    QuantizedWeight,
+    RowSlicePlan,
+    SlotSpan,
+    WeightCapabilities,
+    shard_quantized_weight,
+)
+from piper_kernels.weights.gguf import (
+    GGUF_QUANT_SIZES,
+    GGUFQuantizationType,
+)
+from piper_kernels.weights.trellis import TrellisStorage
 
 
 def _make_int8_2d(*, device: str = "cpu", static_act: bool = False) -> ConvRotInt8Tensor:
@@ -258,8 +266,8 @@ import piper_kernels
 assert pathlib.Path(piper_kernels.__file__).resolve().is_relative_to(
     pathlib.Path(sys.argv[1]).resolve()
 )
-from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
-from piper_kernels.weights.convrot.trellis import ConvRotTrellisTensor
+from piper_kernels.weights._convrot.int8 import ConvRotInt8Tensor
+from piper_kernels.weights._convrot.trellis import ConvRotTrellisTensor
 
 weights = (
     ConvRotInt8Tensor.from_quantized(
@@ -287,7 +295,7 @@ for weight in weights:
         text=True,
     ).stdout.splitlines()
 
-    ops_file = package / "linear" / "convrot" / "int8" / "_ops.py"
+    ops_file = package / "ops" / "_linear" / "convrot" / "int8" / "_ops.py"
     ops_file.write_text(ops_file.read_text(encoding="utf-8") + "\n", encoding="utf-8")
 
     after = subprocess.run(
@@ -524,22 +532,35 @@ def _make_meta_trellis(
 
 def test_weights_public_contract_exports_and_meta_no_cuda_init() -> None:
     assert set(weights_pkg.__all__) == {
+        "ByteRange",
+        "ConvRotInt8Tensor",
+        "ConvRotTrellisTensor",
+        "GgufTensor",
         "QuantizedWeight",
         "RowSlicePlan",
+        "SUPPORTED_GROUP_SIZES",
         "SlotSpan",
         "WeightCapabilities",
+        "gguf",
+        "shard_quantized_weight",
+        "trellis",
+        "trellis_row_shard_byte_range",
     }
-    assert not hasattr(weights_pkg, "GgufTensor")
     assert not hasattr(gguf_pkg, "GgufTensor")
 
     # Verify meta-only probing never initializes CUDA in a cold subprocess.
     script = """
 import torch
-from piper_kernels.gguf import GGUFQuantizationType
-from piper_kernels.weights import QuantizedWeight, RowSlicePlan, SlotSpan, WeightCapabilities
-from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
-from piper_kernels.weights.convrot.trellis import ConvRotTrellisTensor
-from piper_kernels.weights.gguf import GgufTensor
+from piper_kernels.weights import (
+    ConvRotInt8Tensor,
+    ConvRotTrellisTensor,
+    GgufTensor,
+    QuantizedWeight,
+    RowSlicePlan,
+    SlotSpan,
+    WeightCapabilities,
+)
+from piper_kernels.weights.gguf import GGUFQuantizationType
 
 gguf = GgufTensor.from_storage(
     {"packed": torch.empty((4, 144), dtype=torch.uint8, device="meta")},

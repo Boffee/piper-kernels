@@ -7,7 +7,7 @@ from typing import Literal
 
 import torch
 
-from piper_kernels.weights.convrot import SUPPORTED_GROUP_SIZES
+from piper_kernels.weights import SUPPORTED_GROUP_SIZES
 
 from .inputs import normal_tensor
 
@@ -125,7 +125,7 @@ def make_convrot_inputs(
             f"ConvRot in_features {shape.in_features} is not divisible by "
             f"group size {config.group_size}"
         )
-    from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor  # noqa: PLC0415
+    from piper_kernels.weights import ConvRotInt8Tensor  # noqa: PLC0415
 
     dense = normal_tensor(
         (shape.out_features, shape.in_features),

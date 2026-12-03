@@ -4,25 +4,20 @@ import pytest
 import torch
 from _accelerators import sparse_piper_native_available
 
-from piper_kernels import (
-    SparsePiperAttention,
-    coarse_attention_residual,
-    mean_pool_block_values,
-    sparse_piper_coarse_residual,
-)
-from piper_kernels.attention.sparse_piper_attention._budget import (
+from piper_kernels import SparsePiperAttention, sparse_piper_coarse_residual
+from piper_kernels.attention._sparse_piper._budget import (
     _normalize_head_keep_ratios,
     _resolve_route_layout,
 )
-from piper_kernels.attention.sparse_piper_attention._contracts import _MINMAX_ROUTING
-from piper_kernels.attention.sparse_piper_attention._routing import (
+from piper_kernels.attention._sparse_piper._contracts import _MINMAX_ROUTING
+from piper_kernels.attention._sparse_piper._routing import (
     packed_routes_from_sequences,
     packed_routes_from_summaries,
     sequence_block_summaries,
 )
-from piper_kernels.attention.sparse_piper_attention.reference import (
-    reference_sparse_piper_attention,
-)
+from piper_kernels.attention._sparse_piper.reference import reference_sparse_piper_attention
+
+from ._coarse_reference import coarse_attention_residual, mean_pool_block_values
 
 
 @pytest.mark.gpu

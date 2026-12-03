@@ -6,18 +6,21 @@ from _accelerators import sparse_piper_native_available
 from lib.sparse_piper import reference_value_storage
 
 from piper_kernels import SparsePiperAttention
-from piper_kernels.attention.kernels.sparse_piper.layout import (
+from piper_kernels.attention._kernels.sparse_piper.layout import (
     QUERY_SCALE_ROWS,
     TILE_ROWS,
     ValueFormat,
 )
-from piper_kernels.attention.sparse_piper_attention import (
+from piper_kernels.attention._sparse_piper import (
     _backend,
     _budget,
     _contracts,
     _prepared,
     _quantized_dispatch,
     _routing,
+)
+
+from ._coarse_reference import (
     apply_coarse_attention_residual,
     coarse_attention,
     mean_pool_block_values,

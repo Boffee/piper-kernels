@@ -16,15 +16,16 @@ from triton.tools.tensor_descriptor import TensorDescriptor
 
 from piper_kernels import piper_attention
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.attention.kernels.piper.triton import conservative_value_log_scale_bound
-from piper_kernels.attention.kernels.qk_quantization.int8.sage import (
-    triton as qk_quantization,
+from piper_kernels.attention._kernels.piper.triton import conservative_value_log_scale_bound
+from piper_kernels.attention._kernels.qk_quantization.int8.sage import triton as qk_quantization
+from piper_kernels.attention._piper import (
+    _quantization,
+    _quantized_dispatch,
 )
-from piper_kernels.attention.piper_attention import _quantization, _quantized_dispatch
-from piper_kernels.attention.piper_attention._nvidia import gluon_async_copy as _gluon_async_copy
-from piper_kernels.attention.piper_attention._nvidia import policy as _policy
-from piper_kernels.attention.piper_attention._nvidia import triton as _backend
-from piper_kernels.attention.piper_attention.reference import reference_piper_attention
+from piper_kernels.attention._piper._nvidia import gluon_async_copy as _gluon_async_copy
+from piper_kernels.attention._piper._nvidia import policy as _policy
+from piper_kernels.attention._piper._nvidia import triton as _backend
+from piper_kernels.attention._piper.reference import reference_piper_attention
 
 _launch_piper_attention = _backend._launch_piper_attention
 _prepare_piper_attention = _backend._prepare_piper_attention

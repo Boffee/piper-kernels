@@ -24,19 +24,22 @@ from torch.nn.attention import SDPBackend, sdpa_kernel
 from torch.overrides import TorchFunctionMode
 from torch.utils._python_dispatch import TorchDispatchMode
 
-from piper_kernels import (
+from piper_kernels import piper_attention
+from piper_kernels.attention import (
     PiperKVChunkPool,
     freeze_kv_chunks_,
     kv_chunk_storage_specs,
-    piper_attention,
 )
-from piper_kernels.attention.piper_attention.kv_cache import KV_CHUNK_TOKENS
-from piper_kernels.attention.piper_attention.reference import (
+from piper_kernels.attention._piper.kv_cache import KV_CHUNK_TOKENS
+from piper_kernels.attention._piper.reference import (
     freeze_kv_chunks_reference,
     reference_piper_attention,
 )
-from piper_kernels.moe import MoEWeights, moe_ffn
-from piper_kernels.trellis import resolve_block_size
+from piper_kernels.ops import (
+    MoEWeights,
+    moe_ffn,
+)
+from piper_kernels.weights.trellis import resolve_block_size
 
 _SIGNED_HADAMARD_MASK = (0xF62B39F3, 0x802576E6, 0x910D4CFD, 0x4F877B5A)
 _OPCHECK_UTILS = (

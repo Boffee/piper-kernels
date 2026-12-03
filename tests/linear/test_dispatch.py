@@ -5,7 +5,7 @@ import torch
 from _accelerators import convrot_int8_w8a8_available
 from torch.nn import functional as F  # noqa: N812
 
-from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
+from piper_kernels.weights import ConvRotInt8Tensor
 
 
 @pytest.mark.parametrize("dtype", [torch.float64, torch.int64])

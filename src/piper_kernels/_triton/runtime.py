@@ -10,6 +10,8 @@ import re
 from contextlib import AbstractContextManager, nullcontext
 
 import torch
+import triton
+import triton.runtime
 
 
 def parse_triton_version(version: str) -> tuple[int, int]:
@@ -24,8 +26,6 @@ def parse_triton_version(version: str) -> tuple[int, int]:
 
 def triton_version() -> tuple[int, int]:
     """Return the installed Triton ``(major, minor)`` version tuple."""
-    import triton  # noqa: PLC0415
-
     return parse_triton_version(triton.__version__)
 
 
@@ -45,9 +45,7 @@ def supports_device(device: torch.device) -> bool:
     if device.type in ("cpu", "meta"):
         return False
     try:
-        from triton.runtime import driver  # noqa: PLC0415
-
-        active = driver.active
+        active = triton.runtime.driver.active
         if getattr(active.get_active_torch_device(), "type", None) != device.type:
             return False
         with device_context(device):

@@ -8,10 +8,10 @@ from _accelerators import forbid_device_probes, mock_rocm_target
 from torch._subclasses.fake_tensor import FakeTensorMode
 
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.gguf import GGUFQuantizationType
-from piper_kernels.linear.convrot.int8._nvidia import policy as nvidia_policy
-from piper_kernels.weights.convrot.int8 import triton as int8_weight_triton
-from piper_kernels.weights.convrot.int8._packing import fused_preparation_chunks
+from piper_kernels.ops._linear.convrot.int8._nvidia import policy as nvidia_policy
+from piper_kernels.weights._convrot.int8 import triton as int8_weight_triton
+from piper_kernels.weights._convrot.int8._packing import fused_preparation_chunks
+from piper_kernels.weights.gguf import GGUFQuantizationType
 
 
 @pytest.mark.parametrize(

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import argparse
 
-from piper_kernels.attention.scheduling import (
+from piper_kernels.attention._scheduling import (
     BLOCK_M_VALUES,
     LOOP_NUM_STAGES_VALUES,
     NUM_STAGES_VALUES,

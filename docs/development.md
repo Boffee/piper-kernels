@@ -15,22 +15,18 @@ All package paths below are under [`src/piper_kernels`](../src/piper_kernels):
 
 | Area | Responsibility |
 |---|---|
-| `attention/` | Dense, KV-decode, and sparse Piper attention APIs, references, and backends |
-| `weights/` | Weight formats, quantization math, packed storage, tensor subclasses, updates, sharding |
-| `linear/`, `conv3d/`, `moe/` | Operators consuming weight formats, references, and backend dispatch |
-| `recurrent/` | Pure-Triton causal depthwise conv1d, Gated DeltaNet, generalized RMSNorm, and decay gates |
+| `attention/` | Public attention domain (`piper_attention`, `piper_attention_decode`, `projected_attention`, `SparsePiperAttention`, KV pool, coarse residual); private `_piper/`, `_sparse_piper/`, `_kernels/`, and absorbed `_convrot_int8_*` projection fusions |
+| `ops/` | Public non-attention compute domain (`prepare_input`, `linear_*`, `ffn`, `moe_ffn`, `conv3d`, `rms_norm`, `causal_conv1d`, `gated_delta_net`, `softplus_decay_gates`); private `_linear/`, `_ffn/`, `_moe/`, `_conv3d/`, `_recurrent/` implementations |
+| `weights/` | Public weight tensor classes (`ConvRotInt8Tensor`, `ConvRotTrellisTensor`, `GgufTensor`), `QuantizedWeight` protocol, sharding, and format codec subpackages (`weights.trellis`, `weights.gguf`); private `_convrot/`, `_sharding.py`, `_dispatch.py`, `_update.py` |
 | `collectives/` | GPU-driven pure-Triton low-latency collectives (`all_reduce`, `reduce_scatter`, `all_gather`, `all_to_all`, `broadcast`, `barrier`) over caller-owned symmetric mailboxes |
-| `fusions/` | Fused ConvRot INT8 projection and attention-output kernels backing `projected_attention` |
-| `_residual/`, `_input_activations/` | Shared private residual-add and input-activation contracts |
-| `_triton/`, `attention/kernels/` | Triton target/runtime facts, compiler workarounds, shared GPU primitives |
-| `gguf/`, `trellis/`, `stochastic_quantization/` | Packed GGUF decoding, trellis encoding/decoding, rounding arithmetic |
+| `_residual/`, `_input_activations/`, `_stochastic_quantization/`, `_triton/` | Shared private residual-add, input-activation, stochastic rounding, and Triton runtime/target primitives |
 
-`_triton/` has zero internal dependencies. Shared private root packages import
-`__init__.py` without Triton (Triton code lives in `triton.py`), and `weights/`
-separates Triton-free math from `triton.py`. `trellis/` keeps generic format-level
-GPU encoding (`from_hp` and caller-supplied second-moment inputs) alongside its
-decode kernels, while calibration capture and model-level bit allocation live in
-external tooling. `tests/` mirrors this tree.
+Every non-public file and subpackage under `src/piper_kernels/` starts with `_`
+(enforced by `tests/test_architecture.py`), leaving only the seven public package
+`__init__.py` modules unprefixed. `_triton/` has zero internal dependencies.
+`weights/trellis/` keeps generic format-level GPU encoding (`from_hp` and
+caller-supplied second-moment inputs) alongside its decode kernels, while
+calibration capture and model-level bit allocation live in external tooling.
 
 ## Code conventions
 
@@ -48,7 +44,7 @@ shorthand, prefix internal names with `_`, and export public surfaces via `__all
   preconditions.
 - **Module docstrings & comments**: Non-obvious hardware or compiler *why* right next
   to code. Reserve source-local `README.md` files for cross-file binary/math specs
-  (such as [`trellis/README.md`](../src/piper_kernels/trellis/README.md)), not
+  (such as [`weights/trellis/README.md`](../src/piper_kernels/weights/trellis/README.md)), not
   per-backend summaries.
 - Edit prose in place instead of appending caveats, state library-wide caveats once, and
   put release history in `CHANGELOG.md`.
@@ -82,7 +78,7 @@ layers (`_interfaces.py`, `_plan.py`, `_dispatch.py`) gated by the Rule of Two (
 distinct implementations) and `<= 3` runtime module hops from public entry to kernel launch.
 
 Model multi-accelerator operator packages on
-[`linear/convrot/int8/`](../src/piper_kernels/linear/convrot/int8/) by grouping vendor
+[`ops/_linear/convrot/int8/`](../src/piper_kernels/ops/_linear/convrot/int8/) by grouping vendor
 files by role rather than GPU generation:
 
 - **Shared operator modules:** public dispatch, `_ops.py`, `reference.py`, shared

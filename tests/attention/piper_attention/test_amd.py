@@ -7,10 +7,14 @@ import torch
 from _accelerators import rdna4_available
 from _compile_capture import TargetCapturePass
 
-from piper_kernels import PiperKVChunkPool, freeze_kv_chunks_, piper_attention
-from piper_kernels.attention.piper_attention import dispatch
-from piper_kernels.attention.piper_attention._amd import gluon as amd_gluon
-from piper_kernels.attention.piper_attention.reference import reference_piper_attention
+from piper_kernels import piper_attention
+from piper_kernels.attention import (
+    PiperKVChunkPool,
+    freeze_kv_chunks_,
+)
+from piper_kernels.attention._piper import dispatch
+from piper_kernels.attention._piper._amd import gluon as amd_gluon
+from piper_kernels.attention._piper.reference import reference_piper_attention
 
 pytestmark = [
     pytest.mark.gpu,

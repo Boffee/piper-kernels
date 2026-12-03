@@ -6,8 +6,11 @@ from _accelerators import forbid_device_probes
 from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.utils._python_dispatch import TorchDispatchMode
 
-from piper_kernels.attention.piper_attention import _quantized_dispatch as dispatch
-from piper_kernels.fusions.convrot_int8_piper import key, value
+from piper_kernels.attention._convrot_int8_piper import (
+    key,
+    value,
+)
+from piper_kernels.attention._piper import _quantized_dispatch as dispatch
 
 
 class _MetadataOnly(TorchDispatchMode):

@@ -16,11 +16,9 @@ from piper_kernels import (
     projected_attention,
     sparse_piper_coarse_residual,
 )
-from piper_kernels.gguf import GGUFQuantizationType
-from piper_kernels.linear import prepare_input
-from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
-from piper_kernels.weights.convrot.trellis import ConvRotTrellisTensor
-from piper_kernels.weights.gguf import GgufTensor
+from piper_kernels.ops import prepare_input
+from piper_kernels.weights import ConvRotInt8Tensor, ConvRotTrellisTensor, GgufTensor
+from piper_kernels.weights.gguf import GGUFQuantizationType
 
 _gpu = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA or ROCm")
 

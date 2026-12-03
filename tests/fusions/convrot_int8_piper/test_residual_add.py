@@ -4,7 +4,7 @@ import pytest
 import torch
 from torch._subclasses.fake_tensor import FakeTensorMode
 
-from piper_kernels.fusions.convrot_int8_piper import output
+from piper_kernels.attention._convrot_int8_piper import output
 
 from .test_output import _arguments
 from .test_query import _NATIVE

@@ -8,11 +8,13 @@ import triton
 from _accelerators import piper_attention_native_available
 
 from piper_kernels import (
+    piper_attention,
+    piper_attention_decode,
+)
+from piper_kernels.attention import (
     PiperKVChunkPool,
     freeze_kv_chunks_,
     merge_attention_lse,
-    piper_attention,
-    piper_attention_decode,
 )
 
 _REQUIRES_CUDA = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")

@@ -4,8 +4,8 @@ import pytest
 import torch
 from lib.sparse_piper import reference_prepared_query, reference_value_storage
 
-from piper_kernels.attention.kernels.sparse_piper.layout import ValueFormat
-from piper_kernels.attention.sparse_piper_attention._prepared import (
+from piper_kernels.attention._kernels.sparse_piper.layout import ValueFormat
+from piper_kernels.attention._sparse_piper._prepared import (
     _PreparedSparsePiperAttention,
     _PreparedSparsePiperContext,
     _PreparedSparsePiperQuery,

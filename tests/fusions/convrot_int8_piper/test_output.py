@@ -5,8 +5,14 @@ import torch
 from _accelerators import ensure_convrot_int8_linear_ops
 from torch._subclasses.fake_tensor import FakeTensorMode
 
-from piper_kernels.attention.piper_attention import _quantized_dispatch as dispatch
-from piper_kernels.fusions.convrot_int8_piper import _backend, key, output, query, value
+from piper_kernels.attention._convrot_int8_piper import (
+    _backend,
+    key,
+    output,
+    query,
+    value,
+)
+from piper_kernels.attention._piper import _quantized_dispatch as dispatch
 
 from .test_query import _NATIVE, _launch_query_projection, _operands, _qk_quantization
 

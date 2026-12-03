@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from typing import Literal
 
 import torch
+import triton.language as tl
 from torch._subclasses.fake_tensor import FakeTensor
 
 from piper_kernels._triton.targets import AcceleratorTarget
@@ -36,10 +37,6 @@ _WINDOWS_DEFAULT_TIMEOUT_NS = 250_000_000
 
 def _triton_has_collective_primitives() -> bool:
     """Return whether the installed Triton exposes ``atomic_store`` and ``atomic_poll``."""
-    try:
-        import triton.language as tl  # noqa: PLC0415 - keep package import Triton-free
-    except ImportError:
-        return False
     return hasattr(tl, "atomic_store") and hasattr(tl, "atomic_poll")
 
 

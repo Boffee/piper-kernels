@@ -9,16 +9,22 @@ import triton
 from _accelerators import ensure_convrot_int8_linear_ops
 
 from piper_kernels import SparsePiperAttention
-from piper_kernels.attention.kernels.sparse_piper.layout import (
+from piper_kernels.attention._convrot_int8_sparse_piper import (
+    _backend,
+    key,
+    output,
+    query,
+    value,
+)
+from piper_kernels.attention._convrot_int8_sparse_piper import triton as shared_triton
+from piper_kernels.attention._convrot_int8_sparse_piper._amd import gluon as amd
+from piper_kernels.attention._convrot_int8_sparse_piper._amd import policy
+from piper_kernels.attention._kernels.sparse_piper.layout import (
     QUERY_SCALE_ROWS,
     TILE_ROWS,
     ValueFormat,
     padded_sequence_length,
 )
-from piper_kernels.fusions.convrot_int8_sparse_piper import _backend, key, output, query, value
-from piper_kernels.fusions.convrot_int8_sparse_piper import triton as shared_triton
-from piper_kernels.fusions.convrot_int8_sparse_piper._amd import gluon as amd
-from piper_kernels.fusions.convrot_int8_sparse_piper._amd import policy
 
 from ._reference import (
     assert_int8_codes_close,

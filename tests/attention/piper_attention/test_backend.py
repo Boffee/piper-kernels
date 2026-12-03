@@ -15,11 +15,15 @@ from _accelerators import (
 from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.utils._python_dispatch import TorchDispatchMode
 
-from piper_kernels import kv_chunk_storage_specs, piper_attention
+from piper_kernels import piper_attention
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.attention.piper_attention import _backend, _validation
-from piper_kernels.attention.piper_attention._amd import gluon as _amd_gluon
-from piper_kernels.attention.piper_attention._nvidia import triton as _nvidia_triton
+from piper_kernels.attention import kv_chunk_storage_specs
+from piper_kernels.attention._piper import (
+    _backend,
+    _validation,
+)
+from piper_kernels.attention._piper._amd import gluon as _amd_gluon
+from piper_kernels.attention._piper._nvidia import triton as _nvidia_triton
 
 
 class _CustomOpRecorder(TorchDispatchMode):

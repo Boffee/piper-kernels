@@ -5,11 +5,13 @@ import torch
 
 from piper_kernels import piper_attention
 from piper_kernels._triton import runtime
-from piper_kernels.gguf import GGUFQuantizationType
-from piper_kernels.linear.convrot.int8 import _backend, _generic
-from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
-from piper_kernels.weights.convrot.int8 import triton as int8_weight_triton
-from piper_kernels.weights.gguf import GgufTensor
+from piper_kernels.ops._linear.convrot.int8 import (
+    _backend,
+    _generic,
+)
+from piper_kernels.weights import ConvRotInt8Tensor, GgufTensor
+from piper_kernels.weights._convrot.int8 import triton as int8_weight_triton
+from piper_kernels.weights.gguf import GGUFQuantizationType
 
 pytestmark = [
     pytest.mark.gpu,

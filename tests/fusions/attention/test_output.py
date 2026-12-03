@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 import pytest
 import torch
 
-from piper_kernels.fusions.attention._output import run_chunked_attention_output
+from piper_kernels.attention._fusion._output import run_chunked_attention_output
 
 
 @pytest.mark.gpu

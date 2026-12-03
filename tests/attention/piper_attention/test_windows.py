@@ -7,8 +7,8 @@ import torch
 from _accelerators import exact_sm120_available
 
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.attention.piper_attention._nvidia import policy
-from piper_kernels.attention.piper_attention._nvidia import triton as backend
+from piper_kernels.attention._piper._nvidia import policy
+from piper_kernels.attention._piper._nvidia import triton as backend
 
 
 def _piper_gpu_available():

@@ -4,8 +4,8 @@ import pytest
 import torch
 
 import piper_kernels
-from piper_kernels.attention.piper_attention import piper_attention
-from piper_kernels.attention.piper_attention.reference import reference_piper_attention
+from piper_kernels.attention import piper_attention
+from piper_kernels.attention._piper.reference import reference_piper_attention
 
 
 @pytest.fixture

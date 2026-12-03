@@ -8,10 +8,15 @@ import pytest
 import torch
 from _accelerators import sparse_piper_native_available
 
-from piper_kernels import SparsePiperAttention, mean_pool_block_values
-from piper_kernels.attention.kernels._grid import select_block_grid
-from piper_kernels.attention.kernels.qk_quantization.int8.sage import triton as qk_quantization
-from piper_kernels.attention.sparse_piper_attention import _contracts, _summaries_triton
+from piper_kernels import SparsePiperAttention
+from piper_kernels.attention._kernels._grid import select_block_grid
+from piper_kernels.attention._kernels.qk_quantization.int8.sage import triton as qk_quantization
+from piper_kernels.attention._sparse_piper import (
+    _contracts,
+    _summaries_triton,
+)
+
+from ._coarse_reference import mean_pool_block_values
 
 
 def test_select_block_grid_respects_strides_and_cuda_grid_y_limit():
@@ -33,9 +38,7 @@ def preparation():
     pytest.importorskip("triton")
     if not torch.cuda.is_available():
         pytest.skip("requires a GPU")
-    from piper_kernels.attention.sparse_piper_attention import (  # noqa: PLC0415
-        triton as preparation,
-    )
+    from piper_kernels.attention._sparse_piper import triton as preparation  # noqa: PLC0415
 
     return preparation
 

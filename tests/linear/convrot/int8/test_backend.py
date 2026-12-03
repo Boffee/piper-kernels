@@ -19,13 +19,16 @@ from torch.utils._python_dispatch import TorchDispatchMode
 
 from piper_kernels import _residual
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.gguf import GGUFQuantizationType
-from piper_kernels.linear.convrot import convrot_int8_linear
-from piper_kernels.linear.convrot.int8 import _backend, _functional
-from piper_kernels.linear.convrot.int8 import triton as linear_triton
-from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor, _update
-from piper_kernels.weights.convrot.int8 import triton as int8_weight_triton
-from piper_kernels.weights.gguf import GgufTensor
+from piper_kernels.ops import linear_projections
+from piper_kernels.ops._linear.convrot.int8 import (
+    _backend,
+    _functional,
+)
+from piper_kernels.ops._linear.convrot.int8 import triton as linear_triton
+from piper_kernels.weights import ConvRotInt8Tensor, GgufTensor
+from piper_kernels.weights._convrot.int8 import _update
+from piper_kernels.weights._convrot.int8 import triton as int8_weight_triton
+from piper_kernels.weights.gguf import GGUFQuantizationType
 
 nvidia = _backend._nvidia_backend
 amd = _backend._amd_backend
@@ -773,7 +776,7 @@ def test_validated_operations_launch_gpu_kernels(operation):
         if operation == "linear":
             activation = torch.randn(3, 128, device="cuda", dtype=torch.bfloat16)
             bias = torch.randn(32, device="cuda", dtype=torch.bfloat16)
-            output = convrot_int8_linear(activation, weight, bias, activation_fn="swiglu")
+            (output,) = linear_projections(activation, [(weight, bias)], activation_fn="swiglu")
             assert output.shape == (3, 32)
             assert output.isfinite().all()
         elif operation == "add_":

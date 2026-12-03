@@ -7,9 +7,7 @@ import torch
 from _accelerators import rdna4_available
 
 from piper_kernels import piper_attention
-from piper_kernels.fusions.convrot_int8_piper import key, output, query, value  # noqa: F401
-from piper_kernels.linear.convrot import convrot_int8_linear
-from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
+from piper_kernels.weights import ConvRotInt8Tensor
 
 from .test_query import _launch_query_projection
 
@@ -466,7 +464,7 @@ def test_rdna4_gluon_windowed_attention_output_gqa_matches_piper_attention(
         .transpose(1, 2)
         .reshape(1, sequence, -1)
     )
-    expected = convrot_int8_linear(
+    expected = torch.nn.functional.linear(
         attended,
         ConvRotInt8Tensor.from_quantized(
             out_weight, out_scale, group_size=64, logical_dtype=torch.bfloat16

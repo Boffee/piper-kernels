@@ -8,8 +8,7 @@ still tracks views of a weight created outside it, which requires normal-tensor 
 import pytest
 import torch
 
-from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
-from piper_kernels.weights.convrot.trellis import ConvRotTrellisTensor
+from piper_kernels.weights import ConvRotInt8Tensor, ConvRotTrellisTensor
 
 _GRAD_MODES = [
     pytest.param(torch.no_grad, id="no_grad"),

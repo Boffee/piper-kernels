@@ -6,12 +6,12 @@ import pytest
 import torch
 
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.attention.piper_attention._nvidia.policy import (
+from piper_kernels.attention._piper._nvidia.policy import (
     PiperAttentionExecutionPlan,
     groups_qk_scales,
     select_execution_plan,
 )
-from piper_kernels.attention.piper_attention._nvidia.triton import (
+from piper_kernels.attention._piper._nvidia.triton import (
     _prepare_piper_attention,
     default_execution_plan,
 )

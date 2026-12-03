@@ -6,7 +6,7 @@ import pytest
 import torch
 from _compile_capture import TargetCapturePass
 
-from piper_kernels.linear.convrot.int8.reference import linear_prepared
+from piper_kernels.ops._linear.convrot.int8.reference import linear_prepared
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])

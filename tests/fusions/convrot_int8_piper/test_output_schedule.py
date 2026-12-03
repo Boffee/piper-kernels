@@ -6,7 +6,7 @@ import pytest
 import torch
 from _accelerators import forbid_device_probes, mock_cuda_target, mock_rocm_target
 
-from piper_kernels.fusions.convrot_int8_piper import _schedule
+from piper_kernels.attention._convrot_int8_piper import _schedule
 
 
 @pytest.mark.parametrize(

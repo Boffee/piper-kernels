@@ -6,7 +6,7 @@ import pytest
 import torch
 
 from piper_kernels import SparsePiperAttention
-from piper_kernels.fusions.convrot_int8_sparse_piper import output as output_fusion
+from piper_kernels.attention._convrot_int8_sparse_piper import output as output_fusion
 
 from ._helpers import output_available
 from .test_attention import _HEAD_DIM, _HEADS, _operands, _prepare

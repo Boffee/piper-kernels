@@ -39,9 +39,9 @@ from lib.tuning import (
 )
 
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.linear.convrot.int8 import _backend as linear_backend
-from piper_kernels.linear.convrot.int8.reference import linear as reference_linear
-from piper_kernels.weights.convrot import SUPPORTED_GROUP_SIZES
+from piper_kernels.ops._linear.convrot.int8 import _backend as linear_backend
+from piper_kernels.ops._linear.convrot.int8.reference import linear as reference_linear
+from piper_kernels.weights import SUPPORTED_GROUP_SIZES
 
 _MATMUL_KERNEL_VALUES = ("triton", "gluon_async_copy", "gluon_tma")
 _MATMUL_GROUP_M_VALUES = (0, 8, 16)

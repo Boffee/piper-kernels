@@ -9,7 +9,7 @@ from _accelerators import rocm_fences_only_lds
 from triton.backends.compiler import GPUTarget
 from triton.experimental.gluon._runtime import GluonASTSource
 
-from piper_kernels.attention.sparse_piper_attention._amd import gluon as amd_gluon
+from piper_kernels.attention._sparse_piper._amd import gluon as amd_gluon
 
 pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="ROCm support is Linux-only")
 

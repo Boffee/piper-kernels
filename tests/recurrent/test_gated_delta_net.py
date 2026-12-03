@@ -14,11 +14,11 @@ from triton.backends.compiler import GPUTarget
 from triton.compiler import ASTSource
 
 from piper_kernels import gated_delta_net, softplus_decay_gates
-from piper_kernels.recurrent.reference import (
+from piper_kernels.ops._recurrent.reference import (
     gated_delta_net_reference,
     softplus_decay_gates_reference,
 )
-from piper_kernels.recurrent.triton_gdn import (
+from piper_kernels.ops._recurrent.triton_gdn import (
     gdn_chunk_kkt_cumsum_kernel,
     gdn_chunk_output_kernel,
     gdn_chunk_solve_tril_kernel,

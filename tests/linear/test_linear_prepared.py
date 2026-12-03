@@ -24,19 +24,18 @@ from torch.nn import functional as F  # noqa: N812
 from torch.utils._python_dispatch import TorchDispatchMode
 
 from piper_kernels import rms_norm
-from piper_kernels.gguf import GGUFQuantizationType
-from piper_kernels.linear import (
+from piper_kernels.ops import (
+    NormGateType,
     PreparedInput,
     linear_prepared,
     linear_projections,
     prepare_input,
 )
-from piper_kernels.linear.convrot import convrot_int8_linear
-from piper_kernels.recurrent.reference import NormGateType, rms_norm_reference
-from piper_kernels.trellis import resolve_layout
-from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
-from piper_kernels.weights.convrot.trellis import ConvRotTrellisTensor
-from piper_kernels.weights.gguf import GgufTensor
+from piper_kernels.ops._linear.convrot.int8 import _functional as int8_functional
+from piper_kernels.ops._recurrent.reference import rms_norm_reference
+from piper_kernels.weights import ConvRotInt8Tensor, ConvRotTrellisTensor, GgufTensor
+from piper_kernels.weights.gguf import GGUFQuantizationType
+from piper_kernels.weights.trellis import resolve_layout
 
 _T = TypeVar("_T")
 
@@ -335,9 +334,39 @@ def test_convrot_int8_prepare_and_projections_gpu(
         o1, o2, o3 = linear_projections(
             x, [(w1, b1), w2, w3], activation_fn=activation_fn, up_first=up_first
         )
-        r1 = convrot_int8_linear(x, w1, b1, activation_fn=activation_fn, up_first=up_first)
-        r2 = convrot_int8_linear(x, w2, activation_fn=activation_fn, up_first=up_first)
-        r3 = convrot_int8_linear(x, w3, activation_fn=activation_fn, up_first=up_first)
+        r1 = int8_functional.linear(
+            x,
+            w1.qdata,
+            w1.scale,
+            w1.dtype,
+            w1.group_size,
+            b1,
+            activation_fn=activation_fn,
+            input_scale=w1.act_per_tensor_scale,
+            up_first=up_first,
+        )
+        r2 = int8_functional.linear(
+            x,
+            w2.qdata,
+            w2.scale,
+            w2.dtype,
+            w2.group_size,
+            None,
+            activation_fn=activation_fn,
+            input_scale=w2.act_per_tensor_scale,
+            up_first=up_first,
+        )
+        r3 = int8_functional.linear(
+            x,
+            w3.qdata,
+            w3.scale,
+            w3.dtype,
+            w3.group_size,
+            None,
+            activation_fn=activation_fn,
+            input_scale=w3.act_per_tensor_scale,
+            up_first=up_first,
+        )
         assert torch.equal(o1, r1)
         assert torch.equal(o2, r2)
         assert torch.equal(o3, r3)
@@ -369,8 +398,16 @@ def test_convrot_trellis_prepare_and_projections_gpu(
     assert prep.format == "convrot_int8"
     out = linear_prepared(prep, w_trellis, bias)
     w_trellis_int8 = _decode_trellis_as_int8(w_trellis)
-    expected = convrot_int8_linear(
-        x, w_trellis_int8, bias, activation_fn=activation_fn, up_first=up_first
+    expected = int8_functional.linear(
+        x,
+        w_trellis_int8.qdata,
+        w_trellis_int8.scale,
+        w_trellis_int8.dtype,
+        w_trellis_int8.group_size,
+        bias,
+        activation_fn=activation_fn,
+        input_scale=w_trellis_int8.act_per_tensor_scale,
+        up_first=up_first,
     )
     assert torch.equal(out, expected)
 
@@ -769,10 +806,32 @@ def test_activated_prepared_linear_gpu(activation_fn: str, up_first: bool) -> No
         x, [w_trellis, w_int8, w_dense], activation_fn=activation_fn, up_first=up_first
     )
     assert torch.equal(
-        ot, convrot_int8_linear(x, w_trellis_int8, activation_fn=activation_fn, up_first=up_first)
+        ot,
+        int8_functional.linear(
+            x,
+            w_trellis_int8.qdata,
+            w_trellis_int8.scale,
+            w_trellis_int8.dtype,
+            w_trellis_int8.group_size,
+            None,
+            activation_fn=activation_fn,
+            input_scale=w_trellis_int8.act_per_tensor_scale,
+            up_first=up_first,
+        ),
     )
     assert torch.equal(
-        oi, convrot_int8_linear(x, w_int8, activation_fn=activation_fn, up_first=up_first)
+        oi,
+        int8_functional.linear(
+            x,
+            w_int8.qdata,
+            w_int8.scale,
+            w_int8.dtype,
+            w_int8.group_size,
+            None,
+            activation_fn=activation_fn,
+            input_scale=w_int8.act_per_tensor_scale,
+            up_first=up_first,
+        ),
     )
     expected_act = _apply_reference_activation(x, activation_fn, up_first=up_first)
     assert torch.allclose(od, F.linear(expected_act, w_dense), atol=1e-2, rtol=1e-2)
@@ -1205,8 +1264,11 @@ def test_torch_compile_dense_nn_parameter_fullgraph() -> None:
 
 
 def test_unified_prepare_input_validation_boundaries_cpu() -> None:
-    from piper_kernels.ffn import ffn  # noqa: PLC0415
-    from piper_kernels.moe import MoEWeights, moe_ffn  # noqa: PLC0415
+    from piper_kernels.ops import (  # noqa: PLC0415
+        MoEWeights,
+        ffn,
+        moe_ffn,
+    )
 
     torch.manual_seed(105)
     hidden, inter, slots = 64, 64, 3
@@ -1276,7 +1338,7 @@ def _make_shared_moe_block_weights(
     slots: int,
     device: torch.device,
 ) -> tuple[ConvRotInt8Tensor, torch.Tensor, torch.Tensor, object]:
-    from piper_kernels.moe import MoEWeights  # noqa: PLC0415
+    from piper_kernels.ops import MoEWeights  # noqa: PLC0415
 
     w_router = ConvRotInt8Tensor.from_hp(
         torch.randn(slots, hidden, dtype=torch.bfloat16) * 0.05, group_size=256
@@ -1333,8 +1395,11 @@ def _assert_shared_moe_block_compile_and_cudagraph(
     *,
     slots: int,
 ) -> None:
-    from piper_kernels.ffn import ffn  # noqa: PLC0415
-    from piper_kernels.moe import MoEWeights, moe_ffn  # noqa: PLC0415
+    from piper_kernels.ops import (  # noqa: PLC0415
+        MoEWeights,
+        ffn,
+        moe_ffn,
+    )
 
     assert isinstance(moe_weights, MoEWeights)
     hidden = x.shape[-1]
@@ -1393,8 +1458,11 @@ def _assert_shared_moe_block_compile_and_cudagraph(
 @_trellis_w8a8
 @pytest.mark.parametrize("moe_kind", ["convrot_int8", "convrot_trellis"])
 def test_unified_prepare_input_shared_across_linear_ffn_and_moe_gpu(moe_kind: str) -> None:
-    from piper_kernels.ffn import ffn  # noqa: PLC0415
-    from piper_kernels.moe import MoEWeights, moe_ffn  # noqa: PLC0415
+    from piper_kernels.ops import (  # noqa: PLC0415
+        MoEWeights,
+        ffn,
+        moe_ffn,
+    )
 
     torch.manual_seed(106)
     device = torch.device("cuda")
@@ -1954,8 +2022,11 @@ def _assert_fused_moe_block_cudagraph(
     w_shared_down: torch.Tensor,
     moe_weights: object,
 ) -> None:
-    from piper_kernels.ffn import ffn  # noqa: PLC0415
-    from piper_kernels.moe import MoEWeights, moe_ffn  # noqa: PLC0415
+    from piper_kernels.ops import (  # noqa: PLC0415
+        MoEWeights,
+        ffn,
+        moe_ffn,
+    )
 
     assert isinstance(moe_weights, MoEWeights)
     static_delta = delta.clone()
@@ -2010,8 +2081,11 @@ def _assert_fused_moe_block_cudagraph(
 @_trellis_w8a8
 @pytest.mark.parametrize("moe_kind", ["convrot_int8", "convrot_trellis"])
 def test_prepare_input_fused_norm_shared_moe_block_gpu(moe_kind: str) -> None:
-    from piper_kernels.ffn import ffn  # noqa: PLC0415
-    from piper_kernels.moe import MoEWeights, moe_ffn  # noqa: PLC0415
+    from piper_kernels.ops import (  # noqa: PLC0415
+        MoEWeights,
+        ffn,
+        moe_ffn,
+    )
 
     torch.manual_seed(741)
     device = torch.device("cuda")
@@ -2368,7 +2442,7 @@ def test_fused_norm_rotate_quantize_kernel_compiles_zero_spills(
     from triton.backends.compiler import GPUTarget  # noqa: PLC0415
     from triton.compiler import ASTSource  # noqa: PLC0415
 
-    from piper_kernels.weights.convrot.int8.triton import (  # noqa: PLC0415
+    from piper_kernels.weights._convrot.int8.triton import (  # noqa: PLC0415
         rms_norm_rotate_quantize_rows_kernel,
     )
 

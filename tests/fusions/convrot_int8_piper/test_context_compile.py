@@ -12,9 +12,13 @@ from torch._subclasses.fake_tensor import FakeTensorMode
 from triton.backends.compiler import GPUTarget
 from triton.experimental.gluon._runtime import GluonASTSource
 
-from piper_kernels.fusions.convrot_int8_piper import _backend, key, value
-from piper_kernels.fusions.convrot_int8_piper import triton as projection
-from piper_kernels.fusions.convrot_int8_projection import triton as shared_projection
+from piper_kernels.attention._convrot_int8_piper import (
+    _backend,
+    key,
+    value,
+)
+from piper_kernels.attention._convrot_int8_piper import triton as projection
+from piper_kernels.attention._convrot_int8_projection import triton as shared_projection
 
 from .test_query import _compile_rdna4_launch, _operands
 

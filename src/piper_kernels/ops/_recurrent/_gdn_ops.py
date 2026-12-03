@@ -1,0 +1,743 @@
+"""Boundary validation, custom_op registration, and dispatch for Gated DeltaNet and gates."""
+
+from __future__ import annotations
+
+import contextlib
+from collections.abc import Iterator
+from contextvars import ContextVar
+
+import torch
+from torch._guards import detect_fake_mode
+
+from piper_kernels._triton import runtime
+from piper_kernels._validation import validate_finite_float
+
+from . import triton_gdn
+from ._ops import (
+    _SUPPORTED_DTYPES,
+    _is_fake_or_compiling,
+    _reject_autograd,
+    _require_strided,
+    _tensors_may_overlap,
+    _validate_int32_1d,
+)
+from .reference import softplus_decay_gates_reference
+
+_VALIDATED_GDN: ContextVar[tuple[int, ...] | None] = ContextVar(
+    "piper_gated_delta_net_validated_state", default=None
+)
+
+
+@contextlib.contextmanager
+def _prevalidated_gdn(tensors: tuple[torch.Tensor | None, ...]) -> Iterator[None]:
+    token = _VALIDATED_GDN.set(tuple(id(t) for t in tensors))
+    try:
+        yield
+    finally:
+        _VALIDATED_GDN.reset(token)
+
+
+def _check_positive_dim(dim: int | torch.SymInt, name: str) -> None:
+    if isinstance(dim, torch.SymInt):
+        torch._check(dim >= 1, lambda: f"{name} must be >= 1")
+    elif dim < 1:
+        raise ValueError(f"{name} must be >= 1, got {dim}")
+
+
+def _validate_gdn_gate_3d(
+    tensor: torch.Tensor,
+    *,
+    name: str,
+    shape: tuple[int | torch.SymInt, int | torch.SymInt, int | torch.SymInt],
+    dtype: torch.dtype,
+    device: torch.device,
+) -> None:
+    _require_strided(tensor, name=name)
+    if tensor.device != device:
+        raise ValueError(f"{name} must be on {device}, got {tensor.device}")
+    if tensor.dtype not in (dtype, torch.float32):
+        raise ValueError(f"{name} dtype must match query ({dtype}) or float32, got {tensor.dtype}")
+    if tensor.ndim != 3 or tuple(tensor.shape) != shape:
+        raise ValueError(f"{name} must have shape {list(shape)}, got {tuple(tensor.shape)}")
+
+
+def _validate_gdn_qkv_and_gates(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    g: torch.Tensor | None,
+    beta: torch.Tensor,
+) -> tuple[
+    int | torch.SymInt,
+    int | torch.SymInt,
+    int | torch.SymInt,
+    int | torch.SymInt,
+    int | torch.SymInt,
+    int | torch.SymInt,
+]:
+    _require_strided(query, name="query")
+    if query.ndim != 4:
+        raise ValueError(
+            f"query must have shape [batch, seq_len, h_k, d_k], got {tuple(query.shape)}"
+        )
+    if query.dtype not in _SUPPORTED_DTYPES:
+        raise ValueError(f"query dtype must be float16, bfloat16, or float32, got {query.dtype}")
+    batch, seq_len, h_k, d_k = query.shape
+    device = query.device
+    dtype = query.dtype
+    _check_positive_dim(h_k, "query h_k")
+    _check_positive_dim(d_k, "query d_k")
+
+    _require_strided(key, name="key")
+    if key.device != device or key.dtype is not dtype or tuple(key.shape) != tuple(query.shape):
+        raise ValueError(
+            f"key must match query device ({device}), dtype ({dtype}), and shape "
+            f"{tuple(query.shape)}, got {key.device}, {key.dtype}, {tuple(key.shape)}"
+        )
+
+    _require_strided(value, name="value")
+    if value.device != device or value.dtype is not dtype:
+        raise ValueError(
+            f"value must match query device ({device}) and dtype ({dtype}), "
+            f"got {value.device}, {value.dtype}"
+        )
+    if value.ndim != 4 or value.shape[0] != batch or value.shape[1] != seq_len:
+        raise ValueError(
+            f"value must have shape [{batch}, {seq_len}, h_v, d_v], got {tuple(value.shape)}"
+        )
+    h_v = value.shape[2]
+    d_v = value.shape[3]
+    _check_positive_dim(h_v, "value h_v")
+    _check_positive_dim(d_v, "value d_v")
+    if isinstance(h_v, torch.SymInt) or isinstance(h_k, torch.SymInt):
+        torch._check(h_v % h_k == 0, lambda: "value h_v must be divisible by query h_k")
+    elif h_v % h_k != 0:
+        raise ValueError(f"value h_v ({h_v}) must be divisible by query h_k ({h_k})")
+
+    gate_shape = (batch, seq_len, h_v)
+    _validate_gdn_gate_3d(beta, name="beta", shape=gate_shape, dtype=dtype, device=device)
+    if g is not None:
+        _validate_gdn_gate_3d(g, name="g", shape=gate_shape, dtype=dtype, device=device)
+
+    return batch, seq_len, h_k, d_k, h_v, d_v
+
+
+def _validate_gdn_pending(
+    pending_key: torch.Tensor | None,
+    pending_value: torch.Tensor | None,
+    pending_g: torch.Tensor | None,
+    pending_beta: torch.Tensor | None,
+    pending_len: torch.Tensor | None,
+    *,
+    has_g: bool,
+    dims: tuple[
+        int | torch.SymInt,
+        int | torch.SymInt,
+        int | torch.SymInt,
+        int | torch.SymInt,
+        int | torch.SymInt,
+    ],
+    dtype: torch.dtype,
+    device: torch.device,
+) -> None:
+    batch, h_k, d_k, h_v, d_v = dims
+    core = (pending_key, pending_value, pending_beta, pending_len)
+    provided = sum(t is not None for t in core)
+    if provided == 0:
+        if pending_g is not None:
+            raise ValueError(
+                "pending_g requires pending_key, pending_value, pending_beta, and pending_len"
+            )
+        return
+    if provided != len(core):
+        raise ValueError(
+            "pending_key, pending_value, pending_beta, and pending_len must be provided together"
+        )
+    if (pending_g is not None) != has_g:
+        raise ValueError("pending_g must be provided if and only if g is provided")
+
+    assert pending_key is not None
+    assert pending_value is not None
+    assert pending_beta is not None
+    assert pending_len is not None
+
+    _require_strided(pending_key, name="pending_key")
+    if (
+        pending_key.device != device
+        or pending_key.dtype is not dtype
+        or pending_key.ndim != 4
+        or pending_key.shape[0] != batch
+        or pending_key.shape[2] != h_k
+        or pending_key.shape[3] != d_k
+    ):
+        raise ValueError(
+            f"pending_key must match device ({device}), dtype ({dtype}), and shape "
+            f"[{batch}, pending_cap, {h_k}, {d_k}], got {tuple(pending_key.shape)}"
+        )
+    p_cap = pending_key.shape[1]
+
+    _require_strided(pending_value, name="pending_value")
+    if (
+        pending_value.device != device
+        or pending_value.dtype is not dtype
+        or tuple(pending_value.shape) != (batch, p_cap, h_v, d_v)
+    ):
+        raise ValueError(
+            f"pending_value must match device ({device}), dtype ({dtype}), and shape "
+            f"[{batch}, {p_cap}, {h_v}, {d_v}], got {tuple(pending_value.shape)}"
+        )
+
+    p_gate_shape = (batch, p_cap, h_v)
+    _validate_gdn_gate_3d(
+        pending_beta, name="pending_beta", shape=p_gate_shape, dtype=dtype, device=device
+    )
+    if pending_g is not None:
+        _validate_gdn_gate_3d(
+            pending_g, name="pending_g", shape=p_gate_shape, dtype=dtype, device=device
+        )
+    _validate_int32_1d(pending_len, name="pending_len", batch=batch, device=device)
+
+
+def _validate_gdn_state(
+    state: torch.Tensor,
+    *,
+    batch: int | torch.SymInt,
+    h_v: int | torch.SymInt,
+    d_k: int | torch.SymInt,
+    d_v: int | torch.SymInt,
+    device: torch.device,
+    state_indices: torch.Tensor | None,
+    will_mutate: bool,
+) -> None:
+    _require_strided(state, name="state")
+    if state.device != device:
+        raise ValueError(f"state must be on {device}, got {state.device}")
+    if state.dtype not in _SUPPORTED_DTYPES:
+        raise ValueError(f"state dtype must be float16, bfloat16, or float32, got {state.dtype}")
+    if state.ndim != 4 or state.shape[1] != h_v or state.shape[2] != d_k or state.shape[3] != d_v:
+        raise ValueError(
+            f"state must have shape [num_slots, {h_v}, {d_k}, {d_v}], got {tuple(state.shape)}"
+        )
+    if state_indices is None and state.shape[0] != batch:
+        raise ValueError(
+            f"state must have batch size {batch} when state_indices is None, got {state.shape[0]}"
+        )
+    if state.numel() > 0:
+        s0, s1, s2, s3 = state.stride()
+        if d_v > 1 and s3 != 1:
+            raise ValueError(f"state must have contiguous d_v (stride(3) == 1), got {s3}")
+        if d_k > 1 and s2 < d_v:
+            raise ValueError(f"state stride(2) ({s2}) must be >= d_v ({d_v})")
+        min_head_stride = d_k * s2 if d_k > 1 else d_v
+        if h_v > 1 and s1 < min_head_stride:
+            raise ValueError(f"state stride(1) ({s1}) must be >= {min_head_stride}")
+        min_slot_stride = h_v * s1 if h_v > 1 else min_head_stride
+        if state.shape[0] > 1 and s0 < min_slot_stride:
+            raise ValueError(f"state slots must not overlap: stride(0)={s0} < {min_slot_stride}")
+    if (
+        will_mutate
+        and not torch.compiler.is_compiling()
+        and state.is_inference()
+        and not torch.is_inference_mode_enabled()
+    ):
+        raise RuntimeError(
+            "Inplace update to inference tensor state outside InferenceMode is not allowed."
+        )
+
+
+def _validate_gated_delta_net(  # noqa: PLR0913, PLR0917 - mirrors custom_op schema
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    g: torch.Tensor | None,
+    beta: torch.Tensor,
+    scale: float | None,
+    use_qk_l2norm: bool,
+    l2norm_eps: float | None,
+    state: torch.Tensor | None,
+    state_indices: torch.Tensor | None,
+    pending_key: torch.Tensor | None,
+    pending_value: torch.Tensor | None,
+    pending_g: torch.Tensor | None,
+    pending_beta: torch.Tensor | None,
+    pending_len: torch.Tensor | None,
+    commit: bool,
+) -> tuple[float | None, float]:
+    """Validate all ``gated_delta_net`` metadata before mutating any state."""
+    if not isinstance(use_qk_l2norm, bool):
+        raise TypeError(f"use_qk_l2norm must be a bool, got {type(use_qk_l2norm).__name__}")
+    if not isinstance(commit, bool):
+        raise TypeError(f"commit must be a bool, got {type(commit).__name__}")
+    resolved_scale = (
+        None
+        if scale is None
+        else validate_finite_float(scale, "gated_delta_net scale must be a finite float")
+    )
+    if l2norm_eps is None:
+        resolved_eps = 1e-6
+    else:
+        resolved_eps = validate_finite_float(
+            l2norm_eps, "gated_delta_net l2norm_eps must be finite and non-negative"
+        )
+        if torch.compiler.is_compiling() or isinstance(resolved_eps, torch.SymFloat):
+            torch._check(resolved_eps >= 0.0, lambda: "gated_delta_net l2norm_eps must be >= 0")
+        elif resolved_eps < 0.0:
+            raise ValueError(f"gated_delta_net l2norm_eps must be >= 0, got {resolved_eps}")
+
+    batch, _seq_len, h_k, d_k, h_v, d_v = _validate_gdn_qkv_and_gates(query, key, value, g, beta)
+    device = query.device
+    dtype = query.dtype
+
+    _validate_gdn_pending(
+        pending_key,
+        pending_value,
+        pending_g,
+        pending_beta,
+        pending_len,
+        has_g=g is not None,
+        dims=(batch, h_k, d_k, h_v, d_v),
+        dtype=dtype,
+        device=device,
+    )
+
+    if state_indices is not None:
+        if state is None:
+            raise ValueError("state_indices requires state to be provided")
+        _validate_int32_1d(state_indices, name="state_indices", batch=batch, device=device)
+
+    if state is not None:
+        will_mutate = commit or pending_key is not None
+        _validate_gdn_state(
+            state,
+            batch=batch,
+            h_v=h_v,
+            d_k=d_k,
+            d_v=d_v,
+            device=device,
+            state_indices=state_indices,
+            will_mutate=will_mutate,
+        )
+        if will_mutate and not torch.compiler.is_compiling():
+            for name, read_tensor in (
+                ("query", query),
+                ("key", key),
+                ("value", value),
+                ("g", g),
+                ("beta", beta),
+                ("state_indices", state_indices),
+                ("pending_key", pending_key),
+                ("pending_value", pending_value),
+                ("pending_g", pending_g),
+                ("pending_beta", pending_beta),
+                ("pending_len", pending_len),
+            ):
+                if read_tensor is not None and _tensors_may_overlap(read_tensor, state):
+                    raise ValueError(f"{name} must not overlap state in storage")
+
+    return resolved_scale, resolved_eps
+
+
+@torch.library.custom_op("piper_kernels::gated_delta_net", mutates_args=("state",))
+def _gated_delta_net_op(  # noqa: PLR0913, PLR0917 - PyTorch custom_op schema requires flat positional args
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    g: torch.Tensor | None,
+    beta: torch.Tensor,
+    scale: float | None,
+    use_qk_l2norm: bool,
+    l2norm_eps: float,
+    state: torch.Tensor | None,
+    state_indices: torch.Tensor | None,
+    pending_key: torch.Tensor | None,
+    pending_value: torch.Tensor | None,
+    pending_g: torch.Tensor | None,
+    pending_beta: torch.Tensor | None,
+    pending_len: torch.Tensor | None,
+    commit: bool,
+) -> torch.Tensor:
+    tensors = (
+        query,
+        key,
+        value,
+        g,
+        beta,
+        state,
+        state_indices,
+        pending_key,
+        pending_value,
+        pending_g,
+        pending_beta,
+        pending_len,
+    )
+    cached = _VALIDATED_GDN.get()
+    if cached is not None:
+        _VALIDATED_GDN.set(None)
+    if cached is None or cached != tuple(id(t) for t in tensors):
+        _reject_autograd(*tensors, operator="gated_delta_net")
+        scale, l2norm_eps = _validate_gated_delta_net(
+            query,
+            key,
+            value,
+            g,
+            beta,
+            scale,
+            use_qk_l2norm,
+            l2norm_eps,
+            state,
+            state_indices,
+            pending_key,
+            pending_value,
+            pending_g,
+            pending_beta,
+            pending_len,
+            commit,
+        )
+
+    batch, seq_len, _h_k, d_k = query.shape
+    h_v = value.shape[2]
+    d_v = value.shape[3]
+    if query.device.type == "meta":
+        return torch.empty((batch, seq_len, h_v, d_v), dtype=query.dtype, device=query.device)
+
+    if not runtime.supports_device(query.device):
+        raise ValueError(
+            f"gated_delta_net requires a supported CUDA or ROCm GPU, got {query.device}"
+        )
+
+    resolved_scale = (d_k**-0.5) if scale is None else scale
+    if not triton_gdn.can_launch_gdn_triton(d_k):
+        raise ValueError(
+            f"gated_delta_net requires 1 <= d_k <= 256 for Triton execution, got d_k={d_k}"
+        )
+    return triton_gdn.gated_delta_net_triton(
+        query,
+        key,
+        value,
+        g,
+        beta,
+        scale=resolved_scale,
+        use_qk_l2norm=use_qk_l2norm,
+        l2norm_eps=l2norm_eps,
+        state=state,
+        state_indices=state_indices,
+        pending_key=pending_key,
+        pending_value=pending_value,
+        pending_g=pending_g,
+        pending_beta=pending_beta,
+        pending_len=pending_len,
+        commit=commit,
+    )
+
+
+@_gated_delta_net_op.register_fake
+def _gated_delta_net_fake(  # noqa: PLR0913, PLR0917 - mirrors custom_op schema
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    g: torch.Tensor | None,
+    beta: torch.Tensor,
+    scale: float | None,
+    use_qk_l2norm: bool,
+    l2norm_eps: float,
+    state: torch.Tensor | None,
+    state_indices: torch.Tensor | None,
+    pending_key: torch.Tensor | None,
+    pending_value: torch.Tensor | None,
+    pending_g: torch.Tensor | None,
+    pending_beta: torch.Tensor | None,
+    pending_len: torch.Tensor | None,
+    commit: bool,
+) -> torch.Tensor:
+    tensors = (
+        query,
+        key,
+        value,
+        g,
+        beta,
+        state,
+        state_indices,
+        pending_key,
+        pending_value,
+        pending_g,
+        pending_beta,
+        pending_len,
+    )
+    _reject_autograd(*tensors, operator="gated_delta_net")
+    _validate_gated_delta_net(
+        query,
+        key,
+        value,
+        g,
+        beta,
+        scale,
+        use_qk_l2norm,
+        l2norm_eps,
+        state,
+        state_indices,
+        pending_key,
+        pending_value,
+        pending_g,
+        pending_beta,
+        pending_len,
+        commit,
+    )
+    return torch.empty(
+        (query.shape[0], query.shape[1], value.shape[2], value.shape[3]),
+        dtype=query.dtype,
+        device=query.device,
+    )
+
+
+def gated_delta_net(  # noqa: PLR0913 - unified decode/prefill/MTP operator signature
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    g: torch.Tensor | None,
+    beta: torch.Tensor,
+    *,
+    scale: float | None = None,
+    use_qk_l2norm: bool = True,
+    l2norm_eps: float | None = None,
+    state: torch.Tensor | None = None,
+    state_indices: torch.Tensor | None = None,
+    pending_key: torch.Tensor | None = None,
+    pending_value: torch.Tensor | None = None,
+    pending_g: torch.Tensor | None = None,
+    pending_beta: torch.Tensor | None = None,
+    pending_len: torch.Tensor | None = None,
+    commit: bool = True,
+) -> torch.Tensor:
+    """Apply Gated DeltaNet recurrence across decode, MTP verify, and chunked prefill.
+
+    Args:
+        query: Query tensor ``[batch, seq_len, h_k, d_k]`` in ``float16``, ``bfloat16``,
+            or ``float32`` (arbitrary strides supported; zero-copy packed-QKV views work).
+        key: Key tensor matching ``query`` shape, dtype, and device.
+        value: Value tensor ``[batch, seq_len, h_v, d_v]`` with ``h_v % h_k == 0``
+            (native GQA head sharing) matching ``query`` dtype and device.
+        g: Optional non-positive log-decay tensor ``[batch, seq_len, h_v]`` in
+            ``query.dtype`` or ``float32`` (caller precondition: ``g <= 0``; positive
+            values may overflow chunk-level exponentials on GPU chunked prefill). Pass
+            ``None`` for plain DeltaNet (no decay).
+        beta: Update gate tensor ``[batch, seq_len, h_v]`` in ``query.dtype`` or ``float32``.
+        scale: Optional query scaling factor; defaults to ``d_k ** -0.5``.
+        use_qk_l2norm: Whether to apply FP32 L2 normalization to ``query`` and ``key``
+            (and ``pending_key``) prior to recurrence. When ``False``, callers must pass
+            well-conditioned keys (e.g., pre-normalized with ``beta * ||k||_2^2 < 2``) so
+            the chunked WY triangular inverse remains stable.
+        l2norm_eps: Non-negative epsilon for L2 normalization; defaults to ``1e-6``.
+        state: Optional caller-owned recurrent state ``[num_slots, h_v, d_k, d_v]`` in
+            ``float32`` (recommended), ``bfloat16``, or ``float16`` with contiguous ``d_v``
+            and non-overlapping slots. Mutated in place when ``commit=True`` or pending
+            replay tensors are provided.
+        state_indices: Optional 1-D ``int32`` slot mapping ``[batch]`` into ``state``;
+            indices ``< 0`` or ``>= num_slots`` start from zero state and skip writeback.
+            For mutating calls (``commit=True`` or ``pending_*`` provided), valid in-range
+            slot indices within a batch must be distinct (an unchecked caller precondition
+            to avoid inference-time content scans or host readbacks; duplicate out-of-range
+            guard slots are allowed). When ``None``, row ``b`` maps to ``state[b]``.
+        pending_key: Optional uncommitted draft keys ``[batch, pending_cap, h_k, d_k]``.
+        pending_value: Optional uncommitted draft values ``[batch, pending_cap, h_v, d_v]``.
+        pending_g: Optional uncommitted draft non-positive log-decay
+            ``[batch, pending_cap, h_v]`` (required iff ``g`` is not ``None`` when
+            pending replay is provided; caller precondition ``pending_g <= 0``).
+        pending_beta: Optional uncommitted draft update gates ``[batch, pending_cap, h_v]``.
+        pending_len: Optional 1-D ``int32`` accepted prefix counts ``[batch]`` clamped to
+            ``[0, pending_cap]``, replayed into ``state`` before evaluating ``query/key/value``.
+        commit: When ``True`` (default), commit ``state`` through ``pending_*`` (if provided)
+            and the current inputs. When ``False``, evaluate the current inputs read-only
+            while committing only ``pending_*[:pending_len]`` (leaving ``state`` untouched
+            when ``pending_*`` is ``None``).
+
+    Returns:
+        Output activations of shape ``[batch, seq_len, h_v, d_v]`` in ``query.dtype``.
+        Accumulates state transitions in FP32 and never issues host readbacks. On GPU
+        chunked prefill (``seq_len >= 16``, ``d_k <= 128``), intermediate chunk states
+        cast to ``query.dtype`` for tensor-core matmuls; use ``bfloat16`` or ``float32``
+        inputs when FP32 state entries may exceed ``float16`` range.
+    """
+    tensors = (
+        query,
+        key,
+        value,
+        g,
+        beta,
+        state,
+        state_indices,
+        pending_key,
+        pending_value,
+        pending_g,
+        pending_beta,
+        pending_len,
+    )
+    _reject_autograd(*tensors, operator="gated_delta_net")
+    resolved_scale, resolved_eps = _validate_gated_delta_net(
+        query,
+        key,
+        value,
+        g,
+        beta,
+        scale,
+        use_qk_l2norm,
+        l2norm_eps,
+        state,
+        state_indices,
+        pending_key,
+        pending_value,
+        pending_g,
+        pending_beta,
+        pending_len,
+        commit,
+    )
+    if query.device.type not in ("cuda", "meta"):
+        raise ValueError(
+            f"gated_delta_net requires a supported CUDA or ROCm GPU, got {query.device}"
+        )
+    if _is_fake_or_compiling(tensors):
+        return torch.ops.piper_kernels.gated_delta_net.default(
+            query,
+            key,
+            value,
+            g,
+            beta,
+            resolved_scale,
+            use_qk_l2norm,
+            resolved_eps,
+            state,
+            state_indices,
+            pending_key,
+            pending_value,
+            pending_g,
+            pending_beta,
+            pending_len,
+            commit,
+        )
+    with _prevalidated_gdn(tensors):
+        return torch.ops.piper_kernels.gated_delta_net.default(
+            query,
+            key,
+            value,
+            g,
+            beta,
+            resolved_scale,
+            use_qk_l2norm,
+            resolved_eps,
+            state,
+            state_indices,
+            pending_key,
+            pending_value,
+            pending_g,
+            pending_beta,
+            pending_len,
+            commit,
+        )
+
+
+def _validate_softplus_decay_gates(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    a_log: torch.Tensor,
+    dt_bias: torch.Tensor | None,
+) -> None:
+    _require_strided(a, name="a", allow_neg_conj=True)
+    if a.ndim < 1:
+        raise ValueError(f"a must have at least 1 dimension, got shape {tuple(a.shape)}")
+    if a.dtype not in _SUPPORTED_DTYPES:
+        raise ValueError(f"a dtype must be float16, bfloat16, or float32, got {a.dtype}")
+    device = a.device
+    num_heads = a.shape[-1]
+
+    _require_strided(b, name="b", allow_neg_conj=True)
+    if b.device != device:
+        raise ValueError(f"b must be on {device}, got {b.device}")
+    if b.dtype not in _SUPPORTED_DTYPES:
+        raise ValueError(f"b dtype must be float16, bfloat16, or float32, got {b.dtype}")
+    if tuple(b.shape) != tuple(a.shape):
+        raise ValueError(f"b shape {tuple(b.shape)} must match a shape {tuple(a.shape)}")
+
+    _require_strided(a_log, name="a_log", allow_neg_conj=True)
+    if a_log.device != device:
+        raise ValueError(f"a_log must be on {device}, got {a_log.device}")
+    if a_log.dtype not in _SUPPORTED_DTYPES:
+        raise ValueError(f"a_log dtype must be float16, bfloat16, or float32, got {a_log.dtype}")
+    if a_log.ndim != 1 or a_log.shape[0] != num_heads:
+        raise ValueError(f"a_log must have shape [{num_heads}], got {tuple(a_log.shape)}")
+
+    if dt_bias is not None:
+        _require_strided(dt_bias, name="dt_bias", allow_neg_conj=True)
+        if dt_bias.device != device:
+            raise ValueError(f"dt_bias must be on {device}, got {dt_bias.device}")
+        if dt_bias.dtype not in _SUPPORTED_DTYPES:
+            raise ValueError(
+                f"dt_bias dtype must be float16, bfloat16, or float32, got {dt_bias.dtype}"
+            )
+        if dt_bias.ndim != 1 or dt_bias.shape[0] != num_heads:
+            raise ValueError(f"dt_bias must have shape [{num_heads}], got {tuple(dt_bias.shape)}")
+
+
+def softplus_decay_gates(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    a_log: torch.Tensor,
+    dt_bias: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute FP32 Gated DeltaNet / Mamba decay and update gates in a single fused launch.
+
+    Computes ``g = -exp(a_log) * softplus(a + dt_bias)`` (overflow-safe threshold ``20.0``)
+    and ``beta = sigmoid(b)`` in ``float32`` across arbitrary ``[..., num_heads]`` shapes
+    and strided slices (including zero-copy views of packed ``in_proj_ab`` projections).
+    Runs a single Triton kernel on supported GPUs (eager, CUDA Graph, and ``torch.compile``),
+    with GPU PyTorch fallback for autograd and non-Triton layouts.
+    """
+    _validate_softplus_decay_gates(a, b, a_log, dt_bias)
+    if a.device.type not in ("cuda", "meta"):
+        raise ValueError(
+            f"softplus_decay_gates requires a supported CUDA or ROCm GPU, got {a.device}"
+        )
+    all_tensors = tuple(t for t in (a, b, a_log, dt_bias) if t is not None)
+    needs_grad = torch.is_grad_enabled() and any(t.requires_grad for t in all_tensors)
+    if (a.device.type == "meta" or a.numel() == 0) and not needs_grad:
+        return (
+            torch.empty(a.shape, dtype=torch.float32, device=a.device),
+            torch.empty(b.shape, dtype=torch.float32, device=b.device),
+        )
+
+    is_compiling = torch.compiler.is_compiling()
+    is_standalone_fake = (not is_compiling) and (detect_fake_mode(all_tensors) is not None)
+    if (
+        a.device.type == "cuda"
+        and not is_compiling
+        and not is_standalone_fake
+        and not needs_grad
+        and not runtime.supports_device(a.device)
+    ):
+        raise ValueError(
+            f"softplus_decay_gates requires a supported CUDA or ROCm GPU, got {a.device}"
+        )
+    num_heads = a.shape[-1]
+    triton_ok = (
+        (a.device.type == "cuda")
+        and (not needs_grad)
+        and (not is_standalone_fake)
+        and (not isinstance(num_heads, torch.SymInt))
+    )
+    if triton_ok and not is_compiling:
+        triton_ok = not any(t.is_neg() or t.is_conj() for t in all_tensors)
+    if triton_ok:
+        if is_compiling:
+            a = torch.resolve_neg(torch.resolve_conj(a))
+            b = torch.resolve_neg(torch.resolve_conj(b))
+            a_log = torch.resolve_neg(torch.resolve_conj(a_log))
+            if dt_bias is not None:
+                dt_bias = torch.resolve_neg(torch.resolve_conj(dt_bias))
+        if triton_gdn.can_launch_softplus_decay_gates(a, b):
+            return triton_gdn.softplus_decay_gates_triton(a, b, a_log, dt_bias)
+
+    return softplus_decay_gates_reference(a, b, a_log, dt_bias)
+
+
+__all__ = [
+    "gated_delta_net",
+    "softplus_decay_gates",
+]

@@ -5,7 +5,7 @@ import torch
 from _accelerators import forbid_device_probes, mock_cuda_target
 from torch._subclasses.fake_tensor import FakeTensorMode
 
-from piper_kernels.fusions.convrot_int8_piper import output
+from piper_kernels.attention._convrot_int8_piper import output
 
 from .test_context_validation import _MetadataOnly, _OutputOnly
 from .test_output import _arguments

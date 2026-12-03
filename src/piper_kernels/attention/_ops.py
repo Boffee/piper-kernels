@@ -9,9 +9,8 @@ operator without FX graph pattern matching.
 from __future__ import annotations
 
 import math
-import sys
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Literal, TypeGuard, cast
+from typing import Literal, TypeGuard, cast
 
 import torch
 from torch._subclasses.fake_tensor import FakeTensor
@@ -19,44 +18,41 @@ from torch.nn import functional
 
 from piper_kernels._residual import apply_optional_residual
 from piper_kernels._validation import validate_positive_finite_float
+from piper_kernels.attention._piper.dispatch import piper_attention
+from piper_kernels.attention._sparse_piper._contracts import (
+    validate_block_lengths,
+    validate_force_tiles,
+    validate_sparse_query_blocks,
+)
+from piper_kernels.attention._sparse_piper.coarse import sparse_piper_coarse_residual
+from piper_kernels.attention._sparse_piper.dispatch import SparsePiperAttention
+from piper_kernels.ops._linear._ops import (
+    PreparedInput,
+    _validate_prepared_compatibility,
+    linear_prepared,
+    linear_projections,
+    prepare_input,
+)
+from piper_kernels.weights._convrot.int8.tensor import ConvRotInt8Tensor
+from piper_kernels.weights._convrot.trellis.tensor import ConvRotTrellisTensor
 from piper_kernels.weights._dispatch import QuantizedWeight
 from piper_kernels.weights._views import require_untransposed
 
-if TYPE_CHECKING:
-    from piper_kernels.attention.sparse_piper_attention import SparsePiperAttention
-    from piper_kernels.linear._ops import PreparedInput
-    from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
-    from piper_kernels.weights.convrot.trellis import ConvRotTrellisTensor
+from . import _convrot_int8
 
 _ACTIVATION_DTYPES = (torch.float16, torch.bfloat16)
 
 
-def _is_loaded_instance(value: object, module_name: str, class_name: str) -> bool:
-    module = sys.modules.get(module_name)
-    if module is None:
-        return False
-    cls = getattr(module, class_name, None)
-    return isinstance(cls, type) and isinstance(value, cls)
-
-
 def _is_convrot_int8(weight: object) -> TypeGuard[ConvRotInt8Tensor]:
-    return _is_loaded_instance(
-        weight, "piper_kernels.weights.convrot.int8.tensor", "ConvRotInt8Tensor"
-    )
+    return isinstance(weight, ConvRotInt8Tensor)
 
 
 def _is_convrot_trellis(weight: object) -> TypeGuard[ConvRotTrellisTensor]:
-    return _is_loaded_instance(
-        weight, "piper_kernels.weights.convrot.trellis.tensor", "ConvRotTrellisTensor"
-    )
+    return isinstance(weight, ConvRotTrellisTensor)
 
 
 def _is_sparse_piper(value: object) -> TypeGuard[SparsePiperAttention]:
-    return _is_loaded_instance(
-        value,
-        "piper_kernels.attention.sparse_piper_attention.dispatch",
-        "SparsePiperAttention",
-    )
+    return isinstance(value, SparsePiperAttention)
 
 
 def _leaf_tensors(tensor: torch.Tensor) -> tuple[torch.Tensor, ...]:
@@ -454,12 +450,6 @@ def _validate_sparse_routing(
             f"SparsePiperAttention profile has {profile_heads} heads, but q_weight has {q_heads}"
         )
 
-    from piper_kernels.attention.sparse_piper_attention._contracts import (  # noqa: PLC0415
-        validate_block_lengths,
-        validate_force_tiles,
-        validate_sparse_query_blocks,
-    )
-
     if spec.block_lengths is not None:
         if not isinstance(spec.block_lengths, torch.Tensor):
             raise ValueError("projected_attention block_lengths must be a torch.Tensor or None")
@@ -699,11 +689,6 @@ def _validate_prepared_input(
 ) -> tuple[torch.Tensor | None, ...]:
     if prepared_input is None:
         return ()
-    from piper_kernels.linear._ops import (  # noqa: PLC0415
-        PreparedInput,
-        _validate_prepared_compatibility,
-    )
-
     if not isinstance(prepared_input, PreparedInput):
         raise TypeError(
             f"projected_attention prepared_input must be PreparedInput or None, "
@@ -820,13 +805,9 @@ def _linear_op(
     if prepared is not None:
         if not isinstance(weight, QuantizedWeight):
             return _dense_linear(prepared.data, weight, bias)
-        from piper_kernels.linear import linear_prepared  # noqa: PLC0415
-
         return linear_prepared(prepared, weight, bias)
     if not isinstance(weight, QuantizedWeight):
         return _dense_linear(x, weight, bias)
-    from piper_kernels.linear import linear_prepared, prepare_input  # noqa: PLC0415
-
     return linear_prepared(prepare_input(x, weight), weight, bias)
 
 
@@ -852,8 +833,6 @@ def _project_qkv_general(
                 _dense_linear(kv_source, weights.k, weights.k_bias),
                 _dense_linear(kv_source, weights.v, weights.v_bias),
             )
-        from piper_kernels.linear import linear_projections  # noqa: PLC0415
-
         k_proj, v_proj = linear_projections(
             kv_source, [(weights.k, weights.k_bias), (weights.v, weights.v_bias)]
         )
@@ -865,8 +844,6 @@ def _project_qkv_general(
             _dense_linear(kv_source, weights.k, weights.k_bias),
             _dense_linear(kv_source, weights.v, weights.v_bias),
         )
-    from piper_kernels.linear import linear_projections  # noqa: PLC0415
-
     if kv_source is input:
         q_proj, k_proj, v_proj = linear_projections(
             input,
@@ -886,8 +863,6 @@ def _project_qkv_general(
 
 def _slice_weight_rows(weight: torch.Tensor, start: int, end: int) -> torch.Tensor:
     if _is_convrot_int8(weight):
-        from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor  # noqa: PLC0415
-
         return ConvRotInt8Tensor.from_quantized(
             weight.qdata[start:end],
             weight.scale[start:end],
@@ -900,8 +875,6 @@ def _slice_weight_rows(weight: torch.Tensor, start: int, end: int) -> torch.Tens
 
 def _slice_weight_cols(weight: torch.Tensor, start: int, end: int) -> torch.Tensor:
     if _is_convrot_int8(weight):
-        from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor  # noqa: PLC0415
-
         return ConvRotInt8Tensor.from_quantized(
             weight.qdata[:, start:end].contiguous(),
             weight.scale,
@@ -965,10 +938,6 @@ def _run_general_single_slice(
             force_tile_counts=sparse_spec.force_tile_counts,
         )
         if sparse_spec.coarse_gate is not None or sparse_spec.coarse_gate_weight is not None:
-            from piper_kernels.attention.sparse_piper_attention import (  # noqa: PLC0415
-                sparse_piper_coarse_residual,
-            )
-
             assert sparse_spec.coarse_scale is not None
             if sparse_spec.coarse_gate is not None:
                 gate_tensor = sparse_spec.coarse_gate
@@ -1003,8 +972,6 @@ def _run_general_single_slice(
             and input.device.type in ("cuda", "meta")
         )
         if use_piper:
-            from piper_kernels.attention.piper_attention import piper_attention  # noqa: PLC0415
-
             attended_bhsd = piper_attention(
                 q_bhsd,
                 k_bhsd,
@@ -1066,10 +1033,6 @@ def _run_general_projected_attention(input: torch.Tensor, plan: _AttentionPlan) 
             kv_heads=plan.kv_heads,
         )
     else:
-        from piper_kernels.attention.sparse_piper_attention import (  # noqa: PLC0415
-            SparsePiperAttention,
-        )
-
         w = plan.weights
         sp = plan.sparse
         slices = plan.head_slices
@@ -1515,8 +1478,6 @@ def projected_attention(  # noqa: PLR0913
         and _is_convrot_int8(v_weight)
         and _is_convrot_int8(o_weight)
     ):
-        from piper_kernels.attention import _convrot_int8  # noqa: PLC0415
-
         fast_out = (
             _convrot_int8.try_run_dense(input, plan)
             if plan.sparse.module is None

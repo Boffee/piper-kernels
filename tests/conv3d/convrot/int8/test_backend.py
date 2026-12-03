@@ -10,7 +10,10 @@ from _accelerators import mock_cuda_target
 from torch._subclasses.fake_tensor import FakeTensorMode
 
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.conv3d.convrot.int8 import _ops, _policy
+from piper_kernels.ops._conv3d.convrot.int8 import (
+    _ops,
+    _policy,
+)
 
 _plan = partial(
     _policy.select_execution_plan,

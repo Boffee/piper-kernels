@@ -7,7 +7,10 @@ from zipfile import ZipFile
 
 import torch
 
-from piper_kernels.gguf import GGUF_QUANT_SIZES, GGUFQuantizationType
+from piper_kernels.weights.gguf import (
+    GGUF_QUANT_SIZES,
+    GGUFQuantizationType,
+)
 
 REFERENCE_PATH = Path(__file__).with_name("reference.zip")
 

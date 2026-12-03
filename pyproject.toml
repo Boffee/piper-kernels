@@ -84,10 +84,11 @@ ignore = [
 "benchmarks/*.py" = ["T201"]
 "src/piper_kernels/_triton/*.py" = ["ANN", "PLR0913", "PLR0917"]
 "src/piper_kernels/**/triton.py" = ["ANN", "PLR0913", "PLR0917"]
-"src/piper_kernels/gguf/triton.py" = [
+"src/piper_kernels/**/_triton.py" = ["ANN", "PLR0913", "PLR0917"]
+"src/piper_kernels/weights/gguf/_triton.py" = [
     "ANN", "PLR0911", "PLR0912", "PLR0915", "PLR1714", "SIM108", "SIM109",
 ]
-"src/piper_kernels/attention/piper_attention/_quantization.py" = [
+"src/piper_kernels/attention/_piper/_quantization.py" = [
     "ANN", "PLR0913", "PLR0917",
 ]
 "tests/**/*.py" = ["ANN", "ARG", "PLR2004", "S101"]

@@ -1,4 +1,4 @@
-"""Benchmarks for piper_kernels.recurrent operators on Qwen4 anchor shapes."""
+"""Benchmarks for piper_kernels.ops recurrent operators on Qwen4 anchor shapes."""
 
 from __future__ import annotations
 
@@ -8,20 +8,20 @@ from functools import partial
 
 import torch
 
-from piper_kernels.linear import prepare_input
-from piper_kernels.recurrent import (
+from piper_kernels.ops import (
     causal_conv1d,
     gated_delta_net,
+    prepare_input,
     rms_norm,
     softplus_decay_gates,
 )
-from piper_kernels.recurrent.reference import (
+from piper_kernels.ops._recurrent.reference import (
     causal_conv1d_reference,
     gated_delta_net_reference,
     rms_norm_reference,
     softplus_decay_gates_reference,
 )
-from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
+from piper_kernels.weights import ConvRotInt8Tensor
 
 
 def _bench_us(
@@ -351,7 +351,7 @@ def _bench_decay_gates(dtype: torch.dtype, *, cudagraph: bool = False) -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Benchmark piper_kernels.recurrent operators")
+    parser = argparse.ArgumentParser(description="Benchmark piper_kernels.ops recurrent operators")
     parser.add_argument("--dtype", choices=("bf16", "fp16", "fp32"), default="bf16")
     parser.add_argument("--cudagraph", action="store_true", help="Time inside CUDA Graph replay")
     args = parser.parse_args()

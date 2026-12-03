@@ -24,8 +24,8 @@ from piper_kernels.collectives import (
     collective_capabilities,
     collective_mailbox_specs,
 )
-from piper_kernels.collectives.reference import all_reduce_reference
-from piper_kernels.collectives.triton import barrier_kernel
+from piper_kernels.collectives._reference import all_reduce_reference
+from piper_kernels.collectives._triton import barrier_kernel
 
 from ._helpers import (
     HIP_ONLY,

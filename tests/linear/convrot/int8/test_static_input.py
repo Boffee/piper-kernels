@@ -5,7 +5,7 @@ import torch
 from _accelerators import convrot_int8_w8a8_available, ensure_convrot_int8_linear_ops
 from _oracles import rotate_groups
 
-from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
+from piper_kernels.weights import ConvRotInt8Tensor
 
 _DEVICES = [
     pytest.param(

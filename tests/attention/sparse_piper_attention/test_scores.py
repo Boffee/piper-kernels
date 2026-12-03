@@ -6,7 +6,11 @@ import pytest
 import torch
 from _accelerators import exact_sm120_available, rdna4_available
 
-from piper_kernels.attention.sparse_piper_attention import _budget, _contracts, _routing
+from piper_kernels.attention._sparse_piper import (
+    _budget,
+    _contracts,
+    _routing,
+)
 
 pytestmark = pytest.mark.gpu
 

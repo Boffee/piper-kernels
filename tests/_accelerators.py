@@ -161,9 +161,7 @@ def ensure_convrot_int8_linear_ops() -> None:
     """Register ConvRot INT8 linear custom ops via public ``F.linear`` if not yet loaded."""
     if hasattr(torch.ops.piper_kernels, "convrot_int8_linear"):
         return
-    from piper_kernels.weights.convrot.int8 import (  # noqa: PLC0415 - keep import lazy
-        ConvRotInt8Tensor,
-    )
+    from piper_kernels.weights import ConvRotInt8Tensor  # noqa: PLC0415
 
     weight = ConvRotInt8Tensor.from_quantized(
         torch.empty(32, 64, dtype=torch.int8, device="meta"),

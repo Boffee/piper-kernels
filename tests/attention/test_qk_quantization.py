@@ -3,10 +3,10 @@
 import pytest
 import torch
 
-from piper_kernels.attention.kernels.qk_quantization.int8.sage import (
+from piper_kernels.attention._kernels.qk_quantization.int8.sage import (
     triton as triton_qk_quantization,
 )
-from piper_kernels.attention.kernels.qk_quantization.int8.sage.reference import (
+from piper_kernels.attention._kernels.qk_quantization.int8.sage.reference import (
     encode_residual_int8,
     quantize_query_key,
     quantize_tile_centered_query_key,

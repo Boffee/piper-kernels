@@ -1,4 +1,4 @@
-"""Unified ``piper_kernels.conv3d.conv3d`` dense, quantized, and validation contracts."""
+"""Unified ``piper_kernels.ops._conv3d.conv3d`` dense, quantized, and validation contracts."""
 
 from __future__ import annotations
 
@@ -6,10 +6,9 @@ import pytest
 import torch
 from torch.nn import functional
 
-from piper_kernels.conv3d import conv3d
-from piper_kernels.gguf import GGUFQuantizationType
-from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
-from piper_kernels.weights.gguf import GgufTensor
+from piper_kernels.ops import conv3d
+from piper_kernels.weights import ConvRotInt8Tensor, GgufTensor
+from piper_kernels.weights.gguf import GGUFQuantizationType
 
 
 def _dense_reference(  # noqa: PLR0913

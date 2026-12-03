@@ -4,8 +4,8 @@ import pytest
 import torch
 from _accelerators import convrot_int8_w8a8_available
 
-from piper_kernels.linear.convrot import convrot_int8_linear
-from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
+from piper_kernels.ops import linear_projections
+from piper_kernels.weights import ConvRotInt8Tensor
 
 
 def _weight(
@@ -36,12 +36,11 @@ def _call_linear(
 ) -> torch.Tensor:
     if input_activation is None:
         return torch.nn.functional.linear(activation, weight, bias)
-    return convrot_int8_linear(
+    return linear_projections(
         activation,
-        weight,
-        bias,
+        [(weight, bias)],
         activation_fn=input_activation,  # type: ignore[arg-type]
-    )
+    )[0]
 
 
 @pytest.mark.parametrize("input_activation", [None, "gelu_tanh", "swiglu"])
@@ -61,7 +60,7 @@ def test_linear_rejects_activation_weight_dtype_mismatch(
     ("violation", "message"),
     [
         ("shape", "bias must have shape"),
-        ("device", "must share a device"),
+        ("device", "must share (a )?device"),
         ("dtype", "must be FP16, BF16, or FP32"),
         ("layout", "bias must use strided layout"),
     ],
@@ -234,11 +233,11 @@ def test_operations_revalidate_canonical_storage_layout(
         if operation == "linear":
             return torch.nn.functional.linear(torch.empty(3, 32), weight)
         if operation == "swiglu":
-            return convrot_int8_linear(
+            return linear_projections(
                 torch.empty(3, 64),
-                weight,
+                [weight],
                 activation_fn="swiglu",
-            )
+            )[0]
         if operation == "addmm":
             return weight.addmm_(torch.empty(7, 3), torch.empty(3, 32))
         return weight.add_(torch.empty(7, 32))

@@ -7,10 +7,13 @@ import torch
 from _accelerators import rdna4_available
 from torch.nn import functional
 
-from piper_kernels.conv3d import conv3d
-from piper_kernels.conv3d.convrot.int8 import _policy, reference
-from piper_kernels.conv3d.convrot.int8 import triton as shared
-from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
+from piper_kernels.ops import conv3d
+from piper_kernels.ops._conv3d.convrot.int8 import (
+    _policy,
+    reference,
+)
+from piper_kernels.ops._conv3d.convrot.int8 import triton as shared
+from piper_kernels.weights import ConvRotInt8Tensor
 
 _CAUSAL_PADDING = {
     "none": (0, 0, 0, 0, 2, 0),

@@ -9,7 +9,7 @@ from _accelerators import exact_sm120_available, mock_cuda_target
 
 from piper_kernels import _residual
 from piper_kernels._residual import triton as residual_kernels
-from piper_kernels.linear.convrot.int8 import _backend
+from piper_kernels.ops._linear.convrot.int8 import _backend
 
 pytestmark = [
     pytest.mark.gpu,

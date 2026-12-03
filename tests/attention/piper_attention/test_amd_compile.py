@@ -13,8 +13,8 @@ from triton.backends.compiler import GPUTarget
 from triton.experimental.gluon._runtime import GluonASTSource
 
 from piper_kernels._triton import amd_compiler_workarounds
-from piper_kernels.attention.piper_attention import _kv_compile
-from piper_kernels.attention.piper_attention._amd import gluon as amd_gluon
+from piper_kernels.attention._piper import _kv_compile
+from piper_kernels.attention._piper._amd import gluon as amd_gluon
 
 pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="ROCm support is Linux-only")
 
@@ -124,7 +124,7 @@ def _compile_llvm_ir_with_scalar_fma(scalar_fma: bool, head_dim: int = 128) -> s
     script = f"""
 import sys
 from triton.experimental.gluon import language as gl
-from piper_kernels.attention.kernels.piper._amd import fragments
+from piper_kernels.attention._kernels.piper._amd import fragments
 
 fragments._SCALAR_FMA = gl.constexpr({scalar_fma!r})
 sys.path.insert(0, {str(tests_root)!r})

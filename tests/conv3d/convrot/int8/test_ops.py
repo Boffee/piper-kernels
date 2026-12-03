@@ -4,9 +4,15 @@ import pytest
 import torch
 
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.conv3d import SpatialPaddingMode, conv3d
-from piper_kernels.conv3d.convrot.int8 import _policy, reference
-from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
+from piper_kernels.ops import (
+    SpatialPaddingMode,
+    conv3d,
+)
+from piper_kernels.ops._conv3d.convrot.int8 import (
+    _policy,
+    reference,
+)
+from piper_kernels.weights import ConvRotInt8Tensor
 
 _CAUSAL_PADDING: dict[str, tuple[tuple[int, int, int, int, int, int], SpatialPaddingMode]] = {
     "none": ((0, 0, 0, 0, 2, 0), "zeros"),
@@ -413,7 +419,7 @@ def test_triton_group_norm_silu_conv3d_matches_reference(channels, height, width
 @pytest.mark.gpu
 @pytest.mark.skipif(not _native_available(), reason="requires a native Conv3D backend")
 def test_group_norm_preserves_small_variance_at_large_frame_offsets():
-    from piper_kernels.conv3d.convrot.int8 import triton as backend  # noqa: PLC0415
+    from piper_kernels.ops._conv3d.convrot.int8 import triton as backend  # noqa: PLC0415
 
     torch.manual_seed(31415)
     offsets = torch.tensor([1000.0, -1000.0], device="cuda").view(1, 1, 2, 1, 1)
@@ -486,7 +492,7 @@ def _nvidia_native_available() -> bool:
 def test_sm8x_tiles_match_reference_and_production_on_any_nvidia_gpu(
     shape, outputs, padding_key, stride, fused, tile
 ):
-    from piper_kernels.conv3d.convrot.int8 import triton as backend  # noqa: PLC0415
+    from piper_kernels.ops._conv3d.convrot.int8 import triton as backend  # noqa: PLC0415
 
     torch.manual_seed(2718)
     channels = shape[1]

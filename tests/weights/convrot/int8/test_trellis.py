@@ -3,10 +3,12 @@
 import pytest
 import torch
 
-from piper_kernels.trellis import TrellisLayout, TrellisStorage
-from piper_kernels.trellis._reference import decode_reference
-from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
-from piper_kernels.weights.convrot.trellis import ConvRotTrellisTensor
+from piper_kernels.weights import ConvRotInt8Tensor, ConvRotTrellisTensor
+from piper_kernels.weights.trellis import (
+    TrellisLayout,
+    TrellisStorage,
+)
+from piper_kernels.weights.trellis._reference import decode_reference
 
 _gpu = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA or ROCm")
 _nvidia = pytest.mark.skipif(

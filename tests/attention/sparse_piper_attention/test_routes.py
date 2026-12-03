@@ -7,7 +7,7 @@ import pytest
 import torch
 from _accelerators import exact_sm120_available, rdna4_available, sm8x_available
 
-from piper_kernels.attention.sparse_piper_attention import (
+from piper_kernels.attention._sparse_piper import (
     _backend,
     _routes_triton,
     _routing,
