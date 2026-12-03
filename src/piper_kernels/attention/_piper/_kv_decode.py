@@ -11,28 +11,22 @@ import torch
 from torch._guards import detect_fake_mode
 
 from piper_kernels._triton import runtime
-from piper_kernels._validation import validate_positive_finite_float
 
 from . import _kv_prefill, _lse_merge
 from . import triton as _decode_triton
 from ._kv_overlap import _SymInt
 from ._kv_pool import (
-    _INT64_MAX,
-    _SUPPORTED_KEY_DTYPES,
     _SUPPORTED_LSE_DTYPES,
     PiperKVChunkPool,
     _is_fake_or_compiling,
     _KVChunkConfig,
     _reject_autograd,
     _reject_neg_or_conj_views,
-    _require_bool,
-    _require_int,
     _require_tensor,
-    _require_tensors,
     _resolve_checked_config,
-    _validate_int32_1d,
+    _validate_decode_boundary_args,
+    _validate_decode_common,
     _validate_pool_tensors,
-    _validate_strided_tensor,
 )
 
 _DECODE_AUTOGRAD_CHECKED: ContextVar[tuple[int, ...] | None] = ContextVar(
@@ -213,132 +207,6 @@ def merge_attention_lse(
         return merged_out.to(ref_dtype), merged_lse
 
 
-def _validate_decode_query(
-    query: torch.Tensor,
-    *,
-    device: torch.device,
-    kv_heads: _SymInt,
-    head_dim: _SymInt,
-) -> _SymInt:
-    _validate_strided_tensor(
-        query,
-        name="query",
-        device=device,
-        dtype=_SUPPORTED_KEY_DTYPES,
-        dtype_label="float16 or bfloat16",
-        ndim=4,
-        ndim_desc="4 dims [batch, q_heads, seq_q, head_dim]",
-        last_dim_contiguous=True,
-    )
-
-    batch, q_heads, seq_q, q_head_dim = query.shape
-    if batch < 0:
-        raise ValueError(f"query batch must be >= 0, got {batch}")
-    if q_heads < 1 or q_heads % kv_heads != 0:
-        raise ValueError(
-            f"query heads ({q_heads}) must be positive and divisible by kv_heads ({kv_heads})"
-        )
-    if seq_q < 1:
-        raise ValueError(f"query sequence length must be >= 1, got {seq_q}")
-    if q_head_dim != head_dim:
-        raise ValueError(f"query head_dim ({q_head_dim}) must match pool head_dim ({head_dim})")
-    return batch
-
-
-def _validate_chunk_to_slot(
-    chunk_to_slot: torch.Tensor | None,
-    *,
-    device: torch.device,
-    batch: _SymInt,
-) -> None:
-    if chunk_to_slot is None:
-        return
-    _validate_strided_tensor(
-        chunk_to_slot,
-        name="chunk_to_slot",
-        device=device,
-        dtype=torch.int32,
-        dtype_label="int32",
-    )
-    if chunk_to_slot.ndim != 2 or chunk_to_slot.shape[0] != batch:
-        raise ValueError(
-            f"chunk_to_slot must have shape [{batch}, max_chunks], got {tuple(chunk_to_slot.shape)}"
-        )
-
-
-def _validate_decode_tail_kv(
-    tensor: torch.Tensor,
-    *,
-    name: str,
-    device: torch.device,
-    dtype: torch.dtype,
-    batch: _SymInt,
-    kv_heads: _SymInt,
-    head_dim: _SymInt,
-) -> None:
-    _validate_strided_tensor(
-        tensor,
-        name=name,
-        device=device,
-        dtype=dtype,
-        dtype_label=f"query dtype ({dtype})",
-        ndim=4,
-        ndim_desc="4 dims [batch, kv_heads, tail_cap, head_dim]",
-        last_dim_contiguous=True,
-    )
-    if tensor.shape[0] != batch or tensor.shape[1] != kv_heads or tensor.shape[3] != head_dim:
-        raise ValueError(
-            f"{name} must have batch={batch}, kv_heads={kv_heads}, head_dim={head_dim}, "
-            f"got {tuple(tensor.shape)}"
-        )
-
-
-def _validate_decode_tail(
-    tail_key: torch.Tensor | None,
-    tail_value: torch.Tensor | None,
-    tail_len: torch.Tensor | None,
-    *,
-    device: torch.device,
-    dtype: torch.dtype,
-    batch: _SymInt,
-    kv_heads: _SymInt,
-    head_dim: _SymInt,
-) -> None:
-    present = (tail_key is not None, tail_value is not None, tail_len is not None)
-    if any(present) and not all(present):
-        raise ValueError(
-            "tail_key, tail_value, and tail_len must all be provided together or all omitted"
-        )
-    if not all(present):
-        return
-    assert tail_key is not None
-    assert tail_value is not None
-    assert tail_len is not None
-
-    for name, tensor in (("tail_key", tail_key), ("tail_value", tail_value)):
-        _validate_decode_tail_kv(
-            tensor,
-            name=name,
-            device=device,
-            dtype=dtype,
-            batch=batch,
-            kv_heads=kv_heads,
-            head_dim=head_dim,
-        )
-    if tail_value.shape[2] != tail_key.shape[2]:
-        raise ValueError(
-            f"tail_value length ({tail_value.shape[2]}) must match tail_key ({tail_key.shape[2]})"
-        )
-    _require_tensor(tail_len, name="tail_len")
-    _validate_int32_1d(tail_len, name="tail_len", device=device, length=batch)
-
-
-def _normalize_window_arg(value: int | None, *, name: str) -> _SymInt:
-    if value is None:
-        return -1
-    return _require_int(value, name=name, minimum=0, maximum=_INT64_MAX, allow_symint=True)
-
-
 def _validate_decode_inputs(  # noqa: PLR0913, PLR0917
     query: torch.Tensor,
     key_int8: torch.Tensor,
@@ -370,51 +238,21 @@ def _validate_decode_inputs(  # noqa: PLR0913, PLR0917
         check_disjoint=False,
     )
     device = key_int8.device
-    batch = _validate_decode_query(query, device=device, kv_heads=kv_heads, head_dim=head_dim)
-
-    _require_tensor(num_chunks, name="num_chunks")
-    _validate_int32_1d(num_chunks, name="num_chunks", device=device, length=batch)
-    _validate_chunk_to_slot(chunk_to_slot, device=device, batch=batch)
-    _validate_decode_tail(
+    resolved_scale = _validate_decode_common(
+        query,
+        chunk_to_slot,
+        num_chunks,
         tail_key,
         tail_value,
         tail_len,
+        scale,
+        is_causal,
+        active_chunks_hint,
+        window_left,
+        window_right,
         device=device,
-        dtype=query.dtype,
-        batch=batch,
         kv_heads=kv_heads,
         head_dim=head_dim,
-    )
-
-    resolved_scale = (
-        float(query.shape[-1]) ** -0.5
-        if scale is None
-        else validate_positive_finite_float(
-            scale,
-            "piper_attention_decode scale must be finite and positive",
-        )
-    )
-    _require_bool(is_causal, name="is_causal")
-    _require_int(
-        active_chunks_hint,
-        name="active_chunks_hint",
-        minimum=0,
-        maximum=_INT64_MAX,
-        allow_symint=True,
-    )
-    _require_int(
-        window_left,
-        name="window_left",
-        minimum=-1,
-        maximum=_INT64_MAX,
-        allow_symint=True,
-    )
-    _require_int(
-        window_right,
-        name="window_right",
-        minimum=-1,
-        maximum=_INT64_MAX,
-        allow_symint=True,
     )
 
     if device.type not in ("cuda", "meta"):
@@ -755,7 +593,7 @@ def piper_attention_decode(  # noqa: PLR0913
     return_lse: bool = False,
     active_chunks_hint: int = 0,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-    """Attend grouped queries against frozen K1024/V1024 ``pool`` chunks and a live tail.
+    """Attend grouped queries against frozen 1024-token ``pool`` chunks and a live tail.
 
     Args:
         query: Query states of shape ``[batch, q_heads, seq_q, head_dim]`` in
@@ -801,8 +639,8 @@ def piper_attention_decode(  # noqa: PLR0913
         ``torch.compile(fullgraph=True, dynamic=True)``, and CUDA Graph capture
         across paths:
         - On NVIDIA SM8x/SM12x and AMD RDNA4 (``gfx1200``/``gfx1201``), finalized
-          ``pool`` slots always execute native GQA-packed INT8-Q/UINT8-P
-          tensor-core attention across all ``seq_q >= 1``:
+          ``pool`` slots always execute native GQA-packed INT8-Q/UINT8-P tensor-core
+          attention across all ``seq_q >= 1``:
           - For ``seq_q < 64`` (decode and MTP verification), queries are packed by
             KV head with exact per-row quantization over ``pool`` and combined in a
             single Split-KV reduction with the direct BF16/FP16 live tail.
@@ -812,49 +650,32 @@ def piper_attention_decode(  # noqa: PLR0913
         - On other supported Triton GPUs without native quantized tensor-core Piper
           support (e.g. SM75/SM90/SM100, ``gfx942``, ``gfx1100``, ``gfx1151``),
           ``piper_attention_decode`` keeps queries and softmax weights in FP32
-          while dequantizing pool slots, running native Triton Split-KV kernels.
+          while dequantizing ``pool`` slots, running native Triton Split-KV kernels.
         - CPU execution raises ``ValueError`` (``meta`` and CUDA ``FakeTensorMode``
           tracing remain supported).
         Numerical contracts: on SM8x/SM12x and RDNA4, native INT8-Q/UINT8-P
-        frozen pool execution approximates FP32 SDPA within INT8/UINT8 Piper
-        quantization error across all ``seq_q >= 1`` rather than matching
-        FP32-Q/P Split-KV bitwise; at ``seq_q >= 64``, K1024/V1024 tail centering
-        also shares local chunk statistics across causal queries within each
-        1024-token tail chunk. Callers should keep rotated dot products
-        ``q · k_center``, ``query``, active ``tail_key``, and active value
-        buffers finite.
+        frozen pool execution approximates FP32 SDPA within quantized KV error
+        across all ``seq_q >= 1`` rather than matching FP32-Q/P Split-KV bitwise;
+        for ``seq_q >= 64``, K1024/V1024 tail centering also shares local chunk
+        statistics across causal queries within each 1024-token tail chunk. Callers
+        should keep rotated dot products ``q · k_center``, ``query``, active
+        ``tail_key``, and active value buffers finite.
     """
     if not isinstance(pool, PiperKVChunkPool):
         raise TypeError(f"pool must be a PiperKVChunkPool, got {type(pool).__name__}")
-    _require_bool(return_lse, name="return_lse")
-    _require_bool(is_causal, name="is_causal")
-    _require_int(
-        active_chunks_hint,
-        name="active_chunks_hint",
-        minimum=0,
-        maximum=_INT64_MAX,
-        allow_symint=True,
-    )
-    resolved_left = _normalize_window_arg(window_left, name="window_left")
-    resolved_right = _normalize_window_arg(window_right, name="window_right")
-    _require_tensors((("query", query), ("num_chunks", num_chunks)))
-    _require_tensors(
-        (
-            ("chunk_to_slot", chunk_to_slot),
-            ("tail_key", tail_key),
-            ("tail_value", tail_value),
-            ("tail_len", tail_len),
-        ),
-        allow_none=True,
-    )
-
-    resolved_scale: float | None = (
-        None
-        if scale is None
-        else validate_positive_finite_float(
-            scale,
-            "piper_attention_decode scale must be finite and positive",
-        )
+    resolved_scale, resolved_left, resolved_right = _validate_decode_boundary_args(
+        query,
+        chunk_to_slot,
+        num_chunks,
+        tail_key=tail_key,
+        tail_value=tail_value,
+        tail_len=tail_len,
+        scale=scale,
+        is_causal=is_causal,
+        window_left=window_left,
+        window_right=window_right,
+        return_lse=return_lse,
+        active_chunks_hint=active_chunks_hint,
     )
 
     output, lse = torch.ops.piper_kernels.piper_attention_decode.default(

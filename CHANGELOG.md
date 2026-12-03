@@ -5,6 +5,21 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ## [Unreleased]
 
+### Added
+
+- `piper_kernels.attention`: added uncentered token-major paged and 4-token sparse
+  `TrellisKVPagePool` (`2..6 bpw` independent K/V rates, `page_tokens` in `{16, 32, 64}`,
+  `head_dim` in `{128, 256}`, `trellis_kv_storage_specs`, strided `stride(0)` arena
+  views) along with `freeze_trellis_kv_pages_` and `trellis_attention_decode` supporting
+  dense paged and physical/logical 4-token sparse decode (`[B, K]` and `[B, Hkv, K]`),
+  live BF16/FP16 tails, learned attention `sinks`, causal/sliding windows, natural-log
+  `return_lse=True` / `merge_attention_lse`, `torch.compile(fullgraph=True, dynamic=True)`,
+  and CUDA/HIP Graph capture. Compute kernels currently target AMD RDNA4 (`gfx1200`/`gfx1201`)
+  and raise `ValueError` on CPU or unsupported GPUs before mutating storage (CPU staging,
+  `meta`, and CUDA `FakeTensorMode` tracing are supported; verified live on dual AMD Radeon
+  RX 9070 XT `gfx1201`, while live NVIDIA CUDA, non-RDNA4 AMD GPUs, and Windows remain
+  unexercised locally).
+
 ## [0.9.0rc4] - 2026-12-03
 
 ### Changed

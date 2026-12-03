@@ -3,7 +3,8 @@
 Piper's attention operators approximate attention through quantization. Choose the
 operator for your model's semantics, then check quality on representative inputs.
 All quantized attention compute operators (`piper_attention`,
-`SparsePiperAttention`, `freeze_kv_chunks_`, and `piper_attention_decode`) require
+`SparsePiperAttention`, `freeze_kv_chunks_`, `piper_attention_decode`,
+`freeze_trellis_kv_pages_`, and `trellis_attention_decode`) require
 a supported GPU and raise `ValueError` on CPU or unsupported GPUs before mutating
 caller-owned storage (`meta` and CUDA `FakeTensorMode` shape tracing remain
 supported; `reference.py` modules provide parity oracles, not runtime fallbacks).
@@ -13,16 +14,18 @@ supported; `reference.py` modules provide parity oracles, not runtime fallbacks)
 | `projected_attention` | Full stateless attention block (Q/K/V/O projections, optional QK-Norm, RoPE, dense/sparse attention, bounded query chunking, head slicing, residual update) | `[batch, sequence, features]` | FP16, BF16 (FP32/FP64 with `attention="sdpa"`) |
 | `piper_attention` | Every query attends all keys, or causal / sliding-window attention is needed | `[batch, heads, sequence, features]` | FP16, BF16 |
 | `piper_attention_decode` | Decoding, MTP verification, or offset-causal chunked prefill against a frozen `PiperKVChunkPool` plus live tail | Query `[batch, q_heads, seq_q, features]`; chunked pool + `[batch, kv_heads, tail_cap, features]` | FP16, BF16 |
+| `trellis_attention_decode` | Dense paged or 4-token micro-block sparse decoding against a `TrellisKVPagePool` (`2..6 bpw`, `D=128/256`, optional live tail & learned `sinks`) | Query `[batch, q_heads, seq_q, features]`; paged pool (`16`/`32`/`64` tok/page) + optional `[batch, kv_heads, tail_cap, features]` | FP16, BF16 |
 | `SparsePiperAttention` | The model supplies a block layout and per-head sparse budgets | `[batch, sequence, heads, features]` | FP16, BF16, FP32 |
 
-All three require head dimensions of 64 or 128, a contiguous final feature dimension
-(outer dimensions may be strided), matching operand devices, and are inference-only
-(use detached inputs or run under `torch.no_grad()` / `torch.inference_mode()`).
-`piper_attention` and `SparsePiperAttention` require matching
+Dense `piper_attention`, `SparsePiperAttention`, and `PiperKVChunkPool` require head
+dimensions of 64 or 128 (`TrellisKVPagePool` supports 128 or 256); all require a
+contiguous final feature dimension (outer dimensions may be strided), matching operand
+devices, and are inference-only (use detached inputs or run under `torch.no_grad()` /
+`torch.inference_mode()`). `piper_attention` and `SparsePiperAttention` require matching
 Q/K/V dtypes and return the query shape and dtype (`piper_attention` also returns
 optional FP32 natural-log `lse` when `return_lse=True`), whereas `piper_attention_decode`
-reads quantized `PiperKVChunkPool` buffers plus an optional query-dtype tail and can
-also return FP32 natural-log `lse` via `return_lse=True`.
+and `trellis_attention_decode` read quantized KV pool buffers plus an optional
+query-dtype tail and can also return FP32 natural-log `lse` via `return_lse=True`.
 
 ## Dense attention
 
@@ -346,6 +349,110 @@ with torch.inference_mode():
     )
     merged_out, merged_lse = merge_attention_lse([out_frozen, out_tail], [lse_frozen, lse_tail])
 ```
+
+## Paged & 4-token sparse Trellis KV pool (`TrellisKVPagePool`)
+
+For higher KV compression (`2..6 bpw`, independently configurable via `key_bpw` and
+`value_bpw`), fine-grained paged KV management (`page_tokens` in `{16, 32, 64}`),
+4-token micro-block sparse decoding, learned attention `sinks`, and wider heads
+(`head_dim` in `{128, 256}`), use `TrellisKVPagePool`, `trellis_kv_storage_specs`,
+`freeze_trellis_kv_pages_`, and `trellis_attention_decode` (exported from
+`piper_kernels.attention`):
+
+```python
+import torch
+from piper_kernels.attention import (
+    TrellisKVPagePool,
+    freeze_trellis_kv_pages_,
+    trellis_attention_decode,
+)
+
+device = torch.device("cuda")
+pool = TrellisKVPagePool.empty(
+    num_pages=16,
+    kv_heads=4,
+    head_dim=256,
+    page_tokens=64,
+    key_bpw=4,
+    value_bpw=4,
+    device=device,
+)
+
+with torch.inference_mode():
+    freeze_trellis_kv_pages_(
+        torch.randn(4, 4, 64, 256, device=device, dtype=torch.bfloat16),
+        torch.randn(4, 4, 64, 256, device=device, dtype=torch.bfloat16),
+        pool,
+        torch.tensor([0, 3, 5, 7], device=device, dtype=torch.int32),
+    )
+    query = torch.randn(1, 24, 1, 256, device=device, dtype=torch.bfloat16)
+    page_table = torch.tensor([[0, 3, 5, 7]], device=device, dtype=torch.int32)
+    num_pages = torch.tensor([4], device=device, dtype=torch.int32)
+
+    # Dense paged decode (with optional learned attention sinks):
+    sinks = torch.zeros(24, device=device, dtype=torch.float32)
+    out, lse = trellis_attention_decode(
+        query, pool, page_table, num_pages, sinks=sinks, return_lse=True
+    )
+
+    # 4-token micro-block sparse decode (logical block IDs via page_table, or
+    # physical block IDs when page_table=None):
+    block_indices = torch.tensor([[0, 3, 17, 42]], device=device, dtype=torch.int32)
+    num_blocks = torch.tensor([4], device=device, dtype=torch.int32)
+    sparse_out = trellis_attention_decode(
+        query,
+        pool,
+        page_table,
+        block_indices=block_indices,
+        num_blocks=num_blocks,
+    )
+```
+
+Pool and operator contract:
+
+- **Uncentered token-major storage:** Uses a fixed `V=1, L=11` token-major layout in the
+  deterministic signed-Hadamard rotated basis with zero chunk-mean or cross-page coupling,
+  backing 6 disjoint per-page tensors (sized via `trellis_kv_storage_specs` /
+  `TrellisKVPagePool.storage_specs` and wrapped zero-copy via
+  `TrellisKVPagePool.from_tensors(..., head_dim=head_dim)`): `key_bitstreams`
+  (`[num_pages, kv_heads, page_tokens, key_wpb]` `uint32`), `key_seeds`
+  (`[num_pages, kv_heads, page_tokens]` `uint16`), `key_scale`
+  (`[num_pages, kv_heads, page_tokens]` `float32`), and matching `value_bitstreams`,
+  `value_seeds`, `value_scale`, where `*_wpb = (*_bpw * head_dim) // 32` and
+  `page_tokens` is `16`, `32`, or `64` (default `64`). All six buffers follow the same
+  16-byte-aligned strided `stride(0)` and disjoint-span rules as `PiperKVChunkPool`.
+- **Page freezing:** `freeze_trellis_kv_pages_(key, value, pool, page_ids)` quantizes
+  non-overlapping `[num_new, kv_heads, page_tokens, head_dim]` (`float16`/`bfloat16`)
+  pages directly into contiguous `int32` `page_ids` (`[num_new]`) with zero host
+  readbacks. Entries `< 0` or `>= pool.num_pages`, `num_new == 0`, and
+  `pool.num_pages == 0` are safe no-ops leaving untouched pages unchanged; valid
+  `page_ids` within a single call must be distinct.
+- **Dense paged & 4-token sparse decode:** `trellis_attention_decode` supports two modes:
+  - **Dense paged (`block_indices=None`):** Requires contiguous 1-D `int32` `num_pages`
+    (`[batch]`) and optional 2-D `int32` `page_table` (`[batch, max_pages]`, or `None` for
+    direct `0..num_pages-1` addressing). Causal and sliding-window bounds
+    (`is_causal`, `window_left`, `window_right`) apply across frozen pages and the
+    optional live BF16/FP16 tail (`tail_key`, `tail_value`, `tail_len`).
+  - **4-token sparse (`block_indices` and `num_blocks` provided together):** Selects
+    4-token micro-blocks via `block_indices` (`[batch, max_blocks]` shared across KV
+    heads or `[batch, kv_heads, max_blocks]` per KV head, `int32`, contiguous last dim)
+    and contiguous `num_blocks` (`[batch]` `int32`, clamped to `[0, max_blocks]`);
+    `num_pages` is optional and ignored. When `page_table is None`, block IDs address
+    physical pool blocks `blk // (page_tokens // 4)`; when `page_table` is supplied,
+    block IDs address logical blocks translated through `page_table`. Invalid/OOB block
+    or page IDs are safely masked. All selected sparse blocks are visible while
+    `is_causal`/`window_left`/`window_right` apply to the optional live tail.
+- **Learned attention sinks & LSE merging:** Optional 1-D `sinks` (`[q_heads]`,
+  `float16`/`bfloat16`/`float32`, strided) adds `exp(sinks[h])` to each query head's
+  softmax denominator with zero value contribution (yielding `0.0` output and
+  `lse == sinks[h]` when zero keys are visible). Combine with local BF16 window/tail
+  waves using `return_lse=True` and `merge_attention_lse`.
+- **Supported targets & graphs:** `TrellisKVPagePool` storage allocation and wrapping
+  work on CPU for host staging, and `meta` / CUDA `FakeTensorMode` tracing are supported.
+  Native `freeze_trellis_kv_pages_` and `trellis_attention_decode` compute kernels
+  currently target AMD RDNA4 (`gfx1200`/`gfx1201`) across all `seq_q >= 1`,
+  `torch.compile(fullgraph=True, dynamic=True)`, and CUDA/HIP Graph capture; CPU and
+  non-RDNA4 GPUs raise `ValueError` before mutating `pool`.
 
 ## Projected attention
 
