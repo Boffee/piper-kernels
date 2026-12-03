@@ -3,7 +3,7 @@
 import pytest
 import torch
 
-from piper_kernels import piper_attention, sage_attention_2pp
+from piper_kernels import piper_attention
 from piper_kernels._triton import runtime
 from piper_kernels.gguf import GGUFQuantizationType
 from piper_kernels.linear.convrot.int8 import _backend, _generic
@@ -106,8 +106,7 @@ def test_operations_use_operand_device_and_its_current_stream(
         assert torch.cuda.current_stream(execution_device) == original_stream
 
 
-@pytest.mark.parametrize("operation", ["piper_attention", "sage_attention"])
-def test_nvidia_attention_uses_operand_context(execution_device, operation):
+def test_nvidia_attention_uses_operand_context(execution_device):
     if torch.version.hip is not None or torch.cuda.get_device_capability(execution_device) != (
         12,
         0,
@@ -121,9 +120,7 @@ def test_nvidia_attention_uses_operand_context(execution_device, operation):
             key, query = torch.randn_like(value), torch.randn_like(value)
 
             def run():
-                if operation == "piper_attention":
-                    return (piper_attention(query, key, value, scale=128**-0.5, is_causal=False),)
-                return (sage_attention_2pp(query, key, value, scale=128**-0.5, is_causal=False),)
+                return (piper_attention(query, key, value, scale=128**-0.5, is_causal=False),)
 
             expected = run()
             with torch.cuda.device(0):

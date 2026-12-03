@@ -11,7 +11,6 @@ from piper_kernels.attention.kernels.qk_quantization.int8.sage.reference import 
     quantize_query_key,
     quantize_tile_centered_query_key,
 )
-from piper_kernels.attention.sage_attention_2pp import triton as sage_triton
 
 _SIGNED_HADAMARD_MASK = (0xF62B39F3, 0x802576E6, 0x910D4CFD, 0x4F877B5A)
 
@@ -96,44 +95,6 @@ def test_quantize_query_key_rejects_unknown_granularity() -> None:
 
 @pytest.mark.gpu
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-@pytest.mark.parametrize("grouped", [False, True])
-def test_prepared_query_key_is_shared_quantization_contract(grouped: bool) -> None:
-    torch.manual_seed(82 + grouped)
-    query = torch.randn(1, 2, 35, 128, device="cuda", dtype=torch.bfloat16)
-    key = torch.randn(1, 2, 67, 128, device="cuda", dtype=torch.bfloat16)
-    key_mean = key.float().mean(dim=2)
-    softmax_scale = 128**-0.5
-
-    actual = sage_triton.prepare_query_key(
-        query,
-        key,
-        key_mean,
-        softmax_scale,
-        grouped=grouped,
-        storage_query_length=64,
-        storage_key_length=128,
-    )
-    expected_query, expected_query_scale = triton_qk_quantization.prepare_query(
-        query,
-        softmax_scale,
-        grouped=grouped,
-        storage_query_length=64,
-    )
-    expected_key, expected_key_scale = sage_triton.prepare_key(
-        key,
-        key_mean,
-        grouped=grouped,
-        storage_key_length=128,
-    )
-
-    assert torch.equal(actual.query, expected_query)
-    assert torch.equal(actual.key, expected_key)
-    assert torch.equal(actual.query_scale, expected_query_scale)
-    assert torch.equal(actual.key_scale, expected_key_scale)
-
-
-@pytest.mark.gpu
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @pytest.mark.usefixtures("large_device_memory")
 @pytest.mark.parametrize("grouped", [False, True])
 @pytest.mark.parametrize("strided_axis", [0, 1, 2], ids=["batch", "head", "sequence"])
@@ -151,7 +112,6 @@ def test_query_key_quantization_preserves_offsets_above_int32(
     strides[strided_axis] = 2**30
     value = torch.empty_strided(shape, strides, device="cuda", dtype=torch.bfloat16)
     value.copy_(compact)
-    mean = compact.float().mean(dim=2)
 
     expected_query, expected_query_scale = triton_qk_quantization.prepare_query(
         compact, 128**-0.5, grouped=grouped
@@ -159,18 +119,6 @@ def test_query_key_quantization_preserves_offsets_above_int32(
     query, query_scale = triton_qk_quantization.prepare_query(value, 128**-0.5, grouped=grouped)
     torch.testing.assert_close(query, expected_query, atol=0, rtol=0)
     torch.testing.assert_close(query_scale, expected_query_scale, atol=0, rtol=0)
-
-    expected_key, expected_key_scale = sage_triton.prepare_key(
-        compact, mean, grouped=grouped, storage_key_length=shape[2]
-    )
-    # Exercise wide output offsets too; prepare_query owns compact output storage.
-    key = torch.empty_strided(shape, strides, device="cuda", dtype=torch.int8)
-    key_scale = torch.empty_like(expected_key_scale)
-    sage_triton.prepare_key(
-        value, mean, grouped=grouped, storage_key_length=shape[2], out=(key, key_scale)
-    )
-    torch.testing.assert_close(key, expected_key, atol=0, rtol=0)
-    torch.testing.assert_close(key_scale, expected_key_scale, atol=0, rtol=0)
 
 
 @pytest.mark.parametrize("granularity", ["per_thread", "per_warp"])

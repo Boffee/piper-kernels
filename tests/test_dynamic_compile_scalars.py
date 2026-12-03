@@ -10,14 +10,12 @@ import pytest
 import torch
 from _accelerators import (
     piper_attention_native_available,
-    sage_attention_2pp_available,
     sparse_piper_native_available,
 )
 
 from piper_kernels import (
     SparsePiperAttention,
     piper_attention,
-    sage_attention_2pp,
     sparse_piper_coarse_residual,
 )
 from piper_kernels.conv3d import conv3d
@@ -144,20 +142,10 @@ def test_coarse_residual_rejects_non_real_scales(bad_value: object) -> None:
 
 
 @pytest.mark.gpu
-@pytest.mark.parametrize(
-    ("attention", "available"),
-    [
-        (piper_attention, piper_attention_native_available),
-        (sage_attention_2pp, sage_attention_2pp_available),
-    ],
-    ids=["piper_attention", "sage_attention_2pp"],
-)
-def test_dense_attention_compiles_and_rejects_invalid_dynamic_scales(
-    attention,
-    available,
-) -> None:
-    if not available():
+def test_dense_attention_compiles_and_rejects_invalid_dynamic_scales() -> None:
+    if not piper_attention_native_available():
         pytest.skip("requires a supported GPU backend for this attention operator")
+    attention = piper_attention
     generator = torch.Generator(device="cuda").manual_seed(1202)
     query = torch.randn(1, 1, 2, 64, device="cuda", dtype=torch.float16, generator=generator)
     key = torch.randn(1, 1, 4, 64, device="cuda", dtype=torch.float16, generator=generator)

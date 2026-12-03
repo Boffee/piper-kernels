@@ -133,14 +133,6 @@ def piper_attention_native_available() -> bool:
     return uint8_int8_mma_available() or rdna4_available()
 
 
-def sage_attention_2pp_available() -> bool:
-    """Return whether the default CUDA device supports SageAttention2++ FP8 kernels."""
-    return (
-        torch.cuda.is_available()
-        and AcceleratorTarget.from_device(torch.device("cuda")).supports_fp8_fp16_mma
-    )
-
-
 def sparse_piper_native_available(head_dim: int = 128) -> bool:
     """Return whether the default device supports native sparse Piper attention kernels."""
     return (

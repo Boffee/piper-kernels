@@ -11,7 +11,6 @@ import torch
 import piper_kernels
 import piper_kernels.attention
 import piper_kernels.attention.piper_attention
-import piper_kernels.attention.sage_attention_2pp
 import piper_kernels.attention.sparse_piper_attention
 import piper_kernels.conv3d.convrot.int8
 import piper_kernels.ffn
@@ -41,7 +40,6 @@ from piper_kernels import (
     piper_attention,
     piper_attention_decode,
     rms_norm,
-    sage_attention_2pp,
     softplus_decay_gates,
     sparse_piper_coarse_residual,
 )
@@ -123,12 +121,9 @@ assert validate_qk_projection_inputs(
 assert "piper_kernels.fusions.attention._projected_qk_compile" not in sys.modules
 assert "piper_kernels.linear._compile_fx" not in sys.modules
 from piper_kernels.attention.piper_attention._nvidia import policy as n_pol
-from piper_kernels.attention.sage_attention_2pp import _policy as s_pol
 sm120 = AcceleratorTarget("cuda", "sm120")
 n_plan = n_pol.select_execution_plan(sm120, head_dim=128, is_causal=False, query_length=128)
-s_plan = s_pol.select_execution_plan(sm120, candidate_block_m=128, head_dim=128, is_causal=False)
 assert isinstance(n_plan, n_pol.PiperAttentionExecutionPlan)
-assert isinstance(s_plan, s_pol.SageAttention2ppExecutionPlan)
 qdata_before = weight.qdata.clone()
 scale_before = weight.scale.clone()
 for call in (
@@ -324,7 +319,6 @@ def test_public_packages_import() -> None:
     assert piper_kernels.merge_attention_lse is merge_attention_lse
     assert piper_kernels.piper_attention is piper_attention
     assert piper_kernels.piper_attention_decode is piper_attention_decode
-    assert piper_kernels.sage_attention_2pp is sage_attention_2pp
     assert piper_kernels.SparsePiperAttention is SparsePiperAttention
     assert piper_kernels.apply_coarse_attention_residual is apply_coarse_attention_residual
     assert piper_kernels.coarse_attention is coarse_attention
@@ -347,16 +341,12 @@ def test_public_packages_import() -> None:
         "piper_attention",
         "piper_attention_decode",
         "rms_norm",
-        "sage_attention_2pp",
         "softplus_decay_gates",
         "sparse_piper_coarse_residual",
     ]
     assert piper_kernels.attention.__name__ == "piper_kernels.attention"
     assert piper_kernels.attention.piper_attention.__name__ == (
         "piper_kernels.attention.piper_attention"
-    )
-    assert piper_kernels.attention.sage_attention_2pp.__name__ == (
-        "piper_kernels.attention.sage_attention_2pp"
     )
     assert piper_kernels.attention.sparse_piper_attention.__name__ == (
         "piper_kernels.attention.sparse_piper_attention"
@@ -587,3 +577,11 @@ def test_conv3d_public_exports_and_removed_h3_specializations() -> None:
         assert error.value.name is not None
         assert removed.startswith(error.value.name)
     assert not hasattr(torch.ops.piper_kernels, "convrot_int8_group_norm_silu_conv3d")
+
+
+def test_removed_sage_attention_is_absent() -> None:
+    assert not hasattr(piper_kernels, "sage_attention_2pp")
+    with pytest.raises(ModuleNotFoundError) as error:
+        importlib.import_module("piper_kernels.attention.sage_attention_2pp")
+    assert error.value.name == "piper_kernels.attention.sage_attention_2pp"
+    assert not hasattr(torch.ops.piper_kernels, "sage_attention_2pp")

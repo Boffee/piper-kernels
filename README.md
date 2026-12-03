@@ -76,7 +76,7 @@ for input and backend support.
 
 | Task | Read |
 |---|---|
-| Choose and use dense, sparse, or SageAttention2++ attention | [Attention](docs/attention.md) |
+| Choose and use dense, KV-decode, or sparse Piper attention | [Attention](docs/attention.md) |
 | Construct, load, run, update, or shard quantized weights; enable compiler fusions | [Weights and quantized operators](docs/weights.md) |
 | Understand implementation boundaries, extend kernels, or run checks | [Development](docs/development.md) |
 | Set up CUDA/ROCm environments, caches, and regressions | [Environments](docs/environments.md) |

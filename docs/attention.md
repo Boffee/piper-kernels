@@ -2,7 +2,7 @@
 
 Piper's attention operators approximate attention through quantization. Choose the
 operator for your model's semantics, then check quality on representative inputs.
-All quantized attention compute operators (`piper_attention`, `sage_attention_2pp`,
+All quantized attention compute operators (`piper_attention`,
 `SparsePiperAttention`, `freeze_kv_chunks_`, and `piper_attention_decode`) require
 a supported GPU and raise `ValueError` on CPU or unsupported GPUs before mutating
 caller-owned storage (`meta` and CUDA `FakeTensorMode` shape tracing remain
@@ -13,12 +13,11 @@ supported; `reference.py` modules provide parity oracles, not runtime fallbacks)
 | `piper_attention` | Every query attends all keys, or causal / sliding-window attention is needed | `[batch, heads, sequence, features]` | FP16, BF16 |
 | `piper_attention_decode` | Decoding, MTP verification, or offset-causal chunked prefill against a frozen `PiperKVChunkPool` plus live tail | Query `[batch, q_heads, seq_q, features]`; chunked pool + `[batch, kv_heads, tail_cap, features]` | FP16, BF16 |
 | `SparsePiperAttention` | The model supplies a block layout and per-head sparse budgets | `[batch, sequence, heads, features]` | FP16, BF16, FP32 |
-| `sage_attention_2pp` | You specifically want the canonical SageAttention2++ 8+8 algorithm | `[batch, heads, sequence, features]` | FP16, BF16 |
 
-All four require head dimensions of 64 or 128, a contiguous final feature dimension
+All three require head dimensions of 64 or 128, a contiguous final feature dimension
 (outer dimensions may be strided), matching operand devices, and are inference-only
 (use detached inputs or run under `torch.no_grad()` / `torch.inference_mode()`).
-`piper_attention`, `SparsePiperAttention`, and `sage_attention_2pp` require matching
+`piper_attention` and `SparsePiperAttention` require matching
 Q/K/V dtypes and return the query shape and dtype (`piper_attention` also returns
 optional FP32 natural-log `lse` when `return_lse=True`), whereas `piper_attention_decode`
 reads quantized `PiperKVChunkPool` buffers plus an optional query-dtype tail and can
@@ -27,12 +26,11 @@ also return FP32 natural-log `lse` via `return_lse=True`.
 ## Dense attention
 
 This example runs on a supported GPU (`piper_attention` requires NVIDIA SM8x/SM12x
-or AMD RDNA4; `sage_attention_2pp` requires NVIDIA FP8 tensor cores with FP16
-accumulation). CPU and unsupported GPUs raise `ValueError`.
+or AMD RDNA4). CPU and unsupported GPUs raise `ValueError`.
 
 ```python
 import torch
-from piper_kernels import piper_attention, sage_attention_2pp
+from piper_kernels import piper_attention
 
 device = "cuda"
 q = torch.randn(1, 4, 65, 64, device=device, dtype=torch.float16)
@@ -43,7 +41,6 @@ with torch.inference_mode():
     output = piper_attention(q, k, v)  # [1, 4, 65, 64], grouped-query attention
     causal = piper_attention(q, q, q, is_causal=True)
     windowed, lse = piper_attention(q, k, v, window_left=15, window_right=4, return_lse=True)
-    sage = sage_attention_2pp(q, q, q)  # Sage requires equal Q/K/V head counts
 ```
 
 Non-causal calls allow different query and key lengths. K and V must have the same
@@ -56,23 +53,20 @@ query `i` attends key `j` iff `(window_left is None or j >= i - window_left)` an
 `is_causal=True` (caps any positive `window_right` to `0`) and `eff_right = window_right`
 otherwise. Queries whose visible key set is empty return `0.0` output and `-inf` LSE.
 `scale` defaults to `head_dim**-0.5` and, when supplied, must be finite and positive.
-These entry points do not accept arbitrary attention masks or dropout.
+This entry point does not accept arbitrary attention masks or dropout.
 
 Piper infers grouped-query attention from the shapes: `Hq` must be an integer
 multiple of `Hkv`, and query head `h` reads KV head `h // (Hq // Hkv)`. This includes
-multi-query attention with one KV head; do not repeat K/V yourself. Sage requires
-equal head counts.
+multi-query attention with one KV head; do not repeat K/V yourself.
 
 Dense Piper uses INT8 Q/K and per-token INT8 V, centering K and V independently per
 1024-token chunk (`K1024 + V1024`) on both non-causal and causal calls. Because chunks
 share no cross-chunk statistics, token-sharded chunks need no cross-chunk state and
 future tokens in later chunks never affect earlier outputs (tokens sharing a causal
-chunk share its local statistics). Sage uses INT8 Q/K and FP8 probabilities/V with
-FP16 accumulation. Their numerical results are not interchangeable.
+chunk share its local statistics).
 
 Dense Piper requires NVIDIA SM8x/SM12x or AMD RDNA4 (`gfx1200`/`gfx1201`).
-Sage requires NVIDIA FP8 tensor cores with FP16 accumulation
-(SM89/SM90/SM120/SM121). CPU and unsupported GPUs raise `ValueError`. See
+CPU and unsupported GPUs raise `ValueError`. See
 [`_quantization.py`](../src/piper_kernels/attention/piper_attention/_quantization.py),
 [`_nvidia/policy.py`](../src/piper_kernels/attention/piper_attention/_nvidia/policy.py),
 and [`_amd/gluon.py`](../src/piper_kernels/attention/piper_attention/_amd/gluon.py)

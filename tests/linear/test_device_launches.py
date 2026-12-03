@@ -11,8 +11,6 @@ from torch._subclasses.fake_tensor import FakeTensorMode
 
 from piper_kernels._residual import ResidualAdd, ReusableUpdate
 from piper_kernels._residual import triton as residual_kernels
-from piper_kernels.attention.sage_attention_2pp import triton as sage
-from piper_kernels.attention.sage_attention_2pp._policy import SageAttention2ppExecutionPlan
 from piper_kernels.gguf import GGUFQuantizationType
 from piper_kernels.linear.convrot.int8 import _backend, _generic
 from piper_kernels.linear.convrot.int8 import triton as linear_int8_triton
@@ -337,24 +335,10 @@ def test_sm120_tma_projections_and_residual_own_device_context(launches, monkeyp
     assert launches.current == 1
 
 
-def test_attention_and_fusion_epilogue_launchers_own_context(launches):
-    launches.watch(sage, "_sage_attention_2pp_kernel")
+def test_fusion_epilogue_launcher_owns_context(launches):
     launches.watch(residual_kernels, "_residual_add_kernel")
     with FakeTensorMode():
         value = torch.empty(1, 1, 64, 64, device="cuda:0")
-        prepared = SimpleNamespace(
-            query=value,
-            key=value,
-            value=value,
-            output=torch.empty_like(value),
-            query_scale=value,
-            key_scale=value,
-            value_scale=value,
-            key_length=64,
-            is_causal=False,
-            execution_plan=SageAttention2ppExecutionPlan(64, False, False),
-        )
-        assert sage._launch_sage_attention_2pp(prepared) is prepared.output
         gate = torch.empty(1, 64, device=value.device)
         updates = ResidualAdd(
             base=value,
@@ -364,10 +348,7 @@ def test_attention_and_fusion_epilogue_launchers_own_context(launches):
             reusable=ReusableUpdate(torch.empty_like(value), gate),
         )
         residual_kernels.apply_residual_add(value.view(64, 64), updates)
-    assert launches.calls == [
-        "_sage_attention_2pp_kernel",
-        "_residual_add_kernel",
-    ]
+    assert launches.calls == ["_residual_add_kernel"]
     assert launches.current == 1
 
 

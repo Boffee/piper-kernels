@@ -19,28 +19,26 @@ def test_cpu_supports_no_nvidia_tensor_core_features() -> None:
     assert not target.is_sm12x
     assert not target.is_exact_sm120
     assert not target.supports_uint8_int8_mma
-    assert not target.supports_fp8_fp16_mma
     assert not target.supports_trellis_moe
 
 
 @pytest.mark.parametrize(
-    ("capability", "mixed_int8", "fp8_fp16"),
+    ("capability", "mixed_int8"),
     [
-        ((7, 5), False, False),
-        ((8, 0), True, False),
-        ((8, 6), True, False),
-        ((8, 9), True, True),
-        ((9, 0), False, True),
-        ((10, 0), False, True),
-        ((11, 0), False, True),
-        ((12, 0), True, True),
+        ((7, 5), False),
+        ((8, 0), True),
+        ((8, 6), True),
+        ((8, 9), True),
+        ((9, 0), False),
+        ((10, 0), False),
+        ((11, 0), False),
+        ((12, 0), True),
     ],
 )
 def test_nvidia_capability_thresholds(
     monkeypatch: pytest.MonkeyPatch,
     capability: tuple[int, int],
     mixed_int8: bool,
-    fp8_fp16: bool,
 ) -> None:
     device = torch.device("cuda")
     monkeypatch.setattr(torch.version, "hip", None)
@@ -56,7 +54,6 @@ def test_nvidia_capability_thresholds(
     assert target.is_nvidia_cuda
     assert not target.is_amd_hip
     assert target.supports_uint8_int8_mma is mixed_int8
-    assert target.supports_fp8_fp16_mma is fp8_fp16
 
 
 def test_cuda_capability_matching_distinguishes_family_and_exact_target() -> None:
@@ -73,7 +70,6 @@ def test_cuda_capability_matching_distinguishes_family_and_exact_target() -> Non
     assert not target.is_cuda_capability(11)
     assert not target.cuda_capability_at_least(12, 2)
     assert target.supports_uint8_int8_mma
-    assert target.supports_fp8_fp16_mma
     assert not AcceleratorTarget(backend="hip").is_cuda_capability(12)
     assert not AcceleratorTarget(backend="hip").cuda_capability_at_least(7, 5)
     assert not AcceleratorTarget(backend="hip", architecture="gfx90a").supports_trellis_moe
@@ -145,4 +141,3 @@ def test_rocm_preserves_normalized_architecture_without_nvidia_features(
     assert not target.is_exact_sm120
     assert target.cuda_capability is None
     assert not target.supports_uint8_int8_mma
-    assert not target.supports_fp8_fp16_mma
