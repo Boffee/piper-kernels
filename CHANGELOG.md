@@ -20,6 +20,15 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
   RX 9070 XT `gfx1201`, while live NVIDIA CUDA, non-RDNA4 AMD GPUs, and Windows remain
   unexercised locally).
 
+### Changed
+
+- `piper_kernels.recurrent`: optimized `gated_delta_net` for NVIDIA SM8x and SM12x GPUs
+  with portable chunked-prefill improvements, speeding up BF16 prefill by ~1.9–2.3× and
+  cold-L2 decode by ~18–20% on RTX 5090 (`sm120`) while maintaining zero-spill compilation
+  across NVIDIA SM80/SM89/SM120 and AMD CDNA3/RDNA4 (verified live on RTX 5090 `sm120`,
+  CPU/`meta`, and offline SM80/SM89/SM120/CDNA3/RDNA4 compilation; live SM8x, AMD ROCm,
+  and Windows remain unexercised locally).
+
 ### Removed
 
 - `piper_kernels.attention` / `piper_kernels`: **Breaking:** retired the 1024-token
