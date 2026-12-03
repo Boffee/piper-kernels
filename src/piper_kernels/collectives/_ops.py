@@ -82,12 +82,15 @@ def all_reduce(
     is supported; partial aliasing between ``tensor`` and ``out`` is rejected before
     launch.
 
-    On a peer timeout, the kernel latches the failing monotonic step into
-    ``mailbox.status`` without writing the timed-out chunk to ``out`` (leaving ``out``
-    completely untouched for single-chunk payloads). Subsequent launches on the same
-    mailbox short-circuit immediately so captured CUDA/HIP Graphs exit safely without
-    triggering driver timeouts. Zero-element tensors return immediately without
-    synchronizing peers or advancing ``mailbox.state``.
+    On a peer timeout, any timed-out block skips writing its slice to ``out`` and
+    latches the failing monotonic step into ``mailbox.status`` (leaving ``out``
+    untouched when a peer never enters the collective). If a peer stalls mid-launch
+    or during a multi-chunk transfer, blocks or chunks whose peer handshake already
+    completed may have written their slices to ``out``, so callers must treat ``out``
+    contents as unspecified once ``mailbox.status != 0``. Subsequent launches on the
+    same mailbox short-circuit immediately so captured CUDA/HIP Graphs exit safely
+    without triggering driver timeouts. Zero-element tensors return immediately
+    without synchronizing peers or advancing ``mailbox.state``.
     """
     mb = _validate_mailbox(mailbox)
     resolved_timeout = _resolve_timeout_ns(mb, timeout_ns)
@@ -138,6 +141,8 @@ def all_reduce(
         is_p2p_push=mb.transport == "p2p_push",
         timeout_ns=resolved_timeout,
     )
+    if out is not None:
+        torch.autograd.graph.increment_version(result)
     return result
 
 

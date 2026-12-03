@@ -176,6 +176,24 @@ def _push_chunk(
 
 
 @triton.jit
+def _peer_src_base(
+    data_ptrs_ptr,
+    hoisted_base,
+    slot_base_elems,
+    slot_elems,
+    elem_ptr_ty: tl.constexpr,
+    peer: tl.constexpr,
+    world_size: tl.constexpr,
+    is_p2p_push: tl.constexpr,
+):
+    if is_p2p_push:
+        return hoisted_base + peer * slot_elems
+    if world_size == 2:
+        return hoisted_base
+    return tl.load(data_ptrs_ptr + peer).to(elem_ptr_ty) + slot_base_elems
+
+
+@triton.jit
 def _reduce_chunk(
     in_base,
     out_base,
@@ -196,29 +214,47 @@ def _reduce_chunk(
 ):
     # Hoist fixed mailbox base outside the tile loop for p2p_push (all world sizes)
     # and 2-GPU host_mapped so inner iterations never reload data_ptrs_ptr.
-    other_rank: tl.constexpr = 1 - rank
-    hoisted_idx: tl.constexpr = rank if is_p2p_push else other_rank
+    hoisted_idx: tl.constexpr = rank if (is_p2p_push or world_size != 2) else (1 - rank)
     hoisted_base = tl.load(data_ptrs_ptr + hoisted_idx).to(elem_ptr_ty) + slot_base_elems
 
     tile_off = pid_i64 * block_elems
     while tile_off < chunk_elems:
         offs = _tile_offs(tile_off, block_elems, vec_elems, is_vec16)
         mask = offs < chunk_elems
-        acc = tl.load(_aligned_ptrs(in_base, offs, vec_elems, is_vec16), mask=mask, other=0.0).to(
+        # Accumulate in canonical rank order 0..world_size-1 so every GPU computes
+        # bitwise-identical FP32 sums regardless of rank.
+        if rank == 0:
+            src0 = in_base
+        else:
+            src0 = _peer_src_base(
+                data_ptrs_ptr,
+                hoisted_base,
+                slot_base_elems,
+                slot_elems,
+                elem_ptr_ty,
+                0,
+                world_size,
+                is_p2p_push,
+            )
+        acc = tl.load(_aligned_ptrs(src0, offs, vec_elems, is_vec16), mask=mask, other=0.0).to(
             tl.float32
         )
-        for peer in tl.static_range(world_size):
-            if peer != rank:
-                if is_p2p_push:
-                    src_base = hoisted_base + peer * slot_elems
-                elif world_size == 2:
-                    src_base = hoisted_base
-                else:
-                    src_base = tl.load(data_ptrs_ptr + peer).to(elem_ptr_ty) + slot_base_elems
-                y = tl.load(
-                    _aligned_ptrs(src_base, offs, vec_elems, is_vec16), mask=mask, other=0.0
+        for peer in tl.static_range(1, world_size):
+            if peer == rank:
+                src_base = in_base
+            else:
+                src_base = _peer_src_base(
+                    data_ptrs_ptr,
+                    hoisted_base,
+                    slot_base_elems,
+                    slot_elems,
+                    elem_ptr_ty,
+                    peer,
+                    world_size,
+                    is_p2p_push,
                 )
-                acc += y.to(tl.float32)
+            y = tl.load(_aligned_ptrs(src_base, offs, vec_elems, is_vec16), mask=mask, other=0.0)
+            acc += y.to(tl.float32)
         tl.store(
             _aligned_ptrs(out_base, offs, vec_elems, is_vec16),
             acc.to(elem_ty),
@@ -282,14 +318,39 @@ def _all_reduce_single_tile(
         is_p2p_push,
     )
     if ok:
-        acc = x.to(tl.float32)
-        my_inbox = tl.load(data_ptrs_ptr + rank).to(elem_ptr_ty) + slot_base_elems
-        for peer in tl.static_range(world_size):
-            if peer != rank:
-                src_base = (
-                    my_inbox + peer * slot_elems
-                    if is_p2p_push
-                    else tl.load(data_ptrs_ptr + peer).to(elem_ptr_ty) + slot_base_elems
+        # Accumulate in canonical rank order 0..world_size-1 so every GPU computes
+        # bitwise-identical FP32 sums regardless of rank.
+        hoisted_idx: tl.constexpr = rank if (is_p2p_push or world_size != 2) else (1 - rank)
+        hoisted_base = tl.load(data_ptrs_ptr + hoisted_idx).to(elem_ptr_ty) + slot_base_elems
+        if rank == 0:
+            acc = x.to(tl.float32)
+        else:
+            src0 = _peer_src_base(
+                data_ptrs_ptr,
+                hoisted_base,
+                slot_base_elems,
+                slot_elems,
+                elem_ptr_ty,
+                0,
+                world_size,
+                is_p2p_push,
+            )
+            acc = tl.load(_aligned_ptrs(src0, offs, vec_elems, is_vec16), mask=mask, other=0.0).to(
+                tl.float32
+            )
+        for peer in tl.static_range(1, world_size):
+            if peer == rank:
+                acc += x.to(tl.float32)
+            else:
+                src_base = _peer_src_base(
+                    data_ptrs_ptr,
+                    hoisted_base,
+                    slot_base_elems,
+                    slot_elems,
+                    elem_ptr_ty,
+                    peer,
+                    world_size,
+                    is_p2p_push,
                 )
                 y = tl.load(
                     _aligned_ptrs(src_base, offs, vec_elems, is_vec16), mask=mask, other=0.0

@@ -565,6 +565,7 @@ def test_all_reduce_reference_fp32_accumulation() -> None:
     (
         "transport",
         "world_size",
+        "rank",
         "poll_n",
         "num_slots",
         "single_tile",
@@ -573,12 +574,16 @@ def test_all_reduce_reference_fp32_accumulation() -> None:
         "vec_elems",
     ),
     [
-        pytest.param("p2p_push", 2, 1, 2, True, True, "*bf16", 8, id="p2p-w2-decode-bf16"),
-        pytest.param("p2p_push", 4, 4, 2, True, True, "*fp16", 8, id="p2p-w4-decode-fp16"),
-        pytest.param("p2p_push", 2, 1, 2, False, True, "*fp32", 4, id="p2p-w2-chunked-fp32"),
-        pytest.param("host_mapped", 2, 1, 2, True, True, "*bf16", 8, id="host-w2-decode-bf16"),
-        pytest.param("host_mapped", 8, 8, 3, False, True, "*bf16", 8, id="host-w8-chunked3-bf16"),
-        pytest.param("host_mapped", 2, 1, 2, True, False, "*bf16", 8, id="host-w2-unaligned-tail"),
+        pytest.param("p2p_push", 2, 0, 1, 2, True, True, "*bf16", 8, id="p2p-w2-decode-bf16"),
+        pytest.param("p2p_push", 4, 3, 4, 2, True, True, "*fp16", 8, id="p2p-w4-decode-fp16"),
+        pytest.param("p2p_push", 2, 1, 1, 2, False, True, "*fp32", 4, id="p2p-w2-chunked-fp32"),
+        pytest.param("host_mapped", 2, 1, 1, 2, True, True, "*bf16", 8, id="host-w2-decode-bf16"),
+        pytest.param(
+            "host_mapped", 8, 7, 8, 3, False, True, "*bf16", 8, id="host-w8-chunked3-bf16"
+        ),
+        pytest.param(
+            "host_mapped", 2, 0, 1, 2, True, False, "*bf16", 8, id="host-w2-unaligned-tail"
+        ),
     ],
 )
 @pytest.mark.parametrize(
@@ -594,6 +599,7 @@ def test_all_reduce_kernel_compiles_zero_spills_and_vectorized(
     target: GPUTarget,
     transport: CollectiveTransport,
     world_size: int,
+    rank: int,
     poll_n: int,
     num_slots: int,
     single_tile: bool,
@@ -625,7 +631,7 @@ def test_all_reduce_kernel_compiles_zero_spills_and_vectorized(
         "single_block": "constexpr",
     }
     constexprs: dict[str, object] = {
-        "rank": 0,
+        "rank": rank,
         "world_size": world_size,
         "poll_n": poll_n,
         "num_slots": num_slots,
@@ -868,6 +874,83 @@ def test_all_reduce_misaligned_slice_empty_and_mutation_guards() -> None:
     with pytest.raises(RuntimeError, match="InferenceMode"):
         all_reduce(buf[:64], mailboxes[0], out=inf_out)
     torch.testing.assert_close(inf_out, inf_orig, rtol=0.0, atol=0.0)
+
+
+@pytest.mark.gpu
+@_gpu
+def test_all_reduce_out_increments_autograd_version() -> None:
+    device = torch.device("cuda", _SUPPORTED_GPUS[0])
+    mailboxes, _db, _fb, _states = _create_same_device_mailboxes(
+        device, 2, transport="p2p_push", slot_bytes=16384, max_blocks=2
+    )
+    streams = [torch.cuda.Stream(device=device) for _ in range(2)]
+
+    # Mutating caller-owned out bumps its autograd version counter so a non-grad
+    # tensor saved for backward cannot be silently corrupted.
+    weight = torch.randn(64, dtype=torch.float32, device=device, requires_grad=True)
+    saved_x = torch.randn(64, dtype=torch.float32, device=device)
+    peer_x = torch.randn(64, dtype=torch.float32, device=device)
+    loss = (weight * saved_x).sum()
+    ver_before = saved_x._version
+    pair_inputs = [saved_x, peer_x]
+
+    def _run_inplace(r: int) -> None:
+        with torch.cuda.device(device), torch.cuda.stream(streams[r]):
+            all_reduce(pair_inputs[r], mailboxes[r], out=pair_inputs[r])
+        streams[r].synchronize()
+
+    _run_parallel(_run_inplace, 2)
+    assert saved_x._version > ver_before
+    with pytest.raises(RuntimeError, match="modified by an inplace operation"):
+        loss.backward()
+
+
+@pytest.mark.gpu
+@_gpu
+@pytest.mark.parametrize("transport", ["p2p_push", "host_mapped"])
+def test_all_reduce_canonical_rank_order_exact_for_three_ranks(
+    transport: CollectiveTransport,
+) -> None:
+    device = torch.device("cuda", _SUPPORTED_GPUS[0])
+    mailboxes, _db, _fb, _states = _create_same_device_mailboxes(
+        device, 3, transport=transport, slot_bytes=4096, num_slots=2, max_blocks=2
+    )
+    streams = [torch.cuda.Stream(device=device) for _ in range(3)]
+    # Non-associative FP32 cancellation: ((2^24 + -2^24) + 1) == 1 in canonical
+    # rank order 0..2, whereas ((1 + 2^24) + -2^24) == 0 if rank 2 starts with itself.
+    # Test both single-tile decode (64 elems) and multi-chunk streaming (2048 elems).
+    for shape in [(1, 64), (1, 2048)]:
+        inputs = [
+            torch.full(shape, 16777216.0, dtype=torch.float32, device=device),
+            torch.full(shape, -16777216.0, dtype=torch.float32, device=device),
+            torch.full(shape, 1.0, dtype=torch.float32, device=device),
+        ]
+        expected = all_reduce_reference(inputs)
+        outs: list[torch.Tensor | None] = [None, None, None]
+
+        def _run_rank(
+            r: int,
+            *,
+            _inputs: list[torch.Tensor] = inputs,
+            _outs: list[torch.Tensor | None] = outs,
+        ) -> None:
+            with (
+                torch.cuda.device(device),
+                torch.cuda.stream(streams[r]),
+                torch.inference_mode(),
+            ):
+                _outs[r] = all_reduce(_inputs[r], mailboxes[r])
+            streams[r].synchronize()
+
+        _run_parallel(_run_rank, 3)
+        for r in range(3):
+            assert int(mailboxes[r].status.item()) == 0
+            out_r = outs[r]
+            assert out_r is not None
+            assert torch.equal(out_r, expected), (
+                f"rank {r} diverged on {shape}: got {float(out_r.flatten()[0].item())}, "
+                f"expected {float(expected.flatten()[0].item())}"
+            )
 
 
 @pytest.mark.gpu
