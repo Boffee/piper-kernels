@@ -56,13 +56,13 @@ _TRELLIS_POOL_FIELD_NAMES = (
 
 
 def supports_rdna4_trellis_kv(device: torch.device) -> bool:
-    """Return True when ``device`` is a supported AMD RDNA4 (gfx1200/gfx1201) GPU on Linux."""
-    if device.type != "cuda" or sys.platform == "win32":
+    """Return True when ``device`` is a supported AMD RDNA4 (gfx1200/gfx1201) GPU."""
+    if device.type != "cuda" or sys.platform not in ("linux", "win32"):
         return False
     if not runtime.supports_device(device):
         return False
     target = AcceleratorTarget.from_device(device)
-    return target.backend == "hip" and target.architecture in GFX120X_ARCHITECTURES
+    return target.is_hip_architecture(*GFX120X_ARCHITECTURES)
 
 
 def _validate_rate_and_dims(

@@ -559,7 +559,8 @@ def _v1_viterbi_fwd_rdna4_kernel(
 
 @triton.jit
 def _v1_traceback_scatter_paged_kernel(
-    x_rot_t_ptr,  # [cdiv(total_tokens, 64), D, 64] fp16 (coalesced 64-tok groups)
+    x_rot_t_ptr,  # [cdiv(total_tokens, 64), D, 64] fp16 (RMS-normalized 64-tok groups)
+    x_rms_ptr,  # [total_tokens] fp32 (per-token rotated RMS scale)
     bp_ptr,  # slice-local BP
     end_j_ptr,  # [total_tokens] uint16
     page_ids_ptr,  # [num_new_pages] int32
@@ -679,7 +680,8 @@ def _v1_traceback_scatter_paged_kernel(
     sd_off = dst_page64 * sd_s0 + h_kv * PAGE_TOK + tok_in_page
     sc_off = dst_page64 * sc_s0 + h_kv * PAGE_TOK + tok_in_page
     tl.store(seed_out_ptr + sd_off, j.to(tl.uint16), mask=valid)
-    scale_eff = (xq / tl.maximum(qq, 1e-8)) * INV_SCALE
+    rms = tl.load(x_rms_ptr + safe_global_tok, mask=valid, other=0.0)
+    scale_eff = ((xq / tl.maximum(qq, 1e-8)) * INV_SCALE) * rms
     if IS_VALUE:
         scale_eff = tl.maximum(scale_eff, 0.0)
     tl.store(scale_out_ptr + sc_off, scale_eff, mask=valid)
@@ -717,6 +719,7 @@ def _encode_side_rdna4(
     q0_h2 = _get_v1_l11_codebook_h2(dev)
 
     x_rot_t = torch.empty((num_grps64, head_dim, 64), dtype=torch.float16, device=dev)
+    x_rms = torch.zeros((total_tokens,), dtype=torch.float32, device=dev)
     w_pairs = torch.zeros((num_ctas, head_dim + 1, 4), dtype=torch.uint32, device=dev)
     w_pairs_u64 = w_pairs.view(torch.uint64)
     end_j = torch.empty((total_tokens,), dtype=torch.uint16, device=dev)
@@ -731,6 +734,7 @@ def _encode_side_rdna4(
             raw,
             page_ids,
             x_rot_t,
+            x_rms,
             w_pairs,
             raw.stride(0) if num_new_pages > 1 else 0,
             raw.stride(1) if kv_heads > 1 else 0,
@@ -765,6 +769,7 @@ def _encode_side_rdna4(
             )
             _v1_traceback_scatter_paged_kernel[(cur_grps,)](
                 x_rot_t,
+                x_rms,
                 bp,
                 end_j,
                 page_ids,

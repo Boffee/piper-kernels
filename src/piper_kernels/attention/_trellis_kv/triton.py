@@ -84,7 +84,8 @@ def _wht_inreg_rows(x, ROWS: tl.constexpr, D: tl.constexpr):
 def _rht_uncentered_pack_kernel(
     raw_ptr,  # [num_new_pages, kv_heads, page_tokens, D] fp16/bf16 (strided outer dims)
     page_ids_ptr,  # [num_new_pages] int32
-    x_rot_t_ptr,  # [cdiv(total_tokens, 64), D, 64] fp16 (coalesced 64-tok groups)
+    x_rot_t_ptr,  # [cdiv(total_tokens, 64), D, 64] fp16 (RMS-normalized in [-sqrt(D), sqrt(D)])
+    x_rms_ptr,  # [total_tokens] fp32 (per-token rotated RMS scale)
     w_pairs_ptr,  # [total_tokens // 8, D + 1, 4] uint32 (reversed half2 target pairs)
     raw_s0,
     raw_s1,
@@ -96,7 +97,7 @@ def _rht_uncentered_pack_kernel(
     CSCALE_VAL: tl.constexpr,
     SCALE_MULT: tl.constexpr,
 ):
-    """Single-pass uncentered signed RHT + reversed half2 packing for 8 tokens."""
+    """Single-pass uncentered signed RHT + RMS-normalized staging + reversed half2 packing."""
     cta = tl.program_id(0).to(tl.int64)
     tok_base = cta * 8
     page_local = tok_base // (kv_heads * PAGE_TOK)
@@ -115,16 +116,31 @@ def _rht_uncentered_pack_kernel(
     x = tl.load(raw_ptr + base + tok_offs).to(tl.float32) * signs_v[None, :]
     x = _wht_inreg_rows(x, 8, D)
 
+    x_max = tl.max(tl.abs(x), axis=1)
+    safe_max = tl.where(x_max > 0.0, x_max, 1.0)
+    x_scaled = x / safe_max[:, None]
+    rms = tl.where(
+        x_max > 0.0,
+        x_max * tl.sqrt(tl.sum(x_scaled * x_scaled, axis=1) * (1.0 / D)),
+        0.0,
+    )
+    safe_rms = tl.where(rms > 0.0, rms, 1.0)
+    x_norm = tl.where(rms[:, None] > 0.0, x / safe_rms[:, None], 0.0)
+
     grp64 = cta >> 3
     sub64 = ((cta & 7) * 8).to(tl.int64) + tl.arange(0, 8).to(tl.int64)
     tl.store(
         x_rot_t_ptr + (grp64 * D + d[:, None]) * 64 + sub64[None, :],
-        tl.trans(x.to(tl.float16), (1, 0)),
+        tl.trans(x_norm.to(tl.float16), (1, 0)),
     )
+    tl.store(x_rms_ptr + tok_base + tl.arange(0, 8).to(tl.int64), rms)
 
-    rms = tl.sqrt(tl.sum(x * x, axis=1) * (1.0 / D))
-    inv_s = (CSCALE_VAL / SCALE_MULT) / tl.maximum(rms, 1e-8)
-    w_u16 = (x * inv_s[:, None]).to(tl.float16).to(tl.uint16, bitcast=True).to(tl.uint32)
+    w_u16 = (
+        (x_norm * (CSCALE_VAL / SCALE_MULT))
+        .to(tl.float16)
+        .to(tl.uint16, bitcast=True)
+        .to(tl.uint32)
+    )
     w_pairs = tl.trans(tl.reshape(w_u16, (4, 2, D)), (0, 2, 1))
     lo, hi = tl.split(w_pairs)
     h2 = tl.trans(lo | (hi << 16), (1, 0))

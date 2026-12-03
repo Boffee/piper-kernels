@@ -1569,6 +1569,56 @@ def test_trellis_strided_inputs_all_zero_kv_and_sinks_guards() -> None:
 
 @pytest.mark.gpu
 @_REQUIRE_RDNA4
+def test_trellis_high_dynamic_range_fp16_and_bf16_freeze_decode() -> None:
+    """High-dynamic-range FP16/BF16 inputs whose RHT exceeds FP16 range must stay finite."""
+    dev = torch.device("cuda")
+    pool_hi = TrellisKVPagePool.empty(2, 1, 256, page_tokens=16, key_bpw=4, value_bpw=4, device=dev)
+    offsets = torch.arange(256, device=dev)
+    w_idx = offsets // 32
+    sel = torch.full_like(w_idx, _SIGNED_HADAMARD_MASK_256[0], dtype=torch.int64)
+    for idx in range(1, 8):
+        sel = torch.where(w_idx == idx, _SIGNED_HADAMARD_MASK_256[idx], sel)
+    signs_256 = (2 * ((sel >> (offsets % 32)) & 1) - 1).to(torch.float32)
+
+    k_fp16_hi = (
+        (8192.0 * signs_256).view(1, 1, 1, 256).expand(1, 1, 16, 256).to(torch.float16).contiguous()
+    )
+    v_fp16_hi = k_fp16_hi.clone()
+    freeze_trellis_kv_pages_(
+        k_fp16_hi, v_fp16_hi, pool_hi, torch.tensor([0], dtype=torch.int32, device=dev)
+    )
+    assert torch.isfinite(pool_hi.key_scale[0]).all()
+    assert torch.isfinite(pool_hi.value_scale[0]).all()
+    assert (pool_hi.key_scale[0] > 0.0).all()
+
+    k_bf16_ext = (
+        (1e10 * signs_256).view(1, 1, 1, 256).expand(1, 1, 16, 256).to(torch.bfloat16).contiguous()
+    )
+    v_bf16_ext = (
+        (1e-10 * signs_256).view(1, 1, 1, 256).expand(1, 1, 16, 256).to(torch.bfloat16).contiguous()
+    )
+    freeze_trellis_kv_pages_(
+        k_bf16_ext, v_bf16_ext, pool_hi, torch.tensor([1], dtype=torch.int32, device=dev)
+    )
+    assert torch.isfinite(pool_hi.key_scale[1]).all()
+    assert torch.isfinite(pool_hi.value_scale[1]).all()
+    assert (pool_hi.key_scale[1] > 0.0).all()
+    assert (pool_hi.value_scale[1] > 0.0).all()
+
+    # Decode against the high-magnitude FP16 page with scaled query
+    q_hi = (1e-4 * signs_256).view(1, 1, 1, 256).to(torch.float16).contiguous()
+    pt_hi = torch.tensor([[0]], dtype=torch.int32, device=dev)
+    np_hi = torch.tensor([1], dtype=torch.int32, device=dev)
+    out_hi, lse_hi = trellis_attention_decode(q_hi, pool_hi, pt_hi, np_hi, return_lse=True)
+    ref_hi, rlse_hi = _trellis_attention_ref(q_hi, pool_hi, pt_hi, np_hi)
+    assert torch.isfinite(out_hi).all()
+    assert torch.isfinite(lse_hi).all()
+    assert _cosine_sim(out_hi, ref_hi) >= 0.999
+    assert (lse_hi - rlse_hi).abs().max().item() <= 0.05
+
+
+@pytest.mark.gpu
+@_REQUIRE_RDNA4
 def test_trellis_multi_gpu_non_current_device_preserves_device_state() -> None:
     if torch.cuda.device_count() < 2:
         pytest.skip("Multi-GPU non-current device check requires >= 2 GPUs")
