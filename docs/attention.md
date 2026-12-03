@@ -10,7 +10,7 @@ supported; `reference.py` modules provide parity oracles, not runtime fallbacks)
 
 | Operator | Use when | Q/K/V layout | Input dtype |
 |---|---|---|---|
-| `projected_attention` | Full stateless attention block (Q/K/V/O projections, optional QK-Norm, RoPE, dense/sparse attention, bounded query chunking, head slicing, residual update) | `[batch, sequence, features]` | FP16, BF16 (FP32/FP64 dense) |
+| `projected_attention` | Full stateless attention block (Q/K/V/O projections, optional QK-Norm, RoPE, dense/sparse attention, bounded query chunking, head slicing, residual update) | `[batch, sequence, features]` | FP16, BF16 (FP32/FP64 with `attention="sdpa"`) |
 | `piper_attention` | Every query attends all keys, or causal / sliding-window attention is needed | `[batch, heads, sequence, features]` | FP16, BF16 |
 | `piper_attention_decode` | Decoding, MTP verification, or offset-causal chunked prefill against a frozen `PiperKVChunkPool` plus live tail | Query `[batch, q_heads, seq_q, features]`; chunked pool + `[batch, kv_heads, tail_cap, features]` | FP16, BF16 |
 | `SparsePiperAttention` | The model supplies a block layout and per-head sparse budgets | `[batch, sequence, heads, features]` | FP16, BF16, FP32 |
@@ -407,17 +407,29 @@ projected_attention(
 
 Key contracts:
 
+- **Explicit dense backend (`attention`):** Selects dense attention explicitly via
+  `attention: ProjectedAttentionBackend = "piper"` (exported from
+  `piper_kernels.attention`):
+  - `attention="piper"` (default): runs quantized `piper_attention` across dense,
+    quantized, and mixed weights (FP16/BF16, `head_dim` 64 or 128, inference-only,
+    supported NVIDIA SM8x/SM12x or AMD RDNA4 GPU; `meta` and CUDA `FakeTensorMode`
+    tracing remain supported; CPU and unsupported GPUs/dtypes/head dims raise `ValueError`
+    before mutating `out`).
+  - `attention="sdpa"`: runs floating-point PyTorch SDPA across dense, quantized, or mixed
+    weights (CPU or GPU for dense weights; FP16/BF16/FP32/FP64; arbitrary `head_dim`).
+    Bypasses the fused ConvRot INT8 attention path and cannot be combined with `sparse`.
 - **Weight formats & autograd:** Accepts dense floating-point `torch.Tensor` weights (with
-  autograd when `sparse=None` and `out=None`), `ConvRotInt8Tensor`, and
-  `ConvRotTrellisTensor`, including mixed combinations. Quantized or sparse calls and
-  `out != None` are inference-only (`RuntimeError` under autograd); quantized weights
-  require a supported GPU (`ValueError` on CPU; `meta` tracing is supported).
+  autograd when `attention="sdpa"`, `sparse=None`, and `out=None`), `ConvRotInt8Tensor`,
+  and `ConvRotTrellisTensor`, including mixed combinations. `attention="piper"`,
+  quantized or sparse calls, and `out != None` are inference-only (`RuntimeError` under
+  autograd); quantized weights require a supported GPU (`ValueError` on CPU; `meta`
+  tracing is supported).
 - **Direct ConvRot INT8 fast paths:** Homogeneous `ConvRotInt8Tensor` blocks with per-head
   Q/K RMSNorm and split-half RoPE on supported GPUs (SM89/SM120 and AMD RDNA4; MHA for
-  sparse, MHA/GQA and self/cross-attention for dense) dispatch directly to fused
-  direct-to-INT8 Q/K/V projection, bounded `chunk_rows` query-window attention-to-output
-  projection, optional `head_slices` K/V slicing, and fused residual epilogues—eagerly and
-  under `torch.compile(fullgraph=True, dynamic=True)`.
+  sparse, MHA/GQA and self/cross-attention for dense with `attention="piper"`) dispatch
+  directly to fused direct-to-INT8 Q/K/V projection, bounded `chunk_rows` query-window
+  attention-to-output projection, optional `head_slices` K/V slicing, and fused residual
+  epilogues—eagerly and under `torch.compile(fullgraph=True, dynamic=True)`.
 - **Modular KV-cached LLM decode:** Keep stateful KV-cached attention modular with
   `prepare_input`, `linear_projections`, `freeze_kv_chunks_`, and `piper_attention_decode`.
 

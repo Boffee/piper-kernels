@@ -13,11 +13,14 @@ from dataclasses import dataclass
 from typing import Literal, TypeGuard, cast
 
 import torch
+from torch._guards import detect_fake_mode
 from torch._subclasses.fake_tensor import FakeTensor
 from torch.nn import functional
 
 from piper_kernels._residual import apply_optional_residual
+from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels._validation import validate_positive_finite_float
+from piper_kernels.attention._piper import _backend as _piper_backend
 from piper_kernels.attention._piper.dispatch import piper_attention
 from piper_kernels.attention._sparse_piper._contracts import (
     validate_block_lengths,
@@ -40,7 +43,10 @@ from piper_kernels.weights._views import require_untransposed
 
 from . import _convrot_int8
 
+type ProjectedAttentionBackend = Literal["piper", "sdpa"]
+
 _ACTIVATION_DTYPES = (torch.float16, torch.bfloat16)
+_ATTENTION_BACKENDS = ("piper", "sdpa")
 
 
 def _is_convrot_int8(weight: object) -> TypeGuard[ConvRotInt8Tensor]:
@@ -174,6 +180,7 @@ class _TransformInputs:
 
 @dataclass(frozen=True, slots=True)
 class _ModeInputs:
+    attention: ProjectedAttentionBackend
     is_causal: bool
     window_left: int | None
     window_right: int | None
@@ -189,6 +196,7 @@ class _AttentionPlan:
     head_dim: int
     out_features: int
     eff_scale: float
+    attention: ProjectedAttentionBackend
     is_causal: bool
     window_left: int | None
     window_right: int | None
@@ -495,6 +503,52 @@ def _validate_sparse_routing(
         )
 
 
+def _parse_attention_backend(attention: object) -> ProjectedAttentionBackend:
+    if not isinstance(attention, str):
+        raise TypeError(
+            f"projected_attention attention must be a string, got {type(attention).__name__}"
+        )
+    if attention not in _ATTENTION_BACKENDS:
+        raise ValueError(
+            f"projected_attention attention must be 'piper' or 'sdpa', got {attention!r}"
+        )
+    return cast(ProjectedAttentionBackend, attention)
+
+
+def _validate_piper_dense_backend(
+    input: torch.Tensor,  # noqa: A002
+    *,
+    head_dim: int,
+) -> None:
+    if input.dtype not in _ACTIVATION_DTYPES:
+        raise ValueError(
+            "projected_attention(..., attention='piper') requires float16 or bfloat16, "
+            f"got {input.dtype}"
+        )
+    if head_dim not in (64, 128):
+        raise ValueError(
+            "projected_attention(..., attention='piper') requires head_dim 64 or 128, "
+            f"got {head_dim}"
+        )
+    if input.device.type == "meta":
+        return
+    is_compiling = torch.compiler.is_compiling()
+    is_standalone_fake = (not is_compiling) and (detect_fake_mode((input,)) is not None)
+    if is_standalone_fake:
+        if input.device.type != "cuda":
+            raise ValueError(
+                "projected_attention(..., attention='piper') requires a supported "
+                f"NVIDIA SM8x/SM12x or AMD RDNA4 GPU, got {input.device}"
+            )
+        return
+    target = AcceleratorTarget.from_device(input.device)
+    if _piper_backend.select_backend(target) is None:
+        raise ValueError(
+            "projected_attention(..., attention='piper') requires a supported "
+            f"NVIDIA SM8x/SM12x or AMD RDNA4 GPU, got {input.device}"
+        )
+
+
 def _validate_attention_mode(
     spec: _SparseSpec,
     mode: _ModeInputs,
@@ -506,7 +560,8 @@ def _validate_attention_mode(
     kv_heads: int,
     head_dim: int,
     seq_kv: int | torch.SymInt,
-) -> bool:
+) -> tuple[ProjectedAttentionBackend, bool]:
+    resolved_attention = _parse_attention_backend(mode.attention)
     if not isinstance(mode.is_causal, bool):
         raise TypeError("projected_attention is_causal must be boolean")
     if mode.window_left is not None and not _is_nonnegative_int(mode.window_left):
@@ -536,15 +591,19 @@ def _validate_attention_mode(
                 f"Causal projected_attention requires equal query and key lengths, "
                 f"got {seq_q}/{seq_kv}"
             )
-        return False
+        if resolved_attention == "piper":
+            _validate_piper_dense_backend(input, head_dim=head_dim)
+        return resolved_attention, False
     if not _is_sparse_piper(spec.module):
         raise TypeError("projected_attention sparse must be a SparsePiperAttention instance")
+    if resolved_attention != "piper":
+        raise ValueError("Sparse projected_attention cannot be combined with attention='sdpa'")
     if kv_input is not None or kv_cos is not None:
         raise ValueError("Sparse projected_attention supports self-attention only (kv_input=None)")
     if mode.is_causal or mode.window_left is not None or mode.window_right is not None:
         raise ValueError("Sparse projected_attention supports non-causal full-range routing only")
     _validate_sparse_routing(spec, input=input, q_heads=q_heads, head_dim=head_dim)
-    return _validate_sparse_coarse(
+    return resolved_attention, _validate_sparse_coarse(
         spec,
         input=input,
         q_heads=q_heads,
@@ -965,13 +1024,7 @@ def _run_general_single_slice(
         q_bhsd = q.transpose(1, 2)
         k_bhsd = k.transpose(1, 2)
         v_bhsd = v.transpose(1, 2)
-        use_piper = (
-            plan.has_quantized_weight
-            and plan.head_dim in (64, 128)
-            and input.dtype in _ACTIVATION_DTYPES
-            and input.device.type in ("cuda", "meta")
-        )
-        if use_piper:
+        if plan.attention == "piper":
             attended_bhsd = piper_attention(
                 q_bhsd,
                 k_bhsd,
@@ -1266,7 +1319,7 @@ def _validate_and_plan(  # noqa: PLR0912, PLR0913
         head_dim=head_dim,
         device=input.device,
     )
-    cg_quant = _validate_attention_mode(
+    resolved_attention, cg_quant = _validate_attention_mode(
         sparse_spec,
         mode,
         input=input,
@@ -1326,7 +1379,7 @@ def _validate_and_plan(  # noqa: PLR0912, PLR0913
         residual_gate_indices,
     )
     if (
-        (has_quantized_weight or sparse_spec.module is not None)
+        (has_quantized_weight or sparse_spec.module is not None or resolved_attention == "piper")
         and torch.is_grad_enabled()
         and any(
             tensor is not None and tensor.requires_grad
@@ -1334,7 +1387,8 @@ def _validate_and_plan(  # noqa: PLR0912, PLR0913
         )
     ):
         raise RuntimeError(
-            "quantized/sparse projected_attention is inference-only and does not support autograd"
+            "projected_attention with attention='piper', quantized weights, or sparse routing "
+            "is inference-only and does not support autograd"
         )
     residual_spec = _validate_residual_and_out(
         input=input,
@@ -1355,6 +1409,7 @@ def _validate_and_plan(  # noqa: PLR0912, PLR0913
         head_dim=head_dim,
         out_features=o_out,
         eff_scale=eff_scale,
+        attention=resolved_attention,
         is_causal=mode.is_causal,
         window_left=mode.window_left,
         window_right=mode.window_right,
@@ -1392,6 +1447,7 @@ def projected_attention(  # noqa: PLR0913
     kv_cos: torch.Tensor | None = None,
     kv_sin: torch.Tensor | None = None,
     scale: float | None = None,
+    attention: ProjectedAttentionBackend = "piper",
     is_causal: bool = False,
     window_left: int | None = None,
     window_right: int | None = None,
@@ -1418,14 +1474,23 @@ def projected_attention(  # noqa: PLR0913
     """Run stateless projected attention (Q/K/V/O, QK-Norm, RoPE, attention, residual).
 
     Supports dense floating-point ``torch.Tensor`` weights (with autograd when
-    ``sparse=None`` and ``out=None``), ``ConvRotInt8Tensor``, and
-    ``ConvRotTrellisTensor``, including mixed weight combinations.
+    ``attention="sdpa"``, ``sparse=None``, and ``out=None``), ``ConvRotInt8Tensor``,
+    and ``ConvRotTrellisTensor``, including mixed weight combinations.
 
-    When all weights are eligible ``ConvRotInt8Tensor`` with per-head Q/K RMSNorm and
-    split-half RoPE on a supported GPU (SM89/SM120 or AMD RDNA4), dispatches directly
-    to fused direct-to-INT8 Q/K/V projection, bounded ``chunk_rows`` query-window
-    attention-to-output projection, optional ``head_slices`` K/V slicing, and fused
-    in-place gated residual updates (when ``out is residual``).
+    Selects the dense attention backend explicitly via ``attention``:
+
+    - ``"piper"`` (default): runs quantized :func:`piper_attention` across dense,
+      quantized, and mixed weights (FP16/BF16, ``head_dim`` 64 or 128, inference-only,
+      supported NVIDIA SM8x/SM12x or AMD RDNA4 GPU; ``meta`` and CUDA ``FakeTensorMode``
+      tracing supported). When all weights are eligible ``ConvRotInt8Tensor`` with
+      per-head Q/K RMSNorm and split-half RoPE on SM89/SM120 or AMD RDNA4, dispatches
+      directly to fused direct-to-INT8 Q/K/V projection, bounded ``chunk_rows``
+      query-window attention-to-output projection, optional ``head_slices`` K/V slicing,
+      and fused in-place gated residual updates (when ``out is residual``).
+    - ``"sdpa"``: runs floating-point PyTorch SDPA (dense, quantized, or mixed weights;
+      CPU/GPU, FP16/BF16/FP32/FP64, arbitrary ``head_dim``, and autograd for dense
+      weights with ``out=None``). Bypasses the fused ConvRot INT8 attention path and
+      cannot be combined with ``sparse``.
 
     Pass ``sparse=SparsePiperAttention(...)`` (with ``sparse_key_blocks``) for
     block-sparse DiT attention with optional coarse residual (``coarse_gate`` or
@@ -1445,7 +1510,12 @@ def projected_attention(  # noqa: PLR0913
             kv_cos=kv_cos,
             kv_sin=kv_sin,
         ),
-        _ModeInputs(is_causal=is_causal, window_left=window_left, window_right=window_right),
+        _ModeInputs(
+            attention=attention,
+            is_causal=is_causal,
+            window_left=window_left,
+            window_right=window_right,
+        ),
         _SparseSpec(
             module=sparse,
             key_blocks=sparse_key_blocks,
@@ -1478,14 +1548,14 @@ def projected_attention(  # noqa: PLR0913
         and _is_convrot_int8(v_weight)
         and _is_convrot_int8(o_weight)
     ):
-        fast_out = (
-            _convrot_int8.try_run_dense(input, plan)
-            if plan.sparse.module is None
-            else _convrot_int8.try_run_sparse(input, plan)
-        )
+        fast_out: torch.Tensor | None = None
+        if plan.sparse.module is not None:
+            fast_out = _convrot_int8.try_run_sparse(input, plan)
+        elif plan.attention == "piper":
+            fast_out = _convrot_int8.try_run_dense(input, plan)
         if fast_out is not None:
             return fast_out
     return _run_general_projected_attention(input, plan)
 
 
-__all__ = ["projected_attention"]
+__all__ = ["ProjectedAttentionBackend", "projected_attention"]

@@ -80,6 +80,7 @@ def test_public_package_exports_and_canonical_identities() -> None:
 
     assert piper_kernels.attention.__all__ == [
         "PiperKVChunkPool",
+        "ProjectedAttentionBackend",
         "SparsePiperAttention",
         "freeze_kv_chunks_",
         "kv_chunk_storage_specs",
@@ -196,6 +197,7 @@ def test_public_package_exports_and_canonical_identities() -> None:
     # Domain-only symbols are not leaked onto root.
     for non_root in (
         "PiperKVChunkPool",
+        "ProjectedAttentionBackend",
         "freeze_kv_chunks_",
         "kv_chunk_storage_specs",
         "merge_attention_lse",

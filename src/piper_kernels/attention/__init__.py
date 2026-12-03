@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from ._ops import projected_attention
+from ._ops import ProjectedAttentionBackend, projected_attention
 from ._piper.dispatch import piper_attention
 from ._piper.kv_cache import (
     PiperKVChunkPool,
@@ -16,6 +16,7 @@ from ._sparse_piper.dispatch import SparsePiperAttention
 
 __all__ = [
     "PiperKVChunkPool",
+    "ProjectedAttentionBackend",
     "SparsePiperAttention",
     "freeze_kv_chunks_",
     "kv_chunk_storage_specs",

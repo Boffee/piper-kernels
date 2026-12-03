@@ -5,6 +5,18 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ## [Unreleased]
 
+### Changed
+
+- `piper_kernels.attention`: **Breaking:** added explicit `attention: ProjectedAttentionBackend = "piper"`
+  (`Literal["piper", "sdpa"]`, exported from `piper_kernels.attention`) to
+  `projected_attention`, removing the implicit weight-format dispatch heuristic so dense,
+  quantized, and mixed weights all default to `piper_attention` (FP16/BF16, `head_dim`
+  64/128, inference-only, supported GPU / `meta` / CUDA `FakeTensorMode`). Pass
+  `attention="sdpa"` explicitly for floating-point PyTorch SDPA (CPU/GPU, FP32/FP64,
+  arbitrary `head_dim`, dense autograd with `out=None`, or quantized projections without
+  the fused Piper fast path); combining `sparse` with `attention="sdpa"` raises
+  `ValueError`.
+
 ## [0.9.0rc3] - 2026-12-03
 
 ### Added
