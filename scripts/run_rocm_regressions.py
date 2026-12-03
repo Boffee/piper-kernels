@@ -18,7 +18,8 @@ _SUITE = (
     "tests/attention/piper_attention/test_amd.py",
     "tests/attention/piper_attention/test_kv_cache.py",
     "tests/attention/piper_attention/test_kv_decode.py",
-    "tests/attention/test_gqa.py::test_dense_gqa_matches_repeated_kv",
+    "tests/attention/test_gqa.py",
+    "tests/attention/test_projected_attention.py",
     "tests/attention/sparse_piper_attention/test_amd_fragments.py",
     "tests/conv3d",
     "tests/linear/convrot/int8/test_amd.py",
@@ -26,29 +27,21 @@ _SUITE = (
     "tests/linear/convrot/int8/test_paired_projection.py",
     "tests/linear/convrot/int8/test_splitk.py",
     "tests/linear/convrot/int8/test_static_input.py",
-    "tests/linear/convrot/int8/test_trellis_linear.py",
+    "tests/linear/convrot/trellis/test_trellis_linear.py",
     "tests/moe/test_moe.py",
     "tests/trellis_format/test_decode.py",
     "tests/weights/convrot/int8/test_trellis.py",
-    "tests/fusions/ffn",
-    "tests/fusions/convrot_int8_sparse_piper/test_static.py",
-    "tests/attention/test_gqa.py::test_sparse_gqa_matches_repeated_kv",
-    "tests/attention/test_gqa.py::test_sparse_gqa_compile_and_prepared_storage",
-    "tests/attention/test_gqa.py::test_gqa_minmax_score_kernel_preserves_query_heads",
+    "tests/ffn",
     "tests/attention/sparse_piper_attention/test_dispatch.py",
     "tests/attention/sparse_piper_attention/test_amd_attention.py",
-    "tests/fusions/convrot_int8_sparse_piper/test_compile.py"
-    "::test_fused_projection_reuses_one_dynamic_shape_route_capacity_graph",
-    "tests/fusions/convrot_int8_sparse_piper/test_compile.py"
-    "::test_fused_coarse_projection_reuses_one_dynamic_shape_graph",
-    "tests/fusions/convrot_int8_sparse_piper/test_compile.py"
-    "::test_attention_output_fusion_reuses_one_dynamic_shape_graph",
+    "tests/fusions/convrot_int8_sparse_piper/test_amd.py",
+    "tests/fusions/convrot_int8_sparse_piper/test_residual_add.py",
     "tests/fusions/convrot_int8_piper/test_query.py",
     "tests/fusions/convrot_int8_piper/test_context.py",
     "tests/fusions/convrot_int8_piper/test_amd.py",
     "tests/fusions/convrot_int8_piper/test_output.py",
     "tests/fusions/convrot_int8_piper/test_residual_add.py",
-    "tests/fusions/residual_updates",
+    "tests/test_residual.py",
 )
 
 
@@ -57,13 +50,13 @@ def _check_environment() -> None:
     import triton  # noqa: PLC0415
 
     from piper_kernels._triton.targets import AcceleratorTarget  # noqa: PLC0415
-    from piper_kernels.attention.piper_attention import _backend as dense  # noqa: PLC0415
-    from piper_kernels.attention.sparse_piper_attention import (  # noqa: PLC0415
-        _backend as attention,
+    from piper_kernels.attention._convrot_int8_sparse_piper import (  # noqa: PLC0415
+        _backend as fusion,
     )
-    from piper_kernels.conv3d.convrot.int8 import _ops as convolution  # noqa: PLC0415
-    from piper_kernels.fusions.convrot_int8_sparse_piper import _backend as fusion  # noqa: PLC0415
-    from piper_kernels.linear.convrot.int8 import _backend as linear  # noqa: PLC0415
+    from piper_kernels.attention._piper import _backend as dense  # noqa: PLC0415
+    from piper_kernels.attention._sparse_piper import _backend as attention  # noqa: PLC0415
+    from piper_kernels.ops._conv3d.convrot.int8 import _ops as convolution  # noqa: PLC0415
+    from piper_kernels.ops._linear.convrot.int8 import _backend as linear  # noqa: PLC0415
 
     if (
         sys.platform not in ("linux", "win32")

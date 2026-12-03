@@ -1011,7 +1011,7 @@ def _validate_prepared_input(
     )
     if any(_is_dtensor(tensor) for tensor in prepared_tensors):
         raise TypeError(
-            "piper_kernels.ops._ffn.ffn expects plain local tensors; "
+            "piper_kernels.ops.ffn expects plain local tensors; "
             "unwrap distributed tensors before calling"
         )
     if prepared_input.data.device != input.device:
@@ -1096,7 +1096,7 @@ def _validate_ffn(  # noqa: PLR0913
         )
     ):
         raise TypeError(
-            "piper_kernels.ops._ffn.ffn expects plain local tensors; "
+            "piper_kernels.ops.ffn expects plain local tensors; "
             "unwrap distributed tensors before calling"
         )
     if not isinstance(input, torch.Tensor) or isinstance(input, QuantizedWeight):
@@ -1269,9 +1269,9 @@ def ffn(  # noqa: PLR0913
     when ``up_first=True``. For ``activation_fn="gelu_tanh"``, ``gate_up_weight``
     has shape ``[I, H]``.
 
-    Pass ``prepared_input`` (from ``piper_kernels.ops._linear.prepare_input`` or
-    ``piper_kernels.ops._moe.prepare_input``) to reuse a prepared input snapshot for
-    ``gate_up_weight`` across sibling projections, shared experts, and MoE waves.
+    Pass ``prepared_input`` (from ``piper_kernels.ops.prepare_input``) to reuse a
+    prepared input snapshot for ``gate_up_weight`` across sibling projections,
+    shared experts, and MoE waves.
 
     When ``residual`` is provided, returns ``residual + ffn(input)`` (or
     ``residual + residual_gate * ffn(input)``, optionally indexed per flattened row

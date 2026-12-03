@@ -17,8 +17,8 @@ preparation supports dynamic per-token or supplied static scales.
 
 Projection, RMSNorm, and RoPE use FP32 arithmetic. K uses BF16 temporary
 storage, then invokes the shared `K1024` encoder
-(`piper_attention._quantization.prepare_chunk_centered_key`, which launches
-`kernels.piper._amd.quantization.launch_prepare_key_k1024` on RDNA4 `per_warp`
+(`_piper._quantization.prepare_chunk_centered_key`, which launches
+`_kernels.piper._amd.quantization.launch_prepare_key_k1024` on RDNA4 `per_warp`
 Gluon paths) to compute rotated per-chunk K centers `[B, H, C, D]` and quantize
 INT8 K with K64 group or per-key scales.
 Q/V keep FP32 intermediates until quantization. These rounding boundaries differ
@@ -54,12 +54,12 @@ hardware selection or tensor-content checks; see the
 ## Shared ownership and bounded storage
 
 Dense and sparse paths share projection storage validation, RMSNorm/RoPE tiles, and
-chunk-mean projection helpers (`convrot_int8_projection`), output projection, and the
+chunk-mean projection helpers (`_convrot_int8_projection`), output projection, and the
 attention-to-output pipeline; bounded dense output windows live in
 [`_schedule.py`](_schedule.py).
-Dense K shares `piper_attention._quantization.prepare_chunk_centered_key` directly
+Dense K shares `_piper._quantization.prepare_chunk_centered_key` directly
 (dispatching RDNA4 `per_warp` Gluon launches to
-`kernels.piper._amd.quantization.launch_prepare_key_k1024`).
+`_kernels.piper._amd.quantization.launch_prepare_key_k1024`).
 Dense V's per-token quantization and `V1024` chunk means remain distinct from
 sparse V's `K64` tile scales and `K64` means.
 Typed backend methods operate on caller-owned buffers; target launch choices

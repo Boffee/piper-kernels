@@ -79,7 +79,7 @@ class GgufTensor(QuantizedWeight):  # pyright: ignore[reportIncompatibleMethodOv
     Stores a single contiguous 2-D ``uint8`` tensor ``packed`` alongside a normalized
     :class:`~piper_kernels.weights.gguf.GGUFQuantizationType` and logical floating-point dtype.
     Direct execution is currently unsupported (``capabilities.direct_execution == False``);
-    transcode into :class:`~piper_kernels.weights._convrot.int8.ConvRotInt8Tensor` via
+    transcode into :class:`~piper_kernels.weights.ConvRotInt8Tensor` via
     :meth:`empty_active` and :meth:`transcode_into`.
     """
 

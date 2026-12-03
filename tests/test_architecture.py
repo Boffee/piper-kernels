@@ -6,12 +6,15 @@ never raise a ceiling without explicit justification and review.
 """
 
 import ast
+import importlib
+import types
 from pathlib import Path
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 _SRC_ROOT = _REPO_ROOT / "src" / "piper_kernels"
 _TESTS_ROOT = _REPO_ROOT / "tests"
 _BENCHMARKS_ROOT = _REPO_ROOT / "benchmarks"
+_SCRIPTS_ROOT = _REPO_ROOT / "scripts"
 
 # Legacy surface-area ceilings in src/piper_kernels (lower as refactors land).
 _MAX_FUSION_PACKAGES = 0
@@ -286,9 +289,6 @@ def _fusion_subpackages() -> list[str]:
 
 def test_strict_public_package_surface() -> None:
     """Enforce that only the declared public packages are unprefixed in src/piper_kernels/."""
-    import importlib  # noqa: PLC0415
-    import types  # noqa: PLC0415
-
     actual_public_files: set[str] = set()
     for path in _iter_python_files(_SRC_ROOT):
         rel = path.relative_to(_SRC_ROOT)
@@ -588,4 +588,70 @@ def test_no_raw_math_float_predicates_in_src() -> None:
     assert not stale, (
         "Remove unused entries from _RAW_MATH_FLOAT_PREDICATE_ALLOWLIST in "
         f"tests/test_architecture.py: {stale}"
+    )
+
+
+def _find_broken_piper_imports(path: Path) -> list[str]:
+    rel = path.relative_to(_REPO_ROOT).as_posix()
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    broken: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "piper_kernels" or alias.name.startswith("piper_kernels."):
+                    try:
+                        importlib.import_module(alias.name)
+                    except Exception as exc:
+                        broken.append(f"{rel}:{node.lineno}: {alias.name} ({exc})")
+        elif (
+            isinstance(node, ast.ImportFrom)
+            and node.level == 0
+            and node.module
+            and (node.module == "piper_kernels" or node.module.startswith("piper_kernels."))
+        ):
+            try:
+                mod = importlib.import_module(node.module)
+            except Exception as exc:
+                broken.append(f"{rel}:{node.lineno}: {node.module} ({exc})")
+                continue
+            for alias in node.names:
+                if alias.name == "*" or hasattr(mod, alias.name):
+                    continue
+                try:
+                    importlib.import_module(f"{node.module}.{alias.name}")
+                except Exception as exc:
+                    broken.append(f"{rel}:{node.lineno}: {node.module}.{alias.name} ({exc})")
+    return broken
+
+
+def test_scripts_imports_and_rocm_suite_resolve() -> None:
+    """Ensure scripts/ imports and ROCm regression suite selectors stay in sync."""
+    broken_imports = [
+        item
+        for path in _iter_python_files(_SCRIPTS_ROOT)
+        for item in _find_broken_piper_imports(path)
+    ]
+    assert not broken_imports, f"Broken piper_kernels imports in scripts/: {broken_imports}"
+
+    rocm_script = _SCRIPTS_ROOT / "run_rocm_regressions.py"
+    rocm_tree = ast.parse(rocm_script.read_text(encoding="utf-8"), filename=str(rocm_script))
+    suite_entries: tuple[str, ...] = ()
+    for node in rocm_tree.body:
+        if isinstance(node, ast.Assign) and any(
+            isinstance(target, ast.Name) and target.id == "_SUITE" for target in node.targets
+        ):
+            suite_entries = tuple(ast.literal_eval(node.value))
+            break
+    assert suite_entries, "scripts/run_rocm_regressions.py must define a non-empty _SUITE"
+
+    missing_targets = [
+        entry
+        for entry in suite_entries
+        for rel_path, _, selector in (entry.partition("::"),)
+        for target_path in (_REPO_ROOT / rel_path,)
+        if not target_path.exists()
+        or (selector and f"def {selector}" not in target_path.read_text(encoding="utf-8"))
+    ]
+    assert not missing_targets, (
+        f"Stale test targets in scripts/run_rocm_regressions.py _SUITE: {missing_targets}"
     )

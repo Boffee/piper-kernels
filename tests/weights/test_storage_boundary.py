@@ -266,8 +266,7 @@ import piper_kernels
 assert pathlib.Path(piper_kernels.__file__).resolve().is_relative_to(
     pathlib.Path(sys.argv[1]).resolve()
 )
-from piper_kernels.weights._convrot.int8 import ConvRotInt8Tensor
-from piper_kernels.weights._convrot.trellis import ConvRotTrellisTensor
+from piper_kernels.weights import ConvRotInt8Tensor, ConvRotTrellisTensor
 
 weights = (
     ConvRotInt8Tensor.from_quantized(

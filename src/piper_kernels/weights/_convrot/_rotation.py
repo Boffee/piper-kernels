@@ -71,7 +71,7 @@ def _rotate_groups_butterfly(value: torch.Tensor, group_size: int) -> torch.Tens
             stride,
         )
         # Scale by 0.5 per H4 stage and pair additions identically to
-        # weights/convrot/triton.py:rotate_hadamard_stage(..., normalize=True)
+        # weights/_convrot/triton.py:rotate_hadamard_stage(..., normalize=True)
         # so FP32 values near FLT_MAX do not overflow before final normalization.
         first, second, third, fourth = (stage * 0.5).unbind(-2)
         p = first + second

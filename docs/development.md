@@ -84,7 +84,7 @@ files by role rather than GPU generation:
 - **Shared operator modules:** public dispatch, `_ops.py`, `reference.py`, shared
   `triton.py` (parameterized by `tl.constexpr`), and sibling modules when a file covers
   multiple distinct concerns (such as offline compile harnesses or separate format
-  kernels in `moe/`).
+  kernels in `ops/_moe/`).
 - **`_nvidia/` and `_amd/`:**
   - `policy.py` — per-architecture schedules (e.g., SM75/SM8x/SM120 or CDNA3/RDNA4),
     importable without Triton (`select_execution_plan(...)`, `default_execution_plan(...)`,

@@ -107,7 +107,7 @@ unrounded FP32 weight path).
 
 ## Backend status & implementations
 
-- **Shared Triton (`triton.py`, `linear/convrot/trellis/triton.py`, `moe/_trellis_triton.py`):**
+- **Shared Triton (`_triton.py`, `ops/_linear/convrot/trellis/triton.py`, `ops/_moe/_trellis_triton.py`):**
   Single circular 2-word V=2 L=18 Fix8+Rnd kernel (`decode_int8_kernel`,
   `decode_slots_int8_kernel`, `trellis_gemv_splitk_kernel`, `trellis_moe_gemv_kernel`).
   Uses `packed32_u24_sad_2states_4_numerators_i32` + `pack_4_fixedpt_int8_u32` on AMD RDNA4,
@@ -141,8 +141,8 @@ unrounded FP32 weight path).
     the 63 non-zero `m_b = code & 63` values.
   - *Zero-SMEM Gluon `shfl.sync` + `dp4a.s32.s32` W8A8 GEMV*
     ([`_nvidia/gemv_w8a8.py`](_nvidia/gemv_w8a8.py),
-    [`linear/convrot/trellis/_nvidia/gemv_w8a8.py`](../../ops/_linear/convrot/trellis/_nvidia/gemv_w8a8.py),
-    [`moe/_nvidia/gemv_w8a8.py`](../../ops/_moe/_nvidia/gemv_w8a8.py)): serves linear `M = 1..8`
+    [`ops/_linear/convrot/trellis/_nvidia/gemv_w8a8.py`](../../ops/_linear/convrot/trellis/_nvidia/gemv_w8a8.py),
+    [`ops/_moe/_nvidia/gemv_w8a8.py`](../../ops/_moe/_nvidia/gemv_w8a8.py)): serves linear `M = 1..8`
     and MoE decode/batched (`m1` and `batched`, uniform, 2-D, and 1-D unaligned
     `slot_offsets`, `block_size ∈ {64, 128, 192, 256}`). Fuses Fix8+Rnd scaling and
     `-510` byte-sum offset into one `dp4a.s32.u32(mb_x4, h, 128 - 510 * m_b)` per weight
@@ -153,8 +153,8 @@ unrounded FP32 weight path).
     lane of wrapping subtiles above `4.0 bpw`.
   - *Fused Gluon SMEM `async_copy` + `mma_v2` W8A8*
     ([`_nvidia/gluon_w8a8.py`](_nvidia/gluon_w8a8.py),
-    [`linear/convrot/trellis/_nvidia/gluon.py`](../../ops/_linear/convrot/trellis/_nvidia/gluon.py),
-    [`moe/_nvidia/gluon.py`](../../ops/_moe/_nvidia/gluon.py)): serves linear `M = 9..256`
+    [`ops/_linear/convrot/trellis/_nvidia/gluon.py`](../../ops/_linear/convrot/trellis/_nvidia/gluon.py),
+    [`ops/_moe/_nvidia/gluon.py`](../../ops/_moe/_nvidia/gluon.py)): serves linear `M = 9..256`
     (`block_size = 256`; `M = 9..128` for `64/128/192`, with `group_m = 8` L2 tile
     swizzling) and MoE prefill (`avg_m <= 512`, uniform, 2-D, and 1-D unaligned
     `slot_offsets`) with a single circular 2-word Fix8+Rnd decode tier and Ampere
