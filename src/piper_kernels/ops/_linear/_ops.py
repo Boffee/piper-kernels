@@ -107,6 +107,8 @@ class _NormSpec:
     gate: torch.Tensor | None
     gate_type: NormGateType
     norm_out: torch.Tensor | None = None
+    grouped_in_row: bool = False
+    flatten_groups: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -214,7 +216,7 @@ def _validate_norm_out(
             )
 
 
-def _parse_norm_spec(
+def _parse_norm_spec(  # noqa: PLR0913
     input: torch.Tensor,  # noqa: A002
     *,
     residual: torch.Tensor | None,
@@ -224,21 +226,40 @@ def _parse_norm_spec(
     norm_gate: torch.Tensor | None,
     norm_gate_type: NormGateType,
     norm_out: torch.Tensor | None = None,
+    grouped_in_row: bool = False,
+    flatten_groups: bool = False,
     reject_autograd: bool,
     operator: str,
 ) -> _NormSpec:
     has_rms_norm = any(
         arg is not None for arg in (norm_weight, norm_eps, norm_weight_offset, norm_gate)
     )
+    if grouped_in_row and not flatten_groups:
+        assert norm_weight is not None
+        assert norm_weight.ndim == 2
+        g, h = norm_weight.shape
+        if norm_gate is not None:
+            recurrent_ops._require_strided(norm_gate, name="gate", allow_neg_conj=True)
+            if tuple(norm_gate.shape) != tuple(input.shape):
+                raise ValueError(
+                    f"gate shape {tuple(norm_gate.shape)} must match x shape {tuple(input.shape)}"
+                )
+        if residual is not None:
+            recurrent_ops._validate_rms_norm_residual(residual, x=input)
+        val_x = input.unflatten(-1, (g, h))
+        val_gate = None if norm_gate is None else norm_gate.unflatten(-1, (g, h))
+        val_res = None if residual is None else residual.unflatten(-1, (g, h))
+    else:
+        val_x, val_gate, val_res = input, norm_gate, residual
     if has_rms_norm:
         resolved_eps, resolved_offset = recurrent_ops._validate_rms_norm(
-            input,
+            val_x,
             norm_weight,
-            norm_gate,
+            val_gate,
             norm_gate_type,
             norm_eps,
             norm_weight_offset,
-            residual,
+            val_res,
         )
     else:
         assert residual is not None
@@ -270,6 +291,8 @@ def _parse_norm_spec(
         gate=norm_gate,
         gate_type=norm_gate_type,
         norm_out=norm_out,
+        grouped_in_row=grouped_in_row,
+        flatten_groups=flatten_groups,
     )
 
 
@@ -305,12 +328,14 @@ def _parse_collective_spec(
             raise ValueError("norm_gate must not use negated or conjugated views with mailbox")
         if norm_spec.residual is not None:
             collective_ops._check_tensor_mutability(norm_spec.residual, name="residual")
-            if not _can_view_2d(norm_spec.residual):
+            if not _can_view_2d(norm_spec.residual, flatten_groups=norm_spec.flatten_groups):
                 raise ValueError(
                     "residual must be contiguous or 2-D row-strided with unit last stride "
                     "when mailbox is provided"
                 )
-        if norm_spec.norm_out is not None and not _can_view_2d(norm_spec.norm_out):
+        if norm_spec.norm_out is not None and not _can_view_2d(
+            norm_spec.norm_out, flatten_groups=norm_spec.flatten_groups
+        ):
             raise ValueError(
                 "norm_out must be contiguous or 2-D row-strided with unit last stride "
                 "when mailbox is provided"
@@ -318,14 +343,23 @@ def _parse_collective_spec(
     return _CollectiveSpec(mailbox=mb, timeout_ns=resolved_timeout)
 
 
-def _can_view_2d(tensor: torch.Tensor) -> bool:
+def _can_view_2d(tensor: torch.Tensor, *, flatten_groups: bool = False) -> bool:
     """Return whether ``tensor`` is zero-copy 2-D-viewable with unit last stride."""
-    if tensor.ndim < 1 or tensor.stride(-1) != 1:
+    if tensor.ndim < (2 if flatten_groups else 1) or tensor.stride(-1) != 1:
         return False
-    if tensor.ndim <= 2 or tensor.is_contiguous():
+    if tensor.is_contiguous():
         return True
+    if flatten_groups:
+        g_dim, h_dim = tensor.shape[-2], tensor.shape[-1]
+        if (isinstance(g_dim, torch.SymInt) or g_dim != 1) and tensor.stride(-2) != h_dim:
+            return False
+        outer_shape, outer_strides = tensor.shape[:-2], tensor.stride()[:-2]
+    else:
+        if tensor.ndim <= 2:
+            return True
+        outer_shape, outer_strides = tensor.shape[:-1], tensor.stride()[:-1]
     prev_stride: int | torch.SymInt | None = None
-    for dim, stride in zip(tensor.shape[:-1], tensor.stride()[:-1], strict=True):
+    for dim, stride in zip(outer_shape, outer_strides, strict=True):
         if not isinstance(dim, torch.SymInt) and dim == 1:
             continue
         if prev_stride is not None and prev_stride != dim * stride:
@@ -338,7 +372,11 @@ def _as_2d_view(
     tensor: torch.Tensor,
     rows: int | torch.SymInt,
     width: int | torch.SymInt,
+    *,
+    flatten_groups: bool = False,
 ) -> torch.Tensor:
+    if flatten_groups:
+        return tensor.view(rows, width)
     if tensor.ndim == 2:
         return tensor
     if tensor.ndim == 1:
@@ -351,19 +389,58 @@ def _apply_norm_or_residual_fallback(
     norm_spec: _NormSpec,
 ) -> torch.Tensor:
     if norm_spec.has_rms_norm:
-        with _autocast_disabled(input.device):
-            out = recurrent_ops.rms_norm(
-                input,
-                norm_spec.weight,
-                gate=norm_spec.gate,
-                gate_type=norm_spec.gate_type,
-                eps=norm_spec.eps,
-                weight_offset=norm_spec.weight_offset,
-                residual=norm_spec.residual,
+        if norm_spec.grouped_in_row and not norm_spec.flatten_groups:
+            assert norm_spec.weight is not None
+            assert norm_spec.weight.ndim == 2
+            g, h = norm_spec.weight.shape
+            x_in = input.unflatten(-1, (g, h))
+            gate_in = None if norm_spec.gate is None else norm_spec.gate.unflatten(-1, (g, h))
+            res_in = (
+                None if norm_spec.residual is None else norm_spec.residual.unflatten(-1, (g, h))
             )
+            direct_out = (
+                norm_spec.norm_out.unflatten(-1, (g, h))
+                if norm_spec.norm_out is not None and norm_spec.norm_out.is_contiguous()
+                else None
+            )
+            with _autocast_disabled(input.device):
+                out_unflat = recurrent_ops._rms_norm_impl(
+                    x_in,
+                    norm_spec.weight,
+                    gate=gate_in,
+                    gate_type=norm_spec.gate_type,
+                    eps=norm_spec.eps,
+                    weight_offset=norm_spec.weight_offset,
+                    residual=res_in,
+                    out=direct_out,
+                )
+            wrote_directly = direct_out is not None and out_unflat is direct_out
+            out = out_unflat.flatten(-2)
+        else:
+            direct_out = (
+                norm_spec.norm_out
+                if norm_spec.norm_out is not None and norm_spec.norm_out.is_contiguous()
+                else None
+            )
+            with _autocast_disabled(input.device):
+                out = recurrent_ops._rms_norm_impl(
+                    input,
+                    norm_spec.weight,
+                    gate=norm_spec.gate,
+                    gate_type=norm_spec.gate_type,
+                    eps=norm_spec.eps,
+                    weight_offset=norm_spec.weight_offset,
+                    residual=norm_spec.residual,
+                    out=direct_out,
+                )
+            wrote_directly = direct_out is not None and out is direct_out
         if norm_spec.norm_out is not None and input.device.type != "meta":
-            norm_spec.norm_out.copy_(out)
-        return out
+            if wrote_directly:
+                if not torch.compiler.is_compiling():
+                    torch.autograd.graph.increment_version(norm_spec.norm_out)
+            else:
+                norm_spec.norm_out.copy_(out)
+        return out.flatten(-2) if norm_spec.flatten_groups else out
     residual = norm_spec.residual
     assert residual is not None
     if input.device.type == "meta" or (
@@ -386,6 +463,11 @@ def _apply_collective_norm_or_residual(
     mb = collective_spec.mailbox
     if norm_spec is None:
         return collective_ops.all_reduce(input, mb, timeout_ns=collective_spec.timeout_ns)
+    if norm_spec.weight is not None and norm_spec.weight.ndim == 2:
+        reduced = collective_ops.all_reduce(input, mb, timeout_ns=collective_spec.timeout_ns)
+        if mb._is_warmup_only():
+            return reduced.flatten(-2) if norm_spec.flatten_groups else reduced
+        return _apply_norm_or_residual_fallback(reduced, norm_spec)
     norm_out = norm_spec.norm_out
     out_arg = norm_out if (norm_out is not None and norm_out.is_contiguous()) else None
     result = collective_ops.all_reduce(
@@ -477,6 +559,45 @@ def _validate_input_metadata(input: object, caller: str) -> torch.Tensor:  # noq
     return input
 
 
+def _resolve_input_layout(
+    input: torch.Tensor,  # noqa: A002
+    in_features: int | torch.SymInt,
+    *,
+    activation_fn: InputActivation | None,
+    norm_weight: torch.Tensor | None,
+    min_leading_dims: int = 0,
+) -> tuple[tuple[int | torch.SymInt, ...], bool, bool]:
+    """Resolve ``(leading_shape, grouped_in_row, flatten_groups)`` for linear/MoE inputs."""
+    if norm_weight is not None and norm_weight.ndim == 2:
+        num_groups, group_dim = norm_weight.shape
+        if input.ndim >= 2 and input.shape[-2] == num_groups and input.shape[-1] == group_dim:
+            if in_features == group_dim and len(input.shape[:-1]) >= min_leading_dims:
+                return tuple(input.shape[:-1]), False, False
+            if in_features == num_groups * group_dim and len(input.shape[:-2]) >= min_leading_dims:
+                return tuple(input.shape[:-2]), True, True
+        elif (
+            input.shape[-1] == num_groups * group_dim
+            and in_features == num_groups * group_dim
+            and len(input.shape[:-1]) >= min_leading_dims
+        ):
+            return tuple(input.shape[:-1]), True, False
+        raise ValueError(
+            f"Linear input shape {tuple(input.shape)} with grouped norm_weight "
+            f"{tuple(norm_weight.shape)} is incompatible with in_features {in_features}"
+        )
+    expected_features = in_features * input_activation_width(activation_fn)
+    if input.shape[-1] != expected_features:
+        raise ValueError(
+            f"Linear input has {input.shape[-1]} features, expected {expected_features}"
+        )
+    leading = tuple(input.shape[:-1])
+    if len(leading) < min_leading_dims:
+        raise ValueError(
+            f"MoE input must have shape [..., {in_features}], got {tuple(input.shape)}"
+        )
+    return leading, False, False
+
+
 def _validate_prepare_metadata(
     input: torch.Tensor,  # noqa: A002
     weight: torch.Tensor,
@@ -484,13 +605,15 @@ def _validate_prepare_metadata(
     input_dtype: torch.dtype,
     weight_dtype: torch.dtype,
     activation_fn: InputActivation | None,
-) -> int | torch.SymInt:
+    norm_weight: torch.Tensor | None = None,
+) -> tuple[int | torch.SymInt, tuple[int | torch.SymInt, ...], bool, bool]:
     in_features = weight.shape[1]
-    expected_features = in_features * input_activation_width(activation_fn)
-    if input.shape[-1] != expected_features:
-        raise ValueError(
-            f"Linear input has {input.shape[-1]} features, expected {expected_features}"
-        )
+    leading_shape, grouped_in_row, flatten_groups = _resolve_input_layout(
+        input,
+        in_features,
+        activation_fn=activation_fn,
+        norm_weight=norm_weight,
+    )
     if input.device != weight.device:
         raise ValueError(
             f"Linear input and weight must share a device, got {input.device}/{weight.device}"
@@ -503,7 +626,7 @@ def _validate_prepare_metadata(
         raise RuntimeError(
             "Quantized linear does not support autograd; detach inputs or use no_grad"
         )
-    return in_features
+    return in_features, leading_shape, grouped_in_row, flatten_groups
 
 
 def _prepare_dense_activation(
@@ -543,6 +666,7 @@ def _try_fused_convrot_int8_collective(
         or _in_fake_mode()
         or isinstance(rows, torch.SymInt)
         or isinstance(in_features, torch.SymInt)
+        or (norm_spec is not None and norm_spec.weight is not None and norm_spec.weight.ndim == 2)
         or not runtime.supports_device(input.device)
     ):
         return None
@@ -650,14 +774,31 @@ def _try_fused_convrot_int8_norm(
 ) -> PreparedInput | None:
     is_compiling = torch.compiler.is_compiling()
     is_standalone_fake = (not is_compiling) and _in_fake_mode()
+    flatten_groups = norm_spec.flatten_groups
+    grouped_ok = True
+    if norm_spec.weight is not None and norm_spec.weight.ndim == 2:
+        g_dim, h_dim = norm_spec.weight.shape
+        if isinstance(g_dim, torch.SymInt) or isinstance(h_dim, torch.SymInt):
+            grouped_ok = False
+        elif norm_spec.grouped_in_row:
+            grouped_ok = int8_triton.can_fuse_grouped_in_row(g_dim, h_dim, group_size)
+        else:
+            grouped_ok = g_dim > 0 and h_dim > 0
     triton_ok = (
-        input.device.type == "cuda"
+        grouped_ok
+        and input.device.type == "cuda"
         and not is_standalone_fake
         and not isinstance(in_features, torch.SymInt)
-        and _can_view_2d(input)
-        and (norm_spec.residual is None or _can_view_2d(norm_spec.residual))
-        and (norm_spec.gate is None or _can_view_2d(norm_spec.gate))
-        and (norm_spec.norm_out is None or _can_view_2d(norm_spec.norm_out))
+        and _can_view_2d(input, flatten_groups=flatten_groups)
+        and (
+            norm_spec.residual is None
+            or _can_view_2d(norm_spec.residual, flatten_groups=flatten_groups)
+        )
+        and (norm_spec.gate is None or _can_view_2d(norm_spec.gate, flatten_groups=flatten_groups))
+        and (
+            norm_spec.norm_out is None
+            or _can_view_2d(norm_spec.norm_out, flatten_groups=flatten_groups)
+        )
     )
     if triton_ok and not is_compiling:
         read_tensors = tuple(
@@ -685,13 +826,21 @@ def _try_fused_convrot_int8_norm(
         if is_compiling and input_scale_source is not None
         else input_scale_source
     )
-    inp_2d = _as_2d_view(inp, rows, in_features)
+    inp_2d = _as_2d_view(inp, rows, in_features, flatten_groups=flatten_groups)
     res_2d = (
-        None if norm_spec.residual is None else _as_2d_view(norm_spec.residual, rows, in_features)
+        None
+        if norm_spec.residual is None
+        else _as_2d_view(norm_spec.residual, rows, in_features, flatten_groups=flatten_groups)
     )
-    gate_2d = None if n_gate is None else _as_2d_view(n_gate, rows, in_features)
+    gate_2d = (
+        None
+        if n_gate is None
+        else _as_2d_view(n_gate, rows, in_features, flatten_groups=flatten_groups)
+    )
     norm_out_2d = (
-        None if norm_spec.norm_out is None else _as_2d_view(norm_spec.norm_out, rows, in_features)
+        None
+        if norm_spec.norm_out is None
+        else _as_2d_view(norm_spec.norm_out, rows, in_features, flatten_groups=flatten_groups)
     )
     with _autocast_disabled(input.device):
         q_2d, s_1d = int8_triton.rms_norm_rotate_quantize_input(
@@ -706,6 +855,7 @@ def _try_fused_convrot_int8_norm(
             norm_gate_type=norm_spec.gate_type,
             norm_out_2d=norm_out_2d,
             input_scale=static_scale,
+            grouped_in_row=norm_spec.grouped_in_row,
         )
     if not is_compiling:
         if norm_spec.residual is not None:
@@ -888,6 +1038,7 @@ def _prepare_moe_weights_input(
     input: torch.Tensor,  # noqa: A002
     weights: MoEWeights,
     *,
+    leading_shape: tuple[int | torch.SymInt, ...],
     activation_fn: InputActivation | None,
     up_first: bool,
     norm_spec: _NormSpec | None,
@@ -897,10 +1048,6 @@ def _prepare_moe_weights_input(
         raise ValueError("MoE input preparation does not support activation_fn")
     if up_first:
         raise ValueError("MoE input preparation does not support up_first=True")
-    if input.ndim < 2 or input.shape[-1] != weights.hidden_size:
-        raise ValueError(
-            f"MoE input must have shape [..., {weights.hidden_size}], got {tuple(input.shape)}"
-        )
     if input.dtype is not weights.logical_dtype:
         raise ValueError(
             f"MoE input dtype {input.dtype} must match weight logical_dtype {weights.logical_dtype}"
@@ -914,7 +1061,6 @@ def _prepare_moe_weights_input(
             f"MoE input preparation requires a supported CUDA or ROCm GPU, got {input.device}"
         )
 
-    leading_shape = tuple(input.shape[:-1])
     hidden_size = weights.hidden_size
     rows = math.prod(leading_shape)
     is_empty = isinstance(rows, int) and rows == 0
@@ -1078,9 +1224,13 @@ def prepare_input(  # noqa: PLR0913
     ``activation_fn``/``up_first``), applies optional in-place FP32-accumulated
     residual addition (``residual = (residual + input).to(residual.dtype)``,
     inference-only) and optional generalized RMSNorm before encoding the snapshot.
-    Optional ``norm_out`` (requires at least one ``norm_*`` option) writes the
-    pre-rotation normalized hidden state into caller-owned storage (e.g. to feed an
-    MoE router while reusing the rotated INT8 snapshot for experts). When ``mailbox``
+    ``norm_weight`` may be 1-D ``[H]`` or grouped 2-D ``[G, H]``; grouped weights
+    normalize each group independently over ``H`` and compose with both per-group
+    ``[out, H]`` and flattened ``[out, G * H]`` weights (accepting ``[..., G, H]``
+    or flattened ``[..., G * H]`` inputs). Optional ``norm_out`` (requires at least
+    one ``norm_*`` option) writes the pre-rotation normalized hidden state into
+    caller-owned storage (e.g. to feed an MoE router or Hyper-Connections gate mix
+    while reusing the rotated INT8 snapshot for projections/experts). When ``mailbox``
     (a :class:`~piper_kernels.collectives.CollectiveMailbox`) is provided, performs an
     FP32-accumulated SUM ``all_reduce`` across ranks before residual/norm/encoding;
     for decode shapes fitting one mailbox slot with ``rows <= mailbox.specs.max_blocks``
@@ -1102,6 +1252,17 @@ def prepare_input(  # noqa: PLR0913
         norm_out=norm_out,
     )
     if _is_moe_weights(weight):
+        if activation_fn is not None:
+            raise ValueError("MoE input preparation does not support activation_fn")
+        if up_first:
+            raise ValueError("MoE input preparation does not support up_first=True")
+        moe_leading, moe_grouped_in_row, moe_flatten_groups = _resolve_input_layout(
+            validated_input,
+            weight.hidden_size,
+            activation_fn=None,
+            norm_weight=norm_weight,
+            min_leading_dims=1,
+        )
         moe_norm_spec = (
             _parse_norm_spec(
                 validated_input,
@@ -1112,6 +1273,8 @@ def prepare_input(  # noqa: PLR0913
                 norm_gate=norm_gate,
                 norm_gate_type=norm_gate_type,
                 norm_out=norm_out,
+                grouped_in_row=moe_grouped_in_row,
+                flatten_groups=moe_flatten_groups,
                 reject_autograd=True,
                 operator="MoE input preparation",
             )
@@ -1127,6 +1290,7 @@ def prepare_input(  # noqa: PLR0913
         return _prepare_moe_weights_input(
             validated_input,
             weight,
+            leading_shape=moe_leading,
             activation_fn=activation_fn,
             up_first=up_first,
             norm_spec=moe_norm_spec,
@@ -1145,12 +1309,13 @@ def prepare_input(  # noqa: PLR0913
             f"{validated_input.dtype} to {input_dtype}"
         )
     weight_dtype = _autocast_effective_dtype(weight, validated_input.device.type, autocast_dtype)
-    in_features = _validate_prepare_metadata(
+    in_features, leading_shape, grouped_in_row, flatten_groups = _validate_prepare_metadata(
         validated_input,
         weight,
         input_dtype=input_dtype,
         weight_dtype=weight_dtype,
         activation_fn=activation_fn,
+        norm_weight=norm_weight,
     )
     _validate_weight_contract(
         validated_input.device,
@@ -1169,6 +1334,8 @@ def prepare_input(  # noqa: PLR0913
             norm_gate=norm_gate,
             norm_gate_type=norm_gate_type,
             norm_out=norm_out,
+            grouped_in_row=grouped_in_row,
+            flatten_groups=flatten_groups,
             reject_autograd=(
                 isinstance(weight, QuantizedWeight)
                 or residual is not None
@@ -1190,7 +1357,7 @@ def prepare_input(  # noqa: PLR0913
     return _prepare_validated_input(
         converted_input,
         converted_weight,
-        tuple(converted_input.shape[:-1]),
+        leading_shape,
         in_features,
         activation_fn,
         up_first,
@@ -1564,12 +1731,16 @@ def _validate_projection_siblings(
     autocast_dtype: torch.dtype | None,
     input_dtype: torch.dtype,
     activation_fn: InputActivation | None,
+    norm_weight: torch.Tensor | None = None,
 ) -> tuple[
     list[
         tuple[
             torch.Tensor, torch.dtype, torch.Tensor | None, torch.dtype | None, int | torch.SymInt
         ]
     ],
+    bool,
+    tuple[int | torch.SymInt, ...],
+    bool,
     bool,
 ]:
     validated_specs: list[
@@ -1578,19 +1749,42 @@ def _validate_projection_siblings(
         ]
     ] = []
     any_quantized = False
+    leading_shape: tuple[int | torch.SymInt, ...] = tuple(validated_input.shape[:-1])
+    grouped_in_row = False
+    flatten_groups = False
+    expected_in_features: int | torch.SymInt | None = None
+    if not normalized and norm_weight is not None and norm_weight.ndim == 2:
+        g, h = norm_weight.shape
+        if not (
+            validated_input.ndim >= 2
+            and validated_input.shape[-2] == g
+            and validated_input.shape[-1] == h
+        ) and (validated_input.shape[-1] == g * h):
+            grouped_in_row = True
     for weight, bias in normalized:
         if isinstance(weight, QuantizedWeight):
             any_quantized = True
         weight_dtype = _autocast_effective_dtype(
             weight, validated_input.device.type, autocast_dtype
         )
-        in_features = _validate_prepare_metadata(
+        in_features, cur_leading, cur_grouped, cur_flatten = _validate_prepare_metadata(
             validated_input,
             weight,
             input_dtype=input_dtype,
             weight_dtype=weight_dtype,
             activation_fn=activation_fn,
+            norm_weight=norm_weight,
         )
+        if expected_in_features is None:
+            expected_in_features = in_features
+            leading_shape = cur_leading
+            grouped_in_row = cur_grouped
+            flatten_groups = cur_flatten
+        elif in_features != expected_in_features or cur_flatten != flatten_groups:
+            raise ValueError(
+                f"All sibling projections must share in_features {expected_in_features}, "
+                f"got {in_features}"
+            )
         bias_dtype = (
             None
             if bias is None
@@ -1606,7 +1800,7 @@ def _validate_projection_siblings(
         )
         _validate_weight_contract(validated_input.device, weight, bias, weight_dtype=weight_dtype)
         validated_specs.append((weight, weight_dtype, bias, bias_dtype, in_features))
-    return validated_specs, any_quantized
+    return validated_specs, any_quantized, leading_shape, grouped_in_row, flatten_groups
 
 
 def _convert_projection_specs(
@@ -1707,7 +1901,8 @@ def linear_projections(  # noqa: PLR0913
     (including mixed ``ConvRotInt8Tensor`` and ``ConvRotTrellisTensor`` weights with
     matching ``group_size`` on SM80+ or RDNA4) share a single input preparation call.
 
-    Optional ``residual``, ``norm_*``, and ``mailbox`` / ``collective_timeout_ns``
+    Optional ``residual``, ``norm_*`` (including grouped 2-D ``norm_weight: [G, H]``),
+    and ``mailbox`` / ``collective_timeout_ns``
     arguments follow the same contract as :func:`prepare_input` (including disjoint
     ``residual`` storage from sibling weights and biases): when all siblings share one
     preparation descriptor, ``(all_reduce +) (residual_add +) rms_norm`` fuses
@@ -1742,12 +1937,15 @@ def linear_projections(  # noqa: PLR0913
         )
 
     # Validate all sibling metadata up front before mutating, allocating, or casting any tensor.
-    validated_specs, any_quantized = _validate_projection_siblings(
-        validated_input,
-        normalized,
-        autocast_dtype=autocast_dtype,
-        input_dtype=input_dtype,
-        activation_fn=activation_fn,
+    validated_specs, any_quantized, leading_shape, grouped_in_row, flatten_groups = (
+        _validate_projection_siblings(
+            validated_input,
+            normalized,
+            autocast_dtype=autocast_dtype,
+            input_dtype=input_dtype,
+            activation_fn=activation_fn,
+            norm_weight=norm_weight,
+        )
     )
     converted_input = _cast_for_autocast(validated_input, input_dtype)
     norm_spec = (
@@ -1759,6 +1957,8 @@ def linear_projections(  # noqa: PLR0913
             norm_weight_offset=norm_weight_offset,
             norm_gate=norm_gate,
             norm_gate_type=norm_gate_type,
+            grouped_in_row=grouped_in_row,
+            flatten_groups=flatten_groups,
             reject_autograd=any_quantized or residual is not None or mailbox is not None,
             operator="linear_projections",
         )
@@ -1810,7 +2010,6 @@ def linear_projections(  # noqa: PLR0913
     prepared_specs, num_unique_descriptors = _convert_projection_specs(
         converted_input.device, validated_specs, warmup_only=warmup_only
     )
-    leading_shape = tuple(validated_input.shape[:-1])
     if warmup_only:
         assert collective_spec is not None
         return _warmup_linear_projections(

@@ -7,6 +7,21 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Added
 
+- `piper_kernels.ops`: added grouped 2-D `weight: [G, H]` per-stream RMSNorm support across
+  `rms_norm`, `prepare_input`, and `linear_projections`, multi-stream Hyper-Connections
+  residual combine (`residual_scale`, `residual_scale_mode` in `{"identity", "hc_sigmoid"}`,
+  `residual_aux`, `residual_aux_gate`) on `rms_norm`, and fused `hc_gate_mix`
+  (`(sigmoid(gate) * x).mean(dim=-2)`) + `ResidualScaleMode` exported from
+  `piper_kernels.ops` with zero new `custom_op`s. Grouped `[G, H]` `norm_weight` normalizes
+  each stream independently over `H` and composes with per-group `[out, H]` and flattened
+  `[out, G * H]` weights across `ConvRotInt8Tensor`, `ConvRotTrellisTensor`, `MoEWeights`,
+  and dense weights (single-pass fused Triton for per-group rows and flattened rows up to
+  `8192` tile elements, clean two-op composition for wider/non-divisible grouped rows, with
+  `norm_out`, `meta`/`FakeTensorMode`, `torch.compile(fullgraph=True, dynamic=True)`, and
+  CUDA/HIP Graph replay). Verified live on AMD Radeon RX 9070 XT (`gfx1201`) and offline
+  zero-spill compilation (`cuda` `sm75`/`sm80`/`sm89`/`sm120`, `hip` `gfx942`/`gfx1201`);
+  live NVIDIA CUDA and Windows remain unexercised locally.
+
 - `piper_kernels.attention`: added block-pooled sparse indexer scoring, deterministic
   `topk_per_row`, and persistent key compression (`SparseIndexerKeyCache`,
   `update_sparse_indexer_keys_`, `sparse_indexer_topk`) covering Qwen4 QSA (`k_group=4`,

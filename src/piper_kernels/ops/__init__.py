@@ -14,7 +14,14 @@ from ._linear._ops import (
 )
 from ._moe._functional import MoEActivation, MoEWeightFormat, MoEWeights, moe_ffn
 from ._recurrent._gdn_ops import gated_delta_net, softplus_decay_gates
-from ._recurrent._ops import ConvActivation, NormGateType, causal_conv1d, rms_norm
+from ._recurrent._ops import (
+    ConvActivation,
+    NormGateType,
+    ResidualScaleMode,
+    causal_conv1d,
+    hc_gate_mix,
+    rms_norm,
+)
 
 __all__ = [
     "ConvActivation",
@@ -25,11 +32,13 @@ __all__ = [
     "NormGateType",
     "PreparedInput",
     "PreparedInputFormat",
+    "ResidualScaleMode",
     "SpatialPaddingMode",
     "causal_conv1d",
     "conv3d",
     "ffn",
     "gated_delta_net",
+    "hc_gate_mix",
     "linear_prepared",
     "linear_projections",
     "moe_ffn",
