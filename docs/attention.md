@@ -276,6 +276,77 @@ Pool and operator contract:
   `torch.compile(fullgraph=True, dynamic=True)`, and CUDA/HIP Graph capture; CPU and
   non-RDNA4 GPUs raise `ValueError` before mutating `pool`.
 
+## Block-pooled sparse indexing
+
+`SparseIndexerKeyCache`, `update_sparse_indexer_keys_`, and `sparse_indexer_topk`
+(exported from `piper_kernels.attention`) provide reusable GPU block-key compression and
+fused ReLU-sum scoring + deterministic `topk_per_row` block selection for long-context
+sparse attention (such as Qwen4 QSA with `k_group=4`, `D_idx in {128, 256}`,
+`H_idx in {4, 16}` and DeepSeek DSA / Hy4 Flash with `k_group=1` and signed
+`head_weights`):
+
+```python
+import torch
+from piper_kernels.attention import (
+    SparseIndexerKeyCache,
+    sparse_indexer_topk,
+    update_sparse_indexer_keys_,
+)
+
+device = torch.device("cuda")
+cache = SparseIndexerKeyCache.empty(
+    batch_size=1, max_blocks=16384, head_dim=256, k_group=4, rope_dim=128, device=device
+)
+raw_k = torch.randn(1, 2051, 256, device=device, dtype=torch.bfloat16)
+cos = torch.randn(1, 2051, 128, device=device, dtype=torch.bfloat16)
+sin = torch.randn(1, 2051, 128, device=device, dtype=torch.bfloat16)
+k_norm_w = torch.zeros(256, device=device, dtype=torch.bfloat16)
+q = torch.randn(1, 4, 16, 256, device=device, dtype=torch.bfloat16)
+
+with torch.inference_mode():
+    # Averages raw keys across k_group=4 first, then 1+w RMSNorm, then group-start RoPE.
+    num_blocks = update_sparse_indexer_keys_(raw_k, cache, cos=cos, sin=sin, norm_weight=k_norm_w)
+    block_ids, block_counts, tail_starts, tail_lengths = sparse_indexer_topk(
+        q,
+        cache.pooled_keys,
+        top_k=512,
+        k_group=4,
+        is_causal=True,
+        query_offset=2047,
+        num_key_blocks=num_blocks,
+        return_open_tail=True,
+    )
+```
+
+Key contracts:
+
+- **Block-key compression & MTP rollback (`update_sparse_indexer_keys_`):** Averages
+  un-normed, un-rotated `raw_keys` (`[batch, seq_len, head_dim]`, `float16`/`bfloat16`/
+  `float32`, `1 <= head_dim <= 256`) over each complete `k_group`-token group in FP32,
+  then applies optional RMSNorm (`weight_offset + norm_weight`, defaulting to
+  `weight_offset=1.0`) and optional split-half group-start RoPE (`cos`, `sin` of shape
+  `[1 or batch, seq_len, rope_dim]` for even `rope_dim <= head_dim`), maintaining the
+  `0..k_group - 1` open-group tail and group-start `(cos, sin)` in `cache`. For
+  speculative MTP verification, pass `commit=False` to write speculative completed blocks
+  without mutating `cache.num_tokens` or `cache.tail_*`, then follow up with
+  `valid_tokens=accepted_counts` and `commit=True` (zero host readbacks).
+- **Fused scoring & deterministic `topk_per_row` (`sparse_indexer_topk`):** Scores
+  `query` (`[batch, seq_q, h_idx, d_idx]`) against `key` (`[batch, k_blocks, d_idx]`)
+  with `sum_h w[b, q, h] * ReLU(scale * dot(q_h, k))` (unit weights when
+  `head_weights=None`, default `scale = d_idx**-0.5`) over bounded query chunks without
+  materializing full `[B, Q, K_blocks]` matrices. Returns `int32` `block_ids`
+  (`[batch, seq_q, top_k]`, strictly ascending valid IDs padded with `-1`) and
+  `block_counts` (`[batch, seq_q]`), plus optional `(tail_starts, tail_lengths)` when
+  `return_open_tail=True` so trailing open-group tokens (`0..k_group - 1`) remain
+  disjoint from selected blocks without duplication. Exact ties (including `0.0` ReLU
+  ties) break deterministically by smaller block ID, and rows with
+  `visible_blocks <= top_k` bypass scoring.
+- **Targets & tracing:** `SparseIndexerKeyCache` allocation and wrapping support CPU
+  host staging, `meta`, and GPU. Compute kernels require a supported CUDA or ROCm GPU
+  (raising `ValueError` on CPU before mutating `cache`) and support `meta` / CUDA
+  `FakeTensorMode` tracing, `torch.compile(fullgraph=True, dynamic=True)`, and CUDA/HIP
+  Graph capture.
+
 ## Projected attention
 
 `projected_attention` (exported from `piper_kernels` and `piper_kernels.attention`) runs a

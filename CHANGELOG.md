@@ -7,6 +7,18 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Added
 
+- `piper_kernels.attention`: added block-pooled sparse indexer scoring, deterministic
+  `topk_per_row`, and persistent key compression (`SparseIndexerKeyCache`,
+  `update_sparse_indexer_keys_`, `sparse_indexer_topk`) covering Qwen4 QSA (`k_group=4`,
+  raw-mean -> `1+w` RMSNorm -> group-start split-half M-RoPE, open-group tail & MTP
+  verify/rollback via `commit=False` / `valid_tokens`, `D_idx in {128, 256}`,
+  `H_idx in {4, 16}`) and weighted DeepSeek DSA / Hy4 Flash (`k_group=1`, signed
+  `head_weights`, `H_idx in {32, 64}`). Single-source Triton kernels support prefill,
+  decode, MTP verification, `torch.compile(fullgraph=True, dynamic=True)`, and CUDA/HIP
+  Graph capture without materializing full `[B, Q, K_blocks]` score matrices (validated
+  live on dual AMD Radeon RX 9070 XT `gfx1201` and via offline compilation across
+  `gfx1200`/`gfx1201`/`sm80`/`sm89`/`sm120`; live NVIDIA CUDA and Windows remain
+  unexercised locally).
 - `piper_kernels.attention`: added uncentered token-major paged and 4-token sparse
   `TrellisKVPagePool` (`2..6 bpw` independent K/V rates, `page_tokens` in `{16, 32, 64}`,
   `head_dim` in `{128, 256}`, `trellis_kv_storage_specs`, strided `stride(0)` arena

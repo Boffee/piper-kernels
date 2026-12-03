@@ -73,15 +73,18 @@ def test_public_package_exports_and_canonical_identities() -> None:
 
     assert piper_kernels.attention.__all__ == [
         "ProjectedAttentionBackend",
+        "SparseIndexerKeyCache",
         "SparsePiperAttention",
         "TrellisKVPagePool",
         "freeze_trellis_kv_pages_",
         "merge_attention_lse",
         "piper_attention",
         "projected_attention",
+        "sparse_indexer_topk",
         "sparse_piper_coarse_residual",
         "trellis_attention_decode",
         "trellis_kv_storage_specs",
+        "update_sparse_indexer_keys_",
     ]
     assert piper_kernels.ops.__all__ == [
         "ConvActivation",
@@ -190,14 +193,17 @@ def test_public_package_exports_and_canonical_identities() -> None:
     for non_root in (
         "PiperKVChunkPool",
         "ProjectedAttentionBackend",
+        "SparseIndexerKeyCache",
         "TrellisKVPagePool",
         "freeze_kv_chunks_",
         "freeze_trellis_kv_pages_",
         "kv_chunk_storage_specs",
         "merge_attention_lse",
         "piper_attention_decode",
+        "sparse_indexer_topk",
         "trellis_attention_decode",
         "trellis_kv_storage_specs",
+        "update_sparse_indexer_keys_",
         "ConvRotInt8Tensor",
         "ConvRotTrellisTensor",
         "GgufTensor",
