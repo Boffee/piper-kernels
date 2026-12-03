@@ -105,3 +105,13 @@ def test_gpu_rotate_groups_is_batch_invariant_and_matches_cpu_butterfly(group_si
     large_out = _rotation.rotate_groups(large, group_size)
     assert torch.isfinite(large_out).all()
     torch.testing.assert_close(large_out, large, rtol=1e-5, atol=1e2)
+
+    neg_view = torch._neg_view(gpu_value)
+    assert neg_view.is_neg()
+    assert torch.equal(_rotation.rotate_groups(neg_view, group_size), -gpu_full)
+    strided_neg = torch._neg_view(gpu_value[:, : group_size * 2 : 2])
+    assert strided_neg.is_neg()
+    assert torch.equal(
+        _rotation.rotate_groups(strided_neg, group_size),
+        _rotation.rotate_groups(-gpu_value[:, : group_size * 2 : 2], group_size),
+    )

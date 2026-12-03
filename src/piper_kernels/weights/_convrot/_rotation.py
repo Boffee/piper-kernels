@@ -103,7 +103,7 @@ def rotate_groups(value: torch.Tensor, group_size: int) -> torch.Tensor:
         and detect_fake_mode() is None
         and runtime.supports_device(value.device)
     ):
-        flat = value.reshape(-1, features).contiguous()
+        flat = value.reshape(-1, features).resolve_neg().contiguous()
         rotated = torch.empty_like(flat)
         rotate_input(flat, rotated, group_size, num_warps=4)
         return rotated.reshape(value.shape)
