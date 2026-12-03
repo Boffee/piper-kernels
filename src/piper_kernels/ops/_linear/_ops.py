@@ -188,22 +188,30 @@ def _validate_norm_out(
         )
     ):
         raise ValueError("norm_out must not use broadcast or negative strides")
-    out_span = collective_ops._strided_byte_span(norm_out)
     for other_name, other in (
         ("residual", residual),
         ("norm_weight", norm_weight),
         ("norm_gate", norm_gate),
     ):
-        if other is not None and (
-            recurrent_ops._tensors_may_overlap(norm_out, other)
-            or collective_ops._spans_overlap(out_span, collective_ops._strided_byte_span(other))
-        ):
+        if other is not None and norm_out is other:
             raise ValueError(f"norm_out must be disjoint from {other_name}")
-    in_span = collective_ops._strided_byte_span(x)
-    if collective_ops._spans_overlap(in_span, out_span) and in_span != out_span:
-        raise ValueError(
-            "norm_out must either be disjoint from input or match its exact storage span"
-        )
+    if not torch.compiler.is_compiling():
+        out_span = collective_ops._strided_byte_span(norm_out)
+        for other_name, other in (
+            ("residual", residual),
+            ("norm_weight", norm_weight),
+            ("norm_gate", norm_gate),
+        ):
+            if other is not None and (
+                recurrent_ops._tensors_may_overlap(norm_out, other)
+                or collective_ops._spans_overlap(out_span, collective_ops._strided_byte_span(other))
+            ):
+                raise ValueError(f"norm_out must be disjoint from {other_name}")
+        in_span = collective_ops._strided_byte_span(x)
+        if collective_ops._spans_overlap(in_span, out_span) and in_span != out_span:
+            raise ValueError(
+                "norm_out must either be disjoint from input or match its exact storage span"
+            )
 
 
 def _parse_norm_spec(
@@ -353,7 +361,7 @@ def _apply_norm_or_residual_fallback(
                 weight_offset=norm_spec.weight_offset,
                 residual=norm_spec.residual,
             )
-        if norm_spec.norm_out is not None and out.numel() > 0 and input.device.type != "meta":
+        if norm_spec.norm_out is not None and input.device.type != "meta":
             norm_spec.norm_out.copy_(out)
         return out
     residual = norm_spec.residual

@@ -2665,3 +2665,47 @@ def test_prepare_input_norm_out_single_gpu_matches_unfused(hidden_dim: int) -> N
     assert base_prep.scale is not None
     assert torch.equal(fused_prep.scale, base_prep.scale)
     assert torch.equal(linear_prepared(fused_prep, w_int8), linear_prepared(base_prep, w_int8))
+
+    # Full-graph dynamic torch.compile must trace norm_out without touching data_ptr().
+    torch.compiler.reset()
+    counter = CompileCounterWithBackend("inductor")
+
+    def _compiled_fn(
+        inp: torch.Tensor, res: torch.Tensor, n_out: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        p = prepare_input(
+            inp,
+            w_int8,
+            residual=res,
+            norm_weight=nw,
+            norm_eps=1e-5,
+            norm_weight_offset=1.0,
+            norm_out=n_out,
+        )
+        assert p.scale is not None
+        return p.data, p.scale
+
+    compiled = torch.compile(_compiled_fn, backend=counter, fullgraph=True, dynamic=True)
+    with torch.inference_mode():
+        for rows in (2, 5):
+            xi = torch.randn((rows, hidden_dim), dtype=torch.bfloat16, device=device)
+            ri_c = torch.randn_like(xi)
+            ri_e = ri_c.clone()
+            no_c = torch.empty_like(xi)
+            no_e = torch.empty_like(xi)
+            qc, sc = compiled(xi, ri_c, no_c)
+            pe = prepare_input(
+                xi,
+                w_int8,
+                residual=ri_e,
+                norm_weight=nw,
+                norm_eps=1e-5,
+                norm_weight_offset=1.0,
+                norm_out=no_e,
+            )
+            assert pe.scale is not None
+            assert torch.equal(ri_c, ri_e)
+            assert torch.equal(no_c, no_e)
+            assert torch.equal(qc, pe.data)
+            torch.testing.assert_close(sc, pe.scale, rtol=1e-5, atol=1e-5)
+    assert counter.frame_count == 1

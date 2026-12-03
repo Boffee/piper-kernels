@@ -110,7 +110,7 @@ def _validate_out_arg(
 
 def _tensor_storage_key(tensor: torch.Tensor) -> int | None:
     """Return a storage identity key (data_ptr for real tensors, _cdata for FakeTensors)."""
-    if tensor.device.type == "meta":
+    if torch.compiler.is_compiling() or tensor.device.type == "meta":
         return None
     if isinstance(tensor, FakeTensor):
         if (
