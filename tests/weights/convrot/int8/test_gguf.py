@@ -265,16 +265,26 @@ def test_empty_conversion_does_not_launch(monkeypatch, shape):
 @pytest.mark.parametrize("magnitude", [0.0, 1e-6, 1e-31])
 @pytest.mark.parametrize("tiled", [False, True])
 def test_generic_conversion_zero_and_tiny_scales(monkeypatch, dtype, magnitude, tiled):
-    if tiled:
-        monkeypatch.setattr(
-            int8_weight_triton, "select_conversion_chunks", lambda target, width: None
-        )
-    dense = torch.zeros(3, 1280, device="cuda", dtype=dtype)
+    launched: list[str] = []
+    monkeypatch.setattr(
+        triton.knobs.runtime,
+        "launch_enter_hook",
+        lambda metadata: launched.append(metadata.get()["name"]),
+    )
+    # 49408 exceeds both NVIDIA (49152) and AMD (8192) fused row limits naturally.
+    width = 49408 if tiled else 1280
+    dense = torch.zeros(3, width, device="cuda", dtype=dtype)
     dense[:, 0] = magnitude
     expected = ConvRotInt8Tensor.from_hp(dense, group_size=256)
+    launched.clear()
     actual = _transcode_gguf(
         dense.float(), quant_type=GGUFQuantizationType.F32, group_size=256, logical_dtype=dtype
     )
+    if tiled:
+        assert "convert_gguf_tiles_kernel" in launched
+        assert "rotate_quantize_rows_kernel" not in launched
+    else:
+        assert launched == ["rotate_quantize_rows_kernel"]
     assert torch.equal(actual.qdata, expected.qdata)
     torch.testing.assert_close(actual.scale, expected.scale, rtol=1e-6, atol=0)
     assert actual.scale.isfinite().all()
@@ -284,12 +294,15 @@ def test_generic_conversion_zero_and_tiny_scales(monkeypatch, dtype, magnitude, 
 @_gpu
 @pytest.mark.parametrize("tiled", [False, True])
 def test_generic_conversion_does_not_materialize_dense_weights(monkeypatch, tiled):
-    if tiled:
-        monkeypatch.setattr(
-            int8_weight_triton, "select_conversion_chunks", lambda target, width: None
-        )
-    packed = finite_packed(GGUFQuantizationType.Q4_K, rows=1, features=8192)
-    packed = packed.expand(1024, -1).contiguous().cuda()
+    launched: list[str] = []
+    monkeypatch.setattr(
+        triton.knobs.runtime,
+        "launch_enter_hook",
+        lambda metadata: launched.append(metadata.get()["name"]),
+    )
+    rows, width = (256, 49408) if tiled else (1024, 8192)
+    packed = finite_packed(GGUFQuantizationType.Q4_K, rows=1, features=width)
+    packed = packed.expand(rows, -1).contiguous().cuda()
     gguf = GgufTensor.from_quantized(packed, quant_type=GGUFQuantizationType.Q4_K)
     weight = ConvRotInt8Tensor(
         torch.empty(gguf.shape, device="cuda", dtype=torch.int8),
@@ -299,11 +312,17 @@ def test_generic_conversion_does_not_materialize_dense_weights(monkeypatch, tile
     )
     gguf.transcode_into(weight)
     torch.cuda.synchronize()
+    launched.clear()
     baseline = torch.cuda.memory_allocated()
     torch.cuda.reset_peak_memory_stats()
     gguf.transcode_into(weight)
     torch.cuda.synchronize()
-    # A dense BF16 weight is 16 MiB. Only the tiled fallback retains a maxima buffer.
+    if tiled:
+        assert "convert_gguf_tiles_kernel" in launched
+        assert "rotate_quantize_rows_kernel" not in launched
+    else:
+        assert launched == ["rotate_quantize_rows_kernel"]
+    # Dense BF16 weights are 16-24 MiB. Only the tiled fallback retains a maxima buffer.
     assert torch.cuda.max_memory_allocated() - baseline < 2 * 1024 * 1024
 
 

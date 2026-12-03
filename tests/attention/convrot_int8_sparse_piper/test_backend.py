@@ -644,8 +644,8 @@ _PRODUCTION_COMPILE_CASES = [
 def test_production_launches_compile_with_expected_storage_precision(
     monkeypatch, operation, target, head_dim, affine, with_bias
 ):
-    if target.backend == "hip" and sys.platform != "linux":
-        pytest.skip("ROCm support is Linux-only")
+    if sys.platform != "linux":
+        pytest.skip("offline compiler coverage on Linux")
     function, kernel = _capture_projection(
         monkeypatch,
         operation,

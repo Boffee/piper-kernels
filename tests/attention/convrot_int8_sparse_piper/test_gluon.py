@@ -1,5 +1,6 @@
 """NVIDIA projects D128 heads with Gluon kernels and other shapes with the Triton launchers."""
 
+import sys
 from contextlib import nullcontext
 from dataclasses import replace
 from unittest.mock import MagicMock, Mock
@@ -394,6 +395,7 @@ def _compile_sparse_kernel(architecture, operation, variant, *, input_features, 
 
 
 # SM86 and SM87 build the same PTX as SM89; SM80's differs in instruction order.
+@pytest.mark.skipif(sys.platform != "linux", reason="offline compiler coverage on Linux")
 @pytest.mark.parametrize("architecture", [80, 89, 120])
 @pytest.mark.parametrize("operation", ["query", "key", "value"])
 @pytest.mark.parametrize("variant", _COMPILE_VARIANTS)
@@ -406,6 +408,7 @@ def test_gluon_kernels_compile_for_two_programs_per_sm(architecture, operation, 
     )
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="offline compiler coverage on Linux")
 @pytest.mark.parametrize("input_features", [_INPUT_FEATURES, 4096])
 @pytest.mark.parametrize("operation", ["query", "key", "value"])
 @pytest.mark.parametrize("variant", _COMPILE_VARIANTS)

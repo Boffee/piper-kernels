@@ -49,20 +49,20 @@ _BENCHMARK_PRIVATE_IMPORT_MAX: dict[str, int] = {
     "benchmarks/lib/sparse_piper.py": 1,
     "benchmarks/lib/suite_attention.py": 8,
     "benchmarks/lib/suite_pipeline.py": 5,
-    "benchmarks/lib/suite_weights.py": 6,
+    "benchmarks/lib/suite_weights.py": 4,
     "benchmarks/tune_convrot_int8_linear.py": 3,
     "benchmarks/tune_piper_attention.py": 4,
 }
 
 # Legacy private piper_kernels import totals in tests/ (lower as tests decouple).
 # Re-baselined after enforcing strict `_` boundaries on all internal kernel/reference modules.
-_MAX_TEST_PRIVATE_IMPORT_FILES = 115
-_MAX_TEST_PRIVATE_IMPORTS = 439
+_MAX_TEST_PRIVATE_IMPORT_FILES = 114
+_MAX_TEST_PRIVATE_IMPORTS = 436
 
 # Legacy private-global monkeypatch totals in tests/ (lower as tests decouple).
 # Re-baselined after enforcing strict `_` boundaries on all internal kernel/reference modules.
-_MAX_TEST_PRIVATE_MONKEYPATCH_FILES = 21
-_MAX_TEST_PRIVATE_MONKEYPATCHES = 68
+_MAX_TEST_PRIVATE_MONKEYPATCH_FILES = 15
+_MAX_TEST_PRIVATE_MONKEYPATCHES = 56
 
 _PASS_BASE_NAMES = frozenset(
     {

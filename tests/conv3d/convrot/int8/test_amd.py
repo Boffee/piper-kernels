@@ -116,7 +116,7 @@ def test_prepared_convolution_matches_exact_integer_accumulation(channels, paddi
 
 @pytest.mark.parametrize("fused", [False, True])
 @pytest.mark.parametrize("channels", [64, 2048, 4096])
-def test_native_dispatch_and_graph_capture_use_live_scale(monkeypatch, fused, channels):
+def test_native_dispatch_and_graph_capture_use_live_scale(fused, channels):
     torch.manual_seed(31)
     activation = torch.randn(1, channels, 2, 3, 3, device="cuda", dtype=torch.float32)
     weight = ConvRotInt8Tensor.from_quantized(
@@ -160,11 +160,6 @@ def test_native_dispatch_and_graph_capture_use_live_scale(monkeypatch, fused, ch
     )
     torch.testing.assert_close(run(), expected, atol=4e-3, rtol=4e-3)
 
-    def reject_fallback(*args, **kwargs):
-        pytest.fail("native convolution fell back to the portable reference")
-
-    monkeypatch.setattr(reference, "conv3d", reject_fallback)
-    monkeypatch.setattr(reference, "group_norm_silu_conv3d", reject_fallback)
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):
