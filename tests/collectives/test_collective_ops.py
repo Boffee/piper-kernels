@@ -1,8 +1,8 @@
-"""Contract, offline ISA/spill, single-GPU, and 2-GPU tests for PR 2 collective ops.
+"""Contract, offline ISA/spill, single-GPU, and 2-GPU tests for SP/TP/EP collective ops.
 
-Covers ``reduce_scatter``, ``all_gather``, ``broadcast``, and ``all_to_all`` (equal
-and static unequal splits), plus mixed-collective CUDA/HIP Graph capture across all 6
-collective operators sharing one ``CollectiveMailbox``.
+Covers ``reduce_scatter`` and ``all_gather`` plus mixed-collective CUDA/HIP Graph capture
+across ``all_reduce``, ``reduce_scatter``, ``all_gather``, and ``barrier`` sharing one
+``CollectiveMailbox``.
 """
 
 from __future__ import annotations
@@ -22,9 +22,7 @@ from piper_kernels.collectives import (
     CollectiveTransport,
     all_gather,
     all_reduce,
-    all_to_all,
     barrier,
-    broadcast,
     collective_mailbox_specs,
     reduce_scatter,
 )
@@ -32,8 +30,6 @@ from piper_kernels.collectives import _triton as collective_triton
 from piper_kernels.collectives._reference import (
     all_gather_reference,
     all_reduce_reference,
-    all_to_all_reference,
-    broadcast_reference,
     reduce_scatter_reference,
 )
 from piper_kernels.ops import (
@@ -112,33 +108,11 @@ def test_reference_oracles_basic_and_errors() -> None:
     assert tuple(ag.shape) == (4, 12)
     assert torch.equal(ag, torch.cat(xs, dim=-1))
 
-    bc = broadcast_reference(xs, src=1)
-    assert torch.equal(bc, xs[1])
-    assert bc.data_ptr() != xs[1].data_ptr()
-
-    a2a_eq = all_to_all_reference(xs)
-    assert torch.equal(a2a_eq[0], torch.cat([xs[0][:2], xs[1][:2]], dim=0))
-    assert torch.equal(a2a_eq[1], torch.cat([xs[0][2:], xs[1][2:]], dim=0))
-
-    uneq_xs = [
-        torch.arange(6, dtype=torch.int32).reshape(3, 2),
-        torch.arange(10, 20, dtype=torch.int32).reshape(5, 2),
-    ]
-    a2a_uneq = all_to_all_reference(uneq_xs, input_split_sizes=[[1, 2], [4, 1]])
-    assert tuple(a2a_uneq[0].shape) == (5, 2)
-    assert tuple(a2a_uneq[1].shape) == (3, 2)
-    assert torch.equal(a2a_uneq[0], torch.cat([uneq_xs[0][:1], uneq_xs[1][:4]], dim=0))
-    assert torch.equal(a2a_uneq[1], torch.cat([uneq_xs[0][1:], uneq_xs[1][4:]], dim=0))
-
     with pytest.raises(ValueError, match="divisible"):
         reduce_scatter_reference([torch.randn(3), torch.randn(3)], dim=0)
-    with pytest.raises(ValueError, match="src must be"):
-        broadcast_reference(xs, src=2)
-    with pytest.raises(ValueError, match="split sum"):
-        all_to_all_reference(uneq_xs, input_split_sizes=[[1, 1], [4, 1]])
 
 
-def test_pr2_ops_validation_with_fake_tensors(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_collective_ops_validation_with_fake_tensors(monkeypatch: pytest.MonkeyPatch) -> None:
     dev = torch.device("cuda", 0)
     mock_cuda_target(monkeypatch, (12, 0))
     with FakeTensorMode():
@@ -171,38 +145,6 @@ def test_pr2_ops_validation_with_fake_tensors(monkeypatch: pytest.MonkeyPatch) -
         ag_empty = all_gather(torch.empty((0, 8), dtype=torch.int8, device=dev), mb, dim=0)
         assert tuple(ag_empty.shape) == (0, 8)
 
-        # broadcast validation
-        with pytest.raises(ValueError, match="src must be"):
-            broadcast(x, mb, src=2)
-        with pytest.raises(TypeError, match="src must be an integer"):
-            broadcast(x, mb, src=True)
-        with pytest.raises(ValueError, match="not supported for byte-copy"):
-            broadcast(torch.empty((4,), dtype=torch.complex128, device=dev), mb)
-        bc_empty = broadcast(torch.empty((0, 8), dtype=torch.int64, device=dev), mb, src=1)
-        assert tuple(bc_empty.shape) == (0, 8)
-
-        # all_to_all validation
-        with pytest.raises(ValueError, match="at least 1 dimension"):
-            all_to_all(torch.empty((), dtype=torch.bfloat16, device=dev), mb)
-        with pytest.raises(ValueError, match="divisible by world_size"):
-            all_to_all(torch.empty((3, 8), dtype=torch.bfloat16, device=dev), mb)
-        with pytest.raises(ValueError, match="input_split_sizes must have length 2"):
-            all_to_all(x, mb, input_split_sizes=[4], output_split_sizes=[2, 2])
-        with pytest.raises(ValueError, match=r"sum\(input_split_sizes\)"):
-            all_to_all(x, mb, input_split_sizes=[1, 1], output_split_sizes=[1, 1])
-        with pytest.raises(ValueError, match="self split mismatch"):
-            all_to_all(x, mb, input_split_sizes=[1, 3], output_split_sizes=[2, 2])
-        with pytest.raises(ValueError, match="out must have shape"):
-            all_to_all(
-                x,
-                mb,
-                input_split_sizes=[1, 3],
-                output_split_sizes=[1, 5],
-                out=torch.empty((4, 8), dtype=torch.bfloat16, device=dev),
-            )
-        a2a_empty = all_to_all(torch.empty((0, 8), dtype=torch.bfloat16, device=dev), mb)
-        assert tuple(a2a_empty.shape) == (0, 8)
-
 
 # ---------------------------------------------------------------------------
 # Offline Triton compilation, zero-spill, 128-bit vector, & zero-RMW tests
@@ -216,117 +158,70 @@ _OFFLINE_TARGETS = [
 
 
 @pytest.mark.parametrize(
-    ("op_kind", "transport", "world_size", "rank", "poll_n", "ptr_sig", "is_vec16", "extra"),
+    ("op_kind", "transport", "world_size", "ptr_sig", "is_vec16", "extra"),
     [
         pytest.param(
             "reduce_scatter",
             "p2p_push",
             4,
-            3,
-            4,
             "*bf16",
             True,
             {"block_elems": 1024, "vec_elems": 8, "is_outer_1": True},
-            id="rs-p2p-w4-r3-o1-bf16",
+            id="rs-p2p-w4-o1-bf16",
         ),
         pytest.param(
             "reduce_scatter",
             "host_mapped",
-            4,
-            2,
             4,
             "*fp32",
             True,
             {"block_elems": 512, "vec_elems": 4, "is_outer_1": False},
-            id="rs-host-w4-r2-o0-fp32",
+            id="rs-host-w4-o0-fp32",
         ),
         pytest.param(
             "reduce_scatter",
             "host_mapped",
-            8,
-            7,
-            8,
+            3,
             "*fp16",
             False,
             {"block_elems": 1024, "vec_elems": 8, "is_outer_1": True},
-            id="rs-host-w8-r7-o1-unaligned",
+            id="rs-host-w3-o1-unaligned",
         ),
         pytest.param(
             "all_gather",
             "p2p_push",
             4,
-            3,
-            4,
             "*i32",
             True,
-            {"is_outer_1": True, "skip_self_copy": False},
-            id="ag-p2p-w4-r3-o1",
+            {"is_outer_1": True},
+            id="ag-p2p-w4-o1",
         ),
         pytest.param(
             "all_gather",
             "host_mapped",
             4,
-            1,
-            4,
             "*i32",
             True,
-            {"is_outer_1": False, "skip_self_copy": False},
-            id="ag-host-w4-r1-o0",
+            {"is_outer_1": False},
+            id="ag-host-w4-o0",
         ),
         pytest.param(
             "all_gather",
             "p2p_push",
             2,
-            1,
-            1,
             "*u8",
             False,
-            {"is_outer_1": True, "skip_self_copy": True},
-            id="ag-p2p-w2-r1-unaligned-inplace",
+            {"is_outer_1": True},
+            id="ag-p2p-w2-unaligned",
         ),
         pytest.param(
             "all_gather",
             "host_mapped",
             2,
-            1,
-            1,
             "*u8",
             False,
-            {"is_outer_1": False, "skip_self_copy": False},
-            id="ag-host-w2-r1-o0-unaligned",
-        ),
-        pytest.param(
-            "broadcast",
-            "p2p_push",
-            4,
-            0,
-            4,
-            "*i32",
-            True,
-            {"src_rank": 0, "is_inplace": True},
-            id="bc-p2p-w4-src-inplace",
-        ),
-        pytest.param(
-            "broadcast",
-            "host_mapped",
-            4,
-            2,
-            4,
-            "*i32",
-            True,
-            {"src_rank": 0, "is_inplace": False},
-            id="bc-host-w4-recv",
-        ),
-        pytest.param(
-            "broadcast",
-            "host_mapped",
-            2,
-            0,
-            1,
-            "*u8",
-            False,
-            {"src_rank": 1, "is_inplace": False},
-            id="bc-host-w2-unaligned",
+            {"is_outer_1": False},
+            id="ag-host-w2-o0-unaligned",
         ),
     ],
 )
@@ -336,8 +231,6 @@ def test_chunked_collective_kernel_compiles_zero_spills(
     op_kind: str,
     transport: CollectiveTransport,
     world_size: int,
-    rank: int,
-    poll_n: int,
     ptr_sig: str,
     is_vec16: bool,
     extra: dict[str, object],
@@ -350,8 +243,6 @@ def test_chunked_collective_kernel_compiles_zero_spills(
         ptr_sig=ptr_sig,
         transport=transport,
         world_size=world_size,
-        rank=rank,
-        poll_n=poll_n,
         block_elems=block_elems,
         vec_elems=vec_elems,
         is_vec16=is_vec16,
@@ -361,76 +252,11 @@ def test_chunked_collective_kernel_compiles_zero_spills(
 
 
 @pytest.mark.parametrize(
-    ("transport", "world_size", "rank", "poll_n", "is_unequal", "is_vec16"),
+    ("transport", "world_size", "block_k", "num_warps", "is_vec16", "dtype_sig"),
     [
-        pytest.param("p2p_push", 4, 3, 4, False, True, id="p2p-w4-r3-equal"),
-        pytest.param("p2p_push", 4, 3, 4, True, True, id="p2p-w4-r3-unequal"),
-        pytest.param("host_mapped", 8, 7, 8, True, True, id="host-w8-r7-unequal"),
-        pytest.param("host_mapped", 2, 1, 1, True, False, id="host-w2-r1-unequal-unaligned"),
-    ],
-)
-@pytest.mark.parametrize("target", _OFFLINE_TARGETS, ids=lambda t: f"{t.backend}-{t.arch}")
-def test_all_to_all_kernel_compiles_zero_spills(
-    target: GPUTarget,
-    transport: CollectiveTransport,
-    world_size: int,
-    rank: int,
-    poll_n: int,
-    is_unequal: bool,
-    is_vec16: bool,
-) -> None:
-    ptr_sig = "*i32" if is_vec16 else "*u8"
-    sig = {
-        "in_ptr": ptr_sig,
-        "out_ptr": ptr_sig,
-        "data_ptrs_ptr": "*i64",
-        "flag_ptrs_ptr": "*i64",
-        "state_ptr": "*i64",
-        **{f"s{i}": "i32" for i in range(8)},
-        **{f"r{i}": "i32" for i in range(8)},
-        "slot_units": "i32",
-        "eff_slot_units": "i32",
-        "local_num_chunks": "i32",
-        "num_blocks": "i32",
-        "timeout_ns": "i64",
-        "rank": "constexpr",
-        "world_size": "constexpr",
-        "poll_n": "constexpr",
-        "num_slots": "constexpr",
-        "flag_row_stride": "constexpr",
-        "block_elems": "constexpr",
-        "vec_elems": "constexpr",
-        "is_p2p_push": "constexpr",
-        "is_vec16": "constexpr",
-        "is_unequal": "constexpr",
-        "is_inplace": "constexpr",
-        "single_block": "constexpr",
-    }
-    constexprs: dict[str, object] = {
-        "rank": rank,
-        "world_size": world_size,
-        "poll_n": poll_n,
-        "num_slots": 2,
-        "flag_row_stride": 16,
-        "block_elems": 512,
-        "vec_elems": 4 if is_vec16 else 1,
-        "is_p2p_push": transport == "p2p_push",
-        "is_vec16": is_vec16,
-        "is_unequal": is_unequal,
-        "is_inplace": False,
-        "single_block": False,
-    }
-    attrs = {(i,): [["tt.divisibility", 16]] for i in range(5)}
-    source = ASTSource(collective_triton.all_to_all_kernel, sig, constexprs=constexprs, attrs=attrs)
-    assert_compiled_zero_spills_and_isa(source, target, num_warps=4, expect_vec16=is_vec16)
-
-
-@pytest.mark.parametrize(
-    ("transport", "world_size", "rank", "poll_n", "block_k", "num_warps", "is_vec16", "dtype_sig"),
-    [
-        pytest.param("p2p_push", 2, 0, 1, 4096, 8, True, "*bf16", id="p2p-w2-k4096-bf16"),
-        pytest.param("host_mapped", 4, 3, 4, 8192, 16, True, "*bf16", id="host-w4-k8192-bf16"),
-        pytest.param("p2p_push", 2, 1, 1, 2048, 8, False, "*fp16", id="p2p-w2-k2048-unaligned"),
+        pytest.param("p2p_push", 2, 4096, 8, True, "*bf16", id="p2p-w2-k4096-bf16"),
+        pytest.param("host_mapped", 4, 8192, 16, True, "*bf16", id="host-w4-k8192-bf16"),
+        pytest.param("p2p_push", 2, 2048, 8, False, "*fp16", id="p2p-w2-k2048-unaligned"),
     ],
 )
 @pytest.mark.parametrize("target", _OFFLINE_TARGETS, ids=lambda t: f"{t.backend}-{t.arch}")
@@ -438,8 +264,6 @@ def test_all_reduce_fused_rows_kernel_compiles_zero_spills(
     target: GPUTarget,
     transport: CollectiveTransport,
     world_size: int,
-    rank: int,
-    poll_n: int,
     block_k: int,
     num_warps: int,
     is_vec16: bool,
@@ -454,10 +278,12 @@ def test_all_reduce_fused_rows_kernel_compiles_zero_spills(
         "data_ptrs_ptr": "*i64",
         "flag_ptrs_ptr": "*i64",
         "state_ptr": "*i64",
+        "rank": "i32",
         "rows": "i32",
         "row_units": "i32",
         "slot_units": "i32",
         "row_slot_units": "i32",
+        "flag_row_stride": "i32",
         "sr_row": "i64",
         "sw": "i64",
         "sg_row": "i64",
@@ -466,11 +292,8 @@ def test_all_reduce_fused_rows_kernel_compiles_zero_spills(
         "timeout_ns": "i64",
     }
     constexprs: dict[str, object] = {
-        "rank": rank,
         "world_size": world_size,
-        "poll_n": poll_n,
         "num_slots": 2,
-        "flag_row_stride": 16,
         "block_k": block_k,
         "vec_elems": 8,
         "is_p2p_push": transport == "p2p_push",
@@ -483,11 +306,9 @@ def test_all_reduce_fused_rows_kernel_compiles_zero_spills(
         "has_norm_gate": True,
         "gate_is_sigmoid": False,
         "store_out": True,
-        "single_block": False,
     }
-    attrs = {(i,): [["tt.divisibility", 16]] for i in (0, 4, 5, 6, 7)}
     source = ASTSource(
-        collective_triton.all_reduce_fused_rows_kernel, sig, constexprs=constexprs, attrs=attrs
+        collective_triton.all_reduce_fused_rows_kernel, sig, constexprs=constexprs, attrs={}
     )
     assert_compiled_zero_spills_and_isa(source, target, num_warps=num_warps, expect_vec16=is_vec16)
 
@@ -670,173 +491,6 @@ def test_all_gather_same_device_matches_reference(
         assert all(int(s[0].item()) == int(states[0][0].item()) for s in states)
 
 
-@pytest.mark.gpu
-@REQUIRES_GPU
-@pytest.mark.parametrize("transport", ["p2p_push", "host_mapped"])
-@pytest.mark.parametrize("world_size", [2, 3, 4])
-def test_broadcast_same_device_matches_reference(
-    transport: CollectiveTransport,
-    world_size: int,
-) -> None:
-    device = torch.device("cuda", SUPPORTED_GPUS[0])
-    mailboxes, _db, _fb, states = create_same_device_mailboxes(
-        device, world_size, transport=transport, slot_bytes=2048, num_slots=2, max_blocks=2
-    )
-    streams = [torch.cuda.Stream(device=device) for _ in range(world_size)]
-
-    cases = [
-        ((), torch.int64, 0, False),  # 0-D scalar token ID
-        ((1, 577), torch.bfloat16, world_size - 1, True),  # unaligned in-place from non-zero src
-        ((2, 2048), torch.float32, 1, False),  # multi-chunk out-of-place
-        ((13,), torch.bool, 0, True),  # small bool in-place
-    ]
-    for idx, (shape, dtype, src_rank, inplace) in enumerate(cases):
-        inputs = [
-            _sample_tensor(shape, dtype, device, 3000 + idx * 31 + r) for r in range(world_size)
-        ]
-        expected = broadcast_reference(inputs, src=src_rank)
-        outs: list[torch.Tensor | None] = [None] * world_size
-
-        def _run(
-            r: int,
-            *,
-            _inputs: list[torch.Tensor] = inputs,
-            _outs: list[torch.Tensor | None] = outs,
-            _src: int = src_rank,
-            _inplace: bool = inplace,
-        ) -> None:
-            with (
-                torch.cuda.device(device),
-                torch.cuda.stream(streams[r]),
-                torch.inference_mode(),
-            ):
-                out_arg = _inputs[r] if _inplace else None
-                _outs[r] = broadcast(_inputs[r], mailboxes[r], src=_src, out=out_arg)
-            streams[r].synchronize()
-
-        run_parallel(_run, world_size)
-        for r in range(world_size):
-            assert int(mailboxes[r].status.item()) == 0
-            out_r = outs[r]
-            assert out_r is not None
-            if inplace:
-                assert out_r.data_ptr() == inputs[r].data_ptr()
-            assert torch.equal(out_r, expected)
-        assert all(int(s[0].item()) == int(states[0][0].item()) for s in states)
-
-
-@pytest.mark.gpu
-@REQUIRES_GPU
-@pytest.mark.parametrize("transport", ["p2p_push", "host_mapped"])
-@pytest.mark.parametrize("world_size", [2, 3, 4])
-def test_all_to_all_equal_and_unequal_matches_reference(
-    transport: CollectiveTransport,
-    world_size: int,
-) -> None:
-    device = torch.device("cuda", SUPPORTED_GPUS[0])
-    mailboxes, _db, _fb, states = create_same_device_mailboxes(
-        device, world_size, transport=transport, slot_bytes=1024, num_slots=2, max_blocks=4
-    )
-    streams = [torch.cuda.Stream(device=device) for _ in range(world_size)]
-
-    # 1. Equal splits (out-of-place and in-place, aligned and unaligned, multi-chunk).
-    eq_cases = [
-        ((world_size * 2, 128), torch.bfloat16, False),
-        ((world_size * 4, 256), torch.float32, True),  # multi-chunk in-place
-        ((world_size * 3, 5), torch.int8, False),  # unaligned 5-byte rows
-    ]
-    for idx, (shape, dtype, inplace) in enumerate(eq_cases):
-        inputs = [
-            _sample_tensor(shape, dtype, device, 4000 + idx * 31 + r) for r in range(world_size)
-        ]
-        expected = all_to_all_reference(inputs)
-        outs: list[torch.Tensor | None] = [None] * world_size
-
-        def _run_eq(
-            r: int,
-            *,
-            _inputs: list[torch.Tensor] = inputs,
-            _outs: list[torch.Tensor | None] = outs,
-            _inplace: bool = inplace,
-        ) -> None:
-            with (
-                torch.cuda.device(device),
-                torch.cuda.stream(streams[r]),
-                torch.inference_mode(),
-            ):
-                out_arg = _inputs[r] if _inplace else None
-                _outs[r] = all_to_all(_inputs[r], mailboxes[r], out=out_arg)
-            streams[r].synchronize()
-
-        run_parallel(_run_eq, world_size)
-        for r in range(world_size):
-            assert int(mailboxes[r].status.item()) == 0
-            out_r = outs[r]
-            assert out_r is not None
-            if inplace:
-                assert out_r.data_ptr() == inputs[r].data_ptr()
-            assert torch.equal(out_r, expected[r])
-        assert all(int(s[0].item()) == int(states[0][0].item()) for s in states)
-
-    # 2. Asymmetric multi-chunk unequal splits (including zero-row senders/receivers).
-    # Rank 0 sends a large multi-chunk payload to rank (W-1), while middle ranks send/recv
-    # zero or tiny slices, testing chunk-0 global_num_chunks agreement across multi-CTA grids.
-    split_matrix: list[list[int]] = []
-    for src in range(world_size):
-        row = [0] * world_size
-        if src == 0:
-            row[world_size - 1] = 15  # 15 * 256 bytes = 3840 bytes (multi-chunk)
-            row[0] = 2
-        elif src == world_size - 1:
-            row[0] = 3
-            row[world_size - 1] = 1
-        elif src == 1:
-            row[src] = 0  # completely empty sender when world_size >= 3!
-        else:
-            row[0] = 1
-            row[src] = 1
-        split_matrix.append(row)
-
-    out_split_matrix = [
-        [split_matrix[src][dst] for src in range(world_size)] for dst in range(world_size)
-    ]
-
-    for dtype, cols in [(torch.bfloat16, 128), (torch.int64, 3)]:  # aligned 256B and unaligned 24B
-        uneq_inputs = [
-            _sample_tensor((sum(split_matrix[r]), cols), dtype, device, 5000 + r)
-            for r in range(world_size)
-        ]
-        expected_uneq = all_to_all_reference(uneq_inputs, input_split_sizes=split_matrix)
-        outs_uneq: list[torch.Tensor | None] = [None] * world_size
-
-        def _run_uneq(
-            r: int,
-            *,
-            _inputs: list[torch.Tensor] = uneq_inputs,
-            _outs: list[torch.Tensor | None] = outs_uneq,
-        ) -> None:
-            with (
-                torch.cuda.device(device),
-                torch.cuda.stream(streams[r]),
-                torch.inference_mode(),
-            ):
-                _outs[r] = all_to_all(
-                    _inputs[r],
-                    mailboxes[r],
-                    input_split_sizes=split_matrix[r],
-                    output_split_sizes=out_split_matrix[r],
-                )
-            streams[r].synchronize()
-
-        run_parallel(_run_uneq, world_size)
-        for r in range(world_size):
-            assert int(mailboxes[r].status.item()) == 0
-            out_r = outs_uneq[r]
-            assert out_r is not None
-            assert torch.equal(out_r, expected_uneq[r])
-        assert all(int(s[0].item()) == int(states[0][0].item()) for s in states)
-
-
 def _misaligned_view(tensor: torch.Tensor) -> torch.Tensor:
     """Return a contiguous copy shifted by one element so ``data_ptr() % 16 != 0``."""
     backing = torch.empty(tensor.numel() + 1, dtype=tensor.dtype, device=tensor.device)
@@ -849,7 +503,7 @@ def _misaligned_view(tensor: torch.Tensor) -> torch.Tensor:
 @pytest.mark.gpu
 @REQUIRES_GPU
 @pytest.mark.parametrize("transport", ["p2p_push", "host_mapped"])
-def test_byte_copy_collectives_mixed_rank_alignment_multi_cta(
+def test_all_gather_mixed_rank_alignment_multi_cta(
     transport: CollectiveTransport,
 ) -> None:
     """Mixed aligned (``*i32``) and unaligned (``*u8``) ranks must share 2048B CTA ownership."""
@@ -858,6 +512,9 @@ def test_byte_copy_collectives_mixed_rank_alignment_multi_cta(
     mailboxes, _db, _fb, states = create_same_device_mailboxes(
         device, 2, transport=transport, slot_bytes=16384, num_slots=2, max_blocks=4
     )
+    # Preload both aligned and unaligned modules since rank 0 (is_vec16=True) and rank 1
+    # (is_vec16=False) launch distinct module variants concurrently on the same GPU.
+    mailboxes[0].warmup(ops=("all_gather",), dtypes=(), include_unaligned=True)
     streams = [torch.cuda.Stream(device=device) for _ in range(2)]
 
     def _run_pair(fn: Callable[[int], torch.Tensor], expected: list[torch.Tensor]) -> None:
@@ -875,8 +532,8 @@ def test_byte_copy_collectives_mixed_rank_alignment_multi_cta(
             assert out_r is not None
             assert torch.equal(out_r, expected[r])
 
-    # 1. all_gather outer=1 and outer>1: rank 0 aligned (is_vec16=True), rank 1 misaligned (False).
-    #    40 KiB/rank (> 2 * slot_bytes) exercises both multi-CTA tiles and ring-slot wraparound.
+    # all_gather outer=1 and outer>1: rank 0 aligned (is_vec16=True), rank 1 misaligned (False).
+    # 40 KiB/rank (> 2 * slot_bytes) exercises both multi-CTA tiles and ring-slot wraparound.
     for shape, dim, seed in [((1, 20480), 0, 8100), ((4, 5120), -1, 8110)]:
         ag_inputs = [
             _sample_tensor(shape, torch.bfloat16, device, seed),
@@ -886,92 +543,22 @@ def test_byte_copy_collectives_mixed_rank_alignment_multi_cta(
         _run_pair(
             lambda r, xs=ag_inputs, d=dim: all_gather(xs[r], mailboxes[r], dim=d), [exp_ag] * 2
         )
-
-    # 2. broadcast both directions: aligned->misaligned and misaligned->aligned (40 KiB, 4 CTAs).
-    for src_rank in (0, 1):
-        bc_inputs = [
-            _sample_tensor((20480,), torch.bfloat16, device, 8200 + src_rank * 2),
-            _misaligned_view(_sample_tensor((20480,), torch.bfloat16, device, 8201 + src_rank * 2)),
-        ]
-        exp_bc = broadcast_reference(bc_inputs, src=src_rank)
-        _run_pair(
-            lambda r, xs=bc_inputs, s=src_rank: broadcast(xs[r], mailboxes[r], src=s),
-            [exp_bc] * 2,
-        )
-
-    # 3. all_to_all equal splits: rank 0 aligned (40 KiB/peer), rank 1 misaligned.
-    eq_inputs = [
-        _sample_tensor((2, 20480), torch.bfloat16, device, 8300),
-        _misaligned_view(_sample_tensor((2, 20480), torch.bfloat16, device, 8301)),
-    ]
-    _run_pair(lambda r: all_to_all(eq_inputs[r], mailboxes[r]), all_to_all_reference(eq_inputs))
-
-    # 4. all_to_all unequal with aligned pointers where rank 0 has all 16B-aligned splits
-    #    (is_vec16=True) while rank 1 has an 8B self-split (is_vec16=False) and 40 KiB exchange.
-    uneq_splits = [[2, 5120], [5120, 1]]
-    uneq_inputs = [
-        _sample_tensor((sum(uneq_splits[r]), 1), torch.int64, device, 8400 + r) for r in range(2)
-    ]
-    _run_pair(
-        lambda r: all_to_all(
-            uneq_inputs[r],
-            mailboxes[r],
-            input_split_sizes=uneq_splits[r],
-            output_split_sizes=uneq_splits[r],
-        ),
-        all_to_all_reference(uneq_inputs, input_split_sizes=uneq_splits),
-    )
-
-    # 5. all_to_all unequal with an empty non-4B-storage-offset slice on rank 0 (storage_offset=2).
-    empty_in_splits = [[0, 0], [1024, 0]]
-    empty_out_splits = [[0, 1024], [0, 0]]
-    empty_inputs = [
-        torch.empty((4, 1), dtype=torch.bfloat16, device=device)[1:1],
-        _sample_tensor((1024, 1), torch.bfloat16, device, 8500),
-    ]
-    _run_pair(
-        lambda r: all_to_all(
-            empty_inputs[r],
-            mailboxes[r],
-            input_split_sizes=empty_in_splits[r],
-            output_split_sizes=empty_out_splits[r],
-        ),
-        all_to_all_reference(empty_inputs, input_split_sizes=empty_in_splits),
-    )
     assert int(states[0][0].item()) == int(states[1][0].item())
 
 
 @pytest.mark.gpu
 @REQUIRES_GPU
 @pytest.mark.parametrize("transport", ["p2p_push", "host_mapped"])
-def test_byte_copy_collectives_singleton_non_unit_stride(
+def test_all_gather_singleton_non_unit_stride(
     transport: CollectiveTransport,
 ) -> None:
-    """Contiguous singleton views with stride > 1 must work without copying caller-owned out."""
+    """Contiguous singleton views with stride > 1 must work without copying inputs."""
     device = torch.device("cuda", SUPPORTED_GPUS[0])
     mailboxes, _db, _fb, states = create_same_device_mailboxes(
         device, 2, transport=transport, slot_bytes=4096, num_slots=2, max_blocks=2
     )
     streams = [torch.cuda.Stream(device=device) for _ in range(2)]
 
-    def _run_pair(fn: Callable[[int], torch.Tensor]) -> list[torch.Tensor]:
-        outs: list[torch.Tensor | None] = [None, None]
-
-        def _worker(r: int) -> None:
-            with torch.cuda.device(device), torch.cuda.stream(streams[r]), torch.no_grad():
-                outs[r] = fn(r)
-            streams[r].synchronize()
-
-        run_parallel(_worker, 2)
-        results: list[torch.Tensor] = []
-        for r in range(2):
-            assert int(mailboxes[r].status.item()) == 0
-            out_r = outs[r]
-            assert out_r is not None
-            results.append(out_r)
-        return results
-
-    # 1-element slice with stride 2 (still reports is_contiguous() == True).
     src_backings = [
         torch.tensor([11.5, -1.0], device=device),
         torch.tensor([23.25, -2.0], device=device),
@@ -979,50 +566,26 @@ def test_byte_copy_collectives_singleton_non_unit_stride(
     singletons = [b[::2] for b in src_backings]
     assert all(s.is_contiguous() and s.stride() == (2,) for s in singletons)
 
-    # 1. all_gather with singleton non-unit-stride inputs.
-    ag_outs = _run_pair(lambda r: all_gather(singletons[r], mailboxes[r], dim=0))
+    outs: list[torch.Tensor | None] = [None, None]
+
+    def _worker(r: int) -> None:
+        with torch.cuda.device(device), torch.cuda.stream(streams[r]), torch.no_grad():
+            outs[r] = all_gather(singletons[r], mailboxes[r], dim=0)
+        streams[r].synchronize()
+
+    run_parallel(_worker, 2)
     exp_ag = all_gather_reference(singletons, dim=0)
-    for out_r in ag_outs:
+    for r in range(2):
+        assert int(mailboxes[r].status.item()) == 0
+        out_r = outs[r]
+        assert out_r is not None
         assert torch.equal(out_r, exp_ag)
-
-    # 2. broadcast with singleton input and caller-owned singleton non-unit-stride out (must alias).
-    bc_backings = [torch.tensor([99.0, 77.0], device=device) for _ in range(2)]
-    bc_out_views = [b[::2] for b in bc_backings]
-    bc_outs = _run_pair(
-        lambda r: broadcast(singletons[r], mailboxes[r], src=1, out=bc_out_views[r])
-    )
-    exp_bc = broadcast_reference(singletons, src=1)
-    for r in range(2):
-        assert bc_outs[r].data_ptr() == bc_out_views[r].data_ptr()
-        assert torch.equal(bc_outs[r], exp_bc)
-        assert float(bc_backings[r][0].item()) == float(exp_bc[0].item())
-        assert float(bc_backings[r][1].item()) == 77.0
-
-    # 3. all_to_all unequal with singleton non-unit-stride input and caller-owned singleton out.
-    in_splits = [[0, 1], [1, 0]]
-    out_splits = [[0, 1], [1, 0]]
-    a2a_backings = [torch.tensor([-5.0, 88.0], device=device) for _ in range(2)]
-    a2a_out_views = [b[::2] for b in a2a_backings]
-    a2a_outs = _run_pair(
-        lambda r: all_to_all(
-            singletons[r],
-            mailboxes[r],
-            input_split_sizes=in_splits[r],
-            output_split_sizes=out_splits[r],
-            out=a2a_out_views[r],
-        )
-    )
-    exp_a2a = all_to_all_reference(singletons, input_split_sizes=in_splits)
-    for r in range(2):
-        assert a2a_outs[r].data_ptr() == a2a_out_views[r].data_ptr()
-        assert torch.equal(a2a_outs[r], exp_a2a[r])
-        assert float(a2a_backings[r][1].item()) == 88.0
     assert int(states[0][0].item()) == int(states[1][0].item())
 
 
 @pytest.mark.gpu
 @REQUIRES_GPU
-def test_pr2_ops_aliasing_version_and_timeout_guards() -> None:
+def test_collective_ops_aliasing_version_and_timeout_guards() -> None:
     device = torch.device("cuda", SUPPORTED_GPUS[0])
     mailboxes, _db, flag_bufs, states = create_same_device_mailboxes(
         device, 2, transport="p2p_push", slot_bytes=4096, max_blocks=2, timeout_ns=0
@@ -1036,12 +599,6 @@ def test_pr2_ops_aliasing_version_and_timeout_guards() -> None:
         reduce_scatter(buf, mailboxes[0], out=buf[2:4])  # rank 0 passing rank 1's shard
     with pytest.raises(ValueError, match="own rank shard"):
         all_gather(buf[2:4], mailboxes[0], out=buf)  # rank 0 aliasing rank 1's shard
-    with pytest.raises(ValueError, match="disjoint from tensor"):
-        broadcast(buf[:2], mailboxes[0], out=buf[1:3])
-    with pytest.raises(ValueError, match="disjoint from tensor when input and output splits"):
-        all_to_all(
-            buf, mailboxes[0], input_split_sizes=[2, 2], output_split_sizes=[2, 1], out=buf[:3]
-        )
     assert torch.equal(buf, buf_orig)
 
     # Autograd version-counter increment prevents silent backward corruption on out=.
@@ -1063,19 +620,13 @@ def test_pr2_ops_aliasing_version_and_timeout_guards() -> None:
     with pytest.raises(RuntimeError, match="modified by an inplace operation"):
         loss.backward()
 
-    # Timeout poison-latch across all 4 new ops leaves caller-owned out untouched.
+    # Timeout poison-latch across reduce_scatter and all_gather leaves out untouched.
     for fn in (
         lambda out: reduce_scatter(
             torch.ones((4, 8), dtype=torch.float32, device=device), mailboxes[0], out=out
         ),
         lambda out: all_gather(
             torch.ones((1, 8), dtype=torch.float32, device=device), mailboxes[0], out=out
-        ),
-        lambda out: broadcast(
-            torch.ones((2, 8), dtype=torch.float32, device=device), mailboxes[0], src=1, out=out
-        ),
-        lambda out: all_to_all(
-            torch.ones((2, 8), dtype=torch.float32, device=device), mailboxes[0], out=out
         ),
     ):
         for fb in flag_bufs:
@@ -1097,32 +648,19 @@ def test_pr2_ops_aliasing_version_and_timeout_guards() -> None:
 
 def _assert_mixed_outputs(
     mailboxes: list[CollectiveMailbox],
-    cpu_inputs: tuple[
-        list[torch.Tensor], list[torch.Tensor], list[torch.Tensor], list[torch.Tensor]
-    ],
-    gpu_outputs: tuple[
-        list[torch.Tensor],
-        list[torch.Tensor],
-        list[torch.Tensor],
-        list[torch.Tensor],
-        list[torch.Tensor],
-    ],
-    a2a_in_splits: list[list[int]],
+    cpu_inputs: tuple[list[torch.Tensor], list[torch.Tensor]],
+    gpu_outputs: tuple[list[torch.Tensor], list[torch.Tensor], list[torch.Tensor]],
 ) -> None:
-    bc_cpu, ar_cpu, rs_cpu, a2a_cpu = cpu_inputs
-    bc_out, ar_out, rs_out, ag_out, a2a_out = gpu_outputs
-    exp_bc = broadcast_reference(bc_cpu, src=1)
+    ar_cpu, rs_cpu = cpu_inputs
+    ar_out, rs_out, ag_out = gpu_outputs
     exp_ar = all_reduce_reference(ar_cpu)
     exp_rs = reduce_scatter_reference(rs_cpu, dim=0)
     exp_ag = all_gather_reference(exp_rs, dim=0)
-    exp_a2a = all_to_all_reference(a2a_cpu, input_split_sizes=a2a_in_splits)
     for r in range(2):
         assert int(mailboxes[r].status.item()) == 0
-        assert torch.equal(bc_out[r].cpu(), exp_bc)
         torch.testing.assert_close(ar_out[r].cpu(), exp_ar, rtol=1e-2, atol=1e-2)
         torch.testing.assert_close(rs_out[r].cpu(), exp_rs[r], rtol=1e-2, atol=1e-2)
         torch.testing.assert_close(ag_out[r].cpu(), exp_ag, rtol=1e-2, atol=1e-2)
-        assert torch.equal(a2a_out[r].cpu(), exp_a2a[r])
 
 
 @pytest.mark.gpu
@@ -1134,12 +672,11 @@ def test_mixed_collectives_two_physical_gpus_and_graph_replay(
     devs = [torch.device("cuda", SUPPORTED_GPUS[0]), torch.device("cuda", SUPPORTED_GPUS[1])]
     # Use 64 KiB slots so the multi-chunk and single-chunk paths both run across real GPUs.
     with multi_gpu_mailboxes(devs, transport, slot_bytes=64 * 1024, num_slots=2) as mailboxes:
+        for mb in mailboxes:
+            mb.warmup(ops="all", dtypes=(torch.bfloat16,))
         streams = [torch.cuda.Stream(device=d) for d in devs]
 
-        # Static graph buffers for all 6 collectives chained on one mailbox.
-        bc_in = [_sample_tensor((1, 1024), torch.int32, d, 6000 + r) for r, d in enumerate(devs)]
-        bc_out = [torch.empty_like(t) for t in bc_in]
-
+        # Static graph buffers for all 4 collectives chained on one mailbox.
         ar_in = [_sample_tensor((1, 2304), torch.bfloat16, d, 6100 + r) for r, d in enumerate(devs)]
         ar_out = [torch.empty_like(t) for t in ar_in]
 
@@ -1148,38 +685,18 @@ def test_mixed_collectives_two_physical_gpus_and_graph_replay(
 
         ag_out = [torch.empty((2, 2304), dtype=torch.bfloat16, device=d) for d in devs]
 
-        a2a_in_splits = [[1, 3], [2, 1]]
-        a2a_out_splits = [[1, 2], [3, 1]]
-        a2a_in = [
-            _sample_tensor((sum(a2a_in_splits[r]), 512), torch.bfloat16, d, 6300 + r)
-            for r, d in enumerate(devs)
-        ]
-        a2a_out = [
-            torch.empty((sum(a2a_out_splits[r]), 512), dtype=torch.bfloat16, device=d)
-            for r, d in enumerate(devs)
-        ]
-
         def _chain(r: int) -> None:
-            broadcast(bc_in[r], mailboxes[r], src=1, out=bc_out[r])
             all_reduce(ar_in[r], mailboxes[r], out=ar_out[r])
             reduce_scatter(rs_in[r], mailboxes[r], dim=0, out=rs_out[r])
             all_gather(rs_out[r], mailboxes[r], dim=0, out=ag_out[r])
-            all_to_all(
-                a2a_in[r],
-                mailboxes[r],
-                input_split_sizes=a2a_in_splits[r],
-                output_split_sizes=a2a_out_splits[r],
-                out=a2a_out[r],
-            )
             barrier(mailboxes[r])
 
-        # Eager warmup (compiles all 6 Triton kernels cleanly before graph capture).
-        def _warmup(r: int) -> None:
+        def _eager(r: int) -> None:
             with torch.cuda.device(devs[r]), torch.cuda.stream(streams[r]), torch.inference_mode():
                 _chain(r)
             streams[r].synchronize()
 
-        run_parallel(_warmup, 2)
+        run_parallel(_eager, 2)
 
         graphs = [torch.cuda.CUDAGraph() for _ in range(2)]
         for r in range(2):
@@ -1193,9 +710,6 @@ def test_mixed_collectives_two_physical_gpus_and_graph_replay(
         start_bar = threading.Barrier(2)
         cpu = torch.device("cpu")
         for step in range(30):
-            bc_cpu = [
-                _sample_tensor((1, 1024), torch.int32, cpu, 7000 + step * 4 + r) for r in range(2)
-            ]
             ar_cpu = [
                 _sample_tensor((1, 2304), torch.bfloat16, cpu, 7100 + step * 4 + r)
                 for r in range(2)
@@ -1204,17 +718,9 @@ def test_mixed_collectives_two_physical_gpus_and_graph_replay(
                 _sample_tensor((2, 2304), torch.bfloat16, cpu, 7200 + step * 4 + r)
                 for r in range(2)
             ]
-            a2a_cpu = [
-                _sample_tensor(
-                    (sum(a2a_in_splits[r]), 512), torch.bfloat16, cpu, 7300 + step * 4 + r
-                )
-                for r in range(2)
-            ]
             for r in range(2):
-                bc_in[r].copy_(bc_cpu[r])
                 ar_in[r].copy_(ar_cpu[r])
                 rs_in[r].copy_(rs_cpu[r])
-                a2a_in[r].copy_(a2a_cpu[r])
                 torch.cuda.synchronize(devs[r])
 
             def _replay(r: int) -> None:
@@ -1223,19 +729,18 @@ def test_mixed_collectives_two_physical_gpus_and_graph_replay(
                     graphs[r].replay()
                 streams[r].synchronize()
 
-            run_parallel(_replay, 2, preload=False)
+            run_parallel(_replay, 2)
 
             if step in (0, 14, 29):
                 _assert_mixed_outputs(
                     mailboxes,
-                    (bc_cpu, ar_cpu, rs_cpu, a2a_cpu),
-                    (bc_out, ar_out, rs_out, ag_out, a2a_out),
-                    a2a_in_splits,
+                    (ar_cpu, rs_cpu),
+                    (ar_out, rs_out, ag_out),
                 )
 
-        # Both GPUs must have identical final monotonic step count (1 warmup + 30 replays) * 6 ops.
-        assert int(mailboxes[0].state[0].item()) == 31 * 6
-        assert int(mailboxes[1].state[0].item()) == 31 * 6
+        # Both GPUs must have identical final monotonic step count (1 eager + 30 replays) * 4 ops.
+        assert int(mailboxes[0].state[0].item()) == 31 * 4
+        assert int(mailboxes[1].state[0].item()) == 31 * 4
 
 
 def test_fused_all_reduce_and_prepare_validation_with_fake_tensors(
@@ -1766,7 +1271,7 @@ def test_fused_all_reduce_and_prepare_two_physical_gpus_and_graph_replay(
                 prep_in[r].copy_(step_inputs[2][r])
                 prep_res[r].copy_(step_inputs[3])
                 torch.cuda.synchronize(devs[r])
-            run_parallel(_replay, 2, preload=False)
+            run_parallel(_replay, 2)
             if step in (0, 19):
                 _assert_fused_chain_outputs(
                     step_inputs=step_inputs,

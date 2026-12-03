@@ -18,7 +18,7 @@ All package paths below are under [`src/piper_kernels`](../src/piper_kernels):
 | `attention/` | Public attention domain (`piper_attention`, `piper_attention_decode`, `projected_attention`, `SparsePiperAttention`, KV pool, coarse residual); private `_piper/`, `_sparse_piper/`, `_kernels/`, and absorbed `_convrot_int8_*` projection fusions |
 | `ops/` | Public non-attention compute domain (`prepare_input`, `linear_*`, `ffn`, `moe_ffn`, `conv3d`, `rms_norm`, `causal_conv1d`, `gated_delta_net`, `softplus_decay_gates`); private `_linear/`, `_ffn/`, `_moe/`, `_conv3d/`, `_recurrent/` implementations |
 | `weights/` | Public weight tensor classes (`ConvRotInt8Tensor`, `ConvRotTrellisTensor`, `GgufTensor`), `QuantizedWeight` protocol, sharding, and format codec subpackages (`weights.trellis`, `weights.gguf`); private `_convrot/`, `_sharding.py`, `_dispatch.py`, `_update.py` |
-| `collectives/` | GPU-driven pure-Triton low-latency collectives (`all_reduce`, `reduce_scatter`, `all_gather`, `all_to_all`, `broadcast`, `barrier`) over caller-owned symmetric mailboxes |
+| `collectives/` | GPU-driven pure-Triton low-latency single-node (2–4 GPU) collectives (`all_reduce`, `reduce_scatter`, `all_gather`, `barrier`) over caller-owned symmetric mailboxes |
 | `_residual/`, `_input_activations/`, `_stochastic_quantization/`, `_triton/` | Shared private residual-add, input-activation, stochastic rounding, and Triton runtime/target primitives |
 
 Every non-public file and subpackage under `src/piper_kernels/` starts with `_`

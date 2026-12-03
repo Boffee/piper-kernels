@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Literal
 
@@ -18,9 +17,7 @@ from ._triton import (
     launch_all_gather,
     launch_all_reduce,
     launch_all_reduce_fused_rows,
-    launch_all_to_all,
     launch_barrier,
-    launch_broadcast,
     launch_reduce_scatter,
 )
 
@@ -178,19 +175,6 @@ def _check_shard_aliasing(
         if span_shard[1] == expected_start and span_shard[2] == expected_start + shard_bytes:
             return True
     raise ValueError(message)
-
-
-def _validate_splits(
-    splits: object,
-    *,
-    name: str,
-    world_size: int,
-) -> list[int]:
-    if not isinstance(splits, Sequence) or isinstance(splits, (str, bytes)):
-        raise TypeError(f"{name} must be a sequence of {world_size} non-negative ints")
-    if len(splits) != world_size:
-        raise ValueError(f"{name} must have length {world_size}, got {len(splits)}")
-    return [_require_int(s, name=f"{name}[{i}]", minimum=0) for i, s in enumerate(splits)]
 
 
 def _check_tensor_mutability(tensor: torch.Tensor, *, name: str) -> None:
@@ -780,223 +764,6 @@ def all_gather(
         timeout_ns=resolved_timeout,
     )
     if out is not None:
-        torch.autograd.graph.increment_version(result)
-    return result
-
-
-def broadcast(
-    tensor: torch.Tensor,
-    mailbox: CollectiveMailbox,
-    *,
-    src: int = 0,
-    out: torch.Tensor | None = None,
-    timeout_ns: int | None = None,
-) -> torch.Tensor:
-    """Broadcast rank ``src``'s contiguous tensor to all ranks sharing ``mailbox``.
-
-    Supports all non-complex, non-quantized contiguous strided GPU dtypes with element
-    sizes in ``(1, 2, 4, 8)`` and arbitrary shapes (including 0-D scalars). In-place
-    execution (``out is tensor``) is supported; partial aliasing between ``tensor``
-    and ``out`` is rejected before launch.
-
-    Timeout/poison-latch and zero-element semantics match :func:`all_reduce`.
-    """
-    mb = _validate_mailbox(mailbox)
-    resolved_src = _require_int(src, name="src", minimum=0, maximum=mb.world_size - 1)
-    resolved_timeout = _resolve_timeout_ns(mb, timeout_ns)
-    inp = _validate_tensor_arg(
-        tensor,
-        name="tensor",
-        device=mb.device,
-        supported_dtypes=None,
-    )
-
-    is_inplace = False
-    if out is not None:
-        result = _validate_out_arg(
-            out,
-            device=mb.device,
-            expected_shape=tuple(inp.shape),
-            expected_dtype=inp.dtype,
-        )
-        is_inplace = _check_disjoint_or_exact(inp, result)
-    else:
-        result = torch.empty_like(inp)
-
-    if inp.numel() == 0:
-        return result
-
-    launch_broadcast(
-        inp,
-        result,
-        mb.data_ptrs,
-        mb.flag_ptrs,
-        mb.state,
-        src_rank=resolved_src,
-        is_inplace=is_inplace,
-        rank=mb.rank,
-        world_size=mb.world_size,
-        slot_bytes=mb.specs.slot_bytes,
-        num_slots=mb.specs.num_slots,
-        flag_row_stride=mb.specs.flag_row_stride,
-        max_blocks=mb.specs.max_blocks,
-        is_p2p_push=mb.transport == "p2p_push",
-        timeout_ns=resolved_timeout,
-    )
-    if out is not None:
-        torch.autograd.graph.increment_version(result)
-    return result
-
-
-def _resolve_all_to_all_splits(
-    inp: torch.Tensor,
-    out: object,
-    *,
-    input_split_sizes: Sequence[int] | None,
-    output_split_sizes: Sequence[int] | None,
-    world_size: int,
-    rank: int,
-) -> tuple[list[int], list[int]]:
-    if input_split_sizes is None:
-        if inp.shape[0] % world_size != 0:
-            raise ValueError(
-                f"tensor.shape[0] ({inp.shape[0]}) must be divisible by world_size "
-                f"({world_size}) when input_split_sizes is None"
-            )
-        in_splits = [inp.shape[0] // world_size] * world_size
-    else:
-        in_splits = _validate_splits(
-            input_split_sizes, name="input_split_sizes", world_size=world_size
-        )
-        if sum(in_splits) != inp.shape[0]:
-            raise ValueError(
-                f"sum(input_split_sizes) ({sum(in_splits)}) must equal tensor.shape[0] "
-                f"({inp.shape[0]})"
-            )
-
-    if output_split_sizes is None:
-        ref_rows = (
-            out.shape[0]
-            if (out is not None and isinstance(out, torch.Tensor) and out.ndim >= 1)
-            else inp.shape[0]
-        )
-        ref_name = (
-            "out"
-            if (out is not None and isinstance(out, torch.Tensor) and out.ndim >= 1)
-            else "tensor"
-        )
-        if ref_rows % world_size != 0:
-            raise ValueError(
-                f"{ref_name}.shape[0] ({ref_rows}) must be divisible by world_size "
-                f"({world_size}) when output_split_sizes is None"
-            )
-        out_splits = [ref_rows // world_size] * world_size
-    else:
-        out_splits = _validate_splits(
-            output_split_sizes, name="output_split_sizes", world_size=world_size
-        )
-
-    if in_splits[rank] != out_splits[rank]:
-        raise ValueError(
-            f"self split mismatch for rank {rank}: input_split_sizes[{rank}] "
-            f"({in_splits[rank]}) != output_split_sizes[{rank}] ({out_splits[rank]})"
-        )
-    return in_splits, out_splits
-
-
-def all_to_all(
-    tensor: torch.Tensor,
-    mailbox: CollectiveMailbox,
-    *,
-    output_split_sizes: Sequence[int] | None = None,
-    input_split_sizes: Sequence[int] | None = None,
-    out: torch.Tensor | None = None,
-    timeout_ns: int | None = None,
-) -> torch.Tensor:
-    """Exchange dim-0 slices pairwise across all ranks sharing ``mailbox``.
-
-    Supports both equal splits (``input_split_sizes=None`` and
-    ``output_split_sizes=None``, requiring ``tensor.shape[0] % world_size == 0``) and
-    static unequal splits (for MoE expert-parallel dispatch/combine), across all
-    non-complex, non-quantized contiguous strided GPU dtypes with element sizes in
-    ``(1, 2, 4, 8)``.
-
-    Caller contract:
-    - All ranks in a group must either omit both split arguments (equal-split path) or
-      supply at least one split argument (unequal-split path).
-    - When unequal splits are used, every rank participates in the exchange even if its
-      own input or output has zero rows, and all ranks automatically agree on the global
-      chunk count inside chunk 0 with zero extra barriers.
-    - In-place execution (``out is tensor``) is supported only when
-      ``input_split_sizes == output_split_sizes``; otherwise ``out`` must be disjoint
-      from ``tensor``.
-
-    Timeout/poison-latch semantics match :func:`all_reduce`.
-    """
-    mb = _validate_mailbox(mailbox)
-    resolved_timeout = _resolve_timeout_ns(mb, timeout_ns)
-    inp = _validate_tensor_arg(
-        tensor,
-        name="tensor",
-        device=mb.device,
-        supported_dtypes=None,
-    )
-    if inp.ndim < 1:
-        raise ValueError("all_to_all requires tensor with at least 1 dimension")
-
-    is_unequal = input_split_sizes is not None or output_split_sizes is not None
-    in_splits, out_splits = _resolve_all_to_all_splits(
-        inp,
-        out,
-        input_split_sizes=input_split_sizes,
-        output_split_sizes=output_split_sizes,
-        world_size=mb.world_size,
-        rank=mb.rank,
-    )
-
-    out_shape = (sum(out_splits), *inp.shape[1:])
-    is_inplace = False
-    if out is not None:
-        result = _validate_out_arg(
-            out,
-            device=mb.device,
-            expected_shape=out_shape,
-            expected_dtype=inp.dtype,
-        )
-        if in_splits == out_splits:
-            is_inplace = _check_disjoint_or_exact(inp, result)
-        elif _spans_overlap(_storage_byte_span(inp), _storage_byte_span(result)):
-            raise ValueError("out must be disjoint from tensor when input and output splits differ")
-    else:
-        result = torch.empty(out_shape, dtype=inp.dtype, device=inp.device)
-
-    if not is_unequal and inp.numel() == 0:
-        return result
-
-    row_bytes = math.prod(inp.shape[1:]) * inp.element_size()
-    send_bytes = [s * row_bytes for s in in_splits]
-    recv_bytes = [r * row_bytes for r in out_splits]
-
-    launch_all_to_all(
-        inp,
-        result,
-        mb.data_ptrs,
-        mb.flag_ptrs,
-        mb.state,
-        send_bytes=send_bytes,
-        recv_bytes=recv_bytes,
-        is_unequal=is_unequal,
-        is_inplace=is_inplace,
-        rank=mb.rank,
-        world_size=mb.world_size,
-        slot_bytes=mb.specs.slot_bytes,
-        num_slots=mb.specs.num_slots,
-        flag_row_stride=mb.specs.flag_row_stride,
-        max_blocks=mb.specs.max_blocks,
-        is_p2p_push=mb.transport == "p2p_push",
-        timeout_ns=resolved_timeout,
-    )
-    if out is not None and result.numel() > 0:
         torch.autograd.graph.increment_version(result)
     return result
 
