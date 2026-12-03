@@ -5,6 +5,8 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ## [Unreleased]
 
+## [0.9.0rc3] - 2026-12-03
+
 ### Added
 
 - `piper_kernels.collectives`: added pure-Triton GPU-driven low-latency single-node
