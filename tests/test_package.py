@@ -547,10 +547,14 @@ def test_collectives_package_exports_and_lazy_triton_import() -> None:
         "CollectiveMailbox",
         "CollectiveMailboxSpecs",
         "CollectiveTransport",
+        "all_gather",
         "all_reduce",
+        "all_to_all",
         "barrier",
+        "broadcast",
         "collective_capabilities",
         "collective_mailbox_specs",
+        "reduce_scatter",
     ]
     for name in collectives.__all__:
         assert hasattr(collectives, name)

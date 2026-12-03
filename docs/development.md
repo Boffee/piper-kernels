@@ -19,7 +19,7 @@ All package paths below are under [`src/piper_kernels`](../src/piper_kernels):
 | `weights/` | Weight formats, quantization math, packed storage, tensor subclasses, updates, sharding |
 | `linear/`, `conv3d/`, `moe/` | Operators consuming weight formats, references, and backend dispatch |
 | `recurrent/` | Pure-Triton causal depthwise conv1d, Gated DeltaNet, generalized RMSNorm, and decay gates |
-| `collectives/` | GPU-driven pure-Triton low-latency collectives (`all_reduce`, `barrier`) over caller-owned symmetric mailboxes |
+| `collectives/` | GPU-driven pure-Triton low-latency collectives (`all_reduce`, `reduce_scatter`, `all_gather`, `all_to_all`, `broadcast`, `barrier`) over caller-owned symmetric mailboxes |
 | `fusions/` | Fused ConvRot INT8 projection and attention-output kernels backing `projected_attention` |
 | `_residual/`, `_input_activations/` | Shared private residual-add and input-activation contracts |
 | `_triton/`, `attention/kernels/` | Triton target/runtime facts, compiler workarounds, shared GPU primitives |

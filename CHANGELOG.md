@@ -8,15 +8,19 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 ### Added
 
 - `piper_kernels.collectives`: added pure-Triton GPU-driven low-latency collectives
-  (`all_reduce`, `barrier`), symmetric mailbox specs and validated per-rank handle
-  (`collective_mailbox_specs`, `CollectiveMailbox`), and runtime capability probing
-  (`collective_capabilities`) without adding custom operators or runtime FFI. Supports
-  FP32-accumulated SUM across `fp16`/`bf16`/`fp32` for `world_size` 2–8 over both
-  peer-VRAM push (`"p2p_push"`) and mapped pinned host RAM (`"host_mapped"`) mailboxes
-  with automatic multi-chunk streaming, CUDA/HIP Graph-capturable device-side monotonic
-  stepping, and timeout poison-latching. Verified live on dual AMD Radeon RX 9070 XT
-  (`gfx1201`, both `p2p_push` and `host_mapped`, multi-chunk streaming, timeout
-  poison-latching, and multi-replay HIP Graph capture) and offline zero-spill compilation
+  (`all_reduce`, `reduce_scatter`, `all_gather`, `all_to_all`, `broadcast`, `barrier`),
+  symmetric mailbox specs and validated per-rank handle (`collective_mailbox_specs`,
+  `CollectiveMailbox`), and runtime capability probing (`collective_capabilities`)
+  without adding custom operators or runtime FFI. Supports canonical rank-order
+  FP32-accumulated SUM reductions (`fp16`/`bf16`/`fp32`) and byte-level data-movement
+  collectives (arbitrary non-complex strided dtypes with element sizes 1–8 bytes,
+  arbitrary `dim` for `reduce_scatter`/`all_gather`, and both equal and static unequal
+  splits for `all_to_all`) for `world_size` 2–8 over peer-VRAM push (`"p2p_push"`) and
+  mapped pinned host RAM (`"host_mapped"`) mailboxes with automatic multi-chunk
+  streaming, CUDA/HIP Graph-capturable device-side monotonic stepping, and timeout
+  poison-latching. Verified live on dual AMD Radeon RX 9070 XT (`gfx1201`, both
+  `p2p_push` and `host_mapped`, multi-chunk streaming, timeout poison-latching, and
+  mixed-collective multi-replay HIP Graph capture) and offline zero-spill compilation
   (`cuda` `sm75`/`sm80`/`sm120`, `hip` `gfx942`/`gfx1201`); live NVIDIA CUDA, live
   `gfx942`/`gfx1200`, and Windows WDDM remain unexercised locally.
 
