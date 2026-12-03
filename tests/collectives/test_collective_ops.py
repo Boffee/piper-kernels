@@ -35,12 +35,7 @@ from piper_kernels.collectives.reference import (
     broadcast_reference,
     reduce_scatter_reference,
 )
-from piper_kernels.collectives.triton import (
-    all_gather_kernel,
-    all_to_all_kernel,
-    broadcast_kernel,
-    reduce_scatter_kernel,
-)
+from piper_kernels.collectives.triton import all_to_all_kernel
 
 from ._helpers import (
     HIP_ONLY,
@@ -48,6 +43,7 @@ from ._helpers import (
     REQUIRES_MULTI_GPU,
     SUPPORTED_GPUS,
     assert_compiled_zero_spills_and_isa,
+    chunked_collective_ast_source,
     create_same_device_mailboxes,
     multi_gpu_mailboxes,
     run_parallel,
@@ -212,195 +208,147 @@ _OFFLINE_TARGETS = [
 
 
 @pytest.mark.parametrize(
-    ("transport", "world_size", "rank", "poll_n", "is_outer_1", "is_vec16", "dtype_sig", "vec"),
+    ("op_kind", "transport", "world_size", "rank", "poll_n", "ptr_sig", "is_vec16", "extra"),
     [
-        pytest.param("p2p_push", 4, 3, 4, True, True, "*bf16", 8, id="p2p-w4-r3-o1-bf16"),
-        pytest.param("host_mapped", 4, 2, 4, False, True, "*fp32", 4, id="host-w4-r2-o0-fp32"),
-        pytest.param("host_mapped", 8, 7, 8, True, False, "*fp16", 8, id="host-w8-r7-o1-unaligned"),
+        pytest.param(
+            "reduce_scatter",
+            "p2p_push",
+            4,
+            3,
+            4,
+            "*bf16",
+            True,
+            {"block_elems": 1024, "vec_elems": 8, "is_outer_1": True},
+            id="rs-p2p-w4-r3-o1-bf16",
+        ),
+        pytest.param(
+            "reduce_scatter",
+            "host_mapped",
+            4,
+            2,
+            4,
+            "*fp32",
+            True,
+            {"block_elems": 512, "vec_elems": 4, "is_outer_1": False},
+            id="rs-host-w4-r2-o0-fp32",
+        ),
+        pytest.param(
+            "reduce_scatter",
+            "host_mapped",
+            8,
+            7,
+            8,
+            "*fp16",
+            False,
+            {"block_elems": 1024, "vec_elems": 8, "is_outer_1": True},
+            id="rs-host-w8-r7-o1-unaligned",
+        ),
+        pytest.param(
+            "all_gather",
+            "p2p_push",
+            4,
+            3,
+            4,
+            "*i32",
+            True,
+            {"is_outer_1": True, "skip_self_copy": False},
+            id="ag-p2p-w4-r3-o1",
+        ),
+        pytest.param(
+            "all_gather",
+            "host_mapped",
+            4,
+            1,
+            4,
+            "*i32",
+            True,
+            {"is_outer_1": False, "skip_self_copy": False},
+            id="ag-host-w4-r1-o0",
+        ),
+        pytest.param(
+            "all_gather",
+            "p2p_push",
+            2,
+            1,
+            1,
+            "*u8",
+            False,
+            {"is_outer_1": True, "skip_self_copy": True},
+            id="ag-p2p-w2-r1-unaligned-inplace",
+        ),
+        pytest.param(
+            "all_gather",
+            "host_mapped",
+            2,
+            1,
+            1,
+            "*u8",
+            False,
+            {"is_outer_1": False, "skip_self_copy": False},
+            id="ag-host-w2-r1-o0-unaligned",
+        ),
+        pytest.param(
+            "broadcast",
+            "p2p_push",
+            4,
+            0,
+            4,
+            "*i32",
+            True,
+            {"src_rank": 0, "is_inplace": True},
+            id="bc-p2p-w4-src-inplace",
+        ),
+        pytest.param(
+            "broadcast",
+            "host_mapped",
+            4,
+            2,
+            4,
+            "*i32",
+            True,
+            {"src_rank": 0, "is_inplace": False},
+            id="bc-host-w4-recv",
+        ),
+        pytest.param(
+            "broadcast",
+            "host_mapped",
+            2,
+            0,
+            1,
+            "*u8",
+            False,
+            {"src_rank": 1, "is_inplace": False},
+            id="bc-host-w2-unaligned",
+        ),
     ],
 )
 @pytest.mark.parametrize("target", _OFFLINE_TARGETS, ids=lambda t: f"{t.backend}-{t.arch}")
-def test_reduce_scatter_kernel_compiles_zero_spills(
+def test_chunked_collective_kernel_compiles_zero_spills(
     target: GPUTarget,
+    op_kind: str,
     transport: CollectiveTransport,
     world_size: int,
     rank: int,
     poll_n: int,
-    is_outer_1: bool,
+    ptr_sig: str,
     is_vec16: bool,
-    dtype_sig: str,
-    vec: int,
+    extra: dict[str, object],
 ) -> None:
-    sig = {
-        "in_ptr": dtype_sig,
-        "out_ptr": dtype_sig,
-        "data_ptrs_ptr": "*i64",
-        "flag_ptrs_ptr": "*i64",
-        "state_ptr": "*i64",
-        "shard_units": "i32",
-        "inner_elems": "i32",
-        "slot_units": "i32",
-        "sub_slot_units": "i32",
-        "num_chunks": "i32",
-        "num_blocks": "i32",
-        "timeout_ns": "i64",
-        "rank": "constexpr",
-        "world_size": "constexpr",
-        "poll_n": "constexpr",
-        "num_slots": "constexpr",
-        "flag_row_stride": "constexpr",
-        "block_elems": "constexpr",
-        "vec_elems": "constexpr",
-        "is_p2p_push": "constexpr",
-        "is_vec16": "constexpr",
-        "is_outer_1": "constexpr",
-        "single_block": "constexpr",
-    }
-    constexprs: dict[str, object] = {
-        "rank": rank,
-        "world_size": world_size,
-        "poll_n": poll_n,
-        "num_slots": 2,
-        "flag_row_stride": 16,
-        "block_elems": 128 * vec,
-        "vec_elems": vec,
-        "is_p2p_push": transport == "p2p_push",
-        "is_vec16": is_vec16,
-        "is_outer_1": is_outer_1,
-        "single_block": False,
-    }
-    attrs = {(i,): [["tt.divisibility", 16]] for i in range(5)}
-    source = ASTSource(reduce_scatter_kernel, sig, constexprs=constexprs, attrs=attrs)
-    assert_compiled_zero_spills_and_isa(source, target, num_warps=4, expect_vec16=is_vec16)
-
-
-@pytest.mark.parametrize(
-    ("transport", "world_size", "rank", "poll_n", "is_outer_1", "is_vec16", "skip_self"),
-    [
-        pytest.param("p2p_push", 4, 3, 4, True, True, False, id="p2p-w4-r3-o1"),
-        pytest.param("host_mapped", 4, 1, 4, False, True, False, id="host-w4-r1-o0"),
-        pytest.param("p2p_push", 2, 1, 1, True, False, True, id="p2p-w2-r1-unaligned-inplace"),
-        pytest.param("host_mapped", 2, 1, 1, False, False, False, id="host-w2-r1-o0-unaligned"),
-    ],
-)
-@pytest.mark.parametrize("target", _OFFLINE_TARGETS, ids=lambda t: f"{t.backend}-{t.arch}")
-def test_all_gather_kernel_compiles_zero_spills(
-    target: GPUTarget,
-    transport: CollectiveTransport,
-    world_size: int,
-    rank: int,
-    poll_n: int,
-    is_outer_1: bool,
-    is_vec16: bool,
-    skip_self: bool,
-) -> None:
-    ptr_sig = "*i32" if is_vec16 else "*u8"
-    sig = {
-        "in_ptr": ptr_sig,
-        "out_ptr": ptr_sig,
-        "data_ptrs_ptr": "*i64",
-        "flag_ptrs_ptr": "*i64",
-        "state_ptr": "*i64",
-        "shard_units": "i32",
-        "inner_bytes": "i32",
-        "slot_units": "i32",
-        "num_chunks": "i32",
-        "num_blocks": "i32",
-        "timeout_ns": "i64",
-        "rank": "constexpr",
-        "world_size": "constexpr",
-        "poll_n": "constexpr",
-        "num_slots": "constexpr",
-        "flag_row_stride": "constexpr",
-        "block_elems": "constexpr",
-        "vec_elems": "constexpr",
-        "is_p2p_push": "constexpr",
-        "is_vec16": "constexpr",
-        "is_outer_1": "constexpr",
-        "use_i64_strided": "constexpr",
-        "skip_self_copy": "constexpr",
-        "single_block": "constexpr",
-    }
-    constexprs: dict[str, object] = {
-        "rank": rank,
-        "world_size": world_size,
-        "poll_n": poll_n,
-        "num_slots": 2,
-        "flag_row_stride": 16,
-        "block_elems": 512,
-        "vec_elems": 4 if is_vec16 else 1,
-        "is_p2p_push": transport == "p2p_push",
-        "is_vec16": is_vec16,
-        "is_outer_1": is_outer_1,
-        "use_i64_strided": False,
-        "skip_self_copy": skip_self,
-        "single_block": False,
-    }
-    attrs = {(i,): [["tt.divisibility", 16]] for i in range(5)}
-    source = ASTSource(all_gather_kernel, sig, constexprs=constexprs, attrs=attrs)
-    assert_compiled_zero_spills_and_isa(source, target, num_warps=4, expect_vec16=is_vec16)
-
-
-@pytest.mark.parametrize(
-    ("transport", "world_size", "rank", "src_rank", "poll_n", "is_vec16", "is_inplace"),
-    [
-        pytest.param("p2p_push", 4, 0, 0, 4, True, True, id="p2p-w4-src-inplace"),
-        pytest.param("host_mapped", 4, 2, 0, 4, True, False, id="host-w4-recv"),
-        pytest.param("host_mapped", 2, 0, 1, 1, False, False, id="host-w2-unaligned"),
-    ],
-)
-@pytest.mark.parametrize("target", _OFFLINE_TARGETS, ids=lambda t: f"{t.backend}-{t.arch}")
-def test_broadcast_kernel_compiles_zero_spills(
-    target: GPUTarget,
-    transport: CollectiveTransport,
-    world_size: int,
-    rank: int,
-    src_rank: int,
-    poll_n: int,
-    is_vec16: bool,
-    is_inplace: bool,
-) -> None:
-    ptr_sig = "*i32" if is_vec16 else "*u8"
-    sig = {
-        "in_ptr": ptr_sig,
-        "out_ptr": ptr_sig,
-        "data_ptrs_ptr": "*i64",
-        "flag_ptrs_ptr": "*i64",
-        "state_ptr": "*i64",
-        "n_units": "i32",
-        "slot_units": "i32",
-        "num_chunks": "i32",
-        "num_blocks": "i32",
-        "timeout_ns": "i64",
-        "rank": "constexpr",
-        "src_rank": "constexpr",
-        "world_size": "constexpr",
-        "poll_n": "constexpr",
-        "num_slots": "constexpr",
-        "flag_row_stride": "constexpr",
-        "block_elems": "constexpr",
-        "vec_elems": "constexpr",
-        "is_p2p_push": "constexpr",
-        "is_vec16": "constexpr",
-        "is_inplace": "constexpr",
-        "single_block": "constexpr",
-    }
-    constexprs: dict[str, object] = {
-        "rank": rank,
-        "src_rank": src_rank,
-        "world_size": world_size,
-        "poll_n": poll_n,
-        "num_slots": 2,
-        "flag_row_stride": 16,
-        "block_elems": 512,
-        "vec_elems": 4 if is_vec16 else 1,
-        "is_p2p_push": transport == "p2p_push",
-        "is_vec16": is_vec16,
-        "is_inplace": is_inplace,
-        "single_block": False,
-    }
-    attrs = {(i,): [["tt.divisibility", 16]] for i in range(5)}
-    source = ASTSource(broadcast_kernel, sig, constexprs=constexprs, attrs=attrs)
+    overrides = dict(extra)
+    block_elems = int(overrides.pop("block_elems", 512))  # type: ignore[arg-type]
+    vec_elems = int(overrides.pop("vec_elems", 4 if is_vec16 else 1))  # type: ignore[arg-type]
+    source = chunked_collective_ast_source(
+        op_kind=op_kind,
+        ptr_sig=ptr_sig,
+        transport=transport,
+        world_size=world_size,
+        rank=rank,
+        poll_n=poll_n,
+        block_elems=block_elems,
+        vec_elems=vec_elems,
+        is_vec16=is_vec16,
+        **overrides,
+    )
     assert_compiled_zero_spills_and_isa(source, target, num_warps=4, expect_vec16=is_vec16)
 
 
@@ -920,78 +868,81 @@ def test_byte_copy_collectives_mixed_rank_alignment_multi_cta(
 
 @pytest.mark.gpu
 @REQUIRES_GPU
-@pytest.mark.parametrize(
-    "op_case",
-    ["broadcast", "all_gather_o1", "all_gather_strided", "all_to_all_equal", "all_to_all_unequal"],
-)
-def test_byte_copy_collectives_cta_tile_ownership_matches_aligned(op_case: str) -> None:
-    """Releasing only CTA 0's peer flag must populate identical 2048B tiles across alignments."""
+@pytest.mark.parametrize("transport", ["p2p_push", "host_mapped"])
+def test_byte_copy_collectives_singleton_non_unit_stride(
+    transport: CollectiveTransport,
+) -> None:
+    """Contiguous singleton views with stride > 1 must work without copying caller-owned out."""
     device = torch.device("cuda", SUPPORTED_GPUS[0])
-    mailboxes, data_bufs, flag_bufs, states = create_same_device_mailboxes(
-        device, 2, transport="p2p_push", slot_bytes=8192, num_slots=2, max_blocks=4, timeout_ns=0
+    mailboxes, _db, _fb, states = create_same_device_mailboxes(
+        device, 2, transport=transport, slot_bytes=4096, num_slots=2, max_blocks=2
     )
-    payload_u8 = (
-        torch.arange(1, 8193, dtype=torch.int64, device=device).remainder(251).to(torch.uint8)
+    streams = [torch.cuda.Stream(device=device) for _ in range(2)]
+
+    def _run_pair(fn: Callable[[int], torch.Tensor]) -> list[torch.Tensor]:
+        outs: list[torch.Tensor | None] = [None, None]
+
+        def _worker(r: int) -> None:
+            with torch.cuda.device(device), torch.cuda.stream(streams[r]), torch.no_grad():
+                outs[r] = fn(r)
+            streams[r].synchronize()
+
+        run_parallel(_worker, 2)
+        results: list[torch.Tensor] = []
+        for r in range(2):
+            assert int(mailboxes[r].status.item()) == 0
+            out_r = outs[r]
+            assert out_r is not None
+            results.append(out_r)
+        return results
+
+    # 1-element slice with stride 2 (still reports is_contiguous() == True).
+    src_backings = [
+        torch.tensor([11.5, -1.0], device=device),
+        torch.tensor([23.25, -2.0], device=device),
+    ]
+    singletons = [b[::2] for b in src_backings]
+    assert all(s.is_contiguous() and s.stride() == (2,) for s in singletons)
+
+    # 1. all_gather with singleton non-unit-stride inputs.
+    ag_outs = _run_pair(lambda r: all_gather(singletons[r], mailboxes[r], dim=0))
+    exp_ag = all_gather_reference(singletons, dim=0)
+    for out_r in ag_outs:
+        assert torch.equal(out_r, exp_ag)
+
+    # 2. broadcast with singleton input and caller-owned singleton non-unit-stride out (must alias).
+    bc_backings = [torch.tensor([99.0, 77.0], device=device) for _ in range(2)]
+    bc_out_views = [b[::2] for b in bc_backings]
+    bc_outs = _run_pair(
+        lambda r: broadcast(singletons[r], mailboxes[r], src=1, out=bc_out_views[r])
     )
-    sentinel = 0xFF
-    is_unequal = op_case == "all_to_all_unequal"
-    peer_bytes = 8176 if is_unequal else 8192
-    expected_mask = torch.zeros(peer_bytes, dtype=torch.bool, device=device)
-    expected_mask[:2048] = True
+    exp_bc = broadcast_reference(singletons, src=1)
+    for r in range(2):
+        assert bc_outs[r].data_ptr() == bc_out_views[r].data_ptr()
+        assert torch.equal(bc_outs[r], exp_bc)
+        assert float(bc_backings[r][0].item()) == float(exp_bc[0].item())
+        assert float(bc_backings[r][1].item()) == 77.0
 
-    def _sentinel_buf(shape: tuple[int, ...], dtype: torch.dtype, misaligned: bool) -> torch.Tensor:
-        buf = torch.zeros(shape, dtype=dtype, device=device)
-        buf.view(torch.uint8).fill_(sentinel)
-        return _misaligned_view(buf) if misaligned else buf
-
-    for unaligned in (False, True):
-        states[1].zero_()
-        for fb in flag_bufs:
-            fb.zero_()
-        slot_lane = data_bufs[1].view(2, 2, 8192)[1, 0]
-        if is_unequal:
-            slot_lane.zero_()
-            slot_lane[:8].view(torch.int64).fill_(1)
-            slot_lane[16:].copy_(payload_u8[:8176])
-        else:
-            slot_lane.copy_(payload_u8)
-        # Release only peer CTA 0 for step=1 (slot=1); CTAs 1..3 immediately time out.
-        flag_bufs[1][1, 0, 0] = 1
-
-        with torch.inference_mode():
-            if op_case == "broadcast":
-                out = _sentinel_buf((4096,), torch.bfloat16, unaligned)
-                broadcast(torch.zeros_like(out), mailboxes[1], src=0, out=out)
-                peer_view = out
-            elif op_case in ("all_gather_o1", "all_gather_strided"):
-                dim, shape = (0, (1, 4096)) if op_case == "all_gather_o1" else (-1, (4, 1024))
-                out_shape = (2, 4096) if dim == 0 else (4, 2048)
-                inp = _sentinel_buf(shape, torch.bfloat16, unaligned)
-                out = _sentinel_buf(out_shape, torch.bfloat16, unaligned)
-                all_gather(inp, mailboxes[1], dim=dim, out=out)
-                peer_view = out[:1] if dim == 0 else out[:, :1024].contiguous()
-            elif op_case == "all_to_all_equal":
-                inp = _sentinel_buf((2, 4096), torch.bfloat16, unaligned)
-                out = _sentinel_buf((2, 4096), torch.bfloat16, unaligned)
-                all_to_all(inp, mailboxes[1], out=out)
-                peer_view = out[0]
-            else:
-                # 16B self-split (2 * int64 -> is_vec16=True) vs 8B self-split (is_vec16=False).
-                self_rows = 1 if unaligned else 2
-                inp = torch.zeros((self_rows, 1), dtype=torch.int64, device=device)
-                out = _sentinel_buf((1022 + self_rows, 1), torch.int64, False)
-                all_to_all(
-                    inp,
-                    mailboxes[1],
-                    input_split_sizes=[0, self_rows],
-                    output_split_sizes=[1022, self_rows],
-                    out=out,
-                )
-                peer_view = out[:1022]
-
-        torch.cuda.synchronize(device)
-        written = peer_view.view(torch.uint8).reshape(-1) != sentinel
-        assert torch.equal(written, expected_mask)
+    # 3. all_to_all unequal with singleton non-unit-stride input and caller-owned singleton out.
+    in_splits = [[0, 1], [1, 0]]
+    out_splits = [[0, 1], [1, 0]]
+    a2a_backings = [torch.tensor([-5.0, 88.0], device=device) for _ in range(2)]
+    a2a_out_views = [b[::2] for b in a2a_backings]
+    a2a_outs = _run_pair(
+        lambda r: all_to_all(
+            singletons[r],
+            mailboxes[r],
+            input_split_sizes=in_splits[r],
+            output_split_sizes=out_splits[r],
+            out=a2a_out_views[r],
+        )
+    )
+    exp_a2a = all_to_all_reference(singletons, input_split_sizes=in_splits)
+    for r in range(2):
+        assert a2a_outs[r].data_ptr() == a2a_out_views[r].data_ptr()
+        assert torch.equal(a2a_outs[r], exp_a2a[r])
+        assert float(a2a_backings[r][1].item()) == 88.0
+    assert int(states[0][0].item()) == int(states[1][0].item())
 
 
 @pytest.mark.gpu

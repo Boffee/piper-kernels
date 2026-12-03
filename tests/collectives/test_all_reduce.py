@@ -25,7 +25,7 @@ from piper_kernels.collectives import (
     collective_mailbox_specs,
 )
 from piper_kernels.collectives.reference import all_reduce_reference
-from piper_kernels.collectives.triton import all_reduce_kernel, barrier_kernel
+from piper_kernels.collectives.triton import barrier_kernel
 
 from ._helpers import (
     HIP_ONLY,
@@ -33,6 +33,7 @@ from ._helpers import (
     REQUIRES_MULTI_GPU,
     SUPPORTED_GPUS,
     assert_compiled_zero_spills_and_isa,
+    chunked_collective_ast_source,
     create_same_device_mailboxes,
     multi_gpu_mailboxes,
     run_parallel,
@@ -357,44 +358,19 @@ def test_all_reduce_kernel_compiles_zero_spills_and_vectorized(
     dtype_sig: str,
     vec_elems: int,
 ) -> None:
-    sig = {
-        "in_ptr": dtype_sig,
-        "out_ptr": dtype_sig,
-        "data_ptrs_ptr": "*i64",
-        "flag_ptrs_ptr": "*i64",
-        "state_ptr": "*i64",
-        "n_units": "i32",
-        "slot_units": "i32",
-        "num_chunks": "i32",
-        "num_blocks": "i32",
-        "timeout_ns": "i64",
-        "rank": "constexpr",
-        "world_size": "constexpr",
-        "poll_n": "constexpr",
-        "num_slots": "constexpr",
-        "flag_row_stride": "constexpr",
-        "block_elems": "constexpr",
-        "vec_elems": "constexpr",
-        "is_p2p_push": "constexpr",
-        "is_vec16": "constexpr",
-        "is_single_tile": "constexpr",
-        "single_block": "constexpr",
-    }
-    constexprs: dict[str, object] = {
-        "rank": rank,
-        "world_size": world_size,
-        "poll_n": poll_n,
-        "num_slots": num_slots,
-        "flag_row_stride": 16,
-        "block_elems": 128 * vec_elems,
-        "vec_elems": vec_elems,
-        "is_p2p_push": transport == "p2p_push",
-        "is_vec16": is_vec16,
-        "is_single_tile": single_tile,
-        "single_block": False,
-    }
-    attrs = {(i,): [["tt.divisibility", 16]] for i in range(5)}
-    source = ASTSource(all_reduce_kernel, sig, constexprs=constexprs, attrs=attrs)
+    source = chunked_collective_ast_source(
+        op_kind="all_reduce",
+        ptr_sig=dtype_sig,
+        transport=transport,
+        world_size=world_size,
+        rank=rank,
+        poll_n=poll_n,
+        num_slots=num_slots,
+        block_elems=128 * vec_elems,
+        vec_elems=vec_elems,
+        is_vec16=is_vec16,
+        is_single_tile=single_tile,
+    )
     assert_compiled_zero_spills_and_isa(source, target, num_warps=4, expect_vec16=is_vec16)
 
 

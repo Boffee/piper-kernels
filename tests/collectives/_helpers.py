@@ -23,6 +23,7 @@ from piper_kernels.collectives import (
     collective_capabilities,
     collective_mailbox_specs,
 )
+from piper_kernels.collectives.triton import chunked_collective_kernel
 
 HIP_ONLY = pytest.mark.skipif(sys.platform != "linux", reason="HIP compiler is Linux-only")
 
@@ -70,6 +71,75 @@ def run_parallel(worker: Callable[[int], None], world_size: int) -> None:
     for t in threads:
         t.join()
     assert not errors, errors
+
+
+def chunked_collective_ast_source(
+    *,
+    op_kind: str,
+    ptr_sig: str,
+    transport: CollectiveTransport,
+    world_size: int,
+    rank: int,
+    poll_n: int,
+    block_elems: int,
+    vec_elems: int,
+    is_vec16: bool,
+    **overrides: object,
+) -> ASTSource:
+    """Build an ``ASTSource`` for ``chunked_collective_kernel`` offline compilation."""
+    sig = {
+        "in_ptr": ptr_sig,
+        "out_ptr": ptr_sig,
+        "data_ptrs_ptr": "*i64",
+        "flag_ptrs_ptr": "*i64",
+        "state_ptr": "*i64",
+        "total_units": "i32",
+        "inner_elems": "i32",
+        "slot_units": "i32",
+        "chunk_cap_units": "i32",
+        "num_chunks": "i32",
+        "num_blocks": "i32",
+        "timeout_ns": "i64",
+        "op_kind": "constexpr",
+        "rank": "constexpr",
+        "world_size": "constexpr",
+        "poll_n": "constexpr",
+        "num_slots": "constexpr",
+        "flag_row_stride": "constexpr",
+        "block_elems": "constexpr",
+        "vec_elems": "constexpr",
+        "is_p2p_push": "constexpr",
+        "is_vec16": "constexpr",
+        "single_block": "constexpr",
+        "src_rank": "constexpr",
+        "is_outer_1": "constexpr",
+        "use_i64_strided": "constexpr",
+        "skip_self_copy": "constexpr",
+        "is_inplace": "constexpr",
+        "is_single_tile": "constexpr",
+    }
+    constexprs: dict[str, object] = {
+        "op_kind": op_kind,
+        "rank": rank,
+        "world_size": world_size,
+        "poll_n": poll_n,
+        "num_slots": 2,
+        "flag_row_stride": 16,
+        "block_elems": block_elems,
+        "vec_elems": vec_elems,
+        "is_p2p_push": transport == "p2p_push",
+        "is_vec16": is_vec16,
+        "single_block": False,
+        "src_rank": 0,
+        "is_outer_1": True,
+        "use_i64_strided": False,
+        "skip_self_copy": False,
+        "is_inplace": False,
+        "is_single_tile": False,
+        **overrides,
+    }
+    attrs = {(i,): [["tt.divisibility", 16]] for i in range(5)}
+    return ASTSource(chunked_collective_kernel, sig, constexprs=constexprs, attrs=attrs)
 
 
 def assert_compiled_zero_spills_and_isa(
