@@ -7,6 +7,19 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Added
 
+- `piper_kernels.collectives`: added pure-Triton GPU-driven low-latency collectives
+  (`all_reduce`, `barrier`), symmetric mailbox specs and validated per-rank handle
+  (`collective_mailbox_specs`, `CollectiveMailbox`), and runtime capability probing
+  (`collective_capabilities`) without adding custom operators or runtime FFI. Supports
+  FP32-accumulated SUM across `fp16`/`bf16`/`fp32` for `world_size` 2–8 over both
+  peer-VRAM push (`"p2p_push"`) and mapped pinned host RAM (`"host_mapped"`) mailboxes
+  with automatic multi-chunk streaming, CUDA/HIP Graph-capturable device-side monotonic
+  stepping, and timeout poison-latching. Verified live on dual AMD Radeon RX 9070 XT
+  (`gfx1201`, both `p2p_push` and `host_mapped`, multi-chunk streaming, timeout
+  poison-latching, and multi-replay HIP Graph capture) and offline zero-spill compilation
+  (`cuda` `sm75`/`sm80`/`sm120`, `hip` `gfx942`/`gfx1201`); live NVIDIA CUDA, live
+  `gfx942`/`gfx1200`, and Windows WDDM remain unexercised locally.
+
 - `piper_kernels.attention`: added unified direct `projected_attention(input, q_weight, k_weight, v_weight, o_weight, *, head_dim, ...)` operator (also re-exported from root `piper_kernels`) covering dense (self/cross, MHA/GQA, causal, sliding-window) and `SparsePiperAttention` (with `block_lengths`, `force_tile_ids`/`force_tile_counts`, and materialized or fused `coarse_gate_weight` coarse residual) stateless attention blocks without adding custom operators or requiring FX graph pattern matching. Supports dense floating-point weights (with autograd when `sparse=None` and `out=None`), `ConvRotInt8Tensor`, `ConvRotTrellisTensor`, mixed weight combinations, optional per-head Q/K RMSNorm and split-half RoPE (full or partial `rotary_dim`), `prepared_input` reuse, explicit DiT VRAM controls (`chunk_rows`, `head_slices`), and `ffn`-style residual updates (`residual`, `residual_gate`, `residual_gate_indices`, `out=residual` in-place). Eligible `ConvRotInt8Tensor` blocks dispatch directly to fused direct-to-INT8 Q/K/V projection, bounded query-window attention-to-output projection, head-sliced K/V projection, and fused residual epilogues eagerly and under `torch.compile(fullgraph=True, dynamic=True)`. Verified live on NVIDIA GeForce RTX 5090 (`sm120`, including parity against the existing FX-compiled dense and sparse paths), CPU/`meta`, and architecture checks; live NVIDIA SM8x, AMD ROCm, multi-GPU, and Windows remain unexercised locally.
 
 - `piper_kernels.recurrent` & `piper_kernels.linear` / `piper_kernels.moe`: added optional

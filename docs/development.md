@@ -19,6 +19,7 @@ All package paths below are under [`src/piper_kernels`](../src/piper_kernels):
 | `weights/` | Weight formats, quantization math, packed storage, tensor subclasses, updates, sharding |
 | `linear/`, `conv3d/`, `moe/` | Operators consuming weight formats, references, and backend dispatch |
 | `recurrent/` | Pure-Triton causal depthwise conv1d, Gated DeltaNet, generalized RMSNorm, and decay gates |
+| `collectives/` | GPU-driven pure-Triton low-latency collectives (`all_reduce`, `barrier`) over caller-owned symmetric mailboxes |
 | `fusions/` | Composed operations and compiler rewrites sharing preparation or intermediates |
 | `compiler.py`, `_residual/`, `_input_activations/`, `_inductor_options.py` | Shared FX schema API, private contracts, and compiler options |
 | `_triton/`, `attention/kernels/` | Triton target/runtime facts, compiler workarounds, shared GPU primitives |
