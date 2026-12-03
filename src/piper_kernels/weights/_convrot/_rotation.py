@@ -6,6 +6,9 @@ from functools import cache
 import torch
 from torch._guards import detect_fake_mode
 
+from piper_kernels._triton import runtime
+from piper_kernels.weights._convrot.triton import rotate_input
+
 SUPPORTED_GROUP_SIZES = (16, 64, 256)
 
 
@@ -58,7 +61,7 @@ def _build_hadamard(
 
 
 def _rotate_groups_butterfly(value: torch.Tensor, group_size: int) -> torch.Tensor:
-    """Apply factorized H4 butterfly stages on CPU without materializing a dense matrix."""
+    """Apply factorized H4 butterfly stages without materializing a dense matrix."""
     features = value.shape[-1]
     compute = value.float() if value.dtype in (torch.float16, torch.bfloat16) else value
     rotated = compute.reshape(math.prod(value.shape[:-1]), features // group_size, group_size)
@@ -91,8 +94,17 @@ def rotate_groups(value: torch.Tensor, group_size: int) -> torch.Tensor:
         raise ValueError(
             f"ConvRot feature dimension {features} is not divisible by group size {group_size}"
         )
-    if value.device.type == "cpu":
-        return _rotate_groups_butterfly(value, group_size)
-    matrix = build_hadamard(group_size, value.device, value.dtype)
-    grouped = value.reshape(-1, features // group_size, group_size)
-    return torch.matmul(grouped, matrix).reshape(value.shape)
+    if (
+        value.device.type == "cuda"
+        and value.dtype is torch.float32
+        and value.numel() > 0
+        and not value.requires_grad
+        and not torch.compiler.is_compiling()
+        and detect_fake_mode() is None
+        and runtime.supports_device(value.device)
+    ):
+        flat = value.reshape(-1, features).resolve_neg().contiguous()
+        rotated = torch.empty_like(flat)
+        rotate_input(flat, rotated, group_size, num_warps=4)
+        return rotated.reshape(value.shape)
+    return _rotate_groups_butterfly(value, group_size)

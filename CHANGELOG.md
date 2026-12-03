@@ -313,6 +313,12 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Fixed
 
+- `piper_kernels.weights`: routed GPU ConvRot Hadamard rotation through the factorized H4
+  butterfly (Triton `rotate_input` for eager FP32 on supported GPUs, portable H4 butterfly
+  for `torch.compile`, autograd, and other dtypes) instead of dense `torch.matmul`,
+  eliminating batch-size-dependent cuBLAS FP32 rounding drift so `F.embedding` matches
+  `dequantize()[ids]` bit-exact on both `ConvRotInt8Tensor` and `ConvRotTrellisTensor`.
+
 - `piper_kernels.linear`: replaced `__mro__` iteration in lazy weight-type checks with
   `sys.modules.get` + `isinstance`, fixing `torch.compile(fullgraph=True)` graph breaks
   (`missing tp_iter`) when passing dense `nn.Parameter` weights to `prepare_linear_input`,

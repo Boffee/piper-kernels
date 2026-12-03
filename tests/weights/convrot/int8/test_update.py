@@ -344,6 +344,7 @@ def test_updates_preserve_storage_and_replay(monkeypatch, device, operation, fal
     update = torch.randn(17, width * 2, device=device, dtype=dtype)[:, ::2]
     left = torch.randn(17, 3, device=device, dtype=dtype)
     right = torch.randn(3, width * 2, device=device, dtype=dtype)[:, ::2]
+    launched.clear()
     if operation == "add":
         weight.add_(update, beta=0.5, alpha=0.25, rounding_seed=seed)
         replay.add_(update, beta=0.5, alpha=0.25, rounding_seed=seed)
@@ -352,6 +353,7 @@ def test_updates_preserve_storage_and_replay(monkeypatch, device, operation, fal
         weight.addmm_(left, right, beta=0.5, alpha=0.25, rounding_seed=seed)
         replay.addmm_(left, right, beta=0.5, alpha=0.25, rounding_seed=seed)
         expected = 0.5 * before + 0.25 * (left.float() @ right.float())
+    update_kernels = [name for name in launched if name != "rotate_groups_kernel"]
     actual = weight.dequantize(torch.float32)
     relative_rms = (actual - expected).square().mean().sqrt() / expected.square().mean().sqrt()
     assert relative_rms.item() < 0.04
@@ -361,7 +363,7 @@ def test_updates_preserve_storage_and_replay(monkeypatch, device, operation, fal
     assert torch.equal(weight.qdata, replay.qdata)
     assert torch.equal(weight.scale, replay.scale)
     if device == "cuda":
-        assert bool(launched) is (not fallback)
+        assert bool(update_kernels) is (not fallback)
 
 
 @pytest.mark.gpu

@@ -1148,7 +1148,7 @@ def test_mixed_collectives_two_physical_gpus_and_graph_replay(
                     graphs[r].replay()
                 streams[r].synchronize()
 
-            run_parallel(_replay, 2)
+            run_parallel(_replay, 2, preload=False)
 
             if step in (0, 14, 29):
                 _assert_mixed_outputs(
