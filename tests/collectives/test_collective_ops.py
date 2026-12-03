@@ -8,6 +8,7 @@ collective operators sharing one ``CollectiveMailbox``.
 from __future__ import annotations
 
 import threading
+from collections.abc import Callable
 
 import pytest
 import torch
@@ -279,6 +280,7 @@ def test_reduce_scatter_kernel_compiles_zero_spills(
         pytest.param("p2p_push", 4, 3, 4, True, True, False, id="p2p-w4-r3-o1"),
         pytest.param("host_mapped", 4, 1, 4, False, True, False, id="host-w4-r1-o0"),
         pytest.param("p2p_push", 2, 1, 1, True, False, True, id="p2p-w2-r1-unaligned-inplace"),
+        pytest.param("host_mapped", 2, 1, 1, False, False, False, id="host-w2-r1-o0-unaligned"),
     ],
 )
 @pytest.mark.parametrize("target", _OFFLINE_TARGETS, ids=lambda t: f"{t.backend}-{t.arch}")
@@ -810,6 +812,186 @@ def test_all_to_all_equal_and_unequal_matches_reference(
             assert out_r is not None
             assert torch.equal(out_r, expected_uneq[r])
         assert all(int(s[0].item()) == int(states[0][0].item()) for s in states)
+
+
+def _misaligned_view(tensor: torch.Tensor) -> torch.Tensor:
+    """Return a contiguous copy shifted by one element so ``data_ptr() % 16 != 0``."""
+    backing = torch.empty(tensor.numel() + 1, dtype=tensor.dtype, device=tensor.device)
+    view = backing[1 : 1 + tensor.numel()].view(tensor.shape)
+    view.copy_(tensor)
+    assert view.data_ptr() % 16 != 0
+    return view
+
+
+@pytest.mark.gpu
+@REQUIRES_GPU
+@pytest.mark.parametrize("transport", ["p2p_push", "host_mapped"])
+def test_byte_copy_collectives_mixed_rank_alignment_multi_cta(
+    transport: CollectiveTransport,
+) -> None:
+    """Mixed aligned (``*i32``) and unaligned (``*u8``) ranks must share 2048B CTA ownership."""
+    device = torch.device("cuda", SUPPORTED_GPUS[0])
+    # slot_bytes=16384 and max_blocks=4 force multi-CTA grids (num_blocks=4) on >= 8 KiB payloads.
+    mailboxes, _db, _fb, states = create_same_device_mailboxes(
+        device, 2, transport=transport, slot_bytes=16384, num_slots=2, max_blocks=4
+    )
+    streams = [torch.cuda.Stream(device=device) for _ in range(2)]
+
+    def _run_pair(fn: Callable[[int], torch.Tensor], expected: list[torch.Tensor]) -> None:
+        outs: list[torch.Tensor | None] = [None, None]
+
+        def _worker(r: int) -> None:
+            with torch.cuda.device(device), torch.cuda.stream(streams[r]), torch.inference_mode():
+                outs[r] = fn(r)
+            streams[r].synchronize()
+
+        run_parallel(_worker, 2)
+        for r in range(2):
+            assert int(mailboxes[r].status.item()) == 0
+            out_r = outs[r]
+            assert out_r is not None
+            assert torch.equal(out_r, expected[r])
+
+    # 1. all_gather outer=1 and outer>1: rank 0 aligned (is_vec16=True), rank 1 misaligned (False).
+    #    40 KiB/rank (> 2 * slot_bytes) exercises both multi-CTA tiles and ring-slot wraparound.
+    for shape, dim, seed in [((1, 20480), 0, 8100), ((4, 5120), -1, 8110)]:
+        ag_inputs = [
+            _sample_tensor(shape, torch.bfloat16, device, seed),
+            _misaligned_view(_sample_tensor(shape, torch.bfloat16, device, seed + 1)),
+        ]
+        exp_ag = all_gather_reference(ag_inputs, dim=dim)
+        _run_pair(
+            lambda r, xs=ag_inputs, d=dim: all_gather(xs[r], mailboxes[r], dim=d), [exp_ag] * 2
+        )
+
+    # 2. broadcast both directions: aligned->misaligned and misaligned->aligned (40 KiB, 4 CTAs).
+    for src_rank in (0, 1):
+        bc_inputs = [
+            _sample_tensor((20480,), torch.bfloat16, device, 8200 + src_rank * 2),
+            _misaligned_view(_sample_tensor((20480,), torch.bfloat16, device, 8201 + src_rank * 2)),
+        ]
+        exp_bc = broadcast_reference(bc_inputs, src=src_rank)
+        _run_pair(
+            lambda r, xs=bc_inputs, s=src_rank: broadcast(xs[r], mailboxes[r], src=s),
+            [exp_bc] * 2,
+        )
+
+    # 3. all_to_all equal splits: rank 0 aligned (40 KiB/peer), rank 1 misaligned.
+    eq_inputs = [
+        _sample_tensor((2, 20480), torch.bfloat16, device, 8300),
+        _misaligned_view(_sample_tensor((2, 20480), torch.bfloat16, device, 8301)),
+    ]
+    _run_pair(lambda r: all_to_all(eq_inputs[r], mailboxes[r]), all_to_all_reference(eq_inputs))
+
+    # 4. all_to_all unequal with aligned pointers where rank 0 has all 16B-aligned splits
+    #    (is_vec16=True) while rank 1 has an 8B self-split (is_vec16=False) and 40 KiB exchange.
+    uneq_splits = [[2, 5120], [5120, 1]]
+    uneq_inputs = [
+        _sample_tensor((sum(uneq_splits[r]), 1), torch.int64, device, 8400 + r) for r in range(2)
+    ]
+    _run_pair(
+        lambda r: all_to_all(
+            uneq_inputs[r],
+            mailboxes[r],
+            input_split_sizes=uneq_splits[r],
+            output_split_sizes=uneq_splits[r],
+        ),
+        all_to_all_reference(uneq_inputs, input_split_sizes=uneq_splits),
+    )
+
+    # 5. all_to_all unequal with an empty non-4B-storage-offset slice on rank 0 (storage_offset=2).
+    empty_in_splits = [[0, 0], [1024, 0]]
+    empty_out_splits = [[0, 1024], [0, 0]]
+    empty_inputs = [
+        torch.empty((4, 1), dtype=torch.bfloat16, device=device)[1:1],
+        _sample_tensor((1024, 1), torch.bfloat16, device, 8500),
+    ]
+    _run_pair(
+        lambda r: all_to_all(
+            empty_inputs[r],
+            mailboxes[r],
+            input_split_sizes=empty_in_splits[r],
+            output_split_sizes=empty_out_splits[r],
+        ),
+        all_to_all_reference(empty_inputs, input_split_sizes=empty_in_splits),
+    )
+    assert int(states[0][0].item()) == int(states[1][0].item())
+
+
+@pytest.mark.gpu
+@REQUIRES_GPU
+@pytest.mark.parametrize(
+    "op_case",
+    ["broadcast", "all_gather_o1", "all_gather_strided", "all_to_all_equal", "all_to_all_unequal"],
+)
+def test_byte_copy_collectives_cta_tile_ownership_matches_aligned(op_case: str) -> None:
+    """Releasing only CTA 0's peer flag must populate identical 2048B tiles across alignments."""
+    device = torch.device("cuda", SUPPORTED_GPUS[0])
+    mailboxes, data_bufs, flag_bufs, states = create_same_device_mailboxes(
+        device, 2, transport="p2p_push", slot_bytes=8192, num_slots=2, max_blocks=4, timeout_ns=0
+    )
+    payload_u8 = (
+        torch.arange(1, 8193, dtype=torch.int64, device=device).remainder(251).to(torch.uint8)
+    )
+    sentinel = 0xFF
+    is_unequal = op_case == "all_to_all_unequal"
+    peer_bytes = 8176 if is_unequal else 8192
+    expected_mask = torch.zeros(peer_bytes, dtype=torch.bool, device=device)
+    expected_mask[:2048] = True
+
+    def _sentinel_buf(shape: tuple[int, ...], dtype: torch.dtype, misaligned: bool) -> torch.Tensor:
+        buf = torch.zeros(shape, dtype=dtype, device=device)
+        buf.view(torch.uint8).fill_(sentinel)
+        return _misaligned_view(buf) if misaligned else buf
+
+    for unaligned in (False, True):
+        states[1].zero_()
+        for fb in flag_bufs:
+            fb.zero_()
+        slot_lane = data_bufs[1].view(2, 2, 8192)[1, 0]
+        if is_unequal:
+            slot_lane.zero_()
+            slot_lane[:8].view(torch.int64).fill_(1)
+            slot_lane[16:].copy_(payload_u8[:8176])
+        else:
+            slot_lane.copy_(payload_u8)
+        # Release only peer CTA 0 for step=1 (slot=1); CTAs 1..3 immediately time out.
+        flag_bufs[1][1, 0, 0] = 1
+
+        with torch.inference_mode():
+            if op_case == "broadcast":
+                out = _sentinel_buf((4096,), torch.bfloat16, unaligned)
+                broadcast(torch.zeros_like(out), mailboxes[1], src=0, out=out)
+                peer_view = out
+            elif op_case in ("all_gather_o1", "all_gather_strided"):
+                dim, shape = (0, (1, 4096)) if op_case == "all_gather_o1" else (-1, (4, 1024))
+                out_shape = (2, 4096) if dim == 0 else (4, 2048)
+                inp = _sentinel_buf(shape, torch.bfloat16, unaligned)
+                out = _sentinel_buf(out_shape, torch.bfloat16, unaligned)
+                all_gather(inp, mailboxes[1], dim=dim, out=out)
+                peer_view = out[:1] if dim == 0 else out[:, :1024].contiguous()
+            elif op_case == "all_to_all_equal":
+                inp = _sentinel_buf((2, 4096), torch.bfloat16, unaligned)
+                out = _sentinel_buf((2, 4096), torch.bfloat16, unaligned)
+                all_to_all(inp, mailboxes[1], out=out)
+                peer_view = out[0]
+            else:
+                # 16B self-split (2 * int64 -> is_vec16=True) vs 8B self-split (is_vec16=False).
+                self_rows = 1 if unaligned else 2
+                inp = torch.zeros((self_rows, 1), dtype=torch.int64, device=device)
+                out = _sentinel_buf((1022 + self_rows, 1), torch.int64, False)
+                all_to_all(
+                    inp,
+                    mailboxes[1],
+                    input_split_sizes=[0, self_rows],
+                    output_split_sizes=[1022, self_rows],
+                    out=out,
+                )
+                peer_view = out[:1022]
+
+        torch.cuda.synchronize(device)
+        written = peer_view.view(torch.uint8).reshape(-1) != sentinel
+        assert torch.equal(written, expected_mask)
 
 
 @pytest.mark.gpu

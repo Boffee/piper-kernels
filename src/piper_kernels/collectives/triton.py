@@ -165,18 +165,30 @@ def _copy_chunk(
     block_elems: tl.constexpr,
     vec_elems: tl.constexpr,
     is_vec16: tl.constexpr,
+    sub_tiles: tl.constexpr = 1,
 ):
-    tile_off = pid_i64 * block_elems
+    tile_elems: tl.constexpr = block_elems * sub_tiles
+    tile_off = pid_i64 * tile_elems
     while tile_off < chunk_elems:
-        offs = _tile_offs(tile_off, block_elems, vec_elems, is_vec16)
-        mask = offs < chunk_elems
-        x = tl.load(_aligned_ptrs(src_base, offs, vec_elems, is_vec16), mask=mask, other=0)
-        tl.store(
-            _aligned_ptrs(dst_base, offs, vec_elems, is_vec16),
-            x,
-            mask=mask,
-            cache_modifier=".cs",
-        )
+        if sub_tiles == 1:
+            offs = _tile_offs(tile_off, block_elems, vec_elems, is_vec16)
+            mask = offs < chunk_elems
+            x = tl.load(_aligned_ptrs(src_base, offs, vec_elems, is_vec16), mask=mask, other=0)
+            tl.store(
+                _aligned_ptrs(dst_base, offs, vec_elems, is_vec16),
+                x,
+                mask=mask,
+                cache_modifier=".cs",
+            )
+        else:
+            sub_off = tile_off
+            sub_end = tl.minimum(tile_off + tile_elems, chunk_elems)
+            while sub_off < sub_end:
+                offs = _tile_offs(sub_off, block_elems, vec_elems, is_vec16)
+                mask = offs < sub_end
+                x = tl.load(src_base + offs, mask=mask, other=0)
+                tl.store(dst_base + offs, x, mask=mask, cache_modifier=".cs")
+                sub_off += block_elems
         tile_off += grid_stride
 
 
@@ -196,6 +208,7 @@ def _push_chunk(
     vec_elems: tl.constexpr,
     is_p2p_push: tl.constexpr,
     is_vec16: tl.constexpr,
+    sub_tiles: tl.constexpr = 1,
 ):
     if is_p2p_push:
         lane_off = slot_base_elems + rank * slot_elems
@@ -211,6 +224,7 @@ def _push_chunk(
                     block_elems,
                     vec_elems,
                     is_vec16,
+                    sub_tiles,
                 )
     else:
         dst_base = tl.load(data_ptrs_ptr + rank).to(elem_ptr_ty) + slot_base_elems
@@ -223,6 +237,7 @@ def _push_chunk(
             block_elems,
             vec_elems,
             is_vec16,
+            sub_tiles,
         )
 
 
@@ -247,6 +262,7 @@ def _peer_src_base(
 @triton.jit
 def _personalized_dst_base(
     data_ptrs_ptr,
+    my_slot_base,
     slot_base_elems,
     slot_elems,
     sub_slot_elems,
@@ -265,17 +281,13 @@ def _personalized_dst_base(
             + header_elems
         )
     lane: tl.constexpr = dst if dst < rank else dst - 1
-    return (
-        tl.load(data_ptrs_ptr + rank).to(elem_ptr_ty)
-        + slot_base_elems
-        + header_elems
-        + lane * sub_slot_elems
-    )
+    return my_slot_base + lane * sub_slot_elems
 
 
 @triton.jit
 def _personalized_src_base(
     data_ptrs_ptr,
+    my_slot_base,
     slot_base_elems,
     slot_elems,
     sub_slot_elems,
@@ -287,12 +299,7 @@ def _personalized_src_base(
 ):
     """Return the mailbox read pointer for data sent by ``sender != rank`` to ``rank``."""
     if is_p2p_push:
-        return (
-            tl.load(data_ptrs_ptr + rank).to(elem_ptr_ty)
-            + slot_base_elems
-            + sender * slot_elems
-            + header_elems
-        )
+        return my_slot_base + sender * slot_elems
     lane: tl.constexpr = rank if rank < sender else rank - 1
     return (
         tl.load(data_ptrs_ptr + sender).to(elem_ptr_ty)
@@ -321,19 +328,6 @@ def _strided_row_base(
         row = row_i32.to(tl.int64)
         col = (linear_i32 - row_i32 * inner_i32).to(tl.int64)
     return row * (world_size * inner_i64) + col
-
-
-@triton.jit
-def _strided_shard_offs(
-    chunk_start,
-    offs,
-    inner_elems,
-    shard_idx: tl.constexpr,
-    world_size: tl.constexpr,
-):
-    return _strided_row_base(chunk_start, offs, inner_elems, world_size, True) + (
-        shard_idx * inner_elems
-    )
 
 
 @triton.jit
@@ -682,11 +676,13 @@ def _push_scatter_chunk(
     is_vec16: tl.constexpr,
     is_outer_1: tl.constexpr,
 ):
+    my_slot_base = tl.load(data_ptrs_ptr + rank).to(elem_ptr_ty) + slot_base
     if is_outer_1:
         for dst in tl.static_range(world_size):
             if dst != rank:
                 dst_base = _personalized_dst_base(
                     data_ptrs_ptr,
+                    my_slot_base,
                     slot_base,
                     slot_elems,
                     sub_slot_elems,
@@ -716,6 +712,7 @@ def _push_scatter_chunk(
                 if dst != rank:
                     dst_base = _personalized_dst_base(
                         data_ptrs_ptr,
+                        my_slot_base,
                         slot_base,
                         slot_elems,
                         sub_slot_elems,
@@ -757,7 +754,9 @@ def _load_scatter_input_tile(
             mask=mask,
             other=0.0,
         )
-    in_offs = _strided_shard_offs(chunk_start, offs, inner_i64, shard_idx, world_size)
+    in_offs = _strided_row_base(chunk_start, offs, inner_i64, world_size, True) + (
+        shard_idx * inner_i64
+    )
     return tl.load(in_ptr + in_offs, mask=mask, other=0.0)
 
 
@@ -785,6 +784,7 @@ def _reduce_scatter_chunk(
     is_vec16: tl.constexpr,
     is_outer_1: tl.constexpr,
 ):
+    my_slot_base = tl.load(data_ptrs_ptr + rank).to(elem_ptr_ty) + slot_base
     tile_off = pid_i64 * block_elems
     while tile_off < chunk_elems:
         offs = _tile_offs(tile_off, block_elems, vec_elems, is_vec16)
@@ -807,6 +807,7 @@ def _reduce_scatter_chunk(
         else:
             src0 = _personalized_src_base(
                 data_ptrs_ptr,
+                my_slot_base,
                 slot_base,
                 slot_elems,
                 sub_slot_elems,
@@ -838,6 +839,7 @@ def _reduce_scatter_chunk(
             else:
                 src_base = _personalized_src_base(
                     data_ptrs_ptr,
+                    my_slot_base,
                     slot_base,
                     slot_elems,
                     sub_slot_elems,
@@ -978,6 +980,53 @@ def reduce_scatter_kernel(
 
 
 @triton.jit
+def _gather_strided_tile(
+    in_ptr,
+    out_ptr,
+    data_ptrs_ptr,
+    hoisted_base,
+    chunk_start,
+    sub_off,
+    bound,
+    inner_i64,
+    slot_base,
+    slot_bytes,
+    elem_ptr_ty: tl.constexpr,
+    rank: tl.constexpr,
+    world_size: tl.constexpr,
+    block_elems: tl.constexpr,
+    vec_elems: tl.constexpr,
+    is_p2p_push: tl.constexpr,
+    is_vec16: tl.constexpr,
+    use_i64_strided: tl.constexpr,
+    skip_self_copy: tl.constexpr,
+):
+    offs = _tile_offs(sub_off, block_elems, vec_elems, is_vec16)
+    mask = offs < bound
+    out_ptrs = out_ptr + _strided_row_base(
+        chunk_start, offs, inner_i64, world_size, use_i64_strided
+    )
+    for peer in tl.static_range(world_size):
+        if not (skip_self_copy and peer == rank):
+            if peer == rank:
+                src_base = in_ptr + chunk_start
+            else:
+                src_base = _peer_src_base(
+                    data_ptrs_ptr,
+                    hoisted_base,
+                    slot_base,
+                    slot_bytes,
+                    elem_ptr_ty,
+                    peer,
+                    world_size,
+                    is_p2p_push,
+                )
+            val = tl.load(_aligned_ptrs(src_base, offs, vec_elems, is_vec16), mask=mask, other=0)
+            tl.store(out_ptrs, val, mask=mask, cache_modifier=".cs")
+        out_ptrs += inner_i64
+
+
+@triton.jit
 def _gather_chunk(
     in_ptr,
     out_ptr,
@@ -1000,6 +1049,7 @@ def _gather_chunk(
     is_outer_1: tl.constexpr,
     use_i64_strided: tl.constexpr,
     skip_self_copy: tl.constexpr,
+    sub_tiles: tl.constexpr = 1,
 ):
     hoisted_idx: tl.constexpr = rank if (is_p2p_push or world_size != 2) else (1 - rank)
     hoisted_base = tl.load(data_ptrs_ptr + hoisted_idx).to(elem_ptr_ty) + slot_base
@@ -1028,35 +1078,60 @@ def _gather_chunk(
                     block_elems,
                     vec_elems,
                     is_vec16,
+                    sub_tiles,
                 )
     else:
-        tile_off = pid_i64 * block_elems
+        tile_elems: tl.constexpr = block_elems * sub_tiles
+        tile_off = pid_i64 * tile_elems
         while tile_off < chunk_bytes:
-            offs = _tile_offs(tile_off, block_elems, vec_elems, is_vec16)
-            mask = offs < chunk_bytes
-            out_ptrs = out_ptr + _strided_row_base(
-                chunk_start, offs, inner_i64, world_size, use_i64_strided
-            )
-            for peer in tl.static_range(world_size):
-                if not (skip_self_copy and peer == rank):
-                    if peer == rank:
-                        src_base = in_ptr + chunk_start
-                    else:
-                        src_base = _peer_src_base(
-                            data_ptrs_ptr,
-                            hoisted_base,
-                            slot_base,
-                            slot_bytes,
-                            elem_ptr_ty,
-                            peer,
-                            world_size,
-                            is_p2p_push,
-                        )
-                    val = tl.load(
-                        _aligned_ptrs(src_base, offs, vec_elems, is_vec16), mask=mask, other=0
+            if sub_tiles == 1:
+                _gather_strided_tile(
+                    in_ptr,
+                    out_ptr,
+                    data_ptrs_ptr,
+                    hoisted_base,
+                    chunk_start,
+                    tile_off,
+                    chunk_bytes,
+                    inner_i64,
+                    slot_base,
+                    slot_bytes,
+                    elem_ptr_ty,
+                    rank,
+                    world_size,
+                    block_elems,
+                    vec_elems,
+                    is_p2p_push,
+                    is_vec16,
+                    use_i64_strided,
+                    skip_self_copy,
+                )
+            else:
+                sub_off = tile_off
+                sub_end = tl.minimum(tile_off + tile_elems, chunk_bytes)
+                while sub_off < sub_end:
+                    _gather_strided_tile(
+                        in_ptr,
+                        out_ptr,
+                        data_ptrs_ptr,
+                        hoisted_base,
+                        chunk_start,
+                        sub_off,
+                        sub_end,
+                        inner_i64,
+                        slot_base,
+                        slot_bytes,
+                        elem_ptr_ty,
+                        rank,
+                        world_size,
+                        block_elems,
+                        vec_elems,
+                        is_p2p_push,
+                        is_vec16,
+                        use_i64_strided,
+                        skip_self_copy,
                     )
-                    tl.store(out_ptrs, val, mask=mask, cache_modifier=".cs")
-                out_ptrs += inner_i64
+                    sub_off += block_elems
             tile_off += grid_stride
 
 
@@ -1097,10 +1172,11 @@ def all_gather_kernel(
     elem_ty: tl.constexpr = in_ptr.dtype.element_ty
     elem_ptr_ty: tl.constexpr = tl.pointer_type(elem_ty)
     unit_scale: tl.constexpr = vec_elems if is_vec16 else 1
+    sub_tiles: tl.constexpr = 1 if is_vec16 else 4
     shard_bytes = tl.cast(shard_units, tl.int64) * unit_scale
     inner_i64 = tl.cast(inner_bytes, tl.int64)
     slot_bytes = tl.cast(slot_units, tl.int64) * unit_scale
-    grid_stride = tl.cast(num_blocks, tl.int64) * block_elems
+    grid_stride = tl.cast(num_blocks, tl.int64) * (block_elems * sub_tiles)
 
     faulted = False
     for chunk_idx in range(num_chunks):
@@ -1127,6 +1203,7 @@ def all_gather_kernel(
                 vec_elems,
                 is_p2p_push,
                 is_vec16,
+                sub_tiles,
             )
             ok = _signal_and_poll(
                 flag_ptrs_ptr,
@@ -1163,6 +1240,7 @@ def all_gather_kernel(
                     is_outer_1,
                     use_i64_strided,
                     skip_self_copy,
+                    sub_tiles,
                 )
             else:
                 tl.atomic_store(state_ptr + 2, step, sem="release", scope="gpu")
@@ -1206,9 +1284,10 @@ def broadcast_kernel(
     elem_ty: tl.constexpr = in_ptr.dtype.element_ty
     elem_ptr_ty: tl.constexpr = tl.pointer_type(elem_ty)
     unit_scale: tl.constexpr = vec_elems if is_vec16 else 1
+    sub_tiles: tl.constexpr = 1 if is_vec16 else 4
     n_bytes = tl.cast(n_units, tl.int64) * unit_scale
     slot_bytes = tl.cast(slot_units, tl.int64) * unit_scale
-    grid_stride = tl.cast(num_blocks, tl.int64) * block_elems
+    grid_stride = tl.cast(num_blocks, tl.int64) * (block_elems * sub_tiles)
 
     faulted = False
     for chunk_idx in range(num_chunks):
@@ -1237,6 +1316,7 @@ def broadcast_kernel(
                     vec_elems,
                     is_p2p_push,
                     is_vec16,
+                    sub_tiles,
                 )
 
             ok = _signal_and_poll(
@@ -1263,6 +1343,7 @@ def broadcast_kernel(
                             block_elems,
                             vec_elems,
                             is_vec16,
+                            sub_tiles,
                         )
                 else:
                     if is_p2p_push:
@@ -1282,6 +1363,7 @@ def broadcast_kernel(
                         block_elems,
                         vec_elems,
                         is_vec16,
+                        sub_tiles,
                     )
             else:
                 tl.atomic_store(state_ptr + 2, step, sem="release", scope="gpu")
@@ -1362,8 +1444,9 @@ def _push_a2a_chunk(
     vec_elems: tl.constexpr,
     is_p2p_push: tl.constexpr,
     is_vec16: tl.constexpr,
+    sub_tiles: tl.constexpr = 1,
 ):
-    my_outbox = tl.load(data_ptrs_ptr + rank).to(elem_ptr_ty) + slot_base + header_bytes
+    my_slot_base = tl.load(data_ptrs_ptr + rank).to(elem_ptr_ty) + slot_base + header_bytes
     send_off = tl.cast(0, tl.int64)
     for dst in tl.static_range(world_size):
         send_len = _select_i64(dst, s0, s1, s2, s3, s4, s5, s6, s7) * unit_scale
@@ -1371,16 +1454,18 @@ def _push_a2a_chunk(
             rem = send_len - chunk_start
             if rem > 0:
                 cbytes = tl.minimum(eff_slot_bytes, rem)
-                if is_p2p_push:
-                    dst_base = (
-                        tl.load(data_ptrs_ptr + dst).to(elem_ptr_ty)
-                        + slot_base
-                        + rank * slot_bytes
-                        + header_bytes
-                    )
-                else:
-                    lane: tl.constexpr = dst if dst < rank else dst - 1
-                    dst_base = my_outbox + lane * eff_slot_bytes
+                dst_base = _personalized_dst_base(
+                    data_ptrs_ptr,
+                    my_slot_base,
+                    slot_base,
+                    slot_bytes,
+                    eff_slot_bytes,
+                    header_bytes,
+                    elem_ptr_ty,
+                    rank,
+                    dst,
+                    is_p2p_push,
+                )
                 _copy_chunk(
                     in_ptr + send_off + chunk_start,
                     dst_base,
@@ -1390,6 +1475,7 @@ def _push_a2a_chunk(
                     block_elems,
                     vec_elems,
                     is_vec16,
+                    sub_tiles,
                 )
         send_off += send_len
 
@@ -1425,8 +1511,9 @@ def _recv_a2a_chunk(
     is_p2p_push: tl.constexpr,
     is_vec16: tl.constexpr,
     is_inplace: tl.constexpr,
+    sub_tiles: tl.constexpr = 1,
 ):
-    my_inbox = tl.load(data_ptrs_ptr + rank).to(elem_ptr_ty) + slot_base + header_bytes
+    my_slot_base = tl.load(data_ptrs_ptr + rank).to(elem_ptr_ty) + slot_base + header_bytes
     recv_off = tl.cast(0, tl.int64)
     for src in tl.static_range(world_size):
         recv_len = _select_i64(src, r0, r1, r2, r3, r4, r5, r6, r7) * unit_scale
@@ -1441,21 +1528,24 @@ def _recv_a2a_chunk(
                     block_elems,
                     vec_elems,
                     is_vec16,
+                    sub_tiles,
                 )
         else:
             rem = recv_len - chunk_start
             if rem > 0:
                 cbytes = tl.minimum(eff_slot_bytes, rem)
-                if is_p2p_push:
-                    src_base = my_inbox + src * slot_bytes
-                else:
-                    lane: tl.constexpr = rank if rank < src else rank - 1
-                    src_base = (
-                        tl.load(data_ptrs_ptr + src).to(elem_ptr_ty)
-                        + slot_base
-                        + header_bytes
-                        + lane * eff_slot_bytes
-                    )
+                src_base = _personalized_src_base(
+                    data_ptrs_ptr,
+                    my_slot_base,
+                    slot_base,
+                    slot_bytes,
+                    eff_slot_bytes,
+                    header_bytes,
+                    elem_ptr_ty,
+                    rank,
+                    src,
+                    is_p2p_push,
+                )
                 _copy_chunk(
                     src_base,
                     out_ptr + recv_off + chunk_start,
@@ -1465,6 +1555,7 @@ def _recv_a2a_chunk(
                     block_elems,
                     vec_elems,
                     is_vec16,
+                    sub_tiles,
                 )
         recv_off += recv_len
 
@@ -1526,10 +1617,11 @@ def all_to_all_kernel(
     elem_ptr_ty: tl.constexpr = tl.pointer_type(elem_ty)
     elem_bytes: tl.constexpr = 4 if is_vec16 else 1
     unit_scale: tl.constexpr = vec_elems if is_vec16 else 1
+    sub_tiles: tl.constexpr = 1 if is_vec16 else 4
     header_elems: tl.constexpr = (16 // elem_bytes) if is_unequal else 0
     slot_elems = tl.cast(slot_units, tl.int64) * unit_scale
     eff_slot_elems = tl.cast(eff_slot_units, tl.int64) * unit_scale
-    grid_stride = tl.cast(num_blocks, tl.int64) * block_elems
+    grid_stride = tl.cast(num_blocks, tl.int64) * (block_elems * sub_tiles)
 
     total_chunks = tl.cast(local_num_chunks, tl.int64)
     chunk_idx = tl.cast(0, tl.int64)
@@ -1582,6 +1674,7 @@ def all_to_all_kernel(
                 vec_elems,
                 is_p2p_push,
                 is_vec16,
+                sub_tiles,
             )
 
             ok = _signal_and_poll(
@@ -1657,6 +1750,7 @@ def all_to_all_kernel(
                     is_p2p_push,
                     is_vec16,
                     is_inplace,
+                    sub_tiles,
                 )
                 chunk_idx += 1
             else:
@@ -1857,6 +1951,22 @@ def launch_reduce_scatter(
         )
 
 
+def _prepare_byte_views(
+    inp_u8: torch.Tensor,
+    result_u8: torch.Tensor,
+    *,
+    is_vec16: bool,
+) -> tuple[torch.Tensor, torch.Tensor, int, int, bool]:
+    """Return ``(inp_view, result_view, byte_unit, vec_elems, is_vec16)`` for byte-copy kernels."""
+    if (
+        is_vec16
+        and inp_u8.storage_offset() % _VEC16_ELEM_BYTES == 0
+        and result_u8.storage_offset() % _VEC16_ELEM_BYTES == 0
+    ):
+        return inp_u8.view(torch.int32), result_u8.view(torch.int32), 16, _VEC16_VEC_ELEMS, True
+    return inp_u8, result_u8, 1, 1, False
+
+
 def launch_all_gather(
     inp: torch.Tensor,
     result: torch.Tensor,
@@ -1885,7 +1995,7 @@ def launch_all_gather(
     num_blocks = min(max_blocks, max(1, _cdiv(first_chunk_bytes, _TILE_BYTES)))
 
     is_outer_1 = outer == 1
-    is_vec16 = (
+    can_vec16 = (
         (inp_u8.data_ptr() % 16 == 0)
         and (shard_bytes % 16 == 0)
         and (
@@ -1897,23 +2007,16 @@ def launch_all_gather(
             )
         )
     )
-    if is_vec16:
-        inp_view = inp_u8.view(torch.int32)
-        result_view = result_u8.view(torch.int32)
-        shard_units = shard_bytes // 16
-        slot_units = slot_bytes // 16
-        inner_elems = inner_bytes // _VEC16_ELEM_BYTES
-        shard_elems = shard_bytes // _VEC16_ELEM_BYTES
-        vec_elems = _VEC16_VEC_ELEMS
-    else:
-        inp_view = inp_u8
-        result_view = result_u8
-        shard_units = shard_bytes
-        slot_units = slot_bytes
-        inner_elems = inner_bytes
-        shard_elems = shard_bytes
-        vec_elems = 1
-    use_i64_strided = (not is_outer_1) and (shard_elems >= (1 << 31))
+    inp_view, result_view, byte_unit, vec_elems, is_vec16 = _prepare_byte_views(
+        inp_u8, result_u8, is_vec16=can_vec16
+    )
+    elem_bytes = _VEC16_ELEM_BYTES if is_vec16 else 1
+    shard_units = shard_bytes // byte_unit
+    slot_units = slot_bytes // byte_unit
+    inner_elems = inner_bytes // elem_bytes
+    use_i64_strided = (not is_outer_1) and (
+        (shard_bytes // elem_bytes) + _BYTE_BLOCK_ELEMS >= (1 << 31)
+    )
     poll_n = _next_power_of_2(world_size - 1)
 
     with device_context(inp.device):
@@ -1972,21 +2075,12 @@ def launch_broadcast(
     first_chunk_bytes = min(n_bytes, slot_bytes)
     num_blocks = min(max_blocks, max(1, _cdiv(first_chunk_bytes, _TILE_BYTES)))
 
-    is_vec16 = (
+    can_vec16 = (
         (inp_u8.data_ptr() % 16 == 0) and (result_u8.data_ptr() % 16 == 0) and (n_bytes % 16 == 0)
     )
-    if is_vec16:
-        inp_view = inp_u8.view(torch.int32)
-        result_view = result_u8.view(torch.int32)
-        n_units = n_bytes // 16
-        slot_units = slot_bytes // 16
-        vec_elems = _VEC16_VEC_ELEMS
-    else:
-        inp_view = inp_u8
-        result_view = result_u8
-        n_units = n_bytes
-        slot_units = slot_bytes
-        vec_elems = 1
+    inp_view, result_view, byte_unit, vec_elems, is_vec16 = _prepare_byte_views(
+        inp_u8, result_u8, is_vec16=can_vec16
+    )
     poll_n = _next_power_of_2(world_size - 1)
 
     with device_context(inp.device):
@@ -1996,8 +2090,8 @@ def launch_broadcast(
             data_ptrs,
             flag_ptrs,
             state,
-            n_units,
-            slot_units,
+            n_bytes // byte_unit,
+            slot_bytes // byte_unit,
             num_chunks,
             num_blocks,
             timeout_ns,
@@ -2063,24 +2157,15 @@ def launch_all_to_all(
         first_chunk_bytes = min(shard_bytes, eff_slot_bytes)
         num_blocks = min(max_blocks, max(1, _cdiv(first_chunk_bytes, _TILE_BYTES)))
 
-    is_vec16 = (
+    can_vec16 = (
         (inp_u8.numel() == 0 or inp_u8.data_ptr() % 16 == 0)
         and (result_u8.numel() == 0 or result_u8.data_ptr() % 16 == 0)
         and all(b % 16 == 0 for b in send_bytes)
         and all(b % 16 == 0 for b in recv_bytes)
     )
-    if is_vec16:
-        inp_view = inp_u8.view(torch.int32)
-        result_view = result_u8.view(torch.int32)
-        byte_unit = 16
-        vec_elems = _VEC16_VEC_ELEMS
-    else:
-        inp_view = inp_u8
-        result_view = result_u8
-        byte_unit = 1
-        vec_elems = 1
-    slot_units = slot_bytes // byte_unit
-    eff_slot_units = eff_slot_bytes // byte_unit
+    inp_view, result_view, byte_unit, vec_elems, is_vec16 = _prepare_byte_views(
+        inp_u8, result_u8, is_vec16=can_vec16
+    )
     s_padded = [*(b // byte_unit for b in send_bytes), *([0] * (8 - world_size))]
     r_padded = [*(b // byte_unit for b in recv_bytes), *([0] * (8 - world_size))]
     poll_n = _next_power_of_2(world_size - 1)
@@ -2094,8 +2179,8 @@ def launch_all_to_all(
             state,
             *s_padded,
             *r_padded,
-            slot_units,
-            eff_slot_units,
+            slot_bytes // byte_unit,
+            eff_slot_bytes // byte_unit,
             local_num_chunks,
             num_blocks,
             timeout_ns,

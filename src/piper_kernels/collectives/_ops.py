@@ -113,12 +113,6 @@ def _spans_overlap(a: tuple[int, int, int] | None, b: tuple[int, int, int] | Non
     return bool(a[1] < b[2] and b[1] < a[2])
 
 
-def _tensors_exact_span(a: torch.Tensor, b: torch.Tensor) -> bool:
-    span_a = _storage_byte_span(a)
-    span_b = _storage_byte_span(b)
-    return span_a is not None and span_a == span_b
-
-
 def _check_disjoint_or_exact(inp: torch.Tensor, out: torch.Tensor) -> bool:
     """Validate ``out`` is disjoint from or identical in storage span to ``inp``.
 
