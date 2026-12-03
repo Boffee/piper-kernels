@@ -46,6 +46,7 @@ def _wmma_iu8(
     bank: gl.constexpr,
     signed_rhs: gl.constexpr,
     biased_init: gl.constexpr,
+    is_pure: gl.constexpr = True,
 ):
     gl.static_assert(bank >= 0)
     gl.static_assert(bank <= 1)
@@ -56,7 +57,7 @@ def _wmma_iu8(
             constraints=_INIT_CONSTRAINTS[bank],
             args=(lhs_bits, rhs_bits),
             dtype=(gl.int32,) * 8,
-            is_pure=True,
+            is_pure=is_pure,
             pack=1,
         )
     else:
@@ -77,7 +78,7 @@ def _wmma_iu8(
                 acc[7],
             ),
             dtype=(gl.int32,) * 8,
-            is_pure=True,
+            is_pure=is_pure,
             pack=1,
         )
 
@@ -91,16 +92,24 @@ def uint8_int8_wmma(lhs_bits, rhs_bits, acc, bank: gl.constexpr, biased_init: gl
     ``[-2,088,960, +2,072,640]`` without ``i32 -> f32``, whereas K128 must keep
     ``False``). Contiguous explicit banks avoid eight-VGPR splats and hidden clobbers.
     """
-    return _wmma_iu8(lhs_bits, rhs_bits, acc, bank, 0, 1 if biased_init else 0)
+    return _wmma_iu8(lhs_bits, rhs_bits, acc, bank, 0, 1 if biased_init else 0, True)
 
 
 @gluon.jit
-def int8_wmma(lhs_bits, rhs_bits, acc, bank: gl.constexpr):
+def int8_wmma(
+    lhs_bits,
+    rhs_bits,
+    acc,
+    bank: gl.constexpr,
+    biased_init: gl.constexpr = True,
+    ordered: gl.constexpr = False,
+):
     """Signed QK in the same transposed wave-local fragment contract as PV.
 
     Pass ``acc=None`` on the first K step to seed the accumulator inline with
-    ``0x3e22f983`` so bounded D64/D128 INT8 dot products stay in one FP32
-    binade for ``_recover_scores`` without an ``i32 -> f32`` conversion or an
-    eight-VGPR bias splat.
+    ``0x3e22f983`` (``biased_init=True``) so bounded D64/D128 INT8 dot products
+    stay in one FP32 binade without an ``i32 -> f32`` conversion, or
+    ``biased_init=False`` for wider reductions such as D256. Pass ``ordered=True``
+    to mark the WMMA non-pure when scheduling barriers are needed around LDS loads.
     """
-    return _wmma_iu8(lhs_bits, rhs_bits, acc, bank, 1, 1)
+    return _wmma_iu8(lhs_bits, rhs_bits, acc, bank, 1, 1 if biased_init else 0, not ordered)

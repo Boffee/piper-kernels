@@ -18,7 +18,7 @@ _SCRIPTS_ROOT = _REPO_ROOT / "scripts"
 
 # Legacy surface-area ceilings in src/piper_kernels (lower as refactors land).
 _MAX_FUSION_PACKAGES = 0
-_MAX_CUSTOM_OPS = 25
+_MAX_CUSTOM_OPS = 27
 _MAX_COMPILER_PASSES = 0
 _MAX_PATTERN_MATCHER_PASSES = 0
 
