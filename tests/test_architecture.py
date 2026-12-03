@@ -18,7 +18,7 @@ _SCRIPTS_ROOT = _REPO_ROOT / "scripts"
 
 # Legacy surface-area ceilings in src/piper_kernels (lower as refactors land).
 _MAX_FUSION_PACKAGES = 0
-_MAX_CUSTOM_OPS = 27
+_MAX_CUSTOM_OPS = 25
 _MAX_COMPILER_PASSES = 0
 _MAX_PATTERN_MATCHER_PASSES = 0
 
@@ -56,8 +56,8 @@ _BENCHMARK_PRIVATE_IMPORT_MAX: dict[str, int] = {
 
 # Legacy private piper_kernels import totals in tests/ (lower as tests decouple).
 # Re-baselined after enforcing strict `_` boundaries on all internal kernel/reference modules.
-_MAX_TEST_PRIVATE_IMPORT_FILES = 114
-_MAX_TEST_PRIVATE_IMPORTS = 434
+_MAX_TEST_PRIVATE_IMPORT_FILES = 112
+_MAX_TEST_PRIVATE_IMPORTS = 427
 
 # Legacy private-global monkeypatch totals in tests/ (lower as tests decouple).
 # Re-baselined after enforcing strict `_` boundaries on all internal kernel/reference modules.

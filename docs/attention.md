@@ -3,28 +3,26 @@
 Piper's attention operators approximate attention through quantization. Choose the
 operator for your model's semantics, then check quality on representative inputs.
 All quantized attention compute operators (`piper_attention`,
-`SparsePiperAttention`, `freeze_kv_chunks_`, `piper_attention_decode`,
-`freeze_trellis_kv_pages_`, and `trellis_attention_decode`) require
-a supported GPU and raise `ValueError` on CPU or unsupported GPUs before mutating
-caller-owned storage (`meta` and CUDA `FakeTensorMode` shape tracing remain
+`SparsePiperAttention`, `freeze_trellis_kv_pages_`, and `trellis_attention_decode`)
+require a supported GPU and raise `ValueError` on CPU or unsupported GPUs before
+mutating caller-owned storage (`meta` and CUDA `FakeTensorMode` shape tracing remain
 supported; `reference.py` modules provide parity oracles, not runtime fallbacks).
 
 | Operator | Use when | Q/K/V layout | Input dtype |
 |---|---|---|---|
 | `projected_attention` | Full stateless attention block (Q/K/V/O projections, optional QK-Norm, RoPE, dense/sparse attention, bounded query chunking, head slicing, residual update) | `[batch, sequence, features]` | FP16, BF16 (FP32/FP64 with `attention="sdpa"`) |
 | `piper_attention` | Every query attends all keys, or causal / sliding-window attention is needed | `[batch, heads, sequence, features]` | FP16, BF16 |
-| `piper_attention_decode` | Decoding, MTP verification, or offset-causal chunked prefill against a frozen `PiperKVChunkPool` plus live tail | Query `[batch, q_heads, seq_q, features]`; chunked pool + `[batch, kv_heads, tail_cap, features]` | FP16, BF16 |
 | `trellis_attention_decode` | Dense paged or 4-token micro-block sparse decoding against a `TrellisKVPagePool` (`2..6 bpw`, `D=128/256`, optional live tail & learned `sinks`) | Query `[batch, q_heads, seq_q, features]`; paged pool (`16`/`32`/`64` tok/page) + optional `[batch, kv_heads, tail_cap, features]` | FP16, BF16 |
 | `SparsePiperAttention` | The model supplies a block layout and per-head sparse budgets | `[batch, sequence, heads, features]` | FP16, BF16, FP32 |
 
-Dense `piper_attention`, `SparsePiperAttention`, and `PiperKVChunkPool` require head
-dimensions of 64 or 128 (`TrellisKVPagePool` supports 128 or 256); all require a
-contiguous final feature dimension (outer dimensions may be strided), matching operand
-devices, and are inference-only (use detached inputs or run under `torch.no_grad()` /
+Dense `piper_attention` and `SparsePiperAttention` require head dimensions of 64 or
+128 (`TrellisKVPagePool` supports 128 or 256); all require a contiguous final feature
+dimension (outer dimensions may be strided), matching operand devices, and are
+inference-only (use detached inputs or run under `torch.no_grad()` /
 `torch.inference_mode()`). `piper_attention` and `SparsePiperAttention` require matching
 Q/K/V dtypes and return the query shape and dtype (`piper_attention` also returns
-optional FP32 natural-log `lse` when `return_lse=True`), whereas `piper_attention_decode`
-and `trellis_attention_decode` read quantized KV pool buffers plus an optional
+optional FP32 natural-log `lse` when `return_lse=True`), whereas
+`trellis_attention_decode` reads quantized `TrellisKVPagePool` buffers plus an optional
 query-dtype tail and can also return FP32 natural-log `lse` via `return_lse=True`.
 
 ## Dense attention
@@ -163,193 +161,6 @@ gate. Pass `routing="mean"` or `"minmax"` and a finite positive `coarse_scale`;
 Fused `projected_attention` paths can accumulate fine and coarse outputs in FP32 before
 casting, so outputs can differ slightly from standalone addition.
 
-## Persistent chunk-major KV pool
-
-Dense KV chunks of 1024 finalized tokens can be quantized and
-stored persistently in a global layer-shared `PiperKVChunkPool` via
-`freeze_kv_chunks_` and sized from `kv_chunk_storage_specs`:
-
-```python
-import torch
-from piper_kernels.attention import PiperKVChunkPool, freeze_kv_chunks_, kv_chunk_storage_specs
-
-device = torch.device("cuda")
-specs = kv_chunk_storage_specs(
-    num_slots=8, kv_heads=4, head_dim=128, device=device, kv_dtype=torch.uint8
-)
-pool = PiperKVChunkPool.from_tensors(
-    **{
-        name: torch.empty(shape, device=device, dtype=dtype)
-        for name, (shape, dtype) in specs.items()
-    }
-)
-
-new_k = torch.randn(2, 4, 1024, 128, device=device, dtype=torch.bfloat16)
-new_v = torch.randn(2, 4, 1024, 128, device=device, dtype=torch.bfloat16)
-slot_ids = torch.tensor([0, 3], device=device, dtype=torch.int32)
-
-with torch.inference_mode():
-    freeze_kv_chunks_(new_k, new_v, pool, slot_ids)
-```
-
-Pool and operator contract:
-
-- **Buffer geometry:** Parameterized by `num_slots >= 0`, `kv_heads >= 1`, and
-  `head_dim` in `{64, 128}`, with all 6 buffers on the same device: `key_int8`
-  (`[num_slots, kv_heads, 1024, head_dim]`), `value_int8`
-  (`[num_slots, kv_heads, 16, head_dim, 64]`), `key_scale` (`float32`,
-  `[num_slots, kv_heads, 1024]` on NVIDIA SM8x or `[num_slots, kv_heads, 16]`
-  elsewhere; `kv_chunk_storage_specs` defaults portable targets to `16`), `key_center`
-  and `value_mean` (`float32`, `[num_slots, kv_heads, head_dim]`), and `value_scale`
-  (`float32`, `[num_slots, kv_heads, 1024]`). `key_int8` and `value_int8` must match
-  in dtype (`torch.int8` or `torch.uint8`).
-- **Opaque target-family storage & host staging:** `value_int8`'s trailing 64-token axis
-  uses target-specific ordering (WMMA-packed on RDNA4 `gfx1200`/`gfx1201`, unpermuted
-  elsewhere), and on GPU (`cuda` / ROCm) both `freeze_kv_chunks_` and
-  `piper_attention_decode` enforce the active GPU's required `key_scale` width (`1024`
-  on NVIDIA SM8x, `16` on other supported GPUs). `PiperKVChunkPool` and
-  `kv_chunk_storage_specs` remain supported on CPU for host staging and offload, while
-  `freeze_kv_chunks_` and `piper_attention_decode` require a supported CUDA/ROCm GPU and
-  raise `ValueError` on CPU or unsupported devices before mutating `pool`. When allocating
-  CPU staging buffers for GPU host-DMA swapping, pass the target GPU `device` (or `"sm80"`
-  / `"sm120"` / `"gfx1201"`) to `kv_chunk_storage_specs` instead of `None`/`"cpu"`;
-  frozen slab bytes are portable across devices in the same target family, not across
-  differing target families.
-- **Shared byte arenas and strided `stride(0)`:** `key_int8` and `value_int8` accept
-  either `torch.int8` (default) or `torch.uint8` so callers managing dynamic shared byte
-  arenas (such as interleaved `[num_slots, 2, kv_heads, 1024, head_dim]` views and
-  `uint8` MoE buffers) can share one `uint8` backing allocation while keeping FP32
-  metadata in separate `float32` buffers. Every pool tensor must be dense row-major
-  within each slot, with 16-byte-aligned base pointers, storage offsets, and multi-slot
-  `stride(0)` byte steps (`stride(0) >= slot_elements`), and pairwise disjoint per-slot
-  byte spans.
-- **Slot freezing:** `freeze_kv_chunks_` quantizes non-overlapping `key` / `value` inputs
-  of shape `[num_new, kv_heads, 1024, head_dim]` sharing dtype (`float16` or `bfloat16`)
-  and `pool.device` (`stride(-1) == 1`; outer dims may be strided) directly into
-  contiguous `int32` `slot_ids` (`[num_new]`, non-overlapping with `pool`) using zero
-  host readbacks. Entries `< 0` or `>= pool.num_slots`, `num_new == 0`, and
-  `pool.num_slots == 0` are safe no-ops leaving untouched slots unchanged; valid
-  `slot_ids` within a single call must be distinct. `freeze_kv_chunks_` is inference-only
-  (enforcing `InferenceMode` if any pool buffer is an inference tensor) and supports CUDA
-  Graph capture and `torch.compile(fullgraph=True, dynamic=True)`.
-- **Grouped Split-KV decode, chunked prefill & LSE wave merge:** `piper_attention_decode`
-  automatically selects the kernel path by `seq_q` and GPU target:
-  - On NVIDIA SM8x/SM12x and AMD RDNA4 (`gfx1200`/`gfx1201`), finalized
-    `PiperKVChunkPool` slots always execute native GQA-packed INT8-Q/UINT8-P
-    tensor-core attention across all `seq_q >= 1`:
-    - For `seq_q < 64` (decode and speculative verification), queries are packed by KV
-      head (`gqa_group * seq_q`) with exact per-row query quantization, run with
-      subtile-granular Split-KV over finalized pool slots, and combined in a single
-      Split-KV reduction with the direct BF16/FP16 live tail (zero tail quantization
-      launch overhead).
-    - For `seq_q >= 64` (multi-turn / long-prompt chunked prefill), frozen pool slots run
-      chunked INT8-Q/UINT8-P alongside a K1024/V1024 chunk-centered quantized live tail
-      (supporting arbitrary non-64-aligned causal offsets `active_tail - seq_q`,
-      zero-copy pool reads, and two-wave FP32 LSE merging).
-  - On supported CUDA/ROCm GPUs without native quantized tensor-core Piper support (e.g.,
-    SM75, SM90, SM100, `gfx942`, `gfx1100`, `gfx1151`), `piper_attention_decode` keeps
-    queries and softmax probabilities in FP32 while dequantizing frozen INT8 K/V slots
-    (approximating FP32 SDPA rather than INT8-Q/UINT8-P) via native Triton Split-KV
-    kernels; CPU and unsupported devices raise `ValueError`.
-  All paths share the same operator API, zero host readbacks,
-  `torch.compile(fullgraph=True, dynamic=True)`, and CUDA Graph capture support. Native
-  INT8-Q/UINT8-P frozen pool execution approximates FP32 SDPA within INT8/UINT8 Piper
-  quantization error rather than matching FP32-Q/P Split-KV bitwise; at `seq_q >= 64`,
-  K1024/V1024 tail centering also shares per-chunk statistics across causal queries
-  within each 1024-token tail chunk. It attends `query` (`[batch, q_heads, seq_q, head_dim]`
-  in `float16`/`bfloat16`,
-  `q_heads` a multiple of `pool.kv_heads`, `seq_q >= 1`) against active slots addressed
-  through `chunk_to_slot` (`[batch, max_chunks]` `int32` or `None` for direct
-  `0..num_slots-1` indexing) and `num_chunks` (`[batch]` contiguous `int32`, clamped to
-  `[0, max_chunks]`), optionally combined with an unfrozen live tail (`tail_key`,
-  `tail_value` `[batch, kv_heads, tail_cap, head_dim]` and contiguous `tail_len`
-  `[batch]` `int32`, clamped to `[0, tail_cap]`; all three provided or all `None`). Slot
-  indices `< 0` or `>= pool.num_slots` are safely skipped with zero host readbacks.
-  `scale` defaults to `head_dim**-0.5` and, when supplied, must be finite and positive.
-  With `is_causal=True` (default) and a live tail, frozen chunks remain visible prior to
-  the live tail while tail tokens obey `token_idx <= active_tail - seq_q + q_pos`
-  (including `seq_q == 1`, non-64-aligned offsets, and `seq_q > active_tail`); with
-  `is_causal=False`, all active
-  tail tokens up to `tail_len` are visible to every query token (`is_causal` is a no-op
-  when `tail_key` is `None` and both `window_left` and `window_right` are `None`).
-  Optional `window_left` and `window_right` (nonnegative integers or `None`) apply
-  inclusive position windows across frozen chunks (`[c * 1024, (c + 1) * 1024)`) and the
-  live tail (`active_chunks * 1024 + t`) with `q_pos = total_kv - seq_q + q_idx` and
-  `eff_right = 0` when `is_causal=True`, clipping invisible frozen chunks/tiles before
-  Split-KV partitioning and skipping out-of-window chunks with zero host readbacks.
-  Pass `return_lse=True` to receive `(output, lse)` with FP32
-  natural-log `lse` (`[batch, q_heads, seq_q]`; `0.0` output and `-inf` LSE when zero
-  valid tokens exist). As numerical preconditions, inputs should keep the rotated FP32
-  dot product `q · k_center` finite (overflowing products yield `+inf` chunk bias and
-  `NaN`/`+inf` LSE) and keep `query`, active tail keys (`tail_key[:, :, :active_tail]`),
-  and active value buffers (`tail_value[:, :, :active_tail]` and active pool value tensors)
-  finite (non-finite active entries can poison quantization scales/means or trigger IEEE
-  `0.0 * NaN`). Split-KV decode
-  kernels use `active_chunks_hint` (non-negative int; `0` derives splits from
-  `max_chunks`) for launch parallelism only. Combine multi-wave
-  results with `merge_attention_lse(outputs, lses)`: it accepts strided `outputs`
-  sharing dtype in `{float16, bfloat16, float32, float64}` and matching-device `lses`
-  whose per-wave dtypes may vary independently within that set, returns `merged_out` in
-  `outputs[0].dtype` and `merged_lse` in `float64` whenever any input uses `float64` (else
-  `float32`), masks exact `-inf` waves, propagates `NaN` (`+inf` LSE yields `NaN`), and
-  executes a single-launch fused Triton kernel on GPU for `1..8` waves (7-wave chunks
-  for `> 8` waves) across arbitrary `head_dim`, strided `[..., head_dim]` views, and
-  `torch.compile(fullgraph=True, dynamic=True)`, falling back to PyTorch for CPU,
-  autograd, `float64`, and negated/conjugated views.
-
-```python
-import torch
-from piper_kernels.attention import (
-    PiperKVChunkPool,
-    freeze_kv_chunks_,
-    merge_attention_lse,
-    piper_attention_decode,
-)
-
-device = torch.device("cuda")
-pool = PiperKVChunkPool.empty(num_slots=4, kv_heads=2, head_dim=64, device=device)
-
-with torch.inference_mode():
-    freeze_kv_chunks_(
-        torch.randn(2, 2, 1024, 64, device=device, dtype=torch.bfloat16),
-        torch.randn(2, 2, 1024, 64, device=device, dtype=torch.bfloat16),
-        pool,
-        torch.tensor([1, 3], device=device, dtype=torch.int32),
-    )
-    query = torch.randn(1, 6, 3, 64, device=device, dtype=torch.bfloat16)
-    chunk_to_slot = torch.tensor([[1, 3]], device=device, dtype=torch.int32)
-    num_chunks = torch.tensor([2], device=device, dtype=torch.int32)
-    tail_key = torch.randn(1, 2, 16, 64, device=device, dtype=torch.bfloat16)
-    tail_value = torch.randn_like(tail_key)
-    tail_len = torch.tensor([5], device=device, dtype=torch.int32)
-
-    out, lse = piper_attention_decode(
-        query,
-        pool,
-        chunk_to_slot,
-        num_chunks,
-        tail_key=tail_key,
-        tail_value=tail_value,
-        tail_len=tail_len,
-        return_lse=True,
-    )
-    # Multi-wave example (frozen chunks first, tail wave second):
-    out_frozen, lse_frozen = piper_attention_decode(
-        query, pool, chunk_to_slot, num_chunks, return_lse=True
-    )
-    out_tail, lse_tail = piper_attention_decode(
-        query,
-        pool,
-        torch.empty((1, 0), device=device, dtype=torch.int32),
-        torch.zeros_like(num_chunks),
-        tail_key=tail_key,
-        tail_value=tail_value,
-        tail_len=tail_len,
-        return_lse=True,
-    )
-    merged_out, merged_lse = merge_attention_lse([out_frozen, out_tail], [lse_frozen, lse_tail])
-```
-
 ## Paged & 4-token sparse Trellis KV pool (`TrellisKVPagePool`)
 
 For higher KV compression (`2..6 bpw`, independently configurable via `key_bpw` and
@@ -419,8 +230,10 @@ Pool and operator contract:
   (`[num_pages, kv_heads, page_tokens]` `uint16`), `key_scale`
   (`[num_pages, kv_heads, page_tokens]` `float32`), and matching `value_bitstreams`,
   `value_seeds`, `value_scale`, where `*_wpb = (*_bpw * head_dim) // 32` and
-  `page_tokens` is `16`, `32`, or `64` (default `64`). All six buffers follow the same
-  16-byte-aligned strided `stride(0)` and disjoint-span rules as `PiperKVChunkPool`.
+  `page_tokens` is `16`, `32`, or `64` (default `64`). Every pool tensor must be dense
+  row-major within each page, with 16-byte-aligned base pointers, storage offsets, and
+  multi-page `stride(0)` byte steps (`stride(0) >= page_elements`), and pairwise disjoint
+  per-page byte spans (enabling shared arena views).
 - **Page freezing:** `freeze_trellis_kv_pages_(key, value, pool, page_ids)` quantizes
   non-overlapping `[num_new, kv_heads, page_tokens, head_dim]` (`float16`/`bfloat16`)
   pages directly into contiguous `int32` `page_ids` (`[num_new]`) with zero host
@@ -445,8 +258,17 @@ Pool and operator contract:
 - **Learned attention sinks & LSE merging:** Optional 1-D `sinks` (`[q_heads]`,
   `float16`/`bfloat16`/`float32`, strided) adds `exp(sinks[h])` to each query head's
   softmax denominator with zero value contribution (yielding `0.0` output and
-  `lse == sinks[h]` when zero keys are visible). Combine with local BF16 window/tail
-  waves using `return_lse=True` and `merge_attention_lse`.
+  `lse == sinks[h]` when zero keys are visible). Combine multi-wave results (e.g.,
+  frozen pages + local BF16 window/tail) with `return_lse=True` and
+  `merge_attention_lse(outputs, lses)`: it accepts strided `outputs` sharing dtype in
+  `{float16, bfloat16, float32, float64}` and matching-device `lses` whose per-wave
+  dtypes may vary independently within that set, returns `merged_out` in
+  `outputs[0].dtype` and `merged_lse` in `float64` whenever any input uses `float64`
+  (else `float32`), masks exact `-inf` waves, propagates `NaN` (`+inf` LSE yields
+  `NaN`), and executes a single-launch fused Triton kernel on GPU for `1..8` waves
+  (7-wave chunks for `> 8` waves) across arbitrary `head_dim`, strided `[..., head_dim]`
+  views, and `torch.compile(fullgraph=True, dynamic=True)`, falling back to PyTorch for
+  CPU, autograd, `float64`, and negated/conjugated views.
 - **Supported targets & graphs:** `TrellisKVPagePool` storage allocation and wrapping
   work on CPU for host staging, and `meta` / CUDA `FakeTensorMode` tracing are supported.
   Native `freeze_trellis_kv_pages_` and `trellis_attention_decode` compute kernels
@@ -538,7 +360,8 @@ Key contracts:
   attention-to-output projection, optional `head_slices` K/V slicing, and fused residual
   epilogues—eagerly and under `torch.compile(fullgraph=True, dynamic=True)`.
 - **Modular KV-cached LLM decode:** Keep stateful KV-cached attention modular with
-  `prepare_input`, `linear_projections`, `freeze_kv_chunks_`, and `piper_attention_decode`.
+  `prepare_input`, `linear_projections`, `freeze_trellis_kv_pages_`, and
+  `trellis_attention_decode`.
 
 ## Compilation
 

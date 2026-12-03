@@ -10,9 +10,13 @@ from typing import Literal, NoReturn, overload
 import torch
 
 from piper_kernels._validation import validate_positive_finite_float
-from piper_kernels.attention._piper._kv_overlap import _SymInt
-from piper_kernels.attention._piper._kv_pool import (
+
+from ._amd import freeze_trellis_kv_pages_rdna4, run_trellis_kv_attention_rdna4
+from ._overlap import _SymInt
+from ._pool import (
     _INT64_MAX,
+    _TRELLIS_POOL_FIELD_NAMES,
+    TrellisKVPagePool,
     _is_fake_or_compiling,
     _normalize_window_arg,
     _reject_autograd,
@@ -25,12 +29,6 @@ from piper_kernels.attention._piper._kv_pool import (
     _validate_freeze_common,
     _validate_int32_1d,
     _validate_strided_tensor,
-)
-
-from ._amd import freeze_trellis_kv_pages_rdna4, run_trellis_kv_attention_rdna4
-from ._pool import (
-    _TRELLIS_POOL_FIELD_NAMES,
-    TrellisKVPagePool,
     _validate_trellis_pool_tensors,
     supports_rdna4_trellis_kv,
 )

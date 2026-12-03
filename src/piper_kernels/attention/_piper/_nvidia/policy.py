@@ -1,4 +1,4 @@
-"""NVIDIA execution planning for dense, chunked prefill, and Split-KV decode Piper Attention.
+"""NVIDIA execution planning for dense Piper Attention.
 
 Scheduling and backend boundaries:
 - Full query tiles and a ragged final tile share one launch. Full tiles use
@@ -37,10 +37,6 @@ from piper_kernels.attention._scheduling import (
     NUM_WARPS_VALUES,
 )
 
-from .._decode_schedule import (
-    DecodeSchedule,
-    default_decode_schedule,
-)
 from .._validation import WindowMode, resolve_window_mode
 
 ATTENTION_KERNELS = ("triton", "gluon_async_copy")
@@ -252,80 +248,6 @@ def _sm120_execution_plan(
         # two CTAs; even a nonbinding cap can change the aligned kernel's code.
         ragged_strided_output_maxnreg=168 if strided_causal_d64 else None,
     )
-
-
-def _sm120_decode_schedule() -> DecodeSchedule:
-    # SM12x uses DecodeSchedule only for direct live-tail Split-KV decode; finalized pool
-    # slots always execute the native INT8-Q/UINT8-P chunked prefill kernel.
-    return DecodeSchedule(
-        block_n=64,
-        num_warps=4,
-        num_stages=2,
-        tail_qk_precision="tf32x3",
-        pv_precision="tf32",
-        max_tail_splits=4,
-    )
-
-
-def select_decode_schedule(target: AcceleratorTarget, head_dim: int) -> DecodeSchedule:
-    """Return the NVIDIA Split-KV decode schedule for ``target`` and ``head_dim``."""
-    if target.is_cuda_capability(12):
-        return _sm120_decode_schedule()
-    return default_decode_schedule(head_dim)
-
-
-def select_frozen_prefill_splits(
-    base_blocks: int,
-    hint_chunks: int,
-    sm_count: int,
-    bytes_per_split: int,
-    *,
-    allow_subchunk_single: bool = False,
-) -> int:
-    """Select NVIDIA frozen chunk-prefill split count capped by occupancy and 64 MiB partials."""
-    if hint_chunks <= 0:
-        return 1
-    total_tiles = hint_chunks * 16
-    mem_cap = max(1, (64 * 1024 * 1024) // max(1, bytes_per_split))
-    if allow_subchunk_single:
-        if base_blocks < sm_count * 3 and total_tiles >= 8:
-            return min(32, total_tiles // 4, max(1, (sm_count * 3) // base_blocks), mem_cap)
-        return 1
-    if base_blocks < sm_count and hint_chunks >= 2:
-        return min(16, total_tiles // 4, max(1, (sm_count * 2) // base_blocks), mem_cap)
-    return 1
-
-
-def select_prefill_config(
-    target: AcceleratorTarget,
-    *,
-    head_dim: int,
-    is_tail: bool,
-    has_chunk_map: bool = True,
-    has_chunk_splits: bool = False,
-    window_mode: Literal["none", "causal", "windowed"] = "none",
-) -> tuple[int, int, bool, int, int]:
-    """Return ``(block_m, num_warps, split_pv_head_dim, num_stages, loop_num_stages)``."""
-    if target.is_cuda_capability(12):
-        if head_dim == 64:
-            # Free one pipeline buffer register when unmapped FP32 split partials spill at loop=2.
-            loop_stages = 1 if (has_chunk_splits and not has_chunk_map) else 3
-            return 64, 4, False, 3, loop_stages
-        if not is_tail:
-            return 64, 8, True, 2, 2
-        # Windowed D=128 tail needs 8 warps on SM12x to keep zero SASS spills.
-        return 64, 8 if window_mode == "windowed" else 4, True, 2, 1
-    if not is_tail:
-        num_warps = 8 if head_dim == 128 else 4
-        # Unify the PV accumulator for SM80 windowed D=128 to keep zero SASS spills.
-        split_pv = head_dim == 128 and not (
-            window_mode == "windowed" and target.is_cuda_capability(8, 0)
-        )
-        return 64, num_warps, split_pv, 1, 1
-    if head_dim == 128 and not target.is_cuda_capability(8, 0):
-        return 32, 4, False, 1, 1
-    split_pv = head_dim == 128 or target.is_cuda_capability(8, 9)
-    return 64, 8, split_pv, 1, 1
 
 
 def select_execution_plan(

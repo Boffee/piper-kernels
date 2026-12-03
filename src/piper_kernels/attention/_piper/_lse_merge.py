@@ -7,15 +7,18 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from contextlib import nullcontext
 
 import torch
 import triton
 import triton.language as tl
+from torch._guards import detect_fake_mode
 
+from piper_kernels._triton import runtime
 from piper_kernels._triton.runtime import device_context
 
-from ._decode_schedule import REDUCE_NUM_WARPS
-
+REDUCE_NUM_WARPS = 4
+_SUPPORTED_LSE_DTYPES = (torch.float16, torch.bfloat16, torch.float32, torch.float64)
 MAX_MERGE_WAVES = 8
 MERGE_STRIDE_FIELDS: tuple[str, ...] = tuple(
     field
@@ -541,18 +544,188 @@ def launch_merge_attention_lse_chunk(
         )
 
 
-def merge_two_attention_waves(
-    out_a: torch.Tensor,
-    lse_a: torch.Tensor,
-    out_b: torch.Tensor,
-    lse_b: torch.Tensor,
-) -> None:
-    """Merge ``(out_b, lse_b)`` in place into contiguous ``(out_a, lse_a)``."""
-    launch_merge_attention_lse_chunk(
-        (out_a, out_b),
-        (lse_a, lse_b),
-        out_a,
-        lse_a,
-        in_place_0=True,
-        single_pos_inf_wins=True,
+def _require_tensor(value: object, *, name: str) -> torch.Tensor:
+    if not isinstance(value, torch.Tensor):
+        raise TypeError(f"{name} must be a torch.Tensor, got {type(value).__name__}")
+    return value
+
+
+def _validate_lse_waves(
+    outputs: Sequence[torch.Tensor],
+    lses: Sequence[torch.Tensor],
+) -> tuple[tuple[int, ...], torch.dtype, torch.device]:
+    if (
+        not isinstance(outputs, Sequence)
+        or isinstance(outputs, (str, bytes, bytearray))
+        or not isinstance(lses, Sequence)
+        or isinstance(lses, (str, bytes, bytearray))
+    ):
+        raise TypeError("outputs and lses must be sequences of torch.Tensor")
+    if len(outputs) == 0:
+        raise ValueError("outputs and lses must not be empty")
+    if len(outputs) != len(lses):
+        raise ValueError(
+            f"outputs and lses must have equal lengths, got {len(outputs)} and {len(lses)}"
+        )
+
+    ref_out = _require_tensor(outputs[0], name="outputs[0]")
+    if ref_out.ndim < 1:
+        raise ValueError(f"outputs[0] must have at least 1 dim, got {tuple(ref_out.shape)}")
+    ref_shape = tuple(ref_out.shape)
+    ref_lse_shape = ref_shape[:-1]
+    ref_dtype = ref_out.dtype
+    ref_device = ref_out.device
+
+    for idx, (out, lse) in enumerate(zip(outputs, lses, strict=True)):
+        checked_out = _require_tensor(out, name=f"outputs[{idx}]")
+        checked_lse = _require_tensor(lse, name=f"lses[{idx}]")
+        expected_out_dtype: torch.dtype | tuple[torch.dtype, ...] = (
+            _SUPPORTED_LSE_DTYPES if idx == 0 else ref_dtype
+        )
+        for label, tensor, expected_shape, expected_dtype in (
+            (f"outputs[{idx}]", checked_out, ref_shape, expected_out_dtype),
+            (f"lses[{idx}]", checked_lse, ref_lse_shape, _SUPPORTED_LSE_DTYPES),
+        ):
+            if tensor.device != ref_device:
+                raise ValueError(
+                    f"outputs[{idx}] and lses[{idx}] must share device {ref_device}, "
+                    f"got {checked_out.device} and {checked_lse.device}"
+                )
+            if tensor.layout is not torch.strided:
+                raise ValueError(f"{label} must use strided layout")
+            if (
+                tensor.dtype not in expected_dtype
+                if isinstance(expected_dtype, tuple)
+                else tensor.dtype is not expected_dtype
+            ):
+                if isinstance(expected_dtype, tuple):
+                    raise ValueError(
+                        f"{label} must use a supported floating dtype "
+                        f"(float16, bfloat16, float32, or float64), got {tensor.dtype}"
+                    )
+                raise ValueError(
+                    f"{label} dtype ({tensor.dtype}) must match outputs[0] ({ref_dtype})"
+                )
+            if tuple(tensor.shape) != expected_shape:
+                raise ValueError(f"{label} shape {tuple(tensor.shape)} must match {expected_shape}")
+    return ref_shape, ref_dtype, ref_device
+
+
+def merge_attention_lse(
+    outputs: Sequence[torch.Tensor],
+    lses: Sequence[torch.Tensor],
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Merge multi-wave attention outputs and natural-log LSE values.
+
+    Args:
+        outputs: Non-empty sequence of strided attention outputs sharing shape
+            ``[..., head_dim]`` (at least 1-D), device, and dtype in
+            ``{float16, bfloat16, float32, float64}``.
+        lses: Matching-length sequence of strided natural-log LSE tensors sharing
+            shape ``outputs[0].shape[:-1]`` and device, each independently using a dtype
+            in ``{float16, bfloat16, float32, float64}``.
+
+    Returns:
+        ``(merged_out, merged_lse)`` with ``merged_out`` cast back to
+        ``outputs[0].dtype`` and ``merged_lse`` in ``float64`` if any input uses
+        ``float64``, otherwise ``float32``. Accumulates under disabled autocast with
+        exact ``-inf`` wave masking and ``NaN`` propagation (``+inf`` LSE yields
+        ``NaN``), supporting differentiable autograd, eager execution, and
+        ``torch.compile(fullgraph=True)``.
+    """
+    ref_shape, ref_dtype, ref_device = _validate_lse_waves(outputs, lses)
+    acc_dtype = (
+        torch.float64
+        if ref_dtype is torch.float64 or any(lse.dtype is torch.float64 for lse in lses)
+        else torch.float32
     )
+    needs_grad = torch.is_grad_enabled() and any(t.requires_grad for t in (*outputs, *lses))
+    is_compiling = torch.compiler.is_compiling()
+    is_standalone_fake = (not is_compiling) and (detect_fake_mode((*outputs, *lses)) is not None)
+    triton_ok = (
+        (ref_device.type == "cuda")
+        and (not needs_grad)
+        and (acc_dtype is torch.float32)
+        and (not is_standalone_fake)
+    )
+    if triton_ok and not is_compiling:
+        triton_ok = not any(t.is_neg() or t.is_conj() for t in (*outputs, *lses))
+    if triton_ok:
+        if is_compiling:
+            outputs = [torch.resolve_neg(torch.resolve_conj(t)) for t in outputs]
+            lses = [torch.resolve_neg(torch.resolve_conj(t)) for t in lses]
+        if is_compiling or runtime.supports_device(ref_device):
+            head_dim = ref_shape[-1]
+            if head_dim > 0 and can_launch_merge_attention_lse(outputs, lses):
+                total_rows = 1
+                for dim in ref_shape[:-1]:
+                    total_rows *= dim
+                merged_out = torch.empty(ref_shape, device=ref_device, dtype=ref_dtype)
+                merged_lse = torch.empty(ref_shape[:-1], device=ref_device, dtype=torch.float32)
+                if total_rows == 0:
+                    return merged_out, merged_lse
+                if len(outputs) <= 8:
+                    launch_merge_attention_lse_chunk(outputs, lses, merged_out, merged_lse)
+                    return merged_out, merged_lse
+                remaining_out = list(outputs)
+                remaining_lse = list(lses)
+                while len(remaining_out) > 8:
+                    acc_out = torch.empty(ref_shape, device=ref_device, dtype=torch.float32)
+                    acc_lse = torch.empty(ref_shape[:-1], device=ref_device, dtype=torch.float32)
+                    launch_merge_attention_lse_chunk(
+                        remaining_out[:7], remaining_lse[:7], acc_out, acc_lse
+                    )
+                    remaining_out = [acc_out, *remaining_out[7:]]
+                    remaining_lse = [acc_lse, *remaining_lse[7:]]
+                launch_merge_attention_lse_chunk(
+                    remaining_out, remaining_lse, merged_out, merged_lse
+                )
+                return merged_out, merged_lse
+
+    autocast_ctx = (
+        torch.amp.autocast(device_type=ref_device.type, enabled=False)
+        if torch.amp.is_autocast_available(ref_device.type)
+        else nullcontext()
+    )
+    with autocast_ctx:
+        out_stack = torch.stack([out.to(acc_dtype) for out in outputs], dim=0)
+        lse_stack = torch.stack([lse.to(acc_dtype) for lse in lses], dim=0)
+        valid = lse_stack != -float("inf")
+        has_nan = torch.isnan(lse_stack).any(dim=0)
+        max_lse = torch.where(has_nan, float("nan"), lse_stack.amax(dim=0))
+        has_any = max_lse != -float("inf")
+        safe_max = torch.where(has_any, max_lse, 0.0)
+        weights = torch.where(
+            valid,
+            torch.exp(torch.where(valid, lse_stack - safe_max.unsqueeze(0), 0.0)),
+            0.0,
+        )
+        safe_out = torch.where(valid.unsqueeze(-1), out_stack, 0.0)
+        denom = weights.sum(dim=0)
+        safe_denom = torch.where(has_any, denom, 1.0)
+        norm_weights = torch.where(
+            has_any.unsqueeze(0),
+            weights / safe_denom.unsqueeze(0),
+            0.0,
+        )
+        merged_out = torch.where(
+            has_any.unsqueeze(-1),
+            (norm_weights.unsqueeze(-1) * safe_out).sum(dim=0),
+            0.0,
+        )
+        merged_lse = torch.where(
+            has_any,
+            safe_max + torch.log(safe_denom),
+            -float("inf"),
+        )
+        return merged_out.to(ref_dtype), merged_lse
+
+
+__all__ = [
+    "MAX_MERGE_WAVES",
+    "MERGE_STRIDE_FIELDS",
+    "REDUCE_NUM_WARPS",
+    "can_launch_merge_attention_lse",
+    "launch_merge_attention_lse_chunk",
+    "merge_attention_lse",
+]

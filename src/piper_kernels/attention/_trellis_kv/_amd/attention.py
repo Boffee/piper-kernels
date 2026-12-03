@@ -15,8 +15,8 @@ from triton.experimental.gluon import language as gl
 from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_options
 from piper_kernels._triton.runtime import device_context
 from piper_kernels.attention._kernels.piper._amd._wmma import int8_wmma, uint8_int8_wmma
-from piper_kernels.attention._piper._kv_overlap import _SymInt
 
+from .._overlap import _SymInt
 from .._pool import TRELLIS_KV_SPARSE_BLOCK_TOKENS, TRELLIS_KV_STATE_BITS
 from ..triton import (
     _live_tail_attn_kernel,
