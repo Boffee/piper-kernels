@@ -2505,12 +2505,12 @@ def test_fused_norm_rotate_quantize_kernel_compiles_zero_spills(
 
 
 @pytest.mark.parametrize(
-    ("transport", "world_size", "rank", "poll_n", "block_k", "num_warps", "is_vec16"),
+    ("transport", "world_size", "block_k", "num_warps", "is_vec16"),
     [
-        pytest.param("p2p_push", 2, 0, 1, 2048, 8, True, id="p2p-w2-k2048"),
-        pytest.param("host_mapped", 4, 3, 4, 4096, 8, True, id="host-w4-k4096"),
-        pytest.param("p2p_push", 2, 1, 1, 8192, 16, True, id="p2p-w2-k8192"),
-        pytest.param("host_mapped", 2, 0, 1, 2048, 8, False, id="host-w2-k2048-unaligned"),
+        pytest.param("p2p_push", 2, 2048, 8, True, id="p2p-w2-k2048"),
+        pytest.param("host_mapped", 4, 4096, 8, True, id="host-w4-k4096"),
+        pytest.param("p2p_push", 2, 8192, 16, True, id="p2p-w2-k8192"),
+        pytest.param("host_mapped", 2, 2048, 8, False, id="host-w2-k2048-unaligned"),
     ],
 )
 @pytest.mark.parametrize(
@@ -2533,8 +2533,6 @@ def test_all_reduce_rms_norm_rotate_quantize_kernel_compiles_zero_spills(
     target: tuple[str, int | str, int],
     transport: str,
     world_size: int,
-    rank: int,
-    poll_n: int,
     block_k: int,
     num_warps: int,
     is_vec16: bool,
@@ -2558,10 +2556,12 @@ def test_all_reduce_rms_norm_rotate_quantize_kernel_compiles_zero_spills(
         "data_ptrs_ptr": "*i64",
         "flag_ptrs_ptr": "*i64",
         "state_ptr": "*i64",
+        "rank": "i32",
         "rows": "i32",
         "row_units": "i32",
-        "slot_units": "i32",
+        "slot_units": "i64",
         "row_slot_units": "i32",
+        "flag_row_stride": "i32",
         "sr_row": "i64",
         "sw": "i64",
         "sg_row": "i64",
@@ -2572,11 +2572,8 @@ def test_all_reduce_rms_norm_rotate_quantize_kernel_compiles_zero_spills(
     }
     constexprs: dict[str, object] = {
         "group_size": 256,
-        "rank": rank,
         "world_size": world_size,
-        "poll_n": poll_n,
         "num_slots": 2,
-        "flag_row_stride": 16,
         "block_k": block_k,
         "vec_elems": 8,
         "is_p2p_push": transport == "p2p_push",
@@ -2589,16 +2586,14 @@ def test_all_reduce_rms_norm_rotate_quantize_kernel_compiles_zero_spills(
         "gate_is_sigmoid": False,
         "has_norm_out": True,
         "has_static_scale": False,
-        "single_block": False,
         "accelerator_backend": gpu_target.backend,
         "reciprocal_scale": gpu_target.backend == "hip",
     }
-    attrs = {(i,): [["tt.divisibility", 16]] for i in (0, 8, 9, 10)}
     source = ASTSource(
         int8_triton.all_reduce_rms_norm_rotate_quantize_rows_kernel,
         sig,
         constexprs=constexprs,
-        attrs=attrs,
+        attrs={},
     )
     if gpu_target.backend == "hip":
         compiled = triton.compile(source, target=gpu_target, options={"num_warps": num_warps})

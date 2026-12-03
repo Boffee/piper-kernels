@@ -404,7 +404,7 @@ def _apply_collective_norm_or_residual(
         norm_gate_type=norm_spec.gate_type,
         timeout_ns=collective_spec.timeout_ns,
     )
-    if norm_out is not None and out_arg is None and result.numel() > 0:
+    if not mb._is_warmup_only() and norm_out is not None and out_arg is None and result.numel() > 0:
         norm_out.copy_(result)
     return result
 
@@ -551,6 +551,18 @@ def _try_fused_convrot_int8_collective(
     ):
         return None
     mb = collective_spec.mailbox
+    warmup_only = mb._is_warmup_only()
+    if warmup_only and (mb._is_fake_or_meta() or isinstance(input, FakeTensor)):
+        return PreparedInput(
+            format="convrot_int8",
+            data=input.new_empty((*leading_shape, in_features), dtype=torch.int8),
+            logical_dtype=logical_dtype,
+            leading_shape=leading_shape,
+            in_features=in_features,
+            scale=input.new_empty(leading_shape, dtype=torch.float32),
+            group_size=group_size,
+            input_scale_source=input_scale_source,
+        )
     if not can_fuse_all_reduce_rows(
         rows,
         in_features,
@@ -568,8 +580,16 @@ def _try_fused_convrot_int8_collective(
     )
     gate_2d: torch.Tensor | None = None
     if norm_spec is not None and norm_spec.gate is not None:
-        gate_src = norm_spec.gate if _can_view_2d(norm_spec.gate) else norm_spec.gate.contiguous()
-        gate_2d = _as_2d_view(gate_src, rows, in_features)
+        if _can_view_2d(norm_spec.gate):
+            gate_2d = _as_2d_view(norm_spec.gate, rows, in_features)
+        elif warmup_only:
+            gate_2d = torch.empty(
+                (rows, in_features),
+                dtype=norm_spec.gate.dtype,
+                device=norm_spec.gate.device,
+            )
+        else:
+            gate_2d = _as_2d_view(norm_spec.gate.contiguous(), rows, in_features)
     norm_out_2d = (
         None
         if (norm_spec is None or norm_spec.norm_out is None)
@@ -598,8 +618,9 @@ def _try_fused_convrot_int8_collective(
             norm_gate_type="silu" if norm_spec is None else norm_spec.gate_type,
             norm_out_2d=norm_out_2d,
             input_scale=input_scale_source,
+            warmup_only=warmup_only,
         )
-    if norm_spec is not None:
+    if norm_spec is not None and not warmup_only:
         if norm_spec.residual is not None:
             torch.autograd.graph.increment_version(norm_spec.residual)
         if norm_spec.norm_out is not None:
@@ -757,6 +778,17 @@ def _prepare_convrot_int8(
             source = collective_ops.all_reduce(
                 input, collective_spec.mailbox, timeout_ns=collective_spec.timeout_ns
             )
+            if collective_spec.mailbox._is_warmup_only():
+                return PreparedInput(
+                    format="convrot_int8",
+                    data=input.new_empty((*leading_shape, in_features), dtype=torch.int8),
+                    logical_dtype=logical_dtype,
+                    leading_shape=leading_shape,
+                    in_features=in_features,
+                    scale=input.new_empty(leading_shape, dtype=torch.float32),
+                    group_size=group_size,
+                    input_scale_source=input_scale_source,
+                )
         if norm_spec is not None:
             if activation_fn is None and not up_first:
                 fused = _try_fused_convrot_int8_norm(
@@ -822,6 +854,15 @@ def _prepare_moe_convrot_rotated(
             f"MoE input preparation requires a supported CUDA or ROCm GPU, got {input.device}"
         )
     source = _apply_collective_norm_or_residual(input, collective_spec, norm_spec)
+    if collective_spec is not None and collective_spec.mailbox._is_warmup_only():
+        return PreparedInput(
+            format="convrot_rotated",
+            data=input.new_empty((*leading_shape, hidden_size), dtype=torch.float32),
+            logical_dtype=weights.logical_dtype,
+            leading_shape=leading_shape,
+            in_features=hidden_size,
+            group_size=weights.group_size,
+        )
     resolved = source.resolve_neg().resolve_conj().contiguous()
     if not is_compiling and not is_fake:
         assert isinstance(rows, int)
@@ -963,6 +1004,16 @@ def _prepare_validated_input(
         converted_input = _apply_collective_norm_or_residual(
             converted_input, collective_spec, norm_spec
         )
+        if collective_spec is not None and collective_spec.mailbox._is_warmup_only():
+            return PreparedInput(
+                format="dense",
+                data=converted_input.new_empty(
+                    (*leading_shape, in_features), dtype=converted_weight.dtype
+                ),
+                logical_dtype=converted_weight.dtype,
+                leading_shape=leading_shape,
+                in_features=in_features,
+            )
         return _prepare_dense_activation(
             converted_input,
             converted_weight.dtype,
@@ -975,6 +1026,16 @@ def _prepare_validated_input(
     converted_input = _apply_collective_norm_or_residual(
         converted_input, collective_spec, norm_spec
     )
+    if collective_spec is not None and collective_spec.mailbox._is_warmup_only():
+        return PreparedInput(
+            format="dense",
+            data=converted_input.new_empty(
+                (*leading_shape, in_features), dtype=converted_weight.dtype
+            ),
+            logical_dtype=converted_weight.dtype,
+            leading_shape=leading_shape,
+            in_features=in_features,
+        )
 
     return _prepare_dense_activation(
         converted_input,
@@ -1555,6 +1616,8 @@ def _convert_projection_specs(
             torch.Tensor, torch.dtype, torch.Tensor | None, torch.dtype | None, int | torch.SymInt
         ]
     ],
+    *,
+    warmup_only: bool = False,
 ) -> tuple[
     list[tuple[torch.Tensor, torch.Tensor | None, int | torch.SymInt, _PrepDescriptor]],
     int,
@@ -1572,7 +1635,11 @@ def _convert_projection_specs(
         )
         canonical_bias = (
             converted_bias
-            if converted_bias is None or not isinstance(converted_weight, QuantizedWeight)
+            if (
+                converted_bias is None
+                or warmup_only
+                or not isinstance(converted_weight, QuantizedWeight)
+            )
             else converted_bias.contiguous()
         )
         descriptor = _weight_prep_descriptor(device, converted_weight)
@@ -1580,6 +1647,42 @@ def _convert_projection_specs(
             unique_descriptors.append(descriptor)
         prepared_specs.append((converted_weight, canonical_bias, in_features, descriptor))
     return prepared_specs, len(unique_descriptors)
+
+
+def _warmup_linear_projections(
+    converted_input: torch.Tensor,
+    prepared_specs: Sequence[
+        tuple[torch.Tensor, torch.Tensor | None, int | torch.SymInt, _PrepDescriptor]
+    ],
+    num_unique_descriptors: int,
+    leading_shape: tuple[int | torch.SymInt, ...],
+    activation_fn: InputActivation | None,
+    up_first: bool,
+    norm_spec: _NormSpec | None,
+    collective_spec: _CollectiveSpec,
+) -> tuple[torch.Tensor, ...]:
+    if num_unique_descriptors > 1:
+        _apply_collective_norm_or_residual(converted_input, collective_spec, norm_spec)
+    else:
+        first_weight, _, first_in_features, _ = prepared_specs[0]
+        _prepare_validated_input(
+            converted_input,
+            first_weight,
+            leading_shape,
+            first_in_features,
+            activation_fn,
+            up_first,
+            norm_spec,
+            collective_spec,
+        )
+    return tuple(
+        torch.empty(
+            (*leading_shape, w.shape[0]),
+            dtype=w.dtype,
+            device=converted_input.device,
+        )
+        for w, _, _, _ in prepared_specs
+    )
 
 
 def linear_projections(  # noqa: PLR0913
@@ -1703,9 +1806,23 @@ def linear_projections(  # noqa: PLR0913
             _apply_collective_norm_or_residual(converted_input, collective_spec, res_only)
         return ()
 
+    warmup_only = collective_spec is not None and collective_spec.mailbox._is_warmup_only()
     prepared_specs, num_unique_descriptors = _convert_projection_specs(
-        converted_input.device, validated_specs
+        converted_input.device, validated_specs, warmup_only=warmup_only
     )
+    leading_shape = tuple(validated_input.shape[:-1])
+    if warmup_only:
+        assert collective_spec is not None
+        return _warmup_linear_projections(
+            converted_input,
+            prepared_specs,
+            num_unique_descriptors,
+            leading_shape,
+            activation_fn,
+            up_first,
+            norm_spec,
+            collective_spec,
+        )
     if (norm_spec is not None or collective_spec is not None) and num_unique_descriptors > 1:
         prep_input = _apply_collective_norm_or_residual(converted_input, collective_spec, norm_spec)
         prep_norm_spec: _NormSpec | None = None
@@ -1715,7 +1832,6 @@ def linear_projections(  # noqa: PLR0913
         prep_norm_spec = norm_spec
         prep_collective_spec = collective_spec
 
-    leading_shape = tuple(validated_input.shape[:-1])
     cache: list[tuple[_PrepDescriptor, PreparedInput]] = []
     outputs: list[torch.Tensor] = []
     for converted_weight, canonical_bias, in_features, descriptor in prepared_specs:

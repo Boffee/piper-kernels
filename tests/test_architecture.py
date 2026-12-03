@@ -57,7 +57,7 @@ _BENCHMARK_PRIVATE_IMPORT_MAX: dict[str, int] = {
 # Legacy private piper_kernels import totals in tests/ (lower as tests decouple).
 # Re-baselined after enforcing strict `_` boundaries on all internal kernel/reference modules.
 _MAX_TEST_PRIVATE_IMPORT_FILES = 114
-_MAX_TEST_PRIVATE_IMPORTS = 436
+_MAX_TEST_PRIVATE_IMPORTS = 434
 
 # Legacy private-global monkeypatch totals in tests/ (lower as tests decouple).
 # Re-baselined after enforcing strict `_` boundaries on all internal kernel/reference modules.

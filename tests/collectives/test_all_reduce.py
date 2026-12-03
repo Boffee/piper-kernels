@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import subprocess
 import sys
 import threading
 import time
@@ -10,22 +11,27 @@ import time
 import pytest
 import torch
 import triton
+import triton.knobs as triton_knobs
 from _accelerators import mock_cuda_target, mock_rocm_target
 from _nvidia_resources import compile_with_spill_stores
 from torch._subclasses.fake_tensor import FakeTensorMode
 from triton.backends.compiler import GPUTarget
 from triton.compiler import ASTSource
 
+from piper_kernels import linear_prepared, linear_projections, prepare_input
 from piper_kernels.collectives import (
     CollectiveMailbox,
     CollectiveTransport,
+    all_gather,
     all_reduce,
     barrier,
     collective_capabilities,
     collective_mailbox_specs,
+    reduce_scatter,
 )
+from piper_kernels.collectives import _triton as collective_triton
 from piper_kernels.collectives._reference import all_reduce_reference
-from piper_kernels.collectives._triton import barrier_kernel
+from piper_kernels.weights import ConvRotInt8Tensor
 
 from ._helpers import (
     HIP_ONLY,
@@ -71,7 +77,7 @@ def test_collective_capabilities_nvidia_targets_and_platforms(
         assert caps.default_enabled
         assert caps.supported_transports == ("p2p_push", "host_mapped")
         assert caps.supported_reduce_dtypes == (torch.float16, torch.bfloat16, torch.float32)
-        assert caps.max_world_size == 8
+        assert caps.max_world_size == 4
         assert caps.default_timeout_ns == 2_000_000_000
         assert not caps.requires_host_stream_flush
         assert caps.reason is None
@@ -125,7 +131,7 @@ def test_collective_capabilities_amd_targets(monkeypatch: pytest.MonkeyPatch) ->
 
 
 def test_collective_mailbox_specs_layout_and_validation() -> None:
-    for world_size in (2, 3, 4, 8):
+    for world_size in (2, 3, 4):
         host_specs = collective_mailbox_specs(
             world_size,
             transport="host_mapped",
@@ -153,10 +159,16 @@ def test_collective_mailbox_specs_layout_and_validation() -> None:
         assert p2p_specs.flag_row_stride == 16
         assert p2p_specs.flag_shape_per_rank == (2, world_size, 16)
 
+    large_specs = collective_mailbox_specs(
+        2, transport="host_mapped", slot_bytes=1 << 31, num_slots=2
+    )
+    assert large_specs.slot_bytes == 1 << 31
+    assert large_specs.data_bytes_per_rank == 1 << 32
+
     with pytest.raises(ValueError, match="world_size"):
         collective_mailbox_specs(1)
     with pytest.raises(ValueError, match="world_size"):
-        collective_mailbox_specs(9)
+        collective_mailbox_specs(5)
     with pytest.raises(TypeError, match="world_size"):
         collective_mailbox_specs(True)  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="transport"):
@@ -171,6 +183,12 @@ def test_collective_mailbox_specs_layout_and_validation() -> None:
         collective_mailbox_specs(2, max_blocks=0)
     with pytest.raises(ValueError, match="max_blocks"):
         collective_mailbox_specs(2, max_blocks=65)
+    with pytest.raises(ValueError, match="data_bytes_per_rank"):
+        collective_mailbox_specs(2, transport="p2p_push", slot_bytes=1 << 61, num_slots=2)
+    with pytest.raises(ValueError, match="flag_bytes_per_rank"):
+        collective_mailbox_specs(
+            4, transport="host_mapped", slot_bytes=256, num_slots=1 << 52, max_blocks=64
+        )
 
 
 def test_mailbox_and_op_validation_with_fake_tensors(
@@ -240,16 +258,17 @@ def test_mailbox_and_op_validation_with_fake_tensors(
                 state=state,
                 specs=specs,
             )
-        with pytest.raises(ValueError, match="timeout_ns"):
-            CollectiveMailbox(
-                rank=0,
-                device=dev,
-                data_ptrs=dptrs,
-                flag_ptrs=fptrs,
-                state=state,
-                specs=specs,
-                timeout_ns=-1,
-            )
+        for bad_timeout in (-1, 1 << 63):
+            with pytest.raises(ValueError, match="timeout_ns"):
+                CollectiveMailbox(
+                    rank=0,
+                    device=dev,
+                    data_ptrs=dptrs,
+                    flag_ptrs=fptrs,
+                    state=state,
+                    specs=specs,
+                    timeout_ns=bad_timeout,
+                )
 
         monkeypatch.setattr(sys, "platform", "win32")
         with pytest.raises(ValueError, match="allow_unvalidated=True"):
@@ -284,8 +303,52 @@ def test_mailbox_and_op_validation_with_fake_tensors(
         grad_x = torch.empty((1, 64), dtype=torch.bfloat16, device=dev, requires_grad=True)
         with pytest.raises(RuntimeError, match="autograd"):
             all_reduce(grad_x, mb)
-        with pytest.raises(ValueError, match="timeout_ns"):
-            barrier(mb, timeout_ns=-5)
+        for bad_timeout in (-5, 1 << 63):
+            with pytest.raises(ValueError, match="timeout_ns"):
+                barrier(mb, timeout_ns=bad_timeout)
+
+
+def test_mailbox_warmup_validation_with_fake_tensors(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sys, "platform", "linux")
+    mock_cuda_target(monkeypatch, (12, 0))
+    specs = collective_mailbox_specs(2, transport="p2p_push")
+    with FakeTensorMode():
+        dev = torch.device("cuda", 0)
+        mb = CollectiveMailbox(
+            rank=0,
+            device=dev,
+            data_ptrs=torch.empty(2, dtype=torch.int64, device=dev),
+            flag_ptrs=torch.empty(2, dtype=torch.int64, device=dev),
+            state=torch.empty(3, dtype=torch.int64, device=dev),
+            specs=specs,
+        )
+        mb.warmup()
+        mb.warmup(ops=("all_reduce", "barrier"), dtypes=(torch.bfloat16, torch.float32))
+        mb.warmup(ops=("all_gather",), dtypes=(), include_unaligned=True)
+        fake_x = torch.empty((2, 64), dtype=torch.bfloat16, device=dev)
+        fake_res = torch.empty((2, 64), dtype=torch.bfloat16, device=dev)
+        fake_w = torch.empty((64,), dtype=torch.bfloat16, device=dev)
+        with mb.warmup_only():
+            with mb.warmup_only():
+                out = all_reduce(fake_x, mb, residual=fake_res, norm_weight=fake_w)
+                assert out.shape == (2, 64)
+                rs = reduce_scatter(fake_x, mb, dim=0)
+                assert rs.shape == (1, 64)
+                ag = all_gather(rs, mb, dim=0)
+                assert ag.shape == (2, 64)
+                barrier(mb)
+            with pytest.raises(ValueError, match="dtype"):
+                all_reduce(torch.empty((2, 64), dtype=torch.int32, device=dev), mb)
+        with pytest.raises(TypeError, match="include_unaligned"):
+            mb.warmup(include_unaligned=1)  # type: ignore[arg-type]
+        with pytest.raises(TypeError, match="ops"):
+            mb.warmup(ops="all_reduce")  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="unsupported collective op"):
+            mb.warmup(ops=("all_to_all",))  # type: ignore[arg-type]
+        with pytest.raises(TypeError, match="dtypes"):
+            mb.warmup(dtypes=torch.bfloat16)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="unsupported reduction dtype"):
+            mb.warmup(dtypes=(torch.int32,))
 
 
 def test_all_reduce_reference_fp32_accumulation() -> None:
@@ -316,8 +379,6 @@ def test_all_reduce_reference_fp32_accumulation() -> None:
     (
         "transport",
         "world_size",
-        "rank",
-        "poll_n",
         "num_slots",
         "single_tile",
         "is_vec16",
@@ -325,16 +386,12 @@ def test_all_reduce_reference_fp32_accumulation() -> None:
         "vec_elems",
     ),
     [
-        pytest.param("p2p_push", 2, 0, 1, 2, True, True, "*bf16", 8, id="p2p-w2-decode-bf16"),
-        pytest.param("p2p_push", 4, 3, 4, 2, True, True, "*fp16", 8, id="p2p-w4-decode-fp16"),
-        pytest.param("p2p_push", 2, 1, 1, 2, False, True, "*fp32", 4, id="p2p-w2-chunked-fp32"),
-        pytest.param("host_mapped", 2, 1, 1, 2, True, True, "*bf16", 8, id="host-w2-decode-bf16"),
-        pytest.param(
-            "host_mapped", 8, 7, 8, 3, False, True, "*bf16", 8, id="host-w8-chunked3-bf16"
-        ),
-        pytest.param(
-            "host_mapped", 2, 0, 1, 2, True, False, "*bf16", 8, id="host-w2-unaligned-tail"
-        ),
+        pytest.param("p2p_push", 2, 2, True, True, "*bf16", 8, id="p2p-w2-decode-bf16"),
+        pytest.param("p2p_push", 4, 2, True, True, "*fp16", 8, id="p2p-w4-decode-fp16"),
+        pytest.param("p2p_push", 2, 2, False, True, "*fp32", 4, id="p2p-w2-chunked-fp32"),
+        pytest.param("host_mapped", 2, 2, True, True, "*bf16", 8, id="host-w2-decode-bf16"),
+        pytest.param("host_mapped", 4, 3, False, True, "*bf16", 8, id="host-w4-chunked3-bf16"),
+        pytest.param("host_mapped", 2, 2, True, False, "*bf16", 8, id="host-w2-unaligned-tail"),
     ],
 )
 @pytest.mark.parametrize(
@@ -350,8 +407,6 @@ def test_all_reduce_kernel_compiles_zero_spills_and_vectorized(
     target: GPUTarget,
     transport: CollectiveTransport,
     world_size: int,
-    rank: int,
-    poll_n: int,
     num_slots: int,
     single_tile: bool,
     is_vec16: bool,
@@ -363,8 +418,6 @@ def test_all_reduce_kernel_compiles_zero_spills_and_vectorized(
         ptr_sig=dtype_sig,
         transport=transport,
         world_size=world_size,
-        rank=rank,
-        poll_n=poll_n,
         num_slots=num_slots,
         block_elems=128 * vec_elems,
         vec_elems=vec_elems,
@@ -388,28 +441,19 @@ def test_barrier_kernel_compiles_zero_spills(target: GPUTarget) -> None:
     sig = {
         "flag_ptrs_ptr": "*i64",
         "state_ptr": "*i64",
+        "rank": "i32",
+        "flag_row_stride": "i32",
         "timeout_ns": "i64",
-        "rank": "constexpr",
         "world_size": "constexpr",
-        "poll_n": "constexpr",
         "num_slots": "constexpr",
-        "flag_row_stride": "constexpr",
         "is_p2p_push": "constexpr",
     }
     constexprs: dict[str, object] = {
-        "rank": 0,
         "world_size": 4,
-        "poll_n": 4,
         "num_slots": 2,
-        "flag_row_stride": 16,
         "is_p2p_push": True,
     }
-    source = ASTSource(
-        barrier_kernel,
-        sig,
-        constexprs=constexprs,
-        attrs={(0,): [["tt.divisibility", 16]], (1,): [["tt.divisibility", 16]]},
-    )
+    source = ASTSource(collective_triton.barrier_kernel, sig, constexprs=constexprs, attrs={})
     if target.backend == "hip":
         compiled = triton.compile(source, target=target, options={"num_warps": 1})
         amdgcn = compiled.asm["amdgcn"]
@@ -419,6 +463,177 @@ def test_barrier_kernel_compiles_zero_spills(target: GPUTarget) -> None:
         return
     _, spills = compile_with_spill_stores(source, target=target, options={"num_warps": 1})
     assert spills == 0
+
+
+@HIP_ONLY
+def test_hip_wide_storage_shares_specialization_with_small_mock_tensors() -> None:
+    """HIP buffer-op (>2 GiB) pointers must share the exact specialization of warmup MockTensors."""
+    from triton.backends.amd.compiler import HIPBackend  # noqa: PLC0415
+    from triton.runtime.jit import MockTensor, create_function_from_signature  # noqa: PLC0415
+
+    class _WideMockTensor(MockTensor):
+        @staticmethod
+        def ptr_range() -> int:
+            return 1 << 32
+
+    backend = HIPBackend(GPUTarget("hip", "gfx1201", 32))
+    small_bf16 = MockTensor(torch.bfloat16)
+    wide_bf16 = _WideMockTensor(torch.bfloat16)
+    small_i64 = MockTensor(torch.int64)
+    wide_i64 = _WideMockTensor(torch.int64)
+
+    chunked_binder = create_function_from_signature(
+        collective_triton.chunked_collective_kernel.signature,
+        collective_triton.chunked_collective_kernel.params,
+        backend,
+    )
+    _, spec_small, _ = chunked_binder(
+        small_bf16,
+        small_bf16,
+        small_i64,
+        small_i64,
+        small_i64,
+        0,
+        1,
+        0,
+        1,
+        0,
+        1,
+        1,
+        16,
+        0,
+        False,
+        False,
+        op_kind="all_reduce",
+        world_size=2,
+        num_slots=2,
+        block_elems=1024,
+        vec_elems=8,
+        is_p2p_push=True,
+        is_vec16=True,
+        is_outer_1=True,
+        is_single_tile=True,
+    )
+    _, spec_wide, _ = chunked_binder(
+        wide_bf16,
+        wide_bf16,
+        wide_i64,
+        wide_i64,
+        wide_i64,
+        1,
+        288,
+        16,
+        1 << 31,
+        1 << 31,
+        1 << 31,
+        4,
+        32,
+        3_000_000_000,
+        True,
+        True,
+        op_kind="all_reduce",
+        world_size=2,
+        num_slots=2,
+        block_elems=1024,
+        vec_elems=8,
+        is_p2p_push=True,
+        is_vec16=True,
+        is_outer_1=True,
+        is_single_tile=True,
+    )
+    assert spec_small == spec_wide
+
+    barrier_binder = create_function_from_signature(
+        collective_triton.barrier_kernel.signature,
+        collective_triton.barrier_kernel.params,
+        backend,
+    )
+    _, b_small, _ = barrier_binder(
+        small_i64, small_i64, 0, 16, 0, world_size=2, num_slots=2, is_p2p_push=True
+    )
+    _, b_wide, _ = barrier_binder(
+        wide_i64, wide_i64, 1, 32, 3_000_000_000, world_size=2, num_slots=2, is_p2p_push=True
+    )
+    assert b_small == b_wide
+
+    fused_binder = create_function_from_signature(
+        collective_triton.all_reduce_fused_rows_kernel.signature,
+        collective_triton.all_reduce_fused_rows_kernel.params,
+        backend,
+    )
+    _, f_small, _ = fused_binder(
+        small_bf16,
+        small_bf16,
+        small_bf16,
+        small_bf16,
+        small_bf16,
+        small_i64,
+        small_i64,
+        small_i64,
+        0,
+        1,
+        1,
+        1,
+        1,
+        16,
+        1,
+        1,
+        1,
+        1e-5,
+        0.0,
+        0,
+        world_size=2,
+        num_slots=2,
+        block_k=4096,
+        vec_elems=8,
+        is_p2p_push=True,
+        is_vec16=True,
+        has_residual=True,
+        has_rms_norm=True,
+        has_norm_weight=True,
+        has_norm_weight_offset=False,
+        w_is_unit_stride=True,
+        has_norm_gate=False,
+        gate_is_sigmoid=False,
+        store_out=True,
+    )
+    _, f_wide, _ = fused_binder(
+        wide_bf16,
+        wide_bf16,
+        wide_bf16,
+        wide_bf16,
+        wide_bf16,
+        wide_i64,
+        wide_i64,
+        wide_i64,
+        1,
+        2,
+        288,
+        1 << 31,
+        288,
+        32,
+        2304,
+        1,
+        2304,
+        1e-5,
+        1.0,
+        3_000_000_000,
+        world_size=2,
+        num_slots=2,
+        block_k=4096,
+        vec_elems=8,
+        is_p2p_push=True,
+        is_vec16=True,
+        has_residual=True,
+        has_rms_norm=True,
+        has_norm_weight=True,
+        has_norm_weight_offset=False,
+        w_is_unit_stride=True,
+        has_norm_gate=False,
+        gate_is_sigmoid=False,
+        store_out=True,
+    )
+    assert f_small == f_wide
 
 
 # ---------------------------------------------------------------------------
@@ -446,6 +661,9 @@ def test_all_reduce_same_device_matches_reference(
         num_slots=2,
         max_blocks=2,
     )
+    # Preload both all_reduce and barrier because the worker pipelines them back-to-back
+    # on concurrent streams without synchronizing between ops.
+    mailboxes[0].warmup(ops=("all_reduce", "barrier"), dtypes=(dtype,), include_unaligned=True)
     streams = [torch.cuda.Stream(device=device) for _ in range(world_size)]
     rtol, atol = tolerance(dtype)
 
@@ -728,12 +946,505 @@ def test_all_reduce_cuda_graph_multi_replay_same_device() -> None:
                 graphs[r].replay()
         streams[r].synchronize()
 
-    run_parallel(_replay, 2, preload=False)
+    run_parallel(_replay, 2)
 
     for r in range(2):
         assert int(mailboxes[r].status.item()) == 0
         assert int(states[r][0].item()) == 1 + 40
         torch.testing.assert_close(outs[r], expected, rtol=1e-2, atol=1e-2)
+
+
+def _exercise_post_warmup_collectives(
+    device: torch.device,
+    mailboxes: list[CollectiveMailbox],
+    streams: list[torch.cuda.Stream],
+) -> None:
+    world_size = len(mailboxes)
+    ar_cases = [
+        (torch.bfloat16, (1, 16), False, 2_000_000_000),  # single-block, single-tile
+        (torch.bfloat16, (1, 2304), False, 3_000_000_000),  # multi-block, i64 timeout
+        (torch.float32, (1, 2048), False, 15_000_000),  # multi-chunk
+        (torch.bfloat16, (1, 1025), True, 2_000_000_000),  # unaligned tail
+    ]
+    for dtype, shape, misaligned, t_ns in ar_cases:
+        if misaligned:
+            bases = [
+                torch.randn((shape[0], shape[1] + 2), dtype=dtype, device=device)
+                for _ in range(world_size)
+            ]
+            xs = [b[:, 1 : 1 + shape[1]] for b in bases]
+        else:
+            xs = [torch.randn(shape, dtype=dtype, device=device) for _ in range(world_size)]
+
+        def _run_ar(r: int, *, _xs: list[torch.Tensor] = xs, _t: int = t_ns) -> None:
+            with torch.cuda.device(device), torch.cuda.stream(streams[r]), torch.inference_mode():
+                all_reduce(_xs[r], mailboxes[r], timeout_ns=_t)
+                barrier(mailboxes[r], timeout_ns=_t)
+            streams[r].synchronize()
+
+        run_parallel(_run_ar, world_size)
+
+    rs_xs = [
+        torch.randn((world_size, 256), dtype=torch.bfloat16, device=device)
+        for _ in range(world_size)
+    ]
+    rs_strided = [
+        torch.randn((2, world_size * 128), dtype=torch.bfloat16, device=device)
+        for _ in range(world_size)
+    ]
+    ag_xs = [
+        torch.randint(-64, 64, (2, 128), dtype=torch.int8, device=device) for _ in range(world_size)
+    ]
+    ag_unaligned = [
+        torch.randn((1, 19), dtype=torch.bfloat16, device=device) for _ in range(world_size)
+    ]
+    ag_outs = [
+        torch.empty((world_size * 2, 128), dtype=torch.int8, device=device)
+        for _ in range(world_size)
+    ]
+    for r in range(world_size):
+        ag_outs[r][r * 2 : (r + 1) * 2].copy_(ag_xs[r])
+
+    def _run_sp(r: int) -> None:
+        with torch.cuda.device(device), torch.cuda.stream(streams[r]), torch.inference_mode():
+            reduce_scatter(rs_xs[r], mailboxes[r], dim=0, timeout_ns=3_000_000_000)
+            reduce_scatter(rs_strided[r], mailboxes[r], dim=-1, timeout_ns=2_000_000_000)
+            all_gather(
+                ag_outs[r][r * 2 : (r + 1) * 2],
+                mailboxes[r],
+                dim=0,
+                out=ag_outs[r],
+                timeout_ns=2_000_000_000,
+            )
+            all_gather(ag_unaligned[r], mailboxes[r], dim=-1, timeout_ns=3_000_000_000)
+        streams[r].synchronize()
+
+    run_parallel(_run_sp, world_size)
+
+
+@pytest.mark.gpu
+@REQUIRES_GPU
+def test_mailbox_warmup_eliminates_live_compiles_and_module_loads() -> None:
+    """After warmup, varying ranks, shapes, dims, and timeouts compile/load 0 kernels."""
+    device = torch.device("cuda", SUPPORTED_GPUS[0])
+    world_size = 3
+    mailboxes, _db, _fb, states = create_same_device_mailboxes(
+        device,
+        world_size,
+        transport="p2p_push",
+        slot_bytes=4096,
+        num_slots=2,
+        max_blocks=4,
+    )
+    streams = [torch.cuda.Stream(device=device) for _ in range(world_size)]
+
+    # Warm up once on rank 0; all ranks share the same closed set of modules.
+    mailboxes[0].warmup(
+        ops="all",
+        dtypes=(torch.bfloat16, torch.float32),
+        include_unaligned=True,
+    )
+    assert all(int(s[0].item()) == 0 and int(s[2].item()) == 0 for s in states)
+
+    compiles = 0
+    loads = 0
+
+    def _on_compile(*_args: object, **_kwargs: object) -> None:
+        nonlocal compiles
+        compiles += 1
+
+    def _on_load(*_args: object, **_kwargs: object) -> None:
+        nonlocal loads
+        loads += 1
+
+    prev_compile = triton_knobs.runtime.jit_post_compile_hook
+    prev_load = triton_knobs.runtime.kernel_load_start_hook
+    triton_knobs.runtime.jit_post_compile_hook = _on_compile
+    triton_knobs.runtime.kernel_load_start_hook = _on_load
+    try:
+        _exercise_post_warmup_collectives(device, mailboxes, streams)
+    finally:
+        triton_knobs.runtime.jit_post_compile_hook = prev_compile
+        triton_knobs.runtime.kernel_load_start_hook = prev_load
+
+    assert compiles == 0, f"expected 0 post-warmup Triton compiles, got {compiles}"
+    assert loads == 0, f"expected 0 post-warmup GPU module loads, got {loads}"
+    assert all(int(mb.status.item()) == 0 for mb in mailboxes)
+
+
+@pytest.mark.gpu
+@REQUIRES_GPU
+def test_all_gather_large_slot_bytes_2gib_unaligned_preserves_64bit_capacity() -> None:
+    """Valid slot_bytes=2**31 with byte-level unaligned all_gather must not truncate slot_units."""
+    device = torch.device("cuda", SUPPORTED_GPUS[0])
+    specs = collective_mailbox_specs(
+        2, transport="host_mapped", slot_bytes=1 << 31, num_slots=2, max_blocks=2
+    )
+    # Start at step=1 so base_step=2 uses slot = 2 % 2 = 0 (slot_base = 0); only bytes 0..12
+    # are touched, exercising slot_units = 2**31 on GPU without allocating 8 GiB of VRAM.
+    data_bufs = [torch.empty(4096, dtype=torch.uint8, device=device) for _ in range(2)]
+    flag_bufs = [
+        torch.zeros(specs.flag_shape_per_rank, dtype=torch.int64, device=device) for _ in range(2)
+    ]
+    states = [torch.tensor([1, 0, 0], dtype=torch.int64, device=device) for _ in range(2)]
+    dptrs = [buf.data_ptr() for buf in data_bufs]
+    fptrs = [buf.data_ptr() for buf in flag_bufs]
+    mailboxes = [
+        CollectiveMailbox(
+            rank=r,
+            device=device,
+            data_ptrs=torch.tensor(dptrs, dtype=torch.int64, device=device),
+            flag_ptrs=torch.tensor(fptrs, dtype=torch.int64, device=device),
+            state=states[r],
+            specs=specs,
+            allow_unvalidated=True,
+        )
+        for r in range(2)
+    ]
+    xs = [
+        torch.arange(1, 14, dtype=torch.uint8, device=device),
+        torch.arange(101, 114, dtype=torch.uint8, device=device),
+    ]
+    outs = [torch.full((26,), 255, dtype=torch.uint8, device=device) for _ in range(2)]
+    streams = [torch.cuda.Stream(device=device) for _ in range(2)]
+
+    def _run(r: int) -> None:
+        with torch.cuda.device(device), torch.cuda.stream(streams[r]), torch.inference_mode():
+            all_gather(xs[r], mailboxes[r], dim=0, out=outs[r])
+        streams[r].synchronize()
+
+    run_parallel(_run, 2)
+    expected = torch.cat(xs, dim=0)
+    for r in range(2):
+        assert int(mailboxes[r].status.item()) == 0
+        assert int(states[r][0].item()) == 2
+        assert torch.equal(outs[r], expected)
+
+
+def _verify_live_fused_post_warmup(
+    *,
+    device: torch.device,
+    mailboxes: list[CollectiveMailbox],
+    streams: list[torch.cuda.Stream],
+    nw: torch.Tensor,
+    w_dense: torch.Tensor,
+    w1: ConvRotInt8Tensor,
+    w2: ConvRotInt8Tensor,
+) -> None:
+    hidden = nw.shape[0]
+    xs = [torch.randn((2, hidden), dtype=torch.bfloat16, device=device) for _ in range(2)]
+    gates = [torch.randn((2, hidden), dtype=torch.bfloat16, device=device) for _ in range(2)]
+    res_base = torch.randn((2, hidden), dtype=torch.bfloat16, device=device)
+    res_ar = [res_base.clone() for _ in range(2)]
+    res_prep = [res_base.clone() for _ in range(2)]
+    res_lp1 = [res_base.clone() for _ in range(2)]
+    res_lp2 = [res_base.clone() for _ in range(2)]
+    norm_outs = [torch.empty_like(res_base) for _ in range(2)]
+    ar_outs: list[torch.Tensor | None] = [None, None]
+    prep_y: list[torch.Tensor | None] = [None, None]
+
+    # Warm up non-collective linear_prepared / GEMM once before measuring collective hooks.
+    with torch.inference_mode():
+        _ = linear_projections(xs[0], [w_dense, w1, w2])
+
+    compiles = 0
+    loads = 0
+
+    def _on_compile(*_args: object, **_kwargs: object) -> None:
+        nonlocal compiles
+        compiles += 1
+
+    def _on_load(*_args: object, **_kwargs: object) -> None:
+        nonlocal loads
+        loads += 1
+
+    def _run_live(r: int) -> None:
+        with torch.cuda.device(device), torch.cuda.stream(streams[r]), torch.inference_mode():
+            ar_outs[r] = all_reduce(
+                xs[r],
+                mailboxes[r],
+                residual=res_ar[r],
+                norm_weight=nw,
+                norm_eps=1e-5,
+                norm_weight_offset=1.0,
+                norm_gate=gates[0],
+                norm_gate_type="silu",
+                timeout_ns=3_000_000_000,
+            )
+            prep = prepare_input(
+                xs[r],
+                w1,
+                residual=res_prep[r],
+                norm_weight=nw,
+                norm_eps=1e-5,
+                norm_weight_offset=1.0,
+                norm_out=norm_outs[r],
+                mailbox=mailboxes[r],
+                collective_timeout_ns=3_000_000_000,
+            )
+            prep_y[r] = linear_prepared(prep, w1)
+            linear_projections(
+                xs[r],
+                [w1, w2],
+                residual=res_lp1[r],
+                norm_weight=nw,
+                norm_eps=1e-5,
+                mailbox=mailboxes[r],
+            )
+            linear_projections(
+                xs[r],
+                [w_dense, w1],
+                residual=res_lp2[r],
+                norm_weight=nw,
+                norm_eps=1e-5,
+                mailbox=mailboxes[r],
+            )
+        streams[r].synchronize()
+
+    prev_compile = triton_knobs.runtime.jit_post_compile_hook
+    prev_load = triton_knobs.runtime.kernel_load_start_hook
+    triton_knobs.runtime.jit_post_compile_hook = _on_compile
+    triton_knobs.runtime.kernel_load_start_hook = _on_load
+    try:
+        run_parallel(_run_live, 2)
+    finally:
+        triton_knobs.runtime.jit_post_compile_hook = prev_compile
+        triton_knobs.runtime.kernel_load_start_hook = prev_load
+
+    assert compiles == 0, f"expected 0 post-warmup fused compiles, got {compiles}"
+    assert loads == 0, f"expected 0 post-warmup fused module loads, got {loads}"
+    exp_ar = all_reduce_reference(
+        xs,
+        residual=res_base,
+        norm_weight=nw,
+        norm_eps=1e-5,
+        norm_weight_offset=1.0,
+        norm_gate=gates[0],
+        norm_gate_type="silu",
+    )
+    for r in range(2):
+        assert int(mailboxes[r].status.item()) == 0
+        out_r = ar_outs[r]
+        assert out_r is not None
+        torch.testing.assert_close(out_r, exp_ar, rtol=1e-2, atol=1e-2)
+        assert prep_y[r] is not None
+
+
+@pytest.mark.gpu
+@REQUIRES_GPU
+def test_mailbox_warmup_only_preloads_fused_all_reduce_and_prepare_without_launches() -> None:
+    """warmup_only() preloads fused all_reduce & prepare_input with zero launches/mutations."""
+    device = torch.device("cuda", SUPPORTED_GPUS[0])
+    hidden = 512
+    # max_blocks=2 exercises fused decode (rows=1,2) and prefill chunked fallback (rows=3).
+    mailboxes, _db, _fb, states = create_same_device_mailboxes(
+        device, 2, transport="p2p_push", slot_bytes=64 * 1024, num_slots=2, max_blocks=2
+    )
+    streams = [torch.cuda.Stream(device=device) for _ in range(2)]
+    torch.manual_seed(444)
+    nw = torch.randn((hidden,), dtype=torch.bfloat16, device=device)
+    w_dense = torch.randn((32, hidden), dtype=torch.bfloat16, device=device) * 0.05
+    w1 = ConvRotInt8Tensor.from_hp(w_dense, group_size=256)
+    w2 = ConvRotInt8Tensor.from_hp(
+        torch.randn((48, hidden), dtype=torch.bfloat16, device=device) * 0.05, group_size=256
+    )
+
+    x1 = torch.randn((1, hidden), dtype=torch.bfloat16, device=device)
+    gate1 = torch.randn((1, hidden), dtype=torch.bfloat16, device=device)
+    sentinels = (
+        torch.full((1, hidden), 2.5, dtype=torch.bfloat16, device=device),
+        torch.full((1, hidden), -3.5, dtype=torch.bfloat16, device=device),
+        torch.full((1, hidden), 4.25, dtype=torch.bfloat16, device=device),
+        torch.full((3, hidden), -1.75, dtype=torch.bfloat16, device=device),
+    )
+    res_probe, out_probe, norm_probe, prefill_res_probe = (s.clone() for s in sentinels)
+    versions_before = tuple(
+        t._version for t in (res_probe, out_probe, norm_probe, prefill_res_probe)
+    )
+
+    # Precompile every fused and fallback collective variant on rank 0 without launching.
+    with mailboxes[0].warmup_only(), torch.no_grad():
+        all_reduce(
+            x1,
+            mailboxes[0],
+            out=out_probe,
+            residual=res_probe,
+            norm_weight=nw,
+            norm_eps=1e-5,
+            norm_weight_offset=1.0,
+            norm_gate=gate1,
+            norm_gate_type="silu",
+        )
+        all_reduce(
+            torch.randn((3, hidden), dtype=torch.bfloat16, device=device),
+            mailboxes[0],
+            residual=prefill_res_probe,
+            norm_weight=nw,
+            norm_eps=1e-5,
+        )
+        prepare_input(
+            x1,
+            w1,
+            residual=res_probe,
+            norm_weight=nw,
+            norm_eps=1e-5,
+            norm_weight_offset=1.0,
+            norm_out=norm_probe,
+            mailbox=mailboxes[0],
+        )
+        lp_fused = linear_projections(
+            x1,
+            [w1, w2],
+            residual=res_probe,
+            norm_weight=nw,
+            norm_eps=1e-5,
+            mailbox=mailboxes[0],
+        )
+        lp_mixed = linear_projections(
+            x1,
+            [w_dense, w1],
+            residual=res_probe,
+            norm_weight=nw,
+            norm_eps=1e-5,
+            mailbox=mailboxes[0],
+        )
+    assert tuple(t.shape for t in lp_fused) == ((1, 32), (1, 48))
+    assert tuple(t.shape for t in lp_mixed) == ((1, 32), (1, 32))
+    assert all(int(s[0].item()) == 0 and int(s[2].item()) == 0 for s in states)
+    for probe, sentinel in zip(
+        (res_probe, out_probe, norm_probe, prefill_res_probe), sentinels, strict=True
+    ):
+        assert torch.equal(probe, sentinel)
+    assert (
+        tuple(t._version for t in (res_probe, out_probe, norm_probe, prefill_res_probe))
+        == versions_before
+    )
+
+    _verify_live_fused_post_warmup(
+        device=device,
+        mailboxes=mailboxes,
+        streams=streams,
+        nw=nw,
+        w_dense=w_dense,
+        w1=w1,
+        w2=w2,
+    )
+
+
+@pytest.mark.gpu
+@REQUIRES_GPU
+def test_cold_process_same_device_concurrent_launch() -> None:
+    """Fresh process single-op cold launch (no warmup) and warmed multi-op pipeline both pass."""
+    gpu_idx = SUPPORTED_GPUS[0]
+    script = f"""
+import threading, torch
+from piper_kernels import prepare_input
+from piper_kernels.collectives import (
+    CollectiveMailbox, all_gather, all_reduce, barrier, collective_mailbox_specs, reduce_scatter
+)
+from piper_kernels.collectives._reference import all_reduce_reference
+from piper_kernels.weights import ConvRotInt8Tensor
+
+dev = torch.device("cuda", {gpu_idx})
+for w in (2, 4):
+    specs = collective_mailbox_specs(w, transport="p2p_push", slot_bytes=4096, max_blocks=2)
+    dbs = [torch.empty(specs.data_bytes_per_rank, dtype=torch.uint8, device=dev) for _ in range(w)]
+    fbs = [torch.zeros(specs.flag_shape_per_rank, dtype=torch.int64, device=dev) for _ in range(w)]
+    sts = [torch.zeros(specs.state_shape, dtype=torch.int64, device=dev) for _ in range(w)]
+    dptrs = [b.data_ptr() for b in dbs]
+    fptrs = [b.data_ptr() for b in fbs]
+    mbs = [
+        CollectiveMailbox(
+            rank=r, device=dev,
+            data_ptrs=torch.tensor(dptrs, dtype=torch.int64, device=dev),
+            flag_ptrs=torch.tensor(fptrs, dtype=torch.int64, device=dev),
+            state=sts[r], specs=specs, allow_unvalidated=True,
+        )
+        for r in range(w)
+    ]
+    torch.manual_seed(441 + w)
+    xs = [torch.randn((w, 576), dtype=torch.bfloat16, device=dev) for _ in range(w)]
+    expected = all_reduce_reference(xs)
+    streams = [torch.cuda.Stream(device=dev) for _ in range(w)]
+
+    def _run_concurrent(fn):
+        torch.cuda.synchronize(dev)
+        errors = []
+        start = threading.Barrier(w)
+        def _w(r):
+            try:
+                start.wait()
+                with torch.cuda.device(dev), torch.cuda.stream(streams[r]), torch.inference_mode():
+                    fn(r)
+                streams[r].synchronize()
+            except BaseException as exc:
+                errors.append(exc)
+        threads = [threading.Thread(target=_w, args=(r,)) for r in range(w)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        assert not errors, errors
+
+    # 1. Cold single-op concurrent launch WITHOUT calling warmup() (exact #441 repro).
+    outs = [None] * w
+    _run_concurrent(lambda r: outs.__setitem__(r, all_reduce(xs[r], mbs[r])))
+    for r in range(w):
+        assert int(mbs[r].status.item()) == 0, f"cold all_reduce rank {{r}} timed out"
+        torch.testing.assert_close(outs[r], expected, rtol=1e-2, atol=1e-2)
+
+    # 2. Warmed multi-op pipelined chain (all_reduce -> reduce_scatter -> all_gather -> barrier).
+    mbs[0].warmup(ops="all", dtypes=(torch.bfloat16,))
+    pipe_outs = [None] * w
+    def _pipeline(r):
+        pipe_outs[r] = all_reduce(xs[r], mbs[r])
+        rs = reduce_scatter(xs[r], mbs[r], dim=0)
+        all_gather(rs, mbs[r], dim=0)
+        barrier(mbs[r])
+    _run_concurrent(_pipeline)
+    for r in range(w):
+        assert int(mbs[r].status.item()) == 0, f"pipelined rank {{r}} timed out"
+        torch.testing.assert_close(pipe_outs[r], expected, rtol=1e-2, atol=1e-2)
+
+    # 3. Warmed fused all_reduce + mailbox prepare_input decode chain via warmup_only().
+    if w == 2:
+        import triton.knobs as tk
+        nw = torch.ones((576,), dtype=torch.bfloat16, device=dev)
+        w_i8 = ConvRotInt8Tensor.from_hp(
+            torch.randn((32, 576), dtype=torch.bfloat16, device=dev) * 0.05, group_size=64
+        )
+        res_f = [torch.zeros((1, 576), dtype=torch.bfloat16, device=dev) for _ in range(w)]
+        x_f = [xs[r][:1].contiguous() for r in range(w)]
+        with mbs[0].warmup_only(), torch.inference_mode():
+            all_reduce(x_f[0], mbs[0], residual=res_f[0], norm_weight=nw)
+            prepare_input(x_f[0], w_i8, residual=res_f[0], norm_weight=nw, mailbox=mbs[0])
+        fused_counts = [0, 0]
+        def _inc(idx):
+            def _hook(*_a, **_kw):
+                fused_counts[idx] += 1
+            return _hook
+        tk.runtime.jit_post_compile_hook = _inc(0)
+        tk.runtime.kernel_load_start_hook = _inc(1)
+        def _fused_pipe(r):
+            all_reduce(x_f[r], mbs[r], residual=res_f[r], norm_weight=nw)
+            prepare_input(x_f[r], w_i8, residual=res_f[r], norm_weight=nw, mailbox=mbs[r])
+        _run_concurrent(_fused_pipe)
+        tk.runtime.jit_post_compile_hook = None
+        tk.runtime.kernel_load_start_hook = None
+        assert fused_counts == [0, 0], f"expected 0 cold fused compiles/loads, got {{fused_counts}}"
+        for r in range(w):
+            assert int(mbs[r].status.item()) == 0, f"fused rank {{r}} timed out"
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+    )
+    assert proc.returncode == 0, (
+        f"cold subprocess failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -750,6 +1461,12 @@ def test_all_reduce_multi_gpu_hardware_parity_and_graph(
     devs = [torch.device("cuda", SUPPORTED_GPUS[0]), torch.device("cuda", SUPPORTED_GPUS[1])]
 
     with multi_gpu_mailboxes(devs, transport, num_slots=2) as mailboxes:
+        for mb in mailboxes:
+            mb.warmup(
+                ops=("all_reduce", "barrier"),
+                dtypes=(torch.bfloat16, torch.float16, torch.float32),
+                include_unaligned=True,
+            )
         for shape, dtype, inplace in (
             ((1, 2304), torch.bfloat16, False),
             ((1, 5120), torch.float16, True),
@@ -809,7 +1526,7 @@ def test_all_reduce_multi_gpu_hardware_parity_and_graph(
                     graphs[r].replay()
             streams[r].synchronize()
 
-        run_parallel(_replay_graph, 2, preload=False)
+        run_parallel(_replay_graph, 2)
 
         for r in range(2):
             assert int(mailboxes[r].status.item()) == 0

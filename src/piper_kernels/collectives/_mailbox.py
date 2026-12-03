@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import sys
+import threading
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Literal
 
@@ -12,18 +15,28 @@ from torch._subclasses.fake_tensor import FakeTensor
 
 from piper_kernels._triton.targets import AcceleratorTarget
 
+from ._triton import warmup_mailbox_kernels
+
+CollectiveOp = Literal["all_reduce", "reduce_scatter", "all_gather", "barrier"]
 CollectiveTransport = Literal["p2p_push", "host_mapped"]
 
 _MIN_WORLD_SIZE = 2
-_MAX_WORLD_SIZE = 8
+_MAX_WORLD_SIZE = 4
 _MIN_NUM_SLOTS = 2
 _MIN_SLOT_BYTES = 256
 _SLOT_BYTES_ALIGNMENT = 256
 _MIN_MAX_BLOCKS = 1
 _MAX_MAX_BLOCKS = 64
+_MAX_INT64 = (1 << 63) - 1
 _ALIGNMENT_BYTES = 128
 _FLAG_CACHELINE_ELEMENTS = _ALIGNMENT_BYTES // 8  # 16 int64 elements = 128 bytes
 _STATE_ELEMENTS = 3  # [step, arrive, status]
+_SUPPORTED_OPS: tuple[CollectiveOp, ...] = (
+    "all_reduce",
+    "reduce_scatter",
+    "all_gather",
+    "barrier",
+)
 _SUPPORTED_TRANSPORTS: tuple[CollectiveTransport, ...] = ("p2p_push", "host_mapped")
 _SUPPORTED_REDUCE_DTYPES: tuple[torch.dtype, ...] = (
     torch.float16,
@@ -33,6 +46,15 @@ _SUPPORTED_REDUCE_DTYPES: tuple[torch.dtype, ...] = (
 _SUPPORTED_AMD_ARCHITECTURES: tuple[str, ...] = ("gfx1200", "gfx1201", "gfx942")
 _LINUX_DEFAULT_TIMEOUT_NS = 2_000_000_000
 _WINDOWS_DEFAULT_TIMEOUT_NS = 250_000_000
+_WARMUP_LOCAL = threading.local()
+
+
+def _warmup_counts() -> dict[int, int]:
+    counts: dict[int, int] | None = getattr(_WARMUP_LOCAL, "counts", None)
+    if counts is None:
+        counts = {}
+        _WARMUP_LOCAL.counts = counts
+    return counts
 
 
 def _triton_has_collective_primitives() -> bool:
@@ -260,7 +282,7 @@ def collective_mailbox_specs(
     """Return exact buffer sizing and layout contracts for a collective mailbox group.
 
     Args:
-        world_size: Number of participating ranks (2 to 8).
+        world_size: Number of participating ranks (2 to 4).
         transport: ``"p2p_push"`` for peer-accessible local VRAM inboxes (posted PCIe
             writes, local VRAM polling/reduction) or ``"host_mapped"`` for mapped pinned
             system RAM outboxes (works without P2P or PCIe RMW atomics).
@@ -309,6 +331,14 @@ def collective_mailbox_specs(
     ) * _FLAG_CACHELINE_ELEMENTS
     flag_shape = (validated_num_slots, validated_world, flag_row_stride)
     flag_bytes_per_rank = validated_num_slots * validated_world * flag_row_stride * 8
+    if data_bytes_per_rank > _MAX_INT64:
+        raise ValueError(
+            f"data_bytes_per_rank ({data_bytes_per_rank}) exceeds int64 limit ({_MAX_INT64})"
+        )
+    if flag_bytes_per_rank > _MAX_INT64:
+        raise ValueError(
+            f"flag_bytes_per_rank ({flag_bytes_per_rank}) exceeds int64 limit ({_MAX_INT64})"
+        )
 
     return CollectiveMailboxSpecs(
         world_size=validated_world,
@@ -338,6 +368,11 @@ class CollectiveMailbox:
       virtual address reachable from ``device``, sized per ``specs``.
     - All per-rank flag buffers and ``state`` are zero-initialized before the first call.
     - All ranks in a group invoke matching collectives in the same stream order.
+    - For multi-GPU or Windows WDDM execution, call :meth:`warmup` (and wrap any
+      representative fused ``all_reduce`` / mailbox ``prepare_input`` /
+      ``linear_projections`` calls in :meth:`warmup_only`) on every rank followed by
+      a host barrier before the first live collective so cold Triton JIT compilation
+      cannot cause a faster peer to expire ``timeout_ns``.
     - Once ``status`` latches nonzero (peer timeout), the mailbox is permanently poisoned:
       never clear ``status`` alone—recreate or zero all of ``state`` and every rank's
       flags after synchronizing all ranks.
@@ -422,7 +457,9 @@ class CollectiveMailbox:
         if timeout_ns is None:
             resolved_timeout_ns = capabilities.default_timeout_ns
         else:
-            resolved_timeout_ns = _require_int(timeout_ns, name="timeout_ns", minimum=0)
+            resolved_timeout_ns = _require_int(
+                timeout_ns, name="timeout_ns", minimum=0, maximum=_MAX_INT64
+            )
 
         self._rank = validated_rank
         self._device = resolved_device
@@ -478,3 +515,121 @@ class CollectiveMailbox:
     @property
     def capabilities(self) -> CollectiveCapabilities:
         return self._capabilities
+
+    def _is_warmup_only(self) -> bool:
+        counts: dict[int, int] | None = getattr(_WARMUP_LOCAL, "counts", None)
+        return bool(counts and counts.get(id(self), 0) > 0)
+
+    def _is_fake_or_meta(self) -> bool:
+        return (
+            self._device.type == "meta"
+            or isinstance(self._state, FakeTensor)
+            or isinstance(self._data_ptrs, FakeTensor)
+            or isinstance(self._flag_ptrs, FakeTensor)
+        )
+
+    @contextmanager
+    def warmup_only(self) -> Iterator[None]:
+        """Compile and load collective modules invoked with this mailbox without launching.
+
+        While active on the current thread, collective operators using this mailbox
+        (:func:`all_reduce` including fused residual/RMSNorm epilogues,
+        :func:`reduce_scatter`, :func:`all_gather`, :func:`barrier`, and mailbox-backed
+        :func:`~piper_kernels.prepare_input` /
+        :func:`~piper_kernels.linear_projections`) validate inputs, select the exact
+        live Triton specialization, and compile/load the device module without launching
+        GPU kernels, waiting on peers, or mutating caller-owned outputs, ``residual``,
+        ``norm_out``, or mailbox state.
+
+        Call :meth:`warmup` for the closed set of plain collective modules, and wrap
+        representative fused ``all_reduce`` / mailbox ``prepare_input`` /
+        ``linear_projections`` calls in ``with mailbox.warmup_only():`` on every rank
+        followed by a host barrier before the first live collective.
+        """
+        counts = _warmup_counts()
+        key = id(self)
+        counts[key] = counts.get(key, 0) + 1
+        try:
+            yield
+        finally:
+            remaining = counts[key] - 1
+            if remaining > 0:
+                counts[key] = remaining
+            else:
+                del counts[key]
+
+    def warmup(
+        self,
+        ops: Sequence[CollectiveOp] | Literal["all"] = "all",
+        *,
+        dtypes: Sequence[torch.dtype] = (torch.bfloat16,),
+        include_unaligned: bool = False,
+    ) -> None:
+        """Precompile and load all reachable plain collective GPU modules for this mailbox.
+
+        Compiles and loads the closed set of rank-agnostic, shape-invariant chunked
+        collective and barrier Triton modules into ``self.device`` without launching
+        kernels or mutating mailbox buffers. For fused ``all_reduce`` epilogues
+        (``residual`` / ``norm_*``) or mailbox-backed :func:`~piper_kernels.prepare_input`
+        / :func:`~piper_kernels.linear_projections`, also precompile representative
+        decode calls inside :meth:`warmup_only`. Call on every rank followed by a host
+        barrier before the first live collective to prevent cold Triton JIT skew from
+        tripping ``timeout_ns``.
+
+        Args:
+            ops: ``"all"`` or a sequence of collective names in
+                ``("all_reduce", "reduce_scatter", "all_gather", "barrier")``.
+            dtypes: Reduction dtypes to precompile for ``all_reduce`` and
+                ``reduce_scatter`` (ignored for byte-level ``all_gather`` and ``barrier``).
+            include_unaligned: When ``True``, also precompile the unaligned/non-16B
+                vector fallback variants (``is_vec16=False``).
+        """
+        if not isinstance(include_unaligned, bool):
+            raise TypeError(
+                f"include_unaligned must be a bool, got {type(include_unaligned).__name__}"
+            )
+        if ops == "all":
+            resolved_ops: tuple[CollectiveOp, ...] = _SUPPORTED_OPS
+        else:
+            if isinstance(ops, (str, bytes)) or not isinstance(ops, Sequence):
+                raise TypeError(
+                    f"ops must be 'all' or a sequence of {_SUPPORTED_OPS}, got {type(ops).__name__}"
+                )
+            validated_ops: list[CollectiveOp] = []
+            for op in ops:
+                if op not in _SUPPORTED_OPS:
+                    raise ValueError(f"unsupported collective op {op!r}; expected {_SUPPORTED_OPS}")
+                if op not in validated_ops:
+                    validated_ops.append(op)
+            resolved_ops = tuple(validated_ops)
+
+        if isinstance(dtypes, (str, bytes)) or not isinstance(dtypes, Sequence):
+            raise TypeError(
+                f"dtypes must be a sequence of {_SUPPORTED_REDUCE_DTYPES}, "
+                f"got {type(dtypes).__name__}"
+            )
+        validated_dtypes: list[torch.dtype] = []
+        for dtype in dtypes:
+            if dtype not in _SUPPORTED_REDUCE_DTYPES:
+                raise ValueError(
+                    f"unsupported reduction dtype {dtype!r}; expected {_SUPPORTED_REDUCE_DTYPES}"
+                )
+            if dtype not in validated_dtypes:
+                validated_dtypes.append(dtype)
+
+        if self._is_fake_or_meta():
+            return
+
+        warmup_mailbox_kernels(
+            device=self._device,
+            data_ptrs=self._data_ptrs,
+            flag_ptrs=self._flag_ptrs,
+            state=self._state,
+            world_size=self.world_size,
+            num_slots=self._specs.num_slots,
+            flag_row_stride=self._specs.flag_row_stride,
+            is_p2p_push=self.transport == "p2p_push",
+            ops=resolved_ops,
+            dtypes=tuple(validated_dtypes),
+            include_unaligned=include_unaligned,
+        )

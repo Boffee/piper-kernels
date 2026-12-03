@@ -5,7 +5,7 @@ ConvRot INT8 activation preparation and weight conversion share the row quantiza
 
 # Triton's constexpr annotations reject the Python literals its JIT accepts, and its
 # launcher accepts compile-time options outside its Python signature.
-# pyright: reportArgumentType=false, reportCallIssue=false
+# pyright: reportArgumentType=false, reportCallIssue=false, reportInvalidTypeForm=false
 from collections.abc import Callable
 
 import torch
@@ -21,7 +21,7 @@ from piper_kernels.collectives._triton import (
     _all_reduce_canonical_sum,
     _all_reduce_single_chunk_exchange,
     _cdiv,
-    _next_power_of_2,
+    _launch_kernel,
     _tile_offs,
 )
 from piper_kernels.weights._convrot import triton as convrot_backend
@@ -1065,7 +1065,32 @@ def rms_norm_rotate_quantize_rows_kernel(
     )
 
 
-@triton.jit
+@triton.jit(
+    do_not_specialize=(
+        "x_ptr",
+        "res_ptr",
+        "w_ptr",
+        "gate_ptr",
+        "norm_out_ptr",
+        "q_ptr",
+        "scale_ptr",
+        "static_scale_ptr",
+        "data_ptrs_ptr",
+        "flag_ptrs_ptr",
+        "state_ptr",
+        "rank",
+        "rows",
+        "row_units",
+        "slot_units",
+        "row_slot_units",
+        "flag_row_stride",
+        "sr_row",
+        "sw",
+        "sg_row",
+        "sn_row",
+        "timeout_ns",
+    ),
+)
 def all_reduce_rms_norm_rotate_quantize_rows_kernel(
     x_ptr,
     res_ptr,
@@ -1078,23 +1103,22 @@ def all_reduce_rms_norm_rotate_quantize_rows_kernel(
     data_ptrs_ptr,
     flag_ptrs_ptr,
     state_ptr,
-    rows,
-    row_units,
-    slot_units,
-    row_slot_units,
-    sr_row,
-    sw,
-    sg_row,
-    sn_row,
+    rank: tl.int32,
+    rows: tl.int32,
+    row_units: tl.int32,
+    slot_units: tl.int64,
+    row_slot_units: tl.int32,
+    flag_row_stride: tl.int32,
+    sr_row: tl.int64,
+    sw: tl.int64,
+    sg_row: tl.int64,
+    sn_row: tl.int64,
     eps,
     weight_offset,
-    timeout_ns,
+    timeout_ns: tl.int64,
     group_size: tl.constexpr,
-    rank: tl.constexpr,
     world_size: tl.constexpr,
-    poll_n: tl.constexpr,
     num_slots: tl.constexpr,
-    flag_row_stride: tl.constexpr,
     block_k: tl.constexpr,
     vec_elems: tl.constexpr,
     is_p2p_push: tl.constexpr,
@@ -1107,7 +1131,6 @@ def all_reduce_rms_norm_rotate_quantize_rows_kernel(
     gate_is_sigmoid: tl.constexpr,
     has_norm_out: tl.constexpr,
     has_static_scale: tl.constexpr,
-    single_block: tl.constexpr,
     accelerator_backend: tl.constexpr,
     reciprocal_scale: tl.constexpr = False,
 ):
@@ -1125,7 +1148,7 @@ def all_reduce_rms_norm_rotate_quantize_rows_kernel(
     slot_elems = tl.cast(slot_units, tl.int64) * unit_scale
     row_stride_slot = tl.cast(row_slot_units, tl.int64) * vec_elems
 
-    offs = _tile_offs(tl.cast(0, tl.int64), block_k, vec_elems, is_vec16)
+    offs = _tile_offs(0, block_k, vec_elems, is_vec16)
     mask = offs < row_width
     x_row_off = row * row_width
     row_slot_off = row * row_stride_slot
@@ -1141,12 +1164,11 @@ def all_reduce_rms_norm_rotate_quantize_rows_kernel(
         mask,
         slot_elems,
         timeout_ns,
-        elem_ptr_ty,
         rank,
-        world_size,
-        poll_n,
-        num_slots,
         flag_row_stride,
+        elem_ptr_ty,
+        world_size,
+        num_slots,
         vec_elems,
         is_p2p_push,
         is_vec16,
@@ -1159,8 +1181,8 @@ def all_reduce_rms_norm_rotate_quantize_rows_kernel(
             offs,
             mask,
             slot_elems,
-            elem_ptr_ty,
             rank,
+            elem_ptr_ty,
             world_size,
             vec_elems,
             is_p2p_push,
@@ -1178,12 +1200,12 @@ def all_reduce_rms_norm_rotate_quantize_rows_kernel(
             static_scale_ptr,
             row,
             row_width,
-            row * tl.cast(sr_row, tl.int64),
-            row * tl.cast(sg_row, tl.int64),
-            row * tl.cast(sn_row, tl.int64),
+            row * sr_row,
+            row * sg_row,
+            row * sn_row,
             x_row_off,
             offs,
-            tl.cast(sw, tl.int64),
+            sw,
             mask,
             eps,
             weight_offset,
@@ -1203,7 +1225,7 @@ def all_reduce_rms_norm_rotate_quantize_rows_kernel(
     else:
         tl.atomic_store(state_ptr + 2, base_step, sem="release", scope="gpu")
 
-    _advance_step(state_ptr, base_step, rows, single_block)
+    _advance_step(state_ptr, base_step, rows)
 
 
 def rms_norm_rotate_quantize_input(
@@ -1331,6 +1353,7 @@ def all_reduce_rms_norm_rotate_quantize_input(
     norm_out_2d: torch.Tensor | None = None,
     input_scale: torch.Tensor | None = None,
     target: AcceleratorTarget | None = None,
+    warmup_only: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Launch 1-CTA/row fused ``all_reduce (+ residual) (+ rms_norm) + ConvRot + INT8``."""
     resolved = AcceleratorTarget.from_device(input_2d.device) if target is None else target
@@ -1358,7 +1381,6 @@ def all_reduce_rms_norm_rotate_quantize_input(
     is_vec16 = (input_2d.data_ptr() % 16 == 0) and (row_width_int % vec_elems == 0)
     row_units = row_width_int // vec_elems if is_vec16 else row_width_int
     slot_units = slot_elems // vec_elems if is_vec16 else slot_elems
-    poll_n = _next_power_of_2(world_size - 1)
 
     has_residual = residual_2d is not None
     has_norm_weight = has_rms_norm and norm_weight is not None
@@ -1378,8 +1400,11 @@ def all_reduce_rms_norm_rotate_quantize_input(
     sg_row = norm_gate_2d.stride(0) if norm_gate_2d is not None else row_width_int
     sn_row = norm_out_2d.stride(0) if norm_out_2d is not None else row_width_int
 
-    with device_context(input_2d.device):
-        all_reduce_rms_norm_rotate_quantize_rows_kernel[(rows,)](
+    _launch_kernel(
+        all_reduce_rms_norm_rotate_quantize_rows_kernel,
+        device=input_2d.device,
+        grid=(rows,),
+        args=(
             input_2d,
             res_arg,
             w_arg,
@@ -1391,10 +1416,12 @@ def all_reduce_rms_norm_rotate_quantize_input(
             data_ptrs,
             flag_ptrs,
             state,
+            rank,
             rows,
             row_units,
             slot_units,
             row_slot_units,
+            flag_row_stride,
             sr_row,
             sw,
             sg_row,
@@ -1402,29 +1429,29 @@ def all_reduce_rms_norm_rotate_quantize_input(
             norm_eps,
             norm_weight_offset,
             timeout_ns,
-            group_size=group_size,
-            rank=rank,
-            world_size=world_size,
-            poll_n=poll_n,
-            num_slots=num_slots,
-            flag_row_stride=flag_row_stride,
-            block_k=block_k,
-            vec_elems=vec_elems,
-            is_p2p_push=is_p2p_push,
-            is_vec16=is_vec16,
-            has_residual=has_residual,
-            has_rms_norm=has_rms_norm,
-            has_norm_weight=has_norm_weight,
-            has_norm_weight_offset=has_norm_weight_offset,
-            has_norm_gate=has_norm_gate,
-            gate_is_sigmoid=norm_gate_type == "sigmoid",
-            has_norm_out=has_norm_out,
-            has_static_scale=has_static_scale,
-            single_block=rows == 1,
-            accelerator_backend=resolved.backend,
-            reciprocal_scale=resolved.is_amd_hip,
-            num_warps=num_warps,
-        )
+        ),
+        constexprs={
+            "group_size": group_size,
+            "world_size": world_size,
+            "num_slots": num_slots,
+            "block_k": block_k,
+            "vec_elems": vec_elems,
+            "is_p2p_push": is_p2p_push,
+            "is_vec16": is_vec16,
+            "has_residual": has_residual,
+            "has_rms_norm": has_rms_norm,
+            "has_norm_weight": has_norm_weight,
+            "has_norm_weight_offset": has_norm_weight_offset,
+            "has_norm_gate": has_norm_gate,
+            "gate_is_sigmoid": norm_gate_type == "sigmoid",
+            "has_norm_out": has_norm_out,
+            "has_static_scale": has_static_scale,
+            "accelerator_backend": resolved.backend,
+            "reciprocal_scale": resolved.is_amd_hip,
+        },
+        num_warps=num_warps,
+        warmup_only=warmup_only,
+    )
     return q_out, scale_out
 
 

@@ -16,7 +16,6 @@ import triton
 from _nvidia_resources import compile_with_spill_stores
 from triton.backends.compiler import GPUTarget
 from triton.compiler import ASTSource
-from triton.runtime.jit import JITFunction
 
 from piper_kernels.collectives import (
     CollectiveMailbox,
@@ -56,58 +55,14 @@ def tolerance(dtype: torch.dtype) -> tuple[float, float]:
     return 1e-5, 1e-5
 
 
-@contextmanager
-def _preload_triton_modules() -> Iterator[None]:
-    """Compile and load Triton GPU modules without launching kernels.
-
-    NVIDIA's ``cuModuleLoadData`` synchronizes the entire CUDA context across all
-    streams on that device, so loading a cold module on one stream while a peer
-    stream on the same device is already spinning in ``tl.atomic_poll`` deadlocks
-    until timeout. Pre-loading sequentially eliminates both same-device CUDA
-    context deadlocks and cross-GPU cold-compile skew without mutating storage.
-    """
-    orig_run = JITFunction.run
-
-    def _warmup_and_load(
-        self: JITFunction,
-        *args: object,
-        grid: object,
-        warmup: bool,
-        **kwargs: object,
-    ) -> object:
-        kernel = orig_run(self, *args, grid=grid, warmup=True, **kwargs)
-        if kernel is not None:
-            _ = kernel.run  # Force _init_handles() -> load_binary without launching.
-        return kernel
-
-    JITFunction.run = _warmup_and_load  # type: ignore[method-assign]
-    try:
-        yield
-    finally:
-        JITFunction.run = orig_run  # type: ignore[method-assign]
-
-
-def run_parallel(
-    worker: Callable[[int], None],
-    world_size: int,
-    *,
-    preload: bool = True,
-) -> None:
+def run_parallel(worker: Callable[[int], None], world_size: int) -> None:
     """Run ``worker(rank)`` concurrently across ``world_size`` threads and re-raise errors.
 
     Synchronizes default-stream work on all supported GPUs first so non-default test
-    streams observe initialized inputs and mailbox state. When ``preload=True``,
-    compiles and loads any cold Triton modules per rank before launching concurrent
-    spinning kernels (pass ``preload=False`` for captured graph replays that wait on
-    a host ``threading.Barrier``).
+    streams observe initialized inputs and mailbox state.
     """
     for gpu_idx in SUPPORTED_GPUS:
         torch.cuda.synchronize(gpu_idx)
-
-    if preload:
-        with _preload_triton_modules():
-            for rank in range(world_size):
-                worker(rank)
 
     errors: list[BaseException] = []
 
@@ -131,8 +86,6 @@ def chunked_collective_ast_source(
     ptr_sig: str,
     transport: CollectiveTransport,
     world_size: int,
-    rank: int,
-    poll_n: int,
     block_elems: int,
     vec_elems: int,
     is_vec16: bool,
@@ -145,53 +98,41 @@ def chunked_collective_ast_source(
         "data_ptrs_ptr": "*i64",
         "flag_ptrs_ptr": "*i64",
         "state_ptr": "*i64",
-        "total_units": "i32",
-        "inner_elems": "i32",
-        "slot_units": "i32",
-        "chunk_cap_units": "i32",
-        "num_chunks": "i32",
+        "rank": "i32",
+        "total_units": "i64",
+        "inner_elems": "i64",
+        "slot_units": "i64",
+        "chunk_cap_units": "i64",
+        "num_chunks": "i64",
         "num_blocks": "i32",
+        "flag_row_stride": "i32",
         "timeout_ns": "i64",
+        "use_i64_strided": "i1",
+        "skip_self_copy": "i1",
         "op_kind": "constexpr",
-        "rank": "constexpr",
         "world_size": "constexpr",
-        "poll_n": "constexpr",
         "num_slots": "constexpr",
-        "flag_row_stride": "constexpr",
         "block_elems": "constexpr",
         "vec_elems": "constexpr",
         "is_p2p_push": "constexpr",
         "is_vec16": "constexpr",
-        "single_block": "constexpr",
-        "src_rank": "constexpr",
         "is_outer_1": "constexpr",
-        "use_i64_strided": "constexpr",
-        "skip_self_copy": "constexpr",
-        "is_inplace": "constexpr",
         "is_single_tile": "constexpr",
     }
     constexprs: dict[str, object] = {
         "op_kind": op_kind,
-        "rank": rank,
         "world_size": world_size,
-        "poll_n": poll_n,
         "num_slots": 2,
-        "flag_row_stride": 16,
         "block_elems": block_elems,
         "vec_elems": vec_elems,
         "is_p2p_push": transport == "p2p_push",
         "is_vec16": is_vec16,
-        "single_block": False,
-        "src_rank": 0,
         "is_outer_1": True,
-        "use_i64_strided": False,
-        "skip_self_copy": False,
-        "is_inplace": False,
         "is_single_tile": False,
         **overrides,
     }
-    attrs = {(i,): [["tt.divisibility", 16]] for i in range(5)}
-    return ASTSource(chunked_collective_kernel, sig, constexprs=constexprs, attrs=attrs)
+    # Match do_not_specialize on all pointer args (no tt.divisibility or HIP pointer-range attrs).
+    return ASTSource(chunked_collective_kernel, sig, constexprs=constexprs, attrs={})
 
 
 def assert_compiled_zero_spills_and_isa(

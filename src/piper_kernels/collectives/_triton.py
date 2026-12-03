@@ -4,13 +4,20 @@ Uses non-RMW system-scope primitives (``tl.atomic_store`` with ``sem="release",
 scope="sys"`` and ``tl.atomic_poll`` with ``sem="acquire", scope="sys"``) over
 single-writer per-(slot, sender, block) ``int64`` flags so consumer GPUs and consumer
 motherboards never execute PCIe read-modify-write atomics.
+
+All per-rank and per-call runtime parameters (``rank``, ``num_blocks``, ``num_chunks``,
+sizes, strides, ``skip_self_copy``, ``timeout_ns``) are passed as unspecialized runtime
+scalars (``do_not_specialize``) so every ``CollectiveMailbox`` compiles a small closed
+set of rank-agnostic, shape-invariant binaries.
 """
 
 # Triton JIT kernels use Triton DSL types and launch-only kwargs (e.g. num_warps).
-# pyright: reportArgumentType=false, reportAssignmentType=false, reportAttributeAccessIssue=false, reportCallIssue=false, reportGeneralTypeIssues=false, reportIndexIssue=false
+# pyright: reportArgumentType=false, reportAssignmentType=false, reportAttributeAccessIssue=false, reportCallIssue=false, reportGeneralTypeIssues=false, reportIndexIssue=false, reportInvalidTypeForm=false
 
 from __future__ import annotations
 
+import os
+import threading
 from collections.abc import Sequence
 
 import torch
@@ -23,7 +30,62 @@ _TILE_BYTES = 2048  # 128 threads * 16 bytes (128-bit vector per thread)
 _VEC16_ELEM_BYTES = 4  # int32 view for 16-byte-aligned byte-copy collectives
 _VEC16_VEC_ELEMS = 4  # 4 * int32 = 16 bytes (128-bit)
 _BYTE_BLOCK_ELEMS = 512  # 512 * int32 = 2048 bytes (aligned), 512 * uint8 = 512 bytes (unaligned)
-_UNEQUAL_HEADER_BYTES = 16
+
+_LOAD_LOCKS_GUARD = threading.Lock()
+_DEVICE_LOAD_LOCKS: dict[int, threading.Lock] = {}
+_LOADED_KERNELS: set[tuple[object, ...]] = set()
+
+
+def _device_load_lock(device_index: int) -> threading.Lock:
+    lock = _DEVICE_LOAD_LOCKS.get(device_index)
+    if lock is not None:
+        return lock
+    with _LOAD_LOCKS_GUARD:
+        return _DEVICE_LOAD_LOCKS.setdefault(device_index, threading.Lock())
+
+
+def _launch_kernel(
+    kernel: object,
+    *,
+    device: torch.device,
+    grid: tuple[int, ...],
+    args: tuple[object, ...],
+    constexprs: dict[str, object],
+    num_warps: int,
+    warmup_only: bool = False,
+) -> None:
+    """Compile/load once per device under a lock, then launch on ``device``.
+
+    NVIDIA's ``cuModuleLoadData`` synchronizes the entire CUDA context across streams,
+    and Triton's ``JITFunction.run`` does not lock cold compile/module-load calls.
+    Serializing cold ``warmup`` + handle initialization per device guarantees that
+    concurrent same-device streams never load a module while a peer kernel is already
+    spinning in ``tl.atomic_poll``.
+    """
+    ptr_dtypes = tuple(
+        arg.dtype if isinstance(arg, torch.Tensor) else arg
+        for arg in args
+        if isinstance(arg, (torch.Tensor, torch.dtype))
+    )
+    with device_context(device):
+        dev_idx = torch.cuda.current_device() if device.index is None else int(device.index)
+        key = (
+            os.getpid(),
+            dev_idx,
+            id(kernel),
+            ptr_dtypes,
+            tuple(sorted(constexprs.items())),
+            num_warps,
+        )
+        if key not in _LOADED_KERNELS:
+            with _device_load_lock(dev_idx):
+                if key not in _LOADED_KERNELS:
+                    compiled = kernel.warmup(*args, grid=grid, num_warps=num_warps, **constexprs)
+                    if compiled is not None:
+                        _ = compiled.run  # Force _init_handles() -> load_binary without launching.
+                        _LOADED_KERNELS.add(key)
+        if not warmup_only:
+            kernel[grid](*args, num_warps=num_warps, **constexprs)
 
 
 @triton.jit
@@ -51,36 +113,37 @@ def _poll_peers(
     slot,
     step,
     timeout_ns,
-    rank: tl.constexpr,
+    rank,
+    flag_row_stride,
     world_size: tl.constexpr,
-    poll_n: tl.constexpr,
-    flag_row_stride: tl.constexpr,
     is_p2p_push: tl.constexpr,
 ):
     """Acquire-poll all peer flags for ``(slot, pid)`` until they reach ``step``."""
     pid_i64 = tl.cast(pid, tl.int64)
-    slot_flag_off = tl.cast(slot, tl.int64) * (world_size * flag_row_stride)
-    other_rank: tl.constexpr = 1 - rank
+    stride_i64 = tl.cast(flag_row_stride, tl.int64)
+    slot_flag_off = tl.cast(slot, tl.int64) * (world_size * stride_i64)
 
     if world_size == 2:
+        other_rank = 1 - rank
         poll_base = (
             tl.load(flag_ptrs_ptr + rank) if is_p2p_push else tl.load(flag_ptrs_ptr + other_rank)
         ).to(tl.pointer_type(tl.int64))
         return tl.atomic_poll(
-            poll_base + slot_flag_off + (other_rank * flag_row_stride) + pid_i64,
+            poll_base + slot_flag_off + (tl.cast(other_rank, tl.int64) * stride_i64) + pid_i64,
             step,
             sem="acquire",
             scope="sys",
             timeout_ns=timeout_ns,
         )
 
-    idx = tl.arange(0, poll_n)
+    # world_size in {3, 4} -> 2 or 3 peers; 4-lane vector covers all peers cleanly.
+    idx = tl.arange(0, 4)
     clamped = tl.minimum(idx, world_size - 2)
     peers = tl.where(clamped >= rank, clamped + 1, clamped).to(tl.int64)
     poll_bases = (
         tl.load(flag_ptrs_ptr + rank) if is_p2p_push else tl.load(flag_ptrs_ptr + peers)
     ).to(tl.pointer_type(tl.int64))
-    poll_ptrs = poll_bases + slot_flag_off + peers * flag_row_stride + pid_i64
+    poll_ptrs = poll_bases + slot_flag_off + peers * stride_i64 + pid_i64
     ok_vec = tl.atomic_poll(
         poll_ptrs,
         step,
@@ -98,32 +161,44 @@ def _signal_and_poll(
     slot,
     step,
     timeout_ns,
-    rank: tl.constexpr,
+    rank,
+    flag_row_stride,
     world_size: tl.constexpr,
-    poll_n: tl.constexpr,
-    flag_row_stride: tl.constexpr,
     is_p2p_push: tl.constexpr,
 ):
     """Release-store this rank's per-slot flag(s) and acquire-poll all peers for ``step``."""
     pid_i64 = tl.cast(pid, tl.int64)
-    slot_flag_off = tl.cast(slot, tl.int64) * (world_size * flag_row_stride)
+    rank_i64 = tl.cast(rank, tl.int64)
+    stride_i64 = tl.cast(flag_row_stride, tl.int64)
+    slot_flag_off = tl.cast(slot, tl.int64) * (world_size * stride_i64)
 
     if is_p2p_push:
-        first_peer: tl.constexpr = 1 if rank == 0 else 0
-        for peer in tl.static_range(world_size):
-            if peer != rank:
-                peer_flag_base = tl.load(flag_ptrs_ptr + peer).to(tl.pointer_type(tl.int64))
-                peer_flag_ptr = peer_flag_base + slot_flag_off + (rank * flag_row_stride) + pid_i64
-                # The first peer write issues the CTA barrier + system release fence,
-                # flushing all prior mailbox writes before any peer flag becomes visible.
-                if peer == first_peer:
-                    tl.atomic_store(peer_flag_ptr, step, sem="release", scope="sys")
-                else:
-                    tl.atomic_store(peer_flag_ptr, step, sem="relaxed", scope="sys")
+        if world_size == 2:
+            peer_flag_base = tl.load(flag_ptrs_ptr + (1 - rank)).to(tl.pointer_type(tl.int64))
+            tl.atomic_store(
+                peer_flag_base + slot_flag_off + (rank_i64 * stride_i64) + pid_i64,
+                step,
+                sem="release",
+                scope="sys",
+            )
+        else:
+            first_peer = tl.where(rank == 0, 1, 0)
+            for peer in tl.static_range(world_size):
+                if peer != rank:
+                    peer_flag_base = tl.load(flag_ptrs_ptr + peer).to(tl.pointer_type(tl.int64))
+                    peer_flag_ptr = (
+                        peer_flag_base + slot_flag_off + (rank_i64 * stride_i64) + pid_i64
+                    )
+                    # The first peer write issues the CTA barrier + system release fence,
+                    # flushing all prior mailbox writes before any peer flag becomes visible.
+                    if peer == first_peer:
+                        tl.atomic_store(peer_flag_ptr, step, sem="release", scope="sys")
+                    else:
+                        tl.atomic_store(peer_flag_ptr, step, sem="relaxed", scope="sys")
     else:
         my_flag_base = tl.load(flag_ptrs_ptr + rank).to(tl.pointer_type(tl.int64))
         tl.atomic_store(
-            my_flag_base + slot_flag_off + (rank * flag_row_stride) + pid_i64,
+            my_flag_base + slot_flag_off + (rank_i64 * stride_i64) + pid_i64,
             step,
             sem="release",
             scope="sys",
@@ -136,17 +211,16 @@ def _signal_and_poll(
         step,
         timeout_ns,
         rank,
-        world_size,
-        poll_n,
         flag_row_stride,
+        world_size,
         is_p2p_push,
     )
 
 
 @triton.jit
-def _advance_step(state_ptr, final_step, num_blocks, single_block: tl.constexpr):
+def _advance_step(state_ptr, final_step, num_blocks):
     """Advance ``state[0]`` once every CTA in the launch grid has completed."""
-    if single_block:
+    if num_blocks == 1:
         tl.store(state_ptr, final_step)
     else:
         done = tl.atomic_add(state_ptr + 1, tl.cast(1, tl.int64), sem="acq_rel", scope="gpu")
@@ -201,8 +275,8 @@ def _push_chunk(
     pid_i64,
     grid_stride,
     slot_elems,
+    rank,
     elem_ptr_ty: tl.constexpr,
-    rank: tl.constexpr,
     world_size: tl.constexpr,
     block_elems: tl.constexpr,
     vec_elems: tl.constexpr,
@@ -211,21 +285,35 @@ def _push_chunk(
     sub_tiles: tl.constexpr = 1,
 ):
     if is_p2p_push:
-        lane_off = slot_base_elems + rank * slot_elems
-        for peer in tl.static_range(world_size):
-            if peer != rank:
-                dst_base = tl.load(data_ptrs_ptr + peer).to(elem_ptr_ty) + lane_off
-                _copy_chunk(
-                    src_base,
-                    dst_base,
-                    chunk_elems,
-                    pid_i64,
-                    grid_stride,
-                    block_elems,
-                    vec_elems,
-                    is_vec16,
-                    sub_tiles,
-                )
+        lane_off = slot_base_elems + tl.cast(rank, tl.int64) * slot_elems
+        if world_size == 2:
+            dst_base = tl.load(data_ptrs_ptr + (1 - rank)).to(elem_ptr_ty) + lane_off
+            _copy_chunk(
+                src_base,
+                dst_base,
+                chunk_elems,
+                pid_i64,
+                grid_stride,
+                block_elems,
+                vec_elems,
+                is_vec16,
+                sub_tiles,
+            )
+        else:
+            for peer in range(world_size):
+                if peer != rank:
+                    dst_base = tl.load(data_ptrs_ptr + peer).to(elem_ptr_ty) + lane_off
+                    _copy_chunk(
+                        src_base,
+                        dst_base,
+                        chunk_elems,
+                        pid_i64,
+                        grid_stride,
+                        block_elems,
+                        vec_elems,
+                        is_vec16,
+                        sub_tiles,
+                    )
     else:
         dst_base = tl.load(data_ptrs_ptr + rank).to(elem_ptr_ty) + slot_base_elems
         _copy_chunk(
@@ -247,13 +335,13 @@ def _peer_src_base(
     hoisted_base,
     slot_base_elems,
     slot_elems,
+    peer,
     elem_ptr_ty: tl.constexpr,
-    peer: tl.constexpr,
     world_size: tl.constexpr,
     is_p2p_push: tl.constexpr,
 ):
     if is_p2p_push:
-        return hoisted_base + peer * slot_elems
+        return hoisted_base + tl.cast(peer, tl.int64) * slot_elems
     if world_size == 2:
         return hoisted_base
     return tl.load(data_ptrs_ptr + peer).to(elem_ptr_ty) + slot_base_elems
@@ -266,10 +354,9 @@ def _personalized_dst_base(
     slot_base_elems,
     slot_elems,
     sub_slot_elems,
-    header_elems: tl.constexpr,
+    rank,
+    dst,
     elem_ptr_ty: tl.constexpr,
-    rank: tl.constexpr,
-    dst: tl.constexpr,
     is_p2p_push: tl.constexpr,
 ):
     """Return the mailbox write pointer for data sent by ``rank`` to ``dst != rank``."""
@@ -277,11 +364,10 @@ def _personalized_dst_base(
         return (
             tl.load(data_ptrs_ptr + dst).to(elem_ptr_ty)
             + slot_base_elems
-            + rank * slot_elems
-            + header_elems
+            + tl.cast(rank, tl.int64) * slot_elems
         )
-    lane: tl.constexpr = dst if dst < rank else dst - 1
-    return my_slot_base + lane * sub_slot_elems
+    lane = tl.where(dst < rank, dst, dst - 1)
+    return my_slot_base + tl.cast(lane, tl.int64) * sub_slot_elems
 
 
 @triton.jit
@@ -291,21 +377,19 @@ def _personalized_src_base(
     slot_base_elems,
     slot_elems,
     sub_slot_elems,
-    header_elems: tl.constexpr,
+    rank,
+    sender,
     elem_ptr_ty: tl.constexpr,
-    rank: tl.constexpr,
-    sender: tl.constexpr,
     is_p2p_push: tl.constexpr,
 ):
     """Return the mailbox read pointer for data sent by ``sender != rank`` to ``rank``."""
     if is_p2p_push:
-        return my_slot_base + sender * slot_elems
-    lane: tl.constexpr = rank if rank < sender else rank - 1
+        return my_slot_base + tl.cast(sender, tl.int64) * slot_elems
+    lane = tl.where(rank < sender, rank, rank - 1)
     return (
         tl.load(data_ptrs_ptr + sender).to(elem_ptr_ty)
         + slot_base_elems
-        + header_elems
-        + lane * sub_slot_elems
+        + tl.cast(lane, tl.int64) * sub_slot_elems
     )
 
 
@@ -314,8 +398,8 @@ def _strided_row_base(
     chunk_start,
     offs,
     inner_i64,
+    use_i64_strided,
     world_size: tl.constexpr,
-    use_i64_strided: tl.constexpr,
 ):
     if use_i64_strided:
         linear = chunk_start + offs
@@ -331,28 +415,6 @@ def _strided_row_base(
 
 
 @triton.jit
-def _select_i64(peer: tl.constexpr, v0, v1, v2, v3, v4, v5, v6, v7):
-    val = (
-        v0
-        if peer == 0
-        else (
-            v1
-            if peer == 1
-            else (
-                v2
-                if peer == 2
-                else (
-                    v3
-                    if peer == 3
-                    else (v4 if peer == 4 else (v5 if peer == 5 else (v6 if peer == 6 else v7)))
-                )
-            )
-        )
-    )
-    return tl.cast(val, tl.int64)
-
-
-@triton.jit
 def _reduce_chunk(
     in_base,
     out_base,
@@ -362,9 +424,9 @@ def _reduce_chunk(
     pid_i64,
     grid_stride,
     slot_elems,
+    rank,
     elem_ty: tl.constexpr,
     elem_ptr_ty: tl.constexpr,
-    rank: tl.constexpr,
     world_size: tl.constexpr,
     block_elems: tl.constexpr,
     vec_elems: tl.constexpr,
@@ -373,47 +435,65 @@ def _reduce_chunk(
 ):
     # Hoist fixed mailbox base outside the tile loop for p2p_push (all world sizes)
     # and 2-GPU host_mapped so inner iterations never reload data_ptrs_ptr.
-    hoisted_idx: tl.constexpr = rank if (is_p2p_push or world_size != 2) else (1 - rank)
+    hoisted_idx = rank if (is_p2p_push or world_size != 2) else (1 - rank)
     hoisted_base = tl.load(data_ptrs_ptr + hoisted_idx).to(elem_ptr_ty) + slot_base_elems
 
     tile_off = pid_i64 * block_elems
     while tile_off < chunk_elems:
         offs = _tile_offs(tile_off, block_elems, vec_elems, is_vec16)
         mask = offs < chunk_elems
-        # Accumulate in canonical rank order 0..world_size-1 so every GPU computes
-        # bitwise-identical FP32 sums regardless of rank.
-        if rank == 0:
-            src0 = in_base
-        else:
-            src0 = _peer_src_base(
+        if world_size == 2:
+            # 2-term FP32 addition is strictly commutative, so both ranks match bit-for-bit.
+            other_base = _peer_src_base(
                 data_ptrs_ptr,
                 hoisted_base,
                 slot_base_elems,
                 slot_elems,
+                1 - rank,
                 elem_ptr_ty,
-                0,
                 world_size,
                 is_p2p_push,
             )
-        acc = tl.load(_aligned_ptrs(src0, offs, vec_elems, is_vec16), mask=mask, other=0.0).to(
-            tl.float32
-        )
-        for peer in tl.static_range(1, world_size):
-            if peer == rank:
-                src_base = in_base
+            a = tl.load(_aligned_ptrs(in_base, offs, vec_elems, is_vec16), mask=mask, other=0.0)
+            b = tl.load(_aligned_ptrs(other_base, offs, vec_elems, is_vec16), mask=mask, other=0.0)
+            acc = a.to(tl.float32) + b.to(tl.float32)
+        else:
+            # Accumulate in canonical rank order 0..world_size-1 so every GPU computes
+            # bitwise-identical FP32 sums regardless of rank.
+            if rank == 0:
+                src0 = in_base
             else:
-                src_base = _peer_src_base(
+                src0 = _peer_src_base(
                     data_ptrs_ptr,
                     hoisted_base,
                     slot_base_elems,
                     slot_elems,
+                    0,
                     elem_ptr_ty,
-                    peer,
                     world_size,
                     is_p2p_push,
                 )
-            y = tl.load(_aligned_ptrs(src_base, offs, vec_elems, is_vec16), mask=mask, other=0.0)
-            acc += y.to(tl.float32)
+            acc = tl.load(_aligned_ptrs(src0, offs, vec_elems, is_vec16), mask=mask, other=0.0).to(
+                tl.float32
+            )
+            for peer in range(1, world_size):
+                if peer == rank:
+                    src_base = in_base
+                else:
+                    src_base = _peer_src_base(
+                        data_ptrs_ptr,
+                        hoisted_base,
+                        slot_base_elems,
+                        slot_elems,
+                        peer,
+                        elem_ptr_ty,
+                        world_size,
+                        is_p2p_push,
+                    )
+                y = tl.load(
+                    _aligned_ptrs(src_base, offs, vec_elems, is_vec16), mask=mask, other=0.0
+                )
+                acc += y.to(tl.float32)
         tl.store(
             _aligned_ptrs(out_base, offs, vec_elems, is_vec16),
             acc.to(elem_ty),
@@ -435,12 +515,11 @@ def _all_reduce_single_chunk_exchange(
     mask,
     slot_elems,
     timeout_ns,
+    rank,
+    flag_row_stride,
     elem_ptr_ty: tl.constexpr,
-    rank: tl.constexpr,
     world_size: tl.constexpr,
-    poll_n: tl.constexpr,
     num_slots: tl.constexpr,
-    flag_row_stride: tl.constexpr,
     vec_elems: tl.constexpr,
     is_p2p_push: tl.constexpr,
     is_vec16: tl.constexpr,
@@ -450,11 +529,15 @@ def _all_reduce_single_chunk_exchange(
     slot_base_elems = slot * (world_size * slot_elems) if is_p2p_push else slot * slot_elems
     x = tl.load(_aligned_ptrs(in_base, offs, vec_elems, is_vec16), mask=mask, other=0.0)
     if is_p2p_push:
-        lane_off = slot_base_elems + rank * slot_elems + row_slot_off
-        for peer in tl.static_range(world_size):
-            if peer != rank:
-                dst_base = tl.load(data_ptrs_ptr + peer).to(elem_ptr_ty) + lane_off
-                tl.store(_aligned_ptrs(dst_base, offs, vec_elems, is_vec16), x, mask=mask)
+        lane_off = slot_base_elems + tl.cast(rank, tl.int64) * slot_elems + row_slot_off
+        if world_size == 2:
+            dst_base = tl.load(data_ptrs_ptr + (1 - rank)).to(elem_ptr_ty) + lane_off
+            tl.store(_aligned_ptrs(dst_base, offs, vec_elems, is_vec16), x, mask=mask)
+        else:
+            for peer in tl.static_range(world_size):
+                if peer != rank:
+                    dst_base = tl.load(data_ptrs_ptr + peer).to(elem_ptr_ty) + lane_off
+                    tl.store(_aligned_ptrs(dst_base, offs, vec_elems, is_vec16), x, mask=mask)
     else:
         dst_base = tl.load(data_ptrs_ptr + rank).to(elem_ptr_ty) + slot_base_elems + row_slot_off
         tl.store(_aligned_ptrs(dst_base, offs, vec_elems, is_vec16), x, mask=mask)
@@ -466,9 +549,8 @@ def _all_reduce_single_chunk_exchange(
         base_step,
         timeout_ns,
         rank,
-        world_size,
-        poll_n,
         flag_row_stride,
+        world_size,
         is_p2p_push,
     )
     return ok, x, slot_base_elems + row_slot_off
@@ -482,16 +564,33 @@ def _all_reduce_canonical_sum(
     offs,
     mask,
     slot_elems,
+    rank,
     elem_ptr_ty: tl.constexpr,
-    rank: tl.constexpr,
     world_size: tl.constexpr,
     vec_elems: tl.constexpr,
     is_p2p_push: tl.constexpr,
     is_vec16: tl.constexpr,
 ):
     """Accumulate ``x`` and all peer mailbox slices in canonical rank order ``0..W-1``."""
-    hoisted_idx: tl.constexpr = rank if (is_p2p_push or world_size != 2) else (1 - rank)
-    hoisted_base = tl.load(data_ptrs_ptr + hoisted_idx).to(elem_ptr_ty) + slot_base_row
+    if is_p2p_push or world_size == 2:
+        hoisted_idx = rank if is_p2p_push else (1 - rank)
+        hoisted_base = tl.load(data_ptrs_ptr + hoisted_idx).to(elem_ptr_ty) + slot_base_row
+    else:
+        hoisted_base = tl.load(data_ptrs_ptr).to(elem_ptr_ty) + slot_base_row
+    if world_size == 2:
+        other_base = _peer_src_base(
+            data_ptrs_ptr,
+            hoisted_base,
+            slot_base_row,
+            slot_elems,
+            1 - rank,
+            elem_ptr_ty,
+            world_size,
+            is_p2p_push,
+        )
+        y = tl.load(_aligned_ptrs(other_base, offs, vec_elems, is_vec16), mask=mask, other=0.0)
+        return x.to(tl.float32) + y.to(tl.float32)
+
     if rank == 0:
         acc = x.to(tl.float32)
     else:
@@ -500,30 +599,30 @@ def _all_reduce_canonical_sum(
             hoisted_base,
             slot_base_row,
             slot_elems,
-            elem_ptr_ty,
             0,
+            elem_ptr_ty,
             world_size,
             is_p2p_push,
         )
         acc = tl.load(_aligned_ptrs(src0, offs, vec_elems, is_vec16), mask=mask, other=0.0).to(
             tl.float32
         )
-    for peer in tl.static_range(1, world_size):
+    for peer in range(1, world_size):
         if peer == rank:
-            acc += x.to(tl.float32)
+            y = x
         else:
             src_base = _peer_src_base(
                 data_ptrs_ptr,
                 hoisted_base,
                 slot_base_row,
                 slot_elems,
-                elem_ptr_ty,
                 peer,
+                elem_ptr_ty,
                 world_size,
                 is_p2p_push,
             )
             y = tl.load(_aligned_ptrs(src_base, offs, vec_elems, is_vec16), mask=mask, other=0.0)
-            acc += y.to(tl.float32)
+        acc += y.to(tl.float32)
     return acc
 
 
@@ -539,13 +638,12 @@ def _all_reduce_single_tile(
     n_elems,
     slot_elems,
     timeout_ns,
+    rank,
+    flag_row_stride,
     elem_ty: tl.constexpr,
     elem_ptr_ty: tl.constexpr,
-    rank: tl.constexpr,
     world_size: tl.constexpr,
-    poll_n: tl.constexpr,
     num_slots: tl.constexpr,
-    flag_row_stride: tl.constexpr,
     block_elems: tl.constexpr,
     vec_elems: tl.constexpr,
     is_p2p_push: tl.constexpr,
@@ -565,12 +663,11 @@ def _all_reduce_single_tile(
         mask,
         slot_elems,
         timeout_ns,
-        elem_ptr_ty,
         rank,
-        world_size,
-        poll_n,
-        num_slots,
         flag_row_stride,
+        elem_ptr_ty,
+        world_size,
+        num_slots,
         vec_elems,
         is_p2p_push,
         is_vec16,
@@ -583,8 +680,8 @@ def _all_reduce_single_tile(
             offs,
             mask,
             slot_elems,
-            elem_ptr_ty,
             rank,
+            elem_ptr_ty,
             world_size,
             vec_elems,
             is_p2p_push,
@@ -608,8 +705,8 @@ def _push_scatter_chunk(
     sub_slot_elems,
     pid_i64,
     grid_stride,
+    rank,
     elem_ptr_ty: tl.constexpr,
-    rank: tl.constexpr,
     world_size: tl.constexpr,
     block_elems: tl.constexpr,
     vec_elems: tl.constexpr,
@@ -627,14 +724,13 @@ def _push_scatter_chunk(
                     slot_base,
                     slot_elems,
                     sub_slot_elems,
-                    0,
-                    elem_ptr_ty,
                     rank,
                     dst,
+                    elem_ptr_ty,
                     is_p2p_push,
                 )
                 _copy_chunk(
-                    in_ptr + dst * shard_elems + chunk_start,
+                    in_ptr + tl.cast(dst, tl.int64) * shard_elems + chunk_start,
                     dst_base,
                     chunk_elems,
                     pid_i64,
@@ -648,7 +744,7 @@ def _push_scatter_chunk(
         while tile_off < chunk_elems:
             offs = _tile_offs(tile_off, block_elems, vec_elems, is_vec16)
             mask = offs < chunk_elems
-            row_base = _strided_row_base(chunk_start, offs, inner_i64, world_size, True)
+            row_base = _strided_row_base(chunk_start, offs, inner_i64, True, world_size)
             for dst in tl.static_range(world_size):
                 if dst != rank:
                     dst_base = _personalized_dst_base(
@@ -657,13 +753,16 @@ def _push_scatter_chunk(
                         slot_base,
                         slot_elems,
                         sub_slot_elems,
-                        0,
-                        elem_ptr_ty,
                         rank,
                         dst,
+                        elem_ptr_ty,
                         is_p2p_push,
                     )
-                    x = tl.load(in_ptr + row_base + dst * inner_i64, mask=mask, other=0.0)
+                    x = tl.load(
+                        in_ptr + row_base + tl.cast(dst, tl.int64) * inner_i64,
+                        mask=mask,
+                        other=0.0,
+                    )
                     tl.store(
                         _aligned_ptrs(dst_base, offs, vec_elems, is_vec16),
                         x,
@@ -681,22 +780,23 @@ def _load_scatter_input_tile(
     mask,
     shard_elems,
     inner_i64,
-    shard_idx: tl.constexpr,
+    shard_idx,
     world_size: tl.constexpr,
     vec_elems: tl.constexpr,
     is_vec16: tl.constexpr,
     is_outer_1: tl.constexpr,
 ):
+    shard_i64 = tl.cast(shard_idx, tl.int64)
     if is_outer_1:
         return tl.load(
             _aligned_ptrs(
-                in_ptr + shard_idx * shard_elems + chunk_start, offs, vec_elems, is_vec16
+                in_ptr + shard_i64 * shard_elems + chunk_start, offs, vec_elems, is_vec16
             ),
             mask=mask,
             other=0.0,
         )
-    in_offs = _strided_row_base(chunk_start, offs, inner_i64, world_size, True) + (
-        shard_idx * inner_i64
+    in_offs = _strided_row_base(chunk_start, offs, inner_i64, True, world_size) + (
+        shard_i64 * inner_i64
     )
     return tl.load(in_ptr + in_offs, mask=mask, other=0.0)
 
@@ -715,9 +815,9 @@ def _reduce_scatter_chunk(
     sub_slot_elems,
     pid_i64,
     grid_stride,
+    rank,
     elem_ty: tl.constexpr,
     elem_ptr_ty: tl.constexpr,
-    rank: tl.constexpr,
     world_size: tl.constexpr,
     block_elems: tl.constexpr,
     vec_elems: tl.constexpr,
@@ -730,70 +830,96 @@ def _reduce_scatter_chunk(
     while tile_off < chunk_elems:
         offs = _tile_offs(tile_off, block_elems, vec_elems, is_vec16)
         mask = offs < chunk_elems
-        # Canonical rank order 0..world_size-1 matches reduce_scatter_reference.
-        if rank == 0:
-            acc = _load_scatter_input_tile(
+        if world_size == 2:
+            a = _load_scatter_input_tile(
                 in_ptr,
                 chunk_start,
                 offs,
                 mask,
                 shard_elems,
                 inner_i64,
-                0,
+                rank,
                 world_size,
                 vec_elems,
                 is_vec16,
                 is_outer_1,
-            ).to(tl.float32)
-        else:
-            src0 = _personalized_src_base(
+            )
+            other_src = _personalized_src_base(
                 data_ptrs_ptr,
                 my_slot_base,
                 slot_base,
                 slot_elems,
                 sub_slot_elems,
-                0,
-                elem_ptr_ty,
                 rank,
-                0,
+                1 - rank,
+                elem_ptr_ty,
                 is_p2p_push,
             )
-            acc = tl.load(_aligned_ptrs(src0, offs, vec_elems, is_vec16), mask=mask, other=0.0).to(
-                tl.float32
-            )
-
-        for peer in tl.static_range(1, world_size):
-            if peer == rank:
-                y = _load_scatter_input_tile(
+            b = tl.load(_aligned_ptrs(other_src, offs, vec_elems, is_vec16), mask=mask, other=0.0)
+            acc = a.to(tl.float32) + b.to(tl.float32)
+        else:
+            # Canonical rank order 0..world_size-1 matches reduce_scatter_reference.
+            if rank == 0:
+                acc = _load_scatter_input_tile(
                     in_ptr,
                     chunk_start,
                     offs,
                     mask,
                     shard_elems,
                     inner_i64,
-                    rank,
+                    0,
                     world_size,
                     vec_elems,
                     is_vec16,
                     is_outer_1,
-                )
+                ).to(tl.float32)
             else:
-                src_base = _personalized_src_base(
+                src0 = _personalized_src_base(
                     data_ptrs_ptr,
                     my_slot_base,
                     slot_base,
                     slot_elems,
                     sub_slot_elems,
+                    rank,
                     0,
                     elem_ptr_ty,
-                    rank,
-                    peer,
                     is_p2p_push,
                 )
-                y = tl.load(
-                    _aligned_ptrs(src_base, offs, vec_elems, is_vec16), mask=mask, other=0.0
-                )
-            acc += y.to(tl.float32)
+                acc = tl.load(
+                    _aligned_ptrs(src0, offs, vec_elems, is_vec16), mask=mask, other=0.0
+                ).to(tl.float32)
+
+            for peer in tl.static_range(1, world_size):
+                if peer == rank:
+                    y = _load_scatter_input_tile(
+                        in_ptr,
+                        chunk_start,
+                        offs,
+                        mask,
+                        shard_elems,
+                        inner_i64,
+                        rank,
+                        world_size,
+                        vec_elems,
+                        is_vec16,
+                        is_outer_1,
+                    )
+                else:
+                    src_base = _personalized_src_base(
+                        data_ptrs_ptr,
+                        my_slot_base,
+                        slot_base,
+                        slot_elems,
+                        sub_slot_elems,
+                        rank,
+                        peer,
+                        elem_ptr_ty,
+                        is_p2p_push,
+                    )
+                    y = tl.load(
+                        _aligned_ptrs(src_base, offs, vec_elems, is_vec16), mask=mask, other=0.0
+                    )
+                acc += y.to(tl.float32)
 
         tl.store(
             _aligned_ptrs(out_base, offs, vec_elems, is_vec16),
@@ -816,22 +942,22 @@ def _gather_strided_tile(
     inner_i64,
     slot_base,
     slot_bytes,
+    rank,
+    use_i64_strided,
+    skip_self_copy,
     elem_ptr_ty: tl.constexpr,
-    rank: tl.constexpr,
     world_size: tl.constexpr,
     block_elems: tl.constexpr,
     vec_elems: tl.constexpr,
     is_p2p_push: tl.constexpr,
     is_vec16: tl.constexpr,
-    use_i64_strided: tl.constexpr,
-    skip_self_copy: tl.constexpr,
 ):
     offs = _tile_offs(sub_off, block_elems, vec_elems, is_vec16)
     mask = offs < bound
     out_ptrs = out_ptr + _strided_row_base(
-        chunk_start, offs, inner_i64, world_size, use_i64_strided
+        chunk_start, offs, inner_i64, use_i64_strided, world_size
     )
-    for peer in tl.static_range(world_size):
+    for peer in range(world_size):
         if not (skip_self_copy and peer == rank):
             if peer == rank:
                 src_base = in_ptr + chunk_start
@@ -841,8 +967,8 @@ def _gather_strided_tile(
                     hoisted_base,
                     slot_base,
                     slot_bytes,
-                    elem_ptr_ty,
                     peer,
+                    elem_ptr_ty,
                     world_size,
                     is_p2p_push,
                 )
@@ -864,22 +990,22 @@ def _gather_chunk(
     slot_bytes,
     pid_i64,
     grid_stride,
+    rank,
+    use_i64_strided,
+    skip_self_copy,
     elem_ptr_ty: tl.constexpr,
-    rank: tl.constexpr,
     world_size: tl.constexpr,
     block_elems: tl.constexpr,
     vec_elems: tl.constexpr,
     is_p2p_push: tl.constexpr,
     is_vec16: tl.constexpr,
     is_outer_1: tl.constexpr,
-    use_i64_strided: tl.constexpr,
-    skip_self_copy: tl.constexpr,
     sub_tiles: tl.constexpr = 1,
 ):
-    hoisted_idx: tl.constexpr = rank if (is_p2p_push or world_size != 2) else (1 - rank)
+    hoisted_idx = rank if (is_p2p_push or world_size != 2) else (1 - rank)
     hoisted_base = tl.load(data_ptrs_ptr + hoisted_idx).to(elem_ptr_ty) + slot_base
     if is_outer_1:
-        for peer in tl.static_range(world_size):
+        for peer in range(world_size):
             if not (skip_self_copy and peer == rank):
                 if peer == rank:
                     src_base = in_ptr + chunk_start
@@ -889,14 +1015,14 @@ def _gather_chunk(
                         hoisted_base,
                         slot_base,
                         slot_bytes,
-                        elem_ptr_ty,
                         peer,
+                        elem_ptr_ty,
                         world_size,
                         is_p2p_push,
                     )
                 _copy_chunk(
                     src_base,
-                    out_ptr + peer * shard_bytes + chunk_start,
+                    out_ptr + tl.cast(peer, tl.int64) * shard_bytes + chunk_start,
                     chunk_bytes,
                     pid_i64,
                     grid_stride,
@@ -921,15 +1047,15 @@ def _gather_chunk(
                     inner_i64,
                     slot_base,
                     slot_bytes,
-                    elem_ptr_ty,
                     rank,
+                    use_i64_strided,
+                    skip_self_copy,
+                    elem_ptr_ty,
                     world_size,
                     block_elems,
                     vec_elems,
                     is_p2p_push,
                     is_vec16,
-                    use_i64_strided,
-                    skip_self_copy,
                 )
             else:
                 sub_off = tile_off
@@ -946,15 +1072,15 @@ def _gather_chunk(
                         inner_i64,
                         slot_base,
                         slot_bytes,
-                        elem_ptr_ty,
                         rank,
+                        use_i64_strided,
+                        skip_self_copy,
+                        elem_ptr_ty,
                         world_size,
                         block_elems,
                         vec_elems,
                         is_p2p_push,
                         is_vec16,
-                        use_i64_strided,
-                        skip_self_copy,
                     )
                     sub_off += block_elems
             tile_off += grid_stride
@@ -974,20 +1100,18 @@ def _chunk_consume(
     chunk_cap,
     pid_i64,
     grid_stride,
+    rank,
+    use_i64_strided,
+    skip_self_copy,
     elem_ty: tl.constexpr,
     elem_ptr_ty: tl.constexpr,
     op_kind: tl.constexpr,
-    rank: tl.constexpr,
-    src_rank: tl.constexpr,
     world_size: tl.constexpr,
     block_elems: tl.constexpr,
     vec_elems: tl.constexpr,
     is_p2p_push: tl.constexpr,
     is_vec16: tl.constexpr,
     is_outer_1: tl.constexpr,
-    use_i64_strided: tl.constexpr,
-    skip_self_copy: tl.constexpr,
-    is_inplace: tl.constexpr,
     sub_tiles: tl.constexpr,
 ):
     if op_kind == "all_reduce":
@@ -1000,9 +1124,9 @@ def _chunk_consume(
             pid_i64,
             grid_stride,
             slot_elems,
+            rank,
             elem_ty,
             elem_ptr_ty,
-            rank,
             world_size,
             block_elems,
             vec_elems,
@@ -1023,9 +1147,9 @@ def _chunk_consume(
             chunk_cap,
             pid_i64,
             grid_stride,
+            rank,
             elem_ty,
             elem_ptr_ty,
-            rank,
             world_size,
             block_elems,
             vec_elems,
@@ -1033,7 +1157,7 @@ def _chunk_consume(
             is_vec16,
             is_outer_1,
         )
-    elif op_kind == "all_gather":
+    else:
         _gather_chunk(
             in_ptr,
             out_ptr,
@@ -1046,88 +1170,72 @@ def _chunk_consume(
             slot_elems,
             pid_i64,
             grid_stride,
-            elem_ptr_ty,
             rank,
+            use_i64_strided,
+            skip_self_copy,
+            elem_ptr_ty,
             world_size,
             block_elems,
             vec_elems,
             is_p2p_push,
             is_vec16,
             is_outer_1,
-            use_i64_strided,
-            skip_self_copy,
-            sub_tiles,
-        )
-    elif rank == src_rank:
-        if not is_inplace:
-            _copy_chunk(
-                in_ptr + chunk_start,
-                out_ptr + chunk_start,
-                chunk_elems,
-                pid_i64,
-                grid_stride,
-                block_elems,
-                vec_elems,
-                is_vec16,
-                sub_tiles,
-            )
-    else:
-        if is_p2p_push:
-            src_base = (
-                tl.load(data_ptrs_ptr + rank).to(elem_ptr_ty) + slot_base + src_rank * slot_elems
-            )
-        else:
-            src_base = tl.load(data_ptrs_ptr + src_rank).to(elem_ptr_ty) + slot_base
-        _copy_chunk(
-            src_base,
-            out_ptr + chunk_start,
-            chunk_elems,
-            pid_i64,
-            grid_stride,
-            block_elems,
-            vec_elems,
-            is_vec16,
             sub_tiles,
         )
 
 
-@triton.jit
+@triton.jit(
+    do_not_specialize=(
+        "in_ptr",
+        "out_ptr",
+        "data_ptrs_ptr",
+        "flag_ptrs_ptr",
+        "state_ptr",
+        "rank",
+        "total_units",
+        "inner_elems",
+        "slot_units",
+        "chunk_cap_units",
+        "num_chunks",
+        "num_blocks",
+        "flag_row_stride",
+        "timeout_ns",
+        "use_i64_strided",
+        "skip_self_copy",
+    ),
+)
 def chunked_collective_kernel(
     in_ptr,
     out_ptr,
     data_ptrs_ptr,
     flag_ptrs_ptr,
     state_ptr,
-    total_units,
-    inner_elems,
-    slot_units,
-    chunk_cap_units,
-    num_chunks,
-    num_blocks,
-    timeout_ns,
+    rank: tl.int32,
+    total_units: tl.int64,
+    inner_elems: tl.int64,
+    slot_units: tl.int64,
+    chunk_cap_units: tl.int64,
+    num_chunks: tl.int64,
+    num_blocks: tl.int32,
+    flag_row_stride: tl.int32,
+    timeout_ns: tl.int64,
+    use_i64_strided: tl.int1,
+    skip_self_copy: tl.int1,
     op_kind: tl.constexpr,
-    rank: tl.constexpr,
     world_size: tl.constexpr,
-    poll_n: tl.constexpr,
     num_slots: tl.constexpr,
-    flag_row_stride: tl.constexpr,
     block_elems: tl.constexpr,
     vec_elems: tl.constexpr,
     is_p2p_push: tl.constexpr,
     is_vec16: tl.constexpr,
-    single_block: tl.constexpr,
-    src_rank: tl.constexpr = 0,
     is_outer_1: tl.constexpr = True,
-    use_i64_strided: tl.constexpr = False,
-    skip_self_copy: tl.constexpr = False,
-    is_inplace: tl.constexpr = False,
     is_single_tile: tl.constexpr = False,
 ):
-    """Shared GPU-driven collective kernel for all_reduce, reduce_scatter, all_gather, broadcast.
+    """Shared GPU-driven collective kernel for ``all_reduce``, ``reduce_scatter``, ``all_gather``.
 
     Shares poison fast-fail, monotonic step/slot selection, chunked streaming, peer
-    handshake, timeout latching, and final step advancement across all fixed-chunk
-    collectives, selecting payload push/consume operations via ``op_kind: tl.constexpr``.
+    handshake, timeout latching, and final step advancement across all data collectives,
+    selecting payload push/consume operations via ``op_kind: tl.constexpr``.
     """
     # Fast-fail if any previous step latched a timeout/fault so multi-node CUDA/HIP
     # Graph replays never burn num_nodes * timeout_ns and trip WDDM TDR.
@@ -1157,13 +1265,12 @@ def chunked_collective_kernel(
             total_elems,
             slot_elems,
             timeout_ns,
+            rank,
+            flag_row_stride,
             elem_ty,
             elem_ptr_ty,
-            rank,
             world_size,
-            poll_n,
             num_slots,
-            flag_row_stride,
             block_elems,
             vec_elems,
             is_p2p_push,
@@ -1201,8 +1308,8 @@ def chunked_collective_kernel(
                         chunk_cap,
                         pid_i64,
                         grid_stride,
-                        elem_ptr_ty,
                         rank,
+                        elem_ptr_ty,
                         world_size,
                         block_elems,
                         vec_elems,
@@ -1210,7 +1317,7 @@ def chunked_collective_kernel(
                         is_vec16,
                         is_outer_1,
                     )
-                elif (op_kind != "broadcast") or (rank == src_rank):
+                else:
                     _push_chunk(
                         in_ptr + chunk_start,
                         data_ptrs_ptr,
@@ -1219,8 +1326,8 @@ def chunked_collective_kernel(
                         pid_i64,
                         grid_stride,
                         slot_elems,
-                        elem_ptr_ty,
                         rank,
+                        elem_ptr_ty,
                         world_size,
                         block_elems,
                         vec_elems,
@@ -1235,9 +1342,8 @@ def chunked_collective_kernel(
                     step,
                     timeout_ns,
                     rank,
-                    world_size,
-                    poll_n,
                     flag_row_stride,
+                    world_size,
                     is_p2p_push,
                 )
                 if ok:
@@ -1254,428 +1360,44 @@ def chunked_collective_kernel(
                         chunk_cap,
                         pid_i64,
                         grid_stride,
+                        rank,
+                        use_i64_strided,
+                        skip_self_copy,
                         elem_ty,
                         elem_ptr_ty,
                         op_kind,
-                        rank,
-                        src_rank,
                         world_size,
                         block_elems,
                         vec_elems,
                         is_p2p_push,
                         is_vec16,
                         is_outer_1,
-                        use_i64_strided,
-                        skip_self_copy,
-                        is_inplace,
                         sub_tiles,
                     )
                 else:
                     tl.atomic_store(state_ptr + 2, step, sem="release", scope="gpu")
                     faulted = True
 
-    _advance_step(state_ptr, base_step + num_chunks - 1, num_blocks, single_block)
+    _advance_step(state_ptr, base_step + num_chunks - 1, num_blocks)
 
 
-@triton.jit
-def _write_chunks_header(
-    data_ptrs_ptr,
-    slot_base,
-    slot_bytes,
-    local_chunks,
-    rank: tl.constexpr,
-    world_size: tl.constexpr,
-    is_p2p_push: tl.constexpr,
-):
-    if is_p2p_push:
-        lane_hdr_off = slot_base + rank * slot_bytes
-        for dst in tl.static_range(world_size):
-            if dst != rank:
-                hdr_ptr = (tl.load(data_ptrs_ptr + dst) + lane_hdr_off).to(
-                    tl.pointer_type(tl.int64)
-                )
-                tl.store(hdr_ptr, local_chunks)
-    else:
-        hdr_ptr = (tl.load(data_ptrs_ptr + rank) + slot_base).to(tl.pointer_type(tl.int64))
-        tl.store(hdr_ptr, local_chunks)
-
-
-@triton.jit
-def _read_max_chunks_header(
-    data_ptrs_ptr,
-    slot_base,
-    slot_bytes,
-    total_chunks,
-    rank: tl.constexpr,
-    world_size: tl.constexpr,
-    is_p2p_push: tl.constexpr,
-):
-    for peer in tl.static_range(world_size):
-        if peer != rank:
-            if is_p2p_push:
-                hdr_ptr = (tl.load(data_ptrs_ptr + rank) + slot_base + peer * slot_bytes).to(
-                    tl.pointer_type(tl.int64)
-                )
-            else:
-                hdr_ptr = (tl.load(data_ptrs_ptr + peer) + slot_base).to(tl.pointer_type(tl.int64))
-            total_chunks = tl.maximum(total_chunks, tl.load(hdr_ptr))
-    return total_chunks
-
-
-@triton.jit
-def _push_a2a_chunk(
-    in_ptr,
-    data_ptrs_ptr,
-    s0,
-    s1,
-    s2,
-    s3,
-    s4,
-    s5,
-    s6,
-    s7,
-    chunk_start,
-    slot_base,
-    slot_bytes,
-    eff_slot_bytes,
-    pid_i64,
-    grid_stride,
-    unit_scale: tl.constexpr,
-    header_bytes: tl.constexpr,
-    elem_ptr_ty: tl.constexpr,
-    rank: tl.constexpr,
-    world_size: tl.constexpr,
-    block_elems: tl.constexpr,
-    vec_elems: tl.constexpr,
-    is_p2p_push: tl.constexpr,
-    is_vec16: tl.constexpr,
-    sub_tiles: tl.constexpr = 1,
-):
-    my_slot_base = tl.load(data_ptrs_ptr + rank).to(elem_ptr_ty) + slot_base + header_bytes
-    send_off = tl.cast(0, tl.int64)
-    for dst in tl.static_range(world_size):
-        send_len = _select_i64(dst, s0, s1, s2, s3, s4, s5, s6, s7) * unit_scale
-        if dst != rank:
-            rem = send_len - chunk_start
-            if rem > 0:
-                cbytes = tl.minimum(eff_slot_bytes, rem)
-                dst_base = _personalized_dst_base(
-                    data_ptrs_ptr,
-                    my_slot_base,
-                    slot_base,
-                    slot_bytes,
-                    eff_slot_bytes,
-                    header_bytes,
-                    elem_ptr_ty,
-                    rank,
-                    dst,
-                    is_p2p_push,
-                )
-                _copy_chunk(
-                    in_ptr + send_off + chunk_start,
-                    dst_base,
-                    cbytes,
-                    pid_i64,
-                    grid_stride,
-                    block_elems,
-                    vec_elems,
-                    is_vec16,
-                    sub_tiles,
-                )
-        send_off += send_len
-
-
-@triton.jit
-def _recv_a2a_chunk(
-    in_ptr,
-    out_ptr,
-    data_ptrs_ptr,
-    self_send_off,
-    r0,
-    r1,
-    r2,
-    r3,
-    r4,
-    r5,
-    r6,
-    r7,
-    chunk_idx,
-    chunk_start,
-    slot_base,
-    slot_bytes,
-    eff_slot_bytes,
-    pid_i64,
-    grid_stride,
-    unit_scale: tl.constexpr,
-    header_bytes: tl.constexpr,
-    elem_ptr_ty: tl.constexpr,
-    rank: tl.constexpr,
-    world_size: tl.constexpr,
-    block_elems: tl.constexpr,
-    vec_elems: tl.constexpr,
-    is_p2p_push: tl.constexpr,
-    is_vec16: tl.constexpr,
-    is_inplace: tl.constexpr,
-    sub_tiles: tl.constexpr = 1,
-):
-    my_slot_base = tl.load(data_ptrs_ptr + rank).to(elem_ptr_ty) + slot_base + header_bytes
-    recv_off = tl.cast(0, tl.int64)
-    for src in tl.static_range(world_size):
-        recv_len = _select_i64(src, r0, r1, r2, r3, r4, r5, r6, r7) * unit_scale
-        if src == rank:
-            if (not is_inplace) and (chunk_idx == 0) and (recv_len > 0):
-                _copy_chunk(
-                    in_ptr + self_send_off,
-                    out_ptr + recv_off,
-                    recv_len,
-                    pid_i64,
-                    grid_stride,
-                    block_elems,
-                    vec_elems,
-                    is_vec16,
-                    sub_tiles,
-                )
-        else:
-            rem = recv_len - chunk_start
-            if rem > 0:
-                cbytes = tl.minimum(eff_slot_bytes, rem)
-                src_base = _personalized_src_base(
-                    data_ptrs_ptr,
-                    my_slot_base,
-                    slot_base,
-                    slot_bytes,
-                    eff_slot_bytes,
-                    header_bytes,
-                    elem_ptr_ty,
-                    rank,
-                    src,
-                    is_p2p_push,
-                )
-                _copy_chunk(
-                    src_base,
-                    out_ptr + recv_off + chunk_start,
-                    cbytes,
-                    pid_i64,
-                    grid_stride,
-                    block_elems,
-                    vec_elems,
-                    is_vec16,
-                    sub_tiles,
-                )
-        recv_off += recv_len
-
-
-@triton.jit
-def all_to_all_kernel(
-    in_ptr,
-    out_ptr,
-    data_ptrs_ptr,
-    flag_ptrs_ptr,
-    state_ptr,
-    s0,
-    s1,
-    s2,
-    s3,
-    s4,
-    s5,
-    s6,
-    s7,
-    r0,
-    r1,
-    r2,
-    r3,
-    r4,
-    r5,
-    r6,
-    r7,
-    slot_units,
-    eff_slot_units,
-    local_num_chunks,
-    num_blocks,
-    timeout_ns,
-    rank: tl.constexpr,
-    world_size: tl.constexpr,
-    poll_n: tl.constexpr,
-    num_slots: tl.constexpr,
-    flag_row_stride: tl.constexpr,
-    block_elems: tl.constexpr,
-    vec_elems: tl.constexpr,
-    is_p2p_push: tl.constexpr,
-    is_vec16: tl.constexpr,
-    is_unequal: tl.constexpr,
-    is_inplace: tl.constexpr,
-    single_block: tl.constexpr,
-):
-    """GPU-driven byte-level equal or unequal all-to-all over symmetric peer mailboxes.
-
-    When ``is_unequal`` is true, the first 16 bytes of each mailbox slot carry each
-    rank's ``local_num_chunks`` header on chunk 0 (written by CTA 0 and released by
-    CTA 0's flag), so all ranks agree on ``global_num_chunks`` with zero extra barriers.
-    """
-    if tl.load(state_ptr + 2) != 0:
-        return
-
-    pid = tl.program_id(0)
-    pid_i64 = pid.to(tl.int64)
-    base_step = tl.load(state_ptr) + 1
-    elem_ty: tl.constexpr = in_ptr.dtype.element_ty
-    elem_ptr_ty: tl.constexpr = tl.pointer_type(elem_ty)
-    elem_bytes: tl.constexpr = 4 if is_vec16 else 1
-    unit_scale: tl.constexpr = vec_elems if is_vec16 else 1
-    sub_tiles: tl.constexpr = 1 if is_vec16 else 4
-    header_elems: tl.constexpr = (16 // elem_bytes) if is_unequal else 0
-    slot_elems = tl.cast(slot_units, tl.int64) * unit_scale
-    eff_slot_elems = tl.cast(eff_slot_units, tl.int64) * unit_scale
-    grid_stride = tl.cast(num_blocks, tl.int64) * (block_elems * sub_tiles)
-
-    total_chunks = tl.cast(local_num_chunks, tl.int64)
-    chunk_idx = tl.cast(0, tl.int64)
-    faulted = False
-    while chunk_idx < total_chunks:
-        if (not faulted) and (chunk_idx > 0):
-            faulted = tl.load(state_ptr + 2) != 0
-        if faulted:
-            chunk_idx = total_chunks
-        else:
-            step = base_step + chunk_idx
-            slot = step % num_slots
-            slot_base = slot * (world_size * slot_elems) if is_p2p_push else slot * slot_elems
-            chunk_start = chunk_idx * eff_slot_elems
-
-            if is_unequal and (chunk_idx == 0) and (pid == 0):
-                _write_chunks_header(
-                    data_ptrs_ptr,
-                    slot_base * elem_bytes,
-                    slot_elems * elem_bytes,
-                    total_chunks,
-                    rank,
-                    world_size,
-                    is_p2p_push,
-                )
-
-            _push_a2a_chunk(
-                in_ptr,
-                data_ptrs_ptr,
-                s0,
-                s1,
-                s2,
-                s3,
-                s4,
-                s5,
-                s6,
-                s7,
-                chunk_start,
-                slot_base,
-                slot_elems,
-                eff_slot_elems,
-                pid_i64,
-                grid_stride,
-                unit_scale,
-                header_elems,
-                elem_ptr_ty,
-                rank,
-                world_size,
-                block_elems,
-                vec_elems,
-                is_p2p_push,
-                is_vec16,
-                sub_tiles,
-            )
-
-            ok = _signal_and_poll(
-                flag_ptrs_ptr,
-                pid,
-                slot,
-                step,
-                timeout_ns,
-                rank,
-                world_size,
-                poll_n,
-                flag_row_stride,
-                is_p2p_push,
-            )
-            # Non-zero CTAs also acquire CTA 0's peer flags on chunk 0 so peer
-            # local_num_chunks headers written by peer CTA 0 are guaranteed visible.
-            if is_unequal and (chunk_idx == 0) and (not single_block) and ok and (pid != 0):
-                ok = _poll_peers(
-                    flag_ptrs_ptr,
-                    0,
-                    slot,
-                    step,
-                    timeout_ns,
-                    rank,
-                    world_size,
-                    poll_n,
-                    flag_row_stride,
-                    is_p2p_push,
-                )
-
-            if ok:
-                if is_unequal and (chunk_idx == 0):
-                    total_chunks = _read_max_chunks_header(
-                        data_ptrs_ptr,
-                        slot_base * elem_bytes,
-                        slot_elems * elem_bytes,
-                        total_chunks,
-                        rank,
-                        world_size,
-                        is_p2p_push,
-                    )
-                self_send_off = tl.cast(0, tl.int64)
-                if (not is_inplace) and (chunk_idx == 0):
-                    for p in tl.static_range(rank):
-                        self_send_off += _select_i64(p, s0, s1, s2, s3, s4, s5, s6, s7) * unit_scale
-                _recv_a2a_chunk(
-                    in_ptr,
-                    out_ptr,
-                    data_ptrs_ptr,
-                    self_send_off,
-                    r0,
-                    r1,
-                    r2,
-                    r3,
-                    r4,
-                    r5,
-                    r6,
-                    r7,
-                    chunk_idx,
-                    chunk_start,
-                    slot_base,
-                    slot_elems,
-                    eff_slot_elems,
-                    pid_i64,
-                    grid_stride,
-                    unit_scale,
-                    header_elems,
-                    elem_ptr_ty,
-                    rank,
-                    world_size,
-                    block_elems,
-                    vec_elems,
-                    is_p2p_push,
-                    is_vec16,
-                    is_inplace,
-                    sub_tiles,
-                )
-                chunk_idx += 1
-            else:
-                tl.atomic_store(state_ptr + 2, step, sem="release", scope="gpu")
-                faulted = True
-                chunk_idx = total_chunks
-
-    _advance_step(state_ptr, base_step + total_chunks - 1, num_blocks, single_block)
-
-
-@triton.jit
+@triton.jit(
+    do_not_specialize=(
+        "flag_ptrs_ptr",
+        "state_ptr",
+        "rank",
+        "flag_row_stride",
+        "timeout_ns",
+    ),
+)
 def barrier_kernel(
     flag_ptrs_ptr,
     state_ptr,
-    timeout_ns,
-    rank: tl.constexpr,
+    rank: tl.int32,
+    flag_row_stride: tl.int32,
+    timeout_ns: tl.int64,
     world_size: tl.constexpr,
-    poll_n: tl.constexpr,
     num_slots: tl.constexpr,
-    flag_row_stride: tl.constexpr,
     is_p2p_push: tl.constexpr,
 ):
     """Zero-payload GPU-driven barrier sharing ``CollectiveMailbox`` step/flag state."""
@@ -1691,9 +1413,8 @@ def barrier_kernel(
         step,
         timeout_ns,
         rank,
-        world_size,
-        poll_n,
         flag_row_stride,
+        world_size,
         is_p2p_push,
     )
     if ok:
@@ -1705,7 +1426,28 @@ def barrier_kernel(
 _FUSED_ROW_MAX_WIDTH = 8192
 
 
-@triton.jit
+@triton.jit(
+    do_not_specialize=(
+        "x_ptr",
+        "res_ptr",
+        "w_ptr",
+        "gate_ptr",
+        "out_ptr",
+        "data_ptrs_ptr",
+        "flag_ptrs_ptr",
+        "state_ptr",
+        "rank",
+        "rows",
+        "row_units",
+        "slot_units",
+        "row_slot_units",
+        "flag_row_stride",
+        "sr_row",
+        "sw",
+        "sg_row",
+        "timeout_ns",
+    ),
+)
 def all_reduce_fused_rows_kernel(
     x_ptr,
     res_ptr,
@@ -1715,21 +1457,20 @@ def all_reduce_fused_rows_kernel(
     data_ptrs_ptr,
     flag_ptrs_ptr,
     state_ptr,
-    rows,
-    row_units,
-    slot_units,
-    row_slot_units,
-    sr_row,
-    sw,
-    sg_row,
+    rank: tl.int32,
+    rows: tl.int32,
+    row_units: tl.int32,
+    slot_units: tl.int64,
+    row_slot_units: tl.int32,
+    flag_row_stride: tl.int32,
+    sr_row: tl.int64,
+    sw: tl.int64,
+    sg_row: tl.int64,
     eps,
     weight_offset,
-    timeout_ns,
-    rank: tl.constexpr,
+    timeout_ns: tl.int64,
     world_size: tl.constexpr,
-    poll_n: tl.constexpr,
     num_slots: tl.constexpr,
-    flag_row_stride: tl.constexpr,
     block_k: tl.constexpr,
     vec_elems: tl.constexpr,
     is_p2p_push: tl.constexpr,
@@ -1742,7 +1483,6 @@ def all_reduce_fused_rows_kernel(
     has_norm_gate: tl.constexpr,
     gate_is_sigmoid: tl.constexpr,
     store_out: tl.constexpr,
-    single_block: tl.constexpr,
 ):
     """Single-CTA-per-row fused ``all_reduce (+ residual_add) (+ rms_norm)`` for decode."""
     if tl.load(state_ptr + 2) != 0:
@@ -1774,12 +1514,11 @@ def all_reduce_fused_rows_kernel(
         mask,
         slot_elems,
         timeout_ns,
-        elem_ptr_ty,
         rank,
-        world_size,
-        poll_n,
-        num_slots,
         flag_row_stride,
+        elem_ptr_ty,
+        world_size,
+        num_slots,
         vec_elems,
         is_p2p_push,
         is_vec16,
@@ -1792,8 +1531,8 @@ def all_reduce_fused_rows_kernel(
             offs,
             mask,
             slot_elems,
-            elem_ptr_ty,
             rank,
+            elem_ptr_ty,
             world_size,
             vec_elems,
             is_p2p_push,
@@ -1802,7 +1541,7 @@ def all_reduce_fused_rows_kernel(
         # Round reduced sum to x.dtype before epilogue to match unfused all_reduce + rms_norm.
         vals = acc.to(elem_ty).to(tl.float32)
         if has_residual:
-            r_row_off = row * tl.cast(sr_row, tl.int64)
+            r_row_off = row * sr_row
             r_vals = tl.load(res_ptr + r_row_off + offs, mask=mask, other=0.0).to(tl.float32)
             h_vals = (vals + r_vals).to(res_ptr.dtype.element_ty)
             tl.store(res_ptr + r_row_off + offs, h_vals, mask=mask)
@@ -1812,13 +1551,13 @@ def all_reduce_fused_rows_kernel(
             inv_rms = tl.rsqrt(tl.sum(vals * vals, axis=0) / row_width.to(tl.float32) + eps)
             vals = vals * inv_rms
             if has_norm_weight:
-                w_offs = offs if w_is_unit_stride else (offs * tl.cast(sw, tl.int64))
+                w_offs = offs if w_is_unit_stride else (offs * sw)
                 w_vals = tl.load(w_ptr + w_offs, mask=mask, other=0.0).to(tl.float32)
                 if has_norm_weight_offset:
                     w_vals = w_vals + weight_offset
                 vals = vals * w_vals
             if has_norm_gate:
-                g_row_off = row * tl.cast(sg_row, tl.int64)
+                g_row_off = row * sg_row
                 g_vals = tl.load(gate_ptr + g_row_off + offs, mask=mask, other=0.0).to(tl.float32)
                 g_act = tl.sigmoid(g_vals) if gate_is_sigmoid else (g_vals * tl.sigmoid(g_vals))
                 vals = vals * g_act
@@ -1831,7 +1570,7 @@ def all_reduce_fused_rows_kernel(
     else:
         tl.atomic_store(state_ptr + 2, base_step, sem="release", scope="gpu")
 
-    _advance_step(state_ptr, base_step, rows, single_block)
+    _advance_step(state_ptr, base_step, rows)
 
 
 def _next_power_of_2(value: int) -> int:
@@ -1874,13 +1613,36 @@ def _personalized_sub_slot_bytes(
     world_size: int,
     *,
     is_p2p_push: bool,
-    header_bytes: int = 0,
 ) -> int:
     """Return 16-byte-aligned per-peer payload capacity inside one ring slot."""
-    usable = slot_bytes - header_bytes
     if is_p2p_push:
-        return usable
-    return ((usable // (world_size - 1)) // 16) * 16
+        return slot_bytes
+    return ((slot_bytes // (world_size - 1)) // 16) * 16
+
+
+def _chunked_constexprs(
+    *,
+    op_kind: str,
+    world_size: int,
+    num_slots: int,
+    block_elems: int,
+    vec_elems: int,
+    is_p2p_push: bool,
+    is_vec16: bool,
+    is_outer_1: bool = True,
+    is_single_tile: bool = False,
+) -> dict[str, object]:
+    return {
+        "op_kind": op_kind,
+        "world_size": world_size,
+        "num_slots": num_slots,
+        "block_elems": block_elems,
+        "vec_elems": vec_elems,
+        "is_p2p_push": is_p2p_push,
+        "is_vec16": is_vec16,
+        "is_outer_1": is_outer_1,
+        "is_single_tile": is_single_tile,
+    }
 
 
 def launch_all_reduce(
@@ -1898,6 +1660,7 @@ def launch_all_reduce(
     max_blocks: int,
     is_p2p_push: bool,
     timeout_ns: int,
+    warmup_only: bool = False,
 ) -> None:
     """Launch ``chunked_collective_kernel`` (all-reduce) with 128-bit vector scheduling."""
     n_elems = inp.numel()
@@ -1916,36 +1679,42 @@ def launch_all_reduce(
     n_units = n_elems // vec_elems if is_vec16 else n_elems
     slot_units = slot_elems // vec_elems if is_vec16 else slot_elems
     is_single_tile = num_chunks == 1 and n_elems <= num_blocks * block_elems
-    poll_n = _next_power_of_2(world_size - 1)
 
-    with device_context(inp.device):
-        chunked_collective_kernel[(num_blocks,)](
+    _launch_kernel(
+        chunked_collective_kernel,
+        device=inp.device,
+        grid=(num_blocks,),
+        args=(
             inp,
             result,
             data_ptrs,
             flag_ptrs,
             state,
+            rank,
             n_units,
             0,
             slot_units,
             0,
             num_chunks,
             num_blocks,
+            flag_row_stride,
             timeout_ns,
+            False,
+            False,
+        ),
+        constexprs=_chunked_constexprs(
             op_kind="all_reduce",
-            rank=rank,
             world_size=world_size,
-            poll_n=poll_n,
             num_slots=num_slots,
-            flag_row_stride=flag_row_stride,
             block_elems=block_elems,
             vec_elems=vec_elems,
             is_p2p_push=is_p2p_push,
             is_vec16=is_vec16,
-            single_block=num_blocks == 1,
             is_single_tile=is_single_tile,
-            num_warps=4,
-        )
+        ),
+        num_warps=4,
+        warmup_only=warmup_only,
+    )
 
 
 def launch_all_reduce_fused_rows(
@@ -1970,6 +1739,7 @@ def launch_all_reduce_fused_rows(
     flag_row_stride: int,
     is_p2p_push: bool,
     timeout_ns: int,
+    warmup_only: bool = False,
 ) -> None:
     """Launch ``all_reduce_fused_rows_kernel`` (1 CTA/row) on ``inp_2d.device``."""
     rows, row_width = inp_2d.shape
@@ -1986,7 +1756,6 @@ def launch_all_reduce_fused_rows(
     )
     row_units = row_width // vec_elems if is_vec16 else row_width
     slot_units = slot_elems // vec_elems if is_vec16 else slot_elems
-    poll_n = _next_power_of_2(world_size - 1)
 
     has_residual = residual_2d is not None
     has_norm_weight = has_rms_norm and norm_weight is not None
@@ -2000,8 +1769,11 @@ def launch_all_reduce_fused_rows(
     sw = norm_weight.stride(0) if norm_weight is not None else 0
     sg_row = norm_gate_2d.stride(0) if norm_gate_2d is not None else row_width
 
-    with device_context(inp_2d.device):
-        all_reduce_fused_rows_kernel[(rows,)](
+    _launch_kernel(
+        all_reduce_fused_rows_kernel,
+        device=inp_2d.device,
+        grid=(rows,),
+        args=(
             inp_2d,
             res_arg,
             w_arg,
@@ -2010,36 +1782,38 @@ def launch_all_reduce_fused_rows(
             data_ptrs,
             flag_ptrs,
             state,
+            rank,
             rows,
             row_units,
             slot_units,
             row_slot_units,
+            flag_row_stride,
             sr_row,
             sw,
             sg_row,
             norm_eps,
             norm_weight_offset,
             timeout_ns,
-            rank=rank,
-            world_size=world_size,
-            poll_n=poll_n,
-            num_slots=num_slots,
-            flag_row_stride=flag_row_stride,
-            block_k=block_k,
-            vec_elems=vec_elems,
-            is_p2p_push=is_p2p_push,
-            is_vec16=is_vec16,
-            has_residual=has_residual,
-            has_rms_norm=has_rms_norm,
-            has_norm_weight=has_norm_weight,
-            has_norm_weight_offset=has_norm_weight_offset,
-            w_is_unit_stride=sw == 1,
-            has_norm_gate=has_norm_gate,
-            gate_is_sigmoid=norm_gate_type == "sigmoid",
-            store_out=store_out,
-            single_block=rows == 1,
-            num_warps=num_warps,
-        )
+        ),
+        constexprs={
+            "world_size": world_size,
+            "num_slots": num_slots,
+            "block_k": block_k,
+            "vec_elems": vec_elems,
+            "is_p2p_push": is_p2p_push,
+            "is_vec16": is_vec16,
+            "has_residual": has_residual,
+            "has_rms_norm": has_rms_norm,
+            "has_norm_weight": has_norm_weight,
+            "has_norm_weight_offset": has_norm_weight_offset,
+            "w_is_unit_stride": sw == 1,
+            "has_norm_gate": has_norm_gate,
+            "gate_is_sigmoid": norm_gate_type == "sigmoid",
+            "store_out": store_out,
+        },
+        num_warps=num_warps,
+        warmup_only=warmup_only,
+    )
 
 
 def launch_reduce_scatter(
@@ -2059,6 +1833,7 @@ def launch_reduce_scatter(
     max_blocks: int,
     is_p2p_push: bool,
     timeout_ns: int,
+    warmup_only: bool = False,
 ) -> None:
     """Launch ``chunked_collective_kernel`` (reduce-scatter) on ``inp.device``."""
     shard_elems = result.numel()
@@ -2081,36 +1856,42 @@ def launch_reduce_scatter(
     shard_units = shard_elems // vec_elems if is_vec16 else shard_elems
     slot_units = slot_elems // vec_elems if is_vec16 else slot_elems
     sub_slot_units = sub_slot_elems // vec_elems if is_vec16 else sub_slot_elems
-    poll_n = _next_power_of_2(world_size - 1)
 
-    with device_context(inp.device):
-        chunked_collective_kernel[(num_blocks,)](
+    _launch_kernel(
+        chunked_collective_kernel,
+        device=inp.device,
+        grid=(num_blocks,),
+        args=(
             inp,
             result,
             data_ptrs,
             flag_ptrs,
             state,
+            rank,
             shard_units,
             inner,
             slot_units,
             sub_slot_units,
             num_chunks,
             num_blocks,
+            flag_row_stride,
             timeout_ns,
+            False,
+            False,
+        ),
+        constexprs=_chunked_constexprs(
             op_kind="reduce_scatter",
-            rank=rank,
             world_size=world_size,
-            poll_n=poll_n,
             num_slots=num_slots,
-            flag_row_stride=flag_row_stride,
             block_elems=block_elems,
             vec_elems=vec_elems,
             is_p2p_push=is_p2p_push,
             is_vec16=is_vec16,
-            single_block=num_blocks == 1,
             is_outer_1=is_outer_1,
-            num_warps=4,
-        )
+        ),
+        num_warps=4,
+        warmup_only=warmup_only,
+    )
 
 
 def _as_flat_u8(tensor: torch.Tensor) -> torch.Tensor:
@@ -2157,6 +1938,7 @@ def launch_all_gather(
     max_blocks: int,
     is_p2p_push: bool,
     timeout_ns: int,
+    warmup_only: bool = False,
 ) -> None:
     """Launch ``chunked_collective_kernel`` (all-gather) over ``int32`` or ``uint8`` views."""
     inp_u8 = _as_flat_u8(inp)
@@ -2189,192 +1971,42 @@ def launch_all_gather(
     use_i64_strided = (not is_outer_1) and (
         (shard_bytes // elem_bytes) + _BYTE_BLOCK_ELEMS >= (1 << 31)
     )
-    poll_n = _next_power_of_2(world_size - 1)
 
-    with device_context(inp.device):
-        chunked_collective_kernel[(num_blocks,)](
+    _launch_kernel(
+        chunked_collective_kernel,
+        device=inp.device,
+        grid=(num_blocks,),
+        args=(
             inp_view,
             result_view,
             data_ptrs,
             flag_ptrs,
             state,
+            rank,
             shard_units,
             inner_elems,
             slot_units,
             0,
             num_chunks,
             num_blocks,
+            flag_row_stride,
             timeout_ns,
+            use_i64_strided,
+            skip_self_copy,
+        ),
+        constexprs=_chunked_constexprs(
             op_kind="all_gather",
-            rank=rank,
             world_size=world_size,
-            poll_n=poll_n,
             num_slots=num_slots,
-            flag_row_stride=flag_row_stride,
             block_elems=_BYTE_BLOCK_ELEMS,
             vec_elems=vec_elems,
             is_p2p_push=is_p2p_push,
             is_vec16=is_vec16,
-            single_block=num_blocks == 1,
             is_outer_1=is_outer_1,
-            use_i64_strided=use_i64_strided,
-            skip_self_copy=skip_self_copy,
-            num_warps=4,
-        )
-
-
-def launch_broadcast(
-    inp: torch.Tensor,
-    result: torch.Tensor,
-    data_ptrs: torch.Tensor,
-    flag_ptrs: torch.Tensor,
-    state: torch.Tensor,
-    *,
-    src_rank: int,
-    is_inplace: bool,
-    rank: int,
-    world_size: int,
-    slot_bytes: int,
-    num_slots: int,
-    flag_row_stride: int,
-    max_blocks: int,
-    is_p2p_push: bool,
-    timeout_ns: int,
-) -> None:
-    """Launch ``chunked_collective_kernel`` (broadcast) over ``int32`` or ``uint8`` views."""
-    inp_u8 = _as_flat_u8(inp)
-    result_u8 = _as_flat_u8(result)
-    n_bytes = inp_u8.numel()
-    num_chunks = _cdiv(n_bytes, slot_bytes)
-    first_chunk_bytes = min(n_bytes, slot_bytes)
-    num_blocks = min(max_blocks, max(1, _cdiv(first_chunk_bytes, _TILE_BYTES)))
-
-    can_vec16 = (
-        (inp_u8.data_ptr() % 16 == 0) and (result_u8.data_ptr() % 16 == 0) and (n_bytes % 16 == 0)
+        ),
+        num_warps=4,
+        warmup_only=warmup_only,
     )
-    inp_view, result_view, byte_unit, vec_elems, is_vec16 = _prepare_byte_views(
-        inp_u8, result_u8, is_vec16=can_vec16
-    )
-    poll_n = _next_power_of_2(world_size - 1)
-
-    with device_context(inp.device):
-        chunked_collective_kernel[(num_blocks,)](
-            inp_view,
-            result_view,
-            data_ptrs,
-            flag_ptrs,
-            state,
-            n_bytes // byte_unit,
-            0,
-            slot_bytes // byte_unit,
-            0,
-            num_chunks,
-            num_blocks,
-            timeout_ns,
-            op_kind="broadcast",
-            rank=rank,
-            world_size=world_size,
-            poll_n=poll_n,
-            num_slots=num_slots,
-            flag_row_stride=flag_row_stride,
-            block_elems=_BYTE_BLOCK_ELEMS,
-            vec_elems=vec_elems,
-            is_p2p_push=is_p2p_push,
-            is_vec16=is_vec16,
-            single_block=num_blocks == 1,
-            src_rank=src_rank,
-            is_inplace=is_inplace,
-            num_warps=4,
-        )
-
-
-def launch_all_to_all(
-    inp: torch.Tensor,
-    result: torch.Tensor,
-    data_ptrs: torch.Tensor,
-    flag_ptrs: torch.Tensor,
-    state: torch.Tensor,
-    *,
-    send_bytes: Sequence[int],
-    recv_bytes: Sequence[int],
-    is_unequal: bool,
-    is_inplace: bool,
-    rank: int,
-    world_size: int,
-    slot_bytes: int,
-    num_slots: int,
-    flag_row_stride: int,
-    max_blocks: int,
-    is_p2p_push: bool,
-    timeout_ns: int,
-) -> None:
-    """Launch ``all_to_all_kernel`` on ``inp.device`` over aligned ``int32`` or ``uint8`` views."""
-    inp_u8 = _as_flat_u8(inp)
-    result_u8 = _as_flat_u8(result)
-    header_bytes = _UNEQUAL_HEADER_BYTES if is_unequal else 0
-    eff_slot_bytes = _personalized_sub_slot_bytes(
-        slot_bytes,
-        world_size,
-        is_p2p_push=is_p2p_push,
-        header_bytes=header_bytes,
-    )
-
-    if is_unequal:
-        peer_sizes = [send_bytes[p] for p in range(world_size) if p != rank] + [
-            recv_bytes[p] for p in range(world_size) if p != rank
-        ]
-        max_peer_bytes = max(peer_sizes, default=0)
-        local_num_chunks = max(1, _cdiv(max_peer_bytes, eff_slot_bytes))
-        # Derive grid size strictly from shared mailbox specs so every rank launches
-        # the exact same num_blocks regardless of asymmetric split sizes.
-        num_blocks = min(max_blocks, max(1, _cdiv(eff_slot_bytes, _TILE_BYTES)))
-    else:
-        shard_bytes = send_bytes[0]
-        local_num_chunks = _cdiv(shard_bytes, eff_slot_bytes)
-        first_chunk_bytes = min(shard_bytes, eff_slot_bytes)
-        num_blocks = min(max_blocks, max(1, _cdiv(first_chunk_bytes, _TILE_BYTES)))
-
-    can_vec16 = (
-        (inp_u8.numel() == 0 or inp_u8.data_ptr() % 16 == 0)
-        and (result_u8.numel() == 0 or result_u8.data_ptr() % 16 == 0)
-        and all(b % 16 == 0 for b in send_bytes)
-        and all(b % 16 == 0 for b in recv_bytes)
-    )
-    inp_view, result_view, byte_unit, vec_elems, is_vec16 = _prepare_byte_views(
-        inp_u8, result_u8, is_vec16=can_vec16
-    )
-    s_padded = [*(b // byte_unit for b in send_bytes), *([0] * (8 - world_size))]
-    r_padded = [*(b // byte_unit for b in recv_bytes), *([0] * (8 - world_size))]
-    poll_n = _next_power_of_2(world_size - 1)
-
-    with device_context(inp.device):
-        all_to_all_kernel[(num_blocks,)](
-            inp_view,
-            result_view,
-            data_ptrs,
-            flag_ptrs,
-            state,
-            *s_padded,
-            *r_padded,
-            slot_bytes // byte_unit,
-            eff_slot_bytes // byte_unit,
-            local_num_chunks,
-            num_blocks,
-            timeout_ns,
-            rank=rank,
-            world_size=world_size,
-            poll_n=poll_n,
-            num_slots=num_slots,
-            flag_row_stride=flag_row_stride,
-            block_elems=_BYTE_BLOCK_ELEMS,
-            vec_elems=vec_elems,
-            is_p2p_push=is_p2p_push,
-            is_vec16=is_vec16,
-            is_unequal=is_unequal,
-            is_inplace=is_inplace,
-            single_block=num_blocks == 1,
-            num_warps=4,
-        )
 
 
 def launch_barrier(
@@ -2388,19 +2020,143 @@ def launch_barrier(
     flag_row_stride: int,
     is_p2p_push: bool,
     timeout_ns: int,
+    warmup_only: bool = False,
 ) -> None:
     """Launch ``barrier_kernel`` on ``device``."""
-    poll_n = _next_power_of_2(world_size - 1)
-    with device_context(device):
-        barrier_kernel[(1,)](
+    _launch_kernel(
+        barrier_kernel,
+        device=device,
+        grid=(1,),
+        args=(flag_ptrs, state, rank, flag_row_stride, timeout_ns),
+        constexprs={
+            "world_size": world_size,
+            "num_slots": num_slots,
+            "is_p2p_push": is_p2p_push,
+        },
+        num_warps=1,
+        warmup_only=warmup_only,
+    )
+
+
+def _warmup_chunked_variant(
+    *,
+    device: torch.device,
+    dtype: torch.dtype,
+    data_ptrs: torch.Tensor,
+    flag_ptrs: torch.Tensor,
+    state: torch.Tensor,
+    flag_row_stride: int,
+    constexprs: dict[str, object],
+) -> None:
+    _launch_kernel(
+        chunked_collective_kernel,
+        device=device,
+        grid=(1,),
+        args=(
+            dtype,
+            dtype,
+            data_ptrs,
             flag_ptrs,
             state,
-            timeout_ns,
-            rank=rank,
-            world_size=world_size,
-            poll_n=poll_n,
-            num_slots=num_slots,
-            flag_row_stride=flag_row_stride,
-            is_p2p_push=is_p2p_push,
-            num_warps=1,
-        )
+            0,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            flag_row_stride,
+            0,
+            False,
+            False,
+        ),
+        constexprs=constexprs,
+        num_warps=4,
+        warmup_only=True,
+    )
+
+
+def warmup_mailbox_kernels(
+    *,
+    device: torch.device,
+    data_ptrs: torch.Tensor,
+    flag_ptrs: torch.Tensor,
+    state: torch.Tensor,
+    world_size: int,
+    num_slots: int,
+    flag_row_stride: int,
+    is_p2p_push: bool,
+    ops: Sequence[str],
+    dtypes: Sequence[torch.dtype],
+    include_unaligned: bool,
+) -> None:
+    """Precompile and load all reachable plain collective Triton modules for a mailbox.
+
+    Compiles using Triton ``MockTensor`` dtypes and initializes device module handles
+    without allocating dummy GPU buffers, launching kernels, or mutating mailbox state.
+    """
+    vec16_flags = (True, False) if include_unaligned else (True,)
+    shared_kwargs = {
+        "world_size": world_size,
+        "num_slots": num_slots,
+        "is_p2p_push": is_p2p_push,
+    }
+
+    for op in ops:
+        if op == "barrier":
+            _launch_kernel(
+                barrier_kernel,
+                device=device,
+                grid=(1,),
+                args=(flag_ptrs, state, 0, flag_row_stride, 0),
+                constexprs=dict(shared_kwargs),
+                num_warps=1,
+                warmup_only=True,
+            )
+            continue
+
+        if op == "all_gather":
+            variants = [
+                (
+                    torch.int32 if is_vec16 else torch.uint8,
+                    _chunked_constexprs(
+                        op_kind="all_gather",
+                        block_elems=_BYTE_BLOCK_ELEMS,
+                        vec_elems=_VEC16_VEC_ELEMS if is_vec16 else 1,
+                        is_vec16=is_vec16,
+                        is_outer_1=is_outer_1,
+                        **shared_kwargs,
+                    ),
+                )
+                for is_vec16 in vec16_flags
+                for is_outer_1 in (True, False)
+            ]
+        else:
+            flag_key = "is_single_tile" if op == "all_reduce" else "is_outer_1"
+            variants = [
+                (
+                    dtype,
+                    _chunked_constexprs(
+                        op_kind=op,
+                        block_elems=128 * (16 // dtype.itemsize),
+                        vec_elems=16 // dtype.itemsize,
+                        is_vec16=is_vec16,
+                        **{flag_key: mode_flag},
+                        **shared_kwargs,
+                    ),
+                )
+                for dtype in dtypes
+                for is_vec16 in vec16_flags
+                for mode_flag in (True, False)
+            ]
+
+        for variant_dtype, constexprs in variants:
+            _warmup_chunked_variant(
+                device=device,
+                dtype=variant_dtype,
+                data_ptrs=data_ptrs,
+                flag_ptrs=flag_ptrs,
+                state=state,
+                flag_row_stride=flag_row_stride,
+                constexprs=constexprs,
+            )

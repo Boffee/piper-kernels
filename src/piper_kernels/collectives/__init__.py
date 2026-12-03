@@ -6,22 +6,22 @@ from ._mailbox import (
     CollectiveCapabilities,
     CollectiveMailbox,
     CollectiveMailboxSpecs,
+    CollectiveOp,
     CollectiveTransport,
     collective_capabilities,
     collective_mailbox_specs,
 )
-from ._ops import all_gather, all_reduce, all_to_all, barrier, broadcast, reduce_scatter
+from ._ops import all_gather, all_reduce, barrier, reduce_scatter
 
 __all__ = [
     "CollectiveCapabilities",
     "CollectiveMailbox",
     "CollectiveMailboxSpecs",
+    "CollectiveOp",
     "CollectiveTransport",
     "all_gather",
     "all_reduce",
-    "all_to_all",
     "barrier",
-    "broadcast",
     "collective_capabilities",
     "collective_mailbox_specs",
     "reduce_scatter",
