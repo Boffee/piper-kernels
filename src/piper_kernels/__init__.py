@@ -12,7 +12,6 @@ from .attention.piper_attention import (
     piper_attention,
     piper_attention_decode,
 )
-from .attention.sage_attention_2pp import sage_attention_2pp
 from .attention.sparse_piper_attention import (
     SparsePiperAttention,
     apply_coarse_attention_residual,
@@ -83,7 +82,6 @@ __all__ = [
     "piper_attention",
     "piper_attention_decode",
     "rms_norm",
-    "sage_attention_2pp",
     "softplus_decay_gates",
     "sparse_piper_coarse_residual",
 ]

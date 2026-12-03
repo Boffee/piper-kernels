@@ -7,7 +7,7 @@ from typing import Protocol
 
 import torch
 
-from piper_kernels import SparsePiperAttention, piper_attention, sage_attention_2pp
+from piper_kernels import SparsePiperAttention, piper_attention
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.attention.piper_attention import _backend as piper_attention_backend
 from piper_kernels.attention.sparse_piper_attention._backend import (
@@ -39,11 +39,6 @@ from .sparse_piper import reference_prepared_query
 def supports_piper(target: AcceleratorTarget) -> bool:
     """Return whether ``target`` has a native dense Piper Attention backend."""
     return piper_attention_backend.select_backend(target) is not None
-
-
-def supports_sage(target: AcceleratorTarget) -> bool:
-    """Return whether ``target`` has a native SageAttention2++ FP8 backend."""
-    return target.supports_fp8_fp16_mma
 
 
 def make_inputs(case: AttentionCase, device: torch.device) -> AttentionInputs:
@@ -102,17 +97,13 @@ def _dense_operation(case: AttentionCase, device: torch.device, name: str) -> Op
     if name == "pytorch-sdpa":
         run = partial(run_sdpa, inputs, config)
         limit = 0.01
-    elif name == "piper_attention":
+    else:
         kwargs: dict[str, object] = {"is_causal": case.causal}
         if case.window_left is not None:
             kwargs["window_left"] = case.window_left
         if case.window_right is not None:
             kwargs["window_right"] = case.window_right
         run = partial(piper_attention, *inputs, **kwargs)
-        # A synthetic-input approximation gate, not a model-quality guarantee.
-        limit = 0.06
-    else:
-        run = partial(sage_attention_2pp, *inputs, is_causal=case.causal)
         # A synthetic-input approximation gate, not a model-quality guarantee.
         limit = 0.06
 
@@ -256,19 +247,12 @@ def implementations(case: AttentionCase, device: torch.device) -> list[Implement
         if supports_piper(target)
         else "No native Piper backend for this device and installation"
     )
-    sage_reason = (
-        None if supports_sage(target) else "Native Sage requires NVIDIA FP8 tensor cores and Triton"
-    )
-    if case.heads != case.kv_heads:
-        sage_reason = "Sage requires equal query and key/value head counts"
     has_window = case.window_left is not None or case.window_right is not None
     sdpa_reason = (
         "PyTorch SDPA dense benchmark path does not implement sliding-window masks"
         if has_window
         else None
     )
-    if has_window:
-        sage_reason = "SageAttention2++ does not support sliding windows"
     return [
         Implementation(
             "pytorch-sdpa", partial(_dense_operation, case, device, "pytorch-sdpa"), sdpa_reason
@@ -277,10 +261,5 @@ def implementations(case: AttentionCase, device: torch.device) -> list[Implement
             "piper_attention",
             partial(_dense_operation, case, device, "piper_attention"),
             piper_reason,
-        ),
-        Implementation(
-            "sage_attention_2pp",
-            partial(_dense_operation, case, device, "sage_attention_2pp"),
-            sage_reason,
         ),
     ]

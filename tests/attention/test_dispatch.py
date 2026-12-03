@@ -1,4 +1,4 @@
-"""Public contracts shared by dense Piper Attention and SageAttention2++."""
+"""Public contracts for dense Piper Attention."""
 
 import pytest
 import torch
@@ -6,13 +6,11 @@ import torch
 import piper_kernels
 from piper_kernels.attention.piper_attention import piper_attention
 from piper_kernels.attention.piper_attention.reference import reference_piper_attention
-from piper_kernels.attention.sage_attention_2pp import sage_attention_2pp
-from piper_kernels.attention.sage_attention_2pp.reference import reference_sage_attention_2pp
 
 
-@pytest.fixture(params=[piper_attention, sage_attention_2pp], ids=["piper", "sage"])
-def attention(request: pytest.FixtureRequest):
-    return request.param
+@pytest.fixture
+def attention():
+    return piper_attention
 
 
 def _inputs() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -20,39 +18,27 @@ def _inputs() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     return query, torch.randn_like(query), torch.randn_like(query)
 
 
-@pytest.mark.parametrize(
-    ("name", "attention"),
-    [("piper_attention", piper_attention), ("sage_attention_2pp", sage_attention_2pp)],
-)
-def test_package_root_exports_attention(name: str, attention) -> None:
-    assert getattr(piper_kernels, name) is attention
-    assert name in piper_kernels.__all__
+def test_package_root_exports_attention() -> None:
+    assert piper_kernels.piper_attention is piper_attention
+    assert "piper_attention" in piper_kernels.__all__
 
 
-@pytest.mark.parametrize(
-    ("attention", "reference"),
-    [
-        (piper_attention, reference_piper_attention),
-        (sage_attention_2pp, reference_sage_attention_2pp),
-    ],
-    ids=["piper", "sage"],
-)
-def test_public_api_rejects_cpu_and_supports_meta(attention, reference) -> None:
+def test_public_api_rejects_cpu_and_supports_meta() -> None:
     torch.manual_seed(50)
     query = torch.randn(1, 1, 9, 64, dtype=torch.float16)
     key = torch.randn(1, 1, 11, 64, dtype=torch.float16)
     value = torch.randn_like(key)
 
     with torch.no_grad(), pytest.raises(ValueError, match="requires a supported"):
-        attention(query, key, value, scale=0.2)
+        piper_attention(query, key, value, scale=0.2)
 
-    expected = reference(query, key, value, scale=0.2, is_causal=False)
+    expected = reference_piper_attention(query, key, value, scale=0.2, is_causal=False)
     assert expected.shape == query.shape
     assert expected.dtype is query.dtype
 
     meta_q = torch.empty_like(query, device="meta")
     meta_k = torch.empty_like(key, device="meta")
-    meta_out = attention(meta_q, meta_k, meta_k, scale=0.2)
+    meta_out = piper_attention(meta_q, meta_k, meta_k, scale=0.2)
     assert meta_out.device.type == "meta"
     assert meta_out.shape == query.shape
     assert meta_out.dtype is query.dtype

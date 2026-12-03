@@ -3,7 +3,6 @@ import sys
 import pytest
 import torch
 from _accelerators import mock_cuda_target, mock_rocm_target
-from lib import suite_attention
 from lib.cases import AttentionCase
 from lib.inputs import sample_indices
 from lib.suite_attention import implementations, make_inputs, sampled_dense_reference
@@ -40,17 +39,11 @@ def test_sdpa_quality_reports_sampled_coverage_and_detects_bad_output():
 
 def test_native_providers_are_explicitly_unsupported_on_cpu():
     providers = implementations(_case(), torch.device("cpu"))
+    assert len(providers) == 2
     assert providers[0].unsupported_reason is None
     assert providers[1].unsupported_reason
-    assert "equal" in providers[2].unsupported_reason
     sparse = implementations(_case(keep_ratio=0.5), torch.device("cpu"))
     assert sparse[0].unsupported_reason
-
-
-def test_sage_gqa_is_unsupported_even_on_capable_hardware(monkeypatch):
-    monkeypatch.setattr(suite_attention, "supports_sage", lambda target: True)
-    providers = implementations(_case(), torch.device("cpu"))
-    assert "equal" in providers[2].unsupported_reason
 
 
 @pytest.mark.parametrize(("backend", "architecture"), [("cuda", "sm120"), ("hip", "gfx1201")])
@@ -64,8 +57,8 @@ def test_provider_listing_uses_native_dispatch_capability_without_changing_case(
         monkeypatch.setattr(sys, "platform", "linux")
     case = _case(kv_heads=4)
     providers = implementations(case, torch.device("cuda:0"))
+    assert len(providers) == 2
     assert providers[1].unsupported_reason is None
-    assert (providers[2].unsupported_reason is None) == (backend == "cuda")
     assert case.sequence == 193
 
 

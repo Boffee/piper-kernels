@@ -95,6 +95,12 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- **Breaking:** Removed `sage_attention_2pp` (`piper_kernels.attention.sage_attention_2pp`,
+  `piper_kernels::sage_attention_2pp`, `benchmarks/tune_sage_attention_2pp.py`, and
+  `AcceleratorTarget.supports_fp8_fp16_mma`). Shared INT8 Q/K quantization kernels under
+  `piper_kernels.attention.kernels.qk_quantization` remain intact for dense and sparse Piper
+  Attention.
+
 - **Breaking:** Unified 3-D convolution behind top-level `piper_kernels.conv3d.conv3d(input, weight, bias=None, *, stride=(1, 1, 1), padding=(0, 0, 0), spatial_padding_mode="zeros", norm_weight=None, norm_bias=None, norm_groups=None, norm_eps=1e-5, activation_fn=None, residual=None)`
   across dense floating-point `torch.Tensor` weights (with autograd) and static-scale 5-D
   `ConvRotInt8Tensor` weights (`F.conv3d` / `nn.Conv3d` tensor-subclass dispatch remains

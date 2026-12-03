@@ -82,9 +82,8 @@ Each requested implementation produces an outcome:
 - `failed`: an unexpected error or failed correctness check. The command exits
   unsuccessfully; this is not a skipped measurement.
 
-Native support follows the library. For example, SageAttention2++ has no native
-AMD implementation. Unsupported providers remain visible instead of being
-replaced by portable execution under their name.
+Native support follows the library. Unsupported providers remain visible
+instead of being replaced by portable execution under their name.
 
 Quality checks cover complete outputs for nonfinite values and deterministic
 samples for numerical error. Attention samples retain the full key/value
@@ -110,8 +109,7 @@ Record clock/power settings and validate each architecture independently.
 
 ## Offline tuning
 
-The [Piper Attention](tune_piper_attention.py),
-[SageAttention2++](tune_sage_attention_2pp.py), and
+The [Piper Attention](tune_piper_attention.py) and
 [INT8 linear](tune_convrot_int8_linear.py) tuners accept `--case` from the shared
 catalog (rejecting conflicting workload overrides) and search implementation-specific
 schedules offline on top of the same `Operation` / `Implementation` harness:

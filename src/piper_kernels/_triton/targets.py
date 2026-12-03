@@ -132,11 +132,6 @@ class AcceleratorTarget:
         return self.is_cuda_capability(8) or self.is_sm12x
 
     @property
-    def supports_fp8_fp16_mma(self) -> bool:
-        """Return whether FP8 tensor-core inputs with FP16 accumulation are available."""
-        return self.cuda_capability_at_least(8, 9)
-
-    @property
     def supports_trellis_moe(self) -> bool:
         """Return whether ConvRot Trellis MoE GPU execution is supported on this target."""
         return (self.is_nvidia_cuda and self.cuda_capability_at_least(7, 5)) or (
