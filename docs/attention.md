@@ -68,9 +68,9 @@ chunk share its local statistics).
 
 Dense Piper requires NVIDIA SM8x/SM12x or AMD RDNA4 (`gfx1200`/`gfx1201`).
 CPU and unsupported GPUs raise `ValueError`. See
-[`_quantization.py`](../src/piper_kernels/attention/piper_attention/_quantization.py),
-[`_nvidia/policy.py`](../src/piper_kernels/attention/piper_attention/_nvidia/policy.py),
-and [`_amd/gluon.py`](../src/piper_kernels/attention/piper_attention/_amd/gluon.py)
+[`_quantization.py`](../src/piper_kernels/attention/_piper/_quantization.py),
+[`_nvidia/policy.py`](../src/piper_kernels/attention/_piper/_nvidia/policy.py),
+and [`_amd/gluon.py`](../src/piper_kernels/attention/_piper/_amd/gluon.py)
 for arithmetic, architecture differences, and scheduling.
 
 ## Sparse attention
@@ -127,7 +127,7 @@ responsibility under the [validation contract](development.md#validation-contrac
 Native sparse backends cover NVIDIA SM8x/SM120 and AMD RDNA4 (`gfx1200`/`gfx1201`).
 CPU and unsupported GPUs raise `ValueError` (`meta` and CUDA `FakeTensorMode` shape
 tracing remain supported). Quantized and exact sparse references live in
-[`reference.py`](../src/piper_kernels/attention/sparse_piper_attention/reference.py)
+[`reference.py`](../src/piper_kernels/attention/_sparse_piper/reference.py)
 for parity testing, not runtime fallbacks.
 
 ### Caller-forced tiles (experimental)
@@ -156,8 +156,8 @@ the supplied gate directly without applying an activation. Q/K/V and the gate
 must match in shape (equal head counts) with matching query dtype/device on the
 gate. Pass `routing="mean"` or `"minmax"` and a finite positive `coarse_scale`;
 `coarse_key_blocks` defaults to all available blocks and supports compact tails and
-`block_lengths`. See [coarse.py](../src/piper_kernels/attention/sparse_piper_attention/coarse.py).
-Compatible compiler fusions accumulate fine and coarse outputs in FP32 before
+`block_lengths`. See [coarse.py](../src/piper_kernels/attention/_sparse_piper/coarse.py).
+Fused `projected_attention` paths can accumulate fine and coarse outputs in FP32 before
 casting, so outputs can differ slightly from standalone addition.
 
 ## Persistent chunk-major KV pool
@@ -168,7 +168,7 @@ stored persistently in a global layer-shared `PiperKVChunkPool` via
 
 ```python
 import torch
-from piper_kernels import PiperKVChunkPool, freeze_kv_chunks_, kv_chunk_storage_specs
+from piper_kernels.attention import PiperKVChunkPool, freeze_kv_chunks_, kv_chunk_storage_specs
 
 device = torch.device("cuda")
 specs = kv_chunk_storage_specs(
@@ -296,7 +296,7 @@ Pool and operator contract:
 
 ```python
 import torch
-from piper_kernels import (
+from piper_kernels.attention import (
     PiperKVChunkPool,
     freeze_kv_chunks_,
     merge_attention_lse,
@@ -356,8 +356,7 @@ residual updates—behind one format-polymorphic call without FX graph pattern m
 
 ```python
 import torch
-from piper_kernels import SparsePiperAttention, projected_attention
-from piper_kernels.linear import prepare_input
+from piper_kernels import SparsePiperAttention, prepare_input, projected_attention
 
 # Dense or cross-attention with ConvRotInt8Tensor / ConvRotTrellisTensor / dense weights:
 prep = prepare_input(hidden, q_weight, norm_weight=attn_norm_weight, norm_eps=1e-5)
@@ -436,9 +435,9 @@ For in-place gated residual updates without full-size intermediate output
 buffers, pass `residual=hidden, residual_gate=..., residual_gate_indices=..., out=hidden`
 (and optionally `head_slices=2` to halve active K/V memory) directly to
 `projected_attention`. ConvRot INT8 fused attention uses fused 16-bit
-[residual epilogues](../src/piper_kernels/linear/convrot/int8/_nvidia/gluon_tma.py)
+[residual epilogues](../src/piper_kernels/ops/_linear/convrot/int8/_nvidia/gluon_tma.py)
 on SM120 and RDNA4; see the
-[fusion internals](../src/piper_kernels/fusions/convrot_int8_piper/README.md)
+[fusion internals](../src/piper_kernels/attention/_convrot_int8_piper/README.md)
 for storage contracts, bounded-window internals, and head slicing.
 
 Return to [README](../README.md), [weights](weights.md), or

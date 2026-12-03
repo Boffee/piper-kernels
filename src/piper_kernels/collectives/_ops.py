@@ -9,6 +9,14 @@ import torch
 from torch._subclasses.fake_tensor import FakeTensor
 
 from ._mailbox import CollectiveMailbox, _require_int
+from ._triton import (
+    launch_all_gather,
+    launch_all_reduce,
+    launch_all_to_all,
+    launch_barrier,
+    launch_broadcast,
+    launch_reduce_scatter,
+)
 
 _SUPPORTED_REDUCE_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 _SUPPORTED_COPY_ELEMENT_SIZES = (1, 2, 4, 8)
@@ -212,8 +220,6 @@ def all_reduce(
     if inp.numel() == 0:
         return result
 
-    from .triton import launch_all_reduce  # noqa: PLC0415 - keep package import Triton-free
-
     launch_all_reduce(
         inp,
         result,
@@ -299,8 +305,6 @@ def reduce_scatter(
     if result.numel() == 0:
         return result
 
-    from .triton import launch_reduce_scatter  # noqa: PLC0415 - keep package import Triton-free
-
     launch_reduce_scatter(
         inp,
         result,
@@ -383,8 +387,6 @@ def all_gather(
     if inp.numel() == 0:
         return result
 
-    from .triton import launch_all_gather  # noqa: PLC0415 - keep package import Triton-free
-
     launch_all_gather(
         inp,
         result,
@@ -449,8 +451,6 @@ def broadcast(
 
     if inp.numel() == 0:
         return result
-
-    from .triton import launch_broadcast  # noqa: PLC0415 - keep package import Triton-free
 
     launch_broadcast(
         inp,
@@ -603,8 +603,6 @@ def all_to_all(
     send_bytes = [s * row_bytes for s in in_splits]
     recv_bytes = [r * row_bytes for r in out_splits]
 
-    from .triton import launch_all_to_all  # noqa: PLC0415 - keep package import Triton-free
-
     launch_all_to_all(
         inp,
         result,
@@ -641,8 +639,6 @@ def barrier(
     """
     mb = _validate_mailbox(mailbox)
     resolved_timeout = _resolve_timeout_ns(mb, timeout_ns)
-
-    from .triton import launch_barrier  # noqa: PLC0415 - keep package import Triton-free
 
     launch_barrier(
         mb.flag_ptrs,

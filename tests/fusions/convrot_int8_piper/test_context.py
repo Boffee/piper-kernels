@@ -10,12 +10,16 @@ from torch.nn import functional as F  # noqa: N812
 
 from piper_kernels import piper_attention
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.attention.kernels.qk_quantization.int8.sage import triton as quantization
-from piper_kernels.attention.piper_attention import _quantization as piper_quantization
-from piper_kernels.attention.piper_attention import _quantized_dispatch as dispatch
-from piper_kernels.attention.piper_attention._nvidia import policy
-from piper_kernels.attention.piper_attention._nvidia import triton as nvidia
-from piper_kernels.fusions.convrot_int8_piper import key, output, value
+from piper_kernels.attention._convrot_int8_piper import (
+    key,
+    output,
+    value,
+)
+from piper_kernels.attention._kernels.qk_quantization.int8.sage import triton as quantization
+from piper_kernels.attention._piper import _quantization as piper_quantization
+from piper_kernels.attention._piper import _quantized_dispatch as dispatch
+from piper_kernels.attention._piper._nvidia import policy
+from piper_kernels.attention._piper._nvidia import triton as nvidia
 
 from .test_query import _NATIVE, _operands, _qk_quantization
 

@@ -6,16 +6,15 @@ import pytest
 import torch
 import torch.nn.functional as F  # noqa: N812
 
-from piper_kernels.trellis import (
+from piper_kernels.weights import ConvRotInt8Tensor, ConvRotTrellisTensor
+from piper_kernels.weights.trellis import (
     TrellisHessian,
     TrellisLayout,
     TrellisStorage,
     resolve_block_size,
     resolve_layout,
 )
-from piper_kernels.trellis._reference import compute_states
-from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
-from piper_kernels.weights.convrot.trellis import ConvRotTrellisTensor
+from piper_kernels.weights.trellis._reference import compute_states
 from trellis_format._encoding_vectors import ENCODER_VECTORS, EncoderVector, build_rows
 
 _nvidia = pytest.mark.skipif(
@@ -100,7 +99,7 @@ def test_resolve_layout_rejects_unsupported_rates(
     ids=str,
 )
 def test_pack_states_inverts_the_decoder_windows(layout: TrellisLayout) -> None:
-    from piper_kernels.trellis._encoder import pack_states  # noqa: PLC0415 - needs Triton
+    from piper_kernels.weights.trellis._encoder import pack_states  # noqa: PLC0415
 
     generator = torch.Generator().manual_seed(0)
     bitstreams = torch.randint(
@@ -114,7 +113,7 @@ def test_pack_states_inverts_the_decoder_windows(layout: TrellisLayout) -> None:
 @_nvidia
 @pytest.mark.parametrize("vector", ENCODER_VECTORS, ids=lambda v: f"{v.cols}x{v.block_bits}")
 def test_encoder_meets_sqnr_across_vectors(vector: EncoderVector) -> None:
-    from piper_kernels.trellis._encoder import encode_matrix  # noqa: PLC0415 - needs Triton
+    from piper_kernels.weights.trellis._encoder import encode_matrix  # noqa: PLC0415
 
     rows = build_rows(vector.rows, vector.cols, vector.seed).cuda()
     layout = TrellisLayout(resolve_block_size(vector.cols), vector.block_bits)

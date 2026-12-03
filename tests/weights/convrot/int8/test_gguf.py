@@ -9,10 +9,9 @@ from _accelerators import mock_triton_driver
 from gguf_format._fixtures import finite_packed, reference_case
 from torch._subclasses.fake_tensor import FakeTensorMode
 
-from piper_kernels.gguf import GGUFQuantizationType
-from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
-from piper_kernels.weights.convrot.int8 import triton as int8_weight_triton
-from piper_kernels.weights.gguf import GgufTensor
+from piper_kernels.weights import ConvRotInt8Tensor, GgufTensor
+from piper_kernels.weights._convrot.int8 import triton as int8_weight_triton
+from piper_kernels.weights.gguf import GGUFQuantizationType
 
 _gpu = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA or ROCm")
 

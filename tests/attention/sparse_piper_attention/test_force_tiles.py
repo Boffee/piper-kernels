@@ -7,14 +7,15 @@ import torch
 from _accelerators import sparse_piper_native_available
 
 from piper_kernels import SparsePiperAttention
-from piper_kernels.attention.sparse_piper_attention import _backend
-from piper_kernels.attention.sparse_piper_attention._budget import _ResolvedRouteLayout
-from piper_kernels.attention.sparse_piper_attention._contracts import validate_force_tiles
-from piper_kernels.attention.sparse_piper_attention._routing import (
+from piper_kernels.attention._sparse_piper import _backend
+from piper_kernels.attention._sparse_piper._budget import _ResolvedRouteLayout
+from piper_kernels.attention._sparse_piper._contracts import validate_force_tiles
+from piper_kernels.attention._sparse_piper._routing import (
     PackedRouteAndCoarseBuilder,
     PackedRouteBuilder,
 )
-from piper_kernels.attention.sparse_piper_attention.coarse import coarse_attention
+
+from ._coarse_reference import coarse_attention
 
 
 @pytest.fixture(params=["cpu", pytest.param("cuda", marks=pytest.mark.gpu)])

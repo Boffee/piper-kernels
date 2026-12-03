@@ -12,8 +12,8 @@ from triton.compiler import ASTSource
 
 from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_options
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.conv3d.convrot.int8 import _policy
-from piper_kernels.conv3d.convrot.int8 import triton as kernels
+from piper_kernels.ops._conv3d.convrot.int8 import _policy
+from piper_kernels.ops._conv3d.convrot.int8 import triton as kernels
 
 
 def _conv3d_source(

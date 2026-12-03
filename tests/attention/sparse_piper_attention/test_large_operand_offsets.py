@@ -5,7 +5,7 @@ import torch
 import triton
 import triton.language as tl
 
-from piper_kernels.attention.kernels.sparse_piper import triton as primitives
+from piper_kernels.attention._kernels.sparse_piper import triton as primitives
 
 
 @triton.jit

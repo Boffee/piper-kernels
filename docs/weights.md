@@ -23,7 +23,7 @@ raise `ValueError` on CPU or unsupported GPUs.
 ```python
 import torch
 import torch.nn.functional as F
-from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
+from piper_kernels.weights import ConvRotInt8Tensor
 
 device = "cuda"
 dense_weight = torch.randn(128, 256, device=device, dtype=torch.bfloat16)
@@ -46,7 +46,7 @@ linear boundary. An optional bias has one floating-point value per output featur
 on the same device. Execution is inference-only.
 
 ConvRot group sizes are 16, 64, or 256, and must divide the input width. The exported
-`piper_kernels.weights.convrot.SUPPORTED_GROUP_SIZES` contains these choices.
+`piper_kernels.weights.SUPPORTED_GROUP_SIZES` contains these choices.
 Quantization rotates and allocates new storage; `dequantize(output_dtype=...)`
 returns the approximate logical weight in its original basis.
 
@@ -75,13 +75,13 @@ serializes with the weight. Conversion/dequantization alone do not need an
 activation scale. Numerical values are caller preconditions, not runtime scans;
 see the [validation contract](development.md#validation-contract).
 
-For explicit activated linears, import `convrot_int8_linear` from
-`piper_kernels.linear.convrot`. Its `activation_fn="gelu_tanh"` applies
-tanh-approximate GELU; `"swiglu"` consumes `[..., 2 * in_features]` ordered as
-`[gate | up]` by default (`up_first=False`) or `[up | gate]` when `up_first=True`
-and computes `silu(gate) * up`. Omitting the argument is ordinary
-linear. Fused preparation uses FP32 arithmetic and may choose neighboring INT8
-codes compared with separately materialized low-precision activations.
+For explicit activated linears, call `linear_projections` (or `prepare_input` +
+`linear_prepared`) from `piper_kernels` / `piper_kernels.ops`. Its
+`activation_fn="gelu_tanh"` applies tanh-approximate GELU; `"swiglu"` consumes
+`[..., 2 * in_features]` ordered as `[gate | up]` by default (`up_first=False`) or
+`[up | gate]` when `up_first=True` and computes `silu(gate) * up`. Omitting the
+argument is ordinary linear. Fused preparation uses FP32 arithmetic and may choose
+neighboring INT8 codes compared with separately materialized low-precision activations.
 
 ## Look up embedding rows
 
@@ -94,7 +94,7 @@ independently.
 
 ```python
 import torch
-from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
+from piper_kernels.weights import ConvRotInt8Tensor
 
 table = ConvRotInt8Tensor.from_hp(torch.randn(1000, 256, dtype=torch.bfloat16), group_size=256)
 embedding = torch.nn.Embedding(1000, 256, device="meta")
@@ -110,7 +110,7 @@ renormalization and transposed weights raise `NotImplementedError`.
 
 ## Run a feed-forward network (FFN)
 
-`piper_kernels.ffn.ffn` runs a unified feed-forward network across dense floating-point
+`piper_kernels.ffn` (canonically `piper_kernels.ops.ffn`) runs a unified feed-forward network across dense floating-point
 weights, `ConvRotInt8Tensor`, and `ConvRotTrellisTensor`, including mixed `gate_up`/`down`
 weight formats on plain local tensors (callers manage sharding and collectives outside
 `ffn`).
@@ -121,8 +121,8 @@ matrix ordered as `[gate | up]` when `up_first=False` (default) or `[up | gate]`
 
 ```python
 import torch
-from piper_kernels.ffn import ffn
-from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
+from piper_kernels import ffn
+from piper_kernels.weights import ConvRotInt8Tensor
 
 gate_up = ConvRotInt8Tensor.from_hp(
     torch.randn(1024, 256, dtype=torch.bfloat16), group_size=64
@@ -155,7 +155,7 @@ Plain dense `torch.Tensor` weights run standard PyTorch `F.linear` on CPU, GPU, 
 
 ## Run a quantized MoE FFN
 
-`piper_kernels.moe` provides offload-first single-token (`M = 1`), small-batch, and prefill
+`piper_kernels.ops.moe_ffn` (also re-exported as `piper_kernels.moe_ffn`) with `piper_kernels.ops.MoEWeights` provides offload-first single-token (`M = 1`), small-batch, and prefill
 (`M > 1`) execution across expert-major quantized slabs stored as `[num_slots, ...]`:
 ConvRot INT8 W8A8 (`"convrot_int8"`) and ConvRot Trellis (`"convrot_trellis"`). Each
 contiguous slab holds `gate_up_qdata`, `gate_up_scale`, `down_qdata`, `down_scale`, and
@@ -202,7 +202,7 @@ raises `ValueError` (host slabs can still be constructed, inspected, and staged 
 
 ```python
 import torch
-from piper_kernels.moe import MoEWeights, moe_ffn, prepare_input
+from piper_kernels.ops import MoEWeights, moe_ffn, prepare_input
 
 device = "cuda"
 num_slots, hidden_size, intermediate_size = 4, 128, 128
@@ -272,7 +272,7 @@ memory formats are not.
 ```python
 import torch
 from torch.nn import functional as F
-from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
+from piper_kernels.weights import ConvRotInt8Tensor
 
 device = "cuda"
 kernel = torch.randn(16, 64, 3, 3, 3, device=device, dtype=torch.float16)
@@ -299,11 +299,11 @@ output). Results approximate floating-point convolution.
 
 For asymmetric or causal padding, spatial reflection borders, optional fused
 framewise GroupNorm + SiLU, or fused residual addition across dense floating-point
-or static-scale `ConvRotInt8Tensor` weights, call `piper_kernels.conv3d.conv3d`
-directly:
+or static-scale `ConvRotInt8Tensor` weights, call `piper_kernels.conv3d`
+(canonically `piper_kernels.ops.conv3d`) directly:
 
 ```python
-from piper_kernels.conv3d import conv3d
+from piper_kernels import conv3d
 
 # Causal 3x3x3 convolution with 2 zero-padded past frames and symmetric spatial reflection
 output = conv3d(
@@ -327,8 +327,8 @@ Temporal borders always zero-pad; spatial borders use `spatial_padding_mode`
 `height`/`width`). `ConvRotInt8Tensor` execution retains FP32 input precision
 under autocast and returns FP16 on supported GPUs; dense `torch.Tensor` weights
 run standard PyTorch ops with autograd. Both `F.conv3d` and
-`piper_kernels.conv3d.conv3d` work under `torch.compile` directly. See the
-[Conv3D implementation](../src/piper_kernels/conv3d/convrot/int8/triton.py).
+`piper_kernels.conv3d` work under `torch.compile` directly. See the
+[Conv3D implementation](../src/piper_kernels/ops/_conv3d/convrot/int8/triton.py).
 The sections below (updates, GGUF, trellis, sharding) cover 2-D weights only.
 
 ## Compile a model
@@ -337,12 +337,13 @@ All operators work with `torch.compile` directly without custom Inductor
 compiler options:
 
 - **Shared linear preparation & fused activations**: call
-  `piper_kernels.linear.{prepare_input, linear_prepared, linear_projections}`.
-- **Fused FFN & residual updates**: call `piper_kernels.ffn.ffn(..., residual=h, out=h)`.
+  `piper_kernels.{prepare_input, linear_prepared, linear_projections}`
+  (canonically in `piper_kernels.ops`).
+- **Fused FFN & residual updates**: call `piper_kernels.ffn(..., residual=h, out=h)`.
 - **Fused attention & residual updates**: call
   `piper_kernels.projected_attention(...)` (see
   [projected attention](attention.md#projected-attention)).
-- **Fused Conv3D**: call `piper_kernels.conv3d.conv3d(...)`.
+- **Fused Conv3D**: call `piper_kernels.conv3d(...)`.
 
 Static INT8 weights bypass AOTAutograd's persistent disk cache (Inductor caching
 and graph reuse remain enabled). There is no hidden prepared-weight cache.
@@ -376,19 +377,18 @@ Pass an unsigned 64-bit `rounding_seed` for stochastic code rounding without
 touching global RNG (reproducible per backend/device only; Dynamo compiles
 standard signatures without `beta`/`rounding_seed`). Repeated updates are lossy, so
 restore pristine weights before unmerging and respect read-only checkpoint
-buffers. Custom quantizers can reuse
-[`piper_kernels.stochastic_quantization`](../src/piper_kernels/stochastic_quantization/__init__.py)
-and its `.triton` module.
+buffers.
 
 ## Convert packed GGUF storage
 
-`piper_kernels.weights.gguf.GgufTensor` wraps contiguous 2-D packed `uint8` GGUF matrix
-storage with a normalized `GGUFQuantizationType` and logical floating-point dtype
+`piper_kernels.weights.GgufTensor` wraps contiguous 2-D packed `uint8` GGUF matrix
+storage with a normalized `GGUFQuantizationType` (from `piper_kernels.weights.gguf`)
+and logical floating-point dtype
 (defaulting to `torch.bfloat16`) via `from_quantized` or `from_storage`, and transcodes
 into `ConvRotInt8Tensor` in place via `empty_active(ConvRotInt8Tensor, device=...)` and
 `transcode_into(target)` on supported Triton GPUs (without allocating a dense weight).
 The package does not parse GGUF files. See
-[GGUF](../src/piper_kernels/weights/gguf/tensor.py).
+[GGUF](../src/piper_kernels/weights/gguf/_tensor.py).
 
 ## Encode, execute, and decode trellis-coded weights
 
@@ -396,8 +396,8 @@ Trellis coding packs a rotated ConvRot INT8 weight to 2–6 bits per weight for
 offline export (`block_size <= 256`, independent of ConvRot `group_size`):
 
 ```python
-from piper_kernels.trellis import TrellisStorage
-from piper_kernels.weights.convrot.trellis import ConvRotTrellisTensor
+from piper_kernels.weights import ConvRotInt8Tensor, ConvRotTrellisTensor
+from piper_kernels.weights.trellis import TrellisStorage
 
 storage = TrellisStorage.from_hp(weight, group_size=256, bits_per_weight=4.5)
 
@@ -434,7 +434,7 @@ A checkpoint stores `(bitstreams, block_scales, scale, block_size, group_size)`.
 of `bits_per_weight`, plus optional `hessian` (`[in, in]`
 unrotated second-moment matrix or a reusable `TrellisHessian.from_hessian(hessian,
 group_size=...)`) and `hessian_damping` (default `0.1` for raw tensors) for
-Hessian-aware Block-LDLQ encoding, and `piper_kernels.trellis` exports `TrellisHessian`,
+Hessian-aware Block-LDLQ encoding, and `piper_kernels.weights.trellis` exports `TrellisHessian`,
 `TrellisLayout`, `resolve_block_size`, and `resolve_layout`.
 `ConvRotTrellisTensor.from_quantized` and `from_storage` accept optional `row_offsets`
 (`int32 [out + 1]`) with 1-D row-concatenated `bitstreams` (`uint8 [total_bytes]`), where
@@ -446,18 +446,18 @@ and bitstream capacity are caller preconditions (validatable offline on CPU via
 `TrellisStorage.from_hp` requires an NVIDIA SM80+ GPU and validates finite input weights
 and raw Hessians. GPU decoding and execution require a supported Triton GPU and support
 prescaled INT8 in-place `ConvRotInt8Tensor` refills via `empty_active` / `transcode_into`;
-see [trellis format details](../src/piper_kernels/trellis/README.md).
+see [trellis format details](../src/piper_kernels/weights/trellis/README.md).
 
 ## Shared input preparation and sibling projections
 
 When multiple sibling projections, dense FFNs, or routed MoE waves read the same activation
 (such as Q/K/V, gate/up, or router + shared expert + routed experts in an MoE block), use
-`prepare_input` (exported identically from both `piper_kernels.linear` and `piper_kernels.moe`)
+`prepare_input` (canonically in `piper_kernels.ops` and re-exported at top-level `piper_kernels`)
 to rotate and quantize the activation once and reuse the resulting `PreparedInput` across
 compatible weights:
 
 ```python
-from piper_kernels.linear import (
+from piper_kernels.ops import (
     PreparedInput,
     linear_prepared,
     linear_projections,
@@ -496,8 +496,8 @@ q, k, v = linear_projections(x, [(w_q, b_q), (w_k, b_k), (w_v, b_v)])
   ConvRot Trellis `MoEWeights` prepare the exact same dynamic rotated INT8 `(int8, float32)`
   snapshot (`format="convrot_int8"`) as dynamic `ConvRotInt8Tensor` / ConvRot INT8 `MoEWeights`
   with matching `group_size`. A single `prepare_input` call can be passed to `linear_prepared`,
-  `piper_kernels.ffn.ffn(..., prepared_input=prepared)`, and
-  `piper_kernels.moe.moe_ffn(..., prepared_input=prepared)` with bit-exact parity. On GPUs
+  `piper_kernels.ffn(..., prepared_input=prepared)`, and
+  `piper_kernels.moe_ffn(..., prepared_input=prepared)` with bit-exact parity. On GPUs
   without Trellis W8A8 support (such as NVIDIA SM75), `ConvRotTrellisTensor` prepares a dense
   activation (`format="dense"`) while ConvRot `MoEWeights` prepare FP32 rotated activations
   (`format="convrot_rotated"`). Quantized input preparation and fused `norm_*` options raise
@@ -517,7 +517,7 @@ because independent column-shard GGUF→INT8 requantization alters row scales an
 `group_size`):
 
 ```python
-from piper_kernels.weights.sharding import (
+from piper_kernels.weights import (
     shard_quantized_weight,
     trellis_row_shard_byte_range,
 )

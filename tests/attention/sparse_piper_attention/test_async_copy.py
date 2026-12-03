@@ -10,8 +10,8 @@ import triton
 from _accelerators import sm8x_available
 
 from piper_kernels import SparsePiperAttention
-from piper_kernels.attention.kernels.sparse_piper.layout import ValueFormat
-from piper_kernels.attention.sparse_piper_attention import (
+from piper_kernels.attention._kernels.sparse_piper.layout import ValueFormat
+from piper_kernels.attention._sparse_piper import (
     _backend,
     _budget,
     _contracts,

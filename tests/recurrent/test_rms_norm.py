@@ -14,8 +14,9 @@ from triton.backends.compiler import GPUTarget
 from triton.compiler import ASTSource
 
 from piper_kernels import rms_norm
-from piper_kernels.recurrent.reference import NormGateType, rms_norm_reference
-from piper_kernels.recurrent.triton_norm import rms_norm_kernel
+from piper_kernels.ops import NormGateType
+from piper_kernels.ops._recurrent.reference import rms_norm_reference
+from piper_kernels.ops._recurrent.triton_norm import rms_norm_kernel
 
 _gpu = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA or ROCm")
 _HIP = pytest.mark.skipif(sys.platform != "linux", reason="HIP compiler is Linux-only")

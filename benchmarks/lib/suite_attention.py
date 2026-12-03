@@ -9,17 +9,17 @@ import torch
 
 from piper_kernels import SparsePiperAttention, piper_attention
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.attention.piper_attention import _backend as piper_attention_backend
-from piper_kernels.attention.sparse_piper_attention._backend import (
+from piper_kernels.attention._piper import _backend as piper_attention_backend
+from piper_kernels.attention._sparse_piper._backend import (
     require_attention_backend,
     select_attention_backend,
 )
-from piper_kernels.attention.sparse_piper_attention._budget import (
+from piper_kernels.attention._sparse_piper._budget import (
     _normalize_head_keep_ratios,
     _resolve_route_layout,
 )
-from piper_kernels.attention.sparse_piper_attention._contracts import routing_mode_from_name
-from piper_kernels.attention.sparse_piper_attention._routing import packed_routes_from_sequences
+from piper_kernels.attention._sparse_piper._contracts import routing_mode_from_name
+from piper_kernels.attention._sparse_piper._routing import packed_routes_from_sequences
 
 from .attention import (
     AttentionConfig,

@@ -9,8 +9,8 @@ import torch
 from lib import suite_pipeline as pipeline
 from lib.cases import PipelineCase
 
-from piper_kernels.fusions.convrot_int8_piper import output as dense_output
-from piper_kernels.fusions.convrot_int8_sparse_piper import output as sparse_output
+from piper_kernels.attention._convrot_int8_piper import output as dense_output
+from piper_kernels.attention._convrot_int8_sparse_piper import output as sparse_output
 
 
 def _case(**overrides):

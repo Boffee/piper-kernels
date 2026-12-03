@@ -18,8 +18,8 @@ from piper_kernels import (
     piper_attention,
     sparse_piper_coarse_residual,
 )
-from piper_kernels.conv3d import conv3d
-from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
+from piper_kernels.ops import conv3d
+from piper_kernels.weights import ConvRotInt8Tensor
 
 _INVALID_POSITIVE_FLOATS = (0.0, -1.0, math.inf, -math.inf, math.nan)
 _INVALID_FINITE_FLOATS = (math.inf, -math.inf, math.nan)

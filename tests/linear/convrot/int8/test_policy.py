@@ -6,9 +6,9 @@ import pytest
 import torch
 
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.linear.convrot.int8._nvidia import policy as nvidia_policy
-from piper_kernels.linear.convrot.int8._plan import LinearExecutionPlan
-from piper_kernels.weights.convrot.int8._packing import fused_preparation_chunks
+from piper_kernels.ops._linear.convrot.int8._nvidia import policy as nvidia_policy
+from piper_kernels.ops._linear.convrot.int8._plan import LinearExecutionPlan
+from piper_kernels.weights._convrot.int8._packing import fused_preparation_chunks
 
 _SM120 = AcceleratorTarget("cuda", "sm120")
 _SM8X_ARCHITECTURES = ["sm80", "sm86", "sm87", "sm89"]

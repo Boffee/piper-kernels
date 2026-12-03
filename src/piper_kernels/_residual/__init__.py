@@ -156,7 +156,7 @@ def apply_residual_add(
 ) -> torch.Tensor:
     """Apply a validated ``ResidualAdd`` via Triton when supported or PyTorch otherwise."""
     if triton_runtime.supports_device(projection.device):
-        from . import triton as triton_residual  # noqa: PLC0415 - keep GPU kernels lazy on CPU
+        from . import triton as triton_residual  # noqa: PLC0415 - cycle breaker
 
         return triton_residual.apply_residual_add(projection, residual_add, row_offset)
 

@@ -13,24 +13,24 @@ from piper_kernels._residual import (
     validate_residual_add,
 )
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.attention.piper_attention import _backend as dense_attn_backend
-from piper_kernels.attention.piper_attention import _quantized_dispatch as dense_quantized_dispatch
-from piper_kernels.attention.sparse_piper_attention import _backend as sparse_attn_backend
-from piper_kernels.fusions.convrot_int8_piper import _backend as dense_proj_backend
-from piper_kernels.fusions.convrot_int8_piper import key as dense_key
-from piper_kernels.fusions.convrot_int8_piper import output as dense_output
-from piper_kernels.fusions.convrot_int8_piper import value as dense_value
-from piper_kernels.fusions.convrot_int8_sparse_piper import _backend as sparse_fusion_backend
-from piper_kernels.fusions.convrot_int8_sparse_piper import key as sparse_key
-from piper_kernels.fusions.convrot_int8_sparse_piper import output as sparse_output
-from piper_kernels.fusions.convrot_int8_sparse_piper import value as sparse_value
-from piper_kernels.linear.convrot.int8 import _backend as int8_linear_backend
-from piper_kernels.linear.convrot.int8 import _ops as int8_linear_ops
-from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
+from piper_kernels.attention._convrot_int8_piper import _backend as dense_proj_backend
+from piper_kernels.attention._convrot_int8_piper import key as dense_key
+from piper_kernels.attention._convrot_int8_piper import output as dense_output
+from piper_kernels.attention._convrot_int8_piper import value as dense_value
+from piper_kernels.attention._convrot_int8_sparse_piper import _backend as sparse_fusion_backend
+from piper_kernels.attention._convrot_int8_sparse_piper import key as sparse_key
+from piper_kernels.attention._convrot_int8_sparse_piper import output as sparse_output
+from piper_kernels.attention._convrot_int8_sparse_piper import value as sparse_value
+from piper_kernels.attention._piper import _backend as dense_attn_backend
+from piper_kernels.attention._piper import _quantized_dispatch as dense_quantized_dispatch
+from piper_kernels.attention._sparse_piper import _backend as sparse_attn_backend
+from piper_kernels.ops._linear.convrot.int8 import _backend as int8_linear_backend
+from piper_kernels.ops._linear.convrot.int8 import _ops as int8_linear_ops
+from piper_kernels.weights._convrot.int8 import ConvRotInt8Tensor
 
 if TYPE_CHECKING:
     from piper_kernels.attention._ops import _AttentionPlan
-    from piper_kernels.linear._ops import PreparedInput
+    from piper_kernels.ops._linear._ops import PreparedInput
 
 _ACTIVATION_DTYPES = (torch.float16, torch.bfloat16)
 _FAST_NORM_AND_BIAS_DTYPES = (torch.float16, torch.bfloat16, torch.float32)

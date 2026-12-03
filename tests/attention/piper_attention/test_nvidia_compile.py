@@ -20,13 +20,14 @@ from triton.experimental.gluon._runtime import GluonASTSource
 
 from piper_kernels._triton.mixed_int8 import _MixedInt8StageHook
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.attention.kernels.qk_quantization.int8.sage import triton as sage_q
-from piper_kernels.attention.piper_attention import _kv_compile, _quantization
-from piper_kernels.attention.piper_attention._nvidia.gluon_async_copy import (
-    _dense_piper_attention_kernel,
+from piper_kernels.attention._kernels.qk_quantization.int8.sage import triton as sage_q
+from piper_kernels.attention._piper import (
+    _kv_compile,
+    _quantization,
 )
-from piper_kernels.attention.piper_attention._nvidia.policy import select_execution_plan
-from piper_kernels.attention.piper_attention._nvidia.triton import _piper_attention_kernel
+from piper_kernels.attention._piper._nvidia.gluon_async_copy import _dense_piper_attention_kernel
+from piper_kernels.attention._piper._nvidia.policy import select_execution_plan
+from piper_kernels.attention._piper._nvidia.triton import _piper_attention_kernel
 
 pytestmark = pytest.mark.skipif(
     sys.platform != "linux", reason="offline compiler coverage on Linux"

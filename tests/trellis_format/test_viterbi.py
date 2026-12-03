@@ -5,8 +5,8 @@ from types import ModuleType
 import pytest
 import torch
 
-from piper_kernels.trellis import TrellisLayout
-from piper_kernels.trellis._reference import compute_code_numerator_pairs
+from piper_kernels.weights.trellis import TrellisLayout
+from piper_kernels.weights.trellis._reference import compute_code_numerator_pairs
 
 _nvidia = pytest.mark.skipif(
     not torch.cuda.is_available() or torch.version.hip is not None,
@@ -34,7 +34,7 @@ _BATCH = 29
 
 
 def _gluon() -> ModuleType:
-    from piper_kernels.trellis._nvidia import (  # noqa: PLC0415 - Triton is optional
+    from piper_kernels.weights.trellis._nvidia import (  # noqa: PLC0415
         gluon_forward as _gluon_forward,
     )
 

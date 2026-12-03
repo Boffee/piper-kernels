@@ -6,7 +6,7 @@ import pytest
 import torch
 from torch._subclasses.fake_tensor import FakeTensor, FakeTensorMode
 
-from piper_kernels.weights.convrot import _rotation
+from piper_kernels.weights._convrot import _rotation
 
 
 @pytest.mark.parametrize(

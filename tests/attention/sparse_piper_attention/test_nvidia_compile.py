@@ -14,8 +14,8 @@ from triton.experimental.gluon import language as gl
 from triton.experimental.gluon._runtime import GluonASTSource
 
 from piper_kernels._triton.mixed_int8 import _MixedInt8StageHook
-from piper_kernels.attention.kernels.sparse_piper.layout import TILE_ROWS
-from piper_kernels.attention.sparse_piper_attention._nvidia import (
+from piper_kernels.attention._kernels.sparse_piper.layout import TILE_ROWS
+from piper_kernels.attention._sparse_piper._nvidia import (
     gluon,
     policy,
 )

@@ -9,11 +9,11 @@ import torch
 from _accelerators import ensure_convrot_int8_linear_ops
 from lib.sparse_piper import reference_value_storage
 
-from piper_kernels.attention.kernels.sparse_piper.layout import (
+from piper_kernels.attention._convrot_int8_sparse_piper import value as value_fusion
+from piper_kernels.attention._kernels.sparse_piper.layout import (
     ValueFormat,
     padded_sequence_length,
 )
-from piper_kernels.fusions.convrot_int8_sparse_piper import value as value_fusion
 
 from ._helpers import projection_available
 from ._reference import composed_value_projection

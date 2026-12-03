@@ -11,13 +11,15 @@ from torch._subclasses.fake_tensor import FakeTensorMode
 
 from piper_kernels._residual import ResidualAdd, ReusableUpdate
 from piper_kernels._residual import triton as residual_kernels
-from piper_kernels.gguf import GGUFQuantizationType
-from piper_kernels.linear.convrot.int8 import _backend, _generic
-from piper_kernels.linear.convrot.int8 import triton as linear_int8_triton
-from piper_kernels.weights.convrot import triton as rotation
-from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
-from piper_kernels.weights.convrot.int8 import triton as int8_weight_triton
-from piper_kernels.weights.gguf import GgufTensor
+from piper_kernels.ops._linear.convrot.int8 import (
+    _backend,
+    _generic,
+)
+from piper_kernels.ops._linear.convrot.int8 import triton as linear_int8_triton
+from piper_kernels.weights import ConvRotInt8Tensor, GgufTensor
+from piper_kernels.weights._convrot import triton as rotation
+from piper_kernels.weights._convrot.int8 import triton as int8_weight_triton
+from piper_kernels.weights.gguf import GGUFQuantizationType
 
 amd = _backend._amd_backend
 nvidia = _backend._nvidia_backend

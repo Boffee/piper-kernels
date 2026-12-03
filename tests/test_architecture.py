@@ -6,18 +6,34 @@ never raise a ceiling without explicit justification and review.
 """
 
 import ast
+import importlib
+import types
 from pathlib import Path
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 _SRC_ROOT = _REPO_ROOT / "src" / "piper_kernels"
 _TESTS_ROOT = _REPO_ROOT / "tests"
 _BENCHMARKS_ROOT = _REPO_ROOT / "benchmarks"
+_SCRIPTS_ROOT = _REPO_ROOT / "scripts"
 
 # Legacy surface-area ceilings in src/piper_kernels (lower as refactors land).
-_MAX_FUSION_PACKAGES = 4
+_MAX_FUSION_PACKAGES = 0
 _MAX_CUSTOM_OPS = 25
 _MAX_COMPILER_PASSES = 0
 _MAX_PATTERN_MATCHER_PASSES = 0
+
+# Exact public package surface: every other file/dir in src/piper_kernels/ must start with `_`.
+_PUBLIC_PACKAGE_INITS = frozenset(
+    {
+        "src/piper_kernels/__init__.py",
+        "src/piper_kernels/attention/__init__.py",
+        "src/piper_kernels/collectives/__init__.py",
+        "src/piper_kernels/ops/__init__.py",
+        "src/piper_kernels/weights/__init__.py",
+        "src/piper_kernels/weights/gguf/__init__.py",
+        "src/piper_kernels/weights/trellis/__init__.py",
+    }
+)
 
 # Legacy tests that inspect src/ ASTs (empty: zero AST tests outside this file).
 _TEST_AST_ALLOWLIST: frozenset[str] = frozenset()
@@ -26,21 +42,27 @@ _TEST_AST_ALLOWLIST: frozenset[str] = frozenset()
 _TRITON_ALWAYS_COMPILE_ALLOWLIST = frozenset({"tests/_nvidia_resources.py"})
 
 # Legacy private piper_kernels imports in benchmarks/ (lower/delete on cleanup).
+# Re-baselined after enforcing strict `_` boundaries on all internal kernel/reference modules.
 _BENCHMARK_PRIVATE_IMPORT_MAX: dict[str, int] = {
+    "benchmarks/bench_recurrent.py": 4,
+    "benchmarks/lib/attention_tuning.py": 4,
+    "benchmarks/lib/sparse_piper.py": 1,
     "benchmarks/lib/suite_attention.py": 8,
     "benchmarks/lib/suite_pipeline.py": 5,
-    "benchmarks/lib/suite_weights.py": 3,
-    "benchmarks/tune_convrot_int8_linear.py": 2,
+    "benchmarks/lib/suite_weights.py": 6,
+    "benchmarks/tune_convrot_int8_linear.py": 3,
     "benchmarks/tune_piper_attention.py": 4,
 }
 
 # Legacy private piper_kernels import totals in tests/ (lower as tests decouple).
-_MAX_TEST_PRIVATE_IMPORT_FILES = 79
-_MAX_TEST_PRIVATE_IMPORTS = 249
+# Re-baselined after enforcing strict `_` boundaries on all internal kernel/reference modules.
+_MAX_TEST_PRIVATE_IMPORT_FILES = 115
+_MAX_TEST_PRIVATE_IMPORTS = 439
 
 # Legacy private-global monkeypatch totals in tests/ (lower as tests decouple).
-_MAX_TEST_PRIVATE_MONKEYPATCH_FILES = 16
-_MAX_TEST_PRIVATE_MONKEYPATCHES = 35
+# Re-baselined after enforcing strict `_` boundaries on all internal kernel/reference modules.
+_MAX_TEST_PRIVATE_MONKEYPATCH_FILES = 21
+_MAX_TEST_PRIVATE_MONKEYPATCHES = 68
 
 _PASS_BASE_NAMES = frozenset(
     {
@@ -256,11 +278,59 @@ def _count_src_metrics() -> tuple[int, int, int]:
 
 def _fusion_subpackages() -> list[str]:
     fusions_dir = _SRC_ROOT / "fusions"
+    if not fusions_dir.exists():
+        return []
     return sorted(
         entry.name
         for entry in fusions_dir.iterdir()
         if entry.is_dir() and _iter_python_files(entry)
     )
+
+
+def test_strict_public_package_surface() -> None:
+    """Enforce that only the declared public packages are unprefixed in src/piper_kernels/."""
+    actual_public_files: set[str] = set()
+    for path in _iter_python_files(_SRC_ROOT):
+        rel = path.relative_to(_SRC_ROOT)
+        parts = rel.parts[:-1] if rel.name == "__init__.py" else rel.parts
+        if not any(part.startswith("_") for part in parts):
+            actual_public_files.add(path.relative_to(_REPO_ROOT).as_posix())
+
+    assert actual_public_files == _PUBLIC_PACKAGE_INITS, (
+        "All internal modules/directories under src/piper_kernels/ must start with '_'. "
+        f"Unexpected: {sorted(actual_public_files - _PUBLIC_PACKAGE_INITS)}, "
+        f"Missing: {sorted(_PUBLIC_PACKAGE_INITS - actual_public_files)}"
+    )
+
+    domain_owners: dict[int, tuple[str, str]] = {}
+    root_mod = importlib.import_module("piper_kernels")
+    domain_symbol_ids: set[int] = set()
+    for init_rel in sorted(_PUBLIC_PACKAGE_INITS):
+        pkg_parts = Path(init_rel).relative_to("src").parts[:-1]
+        pkg_name = ".".join(pkg_parts)
+        mod = importlib.import_module(pkg_name)
+        exports = getattr(mod, "__all__", None)
+        assert isinstance(exports, list), f"{pkg_name} must define __all__ as a list"
+        assert exports, f"{pkg_name} must define a non-empty __all__"
+        for sym in exports:
+            assert hasattr(mod, sym), f"{pkg_name}.__all__ lists missing attribute {sym!r}"
+            obj = getattr(mod, sym)
+            if pkg_name == "piper_kernels" or isinstance(obj, types.ModuleType):
+                continue
+            obj_id = id(obj)
+            assert obj_id not in domain_owners, (
+                f"Public symbol {sym!r} exported in multiple domains: "
+                f"{domain_owners[obj_id]} and {(pkg_name, sym)}"
+            )
+            domain_owners[obj_id] = (pkg_name, sym)
+            domain_symbol_ids.add(obj_id)
+
+    for sym in root_mod.__all__:
+        obj = getattr(root_mod, sym)
+        if not isinstance(obj, types.ModuleType):
+            assert id(obj) in domain_symbol_ids, (
+                f"Top-level piper_kernels.{sym} must also have a canonical domain export"
+            )
 
 
 def test_src_surface_area_ratchets() -> None:
@@ -410,7 +480,7 @@ def test_private_monkeypatch_detector_catches_all_patterns() -> None:
             'monkeypatch.delattr(mod._private, "flag")\n'
             'patch("piper_kernels._backend.select")\n'
             'patch.object(mod, "_internal")\n'
-            "from piper_kernels.linear.convrot.int8 import _backend as linear_backend\n"
+            "from piper_kernels.ops._linear.convrot.int8 import _backend as linear_backend\n"
             'monkeypatch.setattr(linear_backend, "select_linear_backend", fake)\n'
             "from piper_kernels._triton.targets import AcceleratorTarget\n"
             'monkeypatch.setattr(AcceleratorTarget, "from_device", fake)\n'
@@ -518,4 +588,70 @@ def test_no_raw_math_float_predicates_in_src() -> None:
     assert not stale, (
         "Remove unused entries from _RAW_MATH_FLOAT_PREDICATE_ALLOWLIST in "
         f"tests/test_architecture.py: {stale}"
+    )
+
+
+def _find_broken_piper_imports(path: Path) -> list[str]:
+    rel = path.relative_to(_REPO_ROOT).as_posix()
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    broken: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "piper_kernels" or alias.name.startswith("piper_kernels."):
+                    try:
+                        importlib.import_module(alias.name)
+                    except Exception as exc:
+                        broken.append(f"{rel}:{node.lineno}: {alias.name} ({exc})")
+        elif (
+            isinstance(node, ast.ImportFrom)
+            and node.level == 0
+            and node.module
+            and (node.module == "piper_kernels" or node.module.startswith("piper_kernels."))
+        ):
+            try:
+                mod = importlib.import_module(node.module)
+            except Exception as exc:
+                broken.append(f"{rel}:{node.lineno}: {node.module} ({exc})")
+                continue
+            for alias in node.names:
+                if alias.name == "*" or hasattr(mod, alias.name):
+                    continue
+                try:
+                    importlib.import_module(f"{node.module}.{alias.name}")
+                except Exception as exc:
+                    broken.append(f"{rel}:{node.lineno}: {node.module}.{alias.name} ({exc})")
+    return broken
+
+
+def test_scripts_imports_and_rocm_suite_resolve() -> None:
+    """Ensure scripts/ imports and ROCm regression suite selectors stay in sync."""
+    broken_imports = [
+        item
+        for path in _iter_python_files(_SCRIPTS_ROOT)
+        for item in _find_broken_piper_imports(path)
+    ]
+    assert not broken_imports, f"Broken piper_kernels imports in scripts/: {broken_imports}"
+
+    rocm_script = _SCRIPTS_ROOT / "run_rocm_regressions.py"
+    rocm_tree = ast.parse(rocm_script.read_text(encoding="utf-8"), filename=str(rocm_script))
+    suite_entries: tuple[str, ...] = ()
+    for node in rocm_tree.body:
+        if isinstance(node, ast.Assign) and any(
+            isinstance(target, ast.Name) and target.id == "_SUITE" for target in node.targets
+        ):
+            suite_entries = tuple(ast.literal_eval(node.value))
+            break
+    assert suite_entries, "scripts/run_rocm_regressions.py must define a non-empty _SUITE"
+
+    missing_targets = [
+        entry
+        for entry in suite_entries
+        for rel_path, _, selector in (entry.partition("::"),)
+        for target_path in (_REPO_ROOT / rel_path,)
+        if not target_path.exists()
+        or (selector and f"def {selector}" not in target_path.read_text(encoding="utf-8"))
+    ]
+    assert not missing_targets, (
+        f"Stale test targets in scripts/run_rocm_regressions.py _SUITE: {missing_targets}"
     )

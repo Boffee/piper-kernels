@@ -4,8 +4,8 @@ import pytest
 import torch
 from _oracles import rotate_groups
 
-from piper_kernels.weights.convrot import triton as rotation_triton
-from piper_kernels.weights.convrot.int8 import triton as int8_weight_triton
+from piper_kernels.weights._convrot import triton as rotation_triton
+from piper_kernels.weights._convrot.int8 import triton as int8_weight_triton
 
 
 @pytest.mark.gpu

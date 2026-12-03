@@ -4,7 +4,7 @@ import pytest
 import torch
 from _oracles import dynamic_quantize_rows, rotate_groups
 
-from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
+from piper_kernels.weights import ConvRotInt8Tensor
 
 
 @pytest.mark.parametrize("group_size", [16, 64, 256])

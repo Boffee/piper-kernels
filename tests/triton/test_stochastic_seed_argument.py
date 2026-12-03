@@ -2,7 +2,7 @@
 
 import pytest
 
-from piper_kernels.stochastic_quantization.triton import seed_argument
+from piper_kernels._stochastic_quantization.triton import seed_argument
 
 
 def test_seed_argument_round_trips_the_unsigned_range() -> None:

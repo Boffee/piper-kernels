@@ -13,16 +13,16 @@ from _accelerators import (
 from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.nn import functional as F  # noqa: N812
 
-from piper_kernels.gguf import GGUFQuantizationType
-from piper_kernels.linear.convrot.trellis import reference as trellis_reference
-from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
-from piper_kernels.weights.convrot.trellis import ConvRotTrellisTensor
-from piper_kernels.weights.gguf import GgufTensor
-from piper_kernels.weights.sharding import (
+from piper_kernels.ops._linear.convrot.trellis import reference as trellis_reference
+from piper_kernels.weights import (
     ByteRange,
+    ConvRotInt8Tensor,
+    ConvRotTrellisTensor,
+    GgufTensor,
     shard_quantized_weight,
     trellis_row_shard_byte_range,
 )
+from piper_kernels.weights.gguf import GGUFQuantizationType
 
 
 def _weight(*, rows=32, features=128, group_size=64):

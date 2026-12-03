@@ -6,7 +6,7 @@ import gguf
 import torch
 from _fixtures import REFERENCE_PATH, finite_packed, reference_key
 
-from piper_kernels.gguf import GGUFQuantizationType
+from piper_kernels.weights.gguf import GGUFQuantizationType
 
 
 def _save_case(

@@ -5,8 +5,8 @@ import torch
 from _oracles import rotate_groups
 from torch.nn import functional as F  # noqa: N812
 
-from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
-from piper_kernels.weights.convrot.int8 import tensor as tensor_module
+from piper_kernels.weights import ConvRotInt8Tensor
+from piper_kernels.weights._convrot.int8 import tensor as tensor_module
 
 
 def test_dequantize_unrotates_the_stored_weight() -> None:

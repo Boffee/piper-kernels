@@ -9,10 +9,8 @@ import torch
 from _accelerators import ensure_convrot_int8_linear_ops
 from torch.nn import functional as F  # noqa: N812
 
-from piper_kernels.attention.kernels.qk_quantization.int8.sage import (
-    triton as qk_quantization,
-)
-from piper_kernels.attention.kernels.sparse_piper.layout import padded_sequence_length
+from piper_kernels.attention._kernels.qk_quantization.int8.sage import triton as qk_quantization
+from piper_kernels.attention._kernels.sparse_piper.layout import padded_sequence_length
 
 _BLOCK_ROWS = 64
 

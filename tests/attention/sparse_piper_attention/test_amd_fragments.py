@@ -8,10 +8,10 @@ from lib.sparse_piper import reference_value_storage
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
-from piper_kernels.attention.kernels.piper._amd import fragments as amd_fragments
-from piper_kernels.attention.kernels.sparse_piper.layout import ValueFormat
-from piper_kernels.attention.sparse_piper_attention import _prepared
-from piper_kernels.attention.sparse_piper_attention._amd import gluon as amd_gluon
+from piper_kernels.attention._kernels.piper._amd import fragments as amd_fragments
+from piper_kernels.attention._kernels.sparse_piper.layout import ValueFormat
+from piper_kernels.attention._sparse_piper import _prepared
+from piper_kernels.attention._sparse_piper._amd import gluon as amd_gluon
 
 _MMA_LAYOUT = amd_fragments.MMA_LAYOUT
 _pack_probabilities = amd_fragments.pack_probabilities

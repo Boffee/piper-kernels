@@ -11,8 +11,8 @@ from _accelerators import mock_rocm_target
 from piper_kernels import _residual
 from piper_kernels._residual import triton as residual_kernels
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.linear.convrot.int8 import _backend
-from piper_kernels.linear.convrot.int8._amd import policy
+from piper_kernels.ops._linear.convrot.int8 import _backend
+from piper_kernels.ops._linear.convrot.int8._amd import policy
 
 _ROCM_GFX1201 = (
     sys.platform in ("linux", "win32")

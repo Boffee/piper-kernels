@@ -18,7 +18,7 @@ from torch.nn import functional as F  # noqa: N812
 
 from piper_kernels import SparsePiperAttention, piper_attention, projected_attention
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.attention.piper_attention import _backend as dense_attention_backend
+from piper_kernels.attention._piper import _backend as dense_attention_backend
 
 from .cases import PipelineCase
 from .inputs import normal_tensor, sample_indices
@@ -35,7 +35,7 @@ def _projection(
     inputs: int, outputs: int, *, dtype: torch.dtype, device: torch.device, seed: int
 ) -> torch.nn.Linear:
     """Create identical packed weights on every device, without a dense GPU copy."""
-    from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
+    from piper_kernels.weights import ConvRotInt8Tensor
 
     generator = torch.Generator(device="cpu").manual_seed(seed)
     qdata = torch.randint(-128, 128, (outputs, inputs), dtype=torch.int8, generator=generator)
@@ -212,9 +212,9 @@ def _unsupported_reason(case: PipelineCase, device: torch.device) -> str | None:
         return "rotary dimension must be positive, even, and at most head dimension"
     if case.keep_ratio is not None and (case.sequence < 64 or case.sequence // 64 > 65536):
         return "sparse pipeline requires 1 through 65536 complete K64 prefix blocks"
-    from piper_kernels.fusions.convrot_int8_piper import _backend as dense_backend
-    from piper_kernels.fusions.convrot_int8_sparse_piper import _backend as sparse_backend
-    from piper_kernels.linear.convrot.int8 import _backend as linear_backend
+    from piper_kernels.attention._convrot_int8_piper import _backend as dense_backend
+    from piper_kernels.attention._convrot_int8_sparse_piper import _backend as sparse_backend
+    from piper_kernels.ops._linear.convrot.int8 import _backend as linear_backend
 
     probe = torch.empty(0, device=device)
     backend = dense_backend if case.keep_ratio is None else sparse_backend

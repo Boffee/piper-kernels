@@ -4,7 +4,11 @@ import itertools
 
 import pytest
 
-from piper_kernels.trellis import TrellisLayout, resolve_block_size, resolve_layout
+from piper_kernels.weights.trellis import (
+    TrellisLayout,
+    resolve_block_size,
+    resolve_layout,
+)
 
 LAYOUTS = [
     TrellisLayout(256, 512),

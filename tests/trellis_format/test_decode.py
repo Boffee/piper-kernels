@@ -3,8 +3,8 @@
 import pytest
 import torch
 
-from piper_kernels.trellis import TrellisLayout
-from piper_kernels.trellis import _reference as trellis_reference
+from piper_kernels.weights.trellis import TrellisLayout
+from piper_kernels.weights.trellis import _reference as trellis_reference
 from trellis_format._vectors import RESEARCH_VECTORS, ResearchVector
 
 _gpu = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA or ROCm")
@@ -42,7 +42,7 @@ def test_reference_matches_research_encodings(vector: ResearchVector) -> None:
 @_gpu
 @pytest.mark.parametrize("vector", RESEARCH_VECTORS, ids=lambda v: f"{v.block_size}x{v.block_bits}")
 def test_triton_matches_research_encodings(vector: ResearchVector) -> None:
-    from piper_kernels.trellis.triton import decode_int8_out  # noqa: PLC0415
+    from piper_kernels.weights.trellis._triton import decode_int8_out  # noqa: PLC0415
 
     layout, bitstreams, scales, expected = _vector_tensors(vector)
     values = torch.empty(1, layout.block_size, dtype=torch.int8, device="cuda")
@@ -76,7 +76,7 @@ def test_triton_matches_research_encodings(vector: ResearchVector) -> None:
 def test_triton_matches_reference_on_arbitrary_streams(
     layout: TrellisLayout, num_blocks: int
 ) -> None:
-    from piper_kernels.trellis.triton import decode_int8_out  # noqa: PLC0415
+    from piper_kernels.weights.trellis._triton import decode_int8_out  # noqa: PLC0415
 
     bitstreams, scales = _random_storage(layout, num_blocks, seed=layout.block_bits)
     values = torch.empty(num_blocks, layout.block_size, dtype=torch.int8, device="cuda")
@@ -89,7 +89,7 @@ def test_triton_matches_reference_on_arbitrary_streams(
 @pytest.mark.gpu
 @_gpu
 def test_triton_all_256_scale_codes_match_reference() -> None:
-    from piper_kernels.trellis.triton import decode_int8_out  # noqa: PLC0415
+    from piper_kernels.weights.trellis._triton import decode_int8_out  # noqa: PLC0415
 
     layout = TrellisLayout(256, 1120)
     bitstreams, _ = _random_storage(layout, 256, seed=99)
@@ -174,7 +174,7 @@ def _random_variable_storage(
 def test_triton_variable_rows_matches_reference(
     block_size: int, widths: list[int], blocks_per_row: int
 ) -> None:
-    from piper_kernels.trellis.triton import decode_variable_rows_int8_out  # noqa: PLC0415
+    from piper_kernels.weights.trellis._triton import decode_variable_rows_int8_out  # noqa: PLC0415
 
     bitstreams, scales, row_offsets = _random_variable_storage(
         block_size, widths, blocks_per_row, seed=block_size + len(widths)
@@ -257,7 +257,7 @@ def test_variable_rows_reference_handles_strided_and_rejects_bad_shapes() -> Non
 def test_triton_variable_rows_bounds_clamp_handles_truncated_bitstreams(
     block_size: int, width: int, num_bytes: int
 ) -> None:
-    from piper_kernels.trellis.triton import decode_variable_rows_int8_out  # noqa: PLC0415
+    from piper_kernels.weights.trellis._triton import decode_variable_rows_int8_out  # noqa: PLC0415
 
     bitstreams = torch.arange(1, 1 + num_bytes, dtype=torch.uint8, device="cuda")
     scales = torch.full((1, 1), 0x30, dtype=torch.uint8, device="cuda")

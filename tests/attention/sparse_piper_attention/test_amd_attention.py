@@ -5,17 +5,15 @@ import torch
 from _accelerators import rdna4_available
 from lib.sparse_piper import reference_prepared_query, reference_value_storage
 
-from piper_kernels.attention.kernels.sparse_piper.layout import ValueFormat
-from piper_kernels.attention.sparse_piper_attention import (
+from piper_kernels.attention._kernels.sparse_piper.layout import ValueFormat
+from piper_kernels.attention._sparse_piper import (
     _backend,
     _budget,
     _contracts,
     _prepared,
     _routing,
 )
-from piper_kernels.attention.sparse_piper_attention.reference import (
-    reference_sparse_piper_attention,
-)
+from piper_kernels.attention._sparse_piper.reference import reference_sparse_piper_attention
 
 pytestmark = [
     pytest.mark.gpu,

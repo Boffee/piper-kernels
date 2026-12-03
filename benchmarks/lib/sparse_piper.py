@@ -6,7 +6,7 @@ from typing import Protocol
 
 import torch
 
-from piper_kernels.attention.kernels.sparse_piper.layout import ValueFormat
+from piper_kernels.attention._kernels.sparse_piper.layout import ValueFormat
 
 
 class _PreparedQuery(Protocol):

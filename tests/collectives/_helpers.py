@@ -23,7 +23,7 @@ from piper_kernels.collectives import (
     collective_capabilities,
     collective_mailbox_specs,
 )
-from piper_kernels.collectives.triton import chunked_collective_kernel
+from piper_kernels.collectives._triton import chunked_collective_kernel
 
 HIP_ONLY = pytest.mark.skipif(sys.platform != "linux", reason="HIP compiler is Linux-only")
 

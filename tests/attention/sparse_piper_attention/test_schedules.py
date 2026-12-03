@@ -8,14 +8,14 @@ from _accelerators import exact_sm120_available
 from lib.sparse_piper import reference_prepared_query
 
 from piper_kernels import SparsePiperAttention
-from piper_kernels.attention.kernels.sparse_piper.layout import ValueFormat
-from piper_kernels.attention.sparse_piper_attention import (
+from piper_kernels.attention._kernels.sparse_piper.layout import ValueFormat
+from piper_kernels.attention._sparse_piper import (
     _backend,
     _budget,
     _contracts,
     _routing,
 )
-from piper_kernels.attention.sparse_piper_attention import _prepared as _prepared_mod
+from piper_kernels.attention._sparse_piper import _prepared as _prepared_mod
 
 requires_sm120 = pytest.mark.skipif(
     not exact_sm120_available(), reason="requires exact NVIDIA SM120"

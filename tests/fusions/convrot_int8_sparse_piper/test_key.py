@@ -7,8 +7,8 @@ from dataclasses import dataclass
 import pytest
 import torch
 
-from piper_kernels.attention.kernels.sparse_piper.layout import padded_sequence_length
-from piper_kernels.fusions.convrot_int8_sparse_piper import key as key_fusion
+from piper_kernels.attention._convrot_int8_sparse_piper import key as key_fusion
+from piper_kernels.attention._kernels.sparse_piper.layout import padded_sequence_length
 
 from ._helpers import projection_available
 from ._reference import (

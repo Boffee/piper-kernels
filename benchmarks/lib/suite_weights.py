@@ -36,11 +36,11 @@ def _support(
     if device.type != "cuda" or not torch.cuda.is_available():
         return "native implementation requires a supported CUDA or ROCm accelerator"
     if convolution:
-        from piper_kernels.conv3d.convrot.int8 import _policy
+        from piper_kernels.ops._conv3d.convrot.int8 import _policy
 
         supported = _policy.supports_target(AcceleratorTarget.from_device(device))
     else:
-        from piper_kernels.linear.convrot.int8 import _backend as linear_backend
+        from piper_kernels.ops._linear.convrot.int8 import _backend as linear_backend
 
         supported = linear_backend.select_linear_backend(torch.empty(0, device=device)) is not None
     return None if supported else "no native ConvRot INT8 backend for this accelerator"
@@ -55,7 +55,7 @@ def _pack_weight(
 ) -> torch.Tensor:
     if format_name == "torch":
         return weight.to(device)
-    from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
+    from piper_kernels.weights import ConvRotInt8Tensor
 
     return ConvRotInt8Tensor.from_hp(weight, group_size=_group_size(weight.shape[1])).to(device)
 
@@ -83,8 +83,8 @@ def _linear(case: LinearCase, device: torch.device, format_name: WeightFormat) -
     weight = _pack_weight(dense, format_name, device)
     quantized_expected = None
     if format_name == "convrot_int8":
-        from piper_kernels.linear.convrot.int8 import reference
-        from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
+        from piper_kernels.ops._linear.convrot.int8 import reference
+        from piper_kernels.weights import ConvRotInt8Tensor
 
         packed = cast(ConvRotInt8Tensor, weight)
         quantized_expected = reference.linear(
@@ -138,8 +138,8 @@ def _int8_ffn_reference(
     source: torch.Tensor, gate_up: torch.Tensor, down: torch.Tensor, activation: str
 ) -> torch.Tensor:
     """Chain portable W8A8 projections with the fused FFN's FP32 activation boundary."""
-    from piper_kernels.linear.convrot.int8 import reference
-    from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
+    from piper_kernels.ops._linear.convrot.int8 import reference
+    from piper_kernels.weights import ConvRotInt8Tensor
 
     packed_gu = cast(ConvRotInt8Tensor, gate_up)
     packed_down = cast(ConvRotInt8Tensor, down)
@@ -174,7 +174,7 @@ def _ffn_launch(
             return F.linear(activated, down)
 
         return run
-    from piper_kernels.ffn import ffn
+    from piper_kernels.ops import ffn
 
     activation_fn = "gelu_tanh" if case.activation == "gelu" else "swiglu"
     return partial(ffn, source, gate_up, down, activation_fn=activation_fn)
@@ -286,9 +286,9 @@ def _conv3d(case: Conv3DCase, device: torch.device, format_name: WeightFormat) -
             value = F.pad(value, (1, 1, 1, 1, 0, 0), mode="reflect")
             return F.conv3d(F.pad(value, (0, 0, 0, 0, 2, 0)), weight)
     else:
-        from piper_kernels.conv3d import conv3d
-        from piper_kernels.linear.convrot.int8 import reference
-        from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
+        from piper_kernels.ops import conv3d
+        from piper_kernels.ops._linear.convrot.int8 import reference
+        from piper_kernels.weights import ConvRotInt8Tensor
 
         group = _group_size(case.channels)
         input_scale = torch.tensor(8 / 127, dtype=torch.float32)

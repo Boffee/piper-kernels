@@ -7,8 +7,8 @@ from typing import Any, ClassVar, Self, TypeVar, cast
 
 import torch
 
+from piper_kernels._stochastic_quantization import signed_seed
 from piper_kernels._validation import validate_finite_float
-from piper_kernels.stochastic_quantization import signed_seed
 from piper_kernels.weights._dispatch import QuantizedWeight, require_untransposed
 
 _WeightT = TypeVar("_WeightT", bound=QuantizedWeight)

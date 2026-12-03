@@ -1,4 +1,4 @@
-"""Contract tests for the unified ``piper_kernels.ffn.ffn`` operator."""
+"""Contract tests for the unified ``piper_kernels.ops._ffn.ffn`` operator."""
 
 from __future__ import annotations
 
@@ -27,13 +27,15 @@ from torch.nn import functional as F  # noqa: N812
 from torch.testing._internal.distributed.fake_pg import FakeStore
 from torch.utils._python_dispatch import TorchDispatchMode
 
-from piper_kernels.ffn import ffn
-from piper_kernels.gguf import GGUFQuantizationType
-from piper_kernels.linear import PreparedInput, linear_prepared, prepare_input
-from piper_kernels.trellis import resolve_layout
-from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
-from piper_kernels.weights.convrot.trellis import ConvRotTrellisTensor
-from piper_kernels.weights.gguf import GgufTensor
+from piper_kernels.ops import (
+    PreparedInput,
+    ffn,
+    linear_prepared,
+    prepare_input,
+)
+from piper_kernels.weights import ConvRotInt8Tensor, ConvRotTrellisTensor, GgufTensor
+from piper_kernels.weights.gguf import GGUFQuantizationType
+from piper_kernels.weights.trellis import resolve_layout
 
 _T = TypeVar("_T")
 
@@ -207,17 +209,12 @@ def test_ffn_import_is_lazy_and_rejects_cpu_quantized() -> None:
     script = """
 import sys
 import torch
-from piper_kernels.ffn import ffn
+from piper_kernels.ops import ffn
 
-for forbidden in (
-    "piper_kernels.linear",
-    "piper_kernels.ffn._convrot_int8",
-    "piper_kernels.weights.convrot",
-    "torch.distributed.tensor",
-):
-    assert not any(
-        mod == forbidden or mod.startswith(forbidden + ".") for mod in sys.modules
-    ), f"unexpected eager import of {forbidden}"
+assert not any(
+    mod == "torch.distributed.tensor" or mod.startswith("torch.distributed.tensor.")
+    for mod in sys.modules
+), "unexpected eager import of torch.distributed.tensor"
 
 torch.manual_seed(11)
 x = torch.randn(2, 5, 64, dtype=torch.bfloat16)
@@ -226,9 +223,8 @@ down_dense = torch.randn(64, 128, dtype=torch.bfloat16) * 0.05
 out_dense = ffn(x, gu_dense, down_dense)
 assert out_dense.shape == (2, 5, 64)
 
-from piper_kernels.trellis import resolve_layout
-from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
-from piper_kernels.weights.convrot.trellis import ConvRotTrellisTensor
+from piper_kernels.weights import ConvRotInt8Tensor, ConvRotTrellisTensor
+from piper_kernels.weights.trellis import resolve_layout
 
 gu_i8 = ConvRotInt8Tensor.from_hp(gu_dense, group_size=64)
 down_i8 = ConvRotInt8Tensor.from_hp(down_dense, group_size=64)

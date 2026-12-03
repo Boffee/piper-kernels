@@ -1,5 +1,17 @@
-"""Packed GGUF quantized weight storage wrapper."""
+"""GGUF quantization metadata and logical shape helpers."""
 
-from .tensor import GgufTensor, validate_storage
+from __future__ import annotations
 
-__all__ = ["GgufTensor", "validate_storage"]
+from ._types import (
+    GGUF_QUANT_SIZES,
+    SUPPORTED_GGUF_QUANT_TYPES,
+    GGUFQuantizationType,
+    logical_shape,
+)
+
+__all__ = [
+    "GGUF_QUANT_SIZES",
+    "SUPPORTED_GGUF_QUANT_TYPES",
+    "GGUFQuantizationType",
+    "logical_shape",
+]

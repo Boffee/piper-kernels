@@ -25,15 +25,15 @@ from torch.fx.experimental.symbolic_shapes import ShapeEnv
 from torch.nn import functional as fn
 from torch.overrides import TorchFunctionMode
 
-from piper_kernels import (
+from piper_kernels import piper_attention_decode
+from piper_kernels.attention import (
     PiperKVChunkPool,
     freeze_kv_chunks_,
     kv_chunk_storage_specs,
     merge_attention_lse,
-    piper_attention_decode,
 )
-from piper_kernels.attention.piper_attention.kv_cache import KV_CHUNK_TOKENS
-from piper_kernels.attention.piper_attention.reference import (
+from piper_kernels.attention._piper.kv_cache import KV_CHUNK_TOKENS
+from piper_kernels.attention._piper.reference import (
     freeze_kv_chunks_reference,
     piper_attention_decode_reference,
 )
@@ -3688,9 +3688,7 @@ def test_gpu_chunked_prefill_layouts_scales_and_empty_edges() -> None:
 
     # Fallback Split-KV GPU path (piper_attention_decode_triton) stays self-contained
     # without prefill forwarding and matches the portable reference across seq_q.
-    from piper_kernels.attention.piper_attention.triton import (  # noqa: PLC0415 - lazy GPU import
-        piper_attention_decode_triton,
-    )
+    from piper_kernels.attention._piper.triton import piper_attention_decode_triton  # noqa: PLC0415
 
     grouped_qk_mha = pool_mha.key_scales == 16
     for q_fb in (q_mha[:, :, :1], q_mha):

@@ -7,9 +7,7 @@ from _compile_capture import TargetCapturePass
 
 import piper_kernels
 from piper_kernels import SparsePiperAttention
-from piper_kernels.attention.sparse_piper_attention.reference import (
-    reference_sparse_piper_attention,
-)
+from piper_kernels.attention._sparse_piper.reference import reference_sparse_piper_attention
 
 
 def _inputs(

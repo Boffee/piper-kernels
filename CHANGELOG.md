@@ -114,6 +114,18 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- **Breaking:** Redesigned the public package surface around four flat domain namespaces
+  (`piper_kernels.attention`, `piper_kernels.ops`, `piper_kernels.weights` with
+  `weights.trellis` and `weights.gguf`, and `piper_kernels.collectives`) plus curated
+  forward-pass operator re-exports on top-level `piper_kernels`, absorbed the remaining
+  `piper_kernels.fusions.*` packages as private internals under `attention/`, and
+  enforced strict `_` prefixes on every internal module and directory across
+  `src/piper_kernels/`. Removed the superseded `convrot_int8_linear`,
+  `convrot_trellis_linear`, `mean_pool_block_values`, `coarse_attention`,
+  `apply_coarse_attention_residual`, and `coarse_attention_residual` public wrappers,
+  removed `weights.gguf.validate_storage` from public exports, and moved
+  `stochastic_quantization` to private `_stochastic_quantization`.
+
 - **Breaking:** Removed the Inductor post-grad FX compiler pipeline
   (`piper_kernels.compile_options`, `piper_kernels.compiler`,
   `piper_kernels._inductor_options`, `piper_kernels._fx`,

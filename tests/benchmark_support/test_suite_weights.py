@@ -27,7 +27,13 @@ def test_enumeration_does_not_construct_or_substitute_workloads(monkeypatch):
 
 
 def test_torch_baselines_do_not_import_optional_weight_or_kernel_packages(monkeypatch):
-    blocked_prefixes = ("torchao", "triton", "piper_kernels.weights", "piper_kernels.fusions")
+    blocked_prefixes = (
+        "torchao",
+        "triton",
+        "piper_kernels.weights",
+        "piper_kernels.ops",
+        "piper_kernels.attention",
+    )
 
     class _BlockedModules(importlib.abc.MetaPathFinder):
         def find_spec(self, fullname, path=None, target=None):

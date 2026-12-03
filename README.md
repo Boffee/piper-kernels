@@ -34,19 +34,20 @@ and storage-only GGUF) and requires Triton unconditionally:
   and its matching GPU device packages; see
   [AMD validation coverage](docs/environments.md#rocm).
 
-Quantized compute operators (`attention`, `linear`, `ffn`, `moe`, `conv3d`,
-in-place weight updates, `freeze_kv_chunks_`, `piper_attention_decode`),
-Triton recurrent kernels (`causal_conv1d`,
-`gated_delta_net`, `rms_norm`, `softplus_decay_gates`), and GPU-driven Triton
-collectives (`piper_kernels.collectives`) require a supported CUDA
-or ROCm GPU and raise `ValueError` on CPU or unsupported GPUs before mutating
-caller-owned outputs, KV pools, or state. CPU support is retained for weight
-construction/storage/offload (`from_hp`, `from_quantized`, `from_storage`,
-`as_storage`, `dequantize`, sharding, row-slice planning, pinning),
-`PiperKVChunkPool` / `kv_chunk_storage_specs` host staging, `merge_attention_lse`,
-`sparse_piper_coarse_residual`, row-only quantized `F.embedding` lookups
-(including `mmap` host tables), plain dense `torch.Tensor` linear/FFN/Conv3D calls,
-`meta`/`FakeTensorMode` tracing, and `reference.py` parity oracles.
+Quantized compute operators (`piper_kernels.attention`, `piper_kernels.ops`,
+in-place weight updates) and GPU-driven Triton collectives
+(`piper_kernels.collectives`) require a supported CUDA or ROCm GPU and raise
+`ValueError` on CPU or unsupported GPUs before mutating caller-owned outputs,
+KV pools, or state. Top-level `piper_kernels` exports the primary forward-pass
+operators alongside the four domain namespaces (`attention`, `ops`, `weights`,
+`collectives`); weight formats, storage/sharding protocols, and format codecs
+live under `piper_kernels.weights` (`weights.trellis`, `weights.gguf`). CPU
+support is retained for weight construction/storage/offload (`from_hp`,
+`from_quantized`, `from_storage`, `as_storage`, `dequantize`, sharding,
+row-slice planning, pinning), `PiperKVChunkPool` / `kv_chunk_storage_specs`
+host staging, `merge_attention_lse`, `sparse_piper_coarse_residual`, row-only
+quantized `F.embedding` lookups (including `mmap` host tables), plain dense
+`torch.Tensor` linear/FFN/Conv3D calls, and `meta`/`FakeTensorMode` tracing.
 
 ## Quick start
 

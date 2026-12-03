@@ -28,15 +28,17 @@ from torch.nn import functional as F  # noqa: N812
 from torch.profiler import ProfilerActivity, profile
 from triton.backends.compiler import GPUTarget
 
-from piper_kernels.linear.convrot import convrot_int8_linear
-from piper_kernels.linear.convrot.trellis import convrot_trellis_linear
-from piper_kernels.linear.convrot.trellis import reference as trellis_reference
-from piper_kernels.linear.convrot.trellis._compile import compile_trellis_kernels
-from piper_kernels.linear.convrot.trellis.triton import linear as triton_trellis_linear
-from piper_kernels.linear.convrot.trellis.triton import linear_a16
-from piper_kernels.trellis import TrellisHessian, TrellisLayout, TrellisStorage, resolve_layout
-from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
-from piper_kernels.weights.convrot.trellis import ConvRotTrellisTensor
+from piper_kernels.ops._linear.convrot.trellis import reference as trellis_reference
+from piper_kernels.ops._linear.convrot.trellis._compile import compile_trellis_kernels
+from piper_kernels.ops._linear.convrot.trellis.triton import linear as triton_trellis_linear
+from piper_kernels.ops._linear.convrot.trellis.triton import linear_a16
+from piper_kernels.weights import ConvRotInt8Tensor, ConvRotTrellisTensor
+from piper_kernels.weights.trellis import (
+    TrellisHessian,
+    TrellisLayout,
+    TrellisStorage,
+    resolve_layout,
+)
 
 _gpu = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA or ROCm")
 _nvidia = pytest.mark.skipif(
@@ -404,9 +406,6 @@ def test_unsupported_block1_operations_raise_not_implemented() -> None:
         lambda: weight[:2],
         lambda: F.linear(torch.randn(2, 4, dtype=torch.bfloat16), weight.t()),
         lambda: torch.addmm(torch.zeros(4), x, weight.t(), alpha=0.5, beta=1),
-        lambda: convrot_int8_linear(
-            torch.randn(2, 512, dtype=torch.bfloat16), weight, activation_fn="swiglu"
-        ),
     ):
         with pytest.raises(NotImplementedError):
             call()
@@ -652,19 +651,7 @@ def test_trellis_swiglu_ffn_compiles_with_trellis_linear_ops() -> None:
     assert piper_targets == [torch.ops.piper_kernels.convrot_trellis_linear.default] * 3
 
 
-def test_public_convrot_trellis_linear_contract_and_cpu_rejection() -> None:
-    int8_weight = ConvRotInt8Tensor.from_quantized(
-        torch.ones(8, 64, dtype=torch.int8),
-        torch.ones(8, 1, dtype=torch.float32),
-        group_size=16,
-        logical_dtype=torch.bfloat16,
-    )
-    x = torch.randn(2, 64, dtype=torch.bfloat16)
-    with pytest.raises(TypeError, match="ConvRotTrellisTensor"):
-        convrot_trellis_linear(x, int8_weight)  # type: ignore[arg-type]
-    with pytest.raises(TypeError, match="ConvRotTrellisTensor"):
-        convrot_trellis_linear(x, torch.randn(8, 64, dtype=torch.bfloat16))  # type: ignore[arg-type]
-
+def test_trellis_linear_cpu_rejection() -> None:
     torch.manual_seed(149)
     bs = torch.randint(0, 256, (8, 4, 8), dtype=torch.uint8)
     sc = torch.full((8, 4), 0x80, dtype=torch.uint8)
@@ -674,13 +661,8 @@ def test_public_convrot_trellis_linear_contract_and_cpu_rejection() -> None:
     )
     x3 = torch.randn(3, 64, dtype=torch.bfloat16)
     bias = torch.randn(8, dtype=torch.float32)
-    for call in (
-        lambda: convrot_trellis_linear(x3, weight, bias),
-        lambda: F.linear(x3, weight, bias),
-        lambda: convrot_int8_linear(x3, weight, bias),
-    ):
-        with pytest.raises(ValueError, match="requires a supported CUDA or ROCm GPU"):
-            call()
+    with pytest.raises(ValueError, match="requires a supported CUDA or ROCm GPU"):
+        F.linear(x3, weight, bias)
     expected = trellis_reference.linear_a16(x3, bs, sc, scale, None, bias, 16, 16)
     assert expected.shape == (3, 8)
 
@@ -720,7 +702,7 @@ def _assert_w8a8_gemv_contract(sched: object, rows: int, out_features: int) -> N
 
 def test_sm12x_gluon_w8a8_policy_is_bounded() -> None:
     from piper_kernels._triton.targets import AcceleratorTarget  # noqa: PLC0415
-    from piper_kernels.linear.convrot.trellis._nvidia import (  # noqa: PLC0415
+    from piper_kernels.ops._linear.convrot.trellis._nvidia import (  # noqa: PLC0415
         policy as nvidia_policy,
     )
 
@@ -4134,8 +4116,8 @@ def test_rdna4_wide_k_trellis_linear_uses_split_k_preparation(rows: int) -> None
     x = torch.randn(rows, in_features, dtype=torch.bfloat16, device="cuda") * 0.1
     bias = torch.randn(out_features, dtype=torch.bfloat16, device="cuda") * 0.05
 
-    actual, launched = _record_triton_launches(lambda: convrot_trellis_linear(x, weight, bias))
-    expected = convrot_int8_linear(x, decoded_int8, bias)
+    actual, launched = _record_triton_launches(lambda: F.linear(x, weight, bias))
+    expected = F.linear(x, decoded_int8, bias)
     assert "rotate_quantize_split_k_kernel" in launched
     assert "quantize_split_k_rows_kernel" in launched
     assert "rotate_quantize_rows_kernel" not in launched

@@ -18,15 +18,17 @@ from _oracles import apply_activation, dynamic_quantize_rows, rotate_groups
 from torch._subclasses.fake_tensor import FakeTensorMode
 
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.gguf import GGUFQuantizationType
-from piper_kernels.linear import linear_projections
-from piper_kernels.linear.convrot import convrot_int8_linear
-from piper_kernels.linear.convrot.int8 import _backend, _generic, reference
-from piper_kernels.linear.convrot.int8._amd import policy
-from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
-from piper_kernels.weights.convrot.int8 import _update as int8_updates
-from piper_kernels.weights.convrot.int8 import triton as int8_weight_triton
-from piper_kernels.weights.gguf import GgufTensor
+from piper_kernels.ops import linear_projections
+from piper_kernels.ops._linear.convrot.int8 import (
+    _backend,
+    _generic,
+    reference,
+)
+from piper_kernels.ops._linear.convrot.int8._amd import policy
+from piper_kernels.weights import ConvRotInt8Tensor, GgufTensor
+from piper_kernels.weights._convrot.int8 import _update as int8_updates
+from piper_kernels.weights._convrot.int8 import triton as int8_weight_triton
+from piper_kernels.weights.gguf import GGUFQuantizationType
 
 pytestmark = pytest.mark.skipif(
     sys.platform not in ("linux", "win32"), reason="requires Linux or Windows ROCm"
@@ -373,7 +375,7 @@ def test_amd_public_linear_matches_reference(group_size, dtype, activation):
         qdata, scale, group_size=group_size, logical_dtype=dtype
     )
     ensure_convrot_int8_linear_ops()
-    actual = convrot_int8_linear(value, weight, bias, activation_fn=activation)
+    (actual,) = linear_projections(value, [(weight, bias)], activation_fn=activation)
     prepared = torch.ops.piper_kernels.convrot_int8_prepare_input(value, group_size, activation)
     expected = reference.linear_prepared(*prepared, qdata, scale, dtype, bias)
     torch.testing.assert_close(actual, expected, rtol=2 * torch.finfo(dtype).eps, atol=1e-6)
@@ -493,7 +495,7 @@ def test_amd_short_batch_projections_match_reference(rows, paired):
         weight = ConvRotInt8Tensor.from_quantized(
             weights[0][0], weights[0][1][:, None], group_size=256, logical_dtype=dtype
         )
-        end_to_end = convrot_int8_linear(x, weight, weights[0][2])
+        end_to_end = torch.nn.functional.linear(x, weight, weights[0][2])
         torch.testing.assert_close(end_to_end, expected, rtol=2 * torch.finfo(dtype).eps, atol=1e-5)
 
 
@@ -719,7 +721,7 @@ def test_amd_wide_k_compile_cudagraph_and_end_to_end_linear(monkeypatch):
     assert replay_x is not None
     assert replay_ref_q is not None
     assert replay_ref_s is not None
-    # End-to-end wide-K convrot_int8_linear (dynamic Streaming-K and static single-pass).
+    # End-to-end wide-K F.linear (dynamic Streaming-K and static single-pass).
     weight_q = torch.randint(-127, 128, (96, graph_width), device="cuda", dtype=torch.int8)
     weight_s = torch.rand(96, 1, device="cuda", dtype=torch.float32) * 0.01
     bias = torch.randn(96, device="cuda", dtype=torch.bfloat16)
@@ -727,7 +729,7 @@ def test_amd_wide_k_compile_cudagraph_and_end_to_end_linear(monkeypatch):
         weight_q, weight_s, group_size=group_size, logical_dtype=torch.bfloat16
     )
     launched.clear()
-    actual_out = convrot_int8_linear(replay_x, weight, bias)
+    actual_out = torch.nn.functional.linear(replay_x, weight, bias)
     assert "rotate_quantize_streaming_rows_kernel" in launched
     expected_out = reference.linear_prepared(
         replay_ref_q, replay_ref_s, weight_q, weight_s, torch.bfloat16, bias
@@ -745,7 +747,7 @@ def test_amd_wide_k_compile_cudagraph_and_end_to_end_linear(monkeypatch):
         act_per_tensor_scale=static_scale,
     )
     launched.clear()
-    actual_static_out = convrot_int8_linear(replay_x, static_weight, bias)
+    actual_static_out = torch.nn.functional.linear(replay_x, static_weight, bias)
     assert "rotate_quantize_split_k_kernel" in launched
     assert "quantize_split_k_rows_kernel" not in launched
     assert "rotate_quantize_streaming_rows_kernel" not in launched

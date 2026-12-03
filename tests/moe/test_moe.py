@@ -28,20 +28,21 @@ from torch.nn import functional as F  # noqa: N812
 from triton.backends.compiler import GPUTarget
 from triton.compiler.compiler import LazyDict
 
-from piper_kernels.linear.convrot import convrot_int8_linear
-from piper_kernels.linear.convrot.int8 import reference as int8_reference
-from piper_kernels.moe import (
+from piper_kernels.ops import (
     MoEActivation,
     MoEWeights,
     PreparedInput,
     moe_ffn,
     prepare_input,
 )
-from piper_kernels.moe import reference as moe_reference
-from piper_kernels.moe import triton as moe_triton
-from piper_kernels.trellis import resolve_block_size, resolve_layout
-from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
-from piper_kernels.weights.convrot.trellis import ConvRotTrellisTensor
+from piper_kernels.ops._linear.convrot.int8 import reference as int8_reference
+from piper_kernels.ops._moe import reference as moe_reference
+from piper_kernels.ops._moe import triton as moe_triton
+from piper_kernels.weights import ConvRotInt8Tensor, ConvRotTrellisTensor
+from piper_kernels.weights.trellis import (
+    resolve_block_size,
+    resolve_layout,
+)
 
 MoEFormat = Literal[
     "convrot_int8",
@@ -1631,7 +1632,7 @@ import torch
 torch.cuda.get_device_capability = lambda *_a: (_ for _ in ()).throw(AssertionError("probe"))
 torch.cuda.get_device_properties = lambda *_a: (_ for _ in ()).throw(AssertionError("probe"))
 
-from piper_kernels.moe import MoEWeights, PreparedInput, moe_ffn, prepare_input
+from piper_kernels.ops import MoEWeights, PreparedInput, moe_ffn, prepare_input
 
 assert PreparedInput.__name__ == "PreparedInput"
 torch.manual_seed(7)
@@ -6869,7 +6870,7 @@ def test_swiglu_clamped_validation_bounds_out_version_and_linear_isolation() -> 
     lin_w = ConvRotInt8Tensor.from_hp(torch.randn(32, 64, dtype=torch.float32), group_size=64)
     lin_x = torch.randn(2, 128, dtype=torch.float32)
     with pytest.raises(ValueError, match="unsupported input activation"):
-        convrot_int8_linear(lin_x, lin_w, activation_fn="swiglu_clamped")  # type: ignore[arg-type]
+        prepare_input(lin_x, lin_w, activation_fn="swiglu_clamped")  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="unsupported input activation"):
         torch.ops.piper_kernels.convrot_int8_prepare_input(lin_x, 64, "swiglu_clamped")
 

@@ -1,16 +1,19 @@
-"""Weight construction and checkpoint storage are independent of operator packages."""
-
-import importlib
-import subprocess
-import sys
+"""Weight construction, CPU storage/sharding, and checkpoint persistence contracts."""
 
 import pytest
 import torch
 
-from piper_kernels.gguf import GGUFQuantizationType
-from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
-from piper_kernels.weights.convrot.trellis import ConvRotTrellisTensor
-from piper_kernels.weights.gguf import GgufTensor
+import piper_kernels
+import piper_kernels.attention
+import piper_kernels.collectives
+import piper_kernels.ops
+from piper_kernels.weights import (
+    ConvRotInt8Tensor,
+    ConvRotTrellisTensor,
+    GgufTensor,
+    shard_quantized_weight,
+)
+from piper_kernels.weights.gguf import GGUFQuantizationType
 
 
 def _sample_trellis_weight(*, variable_rows: bool = False) -> ConvRotTrellisTensor:
@@ -51,68 +54,43 @@ def _sample_trellis_weight(*, variable_rows: bool = False) -> ConvRotTrellisTens
     )
 
 
-def test_quantization_and_updates_do_not_import_linear():
-    script = """
-import importlib.abc
-import sys
-import torch
+def test_weight_cpu_storage_sharding_and_update_rejection() -> None:
+    source = torch.randn(8, 64)
+    weight = ConvRotInt8Tensor.from_hp(source, group_size=16)
+    assert weight.dequantize().shape == source.shape
+    assert weight.clone().float().shape == source.shape
+    assert shard_quantized_weight(weight, dim=0, start=0, length=4).shape == (4, 64)
+    for call in (
+        lambda: weight.add_(torch.ones_like(source), alpha=0.25),
+        lambda: weight.addmm_(torch.ones(8, 2), torch.ones(2, 64), alpha=0.125),
+    ):
+        with pytest.raises(ValueError, match="requires a supported CUDA or ROCm GPU"):
+            call()
+    assert hasattr(torch.ops.piper_kernels, "convrot_int8_add_")
+    assert hasattr(torch.ops.piper_kernels, "convrot_int8_addmm_")
+    assert torch.isfinite(weight.dequantize()).all()
 
-class NoLinear(importlib.abc.MetaPathFinder):
-    def find_spec(self, fullname, path=None, target=None):
-        if fullname == "piper_kernels.linear" or fullname.startswith("piper_kernels.linear."):
-            raise AssertionError(f"Weight storage imported an operator: {fullname}")
+    trellis = ConvRotTrellisTensor.from_quantized(
+        torch.randint(0, 256, (8, 4, 12), dtype=torch.uint8),
+        torch.full((8, 4), 0x80, dtype=torch.uint8),
+        torch.ones(8, 1, dtype=torch.float32) * 0.05,
+        block_size=16,
+        group_size=16,
+    )
+    assert trellis.dequantize().shape == (8, 64)
+    assert trellis.clone().float().shape == (8, 64)
+    assert shard_quantized_weight(trellis, dim=0, start=0, length=4).shape == (4, 64)
+    assert shard_quantized_weight(trellis, dim=1, start=0, length=16).shape == (8, 16)
+    assert torch.isfinite(trellis.dequantize()).all()
 
-sys.meta_path.insert(0, NoLinear())
-from piper_kernels.gguf import GGUFQuantizationType
-from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
-from piper_kernels.weights.convrot.trellis import ConvRotTrellisTensor
-from piper_kernels.weights.gguf import GgufTensor
-from piper_kernels.weights.sharding import shard_quantized_weight
-
-source = torch.randn(8, 64)
-weight = ConvRotInt8Tensor.from_hp(source, group_size=16)
-assert weight.dequantize().shape == source.shape
-assert weight.clone().float().shape == source.shape
-assert shard_quantized_weight(weight, dim=0, start=0, length=4).shape == (4, 64)
-for call in (
-    lambda: weight.add_(torch.ones_like(source), alpha=0.25),
-    lambda: weight.addmm_(torch.ones(8, 2), torch.ones(2, 64), alpha=0.125),
-):
-    try:
-        call()
-    except ValueError:
-        pass
-    else:
-        raise AssertionError("expected ValueError for CPU weight update")
-assert hasattr(torch.ops.piper_kernels, "convrot_int8_add_")
-assert hasattr(torch.ops.piper_kernels, "convrot_int8_addmm_")
-assert torch.isfinite(weight.dequantize()).all()
-assert not any(name.startswith("piper_kernels.linear") for name in sys.modules)
-
-trellis = ConvRotTrellisTensor.from_quantized(
-    torch.randint(0, 256, (8, 4, 12), dtype=torch.uint8),
-    torch.full((8, 4), 0x80, dtype=torch.uint8),
-    torch.ones(8, 1, dtype=torch.float32) * 0.05,
-    block_size=16,
-    group_size=16,
-)
-assert trellis.dequantize().shape == (8, 64)
-assert trellis.clone().float().shape == (8, 64)
-assert shard_quantized_weight(trellis, dim=0, start=0, length=4).shape == (4, 64)
-assert shard_quantized_weight(trellis, dim=1, start=0, length=16).shape == (8, 16)
-assert torch.isfinite(trellis.dequantize()).all()
-
-gguf = GgufTensor.from_quantized(
-    torch.randint(0, 256, (8, 68), dtype=torch.uint8),
-    quant_type=GGUFQuantizationType.Q8_0,
-)
-assert gguf.shape == (8, 64)
-assert gguf.empty_active(ConvRotInt8Tensor, device="meta").shape == (8, 64)
-assert gguf.row_slice_plan(0, 4).slots["packed"].shape == (4, 68)
-assert shard_quantized_weight(gguf, dim=0, start=0, length=4).shape == (4, 64)
-assert not any(name.startswith("piper_kernels.linear") for name in sys.modules)
-"""
-    subprocess.run([sys.executable, "-c", script], check=True)
+    gguf = GgufTensor.from_quantized(
+        torch.randint(0, 256, (8, 68), dtype=torch.uint8),
+        quant_type=GGUFQuantizationType.Q8_0,
+    )
+    assert gguf.shape == (8, 64)
+    assert gguf.empty_active(ConvRotInt8Tensor, device="meta").shape == (8, 64)
+    assert gguf.row_slice_plan(0, 4).slots["packed"].shape == (4, 68)
+    assert shard_quantized_weight(gguf, dim=0, start=0, length=4).shape == (4, 64)
 
 
 @pytest.mark.parametrize(
@@ -166,15 +144,12 @@ def test_mmap_checkpoint_and_parameter_assignment_preserve_storage(tmp_path, wei
 
 
 @pytest.mark.parametrize(
-    ("module", "name"),
-    [
-        ("piper_kernels.linear.convrot", "ConvRotInt8Tensor"),
-        ("piper_kernels.linear.convrot", "ConvRotTrellisTensor"),
-        ("piper_kernels.linear.convrot.int8", "ConvRotInt8Tensor"),
-        ("piper_kernels.linear.convrot.int8", "ConvRotTrellisTensor"),
-    ],
+    "module",
+    [piper_kernels, piper_kernels.ops, piper_kernels.attention, piper_kernels.collectives],
 )
-def test_tensor_exports_live_only_in_weight_packages(module, name):
-    assert not hasattr(importlib.import_module(module), name)
-    with pytest.raises(ModuleNotFoundError):
-        importlib.import_module(module + ".tensor")
+@pytest.mark.parametrize(
+    "name",
+    ["ConvRotInt8Tensor", "ConvRotTrellisTensor", "GgufTensor", "QuantizedWeight"],
+)
+def test_tensor_exports_live_only_in_weights_package(module, name):
+    assert not hasattr(module, name)

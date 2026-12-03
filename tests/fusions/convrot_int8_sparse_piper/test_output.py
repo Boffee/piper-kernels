@@ -8,7 +8,7 @@ from _accelerators import ensure_convrot_int8_linear_ops
 from torch.utils._python_dispatch import TorchDispatchMode
 
 from piper_kernels import SparsePiperAttention
-from piper_kernels.fusions.convrot_int8_sparse_piper import output as output_fusion
+from piper_kernels.attention._convrot_int8_sparse_piper import output as output_fusion
 
 from .._accuracy import assert_fusion_output_close
 from ._helpers import output_available

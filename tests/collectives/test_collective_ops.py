@@ -28,14 +28,14 @@ from piper_kernels.collectives import (
     collective_mailbox_specs,
     reduce_scatter,
 )
-from piper_kernels.collectives.reference import (
+from piper_kernels.collectives._reference import (
     all_gather_reference,
     all_reduce_reference,
     all_to_all_reference,
     broadcast_reference,
     reduce_scatter_reference,
 )
-from piper_kernels.collectives.triton import all_to_all_kernel
+from piper_kernels.collectives._triton import all_to_all_kernel
 
 from ._helpers import (
     HIP_ONLY,

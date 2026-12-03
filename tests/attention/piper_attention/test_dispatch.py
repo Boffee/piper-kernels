@@ -6,8 +6,8 @@ from _accelerators import mock_cuda_target, uint8_int8_mma_available
 from torch._subclasses.fake_tensor import FakeTensorMode
 
 from piper_kernels import piper_attention
-from piper_kernels.attention.piper_attention import _quantization as piper_quantization
-from piper_kernels.attention.piper_attention._nvidia import triton as piper_attention_backend
+from piper_kernels.attention._piper import _quantization as piper_quantization
+from piper_kernels.attention._piper._nvidia import triton as piper_attention_backend
 
 
 def _inputs(device: str = "cpu") -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:

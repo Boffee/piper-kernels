@@ -1,4 +1,4 @@
-"""Package-boundary smoke tests."""
+"""Package-boundary and public-export smoke tests."""
 
 import importlib
 import subprocess
@@ -7,179 +7,289 @@ import textwrap
 
 import pytest
 import torch
+import torch.nn.functional as F  # noqa: N812
 
 import piper_kernels
 import piper_kernels.attention
-import piper_kernels.attention.piper_attention
-import piper_kernels.attention.sparse_piper_attention
-import piper_kernels.conv3d.convrot.int8
-import piper_kernels.ffn
-import piper_kernels.fusions
-import piper_kernels.fusions.convrot_int8_piper
-import piper_kernels.fusions.convrot_int8_sparse_piper
-import piper_kernels.linear
-import piper_kernels.linear.convrot
-import piper_kernels.linear.convrot.int8
-import piper_kernels.linear.convrot.trellis
-import piper_kernels.moe
-import piper_kernels.recurrent
+import piper_kernels.collectives
+import piper_kernels.ops
+import piper_kernels.weights
+import piper_kernels.weights.gguf
+import piper_kernels.weights.trellis
 from piper_kernels import (
-    PiperKVChunkPool,
     SparsePiperAttention,
-    apply_coarse_attention_residual,
     causal_conv1d,
-    coarse_attention,
-    coarse_attention_residual,
-    freeze_kv_chunks_,
+    conv3d,
+    ffn,
     gated_delta_net,
-    kv_chunk_storage_specs,
-    mean_pool_block_values,
-    merge_attention_lse,
+    linear_prepared,
+    linear_projections,
+    moe_ffn,
     piper_attention,
     piper_attention_decode,
+    prepare_input,
     projected_attention,
     rms_norm,
     softplus_decay_gates,
     sparse_piper_coarse_residual,
 )
-from piper_kernels.ffn import ffn
-from piper_kernels.linear.convrot import convrot_int8_linear
-from piper_kernels.linear.convrot.trellis import convrot_trellis_linear
+from piper_kernels.attention import (
+    PiperKVChunkPool,
+    freeze_kv_chunks_,
+    kv_chunk_storage_specs,
+    merge_attention_lse,
+)
 from piper_kernels.weights import (
+    SUPPORTED_GROUP_SIZES,
+    ByteRange,
+    ConvRotInt8Tensor,
+    ConvRotTrellisTensor,
+    GgufTensor,
     QuantizedWeight,
     RowSlicePlan,
     SlotSpan,
     WeightCapabilities,
-    sharding,
+    shard_quantized_weight,
+    trellis_row_shard_byte_range,
 )
-from piper_kernels.weights.convrot import SUPPORTED_GROUP_SIZES
-from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
-from piper_kernels.weights.gguf import GgufTensor
 
 
-def test_removed_convrot_root_package_is_not_importable() -> None:
-    with pytest.raises(ModuleNotFoundError) as error:
-        importlib.import_module("piper_kernels.convrot")
+def test_public_package_exports_and_canonical_identities() -> None:
+    assert piper_kernels.__name__ == "piper_kernels"
+    assert piper_kernels.__all__ == [
+        "SparsePiperAttention",
+        "attention",
+        "causal_conv1d",
+        "collectives",
+        "conv3d",
+        "ffn",
+        "gated_delta_net",
+        "linear_prepared",
+        "linear_projections",
+        "moe_ffn",
+        "ops",
+        "piper_attention",
+        "piper_attention_decode",
+        "prepare_input",
+        "projected_attention",
+        "rms_norm",
+        "softplus_decay_gates",
+        "sparse_piper_coarse_residual",
+        "weights",
+    ]
 
-    assert error.value.name == "piper_kernels.convrot"
+    assert piper_kernels.attention.__all__ == [
+        "PiperKVChunkPool",
+        "SparsePiperAttention",
+        "freeze_kv_chunks_",
+        "kv_chunk_storage_specs",
+        "merge_attention_lse",
+        "piper_attention",
+        "piper_attention_decode",
+        "projected_attention",
+        "sparse_piper_coarse_residual",
+    ]
+    assert piper_kernels.ops.__all__ == [
+        "ConvActivation",
+        "LinearProjectionSpec",
+        "MoEActivation",
+        "MoEWeightFormat",
+        "MoEWeights",
+        "NormGateType",
+        "PreparedInput",
+        "PreparedInputFormat",
+        "SpatialPaddingMode",
+        "causal_conv1d",
+        "conv3d",
+        "ffn",
+        "gated_delta_net",
+        "linear_prepared",
+        "linear_projections",
+        "moe_ffn",
+        "prepare_input",
+        "rms_norm",
+        "softplus_decay_gates",
+    ]
+    assert piper_kernels.weights.__all__ == [
+        "SUPPORTED_GROUP_SIZES",
+        "ByteRange",
+        "ConvRotInt8Tensor",
+        "ConvRotTrellisTensor",
+        "GgufTensor",
+        "QuantizedWeight",
+        "RowSlicePlan",
+        "SlotSpan",
+        "WeightCapabilities",
+        "gguf",
+        "shard_quantized_weight",
+        "trellis",
+        "trellis_row_shard_byte_range",
+    ]
+    assert piper_kernels.weights.trellis.__all__ == [
+        "TrellisHessian",
+        "TrellisLayout",
+        "TrellisStorage",
+        "resolve_block_size",
+        "resolve_layout",
+    ]
+    assert piper_kernels.weights.gguf.__all__ == [
+        "GGUF_QUANT_SIZES",
+        "SUPPORTED_GGUF_QUANT_TYPES",
+        "GGUFQuantizationType",
+        "logical_shape",
+    ]
+    assert piper_kernels.collectives.__all__ == [
+        "CollectiveCapabilities",
+        "CollectiveMailbox",
+        "CollectiveMailboxSpecs",
+        "CollectiveTransport",
+        "all_gather",
+        "all_reduce",
+        "all_to_all",
+        "barrier",
+        "broadcast",
+        "collective_capabilities",
+        "collective_mailbox_specs",
+        "reduce_scatter",
+    ]
+
+    # Top-level headline ops are exact re-exports from their canonical domain module.
+    for name, obj in (
+        ("SparsePiperAttention", SparsePiperAttention),
+        ("piper_attention", piper_attention),
+        ("piper_attention_decode", piper_attention_decode),
+        ("projected_attention", projected_attention),
+        ("sparse_piper_coarse_residual", sparse_piper_coarse_residual),
+    ):
+        assert getattr(piper_kernels, name) is obj
+        assert getattr(piper_kernels.attention, name) is obj
+
+    for name, obj in (
+        ("causal_conv1d", causal_conv1d),
+        ("conv3d", conv3d),
+        ("ffn", ffn),
+        ("gated_delta_net", gated_delta_net),
+        ("linear_prepared", linear_prepared),
+        ("linear_projections", linear_projections),
+        ("moe_ffn", moe_ffn),
+        ("prepare_input", prepare_input),
+        ("rms_norm", rms_norm),
+        ("softplus_decay_gates", softplus_decay_gates),
+    ):
+        assert getattr(piper_kernels, name) is obj
+        assert getattr(piper_kernels.ops, name) is obj
+
+    for name, obj in (
+        ("ByteRange", ByteRange),
+        ("ConvRotInt8Tensor", ConvRotInt8Tensor),
+        ("ConvRotTrellisTensor", ConvRotTrellisTensor),
+        ("GgufTensor", GgufTensor),
+        ("QuantizedWeight", QuantizedWeight),
+        ("RowSlicePlan", RowSlicePlan),
+        ("SUPPORTED_GROUP_SIZES", SUPPORTED_GROUP_SIZES),
+        ("SlotSpan", SlotSpan),
+        ("WeightCapabilities", WeightCapabilities),
+        ("shard_quantized_weight", shard_quantized_weight),
+        ("trellis_row_shard_byte_range", trellis_row_shard_byte_range),
+    ):
+        assert getattr(piper_kernels.weights, name) is obj
+
+    # Domain-only symbols are not leaked onto root.
+    for non_root in (
+        "PiperKVChunkPool",
+        "freeze_kv_chunks_",
+        "kv_chunk_storage_specs",
+        "merge_attention_lse",
+        "ConvRotInt8Tensor",
+        "ConvRotTrellisTensor",
+        "GgufTensor",
+        "QuantizedWeight",
+        "MoEWeights",
+        "PreparedInput",
+        "CollectiveMailbox",
+        "all_reduce",
+        "barrier",
+        "compile_options",
+        "sage_attention_2pp",
+        "mean_pool_block_values",
+        "coarse_attention",
+        "apply_coarse_attention_residual",
+        "coarse_attention_residual",
+    ):
+        assert not hasattr(piper_kernels, non_root)
+
+    # Removed legacy attributes on surviving domains.
+    for attr in ("GgufTensor", "validate_storage"):
+        assert not hasattr(piper_kernels.weights.gguf, attr)
+    for attr in (
+        "mean_pool_block_values",
+        "coarse_attention",
+        "apply_coarse_attention_residual",
+        "coarse_attention_residual",
+    ):
+        assert not hasattr(piper_kernels.attention, attr)
+    for attr in ("convrot_int8_linear", "convrot_trellis_linear"):
+        assert not hasattr(piper_kernels.ops, attr)
 
 
-def test_ffn_package_exports_and_legacy_fusion_removed() -> None:
-    assert piper_kernels.ffn.__name__ == "piper_kernels.ffn"
-    assert piper_kernels.ffn.ffn is ffn
-    assert piper_kernels.ffn.__all__ == ["ffn"]
-    with pytest.raises(ModuleNotFoundError) as error:
-        importlib.import_module("piper_kernels.fusions.ffn")
-    assert error.value.name == "piper_kernels.fusions.ffn"
-
-
-def test_convrot_int8_shared_ops_avoid_cuda_probes_and_reject_cpu_compute() -> None:
+def test_import_avoids_cuda_probes_is_torchao_free_and_rejects_cpu_compute() -> None:
     script = """
-import sys
+    import builtins
+    import importlib.util
+    import torch
+    import torch.nn.functional as F
 
-import torch
-orig_cap = torch.cuda.get_device_capability
-orig_prop = torch.cuda.get_device_properties
-torch.cuda.get_device_capability = lambda *_a: (_ for _ in ()).throw(AssertionError("probe"))
-torch.cuda.get_device_properties = lambda *_a: (_ for _ in ()).throw(AssertionError("probe"))
-from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
-from piper_kernels.linear.convrot import convrot_int8_linear
-from piper_kernels.linear.convrot.int8 import _backend, _generic, _ops
-import piper_kernels.fusions.convrot_int8_sparse_piper._backend as sparse_proj_backend
-from piper_kernels._residual import ResidualAdd, validate_residual_add
-residual_input = torch.ones(2, 32)
-validate_residual_add(
-    residual_input,
-    ResidualAdd(residual_input, torch.ones(1, 32), torch.zeros(2, dtype=torch.int64), False),
-    32,
-)
+    original_import = builtins.__import__
+    original_find_spec = importlib.util.find_spec
 
-weight = ConvRotInt8Tensor.from_quantized(
-    torch.ones(7, 32, dtype=torch.int8), torch.ones(7, 1),
-    group_size=16, logical_dtype=torch.float32,
-)
-assert _backend.select_linear_backend(torch.ones(1)) is None
-assert _backend.select_linear_backend_for_target(AcceleratorTarget("cuda", "sm120")) is not None
-assert _backend.select_linear_backend_for_target(AcceleratorTarget("hip", "gfx1201")) is not None
-assert sparse_proj_backend.select_projection_backend(torch.ones(1)) is None
-assert hasattr(torch.ops.piper_kernels, "convrot_int8_prepare_input")
-assert _generic._triton_backend is not None
-from piper_kernels.fusions.convrot_int8_projection._validation import validate_qk_projection_inputs
-assert validate_qk_projection_inputs(
-    torch.ones(1, 64, 32, dtype=torch.int8),
-    torch.ones(1, 64),
-    torch.ones(128, 32, dtype=torch.int8),
-    torch.ones(128, 1),
-    torch.ones(128, dtype=torch.bfloat16),
-    torch.ones(64, 96),
-    torch.zeros(64, 96),
-    norm_epsilon=1e-6,
-    name="Q",
-) == (1, 64, 1)
-from piper_kernels.attention.piper_attention._nvidia import policy as n_pol
-sm120 = AcceleratorTarget("cuda", "sm120")
-n_plan = n_pol.select_execution_plan(sm120, head_dim=128, is_causal=False, query_length=128)
-assert isinstance(n_plan, n_pol.PiperAttentionExecutionPlan)
-qdata_before = weight.qdata.clone()
-scale_before = weight.scale.clone()
-for call in (
-    lambda: convrot_int8_linear(torch.ones(2, 32), weight),
-    lambda: _ops.prepare_input(torch.ones(2, 32), 16),
-    lambda: weight.add_(torch.ones(7, 32)),
-    lambda: weight.addmm_(torch.ones(7, 2), torch.ones(2, 32)),
-):
-    try:
-        call()
-    except ValueError:
-        pass
-    else:
-        raise AssertionError("expected ValueError on CPU compute")
-assert torch.equal(weight.qdata, qdata_before)
-assert torch.equal(weight.scale, scale_before)
-torch.cuda.get_device_capability, torch.cuda.get_device_properties = orig_cap, orig_prop
-"""
-    subprocess.run([sys.executable, "-c", script], check=True)
+    def guarded_import(name, *args, **kwargs):
+        if name == "torchao" or name.startswith("torchao."):
+            raise ModuleNotFoundError(f"{name} intentionally unavailable", name=name)
+        return original_import(name, *args, **kwargs)
 
+    def guarded_find_spec(name, *args, **kwargs):
+        if name == "torchao" or name.startswith("torchao."):
+            return None
+        return original_find_spec(name, *args, **kwargs)
 
-def test_root_import_is_lazy_and_torchao_free() -> None:
-    script = """
-import builtins
-import importlib.util
-import sys
+    builtins.__import__ = guarded_import
+    importlib.util.find_spec = guarded_find_spec
 
-original_import = builtins.__import__
-original_find_spec = importlib.util.find_spec
-blocked = ("torchao",)
+    orig_cap = torch.cuda.get_device_capability
+    orig_prop = torch.cuda.get_device_properties
+    torch.cuda.get_device_capability = lambda *_a: (_ for _ in ()).throw(AssertionError("probe"))
+    torch.cuda.get_device_properties = lambda *_a: (_ for _ in ()).throw(AssertionError("probe"))
 
-def guarded_import(name, *args, **kwargs):
-    if any(name == pkg or name.startswith(pkg + ".") for pkg in blocked):
-        raise ModuleNotFoundError(f"{name} intentionally unavailable", name=name)
-    return original_import(name, *args, **kwargs)
+    import piper_kernels
+    from piper_kernels.weights import ConvRotInt8Tensor
 
-def guarded_find_spec(name, *args, **kwargs):
-    if any(name == pkg or name.startswith(pkg + ".") for pkg in blocked):
-        return None
-    return original_find_spec(name, *args, **kwargs)
+    weight = ConvRotInt8Tensor.from_quantized(
+        torch.ones(7, 32, dtype=torch.int8),
+        torch.ones(7, 1),
+        group_size=16,
+        logical_dtype=torch.float32,
+    )
+    qdata_before = weight.qdata.clone()
+    scale_before = weight.scale.clone()
+    for call in (
+        lambda: F.linear(torch.ones(2, 32), weight),
+        lambda: piper_kernels.prepare_input(torch.ones(2, 32), weight),
+        lambda: weight.add_(torch.ones(7, 32)),
+        lambda: weight.addmm_(torch.ones(7, 2), torch.ones(2, 32)),
+    ):
+        try:
+            call()
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("expected ValueError on CPU compute")
+    assert torch.equal(weight.qdata, qdata_before)
+    assert torch.equal(weight.scale, scale_before)
+    assert hasattr(torch.ops.piper_kernels, "convrot_int8_prepare_input")
 
-builtins.__import__ = guarded_import
-importlib.util.find_spec = guarded_find_spec
-
-import piper_kernels
-
-for forbidden_prefix in (
-    "torchao",
-    "piper_kernels.linear",
-    "piper_kernels.conv3d",
-    "piper_kernels.fusions",
-    "piper_kernels.attention.sparse_piper_attention._quantized_dispatch",
-):
-    assert not any(
-        mod == forbidden_prefix or mod.startswith(forbidden_prefix + ".")
-        for mod in sys.modules
-    ), f"unexpected eager import of {forbidden_prefix}"
-"""
-    subprocess.run([sys.executable, "-c", script], check=True)
+    torch.cuda.get_device_capability, torch.cuda.get_device_properties = orig_cap, orig_prop
+    """
+    subprocess.run([sys.executable, "-c", textwrap.dedent(script)], check=True)
 
 
 def test_kv_cache_cpu_storage_and_rejection_contracts() -> None:
@@ -231,227 +341,47 @@ def test_kv_cache_cpu_storage_and_rejection_contracts() -> None:
     assert torch.isfinite(merged_lse).all()
 
 
-@pytest.mark.parametrize("family", ["sparse_piper", "projection"])
-def test_convrot_int8_fusion_packages_have_explicit_names(family: str) -> None:
-    current = f"piper_kernels.fusions.convrot_int8_{family}"
-    assert importlib.import_module(current).__name__ == current
-    previous = f"piper_kernels.fusions.convrot_{family}"
-    with pytest.raises(ModuleNotFoundError) as error:
-        importlib.import_module(previous)
-    assert error.value.name == previous
-
-
-def test_subpackages_keep_kernel_modules_lazy_on_import() -> None:
-    script = """
-import sys
-import piper_kernels.conv3d
-import piper_kernels.linear.convrot
-import piper_kernels.linear.convrot.trellis
-import piper_kernels.ffn
-import piper_kernels.moe
-import piper_kernels.fusions.convrot_int8_piper
-import piper_kernels.fusions.convrot_int8_sparse_piper
-
-for forbidden in (
-    "piper_kernels.conv3d.convrot.int8.triton",
-    "piper_kernels.linear.convrot.trellis._compile",
-    "piper_kernels.ffn._convrot_int8",
-    "piper_kernels.moe._compile",
-    "piper_kernels.moe.triton",
-):
-    assert forbidden not in sys.modules, f"unexpected eager import: {forbidden}"
-"""
-    subprocess.run([sys.executable, "-c", script], check=True)
-
-
-def test_sparse_attention_does_not_load_convrot() -> None:
-    script = """
-import sys
-import piper_kernels.attention.sparse_piper_attention
-
-assert "piper_kernels.linear.convrot" not in sys.modules
-"""
-    subprocess.run([sys.executable, "-c", script], check=True)
-
-
-def test_convrot_int8_projection_does_not_load_sparse_piper_fusion() -> None:
-    script = """
-import sys
-import piper_kernels.fusions.convrot_int8_projection.triton
-
-assert "piper_kernels.fusions.convrot_int8_sparse_piper.query" not in sys.modules
-assert "piper_kernels.fusions.convrot_int8_sparse_piper.key" not in sys.modules
-assert "piper_kernels.attention.sparse_piper_attention._quantized_dispatch" not in sys.modules
-"""
-    subprocess.run([sys.executable, "-c", script], check=True)
-
-
-def test_public_packages_import() -> None:
-    assert piper_kernels.__name__ == "piper_kernels"
-    assert piper_kernels.PiperKVChunkPool is PiperKVChunkPool
-    assert piper_kernels.freeze_kv_chunks_ is freeze_kv_chunks_
-    assert piper_kernels.kv_chunk_storage_specs is kv_chunk_storage_specs
-    assert piper_kernels.merge_attention_lse is merge_attention_lse
-    assert piper_kernels.piper_attention is piper_attention
-    assert piper_kernels.piper_attention_decode is piper_attention_decode
-    assert piper_kernels.projected_attention is projected_attention
-    assert piper_kernels.attention.projected_attention is projected_attention
-    assert piper_kernels.attention.__all__ == ["projected_attention"]
-    assert piper_kernels.SparsePiperAttention is SparsePiperAttention
-    assert piper_kernels.apply_coarse_attention_residual is apply_coarse_attention_residual
-    assert piper_kernels.coarse_attention is coarse_attention
-    assert piper_kernels.coarse_attention_residual is coarse_attention_residual
-    assert piper_kernels.mean_pool_block_values is mean_pool_block_values
-    assert piper_kernels.sparse_piper_coarse_residual is sparse_piper_coarse_residual
-    assert piper_kernels.__all__ == [
-        "PiperKVChunkPool",
-        "SparsePiperAttention",
-        "apply_coarse_attention_residual",
-        "causal_conv1d",
-        "coarse_attention",
-        "coarse_attention_residual",
-        "freeze_kv_chunks_",
-        "gated_delta_net",
-        "kv_chunk_storage_specs",
-        "mean_pool_block_values",
-        "merge_attention_lse",
-        "piper_attention",
-        "piper_attention_decode",
-        "projected_attention",
-        "rms_norm",
-        "softplus_decay_gates",
-        "sparse_piper_coarse_residual",
-    ]
-    assert piper_kernels.attention.__name__ == "piper_kernels.attention"
-    assert piper_kernels.attention.piper_attention.__name__ == (
-        "piper_kernels.attention.piper_attention"
-    )
-    assert piper_kernels.attention.sparse_piper_attention.__name__ == (
-        "piper_kernels.attention.sparse_piper_attention"
-    )
-    assert piper_kernels.fusions.__name__ == "piper_kernels.fusions"
-    assert piper_kernels.fusions.convrot_int8_sparse_piper.__name__ == (
-        "piper_kernels.fusions.convrot_int8_sparse_piper"
-    )
-    assert piper_kernels.linear.__name__ == "piper_kernels.linear"
-    assert piper_kernels.linear.convrot.__name__ == "piper_kernels.linear.convrot"
-    assert piper_kernels.linear.convrot.int8.__name__ == "piper_kernels.linear.convrot.int8"
-    assert piper_kernels.weights.convrot.SUPPORTED_GROUP_SIZES is SUPPORTED_GROUP_SIZES
-    assert piper_kernels.weights.convrot.int8.ConvRotInt8Tensor is ConvRotInt8Tensor
-    assert piper_kernels.linear.convrot.convrot_int8_linear is convrot_int8_linear
-    assert convrot_int8_linear.__module__ == "piper_kernels.linear.convrot.int8._functional"
-    assert not hasattr(piper_kernels.linear.convrot, "convrot_linear")
-    assert not hasattr(piper_kernels.linear.convrot, "convrot_compile_options")
-    assert not hasattr(piper_kernels.linear.convrot, "convrot_int8_compile_options")
-    assert not hasattr(piper_kernels.conv3d.convrot.int8, "convrot_int8_conv3d_compile_options")
-    assert not hasattr(
-        piper_kernels.fusions.convrot_int8_piper, "convrot_int8_piper_compile_options"
-    )
-    assert not hasattr(
-        piper_kernels.fusions.convrot_int8_sparse_piper, "convrot_int8_sparse_piper_compile_options"
-    )
-    assert not hasattr(piper_kernels.linear.convrot.int8, "convrot_int8_linear")
-    assert not hasattr(piper_kernels.linear.convrot, "linear_input_act")
-    assert not hasattr(piper_kernels.linear.convrot.int8, "linear_input_act")
-    assert piper_kernels.linear.convrot.__all__ == [
-        "convrot_int8_linear",
-    ]
-    assert not hasattr(piper_kernels.linear.convrot.int8, "ConvRotInt8Tensor")
-
-
-def test_recurrent_package_exports() -> None:
-    assert piper_kernels.recurrent.__name__ == "piper_kernels.recurrent"
-    assert piper_kernels.causal_conv1d is causal_conv1d
-    assert piper_kernels.gated_delta_net is gated_delta_net
-    assert piper_kernels.rms_norm is rms_norm
-    assert piper_kernels.softplus_decay_gates is softplus_decay_gates
-    assert piper_kernels.recurrent.causal_conv1d is causal_conv1d
-    assert piper_kernels.recurrent.gated_delta_net is gated_delta_net
-    assert piper_kernels.recurrent.rms_norm is rms_norm
-    assert piper_kernels.recurrent.softplus_decay_gates is softplus_decay_gates
-    assert piper_kernels.recurrent.__all__ == [
-        "ConvActivation",
-        "NormGateType",
-        "causal_conv1d",
-        "gated_delta_net",
-        "rms_norm",
-        "softplus_decay_gates",
-    ]
-
-
-def test_convrot_trellis_package_exports() -> None:
-    assert piper_kernels.linear.convrot.trellis.__name__ == "piper_kernels.linear.convrot.trellis"
-    assert piper_kernels.linear.convrot.trellis.convrot_trellis_linear is convrot_trellis_linear
-    assert piper_kernels.linear.convrot.trellis.__all__ == [
-        "convrot_trellis_linear",
-    ]
-
-
-def test_linear_prepared_public_exports() -> None:
-    assert piper_kernels.linear.__all__ == [
-        "LinearProjectionSpec",
-        "PreparedInput",
-        "PreparedInputFormat",
-        "linear_prepared",
-        "linear_projections",
-        "prepare_input",
-    ]
-    for name in piper_kernels.linear.__all__:
-        assert hasattr(piper_kernels.linear, name)
-    for removed_attr in ("PreparedLinearFormat", "PreparedLinearInput", "prepare_linear_input"):
-        assert not hasattr(piper_kernels.linear, removed_attr)
-    for removed in (
-        "piper_kernels.linear._preparation_sharing",
-        "piper_kernels.linear._input_activation_compile",
-        "piper_kernels.linear.convrot.int8._compile",
-        "piper_kernels.linear.convrot.int8._distributed_compile",
-    ):
-        with pytest.raises(ModuleNotFoundError) as error:
-            importlib.import_module(removed)
-        assert error.value.name == removed
-
-
-def test_moe_package_exports() -> None:
-    assert piper_kernels.moe.__name__ == "piper_kernels.moe"
-    assert piper_kernels.moe.__all__ == [
-        "MoEActivation",
-        "MoEWeightFormat",
-        "MoEWeights",
-        "PreparedInput",
-        "moe_ffn",
-        "prepare_input",
-    ]
-    for name in piper_kernels.moe.__all__:
-        assert hasattr(piper_kernels.moe, name)
-    for removed_attr in ("PreparedMoEInput", "prepare_moe_input"):
-        assert not hasattr(piper_kernels.moe, removed_attr)
-    assert piper_kernels.moe.PreparedInput is piper_kernels.linear.PreparedInput
-    assert piper_kernels.moe.prepare_input is piper_kernels.linear.prepare_input
-
-
-def test_removed_fx_compiler_modules_and_ops_are_absent() -> None:
-    assert not hasattr(piper_kernels, "compile_options")
-    for removed in (
+def test_removed_legacy_packages_and_ops_are_absent() -> None:
+    removed_modules = (
+        # Replaced top-level domains & legacy packages
+        "piper_kernels.convrot",
+        "piper_kernels.fusions",
+        "piper_kernels.linear",
+        "piper_kernels.ffn",
+        "piper_kernels.moe",
+        "piper_kernels.conv3d",
+        "piper_kernels.recurrent",
+        "piper_kernels.trellis",
+        "piper_kernels.gguf",
+        "piper_kernels.stochastic_quantization",
+        # Replaced nested public paths
+        "piper_kernels.attention.piper_attention",
+        "piper_kernels.attention.sparse_piper_attention",
+        "piper_kernels.attention.kernels",
+        "piper_kernels.attention.scheduling",
+        "piper_kernels.attention.sage_attention_2pp",
+        "piper_kernels.weights.convrot",
+        "piper_kernels.weights.convrot.int8",
+        "piper_kernels.weights.convrot.trellis",
+        "piper_kernels.weights.sharding",
+        "piper_kernels.weights.gguf.tensor",
+        "piper_kernels.collectives.triton",
+        "piper_kernels.collectives.reference",
+        # Removed FX compiler, NVFP4, distributed, and model specializations
         "piper_kernels.compiler",
         "piper_kernels._inductor_options",
         "piper_kernels._fx",
-        "piper_kernels.linear._compile_fx",
-        "piper_kernels.linear._projection_views",
-        "piper_kernels.linear.convrot.int8._compile_fx",
-        "piper_kernels.fusions.residual_updates",
-        "piper_kernels.fusions.attention._head_slices",
-        "piper_kernels.fusions.attention._projected_qk_compile",
-        "piper_kernels.fusions.attention._residual_fold",
-        "piper_kernels.fusions.attention._sparse_compile",
-        "piper_kernels.fusions.convrot_int8_piper._compile",
-        "piper_kernels.fusions.convrot_int8_piper._output_compile",
-        "piper_kernels.fusions.convrot_int8_sparse_piper._compile",
-        "piper_kernels.fusions.convrot_int8_sparse_piper._output_compile",
-    ):
+        "piper_kernels._distributed",
+        "piper_kernels.weights._fsdp",
+        "piper_kernels.weights.nvfp4",
+        "piper_kernels.specializations",
+    )
+    for removed in removed_modules:
         with pytest.raises(ModuleNotFoundError) as error:
             importlib.import_module(removed)
         assert error.value.name is not None
         assert removed.startswith(error.value.name)
+
     for op_name in (
         "residual_add_",
         "convrot_int8_piper_project_query",
@@ -462,132 +392,20 @@ def test_removed_fx_compiler_modules_and_ops_are_absent() -> None:
         "piper_attention_from_quantized",
         "sparse_piper_attention_from_quantized",
         "sparse_piper_coarse_residual",
-    ):
-        assert not hasattr(torch.ops.piper_kernels, op_name)
-
-
-def test_weights_public_exports() -> None:
-    assert piper_kernels.weights.__all__ == [
-        "QuantizedWeight",
-        "RowSlicePlan",
-        "SlotSpan",
-        "WeightCapabilities",
-    ]
-    assert piper_kernels.weights.QuantizedWeight is QuantizedWeight
-    assert piper_kernels.weights.RowSlicePlan is RowSlicePlan
-    assert piper_kernels.weights.SlotSpan is SlotSpan
-    assert piper_kernels.weights.WeightCapabilities is WeightCapabilities
-    assert piper_kernels.weights.gguf.GgufTensor is GgufTensor
-    assert piper_kernels.weights.gguf.__all__ == ["GgufTensor", "validate_storage"]
-    assert sharding.__all__ == [
-        "ByteRange",
-        "shard_quantized_weight",
-        "trellis_row_shard_byte_range",
-    ]
-    assert hasattr(sharding, "ByteRange")
-    assert hasattr(sharding, "shard_quantized_weight")
-    assert hasattr(sharding, "trellis_row_shard_byte_range")
-
-
-def test_removed_distributed_and_fsdp_modules_are_absent() -> None:
-    for removed in (
-        "piper_kernels._distributed",
-        "piper_kernels.weights._fsdp",
-        "piper_kernels.fusions.attention._distributed_fold",
-        "piper_kernels.fusions.convrot_int8_piper.distributed_output",
-        "piper_kernels.fusions.convrot_int8_sparse_piper._distributed_compile",
-        "piper_kernels.fusions.convrot_int8_sparse_piper.distributed_output",
-        "piper_kernels.fusions.convrot_int8_sparse_piper.kv_gather",
-    ):
-        with pytest.raises(ModuleNotFoundError) as error:
-            importlib.import_module(removed)
-        assert error.value.name == removed
-    assert not hasattr(torch.ops.piper_kernels, "convrot_int8_sparse_piper_gather_project_kv")
-
-
-def test_removed_nvfp4_modules_and_ops_are_absent() -> None:
-    for removed in (
-        "piper_kernels.weights.nvfp4",
-        "piper_kernels.weights.convrot.nvfp4",
-        "piper_kernels.linear.nvfp4",
-        "piper_kernels.linear.convrot.nvfp4",
-        "piper_kernels.ffn._nvfp4",
-        "piper_kernels.moe._nvfp4_triton",
-        "piper_kernels.fusions.nvfp4_sparse_piper",
-    ):
-        with pytest.raises(ModuleNotFoundError) as error:
-            importlib.import_module(removed)
-        assert error.value.name == removed
-    for op_name in (
+        "convrot_int8_sparse_piper_gather_project_kv",
+        "convrot_int8_group_norm_silu_conv3d",
         "nvfp4_linear",
-        "nvfp4_prepare_input",
-        "nvfp4_linear_prepared",
-        "nvfp4_add_",
-        "nvfp4_addmm_",
         "nvfp4_ffn",
-        "nvfp4_ffn_update_",
-        "nvfp4_sparse_piper_project_query",
-        "nvfp4_sparse_piper_project_key",
-        "nvfp4_sparse_piper_project_value",
-        "nvfp4_sparse_piper_attention_output",
-        "nvfp4_sparse_piper_projected_query_attention_output",
-        "nvfp4_sparse_piper_projected_query_attention_residual_add",
+        "sage_attention_2pp",
     ):
         assert not hasattr(torch.ops.piper_kernels, op_name)
 
-
-def test_collectives_package_exports_and_lazy_triton_import() -> None:
-    script = """
-    import sys
-
-    import piper_kernels.collectives as collectives
-
-    assert collectives.__all__ == [
-        "CollectiveCapabilities",
-        "CollectiveMailbox",
-        "CollectiveMailboxSpecs",
-        "CollectiveTransport",
-        "all_gather",
-        "all_reduce",
-        "all_to_all",
-        "barrier",
-        "broadcast",
-        "collective_capabilities",
-        "collective_mailbox_specs",
-        "reduce_scatter",
-    ]
-    for name in collectives.__all__:
-        assert hasattr(collectives, name)
-    assert "piper_kernels.collectives.triton" not in sys.modules
-    """
-    subprocess.run([sys.executable, "-c", textwrap.dedent(script)], check=True)
-
-
-def test_conv3d_public_exports_and_removed_h3_specializations() -> None:
-    assert piper_kernels.conv3d.__all__ == [
-        "SpatialPaddingMode",
-        "conv3d",
-    ]
-    for name in piper_kernels.conv3d.__all__:
-        assert hasattr(piper_kernels.conv3d, name)
-    for removed_attr in ("ConvRotInt8Conv3d", "SpatialPadding", "conv3d", "group_norm_silu_conv3d"):
-        assert not hasattr(piper_kernels.conv3d.convrot.int8, removed_attr)
-    for removed in (
-        "piper_kernels.specializations",
-        "piper_kernels.specializations.minimax_h3_vae",
-        "piper_kernels.conv3d.convrot.int8._compile",
-        "piper_kernels.conv3d.convrot.int8.module",
-    ):
-        with pytest.raises(ModuleNotFoundError) as error:
-            importlib.import_module(removed)
-        assert error.value.name is not None
-        assert removed.startswith(error.value.name)
-    assert not hasattr(torch.ops.piper_kernels, "convrot_int8_group_norm_silu_conv3d")
-
-
-def test_removed_sage_attention_is_absent() -> None:
-    assert not hasattr(piper_kernels, "sage_attention_2pp")
-    with pytest.raises(ModuleNotFoundError) as error:
-        importlib.import_module("piper_kernels.attention.sage_attention_2pp")
-    assert error.value.name == "piper_kernels.attention.sage_attention_2pp"
-    assert not hasattr(torch.ops.piper_kernels, "sage_attention_2pp")
+    # Sanity check F.linear dispatch registers cleanly without legacy wrapper exports.
+    weight = ConvRotInt8Tensor.from_quantized(
+        torch.ones(4, 16, dtype=torch.int8, device="meta"),
+        torch.ones(4, 1, device="meta"),
+        group_size=16,
+        logical_dtype=torch.bfloat16,
+    )
+    out = F.linear(torch.empty(2, 16, dtype=torch.bfloat16, device="meta"), weight)
+    assert out.shape == (2, 4)

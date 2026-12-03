@@ -3,7 +3,7 @@
 import pytest
 import torch
 
-from piper_kernels.stochastic_quantization import (
+from piper_kernels._stochastic_quantization import (
     signed_seed,
     stochastic_codebook_indices,
     stochastic_round_to_int,

@@ -9,11 +9,14 @@ from triton.experimental.gluon import language as gl
 from triton.experimental.gluon._runtime import GluonASTSource
 
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.linear.convrot.int8 import triton as kernels
-from piper_kernels.linear.convrot.int8._nvidia import gluon_async_copy as gluon
-from piper_kernels.linear.convrot.int8._nvidia import gluon_tma, policy
-from piper_kernels.weights.convrot.int8 import triton as kernels_weights
-from piper_kernels.weights.convrot.int8._packing import fused_preparation_chunks
+from piper_kernels.ops._linear.convrot.int8 import triton as kernels
+from piper_kernels.ops._linear.convrot.int8._nvidia import gluon_async_copy as gluon
+from piper_kernels.ops._linear.convrot.int8._nvidia import (
+    gluon_tma,
+    policy,
+)
+from piper_kernels.weights._convrot.int8 import triton as kernels_weights
+from piper_kernels.weights._convrot.int8._packing import fused_preparation_chunks
 
 
 @pytest.mark.parametrize("architecture", [75, 89, 120])

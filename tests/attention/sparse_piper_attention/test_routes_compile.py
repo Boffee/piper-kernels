@@ -9,7 +9,7 @@ from _nvidia_resources import stack_frame_bytes
 from triton.backends.compiler import GPUTarget
 from triton.compiler import ASTSource
 
-from piper_kernels.attention.sparse_piper_attention import _routes_triton
+from piper_kernels.attention._sparse_piper import _routes_triton
 
 pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="requires Linux compiler tooling")
 

@@ -5,9 +5,9 @@ import sys
 import pytest
 
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.attention.piper_attention import _backend
-from piper_kernels.attention.piper_attention import _quantized_dispatch as dispatch
-from piper_kernels.attention.piper_attention._nvidia import policy as nvidia_policy
+from piper_kernels.attention._piper import _backend
+from piper_kernels.attention._piper import _quantized_dispatch as dispatch
+from piper_kernels.attention._piper._nvidia import policy as nvidia_policy
 
 
 @pytest.mark.parametrize("architecture", ["sm80", "sm89", "sm90", "sm100", "sm120", "sm121"])

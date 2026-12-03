@@ -15,8 +15,9 @@ from triton.backends.compiler import GPUTarget
 from triton.compiler import ASTSource
 
 from piper_kernels import causal_conv1d
-from piper_kernels.recurrent.reference import ConvActivation, causal_conv1d_reference
-from piper_kernels.recurrent.triton_conv1d import (
+from piper_kernels.ops import ConvActivation
+from piper_kernels.ops._recurrent.reference import causal_conv1d_reference
+from piper_kernels.ops._recurrent.triton_conv1d import (
     causal_conv1d_commit_state_kernel,
     causal_conv1d_prefill_kernel,
     causal_conv1d_step_kernel,

@@ -5,8 +5,8 @@ import torch
 from _oracles import rotate_groups
 
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
-from piper_kernels.weights.convrot.int8 import _update as int8_updates
+from piper_kernels.weights import ConvRotInt8Tensor
+from piper_kernels.weights._convrot.int8 import _update as int8_updates
 
 _GPU_MARKS = [
     pytest.mark.gpu,
@@ -389,8 +389,8 @@ def test_updates_preserve_storage_and_replay(monkeypatch, device, operation, fal
 def test_addmm_matches_full_product(
     monkeypatch, dtype, autocast_dtype, seed, width, group_size, batched, rows
 ):
-    from piper_kernels.weights.convrot import triton as rotation_triton  # noqa: PLC0415
-    from piper_kernels.weights.convrot.int8 import triton as int8_triton  # noqa: PLC0415
+    from piper_kernels.weights._convrot import triton as rotation_triton  # noqa: PLC0415
+    from piper_kernels.weights._convrot.int8 import triton as int8_triton  # noqa: PLC0415
 
     torch.manual_seed(674)
     weight = ConvRotInt8Tensor.from_quantized(
@@ -437,7 +437,7 @@ def test_addmm_matches_full_product(
 @pytest.mark.parametrize("operand", ["left", "right"])
 @pytest.mark.parametrize("storage", ["scale", "qdata"])
 def test_addmm_snapshots_factors_aliasing_weight_storage(monkeypatch, batched, operand, storage):
-    from piper_kernels.weights.convrot.int8 import triton as int8_triton  # noqa: PLC0415
+    from piper_kernels.weights._convrot.int8 import triton as int8_triton  # noqa: PLC0415
 
     # Enough row tiles to overwrite early rows while later tiles still read
     # their factors. The right factor fits one column tile, whose scale is
@@ -675,6 +675,6 @@ def test_updates_reject_invalid_coefficients_before_mutation(operation, coeffici
 )
 def test_fused_addmm_target_support(target: AcceleratorTarget, supported: bool) -> None:
     pytest.importorskip("triton")
-    from piper_kernels.weights.convrot.int8 import triton as int8_triton  # noqa: PLC0415
+    from piper_kernels.weights._convrot.int8 import triton as int8_triton  # noqa: PLC0415
 
     assert int8_triton._supports_fused_addmm(target) is supported

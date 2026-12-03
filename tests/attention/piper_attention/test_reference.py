@@ -4,7 +4,7 @@ import pytest
 import torch
 from torch.nn.attention import SDPBackend, sdpa_kernel
 
-from piper_kernels.attention.piper_attention.reference import reference_piper_attention
+from piper_kernels.attention._piper.reference import reference_piper_attention
 
 
 @pytest.mark.parametrize("is_causal", [False, True])

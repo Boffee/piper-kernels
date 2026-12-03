@@ -15,14 +15,21 @@ from triton.experimental.gluon import language as gl
 from triton.experimental.gluon._runtime import GluonASTSource
 
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.attention.kernels.sparse_piper.layout import (
+from piper_kernels.attention._convrot_int8_sparse_piper import (
+    key,
+    query,
+    value,
+)
+from piper_kernels.attention._convrot_int8_sparse_piper import triton as projection
+from piper_kernels.attention._convrot_int8_sparse_piper._nvidia import (
+    gluon,
+    policy,
+)
+from piper_kernels.attention._kernels.sparse_piper.layout import (
     ValueFormat,
     padded_sequence_length,
 )
-from piper_kernels.fusions.convrot_int8_sparse_piper import key, query, value
-from piper_kernels.fusions.convrot_int8_sparse_piper import triton as projection
-from piper_kernels.fusions.convrot_int8_sparse_piper._nvidia import gluon, policy
-from piper_kernels.linear.convrot.int8._nvidia import gluon_tma
+from piper_kernels.ops._linear.convrot.int8._nvidia import gluon_tma
 
 from ._reference import reconstruct_key_center
 
