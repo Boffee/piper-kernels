@@ -81,3 +81,27 @@ def test_cpu_butterfly_rotate_groups_preserves_fp32_large_magnitude_range(group_
     actual = _rotation.rotate_groups(value, group_size)
     assert torch.isfinite(actual).all()
     torch.testing.assert_close(actual, value, rtol=1e-5, atol=1e2)
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA or ROCm GPU is not available")
+@pytest.mark.parametrize("group_size", [16, 64, 256])
+def test_gpu_rotate_groups_is_batch_invariant_and_matches_cpu_butterfly(group_size: int) -> None:
+    """GPU FP32 rotation must be bit-exact with CPU butterfly across arbitrary batch sizes."""
+    torch.manual_seed(41 + group_size)
+    features = max(2048, group_size * 4)
+    cpu_value = torch.randn(24, features, dtype=torch.float32)
+    gpu_value = cpu_value.cuda()
+    ids = torch.tensor([5, 0, 23, 11], device=gpu_value.device)
+
+    cpu_rotated = _rotation.rotate_groups(cpu_value, group_size)
+    gpu_full = _rotation.rotate_groups(gpu_value, group_size)
+    gpu_subset = _rotation.rotate_groups(gpu_value[ids], group_size)
+
+    assert torch.equal(gpu_full.cpu(), cpu_rotated)
+    assert torch.equal(gpu_full[ids], gpu_subset)
+
+    large = torch.full((2, group_size), 1e38, device=gpu_value.device, dtype=torch.float32)
+    large_out = _rotation.rotate_groups(large, group_size)
+    assert torch.isfinite(large_out).all()
+    torch.testing.assert_close(large_out, large, rtol=1e-5, atol=1e2)

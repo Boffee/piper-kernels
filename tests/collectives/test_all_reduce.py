@@ -728,7 +728,7 @@ def test_all_reduce_cuda_graph_multi_replay_same_device() -> None:
                 graphs[r].replay()
         streams[r].synchronize()
 
-    run_parallel(_replay, 2)
+    run_parallel(_replay, 2, preload=False)
 
     for r in range(2):
         assert int(mailboxes[r].status.item()) == 0
@@ -809,7 +809,7 @@ def test_all_reduce_multi_gpu_hardware_parity_and_graph(
                     graphs[r].replay()
             streams[r].synchronize()
 
-        run_parallel(_replay_graph, 2)
+        run_parallel(_replay_graph, 2, preload=False)
 
         for r in range(2):
             assert int(mailboxes[r].status.item()) == 0

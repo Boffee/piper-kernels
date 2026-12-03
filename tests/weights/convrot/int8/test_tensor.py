@@ -306,11 +306,25 @@ def test_static_linear_scale_survives_weight_updates():
         ),
     ],
 )
-def test_embedding_dequantizes_only_the_looked_up_rows(monkeypatch, device: str) -> None:
+@pytest.mark.parametrize(
+    ("width", "group_size", "dtype"),
+    [
+        pytest.param(32, 16, torch.float16, id="fp16-g16"),
+        pytest.param(2048, 64, torch.float32, id="fp32-g64"),
+    ],
+)
+def test_embedding_dequantizes_only_the_looked_up_rows(
+    monkeypatch,
+    device: str,
+    width: int,
+    group_size: int,
+    dtype: torch.dtype,
+) -> None:
+    torch.manual_seed(309 + width)
     table = ConvRotInt8Tensor.from_hp(
-        torch.randn(20, 32, dtype=torch.float16, device=device), group_size=16
+        torch.randn(20, width, dtype=dtype, device=device), group_size=group_size
     )
-    embedding = torch.nn.Embedding(20, 32, padding_idx=0, device="meta")
+    embedding = torch.nn.Embedding(20, width, padding_idx=0, device="meta")
     embedding.weight = torch.nn.Parameter(table, requires_grad=False)
     ids = torch.tensor([[2, 1, 2, 0], [6, 9, 4, 5]], device=device)
     expected = table.dequantize()[ids]
@@ -326,7 +340,7 @@ def test_embedding_dequantizes_only_the_looked_up_rows(monkeypatch, device: str)
         actual = embedding(ids)
 
     assert decoded_rows == [ids.numel()]
-    assert actual.dtype is torch.float16
+    assert actual.dtype is dtype
     assert torch.equal(actual, expected)
 
 

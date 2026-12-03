@@ -16,6 +16,7 @@ import triton
 from _nvidia_resources import compile_with_spill_stores
 from triton.backends.compiler import GPUTarget
 from triton.compiler import ASTSource
+from triton.runtime.jit import JITFunction
 
 from piper_kernels.collectives import (
     CollectiveMailbox,
@@ -55,8 +56,59 @@ def tolerance(dtype: torch.dtype) -> tuple[float, float]:
     return 1e-5, 1e-5
 
 
-def run_parallel(worker: Callable[[int], None], world_size: int) -> None:
-    """Run ``worker(rank)`` concurrently across ``world_size`` threads and re-raise errors."""
+@contextmanager
+def _preload_triton_modules() -> Iterator[None]:
+    """Compile and load Triton GPU modules without launching kernels.
+
+    NVIDIA's ``cuModuleLoadData`` synchronizes the entire CUDA context across all
+    streams on that device, so loading a cold module on one stream while a peer
+    stream on the same device is already spinning in ``tl.atomic_poll`` deadlocks
+    until timeout. Pre-loading sequentially eliminates both same-device CUDA
+    context deadlocks and cross-GPU cold-compile skew without mutating storage.
+    """
+    orig_run = JITFunction.run
+
+    def _warmup_and_load(
+        self: JITFunction,
+        *args: object,
+        grid: object,
+        warmup: bool,
+        **kwargs: object,
+    ) -> object:
+        kernel = orig_run(self, *args, grid=grid, warmup=True, **kwargs)
+        if kernel is not None:
+            _ = kernel.run  # Force _init_handles() -> load_binary without launching.
+        return kernel
+
+    JITFunction.run = _warmup_and_load  # type: ignore[method-assign]
+    try:
+        yield
+    finally:
+        JITFunction.run = orig_run  # type: ignore[method-assign]
+
+
+def run_parallel(
+    worker: Callable[[int], None],
+    world_size: int,
+    *,
+    preload: bool = True,
+) -> None:
+    """Run ``worker(rank)`` concurrently across ``world_size`` threads and re-raise errors.
+
+    Synchronizes default-stream work on all supported GPUs first so non-default test
+    streams observe initialized inputs and mailbox state. When ``preload=True``,
+    compiles and loads any cold Triton modules per rank before launching concurrent
+    spinning kernels (pass ``preload=False`` for captured graph replays that wait on
+    a host ``threading.Barrier``).
+    """
+    for gpu_idx in SUPPORTED_GPUS:
+        torch.cuda.synchronize(gpu_idx)
+
+    if preload:
+        with _preload_triton_modules():
+            for rank in range(world_size):
+                worker(rank)
+
     errors: list[BaseException] = []
 
     def _wrapped(rank: int) -> None:
