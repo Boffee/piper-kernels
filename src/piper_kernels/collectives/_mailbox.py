@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import sys
-from collections.abc import Sequence
+import threading
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Literal
 
@@ -25,6 +27,7 @@ _MIN_SLOT_BYTES = 256
 _SLOT_BYTES_ALIGNMENT = 256
 _MIN_MAX_BLOCKS = 1
 _MAX_MAX_BLOCKS = 64
+_MAX_INT64 = (1 << 63) - 1
 _ALIGNMENT_BYTES = 128
 _FLAG_CACHELINE_ELEMENTS = _ALIGNMENT_BYTES // 8  # 16 int64 elements = 128 bytes
 _STATE_ELEMENTS = 3  # [step, arrive, status]
@@ -43,6 +46,15 @@ _SUPPORTED_REDUCE_DTYPES: tuple[torch.dtype, ...] = (
 _SUPPORTED_AMD_ARCHITECTURES: tuple[str, ...] = ("gfx1200", "gfx1201", "gfx942")
 _LINUX_DEFAULT_TIMEOUT_NS = 2_000_000_000
 _WINDOWS_DEFAULT_TIMEOUT_NS = 250_000_000
+_WARMUP_LOCAL = threading.local()
+
+
+def _warmup_counts() -> dict[int, int]:
+    counts: dict[int, int] | None = getattr(_WARMUP_LOCAL, "counts", None)
+    if counts is None:
+        counts = {}
+        _WARMUP_LOCAL.counts = counts
+    return counts
 
 
 def _triton_has_collective_primitives() -> bool:
@@ -319,6 +331,14 @@ def collective_mailbox_specs(
     ) * _FLAG_CACHELINE_ELEMENTS
     flag_shape = (validated_num_slots, validated_world, flag_row_stride)
     flag_bytes_per_rank = validated_num_slots * validated_world * flag_row_stride * 8
+    if data_bytes_per_rank > _MAX_INT64:
+        raise ValueError(
+            f"data_bytes_per_rank ({data_bytes_per_rank}) exceeds int64 limit ({_MAX_INT64})"
+        )
+    if flag_bytes_per_rank > _MAX_INT64:
+        raise ValueError(
+            f"flag_bytes_per_rank ({flag_bytes_per_rank}) exceeds int64 limit ({_MAX_INT64})"
+        )
 
     return CollectiveMailboxSpecs(
         world_size=validated_world,
@@ -348,8 +368,10 @@ class CollectiveMailbox:
       virtual address reachable from ``device``, sized per ``specs``.
     - All per-rank flag buffers and ``state`` are zero-initialized before the first call.
     - All ranks in a group invoke matching collectives in the same stream order.
-    - For multi-GPU or Windows WDDM execution, call :meth:`warmup` on every rank followed
-      by a host barrier before the first live collective so cold Triton JIT compilation
+    - For multi-GPU or Windows WDDM execution, call :meth:`warmup` (and wrap any
+      representative fused ``all_reduce`` / mailbox ``prepare_input`` /
+      ``linear_projections`` calls in :meth:`warmup_only`) on every rank followed by
+      a host barrier before the first live collective so cold Triton JIT compilation
       cannot cause a faster peer to expire ``timeout_ns``.
     - Once ``status`` latches nonzero (peer timeout), the mailbox is permanently poisoned:
       never clear ``status`` alone—recreate or zero all of ``state`` and every rank's
@@ -435,7 +457,9 @@ class CollectiveMailbox:
         if timeout_ns is None:
             resolved_timeout_ns = capabilities.default_timeout_ns
         else:
-            resolved_timeout_ns = _require_int(timeout_ns, name="timeout_ns", minimum=0)
+            resolved_timeout_ns = _require_int(
+                timeout_ns, name="timeout_ns", minimum=0, maximum=_MAX_INT64
+            )
 
         self._rank = validated_rank
         self._device = resolved_device
@@ -492,6 +516,48 @@ class CollectiveMailbox:
     def capabilities(self) -> CollectiveCapabilities:
         return self._capabilities
 
+    def _is_warmup_only(self) -> bool:
+        counts: dict[int, int] | None = getattr(_WARMUP_LOCAL, "counts", None)
+        return bool(counts and counts.get(id(self), 0) > 0)
+
+    def _is_fake_or_meta(self) -> bool:
+        return (
+            self._device.type == "meta"
+            or isinstance(self._state, FakeTensor)
+            or isinstance(self._data_ptrs, FakeTensor)
+            or isinstance(self._flag_ptrs, FakeTensor)
+        )
+
+    @contextmanager
+    def warmup_only(self) -> Iterator[None]:
+        """Compile and load collective modules invoked with this mailbox without launching.
+
+        While active on the current thread, collective operators using this mailbox
+        (:func:`all_reduce` including fused residual/RMSNorm epilogues,
+        :func:`reduce_scatter`, :func:`all_gather`, :func:`barrier`, and mailbox-backed
+        :func:`~piper_kernels.prepare_input` /
+        :func:`~piper_kernels.linear_projections`) validate inputs, select the exact
+        live Triton specialization, and compile/load the device module without launching
+        GPU kernels, waiting on peers, or mutating caller-owned outputs, ``residual``,
+        ``norm_out``, or mailbox state.
+
+        Call :meth:`warmup` for the closed set of plain collective modules, and wrap
+        representative fused ``all_reduce`` / mailbox ``prepare_input`` /
+        ``linear_projections`` calls in ``with mailbox.warmup_only():`` on every rank
+        followed by a host barrier before the first live collective.
+        """
+        counts = _warmup_counts()
+        key = id(self)
+        counts[key] = counts.get(key, 0) + 1
+        try:
+            yield
+        finally:
+            remaining = counts[key] - 1
+            if remaining > 0:
+                counts[key] = remaining
+            else:
+                del counts[key]
+
     def warmup(
         self,
         ops: Sequence[CollectiveOp] | Literal["all"] = "all",
@@ -499,12 +565,16 @@ class CollectiveMailbox:
         dtypes: Sequence[torch.dtype] = (torch.bfloat16,),
         include_unaligned: bool = False,
     ) -> None:
-        """Precompile and load all reachable collective GPU modules for this mailbox.
+        """Precompile and load all reachable plain collective GPU modules for this mailbox.
 
-        Compiles and loads the closed set of rank-agnostic, shape-invariant Triton
-        modules into ``self.device`` without launching kernels or mutating mailbox
-        buffers. Call on every rank followed by a host barrier before the first live
-        collective to prevent cold Triton JIT skew from tripping ``timeout_ns``.
+        Compiles and loads the closed set of rank-agnostic, shape-invariant chunked
+        collective and barrier Triton modules into ``self.device`` without launching
+        kernels or mutating mailbox buffers. For fused ``all_reduce`` epilogues
+        (``residual`` / ``norm_*``) or mailbox-backed :func:`~piper_kernels.prepare_input`
+        / :func:`~piper_kernels.linear_projections`, also precompile representative
+        decode calls inside :meth:`warmup_only`. Call on every rank followed by a host
+        barrier before the first live collective to prevent cold Triton JIT skew from
+        tripping ``timeout_ns``.
 
         Args:
             ops: ``"all"`` or a sequence of collective names in
@@ -547,12 +617,7 @@ class CollectiveMailbox:
             if dtype not in validated_dtypes:
                 validated_dtypes.append(dtype)
 
-        if (
-            self._device.type == "meta"
-            or isinstance(self._state, FakeTensor)
-            or isinstance(self._data_ptrs, FakeTensor)
-            or isinstance(self._flag_ptrs, FakeTensor)
-        ):
+        if self._is_fake_or_meta():
             return
 
         warmup_mailbox_kernels(

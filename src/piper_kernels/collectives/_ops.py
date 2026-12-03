@@ -11,7 +11,7 @@ from torch._subclasses.fake_tensor import FakeTensor
 
 from piper_kernels._validation import validate_finite_float
 
-from ._mailbox import CollectiveMailbox, _require_int
+from ._mailbox import _MAX_INT64, CollectiveMailbox, _require_int
 from ._triton import (
     can_fuse_all_reduce_rows,
     launch_all_gather,
@@ -36,7 +36,7 @@ def _validate_mailbox(mailbox: object) -> CollectiveMailbox:
 def _resolve_timeout_ns(mailbox: CollectiveMailbox, timeout_ns: int | None) -> int:
     if timeout_ns is None:
         return mailbox.timeout_ns
-    return _require_int(timeout_ns, name="timeout_ns", minimum=0)
+    return _require_int(timeout_ns, name="timeout_ns", minimum=0, maximum=_MAX_INT64)
 
 
 def _normalize_dim(dim: object, ndim: int) -> int:
@@ -396,6 +396,7 @@ def _all_reduce_epilogue_fallback(
     epilogue: _AllReduceEpilogue,
     *,
     timeout_ns: int,
+    warmup_only: bool = False,
 ) -> torch.Tensor:
     # Reduce into a fresh buffer so residual/input aliasing is never clobbered before adding.
     reduced = torch.empty_like(inp)
@@ -413,7 +414,10 @@ def _all_reduce_epilogue_fallback(
         max_blocks=mb.specs.max_blocks,
         is_p2p_push=mb.transport == "p2p_push",
         timeout_ns=timeout_ns,
+        warmup_only=warmup_only,
     )
+    if warmup_only:
+        return out_tensor if out_tensor is not None else reduced
     if epilogue.has_rms_norm:
         from piper_kernels.ops._recurrent import _ops as recurrent_ops  # noqa: PLC0415
 
@@ -443,6 +447,22 @@ def _all_reduce_epilogue_fallback(
             out_tensor.copy_(updated)
         return out_tensor
     return updated
+
+
+def _prepare_fused_gate_2d(
+    gate: torch.Tensor | None,
+    rows: int,
+    hidden_dim: int,
+    *,
+    warmup_only: bool,
+) -> torch.Tensor | None:
+    if gate is None:
+        return None
+    if _can_view_2d_unit_last(gate):
+        return _as_2d_view(gate, rows, hidden_dim)
+    if warmup_only:
+        return torch.empty((rows, hidden_dim), dtype=gate.dtype, device=gate.device)
+    return _as_2d_view(gate.contiguous(), rows, hidden_dim)
 
 
 def all_reduce(
@@ -518,6 +538,10 @@ def all_reduce(
     if inp.numel() == 0:
         return out_tensor if out_tensor is not None else torch.empty_like(inp)
 
+    warmup_only = mb._is_warmup_only()
+    if warmup_only and (mb._is_fake_or_meta() or isinstance(inp, FakeTensor)):
+        return out_tensor if out_tensor is not None else torch.empty_like(inp)
+
     if epilogue is None:
         result = out_tensor if out_tensor is not None else torch.empty_like(inp)
         launch_all_reduce(
@@ -534,8 +558,9 @@ def all_reduce(
             max_blocks=mb.specs.max_blocks,
             is_p2p_push=mb.transport == "p2p_push",
             timeout_ns=resolved_timeout,
+            warmup_only=warmup_only,
         )
-        if out_tensor is not None:
+        if out_tensor is not None and not warmup_only:
             torch.autograd.graph.increment_version(result)
         return result
 
@@ -549,14 +574,9 @@ def all_reduce(
         max_blocks=mb.specs.max_blocks,
     ):
         result = out_tensor if out_tensor is not None else torch.empty_like(inp)
-        gate_2d: torch.Tensor | None = None
-        if epilogue.norm_gate is not None:
-            gate_src = (
-                epilogue.norm_gate
-                if _can_view_2d_unit_last(epilogue.norm_gate)
-                else epilogue.norm_gate.contiguous()
-            )
-            gate_2d = _as_2d_view(gate_src, rows, hidden_dim)
+        gate_2d = _prepare_fused_gate_2d(
+            epilogue.norm_gate, rows, hidden_dim, warmup_only=warmup_only
+        )
         launch_all_reduce_fused_rows(
             _as_2d_view(inp, rows, hidden_dim),
             _as_2d_view(result, rows, hidden_dim),
@@ -582,11 +602,13 @@ def all_reduce(
             flag_row_stride=mb.specs.flag_row_stride,
             is_p2p_push=mb.transport == "p2p_push",
             timeout_ns=resolved_timeout,
+            warmup_only=warmup_only,
         )
-        if epilogue.residual is not None:
-            torch.autograd.graph.increment_version(epilogue.residual)
-        if out_tensor is not None and not epilogue.out_is_residual:
-            torch.autograd.graph.increment_version(result)
+        if not warmup_only:
+            if epilogue.residual is not None:
+                torch.autograd.graph.increment_version(epilogue.residual)
+            if out_tensor is not None and not epilogue.out_is_residual:
+                torch.autograd.graph.increment_version(result)
         return result
 
     return _all_reduce_epilogue_fallback(
@@ -595,6 +617,7 @@ def all_reduce(
         mb,
         epilogue,
         timeout_ns=resolved_timeout,
+        warmup_only=warmup_only,
     )
 
 
@@ -663,6 +686,10 @@ def reduce_scatter(
     if result.numel() == 0:
         return result
 
+    warmup_only = mb._is_warmup_only()
+    if warmup_only and (mb._is_fake_or_meta() or isinstance(inp, FakeTensor)):
+        return result
+
     launch_reduce_scatter(
         inp,
         result,
@@ -679,8 +706,9 @@ def reduce_scatter(
         max_blocks=mb.specs.max_blocks,
         is_p2p_push=mb.transport == "p2p_push",
         timeout_ns=resolved_timeout,
+        warmup_only=warmup_only,
     )
-    if out is not None:
+    if out is not None and not warmup_only:
         torch.autograd.graph.increment_version(result)
     return result
 
@@ -745,6 +773,10 @@ def all_gather(
     if inp.numel() == 0:
         return result
 
+    warmup_only = mb._is_warmup_only()
+    if warmup_only and (mb._is_fake_or_meta() or isinstance(inp, FakeTensor)):
+        return result
+
     launch_all_gather(
         inp,
         result,
@@ -762,8 +794,9 @@ def all_gather(
         max_blocks=mb.specs.max_blocks,
         is_p2p_push=mb.transport == "p2p_push",
         timeout_ns=resolved_timeout,
+        warmup_only=warmup_only,
     )
-    if out is not None:
+    if out is not None and not warmup_only:
         torch.autograd.graph.increment_version(result)
     return result
 
@@ -780,6 +813,9 @@ def barrier(
     """
     mb = _validate_mailbox(mailbox)
     resolved_timeout = _resolve_timeout_ns(mb, timeout_ns)
+    warmup_only = mb._is_warmup_only()
+    if warmup_only and mb._is_fake_or_meta():
+        return
 
     launch_barrier(
         mb.flag_ptrs,
@@ -791,4 +827,5 @@ def barrier(
         flag_row_stride=mb.specs.flag_row_stride,
         is_p2p_push=mb.transport == "p2p_push",
         timeout_ns=resolved_timeout,
+        warmup_only=warmup_only,
     )

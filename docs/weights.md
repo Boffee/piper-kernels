@@ -498,6 +498,8 @@ q, k, v = linear_projections(x, [(w_q, b_q), (w_k, b_k), (w_v, b_v)])
   INT8 quantization) into one 1-CTA-per-row kernel with transparent two-kernel fallback (`all_reduce`
   + fused norm/rotate/quantize) for wider/prefill shapes. Heterogeneous `linear_projections` apply
   the collective, residual update, and RMSNorm once up front so `residual` is never double-added.
+  Precompile mailbox-backed decode calls before the startup host barrier with
+  `with mailbox.warmup_only():`.
 - On NVIDIA SM80+ and AMD RDNA4 (`gfx1200`/`gfx1201`), `ConvRotTrellisTensor` and aligned
   ConvRot Trellis `MoEWeights` prepare the exact same dynamic rotated INT8 `(int8, float32)`
   snapshot (`format="convrot_int8"`) as dynamic `ConvRotInt8Tensor` / ConvRot INT8 `MoEWeights`

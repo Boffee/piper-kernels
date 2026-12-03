@@ -281,7 +281,7 @@ def test_all_reduce_fused_rows_kernel_compiles_zero_spills(
         "rank": "i32",
         "rows": "i32",
         "row_units": "i32",
-        "slot_units": "i32",
+        "slot_units": "i64",
         "row_slot_units": "i32",
         "flag_row_stride": "i32",
         "sr_row": "i64",
@@ -1168,6 +1168,35 @@ def _assert_fused_chain_outputs(
         torch.testing.assert_close(outputs["y2"][r].cpu(), exp_y2, rtol=2e-2, atol=2e-2)
 
 
+def _precompile_fused_chain_for_rank(
+    mailbox: CollectiveMailbox,
+    *,
+    ar_pair: tuple[torch.Tensor, torch.Tensor],
+    prep_pair: tuple[torch.Tensor, torch.Tensor],
+    nw: torch.Tensor,
+    weights: tuple[ConvRotInt8Tensor, ConvRotInt8Tensor],
+    out_pair: tuple[torch.Tensor, torch.Tensor],
+) -> None:
+    ar_in, ar_res = ar_pair
+    prep_in, prep_res = prep_pair
+    w1, w2 = weights
+    out_ar, out_router = out_pair
+    with torch.cuda.device(mailbox.device), mailbox.warmup_only(), torch.inference_mode():
+        all_reduce(ar_in, mailbox, out=out_ar, residual=ar_res, norm_weight=nw, norm_eps=1e-5)
+        prepare_input(
+            prep_in,
+            w1,
+            residual=prep_res,
+            norm_weight=nw,
+            norm_eps=1e-5,
+            norm_out=out_router,
+            mailbox=mailbox,
+        )
+        linear_projections(
+            out_ar, [w1, w2], residual=prep_res, norm_weight=nw, norm_eps=1e-5, mailbox=mailbox
+        )
+
+
 @pytest.mark.gpu
 @REQUIRES_MULTI_GPU
 @pytest.mark.parametrize("transport", ["p2p_push", "host_mapped"])
@@ -1228,6 +1257,16 @@ def test_fused_all_reduce_and_prepare_two_physical_gpus_and_graph_replay(
                 mailbox=mailboxes[r],
             )
             outputs["y2"][r].copy_(y2)
+
+        for r in range(2):
+            _precompile_fused_chain_for_rank(
+                mailboxes[r],
+                ar_pair=(ar_in[r], ar_res[r]),
+                prep_pair=(prep_in[r], prep_res[r]),
+                nw=nws[r],
+                weights=(w1s[r], w2s[r]),
+                out_pair=(outputs["ar"][r], outputs["router"][r]),
+            )
 
         def _warmup(r: int) -> None:
             with torch.cuda.device(devs[r]), torch.cuda.stream(streams[r]), torch.inference_mode():

@@ -2559,7 +2559,7 @@ def test_all_reduce_rms_norm_rotate_quantize_kernel_compiles_zero_spills(
         "rank": "i32",
         "rows": "i32",
         "row_units": "i32",
-        "slot_units": "i32",
+        "slot_units": "i64",
         "row_slot_units": "i32",
         "flag_row_stride": "i32",
         "sr_row": "i64",

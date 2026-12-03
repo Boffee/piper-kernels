@@ -1106,7 +1106,7 @@ def all_reduce_rms_norm_rotate_quantize_rows_kernel(
     rank: tl.int32,
     rows: tl.int32,
     row_units: tl.int32,
-    slot_units: tl.int32,
+    slot_units: tl.int64,
     row_slot_units: tl.int32,
     flag_row_stride: tl.int32,
     sr_row: tl.int64,
@@ -1353,6 +1353,7 @@ def all_reduce_rms_norm_rotate_quantize_input(
     norm_out_2d: torch.Tensor | None = None,
     input_scale: torch.Tensor | None = None,
     target: AcceleratorTarget | None = None,
+    warmup_only: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Launch 1-CTA/row fused ``all_reduce (+ residual) (+ rms_norm) + ConvRot + INT8``."""
     resolved = AcceleratorTarget.from_device(input_2d.device) if target is None else target
@@ -1449,6 +1450,7 @@ def all_reduce_rms_norm_rotate_quantize_input(
             "reciprocal_scale": resolved.is_amd_hip,
         },
         num_warps=num_warps,
+        warmup_only=warmup_only,
     )
     return q_out, scale_out
 

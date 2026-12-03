@@ -1213,9 +1213,9 @@ def chunked_collective_kernel(
     rank: tl.int32,
     total_units: tl.int64,
     inner_elems: tl.int64,
-    slot_units: tl.int32,
-    chunk_cap_units: tl.int32,
-    num_chunks: tl.int32,
+    slot_units: tl.int64,
+    chunk_cap_units: tl.int64,
+    num_chunks: tl.int64,
     num_blocks: tl.int32,
     flag_row_stride: tl.int32,
     timeout_ns: tl.int64,
@@ -1460,7 +1460,7 @@ def all_reduce_fused_rows_kernel(
     rank: tl.int32,
     rows: tl.int32,
     row_units: tl.int32,
-    slot_units: tl.int32,
+    slot_units: tl.int64,
     row_slot_units: tl.int32,
     flag_row_stride: tl.int32,
     sr_row: tl.int64,
@@ -1660,6 +1660,7 @@ def launch_all_reduce(
     max_blocks: int,
     is_p2p_push: bool,
     timeout_ns: int,
+    warmup_only: bool = False,
 ) -> None:
     """Launch ``chunked_collective_kernel`` (all-reduce) with 128-bit vector scheduling."""
     n_elems = inp.numel()
@@ -1712,6 +1713,7 @@ def launch_all_reduce(
             is_single_tile=is_single_tile,
         ),
         num_warps=4,
+        warmup_only=warmup_only,
     )
 
 
@@ -1737,6 +1739,7 @@ def launch_all_reduce_fused_rows(
     flag_row_stride: int,
     is_p2p_push: bool,
     timeout_ns: int,
+    warmup_only: bool = False,
 ) -> None:
     """Launch ``all_reduce_fused_rows_kernel`` (1 CTA/row) on ``inp_2d.device``."""
     rows, row_width = inp_2d.shape
@@ -1809,6 +1812,7 @@ def launch_all_reduce_fused_rows(
             "store_out": store_out,
         },
         num_warps=num_warps,
+        warmup_only=warmup_only,
     )
 
 
@@ -1829,6 +1833,7 @@ def launch_reduce_scatter(
     max_blocks: int,
     is_p2p_push: bool,
     timeout_ns: int,
+    warmup_only: bool = False,
 ) -> None:
     """Launch ``chunked_collective_kernel`` (reduce-scatter) on ``inp.device``."""
     shard_elems = result.numel()
@@ -1885,6 +1890,7 @@ def launch_reduce_scatter(
             is_outer_1=is_outer_1,
         ),
         num_warps=4,
+        warmup_only=warmup_only,
     )
 
 
@@ -1932,6 +1938,7 @@ def launch_all_gather(
     max_blocks: int,
     is_p2p_push: bool,
     timeout_ns: int,
+    warmup_only: bool = False,
 ) -> None:
     """Launch ``chunked_collective_kernel`` (all-gather) over ``int32`` or ``uint8`` views."""
     inp_u8 = _as_flat_u8(inp)
@@ -1998,6 +2005,7 @@ def launch_all_gather(
             is_outer_1=is_outer_1,
         ),
         num_warps=4,
+        warmup_only=warmup_only,
     )
 
 
@@ -2012,6 +2020,7 @@ def launch_barrier(
     flag_row_stride: int,
     is_p2p_push: bool,
     timeout_ns: int,
+    warmup_only: bool = False,
 ) -> None:
     """Launch ``barrier_kernel`` on ``device``."""
     _launch_kernel(
@@ -2025,6 +2034,7 @@ def launch_barrier(
             "is_p2p_push": is_p2p_push,
         },
         num_warps=1,
+        warmup_only=warmup_only,
     )
 
 
@@ -2080,7 +2090,7 @@ def warmup_mailbox_kernels(
     dtypes: Sequence[torch.dtype],
     include_unaligned: bool,
 ) -> None:
-    """Precompile and load all reachable collective Triton modules for a mailbox.
+    """Precompile and load all reachable plain collective Triton modules for a mailbox.
 
     Compiles using Triton ``MockTensor`` dtypes and initializes device module handles
     without allocating dummy GPU buffers, launching kernels, or mutating mailbox state.

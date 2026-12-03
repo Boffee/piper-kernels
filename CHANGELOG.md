@@ -10,7 +10,7 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 - `piper_kernels.collectives`: added pure-Triton GPU-driven low-latency single-node
   collectives (`all_reduce`, `reduce_scatter`, `all_gather`, `barrier`), symmetric
   mailbox specs and validated per-rank handle (`collective_mailbox_specs`,
-  `CollectiveMailbox` with `.warmup(...)` precompilation), and runtime capability probing
+  `CollectiveMailbox` with `.warmup(...)` and `.warmup_only()` precompilation), and runtime capability probing
   (`collective_capabilities`) without adding custom operators or runtime FFI. Supports
   canonical rank-order FP32-accumulated SUM reductions (`fp16`/`bf16`/`fp32`) and
   byte-level `all_gather` (arbitrary non-complex strided dtypes with element sizes 1–8
