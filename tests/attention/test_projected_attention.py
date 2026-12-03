@@ -726,15 +726,24 @@ def test_validation_quantized_autograd_and_mutation_safety_cpu() -> None:
 
 
 def test_windowed_dense_fp64_and_fully_masked_autograd_cpu() -> None:
-    # 1) Preserve FP64 range/precision in windowed dense attention (1e40 overflows FP32).
-    x64 = torch.full((1, 1, 8), 1e40, dtype=torch.float64)
-    zeros = torch.zeros((8, 8), dtype=torch.float64)
-    eye = torch.eye(8, dtype=torch.float64)
-    y64 = projected_attention(
-        x64, zeros, zeros, eye, eye, head_dim=8, window_left=0, window_right=0
-    )
-    assert torch.isfinite(y64).all()
-    torch.testing.assert_close(y64, x64, rtol=1e-12, atol=0.0)
+    # 1) Preserve FP64 range/precision in windowed dense attention & head slicing (1e40 > FP32 max).
+    x64 = torch.full((1, 1, 16), 1e40, dtype=torch.float64)
+    zeros = torch.zeros((16, 16), dtype=torch.float64)
+    eye = torch.eye(16, dtype=torch.float64)
+    for slices in (1, 2):
+        y64 = projected_attention(
+            x64,
+            zeros,
+            zeros,
+            eye,
+            eye,
+            head_dim=8,
+            window_left=0,
+            window_right=0,
+            head_slices=slices,
+        )
+        assert torch.isfinite(y64).all()
+        torch.testing.assert_close(y64, x64, rtol=1e-12, atol=0.0)
 
     # 2) Fully masked query rows in windowed cross-attention must not yield NaN gradients.
     torch.manual_seed(89)
@@ -1540,3 +1549,79 @@ def test_gpu_convrot_int8_noncontiguous_residual_and_sparse_out_mutation_safety(
         assert torch.equal(
             out_sentinel, torch.full((b, s, dim), 9.0, device="cuda", dtype=torch.bfloat16)
         )
+
+
+@_gpu
+@pytest.mark.gpu
+def test_gpu_fp32_broadcast_gate_no_narrowing_and_general_sparse_head_slice_budgets() -> None:
+    torch.manual_seed(431)
+    # 1) FP32 broadcast residual_gate > FP16 max (65504) on FP16 ConvRot INT8 fast path must stay
+    # finite (no FP32 -> FP16 narrowing).
+    b, s, dim, head_dim = 1, 128, 256, 64
+    x16 = torch.zeros(b, s, dim, device="cuda", dtype=torch.float16)
+    qw_hp, kw_hp, vw_hp, ow_hp, _, _, _, _ = _make_dense_weights(
+        dim, 4, 4, head_dim, dim, device="cuda", dtype=torch.float16, seed=433
+    )
+    qw, kw, vw, ow = (_quantize_int8(w) for w in (qw_hp, kw_hp, vw_hp, ow_hp))
+    qn = torch.ones(head_dim, device="cuda", dtype=torch.float16)
+    kn = torch.ones(head_dim, device="cuda", dtype=torch.float16)
+    cos, sin = _make_rope(s, head_dim, device="cuda")
+    res16 = torch.full((b, s, dim), 2.0, device="cuda", dtype=torch.float16)
+    gate32 = torch.full((dim,), 100000.0, device="cuda", dtype=torch.float32)
+    with torch.no_grad():
+        got16 = projected_attention(
+            x16,
+            qw,
+            kw,
+            vw,
+            ow,
+            head_dim=head_dim,
+            q_norm_weight=qn,
+            k_norm_weight=kn,
+            cos=cos,
+            sin=sin,
+            residual=res16,
+            residual_gate=gate32,
+        )
+    assert torch.isfinite(got16).all()
+    torch.testing.assert_close(got16, res16, rtol=0.0, atol=0.0)
+
+    # 2) General-path sparse head_slices=2 must preserve globally resolved budgets [2, 2, 1, 1]
+    # rather than re-rounding per slice to [2, 1, 2, 1].
+    s_sp = 192
+    x_sp = torch.randn(1, s_sp, dim, device="cuda", dtype=torch.bfloat16) * 0.5
+    qw_d, kw_d, vw_d, ow_d, _, _, _, _ = _make_dense_weights(
+        dim, 4, 4, head_dim, dim, device="cuda", dtype=torch.bfloat16, seed=437
+    )
+    sparse = SparsePiperAttention([0.5, 0.5, 0.5, 0.5], routing="minmax")
+    cos_sp, sin_sp = _make_rope(s_sp, head_dim, device="cuda")
+    with torch.no_grad():
+        unsliced = projected_attention(
+            x_sp,
+            qw_d,
+            kw_d,
+            vw_d,
+            ow_d,
+            head_dim=head_dim,
+            qk_norm=True,
+            cos=cos_sp,
+            sin=sin_sp,
+            sparse=sparse,
+            sparse_key_blocks=3,
+            head_slices=1,
+        )
+        sliced = projected_attention(
+            x_sp,
+            qw_d,
+            kw_d,
+            vw_d,
+            ow_d,
+            head_dim=head_dim,
+            qk_norm=True,
+            cos=cos_sp,
+            sin=sin_sp,
+            sparse=sparse,
+            sparse_key_blocks=3,
+            head_slices=2,
+        )
+    torch.testing.assert_close(sliced, unsliced, rtol=1e-2, atol=1e-2)

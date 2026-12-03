@@ -1030,6 +1030,31 @@ def _run_general_single_slice(
     return _linear_op(merged, weights.o, weights.o_bias)
 
 
+def _ratios_for_exact_budgets(
+    budgets: tuple[int, ...],
+    key_blocks: int,
+) -> tuple[float, ...]:
+    """Build fixed-point ratios whose ``SparsePiperAttention`` rounding reproduces ``budgets``."""
+    scale = 1_000_000
+    units = [(b * scale + key_blocks - 1) // key_blocks for b in budgets]
+    overshoot = sum(u * key_blocks - b * scale for u, b in zip(units, budgets, strict=True))
+    if overshoot >= scale // 2:
+        for i, b in enumerate(budgets):
+            if overshoot < scale // 2:
+                break
+            if b == 1 and units[i] > 1:
+                step = min(units[i] - 1, overshoot // key_blocks)
+                units[i] -= step
+                overshoot -= step * key_blocks
+        for i, b in enumerate(budgets):
+            if overshoot < scale // 2:
+                break
+            if b > 1 and (units[i] * key_blocks) > b * scale:
+                units[i] -= 1
+                overshoot -= key_blocks
+    return tuple(u / scale for u in units)
+
+
 def _run_general_projected_attention(input: torch.Tensor, plan: _AttentionPlan) -> torch.Tensor:  # noqa: A002
     if plan.head_slices == 1:
         proj = _run_general_single_slice(
@@ -1052,6 +1077,12 @@ def _run_general_projected_attention(input: torch.Tensor, plan: _AttentionPlan) 
         kv_slice_heads = plan.kv_heads // slices
         q_slice_rows = q_slice_heads * plan.head_dim
         kv_slice_rows = kv_slice_heads * plan.head_dim
+        global_budgets = (
+            None
+            if sp.module is None or sp.key_blocks is None
+            else sp.module.resolve_head_keep_blocks(sp.key_blocks)
+        )
+        accum_dtype = torch.float32 if input.dtype in _ACTIVATION_DTYPES else input.dtype
         accum: torch.Tensor | None = None
         for idx in range(slices):
             qs0, qs1 = idx * q_slice_rows, (idx + 1) * q_slice_rows
@@ -1072,7 +1103,13 @@ def _run_general_projected_attention(input: torch.Tensor, plan: _AttentionPlan) 
                     None
                     if sp.module is None
                     else SparsePiperAttention(
-                        sp.module.head_keep_ratios[h0:h1], routing=sp.module.routing
+                        _ratios_for_exact_budgets(
+                            global_budgets[h0:h1],
+                            cast(int, sp.key_blocks),
+                        )
+                        if global_budgets is not None
+                        else sp.module.head_keep_ratios[h0:h1],
+                        routing=sp.module.routing,
                     )
                 ),
                 key_blocks=sp.key_blocks,
@@ -1100,7 +1137,8 @@ def _run_general_projected_attention(input: torch.Tensor, plan: _AttentionPlan) 
                 q_heads=q_slice_heads,
                 kv_heads=kv_slice_heads,
             )
-            accum = part.float() if accum is None else accum + part.float()
+            part_accum = part.to(dtype=accum_dtype)
+            accum = part_accum if accum is None else accum + part_accum
         assert accum is not None
         proj = accum.to(dtype=input.dtype)
 

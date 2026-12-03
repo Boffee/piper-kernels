@@ -51,19 +51,30 @@ class _FastInputs:
 
 def _can_use_fused_residual(plan: _AttentionPlan) -> bool:
     res = plan.residual
-    if res.residual is None or res.out_aliases_operand:
+    if (
+        res.residual is None
+        or res.out_aliases_operand
+        or (res.out is not None and not res.out.is_contiguous())
+    ):
         return False
-    if res.out is not None and not res.out.is_contiguous():
+    if res.gate is None:
+        return True
+    if res.gate.dtype is not res.residual.dtype:
         return False
-    if res.gate is None or res.gate_indices is not None:
+    if res.gate_indices is not None:
         return True
     shape = tuple(res.gate.shape)
     out_features = plan.out_features
     if shape in ((out_features,), (1, out_features), (1, 1, out_features)):
         return res.gate.stride(-1) == 1
-    if shape in ((plan.batch, 1, out_features), (plan.batch, plan.seq_q, out_features)):
-        return res.gate.is_contiguous()
-    return False
+    return (
+        shape
+        in (
+            (plan.batch, 1, out_features),
+            (plan.batch, plan.seq_q, out_features),
+        )
+        and res.gate.is_contiguous()
+    )
 
 
 def _build_fused_residual(
@@ -88,14 +99,14 @@ def _build_fused_residual(
         )
     shape = tuple(res.gate.shape)
     if shape in ((out_features,), (1, out_features), (1, 1, out_features)):
-        gate = res.gate.to(dtype=target.dtype).reshape(1, out_features)
+        gate = res.gate.reshape(1, out_features)
         indices = torch.zeros((rows,), dtype=torch.int32, device=target.device)
     elif shape == (plan.batch, 1, out_features):
-        gate = res.gate.to(dtype=target.dtype).reshape(cast(int, plan.batch), out_features)
+        gate = res.gate.reshape(cast(int, plan.batch), out_features)
         indices = torch.arange(cast(int, plan.batch), dtype=torch.int32, device=target.device)
         indices = indices.repeat_interleave(cast(int, plan.seq_q))
     else:
-        gate = res.gate.to(dtype=target.dtype).reshape(rows, out_features)
+        gate = res.gate.reshape(rows, out_features)
         indices = torch.arange(rows, dtype=torch.int32, device=target.device)
     return ResidualAdd(base=target, gate=gate, gate_indices=indices, python_indexing=False)
 
