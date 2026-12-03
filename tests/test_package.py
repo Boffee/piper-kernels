@@ -562,6 +562,29 @@ def test_removed_nvfp4_modules_and_ops_are_absent() -> None:
         assert not hasattr(torch.ops.piper_kernels, op_name)
 
 
+def test_collectives_package_exports_and_lazy_triton_import() -> None:
+    script = """
+    import sys
+
+    import piper_kernels.collectives as collectives
+
+    assert collectives.__all__ == [
+        "CollectiveCapabilities",
+        "CollectiveMailbox",
+        "CollectiveMailboxSpecs",
+        "CollectiveTransport",
+        "all_reduce",
+        "barrier",
+        "collective_capabilities",
+        "collective_mailbox_specs",
+    ]
+    for name in collectives.__all__:
+        assert hasattr(collectives, name)
+    assert "piper_kernels.collectives.triton" not in sys.modules
+    """
+    subprocess.run([sys.executable, "-c", textwrap.dedent(script)], check=True)
+
+
 def test_conv3d_public_exports_and_removed_h3_specializations() -> None:
     assert piper_kernels.conv3d.__all__ == [
         "SpatialPaddingMode",

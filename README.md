@@ -35,8 +35,9 @@ and storage-only GGUF) and requires Triton unconditionally:
 
 Quantized compute operators (`attention`, `linear`, `ffn`, `moe`, `conv3d`,
 in-place weight updates, `freeze_kv_chunks_`, `piper_attention_decode`,
-`residual_add_`) and Triton recurrent kernels (`causal_conv1d`,
-`gated_delta_net`, `rms_norm`, `softplus_decay_gates`) require a supported CUDA
+`residual_add_`), Triton recurrent kernels (`causal_conv1d`,
+`gated_delta_net`, `rms_norm`, `softplus_decay_gates`), and GPU-driven Triton
+collectives (`piper_kernels.collectives`) require a supported CUDA
 or ROCm GPU and raise `ValueError` on CPU or unsupported GPUs before mutating
 caller-owned outputs, KV pools, or state. CPU support is retained for weight
 construction/storage/offload (`from_hp`, `from_quantized`, `from_storage`,
