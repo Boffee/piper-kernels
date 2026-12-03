@@ -109,6 +109,22 @@ def _prepare_residual_target(residual: torch.Tensor, out: torch.Tensor | None) -
     return out
 
 
+def _resolve_fused_residual(
+    input: torch.Tensor,  # noqa: A002
+    plan: _AttentionPlan,
+) -> tuple[torch.Tensor, ResidualAdd]:
+    assert plan.residual.residual is not None
+    if plan.residual.out is None:
+        target = plan.residual.residual.clone(memory_format=torch.contiguous_format)
+        fused_res = _build_fused_residual(target, plan)
+        validate_residual_add(input, fused_res, plan.out_features)
+        return target, fused_res
+    fused_res = _build_fused_residual(plan.residual.out, plan)
+    validate_residual_add(input, fused_res, plan.out_features)
+    target = _prepare_residual_target(plan.residual.residual, plan.residual.out)
+    return target, fused_res
+
+
 def _resolve_chunk_rows(chunk_rows: int | None, alignment: int) -> int:
     if chunk_rows is None:
         return _DEFAULT_CHUNK_ROWS
@@ -350,19 +366,7 @@ def try_run_dense(input: torch.Tensor, plan: _AttentionPlan) -> torch.Tensor | N
     resolved_chunk_rows = _resolve_chunk_rows(plan.chunk_rows, 128)
 
     if _can_use_fused_residual(plan):
-        assert plan.residual.residual is not None
-        preview_target = (
-            plan.residual.out if plan.residual.out is not None else plan.residual.residual
-        )
-        fused_res = _build_fused_residual(preview_target, plan)
-        validate_residual_add(input, fused_res, plan.out_features)
-        target = _prepare_residual_target(plan.residual.residual, plan.residual.out)
-        fused_res = ResidualAdd(
-            base=target,
-            gate=fused_res.gate,
-            gate_indices=fused_res.gate_indices,
-            python_indexing=fused_res.python_indexing,
-        )
+        target, fused_res = _resolve_fused_residual(input, plan)
         return _run_dense_slices(
             plan,
             fast,
@@ -702,19 +706,7 @@ def try_run_sparse(input: torch.Tensor, plan: _AttentionPlan) -> torch.Tensor | 
     resolved_chunk_rows = _resolve_chunk_rows(plan.chunk_rows, 64)
 
     if _can_use_fused_residual(plan):
-        assert plan.residual.residual is not None
-        preview_target = (
-            plan.residual.out if plan.residual.out is not None else plan.residual.residual
-        )
-        fused_res = _build_fused_residual(preview_target, plan)
-        validate_residual_add(input, fused_res, plan.out_features)
-        target = _prepare_residual_target(plan.residual.residual, plan.residual.out)
-        fused_res = ResidualAdd(
-            base=target,
-            gate=fused_res.gate,
-            gate_indices=fused_res.gate_indices,
-            python_indexing=fused_res.python_indexing,
-        )
+        target, fused_res = _resolve_fused_residual(input, plan)
         return _run_sparse_slices(
             plan,
             fast,

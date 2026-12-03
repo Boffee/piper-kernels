@@ -625,31 +625,34 @@ def test_validation_error_contracts_cpu() -> None:
         projected_attention(
             x, qw, kw, vw, ow, head_dim=8, sparse=sparse, sparse_key_blocks=1, kv_input=x
         )
+    x_sp = torch.randn(1, 64, 128)
+    qw_sp, kw_sp, vw_sp, ow_sp, _, _, _, _ = _make_dense_weights(128, 2, 1, 64, 128, seed=72)
+    sparse2 = SparsePiperAttention([0.5] * 2)
     with pytest.raises(ValueError, match="equal query and KV head counts"):
         projected_attention(
-            x,
-            qw,
-            kw,
-            vw,
-            ow,
-            head_dim=8,
-            sparse=sparse,
+            x_sp,
+            qw_sp,
+            kw_sp,
+            vw_sp,
+            ow_sp,
+            head_dim=64,
+            sparse=sparse2,
             sparse_key_blocks=1,
-            coarse_gate=torch.zeros(2, 8, 4, 8),
+            coarse_gate=torch.zeros(1, 64, 2, 64),
             coarse_scale=0.1,
         )
     with pytest.raises(ValueError, match="at most one"):
         projected_attention(
-            x,
-            qw,
-            qw,
-            qw,
-            ow,
-            head_dim=8,
-            sparse=sparse,
+            x_sp,
+            qw_sp,
+            qw_sp,
+            qw_sp,
+            ow_sp,
+            head_dim=64,
+            sparse=sparse2,
             sparse_key_blocks=1,
-            coarse_gate=torch.zeros(2, 8, 4, 8),
-            coarse_gate_weight=qw,
+            coarse_gate=torch.zeros(1, 64, 2, 64),
+            coarse_gate_weight=qw_sp,
             coarse_scale=0.1,
         )
     with pytest.raises(ValueError, match="residual_gate"):
@@ -661,7 +664,9 @@ def test_validation_error_contracts_cpu() -> None:
 def test_validation_quantized_autograd_and_mutation_safety_cpu() -> None:
     x = torch.randn(2, 8, 32)
     qw, kw, vw, ow, _, _, _, _ = _make_dense_weights(32, 4, 2, 8, 32, seed=71)
-    sparse = SparsePiperAttention([0.5] * 4)
+    x_sp = torch.randn(1, 64, 128)
+    qw_sp, kw_sp, vw_sp, ow_sp, _, _, _, _ = _make_dense_weights(128, 2, 1, 64, 128, seed=72)
+    sparse2 = SparsePiperAttention([0.5] * 2)
 
     # Unsupported quantized format (GgufTensor) -> TypeError
     gguf_w = GgufTensor.from_quantized(
@@ -689,25 +694,28 @@ def test_validation_quantized_autograd_and_mutation_safety_cpu() -> None:
     with pytest.raises(RuntimeError, match="out="):
         projected_attention(x_grad, qw, kw, vw, ow, head_dim=8, out=out_buf)
     assert torch.equal(out_buf, torch.zeros_like(x))
+    x_sp_grad = x_sp.clone().requires_grad_(True)
     with pytest.raises(RuntimeError, match="autograd"):
-        projected_attention(x_grad, qw, kw, vw, ow, head_dim=8, sparse=sparse, sparse_key_blocks=1)
+        projected_attention(
+            x_sp_grad, qw_sp, kw_sp, vw_sp, ow_sp, head_dim=64, sparse=sparse2, sparse_key_blocks=1
+        )
 
     # Validation failure never mutates out
-    out_sentinel = torch.full_like(x, 7.0)
+    out_sentinel = torch.full_like(x_sp, 7.0)
     with pytest.raises(ValueError, match="force_tile_ids"):
         projected_attention(
-            x,
-            qw,
-            kw,
-            vw,
-            ow,
-            head_dim=8,
-            sparse=sparse,
+            x_sp,
+            qw_sp,
+            kw_sp,
+            vw_sp,
+            ow_sp,
+            head_dim=64,
+            sparse=sparse2,
             sparse_key_blocks=1,
             force_tile_ids=torch.zeros(1, 1, dtype=torch.int32),
             out=out_sentinel,
         )
-    assert torch.equal(out_sentinel, torch.full_like(x, 7.0))
+    assert torch.equal(out_sentinel, torch.full_like(x_sp, 7.0))
 
     # Bad prepared_input type/shape
     with pytest.raises(TypeError, match="PreparedInput"):
@@ -715,6 +723,34 @@ def test_validation_quantized_autograd_and_mutation_safety_cpu() -> None:
     bad_prep = prepare_input(torch.randn(1, 8, 32), qw)
     with pytest.raises(ValueError, match="prepared_input"):
         projected_attention(x, qw, kw, vw, ow, head_dim=8, prepared_input=bad_prep)
+
+
+def test_windowed_dense_fp64_and_fully_masked_autograd_cpu() -> None:
+    # 1) Preserve FP64 range/precision in windowed dense attention (1e40 overflows FP32).
+    x64 = torch.full((1, 1, 8), 1e40, dtype=torch.float64)
+    zeros = torch.zeros((8, 8), dtype=torch.float64)
+    eye = torch.eye(8, dtype=torch.float64)
+    y64 = projected_attention(
+        x64, zeros, zeros, eye, eye, head_dim=8, window_left=0, window_right=0
+    )
+    assert torch.isfinite(y64).all()
+    torch.testing.assert_close(y64, x64, rtol=1e-12, atol=0.0)
+
+    # 2) Fully masked query rows in windowed cross-attention must not yield NaN gradients.
+    torch.manual_seed(89)
+    q_in = torch.randn(1, 2, 16, requires_grad=True)
+    kv_in = torch.randn(1, 1, 16, requires_grad=True)
+    qw, kw, vw, ow, _, _, _, _ = _make_dense_weights(16, 2, 2, 8, 16, seed=91)
+    for w in (qw, kw, vw, ow):
+        w.requires_grad_(True)
+    out = projected_attention(
+        q_in, qw, kw, vw, ow, head_dim=8, kv_input=kv_in, window_left=0, window_right=0
+    )
+    assert torch.equal(out[:, 1, :], torch.zeros_like(out[:, 1, :]))
+    out.sum().backward()
+    for tensor in (q_in, kv_in, qw, kw, vw, ow):
+        assert tensor.grad is not None
+        assert torch.isfinite(tensor.grad).all()
 
 
 # ---------------------------------------------------------------------------
@@ -1398,3 +1434,109 @@ def test_gpu_torch_compile_dynamic_dense_and_sparse() -> None:
                 chunk_rows=128,
             )
             torch.testing.assert_close(got_s, exp_s, rtol=1e-2, atol=1e-2)
+
+
+@_gpu
+@pytest.mark.gpu
+def test_gpu_convrot_int8_noncontiguous_residual_and_sparse_out_mutation_safety() -> None:
+    torch.manual_seed(401)
+    b, s, dim, head_dim = 1, 128, 256, 64
+    x = torch.randn(b, s, dim, device="cuda", dtype=torch.bfloat16) * 0.5
+    qw_hp, kw_hp, vw_hp, ow_hp, _, _, _, _ = _make_dense_weights(
+        dim, 4, 4, head_dim, dim, device="cuda", dtype=torch.bfloat16, seed=403
+    )
+    qw, kw, vw, ow = (_quantize_int8(w) for w in (qw_hp, kw_hp, vw_hp, ow_hp))
+    qn = torch.ones(head_dim, device="cuda", dtype=torch.bfloat16)
+    kn = torch.ones(head_dim, device="cuda", dtype=torch.bfloat16)
+    cos, sin = _make_rope(s, head_dim, device="cuda")
+    sparse = SparsePiperAttention([0.5] * 4, routing="minmax")
+
+    # 1) Noncontiguous residual with out=None must work on both dense and sparse fused fast paths.
+    backing = torch.randn(b, s * 2, dim, device="cuda", dtype=torch.bfloat16) * 0.3
+    strided_res = backing[:, ::2, :]
+    assert not strided_res.is_contiguous()
+    with torch.no_grad():
+        got_dense = projected_attention(
+            x,
+            qw,
+            kw,
+            vw,
+            ow,
+            head_dim=head_dim,
+            q_norm_weight=qn,
+            k_norm_weight=kn,
+            cos=cos,
+            sin=sin,
+            residual=strided_res,
+        )
+        exp_dense = projected_attention(
+            x,
+            qw,
+            kw,
+            vw,
+            ow,
+            head_dim=head_dim,
+            q_norm_weight=qn,
+            k_norm_weight=kn,
+            cos=cos,
+            sin=sin,
+            residual=strided_res.contiguous(),
+        )
+        torch.testing.assert_close(got_dense, exp_dense, rtol=1e-2, atol=1e-2)
+
+        got_sparse = projected_attention(
+            x,
+            qw,
+            kw,
+            vw,
+            ow,
+            head_dim=head_dim,
+            q_norm_weight=qn,
+            k_norm_weight=kn,
+            cos=cos,
+            sin=sin,
+            sparse=sparse,
+            sparse_key_blocks=2,
+            residual=strided_res,
+        )
+        exp_sparse = projected_attention(
+            x,
+            qw,
+            kw,
+            vw,
+            ow,
+            head_dim=head_dim,
+            q_norm_weight=qn,
+            k_norm_weight=kn,
+            cos=cos,
+            sin=sin,
+            sparse=sparse,
+            sparse_key_blocks=2,
+            residual=strided_res.contiguous(),
+        )
+        torch.testing.assert_close(got_sparse, exp_sparse, rtol=1e-2, atol=1e-2)
+
+        # 2) Invalid sparse block_lengths with distinct out + residual must not mutate out.
+        out_sentinel = torch.full((b, s, dim), 9.0, device="cuda", dtype=torch.bfloat16)
+        bad_bl = torch.tensor([64], dtype=torch.int32, device="cuda")
+        with pytest.raises(ValueError, match="block lengths"):
+            projected_attention(
+                x,
+                qw,
+                kw,
+                vw,
+                ow,
+                head_dim=head_dim,
+                q_norm_weight=qn,
+                k_norm_weight=kn,
+                cos=cos,
+                sin=sin,
+                sparse=sparse,
+                sparse_key_blocks=1,
+                block_lengths=bad_bl,
+                residual=strided_res.contiguous(),
+                out=out_sentinel,
+            )
+        assert torch.equal(
+            out_sentinel, torch.full((b, s, dim), 9.0, device="cuda", dtype=torch.bfloat16)
+        )

@@ -424,43 +424,83 @@ def _validate_sparse_coarse(
     return gate_is_quant
 
 
+def _check_block_bound(value: int, max_value: int, message: str) -> None:
+    if torch.compiler.is_compiling():
+        torch._check(value <= max_value, lambda: message)
+    elif value > max_value:
+        raise ValueError(message)
+
+
 def _validate_sparse_routing(
     spec: _SparseSpec,
     *,
     input: torch.Tensor,  # noqa: A002
     q_heads: int,
+    head_dim: int,
 ) -> None:
     if spec.key_blocks is None or not _is_positive_int(spec.key_blocks):
         raise ValueError("Sparse projected_attention requires a positive int sparse_key_blocks")
     if spec.query_blocks is not None and not _is_nonnegative_int(spec.query_blocks):
         raise ValueError("Sparse projected_attention sparse_query_blocks must be >= 0 or None")
+    if head_dim not in (64, 128):
+        raise ValueError("Sparse projected_attention requires head_dim=64 or 128")
+    seq_q = input.shape[1]
+    if isinstance(seq_q, int) and seq_q < 64:
+        raise ValueError("Sparse projected_attention requires at least 64 sequence rows")
     assert spec.module is not None
     profile_heads = spec.module._ratio_profile.num_heads
     if profile_heads != q_heads:
         raise ValueError(
             f"SparsePiperAttention profile has {profile_heads} heads, but q_weight has {q_heads}"
         )
-    if spec.block_lengths is not None and (
-        not isinstance(spec.block_lengths, torch.Tensor)
-        or spec.block_lengths.ndim != 1
-        or spec.block_lengths.dtype is not torch.int32
-        or spec.block_lengths.device != input.device
-        or spec.block_lengths.layout is not torch.strided
-        or not spec.block_lengths.is_contiguous()
-    ):
-        raise ValueError(
-            f"projected_attention block_lengths must be a 1-D contiguous int32 tensor "
-            f"on {input.device}"
+
+    from piper_kernels.attention.sparse_piper_attention._contracts import (  # noqa: PLC0415
+        validate_block_lengths,
+        validate_force_tiles,
+        validate_sparse_query_blocks,
+    )
+
+    if spec.block_lengths is not None:
+        if not isinstance(spec.block_lengths, torch.Tensor):
+            raise ValueError("projected_attention block_lengths must be a torch.Tensor or None")
+        validate_block_lengths(
+            spec.block_lengths,
+            sequence_length=cast(int, seq_q),
+            device=input.device,
+            context="projected_attention",
+            require_contiguous=True,
+        )
+    if spec.key_blocks > 65536:
+        raise ValueError("projected_attention sparse_key_blocks must fit the sequence block count")
+    _check_block_bound(
+        spec.key_blocks,
+        cast(int, seq_q // 64),
+        "projected_attention sparse_key_blocks must fit the sequence block count",
+    )
+    query_blocks = cast(int, (seq_q + 63) // 64)
+    validate_sparse_query_blocks(
+        spec.query_blocks,
+        query_blocks=query_blocks,
+        context="projected_attention",
+    )
+    if spec.coarse_key_blocks is not None:
+        if not _is_positive_int(spec.coarse_key_blocks):
+            raise ValueError("projected_attention coarse_key_blocks must be positive or None")
+        max_coarse_blocks = (
+            cast(int, spec.block_lengths.numel())
+            if spec.block_lengths is not None
+            else query_blocks
+        )
+        _check_block_bound(
+            spec.coarse_key_blocks,
+            max_coarse_blocks,
+            "projected_attention coarse_key_blocks cannot exceed available K64 blocks",
         )
     if spec.force_tile_ids is not None or spec.force_tile_counts is not None:
-        from piper_kernels.attention.sparse_piper_attention._contracts import (  # noqa: PLC0415
-            validate_force_tiles,
-        )
-
         validate_force_tiles(
             spec.force_tile_ids,
             spec.force_tile_counts,
-            query_blocks=cast(int, (input.shape[1] + 63) // 64),
+            query_blocks=query_blocks,
             device=input.device,
         )
 
@@ -513,7 +553,7 @@ def _validate_attention_mode(
         raise ValueError("Sparse projected_attention supports self-attention only (kv_input=None)")
     if mode.is_causal or mode.window_left is not None or mode.window_right is not None:
         raise ValueError("Sparse projected_attention supports non-causal full-range routing only")
-    _validate_sparse_routing(spec, input=input, q_heads=q_heads)
+    _validate_sparse_routing(spec, input=input, q_heads=q_heads, head_dim=head_dim)
     return _validate_sparse_coarse(
         spec,
         input=input,
@@ -744,14 +784,19 @@ def _dense_sdpa(
         allowed = allowed & (k_pos >= q_pos - window_left)
     if eff_right is not None:
         allowed = allowed & (k_pos <= q_pos + eff_right)
+    calc_dtype = torch.float32 if query.dtype in _ACTIVATION_DTYPES else query.dtype
     k_exp = key.repeat_interleave(query.shape[1] // key.shape[1], dim=1) if enable_gqa else key
     v_exp = value.repeat_interleave(query.shape[1] // key.shape[1], dim=1) if enable_gqa else value
-    scores = torch.matmul(query.float(), k_exp.float().transpose(-2, -1)) * scale
-    scores = scores.masked_fill(~allowed[None, None, :, :], -math.inf)
+    scores = (
+        torch.matmul(query.to(dtype=calc_dtype), k_exp.to(dtype=calc_dtype).transpose(-2, -1))
+        * scale
+    )
     has_any = allowed.any(dim=-1)
-    probs = scores.softmax(dim=-1)
+    safe_scores = scores.masked_fill(~allowed[None, None, :, :], -math.inf)
+    safe_scores = safe_scores.masked_fill(~has_any[None, None, :, None], 0.0)
+    probs = safe_scores.softmax(dim=-1)
     probs = torch.where(has_any[None, None, :, None], probs, torch.zeros_like(probs))
-    return torch.matmul(probs, v_exp.float()).to(dtype=query.dtype)
+    return torch.matmul(probs, v_exp.to(dtype=calc_dtype)).to(dtype=query.dtype)
 
 
 def _dense_linear(
