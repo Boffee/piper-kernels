@@ -2408,6 +2408,12 @@ def test_linear_projections_fused_norm_compile_and_noncurrent_device_gpu() -> No
             torch.testing.assert_close(h1, expected_h1, rtol=0.0, atol=0.0)
 
 
+def _load_int8_triton():
+    from piper_kernels.weights._convrot.int8 import triton as int8_triton  # noqa: PLC0415
+
+    return int8_triton
+
+
 @pytest.mark.parametrize(
     ("single_pass", "block_k", "num_warps"),
     [
@@ -2442,9 +2448,7 @@ def test_fused_norm_rotate_quantize_kernel_compiles_zero_spills(
     from triton.backends.compiler import GPUTarget  # noqa: PLC0415
     from triton.compiler import ASTSource  # noqa: PLC0415
 
-    from piper_kernels.weights._convrot.int8.triton import (  # noqa: PLC0415
-        rms_norm_rotate_quantize_rows_kernel,
-    )
+    int8_triton = _load_int8_triton()
 
     gpu_target = GPUTarget(*target)
     sig = {
@@ -2452,6 +2456,7 @@ def test_fused_norm_rotate_quantize_kernel_compiles_zero_spills(
         "res_ptr": "*bf16",
         "w_ptr": "*bf16",
         "gate_ptr": "*bf16",
+        "norm_out_ptr": "*bf16",
         "q_ptr": "*i8",
         "scale_ptr": "*fp32",
         "static_scale_ptr": "*fp32",
@@ -2461,6 +2466,7 @@ def test_fused_norm_rotate_quantize_kernel_compiles_zero_spills(
         "sr_row": "i64",
         "sw": "i64",
         "sg_row": "i64",
+        "sn_row": "i64",
         "eps": "fp32",
         "weight_offset": "fp32",
     }
@@ -2472,13 +2478,14 @@ def test_fused_norm_rotate_quantize_kernel_compiles_zero_spills(
         "has_norm_weight_offset": True,
         "has_norm_gate": True,
         "gate_is_sigmoid": False,
+        "has_norm_out": True,
         "has_static_scale": False,
         "single_pass": single_pass,
         "block_k": block_k,
         "accelerator_backend": gpu_target.backend,
         "reciprocal_scale": gpu_target.backend == "hip",
     }
-    source = ASTSource(rms_norm_rotate_quantize_rows_kernel, sig, constexprs=constexprs)
+    source = ASTSource(int8_triton.rms_norm_rotate_quantize_rows_kernel, sig, constexprs=constexprs)
     if gpu_target.backend == "hip":
         compiled = triton.compile(source, target=gpu_target, options={"num_warps": num_warps})
         assert compiled.asm["hsaco"]
@@ -2495,3 +2502,210 @@ def test_fused_norm_rotate_quantize_kernel_compiles_zero_spills(
     )
     assert compiled.asm["ptx"]
     assert spills == 0
+
+
+@pytest.mark.parametrize(
+    ("transport", "world_size", "rank", "poll_n", "block_k", "num_warps", "is_vec16"),
+    [
+        pytest.param("p2p_push", 2, 0, 1, 2048, 8, True, id="p2p-w2-k2048"),
+        pytest.param("host_mapped", 4, 3, 4, 4096, 8, True, id="host-w4-k4096"),
+        pytest.param("p2p_push", 2, 1, 1, 8192, 16, True, id="p2p-w2-k8192"),
+        pytest.param("host_mapped", 2, 0, 1, 2048, 8, False, id="host-w2-k2048-unaligned"),
+    ],
+)
+@pytest.mark.parametrize(
+    "target",
+    [
+        *[pytest.param(("cuda", arch, 32), id=f"cuda-{arch}") for arch in (75, 80, 120)],
+        pytest.param(
+            ("hip", "gfx942", 64),
+            id="hip-gfx942",
+            marks=pytest.mark.skipif(sys.platform != "linux", reason="HIP compiler is Linux-only"),
+        ),
+        pytest.param(
+            ("hip", "gfx1201", 32),
+            id="hip-gfx1201",
+            marks=pytest.mark.skipif(sys.platform != "linux", reason="HIP compiler is Linux-only"),
+        ),
+    ],
+)
+def test_all_reduce_rms_norm_rotate_quantize_kernel_compiles_zero_spills(
+    target: tuple[str, int | str, int],
+    transport: str,
+    world_size: int,
+    rank: int,
+    poll_n: int,
+    block_k: int,
+    num_warps: int,
+    is_vec16: bool,
+) -> None:
+    triton = pytest.importorskip("triton")
+    from triton.backends.compiler import GPUTarget  # noqa: PLC0415
+    from triton.compiler import ASTSource  # noqa: PLC0415
+
+    int8_triton = _load_int8_triton()
+
+    gpu_target = GPUTarget(*target)
+    sig = {
+        "x_ptr": "*bf16",
+        "res_ptr": "*bf16",
+        "w_ptr": "*bf16",
+        "gate_ptr": "*bf16",
+        "norm_out_ptr": "*bf16",
+        "q_ptr": "*i8",
+        "scale_ptr": "*fp32",
+        "static_scale_ptr": "*fp32",
+        "data_ptrs_ptr": "*i64",
+        "flag_ptrs_ptr": "*i64",
+        "state_ptr": "*i64",
+        "rows": "i32",
+        "row_units": "i32",
+        "slot_units": "i32",
+        "row_slot_units": "i32",
+        "sr_row": "i64",
+        "sw": "i64",
+        "sg_row": "i64",
+        "sn_row": "i64",
+        "eps": "fp32",
+        "weight_offset": "fp32",
+        "timeout_ns": "i64",
+    }
+    constexprs: dict[str, object] = {
+        "group_size": 256,
+        "rank": rank,
+        "world_size": world_size,
+        "poll_n": poll_n,
+        "num_slots": 2,
+        "flag_row_stride": 16,
+        "block_k": block_k,
+        "vec_elems": 8,
+        "is_p2p_push": transport == "p2p_push",
+        "is_vec16": is_vec16,
+        "has_residual": True,
+        "has_rms_norm": True,
+        "has_norm_weight": True,
+        "has_norm_weight_offset": True,
+        "has_norm_gate": True,
+        "gate_is_sigmoid": False,
+        "has_norm_out": True,
+        "has_static_scale": False,
+        "single_block": False,
+        "accelerator_backend": gpu_target.backend,
+        "reciprocal_scale": gpu_target.backend == "hip",
+    }
+    attrs = {(i,): [["tt.divisibility", 16]] for i in (0, 8, 9, 10)}
+    source = ASTSource(
+        int8_triton.all_reduce_rms_norm_rotate_quantize_rows_kernel,
+        sig,
+        constexprs=constexprs,
+        attrs=attrs,
+    )
+    if gpu_target.backend == "hip":
+        compiled = triton.compile(source, target=gpu_target, options={"num_warps": num_warps})
+        assert compiled.asm["hsaco"]
+        amdgcn = compiled.asm["amdgcn"]
+        vgpr_spills = re.search(r"\.vgpr_spill_count:\s*(\d+)", amdgcn)
+        priv_size = re.search(r"\.private_segment_fixed_size:\s*(\d+)", amdgcn)
+        assert vgpr_spills is not None
+        assert int(vgpr_spills.group(1)) == 0
+        assert priv_size is not None
+        assert int(priv_size.group(1)) == 0
+        assert not re.search(r"atomic_[^\n]*(SCOPE_SYS|sc0 sc1)", amdgcn)
+        return
+    compiled, spills = compile_with_spill_stores(
+        source, target=gpu_target, options={"num_warps": num_warps}
+    )
+    ptx = compiled.asm["ptx"]
+    assert ptx
+    assert spills == 0
+    assert not re.search(r"\batom\.[^\n]*\.sys\b", ptx)
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA/ROCm GPU")
+@pytest.mark.parametrize("hidden_dim", [2304, 10240], ids=["single-pass", "two-pass"])
+def test_prepare_input_norm_out_single_gpu_matches_unfused(hidden_dim: int) -> None:
+    """``prepare_input(..., norm_out=...)`` matches standalone ``rms_norm`` + ``prepare_input``."""
+    device = torch.device("cuda", 0)
+    torch.manual_seed(41 + hidden_dim)
+    x = torch.randn((2, hidden_dim), dtype=torch.bfloat16, device=device)
+    res_fused = torch.randn_like(x)
+    res_base = res_fused.clone()
+    res_ref = res_fused.clone()
+    nw = torch.randn((hidden_dim,), dtype=torch.bfloat16, device=device)
+    w_hp = torch.randn((64, hidden_dim), dtype=torch.bfloat16, device=device)
+    w_int8 = ConvRotInt8Tensor.from_hp(w_hp, group_size=256)
+    norm_out = torch.empty_like(x)
+
+    with torch.inference_mode():
+        ref_norm = rms_norm(x, nw, eps=1e-5, weight_offset=1.0, residual=res_ref)
+        base_prep = prepare_input(
+            x,
+            w_int8,
+            residual=res_base,
+            norm_weight=nw,
+            norm_eps=1e-5,
+            norm_weight_offset=1.0,
+        )
+        fused_prep = prepare_input(
+            x,
+            w_int8,
+            residual=res_fused,
+            norm_weight=nw,
+            norm_eps=1e-5,
+            norm_weight_offset=1.0,
+            norm_out=norm_out,
+        )
+
+    assert torch.equal(res_fused, res_base)
+    torch.testing.assert_close(res_fused, res_ref, rtol=1e-2, atol=1e-2)
+    torch.testing.assert_close(norm_out, ref_norm, rtol=1e-2, atol=1e-2)
+    assert torch.equal(fused_prep.data, base_prep.data)
+    assert fused_prep.scale is not None
+    assert base_prep.scale is not None
+    assert torch.equal(fused_prep.scale, base_prep.scale)
+    assert torch.equal(linear_prepared(fused_prep, w_int8), linear_prepared(base_prep, w_int8))
+
+    # Full-graph dynamic torch.compile must trace norm_out without touching data_ptr().
+    torch.compiler.reset()
+    counter = CompileCounterWithBackend("inductor")
+
+    def _compiled_fn(
+        inp: torch.Tensor, res: torch.Tensor, n_out: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        p = prepare_input(
+            inp,
+            w_int8,
+            residual=res,
+            norm_weight=nw,
+            norm_eps=1e-5,
+            norm_weight_offset=1.0,
+            norm_out=n_out,
+        )
+        assert p.scale is not None
+        return p.data, p.scale
+
+    compiled = torch.compile(_compiled_fn, backend=counter, fullgraph=True, dynamic=True)
+    with torch.inference_mode():
+        for rows in (2, 5):
+            xi = torch.randn((rows, hidden_dim), dtype=torch.bfloat16, device=device)
+            ri_c = torch.randn_like(xi)
+            ri_e = ri_c.clone()
+            no_c = torch.empty_like(xi)
+            no_e = torch.empty_like(xi)
+            qc, sc = compiled(xi, ri_c, no_c)
+            pe = prepare_input(
+                xi,
+                w_int8,
+                residual=ri_e,
+                norm_weight=nw,
+                norm_eps=1e-5,
+                norm_weight_offset=1.0,
+                norm_out=no_e,
+            )
+            assert pe.scale is not None
+            assert torch.equal(ri_c, ri_e)
+            assert torch.equal(no_c, no_e)
+            assert torch.equal(qc, pe.data)
+            torch.testing.assert_close(sc, pe.scale, rtol=1e-5, atol=1e-5)
+    assert counter.frame_count == 1

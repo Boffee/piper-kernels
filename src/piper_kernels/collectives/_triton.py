@@ -424,6 +424,110 @@ def _reduce_chunk(
 
 
 @triton.jit
+def _all_reduce_single_chunk_exchange(
+    in_base,
+    data_ptrs_ptr,
+    flag_ptrs_ptr,
+    pid,
+    base_step,
+    row_slot_off,
+    offs,
+    mask,
+    slot_elems,
+    timeout_ns,
+    elem_ptr_ty: tl.constexpr,
+    rank: tl.constexpr,
+    world_size: tl.constexpr,
+    poll_n: tl.constexpr,
+    num_slots: tl.constexpr,
+    flag_row_stride: tl.constexpr,
+    vec_elems: tl.constexpr,
+    is_p2p_push: tl.constexpr,
+    is_vec16: tl.constexpr,
+):
+    """Load local slice, publish into peer mailbox slot, and acquire-poll peers."""
+    slot = base_step % num_slots
+    slot_base_elems = slot * (world_size * slot_elems) if is_p2p_push else slot * slot_elems
+    x = tl.load(_aligned_ptrs(in_base, offs, vec_elems, is_vec16), mask=mask, other=0.0)
+    if is_p2p_push:
+        lane_off = slot_base_elems + rank * slot_elems + row_slot_off
+        for peer in tl.static_range(world_size):
+            if peer != rank:
+                dst_base = tl.load(data_ptrs_ptr + peer).to(elem_ptr_ty) + lane_off
+                tl.store(_aligned_ptrs(dst_base, offs, vec_elems, is_vec16), x, mask=mask)
+    else:
+        dst_base = tl.load(data_ptrs_ptr + rank).to(elem_ptr_ty) + slot_base_elems + row_slot_off
+        tl.store(_aligned_ptrs(dst_base, offs, vec_elems, is_vec16), x, mask=mask)
+
+    ok = _signal_and_poll(
+        flag_ptrs_ptr,
+        pid,
+        slot,
+        base_step,
+        timeout_ns,
+        rank,
+        world_size,
+        poll_n,
+        flag_row_stride,
+        is_p2p_push,
+    )
+    return ok, x, slot_base_elems + row_slot_off
+
+
+@triton.jit
+def _all_reduce_canonical_sum(
+    x,
+    data_ptrs_ptr,
+    slot_base_row,
+    offs,
+    mask,
+    slot_elems,
+    elem_ptr_ty: tl.constexpr,
+    rank: tl.constexpr,
+    world_size: tl.constexpr,
+    vec_elems: tl.constexpr,
+    is_p2p_push: tl.constexpr,
+    is_vec16: tl.constexpr,
+):
+    """Accumulate ``x`` and all peer mailbox slices in canonical rank order ``0..W-1``."""
+    hoisted_idx: tl.constexpr = rank if (is_p2p_push or world_size != 2) else (1 - rank)
+    hoisted_base = tl.load(data_ptrs_ptr + hoisted_idx).to(elem_ptr_ty) + slot_base_row
+    if rank == 0:
+        acc = x.to(tl.float32)
+    else:
+        src0 = _peer_src_base(
+            data_ptrs_ptr,
+            hoisted_base,
+            slot_base_row,
+            slot_elems,
+            elem_ptr_ty,
+            0,
+            world_size,
+            is_p2p_push,
+        )
+        acc = tl.load(_aligned_ptrs(src0, offs, vec_elems, is_vec16), mask=mask, other=0.0).to(
+            tl.float32
+        )
+    for peer in tl.static_range(1, world_size):
+        if peer == rank:
+            acc += x.to(tl.float32)
+        else:
+            src_base = _peer_src_base(
+                data_ptrs_ptr,
+                hoisted_base,
+                slot_base_row,
+                slot_elems,
+                elem_ptr_ty,
+                peer,
+                world_size,
+                is_p2p_push,
+            )
+            y = tl.load(_aligned_ptrs(src_base, offs, vec_elems, is_vec16), mask=mask, other=0.0)
+            acc += y.to(tl.float32)
+    return acc
+
+
+@triton.jit
 def _all_reduce_single_tile(
     in_ptr,
     out_ptr,
@@ -448,73 +552,44 @@ def _all_reduce_single_tile(
     is_vec16: tl.constexpr,
 ):
     """Single-tile decode path keeping local input in registers across the peer barrier."""
-    slot = base_step % num_slots
-    slot_base_elems = slot * (world_size * slot_elems) if is_p2p_push else slot * slot_elems
     offs = _tile_offs(pid.to(tl.int64) * block_elems, block_elems, vec_elems, is_vec16)
     mask = offs < n_elems
-
-    x = tl.load(_aligned_ptrs(in_ptr, offs, vec_elems, is_vec16), mask=mask, other=0.0)
-    if is_p2p_push:
-        lane_off = slot_base_elems + rank * slot_elems
-        for peer in tl.static_range(world_size):
-            if peer != rank:
-                dst_base = tl.load(data_ptrs_ptr + peer).to(elem_ptr_ty) + lane_off
-                tl.store(_aligned_ptrs(dst_base, offs, vec_elems, is_vec16), x, mask=mask)
-    else:
-        dst_base = tl.load(data_ptrs_ptr + rank).to(elem_ptr_ty) + slot_base_elems
-        tl.store(_aligned_ptrs(dst_base, offs, vec_elems, is_vec16), x, mask=mask)
-
-    ok = _signal_and_poll(
+    ok, x, slot_base = _all_reduce_single_chunk_exchange(
+        in_ptr,
+        data_ptrs_ptr,
         flag_ptrs_ptr,
         pid,
-        slot,
         base_step,
+        tl.cast(0, tl.int64),
+        offs,
+        mask,
+        slot_elems,
         timeout_ns,
+        elem_ptr_ty,
         rank,
         world_size,
         poll_n,
+        num_slots,
         flag_row_stride,
+        vec_elems,
         is_p2p_push,
+        is_vec16,
     )
     if ok:
-        # Accumulate in canonical rank order 0..world_size-1 so every GPU computes
-        # bitwise-identical FP32 sums regardless of rank.
-        hoisted_idx: tl.constexpr = rank if (is_p2p_push or world_size != 2) else (1 - rank)
-        hoisted_base = tl.load(data_ptrs_ptr + hoisted_idx).to(elem_ptr_ty) + slot_base_elems
-        if rank == 0:
-            acc = x.to(tl.float32)
-        else:
-            src0 = _peer_src_base(
-                data_ptrs_ptr,
-                hoisted_base,
-                slot_base_elems,
-                slot_elems,
-                elem_ptr_ty,
-                0,
-                world_size,
-                is_p2p_push,
-            )
-            acc = tl.load(_aligned_ptrs(src0, offs, vec_elems, is_vec16), mask=mask, other=0.0).to(
-                tl.float32
-            )
-        for peer in tl.static_range(1, world_size):
-            if peer == rank:
-                acc += x.to(tl.float32)
-            else:
-                src_base = _peer_src_base(
-                    data_ptrs_ptr,
-                    hoisted_base,
-                    slot_base_elems,
-                    slot_elems,
-                    elem_ptr_ty,
-                    peer,
-                    world_size,
-                    is_p2p_push,
-                )
-                y = tl.load(
-                    _aligned_ptrs(src_base, offs, vec_elems, is_vec16), mask=mask, other=0.0
-                )
-                acc += y.to(tl.float32)
+        acc = _all_reduce_canonical_sum(
+            x,
+            data_ptrs_ptr,
+            slot_base,
+            offs,
+            mask,
+            slot_elems,
+            elem_ptr_ty,
+            rank,
+            world_size,
+            vec_elems,
+            is_p2p_push,
+            is_vec16,
+        )
         tl.store(_aligned_ptrs(out_ptr, offs, vec_elems, is_vec16), acc.to(elem_ty), mask=mask)
     else:
         tl.atomic_store(state_ptr + 2, base_step, sem="release", scope="gpu")
@@ -1627,12 +1702,171 @@ def barrier_kernel(
         tl.atomic_store(state_ptr + 2, step, sem="release", scope="gpu")
 
 
+_FUSED_ROW_MAX_WIDTH = 8192
+
+
+@triton.jit
+def all_reduce_fused_rows_kernel(
+    x_ptr,
+    res_ptr,
+    w_ptr,
+    gate_ptr,
+    out_ptr,
+    data_ptrs_ptr,
+    flag_ptrs_ptr,
+    state_ptr,
+    rows,
+    row_units,
+    slot_units,
+    row_slot_units,
+    sr_row,
+    sw,
+    sg_row,
+    eps,
+    weight_offset,
+    timeout_ns,
+    rank: tl.constexpr,
+    world_size: tl.constexpr,
+    poll_n: tl.constexpr,
+    num_slots: tl.constexpr,
+    flag_row_stride: tl.constexpr,
+    block_k: tl.constexpr,
+    vec_elems: tl.constexpr,
+    is_p2p_push: tl.constexpr,
+    is_vec16: tl.constexpr,
+    has_residual: tl.constexpr,
+    has_rms_norm: tl.constexpr,
+    has_norm_weight: tl.constexpr,
+    has_norm_weight_offset: tl.constexpr,
+    w_is_unit_stride: tl.constexpr,
+    has_norm_gate: tl.constexpr,
+    gate_is_sigmoid: tl.constexpr,
+    store_out: tl.constexpr,
+    single_block: tl.constexpr,
+):
+    """Single-CTA-per-row fused ``all_reduce (+ residual_add) (+ rms_norm)`` for decode."""
+    if tl.load(state_ptr + 2) != 0:
+        return
+
+    pid = tl.program_id(0)
+    row = pid.to(tl.int64)
+    base_step = tl.load(state_ptr) + 1
+    elem_ty: tl.constexpr = x_ptr.dtype.element_ty
+    elem_ptr_ty: tl.constexpr = tl.pointer_type(elem_ty)
+    unit_scale: tl.constexpr = vec_elems if is_vec16 else 1
+    row_width = tl.cast(row_units, tl.int64) * unit_scale
+    slot_elems = tl.cast(slot_units, tl.int64) * unit_scale
+    row_stride_slot = tl.cast(row_slot_units, tl.int64) * vec_elems
+
+    offs = _tile_offs(tl.cast(0, tl.int64), block_k, vec_elems, is_vec16)
+    mask = offs < row_width
+    x_row_off = row * row_width
+    row_slot_off = row * row_stride_slot
+
+    ok, x, slot_base_row = _all_reduce_single_chunk_exchange(
+        x_ptr + x_row_off,
+        data_ptrs_ptr,
+        flag_ptrs_ptr,
+        pid,
+        base_step,
+        row_slot_off,
+        offs,
+        mask,
+        slot_elems,
+        timeout_ns,
+        elem_ptr_ty,
+        rank,
+        world_size,
+        poll_n,
+        num_slots,
+        flag_row_stride,
+        vec_elems,
+        is_p2p_push,
+        is_vec16,
+    )
+    if ok:
+        acc = _all_reduce_canonical_sum(
+            x,
+            data_ptrs_ptr,
+            slot_base_row,
+            offs,
+            mask,
+            slot_elems,
+            elem_ptr_ty,
+            rank,
+            world_size,
+            vec_elems,
+            is_p2p_push,
+            is_vec16,
+        )
+        # Round reduced sum to x.dtype before epilogue to match unfused all_reduce + rms_norm.
+        vals = acc.to(elem_ty).to(tl.float32)
+        if has_residual:
+            r_row_off = row * tl.cast(sr_row, tl.int64)
+            r_vals = tl.load(res_ptr + r_row_off + offs, mask=mask, other=0.0).to(tl.float32)
+            h_vals = (vals + r_vals).to(res_ptr.dtype.element_ty)
+            tl.store(res_ptr + r_row_off + offs, h_vals, mask=mask)
+            vals = h_vals.to(tl.float32)
+        if has_rms_norm:
+            vals = tl.where(mask, vals, 0.0)
+            inv_rms = tl.rsqrt(tl.sum(vals * vals, axis=0) / row_width.to(tl.float32) + eps)
+            vals = vals * inv_rms
+            if has_norm_weight:
+                w_offs = offs if w_is_unit_stride else (offs * tl.cast(sw, tl.int64))
+                w_vals = tl.load(w_ptr + w_offs, mask=mask, other=0.0).to(tl.float32)
+                if has_norm_weight_offset:
+                    w_vals = w_vals + weight_offset
+                vals = vals * w_vals
+            if has_norm_gate:
+                g_row_off = row * tl.cast(sg_row, tl.int64)
+                g_vals = tl.load(gate_ptr + g_row_off + offs, mask=mask, other=0.0).to(tl.float32)
+                g_act = tl.sigmoid(g_vals) if gate_is_sigmoid else (g_vals * tl.sigmoid(g_vals))
+                vals = vals * g_act
+        if store_out:
+            tl.store(
+                _aligned_ptrs(out_ptr + x_row_off, offs, vec_elems, is_vec16),
+                vals.to(out_ptr.dtype.element_ty),
+                mask=mask,
+            )
+    else:
+        tl.atomic_store(state_ptr + 2, base_step, sem="release", scope="gpu")
+
+    _advance_step(state_ptr, base_step, rows, single_block)
+
+
 def _next_power_of_2(value: int) -> int:
     return 1 << (value - 1).bit_length()
 
 
 def _cdiv(numerator: int, denominator: int) -> int:
     return (numerator + denominator - 1) // denominator
+
+
+def can_fuse_all_reduce_rows(
+    rows: int,
+    row_width: int,
+    elem_bytes: int,
+    *,
+    slot_bytes: int,
+    max_blocks: int,
+) -> bool:
+    """Return whether a ``[rows, row_width]`` payload fits the 1-CTA-per-row fused path."""
+    if rows <= 0 or row_width <= 0 or rows > max_blocks or row_width > _FUSED_ROW_MAX_WIDTH:
+        return False
+    vec_elems = 16 // elem_bytes
+    row_stride_slot = _cdiv(row_width, vec_elems) * vec_elems
+    return rows * row_stride_slot * elem_bytes <= slot_bytes
+
+
+def _fused_row_block_and_warps(row_width: int) -> tuple[int, int]:
+    block_k = max(128, _next_power_of_2(row_width))
+    if block_k <= 256:
+        return block_k, 2
+    if block_k <= 1024:
+        return block_k, 4
+    if block_k <= 4096:
+        return block_k, 8
+    return block_k, 16
 
 
 def _personalized_sub_slot_bytes(
@@ -1711,6 +1945,100 @@ def launch_all_reduce(
             single_block=num_blocks == 1,
             is_single_tile=is_single_tile,
             num_warps=4,
+        )
+
+
+def launch_all_reduce_fused_rows(
+    inp_2d: torch.Tensor,
+    result_2d: torch.Tensor,
+    data_ptrs: torch.Tensor,
+    flag_ptrs: torch.Tensor,
+    state: torch.Tensor,
+    *,
+    residual_2d: torch.Tensor | None,
+    has_rms_norm: bool,
+    norm_weight: torch.Tensor | None,
+    norm_eps: float,
+    norm_weight_offset: float,
+    norm_gate_2d: torch.Tensor | None,
+    norm_gate_type: str,
+    store_out: bool,
+    rank: int,
+    world_size: int,
+    slot_bytes: int,
+    num_slots: int,
+    flag_row_stride: int,
+    is_p2p_push: bool,
+    timeout_ns: int,
+) -> None:
+    """Launch ``all_reduce_fused_rows_kernel`` (1 CTA/row) on ``inp_2d.device``."""
+    rows, row_width = inp_2d.shape
+    elem_bytes = inp_2d.element_size()
+    vec_elems = 16 // elem_bytes
+    slot_elems = slot_bytes // elem_bytes
+    row_slot_units = _cdiv(row_width, vec_elems)
+    block_k, num_warps = _fused_row_block_and_warps(row_width)
+
+    is_vec16 = (
+        (inp_2d.data_ptr() % 16 == 0)
+        and ((not store_out) or (result_2d.data_ptr() % 16 == 0))
+        and (row_width % vec_elems == 0)
+    )
+    row_units = row_width // vec_elems if is_vec16 else row_width
+    slot_units = slot_elems // vec_elems if is_vec16 else slot_elems
+    poll_n = _next_power_of_2(world_size - 1)
+
+    has_residual = residual_2d is not None
+    has_norm_weight = has_rms_norm and norm_weight is not None
+    has_norm_weight_offset = has_norm_weight and norm_weight_offset != 0.0
+    has_norm_gate = has_rms_norm and norm_gate_2d is not None
+
+    res_arg = residual_2d if residual_2d is not None else result_2d
+    w_arg = norm_weight if norm_weight is not None else inp_2d
+    g_arg = norm_gate_2d if norm_gate_2d is not None else inp_2d
+    sr_row = residual_2d.stride(0) if residual_2d is not None else row_width
+    sw = norm_weight.stride(0) if norm_weight is not None else 0
+    sg_row = norm_gate_2d.stride(0) if norm_gate_2d is not None else row_width
+
+    with device_context(inp_2d.device):
+        all_reduce_fused_rows_kernel[(rows,)](
+            inp_2d,
+            res_arg,
+            w_arg,
+            g_arg,
+            result_2d,
+            data_ptrs,
+            flag_ptrs,
+            state,
+            rows,
+            row_units,
+            slot_units,
+            row_slot_units,
+            sr_row,
+            sw,
+            sg_row,
+            norm_eps,
+            norm_weight_offset,
+            timeout_ns,
+            rank=rank,
+            world_size=world_size,
+            poll_n=poll_n,
+            num_slots=num_slots,
+            flag_row_stride=flag_row_stride,
+            block_k=block_k,
+            vec_elems=vec_elems,
+            is_p2p_push=is_p2p_push,
+            is_vec16=is_vec16,
+            has_residual=has_residual,
+            has_rms_norm=has_rms_norm,
+            has_norm_weight=has_norm_weight,
+            has_norm_weight_offset=has_norm_weight_offset,
+            w_is_unit_stride=sw == 1,
+            has_norm_gate=has_norm_gate,
+            gate_is_sigmoid=norm_gate_type == "sigmoid",
+            store_out=store_out,
+            single_block=rows == 1,
+            num_warps=num_warps,
         )
 
 

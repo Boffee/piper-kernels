@@ -23,6 +23,9 @@ from piper_kernels._input_activations import (
 )
 from piper_kernels._triton import runtime
 from piper_kernels._triton.targets import GFX120X_ARCHITECTURES, AcceleratorTarget
+from piper_kernels.collectives import _ops as collective_ops
+from piper_kernels.collectives._mailbox import CollectiveMailbox
+from piper_kernels.collectives._triton import can_fuse_all_reduce_rows
 from piper_kernels.ops._recurrent import _ops as recurrent_ops
 from piper_kernels.ops._recurrent.reference import NormGateType
 from piper_kernels.weights._convrot._rotation import rotate_groups
@@ -103,6 +106,15 @@ class _NormSpec:
     weight_offset: float
     gate: torch.Tensor | None
     gate_type: NormGateType
+    norm_out: torch.Tensor | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _CollectiveSpec:
+    """Validated optional all-reduce mailbox specification for input preparation."""
+
+    mailbox: CollectiveMailbox
+    timeout_ns: int
 
 
 def _check_norm_options(
@@ -115,6 +127,7 @@ def _check_norm_options(
     norm_weight_offset: float | None,
     norm_gate: torch.Tensor | None,
     norm_gate_type: str,
+    norm_out: torch.Tensor | None = None,
 ) -> tuple[bool, bool]:
     if norm_gate_type not in _VALID_NORM_GATE_TYPES:
         raise ValueError(
@@ -124,6 +137,8 @@ def _check_norm_options(
     has_rms_norm = any(
         arg is not None for arg in (norm_weight, norm_eps, norm_weight_offset, norm_gate)
     )
+    if norm_out is not None and not has_rms_norm:
+        raise ValueError("norm_out requires at least one norm_* option")
     has_any = has_rms_norm or residual is not None
     if not has_any:
         return False, False
@@ -133,6 +148,7 @@ def _check_norm_options(
         ("residual", residual),
         ("norm_weight", norm_weight),
         ("norm_gate", norm_gate),
+        ("norm_out", norm_out),
     ):
         if tensor is not None and (
             not isinstance(tensor, torch.Tensor) or isinstance(tensor, QuantizedWeight)
@@ -141,19 +157,79 @@ def _check_norm_options(
     return True, has_rms_norm
 
 
+def _validate_norm_out(
+    norm_out: torch.Tensor,
+    *,
+    x: torch.Tensor,
+    residual: torch.Tensor | None,
+    norm_weight: torch.Tensor | None,
+    norm_gate: torch.Tensor | None,
+) -> None:
+    recurrent_ops._require_strided(norm_out, name="norm_out", allow_neg_conj=False)
+    if norm_out.device != x.device:
+        raise ValueError(f"norm_out must be on {x.device}, got {norm_out.device}")
+    if norm_out.dtype is not x.dtype:
+        raise ValueError(f"norm_out dtype must match input ({x.dtype}), got {norm_out.dtype}")
+    if tuple(norm_out.shape) != tuple(x.shape):
+        raise ValueError(
+            f"norm_out shape {tuple(norm_out.shape)} must match input shape {tuple(x.shape)}"
+        )
+    if not torch.compiler.is_compiling():
+        collective_ops._check_tensor_mutability(norm_out, name="norm_out")
+    if (
+        not torch.compiler.is_compiling()
+        and not norm_out.is_contiguous()
+        and not any(isinstance(d, torch.SymInt) for d in norm_out.shape)
+        and not any(isinstance(s, torch.SymInt) for s in norm_out.stride())
+        and norm_out.numel() > 0
+        and any(
+            size > 1 and stride <= 0
+            for size, stride in zip(norm_out.shape, norm_out.stride(), strict=True)
+        )
+    ):
+        raise ValueError("norm_out must not use broadcast or negative strides")
+    for other_name, other in (
+        ("residual", residual),
+        ("norm_weight", norm_weight),
+        ("norm_gate", norm_gate),
+    ):
+        if other is not None and norm_out is other:
+            raise ValueError(f"norm_out must be disjoint from {other_name}")
+    if not torch.compiler.is_compiling():
+        out_span = collective_ops._strided_byte_span(norm_out)
+        for other_name, other in (
+            ("residual", residual),
+            ("norm_weight", norm_weight),
+            ("norm_gate", norm_gate),
+        ):
+            if other is not None and (
+                recurrent_ops._tensors_may_overlap(norm_out, other)
+                or collective_ops._spans_overlap(out_span, collective_ops._strided_byte_span(other))
+            ):
+                raise ValueError(f"norm_out must be disjoint from {other_name}")
+        in_span = collective_ops._strided_byte_span(x)
+        if collective_ops._spans_overlap(in_span, out_span) and in_span != out_span:
+            raise ValueError(
+                "norm_out must either be disjoint from input or match its exact storage span"
+            )
+
+
 def _parse_norm_spec(
     input: torch.Tensor,  # noqa: A002
     *,
-    has_rms_norm: bool,
     residual: torch.Tensor | None,
     norm_weight: torch.Tensor | None,
     norm_eps: float | None,
     norm_weight_offset: float | None,
     norm_gate: torch.Tensor | None,
     norm_gate_type: NormGateType,
+    norm_out: torch.Tensor | None = None,
     reject_autograd: bool,
     operator: str,
 ) -> _NormSpec:
+    has_rms_norm = any(
+        arg is not None for arg in (norm_weight, norm_eps, norm_weight_offset, norm_gate)
+    )
     if has_rms_norm:
         resolved_eps, resolved_offset = recurrent_ops._validate_rms_norm(
             input,
@@ -173,8 +249,18 @@ def _parse_norm_spec(
         recurrent_ops._validate_rms_norm_residual(residual, x=input)
         resolved_eps = 1e-6
         resolved_offset = 0.0
-    if reject_autograd or residual is not None:
-        recurrent_ops._reject_autograd(input, norm_weight, norm_gate, residual, operator=operator)
+    if norm_out is not None:
+        _validate_norm_out(
+            norm_out,
+            x=input,
+            residual=residual,
+            norm_weight=norm_weight,
+            norm_gate=norm_gate,
+        )
+    if reject_autograd or residual is not None or norm_out is not None:
+        recurrent_ops._reject_autograd(
+            input, norm_weight, norm_gate, residual, norm_out, operator=operator
+        )
     return _NormSpec(
         residual=residual,
         has_rms_norm=has_rms_norm,
@@ -183,7 +269,53 @@ def _parse_norm_spec(
         weight_offset=resolved_offset,
         gate=norm_gate,
         gate_type=norm_gate_type,
+        norm_out=norm_out,
     )
+
+
+def _parse_collective_spec(
+    input: torch.Tensor,  # noqa: A002
+    *,
+    mailbox: CollectiveMailbox | None,
+    collective_timeout_ns: int | None,
+    norm_spec: _NormSpec | None,
+) -> _CollectiveSpec | None:
+    if mailbox is None:
+        if collective_timeout_ns is not None:
+            raise ValueError("collective_timeout_ns requires mailbox to be provided")
+        return None
+    if torch.compiler.is_compiling():
+        raise RuntimeError(
+            "mailbox collectives are eager/CUDA-Graph operations and do not support torch.compile"
+        )
+    mb = collective_ops._validate_mailbox(mailbox)
+    resolved_timeout = collective_ops._resolve_timeout_ns(mb, collective_timeout_ns)
+    collective_ops._validate_tensor_arg(
+        input,
+        name="input",
+        device=mb.device,
+        supported_dtypes=(torch.float16, torch.bfloat16, torch.float32),
+    )
+    if norm_spec is not None:
+        if norm_spec.weight is not None and (
+            norm_spec.weight.is_neg() or norm_spec.weight.is_conj()
+        ):
+            raise ValueError("norm_weight must not use negated or conjugated views with mailbox")
+        if norm_spec.gate is not None and (norm_spec.gate.is_neg() or norm_spec.gate.is_conj()):
+            raise ValueError("norm_gate must not use negated or conjugated views with mailbox")
+        if norm_spec.residual is not None:
+            collective_ops._check_tensor_mutability(norm_spec.residual, name="residual")
+            if not _can_view_2d(norm_spec.residual):
+                raise ValueError(
+                    "residual must be contiguous or 2-D row-strided with unit last stride "
+                    "when mailbox is provided"
+                )
+        if norm_spec.norm_out is not None and not _can_view_2d(norm_spec.norm_out):
+            raise ValueError(
+                "norm_out must be contiguous or 2-D row-strided with unit last stride "
+                "when mailbox is provided"
+            )
+    return _CollectiveSpec(mailbox=mb, timeout_ns=resolved_timeout)
 
 
 def _can_view_2d(tensor: torch.Tensor) -> bool:
@@ -220,7 +352,7 @@ def _apply_norm_or_residual_fallback(
 ) -> torch.Tensor:
     if norm_spec.has_rms_norm:
         with _autocast_disabled(input.device):
-            return recurrent_ops.rms_norm(
+            out = recurrent_ops.rms_norm(
                 input,
                 norm_spec.weight,
                 gate=norm_spec.gate,
@@ -229,6 +361,9 @@ def _apply_norm_or_residual_fallback(
                 weight_offset=norm_spec.weight_offset,
                 residual=norm_spec.residual,
             )
+        if norm_spec.norm_out is not None and input.device.type != "meta":
+            norm_spec.norm_out.copy_(out)
+        return out
     residual = norm_spec.residual
     assert residual is not None
     if input.device.type == "meta" or (
@@ -239,6 +374,39 @@ def _apply_norm_or_residual_fallback(
         updated = (residual.to(torch.float32) + input.to(torch.float32)).to(residual.dtype)
         residual.copy_(updated)
         return updated
+
+
+def _apply_collective_norm_or_residual(
+    input: torch.Tensor,  # noqa: A002
+    collective_spec: _CollectiveSpec | None,
+    norm_spec: _NormSpec | None,
+) -> torch.Tensor:
+    if collective_spec is None:
+        return input if norm_spec is None else _apply_norm_or_residual_fallback(input, norm_spec)
+    mb = collective_spec.mailbox
+    if norm_spec is None:
+        return collective_ops.all_reduce(input, mb, timeout_ns=collective_spec.timeout_ns)
+    norm_out = norm_spec.norm_out
+    out_arg = norm_out if (norm_out is not None and norm_out.is_contiguous()) else None
+    result = collective_ops.all_reduce(
+        input,
+        mb,
+        out=out_arg,
+        residual=norm_spec.residual,
+        norm_weight=norm_spec.weight if norm_spec.has_rms_norm else None,
+        norm_eps=norm_spec.eps if norm_spec.has_rms_norm else None,
+        norm_weight_offset=(
+            norm_spec.weight_offset
+            if (norm_spec.has_rms_norm and norm_spec.weight is not None)
+            else None
+        ),
+        norm_gate=norm_spec.gate if norm_spec.has_rms_norm else None,
+        norm_gate_type=norm_spec.gate_type,
+        timeout_ns=collective_spec.timeout_ns,
+    )
+    if norm_out is not None and out_arg is None and result.numel() > 0:
+        norm_out.copy_(result)
+    return result
 
 
 def _autocast_disabled(device: torch.device) -> AbstractContextManager[object]:
@@ -358,6 +526,96 @@ def _prepare_dense_activation(
     )
 
 
+def _try_fused_convrot_int8_collective(
+    input: torch.Tensor,  # noqa: A002
+    *,
+    logical_dtype: torch.dtype,
+    leading_shape: tuple[int | torch.SymInt, ...],
+    in_features: int | torch.SymInt,
+    rows: int | torch.SymInt,
+    group_size: int,
+    input_scale_source: torch.Tensor | None,
+    collective_spec: _CollectiveSpec,
+    norm_spec: _NormSpec | None,
+) -> PreparedInput | None:
+    if (
+        input.device.type != "cuda"
+        or _in_fake_mode()
+        or isinstance(rows, torch.SymInt)
+        or isinstance(in_features, torch.SymInt)
+        or not runtime.supports_device(input.device)
+    ):
+        return None
+    if input_scale_source is not None and (
+        input_scale_source.is_neg() or input_scale_source.is_conj()
+    ):
+        return None
+    mb = collective_spec.mailbox
+    if not can_fuse_all_reduce_rows(
+        rows,
+        in_features,
+        input.element_size(),
+        slot_bytes=mb.specs.slot_bytes,
+        max_blocks=mb.specs.max_blocks,
+    ):
+        return None
+
+    inp_2d = _as_2d_view(input, rows, in_features)
+    res_2d = (
+        None
+        if (norm_spec is None or norm_spec.residual is None)
+        else _as_2d_view(norm_spec.residual, rows, in_features)
+    )
+    gate_2d: torch.Tensor | None = None
+    if norm_spec is not None and norm_spec.gate is not None:
+        gate_src = norm_spec.gate if _can_view_2d(norm_spec.gate) else norm_spec.gate.contiguous()
+        gate_2d = _as_2d_view(gate_src, rows, in_features)
+    norm_out_2d = (
+        None
+        if (norm_spec is None or norm_spec.norm_out is None)
+        else _as_2d_view(norm_spec.norm_out, rows, in_features)
+    )
+    with _autocast_disabled(input.device):
+        q_2d, s_1d = int8_triton.all_reduce_rms_norm_rotate_quantize_input(
+            inp_2d,
+            group_size,
+            mb.data_ptrs,
+            mb.flag_ptrs,
+            mb.state,
+            rank=mb.rank,
+            world_size=mb.world_size,
+            slot_bytes=mb.specs.slot_bytes,
+            num_slots=mb.specs.num_slots,
+            flag_row_stride=mb.specs.flag_row_stride,
+            is_p2p_push=mb.transport == "p2p_push",
+            timeout_ns=collective_spec.timeout_ns,
+            residual_2d=res_2d,
+            has_rms_norm=False if norm_spec is None else norm_spec.has_rms_norm,
+            norm_weight=None if norm_spec is None else norm_spec.weight,
+            norm_eps=1e-6 if norm_spec is None else norm_spec.eps,
+            norm_weight_offset=0.0 if norm_spec is None else norm_spec.weight_offset,
+            norm_gate_2d=gate_2d,
+            norm_gate_type="silu" if norm_spec is None else norm_spec.gate_type,
+            norm_out_2d=norm_out_2d,
+            input_scale=input_scale_source,
+        )
+    if norm_spec is not None:
+        if norm_spec.residual is not None:
+            torch.autograd.graph.increment_version(norm_spec.residual)
+        if norm_spec.norm_out is not None:
+            torch.autograd.graph.increment_version(norm_spec.norm_out)
+    return PreparedInput(
+        format="convrot_int8",
+        data=q_2d.view((*leading_shape, in_features)),
+        logical_dtype=logical_dtype,
+        leading_shape=leading_shape,
+        in_features=in_features,
+        scale=s_1d.view(leading_shape),
+        group_size=group_size,
+        input_scale_source=input_scale_source,
+    )
+
+
 def _try_fused_convrot_int8_norm(
     input: torch.Tensor,  # noqa: A002
     *,
@@ -378,6 +636,7 @@ def _try_fused_convrot_int8_norm(
         and _can_view_2d(input)
         and (norm_spec.residual is None or _can_view_2d(norm_spec.residual))
         and (norm_spec.gate is None or _can_view_2d(norm_spec.gate))
+        and (norm_spec.norm_out is None or _can_view_2d(norm_spec.norm_out))
     )
     if triton_ok and not is_compiling:
         read_tensors = tuple(
@@ -410,6 +669,9 @@ def _try_fused_convrot_int8_norm(
         None if norm_spec.residual is None else _as_2d_view(norm_spec.residual, rows, in_features)
     )
     gate_2d = None if n_gate is None else _as_2d_view(n_gate, rows, in_features)
+    norm_out_2d = (
+        None if norm_spec.norm_out is None else _as_2d_view(norm_spec.norm_out, rows, in_features)
+    )
     with _autocast_disabled(input.device):
         q_2d, s_1d = int8_triton.rms_norm_rotate_quantize_input(
             inp_2d,
@@ -421,8 +683,14 @@ def _try_fused_convrot_int8_norm(
             norm_weight_offset=norm_spec.weight_offset,
             norm_gate_2d=gate_2d,
             norm_gate_type=norm_spec.gate_type,
+            norm_out_2d=norm_out_2d,
             input_scale=static_scale,
         )
+    if not is_compiling:
+        if norm_spec.residual is not None:
+            torch.autograd.graph.increment_version(norm_spec.residual)
+        if norm_spec.norm_out is not None:
+            torch.autograd.graph.increment_version(norm_spec.norm_out)
     return PreparedInput(
         format="convrot_int8",
         data=q_2d.view((*leading_shape, in_features)),
@@ -446,13 +714,14 @@ def _prepare_convrot_int8(
     input_scale_source: torch.Tensor | None = None,
     up_first: bool = False,
     norm_spec: _NormSpec | None = None,
+    collective_spec: _CollectiveSpec | None = None,
 ) -> PreparedInput:
     if input.device.type not in ("cuda", "meta"):
         raise ValueError(
             "ConvRot INT8 input preparation requires a supported CUDA or ROCm GPU, "
             f"got {input.device}"
         )
-    if norm_spec is not None:
+    if norm_spec is not None or collective_spec is not None:
         rows = math.prod(leading_shape)
         if (
             input.device.type == "meta"
@@ -469,19 +738,40 @@ def _prepare_convrot_int8(
                 group_size=group_size,
                 input_scale_source=input_scale_source,
             )
-        fused = _try_fused_convrot_int8_norm(
-            input,
-            logical_dtype=logical_dtype,
-            leading_shape=leading_shape,
-            in_features=in_features,
-            rows=rows,
-            group_size=group_size,
-            input_scale_source=input_scale_source,
-            norm_spec=norm_spec,
-        )
-        if fused is not None:
-            return fused
-        source = _apply_norm_or_residual_fallback(input, norm_spec)
+        source = input
+        if collective_spec is not None:
+            if activation_fn is None and not up_first:
+                fused = _try_fused_convrot_int8_collective(
+                    input,
+                    logical_dtype=logical_dtype,
+                    leading_shape=leading_shape,
+                    in_features=in_features,
+                    rows=rows,
+                    group_size=group_size,
+                    input_scale_source=input_scale_source,
+                    collective_spec=collective_spec,
+                    norm_spec=norm_spec,
+                )
+                if fused is not None:
+                    return fused
+            source = collective_ops.all_reduce(
+                input, collective_spec.mailbox, timeout_ns=collective_spec.timeout_ns
+            )
+        if norm_spec is not None:
+            if activation_fn is None and not up_first:
+                fused = _try_fused_convrot_int8_norm(
+                    source,
+                    logical_dtype=logical_dtype,
+                    leading_shape=leading_shape,
+                    in_features=in_features,
+                    rows=rows,
+                    group_size=group_size,
+                    input_scale_source=input_scale_source,
+                    norm_spec=norm_spec,
+                )
+                if fused is not None:
+                    return fused
+            source = _apply_norm_or_residual_fallback(source, norm_spec)
     else:
         source = input
 
@@ -513,6 +803,7 @@ def _prepare_moe_convrot_rotated(
     rows: int | torch.SymInt,
     is_empty: bool,
     norm_spec: _NormSpec | None,
+    collective_spec: _CollectiveSpec | None,
 ) -> PreparedInput:
     hidden_size = weights.hidden_size
     if is_empty or input.device.type == "meta":
@@ -530,7 +821,7 @@ def _prepare_moe_convrot_rotated(
         raise ValueError(
             f"MoE input preparation requires a supported CUDA or ROCm GPU, got {input.device}"
         )
-    source = _apply_norm_or_residual_fallback(input, norm_spec) if norm_spec is not None else input
+    source = _apply_collective_norm_or_residual(input, collective_spec, norm_spec)
     resolved = source.resolve_neg().resolve_conj().contiguous()
     if not is_compiling and not is_fake:
         assert isinstance(rows, int)
@@ -559,6 +850,7 @@ def _prepare_moe_weights_input(
     activation_fn: InputActivation | None,
     up_first: bool,
     norm_spec: _NormSpec | None,
+    collective_spec: _CollectiveSpec | None,
 ) -> PreparedInput:
     if activation_fn is not None:
         raise ValueError("MoE input preparation does not support activation_fn")
@@ -600,7 +892,9 @@ def _prepare_moe_weights_input(
                 group_size=weights.group_size,
             )
         prep_input = (
-            input if norm_spec is not None else input.resolve_neg().resolve_conj().contiguous()
+            input
+            if (norm_spec is not None or collective_spec is not None)
+            else input.resolve_neg().resolve_conj().contiguous()
         )
         return _prepare_convrot_int8(
             prep_input,
@@ -609,6 +903,7 @@ def _prepare_moe_weights_input(
             in_features=hidden_size,
             group_size=weights.group_size,
             norm_spec=norm_spec,
+            collective_spec=collective_spec,
         )
 
     return _prepare_moe_convrot_rotated(
@@ -618,6 +913,7 @@ def _prepare_moe_weights_input(
         rows=rows,
         is_empty=is_empty,
         norm_spec=norm_spec,
+        collective_spec=collective_spec,
     )
 
 
@@ -629,6 +925,7 @@ def _prepare_validated_input(
     activation_fn: InputActivation | None,
     up_first: bool,
     norm_spec: _NormSpec | None = None,
+    collective_spec: _CollectiveSpec | None = None,
 ) -> PreparedInput:
     if _is_convrot_int8(converted_weight):
         return _prepare_convrot_int8(
@@ -641,6 +938,7 @@ def _prepare_validated_input(
             input_scale_source=converted_weight.act_per_tensor_scale,
             up_first=up_first,
             norm_spec=norm_spec,
+            collective_spec=collective_spec,
         )
 
     if _is_convrot_trellis(converted_weight):
@@ -660,9 +958,11 @@ def _prepare_validated_input(
                 input_scale_source=None,
                 up_first=up_first,
                 norm_spec=norm_spec,
+                collective_spec=collective_spec,
             )
-        if norm_spec is not None:
-            converted_input = _apply_norm_or_residual_fallback(converted_input, norm_spec)
+        converted_input = _apply_collective_norm_or_residual(
+            converted_input, collective_spec, norm_spec
+        )
         return _prepare_dense_activation(
             converted_input,
             converted_weight.dtype,
@@ -672,8 +972,9 @@ def _prepare_validated_input(
             up_first,
         )
 
-    if norm_spec is not None:
-        converted_input = _apply_norm_or_residual_fallback(converted_input, norm_spec)
+    converted_input = _apply_collective_norm_or_residual(
+        converted_input, collective_spec, norm_spec
+    )
 
     return _prepare_dense_activation(
         converted_input,
@@ -685,7 +986,7 @@ def _prepare_validated_input(
     )
 
 
-def prepare_input(
+def prepare_input(  # noqa: PLR0913
     input: torch.Tensor,  # noqa: A002 - match linear terminology
     weight: torch.Tensor | MoEWeights,
     *,
@@ -697,6 +998,9 @@ def prepare_input(
     norm_weight_offset: float | None = None,
     norm_gate: torch.Tensor | None = None,
     norm_gate_type: NormGateType = "silu",
+    norm_out: torch.Tensor | None = None,
+    mailbox: CollectiveMailbox | None = None,
+    collective_timeout_ns: int | None = None,
 ) -> PreparedInput:
     """Prepare ``input`` once for reuse across compatible linear, FFN, and MoE operators.
 
@@ -713,18 +1017,19 @@ def prepare_input(
     ``activation_fn``/``up_first``), applies optional in-place FP32-accumulated
     residual addition (``residual = (residual + input).to(residual.dtype)``,
     inference-only) and optional generalized RMSNorm before encoding the snapshot.
-    Callers supplying ``residual`` must ensure it has no internal element aliasing
-    and does not overlap ``norm_weight``, ``norm_gate``, weight storage, or
-    partially-overlapping views of ``input`` (an identical full alias
-    ``residual is input`` is allowed); these aliasing preconditions are not scanned
-    at runtime. For ``ConvRotInt8Tensor`` and SM80+/RDNA4 ``ConvRotTrellisTensor``
-    / MoE weights on supported GPUs, ``(residual_add +) rms_norm (+ gate) + ConvRot
-    + INT8 quantize`` runs as a single fused Triton kernel.
+    Optional ``norm_out`` (requires at least one ``norm_*`` option) writes the
+    pre-rotation normalized hidden state into caller-owned storage (e.g. to feed an
+    MoE router while reusing the rotated INT8 snapshot for experts). When ``mailbox``
+    (a :class:`~piper_kernels.collectives.CollectiveMailbox`) is provided, performs an
+    FP32-accumulated SUM ``all_reduce`` across ranks before residual/norm/encoding;
+    for decode shapes fitting one mailbox slot with ``rows <= mailbox.specs.max_blocks``
+    and ``hidden_dim <= 8192``, ``all_reduce (+ residual_add) (+ rms_norm) (+ norm_out)
+    + ConvRot + INT8 quantize`` runs as a single fused Triton kernel.
     """
     validated_input = _validate_input_metadata(input, "prepare_input")
     validate_input_activation(activation_fn)
     validate_up_first(up_first)
-    has_norm_or_residual, has_rms_norm = _check_norm_options(
+    has_norm_or_residual, _ = _check_norm_options(
         activation_fn=activation_fn,
         up_first=up_first,
         residual=residual,
@@ -733,23 +1038,30 @@ def prepare_input(
         norm_weight_offset=norm_weight_offset,
         norm_gate=norm_gate,
         norm_gate_type=norm_gate_type,
+        norm_out=norm_out,
     )
     if _is_moe_weights(weight):
         moe_norm_spec = (
             _parse_norm_spec(
                 validated_input,
-                has_rms_norm=has_rms_norm,
                 residual=residual,
                 norm_weight=norm_weight,
                 norm_eps=norm_eps,
                 norm_weight_offset=norm_weight_offset,
                 norm_gate=norm_gate,
                 norm_gate_type=norm_gate_type,
+                norm_out=norm_out,
                 reject_autograd=True,
                 operator="MoE input preparation",
             )
             if has_norm_or_residual
             else None
+        )
+        moe_collective_spec = _parse_collective_spec(
+            validated_input,
+            mailbox=mailbox,
+            collective_timeout_ns=collective_timeout_ns,
+            norm_spec=moe_norm_spec,
         )
         return _prepare_moe_weights_input(
             validated_input,
@@ -757,15 +1069,18 @@ def prepare_input(
             activation_fn=activation_fn,
             up_first=up_first,
             norm_spec=moe_norm_spec,
+            collective_spec=moe_collective_spec,
         )
     weight = _validate_supported_weight(weight)
     autocast_dtype = linear_autocast_dtype(validated_input)
     input_dtype = _autocast_effective_dtype(
         validated_input, validated_input.device.type, autocast_dtype
     )
-    if residual is not None and input_dtype is not validated_input.dtype:
+    if (
+        residual is not None or norm_out is not None or mailbox is not None
+    ) and input_dtype is not validated_input.dtype:
         raise ValueError(
-            f"residual cannot be used when autocast casts input from "
+            "residual, norm_out, and mailbox cannot be used when autocast casts input from "
             f"{validated_input.dtype} to {input_dtype}"
         )
     weight_dtype = _autocast_effective_dtype(weight, validated_input.device.type, autocast_dtype)
@@ -786,18 +1101,29 @@ def prepare_input(
     norm_spec = (
         _parse_norm_spec(
             converted_input,
-            has_rms_norm=has_rms_norm,
             residual=residual,
             norm_weight=norm_weight,
             norm_eps=norm_eps,
             norm_weight_offset=norm_weight_offset,
             norm_gate=norm_gate,
             norm_gate_type=norm_gate_type,
-            reject_autograd=isinstance(weight, QuantizedWeight) or residual is not None,
+            norm_out=norm_out,
+            reject_autograd=(
+                isinstance(weight, QuantizedWeight)
+                or residual is not None
+                or norm_out is not None
+                or mailbox is not None
+            ),
             operator="prepare_input",
         )
         if has_norm_or_residual
         else None
+    )
+    collective_spec = _parse_collective_spec(
+        converted_input,
+        mailbox=mailbox,
+        collective_timeout_ns=collective_timeout_ns,
+        norm_spec=norm_spec,
     )
     converted_weight = _cast_for_autocast(weight, weight_dtype)
     return _prepare_validated_input(
@@ -808,6 +1134,7 @@ def prepare_input(
         activation_fn,
         up_first,
         norm_spec,
+        collective_spec,
     )
 
 
@@ -1255,7 +1582,7 @@ def _convert_projection_specs(
     return prepared_specs, len(unique_descriptors)
 
 
-def linear_projections(
+def linear_projections(  # noqa: PLR0913
     input: torch.Tensor,  # noqa: A002 - match linear terminology
     projections: Sequence[LinearProjectionSpec],
     *,
@@ -1267,6 +1594,8 @@ def linear_projections(
     norm_weight_offset: float | None = None,
     norm_gate: torch.Tensor | None = None,
     norm_gate_type: NormGateType = "silu",
+    mailbox: CollectiveMailbox | None = None,
+    collective_timeout_ns: int | None = None,
 ) -> tuple[torch.Tensor, ...]:
     """Run multiple sibling linear projections sharing ``input`` with shared preparation.
 
@@ -1275,19 +1604,20 @@ def linear_projections(
     (including mixed ``ConvRotInt8Tensor`` and ``ConvRotTrellisTensor`` weights with
     matching ``group_size`` on SM80+ or RDNA4) share a single input preparation call.
 
-    Optional ``residual`` and ``norm_*`` arguments follow the same contract as
-    :func:`prepare_input` (including disjoint ``residual`` storage from sibling
-    weights and biases): when all siblings share one preparation descriptor,
-    ``(residual_add +) rms_norm`` fuses directly into that single preparation pass;
-    when siblings span multiple preparation formats, the residual update and RMSNorm
-    run once up front so ``residual`` is never double-added.
+    Optional ``residual``, ``norm_*``, and ``mailbox`` / ``collective_timeout_ns``
+    arguments follow the same contract as :func:`prepare_input` (including disjoint
+    ``residual`` storage from sibling weights and biases): when all siblings share one
+    preparation descriptor, ``(all_reduce +) (residual_add +) rms_norm`` fuses
+    directly into that single preparation pass; when siblings span multiple
+    preparation formats, the collective, residual update, and RMSNorm run once up
+    front so neither ``mailbox`` nor ``residual`` is ever applied twice.
     """
     validated_input = _validate_input_metadata(input, "linear_projections")
     if isinstance(projections, torch.Tensor):
         raise TypeError("projections must be a sequence of weights or (weight, bias) pairs")
     validate_input_activation(activation_fn)
     validate_up_first(up_first)
-    has_norm_or_residual, has_rms_norm = _check_norm_options(
+    has_norm_or_residual, _ = _check_norm_options(
         activation_fn=activation_fn,
         up_first=up_first,
         residual=residual,
@@ -1302,9 +1632,9 @@ def linear_projections(
     input_dtype = _autocast_effective_dtype(
         validated_input, validated_input.device.type, autocast_dtype
     )
-    if residual is not None and input_dtype is not validated_input.dtype:
+    if (residual is not None or mailbox is not None) and input_dtype is not validated_input.dtype:
         raise ValueError(
-            f"residual cannot be used when autocast casts input from "
+            "residual and mailbox cannot be used when autocast casts input from "
             f"{validated_input.dtype} to {input_dtype}"
         )
 
@@ -1320,18 +1650,23 @@ def linear_projections(
     norm_spec = (
         _parse_norm_spec(
             converted_input,
-            has_rms_norm=has_rms_norm,
             residual=residual,
             norm_weight=norm_weight,
             norm_eps=norm_eps,
             norm_weight_offset=norm_weight_offset,
             norm_gate=norm_gate,
             norm_gate_type=norm_gate_type,
-            reject_autograd=any_quantized or residual is not None,
+            reject_autograd=any_quantized or residual is not None or mailbox is not None,
             operator="linear_projections",
         )
         if has_norm_or_residual
         else None
+    )
+    collective_spec = _parse_collective_spec(
+        converted_input,
+        mailbox=mailbox,
+        collective_timeout_ns=collective_timeout_ns,
+        norm_spec=norm_spec,
     )
     if any_quantized:
         if validated_input.device.type not in ("cuda", "meta"):
@@ -1349,9 +1684,10 @@ def linear_projections(
         ):
             int8_backend.require_linear_backend(validated_input)
     if not normalized:
-        if norm_spec is not None and norm_spec.residual is not None:
-            _apply_norm_or_residual_fallback(
-                converted_input,
+        if collective_spec is not None or (
+            norm_spec is not None and norm_spec.residual is not None
+        ):
+            res_only = (
                 _NormSpec(
                     residual=norm_spec.residual,
                     has_rms_norm=False,
@@ -1360,19 +1696,24 @@ def linear_projections(
                     weight_offset=0.0,
                     gate=None,
                     gate_type="silu",
-                ),
+                )
+                if (norm_spec is not None and norm_spec.residual is not None)
+                else None
             )
+            _apply_collective_norm_or_residual(converted_input, collective_spec, res_only)
         return ()
 
     prepared_specs, num_unique_descriptors = _convert_projection_specs(
         converted_input.device, validated_specs
     )
-    if norm_spec is not None and num_unique_descriptors > 1:
-        prep_input = _apply_norm_or_residual_fallback(converted_input, norm_spec)
+    if (norm_spec is not None or collective_spec is not None) and num_unique_descriptors > 1:
+        prep_input = _apply_collective_norm_or_residual(converted_input, collective_spec, norm_spec)
         prep_norm_spec: _NormSpec | None = None
+        prep_collective_spec: _CollectiveSpec | None = None
     else:
         prep_input = converted_input
         prep_norm_spec = norm_spec
+        prep_collective_spec = collective_spec
 
     leading_shape = tuple(validated_input.shape[:-1])
     cache: list[tuple[_PrepDescriptor, PreparedInput]] = []
@@ -1388,6 +1729,7 @@ def linear_projections(
                 activation_fn,
                 up_first,
                 prep_norm_spec,
+                prep_collective_spec,
             )
             cache.append((descriptor, prepared))
         outputs.append(
