@@ -28,6 +28,72 @@ def _sequence_block_means(sequence, block_lengths=None):
     return mean_pool_block_values(sequence.transpose(1, 2), block_lengths)
 
 
+def _run_quantized_sparse_piper_attention(  # noqa: PLR0913, PLR0917
+    query,
+    query_scale,
+    query_summary,
+    key,
+    key_scale,
+    key_center,
+    key_center_scale,
+    key_summary,
+    key_aux,
+    value,
+    value_scale_multiplier,
+    value_mean,
+    ratio_profile,
+    sparse_key_blocks,
+    logical_sequence_length,
+    routing_mode,
+    block_lengths=None,
+    sparse_query_blocks=None,
+    *,
+    force_tile_ids=None,
+    force_tile_counts=None,
+    coarse_gate=None,
+    coarse_scale=None,
+    coarse_key_blocks=None,
+    output_dtype=torch.bfloat16,
+):
+    context = _quantized_dispatch._prepare_quantized_sparse_piper_context(
+        key,
+        key_scale,
+        key_center,
+        key_center_scale,
+        key_summary,
+        key_aux,
+        value,
+        value_scale_multiplier,
+        value_mean,
+        ratio_profile,
+        sparse_key_blocks,
+        logical_sequence_length,
+        routing_mode,
+        block_lengths,
+        coarse_scale,
+        coarse_key_blocks,
+        sparse_query_blocks,
+        force_tile_ids=force_tile_ids,
+        force_tile_counts=force_tile_counts,
+    )
+    prepared, coarse_output = _quantized_dispatch._prepare_quantized_sparse_piper_query(
+        context, query, query_scale, query_summary, global_block_offset=0
+    )
+    sequence_length = _quantized_dispatch._quantized_attention_output_sequence_length(
+        query, logical_sequence_length, block_lengths
+    )
+    output = query.new_empty(
+        (query.shape[0], sequence_length, query.shape[1], query.shape[3]), dtype=output_dtype
+    )
+    _quantized_dispatch._launch_quantized_sparse_piper_attention(
+        prepared,
+        output.transpose(1, 2),
+        coarse_output=coarse_output,
+        coarse_gate=coarse_gate,
+    )
+    return output
+
+
 def _minmax_pool_block_summaries(query, key, block_lengths=None):
     return _routing.sequence_block_summaries(query, key, _contracts._MINMAX_ROUTING, block_lengths)
 
@@ -195,19 +261,11 @@ def test_ragged_quantized_path_matches_materialized_dispatch(
             sparse_key_blocks=sparse_key_blocks,
             **force_tiles,
         )
-        actual = _quantized_dispatch._sparse_piper_attention_from_quantized_op(
-            *quantized_arguments, **force_tiles
-        )
-        opcheck = torch.library.opcheck(
-            _quantized_dispatch._sparse_piper_attention_from_quantized_op,
-            quantized_arguments,
-            force_tiles,
-        )
+        actual = _run_quantized_sparse_piper_attention(*quantized_arguments, **force_tiles)
 
     assert actual.shape == query.shape
     assert actual.is_contiguous()
     assert torch.equal(actual, expected)
-    assert set(opcheck.values()) == {"SUCCESS"}
 
 
 def _local_query_range(
@@ -317,40 +375,26 @@ def test_quantized_coarse_residual_matches_fp32_composition(
     }
 
     with torch.no_grad():
-        fine_output = _quantized_dispatch._sparse_piper_attention_from_quantized_op(*fine_arguments)
+        fine_output = _run_quantized_sparse_piper_attention(*fine_arguments)
         expected_coarse = coarse_attention(
             scores * coarse_scale,
             prepared.context.value_mean[:, :, :coarse_key_blocks].float(),
         )
-        actual = _quantized_dispatch._sparse_piper_attention_from_quantized_op(
-            *fine_arguments, **coarse_kwargs
-        )
-        zero_gate_output = _quantized_dispatch._sparse_piper_attention_from_quantized_op(
+        actual = _run_quantized_sparse_piper_attention(*fine_arguments, **coarse_kwargs)
+        zero_gate_output = _run_quantized_sparse_piper_attention(
             *fine_arguments,
             coarse_gate=torch.zeros_like(coarse_gate),
             coarse_scale=coarse_scale,
             coarse_key_blocks=coarse_key_blocks,
         )
-        opcheck = torch.library.opcheck(
-            _quantized_dispatch._sparse_piper_attention_from_quantized_op,
-            fine_arguments,
-            coarse_kwargs,
-        )
-        with pytest.raises(ValueError, match="coarse sparse attention requires"):
-            _quantized_dispatch._sparse_piper_attention_from_quantized_op(
+        with pytest.raises(ValueError, match="coarse output requires a scale and a key block"):
+            _run_quantized_sparse_piper_attention(
                 *fine_arguments,
                 coarse_scale=coarse_scale,
-                coarse_key_blocks=coarse_key_blocks,
-            )
-        with pytest.raises(ValueError, match="coarse sparse attention requires"):
-            torch.ops.piper_kernels.sparse_piper_attention_from_quantized.default(
-                *(t.to("meta") if isinstance(t, torch.Tensor) else t for t in fine_arguments),
-                coarse_gate=torch.empty_like(coarse_gate, device="meta"),
             )
 
     _assert_fp32_coarse_composition(actual, fine_output, expected_coarse, coarse_gate)
     assert torch.equal(zero_gate_output, fine_output)
-    assert set(opcheck.values()) == {"SUCCESS"}
 
 
 @pytest.mark.gpu
@@ -577,56 +621,34 @@ def test_block_lengths_mask_internal_key_padding(routing_mode: int, head_dim: in
     corrupted_arguments[-2] = partial_arguments[-2]
 
     with torch.no_grad():
-        legacy = _quantized_dispatch._sparse_piper_attention_from_quantized_op(*arguments)
-        full_blocks = _quantized_dispatch._sparse_piper_attention_from_quantized_op(
+        legacy = _run_quantized_sparse_piper_attention(*arguments)
+        full_blocks = _run_quantized_sparse_piper_attention(
             *arguments,
             full_block_lengths,
         )
-        expected = _quantized_dispatch._sparse_piper_attention_from_quantized_op(
+        expected = _run_quantized_sparse_piper_attention(
             *partial_arguments,
             block_lengths,
             2,
         )
-        actual = _quantized_dispatch._sparse_piper_attention_from_quantized_op(
+        actual = _run_quantized_sparse_piper_attention(
             *corrupted_arguments,
             block_lengths,
             2,
         )
-        opcheck = torch.library.opcheck(
-            _quantized_dispatch._sparse_piper_attention_from_quantized_op,
-            (*partial_arguments, block_lengths, 2),
-        )
-
-        captured_graphs = []
-
-        def capture_backend(graph, _example_inputs):
-            captured_graphs.append(graph)
-            return graph.forward
-
-        def run(candidate_block_lengths):
-            return _quantized_dispatch._sparse_piper_attention_from_quantized_op(
-                *partial_arguments,
-                candidate_block_lengths,
-            )
-
-        compiled = torch.compile(run, backend=capture_backend, fullgraph=True)
-        compiled(block_lengths)
-        compiled(torch.tensor([64, 18, 50], dtype=torch.int32, device=query.device))
 
     torch.testing.assert_close(full_blocks, legacy, atol=0.001953125, rtol=0)
     assert torch.equal(actual, expected)
     assert actual.shape == shape
     assert bool(torch.isfinite(actual).all())
-    assert set(opcheck.values()) == {"SUCCESS"}
-    assert len(captured_graphs) == 1
 
     with pytest.raises(ValueError, match="one INT32 value per K64"):
-        _quantized_dispatch._sparse_piper_attention_from_quantized_op(
+        _run_quantized_sparse_piper_attention(
             *partial_arguments,
             block_lengths[:-1],
         )
     with pytest.raises(ValueError, match="one INT32 value per K64"):
-        _quantized_dispatch._sparse_piper_attention_from_quantized_op(
+        _run_quantized_sparse_piper_attention(
             *partial_arguments,
             block_lengths.to(torch.int64),
         )
@@ -677,26 +699,18 @@ def test_quantized_coarse_residual_supports_internal_block_padding(
     }
 
     with torch.no_grad():
-        fine_output = _quantized_dispatch._sparse_piper_attention_from_quantized_op(
-            *coarse_arguments
-        )
+        fine_output = _run_quantized_sparse_piper_attention(*coarse_arguments)
         expected_coarse = coarse_attention(
             scores * coarse_scale,
             prepared.context.value_mean[:, :, :coarse_key_blocks].float(),
         )
-        actual = _quantized_dispatch._sparse_piper_attention_from_quantized_op(
+        actual = _run_quantized_sparse_piper_attention(
             *coarse_arguments,
             **coarse_kwargs,
-        )
-        opcheck = torch.library.opcheck(
-            _quantized_dispatch._sparse_piper_attention_from_quantized_op,
-            coarse_arguments,
-            coarse_kwargs,
         )
 
     assert actual.shape == value.shape
     _assert_fp32_coarse_composition(actual, fine_output, expected_coarse, coarse_gate)
-    assert set(opcheck.values()) == {"SUCCESS"}
 
 
 @pytest.mark.gpu
@@ -762,14 +776,9 @@ def test_mean_pool_summaries_feed_the_common_quantized_attention() -> None:
             value,
             sparse_key_blocks=sparse_key_blocks,
         )
-        actual = _quantized_dispatch._sparse_piper_attention_from_quantized_op(*arguments)
-        opcheck = torch.library.opcheck(
-            _quantized_dispatch._sparse_piper_attention_from_quantized_op,
-            arguments,
-        )
+        actual = _run_quantized_sparse_piper_attention(*arguments)
 
     assert torch.equal(actual, expected)
-    assert set(opcheck.values()) == {"SUCCESS"}
 
 
 def _assert_sparse_kv_shards_match(actual, expected) -> None:
@@ -905,7 +914,7 @@ def test_tile_centered_kv_token_sharding_invariance() -> None:
     )
 
     profile = _contracts._SparsePiperRatioProfile((1,) * heads)
-    full_output = _quantized_dispatch._sparse_piper_attention_from_quantized_op(
+    full_output = _run_quantized_sparse_piper_attention(
         full.query,
         full.query_scale,
         full.query_summary,
@@ -923,7 +932,7 @@ def test_tile_centered_kv_token_sharding_invariance() -> None:
         total_length,
         0,
     )
-    sharded_output = _quantized_dispatch._sparse_piper_attention_from_quantized_op(
+    sharded_output = _run_quantized_sparse_piper_attention(
         torch.cat((shard0.query, shard1.query), dim=2),
         torch.cat((shard0.query_scale, shard1.query_scale), dim=2),
         torch.cat((shard0.query_summary, shard1.query_summary), dim=2),

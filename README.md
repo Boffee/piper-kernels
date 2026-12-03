@@ -1,8 +1,9 @@
 # Piper Kernels
 
 Quantized attention, linear, and convolution operators for PyTorch inference.
-Piper Kernels combines compact weight formats and GPU kernels with optional
-compiler fusions that avoid intermediate tensors and repeated preparation.
+Piper Kernels combines compact weight formats and GPU kernels with direct fused
+operators (`projected_attention`, `ffn`, `linear_projections`, `conv3d`) that
+avoid intermediate tensors and repeated preparation.
 Portable PyTorch references define the corresponding numerical operations.
 
 Use the operators directly or install quantized weights in PyTorch modules.
@@ -34,8 +35,8 @@ and storage-only GGUF) and requires Triton unconditionally:
   [AMD validation coverage](docs/environments.md#rocm).
 
 Quantized compute operators (`attention`, `linear`, `ffn`, `moe`, `conv3d`,
-in-place weight updates, `freeze_kv_chunks_`, `piper_attention_decode`,
-`residual_add_`), Triton recurrent kernels (`causal_conv1d`,
+in-place weight updates, `freeze_kv_chunks_`, `piper_attention_decode`),
+Triton recurrent kernels (`causal_conv1d`,
 `gated_delta_net`, `rms_norm`, `softplus_decay_gates`), and GPU-driven Triton
 collectives (`piper_kernels.collectives`) require a supported CUDA
 or ROCm GPU and raise `ValueError` on CPU or unsupported GPUs before mutating
@@ -67,18 +68,18 @@ with torch.inference_mode():
 print(output.shape)  # torch.Size([1, 2, 128, 64])
 ```
 
-Quantized attention approximates floating-point attention, and compiler fusions
-can change rounding. CPU and unsupported GPUs raise `ValueError` (`meta` and
-CUDA `FakeTensorMode` shape tracing remain supported). Measure numerical quality
-and full-operator latency on your workload; see [attention](docs/attention.md)
-for input and backend support.
+Quantized attention approximates floating-point attention, and fused
+projection/attention operators can change rounding. CPU and unsupported GPUs
+raise `ValueError` (`meta` and CUDA `FakeTensorMode` shape tracing remain
+supported). Measure numerical quality and full-operator latency on your
+workload; see [attention](docs/attention.md) for input and backend support.
 
 ## Guides
 
 | Task | Read |
 |---|---|
 | Choose and use dense, KV-decode, or sparse Piper attention | [Attention](docs/attention.md) |
-| Construct, load, run, update, or shard quantized weights; enable compiler fusions | [Weights and quantized operators](docs/weights.md) |
+| Construct, load, run, update, or shard quantized weights; run fused operators | [Weights and quantized operators](docs/weights.md) |
 | Understand implementation boundaries, extend kernels, or run checks | [Development](docs/development.md) |
 | Set up CUDA/ROCm environments, caches, and regressions | [Environments](docs/environments.md) |
 | Measure performance and quality, tune, or inspect generated kernels | [Benchmarks](benchmarks/README.md) |

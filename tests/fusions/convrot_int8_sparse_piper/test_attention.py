@@ -12,6 +12,7 @@ from torch.nn import functional as F  # noqa: N812
 
 from piper_kernels import SparsePiperAttention
 from piper_kernels.attention.kernels.sparse_piper.layout import ValueFormat
+from piper_kernels.attention.sparse_piper_attention import _quantized_dispatch
 from piper_kernels.fusions.convrot_int8_sparse_piper import key, query, value
 
 from ._helpers import projection_available
@@ -116,8 +117,10 @@ def _value_format() -> ValueFormat:
 
 def _prepare(
     operands: _Operands,
+    *,
+    block_lengths: torch.Tensor | None = None,
 ) -> tuple[_QuantizedQueryOperands, _QuantizedKeyOperands, _QuantizedValueOperands]:
-    prepared_query = torch.ops.piper_kernels.convrot_int8_sparse_piper_project_query.default(
+    prepared_query = query._launch_query_projection_range(
         operands.input_qdata,
         operands.input_scale,
         operands.query_weight,
@@ -128,6 +131,7 @@ def _prepare(
         1e-5,
         _HEAD_DIM**-0.5,
         _MINMAX_ROUTING,
+        block_lengths,
     )
     prepared_key = torch.ops.piper_kernels.convrot_int8_sparse_piper_project_key.default(
         operands.input_qdata,
@@ -139,18 +143,20 @@ def _prepare(
         operands.sin,
         1e-5,
         _MINMAX_ROUTING,
+        block_lengths,
     )
     prepared_value = torch.ops.piper_kernels.convrot_int8_sparse_piper_project_value.default(
         operands.input_qdata,
         operands.input_scale,
         operands.value_weight,
         operands.value_weight_scale,
+        block_lengths,
         value_format=int(_value_format()),
     )
     return prepared_query, prepared_key, prepared_value
 
 
-def _run_sparse_piper_attention_from_quantized(
+def _run_sparse_piper_attention_from_quantized(  # noqa: PLR0913
     prepared_query: _QuantizedQueryOperands,
     prepared_key: _QuantizedKeyOperands,
     prepared_value: _QuantizedValueOperands,
@@ -158,16 +164,46 @@ def _run_sparse_piper_attention_from_quantized(
     *,
     logical_sequence_length: int,
     sparse_key_blocks: int,
+    block_lengths: torch.Tensor | None = None,
+    sparse_query_blocks: int | None = None,
+    coarse_gate: torch.Tensor | None = None,
+    coarse_scale: float | None = None,
+    coarse_key_blocks: int | None = None,
+    force_tile_ids: torch.Tensor | None = None,
+    force_tile_counts: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    return torch.ops.piper_kernels.sparse_piper_attention_from_quantized(
-        *prepared_query,
+    context = _quantized_dispatch._prepare_quantized_sparse_piper_context(
         *prepared_key,
         *prepared_value,
         attention._ratio_profile,
         sparse_key_blocks,
         logical_sequence_length,
         attention._routing_mode,
+        block_lengths,
+        coarse_scale,
+        coarse_key_blocks,
+        sparse_query_blocks,
+        force_tile_ids=force_tile_ids,
+        force_tile_counts=force_tile_counts,
     )
+    prepared, coarse_output = _quantized_dispatch._prepare_quantized_sparse_piper_query(
+        context, *prepared_query, global_block_offset=0
+    )
+    query_tensor = prepared_query[0]
+    sequence_length = _quantized_dispatch._quantized_attention_output_sequence_length(
+        query_tensor, logical_sequence_length, block_lengths
+    )
+    output = query_tensor.new_empty(
+        (query_tensor.shape[0], sequence_length, query_tensor.shape[1], query_tensor.shape[3]),
+        dtype=torch.bfloat16,
+    )
+    _quantized_dispatch._launch_quantized_sparse_piper_attention(
+        prepared,
+        output.transpose(1, 2),
+        coarse_output=coarse_output,
+        coarse_gate=coarse_gate,
+    )
+    return output
 
 
 def _materialize_qk(
@@ -337,42 +373,3 @@ def test_ragged_fused_projection_matches_materialized_attention(
     difference = actual.float() - expected.float()
     relative_l2 = difference.norm() / expected.float().norm()
     assert relative_l2 < 0.025
-
-
-@pytest.mark.gpu
-@pytest.mark.skipif(not projection_available(), reason="requires fused sparse projection support")
-def test_full_fused_sparse_piper_pipeline_compiles_as_one_graph() -> None:
-    operands = _operands()
-    attention = SparsePiperAttention((0.5, 1.0))
-
-    def run(input_qdata: torch.Tensor, input_scale: torch.Tensor) -> torch.Tensor:
-        dynamic_operands = _Operands(
-            input_qdata,
-            input_scale,
-            operands.query_weight,
-            operands.key_weight,
-            operands.value_weight,
-            operands.query_weight_scale,
-            operands.key_weight_scale,
-            operands.value_weight_scale,
-            operands.query_norm,
-            operands.key_norm,
-            operands.cos,
-            operands.sin,
-        )
-        query, key, value = _prepare(dynamic_operands)
-        return _run_sparse_piper_attention_from_quantized(
-            query,
-            key,
-            value,
-            attention,
-            logical_sequence_length=_SEQUENCE,
-            sparse_key_blocks=_SPARSE_KEY_BLOCKS,
-        )
-
-    compiled = torch.compile(run, fullgraph=True)
-    with torch.no_grad():
-        expected = run(operands.input_qdata, operands.input_scale)
-        actual = compiled(operands.input_qdata, operands.input_scale)
-
-    torch.testing.assert_close(actual, expected, atol=0, rtol=0)

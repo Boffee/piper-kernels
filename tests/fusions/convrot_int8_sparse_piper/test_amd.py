@@ -8,7 +8,7 @@ import torch
 import triton
 from _accelerators import ensure_convrot_int8_linear_ops
 
-from piper_kernels import SparsePiperAttention, compile_options
+from piper_kernels import SparsePiperAttention
 from piper_kernels.attention.kernels.sparse_piper.layout import (
     QUERY_SCALE_ROWS,
     TILE_ROWS,
@@ -26,6 +26,7 @@ from ._reference import (
     check_value_sample_fp64,
     reconstruct_key_center,
 )
+from .test_attention import _run_sparse_piper_attention_from_quantized
 
 _ = (key, output, query, value)
 _MINMAX_ROUTING = 0
@@ -51,70 +52,11 @@ def test_amd_projection_support_is_limited_to_linux_and_windows_rdna4(monkeypatc
         "get_device_properties",
         lambda _dev=0: type("_P", (), {"gcnArchName": arch})(),
     )
-    graph = torch.fx.Graph()
+    expected = platform in ("linux", "win32") and arch in ("gfx1200", "gfx1201")
     with torch._subclasses.fake_tensor.FakeTensorMode():
-        tensors = {}
-        for name, shape, dtype in (
-            ("query", (1, 2, 128, 128), torch.int8),
-            ("query_scale", (1, 2, 4), torch.float32),
-            ("query_summary", (1, 2, 2, 128), torch.float32),
-            ("key", (1, 2, 128, 128), torch.int8),
-            ("key_scale", (1, 2, 2), torch.float32),
-            ("key_center", (1, 2, 2, 2, 128), torch.int8),
-            ("key_center_scale", (1, 2, 2, 2), torch.float32),
-            ("key_summary", (1, 2, 2, 128), torch.float32),
-            ("key_aux", (1, 2, 2, 128), torch.float32),
-            ("value", (1, 2, 128, 128), torch.int8),
-            ("value_scale_multiplier", (1, 2, 2, 1), torch.float32),
-            ("value_mean", (1, 2, 2, 128), torch.bfloat16),
-            ("weight", (384, 256), torch.int8),
-            ("scale", (384, 1), torch.float32),
-        ):
-            node = graph.placeholder(name)
-            node.meta["val"] = torch.empty(shape, dtype=dtype, device="cuda:0")
-            tensors[name] = node
-        profile = graph.placeholder("ratio_profile")
-        profile.meta["val"] = SparsePiperAttention((0.5, 1.0))._ratio_profile
-        ensure_convrot_int8_linear_ops()
-        attention = graph.call_function(
-            torch.ops.piper_kernels.sparse_piper_attention_from_quantized.default,
-            args=(
-                tensors["query"],
-                tensors["query_scale"],
-                tensors["query_summary"],
-                tensors["key"],
-                tensors["key_scale"],
-                tensors["key_center"],
-                tensors["key_center_scale"],
-                tensors["key_summary"],
-                tensors["key_aux"],
-                tensors["value"],
-                tensors["value_scale_multiplier"],
-                tensors["value_mean"],
-                profile,
-                2,
-                128,
-                _MINMAX_ROUTING,
-            ),
-        )
-        attention.meta["val"] = torch.empty((1, 128, 2, 128), dtype=torch.bfloat16, device="cuda:0")
-        reshaped = graph.call_function(
-            torch.ops.aten.reshape.default, args=(attention, (1, 128, 256))
-        )
-        reshaped.meta["val"] = torch.empty((1, 128, 256), dtype=torch.bfloat16, device="cuda:0")
-        projected = graph.call_function(
-            torch.ops.piper_kernels.convrot_int8_linear.default,
-            args=(reshaped, tensors["weight"], tensors["scale"], None, 16),
-        )
-        projected.meta["val"] = torch.empty((1, 128, 384), dtype=torch.bfloat16, device="cuda:0")
-        graph.output(projected)
-    passes = compile_options(attention=True)["post_grad_custom_pre_pass"]
-    assert isinstance(passes, tuple)
-    for compiler_pass in passes:
-        compiler_pass(graph, is_inference=True)
-    targets = [node.target for node in graph.nodes if node.op == "call_function"]
-    fused = torch.ops.piper_kernels.convrot_int8_sparse_piper_attention_output.default in targets
-    assert fused is (platform in ("linux", "win32") and arch in ("gfx1200", "gfx1201"))
+        operand = torch.empty((1,), device="cuda:0")
+        assert (_backend.select_projection_backend(operand, head_dim=128) is not None) is expected
+        assert (_backend.select_output_backend(operand) is not None) is expected
 
 
 def _assert_projection_matches(operation, actual, expected, *, allow_empty_nan=False):
@@ -279,7 +221,7 @@ def test_h3_projections_match_sampled_fp64_math_through_100k(
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):
-        q = torch.ops.piper_kernels.convrot_int8_sparse_piper_project_query.default(
+        q = query._launch_query_projection_range(
             qdata,
             scale,
             weights[0],
@@ -358,9 +300,7 @@ def test_h3_chunked_output_matches_materialized_boundary_with_bounded_workspace(
     angles = torch.rand((sequence, head_dim * 3 // 4), device="cuda") * (2 * torch.pi)
     cos, sin = angles.cos(), angles.sin()
     query_args = qdata, scale, weights[0], scales[0], norm, cos, sin, 1e-5, head_dim**-0.5
-    q = torch.ops.piper_kernels.convrot_int8_sparse_piper_project_query.default(
-        *query_args, 0, head_dim=head_dim
-    )
+    q = query._launch_query_projection_range(*query_args, 0, head_dim=head_dim)
     k = torch.ops.piper_kernels.convrot_int8_sparse_piper_project_key.default(
         qdata, scale, weights[1], scales[1], norm, cos, sin, 1e-5, 0, head_dim=head_dim
     )
@@ -372,10 +312,15 @@ def test_h3_chunked_output_matches_materialized_boundary_with_bounded_workspace(
         head_dim=head_dim,
         value_format=int(ValueFormat.AMD_WMMA),
     )
-    profile = SparsePiperAttention((0.25,) * heads)._ratio_profile
-    attention_tail = *k, *v, profile, sequence // 64, sequence, 0
-    attention = torch.ops.piper_kernels.sparse_piper_attention_from_quantized.default(
-        *q, *attention_tail
+    sparse_attention = SparsePiperAttention((0.25,) * heads)
+    attention_tail = *k, *v, sparse_attention._ratio_profile, sequence // 64, sequence, 0
+    attention = _run_sparse_piper_attention_from_quantized(
+        q,
+        k,
+        v,
+        sparse_attention,
+        logical_sequence_length=sequence,
+        sparse_key_blocks=sequence // 64,
     )
     out_weight = torch.randint(
         -128, 128, (width, heads * head_dim), device="cuda", dtype=torch.int8
@@ -864,7 +809,7 @@ def test_amd_triton_fallbacks_cover_odd_d64_heads_unaligned_width_rotary_and_tra
         assert amd.default_execution_plan(
             qdata, w, operation="value", head_dim=head_dim, value_format=value_format
         ).kernel == ("gluon" if expect_v_gluon else "triton")
-        q_out = torch.ops.piper_kernels.convrot_int8_sparse_piper_project_query.default(
+        q_out = query._launch_query_projection_range(
             qdata, scale, w, ws, norm, cos, sin, 1e-5, head_dim**-0.5, 0, head_dim=head_dim
         )
         k_out = torch.ops.piper_kernels.convrot_int8_sparse_piper_project_key.default(

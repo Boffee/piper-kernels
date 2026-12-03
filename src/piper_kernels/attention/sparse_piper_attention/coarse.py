@@ -1,4 +1,4 @@
-"""Policy-independent coarse-attention residuals and compiler boundary for Sparse Piper."""
+"""Policy-independent coarse-attention residuals for Sparse Piper."""
 
 from __future__ import annotations
 
@@ -17,13 +17,6 @@ from ._contracts import (
     validate_block_lengths,
     validate_routing_mode,
 )
-
-
-def _preserve_coarse_residual_in_graph(*tensors: torch.Tensor) -> bool:
-    """Use the semantic boundary only when no compiled backward is required."""
-    return torch.compiler.is_compiling() and not (
-        torch.is_grad_enabled() and any(tensor.requires_grad for tensor in tensors)
-    )
 
 
 def validate_coarse_scale(coarse_scale: float) -> float:
@@ -335,58 +328,6 @@ def _coarse_residual_impl(
     )
 
 
-@torch.library.custom_op(
-    "piper_kernels::sparse_piper_coarse_residual",
-    mutates_args=(),
-)
-def _sparse_piper_coarse_residual_op(
-    query: torch.Tensor,
-    key: torch.Tensor,
-    value: torch.Tensor,
-    coarse_gate: torch.Tensor,
-    coarse_key_blocks: int,
-    coarse_scale: float,
-    routing_mode: int,
-    block_lengths: torch.Tensor | None = None,
-) -> torch.Tensor:
-    """Preserve a Q/K/V-derived coarse residual as one semantic operation."""
-    return _coarse_residual_impl(
-        query,
-        key,
-        value,
-        coarse_gate,
-        coarse_key_blocks=coarse_key_blocks,
-        coarse_scale=coarse_scale,
-        routing_mode=routing_mode,
-        block_lengths=block_lengths,
-    )
-
-
-@_sparse_piper_coarse_residual_op.register_fake
-def _sparse_piper_coarse_residual_op_fake(
-    query: torch.Tensor,
-    key: torch.Tensor,
-    value: torch.Tensor,
-    coarse_gate: torch.Tensor,
-    coarse_key_blocks: int,
-    coarse_scale: float,
-    routing_mode: int,
-    block_lengths: torch.Tensor | None = None,
-) -> torch.Tensor:
-    validate_routing_mode(routing_mode)
-    validate_coarse_residual_inputs(
-        query,
-        key,
-        value,
-        coarse_gate,
-        coarse_key_blocks,
-        coarse_scale,
-        block_lengths,
-        routing_label=_ROUTING_NAME_BY_MODE[routing_mode],
-    )
-    return torch.empty_like(query, memory_format=torch.contiguous_format)
-
-
 def sparse_piper_coarse_residual(
     query: torch.Tensor,
     key: torch.Tensor,
@@ -405,27 +346,6 @@ def sparse_piper_coarse_residual(
     complete physical K64 blocks whose valid rows occupy each block's prefix.
     ``coarse_key_blocks`` defaults to every available K64 block.
     """
-    routing_mode = routing_mode_from_name(routing)
-    if _preserve_coarse_residual_in_graph(query, key, value, coarse_gate):
-        resolved_coarse_key_blocks = (
-            (
-                block_lengths.numel()
-                if block_lengths is not None
-                else (query.shape[1] + _BLOCK_ROWS - 1) // _BLOCK_ROWS
-            )
-            if coarse_key_blocks is None
-            else coarse_key_blocks
-        )
-        return torch.ops.piper_kernels.sparse_piper_coarse_residual.default(
-            query,
-            key,
-            value,
-            coarse_gate,
-            resolved_coarse_key_blocks,
-            coarse_scale,
-            routing_mode,
-            block_lengths,
-        )
     return _coarse_residual_impl(
         query,
         key,
@@ -433,7 +353,7 @@ def sparse_piper_coarse_residual(
         coarse_gate,
         coarse_key_blocks=coarse_key_blocks,
         coarse_scale=coarse_scale,
-        routing_mode=routing_mode,
+        routing_mode=routing_mode_from_name(routing),
         block_lengths=block_lengths,
     )
 

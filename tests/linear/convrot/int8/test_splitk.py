@@ -16,7 +16,6 @@ from torch.nn import functional as F  # noqa: N812
 from triton.compiler.compiler import LazyDict
 
 import piper_kernels.linear.convrot  # noqa: F401 - register ConvRot custom ops
-from piper_kernels import compile_options
 from piper_kernels.linear.convrot.int8 import reference
 from piper_kernels.linear.convrot.int8.triton import select_int8_split_k
 from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
@@ -289,7 +288,7 @@ def test_gpu_splitk_torch_compile_fullgraph() -> None:
 
     with torch.inference_mode():
         eager = projection(activation)
-        compiled = torch.compile(projection, fullgraph=True, options=compile_options())(activation)
+        compiled = torch.compile(projection, fullgraph=True)(activation)
     assert torch.equal(compiled, eager)
 
 

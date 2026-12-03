@@ -20,6 +20,8 @@ from piper_kernels.fusions.convrot_int8_piper import triton as projection
 from piper_kernels.fusions.convrot_int8_piper._nvidia import gluon, policy
 from piper_kernels.linear.convrot.int8._nvidia import gluon_tma
 
+from .test_query import _launch_query_projection
+
 _SM120_TARGET = AcceleratorTarget("cuda", "sm120")
 _CUDA_ARCHS = [(8, 9), (12, 0)]
 # Only Q and K produce Q/K scales, so V runs once.
@@ -233,7 +235,7 @@ def test_other_nvidia_targets_have_no_dense_projection_policy(monkeypatch, capab
 def test_public_ops_dispatch_gluon_and_triton_kernels_on_hardware(operation, granularity):
     def run_op(operands):
         if operation == "query":
-            return torch.ops.piper_kernels.convrot_int8_piper_project_query.default(
+            return _launch_query_projection(
                 *operands, 1e-5, 128**-0.5, head_dim=128, qk_quantization=granularity
             )
         if operation == "key":

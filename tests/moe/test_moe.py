@@ -28,7 +28,6 @@ from torch.nn import functional as F  # noqa: N812
 from triton.backends.compiler import GPUTarget
 from triton.compiler.compiler import LazyDict
 
-from piper_kernels import compile_options
 from piper_kernels.linear.convrot import convrot_int8_linear
 from piper_kernels.linear.convrot.int8 import reference as int8_reference
 from piper_kernels.moe import (
@@ -2713,23 +2712,17 @@ def test_gpu_torch_compile_fullgraph(weight_format: MoEFormat, group_size: int) 
 
     with torch.inference_mode():
         eager_fn = run_functional(x, ids, wts)
-        compiled_fn = torch.compile(run_functional, fullgraph=True, options=compile_options())(
-            x, ids, wts
-        )
+        compiled_fn = torch.compile(run_functional, fullgraph=True)(x, ids, wts)
         assert torch.equal(compiled_fn, eager_fn)
 
         eager_prep = run_prepared(x, ids, wts)
-        compiled_prep = torch.compile(run_prepared, fullgraph=True, options=compile_options())(
-            x, ids, wts
-        )
+        compiled_prep = torch.compile(run_prepared, fullgraph=True)(x, ids, wts)
         torch.testing.assert_close(compiled_prep, eager_prep, rtol=1e-4, atol=1e-4)
 
         eager_out = torch.ones_like(x)
         compiled_out = eager_out.clone()
         run_inplace(x, ids, wts, eager_out)
-        torch.compile(run_inplace, fullgraph=True, options=compile_options())(
-            x, ids, wts, compiled_out
-        )
+        torch.compile(run_inplace, fullgraph=True)(x, ids, wts, compiled_out)
         assert torch.equal(compiled_out, eager_out)
 
 
@@ -3574,15 +3567,9 @@ def test_gpu_small_batch_compile_dynamic() -> None:
     assert counter_arg.frame_count == 1
 
     torch._dynamo.reset()
-    compiled_closure = torch.compile(
-        run_closure, fullgraph=True, dynamic=True, options=compile_options()
-    )
-    compiled_arg = torch.compile(
-        run_with_weights, fullgraph=True, dynamic=True, options=compile_options()
-    )
-    compiled_extras = torch.compile(
-        run_extras, fullgraph=True, dynamic=True, options=compile_options()
-    )
+    compiled_closure = torch.compile(run_closure, fullgraph=True, dynamic=True)
+    compiled_arg = torch.compile(run_with_weights, fullgraph=True, dynamic=True)
+    compiled_extras = torch.compile(run_extras, fullgraph=True, dynamic=True)
     with torch.inference_mode():
         for rows in (3, 7, 16, 1):
             x_dyn = torch.randn((rows, 256), device="cuda", dtype=torch.bfloat16)
@@ -4171,7 +4158,7 @@ def test_gpu_prefill_compile_dynamic_all_regimes() -> None:
     assert counter.frame_count == 1
 
     torch._dynamo.reset()
-    compiled = torch.compile(run_fn, fullgraph=True, dynamic=True, options=compile_options())
+    compiled = torch.compile(run_fn, fullgraph=True, dynamic=True)
     with torch.inference_mode():
         for rows in (3, 8, 32, 128, 1):
             x_d = torch.randn((rows, 256), device="cuda", dtype=torch.bfloat16)
@@ -6222,7 +6209,7 @@ def test_gpu_trellis_compile_dynamic_all_regimes(layout_kind: TrellisLayoutKind)
     assert counter.frame_count == 1
 
     torch._dynamo.reset()
-    compiled = torch.compile(run_fn, fullgraph=True, dynamic=True, options=compile_options())
+    compiled = torch.compile(run_fn, fullgraph=True, dynamic=True)
     with torch.inference_mode():
         for rows in (3, 8, 12, 32, 1):
             x_d = torch.randn((rows, 256), device="cuda", dtype=torch.bfloat16)

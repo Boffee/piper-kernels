@@ -17,7 +17,6 @@ import piper_kernels.ffn
 import piper_kernels.fusions
 import piper_kernels.fusions.convrot_int8_piper
 import piper_kernels.fusions.convrot_int8_sparse_piper
-import piper_kernels.fusions.residual_updates
 import piper_kernels.linear
 import piper_kernels.linear.convrot
 import piper_kernels.linear.convrot.int8
@@ -31,7 +30,6 @@ from piper_kernels import (
     causal_conv1d,
     coarse_attention,
     coarse_attention_residual,
-    compile_options,
     freeze_kv_chunks_,
     gated_delta_net,
     kv_chunk_storage_specs,
@@ -119,8 +117,6 @@ assert validate_qk_projection_inputs(
     norm_epsilon=1e-6,
     name="Q",
 ) == (1, 64, 1)
-assert "piper_kernels.fusions.attention._projected_qk_compile" not in sys.modules
-assert "piper_kernels.linear._compile_fx" not in sys.modules
 from piper_kernels.attention.piper_attention._nvidia import policy as n_pol
 sm120 = AcceleratorTarget("cuda", "sm120")
 n_plan = n_pol.select_execution_plan(sm120, head_dim=128, is_causal=False, query_length=128)
@@ -146,7 +142,7 @@ torch.cuda.get_device_capability, torch.cuda.get_device_properties = orig_cap, o
     subprocess.run([sys.executable, "-c", script], check=True)
 
 
-def test_compile_options_is_lazy_and_torchao_free() -> None:
+def test_root_import_is_lazy_and_torchao_free() -> None:
     script = """
 import builtins
 import importlib.util
@@ -170,18 +166,6 @@ builtins.__import__ = guarded_import
 importlib.util.find_spec = guarded_find_spec
 
 import piper_kernels
-assert "piper_kernels._inductor_options" not in sys.modules
-
-options = piper_kernels.compile_options(
-    attention=True,
-    attention_output=True,
-    residual_updates=True,
-)
-assert options["allow_buffer_reuse"] is False
-assert "pre_grad_custom_pass" not in options
-post = options["post_grad_custom_pre_pass"]
-assert isinstance(post, tuple) and len(post) == 1
-assert post[0].uuid()
 
 for forbidden_prefix in (
     "torchao",
@@ -257,7 +241,7 @@ def test_convrot_int8_fusion_packages_have_explicit_names(family: str) -> None:
     assert error.value.name == previous
 
 
-def test_subpackages_keep_compiler_modules_lazy_on_import() -> None:
+def test_subpackages_keep_kernel_modules_lazy_on_import() -> None:
     script = """
 import sys
 import piper_kernels.conv3d
@@ -265,23 +249,15 @@ import piper_kernels.linear.convrot
 import piper_kernels.linear.convrot.trellis
 import piper_kernels.ffn
 import piper_kernels.moe
-import piper_kernels.fusions.residual_updates
 import piper_kernels.fusions.convrot_int8_piper
 import piper_kernels.fusions.convrot_int8_sparse_piper
 
 for forbidden in (
-    "piper_kernels.compiler",
-    "piper_kernels._inductor_options",
     "piper_kernels.conv3d.convrot.int8.triton",
     "piper_kernels.linear.convrot.trellis._compile",
     "piper_kernels.ffn._convrot_int8",
     "piper_kernels.moe._compile",
     "piper_kernels.moe.triton",
-    "piper_kernels.fusions.residual_updates._compile",
-    "piper_kernels.fusions.convrot_int8_piper._compile",
-    "piper_kernels.fusions.convrot_int8_piper._output_compile",
-    "piper_kernels.fusions.convrot_int8_sparse_piper._compile",
-    "piper_kernels.fusions.convrot_int8_sparse_piper._output_compile",
 ):
     assert forbidden not in sys.modules, f"unexpected eager import: {forbidden}"
 """
@@ -303,7 +279,6 @@ def test_convrot_int8_projection_does_not_load_sparse_piper_fusion() -> None:
 import sys
 import piper_kernels.fusions.convrot_int8_projection.triton
 
-assert "piper_kernels.fusions.convrot_int8_sparse_piper._compile" not in sys.modules
 assert "piper_kernels.fusions.convrot_int8_sparse_piper.query" not in sys.modules
 assert "piper_kernels.fusions.convrot_int8_sparse_piper.key" not in sys.modules
 assert "piper_kernels.attention.sparse_piper_attention._quantized_dispatch" not in sys.modules
@@ -314,7 +289,6 @@ assert "piper_kernels.attention.sparse_piper_attention._quantized_dispatch" not 
 def test_public_packages_import() -> None:
     assert piper_kernels.__name__ == "piper_kernels"
     assert piper_kernels.PiperKVChunkPool is PiperKVChunkPool
-    assert piper_kernels.compile_options is compile_options
     assert piper_kernels.freeze_kv_chunks_ is freeze_kv_chunks_
     assert piper_kernels.kv_chunk_storage_specs is kv_chunk_storage_specs
     assert piper_kernels.merge_attention_lse is merge_attention_lse
@@ -336,7 +310,6 @@ def test_public_packages_import() -> None:
         "causal_conv1d",
         "coarse_attention",
         "coarse_attention_residual",
-        "compile_options",
         "freeze_kv_chunks_",
         "gated_delta_net",
         "kv_chunk_storage_specs",
@@ -371,7 +344,6 @@ def test_public_packages_import() -> None:
     assert not hasattr(piper_kernels.linear.convrot, "convrot_compile_options")
     assert not hasattr(piper_kernels.linear.convrot, "convrot_int8_compile_options")
     assert not hasattr(piper_kernels.conv3d.convrot.int8, "convrot_int8_conv3d_compile_options")
-    assert not hasattr(piper_kernels.fusions.residual_updates, "residual_updates_compile_options")
     assert not hasattr(
         piper_kernels.fusions.convrot_int8_piper, "convrot_int8_piper_compile_options"
     )
@@ -457,39 +429,41 @@ def test_moe_package_exports() -> None:
     assert piper_kernels.moe.prepare_input is piper_kernels.linear.prepare_input
 
 
-def test_compiler_module_public_exports_and_lazy_imports() -> None:
-    script = """
-    import sys
-
-    import piper_kernels.compiler as compiler
-
-    assert set(compiler.__all__) == {
-        "argument_metadata",
-        "bind_arguments",
-        "bind_call",
-        "call_in_schema_order",
-        "compile_options",
-        "node_tensor_metadata",
-        "schema_name",
-    }
-    for name in (
-        "argument_metadata",
-        "bind_arguments",
-        "bind_call",
-        "call_in_schema_order",
-        "node_tensor_metadata",
-        "schema_name",
+def test_removed_fx_compiler_modules_and_ops_are_absent() -> None:
+    assert not hasattr(piper_kernels, "compile_options")
+    for removed in (
+        "piper_kernels.compiler",
+        "piper_kernels._inductor_options",
+        "piper_kernels._fx",
+        "piper_kernels.linear._compile_fx",
+        "piper_kernels.linear._projection_views",
+        "piper_kernels.linear.convrot.int8._compile_fx",
+        "piper_kernels.fusions.residual_updates",
+        "piper_kernels.fusions.attention._head_slices",
+        "piper_kernels.fusions.attention._projected_qk_compile",
+        "piper_kernels.fusions.attention._residual_fold",
+        "piper_kernels.fusions.attention._sparse_compile",
+        "piper_kernels.fusions.convrot_int8_piper._compile",
+        "piper_kernels.fusions.convrot_int8_piper._output_compile",
+        "piper_kernels.fusions.convrot_int8_sparse_piper._compile",
+        "piper_kernels.fusions.convrot_int8_sparse_piper._output_compile",
     ):
-        assert callable(getattr(compiler, name))
-    assert not hasattr(compiler, "GraphPassHook")
-    assert not hasattr(compiler, "add_pre_grad_hook")
-    assert "piper_kernels._inductor_options" not in sys.modules
-    assert not any(mod.startswith("piper_kernels.linear") for mod in sys.modules)
-
-    assert callable(compiler.compile_options)
-    assert not any(mod.startswith("piper_kernels.linear") for mod in sys.modules)
-    """
-    subprocess.run([sys.executable, "-c", textwrap.dedent(script)], check=True)
+        with pytest.raises(ModuleNotFoundError) as error:
+            importlib.import_module(removed)
+        assert error.value.name is not None
+        assert removed.startswith(error.value.name)
+    for op_name in (
+        "residual_add_",
+        "convrot_int8_piper_project_query",
+        "convrot_int8_sparse_piper_project_query",
+        "convrot_int8_sparse_piper_attention_output",
+        "convrot_int8_sparse_piper_projected_query_attention_output_",
+        "piper_attention_from_quantized_query",
+        "piper_attention_from_quantized",
+        "sparse_piper_attention_from_quantized",
+        "sparse_piper_coarse_residual",
+    ):
+        assert not hasattr(torch.ops.piper_kernels, op_name)
 
 
 def test_weights_public_exports() -> None:

@@ -90,8 +90,8 @@ samples for numerical error. Attention samples retain the full key/value
 context. Records identify the reference, coverage, tolerance, and any additional
 comparison. Error against original floating weights includes quantization loss;
 agreement with a matching quantized reference measures implementation correctness.
-Pipeline comparisons verify the advertised compiler rewrites and compare the
-fused operation with the same materialized operation.
+Pipeline comparisons verify the fused `projected_attention` path and compare
+it with the same materialized operation.
 
 Peak extra device allocation includes outputs and workspace, excluding resident
 inputs and weights; compilation and validation allocations are excluded. It is

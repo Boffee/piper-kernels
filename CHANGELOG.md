@@ -110,6 +110,16 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- **Breaking:** Removed the Inductor post-grad FX compiler pipeline
+  (`piper_kernels.compile_options`, `piper_kernels.compiler`,
+  `piper_kernels._inductor_options`, `piper_kernels._fx`,
+  `piper_kernels.fusions.residual_updates`, and all FX attention/linear rewrite passes)
+  along with 9 FX-only internal custom operators. Call `piper_kernels.projected_attention`,
+  `piper_kernels.ffn.ffn`, `piper_kernels.linear.{prepare_input, linear_prepared, linear_projections}`,
+  and `piper_kernels.conv3d.conv3d` directly (eagerly or under plain `torch.compile`) for
+  fused projections, bounded attention-to-output execution, and in-place residual updates.
+  Migrated the attention-pipeline benchmark suite to `projected_attention`.
+
 - **Breaking:** Removed `sage_attention_2pp` (`piper_kernels.attention.sage_attention_2pp`,
   `piper_kernels::sage_attention_2pp`, `benchmarks/tune_sage_attention_2pp.py`, and
   `AcceleratorTarget.supports_fp8_fp16_mma`). Shared INT8 Q/K quantization kernels under

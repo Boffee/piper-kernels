@@ -23,7 +23,7 @@ class ProjectionBackend(Protocol):
 
     INT8 projection accumulates in INT32. Intermediate precision, compute tiles,
     fusion boundaries, launch counts, and device primitives belong to the
-    implementation, not graph rewrites or query-chunk orchestration.
+    implementation, not query-chunk orchestration.
     They do not change Q32/K64/V64 scale groups or 64-row routing summaries.
 
     Inputs and caller-owned outputs are contiguous on the same device. B is

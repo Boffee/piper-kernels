@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
 
 import torch
 
@@ -27,15 +26,9 @@ from piper_kernels.attention.sparse_piper_attention._contracts import (
 
 from . import _output as output_pipeline
 
-if TYPE_CHECKING:
-    from piper_kernels.attention.sparse_piper_attention._prepared import (
-        _PreparedSparsePiperAttention,
-    )
-
 DEFAULT_QUERY_CHUNK_ROWS = output_pipeline.DEFAULT_QUERY_CHUNK_ROWS
 _MIN_PROJECTED_GATE_PIPELINE_CHUNKS = 8
 
-AttentionProjector = output_pipeline.AttentionProjector
 ChunkProjector = output_pipeline.ChunkProjector
 CoarseGateChunkProjector = output_pipeline.AuxiliaryChunkProjector
 type QueryChunkProjector = Callable[[int, int], tuple[torch.Tensor, torch.Tensor, torch.Tensor]]
@@ -158,19 +151,16 @@ def allocate_query_storage(
     heads: int,
     rows: int,
     head_dim: int,
-    *,
-    summary_template: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Allocate tile-padded Q storage, Q scales, and summary buffers."""
     storage_sequence_length = padded_sequence_length(rows)
-    resolved_summary = template if summary_template is None else summary_template
     return (
         template.new_empty((batch, heads, storage_sequence_length, head_dim), dtype=torch.int8),
         template.new_empty(
             (batch, heads, storage_sequence_length // QUERY_SCALE_ROWS),
             dtype=torch.float32,
         ),
-        resolved_summary.new_empty(
+        template.new_empty(
             (batch, heads, storage_sequence_length // TILE_ROWS, head_dim),
             dtype=torch.float32,
         ),
@@ -221,16 +211,6 @@ def allocate_value_storage(
         template.new_empty((batch, heads, storage_tiles, 1), dtype=torch.float32),
         template.new_empty((batch, heads, storage_tiles, head_dim), dtype=torch.bfloat16),
     )
-
-
-@dataclass(frozen=True, slots=True)
-class _PreparedAttentionOutput:
-    """Shared launch state for one bounded attention-to-projection pipeline."""
-
-    attention: _PreparedSparsePiperAttention
-    sequence_length: int
-    coarse_output: torch.Tensor | None
-    coarse_gate: torch.Tensor | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -350,72 +330,6 @@ def prepare_attention_context(  # noqa: PLR0913, PLR0917
     )
 
 
-def prepare_attention(  # noqa: PLR0913, PLR0917
-    query: torch.Tensor,
-    query_scale: torch.Tensor,
-    query_summary: torch.Tensor,
-    key: torch.Tensor,
-    key_scale: torch.Tensor,
-    key_center: torch.Tensor,
-    key_center_scale: torch.Tensor,
-    key_summary: torch.Tensor,
-    key_aux: torch.Tensor,
-    value: torch.Tensor,
-    value_scale_multiplier: torch.Tensor,
-    value_mean: torch.Tensor,
-    ratio_profile: _SparsePiperRatioProfile,
-    sparse_key_blocks: int,
-    logical_sequence_length: int,
-    routing_mode: int,
-    block_lengths: torch.Tensor | None = None,
-    coarse_gate: torch.Tensor | None = None,
-    coarse_scale: float | None = None,
-    coarse_key_blocks: int | None = None,
-    sparse_query_blocks: int | None = None,
-    *,
-    has_projected_coarse_gate: bool = False,
-    force_tile_ids: torch.Tensor | None = None,
-    force_tile_counts: torch.Tensor | None = None,
-) -> _PreparedAttentionOutput:
-    """Prepare fine routing and, when requested, one shared coarse result."""
-    context = prepare_attention_context(
-        key,
-        key_scale,
-        key_center,
-        key_center_scale,
-        key_summary,
-        key_aux,
-        value,
-        value_scale_multiplier,
-        value_mean,
-        ratio_profile,
-        sparse_key_blocks,
-        logical_sequence_length,
-        routing_mode,
-        block_lengths,
-        coarse_gate,
-        coarse_scale,
-        coarse_key_blocks,
-        sparse_query_blocks,
-        has_projected_coarse_gate=has_projected_coarse_gate,
-        force_tile_ids=force_tile_ids,
-        force_tile_counts=force_tile_counts,
-    )
-    prepared, coarse_output = _quantized_dispatch._prepare_quantized_sparse_piper_query(
-        context.quantized_context,
-        query,
-        query_scale,
-        query_summary,
-        global_block_offset=0,
-    )
-    return _PreparedAttentionOutput(
-        attention=prepared,
-        sequence_length=context.sequence_length,
-        coarse_output=coarse_output,
-        coarse_gate=coarse_gate,
-    )
-
-
 def validate_coarse_gate(
     coarse_gate: torch.Tensor,
     *,
@@ -445,12 +359,11 @@ def _run_chunked_attention_pipeline(  # noqa: PLR0913
     output_features: int,
     query_chunk_rows: int,
     launch_chunk: output_pipeline.AttentionChunkLauncher,
-    project_chunk: ChunkProjector | None,
+    project_chunk: ChunkProjector,
     projector_tensors: Sequence[torch.Tensor],
     *,
     project_coarse_gate_chunk: CoarseGateChunkProjector | None = None,
     output_dtype: torch.dtype = torch.bfloat16,
-    project_attention: AttentionProjector | None = None,
     reuse_output_for_attention: bool = False,
     out: torch.Tensor | None = None,
 ) -> torch.Tensor:
@@ -486,56 +399,8 @@ def _run_chunked_attention_pipeline(  # noqa: PLR0913
         project_auxiliary_chunk=project_coarse_gate_chunk,
         auxiliary_pipeline_min_chunks=_MIN_PROJECTED_GATE_PIPELINE_CHUNKS,
         output_dtype=output_dtype,
-        project_attention=project_attention,
         reuse_output_for_attention=reuse_output_for_attention,
         out=out,
-    )
-
-
-def run_chunked_attention_output(
-    prepared: _PreparedAttentionOutput,
-    output_features: int,
-    query_chunk_rows: int,
-    project_chunk: ChunkProjector | None,
-    projector_tensors: Sequence[torch.Tensor],
-    *,
-    project_coarse_gate_chunk: CoarseGateChunkProjector | None = None,
-    output_dtype: torch.dtype = torch.bfloat16,
-    project_attention: AttentionProjector | None = None,
-    reuse_output_for_attention: bool = False,
-) -> torch.Tensor:
-    """Pipeline a materialized Q boundary through bounded attention output."""
-    prepared_attention = prepared.attention
-
-    def launch_chunk(
-        attention_chunk: torch.Tensor,
-        start: int,
-        rows: int,
-        gate_chunk: torch.Tensor | None,
-    ) -> None:
-        _quantized_dispatch._launch_quantized_sparse_piper_attention(
-            prepared_attention,
-            attention_chunk.transpose(1, 2),
-            query_block_offset=start // TILE_ROWS,
-            query_block_count=(rows + TILE_ROWS - 1) // TILE_ROWS,
-            coarse_output=prepared.coarse_output,
-            coarse_gate=gate_chunk,
-        )
-
-    return _run_chunked_attention_pipeline(
-        prepared_attention.query.data,
-        prepared.sequence_length,
-        prepared.coarse_output is not None,
-        prepared.coarse_gate,
-        output_features,
-        query_chunk_rows,
-        launch_chunk,
-        project_chunk,
-        projector_tensors,
-        project_coarse_gate_chunk=project_coarse_gate_chunk,
-        output_dtype=output_dtype,
-        project_attention=project_attention,
-        reuse_output_for_attention=reuse_output_for_attention,
     )
 
 
@@ -565,26 +430,20 @@ def launch_projected_query_chunk(
     )
 
 
-def run_chunked_projected_query_attention_output(  # noqa: PLR0913
+def run_chunked_projected_query_attention_output(
     prepared: _PreparedAttentionContext,
     output_features: int,
     query_chunk_rows: int,
     project_query_chunk: QueryChunkProjector,
-    project_chunk: ChunkProjector | None,
+    project_chunk: ChunkProjector,
     projector_tensors: Sequence[torch.Tensor],
     *,
     project_coarse_gate_chunk: CoarseGateChunkProjector | None = None,
     output_dtype: torch.dtype = torch.bfloat16,
-    project_attention: AttentionProjector | None = None,
     reuse_output_for_attention: bool = False,
     out: torch.Tensor | None = None,
-    global_row_offset: int = 0,
-    sequence_length: int | None = None,
 ) -> torch.Tensor:
     """Project, route, attend, and consume one bounded Q window at a time."""
-    target_sequence_length = (
-        prepared.sequence_length if sequence_length is None else sequence_length
-    )
 
     def launch_chunk(
         attention_chunk: torch.Tensor,
@@ -595,23 +454,17 @@ def run_chunked_projected_query_attention_output(  # noqa: PLR0913
         launch_projected_query_chunk(
             prepared,
             project_query_chunk,
-            global_row_offset + start,
+            start,
             rows,
             attention_chunk,
             coarse_gate=gate_chunk,
         )
 
-    coarse_gate = (
-        prepared.coarse_gate
-        if prepared.coarse_gate is None
-        or (global_row_offset == 0 and target_sequence_length == prepared.sequence_length)
-        else prepared.coarse_gate[:, global_row_offset : global_row_offset + target_sequence_length]
-    )
     return _run_chunked_attention_pipeline(
         prepared.quantized_context.kernel_context.key,
-        target_sequence_length,
+        prepared.sequence_length,
         prepared.quantized_context.pooled_value is not None,
-        coarse_gate,
+        prepared.coarse_gate,
         output_features,
         query_chunk_rows,
         launch_chunk,
@@ -619,7 +472,6 @@ def run_chunked_projected_query_attention_output(  # noqa: PLR0913
         projector_tensors,
         project_coarse_gate_chunk=project_coarse_gate_chunk,
         output_dtype=output_dtype,
-        project_attention=project_attention,
         reuse_output_for_attention=reuse_output_for_attention,
         out=out,
     )
@@ -635,9 +487,7 @@ __all__ = [
     "launch_projected_query_chunk",
     "new_projected_output",
     "output_sequence_length",
-    "prepare_attention",
     "prepare_attention_context",
-    "run_chunked_attention_output",
     "run_chunked_projected_query_attention_output",
     "validate_attention_output",
     "validate_coarse_gate",

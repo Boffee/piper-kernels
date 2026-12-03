@@ -1,37 +1,32 @@
 """Complete ConvRot INT8 projection/attention/output pipeline comparisons.
 
-Both implementations use the same prepared projection arithmetic. The fused
-implementation bounds query/output scratch; the materialized implementation
-retains the attention boundary. Quality checks sample the latter outside timing,
-without retaining a second full output or constructing quadratic FP references.
+Compares materialized ConvRot INT8 projections + standalone Piper attention against
+the direct ``projected_attention`` fast path that bounds query/output scratch.
+Quality checks sample the materialized output outside timing, without retaining a
+second full output or constructing quadratic FP references.
 """
 
 from __future__ import annotations
 
 import uuid
 from functools import partial
-from typing import TYPE_CHECKING, Any, cast
+from typing import Any, cast
 
 import torch
 from torch._inductor.custom_graph_pass import CustomInferenceAwareGraphPass
 from torch.nn import functional as F  # noqa: N812
 
-from piper_kernels import SparsePiperAttention, compile_options, piper_attention
+from piper_kernels import SparsePiperAttention, piper_attention, projected_attention
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.attention.piper_attention import _backend as dense_attention_backend
-from piper_kernels.attention.sparse_piper_attention import _backend as sparse_attention_backend
-from piper_kernels.attention.sparse_piper_attention._contracts import _MINMAX_ROUTING
 
 from .cases import PipelineCase
 from .inputs import normal_tensor, sample_indices
 from .providers import Implementation, Operation
 from .quality import QualityCheck, measure_quality, validate_output_metadata
 
-# Native imports require optional Triton; resolve them after support checks.
+# Resolve native fusion backends only after device and shape support checks.
 # ruff: noqa: PLC0415
-
-if TYPE_CHECKING:
-    from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
 
 _GROUP_SIZE = 64
 
@@ -130,6 +125,7 @@ class Pipeline(torch.nn.Module):
         return torch.cat((rotary, normalized[..., self.rotary_dim :]), dim=-1)
 
     def forward(self, hidden: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+        """Materialized ConvRot INT8 Q/K/V projections + standalone attention + O projection."""
         batch, sequence, _ = hidden.shape
         q = self._norm_rope(self.query(hidden), self.query_norm, cos, sin, self.heads)
         k = self._norm_rope(self.key(hidden), self.key_norm, cos, sin, self.kv_heads)
@@ -143,145 +139,26 @@ class Pipeline(torch.nn.Module):
             )
         return self.output(attended.reshape(batch, sequence, self.heads * self.head_dim))
 
-    def materialized(
-        self, hidden: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
-    ) -> torch.Tensor:
-        """Use the fused projection arithmetic, retaining a complete attention output."""
-        from piper_kernels.attention.piper_attention._quantized_dispatch import (
-            _piper_attention_from_quantized_op,
-            select_qk_quantization,
-        )
-        from piper_kernels.attention.sparse_piper_attention._quantized_dispatch import (
-            _sparse_piper_attention_from_quantized_op,
-        )
-        from piper_kernels.linear.convrot.int8 import _ops
-
-        qw, kw, vw = (
-            cast("ConvRotInt8Tensor", layer.weight) for layer in (self.query, self.key, self.value)
-        )
-        data, scale = _ops.prepare_input(hidden, _GROUP_SIZE)
-        if self.keep_ratio is None:
-            from piper_kernels.fusions.convrot_int8_piper import (
-                key as dense_key,
-            )
-            from piper_kernels.fusions.convrot_int8_piper import (
-                query as dense_query,
-            )
-            from piper_kernels.fusions.convrot_int8_piper import (
-                value as dense_value,
-            )
-
-            # Emit the Q/K scale granularity the target's dense attention reads, as the
-            # compiler pass does.
-            qk_quantization = select_qk_quantization(AcceleratorTarget.from_device(hidden.device))
-            q = dense_query._project_query_op(
-                data,
-                scale,
-                qw.qdata,
-                qw.scale,
-                self.query_norm,
-                cos,
-                sin,
-                1e-5,
-                self.head_dim**-0.5,
-                qk_quantization=qk_quantization,
-            )
-            k = dense_key._project_key_op(
-                data,
-                scale,
-                kw.qdata,
-                kw.scale,
-                self.key_norm,
-                cos,
-                sin,
-                1e-5,
-                qk_quantization=qk_quantization,
-            )
-            v = dense_value._project_value_op(
-                data,
-                scale,
-                vw.qdata,
-                vw.scale,
-                head_dim=self.head_dim,
-                is_causal=False,
-            )
-        else:
-            from piper_kernels.fusions.convrot_int8_sparse_piper import (
-                key as sparse_key,
-            )
-            from piper_kernels.fusions.convrot_int8_sparse_piper import (
-                query as sparse_query,
-            )
-            from piper_kernels.fusions.convrot_int8_sparse_piper import (
-                value as sparse_value,
-            )
-
-            q = sparse_query._project_query_op(
-                data,
-                scale,
-                qw.qdata,
-                qw.scale,
-                self.query_norm,
-                cos,
-                sin,
-                1e-5,
-                self.head_dim**-0.5,
-                _MINMAX_ROUTING,
-            )
-            k = sparse_key._project_key_op(
-                data,
-                scale,
-                kw.qdata,
-                kw.scale,
-                self.key_norm,
-                cos,
-                sin,
-                1e-5,
-                _MINMAX_ROUTING,
-            )
-            v = sparse_value._project_value_op(
-                data,
-                scale,
-                vw.qdata,
-                vw.scale,
-                head_dim=self.head_dim,
-                value_format=int(
-                    sparse_attention_backend.require_attention_backend(data).value_format
-                ),
-            )
-        # Do not charge the materialized path for storage its next stage no longer uses.
-        del data, scale
-        if self.keep_ratio is None:
-            attended = _piper_attention_from_quantized_op(
-                *q,
-                *k,
-                *v,
-                hidden.shape[1],
-                hidden.shape[1],
-                False,
-                self.dtype,
-            ).transpose(1, 2)
-        else:
-            assert self.sparse is not None
-            attended = _sparse_piper_attention_from_quantized_op(
-                *q,
-                *k,
-                *v,
-                self.sparse._ratio_profile,
-                hidden.shape[1] // 64,
-                hidden.shape[1],
-                _MINMAX_ROUTING,
-                output_dtype=self.dtype,
-            )
-        del q, k, v
-        return F.linear(
-            attended.reshape(hidden.shape[0], hidden.shape[1], self.heads * self.head_dim),
+    def fused(self, hidden: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+        """Direct fused ``projected_attention`` path with bounded query/output scratch."""
+        return projected_attention(
+            hidden,
+            self.query.weight,
+            self.key.weight,
+            self.value.weight,
             self.output.weight,
+            head_dim=self.head_dim,
+            q_norm_weight=self.query_norm,
+            k_norm_weight=self.key_norm,
+            cos=cos,
+            sin=sin,
+            sparse=self.sparse,
+            sparse_key_blocks=None if self.sparse is None else hidden.shape[1] // 64,
         )
 
 
 class CaptureFusion(CustomInferenceAwareGraphPass):
-    """Require the advertised full pipeline rewrite, and report its actual window."""
+    """Require the advertised direct fused projection/output ops, and report the window."""
 
     def __init__(self, *, sparse: bool) -> None:
         family = "convrot_int8_sparse_piper" if sparse else "convrot_int8_piper"
@@ -320,7 +197,6 @@ class CaptureFusion(CustomInferenceAwareGraphPass):
     def check(self) -> None:
         assert self.calls == 1, f"expected one compiled graph, got {self.calls}"
         assert self.targets.count(self.output_target) == 1, self.targets
-        assert f"{self.prefix}_project_query.default" not in self.targets, self.targets
         for name in ("key", "value"):
             assert self.targets.count(f"{self.prefix}_project_{name}.default") == 1, self.targets
 
@@ -373,7 +249,7 @@ def _build(case: PipelineCase, device: torch.device, *, fused: bool) -> Operatio
     )
     cos, sin = angles.cos().to(device), angles.sin().to(device)
     rows = sample_indices(case.sequence, device=device)
-    reference = model.materialized(hidden, cos, sin).index_select(1, rows).cpu()
+    reference = model(hidden, cos, sin).index_select(1, rows).cpu()
     configuration: dict[str, Any] = {
         "weight_format": "convrot_int8",
         "group_size": _GROUP_SIZE,
@@ -385,23 +261,14 @@ def _build(case: PipelineCase, device: torch.device, *, fused: bool) -> Operatio
         "rotary_dim": case.rotary_dim,
         "compile_time_included": False,
         "compiled": fused,
-        "materialized_projection_arithmetic": "same FP32 boundaries as fused projections",
         "quality_rows": rows.cpu().tolist(),
     }
     capture: CaptureFusion | None = None
     if fused:
         capture = CaptureFusion(sparse=case.keep_ratio is not None)
-        options = (
-            compile_options(attention=True, attention_output=True)
-            if case.keep_ratio is None
-            else compile_options(attention=True)
-        )
-        passes = options["post_grad_custom_pre_pass"]
-        assert isinstance(passes, tuple)
-        options["post_grad_custom_pre_pass"] = (*passes, capture)
-        # Compiler options contain graph-pass objects outside Torch's public type annotation.
+        options: dict[str, Any] = {"post_grad_custom_pre_pass": capture}
         torch.compiler.reset()
-        compiled = torch.compile(model, fullgraph=True, options=cast(Any, options))
+        compiled = torch.compile(model.fused, fullgraph=True, options=cast(Any, options))
         run = partial(compiled, hidden, cos, sin)
         run()
         capture.check()
@@ -411,7 +278,7 @@ def _build(case: PipelineCase, device: torch.device, *, fused: bool) -> Operatio
             query_chunk_rows=capture.query_chunk_rows,
         )
     else:
-        run = partial(model.materialized, hidden, cos, sin)
+        run = partial(model, hidden, cos, sin)
 
     def check(actual: torch.Tensor) -> QualityCheck:
         validate_output_metadata(actual, hidden.shape, model.dtype)
@@ -419,10 +286,10 @@ def _build(case: PipelineCase, device: torch.device, *, fused: bool) -> Operatio
             capture.check()
         return QualityCheck(
             metrics=measure_quality(actual.index_select(1, rows).cpu(), reference),
-            reference="materialized ConvRot INT8 pipeline with identical projection arithmetic",
+            reference="materialized ConvRot INT8 pipeline",
             sample_count=reference.numel(),
             total_count=actual.numel(),
-            relative_l2_limit=0.015,
+            relative_l2_limit=0.05,
         )
 
     return Operation(run=run, check=check, configuration=configuration)
@@ -433,7 +300,7 @@ def implementations(case: PipelineCase, device: torch.device) -> list[Implementa
     reason = _unsupported_reason(case, device)
     fused_reason = reason
     if reason is None and case.keep_ratio is not None and case.heads != case.kv_heads:
-        fused_reason = "sparse projection/output compiler fusion requires equal Q/KV heads"
+        fused_reason = "sparse projected_attention fast path requires equal Q/KV heads"
     return [
         Implementation(
             "convrot_int8_materialized",

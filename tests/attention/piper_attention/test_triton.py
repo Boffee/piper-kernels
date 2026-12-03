@@ -1298,9 +1298,7 @@ def test_chunk_centered_kv_token_sharding_invariance(is_causal: bool) -> None:
         grouped=grouped,
         storage_query_length=storage_total,
     )
-    sharded_output = _quantized_dispatch._piper_attention_from_quantized_op(
-        query_int8,
-        query_scale,
+    context = _quantized_dispatch.prepare_quantized_context(
         cat_key_int8,
         cat_key_scale,
         cat_key_center,
@@ -1308,10 +1306,15 @@ def test_chunk_centered_kv_token_sharding_invariance(is_causal: bool) -> None:
         cat_value_mul,
         cat_value_log,
         cat_value_mean,
-        total_length,
-        total_length,
-        is_causal,
-        torch.bfloat16,
+        query_length=total_length,
+        key_length=total_length,
+        is_causal=is_causal,
+    )
+    sharded_output = _quantized_dispatch.launch_quantized_attention_into(
+        context,
+        query_int8,
+        query_scale,
+        query.new_empty(query.shape, dtype=torch.bfloat16),
     )
     assert torch.equal(sharded_output, piper_attention(query, key, value, is_causal=is_causal))
 

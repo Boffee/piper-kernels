@@ -1,7 +1,6 @@
 """Pipeline comparisons preserve operation identity, graph evidence, and bounded storage."""
 
 from dataclasses import replace
-from types import SimpleNamespace
 from unittest.mock import Mock
 from weakref import ref
 
@@ -10,13 +9,8 @@ import torch
 from lib import suite_pipeline as pipeline
 from lib.cases import PipelineCase
 
-from piper_kernels import SparsePiperAttention
-from piper_kernels.attention.kernels.sparse_piper.layout import ValueFormat
-from piper_kernels.attention.sparse_piper_attention import _quantized_dispatch as sparse_dispatch
 from piper_kernels.fusions.convrot_int8_piper import output as dense_output
-from piper_kernels.fusions.convrot_int8_sparse_piper import key, query, value
 from piper_kernels.fusions.convrot_int8_sparse_piper import output as sparse_output
-from piper_kernels.linear.convrot.int8 import _ops
 
 
 def _case(**overrides):
@@ -80,69 +74,6 @@ def test_sparse_gqa_fusion_is_not_advertised_as_native(monkeypatch):
     assert "equal Q/KV heads" in implementations[1].unsupported_reason
 
 
-def test_materialized_releases_preparation_and_projections_before_next_stage(monkeypatch):
-    prepared, projections = [], []
-    monkeypatch.setattr(
-        pipeline.sparse_attention_backend,
-        "require_attention_backend",
-        lambda tensor: SimpleNamespace(value_format=ValueFormat.TRANSPOSED),
-    )
-
-    def temporary(references):
-        tensor = torch.empty(1)
-        references.append(ref(tensor))
-        return tensor
-
-    monkeypatch.setattr(
-        _ops, "prepare_input", lambda *args: (temporary(prepared), temporary(prepared))
-    )
-    for module, name, count in [
-        (query, "_project_query_op", 3),
-        (key, "_project_key_op", 6),
-        (value, "_project_value_op", 3),
-    ]:
-        monkeypatch.setattr(
-            module,
-            name,
-            lambda *args, count=count, **kwargs: tuple(
-                temporary(projections) for _ in range(count)
-            ),
-        )
-
-    def attention(*args, **kwargs):
-        assert all(reference() is None for reference in prepared)
-        assert len(projections) == 12
-        assert all(reference() is not None for reference in projections)
-        assert args[12].units == (500_000, 500_000)
-        assert kwargs["output_dtype"] == torch.float16
-        return torch.empty(1, 64, 2, 64)
-
-    monkeypatch.setattr(sparse_dispatch, "_sparse_piper_attention_from_quantized_op", attention)
-
-    def linear(*args):
-        assert all(reference() is None for reference in (*prepared, *projections))
-        return torch.empty(1)
-
-    monkeypatch.setattr(pipeline.F, "linear", linear)
-    layer = SimpleNamespace(weight=SimpleNamespace(qdata=torch.empty(1), scale=torch.empty(1)))
-    model = SimpleNamespace(
-        query=layer,
-        key=layer,
-        value=layer,
-        output=layer,
-        query_norm=torch.empty(64),
-        key_norm=torch.empty(64),
-        keep_ratio=0.5,
-        sparse=SparsePiperAttention((0.5, 0.5)),
-        heads=2,
-        head_dim=64,
-        dtype=torch.float16,
-    )
-    pipeline.Pipeline.materialized(
-        model, torch.empty(1, 64, 128), torch.empty(64, 32), torch.empty(64, 32)
-    )
-
-
 def _fused_graph(sparse, argument_style):
     module = sparse_output if sparse else dense_output
     target = module._projected_query_attention_output_op._opoverload
@@ -187,17 +118,21 @@ def test_capture_reports_actual_window_without_rewriting_graph(sparse, argument_
 def test_build_samples_reference_then_releases_full_output(monkeypatch):
     outputs = []
 
-    def materialized(hidden, cos, sin):
+    def forward(hidden, cos, sin):
         tensor = torch.ones_like(hidden)
         outputs.append(ref(tensor))
         return tensor
 
-    model = SimpleNamespace(
-        dtype=torch.bfloat16,
-        materialized=materialized,
-        eval=lambda: model,
-    )
-    monkeypatch.setattr(pipeline, "Pipeline", lambda *args: model)
+    class _FakeModel:
+        dtype = torch.bfloat16
+
+        def eval(self):
+            return self
+
+        def __call__(self, hidden, cos, sin):
+            return forward(hidden, cos, sin)
+
+    monkeypatch.setattr(pipeline, "Pipeline", lambda *args: _FakeModel())
     case = _case(sequence=8193)
     operation = pipeline._build(case, torch.device("cpu"), fused=False)
     assert outputs[0]() is None
@@ -215,14 +150,14 @@ def test_build_samples_reference_then_releases_full_output(monkeypatch):
 def test_fused_pipeline_build_resets_dynamo_across_cases(monkeypatch):
     original_compile = torch.compile
 
-    def compile_eager(model, *, fullgraph=False, options=None, **_kwargs):
-        return original_compile(model, fullgraph=fullgraph, backend="eager")
+    def compile_eager(fn, *, fullgraph=False, options=None, **_kwargs):
+        return original_compile(fn, fullgraph=fullgraph, backend="eager")
 
     monkeypatch.setattr(
         pipeline.Pipeline, "forward", lambda self, hidden, cos, sin: torch.zeros_like(hidden)
     )
     monkeypatch.setattr(
-        pipeline.Pipeline, "materialized", lambda self, hidden, cos, sin: torch.zeros_like(hidden)
+        pipeline.Pipeline, "fused", lambda self, hidden, cos, sin: torch.zeros_like(hidden)
     )
     monkeypatch.setattr(torch, "compile", compile_eager)
     monkeypatch.setattr(pipeline.CaptureFusion, "check", lambda self: None)

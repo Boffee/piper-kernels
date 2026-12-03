@@ -10,7 +10,6 @@ from _accelerators import ensure_convrot_int8_linear_ops, exact_sm120_available
 from _oracles import rotate_groups
 from torch import nn
 
-from piper_kernels import compile_options
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.linear.convrot import convrot_int8_linear
 from piper_kernels.linear.convrot.int8 import _backend
@@ -113,11 +112,7 @@ def test_triton_linear_supports_mixed_precision_bias(
         return torch.nn.functional.linear(value, weight, offset)
 
     expected = linear(activation, qdata, scale, 256, bias)
-    call = (
-        torch.compile(projection, fullgraph=True, options=compile_options())
-        if compiled
-        else projection
-    )
+    call = torch.compile(projection, fullgraph=True) if compiled else projection
     actual = call(activation, bias)
 
     assert actual.dtype is torch.bfloat16
@@ -1770,11 +1765,7 @@ def test_cuda_autocast_normalizes_semantic_linear(
     def projection(value: torch.Tensor, offset: torch.Tensor) -> torch.Tensor:
         return torch.nn.functional.linear(value, weight, offset)
 
-    call = (
-        torch.compile(projection, fullgraph=True, options=compile_options())
-        if compiled
-        else projection
-    )
+    call = torch.compile(projection, fullgraph=True) if compiled else projection
     with grad_mode(), torch.autocast("cuda", dtype=autocast_dtype):
         actual = call(input, bias)
     with torch.no_grad():

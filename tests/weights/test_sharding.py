@@ -13,7 +13,6 @@ from _accelerators import (
 from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.nn import functional as F  # noqa: N812
 
-from piper_kernels import compile_options
 from piper_kernels.gguf import GGUFQuantizationType
 from piper_kernels.linear.convrot.trellis import reference as trellis_reference
 from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
@@ -214,9 +213,7 @@ def test_cuda_quantized_linear_composition(compiled, creation_device):
     linear = F.linear
     if compiled:
         torch.compiler.reset()
-        linear = torch.compile(
-            F.linear, fullgraph=True, options=compile_options({"triton.cudagraphs": False})
-        )
+        linear = torch.compile(F.linear, fullgraph=True, options={"triton.cudagraphs": False})
     with torch.no_grad():
         expected = F.linear(activation, full.to("cuda"), bias).float()
         for dim in (0, 1):
@@ -552,9 +549,7 @@ def test_cuda_trellis_linear_composition(mode, compiled, creation_device):
     linear = F.linear
     if compiled:
         torch.compiler.reset()
-        linear = torch.compile(
-            F.linear, fullgraph=True, options=compile_options({"triton.cudagraphs": False})
-        )
+        linear = torch.compile(F.linear, fullgraph=True, options={"triton.cudagraphs": False})
     with torch.no_grad():
         full_cuda = full.to("cuda")
         for batch_rows in (2, 32):

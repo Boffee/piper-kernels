@@ -11,7 +11,6 @@ from piper_kernels._triton.targets import AcceleratorTarget
 
 DEFAULT_QUERY_CHUNK_ROWS = 8192
 
-type AttentionProjector = Callable[[torch.Tensor], torch.Tensor]
 type ChunkProjector = Callable[[torch.Tensor, torch.Tensor, int, int], None]
 type AuxiliaryChunkProjector = Callable[[torch.Tensor, int, int], None]
 type AttentionChunkLauncher = Callable[[torch.Tensor, int, int, torch.Tensor | None], None]
@@ -77,14 +76,13 @@ def run_chunked_attention_output(  # noqa: PLR0912, PLR0913, PLR0915
     output_features: int,
     query_chunk_rows: int,
     launch_chunk: AttentionChunkLauncher,
-    project_chunk: ChunkProjector | None,
+    project_chunk: ChunkProjector,
     projector_tensors: Sequence[torch.Tensor],
     *,
     auxiliary_input: torch.Tensor | None = None,
     project_auxiliary_chunk: AuxiliaryChunkProjector | None = None,
     auxiliary_pipeline_min_chunks: int = 8,
     output_dtype: torch.dtype = torch.bfloat16,
-    project_attention: AttentionProjector | None = None,
     out: torch.Tensor | None = None,
     reuse_output_for_attention: bool = False,
     overlap_streams: bool | None = None,
@@ -109,10 +107,6 @@ def run_chunked_attention_output(  # noqa: PLR0912, PLR0913, PLR0915
     each attention window's temporary storage. For each batch element, the chunk
     projector must read the entire window into separate storage before writing
     its output rows. Narrow outputs retain bounded attention buffers.
-
-    A whole-output projector materializes attention first, for example to derive a
-    global activation scale. It owns its output allocation; out applies only to
-    chunk projection.
     """
     if overlap_streams and device.type != "cuda":
         raise ValueError("stream overlap requires a CUDA or HIP device")
@@ -122,14 +116,10 @@ def run_chunked_attention_output(  # noqa: PLR0912, PLR0913, PLR0915
         for start in range(0, sequence_length, query_chunk_rows)
     ]
     chunk_count = len(chunk_ranges)
-    use_stream_overlap = (
-        project_attention is None
-        and chunk_count > 1
-        and (
-            AcceleratorTarget.from_device(device).is_nvidia_cuda
-            if overlap_streams is None
-            else overlap_streams
-        )
+    use_stream_overlap = chunk_count > 1 and (
+        AcceleratorTarget.from_device(device).is_nvidia_cuda
+        if overlap_streams is None
+        else overlap_streams
     )
     pipeline_auxiliary = (
         use_stream_overlap
@@ -158,19 +148,6 @@ def run_chunked_attention_output(  # noqa: PLR0912, PLR0913, PLR0915
         project_auxiliary_chunk(chunk, start, rows)
         return chunk
 
-    if project_attention is not None:
-        # A global activation scale requires every attention row before projection.
-        attention = torch.empty(attention_shape, device=device, dtype=output_dtype)
-        for start, rows in chunk_ranges:
-            launch_chunk(
-                attention[:, start : start + rows],
-                start,
-                rows,
-                get_auxiliary_chunk(start, rows),
-            )
-        return project_attention(attention)
-
-    assert project_chunk is not None
     output_shape = (batch, sequence_length, output_features)
     if out is None:
         output = torch.empty(output_shape, device=device, dtype=output_dtype)

@@ -7,7 +7,6 @@ import torch
 
 from piper_kernels._residual import ResidualAdd, validate_residual_add
 from piper_kernels.attention.kernels.qk_quantization.int8.sage.reference import (
-    count_query_scales,
     resolve_qk_quantization,
 )
 from piper_kernels.attention.piper_attention import _quantized_dispatch as attention
@@ -129,43 +128,27 @@ class DenseOutputOperands:
         self,
         query_shape: tuple[int, int, int, int],
         capacity: int,
-        *,
-        context: attention.QuantizedContext | None = None,
-        query_buffers: tuple[torch.Tensor, torch.Tensor] | None = None,
-    ) -> tuple[
-        attention.QuantizedContext,
-        tuple[torch.Tensor, torch.Tensor],
-        Callable[[int, int, torch.Tensor], None],
-    ]:
+    ) -> Callable[[int, int, torch.Tensor], None]:
         """Prepare native projection/attention state and reusable Q scratch for chunked launches."""
         batch, heads, sequence, head_dim = query_shape
         backend = _backend.require_projection_backend(self.input_qdata, head_dim=head_dim)
-        if context is None:
-            context = attention.prepare_quantized_context(
-                self.key,
-                self.key_scale,
-                self.key_center,
-                self.value,
-                self.multiplier,
-                self.log_scale,
-                self.value_mean,
-                query_length=sequence,
-                key_length=self.key_length,
-                is_causal=self.is_causal,
-            )
-        if query_buffers is None:
-            padded_capacity = (capacity + 63) // 64 * 64
-            # Q scales follow the granularity of the validated K scales.
-            granularity = resolve_qk_quantization(self.key_scale, self.key.shape[2])
-            query_buffers = (
-                self.input_qdata.new_empty((batch, heads, padded_capacity, head_dim)),
-                self.input_qdata.new_empty(
-                    (batch, heads, count_query_scales(padded_capacity, granularity)),
-                    dtype=torch.float32,
-                ),
-            )
-        active_buffers = query_buffers
-        active_context = context
+        context = attention.prepare_quantized_context(
+            self.key,
+            self.key_scale,
+            self.key_center,
+            self.value,
+            self.multiplier,
+            self.log_scale,
+            self.value_mean,
+            query_length=sequence,
+            key_length=self.key_length,
+            is_causal=self.is_causal,
+        )
+        # Q scales follow the granularity of the validated K scales.
+        granularity = resolve_qk_quantization(self.key_scale, self.key.shape[2])
+        query_buffers = query._new_outputs(
+            self.input_qdata, (batch, capacity, heads, head_dim), granularity
+        )
 
         def launch_window(
             global_start: int,
@@ -185,16 +168,16 @@ class DenseOutputOperands:
                 self.query_bias,
                 chunk_start=global_start,
                 chunk_rows=rows,
-                out=active_buffers,
+                out=query_buffers,
             )
             attention.launch_quantized_attention_into(
-                active_context,
-                *active_buffers,
+                context,
+                *query_buffers,
                 attention_chunk.transpose(1, 2),
                 global_row_offset=global_start,
             )
 
-        return context, query_buffers, launch_window
+        return launch_window
 
     def prepare_chunk_projector(
         self,
@@ -221,14 +204,8 @@ class DenseOutputOperands:
         self,
         query_shape: tuple[int, int, int, int],
         *,
-        output_backend: linear_backend.LinearBackend | None = None,
         residual_add: ResidualAdd | None = None,
         out: torch.Tensor | None = None,
-        global_row_offset: int = 0,
-        sequence_length: int | None = None,
-        query_chunk_rows: int | None = None,
-        context: attention.QuantizedContext | None = None,
-        query_buffers: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
         """Run validated Q windows through attention and a chunk projector.
 
@@ -236,26 +213,19 @@ class DenseOutputOperands:
         hold live data, so attention then uses separate bounded buffers.
         """
         batch, heads, sequence, head_dim = query_shape
-        target_sequence = sequence if sequence_length is None else sequence_length
         resolved_chunk_rows = _schedule.select_query_chunk_rows(
-            (batch, heads, target_sequence, head_dim),
+            (batch, heads, sequence, head_dim),
             self.input_qdata.device,
-            self.query_chunk_rows if query_chunk_rows is None else query_chunk_rows,
+            self.query_chunk_rows,
             is_causal=self.is_causal,
         )
-        resolved_output_backend = (
-            linear_backend.require_linear_backend(self.input_qdata)
-            if output_backend is None
-            else output_backend
-        )
-        _context, _buffers, launch_window = self.prepare_window_runner(
+        resolved_output_backend = linear_backend.require_linear_backend(self.input_qdata)
+        launch_window = self.prepare_window_runner(
             query_shape,
-            min(resolved_chunk_rows, target_sequence),
-            context=context,
-            query_buffers=query_buffers,
+            min(resolved_chunk_rows, sequence),
         )
         project_chunk, retained = self.prepare_chunk_projector(
-            target_sequence,
+            sequence,
             resolved_chunk_rows,
             backend=resolved_output_backend,
             residual_add=residual_add,
@@ -264,10 +234,10 @@ class DenseOutputOperands:
         def launch_chunk(
             output: torch.Tensor, start: int, rows: int, _auxiliary: torch.Tensor | None
         ) -> None:
-            launch_window(global_row_offset + start, rows, output)
+            launch_window(start, rows, output)
 
         return pipeline.run_chunked_attention_output(
-            (batch, target_sequence, heads, head_dim),
+            (batch, sequence, heads, head_dim),
             self.input_qdata.device,
             self.weight_qdata.shape[0],
             resolved_chunk_rows,

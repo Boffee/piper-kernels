@@ -422,73 +422,24 @@ Key contracts:
 - **Modular KV-cached LLM decode:** Keep stateful KV-cached attention modular with
   `prepare_input`, `linear_projections`, `freeze_kv_chunks_`, and `piper_attention_decode`.
 
-## Compile and fuse projections
+## Compilation
 
-Standalone attention works with `torch.compile(piper_attention, fullgraph=True)`.
-Replacing `SparsePiperAttention` with another profile of the same head count and
-routing policy reuses compiled graphs (including compatible fusions). Because
-runtime profiles disable automatic CUDA graph capture around those ops, use
-explicit CUDA graphs when a profile is fixed and recapture if it changes.
+Standalone attention (`piper_attention`, `SparsePiperAttention`) and
+`projected_attention` compile directly with `torch.compile(..., fullgraph=True)`
+without custom Inductor compiler options. Replacing `SparsePiperAttention` with
+another profile of the same head count and routing policy reuses compiled
+graphs. Because runtime profiles and multi-chunk fused attention disable
+automatic Inductor CUDA graph capture around those ops, use explicit CUDA graphs
+when a profile is fixed and recapture if it changes.
 
-For quantized projection/output fusion, pass `piper_kernels.compile_options` to
-`torch.compile(..., options=...)` following [compiler options](weights.md#compile-a-model):
-
-```python
-from piper_kernels import compile_options
-
-# Dense or sparse ConvRot INT8 projection fusions:
-options = compile_options(attention=True)
-# Add bounded dense ConvRot INT8 attention-to-output fusion (off by default):
-options = compile_options(attention=True, attention_output=True)
-```
-
-`attention=True` folds eligible ConvRot INT8 dense and sparse Piper projection
-patterns (including sparse bounded output fusion); `attention_output=True`
-additionally enables bounded dense ConvRot INT8 attention-to-output fusion (and
-implies `attention=True`). ConvRot INT8 dense fusion supports MHA/GQA and targets
-NVIDIA SM89/SM120 and AMD RDNA4; sparse targets SM8x/SM120 and RDNA4. See the
-[fusion guide](../src/piper_kernels/fusions/convrot_int8_piper/README.md) for
-matchers, storage contracts, and bounded-window internals.
-
-### Update a residual stream in place
-
-When a compiled block writes gated attention (or other residual) outputs back into its
-residual input via `hidden.copy_(...)`, `compile_options(residual_updates=True)`
-computes eligible additions in place without allocating intermediate full-size
-output buffers (for FFNs, pass `residual=hidden, out=hidden` directly to
-`piper_kernels.ffn.ffn`):
-
-```python
-from piper_kernels import compile_options
-
-options = compile_options(
-    attention=True,
-    attention_output=True,
-    residual_updates=True,
-)
-
-
-def update_block(hidden, *block_inputs):
-    return hidden.copy_(block(hidden, *block_inputs))
-
-
-compiled = torch.compile(update_block, fullgraph=True, options=options)
-```
-
-Returning `hidden.copy_(...)` declares that the caller will not read `hidden` (or
-any view of it) after the call; if the block reads the original input afterward,
-Inductor inserts a copy instead. Per-token indexed gates
-(`base + gate[indices] * update`) and eligible Q-projected ConvRot INT8 attention
-outputs fold into the add; row-broadcast gates stay unchanged. In-place adds round
-separately per update (ConvRot INT8 uses fused 16-bit
+For in-place gated residual updates without full-size intermediate output
+buffers, pass `residual=hidden, residual_gate=..., residual_gate_indices=..., out=hidden`
+(and optionally `head_slices=2` to halve active K/V memory) directly to
+`projected_attention`. ConvRot INT8 fused attention uses fused 16-bit
 [residual epilogues](../src/piper_kernels/linear/convrot/int8/_nvidia/gluon_tma.py)
-on SM120 and RDNA4).
-
-Eligible folded ConvRot INT8 attention runs in two sequential head slices when
-head counts are even and output widths align, trading slightly lower active K/V
-memory for small quantization rounding differences; see
-[in-place residual adds](../src/piper_kernels/fusions/convrot_int8_piper/README.md#in-place-residual-adds)
-for matcher, slicing, and buffer details.
+on SM120 and RDNA4; see the
+[fusion internals](../src/piper_kernels/fusions/convrot_int8_piper/README.md)
+for storage contracts, bounded-window internals, and head slicing.
 
 Return to [README](../README.md), [weights](weights.md), or
 [benchmarks](../benchmarks/README.md).

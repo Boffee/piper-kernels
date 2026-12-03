@@ -208,9 +208,7 @@ def test_padded_quantized_boundary_matches_native_dense(head_dim, causal, dtype,
         if plan.derive_value_log_bound
         else F.pad(context.value_log_scale.float(), (0, padding))
     )
-    prepared = (
-        qdata,
-        qs,
+    quantized_context = dispatch.prepare_quantized_context(
         F.pad(context.key, (0, 0, 0, storage - context.key.shape[2])),
         context.key_scale if grouped else F.pad(context.key_scale, (0, padding)),
         context.key_center,
@@ -218,12 +216,12 @@ def test_padded_quantized_boundary_matches_native_dense(head_dim, causal, dtype,
         F.pad(context.value_scale_multiplier, (0, padding)),
         logs,
         context.value_mean,
-        sequence,
-        k.shape[2],
-        causal,
-        dtype,
+        query_length=sequence,
+        key_length=k.shape[2],
+        is_causal=causal,
     )
-    actual = torch.ops.piper_kernels.piper_attention_from_quantized.default(*prepared)
+    actual = torch.empty((2, 4, sequence, head_dim), device="cuda", dtype=dtype)
+    dispatch.launch_quantized_attention_into(quantized_context, qdata, qs, actual)
     expected = piper_attention(q, k, v, is_causal=causal)
     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
@@ -241,13 +239,20 @@ def test_context_fake_paths_do_not_probe_hardware(monkeypatch, batch):
         v, mult, logs, mean = torch.ops.piper_kernels.convrot_int8_piper_project_value.default(
             *operands[:4], head_dim=64, is_causal=True
         )
-        q = torch.empty((batch, 6, 128, 64), device="cuda:0", dtype=torch.int8)
-        qs = torch.empty((batch, 6, 4), device="cuda:0")
-        out = torch.ops.piper_kernels.piper_attention_from_quantized.default(
-            q, qs, k, ks, kc, v, mult, logs, mean, 65, 65, True, torch.bfloat16
+        dispatch.validate_quantized_context(
+            k,
+            ks,
+            kc,
+            v,
+            mult,
+            logs,
+            mean,
+            query_shape=(batch, 6, 65, 64),
+            query_device=k.device,
+            key_length=65,
+            is_causal=True,
+            output_dtype=torch.bfloat16,
         )
-        assert out.shape == (batch, 6, 65, 64)
-        assert out.dtype is torch.bfloat16
 
 
 @pytest.mark.gpu
@@ -345,9 +350,7 @@ def test_value_bounds_large_constant_chunk_scale(input_features, constant_value)
             dtype=torch.float32,
         )
         k_center = torch.zeros((1, 2, 2, 128), device="cuda", dtype=torch.float32)
-        out = torch.ops.piper_kernels.piper_attention_from_quantized.default(
-            qdata,
-            qs,
+        quantized_context = dispatch.prepare_quantized_context(
             k_int8,
             k_scales,
             k_center,
@@ -355,10 +358,11 @@ def test_value_bounds_large_constant_chunk_scale(input_features, constant_value)
             multipliers,
             logs,
             mean,
-            1088,
-            1088,
-            False,
-            torch.bfloat16,
+            query_length=1088,
+            key_length=1088,
+            is_causal=False,
         )
+        out = torch.empty((1, 2, 1088, 128), device="cuda", dtype=torch.bfloat16)
+        dispatch.launch_quantized_attention_into(quantized_context, qdata, qs, out)
         assert torch.isfinite(out).all()
         torch.testing.assert_close(out, torch.full_like(out, constant_value), atol=0, rtol=0)

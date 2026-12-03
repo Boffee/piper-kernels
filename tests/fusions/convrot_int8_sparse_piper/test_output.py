@@ -51,20 +51,33 @@ def _arguments(
     bias: bool,
     bias_dtype: torch.dtype = torch.bfloat16,
     input_scale: torch.Tensor | None = None,
-) -> tuple[tuple[object, ...], torch.Tensor]:
+    block_lengths: torch.Tensor | None = None,
+) -> tuple[tuple[object, ...], tuple[object, ...], torch.Tensor]:
     operands = _operands(batch=batch, sequence_length=sequence_length)
-    prepared_query, prepared_key, prepared_value = _prepare(operands)
+    prepared_query, prepared_key, prepared_value = _prepare(operands, block_lengths=block_lengths)
     attention = SparsePiperAttention((0.5, 1.0))
     sparse_key_blocks = max(1, sequence_length // 64)
     weight, scale, projected_bias = _projection(bias=bias, bias_dtype=bias_dtype)
-    arguments = (
-        *prepared_query,
+    query_prefix = (
+        operands.input_qdata,
+        operands.input_scale,
+        operands.query_weight,
+        operands.query_weight_scale,
+        operands.query_norm,
+        operands.cos,
+        operands.sin,
+        1e-5,
+        _HEAD_DIM**-0.5,
+    )
+    attention_tail = (
         *prepared_key,
         *prepared_value,
         attention._ratio_profile,
         sparse_key_blocks,
         sequence_length,
         attention._routing_mode,
+    )
+    projection_args = (
         weight,
         scale,
         projected_bias,
@@ -89,7 +102,11 @@ def _arguments(
             None,
             input_scale,
         )
-    return arguments, expected
+    return (
+        (*query_prefix, *attention_tail, *projection_args),
+        (*prepared_query, *attention_tail),
+        expected,
+    )
 
 
 def _padded_arguments(
@@ -98,14 +115,14 @@ def _padded_arguments(
     sparse_query_blocks: int | None,
 ) -> tuple[tuple[object, ...], torch.Tensor]:
     sequence_length = 192
-    arguments, _unbounded_expected = _arguments(
+    block_lengths = torch.tensor([64, 17, 51], device="cuda", dtype=torch.int32)
+    op_arguments, attention_arguments, _unbounded_expected = _arguments(
         batch=1,
         sequence_length=sequence_length,
         bias=True,
+        block_lengths=block_lengths,
     )
-    attention_arguments = arguments[:16]
-    projection_arguments = arguments[16:]
-    block_lengths = torch.tensor([64, 17, 51], device="cuda", dtype=torch.int32)
+    projection_arguments = op_arguments[-4:]
     coarse_gate = (
         torch.randn(
             (1, sequence_length, _HEADS, _HEAD_DIM),
@@ -117,22 +134,24 @@ def _padded_arguments(
     )
     coarse_scale = 0.125 if coarse else None
     coarse_key_blocks = sequence_length // 64 if coarse else None
-    if coarse:
-        assert coarse_gate is not None
-        materialized_attention = torch.ops.piper_kernels.sparse_piper_attention_from_quantized(
-            *attention_arguments,
-            block_lengths,
-            sparse_query_blocks,
-            coarse_gate=coarse_gate,
-            coarse_scale=coarse_scale,
-            coarse_key_blocks=coarse_key_blocks,
-        )
-    else:
-        materialized_attention = torch.ops.piper_kernels.sparse_piper_attention_from_quantized(
-            *attention_arguments,
-            block_lengths,
-            sparse_query_blocks,
-        )
+    attention = SparsePiperAttention((0.5, 1.0))
+    prepared_query = attention_arguments[:3]
+    prepared_key = attention_arguments[3:9]
+    prepared_value = attention_arguments[9:12]
+    sparse_key_blocks = sequence_length // 64
+    materialized_attention = _run_sparse_piper_attention_from_quantized(
+        prepared_query,  # type: ignore[arg-type]
+        prepared_key,  # type: ignore[arg-type]
+        prepared_value,  # type: ignore[arg-type]
+        attention,
+        logical_sequence_length=sequence_length,
+        sparse_key_blocks=sparse_key_blocks,
+        block_lengths=block_lengths,
+        sparse_query_blocks=sparse_query_blocks,
+        coarse_gate=coarse_gate,
+        coarse_scale=coarse_scale,
+        coarse_key_blocks=coarse_key_blocks,
+    )
     weight, scale, bias, group_size = projection_arguments
     ensure_convrot_int8_linear_ops()
     expected = torch.ops.piper_kernels.convrot_int8_linear(
@@ -143,7 +162,7 @@ def _padded_arguments(
         group_size,
     )
     return (
-        *arguments,
+        *op_arguments,
         64,
         block_lengths,
         coarse_gate,
@@ -160,7 +179,7 @@ def _padded_arguments(
     [(1, 64, 64, False), (1, 65, 64, True), (2, 193, 128, True)],
 )
 @pytest.mark.parametrize("static", [False, True])
-def test_attention_output_matches_materialized_boundary(
+def test_projected_query_attention_output_matches_materialized_boundary(
     batch: int,
     sequence_length: int,
     query_chunk_rows: int,
@@ -168,7 +187,7 @@ def test_attention_output_matches_materialized_boundary(
     static: bool,
 ) -> None:
     input_scale = torch.tensor(0.04, device="cuda") if static else None
-    arguments, expected = _arguments(
+    arguments, _attention_arguments, expected = _arguments(
         batch=batch,
         sequence_length=sequence_length,
         bias=bias,
@@ -176,7 +195,7 @@ def test_attention_output_matches_materialized_boundary(
     )
 
     with torch.no_grad():
-        actual = output_fusion._attention_output_op(
+        actual = output_fusion._projected_query_attention_output_op(
             *arguments, query_chunk_rows, output_input_scale=input_scale
         )
 
@@ -188,10 +207,10 @@ def test_attention_output_matches_materialized_boundary(
 @pytest.mark.gpu
 @pytest.mark.skipif(not output_available(), reason="requires fused sparse output support")
 @pytest.mark.parametrize("bias_dtype", [torch.float16, torch.float32])
-def test_attention_output_supports_mixed_precision_bias(
+def test_projected_query_attention_output_supports_mixed_precision_bias(
     bias_dtype: torch.dtype,
 ) -> None:
-    arguments, expected = _arguments(
+    arguments, _attention_arguments, expected = _arguments(
         batch=1,
         sequence_length=65,
         bias=True,
@@ -199,7 +218,7 @@ def test_attention_output_supports_mixed_precision_bias(
     )
 
     with torch.no_grad():
-        actual = output_fusion._attention_output_op(*arguments, 64)
+        actual = output_fusion._projected_query_attention_output_op(*arguments, 64)
 
     assert actual.dtype is torch.bfloat16
     assert_fusion_output_close(actual, expected)
@@ -240,10 +259,22 @@ def test_projected_query_attention_output_matches_multiple_materialized_q_window
         else {}
     )
     with torch.no_grad():
-        expected = output_fusion._attention_output_op(
-            *prepared_query,
-            *attention_tail,
+        materialized = _run_sparse_piper_attention_from_quantized(
+            prepared_query,
+            prepared_key,
+            prepared_value,
+            attention,
+            logical_sequence_length=sequence_length,
+            sparse_key_blocks=sparse_key_blocks,
             **force_tiles,
+        )
+        ensure_convrot_int8_linear_ops()
+        expected = torch.ops.piper_kernels.convrot_int8_linear(
+            materialized.reshape(1, sequence_length, _HEADS * _HEAD_DIM),
+            weight,
+            scale,
+            bias,
+            _HEADS * _HEAD_DIM,
         )
         actual = output_fusion._projected_query_attention_output_op(
             operands.input_qdata,
@@ -264,15 +295,17 @@ def test_projected_query_attention_output_matches_multiple_materialized_q_window
 
 @pytest.mark.gpu
 @pytest.mark.skipif(not output_available(), reason="requires fused sparse output support")
-def test_attention_output_obeys_a_nondefault_current_stream() -> None:
-    arguments, _reference = _arguments(batch=1, sequence_length=193, bias=False)
+def test_projected_query_attention_output_obeys_a_nondefault_current_stream() -> None:
+    arguments, _attention_arguments, _reference = _arguments(
+        batch=1, sequence_length=193, bias=False
+    )
     with torch.no_grad():
-        expected = output_fusion._attention_output_op(*arguments, 128)
+        expected = output_fusion._projected_query_attention_output_op(*arguments, 128)
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
 
     with torch.no_grad(), torch.cuda.stream(stream):
-        actual = output_fusion._attention_output_op(*arguments, 128)
+        actual = output_fusion._projected_query_attention_output_op(*arguments, 128)
     stream.synchronize()
 
     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
@@ -282,7 +315,7 @@ def test_attention_output_obeys_a_nondefault_current_stream() -> None:
 @pytest.mark.skipif(not output_available(), reason="requires fused sparse output support")
 @pytest.mark.parametrize("coarse", [False, True])
 @pytest.mark.parametrize("sparse_query_blocks", [None, 2])
-def test_attention_output_supports_bounded_attention_features(
+def test_projected_query_attention_output_supports_bounded_attention_features(
     coarse: bool,
     sparse_query_blocks: int | None,
 ) -> None:
@@ -292,7 +325,7 @@ def test_attention_output_supports_bounded_attention_features(
     )
 
     with torch.no_grad():
-        actual = output_fusion._attention_output_op(*arguments)
+        actual = output_fusion._projected_query_attention_output_op(*arguments)
 
     assert actual.shape == expected.shape == (1, 192, _OUTPUT_FEATURES)
     assert_fusion_output_close(actual, expected)
@@ -304,17 +337,16 @@ def test_attention_output_supports_bounded_attention_features(
     ("sequence_length", "nondefault_stream"),
     [(128, False), (193, False), (512, True)],
 )
-def test_attention_output_projects_a_bounded_coarse_gate(
+def test_projected_query_attention_output_projects_a_bounded_coarse_gate(
     sequence_length: int,
     nondefault_stream: bool,
 ) -> None:
-    arguments, _fine_expected = _arguments(
+    op_arguments, attention_arguments, _fine_expected = _arguments(
         batch=1,
         sequence_length=sequence_length,
         bias=False,
     )
-    attention_arguments = arguments[:16]
-    output_arguments = arguments[16:]
+    output_arguments = op_arguments[-4:]
     gate_features = _HEADS * _HEAD_DIM
     gate_input_qdata = torch.randint(
         -127,
@@ -345,8 +377,13 @@ def test_attention_output_projects_a_bounded_coarse_gate(
     query_blocks = (sequence_length + 63) // 64
     coarse_scale = _HEAD_DIM**-0.5
     coarse_key_blocks = query_blocks
-    materialized_attention = torch.ops.piper_kernels.sparse_piper_attention_from_quantized(
-        *attention_arguments,
+    materialized_attention = _run_sparse_piper_attention_from_quantized(
+        attention_arguments[:3],  # type: ignore[arg-type]
+        attention_arguments[3:9],  # type: ignore[arg-type]
+        attention_arguments[9:12],  # type: ignore[arg-type]
+        SparsePiperAttention((0.5, 1.0)),
+        logical_sequence_length=sequence_length,
+        sparse_key_blocks=max(1, sequence_length // 64),
         coarse_gate=coarse_gate,
         coarse_scale=coarse_scale,
         coarse_key_blocks=coarse_key_blocks,
@@ -363,9 +400,8 @@ def test_attention_output_projects_a_bounded_coarse_gate(
     stream = torch.cuda.Stream() if nondefault_stream else torch.cuda.current_stream()
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):
-        actual = output_fusion._attention_output_op(
-            *attention_arguments,
-            *output_arguments,
+        actual = output_fusion._projected_query_attention_output_op(
+            *op_arguments,
             64,
             None,
             None,
@@ -386,12 +422,12 @@ def test_attention_output_projects_a_bounded_coarse_gate(
 @pytest.mark.gpu
 @pytest.mark.skipif(not output_available(), reason="requires fused sparse output support")
 @pytest.mark.parametrize("static", [False, True])
-def test_attention_output_custom_op_passes_opcheck(static: bool) -> None:
-    arguments, _expected = _arguments(batch=1, sequence_length=128, bias=True)
+def test_projected_query_attention_output_custom_op_passes_opcheck(static: bool) -> None:
+    arguments, _attention_arguments, _expected = _arguments(batch=1, sequence_length=128, bias=True)
 
     with torch.no_grad():
         result = torch.library.opcheck(
-            output_fusion._attention_output_op,
+            output_fusion._projected_query_attention_output_op,
             (*arguments, 64),
             {"output_input_scale": torch.tensor(0.04, device="cuda") if static else None},
         )
@@ -399,30 +435,50 @@ def test_attention_output_custom_op_passes_opcheck(static: bool) -> None:
     assert set(result.values()) == {"SUCCESS"}
 
 
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
-def test_attention_output_fake_kernel_propagates_shape(dtype: torch.dtype) -> None:
-    output = output_fusion._attention_output_op(
-        torch.empty((2, 3, 192, 128), device="meta", dtype=torch.int8),
-        torch.empty((2, 3, 6), device="meta", dtype=torch.float32),
-        torch.empty((2, 3, 3, 128), device="meta", dtype=torch.float32),
-        torch.empty((2, 3, 192, 128), device="meta", dtype=torch.int8),
-        torch.empty((2, 3, 3), device="meta", dtype=torch.float32),
-        torch.empty((2, 3, 3, 2, 128), device="meta", dtype=torch.int8),
-        torch.empty((2, 3, 3, 2), device="meta", dtype=torch.float32),
-        torch.empty((2, 3, 3, 128), device="meta", dtype=torch.float32),
-        torch.empty((2, 3, 3, 128), device="meta", dtype=torch.float32),
-        torch.empty((2, 3, 128, 192), device="meta", dtype=torch.int8),
-        torch.empty((2, 3, 3, 1), device="meta", dtype=torch.float32),
-        torch.empty((2, 3, 3, 128), device="meta", dtype=torch.bfloat16),
+def _meta_projected_query_arguments(
+    *,
+    logical_sequence_length: int = 191,
+    block_lengths: torch.Tensor | None = None,
+) -> tuple[object, ...]:
+    meta = {"device": "meta"}
+    return (
+        torch.empty((2, logical_sequence_length, 256), dtype=torch.int8, **meta),
+        torch.empty((2, logical_sequence_length), dtype=torch.float32, **meta),
+        torch.empty((3 * 128, 256), dtype=torch.int8, **meta),
+        torch.empty((3 * 128, 1), dtype=torch.float32, **meta),
+        None,
+        torch.empty((logical_sequence_length, 96), dtype=torch.float32, **meta),
+        torch.empty((logical_sequence_length, 96), dtype=torch.float32, **meta),
+        1e-5,
+        128**-0.5,
+        torch.empty((2, 3, 192, 128), dtype=torch.int8, **meta),
+        torch.empty((2, 3, 3), dtype=torch.float32, **meta),
+        torch.empty((2, 3, 3, 2, 128), dtype=torch.int8, **meta),
+        torch.empty((2, 3, 3, 2), dtype=torch.float32, **meta),
+        torch.empty((2, 3, 3, 128), dtype=torch.float32, **meta),
+        torch.empty((2, 3, 3, 128), dtype=torch.float32, **meta),
+        torch.empty((2, 3, 128, 192), dtype=torch.int8, **meta),
+        torch.empty((2, 3, 3, 1), dtype=torch.float32, **meta),
+        torch.empty((2, 3, 3, 128), dtype=torch.bfloat16, **meta),
         SparsePiperAttention((0.5, 1.0, 0.75))._ratio_profile,
         2,
-        191,
+        logical_sequence_length,
         0,
-        torch.empty((_OUTPUT_FEATURES, 3 * 128), device="meta", dtype=torch.int8),
-        torch.empty((_OUTPUT_FEATURES, 1), device="meta", dtype=torch.float32),
+        torch.empty((_OUTPUT_FEATURES, 3 * 128), dtype=torch.int8, **meta),
+        torch.empty((_OUTPUT_FEATURES, 1), dtype=torch.float32, **meta),
         None,
         128,
         64,
+        block_lengths,
+    )
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+def test_projected_query_attention_output_fake_kernel_propagates_shape(
+    dtype: torch.dtype,
+) -> None:
+    output = output_fusion._projected_query_attention_output_op(
+        *_meta_projected_query_arguments(),
         output_dtype=dtype,
         force_tile_ids=torch.empty((3, 1), device="meta", dtype=torch.int32),
         force_tile_counts=torch.empty(3, device="meta", dtype=torch.int32),
@@ -432,95 +488,47 @@ def test_attention_output_fake_kernel_propagates_shape(dtype: torch.dtype) -> No
     assert output.dtype is dtype
 
 
-def test_attention_output_fake_kernel_uses_padded_storage_length() -> None:
-    arguments = (
-        torch.empty((2, 3, 192, 128), device="meta", dtype=torch.int8),
-        torch.empty((2, 3, 6), device="meta", dtype=torch.float32),
-        torch.empty((2, 3, 3, 128), device="meta", dtype=torch.float32),
-        torch.empty((2, 3, 192, 128), device="meta", dtype=torch.int8),
-        torch.empty((2, 3, 3), device="meta", dtype=torch.float32),
-        torch.empty((2, 3, 3, 2, 128), device="meta", dtype=torch.int8),
-        torch.empty((2, 3, 3, 2), device="meta", dtype=torch.float32),
-        torch.empty((2, 3, 3, 128), device="meta", dtype=torch.float32),
-        torch.empty((2, 3, 3, 128), device="meta", dtype=torch.float32),
-        torch.empty((2, 3, 128, 192), device="meta", dtype=torch.int8),
-        torch.empty((2, 3, 3, 1), device="meta", dtype=torch.float32),
-        torch.empty((2, 3, 3, 128), device="meta", dtype=torch.bfloat16),
-        SparsePiperAttention((0.5, 1.0, 0.75))._ratio_profile,
-        2,
-        132,
-        0,
-        torch.empty((_OUTPUT_FEATURES, 3 * 128), device="meta", dtype=torch.int8),
-        torch.empty((_OUTPUT_FEATURES, 1), device="meta", dtype=torch.float32),
-        None,
-        128,
-        64,
-        torch.empty(3, device="meta", dtype=torch.int32),
+def test_projected_query_attention_output_fake_kernel_uses_padded_storage_length() -> None:
+    output = output_fusion._projected_query_attention_output_op(
+        *_meta_projected_query_arguments(
+            logical_sequence_length=132,
+            block_lengths=torch.empty(3, device="meta", dtype=torch.int32),
+        ),
     )
-
-    output = output_fusion._attention_output_op(*arguments)
 
     assert output.shape == (2, 192, _OUTPUT_FEATURES)
 
 
-def test_inplace_fake_validates_forced_metadata_without_tensor_operations() -> None:
-    class MetadataOnly(TorchDispatchMode):
+def test_projected_query_fake_validates_forced_metadata_without_tensor_operations() -> None:
+    class OutputOnly(TorchDispatchMode):
         def __torch_dispatch__(self, func, types, args=(), kwargs=None):
-            raise AssertionError(f"in-place fake performed a tensor operation: {func}")
+            assert func is torch.ops.aten.new_empty.default
+            return func(*args, **(kwargs or {}))
 
-    hidden = torch.empty((1, 65, 64), device="meta", dtype=torch.bfloat16)
-    weight = torch.empty((64, 64), device="meta", dtype=torch.int8)
-    weight_scale = torch.empty((64, 1), device="meta")
-    rope = torch.empty((65, 64), device="meta")
-    key = torch.empty((1, 1, 128, 64), device="meta", dtype=torch.int8)
-    summary = torch.empty((1, 1, 2, 64), device="meta")
-    arguments = (
-        hidden,
-        None,
-        weight,
-        weight_scale,
-        None,
-        rope,
-        rope,
-        1e-5,
-        64**-0.5,
-        key,
-        torch.empty((1, 1, 2), device="meta"),
-        torch.empty((1, 1, 2, 2, 64), device="meta", dtype=torch.int8),
-        torch.empty((1, 1, 2, 2), device="meta"),
-        summary,
-        summary,
-        torch.empty((1, 1, 64, 128), device="meta", dtype=torch.int8),
-        torch.empty((1, 1, 2, 1), device="meta"),
-        torch.empty((1, 1, 2, 64), device="meta", dtype=torch.bfloat16),
-        SparsePiperAttention((0.5,))._ratio_profile,
-        1,
-        65,
-        0,
-        weight,
-        weight_scale,
-        None,
-        64,
-    )
-    ids = torch.empty((2, 1), device="meta", dtype=torch.int32)
-    counts = torch.empty(2, device="meta", dtype=torch.int32)
+    arguments = _meta_projected_query_arguments()
+    ids = torch.empty((3, 1), device="meta", dtype=torch.int32)
+    counts = torch.empty(3, device="meta", dtype=torch.int32)
     wrong_counts = torch.empty(1, device="meta", dtype=torch.int32)
-    with MetadataOnly():
-        result = output_fusion._projected_query_attention_output_inplace_op_fake(
-            *arguments, input_group_size=64, force_tile_ids=ids, force_tile_counts=counts
+    with OutputOnly():
+        result = output_fusion._projected_query_attention_output_op_fake(
+            *arguments, force_tile_ids=ids, force_tile_counts=counts
         )
-        assert result is None
+        assert result.shape == (2, 191, _OUTPUT_FEATURES)
         with pytest.raises(ValueError, match="forced tiles require"):
-            output_fusion._projected_query_attention_output_inplace_op_fake(
-                *arguments, input_group_size=64, force_tile_ids=ids, force_tile_counts=wrong_counts
+            output_fusion._projected_query_attention_output_op_fake(
+                *arguments, force_tile_ids=ids, force_tile_counts=wrong_counts
             )
 
 
 @pytest.mark.gpu
 @pytest.mark.skipif(not output_available(), reason="requires fused sparse output support")
 @pytest.mark.parametrize("query_chunk_rows", [0, 63, 65])
-def test_attention_output_rejects_invalid_query_chunk_rows(query_chunk_rows: int) -> None:
-    arguments, _expected = _arguments(batch=1, sequence_length=128, bias=False)
+def test_projected_query_attention_output_rejects_invalid_query_chunk_rows(
+    query_chunk_rows: int,
+) -> None:
+    arguments, _attention_arguments, _expected = _arguments(
+        batch=1, sequence_length=128, bias=False
+    )
 
     with pytest.raises(ValueError, match="positive multiple of 64"):
-        output_fusion._attention_output_op(*arguments, query_chunk_rows)
+        output_fusion._projected_query_attention_output_op(*arguments, query_chunk_rows)

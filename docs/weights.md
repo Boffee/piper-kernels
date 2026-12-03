@@ -333,27 +333,16 @@ The sections below (updates, GGUF, trellis, sharding) cover 2-D weights only.
 
 ## Compile a model
 
-Operators work with `torch.compile` directly; for shared input preparation and
-fused input activations (`gelu_tanh`, `swiglu`), call `piper_kernels.linear.{prepare_input, linear_prepared, linear_projections}`
-or `piper_kernels.ffn.ffn`, and for fused Conv3D padding / framewise GroupNorm + SiLU /
-residual addition, call `piper_kernels.conv3d.conv3d` directly. Pass
-`piper_kernels.compile_options` through `torch.compile(options=...)` (without `mode`)
-to enable remaining attention or residual graph rewrites while leaving unmatched ops
-unchanged:
+All operators work with `torch.compile` directly without custom Inductor
+compiler options:
 
-```python
-from piper_kernels import compile_options
-
-compiled_block = torch.compile(block, options=compile_options(attention=True))
-```
-
-Repeated calls compose by unioning enabled flags into one phase-ordered compiler
-pipeline (regardless of call order) while preserving unrelated Inductor options:
-
-- **Attention (`attention=True`, `attention_output=True`)**: see
-  [attention](attention.md#compile-and-fuse-projections).
-- **Residual updates (`residual_updates=True`)**: folds copy-back gated residual updates
-  in place (for FFNs, call `piper_kernels.ffn.ffn(..., residual=h, out=h)` directly).
+- **Shared linear preparation & fused activations**: call
+  `piper_kernels.linear.{prepare_input, linear_prepared, linear_projections}`.
+- **Fused FFN & residual updates**: call `piper_kernels.ffn.ffn(..., residual=h, out=h)`.
+- **Fused attention & residual updates**: call
+  `piper_kernels.projected_attention(...)` (see
+  [projected attention](attention.md#projected-attention)).
+- **Fused Conv3D**: call `piper_kernels.conv3d.conv3d(...)`.
 
 Static INT8 weights bypass AOTAutograd's persistent disk cache (Inductor caching
 and graph reuse remain enabled). There is no hidden prepared-weight cache.
