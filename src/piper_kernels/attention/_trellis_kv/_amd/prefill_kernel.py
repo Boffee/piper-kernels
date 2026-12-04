@@ -42,7 +42,6 @@ from .attention_helpers import (
     _upd_acc8_vopd,
     _v_transpose_coords,
     _wait_dscnt0,
-    _wait_dscnt4_4u64,
     _wait_dscnt_4u64,
     _wait_perm4,
     _warp16_max_f32,
@@ -169,7 +168,7 @@ def _qk_pass_m1(
             qb = gl.load(q_u64_ptr + q_row_u64 + kp * 4 + 1)
         if kp < N_KPAIRS - 1:
             nka, nkb, nkc, nkd = _lds_load_quad_256(k_ld_lane_base, lds_off + (kp + 1) * 2048)
-            ka, kb, kc, kd = _wait_dscnt4_4u64(ka, kb, kc, kd)
+            ka, kb, kc, kd = _wait_dscnt_4u64(ka, kb, kc, kd, 4)
         else:
             ka, kb, kc, kd = _wait_dscnt_4u64(ka, kb, kc, kd)
             if SIGNAL_AFTER_LOAD:
@@ -181,6 +180,128 @@ def _qk_pass_m1(
         if kp < N_KPAIRS - 1:
             ka, kb, kc, kd = nka, nkb, nkc, nkd
     return a0, a1
+
+
+@gluon.jit
+def _stage_k_generic_m1(
+    k_tok_bs,
+    k_seed_addr,
+    k_st_split,
+    w_kp,
+    half,
+    half_u,
+    last_wkp_h1,
+    N_W_KP: gl.constexpr,
+    N_KP_PER_WARP: gl.constexpr,
+    K_BPW: gl.constexpr,
+    L_BITS: gl.constexpr,
+    s_mask,
+    s_mul,
+    s_3f,
+    s_m32002,
+    s_p0,
+    s_p1,
+):
+    """Cooperatively decode and stage K slices into LDS for generic (non-b128) rates."""
+    k_seed_w = gl.load(k_seed_addr, mask=last_wkp_h1, other=0).to(gl.uint32)
+    for loc in gl.static_range(N_KP_PER_WARP):
+        kp_i = w_kp * N_KP_PER_WARP + loc
+        last_m = (w_kp == (N_W_KP - 1)) if ((loc == N_KP_PER_WARP - 1) and N_W_KP > 1) else None
+        kp0, kp1, kp2, kp3 = _load_decode_16elems_tokmajor(
+            k_tok_bs, half, half_u, k_seed_w, kp_i, loc == N_KP_PER_WARP - 1,
+            K_BPW, L_BITS, s_mask, s_mul, s_3f, s_m32002, s_p0, s_p1,
+            LAST_LANE_MASK=last_m,
+        )  # fmt: skip
+        _lds_store_pair_256_nowait(
+            k_st_split, _pack_u32x2(kp0, kp1), _pack_u32x2(kp2, kp3), loc * 2048
+        )
+        _sched_barrier()
+
+
+@gluon.jit
+def _stage_v_generic_m1(
+    v_tok_bs,
+    v_seed_addr,
+    v_st_split,
+    w_kp,
+    half,
+    half_u,
+    last_wkp_h1,
+    t_word,
+    sel_tr1,
+    sel_tr2,
+    WAIT_BEFORE_FIRST_STORE: gl.constexpr,
+    N_W_KP: gl.constexpr,
+    N_KP_PER_WARP: gl.constexpr,
+    V_BPW: gl.constexpr,
+    L_BITS: gl.constexpr,
+    s_mask,
+    s_mul,
+    s_3f,
+    s_m32002,
+    s_p0,
+    s_p1,
+):
+    """Cooperatively decode, 4x4 transpose, and stage V slices into LDS for generic rates."""
+    v_seed_w = gl.load(v_seed_addr, mask=last_wkp_h1, other=0).to(gl.uint32)
+    for loc in gl.static_range(N_KP_PER_WARP):
+        kp_v = w_kp * N_KP_PER_WARP + loc
+        last_m = (w_kp == (N_W_KP - 1)) if ((loc == N_KP_PER_WARP - 1) and N_W_KP > 1) else None
+        va0, va1, va2, va3 = _load_decode_16elems_tokmajor(
+            v_tok_bs, half, half_u, v_seed_w, kp_v, loc == N_KP_PER_WARP - 1,
+            V_BPW, L_BITS, s_mask, s_mul, s_3f, s_m32002, s_p0, s_p1,
+            LAST_LANE_MASK=last_m,
+        )  # fmt: skip
+        va0, va1, va2, va3 = _transpose_4x4_inreg_single(va0, va1, va2, va3, sel_tr1, sel_tr2)
+        if WAIT_BEFORE_FIRST_STORE and (loc == 0):
+            _barrier_wait()
+        _xor4_pack_store_single(va0, va1, va2, va3, t_word, v_st_split, loc * 2048)
+        _sched_barrier()
+
+
+@gluon.jit
+def _prefetch_sparse_bt_um(
+    tile_idx,
+    w_tok,
+    g4,
+    t4,
+    active_items,
+    blk_lim,
+    bt_row,
+    um_row,
+    HAS_UNION_MASK: gl.constexpr,
+    MASK_WORDS: gl.constexpr,
+):
+    """Issue sparse block-table (and optional union-mask) loads for ``tile_idx``."""
+    blk4_slot = tile_idx * 16 + w_tok * 4 + g4
+    in_blks = blk4_slot < active_items
+    safe_slot = gl.minimum(blk4_slot, blk_lim)
+    raw_blk4 = gl.load(bt_row + safe_slot.to(gl.int64)).to(gl.int32)
+    if HAS_UNION_MASK:
+        um_word_idx = (safe_slot * 2 + (t4 >> 1)) if MASK_WORDS == 2 else (safe_slot * 4 + t4)
+        raw_um = gl.load(um_row + um_word_idx.to(gl.int64)).to(gl.uint32)
+    else:
+        raw_um = gl.zeros(t4.shape, gl.uint32, t4.type.layout)
+    return in_blks, raw_blk4, raw_um
+
+
+@gluon.jit
+def _prefetch_sparse_pt(
+    in_blks,
+    raw_blk4,
+    max_pages,
+    pg_lim,
+    pt_row,
+    pt_sp,
+    LOG2_B4: gl.constexpr,
+):
+    """Resolve logical page and issue page-table load for a prefetched sparse block."""
+    blk_ok = in_blks & (raw_blk4 >= 0)
+    blk_nn = gl.where(blk_ok, raw_blk4, 0)
+    logical_p = blk_nn >> LOG2_B4
+    lp_ok = blk_ok & (logical_p < max_pages)
+    raw_page = gl.load(pt_row + gl.minimum(logical_p, pg_lim).to(gl.int64) * pt_sp).to(gl.int32)
+    return blk_nn, lp_ok, raw_page
 
 
 @gluon.jit
@@ -467,24 +588,12 @@ def _trellis_prefill_m1_rdna4_kernel(
     pg_lim = gl.maximum(max_pages - 1, 0)
     if FAST_PREFETCH:
         if t_start < t_end:
-            blk4_slot = t_start * 16 + w_tok * 4 + g4
-            in_blks = blk4_slot < active_items
-            raw_blk4 = gl.load(bt_row + gl.minimum(blk4_slot, blk_lim).to(gl.int64)).to(gl.int32)
-            blk_ok = in_blks & (raw_blk4 >= 0)
-            blk_nn = gl.where(blk_ok, raw_blk4, 0)
-            if HAS_UNION_MASK:
-                um_word_idx = (
-                    (gl.minimum(blk4_slot, blk_lim) * 2 + (t4 >> 1))
-                    if MASK_WORDS == 2
-                    else (gl.minimum(blk4_slot, blk_lim) * 4 + t4)
-                )
-                raw_um = gl.load(um_row + um_word_idx.to(gl.int64)).to(gl.uint32)
-            else:
-                raw_um = gl.zeros([THREADS], gl.uint32, layout)
-            logical_p = blk_nn >> LOG2_B4
-            lp_ok = blk_ok & (logical_p < max_pages)
-            raw_page = gl.load(pt_row + gl.minimum(logical_p, pg_lim).to(gl.int64) * pt_sp).to(
-                gl.int32
+            in_blks, raw_blk4, raw_um = _prefetch_sparse_bt_um(
+                t_start, w_tok, g4, t4, active_items, blk_lim, bt_row, um_row,
+                HAS_UNION_MASK, MASK_WORDS,
+            )  # fmt: skip
+            blk_nn, lp_ok, raw_page = _prefetch_sparse_pt(
+                in_blks, raw_blk4, max_pages, pg_lim, pt_row, pt_sp, LOG2_B4
             )
             tok_valid = lp_ok & (raw_page >= 0) & (raw_page < num_pool_pages)
             page_id = gl.where(tok_valid, raw_page, 0)
@@ -578,41 +687,16 @@ def _trellis_prefill_m1_rdna4_kernel(
                 if tile_idx > t_start:
                     _barrier_wait()
                 _store_tile_meta_m1(st_m1, st_um, half, k_sc_tok, v_sc_tok, um_or_vb, v_wmax)
-                k_seed_w = gl.load(k_seed_addr, mask=last_wkp_h1, other=0).to(gl.uint32)
-                for loc in gl.static_range(N_KP_PER_WARP):
-                    kp_i = w_kp * N_KP_PER_WARP + loc
-                    last_m = (
-                        (w_kp == (N_W_KP - 1))
-                        if ((loc == N_KP_PER_WARP - 1) and N_W_KP > 1)
-                        else None
-                    )
-                    kp0, kp1, kp2, kp3 = _load_decode_16elems_tokmajor(
-                        k_tok_bs, half, half_u, k_seed_w, kp_i, loc == N_KP_PER_WARP - 1,
-                        K_BPW, L_BITS, s_mask, s_mul, s_3f, s_m32002, s_p0, s_p1,
-                        LAST_LANE_MASK=last_m,
-                    )  # fmt: skip
-                    _lds_store_pair_256_nowait(
-                        k_st_split, _pack_u32x2(kp0, kp1), _pack_u32x2(kp2, kp3), loc * 2048
-                    )
-                    _sched_barrier()
-                v_seed_w = gl.load(v_seed_addr, mask=last_wkp_h1, other=0).to(gl.uint32)
-                for loc in gl.static_range(N_KP_PER_WARP):
-                    kp_i = w_kp * N_KP_PER_WARP + loc
-                    last_m = (
-                        (w_kp == (N_W_KP - 1))
-                        if ((loc == N_KP_PER_WARP - 1) and N_W_KP > 1)
-                        else None
-                    )
-                    va0, va1, va2, va3 = _load_decode_16elems_tokmajor(
-                        v_tok_bs, half, half_u, v_seed_w, kp_i, loc == N_KP_PER_WARP - 1,
-                        V_BPW, L_BITS, s_mask, s_mul, s_3f, s_m32002, s_p0, s_p1,
-                        LAST_LANE_MASK=last_m,
-                    )  # fmt: skip
-                    va0, va1, va2, va3 = _transpose_4x4_inreg_single(
-                        va0, va1, va2, va3, sel_tr1, sel_tr2
-                    )
-                    _xor4_pack_store_single(va0, va1, va2, va3, t_word, v_st_split, loc * 2048)
-                    _sched_barrier()
+                _stage_k_generic_m1(
+                    k_tok_bs, k_seed_addr, k_st_split, w_kp, half, half_u, last_wkp_h1,
+                    N_W_KP, N_KP_PER_WARP, K_BPW, L_BITS,
+                    s_mask, s_mul, s_3f, s_m32002, s_p0, s_p1,
+                )  # fmt: skip
+                _stage_v_generic_m1(
+                    v_tok_bs, v_seed_addr, v_st_split, w_kp, half, half_u, last_wkp_h1,
+                    t_word, sel_tr1, sel_tr2, False, N_W_KP, N_KP_PER_WARP, V_BPW, L_BITS,
+                    s_mask, s_mul, s_3f, s_m32002, s_p0, s_p1,
+                )  # fmt: skip
         elif USE_B128_K4:
             for pair_i in gl.static_range(N_KP_PAIRS):
                 kr0, kr1, kr2, kr3, k_wn = _load_b128_pair_k4(
@@ -640,21 +724,11 @@ def _trellis_prefill_m1_rdna4_kernel(
             if tile_idx > t_start:
                 _barrier_wait()
             _store_tile_meta_m1(st_m1, st_um, half, k_sc_tok, v_sc_tok, um_or_vb, v_wmax)
-            k_seed_w = gl.load(k_seed_addr, mask=last_wkp_h1, other=0).to(gl.uint32)
-            for loc in gl.static_range(N_KP_PER_WARP):
-                kp_i = w_kp * N_KP_PER_WARP + loc
-                last_m = (
-                    (w_kp == (N_W_KP - 1)) if ((loc == N_KP_PER_WARP - 1) and N_W_KP > 1) else None
-                )
-                kp0, kp1, kp2, kp3 = _load_decode_16elems_tokmajor(
-                    k_tok_bs, half, half_u, k_seed_w, kp_i, loc == N_KP_PER_WARP - 1,
-                    K_BPW, L_BITS, s_mask, s_mul, s_3f, s_m32002, s_p0, s_p1,
-                    LAST_LANE_MASK=last_m,
-                )  # fmt: skip
-                _lds_store_pair_256_nowait(
-                    k_st_split, _pack_u32x2(kp0, kp1), _pack_u32x2(kp2, kp3), loc * 2048
-                )
-                _sched_barrier()
+            _stage_k_generic_m1(
+                k_tok_bs, k_seed_addr, k_st_split, w_kp, half, half_u, last_wkp_h1,
+                N_W_KP, N_KP_PER_WARP, K_BPW, L_BITS,
+                s_mask, s_mul, s_3f, s_m32002, s_p0, s_p1,
+            )  # fmt: skip
 
         _wait_dscnt0()
         gl.barrier()
@@ -764,26 +838,11 @@ def _trellis_prefill_m1_rdna4_kernel(
                     )  # fmt: skip
                     _sched_barrier()
             else:
-                v_seed_w = gl.load(v_seed_addr, mask=last_wkp_h1, other=0).to(gl.uint32)
-                for loc in gl.static_range(N_KP_PER_WARP):
-                    kp_v = w_kp * N_KP_PER_WARP + loc
-                    last_m = (
-                        (w_kp == (N_W_KP - 1))
-                        if ((loc == N_KP_PER_WARP - 1) and N_W_KP > 1)
-                        else None
-                    )
-                    va0, va1, va2, va3 = _load_decode_16elems_tokmajor(
-                        v_tok_bs, half, half_u, v_seed_w, kp_v, loc == N_KP_PER_WARP - 1,
-                        V_BPW, L_BITS, s_mask, s_mul, s_3f, s_m32002, s_p0, s_p1,
-                        LAST_LANE_MASK=last_m,
-                    )  # fmt: skip
-                    va0, va1, va2, va3 = _transpose_4x4_inreg_single(
-                        va0, va1, va2, va3, sel_tr1, sel_tr2
-                    )
-                    if loc == 0:
-                        _barrier_wait()
-                    _xor4_pack_store_single(va0, va1, va2, va3, t_word, v_st_split, loc * 2048)
-                    _sched_barrier()
+                _stage_v_generic_m1(
+                    v_tok_bs, v_seed_addr, v_st_split, w_kp, half, half_u, last_wkp_h1,
+                    t_word, sel_tr1, sel_tr2, True, N_W_KP, N_KP_PER_WARP, V_BPW, L_BITS,
+                    s_mask, s_mul, s_3f, s_m32002, s_p0, s_p1,
+                )  # fmt: skip
             _wait_dscnt0()
             gl.barrier()
 
@@ -791,39 +850,26 @@ def _trellis_prefill_m1_rdna4_kernel(
         v0a, v0b, v1a, v1b = _lds_load_quad_256(k_ld_lane_base, V_LDS_OFF)
         for kp in gl.static_range(N_KPAIRS):
             v2a, v2b, v3a, v3b = _lds_load_quad_256(k_ld_lane_base, V_LDS_OFF + kp * 2048 + 1024)
-            v0a, v0b, v1a, v1b = _wait_dscnt4_4u64(v0a, v0b, v1a, v1b)
+            v0a, v0b, v1a, v1b = _wait_dscnt_4u64(v0a, v0b, v1a, v1b, 4)
             if FAST_PREFETCH and (kp == PREF_BT_KP):
-                nxt_tile = tile_idx + 1
-                blk4_slot = nxt_tile * 16 + w_tok * 4 + g4
-                in_blks = blk4_slot < active_items
-                raw_blk4 = gl.load(bt_row + gl.minimum(blk4_slot, blk_lim).to(gl.int64)).to(
-                    gl.int32
-                )
-                if HAS_UNION_MASK:
-                    um_word_idx = (
-                        (gl.minimum(blk4_slot, blk_lim) * 2 + (t4 >> 1))
-                        if MASK_WORDS == 2
-                        else (gl.minimum(blk4_slot, blk_lim) * 4 + t4)
-                    )
-                    raw_um = gl.load(um_row + um_word_idx.to(gl.int64)).to(gl.uint32)
+                in_blks, raw_blk4, raw_um = _prefetch_sparse_bt_um(
+                    tile_idx + 1, w_tok, g4, t4, active_items, blk_lim, bt_row, um_row,
+                    HAS_UNION_MASK, MASK_WORDS,
+                )  # fmt: skip
             pv0 = uint8_int8_wmma(p_u64_0, v0a, None, 0, biased_init=True)
             pv1 = uint8_int8_wmma(p_u64_0, v0b, None, 1, biased_init=True)
             pv0 = uint8_int8_wmma(p_u64_1, v1a, pv0, 0, biased_init=False)
             pv1 = uint8_int8_wmma(p_u64_1, v1b, pv1, 1, biased_init=False)
             if kp < N_KPAIRS - 1:
                 v0a, v0b, v1a, v1b = _lds_load_quad_256(k_ld_lane_base, V_LDS_OFF + (kp + 1) * 2048)
-                v2a, v2b, v3a, v3b = _wait_dscnt4_4u64(v2a, v2b, v3a, v3b)
+                v2a, v2b, v3a, v3b = _wait_dscnt_4u64(v2a, v2b, v3a, v3b, 4)
             else:
                 v2a, v2b, v3a, v3b = _wait_dscnt_4u64(v2a, v2b, v3a, v3b)
                 if tile_idx + 1 < t_end:
                     _barrier_signal()
             if FAST_PREFETCH and (kp == PREF_PT_KP):
-                blk_ok = in_blks & (raw_blk4 >= 0)
-                blk_nn = gl.where(blk_ok, raw_blk4, 0)
-                logical_p = blk_nn >> LOG2_B4
-                lp_ok = blk_ok & (logical_p < max_pages)
-                raw_page = gl.load(pt_row + gl.minimum(logical_p, pg_lim).to(gl.int64) * pt_sp).to(
-                    gl.int32
+                blk_nn, lp_ok, raw_page = _prefetch_sparse_pt(
+                    in_blks, raw_blk4, max_pages, pg_lim, pt_row, pt_sp, LOG2_B4
                 )
             pv0 = uint8_int8_wmma(p_u64_2, v2a, pv0, 0, biased_init=False)
             pv1 = uint8_int8_wmma(p_u64_2, v2b, pv1, 1, biased_init=False)

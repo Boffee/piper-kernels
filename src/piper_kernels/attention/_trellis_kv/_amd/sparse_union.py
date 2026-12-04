@@ -10,30 +10,18 @@ from __future__ import annotations
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
-_ID_SHARED = gl.constexpr(gl.SwizzledSharedLayout(1, 1, 1, [0]))
+from .attention_helpers import (
+    _ID_SHARED,
+    _lds_load_4u32,
+    _lds_store_b32_nowait,
+    _wait_dscnt0,
+)
 
 # Maximum union capacity dispatched to the 4096-slot (32 KB LDS) hash table (~62.5% load factor).
 RDNA4_SPARSE_UNION_HASH_CAP = 4096
 RDNA4_SPARSE_UNION_HASH_MAX_UCAP = 2560
 RDNA4_SPARSE_UNION_HASH_MAX_DUPS = 32
 RDNA4_SPARSE_UNION_HASH_WARPS = 16
-
-
-@gluon.jit
-def _ds_store_b32_nowait(addr, val):
-    gl.inline_asm("ds_store_b32 $0, $1;", ("v", "v"), [addr, val], (), is_pure=False)
-
-
-@gluon.jit
-def _ds_load_b32(addr):
-    return gl.inline_asm_elementwise(
-        "ds_load_b32 $0, $1;\n\ts_wait_dscnt 0x0;",
-        "=v,v",
-        [addr],
-        dtype=gl.uint32,
-        is_pure=False,
-        pack=1,
-    )
 
 
 @gluon.jit
@@ -215,11 +203,12 @@ def _build_sparse_union_hash_rdna4_kernel(
     # 1. Clear key and mask arrays in 32 KB LDS.
     empty_v = gl.full([THREADS], EMPTY, gl.uint32, layout)
     zero_v = gl.zeros([THREADS], gl.uint32, layout)
+    th_lds_base = smem_addr + tid * 4
+    STRIDE_B: gl.constexpr = THREADS * 4
     for s in gl.static_range(SLOTS_PER_TH):
-        off = (s * THREADS + tid) * 4
-        _ds_store_b32_nowait(smem_addr + off, empty_v)
-        _ds_store_b32_nowait(smem_addr + MASK_LDS_OFF + off, zero_v)
-    gl.inline_asm("s_wait_dscnt 0x0;", (), [], (), is_pure=False)
+        _lds_store_b32_nowait(th_lds_base, empty_v, s * STRIDE_B)
+        _lds_store_b32_nowait(th_lds_base, zero_v, MASK_LDS_OFF + s * STRIDE_B)
+    _wait_dscnt0()
     gl.barrier()
 
     # 2. Stream all G_Q * max_blocks entries into the lock-free LDS hash table.
@@ -263,34 +252,30 @@ def _build_sparse_union_hash_rdna4_kernel(
 
     gl.barrier()
 
-    # 3. Read all 8 (key, mask) slots per thread into VGPRs so we can reuse LDS for warp scan.
-    k0 = _ds_load_b32(smem_addr + (0 * THREADS + tid) * 4)
-    m0 = _ds_load_b32(smem_addr + MASK_LDS_OFF + (0 * THREADS + tid) * 4)
-    k1 = _ds_load_b32(smem_addr + (1 * THREADS + tid) * 4)
-    m1 = _ds_load_b32(smem_addr + MASK_LDS_OFF + (1 * THREADS + tid) * 4)
-    k2 = _ds_load_b32(smem_addr + (2 * THREADS + tid) * 4)
-    m2 = _ds_load_b32(smem_addr + MASK_LDS_OFF + (2 * THREADS + tid) * 4)
-    k3 = _ds_load_b32(smem_addr + (3 * THREADS + tid) * 4)
-    m3 = _ds_load_b32(smem_addr + MASK_LDS_OFF + (3 * THREADS + tid) * 4)
-    k4 = _ds_load_b32(smem_addr + (4 * THREADS + tid) * 4)
-    m4 = _ds_load_b32(smem_addr + MASK_LDS_OFF + (4 * THREADS + tid) * 4)
-    k5 = _ds_load_b32(smem_addr + (5 * THREADS + tid) * 4)
-    m5 = _ds_load_b32(smem_addr + MASK_LDS_OFF + (5 * THREADS + tid) * 4)
-    k6 = _ds_load_b32(smem_addr + (6 * THREADS + tid) * 4)
-    m6 = _ds_load_b32(smem_addr + MASK_LDS_OFF + (6 * THREADS + tid) * 4)
-    k7 = _ds_load_b32(smem_addr + (7 * THREADS + tid) * 4)
-    m7 = _ds_load_b32(smem_addr + MASK_LDS_OFF + (7 * THREADS + tid) * 4)
-
-    my_cnt = (
-        (k0 != EMPTY).to(gl.uint32)
-        + (k1 != EMPTY).to(gl.uint32)
-        + (k2 != EMPTY).to(gl.uint32)
-        + (k3 != EMPTY).to(gl.uint32)
-        + (k4 != EMPTY).to(gl.uint32)
-        + (k5 != EMPTY).to(gl.uint32)
-        + (k6 != EMPTY).to(gl.uint32)
-        + (k7 != EMPTY).to(gl.uint32)
+    # 3. Read all 8 (key, mask) slots per thread in 4 batched LDS loads so LDS can hold warp scan.
+    k0, k1, k2, k3 = _lds_load_4u32(th_lds_base, 0, STRIDE_B, 2 * STRIDE_B, 3 * STRIDE_B)
+    k4, k5, k6, k7 = _lds_load_4u32(
+        th_lds_base, 4 * STRIDE_B, 5 * STRIDE_B, 6 * STRIDE_B, 7 * STRIDE_B
     )
+    m0, m1, m2, m3 = _lds_load_4u32(
+        th_lds_base,
+        MASK_LDS_OFF,
+        MASK_LDS_OFF + STRIDE_B,
+        MASK_LDS_OFF + 2 * STRIDE_B,
+        MASK_LDS_OFF + 3 * STRIDE_B,
+    )
+    m4, m5, m6, m7 = _lds_load_4u32(
+        th_lds_base,
+        MASK_LDS_OFF + 4 * STRIDE_B,
+        MASK_LDS_OFF + 5 * STRIDE_B,
+        MASK_LDS_OFF + 6 * STRIDE_B,
+        MASK_LDS_OFF + 7 * STRIDE_B,
+    )
+    ks = (k0, k1, k2, k3, k4, k5, k6, k7)
+    ms = (m0, m1, m2, m3, m4, m5, m6, m7)
+    my_cnt = gl.zeros([THREADS], gl.uint32, layout)
+    for s in gl.static_range(8):
+        my_cnt = my_cnt + (ks[s] != EMPTY).to(gl.uint32)
     w_ovf, _ = gl.inline_asm_elementwise(
         "v_cmp_ne_u32_e32 vcc_lo, 0, $2;\n\t"
         "s_cmp_lg_u32 vcc_lo, 0;\n\t"
@@ -317,22 +302,28 @@ def _build_sparse_union_hash_rdna4_kernel(
     th_off_in_warp = pref - my_cnt
     gl.barrier()
 
-    # 4. Exchange per-warp totals and overflow flags in recycled LDS[0..255].
+    # 4. Exchange per-warp totals and overflow flags in recycled LDS[0..255] via batched 4-loads.
     st_w = gl.where(lane == 31, smem_addr + warp_id * 4, smem_addr + 256)
-    _ds_store_b32_nowait(st_w, pref)
-    _ds_store_b32_nowait(st_w + 128, w_ovf)
-    gl.inline_asm("s_wait_dscnt 0x0;", (), [], (), is_pure=False)
+    _lds_store_b32_nowait(st_w, pref, 0)
+    _lds_store_b32_nowait(st_w, w_ovf, 128)
+    _wait_dscnt0()
     gl.barrier()
 
     warp_base = gl.zeros([THREADS], gl.uint32, layout)
     total_u = gl.zeros([THREADS], gl.uint32, layout)
     any_ovf = gl.zeros([THREADS], gl.uint32, layout)
-    for w in gl.static_range(NUM_WARPS):
-        wt = _ds_load_b32(smem_addr + w * 4)
-        wo = _ds_load_b32(smem_addr + 128 + w * 4)
-        warp_base = warp_base + gl.where(warp_id > w, wt, 0)
-        total_u = total_u + wt
-        any_ovf = any_ovf | wo
+    for wg in gl.static_range(NUM_WARPS // 4):
+        wt0, wt1, wt2, wt3 = _lds_load_4u32(
+            smem_addr, wg * 16, wg * 16 + 4, wg * 16 + 8, wg * 16 + 12
+        )
+        wo0, wo1, wo2, wo3 = _lds_load_4u32(
+            smem_addr, 128 + wg * 16, 128 + wg * 16 + 4, 128 + wg * 16 + 8, 128 + wg * 16 + 12
+        )
+        wts = (wt0, wt1, wt2, wt3)
+        for j in gl.static_range(4):
+            warp_base = warp_base + gl.where(warp_id > (wg * 4 + j), wts[j], 0)
+            total_u = total_u + wts[j]
+        any_ovf = any_ovf | wo0 | wo1 | wo2 | wo3
 
     overflow = (any_ovf != 0) | (total_u > u_cap.to(gl.uint32))
     out_cnt_val = gl.where(overflow, -1, total_u.to(gl.int32))
@@ -341,8 +332,6 @@ def _build_sparse_union_hash_rdna4_kernel(
     # 5. Compact non-empty slots into global union block + mask buffers.
     out_base = (bh * n_groups + pid_g) * u_cap
     cur_gid = (warp_base + th_off_in_warp).to(gl.int64)
-    ks = (k0, k1, k2, k3, k4, k5, k6, k7)
-    ms = (m0, m1, m2, m3, m4, m5, m6, m7)
     for s in gl.static_range(8):
         kv = ks[s]
         mv = ms[s]

@@ -1,7 +1,7 @@
 """Shared RDNA4 Gluon ISA primitives for Trellis V=1 L=11 decode and prefill kernels."""
 
 # Gluon JIT helpers use uppercase constexpr conventions and untyped Gluon tensor locals.
-# ruff: noqa: ANN001, ANN202, N803, N806, PLR0912, PLR0913, PLR0915, PLR0917
+# ruff: noqa: ANN001, ANN202, N803, N806, PLR0913, PLR0917
 # pyright: reportArgumentType=false, reportAssignmentType=false, reportAttributeAccessIssue=false, reportCallIssue=false, reportGeneralTypeIssues=false, reportIndexIssue=false, reportOperatorIssue=false, reportOptionalMemberAccess=false, reportUnboundVariable=false
 
 from __future__ import annotations
@@ -65,30 +65,20 @@ _UPD_ACC8_VOPD_CON = gl.constexpr(
 
 # Pinned v[0:7] / v[8:15] int32->f32 + q_scale dual-issue VOPD multiply (hides scale/mask LDS).
 _CVT_SCALE_ASM = gl.constexpr(
-    (
-        "v_cvt_f32_i32 $0, v0;\n\tv_cvt_f32_i32 $1, v1;\n\t"
-        "v_cvt_f32_i32 $2, v2;\n\tv_cvt_f32_i32 $3, v3;\n\t"
-        "v_cvt_f32_i32 $4, v4;\n\tv_cvt_f32_i32 $5, v5;\n\t"
-        "v_cvt_f32_i32 $6, v6;\n\tv_cvt_f32_i32 $7, v7;\n\t"
-        "v_dual_mul_f32 v0, $16, v0 :: v_dual_mul_f32 v1, $16, v1;\n\t"
-        "v_dual_mul_f32 v2, $16, v2 :: v_dual_mul_f32 v3, $16, v3;\n\t"
-        "v_dual_mul_f32 v4, $16, v4 :: v_dual_mul_f32 v5, $16, v5;\n\t"
-        "v_dual_mul_f32 v6, $16, v6 :: v_dual_mul_f32 v7, $16, v7;",
-        "v_cvt_f32_i32 $0, v8;\n\tv_cvt_f32_i32 $1, v9;\n\t"
-        "v_cvt_f32_i32 $2, v10;\n\tv_cvt_f32_i32 $3, v11;\n\t"
-        "v_cvt_f32_i32 $4, v12;\n\tv_cvt_f32_i32 $5, v13;\n\t"
-        "v_cvt_f32_i32 $6, v14;\n\tv_cvt_f32_i32 $7, v15;\n\t"
-        "v_dual_mul_f32 v8,  $16, v8  :: v_dual_mul_f32 v9,  $16, v9;\n\t"
-        "v_dual_mul_f32 v10, $16, v10 :: v_dual_mul_f32 v11, $16, v11;\n\t"
-        "v_dual_mul_f32 v12, $16, v12 :: v_dual_mul_f32 v13, $16, v13;\n\t"
-        "v_dual_mul_f32 v14, $16, v14 :: v_dual_mul_f32 v15, $16, v15;",
+    tuple(
+        "\n\t".join(
+            [*(f"v_cvt_f32_i32 ${i}, v{b + i};" for i in range(8))]
+            + [
+                f"v_dual_mul_f32 v{b + j}, $16, v{b + j} :: "
+                f"v_dual_mul_f32 v{b + j + 1}, $16, v{b + j + 1};"
+                for j in (0, 2, 4, 6)
+            ]
+        )
+        for b in (0, 8)
     )
 )
 _CVT_SCALE_CON = gl.constexpr(
-    (
-        "={v0},={v1},={v2},={v3},={v4},={v5},={v6},={v7},0,1,2,3,4,5,6,7,v",
-        "={v8},={v9},={v10},={v11},={v12},={v13},={v14},={v15},0,1,2,3,4,5,6,7,v",
-    )
+    tuple(",".join(f"={{v{b + i}}}" for i in range(8)) + ",0,1,2,3,4,5,6,7,v" for b in (0, 8))
 )
 
 
@@ -154,21 +144,9 @@ def _barrier_wait():
 
 
 @gluon.jit
-def _wait_dscnt_4u64(a, b, c, d):
+def _wait_dscnt_4u64(a, b, c, d, CNT: gl.constexpr = 0):
     return gl.inline_asm_elementwise(
-        "s_wait_dscnt 0x0;",
-        "=v,=v,=v,=v,0,1,2,3",
-        [a, b, c, d],
-        dtype=(gl.uint64,) * 4,
-        is_pure=False,
-        pack=1,
-    )
-
-
-@gluon.jit
-def _wait_dscnt4_4u64(a, b, c, d):
-    return gl.inline_asm_elementwise(
-        "s_wait_dscnt 0x4;",
+        f"s_wait_dscnt 0x{CNT:x};",
         "=v,=v,=v,=v,0,1,2,3",
         [a, b, c, d],
         dtype=(gl.uint64,) * 4,
@@ -444,6 +422,37 @@ def _decode_k4_16_dot4(r0, r1, r2, L: gl.constexpr, s_mask, s_mul, s_3f, s_m3200
 
 
 @gluon.jit
+def _load_overlap_or_seed(
+    tok_bs_ptr,
+    word_off,
+    half,
+    seed_u32,
+    IS_LAST: gl.constexpr,
+    HALF1_ONLY: gl.constexpr,
+    LAST_LANE_MASK=None,
+):
+    """Load the trailing overlap bitstream word or substitute ``seed_u32`` on the final slice."""
+    if not IS_LAST:
+        out = (
+            gl.load(tok_bs_ptr + word_off, mask=half == 1, other=0)
+            if HALF1_ONLY
+            else gl.load(tok_bs_ptr + word_off)
+        )
+    elif LAST_LANE_MASK is None:
+        if HALF1_ONLY:
+            out = gl.where(half == 1, seed_u32, 0)
+        else:
+            out = gl.where(
+                half == 1, seed_u32, gl.load(tok_bs_ptr + word_off, mask=half == 0, other=0)
+            )
+    else:
+        use_seed = (half == 1) & LAST_LANE_MASK
+        need_ld = ((half == 1) & (~LAST_LANE_MASK)) if HALF1_ONLY else (~use_seed)
+        out = gl.where(use_seed, seed_u32, gl.load(tok_bs_ptr + word_off, mask=need_ld, other=0))
+    return out
+
+
+@gluon.jit
 def _load_decode_16elems_tokmajor(
     tok_bs_ptr,
     half,
@@ -465,11 +474,9 @@ def _load_decode_16elems_tokmajor(
     if K == 2:
         wb = k_pair * 2 + half
         r0 = gl.load(tok_bs_ptr + wb)
-        if IS_LAST:
-            use_seed = (half == 1) if LAST_LANE_MASK is None else ((half == 1) & LAST_LANE_MASK)
-            r1 = gl.where(use_seed, seed_u32, gl.load(tok_bs_ptr + wb + 1, mask=~use_seed, other=0))
-        else:
-            r1 = gl.load(tok_bs_ptr + wb + 1)
+        r1 = _load_overlap_or_seed(
+            tok_bs_ptr, wb + 1, half, seed_u32, IS_LAST, False, LAST_LANE_MASK
+        )
         p0, p1 = _decode_8w_from_win(r0, 2, L, s_mask, s_mul, s_3f, s_m32002, s_p0, s_p1)
         p2, p3 = _decode_8w_from_win(
             _alignbit(r1, r0, 16), 2, L, s_mask, s_mul, s_3f, s_m32002, s_p0, s_p1
@@ -479,17 +486,9 @@ def _load_decode_16elems_tokmajor(
         wb = k_pair * 3 + half
         r0 = gl.load(tok_bs_ptr + wb)
         r1 = gl.load(tok_bs_ptr + wb + 1)
-        if IS_LAST:
-            if LAST_LANE_MASK is None:
-                r2 = gl.where(half == 1, seed_u32, 0)
-            else:
-                use_seed = (half == 1) & LAST_LANE_MASK
-                need_ld = (half == 1) & (~LAST_LANE_MASK)
-                r2 = gl.where(
-                    use_seed, seed_u32, gl.load(tok_bs_ptr + wb + 2, mask=need_ld, other=0)
-                )
-        else:
-            r2 = gl.load(tok_bs_ptr + wb + 2, mask=half == 1, other=0)
+        r2 = _load_overlap_or_seed(
+            tok_bs_ptr, wb + 2, half, seed_u32, IS_LAST, True, LAST_LANE_MASK
+        )
         sh0 = half_u << 4
         win0 = _alignbit(r1, r0, sh0)
         win1 = _alignbit(gl.where(half == 0, r1, r2), gl.where(half == 0, r0, r1), 24 - sh0)
@@ -500,28 +499,18 @@ def _load_decode_16elems_tokmajor(
         wb = k_pair * 4 + half * 2
         r0 = gl.load(tok_bs_ptr + wb)
         r1 = gl.load(tok_bs_ptr + wb + 1)
-        if IS_LAST:
-            use_seed = (half == 1) if LAST_LANE_MASK is None else ((half == 1) & LAST_LANE_MASK)
-            r2 = gl.where(use_seed, seed_u32, gl.load(tok_bs_ptr + wb + 2, mask=~use_seed, other=0))
-        else:
-            r2 = gl.load(tok_bs_ptr + wb + 2)
+        r2 = _load_overlap_or_seed(
+            tok_bs_ptr, wb + 2, half, seed_u32, IS_LAST, False, LAST_LANE_MASK
+        )
         return _decode_k4_16_dot4(r0, r1, r2, L, s_mask, s_mul, s_3f, s_m32002, s_p0, s_p1)
     elif K == 5:
         wb = k_pair * 5 + half * 2
         r0 = gl.load(tok_bs_ptr + wb)
         r1 = gl.load(tok_bs_ptr + wb + 1)
         r2 = gl.load(tok_bs_ptr + wb + 2)
-        if IS_LAST:
-            if LAST_LANE_MASK is None:
-                r3 = gl.where(half == 1, seed_u32, 0)
-            else:
-                use_seed = (half == 1) & LAST_LANE_MASK
-                need_ld = (half == 1) & (~LAST_LANE_MASK)
-                r3 = gl.where(
-                    use_seed, seed_u32, gl.load(tok_bs_ptr + wb + 3, mask=need_ld, other=0)
-                )
-        else:
-            r3 = gl.load(tok_bs_ptr + wb + 3, mask=half == 1, other=0)
+        r3 = _load_overlap_or_seed(
+            tok_bs_ptr, wb + 3, half, seed_u32, IS_LAST, True, LAST_LANE_MASK
+        )
         sh0 = half_u << 4
         return (
             _decode_4w_from_win(
@@ -558,11 +547,9 @@ def _load_decode_16elems_tokmajor(
         r0 = gl.load(tok_bs_ptr + wb)
         r1 = gl.load(tok_bs_ptr + wb + 1)
         r2 = gl.load(tok_bs_ptr + wb + 2)
-        if IS_LAST:
-            use_seed = (half == 1) if LAST_LANE_MASK is None else ((half == 1) & LAST_LANE_MASK)
-            r3 = gl.where(use_seed, seed_u32, gl.load(tok_bs_ptr + wb + 3, mask=~use_seed, other=0))
-        else:
-            r3 = gl.load(tok_bs_ptr + wb + 3)
+        r3 = _load_overlap_or_seed(
+            tok_bs_ptr, wb + 3, half, seed_u32, IS_LAST, False, LAST_LANE_MASK
+        )
         return (
             _decode_4w_from_win(r0, 6, L, s_mask, s_mul, s_3f, s_m32002, s_p0, s_p1),
             _decode_4w_from_win(
@@ -783,39 +770,32 @@ def _scale_mask_8_vopd(
 
 
 @gluon.jit
+def _mask_1_score(s, pos, rel_lo, rel_hi, HAS_LEFT: gl.constexpr, HAS_RIGHT: gl.constexpr):
+    neg_inf = -float("inf")
+    if HAS_LEFT and HAS_RIGHT:
+        out = gl.where((pos >= rel_lo) & (pos <= rel_hi), s, neg_inf)
+    elif HAS_LEFT:
+        out = gl.where(pos >= rel_lo, s, neg_inf)
+    elif HAS_RIGHT:
+        out = gl.where(pos <= rel_hi, s, neg_inf)
+    else:
+        out = s
+    return out
+
+
+@gluon.jit
 def _mask_8_scores(
     scores, tok_base, rel_lo, rel_hi, HAS_LEFT: gl.constexpr, HAS_RIGHT: gl.constexpr
 ):
     """Apply inclusive [rel_lo, rel_hi] tile-relative window mask to an 8-score tuple."""
-    neg_inf = -float("inf")
-    s0, s1, s2, s3, s4, s5, s6, s7 = scores
-    if HAS_LEFT and HAS_RIGHT:
-        s0 = gl.where((tok_base + 0 >= rel_lo) & (tok_base + 0 <= rel_hi), s0, neg_inf)
-        s1 = gl.where((tok_base + 1 >= rel_lo) & (tok_base + 1 <= rel_hi), s1, neg_inf)
-        s2 = gl.where((tok_base + 2 >= rel_lo) & (tok_base + 2 <= rel_hi), s2, neg_inf)
-        s3 = gl.where((tok_base + 3 >= rel_lo) & (tok_base + 3 <= rel_hi), s3, neg_inf)
-        s4 = gl.where((tok_base + 4 >= rel_lo) & (tok_base + 4 <= rel_hi), s4, neg_inf)
-        s5 = gl.where((tok_base + 5 >= rel_lo) & (tok_base + 5 <= rel_hi), s5, neg_inf)
-        s6 = gl.where((tok_base + 6 >= rel_lo) & (tok_base + 6 <= rel_hi), s6, neg_inf)
-        s7 = gl.where((tok_base + 7 >= rel_lo) & (tok_base + 7 <= rel_hi), s7, neg_inf)
-    elif HAS_LEFT:
-        s0 = gl.where(tok_base + 0 >= rel_lo, s0, neg_inf)
-        s1 = gl.where(tok_base + 1 >= rel_lo, s1, neg_inf)
-        s2 = gl.where(tok_base + 2 >= rel_lo, s2, neg_inf)
-        s3 = gl.where(tok_base + 3 >= rel_lo, s3, neg_inf)
-        s4 = gl.where(tok_base + 4 >= rel_lo, s4, neg_inf)
-        s5 = gl.where(tok_base + 5 >= rel_lo, s5, neg_inf)
-        s6 = gl.where(tok_base + 6 >= rel_lo, s6, neg_inf)
-        s7 = gl.where(tok_base + 7 >= rel_lo, s7, neg_inf)
-    elif HAS_RIGHT:
-        s0 = gl.where(tok_base + 0 <= rel_hi, s0, neg_inf)
-        s1 = gl.where(tok_base + 1 <= rel_hi, s1, neg_inf)
-        s2 = gl.where(tok_base + 2 <= rel_hi, s2, neg_inf)
-        s3 = gl.where(tok_base + 3 <= rel_hi, s3, neg_inf)
-        s4 = gl.where(tok_base + 4 <= rel_hi, s4, neg_inf)
-        s5 = gl.where(tok_base + 5 <= rel_hi, s5, neg_inf)
-        s6 = gl.where(tok_base + 6 <= rel_hi, s6, neg_inf)
-        s7 = gl.where(tok_base + 7 <= rel_hi, s7, neg_inf)
+    s0 = _mask_1_score(scores[0], tok_base + 0, rel_lo, rel_hi, HAS_LEFT, HAS_RIGHT)
+    s1 = _mask_1_score(scores[1], tok_base + 1, rel_lo, rel_hi, HAS_LEFT, HAS_RIGHT)
+    s2 = _mask_1_score(scores[2], tok_base + 2, rel_lo, rel_hi, HAS_LEFT, HAS_RIGHT)
+    s3 = _mask_1_score(scores[3], tok_base + 3, rel_lo, rel_hi, HAS_LEFT, HAS_RIGHT)
+    s4 = _mask_1_score(scores[4], tok_base + 4, rel_lo, rel_hi, HAS_LEFT, HAS_RIGHT)
+    s5 = _mask_1_score(scores[5], tok_base + 5, rel_lo, rel_hi, HAS_LEFT, HAS_RIGHT)
+    s6 = _mask_1_score(scores[6], tok_base + 6, rel_lo, rel_hi, HAS_LEFT, HAS_RIGHT)
+    s7 = _mask_1_score(scores[7], tok_base + 7, rel_lo, rel_hi, HAS_LEFT, HAS_RIGHT)
     m = gl.maximum(
         gl.maximum(gl.maximum(s0, s1), gl.maximum(s2, s3)),
         gl.maximum(gl.maximum(s4, s5), gl.maximum(s6, s7)),

@@ -38,6 +38,27 @@ from .triton import (
 
 
 @dataclass(frozen=True, slots=True)
+class _SparseRouteBuffers:
+    """Bundled sparse block/mask/count tensors and strides for primary or fallback launches."""
+
+    bt: torch.Tensor
+    nb: torch.Tensor
+    union_mask: torch.Tensor
+    union_cnt: torch.Tensor
+    bt_s0: int
+    bt_s1: int
+    bt_sq: int
+    nb_sb: int
+    nb_sh: int
+    nb_sq: int
+    max_blocks: int
+
+
+def _stride_if(tensor: torch.Tensor | None, dim: int, active: bool) -> int:
+    return tensor.stride(dim) if (tensor is not None and active) else 0
+
+
+@dataclass(frozen=True, slots=True)
 class EncoderPlan:
     """Backend-specific Viterbi tuning and forward-kernel launch config."""
 
@@ -173,9 +194,9 @@ def _encode_side(
     end_j = torch.empty((total_tokens,), dtype=torch.uint16, device=dev)
     bp = torch.empty((slice_ctas, head_dim, cap * bp_words), dtype=bp_dtype, device=dev)
 
-    bs_s0 = bitstreams.stride(0) if num_pool_pages > 1 else 0
-    sd_s0 = seeds.stride(0) if num_pool_pages > 1 else 0
-    sc_s0 = scales.stride(0) if num_pool_pages > 1 else 0
+    bs_s0 = _stride_if(bitstreams, 0, num_pool_pages > 1)
+    sd_s0 = _stride_if(seeds, 0, num_pool_pages > 1)
+    sc_s0 = _stride_if(scales, 0, num_pool_pages > 1)
 
     with device_context(dev):
         _rht_uncentered_pack_kernel[(num_ctas,)](
@@ -184,8 +205,8 @@ def _encode_side(
             x_rot_t,
             x_rms,
             w_pairs,
-            raw.stride(0) if num_new_pages > 1 else 0,
-            raw.stride(1) if kv_heads > 1 else 0,
+            _stride_if(raw, 0, num_new_pages > 1),
+            _stride_if(raw, 1, kv_heads > 1),
             raw.stride(2),
             num_pool_pages,
             kv_heads,
@@ -304,28 +325,21 @@ def _build_sparse_union_buffers(  # noqa: PLR0913
     batch: int,
     kv_heads: int,
     seq_q: int,
-    max_blocks: int,
     max_valid_blk: int,
     frozen_group_q: int,
     n_union_groups: int,
     u_cap: int,
     sparse_per_head: bool,
     sparse_per_query: bool,
-    orig_bt_arg: torch.Tensor,
-    orig_nb_arg: torch.Tensor,
+    orig: _SparseRouteBuffers,
     q_offsets_arg: torch.Tensor,
-    orig_bt_s0: int,
-    orig_bt_s1: int,
-    orig_bt_sq: int,
-    orig_nb_sb: int,
-    orig_nb_sq: int,
     win_left: int,
     win_right: int,
     q_offset_scalar: int,
     has_q_offsets: bool,
     plan: AttentionPlan,
     use_hash_union: bool = False,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int, int, int, int, int, int]:
+) -> _SparseRouteBuffers:
     """Build exact duplicate-preserving block unions and packed per-token query+window bitmasks."""
     u_shape = (
         (batch, kv_heads, n_union_groups, u_cap)
@@ -339,77 +353,68 @@ def _build_sparse_union_buffers(  # noqa: PLR0913
     u_cnt = torch.empty(c_shape, dtype=torch.int32, device=dev)
     union_bh = (batch * kv_heads) if sparse_per_head else batch
     hash_cfg = plan.sparse_union_hash
+    common_args = (
+        orig.bt,
+        orig.nb,
+        q_offsets_arg,
+        u_blk,
+        u_mask,
+        u_cnt,
+        orig.bt_s0,
+        orig.bt_s1,
+        orig.bt_sq,
+        orig.nb_sb,
+        orig.nb_sq,
+        seq_q,
+        orig.max_blocks,
+        max_valid_blk,
+        u_cap,
+        win_left,
+        win_right,
+        q_offset_scalar,
+    )
+    common_kwargs = {
+        "G_Q": frozen_group_q,
+        "SPARSE_PER_HEAD": sparse_per_head,
+        "H_KV": kv_heads,
+        "HAS_Q_OFFSETS": has_q_offsets,
+        "HAS_WIN_LEFT": win_left >= 0,
+        "HAS_WIN_RIGHT": win_right >= 0,
+    }
     with device_context(dev):
         if use_hash_union and hash_cfg is not None:
             hash_cfg.kernel[(n_union_groups, union_bh)](
-                orig_bt_arg,
-                orig_nb_arg,
-                q_offsets_arg,
-                u_blk,
-                u_mask,
-                u_cnt,
-                orig_bt_s0,
-                orig_bt_s1,
-                orig_bt_sq,
-                orig_nb_sb,
-                orig_nb_sq,
-                seq_q,
-                max_blocks,
-                max_valid_blk,
-                u_cap,
-                win_left,
-                win_right,
-                q_offset_scalar,
-                G_Q=frozen_group_q,
+                *common_args,
                 MASK_WORDS=mask_words,
-                SPARSE_PER_HEAD=sparse_per_head,
-                H_KV=kv_heads,
-                HAS_Q_OFFSETS=has_q_offsets,
-                HAS_WIN_LEFT=win_left >= 0,
-                HAS_WIN_RIGHT=win_right >= 0,
+                **common_kwargs,
                 **hash_cfg.kwargs,
             )
         else:
-            raw_items = (frozen_group_q * max_blocks) if sparse_per_query else max_blocks
+            raw_items = (frozen_group_q * orig.max_blocks) if sparse_per_query else orig.max_blocks
             n_pad_u = max(32, triton.next_power_of_2(raw_items))
             max_nw = 8 if hash_cfg is not None else 16
             union_nw = min(max_nw, max(4, n_pad_u // 256))
             _build_sparse_block_union_kernel[(n_union_groups, union_bh)](
-                orig_bt_arg,
-                orig_nb_arg,
-                q_offsets_arg,
-                u_blk,
-                u_mask,
-                u_cnt,
-                orig_bt_s0,
-                orig_bt_s1,
-                orig_bt_sq,
-                orig_nb_sb,
-                orig_nb_sq,
-                seq_q,
-                max_blocks,
-                max_valid_blk,
-                u_cap,
-                win_left,
-                win_right,
-                q_offset_scalar,
-                G_Q=frozen_group_q,
+                *common_args,
                 N_PAD=n_pad_u,
-                SPARSE_PER_HEAD=sparse_per_head,
                 SPARSE_PER_QUERY=sparse_per_query,
-                H_KV=kv_heads,
-                HAS_Q_OFFSETS=has_q_offsets,
-                HAS_WIN_LEFT=win_left >= 0,
-                HAS_WIN_RIGHT=win_right >= 0,
+                **common_kwargs,
                 num_warps=union_nw,
             )
-    bt_s0 = 0 if batch <= 1 else u_blk.stride(0)
-    bt_s1 = 0 if (not sparse_per_head or kv_heads <= 1) else u_blk.stride(1)
-    bt_sq = 0 if n_union_groups <= 1 else u_blk.stride(2 if sparse_per_head else 1)
-    nb_sb = 0 if batch <= 1 else u_cnt.stride(0)
-    nb_sh = 0 if (not sparse_per_head or kv_heads <= 1) else u_cnt.stride(1)
-    nb_sq = 0 if n_union_groups <= 1 else u_cnt.stride(2 if sparse_per_head else 1)
-    return u_blk, u_mask, u_cnt, bt_s0, bt_s1, bt_sq, nb_sb, nb_sh, nb_sq
+    g_dim = 2 if sparse_per_head else 1
+    return _SparseRouteBuffers(
+        bt=u_blk,
+        nb=u_cnt,
+        union_mask=u_mask,
+        union_cnt=u_cnt,
+        bt_s0=_stride_if(u_blk, 0, batch > 1),
+        bt_s1=_stride_if(u_blk, 1, sparse_per_head and kv_heads > 1),
+        bt_sq=_stride_if(u_blk, g_dim, n_union_groups > 1),
+        nb_sb=_stride_if(u_cnt, 0, batch > 1),
+        nb_sh=_stride_if(u_cnt, 1, sparse_per_head and kv_heads > 1),
+        nb_sq=_stride_if(u_cnt, g_dim, n_union_groups > 1),
+        max_blocks=u_cap,
+    )
 
 
 def run_trellis_kv_attention_driver(  # noqa: PLR0912, PLR0913, PLR0915
@@ -622,9 +627,9 @@ def run_trellis_kv_attention_driver(  # noqa: PLR0912, PLR0913, PLR0915
                 query,
                 q_int8,
                 q_scale,
-                0 if batch <= 1 else query.stride(0),
-                0 if q_heads <= 1 else query.stride(1),
-                0 if seq_q <= 1 else query.stride(2),
+                _stride_if(query, 0, batch > 1),
+                _stride_if(query, 1, q_heads > 1),
+                _stride_if(query, 2, seq_q > 1),
                 q_heads,
                 kv_heads,
                 seq_q,
@@ -644,26 +649,24 @@ def run_trellis_kv_attention_driver(  # noqa: PLR0912, PLR0913, PLR0915
             has_page_table = page_table is not None
             pt_arg = page_table if page_table is not None else dummy_i32
             np_arg = num_pages if num_pages is not None else dummy_i32
-            pt_sb = 0 if (page_table is None or batch <= 1) else page_table.stride(0)
-            pt_sp = 0 if (page_table is None or max_pages <= 1) else page_table.stride(1)
-            orig_bt_arg = block_indices if block_indices is not None else dummy_i32
-            orig_nb_arg = num_blocks if num_blocks is not None else dummy_i32
-            orig_bt_s0 = 0 if (block_indices is None or batch <= 1) else block_indices.stride(0)
-            orig_bt_s1 = (
-                0
-                if (block_indices is None or not sparse_per_head or kv_heads <= 1)
-                else block_indices.stride(1)
-            )
-            orig_bt_sq = (
-                0
-                if (block_indices is None or not sparse_per_query_routes or seq_q <= 1)
-                else block_indices.stride(2 if sparse_per_head else 1)
-            )
-            orig_nb_sb = 0 if (num_blocks is None or batch <= 1) else num_blocks.stride(0)
-            orig_nb_sq = (
-                0
-                if (num_blocks is None or not sparse_per_query_routes or seq_q <= 1)
-                else num_blocks.stride(1)
+            pt_sb = _stride_if(page_table, 0, batch > 1)
+            pt_sp = _stride_if(page_table, 1, max_pages > 1)
+            orig_route = _SparseRouteBuffers(
+                bt=block_indices if block_indices is not None else dummy_i32,
+                nb=num_blocks if num_blocks is not None else dummy_i32,
+                union_mask=dummy_i32,
+                union_cnt=dummy_i32,
+                bt_s0=_stride_if(block_indices, 0, batch > 1),
+                bt_s1=_stride_if(block_indices, 1, sparse_per_head and kv_heads > 1),
+                bt_sq=_stride_if(
+                    block_indices,
+                    2 if sparse_per_head else 1,
+                    sparse_per_query_routes and seq_q > 1,
+                ),
+                nb_sb=_stride_if(num_blocks, 0, batch > 1),
+                nb_sh=0,
+                nb_sq=_stride_if(num_blocks, 1, sparse_per_query_routes and seq_q > 1),
+                max_blocks=max_blocks,
             )
             tail_len_arg = tail_len if tail_len is not None else dummy_i32
             has_tail_len = tail_len is not None and tail_cap > 0
@@ -672,49 +675,21 @@ def run_trellis_kv_attention_driver(  # noqa: PLR0912, PLR0913, PLR0915
             eff_frozen_left = sparse_left if is_sparse else frozen_left
             eff_frozen_right = sparse_right if is_sparse else frozen_right
 
-            bt_arg = orig_bt_arg
-            nb_arg = orig_nb_arg
-            bt_s0 = orig_bt_s0
-            bt_s1 = orig_bt_s1
-            bt_sq = orig_bt_sq
-            nb_sb = orig_nb_sb
-            nb_sh = 0
-            nb_sq = orig_nb_sq
-            eff_max_blocks = max_blocks
-            union_mask_arg = dummy_i32
-            union_cnt_arg = dummy_i32
-
+            active_route = orig_route
             if use_sparse_union:
-                (
-                    bt_arg,
-                    union_mask_arg,
-                    nb_arg,
-                    bt_s0,
-                    bt_s1,
-                    bt_sq,
-                    nb_sb,
-                    nb_sh,
-                    nb_sq,
-                ) = _build_sparse_union_buffers(
+                active_route = _build_sparse_union_buffers(
                     dev=dev,
                     batch=batch,
                     kv_heads=kv_heads,
                     seq_q=seq_q,
-                    max_blocks=max_blocks,
                     max_valid_blk=max_valid_blk,
                     frozen_group_q=frozen_group_q,
                     n_union_groups=n_union_groups,
                     u_cap=u_cap,
                     sparse_per_head=sparse_per_head,
                     sparse_per_query=sparse_per_query_routes,
-                    orig_bt_arg=orig_bt_arg,
-                    orig_nb_arg=orig_nb_arg,
+                    orig=orig_route,
                     q_offsets_arg=q_offsets_arg,
-                    orig_bt_s0=orig_bt_s0,
-                    orig_bt_s1=orig_bt_s1,
-                    orig_bt_sq=orig_bt_sq,
-                    orig_nb_sb=orig_nb_sb,
-                    orig_nb_sq=orig_nb_sq,
                     win_left=eff_frozen_left,
                     win_right=eff_frozen_right,
                     q_offset_scalar=q_off_scalar_arg,
@@ -722,15 +697,13 @@ def run_trellis_kv_attention_driver(  # noqa: PLR0912, PLR0913, PLR0915
                     plan=plan,
                     use_hash_union=use_hash_union,
                 )
-                eff_max_blocks = u_cap
-                union_cnt_arg = nb_arg
 
-            k_bs_s0 = 0 if num_pool_pages <= 1 else key_bitstreams.stride(0)
-            k_sd_s0 = 0 if num_pool_pages <= 1 else key_seeds.stride(0)
-            k_sc_s0 = 0 if num_pool_pages <= 1 else key_scale.stride(0)
-            v_bs_s0 = 0 if num_pool_pages <= 1 else value_bitstreams.stride(0)
-            v_sd_s0 = 0 if num_pool_pages <= 1 else value_seeds.stride(0)
-            v_sc_s0 = 0 if num_pool_pages <= 1 else value_scale.stride(0)
+            k_bs_s0 = _stride_if(key_bitstreams, 0, num_pool_pages > 1)
+            k_sd_s0 = _stride_if(key_seeds, 0, num_pool_pages > 1)
+            k_sc_s0 = _stride_if(key_scale, 0, num_pool_pages > 1)
+            v_bs_s0 = _stride_if(value_bitstreams, 0, num_pool_pages > 1)
+            v_sd_s0 = _stride_if(value_seeds, 0, num_pool_pages > 1)
+            v_sc_s0 = _stride_if(value_scale, 0, num_pool_pages > 1)
 
             passes: list[tuple[AttentionPlan, bool]] = [(plan, False)]
             if needs_fallback:
@@ -739,6 +712,7 @@ def run_trellis_kv_attention_driver(  # noqa: PLR0912, PLR0913, PLR0915
 
             for run_plan, is_fb in passes:
                 use_u = use_sparse_union and (not is_fb)
+                route = orig_route if is_fb else active_route
                 run_plan.frozen_kernel[
                     (seq_q if is_fb else m_blocks, batch * h_eff_frozen, eff_split_k)
                 ](
@@ -752,12 +726,12 @@ def run_trellis_kv_attention_driver(  # noqa: PLR0912, PLR0913, PLR0915
                     value_scale,
                     pt_arg,
                     np_arg,
-                    orig_bt_arg if is_fb else bt_arg,
-                    orig_nb_arg if is_fb else nb_arg,
+                    route.bt,
+                    route.nb,
                     tail_len_arg,
                     q_offsets_arg,
-                    union_mask_arg if use_u else dummy_i32,
-                    union_cnt_arg if is_fb else dummy_i32,
+                    active_route.union_mask if use_u else dummy_i32,
+                    active_route.union_cnt if is_fb else dummy_i32,
                     out_rot,
                     lse,
                     k_bs_s0,
@@ -768,17 +742,17 @@ def run_trellis_kv_attention_driver(  # noqa: PLR0912, PLR0913, PLR0915
                     v_sc_s0,
                     pt_sb,
                     pt_sp,
-                    orig_bt_s0 if is_fb else bt_s0,
-                    orig_bt_s1 if is_fb else bt_s1,
-                    orig_bt_sq if is_fb else bt_sq,
-                    orig_nb_sb if is_fb else nb_sb,
-                    0 if is_fb else nb_sh,
-                    orig_nb_sq if is_fb else nb_sq,
+                    route.bt_s0,
+                    route.bt_s1,
+                    route.bt_sq,
+                    route.nb_sb,
+                    route.nb_sh,
+                    route.nb_sq,
                     seq_q,
                     m_pad,
                     num_pool_pages,
                     max_pages,
-                    max_blocks if is_fb else eff_max_blocks,
+                    route.max_blocks,
                     tail_cap,
                     eff_frozen_left,
                     eff_frozen_right,
@@ -846,15 +820,15 @@ def run_trellis_kv_attention_driver(  # noqa: PLR0912, PLR0913, PLR0915
                 tail_len,
                 tail_out,
                 tail_lse,
-                0 if batch <= 1 else query.stride(0),
-                0 if q_heads <= 1 else query.stride(1),
-                0 if seq_q <= 1 else query.stride(2),
-                0 if batch <= 1 else tail_key.stride(0),
-                0 if kv_heads <= 1 else tail_key.stride(1),
-                0 if tail_cap <= 1 else tail_key.stride(2),
-                0 if batch <= 1 else tail_value.stride(0),
-                0 if kv_heads <= 1 else tail_value.stride(1),
-                0 if tail_cap <= 1 else tail_value.stride(2),
+                _stride_if(query, 0, batch > 1),
+                _stride_if(query, 1, q_heads > 1),
+                _stride_if(query, 2, seq_q > 1),
+                _stride_if(tail_key, 0, batch > 1),
+                _stride_if(tail_key, 1, kv_heads > 1),
+                _stride_if(tail_key, 2, tail_cap > 1),
+                _stride_if(tail_value, 0, batch > 1),
+                _stride_if(tail_value, 1, kv_heads > 1),
+                _stride_if(tail_value, 2, tail_cap > 1),
                 seq_q,
                 tail_cap,
                 m_pad_tail,
@@ -874,7 +848,7 @@ def run_trellis_kv_attention_driver(  # noqa: PLR0912, PLR0913, PLR0915
             )
 
         sinks_arg = sinks if sinks is not None else final_lse
-        sinks_stride = 0 if (sinks is None or q_heads <= 1) else sinks.stride(0)
+        sinks_stride = _stride_if(sinks, 0, q_heads > 1)
         reduce_block_s, reduce_num_warps = plan.reduce_config(has_frozen, eff_split_k)
         _split_kv_reduce_unrotate_kernel[(batch * q_heads * seq_q,)](
             out_rot,
