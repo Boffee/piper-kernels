@@ -12,6 +12,7 @@ from triton.experimental.gluon import language as gl
 
 from .attention_helpers import (
     _ID_SHARED,
+    _compute_sparse_window_bounds,
     _compute_tile_window_bounds,
     _epilogue_coords,
     _load_q_chunk,
@@ -55,6 +56,10 @@ def _m0_load_meta32(
     pt_row,
     pt_sp,
     bt_row,
+    sp_blk_lo,
+    sp_rem_lo,
+    sp_blk_hi,
+    sp_rem_hi,
     k_scale_ptr,
     v_scale_ptr,
     k_seed_ptr,
@@ -70,11 +75,16 @@ def _m0_load_meta32(
     BLKS4_PER_PAGE: gl.constexpr,
     IS_SPARSE_BLK4: gl.constexpr,
     HAS_PAGE_TABLE: gl.constexpr,
+    HAS_SPARSE_WINDOW: gl.constexpr = False,
+    HAS_WIN_LEFT: gl.constexpr = False,
+    HAS_WIN_RIGHT: gl.constexpr = False,
 ):
     """Coalesced 32-lane metadata load: stores KS/VS/VB in SMEM, keeps pid + packed tip/seeds."""
     pid_32, tip_32, val_32 = _resolve_tok8(
         tile_idx, tok_lane, active_items, num_pool_pages, max_pages, pt_row, pt_sp, bt_row,
+        sp_blk_lo, sp_rem_lo, sp_blk_hi, sp_rem_hi,
         TILE_TOK, TILE_BLKS4, PAGE_TOK, BLKS4_PER_PAGE, IS_SPARSE_BLK4, HAS_PAGE_TABLE,
+        HAS_SPARSE_WINDOW, HAS_WIN_LEFT, HAS_WIN_RIGHT,
     )  # fmt: skip
     p64 = pid_32.to(gl.int64)
     meta_off = (h_meta_off + tip_32).to(gl.int64)
@@ -271,9 +281,10 @@ def _trellis_decode_m0_nvidia_kernel(
     v_scale_ptr,  # [num_pool_pages, Hkv, PAGE_TOK] fp32
     page_table_ptr,  # [B, max_pages] int32 (dummy when not HAS_PAGE_TABLE)
     num_pages_ptr,  # [B] int32
-    blk_table_ptr,  # [B, (Hkv,) max_blocks] int32 (dummy when not IS_SPARSE_BLK4)
-    num_blocks_ptr,  # [B] int32 (dummy when not IS_SPARSE_BLK4)
+    blk_table_ptr,  # [B, (Hkv,) (Q,) max_blocks] int32 (dummy when not IS_SPARSE_BLK4)
+    num_blocks_ptr,  # [B] or [B, Q] int32 (dummy when not IS_SPARSE_BLK4)
     tail_len_ptr,  # [B] int32 (dummy when not HAS_TAIL_LEN)
+    q_offsets_ptr,  # [B] int32 (dummy when not HAS_Q_OFFSETS)
     out_rot_ptr,  # [B, H_eff, split_k, M_pad, D] fp32
     lse_ptr,  # [B, H_eff, split_k, M_pad] fp32 (base-2 log)
     k_bs_s0,
@@ -286,6 +297,9 @@ def _trellis_decode_m0_nvidia_kernel(
     pt_sp,
     bt_s0,
     bt_s1,
+    bt_sq,
+    nb_sb,
+    nb_sq,
     seq_q,
     M_pad,
     num_pool_pages,
@@ -294,6 +308,7 @@ def _trellis_decode_m0_nvidia_kernel(
     tail_cap,
     window_left,
     window_right,
+    q_offset_scalar,
     split_k,
     H_eff,
     GQA: gl.constexpr,
@@ -301,6 +316,8 @@ def _trellis_decode_m0_nvidia_kernel(
     HAS_PAGE_TABLE: gl.constexpr,
     IS_SPARSE_BLK4: gl.constexpr,
     SPARSE_PER_HEAD: gl.constexpr,
+    SPARSE_PER_QUERY: gl.constexpr,
+    HAS_Q_OFFSETS: gl.constexpr,
     HAS_WIN_LEFT: gl.constexpr,
     HAS_WIN_RIGHT: gl.constexpr,
     HAS_TAIL_LEN: gl.constexpr,
@@ -314,6 +331,8 @@ def _trellis_decode_m0_nvidia_kernel(
     """MODE 0 decode kernel: Split-N (D=128) and Split-D (D=256) with 8 KB SMEM footprint."""
     SPLIT_D: gl.constexpr = HEAD_DIM == 256
     HAS_WINDOW: gl.constexpr = (not IS_SPARSE_BLK4) and (HAS_WIN_LEFT or HAS_WIN_RIGHT)
+    HAS_SPARSE_WINDOW: gl.constexpr = IS_SPARSE_BLK4 and (HAS_WIN_LEFT or HAS_WIN_RIGHT)
+    M_BLOCKS_PER_Q: gl.constexpr = (GQA + BLOCK_M - 1) // BLOCK_M
     THREADS: gl.constexpr = NUM_WARPS * 32
     TILE_TOK: gl.constexpr = 32 if SPLIT_D else (NUM_WARPS * 32)
     TILE_BLKS4: gl.constexpr = TILE_TOK // 4
@@ -328,6 +347,11 @@ def _trellis_decode_m0_nvidia_kernel(
     b = bh_eff // H_eff
     h_eff = bh_eff % H_eff
     h_kv = h_eff if PACK_GQA else (h_eff // GQA)
+    q_idx = (
+        (m_block if M_BLOCKS_PER_Q == 1 else (m_block // M_BLOCKS_PER_Q))
+        if (IS_SPARSE_BLK4 and SPARSE_PER_QUERY)
+        else 0
+    )
 
     layout: gl.constexpr = gl.BlockedLayout([1], [32], [NUM_WARPS], [0])
     tid = gl.arange(0, THREADS, layout).to(gl.int32)
@@ -346,16 +370,24 @@ def _trellis_decode_m0_nvidia_kernel(
     q_row1 = q_row0 + 8
 
     active_items, t_start, t_end, k_lo0, k_lo1, k_hi0, k_hi1 = _compute_tile_window_bounds(
-        b, m_block, split_id, q_row0, q_row1, zero_i32,
-        num_pages_ptr, num_blocks_ptr, tail_len_ptr,
+        b, q_idx, m_block, split_id, q_row0, q_row1, zero_i32,
+        num_pages_ptr, num_blocks_ptr, tail_len_ptr, nb_sb, nb_sq,
         seq_q, max_pages, max_blocks, tail_cap, window_left, window_right, split_k,
-        GQA, PACK_GQA, IS_SPARSE_BLK4, HAS_WINDOW, HAS_WIN_LEFT, HAS_WIN_RIGHT, HAS_TAIL_LEN,
+        GQA, PACK_GQA, IS_SPARSE_BLK4, SPARSE_PER_QUERY,
+        HAS_WINDOW, HAS_WIN_LEFT, HAS_WIN_RIGHT, HAS_TAIL_LEN,
         BLOCK_M, TILE_TOK, TILE_BLKS4, PAGE_TOK,
     )  # fmt: skip
-
     bh_row0 = bh_eff.to(gl.int64) * M_pad + q_row0.to(gl.int64)
-    # In windowed MODE 0 at >= 5 bpw, stream L1-hot q_scale per tile to stay <= 168 regs.
-    STREAM_Q_SCALE: gl.constexpr = HAS_WINDOW and ((K_BPW >= 5) or (V_BPW >= 5))
+    # In windowed MODE 0 at >= 5 bpw, stream L1-hot q_scale (and recompute CTA-uniform sparse
+    # window bounds inside the meta step) to keep peak live registers <= 168 on SM120.
+    STREAM_Q_SCALE: gl.constexpr = (HAS_WINDOW or HAS_SPARSE_WINDOW) and (
+        (K_BPW >= 5) or (V_BPW >= 5)
+    )
+    STREAM_SPARSE_WIN: gl.constexpr = HAS_SPARSE_WINDOW and STREAM_Q_SCALE
+    sp_blk_lo, sp_rem_lo, sp_blk_hi, sp_rem_hi = _compute_sparse_window_bounds(
+        b, q_idx, q_offsets_ptr, q_offset_scalar, window_left, window_right,
+        HAS_SPARSE_WINDOW and (not STREAM_SPARSE_WIN), HAS_Q_OFFSETS, HAS_WIN_LEFT, HAS_WIN_RIGHT,
+    )  # fmt: skip
     q_scale0 = zero_f32 if STREAM_Q_SCALE else gl.load(q_scale_ptr + bh_row0)
     q_scale1 = zero_f32 if STREAM_Q_SCALE else gl.load(q_scale_ptr + bh_row0 + 8)
 
@@ -389,6 +421,7 @@ def _trellis_decode_m0_nvidia_kernel(
         blk_table_ptr
         + b.to(gl.int64) * bt_s0
         + (h_kv.to(gl.int64) * bt_s1 if (IS_SPARSE_BLK4 and SPARSE_PER_HEAD) else 0)
+        + (q_idx.to(gl.int64) * bt_sq if (IS_SPARSE_BLK4 and SPARSE_PER_QUERY) else 0)
     )
 
     PIPE_K: gl.constexpr = K_BPW <= 4
@@ -401,11 +434,32 @@ def _trellis_decode_m0_nvidia_kernel(
     w_tok_base = zero_i32 if SPLIT_D else (warp_id * 32)
 
     for tile_idx in range(t_start, t_end):
+        if STREAM_SPARSE_WIN:
+            m_blk_s = ctaid_i32(0)
+            b_s = ctaid_i32(1) // H_eff
+            q_idx_s = (
+                (m_blk_s if M_BLOCKS_PER_Q == 1 else (m_blk_s // M_BLOCKS_PER_Q))
+                if SPARSE_PER_QUERY
+                else 0
+            )
+            cur_sp_blo, cur_sp_rlo, cur_sp_bhi, cur_sp_rhi = _compute_sparse_window_bounds(
+                b_s, q_idx_s, q_offsets_ptr, q_offset_scalar, window_left, window_right,
+                True, HAS_Q_OFFSETS, HAS_WIN_LEFT, HAS_WIN_RIGHT,
+            )  # fmt: skip
+        else:
+            cur_sp_blo, cur_sp_rlo, cur_sp_bhi, cur_sp_rhi = (
+                sp_blk_lo,
+                sp_rem_lo,
+                sp_blk_hi,
+                sp_rem_hi,
+            )
         pid_32, mp_32, v_tmax = _m0_load_meta32(
             warp_v_smem + META_OFF, tile_idx, w_tok_base + lane, lane, active_items, num_pool_pages,
-            max_pages, pt_row, pt_sp, bt_row, k_scale_ptr, v_scale_ptr, k_seed_ptr,
+            max_pages, pt_row, pt_sp, bt_row, cur_sp_blo, cur_sp_rlo, cur_sp_bhi, cur_sp_rhi,
+            k_scale_ptr, v_scale_ptr, k_seed_ptr,
             v_seed_ptr, k_sc_s0, v_sc_s0, k_sd_s0, v_sd_s0, h_meta_off,
             TILE_TOK, TILE_BLKS4, PAGE_TOK, BLKS4_PER_PAGE, IS_SPARSE_BLK4, HAS_PAGE_TABLE,
+            HAS_SPARSE_WINDOW, HAS_WIN_LEFT, HAS_WIN_RIGHT,
         )  # fmt: skip
         ks_rd = warp_v_smem + META_OFF + tid4 * 8
         t_abs0 = tile_idx * TILE_TOK + w_tok_base + tid4 * 2 if HAS_WINDOW else zero_i32

@@ -327,13 +327,14 @@ def _validate_page_table(
         )
 
 
-def _validate_sparse_blocks(
+def _validate_sparse_blocks(  # noqa: PLR0912
     block_indices: torch.Tensor | None,
     num_blocks: torch.Tensor | None,
     *,
     device: torch.device,
     batch: _SymInt,
     kv_heads: _SymInt,
+    seq_q: _SymInt,
 ) -> None:
     if (block_indices is None) != (num_blocks is None):
         raise ValueError("block_indices and num_blocks must both be provided or both omitted")
@@ -348,24 +349,70 @@ def _validate_sparse_blocks(
         dtype_label="int32",
         last_dim_contiguous=True,
     )
-    if block_indices.ndim == 2:
-        if block_indices.shape[0] != batch:
+    _validate_strided_tensor(
+        num_blocks,
+        name="num_blocks",
+        device=device,
+        dtype=torch.int32,
+        dtype_label="int32",
+    )
+    if num_blocks.ndim == 1:
+        if tuple(num_blocks.shape) != (batch,):
             raise ValueError(
-                f"2-D block_indices must have shape [{batch}, max_blocks], "
-                f"got {tuple(block_indices.shape)}"
+                f"num_blocks must have shape ({batch},), got {tuple(num_blocks.shape)}"
             )
-    elif block_indices.ndim == 3:
-        if block_indices.shape[0] != batch or block_indices.shape[1] != kv_heads:
+        if not num_blocks.is_contiguous():
+            raise ValueError("num_blocks must be contiguous")
+        if block_indices.ndim == 2:
+            if block_indices.shape[0] != batch:
+                raise ValueError(
+                    f"2-D block_indices must have shape [{batch}, max_blocks], "
+                    f"got {tuple(block_indices.shape)}"
+                )
+        elif block_indices.ndim == 3:
+            if block_indices.shape[0] != batch or block_indices.shape[1] != kv_heads:
+                raise ValueError(
+                    f"3-D block_indices must have shape [{batch}, {kv_heads}, max_blocks], "
+                    f"got {tuple(block_indices.shape)}"
+                )
+        else:
             raise ValueError(
-                f"3-D block_indices must have shape [{batch}, {kv_heads}, max_blocks], "
-                f"got {tuple(block_indices.shape)}"
+                "block_indices with 1-D num_blocks must have 2 dims [batch, max_blocks] or "
+                f"3 dims [batch, kv_heads, max_blocks], got {tuple(block_indices.shape)}"
+            )
+    elif num_blocks.ndim == 2:
+        if tuple(num_blocks.shape) != (batch, seq_q):
+            raise ValueError(
+                f"2-D num_blocks must have shape ({batch}, {seq_q}), got {tuple(num_blocks.shape)}"
+            )
+        if num_blocks.stride(-1) != 1:
+            raise ValueError("2-D num_blocks last dimension must be contiguous")
+        if block_indices.ndim == 3:
+            if block_indices.shape[0] != batch or block_indices.shape[1] != seq_q:
+                raise ValueError(
+                    f"3-D per-query block_indices must have shape [{batch}, {seq_q}, max_blocks], "
+                    f"got {tuple(block_indices.shape)}"
+                )
+        elif block_indices.ndim == 4:
+            if (
+                block_indices.shape[0] != batch
+                or block_indices.shape[1] != kv_heads
+                or block_indices.shape[2] != seq_q
+            ):
+                raise ValueError(
+                    "4-D per-query block_indices must have shape "
+                    f"[{batch}, {kv_heads}, {seq_q}, max_blocks], got {tuple(block_indices.shape)}"
+                )
+        else:
+            raise ValueError(
+                "block_indices with 2-D num_blocks must have 3 dims [batch, seq_q, max_blocks] or "
+                f"4 dims [batch, kv_heads, seq_q, max_blocks], got {tuple(block_indices.shape)}"
             )
     else:
         raise ValueError(
-            "block_indices must have 2 dims [batch, max_blocks] or 3 dims "
-            f"[batch, kv_heads, max_blocks], got {tuple(block_indices.shape)}"
+            f"num_blocks must have 1 dim [batch] or 2 dims [batch, seq_q], "
+            f"got {tuple(num_blocks.shape)}"
         )
-    _validate_int32_1d(num_blocks, name="num_blocks", device=device, length=batch)
 
 
 def _validate_sinks(
@@ -410,6 +457,8 @@ def _validate_trellis_decode_inputs(  # noqa: PLR0913, PLR0917
     active_pages_hint: _SymInt,
     window_left: _SymInt,
     window_right: _SymInt,
+    query_offsets: torch.Tensor | None,
+    query_offset_scalar: _SymInt,
     *,
     check_target: bool,
 ) -> tuple[_SymInt, _SymInt, float]:
@@ -431,6 +480,7 @@ def _validate_trellis_decode_inputs(  # noqa: PLR0913, PLR0917
     )
     device = key_bitstreams.device
     batch = _validate_decode_query(query, device=device, kv_heads=kv_heads, head_dim=head_dim)
+    seq_q = query.shape[2]
     _validate_page_table(page_table, device=device, batch=batch)
     _validate_sparse_blocks(
         block_indices,
@@ -438,6 +488,7 @@ def _validate_trellis_decode_inputs(  # noqa: PLR0913, PLR0917
         device=device,
         batch=batch,
         kv_heads=kv_heads,
+        seq_q=seq_q,
     )
     if block_indices is None:
         if num_pages is None:
@@ -490,6 +541,24 @@ def _validate_trellis_decode_inputs(  # noqa: PLR0913, PLR0917
         maximum=_INT64_MAX,
         allow_symint=True,
     )
+    _require_int(
+        query_offset_scalar,
+        name="query_offset",
+        minimum=-1,
+        maximum=_INT64_MAX,
+        allow_symint=True,
+    )
+    has_scalar_offset = (
+        True if isinstance(query_offset_scalar, torch.SymInt) else query_offset_scalar >= 0
+    )
+    if query_offsets is not None:
+        if has_scalar_offset:
+            raise ValueError("query_offsets and query_offset_scalar must not both be set")
+        _validate_int32_1d(query_offsets, name="query_offset", device=device, length=batch)
+    if (query_offsets is not None or has_scalar_offset) and block_indices is None:
+        raise ValueError(
+            "query_offset is only supported in sparse mode (when block_indices is provided)"
+        )
 
     if device.type not in ("cuda", "meta"):
         raise ValueError(
@@ -524,6 +593,8 @@ def _trellis_attention_decode_op(  # noqa: PLR0913, PLR0917
     active_pages_hint: int = 0,
     window_left: int = -1,
     window_right: int = -1,
+    query_offsets: torch.Tensor | None = None,
+    query_offset_scalar: int = -1,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     all_tensors = (
         query,
@@ -541,6 +612,7 @@ def _trellis_attention_decode_op(  # noqa: PLR0913, PLR0917
         tail_value,
         tail_len,
         sinks,
+        query_offsets,
     )
     non_null_tensors = tuple(t for t in all_tensors if t is not None)
     tensor_ids = tuple(id(t) for t in non_null_tensors)
@@ -576,6 +648,8 @@ def _trellis_attention_decode_op(  # noqa: PLR0913, PLR0917
             active_pages_hint,
             window_left,
             window_right,
+            query_offsets,
+            query_offset_scalar,
             check_target=not _is_fake_or_compiling(non_null_tensors),
         )
     if query.device.type == "meta" or query.shape[0] == 0:
@@ -604,6 +678,8 @@ def _trellis_attention_decode_op(  # noqa: PLR0913, PLR0917
         active_pages_hint=active_pages_hint,
         window_left=window_left,
         window_right=window_right,
+        query_offsets=query_offsets,
+        query_offset_scalar=query_offset_scalar,
         key_bpw=int(key_bpw),
         value_bpw=int(value_bpw),
     )
@@ -631,6 +707,8 @@ def _trellis_attention_decode_fake(  # noqa: PLR0913, PLR0917
     active_pages_hint: int = 0,
     window_left: int = -1,
     window_right: int = -1,
+    query_offsets: torch.Tensor | None = None,
+    query_offset_scalar: int = -1,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     non_null_tensors = tuple(
         t
@@ -650,6 +728,7 @@ def _trellis_attention_decode_fake(  # noqa: PLR0913, PLR0917
             tail_value,
             tail_len,
             sinks,
+            query_offsets,
         )
         if t is not None
     )
@@ -675,6 +754,8 @@ def _trellis_attention_decode_fake(  # noqa: PLR0913, PLR0917
         active_pages_hint,
         window_left,
         window_right,
+        query_offsets,
+        query_offset_scalar,
         check_target=False,
     )
     return (
@@ -705,6 +786,8 @@ def _trellis_attention_decode_autograd(  # noqa: PLR0913, PLR0917
     active_pages_hint: int = 0,
     window_left: int = -1,
     window_right: int = -1,
+    query_offsets: torch.Tensor | None = None,
+    query_offset_scalar: int = -1,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     non_null_tensors = tuple(
         t
@@ -724,6 +807,7 @@ def _trellis_attention_decode_autograd(  # noqa: PLR0913, PLR0917
             tail_value,
             tail_len,
             sinks,
+            query_offsets,
         )
         if t is not None
     )
@@ -752,6 +836,8 @@ def _trellis_attention_decode_autograd(  # noqa: PLR0913, PLR0917
                 active_pages_hint,
                 window_left,
                 window_right,
+                query_offsets,
+                query_offset_scalar,
             )
     _reject_autograd(*non_null_tensors, operator="trellis_attention_decode")
     token = _TRELLIS_DECODE_AUTOGRAD_CHECKED.set(tensor_ids)
@@ -778,6 +864,8 @@ def _trellis_attention_decode_autograd(  # noqa: PLR0913, PLR0917
                 active_pages_hint,
                 window_left,
                 window_right,
+                query_offsets,
+                query_offset_scalar,
             )
     finally:
         _TRELLIS_DECODE_AUTOGRAD_CHECKED.reset(token)
@@ -808,6 +896,7 @@ def trellis_attention_decode(
     window_right: int | None = None,
     return_lse: Literal[False] = False,
     active_pages_hint: int = 0,
+    query_offset: int | torch.Tensor | None = None,
 ) -> torch.Tensor: ...
 
 
@@ -830,6 +919,7 @@ def trellis_attention_decode(
     window_right: int | None = None,
     return_lse: Literal[True],
     active_pages_hint: int = 0,
+    query_offset: int | torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]: ...
 
 
@@ -852,6 +942,7 @@ def trellis_attention_decode(
     window_right: int | None = None,
     return_lse: bool = False,
     active_pages_hint: int = 0,
+    query_offset: int | torch.Tensor | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]: ...
 
 
@@ -873,13 +964,17 @@ def trellis_attention_decode(  # noqa: PLR0913
     window_right: int | None = None,
     return_lse: bool = False,
     active_pages_hint: int = 0,
+    query_offset: int | torch.Tensor | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Attend grouped queries against a ``TrellisKVPagePool`` (dense paged or 4-token sparse).
 
     Supports dense paged decode (via ``page_table`` and ``num_pages``), 4-token micro-block
-    sparse decode (via ``block_indices`` ``[B, K]`` or ``[B, Hkv, K]`` and ``num_blocks``
-    ``[B]``, addressed physically when ``page_table is None`` or logically through
-    ``page_table``), an optional unfrozen BF16/FP16 live tail (``tail_key``, ``tail_value``,
+    sparse decode (shared-across-queries via ``block_indices`` ``[B, K]`` / ``[B, Hkv, K]``
+    and ``num_blocks`` ``[B]``, or per-query via ``block_indices`` ``[B, Q, K]`` /
+    ``[B, Hkv, Q, K]`` and ``num_blocks`` ``[B, Q]``, addressed physically when
+    ``page_table is None`` or logically through ``page_table``), optional logical-position
+    ``query_offset`` (``int`` or ``int32[B]``) for causal/window masking inside selected
+    sparse blocks, an optional unfrozen BF16/FP16 live tail (``tail_key``, ``tail_value``,
     ``tail_len``), causal/sliding windows, learned attention ``sinks`` (``[q_heads]``), and
     natural-log FP32 ``lse`` output (``return_lse=True``).
     """
@@ -896,6 +991,18 @@ def trellis_attention_decode(  # noqa: PLR0913
     )
     resolved_left = _normalize_window_arg(window_left, name="window_left")
     resolved_right = _normalize_window_arg(window_right, name="window_right")
+    q_offsets: torch.Tensor | None = None
+    q_offset_scalar: _SymInt = -1
+    if isinstance(query_offset, torch.Tensor):
+        q_offsets = query_offset
+    elif query_offset is not None:
+        q_offset_scalar = _require_int(
+            query_offset,
+            name="query_offset",
+            minimum=0,
+            maximum=_INT64_MAX,
+            allow_symint=True,
+        )
     _require_tensor(query, name="query")
     _require_tensors(
         (
@@ -907,6 +1014,7 @@ def trellis_attention_decode(  # noqa: PLR0913
             ("tail_value", tail_value),
             ("tail_len", tail_len),
             ("sinks", sinks),
+            ("query_offset", q_offsets),
         ),
         allow_none=True,
     )
@@ -936,6 +1044,7 @@ def trellis_attention_decode(  # noqa: PLR0913
             tail_value,
             tail_len,
             sinks,
+            q_offsets,
         )
         if t is not None
     )
@@ -958,6 +1067,8 @@ def trellis_attention_decode(  # noqa: PLR0913
             active_pages_hint,
             resolved_left,
             resolved_right,
+            q_offsets,
+            q_offset_scalar,
             check_target=True,
         )
     with _prevalidated_trellis_decode(non_null_tensors, validated):
@@ -977,6 +1088,8 @@ def trellis_attention_decode(  # noqa: PLR0913
             active_pages_hint,
             resolved_left,
             resolved_right,
+            q_offsets,
+            q_offset_scalar,
         )
     if return_lse:
         return output, lse

@@ -30,6 +30,63 @@ _ID_SHARED = gl.constexpr(gl.SwizzledSharedLayout(1, 1, 1, [0]))
 
 
 @gluon.jit
+def _compute_sparse_window_bounds(
+    b,
+    q_idx,
+    q_offsets_ptr,
+    q_offset_scalar,
+    window_left,
+    window_right,
+    HAS_SPARSE_WINDOW: gl.constexpr,
+    HAS_Q_OFFSETS: gl.constexpr,
+    HAS_WIN_LEFT: gl.constexpr,
+    HAS_WIN_RIGHT: gl.constexpr,
+):
+    """Compute CTA-uniform ``(blk_lo, rem_lo, blk_hi, rem_hi)`` int32 bounds for sparse masking."""
+    zero32 = gl.zeros((), dtype=gl.int32)
+    if not HAS_SPARSE_WINDOW:
+        return zero32, zero32, zero32, zero32
+
+    zero64 = gl.zeros((), dtype=gl.int64)
+    q_off64 = (
+        gl.load(q_offsets_ptr + b.to(gl.int64)).to(gl.int64)
+        if HAS_Q_OFFSETS
+        else (zero64 + q_offset_scalar)
+    )
+    q_pos64 = q_off64 + q_idx.to(gl.int64)
+    max_blk64 = zero64 + 0x7FFFFFFF
+    max_tok64 = (max_blk64 << 2) | 3
+
+    if HAS_WIN_LEFT:
+        wl64 = zero64 + window_left
+        lo_all = q_pos64 <= 0
+        k_lo64 = gl.where(lo_all, zero64, q_pos64 - wl64)
+        lo_clamped = gl.maximum(0, k_lo64)
+        lo_oob = k_lo64 > max_tok64
+        sp_blk_lo = gl.where(lo_oob, max_blk64, lo_clamped >> 2).to(gl.int32)
+        sp_rem_lo = gl.where(lo_oob, zero64 + 4, lo_clamped & 3).to(gl.int32)
+    else:
+        sp_blk_lo = zero32
+        sp_rem_lo = zero32
+
+    if HAS_WIN_RIGHT:
+        wr64 = zero64 + window_right
+        hi_above_max = q_pos64 > max_tok64
+        headroom = gl.where(hi_above_max, zero64, max_tok64 - q_pos64)
+        hi_all = hi_above_max | (wr64 >= headroom)
+        k_hi64 = gl.where(hi_all, max_tok64, q_pos64 + wr64)
+        hi_neg = k_hi64 < 0
+        hi_clamped = gl.maximum(0, k_hi64)
+        sp_blk_hi = gl.where(hi_neg, zero64 - 1, hi_clamped >> 2).to(gl.int32)
+        sp_rem_hi = gl.where(hi_neg, zero64 - 1, hi_clamped & 3).to(gl.int32)
+    else:
+        sp_blk_hi = zero32
+        sp_rem_hi = zero32
+
+    return sp_blk_lo, sp_rem_lo, sp_blk_hi, sp_rem_hi
+
+
+@gluon.jit
 def _resolve_tok8(
     tile_idx,
     tok_in_tile,
@@ -39,12 +96,19 @@ def _resolve_tok8(
     pt_row,
     pt_sp,
     bt_row,
+    sp_blk_lo,
+    sp_rem_lo,
+    sp_blk_hi,
+    sp_rem_hi,
     TILE_TOK: gl.constexpr,
     TILE_BLKS4: gl.constexpr,
     PAGE_TOK: gl.constexpr,
     BLKS4_PER_PAGE: gl.constexpr,
     IS_SPARSE_BLK4: gl.constexpr,
     HAS_PAGE_TABLE: gl.constexpr,
+    HAS_SPARSE_WINDOW: gl.constexpr = False,
+    HAS_WIN_LEFT: gl.constexpr = False,
+    HAS_WIN_RIGHT: gl.constexpr = False,
 ):
     """Resolve compact int32 ``(page_id, tok_in_page, tok_valid)`` for one token per ``gid``."""
     LOG2_PT: gl.constexpr = 4 if PAGE_TOK == 16 else (5 if PAGE_TOK == 32 else 6)
@@ -57,6 +121,16 @@ def _resolve_tok8(
         ).to(gl.int32)
         blk_ok = in_blks & (raw_blk4 >= 0)
         blk_nn = gl.where(blk_ok, raw_blk4, 0)
+        tok_in_blk4 = tok_in_tile & 3
+        if HAS_SPARSE_WINDOW:
+            if HAS_WIN_LEFT:
+                blk_ok = blk_ok & (
+                    (blk_nn > sp_blk_lo) | ((blk_nn == sp_blk_lo) & (tok_in_blk4 >= sp_rem_lo))
+                )
+            if HAS_WIN_RIGHT:
+                blk_ok = blk_ok & (
+                    (blk_nn < sp_blk_hi) | ((blk_nn == sp_blk_hi) & (tok_in_blk4 <= sp_rem_hi))
+                )
         logical_p = blk_nn >> LOG2_B4
         if HAS_PAGE_TABLE:
             lp_ok = blk_ok & (logical_p < max_pages)
@@ -70,9 +144,7 @@ def _resolve_tok8(
             raw_page = logical_p
             tok_valid = blk_ok & (raw_page < num_pool_pages)
         page_id = gl.where(tok_valid, raw_page, 0)
-        tok_in_page = gl.where(
-            tok_valid, ((blk_nn & (BLKS4_PER_PAGE - 1)) << 2) | (tok_in_tile & 3), 0
-        )
+        tok_in_page = gl.where(tok_valid, ((blk_nn & (BLKS4_PER_PAGE - 1)) << 2) | tok_in_blk4, 0)
     else:
         tok_abs = tile_idx * TILE_TOK + tok_in_tile
         in_seq = tok_abs < active_items
@@ -93,6 +165,7 @@ def _resolve_tok8(
 @gluon.jit
 def _compute_tile_window_bounds(
     b,
+    q_idx,
     m_block,
     split_id,
     q_row0,
@@ -101,6 +174,8 @@ def _compute_tile_window_bounds(
     num_pages_ptr,
     num_blocks_ptr,
     tail_len_ptr,
+    nb_sb,
+    nb_sq,
     seq_q,
     max_pages,
     max_blocks,
@@ -111,6 +186,7 @@ def _compute_tile_window_bounds(
     GQA: gl.constexpr,
     PACK_GQA: gl.constexpr,
     IS_SPARSE_BLK4: gl.constexpr,
+    SPARSE_PER_QUERY: gl.constexpr,
     HAS_WINDOW: gl.constexpr,
     HAS_WIN_LEFT: gl.constexpr,
     HAS_WIN_RIGHT: gl.constexpr,
@@ -122,8 +198,9 @@ def _compute_tile_window_bounds(
 ):
     """Compute Split-KV tile bounds ``[t_start, t_end)`` and per-row sliding window limits."""
     if IS_SPARSE_BLK4:
+        nb_off = b.to(gl.int64) * nb_sb + (q_idx.to(gl.int64) * nb_sq if SPARSE_PER_QUERY else 0)
         active_items = gl.maximum(
-            0, gl.minimum(gl.load(num_blocks_ptr + b).to(gl.int32), max_blocks)
+            0, gl.minimum(gl.load(num_blocks_ptr + nb_off).to(gl.int32), max_blocks)
         )
         total_tiles = (active_items + TILE_BLKS4 - 1) // TILE_BLKS4
     else:
@@ -623,6 +700,7 @@ def _update_running_denom(
 
 __all__ = [
     "_ID_SHARED",
+    "_compute_sparse_window_bounds",
     "_compute_tile_window_bounds",
     "_epilogue_coords",
     "_load_q_chunk",

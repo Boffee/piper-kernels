@@ -247,14 +247,25 @@ Pool and operator contract:
     (`is_causal`, `window_left`, `window_right`) apply across frozen pages and the
     optional live BF16/FP16 tail (`tail_key`, `tail_value`, `tail_len`).
   - **4-token sparse (`block_indices` and `num_blocks` provided together):** Selects
-    4-token micro-blocks via `block_indices` (`[batch, max_blocks]` shared across KV
-    heads or `[batch, kv_heads, max_blocks]` per KV head, `int32`, contiguous last dim)
-    and contiguous `num_blocks` (`[batch]` `int32`, clamped to `[0, max_blocks]`);
-    `num_pages` is optional and ignored. When `page_table is None`, block IDs address
-    physical pool blocks `blk // (page_tokens // 4)`; when `page_table` is supplied,
-    block IDs address logical blocks translated through `page_table`. Invalid/OOB block
-    or page IDs are safely masked. All selected sparse blocks are visible while
-    `is_causal`/`window_left`/`window_right` apply to the optional live tail.
+    4-token micro-blocks in either shared-across-queries mode (`num_blocks` 1-D `[batch]`,
+    `block_indices` 2-D `[batch, max_blocks]` or 3-D `[batch, kv_heads, max_blocks]`) or
+    per-query routing mode (`num_blocks` 2-D `[batch, seq_q]` with contiguous last dim,
+    `block_indices` 3-D `[batch, seq_q, max_blocks]` — matching `sparse_indexer_topk`
+    directly — or 4-D `[batch, kv_heads, seq_q, max_blocks]`). The rank of `num_blocks`
+    unambiguously distinguishes `[batch, kv_heads, max_blocks]` from
+    `[batch, seq_q, max_blocks]` even when `seq_q == kv_heads`. All `block_indices` and
+    `num_blocks` must be `int32` with contiguous last dim; `num_blocks` is clamped to
+    `[0, max_blocks]`, and `num_pages` is optional and ignored. When `page_table is None`,
+    block IDs address physical pool blocks `blk // (page_tokens // 4)`; when `page_table`
+    is supplied, block IDs address logical blocks translated through `page_table`.
+    Invalid/OOB block or page IDs are safely masked. By default (`query_offset=None`),
+    every selected sparse block is visible while `is_causal`/`window_left`/`window_right`
+    apply to the optional live tail. Passing optional `query_offset` (non-negative `int` /
+    `SymInt` or contiguous `int32` `[batch]` device tensor; sparse mode only) enables
+    logical-position masking inside selected 4-token blocks (`k_pos = block_id * 4 + offset`
+    against `q_pos = query_offset + q` with `is_causal`, `window_left`, and `window_right`),
+    letting chunked sparse prefill freeze full pages first and attend exact partial
+    open-group (`0..3`-token) tail blocks without extra tail work.
 - **Learned attention sinks & LSE merging:** Optional 1-D `sinks` (`[q_heads]`,
   `float16`/`bfloat16`/`float32`, strided) adds `exp(sinks[h])` to each query head's
   softmax denominator with zero value contribution (yielding `0.0` output and

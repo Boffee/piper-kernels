@@ -74,11 +74,21 @@ def select_encoder_schedule(target: AcceleratorTarget, *, bpw: int) -> TrellisKV
     )
 
 
+def _select_tail_schedule(head_dim: int, tail_m_real: int) -> tuple[int, int, int, int]:
+    """Choose ``(block_m, block_n, num_warps, num_stages)`` for live-tail FlashAttention."""
+    if tail_m_real <= 16:
+        return 16, 32, 4, 2
+    if head_dim == 256:
+        return 32, 32, 4, 2
+    return 64, 64, 8, 2
+
+
 def select_decode_schedule(
     target: AcceleratorTarget,
     *,
     head_dim: int,
     m_real: int,
+    tail_m_real: int | None = None,
 ) -> TrellisKVDecodeSchedule:
     """Resolve NVIDIA SM80+ decode mode, tiling, occupancy, and live-tail staging.
 
@@ -87,8 +97,9 @@ def select_decode_schedule(
     SM80/SM89/SM120). ``target_ctas_per_sm`` reflects the hardware register/SMEM residency
     tier so ``select_split_k`` fills one resident wave without tail-wave quantization.
     """
+    eff_tail_m = m_real if tail_m_real is None else tail_m_real
+    tail_bm, tail_bn, tail_nw, tail_stg = _select_tail_schedule(head_dim, eff_tail_m)
     if m_real <= 16:
-        tail_bm, tail_bn, tail_nw, tail_stg = 16, 32, 4, 2
         # MODE 0: 2 warps, 8 KB SMEM.
         # - SM12x: <= 168 regs -> 6 resident CTAs/SM (12 warps/SM, zero spills) to saturate GDDR7.
         # - SM8x:  <= 255 regs -> 4 resident CTAs/SM (8 warps/SM, zero spills on SM80/SM86/SM89).
@@ -109,7 +120,6 @@ def select_decode_schedule(
             maxnreg=maxnreg,
         )
     if head_dim == 256:
-        tail_bm, tail_bn, tail_nw, tail_stg = 32, 32, 4, 2
         # MODE 1 Split-D: 4 M-warps (64 query rows) x 2 D-halves = 8 warps (~183 regs -> 1 CTA/SM).
         return TrellisKVDecodeSchedule(
             mode=1,
@@ -123,7 +133,6 @@ def select_decode_schedule(
             tail_num_warps=tail_nw,
             tail_num_stages=tail_stg,
         )
-    tail_bm, tail_bn, tail_nw, tail_stg = 64, 64, 8, 2
     if m_real <= 64:
         # MODE 1 D=128 bm=64: 4 warps (175..215 regs, 16 KB SMEM -> 2 resident CTAs/SM).
         # Pin maxnreg=255 so ptxas stays in the 2-CTA/SM tier without spilling on SM80/SM120.
