@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import sys
 from dataclasses import dataclass
 
 import torch
@@ -10,7 +9,7 @@ from torch._guards import detect_fake_mode
 from torch.autograd import forward_ad
 
 from piper_kernels._triton import runtime
-from piper_kernels._triton.targets import GFX120X_ARCHITECTURES, AcceleratorTarget
+from piper_kernels._triton.targets import AcceleratorTarget
 
 from ._overlap import (
     _input_overlaps_pool_tensor,
@@ -370,12 +369,13 @@ def _validate_decode_tail(
 
 def supports_rdna4_trellis_kv(device: torch.device) -> bool:
     """Return True when ``device`` is a supported AMD RDNA4 (gfx1200/gfx1201) GPU."""
-    if device.type != "cuda" or sys.platform not in ("linux", "win32"):
+    if device.type != "cuda":
         return False
     if not runtime.supports_device(device):
         return False
-    target = AcceleratorTarget.from_device(device)
-    return target.is_hip_architecture(*GFX120X_ARCHITECTURES)
+    from ._amd.policy import supports_target as _supports_rdna4_target  # noqa: PLC0415
+
+    return _supports_rdna4_target(AcceleratorTarget.from_device(device))
 
 
 def supports_nvidia_trellis_kv(device: torch.device) -> bool:

@@ -5,6 +5,26 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ## [Unreleased]
 
+### Added
+
+- `piper_kernels.attention`: extended `trellis_attention_decode` (zero new `custom_op`s)
+  with per-query 4-token sparse routing (2-D `num_blocks: [B, Q]` paired with 3-D
+  `[B, Q, max_blocks]` — consuming `sparse_indexer_topk` output directly — or 4-D
+  `[B, Hkv, Q, max_blocks]` `block_indices`, unambiguous when `Q == Hkv`) and optional
+  `query_offset` (`int`/`SymInt` or contiguous `int32[B]` device tensor, sparse mode only)
+  for logical-position causal/sliding-window masking inside selected 4-token blocks
+  (`k_pos = block_id * 4 + offset` vs `q_pos = query_offset + q`), enabling Qwen4 QSA
+  chunked sparse prefill and multi-token MTP verification directly over `TrellisKVPagePool`
+  with full `torch.compile(fullgraph=True, dynamic=True)` and CUDA/HIP Graph replay. Also
+  added `_trellis_kv/_amd/policy.py` (residency-aware WGP Split-KV scheduling and
+  vectorized Split-KV reduction) and optimized RDNA4 `MODE 0` register scheduling and
+  2-FMA biased PV accumulation (`<= 190 VGPRs` across `2..6 bpw` at `D=256`, 4 CTAs/CU,
+  -5% to -18% latency on RX 9070 XT Qwen4 sparse decode/MTP/prefill and -36% on 128K
+  dense decode), plus skipped out-of-window `page_table` loads on both AMD and NVIDIA
+  (verified live on dual AMD Radeon RX 9070 XT `gfx1201` and via 220-case offline
+  zero-spill compilation across `gfx1201`/`sm80`/`sm89`/`sm120`/`sm121`; live NVIDIA
+  SM8x/SM12x, non-RDNA4 AMD GPUs, and Windows remain unexercised locally).
+
 ## [0.9.0rc5] - 2026-12-04
 
 ### Added

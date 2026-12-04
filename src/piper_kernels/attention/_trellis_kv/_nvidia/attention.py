@@ -26,10 +26,13 @@ def plan_attention_nvidia(
     device: torch.device,
     head_dim: int,
     m_real: int,
+    tail_m_real: int | None = None,
 ) -> AttentionPlan:
     """Build the NVIDIA SM8x/SM12x attention plan for ``driver.run_trellis_kv_attention_driver``."""
     target = AcceleratorTarget.from_device(device)
-    schedule = select_decode_schedule(target, head_dim=head_dim, m_real=m_real)
+    schedule = select_decode_schedule(
+        target, head_dim=head_dim, m_real=m_real, tail_m_real=tail_m_real
+    )
     num_sms = device_sm_count(device)
 
     def _split_k(base_ctas: int, total_tiles: int, bytes_per_split: int) -> int:

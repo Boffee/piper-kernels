@@ -8,43 +8,39 @@
 from __future__ import annotations
 
 import torch
-import triton
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
 from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_options
+from piper_kernels._triton.runtime import device_sm_count
+from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.attention._kernels.piper._amd._wmma import int8_wmma, uint8_int8_wmma
 
 from .._pool import TRELLIS_KV_STATE_BITS
 from ..driver import AttentionPlan
+from .policy import select_decode_schedule, select_reduce_config, select_split_k
 
 _ID_SHARED = gl.constexpr(gl.SwizzledSharedLayout(1, 1, 1, [0]))
 
 # Register-safe in-place 8-lane biased PV accumulator update:
-# updates acc[i] <- acc[i] * alpha + (pv_biased[i] * 2^26 - 10680707.0) * pv_scale.
+# updates acc[i] <- acc[i] * alpha + fma(pv_biased[i], pv_s_mul, pv_s_off), where
+# pv_s_mul = pv_scale * 2^26 and pv_s_off = pv_scale * -10680707.0.
 # Tying outputs $0..$7 in-place to c[0..7] ("0..7") with 4 scratch temps ($8..$11)
-# prevents LLVM from duplicating the 128-VGPR D=256 accumulator live range or spilling.
+# prevents LLVM from duplicating the 128-VGPR D=256 accumulator live range or spilling,
+# while folding the de-bias multiply into two FMAs per element (-128 VALU/tile at D=256).
 _ACC8_UPD_ASM = gl.constexpr(
-    "v_fma_f32 $8,  $30, $20, -10680707.0;\n\t"
-    "v_fma_f32 $9,  $30, $21, -10680707.0;\n\t"
-    "v_fma_f32 $10, $30, $22, -10680707.0;\n\t"
-    "v_fma_f32 $11, $30, $23, -10680707.0;\n\t"
-    "v_mul_f32 $8,  $8,  $29;\n\t"
-    "v_mul_f32 $9,  $9,  $29;\n\t"
-    "v_mul_f32 $10, $10, $29;\n\t"
-    "v_mul_f32 $11, $11, $29;\n\t"
+    "v_fma_f32 $8,  $29, $20, $30;\n\t"
+    "v_fma_f32 $9,  $29, $21, $30;\n\t"
+    "v_fma_f32 $10, $29, $22, $30;\n\t"
+    "v_fma_f32 $11, $29, $23, $30;\n\t"
     "v_fma_f32 $0,  $0,  $28, $8;\n\t"
     "v_fma_f32 $1,  $1,  $28, $9;\n\t"
     "v_fma_f32 $2,  $2,  $28, $10;\n\t"
     "v_fma_f32 $3,  $3,  $28, $11;\n\t"
-    "v_fma_f32 $8,  $30, $24, -10680707.0;\n\t"
-    "v_fma_f32 $9,  $30, $25, -10680707.0;\n\t"
-    "v_fma_f32 $10, $30, $26, -10680707.0;\n\t"
-    "v_fma_f32 $11, $30, $27, -10680707.0;\n\t"
-    "v_mul_f32 $8,  $8,  $29;\n\t"
-    "v_mul_f32 $9,  $9,  $29;\n\t"
-    "v_mul_f32 $10, $10, $29;\n\t"
-    "v_mul_f32 $11, $11, $29;\n\t"
+    "v_fma_f32 $8,  $29, $24, $30;\n\t"
+    "v_fma_f32 $9,  $29, $25, $30;\n\t"
+    "v_fma_f32 $10, $29, $26, $30;\n\t"
+    "v_fma_f32 $11, $29, $27, $30;\n\t"
     "v_fma_f32 $4,  $4,  $28, $8;\n\t"
     "v_fma_f32 $5,  $5,  $28, $9;\n\t"
     "v_fma_f32 $6,  $6,  $28, $10;\n\t"
@@ -298,7 +294,7 @@ def _decode_4w_from_win(win, K: gl.constexpr, L: gl.constexpr, SHIFT0: gl.conste
     first_op: gl.constexpr = (
         f"v_and_b32 $0, {L_MASK}, $4;" if SHIFT0 == 0 else f"v_bfe_u32 $0, $4, {SHIFT0}, {L};"
     )
-    p0, p1, p2, p3 = gl.inline_asm_elementwise(
+    packed, _, _, _ = gl.inline_asm_elementwise(
         asm=(
             f"{first_op}\n\t"
             f"v_bfe_u32 $1, $4, {SHIFT0 + K}, {L};\n\t"
@@ -315,23 +311,14 @@ def _decode_4w_from_win(win, K: gl.constexpr, L: gl.constexpr, SHIFT0: gl.conste
             "v_mad_i32_i24 $0, $0, 63, 128;\n\t"
             "v_mad_i32_i24 $1, $1, 63, 128;\n\t"
             "v_mad_i32_i24 $2, $2, 63, 128;\n\t"
-            "v_mad_i32_i24 $3, $3, 63, 128;"
+            "v_mad_i32_i24 $3, $3, 63, 128;\n\t"
+            "v_perm_b32 $0, $1, $0, 0x00000501;\n\t"
+            "v_perm_b32 $2, $3, $2, 0x00000501;\n\t"
+            "v_perm_b32 $0, $2, $0, 0x05040100;"
         ),
         constraints="=&v,=&v,=&v,=&v,v",
         args=[win],
         dtype=(gl.uint32,) * 4,
-        is_pure=True,
-        pack=1,
-    )
-    packed, _ = gl.inline_asm_elementwise(
-        asm=(
-            "v_perm_b32 $0, $3, $2, 0x00000501;\n\t"
-            "v_perm_b32 $1, $5, $4, 0x00000501;\n\t"
-            "v_perm_b32 $0, $1, $0, 0x05040100;"
-        ),
-        constraints="=&v,=&v,v,v,v,v",
-        args=[p0, p1, p2, p3],
-        dtype=(gl.uint32, gl.uint32),
         is_pure=True,
         pack=1,
     )
@@ -655,7 +642,9 @@ def _exp_sum_pack_8_lds(
 
 
 @gluon.jit
-def _acc8_update_biased(half_acc, pv, alpha, pv_scale, L1: gl.constexpr, L8: gl.constexpr):
+def _acc8_update_biased(
+    half_acc, pv, alpha, pv_s_mul, pv_s_off, L1: gl.constexpr, L8: gl.constexpr
+):
     c = _unpack8(half_acc, L1)
     out = gl.inline_asm_elementwise(
         _ACC8_UPD_ASM,
@@ -678,26 +667,25 @@ def _acc8_update_biased(half_acc, pv, alpha, pv_scale, L1: gl.constexpr, L8: gl.
             pv[6].to(gl.float32, bitcast=True),
             pv[7].to(gl.float32, bitcast=True),
             alpha,
-            pv_scale,
-            67108864.0,
+            pv_s_mul,
+            pv_s_off,
         ],
         dtype=(gl.float32,) * 12,
-        is_pure=True,
+        is_pure=False,
         pack=1,
     )
     return _pack8(out[0], out[1], out[2], out[3], out[4], out[5], out[6], out[7], L8)
 
 
 @gluon.jit
-def _acc16_update_biased(acc_kp, pv0, pv1, alpha, pv_scale, L16: gl.constexpr):
+def _acc16_update_biased(acc_kp, pv0, pv1, alpha, pv_s_mul, pv_s_off, L16: gl.constexpr):
     """Update [THREADS, 16] accumulator with two biased-init WMMA outputs."""
     NW: gl.constexpr = L16.warps_per_cta[0]
     L1: gl.constexpr = gl.BlockedLayout([1], [32], [NW], [0])
     L8: gl.constexpr = gl.BlockedLayout([1, 8], [32, 1], [NW, 1], [1, 0])
     lo, hi = gl.split(acc_kp.reshape([acc_kp.shape[0], 2, 8]).permute([0, 2, 1]))
-    n_lo = _acc8_update_biased(lo, pv0, alpha, pv_scale, L1, L8)
-    n_hi = _acc8_update_biased(hi, pv1, alpha, pv_scale, L1, L8)
-    _sched_barrier()
+    n_lo = _acc8_update_biased(lo, pv0, alpha, pv_s_mul, pv_s_off, L1, L8)
+    n_hi = _acc8_update_biased(hi, pv1, alpha, pv_s_mul, pv_s_off, L1, L8)
     return gl.convert_layout(
         gl.join(n_lo, n_hi).permute([0, 2, 1]).reshape([acc_kp.shape[0], 16]), L16
     )
@@ -840,6 +828,61 @@ def _store_acc16_out(
 # Fused RDNA4 V=1 L=11 Uncentered Paged & 4-Token Sparse Attention Kernel
 # ---------------------------------------------------------------------------
 @gluon.jit
+def _compute_sparse_window_bounds_rdna4(
+    b,
+    q_idx,
+    q_offsets_ptr,
+    q_offset_scalar,
+    window_left,
+    window_right,
+    HAS_SPARSE_WINDOW: gl.constexpr,
+    HAS_Q_OFFSETS: gl.constexpr,
+    HAS_WIN_LEFT: gl.constexpr,
+    HAS_WIN_RIGHT: gl.constexpr,
+):
+    """Compute CTA-uniform ``(blk_lo, rem_lo, blk_hi, rem_hi)`` int32 bounds for sparse masking."""
+    zero32 = gl.zeros((), dtype=gl.int32)
+    if not HAS_SPARSE_WINDOW:
+        return zero32, zero32, zero32, zero32
+
+    zero64 = gl.zeros((), dtype=gl.int64)
+    q_off64 = (
+        gl.load(q_offsets_ptr + b).to(gl.int64) if HAS_Q_OFFSETS else (zero64 + q_offset_scalar)
+    )
+    q_pos64 = q_off64 + q_idx
+    max_blk64 = zero64 + 0x7FFFFFFF
+    max_tok64 = (max_blk64 << 2) | 3
+
+    if HAS_WIN_LEFT:
+        wl64 = zero64 + window_left
+        lo_all = q_pos64 <= 0
+        k_lo64 = gl.where(lo_all, zero64, q_pos64 - wl64)
+        lo_clamped = gl.maximum(0, k_lo64)
+        lo_oob = k_lo64 > max_tok64
+        sp_blk_lo = gl.where(lo_oob, max_blk64, lo_clamped >> 2).to(gl.int32)
+        sp_rem_lo = gl.where(lo_oob, zero64 + 4, lo_clamped & 3).to(gl.int32)
+    else:
+        sp_blk_lo = zero32
+        sp_rem_lo = zero32
+
+    if HAS_WIN_RIGHT:
+        wr64 = zero64 + window_right
+        hi_above_max = q_pos64 > max_tok64
+        headroom = gl.where(hi_above_max, zero64, max_tok64 - q_pos64)
+        hi_all = hi_above_max | (wr64 >= headroom)
+        k_hi64 = gl.where(hi_all, max_tok64, q_pos64 + wr64)
+        hi_neg = k_hi64 < 0
+        hi_clamped = gl.maximum(0, k_hi64)
+        sp_blk_hi = gl.where(hi_neg, zero64 - 1, hi_clamped >> 2).to(gl.int32)
+        sp_rem_hi = gl.where(hi_neg, zero64 - 1, hi_clamped & 3).to(gl.int32)
+    else:
+        sp_blk_hi = zero32
+        sp_rem_hi = zero32
+
+    return sp_blk_lo, sp_rem_lo, sp_blk_hi, sp_rem_hi
+
+
+@gluon.jit
 def _trellis_paged_attn_rdna4_kernel(
     q_int8_ptr,  # [B, H_eff, M_pad, D] int8
     q_scale_ptr,  # [B, H_eff, M_pad] fp32 (pre-scaled by sm_scale * LOG2E)
@@ -851,9 +894,10 @@ def _trellis_paged_attn_rdna4_kernel(
     v_scale_ptr,  # [num_pool_pages, Hkv, PAGE_TOK] fp32
     page_table_ptr,  # [B, max_pages] int32 (dummy when not HAS_PAGE_TABLE)
     num_pages_ptr,  # [B] int32
-    blk_table_ptr,  # [B, (Hkv,) max_blocks] int32 (dummy when not IS_SPARSE_BLK4)
-    num_blocks_ptr,  # [B] int32 (dummy when not IS_SPARSE_BLK4)
+    blk_table_ptr,  # [B, (Hkv,) (Q,) max_blocks] int32 (dummy when not IS_SPARSE_BLK4)
+    num_blocks_ptr,  # [B] or [B, Q] int32 (dummy when not IS_SPARSE_BLK4)
     tail_len_ptr,  # [B] int32 (dummy when not HAS_TAIL_LEN)
+    q_offsets_ptr,  # [B] int32 (dummy when not HAS_Q_OFFSETS)
     out_rot_ptr,  # [B, H_eff, split_k, M_pad, D] fp32
     lse_ptr,  # [B, H_eff, split_k, M_pad] fp32 (base-2 log)
     k_bs_s0,
@@ -866,6 +910,9 @@ def _trellis_paged_attn_rdna4_kernel(
     pt_sp,
     bt_s0,
     bt_s1,
+    bt_sq,
+    nb_sb,
+    nb_sq,
     seq_q,
     M_pad,
     num_pool_pages,
@@ -874,6 +921,7 @@ def _trellis_paged_attn_rdna4_kernel(
     tail_cap,
     window_left,
     window_right,
+    q_offset_scalar,
     split_k,
     H_eff,
     GQA: gl.constexpr,
@@ -881,6 +929,8 @@ def _trellis_paged_attn_rdna4_kernel(
     HAS_PAGE_TABLE: gl.constexpr,
     IS_SPARSE_BLK4: gl.constexpr,
     SPARSE_PER_HEAD: gl.constexpr,
+    SPARSE_PER_QUERY: gl.constexpr,
+    HAS_Q_OFFSETS: gl.constexpr,
     HAS_WIN_LEFT: gl.constexpr,
     HAS_WIN_RIGHT: gl.constexpr,
     HAS_TAIL_LEN: gl.constexpr,
@@ -893,12 +943,16 @@ def _trellis_paged_attn_rdna4_kernel(
     L_BITS: gl.constexpr,
 ):
     HAS_WINDOW: gl.constexpr = (not IS_SPARSE_BLK4) and (HAS_WIN_LEFT or HAS_WIN_RIGHT)
+    HAS_SPARSE_WINDOW: gl.constexpr = IS_SPARSE_BLK4 and (HAS_WIN_LEFT or HAS_WIN_RIGHT)
+    M_BLOCKS_PER_Q: gl.constexpr = (GQA + BLOCK_M - 1) // BLOCK_M
     NUM_WARPS: gl.constexpr = 4 if MODE == 0 else (BLOCK_M // 16)
     THREADS: gl.constexpr = NUM_WARPS * 32
     K_WPB: gl.constexpr = (K_BPW * HEAD_DIM) // 32
     V_WPB: gl.constexpr = (V_BPW * HEAD_DIM) // 32
     N_KPAIRS: gl.constexpr = HEAD_DIM // 32
     BLKS4_PER_PAGE: gl.constexpr = PAGE_TOK // 4
+    LOG2_PT: gl.constexpr = 4 if PAGE_TOK == 16 else (5 if PAGE_TOK == 32 else 6)
+    LOG2_B4: gl.constexpr = LOG2_PT - 2
 
     m_block = gl.program_id(0).to(gl.int64)
     bh_eff = gl.program_id(1).to(gl.int64)
@@ -907,6 +961,11 @@ def _trellis_paged_attn_rdna4_kernel(
     b = bh_eff // H_eff
     h_eff = bh_eff % H_eff
     h_kv = h_eff if PACK_GQA else (h_eff // GQA)
+    q_idx = (
+        (m_block if M_BLOCKS_PER_Q == 1 else (m_block // M_BLOCKS_PER_Q))
+        if (IS_SPARSE_BLK4 and SPARSE_PER_QUERY)
+        else gl.zeros((), dtype=gl.int64)
+    )
 
     layout: gl.constexpr = gl.BlockedLayout([1], [32], [NUM_WARPS], [0])
     L16: gl.constexpr = gl.BlockedLayout([1, 16], [32, 1], [NUM_WARPS, 1], [1, 0])
@@ -925,14 +984,28 @@ def _trellis_paged_attn_rdna4_kernel(
         q_row_base = m_block * BLOCK_M + warp_id.to(gl.int64) * 16 + lane16.to(gl.int64)
 
     if IS_SPARSE_BLK4:
+        nb_off = b * nb_sb + (q_idx * nb_sq if SPARSE_PER_QUERY else 0)
         active_items = gl.maximum(
-            0, gl.minimum(gl.load(num_blocks_ptr + b).to(gl.int32), max_blocks)
+            0, gl.minimum(gl.load(num_blocks_ptr + nb_off).to(gl.int32), max_blocks)
         )
         total_tiles = (active_items + 15) // 16
     else:
         active_pages = gl.maximum(0, gl.minimum(gl.load(num_pages_ptr + b).to(gl.int32), max_pages))
         active_items = active_pages * PAGE_TOK
         total_tiles = (active_items + 63) // 64
+
+    sp_blk_lo, sp_rem_lo, sp_blk_hi, sp_rem_hi = _compute_sparse_window_bounds_rdna4(
+        b,
+        q_idx,
+        q_offsets_ptr,
+        q_offset_scalar,
+        window_left,
+        window_right,
+        HAS_SPARSE_WINDOW,
+        HAS_Q_OFFSETS,
+        HAS_WIN_LEFT,
+        HAS_WIN_RIGHT,
+    )
 
     if HAS_WINDOW:
         active_tail = (
@@ -1055,7 +1128,10 @@ def _trellis_paged_attn_rdna4_kernel(
     h_meta_off = h_kv * PAGE_TOK
     pt_row = page_table_ptr + b * pt_sb
     bt_row = (
-        blk_table_ptr + b * bt_s0 + (h_kv * bt_s1 if (IS_SPARSE_BLK4 and SPARSE_PER_HEAD) else 0)
+        blk_table_ptr
+        + b * bt_s0
+        + (h_kv * bt_s1 if (IS_SPARSE_BLK4 and SPARSE_PER_HEAD) else 0)
+        + (q_idx * bt_sq if (IS_SPARSE_BLK4 and SPARSE_PER_QUERY) else 0)
     )
 
     for tile_idx in range(t_start, t_end):
@@ -1066,9 +1142,21 @@ def _trellis_paged_attn_rdna4_kernel(
             raw_blk4 = gl.load(
                 bt_row + gl.where(in_blks, blk4_slot, 0).to(gl.int64), mask=in_blks, other=-1
             ).to(gl.int32)
+            blk_ok = in_blks & (raw_blk4 >= 0)
+            blk_nn = gl.where(blk_ok, raw_blk4, 0)
+            tok_in_blk4 = lane16 & 3
+            if HAS_SPARSE_WINDOW:
+                if HAS_WIN_LEFT:
+                    blk_ok = blk_ok & (
+                        (blk_nn > sp_blk_lo) | ((blk_nn == sp_blk_lo) & (tok_in_blk4 >= sp_rem_lo))
+                    )
+                if HAS_WIN_RIGHT:
+                    blk_ok = blk_ok & (
+                        (blk_nn < sp_blk_hi) | ((blk_nn == sp_blk_hi) & (tok_in_blk4 <= sp_rem_hi))
+                    )
+            logical_p = blk_nn >> LOG2_B4
             if HAS_PAGE_TABLE:
-                logical_p = raw_blk4 // BLKS4_PER_PAGE
-                lp_ok = in_blks & (raw_blk4 >= 0) & (logical_p < max_pages)
+                lp_ok = blk_ok & (logical_p < max_pages)
                 raw_page = gl.load(
                     pt_row + gl.where(lp_ok, logical_p, 0).to(gl.int64) * pt_sp,
                     mask=lp_ok,
@@ -1076,14 +1164,16 @@ def _trellis_paged_attn_rdna4_kernel(
                 ).to(gl.int32)
                 tok_valid = lp_ok & (raw_page >= 0) & (raw_page < num_pool_pages)
             else:
-                raw_page = raw_blk4 // BLKS4_PER_PAGE
-                tok_valid = in_blks & (raw_blk4 >= 0) & (raw_page < num_pool_pages)
+                raw_page = logical_p
+                tok_valid = blk_ok & (raw_page < num_pool_pages)
             page_id = gl.where(tok_valid, raw_page, 0)
-            tok_in_page = gl.where(tok_valid, (raw_blk4 % BLKS4_PER_PAGE) * 4 + (lane16 & 3), 0)
+            tok_in_page = gl.where(
+                tok_valid, ((blk_nn & (BLKS4_PER_PAGE - 1)) << 2) | tok_in_blk4, 0
+            )
         else:
             tok_abs = tile_idx * 64 + w_tok * 16 + lane16
             in_seq = tok_abs < active_items
-            logical_p = gl.where(in_seq, tok_abs // PAGE_TOK, 0)
+            logical_p = gl.where(in_seq, tok_abs >> LOG2_PT, 0)
             if HAS_PAGE_TABLE:
                 raw_page = gl.load(
                     pt_row + logical_p.to(gl.int64) * pt_sp, mask=in_seq, other=-1
@@ -1093,7 +1183,7 @@ def _trellis_paged_attn_rdna4_kernel(
             else:
                 tok_valid = in_seq & (logical_p < num_pool_pages)
                 page_id = gl.where(tok_valid, logical_p, 0)
-            tok_in_page = gl.where(tok_valid, tok_abs % PAGE_TOK, 0)
+            tok_in_page = gl.where(tok_valid, tok_abs & (PAGE_TOK - 1), 0)
 
         page_id64 = page_id.to(gl.int64)
         tok_in_p64 = tok_in_page.to(gl.int64)
@@ -1155,7 +1245,14 @@ def _trellis_paged_attn_rdna4_kernel(
                     qa = gl.load(q_u64_ptr + q_row_u64 + kp * 4 + 0)
                     qb = gl.load(q_u64_ptr + q_row_u64 + kp * 4 + 1)
                 qk_acc = int8_wmma(qa, _pack_u32x2(kp0, kp1), qk_acc, 0, BIASED_QK, False)
-                qk_acc = int8_wmma(qb, _pack_u32x2(kp2, kp3), qk_acc, 0, BIASED_QK, False)
+                qk_acc = int8_wmma(
+                    qb,
+                    _pack_u32x2(kp2, kp3),
+                    qk_acc,
+                    0,
+                    BIASED_QK,
+                    (HEAD_DIM == 256) and ((kp & 1) == 1),
+                )
 
             _wait_dscnt0()
             ld_m0 = warp_lds_base + (half * 8) * 4
@@ -1178,6 +1275,8 @@ def _trellis_paged_attn_rdna4_kernel(
             row_sum = (sum_loc + _swizzle_xor16_f32(sum_loc)) * cur_w
             running_denom = gl.fma(running_denom, old_w, row_sum)
             pv_scale = cur_w * v_ts
+            pv_s_mul = pv_scale * 67108864.0
+            pv_s_off = pv_scale * -10680707.0
 
             vp_id64 = page_id.to(gl.int64)
             vt_in64 = tok_in_page.to(gl.int64)
@@ -1205,21 +1304,21 @@ def _trellis_paged_attn_rdna4_kernel(
                     pv0 = uint8_int8_wmma(p_u64, vt0, None, 0, biased_init=True)
                     pv1 = uint8_int8_wmma(p_u64, vt1, None, 1, biased_init=True)
                     if vh * 4 + kl == 0:
-                        acc0 = _acc16_update_biased(acc0, pv0, pv1, old_w, pv_scale, L16)
+                        acc0 = _acc16_update_biased(acc0, pv0, pv1, old_w, pv_s_mul, pv_s_off, L16)
                     elif vh * 4 + kl == 1:
-                        acc1 = _acc16_update_biased(acc1, pv0, pv1, old_w, pv_scale, L16)
+                        acc1 = _acc16_update_biased(acc1, pv0, pv1, old_w, pv_s_mul, pv_s_off, L16)
                     elif vh * 4 + kl == 2:
-                        acc2 = _acc16_update_biased(acc2, pv0, pv1, old_w, pv_scale, L16)
+                        acc2 = _acc16_update_biased(acc2, pv0, pv1, old_w, pv_s_mul, pv_s_off, L16)
                     elif vh * 4 + kl == 3:
-                        acc3 = _acc16_update_biased(acc3, pv0, pv1, old_w, pv_scale, L16)
+                        acc3 = _acc16_update_biased(acc3, pv0, pv1, old_w, pv_s_mul, pv_s_off, L16)
                     elif vh * 4 + kl == 4:
-                        acc4 = _acc16_update_biased(acc4, pv0, pv1, old_w, pv_scale, L16)
+                        acc4 = _acc16_update_biased(acc4, pv0, pv1, old_w, pv_s_mul, pv_s_off, L16)
                     elif vh * 4 + kl == 5:
-                        acc5 = _acc16_update_biased(acc5, pv0, pv1, old_w, pv_scale, L16)
+                        acc5 = _acc16_update_biased(acc5, pv0, pv1, old_w, pv_s_mul, pv_s_off, L16)
                     elif vh * 4 + kl == 6:
-                        acc6 = _acc16_update_biased(acc6, pv0, pv1, old_w, pv_scale, L16)
+                        acc6 = _acc16_update_biased(acc6, pv0, pv1, old_w, pv_s_mul, pv_s_off, L16)
                     else:
-                        acc7 = _acc16_update_biased(acc7, pv0, pv1, old_w, pv_scale, L16)
+                        acc7 = _acc16_update_biased(acc7, pv0, pv1, old_w, pv_s_mul, pv_s_off, L16)
         else:
             N_HALVES: gl.constexpr = 1 if HEAD_DIM == 128 else 2
             N_LOC: gl.constexpr = 2 if KP_SHARDED else 4
@@ -1373,6 +1472,8 @@ def _trellis_paged_attn_rdna4_kernel(
             row_sum = (sum_loc + _swizzle_xor16_f32(sum_loc)) * cur_w
             running_denom = gl.fma(running_denom, old_w, row_sum)
             pv_scale = cur_w * v_ts
+            pv_s_mul = pv_scale * 67108864.0
+            pv_s_off = pv_scale * -10680707.0
 
             vp_id64 = page_id.to(gl.int64)
             vt_in64 = tok_in_page.to(gl.int64)
@@ -1444,21 +1545,21 @@ def _trellis_paged_attn_rdna4_kernel(
                     pv0 = uint8_int8_wmma(p_u64_3, v3a, pv0, 0, biased_init=False)
                     pv1 = uint8_int8_wmma(p_u64_3, v3b, pv1, 1, biased_init=False)
                     if d_half * 4 + kp_loc == 0:
-                        acc0 = _acc16_update_biased(acc0, pv0, pv1, old_w, pv_scale, L16)
+                        acc0 = _acc16_update_biased(acc0, pv0, pv1, old_w, pv_s_mul, pv_s_off, L16)
                     elif d_half * 4 + kp_loc == 1:
-                        acc1 = _acc16_update_biased(acc1, pv0, pv1, old_w, pv_scale, L16)
+                        acc1 = _acc16_update_biased(acc1, pv0, pv1, old_w, pv_s_mul, pv_s_off, L16)
                     elif d_half * 4 + kp_loc == 2:
-                        acc2 = _acc16_update_biased(acc2, pv0, pv1, old_w, pv_scale, L16)
+                        acc2 = _acc16_update_biased(acc2, pv0, pv1, old_w, pv_s_mul, pv_s_off, L16)
                     elif d_half * 4 + kp_loc == 3:
-                        acc3 = _acc16_update_biased(acc3, pv0, pv1, old_w, pv_scale, L16)
+                        acc3 = _acc16_update_biased(acc3, pv0, pv1, old_w, pv_s_mul, pv_s_off, L16)
                     elif d_half * 4 + kp_loc == 4:
-                        acc4 = _acc16_update_biased(acc4, pv0, pv1, old_w, pv_scale, L16)
+                        acc4 = _acc16_update_biased(acc4, pv0, pv1, old_w, pv_s_mul, pv_s_off, L16)
                     elif d_half * 4 + kp_loc == 5:
-                        acc5 = _acc16_update_biased(acc5, pv0, pv1, old_w, pv_scale, L16)
+                        acc5 = _acc16_update_biased(acc5, pv0, pv1, old_w, pv_s_mul, pv_s_off, L16)
                     elif d_half * 4 + kp_loc == 6:
-                        acc6 = _acc16_update_biased(acc6, pv0, pv1, old_w, pv_scale, L16)
+                        acc6 = _acc16_update_biased(acc6, pv0, pv1, old_w, pv_s_mul, pv_s_off, L16)
                     else:
-                        acc7 = _acc16_update_biased(acc7, pv0, pv1, old_w, pv_scale, L16)
+                        acc7 = _acc16_update_biased(acc7, pv0, pv1, old_w, pv_s_mul, pv_s_off, L16)
             gl.barrier()
 
     out_row_base = ((bh_eff * split_k + split_id) * M_pad + q_row_base) * HEAD_DIM
@@ -1553,51 +1654,46 @@ def _trellis_paged_attn_rdna4_kernel(
 # ---------------------------------------------------------------------------
 # Host Dispatch & Split-KV Orchestration
 # ---------------------------------------------------------------------------
-def _select_mode_and_block_m(m_real: int) -> tuple[int, int]:
-    """Select RDNA4 Split-N (MODE=0) vs Cooperative (MODE=1) schedule."""
-    if m_real <= 16:
-        return 0, 16
-    if m_real <= 64:
-        return 1, 64
-    return 1, 128
-
-
-def _select_rdna4_split_k(base_ctas: int, total_tiles: int, bytes_per_split: int) -> int:
-    target_ctas = 128
-    mem_cap_splits = max(1, (64 * 1024 * 1024) // max(1, bytes_per_split))
-    if base_ctas >= target_ctas // 2:
-        return 1
-    max_splits = min(total_tiles, 32, mem_cap_splits)
-    return min(max(1, max_splits), max(1, triton.cdiv(target_ctas, base_ctas)))
-
-
-def _reduce_config_rdna4(_has_frozen: bool, _eff_split_k: int) -> tuple[int, int]:
-    return 1, 1
-
-
 def plan_attention_rdna4(
-    _device: torch.device,
+    device: torch.device,
     head_dim: int,
     m_real: int,
+    tail_m_real: int | None = None,
 ) -> AttentionPlan:
     """Build the RDNA4 attention plan for ``driver.run_trellis_kv_attention_driver``."""
-    mode, block_m = _select_mode_and_block_m(m_real)
-    num_warps = 4 if mode == 0 else (block_m // 16)
+    target = AcceleratorTarget.from_device(device)
+    schedule = select_decode_schedule(
+        target, head_dim=head_dim, m_real=m_real, tail_m_real=tail_m_real
+    )
+    num_wgps = device_sm_count(device)
+
+    def _split_k(base_ctas: int, total_tiles: int, bytes_per_split: int) -> int:
+        return select_split_k(
+            base_ctas=base_ctas,
+            total_tiles=total_tiles,
+            num_wgps=num_wgps,
+            bytes_per_split=bytes_per_split,
+            schedule=schedule,
+        )
+
+    def _reduce_cfg(has_frozen: bool, eff_split_k: int) -> tuple[int, int]:
+        return select_reduce_config(has_frozen, eff_split_k, schedule=schedule)
+
     return AttentionPlan(
-        block_m=block_m,
-        tile_tokens=64,
-        select_split_k=_select_rdna4_split_k,
-        tail_block_m=16 if m_real <= 16 else (32 if m_real <= 32 else 64),
-        tail_block_n=32 if head_dim == 256 else 64,
-        tail_target_ctas=128,
-        tail_num_warps=4,
+        block_m=schedule.block_m,
+        tile_tokens=schedule.tile_tokens,
+        select_split_k=_split_k,
+        tail_block_m=schedule.tail_block_m,
+        tail_block_n=schedule.tail_block_n,
+        tail_target_ctas=max(1, num_wgps * 4),
+        tail_num_warps=schedule.tail_num_warps,
         tail_num_stages=None,
-        reduce_config=_reduce_config_rdna4,
+        reduce_config=_reduce_cfg,
         frozen_kernel=_trellis_paged_attn_rdna4_kernel,
         frozen_kwargs={
-            "MODE": mode,
+            "MODE": schedule.mode,
             "L_BITS": TRELLIS_KV_STATE_BITS,
-            "num_warps": num_warps,
+            "num_warps": schedule.num_warps,
             **lds_only_fence_options(True),
         },
     )

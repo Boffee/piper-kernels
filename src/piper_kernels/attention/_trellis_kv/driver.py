@@ -65,7 +65,7 @@ class AttentionPlan:
 
 
 EncoderPlanner = Callable[[torch.device, int], EncoderPlan]
-AttentionPlanner = Callable[[torch.device, int, int], AttentionPlan]
+AttentionPlanner = Callable[[torch.device, int, int, int | None], AttentionPlan]
 
 
 def _resolve_encoder_planner(device: torch.device) -> EncoderPlanner:
@@ -281,6 +281,8 @@ def run_trellis_kv_attention_driver(  # noqa: PLR0913, PLR0915
     active_pages_hint: _SymInt,
     window_left: _SymInt,
     window_right: _SymInt,
+    query_offsets: torch.Tensor | None = None,
+    query_offset_scalar: _SymInt = -1,
     key_bpw: int,
     value_bpw: int,
     plan_attention: AttentionPlanner | None = None,
@@ -298,7 +300,12 @@ def run_trellis_kv_attention_driver(  # noqa: PLR0913, PLR0915
         return final_out, final_lse
 
     is_sparse = block_indices is not None
-    sparse_per_head = bool(is_sparse and block_indices is not None and block_indices.ndim == 3)
+    sparse_per_query_routes = bool(is_sparse and num_blocks is not None and num_blocks.ndim == 2)
+    sparse_per_head = bool(
+        is_sparse
+        and block_indices is not None
+        and block_indices.ndim == (4 if sparse_per_query_routes else 3)
+    )
     max_pages = int(page_table.shape[1]) if page_table is not None else num_pool_pages
     max_blocks = int(block_indices.shape[-1]) if block_indices is not None else 0
     tail_cap = int(tail_key.shape[2]) if tail_key is not None else 0
@@ -325,14 +332,32 @@ def run_trellis_kv_attention_driver(  # noqa: PLR0913, PLR0915
         window_left=window_left,
         window_right=window_right,
     )
-    gqa = q_heads // kv_heads
-    pack_gqa = seq_q < 64
-    h_eff = kv_heads if pack_gqa else q_heads
-    m_real = (gqa * seq_q) if pack_gqa else seq_q
+    q_off_scalar_int = int(query_offset_scalar)
+    has_query_offset = (query_offsets is not None) or (q_off_scalar_int >= 0)
+    sparse_left = int(window_left) if (is_sparse and has_query_offset) else -1
+    sparse_right = (
+        (0 if is_causal else int(window_right)) if (is_sparse and has_query_offset) else -1
+    )
+    has_sparse_window = (
+        is_sparse and has_query_offset and ((sparse_left >= 0) or (sparse_right >= 0))
+    )
 
-    plan = planner(dev, head_dim, m_real)
+    gqa = q_heads // kv_heads
+    pack_gqa_tail = seq_q < 64
+    h_eff_tail = kv_heads if pack_gqa_tail else q_heads
+    m_real_tail = (gqa * seq_q) if pack_gqa_tail else seq_q
+
+    use_per_query_frozen = is_sparse and (
+        sparse_per_query_routes or (has_sparse_window and seq_q > 1)
+    )
+    pack_gqa_frozen = True if use_per_query_frozen else pack_gqa_tail
+    h_eff_frozen = kv_heads if use_per_query_frozen else h_eff_tail
+    m_real_frozen = gqa if use_per_query_frozen else m_real_tail
+
+    plan = planner(dev, head_dim, m_real_frozen, m_real_tail)
 
     m_pad = 1
+    m_pad_per_q = 1
     eff_split_k = 1
     out_rot = final_out
     lse = final_lse
@@ -341,8 +366,14 @@ def run_trellis_kv_attention_driver(  # noqa: PLR0913, PLR0915
         if has_frozen:
             tile_tok = plan.tile_tokens
             tile_blks4 = tile_tok // TRELLIS_KV_SPARSE_BLOCK_TOKENS
-            m_pad = triton.cdiv(m_real, plan.block_m) * plan.block_m
-            m_blocks = m_pad // plan.block_m
+            if use_per_query_frozen:
+                m_blocks_per_q = triton.cdiv(gqa, plan.block_m)
+                m_pad_per_q = m_blocks_per_q * plan.block_m
+                m_blocks = seq_q * m_blocks_per_q
+                m_pad = seq_q * m_pad_per_q
+            else:
+                m_pad = triton.cdiv(m_real_frozen, plan.block_m) * plan.block_m
+                m_blocks = m_pad // plan.block_m
 
             if is_sparse:
                 hint_blks = (
@@ -365,18 +396,22 @@ def run_trellis_kv_attention_driver(  # noqa: PLR0913, PLR0915
                     )
                 total_tiles = max(1, triton.cdiv(max(1, hint_pages) * page_tokens, tile_tok))
 
-            base_ctas = batch * h_eff * m_blocks
-            bytes_per_split = batch * h_eff * m_pad * head_dim * 4
+            base_ctas = batch * h_eff_frozen * m_blocks
+            bytes_per_split = batch * h_eff_frozen * m_pad * head_dim * 4
             eff_split_k = plan.select_split_k(base_ctas, total_tiles, bytes_per_split)
 
-            q_int8 = torch.empty((batch, h_eff, m_pad, head_dim), dtype=torch.int8, device=dev)
-            q_scale = torch.empty((batch, h_eff, m_pad), dtype=torch.float32, device=dev)
-            out_rot = torch.empty(
-                (batch, h_eff, eff_split_k, m_pad, head_dim), dtype=torch.float32, device=dev
+            q_int8 = torch.empty(
+                (batch, h_eff_frozen, m_pad, head_dim), dtype=torch.int8, device=dev
             )
-            lse = torch.empty((batch, h_eff, eff_split_k, m_pad), dtype=torch.float32, device=dev)
+            q_scale = torch.empty((batch, h_eff_frozen, m_pad), dtype=torch.float32, device=dev)
+            out_rot = torch.empty(
+                (batch, h_eff_frozen, eff_split_k, m_pad, head_dim), dtype=torch.float32, device=dev
+            )
+            lse = torch.empty(
+                (batch, h_eff_frozen, eff_split_k, m_pad), dtype=torch.float32, device=dev
+            )
 
-            _prep_query_int8_kernel[(batch * h_eff * m_pad,)](
+            _prep_query_int8_kernel[(batch * h_eff_frozen * m_pad,)](
                 query,
                 q_int8,
                 q_scale,
@@ -389,8 +424,10 @@ def run_trellis_kv_attention_driver(  # noqa: PLR0913, PLR0915
                 m_pad,
                 scale,
                 GQA=gqa,
-                PACK_GQA=pack_gqa,
+                PACK_GQA=pack_gqa_frozen,
                 D=head_dim,
+                PACK_PER_QUERY=use_per_query_frozen,
+                M_PAD_PER_Q=m_pad_per_q,
                 num_warps=1,
             )
 
@@ -409,10 +446,25 @@ def run_trellis_kv_attention_driver(  # noqa: PLR0913, PLR0915
                 if (block_indices is None or not sparse_per_head or kv_heads <= 1)
                 else block_indices.stride(1)
             )
+            bt_sq = (
+                0
+                if (block_indices is None or not sparse_per_query_routes or seq_q <= 1)
+                else block_indices.stride(2 if sparse_per_head else 1)
+            )
+            nb_sb = 0 if (num_blocks is None or batch <= 1) else num_blocks.stride(0)
+            nb_sq = (
+                0
+                if (num_blocks is None or not sparse_per_query_routes or seq_q <= 1)
+                else num_blocks.stride(1)
+            )
             tail_len_arg = tail_len if tail_len is not None else dummy_i32
             has_tail_len = tail_len is not None and tail_cap > 0
+            q_offsets_arg = query_offsets if query_offsets is not None else dummy_i32
+            q_off_scalar_arg = max(0, q_off_scalar_int)
+            eff_frozen_left = sparse_left if is_sparse else frozen_left
+            eff_frozen_right = sparse_right if is_sparse else frozen_right
 
-            plan.frozen_kernel[(m_blocks, batch * h_eff, eff_split_k)](
+            plan.frozen_kernel[(m_blocks, batch * h_eff_frozen, eff_split_k)](
                 q_int8,
                 q_scale,
                 key_bitstreams,
@@ -426,6 +478,7 @@ def run_trellis_kv_attention_driver(  # noqa: PLR0913, PLR0915
                 bt_arg,
                 nb_arg,
                 tail_len_arg,
+                q_offsets_arg,
                 out_rot,
                 lse,
                 0 if num_pool_pages <= 1 else key_bitstreams.stride(0),
@@ -438,23 +491,29 @@ def run_trellis_kv_attention_driver(  # noqa: PLR0913, PLR0915
                 pt_sp,
                 bt_s0,
                 bt_s1,
+                bt_sq,
+                nb_sb,
+                nb_sq,
                 seq_q,
                 m_pad,
                 num_pool_pages,
                 max_pages,
                 max_blocks,
                 tail_cap,
-                frozen_left,
-                frozen_right,
+                eff_frozen_left,
+                eff_frozen_right,
+                q_off_scalar_arg,
                 eff_split_k,
-                h_eff,
+                h_eff_frozen,
                 GQA=gqa,
-                PACK_GQA=pack_gqa,
+                PACK_GQA=pack_gqa_frozen,
                 HAS_PAGE_TABLE=has_page_table,
                 IS_SPARSE_BLK4=is_sparse,
                 SPARSE_PER_HEAD=sparse_per_head,
-                HAS_WIN_LEFT=(not is_sparse) and (frozen_left >= 0),
-                HAS_WIN_RIGHT=(not is_sparse) and (frozen_right >= 0),
+                SPARSE_PER_QUERY=use_per_query_frozen,
+                HAS_Q_OFFSETS=query_offsets is not None,
+                HAS_WIN_LEFT=eff_frozen_left >= 0,
+                HAS_WIN_RIGHT=eff_frozen_right >= 0,
                 HAS_TAIL_LEN=has_tail_len,
                 BLOCK_M=plan.block_m,
                 HEAD_DIM=head_dim,
@@ -475,25 +534,27 @@ def run_trellis_kv_attention_driver(  # noqa: PLR0913, PLR0915
             assert tail_len is not None
             block_m_t = plan.tail_block_m
             block_n_t = plan.tail_block_n
-            m_pad_tail = triton.cdiv(m_real, block_m_t) * block_m_t
+            m_pad_tail = triton.cdiv(m_real_tail, block_m_t) * block_m_t
             m_blocks_t = m_pad_tail // block_m_t
             tail_tiles = triton.cdiv(tail_cap, block_n_t)
-            base_ctas_t = batch * h_eff * m_blocks_t
+            base_ctas_t = batch * h_eff_tail * m_blocks_t
             tail_split_k = min(
                 max(1, tail_tiles),
                 16,
                 max(1, triton.cdiv(plan.tail_target_ctas, max(1, base_ctas_t))),
             )
             tail_out = torch.empty(
-                (batch, h_eff, tail_split_k, m_pad_tail, head_dim), dtype=torch.float32, device=dev
+                (batch, h_eff_tail, tail_split_k, m_pad_tail, head_dim),
+                dtype=torch.float32,
+                device=dev,
             )
             tail_lse = torch.empty(
-                (batch, h_eff, tail_split_k, m_pad_tail), dtype=torch.float32, device=dev
+                (batch, h_eff_tail, tail_split_k, m_pad_tail), dtype=torch.float32, device=dev
             )
             tail_launch_kwargs: dict[str, object] = {"num_warps": plan.tail_num_warps}
             if plan.tail_num_stages is not None:
                 tail_launch_kwargs["num_stages"] = plan.tail_num_stages
-            _live_tail_attn_kernel[(m_blocks_t, batch * h_eff, tail_split_k)](
+            _live_tail_attn_kernel[(m_blocks_t, batch * h_eff_tail, tail_split_k)](
                 query,
                 tail_key,
                 tail_value,
@@ -513,12 +574,12 @@ def run_trellis_kv_attention_driver(  # noqa: PLR0913, PLR0915
                 tail_cap,
                 m_pad_tail,
                 tail_split_k,
-                h_eff,
+                h_eff_tail,
                 scale,
                 tail_left,
                 tail_right,
                 GQA=gqa,
-                PACK_GQA=pack_gqa,
+                PACK_GQA=pack_gqa_tail,
                 HAS_LEFT=tail_left >= 0,
                 HAS_RIGHT=tail_right >= 0,
                 BLOCK_M=block_m_t,
@@ -547,12 +608,14 @@ def run_trellis_kv_attention_driver(  # noqa: PLR0913, PLR0915
             m_pad_tail,
             tail_split_k,
             GQA=gqa,
-            PACK_GQA=pack_gqa,
+            PACK_GQA=pack_gqa_tail,
             D=head_dim,
             HAS_FROZEN=has_frozen,
             HAS_TAIL=has_tail,
             HAS_SINKS=has_sinks,
             BLOCK_S=reduce_block_s,
+            FROZEN_PER_QUERY=use_per_query_frozen,
+            M_PAD_PER_Q=m_pad_per_q,
             num_warps=reduce_num_warps,
         )
 

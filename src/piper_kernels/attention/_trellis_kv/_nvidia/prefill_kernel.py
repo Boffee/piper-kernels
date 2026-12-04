@@ -12,6 +12,7 @@ from triton.experimental.gluon import language as gl
 
 from .attention_helpers import (
     _ID_SHARED,
+    _compute_sparse_window_bounds,
     _compute_tile_window_bounds,
     _epilogue_coords,
     _load_q_chunk,
@@ -124,9 +125,10 @@ def _trellis_prefill_m1_nvidia_kernel(
     v_scale_ptr,  # [num_pool_pages, Hkv, PAGE_TOK] fp32
     page_table_ptr,  # [B, max_pages] int32 (dummy when not HAS_PAGE_TABLE)
     num_pages_ptr,  # [B] int32
-    blk_table_ptr,  # [B, (Hkv,) max_blocks] int32 (dummy when not IS_SPARSE_BLK4)
-    num_blocks_ptr,  # [B] int32 (dummy when not IS_SPARSE_BLK4)
+    blk_table_ptr,  # [B, (Hkv,) (Q,) max_blocks] int32 (dummy when not IS_SPARSE_BLK4)
+    num_blocks_ptr,  # [B] or [B, Q] int32 (dummy when not IS_SPARSE_BLK4)
     tail_len_ptr,  # [B] int32 (dummy when not HAS_TAIL_LEN)
+    q_offsets_ptr,  # [B] int32 (dummy when not HAS_Q_OFFSETS)
     out_rot_ptr,  # [B, H_eff, split_k, M_pad, D] fp32
     lse_ptr,  # [B, H_eff, split_k, M_pad] fp32 (base-2 log)
     k_bs_s0,
@@ -139,6 +141,9 @@ def _trellis_prefill_m1_nvidia_kernel(
     pt_sp,
     bt_s0,
     bt_s1,
+    bt_sq,
+    nb_sb,
+    nb_sq,
     seq_q,
     M_pad,
     num_pool_pages,
@@ -147,6 +152,7 @@ def _trellis_prefill_m1_nvidia_kernel(
     tail_cap,
     window_left,
     window_right,
+    q_offset_scalar,
     split_k,
     H_eff,
     GQA: gl.constexpr,
@@ -154,6 +160,8 @@ def _trellis_prefill_m1_nvidia_kernel(
     HAS_PAGE_TABLE: gl.constexpr,
     IS_SPARSE_BLK4: gl.constexpr,
     SPARSE_PER_HEAD: gl.constexpr,
+    SPARSE_PER_QUERY: gl.constexpr,
+    HAS_Q_OFFSETS: gl.constexpr,
     HAS_WIN_LEFT: gl.constexpr,
     HAS_WIN_RIGHT: gl.constexpr,
     HAS_TAIL_LEN: gl.constexpr,
@@ -167,6 +175,8 @@ def _trellis_prefill_m1_nvidia_kernel(
     """MODE 1 cooperative kernel: 32 tok (D=128 4w / D=256 Split-D 8w) or 64 tok (D=128 8w)."""
     SPLIT_D: gl.constexpr = HEAD_DIM == 256
     HAS_WINDOW: gl.constexpr = (not IS_SPARSE_BLK4) and (HAS_WIN_LEFT or HAS_WIN_RIGHT)
+    HAS_SPARSE_WINDOW: gl.constexpr = IS_SPARSE_BLK4 and (HAS_WIN_LEFT or HAS_WIN_RIGHT)
+    M_BLOCKS_PER_Q: gl.constexpr = (GQA + BLOCK_M - 1) // BLOCK_M
     THREADS: gl.constexpr = NUM_WARPS * 32
     TILE_TOK: gl.constexpr = 32 if SPLIT_D else (NUM_WARPS * 8)
     TILE_BLKS4: gl.constexpr = TILE_TOK // 4
@@ -185,6 +195,11 @@ def _trellis_prefill_m1_nvidia_kernel(
     b = bh_eff // H_eff
     h_eff = bh_eff % H_eff
     h_kv = h_eff if PACK_GQA else (h_eff // GQA)
+    q_idx = (
+        (m_block if M_BLOCKS_PER_Q == 1 else (m_block // M_BLOCKS_PER_Q))
+        if (IS_SPARSE_BLK4 and SPARSE_PER_QUERY)
+        else 0
+    )
 
     layout: gl.constexpr = gl.BlockedLayout([1], [32], [NUM_WARPS], [0])
     tid = gl.arange(0, THREADS, layout).to(gl.int32)
@@ -204,11 +219,16 @@ def _trellis_prefill_m1_nvidia_kernel(
     q_row1 = q_row0 + 8
 
     active_items, t_start, t_end, k_lo0, k_lo1, k_hi0, k_hi1 = _compute_tile_window_bounds(
-        b, m_block, split_id, q_row0, q_row1, zero_i32,
-        num_pages_ptr, num_blocks_ptr, tail_len_ptr,
+        b, q_idx, m_block, split_id, q_row0, q_row1, zero_i32,
+        num_pages_ptr, num_blocks_ptr, tail_len_ptr, nb_sb, nb_sq,
         seq_q, max_pages, max_blocks, tail_cap, window_left, window_right, split_k,
-        GQA, PACK_GQA, IS_SPARSE_BLK4, HAS_WINDOW, HAS_WIN_LEFT, HAS_WIN_RIGHT, HAS_TAIL_LEN,
+        GQA, PACK_GQA, IS_SPARSE_BLK4, SPARSE_PER_QUERY,
+        HAS_WINDOW, HAS_WIN_LEFT, HAS_WIN_RIGHT, HAS_TAIL_LEN,
         BLOCK_M, TILE_TOK, TILE_BLKS4, PAGE_TOK,
+    )  # fmt: skip
+    sp_blk_lo, sp_rem_lo, sp_blk_hi, sp_rem_hi = _compute_sparse_window_bounds(
+        b, q_idx, q_offsets_ptr, q_offset_scalar, window_left, window_right,
+        HAS_SPARSE_WINDOW, HAS_Q_OFFSETS, HAS_WIN_LEFT, HAS_WIN_RIGHT,
     )  # fmt: skip
 
     bh_row0 = bh_eff.to(gl.int64) * M_pad + q_row0.to(gl.int64)
@@ -248,6 +268,7 @@ def _trellis_prefill_m1_nvidia_kernel(
         blk_table_ptr
         + b.to(gl.int64) * bt_s0
         + (h_kv.to(gl.int64) * bt_s1 if (IS_SPARSE_BLK4 and SPARSE_PER_HEAD) else 0)
+        + (q_idx.to(gl.int64) * bt_sq if (IS_SPARSE_BLK4 and SPARSE_PER_QUERY) else 0)
     )
 
     META_STRIDE: gl.constexpr = TILE_TOK * 4
@@ -270,8 +291,9 @@ def _trellis_prefill_m1_nvidia_kernel(
     for tile_idx in range(t_start, t_end):
         pid_w, tip_w, val_w = _resolve_tok8(
             tile_idx, tok_w, active_items, num_pool_pages, max_pages,
-            pt_row, pt_sp, bt_row, TILE_TOK, TILE_BLKS4, PAGE_TOK, BLKS4_PER_PAGE,
-            IS_SPARSE_BLK4, HAS_PAGE_TABLE,
+            pt_row, pt_sp, bt_row, sp_blk_lo, sp_rem_lo, sp_blk_hi, sp_rem_hi,
+            TILE_TOK, TILE_BLKS4, PAGE_TOK, BLKS4_PER_PAGE,
+            IS_SPARSE_BLK4, HAS_PAGE_TABLE, HAS_SPARSE_WINDOW, HAS_WIN_LEFT, HAS_WIN_RIGHT,
         )  # fmt: skip
         h_kv64 = h_kv.to(gl.int64)
         h_meta_off = h_kv64 * PAGE_TOK

@@ -363,6 +363,7 @@ _TRELLIS_KV_DECODE_SIG: dict[str, str] = {
     "blk_table_ptr": "*i32",
     "num_blocks_ptr": "*i32",
     "tail_len_ptr": "*i32",
+    "q_offsets_ptr": "*i32",
     "out_rot_ptr": "*fp32",
     "lse_ptr": "*fp32",
     "k_bs_s0": "i64",
@@ -375,6 +376,9 @@ _TRELLIS_KV_DECODE_SIG: dict[str, str] = {
     "pt_sp": "i64",
     "bt_s0": "i64",
     "bt_s1": "i64",
+    "bt_sq": "i64",
+    "nb_sb": "i64",
+    "nb_sq": "i64",
     "seq_q": "i32",
     "M_pad": "i32",
     "num_pool_pages": "i32",
@@ -383,6 +387,7 @@ _TRELLIS_KV_DECODE_SIG: dict[str, str] = {
     "tail_cap": "i32",
     "window_left": "i64",
     "window_right": "i64",
+    "q_offset_scalar": "i64",
     "split_k": "i32",
     "H_eff": "i32",
 }
@@ -439,16 +444,19 @@ def test_trellis_kv_nvidia_viterbi_encoder_zero_spills(
 
 @pytest.mark.parametrize("architecture", _TRELLIS_KV_NVIDIA_ARCHS)
 @pytest.mark.parametrize(
-    ("head_dim", "m_real", "k_bpw", "v_bpw", "sparse", "windowed"),
+    ("head_dim", "m_real", "k_bpw", "v_bpw", "sparse", "per_query", "windowed"),
     [
-        pytest.param(128, 8, 4, 4, False, False, id="m0_d128_k4_dense"),
-        pytest.param(128, 8, 6, 6, False, False, id="m0_d128_k6_dense"),
-        pytest.param(128, 8, 2, 2, True, False, id="m0_d128_k2_sparse"),
-        pytest.param(128, 32, 4, 4, False, False, id="m1_d128_bm64_k4"),
-        pytest.param(128, 128, 6, 6, False, False, id="m1_d128_bm128_k6"),
-        pytest.param(256, 8, 5, 5, False, True, id="m0_d256_k5_win"),
-        pytest.param(256, 8, 6, 6, False, True, id="m0_d256_k6_win"),
-        pytest.param(256, 64, 3, 3, False, True, id="m1_d256_bm64_k3_win"),
+        pytest.param(128, 8, 4, 4, False, False, False, id="m0_d128_k4_dense"),
+        pytest.param(128, 8, 6, 6, False, False, False, id="m0_d128_k6_dense"),
+        pytest.param(128, 8, 2, 2, True, False, False, id="m0_d128_k2_sparse"),
+        pytest.param(128, 32, 4, 4, False, False, False, id="m1_d128_bm64_k4"),
+        pytest.param(128, 128, 6, 6, False, False, False, id="m1_d128_bm128_k6"),
+        pytest.param(256, 8, 5, 5, False, False, True, id="m0_d256_k5_win"),
+        pytest.param(256, 8, 6, 6, False, False, True, id="m0_d256_k6_win"),
+        pytest.param(256, 8, 4, 4, True, True, True, id="m0_d256_k4_spq_win"),
+        pytest.param(256, 12, 6, 6, True, True, True, id="m0_d256_k6_spq_win"),
+        pytest.param(256, 32, 4, 4, True, True, True, id="m1_d256_k4_spq_win"),
+        pytest.param(256, 64, 3, 3, False, False, True, id="m1_d256_bm64_k3_win"),
     ],
 )
 def test_trellis_kv_nvidia_decode_zero_spills(
@@ -458,6 +466,7 @@ def test_trellis_kv_nvidia_decode_zero_spills(
     k_bpw: int,
     v_bpw: int,
     sparse: bool,
+    per_query: bool,
     windowed: bool,
 ) -> None:
     target = GPUTarget("cuda", architecture, 32)
@@ -467,14 +476,16 @@ def test_trellis_kv_nvidia_decode_zero_spills(
         m_real=m_real,
     )
     constants = {
-        "GQA": 4,
-        "PACK_GQA": m_real < 64,
+        "GQA": m_real if per_query else 4,
+        "PACK_GQA": True if per_query else (m_real < 64),
         "HAS_PAGE_TABLE": True,
         "IS_SPARSE_BLK4": sparse,
         "SPARSE_PER_HEAD": sparse,
+        "SPARSE_PER_QUERY": per_query,
+        "HAS_Q_OFFSETS": sparse and windowed,
         "HAS_WIN_LEFT": windowed,
         "HAS_WIN_RIGHT": windowed,
-        "HAS_TAIL_LEN": windowed,
+        "HAS_TAIL_LEN": windowed and not sparse,
         "BLOCK_M": sched.block_m,
         "NUM_WARPS": sched.num_warps,
         "HEAD_DIM": head_dim,
@@ -482,7 +493,7 @@ def test_trellis_kv_nvidia_decode_zero_spills(
         "K_BPW": k_bpw,
         "V_BPW": v_bpw,
     }
-    attrs = {(idx,): [["tt.divisibility", 16]] for idx in range(15)}
+    attrs = {(idx,): [["tt.divisibility", 16]] for idx in range(16)}
     options: dict[str, object] = {"num_warps": sched.num_warps}
     if sched.maxnreg is not None:
         options["maxnreg"] = sched.maxnreg
@@ -585,26 +596,29 @@ def test_trellis_kv_nvidia_helper_kernels_zero_spills(architecture: int, head_di
         "tail_split_k": "i32",
     }
     reduce_attrs = {(idx,): [["tt.divisibility", 16]] for idx in range(7)}
-    compiled, spills = compile_with_spill_stores(
-        ASTSource(
-            _trellis_triton._split_kv_reduce_unrotate_kernel,
-            reduce_sig,
-            constexprs={
-                "GQA": 4,
-                "PACK_GQA": True,
-                "D": head_dim,
-                "HAS_FROZEN": True,
-                "HAS_TAIL": True,
-                "HAS_SINKS": True,
-                "BLOCK_S": 32,
-            },
-            attrs=reduce_attrs,
-        ),
-        target=target,
-        options={"num_warps": 4},
-    )
-    assert compiled.asm["cubin"]
-    assert spills == 0
+    for frozen_per_query, m_pad_per_q in ((False, 1), (True, 16)):
+        compiled, spills = compile_with_spill_stores(
+            ASTSource(
+                _trellis_triton._split_kv_reduce_unrotate_kernel,
+                reduce_sig,
+                constexprs={
+                    "GQA": 4,
+                    "PACK_GQA": True,
+                    "D": head_dim,
+                    "HAS_FROZEN": True,
+                    "HAS_TAIL": True,
+                    "HAS_SINKS": True,
+                    "BLOCK_S": 32,
+                    "FROZEN_PER_QUERY": frozen_per_query,
+                    "M_PAD_PER_Q": m_pad_per_q,
+                },
+                attrs=reduce_attrs,
+            ),
+            target=target,
+            options={"num_warps": 4},
+        )
+        assert compiled.asm["cubin"]
+        assert spills == 0
 
     # Traceback scatter with NVIDIA PTX dp4a Fix8+Rnd path.
     tb_sig = {

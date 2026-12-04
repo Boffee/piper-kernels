@@ -211,17 +211,24 @@ def _prep_query_int8_kernel(
     GQA: tl.constexpr,
     PACK_GQA: tl.constexpr,
     D: tl.constexpr,
+    PACK_PER_QUERY: tl.constexpr = False,
+    M_PAD_PER_Q: tl.constexpr = 1,
 ):
     """Apply inline signed RHT and per-row INT8 quantization to query rows (no FP32 q_rot)."""
     row_global = tl.program_id(0).to(tl.int64)
     m = row_global % M_pad
     bh_eff = row_global // M_pad
-    H_eff = Hkv if PACK_GQA else Hq
+    H_eff = Hkv if (PACK_GQA or PACK_PER_QUERY) else Hq
     b = bh_eff // H_eff
     h_eff = bh_eff % H_eff
     d = tl.arange(0, D)
 
-    if PACK_GQA:
+    if PACK_PER_QUERY:
+        sq = m // M_PAD_PER_Q
+        g = m % M_PAD_PER_Q
+        valid = (sq < seq_q) & (g < GQA)
+        hq = h_eff * GQA + g
+    elif PACK_GQA:
         M_real = GQA * seq_q
         valid = m < M_real
         g = m // seq_q
@@ -421,6 +428,8 @@ def _split_kv_reduce_unrotate_kernel(
     HAS_TAIL: tl.constexpr,
     HAS_SINKS: tl.constexpr,
     BLOCK_S: tl.constexpr = 1,
+    FROZEN_PER_QUERY: tl.constexpr = False,
+    M_PAD_PER_Q: tl.constexpr = 1,
 ):
     """Fused Split-KV reduction, inverse signed RHT, live-tail LSE merge, and optional sinks."""
     pid = tl.program_id(0).to(tl.int64)
@@ -429,22 +438,29 @@ def _split_kv_reduce_unrotate_kernel(
     b = bhq // Hq
     hq = bhq % Hq
     if PACK_GQA:
-        h_eff = hq // GQA
-        g = hq % GQA
-        m = g * seq_q + sq
-        H_eff = Hkv
+        h_eff_t = hq // GQA
+        g_t = hq % GQA
+        m_t = g_t * seq_q + sq
+        bh_t = b * Hkv + h_eff_t
     else:
-        h_eff = hq
-        m = sq
-        H_eff = Hq
+        m_t = sq
+        bh_t = b * Hq + hq
 
-    bh_eff = b * H_eff + h_eff
+    if FROZEN_PER_QUERY:
+        h_eff_f = hq // GQA
+        g_f = hq % GQA
+        m_f = sq * M_PAD_PER_Q + g_f
+        bh_f = b * Hkv + h_eff_f
+    else:
+        m_f = m_t
+        bh_f = bh_t
+
     d = tl.arange(0, D)
 
     if HAS_FROZEN:
         if split_k == 1:
-            lse_f = tl.load(lse_ptr + bh_eff * M_pad + m)
-            acc_f_rot = tl.load(out_rot_ptr + (bh_eff * M_pad + m) * D + d)
+            lse_f = tl.load(lse_ptr + bh_f * M_pad + m_f)
+            acc_f_rot = tl.load(out_rot_ptr + (bh_f * M_pad + m_f) * D + d)
         elif BLOCK_S > 1:
             s_off = tl.arange(0, BLOCK_S)
             max_lse_f = tl.full((), -float("inf"), tl.float32)
@@ -452,7 +468,7 @@ def _split_kv_reduce_unrotate_kernel(
                 s_idx = s_base + s_off
                 s_mask = s_idx < split_k
                 lse_blk = tl.load(
-                    lse_ptr + (bh_eff * split_k + s_idx) * M_pad + m,
+                    lse_ptr + (bh_f * split_k + s_idx) * M_pad + m_f,
                     mask=s_mask,
                     other=-float("inf"),
                 )
@@ -465,7 +481,7 @@ def _split_kv_reduce_unrotate_kernel(
                 s_idx = s_base + s_off
                 s_mask = s_idx < split_k
                 lse_blk = tl.load(
-                    lse_ptr + (bh_eff * split_k + s_idx) * M_pad + m,
+                    lse_ptr + (bh_f * split_k + s_idx) * M_pad + m_f,
                     mask=s_mask,
                     other=-float("inf"),
                 )
@@ -475,7 +491,7 @@ def _split_kv_reduce_unrotate_kernel(
                 den_f += tl.sum(w_blk, axis=0)
                 o_blk = tl.load(
                     out_rot_ptr
-                    + ((bh_eff * split_k + s_idx[:, None]) * M_pad + m) * D
+                    + ((bh_f * split_k + s_idx[:, None]) * M_pad + m_f) * D
                     + d[None, :],
                     mask=s_mask[:, None],
                     other=0.0,
@@ -489,17 +505,17 @@ def _split_kv_reduce_unrotate_kernel(
         else:
             max_lse_f = -float("inf")
             for s in range(split_k):
-                lse_s = tl.load(lse_ptr + (bh_eff * split_k + s) * M_pad + m)
+                lse_s = tl.load(lse_ptr + (bh_f * split_k + s) * M_pad + m_f)
                 max_lse_f = tl.maximum(max_lse_f, lse_s)
             has_f = max_lse_f > -float("inf")
             safe_mf = tl.where(has_f, max_lse_f, 0.0)
             acc_f_rot = tl.zeros((D,), dtype=tl.float32)
             den_f = 0.0
             for s in range(split_k):
-                lse_s = tl.load(lse_ptr + (bh_eff * split_k + s) * M_pad + m)
+                lse_s = tl.load(lse_ptr + (bh_f * split_k + s) * M_pad + m_f)
                 w = tl.where(lse_s > -float("inf"), tl.math.exp2(lse_s - safe_mf), 0.0)
                 den_f += w
-                o_s = tl.load(out_rot_ptr + ((bh_eff * split_k + s) * M_pad + m) * D + d)
+                o_s = tl.load(out_rot_ptr + ((bh_f * split_k + s) * M_pad + m_f) * D + d)
                 acc_f_rot += o_s * w
             inv_f = tl.where(den_f > 0.0, 1.0 / tl.maximum(den_f, 1e-30), 0.0)
             acc_f_rot = acc_f_rot * inv_f
@@ -511,22 +527,22 @@ def _split_kv_reduce_unrotate_kernel(
 
     if HAS_TAIL:
         if tail_split_k == 1:
-            lse_t = tl.load(tail_lse_ptr + bh_eff * M_pad_tail + m)
-            acc_t = tl.load(tail_out_ptr + (bh_eff * M_pad_tail + m) * D + d)
+            lse_t = tl.load(tail_lse_ptr + bh_t * M_pad_tail + m_t)
+            acc_t = tl.load(tail_out_ptr + (bh_t * M_pad_tail + m_t) * D + d)
         else:
             max_lse_t = -float("inf")
             for s in range(tail_split_k):
-                lse_s = tl.load(tail_lse_ptr + (bh_eff * tail_split_k + s) * M_pad_tail + m)
+                lse_s = tl.load(tail_lse_ptr + (bh_t * tail_split_k + s) * M_pad_tail + m_t)
                 max_lse_t = tl.maximum(max_lse_t, lse_s)
             has_t = max_lse_t > -float("inf")
             safe_mt = tl.where(has_t, max_lse_t, 0.0)
             acc_t = tl.zeros((D,), dtype=tl.float32)
             den_t = 0.0
             for s in range(tail_split_k):
-                lse_s = tl.load(tail_lse_ptr + (bh_eff * tail_split_k + s) * M_pad_tail + m)
+                lse_s = tl.load(tail_lse_ptr + (bh_t * tail_split_k + s) * M_pad_tail + m_t)
                 w = tl.where(lse_s > -float("inf"), tl.math.exp2(lse_s - safe_mt), 0.0)
                 den_t += w
-                o_s = tl.load(tail_out_ptr + ((bh_eff * tail_split_k + s) * M_pad_tail + m) * D + d)
+                o_s = tl.load(tail_out_ptr + ((bh_t * tail_split_k + s) * M_pad_tail + m_t) * D + d)
                 acc_t += o_s * w
             inv_t = tl.where(den_t > 0.0, 1.0 / tl.maximum(den_t, 1e-30), 0.0)
             acc_t = acc_t * inv_t

@@ -98,6 +98,78 @@ def decode_trellis_kv_pool(pool: TrellisKVPagePool) -> tuple[torch.Tensor, torch
     return key, value
 
 
+def _gather_sparse_blocks(  # noqa: PLR0913
+    k_pool: torch.Tensor,
+    v_pool: torch.Tensor,
+    page_table: torch.Tensor | None,
+    row_blks: torch.Tensor,
+    *,
+    b: int,
+    h_kv: int,
+    head_dim: int,
+    num_pool_pages: int,
+    max_pages: int,
+    blks4_per_page: int,
+    dev: torch.device,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Gather selected 4-token blocks and return ``(k_sel, v_sel, valid_mask, tok_positions)``."""
+    blk_ids = row_blks.to(torch.int64)
+    if page_table is not None:
+        if max_pages > 0:
+            logical_p = blk_ids // blks4_per_page
+            in_tbl = (blk_ids >= 0) & (logical_p < max_pages)
+            safe_lp = torch.where(in_tbl, logical_p, 0)
+            phys_p = page_table[b, safe_lp].to(torch.int64)
+            valid_blk = in_tbl & (phys_p >= 0) & (phys_p < num_pool_pages)
+        else:
+            phys_p = torch.zeros_like(blk_ids)
+            valid_blk = torch.zeros_like(blk_ids, dtype=torch.bool)
+    else:
+        phys_p = blk_ids // blks4_per_page
+        valid_blk = (blk_ids >= 0) & (phys_p < num_pool_pages)
+    safe_p = torch.where(valid_blk, phys_p, 0)
+    b4_in_p = torch.where(valid_blk, blk_ids % blks4_per_page, 0)
+    sub_offs = torch.arange(TRELLIS_KV_SPARSE_BLOCK_TOKENS, device=dev, dtype=torch.int64)
+    tok_offs = b4_in_p[:, None] * TRELLIS_KV_SPARSE_BLOCK_TOKENS + sub_offs[None, :]
+    if num_pool_pages > 0:
+        k_sel = k_pool[safe_p[:, None], h_kv, tok_offs].reshape(-1, head_dim)
+        v_sel = v_pool[safe_p[:, None], h_kv, tok_offs].reshape(-1, head_dim)
+    else:
+        k_sel = torch.zeros(
+            (blk_ids.shape[0] * TRELLIS_KV_SPARSE_BLOCK_TOKENS, head_dim),
+            dtype=torch.float32,
+            device=dev,
+        )
+        v_sel = torch.zeros(
+            (blk_ids.shape[0] * TRELLIS_KV_SPARSE_BLOCK_TOKENS, head_dim),
+            dtype=torch.float32,
+            device=dev,
+        )
+    v_mask = valid_blk[:, None].expand(-1, TRELLIS_KV_SPARSE_BLOCK_TOKENS).reshape(-1)
+    tok_pos = (blk_ids[:, None] * TRELLIS_KV_SPARSE_BLOCK_TOKENS + sub_offs[None, :]).reshape(-1)
+    return k_sel, v_sel, v_mask, tok_pos
+
+
+def _apply_sink_to_lse(
+    o_grp: torch.Tensor,
+    lse_grp: torch.Tensor,
+    s_h: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fold per-query-head attention sink scores into ``(o_grp, lse_grp)``."""
+    m_s = torch.maximum(lse_grp, s_h)
+    safe_ms = torch.where(m_s > -float("inf"), m_s, 0.0)
+    w_out = torch.where(lse_grp > -float("inf"), torch.exp(lse_grp - safe_ms), 0.0)
+    w_sink = torch.where(s_h > -float("inf"), torch.exp(s_h - safe_ms), 0.0)
+    den_s = w_out + w_sink
+    o_out = o_grp * torch.where(den_s > 0.0, w_out / torch.clamp(den_s, min=1e-30), 0.0).unsqueeze(
+        -1
+    )
+    lse_out = torch.where(
+        den_s > 0.0, safe_ms + torch.log(torch.clamp(den_s, min=1e-30)), -float("inf")
+    )
+    return o_out, lse_out
+
+
 def trellis_kv_attention_reference(  # noqa: PLR0912, PLR0913, PLR0915
     query: torch.Tensor,
     pool: TrellisKVPagePool,
@@ -114,12 +186,14 @@ def trellis_kv_attention_reference(  # noqa: PLR0912, PLR0913, PLR0915
     is_causal: bool = True,
     window_left: int | None = None,
     window_right: int | None = None,
+    query_offset: int | torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Portable FP32 attention oracle over dequantized ``TrellisKVPagePool`` + optional live tail.
 
     Supports dense paged decode, 4-token micro-block sparse decode (physical or logical via
-    ``page_table``, shared ``[B, K]`` or per-KV-head ``[B, Hkv, K]``), causal/sliding windows,
-    and learned attention ``sinks``.
+    ``page_table``, shared ``[B, K]`` / ``[B, Hkv, K]`` or per-query ``[B, Q, K]`` /
+    ``[B, Hkv, Q, K]`` with optional logical-position ``query_offset`` causal/window masking),
+    causal/sliding windows, and learned attention ``sinks``.
     """
     dev = query.device
     batch, q_heads, seq_q, head_dim = query.shape
@@ -140,9 +214,16 @@ def trellis_kv_attention_reference(  # noqa: PLR0912, PLR0913, PLR0915
     blks4_per_page = page_tokens // TRELLIS_KV_SPARSE_BLOCK_TOKENS
     max_pages = int(page_table.shape[1]) if page_table is not None else num_pool_pages
     is_sparse = block_indices is not None
+    sparse_per_query = bool(is_sparse and num_blocks is not None and num_blocks.ndim == 2)
+    sparse_per_head = bool(
+        is_sparse
+        and block_indices is not None
+        and block_indices.ndim == (4 if sparse_per_query else 3)
+    )
 
     q_f = query.to(torch.float32)
     sinks_f = sinks.to(torch.float32) if sinks is not None else None
+    eff_wr = 0 if is_causal else window_right
 
     for b in range(batch):
         active_tail = (
@@ -150,11 +231,109 @@ def trellis_kv_attention_reference(  # noqa: PLR0912, PLR0913, PLR0915
             if has_tail and tail_len is not None
             else 0
         )
+        b_q_off: int | None = None
+        if query_offset is not None:
+            b_q_off = (
+                int(query_offset[b].item())
+                if isinstance(query_offset, torch.Tensor)
+                else int(query_offset)
+            )
 
         for h_kv in range(kv_heads):
-            k_parts: list[torch.Tensor] = []
-            v_parts: list[torch.Tensor] = []
-            valid_parts: list[torch.Tensor] = []
+            hq_start = h_kv * gqa
+            hq_end = hq_start + gqa
+            q_grp = q_f[b, hq_start:hq_end]  # [G, seq_q, D]
+
+            if sparse_per_query:
+                assert block_indices is not None
+                assert num_blocks is not None
+                max_blks = int(block_indices.shape[-1])
+                for q_i in range(seq_q):
+                    k_parts: list[torch.Tensor] = []
+                    v_parts: list[torch.Tensor] = []
+                    valid_parts: list[torch.Tensor] = []
+
+                    active_blks = max(0, min(int(num_blocks[b, q_i].item()), max_blks))
+                    row_blks = (
+                        block_indices[b, h_kv, q_i, :active_blks]
+                        if sparse_per_head
+                        else block_indices[b, q_i, :active_blks]
+                    )
+                    if active_blks > 0:
+                        k_sel, v_sel, v_mask, tok_pos = _gather_sparse_blocks(
+                            k_pool,
+                            v_pool,
+                            page_table,
+                            row_blks,
+                            b=b,
+                            h_kv=h_kv,
+                            head_dim=head_dim,
+                            num_pool_pages=num_pool_pages,
+                            max_pages=max_pages,
+                            blks4_per_page=blks4_per_page,
+                            dev=dev,
+                        )
+                        if b_q_off is not None:
+                            q_pos = b_q_off + q_i
+                            if window_left is not None:
+                                v_mask = v_mask & (tok_pos >= q_pos - window_left)
+                            if eff_wr is not None:
+                                v_mask = v_mask & (tok_pos <= q_pos + eff_wr)
+                        k_parts.append(k_sel)
+                        v_parts.append(v_sel)
+                        valid_parts.append(v_mask)
+
+                    if active_tail > 0 and tail_key is not None and tail_value is not None:
+                        t_idx = torch.arange(active_tail, device=dev, dtype=torch.int64)
+                        q_tail_pos = active_tail - seq_q + q_i
+                        tail_ok = torch.ones((active_tail,), dtype=torch.bool, device=dev)
+                        if window_left is not None:
+                            tail_ok = tail_ok & (t_idx >= q_tail_pos - window_left)
+                        if eff_wr is not None:
+                            tail_ok = tail_ok & (t_idx <= q_tail_pos + eff_wr)
+                        k_parts.append(tail_key[b, h_kv, :active_tail].to(torch.float32))
+                        v_parts.append(tail_value[b, h_kv, :active_tail].to(torch.float32))
+                        valid_parts.append(tail_ok)
+
+                    if not k_parts:
+                        if sinks_f is not None:
+                            lse[b, hq_start:hq_end, q_i] = sinks_f[hq_start:hq_end]
+                        continue
+
+                    k_all = torch.cat(k_parts, dim=0)
+                    v_all = torch.cat(v_parts, dim=0)
+                    valid_tok = torch.cat(valid_parts, dim=0)
+                    k_all = torch.where(valid_tok[:, None], k_all, 0.0)
+                    v_all = torch.where(valid_tok[:, None], v_all, 0.0)
+
+                    q_tok = q_grp[:, q_i : q_i + 1, :]  # [G, 1, D]
+                    scores = torch.einsum("gsd,td->gst", q_tok, k_all) * resolved_scale
+                    mask = valid_tok[None, None, :].expand(gqa, 1, k_all.shape[0])
+                    scores = torch.where(mask, scores, -float("inf"))
+                    max_s = scores.amax(dim=-1)
+                    has_any = max_s > -float("inf")
+                    safe_m = torch.where(has_any, max_s, 0.0)
+                    exp_s = torch.where(mask, torch.exp(scores - safe_m.unsqueeze(-1)), 0.0)
+                    denom = exp_s.sum(dim=-1)
+                    o_tok = torch.einsum("gst,td->gsd", exp_s, v_all) / torch.where(
+                        has_any, denom, 1.0
+                    ).unsqueeze(-1)
+                    o_tok = torch.where(has_any.unsqueeze(-1), o_tok, 0.0)
+                    lse_tok = torch.where(
+                        has_any, safe_m + torch.log(torch.clamp(denom, min=1e-30)), -float("inf")
+                    )
+                    if sinks_f is not None:
+                        o_tok, lse_tok = _apply_sink_to_lse(
+                            o_tok, lse_tok, sinks_f[hq_start:hq_end, None]
+                        )
+                    out[b, hq_start:hq_end, q_i] = o_tok[:, 0]
+                    lse[b, hq_start:hq_end, q_i] = lse_tok[:, 0]
+                continue
+
+            k_parts = []
+            v_parts = []
+            valid_parts = []
+            sparse_tok_pos: torch.Tensor | None = None
 
             if is_sparse:
                 assert block_indices is not None
@@ -163,44 +342,22 @@ def trellis_kv_attention_reference(  # noqa: PLR0912, PLR0913, PLR0915
                 active_blks = max(0, min(int(num_blocks[b].item()), max_blks))
                 row_blks = (
                     block_indices[b, h_kv, :active_blks]
-                    if block_indices.ndim == 3
+                    if sparse_per_head
                     else block_indices[b, :active_blks]
                 )
                 if active_blks > 0:
-                    blk_ids = row_blks.to(torch.int64)
-                    if page_table is not None:
-                        if max_pages > 0:
-                            logical_p = blk_ids // blks4_per_page
-                            in_tbl = (blk_ids >= 0) & (logical_p < max_pages)
-                            safe_lp = torch.where(in_tbl, logical_p, 0)
-                            phys_p = page_table[b, safe_lp].to(torch.int64)
-                            valid_blk = in_tbl & (phys_p >= 0) & (phys_p < num_pool_pages)
-                        else:
-                            phys_p = torch.zeros_like(blk_ids)
-                            valid_blk = torch.zeros_like(blk_ids, dtype=torch.bool)
-                    else:
-                        phys_p = blk_ids // blks4_per_page
-                        valid_blk = (blk_ids >= 0) & (phys_p < num_pool_pages)
-                    safe_p = torch.where(valid_blk, phys_p, 0)
-                    b4_in_p = torch.where(valid_blk, blk_ids % blks4_per_page, 0)
-                    tok_offs = (
-                        b4_in_p[:, None] * TRELLIS_KV_SPARSE_BLOCK_TOKENS
-                        + torch.arange(
-                            TRELLIS_KV_SPARSE_BLOCK_TOKENS, device=dev, dtype=torch.int64
-                        )[None, :]
-                    )
-                    if num_pool_pages > 0:
-                        k_sel = k_pool[safe_p[:, None], h_kv, tok_offs].reshape(-1, head_dim)
-                        v_sel = v_pool[safe_p[:, None], h_kv, tok_offs].reshape(-1, head_dim)
-                    else:
-                        k_sel = torch.zeros(
-                            (active_blks * 4, head_dim), dtype=torch.float32, device=dev
-                        )
-                        v_sel = torch.zeros(
-                            (active_blks * 4, head_dim), dtype=torch.float32, device=dev
-                        )
-                    v_mask = (
-                        valid_blk[:, None].expand(-1, TRELLIS_KV_SPARSE_BLOCK_TOKENS).reshape(-1)
+                    k_sel, v_sel, v_mask, sparse_tok_pos = _gather_sparse_blocks(
+                        k_pool,
+                        v_pool,
+                        page_table,
+                        row_blks,
+                        b=b,
+                        h_kv=h_kv,
+                        head_dim=head_dim,
+                        num_pool_pages=num_pool_pages,
+                        max_pages=max_pages,
+                        blks4_per_page=blks4_per_page,
+                        dev=dev,
                     )
                     k_parts.append(k_sel)
                     v_parts.append(v_sel)
@@ -237,10 +394,6 @@ def trellis_kv_attention_reference(  # noqa: PLR0912, PLR0913, PLR0915
                 v_parts.append(tail_value[b, h_kv, :active_tail].to(torch.float32))
                 valid_parts.append(torch.ones((active_tail,), dtype=torch.bool, device=dev))
 
-            hq_start = h_kv * gqa
-            hq_end = hq_start + gqa
-            q_grp = q_f[b, hq_start:hq_end]  # [G, seq_q, D]
-
             if not k_parts:
                 if sinks_f is not None:
                     lse[b, hq_start:hq_end] = sinks_f[hq_start:hq_end, None].expand(gqa, seq_q)
@@ -259,9 +412,15 @@ def trellis_kv_attention_reference(  # noqa: PLR0912, PLR0913, PLR0915
             q_idx = torch.arange(seq_q, device=dev, dtype=torch.int64)[:, None]
             t_idx = torch.arange(total_kv, device=dev, dtype=torch.int64)[None, :]
             if is_sparse:
-                # Sparse mode: selected blocks are always visible; causal/window apply to live tail.
+                if b_q_off is not None and sparse_tok_pos is not None:
+                    q_pos = b_q_off + q_idx
+                    sp_ok = torch.ones((seq_q, frozen_tokens), dtype=torch.bool, device=dev)
+                    if window_left is not None:
+                        sp_ok = sp_ok & (sparse_tok_pos[None, :] >= q_pos - window_left)
+                    if eff_wr is not None:
+                        sp_ok = sp_ok & (sparse_tok_pos[None, :] <= q_pos + eff_wr)
+                    mask[:, :, :frozen_tokens] = mask[:, :, :frozen_tokens] & sp_ok[None, :, :]
                 if active_tail > 0:
-                    eff_wr = 0 if is_causal else window_right
                     tail_pos = t_idx - frozen_tokens
                     in_tail = t_idx >= frozen_tokens
                     q_tail_pos = active_tail - seq_q + q_idx
@@ -274,7 +433,6 @@ def trellis_kv_attention_reference(  # noqa: PLR0912, PLR0913, PLR0915
             else:
                 has_window = window_left is not None or window_right is not None
                 if has_window:
-                    eff_wr = 0 if is_causal else window_right
                     q_pos = (frozen_tokens + active_tail) - seq_q + q_idx
                     win_ok = torch.ones((seq_q, total_kv), dtype=torch.bool, device=dev)
                     if window_left is not None:
@@ -303,18 +461,7 @@ def trellis_kv_attention_reference(  # noqa: PLR0912, PLR0913, PLR0915
             )
 
             if sinks_f is not None:
-                s_h = sinks_f[hq_start:hq_end, None]  # [G, 1]
-                m_s = torch.maximum(lse_grp, s_h)
-                safe_ms = torch.where(m_s > -float("inf"), m_s, 0.0)
-                w_out = torch.where(lse_grp > -float("inf"), torch.exp(lse_grp - safe_ms), 0.0)
-                w_sink = torch.where(s_h > -float("inf"), torch.exp(s_h - safe_ms), 0.0)
-                den_s = w_out + w_sink
-                o_grp = o_grp * torch.where(
-                    den_s > 0.0, w_out / torch.clamp(den_s, min=1e-30), 0.0
-                ).unsqueeze(-1)
-                lse_grp = torch.where(
-                    den_s > 0.0, safe_ms + torch.log(torch.clamp(den_s, min=1e-30)), -float("inf")
-                )
+                o_grp, lse_grp = _apply_sink_to_lse(o_grp, lse_grp, sinks_f[hq_start:hq_end, None])
 
             out[b, hq_start:hq_end] = o_grp
             lse[b, hq_start:hq_end] = lse_grp
