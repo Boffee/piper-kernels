@@ -878,7 +878,7 @@ def test_autocast_parity_gpu() -> None:
 @_int8_gpu
 @pytest.mark.parametrize(
     "capability",
-    [(7, 5), (8, 0), (8, 6), (8, 9), (9, 0), (12, 0)],
+    [(8, 0), (8, 6), (8, 9), (9, 0), (12, 0)],
 )
 def test_trellis_cuda_capability_always_prepares_convrot_int8(
     monkeypatch: pytest.MonkeyPatch,

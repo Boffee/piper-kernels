@@ -71,9 +71,8 @@ def convrot_int8_w8a8_available(device: torch.device | str | int | None = None) 
     if not torch.cuda.is_available():
         return False
     target = AcceleratorTarget.from_device(_resolve_cuda_device(device))
-    return (target.is_nvidia_cuda and target.cuda_capability_at_least(7, 5)) or (
-        sys.platform in ("linux", "win32")
-        and target.is_hip_architecture("gfx942", "gfx1100", "gfx1151", "gfx1200", "gfx1201")
+    return (target.is_nvidia_cuda and target.cuda_capability_at_least(8, 0)) or (
+        sys.platform in ("linux", "win32") and target.is_hip_architecture("gfx1200", "gfx1201")
     )
 
 

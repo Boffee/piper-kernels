@@ -198,14 +198,10 @@ and `slot_offsets` must be non-negative, 4-byte aligned (`slot_offsets[s] % 4 ==
 `qdata.numel()`. At runtime on NVIDIA SM80+ and AMD RDNA4 (`gfx1200`/`gfx1201`), all batch
 sizes match `ConvRotInt8` W8A8 semantics (decoding directly from packed 1-D `slot_offsets` slabs
 via fused Gluon W8A8 GEMV for decode/batched and Gluon SMEM/LDS MMA/WMMA for prefill, falling
-back to a bounded INT8 scratch workspace for ineligible shapes; `prepare_input` emits direct INT8
-`(int8, float32)` snapshots on NVIDIA SM80+ and for W8A8-eligible Trellis weights on RDNA4). On
-other supported GPUs (such as NVIDIA
-SM75 or non-RDNA4 ROCm), single-token and small-batch execution keeps high-precision
-activations against the same canonical fixed-point INT8 weights, while larger prefill
-batches on supported AMD ROCm GPUs skip unrouted slots and stream active slots through a
-bounded INT8 scratch workspace matching `ConvRotInt8` W8A8 semantics. Execution on CPU
-raises `ValueError` (host slabs can still be constructed, inspected, and staged on CPU).
+back to a bounded INT8 scratch workspace for ineligible shapes; `prepare_input` always emits
+direct INT8 `(int8, float32)` snapshots matching dynamic `ConvRotInt8`). Execution on CPU or
+unsupported GPUs raises `ValueError` (host slabs can still be constructed, inspected, and staged
+on CPU).
 
 ```python
 import torch

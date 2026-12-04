@@ -61,7 +61,6 @@ def _is_rdna4_gpu() -> bool:
     return arch in ("gfx1200", "gfx1201")
 
 
-_SM75_SHARED_MEMORY_LIMIT = 64 * 1024
 _SM120_SHARED_MEMORY_LIMIT = 99 * 1024
 _NVIDIA_TARGETS = [
     GPUTarget("cuda", 80, 32),
@@ -70,15 +69,9 @@ _NVIDIA_TARGETS = [
     GPUTarget("cuda", 120, 32),
 ]
 _AMD_TARGETS = [
-    ("gfx942", 64),
-    ("gfx1100", 32),
-    ("gfx1151", 32),
+    ("gfx1200", 32),
     ("gfx1201", 32),
 ]
-
-
-def _shared_memory_limit(target: GPUTarget) -> int:
-    return _SM75_SHARED_MEMORY_LIMIT if target.arch < 80 else _SM120_SHARED_MEMORY_LIMIT
 
 
 def _compile_nvidia_and_assert_clean(
@@ -91,14 +84,13 @@ def _compile_nvidia_and_assert_clean(
     spills_by_hash, compiler = capture_cuda_spill_stores()
     compiled = moe_triton.compile_moe_kernels(target, compiler=compiler, **kwargs)
     assert compiled
-    smem_limit = _shared_memory_limit(target)
     for name, kernel in compiled.items():
         assert kernel.asm.get("cubin")
         ptx = kernel.asm.get("ptx", "")
         assert ptx
         limit = 0 if max_spill_stores is None else max_spill_stores.get(name, 0)
         assert spills_by_hash[kernel.hash] <= limit
-        assert kernel.metadata.shared <= smem_limit
+        assert kernel.metadata.shared <= _SM120_SHARED_MEMORY_LIMIT
         if check_int8_mma and name.startswith(("int8_matmul", "int8_grouped")):
             assert "mma.sync" in ptx or "wgmma.mma_async" in ptx
     return compiled
@@ -2181,17 +2173,24 @@ def test_offline_compile_validation_and_sm120_routing() -> None:
     sm120 = GPUTarget("cuda", 120, 32)
     sm121 = GPUTarget("cuda", 121, 32)
 
-    for bad_fmt in ("convrot_int8", "convrot_trellis"):
-        for bad_rows in (1, 8, 256):
-            with pytest.raises(ValueError, match="SM80"):
-                moe_triton.compile_moe_kernels(
-                    sm75,
-                    rows=bad_rows,
-                    top_k=6,
-                    weight_format=bad_fmt,
-                    logical_dtype=torch.float16,
-                    group_size=64,
-                )
+    bad_targets = [
+        sm75,
+        GPUTarget("hip", "gfx942", 64),
+        GPUTarget("hip", "gfx1100", 32),
+        GPUTarget("hip", "gfx1151", 32),
+    ]
+    for bad_target in bad_targets:
+        for bad_fmt in ("unquantized", "convrot_int8", "convrot_trellis"):
+            for bad_rows in (1, 8, 256):
+                with pytest.raises(ValueError, match="SM80"):
+                    moe_triton.compile_moe_kernels(
+                        bad_target,
+                        rows=bad_rows,
+                        top_k=6,
+                        weight_format=bad_fmt,
+                        logical_dtype=torch.float16,
+                        group_size=0 if bad_fmt == "unquantized" else 64,
+                    )
     with pytest.raises(ValueError, match="divisible"):
         moe_triton.compile_moe_kernels(
             sm80,
@@ -2326,12 +2325,11 @@ def test_offline_amd_compile_matrix_and_fences(
     assert compiled
     assert "int8_matmul_up" in compiled
     assert "int8_matmul_down" in compiled
-    expected_int8_isa = "v_mfma_i32" if arch == "gfx942" else "v_wmma_i32"
     for name, kernel in compiled.items():
-        # gfx1201 short-batch INT8 intentionally uses wide block_k=256 for cold-DRAM
+        # RDNA4 short-batch INT8 intentionally uses wide block_k=256 for cold-DRAM
         # coalescing (matching linear/convrot/int8), staging tiles in VGPR scratch
         # while keeping global_scratch_size == 0.
-        check_spills = not (arch == "gfx1201" and name.startswith("int8_matmul"))
+        check_spills = not name.startswith("int8_matmul")
         _assert_clean_amd_compile(
             kernel,
             arch,
@@ -2339,7 +2337,7 @@ def test_offline_amd_compile_matrix_and_fences(
             check_lds_fences=name.startswith("int8_matmul"),
         )
         if name.startswith("int8_matmul"):
-            assert expected_int8_isa in kernel.asm["amdgcn"]
+            assert "v_wmma_i32" in kernel.asm["amdgcn"]
 
 
 @pytest.mark.gpu
@@ -2890,14 +2888,20 @@ def test_gpu_numerical_overflow_zero_scale_and_bf16_parity() -> None:
 
 @pytest.mark.gpu
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA/ROCm GPU")
-@pytest.mark.parametrize("weight_format", ["convrot_int8", "convrot_trellis"])
-def test_gpu_sm75_quantized_rejects_without_mutating_out(
+@pytest.mark.parametrize("weight_format", ["unquantized", "convrot_int8", "convrot_trellis"])
+def test_gpu_sm75_rejects_without_mutating_out(
     monkeypatch: pytest.MonkeyPatch,
     weight_format: MoEFormat,
 ) -> None:
     torch.manual_seed(446)
     weights = _make_moe_weights(
-        3, 128, 128, weight_format=weight_format, group_size=64, dtype=torch.float16, device="cuda"
+        3,
+        128,
+        128,
+        weight_format=weight_format,
+        group_size=0 if weight_format == "unquantized" else 64,
+        dtype=torch.float16,
+        device="cuda",
     )
     x = torch.randn((1, 128), device="cuda", dtype=torch.float16)
     ids = torch.tensor([[0, 2]], device="cuda", dtype=torch.int64)
@@ -3070,9 +3074,8 @@ def test_offline_amd_small_batch_compile_matrix_and_fences(
     assert "bucket" in compiled
     assert "int8_matmul_up" in compiled
     assert "int8_matmul_down" in compiled
-    expected_int8_isa = "v_mfma_i32" if arch == "gfx942" else "v_wmma_i32"
     for name, kernel in compiled.items():
-        check_spills = not (arch == "gfx1201" and name.startswith("int8_matmul"))
+        check_spills = not name.startswith("int8_matmul")
         _assert_clean_amd_compile(
             kernel,
             arch,
@@ -3080,7 +3083,7 @@ def test_offline_amd_small_batch_compile_matrix_and_fences(
             check_lds_fences=name.startswith("int8_matmul"),
         )
         if name.startswith("int8_matmul"):
-            assert expected_int8_isa in kernel.asm["amdgcn"]
+            assert "v_wmma_i32" in kernel.asm["amdgcn"]
     if arch == "gfx1201" and rows == 8 and split_k == 2:
         narrow = moe_triton.compile_moe_kernels(
             target,
@@ -3700,7 +3703,6 @@ def test_offline_amd_prefill_compile_matrix_and_fences(
     assert "gather" not in compiled
     assert "int8_grouped_up" in compiled
     assert "int8_grouped_down" in compiled
-    expected_int8_isa = "v_mfma_i32" if arch == "gfx942" else "v_wmma_i32"
     for name, kernel in compiled.items():
         _assert_clean_amd_compile(
             kernel,
@@ -3709,7 +3711,7 @@ def test_offline_amd_prefill_compile_matrix_and_fences(
             check_lds_fences=name.startswith("int8_grouped"),
         )
         if name.startswith("int8_grouped"):
-            assert expected_int8_isa in kernel.asm["amdgcn"]
+            assert "v_wmma_i32" in kernel.asm["amdgcn"]
     if arch == "gfx1201":
         unaligned = moe_triton.compile_moe_kernels(
             target,
@@ -4321,8 +4323,6 @@ def _assert_amd_trellis_compiled_kernels(
     compiled: dict[str, triton.compiler.CompiledKernel],
     arch: str,
 ) -> None:
-    is_rdna4 = arch in ("gfx1200", "gfx1201")
-    expected_int8_isa = "v_mfma_i32" if arch == "gfx942" else "v_wmma_i32"
     for name, kernel in compiled.items():
         is_lds_kernel = name.startswith(("int8_grouped", "trellis_gluon_w8a8"))
         _assert_clean_amd_compile(
@@ -4333,7 +4333,7 @@ def _assert_amd_trellis_compiled_kernels(
         )
         amdgcn = kernel.asm["amdgcn"]
         if name.startswith("int8_grouped"):
-            assert expected_int8_isa in amdgcn
+            assert "v_wmma_i32" in amdgcn
         elif name.startswith("trellis_gluon_w8a8"):
             if rocm_fences_only_lds():
                 assert "global_inv" not in amdgcn
@@ -4359,7 +4359,7 @@ def _assert_amd_trellis_compiled_kernels(
                 assert instr in amdgcn
             assert "v_rndne_f32" not in amdgcn
         elif name == "trellis_decode":
-            assert ("v_sad_u8" in amdgcn) == is_rdna4
+            assert "v_sad_u8" in amdgcn
             assert "v_mul_u32_u24" in amdgcn
 
 
@@ -7908,8 +7908,8 @@ def test_unquantized_moe_reference_matches_oracle(dtype: torch.dtype) -> None:
 
 @pytest.mark.parametrize(
     "target",
-    [GPUTarget("cuda", 75, 32), *_NVIDIA_TARGETS],
-    ids=["sm75", "sm80", "sm86", "sm89", "sm120"],
+    _NVIDIA_TARGETS,
+    ids=["sm80", "sm86", "sm89", "sm120"],
 )
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
 def test_offline_nvidia_unquantized_moe_compile_zero_spills(
@@ -7934,6 +7934,7 @@ def test_offline_nvidia_unquantized_moe_compile_zero_spills(
             )
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="ROCm HIP compiler is Linux-only")
 @pytest.mark.parametrize(("arch", "warp_size"), _AMD_TARGETS)
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
 def test_offline_amd_unquantized_moe_compile_zero_spills(

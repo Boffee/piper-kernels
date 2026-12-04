@@ -64,7 +64,7 @@ def test_shared_plan_rejects_invalid_launch_dimensions(value):
         )
 
 
-@pytest.mark.parametrize("architecture", ["sm75", "sm90", "sm100", "sm121"])
+@pytest.mark.parametrize("architecture", ["sm90", "sm100", "sm121"])
 @pytest.mark.parametrize("in_features", [512, 5_376, 14_336, 28_672, 49_152, 49_408])
 def test_supported_nvidia_targets_keep_the_existing_schedule(architecture, in_features):
     target = AcceleratorTarget("cuda", architecture)
@@ -82,6 +82,7 @@ def test_supported_nvidia_targets_keep_the_existing_schedule(architecture, in_fe
         AcceleratorTarget("hip", "gfx1201"),
         AcceleratorTarget("hip", "gfx942"),
         AcceleratorTarget("cuda", "sm70"),
+        AcceleratorTarget("cuda", "sm75"),
         AcceleratorTarget("cuda"),
     ],
 )
@@ -169,7 +170,7 @@ def test_shape_aware_schedule_is_monotonic_in_rows(out_features):
     assert len(set(blocks)) <= 3
 
 
-@pytest.mark.parametrize("architecture", ["sm75", "sm90", "sm100", "sm121"])
+@pytest.mark.parametrize("architecture", ["sm90", "sm100", "sm121"])
 def test_shape_aware_schedule_keeps_unmeasured_targets_unchanged(architecture):
     target = AcceleratorTarget("cuda", architecture)
     assert nvidia_policy.select_execution_plan(

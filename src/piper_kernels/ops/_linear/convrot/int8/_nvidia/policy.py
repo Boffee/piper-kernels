@@ -10,7 +10,7 @@ implementation. SM120 selects ``gluon_tma`` (``128x256x64``, 8 warps, 3 stages,
 ``group_m=16``) for large tiles while keeping Triton for small/medium tiles (and
 a grouped ``128x64`` Triton fallback when operands do not satisfy Gluon
 alignment); SM8x selects measured SM89 Triton/``gluon_async_copy`` schedules;
-other supported NVIDIA targets (SM75+) retain the baseline Triton schedule.
+other supported NVIDIA targets (SM80+, e.g. SM90) retain the baseline Triton schedule.
 """
 
 from dataclasses import dataclass, replace
@@ -224,7 +224,7 @@ _SM8X_GLUON_LARGE = MatmulSchedule(
 
 def supports_target(target: AcceleratorTarget) -> bool:
     """Return whether the NVIDIA INT8 linear and update implementation is supported."""
-    return target.cuda_capability_at_least(7, 5)
+    return target.cuda_capability_at_least(8, 0)
 
 
 def supports_residual_epilogue(

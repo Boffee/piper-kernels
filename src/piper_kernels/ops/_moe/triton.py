@@ -1215,14 +1215,12 @@ def _run_unquantized_chunk(
     chunk_rows = input_chunk.shape[0]
     top_k = topk_ids_chunk.shape[1]
     num_pairs = chunk_rows * top_k
-    _, cast_dot_fp32 = _policy.select_unquantized_dot_options(ctx.target, input_chunk.dtype)
-    schedule = _policy.select_unquantized_prefill_schedule(
-        ctx.target,
+    schedule = _schedule.select_unquantized_prefill_schedule(
         chunk_rows=chunk_rows,
         top_k=top_k,
         num_slots=ctx.num_slots,
         active_slots_hint=ctx.active_slots_hint,
-        dtype=input_chunk.dtype,
+        elem_bytes=input_chunk.dtype.itemsize,
     )
     w = ctx.weights
 
@@ -1235,7 +1233,6 @@ def _run_unquantized_chunk(
             out_features=ctx.gate_up_out,
             in_features=ctx.hidden_size,
             schedule=schedule,
-            cast_dot_fp32=cast_dot_fp32,
             top_k=top_k,
             gather_free=True,
         )
@@ -1260,7 +1257,6 @@ def _run_unquantized_chunk(
             out_features=ctx.hidden_size,
             in_features=ctx.intermediate_size,
             schedule=schedule,
-            cast_dot_fp32=cast_dot_fp32,
         )
 
     _run_prefill_pipeline(

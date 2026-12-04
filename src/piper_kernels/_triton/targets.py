@@ -6,7 +6,6 @@ from dataclasses import dataclass
 import torch
 
 GFX120X_ARCHITECTURES = ("gfx1200", "gfx1201")
-_AMD_TRELLIS_ARCHITECTURES = ("gfx942", "gfx1100", "gfx1151", *GFX120X_ARCHITECTURES)
 
 RDNA4_INT8_ACCUMULATOR_SEED = 0x155555
 RDNA4_INT8_ACCUMULATOR_SEED_MIN_REDUCTION = 4096
@@ -135,8 +134,7 @@ class AcceleratorTarget:
     def supports_trellis_moe(self) -> bool:
         """Return whether ConvRot Trellis MoE GPU execution is supported on this target."""
         return (self.is_nvidia_cuda and self.cuda_capability_at_least(8, 0)) or (
-            sys.platform in ("linux", "win32")
-            and self.is_hip_architecture(*_AMD_TRELLIS_ARCHITECTURES)
+            sys.platform in ("linux", "win32") and self.is_hip_architecture(*GFX120X_ARCHITECTURES)
         )
 
 
