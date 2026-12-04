@@ -11,6 +11,24 @@ Applications own model loading, checkpoint naming, and device placement;
 [Piper Offload](https://github.com/Boffee/piper-offload) uses these weight formats
 for its model runtime.
 
+## Supported accelerators
+
+- **Inference** (all operators, attention, MoE, Conv3D, recurrent/norms):
+  **NVIDIA SM8x** (SM80, SM86, SM87, SM89), **NVIDIA SM12x** (SM120, SM121), and
+  **AMD RDNA4 (`gfx1200`, `gfx1201`)** on **Linux** and **64-bit Windows**.
+  Single-node collectives (`piper_kernels.collectives`) are supported on **Linux**
+  across those same GPUs.
+- **Checkpoint quantization (`from_hp`):**
+  - `ConvRotInt8Tensor.from_hp`: NVIDIA SM8x/SM12x, AMD RDNA4, or CPU.
+  - `TrellisStorage.from_hp` / `ConvRotTrellisTensor.from_hp`: **NVIDIA SM8x & SM12x**
+    (`>= 96 KiB` opt-in shared memory). Checkpoints encoded on NVIDIA run natively on
+    both NVIDIA and AMD RDNA4.
+
+CPU and other GPUs are unsupported for quantized compute operators and raise `ValueError`
+before mutating caller-owned outputs, KV pools, or state. Hardware validation covers
+NVIDIA SM8x/SM120 on Linux and Windows and AMD RX 9070 XT (`gfx1201`) on Linux; see
+[environments](docs/environments.md) for CUDA/ROCm setup details.
+
 ## Installation
 
 Requires Python 3.14 or newer, PyTorch 2.15 or newer, and Triton 3.9.
@@ -36,13 +54,13 @@ and requires Triton unconditionally:
 
 Quantized compute operators (`piper_kernels.attention`, `piper_kernels.ops`,
 in-place weight updates) and GPU-driven Triton collectives
-(`piper_kernels.collectives`) require a supported CUDA or ROCm GPU and raise
-`ValueError` on CPU or unsupported GPUs before mutating caller-owned outputs,
-KV pools, or state. Top-level `piper_kernels` exports the primary forward-pass
+(`piper_kernels.collectives`) require a [supported GPU](#supported-accelerators)
+and raise `ValueError` on CPU or unsupported GPUs before mutating caller-owned
+outputs, KV pools, or state. Top-level `piper_kernels` exports the primary forward-pass
 operators alongside the four domain namespaces (`attention`, `ops`, `weights`,
 `collectives`); weight formats, storage/sharding protocols, and format codecs
 live under `piper_kernels.weights` (`weights.trellis`). CPU
-support is retained for weight construction/storage/offload (`from_hp`,
+support is retained for weight storage/offload (`ConvRotInt8Tensor.from_hp`,
 `from_quantized`, `from_storage`, `as_storage`, `dequantize`, sharding,
 row-slice planning, pinning), `TrellisKVPagePool` / `trellis_kv_storage_specs`
 host staging, `merge_attention_lse`, `sparse_piper_coarse_residual`, row-only

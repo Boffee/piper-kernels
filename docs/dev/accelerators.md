@@ -5,10 +5,17 @@
 Open this guide when splitting NVIDIA vs. AMD code, adding a new GPU target, or tuning
 kernel performance.
 
+## Supported targets
+
+See [README — Supported accelerators](../../README.md#supported-accelerators). Kernels target
+consumer GPUs: **NVIDIA SM8x/SM12x** and **AMD RDNA4 (`gfx1200`, `gfx1201`)** on Linux and
+64-bit Windows. Do not add legacy fallbacks for older GPUs (`sm75`, `gfx9xx`, `gfx11xx`) and
+do not advertise datacenter SM90/SM100 support.
+
 ## The golden rule: share orchestration, split perf-critical compute
 
 Peak kernel performance almost always diverges across GPU architectures (NVIDIA SM8x
-async-copy vs. SM120 TMA vs. AMD RDNA4 WMMA/LDS). The clean split is **shared host
+async-copy vs. SM12x TMA vs. AMD RDNA4 WMMA/LDS). The clean split is **shared host
 control plane, per-accelerator compute & tuning**:
 
 | Always shared (write once) | Split per accelerator (`_nvidia/` & `_amd/`) |
