@@ -223,7 +223,7 @@ _BENCHMARK_PRIVATE_IMPORT_MAX: dict[str, int] = {
 
 # Legacy private-plumbing imports in tests/ (exempting *.reference and _triton.targets).
 _MAX_TEST_PRIVATE_IMPORT_FILES = 102
-_MAX_TEST_PRIVATE_IMPORTS = 336
+_MAX_TEST_PRIVATE_IMPORTS = 335
 
 # Legacy private-global monkeypatch totals in tests/ (lower as tests decouple).
 _MAX_TEST_PRIVATE_MONKEYPATCH_FILES = 12

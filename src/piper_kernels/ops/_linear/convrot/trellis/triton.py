@@ -1,446 +1,31 @@
-"""Triton hybrid execution for ConvRot Trellis linear.
+"""Triton W8A8 execution for ConvRot Trellis linear.
 
-On NVIDIA SM12x and AMD RDNA4 (``gfx1200``/``gfx1201``), all batch sizes with an INT8
-backend execute W8A8 bit-exact with ``ConvRotInt8``: small batches run fused in-register
-INT8 GEMV (zero-SMEM Gluon ``dp4a`` for ``M = 1..8`` on SM12x; fused ``v_dot4_i32_i8`` for
-``M = 1..8`` on RDNA4), medium batches run fused Gluon tensor-core W8A8 (SMEM ``mma_v2``
-for ``M = 9..256`` on SM12x; LDS WMMA for ``M = 9..512`` on RDNA4), and remaining shapes
-stream bounded scratch-decoded N chunks through ``ConvRotInt8``. On other accelerators,
-small batches (``M <= 4``) and GPUs without an optimized INT8 backend execute fused
-in-register ``Trellis -> A16`` Split-K GEMV without per-weight INT8 rounding, while larger
-batches stream bounded scratch-decoded ``ConvRotInt8`` W8A8 chunks.
+All supported CUDA and ROCm targets execute W8A8 bit-exact with ``ConvRotInt8``:
+small batches run fused in-register INT8 GEMV (zero-SMEM Gluon ``dp4a`` for
+``M = 1..8`` on NVIDIA SM80+; fused ``v_dot4_i32_i8`` for ``M = 1..8`` on AMD
+RDNA4), medium batches run fused Gluon tensor-core W8A8 (SMEM ``mma_v2`` for
+``M = 9..256`` on SM80+; LDS WMMA for ``M = 5..512`` / ``M = 9..512`` on RDNA4),
+and remaining shapes/targets stream bounded scratch-decoded N chunks through
+``ConvRotInt8``.
 """
-
-# Triton's JIT launcher and constexpr options are not fully represented by its typing surface.
-# pyright: reportArgumentType=false, reportCallIssue=false, reportIndexIssue=false
-# pyright: reportOperatorIssue=false, reportOptionalSubscript=false
 
 from __future__ import annotations
 
 import math
 
 import torch
-import triton
-import triton.language as tl
 
-from piper_kernels._triton.runtime import device_context
-from piper_kernels._triton.targets import GFX120X_ARCHITECTURES, AcceleratorTarget
+from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.ops._linear._dispatch import empty_linear_output
 from piper_kernels.ops._linear._splitk import device_sm_count
 from piper_kernels.ops._linear.convrot.int8 import _backend as convrot_int8_backend
-from piper_kernels.weights._convrot.triton import rotate_input
-from piper_kernels.weights.trellis._triton import (
-    decode_variable_rows_int8_out,
-    gemv_accumulate_k_blocks,
-    le_step_bits_2,
-)
+from piper_kernels.weights.trellis._triton import decode_variable_rows_int8_out
 
 from ._policy import (
-    TRELLIS_DEFAULT_GEMV_MAX_ROWS,
     prepare_gluon_w8a8_launch,
-    select_schedule,
     w8a8_chunk_rows,
     w8a8_scratch_budget,
 )
-
-REDUCE_BLOCK_N = 256
-
-
-@triton.jit
-def _trellis_row_params(
-    row_offsets_ptr,
-    pid_n,
-    blocks_per_row,
-    denom_steps,
-    num_steps,
-    first_step,
-    exact_pow2: tl.constexpr,
-):
-    """Resolve per-row bitstream offsets, byte stride, and V=2 circular word indices for GEMV."""
-    base_offset = tl.load(row_offsets_ptr).to(tl.int64)
-    row_offset = tl.load(row_offsets_ptr + pid_n).to(tl.int64)
-    row_next = tl.load(row_offsets_ptr + pid_n + 1).to(tl.int64)
-    rel_offset = row_offset - base_offset
-    width = (row_next - row_offset).to(tl.int32)
-    row_base_bytes = tl.maximum(rel_offset, 0) * blocks_per_row
-    width64 = width.to(tl.int64)
-    eff_code_bits = tl.minimum(tl.maximum(width, 0) * 8, denom_steps * 12)
-    eff_step_bits = eff_code_bits // denom_steps
-    eff_wide_steps = eff_code_bits - eff_step_bits * denom_steps
-    wpb = tl.maximum(width >> 2, 1)
-    non_empty = (rel_offset >= 0) & (width > 0)
-    sbit0, sbit1 = le_step_bits_2(
-        first_step, eff_step_bits, eff_wide_steps, denom_steps, num_steps, exact_pow2
-    )
-    fw0 = sbit0 >> 5
-    fw1 = tl.where(fw0 + 1 < wpb, fw0 + 1, 0)
-    rel0 = sbit0 & 31
-    d1 = sbit1 - sbit0
-    row_blk_base = pid_n.to(tl.int64) * blocks_per_row
-    return (
-        row_blk_base,
-        row_base_bytes,
-        width64,
-        fw0,
-        fw1,
-        rel0,
-        d1,
-        non_empty,
-    )
-
-
-@triton.jit
-def _store_gemv_row(
-    acc,
-    row_scale_ptr,
-    bias_ptr,
-    output_ptr,
-    ms,
-    m_mask,
-    pid_k,
-    pid_n,
-    n_in_bounds,
-    rows,
-    out_features,
-    stride_om,
-    is_splitk: tl.constexpr,
-    has_bias: tl.constexpr,
-):
-    """Reduce K-group accumulators for one output row and store Split-K partials or outputs."""
-    sums = tl.sum(acc, axis=1)
-    n_valid = m_mask & n_in_bounds
-    if is_splitk:
-        partial_offsets = (pid_k.to(tl.int64) * rows + ms.to(tl.int64)) * out_features + pid_n
-        tl.store(output_ptr + partial_offsets, sums, mask=n_valid)
-    else:
-        row_scale = tl.load(row_scale_ptr + pid_n, mask=n_in_bounds, other=0.0).to(tl.float32)
-        result = sums * row_scale
-        if has_bias:
-            result += tl.load(bias_ptr + pid_n, mask=n_in_bounds, other=0.0).to(tl.float32)
-        tl.store(
-            output_ptr + ms.to(tl.int64) * stride_om + pid_n,
-            result.to(output_ptr.dtype.element_ty),
-            mask=n_valid,
-        )
-
-
-@triton.jit(
-    do_not_specialize=[
-        "rows",
-        "out_features",
-        "blocks_per_row",
-        "bitstreams_bytes",
-        "block_size",
-        "stride_xm",
-        "stride_om",
-        "split_k",
-    ]
-)
-def trellis_gemv_splitk_kernel(
-    x_rot_ptr,
-    bitstreams_ptr,
-    block_scales_ptr,
-    row_scale_ptr,
-    bias_ptr,
-    row_offsets_ptr,
-    output_ptr,
-    rows,
-    out_features,
-    blocks_per_row,
-    bitstreams_bytes,
-    block_size,
-    stride_xm,
-    stride_om,
-    split_k,
-    tile_steps: tl.constexpr,
-    block_m: tl.constexpr,
-    is_splitk: tl.constexpr,
-    exact_pow2: tl.constexpr,
-    has_bias: tl.constexpr,
-    use_dp4a: tl.constexpr,
-    x_mul4: tl.constexpr,
-    unroll_k: tl.constexpr = 1,
-    block_n: tl.constexpr = 1,
-    use_sad_u8: tl.constexpr = False,
-    split_x_loads: tl.constexpr = False,
-):
-    """Fused in-register LE Trellis -> A16 Split-K GEMV over one or two output rows per CTA."""
-    tl.static_assert((block_n == 1) | (block_n == 2))
-    n_tiles = tl.cdiv(out_features, block_n)
-    pid_mn = tl.program_id(0)
-    pid_n_tile = pid_mn % n_tiles
-    pid_m = pid_mn // n_tiles
-    pid_k = tl.program_id(1)
-    n0 = pid_n_tile * block_n
-    ms = pid_m * block_m + tl.arange(0, block_m)
-    m_mask = ms < rows
-
-    num_steps = block_size >> 1
-    denom_steps = (tile_steps // 2) if exact_pow2 else num_steps
-    first_step = tl.arange(0, tile_steps // 4) * 2
-    row_blk0, row_base0, width64_0, fw0_0, fw1_0, rel0_0, d1_0, ne0 = _trellis_row_params(
-        row_offsets_ptr,
-        n0,
-        blocks_per_row,
-        denom_steps,
-        num_steps,
-        first_step,
-        exact_pow2=exact_pow2,
-    )
-
-    if block_n == 2:
-        n1_in_bounds = (n0 + 1) < out_features
-        n1 = tl.minimum(n0 + 1, out_features - 1)
-        row_blk1, row_base1, width64_1, fw0_1, fw1_1, rel0_1, d1_1, ne1_raw = _trellis_row_params(
-            row_offsets_ptr,
-            n1,
-            blocks_per_row,
-            denom_steps,
-            num_steps,
-            first_step,
-            exact_pow2=exact_pow2,
-        )
-        ne1 = ne1_raw & n1_in_bounds
-    else:
-        n1_in_bounds = False
-        n1 = n0
-        row_blk1, row_base1, width64_1, fw0_1, fw1_1, rel0_1, d1_1, ne1 = (
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-        )
-
-    acc0, acc1 = gemv_accumulate_k_blocks(
-        x_rot_ptr,
-        bitstreams_ptr,
-        block_scales_ptr,
-        row_blk0,
-        row_base0,
-        width64_0,
-        fw0_0,
-        fw1_0,
-        rel0_0,
-        d1_0,
-        pid_m,
-        ms,
-        m_mask,
-        pid_k,
-        blocks_per_row,
-        bitstreams_bytes.to(tl.int64),
-        block_size,
-        stride_xm,
-        split_k,
-        ne0,
-        row_blk1,
-        row_base1,
-        width64_1,
-        fw0_1,
-        fw1_1,
-        rel0_1,
-        d1_1,
-        ne1,
-        tile_steps=tile_steps,
-        block_m=block_m,
-        exact_pow2=exact_pow2,
-        use_dp4a=use_dp4a,
-        x_mul4=x_mul4,
-        unroll_k=unroll_k,
-        block_n=block_n,
-        use_sad_u8=use_sad_u8,
-        split_x_loads=split_x_loads,
-    )
-    _store_gemv_row(
-        acc0,
-        row_scale_ptr,
-        bias_ptr,
-        output_ptr,
-        ms,
-        m_mask,
-        pid_k,
-        n0,
-        n0 < out_features,
-        rows,
-        out_features,
-        stride_om,
-        is_splitk=is_splitk,
-        has_bias=has_bias,
-    )
-    if block_n == 2:
-        _store_gemv_row(
-            acc1,
-            row_scale_ptr,
-            bias_ptr,
-            output_ptr,
-            ms,
-            m_mask,
-            pid_k,
-            n1,
-            n1_in_bounds,
-            rows,
-            out_features,
-            stride_om,
-            is_splitk=is_splitk,
-            has_bias=has_bias,
-        )
-
-
-@triton.jit(do_not_specialize=["rows", "out_features", "split_k"])
-def trellis_splitk_reduce_kernel(
-    partial_ptr,
-    row_scale_ptr,
-    bias_ptr,
-    output_ptr,
-    rows,
-    out_features,
-    split_k,
-    block_n: tl.constexpr,
-    has_bias: tl.constexpr,
-):
-    """Reduce Split-K partial sums in fixed K order and apply row scale + bias epilogue."""
-    pid_n = tl.program_id(0)
-    row = tl.program_id(1).to(tl.int64)
-    n_offs = pid_n * block_n + tl.arange(0, block_n)
-    n_offs_i64 = n_offs.to(tl.int64)
-    n_valid = n_offs < out_features
-
-    acc = tl.zeros((block_n,), dtype=tl.float32)
-    split_stride = tl.full((), rows, tl.int64) * out_features
-    ptr = partial_ptr + row * out_features + n_offs_i64
-    for _ in range(split_k):
-        acc += tl.load(ptr, mask=n_valid, other=0.0)
-        ptr += split_stride
-
-    acc *= tl.load(row_scale_ptr + n_offs_i64, mask=n_valid, other=0.0).to(tl.float32)
-    if has_bias:
-        acc += tl.load(bias_ptr + n_offs_i64, mask=n_valid, other=0.0).to(tl.float32)
-    tl.store(
-        output_ptr + row * out_features + n_offs_i64,
-        acc.to(output_ptr.dtype.element_ty),
-        mask=n_valid,
-    )
-
-
-def _launch_splitk_reduce(
-    partial: torch.Tensor,
-    row_scale: torch.Tensor,
-    bias: torch.Tensor | None,
-    output: torch.Tensor,
-    rows: int,
-    out_features: int,
-    split_k: int,
-) -> None:
-    reduce_grid = (triton.cdiv(out_features, REDUCE_BLOCK_N), rows)
-    with device_context(output.device):
-        trellis_splitk_reduce_kernel[reduce_grid](
-            partial,
-            row_scale,
-            bias,
-            output,
-            rows,
-            out_features,
-            split_k,
-            block_n=REDUCE_BLOCK_N,
-            has_bias=bias is not None,
-            num_warps=4,
-        )
-
-
-def linear_a16(
-    input: torch.Tensor,  # noqa: A002 - match linear terminology
-    bitstreams: torch.Tensor,
-    block_scales: torch.Tensor,
-    scale: torch.Tensor,
-    row_offsets: torch.Tensor,
-    bias: torch.Tensor | None,
-    block_size: int,
-    group_size: int,
-    *,
-    target: AcceleratorTarget | None = None,
-) -> torch.Tensor:
-    """Execute ConvRot Trellis linear via fused in-register A16 Split-K GEMV."""
-    out_features, blocks_per_row = block_scales.shape
-    in_features = blocks_per_row * block_size
-    empty = empty_linear_output(input, out_features, in_features, bias)
-    if empty is not None:
-        return empty
-    leading_shape = input.shape[:-1]
-    rows = math.prod(leading_shape)
-
-    input_2d = input.reshape(rows, in_features).contiguous()
-    output = torch.empty((rows, out_features), device=input.device, dtype=input.dtype)
-    accel = AcceleratorTarget.from_device(input.device) if target is None else target
-
-    rotated = torch.empty((rows, in_features), device=input.device, dtype=torch.float32)
-    rotate_input(input_2d, rotated, group_size, num_warps=4)
-
-    tile_steps = triton.next_power_of_2(block_size)
-    schedule = select_schedule(
-        accel,
-        device_sm_count(input.device),
-        rows,
-        out_features,
-        blocks_per_row,
-        bitstreams.numel(),
-    )
-    x_mul4 = block_size % 4 == 0 and rotated.stride(0) % 4 == 0
-    is_splitk = schedule.split_k > 1
-    exact_pow2 = block_size == tile_steps
-    has_bias = bias is not None
-    row_scale = scale.reshape(-1)
-    out_target = (
-        torch.empty(
-            (schedule.split_k, rows, out_features),
-            device=input.device,
-            dtype=torch.float32,
-        )
-        if is_splitk
-        else output
-    )
-    grid = (
-        triton.cdiv(out_features, schedule.block_n) * triton.cdiv(rows, schedule.block_m),
-        schedule.split_k,
-    )
-    with device_context(input.device):
-        trellis_gemv_splitk_kernel[grid](
-            rotated,
-            bitstreams,
-            block_scales,
-            row_scale,
-            bias,
-            row_offsets,
-            out_target,
-            rows,
-            out_features,
-            blocks_per_row,
-            bitstreams.numel(),
-            block_size,
-            rotated.stride(0),
-            output.stride(0),
-            schedule.split_k,
-            tile_steps=tile_steps,
-            block_m=schedule.block_m,
-            is_splitk=is_splitk,
-            exact_pow2=exact_pow2,
-            has_bias=has_bias,
-            use_dp4a=schedule.use_dp4a,
-            x_mul4=x_mul4,
-            unroll_k=schedule.unroll_k,
-            block_n=schedule.block_n,
-            use_sad_u8=schedule.use_sad_u8,
-            split_x_loads=schedule.split_x_loads,
-            num_warps=schedule.num_warps,
-            num_stages=schedule.num_stages,
-        )
-    if is_splitk:
-        _launch_splitk_reduce(
-            out_target, row_scale, bias, output, rows, out_features, schedule.split_k
-        )
-    return output.reshape(*leading_shape, out_features)
 
 
 def _try_launch_amd_fused_w8a8(
@@ -859,31 +444,15 @@ def linear(
     block_size: int,
     group_size: int,
 ) -> torch.Tensor:
-    """Dispatch ConvRot Trellis linear between fused A16 GEMV and W8A8 execution."""
-    rows = math.prod(input.shape[:-1])
+    """Execute ConvRot Trellis W8A8 linear via fused kernels or chunked scratch decode."""
     target = AcceleratorTarget.from_device(input.device)
-    use_w8a8 = (
-        rows > TRELLIS_DEFAULT_GEMV_MAX_ROWS
-        or target.cuda_capability_at_least(8, 0)
-        or target.is_hip_architecture(*GFX120X_ARCHITECTURES)
-    )
-    int8_backend = (
-        convrot_int8_backend.select_linear_backend(input, target=target) if use_w8a8 else None
-    )
-    if int8_backend is not None:
-        return _linear_w8a8(
-            input,
-            bitstreams,
-            block_scales,
-            scale,
-            row_offsets,
-            bias,
-            block_size,
-            group_size,
-            int8_backend=int8_backend,
-            target=target,
+    int8_backend = convrot_int8_backend.select_linear_backend(input, target=target)
+    if int8_backend is None:
+        raise ValueError(
+            "ConvRot Trellis linear requires a supported ConvRot INT8 GPU backend, "
+            f"got {input.device}"
         )
-    return linear_a16(
+    return _linear_w8a8(
         input,
         bitstreams,
         block_scales,
@@ -892,15 +461,12 @@ def linear(
         bias,
         block_size,
         group_size,
+        int8_backend=int8_backend,
         target=target,
     )
 
 
 __all__ = [
-    "REDUCE_BLOCK_N",
     "linear",
-    "linear_a16",
     "linear_prepared",
-    "trellis_gemv_splitk_kernel",
-    "trellis_splitk_reduce_kernel",
 ]

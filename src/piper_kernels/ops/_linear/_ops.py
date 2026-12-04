@@ -22,7 +22,6 @@ from piper_kernels._input_activations import (
     validate_up_first,
 )
 from piper_kernels._triton import runtime
-from piper_kernels._triton.targets import GFX120X_ARCHITECTURES, AcceleratorTarget
 from piper_kernels.collectives import _ops as collective_ops
 from piper_kernels.collectives._mailbox import CollectiveMailbox
 from piper_kernels.collectives._triton import can_fuse_all_reduce_rows
@@ -496,21 +495,6 @@ def _autocast_disabled(device: torch.device) -> AbstractContextManager[object]:
 
 def _in_fake_mode() -> bool:
     return detect_fake_mode() is not None
-
-
-def _supports_trellis_int8_linear_prep(device: torch.device) -> bool:
-    """Return whether ConvRot Trellis linear runs W8A8 INT8 on ``device``."""
-    if device.type != "cuda":
-        return False
-    is_compiling = torch.compiler.is_compiling()
-    if not is_compiling and _in_fake_mode():
-        return False
-    if not is_compiling and not runtime.supports_device(device):
-        return False
-    target = AcceleratorTarget.from_device(device)
-    return target.cuda_capability_at_least(8, 0) or target.is_hip_architecture(
-        *GFX120X_ARCHITECTURES
-    )
 
 
 def _validate_supported_weight(weight: object) -> torch.Tensor:
@@ -1104,39 +1088,17 @@ def _prepare_validated_input(
                 "ConvRot Trellis input preparation requires a supported CUDA or ROCm GPU, "
                 f"got {converted_input.device}"
             )
-        if _supports_trellis_int8_linear_prep(converted_input.device):
-            return _prepare_convrot_int8(
-                converted_input,
-                logical_dtype=converted_weight.dtype,
-                leading_shape=leading_shape,
-                in_features=in_features,
-                group_size=converted_weight.group_size,
-                activation_fn=activation_fn,
-                input_scale_source=None,
-                up_first=up_first,
-                norm_spec=norm_spec,
-                collective_spec=collective_spec,
-            )
-        converted_input = _apply_collective_norm_or_residual(
-            converted_input, collective_spec, norm_spec
-        )
-        if collective_spec is not None and collective_spec.mailbox._is_warmup_only():
-            return PreparedInput(
-                format="dense",
-                data=converted_input.new_empty(
-                    (*leading_shape, in_features), dtype=converted_weight.dtype
-                ),
-                logical_dtype=converted_weight.dtype,
-                leading_shape=leading_shape,
-                in_features=in_features,
-            )
-        return _prepare_dense_activation(
+        return _prepare_convrot_int8(
             converted_input,
-            converted_weight.dtype,
-            leading_shape,
-            in_features,
-            activation_fn,
-            up_first,
+            logical_dtype=converted_weight.dtype,
+            leading_shape=leading_shape,
+            in_features=in_features,
+            group_size=converted_weight.group_size,
+            activation_fn=activation_fn,
+            input_scale_source=None,
+            up_first=up_first,
+            norm_spec=norm_spec,
+            collective_spec=collective_spec,
         )
 
     converted_input = _apply_collective_norm_or_residual(
@@ -1182,12 +1144,11 @@ def prepare_input(  # noqa: PLR0913
     """Prepare ``input`` once for reuse across compatible linear, FFN, and MoE operators.
 
     Supports dense floating-point 2-D weights, ``ConvRotInt8Tensor``,
-    ``ConvRotTrellisTensor``, and ``MoEWeights``. On NVIDIA SM80+ and AMD RDNA4,
-    ``ConvRotTrellisTensor`` and aligned ConvRot Trellis ``MoEWeights`` emit the
-    exact same rotated INT8 snapshot as dynamic ``ConvRotInt8Tensor`` / ConvRot
-    INT8 ``MoEWeights`` with matching ``group_size``, enabling a single
-    preparation pass to feed sibling projections, dense FFNs, and routed MoE
-    experts.
+    ``ConvRotTrellisTensor``, and ``MoEWeights``. ``ConvRotTrellisTensor`` and
+    aligned ConvRot Trellis ``MoEWeights`` always emit the exact same rotated
+    INT8 snapshot as dynamic ``ConvRotInt8Tensor`` / ConvRot INT8 ``MoEWeights``
+    with matching ``group_size``, enabling a single preparation pass to feed
+    sibling projections, dense FFNs, and routed MoE experts.
 
     When ``residual`` and/or any ``norm_*`` option (``norm_weight``, ``norm_eps``,
     ``norm_weight_offset``, ``norm_gate``) is provided (mutually exclusive with
@@ -1461,20 +1422,7 @@ def _execute_validated_linear_prepared(
         return _execute_convrot_int8_prepared(prepared, weight, canonical_bias)
 
     if _is_convrot_trellis(weight):
-        if prepared.format == "convrot_int8":
-            assert prepared.scale is not None
-            return trellis_ops.linear(
-                prepared.data,
-                weight.bitstreams,
-                weight.block_scales,
-                weight.scale,
-                weight.row_offsets,
-                canonical_bias,
-                weight.block_size,
-                weight.group_size,
-                prepared.scale,
-                weight.dtype,
-            )
+        assert prepared.scale is not None
         return trellis_ops.linear(
             prepared.data,
             weight.bitstreams,
@@ -1484,6 +1432,8 @@ def _execute_validated_linear_prepared(
             canonical_bias,
             weight.block_size,
             weight.group_size,
+            prepared.scale,
+            weight.dtype,
         )
 
     return F.linear(prepared.data, weight, canonical_bias)
@@ -1518,12 +1468,7 @@ def _validate_prepared_int8_snapshot(
         )
 
 
-def _validate_prepared_dense_snapshot(
-    prepared: PreparedInput,
-    *,
-    weight_type_name: str,
-    reject_autograd: bool,
-) -> None:
+def _validate_prepared_dense_snapshot(prepared: PreparedInput) -> None:
     if (
         prepared.format != "dense"
         or prepared.data.dtype is not prepared.logical_dtype
@@ -1531,11 +1476,7 @@ def _validate_prepared_dense_snapshot(
         or tuple(prepared.data.shape) != (*prepared.leading_shape, prepared.in_features)
     ):
         raise ValueError(
-            f"Prepared input format {prepared.format!r} is incompatible with {weight_type_name}"
-        )
-    if reject_autograd and torch.is_grad_enabled() and prepared.data.requires_grad:
-        raise RuntimeError(
-            "Quantized linear does not support autograd; detach its inputs or use no_grad"
+            f"Prepared input format {prepared.format!r} is incompatible with dense weight"
         )
 
 
@@ -1552,29 +1493,14 @@ def _validate_prepared_compatibility(
         )
         return
     if _is_convrot_trellis(weight):
-        if prepared.format == "convrot_int8":
-            _validate_prepared_int8_snapshot(
-                prepared,
-                group_size=weight.group_size,
-                expected_scale_source=None,
-                weight_type_name="ConvRotTrellisTensor",
-            )
-            return
-        if prepared.format == "dense":
-            _validate_prepared_dense_snapshot(
-                prepared,
-                weight_type_name="ConvRotTrellisTensor",
-                reject_autograd=True,
-            )
-            return
-        raise ValueError(
-            f"Prepared input format {prepared.format!r} is incompatible with ConvRotTrellisTensor"
+        _validate_prepared_int8_snapshot(
+            prepared,
+            group_size=weight.group_size,
+            expected_scale_source=None,
+            weight_type_name="ConvRotTrellisTensor",
         )
-    _validate_prepared_dense_snapshot(
-        prepared,
-        weight_type_name="dense weight",
-        reject_autograd=False,
-    )
+        return
+    _validate_prepared_dense_snapshot(prepared)
 
 
 def linear_prepared(
@@ -1655,10 +1581,7 @@ def _normalize_projection(spec: LinearProjectionSpec) -> tuple[torch.Tensor, tor
 type _PrepDescriptor = tuple[PreparedInputFormat, torch.dtype, int, torch.Tensor | None]
 
 
-def _weight_prep_descriptor(
-    device: torch.device,
-    weight: torch.Tensor,
-) -> _PrepDescriptor:
+def _weight_prep_descriptor(weight: torch.Tensor) -> _PrepDescriptor:
     if _is_convrot_int8(weight):
         return (
             "convrot_int8",
@@ -1667,9 +1590,7 @@ def _weight_prep_descriptor(
             weight.act_per_tensor_scale,
         )
     if _is_convrot_trellis(weight):
-        if _supports_trellis_int8_linear_prep(device):
-            return ("convrot_int8", weight.dtype, weight.group_size, None)
-        return ("dense", weight.dtype, 0, None)
+        return ("convrot_int8", weight.dtype, weight.group_size, None)
     return ("dense", weight.dtype, 0, None)
 
 
@@ -1774,7 +1695,6 @@ def _validate_projection_siblings(
 
 
 def _convert_projection_specs(
-    device: torch.device,
     validated_specs: Sequence[
         tuple[
             torch.Tensor, torch.dtype, torch.Tensor | None, torch.dtype | None, int | torch.SymInt
@@ -1806,7 +1726,7 @@ def _convert_projection_specs(
             )
             else converted_bias.contiguous()
         )
-        descriptor = _weight_prep_descriptor(device, converted_weight)
+        descriptor = _weight_prep_descriptor(converted_weight)
         if not any(_descriptors_match(existing, descriptor) for existing in unique_descriptors):
             unique_descriptors.append(descriptor)
         prepared_specs.append((converted_weight, canonical_bias, in_features, descriptor))
@@ -1869,7 +1789,7 @@ def linear_projections(  # noqa: PLR0913
     Each element of ``projections`` is either a 2-D weight tensor or a
     ``(weight, bias)`` tuple. Sibling weights sharing the same preparation contract
     (including mixed ``ConvRotInt8Tensor`` and ``ConvRotTrellisTensor`` weights with
-    matching ``group_size`` on SM80+ or RDNA4) share a single input preparation call.
+    matching ``group_size``) share a single input preparation call.
 
     Optional ``residual``, ``norm_*`` (including grouped 2-D ``norm_weight: [G, H]``),
     and ``mailbox`` / ``collective_timeout_ns``
@@ -1947,13 +1867,9 @@ def linear_projections(  # noqa: PLR0913
                 "Quantized linear projections require a supported CUDA or ROCm GPU, "
                 f"got {validated_input.device}"
             )
-        if (
-            validated_input.device.type == "cuda"
-            and (
-                torch.compiler.is_compiling()
-                or not (isinstance(validated_input, FakeTensor) or _is_fake_tensor(validated_input))
-            )
-            and any(_is_convrot_int8(weight) for weight, _ in normalized)
+        if validated_input.device.type == "cuda" and (
+            torch.compiler.is_compiling()
+            or not (isinstance(validated_input, FakeTensor) or _is_fake_tensor(validated_input))
         ):
             int8_backend.require_linear_backend(validated_input)
     if not normalized:
@@ -1978,7 +1894,7 @@ def linear_projections(  # noqa: PLR0913
 
     warmup_only = collective_spec is not None and collective_spec.mailbox._is_warmup_only()
     prepared_specs, num_unique_descriptors = _convert_projection_specs(
-        converted_input.device, validated_specs, warmup_only=warmup_only
+        validated_specs, warmup_only=warmup_only
     )
     if warmup_only:
         assert collective_spec is not None

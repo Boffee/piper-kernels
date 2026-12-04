@@ -370,7 +370,7 @@ class ConvRotTrellisTensor(QuantizedWeight):  # pyright: ignore[reportIncompatib
         ``act_per_tensor_scale`` is static-INT8 activation calibration metadata
         preserved across storage transport, sharding, and transcoding into
         :class:`~piper_kernels.weights.ConvRotInt8Tensor` (direct
-        ``F.linear`` continues to run A16 / dynamic W8A8).
+        ``F.linear`` continues to run dynamic W8A8).
         """
         if scale.layout is not torch.strided:
             raise ValueError("ConvRot Trellis weight storage must use strided layout")

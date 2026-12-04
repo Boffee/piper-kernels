@@ -19,7 +19,6 @@ from piper_kernels._input_activations import (
     validate_up_first,
 )
 from piper_kernels._residual import ResidualAdd, apply_residual_add, validate_residual_add
-from piper_kernels._triton import runtime as triton_runtime
 from piper_kernels.ops._linear._ops import (
     PreparedInput,
     _validate_prepared_compatibility,
@@ -1049,19 +1048,17 @@ def _validate_quantized_ffn_device(
     if input.device.type not in ("cuda", "meta"):
         raise ValueError(f"Quantized FFN requires a supported CUDA or ROCm GPU, got {input.device}")
     is_compiling = torch.compiler.is_compiling()
-    if input.device.type == "cuda" and (
-        is_compiling or (not isinstance(input, FakeTensor) and detect_fake_mode() is None)
+    if (
+        input.device.type == "cuda"
+        and (is_compiling or (not isinstance(input, FakeTensor) and detect_fake_mode() is None))
+        and (
+            _is_convrot_int8(gate_up_weight)
+            or _is_convrot_int8(down_weight)
+            or _is_convrot_trellis(gate_up_weight)
+            or _is_convrot_trellis(down_weight)
+        )
     ):
-        if _is_convrot_int8(gate_up_weight) or _is_convrot_int8(down_weight):
-            int8_backend.require_linear_backend(input)
-        if (
-            not is_compiling
-            and (_is_convrot_trellis(gate_up_weight) or _is_convrot_trellis(down_weight))
-            and not triton_runtime.supports_device(input.device)
-        ):
-            raise ValueError(
-                f"ConvRot Trellis FFN requires a supported CUDA or ROCm GPU, got {input.device}"
-            )
+        int8_backend.require_linear_backend(input)
 
 
 def _validate_ffn(  # noqa: PLR0913
