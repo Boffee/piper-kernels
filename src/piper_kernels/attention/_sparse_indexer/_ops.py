@@ -117,6 +117,7 @@ def _validate_topk_inputs(  # noqa: PLR0912, PLR0913, PLR0915, PLR0917
     query_offset_scalar: int,
     num_key_blocks: torch.Tensor | None,
     return_open_tail: bool,
+    key_scales: torch.Tensor | None,
     *,
     check_target: bool,
 ) -> float:
@@ -144,15 +145,34 @@ def _validate_topk_inputs(  # noqa: PLR0912, PLR0913, PLR0915, PLR0917
 
     if key.ndim != 3:
         raise ValueError(f"key must have shape [batch, k_blocks, d_idx], got {tuple(key.shape)}")
-    if key.device != device or key.dtype is not query.dtype:
-        raise ValueError(
-            f"key must match query device ({device}) and dtype ({query.dtype}), "
-            f"got {key.device}, {key.dtype}"
-        )
+    if key.device != device:
+        raise ValueError(f"key must match query device ({device}), got {key.device}")
     if key.shape[0] != batch or key.shape[2] != d_idx:
         raise ValueError(
             f"key shape {tuple(key.shape)} must match query batch ({batch}) and d_idx ({d_idx})"
         )
+    if key.dtype is torch.int8:
+        if key_scales is None:
+            raise ValueError("key_scales is required when key has dtype int8")
+        _require_strided_tensor(key_scales, name="key_scales")
+        if key_scales.device != device:
+            raise ValueError(f"key_scales must be on {device}, got {key_scales.device}")
+        if key_scales.dtype is not torch.float32:
+            raise ValueError(f"key_scales must have dtype float32, got {key_scales.dtype}")
+        expected_scales = (batch, key.shape[1])
+        if tuple(key_scales.shape) != expected_scales:
+            raise ValueError(
+                f"key_scales must have shape {expected_scales}, got {tuple(key_scales.shape)}"
+            )
+        _check_last_dim_contiguous(key_scales, name="key_scales")
+    else:
+        if key.dtype is not query.dtype:
+            raise ValueError(
+                f"key must match query device ({device}) and dtype ({query.dtype}), "
+                f"got {key.device}, {key.dtype}"
+            )
+        if key_scales is not None:
+            raise ValueError("key_scales is only valid when key has dtype int8")
     _check_last_dim_contiguous(key, name="key")
 
     if head_weights is not None:
@@ -229,9 +249,12 @@ def _sparse_indexer_topk_op(  # noqa: PLR0913, PLR0917 - PyTorch custom_op schem
     query_offset_scalar: int = 0,
     num_key_blocks: torch.Tensor | None = None,
     return_open_tail: bool = False,
+    key_scales: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     non_null = tuple(
-        t for t in (query, key, head_weights, query_offsets, num_key_blocks) if t is not None
+        t
+        for t in (query, key, head_weights, query_offsets, num_key_blocks, key_scales)
+        if t is not None
     )
     tensor_ids = tuple(id(t) for t in non_null)
     cached = _VALIDATED_TOPK.get()
@@ -259,6 +282,7 @@ def _sparse_indexer_topk_op(  # noqa: PLR0913, PLR0917 - PyTorch custom_op schem
             query_offset_scalar,
             num_key_blocks,
             return_open_tail,
+            key_scales,
             check_target=target_checked,
         )
 
@@ -289,6 +313,7 @@ def _sparse_indexer_topk_op(  # noqa: PLR0913, PLR0917 - PyTorch custom_op schem
         query_offset_scalar=query_offset_scalar,
         num_key_blocks=num_key_blocks,
         return_open_tail=return_open_tail,
+        key_scales=key_scales,
     )
 
 
@@ -307,9 +332,12 @@ def _sparse_indexer_topk_fake(  # noqa: PLR0913, PLR0917
     query_offset_scalar: int = 0,
     num_key_blocks: torch.Tensor | None = None,
     return_open_tail: bool = False,
+    key_scales: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     non_null = tuple(
-        t for t in (query, key, head_weights, query_offsets, num_key_blocks) if t is not None
+        t
+        for t in (query, key, head_weights, query_offsets, num_key_blocks, key_scales)
+        if t is not None
     )
     _reject_autograd(*non_null, operator="sparse_indexer_topk")
     _validate_topk_inputs(
@@ -326,6 +354,7 @@ def _sparse_indexer_topk_fake(  # noqa: PLR0913, PLR0917
         query_offset_scalar,
         num_key_blocks,
         return_open_tail,
+        key_scales,
         check_target=False,
     )
     batch, seq_q = query.shape[0], query.shape[1]
@@ -353,9 +382,12 @@ def _sparse_indexer_topk_autograd(  # noqa: PLR0913, PLR0917
     query_offset_scalar: int = 0,
     num_key_blocks: torch.Tensor | None = None,
     return_open_tail: bool = False,
+    key_scales: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     non_null = tuple(
-        t for t in (query, key, head_weights, query_offsets, num_key_blocks) if t is not None
+        t
+        for t in (query, key, head_weights, query_offsets, num_key_blocks, key_scales)
+        if t is not None
     )
     tensor_ids = tuple(id(t) for t in non_null)
     cached = _VALIDATED_TOPK.get()
@@ -375,6 +407,7 @@ def _sparse_indexer_topk_autograd(  # noqa: PLR0913, PLR0917
                 query_offset_scalar,
                 num_key_blocks,
                 return_open_tail,
+                key_scales,
             )
     _reject_autograd(*non_null, operator="sparse_indexer_topk")
     token = _TOPK_AUTOGRAD_CHECKED.set(tensor_ids)
@@ -394,6 +427,7 @@ def _sparse_indexer_topk_autograd(  # noqa: PLR0913, PLR0917
                 query_offset_scalar,
                 num_key_blocks,
                 return_open_tail,
+                key_scales,
             )
     finally:
         _TOPK_AUTOGRAD_CHECKED.reset(token)
@@ -418,6 +452,7 @@ def sparse_indexer_topk(
     query_offset: int | torch.Tensor | None = None,
     num_key_blocks: torch.Tensor | None = None,
     return_open_tail: Literal[False] = False,
+    key_scales: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]: ...
 
 
@@ -436,6 +471,7 @@ def sparse_indexer_topk(
     query_offset: int | torch.Tensor | None = None,
     num_key_blocks: torch.Tensor | None = None,
     return_open_tail: Literal[True],
+    key_scales: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]: ...
 
 
@@ -453,6 +489,7 @@ def sparse_indexer_topk(  # noqa: PLR0913
     query_offset: int | torch.Tensor | None = None,
     num_key_blocks: torch.Tensor | None = None,
     return_open_tail: bool = False,
+    key_scales: torch.Tensor | None = None,
 ) -> (
     tuple[torch.Tensor, torch.Tensor]
     | tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
@@ -468,7 +505,8 @@ def sparse_indexer_topk(  # noqa: PLR0913
         query: Indexer queries of shape ``[batch, seq_q, h_idx, d_idx]`` in ``float16``,
             ``bfloat16``, or ``float32`` with contiguous last dimension (``1 <= d_idx <= 256``).
         key: Pooled indexer keys of shape ``[batch, k_blocks, d_idx]`` matching ``query``
-            device and dtype with contiguous last dimension.
+            device with contiguous last dimension, either matching ``query.dtype`` or in
+            symmetric per-block ``int8`` paired with ``key_scales``.
         top_k: Nonnegative block selection budget per query row.
         head_weights: Optional per-query, per-head weights of shape ``[batch, seq_q, h_idx]``
             in ``float16``, ``bfloat16``, or ``float32`` (may be signed, e.g. DeepSeek DSA).
@@ -488,6 +526,8 @@ def sparse_indexer_topk(  # noqa: PLR0913
         return_open_tail: When ``True``, also returns ``(tail_starts, tail_lengths)`` of shape
             ``[batch, seq_q]`` (``int32``) describing each query's always-attended open-group
             token range (``0..k_group - 1`` tokens strictly disjoint from selected block IDs).
+        key_scales: Required ``[batch, k_blocks]`` nonnegative finite ``float32`` per-block
+            dequantization scales when ``key.dtype is torch.int8`` (must be ``None`` otherwise).
 
     Returns:
         ``(block_ids, block_counts)`` when ``return_open_tail=False``, or
@@ -515,7 +555,9 @@ def sparse_indexer_topk(  # noqa: PLR0913
         )
 
     non_null = tuple(
-        t for t in (query, key, head_weights, query_offsets, num_key_blocks) if t is not None
+        t
+        for t in (query, key, head_weights, query_offsets, num_key_blocks, key_scales)
+        if t is not None
     )
     resolved_scale: float | None = None
     if not _is_fake_or_compiling(non_null):
@@ -534,6 +576,7 @@ def sparse_indexer_topk(  # noqa: PLR0913
             query_offset_scalar,
             num_key_blocks,
             return_open_tail,
+            key_scales,
             check_target=True,
         )
 
@@ -552,6 +595,7 @@ def sparse_indexer_topk(  # noqa: PLR0913
             query_offset_scalar,
             num_key_blocks,
             return_open_tail,
+            key_scales,
         )
     if return_open_tail:
         return ids, counts, tail_starts, tail_lens
@@ -646,7 +690,20 @@ def update_sparse_indexer_keys_(  # noqa: PLR0912, PLR0915
         raise ValueError(
             f"raw_keys must have shape [batch, seq_len, head_dim], got {tuple(raw_keys.shape)}"
         )
-    if raw_keys.device != device or raw_keys.dtype is not cache.dtype:
+    if raw_keys.device != device:
+        raise ValueError(f"raw_keys must match cache device ({device}), got {raw_keys.device}")
+    if cache.dtype is torch.int8:
+        if raw_keys.dtype not in _SUPPORTED_KEY_DTYPES:
+            raise ValueError(
+                "raw_keys must have dtype float16, bfloat16, or float32 when cache.dtype is "
+                f"int8, got {raw_keys.dtype}"
+            )
+        if cache.tail_keys is not None and raw_keys.dtype is not cache.tail_keys.dtype:
+            raise ValueError(
+                f"raw_keys dtype ({raw_keys.dtype}) must match cache.tail_keys dtype "
+                f"({cache.tail_keys.dtype})"
+            )
+    elif raw_keys.dtype is not cache.dtype:
         raise ValueError(
             f"raw_keys must match cache device ({device}) and dtype ({cache.dtype}), "
             f"got {raw_keys.device}, {raw_keys.dtype}"
@@ -720,6 +777,7 @@ def update_sparse_indexer_keys_(  # noqa: PLR0912, PLR0915
     all_tensors = (
         raw_keys,
         cache.pooled_keys,
+        cache.key_scales,
         cache.num_tokens,
         cache.tail_keys,
         cache.tail_cos,
@@ -732,6 +790,8 @@ def update_sparse_indexer_keys_(  # noqa: PLR0912, PLR0915
     _reject_autograd(*all_tensors, operator="update_sparse_indexer_keys_")
 
     mutated: list[tuple[str, torch.Tensor]] = [("cache.pooled_keys", cache.pooled_keys)]
+    if cache.key_scales is not None:
+        mutated.append(("cache.key_scales", cache.key_scales))
     if commit:
         mutated.append(("cache.num_tokens", cache.num_tokens))
         if cache.tail_keys is not None:
@@ -775,6 +835,7 @@ def update_sparse_indexer_keys_(  # noqa: PLR0912, PLR0915
         tail_keys=cache.tail_keys,
         tail_cos=cache.tail_cos,
         tail_sin=cache.tail_sin,
+        key_scales=cache.key_scales,
         cos=cos,
         sin=sin,
         norm_weight=norm_weight,

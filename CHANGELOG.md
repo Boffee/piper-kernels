@@ -22,6 +22,15 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
   zero-spill compilation (`cuda` `sm75`/`sm80`/`sm89`/`sm120`, `hip` `gfx942`/`gfx1201`);
   live NVIDIA CUDA and Windows remain unexercised locally.
 
+- `piper_kernels.attention`: optimized `sparse_indexer_topk` for AMD ROCm / RDNA4 and added
+  opt-in symmetric per-block `int8` pooled indexer keys (`SparseIndexerKeyCache`
+  `dtype=torch.int8` / `tail_dtype` / `key_scales`, fused INT8 quantization in
+  `update_sparse_indexer_keys_`, and `key_scales` on `sparse_indexer_topk` with zero new
+  `custom_op`s). Added `_amd/policy.py` with L2-friendly swapped-grid score scheduling,
+  10-bit parallel histogram + 128-bit aligned radix top-k, and zero-spill INT8 W8A8 scoring
+  (`v_wmma_i32_16x16x16_iu8` on AMD RDNA4, `s8.s8` MMA on NVIDIA `sm80`/`sm89`/`sm120`),
+  halving pooled indexer VRAM and accelerating 64K–1M decode, MTP, and prefill on RX 9070 XT.
+
 - `piper_kernels.attention`: added block-pooled sparse indexer scoring, deterministic
   `topk_per_row`, and persistent key compression (`SparseIndexerKeyCache`,
   `update_sparse_indexer_keys_`, `sparse_indexer_topk`) covering Qwen4 QSA (`k_group=4`,

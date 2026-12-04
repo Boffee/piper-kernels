@@ -36,6 +36,7 @@ def select_score_schedule(
     h_idx: int,
     d_idx: int,
     dtype: torch.dtype,
+    key_dtype: torch.dtype | None = None,
 ) -> SparseIndexerScoreSchedule:
     """Resolve zero-spill SM80+ score tiling, pipelining, and L2-friendly grid order.
 
@@ -45,8 +46,14 @@ def select_score_schedule(
     """
     block_q, block_h = resolve_qh_tiling(q_chunk, h_idx)
     single_h_chunk = h_idx <= block_h
-    is_fp32 = dtype is torch.float32
-    block_d = 32 if d_idx >= 32 else max(16, next_power_of_2(d_idx))
+    is_int8 = key_dtype is torch.int8
+    is_fp32 = not is_int8 and dtype is torch.float32
+    if is_int8:
+        # INT8 MMA (m16n8k32) on SM80/89/120 requires BLOCK_D >= 32 and stays zero-spill
+        # across all Q/H/D tiles with BLOCK_D=64 (32 when d_idx < 64).
+        block_d = 64 if d_idx >= 64 else 32
+    else:
+        block_d = 32 if d_idx >= 32 else max(16, next_power_of_2(d_idx))
 
     if is_fp32 or not single_h_chunk:
         # FP32 and multi-H reduction (which keeps row_score live across the h0 loop)

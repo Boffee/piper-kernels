@@ -13,18 +13,20 @@ import triton
 from piper_kernels._triton.runtime import device_context
 from piper_kernels._triton.targets import AcceleratorTarget
 
+from ._amd import policy as _amd_policy
 from ._nvidia import policy as _nvidia_policy
 from .kernels import (
-    _HIST_11BIT_STRIDE,
     _compress_and_update_small_kernel,
     _compress_blocks_parallel_kernel,
     _finalize_tail_and_counts_kernel,
+    _sparse_indexer_quantize_q_int8_kernel,
     _sparse_indexer_radix_1cta_kernel,
     _sparse_indexer_radix_filter_kernel,
     _sparse_indexer_radix_finalize_kernel,
     _sparse_indexer_radix_hist_kernel,
     _sparse_indexer_score_kernel,
     _sparse_indexer_short_fill_kernel,
+    hist_workspace_stride,
 )
 from .policy import (
     next_power_of_2,
@@ -61,6 +63,7 @@ def sparse_indexer_topk_triton(  # noqa: PLR0912, PLR0913, PLR0915
     query_offset_scalar: int,
     num_key_blocks: torch.Tensor | None,
     return_open_tail: bool,
+    key_scales: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Launch fused ReLU-sum scoring + deterministic radix ``topk_per_row`` on GPU."""
     batch, seq_q, h_idx, d_idx = query.shape
@@ -121,6 +124,8 @@ def sparse_indexer_topk_triton(  # noqa: PLR0912, PLR0913, PLR0915
     dev_idx = 0 if device.index is None else int(device.index)
     target = _device_target(dev_idx)
     use_nvidia_policy = _nvidia_policy.supports_target(target)
+    use_amd_policy = _amd_policy.supports_target(target)
+    is_int8_keys = key.dtype is torch.int8
     if use_nvidia_policy:
         score_sched = _nvidia_policy.select_score_schedule(
             target,
@@ -129,9 +134,22 @@ def sparse_indexer_topk_triton(  # noqa: PLR0912, PLR0913, PLR0915
             h_idx=h_idx,
             d_idx=d_idx,
             dtype=query.dtype,
+            key_dtype=key.dtype,
+        )
+    elif use_amd_policy:
+        score_sched = _amd_policy.select_score_schedule(
+            target,
+            q_chunk=q_chunk_size,
+            k_blocks=k_blocks,
+            h_idx=h_idx,
+            d_idx=d_idx,
+            dtype=query.dtype,
+            key_dtype=key.dtype,
         )
     else:
-        score_sched = select_portable_score_schedule(q_chunk_size, h_idx, d_idx, query.dtype)
+        score_sched = select_portable_score_schedule(
+            q_chunk_size, h_idx, d_idx, query.dtype, key_dtype=key.dtype
+        )
 
     block_q = score_sched.block_q
     block_h = score_sched.block_h
@@ -158,6 +176,14 @@ def sparse_indexer_topk_triton(  # noqa: PLR0912, PLR0913, PLR0915
             top_k=top_k,
             num_sms=_device_sm_count(dev_idx),
         )
+    elif use_amd_policy:
+        radix_sched = _amd_policy.select_radix_schedule(
+            target,
+            max_chunk_rows=max_chunk_rows,
+            k_blocks=k_blocks,
+            top_k=top_k,
+            num_cus=_device_sm_count(dev_idx),
+        )
     else:
         radix_sched = select_portable_radix_schedule(max_chunk_rows, k_blocks, top_k)
 
@@ -166,7 +192,9 @@ def sparse_indexer_topk_triton(  # noqa: PLR0912, PLR0913, PLR0915
     cand_ids: torch.Tensor | None = None
     if radix_sched.use_parallel_hist:
         hist_buf = torch.zeros(
-            (max_chunk_rows, _HIST_11BIT_STRIDE), dtype=torch.int32, device=device
+            (max_chunk_rows, hist_workspace_stride(radix_sched.hist_bits)),
+            dtype=torch.int32,
+            device=device,
         )
         cand_u = torch.empty(
             (max_chunk_rows, radix_sched.cand_cap), dtype=torch.uint32, device=device
@@ -177,7 +205,45 @@ def sparse_indexer_topk_triton(  # noqa: PLR0912, PLR0913, PLR0915
 
     top_k_pad = max(16, next_power_of_2(top_k))
 
+    score_q = query
+    score_w = w_buf
+    score_swb, score_swq, score_swh = stride_wb, stride_wq, stride_wh
+    score_has_weights = has_weights
+    k_sc_buf = key_scales if key_scales is not None else query
+    stride_ksb = key_scales.stride(0) if key_scales is not None else 0
+    if is_int8_keys:
+        score_q = torch.empty((batch, seq_q, h_idx, d_idx), dtype=torch.int8, device=device)
+        score_w = torch.empty((batch, seq_q, h_idx), dtype=torch.float32, device=device)
+        score_swb, score_swq, score_swh = score_w.stride(0), score_w.stride(1), score_w.stride(2)
+        score_has_weights = True
+
     with device_context(device):
+        if is_int8_keys:
+            q_quant_bd = max(16, next_power_of_2(d_idx))
+            _sparse_indexer_quantize_q_int8_kernel[(seq_q * h_idx, batch)](
+                query,
+                w_buf,
+                score_q,
+                score_w,
+                query.stride(0),
+                query.stride(1),
+                query.stride(2),
+                stride_wb,
+                stride_wq,
+                stride_wh,
+                score_q.stride(0),
+                score_q.stride(1),
+                score_q.stride(2),
+                score_w.stride(0),
+                score_w.stride(1),
+                h_idx,
+                d_idx,
+                scale,
+                HAS_WEIGHTS=has_weights,
+                BLOCK_D=q_quant_bd,
+                num_warps=4,
+            )
+
         for q_start in range(0, seq_q, q_chunk_size):
             cur_q = min(q_chunk_size, seq_q - q_start)
             cur_rows = batch * cur_q
@@ -190,20 +256,22 @@ def sparse_indexer_topk_triton(  # noqa: PLR0912, PLR0913, PLR0915
                 else (num_k_tiles, num_q_tiles, batch)
             )
             _sparse_indexer_score_kernel[score_grid](
-                query,
+                score_q,
                 key,
-                w_buf,
+                k_sc_buf,
+                score_w,
                 q_off_buf,
                 nkb_buf,
                 u_buf,
-                query.stride(0),
-                query.stride(1),
-                query.stride(2),
+                score_q.stride(0),
+                score_q.stride(1),
+                score_q.stride(2),
                 key.stride(0),
                 key.stride(1),
-                stride_wb,
-                stride_wq,
-                stride_wh,
+                stride_ksb,
+                score_swb,
+                score_swq,
+                score_swh,
                 u_buf.stride(0),
                 u_buf.stride(1),
                 q_start,
@@ -217,7 +285,8 @@ def sparse_indexer_topk_triton(  # noqa: PLR0912, PLR0913, PLR0915
                 window_left,
                 eff_right,
                 scale,
-                HAS_WEIGHTS=has_weights,
+                IS_INT8=is_int8_keys,
+                HAS_WEIGHTS=score_has_weights,
                 HAS_Q_OFFSETS=has_q_off,
                 HAS_NUM_KEY_BLOCKS=has_nkb,
                 USE_IEEE_DOT=use_ieee_dot,
@@ -257,6 +326,7 @@ def sparse_indexer_topk_triton(  # noqa: PLR0912, PLR0913, PLR0915
                     eff_right,
                     HAS_Q_OFFSETS=has_q_off,
                     HAS_NUM_KEY_BLOCKS=has_nkb,
+                    HIST_BITS=radix_sched.hist_bits,
                     BLOCK_N=radix_sched.block_n,
                     num_warps=radix_sched.hist_warps,
                 )
@@ -283,6 +353,7 @@ def sparse_indexer_topk_triton(  # noqa: PLR0912, PLR0913, PLR0915
                     eff_right,
                     HAS_Q_OFFSETS=has_q_off,
                     HAS_NUM_KEY_BLOCKS=has_nkb,
+                    HIST_BITS=radix_sched.hist_bits,
                     BLOCK_N=radix_sched.block_n,
                     num_warps=radix_sched.filter_warps,
                 )
@@ -317,6 +388,7 @@ def sparse_indexer_topk_triton(  # noqa: PLR0912, PLR0913, PLR0915
                     HAS_Q_OFFSETS=has_q_off,
                     HAS_NUM_KEY_BLOCKS=has_nkb,
                     STORE_OPEN_TAIL=return_open_tail,
+                    HIST_BITS=radix_sched.hist_bits,
                     BLOCK_N=radix_sched.finalize_block_n,
                     TOP_K_PAD=top_k_pad,
                     num_warps=radix_sched.finalize_warps,
@@ -364,6 +436,7 @@ def update_sparse_indexer_keys_triton_(  # noqa: PLR0913
     tail_keys: torch.Tensor | None,
     tail_cos: torch.Tensor | None,
     tail_sin: torch.Tensor | None,
+    key_scales: torch.Tensor | None,
     cos: torch.Tensor | None,
     sin: torch.Tensor | None,
     norm_weight: torch.Tensor | None,
@@ -385,6 +458,7 @@ def update_sparse_indexer_keys_triton_(  # noqa: PLR0913
     has_norm = norm_weight is not None
     has_rope = cos is not None and sin is not None
     has_valid = valid_tokens is not None
+    is_int8 = pooled_keys.dtype is torch.int8
 
     d_rope = int(cos.shape[-1]) if has_rope and cos is not None else 0
     has_pass = has_rope and d_rope < d_idx
@@ -395,6 +469,8 @@ def update_sparse_indexer_keys_triton_(  # noqa: PLR0913
     tk_buf = tail_keys if has_tail and tail_keys is not None else raw_keys
     stride_tkb = tail_keys.stride(0) if has_tail and tail_keys is not None else 0
     stride_tks = tail_keys.stride(1) if has_tail and tail_keys is not None else 0
+    ks_buf = key_scales if is_int8 and key_scales is not None else raw_keys
+    stride_ksb = key_scales.stride(0) if is_int8 and key_scales is not None else 0
 
     c_buf = cos if has_rope and cos is not None else raw_keys
     s_buf = sin if has_rope and sin is not None else raw_keys
@@ -418,6 +494,7 @@ def update_sparse_indexer_keys_triton_(  # noqa: PLR0913
                 raw_keys,
                 tk_buf,
                 pooled_keys,
+                ks_buf,
                 c_buf,
                 s_buf,
                 tc_buf,
@@ -432,6 +509,7 @@ def update_sparse_indexer_keys_triton_(  # noqa: PLR0913
                 stride_tks,
                 pooled_keys.stride(0),
                 pooled_keys.stride(1),
+                stride_ksb,
                 stride_cb,
                 stride_cs,
                 stride_sb,
@@ -451,6 +529,7 @@ def update_sparse_indexer_keys_triton_(  # noqa: PLR0913
                 HAS_PASS=has_pass,
                 HAS_VALID_TOKENS=has_valid,
                 COMMIT=commit,
+                QUANTIZE_INT8=is_int8,
                 BLOCK_D=block_d,
                 HALF_ROPE_PAD=half_rope_pad,
                 PASS_PAD=pass_pad,
@@ -463,6 +542,7 @@ def update_sparse_indexer_keys_triton_(  # noqa: PLR0913
                 raw_keys,
                 tk_buf,
                 pooled_keys,
+                ks_buf,
                 c_buf,
                 s_buf,
                 tc_buf,
@@ -476,6 +556,7 @@ def update_sparse_indexer_keys_triton_(  # noqa: PLR0913
                 stride_tks,
                 pooled_keys.stride(0),
                 pooled_keys.stride(1),
+                stride_ksb,
                 stride_cb,
                 stride_cs,
                 stride_sb,
@@ -494,6 +575,7 @@ def update_sparse_indexer_keys_triton_(  # noqa: PLR0913
                 HAS_ROPE=has_rope,
                 HAS_PASS=has_pass,
                 HAS_VALID_TOKENS=has_valid,
+                QUANTIZE_INT8=is_int8,
                 BLOCK_D=block_d,
                 HALF_ROPE_PAD=half_rope_pad,
                 PASS_PAD=pass_pad,

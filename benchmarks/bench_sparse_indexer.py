@@ -64,10 +64,18 @@ def _naive_pytorch_topk(
     return scores.topk(min(top_k, k.shape[1]), dim=-1).indices
 
 
-def _bench_indexer_suite(dtype: torch.dtype, *, cudagraph: bool = False) -> None:
+def _bench_indexer_suite(
+    dtype: torch.dtype, *, key_dtype: torch.dtype | None = None, cudagraph: bool = False
+) -> None:
     dev = torch.device("cuda:0")
+    resolved_key_dtype = dtype if key_dtype is None else key_dtype
     mode = "cudagraph" if cudagraph else "eager"
-    print(f"\n=== sparse_indexer_topk ({dtype}, {mode}, {torch.cuda.get_device_name(dev)}) ===")
+    dtype_label = (
+        f"q={dtype}, k={resolved_key_dtype}" if resolved_key_dtype != dtype else f"{dtype}"
+    )
+    print(
+        f"\n=== sparse_indexer_topk ({dtype_label}, {mode}, {torch.cuda.get_device_name(dev)}) ==="
+    )
     header = (
         f"{'Workload':42s} {'Q':>5s} {'K_blk':>7s} "
         f"{'Triton us':>10s} {'Naive us':>10s} {'Speedup':>8s}"
@@ -106,21 +114,33 @@ def _bench_indexer_suite(dtype: torch.dtype, *, cudagraph: bool = False) -> None
     for label, h_idx, d_idx, k_group, top_k, weighted, ctx_tok, seq_q in cases:
         k_blocks = ctx_tok // k_group
         q = torch.randn((1, seq_q, h_idx, d_idx), device=dev, dtype=dtype)
-        k = torch.randn((1, k_blocks, d_idx), device=dev, dtype=dtype)
+        if resolved_key_dtype is torch.int8:
+            k_raw = torch.randn((1, k_blocks, d_idx), device=dev, dtype=torch.float32)
+            k_scales: torch.Tensor | None = k_raw.abs().amax(dim=-1).clamp_min(1e-6) / 127.0
+            k = (k_raw / k_scales.unsqueeze(-1)).round().clamp(-127, 127).to(torch.int8)
+            k_naive = k.to(torch.float32) * k_scales.unsqueeze(-1)
+            del k_raw
+        else:
+            k = torch.randn((1, k_blocks, d_idx), device=dev, dtype=resolved_key_dtype)
+            k_scales = None
+            k_naive = k
         w = torch.randn((1, seq_q, h_idx), device=dev, dtype=torch.float32) if weighted else None
         q_off = ctx_tok - seq_q
         scale = d_idx**-0.5
 
         with torch.inference_mode():
             triton_us = _bench_us(
-                lambda q_=q, k_=k, tk_=top_k, w_=w, kg_=k_group, qo_=q_off: sparse_indexer_topk(
-                    q_,
-                    k_,
-                    tk_,
-                    head_weights=w_,
-                    k_group=kg_,
-                    is_causal=True,
-                    query_offset=qo_,
+                lambda q_=q, k_=k, ks_=k_scales, tk_=top_k, w_=w, kg_=k_group, qo_=q_off: (
+                    sparse_indexer_topk(
+                        q_,
+                        k_,
+                        tk_,
+                        head_weights=w_,
+                        k_group=kg_,
+                        is_causal=True,
+                        query_offset=qo_,
+                        key_scales=ks_,
+                    )
                 ),
                 warmup=5,
                 iters=20 if seq_q <= 4 else 10,
@@ -131,7 +151,7 @@ def _bench_indexer_suite(dtype: torch.dtype, *, cudagraph: bool = False) -> None
             naive_bytes = seq_q * h_idx * k_blocks * 4
             if naive_bytes <= 1024 * 1024 * 1024:
                 naive_us = _bench_us(
-                    lambda q_=q, k_=k, tk_=top_k, w_=w, sc_=scale: _naive_pytorch_topk(
+                    lambda q_=q, k_=k_naive, tk_=top_k, w_=w, sc_=scale: _naive_pytorch_topk(
                         q_, k_, tk_, head_weights=w_, scale=sc_
                     ),
                     warmup=3,
@@ -147,11 +167,19 @@ def _bench_indexer_suite(dtype: torch.dtype, *, cudagraph: bool = False) -> None
         print(f"{label:42s} {seq_q:5d} {k_blocks:7d} {triton_us:10.1f} {naive_str} {spd_str}")
 
 
-def _bench_key_compression(dtype: torch.dtype, *, cudagraph: bool = False) -> None:
+def _bench_key_compression(
+    dtype: torch.dtype, *, cache_dtype: torch.dtype | None = None, cudagraph: bool = False
+) -> None:
     dev = torch.device("cuda:0")
+    resolved_cache_dtype = dtype if cache_dtype is None else cache_dtype
     mode = "cudagraph" if cudagraph else "eager"
+    dtype_label = (
+        f"raw={dtype}, cache={resolved_cache_dtype}"
+        if resolved_cache_dtype != dtype
+        else f"{dtype}"
+    )
     print(
-        f"\n=== update_sparse_indexer_keys_ ({dtype}, {mode}, "
+        f"\n=== update_sparse_indexer_keys_ ({dtype_label}, {mode}, "
         "k_group=4, pool->norm->group-start RoPE) ==="
     )
     print(f"{'Workload':42s} {'S':>6s} {'D':>4s} {'Triton us':>10s}")
@@ -166,7 +194,14 @@ def _bench_key_compression(dtype: torch.dtype, *, cudagraph: bool = False) -> No
     ):
         max_blocks = max(64, (seq_len // 4) + 16)
         cache = SparseIndexerKeyCache.empty(
-            1, max_blocks, d_idx, k_group=4, rope_dim=rope_dim, dtype=dtype, device=dev
+            1,
+            max_blocks,
+            d_idx,
+            k_group=4,
+            rope_dim=rope_dim,
+            dtype=resolved_cache_dtype,
+            tail_dtype=dtype,
+            device=dev,
         )
         raw = torch.randn((1, seq_len, d_idx), device=dev, dtype=dtype)
         cos = torch.randn((1, seq_len, rope_dim), device=dev, dtype=dtype)
@@ -192,17 +227,21 @@ def _bench_key_compression(dtype: torch.dtype, *, cudagraph: bool = False) -> No
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--dtype", choices=("bf16", "fp16", "fp32"), default="bf16")
+    parser.add_argument("--dtype", choices=("bf16", "fp16", "fp32", "int8"), default="bf16")
     parser.add_argument(
         "--cudagraph",
         action="store_true",
         help="Time replayed CUDA Graphs instead of eager host launches.",
     )
     args = parser.parse_args()
-    dtype_map = {"bf16": torch.bfloat16, "fp16": torch.float16, "fp32": torch.float32}
-    dtype = dtype_map[args.dtype]
-    _bench_indexer_suite(dtype, cudagraph=args.cudagraph)
-    _bench_key_compression(dtype, cudagraph=args.cudagraph)
+    if args.dtype == "int8":
+        _bench_indexer_suite(torch.bfloat16, key_dtype=torch.int8, cudagraph=args.cudagraph)
+        _bench_key_compression(torch.bfloat16, cache_dtype=torch.int8, cudagraph=args.cudagraph)
+    else:
+        dtype_map = {"bf16": torch.bfloat16, "fp16": torch.float16, "fp32": torch.float32}
+        dtype = dtype_map[args.dtype]
+        _bench_indexer_suite(dtype, cudagraph=args.cudagraph)
+        _bench_key_compression(dtype, cudagraph=args.cudagraph)
 
 
 if __name__ == "__main__":
