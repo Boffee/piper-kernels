@@ -152,16 +152,25 @@ pairs run through the GPU prepared-linear path with optional `chunk_rows` chunki
 Plain dense `torch.Tensor` weights run standard PyTorch `F.linear` on CPU, GPU, or `meta`
 (with full autograd when `out=None`).
 
-## Run a quantized MoE FFN
+## Run an unquantized or quantized MoE FFN
 
 `piper_kernels.ops.moe_ffn` (also re-exported as `piper_kernels.moe_ffn`) with `piper_kernels.ops.MoEWeights` provides offload-first single-token (`M = 1`), small-batch, and prefill
-(`M > 1`) execution across expert-major quantized slabs stored as `[num_slots, ...]`:
-ConvRot INT8 W8A8 (`"convrot_int8"`) and ConvRot Trellis (`"convrot_trellis"`). Each
-slot-major tensor (`gate_up_qdata`, `gate_up_scale`, `down_qdata`, `down_scale`, plus
-ConvRot Trellis `block_scales` and `row_offsets`) may be either contiguous or an
-outer-strided slab view with contiguous inner dimensions and `stride(0) >= inner_numel`
-(such as per-field slices over an interleaved `[num_slots, record_stride]` 1-DMA offload
-pool), wrapped zero-copy with `MoEWeights.from_quantized`.
+(`M > 1`) execution across expert-major slabs stored as `[num_slots, ...]`:
+unquantized floating-point (`"unquantized"`, FP16/BF16/FP32), ConvRot INT8 W8A8 (`"convrot_int8"`),
+and ConvRot Trellis (`"convrot_trellis"`). Each slot-major tensor (`gate_up_qdata`,
+`gate_up_scale`, `down_qdata`, `down_scale`, plus ConvRot Trellis `block_scales` and
+`row_offsets`) may be either contiguous or an outer-strided slab view with contiguous
+inner dimensions and `stride(0) >= inner_numel` (such as per-field slices over an
+interleaved `[num_slots, record_stride]` 1-DMA offload pool), wrapped zero-copy with
+`MoEWeights.from_unquantized` or `MoEWeights.from_quantized`.
+
+Unquantized slabs (`"unquantized"`, `MoEWeights.from_unquantized(gate_up_weight, down_weight, ...)`
+or `MoEWeights.from_hp(..., weight_format="unquantized")`) store FP16, BF16, or FP32 `gate_up_qdata`
+and `down_qdata` with `gate_up_scale=None`, `down_scale=None`, `group_size=0`, and arbitrary
+positive `hidden_size` / `intermediate_size`; they execute on any supported NVIDIA CUDA or AMD
+ROCm GPU via a portable gather-free grouped Triton GEMM kernel with
+`torch.compile(fullgraph=True, dynamic=True)` and CUDA/HIP Graph support (raising `ValueError` on
+CPU before mutating `out`, while still supporting CPU staging/wrapping and `meta` tracing).
 
 ConvRot INT8 slabs use `int8` values, `float32` per-row scales (`[num_slots, out]` or
 `[num_slots, out, 1]`), `group_size` in `{16, 64, 256}`, and widths up to `131_071` so
@@ -246,13 +255,14 @@ projection, or pass `activation_fn="swiglu_clamped"` with positive finite `gate_
 `up_bound` floats to evaluate `silu(min(gate, gate_bound)) * clamp(up, -up_bound, up_bound)` across
 all MoE formats and `up_first` orders (passing bounds with `"swiglu"` or `"gelu_tanh"` raises
 `ValueError`). `prepare_input` with `MoEWeights` returns an independent `PreparedInput` snapshot
-safe to reuse across waves even when accumulating into `out=input` (storing `(int8, float32)`
-rotated quantized activations with `format="convrot_int8"` for `"convrot_int8"` and W8A8-eligible
-`"convrot_trellis"`, and FP32 rotated activations with `format="convrot_rotated"` for non-INT8
-`"convrot_trellis"` paths across FP16, BF16, and FP32 inputs). Calling `moe_ffn` without `out`
-returns a freshly allocated contiguous tensor; multi-row (`M > 1`) calls compact and batch active
-expert slots on-device across ConvRot INT8 and ConvRot Trellis (chunked under a bounded workspace
-for large prompts).
+safe to reuse across waves even when accumulating into `out=input` (storing an independent
+contiguous floating-point snapshot with `format="dense"` for `"unquantized"` weights,
+`(int8, float32)` rotated quantized activations with `format="convrot_int8"` for `"convrot_int8"`
+and W8A8-eligible `"convrot_trellis"`, and FP32 rotated activations with `format="convrot_rotated"`
+for non-INT8 `"convrot_trellis"` paths across FP16, BF16, and FP32 inputs). Calling `moe_ffn`
+without `out` returns a freshly allocated contiguous tensor; multi-row (`M > 1`) calls compact
+and batch active expert slots on-device across unquantized, ConvRot INT8, and ConvRot Trellis
+(chunked under a bounded workspace for large prompts).
 Caller-supplied `out` must match input
 shape/dtype/device, have `stride(-1) == 1` with disjoint rows (`out.view(rows, H).stride(0) >= H`
 when `rows > 1`), must not use negated/conjugated views or alias weight storage, and must be

@@ -1056,14 +1056,58 @@ def _prepare_moe_weights_input(
         raise ValueError(f"MoE input device {input.device} must match weights on {weights.device}")
     if torch.is_grad_enabled() and input.requires_grad:
         raise RuntimeError("MoE FFN is inference-only and does not support gradients on input")
-    if input.device.type not in ("cuda", "meta"):
-        raise ValueError(
-            f"MoE input preparation requires a supported CUDA or ROCm GPU, got {input.device}"
-        )
 
     hidden_size = weights.hidden_size
     rows = math.prod(leading_shape)
     is_empty = isinstance(rows, int) and rows == 0
+    if input.device.type not in ("cuda", "meta"):
+        raise ValueError(
+            f"MoE input preparation requires a supported CUDA or ROCm GPU, got {input.device}"
+        )
+    if weights.weight_format == "unquantized":
+        is_compiling = torch.compiler.is_compiling()
+        is_fake = _in_fake_mode() or isinstance(input, FakeTensor) or _is_fake_tensor(input)
+        if (
+            input.device.type != "meta"
+            and not is_compiling
+            and not is_fake
+            and not runtime.supports_device(input.device)
+        ):
+            raise ValueError(
+                f"MoE input preparation requires a supported CUDA or ROCm GPU, got {input.device}"
+            )
+        if is_empty or input.device.type == "meta":
+            return PreparedInput(
+                format="dense",
+                data=input.new_empty((*leading_shape, hidden_size), dtype=weights.logical_dtype),
+                logical_dtype=weights.logical_dtype,
+                leading_shape=leading_shape,
+                in_features=hidden_size,
+            )
+        source = _apply_collective_norm_or_residual(input, collective_spec, norm_spec)
+        if collective_spec is not None and collective_spec.mailbox._is_warmup_only():
+            return PreparedInput(
+                format="dense",
+                data=input.new_empty((*leading_shape, hidden_size), dtype=weights.logical_dtype),
+                logical_dtype=weights.logical_dtype,
+                leading_shape=leading_shape,
+                in_features=hidden_size,
+            )
+        resolved = source.resolve_neg().resolve_conj()
+        needs_clone = (
+            not resolved.is_contiguous()
+            or (norm_spec is None and collective_spec is None)
+            or (norm_spec is not None and norm_spec.norm_out is not None)
+        )
+        data = resolved.clone(memory_format=torch.contiguous_format) if needs_clone else resolved
+        return PreparedInput(
+            format="dense",
+            data=data,
+            logical_dtype=weights.logical_dtype,
+            leading_shape=leading_shape,
+            in_features=hidden_size,
+        )
+
     is_int8 = weights.weight_format == "convrot_int8" or weights._supports_trellis_int8_prep(
         input.device
     )

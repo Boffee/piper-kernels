@@ -425,9 +425,9 @@ def _reference_for_weights(
         topk_ids.cpu(),
         topk_weights.cpu(),
         weights.gate_up_qdata.cpu(),
-        weights.gate_up_scale.cpu(),
+        None if weights.gate_up_scale is None else weights.gate_up_scale.cpu(),
         weights.down_qdata.cpu(),
-        weights.down_scale.cpu(),
+        None if weights.down_scale is None else weights.down_scale.cpu(),
         None if expert_to_slot is None else expert_to_slot.cpu(),
         prepared_data,
         prepared_scale,
@@ -7661,6 +7661,18 @@ def _pack_interleaved_slot_slab(
 
 def _wrap_in_interleaved_slab(weights: MoEWeights) -> tuple[torch.Tensor, MoEWeights]:
     """Re-pack all slot-major fields of ``weights`` into one interleaved ``stride(0)`` slab."""
+    if weights.weight_format == "unquantized":
+        slab, views = _pack_interleaved_slot_slab([weights.gate_up_qdata, weights.down_qdata])
+        return slab, MoEWeights.from_unquantized(
+            views[0],
+            views[1],
+            activation_fn=weights.activation_fn,
+            up_first=weights.up_first,
+            gate_bound=weights.gate_bound,
+            up_bound=weights.up_bound,
+        )
+    assert weights.gate_up_scale is not None
+    assert weights.down_scale is not None
     if weights.weight_format == "convrot_int8":
         slab, views = _pack_interleaved_slot_slab(
             [
@@ -7948,3 +7960,445 @@ def test_gpu_stride0_slab_parity_all_formats_and_cudagraph() -> None:
                 torch.cuda.synchronize()
                 expected = moe_ffn(x_buf, w_contig, ids_buf, wts_buf, expert_to_slot=slot_map)
                 assert torch.equal(out_buf, expected)
+
+
+def test_unquantized_moe_weights_constructors_and_validation() -> None:
+    gu = torch.randn((3, 48, 32), dtype=torch.bfloat16)
+    dn = torch.randn((3, 32, 24), dtype=torch.bfloat16)
+    w = MoEWeights.from_unquantized(gu, dn)
+    assert w.weight_format == "unquantized"
+    assert w.group_size == 0
+    assert w.gate_up_scale is None
+    assert w.down_scale is None
+    assert w.num_slots == 3
+    assert w.hidden_size == 32
+    assert w.intermediate_size == 24
+    assert w.gate_up_qdata.data_ptr() == gu.data_ptr()
+    assert w.down_qdata.data_ptr() == dn.data_ptr()
+
+    # from_hp defaults group_size=0 and stays zero-copy for slot-contiguous inputs.
+    slab, w_slab = _wrap_in_interleaved_slab(w)
+    slab_ptr = slab.untyped_storage().data_ptr()
+    assert w_slab.gate_up_qdata.untyped_storage().data_ptr() == slab_ptr
+    assert w_slab.down_qdata.untyped_storage().data_ptr() == slab_ptr
+    w_hp = MoEWeights.from_hp(w_slab.gate_up_qdata, w_slab.down_qdata, weight_format="unquantized")
+    assert w_hp.weight_format == "unquantized"
+    assert w_hp.group_size == 0
+    assert w_hp.gate_up_qdata.data_ptr() == w_slab.gate_up_qdata.data_ptr()
+
+    # Non-slot-contiguous input to from_hp materializes a contiguous copy.
+    gu_t = torch.randn((3, 32, 48), dtype=torch.bfloat16).transpose(1, 2)
+    w_hp_copy = MoEWeights.from_hp(gu_t, dn, weight_format="unquantized")
+    assert w_hp_copy.gate_up_qdata.is_contiguous()
+
+    # Validation errors.
+    with pytest.raises(ValueError, match=r"floating-point|dtype"):
+        MoEWeights.from_unquantized(gu.to(torch.int8), dn.to(torch.int8))
+    with pytest.raises(ValueError, match="dtype"):
+        MoEWeights.from_unquantized(gu, dn.to(torch.float16))
+    with pytest.raises(ValueError, match="group_size"):
+        MoEWeights.from_hp(gu, dn, weight_format="unquantized", group_size=64)
+    with pytest.raises(ValueError, match="gate_up_scale or down_scale"):
+        MoEWeights(
+            gate_up_qdata=gu,
+            gate_up_scale=torch.ones((3, 48)),
+            down_qdata=dn,
+            down_scale=None,
+            logical_dtype=torch.bfloat16,
+            group_size=0,
+        )
+    with pytest.raises(ValueError, match="logical_dtype"):
+        MoEWeights(
+            gate_up_qdata=gu,
+            gate_up_scale=None,
+            down_qdata=dn,
+            down_scale=None,
+            logical_dtype=torch.float16,
+            group_size=0,
+        )
+
+    # Zero-slot unquantized storage wraps cleanly on CPU for staging.
+    w_empty = MoEWeights.from_unquantized(
+        torch.empty((0, 48, 32), dtype=torch.bfloat16),
+        torch.empty((0, 32, 24), dtype=torch.bfloat16),
+    )
+    assert w_empty.num_slots == 0
+    assert w_empty.weight_format == "unquantized"
+
+
+def test_unquantized_moe_cpu_and_autograd_rejection() -> None:
+    gu = torch.randn((3, 48, 32), dtype=torch.bfloat16)
+    dn = torch.randn((3, 32, 24), dtype=torch.bfloat16)
+    w = MoEWeights.from_unquantized(gu, dn)
+    gu_grad = gu.clone().requires_grad_(True)
+    w_grad = MoEWeights.from_unquantized(gu_grad, dn)
+    x = torch.randn((2, 32), dtype=torch.bfloat16)
+    ids = torch.tensor([[0, 1], [1, 2]], dtype=torch.int64)
+    wts = torch.full((2, 2), 0.5, dtype=torch.bfloat16)
+    with pytest.raises(RuntimeError, match="autograd"):
+        moe_ffn(x, w_grad, ids, wts)
+
+    # out aliasing weight storage is rejected cleanly.
+    alias_out = gu[0, :2, :]
+    with pytest.raises(ValueError, match="alias"):
+        moe_ffn(x, w, ids, wts, out=alias_out)
+
+    # CPU execution and prepare_input reject cleanly without mutating out.
+    out_buf = torch.full_like(x, 3.0)
+    out_version = out_buf._version
+    with pytest.raises(ValueError, match="requires a supported CUDA or ROCm GPU"):
+        moe_ffn(x, w, ids, wts)
+    with pytest.raises(ValueError, match="requires a supported CUDA or ROCm GPU"):
+        moe_ffn(x, w, ids, wts, out=out_buf)
+    assert torch.equal(out_buf, torch.full_like(x, 3.0))
+    assert out_buf._version == out_version
+    with pytest.raises(ValueError, match="requires a supported CUDA or ROCm GPU"):
+        prepare_input(x, w)
+
+
+def test_unquantized_moe_meta_and_fake_tensor_tracing() -> None:
+    meta_w = MoEWeights.from_unquantized(
+        torch.empty((3, 48, 32), device="meta", dtype=torch.bfloat16),
+        torch.empty((3, 32, 24), device="meta", dtype=torch.bfloat16),
+    )
+    _, meta_slab = _wrap_in_interleaved_slab(meta_w)
+    meta_x = torch.empty((3, 32), device="meta", dtype=torch.bfloat16)
+    meta_prep = prepare_input(meta_x, meta_slab)
+    assert meta_prep.format == "dense"
+    assert meta_prep.scale is None
+    assert meta_prep.data.device.type == "meta"
+    meta_out = moe_ffn(
+        meta_x,
+        meta_slab,
+        torch.empty((3, 2), device="meta", dtype=torch.int64),
+        torch.empty((3, 2), device="meta", dtype=torch.bfloat16),
+        prepared_input=meta_prep,
+    )
+    assert meta_out.shape == meta_x.shape
+    assert meta_out.device.type == "meta"
+
+    with FakeTensorMode():
+        fake_slab = torch.empty((3, 48 * 32 + 32 * 24 + 64), device="meta", dtype=torch.bfloat16)
+        fake_gu = fake_slab.as_strided((3, 48, 32), (fake_slab.stride(0), 32, 1), storage_offset=0)
+        fake_dn = fake_slab.as_strided(
+            (3, 32, 24), (fake_slab.stride(0), 24, 1), storage_offset=48 * 32
+        )
+        fake_w = MoEWeights.from_unquantized(fake_gu, fake_dn)
+        fake_x = torch.empty((4, 32), device="meta", dtype=torch.bfloat16)
+        fake_y = moe_ffn(
+            fake_x,
+            fake_w,
+            torch.empty((4, 2), device="meta", dtype=torch.int64),
+            torch.empty((4, 2), device="meta", dtype=torch.bfloat16),
+        )
+        assert fake_y.shape == fake_x.shape
+        assert fake_y.dtype is torch.bfloat16
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+def test_unquantized_moe_reference_matches_oracle(dtype: torch.dtype) -> None:
+    torch.manual_seed(1410)
+    num_slots, hidden, inter = 4, 77, 35
+    slot_map = torch.tensor([0, -1, 1, 2, -1, 3], dtype=torch.int64)
+    for act_fn, up_first, g_bound, u_bound in (
+        ("swiglu", False, None, None),
+        ("swiglu", True, None, None),
+        ("swiglu_clamped", False, 2.5, 3.0),
+        ("gelu_tanh", False, None, None),
+    ):
+        gu_hp, dn_hp = _make_dense_weights(
+            num_slots, hidden, inter, activation_fn=act_fn, dtype=dtype, seed=1411
+        )
+        w = MoEWeights.from_unquantized(
+            gu_hp,
+            dn_hp,
+            activation_fn=act_fn,
+            up_first=up_first,
+            gate_bound=g_bound,
+            up_bound=u_bound,
+        )
+        _, w_slab = _wrap_in_interleaved_slab(w)
+        x = torch.randn((3, hidden), dtype=dtype)
+        ids = torch.randint(0, slot_map.shape[0], (3, 2), dtype=torch.int64)
+        wts = torch.softmax(torch.randn((3, 2), dtype=torch.float32), dim=-1).to(dtype)
+        ref_c = _reference_for_weights(x, w, ids, wts, expert_to_slot=slot_map)
+        ref_s = _reference_for_weights(x, w_slab, ids, wts, expert_to_slot=slot_map)
+        assert torch.equal(ref_c, ref_s)
+        assert ref_c.dtype is dtype
+        assert ref_c.shape == x.shape
+
+
+@pytest.mark.parametrize(
+    "target",
+    [GPUTarget("cuda", 75, 32), *_NVIDIA_TARGETS],
+    ids=["sm75", "sm80", "sm86", "sm89", "sm120"],
+)
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+def test_offline_nvidia_unquantized_moe_compile_zero_spills(
+    target: GPUTarget, dtype: torch.dtype
+) -> None:
+    with forbid_triton_driver():
+        for rows, hidden, inter in (
+            (1, 256, 256),
+            (32, 256, 256),
+            (256, 256, 256),
+            (256, 77, 35),
+        ):
+            _compile_nvidia_and_assert_clean(
+                target,
+                weight_format="unquantized",
+                logical_dtype=dtype,
+                rows=rows,
+                top_k=4,
+                num_slots=16,
+                hidden_size=hidden,
+                intermediate_size=inter,
+            )
+
+
+@pytest.mark.parametrize(("arch", "warp_size"), _AMD_TARGETS)
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+def test_offline_amd_unquantized_moe_compile_zero_spills(
+    arch: str, warp_size: int, dtype: torch.dtype
+) -> None:
+    target = GPUTarget("hip", arch, warp_size)
+    with forbid_triton_driver():
+        for rows, hidden, inter in (
+            (1, 256, 256),
+            (32, 256, 256),
+            (256, 256, 256),
+            (256, 77, 35),
+        ):
+            compiled = moe_triton.compile_moe_kernels(
+                target,
+                weight_format="unquantized",
+                logical_dtype=dtype,
+                rows=rows,
+                top_k=4,
+                num_slots=16,
+                hidden_size=hidden,
+                intermediate_size=inter,
+            )
+            assert compiled
+            for kernel in compiled.values():
+                _assert_clean_amd_compile(kernel, arch, check_vgpr_spills=True)
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not _TRELLIS_MOE_GPU_AVAILABLE, reason="requires supported Triton GPU")
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+def test_gpu_unquantized_moe_correctness_and_features(dtype: torch.dtype) -> None:
+    torch.manual_seed(1430)
+    device = torch.device("cuda")
+    num_slots = 6
+    slot_map = torch.tensor([0, -1, 1, 2, -1, 3, 4, 5], device=device, dtype=torch.int64)
+    rtol, atol = (
+        (2e-2, 2e-2)
+        if dtype is torch.bfloat16
+        else ((5e-3, 5e-3) if dtype is torch.float16 else (1e-4, 1e-4))
+    )
+
+    for hidden, inter, act_fn, up_first, g_bound, u_bound in (
+        (128, 64, "swiglu", False, None, None),
+        (77, 35, "swiglu", True, None, None),
+        (96, 48, "swiglu_clamped", False, 2.0, 2.5),
+        (80, 40, "gelu_tanh", False, None, None),
+    ):
+        gu_hp, dn_hp = _make_dense_weights(
+            num_slots,
+            hidden,
+            inter,
+            activation_fn=act_fn,
+            dtype=dtype,
+            device=device,
+            seed=1431,
+        )
+        w = MoEWeights.from_unquantized(
+            gu_hp,
+            dn_hp,
+            activation_fn=act_fn,
+            up_first=up_first,
+            gate_bound=g_bound,
+            up_bound=u_bound,
+        )
+        _slab, w_slab = _wrap_in_interleaved_slab(w)
+        for rows in (1, 4, 24, 96):
+            x = torch.randn((rows, hidden), device=device, dtype=dtype)
+            ids = torch.randint(0, slot_map.shape[0], (rows, 3), device=device, dtype=torch.int64)
+            wts = torch.softmax(
+                torch.randn((rows, 3), device=device, dtype=torch.float32), dim=-1
+            ).to(dtype)
+            y_c = moe_ffn(x, w, ids, wts, expert_to_slot=slot_map)
+            y_s = moe_ffn(x, w_slab, ids, wts, expert_to_slot=slot_map)
+            assert torch.equal(y_c, y_s)
+            ref = _reference_for_weights(x, w, ids, wts, expert_to_slot=slot_map).to(device)
+            torch.testing.assert_close(y_s, ref, rtol=rtol, atol=atol)
+
+    # prepare_input (residual + norm_weight + norm_out), accumulate, all-miss, and out is x.
+    gu_hp, dn_hp = _make_dense_weights(num_slots, 128, 64, dtype=dtype, device=device, seed=1432)
+    _slab, w_slab = _wrap_in_interleaved_slab(MoEWeights.from_unquantized(gu_hp, dn_hp))
+    x1 = torch.randn((1, 128), device=device, dtype=dtype)
+    residual = torch.randn((1, 128), device=device, dtype=dtype)
+    norm_weight = torch.randn((128,), device=device, dtype=dtype)
+    norm_out = torch.empty_like(x1)
+    prepared = prepare_input(
+        x1, w_slab, residual=residual, norm_weight=norm_weight, norm_out=norm_out
+    )
+    assert prepared.format == "dense"
+    assert prepared.scale is None
+    assert prepared.data.untyped_storage().data_ptr() != norm_out.untyped_storage().data_ptr()
+    assert prepared.data.untyped_storage().data_ptr() != x1.untyped_storage().data_ptr()
+    # Two-wave reuse of prepared_input while accumulating into caller-owned norm_out in-place.
+    norm_snapshot = norm_out.clone()
+    ids1 = torch.tensor([[0, 2]], device=device, dtype=torch.int64)
+    wts1 = torch.tensor([[0.6, 0.4]], device=device, dtype=dtype)
+    ids2 = torch.tensor([[3, 5]], device=device, dtype=torch.int64)
+    wts2 = torch.tensor([[0.7, 0.3]], device=device, dtype=dtype)
+    moe_ffn(
+        norm_out,
+        w_slab,
+        ids1,
+        wts1,
+        expert_to_slot=slot_map,
+        prepared_input=prepared,
+        out=norm_out,
+        accumulate=True,
+    )
+    moe_ffn(
+        norm_out,
+        w_slab,
+        ids2,
+        wts2,
+        expert_to_slot=slot_map,
+        prepared_input=prepared,
+        out=norm_out,
+        accumulate=True,
+    )
+    ref_waves = _reference_for_weights(
+        norm_snapshot,
+        w_slab,
+        ids1,
+        wts1,
+        expert_to_slot=slot_map,
+        out=norm_snapshot.clone(),
+        accumulate=True,
+    )
+    ref_waves = _reference_for_weights(
+        norm_snapshot,
+        w_slab,
+        ids2,
+        wts2,
+        expert_to_slot=slot_map,
+        out=ref_waves,
+        accumulate=True,
+    ).to(device)
+    torch.testing.assert_close(norm_out, ref_waves, rtol=rtol, atol=atol)
+
+    # All-miss leaves caller-owned out untouched.
+    out_miss = torch.randn((4, 128), device=device, dtype=dtype)
+    out_miss_orig = out_miss.clone()
+    moe_ffn(
+        torch.randn((4, 128), device=device, dtype=dtype),
+        w_slab,
+        torch.full((4, 2), 1, device=device, dtype=torch.int64),
+        torch.full((4, 2), 0.5, device=device, dtype=dtype),
+        expert_to_slot=slot_map,
+        out=out_miss,
+        accumulate=True,
+    )
+    assert torch.equal(out_miss, out_miss_orig)
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not _TRELLIS_MOE_GPU_AVAILABLE, reason="requires supported Triton GPU")
+def test_gpu_unquantized_moe_compile_cudagraph_and_opcheck() -> None:
+    torch.manual_seed(1435)
+    device = torch.device("cuda")
+    dtype = torch.bfloat16
+    slot_map = torch.tensor([0, -1, 1, 2, -1, 3, 4, 5], device=device, dtype=torch.int64)
+    gu_hp, dn_hp = _make_dense_weights(6, 128, 64, dtype=dtype, device=device, seed=1436)
+    w_contig = MoEWeights.from_unquantized(gu_hp, dn_hp)
+    _slab, w_slab = _wrap_in_interleaved_slab(w_contig)
+
+    # CUDA Graph capture & replay on strided unquantized slab across decode and prefill.
+    for rows in (1, 24):
+        x_buf = torch.randn((rows, 128), device=device, dtype=dtype)
+        ids_buf = torch.randint(0, slot_map.shape[0], (rows, 2), device=device, dtype=torch.int64)
+        wts_buf = torch.full((rows, 2), 0.5, device=device, dtype=dtype)
+        out_buf = torch.empty_like(x_buf)
+        moe_ffn(x_buf, w_slab, ids_buf, wts_buf, expert_to_slot=slot_map, out=out_buf)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            moe_ffn(x_buf, w_slab, ids_buf, wts_buf, expert_to_slot=slot_map, out=out_buf)
+        x_buf.copy_(torch.randn_like(x_buf))
+        graph.replay()
+        torch.cuda.synchronize()
+        expected = moe_ffn(x_buf, w_contig, ids_buf, wts_buf, expert_to_slot=slot_map)
+        assert torch.equal(out_buf, expected)
+
+    # torch.compile(fullgraph=True, dynamic=True) on CUDA (dynamic rows > top_k).
+    counter = CompileCounter()
+
+    def _fn(inp: torch.Tensor, t_ids: torch.Tensor, t_wts: torch.Tensor) -> torch.Tensor:
+        return moe_ffn(inp, w_slab, t_ids, t_wts, expert_to_slot=slot_map)
+
+    compiled_fn = torch.compile(_fn, backend=counter, fullgraph=True, dynamic=True)
+    for rows in (3, 5, 24):
+        xc = torch.randn((rows, 128), device=device, dtype=dtype)
+        idsc = torch.randint(0, slot_map.shape[0], (rows, 2), device=device, dtype=torch.int64)
+        wtsc = torch.full((rows, 2), 0.5, device=device, dtype=dtype)
+        yc = compiled_fn(xc, idsc, wtsc)
+        refc = _reference_for_weights(xc, w_slab, idsc, wtsc, expert_to_slot=slot_map).to(device)
+        torch.testing.assert_close(yc, refc, rtol=2e-2, atol=2e-2)
+    assert counter.frame_count == 1
+
+    # opcheck on CUDA with None scales and stride(0) slab.
+    xc = torch.randn((3, 128), device=device, dtype=dtype)
+    idsc = torch.tensor([[0, 1], [1, 2], [2, 0]], device=device, dtype=torch.int32)
+    wtsc = torch.tensor([[0.6, 0.4], [0.5, 0.5], [0.7, 0.3]], device=device, dtype=torch.float32)
+    base_args = (xc, idsc, wtsc, w_slab.gate_up_qdata, None, w_slab.down_qdata, None)
+    res = torch.library.opcheck(
+        torch.ops.piper_kernels.moe_ffn.default, base_args, {"group_size": 0}
+    )
+    assert set(res.values()) == {"SUCCESS"}
+    out_op = torch.zeros_like(xc)
+    res_in = torch.library.opcheck(
+        torch.ops.piper_kernels.moe_ffn_.default,
+        (*base_args, out_op),
+        {"group_size": 0, "accumulate": True},
+    )
+    assert set(res_in.values()) == {"SUCCESS"}
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not _TRELLIS_MOE_GPU_AVAILABLE, reason="requires supported Triton GPU")
+def test_gpu_unquantized_moe_prepare_input_rejects_unsupported_device(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    device = torch.device("cuda")
+    gu_hp, dn_hp = _make_dense_weights(2, 128, 64, dtype=torch.bfloat16, device=device, seed=1437)
+    w = MoEWeights.from_unquantized(gu_hp, dn_hp)
+    x = torch.randn((2, 128), device=device, dtype=torch.bfloat16)
+    residual = torch.randn((2, 128), device=device, dtype=torch.bfloat16)
+    residual_orig = residual.clone()
+    residual_ver = residual._version
+    norm_weight = torch.randn((128,), device=device, dtype=torch.bfloat16)
+    norm_out = torch.randn((2, 128), device=device, dtype=torch.bfloat16)
+    norm_out_orig = norm_out.clone()
+    norm_out_ver = norm_out._version
+
+    monkeypatch.setattr(triton.runtime, "driver", None)
+    with pytest.raises(ValueError, match="supported CUDA or ROCm GPU"):
+        prepare_input(x, w, residual=residual)
+    assert torch.equal(residual, residual_orig)
+    assert residual._version == residual_ver
+
+    with pytest.raises(ValueError, match="supported CUDA or ROCm GPU"):
+        prepare_input(x, w, residual=residual, norm_weight=norm_weight, norm_out=norm_out)
+    assert torch.equal(residual, residual_orig)
+    assert residual._version == residual_ver
+    assert torch.equal(norm_out, norm_out_orig)
+    assert norm_out._version == norm_out_ver
+
+    with pytest.raises(ValueError, match="supported CUDA or ROCm GPU"):
+        prepare_input(x, w)

@@ -29,10 +29,11 @@ from piper_kernels.weights.trellis._layout import (
 
 from . import reference
 
-type _MoEWeightKind = Literal["convrot_int8", "convrot_trellis"]
+type _MoEWeightKind = Literal["unquantized", "convrot_int8", "convrot_trellis"]
 
 _SUPPORTED_LOGICAL_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 _SUPPORTED_WEIGHT_FORMATS = (
+    "unquantized",
     "convrot_int8",
     "convrot_trellis",
 )
@@ -52,9 +53,9 @@ class _TrellisProjMeta:
 @dataclass(frozen=True, slots=True)
 class _MoEWeightStorage:
     gate_up_qdata: torch.Tensor
-    gate_up_scale: torch.Tensor
+    gate_up_scale: torch.Tensor | None
     down_qdata: torch.Tensor
-    down_scale: torch.Tensor
+    down_scale: torch.Tensor | None
     group_size: int = 0
     activation_fn: str = "swiglu"
     up_first: bool = False
@@ -279,6 +280,15 @@ def validate_named_weight_format(
     if weight_format not in _SUPPORTED_WEIGHT_FORMATS:
         raise ValueError(f"Unsupported MoE weight_format {weight_format!r}")
 
+    if weight_format == "unquantized":
+        if group_size != 0:
+            raise ValueError(f"Unquantized MoE requires group_size=0, got {group_size}")
+        if hidden_size <= 0 or intermediate_size <= 0:
+            raise ValueError("MoE hidden_size and intermediate_size must be positive")
+        if variable_rows or has_slot_offsets or bytes_per_block is not None:
+            raise ValueError("Trellis layout options apply only to convrot_trellis")
+        return
+
     label = "ConvRot INT8 MoE" if weight_format == "convrot_int8" else "ConvRot Trellis MoE"
     if (
         weight_format == "convrot_int8"
@@ -307,35 +317,31 @@ def validate_named_weight_format(
 
 
 def _is_slot_contiguous(tensor: torch.Tensor) -> bool:
-    """Return True when ``tensor`` is contiguous per expert slot with disjoint outer stride."""
-    if tensor.ndim == 0 or tensor.layout is not torch.strided:
-        return False
+    """Return whether ``tensor`` is contiguous within each dim-0 slot with disjoint slots."""
     if tensor.is_contiguous():
         return True
-    if tensor.ndim == 1:
+    if tensor.ndim < 2:
         return False
-    num_slots = tensor.shape[0]
-    inner_numel = 1
-    expected_stride = 1
+    expected: int | torch.SymInt = 1
     for dim in range(tensor.ndim - 1, 0, -1):
         size = tensor.shape[dim]
-        if size > 1 and tensor.stride(dim) != expected_stride:
+        if size != 1 and tensor.stride(dim) != expected:
             return False
-        expected_stride *= size
-        inner_numel *= size
-    if num_slots <= 1 or inner_numel == 0:
-        return True
-    return tensor.stride(0) >= inner_numel
+        expected = expected * size
+    if tensor.shape[0] > 1:
+        return bool(tensor.stride(0) >= expected)
+    return bool(tensor.stride(0) >= 0)
 
 
 def _slot_backing_numel(tensor: torch.Tensor) -> int:
-    """Return total element span from slot 0 start through the end of the last slot."""
-    if tensor.ndim <= 1 or tensor.shape[0] == 0:
-        return int(tensor.numel())
-    inner_numel = int(tensor.numel()) // int(tensor.shape[0])
-    if inner_numel == 0:
+    """Return element span from ``tensor``'s base pointer to the end of its last slot."""
+    if tensor.ndim < 2 or tensor.is_contiguous():
+        return tensor.numel()
+    num_slots = tensor.shape[0]
+    inner_numel = math.prod(tensor.shape[1:])
+    if num_slots == 0 or inner_numel == 0:
         return 0
-    return int(tensor.stride(0)) * (int(tensor.shape[0]) - 1) + inner_numel
+    return (num_slots - 1) * tensor.stride(0) + inner_numel
 
 
 def _require_strided_contiguous(
@@ -349,7 +355,7 @@ def _require_strided_contiguous(
     if tensor.layout is not torch.strided:
         raise ValueError(f"{name} must use strided layout")
     if not tensor.is_contiguous():
-        raise ValueError(f"{name} must be contiguous")
+        raise ValueError(f"{name} must be contiguous per expert slot")
     if tensor.is_neg() or tensor.is_conj():
         raise ValueError(f"{name} must not use negated or conjugated views")
 
@@ -395,7 +401,7 @@ def _validate_trellis_projection(
         )
     expected_blocks = in_features // resolved_block_size
 
-    if slot_offsets is not None:
+    if row_offsets is not None and slot_offsets is not None:
         _require_strided_contiguous(qdata, name=f"{name}_qdata", device=device)
     else:
         _require_slot_contiguous(qdata, name=f"{name}_qdata", device=device)
@@ -488,6 +494,8 @@ def _validate_weight_storage(
     device = weights.gate_up_qdata.device
     if weights.has_trellis:
         validate_group_size(group_size)
+        if weights.gate_up_scale is None or weights.down_scale is None:
+            raise ValueError("ConvRot Trellis MoE weights require gate_up_scale and down_scale")
         if (
             weights.gate_up_block_scales is None
             or weights.down_block_scales is None
@@ -550,15 +558,29 @@ def _validate_weight_storage(
     if weights.gate_up_qdata.shape[0] != weights.down_qdata.shape[0]:
         raise ValueError("MoE gate_up and down tensors must have matching slot counts")
 
-    for tensor, name in (
-        (weights.gate_up_qdata, "gate_up_qdata"),
-        (weights.gate_up_scale, "gate_up_scale"),
-        (weights.down_qdata, "down_qdata"),
-        (weights.down_scale, "down_scale"),
-    ):
-        _require_slot_contiguous(tensor, name=name, device=device)
+    _require_slot_contiguous(weights.gate_up_qdata, name="gate_up_qdata", device=device)
+    _require_slot_contiguous(weights.down_qdata, name="down_qdata", device=device)
+
+    if weights.gate_up_qdata.dtype in _SUPPORTED_LOGICAL_DTYPES:
+        if group_size != 0:
+            raise ValueError(f"Unquantized MoE requires group_size=0, got {group_size}")
+        if weights.gate_up_scale is not None or weights.down_scale is not None:
+            raise ValueError("Unquantized MoE weights must not provide gate_up_scale or down_scale")
+        num_slots, hidden_size, intermediate_size = weights.down_qdata.shape
+        if hidden_size <= 0 or intermediate_size <= 0:
+            raise ValueError("MoE hidden_size and intermediate_size must be positive")
+        gate_up_out = intermediate_size * (2 if weights.activation.is_gated else 1)
+        if weights.down_qdata.dtype is not weights.gate_up_qdata.dtype or tuple(
+            weights.gate_up_qdata.shape
+        ) != (num_slots, gate_up_out, hidden_size):
+            raise ValueError("Unquantized MoE weight storage shapes or dtypes are invalid")
+        return "unquantized", num_slots, hidden_size, intermediate_size, device
 
     if weights.gate_up_qdata.dtype is torch.int8:
+        if weights.gate_up_scale is None or weights.down_scale is None:
+            raise ValueError("ConvRot INT8 MoE weights require gate_up_scale and down_scale")
+        _require_slot_contiguous(weights.gate_up_scale, name="gate_up_scale", device=device)
+        _require_slot_contiguous(weights.down_scale, name="down_scale", device=device)
         validate_group_size(group_size)
         num_slots, hidden_size, intermediate_size = weights.down_qdata.shape
         if hidden_size <= 0 or intermediate_size <= 0:
@@ -577,8 +599,8 @@ def _validate_weight_storage(
         return "convrot_int8", num_slots, hidden_size, intermediate_size, device
 
     raise ValueError(
-        "MoE gate_up_qdata must be int8 (ConvRot INT8) or uint8 with Trellis block scales "
-        f"(ConvRot Trellis), got {weights.gate_up_qdata.dtype}"
+        "MoE gate_up_qdata must be fp16/bf16/fp32 (unquantized), int8 (ConvRot INT8), or uint8 "
+        f"with Trellis block scales (ConvRot Trellis), got {weights.gate_up_qdata.dtype}"
     )
 
 
@@ -600,6 +622,11 @@ def _validate_op_operands(ops: _MoEOperands) -> tuple[_MoEWeightKind, int, int]:
         raise ValueError(f"MoE input must have shape [..., {hidden_size}], got {tuple(inp.shape)}")
     if inp.dtype not in _SUPPORTED_LOGICAL_DTYPES:
         raise ValueError(f"MoE input must be fp16, bf16, or fp32, got {inp.dtype}")
+    if weight_format == "unquantized" and inp.dtype is not ops.weights.gate_up_qdata.dtype:
+        raise ValueError(
+            f"MoE input dtype {inp.dtype} must match unquantized weight dtype "
+            f"{ops.weights.gate_up_qdata.dtype}"
+        )
     if inp.device != weight_device:
         raise ValueError(f"MoE input device {inp.device} must match weights on {weight_device}")
     if inp.layout is not torch.strided:
@@ -711,6 +738,8 @@ def _reject_autograd(ops: _MoEOperands) -> None:
     if any(
         tensor is not None and tensor.requires_grad
         for tensor in (
+            w.gate_up_qdata,
+            w.down_qdata,
             w.gate_up_scale,
             w.down_scale,
             w.gate_up_block_scales,
@@ -820,6 +849,8 @@ def _resolve_gpu_target(
     if device.type != "cuda" or not runtime.supports_device(device):
         return None
     target = AcceleratorTarget.from_device(device)
+    if weight_format == "unquantized":
+        return target
     if weight_format == "convrot_int8":
         if target.is_nvidia_cuda and not target.cuda_capability_at_least(8):
             return None
@@ -910,9 +941,9 @@ def moe_ffn(
     topk_ids: torch.Tensor,
     topk_weights: torch.Tensor,
     gate_up_qdata: torch.Tensor,
-    gate_up_scale: torch.Tensor,
+    gate_up_scale: torch.Tensor | None,
     down_qdata: torch.Tensor,
-    down_scale: torch.Tensor,
+    down_scale: torch.Tensor | None,
     expert_to_slot: torch.Tensor | None = None,
     prepared_data: torch.Tensor | None = None,
     prepared_scale: torch.Tensor | None = None,
@@ -931,7 +962,7 @@ def moe_ffn(
     gate_bound: float | None = None,
     up_bound: float | None = None,
 ) -> torch.Tensor:
-    """Execute a slot-indirect quantized MoE FFN and return a fresh output tensor."""
+    """Execute a slot-indirect unquantized or quantized MoE FFN and return a fresh output tensor."""
     return _run_moe_ffn(
         _MoEOperands(
             input,
@@ -985,9 +1016,9 @@ def moe_ffn_(
     topk_ids: torch.Tensor,
     topk_weights: torch.Tensor,
     gate_up_qdata: torch.Tensor,
-    gate_up_scale: torch.Tensor,
+    gate_up_scale: torch.Tensor | None,
     down_qdata: torch.Tensor,
-    down_scale: torch.Tensor,
+    down_scale: torch.Tensor | None,
     out: torch.Tensor,
     expert_to_slot: torch.Tensor | None = None,
     prepared_data: torch.Tensor | None = None,
@@ -1008,7 +1039,7 @@ def moe_ffn_(
     gate_bound: float | None = None,
     up_bound: float | None = None,
 ) -> None:
-    """Execute a slot-indirect quantized MoE FFN into caller-owned ``out``."""
+    """Execute a slot-indirect unquantized or quantized MoE FFN into caller-owned ``out``."""
     _run_moe_ffn(
         _MoEOperands(
             input,

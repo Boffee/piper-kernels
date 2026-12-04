@@ -7,6 +7,21 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Added
 
+- `piper_kernels.ops`: added unquantized FP16/BF16/FP32 weight support
+  (`weight_format="unquantized"`, `MoEWeights.from_unquantized(...)`,
+  `MoEWeights.from_hp(..., weight_format="unquantized")`, and `prepare_input` `"dense"`
+  snapshots) to `MoEWeights`, `moe_ffn`, and `compile_moe_kernels` with zero new
+  `custom_op`s (reusing `piper_kernels::moe_ffn` / `piper_kernels::moe_ffn_` with optional
+  `gate_up_scale`/`down_scale`). Unquantized MoE executes on any supported NVIDIA CUDA or
+  AMD ROCm GPU via a single portable gather-free grouped Triton GEMM kernel across aligned
+  and unaligned widths, outer `stride(0)` slab views, `swiglu` / `swiglu_clamped` /
+  `gelu_tanh`, `up_first`, `expert_to_slot` misses, `out` / `accumulate`,
+  `torch.compile(fullgraph=True, dynamic=True)`, and CUDA/HIP Graph replay (raising
+  `ValueError` on CPU without mutating `out`, while supporting CPU staging/wrapping and
+  `meta` tracing). Validated live on NVIDIA RTX 5090 (`sm120`) and via offline zero-spill
+  compilation across `sm75`/`sm80`/`sm86`/`sm89`/`sm120` and
+  `gfx942`/`gfx1100`/`gfx1151`/`gfx1201` (live SM75/SM8x, AMD ROCm hardware, and Windows
+  remain unexercised locally).
 - `piper_kernels.attention`: extended `trellis_attention_decode` (zero new `custom_op`s)
   with per-query 4-token sparse routing (2-D `num_blocks: [B, Q]` paired with 3-D
   `[B, Q, max_blocks]` — consuming `sparse_indexer_topk` output directly — or 4-D
