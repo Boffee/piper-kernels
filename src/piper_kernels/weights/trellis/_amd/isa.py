@@ -221,6 +221,46 @@ def gluon_unpack4_states_18(w0, w1, rel0, d1, d2, d3):
 
 
 @gluon.jit
+def gluon_unpack4_states_18_w128(we, w1):
+    """Unpack 4 consecutive 18-bit states at fixed 8-bit stride (``width_bytes == 128``)."""
+    return gl.inline_asm_elementwise(
+        asm=(
+            "v_bfe_u32 $1, $4, 8, 18;\n\t"
+            "v_and_b32 $0, 0x3ffff, $4;\n\t"
+            "v_alignbit_b32 $2, $5, $4, 16;\n\t"
+            "v_bfe_u32 $3, $2, 8, 18;\n\t"
+            "v_and_b32 $2, 0x3ffff, $2;"
+        ),
+        constraints="=&v,=&v,=&v,=&v,v,v",
+        args=[we.to(gl.uint32), w1.to(gl.uint32)],
+        dtype=(gl.uint32, gl.uint32, gl.uint32, gl.uint32),
+        is_pure=True,
+        pack=1,
+    )
+
+
+@gluon.jit
+def gluon_unpack4_states_18_win64(w0, w1, rel0, d1, d2, d3):
+    """Unpack 4 consecutive 18-bit states from 64-bit ``(w1:w0)`` (``d2 <= 14, rel0+d3 <= 46``)."""
+    return gl.inline_asm_elementwise(
+        asm=(
+            "v_alignbit_b32 $0, $5, $4, $6;\n\t"
+            "v_lshrrev_b32 $3, $6, $5;\n\t"
+            "v_bfe_u32 $1, $0, $7, 18;\n\t"
+            "v_bfe_u32 $2, $0, $8, 18;\n\t"
+            "v_alignbit_b32 $3, $3, $0, $9;\n\t"
+            "v_and_b32 $0, 0x3ffff, $0;\n\t"
+            "v_and_b32 $3, 0x3ffff, $3;"
+        ),
+        constraints="=&v,=&v,=&v,=&v,v,v,v,v,v,v",
+        args=[w0.to(gl.uint32), w1.to(gl.uint32), rel0, d1, d2, d3],
+        dtype=(gl.uint32, gl.uint32, gl.uint32, gl.uint32),
+        is_pure=True,
+        pack=1,
+    )
+
+
+@gluon.jit
 def gluon_unpack2_states_18(w0, w1, rel0, d1):
     """Unpack 2 consecutive 18-bit states from ``(w0, w1)`` (valid across 2..6 bpw)."""
     return gl.inline_asm_elementwise(
@@ -780,6 +820,19 @@ def gluon_w8a8_tile_matmul(
 
 
 @gluon.jit
+def gluon_bpermute1_1src(src, a0):
+    """Execute one wave32 cross-lane register read with a single DS wait."""
+    return gl.inline_asm_elementwise(
+        asm="ds_bpermute_b32 $0, $2, $1;\n\ts_wait_dscnt 0x0;",
+        constraints="=&v,v,v",
+        args=[src.to(gl.uint32), a0],
+        dtype=gl.uint32,
+        is_pure=True,
+        pack=1,
+    )
+
+
+@gluon.jit
 def gluon_bpermute2_1src(src, a0, a1):
     """Batch 2 wave32 cross-lane register reads from 1 source with a single DS wait."""
     return gl.inline_asm_elementwise(
@@ -844,6 +897,7 @@ def gluon_dot4_i32_i8(a, b, acc):
 
 
 __all__ = [
+    "gluon_bpermute1_1src",
     "gluon_bpermute2_1src",
     "gluon_bpermute4_1src",
     "gluon_bpermute4_2src",
@@ -852,6 +906,8 @@ __all__ = [
     "gluon_dot4_i32_i8",
     "gluon_unpack2_states_18",
     "gluon_unpack4_states_18",
+    "gluon_unpack4_states_18_w128",
+    "gluon_unpack4_states_18_win64",
     "gluon_w8a8_compiler_options",
     "gluon_w8a8_tile_matmul",
     "pack_4_fixedpt_int8_u32",

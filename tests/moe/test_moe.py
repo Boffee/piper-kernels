@@ -2598,9 +2598,35 @@ def test_gpu_launch_canary_int8() -> None:
     _assert_matches_reference(
         int8_first, ref_int8_up, weight_format="convrot_int8", dtype=torch.bfloat16
     )
-    assert "int8_moe_m1_matmul_kernel" in int8_launches
-    assert "moe_splitk_reduce_kernel" in int8_launches
-    assert "moe_m1_weighted_reduce_kernel" in int8_launches
+    if _is_rdna4_gpu():
+        assert "int8_moe_dot4_gemv_kernel" in int8_launches
+        assert "int8_moe_dot4_down_fused_kernel" in int8_launches
+        w_rdna4_sk = _make_moe_weights(
+            2,
+            16384,
+            128,
+            weight_format="convrot_int8",
+            group_size=64,
+            dtype=torch.bfloat16,
+            device="cuda",
+            seed=403,
+        )
+        sk_out, sk_launches = _record_triton_launches(
+            lambda: moe_ffn(x_up, w_rdna4_sk, ids, wts, active_slots_hint=1)
+        )
+        assert "int8_moe_dot4_gemv_kernel" in sk_launches
+        assert "moe_splitk_reduce_kernel" in sk_launches
+        assert "int8_moe_dot4_down_fused_kernel" in sk_launches
+        _assert_matches_reference(
+            sk_out,
+            _reference_for_weights(x_up, w_rdna4_sk, ids, wts),
+            weight_format="convrot_int8",
+            dtype=torch.bfloat16,
+        )
+    else:
+        assert "int8_moe_m1_matmul_kernel" in int8_launches
+        assert "moe_splitk_reduce_kernel" in int8_launches
+        assert "moe_m1_weighted_reduce_kernel" in int8_launches
 
     # Down-projection Split-K parity and repeatability (H=512, I=16384, active_slots_hint=1).
     x_down = torch.randn((1, 512), device="cuda", dtype=torch.bfloat16)
@@ -3074,6 +3100,9 @@ def test_offline_amd_small_batch_compile_matrix_and_fences(
     assert "bucket" in compiled
     assert "int8_matmul_up" in compiled
     assert "int8_matmul_down" in compiled
+    expect_rdna4_dot4 = arch in ("gfx1200", "gfx1201") and rows <= 4
+    dot4_keys = {"int8_dot4_gemv_up", "int8_dot4_gemv_down", "int8_dot4_bucket"}
+    assert dot4_keys.issubset(compiled) if expect_rdna4_dot4 else dot4_keys.isdisjoint(compiled)
     for name, kernel in compiled.items():
         check_spills = not name.startswith("int8_matmul")
         _assert_clean_amd_compile(
@@ -3084,6 +3113,10 @@ def test_offline_amd_small_batch_compile_matrix_and_fences(
         )
         if name.startswith("int8_matmul"):
             assert "v_wmma_i32" in kernel.asm["amdgcn"]
+        elif name.startswith("int8_dot4_gemv"):
+            assert kernel.metadata.shared == 0
+            assert "v_dot4_i32_i8" in kernel.asm["amdgcn"]
+            assert "load_b128" in kernel.asm["amdgcn"]
     if arch == "gfx1201" and rows == 8 and split_k == 2:
         narrow = moe_triton.compile_moe_kernels(
             target,
@@ -3334,7 +3367,12 @@ def test_gpu_small_batch_edge_cases_and_launch_counts() -> None:
         )
         assert launches.count("moe_bucket_tokens_kernel") == 1
         assert launches.count("moe_m1_weighted_reduce_kernel") == 1
-        assert launches.count("int8_moe_batched_matmul_kernel") == 2
+        expected_proj = (
+            "int8_moe_dot4_gemv_kernel"
+            if (_is_rdna4_gpu() and rows_cnt <= 4)
+            else "int8_moe_batched_matmul_kernel"
+        )
+        assert launches.count(expected_proj) == 2
         assert "int8_moe_m1_matmul_kernel" not in launches
 
 
@@ -3460,9 +3498,40 @@ def test_gpu_small_batch_splitk_with_misses() -> None:
                 x, weights, ids, wts, expert_to_slot=slot_map, active_slots_hint=1
             )
         )
-        assert "moe_splitk_reduce_kernel" in launches
+        if _is_rdna4_gpu() and rows <= 4:
+            assert "int8_moe_dot4_gemv_kernel" in launches
+        else:
+            assert "moe_splitk_reduce_kernel" in launches
         expected = _reference_for_weights(x, weights, ids, wts, expert_to_slot=slot_map)
         _assert_matches_reference(actual, expected, weight_format=weight_format, dtype=dtype)
+
+    if _is_rdna4_gpu():
+        w_narrow = _make_moe_weights(
+            2,
+            16384,
+            64,
+            weight_format=weight_format,
+            group_size=64,
+            dtype=dtype,
+            device="cuda",
+            seed=772 + group_size,
+        )
+        x4 = torch.randn((4, 16384), device="cuda", dtype=dtype)
+        ids4 = torch.tensor([[0, 1], [1, 2], [2, 0], [1, 1]], device="cuda", dtype=torch.int64)
+        wts4 = torch.tensor(
+            [[0.6, 0.4], [0.3, 0.7], [0.5, 0.5], [0.5, 0.5]], device="cuda", dtype=dtype
+        )
+        actual4, launches4 = _record_triton_launches(
+            lambda: moe_ffn(x4, w_narrow, ids4, wts4, expert_to_slot=slot_map, active_slots_hint=1)
+        )
+        assert "int8_moe_dot4_gemv_kernel" in launches4
+        assert "moe_splitk_reduce_kernel" in launches4
+        _assert_matches_reference(
+            actual4,
+            _reference_for_weights(x4, w_narrow, ids4, wts4, expert_to_slot=slot_map),
+            weight_format=weight_format,
+            dtype=dtype,
+        )
 
 
 @pytest.mark.gpu
@@ -4392,9 +4461,14 @@ def test_offline_amd_trellis_compile_matrix_and_fences(
     )
     is_rdna4 = arch in ("gfx1200", "gfx1201")
     fast_gluon = {"trellis_gluon_w8a8_up", "trellis_gluon_w8a8_down"}
+    down_int8_key = (
+        "trellis_int8_gemv_down_fused"
+        if (regime == "m1" and split_k == 1)
+        else "trellis_int8_gemv_down"
+    )
     fast_int8 = {
         "trellis_int8_gemv_up",
-        "trellis_int8_gemv_down",
+        down_int8_key,
         "int8_activate_quant",
         "weighted_reduce",
     }
@@ -4410,7 +4484,11 @@ def test_offline_amd_trellis_compile_matrix_and_fences(
         assert {"trellis_decode", "int8_grouped_up", "int8_grouped_down"}.issubset(compiled)
         expect_gluon = is_rdna4 and block_size % 64 == 0
         assert fast_gluon.issubset(compiled) if expect_gluon else fast_gluon.isdisjoint(compiled)
-        assert {"trellis_int8_gemv_up", "trellis_int8_gemv_down"}.isdisjoint(compiled)
+        assert {
+            "trellis_int8_gemv_up",
+            "trellis_int8_gemv_down",
+            "trellis_int8_gemv_down_fused",
+        }.isdisjoint(compiled)
     _assert_amd_trellis_compiled_kernels(compiled, arch)
 
 
@@ -4472,7 +4550,11 @@ def test_offline_rdna4_trellis_moe_fast_paths_and_exclusions() -> None:
         )
         assert "gather" not in compiled
         assert {"trellis_gluon_w8a8_up", "trellis_gluon_w8a8_down"}.issubset(compiled)
-        assert {"trellis_int8_gemv_up", "trellis_int8_gemv_down"}.isdisjoint(compiled)
+        assert {
+            "trellis_int8_gemv_up",
+            "trellis_int8_gemv_down",
+            "trellis_int8_gemv_down_fused",
+        }.isdisjoint(compiled)
         assert 0 < compiled["trellis_gluon_w8a8_up"].metadata.shared <= 64 * 1024
         assert 0 < compiled["trellis_gluon_w8a8_down"].metadata.shared <= 64 * 1024
         _assert_amd_trellis_compiled_kernels(
@@ -4500,9 +4582,10 @@ def test_offline_rdna4_trellis_moe_fast_paths_and_exclusions() -> None:
             group_size=group_size,
             block_size=block_size,
         )
+        down_key = "trellis_int8_gemv_down_fused" if rows == 1 else "trellis_int8_gemv_down"
         assert {
             "trellis_int8_gemv_up",
-            "trellis_int8_gemv_down",
+            down_key,
             "int8_activate_quant",
             "weighted_reduce",
         }.issubset(compiled)
@@ -4513,6 +4596,7 @@ def test_offline_rdna4_trellis_moe_fast_paths_and_exclusions() -> None:
     fast_keys = {
         "trellis_int8_gemv_up",
         "trellis_int8_gemv_down",
+        "trellis_int8_gemv_down_fused",
         "trellis_gluon_w8a8_up",
         "trellis_gluon_w8a8_down",
     }
@@ -4556,7 +4640,7 @@ def test_offline_rdna4_trellis_moe_fast_paths_and_exclusions() -> None:
             1,
             {
                 "trellis_int8_gemv_up",
-                "trellis_int8_gemv_down",
+                "trellis_int8_gemv_down_fused",
                 "int8_activate_quant",
                 "weighted_reduce",
             },
@@ -5544,11 +5628,39 @@ def test_gpu_rdna4_trellis_decode_int8_dot4_edge_cases() -> None:
                     x, w, ids, wts, prepared_input=prep
                 )
             )
-            assert sum("trellis_moe_int8_dot4_gemv_kernel" in name for name in launches) >= 2
+            if rows == 1:
+                assert any("trellis_moe_int8_dot4_gemv_kernel" in name for name in launches)
+                assert any("trellis_moe_int8_dot4_down_fused_kernel" in name for name in launches)
+            else:
+                assert sum("trellis_moe_int8_dot4_gemv_kernel" in name for name in launches) >= 2
             expected_i8 = moe_ffn(x, w_int8, ids, wts)
             if dtype != torch.float32:
                 assert torch.equal(actual, expected_i8)
             _assert_trellis_decode_matches_oracle(actual, x, w, ids, wts)
+
+    # bs=256 across all 4B-aligned width tiers (64..192B), H=2048 (grid_n=2064 guard),
+    # and I=512 (2 blocks/row).
+    w_qwen = _make_trellis_moe_weights(
+        4,
+        2048,
+        512,
+        group_size=256,
+        activation_fn="swiglu",
+        dtype=torch.bfloat16,
+        device="cuda",
+        seed=9868,
+        up_block_size=256,
+        down_block_size=256,
+        bits_per_weight=4.5,
+    )
+    w_qwen_i8 = _decode_trellis_moe_weights_to_int8(w_qwen)
+    for rows in (1, 4):
+        x = torch.randn((rows, 2048), device="cuda", dtype=torch.bfloat16) * 0.25
+        ids = torch.randint(0, 4, (rows, 2), device="cuda", dtype=torch.int64)
+        wts = (torch.rand((rows, 2), device="cuda", dtype=torch.bfloat16) + 0.1).to(torch.bfloat16)
+        actual = moe_ffn(x, w_qwen, ids, wts)
+        expected_i8 = moe_ffn(x, w_qwen_i8, ids, wts)
+        assert torch.equal(actual, expected_i8)
 
     # Misaligned qdata (storage_offset / data_ptr % 4 != 0) is rejected by MoEWeights.
     w_base = _make_trellis_moe_weights(
@@ -6307,7 +6419,10 @@ def test_gpu_m1_top_k_exceeds_cuda_grid_y_limit() -> None:
         ("convrot_trellis", 64, 4096, 256, expected_trellis_gemv),
     ]
     if _INT8_MOE_GPU_AVAILABLE:
-        formats.append(("convrot_int8", 64, 64, 64, "int8_moe_m1_matmul_kernel"))
+        expected_int8_m1 = (
+            "int8_moe_dot4_gemv_kernel" if _is_rdna4_gpu() else "int8_moe_m1_matmul_kernel"
+        )
+        formats.append(("convrot_int8", 64, 64, 64, expected_int8_m1))
 
     top_k = 70_000
     hit_cols = torch.tensor([0, 35_000, 69_999], device="cuda", dtype=torch.int64)
@@ -6332,7 +6447,12 @@ def test_gpu_m1_top_k_exceeds_cuda_grid_y_limit() -> None:
             lambda x=x, weights=weights: moe_ffn(x, weights, ids, wts, active_slots_hint=2)
         )
         assert expected_kernel in launches
-        assert "moe_m1_weighted_reduce_kernel" in launches
+        if _is_rdna4_gpu() and weight_format == "convrot_trellis":
+            assert "trellis_moe_int8_dot4_down_fused_kernel" in launches
+        elif _is_rdna4_gpu() and weight_format == "convrot_int8":
+            assert "int8_moe_dot4_down_fused_kernel" in launches
+        else:
+            assert "moe_m1_weighted_reduce_kernel" in launches
         assert "int8_moe_activate_quant_kernel" in launches
         if weight_format == "convrot_trellis":
             _assert_trellis_decode_matches_oracle(actual, x, weights, ids, wts)
@@ -6362,8 +6482,12 @@ def test_gpu_m1_top_k_exceeds_cuda_grid_y_limit() -> None:
         actual_two, launches_two = _record_triton_launches(
             lambda: moe_ffn(x_two, w_int8, ids_two, wts_two, active_slots_hint=2)
         )
-        assert "int8_moe_m1_matmul_kernel" in launches_two
-        assert "moe_m1_weighted_reduce_kernel" in launches_two
+        if _is_rdna4_gpu():
+            assert "int8_moe_dot4_gemv_kernel" in launches_two
+            assert "int8_moe_dot4_down_fused_kernel" in launches_two
+        else:
+            assert "int8_moe_m1_matmul_kernel" in launches_two
+            assert "moe_m1_weighted_reduce_kernel" in launches_two
         _assert_matches_reference(
             actual_two,
             _independent_moe_oracle(x_two, w_int8, ids_two, wts_two),
@@ -6376,9 +6500,9 @@ def test_gpu_m1_top_k_exceeds_cuda_grid_y_limit() -> None:
             w_splitk = _make_moe_weights(
                 2,
                 16384,
-                256,
+                64 if _is_rdna4_gpu() else 256,
                 weight_format="convrot_int8",
-                group_size=256,
+                group_size=64 if _is_rdna4_gpu() else 256,
                 dtype=torch.bfloat16,
                 device="cuda",
                 seed=1006,
@@ -6387,7 +6511,9 @@ def test_gpu_m1_top_k_exceeds_cuda_grid_y_limit() -> None:
             actual_sk, launches_sk = _record_triton_launches(
                 lambda: moe_ffn(x_splitk, w_splitk, ids, wts, active_slots_hint=2)
             )
-            assert "int8_moe_m1_matmul_kernel" in launches_sk
+            assert (
+                "int8_moe_dot4_gemv_kernel" if _is_rdna4_gpu() else "int8_moe_m1_matmul_kernel"
+            ) in launches_sk
             assert "moe_splitk_reduce_kernel" in launches_sk
             assert "int8_moe_activate_quant_kernel" in launches_sk
             _assert_matches_reference(
