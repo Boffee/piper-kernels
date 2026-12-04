@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import math
+from typing import Literal
 
 import pytest
 import torch
+from _accelerators import sparse_piper_native_available
 from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.nn import functional
 from torch.utils._python_dispatch import TorchDispatchMode
@@ -2076,3 +2078,216 @@ def test_gpu_quantized_weights_explicit_sdpa_backend() -> None:
             ).item()
             > 0.99
         )
+
+
+@_gpu
+@pytest.mark.gpu
+@pytest.mark.parametrize(
+    ("weight_kind", "backend"),
+    [
+        ("convrot_int8", "piper"),
+        ("convrot_int8", "sdpa"),
+        ("convrot_trellis", "piper"),
+        ("convrot_trellis", "sdpa"),
+    ],
+)
+def test_gpu_quantized_projected_attention_out_compiles_without_recompiles(
+    weight_kind: str,
+    backend: Literal["piper", "sdpa"],
+) -> None:
+    """Quantized projected_attention(..., out=...) compiles once under dynamic Inductor."""
+    torch.manual_seed(503)
+    dim, head_dim = 256, 64
+    qw_hp, kw_hp, vw_hp, ow_hp, qb, kb, vb, ob = _make_dense_weights(
+        dim, 4, 4, head_dim, dim, device="cuda", dtype=torch.bfloat16, with_bias=True, seed=505
+    )
+    if weight_kind == "convrot_int8":
+        qw, kw, vw, ow = (_quantize_int8(w) for w in (qw_hp, kw_hp, vw_hp, ow_hp))
+        head_slices = 2
+    else:
+        qw, kw, vw, ow = (
+            ConvRotTrellisTensor.from_hp(w, group_size=64, bits_per_weight=4)
+            for w in (qw_hp, kw_hp, vw_hp, ow_hp)
+        )
+        head_slices = 1
+    qn = torch.randn(head_dim, device="cuda", dtype=torch.bfloat16) * 0.1 + 1.0
+    kn = torch.randn(head_dim, device="cuda", dtype=torch.bfloat16) * 0.1 + 1.0
+
+    inductor = torch._dynamo.lookup_backend("inductor")
+    compile_count = 0
+
+    def counting_inductor(gm: torch.fx.GraphModule, example_inputs: list[object]):
+        nonlocal compile_count
+        compile_count += 1
+        return inductor(gm, example_inputs)
+
+    @torch.compile(backend=counting_inductor, fullgraph=True, dynamic=True)
+    def run_compiled(
+        inp: torch.Tensor,
+        c: torch.Tensor,
+        sn: torch.Tensor,
+        res_out: torch.Tensor,
+    ) -> torch.Tensor:
+        return piper_kernels.projected_attention(
+            inp,
+            qw,
+            kw,
+            vw,
+            ow,
+            head_dim=head_dim,
+            q_bias=qb,
+            k_bias=kb,
+            v_bias=vb,
+            o_bias=ob,
+            q_norm_weight=qn,
+            k_norm_weight=kn,
+            cos=c,
+            sin=sn,
+            attention=backend,
+            residual=res_out,
+            out=res_out,
+            head_slices=head_slices,
+        )
+
+    torch._dynamo.reset()
+    try:
+        with torch.inference_mode():
+            for idx, seq in enumerate((192, 192, 320)):
+                inp = torch.randn(1, seq, dim, device="cuda", dtype=torch.bfloat16) * 0.5
+                c, sn = _make_rope(seq, head_dim, device="cuda")
+                res_base = torch.randn(1, seq, dim, device="cuda", dtype=torch.bfloat16) * 0.3
+                res_eager = res_base.clone()
+                res_compiled = res_base.clone()
+
+                expected = projected_attention(
+                    inp,
+                    qw,
+                    kw,
+                    vw,
+                    ow,
+                    head_dim=head_dim,
+                    q_bias=qb,
+                    k_bias=kb,
+                    v_bias=vb,
+                    o_bias=ob,
+                    q_norm_weight=qn,
+                    k_norm_weight=kn,
+                    cos=c,
+                    sin=sn,
+                    attention=backend,
+                    residual=res_eager,
+                    out=res_eager,
+                    head_slices=head_slices,
+                )
+                actual = run_compiled(inp, c, sn, res_compiled)
+                assert actual.data_ptr() == res_compiled.data_ptr()
+                torch.testing.assert_close(actual, expected, rtol=1e-2, atol=1e-2)
+                if idx == 0:
+                    warmup_compiles = compile_count
+        assert compile_count == warmup_compiles
+    finally:
+        torch._dynamo.reset()
+
+
+@_gpu
+@pytest.mark.gpu
+@pytest.mark.parametrize("weight_kind", ["dense", "convrot_int8"])
+@pytest.mark.parametrize("routing", ["mean", "minmax"])
+def test_gpu_sparse_vsa_projected_attention_out_inductor_single_compile(
+    weight_kind: str,
+    routing: Literal["mean", "minmax"],
+) -> None:
+    """Dense and ConvRot INT8 sparse+VSA projected_attention compile once under Inductor."""
+    if not sparse_piper_native_available():
+        pytest.skip("requires native Sparse Piper GPU support")
+    torch.manual_seed(509)
+    dim, head_dim = 256, 128
+    qw_hp, kw_hp, vw_hp, ow_hp, _, _, _, _ = _make_dense_weights(
+        dim, 2, 2, head_dim, dim, device="cuda", dtype=torch.bfloat16, with_bias=False, seed=511
+    )
+    gw_hp = torch.randn(dim, dim, device="cuda", dtype=torch.bfloat16) * 0.05
+    if weight_kind == "convrot_int8":
+        qw, kw, vw, ow, gw = (_quantize_int8(w) for w in (qw_hp, kw_hp, vw_hp, ow_hp, gw_hp))
+    else:
+        qw, kw, vw, ow, gw = qw_hp, kw_hp, vw_hp, ow_hp, gw_hp
+    qn = torch.randn(head_dim, device="cuda", dtype=torch.bfloat16) * 0.1 + 1.0
+    kn = torch.randn(head_dim, device="cuda", dtype=torch.bfloat16) * 0.1 + 1.0
+
+    sparse_60 = SparsePiperAttention((0.6, 0.6), routing=routing)
+    sparse_100 = SparsePiperAttention((1.0, 1.0), routing=routing)
+
+    inductor = torch._dynamo.lookup_backend("inductor")
+    compile_count = 0
+
+    def counting_inductor(gm: torch.fx.GraphModule, example_inputs: list[object]):
+        nonlocal compile_count
+        compile_count += 1
+        return inductor(gm, example_inputs)
+
+    @torch.compile(backend=counting_inductor, fullgraph=True, dynamic=True)
+    def run_compiled(
+        inp: torch.Tensor,
+        sparse: SparsePiperAttention,
+        block_lengths: torch.Tensor,
+        res_out: torch.Tensor,
+    ) -> torch.Tensor:
+        return piper_kernels.projected_attention(
+            inp,
+            qw,
+            kw,
+            vw,
+            ow,
+            head_dim=head_dim,
+            q_norm_weight=qn,
+            k_norm_weight=kn,
+            sparse=sparse,
+            sparse_key_blocks=2,
+            sparse_query_blocks=2,
+            block_lengths=block_lengths,
+            coarse_gate_weight=gw,
+            coarse_scale=head_dim**-0.5,
+            residual=res_out,
+            out=res_out,
+        )
+
+    torch._dynamo.reset()
+    try:
+        with torch.inference_mode():
+            cases = [
+                (sparse_60, torch.tensor([64, 17, 51], dtype=torch.int32, device="cuda")),
+                (sparse_100, torch.tensor([64, 33, 45], dtype=torch.int32, device="cuda")),
+                (sparse_60, torch.tensor([64, 48, 20, 31], dtype=torch.int32, device="cuda")),
+            ]
+            for idx, (sparse, block_lengths) in enumerate(cases):
+                seq = int(block_lengths.numel()) * 64
+                inp = torch.randn(1, seq, dim, device="cuda", dtype=torch.bfloat16) * 0.5
+                res_base = torch.randn(1, seq, dim, device="cuda", dtype=torch.bfloat16) * 0.3
+                res_eager = res_base.clone()
+                res_compiled = res_base.clone()
+
+                expected = projected_attention(
+                    inp,
+                    qw,
+                    kw,
+                    vw,
+                    ow,
+                    head_dim=head_dim,
+                    q_norm_weight=qn,
+                    k_norm_weight=kn,
+                    sparse=sparse,
+                    sparse_key_blocks=2,
+                    sparse_query_blocks=2,
+                    block_lengths=block_lengths,
+                    coarse_gate_weight=gw,
+                    coarse_scale=head_dim**-0.5,
+                    residual=res_eager,
+                    out=res_eager,
+                )
+                actual = run_compiled(inp, sparse, block_lengths, res_compiled)
+                assert actual.data_ptr() == res_compiled.data_ptr()
+                torch.testing.assert_close(actual, expected, rtol=2e-2, atol=2e-2)
+                if idx == 0:
+                    warmup_compiles = compile_count
+        assert compile_count == warmup_compiles
+    finally:
+        torch._dynamo.reset()

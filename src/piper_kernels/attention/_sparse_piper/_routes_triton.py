@@ -38,14 +38,14 @@ def _select_single_load_block_k(sparse_key_blocks: int) -> int | None:
 
 @triton.jit(do_not_specialize=["capacity", "mask_words", "query_blocks"])
 def _scatter_force_tile_bits(
-    ids_ptr: torch.Tensor,
-    counts_ptr: torch.Tensor,
-    mask_ptr: torch.Tensor,
-    capacity: int,
-    mask_words: int,
-    query_blocks: int,
+    ids_ptr,
+    counts_ptr,
+    mask_ptr,
+    capacity,
+    mask_words,
+    query_blocks,
     block: tl.constexpr,
-) -> None:
+):
     offsets = tl.program_id(0) * block + tl.arange(0, block)
     query = offsets // capacity
     slot = offsets % capacity
@@ -84,11 +84,11 @@ def build_force_tile_bitmask(
 
 
 @triton.jit
-def _route_priority_bits(  # noqa: ANN202
-    scores,  # noqa: ANN001
-    key_offsets,  # noqa: ANN001
-    valid,  # noqa: ANN001
-    force_mask_ptr,  # noqa: ANN001
+def _route_priority_bits(
+    scores,
+    key_offsets,
+    valid,
+    force_mask_ptr,
     has_force: tl.constexpr,
 ):
     ordered_bits = _ordered_float_bits(scores)
@@ -102,9 +102,9 @@ def _route_priority_bits(  # noqa: ANN202
 
 
 @triton.jit
-def _fill_full_keep_routes_kernel(  # noqa: ANN202
-    routes_ptr,  # noqa: ANN001
-    count,  # noqa: ANN001
+def _fill_full_keep_routes_kernel(
+    routes_ptr,
+    count,
     sparse_key_blocks: tl.constexpr,
     block: tl.constexpr,
 ):
@@ -124,7 +124,7 @@ def fill_full_keep_routes(routes: torch.Tensor, sparse_key_blocks: int) -> None:
 
 
 @triton.jit
-def _ordered_float_bits(scores):  # noqa: ANN001, ANN202
+def _ordered_float_bits(scores):
     """Map finite FP32 values to unsigned integers with the same ordering."""
     # Canonicalize signed zero, which compares equal under the reference sort.
     scores = tl.where(scores == 0.0, 0.0, scores)
@@ -134,7 +134,7 @@ def _ordered_float_bits(scores):  # noqa: ANN001, ANN202
 
 
 @triton.jit
-def _select_radix_digit(histogram, prefix, rank):  # noqa: ANN001, ANN202
+def _select_radix_digit(histogram, prefix, rank):
     """Resolve the winning descending radix digit and remaining rank."""
     bins = tl.arange(0, _RADIX_BINS)
     descending_counts = tl.flip(histogram, dim=0)
@@ -153,18 +153,18 @@ def _select_radix_digit(histogram, prefix, rank):  # noqa: ANN001, ANN202
 
 
 @triton.jit
-def _resolve_route_row(  # noqa: PLR0913, PLR0917, ANN202
-    head_keep_blocks_ptr,  # noqa: ANN001
-    route_head_offsets_ptr,  # noqa: ANN001
-    force_mask_ptr,  # noqa: ANN001
-    query_block_offset,  # noqa: ANN001
-    score_batch_stride,  # noqa: ANN001
-    score_head_stride,  # noqa: ANN001
-    score_query_stride,  # noqa: ANN001
-    route_batch_stride,  # noqa: ANN001
-    route_query_stride,  # noqa: ANN001
-    route_route_stride,  # noqa: ANN001
-    force_mask_stride,  # noqa: ANN001
+def _resolve_route_row(
+    head_keep_blocks_ptr,
+    route_head_offsets_ptr,
+    force_mask_ptr,
+    query_block_offset,
+    score_batch_stride,
+    score_head_stride,
+    score_query_stride,
+    route_batch_stride,
+    route_query_stride,
+    route_route_stride,
+    force_mask_stride,
 ):
     """Compute score/output row bases, head keep count, and force row pointer."""
     query_block = tl.program_id(0)
@@ -185,15 +185,15 @@ def _resolve_route_row(  # noqa: PLR0913, PLR0917, ANN202
 
 
 @triton.jit
-def _tiled_radix_select_pass(  # noqa: ANN202
-    scores_ptr,  # noqa: ANN001
-    score_base,  # noqa: ANN001
-    sparse_key_blocks,  # noqa: ANN001
-    prefix,  # noqa: ANN001
-    rank,  # noqa: ANN001
+def _tiled_radix_select_pass(
+    scores_ptr,
+    score_base,
+    sparse_key_blocks,
+    prefix,
+    rank,
     shift: tl.constexpr,
     selector_tile: tl.constexpr,
-    force_mask_ptr,  # noqa: ANN001
+    force_mask_ptr,
     has_force: tl.constexpr,
 ):
     """Select one radix byte while streaming a score row in fixed tiles."""
@@ -213,11 +213,11 @@ def _tiled_radix_select_pass(  # noqa: ANN202
 
 
 @triton.jit
-def _in_register_radix_select_pass(  # noqa: ANN202
-    ordered_bits,  # noqa: ANN001
-    valid,  # noqa: ANN001
-    prefix,  # noqa: ANN001
-    rank,  # noqa: ANN001
+def _in_register_radix_select_pass(
+    ordered_bits,
+    valid,
+    prefix,
+    rank,
     shift: tl.constexpr,
 ):
     """Select one radix byte from score priorities already loaded in registers."""
@@ -230,24 +230,24 @@ def _in_register_radix_select_pass(  # noqa: ANN202
 
 
 @triton.jit(do_not_specialize=_RADIX_DO_NOT_SPECIALIZE)
-def _tiled_radix_select_packed_routes_kernel(  # noqa: PLR0913, PLR0917
-    scores_ptr: torch.Tensor,
-    routes_ptr: torch.Tensor,
-    head_keep_blocks_ptr: torch.Tensor,
-    route_head_offsets_ptr: torch.Tensor,
-    force_mask_ptr: torch.Tensor,
-    sparse_key_blocks: int,
-    query_block_offset: int,
-    score_batch_stride: int,
-    score_head_stride: int,
-    score_query_stride: int,
-    route_batch_stride: int,
-    route_query_stride: int,
-    route_route_stride: int,
-    force_mask_stride: int,
+def _tiled_radix_select_packed_routes_kernel(
+    scores_ptr,
+    routes_ptr,
+    head_keep_blocks_ptr,
+    route_head_offsets_ptr,
+    force_mask_ptr,
+    sparse_key_blocks,
+    query_block_offset,
+    score_batch_stride,
+    score_head_stride,
+    score_query_stride,
+    route_batch_stride,
+    route_query_stride,
+    route_route_stride,
+    force_mask_stride,
     selector_tile: tl.constexpr,
     has_force: tl.constexpr,
-) -> None:
+):
     """Select exact stable FP32 top-k routes with runtime row dimensions."""
     score_base, output_base, rank, force_row = _resolve_route_row(
         head_keep_blocks_ptr,
@@ -343,24 +343,24 @@ def _tiled_radix_select_packed_routes_kernel(  # noqa: PLR0913, PLR0917
 
 
 @triton.jit(do_not_specialize=_RADIX_DO_NOT_SPECIALIZE)
-def _single_load_radix_select_packed_routes_kernel(  # noqa: PLR0913, PLR0917
-    scores_ptr: torch.Tensor,
-    routes_ptr: torch.Tensor,
-    head_keep_blocks_ptr: torch.Tensor,
-    route_head_offsets_ptr: torch.Tensor,
-    force_mask_ptr: torch.Tensor,
-    sparse_key_blocks: int,
-    query_block_offset: int,
-    score_batch_stride: int,
-    score_head_stride: int,
-    score_query_stride: int,
-    route_batch_stride: int,
-    route_query_stride: int,
-    route_route_stride: int,
-    force_mask_stride: int,
+def _single_load_radix_select_packed_routes_kernel(
+    scores_ptr,
+    routes_ptr,
+    head_keep_blocks_ptr,
+    route_head_offsets_ptr,
+    force_mask_ptr,
+    sparse_key_blocks,
+    query_block_offset,
+    score_batch_stride,
+    score_head_stride,
+    score_query_stride,
+    route_batch_stride,
+    route_query_stride,
+    route_route_stride,
+    force_mask_stride,
     block_k: tl.constexpr,
     has_force: tl.constexpr,
-) -> None:
+):
     """Select exact stable FP32 top-k routes from one register-resident score load."""
     score_base, output_base, rank, force_row = _resolve_route_row(
         head_keep_blocks_ptr,

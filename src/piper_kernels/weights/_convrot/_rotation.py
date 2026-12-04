@@ -12,11 +12,14 @@ from piper_kernels.weights._convrot.triton import rotate_input
 SUPPORTED_GROUP_SIZES = (16, 64, 256)
 
 
-def validate_group_size(group_size: int) -> None:
-    """Validate a regular block-Hadamard group size supported by ConvRot."""
-    if group_size not in SUPPORTED_GROUP_SIZES:
-        supported = ", ".join(map(str, SUPPORTED_GROUP_SIZES))
-        raise ValueError(f"ConvRot group size must be one of {supported}, got {group_size}")
+def validate_group_size(group_size: int) -> int:
+    """Validate and concretize a regular block-Hadamard group size supported by ConvRot."""
+    if not isinstance(group_size, bool):
+        for supported in SUPPORTED_GROUP_SIZES:
+            if group_size == supported:
+                return supported
+    supported_list = ", ".join(map(str, SUPPORTED_GROUP_SIZES))
+    raise ValueError(f"ConvRot group size must be one of {supported_list}, got {group_size}")
 
 
 def build_hadamard(

@@ -326,3 +326,74 @@ def test_routing_rejects_invalid_routing_mode() -> None:
         )
     with pytest.raises(ValueError, match="routing"):
         SparsePiperAttention((0.5,), routing="invalid")
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("routing", ["mean", "minmax"])
+@pytest.mark.parametrize("padded", [False, True])
+def test_sparse_piper_coarse_residual_inductor_dynamic_sequence_single_compile(
+    routing: str,
+    padded: bool,
+) -> None:
+    """Coarse residual compiles once under Inductor across dynamic sequence lengths."""
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+
+    inductor = torch._dynamo.lookup_backend("inductor")
+    compile_count = 0
+
+    def counting_inductor(gm: torch.fx.GraphModule, example_inputs: list[object]):
+        nonlocal compile_count
+        compile_count += 1
+        return inductor(gm, example_inputs)
+
+    @torch.compile(backend=counting_inductor, fullgraph=True, dynamic=True)
+    def run_compiled(
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        gate: torch.Tensor,
+        block_lengths: torch.Tensor | None,
+    ) -> torch.Tensor:
+        return sparse_piper_coarse_residual(
+            query,
+            key,
+            value,
+            gate,
+            routing=routing,  # type: ignore[arg-type]
+            coarse_scale=128**-0.5,
+            block_lengths=block_lengths,
+        )
+
+    torch.manual_seed(920)
+    torch._dynamo.reset()
+    try:
+        with torch.inference_mode():
+            lengths_cases: list[tuple[int, torch.Tensor | None]] = (
+                [
+                    (192, torch.tensor([64, 33, 51], dtype=torch.int32, device="cuda")),
+                    (192, torch.tensor([64, 17, 45], dtype=torch.int32, device="cuda")),
+                    (256, torch.tensor([64, 48, 20, 31], dtype=torch.int32, device="cuda")),
+                ]
+                if padded
+                else [(192, None), (192, None), (150, None)]
+            )
+            for seq, block_lengths in lengths_cases:
+                q, k, v, g = (
+                    torch.randn(1, seq, 2, 128, device="cuda", dtype=torch.bfloat16)
+                    for _ in range(4)
+                )
+                expected = sparse_piper_coarse_residual(
+                    q,
+                    k,
+                    v,
+                    g,
+                    routing=routing,  # type: ignore[arg-type]
+                    coarse_scale=128**-0.5,
+                    block_lengths=block_lengths,
+                )
+                actual = run_compiled(q, k, v, g, block_lengths)
+                torch.testing.assert_close(actual, expected, rtol=1e-2, atol=1e-2)
+        assert compile_count == 1
+    finally:
+        torch._dynamo.reset()

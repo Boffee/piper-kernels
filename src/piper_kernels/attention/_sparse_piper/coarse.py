@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable
 from typing import Literal
 
 import torch
@@ -182,17 +181,39 @@ def _apply_coarse_attention_residual_unchecked(
     return (coarse_gate.float() * expanded).to(coarse_gate.dtype).contiguous()
 
 
-def _apply_chunked_coarse_residual(
-    pooled_value: torch.Tensor,
-    coarse_gate: torch.Tensor,
-    score_chunks: Iterable[tuple[int, torch.Tensor]],
+def _compute_coarse_blocks_unchecked(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    *,
+    resolved_blocks: int,
+    coarse_scale: float,
+    routing_mode: int,
+    block_lengths: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Apply and concatenate validated coarse-score chunks before the gated residual."""
+    """Compute FP32 block-level coarse attention outputs for validated inputs."""
+    from ._routing import _sequence_block_summaries_validated, score_chunks  # noqa: PLC0415
+
+    query_head_major = query.transpose(1, 2)
+    coarse_key = key.transpose(1, 2)[:, :, : resolved_blocks * _BLOCK_ROWS]
+    query_summary, key_primary, key_aux = _sequence_block_summaries_validated(
+        query_head_major,
+        coarse_key,
+        routing_mode,
+        block_lengths,
+    )
+    pooled_value = _mean_pool_token_blocks(value, block_lengths)[:, :, :resolved_blocks]
     coarse_chunks = [
-        _coarse_attention_unchecked(scores, pooled_value) for _query_offset, scores in score_chunks
+        _coarse_attention_unchecked(scores, pooled_value)
+        for _query_offset, scores in score_chunks(
+            query_summary,
+            key_primary,
+            key_aux,
+            routing_mode,
+            score_scale=coarse_scale,
+        )
     ]
-    coarse_output = coarse_chunks[0] if len(coarse_chunks) == 1 else torch.cat(coarse_chunks, dim=2)
-    return _apply_coarse_attention_residual_unchecked(coarse_output, coarse_gate)
+    return coarse_chunks[0] if len(coarse_chunks) == 1 else torch.cat(coarse_chunks, dim=2)
 
 
 def _coarse_residual_impl(
@@ -207,8 +228,6 @@ def _coarse_residual_impl(
     block_lengths: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Apply the common Q/K/V-derived coarse residual implementation."""
-    from ._routing import _sequence_block_summaries_validated, score_chunks  # noqa: PLC0415
-
     validate_routing_mode(routing_mode)
     resolved_blocks = validate_coarse_residual_inputs(
         query,
@@ -220,26 +239,38 @@ def _coarse_residual_impl(
         block_lengths,
         routing_label=_ROUTING_NAME_BY_MODE[routing_mode],
     )
-    query_head_major = query.transpose(1, 2)
-    coarse_key = key.transpose(1, 2)[:, :, : resolved_blocks * _BLOCK_ROWS]
-    query_summary, key_primary, key_aux = _sequence_block_summaries_validated(
-        query_head_major,
-        coarse_key,
-        routing_mode,
-        block_lengths,
+    resolved_scale = validate_coarse_scale(coarse_scale)
+    needs_grad = torch.is_grad_enabled() and any(
+        tensor.requires_grad for tensor in (query, key, value)
     )
-    pooled_value = _mean_pool_token_blocks(value, block_lengths)[:, :, :resolved_blocks]
-    return _apply_chunked_coarse_residual(
-        pooled_value,
-        coarse_gate,
-        score_chunks(
-            query_summary,
-            key_primary,
-            key_aux,
+    if needs_grad:
+        coarse_output = _compute_coarse_blocks_unchecked(
+            query,
+            key,
+            value,
+            resolved_blocks=resolved_blocks,
+            coarse_scale=resolved_scale,
+            routing_mode=routing_mode,
+            block_lengths=block_lengths,
+        )
+    else:
+        from .dispatch import (  # noqa: PLC0415
+            _COARSE_ONLY_RATIO_PROFILE,
+            _sparse_piper_attention_op,
+        )
+
+        coarse_output = _sparse_piper_attention_op(
+            query,
+            key,
+            value,
+            _COARSE_ONLY_RATIO_PROFILE,
+            resolved_blocks,
+            resolved_scale,
             routing_mode,
-            score_scale=coarse_scale,
-        ),
-    )
+            block_lengths,
+            coarse_only=True,
+        )
+    return _apply_coarse_attention_residual_unchecked(coarse_output, coarse_gate)
 
 
 def sparse_piper_coarse_residual(

@@ -63,8 +63,7 @@ def _is_sparse_piper(value: object) -> TypeGuard[SparsePiperAttention]:
 
 def _leaf_tensors(tensor: torch.Tensor) -> tuple[torch.Tensor, ...]:
     if isinstance(tensor, QuantizedWeight):
-        names, _ = tensor.__tensor_flatten__()
-        return tuple(getattr(tensor, name) for name in names)
+        return tensor._storage_tensors()
     return (tensor,)
 
 

@@ -2,7 +2,6 @@
 
 # Triton's JIT launcher, constexpr arguments, and wide kernel signatures are not
 # fully represented by Python typing rules.
-# ruff: noqa: ANN001, ANN202, PLR0913, PLR0917
 # pyright: reportArgumentType=false, reportCallIssue=false, reportIndexIssue=false
 
 from __future__ import annotations

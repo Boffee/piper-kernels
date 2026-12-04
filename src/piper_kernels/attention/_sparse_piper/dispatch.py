@@ -32,6 +32,9 @@ from ._routing import (
     packed_routes_from_sequences,
     packed_routes_from_summaries,
 )
+from .coarse import _compute_coarse_blocks_unchecked
+
+_COARSE_ONLY_RATIO_PROFILE = _SparsePiperRatioProfile(())
 
 
 class SparsePiperAttention(torch.nn.Module):
@@ -354,8 +357,19 @@ def _sparse_piper_attention_op(  # noqa: PLR0913, PLR0917
     sparse_query_blocks: int | None = None,
     force_tile_ids: torch.Tensor | None = None,
     force_tile_counts: torch.Tensor | None = None,
+    coarse_only: bool = False,
 ) -> torch.Tensor:
     validate_routing_mode(routing_mode)
+    if coarse_only:
+        return _compute_coarse_blocks_unchecked(
+            query,
+            key,
+            value,
+            resolved_blocks=sparse_key_blocks,
+            coarse_scale=scale,
+            routing_mode=routing_mode,
+            block_lengths=block_lengths,
+        )
     layout = _resolve_route_layout(
         ratio_profile.units,
         sparse_key_blocks,
@@ -385,12 +399,25 @@ def _sparse_piper_attention_op_fake(
     _sparse_key_blocks: int,
     _scale: float,
     routing_mode: int,
-    _block_lengths: torch.Tensor | None = None,
+    block_lengths: torch.Tensor | None = None,
     _sparse_query_blocks: int | None = None,
     _force_tile_ids: torch.Tensor | None = None,
     _force_tile_counts: torch.Tensor | None = None,
+    coarse_only: bool = False,
 ) -> torch.Tensor:
     validate_routing_mode(routing_mode)
+    if coarse_only:
+        batch, seq_len, heads, head_dim = query.shape
+        query_blocks = (
+            block_lengths.numel()
+            if block_lengths is not None
+            else (seq_len + _BLOCK_ROWS - 1) // _BLOCK_ROWS
+        )
+        return torch.empty(
+            (batch, heads, query_blocks, head_dim),
+            device=query.device,
+            dtype=torch.float32,
+        )
     if query.device.type not in ("cuda", "meta"):
         raise ValueError(
             "Sparse Piper Attention requires a supported NVIDIA SM80+ or AMD RDNA4 GPU, "

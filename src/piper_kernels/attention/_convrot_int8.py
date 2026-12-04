@@ -142,19 +142,32 @@ def _resolve_chunk_rows(chunk_rows: int | None, alignment: int) -> int:
     return max(alignment, (chunk_rows // alignment) * alignment)
 
 
+type _Int8SourceCacheEntry = tuple[
+    torch.Tensor,
+    int,
+    torch.Tensor | None,
+    tuple[torch.Tensor, torch.Tensor],
+]
+
+
 def _prepare_int8_source(
     source: torch.Tensor,
     weight: ConvRotInt8Tensor,
     *,
     prepared_input: PreparedInput | None,
     source_is_primary: bool,
-    cache: dict[tuple[int, int, int | None], tuple[torch.Tensor, torch.Tensor]],
+    cache: list[_Int8SourceCacheEntry],
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    scale_key = None if weight.act_per_tensor_scale is None else id(weight.act_per_tensor_scale)
-    key = (id(source), weight.group_size, scale_key)
-    cached = cache.get(key)
-    if cached is not None:
-        return cached
+    # Match entries by object identity (`is`) rather than `id(...)` dict keys so
+    # TorchDynamo does not install per-activation ID_MATCH guards that recompile
+    # on every newly allocated input tensor.
+    for cached_source, cached_group_size, cached_scale, cached_pair in cache:
+        if (
+            cached_source is source
+            and cached_group_size == weight.group_size
+            and cached_scale is weight.act_per_tensor_scale
+        ):
+            return cached_pair
     if (
         source_is_primary
         and prepared_input is not None
@@ -167,14 +180,14 @@ def _prepare_int8_source(
             prepared_input.data.view(source.shape[0], source.shape[1], source.shape[2]),
             prepared_input.scale.view(source.shape[0], source.shape[1]),
         )
-        cache[key] = pair
+        cache.append((source, weight.group_size, weight.act_per_tensor_scale, pair))
         return pair
     pair = int8_linear_ops.prepare_input(
         source.contiguous(),
         weight.group_size,
         input_scale=weight.act_per_tensor_scale,
     )
-    cache[key] = pair
+    cache.append((source, weight.group_size, weight.act_per_tensor_scale, pair))
     return pair
 
 
@@ -351,7 +364,7 @@ def try_run_dense(input: torch.Tensor, plan: _AttentionPlan) -> torch.Tensor | N
     qk_quant = dense_quantized_dispatch.select_qk_quantization(
         AcceleratorTarget.from_device(input.device)
     )
-    prep_cache: dict[tuple[int, int, int | None], tuple[torch.Tensor, torch.Tensor]] = {}
+    prep_cache: list[_Int8SourceCacheEntry] = []
     q_in = _prepare_int8_source(
         input, w.q, prepared_input=plan.prepared_input, source_is_primary=True, cache=prep_cache
     )
@@ -689,7 +702,7 @@ def try_run_sparse(input: torch.Tensor, plan: _AttentionPlan) -> torch.Tensor | 
     assert t.sin is not None
 
     value_format = int(sparse_attn_backend.require_attention_backend(input).value_format)
-    prep_cache: dict[tuple[int, int, int | None], tuple[torch.Tensor, torch.Tensor]] = {}
+    prep_cache: list[_Int8SourceCacheEntry] = []
     q_in = _prepare_int8_source(
         input, w.q, prepared_input=plan.prepared_input, source_is_primary=True, cache=prep_cache
     )

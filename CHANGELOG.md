@@ -39,6 +39,22 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
   `trellis_attention_decode`). `merge_attention_lse` remains exported from
   `piper_kernels.attention` with its fused Triton GPU path intact.
 
+### Fixed
+
+- `piper_kernels.attention` / `piper_kernels.weights`: fixed four `torch.compile(...,
+  fullgraph=True, dynamic=True)` / TorchInductor bugs affecting `projected_attention`
+  and `sparse_piper_coarse_residual` on Python 3.14 — quantized `out=` overlap checking
+  now inspects `QuantizedWeight` storage tensors directly instead of calling
+  `__tensor_flatten__()`, `ConvRotInt8Tensor` / `ConvRotTrellisTensor` concretize
+  `group_size` via `validate_group_size` so `head_slices > 1` slicing does not leak
+  `SymInt` attributes into Dynamo's `SourcelessBuilder`, ConvRot INT8 input prep caches
+  match activations by object identity (`is`) instead of `id(...)` dict keys (eliminating
+  per-call Dynamo recompiles), and `sparse_piper_coarse_residual` routes non-grad block
+  scoring through `sparse_piper_attention(..., coarse_only=True)` with invalid
+  `torch.Tensor` pointer annotations removed across `_sparse_piper` `@triton.jit` kernels
+  (verified live on RTX 5090 `sm120` and CPU; live SM8x, AMD ROCm, and Windows remain
+  unexercised locally).
+
 ## [0.9.0rc4] - 2026-12-03
 
 ### Changed
