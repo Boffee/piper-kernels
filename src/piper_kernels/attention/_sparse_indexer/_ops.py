@@ -29,7 +29,7 @@ from ._cache import (
     _SymInt,
     _tensors_may_overlap,
 )
-from .triton import sparse_indexer_topk_triton, update_sparse_indexer_keys_triton_
+from .driver import sparse_indexer_topk_triton, update_sparse_indexer_keys_triton_
 
 _VALIDATED_TOPK: ContextVar[tuple[tuple[int, ...], float] | None] = ContextVar(
     "piper_sparse_indexer_topk_validated_state", default=None
@@ -239,10 +239,12 @@ def _sparse_indexer_topk_op(  # noqa: PLR0913, PLR0917 - PyTorch custom_op schem
         _VALIDATED_TOPK.set(None)
     if cached is not None and cached[0] == tensor_ids:
         resolved_scale = cached[1]
+        target_checked = True
     else:
         checked_ag = _TOPK_AUTOGRAD_CHECKED.get()
         if checked_ag != tensor_ids:
             _reject_autograd(*non_null, operator="sparse_indexer_topk")
+        target_checked = not _is_fake_or_compiling(non_null)
         resolved_scale = _validate_topk_inputs(
             query,
             key,
@@ -257,7 +259,7 @@ def _sparse_indexer_topk_op(  # noqa: PLR0913, PLR0917 - PyTorch custom_op schem
             query_offset_scalar,
             num_key_blocks,
             return_open_tail,
-            check_target=not _is_fake_or_compiling(non_null),
+            check_target=target_checked,
         )
 
     batch, seq_q = query.shape[0], query.shape[1]
@@ -270,7 +272,7 @@ def _sparse_indexer_topk_op(  # noqa: PLR0913, PLR0917 - PyTorch custom_op schem
         t_lens = torch.empty(tail_shape, dtype=torch.int32, device=device)
         return ids, counts, t_starts, t_lens
 
-    if not runtime.supports_device(device):
+    if not target_checked and not runtime.supports_device(device):
         raise ValueError(f"sparse_indexer_topk requires a supported CUDA or ROCm GPU, got {device}")
 
     eff_right = 0 if is_causal else window_right

@@ -15,6 +15,10 @@ from piper_kernels.attention import (
     sparse_indexer_topk,
     update_sparse_indexer_keys_,
 )
+from piper_kernels.attention._sparse_indexer.reference import (
+    sparse_indexer_topk_reference,
+    update_sparse_indexer_keys_reference_,
+)
 
 _OPCHECK_UTILS = (
     "test_schema",
@@ -30,131 +34,11 @@ _REQUIRE_GPU = pytest.mark.skipif(
 
 
 # ---------------------------------------------------------------------------
-# Independent portable PyTorch oracles (no private piper_kernels imports)
+# Reference-backed parity helpers
 # ---------------------------------------------------------------------------
 
 
-def _oracle_rotate_half(x: torch.Tensor) -> torch.Tensor:
-    half = x.shape[-1] // 2
-    return torch.cat((-x[..., half:], x[..., :half]), dim=-1)
-
-
-def _oracle_apply_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
-    rope_dim = cos.shape[-1]
-    x_rope = x[..., :rope_dim].to(torch.float32)
-    rot = x_rope * cos.to(torch.float32) + _oracle_rotate_half(x_rope) * sin.to(torch.float32)
-    if rope_dim == x.shape[-1]:
-        return rot
-    return torch.cat((rot, x[..., rope_dim:].to(torch.float32)), dim=-1)
-
-
-def _oracle_topk(  # noqa: PLR0912, PLR0913, PLR0915
-    query: torch.Tensor,
-    key: torch.Tensor,
-    top_k: int,
-    *,
-    head_weights: torch.Tensor | None = None,
-    k_group: int = 1,
-    scale: float | None = None,
-    is_causal: bool = True,
-    window_left: int | None = None,
-    window_right: int | None = None,
-    query_offset: int | torch.Tensor | None = None,
-    num_key_blocks: torch.Tensor | None = None,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    dev = query.device
-    batch, seq_q, _h_idx, d_idx = query.shape
-    k_blocks = key.shape[1]
-    resolved_scale = (d_idx**-0.5) if scale is None else float(scale)
-    eff_right = 0 if is_causal else window_right
-
-    if query_offset is None:
-        q_off = torch.zeros((batch, 1), dtype=torch.int64, device=dev)
-    elif isinstance(query_offset, torch.Tensor):
-        q_off = query_offset.to(torch.int64).unsqueeze(1)
-    else:
-        q_off = torch.full((batch, 1), int(query_offset), dtype=torch.int64, device=dev)
-
-    p_q = q_off + torch.arange(seq_q, dtype=torch.int64, device=dev).unsqueeze(0)
-    if num_key_blocks is None:
-        avail = torch.full((batch, 1), k_blocks, dtype=torch.int64, device=dev)
-    else:
-        avail = num_key_blocks.to(torch.int64).clamp(0, k_blocks).unsqueeze(1)
-
-    if eff_right is not None:
-        max_tok = p_q + int(eff_right)
-        complete = torch.where(
-            max_tok >= 0,
-            torch.div(max_tok + 1, k_group, rounding_mode="floor"),
-            torch.zeros_like(max_tok),
-        )
-        b_end = torch.minimum(avail, complete)
-    else:
-        max_tok = None
-        complete = avail.expand(batch, seq_q)
-        b_end = avail.expand(batch, seq_q)
-
-    if window_left is not None:
-        min_tok = p_q - int(window_left)
-        b_start = torch.minimum(
-            torch.where(
-                min_tok > 0,
-                torch.div(min_tok, k_group, rounding_mode="floor"),
-                torch.zeros_like(min_tok),
-            ),
-            b_end,
-        )
-    else:
-        min_tok = None
-        b_start = torch.zeros_like(b_end)
-
-    visible = (b_end - b_start).clamp_min(0)
-    counts = visible.clamp(max=top_k).to(torch.int32)
-
-    if max_tok is not None:
-        raw_t_start = complete * k_group
-        raw_t_end = (max_tok + 1).clamp_min(0)
-        t_start = torch.maximum(raw_t_start, min_tok) if min_tok is not None else raw_t_start
-        t_start = torch.where(max_tok >= 0, t_start, torch.zeros_like(t_start))
-        t_len = (raw_t_end - t_start).clamp_min(0)
-        tail_starts = t_start.to(torch.int32)
-        tail_lens = t_len.to(torch.int32)
-    else:
-        tail_starts = (avail.expand(batch, seq_q) * k_group).to(torch.int32)
-        tail_lens = torch.zeros((batch, seq_q), dtype=torch.int32, device=dev)
-
-    if batch == 0 or seq_q == 0 or top_k == 0 or k_blocks == 0:
-        ids = torch.full((batch, seq_q, top_k), -1, dtype=torch.int32, device=dev)
-        return ids, counts, tail_starts, tail_lens
-
-    dots = torch.matmul(query.float(), key.float().transpose(-1, -2).unsqueeze(1))
-    act = torch.relu(dots * resolved_scale)
-    if head_weights is not None:
-        scores = (act * head_weights.float().unsqueeze(-1)).sum(dim=-2)
-    else:
-        scores = act.sum(dim=-2)
-    scores = torch.where(scores == 0.0, torch.zeros_like(scores), scores)
-
-    k_idx = torch.arange(k_blocks, dtype=torch.int64, device=dev).view(1, 1, k_blocks)
-    in_vis = (k_idx >= b_start.unsqueeze(-1)) & (k_idx < b_end.unsqueeze(-1))
-    masked = scores.masked_fill(~in_vis, -float("inf"))
-
-    k_sel = min(top_k, k_blocks)
-    _, sorted_idx = masked.sort(dim=-1, descending=True, stable=True)
-    picked = sorted_idx[..., :k_sel].sort(dim=-1).values
-    if k_sel < top_k:
-        picked = torch.cat(
-            (picked, torch.full((batch, seq_q, top_k - k_sel), -1, dtype=torch.int64, device=dev)),
-            dim=-1,
-        )
-
-    slot = torch.arange(top_k, dtype=torch.int64, device=dev).view(1, 1, top_k)
-    short_ids = torch.where(slot < visible.unsqueeze(-1), b_start.unsqueeze(-1) + slot, -1)
-    ids = torch.where((visible <= top_k).unsqueeze(-1), short_ids, picked).to(torch.int32)
-    return ids, counts, tail_starts, tail_lens
-
-
-def _oracle_compress_sequence(
+def _reference_compress_sequence(
     raw_keys: torch.Tensor,
     *,
     k_group: int,
@@ -164,22 +48,31 @@ def _oracle_compress_sequence(
     norm_eps: float = 1e-6,
     weight_offset: float = 1.0,
 ) -> torch.Tensor:
-    """Reference Qwen4 compression over a complete raw key sequence ``[B, S, D]``."""
+    """Run authoritative ``update_sparse_indexer_keys_reference_`` over ``[B, S, D]``."""
     batch, seq_len, d_idx = raw_keys.shape
     num_blocks = seq_len // k_group
     if num_blocks == 0:
         return raw_keys.new_empty((batch, 0, d_idx))
-    groups = raw_keys[:, : num_blocks * k_group].reshape(batch, num_blocks, k_group, d_idx)
-    pooled = groups.to(torch.float32).mean(dim=2)
-    if norm_weight is not None:
-        var = pooled.pow(2).mean(dim=-1, keepdim=True)
-        pooled = pooled * torch.rsqrt(var + norm_eps)
-        pooled = pooled * (weight_offset + norm_weight.to(torch.float32))
-    if cos is not None and sin is not None:
-        g_cos = cos[:, 0 : num_blocks * k_group : k_group]
-        g_sin = sin[:, 0 : num_blocks * k_group : k_group]
-        pooled = _oracle_apply_rope(pooled, g_cos, g_sin)
-    return pooled.to(raw_keys.dtype)
+    rope_dim = None if cos is None else int(cos.shape[-1])
+    ref_cache = SparseIndexerKeyCache.empty(
+        batch,
+        num_blocks,
+        d_idx,
+        k_group=k_group,
+        rope_dim=rope_dim,
+        dtype=raw_keys.dtype,
+        device=raw_keys.device,
+    )
+    update_sparse_indexer_keys_reference_(
+        raw_keys,
+        ref_cache,
+        cos=cos,
+        sin=sin,
+        norm_weight=norm_weight,
+        norm_eps=norm_eps,
+        weight_offset=weight_offset,
+    )
+    return ref_cache.pooled_keys
 
 
 def _assert_topk_close(
@@ -469,7 +362,7 @@ def test_sparse_indexer_topk_shapes_and_weights_parity(
             query_offset=q_off,
             return_open_tail=True,
         )
-    ref_ids, ref_cnt, ref_ts, ref_tl = _oracle_topk(
+    ref_ids, ref_cnt, ref_ts, ref_tl = sparse_indexer_topk_reference(
         q,
         k,
         top_k,
@@ -477,6 +370,7 @@ def test_sparse_indexer_topk_shapes_and_weights_parity(
         k_group=k_group,
         is_causal=True,
         query_offset=q_off,
+        return_open_tail=True,
     )
     assert torch.equal(got_ts, ref_ts)
     assert torch.equal(got_tl, ref_tl)
@@ -635,7 +529,7 @@ def test_sparse_indexer_topk_windows_variable_batch_and_strided() -> None:
                 num_key_blocks=num_key_blocks,
                 return_open_tail=True,
             )
-        ref = _oracle_topk(
+        ref = sparse_indexer_topk_reference(
             q,
             k,
             top_k=16,
@@ -646,6 +540,7 @@ def test_sparse_indexer_topk_windows_variable_batch_and_strided() -> None:
             window_right=win_r,
             query_offset=q_offsets,
             num_key_blocks=num_key_blocks,
+            return_open_tail=True,
         )
         assert torch.equal(got[2], ref[2])
         assert torch.equal(got[3], ref[3])
@@ -660,7 +555,10 @@ def test_sparse_indexer_topk_windows_variable_batch_and_strided() -> None:
         pytest.param(1, 4, 256, 16384, 512, False, id="split-row-decode-q1-16k"),
         pytest.param(4, 16, 256, 16384, 512, False, id="split-row-mtp-q4-16k"),
         pytest.param(1, 32, 128, 16384, 2048, True, id="split-row-dsa-q1-top2048"),
+        pytest.param(1, 4, 256, 32768, 512, False, id="parallel-hist-decode-q1-32k"),
+        pytest.param(1, 32, 128, 32768, 2048, True, id="parallel-hist-dsa-q1-32k-top2048"),
         pytest.param(600, 4, 128, 32768, 512, False, id="multi-chunk-prefill-q600-32k"),
+        pytest.param(80, 16, 128, 262144, 512, False, id="multi-chunk-parallel-hist-q80-262k"),
     ],
 )
 def test_sparse_indexer_topk_split_row_and_chunked_paths(
@@ -696,11 +594,14 @@ def test_sparse_indexer_topk_split_row_and_chunked_paths(
         )
 
     # Check a subset of query rows against oracle for multi-chunk prefill to keep test fast.
-    check_rows = list(range(seq_q)) if seq_q <= 8 else [0, 1, 127, 128, 255, 256, seq_q - 1]
+    if seq_q <= 8:
+        check_rows = list(range(seq_q))
+    else:
+        check_rows = sorted({0, 1, 63, 64, 65, 127, 128, 255, 256, seq_q - 1} & set(range(seq_q)))
     for qi in check_rows:
         q_slice = q[:, qi : qi + 1]
         w_slice = None if w is None else w[:, qi : qi + 1]
-        ref_ids, ref_cnt, ref_ts, ref_tl = _oracle_topk(
+        ref_ids, ref_cnt, ref_ts, ref_tl = sparse_indexer_topk_reference(
             q_slice,
             k,
             top_k,
@@ -708,6 +609,7 @@ def test_sparse_indexer_topk_split_row_and_chunked_paths(
             k_group=k_group,
             is_causal=True,
             query_offset=q_off + qi,
+            return_open_tail=True,
         )
         assert torch.equal(got_ts[:, qi : qi + 1], ref_ts)
         assert torch.equal(got_tl[:, qi : qi + 1], ref_tl)
@@ -725,22 +627,45 @@ def test_sparse_indexer_topk_split_row_and_chunked_paths(
 
 @pytest.mark.gpu
 @_REQUIRE_GPU
-def test_sparse_indexer_topk_split_row_tie_boundary_determinism() -> None:
-    """Verify exact ascending-ID tie-breaking across split-row boundaries."""
+@pytest.mark.parametrize("k_blocks", [16384, 32768], ids=["1cta-16k", "parallel-hist-32k"])
+def test_sparse_indexer_topk_split_row_tie_boundary_determinism(k_blocks: int) -> None:
+    """Verify exact ascending-ID tie-breaking across fast-path, exact-zero, and overflow ties."""
     dev = torch.device("cuda:0")
-    k_blocks, top_k = 16384, 512
+    top_k = 512
     q = torch.ones((1, 1, 4, 128), device=dev, dtype=torch.float32)
-    # All blocks score 0.0 except 10 scattered positive spikes across splits.
-    k = -torch.ones((1, k_blocks, 128), device=dev, dtype=torch.float32)
-    spikes = [500, 1024, 3000, 4096, 7777, 8192, 12000, 15000, 16000, 16383]
-    for s in spikes:
-        k[0, s] = 1.5
+    spikes = [500, 1024, 3000, 4096, 7777, 8192, 12000, 15000, k_blocks - 50, k_blocks - 1]
 
+    # 1. Exact-zero massive-tie fallback (non-spike blocks score 0.0 -> n_cands > cand_cap).
+    k_zero = -torch.ones((1, k_blocks, 128), device=dev, dtype=torch.float32)
+    for s in spikes:
+        k_zero[0, s] = 1.5
     with torch.inference_mode():
-        ids, cnt = sparse_indexer_topk(q, k, top_k=top_k, is_causal=False)
-    ref_ids, ref_cnt, _, _ = _oracle_topk(q, k, top_k=top_k, is_causal=False)
-    assert torch.equal(cnt, ref_cnt)
-    assert torch.equal(ids, ref_ids)
+        ids_z, cnt_z = sparse_indexer_topk(q, k_zero, top_k=top_k, is_causal=False)
+    ref_ids_z, ref_cnt_z = sparse_indexer_topk_reference(q, k_zero, top_k=top_k, is_causal=False)
+    assert torch.equal(cnt_z, ref_cnt_z)
+    assert torch.equal(ids_z, ref_ids_z)
+
+    # 2. Moderate non-zero ties (1000 tied blocks <= cand_cap -> exercises unordered ID tie-break).
+    k_med = -torch.ones((1, k_blocks, 128), device=dev, dtype=torch.float32)
+    k_med[0, 17 : 17 + 1000 * 15 : 15] = 0.75
+    for s in spikes:
+        k_med[0, s] = 1.5
+    with torch.inference_mode():
+        ids_m, cnt_m = sparse_indexer_topk(q, k_med, top_k=top_k, is_causal=False)
+    ref_ids_m, ref_cnt_m = sparse_indexer_topk_reference(q, k_med, top_k=top_k, is_causal=False)
+    assert torch.equal(cnt_m, ref_cnt_m)
+    assert torch.equal(ids_m, ref_ids_m)
+
+    # 3. Massive non-zero ties (12000 identical positive blocks > cand_cap -> overflow fallback).
+    k_ovf = -torch.ones((1, k_blocks, 128), device=dev, dtype=torch.float32)
+    k_ovf[0, 100 : 100 + 12000] = 0.75
+    for s in spikes:
+        k_ovf[0, s] = 1.5
+    with torch.inference_mode():
+        ids_o, cnt_o = sparse_indexer_topk(q, k_ovf, top_k=top_k, is_causal=False)
+    ref_ids_o, ref_cnt_o = sparse_indexer_topk_reference(q, k_ovf, top_k=top_k, is_causal=False)
+    assert torch.equal(cnt_o, ref_cnt_o)
+    assert torch.equal(ids_o, ref_ids_o)
 
 
 @pytest.mark.gpu
@@ -784,7 +709,7 @@ def test_key_compression_prefill_chunked_and_decode_equivalence(
         torch.randn((d_idx,), device=dev, dtype=dtype, generator=gen) * 0.1 if use_norm else None
     )
 
-    ref_pooled = _oracle_compress_sequence(
+    ref_pooled = _reference_compress_sequence(
         raw,
         k_group=k_group,
         cos=cos,
@@ -969,7 +894,7 @@ def test_key_compression_mtp_verify_rollback_and_end_to_end_qsa() -> None:  # no
         full_k = torch.cat((raw_pre[b : b + 1], raw_draft[b : b + 1, :acc]), dim=1)
         full_c = torch.cat((cos_pre, cos_draft[:, :acc]), dim=1)
         full_s = torch.cat((sin_pre, sin_draft[:, :acc]), dim=1)
-        ref_b = _oracle_compress_sequence(
+        ref_b = _reference_compress_sequence(
             full_k, k_group=k_group, cos=full_c, sin=full_s, norm_weight=norm_w
         )
         nb_b = int(nb_commit[b].item())
@@ -1165,6 +1090,43 @@ def test_sparse_indexer_cuda_graph_replay() -> None:
             )
             assert torch.equal(g_out_ids, eager_ids)
             assert torch.equal(g_out_cnt, eager_cnt)
+
+
+@pytest.mark.gpu
+@_REQUIRE_GPU
+def test_sparse_indexer_parallel_hist_cuda_graph_replay() -> None:
+    """Verify repeated CUDA Graph replay on the parallel-histogram path (K_blocks=32768)."""
+    dev = torch.device("cuda:0")
+    g_q_long = torch.randn((1, 1, 4, 128), device=dev, dtype=torch.bfloat16)
+    g_k_long = torch.randn((1, 32768, 128), device=dev, dtype=torch.bfloat16)
+    g_ids_long = torch.empty((1, 1, 512), dtype=torch.int32, device=dev)
+    g_cnt_long = torch.empty((1, 1), dtype=torch.int32, device=dev)
+
+    with torch.inference_mode():
+        ids_w2, cnt_w2 = sparse_indexer_topk(
+            g_q_long, g_k_long, 512, k_group=4, query_offset=32768 * 4 - 1
+        )
+        g_ids_long.copy_(ids_w2)
+        g_cnt_long.copy_(cnt_w2)
+        torch.cuda.synchronize()
+
+        long_graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(long_graph):
+            ids_lg, cnt_lg = sparse_indexer_topk(
+                g_q_long, g_k_long, 512, k_group=4, query_offset=32768 * 4 - 1
+            )
+            g_ids_long.copy_(ids_lg)
+            g_cnt_long.copy_(cnt_lg)
+
+        for _ in range(3):
+            g_q_long.normal_()
+            long_graph.replay()
+            torch.cuda.synchronize()
+            eager_lids, eager_lcnt = sparse_indexer_topk(
+                g_q_long, g_k_long, 512, k_group=4, query_offset=32768 * 4 - 1
+            )
+            assert torch.equal(g_ids_long, eager_lids)
+            assert torch.equal(g_cnt_long, eager_lcnt)
 
 
 @pytest.mark.gpu

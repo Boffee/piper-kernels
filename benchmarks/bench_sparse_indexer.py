@@ -19,10 +19,24 @@ def _bench_us(
     *,
     warmup: int = 10,
     iters: int = 40,
+    cudagraph: bool = False,
 ) -> float:
     for _ in range(warmup):
         fn()
     torch.cuda.synchronize()
+    if cudagraph:
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            fn()
+        torch.cuda.synchronize()
+        start = torch.cuda.Event(enable_timing=True)
+        end = torch.cuda.Event(enable_timing=True)
+        start.record()
+        for _ in range(iters):
+            graph.replay()
+        end.record()
+        torch.cuda.synchronize()
+        return start.elapsed_time(end) * 1e3 / iters
     start = torch.cuda.Event(enable_timing=True)
     end = torch.cuda.Event(enable_timing=True)
     start.record()
@@ -50,9 +64,10 @@ def _naive_pytorch_topk(
     return scores.topk(min(top_k, k.shape[1]), dim=-1).indices
 
 
-def _bench_indexer_suite(dtype: torch.dtype) -> None:
+def _bench_indexer_suite(dtype: torch.dtype, *, cudagraph: bool = False) -> None:
     dev = torch.device("cuda:0")
-    print(f"\n=== sparse_indexer_topk ({dtype}, {torch.cuda.get_device_name(dev)}) ===")
+    mode = "cudagraph" if cudagraph else "eager"
+    print(f"\n=== sparse_indexer_topk ({dtype}, {mode}, {torch.cuda.get_device_name(dev)}) ===")
     header = (
         f"{'Workload':42s} {'Q':>5s} {'K_blk':>7s} "
         f"{'Triton us':>10s} {'Naive us':>10s} {'Speedup':>8s}"
@@ -109,6 +124,7 @@ def _bench_indexer_suite(dtype: torch.dtype) -> None:
                 ),
                 warmup=5,
                 iters=20 if seq_q <= 4 else 10,
+                cudagraph=cudagraph,
             )
 
             # Skip naive baseline when intermediate [1, Q, H, K_blocks] FP32 exceeds 1 GiB.
@@ -120,6 +136,7 @@ def _bench_indexer_suite(dtype: torch.dtype) -> None:
                     ),
                     warmup=3,
                     iters=10,
+                    cudagraph=cudagraph,
                 )
                 naive_str = f"{naive_us:10.1f}"
                 spd_str = f"{naive_us / triton_us:7.2f}x"
@@ -130,10 +147,12 @@ def _bench_indexer_suite(dtype: torch.dtype) -> None:
         print(f"{label:42s} {seq_q:5d} {k_blocks:7d} {triton_us:10.1f} {naive_str} {spd_str}")
 
 
-def _bench_key_compression(dtype: torch.dtype) -> None:
+def _bench_key_compression(dtype: torch.dtype, *, cudagraph: bool = False) -> None:
     dev = torch.device("cuda:0")
+    mode = "cudagraph" if cudagraph else "eager"
     print(
-        f"\n=== update_sparse_indexer_keys_ ({dtype}, k_group=4, pool->norm->group-start RoPE) ==="
+        f"\n=== update_sparse_indexer_keys_ ({dtype}, {mode}, "
+        "k_group=4, pool->norm->group-start RoPE) ==="
     )
     print(f"{'Workload':42s} {'S':>6s} {'D':>4s} {'Triton us':>10s}")
     for label, seq_len, d_idx, rope_dim in (
@@ -167,18 +186,23 @@ def _bench_key_compression(dtype: torch.dtype) -> None:
             )
 
         with torch.inference_mode():
-            us = _bench_us(run_step, warmup=5, iters=30)
+            us = _bench_us(run_step, warmup=5, iters=30, cudagraph=cudagraph)
         print(f"{label:42s} {seq_len:6d} {d_idx:4d} {us:10.1f}")
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dtype", choices=("bf16", "fp16", "fp32"), default="bf16")
+    parser.add_argument(
+        "--cudagraph",
+        action="store_true",
+        help="Time replayed CUDA Graphs instead of eager host launches.",
+    )
     args = parser.parse_args()
     dtype_map = {"bf16": torch.bfloat16, "fp16": torch.float16, "fp32": torch.float32}
     dtype = dtype_map[args.dtype]
-    _bench_indexer_suite(dtype)
-    _bench_key_compression(dtype)
+    _bench_indexer_suite(dtype, cudagraph=args.cudagraph)
+    _bench_key_compression(dtype, cudagraph=args.cudagraph)
 
 
 if __name__ == "__main__":
