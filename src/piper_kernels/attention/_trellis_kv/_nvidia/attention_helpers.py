@@ -42,7 +42,7 @@ def _compute_sparse_window_bounds(
     HAS_WIN_LEFT: gl.constexpr,
     HAS_WIN_RIGHT: gl.constexpr,
 ):
-    """Compute CTA-uniform ``(blk_lo, rem_lo, blk_hi, rem_hi)`` int32 bounds for sparse masking."""
+    """Compute ``(blk_lo, rem_lo, blk_hi, rem_hi)`` int32 bounds for MODE 0 sparse windows."""
     zero32 = gl.zeros((), dtype=gl.int32)
     if not HAS_SPARSE_WINDOW:
         return zero32, zero32, zero32, zero32
@@ -61,7 +61,7 @@ def _compute_sparse_window_bounds(
         wl64 = zero64 + window_left
         lo_all = q_pos64 <= 0
         k_lo64 = gl.where(lo_all, zero64, q_pos64 - wl64)
-        lo_clamped = gl.maximum(0, k_lo64)
+        lo_clamped = gl.maximum(zero64, k_lo64)
         lo_oob = k_lo64 > max_tok64
         sp_blk_lo = gl.where(lo_oob, max_blk64, lo_clamped >> 2).to(gl.int32)
         sp_rem_lo = gl.where(lo_oob, zero64 + 4, lo_clamped & 3).to(gl.int32)
@@ -76,7 +76,7 @@ def _compute_sparse_window_bounds(
         hi_all = hi_above_max | (wr64 >= headroom)
         k_hi64 = gl.where(hi_all, max_tok64, q_pos64 + wr64)
         hi_neg = k_hi64 < 0
-        hi_clamped = gl.maximum(0, k_hi64)
+        hi_clamped = gl.maximum(zero64, k_hi64)
         sp_blk_hi = gl.where(hi_neg, zero64 - 1, hi_clamped >> 2).to(gl.int32)
         sp_rem_hi = gl.where(hi_neg, zero64 - 1, hi_clamped & 3).to(gl.int32)
     else:
@@ -577,26 +577,54 @@ def _store_qk4_smem(base_addr, qk, off_bytes: gl.constexpr):
 
 @gluon.jit
 def _store_acc_kpair_direct(
-    out_rot_ptr, out_row0, out_row1, acc_kp, inv0, inv1, d_off_a, kp: gl.constexpr
+    out_rot_ptr,
+    out_row0,
+    out_row1,
+    acc_kp,
+    inv0,
+    inv1,
+    d_off_a,
+    kp: gl.constexpr,
+    MASK_GQA: gl.constexpr = False,
+    m0=None,
+    m1=None,
 ):
     """Store normalized 32-dim accumulator slice directly to global ``out_rot``."""
     base_d = kp * 32 + d_off_a
-    gl.store(out_rot_ptr + out_row0 + base_d + 0, acc_kp[0] * inv0)
-    gl.store(out_rot_ptr + out_row0 + base_d + 1, acc_kp[1] * inv0)
-    gl.store(out_rot_ptr + out_row1 + base_d + 0, acc_kp[2] * inv1)
-    gl.store(out_rot_ptr + out_row1 + base_d + 1, acc_kp[3] * inv1)
-    gl.store(out_rot_ptr + out_row0 + base_d + 4, acc_kp[4] * inv0)
-    gl.store(out_rot_ptr + out_row0 + base_d + 5, acc_kp[5] * inv0)
-    gl.store(out_rot_ptr + out_row1 + base_d + 4, acc_kp[6] * inv1)
-    gl.store(out_rot_ptr + out_row1 + base_d + 5, acc_kp[7] * inv1)
-    gl.store(out_rot_ptr + out_row0 + base_d + 16, acc_kp[8] * inv0)
-    gl.store(out_rot_ptr + out_row0 + base_d + 17, acc_kp[9] * inv0)
-    gl.store(out_rot_ptr + out_row1 + base_d + 16, acc_kp[10] * inv1)
-    gl.store(out_rot_ptr + out_row1 + base_d + 17, acc_kp[11] * inv1)
-    gl.store(out_rot_ptr + out_row0 + base_d + 20, acc_kp[12] * inv0)
-    gl.store(out_rot_ptr + out_row0 + base_d + 21, acc_kp[13] * inv0)
-    gl.store(out_rot_ptr + out_row1 + base_d + 20, acc_kp[14] * inv1)
-    gl.store(out_rot_ptr + out_row1 + base_d + 21, acc_kp[15] * inv1)
+    if MASK_GQA:
+        gl.store(out_rot_ptr + out_row0 + base_d + 0, acc_kp[0] * inv0, mask=m0)
+        gl.store(out_rot_ptr + out_row0 + base_d + 1, acc_kp[1] * inv0, mask=m0)
+        gl.store(out_rot_ptr + out_row1 + base_d + 0, acc_kp[2] * inv1, mask=m1)
+        gl.store(out_rot_ptr + out_row1 + base_d + 1, acc_kp[3] * inv1, mask=m1)
+        gl.store(out_rot_ptr + out_row0 + base_d + 4, acc_kp[4] * inv0, mask=m0)
+        gl.store(out_rot_ptr + out_row0 + base_d + 5, acc_kp[5] * inv0, mask=m0)
+        gl.store(out_rot_ptr + out_row1 + base_d + 4, acc_kp[6] * inv1, mask=m1)
+        gl.store(out_rot_ptr + out_row1 + base_d + 5, acc_kp[7] * inv1, mask=m1)
+        gl.store(out_rot_ptr + out_row0 + base_d + 16, acc_kp[8] * inv0, mask=m0)
+        gl.store(out_rot_ptr + out_row0 + base_d + 17, acc_kp[9] * inv0, mask=m0)
+        gl.store(out_rot_ptr + out_row1 + base_d + 16, acc_kp[10] * inv1, mask=m1)
+        gl.store(out_rot_ptr + out_row1 + base_d + 17, acc_kp[11] * inv1, mask=m1)
+        gl.store(out_rot_ptr + out_row0 + base_d + 20, acc_kp[12] * inv0, mask=m0)
+        gl.store(out_rot_ptr + out_row0 + base_d + 21, acc_kp[13] * inv0, mask=m0)
+        gl.store(out_rot_ptr + out_row1 + base_d + 20, acc_kp[14] * inv1, mask=m1)
+        gl.store(out_rot_ptr + out_row1 + base_d + 21, acc_kp[15] * inv1, mask=m1)
+    else:
+        gl.store(out_rot_ptr + out_row0 + base_d + 0, acc_kp[0] * inv0)
+        gl.store(out_rot_ptr + out_row0 + base_d + 1, acc_kp[1] * inv0)
+        gl.store(out_rot_ptr + out_row1 + base_d + 0, acc_kp[2] * inv1)
+        gl.store(out_rot_ptr + out_row1 + base_d + 1, acc_kp[3] * inv1)
+        gl.store(out_rot_ptr + out_row0 + base_d + 4, acc_kp[4] * inv0)
+        gl.store(out_rot_ptr + out_row0 + base_d + 5, acc_kp[5] * inv0)
+        gl.store(out_rot_ptr + out_row1 + base_d + 4, acc_kp[6] * inv1)
+        gl.store(out_rot_ptr + out_row1 + base_d + 5, acc_kp[7] * inv1)
+        gl.store(out_rot_ptr + out_row0 + base_d + 16, acc_kp[8] * inv0)
+        gl.store(out_rot_ptr + out_row0 + base_d + 17, acc_kp[9] * inv0)
+        gl.store(out_rot_ptr + out_row1 + base_d + 16, acc_kp[10] * inv1)
+        gl.store(out_rot_ptr + out_row1 + base_d + 17, acc_kp[11] * inv1)
+        gl.store(out_rot_ptr + out_row0 + base_d + 20, acc_kp[12] * inv0)
+        gl.store(out_rot_ptr + out_row0 + base_d + 21, acc_kp[13] * inv0)
+        gl.store(out_rot_ptr + out_row1 + base_d + 20, acc_kp[14] * inv1)
+        gl.store(out_rot_ptr + out_row1 + base_d + 21, acc_kp[15] * inv1)
 
 
 @gluon.jit
@@ -609,6 +637,10 @@ def _epilogue_coords(
     SPLIT_D: gl.constexpr,
     IS_M1: gl.constexpr,
     layout: gl.constexpr,
+    IS_FALLBACK_M0: gl.constexpr = False,
+    SPARSE_GROUP_Q: gl.constexpr = 1,
+    FALLBACK_M_PAD: gl.constexpr = 1,
+    GQA: gl.constexpr = 1,
 ):
     """Recompute CTA/thread epilogue coordinates via non-CSE'd reads to cut loop live ranges."""
     m_block_e = ctaid_i32(0).to(gl.int64)
@@ -625,7 +657,13 @@ def _epilogue_coords(
         q_row0_e = m_block_e * BLOCK_M + m_warp_e.to(gl.int64) * 16 + gid_e.to(gl.int64)
     else:
         d_half_e = warp_id_e if SPLIT_D else gl.zeros([THREADS], gl.int32, layout)
-        q_row0_e = m_block_e * BLOCK_M + gid_e.to(gl.int64)
+        if IS_FALLBACK_M0:
+            m_row_e = (m_block_e // SPARSE_GROUP_Q) * FALLBACK_M_PAD + (
+                m_block_e % SPARSE_GROUP_Q
+            ) * GQA
+            q_row0_e = m_row_e + gid_e.to(gl.int64)
+        else:
+            q_row0_e = m_block_e * BLOCK_M + gid_e.to(gl.int64)
     d_off_a = (tid4_e >> 1) * 8 + (tid4_e & 1) * 2
     q_row1_e = q_row0_e + 8
     split_base = (bh_eff_e * split_k + split_id_e) * M_pad
@@ -670,6 +708,9 @@ def _store_direct_epilogue(
     tid4_e,
     d_off_a,
     SPLIT_D: gl.constexpr,
+    MASK_GQA: gl.constexpr = False,
+    GQA: gl.constexpr = 1,
+    gid_e=None,
 ):
     """Normalize and store per-warp 128-dim accumulators and base-2 LSE directly to global."""
     has0 = running_denom0 > 0.0
@@ -678,13 +719,23 @@ def _store_direct_epilogue(
     inv1 = gl.where(has1, 1.0 / gl.maximum(running_denom1, 1e-30), 0.0)
     lse0 = gl.where(has0, running_max0 + gl.log2(gl.maximum(running_denom0, 1e-30)), -float("inf"))
     lse1 = gl.where(has1, running_max1 + gl.log2(gl.maximum(running_denom1, 1e-30)), -float("inf"))
-    _store_acc_kpair_direct(out_rot_ptr, out_row0, out_row1, acc0, inv0, inv1, d_off_a, 0)
-    _store_acc_kpair_direct(out_rot_ptr, out_row0, out_row1, acc1, inv0, inv1, d_off_a, 1)
-    _store_acc_kpair_direct(out_rot_ptr, out_row0, out_row1, acc2, inv0, inv1, d_off_a, 2)
-    _store_acc_kpair_direct(out_rot_ptr, out_row0, out_row1, acc3, inv0, inv1, d_off_a, 3)
+    m0 = (gid_e < GQA) if (MASK_GQA and gid_e is not None) else None
+    m1 = ((gid_e + 8) < GQA) if (MASK_GQA and gid_e is not None) else None
+    _store_acc_kpair_direct(
+        out_rot_ptr, out_row0, out_row1, acc0, inv0, inv1, d_off_a, 0, MASK_GQA, m0, m1
+    )
+    _store_acc_kpair_direct(
+        out_rot_ptr, out_row0, out_row1, acc1, inv0, inv1, d_off_a, 1, MASK_GQA, m0, m1
+    )
+    _store_acc_kpair_direct(
+        out_rot_ptr, out_row0, out_row1, acc2, inv0, inv1, d_off_a, 2, MASK_GQA, m0, m1
+    )
+    _store_acc_kpair_direct(
+        out_rot_ptr, out_row0, out_row1, acc3, inv0, inv1, d_off_a, 3, MASK_GQA, m0, m1
+    )
     lse_mask = ((d_half_e == 0) & (tid4_e == 0)) if SPLIT_D else (tid4_e == 0)
-    gl.store(lse_ptr + lse_row0, lse0, mask=lse_mask)
-    gl.store(lse_ptr + lse_row1, lse1, mask=lse_mask)
+    gl.store(lse_ptr + lse_row0, lse0, mask=(lse_mask & m0) if MASK_GQA else lse_mask)
+    gl.store(lse_ptr + lse_row1, lse1, mask=(lse_mask & m1) if MASK_GQA else lse_mask)
 
 
 @gluon.jit

@@ -364,6 +364,8 @@ _TRELLIS_KV_DECODE_SIG: dict[str, str] = {
     "num_blocks_ptr": "*i32",
     "tail_len_ptr": "*i32",
     "q_offsets_ptr": "*i32",
+    "union_mask_ptr": "*i32",
+    "union_cnt_ptr": "*i32",
     "out_rot_ptr": "*fp32",
     "lse_ptr": "*fp32",
     "k_bs_s0": "i64",
@@ -378,6 +380,7 @@ _TRELLIS_KV_DECODE_SIG: dict[str, str] = {
     "bt_s1": "i64",
     "bt_sq": "i64",
     "nb_sb": "i64",
+    "nb_sh": "i64",
     "nb_sq": "i64",
     "seq_q": "i32",
     "M_pad": "i32",
@@ -390,6 +393,7 @@ _TRELLIS_KV_DECODE_SIG: dict[str, str] = {
     "q_offset_scalar": "i64",
     "split_k": "i32",
     "H_eff": "i32",
+    "n_union_groups": "i32",
 }
 
 
@@ -492,8 +496,12 @@ def test_trellis_kv_nvidia_decode_zero_spills(
         "PAGE_TOK": 64,
         "K_BPW": k_bpw,
         "V_BPW": v_bpw,
+        "HAS_UNION_MASK": False,
+        "SPARSE_GROUP_Q": 1,
+        "IS_FALLBACK_M0": False,
+        "FALLBACK_M_PAD": 1,
     }
-    attrs = {(idx,): [["tt.divisibility", 16]] for idx in range(16)}
+    attrs = {(idx,): [["tt.divisibility", 16]] for idx in range(18)}
     options: dict[str, object] = {"num_warps": sched.num_warps}
     if sched.maxnreg is not None:
         options["maxnreg"] = sched.maxnreg
@@ -596,7 +604,11 @@ def test_trellis_kv_nvidia_helper_kernels_zero_spills(architecture: int, head_di
         "tail_split_k": "i32",
     }
     reduce_attrs = {(idx,): [["tt.divisibility", 16]] for idx in range(7)}
-    for frozen_per_query, m_pad_per_q in ((False, 1), (True, 16)):
+    for frozen_per_query, m_pad_per_q, frozen_group_q in (
+        (False, 1, 1),
+        (True, 16, 1),
+        (True, 64, 8),
+    ):
         compiled, spills = compile_with_spill_stores(
             ASTSource(
                 _trellis_triton._split_kv_reduce_unrotate_kernel,
@@ -611,6 +623,7 @@ def test_trellis_kv_nvidia_helper_kernels_zero_spills(architecture: int, head_di
                     "BLOCK_S": 32,
                     "FROZEN_PER_QUERY": frozen_per_query,
                     "M_PAD_PER_Q": m_pad_per_q,
+                    "FROZEN_GROUP_Q": frozen_group_q,
                 },
                 attrs=reduce_attrs,
             ),
@@ -663,3 +676,115 @@ def test_trellis_kv_nvidia_helper_kernels_zero_spills(architecture: int, head_di
     assert compiled.asm["cubin"]
     assert spills == 0
     assert "dp4a.s32.u32" in compiled.asm["ptx"]
+
+
+@pytest.mark.parametrize("architecture", _TRELLIS_KV_NVIDIA_ARCHS)
+def test_trellis_kv_nvidia_sparse_union_and_fallback_zero_spills(architecture: int) -> None:
+    """Audit zero spills for union/window builder, MODE 1 union, and MODE 0 fallback."""
+    target = GPUTarget("cuda", architecture, 32)
+    acc_target = AcceleratorTarget("cuda", f"sm{architecture}")
+    attrs = {(idx,): [["tt.divisibility", 16]] for idx in range(18)}
+
+    # 1. Exact block-union + folded per-token window builder (4096 on SM80; 4096 & 8192 on SM89+).
+    union_sig = {
+        "bt_ptr": "*i32",
+        "nb_ptr": "*i32",
+        "q_offsets_ptr": "*i32",
+        "out_blk_ptr": "*i32",
+        "out_mask_ptr": "*i32",
+        "out_cnt_ptr": "*i32",
+        "bt_sb": "i64",
+        "bt_sh": "i64",
+        "bt_sq": "i64",
+        "nb_sb": "i64",
+        "nb_sq": "i64",
+        "seq_q": "i32",
+        "max_blocks": "i32",
+        "max_valid_blk": "i32",
+        "u_cap": "i32",
+        "win_left": "i64",
+        "win_right": "i64",
+        "q_offset_scalar": "i64",
+    }
+    union_attrs = {(idx,): [["tt.divisibility", 16]] for idx in range(6)}
+    union_cases = [
+        (True, 8, 4096, 16, False),
+        (True, 8, 4096, 16, True),
+        (False, 8, 1024, 4, True),
+    ]
+    if architecture != 80:
+        union_cases.extend([(True, 16, 8192, 16, False), (True, 16, 8192, 16, True)])
+    for spq, g_q, n_pad, nw, has_win in union_cases:
+        compiled_u, spills_u = compile_with_spill_stores(
+            ASTSource(
+                _trellis_triton._build_sparse_block_union_kernel,
+                union_sig,
+                constexprs={
+                    "G_Q": g_q,
+                    "N_PAD": n_pad,
+                    "SPARSE_PER_HEAD": True,
+                    "SPARSE_PER_QUERY": spq,
+                    "H_KV": 4,
+                    "HAS_Q_OFFSETS": has_win,
+                    "HAS_WIN_LEFT": has_win,
+                    "HAS_WIN_RIGHT": has_win,
+                },
+                attrs=union_attrs,
+            ),
+            target=target,
+            options={"num_warps": nw},
+        )
+        assert compiled_u.asm["cubin"]
+        assert spills_u == 0
+
+    # 2. MODE 1 union (window folded into per-token bitmask) and MODE 0 overflow fallback.
+    decode_cases = [
+        (256, 64, 4, True, True, False, 8, False, 1),
+        (256, 64, 6, True, True, False, 8, False, 1),
+        (256, 8, 6, False, True, True, 8, True, 64),
+        (128, 64, 6, True, True, False, 8, False, 1),
+        (128, 8, 6, False, True, True, 8, True, 64),
+    ]
+    if architecture != 80:
+        decode_cases.append((128, 128, 6, True, True, False, 16, False, 1))
+    for head_dim, m_real, bpw, hum, spq, hwin, gq, is_fb, fb_mpad in decode_cases:
+        sched = _trellis_nvidia.policy.select_decode_schedule(
+            acc_target, head_dim=head_dim, m_real=m_real
+        )
+        kern = (
+            _trellis_nvidia.attention._trellis_decode_m0_nvidia_kernel
+            if sched.mode == 0
+            else _trellis_nvidia.attention._trellis_prefill_m1_nvidia_kernel
+        )
+        consts = {
+            "GQA": 8,
+            "PACK_GQA": bool(spq or m_real < 64),
+            "HAS_PAGE_TABLE": True,
+            "IS_SPARSE_BLK4": True,
+            "SPARSE_PER_HEAD": True,
+            "SPARSE_PER_QUERY": spq,
+            "HAS_Q_OFFSETS": hwin,
+            "HAS_WIN_LEFT": hwin,
+            "HAS_WIN_RIGHT": hwin,
+            "HAS_TAIL_LEN": False,
+            "BLOCK_M": sched.block_m,
+            "NUM_WARPS": sched.num_warps,
+            "HEAD_DIM": head_dim,
+            "PAGE_TOK": 64,
+            "K_BPW": bpw,
+            "V_BPW": bpw,
+            "HAS_UNION_MASK": hum,
+            "SPARSE_GROUP_Q": gq,
+            "IS_FALLBACK_M0": is_fb,
+            "FALLBACK_M_PAD": fb_mpad,
+        }
+        opts: dict[str, object] = {"num_warps": sched.num_warps}
+        if sched.maxnreg is not None:
+            opts["maxnreg"] = sched.maxnreg
+        compiled, spills = compile_with_spill_stores(
+            GluonASTSource(kern, _TRELLIS_KV_DECODE_SIG, constexprs=consts, attrs=attrs),
+            target=target,
+            options=opts,
+        )
+        assert compiled.asm["cubin"]
+        assert spills == 0
