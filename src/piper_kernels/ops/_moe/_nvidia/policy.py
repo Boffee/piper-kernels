@@ -10,6 +10,8 @@ from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.weights.trellis._layout import stored_bytes_bounds
 
 from .._schedule import (
+    BATCH_MAX_ROWS,
+    BUCKET_MAX_PAIRS,
     TRELLIS_GEMV_BATCH_BLOCK_M,
     TRELLIS_GEMV_GFX120X_SPARSE_BLOCK_M,
     TRELLIS_GEMV_NUM_WARPS,
@@ -125,6 +127,36 @@ def select_trellis_w8a8_gemv_schedule(
         rows_per_warp=rows_per_warp,
         maxnreg=maxnreg,
     )
+
+
+def _max_batched_pairs_for_block_size(block_size: int, expected_slots: int) -> int:
+    slots = max(1, expected_slots)
+    if block_size in (64, 256):
+        return 2 * slots
+    if block_size == 128:
+        return slots
+    return slots - 1
+
+
+def use_trellis_w8a8_batched_decode(
+    *,
+    rows: int,
+    top_k: int,
+    expected_slots: int,
+    up_block_size: int,
+    down_block_size: int,
+) -> bool:
+    """Return True when SM80+ Trellis should use bucketed ``dp4a`` W8A8 GEMV over Gluon prefill."""
+    num_pairs = rows * top_k
+    if rows <= 1 or num_pairs > BUCKET_MAX_PAIRS:
+        return False
+    if rows <= BATCH_MAX_ROWS:
+        return True
+    max_pairs = min(
+        _max_batched_pairs_for_block_size(up_block_size, expected_slots),
+        _max_batched_pairs_for_block_size(down_block_size, expected_slots),
+    )
+    return num_pairs <= max_pairs
 
 
 NVIDIA_MOE_GLUON_W8A8_MAX_AVG_M = 512
