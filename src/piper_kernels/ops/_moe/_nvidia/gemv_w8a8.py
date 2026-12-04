@@ -28,7 +28,7 @@ from piper_kernels.weights.trellis._nvidia.gemv_w8a8 import (
 )
 from piper_kernels.weights.trellis._nvidia.isa import is_one_win_layout
 
-from .. import _schedule
+from .. import _ops, _schedule
 from .._routing_triton import ChunkRouting, moe_2d_tile_grid
 from .policy import NvidiaMoeW8A8GemvSchedule
 
@@ -104,6 +104,10 @@ def _store_moe_w8a8_row(
         "out_features",
         "blocks_per_row",
         "bitstreams_bytes",
+        "qdata_slot_stride",
+        "bscale_slot_stride",
+        "rscale_slot_stride",
+        "roff_slot_stride",
         "step_bits",
         "num_wide_steps",
         "bytes_per_block",
@@ -132,6 +136,10 @@ def trellis_moe_dp4a_w8a8_gemv_kernel(
     out_features,
     blocks_per_row,
     bitstreams_bytes,
+    qdata_slot_stride,
+    bscale_slot_stride,
+    rscale_slot_stride,
+    roff_slot_stride,
     step_bits,
     num_wide_steps,
     bytes_per_block,
@@ -158,6 +166,7 @@ def trellis_moe_dp4a_w8a8_gemv_kernel(
     whole_blk: gl.constexpr,
     has_tail_bytes: gl.constexpr,
     bucket_block_m: gl.constexpr = _BATCH_BLOCK_M_GL,
+    has_slot_stride: gl.constexpr = False,
 ):
     """Fused SM80+ zero-SMEM Gluon ``dp4a`` W8A8 Split-K GEMV for ``m1`` and ``batched`` MoE."""
     gl.static_assert(
@@ -239,13 +248,22 @@ def trellis_moe_dp4a_w8a8_gemv_kernel(
     rn = pid_n_tile * block_n + gl.arange(0, block_n, layout=gl.SliceLayout(1, b_layout))
     n_mask = rn < out_features
     slot_r_scale_ptr = (
-        r_scale_ptr if write_raw_int32 else (r_scale_ptr + slot * out_features.to(gl.int64))
+        r_scale_ptr
+        if write_raw_int32
+        else (
+            r_scale_ptr
+            + (slot * rscale_slot_stride if has_slot_stride else slot * out_features.to(gl.int64))
+        )
     )
 
     if b_start < b_end:
         rn_safe = gl.minimum(rn, out_features - 1)
         bs_u32_ptr = bs_ptr.to(gl.pointer_type(gl.uint32))
-        slot_bscale_off = slot * out_features.to(gl.int64) * blocks_per_row.to(gl.int64)
+        slot_bscale_off = (
+            slot * bscale_slot_stride
+            if has_slot_stride
+            else slot * out_features.to(gl.int64) * blocks_per_row.to(gl.int64)
+        )
         slot_b_scale_ptr = b_scale_ptr + slot_bscale_off
         row_bscale_base = rn_safe.to(gl.int64) * blocks_per_row
         zero_b = gl.zeros([block_n, k_u32], gl.uint32, layout=b_layout)
@@ -258,7 +276,9 @@ def trellis_moe_dp4a_w8a8_gemv_kernel(
                 safe_slot_base = gl.where(valid_slot, raw_slot_base, 0)
                 slot_limit_bytes = gl.where(valid_slot, bitstreams_bytes, 0)
             else:
-                raw_slot_base = slot * slot_bytes.to(gl.int64)
+                raw_slot_base = (
+                    slot * qdata_slot_stride if has_slot_stride else slot * slot_bytes.to(gl.int64)
+                )
                 valid_slot = (raw_slot_base >= 0) & (raw_slot_base < bitstreams_bytes)
                 safe_slot_base = gl.where(valid_slot, raw_slot_base, 0)
                 slot_limit_bytes = gl.where(
@@ -277,7 +297,11 @@ def trellis_moe_dp4a_w8a8_gemv_kernel(
                 else 0
             )
 
-            slot_off_base = slot * (out_features.to(gl.int64) + 1)
+            slot_off_base = (
+                slot * roff_slot_stride
+                if has_slot_stride
+                else slot * (out_features.to(gl.int64) + 1)
+            )
             off_idx = slot_off_base + rn_safe.to(gl.int64)
             base_off = gl.load(row_offsets_ptr + slot_off_base).to(gl.int32)
             row_off = gl.load(row_offsets_ptr + off_idx).to(gl.int32)
@@ -300,7 +324,9 @@ def trellis_moe_dp4a_w8a8_gemv_kernel(
             wpb = gl.where(row_safe_2d, (safe_width >> 2)[:, None], 0)
         else:
             wpb = bytes_per_block >> 2
-            slot_bs_u32_ptr = bs_u32_ptr + slot_bscale_off * wpb
+            slot_bs_u32_ptr = bs_u32_ptr + (
+                (slot * qdata_slot_stride) >> 2 if has_slot_stride else slot_bscale_off * wpb
+            )
             row_wb = 0
             eff_step_bits = step_bits
             eff_wide_steps = num_wide_steps
@@ -394,14 +420,14 @@ def launch_trellis_w8a8_proj(
     per_slot_2d = variable_rows and not has_slot_offsets
     if variable_rows:
         assert row_offsets is not None
-        row_offsets_arg = row_offsets.contiguous().view(-1)
+        roff_slot_stride = row_offsets.stride(0)
         slot_bytes = 0 if has_slot_offsets else qdata.shape[1]
         step_bits = num_wide_steps = bytes_per_block = 0
         one_win = False
         whole_blk = False
     else:
         layout = TrellisLayout.from_storage(block_size, qdata.shape[3])
-        row_offsets_arg = None
+        roff_slot_stride = 0
         slot_bytes = 0
         step_bits = layout.step_bits
         num_wide_steps = layout.num_wide_steps
@@ -409,11 +435,27 @@ def launch_trellis_w8a8_proj(
         one_win = is_one_win_layout(block_size, bytes_per_block) and (x_q.data_ptr() % 8 == 0)
         whole_blk = block_size == 256 and bytes_per_block <= 128
 
-    flat_qdata = qdata.view(-1)
+    qdata_slot_stride = 0 if has_slot_offsets else qdata.stride(0)
+    bscale_slot_stride = block_scales.stride(0)
+    rscale_slot_stride = row_scale.stride(0)
+    has_slot_stride = (
+        (not has_slot_offsets and not qdata.is_contiguous())
+        or not block_scales.is_contiguous()
+        or not row_scale.is_contiguous()
+        or (row_offsets is not None and not row_offsets.is_contiguous())
+    )
+    bitstreams_bytes = _ops._slot_backing_numel(qdata)
     has_tail_bytes = (
-        (qdata.numel() < 4)
-        or (qdata.numel() % 4 != 0)
-        or (per_slot_2d and (qdata.shape[1] % 4 != 0 or qdata.shape[1] < 4))
+        (bitstreams_bytes < 4)
+        or (bitstreams_bytes % 4 != 0)
+        or (
+            per_slot_2d
+            and (
+                qdata.shape[1] % 4 != 0
+                or qdata.shape[1] < 4
+                or (num_slots > 1 and qdata_slot_stride % 4 != 0)
+            )
+        )
     )
     grid = moe_2d_tile_grid(
         triton.cdiv(out_features, schedule.block_n),
@@ -429,10 +471,10 @@ def launch_trellis_w8a8_proj(
         trellis_moe_dp4a_w8a8_gemv_kernel[grid](
             x_q.view(-1).view(torch.uint32),
             x_scales.view(-1),
-            flat_qdata,
+            qdata,
             block_scales,
             row_scale,
-            row_offsets_arg,
+            row_offsets,
             slot_offsets,
             None if batched else routing.topk_ids_flat,
             None if batched else routing.expert_to_slot,
@@ -441,7 +483,11 @@ def launch_trellis_w8a8_proj(
             output,
             out_features,
             blocks_per_row,
-            qdata.numel(),
+            bitstreams_bytes,
+            qdata_slot_stride,
+            bscale_slot_stride,
+            rscale_slot_stride,
+            roff_slot_stride,
             step_bits,
             num_wide_steps,
             bytes_per_block,
@@ -468,6 +514,7 @@ def launch_trellis_w8a8_proj(
             whole_blk=whole_blk,
             has_tail_bytes=has_tail_bytes,
             bucket_block_m=bucket_block_m,
+            has_slot_stride=has_slot_stride,
             **launch_opts,
         )
 
@@ -488,6 +535,7 @@ def compile_moe_w8a8_gemv(
     write_raw_int32: bool,
     has_tail_bytes: bool,
     bucket_block_m: int = _schedule.BATCH_BLOCK_M,
+    has_slot_stride: bool = False,
     compile_fn: TritonCompileFn = default_triton_compile,
 ) -> triton.compiler.CompiledKernel:
     """Compile the SM80+ zero-SMEM Gluon ``dp4a`` W8A8 MoE GEMV kernel offline."""
@@ -515,6 +563,10 @@ def compile_moe_w8a8_gemv(
         "out_features": "i32",
         "blocks_per_row": "i32",
         "bitstreams_bytes": "i64",
+        "qdata_slot_stride": "i64",
+        "bscale_slot_stride": "i64",
+        "rscale_slot_stride": "i64",
+        "roff_slot_stride": "i64",
         "step_bits": "i32",
         "num_wide_steps": "i32",
         "bytes_per_block": "i32",
@@ -548,6 +600,7 @@ def compile_moe_w8a8_gemv(
         "whole_blk": whole_blk,
         "has_tail_bytes": has_tail_bytes,
         "bucket_block_m": bucket_block_m,
+        "has_slot_stride": has_slot_stride,
     }
     attrs = {
         (trellis_moe_dp4a_w8a8_gemv_kernel.arg_names.index(name),): [["tt.divisibility", 16]]

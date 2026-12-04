@@ -17,7 +17,7 @@ from piper_kernels.weights.trellis._triton import (
     le_step_bits_2,
 )
 
-from . import _schedule
+from . import _ops, _schedule
 from ._routing_triton import ChunkRouting, _resolve_slot, _unpack_2d_tile_pid, moe_2d_tile_grid
 
 _BATCH_BLOCK_M_TL = tl.constexpr(_schedule.BATCH_BLOCK_M)
@@ -29,9 +29,10 @@ def _trellis_slot_row_params(
     slot_offsets_ptr,
     slot,
     pid_n,
-    out_features,
     blocks_per_row,
     bitstreams_bytes,
+    qdata_slot_stride,
+    roff_slot_stride,
     denom_steps,
     step_bits,
     num_wide_steps,
@@ -42,7 +43,7 @@ def _trellis_slot_row_params(
 ):
     """Resolve slot/row bitstream offsets, byte bounds, word count, and V=2 step widths."""
     if variable_rows:
-        slot_off_base = slot * (out_features.to(tl.int64) + 1)
+        slot_off_base = slot * roff_slot_stride
         off_idx = slot_off_base + pid_n
         base_offset = tl.load(row_offsets_ptr + slot_off_base).to(tl.int64)
         row_offset = tl.load(row_offsets_ptr + off_idx).to(tl.int64)
@@ -64,7 +65,7 @@ def _trellis_slot_row_params(
             limit_bytes = tl.where(valid_base, bitstreams_bytes.to(tl.int64), 0)
             non_empty = valid_base & valid_row
         else:
-            slot_base = slot * slot_bytes.to(tl.int64)
+            slot_base = slot * qdata_slot_stride
             row_base_bytes = slot_base + safe_row_offset * blocks_per_row
             limit_bytes = tl.minimum(
                 slot_base + slot_bytes.to(tl.int64), bitstreams_bytes.to(tl.int64)
@@ -72,7 +73,7 @@ def _trellis_slot_row_params(
             non_empty = valid_row
     else:
         width64 = bytes_per_block.to(tl.int64)
-        row_base_bytes = (slot * out_features.to(tl.int64) + pid_n) * blocks_per_row * width64
+        row_base_bytes = slot * qdata_slot_stride + pid_n.to(tl.int64) * blocks_per_row * width64
         limit_bytes = bitstreams_bytes.to(tl.int64)
         eff_step_bits = step_bits
         eff_wide_steps = num_wide_steps
@@ -87,9 +88,11 @@ def _trellis_slot_row_step(
     slot_offsets_ptr,
     slot,
     pid_n,
-    out_features,
     blocks_per_row,
     bitstreams_bytes,
+    qdata_slot_stride,
+    bscale_slot_stride,
+    roff_slot_stride,
     denom_steps,
     num_steps,
     first_step,
@@ -104,15 +107,16 @@ def _trellis_slot_row_step(
     """Resolve one MoE trellis output row's storage offsets and V=2 circular word indices."""
     row_base, width64, limit_bytes, esb, ews, wpb, non_empty = _trellis_slot_row_params(
         row_offsets_ptr, slot_offsets_ptr, slot, pid_n,
-        out_features, blocks_per_row, bitstreams_bytes, denom_steps, step_bits, num_wide_steps,
-        bytes_per_block, slot_bytes, variable_rows=variable_rows, has_slot_offsets=has_slot_offsets,
+        blocks_per_row, bitstreams_bytes, qdata_slot_stride, roff_slot_stride,
+        denom_steps, step_bits, num_wide_steps, bytes_per_block, slot_bytes,
+        variable_rows=variable_rows, has_slot_offsets=has_slot_offsets,
     )  # fmt: skip
     sb0, sb1 = le_step_bits_2(first_step, esb, ews, denom_steps, num_steps, exact_pow2)
     fw0 = sb0 >> 5
     fw1 = tl.where(fw0 + 1 < wpb, fw0 + 1, 0)
     rel0 = sb0 & 31
     d1 = sb1 - sb0
-    row_blk = (slot * out_features.to(tl.int64) + pid_n) * blocks_per_row
+    row_blk = slot * bscale_slot_stride + pid_n.to(tl.int64) * blocks_per_row
     return row_blk, row_base, width64, limit_bytes, fw0, fw1, rel0, d1, non_empty
 
 
@@ -123,9 +127,11 @@ def _trellis_slot_second_row(
     slot,
     n1,
     n1_in_bounds,
-    out_features,
     blocks_per_row,
     bitstreams_bytes,
+    qdata_slot_stride,
+    bscale_slot_stride,
+    roff_slot_stride,
     denom_steps,
     num_steps,
     first_step,
@@ -147,16 +153,17 @@ def _trellis_slot_second_row(
         row_blk1, row_base1, width64_1, _, fw0_1, fw1_1, rel0_1, d1_1, ne1_raw = (
             _trellis_slot_row_step(
                 row_offsets_ptr, slot_offsets_ptr, slot, n1,
-                out_features, blocks_per_row, bitstreams_bytes, denom_steps, num_steps, first_step,
+                blocks_per_row, bitstreams_bytes, qdata_slot_stride,
+                bscale_slot_stride, roff_slot_stride, denom_steps, num_steps, first_step,
                 step_bits, num_wide_steps, bytes_per_block, slot_bytes, variable_rows=True,
                 has_slot_offsets=has_slot_offsets, exact_pow2=exact_pow2,
             )
         )  # fmt: skip
         ne1 = ne1_raw & n1_in_bounds
     else:
-        row_blk1 = (slot * out_features.to(tl.int64) + n1) * blocks_per_row
+        row_blk1 = slot * bscale_slot_stride + n1.to(tl.int64) * blocks_per_row
         width64_1 = width64_0
-        row_base1 = row_blk1 * width64_1
+        row_base1 = slot * qdata_slot_stride + n1.to(tl.int64) * blocks_per_row * width64_1
         fw0_1, fw1_1, rel0_1, d1_1 = fw0_0, fw1_0, rel0_0, d1_0
         ne1 = n1_in_bounds
     return row_blk1, row_base1, width64_1, fw0_1, fw1_1, rel0_1, d1_1, ne1
@@ -168,6 +175,7 @@ def _store_moe_trellis_row(
     row_scale_ptr,
     output_ptr,
     slot,
+    rscale_slot_stride,
     safe_pairs,
     m_mask,
     pid_k,
@@ -189,7 +197,7 @@ def _store_moe_trellis_row(
         tl.store(output_ptr + partial_offsets, sums, mask=n_valid)
     else:
         row_scale = tl.load(
-            row_scale_ptr + slot * out_features + pid_n,
+            row_scale_ptr + slot * rscale_slot_stride + pid_n,
             mask=n_in_bounds,
             other=0.0,
         ).to(tl.float32)
@@ -202,6 +210,10 @@ def _store_moe_trellis_row(
         "in_features",
         "blocks_per_row",
         "bitstreams_bytes",
+        "qdata_slot_stride",
+        "bscale_slot_stride",
+        "rscale_slot_stride",
+        "roff_slot_stride",
         "block_size",
         "step_bits",
         "num_wide_steps",
@@ -231,6 +243,10 @@ def trellis_moe_gemv_kernel(
     in_features,
     blocks_per_row,
     bitstreams_bytes,
+    qdata_slot_stride,
+    bscale_slot_stride,
+    rscale_slot_stride,
+    roff_slot_stride,
     block_size,
     step_bits,
     num_wide_steps,
@@ -309,7 +325,8 @@ def trellis_moe_gemv_kernel(
     row_blk0, row_base0, width64_0, limit_bytes, fw0_0, fw1_0, rel0_0, d1_0, ne0 = (
         _trellis_slot_row_step(
             row_offsets_ptr, slot_offsets_ptr, slot, n0,
-            out_features, blocks_per_row, bitstreams_bytes, denom_steps, num_steps, first_step,
+            blocks_per_row, bitstreams_bytes, qdata_slot_stride,
+            bscale_slot_stride, roff_slot_stride, denom_steps, num_steps, first_step,
             step_bits, num_wide_steps, bytes_per_block, slot_bytes, variable_rows=variable_rows,
             has_slot_offsets=has_slot_offsets, exact_pow2=exact_pow2,
         )
@@ -321,7 +338,8 @@ def trellis_moe_gemv_kernel(
         row_blk1, row_base1, width64_1, fw0_1, fw1_1, rel0_1, d1_1, ne1 = (
             _trellis_slot_second_row(
                 row_offsets_ptr, slot_offsets_ptr, slot, n1,
-                n1_in_bounds, out_features, blocks_per_row, bitstreams_bytes, denom_steps,
+                n1_in_bounds, blocks_per_row, bitstreams_bytes, qdata_slot_stride,
+                bscale_slot_stride, roff_slot_stride, denom_steps,
                 num_steps, first_step, step_bits, num_wide_steps, bytes_per_block, slot_bytes,
                 width64_0, fw0_0, fw1_0, rel0_0, d1_0, variable_rows=variable_rows,
                 has_slot_offsets=has_slot_offsets, exact_pow2=exact_pow2,
@@ -354,13 +372,13 @@ def trellis_moe_gemv_kernel(
         uniform_aligned=(not variable_rows) and ptr_aligned and (not has_tail_bytes),
     )  # fmt: skip
     _store_moe_trellis_row(
-        acc0, row_scale_ptr, output_ptr, slot, safe_pairs, m_mask, pid_k, n0,
+        acc0, row_scale_ptr, output_ptr, slot, rscale_slot_stride, safe_pairs, m_mask, pid_k, n0,
         n0 < out_features, num_pairs, out_features, is_splitk=is_splitk,
     )  # fmt: skip
     if block_n == 2:
         _store_moe_trellis_row(
-            acc1, row_scale_ptr, output_ptr, slot, safe_pairs, m_mask, pid_k, n1,
-            n1_in_bounds, num_pairs, out_features, is_splitk=is_splitk,
+            acc1, row_scale_ptr, output_ptr, slot, rscale_slot_stride, safe_pairs, m_mask, pid_k,
+            n1, n1_in_bounds, num_pairs, out_features, is_splitk=is_splitk,
         )  # fmt: skip
 
 
@@ -402,20 +420,25 @@ def launch_trellis_proj(
     per_slot_2d = variable_rows and not has_slot_offsets
     if variable_rows:
         assert row_offsets is not None
-        row_offsets_arg = row_offsets.contiguous().view(-1)
+        roff_slot_stride = row_offsets.stride(0)
         slot_bytes = 0 if has_slot_offsets else qdata.shape[1]
         step_bits = num_wide_steps = bytes_per_block = 0
     else:
         layout = TrellisLayout.from_storage(block_size, qdata.shape[3])
-        row_offsets_arg = None
+        roff_slot_stride = 0
         slot_bytes = 0
         step_bits = layout.step_bits
         num_wide_steps = layout.num_wide_steps
         bytes_per_block = layout.bytes_per_block
 
-    flat_qdata = qdata.view(-1)
-    ptr_aligned = qdata.is_contiguous() and qdata.data_ptr() % 4 == 0
-    has_tail_bytes = per_slot_2d or (qdata.numel() % 4 != 0)
+    qdata_slot_stride = 0 if has_slot_offsets else qdata.stride(0)
+    bscale_slot_stride = block_scales.stride(0)
+    rscale_slot_stride = row_scale.stride(0)
+    bitstreams_bytes = _ops._slot_backing_numel(qdata)
+    ptr_aligned = qdata.data_ptr() % 4 == 0 and (
+        variable_rows or num_slots <= 1 or qdata_slot_stride % 4 == 0
+    )
+    has_tail_bytes = per_slot_2d or (bitstreams_bytes % 4 != 0)
     x_mul4 = block_size % 4 == 0 and in_features % 4 == 0
 
     grid = moe_2d_tile_grid(
@@ -428,10 +451,10 @@ def launch_trellis_proj(
     with device_context(x_rot.device):
         trellis_moe_gemv_kernel[grid](
             x_rot,
-            flat_qdata,
+            qdata,
             block_scales,
             row_scale,
-            row_offsets_arg,
+            row_offsets,
             slot_offsets,
             None if batched else routing.topk_ids_flat,
             None if batched else routing.expert_to_slot,
@@ -441,7 +464,11 @@ def launch_trellis_proj(
             out_features,
             in_features,
             blocks_per_row,
-            qdata.numel(),
+            bitstreams_bytes,
+            qdata_slot_stride,
+            bscale_slot_stride,
+            rscale_slot_stride,
+            roff_slot_stride,
             block_size,
             step_bits,
             num_wide_steps,

@@ -306,6 +306,38 @@ def validate_named_weight_format(
             TrellisLayout.from_storage(block_size, bytes_per_block)
 
 
+def _is_slot_contiguous(tensor: torch.Tensor) -> bool:
+    """Return True when ``tensor`` is contiguous per expert slot with disjoint outer stride."""
+    if tensor.ndim == 0 or tensor.layout is not torch.strided:
+        return False
+    if tensor.is_contiguous():
+        return True
+    if tensor.ndim == 1:
+        return False
+    num_slots = tensor.shape[0]
+    inner_numel = 1
+    expected_stride = 1
+    for dim in range(tensor.ndim - 1, 0, -1):
+        size = tensor.shape[dim]
+        if size > 1 and tensor.stride(dim) != expected_stride:
+            return False
+        expected_stride *= size
+        inner_numel *= size
+    if num_slots <= 1 or inner_numel == 0:
+        return True
+    return tensor.stride(0) >= inner_numel
+
+
+def _slot_backing_numel(tensor: torch.Tensor) -> int:
+    """Return total element span from slot 0 start through the end of the last slot."""
+    if tensor.ndim <= 1 or tensor.shape[0] == 0:
+        return int(tensor.numel())
+    inner_numel = int(tensor.numel()) // int(tensor.shape[0])
+    if inner_numel == 0:
+        return 0
+    return int(tensor.stride(0)) * (int(tensor.shape[0]) - 1) + inner_numel
+
+
 def _require_strided_contiguous(
     tensor: torch.Tensor,
     *,
@@ -317,6 +349,22 @@ def _require_strided_contiguous(
     if tensor.layout is not torch.strided:
         raise ValueError(f"{name} must use strided layout")
     if not tensor.is_contiguous():
+        raise ValueError(f"{name} must be contiguous")
+    if tensor.is_neg() or tensor.is_conj():
+        raise ValueError(f"{name} must not use negated or conjugated views")
+
+
+def _require_slot_contiguous(
+    tensor: torch.Tensor,
+    *,
+    name: str,
+    device: torch.device,
+) -> None:
+    if tensor.device != device:
+        raise ValueError(f"{name} must be on {device}, got {tensor.device}")
+    if tensor.layout is not torch.strided:
+        raise ValueError(f"{name} must use strided layout")
+    if not _is_slot_contiguous(tensor):
         raise ValueError(f"{name} must be contiguous per expert slot")
     if tensor.is_neg() or tensor.is_conj():
         raise ValueError(f"{name} must not use negated or conjugated views")
@@ -347,9 +395,12 @@ def _validate_trellis_projection(
         )
     expected_blocks = in_features // resolved_block_size
 
-    _require_strided_contiguous(qdata, name=f"{name}_qdata", device=device)
-    _require_strided_contiguous(block_scales, name=f"{name}_block_scales", device=device)
-    _require_strided_contiguous(scale, name=f"{name}_scale", device=device)
+    if slot_offsets is not None:
+        _require_strided_contiguous(qdata, name=f"{name}_qdata", device=device)
+    else:
+        _require_slot_contiguous(qdata, name=f"{name}_qdata", device=device)
+    _require_slot_contiguous(block_scales, name=f"{name}_block_scales", device=device)
+    _require_slot_contiguous(scale, name=f"{name}_scale", device=device)
 
     if qdata.dtype is not torch.uint8:
         raise ValueError(f"ConvRot Trellis MoE {name}_qdata must be uint8, got {qdata.dtype}")
@@ -389,7 +440,7 @@ def _validate_trellis_projection(
                 )
         return resolved_block_size
 
-    _require_strided_contiguous(row_offsets, name=f"{name}_row_offsets", device=device)
+    _require_slot_contiguous(row_offsets, name=f"{name}_row_offsets", device=device)
     if row_offsets.dtype is not torch.int32 or tuple(row_offsets.shape) != (
         num_slots,
         out_features + 1,
@@ -505,7 +556,7 @@ def _validate_weight_storage(
         (weights.down_qdata, "down_qdata"),
         (weights.down_scale, "down_scale"),
     ):
-        _require_strided_contiguous(tensor, name=name, device=device)
+        _require_slot_contiguous(tensor, name=name, device=device)
 
     if weights.gate_up_qdata.dtype is torch.int8:
         validate_group_size(group_size)

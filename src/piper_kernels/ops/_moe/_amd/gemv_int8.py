@@ -31,6 +31,7 @@ from piper_kernels.weights.trellis._layout import (
     default_layout_for_block_size,
 )
 
+from .. import _ops
 from .._routing_triton import ChunkRouting, moe_2d_tile_grid
 from .policy import Rdna4MoeInt8GemvSchedule
 
@@ -75,6 +76,7 @@ def _store_moe_int8_row(
     row_scale_ptr,
     output_ptr,
     slot,
+    rscale_slot_stride,
     m_idx,
     safe_pair,
     pair_valid,
@@ -95,7 +97,7 @@ def _store_moe_int8_row(
         gl.store(output_ptr + partial_off, total_i32, mask=valid)
     else:
         xs = gl.load(x_scale_ptr + m_idx, mask=pair_valid, other=0.0).to(gl.float32)
-        rs = gl.load(row_scale_ptr + slot * out_features + pid_n, mask=n_valid, other=0.0).to(
+        rs = gl.load(row_scale_ptr + slot * rscale_slot_stride + pid_n, mask=n_valid, other=0.0).to(
             gl.float32
         )
         val = (total_i32.to(gl.float32) * xs) * rs
@@ -111,6 +113,10 @@ def _store_moe_int8_row(
         "out_features",
         "blocks_per_row",
         "bitstreams_bytes",
+        "qdata_slot_stride",
+        "bscale_slot_stride",
+        "rscale_slot_stride",
+        "roff_slot_stride",
         "step_bits",
         "num_wide_steps",
         "bytes_per_block",
@@ -139,6 +145,10 @@ def trellis_moe_int8_dot4_gemv_kernel(
     out_features,
     blocks_per_row,
     bitstreams_bytes,
+    qdata_slot_stride,
+    bscale_slot_stride,
+    rscale_slot_stride,
+    roff_slot_stride,
     step_bits,
     num_wide_steps,
     bytes_per_block,
@@ -252,11 +262,10 @@ def trellis_moe_int8_dot4_gemv_kernel(
         m1, m2, m3, m4, m5, m6, m7 = m0, m0, m0, m0, m0, m0, m0
 
     bpr64 = blocks_per_row.to(gl.int64)
-    out64 = out_features.to(gl.int64)
     num_steps: gl.constexpr = block_size // 2
-    row_blk0 = (slot * out64 + n0_safe) * bpr64
+    row_blk0 = slot * bscale_slot_stride + n0_safe.to(gl.int64) * bpr64
     if variable_rows:
-        slot_off_base = slot * (out64 + 1)
+        slot_off_base = slot * roff_slot_stride
         off_idx = slot_off_base + n0_safe
         base_offset = gl.load(row_offsets_ptr + slot_off_base).to(gl.int64)
         row_offset = gl.load(row_offsets_ptr + off_idx).to(gl.int64)
@@ -276,7 +285,7 @@ def trellis_moe_int8_dot4_gemv_kernel(
             limit_bytes = gl.where(valid_base, bitstreams_bytes.to(gl.int64), 0)
             ne0 = valid_base & valid_row & n0_in
         else:
-            slot_base = slot * slot_bytes.to(gl.int64)
+            slot_base = slot * qdata_slot_stride
             row_base0 = slot_base + safe_row_offset * bpr64
             limit_bytes = gl.minimum(
                 slot_base + slot_bytes.to(gl.int64), bitstreams_bytes.to(gl.int64)
@@ -284,7 +293,9 @@ def trellis_moe_int8_dot4_gemv_kernel(
             ne0 = valid_row & n0_in
     else:
         width_bytes = bytes_per_block
-        row_base0 = row_blk0 * bytes_per_block.to(gl.int64)
+        row_base0 = slot * qdata_slot_stride + n0_safe.to(gl.int64) * bpr64 * bytes_per_block.to(
+            gl.int64
+        )
         limit_bytes = bitstreams_bytes.to(gl.int64)
         eff_sb = step_bits
         eff_ws = num_wide_steps
@@ -293,8 +304,10 @@ def trellis_moe_int8_dot4_gemv_kernel(
     if block_n == 2:
         n1_in = (n0 + 1) < out_features
         n1 = gl.minimum(n0 + 1, out_features - 1)
-        row_blk1 = (slot * out64 + n1) * bpr64
-        row_base1 = row_blk1 * bytes_per_block.to(gl.int64)
+        row_blk1 = slot * bscale_slot_stride + n1.to(gl.int64) * bpr64
+        row_base1 = slot * qdata_slot_stride + n1.to(gl.int64) * bpr64 * bytes_per_block.to(
+            gl.int64
+        )
     else:
         n1_in = False
         n1 = n0_safe
@@ -359,8 +372,8 @@ def trellis_moe_int8_dot4_gemv_kernel(
             v4 if mi == 4 else v5 if mi == 5 else v6 if mi == 6 else v7
         )  # fmt: skip
         _store_moe_int8_row(
-            acc0, x_scale_ptr, row_scale_ptr, output_ptr, slot, m_i, sp_i, v_i, pid_k, n0_safe,
-            n0_in, num_pairs, out_features, is_splitk=is_splitk,
+            acc0, x_scale_ptr, row_scale_ptr, output_ptr, slot, rscale_slot_stride, m_i, sp_i, v_i,
+            pid_k, n0_safe, n0_in, num_pairs, out_features, is_splitk=is_splitk,
         )  # fmt: skip
         if block_n == 2:
             acc1 = (
@@ -368,8 +381,8 @@ def trellis_moe_int8_dot4_gemv_kernel(
                 a1_4 if mi == 4 else a1_5 if mi == 5 else a1_6 if mi == 6 else a1_7
             )  # fmt: skip
             _store_moe_int8_row(
-                acc1, x_scale_ptr, row_scale_ptr, output_ptr, slot, m_i, sp_i, v_i, pid_k, n1,
-                n1_in, num_pairs, out_features, is_splitk=is_splitk,
+                acc1, x_scale_ptr, row_scale_ptr, output_ptr, slot, rscale_slot_stride, m_i, sp_i,
+                v_i, pid_k, n1, n1_in, num_pairs, out_features, is_splitk=is_splitk,
             )  # fmt: skip
 
 
@@ -411,7 +424,7 @@ def launch_trellis_int8_proj(
     per_slot_2d = variable_rows and not has_slot_offsets
     if variable_rows:
         assert row_offsets is not None
-        row_offsets_arg = row_offsets.contiguous().view(-1)
+        roff_slot_stride = row_offsets.stride(0)
         slot_bytes = 0 if has_slot_offsets else qdata.shape[1]
         step_bits = num_wide_steps = bytes_per_block = 0
         single_b32 = block_size <= 128
@@ -419,19 +432,27 @@ def launch_trellis_int8_proj(
         odd_wpb_mode = 2
     else:
         layout = TrellisLayout.from_storage(block_size, qdata.shape[3])
-        row_offsets_arg = None
+        roff_slot_stride = 0
         slot_bytes = 0
         step_bits = layout.step_bits
         num_wide_steps = layout.num_wide_steps
         bytes_per_block = layout.bytes_per_block
         single_b32, one_win, odd_wpb_mode = uniform_gemv_tier_flags(block_size, bytes_per_block)
 
-    flat_qdata = qdata.view(-1)
+    qdata_slot_stride = 0 if has_slot_offsets else qdata.stride(0)
+    bscale_slot_stride = block_scales.stride(0)
+    rscale_slot_stride = row_scale.stride(0)
+    bitstreams_bytes = _ops._slot_backing_numel(qdata)
     x_align = 8 if block_size == 256 else 4
     if x_q.data_ptr() % x_align != 0:
         x_q = x_q.clone()
-    has_tail_bytes = (qdata.numel() % 4 != 0) or (
-        per_slot_2d and (qdata.shape[1] % 4 != 0 or qdata.shape[1] < 4)
+    has_tail_bytes = (bitstreams_bytes % 4 != 0) or (
+        per_slot_2d
+        and (
+            qdata.shape[1] % 4 != 0
+            or qdata.shape[1] < 4
+            or (num_slots > 1 and qdata_slot_stride % 4 != 0)
+        )
     )
     grid = moe_2d_tile_grid(
         triton.cdiv(out_features, schedule.block_n),
@@ -444,10 +465,10 @@ def launch_trellis_int8_proj(
         trellis_moe_int8_dot4_gemv_kernel[grid](
             x_q.view(torch.uint32),
             x_scale.reshape(-1),
-            flat_qdata,
+            qdata,
             block_scales,
             row_scale,
-            row_offsets_arg,
+            row_offsets,
             slot_offsets,
             None if batched else routing.topk_ids_flat,
             None if batched else routing.expert_to_slot,
@@ -456,7 +477,11 @@ def launch_trellis_int8_proj(
             output,
             out_features,
             blocks_per_row,
-            qdata.numel(),
+            bitstreams_bytes,
+            qdata_slot_stride,
+            bscale_slot_stride,
+            rscale_slot_stride,
+            roff_slot_stride,
             step_bits,
             num_wide_steps,
             bytes_per_block,
@@ -533,6 +558,10 @@ def compile_moe_int8_gemv(
         "out_features": "i32",
         "blocks_per_row": "i32",
         "bitstreams_bytes": "i64",
+        "qdata_slot_stride": "i64",
+        "bscale_slot_stride": "i64",
+        "rscale_slot_stride": "i64",
+        "roff_slot_stride": "i64",
         "step_bits": "i32",
         "num_wide_steps": "i32",
         "bytes_per_block": "i32",

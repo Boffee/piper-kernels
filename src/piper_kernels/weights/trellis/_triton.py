@@ -16,6 +16,8 @@ fixed-point integer arithmetic ``q = (n * (block_scale & 63) + 128) >> 8`` in
 
 from __future__ import annotations
 
+import math
+
 import torch
 import triton
 import triton.language as tl
@@ -615,6 +617,7 @@ def _resolve_decode_addresses(
     blocks,
     blocks_per_row,
     bitstreams_bytes,
+    bitstreams_slot_stride,
     denom_steps,
     rows_per_slot,
     slot_bytes,
@@ -631,7 +634,7 @@ def _resolve_decode_addresses(
     if per_slot_2d or has_slot_offsets:
         local_slot = row // rows_per_slot
         local_row = row - local_slot * rows_per_slot
-        slot_off_base = local_slot * row_offsets_stride
+        slot_off_base = local_slot.to(tl.int64) * row_offsets_stride.to(tl.int64)
         off_idx = slot_off_base + local_row + row_start
     elif has_row_indices:
         local_slot = row * 0
@@ -650,7 +653,7 @@ def _resolve_decode_addresses(
     within_slot = safe_row_offset * blocks_per_row + block_in_row.to(tl.int64) * width.to(tl.int64)
     valid_row = block_mask & (rel_offset >= 0) & (width > 0)
     if per_slot_2d:
-        slot_base = local_slot.to(tl.int64) * tl.full((), slot_bytes, tl.int64)
+        slot_base = local_slot.to(tl.int64) * bitstreams_slot_stride.to(tl.int64)
         base_bytes = (slot_base + within_slot)[:, None]
         limit_bytes = tl.minimum(
             slot_base + tl.full((), slot_bytes, tl.int64), bitstreams_bytes.to(tl.int64)
@@ -730,6 +733,7 @@ def _decode_blocks_le(
     num_blocks,
     blocks_per_row,
     bitstreams_bytes,
+    bitstreams_slot_stride,
     block_size,
     step_bits,
     num_wide_steps,
@@ -754,6 +758,7 @@ def _decode_blocks_le(
     use_sad_u8: tl.constexpr = False,
     row_indices_ptr=None,
     has_row_indices: tl.constexpr = False,
+    has_slot_stride: tl.constexpr = False,
 ):
     blocks = tl.program_id(0) * tile_blocks + tl.arange(0, tile_blocks)
     block_mask = blocks < num_blocks
@@ -787,6 +792,7 @@ def _decode_blocks_le(
                 blocks,
                 blocks_per_row,
                 bitstreams_bytes,
+                bitstreams_slot_stride,
                 denom_steps,
                 rows_per_slot,
                 slot_bytes,
@@ -800,7 +806,16 @@ def _decode_blocks_le(
         )
     else:
         safe_blocks = tl.minimum(blocks, num_blocks - 1) if uniform_aligned else blocks
-        base_bytes = (safe_blocks.to(tl.int64) * bytes_per_block.to(tl.int64))[:, None]
+        if has_slot_stride:
+            blocks_per_slot = rows_per_slot.to(tl.int64) * blocks_per_row.to(tl.int64)
+            local_slot = safe_blocks.to(tl.int64) // blocks_per_slot
+            in_slot_blk = safe_blocks.to(tl.int64) - local_slot * blocks_per_slot
+            base_bytes = (
+                local_slot * bitstreams_slot_stride.to(tl.int64)
+                + in_slot_blk * bytes_per_block.to(tl.int64)
+            )[:, None]
+        else:
+            base_bytes = (safe_blocks.to(tl.int64) * bytes_per_block.to(tl.int64))[:, None]
         limit_bytes = bitstreams_bytes.to(tl.int64)
         valid_base = block_mask
         eff_step_bits = step_bits
@@ -909,6 +924,7 @@ def decode_int8_kernel(
         num_blocks,
         blocks_per_row,
         bitstreams_bytes,
+        0,
         block_size,
         step_bits,
         num_wide_steps,
@@ -933,6 +949,7 @@ def decode_int8_kernel(
         use_sad_u8=use_sad_u8,
         row_indices_ptr=row_indices,
         has_row_indices=has_row_indices,
+        has_slot_stride=False,
     )
 
 
@@ -941,6 +958,7 @@ def decode_int8_kernel(
         "num_blocks",
         "blocks_per_row",
         "bitstreams_bytes",
+        "bitstreams_slot_stride",
         "block_size",
         "step_bits",
         "num_wide_steps",
@@ -961,6 +979,7 @@ def decode_slots_int8_kernel(
     num_blocks,
     blocks_per_row,
     bitstreams_bytes,
+    bitstreams_slot_stride,
     block_size,
     step_bits,
     num_wide_steps,
@@ -981,6 +1000,7 @@ def decode_slots_int8_kernel(
     ptr_aligned: tl.constexpr,
     q_u32_aligned: tl.constexpr,
     use_sad_u8: tl.constexpr = False,
+    has_slot_stride: tl.constexpr = False,
 ):
     """Unified LE decode of MoE slot-major uniform or variable-row Trellis v4 blocks into INT8."""
     _decode_blocks_le(
@@ -991,6 +1011,7 @@ def decode_slots_int8_kernel(
         num_blocks,
         blocks_per_row,
         bitstreams_bytes,
+        bitstreams_slot_stride,
         block_size,
         step_bits,
         num_wide_steps,
@@ -1013,6 +1034,7 @@ def decode_slots_int8_kernel(
         ptr_aligned=ptr_aligned,
         q_u32_aligned=q_u32_aligned,
         use_sad_u8=use_sad_u8,
+        has_slot_stride=has_slot_stride,
     )
 
 
@@ -1036,6 +1058,16 @@ def _decode_stream_flags(
     )
 
 
+def _slot_backing_numel(tensor: torch.Tensor) -> int:
+    if tensor.ndim < 2 or tensor.is_contiguous():
+        return tensor.numel()
+    num_slots = tensor.shape[0]
+    inner_numel = math.prod(tensor.shape[1:])
+    if num_slots == 0 or inner_numel == 0:
+        return 0
+    return (num_slots - 1) * tensor.stride(0) + inner_numel
+
+
 def _decode_launch_flags(
     bitstreams: torch.Tensor,
     out: torch.Tensor,
@@ -1044,12 +1076,13 @@ def _decode_launch_flags(
     variable_rows: bool = False,
     ptr_aligned: bool = True,
     per_slot_2d: bool = False,
+    stream_bytes: int | None = None,
 ) -> tuple[bool, bool, bool, bool, int]:
     """Return ``(use_dp4a, use_sad_u8, has_tail_bytes, q_u32_aligned, num_warps)``."""
     target = AcceleratorTarget.from_device(bitstreams.device)
     use_dp4a, use_sad_u8, has_tail_bytes, num_warps = _decode_stream_flags(
         target,
-        bitstreams.numel(),
+        bitstreams.numel() if stream_bytes is None else stream_bytes,
         variable_rows=variable_rows,
         ptr_aligned=ptr_aligned,
         per_slot_2d=per_slot_2d,
@@ -1216,23 +1249,32 @@ def decode_slots_int8_out(
     if variable_rows:
         assert row_offsets is not None
         resolved_block_size = block_size
-        bitstreams_bytes = bitstreams.numel()
+        bitstreams_bytes = _slot_backing_numel(bitstreams)
+        bitstreams_slot_stride = bitstreams.stride(0) if per_slot_2d else 0
         step_bits = num_wide_steps = bytes_per_block = 0
         slot_bytes = bitstreams.shape[1] if per_slot_2d else 0
-        row_offsets_stride = row_offsets.shape[1] if row_offsets.ndim == 2 else rows_per_slot + 1
-        row_offsets_arg = row_offsets.contiguous().view(-1)
+        row_offsets_stride = row_offsets.stride(0) if row_offsets.ndim == 2 else rows_per_slot + 1
+        row_offsets_arg = row_offsets
+        has_slot_stride = False
     else:
         layout = TrellisLayout.from_storage(block_size, bitstreams.shape[3])
         resolved_block_size = layout.block_size
-        bitstreams_bytes = bitstreams.numel()
+        bitstreams_bytes = _slot_backing_numel(bitstreams)
+        bitstreams_slot_stride = bitstreams.stride(0)
         step_bits = layout.step_bits
         num_wide_steps = layout.num_wide_steps
         bytes_per_block = layout.bytes_per_block
         slot_bytes = 0
         row_offsets_stride = 0
         row_offsets_arg = None
+        has_slot_stride = (
+            chunk_slots > 1
+            and bitstreams_slot_stride != rows_per_slot * blocks_per_row * bytes_per_block
+        )
 
-    ptr_aligned = bitstreams.is_contiguous() and bitstreams.data_ptr() % 4 == 0
+    ptr_aligned = bitstreams.data_ptr() % 4 == 0 and (
+        variable_rows or chunk_slots <= 1 or bitstreams_slot_stride % 4 == 0
+    )
     use_dp4a, use_sad_u8, has_tail_bytes, q_u32_aligned, num_warps = _decode_launch_flags(
         bitstreams,
         q_out,
@@ -1240,6 +1282,7 @@ def decode_slots_int8_out(
         variable_rows=variable_rows,
         ptr_aligned=ptr_aligned,
         per_slot_2d=per_slot_2d,
+        stream_bytes=bitstreams_bytes,
     )
 
     with device_context(bitstreams.device):
@@ -1253,6 +1296,7 @@ def decode_slots_int8_out(
             num_blocks,
             blocks_per_row,
             bitstreams_bytes,
+            bitstreams_slot_stride,
             resolved_block_size,
             step_bits,
             num_wide_steps,
@@ -1273,6 +1317,7 @@ def decode_slots_int8_out(
             ptr_aligned=ptr_aligned,
             q_u32_aligned=q_u32_aligned,
             use_sad_u8=use_sad_u8,
+            has_slot_stride=has_slot_stride,
             num_warps=num_warps,
         )
 

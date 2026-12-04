@@ -27,6 +27,7 @@ from piper_kernels.weights.trellis._amd.isa import (
 )
 from piper_kernels.weights.trellis._layout import TrellisLayout
 
+from .. import _ops
 from .._routing_triton import PrefillBuckets
 from .policy import Rdna4MoeGluonW8A8Schedule
 
@@ -35,6 +36,10 @@ from .policy import Rdna4MoeGluonW8A8Schedule
     do_not_specialize=[
         "out_features",
         "blocks_per_row",
+        "qdata_slot_stride",
+        "bscale_slot_stride",
+        "rscale_slot_stride",
+        "roff_slot_stride",
         "bytes_per_block",
         "step_bits",
         "num_wide_steps",
@@ -58,6 +63,10 @@ def trellis_moe_gluon_w8a8_kernel(
     compact_to_pair_ptr,
     out_features,
     blocks_per_row,
+    qdata_slot_stride,
+    bscale_slot_stride,
+    rscale_slot_stride,
+    roff_slot_stride,
     bytes_per_block,
     step_bits,
     num_wide_steps,
@@ -87,7 +96,6 @@ def trellis_moe_gluon_w8a8_kernel(
         return
     m_start = gl.load(tile_m_start_ptr + pid_tile)
     safe_slot = gl.maximum(slot, 0)
-    slot_rows = safe_slot * out_features.to(gl.int64)
     if variable_rows:
         if has_slot_offsets:
             raw_slot_base = gl.load(slot_offsets_ptr + safe_slot).to(gl.int64)
@@ -100,21 +108,23 @@ def trellis_moe_gluon_w8a8_kernel(
             )
             blk_end = gl.where(valid_slot, blocks_per_row, 0)
         else:
-            slot_base_bytes = safe_slot * slot_bytes.to(gl.int64)
+            slot_base_bytes = safe_slot * qdata_slot_stride
             slot_align_bits = 0
             slot_bs_u32_ptr = bs_ptr.to(gl.pointer_type(gl.uint32)) + (slot_base_bytes >> 2)
             max_words = gl.maximum(slot_bytes >> 2, 1)
             blk_end = blocks_per_row
-        slot_roff_ptr = row_offsets_ptr + safe_slot * (out_features.to(gl.int64) + 1)
+        slot_roff_ptr = row_offsets_ptr + safe_slot * roff_slot_stride
     else:
         row_words = blocks_per_row * (bytes_per_block >> 2)
-        slot_bs_u32_ptr = bs_ptr.to(gl.pointer_type(gl.uint32)) + slot_rows * row_words.to(gl.int64)
+        slot_bs_u32_ptr = bs_ptr.to(gl.pointer_type(gl.uint32)) + (
+            (safe_slot * qdata_slot_stride) >> 2
+        )
         slot_roff_ptr = None
         slot_align_bits = 0
         max_words = out_features * row_words
         blk_end = blocks_per_row
-    slot_bscale_ptr = b_scale_ptr + slot_rows * blocks_per_row.to(gl.int64)
-    slot_rscale_ptr = r_scale_ptr + slot_rows
+    slot_bscale_ptr = b_scale_ptr + safe_slot * bscale_slot_stride
+    slot_rscale_ptr = r_scale_ptr + safe_slot * rscale_slot_stride
     gluon_w8a8_tile_matmul(
         a_ptr,
         a_scale_ptr,
@@ -181,15 +191,18 @@ def launch_moe_gluon_w8a8(
         assert row_offsets is not None
         bytes_per_block = step_bits = num_wide_steps = 0
         slot_bytes = 0 if has_slot_offsets else qdata.shape[1]
-        row_offsets_arg = row_offsets.contiguous().view(-1)
+        roff_slot_stride = row_offsets.stride(0)
     else:
         layout = TrellisLayout.from_storage(block_size, qdata.shape[3])
         bytes_per_block = layout.bytes_per_block
         step_bits = layout.step_bits
         num_wide_steps = layout.num_wide_steps
         slot_bytes = 0
-        row_offsets_arg = None
-    total_words = qdata.numel() >> 2
+        roff_slot_stride = 0
+    qdata_slot_stride = 0 if has_slot_offsets else qdata.stride(0)
+    bscale_slot_stride = block_scales.stride(0)
+    rscale_slot_stride = row_scale.stride(0)
+    total_words = _ops._slot_backing_numel(qdata) >> 2
     n_tiles = triton.cdiv(out_features, schedule.block_n)
 
     with device_context(x_q.device):
@@ -199,7 +212,7 @@ def launch_moe_gluon_w8a8(
             qdata,
             block_scales,
             row_scale,
-            row_offsets_arg,
+            row_offsets,
             slot_offsets if has_slot_offsets else None,
             buckets.tile_slots,
             buckets.tile_m_start,
@@ -208,6 +221,10 @@ def launch_moe_gluon_w8a8(
             buckets.compact_to_pair,
             out_features,
             blocks_per_row,
+            qdata_slot_stride,
+            bscale_slot_stride,
+            rscale_slot_stride,
+            roff_slot_stride,
             bytes_per_block,
             step_bits,
             num_wide_steps,
@@ -269,11 +286,15 @@ def compile_moe_gluon_w8a8(
         "compact_to_pair_ptr": "*i32",
         "out_features": "i32",
         "blocks_per_row": "i32",
+        "qdata_slot_stride": "i64",
+        "bscale_slot_stride": "i64",
+        "rscale_slot_stride": "i64",
+        "roff_slot_stride": "i64",
         "bytes_per_block": "i32",
         "step_bits": "i32",
         "num_wide_steps": "i32",
         "slot_bytes": "i32",
-        "total_words": "i32",
+        "total_words": "i64",
         "top_k": "i32",
     }
     constexprs: dict[str, object] = {

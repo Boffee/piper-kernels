@@ -423,7 +423,14 @@ def _is_rdna4_trellis_int8_proj_eligible(
         or block_size > MAX_BLOCK_SIZE
         or block_size % 4 != 0
         or qdata.numel() < 8
-        or not qdata.is_contiguous()
+        or (qdata.ndim == 1 and not qdata.is_contiguous())
+        or (qdata.ndim > 1 and not _ops._is_slot_contiguous(qdata))
+        or (
+            row_offsets is None
+            and qdata.ndim > 1
+            and qdata.shape[0] > 1
+            and qdata.stride(0) % 4 != 0
+        )
     ):
         return False
     if row_offsets is None and (qdata.ndim != 4 or qdata.shape[3] <= 0 or qdata.shape[3] % 4 != 0):
