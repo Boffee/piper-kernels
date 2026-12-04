@@ -39,7 +39,6 @@ def unquantized_moe_grouped_gemm_kernel(
     aligned_nk: tl.constexpr,
     use_ieee: tl.constexpr,
     gather_free: tl.constexpr = False,
-    cast_dot_fp32: tl.constexpr = False,
 ):
     """Grouped unquantized FP16/BF16/FP32 MoE GEMM over slot-compacted tiles."""
     num_pid_n = tl.cdiv(out_features, block_n)
@@ -97,9 +96,6 @@ def unquantized_moe_grouped_gemm_kernel(
                 mask=n_valid[None, :] & (offsets_k[:, None] < remaining_k),
                 other=0.0,
             )
-        if cast_dot_fp32:
-            input_values = input_values.to(tl.float32)
-            weight = weight.to(tl.float32)
         if use_ieee:
             accumulator = tl.dot(
                 input_values, weight, accumulator, out_dtype=tl.float32, input_precision="ieee"
@@ -128,7 +124,6 @@ def launch_unquantized_grouped_gemm(
     out_features: int,
     in_features: int,
     schedule: _schedule.UnquantizedPrefillSchedule,
-    cast_dot_fp32: bool,
     top_k: int = 1,
     gather_free: bool = False,
 ) -> None:
@@ -157,9 +152,8 @@ def launch_unquantized_grouped_gemm(
             aligned_nk=(
                 out_features % schedule.block_n == 0 and in_features % schedule.block_k == 0
             ),
-            use_ieee=(is_fp32 or cast_dot_fp32),
+            use_ieee=is_fp32,
             gather_free=gather_free,
-            cast_dot_fp32=cast_dot_fp32,
             num_stages=schedule.num_stages,
             num_warps=schedule.num_warps,
         )

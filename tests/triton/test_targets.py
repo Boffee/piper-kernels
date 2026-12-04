@@ -72,10 +72,14 @@ def test_cuda_capability_matching_distinguishes_family_and_exact_target() -> Non
     assert target.supports_uint8_int8_mma
     assert not AcceleratorTarget(backend="hip").is_cuda_capability(12)
     assert not AcceleratorTarget(backend="hip").cuda_capability_at_least(7, 5)
-    assert not AcceleratorTarget(backend="hip", architecture="gfx90a").supports_trellis_moe
-    assert AcceleratorTarget(backend="hip", architecture="gfx1201").supports_trellis_moe is (
-        sys.platform in ("linux", "win32")
-    )
+    for unsupported_hip in ("gfx90a", "gfx942", "gfx1100", "gfx1151"):
+        assert not AcceleratorTarget(
+            backend="hip", architecture=unsupported_hip
+        ).supports_trellis_moe
+    for rdna4_hip in ("gfx1200", "gfx1201"):
+        assert AcceleratorTarget(backend="hip", architecture=rdna4_hip).supports_trellis_moe is (
+            sys.platform in ("linux", "win32")
+        )
     for arch, blackwell_expected, sm12x_expected, exact_sm120_expected, trellis_expected in (
         ("sm70", False, False, False, False),
         ("sm75", False, False, False, False),

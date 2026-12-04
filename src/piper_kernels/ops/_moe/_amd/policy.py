@@ -14,7 +14,6 @@ from .._schedule import (
     TRELLIS_GEMV_BATCH_BLOCK_M,
     Int8LaunchSchedule,
     Int8PrefillSchedule,
-    build_int8_prefill_schedule,
     cdiv,
 )
 
@@ -58,33 +57,20 @@ class Rdna4MoeGluonPrefillPlan:
     down_schedule: Rdna4MoeGluonW8A8Schedule | None
 
 
-def select_int8_launch_schedule(target: AcceleratorTarget) -> Int8LaunchSchedule:
-    """Resolve AMD ConvRot INT8 MoE K-tiling and LDS-only fence options."""
-    is_gfx120x = target.is_hip_architecture(*GFX120X_ARCHITECTURES)
-    return Int8LaunchSchedule(
-        block_k=256 if is_gfx120x else 64,
-        num_stages=2 if is_gfx120x else 1,
-        lds_only_fences=is_gfx120x,
-    )
+def select_int8_launch_schedule(_target: AcceleratorTarget) -> Int8LaunchSchedule:
+    """Resolve RDNA4 ConvRot INT8 MoE K-tiling and LDS-only fence options."""
+    return Int8LaunchSchedule(block_k=256, num_stages=2, lds_only_fences=True)
 
 
 def select_int8_prefill_schedule(
-    target: AcceleratorTarget,
+    _target: AcceleratorTarget,
     *,
     chunk_rows: int,
     top_k: int,
     num_slots: int,
     active_slots_hint: int,
 ) -> Int8PrefillSchedule:
-    """Resolve AMD ConvRot INT8 MoE grouped prefill schedule."""
-    if not target.is_hip_architecture(*GFX120X_ARCHITECTURES):
-        return build_int8_prefill_schedule(
-            select_int8_launch_schedule(target),
-            chunk_rows=chunk_rows,
-            top_k=top_k,
-            num_slots=num_slots,
-            active_slots_hint=active_slots_hint,
-        )
+    """Resolve RDNA4 ConvRot INT8 MoE grouped prefill schedule."""
     eff_slots = min(num_slots, active_slots_hint) if active_slots_hint > 0 else num_slots
     avg_m = cdiv(chunk_rows * top_k, max(1, eff_slots))
     if avg_m <= RDNA4_INT8_PREFILL_SPARSE_MAX_AVG_M:

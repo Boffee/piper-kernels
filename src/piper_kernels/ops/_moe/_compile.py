@@ -680,14 +680,12 @@ def _compile_trellis_w8a8_decode(
 def _compile_unquantized(
     cfg: _CompileConfig, chunk_rows: int
 ) -> dict[str, triton.compiler.CompiledKernel]:
-    _, cast_dot_fp32 = _policy.select_unquantized_dot_options(cfg.accel, cfg.logical_dtype)
-    sched = _policy.select_unquantized_prefill_schedule(
-        cfg.accel,
+    sched = _schedule.select_unquantized_prefill_schedule(
         chunk_rows=chunk_rows,
         top_k=cfg.top_k,
         num_slots=cfg.num_slots,
         active_slots_hint=cfg.active_slots_hint,
-        dtype=cfg.logical_dtype,
+        elem_bytes=cfg.logical_dtype.itemsize,
     )
     is_fp32 = cfg.logical_dtype is torch.float32
     opts: dict[str, object] = {"num_stages": sched.num_stages, "num_warps": sched.num_warps}
@@ -715,9 +713,8 @@ def _compile_unquantized(
                 "block_k": sched.block_k,
                 "group_m": _schedule.PREFILL_GROUP_M,
                 "aligned_nk": out_f % sched.block_n == 0 and in_f % sched.block_k == 0,
-                "use_ieee": is_fp32 or cast_dot_fp32,
+                "use_ieee": is_fp32,
                 "gather_free": gather_free,
-                "cast_dot_fp32": cast_dot_fp32,
             },
             overrides={
                 "input_ptr": cfg.out_ty,

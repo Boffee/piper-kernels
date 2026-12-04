@@ -285,8 +285,6 @@ def select_unquantized_prefill_schedule(
     num_slots: int,
     active_slots_hint: int,
     elem_bytes: int,
-    pipelined: bool,
-    narrow_fp16_mma: bool = False,
 ) -> UnquantizedPrefillSchedule:
     """Resolve unquantized FP16/BF16/FP32 grouped MoE GEMM tiling."""
     block_m = select_prefill_block_m(
@@ -297,14 +295,14 @@ def select_unquantized_prefill_schedule(
         sparse_m=UNQUANTIZED_PREFILL_SPARSE_BLOCK_M,
         dense_m=UNQUANTIZED_PREFILL_DENSE_BLOCK_M,
     )
-    num_stages = 2 if (pipelined and elem_bytes == 2) else 1
+    num_stages = 2 if elem_bytes == 2 else 1
     if block_m == UNQUANTIZED_PREFILL_SPARSE_BLOCK_M:
         return UnquantizedPrefillSchedule(
             block_m=block_m,
             block_n=UNQUANTIZED_PREFILL_SPARSE_BLOCK_N,
             block_k=(
                 UNQUANTIZED_PREFILL_SPARSE_BLOCK_K_32
-                if (elem_bytes == 4 or narrow_fp16_mma)
+                if elem_bytes == 4
                 else UNQUANTIZED_PREFILL_SPARSE_BLOCK_K_16
             ),
             num_warps=4,
@@ -313,13 +311,9 @@ def select_unquantized_prefill_schedule(
     if elem_bytes == 2:
         return UnquantizedPrefillSchedule(
             block_m=block_m,
-            block_n=(
-                UNQUANTIZED_PREFILL_DENSE_BLOCK_N_32
-                if narrow_fp16_mma
-                else UNQUANTIZED_PREFILL_DENSE_BLOCK_N_16
-            ),
+            block_n=UNQUANTIZED_PREFILL_DENSE_BLOCK_N_16,
             block_k=UNQUANTIZED_PREFILL_BLOCK_K_16,
-            num_warps=8 if narrow_fp16_mma else 4,
+            num_warps=4,
             num_stages=num_stages,
         )
     return UnquantizedPrefillSchedule(

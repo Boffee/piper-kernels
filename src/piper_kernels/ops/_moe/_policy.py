@@ -7,7 +7,7 @@ from typing import Literal
 
 import torch
 
-from piper_kernels._triton.targets import GFX120X_ARCHITECTURES, AcceleratorTarget
+from piper_kernels._triton.targets import AcceleratorTarget
 
 from . import _schedule
 from ._amd import policy as _amd_policy
@@ -195,48 +195,3 @@ def trellis_prefill_scratch_bytes(target: AcceleratorTarget) -> int:
     if target.is_nvidia_cuda:
         return _nvidia_policy.trellis_prefill_scratch_bytes(target)
     return _schedule.TRELLIS_SCRATCH_BYTES
-
-
-def _is_narrow_pre_sm80_16bit(target: AcceleratorTarget, dtype: torch.dtype) -> bool:
-    return (
-        target.is_nvidia_cuda
-        and not target.cuda_capability_at_least(8, 0)
-        and dtype in (torch.float16, torch.bfloat16)
-    )
-
-
-def select_unquantized_dot_options(
-    target: AcceleratorTarget, dtype: torch.dtype
-) -> tuple[bool, bool]:
-    """Return ``(pipelined, cast_dot_fp32)`` for unquantized MoE ``tl.dot`` kernels."""
-    pipelined = target.cuda_capability_at_least(8, 0) or target.is_hip_architecture(
-        *GFX120X_ARCHITECTURES
-    )
-    cast_dot_fp32 = (
-        target.is_nvidia_cuda
-        and not target.cuda_capability_at_least(8, 0)
-        and dtype is torch.bfloat16
-    )
-    return pipelined, cast_dot_fp32
-
-
-def select_unquantized_prefill_schedule(
-    target: AcceleratorTarget,
-    *,
-    chunk_rows: int,
-    top_k: int,
-    num_slots: int,
-    active_slots_hint: int,
-    dtype: torch.dtype,
-) -> _schedule.UnquantizedPrefillSchedule:
-    """Resolve the unquantized FP16/BF16/FP32 grouped MoE GEMM schedule for ``target``."""
-    pipelined, _ = select_unquantized_dot_options(target, dtype)
-    return _schedule.select_unquantized_prefill_schedule(
-        chunk_rows=chunk_rows,
-        top_k=top_k,
-        num_slots=num_slots,
-        active_slots_hint=active_slots_hint,
-        elem_bytes=dtype.itemsize,
-        pipelined=pipelined,
-        narrow_fp16_mma=_is_narrow_pre_sm80_16bit(target, dtype),
-    )

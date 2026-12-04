@@ -37,7 +37,7 @@ _gpu = pytest.mark.skipif(
 )
 
 
-@pytest.mark.parametrize("architecture", ["gfx942", "gfx1100", "gfx1151", "gfx1200", "gfx1201"])
+@pytest.mark.parametrize("architecture", ["gfx1200", "gfx1201"])
 @pytest.mark.parametrize("platform", ["linux", "win32", "darwin"])
 def test_amd_selection_and_independent_auxiliary_support(monkeypatch, architecture, platform):
     monkeypatch.setattr(sys, "platform", platform)
@@ -53,7 +53,10 @@ def test_amd_selection_and_independent_auxiliary_support(monkeypatch, architectu
     "target",
     [
         AcceleratorTarget("hip"),
+        AcceleratorTarget("hip", "gfx942"),
         AcceleratorTarget("hip", "gfx1036"),
+        AcceleratorTarget("hip", "gfx1100"),
+        AcceleratorTarget("hip", "gfx1151"),
         AcceleratorTarget("hip", "gfx9999"),
         AcceleratorTarget("cuda", "sm120"),
         AcceleratorTarget("cpu"),

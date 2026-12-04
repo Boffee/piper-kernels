@@ -21,7 +21,7 @@ from piper_kernels.weights._convrot.int8 import triton as kernels_weights
 pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="ROCm support is Linux-only")
 
 
-@pytest.mark.parametrize("architecture", ["gfx942", "gfx1100", "gfx1151", "gfx1201"])
+@pytest.mark.parametrize("architecture", ["gfx1200", "gfx1201"])
 @pytest.mark.parametrize("aligned_nk", [False, True])
 def test_amd_paired_projection_compiles_to_matrix_instructions(architecture, aligned_nk):
     target = AcceleratorTarget("hip", architecture)
@@ -62,14 +62,14 @@ def test_amd_paired_projection_compiles_to_matrix_instructions(architecture, ali
     )
     compiled = triton.compile(
         source,
-        target=GPUTarget("hip", architecture, 64 if architecture == "gfx942" else 32),
+        target=GPUTarget("hip", architecture, 32),
         options={
             "num_warps": plan.matmul_num_warps,
             "num_stages": plan.matmul_num_stages,
             **amd._amd_matmul_compiler_options(target),
         },
     )
-    assert ("v_mfma_i32" if architecture == "gfx942" else "v_wmma_i32") in compiled.asm["amdgcn"]
+    assert "v_wmma_i32" in compiled.asm["amdgcn"]
 
 
 def _compile_rdna4_projection(architecture, plan, *, aligned_nk, group_m, options):
@@ -174,7 +174,7 @@ def test_rdna4_projection_barriers_fence_only_lds():
     assert "global_inv" not in compile_projection(options=options).asm["amdgcn"]
 
 
-@pytest.mark.parametrize("architecture", ["gfx942", "gfx1100", "gfx1151", "gfx1201"])
+@pytest.mark.parametrize("architecture", ["gfx1200", "gfx1201"])
 @pytest.mark.parametrize(
     ("width", "dtype", "activation", "fold_norm"),
     [
@@ -221,7 +221,7 @@ def test_amd_activated_preparation_compiles(
     )
     compiled = triton.compile(
         source,
-        target=GPUTarget("hip", architecture, 64 if architecture == "gfx942" else 32),
+        target=GPUTarget("hip", architecture, 32),
         options={"num_warps": plan.fused_num_warps},
     )
     assert compiled.asm["hsaco"]
@@ -231,15 +231,14 @@ def test_amd_activated_preparation_compiles(
     if activation == "gelu_tanh":
         assert "ocml_tanh" not in compiled.asm["llir"]
         assert "v_exp_f32" in compiled.asm["amdgcn"]
-    if architecture == "gfx1201":
-        assert ".vgpr_spill_count: 0" in compiled.asm["amdgcn"]
-        assert ".private_segment_fixed_size: 0" in compiled.asm["amdgcn"]
+    assert ".vgpr_spill_count: 0" in compiled.asm["amdgcn"]
+    assert ".private_segment_fixed_size: 0" in compiled.asm["amdgcn"]
 
     if static:
         assert "tt.reduce" not in compiled.asm["ttir"]
 
 
-@pytest.mark.parametrize("architecture", ["gfx942", "gfx1100", "gfx1151", "gfx1201"])
+@pytest.mark.parametrize("architecture", ["gfx1200", "gfx1201"])
 @pytest.mark.parametrize(
     ("dtype", "activation"),
     [
@@ -289,7 +288,7 @@ def _assert_amd_split_k_compiles_without_spills(
     }
     compiled = triton.compile(
         ASTSource(kernels_weights.rotate_quantize_split_k_kernel, signature, constexprs=constexprs),
-        target=GPUTarget("hip", architecture, 64 if architecture == "gfx942" else 32),
+        target=GPUTarget("hip", architecture, 32),
         options={"num_warps": 4},
     )
     assert compiled.asm["hsaco"]
@@ -302,7 +301,7 @@ def _assert_amd_split_k_compiles_without_spills(
         assert "tt.reduce" not in compiled.asm["ttir"]
 
 
-@pytest.mark.parametrize("architecture", ["gfx942", "gfx1100", "gfx1151", "gfx1201"])
+@pytest.mark.parametrize("architecture", ["gfx1200", "gfx1201"])
 def test_amd_split_k_quantize_rows_compiles_without_spills(architecture):
     compiled = triton.compile(
         ASTSource(
@@ -322,7 +321,7 @@ def test_amd_split_k_quantize_rows_compiles_without_spills(architecture):
                 "accelerator_backend": "hip",
             },
         ),
-        target=GPUTarget("hip", architecture, 64 if architecture == "gfx942" else 32),
+        target=GPUTarget("hip", architecture, 32),
         options={"num_warps": 4},
     )
     assert compiled.asm["hsaco"]
@@ -330,7 +329,7 @@ def test_amd_split_k_quantize_rows_compiles_without_spills(architecture):
     assert ".private_segment_fixed_size: 0" in compiled.asm["amdgcn"]
 
 
-@pytest.mark.parametrize("architecture", ["gfx942", "gfx1100", "gfx1151", "gfx1201"])
+@pytest.mark.parametrize("architecture", ["gfx1200", "gfx1201"])
 @pytest.mark.parametrize(
     ("dtype", "activation"),
     [
@@ -370,7 +369,7 @@ def _assert_amd_streaming_rows_compiles_without_spills(
                 "up_first": up_first,
             },
         ),
-        target=GPUTarget("hip", architecture, 64 if architecture == "gfx942" else 32),
+        target=GPUTarget("hip", architecture, 32),
         options={"num_warps": 8},
     )
     assert compiled.asm["hsaco"]
@@ -653,7 +652,7 @@ def _assert_amd_splitk_zero_spills(
 
 @pytest.mark.parametrize(
     ("architecture", "warp_size"),
-    [("gfx942", 64), ("gfx1100", 32), ("gfx1151", 32), ("gfx1201", 32)],
+    [("gfx1201", 32)],
 )
 @pytest.mark.parametrize("paired", [False, True])
 @pytest.mark.parametrize(
@@ -685,11 +684,10 @@ def test_amd_splitk_kernels_compile_to_matrix_instructions(
         num_sms=64,
     )
     assert set(compiled) == {"splitk_matmul", "splitk_reduce"}
-    expected_isa = "v_mfma_i32" if architecture == "gfx942" else "v_wmma_i32"
     amdgcn = compiled["splitk_matmul"].asm["amdgcn"]
-    assert expected_isa in amdgcn
+    assert "v_wmma_i32" in amdgcn
     _assert_amd_splitk_zero_spills(architecture, compiled)
-    if architecture == "gfx1201" and rocm_fences_only_lds():
+    if rocm_fences_only_lds():
         assert "global_inv" not in amdgcn
 
 

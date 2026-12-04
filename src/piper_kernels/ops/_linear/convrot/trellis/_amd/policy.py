@@ -16,7 +16,6 @@ from piper_kernels.weights.trellis._layout import MAX_BLOCK_SIZE, stored_bytes_b
 from .._policy import (
     TRELLIS_DEFAULT_SCRATCH_DECODE_MAX_BYTES,
     TRELLIS_LARGE_SCRATCH_DECODE_MAX_BYTES,
-    default_w8a8_scratch_budget,
     select_generic_split_k,
 )
 
@@ -258,20 +257,18 @@ def select_gluon_w8a8_schedule(
 
 
 def w8a8_scratch_budget(target: AcceleratorTarget, rows: int, in_features: int) -> int:
-    """Return bounded Trellis W8A8 INT8 scratch decode budget matching AMD cache capacity."""
-    if target.is_hip_architecture(*GFX120X_ARCHITECTURES):
-        # gfx1201 carries 64 MB Infinity Cache (use 64 MiB for wide-K prefill); gfx1200 has 32 MB.
-        use_large = (
-            target.is_hip_architecture("gfx1201")
-            and rows >= _RDNA4_LARGE_SCRATCH_MIN_ROWS
-            and in_features > _RDNA4_LARGE_SCRATCH_MIN_IN_FEATURES
-        )
-        return (
-            TRELLIS_LARGE_SCRATCH_DECODE_MAX_BYTES
-            if use_large
-            else TRELLIS_DEFAULT_SCRATCH_DECODE_MAX_BYTES
-        )
-    return default_w8a8_scratch_budget(rows)
+    """Return bounded Trellis W8A8 INT8 scratch decode budget matching RDNA4 cache capacity."""
+    # gfx1201 carries 64 MB Infinity Cache (use 64 MiB for wide-K prefill); gfx1200 has 32 MB.
+    use_large = (
+        target.is_hip_architecture("gfx1201")
+        and rows >= _RDNA4_LARGE_SCRATCH_MIN_ROWS
+        and in_features > _RDNA4_LARGE_SCRATCH_MIN_IN_FEATURES
+    )
+    return (
+        TRELLIS_LARGE_SCRATCH_DECODE_MAX_BYTES
+        if use_large
+        else TRELLIS_DEFAULT_SCRATCH_DECODE_MAX_BYTES
+    )
 
 
 __all__ = [

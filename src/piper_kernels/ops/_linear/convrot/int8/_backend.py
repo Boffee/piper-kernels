@@ -162,10 +162,9 @@ def _streaming_preparation_min_rows(target: AcceleratorTarget, num_sms: int) -> 
     """Return the minimum batch size where 1-CTA-per-row streaming saturates the GPU."""
     if num_sms <= 0:
         return _DEFAULT_STREAMING_PREPARATION_MIN_ROWS
-    # RDNA3/RDNA4 HIP devices report WGP counts (2 CUs / 4 SIMD32s per WGP),
-    # whereas CDNA and NVIDIA CUDA report per-CU/SM counts.
-    is_rdna = target.is_amd_hip and (target.architecture or "").startswith(("gfx11", "gfx12"))
-    return (4 if is_rdna else 2) * num_sms
+    # RDNA4 HIP devices report WGP counts (2 CUs / 4 SIMD32s per WGP),
+    # whereas NVIDIA CUDA reports per-SM counts.
+    return (4 if target.is_amd_hip else 2) * num_sms
 
 
 def _prepare_output_view(

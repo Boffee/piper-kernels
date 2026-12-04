@@ -19,7 +19,7 @@ from piper_kernels.weights._convrot.int8 import triton as kernels_weights
 from piper_kernels.weights._convrot.int8._packing import fused_preparation_chunks
 
 
-@pytest.mark.parametrize("architecture", [75, 89, 120])
+@pytest.mark.parametrize("architecture", [80, 89, 120])
 @pytest.mark.parametrize("static", [False, True])
 def test_nvidia_preparation_compiles_without_a_device(architecture, static):
     target = AcceleratorTarget("cuda", f"sm{architecture}")
@@ -61,8 +61,6 @@ def test_nvidia_preparation_compiles_without_a_device(architecture, static):
 def _assert_nvidia_split_k_compiles_without_spills(
     architecture: int, *, dtype: str, activation: str | None, static: bool
 ) -> None:
-    if architecture == 75 and dtype == "*bf16":
-        dtype = "*fp16"
     signature = {
         "x_ptr": dtype,
         **(
@@ -98,7 +96,7 @@ def _assert_nvidia_split_k_compiles_without_spills(
         assert "tt.reduce" not in compiled.asm["ttir"]
 
 
-@pytest.mark.parametrize("architecture", [75, 89, 120])
+@pytest.mark.parametrize("architecture", [80, 89, 120])
 @pytest.mark.parametrize(
     ("dtype", "activation"),
     [
@@ -116,7 +114,7 @@ def test_nvidia_split_k_preparation_compiles_without_spills(
     )
 
 
-@pytest.mark.parametrize("architecture", [75, 89, 120])
+@pytest.mark.parametrize("architecture", [80, 89, 120])
 def test_nvidia_split_k_quantize_rows_compiles_without_spills(architecture):
     compiled, spill_stores = compile_with_spill_stores(
         ASTSource(
@@ -146,8 +144,6 @@ def test_nvidia_split_k_quantize_rows_compiles_without_spills(architecture):
 def _assert_nvidia_streaming_rows_compiles_without_spills(
     architecture: int, *, dtype: str, activation: str | None
 ) -> None:
-    if architecture == 75 and dtype == "*bf16":
-        dtype = "*fp16"
     compiled, spill_stores = compile_with_spill_stores(
         ASTSource(
             kernels_weights.rotate_quantize_streaming_rows_kernel,
@@ -173,7 +169,7 @@ def _assert_nvidia_streaming_rows_compiles_without_spills(
     assert spill_stores == 0
 
 
-@pytest.mark.parametrize("architecture", [75, 89, 120])
+@pytest.mark.parametrize("architecture", [80, 89, 120])
 @pytest.mark.parametrize(
     ("dtype", "activation"),
     [
@@ -199,22 +195,7 @@ def test_nvidia_wide_k_preparation_sm80_and_sm121_smoke_compile():
         )
 
 
-@pytest.mark.parametrize(
-    "architecture",
-    [
-        pytest.param(
-            75,
-            marks=pytest.mark.xfail(
-                triton.__version__ == "3.9.0",
-                reason="Upstream Triton 3.9.0 SM75 INT8 lowering fails (arith.extf on INT8)",
-                raises=RuntimeError,
-                strict=True,
-            ),
-        ),
-        89,
-        120,
-    ],
-)
+@pytest.mark.parametrize("architecture", [80, 89, 120])
 @pytest.mark.parametrize("aligned_nk", [False, True])
 def test_nvidia_paired_projection_compiles_to_matrix_instructions(architecture, aligned_nk):
     plan = policy.select_execution_plan(
@@ -957,7 +938,7 @@ def test_sm120_square_decode_compiles_splitk() -> None:
 @pytest.mark.parametrize(
     ("architecture", "rows", "out_features", "in_features", "num_sms"),
     [
-        (75, 1, 512, 16384, 128),
+        (90, 1, 512, 16384, 128),
         (120, 32, 512, 16384, 170),
         (120, 64, 512, 16384, 170),
         (120, 1, 512, 512, 170),

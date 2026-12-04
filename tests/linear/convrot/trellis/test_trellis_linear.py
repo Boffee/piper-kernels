@@ -81,18 +81,15 @@ def _hip_target_param(arch: str, warp_size: int) -> object:
 
 
 _PRIMARY_ISA_TARGETS = [
-    pytest.param(GPUTarget("cuda", 75, 32), id="cuda-75"),
     pytest.param(GPUTarget("cuda", 80, 32), id="cuda-80"),
     pytest.param(GPUTarget("cuda", 120, 32), id="cuda-120"),
-    _hip_target_param("gfx942", 64),
     _hip_target_param("gfx1201", 32),
 ]
 
 _SECONDARY_ISA_TARGETS = [
     pytest.param(GPUTarget("cuda", 86, 32), id="cuda-86"),
     pytest.param(GPUTarget("cuda", 89, 32), id="cuda-89"),
-    _hip_target_param("gfx1100", 32),
-    _hip_target_param("gfx1151", 32),
+    pytest.param(GPUTarget("cuda", 90, 32), id="cuda-90"),
     _hip_target_param("gfx1200", 32),
 ]
 

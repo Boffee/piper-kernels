@@ -1,9 +1,8 @@
-"""Conservative AMD support, execution plans, and measured RDNA4 launch policy.
+"""AMD RDNA4 support, execution plans, and measured launch policy.
 
-Supports HIP architectures covered by offline compilation tests on Linux and
-Windows (``gfx942``, ``gfx1100``, ``gfx1151``, ``gfx1200``, ``gfx1201``), with
-hardware correctness and performance measurements on RX 9070 XT (``gfx1201``).
-Unknown targets fall back to the portable reference path.
+Supports RDNA4 HIP architectures (``gfx1200``, ``gfx1201``) on Linux and Windows,
+with hardware correctness and performance measurements on RX 9070 XT (``gfx1201``).
+Unsupported targets fall back to the portable reference path or raise ``ValueError``.
 
 Preparation chooses up to three group-aligned power-of-two segments, fusing
 rotation and quantization through 16,384 input features before falling back to a
@@ -32,10 +31,6 @@ from piper_kernels._triton.targets import (
 
 from .._plan import LinearExecutionPlan
 
-# gfx1201 has hardware correctness/performance coverage; the remaining targets
-# have offline compilation coverage. Unknown architectures use the reference.
-_SUPPORTED_ARCHITECTURES = ("gfx942", "gfx1100", "gfx1151", "gfx1200", "gfx1201")
-
 # Maximum feature width fused into a single rotation-and-quantization kernel.
 _MAX_FUSED_PREPARATION_WIDTH = 16384
 
@@ -61,10 +56,8 @@ class AmdExecutionPlan(LinearExecutionPlan):
 
 
 def supports_target(target: AcceleratorTarget) -> bool:
-    """Select HIP architectures covered by the AMD compile tests on Linux and Windows."""
-    return sys.platform in ("linux", "win32") and target.is_hip_architecture(
-        *_SUPPORTED_ARCHITECTURES
-    )
+    """Select supported RDNA4 HIP architectures on Linux and Windows."""
+    return sys.platform in ("linux", "win32") and target.is_hip_architecture(*GFX120X_ARCHITECTURES)
 
 
 def supports_fused_preparation(in_features: int) -> bool:
@@ -236,17 +229,14 @@ def select_execution_plan(
     if in_features <= 0:
         raise ValueError("ConvRot preparation row width must be positive")
     block_size = max(128, 1 << (in_features - 1).bit_length())
-    rdna4 = target.is_hip_architecture(*GFX120X_ARCHITECTURES)
-    fused_num_warps = 4
-    if rdna4:
-        if in_features & (in_features - 1):
-            fused_num_warps = 8 if block_size > 8192 else 4
-        elif block_size > 8192:
-            fused_num_warps = 16
-        elif block_size > 2048:
-            fused_num_warps = 8
-        else:
-            fused_num_warps = 4
+    if in_features & (in_features - 1):
+        fused_num_warps = 8 if block_size > 8192 else 4
+    elif block_size > 8192:
+        fused_num_warps = 16
+    elif block_size > 2048:
+        fused_num_warps = 8
+    else:
+        fused_num_warps = 4
     # At 8 KiB row-stride multiples, fetching 128 adjacent K bytes improves
     # throughput on gfx1201. Halve N to keep the accumulator spill-free.
     # Keep the existing tile for underfilled grids: below two workgroups per
@@ -258,11 +248,9 @@ def select_execution_plan(
         and out_features is not None
         and ((rows + 127) // 128) * ((out_features + 255) // 256) >= _MIN_GFX1201_MATMUL_TILES
     )
-    block_m = 128 if rdna4 else 64
-    block_n, block_k = (256, 64) if rdna4 else (64, 64)
-    matmul_warps = 8 if rdna4 else 4
-    if wide_k:
-        block_n, block_k = 128, 128
+    block_m = 128
+    block_n, block_k = (128, 128) if wide_k else (256, 64)
+    matmul_warps = 8
     # Keep short batches (rows <= 64) on a single M tile so weights exceeding the
     # 64 MiB Infinity Cache stream once: 1..16 rows use (16, 64, 256) (cold-DRAM
     # multi-layer streaming favors 16x64x256 across both narrow and wide outputs,
@@ -285,5 +273,5 @@ def select_execution_plan(
         matmul_block_n=block_n,
         matmul_block_k=block_k,
         matmul_num_warps=matmul_warps,
-        matmul_num_stages=2 if rdna4 else 1,
+        matmul_num_stages=2,
     )

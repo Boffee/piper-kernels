@@ -276,6 +276,10 @@ def validate_named_weight_format(
     """Validate named MoE format constraints shared by ``from_hp`` and offline compilation."""
     if weight_format not in _SUPPORTED_WEIGHT_FORMATS:
         raise ValueError(f"Unsupported MoE weight_format {weight_format!r}")
+    if accel is not None and not accel.supports_trellis_moe:
+        raise ValueError(
+            f"MoE ({weight_format}) requires NVIDIA SM80+ or AMD RDNA4 GPU, got {accel}"
+        )
 
     if weight_format == "unquantized":
         if group_size != 0:
@@ -285,8 +289,6 @@ def validate_named_weight_format(
         return
 
     label = "ConvRot INT8 MoE" if weight_format == "convrot_int8" else "ConvRot Trellis MoE"
-    if accel is not None and accel.is_nvidia_cuda and not accel.cuda_capability_at_least(8):
-        raise ValueError(f"{label} requires NVIDIA SM80+ or supported AMD GPU, got {accel}")
     _validate_convrot_widths(label, group_size, hidden_size, intermediate_size)
     if weight_format == "convrot_trellis" and block_size is not None:
         validate_block_size(block_size)
@@ -811,15 +813,10 @@ def _resolve_gpu_target(
     device: torch.device,
     weight_format: _MoEWeightKind,
 ) -> AcceleratorTarget | None:
+    del weight_format
     if device.type != "cuda" or not runtime.supports_device(device):
         return None
     target = AcceleratorTarget.from_device(device)
-    if weight_format == "unquantized":
-        return target
-    if target.is_nvidia_cuda and not target.cuda_capability_at_least(8):
-        return None
-    if weight_format == "convrot_trellis" and not target.supports_trellis_moe:
-        return None
     return target if int8_backend.select_linear_backend_for_target(target) is not None else None
 
 
