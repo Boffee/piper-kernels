@@ -13,25 +13,21 @@ for its model runtime.
 
 ## Supported accelerators
 
-GPU execution targets consumer accelerators on **Linux** and **64-bit Windows**:
-**NVIDIA SM8x** (Ampere / Ada: SM80, SM86, SM87, SM89), **NVIDIA SM12x** (consumer Blackwell:
-SM120, SM121), and **AMD RDNA4 (`gfx1200`, `gfx1201`)**:
+- **Inference** (all operators, attention, MoE, Conv3D, recurrent/norms):
+  **NVIDIA SM8x** (SM80, SM86, SM87, SM89), **NVIDIA SM12x** (SM120, SM121), and
+  **AMD RDNA4 (`gfx1200`, `gfx1201`)** on **Linux** and **64-bit Windows**.
+  Single-node collectives (`piper_kernels.collectives`) are supported on **Linux**
+  across those same GPUs.
+- **Checkpoint quantization (`from_hp`):**
+  - `ConvRotInt8Tensor.from_hp`: NVIDIA SM8x/SM12x, AMD RDNA4, or CPU.
+  - `TrellisStorage.from_hp` / `ConvRotTrellisTensor.from_hp`: **NVIDIA SM8x & SM12x**
+    (`>= 96 KiB` opt-in shared memory). Checkpoints encoded on NVIDIA run natively on
+    both NVIDIA and AMD RDNA4.
 
-| Area | NVIDIA CUDA | AMD ROCm (Linux & Windows) |
-|---|---|---|
-| Linear, dense FFN, MoE (`ConvRotInt8`, `ConvRotTrellis`, unquantized MoE) | **SM8x & SM12x** | **RDNA4 (`gfx1200`, `gfx1201`)** |
-| Attention (`piper_attention`, `trellis_attention_decode`, `SparsePiperAttention`, `projected_attention`, `sparse_indexer_topk`) | **SM8x & SM12x** *(currently SM8x & SM120 for `SparsePiperAttention`)* | **RDNA4 (`gfx1200`, `gfx1201`)** |
-| Quantized Conv3D (`conv3d`) | **SM8x & SM120** | **RDNA4 (`gfx1200`, `gfx1201`)** |
-| Trellis GPU encoding (`TrellisStorage.from_hp` / `ConvRotTrellisTensor.from_hp`) | **SM8x & SM12x** (`>= 96 KiB` opt-in shared memory) | Not supported |
-| Recurrent & norms (`rms_norm`, `hc_gate_mix`, `causal_conv1d`, `gated_delta_net`) | **SM8x & SM12x** | **RDNA4 (`gfx1200`, `gfx1201`)** |
-| Single-node collectives (`piper_kernels.collectives`) | Linux **SM8x & SM12x** default-enabled; Windows opt-in (`allow_unvalidated=True`) | Linux **RDNA4 (`gfx1200`, `gfx1201`)** default-enabled; Windows opt-in |
-
-- **Unsupported GPUs** (such as pre-SM80 NVIDIA GPUs, datacenter Hopper/Blackwell SM90/SM100 for
-  attention, AMD RDNA2/RDNA3 `gfx10xx`/`gfx11xx`, and CDNA `gfx9xx`) and **CPU** raise
-  `ValueError` on quantized compute operators before mutating caller-owned outputs, KV pools, or
-  state.
-- **Hardware validation:** NVIDIA SM8x/SM120 on Linux and Windows; AMD on Linux RX 9070 XT
-  (`gfx1201`). See [environments](docs/environments.md) for CUDA/ROCm setup details.
+CPU and other GPUs are unsupported for quantized compute operators and raise `ValueError`
+before mutating caller-owned outputs, KV pools, or state. Hardware validation covers
+NVIDIA SM8x/SM120 on Linux and Windows and AMD RX 9070 XT (`gfx1201`) on Linux; see
+[environments](docs/environments.md) for CUDA/ROCm setup details.
 
 ## Installation
 
@@ -64,7 +60,7 @@ outputs, KV pools, or state. Top-level `piper_kernels` exports the primary forwa
 operators alongside the four domain namespaces (`attention`, `ops`, `weights`,
 `collectives`); weight formats, storage/sharding protocols, and format codecs
 live under `piper_kernels.weights` (`weights.trellis`). CPU
-support is retained for weight construction/storage/offload (`from_hp`,
+support is retained for weight storage/offload (`ConvRotInt8Tensor.from_hp`,
 `from_quantized`, `from_storage`, `as_storage`, `dequantize`, sharding,
 row-slice planning, pinning), `TrellisKVPagePool` / `trellis_kv_storage_specs`
 host staging, `merge_attention_lse`, `sparse_piper_coarse_residual`, row-only

@@ -4,12 +4,11 @@ Piper's attention operators approximate attention through quantization. Choose t
 operator for your model's semantics, then check quality on representative inputs.
 All quantized attention compute operators (`piper_attention`,
 `SparsePiperAttention`, `freeze_trellis_kv_pages_`, and `trellis_attention_decode`)
-require **NVIDIA SM8x/SM12x** (`SparsePiperAttention`: SM8x/SM120) or **AMD RDNA4
-(`gfx1200`/`gfx1201`)** on Linux or 64-bit Windows (see
-[supported accelerators](../README.md#supported-accelerators)) and raise `ValueError` on CPU
-or unsupported GPUs before mutating caller-owned storage (`meta` and CUDA `FakeTensorMode`
-shape tracing remain supported; `reference.py` modules provide parity oracles, not runtime
-fallbacks).
+require **NVIDIA SM8x/SM12x** or **AMD RDNA4 (`gfx1200`/`gfx1201`)** on Linux or 64-bit
+Windows (see [supported accelerators](../README.md#supported-accelerators)) and raise
+`ValueError` on CPU or unsupported GPUs before mutating caller-owned storage (`meta` and
+CUDA `FakeTensorMode` shape tracing remain supported; `reference.py` modules provide parity
+oracles, not runtime fallbacks).
 
 | Operator | Use when | Q/K/V layout | Input dtype |
 |---|---|---|---|
@@ -128,7 +127,7 @@ attention. Output keeps that physical layout, and padded query outputs are
 unspecified: gather only valid rows. Supplying valid length values is the caller's
 responsibility under the [validation contract](dev/writing-ops.md#validation-contract).
 
-Native sparse backends cover NVIDIA SM8x/SM120 and AMD RDNA4 (`gfx1200`/`gfx1201`).
+Native sparse backends cover NVIDIA SM8x/SM12x and AMD RDNA4 (`gfx1200`/`gfx1201`).
 CPU and unsupported GPUs raise `ValueError` (`meta` and CUDA `FakeTensorMode` shape
 tracing remain supported). Quantized and exact sparse references live in
 [`reference.py`](../src/piper_kernels/attention/_sparse_piper/reference.py)
@@ -453,7 +452,7 @@ Key contracts:
   autograd); quantized weights require a supported GPU (`ValueError` on CPU; `meta`
   tracing is supported).
 - **Direct ConvRot INT8 fast paths:** Homogeneous `ConvRotInt8Tensor` blocks with per-head
-  Q/K RMSNorm and split-half RoPE on supported GPUs (SM89/SM120 and AMD RDNA4; MHA for
+  Q/K RMSNorm and split-half RoPE on supported GPUs (SM89/SM12x and AMD RDNA4; MHA for
   sparse, MHA/GQA and self/cross-attention for dense with `attention="piper"`) dispatch
   directly to fused direct-to-INT8 Q/K/V projection, bounded `chunk_rows` query-window
   attention-to-output projection, optional `head_slices` K/V slicing, and fused residual
@@ -478,7 +477,7 @@ buffers, pass `residual=hidden, residual_gate=..., residual_gate_indices=..., ou
 weights so callers do not need to branch on weight format) directly to
 `projected_attention`. ConvRot INT8 fused attention uses fused 16-bit
 [residual epilogues](../src/piper_kernels/ops/_linear/convrot/int8/_nvidia/gluon_tma.py)
-on SM120 and RDNA4; see the
+on SM12x and RDNA4; see the
 [fusion internals](../src/piper_kernels/attention/_convrot_int8_piper/README.md)
 for storage contracts, bounded-window internals, and head slicing.
 

@@ -47,7 +47,7 @@ recoverable OOM error. Attention uses RDNA4 codegen workarounds on Triton 3.9
 ([`_amd/gluon.py`](../src/piper_kernels/attention/_piper/_amd/gluon.py)).
 
 AMD quantized compute dispatch targets **RDNA4 (`gfx1200`, `gfx1201`)** on Linux and
-Windows (older RDNA2/RDNA3 and CDNA architectures are unsupported outside opt-in collectives).
+Windows (older AMD architectures are unsupported).
 On-device validation currently covers Linux RX 9070 XT (`gfx1201`) only; offline compiler
 checks for `gfx1200` or Windows do not establish hardware correctness or performance. Consult
 the operator guide and run regressions before relying on unmeasured targets.

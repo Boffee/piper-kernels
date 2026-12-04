@@ -15,9 +15,8 @@ See [supported accelerators](../README.md#supported-accelerators) and
 [installation](../README.md#installation) for hardware targets and platform setup.
 Weight construction, CPU storage/offload, `dequantize`, and `F.embedding` are
 separate from quantized compute execution: quantized `F.linear`, `ffn`, `moe_ffn`,
-`F.conv3d`, and in-place weight updates require **NVIDIA SM8x/SM12x** (`F.conv3d`:
-SM8x/SM120) or **AMD RDNA4 (`gfx1200`/`gfx1201`)**, and raise `ValueError` on CPU or
-unsupported GPUs.
+`F.conv3d`, and in-place weight updates require **NVIDIA SM8x/SM12x** or **AMD RDNA4
+(`gfx1200`/`gfx1201`)**, and raise `ValueError` on CPU or unsupported GPUs.
 
 ## Run a ConvRot INT8 linear
 
