@@ -68,15 +68,26 @@ def select_score_schedule(
             swap_grid=True,
         )
 
-    # Single-H BF16/FP16 on SM80+: K=128, D=32, 3-stage cp.async pipeline keeps SMEM at
-    # 12 KiB (high occupancy) and hits ~98-100% of SM120 BF16->FP32 Tensor Core peak.
+    # Single-H BF16/FP16/INT8 on SM80+: K=128, 3-stage cp.async pipeline keeps high
+    # occupancy and hits ~96-100% of SM120 BF16->FP32 peak and ~86% of SM120 INT8 GEMM peak.
     # For tiny K_blocks <= 64, keep K=64 to avoid half-masked tiles.
     block_k = 64 if k_blocks <= 64 else 128
-    # Use 8 warps when BLOCK_Q >= 8 (large [BLOCK_Q, BLOCK_K] row_score epilogue) or on
-    # SM89 H=32 prefill (where ptxas spills 20B at 4 warps) so every target stays 0-spill.
-    use_8_warps = block_q >= 8 or (
-        target.is_cuda_capability(8, 9) and block_h == 32 and block_q >= 2
-    )
+    if is_int8 and block_h == 16 and q_chunk >= 8:
+        # INT8 MMA uses ~half the registers of BF16 on SM120, so BLOCK_Q=8 (M=128) at
+        # 8 warps doubles K reuse in L2 with 0 spills across SM80/89/120/121.
+        block_q = 8
+    if is_int8:
+        # M=64 INT8 tiles (including H=4 prefill Q=16) run faster at 4 warps with 0 spills;
+        # M=128 tiles (H=16 prefill Q=8) and SM89 H=32 prefill use 8 warps.
+        use_8_warps = (block_q * block_h) > 64 or (
+            target.is_cuda_capability(8, 9) and block_h == 32 and block_q >= 2
+        )
+    else:
+        # Use 8 warps when BLOCK_Q >= 8 (large [BLOCK_Q, BLOCK_K] row_score epilogue) or on
+        # SM89 H=32 prefill (where ptxas spills 20B at 4 warps) so every target stays 0-spill.
+        use_8_warps = block_q >= 8 or (
+            target.is_cuda_capability(8, 9) and block_h == 32 and block_q >= 2
+        )
     return SparseIndexerScoreSchedule(
         block_q=block_q,
         block_h=block_h,
@@ -140,16 +151,18 @@ def select_radix_schedule(
             block_n=2048,
             finalize_block_n=1024,
             hist_warps=8,
-            filter_warps=8,
+            filter_warps=4,
             finalize_warps=4,
             single_cta_block_n=single_cta_bn,
             single_cta_warps=8,
+            hist_bits=11,
         )
 
     # Bound transient candidate buffer (cand_u + cand_ids = 8 bytes/entry) to <= 16 MiB
-    # while keeping >= max(8192, 4 * top_k) per row whenever memory allows.
+    # while keeping >= max(16384, 8 * top_k) per row whenever memory allows so signed-weight
+    # DSA top_k=2048 rows avoid overflowing into the slow 1-CTA fallback scan.
     mem_cap = _CAND_WORKSPACE_MAX_BYTES // (8 * max(1, max_chunk_rows))
-    desired_cap = max(8192, 4 * top_k)
+    desired_cap = max(16384, 8 * top_k)
     cand_cap = min(k_blocks, max(2 * top_k, min(desired_cap, mem_cap)))
 
     return SparseIndexerRadixSchedule(
@@ -160,10 +173,11 @@ def select_radix_schedule(
         block_n=2048,
         finalize_block_n=1024,
         hist_warps=8,
-        filter_warps=8,
+        filter_warps=4,
         finalize_warps=4,
         single_cta_block_n=single_cta_bn,
         single_cta_warps=8,
+        hist_bits=11,
     )
 
 
