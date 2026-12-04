@@ -1,13 +1,15 @@
 """Validated ROCm fused sparse projection and output integrations on RDNA4."""
 
-from piper_kernels.attention._convrot_int8_projection._amd import policy as projection_policy
-from piper_kernels.attention._convrot_int8_projection._amd.policy import (
+from piper_kernels.attention._kernels.convrot_int8_projection._amd import (
+    policy as projection_policy,
+)
+from piper_kernels.attention._kernels.convrot_int8_projection._amd.policy import (
     D64_GLUON_EXECUTION_PLAN as _D64_GLUON_EXECUTION_PLAN,
 )
-from piper_kernels.attention._convrot_int8_projection._amd.policy import (
+from piper_kernels.attention._kernels.convrot_int8_projection._amd.policy import (
     D128_GLUON_EXECUTION_PLAN as _D128_GLUON_EXECUTION_PLAN,
 )
-from piper_kernels.attention._convrot_int8_projection._amd.policy import (
+from piper_kernels.attention._kernels.convrot_int8_projection._amd.policy import (
     GLUON_ACCUMULATOR_SEED,
     GLUON_ACCUMULATOR_SEED_MIN_K,
     GLUON_BLOCK_K,
@@ -21,7 +23,7 @@ from piper_kernels.attention._convrot_int8_projection._amd.policy import (
     supports_head_dim,
     supports_target,
 )
-from piper_kernels.attention._convrot_int8_projection._amd.policy import (
+from piper_kernels.attention._kernels.convrot_int8_projection._amd.policy import (
     QK_TRITON_EXECUTION_PLAN as _QK_EXECUTION_PLAN,
 )
 from piper_kernels.attention._kernels.sparse_piper.layout import ValueFormat

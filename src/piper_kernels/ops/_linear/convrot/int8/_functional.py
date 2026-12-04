@@ -122,6 +122,8 @@ def linear(
     )
 
 
+@ConvRotInt8Tensor.implements(torch.ops.aten.linear.default)
+@ConvRotInt8Tensor.implements_torch_function(torch.nn.functional.linear)
 def linear_dispatch(
     _func: Callable[..., torch.Tensor],
     _types: tuple[type, ...],

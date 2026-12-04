@@ -6,6 +6,8 @@ from collections.abc import Sequence
 
 import torch
 
+from piper_kernels._rms_norm.reference import rms_norm_reference
+
 
 def _validate_same_shape_dtype(tensors: Sequence[torch.Tensor]) -> torch.Tensor:
     if not tensors:
@@ -54,8 +56,6 @@ def all_reduce_reference(
         ).to(dtype=first.dtype)
     if not has_rms_norm:
         return reduced
-    from piper_kernels.ops._recurrent.reference import rms_norm_reference  # noqa: PLC0415
-
     return rms_norm_reference(
         reduced,
         None if norm_weight is None else norm_weight.to(device=first.device),

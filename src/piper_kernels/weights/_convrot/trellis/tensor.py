@@ -849,21 +849,6 @@ def _embedding_dispatch(
     return result.view(*indices.shape, in_features)
 
 
-@ConvRotTrellisTensor.implements(torch.ops.aten.linear.default)
-@ConvRotTrellisTensor.implements_torch_function(torch.nn.functional.linear)
-def _linear_dispatch(
-    func: Callable[..., torch.Tensor],
-    types: tuple[type, ...],
-    args: tuple[Any, ...],
-    kwargs: dict[str, Any],
-) -> torch.Tensor:
-    from piper_kernels.ops._linear.convrot.trellis._functional import (  # noqa: PLC0415
-        linear_dispatch,
-    )
-
-    return linear_dispatch(func, types, args, kwargs)
-
-
 __all__ = [
     "ConvRotTrellisTensor",
     "row_slice_byte_range",

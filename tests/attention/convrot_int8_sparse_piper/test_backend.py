@@ -22,7 +22,6 @@ from triton.experimental.gluon._runtime import GluonASTSource
 
 from piper_kernels import SparsePiperAttention
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.attention._convrot_int8_projection._plan import resolve_row_block_launches
 from piper_kernels.attention._convrot_int8_sparse_piper import (
     _backend,
     key,
@@ -33,6 +32,9 @@ from piper_kernels.attention._convrot_int8_sparse_piper import (
 from piper_kernels.attention._convrot_int8_sparse_piper import triton as shared_triton
 from piper_kernels.attention._convrot_int8_sparse_piper._amd import gluon as amd
 from piper_kernels.attention._fusion import _sparse_output as output_common
+from piper_kernels.attention._kernels.convrot_int8_projection._plan import (
+    resolve_row_block_launches,
+)
 from piper_kernels.attention._kernels.sparse_piper.layout import ValueFormat
 
 _ = (key, output, query, value)

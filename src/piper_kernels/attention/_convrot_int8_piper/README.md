@@ -64,12 +64,12 @@ Dense V's per-token quantization and `V1024` chunk means remain distinct from
 sparse V's `K64` tile scales and `K64` means.
 Typed backend methods operate on caller-owned buffers; target launch choices
 live in separate NVIDIA/RDNA4 modules. On NVIDIA, D128 projections run Gluon kernels
-built from shared [fragments](../_convrot_int8_projection/_nvidia/fragments.py) using
+built from shared [fragments](../_kernels/convrot_int8_projection/_nvidia/fragments.py) using
 `cp.async` copies on SM8x and TMA loads on SM120, with one shared
-[policy](../_convrot_int8_projection/_nvidia/policy.py). On AMD RDNA4, aligned
+[policy](../_kernels/convrot_int8_projection/_nvidia/policy.py). On AMD RDNA4, aligned
 D64/D128 Q/K/V projections (and Q32-scale Q) run Gluon kernels built from shared
-4x2 wave32 [fragments](../_convrot_int8_projection/_amd/fragments.py) and one shared
-[policy](../_convrot_int8_projection/_amd/policy.py), falling back to shared Triton
+4x2 wave32 [fragments](../_kernels/convrot_int8_projection/_amd/fragments.py) and one shared
+[policy](../_kernels/convrot_int8_projection/_amd/policy.py), falling back to shared Triton
 launchers otherwise. [_backend.py](_backend.py) provides optional selection for
 eligibility checks and required selection for validated execution.
 

@@ -154,6 +154,11 @@ def _convrot_int8_conv3d(
     )
 
 
+@ConvRotInt8Tensor.implements(torch.ops.aten.conv3d.default)
+@ConvRotInt8Tensor.implements(torch.ops.aten.conv3d.padding)
+@ConvRotInt8Tensor.implements(torch.ops.aten.convolution.default)
+@ConvRotInt8Tensor.implements(torch.ops.aten._convolution.default)
+@ConvRotInt8Tensor.implements_torch_function(torch.nn.functional.conv3d)
 def conv3d_dispatch(
     func: Callable[..., torch.Tensor],
     _types: tuple[type, ...],

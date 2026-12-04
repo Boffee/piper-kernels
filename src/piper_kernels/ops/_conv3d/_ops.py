@@ -11,6 +11,7 @@ from piper_kernels._validation import validate_positive_finite_float
 from piper_kernels.weights._convrot.int8.tensor import ConvRotInt8Tensor
 from piper_kernels.weights._dispatch import QuantizedWeight
 
+from .convrot.int8 import _functional as _convrot_functional  # noqa: F401
 from .convrot.int8 import _ops as convrot_ops
 
 type SpatialPaddingMode = Literal["zeros", "reflect"]

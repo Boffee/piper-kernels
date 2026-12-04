@@ -4,16 +4,32 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Literal
 
 import torch
 from torch._subclasses.fake_tensor import FakeTensor
 
-from piper_kernels._validation import validate_finite_float
+from piper_kernels._rms_norm import NormGateType, rms_norm
+from piper_kernels._triton._collectives import can_fuse_all_reduce_rows
+from piper_kernels._validation import (
+    INT64_MAX,
+    require_int_in_range,
+    validate_finite_float,
+)
+from piper_kernels._validation import (
+    check_tensor_mutability as _check_tensor_mutability,
+)
+from piper_kernels._validation import (
+    spans_overlap as _spans_overlap,
+)
+from piper_kernels._validation import (
+    storage_byte_span as _storage_byte_span,
+)
+from piper_kernels._validation import (
+    strided_byte_span as _strided_byte_span,
+)
 
-from ._mailbox import _MAX_INT64, CollectiveMailbox, _require_int
+from ._mailbox import CollectiveMailbox
 from ._triton import (
-    can_fuse_all_reduce_rows,
     launch_all_gather,
     launch_all_reduce,
     launch_all_reduce_fused_rows,
@@ -24,7 +40,6 @@ from ._triton import (
 _SUPPORTED_REDUCE_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 _SUPPORTED_COPY_ELEMENT_SIZES = (1, 2, 4, 8)
 _VALID_NORM_GATE_TYPES = frozenset({"silu", "sigmoid"})
-NormGateType = Literal["silu", "sigmoid"]
 
 
 def _validate_mailbox(mailbox: object) -> CollectiveMailbox:
@@ -36,7 +51,7 @@ def _validate_mailbox(mailbox: object) -> CollectiveMailbox:
 def _resolve_timeout_ns(mailbox: CollectiveMailbox, timeout_ns: int | None) -> int:
     if timeout_ns is None:
         return mailbox.timeout_ns
-    return _require_int(timeout_ns, name="timeout_ns", minimum=0, maximum=_MAX_INT64)
+    return require_int_in_range(timeout_ns, name="timeout_ns", minimum=0, maximum=INT64_MAX)
 
 
 def _normalize_dim(dim: object, ndim: int) -> int:
@@ -105,40 +120,6 @@ def _validate_out_arg(
     return result
 
 
-def _tensor_storage_key(tensor: torch.Tensor) -> int | None:
-    """Return a storage identity key (data_ptr for real tensors, _cdata for FakeTensors)."""
-    if torch.compiler.is_compiling() or tensor.device.type == "meta":
-        return None
-    if isinstance(tensor, FakeTensor):
-        if (
-            isinstance(tensor.storage_offset(), torch.SymInt)
-            or any(isinstance(d, torch.SymInt) for d in tensor.shape)
-            or any(isinstance(s, torch.SymInt) for s in tensor.stride())
-        ):
-            return None
-        return int(tensor.untyped_storage()._cdata)
-    ptr = tensor.untyped_storage().data_ptr()
-    return None if ptr == 0 else int(ptr)
-
-
-def _storage_byte_span(tensor: torch.Tensor) -> tuple[int, int, int] | None:
-    """Return ``(storage_key, start_byte, end_byte)`` or ``None`` if empty/meta/symbolic."""
-    if tensor.numel() == 0:
-        return None
-    key = _tensor_storage_key(tensor)
-    if key is None:
-        return None
-    start = int(tensor.storage_offset()) * tensor.element_size()
-    end = start + int(tensor.numel()) * tensor.element_size()
-    return key, start, end
-
-
-def _spans_overlap(a: tuple[int, int, int] | None, b: tuple[int, int, int] | None) -> bool:
-    if a is None or b is None or a[0] != b[0]:
-        return False
-    return bool(a[1] < b[2] and b[1] < a[2])
-
-
 def _check_disjoint_or_exact(inp: torch.Tensor, out: torch.Tensor) -> bool:
     """Validate ``out`` is disjoint from or identical in storage span to ``inp``.
 
@@ -177,13 +158,6 @@ def _check_shard_aliasing(
     raise ValueError(message)
 
 
-def _check_tensor_mutability(tensor: torch.Tensor, *, name: str) -> None:
-    if tensor.is_inference() and not torch.is_inference_mode_enabled():
-        raise RuntimeError(f"Cannot mutate inference {name} outside InferenceMode")
-    if tensor._is_view() and torch.is_inference_mode_enabled() and not tensor.is_inference():
-        raise RuntimeError(f"Cannot mutate a non-inference {name} view in inference_mode")
-
-
 def _can_view_2d_unit_last(tensor: torch.Tensor) -> bool:
     if tensor.ndim < 1 or tensor.stride(-1) != 1:
         return False
@@ -205,19 +179,6 @@ def _as_2d_view(tensor: torch.Tensor, rows: int, width: int) -> torch.Tensor:
     if tensor.ndim == 1:
         return tensor.unsqueeze(0)
     return tensor.view(rows, width)
-
-
-def _strided_byte_span(tensor: torch.Tensor) -> tuple[int, int, int] | None:
-    """Return conservative ``(storage_key, start_byte, end_byte)`` for any strided tensor."""
-    if tensor.numel() == 0:
-        return None
-    key = _tensor_storage_key(tensor)
-    if key is None:
-        return None
-    elem_bytes = tensor.element_size()
-    start = int(tensor.storage_offset()) * elem_bytes
-    span = sum((s - 1) * st for s, st in zip(tensor.shape, tensor.stride(), strict=True) if s > 0)
-    return key, start, start + (span + 1) * elem_bytes
 
 
 def _validate_aux_tensor(
@@ -419,9 +380,7 @@ def _all_reduce_epilogue_fallback(
     if warmup_only:
         return out_tensor if out_tensor is not None else reduced
     if epilogue.has_rms_norm:
-        from piper_kernels.ops._recurrent import _ops as recurrent_ops  # noqa: PLC0415
-
-        normed = recurrent_ops.rms_norm(
+        normed = rms_norm(
             reduced,
             epilogue.norm_weight,
             gate=epilogue.norm_gate,

@@ -66,11 +66,12 @@ _PUBLIC_PACKAGE_INITS = frozenset(
     }
 )
 
-# Domain dependency layers: L0 shared toolbox -> L1 weights -> L2 ops/collectives -> L3 attention.
+# Domain dependency layers: L0 shared toolbox -> L1 weights/collectives -> L2 ops -> L3 attention.
 _L0_SHARED_MODULES = frozenset(
     {
         "_input_activations",
         "_residual",
+        "_rms_norm",
         "_source_hash",
         "_stochastic_quantization",
         "_triton",
@@ -81,28 +82,20 @@ _ZERO_INTERNAL_DEP_MODULES = frozenset({"_triton", "_validation"})
 _DOMAIN_LAYERS: dict[str, int] = {
     **dict.fromkeys(_L0_SHARED_MODULES, 0),
     "weights": 1,
+    "collectives": 1,
     "ops": 2,
-    "collectives": 2,
     "attention": 3,
 }
 
-# Grandfathered domain-layer violations (shrink to zero; never add new entries).
-_LEGACY_DOMAIN_LAYER_IMPORTS: frozenset[tuple[str, str]] = frozenset(
-    {
-        ("src/piper_kernels/collectives/_ops.py", "piper_kernels.ops"),
-        ("src/piper_kernels/collectives/_reference.py", "piper_kernels.ops"),
-        ("src/piper_kernels/ops/_linear/_ops.py", "piper_kernels.collectives"),
-        ("src/piper_kernels/weights/_convrot/int8/tensor.py", "piper_kernels.ops"),
-        ("src/piper_kernels/weights/_convrot/int8/triton.py", "piper_kernels.collectives"),
-        ("src/piper_kernels/weights/_convrot/trellis/tensor.py", "piper_kernels.ops"),
-    }
-)
+# Grandfathered domain-layer violations (empty: strictly zero allowed).
+_LEGACY_DOMAIN_LAYER_IMPORTS: frozenset[tuple[str, str]] = frozenset()
 
 # Shared internal toolboxes that features may legally import from.
 _SHARED_INTERNAL_TOOLBOXES = frozenset(
     {
         "piper_kernels._input_activations",
         "piper_kernels._residual",
+        "piper_kernels._rms_norm",
         "piper_kernels._source_hash",
         "piper_kernels._stochastic_quantization",
         "piper_kernels._triton",
@@ -157,51 +150,15 @@ _LEGACY_CROSS_FEATURE_IMPORTS: frozenset[tuple[str, str]] = frozenset(
         ("piper_kernels.attention._ops", "piper_kernels.attention._piper"),
         ("piper_kernels.attention._ops", "piper_kernels.attention._sparse_piper"),
         ("piper_kernels.attention._ops", "piper_kernels.ops._linear"),
-        ("piper_kernels.collectives", "piper_kernels.ops._recurrent"),
         ("piper_kernels.ops._ffn", "piper_kernels.ops._linear"),
-        ("piper_kernels.ops._linear", "piper_kernels.collectives"),
         ("piper_kernels.ops._linear", "piper_kernels.ops._moe"),
-        ("piper_kernels.ops._linear", "piper_kernels.ops._recurrent"),
         ("piper_kernels.ops._moe", "piper_kernels.ops._linear"),
-        ("piper_kernels.weights._convrot", "piper_kernels.collectives"),
-        ("piper_kernels.weights._convrot", "piper_kernels.ops._conv3d"),
-        ("piper_kernels.weights._convrot", "piper_kernels.ops._linear"),
     }
 )
 
-# Grandfathered imports reaching into another feature's _nvidia/ or _amd/ vendor folder.
-_LEGACY_CROSS_FEATURE_VENDOR_IMPORTS: frozenset[tuple[str, str]] = frozenset(
-    {
-        (
-            "piper_kernels.attention._convrot_int8_piper",
-            "piper_kernels.attention._convrot_int8_projection._amd",
-        ),
-        (
-            "piper_kernels.attention._convrot_int8_piper",
-            "piper_kernels.attention._convrot_int8_projection._nvidia",
-        ),
-        (
-            "piper_kernels.attention._convrot_int8_piper",
-            "piper_kernels.attention._piper._nvidia",
-        ),
-        (
-            "piper_kernels.attention._convrot_int8_projection",
-            "piper_kernels.ops._linear.convrot.int8._nvidia",
-        ),
-        (
-            "piper_kernels.attention._convrot_int8_sparse_piper",
-            "piper_kernels.attention._convrot_int8_projection._amd",
-        ),
-        (
-            "piper_kernels.attention._convrot_int8_sparse_piper",
-            "piper_kernels.attention._convrot_int8_projection._nvidia",
-        ),
-        (
-            "piper_kernels.attention._convrot_int8_sparse_piper",
-            "piper_kernels.attention._sparse_piper._nvidia",
-        ),
-    }
-)
+# Grandfathered imports reaching into another feature's _nvidia/ or _amd/ vendor folder
+# (empty: strictly zero allowed).
+_LEGACY_CROSS_FEATURE_VENDOR_IMPORTS: frozenset[tuple[str, str]] = frozenset()
 
 # Legacy tests that inspect src/ ASTs (empty: zero AST tests outside this file).
 _TEST_AST_ALLOWLIST: frozenset[str] = frozenset()
@@ -612,7 +569,7 @@ def test_registered_custom_ops_and_no_fx_passes() -> None:
 
 
 def test_domain_dependency_layers() -> None:
-    """Enforce one-way domain layers (L0 -> weights -> ops/collectives -> attention)."""
+    """Enforce one-way domain layers (L0 -> weights/collectives -> ops -> attention)."""
     violations: set[tuple[str, str]] = set()
     for path in _iter_python_files(_SRC_ROOT):
         rel = path.relative_to(_SRC_ROOT)
@@ -636,14 +593,14 @@ def test_domain_dependency_layers() -> None:
             if (
                 src_domain in _ZERO_INTERNAL_DEP_MODULES
                 or src_layer < dst_layer
-                or {src_domain, dst_domain} == {"ops", "collectives"}
+                or {src_domain, dst_domain} == {"weights", "collectives"}
             ):
                 violations.add((rel_posix, f"piper_kernels.{dst_domain}"))
 
     unexpected = sorted(violations - _LEGACY_DOMAIN_LAYER_IMPORTS)
     assert not unexpected, (
-        "Domain layering violation (L0 -> weights -> ops/collectives -> attention, "
-        "no ops <-> collectives cycles; move shared GPU helpers to L0 instead): "
+        "Domain layering violation (L0 -> weights/collectives -> ops -> attention, "
+        "no weights <-> collectives edges; move shared GPU helpers to L0 instead): "
         f"{unexpected}"
     )
     stale = sorted(_LEGACY_DOMAIN_LAYER_IMPORTS - violations)

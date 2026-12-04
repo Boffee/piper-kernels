@@ -12,9 +12,11 @@ import numbers
 from typing import cast
 
 import torch
+from torch._subclasses.fake_tensor import FakeTensor
 
 _MAX_FINITE_FLOAT_INT = (1 << 1024) - (1 << 970) - 1
-_INT64_MAX = (1 << 63) - 1
+INT64_MAX = (1 << 63) - 1
+_INT64_MAX = INT64_MAX
 
 
 def _require_real_scalar(
@@ -137,8 +139,133 @@ def static_positive_finite_float(value: object) -> float | None:
     return converted if math.isfinite(converted) and converted > 0.0 else None
 
 
+def require_int_in_range(
+    value: object,
+    *,
+    name: str,
+    minimum: int,
+    maximum: int | None = None,
+) -> int:
+    """Validate an eager Python integer within ``[minimum, maximum]``."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"{name} must be an integer, got {type(value).__name__}")
+    if value < minimum:
+        raise ValueError(f"{name} must be >= {minimum}, got {value}")
+    if maximum is not None and value > maximum:
+        raise ValueError(f"{name} must be <= {maximum}, got {value}")
+    return value
+
+
+def reject_autograd(*tensors: torch.Tensor | None, operator: str) -> None:
+    """Raise RuntimeError when grad mode is active and any tensor requires gradients."""
+    if torch.is_grad_enabled() and any(
+        isinstance(t, torch.Tensor) and t.requires_grad for t in tensors
+    ):
+        raise RuntimeError(f"{operator} does not support autograd; wrap calls in inference_mode()")
+
+
+def require_strided(tensor: object, *, name: str, allow_neg_conj: bool = False) -> torch.Tensor:
+    """Validate that ``tensor`` is a strided ``torch.Tensor`` (and optionally not neg/conj)."""
+    if not isinstance(tensor, torch.Tensor):
+        raise TypeError(f"{name} must be a torch.Tensor, got {type(tensor).__name__}")
+    if tensor.layout is not torch.strided:
+        raise ValueError(f"{name} must use strided layout")
+    if (
+        not allow_neg_conj
+        and not torch.compiler.is_compiling()
+        and (tensor.is_neg() or tensor.is_conj())
+    ):
+        raise ValueError(f"{name} must not use negated or conjugated views")
+    return tensor
+
+
+def check_tensor_mutability(tensor: torch.Tensor, *, name: str) -> None:
+    """Validate that ``tensor`` may be mutated in the current inference-mode context."""
+    if tensor.is_inference() and not torch.is_inference_mode_enabled():
+        raise RuntimeError(f"Cannot mutate inference {name} outside InferenceMode")
+    if tensor._is_view() and torch.is_inference_mode_enabled() and not tensor.is_inference():
+        raise RuntimeError(f"Cannot mutate a non-inference {name} view in inference_mode")
+
+
+def tensor_storage_key(tensor: torch.Tensor) -> int | None:
+    """Return a storage identity key (``data_ptr`` for real tensors, ``_cdata`` for FakeTensors)."""
+    if torch.compiler.is_compiling() or tensor.device.type == "meta":
+        return None
+    if isinstance(tensor, FakeTensor):
+        if (
+            isinstance(tensor.storage_offset(), torch.SymInt)
+            or any(isinstance(d, torch.SymInt) for d in tensor.shape)
+            or any(isinstance(s, torch.SymInt) for s in tensor.stride())
+        ):
+            return None
+        return int(tensor.untyped_storage()._cdata)
+    ptr = tensor.untyped_storage().data_ptr()
+    return None if ptr == 0 else int(ptr)
+
+
+def storage_byte_span(tensor: torch.Tensor) -> tuple[int, int, int] | None:
+    """Return contiguous ``(storage_key, start_byte, end_byte)`` or ``None`` if empty/symbolic."""
+    if tensor.numel() == 0:
+        return None
+    key = tensor_storage_key(tensor)
+    if key is None:
+        return None
+    start = int(tensor.storage_offset()) * tensor.element_size()
+    end = start + int(tensor.numel()) * tensor.element_size()
+    return key, start, end
+
+
+def strided_byte_span(tensor: torch.Tensor) -> tuple[int, int, int] | None:
+    """Return conservative ``(storage_key, start_byte, end_byte)`` for any strided tensor."""
+    if tensor.numel() == 0:
+        return None
+    key = tensor_storage_key(tensor)
+    if key is None:
+        return None
+    elem_bytes = tensor.element_size()
+    start = int(tensor.storage_offset()) * elem_bytes
+    span = sum((s - 1) * st for s, st in zip(tensor.shape, tensor.stride(), strict=True) if s > 0)
+    return key, start, start + (span + 1) * elem_bytes
+
+
+def spans_overlap(a: tuple[int, int, int] | None, b: tuple[int, int, int] | None) -> bool:
+    """Return whether two ``(storage_key, start_byte, end_byte)`` spans overlap."""
+    if a is None or b is None or a[0] != b[0]:
+        return False
+    return bool(a[1] < b[2] and b[1] < a[2])
+
+
+def tensors_may_overlap(a: torch.Tensor, b: torch.Tensor) -> bool:
+    """Conservatively check whether two concrete strided tensors share overlapping storage."""
+    if a.numel() == 0 or b.numel() == 0 or a.device != b.device:
+        return False
+    if isinstance(a, FakeTensor) or isinstance(b, FakeTensor) or a.device.type == "meta":
+        return False
+    pa = a.untyped_storage().data_ptr()
+    pb = b.untyped_storage().data_ptr()
+    if pa == 0 or pb == 0 or pa != pb:
+        return False
+    ea = a.element_size()
+    eb = b.element_size()
+    a_start = a.storage_offset() * ea
+    b_start = b.storage_offset() * eb
+    a_span = sum((s - 1) * st for s, st in zip(a.shape, a.stride(), strict=True) if s > 0) * ea + ea
+    b_span = sum((s - 1) * st for s, st in zip(b.shape, b.stride(), strict=True) if s > 0) * eb + eb
+    return bool(a_start < b_start + b_span and b_start < a_start + a_span)
+
+
 __all__ = [
+    "INT64_MAX",
+    "check_tensor_mutability",
+    "reject_autograd",
+    "require_int_in_range",
+    "require_strided",
+    "spans_overlap",
     "static_positive_finite_float",
+    "storage_byte_span",
+    "strided_byte_span",
+    "tensor_storage_key",
+    "tensors_may_overlap",
     "validate_finite_float",
     "validate_nonnegative_int",
     "validate_positive_finite_float",

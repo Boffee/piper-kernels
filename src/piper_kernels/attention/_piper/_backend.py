@@ -9,6 +9,9 @@ from piper_kernels._triton.targets import GFX120X_ARCHITECTURES, AcceleratorTarg
 
 from ._amd.gluon import run_attention as amd_attention
 from ._nvidia import policy as nvidia_policy
+from ._nvidia.policy import (
+    select_execution_plan as select_nvidia_execution_plan,  # noqa: F401
+)
 from ._nvidia.triton import _run_piper_attention as nvidia_attention
 
 

@@ -3,7 +3,9 @@
 import torch
 
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.attention._piper._nvidia.policy import select_execution_plan
+from piper_kernels.attention._piper._backend import (
+    select_nvidia_execution_plan as select_execution_plan,
+)
 
 _ALIGNMENT = 128
 
