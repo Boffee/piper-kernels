@@ -17,12 +17,18 @@ from piper_kernels.weights._convrot.int8._quantization import (
 )
 from piper_kernels.weights._convrot.int8.tensor import ConvRotInt8Tensor
 from piper_kernels.weights._dispatch import (
+    ColSlicePlan,
+    ColSliceSlot,
+    GatherSlotSpan,
     QuantizedWeight,
     RowSlicePlan,
     SlotSpan,
+    StridedSlotSpan,
     WeightCapabilities,
     require_untransposed,
+    strided_2d_slot_span,
     unsupported_operation_dispatch,
+    validate_col_slice_bounds,
     validate_cpu_slot_mapping,
     validate_empty_active_args,
     validate_row_slice_bounds,
@@ -653,6 +659,21 @@ class ConvRotTrellisTensor(QuantizedWeight):  # pyright: ignore[reportIncompatib
         )
         self._validate_cpu_row_offsets(validated["row_offsets"], operation="validate_cpu_slots")
 
+    def _resolve_row_offset_cpu_slots(
+        self,
+        cpu_slots: Mapping[str, torch.Tensor] | None,
+    ) -> tuple[Mapping[str, torch.Tensor] | None, tuple[str, ...]]:
+        resolved = cpu_slots
+        if (
+            resolved is None
+            and self.row_offsets is not None
+            and self.row_offsets.device.type == "cpu"
+            and not isinstance(self.row_offsets, FakeTensor)
+        ):
+            resolved = {"row_offsets": self.row_offsets}
+        expected = () if self.row_offsets is None else ("row_offsets",)
+        return resolved, expected
+
     def row_slice_plan(
         self,
         start: int,
@@ -661,15 +682,7 @@ class ConvRotTrellisTensor(QuantizedWeight):  # pyright: ignore[reportIncompatib
         cpu_slots: Mapping[str, torch.Tensor] | None = None,
     ) -> RowSlicePlan:
         """Return contiguous spans for uniform or variable-row Trellis rows ``[start, end)``."""
-        resolved_cpu_slots: Mapping[str, torch.Tensor] | None = cpu_slots
-        if (
-            resolved_cpu_slots is None
-            and self.row_offsets is not None
-            and self.row_offsets.device.type == "cpu"
-            and not isinstance(self.row_offsets, FakeTensor)
-        ):
-            resolved_cpu_slots = {"row_offsets": self.row_offsets}
-        expected_cpu = () if self.row_offsets is None else ("row_offsets",)
+        resolved_cpu_slots, expected_cpu = self._resolve_row_offset_cpu_slots(cpu_slots)
         _, _, validated_cpu, metadata = validate_row_slice_bounds(
             self,
             start,
@@ -708,6 +721,98 @@ class ConvRotTrellisTensor(QuantizedWeight):  # pyright: ignore[reportIncompatib
         if self.act_per_tensor_scale is not None:
             slots["act_per_tensor_scale"] = None
         return RowSlicePlan(slots=slots, metadata=metadata)
+
+    def col_slice_plan(
+        self,
+        start: int,
+        end: int,
+        *,
+        cpu_slots: Mapping[str, torch.Tensor] | None = None,
+    ) -> ColSlicePlan:
+        """Return per-slot spans for uniform or variable-row Trellis columns ``[start, end)``."""
+        resolved_cpu_slots, expected_cpu = self._resolve_row_offset_cpu_slots(cpu_slots)
+        rows, _, validated_cpu, metadata = validate_col_slice_bounds(
+            self,
+            start,
+            end,
+            alignment=self.group_size,
+            cpu_slots=resolved_cpu_slots,
+            expected_cpu_slots=expected_cpu,
+        )
+        length = end - start
+        if start % self.block_size or length % self.block_size:
+            raise ValueError(
+                "ConvRotTrellisTensor col_slice_plan requires start and length to align to "
+                f"block_size {self.block_size}, got [{start}, {end})"
+            )
+        blocks_per_row = int(self.block_scales.shape[1])
+        block_start = start // self.block_size
+        block_end = end // self.block_size
+        block_length = block_end - block_start
+        block_scales_span = strided_2d_slot_span(
+            rows,
+            blocks_per_row,
+            block_start,
+            block_end,
+            shape=(rows, block_length),
+        )
+        if self.row_offsets is None:
+            bytes_per_block = int(self.bitstreams.shape[2])
+            slots: dict[str, ColSliceSlot] = {
+                "bitstreams": strided_2d_slot_span(
+                    rows,
+                    blocks_per_row,
+                    block_start,
+                    block_end,
+                    inner=bytes_per_block,
+                    shape=(rows, block_length, bytes_per_block),
+                ),
+                "block_scales": block_scales_span,
+                "scale": None,
+            }
+        else:
+            offsets_cpu = self._validate_cpu_row_offsets(
+                validated_cpu["row_offsets"], operation="col_slice_plan"
+            )
+            widths_cpu = offsets_cpu[1:] - offsets_cpu[:-1]
+            width_sum = int((offsets_cpu[-1] - offsets_cpu[0]).item())
+            total_out_bytes = width_sum * block_length
+            bitstreams_span: SlotSpan | StridedSlotSpan | GatherSlotSpan
+            if total_out_bytes == 0:
+                bitstreams_span = SlotSpan(0, (0,))
+            elif rows == 1:
+                w0 = int(widths_cpu[0].item())
+                bitstreams_span = SlotSpan(w0 * block_start, (total_out_bytes,))
+            elif block_start == 0 and block_length == blocks_per_row:
+                bitstreams_span = SlotSpan(0, (total_out_bytes,))
+            elif bool((widths_cpu == widths_cpu[0]).all()):
+                w0 = int(widths_cpu[0].item())
+                bitstreams_span = StridedSlotSpan(
+                    offset=w0 * block_start,
+                    chunk=w0 * block_length,
+                    stride=w0 * blocks_per_row,
+                    num_chunks=rows,
+                    shape=(total_out_bytes,),
+                )
+            else:
+                row_starts = (
+                    (offsets_cpu[:-1] - offsets_cpu[0]) * blocks_per_row + widths_cpu * block_start
+                ).contiguous()
+                row_lengths = (widths_cpu * block_length).contiguous()
+                bitstreams_span = GatherSlotSpan(
+                    offsets=row_starts,
+                    lengths=row_lengths,
+                    shape=(total_out_bytes,),
+                )
+            slots = {
+                "bitstreams": bitstreams_span,
+                "block_scales": block_scales_span,
+                "scale": None,
+                "row_offsets": None,
+            }
+        if self.act_per_tensor_scale is not None:
+            slots["act_per_tensor_scale"] = None
+        return ColSlicePlan(slots=slots, metadata=metadata)
 
     def empty_active(
         self,

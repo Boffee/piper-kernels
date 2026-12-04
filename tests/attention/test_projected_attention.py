@@ -1459,9 +1459,68 @@ def test_gpu_general_paths_trellis_mixed_sliding_and_no_rope() -> None:
         > 0.99
     )
 
-    # Reject Trellis with head_slices > 1
-    with pytest.raises(ValueError, match="ConvRotTrellisTensor"):
-        projected_attention(x, qw_t, kw_t, vw_t, ow_t, head_dim=head_dim, head_slices=2)
+    # Trellis ignores head_slices > 1 after validating divisibility so callers can pass a
+    # uniform memory-slicing hint without branching on weight format.
+    out_trellis_s2 = projected_attention(
+        x,
+        qw_t,
+        kw_t,
+        vw_t,
+        ow_t,
+        head_dim=head_dim,
+        q_bias=qb,
+        k_bias=kb,
+        v_bias=vb,
+        o_bias=ob,
+        qk_norm=True,
+        cos=cos,
+        sin=sin,
+        head_slices=2,
+    )
+    torch.testing.assert_close(out_trellis_s2, out_trellis, rtol=0, atol=0)
+    compiled_trellis_s1 = torch.compile(
+        lambda inp: projected_attention(
+            inp,
+            qw_t,
+            kw_t,
+            vw_t,
+            ow_t,
+            head_dim=head_dim,
+            q_bias=qb,
+            k_bias=kb,
+            v_bias=vb,
+            o_bias=ob,
+            qk_norm=True,
+            cos=cos,
+            sin=sin,
+            head_slices=1,
+        ),
+        fullgraph=True,
+        dynamic=True,
+    )
+    compiled_trellis_s2 = torch.compile(
+        lambda inp: projected_attention(
+            inp,
+            qw_t,
+            kw_t,
+            vw_t,
+            ow_t,
+            head_dim=head_dim,
+            q_bias=qb,
+            k_bias=kb,
+            v_bias=vb,
+            o_bias=ob,
+            qk_norm=True,
+            cos=cos,
+            sin=sin,
+            head_slices=2,
+        ),
+        fullgraph=True,
+        dynamic=True,
+    )
+    torch.testing.assert_close(compiled_trellis_s2(x), compiled_trellis_s1(x), rtol=0, atol=0)
+    with pytest.raises(ValueError, match="head_slices"):
+        projected_attention(x, qw_t, kw_t, vw_t, ow_t, head_dim=head_dim, head_slices=3)
 
     # 2) Mixed ConvRotInt8 + dense weights + sliding window + no RoPE
     qw_i8, kw_i8 = _quantize_int8(qw_hp), _quantize_int8(kw_hp)

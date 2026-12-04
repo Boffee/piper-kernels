@@ -27,10 +27,50 @@ class SlotSpan(NamedTuple):
     shape: tuple[int, ...]
 
 
+class StridedSlotSpan(NamedTuple):
+    """Uniform 2-D strided element slice across ``num_chunks`` chunks of ``chunk`` elements."""
+
+    offset: int
+    chunk: int
+    stride: int
+    num_chunks: int
+    shape: tuple[int, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class GatherSlotSpan:
+    """Variable-length per-chunk element gather into a contiguous output tensor."""
+
+    offsets: torch.Tensor
+    lengths: torch.Tensor
+    shape: tuple[int, ...]
+
+    __hash__ = None  # pyright: ignore[reportAssignmentType]
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, GatherSlotSpan):
+            return NotImplemented
+        return (
+            self.shape == other.shape
+            and torch.equal(self.offsets, other.offsets)
+            and torch.equal(self.lengths, other.lengths)
+        )
+
+
+type ColSliceSlot = SlotSpan | StridedSlotSpan | GatherSlotSpan | None
+
+
 class RowSlicePlan(NamedTuple):
     """Contiguous row-slice projection across all present storage slots and metadata."""
 
     slots: Mapping[str, SlotSpan | None]
+    metadata: Mapping[str, object]
+
+
+class ColSlicePlan(NamedTuple):
+    """Column-slice projection across all present storage slots and metadata."""
+
+    slots: Mapping[str, ColSliceSlot]
     metadata: Mapping[str, object]
 
 
@@ -133,6 +173,74 @@ def validate_row_slice_bounds(
         key: value for key, value in attributes.items() if key != "transposed"
     }
     return rows, cols, validated_cpu, metadata
+
+
+def validate_col_slice_bounds(
+    weight: QuantizedWeight,
+    start: int,
+    end: int,
+    *,
+    alignment: int = 1,
+    cpu_slots: object = None,
+    expected_cpu_slots: Sequence[str] = (),
+) -> tuple[int, int, dict[str, torch.Tensor], dict[str, object]]:
+    """Validate 2-D untransposed column-slice bounds, alignment, storage, and optional CPU slots."""
+    require_untransposed(weight, "col_slice_plan")
+    if weight.ndim != 2:
+        raise NotImplementedError(f"{type(weight).__name__} col_slice_plan requires a 2-D weight")
+    weight._validate_storage_for_export()
+    if type(start) is not int or type(end) is not int:
+        raise TypeError("col_slice_plan start and end must be concrete integers")
+    rows, cols = int(weight.shape[0]), int(weight.shape[1])
+    if start < 0 or end < start or end > cols:
+        raise ValueError(
+            f"{type(weight).__name__} col_slice_plan requires 0 <= start <= end <= {cols}, "
+            f"got [{start}, {end})"
+        )
+    length = end - start
+    if alignment > 1 and (start % alignment or length % alignment):
+        raise ValueError(
+            f"{type(weight).__name__} col_slice_plan requires start and length to align to "
+            f"{alignment}, got [{start}, {end})"
+        )
+    resolved_cpu_slots = {} if cpu_slots is None else cpu_slots
+    validated_cpu = validate_cpu_slot_mapping(
+        weight,
+        resolved_cpu_slots,
+        expected_names=expected_cpu_slots,
+        operation="col_slice_plan",
+    )
+    _, attributes = weight.__tensor_flatten__()
+    metadata: dict[str, object] = {
+        key: value for key, value in attributes.items() if key != "transposed"
+    }
+    return rows, cols, validated_cpu, metadata
+
+
+def strided_2d_slot_span(
+    rows: int,
+    cols: int,
+    start: int,
+    end: int,
+    *,
+    inner: int = 1,
+    shape: tuple[int, ...],
+) -> SlotSpan | StridedSlotSpan:
+    """Return a contiguous :class:`SlotSpan` when possible, else a :class:`StridedSlotSpan`."""
+    length = end - start
+    if rows == 0 or length == 0:
+        return SlotSpan(0, shape)
+    if rows == 1:
+        return SlotSpan(start * inner, shape)
+    if start == 0 and end == cols:
+        return SlotSpan(0, shape)
+    return StridedSlotSpan(
+        offset=start * inner,
+        chunk=length * inner,
+        stride=cols * inner,
+        num_chunks=rows,
+        shape=shape,
+    )
 
 
 def validate_empty_active_args(
@@ -610,6 +718,17 @@ class QuantizedWeight(torch.Tensor):
             f"{type(self).__name__} does not implement contiguous row slicing"
         )
 
+    def col_slice_plan(
+        self,
+        start: int,
+        end: int,
+        *,
+        cpu_slots: Mapping[str, torch.Tensor] | None = None,
+    ) -> ColSlicePlan:
+        """Compute per-slot element spans for logical input columns ``[start, end)``."""
+        del start, end, cpu_slots
+        raise NotImplementedError(f"{type(self).__name__} does not implement column slicing")
+
     def empty_active(
         self,
         target_type: type[torch.Tensor],
@@ -842,12 +961,18 @@ QuantizedWeight.implements_torch_function(torch._has_compatible_shallow_copy_typ
 
 
 __all__ = [
+    "ColSlicePlan",
+    "ColSliceSlot",
+    "GatherSlotSpan",
     "QuantizedWeight",
     "RowSlicePlan",
     "SlotSpan",
+    "StridedSlotSpan",
     "WeightCapabilities",
     "require_untransposed",
+    "strided_2d_slot_span",
     "unsupported_operation_dispatch",
+    "validate_col_slice_bounds",
     "validate_cpu_slot_mapping",
     "validate_empty_active_args",
     "validate_row_slice_bounds",

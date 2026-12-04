@@ -1167,7 +1167,7 @@ def _run_general_projected_attention(input: torch.Tensor, plan: _AttentionPlan) 
     )
 
 
-def _validate_head_slices(
+def _resolve_head_slices(
     head_slices: int,
     *,
     q_heads: int,
@@ -1175,9 +1175,9 @@ def _validate_head_slices(
     head_dim: int,
     weights: _WeightsSpec,
     coarse_gate_weight: torch.Tensor | None,
-) -> None:
+) -> int:
     if head_slices == 1:
-        return
+        return 1
     if q_heads % head_slices != 0 or kv_heads % head_slices != 0:
         raise ValueError(
             f"projected_attention head_slices={head_slices} must divide q_heads={q_heads} "
@@ -1185,9 +1185,9 @@ def _validate_head_slices(
         )
     all_weights = (weights.q, weights.k, weights.v, weights.o, coarse_gate_weight)
     if any(_is_convrot_trellis(w) for w in all_weights if w is not None):
-        raise ValueError(
-            "projected_attention head_slices > 1 is unsupported for ConvRotTrellisTensor weights"
-        )
+        # Trellis weights require repacking to slice output-projection columns, so ignore
+        # the memory-slicing hint and execute as a single slice.
+        return 1
     if (
         _is_convrot_int8(weights.o)
         and ((q_heads // head_slices) * head_dim) % weights.o.group_size != 0
@@ -1197,6 +1197,7 @@ def _validate_head_slices(
             f"{(q_heads // head_slices) * head_dim} to be divisible by o_weight.group_size "
             f"({weights.o.group_size})"
         )
+    return head_slices
 
 
 def _validate_and_plan(  # noqa: PLR0912, PLR0913
@@ -1329,7 +1330,7 @@ def _validate_and_plan(  # noqa: PLR0912, PLR0913
         head_dim=head_dim,
         seq_kv=seq_kv,
     )
-    _validate_head_slices(
+    resolved_head_slices = _resolve_head_slices(
         head_slices,
         q_heads=q_heads,
         kv_heads=kv_heads,
@@ -1413,7 +1414,7 @@ def _validate_and_plan(  # noqa: PLR0912, PLR0913
         window_left=mode.window_left,
         window_right=mode.window_right,
         chunk_rows=chunk_rows,
-        head_slices=head_slices,
+        head_slices=resolved_head_slices,
         has_quantized_weight=has_quantized_weight,
         kv_source=kv_source,
         weights=weights,

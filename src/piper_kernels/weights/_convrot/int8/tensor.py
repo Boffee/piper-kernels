@@ -13,11 +13,15 @@ from piper_kernels.weights._convrot.int8._quantization import (
     validate_storage,
 )
 from piper_kernels.weights._dispatch import (
+    ColSlicePlan,
+    ColSliceSlot,
     QuantizedWeight,
     RowSlicePlan,
     SlotSpan,
     WeightCapabilities,
     require_untransposed,
+    strided_2d_slot_span,
+    validate_col_slice_bounds,
     validate_row_slice_bounds,
 )
 from piper_kernels.weights._matmul import register_matrix_ops
@@ -212,6 +216,30 @@ class ConvRotInt8Tensor(UpdatableWeightMixin, QuantizedWeight):  # pyright: igno
         if self.act_per_tensor_scale is not None:
             slots["act_per_tensor_scale"] = None
         return RowSlicePlan(slots=slots, metadata=metadata)
+
+    def col_slice_plan(
+        self,
+        start: int,
+        end: int,
+        *,
+        cpu_slots: Mapping[str, torch.Tensor] | None = None,
+    ) -> ColSlicePlan:
+        """Return ``qdata`` and shared ``scale`` spans for input columns ``[start, end)``."""
+        rows, cols, _, metadata = validate_col_slice_bounds(
+            self,
+            start,
+            end,
+            alignment=self.group_size,
+            cpu_slots=cpu_slots,
+        )
+        length = end - start
+        slots: dict[str, ColSliceSlot] = {
+            "qdata": strided_2d_slot_span(rows, cols, start, end, shape=(rows, length)),
+            "scale": None,
+        }
+        if self.act_per_tensor_scale is not None:
+            slots["act_per_tensor_scale"] = None
+        return ColSlicePlan(slots=slots, metadata=metadata)
 
     def _require_matrix(self, operation: str) -> None:
         if self.ndim != 2:

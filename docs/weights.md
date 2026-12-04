@@ -561,9 +561,10 @@ collectives, and multi-device orchestration live outside `piper_kernels`.
 ## Storage and checkpoint compatibility
 
 All three quantized weight formats subclass `piper_kernels.weights.QuantizedWeight`,
-which exposes a format-independent zero-copy transport, capability, row-slicing, and
+which exposes a format-independent zero-copy transport, capability, row/column-slicing, and
 transcoding boundary (exporting `QuantizedWeight`, `WeightCapabilities`, `SlotSpan`,
-and `RowSlicePlan` from `piper_kernels.weights`):
+`StridedSlotSpan`, `GatherSlotSpan`, `RowSlicePlan`, and `ColSlicePlan` from
+`piper_kernels.weights`):
 
 - `tensors, metadata = weight.as_storage()` validates untransposed contiguous
   storage and returns a dictionary of raw storage `torch.Tensor` buffers alongside a
@@ -576,10 +577,15 @@ and `RowSlicePlan` from `piper_kernels.weights`):
   `weight.default_active_type` returns the default active execution class or `None` for
   direct execution as `type(weight)`.
 - `weight.cpu_validated_slots` and `weight.validate_cpu_slots(cpu_slots)` validate
-  host-resident metadata slots (such as variable-row Trellis `row_offsets`), and
+  host-resident metadata slots (such as variable-row Trellis `row_offsets`),
   `weight.row_slice_plan(start, end, cpu_slots=...)` computes contiguous per-slot
   `SlotSpan`s and `from_storage`-compatible metadata for 2-D untransposed row slices
-  (including empty intervals; layouts requiring repacking raise `NotImplementedError`).
+  (including empty intervals; layouts requiring repacking raise `NotImplementedError`),
+  and `weight.col_slice_plan(start, end, cpu_slots=...)` computes per-slot
+  `SlotSpan` / `StridedSlotSpan` / `GatherSlotSpan` / `None` (shared unmodified) plans
+  for aligned 2-D untransposed input-channel column slices across `ConvRotInt8Tensor`
+  and uniform/variable-row `ConvRotTrellisTensor` (`GgufTensor` raises
+  `NotImplementedError`).
 - `weight.empty_active(target_type, device=...)` allocates an uninitialized target
   representation from `meta` or real sources (`target_type=torch.Tensor` denotes
   contiguous dense in the logical dtype), and `weight.transcode_into(target)` refills
