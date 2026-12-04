@@ -34,6 +34,7 @@ from . import (
     _routing_triton,
     _schedule,
     _trellis_triton,
+    _unquantized_triton,
 )
 from ._nvidia import policy as _nvidia_policy
 from .reference import _ActivationConfig, validate_moe_activation_bounds
@@ -1062,7 +1063,83 @@ def _try_compile_sm12x_trellis(
     return None
 
 
+def _compile_unquantized(
+    cfg: _CompileConfig, chunk_rows: int
+) -> dict[str, triton.compiler.CompiledKernel]:
+    _, cast_dot_fp32 = _policy.select_unquantized_dot_options(cfg.accel, cfg.logical_dtype)
+    sched = _policy.select_unquantized_prefill_schedule(
+        cfg.accel,
+        chunk_rows=chunk_rows,
+        top_k=cfg.top_k,
+        num_slots=cfg.num_slots,
+        active_slots_hint=cfg.active_slots_hint,
+        dtype=cfg.logical_dtype,
+    )
+    is_fp32 = cfg.logical_dtype is torch.float32
+    opts: dict[str, object] = {"num_stages": sched.num_stages, "num_warps": sched.num_warps}
+    compiled = _compile_prefill_utilities(
+        cfg,
+        gather_ty=cfg.out_ty,
+        is_int8=False,
+        block_m=sched.block_m,
+        include_gather=False,
+    )
+    compiled["activate_rotate"] = _compile_activate_rotate(
+        cfg, active_ty=cfg.out_ty, use_compact_map=True
+    )
+    for key, out_f, in_f, gather_free in (
+        ("unquantized_grouped_up", cfg.gate_up_out, cfg.hidden_size, True),
+        ("unquantized_grouped_down", cfg.hidden_size, cfg.intermediate_size, False),
+    ):
+        div16_ints = tuple(
+            name
+            for name, dim in (
+                ("out_features", out_f),
+                ("in_features", in_f),
+                ("weight_slot_stride", out_f * in_f),
+            )
+            if dim % 16 == 0
+        )
+        compiled[key] = _compile_kernel(
+            cfg,
+            _unquantized_triton.unquantized_moe_grouped_gemm_kernel,
+            constexprs={
+                "block_m": sched.block_m,
+                "block_n": sched.block_n,
+                "block_k": sched.block_k,
+                "group_m": _schedule.PREFILL_GROUP_M,
+                "aligned_nk": out_f % sched.block_n == 0 and in_f % sched.block_k == 0,
+                "use_ieee": is_fp32 or cast_dot_fp32,
+                "gather_free": gather_free,
+                "cast_dot_fp32": cast_dot_fp32,
+            },
+            overrides={
+                "input_ptr": cfg.out_ty,
+                "weight_ptr": cfg.out_ty,
+                "compact_to_pair_ptr": _opt_ptr(gather_free, "*i32"),
+                "output_ptr": "*fp32",
+            },
+            options=opts,
+            div16_ints=div16_ints,
+            align_ptrs=True,
+        )
+    return compiled
+
+
 def _dispatch_compile(cfg: _CompileConfig) -> dict[str, triton.compiler.CompiledKernel]:
+    if cfg.weight_format == "unquantized":
+        bytes_per_pair = _schedule.prefill_bytes_per_pair(
+            is_int8=False,
+            hidden_size=cfg.hidden_size,
+            intermediate_size=cfg.intermediate_size,
+            gate_up_out=cfg.gate_up_out,
+            logical_elem_bytes=cfg.logical_dtype.itemsize,
+            group_size=0,
+            gather_up=False,
+        )
+        chunk_rows = _schedule.select_prefill_chunk_rows(cfg.rows, cfg.top_k, bytes_per_pair)
+        return _compile_unquantized(cfg, chunk_rows)
+
     is_int8 = cfg.weight_format == "convrot_int8"
     is_trellis = cfg.weight_format == "convrot_trellis"
 
@@ -1142,7 +1219,7 @@ def compile_moe_kernels(  # noqa: PLR0913 - public offline compile contract
     active_slots_hint: int = 0,
     hidden_size: int = 256,
     intermediate_size: int = 256,
-    group_size: int = 64,
+    group_size: int | None = None,
     activation_fn: str = "swiglu",
     up_first: bool = False,
     has_slot_map: bool = True,
@@ -1156,7 +1233,7 @@ def compile_moe_kernels(  # noqa: PLR0913 - public offline compile contract
     up_bound: float | None = None,
     compiler: TritonCompileFn | None = None,
 ) -> dict[str, triton.compiler.CompiledKernel]:
-    """Compile quantized MoE Triton kernels matching runtime regime and chunking selection."""
+    """Compile unquantized or quantized MoE Triton kernels matching runtime regime selection."""
     if logical_dtype not in TRITON_FLOAT_POINTER_TYPES:
         raise ValueError(f"Unsupported MoE logical dtype: {logical_dtype}")
     if (
@@ -1164,13 +1241,16 @@ def compile_moe_kernels(  # noqa: PLR0913 - public offline compile contract
         or active_slots_hint < 0
     ):
         raise ValueError("MoE dimensions, rows, top_k, num_slots, and split_k must be positive")
+    resolved_group_size = (
+        (0 if weight_format == "unquantized" else 64) if group_size is None else group_size
+    )
     resolved_gate_bound, resolved_up_bound = validate_moe_activation_bounds(
         activation_fn, gate_bound, up_bound
     )
     accel = AcceleratorTarget.from_compiler_target(target)
     _ops.validate_named_weight_format(
         weight_format,
-        group_size=group_size,
+        group_size=resolved_group_size,
         hidden_size=hidden_size,
         intermediate_size=intermediate_size,
         accel=accel,
@@ -1199,7 +1279,7 @@ def compile_moe_kernels(  # noqa: PLR0913 - public offline compile contract
             hidden_size=hidden_size,
             intermediate_size=intermediate_size,
             gate_up_out=intermediate_size * (2 if activation.is_gated else 1),
-            group_size=group_size,
+            group_size=resolved_group_size,
             activation=activation,
             has_slot_map=has_slot_map,
             split_k=split_k,

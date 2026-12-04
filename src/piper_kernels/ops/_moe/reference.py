@@ -178,9 +178,9 @@ def _decode_trellis_slot(
 def _make_slot_evaluator(
     input_2d: torch.Tensor,
     gate_up_qdata: torch.Tensor,
-    gate_up_scale: torch.Tensor,
+    gate_up_scale: torch.Tensor | None,
     down_qdata: torch.Tensor,
-    down_scale: torch.Tensor,
+    down_scale: torch.Tensor | None,
     *,
     logical_dtype: torch.dtype,
     prepared_data: torch.Tensor | None,
@@ -202,6 +202,8 @@ def _make_slot_evaluator(
     rows, hidden_size = input_2d.shape
     if gate_up_block_scales is not None:
         assert down_block_scales is not None
+        assert gate_up_scale is not None
+        assert down_scale is not None
         if prepared_data is not None and prepared_scale is not None:
             active_2d = (
                 prepared_data.reshape(rows, hidden_size).float()
@@ -243,6 +245,29 @@ def _make_slot_evaluator(
             return act_rot @ down_w.t()
 
         return eval_trellis
+
+    if gate_up_qdata.is_floating_point():
+        active_2d = input_2d if prepared_data is None else prepared_data.reshape(rows, hidden_size)
+
+        def eval_unquantized(row_index: int, safe_slot_1d: torch.Tensor) -> torch.Tensor:
+            up_w = torch.index_select(gate_up_qdata, 0, safe_slot_1d).squeeze(0)
+            down_w = torch.index_select(down_qdata, 0, safe_slot_1d).squeeze(0)
+            mid = torch.nn.functional.linear(
+                active_2d[row_index : row_index + 1].float(), up_w.float()
+            )
+            activated = _activate_intermediate(
+                mid,
+                activation_fn,
+                up_first=up_first,
+                gate_bound=gate_bound,
+                up_bound=up_bound,
+            ).to(logical_dtype)
+            return torch.nn.functional.linear(activated.float(), down_w.float())
+
+        return eval_unquantized
+
+    assert gate_up_scale is not None
+    assert down_scale is not None
 
     if prepared_data is None:
         input_q_2d, input_s_1d = int8_ref.prepare_input(input_2d, group_size)
@@ -288,9 +313,9 @@ def moe_ffn_reference(
     topk_ids: torch.Tensor,
     topk_weights: torch.Tensor,
     gate_up_qdata: torch.Tensor,
-    gate_up_scale: torch.Tensor,
+    gate_up_scale: torch.Tensor | None,
     down_qdata: torch.Tensor,
-    down_scale: torch.Tensor,
+    down_scale: torch.Tensor | None,
     expert_to_slot: torch.Tensor | None = None,
     prepared_data: torch.Tensor | None = None,
     prepared_scale: torch.Tensor | None = None,

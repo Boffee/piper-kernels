@@ -28,7 +28,7 @@ from piper_kernels.weights._convrot.int8._quantization import dynamic_quantize_r
 from piper_kernels.weights._convrot.triton import rotate_input
 from piper_kernels.weights.trellis._triton import decode_slots_int8_out
 
-from . import _int8_triton, _ops, _policy, _schedule, _trellis_triton
+from . import _int8_triton, _ops, _policy, _schedule, _trellis_triton, _unquantized_triton
 from ._compile import compile_moe_kernels
 from ._nvidia import policy as _nvidia_policy
 from ._routing_triton import (
@@ -2029,12 +2029,119 @@ def _dispatch_trellis_moe(
         )
 
 
+def _run_unquantized_chunk(
+    ctx: _MoERunContext,
+    input_chunk: torch.Tensor,
+    topk_ids_chunk: torch.Tensor,
+    topk_weights_chunk: torch.Tensor,
+    out_chunk: torch.Tensor,
+) -> None:
+    device = input_chunk.device
+    chunk_rows = input_chunk.shape[0]
+    top_k = topk_ids_chunk.shape[1]
+    num_pairs = chunk_rows * top_k
+    _, cast_dot_fp32 = _policy.select_unquantized_dot_options(ctx.target, input_chunk.dtype)
+    schedule = _policy.select_unquantized_prefill_schedule(
+        ctx.target,
+        chunk_rows=chunk_rows,
+        top_k=top_k,
+        num_slots=ctx.num_slots,
+        active_slots_hint=ctx.active_slots_hint,
+        dtype=input_chunk.dtype,
+    )
+    w = ctx.weights
+
+    def _gather(_buckets: PrefillBuckets) -> torch.Tensor:
+        return input_chunk
+
+    def _up(x: torch.Tensor, buckets: PrefillBuckets, mid: torch.Tensor) -> None:
+        _unquantized_triton.launch_unquantized_grouped_gemm(
+            x,
+            w.gate_up_qdata,
+            buckets,
+            mid,
+            out_features=ctx.gate_up_out,
+            in_features=ctx.hidden_size,
+            schedule=schedule,
+            cast_dot_fp32=cast_dot_fp32,
+            top_k=top_k,
+            gather_free=True,
+        )
+
+    def _activate(mid: torch.Tensor, buckets: PrefillBuckets) -> torch.Tensor:
+        act = torch.empty((num_pairs, ctx.intermediate_size), device=device, dtype=out_chunk.dtype)
+        _launch_activate_rotate(
+            ctx,
+            mid,
+            act,
+            out_chunk,
+            buckets.compact_to_pair,
+            None,
+            num_experts=num_pairs,
+            num_slots=num_pairs,
+            num_pairs=num_pairs,
+            has_slot_map=False,
+        )
+        return act
+
+    def _down(act: torch.Tensor, buckets: PrefillBuckets, down_out: torch.Tensor) -> None:
+        _unquantized_triton.launch_unquantized_grouped_gemm(
+            act,
+            w.down_qdata,
+            buckets,
+            down_out,
+            out_features=ctx.hidden_size,
+            in_features=ctx.intermediate_size,
+            schedule=schedule,
+            cast_dot_fp32=cast_dot_fp32,
+        )
+
+    _run_prefill_pipeline(
+        ctx,
+        topk_ids_chunk,
+        topk_weights_chunk,
+        out_chunk,
+        block_m=schedule.block_m,
+        mid_dtype=torch.float32,
+        gather_up_input=_gather,
+        run_up=_up,
+        activate=_activate,
+        run_down=_down,
+    )
+
+
+def _dispatch_unquantized_moe(
+    ctx: _MoERunContext,
+    input_2d: torch.Tensor,
+    ids_2d: torch.Tensor,
+    weights_2d: torch.Tensor,
+    prepared_data: torch.Tensor | None,
+    out_2d: torch.Tensor,
+) -> None:
+    bytes_per_pair = _schedule.prefill_bytes_per_pair(
+        is_int8=False,
+        hidden_size=ctx.hidden_size,
+        intermediate_size=ctx.intermediate_size,
+        gate_up_out=ctx.gate_up_out,
+        logical_elem_bytes=out_2d.element_size(),
+        group_size=0,
+        gather_up=False,
+    )
+    chunk_rows = _schedule.select_prefill_chunk_rows(
+        input_2d.shape[0], ids_2d.shape[1], bytes_per_pair
+    )
+    for active_chunk, ids_chunk, weights_chunk, out_chunk in _iter_a16_chunks(
+        input_2d, ids_2d, weights_2d, out_2d, prepared_data, 0, chunk_rows
+    ):
+        _run_unquantized_chunk(ctx, active_chunk, ids_chunk, weights_chunk, out_chunk)
+
+
 def run_moe_ffn(
     ops: _ops._MoEOperands,
     *,
     target: AcceleratorTarget | None = None,
 ) -> torch.Tensor:
-    """Execute single-token, small-batch, or prefill quantized MoE kernels on GPU."""
+    """Execute single-token, small-batch, or prefill unquantized or quantized MoE kernels on GPU."""
     inp = ops.input
     w = ops.weights
     rows = math.prod(inp.shape[:-1])
@@ -2074,6 +2181,8 @@ def run_moe_ffn(
         _dispatch_trellis_moe(
             ctx, input_2d, ids_2d, weights_2d, ops.prepared_data, ops.prepared_scale, out_2d
         )
+    elif w.gate_up_qdata.is_floating_point():
+        _dispatch_unquantized_moe(ctx, input_2d, ids_2d, weights_2d, ops.prepared_data, out_2d)
     else:
         _dispatch_int8_moe(
             ctx, input_2d, ids_2d, weights_2d, ops.prepared_data, ops.prepared_scale, out_2d
@@ -2086,9 +2195,9 @@ def moe_ffn(
     topk_ids: torch.Tensor,
     topk_weights: torch.Tensor,
     gate_up_qdata: torch.Tensor,
-    gate_up_scale: torch.Tensor,
+    gate_up_scale: torch.Tensor | None,
     down_qdata: torch.Tensor,
-    down_scale: torch.Tensor,
+    down_scale: torch.Tensor | None,
     expert_to_slot: torch.Tensor | None = None,
     prepared_data: torch.Tensor | None = None,
     prepared_scale: torch.Tensor | None = None,

@@ -29,14 +29,18 @@ from .reference import (
     validate_moe_activation_bounds,
 )
 
-type MoEWeightFormat = Literal["convrot_int8", "convrot_trellis"]
+type MoEWeightFormat = Literal["unquantized", "convrot_int8", "convrot_trellis"]
 
 _SUPPORTED_LOGICAL_DTYPES = _ops._SUPPORTED_LOGICAL_DTYPES
 
 
 @dataclass(frozen=True, slots=True)
 class MoEWeights:
-    """Zero-copy view of expert-major quantized MoE weights stored as ``[num_slots, ...]``.
+    """Zero-copy view of expert-major unquantized or quantized MoE weights (``[num_slots, ...]``).
+
+    All multi-dimensional per-slot tensors accept an arbitrary non-overlapping outer
+    ``stride(0)`` (contiguous within each expert slot) so interleaved per-slot slab pools
+    wrap zero-copy without repacking.
 
     For ``"convrot_trellis"``, wrapping and dispatch perform no host readbacks: callers must
     ensure variable-row ``row_offsets`` (int32 ``[num_slots, out + 1]``) starts at 0 per slot
@@ -49,9 +53,9 @@ class MoEWeights:
     """
 
     gate_up_qdata: torch.Tensor
-    gate_up_scale: torch.Tensor
+    gate_up_scale: torch.Tensor | None
     down_qdata: torch.Tensor
-    down_scale: torch.Tensor
+    down_scale: torch.Tensor | None
     logical_dtype: torch.dtype
     group_size: int = 0
     activation_fn: MoEActivation = "swiglu"
@@ -98,13 +102,20 @@ class MoEWeights:
         )
         object.__setattr__(self, "gate_bound", resolved_gate_bound)
         object.__setattr__(self, "up_bound", resolved_up_bound)
-        _ops._validate_weight_storage(self._weight_storage())
+        weight_format, _, _, _, _ = _ops._validate_weight_storage(self._weight_storage())
+        if weight_format == "unquantized" and self.logical_dtype is not self.gate_up_qdata.dtype:
+            raise ValueError(
+                f"Unquantized MoE logical_dtype {self.logical_dtype} must match weight dtype "
+                f"{self.gate_up_qdata.dtype}"
+            )
 
     @property
     def weight_format(self) -> MoEWeightFormat:
         """Return the storage format identifier."""
         if self.gate_up_block_scales is not None or self.down_block_scales is not None:
             return "convrot_trellis"
+        if self.gate_up_qdata.is_floating_point():
+            return "unquantized"
         return "convrot_int8"
 
     @property
@@ -183,13 +194,38 @@ class MoEWeights:
         )
 
     @classmethod
+    def from_unquantized(
+        cls,
+        gate_up_weight: torch.Tensor,
+        down_weight: torch.Tensor,
+        *,
+        activation_fn: MoEActivation = "swiglu",
+        up_first: bool = False,
+        gate_bound: float | None = None,
+        up_bound: float | None = None,
+    ) -> MoEWeights:
+        """Wrap existing expert-major unquantized FP16/BF16/FP32 storage without copying."""
+        return cls(
+            gate_up_qdata=gate_up_weight,
+            gate_up_scale=None,
+            down_qdata=down_weight,
+            down_scale=None,
+            logical_dtype=gate_up_weight.dtype,
+            group_size=0,
+            activation_fn=activation_fn,
+            up_first=up_first,
+            gate_bound=gate_bound,
+            up_bound=up_bound,
+        )
+
+    @classmethod
     def from_hp(
         cls,
         gate_up_hp: torch.Tensor,
         down_hp: torch.Tensor,
         *,
         weight_format: MoEWeightFormat = "convrot_int8",
-        group_size: int = 64,
+        group_size: int | None = None,
         activation_fn: MoEActivation = "swiglu",
         up_first: bool = False,
         bits_per_weight: float | None = None,
@@ -197,12 +233,15 @@ class MoEWeights:
         gate_bound: float | None = None,
         up_bound: float | None = None,
     ) -> MoEWeights:
-        """Quantize ``[S, gate_up_out, H]`` and ``[S, H, I]`` weights into slot storage."""
+        """Pack or quantize ``[S, gate_up_out, H]`` and ``[S, H, I]`` weights into slot storage."""
+        resolved_group_size = (
+            (0 if weight_format == "unquantized" else 64) if group_size is None else group_size
+        )
         resolved_gate_bound, resolved_up_bound = _validate_from_hp_inputs(
             gate_up_hp,
             down_hp,
             weight_format=weight_format,
-            group_size=group_size,
+            group_size=resolved_group_size,
             activation_fn=activation_fn,
             up_first=up_first,
             bits_per_weight=bits_per_weight,
@@ -212,6 +251,21 @@ class MoEWeights:
         )
         up_src = gate_up_hp.detach()
         down_src = down_hp.detach()
+        if weight_format == "unquantized":
+            up_weight = up_src if _ops._is_slot_contiguous(up_src) else up_src.contiguous()
+            down_weight = down_src if _ops._is_slot_contiguous(down_src) else down_src.contiguous()
+            return cls(
+                gate_up_qdata=up_weight,
+                gate_up_scale=None,
+                down_qdata=down_weight,
+                down_scale=None,
+                logical_dtype=up_src.dtype,
+                group_size=0,
+                activation_fn=activation_fn,
+                up_first=up_first,
+                gate_bound=resolved_gate_bound,
+                up_bound=resolved_up_bound,
+            )
         if not (bool(torch.isfinite(up_src).all()) and bool(torch.isfinite(down_src).all())):
             raise ValueError("cannot quantize non-finite MoE weights")
 
@@ -219,15 +273,15 @@ class MoEWeights:
             storage_kwargs = _quantize_hp_trellis(
                 up_src,
                 down_src,
-                group_size=group_size,
+                group_size=resolved_group_size,
                 bits_per_weight=bits_per_weight,
                 bytes_per_block=bytes_per_block,
             )
         else:
-            storage_kwargs = _quantize_hp_int8(up_src, down_src, group_size=group_size)
+            storage_kwargs = _quantize_hp_int8(up_src, down_src, group_size=resolved_group_size)
         return cls(
             logical_dtype=up_src.dtype,
-            group_size=group_size,
+            group_size=resolved_group_size,
             activation_fn=activation_fn,
             up_first=up_first,
             gate_bound=resolved_gate_bound,
@@ -423,17 +477,15 @@ def _is_rdna4_trellis_int8_proj_eligible(
         or block_size > MAX_BLOCK_SIZE
         or block_size % 4 != 0
         or qdata.numel() < 8
-        or (qdata.ndim == 1 and not qdata.is_contiguous())
-        or (qdata.ndim > 1 and not _ops._is_slot_contiguous(qdata))
-        or (
-            row_offsets is None
-            and qdata.ndim > 1
-            and qdata.shape[0] > 1
-            and qdata.stride(0) % 4 != 0
-        )
+        or not (qdata.is_contiguous() if qdata.ndim < 2 else _ops._is_slot_contiguous(qdata))
     ):
         return False
-    if row_offsets is None and (qdata.ndim != 4 or qdata.shape[3] <= 0 or qdata.shape[3] % 4 != 0):
+    if row_offsets is None and (
+        qdata.ndim != 4
+        or qdata.shape[3] <= 0
+        or qdata.shape[3] % 4 != 0
+        or (qdata.shape[0] > 1 and qdata.stride(0) % 4 != 0)
+    ):
         return False
     return (not check_alignment) or (qdata.data_ptr() % 4 == 0)
 
