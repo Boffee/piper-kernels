@@ -1,81 +1,75 @@
 # piper-kernels
 
-Instructions for coding agents working in this repository. Start with
-[README.md](README.md) for entry points and [docs/development.md](docs/development.md)
-for architecture, validation, and tests.
+Reusable GPU inference operators, quantized weight formats (`from_hp`/storage), and
+single-node Triton collectives for **Python 3.14**, **PyTorch 2.15**, and **Triton 3.9**
+(verify `triton.__version__`).
 
-## Rules
+## Communication
 
-1. **Strict core scope:** Core `piper_kernels` owns reusable runtime operators,
-   kernels, and generic format-level weight encoders (`from_hp`)—no new single-model
-   shape tables, hardcoded calibration constants, calibration/dataset capture, or
-   model-level quantization planners; external tools and specializations use public
-   APIs only.
-2. **Parameterize orthogonal axes:** Never add a Cartesian `<format>_<variant>_<op>`
-   package, compiler pass, or test suite; parameterize basis, activation,
-   precision/mode flags, and mutation, splitting a `custom_op` only when PyTorch's
-   schema forces it (distinct `mutates_args` or incompatible packed weight-storage
-   tensor signatures across formats—never by basis, activation, or variant).
-3. **Shallow boundaries (`<= 3` hops):** Keep `<= 3` module hops from public entry to
-   kernel launch and delete unused layers. Do not add abstract wrapper layers
-   (`_interfaces.py`, `_plan.py`, `_dispatch.py`) without `>= 2` genuinely distinct
-   implementations. Introduce vendor subpackages (`_nvidia/`, `_amd/`) once a vendor
-   has real specialization (multi-regime schedules, inline PTX/GCN primitives, or
-   divergent kernels), grouped by role (`policy.py`, `isa.py`, divergent kernels)—not
-   for trivial one-line constant tweaks (see
-   [accelerator boundaries](docs/development.md#accelerator-boundaries-and-schedules)).
-4. **One compiler pipeline; anchor-match FX:** Put post-grad rewrites in one
-   phase-ordered pipeline (hash config flags into `uuid()`), and match FX graphs
-   imperatively from anchor ops via schema argument binding—never `2^k`
-   `PatternMatcherPass` loops or positional arg-count checks.
-5. **Share orchestration and identical Triton loops; isolate hardware specialization:**
-   Write host orchestration, chunk/window drivers, peer exchange, and tensor-subclass
-   dispatch once, and keep identical Triton algorithm loops in one shared kernel
-   parameterized with `constexpr` (never copy-paste a Triton kernel just to change
-   tiles). Isolate vendor schedules (`policy.py`), inline PTX/GCN primitives
-   (`isa.py`), and genuinely divergent GPU kernels (such as Gluon TMA vs. WMMA) in
-   `_nvidia/` and `_amd/`.
-6. **Validate and dispatch once:** Validate metadata and resolve backend/plan once at
-   the boundary; follow the [validation contract](docs/development.md#validation-contract)
-   (no implicit content checks or readbacks, validate before mutating, never retry
-   partial mutations, restore device state on failure).
-7. **Remove what a refactor supersedes:** Eliminate dead code, duplicated logic, and
-   unnecessary call-chain indirection—do not treat splitting a large multi-concern
-   kernel module (e.g., separating offline compile helpers, vendor policies/ISA, or
-   distinct format kernels while staying within `<= 3` runtime hops) as bloat. Justify
-   any net line growth on cleanup/architecture PRs; when adding a variant, generalize
-   the shared path and delete the superseded implementation in the same PR.
-8. **Test contracts, not private plumbing:** Assert observable behavior and compiler
-   invariants in shared parametrized suites—never hardcoded tile tuples, private-global
-   monkeypatches, or `src/` AST checks outside
-   [`tests/test_architecture.py`](tests/test_architecture.py). Never raise its ceilings
-   without explicit approval; lower them as cleanup lands.
+- Default to a **short, conversational, plain-English TL;DR** with key highlights
+  (what changed, why it matters, risks/decisions)—no walls of low-level detail upfront.
+- Unpack deep kernel/compiler specifics only when asked or when diagnosing a concrete bug.
 
-## Fixing kernel bugs
+## Containment tiers
 
-1. For a runtime bug, call the public operator with the failing inputs on the
-   affected hardware and confirm which backend ran. A passing fallback can hide
-   a broken GPU kernel. For a compilation failure, reproduce it with the affected
-   compiler target and report whether you also tested the fix on hardware.
-2. For a numerical error, compare with the portable reference for the same
-   quantized operation. For a mutation bug, check what changed in caller-owned
-   storage and what should have stayed untouched.
-3. Trace the failure to the code that owns the behavior and check sibling variants
-   for the same cause. Verify the regression test fails for that reason before
-   the fix and passes afterward. Report any target you could not exercise.
+Match rigor to blast radius, following the one-way layer graph and fire doors enforced by
+[`tests/test_architecture.py`](tests/test_architecture.py) (`L0` shared toolbox →
+`L1 weights` → `L2 ops` / `collectives` → `L3 attention`; no `ops` ↔ `collectives` cycles):
 
-## Contracts & checks
+- **Tier 1 — Public & runtime safety boundaries** (the 7 public `__init__.py` surfaces via
+  `__all__`, `QuantizedWeight` storage/ABI, `custom_op` schemas, `_validation.py`,
+  `device_context`): everything else under `src/piper_kernels/` starts with `_`. Validate
+  metadata once before mutating (route scalar finiteness checks through `_validation.py`;
+  zero host readbacks or syncs on inference/wrap paths), wrap every native GPU launch in
+  `device_context`, raise `ValueError` on CPU or unsupported GPUs before mutating, and
+  never add Inductor FX passes.
+- **Tier 2 — Shared core seams** (`L0` toolbox `_triton/`, `_validation.py`, `_residual/`,
+  `_input_activations/`, `_stochastic_quantization/`, `L1 weights/`, shared host
+  orchestration): keep interfaces narrow and single-owner. Move shared `@triton.jit` /
+  `@gluon.jit` fusion helpers to `L0` (zero runtime speed cost); never push one op's or
+  vendor's quirk downward into shared core.
+- **Tier 3 — Leaf features & accelerator compute** (`<domain>/_<feature>/`, `_nvidia/`,
+  `_amd/`): physically isolated behind feature fire doors (never import sideways into
+  another feature's private/`_nvidia`/`_amd` files). Share API, validation, `reference.py`,
+  and host orchestration once; freely split vendor tuning (`policy.py`), raw ISA (`isa.py`),
+  and perf-critical compute kernels into `_nvidia/` and `_amd/`.
 
-- Target Python 3.14, PyTorch 2.15, and **Triton 3.9** during development and
-  validation (verify `triton.__version__`; see [environments](docs/environments.md)).
-- Check [attention](docs/attention.md) and [weights](docs/weights.md) before changing
-  operators or rewrites; follow [development guide](docs/development.md) for
-  architecture, backend/compiler contracts, tests, checks, commits/PRs, and
-  [VERSIONING.md](VERSIONING.md) for compatibility.
-- **Reviews:** Identify the failure, impact, and location, and flag Cartesian cloning,
-  duplicated kernel loops, premature abstraction layers (`> 3` hops), public
-  surface-area growth on refactors, and whitebox test coupling; distinguish contract
-  bugs from documented numerical preconditions.
-- Use strong types (`pyright`), measured tuning
-  ([performance tuning](docs/development.md#performance-tuning)), and in-place doc edits
-  with one authoritative owner.
+## Stop and ask before inventing machinery
+
+Pause and discuss tradeoffs with the user before:
+
+- widening a public or shared `L0`/core interface to accommodate one operator's quirk,
+- adding a new `custom_op` (when parameterizing an existing one might work) or a dual
+  runtime fallback path,
+- expanding a legacy allowlist in `tests/test_architecture.py`, or
+- folding an opportunistic cross-feature refactor into a focused task.
+
+## Scope and simplifications
+
+- Keep each change focused on one concern; core owns reusable ops, generic formats, and
+  collectives—no model-specific configs or calibration. Pre-1.0: delete superseded code in
+  the same PR; do not add legacy shims or CPU compute fallbacks.
+- Actively look for simplifications during diff review. When a cleaner design goes beyond
+  the current task, present options in tiers (**small local cleanup** vs. **deeper/breaking
+  contract simplification**) with their payoffs for the user to decide.
+
+## Open the guide you need
+
+| Task | Read |
+|---|---|
+| Understand how the repo is laid out (start here) | [docs/development.md](docs/development.md) |
+| Add or modify an operator / validation contract | [docs/dev/writing-ops.md](docs/dev/writing-ops.md) |
+| Split or optimize NVIDIA / AMD kernels | [docs/dev/accelerators.md](docs/dev/accelerators.md) |
+| Write tests or debug a kernel bug | [docs/dev/testing-and-bugs.md](docs/dev/testing-and-bugs.md) |
+| Public API contracts | [docs/attention.md](docs/attention.md), [docs/weights.md](docs/weights.md) |
+| CUDA / ROCm environment setup & caches | [docs/environments.md](docs/environments.md) |
+
+## Validation
+
+- Verify public contracts, `reference.py` parity, `torch.compile(fullgraph=True, dynamic=True)`,
+  and *which* GPU kernel actually ran (watch for GPU-side fallbacks); tighten
+  `tests/test_architecture.py` allowlists whenever cleanup lands.
+- Iterate on targeted `pytest` files, then run `uv run ruff check .`,
+  `uv run ruff format --check .`, `uv run pyright`, `uv run pytest`, and `uv build` once
+  before finishing (skip runtime suites for doc-only changes; verify links and heading
+  anchors instead). Report exact checks, hardware used, and any unvalidated target or OS.
