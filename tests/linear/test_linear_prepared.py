@@ -2489,6 +2489,7 @@ def test_fused_norm_rotate_quantize_kernel_compiles_zero_spills(
         "block_k": block_k,
         "accelerator_backend": gpu_target.backend,
         "reciprocal_scale": gpu_target.backend == "hip",
+        "all_row_contiguous": False,
     }
     source = ASTSource(int8_triton.rms_norm_rotate_quantize_rows_kernel, sig, constexprs=constexprs)
     if gpu_target.backend == "hip":
@@ -2507,6 +2508,110 @@ def test_fused_norm_rotate_quantize_kernel_compiles_zero_spills(
     )
     assert compiled.asm["ptx"]
     assert spills == 0
+
+
+@pytest.mark.parametrize("single_pass", [True, False], ids=["single-pass", "two-pass"])
+@pytest.mark.parametrize(
+    "target",
+    [
+        *[pytest.param(("cuda", arch, 32), id=f"cuda-{arch}") for arch in (80, 89, 120, 121)],
+        pytest.param(
+            ("hip", "gfx1201", 32),
+            id="hip-gfx1201",
+            marks=pytest.mark.skipif(sys.platform != "linux", reason="HIP compiler is Linux-only"),
+        ),
+    ],
+)
+def test_fused_norm_rotate_quantize_dynamic_matches_eager_codegen(
+    target: tuple[str, int | str, int],
+    single_pass: bool,
+) -> None:
+    """Unspecialized dynamic ``row_width``/strides emit identical vectorized ISA to eager."""
+    triton = pytest.importorskip("triton")
+    from triton.backends.compiler import GPUTarget  # noqa: PLC0415
+    from triton.compiler import ASTSource  # noqa: PLC0415
+
+    int8_triton = _load_int8_triton()
+    gpu_target = GPUTarget(*target)
+    sig = {
+        "x_ptr": "*bf16",
+        "res_ptr": "*bf16",
+        "w_ptr": "*bf16",
+        "gate_ptr": "*bf16",
+        "norm_out_ptr": "*bf16",
+        "q_ptr": "*i8",
+        "scale_ptr": "*fp32",
+        "static_scale_ptr": "*fp32",
+        "rows": "i32",
+        "row_width": "i32",
+        "group_dim": "i32",
+        "sx_row": "i32",
+        "sr_row": "i32",
+        "sw_group": "i32",
+        "sg_row": "i32",
+        "sn_row": "i32",
+        "eps": "fp32",
+        "weight_offset": "fp32",
+    }
+    constexprs: dict[str, object] = {
+        "num_groups": 1,
+        "sw": 1,
+        "group_size": 256,
+        "has_residual": True,
+        "has_rms_norm": True,
+        "has_norm_weight": True,
+        "is_grouped_weight": False,
+        "grouped_in_row": False,
+        "has_norm_weight_offset": True,
+        "has_norm_gate": False,
+        "gate_is_sigmoid": False,
+        "has_norm_out": True,
+        "has_static_scale": False,
+        "single_pass": single_pass,
+        "block_g": 1,
+        "block_k": 4096,
+        "accelerator_backend": gpu_target.backend,
+        "reciprocal_scale": gpu_target.backend == "hip",
+        "all_row_contiguous": True,
+    }
+    # Inductor dynamic=True marks pointer alignment only, omitting divisibility on SymInt widths.
+    dynamic_attrs = {(i,): [["tt.divisibility", 16]] for i in (0, 1, 2, 3, 4, 5, 6, 7, 14)}
+    eager_attrs = {
+        (i,): [["tt.divisibility", 16]] for i in (0, 1, 2, 3, 4, 5, 6, 7, 9, 11, 12, 13, 14, 16, 17)
+    }
+    dynamic_source = ASTSource(
+        int8_triton.rms_norm_rotate_quantize_rows_kernel,
+        sig,
+        constexprs=constexprs,
+        attrs=dynamic_attrs,
+    )
+    eager_source = ASTSource(
+        int8_triton.rms_norm_rotate_quantize_rows_kernel,
+        sig,
+        constexprs=constexprs,
+        attrs=eager_attrs,
+    )
+    if gpu_target.backend == "hip":
+        compiled_dyn = triton.compile(dynamic_source, target=gpu_target, options={"num_warps": 8})
+        compiled_eag = triton.compile(eager_source, target=gpu_target, options={"num_warps": 8})
+        assert compiled_dyn.asm["hsaco"]
+        amdgcn = compiled_dyn.asm["amdgcn"]
+        vgpr_spills = re.search(r"\.vgpr_spill_count:\s*(\d+)", amdgcn)
+        priv_size = re.search(r"\.private_segment_fixed_size:\s*(\d+)", amdgcn)
+        assert vgpr_spills is not None
+        assert int(vgpr_spills.group(1)) == 0
+        assert priv_size is not None
+        assert int(priv_size.group(1)) == 0
+        assert amdgcn == compiled_eag.asm["amdgcn"]
+        return
+    compiled_dyn, spills = compile_with_spill_stores(
+        dynamic_source, target=gpu_target, options={"num_warps": 8}
+    )
+    compiled_eag, _ = compile_with_spill_stores(
+        eager_source, target=gpu_target, options={"num_warps": 8}
+    )
+    assert spills == 0
+    assert compiled_dyn.asm["ptx"] == compiled_eag.asm["ptx"]
 
 
 @pytest.mark.parametrize(
@@ -2707,7 +2812,70 @@ def test_prepare_input_norm_out_single_gpu_matches_unfused(hidden_dim: int) -> N
             assert torch.equal(ri_c, ri_e)
             assert torch.equal(no_c, no_e)
             assert torch.equal(qc, pe.data)
-            torch.testing.assert_close(sc, pe.scale, rtol=1e-5, atol=1e-5)
+            assert torch.equal(sc, pe.scale)
+    assert counter.frame_count == 1
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA/ROCm GPU")
+@pytest.mark.parametrize("hidden_dim", [2304, 10240], ids=["single-pass", "two-pass"])
+def test_prepare_input_norm_out_strided_compile_matches_eager(hidden_dim: int) -> None:
+    """Non-contiguous row-strided slices keep ``all_row_contiguous=False`` and match eager."""
+    device = torch.device("cuda", 0)
+    torch.manual_seed(97 + hidden_dim)
+    nw = torch.randn((hidden_dim,), dtype=torch.bfloat16, device=device)
+    w_hp = torch.randn((64, hidden_dim), dtype=torch.bfloat16, device=device)
+    w_int8 = ConvRotInt8Tensor.from_hp(w_hp, group_size=256)
+
+    torch.compiler.reset()
+    counter = CompileCounterWithBackend("inductor")
+
+    def _compiled_fn(
+        inp: torch.Tensor, res: torch.Tensor, n_out: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        p = prepare_input(
+            inp,
+            w_int8,
+            residual=res,
+            norm_weight=nw,
+            norm_eps=1e-5,
+            norm_weight_offset=1.0,
+            norm_out=n_out,
+        )
+        assert p.scale is not None
+        return p.data, p.scale
+
+    compiled = torch.compile(_compiled_fn, backend=counter, fullgraph=True, dynamic=True)
+    with torch.inference_mode():
+        for rows in (2, 5):
+            xi = torch.randn((rows, hidden_dim + 1), dtype=torch.bfloat16, device=device)[
+                :, :hidden_dim
+            ]
+            ri_c = torch.randn((rows, hidden_dim + 1), dtype=torch.bfloat16, device=device)[
+                :, :hidden_dim
+            ]
+            ri_e = ri_c.clone()
+            no_c = torch.empty((rows, hidden_dim + 1), dtype=torch.bfloat16, device=device)[
+                :, :hidden_dim
+            ]
+            no_e = torch.empty((rows, hidden_dim + 1), dtype=torch.bfloat16, device=device)[
+                :, :hidden_dim
+            ]
+            qc, sc = compiled(xi, ri_c, no_c)
+            pe = prepare_input(
+                xi,
+                w_int8,
+                residual=ri_e,
+                norm_weight=nw,
+                norm_eps=1e-5,
+                norm_weight_offset=1.0,
+                norm_out=no_e,
+            )
+            assert pe.scale is not None
+            assert torch.equal(ri_c, ri_e)
+            assert torch.equal(no_c, no_e)
+            assert torch.equal(qc, pe.data)
+            assert torch.equal(sc, pe.scale)
     assert counter.frame_count == 1
 
 
