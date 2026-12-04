@@ -4,9 +4,12 @@ Piper's attention operators approximate attention through quantization. Choose t
 operator for your model's semantics, then check quality on representative inputs.
 All quantized attention compute operators (`piper_attention`,
 `SparsePiperAttention`, `freeze_trellis_kv_pages_`, and `trellis_attention_decode`)
-require a supported GPU and raise `ValueError` on CPU or unsupported GPUs before
-mutating caller-owned storage (`meta` and CUDA `FakeTensorMode` shape tracing remain
-supported; `reference.py` modules provide parity oracles, not runtime fallbacks).
+require **NVIDIA SM8x/SM12x** (`SparsePiperAttention`: SM8x/SM120; `sparse_indexer_topk`:
+SM80+) or **AMD RDNA4 (`gfx1200`/`gfx1201`)** on Linux or 64-bit Windows (see
+[supported accelerators](../README.md#supported-accelerators)) and raise `ValueError` on CPU
+or unsupported GPUs before mutating caller-owned storage (`meta` and CUDA `FakeTensorMode`
+shape tracing remain supported; `reference.py` modules provide parity oracles, not runtime
+fallbacks).
 
 | Operator | Use when | Q/K/V layout | Input dtype |
 |---|---|---|---|

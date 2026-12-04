@@ -5,6 +5,14 @@
 Open this guide when splitting NVIDIA vs. AMD code, adding a new GPU target, or tuning
 kernel performance.
 
+## Supported targets
+
+See [README — Supported accelerators](../../README.md#supported-accelerators) for the
+operator-by-operator matrix. In short, kernels target **NVIDIA SM8x/SM12x** (keeping **SM80+**
+such as SM90 automatically when no SM8x/SM12x-specific MMA lowering is required) and
+**AMD RDNA4 (`gfx1200`, `gfx1201`)** on Linux and 64-bit Windows. Do not add legacy fallbacks
+for pre-SM80 CUDA (`sm75`) or pre-RDNA4 AMD (`gfx9xx`, `gfx11xx`).
+
 ## The golden rule: share orchestration, split perf-critical compute
 
 Peak kernel performance almost always diverges across GPU architectures (NVIDIA SM8x

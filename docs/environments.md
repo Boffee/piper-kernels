@@ -3,9 +3,11 @@
 [README](../README.md) · [Development](development.md) ·
 [Benchmarks](../benchmarks/README.md)
 
-The repository's `uv` sources target the default CUDA development environment. Use
-separate environments for CUDA and ROCm stacks, and keep persistent compiler
-caches on a local filesystem.
+The repository targets **NVIDIA SM8x/SM12x** (with **SM80+** including SM90 for linear,
+FFN, MoE, and recurrent ops) and **AMD RDNA4 (`gfx1200`, `gfx1201`)** on Linux and 64-bit
+Windows; see [supported accelerators](../README.md#supported-accelerators). Its `uv` sources
+target the default CUDA development environment. Use separate environments for CUDA and ROCm
+stacks, and keep persistent compiler caches on a local filesystem.
 
 ## CUDA
 
@@ -44,11 +46,11 @@ GPU fault (`HSA_STATUS_ERROR_EXCEPTION`) on out-of-memory instead of raising a
 recoverable OOM error. Attention uses RDNA4 codegen workarounds on Triton 3.9
 ([`_amd/gluon.py`](../src/piper_kernels/attention/_piper/_amd/gluon.py)).
 
-AMD dispatch accepts Linux and Windows within the same architecture limits,
-though on-device INT8 validation currently covers Linux RX 9070 XT (`gfx1201`)
-only; offline compiler checks for other targets do not establish hardware
-correctness or performance. Consult the operator guide and run regressions
-before relying on unmeasured targets.
+AMD quantized compute dispatch targets **RDNA4 (`gfx1200`, `gfx1201`)** on Linux and
+Windows (older RDNA2/RDNA3 and CDNA architectures are unsupported outside opt-in collectives).
+On-device validation currently covers Linux RX 9070 XT (`gfx1201`) only; offline compiler
+checks for `gfx1200` or Windows do not establish hardware correctness or performance. Consult
+the operator guide and run regressions before relying on unmeasured targets.
 
 ### ROCm regressions
 

@@ -11,6 +11,27 @@ Applications own model loading, checkpoint naming, and device placement;
 [Piper Offload](https://github.com/Boffee/piper-offload) uses these weight formats
 for its model runtime.
 
+## Supported accelerators
+
+GPU execution targets **Linux** and **64-bit Windows** on **NVIDIA SM8x/SM12x** (with **SM80+**
+such as SM90 supported automatically where kernels do not require SM8x/SM12x-specific MMA
+lowerings) and **AMD RDNA4 (`gfx1200`, `gfx1201`)**:
+
+| Area | NVIDIA CUDA | AMD ROCm (Linux & Windows) |
+|---|---|---|
+| Linear, dense FFN, MoE (`ConvRotInt8`, `ConvRotTrellis`, unquantized MoE) | **SM80+** (tuned for SM8x & SM120; SM90/SM100+/SM121 supported) | **RDNA4 (`gfx1200`, `gfx1201`)** |
+| Attention (`piper_attention`, `trellis_attention_decode`, `SparsePiperAttention`, `projected_attention`) | **SM8x & SM12x** (`SparsePiperAttention` & fused dense/sparse `projected_attention`: SM8x/SM120; `sparse_indexer_topk`: SM80+) | **RDNA4 (`gfx1200`, `gfx1201`)** |
+| Quantized Conv3D (`conv3d`) | **SM8x & SM120** | **RDNA4 (`gfx1200`, `gfx1201`)** |
+| Trellis GPU encoding (`TrellisStorage.from_hp` / `ConvRotTrellisTensor.from_hp`) | **SM80+** (`>= 96 KiB` opt-in shared memory) | Not supported |
+| Recurrent & norms (`rms_norm`, `hc_gate_mix`, `causal_conv1d`, `gated_delta_net`) | **SM80+** | **RDNA4 (`gfx1200`, `gfx1201`)** |
+| Single-node collectives (`piper_kernels.collectives`) | Linux default-enabled (**SM75+**); Windows opt-in (`allow_unvalidated=True`) | Linux **RDNA4 (`gfx1200`, `gfx1201`)** default-enabled; Windows & `gfx942` opt-in |
+
+- **Unsupported GPUs** (such as NVIDIA pre-SM80 / Turing SM75, AMD RDNA2/RDNA3 `gfx10xx`/`gfx11xx`,
+  and CDNA `gfx9xx` outside opt-in collectives) and **CPU** raise `ValueError` on quantized compute
+  operators before mutating caller-owned outputs, KV pools, or state.
+- **Hardware validation:** NVIDIA SM8x/SM120 on Linux and Windows; AMD on Linux RX 9070 XT
+  (`gfx1201`). See [environments](docs/environments.md) for CUDA/ROCm setup details.
+
 ## Installation
 
 Requires Python 3.14 or newer, PyTorch 2.15 or newer, and Triton 3.9.
@@ -36,9 +57,9 @@ and requires Triton unconditionally:
 
 Quantized compute operators (`piper_kernels.attention`, `piper_kernels.ops`,
 in-place weight updates) and GPU-driven Triton collectives
-(`piper_kernels.collectives`) require a supported CUDA or ROCm GPU and raise
-`ValueError` on CPU or unsupported GPUs before mutating caller-owned outputs,
-KV pools, or state. Top-level `piper_kernels` exports the primary forward-pass
+(`piper_kernels.collectives`) require a [supported GPU](#supported-accelerators)
+and raise `ValueError` on CPU or unsupported GPUs before mutating caller-owned
+outputs, KV pools, or state. Top-level `piper_kernels` exports the primary forward-pass
 operators alongside the four domain namespaces (`attention`, `ops`, `weights`,
 `collectives`); weight formats, storage/sharding protocols, and format codecs
 live under `piper_kernels.weights` (`weights.trellis`). CPU
