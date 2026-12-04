@@ -200,7 +200,15 @@ def _compile_reduce(
         "output_ptr": cfg.out_ty if (weighted or eff_int8) else "*fp32",
     }
     if weighted:
-        constexprs.update({"accumulate": cfg.accumulate, "use_compact_map": use_compact_map})
+        eff_split_k = 1 if use_compact_map else cfg.split_k
+        constexprs.update(
+            {
+                "accumulate": cfg.accumulate,
+                "use_compact_map": use_compact_map,
+                "vec_k_block": _schedule.select_weighted_reduce_vec_k(cfg.top_k),
+                "is_splitk": eff_split_k > 1,
+            }
+        )
         overrides["topk_weights_ptr"] = cfg.out_ty
     kernel: _JitKernel = (
         _routing_triton.moe_m1_weighted_reduce_kernel
