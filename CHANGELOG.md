@@ -28,8 +28,9 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
   `update_sparse_indexer_keys_`, and `key_scales` on `sparse_indexer_topk` with zero new
   `custom_op`s). Added `_amd/policy.py` with L2-friendly swapped-grid score scheduling,
   10-bit parallel histogram + 128-bit aligned radix top-k, and zero-spill INT8 W8A8 scoring
-  (`v_wmma_i32_16x16x16_iu8` on AMD RDNA4, `s8.s8` MMA on NVIDIA `sm80`/`sm89`/`sm120`),
-  halving pooled indexer VRAM and accelerating 64K–1M decode, MTP, and prefill on RX 9070 XT.
+  (`v_wmma_i32_16x16x16_iu8` on AMD RDNA4, `s8.s8` MMA on NVIDIA `sm80`/`sm89`/`sm120`/`sm121`),
+  halving pooled indexer VRAM and accelerating 64K–1M decode, MTP, and prefill on RX 9070 XT
+  and RTX 5090 (1.9×–3.6× faster than BF16 at 1M context on `sm120`).
 
 - `piper_kernels.attention`: added block-pooled sparse indexer scoring, deterministic
   `topk_per_row`, and persistent key compression (`SparseIndexerKeyCache`,
@@ -61,10 +62,12 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 ### Changed
 
 - `piper_kernels.attention`: optimized `sparse_indexer_topk` for NVIDIA SM8x and SM12x
-  GPUs with target-aware L2-preserving score scheduling, 3-pass 11-bit 1-CTA radix
-  selection, and 2-pass parallel 11-bit global-histogram filtering, speeding up BF16
-  long-context prefill by ~1.5–2.7× and CUDA-graphed long-context decode by ~1.3–3.8× on
-  RTX 5090 (`sm120`) with zero-spill compilation across SM80/SM89/SM120/SM121 and RDNA4.
+  GPUs with target-aware L2-preserving score scheduling (BF16/FP16 and INT8 W8A8), 3-pass
+  11-bit 1-CTA radix selection, and 2-pass parallel 11-bit global-histogram filtering
+  (4-warp filter/finalize and `max(16384, 8 * top_k)` candidate headroom to prevent signed
+  DSA overflows), speeding up BF16 long-context prefill by ~1.5–2.7× and CUDA-graphed
+  long-context decode by ~1.3–3.8× on RTX 5090 (`sm120`) with zero-spill compilation across
+  SM80/SM89/SM120/SM121 and RDNA4.
 - `piper_kernels.recurrent`: optimized `gated_delta_net` for NVIDIA SM8x and SM12x GPUs
   with portable chunked-prefill improvements, speeding up BF16 prefill by ~1.8–2.1× and
   cold-L2 decode by ~18–20% on RTX 5090 (`sm120`) while maintaining zero-spill compilation
