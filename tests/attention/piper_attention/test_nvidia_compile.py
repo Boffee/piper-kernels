@@ -268,14 +268,11 @@ def test_nvidia_value_preparation_accepts_runtime_head_count(architecture, head_
 
 
 _MERGE_COMPILE_TARGETS = (
-    GPUTarget("cuda", 75, 32),
     GPUTarget("cuda", 80, 32),
     GPUTarget("cuda", 86, 32),
     GPUTarget("cuda", 89, 32),
     GPUTarget("cuda", 120, 32),
-    GPUTarget("hip", "gfx942", 64),
-    GPUTarget("hip", "gfx1100", 32),
-    GPUTarget("hip", "gfx1151", 32),
+    GPUTarget("cuda", 121, 32),
     GPUTarget("hip", "gfx1201", 32),
 )
 

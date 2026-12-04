@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import torch
 
-from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels._triton.targets import GFX120X_ARCHITECTURES, AcceleratorTarget
 
 from ..policy import (
     PARALLEL_HIST_MAX_TOP_K,
@@ -28,8 +28,8 @@ _SWAP_GRID_KEY_BYTES_THRESHOLD = 8 * 1024 * 1024
 
 
 def supports_target(target: AcceleratorTarget) -> bool:
-    """Return whether ``target`` uses the AMD ROCm / RDNA4 sparse indexer schedules."""
-    return target.is_amd_hip
+    """Return whether ``target`` uses the AMD RDNA4 sparse indexer schedules."""
+    return target.is_hip_architecture(*GFX120X_ARCHITECTURES)
 
 
 def select_score_schedule(

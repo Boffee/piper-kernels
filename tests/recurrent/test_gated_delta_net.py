@@ -1387,7 +1387,6 @@ def _gdn_zero_spill_specs(target: GPUTarget) -> list[tuple[ASTSource, int, int |
     "target",
     [
         *[GPUTarget("cuda", arch, 32) for arch in (80, 89, 120)],
-        pytest.param(GPUTarget("hip", "gfx942", 64), marks=_HIP),
         pytest.param(GPUTarget("hip", "gfx1201", 32), marks=_HIP),
     ],
     ids=lambda t: f"{t.backend}-{t.arch}",

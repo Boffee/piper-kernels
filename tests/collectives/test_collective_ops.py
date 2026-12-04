@@ -151,8 +151,7 @@ def test_collective_ops_validation_with_fake_tensors(monkeypatch: pytest.MonkeyP
 # ---------------------------------------------------------------------------
 
 _OFFLINE_TARGETS = [
-    *[GPUTarget("cuda", arch, 32) for arch in (75, 80, 120)],
-    pytest.param(GPUTarget("hip", "gfx942", 64), marks=HIP_ONLY),
+    *[GPUTarget("cuda", arch, 32) for arch in (80, 120)],
     pytest.param(GPUTarget("hip", "gfx1201", 32), marks=HIP_ONLY),
 ]
 

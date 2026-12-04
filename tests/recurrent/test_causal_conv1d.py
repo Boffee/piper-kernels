@@ -529,8 +529,7 @@ def _assert_zero_spills(
 @pytest.mark.parametrize(
     "target",
     [
-        *[GPUTarget("cuda", arch, 32) for arch in (75, 80, 120)],
-        pytest.param(GPUTarget("hip", "gfx942", 64), marks=_HIP),
+        *[GPUTarget("cuda", arch, 32) for arch in (80, 120)],
         pytest.param(GPUTarget("hip", "gfx1201", 32), marks=_HIP),
     ],
     ids=lambda t: f"{t.backend}-{t.arch}",

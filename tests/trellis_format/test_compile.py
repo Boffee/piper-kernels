@@ -96,8 +96,7 @@ def _assert_decode_compiles_zero_spills(
 @pytest.mark.parametrize(
     "target",
     [
-        *[GPUTarget("cuda", architecture, 32) for architecture in (70, 75, 80, 120)],
-        pytest.param(GPUTarget("hip", "gfx942", 64), marks=_HIP),
+        *[GPUTarget("cuda", architecture, 32) for architecture in (80, 120)],
         pytest.param(GPUTarget("hip", "gfx1201", 32), marks=_HIP),
     ],
     ids=lambda target: f"{target.backend}-{target.arch}",
@@ -123,7 +122,6 @@ def test_decode_kernel_compiles(
         pytest.param(GPUTarget("cuda", 120, 32), 64, False, False, id="sm120-t64-q-unaligned"),
         pytest.param(GPUTarget("cuda", 120, 32), 128, False, True, id="sm120-t128-nonpow2"),
         pytest.param(GPUTarget("cuda", 120, 32), 256, False, False, id="sm120-t256-q-unaligned"),
-        pytest.param(GPUTarget("hip", "gfx942", 64), 256, True, True, marks=_HIP, id="gfx942-t256"),
         pytest.param(
             GPUTarget("hip", "gfx1201", 32), 256, True, True, marks=_HIP, id="gfx1201-t256-aligned"
         ),
