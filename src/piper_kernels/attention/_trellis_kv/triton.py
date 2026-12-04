@@ -2,15 +2,59 @@
 
 # Triton JIT kernels use uppercase constexpr conventions and wide pointer signatures.
 # ruff: noqa: N803, N806, PLR0912, PLR0915
-# pyright: reportArgumentType=false, reportAttributeAccessIssue=false, reportCallIssue=false, reportGeneralTypeIssues=false, reportIndexIssue=false, reportOperatorIssue=false, reportOptionalMemberAccess=false, reportUnboundVariable=false
+# pyright: reportArgumentType=false, reportAssignmentType=false, reportAttributeAccessIssue=false, reportCallIssue=false, reportGeneralTypeIssues=false, reportIndexIssue=false, reportOperatorIssue=false, reportOptionalMemberAccess=false, reportUnboundVariable=false
 
 from __future__ import annotations
 
+from functools import cache
+
+import torch
 import triton
 import triton.language as tl
 
+from ._pool import (
+    TRELLIS_KV_CODE_OFFSET,
+    TRELLIS_KV_INV_CODE_SCALE,
+    TRELLIS_KV_LCG_M1,
+    TRELLIS_KV_MB_FIXED,
+    TRELLIS_KV_STATE_BITS,
+)
+
 LOG2E: tl.constexpr = tl.constexpr(1.4426950408889634)
 LN2: tl.constexpr = tl.constexpr(0.6931471805599453)
+TRELLIS_KV_CSCALE = 0.5
+
+
+def scale_mult_for_bpw(bpw: int) -> float:
+    """Return the per-rate Viterbi target multiplier for ``bpw`` in ``2..6``."""
+    return {2: 1.05, 3: 1.10, 4: 1.15, 5: 1.20, 6: 1.25}[bpw]
+
+
+@cache
+def get_v1_l11_codebook_h2(device: torch.device) -> torch.Tensor:
+    """Build and cache the 2048-entry Fix8+Rnd half2 codebook table (8 KB) on ``device``."""
+    with torch.inference_mode(False), torch.no_grad():
+        st = torch.arange(1 << TRELLIS_KV_STATE_BITS, dtype=torch.int64, device="cpu")
+        h0 = (st * TRELLIS_KV_LCG_M1) & 0xFFFFFFFF
+        bsum = (h0 & 0xFF) + ((h0 >> 8) & 0xFF) + ((h0 >> 16) & 0xFF) + ((h0 >> 24) & 0xFF)
+        q_int = ((bsum - TRELLIS_KV_CODE_OFFSET) * TRELLIS_KV_MB_FIXED + 128) >> 8
+        q_f = q_int.to(torch.float32) * (TRELLIS_KV_INV_CODE_SCALE * TRELLIS_KV_CSCALE)
+        q_h = q_f.to(torch.float16).view(torch.uint16).to(torch.int64)
+        q_h2 = (q_h | (q_h << 16)).to(torch.uint32)
+        return q_h2.to(device=device)
+
+
+def compute_viterbi_slice_ctas(
+    num_ctas: int, head_dim: int, cap: int, bpw: int, l2_budget_mb: int
+) -> int:
+    """Slice Viterbi backpointers to fit the L2 cache budget (aligned to 8 CTAs = 64 tokens)."""
+    bp_bytes = 2 if bpw == 2 else (4 if bpw <= 4 else 8)
+    bytes_per_cta = head_dim * cap * bp_bytes
+    if num_ctas * bytes_per_cta <= l2_budget_mb * 1024 * 1024:
+        return num_ctas
+    max_ctas = (l2_budget_mb * 1024 * 1024) // bytes_per_cta
+    max_ctas = max(512, (max_ctas // 8) * 8)
+    return min(num_ctas, max_ctas)
 
 
 @triton.jit
@@ -376,6 +420,7 @@ def _split_kv_reduce_unrotate_kernel(
     HAS_FROZEN: tl.constexpr,
     HAS_TAIL: tl.constexpr,
     HAS_SINKS: tl.constexpr,
+    BLOCK_S: tl.constexpr = 1,
 ):
     """Fused Split-KV reduction, inverse signed RHT, live-tail LSE merge, and optional sinks."""
     pid = tl.program_id(0).to(tl.int64)
@@ -400,6 +445,47 @@ def _split_kv_reduce_unrotate_kernel(
         if split_k == 1:
             lse_f = tl.load(lse_ptr + bh_eff * M_pad + m)
             acc_f_rot = tl.load(out_rot_ptr + (bh_eff * M_pad + m) * D + d)
+        elif BLOCK_S > 1:
+            s_off = tl.arange(0, BLOCK_S)
+            max_lse_f = tl.full((), -float("inf"), tl.float32)
+            for s_base in range(0, split_k, BLOCK_S):
+                s_idx = s_base + s_off
+                s_mask = s_idx < split_k
+                lse_blk = tl.load(
+                    lse_ptr + (bh_eff * split_k + s_idx) * M_pad + m,
+                    mask=s_mask,
+                    other=-float("inf"),
+                )
+                max_lse_f = tl.maximum(max_lse_f, tl.max(lse_blk, axis=0))
+            has_f = max_lse_f > -float("inf")
+            safe_mf = tl.where(has_f, max_lse_f, 0.0)
+            acc_f_rot = tl.zeros((D,), dtype=tl.float32)
+            den_f = tl.zeros((), dtype=tl.float32)
+            for s_base in range(0, split_k, BLOCK_S):
+                s_idx = s_base + s_off
+                s_mask = s_idx < split_k
+                lse_blk = tl.load(
+                    lse_ptr + (bh_eff * split_k + s_idx) * M_pad + m,
+                    mask=s_mask,
+                    other=-float("inf"),
+                )
+                w_blk = tl.where(
+                    s_mask & (lse_blk > -float("inf")), tl.math.exp2(lse_blk - safe_mf), 0.0
+                )
+                den_f += tl.sum(w_blk, axis=0)
+                o_blk = tl.load(
+                    out_rot_ptr
+                    + ((bh_eff * split_k + s_idx[:, None]) * M_pad + m) * D
+                    + d[None, :],
+                    mask=s_mask[:, None],
+                    other=0.0,
+                )
+                acc_f_rot += tl.sum(o_blk * w_blk[:, None], axis=0)
+            inv_f = tl.where(den_f > 0.0, 1.0 / tl.maximum(den_f, 1e-30), 0.0)
+            acc_f_rot = acc_f_rot * inv_f
+            lse_f = tl.where(
+                den_f > 0.0, max_lse_f + tl.math.log2(tl.maximum(den_f, 1e-30)), -float("inf")
+            )
         else:
             max_lse_f = -float("inf")
             for s in range(split_k):
@@ -488,3 +574,142 @@ def _split_kv_reduce_unrotate_kernel(
     tl.store(final_out_ptr + pid * D + d, out_final.to(final_out_ptr.dtype.element_ty))
     lse_ln = tl.where(lse_final_log2 > -float("inf"), lse_final_log2 * LN2, -float("inf"))
     tl.store(final_lse_ptr + pid, lse_ln)
+
+
+@triton.jit
+def _v1_traceback_scatter_paged_kernel(
+    x_rot_t_ptr,  # [cdiv(total_tokens, 64), D, 64] fp16 (RMS-normalized 64-tok groups)
+    x_rms_ptr,  # [total_tokens] fp32 (per-token rotated RMS scale)
+    bp_ptr,  # slice-local BP
+    end_j_ptr,  # [total_tokens] uint16
+    page_ids_ptr,  # [num_new_pages] int32
+    bs_out_ptr,  # [num_pool_pages, kv_heads, PAGE_TOK, WPB] uint32 (strided dim 0)
+    seed_out_ptr,  # [num_pool_pages, kv_heads, PAGE_TOK] uint16 (strided dim 0)
+    scale_out_ptr,  # [num_pool_pages, kv_heads, PAGE_TOK] fp32 (strided dim 0)
+    bs_s0,
+    sd_s0,
+    sc_s0,
+    grp_offset,
+    cur_ctas,
+    total_tokens,
+    num_pool_pages,
+    kv_heads,
+    PAGE_TOK: tl.constexpr,
+    T: tl.constexpr,
+    L: tl.constexpr,
+    K: tl.constexpr,
+    CAP: tl.constexpr,
+    WPB: tl.constexpr,
+    INV_SCALE: tl.constexpr,
+    IS_VALUE: tl.constexpr,
+    IS_NVIDIA: tl.constexpr = False,
+):
+    """64-thread coalesced traceback scattering directly into token-major paged pool slots."""
+    local_grp = tl.program_id(0).to(tl.int64)
+    global_grp = local_grp + grp_offset
+    lane = tl.arange(0, 64)
+    lane64 = lane.to(tl.int64)
+
+    local_tok = local_grp * 64 + lane64
+    global_tok = global_grp * 64 + lane64
+    in_bounds = (global_tok < total_tokens) & ((local_tok >> 3) < cur_ctas)
+    safe_global_tok = tl.where(in_bounds, global_tok, 0)
+    safe_local_cta = tl.where(in_bounds, local_tok >> 3, 0)
+
+    page_local = safe_global_tok // (kv_heads * PAGE_TOK)
+    rem = safe_global_tok % (kv_heads * PAGE_TOK)
+    h_kv = rem // PAGE_TOK
+    tok_in_page = rem % PAGE_TOK
+
+    dst_page = tl.load(page_ids_ptr + page_local, mask=in_bounds, other=-1).to(tl.int32)
+    valid = in_bounds & (dst_page >= 0) & (dst_page < num_pool_pages)
+    if tl.sum(valid.to(tl.int32), axis=0) == 0:
+        return
+    dst_page64 = tl.where(valid, dst_page, 0).to(tl.int64)
+
+    sub = (lane & 7).to(tl.int32)
+    j = tl.load(end_j_ptr + safe_global_tok, mask=valid, other=0).to(tl.int32)
+
+    M: tl.constexpr = L - K
+    BP_MODE: tl.constexpr = 0 if K == 2 else (1 if K <= 4 else 2)
+    K_MASK: tl.constexpr = (1 << K) - 1
+    bp_step_stride: tl.constexpr = CAP * (2 if BP_MODE == 2 else 1)
+    bp_cta_base = safe_local_cta * (T * bp_step_stride)
+    sub_shift2 = (sub * 2).to(tl.uint32)
+    sub_shift4 = (sub * 4).to(tl.uint32)
+    sub_word = (sub >> 2).to(tl.int64)
+    sub_shift8 = ((sub & 3) * 8).to(tl.uint32)
+
+    x_grp_base = global_grp * (T * 64) + lane64
+    bs_tok_base = dst_page64 * bs_s0 + h_kv * (PAGE_TOK * WPB) + tok_in_page * WPB
+
+    word_acc = tl.zeros((64,), dtype=tl.uint32)
+    xq = tl.zeros((64,), dtype=tl.float32)
+    qq = tl.zeros((64,), dtype=tl.float32)
+    bit_pos = 0
+    word_idx = 0
+
+    for elem in range(T):
+        t_fwd = T - 1 - elem
+        if BP_MODE == 0:
+            bp_w = tl.load(bp_ptr + bp_cta_base + t_fwd * CAP + j.to(tl.int64)).to(tl.uint32)
+            a = ((bp_w >> sub_shift2) & 0x3).to(tl.int32)
+        elif BP_MODE == 1:
+            bp_w = tl.load(bp_ptr + bp_cta_base + t_fwd * CAP + j.to(tl.int64))
+            a = ((bp_w >> sub_shift4) & 0xF).to(tl.int32)
+        else:
+            bp_w = tl.load(bp_ptr + bp_cta_base + (t_fwd * CAP + j.to(tl.int64)) * 2 + sub_word)
+            a = ((bp_w >> sub_shift8) & 0xFF).to(tl.int32)
+
+        st = (a << M) | j
+        h0 = st.to(tl.uint32) * 0x009E3779
+        if IS_NVIDIA:
+            q_num = tl.inline_asm_elementwise(
+                "dp4a.s32.u32 $0, 0x3f3f3f3f, $1, -32002;",
+                "=r,r",
+                [h0],
+                dtype=tl.int32,
+                is_pure=True,
+                pack=1,
+            )
+            q_int = q_num >> 8
+        else:
+            bsum = tl.inline_asm_elementwise(
+                "v_sad_u8 $0, $1, 0, 0;",
+                "=v,v",
+                [h0],
+                dtype=tl.uint32,
+                is_pure=True,
+                pack=1,
+            )
+            q_int = ((bsum.to(tl.int32) - 510) * 63 + 128) >> 8
+        q_val = q_int.to(tl.float32) * INV_SCALE
+
+        x_val = tl.load(x_rot_t_ptr + x_grp_base + elem * 64, mask=in_bounds, other=0.0).to(
+            tl.float32
+        )
+        xq += x_val * q_val
+        qq += q_val * q_val
+
+        sym = (st & K_MASK).to(tl.uint32)
+        word_acc = word_acc | (sym << bit_pos)
+        next_bp = bit_pos + K
+        if next_bp >= 32:
+            tl.store(bs_out_ptr + bs_tok_base + word_idx, word_acc, mask=valid)
+            word_idx += 1
+            rem_b = next_bp - 32
+            word_acc = sym >> (K - rem_b) if rem_b > 0 else tl.zeros((64,), dtype=tl.uint32)
+            bit_pos = rem_b
+        else:
+            bit_pos = next_bp
+
+        j = st >> K
+
+    sd_off = dst_page64 * sd_s0 + h_kv * PAGE_TOK + tok_in_page
+    sc_off = dst_page64 * sc_s0 + h_kv * PAGE_TOK + tok_in_page
+    tl.store(seed_out_ptr + sd_off, j.to(tl.uint16), mask=valid)
+    rms = tl.load(x_rms_ptr + safe_global_tok, mask=valid, other=0.0)
+    scale_eff = ((xq / tl.maximum(qq, 1e-8)) * INV_SCALE) * rms
+    if IS_VALUE:
+        scale_eff = tl.maximum(scale_eff, 0.0)
+    tl.store(scale_out_ptr + sc_off, scale_eff, mask=valid)

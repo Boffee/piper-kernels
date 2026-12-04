@@ -1,0 +1,23 @@
+"""NVIDIA SM8x/SM12x Gluon backend for paged and 4-token sparse Trellis KV caches.
+
+Module map:
+- ``policy.py``: target eligibility, Viterbi/decode schedules, and wave-aligned Split-KV sizing.
+- ``isa.py``: PTX inline-asm wrappers (tensor-core MMAs, cache-streaming burst loads, shuffles).
+- ``encoder.py``: native ``f16x2`` Viterbi forward kernel and encoder plan builder.
+- ``attention_helpers.py``: shared Gluon device helpers (token resolution, windows, softmax, PV).
+- ``decode_kernel.py``: MODE 0 (low-M decode) Split-N / Split-D Gluon attention kernel.
+- ``prefill_kernel.py``: MODE 1 (cooperative prefill / MTP) Gluon attention kernel.
+- ``attention.py``: NVIDIA attention plan builder and frozen-kernel launch hook.
+"""
+
+from . import attention, encoder, policy
+from .attention import plan_attention_nvidia
+from .encoder import plan_encoder_nvidia
+
+__all__ = [
+    "attention",
+    "encoder",
+    "plan_attention_nvidia",
+    "plan_encoder_nvidia",
+    "policy",
+]

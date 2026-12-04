@@ -13,16 +13,10 @@ from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
 from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_options
-from piper_kernels._triton.runtime import device_context
 from piper_kernels.attention._kernels.piper._amd._wmma import int8_wmma, uint8_int8_wmma
 
-from .._overlap import _SymInt
-from .._pool import TRELLIS_KV_SPARSE_BLOCK_TOKENS, TRELLIS_KV_STATE_BITS
-from ..triton import (
-    _live_tail_attn_kernel,
-    _prep_query_int8_kernel,
-    _split_kv_reduce_unrotate_kernel,
-)
+from .._pool import TRELLIS_KV_STATE_BITS
+from ..driver import AttentionPlan
 
 _ID_SHARED = gl.constexpr(gl.SwizzledSharedLayout(1, 1, 1, [0]))
 
@@ -1568,318 +1562,45 @@ def _select_mode_and_block_m(m_real: int) -> tuple[int, int]:
     return 1, 128
 
 
-def _resolve_decode_windows(
-    *,
-    has_tail: bool,
-    is_causal: bool,
-    window_left: _SymInt,
-    window_right: _SymInt,
-) -> tuple[int, int, int, int]:
-    """Return ``(frozen_left, frozen_right, tail_left, tail_right)`` (``-1`` = unbounded)."""
-    wl = int(window_left)
-    wr = int(window_right)
-    if wl >= 0 or wr >= 0:
-        eff_wr = 0 if is_causal else wr
-        return wl, eff_wr, wl, eff_wr
-    if is_causal and has_tail:
-        return -1, -1, -1, 0
-    return -1, -1, -1, -1
+def _select_rdna4_split_k(base_ctas: int, total_tiles: int, bytes_per_split: int) -> int:
+    target_ctas = 128
+    mem_cap_splits = max(1, (64 * 1024 * 1024) // max(1, bytes_per_split))
+    if base_ctas >= target_ctas // 2:
+        return 1
+    max_splits = min(total_tiles, 32, mem_cap_splits)
+    return min(max(1, max_splits), max(1, triton.cdiv(target_ctas, base_ctas)))
 
 
-def run_trellis_kv_attention_rdna4(
-    query: torch.Tensor,
-    key_bitstreams: torch.Tensor,
-    key_seeds: torch.Tensor,
-    key_scale: torch.Tensor,
-    value_bitstreams: torch.Tensor,
-    value_seeds: torch.Tensor,
-    value_scale: torch.Tensor,
-    page_table: torch.Tensor | None,
-    num_pages: torch.Tensor | None,
-    *,
-    block_indices: torch.Tensor | None,
-    num_blocks: torch.Tensor | None,
-    tail_key: torch.Tensor | None,
-    tail_value: torch.Tensor | None,
-    tail_len: torch.Tensor | None,
-    sinks: torch.Tensor | None,
-    scale: float,
-    is_causal: bool,
-    active_pages_hint: _SymInt,
-    window_left: _SymInt,
-    window_right: _SymInt,
-    key_bpw: int,
-    value_bpw: int,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Execute RDNA4 Trellis V=1 L=11 uncentered paged / 4-token sparse decode + live tail."""
-    batch, q_heads, seq_q, head_dim = query.shape
-    num_pool_pages, kv_heads, page_tokens, _ = key_bitstreams.shape
-    dev = query.device
+def _reduce_config_rdna4(_has_frozen: bool, _eff_split_k: int) -> tuple[int, int]:
+    return 1, 1
 
-    final_out = torch.empty((batch, q_heads, seq_q, head_dim), dtype=query.dtype, device=dev)
-    final_lse = torch.empty((batch, q_heads, seq_q), dtype=torch.float32, device=dev)
-    if batch == 0:
-        return final_out, final_lse
 
-    is_sparse = block_indices is not None
-    sparse_per_head = bool(is_sparse and block_indices is not None and block_indices.ndim == 3)
-    max_pages = int(page_table.shape[1]) if page_table is not None else num_pool_pages
-    max_blocks = int(block_indices.shape[-1]) if block_indices is not None else 0
-    tail_cap = int(tail_key.shape[2]) if tail_key is not None else 0
-
-    has_frozen = (num_pool_pages > 0) and (max_pages > 0) and (not is_sparse or max_blocks > 0)
-    has_tail = (
-        tail_key is not None and tail_value is not None and tail_len is not None and tail_cap > 0
+def plan_attention_rdna4(
+    _device: torch.device,
+    head_dim: int,
+    m_real: int,
+) -> AttentionPlan:
+    """Build the RDNA4 attention plan for ``driver.run_trellis_kv_attention_driver``."""
+    mode, block_m = _select_mode_and_block_m(m_real)
+    num_warps = 4 if mode == 0 else (block_m // 16)
+    return AttentionPlan(
+        block_m=block_m,
+        tile_tokens=64,
+        select_split_k=_select_rdna4_split_k,
+        tail_block_m=16 if m_real <= 16 else (32 if m_real <= 32 else 64),
+        tail_block_n=32 if head_dim == 256 else 64,
+        tail_target_ctas=128,
+        tail_num_warps=4,
+        tail_num_stages=None,
+        reduce_config=_reduce_config_rdna4,
+        frozen_kernel=_trellis_paged_attn_rdna4_kernel,
+        frozen_kwargs={
+            "MODE": mode,
+            "L_BITS": TRELLIS_KV_STATE_BITS,
+            "num_warps": num_warps,
+            **lds_only_fence_options(True),
+        },
     )
-    has_sinks = sinks is not None
 
-    if not has_frozen and not has_tail:
-        final_out.zero_()
-        if sinks is not None:
-            final_lse.copy_(
-                sinks.to(torch.float32).view(1, q_heads, 1).expand(batch, q_heads, seq_q)
-            )
-        else:
-            final_lse.fill_(-float("inf"))
-        return final_out, final_lse
 
-    frozen_left, frozen_right, tail_left, tail_right = _resolve_decode_windows(
-        has_tail=has_tail,
-        is_causal=is_causal,
-        window_left=window_left,
-        window_right=window_right,
-    )
-    gqa = q_heads // kv_heads
-    pack_gqa = seq_q < 64
-    h_eff = kv_heads if pack_gqa else q_heads
-    m_real = (gqa * seq_q) if pack_gqa else seq_q
-
-    m_pad = 1
-    eff_split_k = 1
-    out_rot = final_out
-    lse = final_lse
-
-    with device_context(dev):
-        if has_frozen:
-            mode, block_m = _select_mode_and_block_m(m_real)
-            num_warps = 4 if mode == 0 else (block_m // 16)
-            m_pad = triton.cdiv(m_real, block_m) * block_m
-            m_blocks = m_pad // block_m
-
-            if is_sparse:
-                hint_blks = (
-                    max_blocks
-                    if active_pages_hint <= 0
-                    else min(
-                        max_blocks,
-                        int(active_pages_hint) * (page_tokens // TRELLIS_KV_SPARSE_BLOCK_TOKENS),
-                    )
-                )
-                total_tiles = max(1, triton.cdiv(hint_blks, 16))
-            else:
-                hint_pages = (
-                    max_pages if active_pages_hint <= 0 else min(max_pages, int(active_pages_hint))
-                )
-                if frozen_left >= 0:
-                    hint_pages = min(
-                        hint_pages,
-                        triton.cdiv(seq_q + frozen_left, page_tokens),
-                    )
-                total_tiles = max(1, triton.cdiv(max(1, hint_pages) * page_tokens, 64))
-
-            base_ctas = batch * h_eff * m_blocks
-            target_ctas = 128
-            bytes_per_split = batch * h_eff * m_pad * head_dim * 4
-            mem_cap_splits = max(1, (64 * 1024 * 1024) // max(1, bytes_per_split))
-            if base_ctas >= target_ctas // 2:
-                eff_split_k = 1
-            else:
-                max_splits = min(total_tiles, 32, mem_cap_splits)
-                eff_split_k = min(max(1, max_splits), max(1, triton.cdiv(target_ctas, base_ctas)))
-
-            q_int8 = torch.empty((batch, h_eff, m_pad, head_dim), dtype=torch.int8, device=dev)
-            q_scale = torch.empty((batch, h_eff, m_pad), dtype=torch.float32, device=dev)
-            out_rot = torch.empty(
-                (batch, h_eff, eff_split_k, m_pad, head_dim), dtype=torch.float32, device=dev
-            )
-            lse = torch.empty((batch, h_eff, eff_split_k, m_pad), dtype=torch.float32, device=dev)
-
-            _prep_query_int8_kernel[(batch * h_eff * m_pad,)](
-                query,
-                q_int8,
-                q_scale,
-                0 if batch <= 1 else query.stride(0),
-                0 if q_heads <= 1 else query.stride(1),
-                0 if seq_q <= 1 else query.stride(2),
-                q_heads,
-                kv_heads,
-                seq_q,
-                m_pad,
-                scale,
-                GQA=gqa,
-                PACK_GQA=pack_gqa,
-                D=head_dim,
-                num_warps=1,
-            )
-
-            dummy_i32 = num_blocks if is_sparse else num_pages
-            assert dummy_i32 is not None
-            has_page_table = page_table is not None
-            pt_arg = page_table if page_table is not None else dummy_i32
-            np_arg = num_pages if num_pages is not None else dummy_i32
-            pt_sb = 0 if (page_table is None or batch <= 1) else page_table.stride(0)
-            pt_sp = 0 if (page_table is None or max_pages <= 1) else page_table.stride(1)
-            bt_arg = block_indices if block_indices is not None else dummy_i32
-            nb_arg = num_blocks if num_blocks is not None else dummy_i32
-            bt_s0 = 0 if (block_indices is None or batch <= 1) else block_indices.stride(0)
-            bt_s1 = (
-                0
-                if (block_indices is None or not sparse_per_head or kv_heads <= 1)
-                else block_indices.stride(1)
-            )
-            tail_len_arg = tail_len if tail_len is not None else dummy_i32
-            has_tail_len = tail_len is not None and tail_cap > 0
-
-            _trellis_paged_attn_rdna4_kernel[(m_blocks, batch * h_eff, eff_split_k)](
-                q_int8,
-                q_scale,
-                key_bitstreams,
-                key_seeds,
-                key_scale,
-                value_bitstreams,
-                value_seeds,
-                value_scale,
-                pt_arg,
-                np_arg,
-                bt_arg,
-                nb_arg,
-                tail_len_arg,
-                out_rot,
-                lse,
-                0 if num_pool_pages <= 1 else key_bitstreams.stride(0),
-                0 if num_pool_pages <= 1 else key_seeds.stride(0),
-                0 if num_pool_pages <= 1 else key_scale.stride(0),
-                0 if num_pool_pages <= 1 else value_bitstreams.stride(0),
-                0 if num_pool_pages <= 1 else value_seeds.stride(0),
-                0 if num_pool_pages <= 1 else value_scale.stride(0),
-                pt_sb,
-                pt_sp,
-                bt_s0,
-                bt_s1,
-                seq_q,
-                m_pad,
-                num_pool_pages,
-                max_pages,
-                max_blocks,
-                tail_cap,
-                frozen_left,
-                frozen_right,
-                eff_split_k,
-                h_eff,
-                GQA=gqa,
-                PACK_GQA=pack_gqa,
-                HAS_PAGE_TABLE=has_page_table,
-                IS_SPARSE_BLK4=is_sparse,
-                SPARSE_PER_HEAD=sparse_per_head,
-                HAS_WIN_LEFT=(not is_sparse) and (frozen_left >= 0),
-                HAS_WIN_RIGHT=(not is_sparse) and (frozen_right >= 0),
-                HAS_TAIL_LEN=has_tail_len,
-                MODE=mode,
-                BLOCK_M=block_m,
-                HEAD_DIM=head_dim,
-                PAGE_TOK=page_tokens,
-                K_BPW=key_bpw,
-                V_BPW=value_bpw,
-                L_BITS=TRELLIS_KV_STATE_BITS,
-                num_warps=num_warps,
-                **lds_only_fence_options(True),
-            )
-
-        m_pad_tail = 1
-        tail_split_k = 1
-        tail_out = final_out
-        tail_lse = final_lse
-
-        if has_tail:
-            assert tail_key is not None
-            assert tail_value is not None
-            assert tail_len is not None
-            block_m_t = 16 if m_real <= 16 else (32 if m_real <= 32 else 64)
-            block_n_t = 32 if head_dim == 256 else 64
-            m_pad_tail = triton.cdiv(m_real, block_m_t) * block_m_t
-            m_blocks_t = m_pad_tail // block_m_t
-            tail_tiles = triton.cdiv(tail_cap, block_n_t)
-            base_ctas_t = batch * h_eff * m_blocks_t
-            tail_split_k = min(
-                max(1, tail_tiles),
-                16,
-                max(1, triton.cdiv(128, max(1, base_ctas_t))),
-            )
-            tail_out = torch.empty(
-                (batch, h_eff, tail_split_k, m_pad_tail, head_dim), dtype=torch.float32, device=dev
-            )
-            tail_lse = torch.empty(
-                (batch, h_eff, tail_split_k, m_pad_tail), dtype=torch.float32, device=dev
-            )
-            _live_tail_attn_kernel[(m_blocks_t, batch * h_eff, tail_split_k)](
-                query,
-                tail_key,
-                tail_value,
-                tail_len,
-                tail_out,
-                tail_lse,
-                0 if batch <= 1 else query.stride(0),
-                0 if q_heads <= 1 else query.stride(1),
-                0 if seq_q <= 1 else query.stride(2),
-                0 if batch <= 1 else tail_key.stride(0),
-                0 if kv_heads <= 1 else tail_key.stride(1),
-                0 if tail_cap <= 1 else tail_key.stride(2),
-                0 if batch <= 1 else tail_value.stride(0),
-                0 if kv_heads <= 1 else tail_value.stride(1),
-                0 if tail_cap <= 1 else tail_value.stride(2),
-                seq_q,
-                tail_cap,
-                m_pad_tail,
-                tail_split_k,
-                h_eff,
-                scale,
-                tail_left,
-                tail_right,
-                GQA=gqa,
-                PACK_GQA=pack_gqa,
-                HAS_LEFT=tail_left >= 0,
-                HAS_RIGHT=tail_right >= 0,
-                BLOCK_M=block_m_t,
-                BLOCK_N=block_n_t,
-                D=head_dim,
-                num_warps=4,
-            )
-
-        sinks_arg = sinks if sinks is not None else final_lse
-        sinks_stride = 0 if (sinks is None or q_heads <= 1) else sinks.stride(0)
-        _split_kv_reduce_unrotate_kernel[(batch * q_heads * seq_q,)](
-            out_rot,
-            lse,
-            tail_out,
-            tail_lse,
-            sinks_arg,
-            final_out,
-            final_lse,
-            sinks_stride,
-            q_heads,
-            kv_heads,
-            seq_q,
-            m_pad,
-            eff_split_k,
-            m_pad_tail,
-            tail_split_k,
-            GQA=gqa,
-            PACK_GQA=pack_gqa,
-            D=head_dim,
-            HAS_FROZEN=has_frozen,
-            HAS_TAIL=has_tail,
-            HAS_SINKS=has_sinks,
-            num_warps=1,
-        )
-
-    return final_out, final_lse
+__all__ = ["_trellis_paged_attn_rdna4_kernel", "plan_attention_rdna4"]

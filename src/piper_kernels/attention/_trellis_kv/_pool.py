@@ -378,6 +378,22 @@ def supports_rdna4_trellis_kv(device: torch.device) -> bool:
     return target.is_hip_architecture(*GFX120X_ARCHITECTURES)
 
 
+def supports_nvidia_trellis_kv(device: torch.device) -> bool:
+    """Return True when ``device`` is a supported NVIDIA SM8x/SM12x GPU."""
+    if device.type != "cuda":
+        return False
+    if not runtime.supports_device(device):
+        return False
+    from ._nvidia.policy import supports_target as _supports_nvidia_target  # noqa: PLC0415
+
+    return _supports_nvidia_target(AcceleratorTarget.from_device(device))
+
+
+def supports_trellis_kv(device: torch.device) -> bool:
+    """Return True when ``device`` supports native Trellis KV compute kernels."""
+    return supports_nvidia_trellis_kv(device) or supports_rdna4_trellis_kv(device)
+
+
 def _validate_rate_and_dims(
     head_dim: _SymInt,
     page_tokens: _SymInt,
@@ -760,6 +776,8 @@ __all__ = [
     "TRELLIS_KV_SUPPORTED_HEAD_DIMS",
     "TRELLIS_KV_SUPPORTED_PAGE_TOKENS",
     "TrellisKVPagePool",
+    "supports_nvidia_trellis_kv",
     "supports_rdna4_trellis_kv",
+    "supports_trellis_kv",
     "trellis_kv_storage_specs",
 ]

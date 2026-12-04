@@ -1,0 +1,186 @@
+"""NVIDIA SM8x/SM12x execution policies for Trellis V=1 L=11 KV freeze and decode.
+
+Kept Triton-free so schedule selection can be inspected and unit-tested without
+importing Triton. Shared host orchestration and portable Triton helpers live in
+``_trellis_kv/triton.py``; Gluon GPU kernels live in ``encoder.py`` and
+``attention.py``.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+from piper_kernels._triton.targets import AcceleratorTarget
+
+from .._pool import TRELLIS_KV_STATE_BITS
+
+
+@dataclass(frozen=True, slots=True)
+class TrellisKVEncoderSchedule:
+    """Resolved NVIDIA SM80+ launch schedule for V=1 L=11 Viterbi KV encoding."""
+
+    threads: int
+    states_per_thread: int
+    use_shfl: bool
+    l2_budget_mb: int
+    rht_num_warps: int = 4
+    traceback_num_warps: int = 2
+
+
+@dataclass(frozen=True, slots=True)
+class TrellisKVDecodeSchedule:
+    """Resolved NVIDIA SM80+ launch schedule for paged / 4-token sparse Trellis decode."""
+
+    mode: int
+    block_m: int
+    num_warps: int
+    tile_tokens: int
+    target_ctas_per_sm: int
+    max_splits: int
+    tail_block_m: int
+    tail_block_n: int
+    tail_num_warps: int
+    tail_num_stages: int
+    maxnreg: int | None = None
+
+
+def supports_target(target: AcceleratorTarget) -> bool:
+    """Return whether ``target`` supports native NVIDIA SM8x/SM12x Trellis KV kernels."""
+    return target.supports_uint8_int8_mma
+
+
+def _encoder_l2_budget_mb(target: AcceleratorTarget) -> int:
+    """Choose backpointer L2-slice budget (MiB) by NVIDIA architecture family."""
+    if target.is_sm12x:
+        return 64
+    if target.is_cuda_capability(8, 9):
+        return 32
+    if target.is_cuda_capability(8, 0):
+        return 24
+    # SM86 (e.g., RTX 3090, 6 MiB L2) and conservative fallback for other SM8x parts.
+    return 4
+
+
+def select_encoder_schedule(target: AcceleratorTarget, *, bpw: int) -> TrellisKVEncoderSchedule:
+    """Resolve NVIDIA SM80+ Viterbi encoder geometry and L2 backpointer budget."""
+    m_bits = TRELLIS_KV_STATE_BITS - bpw
+    cap = 1 << m_bits
+    threads = min(max(32, cap), 256)
+    return TrellisKVEncoderSchedule(
+        threads=threads,
+        states_per_thread=cap // threads,
+        use_shfl=(m_bits < bpw) and (cap == 32),
+        l2_budget_mb=_encoder_l2_budget_mb(target),
+    )
+
+
+def select_decode_schedule(
+    target: AcceleratorTarget,
+    *,
+    head_dim: int,
+    m_real: int,
+) -> TrellisKVDecodeSchedule:
+    """Resolve NVIDIA SM80+ decode mode, tiling, occupancy, and live-tail staging.
+
+    At ``head_dim == 256``, warps are paired along ``D`` (Split-D: 128 dims per warp) so
+    every warp keeps only 64 FP32 accumulators in the register file (zero spills across
+    SM80/SM89/SM120). ``target_ctas_per_sm`` reflects the hardware register/SMEM residency
+    tier so ``select_split_k`` fills one resident wave without tail-wave quantization.
+    """
+    if m_real <= 16:
+        tail_bm, tail_bn, tail_nw, tail_stg = 16, 32, 4, 2
+        # MODE 0: 2 warps, 8 KB SMEM.
+        # - SM12x: <= 168 regs -> 6 resident CTAs/SM (12 warps/SM, zero spills) to saturate GDDR7.
+        # - SM8x:  <= 255 regs -> 4 resident CTAs/SM (8 warps/SM, zero spills on SM80/SM86/SM89).
+        # Split-N (64 tok/tile) at D=128; Split-D (32 tok/tile, 128 dims/warp) at D=256.
+        ctas_per_sm = 6 if target.is_sm12x else 4
+        maxnreg = 168 if target.is_sm12x else 255
+        return TrellisKVDecodeSchedule(
+            mode=0,
+            block_m=16,
+            num_warps=2,
+            tile_tokens=32 if head_dim == 256 else 64,
+            target_ctas_per_sm=ctas_per_sm,
+            max_splits=512,
+            tail_block_m=tail_bm,
+            tail_block_n=tail_bn,
+            tail_num_warps=tail_nw,
+            tail_num_stages=tail_stg,
+            maxnreg=maxnreg,
+        )
+    if head_dim == 256:
+        tail_bm, tail_bn, tail_nw, tail_stg = 32, 32, 4, 2
+        # MODE 1 Split-D: 4 M-warps (64 query rows) x 2 D-halves = 8 warps (~183 regs -> 1 CTA/SM).
+        return TrellisKVDecodeSchedule(
+            mode=1,
+            block_m=64,
+            num_warps=8,
+            tile_tokens=32,
+            target_ctas_per_sm=1,
+            max_splits=256,
+            tail_block_m=tail_bm,
+            tail_block_n=tail_bn,
+            tail_num_warps=tail_nw,
+            tail_num_stages=tail_stg,
+        )
+    tail_bm, tail_bn, tail_nw, tail_stg = 64, 64, 8, 2
+    if m_real <= 64:
+        # MODE 1 D=128 bm=64: 4 warps (175..215 regs, 16 KB SMEM -> 2 resident CTAs/SM).
+        # Pin maxnreg=255 so ptxas stays in the 2-CTA/SM tier without spilling on SM80/SM120.
+        return TrellisKVDecodeSchedule(
+            mode=1,
+            block_m=64,
+            num_warps=4,
+            tile_tokens=32,
+            target_ctas_per_sm=2,
+            max_splits=256,
+            tail_block_m=tail_bm,
+            tail_block_n=tail_bn,
+            tail_num_warps=tail_nw,
+            tail_num_stages=tail_stg,
+            maxnreg=255,
+        )
+    # MODE 1 D=128 bm=128: 8 warps (~190 regs, 32 KB SMEM -> 1 resident CTA/SM).
+    return TrellisKVDecodeSchedule(
+        mode=1,
+        block_m=128,
+        num_warps=8,
+        tile_tokens=64,
+        target_ctas_per_sm=1,
+        max_splits=256,
+        tail_block_m=tail_bm,
+        tail_block_n=tail_bn,
+        tail_num_warps=tail_nw,
+        tail_num_stages=tail_stg,
+    )
+
+
+def select_split_k(
+    *,
+    base_ctas: int,
+    total_tiles: int,
+    num_sms: int,
+    bytes_per_split: int,
+    schedule: TrellisKVDecodeSchedule,
+) -> int:
+    """Compute wave-aligned Split-KV count bounded by SM residency and 64 MiB workspace."""
+    target_ctas = max(1, num_sms * schedule.target_ctas_per_sm)
+    mem_cap_splits = max(1, (64 * 1024 * 1024) // max(1, bytes_per_split))
+    if base_ctas <= 0 or total_tiles <= 1 or base_ctas >= target_ctas:
+        return 1
+    max_splits = min(total_tiles, schedule.max_splits, mem_cap_splits)
+    # Floor division aligns total CTAs to one full resident wave (avoiding tail-wave cliffs).
+    desired = min(max(1, max_splits), max(1, target_ctas // base_ctas))
+    # Trim empty trailing splits that result from ceil(total_tiles / desired).
+    tiles_per_split = (total_tiles + desired - 1) // desired
+    return max(1, (total_tiles + tiles_per_split - 1) // tiles_per_split)
+
+
+__all__ = [
+    "TrellisKVDecodeSchedule",
+    "TrellisKVEncoderSchedule",
+    "select_decode_schedule",
+    "select_encoder_schedule",
+    "select_split_k",
+    "supports_target",
+]

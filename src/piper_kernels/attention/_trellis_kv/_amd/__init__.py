@@ -1,11 +1,19 @@
-"""AMD RDNA4 (gfx1200/gfx1201) Trellis V=1 L=11 uncentered paged & sparse KV kernels."""
+"""AMD RDNA4 (gfx1200/gfx1201) Trellis V=1 L=11 uncentered paged & sparse KV backend.
+
+Module map:
+- ``encoder.py``: RDNA4 Viterbi forward Gluon kernel and encoder plan builder.
+- ``attention.py``: RDNA4 paged/sparse Gluon attention kernel and attention plan builder.
+"""
 
 from __future__ import annotations
 
-from .attention import run_trellis_kv_attention_rdna4
-from .encoder import freeze_trellis_kv_pages_rdna4
+from . import attention, encoder
+from .attention import plan_attention_rdna4
+from .encoder import plan_encoder_rdna4
 
 __all__ = [
-    "freeze_trellis_kv_pages_rdna4",
-    "run_trellis_kv_attention_rdna4",
+    "attention",
+    "encoder",
+    "plan_attention_rdna4",
+    "plan_encoder_rdna4",
 ]

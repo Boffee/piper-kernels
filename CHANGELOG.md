@@ -41,11 +41,13 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
   dense paged and physical/logical 4-token sparse decode (`[B, K]` and `[B, Hkv, K]`),
   live BF16/FP16 tails, learned attention `sinks`, causal/sliding windows, natural-log
   `return_lse=True` / `merge_attention_lse`, `torch.compile(fullgraph=True, dynamic=True)`,
-  and CUDA/HIP Graph capture. Compute kernels currently target AMD RDNA4 (`gfx1200`/`gfx1201`)
-  and raise `ValueError` on CPU or unsupported GPUs before mutating storage (CPU staging,
-  `meta`, and CUDA `FakeTensorMode` tracing are supported; verified live on dual AMD Radeon
-  RX 9070 XT `gfx1201`, while live NVIDIA CUDA, non-RDNA4 AMD GPUs, and Windows remain
-  unexercised locally).
+  and CUDA/HIP Graph capture. Native Gluon compute kernels target NVIDIA SM8x/SM12x
+  (`sm80`/`sm86`/`sm89`/`sm120`/`sm121`) and AMD RDNA4 (`gfx1200`/`gfx1201`), raising
+  `ValueError` on CPU or unsupported GPUs before mutating storage (CPU staging, `meta`,
+  and CUDA `FakeTensorMode` tracing are supported; AMD RDNA4 verified live on dual RX 9070
+  XT `gfx1201` and NVIDIA verified live on RTX 5090 `sm120` reaching ~89%–94% of practical
+  GDDR7 streaming bandwidth at 4–6 bpw decode with offline zero-spill compilation across
+  SM80/SM89/SM120; live physical SM8x, non-RDNA4 AMD GPUs, and Windows remain unexercised).
 
 ### Changed
 

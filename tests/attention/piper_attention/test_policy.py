@@ -6,15 +6,15 @@ import pytest
 import torch
 
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.attention._piper._nvidia.policy import (
-    PiperAttentionExecutionPlan,
-    groups_qk_scales,
-    select_execution_plan,
-)
-from piper_kernels.attention._piper._nvidia.triton import (
-    _prepare_piper_attention,
-    default_execution_plan,
-)
+from piper_kernels.attention._piper._nvidia import policy as _piper_policy
+from piper_kernels.attention._piper._nvidia import triton as _piper_triton
+from piper_kernels.attention._trellis_kv._nvidia import policy as _trellis_kv_policy
+
+PiperAttentionExecutionPlan = _piper_policy.PiperAttentionExecutionPlan
+groups_qk_scales = _piper_policy.groups_qk_scales
+select_execution_plan = _piper_policy.select_execution_plan
+_prepare_piper_attention = _piper_triton._prepare_piper_attention
+default_execution_plan = _piper_triton.default_execution_plan
 
 _SM80 = AcceleratorTarget(backend="cuda", architecture="sm80")
 _SM89 = AcceleratorTarget(backend="cuda", architecture="sm89")
@@ -333,3 +333,111 @@ def test_execution_plan_rejects_invalid_launch_choices(
 ) -> None:
     with pytest.raises(ValueError, match=r"must be|requires"):
         replace(_select(_SM120), **changes)
+
+
+def test_trellis_kv_nvidia_target_support() -> None:
+    for arch in ("sm80", "sm86", "sm89", "sm120", "sm121"):
+        assert _trellis_kv_policy.supports_target(AcceleratorTarget("cuda", arch))
+    for target in (
+        AcceleratorTarget("cuda", "sm75"),
+        AcceleratorTarget("cuda", "sm90"),
+        AcceleratorTarget("cuda", "sm100"),
+        AcceleratorTarget("cpu", "cpu"),
+        AcceleratorTarget("hip", "gfx1201"),
+        AcceleratorTarget("hip", "gfx942"),
+    ):
+        assert not _trellis_kv_policy.supports_target(target)
+
+
+@pytest.mark.parametrize(
+    "target", [_SM80, AcceleratorTarget("cuda", "sm86"), _SM89, _SM120, _SM121]
+)
+@pytest.mark.parametrize("bpw", [2, 3, 4, 5, 6])
+def test_trellis_kv_nvidia_encoder_schedule_invariants(target: AcceleratorTarget, bpw: int) -> None:
+    sched = _trellis_kv_policy.select_encoder_schedule(target, bpw=bpw)
+    cap = 1 << (11 - bpw)
+    assert sched.threads % 32 == 0
+    assert 32 <= sched.threads <= 256
+    assert sched.threads * sched.states_per_thread == cap
+    assert sched.use_shfl is (bpw == 6)
+    assert sched.l2_budget_mb >= 4
+    # Higher-L2 NVIDIA families never receive a smaller Viterbi scratch budget.
+    sm86_mb = _trellis_kv_policy.select_encoder_schedule(
+        AcceleratorTarget("cuda", "sm86"), bpw=bpw
+    ).l2_budget_mb
+    sm80_mb = _trellis_kv_policy.select_encoder_schedule(_SM80, bpw=bpw).l2_budget_mb
+    sm89_mb = _trellis_kv_policy.select_encoder_schedule(_SM89, bpw=bpw).l2_budget_mb
+    sm120_mb = _trellis_kv_policy.select_encoder_schedule(_SM120, bpw=bpw).l2_budget_mb
+    assert 4 <= sm86_mb <= sm80_mb <= sm89_mb <= sm120_mb
+
+
+@pytest.mark.parametrize("target", [_SM80, _SM89, _SM120, _SM121])
+@pytest.mark.parametrize("head_dim", [128, 256])
+@pytest.mark.parametrize("m_real", [1, 8, 16, 17, 64, 65, 128])
+def test_trellis_kv_nvidia_decode_schedule_and_split_k_invariants(
+    target: AcceleratorTarget,
+    head_dim: int,
+    m_real: int,
+) -> None:
+    sched = _trellis_kv_policy.select_decode_schedule(target, head_dim=head_dim, m_real=m_real)
+    assert sched.block_m >= 16
+    assert (sched.block_m & (sched.block_m - 1)) == 0
+    assert sched.tile_tokens >= 32
+    assert sched.tile_tokens % 32 == 0
+    assert sched.target_ctas_per_sm >= 1
+    assert sched.maxnreg is None or 64 <= sched.maxnreg <= 255
+    if m_real <= 16:
+        assert sched.mode == 0
+        assert sched.num_warps in (2, 4)
+        if target.is_sm12x:
+            sm80_sched = _trellis_kv_policy.select_decode_schedule(
+                _SM80, head_dim=head_dim, m_real=m_real
+            )
+            assert sched.target_ctas_per_sm >= sm80_sched.target_ctas_per_sm
+    else:
+        assert sched.mode == 1
+        assert sched.block_m >= 32
+        assert sched.num_warps in (4, 8)
+    assert sched.tail_block_m in (16, 32, 64)
+    assert sched.tail_block_n in (32, 64)
+    assert sched.tail_num_warps in (4, 8)
+
+    # Wave alignment: total CTAs never exceed one resident wave (num_sms * target_ctas_per_sm),
+    # and trailing empty splits are trimmed.
+    num_sms = 170
+    for base_ctas, total_tiles in ((2, 2048), (8, 1024), (8, 64), (24, 512), (1024, 512)):
+        sk = _trellis_kv_policy.select_split_k(
+            base_ctas=base_ctas,
+            total_tiles=total_tiles,
+            num_sms=num_sms,
+            bytes_per_split=base_ctas * sched.block_m * head_dim * 4,
+            schedule=sched,
+        )
+        assert 1 <= sk <= min(total_tiles, sched.max_splits)
+        if base_ctas >= num_sms * sched.target_ctas_per_sm:
+            assert sk == 1
+        else:
+            assert base_ctas * sk <= num_sms * sched.target_ctas_per_sm
+            tiles_per_split = (total_tiles + sk - 1) // sk
+            assert (sk - 1) * tiles_per_split < total_tiles
+
+    # 64 MiB Split-KV workspace cap bounds split_k on large batches.
+    huge_split_bytes = 32 * 1024 * 1024
+    capped = _trellis_kv_policy.select_split_k(
+        base_ctas=2,
+        total_tiles=1024,
+        num_sms=170,
+        bytes_per_split=huge_split_bytes,
+        schedule=sched,
+    )
+    assert capped <= 2
+    assert (
+        _trellis_kv_policy.select_split_k(
+            base_ctas=8,
+            total_tiles=1,
+            num_sms=170,
+            bytes_per_split=4096,
+            schedule=sched,
+        )
+        == 1
+    )
