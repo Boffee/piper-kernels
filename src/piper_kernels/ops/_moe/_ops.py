@@ -21,11 +21,7 @@ from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.ops._linear._splitk import INT8_MAX_REDUCTION_WIDTH
 from piper_kernels.ops._linear.convrot.int8 import _backend as int8_backend
 from piper_kernels.weights._convrot._rotation import validate_group_size
-from piper_kernels.weights.trellis._layout import (
-    TrellisLayout,
-    stored_bytes_bounds,
-    validate_block_size,
-)
+from piper_kernels.weights.trellis._layout import validate_block_size
 
 from . import reference
 
@@ -45,8 +41,8 @@ _PREVALIDATED_STATE: ContextVar[
 @dataclass(frozen=True, slots=True)
 class _TrellisProjMeta:
     block_scales: torch.Tensor
-    row_offsets: torch.Tensor | None
-    slot_offsets: torch.Tensor | None
+    row_offsets: torch.Tensor
+    slot_offsets: torch.Tensor
     block_size: int
 
 
@@ -101,10 +97,14 @@ class _MoEWeightStorage:
         block_scales = self.down_block_scales if is_down else self.gate_up_block_scales
         if block_scales is None:
             return None
+        row_offsets = self.down_row_offsets if is_down else self.gate_up_row_offsets
+        slot_offsets = self.down_slot_offsets if is_down else self.gate_up_slot_offsets
+        assert row_offsets is not None
+        assert slot_offsets is not None
         return _TrellisProjMeta(
             block_scales=block_scales,
-            row_offsets=self.down_row_offsets if is_down else self.gate_up_row_offsets,
-            slot_offsets=self.down_slot_offsets if is_down else self.gate_up_slot_offsets,
+            row_offsets=row_offsets,
+            slot_offsets=slot_offsets,
             block_size=self.down_block_size if is_down else self.gate_up_block_size,
         )
 
@@ -272,9 +272,6 @@ def validate_named_weight_format(
     intermediate_size: int,
     accel: AcceleratorTarget | None = None,
     block_size: int | None = None,
-    variable_rows: bool = False,
-    has_slot_offsets: bool = False,
-    bytes_per_block: int | None = None,
 ) -> None:
     """Validate named MoE format constraints shared by ``from_hp`` and offline compilation."""
     if weight_format not in _SUPPORTED_WEIGHT_FORMATS:
@@ -285,8 +282,6 @@ def validate_named_weight_format(
             raise ValueError(f"Unquantized MoE requires group_size=0, got {group_size}")
         if hidden_size <= 0 or intermediate_size <= 0:
             raise ValueError("MoE hidden_size and intermediate_size must be positive")
-        if variable_rows or has_slot_offsets or bytes_per_block is not None:
-            raise ValueError("Trellis layout options apply only to convrot_trellis")
         return
 
     label = "ConvRot INT8 MoE" if weight_format == "convrot_int8" else "ConvRot Trellis MoE"
@@ -301,19 +296,11 @@ def validate_named_weight_format(
         )
     _validate_convrot_widths(label, group_size, hidden_size, intermediate_size)
     if weight_format == "convrot_trellis" and block_size is not None:
-        if has_slot_offsets and not variable_rows:
-            raise ValueError("has_slot_offsets requires variable_rows=True")
         validate_block_size(block_size)
         if hidden_size % block_size or intermediate_size % block_size:
             raise ValueError(
                 f"ConvRot Trellis MoE dimensions must be divisible by block_size {block_size}"
             )
-        if bytes_per_block is not None:
-            if variable_rows:
-                raise ValueError(
-                    "bytes_per_block applies only to uniform (variable_rows=False) layouts"
-                )
-            TrellisLayout.from_storage(block_size, bytes_per_block)
 
 
 def _is_slot_contiguous(tensor: torch.Tensor) -> bool:
@@ -331,17 +318,6 @@ def _is_slot_contiguous(tensor: torch.Tensor) -> bool:
     if tensor.shape[0] > 1:
         return bool(tensor.stride(0) >= expected)
     return bool(tensor.stride(0) >= 0)
-
-
-def _slot_backing_numel(tensor: torch.Tensor) -> int:
-    """Return element span from ``tensor``'s base pointer to the end of its last slot."""
-    if tensor.ndim < 2 or tensor.is_contiguous():
-        return tensor.numel()
-    num_slots = tensor.shape[0]
-    inner_numel = math.prod(tensor.shape[1:])
-    if num_slots == 0 or inner_numel == 0:
-        return 0
-    return (num_slots - 1) * tensor.stride(0) + inner_numel
 
 
 def _require_strided_contiguous(
@@ -376,6 +352,26 @@ def _require_slot_contiguous(
         raise ValueError(f"{name} must not use negated or conjugated views")
 
 
+def _validate_trellis_qdata_alignment(qdata: torch.Tensor, *, name: str) -> None:
+    if qdata.storage_offset() % 4 != 0:
+        raise ValueError(
+            f"ConvRot Trellis MoE {name}_qdata storage offset must be 4-byte aligned, "
+            f"got {qdata.storage_offset()}"
+        )
+    if (
+        qdata.device.type != "meta"
+        and not torch.compiler.is_compiling()
+        and not isinstance(qdata, FakeTensor)
+        and detect_fake_mode() is None
+        and qdata.numel() > 0
+        and qdata.data_ptr() % 4 != 0
+    ):
+        raise ValueError(
+            f"ConvRot Trellis MoE {name}_qdata data pointer must be 4-byte aligned, "
+            f"got {qdata.data_ptr()}"
+        )
+
+
 def _validate_trellis_projection(
     *,
     name: str,
@@ -400,16 +396,28 @@ def _validate_trellis_projection(
             f"block_size {resolved_block_size}"
         )
     expected_blocks = in_features // resolved_block_size
+    if row_offsets is None:
+        raise ValueError(f"ConvRot Trellis MoE {name}_row_offsets is required")
+    if slot_offsets is None:
+        raise ValueError(f"ConvRot Trellis MoE {name}_slot_offsets is required")
 
-    if row_offsets is not None and slot_offsets is not None:
-        _require_strided_contiguous(qdata, name=f"{name}_qdata", device=device)
-    else:
-        _require_slot_contiguous(qdata, name=f"{name}_qdata", device=device)
+    _require_strided_contiguous(qdata, name=f"{name}_qdata", device=device)
     _require_slot_contiguous(block_scales, name=f"{name}_block_scales", device=device)
     _require_slot_contiguous(scale, name=f"{name}_scale", device=device)
 
     if qdata.dtype is not torch.uint8:
         raise ValueError(f"ConvRot Trellis MoE {name}_qdata must be uint8, got {qdata.dtype}")
+    if qdata.ndim != 1:
+        raise ValueError(
+            f"ConvRot Trellis MoE 1-D {name}_qdata must be 1-D [total_bytes], "
+            f"got {tuple(qdata.shape)}"
+        )
+    if qdata.shape[0] % 4 != 0:
+        raise ValueError(
+            f"ConvRot Trellis MoE 1-D {name}_qdata byte length must be a multiple of 4, "
+            f"got {qdata.shape[0]}"
+        )
+    _validate_trellis_qdata_alignment(qdata, name=name)
     if block_scales.dtype is not torch.uint8 or tuple(block_scales.shape) != (
         num_slots,
         out_features,
@@ -426,26 +434,6 @@ def _validate_trellis_projection(
             f"{(num_slots, out_features)}, got {scale.dtype} {tuple(scale.shape)}"
         )
 
-    if row_offsets is None:
-        if slot_offsets is not None:
-            raise ValueError(f"ConvRot Trellis MoE {name}_slot_offsets requires {name}_row_offsets")
-        if qdata.ndim != 4 or tuple(qdata.shape[:3]) != (num_slots, out_features, expected_blocks):
-            raise ValueError(
-                f"ConvRot Trellis MoE uniform {name}_qdata must have shape "
-                f"{(num_slots, out_features, expected_blocks, 'bytes')}, got {tuple(qdata.shape)}"
-            )
-        bytes_per_block = qdata.shape[3]
-        if type(bytes_per_block) is int:
-            TrellisLayout.from_storage(resolved_block_size, bytes_per_block)
-        else:
-            min_stored, max_stored = stored_bytes_bounds(resolved_block_size)
-            if bytes_per_block < min_stored or bytes_per_block > max_stored:
-                raise ValueError(
-                    f"ConvRot Trellis blocks of {resolved_block_size} weights take "
-                    f"{min_stored} to {max_stored} stored bytes, got {bytes_per_block}"
-                )
-        return resolved_block_size
-
     _require_slot_contiguous(row_offsets, name=f"{name}_row_offsets", device=device)
     if row_offsets.dtype is not torch.int32 or tuple(row_offsets.shape) != (
         num_slots,
@@ -455,24 +443,12 @@ def _validate_trellis_projection(
             f"ConvRot Trellis MoE {name}_row_offsets must be int32 with shape "
             f"{(num_slots, out_features + 1)}, got {row_offsets.dtype} {tuple(row_offsets.shape)}"
         )
-    if slot_offsets is None:
-        if qdata.ndim != 2 or qdata.shape[0] != num_slots:
-            raise ValueError(
-                f"ConvRot Trellis MoE 2-D variable-row {name}_qdata must have shape "
-                f"{(num_slots, 'slot_bytes')}, got {tuple(qdata.shape)}"
-            )
-        return resolved_block_size
 
     _require_strided_contiguous(slot_offsets, name=f"{name}_slot_offsets", device=device)
     if slot_offsets.dtype is not torch.int64 or tuple(slot_offsets.shape) != (num_slots,):
         raise ValueError(
             f"ConvRot Trellis MoE {name}_slot_offsets must be int64 with shape {(num_slots,)}, "
             f"got {slot_offsets.dtype} {tuple(slot_offsets.shape)}"
-        )
-    if qdata.ndim != 1:
-        raise ValueError(
-            f"ConvRot Trellis MoE 1-D variable-row {name}_qdata must be 1-D [total_bytes], "
-            f"got {tuple(qdata.shape)}"
         )
     return resolved_block_size
 

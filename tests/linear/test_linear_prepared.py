@@ -95,7 +95,6 @@ def _make_trellis_weight(
         1, 64, (out_features, blocks_per_row), dtype=torch.uint8, generator=generator
     )
     scale = 0.05 + 0.1 * torch.rand((out_features, 1), dtype=torch.float32, generator=generator)
-    row_offsets: torch.Tensor | None = None
     if variable_rows:
         lo = ((2 * block_size + 31) // 32) * 4
         hi = ((6 * block_size) // 32) * 4
@@ -104,17 +103,18 @@ def _make_trellis_weight(
         row_widths = [choices[idx % len(choices)] for idx in range(out_features)]
         cumulative = [0]
         for width in row_widths:
-            cumulative.append(cumulative[-1] + width * blocks_per_row)
+            cumulative.append(cumulative[-1] + width)
         row_offsets = torch.tensor(cumulative, dtype=torch.int32)
         bitstreams = torch.randint(
-            0, 256, (cumulative[-1],), dtype=torch.uint8, generator=generator
+            0, 256, (cumulative[-1] * blocks_per_row,), dtype=torch.uint8, generator=generator
         )
     else:
         bytes_per_block = resolve_layout(block_size, bits_per_weight).bytes_per_block
+        row_offsets = torch.arange(out_features + 1, dtype=torch.int32) * bytes_per_block
         bitstreams = torch.randint(
             0,
             256,
-            (out_features, blocks_per_row, bytes_per_block),
+            (out_features * blocks_per_row * bytes_per_block,),
             dtype=torch.uint8,
             generator=generator,
         )
@@ -122,10 +122,10 @@ def _make_trellis_weight(
         bitstreams.to(device),
         block_scales.to(device),
         scale.to(device),
+        row_offsets.to(device),
         block_size=block_size,
         group_size=group_size,
         logical_dtype=dtype,
-        row_offsets=None if row_offsets is None else row_offsets.to(device),
     )
 
 
@@ -470,9 +470,10 @@ def test_meta_prepare_linear_and_projections(
     )
     bpb = resolve_layout(64, 4.0).bytes_per_block
     w_trellis = ConvRotTrellisTensor.from_quantized(
-        torch.empty(24, 1, bpb, dtype=torch.uint8, device="meta"),
+        torch.empty(24 * bpb, dtype=torch.uint8, device="meta"),
         torch.empty(24, 1, dtype=torch.uint8, device="meta"),
         torch.empty(24, 1, dtype=torch.float32, device="meta"),
+        torch.empty(25, dtype=torch.int32, device="meta"),
         block_size=64,
         group_size=64,
         logical_dtype=torch.bfloat16,
@@ -511,9 +512,10 @@ def test_fake_tensor_mode_avoids_driver_probes(
                 logical_dtype=torch.bfloat16,
             )
             w_trellis = ConvRotTrellisTensor.from_quantized(
-                torch.empty(24, 1, bpb, dtype=torch.uint8, device=device),
+                torch.empty(24 * bpb, dtype=torch.uint8, device=device),
                 torch.empty(24, 1, dtype=torch.uint8, device=device),
                 torch.empty(24, 1, dtype=torch.float32, device=device),
+                torch.empty(25, dtype=torch.int32, device=device),
                 block_size=64,
                 group_size=64,
                 logical_dtype=torch.bfloat16,
@@ -1367,10 +1369,25 @@ def _make_shared_moe_block_weights(
         hidden, inter, block_size=256, group_size=256, device=device, seed=32
     )
     bpb = resolve_layout(256, 4.0).bytes_per_block
+    gu_row_offsets = (
+        (torch.arange(2 * inter + 1, dtype=torch.int32, device=device) * bpb)
+        .unsqueeze(0)
+        .expand(slots, -1)
+        .contiguous()
+    )
+    down_row_offsets = (
+        (torch.arange(hidden + 1, dtype=torch.int32, device=device) * bpb)
+        .unsqueeze(0)
+        .expand(slots, -1)
+        .contiguous()
+    )
+    gu_slot_bytes = 2 * inter * bpb
+    down_slot_bytes = hidden * bpb
+    slot_idx = torch.arange(slots, device=device, dtype=torch.int64)
     moe_weights = MoEWeights.from_quantized(
-        torch.randint(0, 256, (slots, 2 * inter, 1, bpb), device=device, dtype=torch.uint8),
+        torch.randint(0, 256, (slots * gu_slot_bytes,), device=device, dtype=torch.uint8),
         torch.full((slots, 2 * inter), 0.02, device=device, dtype=torch.float32),
-        torch.randint(0, 256, (slots, hidden, 1, bpb), device=device, dtype=torch.uint8),
+        torch.randint(0, 256, (slots * down_slot_bytes,), device=device, dtype=torch.uint8),
         torch.full((slots, hidden), 0.02, device=device, dtype=torch.float32),
         logical_dtype=torch.bfloat16,
         group_size=256,
@@ -1382,6 +1399,10 @@ def _make_shared_moe_block_weights(
         ),
         gate_up_block_size=256,
         down_block_size=256,
+        gate_up_row_offsets=gu_row_offsets,
+        down_row_offsets=down_row_offsets,
+        gate_up_slot_offsets=slot_idx * gu_slot_bytes,
+        down_slot_offsets=slot_idx * down_slot_bytes,
     )
     return w_router, w_shared_gu, w_shared_down, moe_weights
 

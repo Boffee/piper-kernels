@@ -790,28 +790,14 @@ def _run_prefill_int8_proj(
         slot_end = min(slot_start + max_chunk_slots, ctx.num_slots)
         window_slots = slot_end - slot_start
         window_counts = buckets.slot_counts[slot_start:slot_end]
-        window_slot_offsets = (
-            None if trellis.slot_offsets is None else trellis.slot_offsets[slot_start:slot_end]
-        )
-        window_offsets = (
-            None if trellis.row_offsets is None else trellis.row_offsets[slot_start:slot_end]
-        )
+        window_slot_offsets = trellis.slot_offsets[slot_start:slot_end]
+        window_offsets = trellis.row_offsets[slot_start:slot_end]
         for n_start in range(0, out_features, n_chunk):
             n_end = min(n_start + n_chunk, out_features)
             n_rows = n_end - n_start
             q_view = scratch[:window_slots, :n_rows]
-            if trellis.row_offsets is None:
-                chunk_streams = (
-                    qdata[slot_start:slot_end, n_start:n_end].contiguous()
-                    if n_rows < out_features
-                    else qdata[slot_start:slot_end]
-                )
-            elif trellis.slot_offsets is None:
-                chunk_streams = qdata[slot_start:slot_end]
-            else:
-                chunk_streams = qdata
             decode_slots_int8_out(
-                chunk_streams,
+                qdata,
                 block_scales_u8[slot_start:slot_end, n_start:n_end],
                 q_view,
                 block_size=trellis.block_size,
@@ -846,22 +832,15 @@ def _run_prefill_int8_proj(
 def _is_trellis_qdata_u32_aligned(
     qdata: torch.Tensor,
     *,
-    has_slot_offsets: bool,
-    require_div4_stride: bool,
     min_bytes: int = 4,
-    require_div4_total: bool = False,
 ) -> bool:
-    if has_slot_offsets:
-        if not qdata.is_contiguous():
-            return False
-    elif not _ops._is_slot_contiguous(qdata) or (
-        require_div4_stride and qdata.shape[0] > 1 and qdata.stride(0) % 4 != 0
-    ):
-        return False
-    backing = _ops._slot_backing_numel(qdata)
-    if qdata.data_ptr() % 4 != 0 or backing < min_bytes:
-        return False
-    return (not require_div4_total) or (backing % 4 == 0)
+    numel = qdata.numel()
+    return (
+        qdata.is_contiguous()
+        and qdata.data_ptr() % 4 == 0
+        and numel >= min_bytes
+        and numel % 4 == 0
+    )
 
 
 def _run_int8_prefill_chunk(
@@ -893,27 +872,9 @@ def _run_int8_prefill_chunk(
     ):
         w = ctx.weights
         assert w.down_block_scales is not None
-        up_bpb = (
-            w.gate_up_qdata.shape[3]
-            if (w.gate_up_row_offsets is None and w.gate_up_qdata.ndim == 4)
-            else 0
-        )
-        dn_bpb = (
-            w.down_qdata.shape[3] if (w.down_row_offsets is None and w.down_qdata.ndim == 4) else 0
-        )
         if ctx.target.is_amd_hip:
             from ._amd import policy as _amd_policy  # noqa: PLC0415
 
-            up_slot_bytes = (
-                w.gate_up_qdata.shape[1]
-                if (w.gate_up_row_offsets is not None and w.gate_up_slot_offsets is None)
-                else _ops._slot_backing_numel(w.gate_up_qdata)
-            )
-            dn_slot_bytes = (
-                w.down_qdata.shape[1]
-                if (w.down_row_offsets is not None and w.down_slot_offsets is None)
-                else _ops._slot_backing_numel(w.down_qdata)
-            )
             amd_plan = _amd_policy.select_trellis_gluon_prefill_pair(
                 ctx.target,
                 chunk_rows=chunk_rows,
@@ -926,54 +887,16 @@ def _run_int8_prefill_chunk(
                 gate_up_out=ctx.gate_up_out,
                 up_block_size=w.gate_up_block_size,
                 down_block_size=w.down_block_size,
-                up_bytes_per_block=up_bpb,
-                down_bytes_per_block=dn_bpb,
-                up_variable_rows=w.gate_up_row_offsets is not None,
-                down_variable_rows=w.down_row_offsets is not None,
                 up_eligible=(
                     input_q_chunk.data_ptr() % 16 == 0
-                    and _is_trellis_qdata_u32_aligned(
-                        w.gate_up_qdata,
-                        has_slot_offsets=w.gate_up_slot_offsets is not None,
-                        require_div4_stride=True,
-                        require_div4_total=True,
-                    )
-                    and (
-                        w.gate_up_row_offsets is None
-                        or w.gate_up_slot_offsets is not None
-                        or (w.gate_up_qdata.shape[1] % 4 == 0 and w.gate_up_qdata.shape[1] < 2**31)
-                    )
+                    and _is_trellis_qdata_u32_aligned(w.gate_up_qdata)
                 ),
-                down_eligible=(
-                    _is_trellis_qdata_u32_aligned(
-                        w.down_qdata,
-                        has_slot_offsets=w.down_slot_offsets is not None,
-                        require_div4_stride=True,
-                        require_div4_total=True,
-                    )
-                    and (
-                        w.down_row_offsets is None
-                        or w.down_slot_offsets is not None
-                        or (w.down_qdata.shape[1] % 4 == 0 and w.down_qdata.shape[1] < 2**31)
-                    )
-                ),
-                up_stream_bytes=up_slot_bytes,
-                down_stream_bytes=dn_slot_bytes,
+                down_eligible=_is_trellis_qdata_u32_aligned(w.down_qdata),
             )
             bucket_block_m = amd_plan.bucket_block_m
             up_gluon = amd_plan.up_schedule
             dn_gluon = amd_plan.down_schedule
         else:
-            up_slot_bytes_opt = (
-                w.gate_up_qdata.shape[1]
-                if (w.gate_up_row_offsets is not None and w.gate_up_slot_offsets is None)
-                else None
-            )
-            dn_slot_bytes_opt = (
-                w.down_qdata.shape[1]
-                if (w.down_row_offsets is not None and w.down_slot_offsets is None)
-                else None
-            )
             nv_plan = _nvidia_policy.select_trellis_gluon_prefill_pair(
                 ctx.target,
                 chunk_rows=chunk_rows,
@@ -986,25 +909,11 @@ def _run_int8_prefill_chunk(
                 gate_up_out=ctx.gate_up_out,
                 up_block_size=w.gate_up_block_size,
                 down_block_size=w.down_block_size,
-                up_bytes_per_block=up_bpb,
-                down_bytes_per_block=dn_bpb,
-                up_variable_rows=w.gate_up_row_offsets is not None,
-                down_variable_rows=w.down_row_offsets is not None,
                 up_eligible=(
                     input_q_chunk.data_ptr() % 16 == 0
-                    and _is_trellis_qdata_u32_aligned(
-                        w.gate_up_qdata,
-                        has_slot_offsets=w.gate_up_slot_offsets is not None,
-                        require_div4_stride=w.gate_up_row_offsets is None,
-                    )
+                    and _is_trellis_qdata_u32_aligned(w.gate_up_qdata)
                 ),
-                down_eligible=_is_trellis_qdata_u32_aligned(
-                    w.down_qdata,
-                    has_slot_offsets=w.down_slot_offsets is not None,
-                    require_div4_stride=w.down_row_offsets is None,
-                ),
-                up_stream_bytes=up_slot_bytes_opt,
-                down_stream_bytes=dn_slot_bytes_opt,
+                down_eligible=_is_trellis_qdata_u32_aligned(w.down_qdata),
             )
             bucket_block_m = nv_plan.bucket_block_m
             up_gluon = nv_plan.up_schedule
@@ -1302,12 +1211,7 @@ def _select_rdna4_trellis_int8_schedule(
     proj = w.trellis_proj(is_down=is_down)
     assert proj is not None
     qdata = w.down_qdata if is_down else w.gate_up_qdata
-    if not _is_trellis_qdata_u32_aligned(
-        qdata,
-        has_slot_offsets=proj.slot_offsets is not None,
-        require_div4_stride=proj.row_offsets is None,
-        min_bytes=8,
-    ):
+    if not _is_trellis_qdata_u32_aligned(qdata, min_bytes=8):
         return None
     out_features = ctx.hidden_size if is_down else ctx.gate_up_out
     in_features = ctx.intermediate_size if is_down else ctx.hidden_size
@@ -1322,8 +1226,6 @@ def _select_rdna4_trellis_int8_schedule(
         out_features=out_features,
         in_features=in_features,
         block_size=proj.block_size,
-        bytes_per_block=0 if proj.row_offsets is not None else qdata.shape[3],
-        variable_rows=proj.row_offsets is not None,
     )
 
 
@@ -1606,11 +1508,7 @@ def _select_nvidia_trellis_w8a8_decode_pair(
     ):
         proj = w.trellis_proj(is_down=is_down)
         assert proj is not None
-        if not _is_trellis_qdata_u32_aligned(
-            qdata,
-            has_slot_offsets=proj.slot_offsets is not None,
-            require_div4_stride=proj.row_offsets is None,
-        ):
+        if not _is_trellis_qdata_u32_aligned(qdata):
             return None
         sched = _nvidia_policy.select_trellis_w8a8_gemv_schedule(
             ctx.target,
@@ -1621,8 +1519,6 @@ def _select_nvidia_trellis_w8a8_decode_pair(
             out_features=out_f,
             in_features=in_f,
             block_size=proj.block_size,
-            bytes_per_block=0 if proj.row_offsets is not None else qdata.shape[3],
-            variable_rows=proj.row_offsets is not None,
         )
         if sched is None:
             return None

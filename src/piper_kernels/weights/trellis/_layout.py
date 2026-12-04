@@ -224,17 +224,6 @@ def resolve_layout(in_features: int, bits_per_weight: float) -> TrellisLayout:
     return TrellisLayout(block_size, block_bits)
 
 
-def default_layout_for_block_size(
-    block_size: int, bytes_per_block: int | None = None
-) -> TrellisLayout:
-    """Return ``TrellisLayout`` for ``block_size`` from explicit bytes or a ~4.5 bpw default."""
-    size = validate_block_size(block_size)
-    if bytes_per_block is not None:
-        return TrellisLayout.from_storage(size, bytes_per_block)
-    lowest, _ = _code_bits_bounds(size)
-    return TrellisLayout(size, max(lowest, ((9 * size) // 2 - BLOCK_OVERHEAD_BITS) & ~31))
-
-
 __all__ = [
     "BLOCK_ALIGN_BYTES",
     "BLOCK_OVERHEAD_BITS",

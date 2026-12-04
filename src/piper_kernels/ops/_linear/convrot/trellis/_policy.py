@@ -6,7 +6,6 @@ from dataclasses import dataclass
 
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.ops._linear._splitk import select_split_k
-from piper_kernels.weights.trellis._layout import TrellisLayout
 
 TRELLIS_A16_MAX_BLOCK_M = 8
 TRELLIS_DEFAULT_GEMV_MAX_ROWS = 4
@@ -163,11 +162,6 @@ class GluonW8A8Launch:
     k: int
     blocks_per_row: int
     block_size: int
-    layout: TrellisLayout | None
-    bytes_per_block: int
-    step_bits: int
-    num_wide_steps: int
-    variable_rows: bool
     m_tiles: int
     n_tiles: int
     has_bias: bool
@@ -180,32 +174,17 @@ def prepare_gluon_w8a8_launch(
     k: int,
     blocks_per_row: int,
     block_size: int,
-    bytes_per_block: int,
     block_m: int,
     block_n: int,
     has_bias: bool,
-    variable_rows: bool = False,
 ) -> GluonW8A8Launch:
-    """Resolve shared layout and grid geometry for vendor Gluon W8A8 launch."""
-    if variable_rows:
-        layout: TrellisLayout | None = None
-        bpb = step_bits = num_wide_steps = 0
-    else:
-        layout = TrellisLayout.from_storage(block_size, bytes_per_block)
-        bpb = layout.bytes_per_block
-        step_bits = layout.step_bits
-        num_wide_steps = layout.num_wide_steps
+    """Resolve shared grid geometry for vendor Gluon W8A8 launch."""
     return GluonW8A8Launch(
         m=m,
         n=n,
         k=k,
         blocks_per_row=blocks_per_row,
         block_size=block_size,
-        layout=layout,
-        bytes_per_block=bpb,
-        step_bits=step_bits,
-        num_wide_steps=num_wide_steps,
-        variable_rows=variable_rows,
         m_tiles=(m + block_m - 1) // block_m,
         n_tiles=(n + block_n - 1) // block_n,
         has_bias=has_bias,

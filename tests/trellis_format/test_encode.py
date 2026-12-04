@@ -27,20 +27,20 @@ def _decode_trellis_to_int8(
     bitstreams: torch.Tensor,
     block_scales: torch.Tensor,
     scale: torch.Tensor,
+    row_offsets: torch.Tensor,
     *,
     block_size: int,
     group_size: int,
     logical_dtype: torch.dtype = torch.bfloat16,
-    row_offsets: torch.Tensor | None = None,
 ) -> ConvRotInt8Tensor:
     trellis = ConvRotTrellisTensor.from_quantized(
         bitstreams,
         block_scales,
         scale,
+        row_offsets,
         block_size=block_size,
         group_size=group_size,
         logical_dtype=logical_dtype,
-        row_offsets=row_offsets,
     )
     target = trellis.empty_active(ConvRotInt8Tensor, device=trellis.device)
     assert isinstance(target, ConvRotInt8Tensor)
@@ -118,9 +118,18 @@ def test_encoder_meets_sqnr_across_vectors(vector: EncoderVector) -> None:
     rows = build_rows(vector.rows, vector.cols, vector.seed).cuda()
     layout = TrellisLayout(resolve_block_size(vector.cols), vector.block_bits)
     bitstreams, block_scales, scale = encode_matrix(rows, layout)
+    row_offsets = (
+        torch.arange(rows.shape[0] + 1, dtype=torch.int32, device=rows.device)
+        * layout.bytes_per_block
+    )
 
     decoded = _decode_trellis_to_int8(
-        bitstreams, block_scales, scale, block_size=layout.block_size, group_size=16
+        bitstreams.reshape(-1),
+        block_scales,
+        scale,
+        row_offsets,
+        block_size=layout.block_size,
+        group_size=16,
     )
     assert _sqnr_db(rows, decoded.qdata.float() * decoded.scale) > vector.min_sqnr_db
 
@@ -147,6 +156,7 @@ def test_from_hp_round_trips_through_int8_decode(
         storage.bitstreams,
         storage.block_scales,
         storage.scale,
+        storage.row_offsets,
         block_size=storage.block_size,
         group_size=256,
     )
@@ -156,12 +166,18 @@ def test_from_hp_round_trips_through_int8_decode(
 
     layout = resolve_layout(1024, bits_per_weight)
     assert storage.block_size == layout.block_size == 256
-    assert storage.bitstreams.shape == (48, 4, layout.bytes_per_block)
+    assert storage.bitstreams.shape == (48 * 4 * layout.bytes_per_block,)
     assert storage.bitstreams.dtype == torch.uint8
     assert storage.block_scales.shape == (48, 4)
     assert storage.block_scales.dtype == torch.uint8
     assert storage.scale.shape == (48, 1)
     assert storage.scale.dtype == torch.float32
+    assert storage.row_offsets.shape == (49,)
+    assert storage.row_offsets.dtype == torch.int32
+    assert torch.equal(
+        storage.row_offsets.cpu(),
+        torch.arange(49, dtype=torch.int32) * layout.bytes_per_block,
+    )
     assert decoded.dtype == torch.bfloat16
     assert _sqnr_db(weight, decoded.dequantize(torch.float32)) > min_sqnr_db
     assert _sqnr_db(weight, direct.dequantize(torch.float32)) > min_sqnr_db
@@ -183,6 +199,7 @@ def test_from_hp_encodes_outlier_rows() -> None:
         heterogeneous_storage.bitstreams,
         heterogeneous_storage.block_scales,
         heterogeneous_storage.scale,
+        heterogeneous_storage.row_offsets,
         block_size=heterogeneous_storage.block_size,
         group_size=64,
     ).dequantize(torch.float32)
@@ -201,6 +218,7 @@ def test_from_hp_encodes_outlier_rows() -> None:
         spike_storage.bitstreams,
         spike_storage.block_scales,
         spike_storage.scale,
+        spike_storage.row_offsets,
         block_size=spike_storage.block_size,
         group_size=256,
     ).dequantize(torch.float32)
@@ -238,6 +256,7 @@ def test_from_hp_encodes_zero_rows_and_no_rows() -> None:
         storage.bitstreams,
         storage.block_scales,
         storage.scale,
+        storage.row_offsets,
         block_size=storage.block_size,
         group_size=16,
     ).dequantize(torch.float32)
@@ -245,7 +264,9 @@ def test_from_hp_encodes_zero_rows_and_no_rows() -> None:
 
     assert bool(torch.isfinite(storage.scale).all())
     assert float(decoded.abs().max()) < 1e-5
-    assert empty.bitstreams.shape == (0, 1, 140)
+    assert empty.bitstreams.shape == (0,)
+    assert empty.row_offsets.shape == (1,)
+    assert int(empty.row_offsets[0].item()) == 0
     assert empty.scale.shape == (0, 1)
 
 
@@ -269,6 +290,7 @@ def test_from_hp_encodes_large_finite_weights_without_overflow() -> None:
         storage.bitstreams,
         storage.block_scales,
         storage.scale,
+        storage.row_offsets,
         block_size=storage.block_size,
         group_size=256,
     ).dequantize(torch.float32)
@@ -306,6 +328,7 @@ def test_from_hp_bytes_per_block_matches_bits_per_weight(
     assert torch.equal(exact.bitstreams, by_rate.bitstreams)
     assert torch.equal(exact.block_scales, by_rate.block_scales)
     assert torch.equal(exact.scale, by_rate.scale)
+    assert torch.equal(exact.row_offsets, by_rate.row_offsets)
 
 
 @pytest.mark.parametrize(
@@ -613,12 +636,14 @@ def test_from_hp_ldlq_improves_correlated_output_sqnr(
         assert torch.equal(ldlq_pre.bitstreams, other.bitstreams)
         assert torch.equal(ldlq_pre.block_scales, other.block_scales)
         assert torch.equal(ldlq_pre.scale, other.scale)
+        assert torch.equal(ldlq_pre.row_offsets, other.row_offsets)
 
     ref_out = F.linear(activations, weight.float())
     df_w = _decode_trellis_to_int8(
         datafree.bitstreams,
         datafree.block_scales,
         datafree.scale,
+        datafree.row_offsets,
         block_size=datafree.block_size,
         group_size=group_size,
     ).dequantize(torch.float32)
@@ -626,6 +651,7 @@ def test_from_hp_ldlq_improves_correlated_output_sqnr(
         ldlq_pre.bitstreams,
         ldlq_pre.block_scales,
         ldlq_pre.scale,
+        ldlq_pre.row_offsets,
         block_size=ldlq_pre.block_size,
         group_size=group_size,
     ).dequantize(torch.float32)
@@ -672,26 +698,26 @@ def test_from_hp_ldlq_variable_rows_mixed_rates() -> None:
         streams_df,
         bscales_df,
         scale_df,
+        row_offsets,
         block_size=256,
         group_size=group_size,
-        row_offsets=row_offsets,
     )
     h_int8 = _decode_trellis_to_int8(
         streams_h,
         bscales_h,
         scale_h,
+        row_offsets,
         block_size=256,
         group_size=group_size,
-        row_offsets=row_offsets,
     )
     h_direct = ConvRotTrellisTensor.from_quantized(
         streams_h,
         bscales_h,
         scale_h,
+        row_offsets,
         block_size=256,
         group_size=group_size,
         logical_dtype=torch.bfloat16,
-        row_offsets=row_offsets,
     )
     torch.testing.assert_close(
         h_direct.dequantize(torch.float32).cpu(),
@@ -736,7 +762,8 @@ def test_from_hp_ldlq_edge_cases() -> None:
         bits_per_weight=3.5,
         hessian=factor_512,
     )
-    assert empty.bitstreams.shape == (0, 2, 108)
+    assert empty.bitstreams.shape == (0,)
+    assert empty.row_offsets.shape == (1,)
 
     zero_s = TrellisStorage.from_hp(
         torch.zeros((4, 512), device="cuda"),
@@ -745,7 +772,12 @@ def test_from_hp_ldlq_edge_cases() -> None:
         hessian=factor_512,
     )
     zero_dec = _decode_trellis_to_int8(
-        zero_s.bitstreams, zero_s.block_scales, zero_s.scale, block_size=256, group_size=64
+        zero_s.bitstreams,
+        zero_s.block_scales,
+        zero_s.scale,
+        zero_s.row_offsets,
+        block_size=256,
+        group_size=64,
     ).dequantize(torch.float32)
     assert bool(torch.isfinite(zero_s.scale).all())
     assert float(zero_dec.abs().max()) < 1e-5
@@ -755,7 +787,12 @@ def test_from_hp_ldlq_edge_cases() -> None:
         large_w, group_size=64, bits_per_weight=4.5, hessian=factor_512
     )
     large_dec = _decode_trellis_to_int8(
-        large_s.bitstreams, large_s.block_scales, large_s.scale, block_size=256, group_size=64
+        large_s.bitstreams,
+        large_s.block_scales,
+        large_s.scale,
+        large_s.row_offsets,
+        block_size=256,
+        group_size=64,
     ).dequantize(torch.float32)
     assert bool(torch.isfinite(large_dec).all())
     assert _sqnr_db(large_w, large_dec) > 22.0
@@ -794,7 +831,12 @@ def test_from_hp_ldlq_edge_cases() -> None:
     s448 = TrellisStorage.from_hp(w448, group_size=64, bits_per_weight=3.5, hessian=f448_gpu)
     assert s448.block_size == 224
     w448_dec = _decode_trellis_to_int8(
-        s448.bitstreams, s448.block_scales, s448.scale, block_size=224, group_size=64
+        s448.bitstreams,
+        s448.block_scales,
+        s448.scale,
+        s448.row_offsets,
+        block_size=224,
+        group_size=64,
     ).dequantize(torch.float32)
     x448 = x448_cpu.cuda()
     assert _sqnr_db(F.linear(x448, w448), F.linear(x448, w448_dec)) > 20.0
@@ -835,19 +877,24 @@ def test_from_hp_ldlq_autograd_and_multichunk() -> None:
         * 0.02
     ).cuda()
     s_big = TrellisStorage.from_hp(w_big, group_size=256, bits_per_weight=3.5, hessian=factor_chunk)
-    assert s_big.bitstreams.shape == (4100, 2, 108)
+    assert s_big.bitstreams.shape == (4100 * 2 * 108,)
+    assert s_big.row_offsets.shape == (4101,)
     s_tail_h = TrellisStorage.from_hp(
         w_big[4096:], group_size=256, bits_per_weight=3.5, hessian=factor_chunk
     )
     s_tail_df = TrellisStorage.from_hp(w_big[4096:], group_size=256, bits_per_weight=3.5)
-    assert torch.equal(s_big.bitstreams[4096:], s_tail_h.bitstreams)
+    tail_byte_start = int(s_big.row_offsets[4096].item()) * 2
+    tail_row_offsets = s_big.row_offsets[4096:] - s_big.row_offsets[4096]
+    assert torch.equal(s_big.bitstreams[tail_byte_start:], s_tail_h.bitstreams)
     assert torch.equal(s_big.block_scales[4096:], s_tail_h.block_scales)
+    assert torch.equal(tail_row_offsets, s_tail_h.row_offsets)
     torch.testing.assert_close(s_big.scale[4096:], s_tail_h.scale, rtol=1e-6, atol=1e-9)
 
     tail_h_dec = _decode_trellis_to_int8(
-        s_big.bitstreams[4096:],
+        s_big.bitstreams[tail_byte_start:],
         s_big.block_scales[4096:],
         s_big.scale[4096:],
+        tail_row_offsets,
         block_size=256,
         group_size=256,
     ).dequantize(torch.float32)
@@ -855,6 +902,7 @@ def test_from_hp_ldlq_autograd_and_multichunk() -> None:
         s_tail_df.bitstreams,
         s_tail_df.block_scales,
         s_tail_df.scale,
+        s_tail_df.row_offsets,
         block_size=256,
         group_size=256,
     ).dequantize(torch.float32)

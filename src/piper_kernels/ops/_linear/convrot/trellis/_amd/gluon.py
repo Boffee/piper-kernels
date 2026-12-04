@@ -30,7 +30,6 @@ from piper_kernels.weights.trellis._amd.isa import (
     gluon_w8a8_compiler_options,
     gluon_w8a8_tile_matmul,
 )
-from piper_kernels.weights.trellis._layout import TrellisLayout
 
 from .._policy import GluonW8A8Launch
 from .policy import Rdna4GluonW8A8Schedule
@@ -53,10 +52,6 @@ def _gluon_split_reduction(
         "m",
         "n",
         "blocks_per_row",
-        "bytes_per_block",
-        "step_bits",
-        "num_wide_steps",
-        "full_words",
         "blk_per_split",
     ]
 )
@@ -72,10 +67,6 @@ def trellis_gluon_w8a8_kernel(
     m,
     n,
     blocks_per_row,
-    bytes_per_block,
-    step_bits,
-    num_wide_steps,
-    full_words,
     blk_per_split,
     block_m: gl.constexpr,
     block_n: gl.constexpr,
@@ -85,14 +76,13 @@ def trellis_gluon_w8a8_kernel(
     block_size: gl.constexpr,
     has_bias: gl.constexpr,
     accumulator_seed: gl.constexpr,
-    variable_rows: gl.constexpr = False,
     write_raw_int32: gl.constexpr = False,
     group_m: gl.constexpr = 0,
     b_threads_m: gl.constexpr = 2,
     decode_pos: gl.constexpr = 0,
     evict_b: gl.constexpr = False,
 ):
-    """Decode uniform or variable-row Trellis blocks into LDS and accumulate INT8 WMMAs."""
+    """Decode variable-row Trellis blocks into LDS and accumulate INT8 WMMAs."""
     if group_m > 0 and not write_raw_int32:
         pid = gl.program_id(0)
         num_pid_m = (m + block_m - 1) // block_m
@@ -131,15 +121,10 @@ def trellis_gluon_w8a8_kernel(
         m - m_start,
         n,
         blocks_per_row,
-        bytes_per_block,
-        step_bits,
-        num_wide_steps,
-        full_words,
         blk_start,
         blk_end,
         slice_out_ptr,
         1,
-        0,
         block_m=block_m,
         block_n=block_n,
         block_k=block_k,
@@ -148,8 +133,6 @@ def trellis_gluon_w8a8_kernel(
         block_size=block_size,
         has_bias=has_bias,
         accumulator_seed=accumulator_seed,
-        variable_rows=variable_rows,
-        has_align=False,
         write_raw_int32=write_raw_int32,
         gather_free=False,
         b_threads_m=b_threads_m,
@@ -164,7 +147,7 @@ def launch_w8a8(
     bitstreams: torch.Tensor,
     block_scales: torch.Tensor,
     scale: torch.Tensor,
-    row_offsets: torch.Tensor | None,
+    row_offsets: torch.Tensor,
     bias: torch.Tensor | None,
     output: torch.Tensor,
     *,
@@ -222,10 +205,6 @@ def launch_w8a8(
             launch.m,
             launch.n,
             launch.blocks_per_row,
-            launch.bytes_per_block,
-            launch.step_bits,
-            launch.num_wide_steps,
-            bitstreams.numel() >> 2,
             blk_per_split,
             block_m=schedule.block_m,
             block_n=schedule.block_n,
@@ -235,7 +214,6 @@ def launch_w8a8(
             block_size=launch.block_size,
             has_bias=(not write_raw_int32) and launch.has_bias,
             accumulator_seed=accumulator_seed,
-            variable_rows=launch.variable_rows,
             write_raw_int32=write_raw_int32,
             group_m=schedule.group_m,
             b_threads_m=schedule.b_threads_m,
@@ -275,11 +253,9 @@ def compile_gluon_w8a8(
     out_features: int,
     input_features: int,
     block_size: int,
-    layout: TrellisLayout,
     input_dtype: torch.dtype,
     bias_dtype: torch.dtype | None,
     rows: int,
-    variable_rows: bool = False,
     compile_fn: TritonCompileFn = default_triton_compile,
 ) -> triton.compiler.CompiledKernel:
     """Compile the RDNA4 Gluon LDS W8A8 WMMA kernel offline for ``target``."""
@@ -290,7 +266,6 @@ def compile_gluon_w8a8(
         if write_raw_int32
         else (out_ty if bias_dtype is None else TRITON_FLOAT_POINTER_TYPES[bias_dtype])
     )
-    del layout
     accel = AcceleratorTarget.from_compiler_target(target)
     blocks_per_row = input_features // block_size
     output_tiles = (
@@ -308,20 +283,15 @@ def compile_gluon_w8a8(
         "bs_ptr": "*u8",
         "b_scale_ptr": "*u8",
         "r_scale_ptr": "*fp32",
-        **({"row_offsets_ptr": "*i32"} if variable_rows else {}),
+        "row_offsets_ptr": "*i32",
         "bias_ptr": bias_ty,
         "out_ptr": out_ty,
         "m": "i32",
         "n": "i32",
         "blocks_per_row": "i32",
-        "bytes_per_block": "i32",
-        "step_bits": "i32",
-        "num_wide_steps": "i32",
-        "full_words": "i32",
         "blk_per_split": "i32",
     }
     constexprs: dict[str, object] = {
-        **({} if variable_rows else {"row_offsets_ptr": None}),
         "block_m": schedule.block_m,
         "block_n": schedule.block_n,
         "block_k": schedule.block_k,
@@ -330,7 +300,6 @@ def compile_gluon_w8a8(
         "block_size": block_size,
         "has_bias": False if write_raw_int32 else (bias_dtype is not None),
         "accumulator_seed": accumulator_seed,
-        "variable_rows": variable_rows,
         "write_raw_int32": write_raw_int32,
         "group_m": schedule.group_m,
         "b_threads_m": schedule.b_threads_m,

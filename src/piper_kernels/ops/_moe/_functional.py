@@ -42,13 +42,17 @@ class MoEWeights:
     ``stride(0)`` (contiguous within each expert slot) so interleaved per-slot slab pools
     wrap zero-copy without repacking.
 
-    For ``"convrot_trellis"``, wrapping and dispatch perform no host readbacks: callers must
-    ensure variable-row ``row_offsets`` (int32 ``[num_slots, out + 1]``) starts at 0 per slot
-    with per-row diffs ``row_offsets[s, r + 1] - row_offsets[s, r]`` (guard-free stored bytes
-    per block) being multiples of 4 in
-    ``[ceil(2 * block_size / 32) * 4, floor(6 * block_size / 32) * 4]`` with each
-    slot fitting in ``slot_bytes`` (2-D) or ``qdata.numel() - slot_offsets[s]`` (1-D), and
-    ``slot_offsets`` are non-negative and within ``qdata.numel()``. ``block_scales`` stores
+    For ``"convrot_trellis"``, every weight uses 4-byte-aligned 1-D variable-row storage:
+    contiguous 1-D ``qdata`` (uint8 ``[total_bytes]`` with ``total_bytes % 4 == 0``),
+    required ``row_offsets`` (int32 ``[num_slots, out + 1]``), and required ``slot_offsets``
+    (int64 ``[num_slots]``). Interleaved 1-DMA slab pools wrap zero-copy by passing
+    ``slab.view(-1)`` for ``qdata`` with static ``slot_offsets`` alongside outer-strided
+    ``block_scales``, ``scale``, and ``row_offsets`` views. Wrapping and dispatch perform no
+    host readbacks: callers must ensure ``row_offsets`` starts at 0 per slot with per-row
+    diffs ``row_offsets[s, r + 1] - row_offsets[s, r]`` (guard-free stored bytes per block)
+    being multiples of 4 in ``[ceil(2 * block_size / 32) * 4, floor(6 * block_size / 32) * 4]``
+    with each slot fitting in ``qdata.numel() - slot_offsets[s]``, and ``slot_offsets``
+    entries are non-negative multiples of 4 within ``qdata.numel()``. ``block_scales`` stores
     ``uint8`` fixed-point block scales ``m_b = code & 63`` (all 256 byte values are valid).
     """
 
@@ -306,12 +310,10 @@ class MoEWeights:
         check_align = not is_compiling
         return _is_rdna4_trellis_int8_proj_eligible(
             self.gate_up_qdata,
-            self.gate_up_row_offsets,
             self.gate_up_block_size,
             check_alignment=check_align,
         ) and _is_rdna4_trellis_int8_proj_eligible(
             self.down_qdata,
-            self.down_row_offsets,
             self.down_block_size,
             check_alignment=check_align,
         )
@@ -391,20 +393,22 @@ def _quantize_hp_trellis(
         )
     up_blocks = hidden_size // up_layout.block_size
     down_blocks = intermediate_size // down_layout.block_size
+    up_slot_bytes = up_out * up_blocks * up_layout.bytes_per_block
+    down_slot_bytes = hidden_size * down_blocks * down_layout.bytes_per_block
     if num_slots == 0:
         return {
-            "gate_up_qdata": up_src.new_empty(
-                (0, up_out, up_blocks, up_layout.bytes_per_block), dtype=torch.uint8
-            ),
+            "gate_up_qdata": up_src.new_empty((0,), dtype=torch.uint8),
             "gate_up_scale": up_src.new_empty((0, up_out), dtype=torch.float32),
-            "down_qdata": down_src.new_empty(
-                (0, hidden_size, down_blocks, down_layout.bytes_per_block), dtype=torch.uint8
-            ),
+            "down_qdata": down_src.new_empty((0,), dtype=torch.uint8),
             "down_scale": down_src.new_empty((0, hidden_size), dtype=torch.float32),
             "gate_up_block_scales": up_src.new_empty((0, up_out, up_blocks), dtype=torch.uint8),
             "down_block_scales": down_src.new_empty(
                 (0, hidden_size, down_blocks), dtype=torch.uint8
             ),
+            "gate_up_row_offsets": up_src.new_empty((0, up_out + 1), dtype=torch.int32),
+            "down_row_offsets": down_src.new_empty((0, hidden_size + 1), dtype=torch.int32),
+            "gate_up_slot_offsets": up_src.new_empty((0,), dtype=torch.int64),
+            "down_slot_offsets": down_src.new_empty((0,), dtype=torch.int64),
             "gate_up_block_size": up_layout.block_size,
             "down_block_size": down_layout.block_size,
         }
@@ -421,13 +425,18 @@ def _quantize_hp_trellis(
             ]
             for src in (up_src, down_src)
         )
+    slot_idx = torch.arange(num_slots, device=up_src.device, dtype=torch.int64)
     return {
-        "gate_up_qdata": torch.stack([item.bitstreams for item in up_items]).contiguous(),
+        "gate_up_qdata": torch.cat([item.bitstreams for item in up_items]).contiguous(),
         "gate_up_scale": torch.stack([item.scale for item in up_items]).squeeze(-1).contiguous(),
-        "down_qdata": torch.stack([item.bitstreams for item in down_items]).contiguous(),
+        "down_qdata": torch.cat([item.bitstreams for item in down_items]).contiguous(),
         "down_scale": torch.stack([item.scale for item in down_items]).squeeze(-1).contiguous(),
         "gate_up_block_scales": torch.stack([item.block_scales for item in up_items]).contiguous(),
         "down_block_scales": torch.stack([item.block_scales for item in down_items]).contiguous(),
+        "gate_up_row_offsets": torch.stack([item.row_offsets for item in up_items]).contiguous(),
+        "down_row_offsets": torch.stack([item.row_offsets for item in down_items]).contiguous(),
+        "gate_up_slot_offsets": slot_idx * up_slot_bytes,
+        "down_slot_offsets": slot_idx * down_slot_bytes,
         "gate_up_block_size": up_layout.block_size,
         "down_block_size": down_layout.block_size,
     }
@@ -467,7 +476,6 @@ def _quantize_hp_int8(
 
 def _is_rdna4_trellis_int8_proj_eligible(
     qdata: torch.Tensor,
-    row_offsets: torch.Tensor | None,
     block_size: int,
     *,
     check_alignment: bool,
@@ -477,14 +485,7 @@ def _is_rdna4_trellis_int8_proj_eligible(
         or block_size > MAX_BLOCK_SIZE
         or block_size % 4 != 0
         or qdata.numel() < 8
-        or not (qdata.is_contiguous() if qdata.ndim < 2 else _ops._is_slot_contiguous(qdata))
-    ):
-        return False
-    if row_offsets is None and (
-        qdata.ndim != 4
-        or qdata.shape[3] <= 0
-        or qdata.shape[3] % 4 != 0
-        or (qdata.shape[0] > 1 and qdata.stride(0) % 4 != 0)
+        or not qdata.is_contiguous()
     ):
         return False
     return (not check_alignment) or (qdata.data_ptr() % 4 == 0)

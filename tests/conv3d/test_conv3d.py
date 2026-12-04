@@ -331,9 +331,10 @@ def test_conv3d_rejects_unsupported_quantized_weight_types_and_shapes() -> None:
         conv3d(x, w_dynamic)
 
     trellis = ConvRotTrellisTensor.from_quantized(
-        torch.zeros(16, 4, 8, dtype=torch.uint8),
+        torch.zeros(16 * 4 * 8, dtype=torch.uint8),
         torch.full((16, 4), 0x80, dtype=torch.uint8),
         torch.ones(16, 1, dtype=torch.float32),
+        torch.arange(17, dtype=torch.int32) * 8,
         block_size=16,
         group_size=16,
         logical_dtype=torch.float16,

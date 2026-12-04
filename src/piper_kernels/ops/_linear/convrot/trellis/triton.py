@@ -29,9 +29,7 @@ from piper_kernels.ops._linear._dispatch import empty_linear_output
 from piper_kernels.ops._linear._splitk import device_sm_count
 from piper_kernels.ops._linear.convrot.int8 import _backend as convrot_int8_backend
 from piper_kernels.weights._convrot.triton import rotate_input
-from piper_kernels.weights.trellis._layout import TrellisLayout
 from piper_kernels.weights.trellis._triton import (
-    decode_int8_out,
     decode_variable_rows_int8_out,
     gemv_accumulate_k_blocks,
     le_step_bits_2,
@@ -56,33 +54,21 @@ def _trellis_row_params(
     denom_steps,
     num_steps,
     first_step,
-    step_bits,
-    num_wide_steps,
-    bytes_per_block,
-    variable_rows: tl.constexpr,
     exact_pow2: tl.constexpr,
 ):
     """Resolve per-row bitstream offsets, byte stride, and V=2 circular word indices for GEMV."""
-    if variable_rows:
-        base_offset = tl.load(row_offsets_ptr).to(tl.int64)
-        row_offset = tl.load(row_offsets_ptr + pid_n).to(tl.int64)
-        row_next = tl.load(row_offsets_ptr + pid_n + 1).to(tl.int64)
-        rel_offset = row_offset - base_offset
-        width = (row_next - row_offset).to(tl.int32)
-        row_base_bytes = tl.maximum(rel_offset, 0) * blocks_per_row
-        width64 = width.to(tl.int64)
-        eff_code_bits = tl.minimum(tl.maximum(width, 0) * 8, denom_steps * 12)
-        eff_step_bits = eff_code_bits // denom_steps
-        eff_wide_steps = eff_code_bits - eff_step_bits * denom_steps
-        wpb = tl.maximum(width >> 2, 1)
-        non_empty = (rel_offset >= 0) & (width > 0)
-    else:
-        width64 = bytes_per_block.to(tl.int64)
-        row_base_bytes = pid_n.to(tl.int64) * blocks_per_row * width64
-        eff_step_bits = step_bits
-        eff_wide_steps = num_wide_steps
-        wpb = bytes_per_block >> 2
-        non_empty = True
+    base_offset = tl.load(row_offsets_ptr).to(tl.int64)
+    row_offset = tl.load(row_offsets_ptr + pid_n).to(tl.int64)
+    row_next = tl.load(row_offsets_ptr + pid_n + 1).to(tl.int64)
+    rel_offset = row_offset - base_offset
+    width = (row_next - row_offset).to(tl.int32)
+    row_base_bytes = tl.maximum(rel_offset, 0) * blocks_per_row
+    width64 = width.to(tl.int64)
+    eff_code_bits = tl.minimum(tl.maximum(width, 0) * 8, denom_steps * 12)
+    eff_step_bits = eff_code_bits // denom_steps
+    eff_wide_steps = eff_code_bits - eff_step_bits * denom_steps
+    wpb = tl.maximum(width >> 2, 1)
+    non_empty = (rel_offset >= 0) & (width > 0)
     sbit0, sbit1 = le_step_bits_2(
         first_step, eff_step_bits, eff_wide_steps, denom_steps, num_steps, exact_pow2
     )
@@ -145,9 +131,6 @@ def _store_gemv_row(
         "blocks_per_row",
         "bitstreams_bytes",
         "block_size",
-        "step_bits",
-        "num_wide_steps",
-        "bytes_per_block",
         "stride_xm",
         "stride_om",
         "split_k",
@@ -166,21 +149,15 @@ def trellis_gemv_splitk_kernel(
     blocks_per_row,
     bitstreams_bytes,
     block_size,
-    step_bits,
-    num_wide_steps,
-    bytes_per_block,
     stride_xm,
     stride_om,
     split_k,
     tile_steps: tl.constexpr,
     block_m: tl.constexpr,
     is_splitk: tl.constexpr,
-    variable_rows: tl.constexpr,
     exact_pow2: tl.constexpr,
     has_bias: tl.constexpr,
     use_dp4a: tl.constexpr,
-    has_tail_bytes: tl.constexpr,
-    ptr_aligned: tl.constexpr,
     x_mul4: tl.constexpr,
     unroll_k: tl.constexpr = 1,
     block_n: tl.constexpr = 1,
@@ -208,39 +185,22 @@ def trellis_gemv_splitk_kernel(
         denom_steps,
         num_steps,
         first_step,
-        step_bits,
-        num_wide_steps,
-        bytes_per_block,
-        variable_rows=variable_rows,
         exact_pow2=exact_pow2,
     )
 
     if block_n == 2:
         n1_in_bounds = (n0 + 1) < out_features
         n1 = tl.minimum(n0 + 1, out_features - 1)
-        if variable_rows:
-            row_blk1, row_base1, width64_1, fw0_1, fw1_1, rel0_1, d1_1, ne1_raw = (
-                _trellis_row_params(
-                    row_offsets_ptr,
-                    n1,
-                    blocks_per_row,
-                    denom_steps,
-                    num_steps,
-                    first_step,
-                    step_bits,
-                    num_wide_steps,
-                    bytes_per_block,
-                    variable_rows=True,
-                    exact_pow2=exact_pow2,
-                )
-            )
-            ne1 = ne1_raw & n1_in_bounds
-        else:
-            row_blk1 = n1.to(tl.int64) * blocks_per_row
-            width64_1 = width64_0
-            row_base1 = row_blk1 * width64_1
-            fw0_1, fw1_1, rel0_1, d1_1 = fw0_0, fw1_0, rel0_0, d1_0
-            ne1 = n1_in_bounds
+        row_blk1, row_base1, width64_1, fw0_1, fw1_1, rel0_1, d1_1, ne1_raw = _trellis_row_params(
+            row_offsets_ptr,
+            n1,
+            blocks_per_row,
+            denom_steps,
+            num_steps,
+            first_step,
+            exact_pow2=exact_pow2,
+        )
+        ne1 = ne1_raw & n1_in_bounds
     else:
         n1_in_bounds = False
         n1 = n0
@@ -288,15 +248,11 @@ def trellis_gemv_splitk_kernel(
         block_m=block_m,
         exact_pow2=exact_pow2,
         use_dp4a=use_dp4a,
-        has_tail_bytes=has_tail_bytes,
-        ptr_aligned=ptr_aligned,
-        may_be_unaligned=False,
         x_mul4=x_mul4,
         unroll_k=unroll_k,
         block_n=block_n,
         use_sad_u8=use_sad_u8,
         split_x_loads=split_x_loads,
-        uniform_aligned=(not variable_rows) and ptr_aligned and (not has_tail_bytes),
     )
     _store_gemv_row(
         acc0,
@@ -399,7 +355,7 @@ def linear_a16(
     bitstreams: torch.Tensor,
     block_scales: torch.Tensor,
     scale: torch.Tensor,
-    row_offsets: torch.Tensor | None,
+    row_offsets: torch.Tensor,
     bias: torch.Tensor | None,
     block_size: int,
     group_size: int,
@@ -422,17 +378,6 @@ def linear_a16(
     rotated = torch.empty((rows, in_features), device=input.device, dtype=torch.float32)
     rotate_input(input_2d, rotated, group_size, num_warps=4)
 
-    variable_rows = row_offsets is not None
-    if variable_rows:
-        step_bits = num_wide_steps = bytes_per_block = 0
-        bitstreams_ptr = bitstreams
-    else:
-        layout = TrellisLayout.from_storage(block_size, bitstreams.shape[2])
-        step_bits = layout.step_bits
-        num_wide_steps = layout.num_wide_steps
-        bytes_per_block = layout.bytes_per_block
-        bitstreams_ptr = bitstreams.view(-1)
-
     tile_steps = triton.next_power_of_2(block_size)
     schedule = select_schedule(
         accel,
@@ -440,10 +385,8 @@ def linear_a16(
         rows,
         out_features,
         blocks_per_row,
-        bitstreams_ptr.numel(),
+        bitstreams.numel(),
     )
-    ptr_aligned = bitstreams_ptr.is_contiguous() and bitstreams_ptr.data_ptr() % 4 == 0
-    has_tail_bytes = bitstreams_ptr.numel() % 4 != 0
     x_mul4 = block_size % 4 == 0 and rotated.stride(0) % 4 == 0
     is_splitk = schedule.split_k > 1
     exact_pow2 = block_size == tile_steps
@@ -465,7 +408,7 @@ def linear_a16(
     with device_context(input.device):
         trellis_gemv_splitk_kernel[grid](
             rotated,
-            bitstreams_ptr,
+            bitstreams,
             block_scales,
             row_scale,
             bias,
@@ -474,23 +417,17 @@ def linear_a16(
             rows,
             out_features,
             blocks_per_row,
-            bitstreams_ptr.numel(),
+            bitstreams.numel(),
             block_size,
-            step_bits,
-            num_wide_steps,
-            bytes_per_block,
             rotated.stride(0),
             output.stride(0),
             schedule.split_k,
             tile_steps=tile_steps,
             block_m=schedule.block_m,
             is_splitk=is_splitk,
-            variable_rows=variable_rows,
             exact_pow2=exact_pow2,
             has_bias=has_bias,
             use_dp4a=schedule.use_dp4a,
-            has_tail_bytes=has_tail_bytes,
-            ptr_aligned=ptr_aligned,
             x_mul4=x_mul4,
             unroll_k=schedule.unroll_k,
             block_n=schedule.block_n,
@@ -512,14 +449,12 @@ def _try_launch_amd_fused_w8a8(
     bitstreams: torch.Tensor,
     block_scales: torch.Tensor,
     scale: torch.Tensor,
-    row_offsets: torch.Tensor | None,
+    row_offsets: torch.Tensor,
     bias: torch.Tensor | None,
     output: torch.Tensor,
     *,
     num_sms: int,
     block_size: int,
-    bytes_per_block: int,
-    variable_rows: bool,
     target: AcceleratorTarget,
 ) -> bool:
     """Resolve and launch RDNA4 INT8 GEMV (M <= 8) or Gluon W8A8 WMMA (M = 9..512)."""
@@ -534,9 +469,7 @@ def _try_launch_amd_fused_w8a8(
         out_features=n,
         in_features=k,
         block_size=block_size,
-        bytes_per_block=bytes_per_block,
         input_dtype=output.dtype,
-        variable_rows=variable_rows,
         stream_bytes=bitstreams.numel(),
     )
     if int8_gemv_schedule is not None:
@@ -548,11 +481,9 @@ def _try_launch_amd_fused_w8a8(
             k=k,
             blocks_per_row=blocks_per_row,
             block_size=block_size,
-            bytes_per_block=bytes_per_block,
             block_m=int8_gemv_schedule.block_m,
             block_n=int8_gemv_schedule.block_n,
             has_bias=bias is not None,
-            variable_rows=variable_rows,
         )
         return amd_gemv_int8.launch_w8a8_gemv(
             input_qdata,
@@ -573,8 +504,6 @@ def _try_launch_amd_fused_w8a8(
         out_features=n,
         in_features=k,
         block_size=block_size,
-        bytes_per_block=bytes_per_block,
-        variable_rows=variable_rows,
         num_sms=num_sms,
         stream_bytes=bitstreams.numel(),
     )
@@ -588,11 +517,9 @@ def _try_launch_amd_fused_w8a8(
         k=k,
         blocks_per_row=blocks_per_row,
         block_size=block_size,
-        bytes_per_block=bytes_per_block,
         block_m=amd_schedule.block_m,
         block_n=amd_schedule.block_n,
         has_bias=bias is not None,
-        variable_rows=variable_rows,
     )
     return amd_gluon.launch_w8a8(
         input_qdata,
@@ -615,14 +542,12 @@ def _try_launch_nvidia_fused_w8a8(
     bitstreams: torch.Tensor,
     block_scales: torch.Tensor,
     scale: torch.Tensor,
-    row_offsets: torch.Tensor | None,
+    row_offsets: torch.Tensor,
     bias: torch.Tensor | None,
     output: torch.Tensor,
     *,
     num_sms: int,
     block_size: int,
-    bytes_per_block: int,
-    variable_rows: bool,
     target: AcceleratorTarget,
 ) -> bool:
     """Resolve SM12x ``dp4a`` W8A8 GEMV or Gluon SMEM ``mma_v2`` schedule and launch."""
@@ -637,9 +562,7 @@ def _try_launch_nvidia_fused_w8a8(
         out_features=n,
         in_features=k,
         block_size=block_size,
-        bytes_per_block=bytes_per_block,
         input_dtype=output.dtype,
-        variable_rows=variable_rows,
     )
     if gemv_schedule is not None:
         from ._nvidia import gemv_w8a8 as nvidia_gemv_w8a8  # noqa: PLC0415
@@ -664,8 +587,6 @@ def _try_launch_nvidia_fused_w8a8(
         out_features=n,
         in_features=k,
         block_size=block_size,
-        bytes_per_block=bytes_per_block,
-        variable_rows=variable_rows,
         stream_bytes=bitstreams.numel(),
     )
     if nvidia_schedule is None:
@@ -676,11 +597,9 @@ def _try_launch_nvidia_fused_w8a8(
         k=k,
         blocks_per_row=blocks_per_row,
         block_size=block_size,
-        bytes_per_block=bytes_per_block,
         block_m=nvidia_schedule.block_m,
         block_n=nvidia_schedule.block_n,
         has_bias=bias is not None,
-        variable_rows=variable_rows,
     )
     from ._nvidia import gluon as nvidia_gluon  # noqa: PLC0415
 
@@ -705,7 +624,7 @@ def _try_launch_fused_w8a8(
     bitstreams: torch.Tensor,
     block_scales: torch.Tensor,
     scale: torch.Tensor,
-    row_offsets: torch.Tensor | None,
+    row_offsets: torch.Tensor,
     bias: torch.Tensor | None,
     output: torch.Tensor,
     *,
@@ -713,48 +632,32 @@ def _try_launch_fused_w8a8(
     target: AcceleratorTarget,
 ) -> bool:
     """Validate shared W8A8 operands and launch fused vendor INT8 GEMV or Gluon WMMA."""
+    n = block_scales.shape[0]
     if (
         input_qdata.ndim != 2
         or output.ndim != 2
         or input_qdata.dtype != torch.int8
         or input_scale.dtype != torch.float32
         or bitstreams.dtype != torch.uint8
+        or bitstreams.ndim != 1
+        or bitstreams.numel() % 4 != 0
         or block_scales.dtype != torch.uint8
         or scale.dtype != torch.float32
+        or row_offsets.dtype != torch.int32
+        or row_offsets.ndim != 1
+        or row_offsets.shape[0] != n + 1
         or not input_qdata.is_contiguous()
         or not input_scale.is_contiguous()
         or not bitstreams.is_contiguous()
         or not block_scales.is_contiguous()
         or not scale.is_contiguous()
+        or not row_offsets.is_contiguous()
         or not output.is_contiguous()
-        or output.shape != (input_qdata.shape[0], block_scales.shape[0])
+        or output.shape != (input_qdata.shape[0], n)
         or input_scale.numel() != input_qdata.shape[0]
-        or scale.numel() != block_scales.shape[0]
-        or (
-            bias is not None
-            and (
-                bias.ndim != 1 or bias.shape[0] != block_scales.shape[0] or not bias.is_contiguous()
-            )
-        )
+        or scale.numel() != n
+        or (bias is not None and (bias.ndim != 1 or bias.shape[0] != n or not bias.is_contiguous()))
     ):
-        return False
-
-    n, blocks_per_row = block_scales.shape
-
-    variable_rows = row_offsets is not None
-    if variable_rows:
-        valid_layout = (
-            bitstreams.ndim == 1
-            and row_offsets.ndim == 1
-            and row_offsets.shape[0] == n + 1
-            and row_offsets.dtype == torch.int32
-            and row_offsets.is_contiguous()
-        )
-        bytes_per_block = 0
-    else:
-        valid_layout = bitstreams.ndim == 3 and bitstreams.shape[:2] == (n, blocks_per_row)
-        bytes_per_block = bitstreams.shape[2] if valid_layout else 0
-    if not valid_layout:
         return False
 
     num_sms = device_sm_count(input_qdata.device)
@@ -770,8 +673,6 @@ def _try_launch_fused_w8a8(
             output,
             num_sms=num_sms,
             block_size=block_size,
-            bytes_per_block=bytes_per_block,
-            variable_rows=variable_rows,
             target=target,
         )
 
@@ -788,8 +689,6 @@ def _try_launch_fused_w8a8(
         output,
         num_sms=num_sms,
         block_size=block_size,
-        bytes_per_block=bytes_per_block,
-        variable_rows=variable_rows,
         target=target,
     )
 
@@ -800,7 +699,7 @@ def _linear_w8a8_prepared(
     bitstreams: torch.Tensor,
     block_scales: torch.Tensor,
     scale: torch.Tensor,
-    row_offsets: torch.Tensor | None,
+    row_offsets: torch.Tensor,
     bias: torch.Tensor | None,
     block_size: int,
     logical_dtype: torch.dtype,
@@ -845,30 +744,17 @@ def _linear_w8a8_prepared(
     q_scratch = torch.empty((chunk_rows, in_features), device=input_qdata.device, dtype=torch.int8)
     block_scales_u8 = block_scales
 
-    layout = (
-        TrellisLayout.from_storage(block_size, bitstreams.shape[2]) if row_offsets is None else None
-    )
-
     for start in range(0, out_features, chunk_rows):
         end = min(start + chunk_rows, out_features)
         q_view = q_scratch[: end - start]
-        if row_offsets is None:
-            assert layout is not None
-            decode_int8_out(
-                bitstreams[start:end].view(-1, layout.bytes_per_block),
-                block_scales_u8[start:end].view(-1),
-                layout,
-                q_view,
-            )
-        else:
-            decode_variable_rows_int8_out(
-                bitstreams,
-                block_scales_u8[start:end],
-                row_offsets,
-                block_size,
-                q_view,
-                row_start=start,
-            )
+        decode_variable_rows_int8_out(
+            bitstreams,
+            block_scales_u8[start:end],
+            row_offsets,
+            block_size,
+            q_view,
+            row_start=start,
+        )
         chunk_bias = None if bias is None else bias[start:end]
         int8_backend.linear_prepared(
             q_2d,
@@ -889,7 +775,7 @@ def linear_prepared(
     bitstreams: torch.Tensor,
     block_scales: torch.Tensor,
     scale: torch.Tensor,
-    row_offsets: torch.Tensor | None,
+    row_offsets: torch.Tensor,
     bias: torch.Tensor | None,
     block_size: int,
     logical_dtype: torch.dtype,
@@ -926,7 +812,7 @@ def _linear_w8a8(
     bitstreams: torch.Tensor,
     block_scales: torch.Tensor,
     scale: torch.Tensor,
-    row_offsets: torch.Tensor | None,
+    row_offsets: torch.Tensor,
     bias: torch.Tensor | None,
     block_size: int,
     group_size: int,
@@ -968,7 +854,7 @@ def linear(
     bitstreams: torch.Tensor,
     block_scales: torch.Tensor,
     scale: torch.Tensor,
-    row_offsets: torch.Tensor | None,
+    row_offsets: torch.Tensor,
     bias: torch.Tensor | None,
     block_size: int,
     group_size: int,

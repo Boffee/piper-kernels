@@ -7,25 +7,7 @@ import torch
 from piper_kernels.ops._linear._dispatch import empty_linear_output
 from piper_kernels.ops._linear.convrot.int8 import reference as int8_reference
 from piper_kernels.weights._convrot._rotation import rotate_groups
-from piper_kernels.weights.trellis._layout import TrellisLayout
-from piper_kernels.weights.trellis._reference import (
-    decode_reference,
-    decode_variable_rows_reference,
-)
-
-
-def _decode_trellis_qdata(
-    bitstreams: torch.Tensor,
-    block_scales: torch.Tensor,
-    row_offsets: torch.Tensor | None,
-    block_size: int,
-) -> torch.Tensor:
-    out_features, blocks_per_row = block_scales.shape
-    in_features = blocks_per_row * block_size
-    if row_offsets is None:
-        layout = TrellisLayout.from_storage(block_size, bitstreams.shape[2])
-        return decode_reference(bitstreams, block_scales, layout).reshape(out_features, in_features)
-    return decode_variable_rows_reference(bitstreams, block_scales, row_offsets, block_size)
+from piper_kernels.weights.trellis._reference import decode_variable_rows_reference
 
 
 def linear_a16(
@@ -33,7 +15,7 @@ def linear_a16(
     bitstreams: torch.Tensor,
     block_scales: torch.Tensor,
     scale: torch.Tensor,
-    row_offsets: torch.Tensor | None,
+    row_offsets: torch.Tensor,
     bias: torch.Tensor | None,
     block_size: int,
     group_size: int,
@@ -48,7 +30,7 @@ def linear_a16(
     leading_shape = input.shape[:-1]
     rows = math.prod(leading_shape)
     with torch.amp.autocast(input.device.type, enabled=False):
-        qdata = _decode_trellis_qdata(bitstreams, block_scales, row_offsets, block_size)
+        qdata = decode_variable_rows_reference(bitstreams, block_scales, row_offsets, block_size)
         rotated = rotate_groups(input.reshape(rows, in_features).float(), group_size)
         accumulated = torch.matmul(rotated, qdata.float().T)
         accumulated.mul_(scale.reshape(1, out_features).to(torch.float32))
@@ -63,7 +45,7 @@ def linear_w8a8_prepared(
     bitstreams: torch.Tensor,
     block_scales: torch.Tensor,
     scale: torch.Tensor,
-    row_offsets: torch.Tensor | None,
+    row_offsets: torch.Tensor,
     bias: torch.Tensor | None,
     block_size: int,
     logical_dtype: torch.dtype,
@@ -79,7 +61,7 @@ def linear_w8a8_prepared(
             return input_qdata.new_zeros((*leading_shape, out_features), dtype=logical_dtype)
         return bias.to(logical_dtype).expand(*leading_shape, out_features).clone()
     with torch.amp.autocast(input_qdata.device.type, enabled=False):
-        qdata = _decode_trellis_qdata(bitstreams, block_scales, row_offsets, block_size)
+        qdata = decode_variable_rows_reference(bitstreams, block_scales, row_offsets, block_size)
         return int8_reference.linear_prepared(
             input_qdata,
             input_scale,
@@ -95,7 +77,7 @@ def linear_w8a8(
     bitstreams: torch.Tensor,
     block_scales: torch.Tensor,
     scale: torch.Tensor,
-    row_offsets: torch.Tensor | None,
+    row_offsets: torch.Tensor,
     bias: torch.Tensor | None,
     block_size: int,
     group_size: int,
@@ -107,7 +89,7 @@ def linear_w8a8(
     if empty is not None:
         return empty
     with torch.amp.autocast(input.device.type, enabled=False):
-        qdata = _decode_trellis_qdata(bitstreams, block_scales, row_offsets, block_size)
+        qdata = decode_variable_rows_reference(bitstreams, block_scales, row_offsets, block_size)
         return int8_reference.linear(input, qdata, scale, group_size, bias)
 
 
