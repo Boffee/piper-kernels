@@ -14,9 +14,7 @@ from piper_kernels._triton.primitives import (
 )
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.weights.trellis._layout import validate_block_size
-
-from ._policy import select_schedule
-from .triton import REDUCE_BLOCK_N, trellis_gemv_splitk_kernel, trellis_splitk_reduce_kernel
+from piper_kernels.weights.trellis._triton import _decode_stream_flags, decode_int8_kernel
 
 
 def _compile_amd_kernels(  # noqa: PLR0913
@@ -164,6 +162,45 @@ def _compile_nvidia_kernels(  # noqa: PLR0913
         )
 
 
+def _compile_decode_kernel(
+    target: GPUTarget,
+    accel: AcceleratorTarget,
+    *,
+    block_size: int,
+    compile_fn: TritonCompileFn,
+) -> triton.compiler.CompiledKernel:
+    tile_steps = triton.next_power_of_2(block_size)
+    use_dp4a, use_sad_u8, num_warps = _decode_stream_flags(accel)
+    return compile_fn(
+        ASTSource(
+            decode_int8_kernel,
+            {
+                "bitstreams": "*u8",
+                "block_scales": "*u8",
+                "qdata": "*i8",
+                "row_offsets": "*i32",
+                "num_blocks": "i32",
+                "blocks_per_row": "i32",
+                "bitstreams_bytes": "i64",
+                "block_size": "i32",
+                "row_start": "i32",
+            },
+            constexprs={
+                "tile_steps": tile_steps,
+                "tile_blocks": 4,
+                "exact_pow2": block_size == tile_steps,
+                "use_dp4a": use_dp4a,
+                "q_u32_aligned": (block_size % 4 == 0),
+                "use_sad_u8": use_sad_u8,
+                "row_indices": None,
+                "has_row_indices": False,
+            },
+        ),
+        target,
+        {"num_warps": num_warps},
+    )
+
+
 def compile_trellis_kernels(
     target: GPUTarget,
     *,
@@ -176,7 +213,7 @@ def compile_trellis_kernels(
     num_sms: int = 64,
     compile_fn: TritonCompileFn = default_triton_compile,
 ) -> dict[str, triton.compiler.CompiledKernel]:
-    """Compile production Trellis GEMV, Split-K reduce, and vendor Gluon kernels."""
+    """Compile production Trellis W8A8 linear kernels (vendor Gluon or INT8 scratch decode)."""
     if rows <= 0 or out_features <= 0 or input_features <= 0 or num_sms <= 0:
         raise ValueError("Workload dimensions and SM count must be positive integers")
     validate_block_size(block_size)
@@ -189,114 +226,8 @@ def compile_trellis_kernels(
     if bias_dtype is not None and bias_dtype not in TRITON_FLOAT_POINTER_TYPES:
         raise ValueError(f"Unsupported Trellis bias dtype: {bias_dtype}")
 
-    out_ty = TRITON_FLOAT_POINTER_TYPES[input_dtype]
-    has_bias = bias_dtype is not None
-    bias_signature = (
-        {} if bias_dtype is None else {"bias_ptr": TRITON_FLOAT_POINTER_TYPES[bias_dtype]}
-    )
-    bias_constexpr: dict[str, object] = {"bias_ptr": None} if bias_dtype is None else {}
-    blocks_per_row = input_features // block_size
-    effective_bytes = ((4 * block_size + 31) // 32) * 4
-    weight_bytes = out_features * blocks_per_row * effective_bytes
-
-    tile_steps = triton.next_power_of_2(block_size)
     accel = AcceleratorTarget.from_compiler_target(target)
-    schedule = select_schedule(
-        accel,
-        num_sms,
-        rows,
-        out_features,
-        blocks_per_row,
-        weight_bytes,
-    )
-    is_splitk = schedule.split_k > 1
-    exact_pow2 = block_size == tile_steps
-
-    gemv_signature: dict[str, str] = {
-        "x_rot_ptr": "*fp32",
-        "bitstreams_ptr": "*u8",
-        "block_scales_ptr": "*u8",
-        "row_scale_ptr": "*fp32",
-        **bias_signature,
-        "row_offsets_ptr": "*i32",
-        "output_ptr": "*fp32" if is_splitk else out_ty,
-        "rows": "i32",
-        "out_features": "i32",
-        "blocks_per_row": "i32",
-        "bitstreams_bytes": "i64",
-        "block_size": "i32",
-        "stride_xm": "i32",
-        "stride_om": "i32",
-        "split_k": "i32",
-    }
-    gemv_constexprs: dict[str, object] = {
-        **bias_constexpr,
-        "tile_steps": tile_steps,
-        "block_m": schedule.block_m,
-        "block_n": schedule.block_n,
-        "is_splitk": is_splitk,
-        "exact_pow2": exact_pow2,
-        "has_bias": has_bias,
-        "use_dp4a": schedule.use_dp4a,
-        "use_sad_u8": schedule.use_sad_u8,
-        "split_x_loads": schedule.split_x_loads,
-        "x_mul4": (block_size % 4 == 0 and input_features % 4 == 0),
-        "unroll_k": schedule.unroll_k,
-    }
-
-    gemv_attrs = {
-        (trellis_gemv_splitk_kernel.arg_names.index(name),): [["tt.divisibility", 16]]
-        for name in (
-            "x_rot_ptr",
-            "bitstreams_ptr",
-            "block_scales_ptr",
-            "row_scale_ptr",
-            "row_offsets_ptr",
-            "output_ptr",
-        )
-    }
-    compile_options: dict[str, object] = {
-        "num_warps": schedule.num_warps,
-        "num_stages": schedule.num_stages,
-    }
-    compiled: dict[str, triton.compiler.CompiledKernel] = {
-        "gemv": compile_fn(
-            ASTSource(
-                trellis_gemv_splitk_kernel,
-                gemv_signature,
-                attrs=gemv_attrs,
-                constexprs=gemv_constexprs,
-            ),
-            target,
-            compile_options,
-        )
-    }
-
-    def compile_reduce() -> triton.compiler.CompiledKernel:
-        return compile_fn(
-            ASTSource(
-                trellis_splitk_reduce_kernel,
-                {
-                    "partial_ptr": "*fp32",
-                    "row_scale_ptr": "*fp32",
-                    **bias_signature,
-                    "output_ptr": out_ty,
-                    "rows": "i32",
-                    "out_features": "i32",
-                    "split_k": "i32",
-                },
-                constexprs={
-                    **bias_constexpr,
-                    "block_n": REDUCE_BLOCK_N,
-                    "has_bias": has_bias,
-                },
-            ),
-            target,
-            {"num_warps": 4},
-        )
-
-    if is_splitk:
-        compiled["reduce"] = compile_reduce()
+    compiled: dict[str, triton.compiler.CompiledKernel] = {}
     if accel.is_amd_hip:
         _compile_amd_kernels(
             target,
@@ -324,6 +255,10 @@ def compile_trellis_kernels(
             bias_dtype=bias_dtype,
             num_sms=num_sms,
             compile_fn=compile_fn,
+        )
+    if not compiled:
+        compiled["decode"] = _compile_decode_kernel(
+            target, accel, block_size=block_size, compile_fn=compile_fn
         )
     return compiled
 

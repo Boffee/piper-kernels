@@ -20,7 +20,6 @@ import torch
 import triton
 import triton.language as tl
 
-from piper_kernels._triton.primitives import splitk_tile_bounds
 from piper_kernels._triton.runtime import device_context
 from piper_kernels._triton.targets import GFX120X_ARCHITECTURES, AcceleratorTarget
 
@@ -80,17 +79,9 @@ def _load_u32_word(
     word_off,
     full_words,
     valid,
-    evict_first: tl.constexpr = False,
 ):
     """Load a 4-byte-aligned LE uint32 word within ``full_words`` (0 outside bounds)."""
     idx = (base_byte >> 2) + word_off.to(tl.int64)
-    if evict_first:
-        return tl.load(
-            u32_ptr + idx,
-            mask=valid & (idx < full_words),
-            other=0,
-            eviction_policy="evict_first",
-        )
     return tl.load(u32_ptr + idx, mask=valid & (idx < full_words), other=0)
 
 
@@ -125,25 +116,10 @@ def _decode_words_2(
     fw1,
     full_words,
     valid,
-    evict_first: tl.constexpr = False,
 ):
     """Load circular 4-byte-aligned LE uint32 pair ``(w0, w1)`` at words ``(fw0, fw1)``."""
-    w0 = _load_u32_word(
-        u32_ptr,
-        base_byte,
-        fw0,
-        full_words,
-        valid,
-        evict_first=evict_first,
-    )
-    w1 = _load_u32_word(
-        u32_ptr,
-        base_byte,
-        fw1,
-        full_words,
-        valid,
-        evict_first=evict_first,
-    )
+    w0 = _load_u32_word(u32_ptr, base_byte, fw0, full_words, valid)
+    w1 = _load_u32_word(u32_ptr, base_byte, fw1, full_words, valid)
     return w0, w1
 
 
@@ -168,285 +144,6 @@ def _decode_nums_from_words(
     n0, n1 = _decode_lcg_numerator_pair_i32(st0, use_dp4a=False, use_sad_u8=False)
     n2, n3 = _decode_lcg_numerator_pair_i32(st1, use_dp4a=False, use_sad_u8=False)
     return n0, n1, n2, n3
-
-
-@triton.jit
-def load_x_rot_4(
-    x_rot_ptr,
-    x_row_base,
-    ms,
-    m_mask,
-    b,
-    steps_all,
-    first_weight,
-    block_size,
-    stride_xm,
-    tile_steps: tl.constexpr,
-    block_m: tl.constexpr,
-    exact_pow2: tl.constexpr,
-    x_mul4: tl.constexpr,
-    split_loads: tl.constexpr,
-):
-    """Load four interleaved rotated activations per K-group via vector split or register loads."""
-    b_off = b.to(tl.int64) * block_size
-    num_groups: tl.constexpr = tile_steps // 4
-    if not split_loads:
-        if block_m == 1:
-            base_x = x_row_base + b_off + steps_all
-            x_offs = tl.multiple_of(base_x, 4) if x_mul4 else base_x
-            if exact_pow2:
-                x_all = tl.load(x_rot_ptr + x_offs).to(tl.float32)
-            else:
-                x_all = tl.load(x_rot_ptr + x_offs, mask=steps_all < block_size, other=0.0).to(
-                    tl.float32
-                )
-            xe, xo = tl.split(tl.reshape(x_all, (tile_steps // 2, 2)))
-            x0, x2 = tl.split(tl.reshape(xe, (num_groups, 2)))
-            x1, x3 = tl.split(tl.reshape(xo, (num_groups, 2)))
-        else:
-            x_mask = (
-                m_mask[:, None]
-                if exact_pow2
-                else (m_mask[:, None] & (steps_all < block_size)[None, :])
-            )
-            base_x = ms[:, None].to(tl.int64) * stride_xm + (b_off + steps_all)[None, :]
-            x_offs = tl.multiple_of(base_x, [1, 4]) if x_mul4 else base_x
-            x_all = tl.load(x_rot_ptr + x_offs, mask=x_mask, other=0.0).to(tl.float32)
-            xe, xo = tl.split(tl.reshape(x_all, (block_m, tile_steps // 2, 2)))
-            x0, x2 = tl.split(tl.reshape(xe, (block_m, num_groups, 2)))
-            x1, x3 = tl.split(tl.reshape(xo, (block_m, num_groups, 2)))
-    elif block_m == 1:
-        base = x_row_base + b_off + first_weight
-        if x_mul4:
-            base = tl.multiple_of(base, 4)
-        if exact_pow2:
-            x0 = tl.load(x_rot_ptr + base).to(tl.float32)
-            x1 = tl.load(x_rot_ptr + base + 1).to(tl.float32)
-            x2 = tl.load(x_rot_ptr + base + 2).to(tl.float32)
-            x3 = tl.load(x_rot_ptr + base + 3).to(tl.float32)
-        else:
-            x0 = tl.load(x_rot_ptr + base, mask=first_weight < block_size, other=0.0).to(tl.float32)
-            x1 = tl.load(x_rot_ptr + base + 1, mask=(first_weight + 1) < block_size, other=0.0).to(
-                tl.float32
-            )
-            x2 = tl.load(x_rot_ptr + base + 2, mask=(first_weight + 2) < block_size, other=0.0).to(
-                tl.float32
-            )
-            x3 = tl.load(x_rot_ptr + base + 3, mask=(first_weight + 3) < block_size, other=0.0).to(
-                tl.float32
-            )
-    else:
-        base = ms[:, None].to(tl.int64) * stride_xm + (b_off + first_weight)[None, :]
-        if x_mul4:
-            base = tl.multiple_of(base, [1, 4])
-        rm = m_mask[:, None]
-        m0 = rm if exact_pow2 else (rm & (first_weight < block_size)[None, :])
-        m1 = rm if exact_pow2 else (rm & ((first_weight + 1) < block_size)[None, :])
-        m2 = rm if exact_pow2 else (rm & ((first_weight + 2) < block_size)[None, :])
-        m3 = rm if exact_pow2 else (rm & ((first_weight + 3) < block_size)[None, :])
-        x0 = tl.load(x_rot_ptr + base, mask=m0, other=0.0).to(tl.float32)
-        x1 = tl.load(x_rot_ptr + base + 1, mask=m1, other=0.0).to(tl.float32)
-        x2 = tl.load(x_rot_ptr + base + 2, mask=m2, other=0.0).to(tl.float32)
-        x3 = tl.load(x_rot_ptr + base + 3, mask=m3, other=0.0).to(tl.float32)
-    return x0, x1, x2, x3
-
-
-@triton.jit
-def fma_4steps(acc, x0, x1, x2, x3, q0, q1, q2, q3, block_m: tl.constexpr):
-    """Accumulate decoded 4-weight dot products into ``acc``."""
-    if block_m == 1:
-        acc += x0 * q0 + x1 * q1 + x2 * q2 + x3 * q3
-    else:
-        acc += x0 * q0[None, :] + x1 * q1[None, :] + x2 * q2[None, :] + x3 * q3[None, :]
-    return acc
-
-
-@triton.jit
-def decode_scaled_4(
-    u32_ptr,
-    block_scales_ptr,
-    blk_idx,
-    base_byte,
-    fw0,
-    fw1,
-    rel0,
-    d1,
-    full_words,
-    non_empty,
-    use_dp4a: tl.constexpr,
-    use_sad_u8: tl.constexpr,
-):
-    """Decode one 2-state (4-weight) trellis group into exact canonical INT8 values as FP32."""
-    w0, w1 = _decode_words_2(
-        u32_ptr,
-        base_byte,
-        fw0,
-        fw1,
-        full_words,
-        non_empty,
-        evict_first=True,
-    )
-    n0, n1, n2, n3 = _decode_nums_from_words(
-        w0, w1, rel0, d1, use_dp4a=use_dp4a, use_sad_u8=use_sad_u8
-    )
-    sc = tl.load(block_scales_ptr + blk_idx, eviction_policy="evict_first")
-    mb = (sc & _BLOCK_SCALE_MASK).to(tl.int32)
-    q0 = ((n0 * mb + _BLOCK_SCALE_ROUND) >> _BLOCK_SCALE_SHIFT).to(tl.float32)
-    q1 = ((n1 * mb + _BLOCK_SCALE_ROUND) >> _BLOCK_SCALE_SHIFT).to(tl.float32)
-    q2 = ((n2 * mb + _BLOCK_SCALE_ROUND) >> _BLOCK_SCALE_SHIFT).to(tl.float32)
-    q3 = ((n3 * mb + _BLOCK_SCALE_ROUND) >> _BLOCK_SCALE_SHIFT).to(tl.float32)
-    return q0, q1, q2, q3
-
-
-@triton.jit
-def gemv_accumulate_k_blocks(
-    x_rot_ptr,
-    bitstreams_ptr,
-    block_scales_ptr,
-    row_blk_base,
-    row_base_bytes,
-    width64,
-    fw0,
-    fw1,
-    rel0,
-    d1,
-    m0,
-    ms,
-    m_mask,
-    pid_k,
-    blocks_per_row,
-    limit_bytes,
-    block_size,
-    stride_xm,
-    split_k,
-    non_empty,
-    row_blk_base1=None,
-    row_base_bytes1=None,
-    width64_1=None,
-    fw0_1=None,
-    fw1_1=None,
-    rel0_1=None,
-    d1_1=None,
-    non_empty1=None,
-    tile_steps: tl.constexpr = 256,
-    block_m: tl.constexpr = 1,
-    exact_pow2: tl.constexpr = True,
-    use_dp4a: tl.constexpr = False,
-    x_mul4: tl.constexpr = True,
-    unroll_k: tl.constexpr = 1,
-    block_n: tl.constexpr = 1,
-    use_sad_u8: tl.constexpr = False,
-    split_x_loads: tl.constexpr = False,
-):
-    """Run the unified single- or paired-row LE fixed-point K-block accumulation loop."""
-    b_start, b_end = splitk_tile_bounds(blocks_per_row, pid_k, split_k)
-    u32_ptr = bitstreams_ptr.to(tl.pointer_type(tl.uint32))
-    full_words = limit_bytes >> 2
-    num_groups: tl.constexpr = tile_steps // 4
-    steps_all = tl.arange(0, tile_steps)
-    first_weight = tl.arange(0, num_groups) * 4
-    x_row_base = m0.to(tl.int64) * stride_xm
-
-    acc0 = (
-        tl.zeros((num_groups,), dtype=tl.float32)
-        if block_m == 1
-        else tl.zeros((block_m, num_groups), dtype=tl.float32)
-    )
-    acc1 = (
-        (
-            tl.zeros((num_groups,), dtype=tl.float32)
-            if block_m == 1
-            else tl.zeros((block_m, num_groups), dtype=tl.float32)
-        )
-        if block_n == 2
-        else acc0
-    )
-    for b in tl.range(  # pyright: ignore[reportGeneralTypeIssues]
-        b_start, b_end, loop_unroll_factor=unroll_k
-    ):
-        b64 = tl.full((), b, tl.int64)
-        if split_x_loads:
-            x0, x1, x2, x3 = load_x_rot_4(
-                x_rot_ptr,
-                x_row_base,
-                ms,
-                m_mask,
-                b,
-                steps_all,
-                first_weight,
-                block_size,
-                stride_xm,
-                tile_steps=tile_steps,
-                block_m=block_m,
-                exact_pow2=exact_pow2,
-                x_mul4=x_mul4,
-                split_loads=True,
-            )
-            q0, q1, q2, q3 = decode_scaled_4(
-                u32_ptr,
-                block_scales_ptr,
-                row_blk_base + b,
-                row_base_bytes + b64 * width64,
-                fw0,
-                fw1,
-                rel0,
-                d1,
-                full_words,
-                non_empty,
-                use_dp4a=use_dp4a,
-                use_sad_u8=use_sad_u8,
-            )
-        else:
-            q0, q1, q2, q3 = decode_scaled_4(
-                u32_ptr,
-                block_scales_ptr,
-                row_blk_base + b,
-                row_base_bytes + b64 * width64,
-                fw0,
-                fw1,
-                rel0,
-                d1,
-                full_words,
-                non_empty,
-                use_dp4a=use_dp4a,
-                use_sad_u8=use_sad_u8,
-            )
-            x0, x1, x2, x3 = load_x_rot_4(
-                x_rot_ptr,
-                x_row_base,
-                ms,
-                m_mask,
-                b,
-                steps_all,
-                first_weight,
-                block_size,
-                stride_xm,
-                tile_steps=tile_steps,
-                block_m=block_m,
-                exact_pow2=exact_pow2,
-                x_mul4=x_mul4,
-                split_loads=False,
-            )
-        acc0 = fma_4steps(acc0, x0, x1, x2, x3, q0, q1, q2, q3, block_m)
-        if block_n == 2:
-            r0, r1, r2, r3 = decode_scaled_4(
-                u32_ptr,
-                block_scales_ptr,
-                row_blk_base1 + b,
-                row_base_bytes1 + b64 * width64_1,
-                fw0_1,
-                fw1_1,
-                rel0_1,
-                d1_1,
-                full_words,
-                non_empty1,
-                use_dp4a=use_dp4a,
-                use_sad_u8=use_sad_u8,
-            )
-            acc1 = fma_4steps(acc1, x0, x1, x2, x3, r0, r1, r2, r3, block_m)
-    res0 = acc0[None, :] if block_m == 1 else acc0
-    res1 = acc1[None, :] if block_m == 1 else acc1
-    return res0, res1
 
 
 @triton.jit
@@ -926,12 +623,8 @@ def decode_slots_int8_out(
 
 __all__ = [
     "decode_int8_kernel",
-    "decode_scaled_4",
     "decode_slots_int8_kernel",
     "decode_slots_int8_out",
     "decode_variable_rows_int8_out",
-    "fma_4steps",
-    "gemv_accumulate_k_blocks",
     "le_step_bits_2",
-    "load_x_rot_4",
 ]

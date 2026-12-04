@@ -414,16 +414,14 @@ trellis_weight.transcode_into(int8_weight)
 `ConvRotTrellisTensor.from_quantized(...)`, accepts `TrellisStorage.from_hp`
 arguments directly via `ConvRotTrellisTensor.from_hp(...)`, preserves an optional
 FP32 scalar `act_per_tensor_scale` across storage transport, transpose, sharding, and
-`ConvRotInt8Tensor` transcoding (direct `F.linear` continues to run A16 / dynamic W8A8),
+`ConvRotInt8Tensor` transcoding (direct `F.linear` continues to run dynamic W8A8),
 and supports `dequantize()` (decoding the exact canonical Fix8+Rnd INT8 weights bit-exact
-with `ConvRotInt8Tensor`) and transposed `mm`/`addmm`/`matmul` on GPU; on NVIDIA
-SM80+ and AMD RDNA4 all batch sizes run dynamic W8A8 matching `ConvRotInt8` (directly from
-packed bitstreams via fused Gluon W8A8 kernels, with bounded scratch-decoded INT8 fallback
-for ineligible shapes), whereas on other supported GPUs small-batch execution keeps high-precision
-activations against the same canonical INT8 weights while larger batches run dynamic W8A8 on
-supported backends (CPU linear execution raises `ValueError`, while CPU storage, sharding,
-`dequantize()`, and row-only `F.embedding` remain supported; in-place weight updates are
-unsupported on `ConvRotTrellisTensor`).
+with `ConvRotInt8Tensor`) and transposed `mm`/`addmm`/`matmul` on GPU; all batch sizes on
+supported NVIDIA and AMD GPUs run dynamic W8A8 matching `ConvRotInt8` (directly from
+packed bitstreams via fused Gluon W8A8 kernels on NVIDIA SM80+ and AMD RDNA4, with bounded
+scratch-decoded INT8 fallback for remaining shapes and targets; CPU linear execution raises
+`ValueError`, while CPU storage, sharding, `dequantize()`, and row-only `F.embedding` remain
+supported; in-place weight updates are unsupported on `ConvRotTrellisTensor`).
 
 A checkpoint stores `(bitstreams, block_scales, scale, row_offsets, block_size, group_size)`.
 `bitstreams` is always 1-D row-concatenated `uint8 [total_bytes]` with 4-byte-aligned length,
@@ -491,7 +489,7 @@ q, k, v = linear_projections(x, [(w_q, b_q), (w_k, b_k), (w_v, b_v)])
   `piper_kernels.rms_norm(..., residual=residual)` (`residual` and `norm_out` must have no internal
   element aliasing and must not overlap weights, biases, `norm_weight`, `norm_gate`, each other, or
   partially-overlapping views of `input`; an identical full alias with `input` is allowed). On
-  supported GPUs, `ConvRotInt8Tensor` and SM80+/RDNA4 `ConvRotTrellisTensor` / ConvRot `MoEWeights`
+  supported GPUs, `ConvRotInt8Tensor`, `ConvRotTrellisTensor`, and ConvRot `MoEWeights`
   fuse `(residual_add +) rms_norm (+ gate + norm_out) + ConvRot + INT8 quantize` into a single
   Triton kernel (including grouped `[G, H]` per-group rows and single-pass flattened rows where
   `H % group_size == 0` and `next_pow2(G) * max(group_size, next_pow2(H)) <= 8192`, composing
@@ -509,16 +507,14 @@ q, k, v = linear_projections(x, [(w_q, b_q), (w_k, b_k), (w_v, b_v)])
   `piper_kernels.ops.hc_gate_mix(gate, x)` computes FP32-accumulated
   `(sigmoid(gate) * x).mean(dim=-2)` over `[..., G, H]` streams (accepting `[..., G, H]` or
   flattened `[..., G * H]` gates).
-- On NVIDIA SM80+ and supported AMD GPUs, `ConvRotTrellisTensor` (on SM80+ and RDNA4) and
-  ConvRot Trellis `MoEWeights` prepare the exact same dynamic rotated INT8 `(int8, float32)`
-  snapshot (`format="convrot_int8"`) as dynamic `ConvRotInt8Tensor` / ConvRot INT8 `MoEWeights`
+- On supported NVIDIA and AMD GPUs, `ConvRotTrellisTensor` and ConvRot Trellis
+  `MoEWeights` prepare the exact same dynamic rotated INT8 `(int8, float32)` snapshot
+  (`format="convrot_int8"`) as dynamic `ConvRotInt8Tensor` / ConvRot INT8 `MoEWeights`
   with matching `group_size`. A single `prepare_input` call can be passed to `linear_prepared`,
   `piper_kernels.ffn(..., prepared_input=prepared)`, and
-  `piper_kernels.moe_ffn(..., prepared_input=prepared)` with bit-exact parity. On GPUs
-  without Trellis linear W8A8 support (such as NVIDIA SM75), `ConvRotTrellisTensor` prepares a
-  dense activation (`format="dense"`), while quantized `MoEWeights` execution requires NVIDIA
-  SM80+ or a supported AMD GPU. Quantized input preparation and fused `norm_*` options raise
-  `ValueError` on CPU without mutating `residual`.
+  `piper_kernels.moe_ffn(..., prepared_input=prepared)` with bit-exact parity. Quantized
+  input preparation and fused `norm_*` options raise `ValueError` on CPU without mutating
+  `residual`.
 - `linear_projections` validates all sibling operands up front, deduplicates preparation
   by `(format, logical_dtype, group_size, input_scale_source)`,
   and supports `meta`, `FakeTensorMode`, `torch.compile(fullgraph=True, dynamic=True)`,

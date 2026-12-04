@@ -1,4 +1,4 @@
-"""NVIDIA SM80+ Trellis A16, ``dp4a`` W8A8 GEMV, Gluon ``mma_v2``, and scratch schedules."""
+"""NVIDIA SM80+ Trellis ``dp4a`` W8A8 GEMV, Gluon ``mma_v2``, and scratch schedules."""
 
 from __future__ import annotations
 
@@ -11,15 +11,11 @@ from piper_kernels.ops._linear._splitk import select_split_k
 from piper_kernels.weights.trellis._layout import stored_bytes_bounds
 
 from .._policy import (
-    TRELLIS_A16_MAX_BLOCK_M,
     TRELLIS_DEFAULT_SCRATCH_DECODE_MAX_BYTES,
     TRELLIS_LARGE_SCRATCH_DECODE_MAX_BYTES,
     TRELLIS_LARGE_SCRATCH_MIN_ROWS,
     TRELLIS_SPLITK_MIN_WEIGHT_BYTES,
-    TrellisLinearSchedule,
     default_w8a8_scratch_budget,
-    select_default_schedule,
-    trellis_block_m,
     w8a8_chunk_rows,
 )
 
@@ -32,8 +28,6 @@ _SM12X_GLUON_M64_SPLITK_PARTIAL_BYTES = 32 * 1024 * 1024
 _SM12X_GLUON_M128_SPLITK_PARTIAL_BYTES = 16 * 1024 * 1024
 
 _SM120_SPLITK_MIN_WEIGHT_BYTES = 4 * 1024 * 1024
-_SM120_SPLITK_MAX = 16
-_SM120_FP32_WORKSPACE_BYTES = 64 * 1024 * 1024
 _SM120_LARGE_WEIGHT_DECODED_BYTES = 128 * 1024 * 1024
 _SM120_LARGE_WEIGHT_MAX_SMALL_BATCH = 128
 _SM120_GLUON_TMA_MIN_PRODUCT = 128 * 72
@@ -81,65 +75,6 @@ def w8a8_scratch_budget(
                 return TRELLIS_LARGE_SCRATCH_DECODE_MAX_BYTES
         return TRELLIS_DEFAULT_SCRATCH_DECODE_MAX_BYTES
     return default_w8a8_scratch_budget(rows)
-
-
-def select_schedule(
-    target: AcceleratorTarget,
-    num_sms: int,
-    rows: int,
-    out_features: int,
-    blocks_per_row: int,
-    weight_bytes: int,
-) -> TrellisLinearSchedule:
-    """Resolve the NVIDIA Trellis A16 GEMV schedule for ``target`` and workload dimensions."""
-    if not target.is_sm12x:
-        return select_default_schedule(
-            num_sms, rows, out_features, blocks_per_row, weight_bytes, use_dp4a=True
-        )
-    block_m = trellis_block_m(rows)
-    if rows > TRELLIS_A16_MAX_BLOCK_M:
-        return TrellisLinearSchedule(
-            block_m=block_m,
-            num_warps=2,
-            split_k=1,
-            unroll_k=1,
-            use_dp4a=True,
-        )
-    block_n = 2 if block_m in (1, 4) else 1
-    max_split_k = min(
-        _SM120_SPLITK_MAX,
-        max(1, _SM120_FP32_WORKSPACE_BYTES // max(1, rows * out_features * 4)),
-    )
-    output_tiles = ((out_features + block_n - 1) // block_n) * ((rows + block_m - 1) // block_m)
-    min_weight_bytes = (
-        TRELLIS_SPLITK_MIN_WEIGHT_BYTES
-        if output_tiles <= num_sms
-        else _SM120_SPLITK_MIN_WEIGHT_BYTES
-    )
-    split_k = (
-        select_split_k(
-            num_sms,
-            output_tiles=output_tiles,
-            k_tiles=blocks_per_row,
-            weight_bytes=weight_bytes,
-            min_weight_bytes=min_weight_bytes,
-            max_split_k=max_split_k,
-            cta_multiplier=100 // block_n,
-            min_k_tiles=8,
-            min_tiles_per_split=8,
-            round_up=False,
-        )
-        if max_split_k > 1
-        else 1
-    )
-    return TrellisLinearSchedule(
-        block_m=block_m,
-        num_warps=2 if block_m == 4 else 1,
-        split_k=split_k,
-        unroll_k=2 if block_m <= 4 else 1,
-        use_dp4a=True,
-        block_n=block_n,
-    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -371,7 +306,6 @@ __all__ = [
     "NvidiaGluonW8A8Schedule",
     "NvidiaW8A8GemvSchedule",
     "select_gluon_w8a8_schedule",
-    "select_schedule",
     "select_w8a8_gemv_schedule",
     "w8a8_scratch_budget",
 ]

@@ -481,9 +481,12 @@ def test_meta_prepare_linear_and_projections(
 
     probe = forbid_device_probes(monkeypatch)
     with forbid_triton_driver() as guard:
+        prep_trellis = prepare_input(x, w_trellis, activation_fn=activation_fn)
         outs = linear_projections(x, [w_dense, w_int8, w_trellis], activation_fn=activation_fn)
     assert probe.call_count == 0
     assert guard.call_count == 0
+    assert prep_trellis.format == "convrot_int8"
+    assert prep_trellis.scale is not None
     expected_n = (16, 32, 24)
     for out, n in zip(outs, expected_n, strict=True):
         assert out.device.type == "meta"
@@ -640,6 +643,8 @@ def test_linear_prepared_incompatibility_errors_cpu() -> None:
         linear_prepared(prep_int8_static, w_int8_static_b)
     with pytest.raises(ValueError, match="incompatible"):
         linear_prepared(prep_int8_static, w_trellis)
+    with pytest.raises(ValueError, match="incompatible"):
+        linear_prepared(prep_dense, w_trellis)
     with pytest.raises(ValueError, match="width"):
         linear_prepared(prep_dense, torch.randn(16, 32, dtype=torch.bfloat16))
     with pytest.raises(ValueError, match="logical dtype"):
@@ -872,30 +877,22 @@ def test_autocast_parity_gpu() -> None:
 
 @_int8_gpu
 @pytest.mark.parametrize(
-    ("capability", "expected_format"),
-    [
-        ((7, 5), "dense"),
-        ((8, 0), "convrot_int8"),
-        ((8, 6), "convrot_int8"),
-        ((8, 9), "convrot_int8"),
-        ((9, 0), "convrot_int8"),
-        ((12, 0), "convrot_int8"),
-    ],
+    "capability",
+    [(7, 5), (8, 0), (8, 6), (8, 9), (9, 0), (12, 0)],
 )
-def test_trellis_cuda_capability_gate(
+def test_trellis_cuda_capability_always_prepares_convrot_int8(
     monkeypatch: pytest.MonkeyPatch,
     capability: tuple[int, int],
-    expected_format: str,
 ) -> None:
     if torch.version.hip is not None:
-        pytest.skip("CUDA capability gate test runs on NVIDIA CUDA builds")
+        pytest.skip("CUDA capability test runs on NVIDIA CUDA builds")
     device = torch.device("cuda")
     x = torch.randn(4, 256, device=device, dtype=torch.bfloat16)
     w = _make_trellis_weight(64, 256, block_size=256, group_size=256, device=device)
 
     mock_cuda_target(monkeypatch, capability)
     prep = prepare_input(x, w)
-    assert prep.format == expected_format
+    assert prep.format == "convrot_int8"
 
 
 @_trellis_w8a8

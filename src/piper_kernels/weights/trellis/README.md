@@ -101,15 +101,15 @@ circularly modulo `B` (word-wise `fw1 = (fw0 + 1) % wpb`).
    `v_mad_i32_i24` + `v_perm_b32` on RDNA4; `mad.lo.s32` + `prmt.b32` on NVIDIA).
 
 **One canonical decoded weight everywhere:** `ConvRotTrellisTensor.dequantize()`,
-`transcode_into(ConvRotInt8Tensor)`, `linear_a16`, `linear_w8a8`, MoE, CPU, AMD, and
+`transcode_into(ConvRotInt8Tensor)`, `linear_w8a8`, MoE, CPU, AMD, and
 NVIDIA all decode this exact same canonical `int8` value `q_i` (there is no separate
 unrounded FP32 weight path).
 
 ## Backend status & implementations
 
 - **Shared Triton (`_triton.py`, `ops/_linear/convrot/trellis/triton.py`):**
-  Single circular 2-word V=2 L=18 Fix8+Rnd kernel (`decode_int8_kernel`,
-  `decode_slots_int8_kernel`, `trellis_gemv_splitk_kernel`).
+  Single circular 2-word V=2 L=18 Fix8+Rnd decode kernels (`decode_int8_kernel`,
+  `decode_slots_int8_kernel`).
   Uses `packed32_u24_sad_2states_4_numerators_i32` + `pack_4_fixedpt_int8_u32` on AMD RDNA4,
   `packed32_dp4a_2states_4_numerators_i32` on NVIDIA CUDA, and portable 64-bit extraction
   elsewhere. Handles 4-byte-aligned variable-row 1-D linear bitstreams and 1-D
