@@ -19,9 +19,20 @@ from .._schedule import (
 
 RDNA4_INT8_PREFILL_SPARSE_MAX_AVG_M = 64
 RDNA4_INT8_PREFILL_MID_MAX_AVG_M = 144
+RDNA4_MOE_RAW_INT8_GEMV_MAX_ROWS = 4
 RDNA4_MOE_INT8_GEMV_SPARSE_MAX_AVG_M = 3
 RDNA4_MOE_INT8_GEMV_MAX_AVG_M = 8
 RDNA4_MOE_GLUON_W8A8_MAX_AVG_M = 512
+
+
+@dataclass(frozen=True, slots=True)
+class Rdna4MoeRawInt8GemvSchedule:
+    """Resolved RDNA4 Gluon wave32 ``v_dot4_i32_i8`` ConvRot INT8 MoE GEMV configuration."""
+
+    block_m: int
+    warps_n: int
+    rows_per_warp: int
+    unroll_k: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -158,7 +169,8 @@ def select_trellis_int8_gemv_schedule(
     # Variable-rate rows run block_n=1 for zero-divergence scalar outer tier dispatch.
     block_n = 1
     num_warps = 1
-    unroll_k = 2
+    # Keep 3-tier variable-row kernels compact so the HSACO fits inside RDNA4's 32 KB I-cache.
+    unroll_k = 1
     return Rdna4MoeInt8GemvSchedule(
         block_m=block_m,
         block_n=block_n,
@@ -211,6 +223,37 @@ def select_trellis_int8_decode_plan(  # noqa: PLR0913 - pairs up/down decode eli
         batched=batched,
         up_schedule=up_sched,
         down_schedule=down_sched,
+    )
+
+
+def select_rdna4_int8_gemv_schedule(
+    target: AcceleratorTarget,
+    *,
+    batched: bool,
+    chunk_rows: int,
+    logical_dtype: torch.dtype,
+    out_features: int,
+    in_features: int,
+    is_down: bool,
+) -> Rdna4MoeRawInt8GemvSchedule | None:
+    """Select the RDNA4 wave32 ``v_dot4_i32_i8`` ConvRot INT8 MoE GEMV schedule when eligible."""
+    if (
+        not target.is_hip_architecture(*GFX120X_ARCHITECTURES)
+        or logical_dtype not in (torch.float16, torch.bfloat16, torch.float32)
+        or out_features <= 0
+        or in_features <= 0
+        or in_features % 4 != 0
+        or (batched and chunk_rows > RDNA4_MOE_RAW_INT8_GEMV_MAX_ROWS)
+    ):
+        return None
+    block_m = RDNA4_MOE_RAW_INT8_GEMV_MAX_ROWS if batched else 1
+    warps_n = 4
+    rows_per_warp = 2 if (not batched and is_down and out_features >= 2 * warps_n) else 1
+    return Rdna4MoeRawInt8GemvSchedule(
+        block_m=block_m,
+        warps_n=warps_n,
+        rows_per_warp=rows_per_warp,
+        unroll_k=1,
     )
 
 
@@ -398,12 +441,15 @@ __all__ = [
     "RDNA4_MOE_GLUON_W8A8_MAX_AVG_M",
     "RDNA4_MOE_INT8_GEMV_MAX_AVG_M",
     "RDNA4_MOE_INT8_GEMV_SPARSE_MAX_AVG_M",
+    "RDNA4_MOE_RAW_INT8_GEMV_MAX_ROWS",
     "Rdna4MoeGluonPrefillPlan",
     "Rdna4MoeGluonW8A8Schedule",
     "Rdna4MoeInt8DecodePlan",
     "Rdna4MoeInt8GemvSchedule",
+    "Rdna4MoeRawInt8GemvSchedule",
     "select_int8_launch_schedule",
     "select_int8_prefill_schedule",
+    "select_rdna4_int8_gemv_schedule",
     "select_trellis_gluon_prefill_pair",
     "select_trellis_gluon_w8a8_schedule",
     "select_trellis_int8_decode_plan",
