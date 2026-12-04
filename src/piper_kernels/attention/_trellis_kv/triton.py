@@ -697,15 +697,36 @@ def _build_sparse_block_union_kernel(
     idx = tl.arange(0, N_PAD)
 
     HAS_WIN: tl.constexpr = HAS_WIN_LEFT or HAS_WIN_RIGHT
+    zero32 = tl.zeros((), dtype=tl.int32)
     if HAS_WIN:
-        q_base = tl.load(q_offsets_ptr + b).to(tl.int64) if HAS_Q_OFFSETS else q_offset_scalar
-        g_base = q_base + q0.to(tl.int64)
-        # 0 <= 4 * blk <= 0x1FFFFFFC, so clamping bounds to [-32, 0x3FFFFFFF] is exact in int32.
-        lo_b = tl.maximum(-32, tl.minimum(0x3FFFFFFF, g_base - win_left)).to(tl.int32)
-        hi_b = tl.maximum(-32, tl.minimum(0x3FFFFFFF, g_base + win_right)).to(tl.int32)
+        zero64 = tl.zeros((), dtype=tl.int64)
+        lim64 = zero64 + 0x3FFFFFFF
+        q_base = (
+            tl.load(q_offsets_ptr + b).to(tl.int64) if HAS_Q_OFFSETS else (zero64 + q_offset_scalar)
+        )
+        q0_64 = q0.to(tl.int64)
+        if HAS_WIN_LEFT:
+            wl64 = zero64 + win_left
+            # Exact clamp of (q_base + q0 - wl64) to [-32, 0x3FFFFFFF] without int64 overflow.
+            d_pos = tl.minimum(q_base - wl64, lim64) + q0_64
+            g_neg = q_base + q0_64
+            g_neg_c = tl.maximum(g_neg, zero64 - 33)
+            lo_neg = tl.where(wl64 > (g_neg_c + 32), zero64 - 32, g_neg - wl64)
+            lo_64 = tl.where(q_base >= 0, d_pos, lo_neg)
+            lo_b = tl.maximum(-32, tl.minimum(0x3FFFFFFF, lo_64)).to(tl.int32)
+        else:
+            lo_b = zero32
+        if HAS_WIN_RIGHT:
+            wr64 = zero64 + win_right
+            # Exact clamp of (q_base + q0 + wr64) to [-32, 0x3FFFFFFF] without int64 overflow.
+            g_hi = tl.minimum(tl.minimum(q_base, lim64) + q0_64, lim64)
+            hi_raw = tl.where(g_hi >= 0, g_hi + tl.minimum(wr64, lim64 - g_hi), g_hi + wr64)
+            hi_b = tl.maximum(-32, tl.minimum(0x3FFFFFFF, hi_raw)).to(tl.int32)
+        else:
+            hi_b = zero32
     else:
-        lo_b = tl.zeros((), dtype=tl.int32)
-        hi_b = tl.zeros((), dtype=tl.int32)
+        lo_b = zero32
+        hi_b = zero32
 
     out_base = (bh * n_groups + pid_g) * u_cap
     if SPARSE_PER_QUERY:

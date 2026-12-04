@@ -182,17 +182,36 @@ def _build_sparse_union_hash_rdna4_kernel(
     q0 = (pid_g * G_Q).to(gl.int32)
 
     HAS_WIN: gl.constexpr = HAS_WIN_LEFT or HAS_WIN_RIGHT
+    zero32 = gl.zeros((), dtype=gl.int32)
     if HAS_WIN:
         zero64 = gl.zeros((), dtype=gl.int64)
+        lim64 = zero64 + 0x3FFFFFFF
         q_base = (
             gl.load(q_offsets_ptr + b).to(gl.int64) if HAS_Q_OFFSETS else (zero64 + q_offset_scalar)
         )
-        g_base = q_base + q0.to(gl.int64)
-        lo_b = gl.maximum(-32, gl.minimum(0x3FFFFFFF, g_base - win_left)).to(gl.int32)
-        hi_b = gl.maximum(-32, gl.minimum(0x3FFFFFFF, g_base + win_right)).to(gl.int32)
+        q0_64 = q0.to(gl.int64)
+        if HAS_WIN_LEFT:
+            wl64 = zero64 + win_left
+            # Exact clamp of (q_base + q0 - wl64) to [-32, 0x3FFFFFFF] without int64 overflow.
+            d_pos = gl.minimum(q_base - wl64, lim64) + q0_64
+            g_neg = q_base + q0_64
+            g_neg_c = gl.maximum(g_neg, zero64 - 33)
+            lo_neg = gl.where(wl64 > (g_neg_c + 32), zero64 - 32, g_neg - wl64)
+            lo_64 = gl.where(q_base >= 0, d_pos, lo_neg)
+            lo_b = gl.maximum(-32, gl.minimum(0x3FFFFFFF, lo_64)).to(gl.int32)
+        else:
+            lo_b = zero32
+        if HAS_WIN_RIGHT:
+            wr64 = zero64 + win_right
+            # Exact clamp of (q_base + q0 + wr64) to [-32, 0x3FFFFFFF] without int64 overflow.
+            g_hi = gl.minimum(gl.minimum(q_base, lim64) + q0_64, lim64)
+            hi_raw = gl.where(g_hi >= 0, g_hi + gl.minimum(wr64, lim64 - g_hi), g_hi + wr64)
+            hi_b = gl.maximum(-32, gl.minimum(0x3FFFFFFF, hi_raw)).to(gl.int32)
+        else:
+            hi_b = zero32
     else:
-        lo_b = gl.zeros((), dtype=gl.int32)
-        hi_b = gl.zeros((), dtype=gl.int32)
+        lo_b = zero32
+        hi_b = zero32
 
     SMEM_U32: gl.constexpr = HASH_CAP * 2
     smem = gl.allocate_shared_memory(gl.uint32, [SMEM_U32], _ID_SHARED)

@@ -3238,3 +3238,92 @@ def test_trellis_bm256_mask32_dense_and_duplicate_overflow_parity(head_dim: int)
                     q_dup, pool, pt, block_indices=bi_dup, num_blocks=nb_dup
                 )
                 _assert_sparse_parity(out_dup, lse_dup, ref_dup, rlse_dup)
+
+
+@pytest.mark.gpu
+@_REQUIRE_TRELLIS_KV_GPU
+@pytest.mark.parametrize(
+    ("per_query", "seq_q", "max_blocks"),
+    [
+        (False, 20, 12),  # shared-block Triton union path
+        (True, 256, 12),  # RDNA4 LDS hash union (G_Q=32) / NVIDIA Triton union
+        (True, 16, 1300),  # u_cap > 2560 forces Triton per-query bitonic union on RDNA4 too
+    ],
+)
+def test_trellis_sparse_union_int64_window_saturation(
+    per_query: bool, seq_q: int, max_blocks: int
+) -> None:
+    """Extreme int64 window/offset bounds must saturate without signed overflow in union kernels."""
+    dev = torch.device("cuda")
+    torch.manual_seed(9137 + seq_q + max_blocks)
+    int64_max = (1 << 63) - 1
+    batch, kv_heads, gqa, head_dim, page_tokens, num_pages = 1, 2, 4, 128, 64, 4
+    total_blks = (num_pages * page_tokens) // _SPARSE_BLOCK_TOKENS
+
+    pool = TrellisKVPagePool.empty(
+        num_pages, kv_heads, head_dim, page_tokens=page_tokens, key_bpw=4, value_bpw=4, device=dev
+    )
+    k_raw = torch.randn(
+        (num_pages, kv_heads, page_tokens, head_dim), dtype=torch.bfloat16, device=dev
+    )
+    v_raw = torch.randn(
+        (num_pages, kv_heads, page_tokens, head_dim), dtype=torch.bfloat16, device=dev
+    )
+    page_ids = torch.arange(num_pages, dtype=torch.int32, device=dev)
+    freeze_trellis_kv_pages_(k_raw, v_raw, pool, page_ids)
+    pt = page_ids.unsqueeze(0).contiguous()
+
+    q = (
+        torch.randn((batch, kv_heads * gqa, seq_q, head_dim), dtype=torch.bfloat16, device=dev)
+        * 0.2
+    )
+    active_blks = 12
+    assert total_blks >= active_blks
+    if per_query:
+        bi = torch.full((batch, kv_heads, seq_q, max_blocks), -1, dtype=torch.int32, device=dev)
+        bi[:, :, :, :active_blks] = torch.arange(active_blks, dtype=torch.int32, device=dev)
+        nb = torch.full((batch, seq_q), active_blks, dtype=torch.int32, device=dev)
+    else:
+        bi = (
+            torch.arange(active_blks, dtype=torch.int32, device=dev)
+            .view(1, 1, active_blks)
+            .expand(batch, kv_heads, active_blks)
+            .contiguous()
+        )
+        nb = torch.full((batch,), active_blks, dtype=torch.int32, device=dev)
+
+    cases: list[tuple[int | None, torch.Tensor | None, int | None, int | None]] = [
+        (1, None, None, int64_max),
+        (int64_max, None, int64_max, int64_max),
+        (int64_max, None, 10, None),
+        (None, torch.tensor([-100], dtype=torch.int32, device=dev), int64_max, int64_max),
+    ]
+    for q_off_s, q_off_t, wl, wr in cases:
+        out, lse = trellis_attention_decode(
+            q,
+            pool,
+            pt,
+            block_indices=bi,
+            num_blocks=nb,
+            is_causal=False,
+            window_left=wl,
+            window_right=wr,
+            query_offset=q_off_t if q_off_t is not None else q_off_s,
+            return_lse=True,
+        )
+        ref, rlse = trellis_kv_attention_reference(
+            q,
+            pool,
+            pt,
+            block_indices=bi,
+            num_blocks=nb,
+            is_causal=False,
+            window_left=wl,
+            window_right=wr,
+            query_offset=q_off_t if q_off_t is not None else q_off_s,
+        )
+        if torch.isfinite(rlse).any():
+            _assert_sparse_parity(out, lse, ref, rlse)
+        else:
+            assert torch.equal(out, torch.zeros_like(out))
+            assert torch.equal(lse, rlse)

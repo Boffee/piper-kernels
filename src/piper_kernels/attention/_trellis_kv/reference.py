@@ -150,6 +150,55 @@ def _gather_sparse_blocks(  # noqa: PLR0913
     return k_sel, v_sel, v_mask, tok_pos
 
 
+_INT64_MAX = (1 << 63) - 1
+
+
+def _window_mask_exact(
+    tok_pos: torch.Tensor,
+    q_base: int,
+    q_offsets: range | int,
+    window_left: int | None,
+    window_right: int | None,
+) -> torch.Tensor:
+    """Compute exact integer ``tok_pos in [q_pos - window_left, q_pos + window_right]`` mask."""
+    dev = tok_pos.device
+    if isinstance(q_offsets, int):
+        q_pos = q_base + q_offsets
+        ok = torch.ones_like(tok_pos, dtype=torch.bool)
+        if window_left is not None:
+            lo = q_pos - window_left
+            if lo > _INT64_MAX:
+                return torch.zeros_like(ok)
+            if lo > 0:
+                ok = ok & (tok_pos >= lo)
+        if window_right is not None:
+            hi = q_pos + window_right
+            if hi < 0:
+                return torch.zeros_like(ok)
+            if hi < _INT64_MAX:
+                ok = ok & (tok_pos <= hi)
+        return ok
+    seq_q = len(q_offsets)
+    ok = torch.ones((seq_q, tok_pos.shape[0]), dtype=torch.bool, device=dev)
+    if window_left is not None:
+        lo_vals = [q_base + qi - window_left for qi in q_offsets]
+        lo_oob = torch.tensor([v > _INT64_MAX for v in lo_vals], dtype=torch.bool, device=dev)[
+            :, None
+        ]
+        lo_t = torch.tensor(
+            [max(0, min(_INT64_MAX, v)) for v in lo_vals], dtype=torch.int64, device=dev
+        )[:, None]
+        ok = ok & (~lo_oob) & (tok_pos[None, :] >= lo_t)
+    if window_right is not None:
+        hi_vals = [q_base + qi + window_right for qi in q_offsets]
+        hi_neg = torch.tensor([v < 0 for v in hi_vals], dtype=torch.bool, device=dev)[:, None]
+        hi_t = torch.tensor(
+            [max(0, min(_INT64_MAX, v)) for v in hi_vals], dtype=torch.int64, device=dev
+        )[:, None]
+        ok = ok & (~hi_neg) & (tok_pos[None, :] <= hi_t)
+    return ok
+
+
 def _apply_sink_to_lse(
     o_grp: torch.Tensor,
     lse_grp: torch.Tensor,
@@ -274,23 +323,18 @@ def trellis_kv_attention_reference(  # noqa: PLR0912, PLR0913, PLR0915
                             dev=dev,
                         )
                         if b_q_off is not None:
-                            q_pos = b_q_off + q_i
-                            if window_left is not None:
-                                v_mask = v_mask & (tok_pos >= q_pos - window_left)
-                            if eff_wr is not None:
-                                v_mask = v_mask & (tok_pos <= q_pos + eff_wr)
+                            v_mask = v_mask & _window_mask_exact(
+                                tok_pos, b_q_off, q_i, window_left, eff_wr
+                            )
                         k_parts.append(k_sel)
                         v_parts.append(v_sel)
                         valid_parts.append(v_mask)
 
                     if active_tail > 0 and tail_key is not None and tail_value is not None:
                         t_idx = torch.arange(active_tail, device=dev, dtype=torch.int64)
-                        q_tail_pos = active_tail - seq_q + q_i
-                        tail_ok = torch.ones((active_tail,), dtype=torch.bool, device=dev)
-                        if window_left is not None:
-                            tail_ok = tail_ok & (t_idx >= q_tail_pos - window_left)
-                        if eff_wr is not None:
-                            tail_ok = tail_ok & (t_idx <= q_tail_pos + eff_wr)
+                        tail_ok = _window_mask_exact(
+                            t_idx, active_tail - seq_q, q_i, window_left, eff_wr
+                        )
                         k_parts.append(tail_key[b, h_kv, :active_tail].to(torch.float32))
                         v_parts.append(tail_value[b, h_kv, :active_tail].to(torch.float32))
                         valid_parts.append(tail_ok)
@@ -413,32 +457,26 @@ def trellis_kv_attention_reference(  # noqa: PLR0912, PLR0913, PLR0915
             t_idx = torch.arange(total_kv, device=dev, dtype=torch.int64)[None, :]
             if is_sparse:
                 if b_q_off is not None and sparse_tok_pos is not None:
-                    q_pos = b_q_off + q_idx
-                    sp_ok = torch.ones((seq_q, frozen_tokens), dtype=torch.bool, device=dev)
-                    if window_left is not None:
-                        sp_ok = sp_ok & (sparse_tok_pos[None, :] >= q_pos - window_left)
-                    if eff_wr is not None:
-                        sp_ok = sp_ok & (sparse_tok_pos[None, :] <= q_pos + eff_wr)
+                    sp_ok = _window_mask_exact(
+                        sparse_tok_pos, b_q_off, range(seq_q), window_left, eff_wr
+                    )
                     mask[:, :, :frozen_tokens] = mask[:, :, :frozen_tokens] & sp_ok[None, :, :]
                 if active_tail > 0:
-                    tail_pos = t_idx - frozen_tokens
-                    in_tail = t_idx >= frozen_tokens
-                    q_tail_pos = active_tail - seq_q + q_idx
-                    tail_ok = torch.ones_like(in_tail)
-                    if window_left is not None:
-                        tail_ok = tail_ok & (tail_pos >= q_tail_pos - window_left)
-                    if eff_wr is not None:
-                        tail_ok = tail_ok & (tail_pos <= q_tail_pos + eff_wr)
-                    mask = mask & (~in_tail | tail_ok)[None, :, :]
+                    tail_pos = torch.arange(active_tail, device=dev, dtype=torch.int64)
+                    tail_ok = _window_mask_exact(
+                        tail_pos, active_tail - seq_q, range(seq_q), window_left, eff_wr
+                    )
+                    mask[:, :, frozen_tokens:] = mask[:, :, frozen_tokens:] & tail_ok[None, :, :]
             else:
                 has_window = window_left is not None or window_right is not None
                 if has_window:
-                    q_pos = (frozen_tokens + active_tail) - seq_q + q_idx
-                    win_ok = torch.ones((seq_q, total_kv), dtype=torch.bool, device=dev)
-                    if window_left is not None:
-                        win_ok = win_ok & (t_idx >= q_pos - window_left)
-                    if eff_wr is not None:
-                        win_ok = win_ok & (t_idx <= q_pos + eff_wr)
+                    win_ok = _window_mask_exact(
+                        t_idx[0],
+                        (frozen_tokens + active_tail) - seq_q,
+                        range(seq_q),
+                        window_left,
+                        eff_wr,
+                    )
                     mask = mask & win_ok[None, :, :]
                 elif is_causal and active_tail > 0:
                     tail_pos = t_idx - frozen_tokens
