@@ -309,8 +309,6 @@ class ConvRotTrellisTensor(QuantizedWeight):  # pyright: ignore[reportIncompatib
     """
 
     _format_name: ClassVar[str] = "ConvRot Trellis"
-    _contiguous_memory_format_only: ClassVar[bool] = True
-    _validates_storage_in_new: ClassVar[bool] = True
 
     tensor_data_names: ClassVar[list[str]] = ["bitstreams", "block_scales", "scale"]
     tensor_attribute_names: ClassVar[list[str]] = ["block_size", "group_size", "dtype"]

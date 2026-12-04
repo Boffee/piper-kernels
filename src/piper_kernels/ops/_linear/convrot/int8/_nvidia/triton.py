@@ -89,7 +89,6 @@ def fused_rotate_quantize_input(
             activation_fn=activation_fn,
             static_scale_ptr=input_scale,
             accelerator_backend=target.backend,
-            gguf_quant_type=-1,
             up_first=up_first,
             num_warps=num_warps,
         )

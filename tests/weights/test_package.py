@@ -10,10 +10,8 @@ import piper_kernels.ops
 from piper_kernels.weights import (
     ConvRotInt8Tensor,
     ConvRotTrellisTensor,
-    GgufTensor,
     shard_quantized_weight,
 )
-from piper_kernels.weights.gguf import GGUFQuantizationType
 
 
 def _sample_trellis_weight(*, variable_rows: bool = False) -> ConvRotTrellisTensor:
@@ -83,15 +81,6 @@ def test_weight_cpu_storage_sharding_and_update_rejection() -> None:
     assert shard_quantized_weight(trellis, dim=1, start=0, length=16).shape == (8, 16)
     assert torch.isfinite(trellis.dequantize()).all()
 
-    gguf = GgufTensor.from_quantized(
-        torch.randint(0, 256, (8, 68), dtype=torch.uint8),
-        quant_type=GGUFQuantizationType.Q8_0,
-    )
-    assert gguf.shape == (8, 64)
-    assert gguf.empty_active(ConvRotInt8Tensor, device="meta").shape == (8, 64)
-    assert gguf.row_slice_plan(0, 4).slots["packed"].shape == (4, 68)
-    assert shard_quantized_weight(gguf, dim=0, start=0, length=4).shape == (4, 64)
-
 
 @pytest.mark.parametrize(
     "weight_type",
@@ -99,7 +88,6 @@ def test_weight_cpu_storage_sharding_and_update_rejection() -> None:
         ConvRotInt8Tensor,
         "convrot_trellis_uniform",
         "convrot_trellis_variable",
-        GgufTensor,
     ],
 )
 def test_mmap_checkpoint_and_parameter_assignment_preserve_storage(tmp_path, weight_type):
@@ -109,29 +97,17 @@ def test_mmap_checkpoint_and_parameter_assignment_preserve_storage(tmp_path, wei
     elif weight_type == "convrot_trellis_variable":
         weight = _sample_trellis_weight(variable_rows=True)
         expected_type = ConvRotTrellisTensor
-    elif weight_type is GgufTensor:
-        weight = GgufTensor.from_quantized(
-            torch.randint(0, 256, (8, 68), dtype=torch.uint8),
-            quant_type=GGUFQuantizationType.Q8_0,
-        )
-        expected_type = GgufTensor
     else:
         source = torch.randn(8, 64)
         weight = ConvRotInt8Tensor.from_hp(source, group_size=16)
         expected_type = ConvRotInt8Tensor
     checkpoint = tmp_path / "weight.pt"
     torch.save({"weight": weight}, checkpoint)
-    safe_types = (
-        [expected_type, GGUFQuantizationType] if expected_type is GgufTensor else [expected_type]
-    )
-    with torch.serialization.safe_globals(safe_types):
+    with torch.serialization.safe_globals([expected_type]):
         restored = torch.load(checkpoint, mmap=True, weights_only=True)["weight"]
     assert type(restored) is expected_type
     assert restored.__class__.__module__.startswith("piper_kernels.weights.")
-    if expected_type is GgufTensor:
-        assert torch.equal(restored.packed, weight.packed)
-    else:
-        torch.testing.assert_close(restored.dequantize(), weight.dequantize(), rtol=0, atol=0)
+    torch.testing.assert_close(restored.dequantize(), weight.dequantize(), rtol=0, atol=0)
     layer = torch.nn.Linear(64, 8, bias=False, device="meta")
     layer.load_state_dict({"weight": restored}, assign=True)
     names, metadata = restored.__tensor_flatten__()
@@ -149,7 +125,7 @@ def test_mmap_checkpoint_and_parameter_assignment_preserve_storage(tmp_path, wei
 )
 @pytest.mark.parametrize(
     "name",
-    ["ConvRotInt8Tensor", "ConvRotTrellisTensor", "GgufTensor", "QuantizedWeight"],
+    ["ConvRotInt8Tensor", "ConvRotTrellisTensor", "QuantizedWeight"],
 )
 def test_tensor_exports_live_only_in_weights_package(module, name):
     assert not hasattr(module, name)

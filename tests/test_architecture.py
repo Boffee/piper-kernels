@@ -62,7 +62,6 @@ _PUBLIC_PACKAGE_INITS = frozenset(
         "src/piper_kernels/collectives/__init__.py",
         "src/piper_kernels/ops/__init__.py",
         "src/piper_kernels/weights/__init__.py",
-        "src/piper_kernels/weights/gguf/__init__.py",
         "src/piper_kernels/weights/trellis/__init__.py",
     }
 )
@@ -117,7 +116,6 @@ _SHARED_INTERNAL_TOOLBOXES = frozenset(
         "piper_kernels.weights._sharding",
         "piper_kernels.weights._update",
         "piper_kernels.weights._views",
-        "piper_kernels.weights.gguf",
         "piper_kernels.weights.trellis",
     }
 )
@@ -224,12 +222,12 @@ _BENCHMARK_PRIVATE_IMPORT_MAX: dict[str, int] = {
 }
 
 # Legacy private-plumbing imports in tests/ (exempting *.reference and _triton.targets).
-_MAX_TEST_PRIVATE_IMPORT_FILES = 104
-_MAX_TEST_PRIVATE_IMPORTS = 346
+_MAX_TEST_PRIVATE_IMPORT_FILES = 102
+_MAX_TEST_PRIVATE_IMPORTS = 340
 
 # Legacy private-global monkeypatch totals in tests/ (lower as tests decouple).
-_MAX_TEST_PRIVATE_MONKEYPATCH_FILES = 15
-_MAX_TEST_PRIVATE_MONKEYPATCHES = 56
+_MAX_TEST_PRIVATE_MONKEYPATCH_FILES = 12
+_MAX_TEST_PRIVATE_MONKEYPATCHES = 42
 
 _PASS_BASE_NAMES = frozenset(
     {

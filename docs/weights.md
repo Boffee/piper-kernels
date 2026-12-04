@@ -10,7 +10,6 @@ calibration, and model quality.
 |---|---|---|
 | `ConvRotInt8Tensor` | Grouped rotation, INT8 values, FP32 scale per output | Linear, FFN, MoE, Conv3D, and in-place weight updates on supported NVIDIA/AMD GPUs; row-only embedding lookups on CPU (`mmap`) and GPU. |
 | `ConvRotTrellisTensor` | Packed 2–6 bpw V=2 L=18 trellis bitstreams, 6-bit fixed-point block scales, FP32 row scale, optional static FP32 activation scale | Linear (`F.linear`), FFN, and MoE via Triton/Gluon kernels on supported NVIDIA/AMD GPUs; row-only embedding lookups on CPU (`mmap`) and GPU; transcodes into `ConvRotInt8Tensor`. |
-| `GgufTensor` | Packed 2-D `uint8` GGUF matrix bytes and normalized `GGUFQuantizationType` | Storage-only wrapper (`direct_execution=False`); transcodes into `ConvRotInt8Tensor` on supported Triton GPUs. |
 
 See [installation](../README.md#installation) for platform setup.
 Weight construction, CPU storage/offload, `dequantize`, and `F.embedding` are
@@ -328,7 +327,7 @@ under autocast and returns FP16 on supported GPUs; dense `torch.Tensor` weights
 run standard PyTorch ops with autograd. Both `F.conv3d` and
 `piper_kernels.conv3d` work under `torch.compile` directly. See the
 [Conv3D implementation](../src/piper_kernels/ops/_conv3d/convrot/int8/triton.py).
-The sections below (updates, GGUF, trellis, sharding) cover 2-D weights only.
+The sections below (updates, trellis, sharding) cover 2-D weights only.
 
 ## Compile a model
 
@@ -377,17 +376,6 @@ touching global RNG (reproducible per backend/device only; Dynamo compiles
 standard signatures without `beta`/`rounding_seed`). Repeated updates are lossy, so
 restore pristine weights before unmerging and respect read-only checkpoint
 buffers.
-
-## Convert packed GGUF storage
-
-`piper_kernels.weights.GgufTensor` wraps contiguous 2-D packed `uint8` GGUF matrix
-storage with a normalized `GGUFQuantizationType` (from `piper_kernels.weights.gguf`)
-and logical floating-point dtype
-(defaulting to `torch.bfloat16`) via `from_quantized` or `from_storage`, and transcodes
-into `ConvRotInt8Tensor` in place via `empty_active(ConvRotInt8Tensor, device=...)` and
-`transcode_into(target)` on supported Triton GPUs (without allocating a dense weight).
-The package does not parse GGUF files. See
-[GGUF](../src/piper_kernels/weights/gguf/_tensor.py).
 
 ## Encode, execute, and decode trellis-coded weights
 
@@ -530,11 +518,9 @@ q, k, v = linear_projections(x, [(w_q, b_q), (w_k, b_k), (w_v, b_v)])
 ## Shard a quantized weight
 
 `shard_quantized_weight` copies a contiguous untransposed 2-D shard with its own
-packed storage across `ConvRotInt8Tensor`, `ConvRotTrellisTensor` (both uniform and
+packed storage across `ConvRotInt8Tensor` and `ConvRotTrellisTensor` (both uniform and
 variable-row `row_offsets`, repacking variable-row `dim=1` bitstreams without
-dequantizing), and `GgufTensor` (`dim=0` only; `dim=1` raises `NotImplementedError`
-because independent column-shard GGUF→INT8 requantization alters row scales and
-`group_size`):
+dequantizing):
 
 ```python
 from piper_kernels.weights import (
@@ -559,7 +545,7 @@ collectives, and multi-device orchestration live outside `piper_kernels`.
 
 ## Storage and checkpoint compatibility
 
-All three quantized weight formats subclass `piper_kernels.weights.QuantizedWeight`,
+Both quantized weight formats subclass `piper_kernels.weights.QuantizedWeight`,
 which exposes a format-independent zero-copy transport, capability, row/column-slicing, and
 transcoding boundary (exporting `QuantizedWeight`, `WeightCapabilities`, `SlotSpan`,
 `StridedSlotSpan`, `GatherSlotSpan`, `RowSlicePlan`, and `ColSlicePlan` from
@@ -572,9 +558,7 @@ transcoding boundary (exporting `QuantizedWeight`, `WeightCapabilities`, `SlotSp
   quantized weight zero-copy around caller-owned buffers while enforcing boundary
   metadata and layout preconditions.
 - `weight.capabilities` returns a meta-safe `WeightCapabilities` reporting layout-exact
-  `direct_execution`, `addmm_update`, `add_update`, and `column_sharding`;
-  `weight.default_active_type` returns the default active execution class or `None` for
-  direct execution as `type(weight)`.
+  `direct_execution`, `addmm_update`, `add_update`, and `column_sharding`.
 - `weight.cpu_validated_slots` and `weight.validate_cpu_slots(cpu_slots)` validate
   host-resident metadata slots (such as variable-row Trellis `row_offsets`),
   `weight.row_slice_plan(start, end, cpu_slots=...)` computes contiguous per-slot
@@ -583,14 +567,12 @@ transcoding boundary (exporting `QuantizedWeight`, `WeightCapabilities`, `SlotSp
   and `weight.col_slice_plan(start, end, cpu_slots=...)` computes per-slot
   `SlotSpan` / `StridedSlotSpan` / `GatherSlotSpan` / `None` (shared unmodified) plans
   for aligned 2-D untransposed input-channel column slices across `ConvRotInt8Tensor`
-  and uniform/variable-row `ConvRotTrellisTensor` (`GgufTensor` raises
-  `NotImplementedError`).
+  and uniform/variable-row `ConvRotTrellisTensor`.
 - `weight.empty_active(target_type, device=...)` allocates an uninitialized target
   representation from `meta` or real sources (`target_type=torch.Tensor` denotes
   contiguous dense in the logical dtype), and `weight.transcode_into(target)` refills
   compatible same-device GPU target storage in place on the active stream while
-  retaining no references to source scratch (`GgufTensor → ConvRotInt8Tensor` and
-  `ConvRotTrellisTensor → ConvRotInt8Tensor`).
+  retaining no references to source scratch (`ConvRotTrellisTensor → ConvRotInt8Tensor`).
 
 Same-shape `view`/`view_as`, transposes, and matching `as_strided` views share
 storage, alongside same-layout `copy_` and `is_pinned`/`pin_memory`; slices and

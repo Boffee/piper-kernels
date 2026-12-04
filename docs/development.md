@@ -16,13 +16,13 @@ Layer 3:  attention/          (dense, sparse, paged KV decode, sparse indexer, p
               │
 Layer 2:  ops/    collectives/   (no ops <-> collectives cycles; share GPU helpers via Layer 0)
             │       │
-Layer 1:  weights/            (ConvRotInt8Tensor, ConvRotTrellisTensor, GgufTensor, codecs)
+Layer 1:  weights/            (ConvRotInt8Tensor, ConvRotTrellisTensor, trellis codec)
               │
 Layer 0:  _triton/  _validation.py  _residual/  _input_activations/  _stochastic_quantization/
 ```
 
-Only seven package `__init__.py` modules are public (`piper_kernels`, `attention`, `ops`,
-`weights`, `weights.trellis`, `weights.gguf`, `collectives`). Every other file and folder
+Only six package `__init__.py` modules are public (`piper_kernels`, `attention`, `ops`,
+`weights`, `weights.trellis`, `collectives`). Every other file and folder
 starts with `_`. Fused operators dispatch directly through public format-polymorphic APIs
 without Inductor FX passes.
 
@@ -40,7 +40,7 @@ without Inductor FX passes.
 |---|---|---|
 | `attention/` | `piper_attention`, `projected_attention`, `SparsePiperAttention`, `TrellisKVPagePool` / `trellis_attention_decode`, `SparseIndexerKeyCache` / `sparse_indexer_topk`, `merge_attention_lse`, coarse residual | `_sparse_indexer/` and `_trellis_kv/` are newer standalone features; `_convrot_int8_*` carries legacy cross-feature debt (don't copy its layout). |
 | `ops/` | `prepare_input`, `linear_*`, `ffn`, `moe_ffn`, `conv3d`, `rms_norm`, `hc_gate_mix`, `causal_conv1d`, `gated_delta_net`, `softplus_decay_gates` | `_linear/convrot/int8/` and `_moe/` carry legacy debt; `_recurrent/` currently also holds `rms_norm`/`hc_gate_mix` (don't add unrelated ops there). |
-| `weights/` | `ConvRotInt8Tensor`, `ConvRotTrellisTensor`, `GgufTensor`, `QuantizedWeight`, sharding, `weights.trellis` / `weights.gguf` codecs | Generic `from_hp` encoding lives here; calibration capture and model planners live outside this repo. |
+| `weights/` | `ConvRotInt8Tensor`, `ConvRotTrellisTensor`, `QuantizedWeight`, sharding, `weights.trellis` codec | Generic `from_hp` encoding lives here; calibration capture and model planners live outside this repo. |
 | `collectives/` | Single-node (2–4 GPU) Triton collectives (`all_reduce`, `reduce_scatter`, `all_gather`, `barrier`) over `CollectiveMailbox` | Self-contained domain. |
 | Layer 0 (`_*`) | Triton runtime/targets, SymFloat-safe `_validation.py`, residual add, input activations, stochastic rounding | Put shared boundary helpers and cross-feature `@triton.jit` fusion primitives here. |
 

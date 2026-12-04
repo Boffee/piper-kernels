@@ -18,11 +18,9 @@ from piper_kernels.weights import (
     ByteRange,
     ConvRotInt8Tensor,
     ConvRotTrellisTensor,
-    GgufTensor,
     shard_quantized_weight,
     trellis_row_shard_byte_range,
 )
-from piper_kernels.weights.gguf import GGUFQuantizationType
 
 
 def _weight(*, rows=32, features=128, group_size=64):
@@ -629,17 +627,6 @@ def test_cuda_variable_row_trellis_multichunk_dim1_shard():
         else:
             expected = F.linear(x.float(), reference[:, 4096:]).bfloat16()
         torch.testing.assert_close(actual, expected, rtol=2.5e-2, atol=2.5e-2)
-
-
-def test_gguf_shard_dim0_and_reject_dim1():
-    packed = torch.randint(0, 256, (16, 144), dtype=torch.uint8)
-    full = GgufTensor.from_quantized(packed, quant_type=GGUFQuantizationType.Q4_K)
-    shard = shard_quantized_weight(full, dim=0, start=4, length=6)
-    _assert_metadata_and_ownership(shard, full)
-    assert shard.shape == (6, 256)
-    assert torch.equal(shard.packed, packed[4:10])
-    with pytest.raises(NotImplementedError, match="dim=1"):
-        shard_quantized_weight(full, dim=1, start=0, length=128)
 
 
 @pytest.mark.parametrize("variable_rows", [False, True])

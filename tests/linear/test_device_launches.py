@@ -16,10 +16,8 @@ from piper_kernels.ops._linear.convrot.int8 import (
     _generic,
 )
 from piper_kernels.ops._linear.convrot.int8 import triton as linear_int8_triton
-from piper_kernels.weights import ConvRotInt8Tensor, GgufTensor
 from piper_kernels.weights._convrot import triton as rotation
 from piper_kernels.weights._convrot.int8 import triton as int8_weight_triton
-from piper_kernels.weights.gguf import GGUFQuantizationType
 
 amd = _backend._amd_backend
 nvidia = _backend._nvidia_backend
@@ -95,49 +93,11 @@ def launches(monkeypatch):
     return state
 
 
-def test_gguf_and_generic_operations_accept_supported_noncurrent_gpu(launches):
+def test_generic_operations_accept_supported_noncurrent_gpu(launches):
     value = SimpleNamespace(device=torch.device("cuda:0"), shape=(2, 256), numel=lambda: 512)
     assert _generic._use_triton(value)
     assert launches.queries == [0]
     assert launches.current == 1
-
-
-@pytest.mark.parametrize("tiled", [False, True])
-@pytest.mark.parametrize("fail", [False, True])
-def test_gguf_probes_and_launches_on_tensor_device_then_restores_caller(launches, tiled, fail):
-    launches.fail = fail
-    launches.backend = "hip"
-    for name in (
-        "rotate_quantize_rows_kernel",
-        "convert_gguf_tiles_kernel",
-        "reduce_row_scales_kernel",
-    ):
-        launches.watch(int8_weight_triton, name)
-    with FakeTensorMode():
-        width = 16384 if tiled else 256
-        packed = torch.empty(2, width * 4, dtype=torch.uint8, device="cuda:0")
-        gguf = GgufTensor.from_quantized(
-            packed, quant_type=GGUFQuantizationType.F32, logical_dtype=torch.bfloat16
-        )
-        weight = gguf.empty_active(ConvRotInt8Tensor, device="cuda:0")
-        assert isinstance(weight, ConvRotInt8Tensor)
-        error_context = (
-            pytest.raises(RuntimeError, match="simulated kernel failure") if fail else nullcontext()
-        )
-        with error_context:
-            gguf.transcode_into(weight)
-            assert not fail
-            assert weight.qdata.device == packed.device
-    assert launches.calls
-    assert launches.current == 1
-    if fail:
-        assert len(launches.calls) == 1  # No retry after a potentially partial mutation.
-    elif tiled:
-        assert launches.calls == [
-            "convert_gguf_tiles_kernel",
-            "reduce_row_scales_kernel",
-            "convert_gguf_tiles_kernel",
-        ]
 
 
 @pytest.mark.parametrize("operation", ["prepare_input", "add_", "addmm_"])

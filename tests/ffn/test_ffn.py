@@ -33,8 +33,7 @@ from piper_kernels.ops import (
     linear_prepared,
     prepare_input,
 )
-from piper_kernels.weights import ConvRotInt8Tensor, ConvRotTrellisTensor, GgufTensor
-from piper_kernels.weights.gguf import GGUFQuantizationType
+from piper_kernels.weights import ConvRotInt8Tensor, ConvRotTrellisTensor, QuantizedWeight
 from piper_kernels.weights.trellis import resolve_layout
 
 _T = TypeVar("_T")
@@ -631,14 +630,16 @@ def test_validation_errors_and_no_mutation_on_failure() -> None:
             residual_gate=torch.ones(5, 32, dtype=torch.bfloat16),
         )
 
-    # Unsupported quantized format (GgufTensor).
-    gguf_w = GgufTensor.from_quantized(
-        torch.zeros(128, 36, dtype=torch.uint8),
-        quant_type=GGUFQuantizationType.Q4_0,
-        logical_dtype=torch.bfloat16,
-    )
+    # Unsupported quantized format.
+    class _UnsupportedQuantizedWeight(QuantizedWeight):
+        def __new__(cls):
+            return torch.Tensor._make_wrapper_subclass(
+                cls, (128, 64), dtype=torch.bfloat16, requires_grad=False
+            )
+
+    unsupported_w = _UnsupportedQuantizedWeight()
     with pytest.raises(TypeError, match="does not support quantized"):
-        ffn(x, gguf_w, down)
+        ffn(x, unsupported_w, down)
 
 
 def test_validation_no_mutation_and_no_autocast_on_failure() -> None:

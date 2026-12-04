@@ -17,7 +17,6 @@ from piper_kernels.weights._convrot.trellis.tensor import (
     validate_storage as validate_trellis_storage,
 )
 from piper_kernels.weights._dispatch import QuantizedWeight, require_untransposed
-from piper_kernels.weights.gguf._tensor import GgufTensor
 from piper_kernels.weights.trellis._layout import validate_block_size
 
 _GPU_GATHER_CHUNK_BYTES = 2 * 1024 * 1024
@@ -124,7 +123,7 @@ def trellis_row_shard_byte_range(
 
 
 def _validate_partition(weight: QuantizedWeight, dim: int, start: int, length: int) -> int:
-    if not isinstance(weight, (ConvRotInt8Tensor, ConvRotTrellisTensor, GgufTensor)):
+    if not isinstance(weight, (ConvRotInt8Tensor, ConvRotTrellisTensor)):
         raise TypeError("shard_quantized_weight requires a Piper quantized weight")
     if weight.ndim != 2:
         raise NotImplementedError("quantized weight sharding requires a 2-D weight")
@@ -134,18 +133,13 @@ def _validate_partition(weight: QuantizedWeight, dim: int, start: int, length: i
     if dim not in (-2, -1, 0, 1):
         raise IndexError("shard dimension out of range for a 2-D weight")
     dim %= 2
-    if isinstance(weight, GgufTensor) and dim == 1:
-        raise NotImplementedError(
-            "GgufTensor does not support dim=1 column sharding "
-            "(independent column-shard GGUF->INT8 requantization alters row scales and group_size)"
-        )
     if start < 0 or length <= 0 or start + length > weight.shape[dim]:
         raise ValueError("shard must be a nonempty partition within the weight")
     names, _ = weight.__tensor_flatten__()
     if any(not getattr(weight, name).is_contiguous() for name in names):
         raise NotImplementedError("quantized weight sharding requires contiguous storage")
     if dim == 1:
-        group_size = getattr(weight, "group_size", 1)
+        group_size = weight.group_size
         if start % group_size or length % group_size:
             raise ValueError(f"input-channel shards must align to rotation group size {group_size}")
     return dim
@@ -340,9 +334,9 @@ def shard_quantized_weight[Weight: QuantizedWeight](
 ) -> Weight:
     """Copy one aligned row or input-channel partition without requantization.
 
-    Accepts contiguous, untransposed 2-D ``ConvRotInt8Tensor``,
-    ``ConvRotTrellisTensor`` (uniform and variable-row ``row_offsets``), and
-    ``GgufTensor`` (``dim=0`` only) weights on CPU or CUDA (variable-row Trellis
+    Accepts contiguous, untransposed 2-D ``ConvRotInt8Tensor`` and
+    ``ConvRotTrellisTensor`` (uniform and variable-row ``row_offsets``)
+    weights on CPU or CUDA (variable-row Trellis
     requires materialized ``row_offsets``, not ``meta``). ``dim`` is 0 (output
     rows) or 1 (input channels), with negative dimensions also accepted.
     ``start`` must be nonnegative and ``length`` positive. Input partitions must
@@ -358,12 +352,6 @@ def shard_quantized_weight[Weight: QuantizedWeight](
     details.
     """
     dim = _validate_partition(weight, dim, start, length)
-    if isinstance(weight, GgufTensor):
-        _, metadata = weight.__tensor_flatten__()
-        packed = weight.packed.narrow(0, start, length).clone(memory_format=torch.contiguous_format)
-        return cast(
-            Weight, type(weight).__tensor_unflatten__({"packed": packed}, metadata, None, None)
-        )
     if isinstance(weight, ConvRotTrellisTensor):
         return cast(Weight, _trellis_shard(weight, dim, start, length))
     if isinstance(weight, ConvRotInt8Tensor):

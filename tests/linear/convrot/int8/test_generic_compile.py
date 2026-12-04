@@ -11,7 +11,6 @@ from triton.compiler import ASTSource
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.weights._convrot.int8 import triton as kernels_weights
 from piper_kernels.weights._convrot.triton import rotate_groups_kernel
-from piper_kernels.weights.gguf import GGUFQuantizationType
 
 # Triton 3.9 removed RDNA2 (gfx103x) compile targets.
 _TARGETS = [
@@ -163,68 +162,12 @@ def test_generic_primitives_compile(target, dtype, operation):
 
 
 @pytest.mark.parametrize("target", _TARGETS)
-@pytest.mark.parametrize("quant_type", list(GGUFQuantizationType))
-@pytest.mark.parametrize("write_maxima", [True, False])
-def test_generic_gguf_tiles_compile(target, quant_type, write_maxima):
-    compiled = triton.compile(
-        ASTSource(
-            kernels_weights.convert_gguf_tiles_kernel,
-            {
-                "data_ptr": "*u8",
-                "q_ptr": "*i8",
-                "scale_ptr": "*fp32",
-                "maxima_ptr": "*fp32",
-                "row_width": "i32",
-                "tiles_per_row": "i32",
-            },
-            constexprs={
-                "block_size": 1024,
-                "group_size": 256,
-                "quant_type": int(quant_type),
-                "write_maxima": write_maxima,
-                "accelerator_backend": target.backend,
-            },
-        ),
-        target=target,
-        options={"num_warps": 4},
-    )
-    assert compiled.asm["hsaco" if target.backend == "hip" else "ptx"]
-
-
-@pytest.mark.parametrize("target", _TARGETS)
-def test_generic_gguf_scale_reduction_compiles(target):
+def test_generic_row_scale_reduction_compiles(target):
     compiled = triton.compile(
         ASTSource(
             kernels_weights.reduce_row_scales_kernel,
             {"maxima_ptr": "*fp32", "scale_ptr": "*fp32", "tiles_per_row": "i32"},
             constexprs={"block_size": 128, "reciprocal_scale": target.backend == "hip"},
-        ),
-        target=target,
-        options={"num_warps": 4},
-    )
-    assert compiled.asm["hsaco" if target.backend == "hip" else "ptx"]
-
-
-@pytest.mark.parametrize("target", _TARGETS)
-@pytest.mark.parametrize("quant_type", list(GGUFQuantizationType))
-def test_shared_fused_gguf_compiles(target, quant_type):
-    compiled = triton.compile(
-        ASTSource(
-            kernels_weights.rotate_quantize_rows_kernel,
-            {"x_ptr": "*u8", "q_ptr": "*i8", "scale_ptr": "*fp32", "row_width": "i32"},
-            constexprs={
-                "block0": 2048,
-                "block1": 2048,
-                "block2": 2048,
-                "group_size": 256,
-                "inverse_sqrt_group": 256**-0.5,
-                "activation_fn": None,
-                "accelerator_backend": target.backend,
-                "gguf_quant_type": int(quant_type),
-                "static_scale_ptr": None,
-                "fold_norm_into_scale": False,
-                "up_first": False,
-            },
         ),
         target=target,
         options={"num_warps": 4},

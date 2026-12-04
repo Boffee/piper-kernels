@@ -19,8 +19,8 @@ Requires Python 3.14 or newer, PyTorch 2.15 or newer, and Triton 3.9.
 pip install piper-kernels
 ```
 
-The package includes all quantized weight formats (ConvRot INT8, ConvRot Trellis,
-and storage-only GGUF) and requires Triton unconditionally:
+The package includes all quantized weight formats (ConvRot INT8 and ConvRot Trellis)
+and requires Triton unconditionally:
 
 - **Linux:** install the CUDA or ROCm PyTorch build and its matching Triton 3.9
   package first (`triton` on CUDA or `pytorch-triton-rocm` on ROCm).
@@ -41,7 +41,7 @@ in-place weight updates) and GPU-driven Triton collectives
 KV pools, or state. Top-level `piper_kernels` exports the primary forward-pass
 operators alongside the four domain namespaces (`attention`, `ops`, `weights`,
 `collectives`); weight formats, storage/sharding protocols, and format codecs
-live under `piper_kernels.weights` (`weights.trellis`, `weights.gguf`). CPU
+live under `piper_kernels.weights` (`weights.trellis`). CPU
 support is retained for weight construction/storage/offload (`from_hp`,
 `from_quantized`, `from_storage`, `as_storage`, `dequantize`, sharding,
 row-slice planning, pinning), `TrellisKVPagePool` / `trellis_kv_storage_specs`
