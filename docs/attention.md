@@ -460,7 +460,8 @@ when a profile is fixed and recapture if it changes.
 
 For in-place gated residual updates without full-size intermediate output
 buffers, pass `residual=hidden, residual_gate=..., residual_gate_indices=..., out=hidden`
-(and optionally `head_slices=2` to halve active K/V memory) directly to
+(and optionally `head_slices=2` to halve active K/V memory; ignored on `ConvRotTrellisTensor`
+weights so callers do not need to branch on weight format) directly to
 `projected_attention`. ConvRot INT8 fused attention uses fused 16-bit
 [residual epilogues](../src/piper_kernels/ops/_linear/convrot/int8/_nvidia/gluon_tma.py)
 on SM120 and RDNA4; see the

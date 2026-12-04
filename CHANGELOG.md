@@ -7,6 +7,11 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Added
 
+- `piper_kernels.weights`: added `QuantizedWeight.col_slice_plan(start, end, cpu_slots=...)`
+  along with `ColSlicePlan`, `StridedSlotSpan`, and `GatherSlotSpan` for metadata-only
+  `dim=1` column-shard planning across `ConvRotInt8Tensor` and uniform/variable-row
+  `ConvRotTrellisTensor` weights (enabling zero-dequantization RowParallel tensor-parallel
+  loading directly from checkpoints).
 - `piper_kernels.ops`: added grouped 2-D `weight: [G, H]` per-stream RMSNorm support across
   `rms_norm`, `prepare_input`, and `linear_projections`, multi-stream Hyper-Connections
   residual combine (`residual_scale`, `residual_scale_mode` in `{"identity", "hc_sigmoid"}`,
@@ -61,6 +66,10 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- `piper_kernels.attention`: `projected_attention(..., head_slices=...)` now ignores
+  `head_slices > 1` on `ConvRotTrellisTensor` weights (executing as a single slice after
+  validating head divisibility) instead of raising `ValueError`, so callers can pass a
+  uniform memory-slicing hint across dense, ConvRot INT8, and Trellis checkpoints.
 - `piper_kernels.attention`: optimized `sparse_indexer_topk` for NVIDIA SM8x and SM12x
   GPUs with target-aware L2-preserving score scheduling (BF16/FP16 and INT8 W8A8), 3-pass
   11-bit 1-CTA radix selection, and 2-pass parallel 11-bit global-histogram filtering

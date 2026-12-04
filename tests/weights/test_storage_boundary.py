@@ -22,12 +22,15 @@ import piper_kernels
 import piper_kernels.weights as weights_pkg
 import piper_kernels.weights.gguf as gguf_pkg
 from piper_kernels.weights import (
+    ColSlicePlan,
     ConvRotInt8Tensor,
     ConvRotTrellisTensor,
+    GatherSlotSpan,
     GgufTensor,
     QuantizedWeight,
     RowSlicePlan,
     SlotSpan,
+    StridedSlotSpan,
     WeightCapabilities,
     shard_quantized_weight,
 )
@@ -435,6 +438,42 @@ def _apply_row_slice_plan(
     return type(weight).from_storage(sliced, plan.metadata)
 
 
+def _apply_col_slice_plan(
+    weight: QuantizedWeight,
+    plan: ColSlicePlan,
+) -> QuantizedWeight:
+    tensors, _ = weight.as_storage()
+    assert set(plan.slots) == set(tensors)
+    sliced: dict[str, torch.Tensor] = {}
+    for name, span in plan.slots.items():
+        source = tensors[name]
+        if span is None:
+            sliced[name] = source
+        elif isinstance(span, SlotSpan):
+            count = math.prod(span.shape)
+            sliced[name] = source.reshape(-1).narrow(0, span.offset, count).view(span.shape)
+        elif isinstance(span, StridedSlotSpan):
+            flat = source.reshape(-1)
+            assert span.num_chunks * span.chunk == math.prod(span.shape)
+            chunks = [
+                flat.narrow(0, span.offset + idx * span.stride, span.chunk)
+                for idx in range(span.num_chunks)
+            ]
+            gathered = torch.cat(chunks, dim=0) if chunks else flat.new_empty((0,))
+            sliced[name] = gathered.view(span.shape)
+        else:
+            assert isinstance(span, GatherSlotSpan)
+            flat = source.reshape(-1)
+            assert int(span.lengths.sum().item()) == math.prod(span.shape)
+            chunks = [
+                flat.narrow(0, off, length)
+                for off, length in zip(span.offsets.tolist(), span.lengths.tolist(), strict=True)
+            ]
+            gathered = torch.cat(chunks, dim=0) if chunks else flat.new_empty((0,))
+            sliced[name] = gathered.view(span.shape)
+    return type(weight).from_storage(sliced, plan.metadata)
+
+
 def _make_gguf_matrix(
     rows: int,
     in_features: int,
@@ -532,13 +571,16 @@ def _make_meta_trellis(
 def test_weights_public_contract_exports_and_meta_no_cuda_init() -> None:
     assert set(weights_pkg.__all__) == {
         "ByteRange",
+        "ColSlicePlan",
         "ConvRotInt8Tensor",
         "ConvRotTrellisTensor",
+        "GatherSlotSpan",
         "GgufTensor",
         "QuantizedWeight",
         "RowSlicePlan",
         "SUPPORTED_GROUP_SIZES",
         "SlotSpan",
+        "StridedSlotSpan",
         "WeightCapabilities",
         "gguf",
         "shard_quantized_weight",
@@ -907,6 +949,218 @@ def test_row_slice_plan_rejects_invalid_ranks_transpose_and_bounds() -> None:
         gguf_meta.row_slice_plan(0, 11)
     with pytest.raises(TypeError, match="concrete integers"):
         gguf_meta.row_slice_plan(True, 2)
+
+
+def test_col_slice_plan_int8_meta_and_cpu() -> None:
+    for static_act in (False, True):
+        int8_w = _make_int8_2d(device="cpu", static_act=static_act)
+        meta_w = int8_w.to("meta")
+        for start, end in ((0, 0), (16, 16), (64, 64), (0, 32), (16, 48), (32, 64), (0, 64)):
+            plan = meta_w.col_slice_plan(start, end)
+            assert plan == int8_w.col_slice_plan(start, end)
+            assert plan.slots["scale"] is None
+            if start == end or (start == 0 and end == 64):
+                assert isinstance(plan.slots["qdata"], SlotSpan)
+            else:
+                assert plan.slots["qdata"] == StridedSlotSpan(
+                    offset=start,
+                    chunk=end - start,
+                    stride=64,
+                    num_chunks=32,
+                    shape=(32, end - start),
+                )
+            sliced = _apply_col_slice_plan(int8_w, plan)
+            assert sliced.shape == (32, end - start)
+            assert sliced.scale is int8_w.scale
+            if end > start:
+                expected = shard_quantized_weight(int8_w, dim=1, start=start, length=end - start)
+                torch.testing.assert_close(
+                    sliced.dequantize(), expected.dequantize(), rtol=0, atol=0
+                )
+            if static_act:
+                assert plan.slots["act_per_tensor_scale"] is None
+                assert sliced.act_per_tensor_scale is int8_w.act_per_tensor_scale
+
+    # Single-row and zero-row ConvRotInt8Tensor collapse to contiguous SlotSpan.
+    int8_one = shard_quantized_weight(_make_int8_2d(device="cpu"), dim=0, start=0, length=1)
+    one_plan = int8_one.to("meta").col_slice_plan(16, 48)
+    assert one_plan.slots["qdata"] == SlotSpan(16, (1, 32))
+    torch.testing.assert_close(
+        _apply_col_slice_plan(int8_one, one_plan).dequantize(),
+        shard_quantized_weight(int8_one, dim=1, start=16, length=32).dequantize(),
+        rtol=0,
+        atol=0,
+    )
+    int8_zero = ConvRotInt8Tensor.from_quantized(
+        torch.empty((0, 64), dtype=torch.int8),
+        torch.empty((0, 1), dtype=torch.float32),
+        group_size=16,
+    )
+    assert int8_zero.to("meta").col_slice_plan(16, 48).slots["qdata"] == SlotSpan(0, (0, 32))
+
+
+def test_col_slice_plan_trellis_uniform_meta_and_cpu() -> None:
+    act_scale = torch.tensor(0.25, dtype=torch.float32)
+    uniform_base = _make_trellis_uniform()
+    uniform_t = ConvRotTrellisTensor.from_quantized(
+        uniform_base.bitstreams,
+        uniform_base.block_scales,
+        uniform_base.scale,
+        block_size=uniform_base.block_size,
+        group_size=uniform_base.group_size,
+        logical_dtype=uniform_base.dtype,
+        act_per_tensor_scale=act_scale,
+    )
+    for start, end in ((0, 0), (16, 16), (64, 64), (0, 32), (16, 48), (0, 64)):
+        plan = uniform_t.to("meta").col_slice_plan(start, end)
+        assert plan == uniform_t.col_slice_plan(start, end)
+        assert plan.slots["scale"] is None
+        assert plan.slots["act_per_tensor_scale"] is None
+        if start == end or (start == 0 and end == 64):
+            assert isinstance(plan.slots["bitstreams"], SlotSpan)
+            assert isinstance(plan.slots["block_scales"], SlotSpan)
+        else:
+            assert isinstance(plan.slots["bitstreams"], StridedSlotSpan)
+            assert isinstance(plan.slots["block_scales"], StridedSlotSpan)
+        sliced = _apply_col_slice_plan(uniform_t, plan)
+        assert sliced.shape == (8, end - start)
+        assert sliced.scale is uniform_t.scale
+        assert sliced.act_per_tensor_scale is act_scale
+        if end > start:
+            expected = shard_quantized_weight(uniform_t, dim=1, start=start, length=end - start)
+            torch.testing.assert_close(sliced.dequantize(), expected.dequantize(), rtol=0, atol=0)
+
+
+def test_col_slice_plan_trellis_variable_row_meta_and_cpu() -> None:
+    act_scale = torch.tensor(0.25, dtype=torch.float32)
+    var_base = _make_trellis_variable_row()
+    assert var_base.row_offsets is not None
+    padded_bits = torch.cat([var_base.bitstreams, torch.zeros(19, dtype=torch.uint8)])
+    var_t = ConvRotTrellisTensor.from_quantized(
+        padded_bits,
+        var_base.block_scales,
+        var_base.scale,
+        block_size=var_base.block_size,
+        group_size=var_base.group_size,
+        logical_dtype=var_base.dtype,
+        row_offsets=var_base.row_offsets,
+        act_per_tensor_scale=act_scale,
+    )
+    var_meta = var_t.to("meta")
+    for start, end in ((0, 0), (16, 16), (64, 64), (0, 32), (16, 48), (32, 64), (0, 64)):
+        plan = var_meta.col_slice_plan(start, end, cpu_slots={"row_offsets": var_base.row_offsets})
+        assert plan == var_t.col_slice_plan(start, end)
+        assert plan.slots["scale"] is None
+        assert plan.slots["row_offsets"] is None
+        assert plan.slots["act_per_tensor_scale"] is None
+        if start == end or (start == 0 and end == 64):
+            assert isinstance(plan.slots["bitstreams"], SlotSpan)
+        else:
+            assert isinstance(plan.slots["bitstreams"], GatherSlotSpan)
+        sliced = _apply_col_slice_plan(var_t, plan)
+        assert sliced.shape == (8, end - start)
+        assert sliced.scale is var_t.scale
+        assert sliced.row_offsets is var_t.row_offsets
+        assert sliced.act_per_tensor_scale is act_scale
+        if end > start:
+            expected = shard_quantized_weight(var_t, dim=1, start=start, length=end - start)
+            torch.testing.assert_close(sliced.dequantize(), expected.dequantize(), rtol=0, atol=0)
+    full_plan = var_meta.col_slice_plan(0, 64, cpu_slots={"row_offsets": var_base.row_offsets})
+    assert full_plan.slots["bitstreams"] == SlotSpan(0, (var_base.bitstreams.numel(),))
+
+    # Variable-row Trellis with uniform row widths simplifies to StridedSlotSpan.
+    uni_offsets = torch.arange(0, 9 * 12, 12, dtype=torch.int32)
+    uni_var = ConvRotTrellisTensor.from_quantized(
+        torch.randint(0, 256, (8 * 4 * 12,), dtype=torch.uint8),
+        var_base.block_scales,
+        var_base.scale,
+        block_size=16,
+        group_size=16,
+        row_offsets=uni_offsets,
+    )
+    uni_plan = uni_var.to("meta").col_slice_plan(16, 48, cpu_slots={"row_offsets": uni_offsets})
+    assert uni_plan.slots["bitstreams"] == StridedSlotSpan(
+        offset=12, chunk=24, stride=48, num_chunks=8, shape=(8 * 24,)
+    )
+    torch.testing.assert_close(
+        _apply_col_slice_plan(uni_var, uni_plan).dequantize(),
+        shard_quantized_weight(uni_var, dim=1, start=16, length=32).dequantize(),
+        rtol=0,
+        atol=0,
+    )
+
+    # Variable-row Trellis with nonzero base offset and single-row collapse.
+    shifted_offsets = var_base.row_offsets + 40
+    shifted_var = ConvRotTrellisTensor.from_quantized(
+        var_base.bitstreams,
+        var_base.block_scales,
+        var_base.scale,
+        block_size=16,
+        group_size=16,
+        row_offsets=shifted_offsets,
+    )
+    shifted_plan = shifted_var.to("meta").col_slice_plan(
+        16, 48, cpu_slots={"row_offsets": shifted_offsets}
+    )
+    torch.testing.assert_close(
+        _apply_col_slice_plan(shifted_var, shifted_plan).dequantize(),
+        shard_quantized_weight(var_base, dim=1, start=16, length=32).dequantize(),
+        rtol=0,
+        atol=0,
+    )
+    one_var = shard_quantized_weight(var_base, dim=0, start=0, length=1)
+    assert one_var.row_offsets is not None
+    one_var_plan = one_var.to("meta").col_slice_plan(
+        16, 48, cpu_slots={"row_offsets": one_var.row_offsets}
+    )
+    assert isinstance(one_var_plan.slots["bitstreams"], SlotSpan)
+    torch.testing.assert_close(
+        _apply_col_slice_plan(one_var, one_var_plan).dequantize(),
+        shard_quantized_weight(one_var, dim=1, start=16, length=32).dequantize(),
+        rtol=0,
+        atol=0,
+    )
+
+
+def test_col_slice_plan_rejects_unsupported_formats_alignment_and_bounds() -> None:
+    int8_meta = _make_int8_2d(device="cpu").to("meta")
+    gguf_meta = _make_gguf_matrix(10, 256, device="meta")
+    with pytest.raises(NotImplementedError, match="column slicing"):
+        gguf_meta.col_slice_plan(0, 128)
+    with pytest.raises(NotImplementedError, match="2-D"):
+        _make_int8_conv3d().col_slice_plan(0, 64)
+    with pytest.raises(NotImplementedError, match="transposed"):
+        _make_int8_2d().t().col_slice_plan(0, 16)
+    with pytest.raises(ValueError, match="0 <= start <= end"):
+        int8_meta.col_slice_plan(-16, 16)
+    with pytest.raises(ValueError, match="0 <= start <= end"):
+        int8_meta.col_slice_plan(32, 16)
+    with pytest.raises(ValueError, match="0 <= start <= end"):
+        int8_meta.col_slice_plan(0, 80)
+    with pytest.raises(TypeError, match="concrete integers"):
+        int8_meta.col_slice_plan(True, 16)
+    with pytest.raises(ValueError, match="align to 16"):
+        int8_meta.col_slice_plan(8, 24)
+    with pytest.raises(ValueError, match="align to 16"):
+        int8_meta.col_slice_plan(0, 24)
+
+    # Trellis block_size alignment (block_size=32 > group_size=16).
+    trellis_b32 = ConvRotTrellisTensor.from_quantized(
+        torch.randint(0, 256, (4, 4, 16), dtype=torch.uint8),
+        torch.full((4, 4), 0x80, dtype=torch.uint8),
+        torch.ones((4, 1), dtype=torch.float32) * 0.05,
+        block_size=32,
+        group_size=16,
+    )
+    with pytest.raises(ValueError, match="block_size 32"):
+        trellis_b32.to("meta").col_slice_plan(16, 48)
+    with pytest.raises(ValueError, match="block_size 32"):
+        trellis_b32.to("meta").col_slice_plan(0, 48)
+
+    # Variable-row Trellis on meta requires cpu_slots={"row_offsets": ...}.
+    var_meta = _make_trellis_variable_row().to("meta")
+    with pytest.raises(ValueError, match="missing CPU slots"):
+        var_meta.col_slice_plan(16, 48)
 
 
 @pytest.mark.gpu
