@@ -46,6 +46,7 @@ PREFILL_INT8_DENSE_BLOCK_N = 128
 PREFILL_INT8_DENSE_BLOCK_K = 64
 
 WEIGHTED_REDUCE_BLOCK_N = 128
+WEIGHTED_REDUCE_VEC_MAX_K = 16
 ACTIVATE_BLOCK_SIZE = 256
 INT8_ACTIVATE_MIN_BLOCK_K = 256
 INT8_ACTIVATE_SINGLE_TILE_MAX_WIDTH = 4096
@@ -53,6 +54,14 @@ INT8_ACTIVATE_TILED_BLOCK_K = 1024
 INT8_ACTIVATE_SPLIT_MAX_PAIRS = 128
 INT8_ACTIVATE_SPLIT_MAX_BYTES = 8 * 1024 * 1024
 INT8_ACTIVATE_SPLIT_REDUCE_BLOCK = 256
+
+
+def select_weighted_reduce_vec_k(top_k: int) -> int:
+    """Return power-of-two ``vec_k_block`` for vectorized weighted reduce, or ``0``."""
+    if 0 < top_k <= WEIGHTED_REDUCE_VEC_MAX_K:
+        width = max(2, top_k)
+        return 1 << (width - 1).bit_length()
+    return 0
 
 
 def select_int8_activate_schedule(intermediate_size: int) -> tuple[bool, int, int]:

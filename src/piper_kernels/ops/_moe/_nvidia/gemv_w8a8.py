@@ -292,9 +292,7 @@ def trellis_moe_dp4a_w8a8_gemv_kernel(
             full_words = bitstreams_bytes >> 2
             rem_full_words = gl.minimum(full_words - slot_word_base, 0x7FFFFFFF).to(gl.int32)
             tail_word = (
-                gluon_load_tail_word(bs_ptr, full_words, bitstreams_bytes)
-                if (has_tail_bytes or has_slot_offsets)
-                else 0
+                gluon_load_tail_word(bs_ptr, full_words, bitstreams_bytes) if has_tail_bytes else 0
             )
 
             slot_off_base = (
@@ -337,23 +335,64 @@ def trellis_moe_dp4a_w8a8_gemv_kernel(
             tail_word = 0
 
         has_align: gl.constexpr = variable_rows and (has_slot_offsets or has_tail_bytes)
-        acc0, acc1, acc2, acc3, _, _, _, _ = dp4a_w8a8_gemv_accumulate(
-            acc0, acc1, acc2, acc3, acc0, acc0, acc0, acc0,
-            slot_bs_u32_ptr, slot_b_scale_ptr, x_u32_ptr,
-            row_bscale_base, row_wb, wpb, row_safe_1d, row_safe_2d, bit_align,
-            rem_full_words, tail_word, g_u32, eff_step_bits, eff_wide_steps, zero_b,
-            m0 * k_u32_stride, m1 * k_u32_stride, m2 * k_u32_stride, m3 * k_u32_stride,
-            zero_i64, zero_i64, zero_i64, zero_i64,
-            b_start, b_end,
-            block_size=block_size,
-            block_m=block_m,
-            variable_rows=variable_rows,
-            one_win=one_win,
-            has_tail_bytes=has_tail_bytes,
-            has_align=has_align,
-            single_warp=(num_warps_cfg == 1),
-            whole_blk=whole_blk,
-        )  # fmt: skip
+        hoist_aligned: gl.constexpr = (
+            has_align and (not has_tail_bytes) and ((block_size == 128) | (block_size == 256))
+        )
+        if hoist_aligned:
+            if bit_align == 0:
+                acc0, acc1, acc2, acc3, _, _, _, _ = dp4a_w8a8_gemv_accumulate(
+                    acc0, acc1, acc2, acc3, acc0, acc0, acc0, acc0,
+                    slot_bs_u32_ptr, slot_b_scale_ptr, x_u32_ptr,
+                    row_bscale_base, row_wb, wpb, row_safe_1d, row_safe_2d, 0,
+                    rem_full_words, tail_word, g_u32, eff_step_bits, eff_wide_steps, zero_b,
+                    m0 * k_u32_stride, m1 * k_u32_stride, m2 * k_u32_stride, m3 * k_u32_stride,
+                    zero_i64, zero_i64, zero_i64, zero_i64,
+                    b_start, b_end,
+                    block_size=block_size,
+                    block_m=block_m,
+                    variable_rows=variable_rows,
+                    one_win=one_win,
+                    has_tail_bytes=False,
+                    has_align=False,
+                    single_warp=(num_warps_cfg == 1),
+                    whole_blk=whole_blk,
+                )  # fmt: skip
+            else:
+                acc0, acc1, acc2, acc3, _, _, _, _ = dp4a_w8a8_gemv_accumulate(
+                    acc0, acc1, acc2, acc3, acc0, acc0, acc0, acc0,
+                    slot_bs_u32_ptr, slot_b_scale_ptr, x_u32_ptr,
+                    row_bscale_base, row_wb, wpb, row_safe_1d, row_safe_2d, bit_align,
+                    rem_full_words, tail_word, g_u32, eff_step_bits, eff_wide_steps, zero_b,
+                    m0 * k_u32_stride, m1 * k_u32_stride, m2 * k_u32_stride, m3 * k_u32_stride,
+                    zero_i64, zero_i64, zero_i64, zero_i64,
+                    b_start, b_end,
+                    block_size=block_size,
+                    block_m=block_m,
+                    variable_rows=variable_rows,
+                    one_win=one_win,
+                    has_tail_bytes=False,
+                    has_align=True,
+                    single_warp=False,
+                    whole_blk=whole_blk,
+                )  # fmt: skip
+        else:
+            acc0, acc1, acc2, acc3, _, _, _, _ = dp4a_w8a8_gemv_accumulate(
+                acc0, acc1, acc2, acc3, acc0, acc0, acc0, acc0,
+                slot_bs_u32_ptr, slot_b_scale_ptr, x_u32_ptr,
+                row_bscale_base, row_wb, wpb, row_safe_1d, row_safe_2d, bit_align,
+                rem_full_words, tail_word, g_u32, eff_step_bits, eff_wide_steps, zero_b,
+                m0 * k_u32_stride, m1 * k_u32_stride, m2 * k_u32_stride, m3 * k_u32_stride,
+                zero_i64, zero_i64, zero_i64, zero_i64,
+                b_start, b_end,
+                block_size=block_size,
+                block_m=block_m,
+                variable_rows=variable_rows,
+                one_win=one_win,
+                has_tail_bytes=has_tail_bytes,
+                has_align=has_align,
+                single_warp=(num_warps_cfg == 1),
+                whole_blk=whole_blk,
+            )  # fmt: skip
 
     rs = (
         gl.full([block_n], 1.0, gl.float32, layout=gl.SliceLayout(1, b_layout))

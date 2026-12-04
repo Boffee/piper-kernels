@@ -192,7 +192,7 @@ def _launch_moe_bucket(
     has_slot_map = expert_to_slot is not None
     num_experts = expert_to_slot.shape[0] if expert_to_slot is not None else num_slots
     tile_slots = torch.empty((max_tiles,), device=device, dtype=torch.int32)
-    tile_pair_ids = torch.full((max_tiles, block_m), -1, device=device, dtype=torch.int32)
+    tile_pair_ids = torch.empty((max_tiles, block_m), device=device, dtype=torch.int32)
     with device_context(device):
         moe_bucket_tokens_kernel[(1,)](
             topk_ids_flat,
@@ -345,6 +345,7 @@ def _launch_weighted_reduce(
     use_compact_map: bool = False,
     has_row_scale: bool = False,
 ) -> None:
+    vec_k_block = _schedule.select_weighted_reduce_vec_k(top_k)
     with device_context(down_partial.device):
         moe_m1_weighted_reduce_kernel[
             (triton.cdiv(ctx.hidden_size, _schedule.WEIGHTED_REDUCE_BLOCK_N), out_chunk.shape[0])
@@ -370,6 +371,8 @@ def _launch_weighted_reduce(
             accumulate=ctx.accumulate,
             use_compact_map=use_compact_map,
             has_row_scale=has_row_scale,
+            vec_k_block=vec_k_block,
+            is_splitk=split_k > 1,
             num_warps=4,
         )
 

@@ -99,13 +99,12 @@ def select_trellis_w8a8_gemv_schedule(
         # Keep per-slot row_offsets (int32) and per-slot word offsets (< 2^31 words) in bounds.
         if out_features * max_width >= 2**31 or out_features * blocks_per_row * max_width >= 2**33:
             return None
+    is_consumer_sm8x = target.is_cuda_capability(8) and not target.is_cuda_capability(8, 0)
     if not batched:
         block_m = 1
         # Consumer SM8x (SM86/SM87/SM89) caps at 16 CTAs/SM (vs 32 on SM80/SM90 and 24 on SM12x);
         # 2 warps/CTA doubles warp occupancy (32 vs 16 warps/SM) and eliminates ptxas spills.
-        num_warps = (
-            2 if (target.is_cuda_capability(8) and not target.is_cuda_capability(8, 0)) else 1
-        )
+        num_warps = 2 if is_consumer_sm8x else 1
         rows_per_warp = 4
     else:
         block_m = (
@@ -113,10 +112,18 @@ def select_trellis_w8a8_gemv_schedule(
             if num_pairs < max(1, expected_slots)
             else TRELLIS_GEMV_BATCH_BLOCK_M
         )
-        num_warps = 4
+        # Single-warp sparse variable-row bs=256 CTAs unlock the zero-SMEM 2-stage whole-block
+        # pipeline (wpb <= 32) on SM80/SM90/SM12x while keeping dense bm=4 and uniform at 4 warps.
+        use_single_warp_batched = (
+            not is_consumer_sm8x
+            and variable_rows
+            and block_size == 256
+            and block_m == TRELLIS_GEMV_GFX120X_SPARSE_BLOCK_M
+        )
+        num_warps = 1 if use_single_warp_batched else 4
         rows_per_warp = 4
     maxnreg = (
-        96 if (target.is_sm12x and not batched and variable_rows and block_size == 256) else None
+        96 if (target.is_sm12x and num_warps == 1 and variable_rows and block_size == 256) else None
     )
     return NvidiaMoeW8A8GemvSchedule(
         block_m=block_m,
