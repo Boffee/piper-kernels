@@ -7621,3 +7621,330 @@ def _assert_moe_custom_ops_pass_opcheck(device: str) -> None:
 )
 def test_gpu_moe_custom_ops_pass_opcheck() -> None:
     _assert_moe_custom_ops_pass_opcheck("cuda")
+
+
+def _pack_interleaved_slot_slab(
+    tensors: list[torch.Tensor],
+    *,
+    align_bytes: int = 64,
+) -> tuple[torch.Tensor, list[torch.Tensor]]:
+    """Pack slot-major ``[S, ...]`` tensors into one ``[S, record_stride]`` byte slab."""
+    assert tensors
+    num_slots = tensors[0].shape[0]
+    device = tensors[0].device
+    offsets: list[int] = []
+    record_bytes = 0
+    for tensor in tensors:
+        assert tensor.shape[0] == num_slots
+        offsets.append(record_bytes)
+        slot_bytes = tensor[0].numel() * tensor.element_size()
+        record_bytes = ((record_bytes + slot_bytes + align_bytes - 1) // align_bytes) * align_bytes
+    slab = torch.zeros((num_slots, record_bytes), device=device, dtype=torch.uint8)
+    views: list[torch.Tensor] = []
+    for tensor, byte_offset in zip(tensors, offsets, strict=True):
+        elem_bytes = tensor.element_size()
+        assert record_bytes % elem_bytes == 0
+        assert byte_offset % elem_bytes == 0
+        contig = tensor.contiguous()
+        inner_strides = contig.stride()[1:]
+        slot_stride_elems = record_bytes // elem_bytes
+        view = slab.view(contig.dtype).as_strided(
+            contig.shape,
+            (slot_stride_elems, *inner_strides),
+            storage_offset=byte_offset // elem_bytes,
+        )
+        if device.type != "meta":
+            view.copy_(contig)
+        views.append(view)
+    return slab, views
+
+
+def _wrap_in_interleaved_slab(weights: MoEWeights) -> tuple[torch.Tensor, MoEWeights]:
+    """Re-pack all slot-major fields of ``weights`` into one interleaved ``stride(0)`` slab."""
+    if weights.weight_format == "convrot_int8":
+        slab, views = _pack_interleaved_slot_slab(
+            [
+                weights.gate_up_qdata,
+                weights.gate_up_scale,
+                weights.down_qdata,
+                weights.down_scale,
+            ]
+        )
+        return slab, MoEWeights.from_quantized(
+            views[0],
+            views[1],
+            views[2],
+            views[3],
+            logical_dtype=weights.logical_dtype,
+            group_size=weights.group_size,
+            activation_fn=weights.activation_fn,
+            up_first=weights.up_first,
+            gate_bound=weights.gate_bound,
+            up_bound=weights.up_bound,
+        )
+    assert weights.gate_up_block_scales is not None
+    assert weights.down_block_scales is not None
+    assert weights.gate_up_slot_offsets is None
+    assert weights.down_slot_offsets is None
+    fields: list[torch.Tensor] = [
+        weights.gate_up_qdata,
+        weights.gate_up_scale,
+        weights.gate_up_block_scales,
+        weights.down_qdata,
+        weights.down_scale,
+        weights.down_block_scales,
+    ]
+    has_up_ro = weights.gate_up_row_offsets is not None
+    has_dn_ro = weights.down_row_offsets is not None
+    if weights.gate_up_row_offsets is not None:
+        fields.append(weights.gate_up_row_offsets)
+    if weights.down_row_offsets is not None:
+        fields.append(weights.down_row_offsets)
+    slab, views = _pack_interleaved_slot_slab(fields)
+    idx = 6
+    up_ro = views[idx] if has_up_ro else None
+    if has_up_ro:
+        idx += 1
+    dn_ro = views[idx] if has_dn_ro else None
+    return slab, MoEWeights.from_quantized(
+        views[0],
+        views[1],
+        views[3],
+        views[4],
+        logical_dtype=weights.logical_dtype,
+        group_size=weights.group_size,
+        activation_fn=weights.activation_fn,
+        up_first=weights.up_first,
+        gate_up_block_scales=views[2],
+        down_block_scales=views[5],
+        gate_up_row_offsets=up_ro,
+        down_row_offsets=dn_ro,
+        gate_up_block_size=weights.gate_up_block_size,
+        down_block_size=weights.down_block_size,
+        gate_bound=weights.gate_bound,
+        up_bound=weights.up_bound,
+    )
+
+
+def test_stride0_slot_slab_views_wrap_zero_copy_and_reject_invalid_strides() -> None:
+    num_slots, hidden, inter = 4, 128, 64
+    gu_hp, dn_hp = _make_dense_weights(num_slots, hidden, inter, dtype=torch.bfloat16, seed=1401)
+    int8_w = MoEWeights.from_hp(gu_hp, dn_hp, weight_format="convrot_int8", group_size=64)
+    trellis_u = _make_trellis_moe_weights(
+        num_slots,
+        hidden,
+        inter,
+        group_size=64,
+        layouts=("uniform", "uniform"),
+        up_block_size=64,
+        down_block_size=64,
+        seed=1402,
+    )
+    trellis_v2 = _make_trellis_moe_weights(
+        num_slots,
+        hidden,
+        inter,
+        group_size=64,
+        layouts=("var2d", "var2d"),
+        up_block_size=64,
+        down_block_size=64,
+        seed=1403,
+    )
+
+    for base_w in (int8_w, trellis_u, trellis_v2):
+        slab, wrapped = _wrap_in_interleaved_slab(base_w)
+        slab_ptr = slab.untyped_storage().data_ptr()
+        assert wrapped.gate_up_qdata.untyped_storage().data_ptr() == slab_ptr
+        assert wrapped.down_qdata.untyped_storage().data_ptr() == slab_ptr
+        assert wrapped.gate_up_qdata.stride(0) > base_w.gate_up_qdata[0].numel()
+        assert wrapped.down_qdata.stride(0) > base_w.down_qdata[0].numel()
+        assert not wrapped.gate_up_qdata.is_contiguous()
+        assert wrapped.weight_format == base_w.weight_format
+
+    # Overlapping outer stride (stride(0) < inner_numel) must be rejected.
+    overlap_q = int8_w.gate_up_qdata.as_strided(
+        int8_w.gate_up_qdata.shape, (int8_w.gate_up_qdata[0].numel() - 1, hidden, 1)
+    )
+    with pytest.raises(ValueError, match="contiguous per expert slot"):
+        MoEWeights.from_quantized(
+            overlap_q,
+            int8_w.gate_up_scale,
+            int8_w.down_qdata,
+            int8_w.down_scale,
+            logical_dtype=torch.bfloat16,
+            group_size=64,
+        )
+
+    # Non-contiguous inner dims (transposed inner matrix) must be rejected.
+    bad_inner = torch.randint(
+        -127, 128, (num_slots, hidden, 2 * inter), dtype=torch.int8
+    ).transpose(1, 2)
+    with pytest.raises(ValueError, match="contiguous per expert slot"):
+        MoEWeights.from_quantized(
+            bad_inner,
+            int8_w.gate_up_scale,
+            int8_w.down_qdata,
+            int8_w.down_scale,
+            logical_dtype=torch.bfloat16,
+            group_size=64,
+        )
+
+    # Non-contiguous 1-D slot_offsets must remain rejected.
+    trellis_v1 = _make_trellis_moe_weights(
+        num_slots,
+        hidden,
+        inter,
+        group_size=64,
+        layouts=("var1d", "var1d"),
+        up_block_size=64,
+        down_block_size=64,
+        seed=1404,
+    )
+    assert trellis_v1.gate_up_slot_offsets is not None
+    strided_so = torch.zeros((num_slots * 2,), dtype=torch.int64)[::2]
+    strided_so.copy_(trellis_v1.gate_up_slot_offsets)
+    with pytest.raises(ValueError, match="contiguous"):
+        MoEWeights.from_quantized(
+            trellis_v1.gate_up_qdata,
+            trellis_v1.gate_up_scale,
+            trellis_v1.down_qdata,
+            trellis_v1.down_scale,
+            logical_dtype=torch.bfloat16,
+            group_size=64,
+            gate_up_block_scales=trellis_v1.gate_up_block_scales,
+            down_block_scales=trellis_v1.down_block_scales,
+            gate_up_row_offsets=trellis_v1.gate_up_row_offsets,
+            down_row_offsets=trellis_v1.down_row_offsets,
+            gate_up_slot_offsets=strided_so,
+            down_slot_offsets=trellis_v1.down_slot_offsets,
+            gate_up_block_size=trellis_v1.gate_up_block_size,
+            down_block_size=trellis_v1.down_block_size,
+        )
+
+    # Meta tracing works with interleaved stride(0) quantized slabs.
+    meta_int8 = MoEWeights.from_quantized(
+        torch.empty((num_slots, 2 * inter, hidden), device="meta", dtype=torch.int8),
+        torch.empty((num_slots, 2 * inter), device="meta", dtype=torch.float32),
+        torch.empty((num_slots, hidden, inter), device="meta", dtype=torch.int8),
+        torch.empty((num_slots, hidden), device="meta", dtype=torch.float32),
+        logical_dtype=torch.bfloat16,
+        group_size=64,
+    )
+    _, meta_w = _wrap_in_interleaved_slab(meta_int8)
+    meta_x = torch.empty((3, hidden), device="meta", dtype=torch.bfloat16)
+    meta_ids = torch.empty((3, 2), device="meta", dtype=torch.int64)
+    meta_wts = torch.empty((3, 2), device="meta", dtype=torch.bfloat16)
+    meta_out = moe_ffn(meta_x, meta_w, meta_ids, meta_wts)
+    assert meta_out.shape == meta_x.shape
+    assert meta_out.device.type == "meta"
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not _INT8_MOE_GPU_AVAILABLE, reason="requires supported MoE GPU target")
+def test_gpu_stride0_slab_parity_all_formats_and_cudagraph() -> None:
+    torch.manual_seed(1420)
+    device = torch.device("cuda")
+    num_slots, hidden, inter = 6, 128, 64
+    slot_map = torch.tensor([0, -1, 1, 2, -1, 3, 4, 5], device=device, dtype=torch.int64)
+    gu_hp, dn_hp = _make_dense_weights(
+        num_slots, hidden, inter, dtype=torch.bfloat16, device=device, seed=1421
+    )
+
+    cases: list[tuple[str, MoEWeights]] = [
+        ("int8", MoEWeights.from_hp(gu_hp, dn_hp, weight_format="convrot_int8", group_size=64)),
+        (
+            "trellis_uniform",
+            _make_trellis_moe_weights(
+                num_slots,
+                hidden,
+                inter,
+                group_size=64,
+                device=device,
+                layouts=("uniform", "uniform"),
+                up_block_size=64,
+                down_block_size=64,
+                align_4b=True,
+                seed=1422,
+            ),
+        ),
+        (
+            "trellis_var2d",
+            _make_trellis_moe_weights(
+                num_slots,
+                hidden,
+                inter,
+                group_size=64,
+                device=device,
+                layouts=("var2d", "var2d"),
+                up_block_size=64,
+                down_block_size=64,
+                align_4b=True,
+                seed=1423,
+            ),
+        ),
+        (
+            "trellis_fallback_uniform_bs48",
+            _make_trellis_moe_weights(
+                num_slots,
+                96,
+                96,
+                group_size=16,
+                device=device,
+                layouts=("uniform", "uniform"),
+                up_block_size=48,
+                down_block_size=48,
+                seed=1424,
+            ),
+        ),
+        (
+            "trellis_fallback_var2d_bs48",
+            _make_trellis_moe_weights(
+                num_slots,
+                96,
+                96,
+                group_size=16,
+                device=device,
+                layouts=("var2d", "var2d"),
+                up_block_size=48,
+                down_block_size=48,
+                seed=1425,
+            ),
+        ),
+    ]
+
+    for label, w_contig in cases:
+        _slab, w_slab = _wrap_in_interleaved_slab(w_contig)
+        h_dim = w_contig.hidden_size
+        for rows in (1, 4, 40):
+            x = torch.randn((rows, h_dim), device=device, dtype=torch.bfloat16)
+            ids = torch.randint(0, slot_map.shape[0], (rows, 2), device=device, dtype=torch.int64)
+            wts = torch.softmax(
+                torch.randn((rows, 2), device=device, dtype=torch.float32), dim=-1
+            ).to(torch.bfloat16)
+            y_c = moe_ffn(x, w_contig, ids, wts, expert_to_slot=slot_map)
+            y_s = moe_ffn(x, w_slab, ids, wts, expert_to_slot=slot_map)
+            assert torch.equal(y_c, y_s), f"slab parity mismatch for {label} rows={rows}"
+
+            out_c = torch.randn_like(x)
+            out_s = out_c.clone()
+            moe_ffn(x, w_contig, ids, wts, expert_to_slot=slot_map, out=out_c, accumulate=True)
+            moe_ffn(x, w_slab, ids, wts, expert_to_slot=slot_map, out=out_s, accumulate=True)
+            assert torch.equal(out_c, out_s), f"slab accumulate mismatch for {label} rows={rows}"
+
+        if label in ("int8", "trellis_var2d"):
+            for rows in (1, 24):
+                x_buf = torch.randn((rows, h_dim), device=device, dtype=torch.bfloat16)
+                ids_buf = torch.randint(
+                    0, slot_map.shape[0], (rows, 2), device=device, dtype=torch.int64
+                )
+                wts_buf = torch.full((rows, 2), 0.5, device=device, dtype=torch.bfloat16)
+                out_buf = torch.empty_like(x_buf)
+                moe_ffn(x_buf, w_slab, ids_buf, wts_buf, expert_to_slot=slot_map, out=out_buf)
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph):
+                    moe_ffn(x_buf, w_slab, ids_buf, wts_buf, expert_to_slot=slot_map, out=out_buf)
+                x_buf.copy_(torch.randn_like(x_buf))
+                graph.replay()
+                torch.cuda.synchronize()
+                expected = moe_ffn(x_buf, w_contig, ids_buf, wts_buf, expert_to_slot=slot_map)
+                assert torch.equal(out_buf, expected)

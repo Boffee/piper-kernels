@@ -24,6 +24,7 @@ from piper_kernels.weights.trellis._layout import TrellisLayout
 from piper_kernels.weights.trellis._nvidia.gluon_w8a8 import gluon_w8a8_tile_matmul
 from piper_kernels.weights.trellis._nvidia.isa import gluon_load_tail_word
 
+from .. import _ops
 from .._routing_triton import PrefillBuckets
 from .policy import NvidiaMoeGluonW8A8Schedule
 
@@ -40,6 +41,10 @@ def _mma_k_for_schedule(schedule: NvidiaMoeGluonW8A8Schedule) -> int:
         "out_features",
         "blocks_per_row",
         "bitstreams_bytes",
+        "qdata_slot_stride",
+        "bscale_slot_stride",
+        "rscale_slot_stride",
+        "roff_slot_stride",
         "bytes_per_block",
         "step_bits",
         "num_wide_steps",
@@ -63,6 +68,10 @@ def trellis_moe_gluon_w8a8_kernel(
     out_features,
     blocks_per_row,
     bitstreams_bytes,
+    qdata_slot_stride,
+    bscale_slot_stride,
+    rscale_slot_stride,
+    roff_slot_stride,
     bytes_per_block,
     step_bits,
     num_wide_steps,
@@ -89,7 +98,6 @@ def trellis_moe_gluon_w8a8_kernel(
         return
     m_start = gl.load(tile_m_start_ptr + pid_tile)
     safe_slot = gl.maximum(slot, 0)
-    slot_rows = safe_slot * out_features.to(gl.int64)
     bs_u32_ptr = bs_ptr.to(gl.pointer_type(gl.uint32))
 
     if variable_rows:
@@ -100,7 +108,7 @@ def trellis_moe_gluon_w8a8_kernel(
             slot_avail_bytes = gl.where(valid_slot, bitstreams_bytes - slot_base_bytes, 0)
             blk_end = gl.where(valid_slot, blocks_per_row, 0)
         else:
-            raw_slot_base = safe_slot * slot_bytes.to(gl.int64)
+            raw_slot_base = safe_slot * qdata_slot_stride
             valid_slot = (raw_slot_base >= 0) & (raw_slot_base < bitstreams_bytes)
             slot_base_bytes = gl.where(valid_slot, raw_slot_base, 0)
             slot_avail_bytes = gl.where(
@@ -119,10 +127,9 @@ def trellis_moe_gluon_w8a8_kernel(
         else:
             rem_full_words = 0
             tail_word = 0
-        slot_roff_ptr = row_offsets_ptr + safe_slot * (out_features.to(gl.int64) + 1)
+        slot_roff_ptr = row_offsets_ptr + safe_slot * roff_slot_stride
     else:
-        row_words = blocks_per_row.to(gl.int64) * (bytes_per_block >> 2)
-        slot_bs_u32_ptr = bs_u32_ptr + slot_rows * row_words
+        slot_bs_u32_ptr = bs_u32_ptr + ((safe_slot * qdata_slot_stride) >> 2)
         slot_roff_ptr = None
         slot_avail_bytes = bitstreams_bytes
         bit_align = 0
@@ -130,8 +137,8 @@ def trellis_moe_gluon_w8a8_kernel(
         tail_word = 0
         blk_end = blocks_per_row
 
-    slot_bscale_ptr = b_scale_ptr + slot_rows * blocks_per_row.to(gl.int64)
-    slot_rscale_ptr = r_scale_ptr + slot_rows
+    slot_bscale_ptr = b_scale_ptr + safe_slot * bscale_slot_stride
+    slot_rscale_ptr = r_scale_ptr + safe_slot * rscale_slot_stride
     has_align: gl.constexpr = variable_rows and (has_slot_offsets or has_tail_bytes)
     gluon_w8a8_tile_matmul(
         a_ptr,
@@ -191,7 +198,7 @@ def launch_moe_gluon_w8a8(
     gather_free: bool = False,
 ) -> None:
     """Launch SM80+ Gluon SMEM W8A8 grouped ``mma_v2`` MoE kernel for ``schedule``."""
-    _num_slots, out_features, blocks_per_row = block_scales.shape
+    num_slots, out_features, blocks_per_row = block_scales.shape
     variable_rows = row_offsets is not None
     has_slot_offsets = variable_rows and slot_offsets is not None
     per_slot_2d = variable_rows and not has_slot_offsets
@@ -199,19 +206,30 @@ def launch_moe_gluon_w8a8(
         assert row_offsets is not None
         bytes_per_block = step_bits = num_wide_steps = 0
         slot_bytes = 0 if has_slot_offsets else qdata.shape[1]
-        row_offsets_arg = row_offsets.contiguous().view(-1)
+        roff_slot_stride = row_offsets.stride(0)
     else:
         layout = TrellisLayout.from_storage(block_size, qdata.shape[3])
         bytes_per_block = layout.bytes_per_block
         step_bits = layout.step_bits
         num_wide_steps = layout.num_wide_steps
         slot_bytes = 0
-        row_offsets_arg = None
+        roff_slot_stride = 0
 
+    qdata_slot_stride = 0 if has_slot_offsets else qdata.stride(0)
+    bscale_slot_stride = block_scales.stride(0)
+    rscale_slot_stride = row_scale.stride(0)
+    bitstreams_bytes = _ops._slot_backing_numel(qdata)
     has_tail_bytes = (
-        (qdata.numel() < 4)
-        or (qdata.numel() % 4 != 0)
-        or (per_slot_2d and (qdata.shape[1] % 4 != 0 or qdata.shape[1] < 4))
+        (bitstreams_bytes < 4)
+        or (bitstreams_bytes % 4 != 0)
+        or (
+            per_slot_2d
+            and (
+                qdata.shape[1] % 4 != 0
+                or qdata.shape[1] < 4
+                or (num_slots > 1 and qdata_slot_stride % 4 != 0)
+            )
+        )
     )
     n_tiles = triton.cdiv(out_features, schedule.block_n)
     mma_k = _mma_k_for_schedule(schedule)
@@ -220,10 +238,10 @@ def launch_moe_gluon_w8a8(
         trellis_moe_gluon_w8a8_kernel[(n_tiles, buckets.max_tiles)](
             x_q,
             x_scale,
-            qdata.view(-1),
+            qdata,
             block_scales,
             row_scale,
-            row_offsets_arg,
+            row_offsets,
             slot_offsets if has_slot_offsets else None,
             buckets.tile_slots,
             buckets.tile_m_start,
@@ -232,7 +250,11 @@ def launch_moe_gluon_w8a8(
             buckets.compact_to_pair if gather_free else None,
             out_features,
             blocks_per_row,
-            qdata.numel(),
+            bitstreams_bytes,
+            qdata_slot_stride,
+            bscale_slot_stride,
+            rscale_slot_stride,
+            roff_slot_stride,
             bytes_per_block,
             step_bits,
             num_wide_steps,
@@ -286,6 +308,10 @@ def compile_moe_gluon_w8a8(
         "out_features": "i32",
         "blocks_per_row": "i32",
         "bitstreams_bytes": "i64",
+        "qdata_slot_stride": "i64",
+        "bscale_slot_stride": "i64",
+        "rscale_slot_stride": "i64",
+        "roff_slot_stride": "i64",
         "bytes_per_block": "i32",
         "step_bits": "i32",
         "num_wide_steps": "i32",

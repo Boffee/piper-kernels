@@ -85,9 +85,11 @@ _EXACT_ARG_TYPES: dict[str, str] = {
     "gate_bound": "fp32",
     "up_bound": "fp32",
     "bitstreams_bytes": "i64",
+    "row_offsets_stride": "i64",
     "topk_ids_ptr": "*i64",
 }
 _SUFFIX_ARG_TYPES: tuple[tuple[tuple[str, ...], str], ...] = (
+    (("_slot_stride",), "i64"),
     (("_q_ptr", "bitstreams", "bitstreams_ptr", "block_scales", "block_scales_ptr"), "*u8"),
     (("_scale_ptr", "_rs_ptr", "_gs_ptr", "scale_out_ptr", "x_rot_ptr"), "*fp32"),
     (("_ptr",), "*i32"),
@@ -387,7 +389,14 @@ def _compile_int8_prefill(
             cfg.accel, in_f, expected_tiles * triton.cdiv(out_f, sched.block_n)
         )
         div16_ints = tuple(
-            name for name, dim in (("out_features", out_f), ("in_features", in_f)) if dim % 16 == 0
+            name
+            for name, dim in (
+                ("out_features", out_f),
+                ("in_features", in_f),
+                ("weight_slot_stride", out_f * in_f),
+                ("weight_scale_slot_stride", out_f),
+            )
+            if dim % 16 == 0
         )
         compiled[key] = _compile_kernel(
             cfg,
@@ -558,6 +567,7 @@ def _compile_trellis_prefill(
             "has_tail_bytes": has_tail_bytes,
             "ptr_aligned": True,
             "q_u32_aligned": (cfg.block_size % 4 == 0),
+            "has_slot_stride": False,
         },
         overrides={
             "qdata": "*i8",

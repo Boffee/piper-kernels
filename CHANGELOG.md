@@ -25,6 +25,18 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
   zero-spill compilation across `gfx1201`/`sm80`/`sm89`/`sm120`/`sm121`; live NVIDIA
   SM8x/SM12x, non-RDNA4 AMD GPUs, and Windows remain unexercised locally).
 
+### Changed
+
+- `piper_kernels.ops`: `MoEWeights` and all quantized MoE kernels (`"convrot_int8"`,
+  uniform and 2-D variable-row `"convrot_trellis"`, and `decode_slots_int8_out`) now accept
+  outer-strided slot-major slab views (`stride(0) >= inner_numel` with contiguous inner
+  dimensions) zero-copy, enabling runtimes to slice per-field views directly over
+  interleaved `[num_slots, record_stride]` 1-DMA expert offload pools with zero overhead
+  (1-D `qdata` and `slot_offsets` remain strictly contiguous). Validated live on NVIDIA
+  RTX 5090 (`sm120`) and via offline zero-spill compilation across
+  `sm80`/`sm86`/`sm89`/`sm120` and `gfx942`/`gfx1100`/`gfx1151`/`gfx1201` (live SM8x,
+  AMD ROCm hardware, and Windows remain unexercised locally).
+
 ## [0.9.0rc5] - 2026-12-04
 
 ### Added

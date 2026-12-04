@@ -343,7 +343,7 @@ def _dequant_int8_epilogue(
     in_scale_offs,
     in_scale_mask,
     slot,
-    out_features,
+    weight_scale_slot_stride,
     offs_n_i64,
     n_valid,
     output_ptr,
@@ -360,7 +360,7 @@ def _dequant_int8_epilogue(
     else:
         in_scale = tl.load(input_scale_ptr + in_scale_offs, mask=in_scale_mask, other=0.0)[:, None]
     w_scale = tl.load(
-        weight_scale_ptr + slot * out_features + offs_n_i64,
+        weight_scale_ptr + slot * weight_scale_slot_stride + offs_n_i64,
         mask=n_valid,
         other=0.0,
     )
@@ -378,6 +378,8 @@ def int8_moe_m1_matmul_kernel(
     output_ptr,
     out_features,
     in_features,
+    weight_slot_stride,
+    weight_scale_slot_stride,
     num_experts,
     num_slots,
     top_k,
@@ -416,7 +418,7 @@ def int8_moe_m1_matmul_kernel(
     k_start, k_end = splitk_tile_bounds(tl.cdiv(in_features, block_k), pid_k, split_k)
 
     slot_input_ptr = input_ptr + (k_idx.to(tl.int64) * in_features if per_expert_input else 0)
-    slot_weight_ptr = weight_ptr + slot * out_features.to(tl.int64) * in_features
+    slot_weight_ptr = weight_ptr + slot * weight_slot_stride
     acc = _accumulate_int8_tile(
         slot_input_ptr,
         slot_weight_ptr,
@@ -441,7 +443,7 @@ def int8_moe_m1_matmul_kernel(
         k_idx if per_expert_input else 0,
         None,
         slot,
-        out_features,
+        weight_scale_slot_stride,
         offs_n_i64,
         offs_n < out_features,
         output_ptr,
@@ -471,6 +473,8 @@ def int8_moe_batched_matmul_kernel(
     output_ptr,
     out_features,
     in_features,
+    weight_slot_stride,
+    weight_scale_slot_stride,
     num_pairs,
     top_k,
     split_k,
@@ -503,7 +507,7 @@ def int8_moe_batched_matmul_kernel(
     offsets_k = tl.arange(0, block_k)
     offsets_k_i64 = offsets_k.to(tl.int64)
     k_stride = tl.full((), in_features, tl.int64)
-    slot_weight_ptr = weight_ptr + slot * out_features.to(tl.int64) * in_features
+    slot_weight_ptr = weight_ptr + slot * weight_slot_stride
     weight_pointers = (
         slot_weight_ptr
         + offs_n_i64[None, :] * k_stride
@@ -543,7 +547,7 @@ def int8_moe_batched_matmul_kernel(
         src_rows,
         row_valid,
         slot,
-        out_features,
+        weight_scale_slot_stride,
         offs_n_i64,
         offs_n < out_features,
         output_ptr,
@@ -584,6 +588,8 @@ def int8_moe_grouped_gemm_kernel(
     max_tiles,
     out_features,
     in_features,
+    weight_slot_stride,
+    weight_scale_slot_stride,
     num_input_rows,
     top_k,
     block_m: tl.constexpr,
@@ -641,7 +647,7 @@ def int8_moe_grouped_gemm_kernel(
         in_scale_offs = m_start + offs_m_i64
         in_scale_mask = m_valid
     weight_slot = (slot - slot_start) if slot_window else slot
-    slot_weight_ptr = weight_ptr + weight_slot * tl.full((), active_n_rows, tl.int64) * k_stride
+    slot_weight_ptr = weight_ptr + weight_slot * weight_slot_stride
 
     acc = _accumulate_int8_tile(
         slot_input_ptr,
@@ -667,7 +673,7 @@ def int8_moe_grouped_gemm_kernel(
         in_scale_offs,
         in_scale_mask,
         slot,
-        out_features,
+        weight_scale_slot_stride,
         offs_n_global_i64,
         n_valid,
         output_ptr,
@@ -703,6 +709,8 @@ def launch_int8_proj(
     accumulator_seed: int,
     is_amd_hip: bool = False,
 ) -> None:
+    weight_slot_stride = w_q.stride(0)
+    weight_scale_slot_stride = w_scale.stride(0)
     with device_context(x_q.device):
         if routing.tile_slots is not None:
             assert routing.tile_pair_ids is not None
@@ -716,6 +724,8 @@ def launch_int8_proj(
                 output,
                 out_features,
                 in_features,
+                weight_slot_stride,
+                weight_scale_slot_stride,
                 routing.num_pairs,
                 routing.top_k,
                 split_k,
@@ -749,6 +759,8 @@ def launch_int8_proj(
                 output,
                 out_features,
                 in_features,
+                weight_slot_stride,
+                weight_scale_slot_stride,
                 routing.num_experts,
                 num_slots,
                 routing.top_k,
@@ -820,6 +832,8 @@ def launch_int8_grouped_gemm(
             buckets.max_tiles,
             out_features,
             in_features,
+            w_q.stride(0),
+            w_scale.stride(0),
             x_q.shape[0],
             top_k,
             block_m=schedule.block_m,

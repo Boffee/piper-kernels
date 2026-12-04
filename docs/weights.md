@@ -158,12 +158,11 @@ Plain dense `torch.Tensor` weights run standard PyTorch `F.linear` on CPU, GPU, 
 `piper_kernels.ops.moe_ffn` (also re-exported as `piper_kernels.moe_ffn`) with `piper_kernels.ops.MoEWeights` provides offload-first single-token (`M = 1`), small-batch, and prefill
 (`M > 1`) execution across expert-major quantized slabs stored as `[num_slots, ...]`:
 ConvRot INT8 W8A8 (`"convrot_int8"`) and ConvRot Trellis (`"convrot_trellis"`). Each
-contiguous slab holds `gate_up_qdata`, `gate_up_scale`, `down_qdata`, `down_scale`, and
-for ConvRot Trellis the per-block fixed-point scales (`gate_up_block_scales`,
-`down_block_scales`), independent projection block sizes (`gate_up_block_size`,
-`down_block_size`), and optional variable-row metadata (`row_offsets`, `slot_offsets`),
-so runtimes can wrap resident slabs or staging buffers zero-copy with
-`MoEWeights.from_quantized`.
+slot-major tensor (`gate_up_qdata`, `gate_up_scale`, `down_qdata`, `down_scale`, plus
+ConvRot Trellis `block_scales` and `row_offsets`) may be either contiguous or an
+outer-strided slab view with contiguous inner dimensions and `stride(0) >= inner_numel`
+(such as per-field slices over an interleaved `[num_slots, record_stride]` 1-DMA offload
+pool), wrapped zero-copy with `MoEWeights.from_quantized`.
 
 ConvRot INT8 slabs use `int8` values, `float32` per-row scales (`[num_slots, out]` or
 `[num_slots, out, 1]`), `group_size` in `{16, 64, 256}`, and widths up to `131_071` so

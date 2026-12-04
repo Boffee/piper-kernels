@@ -268,6 +268,7 @@ def _reduce_splitk_slot_value(
     offs_n_i64,
     n_valid,
     out_features,
+    weight_scale_slot_stride,
     split_stride,
     split_k,
     block_n: tl.constexpr,
@@ -285,7 +286,7 @@ def _reduce_splitk_slot_value(
             ptr += split_stride
         in_scale = tl.load(input_scale_ptr + (pair_idx // top_k if scale_by_token else pair_idx))
         w_scale = tl.load(
-            weight_scale_ptr + slot * out_features + offs_n_i64,
+            weight_scale_ptr + slot * weight_scale_slot_stride + offs_n_i64,
             mask=n_valid,
             other=0.0,
         )
@@ -297,7 +298,7 @@ def _reduce_splitk_slot_value(
         ptr += split_stride
     if has_row_scale:
         w_scale = tl.load(
-            weight_scale_ptr + slot * out_features + offs_n_i64,
+            weight_scale_ptr + slot * weight_scale_slot_stride + offs_n_i64,
             mask=n_valid,
             other=0.0,
         ).to(tl.float32)
@@ -305,7 +306,7 @@ def _reduce_splitk_slot_value(
     return expert_val
 
 
-@triton.jit(do_not_specialize=["split_k"])
+@triton.jit(do_not_specialize=["weight_scale_slot_stride", "split_k"])
 def moe_splitk_reduce_kernel(
     partial_ptr,
     input_scale_ptr,
@@ -314,6 +315,7 @@ def moe_splitk_reduce_kernel(
     expert_to_slot_ptr,
     output_ptr,
     out_features,
+    weight_scale_slot_stride,
     num_experts,
     num_slots,
     num_pairs,
@@ -353,6 +355,7 @@ def moe_splitk_reduce_kernel(
         offs_n_i64,
         n_valid,
         out_features,
+        weight_scale_slot_stride,
         split_stride,
         split_k,
         block_n,
@@ -365,7 +368,7 @@ def moe_splitk_reduce_kernel(
     tl.store(output_ptr + k_idx.to(tl.int64) * out_features + offs_n_i64, out_val, mask=n_valid)
 
 
-@triton.jit(do_not_specialize=["split_k"])
+@triton.jit(do_not_specialize=["weight_scale_slot_stride", "split_k"])
 def moe_m1_weighted_reduce_kernel(
     partial_ptr,
     input_scale_ptr,
@@ -376,6 +379,7 @@ def moe_m1_weighted_reduce_kernel(
     output_ptr,
     out_features,
     out_row_stride,
+    weight_scale_slot_stride,
     num_experts,
     num_slots,
     num_pairs,
@@ -432,6 +436,7 @@ def moe_m1_weighted_reduce_kernel(
                     offs_n_i64,
                     n_valid,
                     out_features,
+                    weight_scale_slot_stride,
                     split_stride,
                     split_k,
                     block_n,
