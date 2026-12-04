@@ -16,30 +16,30 @@ _DEFAULT_SCORE_SCHEDULE = MinmaxScoreSchedule(32, 64, 16)
 
 
 @triton.jit
-def _minmax_scores_kernel(  # noqa: PLR0913, PLR0917
-    query_ptr: torch.Tensor,
-    primary_ptr: torch.Tensor,
-    auxiliary_ptr: torch.Tensor,
-    output_ptr: torch.Tensor,
-    query_blocks: int,
-    key_blocks: int,
-    heads: int,
+def _minmax_scores_kernel(
+    query_ptr,
+    primary_ptr,
+    auxiliary_ptr,
+    output_ptr,
+    query_blocks,
+    key_blocks,
+    heads,
     query_heads_per_kv_head: tl.constexpr,
-    query_batch_stride: int,
-    query_head_stride: int,
-    query_block_stride: int,
-    primary_batch_stride: int,
-    primary_head_stride: int,
-    primary_block_stride: int,
-    auxiliary_batch_stride: int,
-    auxiliary_head_stride: int,
-    auxiliary_block_stride: int,
-    score_scale: float,
+    query_batch_stride,
+    query_head_stride,
+    query_block_stride,
+    primary_batch_stride,
+    primary_head_stride,
+    primary_block_stride,
+    auxiliary_batch_stride,
+    auxiliary_head_stride,
+    auxiliary_block_stride,
+    score_scale,
     has_score_scale: tl.constexpr,
     block_m: tl.constexpr,
     block_n: tl.constexpr,
     block_k: tl.constexpr,
-) -> None:
+):
     batch_head = tl.program_id(2).to(tl.int64)
     batch, head = batch_head // heads, batch_head % heads
     rows = (tl.program_id(0) * block_m + tl.arange(0, block_m)).to(tl.int64)

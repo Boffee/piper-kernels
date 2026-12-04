@@ -364,7 +364,7 @@ class ConvRotTrellisTensor(QuantizedWeight):  # pyright: ignore[reportIncompatib
         tensor.block_scales = block_scales
         tensor.scale = scale
         tensor.block_size = block_size
-        tensor.group_size = group_size
+        tensor.group_size = validate_group_size(group_size)
         tensor.row_offsets = row_offsets
         tensor.act_per_tensor_scale = act_per_tensor_scale
         tensor.transposed = transposed

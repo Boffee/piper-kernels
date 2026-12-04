@@ -479,6 +479,17 @@ class QuantizedWeight(torch.Tensor):
                 return handler(func, types, args, resolved_kwargs)
         return handler(func, types, args, resolved_kwargs)
 
+    def _storage_tensors(self) -> tuple[torch.Tensor, ...]:
+        """Return active backing storage tensors without building flatten metadata."""
+        if not hasattr(self, "tensor_data_names"):
+            raise NotImplementedError(f"{type(self).__name__} must define tensor_data_names")
+        tensors = [getattr(self, name) for name in self.tensor_data_names]
+        for name in self.optional_tensor_data_names:
+            value = getattr(self, name)
+            if value is not None:
+                tensors.append(value)
+        return tuple(tensors)
+
     def __tensor_flatten__(self) -> tuple[list[str], dict[str, Any]]:
         """Flatten active storage tensors and non-tensor metadata for PyTorch subclasses."""
         if not hasattr(self, "tensor_data_names") or not hasattr(self, "tensor_attribute_names"):

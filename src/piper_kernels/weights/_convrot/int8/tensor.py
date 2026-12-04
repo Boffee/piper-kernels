@@ -5,6 +5,7 @@ from typing import Any, ClassVar, Self
 
 import torch
 
+from piper_kernels.weights._convrot._rotation import validate_group_size
 from piper_kernels.weights._convrot.int8._quantization import (
     dequantize_weight,
     quantize_weight,
@@ -95,7 +96,7 @@ class ConvRotInt8Tensor(UpdatableWeightMixin, QuantizedWeight):  # pyright: igno
             raise RuntimeError(f"ConvRot wrapper dtype mismatch: {self.dtype} != {dtype}")
         self.qdata = qdata
         self.scale = scale
-        self.group_size = group_size
+        self.group_size = validate_group_size(group_size)
         self.act_per_tensor_scale = act_per_tensor_scale
         self.transposed = transposed
 

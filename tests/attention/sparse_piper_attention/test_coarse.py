@@ -326,3 +326,159 @@ def test_routing_rejects_invalid_routing_mode() -> None:
         )
     with pytest.raises(ValueError, match="routing"):
         SparsePiperAttention((0.5,), routing="invalid")
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("routing", ["mean", "minmax"])
+@pytest.mark.parametrize("padded", [False, True])
+def test_sparse_piper_coarse_residual_inductor_dynamic_sequence_single_compile(
+    routing: str,
+    padded: bool,
+) -> None:
+    """Coarse residual compiles once under Inductor across dynamic sequence lengths."""
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+
+    inductor = torch._dynamo.lookup_backend("inductor")
+    compile_count = 0
+
+    def counting_inductor(gm: torch.fx.GraphModule, example_inputs: list[object]):
+        nonlocal compile_count
+        compile_count += 1
+        return inductor(gm, example_inputs)
+
+    @torch.compile(backend=counting_inductor, fullgraph=True, dynamic=True)
+    def run_compiled(
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        gate: torch.Tensor,
+        block_lengths: torch.Tensor | None,
+    ) -> torch.Tensor:
+        return sparse_piper_coarse_residual(
+            query,
+            key,
+            value,
+            gate,
+            routing=routing,  # type: ignore[arg-type]
+            coarse_scale=128**-0.5,
+            block_lengths=block_lengths,
+        )
+
+    torch.manual_seed(920)
+    torch._dynamo.reset()
+    try:
+        with torch.inference_mode():
+            lengths_cases: list[tuple[int, torch.Tensor | None]] = (
+                [
+                    (192, torch.tensor([64, 33, 51], dtype=torch.int32, device="cuda")),
+                    (192, torch.tensor([64, 17, 45], dtype=torch.int32, device="cuda")),
+                    (256, torch.tensor([64, 48, 20, 31], dtype=torch.int32, device="cuda")),
+                ]
+                if padded
+                else [(192, None), (192, None), (150, None)]
+            )
+            for seq, block_lengths in lengths_cases:
+                q, k, v, g = (
+                    torch.randn(1, seq, 2, 128, device="cuda", dtype=torch.bfloat16)
+                    for _ in range(4)
+                )
+                expected = sparse_piper_coarse_residual(
+                    q,
+                    k,
+                    v,
+                    g,
+                    routing=routing,  # type: ignore[arg-type]
+                    coarse_scale=128**-0.5,
+                    block_lengths=block_lengths,
+                )
+                actual = run_compiled(q, k, v, g, block_lengths)
+                torch.testing.assert_close(actual, expected, rtol=1e-2, atol=1e-2)
+        assert compile_count == 1
+    finally:
+        torch._dynamo.reset()
+
+
+@pytest.mark.parametrize(
+    ("device", "amp_dtype"),
+    [
+        ("cpu", torch.bfloat16),
+        pytest.param("cuda", torch.float16, marks=pytest.mark.gpu),
+        pytest.param("cuda", torch.bfloat16, marks=pytest.mark.gpu),
+    ],
+)
+@pytest.mark.parametrize("routing", ["mean", "minmax"])
+@pytest.mark.parametrize("requires_grad", [False, True])
+def test_sparse_piper_coarse_residual_preserves_fp32_contract_under_autocast(
+    device: str,
+    amp_dtype: torch.dtype,
+    routing: str,
+    requires_grad: bool,
+) -> None:
+    """Coarse block scoring and attention stay FP32 under CPU/CUDA autocast (eager & compiled)."""
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+
+    torch.manual_seed(921)
+    shape = (1, 128, 2, 64)
+    base = [torch.randn(shape, device=device, dtype=torch.float32) for _ in range(4)]
+    scale = shape[-1] ** -0.5
+
+    with torch.no_grad():
+        reference = sparse_piper_coarse_residual(
+            *base,
+            routing=routing,  # type: ignore[arg-type]
+            coarse_scale=scale,
+        )
+
+    def run_under_autocast(
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        gate: torch.Tensor,
+    ) -> torch.Tensor:
+        with torch.autocast(device, dtype=amp_dtype):
+            return sparse_piper_coarse_residual(
+                query,
+                key,
+                value,
+                gate,
+                routing=routing,  # type: ignore[arg-type]
+                coarse_scale=scale,
+            )
+
+    eager_inputs = [t.clone().requires_grad_(requires_grad) for t in base]
+    compiled_inputs = [t.clone().requires_grad_(requires_grad) for t in base]
+
+    # Outside autocast (wrapping eager) and inside autocast (wrapping compiled).
+    with torch.autocast(device, dtype=amp_dtype):
+        eager_out = sparse_piper_coarse_residual(
+            *eager_inputs,
+            routing=routing,  # type: ignore[arg-type]
+            coarse_scale=scale,
+        )
+
+    torch._dynamo.reset()
+    try:
+        backend = "eager" if requires_grad or device == "cpu" else "inductor"
+        compiled = torch.compile(
+            run_under_autocast,
+            backend=backend,
+            fullgraph=True,
+            dynamic=True,
+        )
+        compiled_out = compiled(*compiled_inputs)
+        if requires_grad:
+            eager_out.square().sum().backward()
+            compiled_out.square().sum().backward()
+            for e_in, c_in in zip(eager_inputs, compiled_inputs, strict=True):
+                assert e_in.grad is not None
+                assert c_in.grad is not None
+                torch.testing.assert_close(c_in.grad, e_in.grad, rtol=1e-4, atol=1e-4)
+    finally:
+        torch._dynamo.reset()
+
+    assert eager_out.dtype is torch.float32
+    assert compiled_out.dtype is torch.float32
+    torch.testing.assert_close(eager_out.detach(), reference, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(compiled_out.detach(), reference, rtol=1e-4, atol=1e-4)

@@ -31,26 +31,26 @@ _BLOCK_ROWS = 64
         "heads_inner",
     ]
 )
-def _block_summary_kernel(  # noqa: PLR0913, PLR0917
-    input_ptr: torch.Tensor,
-    output_primary_ptr: torch.Tensor,
-    output_aux_ptr: torch.Tensor,
-    block_lengths_ptr: torch.Tensor,
-    logical_block_count: int,
-    logical_row_count: int,
-    stride_ib: int,
-    stride_ih: int,
-    stride_il: int,
-    stride_ir: int,
-    heads: int,
-    heads_inner: int,
+def _block_summary_kernel(
+    input_ptr,
+    output_primary_ptr,
+    output_aux_ptr,
+    block_lengths_ptr,
+    logical_block_count,
+    logical_row_count,
+    stride_ib,
+    stride_ih,
+    stride_il,
+    stride_ir,
+    heads,
+    heads_inner,
     block_rows: tl.constexpr,
     head_dim: tl.constexpr,
     query_summary: tl.constexpr,
     mean_pool_summary: tl.constexpr,
     mask_block_lengths: tl.constexpr,
     mask_ragged_tail: tl.constexpr,
-) -> None:
+):
     pid0 = tl.program_id(0)
     pid1 = tl.program_id(1)
     batch = tl.program_id(2).to(tl.int64)
