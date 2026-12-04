@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any
 
 import torch
@@ -50,6 +50,16 @@ class EncoderPlan:
 
 
 @dataclass(frozen=True, slots=True)
+class SparseUnionHashConfig:
+    """Optional backend-specific LDS hash-table sparse block union kernel config."""
+
+    kernel: Any
+    max_ucap: int
+    max_dups: int
+    kwargs: dict[str, object]
+
+
+@dataclass(frozen=True, slots=True)
 class AttentionPlan:
     """Backend-specific decode/prefill schedule, Split-KV policy, and frozen kernel config."""
 
@@ -64,10 +74,7 @@ class AttentionPlan:
     reduce_config: Callable[[bool, int], tuple[int, int]]
     frozen_kernel: Any
     frozen_kwargs: dict[str, object]
-    sparse_union_hash_kernel: Any = None
-    sparse_union_hash_max_ucap: int = 0
-    sparse_union_hash_max_dups: int = 0
-    sparse_union_hash_kwargs: dict[str, object] = field(default_factory=dict)
+    sparse_union_hash: SparseUnionHashConfig | None = None
 
 
 EncoderPlanner = Callable[[torch.device, int], EncoderPlan]
@@ -111,34 +118,21 @@ def _select_sparse_union_schedule(
     max_blocks: int,
     per_query: bool,
 ) -> tuple[int, int, int] | None:
-    """Return ``(group_q, block_m, max_union_ratio)`` for MODE 1 sparse union/windowing."""
-    is_nvidia = supports_nvidia_trellis_kv(device)
-    if not (is_nvidia or supports_rdna4_trellis_kv(device)):
+    """Resolve ``(group_q, block_m, max_union_ratio)`` via the active backend's policy."""
+    if supports_nvidia_trellis_kv(device):
+        from ._nvidia.policy import select_sparse_union_schedule  # noqa: PLC0415
+    elif supports_rdna4_trellis_kv(device):
+        from ._amd.policy import select_sparse_union_schedule  # noqa: PLC0415
+    else:
         return None
-    target = AcceleratorTarget.from_device(device)
-    is_sm80 = target.is_cuda_capability(8, 0)
-    max_pad = 4096 if is_sm80 else 8192
-    min_seq_q = 16 if per_query else 2
-    max_blk_limit = (max_pad // 2) if per_query else max_pad
-    if seq_q < min_seq_q or gqa < 1 or gqa > 16 or max_blocks < 1 or max_blocks > max_blk_limit:
-        return None
-    if (not is_nvidia) and seq_q >= 256 and (not per_query or max_blocks <= 640):
-        group_q = min(32, 256 // gqa, seq_q)
-        if group_q >= 2 and (per_query or (seq_q * gqa) > 16):
-            prod = group_q * gqa
-            block_m = 64 if prod <= 64 else (128 if prod <= 128 else 256)
-            return group_q, block_m, (min(group_q, 4) if per_query else 1)
-    target_bm = (
-        64 if (is_nvidia and (head_dim == 256 or is_sm80)) else (128 if seq_q >= 128 else 64)
+    return select_sparse_union_schedule(
+        AcceleratorTarget.from_device(device),
+        head_dim=head_dim,
+        gqa=gqa,
+        seq_q=seq_q,
+        max_blocks=max_blocks,
+        per_query=per_query,
     )
-    pad_q_cap = (max_pad // max_blocks) if per_query else 16
-    group_q = min(16, target_bm // gqa, seq_q, pad_q_cap)
-    if group_q < 2 or (not per_query and (seq_q * gqa) <= 16):
-        return None
-    block_m = 64 if (target_bm == 64 or (group_q * gqa <= 64)) else 128
-    ratio_div = 3 if block_m == 128 else 2
-    max_ratio = min(group_q, max(2, group_q // ratio_div)) if per_query else 1
-    return group_q, block_m, max_ratio
 
 
 def _encode_side(
@@ -344,9 +338,10 @@ def _build_sparse_union_buffers(  # noqa: PLR0913
     u_mask = torch.empty((*u_shape, mask_words), dtype=torch.int32, device=dev)
     u_cnt = torch.empty(c_shape, dtype=torch.int32, device=dev)
     union_bh = (batch * kv_heads) if sparse_per_head else batch
+    hash_cfg = plan.sparse_union_hash
     with device_context(dev):
-        if use_hash_union and plan.sparse_union_hash_kernel is not None:
-            plan.sparse_union_hash_kernel[(n_union_groups, union_bh)](
+        if use_hash_union and hash_cfg is not None:
+            hash_cfg.kernel[(n_union_groups, union_bh)](
                 orig_bt_arg,
                 orig_nb_arg,
                 q_offsets_arg,
@@ -372,12 +367,12 @@ def _build_sparse_union_buffers(  # noqa: PLR0913
                 HAS_Q_OFFSETS=has_q_offsets,
                 HAS_WIN_LEFT=win_left >= 0,
                 HAS_WIN_RIGHT=win_right >= 0,
-                **plan.sparse_union_hash_kwargs,
+                **hash_cfg.kwargs,
             )
         else:
             raw_items = (frozen_group_q * max_blocks) if sparse_per_query else max_blocks
             n_pad_u = max(32, triton.next_power_of_2(raw_items))
-            max_nw = 8 if plan.sparse_union_hash_kernel is not None else 16
+            max_nw = 8 if hash_cfg is not None else 16
             union_nw = min(max_nw, max(4, n_pad_u // 256))
             _build_sparse_block_union_kernel[(n_union_groups, union_bh)](
                 orig_bt_arg,
@@ -559,14 +554,13 @@ def run_trellis_kv_attention_driver(  # noqa: PLR0912, PLR0913, PLR0915
                 frozen_group_q, _union_bm, max_union_ratio = union_cfg
                 n_union_groups = triton.cdiv(seq_q, frozen_group_q)
                 u_cap = min(frozen_group_q * max_blocks, max_union_ratio * max_blocks)
+                hash_cfg = plan.sparse_union_hash
                 use_hash_union = bool(
-                    sparse_per_query_routes
-                    and plan.sparse_union_hash_kernel is not None
-                    and u_cap <= plan.sparse_union_hash_max_ucap
+                    sparse_per_query_routes and hash_cfg is not None and u_cap <= hash_cfg.max_ucap
                 )
                 needs_fallback = sparse_per_query_routes and (
                     (u_cap < (frozen_group_q * max_blocks))
-                    or (use_hash_union and max_blocks > plan.sparse_union_hash_max_dups)
+                    or (use_hash_union and hash_cfg is not None and max_blocks > hash_cfg.max_dups)
                 )
                 if needs_fallback:
                     fallback_plan = planner(dev, head_dim, gqa, m_real_tail)
@@ -917,6 +911,7 @@ def run_trellis_kv_attention_driver(  # noqa: PLR0912, PLR0913, PLR0915
 __all__ = [
     "AttentionPlan",
     "EncoderPlan",
+    "SparseUnionHashConfig",
     "_resolve_decode_windows",
     "freeze_trellis_kv_pages_driver",
     "run_trellis_kv_attention_driver",

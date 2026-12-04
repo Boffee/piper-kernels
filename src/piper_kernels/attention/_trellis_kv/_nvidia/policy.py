@@ -185,11 +185,39 @@ def select_split_k(
     return max(1, (total_tiles + tiles_per_split - 1) // tiles_per_split)
 
 
+def select_sparse_union_schedule(
+    target: AcceleratorTarget,
+    *,
+    head_dim: int,
+    gqa: int,
+    seq_q: int,
+    max_blocks: int,
+    per_query: bool,
+) -> tuple[int, int, int] | None:
+    """Return ``(group_q, block_m, max_union_ratio)`` for NVIDIA MODE 1 sparse union/windowing."""
+    is_sm80 = target.is_cuda_capability(8, 0)
+    max_pad = 4096 if is_sm80 else 8192
+    min_seq_q = 16 if per_query else 2
+    max_blk_limit = (max_pad // 2) if per_query else max_pad
+    if seq_q < min_seq_q or gqa < 1 or gqa > 16 or max_blocks < 1 or max_blocks > max_blk_limit:
+        return None
+    target_bm = 64 if (head_dim == 256 or is_sm80) else (128 if seq_q >= 128 else 64)
+    pad_q_cap = (max_pad // max_blocks) if per_query else 16
+    group_q = min(16, target_bm // gqa, seq_q, pad_q_cap)
+    if group_q < 2 or (not per_query and (seq_q * gqa) <= 16):
+        return None
+    block_m = 64 if (target_bm == 64 or (group_q * gqa <= 64)) else 128
+    ratio_div = 3 if block_m == 128 else 2
+    max_ratio = min(group_q, max(2, group_q // ratio_div)) if per_query else 1
+    return group_q, block_m, max_ratio
+
+
 __all__ = [
     "TrellisKVDecodeSchedule",
     "TrellisKVEncoderSchedule",
     "select_decode_schedule",
     "select_encoder_schedule",
+    "select_sparse_union_schedule",
     "select_split_k",
     "supports_target",
 ]

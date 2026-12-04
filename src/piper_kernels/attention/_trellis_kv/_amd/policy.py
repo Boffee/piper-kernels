@@ -118,10 +118,44 @@ def select_reduce_config(
     return 1, 1
 
 
+def select_sparse_union_schedule(
+    _target: AcceleratorTarget,
+    *,
+    head_dim: int,
+    gqa: int,
+    seq_q: int,
+    max_blocks: int,
+    per_query: bool,
+) -> tuple[int, int, int] | None:
+    """Return ``(group_q, block_m, max_union_ratio)`` for RDNA4 MODE 1 sparse union/windowing."""
+    del head_dim
+    max_pad = 8192
+    min_seq_q = 16 if per_query else 2
+    max_blk_limit = (max_pad // 2) if per_query else max_pad
+    if seq_q < min_seq_q or gqa < 1 or gqa > 16 or max_blocks < 1 or max_blocks > max_blk_limit:
+        return None
+    if seq_q >= 256 and (not per_query or max_blocks <= 640):
+        group_q = min(32, 256 // gqa, seq_q)
+        if group_q >= 2 and (per_query or (seq_q * gqa) > 16):
+            prod = group_q * gqa
+            block_m = 64 if prod <= 64 else (128 if prod <= 128 else 256)
+            return group_q, block_m, (min(group_q, 4) if per_query else 1)
+    target_bm = 128 if seq_q >= 128 else 64
+    pad_q_cap = (max_pad // max_blocks) if per_query else 16
+    group_q = min(16, target_bm // gqa, seq_q, pad_q_cap)
+    if group_q < 2 or (not per_query and (seq_q * gqa) <= 16):
+        return None
+    block_m = 64 if (target_bm == 64 or (group_q * gqa <= 64)) else 128
+    ratio_div = 3 if block_m == 128 else 2
+    max_ratio = min(group_q, max(2, group_q // ratio_div)) if per_query else 1
+    return group_q, block_m, max_ratio
+
+
 __all__ = [
     "TrellisKVRdna4DecodeSchedule",
     "select_decode_schedule",
     "select_reduce_config",
+    "select_sparse_union_schedule",
     "select_split_k",
     "supports_target",
 ]
