@@ -304,7 +304,7 @@ def _resolve_src_import_targets(path: Path) -> set[str]:
 
 
 def _feature_owner(parts: tuple[str, ...]) -> str | None:
-    """Return the owning feature package for a src/piper_kernels relative path or module tuple."""
+    """Return the owning feature package for a src/piper_kernels relative file path."""
     if len(parts) < 2:
         return None
     domain = parts[0]
@@ -314,6 +314,20 @@ def _feature_owner(parts: tuple[str, ...]) -> str | None:
         sub = parts[1].removesuffix(".py")
         if sub == "__init__":
             return None
+        return f"piper_kernels.{domain}.{sub}"
+    return None
+
+
+def _private_feature_target(parts: tuple[str, ...]) -> str | None:
+    """Return the owning private feature for an import target, or None for public API imports."""
+    if len(parts) < 2:
+        return None
+    domain, sub = parts[0], parts[1]
+    if not sub.startswith("_") or (sub.startswith("__") and sub.endswith("__")):
+        return None
+    if domain == "collectives":
+        return "piper_kernels.collectives"
+    if domain in ("attention", "ops", "weights"):
         return f"piper_kernels.{domain}.{sub}"
     return None
 
@@ -655,7 +669,7 @@ def test_feature_fire_doors_and_vendor_isolation() -> None:
         src_pkg = ".".join(["piper_kernels", *rel.parts[:-1]])
         for target in _resolve_src_import_targets(path):
             parts = tuple(target.split(".")[1:])
-            dst_feature = _feature_owner(parts)
+            dst_feature = _private_feature_target(parts)
             if (
                 dst_feature is not None
                 and dst_feature != src_feature
@@ -829,7 +843,21 @@ def test_private_monkeypatch_ratchet() -> None:
 
 
 def test_architecture_detectors_catch_violations() -> None:
-    """Verify helper classifiers catch private plumbing and monkeypatches."""
+    """Verify helper classifiers catch private plumbing, feature leaks, and monkeypatches."""
+    assert _private_feature_target(("weights", "QuantizedWeight")) is None
+    assert _private_feature_target(("ops", "prepare_input")) is None
+    assert _private_feature_target(("collectives", "CollectiveMailbox")) is None
+    assert _private_feature_target(("attention", "piper_attention")) is None
+    assert _private_feature_target(("weights", "__all__")) is None
+    assert (
+        _private_feature_target(("weights", "_convrot", "int8")) == "piper_kernels.weights._convrot"
+    )
+    assert _private_feature_target(("ops", "_linear", "_ops")) == "piper_kernels.ops._linear"
+    assert _private_feature_target(("collectives", "_triton")) == "piper_kernels.collectives"
+    assert _private_feature_target(("attention", "_piper", "_backend")) == (
+        "piper_kernels.attention._piper"
+    )
+
     assert _is_exempt_test_import("piper_kernels._triton.targets", "AcceleratorTarget")
     assert _is_exempt_test_import("piper_kernels._triton", "targets")
     assert _is_exempt_test_import("piper_kernels.attention._sparse_indexer.reference", "fn")
