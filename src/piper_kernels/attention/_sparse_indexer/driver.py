@@ -1,0 +1,541 @@
+"""Host-side chunking, scratch workspace, and Triton launch orchestration for sparse indexing."""
+
+# Triton JITFunction grid launches are dynamically typed at the kernel-launch boundary.
+# pyright: reportArgumentType=false, reportCallIssue=false, reportIndexIssue=false
+
+from __future__ import annotations
+
+from functools import lru_cache
+
+import torch
+import triton
+
+from piper_kernels._triton.runtime import device_context
+from piper_kernels._triton.targets import AcceleratorTarget
+
+from ._nvidia import policy as _nvidia_policy
+from .kernels import (
+    _HIST_11BIT_STRIDE,
+    _compress_and_update_small_kernel,
+    _compress_blocks_parallel_kernel,
+    _finalize_tail_and_counts_kernel,
+    _sparse_indexer_radix_1cta_kernel,
+    _sparse_indexer_radix_filter_kernel,
+    _sparse_indexer_radix_finalize_kernel,
+    _sparse_indexer_radix_hist_kernel,
+    _sparse_indexer_score_kernel,
+    _sparse_indexer_short_fill_kernel,
+)
+from .policy import (
+    next_power_of_2,
+    select_portable_radix_schedule,
+    select_portable_score_schedule,
+)
+
+# Cap transient uint32 score workspace to 64 MiB (16M uint32 entries) so 1M-context prefill
+# saturates all CUs/SMs (Q_chunk=64 at 262K blocks) while staying inside L2/Infinity Cache.
+_MAX_SCORE_WORKSPACE_BYTES = 64 * 1024 * 1024
+
+
+@lru_cache(maxsize=16)
+def _device_sm_count(device_index: int) -> int:
+    return int(torch.cuda.get_device_properties(device_index).multi_processor_count)
+
+
+@lru_cache(maxsize=16)
+def _device_target(device_index: int) -> AcceleratorTarget:
+    return AcceleratorTarget.from_device(torch.device("cuda", device_index))
+
+
+def sparse_indexer_topk_triton(  # noqa: PLR0912, PLR0913, PLR0915
+    query: torch.Tensor,
+    key: torch.Tensor,
+    top_k: int,
+    *,
+    head_weights: torch.Tensor | None,
+    k_group: int,
+    scale: float,
+    window_left: int,
+    eff_right: int,
+    query_offsets: torch.Tensor | None,
+    query_offset_scalar: int,
+    num_key_blocks: torch.Tensor | None,
+    return_open_tail: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Launch fused ReLU-sum scoring + deterministic radix ``topk_per_row`` on GPU."""
+    batch, seq_q, h_idx, d_idx = query.shape
+    k_blocks = key.shape[1]
+    device = query.device
+
+    out_ids = torch.empty((batch, seq_q, top_k), dtype=torch.int32, device=device)
+    out_counts = torch.empty((batch, seq_q), dtype=torch.int32, device=device)
+    if return_open_tail:
+        out_tail_starts = torch.empty((batch, seq_q), dtype=torch.int32, device=device)
+        out_tail_lens = torch.empty((batch, seq_q), dtype=torch.int32, device=device)
+    else:
+        out_tail_starts = torch.empty((0,), dtype=torch.int32, device=device)
+        out_tail_lens = torch.empty((0,), dtype=torch.int32, device=device)
+
+    if batch == 0 or seq_q == 0:
+        return out_ids, out_counts, out_tail_starts, out_tail_lens
+
+    has_q_off = query_offsets is not None
+    has_nkb = num_key_blocks is not None
+    q_off_buf = query_offsets if query_offsets is not None else out_counts
+    nkb_buf = num_key_blocks if num_key_blocks is not None else out_counts
+
+    # Fast short-sequence / empty-key / top_k==0 path: skip scoring and workspace completely.
+    if top_k == 0 or k_blocks <= top_k:
+        block_n = min(2048, max(64, next_power_of_2(max(top_k, 1))))
+        with device_context(device):
+            _sparse_indexer_short_fill_kernel[(seq_q, batch)](
+                q_off_buf,
+                nkb_buf,
+                out_ids,
+                out_counts,
+                out_tail_starts,
+                out_tail_lens,
+                out_ids.stride(0),
+                out_ids.stride(1),
+                out_counts.stride(0),
+                out_counts.stride(1),
+                query_offset_scalar,
+                k_blocks,
+                top_k,
+                k_group,
+                window_left,
+                eff_right,
+                HAS_Q_OFFSETS=has_q_off,
+                HAS_NUM_KEY_BLOCKS=has_nkb,
+                STORE_OPEN_TAIL=return_open_tail,
+                BLOCK_N=block_n,
+                num_warps=4,
+            )
+        return out_ids, out_counts, out_tail_starts, out_tail_lens
+
+    # Bounded query chunking so transient uint32 score buffer stays <= 64 MiB.
+    max_rows = max(batch, (_MAX_SCORE_WORKSPACE_BYTES // 4) // k_blocks)
+    q_chunk_cap = max(1, max_rows // batch)
+    q_chunk_size = min(seq_q, q_chunk_cap)
+
+    dev_idx = 0 if device.index is None else int(device.index)
+    target = _device_target(dev_idx)
+    use_nvidia_policy = _nvidia_policy.supports_target(target)
+    if use_nvidia_policy:
+        score_sched = _nvidia_policy.select_score_schedule(
+            target,
+            q_chunk=q_chunk_size,
+            k_blocks=k_blocks,
+            h_idx=h_idx,
+            d_idx=d_idx,
+            dtype=query.dtype,
+        )
+    else:
+        score_sched = select_portable_score_schedule(q_chunk_size, h_idx, d_idx, query.dtype)
+
+    block_q = score_sched.block_q
+    block_h = score_sched.block_h
+    block_k = score_sched.block_k
+    block_d = score_sched.block_d
+    if q_chunk_size > block_q:
+        q_chunk_size = (q_chunk_size // block_q) * block_q
+
+    u_buf = torch.empty((batch, q_chunk_size, k_blocks), dtype=torch.uint32, device=device)
+
+    has_weights = head_weights is not None
+    w_buf = head_weights if head_weights is not None else query
+    stride_wb = head_weights.stride(0) if head_weights is not None else 0
+    stride_wq = head_weights.stride(1) if head_weights is not None else 0
+    stride_wh = head_weights.stride(2) if head_weights is not None else 0
+    use_ieee_dot = query.dtype is torch.float32
+
+    max_chunk_rows = batch * q_chunk_size
+    if use_nvidia_policy:
+        radix_sched = _nvidia_policy.select_radix_schedule(
+            target,
+            max_chunk_rows=max_chunk_rows,
+            k_blocks=k_blocks,
+            top_k=top_k,
+            num_sms=_device_sm_count(dev_idx),
+        )
+    else:
+        radix_sched = select_portable_radix_schedule(max_chunk_rows, k_blocks, top_k)
+
+    hist_buf: torch.Tensor | None = None
+    cand_u: torch.Tensor | None = None
+    cand_ids: torch.Tensor | None = None
+    if radix_sched.use_parallel_hist:
+        hist_buf = torch.zeros(
+            (max_chunk_rows, _HIST_11BIT_STRIDE), dtype=torch.int32, device=device
+        )
+        cand_u = torch.empty(
+            (max_chunk_rows, radix_sched.cand_cap), dtype=torch.uint32, device=device
+        )
+        cand_ids = torch.empty(
+            (max_chunk_rows, radix_sched.cand_cap), dtype=torch.int32, device=device
+        )
+
+    top_k_pad = max(16, next_power_of_2(top_k))
+
+    with device_context(device):
+        for q_start in range(0, seq_q, q_chunk_size):
+            cur_q = min(q_chunk_size, seq_q - q_start)
+            cur_rows = batch * cur_q
+
+            num_k_tiles = triton.cdiv(k_blocks, block_k)
+            num_q_tiles = triton.cdiv(cur_q, block_q)
+            score_grid = (
+                (num_q_tiles, num_k_tiles, batch)
+                if score_sched.swap_grid
+                else (num_k_tiles, num_q_tiles, batch)
+            )
+            _sparse_indexer_score_kernel[score_grid](
+                query,
+                key,
+                w_buf,
+                q_off_buf,
+                nkb_buf,
+                u_buf,
+                query.stride(0),
+                query.stride(1),
+                query.stride(2),
+                key.stride(0),
+                key.stride(1),
+                stride_wb,
+                stride_wq,
+                stride_wh,
+                u_buf.stride(0),
+                u_buf.stride(1),
+                q_start,
+                query_offset_scalar,
+                cur_q,
+                k_blocks,
+                h_idx,
+                d_idx,
+                top_k,
+                k_group,
+                window_left,
+                eff_right,
+                scale,
+                HAS_WEIGHTS=has_weights,
+                HAS_Q_OFFSETS=has_q_off,
+                HAS_NUM_KEY_BLOCKS=has_nkb,
+                USE_IEEE_DOT=use_ieee_dot,
+                SINGLE_H_CHUNK=h_idx <= block_h,
+                EXACT_H=h_idx == block_h,
+                SWAP_GRID=score_sched.swap_grid,
+                BLOCK_Q=block_q,
+                BLOCK_H=block_h,
+                BLOCK_K=block_k,
+                BLOCK_D=block_d,
+                num_warps=score_sched.num_warps,
+                num_stages=score_sched.num_stages,
+            )
+
+            if (
+                radix_sched.use_parallel_hist
+                and hist_buf is not None
+                and cand_u is not None
+                and cand_ids is not None
+            ):
+                _sparse_indexer_radix_hist_kernel[(radix_sched.num_splits, cur_rows)](
+                    u_buf,
+                    q_off_buf,
+                    nkb_buf,
+                    hist_buf,
+                    u_buf.stride(0),
+                    u_buf.stride(1),
+                    hist_buf.stride(0),
+                    q_start,
+                    query_offset_scalar,
+                    cur_q,
+                    k_blocks,
+                    top_k,
+                    radix_sched.num_splits,
+                    k_group,
+                    window_left,
+                    eff_right,
+                    HAS_Q_OFFSETS=has_q_off,
+                    HAS_NUM_KEY_BLOCKS=has_nkb,
+                    BLOCK_N=radix_sched.block_n,
+                    num_warps=radix_sched.hist_warps,
+                )
+                _sparse_indexer_radix_filter_kernel[(radix_sched.num_splits, cur_rows)](
+                    u_buf,
+                    q_off_buf,
+                    nkb_buf,
+                    hist_buf,
+                    cand_u,
+                    cand_ids,
+                    u_buf.stride(0),
+                    u_buf.stride(1),
+                    hist_buf.stride(0),
+                    cand_u.stride(0),
+                    q_start,
+                    query_offset_scalar,
+                    cur_q,
+                    k_blocks,
+                    top_k,
+                    radix_sched.num_splits,
+                    radix_sched.cand_cap,
+                    k_group,
+                    window_left,
+                    eff_right,
+                    HAS_Q_OFFSETS=has_q_off,
+                    HAS_NUM_KEY_BLOCKS=has_nkb,
+                    BLOCK_N=radix_sched.block_n,
+                    num_warps=radix_sched.filter_warps,
+                )
+                _sparse_indexer_radix_finalize_kernel[(cur_rows,)](
+                    u_buf,
+                    hist_buf,
+                    cand_u,
+                    cand_ids,
+                    q_off_buf,
+                    nkb_buf,
+                    out_ids,
+                    out_counts,
+                    out_tail_starts,
+                    out_tail_lens,
+                    u_buf.stride(0),
+                    u_buf.stride(1),
+                    hist_buf.stride(0),
+                    cand_u.stride(0),
+                    out_ids.stride(0),
+                    out_ids.stride(1),
+                    out_counts.stride(0),
+                    out_counts.stride(1),
+                    q_start,
+                    query_offset_scalar,
+                    cur_q,
+                    k_blocks,
+                    top_k,
+                    radix_sched.cand_cap,
+                    k_group,
+                    window_left,
+                    eff_right,
+                    HAS_Q_OFFSETS=has_q_off,
+                    HAS_NUM_KEY_BLOCKS=has_nkb,
+                    STORE_OPEN_TAIL=return_open_tail,
+                    BLOCK_N=radix_sched.finalize_block_n,
+                    TOP_K_PAD=top_k_pad,
+                    num_warps=radix_sched.finalize_warps,
+                )
+            else:
+                _sparse_indexer_radix_1cta_kernel[(cur_rows,)](
+                    u_buf,
+                    q_off_buf,
+                    nkb_buf,
+                    out_ids,
+                    out_counts,
+                    out_tail_starts,
+                    out_tail_lens,
+                    u_buf.stride(0),
+                    u_buf.stride(1),
+                    out_ids.stride(0),
+                    out_ids.stride(1),
+                    out_counts.stride(0),
+                    out_counts.stride(1),
+                    q_start,
+                    query_offset_scalar,
+                    cur_q,
+                    k_blocks,
+                    top_k,
+                    k_group,
+                    window_left,
+                    eff_right,
+                    HAS_Q_OFFSETS=has_q_off,
+                    HAS_NUM_KEY_BLOCKS=has_nkb,
+                    STORE_OPEN_TAIL=return_open_tail,
+                    USE_11BIT=radix_sched.use_11bit_1cta,
+                    BLOCK_N=radix_sched.single_cta_block_n,
+                    num_warps=radix_sched.single_cta_warps,
+                )
+
+    return out_ids, out_counts, out_tail_starts, out_tail_lens
+
+
+def update_sparse_indexer_keys_triton_(  # noqa: PLR0913
+    raw_keys: torch.Tensor,
+    pooled_keys: torch.Tensor,
+    num_tokens: torch.Tensor,
+    *,
+    k_group: int,
+    tail_keys: torch.Tensor | None,
+    tail_cos: torch.Tensor | None,
+    tail_sin: torch.Tensor | None,
+    cos: torch.Tensor | None,
+    sin: torch.Tensor | None,
+    norm_weight: torch.Tensor | None,
+    norm_eps: float,
+    weight_offset: float,
+    valid_tokens: torch.Tensor | None,
+    commit: bool,
+) -> torch.Tensor:
+    """Launch fused Qwen4 block-key compression and open-tail maintenance kernels on GPU."""
+    batch, seq_len, d_idx = raw_keys.shape
+    max_blocks = pooled_keys.shape[1]
+    device = raw_keys.device
+
+    out_num_blocks = torch.empty((batch,), dtype=torch.int32, device=device)
+    if batch == 0:
+        return out_num_blocks
+
+    has_tail = k_group > 1 and tail_keys is not None
+    has_norm = norm_weight is not None
+    has_rope = cos is not None and sin is not None
+    has_valid = valid_tokens is not None
+
+    d_rope = int(cos.shape[-1]) if has_rope and cos is not None else 0
+    has_pass = has_rope and d_rope < d_idx
+    block_d = max(16, next_power_of_2(d_idx))
+    half_rope_pad = max(16, next_power_of_2(d_rope // 2)) if has_rope else 16
+    pass_pad = max(16, next_power_of_2(d_idx - d_rope)) if has_pass else 16
+
+    tk_buf = tail_keys if has_tail and tail_keys is not None else raw_keys
+    stride_tkb = tail_keys.stride(0) if has_tail and tail_keys is not None else 0
+    stride_tks = tail_keys.stride(1) if has_tail and tail_keys is not None else 0
+
+    c_buf = cos if has_rope and cos is not None else raw_keys
+    s_buf = sin if has_rope and sin is not None else raw_keys
+    stride_cb = (0 if cos.shape[0] == 1 else cos.stride(0)) if has_rope and cos is not None else 0
+    stride_cs = cos.stride(1) if has_rope and cos is not None else 0
+    stride_sb = (0 if sin.shape[0] == 1 else sin.stride(0)) if has_rope and sin is not None else 0
+    stride_ss = sin.stride(1) if has_rope and sin is not None else 0
+
+    tc_buf = tail_cos if has_tail and has_rope and tail_cos is not None else c_buf
+    ts_buf = tail_sin if has_tail and has_rope and tail_sin is not None else s_buf
+    stride_tcb = tail_cos.stride(0) if has_tail and has_rope and tail_cos is not None else 0
+    stride_tsb = tail_sin.stride(0) if has_tail and has_rope and tail_sin is not None else 0
+
+    nw_buf = norm_weight if has_norm and norm_weight is not None else raw_keys
+    vt_buf = valid_tokens if has_valid and valid_tokens is not None else num_tokens
+
+    use_small = not isinstance(seq_len, torch.SymInt) and seq_len <= k_group
+    with device_context(device):
+        if use_small:
+            _compress_and_update_small_kernel[(batch,)](
+                raw_keys,
+                tk_buf,
+                pooled_keys,
+                c_buf,
+                s_buf,
+                tc_buf,
+                ts_buf,
+                nw_buf,
+                num_tokens,
+                vt_buf,
+                out_num_blocks,
+                raw_keys.stride(0),
+                raw_keys.stride(1),
+                stride_tkb,
+                stride_tks,
+                pooled_keys.stride(0),
+                pooled_keys.stride(1),
+                stride_cb,
+                stride_cs,
+                stride_sb,
+                stride_ss,
+                stride_tcb,
+                stride_tsb,
+                seq_len,
+                max_blocks,
+                k_group,
+                d_idx,
+                d_rope,
+                norm_eps,
+                weight_offset,
+                HAS_TAIL=has_tail,
+                HAS_NORM=has_norm,
+                HAS_ROPE=has_rope,
+                HAS_PASS=has_pass,
+                HAS_VALID_TOKENS=has_valid,
+                COMMIT=commit,
+                BLOCK_D=block_d,
+                HALF_ROPE_PAD=half_rope_pad,
+                PASS_PAD=pass_pad,
+                num_warps=4,
+            )
+        else:
+            # Upper bound on newly completed blocks (worst case: tail_len = k_group - 1).
+            max_new_blocks = max(1, (seq_len + k_group - 1) // k_group)
+            _compress_blocks_parallel_kernel[(max_new_blocks, batch)](
+                raw_keys,
+                tk_buf,
+                pooled_keys,
+                c_buf,
+                s_buf,
+                tc_buf,
+                ts_buf,
+                nw_buf,
+                num_tokens,
+                vt_buf,
+                raw_keys.stride(0),
+                raw_keys.stride(1),
+                stride_tkb,
+                stride_tks,
+                pooled_keys.stride(0),
+                pooled_keys.stride(1),
+                stride_cb,
+                stride_cs,
+                stride_sb,
+                stride_ss,
+                stride_tcb,
+                stride_tsb,
+                seq_len,
+                max_blocks,
+                k_group,
+                d_idx,
+                d_rope,
+                norm_eps,
+                weight_offset,
+                HAS_TAIL=has_tail,
+                HAS_NORM=has_norm,
+                HAS_ROPE=has_rope,
+                HAS_PASS=has_pass,
+                HAS_VALID_TOKENS=has_valid,
+                BLOCK_D=block_d,
+                HALF_ROPE_PAD=half_rope_pad,
+                PASS_PAD=pass_pad,
+                num_warps=4,
+            )
+            _finalize_tail_and_counts_kernel[(batch,)](
+                raw_keys,
+                tk_buf,
+                c_buf,
+                s_buf,
+                tc_buf,
+                ts_buf,
+                num_tokens,
+                vt_buf,
+                out_num_blocks,
+                raw_keys.stride(0),
+                raw_keys.stride(1),
+                stride_tkb,
+                stride_tks,
+                stride_cb,
+                stride_cs,
+                stride_sb,
+                stride_ss,
+                stride_tcb,
+                stride_tsb,
+                seq_len,
+                max_blocks,
+                k_group,
+                d_idx,
+                d_rope,
+                HAS_TAIL=has_tail,
+                HAS_ROPE=has_rope,
+                HAS_VALID_TOKENS=has_valid,
+                COMMIT=commit,
+                BLOCK_D=block_d,
+                num_warps=4,
+            )
+
+    return out_num_blocks
+
+
+__all__ = [
+    "sparse_indexer_topk_triton",
+    "update_sparse_indexer_keys_triton_",
+]

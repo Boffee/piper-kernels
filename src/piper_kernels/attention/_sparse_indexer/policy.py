@@ -1,0 +1,139 @@
+"""Shared Triton-free schedule dataclasses and portable defaults for sparse indexing.
+
+Kept Triton-free so scheduling decisions can be inspected and unit-tested without
+importing Triton. NVIDIA SM80+ overrides live in ``_nvidia/policy.py``.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import torch
+
+# Maximum top_k handled by Stage 3 in-register tl.sort on compacted candidates.
+PARALLEL_HIST_MAX_TOP_K = 2048
+
+
+def next_power_of_2(n: int) -> int:
+    """Return the smallest power of two ``>= n`` (minimum ``1``)."""
+    if n <= 1:
+        return 1
+    return 1 << (n - 1).bit_length()
+
+
+def resolve_qh_tiling(q_chunk: int, h_idx: int) -> tuple[int, int]:
+    """Choose ``(block_q, block_h)`` tile sizes for query rows and indexer heads."""
+    if h_idx <= 4:
+        return (4 if q_chunk <= 4 else 16), 4
+    if h_idx <= 8:
+        return (2 if q_chunk <= 2 else 8), 8
+    if h_idx <= 16:
+        return (1 if q_chunk == 1 else 4), 16
+    if h_idx <= 32:
+        return (1 if q_chunk == 1 else 2), 32
+    return 1, 64
+
+
+@dataclass(frozen=True, slots=True)
+class SparseIndexerScoreSchedule:
+    """Resolved launch schedule for ``_sparse_indexer_score_kernel``."""
+
+    block_q: int
+    block_h: int
+    block_k: int
+    block_d: int
+    num_warps: int
+    num_stages: int
+    swap_grid: bool
+
+
+@dataclass(frozen=True, slots=True)
+class SparseIndexerRadixSchedule:
+    """Resolved launch schedule for sparse indexer radix selection."""
+
+    use_parallel_hist: bool
+    use_11bit_1cta: bool
+    num_splits: int
+    cand_cap: int
+    block_n: int
+    finalize_block_n: int
+    hist_warps: int
+    filter_warps: int
+    finalize_warps: int
+    single_cta_block_n: int
+    single_cta_warps: int
+
+
+def select_portable_score_schedule(
+    q_chunk: int,
+    h_idx: int,
+    d_idx: int,
+    dtype: torch.dtype,
+) -> SparseIndexerScoreSchedule:
+    """Select portable score tiling defaults (validated on AMD RDNA4)."""
+    block_q, block_h = resolve_qh_tiling(q_chunk, h_idx)
+    max_bd = 32 if dtype is torch.float32 else 64
+    block_d = max_bd if d_idx >= max_bd else max(16, next_power_of_2(d_idx))
+    return SparseIndexerScoreSchedule(
+        block_q=block_q,
+        block_h=block_h,
+        block_k=64,
+        block_d=block_d,
+        num_warps=8 if dtype is torch.float32 else 4,
+        num_stages=2,
+        swap_grid=False,
+    )
+
+
+def select_portable_radix_schedule(
+    max_chunk_rows: int,
+    k_blocks: int,
+    top_k: int,
+) -> SparseIndexerRadixSchedule:
+    """Select portable radix schedule defaults (validated on AMD RDNA4 32-WGP)."""
+    single_cta_bn = 2048 if k_blocks >= 2048 else max(256, next_power_of_2(k_blocks))
+    use_parallel = top_k <= PARALLEL_HIST_MAX_TOP_K and max_chunk_rows <= 16 and k_blocks >= 8192
+    num_splits = 1
+    if use_parallel:
+        by_rows = max(1, 32 // max_chunk_rows)
+        by_k = k_blocks // 2048
+        num_splits = min(32, by_rows, by_k)
+    if num_splits < 2:
+        return SparseIndexerRadixSchedule(
+            use_parallel_hist=False,
+            use_11bit_1cta=False,
+            num_splits=1,
+            cand_cap=0,
+            block_n=2048,
+            finalize_block_n=1024,
+            hist_warps=4,
+            filter_warps=4,
+            finalize_warps=4,
+            single_cta_block_n=single_cta_bn,
+            single_cta_warps=8,
+        )
+    cand_cap = min(k_blocks, max(8192, 4 * top_k))
+    return SparseIndexerRadixSchedule(
+        use_parallel_hist=True,
+        use_11bit_1cta=False,
+        num_splits=num_splits,
+        cand_cap=cand_cap,
+        block_n=2048,
+        finalize_block_n=1024,
+        hist_warps=4,
+        filter_warps=4,
+        finalize_warps=4,
+        single_cta_block_n=single_cta_bn,
+        single_cta_warps=8,
+    )
+
+
+__all__ = [
+    "PARALLEL_HIST_MAX_TOP_K",
+    "SparseIndexerRadixSchedule",
+    "SparseIndexerScoreSchedule",
+    "next_power_of_2",
+    "resolve_qh_tiling",
+    "select_portable_radix_schedule",
+    "select_portable_score_schedule",
+]

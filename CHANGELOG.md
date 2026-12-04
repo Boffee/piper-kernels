@@ -31,9 +31,9 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
   `head_weights`, `H_idx in {32, 64}`). Single-source Triton kernels support prefill,
   decode, MTP verification, `torch.compile(fullgraph=True, dynamic=True)`, and CUDA/HIP
   Graph capture without materializing full `[B, Q, K_blocks]` score matrices (validated
-  live on dual AMD Radeon RX 9070 XT `gfx1201` and via offline compilation across
-  `gfx1200`/`gfx1201`/`sm80`/`sm89`/`sm120`; live NVIDIA CUDA and Windows remain
-  unexercised locally).
+  live on dual AMD Radeon RX 9070 XT `gfx1201` and NVIDIA RTX 5090 `sm120`, and via
+  offline zero-spill compilation across `gfx1201`/`sm80`/`sm89`/`sm120`/`sm121`; live
+  SM8x and Windows remain unexercised locally).
 - `piper_kernels.attention`: added uncentered token-major paged and 4-token sparse
   `TrellisKVPagePool` (`2..6 bpw` independent K/V rates, `page_tokens` in `{16, 32, 64}`,
   `head_dim` in `{128, 256}`, `trellis_kv_storage_specs`, strided `stride(0)` arena
@@ -49,6 +49,11 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- `piper_kernels.attention`: optimized `sparse_indexer_topk` for NVIDIA SM8x and SM12x
+  GPUs with target-aware L2-preserving score scheduling, 3-pass 11-bit 1-CTA radix
+  selection, and 2-pass parallel 11-bit global-histogram filtering, speeding up BF16
+  long-context prefill by ~1.5–2.7× and CUDA-graphed long-context decode by ~1.3–3.8× on
+  RTX 5090 (`sm120`) with zero-spill compilation across SM80/SM89/SM120/SM121 and RDNA4.
 - `piper_kernels.recurrent`: optimized `gated_delta_net` for NVIDIA SM8x and SM12x GPUs
   with portable chunked-prefill improvements, speeding up BF16 prefill by ~1.8–2.1× and
   cold-L2 decode by ~18–20% on RTX 5090 (`sm120`) while maintaining zero-spill compilation
