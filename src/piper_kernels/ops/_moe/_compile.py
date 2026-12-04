@@ -928,10 +928,21 @@ def _try_compile_sm12x_trellis(
         or not has_int8_backend
     ):
         return None
-    if regime != "prefill":
-        sm12x_decode = _compile_sm12x_trellis_decode(
-            cfg, batched=(regime == "batched"), rows=chunk_rows
+    expected_slots = (
+        min(cfg.num_slots, cfg.active_slots_hint) if cfg.active_slots_hint > 0 else cfg.num_slots
+    )
+    use_w8a8_decode = regime != "prefill" or (
+        chunk_rows == cfg.rows
+        and _nvidia_policy.use_trellis_w8a8_batched_decode(
+            rows=cfg.rows,
+            top_k=cfg.top_k,
+            expected_slots=expected_slots,
+            up_block_size=cfg.block_size,
+            down_block_size=cfg.block_size,
         )
+    )
+    if use_w8a8_decode:
+        sm12x_decode = _compile_sm12x_trellis_decode(cfg, batched=(regime != "m1"), rows=chunk_rows)
         if sm12x_decode is not None:
             return sm12x_decode
     if cfg.top_k <= _schedule.PREFILL_MAX_PAIRS:

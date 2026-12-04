@@ -1666,10 +1666,25 @@ def _try_dispatch_sm12x_trellis_moe(
     num_sms: int,
 ) -> bool:
     rows, top_k = input_2d.shape[0], ids_2d.shape[1]
-    if regime != "prefill":
+    up_proj = ctx.weights.trellis_proj(is_down=False)
+    down_proj = ctx.weights.trellis_proj(is_down=True)
+    assert up_proj is not None
+    assert down_proj is not None
+    use_w8a8_decode = regime != "prefill" or (
+        chunk_rows == rows
+        and _nvidia_policy.use_trellis_w8a8_batched_decode(
+            rows=rows,
+            top_k=top_k,
+            expected_slots=expected_slots,
+            up_block_size=up_proj.block_size,
+            down_block_size=down_proj.block_size,
+        )
+    )
+    if use_w8a8_decode:
+        batched = regime != "m1"
         w8a8_pair = _select_nvidia_trellis_w8a8_decode_pair(
             ctx,
-            batched=(regime == "batched"),
+            batched=batched,
             num_pairs=chunk_rows * top_k,
             expected_slots=expected_slots,
             logical_dtype=out_2d.dtype,
@@ -1684,7 +1699,7 @@ def _try_dispatch_sm12x_trellis_moe(
                 prepared_scale,
                 out_2d,
                 int8_backend=int8_backend,
-                batched=(regime == "batched"),
+                batched=batched,
                 chunk_rows=chunk_rows,
                 up_sched=w8a8_pair[0],
                 down_sched=w8a8_pair[1],

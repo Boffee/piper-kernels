@@ -8568,3 +8568,184 @@ def test_gpu_moe_bucket_tokens_inline_neg_one_init_prepoisoned() -> None:
                     tile_idx += 1
             assert tile_slots.tolist() == exp_slots
             assert tile_pair_ids.tolist() == exp_pairs
+
+
+def test_nvidia_trellis_midbatch_avgm_dispatch_and_offline_zero_spills() -> None:
+    use_batched = moe_triton._nvidia_policy.use_trellis_w8a8_batched_decode
+
+    # Small batches (rows <= 16, pairs <= 1024) stay batched; M=1 and >1024 pairs do not.
+    assert not use_batched(
+        rows=1, top_k=8, expected_slots=256, up_block_size=256, down_block_size=256
+    )
+    assert use_batched(rows=16, top_k=8, expected_slots=4, up_block_size=256, down_block_size=256)
+    assert not use_batched(
+        rows=2, top_k=513, expected_slots=1024, up_block_size=256, down_block_size=256
+    )
+
+    # rows > 16 stays on bucketed dp4a GEMV while avg_m fits each block_size's crossover ceiling.
+    assert use_batched(rows=24, top_k=8, expected_slots=256, up_block_size=256, down_block_size=256)
+    assert use_batched(rows=64, top_k=8, expected_slots=256, up_block_size=256, down_block_size=256)
+    assert not use_batched(
+        rows=65, top_k=8, expected_slots=256, up_block_size=256, down_block_size=256
+    )
+    assert use_batched(rows=32, top_k=8, expected_slots=128, up_block_size=64, down_block_size=64)
+    assert not use_batched(
+        rows=33, top_k=8, expected_slots=128, up_block_size=64, down_block_size=64
+    )
+    assert use_batched(rows=32, top_k=8, expected_slots=256, up_block_size=128, down_block_size=128)
+    assert not use_batched(
+        rows=33, top_k=8, expected_slots=256, up_block_size=128, down_block_size=128
+    )
+    assert use_batched(rows=24, top_k=8, expected_slots=256, up_block_size=192, down_block_size=192)
+    assert not use_batched(
+        rows=32, top_k=8, expected_slots=256, up_block_size=192, down_block_size=192
+    )
+    # Asymmetric up/down block sizes use the stricter ceiling.
+    assert not use_batched(
+        rows=48, top_k=8, expected_slots=256, up_block_size=256, down_block_size=128
+    )
+    # Respects BUCKET_MAX_PAIRS=1024 cap even when expected_slots is huge.
+    assert not use_batched(
+        rows=200, top_k=8, expected_slots=1024, up_block_size=256, down_block_size=256
+    )
+
+    gemv_keys = {"trellis_w8a8_gemv_up", "trellis_w8a8_gemv_down", "bucket"}
+    gluon_keys = {"trellis_gluon_w8a8_up", "trellis_gluon_w8a8_down"}
+    for arch in (80, 86, 89, 90, 120, 121):
+        gt = GPUTarget("cuda", arch, 32)
+        # Sparse mid-batch (rows=24, avg_m=0.75 -> bm=2; rows=64, avg_m=2.0 -> bm=4, block_p=512).
+        for rows, num_slots in ((24, 256), (32, 128), (64, 256)):
+            compiled = _compile_nvidia_and_assert_clean(
+                gt,
+                weight_format="convrot_trellis",
+                logical_dtype=torch.bfloat16,
+                rows=rows,
+                top_k=8,
+                num_slots=num_slots,
+                hidden_size=512,
+                intermediate_size=512,
+                group_size=64,
+                block_size=256,
+            )
+            assert gemv_keys.issubset(compiled)
+            assert gluon_keys.isdisjoint(compiled)
+        # High avg_m (either via larger rows or active_slots_hint) routes to Gluon prefill.
+        for rows, hint in ((64, 0), (32, 16)):
+            compiled_pf = _compile_nvidia_and_assert_clean(
+                gt,
+                check_int8_mma=True,
+                weight_format="convrot_trellis",
+                logical_dtype=torch.bfloat16,
+                rows=rows,
+                top_k=8,
+                num_slots=128,
+                active_slots_hint=hint,
+                hidden_size=512,
+                intermediate_size=512,
+                group_size=64,
+                block_size=256,
+            )
+            assert gluon_keys.issubset(compiled_pf)
+            assert {"trellis_w8a8_gemv_up", "trellis_w8a8_gemv_down"}.isdisjoint(compiled_pf)
+
+
+def _assert_trellis_cuda_graph_replay(
+    weights: MoEWeights,
+    w_i8: MoEWeights,
+    x_buf: torch.Tensor,
+    ids_buf: torch.Tensor,
+    wts_buf: torch.Tensor,
+) -> None:
+    out_g = torch.empty_like(x_buf)
+    prep = prepare_input(x_buf, weights)
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        moe_ffn(x_buf, weights, ids_buf, wts_buf, out=out_g, prepared_input=prep)
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        moe_ffn(x_buf, weights, ids_buf, wts_buf, out=out_g, prepared_input=prep)
+    x_buf.copy_(torch.randn_like(x_buf) * 0.25)
+    prep_new = prepare_input(x_buf, weights)
+    prep.data.copy_(prep_new.data)
+    assert prep.scale is not None
+    assert prep_new.scale is not None
+    prep.scale.copy_(prep_new.scale)
+    out_g.zero_()
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(out_g, moe_ffn(x_buf, w_i8, ids_buf, wts_buf))
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not sm80_plus_available(), reason="requires NVIDIA SM80+ GPU")
+def test_gpu_sm80_trellis_midbatch_avgm_dispatch_parity_compile_and_cudagraph() -> None:
+    torch.manual_seed(1480)
+    device = torch.device("cuda")
+    dtype = torch.bfloat16
+    num_slots, hidden, inter, top_k = 64, 256, 256, 4
+    weights = _make_trellis_moe_weights(
+        num_slots,
+        hidden,
+        inter,
+        group_size=64,
+        up_block_size=256,
+        down_block_size=256,
+        bits_per_weight=4.5,
+        dtype=dtype,
+        device=device,
+        seed=1481,
+    )
+    w_i8 = _decode_trellis_moe_weights_to_int8(weights)
+
+    def _make_batch(rows: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        x = torch.randn((rows, hidden), device=device, dtype=dtype) * 0.25
+        ids = torch.stack(
+            [torch.randperm(num_slots, device=device)[:top_k] for _ in range(rows)]
+        ).to(torch.int64)
+        wts = torch.softmax(torch.randn((rows, top_k), device=device, dtype=torch.float32), dim=-1)
+        return x, ids, wts.to(dtype)
+
+    # rows=20 -> pairs=80 <= 2*64 stays on bucketed dp4a GEMV and matches INT8 bit-exact.
+    x20, ids20, wts20 = _make_batch(20)
+    out20, launches20 = _record_triton_launches(lambda: moe_ffn(x20, weights, ids20, wts20))
+    assert "moe_bucket_tokens_kernel" in launches20
+    assert sum("trellis_moe_dp4a_w8a8_gemv_kernel" in name for name in launches20) == 2
+    assert not any("trellis_moe_gluon_w8a8_kernel" in name for name in launches20)
+    assert torch.equal(out20, moe_ffn(x20, w_i8, ids20, wts20))
+
+    # active_slots_hint=8 raises avg_m to 10 > 2 -> routes to Gluon prefill while staying bit-exact.
+    out20_hint, launches20_hint = _record_triton_launches(
+        lambda: moe_ffn(x20, weights, ids20, wts20, active_slots_hint=8)
+    )
+    assert sum("trellis_moe_gluon_w8a8_kernel" in name for name in launches20_hint) == 2
+    assert not any("trellis_moe_dp4a_w8a8_gemv_kernel" in name for name in launches20_hint)
+    assert torch.equal(out20_hint, out20)
+
+    # rows=36 -> pairs=144 > 2*64 switches to Gluon prefill and matches INT8 bit-exact.
+    x36, ids36, wts36 = _make_batch(36)
+    out36, launches36 = _record_triton_launches(lambda: moe_ffn(x36, weights, ids36, wts36))
+    assert sum("trellis_moe_gluon_w8a8_kernel" in name for name in launches36) == 2
+    assert not any("trellis_moe_dp4a_w8a8_gemv_kernel" in name for name in launches36)
+    assert torch.equal(out36, moe_ffn(x36, w_i8, ids36, wts36))
+
+    # Dynamic torch.compile(fullgraph=True, dynamic=True) stays single-frame across M=5..36.
+    def _run(inp: torch.Tensor, r_ids: torch.Tensor, r_wts: torch.Tensor) -> torch.Tensor:
+        return moe_ffn(inp, weights, r_ids, r_wts)
+
+    torch._dynamo.reset()
+    counter = CompileCounter()
+    counted = torch.compile(_run, fullgraph=True, dynamic=True, backend=counter)
+    with torch.inference_mode():
+        for rows in (5, 12, 20, 36):
+            counted(*_make_batch(rows))
+    assert counter.frame_count == 1
+
+    torch._dynamo.reset()
+    compiled = torch.compile(_run, fullgraph=True, dynamic=True)
+    with torch.inference_mode():
+        assert torch.equal(compiled(x20, ids20, wts20), out20)
+        assert torch.equal(compiled(x36, ids36, wts36), out36)
+
+    _assert_trellis_cuda_graph_replay(weights, w_i8, x20, ids20, wts20)
