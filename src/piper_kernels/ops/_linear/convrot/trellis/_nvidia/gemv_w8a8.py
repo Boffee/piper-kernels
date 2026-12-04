@@ -88,9 +88,7 @@ def trellis_dp4a_w8a8_gemv_kernel(
     is_splitk: gl.constexpr,
 ):
     """Fused SM80+ zero-SMEM Gluon ``dp4a`` W8A8 Split-K GEMV for Trellis v4."""
-    gl.static_assert(
-        (block_size == 64) | (block_size == 128) | (block_size == 192) | (block_size == 256)
-    )
+    gl.static_assert((block_size == 64) | (block_size == 128) | (block_size == 256))
     gl.static_assert(block_k == 128)
     gl.static_assert((block_m >= 1) & (block_m <= 8))
 
@@ -139,9 +137,7 @@ def trellis_dp4a_w8a8_gemv_kernel(
         valid_w = (width >= 4) & (width <= max_width)
         safe_rel_off = gl.maximum(rel_off, 0)
         safe_width = gl.where(valid_w, width, 0)
-        eff_bits = safe_width * 8
-        eff_step_bits = eff_bits // num_steps
-        eff_wide_steps = eff_bits - eff_step_bits * num_steps
+        eff_step_bits = (safe_width * 8) // num_steps
         row_base_bytes = safe_rel_off * blocks_per_row.to(gl.int64)
         row_end_bytes = row_base_bytes + blocks_per_row.to(gl.int64) * safe_width.to(gl.int64)
         row_safe_1d = (
@@ -159,7 +155,7 @@ def trellis_dp4a_w8a8_gemv_kernel(
             acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7,
             bs_u32_ptr, b_scale_ptr, x_u32_ptr,
             row_bscale_base, row_wb, wpb, row_safe_1d, row_safe_2d, g_u32,
-            eff_step_bits, eff_wide_steps, zero_b,
+            eff_step_bits, zero_b,
             0, k_u32_stride, 2 * k_u32_stride, 3 * k_u32_stride,
             4 * k_u32_stride, 5 * k_u32_stride, 6 * k_u32_stride, 7 * k_u32_stride,
             b_start, b_end,

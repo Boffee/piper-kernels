@@ -182,10 +182,10 @@ INT32 accumulators never wrap; execution requires NVIDIA SM8x/SM12x or AMD RDNA4
 ConvRot Trellis (`"convrot_trellis"`) slabs store `uint8` fixed-point block scales (`m_b = code & 63`)
 `[num_slots, out, in / block_size]`, `float32` per-row scales (`[num_slots, out]` or
 `[num_slots, out, 1]`), `int32` per-slot row offsets `[num_slots, out + 1]`, `int64` per-slot byte
-offsets `[num_slots]`, `group_size` in `{16, 64, 256}`, widths divisible by `block_size` (16..256,
-multiple of 16) and at most `131_071`, and a single guard-free 4-byte-aligned 1-D variable-row
-bitstream layout per projection: `uint8 [total_bytes]` (`total_bytes % 4 == 0`, with 4-byte-aligned
-`storage_offset` and `data_ptr`). Both tightly packed resident mixed-rate pools
+offsets `[num_slots]`, `group_size` in `{16, 64, 256}`, widths divisible by `block_size` (power of
+two in `{16, 32, 64, 128, 256}`) and at most `131_071`, and a single guard-free 4-byte-aligned 1-D
+variable-row bitstream layout per projection: `uint8 [total_bytes]` (`total_bytes % 4 == 0`, with
+4-byte-aligned `storage_offset` and `data_ptr`). Both tightly packed resident mixed-rate pools
 (`slot_offsets = cumsum(expert_bytes)`) and 1-DMA fixed-stride CPU↔GPU swap slabs
 (`qdata = slab.view(-1)` with static `slot_offsets = arange(num_slots) * record_stride + field_off`
 alongside outer-strided `block_scales`, `scale`, and `row_offsets` views) wrap zero-copy through
@@ -193,8 +193,9 @@ this single layout.
 
 Caller preconditions (not checked via host readbacks when wrapping or dispatching): all 256
 `block_scales` bytes are safe (`m_b = code & 63`), `row_offsets[:, 0] == 0`, each
-variable-row width `row_offsets[s, r + 1] - row_offsets[s, r]` must be a multiple of 4 in
-`[⌈2·block_size / 32⌉·4, ⌊6·block_size / 32⌋·4]` (guard-free circular bitstreams),
+variable-row width `row_offsets[s, r + 1] - row_offsets[s, r]` must be a multiple of
+`max(4, block_size // 16)` in `[block_size // 4, 3 * block_size // 4]` (guard-free constant-stride
+circular bitstreams),
 each slot's `(in / block_size) · row_offsets[s, out]` must fit within `qdata.numel() - slot_offsets[s]`,
 and `slot_offsets` must be non-negative, 4-byte aligned (`slot_offsets[s] % 4 == 0`), and within
 `qdata.numel()`. At runtime on NVIDIA SM8x/SM12x and AMD RDNA4 (`gfx1200`/`gfx1201`), all batch
@@ -432,8 +433,8 @@ Hessian-aware Block-LDLQ encoding, and `piper_kernels.weights.trellis` exports `
 `TrellisLayout`, `resolve_block_size`, and `resolve_layout`.
 For `ConvRotTrellisTensor.from_quantized` and `from_storage`, non-negative cumulative offsets
 (`row_offsets[r] - row_offsets[0]`), valid row widths (`row_offsets[r + 1] - row_offsets[r]`,
-`2–6` code bits per weight, guard-free multiples of 4 in
-`[⌈2·block_size / 32⌉·4, ⌊6·block_size / 32⌋·4]`), and bitstream capacity are caller
+`2–6` code bits per weight, guard-free constant-stride multiples of `max(4, block_size // 16)` in
+`[block_size // 4, 3 * block_size // 4]`), and bitstream capacity are caller
 preconditions (validatable offline on CPU via `validate_cpu_slots`).
 `TrellisStorage.from_hp` requires an NVIDIA SM8x/SM12x GPU (`>= 96 KiB` opt-in shared memory) and validates finite input weights
 and raw Hessians. GPU decoding and execution require a supported Triton GPU and support

@@ -35,7 +35,7 @@ def compute_states(bitstreams: torch.Tensor, layout: TrellisLayout) -> torch.Ten
     shifts = torch.arange(8, device=device)
     bits = ((bitstreams.long().unsqueeze(-1) >> shifts) & 1).flatten(-2)
     steps = torch.arange(layout.num_steps, device=device, dtype=torch.int64)
-    offsets = layout.step_bits * steps + ((steps + 1) * layout.num_wide_steps) // layout.num_steps
+    offsets = layout.step_bits * steps
     window = torch.arange(STATE_BITS, device=device)
     positions = (offsets[:, None] + window) % layout.block_bits
     weights = 1 << window
@@ -162,12 +162,8 @@ def decode_variable_rows_reference(
     block_base = row_base[:, None] + block_idx[None, :] * widths[:, None]
     row_bits = widths.clamp(min=0) * 8
     step_bits = row_bits // num_steps
-    wide_steps = row_bits - step_bits * num_steps
     steps = torch.arange(num_steps, device=device, dtype=torch.int64)
-    offsets = (
-        step_bits[:, None] * steps[None, :]
-        + ((steps[None, :] + 1) * wide_steps[:, None]) // num_steps
-    )
+    offsets = step_bits[:, None] * steps[None, :]
 
     byte0 = offsets >> 3
     bit_in_byte = offsets & 7

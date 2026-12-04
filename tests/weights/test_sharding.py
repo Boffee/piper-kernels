@@ -283,13 +283,13 @@ def test_trellis_sharding_preserves_full_weight_and_linear(widths, extra_tail_by
         torch.testing.assert_close(combined, expected_linear, rtol=1e-5, atol=2e-5)
 
 
-@pytest.mark.parametrize("widths", [(112,), (56, 80, 112, 140, 168)])
+@pytest.mark.parametrize("widths", [(64,), (32, 40, 56, 72, 96)])
 def test_trellis_full_extent_nested_and_lcm_alignment(widths):
     full = _trellis_weight(
         rows=12,
-        features=2688,
-        block_size=224,
-        group_size=64,
+        features=1024,
+        block_size=128,
+        group_size=256,
         widths=widths,
     )
     reference = full.dequantize(torch.float32)
@@ -304,20 +304,18 @@ def test_trellis_full_extent_nested_and_lcm_alignment(widths):
     _assert_metadata_and_ownership(dim1_full, full)
     torch.testing.assert_close(dim1_full.dequantize(torch.float32), reference, rtol=0, atol=0)
 
-    first = shard_quantized_weight(full, dim=-1, start=448, length=1344)
-    second = shard_quantized_weight(first, dim=-1, start=448, length=448)
+    first = shard_quantized_weight(full, dim=-1, start=256, length=768)
+    second = shard_quantized_weight(first, dim=-1, start=256, length=256)
     nested = shard_quantized_weight(second, dim=-2, start=3, length=4)
     torch.testing.assert_close(
         nested.dequantize(torch.float32),
-        reference[3:7, 896:1344],
+        reference[3:7, 512:768],
         rtol=0,
         atol=0,
     )
 
-    with pytest.raises(ValueError, match="rotation group size 64"):
-        shard_quantized_weight(full, dim=1, start=224, length=224)
-    with pytest.raises(ValueError, match="block size 224"):
-        shard_quantized_weight(full, dim=1, start=64, length=64)
+    with pytest.raises(ValueError, match="rotation group size 256"):
+        shard_quantized_weight(full, dim=1, start=128, length=256)
 
     pow2_trellis = _trellis_weight(
         rows=8, features=512, block_size=256, group_size=64, widths=(96,)
@@ -419,7 +417,7 @@ def test_trellis_row_shard_byte_range_and_validation():
         ({"blocks_per_row": blocks_per_row, "start": 8, "length": 4}, "within row_offsets"),
         (
             {"blocks_per_row": blocks_per_row, "start": 0, "length": 2, "block_size": 512},
-            "16 to 256",
+            "power of two in",
         ),
     ):
         with pytest.raises(ValueError, match=msg):

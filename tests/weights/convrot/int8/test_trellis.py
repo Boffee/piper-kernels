@@ -15,7 +15,7 @@ _nvidia = pytest.mark.skipif(
     not torch.cuda.is_available() or torch.version.hip is not None,
     reason="trellis encoding requires an NVIDIA GPU",
 )
-_LAYOUT = TrellisLayout(256, 1120)
+_LAYOUT = TrellisLayout(256, 1152)
 
 
 def _row_offsets_from_widths(widths: tuple[int, ...] | list[int]) -> torch.Tensor:
@@ -76,7 +76,7 @@ def _transcode_trellis(
 @pytest.mark.gpu
 @_gpu
 @pytest.mark.parametrize(
-    "layout", [TrellisLayout(256, 512), _LAYOUT, TrellisLayout(224, 768)], ids=str
+    "layout", [TrellisLayout(256, 512), _LAYOUT, TrellisLayout(128, 448)], ids=str
 )
 def test_trellis_transcode_decodes_rotated_int8_storage(layout: TrellisLayout) -> None:
     bitstreams, block_scales, scale, row_offsets = _storage(layout=layout)
@@ -183,8 +183,10 @@ def test_trellis_from_quantized_validates_storage_metadata(change, message) -> N
 
 
 def test_trellis_from_quantized_rejects_unsupported_block_sizes() -> None:
-    with pytest.raises(ValueError, match="hold 16 to 256 weights, got 512"):
+    with pytest.raises(ValueError, match="power of two in"):
         _transcode_trellis(*_storage(), block_size=512, group_size=256)
+    with pytest.raises(ValueError, match="power of two in"):
+        _transcode_trellis(*_storage(), block_size=192, group_size=64)
 
 
 def _variable_storage(
@@ -216,7 +218,8 @@ def _variable_storage(
     ("block_size", "widths", "blocks_per_row", "noncontiguous"),
     [
         (256, (64, 80, 96, 128, 144, 176), 2, False),
-        (224, (56, 68, 84, 112, 140, 168), 2, False),
+        (128, (32, 40, 48, 64, 72, 96), 2, False),
+        (64, (16, 20, 24, 32, 40, 48), 2, False),
         (256, (144,), 3, False),
         (256, (), 2, False),
         (256, (64, 144, 192), 2, True),
@@ -370,7 +373,7 @@ def test_from_hp_bytes_per_block_round_trips_through_variable_row_trellis() -> N
 
 def test_trellis_variable_rows_rejects_bad_block_size_and_cpu() -> None:
     bitstreams, block_scales, scale, row_offsets = _variable_storage()
-    with pytest.raises(ValueError, match="hold 16 to 256 weights, got 512"):
+    with pytest.raises(ValueError, match="power of two in"):
         _transcode_trellis(
             bitstreams,
             block_scales,

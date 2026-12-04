@@ -67,7 +67,6 @@ def _store_int8_row(
         "rows",
         "out_features",
         "blocks_per_row",
-        "bitstreams_bytes",
         "split_k",
     ]
 )
@@ -83,7 +82,6 @@ def trellis_int8_dot4_gemv_kernel(
     rows,
     out_features,
     blocks_per_row,
-    bitstreams_bytes,
     split_k,
     block_size: gl.constexpr,
     block_m: gl.constexpr,
@@ -111,7 +109,6 @@ def trellis_int8_dot4_gemv_kernel(
     row0_base = gl.maximum(rel_off, 0) * bpr64
     eff_code_bits = gl.minimum(gl.maximum(width_bytes, 0) * 8, num_steps * 12)
     eff_sb = eff_code_bits // num_steps
-    eff_ws = eff_code_bits - eff_sb * num_steps
     ne0 = n0_in & (rel_off >= 0) & (width_bytes > 0)
 
     m0 = pid_m * block_m
@@ -132,7 +129,6 @@ def trellis_int8_dot4_gemv_kernel(
         row0_base,
         width_bytes,
         eff_sb,
-        eff_ws,
         ne0,
         m0_safe,
         m1_safe,
@@ -144,7 +140,6 @@ def trellis_int8_dot4_gemv_kernel(
         m7_safe,
         pid_k,
         blocks_per_row,
-        bitstreams_bytes.to(gl.int64),
         split_k,
         block_size=block_size,
         block_m=block_m,
@@ -225,7 +220,6 @@ def launch_w8a8_gemv(
             launch.m,
             launch.n,
             launch.blocks_per_row,
-            bitstreams.numel(),
             schedule.split_k,
             block_size=launch.block_size,
             block_m=schedule.block_m,
@@ -289,7 +283,6 @@ def compile_int8_gemv(
         "rows": "i32",
         "out_features": "i32",
         "blocks_per_row": "i32",
-        "bitstreams_bytes": "i64",
         "split_k": "i32",
     }
     constexprs: dict[str, object] = {

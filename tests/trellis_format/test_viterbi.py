@@ -13,22 +13,22 @@ _nvidia = pytest.mark.skipif(
     reason="the persistent forward requires an NVIDIA GPU",
 )
 
-_VR45 = TrellisLayout(256, 576).compute_step_widths()
-_VR89 = TrellisLayout(256, 1120).compute_step_widths()
 _WIDTHS = {
     "k4": (4,) * 16,
+    "k5": (5,) * 16,
     "k6": (6,) * 16,
+    "k7": (7,) * 16,
     "k8": (8,) * 16,
+    "k9": (9,) * 16,
     "k10": (10,) * 16,
+    "k11": (11,) * 16,
     "k12": (12,) * 16,
-    "vr45": _VR45,
-    "b544": TrellisLayout(256, 544).compute_step_widths(),
-    "b736": TrellisLayout(256, 736).compute_step_widths(),
-    "vr67": TrellisLayout(256, 896).compute_step_widths(),
-    "vr89": _VR89,
-    "vr1112": TrellisLayout(256, 1408).compute_step_widths(),
-    "vr45_224": TrellisLayout(224, 544).compute_step_widths(),
-    "vr89_224": TrellisLayout(224, 992).compute_step_widths(),
+    "bs256_k5": TrellisLayout(256, 640).compute_step_widths(),
+    "bs256_k7": TrellisLayout(256, 896).compute_step_widths(),
+    "bs256_k9": TrellisLayout(256, 1152).compute_step_widths(),
+    "bs256_k11": TrellisLayout(256, 1408).compute_step_widths(),
+    "bs128_k5": TrellisLayout(128, 320).compute_step_widths(),
+    "bs128_k9": TrellisLayout(128, 576).compute_step_widths(),
 }
 _BATCH = 29
 

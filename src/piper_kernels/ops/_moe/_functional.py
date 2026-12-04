@@ -46,7 +46,7 @@ class MoEWeights:
     ``block_scales``, ``scale``, and ``row_offsets`` views. Wrapping and dispatch perform no
     host readbacks: callers must ensure ``row_offsets`` starts at 0 per slot with per-row
     diffs ``row_offsets[s, r + 1] - row_offsets[s, r]`` (guard-free stored bytes per block)
-    being multiples of 4 in ``[ceil(2 * block_size / 32) * 4, floor(6 * block_size / 32) * 4]``
+    being multiples of ``max(4, block_size // 16)`` in ``[block_size // 4, 3 * block_size // 4]``
     with each slot fitting in ``qdata.numel() - slot_offsets[s]``, and ``slot_offsets``
     entries are non-negative multiples of 4 within ``qdata.numel()``. ``block_scales`` stores
     ``uint8`` fixed-point block scales ``m_b = code & 63`` (all 256 byte values are valid).

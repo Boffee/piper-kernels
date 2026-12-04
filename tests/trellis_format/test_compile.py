@@ -18,7 +18,6 @@ def _assert_decode_compiles_zero_spills(
     target: GPUTarget,
     *,
     tile_steps: int,
-    exact_pow2: bool,
     q_u32_aligned: bool,
     has_row_indices: bool = False,
 ) -> None:
@@ -30,7 +29,6 @@ def _assert_decode_compiles_zero_spills(
         "num_blocks": "i32",
         "blocks_per_row": "i32",
         "bitstreams_bytes": "i64",
-        "block_size": "i32",
         "row_start": "i32",
     }
     is_rdna4 = target.backend == "hip" and target.arch in ("gfx1200", "gfx1201")
@@ -39,7 +37,6 @@ def _assert_decode_compiles_zero_spills(
     constexprs: dict[str, object] = {
         "tile_steps": tile_steps,
         "tile_blocks": 4,
-        "exact_pow2": exact_pow2,
         "use_dp4a": target.backend == "cuda",
         "q_u32_aligned": q_u32_aligned,
         "use_sad_u8": use_sad_u8,
@@ -86,11 +83,10 @@ def _assert_decode_compiles_zero_spills(
 
 
 @pytest.mark.parametrize(
-    ("exact_pow2", "has_row_indices"),
+    "has_row_indices",
     [
-        pytest.param(True, False, id="pow2"),
-        pytest.param(False, False, id="nonpow2"),
-        pytest.param(False, True, id="row-indices"),
+        pytest.param(False, id="contiguous"),
+        pytest.param(True, id="row-indices"),
     ],
 )
 @pytest.mark.parametrize(
@@ -103,48 +99,40 @@ def _assert_decode_compiles_zero_spills(
 )
 def test_decode_kernel_compiles(
     target: GPUTarget,
-    exact_pow2: bool,
     has_row_indices: bool,
 ) -> None:
     _assert_decode_compiles_zero_spills(
         target,
         tile_steps=256,
-        exact_pow2=exact_pow2,
         q_u32_aligned=True,
         has_row_indices=has_row_indices,
     )
 
 
 @pytest.mark.parametrize(
-    ("target", "tile_steps", "exact_pow2", "q_u32_aligned"),
+    ("target", "tile_steps", "q_u32_aligned"),
     [
-        pytest.param(GPUTarget("cuda", 120, 32), 64, True, True, id="sm120-t64-pow2"),
-        pytest.param(GPUTarget("cuda", 120, 32), 64, False, False, id="sm120-t64-q-unaligned"),
-        pytest.param(GPUTarget("cuda", 120, 32), 128, False, True, id="sm120-t128-nonpow2"),
-        pytest.param(GPUTarget("cuda", 120, 32), 256, False, False, id="sm120-t256-q-unaligned"),
+        pytest.param(GPUTarget("cuda", 120, 32), 16, True, id="sm120-t16-aligned"),
+        pytest.param(GPUTarget("cuda", 120, 32), 64, True, id="sm120-t64-aligned"),
+        pytest.param(GPUTarget("cuda", 120, 32), 64, False, id="sm120-t64-q-unaligned"),
+        pytest.param(GPUTarget("cuda", 120, 32), 128, True, id="sm120-t128-aligned"),
+        pytest.param(GPUTarget("cuda", 120, 32), 256, False, id="sm120-t256-q-unaligned"),
         pytest.param(
-            GPUTarget("hip", "gfx1201", 32), 256, True, True, marks=_HIP, id="gfx1201-t256-aligned"
+            GPUTarget("hip", "gfx1201", 32), 256, True, marks=_HIP, id="gfx1201-t256-aligned"
         ),
         pytest.param(
-            GPUTarget("hip", "gfx1201", 32),
-            256,
-            False,
-            False,
-            marks=_HIP,
-            id="gfx1201-t256-q-unaligned",
+            GPUTarget("hip", "gfx1201", 32), 256, False, marks=_HIP, id="gfx1201-t256-q-unaligned"
         ),
     ],
 )
 def test_decode_kernel_variant_paths_compile(
     target: GPUTarget,
     tile_steps: int,
-    exact_pow2: bool,
     q_u32_aligned: bool,
 ) -> None:
     _assert_decode_compiles_zero_spills(
         target,
         tile_steps=tile_steps,
-        exact_pow2=exact_pow2,
         q_u32_aligned=q_u32_aligned,
     )
 
@@ -167,7 +155,7 @@ def test_encoder_triton_kernels_compile(target: GPUTarget) -> None:
                     "num_blocks": "i32",
                     "c_q": "fp32",
                 },
-                constexprs={"block_size": 256, "tile_t": 256},
+                constexprs={"block_size": 256},
             ),
             {"num_warps": 4},
         ),
@@ -183,7 +171,7 @@ def test_encoder_triton_kernels_compile(target: GPUTarget) -> None:
                     "blocks_per_row": "i32",
                     "c_q": "fp32",
                 },
-                constexprs={"block_size": 256, "tile_t": 256, "num_mults": 29},
+                constexprs={"block_size": 256, "num_mults": 29},
             ),
             {"num_warps": 4},
         ),
@@ -198,7 +186,7 @@ def test_encoder_triton_kernels_compile(target: GPUTarget) -> None:
                     "out_idx_ptr": "*i32",
                     "num_blocks": "i32",
                 },
-                constexprs={"num_steps": 128, "tile_steps": 128, "num_cands": 17},
+                constexprs={"num_steps": 128, "num_cands": 17},
             ),
             {"num_warps": 4, "enable_fp_fusion": False},
         ),

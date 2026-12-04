@@ -338,11 +338,12 @@ class TrellisStorage:
         NVIDIA SM80+ CUDA device (99 KiB opt-in shared memory, Triton 3.9+); it is rotated
         in FP32 for ConvRot ``group_size`` and encoded there. Specify either
         ``bits_per_weight`` (the stored rate counting each block's 8-bit scale: each block
-        takes the most 4-byte-aligned code bytes within it) or an exact 4-byte-aligned
-        ``bytes_per_block``, both yielding 2 to 6 code bits per weight. The block size is
-        the largest multiple of 16, up to 256, that divides ``in``. For example, 4.40625
-        bits per weight or ``bytes_per_block=140`` stores each 256-weight block as 140
-        code bytes plus its scale byte.
+        takes the largest constant-stride width multiple within it) or an exact
+        ``bytes_per_block`` multiple of ``max(4, block_size // 16)``, both yielding 2 to 6
+        code bits per weight. The block size is the largest power of two in
+        ``{16, 32, 64, 128, 256}`` that divides ``in``. For example, 4.53125 bits per weight
+        or ``bytes_per_block=144`` stores each 256-weight block as 144 code bytes plus its
+        scale byte.
 
         Optionally pass ``hessian`` (a raw 2-D unrotated second-moment matrix ``[in, in]``
         or a reusable :class:`TrellisHessian`) and ``hessian_damping`` (default ``0.1`` for

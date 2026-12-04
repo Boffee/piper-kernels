@@ -76,17 +76,19 @@ def test_triton_matches_research_encodings(vector: ResearchVector) -> None:
     "layout",
     [
         TrellisLayout(256, 512),
-        TrellisLayout(256, 576),
         TrellisLayout(256, 640),
         TrellisLayout(256, 768),
-        TrellisLayout(256, 1120),
-        TrellisLayout(224, 992),
+        TrellisLayout(256, 896),
+        TrellisLayout(256, 1024),
+        TrellisLayout(256, 1152),
         TrellisLayout(256, 1408),
         TrellisLayout(256, 1536),
+        TrellisLayout(128, 320),
+        TrellisLayout(128, 576),
+        TrellisLayout(64, 160),
+        TrellisLayout(32, 96),
         TrellisLayout(16, 32),  # 1 word/block: circular wrap on same word
         TrellisLayout(16, 64),  # 2 words/block: every window near wrap
-        TrellisLayout(18, 64),  # odd num_steps (9) and non-mul4 block_size
-        TrellisLayout(200, 1088),  # partial step tile
     ],
     ids=str,
 )
@@ -113,7 +115,7 @@ def test_triton_matches_reference_on_arbitrary_streams(
 @pytest.mark.gpu
 @_gpu
 def test_triton_all_256_scale_codes_match_reference() -> None:
-    layout = TrellisLayout(256, 1120)
+    layout = TrellisLayout(256, 1152)
     bitstreams, _ = _random_storage(layout, 256, seed=99)
     scales = torch.arange(256, dtype=torch.uint8)
     row_offsets = torch.arange(257, dtype=torch.int32, device="cuda") * layout.bytes_per_block
@@ -188,14 +190,14 @@ def _random_variable_storage(
 @pytest.mark.parametrize(
     ("block_size", "widths", "blocks_per_row"),
     [
-        # 39 blocks (% 8 != 0) across guard-free 4-byte-aligned row widths (2.0..6.0 bpw)
-        (256, [64, 72, 96, 112, 128, 132, 140, 160, 188, 192, 136, 68, 192], 3),
-        (256, [64, 72, 96, 136, 144, 192, 112, 140], 4),
-        (224, [56, 68, 84, 96, 112, 124, 140, 152, 168], 3),
-        (200, [52, 76, 100, 136, 148, 96], 3),
-        (200, [52, 76, 100, 136, 148, 96], 4),
+        # 39 blocks (% 8 != 0) across guard-free constant-stride row widths (2.0..6.0 bpw)
+        (256, [64, 80, 96, 112, 128, 144, 160, 176, 192, 128, 80, 160, 192], 3),
+        (256, [64, 80, 96, 112, 144, 192, 128, 160], 4),
+        (128, [32, 40, 48, 56, 64, 72, 80, 88, 96], 3),
+        (64, [16, 20, 24, 32, 40, 48], 3),
+        (32, [8, 12, 16, 20, 24, 16], 4),
         (16, [4, 8, 12, 4, 8, 12, 4, 8, 12], 3),
-        (256, [140], 5),
+        (256, [144], 5),
         (256, [], 2),
     ],
     ids=lambda val: str(val) if not isinstance(val, list) else f"rows{len(val)}",
@@ -223,7 +225,7 @@ def test_triton_variable_rows_matches_reference(
 
 
 def test_variable_rows_reference_handles_strided_and_rejects_bad_shapes() -> None:
-    bitstreams, scales, row_offsets = _random_variable_storage(256, [64, 140, 192], 2, seed=17)
+    bitstreams, scales, row_offsets = _random_variable_storage(256, [64, 144, 192], 2, seed=17)
     strided = torch.stack((bitstreams, bitstreams), dim=1)[:, 0]
     expected = trellis_reference.decode_variable_rows_reference(
         bitstreams, scales, row_offsets, 256

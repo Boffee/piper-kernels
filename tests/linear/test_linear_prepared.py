@@ -96,9 +96,10 @@ def _make_trellis_weight(
     )
     scale = 0.05 + 0.1 * torch.rand((out_features, 1), dtype=torch.float32, generator=generator)
     if variable_rows:
-        lo = ((2 * block_size + 31) // 32) * 4
-        hi = ((6 * block_size) // 32) * 4
-        mid = (((lo + hi) // 2) // 4) * 4
+        step = max(4, block_size // 16)
+        lo = block_size // 4
+        hi = 3 * block_size // 4
+        mid = (((lo + hi) // 2) // step) * step
         choices = (lo, mid, hi)
         row_widths = [choices[idx % len(choices)] for idx in range(out_features)]
         cumulative = [0]
@@ -702,7 +703,7 @@ def test_trellis_prepared_linear_gpu_bit_exact_and_zero_redundant_prep(
 
 
 @_trellis_w8a8
-@pytest.mark.parametrize("block_size", [224, 256])
+@pytest.mark.parametrize("block_size", [32, 256])
 def test_trellis_prepared_linear_gpu_3d_and_scratch_fallback(block_size: int) -> None:
     torch.manual_seed(43)
     device = torch.device("cuda")

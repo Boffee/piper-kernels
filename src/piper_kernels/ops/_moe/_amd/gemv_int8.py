@@ -106,7 +106,6 @@ def _store_moe_int8_row(
     do_not_specialize=[
         "out_features",
         "blocks_per_row",
-        "bitstreams_bytes",
         "bscale_slot_stride",
         "rscale_slot_stride",
         "roff_slot_stride",
@@ -133,7 +132,6 @@ def trellis_moe_int8_dot4_gemv_kernel(
     output_ptr,
     out_features,
     blocks_per_row,
-    bitstreams_bytes,
     bscale_slot_stride,
     rscale_slot_stride,
     roff_slot_stride,
@@ -251,11 +249,9 @@ def trellis_moe_int8_dot4_gemv_kernel(
     valid_row = (rel_offset >= 0) & (width_bytes > 0)
     eff_code_bits = gl.minimum(gl.maximum(width_bytes, 0) * 8, num_steps * 12)
     eff_sb = eff_code_bits // num_steps
-    eff_ws = eff_code_bits - eff_sb * num_steps
     valid_base = (raw_slot_base >= 0) & ((raw_slot_base & 3) == 0)
     slot_base = gl.where(valid_base, raw_slot_base, 0)
     row_base0 = slot_base + safe_row_offset * bpr64
-    limit_bytes = gl.where(valid_base, bitstreams_bytes.to(gl.int64), 0)
     ne0 = valid_base & valid_row & n0_in
 
     a0_0, a0_1, a0_2, a0_3, a0_4, a0_5, a0_6, a0_7 = gluon_int8_dot4_gemv_accumulate_k_blocks(
@@ -266,7 +262,6 @@ def trellis_moe_int8_dot4_gemv_kernel(
         row_base0,
         width_bytes,
         eff_sb,
-        eff_ws,
         ne0,
         m0,
         m1,
@@ -278,7 +273,6 @@ def trellis_moe_int8_dot4_gemv_kernel(
         m7,
         pid_k,
         blocks_per_row,
-        limit_bytes,
         split_k,
         block_size=block_size,
         block_m=block_m,
@@ -357,7 +351,6 @@ def trellis_moe_int8_dot4_gemv_kernel(
         "out_features",
         "out_row_stride",
         "blocks_per_row",
-        "bitstreams_bytes",
         "bscale_slot_stride",
         "rscale_slot_stride",
         "roff_slot_stride",
@@ -381,7 +374,6 @@ def trellis_moe_int8_dot4_down_fused_kernel(
     out_features,
     out_row_stride,
     blocks_per_row,
-    bitstreams_bytes,
     bscale_slot_stride,
     rscale_slot_stride,
     roff_slot_stride,
@@ -438,11 +430,9 @@ def trellis_moe_int8_dot4_down_fused_kernel(
             valid_row = (rel_offset >= 0) & (width_bytes > 0)
             eff_code_bits = gl.minimum(gl.maximum(width_bytes, 0) * 8, num_steps * 12)
             eff_sb = eff_code_bits // num_steps
-            eff_ws = eff_code_bits - eff_sb * num_steps
             valid_base = (raw_slot_base >= 0) & ((raw_slot_base & 3) == 0)
             slot_base = gl.where(valid_base, raw_slot_base, 0)
             row_base0 = slot_base + safe_row_offset * bpr64
-            limit_bytes = gl.where(valid_base, bitstreams_bytes.to(gl.int64), 0)
             ne0 = valid_base & valid_row
 
             a0_0, _, _, _, _, _, _, _ = gluon_int8_dot4_gemv_accumulate_k_blocks(
@@ -453,7 +443,6 @@ def trellis_moe_int8_dot4_down_fused_kernel(
                 row_base0,
                 width_bytes,
                 eff_sb,
-                eff_ws,
                 ne0,
                 pair_idx,
                 pair_idx,
@@ -465,7 +454,6 @@ def trellis_moe_int8_dot4_down_fused_kernel(
                 pair_idx,
                 zero_i32,
                 blocks_per_row,
-                limit_bytes,
                 one_i32,
                 block_size=block_size,
                 block_m=1,
@@ -520,7 +508,6 @@ def launch_trellis_int8_proj(
     roff_slot_stride = row_offsets.stride(0)
     bscale_slot_stride = block_scales.stride(0)
     rscale_slot_stride = row_scale.stride(0)
-    bitstreams_bytes = qdata.numel()
     x_align = 8 if block_size == 256 else 4
     if x_q.data_ptr() % x_align != 0:
         x_q = x_q.clone()
@@ -547,7 +534,6 @@ def launch_trellis_int8_proj(
             output,
             out_features,
             blocks_per_row,
-            bitstreams_bytes,
             bscale_slot_stride,
             rscale_slot_stride,
             roff_slot_stride,
@@ -594,7 +580,6 @@ def launch_trellis_int8_down_fused(
     roff_slot_stride = row_offsets.stride(0)
     bscale_slot_stride = block_scales.stride(0)
     rscale_slot_stride = row_scale.stride(0)
-    bitstreams_bytes = qdata.numel()
     x_align = 8 if block_size == 256 else 4
     if x_q.data_ptr() % x_align != 0:
         x_q = x_q.clone()
@@ -622,7 +607,6 @@ def launch_trellis_int8_down_fused(
             out_features,
             output.stride(0),
             blocks_per_row,
-            bitstreams_bytes,
             bscale_slot_stride,
             rscale_slot_stride,
             roff_slot_stride,
@@ -670,7 +654,6 @@ def compile_moe_int8_gemv(
         "output_ptr": out_ty,
         "out_features": "i32",
         "blocks_per_row": "i32",
-        "bitstreams_bytes": "i64",
         "bscale_slot_stride": "i64",
         "rscale_slot_stride": "i64",
         "roff_slot_stride": "i64",
@@ -739,7 +722,6 @@ def compile_moe_int8_down_fused(
         "out_features": "i32",
         "out_row_stride": "i32",
         "blocks_per_row": "i32",
-        "bitstreams_bytes": "i64",
         "bscale_slot_stride": "i64",
         "rscale_slot_stride": "i64",
         "roff_slot_stride": "i64",

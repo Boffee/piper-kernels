@@ -169,7 +169,6 @@ def _compile_decode_kernel(
     block_size: int,
     compile_fn: TritonCompileFn,
 ) -> triton.compiler.CompiledKernel:
-    tile_steps = triton.next_power_of_2(block_size)
     use_dp4a, use_sad_u8, num_warps = _decode_stream_flags(accel)
     return compile_fn(
         ASTSource(
@@ -182,15 +181,13 @@ def _compile_decode_kernel(
                 "num_blocks": "i32",
                 "blocks_per_row": "i32",
                 "bitstreams_bytes": "i64",
-                "block_size": "i32",
                 "row_start": "i32",
             },
             constexprs={
-                "tile_steps": tile_steps,
+                "tile_steps": block_size,
                 "tile_blocks": 4,
-                "exact_pow2": block_size == tile_steps,
                 "use_dp4a": use_dp4a,
-                "q_u32_aligned": (block_size % 4 == 0),
+                "q_u32_aligned": True,
                 "use_sad_u8": use_sad_u8,
                 "row_indices": None,
                 "has_row_indices": False,

@@ -112,7 +112,7 @@ def select_w8a8_gemv_schedule(
         or num_sms <= 0
         or out_features <= 0
         or in_features <= 0
-        or block_size not in (64, 128, 192, 256)
+        or block_size not in (64, 128, 256)
         or in_features % block_size != 0
         or rows * out_features >= 2**31
         or rows * in_features >= 2**31
@@ -125,7 +125,7 @@ def select_w8a8_gemv_schedule(
     block_k = 128
     low_n = ((out_features + 3) // 4) <= max(1, num_sms) * 8
     maxnreg: int | None = None
-    if rows >= 5 or (block_size == 192 and rows >= 3):
+    if rows >= 5:
         num_warps, rows_per_warp = (1, 2)
     else:
         num_warps, rows_per_warp = (1, 4)
@@ -135,7 +135,7 @@ def select_w8a8_gemv_schedule(
     if low_n:
         block_n = num_warps * rows_per_warp
         n_tiles = (out_features + block_n - 1) // block_n
-        effective_bytes = ((4 * block_size + 31) // 32) * 4
+        effective_bytes = block_size // 2
         max_sk = min(
             4 if rows == 1 else 8,
             max(1, (32 * 1024 * 1024) // max(1, rows * out_features * 4)),
@@ -219,7 +219,7 @@ def select_gluon_w8a8_schedule(
     if (
         not target.cuda_capability_at_least(8, 0)
         or not NVIDIA_W8A8_GEMV_MAX_ROWS < rows <= NVIDIA_GLUON_W8A8_MAX_ROWS
-        or block_size not in (64, 128, 192, 256)
+        or block_size not in (64, 128, 256)
         or out_features <= 0
         or in_features <= 0
         or in_features % block_size != 0
@@ -251,7 +251,7 @@ def select_gluon_w8a8_schedule(
     weight_bytes = (
         stream_bytes
         if stream_bytes is not None
-        else out_features * blocks_per_row * (((4 * block_size + 31) // 32) * 4)
+        else out_features * blocks_per_row * (block_size // 2)
     )
     padded_rows = ((rows + block_m - 1) // block_m) * block_m
     if padded_rows * in_features >= 2**31 or padded_rows * out_features >= 2**31:
