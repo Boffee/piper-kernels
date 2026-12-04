@@ -1,6 +1,6 @@
-"""NVIDIA SM8x and SM120 support and execution policy for sparse Piper attention.
+"""NVIDIA SM8x and SM12x support and execution policy for sparse Piper attention.
 
-Both targets run the same paired-K128 recurrence with mixed-sign MMAv2. SM120
+Both targets run the same paired-K128 recurrence with mixed-sign MMAv2. SM12x
 loads operands with TMA; SM8x has no TMA and uses Ampere-style ``cp.async``.
 SM8x launches follow choices measured on SM89, which represents the family.
 """
@@ -11,8 +11,8 @@ from .._contracts import AttentionSchedule, MinmaxScoreSchedule
 
 
 def uses_tensor_descriptors(target: AcceleratorTarget) -> bool:
-    """Select the TMA kernel on exact NVIDIA SM120; HIP capability tuples are not CUDA."""
-    return target.is_cuda_capability(12, 0)
+    """Select the TMA kernel on NVIDIA SM12x; HIP capability tuples are not CUDA."""
+    return target.is_sm12x
 
 
 def uses_async_copies(target: AcceleratorTarget) -> bool:
@@ -21,7 +21,7 @@ def uses_async_copies(target: AcceleratorTarget) -> bool:
 
 
 def supports_target(target: AcceleratorTarget) -> bool:
-    """Enable NVIDIA SM8x and exact SM120 sparse attention and its routing kernels."""
+    """Enable NVIDIA SM8x and SM12x sparse attention and its routing kernels."""
     return uses_tensor_descriptors(target) or uses_async_copies(target)
 
 
@@ -31,7 +31,7 @@ _SM120_MINMAX_LARGE_QUERY_THRESHOLD = 65
 
 
 def supports_minmax_scores(target: AcceleratorTarget) -> bool:
-    """Select fused IEEE FP32 min/max routing scores on exact NVIDIA SM120."""
+    """Select fused IEEE FP32 min/max routing scores on NVIDIA SM12x."""
     return uses_tensor_descriptors(target)
 
 

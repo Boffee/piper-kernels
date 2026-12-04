@@ -77,7 +77,7 @@ def test_sm120_causal_d128_descriptors_switch_monotonically_with_query_length(
         )
 
 
-@pytest.mark.parametrize("target", [_SM80, _SM89, _SM121])
+@pytest.mark.parametrize("target", [_SM80, _SM89])
 @pytest.mark.parametrize("sequence", [1024, 131073])
 def test_other_targets_retain_causal_d128_load_schedule(
     target: AcceleratorTarget,
@@ -107,7 +107,7 @@ def test_d64_descriptors_depend_on_key_traversal_not_query_length(target, query_
     for plan in plans:
         plan.validate_kernel()
     descriptor_flags = [plan.use_tensor_descriptors for plan in plans]
-    if target == _SM120:
+    if target.is_sm12x:
         assert descriptor_flags[0] is False
         assert descriptor_flags[-1] is True
         assert descriptor_flags == sorted(descriptor_flags)
@@ -155,8 +155,8 @@ def test_all_selected_plans_satisfy_capability_and_safety_invariants(
         assert not plan.optimize_causal_traversal
     if head_dim == 64:
         assert not plan.split_pv_head_dim
-    # Exact-SM120 tuning knobs and tensor descriptors never leak to other targets.
-    if target != _SM120:
+    # SM12x tuning knobs and tensor descriptors never leak to SM8x targets.
+    if not target.is_sm12x:
         assert not plan.use_tensor_descriptors
         assert not plan.optimize_causal_traversal
         assert not plan.loop_licm
@@ -166,7 +166,7 @@ def test_all_selected_plans_satisfy_capability_and_safety_invariants(
         assert plan.ragged_strided_output_maxnreg is None
     # SM89 uses the Gluon async-copy kernel; other targets use Triton.
     assert plan.attention_kernel == ("gluon_async_copy" if target == _SM89 else "triton")
-    if target == _SM120:
+    if target.is_sm12x:
         assert plan.optimize_causal_traversal is is_causal
         assert plan.loop_licm is (head_dim == 64 and is_causal and sequence % plan.block_m != 0)
 

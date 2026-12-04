@@ -113,12 +113,14 @@ def test_output_schedule_reads_only_applicable_device_metadata(monkeypatch, arch
         assert actual == device
         if architecture == "gfx1201":
             return SimpleNamespace(gcnArchName="gfx1201")
-        assert architecture == "sm120", "unmeasured target queried CUDA occupancy metadata"
+        assert architecture in ("sm120", "sm121"), (
+            "unmeasured target queried CUDA occupancy metadata"
+        )
         return SimpleNamespace(multi_processor_count=170)
 
     monkeypatch.setattr(torch.cuda, "get_device_properties", properties)
     actual = _schedule.select_query_chunk_rows((1, 4, 32769, 64), device, 16384, is_causal=False)
-    assert actual == (10880 if architecture == "sm120" else 11008)
+    assert actual == (10880 if architecture in ("sm120", "sm121") else 11008)
 
 
 @pytest.mark.parametrize(("sequence", "causal"), [(8192, False), (32769, True)])

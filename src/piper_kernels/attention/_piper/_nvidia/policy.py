@@ -5,7 +5,7 @@ Scheduling and backend boundaries:
   unmasked access; the tail uses masked Q pointer loads and output stores, even
   when full tiles use descriptors. Optimized causal traversal starts with the
   longest prefixes. Quantization and statistics use separate preparation launches.
-- Exact SM120 uses Triton (``attention_kernel="triton"``). Its execution plan
+- SM12x uses Triton (``attention_kernel="triton"``). Its execution plan
   chooses descriptor loads, tiling, pipeline stages, and causal ordering from
   host metadata. Descriptor setup must be amortized by traversal work; rectangular
   attention uses actual K length. Output strides matter for fused output buffers:
@@ -269,7 +269,7 @@ def select_execution_plan(
         return _sm89_execution_plan(
             head_dim=head_dim, window_mode=resolved_mode, quantized_query=quantized_query
         )
-    if target.is_cuda_capability(12, 0):
+    if target.is_sm12x:
         return _sm120_execution_plan(
             head_dim=head_dim,
             window_mode=resolved_mode,

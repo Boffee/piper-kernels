@@ -76,8 +76,8 @@ def test_short_query_chunk_and_tiny_key_budget_retain_full_warp_occupancy() -> N
     ("target", "tma", "async_copy"),
     [
         (AcceleratorTarget("cuda", "sm120"), True, False),
+        (AcceleratorTarget("cuda", "sm121"), True, False),
         *[(AcceleratorTarget("cuda", f"sm{arch}"), False, True) for arch in (80, 86, 87, 89)],
-        (AcceleratorTarget("cuda", "sm121"), False, False),
         (AcceleratorTarget("cuda", "sm90"), False, False),
         (AcceleratorTarget("cuda", "sm100"), False, False),
         (AcceleratorTarget("hip", "gfx1201"), False, False),
@@ -101,15 +101,15 @@ def test_sm8x_caps_only_d64_registers():
     ("target", "supported"),
     [
         (AcceleratorTarget("cuda", "sm120"), True),
+        (AcceleratorTarget("cuda", "sm121"), True),
         *[(AcceleratorTarget("cuda", f"sm{arch}"), False) for arch in (80, 86, 87, 89)],
-        (AcceleratorTarget("cuda", "sm121"), False),
         (AcceleratorTarget("cuda", "sm90"), False),
         (AcceleratorTarget("cuda", "sm100"), False),
         (AcceleratorTarget("hip", "gfx1201"), False),
         (AcceleratorTarget("cpu"), False),
     ],
 )
-def test_minmax_score_kernel_is_limited_to_exact_sm120(target, supported):
+def test_minmax_score_kernel_is_limited_to_sm12x(target, supported):
     assert policy.supports_minmax_scores(target) is supported
 
 

@@ -227,7 +227,7 @@ def test_unaligned_operands_use_the_target_triton_schedule(
     )
 
 
-@pytest.mark.parametrize("capability", [(8, 0), (8, 6), (9, 0), (12, 1)])
+@pytest.mark.parametrize("capability", [(8, 0), (8, 6), (9, 0), (10, 0)])
 def test_other_nvidia_targets_have_no_dense_projection_policy(monkeypatch, capability):
     mock_cuda_target(monkeypatch, capability)
     with FakeTensorMode():
