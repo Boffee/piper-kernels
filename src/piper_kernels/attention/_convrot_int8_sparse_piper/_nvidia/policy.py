@@ -13,7 +13,7 @@ from piper_kernels.attention._sparse_piper._nvidia import policy as attention_po
 
 
 def supports_target(target: AcceleratorTarget) -> bool:
-    """Match the native sparse Piper attention targets: NVIDIA SM8x and exact SM120."""
+    """Match the native sparse Piper attention targets: NVIDIA SM8x and SM12x."""
     return attention_policy.supports_target(target)
 
 
@@ -47,7 +47,7 @@ def select_execution_plan(
     # On an RTX 5090 across 193-110K tokens, 8-56 heads, and K64-aligned widths up to
     # 6144, TMA operand loads project Q/K/V up to 17% faster than cp.async (7-10%
     # faster at 110K x 56 x 5376), while Gluon beats SM120's Triton schedules cleanly.
-    if target.is_cuda_capability(12, 0):
+    if target.is_sm12x:
         triton_execution_plan = (
             _SM120_QUERY_EXECUTION_PLAN if operation == "query" else _SM120_CONTEXT_EXECUTION_PLAN
         )

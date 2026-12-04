@@ -6,7 +6,7 @@ width so projections can share it. GEMM selection returns one complete
 
 ``matmul_kernel`` explicitly selects ``triton``, ``gluon_async_copy``, or
 ``gluon_tma``; replacing tiles via :func:`dataclasses.replace` never changes the
-implementation. SM120 selects ``gluon_tma`` (``128x256x64``, 8 warps, 3 stages,
+implementation. SM12x selects ``gluon_tma`` (``128x256x64``, 8 warps, 3 stages,
 ``group_m=16``) for large tiles while keeping Triton for small/medium tiles (and
 a grouped ``128x64`` Triton fallback when operands do not satisfy Gluon
 alignment); SM8x selects measured SM89 Triton/``gluon_async_copy`` schedules;
@@ -239,7 +239,7 @@ def supports_residual_epilogue(
     ~1.6% and FFNs 1-5% (and FP32 reusable-update epilogues also spill).
     """
     return (
-        target.is_cuda_capability(12, 0)
+        target.is_sm12x
         and plan.matmul_kernel in ("triton", "gluon_tma")
         and logical_dtype in (torch.float16, torch.bfloat16)
     )
@@ -248,19 +248,19 @@ def supports_residual_epilogue(
 def supports_swiglu_epilogue(
     target: AcceleratorTarget, plan: NvidiaExecutionPlan, logical_dtype: torch.dtype
 ) -> bool:
-    """Use dual-accumulator 16-bit SwiGLU epilogues on SM120 TMA or SM8x/SM120 async copy.
+    """Use dual-accumulator 16-bit SwiGLU epilogues on SM12x TMA or SM8x/SM12x async copy.
 
-    SM120 ``gluon_tma`` reuses its 73.7 KiB TMA ring shared memory, while SM8x
-    and SM120 ``gluon_async_copy`` reuse pipeline shared memory across 32-row
+    SM12x ``gluon_tma`` reuses its 73.7 KiB TMA ring shared memory, while SM8x
+    and SM12x ``gluon_async_copy`` reuse pipeline shared memory across 32-row
     SMEM chunks with 8 warps and K32 MMA slices so both stay spill-free on
-    SM80/SM86/SM89/SM120 and preserve the 16-bit projection rounding boundary.
+    SM80/SM86/SM89/SM12x and preserve the 16-bit projection rounding boundary.
     """
     if logical_dtype not in (torch.float16, torch.bfloat16):
         return False
     if plan.matmul_kernel == "gluon_tma":
-        return target.is_cuda_capability(12, 0)
+        return target.is_sm12x
     if plan.matmul_kernel == "gluon_async_copy":
-        return target.is_cuda_capability(8) or target.is_cuda_capability(12, 0)
+        return target.is_cuda_capability(8) or target.is_sm12x
     return False
 
 
@@ -361,7 +361,7 @@ def select_execution_plan(
     sm8x = target.is_cuda_capability(8)
     if sm8x:
         matmul = _sm8x_matmul_schedule(rows, out_features)
-    elif target.is_cuda_capability(12, 0):
+    elif target.is_sm12x:
         matmul = _sm120_matmul_schedule(rows, out_features)
     else:
         matmul = _BASE_MATMUL

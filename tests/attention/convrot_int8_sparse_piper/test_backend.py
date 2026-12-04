@@ -103,7 +103,7 @@ def _call(
     ("backend", "arch", "expected_target"),
     [
         ("cuda", (12, 0), True),
-        ("cuda", (12, 1), False),
+        ("cuda", (12, 1), True),
         ("cuda", (8, 9), True),
         ("cuda", (8, 6), True),
         ("cuda", (8, 0), True),
@@ -268,7 +268,6 @@ def test_output_support_is_independent_of_qkv_projection_support(
     ("platform", "target"),
     [
         ("linux", AcceleratorTarget("hip", "gfx1100")),
-        ("linux", AcceleratorTarget("cuda", "sm121")),
         ("linux", AcceleratorTarget("cuda", "sm90")),
         ("win32", AcceleratorTarget("cuda", "sm90")),
         ("linux", AcceleratorTarget("cpu")),

@@ -34,6 +34,7 @@ RDNA4 = partial(_plan, AcceleratorTarget("hip", "gfx1201"))
     ("target", "supported"),
     [
         (AcceleratorTarget("cuda", "sm120"), True),
+        (AcceleratorTarget("cuda", "sm121"), True),
         (AcceleratorTarget("cuda", "sm89"), True),
         (AcceleratorTarget("cuda", "sm86"), True),
         (AcceleratorTarget("cuda", "sm80"), True),

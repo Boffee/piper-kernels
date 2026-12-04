@@ -64,7 +64,7 @@ def test_shared_plan_rejects_invalid_launch_dimensions(value):
         )
 
 
-@pytest.mark.parametrize("architecture", ["sm90", "sm100", "sm121"])
+@pytest.mark.parametrize("architecture", ["sm90", "sm100"])
 @pytest.mark.parametrize("in_features", [512, 5_376, 14_336, 28_672, 49_152, 49_408])
 def test_supported_nvidia_targets_keep_the_existing_schedule(architecture, in_features):
     target = AcceleratorTarget("cuda", architecture)
@@ -170,7 +170,7 @@ def test_shape_aware_schedule_is_monotonic_in_rows(out_features):
     assert len(set(blocks)) <= 3
 
 
-@pytest.mark.parametrize("architecture", ["sm90", "sm100", "sm121"])
+@pytest.mark.parametrize("architecture", ["sm90", "sm100"])
 def test_shape_aware_schedule_keeps_unmeasured_targets_unchanged(architecture):
     target = AcceleratorTarget("cuda", architecture)
     assert nvidia_policy.select_execution_plan(
@@ -460,16 +460,17 @@ def test_supports_nvidia_epilogues_cover_16bit_schedules(dtype, architecture, ke
     else:
         plan = base
     is_16bit = dtype in (torch.float16, torch.bfloat16)
-    is_16bit_sm120 = architecture == "sm120" and is_16bit
+    is_sm12x = architecture in ("sm120", "sm121")
+    is_16bit_sm12x = is_sm12x and is_16bit
     is_sm8x = architecture.startswith("sm8")
     target = AcceleratorTarget("cuda", architecture)
     assert nvidia_policy.supports_residual_epilogue(target, plan, dtype) is (
-        is_16bit_sm120 and kernel in ("triton", "gluon_tma")
+        is_16bit_sm12x and kernel in ("triton", "gluon_tma")
     )
     assert nvidia_policy.supports_swiglu_epilogue(target, plan, dtype) is (
         is_16bit
         and (
-            (architecture == "sm120" and kernel in ("gluon_tma", "gluon_async_copy"))
+            (is_sm12x and kernel in ("gluon_tma", "gluon_async_copy"))
             or (is_sm8x and kernel == "gluon_async_copy")
         )
     )

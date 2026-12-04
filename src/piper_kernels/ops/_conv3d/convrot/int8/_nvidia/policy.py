@@ -1,4 +1,4 @@
-"""NVIDIA SM120 and SM8x launch schedules and descriptor policy for ConvRot INT8 Conv3D."""
+"""NVIDIA SM12x and SM8x launch schedules and descriptor policy for ConvRot INT8 Conv3D."""
 
 from __future__ import annotations
 
@@ -35,8 +35,8 @@ _PREPARE_SHORT_8_WARPS = PreparationSchedule(16, 8)
 
 
 def supports_target(target: AcceleratorTarget) -> bool:
-    """Enable exact SM120 and the SM8x family (SM80, SM86, SM87, SM89)."""
-    return target.is_cuda_capability(12, 0) or target.is_cuda_capability(8)
+    """Enable NVIDIA SM12x and SM8x (SM80, SM86, SM87, SM89, SM120, SM121)."""
+    return target.is_sm12x or target.is_cuda_capability(8)
 
 
 def _sm120_use_weight_descriptor(

@@ -340,7 +340,7 @@ def test_query_validation_rejects_invalid_metadata(invalid):
     ("backend", "architecture", "supported"),
     [
         ("cuda", (12, 0), True),
-        ("cuda", (12, 1), False),
+        ("cuda", (12, 1), True),
         ("cuda", (8, 9), True),
         ("cuda", (8, 6), False),
         ("hip", "gfx1201", True),

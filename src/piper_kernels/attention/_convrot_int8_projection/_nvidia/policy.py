@@ -82,9 +82,5 @@ def select_execution_plan(
         and (operation == "value" or rotary_dim % 32 == 0)
         and operands_aligned
     ):
-        return (
-            _GLUON_TMA_EXECUTION_PLAN
-            if target.is_cuda_capability(12, 0)
-            else _GLUON_ASYNC_COPY_EXECUTION_PLAN
-        )
+        return _GLUON_TMA_EXECUTION_PLAN if target.is_sm12x else _GLUON_ASYNC_COPY_EXECUTION_PLAN
     return triton_execution_plan

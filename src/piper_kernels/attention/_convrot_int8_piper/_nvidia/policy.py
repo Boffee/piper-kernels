@@ -21,8 +21,8 @@ PACKED_VALUE = False
 
 
 def supports_target(target: AcceleratorTarget) -> bool:
-    """Match the native quantized dense Piper targets: exact SM120 and SM89."""
-    return target.is_cuda_capability(12, 0) or target.is_cuda_capability(8, 9)
+    """Match the native quantized dense Piper targets: NVIDIA SM12x and SM89."""
+    return target.is_sm12x or target.is_cuda_capability(8, 9)
 
 
 def select_execution_plan(
@@ -53,7 +53,7 @@ def select_execution_plan(
         operands_aligned=operands_aligned,
         triton_execution_plan=(
             _SM120_EXECUTION_PLAN
-            if target.is_cuda_capability(12, 0)
+            if target.is_sm12x
             else projection_policy.SM8X_TRITON_EXECUTION_PLAN
         ),
     )
