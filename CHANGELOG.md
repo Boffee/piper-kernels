@@ -5,6 +5,8 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ## [Unreleased]
 
+## [0.9.0rc5] - 2026-12-04
+
 ### Added
 
 - `piper_kernels.weights`: added `QuantizedWeight.col_slice_plan(start, end, cpu_slots=...)`
@@ -2145,7 +2147,8 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 - Initial ConvRot INT8 tensor, reference implementation, Triton backend, and in-place
   low-rank update support.
 
-[Unreleased]: https://github.com/Boffee/piper-kernels/compare/v0.9.0rc4...HEAD
+[Unreleased]: https://github.com/Boffee/piper-kernels/compare/v0.9.0rc5...HEAD
+[0.9.0rc5]: https://github.com/Boffee/piper-kernels/compare/v0.9.0rc4...v0.9.0rc5
 [0.9.0rc4]: https://github.com/Boffee/piper-kernels/compare/v0.9.0rc3...v0.9.0rc4
 [0.9.0rc3]: https://github.com/Boffee/piper-kernels/compare/v0.9.0rc2...v0.9.0rc3
 [0.9.0rc2]: https://github.com/Boffee/piper-kernels/compare/v0.9.0rc1...v0.9.0rc2
