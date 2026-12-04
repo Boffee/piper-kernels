@@ -11,7 +11,6 @@ import torch
 
 from piper_kernels._validation import validate_positive_finite_float
 
-from ._amd import freeze_trellis_kv_pages_rdna4, run_trellis_kv_attention_rdna4
 from ._overlap import _SymInt
 from ._pool import (
     _INT64_MAX,
@@ -30,8 +29,9 @@ from ._pool import (
     _validate_int32_1d,
     _validate_strided_tensor,
     _validate_trellis_pool_tensors,
-    supports_rdna4_trellis_kv,
+    supports_trellis_kv,
 )
+from .driver import freeze_trellis_kv_pages_driver, run_trellis_kv_attention_driver
 
 _SINK_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 
@@ -130,9 +130,13 @@ def _validate_trellis_freeze_before_mutating(
         ids_name="page_ids",
     )
     if device.type not in ("cuda", "meta"):
-        raise ValueError(f"freeze_trellis_kv_pages_ requires an AMD RDNA4 GPU, got {device}")
-    if check_target and device.type == "cuda" and not supports_rdna4_trellis_kv(device):
-        raise ValueError(f"freeze_trellis_kv_pages_ requires an AMD RDNA4 GPU, got {device}")
+        raise ValueError(
+            f"freeze_trellis_kv_pages_ requires an NVIDIA SM8x/SM12x or AMD RDNA4 GPU, got {device}"
+        )
+    if check_target and device.type == "cuda" and not supports_trellis_kv(device):
+        raise ValueError(
+            f"freeze_trellis_kv_pages_ requires an NVIDIA SM8x/SM12x or AMD RDNA4 GPU, got {device}"
+        )
 
     return key_bpw, value_bpw
 
@@ -183,9 +187,7 @@ def _trellis_kv_freeze_pages_op(
         )
     if key.device.type == "meta" or key.shape[0] == 0 or key_bitstreams.shape[0] == 0:
         return
-    if not supports_rdna4_trellis_kv(key.device):
-        raise ValueError(f"freeze_trellis_kv_pages_ requires an AMD RDNA4 GPU, got {key.device}")
-    freeze_trellis_kv_pages_rdna4(
+    freeze_trellis_kv_pages_driver(
         key,
         value,
         page_ids,
@@ -490,9 +492,13 @@ def _validate_trellis_decode_inputs(  # noqa: PLR0913, PLR0917
     )
 
     if device.type not in ("cuda", "meta"):
-        raise ValueError(f"trellis_attention_decode requires an AMD RDNA4 GPU, got {device}")
-    if check_target and device.type == "cuda" and not supports_rdna4_trellis_kv(device):
-        raise ValueError(f"trellis_attention_decode requires an AMD RDNA4 GPU, got {device}")
+        raise ValueError(
+            f"trellis_attention_decode requires an NVIDIA SM8x/SM12x or AMD RDNA4 GPU, got {device}"
+        )
+    if check_target and device.type == "cuda" and not supports_trellis_kv(device):
+        raise ValueError(
+            f"trellis_attention_decode requires an NVIDIA SM8x/SM12x or AMD RDNA4 GPU, got {device}"
+        )
     return key_bpw, value_bpw, resolved_scale
 
 
@@ -577,9 +583,7 @@ def _trellis_attention_decode_op(  # noqa: PLR0913, PLR0917
             torch.empty_like(query, memory_format=torch.contiguous_format),
             torch.empty(query.shape[:3], device=query.device, dtype=torch.float32),
         )
-    if not supports_rdna4_trellis_kv(query.device):
-        raise ValueError(f"trellis_attention_decode requires an AMD RDNA4 GPU, got {query.device}")
-    return run_trellis_kv_attention_rdna4(
+    return run_trellis_kv_attention_driver(
         query,
         key_bitstreams,
         key_seeds,

@@ -6,7 +6,7 @@ import math
 
 import pytest
 import torch
-from _accelerators import rdna4_available
+from _accelerators import rdna4_available, sm8x_available, sm12x_available
 from torch._dynamo.testing import CompileCounterWithBackend
 from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.autograd import forward_ad
@@ -39,9 +39,13 @@ _OPCHECK_UTILS = (
     "test_aot_dispatch_dynamic",
 )
 
-_REQUIRE_RDNA4 = pytest.mark.skipif(
-    not rdna4_available(),
-    reason="TrellisKVPagePool compute kernels require an AMD RDNA4 (gfx1200/gfx1201) GPU",
+_TRELLIS_KV_GPU_AVAILABLE = rdna4_available() or sm8x_available() or sm12x_available()
+_REQUIRE_TRELLIS_KV_GPU = pytest.mark.skipif(
+    not _TRELLIS_KV_GPU_AVAILABLE,
+    reason=(
+        "TrellisKVPagePool compute kernels require an NVIDIA SM8x/SM12x or "
+        "AMD RDNA4 (gfx1200/gfx1201) GPU"
+    ),
 )
 
 
@@ -556,7 +560,7 @@ def test_trellis_cpu_rejection_autograd_views_and_inference_mode() -> None:
     k = torch.randn(1, 2, 64, 128, dtype=torch.bfloat16)
     v = torch.randn(1, 2, 64, 128, dtype=torch.bfloat16)
     pids = torch.tensor([0], dtype=torch.int32)
-    with pytest.raises(ValueError, match="AMD RDNA4"):
+    with pytest.raises(ValueError, match="NVIDIA SM8x/SM12x or AMD RDNA4"):
         freeze_trellis_kv_pages_(k, v, pool, pids)
     assert [buf._version for buf in pool.buffers()] == versions_before
     for buf, snap in zip(pool.buffers(), snapshots, strict=True):
@@ -564,7 +568,7 @@ def test_trellis_cpu_rejection_autograd_views_and_inference_mode() -> None:
 
     q = torch.randn(1, 4, 2, 128, dtype=torch.bfloat16)
     npages = torch.tensor([1], dtype=torch.int32)
-    with pytest.raises(ValueError, match="AMD RDNA4"):
+    with pytest.raises(ValueError, match="NVIDIA SM8x/SM12x or AMD RDNA4"):
         trellis_attention_decode(q, pool, None, npages)
 
     # Autograd rejection (reverse and forward AD)
@@ -727,10 +731,10 @@ def test_trellis_meta_and_fake_tensor_tracing() -> None:
 
 
 # ---------------------------------------------------------------------------
-# AMD RDNA4 Hardware Tests
+# GPU Hardware Tests (NVIDIA SM8x/SM12x and AMD RDNA4)
 # ---------------------------------------------------------------------------
 @pytest.mark.gpu
-@_REQUIRE_RDNA4
+@_REQUIRE_TRELLIS_KV_GPU
 @pytest.mark.parametrize("head_dim", [128, 256])
 @pytest.mark.parametrize(
     ("key_bpw", "value_bpw"),
@@ -784,7 +788,7 @@ def test_trellis_freeze_and_decode_accuracy_all_rates(
 
 
 @pytest.mark.gpu
-@_REQUIRE_RDNA4
+@_REQUIRE_TRELLIS_KV_GPU
 @pytest.mark.parametrize("page_tokens", [16, 32, 64])
 @pytest.mark.parametrize("head_dim", [128, 256])
 def test_trellis_page_sizes_and_sub_64_token_batches(page_tokens: int, head_dim: int) -> None:
@@ -830,7 +834,7 @@ def test_trellis_page_sizes_and_sub_64_token_batches(page_tokens: int, head_dim:
 
 
 @pytest.mark.gpu
-@_REQUIRE_RDNA4
+@_REQUIRE_TRELLIS_KV_GPU
 @pytest.mark.parametrize(
     ("head_dim", "kv_heads", "q_heads", "page_tokens"),
     [
@@ -951,7 +955,7 @@ def test_trellis_4tok_sparse_microblock_decode(
 
 
 @pytest.mark.gpu
-@_REQUIRE_RDNA4
+@_REQUIRE_TRELLIS_KV_GPU
 @pytest.mark.parametrize("sink_dtype", [torch.float32, torch.bfloat16, torch.float16])
 @pytest.mark.parametrize("head_dim", [128, 256])
 def test_trellis_learned_attention_sinks_and_empty_visible(
@@ -1010,7 +1014,7 @@ def test_trellis_learned_attention_sinks_and_empty_visible(
 
 
 @pytest.mark.gpu
-@_REQUIRE_RDNA4
+@_REQUIRE_TRELLIS_KV_GPU
 @pytest.mark.parametrize("head_dim", [128, 256])
 @pytest.mark.parametrize("seq_q", [1, 2, 8, 63, 64, 128])
 @pytest.mark.parametrize("is_causal", [True, False])
@@ -1093,7 +1097,7 @@ def test_trellis_live_tail_and_lse_merge_equivalence(
 
 
 @pytest.mark.gpu
-@_REQUIRE_RDNA4
+@_REQUIRE_TRELLIS_KV_GPU
 @pytest.mark.parametrize("head_dim", [128, 256])
 @pytest.mark.parametrize(
     ("seq_q", "window_left", "window_right", "is_causal", "tail_n"),
@@ -1174,7 +1178,7 @@ def test_trellis_sliding_windows(
 
 
 @pytest.mark.gpu
-@_REQUIRE_RDNA4
+@_REQUIRE_TRELLIS_KV_GPU
 def test_trellis_invalid_pages_empty_rows_and_strided_arena() -> None:
     dev = torch.device("cuda")
     kv_heads, q_heads, head_dim, page_tokens = 2, 8, 128, 32
@@ -1234,7 +1238,7 @@ def test_trellis_invalid_pages_empty_rows_and_strided_arena() -> None:
 
 
 @pytest.mark.gpu
-@_REQUIRE_RDNA4
+@_REQUIRE_TRELLIS_KV_GPU
 def test_trellis_compile_and_inference_mode() -> None:
     dev = torch.device("cuda")
     kv_heads, q_heads, head_dim, page_tokens = 2, 8, 128, 64
@@ -1342,7 +1346,7 @@ def test_trellis_compile_and_inference_mode() -> None:
 
 
 @pytest.mark.gpu
-@_REQUIRE_RDNA4
+@_REQUIRE_TRELLIS_KV_GPU
 def test_trellis_cuda_graph_and_opcheck() -> None:
     dev = torch.device("cuda")
     kv_heads, q_heads, head_dim, page_tokens = 2, 8, 128, 64
@@ -1487,7 +1491,7 @@ def test_trellis_cuda_graph_and_opcheck() -> None:
 
 
 @pytest.mark.gpu
-@_REQUIRE_RDNA4
+@_REQUIRE_TRELLIS_KV_GPU
 def test_trellis_strided_inputs_all_zero_kv_and_sinks_guards() -> None:
     dev = torch.device("cuda")
     pool = TrellisKVPagePool.empty(4, 2, 128, page_tokens=64, key_bpw=4, value_bpw=4, device=dev)
@@ -1570,7 +1574,7 @@ def test_trellis_strided_inputs_all_zero_kv_and_sinks_guards() -> None:
 
 
 @pytest.mark.gpu
-@_REQUIRE_RDNA4
+@_REQUIRE_TRELLIS_KV_GPU
 def test_trellis_high_dynamic_range_fp16_and_bf16_freeze_decode() -> None:
     """High-dynamic-range FP16/BF16 inputs whose RHT exceeds FP16 range must stay finite."""
     dev = torch.device("cuda")
@@ -1620,7 +1624,7 @@ def test_trellis_high_dynamic_range_fp16_and_bf16_freeze_decode() -> None:
 
 
 @pytest.mark.gpu
-@_REQUIRE_RDNA4
+@_REQUIRE_TRELLIS_KV_GPU
 def test_trellis_multi_gpu_non_current_device_preserves_device_state() -> None:
     if torch.cuda.device_count() < 2:
         pytest.skip("Multi-GPU non-current device check requires >= 2 GPUs")
@@ -1657,7 +1661,7 @@ def test_trellis_multi_gpu_non_current_device_preserves_device_state() -> None:
 
 
 @pytest.mark.gpu
-@_REQUIRE_RDNA4
+@_REQUIRE_TRELLIS_KV_GPU
 def test_trellis_invalid_ids_ignore_poisoned_page_zero() -> None:
     """Invalid page/block IDs must not propagate NaNs from uninitialized page 0."""
     dev = torch.device("cuda")

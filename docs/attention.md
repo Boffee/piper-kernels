@@ -272,9 +272,13 @@ Pool and operator contract:
 - **Supported targets & graphs:** `TrellisKVPagePool` storage allocation and wrapping
   work on CPU for host staging, and `meta` / CUDA `FakeTensorMode` tracing are supported.
   Native `freeze_trellis_kv_pages_` and `trellis_attention_decode` compute kernels
-  currently target AMD RDNA4 (`gfx1200`/`gfx1201`) across all `seq_q >= 1`,
+  target NVIDIA SM8x/SM12x (`sm80`/`sm86`/`sm89`/`sm120`/`sm121`) and AMD RDNA4
+  (`gfx1200`/`gfx1201`) across all `seq_q >= 1`,
   `torch.compile(fullgraph=True, dynamic=True)`, and CUDA/HIP Graph capture; CPU and
-  non-RDNA4 GPUs raise `ValueError` before mutating `pool`.
+  unsupported GPUs raise `ValueError` before mutating `pool`. See
+  [`_trellis_kv/_nvidia/`](../src/piper_kernels/attention/_trellis_kv/_nvidia/) and
+  [`_trellis_kv/_amd/`](../src/piper_kernels/attention/_trellis_kv/_amd/) for backend
+  schedules and Gluon kernel architecture.
 
 ## Block-pooled sparse indexing
 

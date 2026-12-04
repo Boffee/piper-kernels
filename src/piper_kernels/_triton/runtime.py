@@ -13,6 +13,33 @@ import torch
 import triton
 import triton.runtime
 
+_SM_COUNT_CACHE: dict[int, int] = {}
+
+
+def device_sm_count(device: torch.device | int) -> int:
+    """Return cached multiprocessor count for a CUDA/ROCm device, or ``0`` if unavailable."""
+    if isinstance(device, torch.device):
+        if device.type != "cuda":
+            return 0
+        if device.index is not None:
+            device_index = int(device.index)
+        elif not torch.cuda.is_available():
+            return 0
+        else:
+            device_index = torch.cuda.current_device()
+    else:
+        device_index = int(device)
+    cached = _SM_COUNT_CACHE.get(device_index)
+    if cached is not None:
+        return cached
+    if not torch.cuda.is_available():
+        return 0
+    count = getattr(torch.cuda.get_device_properties(device_index), "multi_processor_count", None)
+    if type(count) is not int or count <= 0:
+        return 0
+    _SM_COUNT_CACHE[device_index] = count
+    return count
+
 
 def parse_triton_version(version: str) -> tuple[int, int]:
     """Parse ``(major, minor)`` from a Triton version string (e.g. ``'3.9.0+git'``)."""

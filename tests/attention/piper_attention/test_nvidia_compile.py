@@ -26,6 +26,8 @@ from piper_kernels.attention._piper import (
 from piper_kernels.attention._piper._nvidia.gluon_async_copy import _dense_piper_attention_kernel
 from piper_kernels.attention._piper._nvidia.policy import select_execution_plan
 from piper_kernels.attention._piper._nvidia.triton import _piper_attention_kernel
+from piper_kernels.attention._trellis_kv import _nvidia as _trellis_nvidia
+from piper_kernels.attention._trellis_kv import triton as _trellis_triton
 
 pytestmark = pytest.mark.skipif(
     sys.platform != "linux", reason="offline compiler coverage on Linux"
@@ -343,3 +345,307 @@ def test_merge_attention_lse_9_target_compile_zero_spills(
         ),
         check_sgpr_spills=not (target.backend == "hip" and not is_contiguous and num_waves == 8),
     )
+
+
+_TRELLIS_KV_NVIDIA_ARCHS = (80, 89, 120)
+
+_TRELLIS_KV_DECODE_SIG: dict[str, str] = {
+    "q_int8_ptr": "*i8",
+    "q_scale_ptr": "*fp32",
+    "k_bs_ptr": "*u32",
+    "k_seed_ptr": "*u16",
+    "k_scale_ptr": "*fp32",
+    "v_bs_ptr": "*u32",
+    "v_seed_ptr": "*u16",
+    "v_scale_ptr": "*fp32",
+    "page_table_ptr": "*i32",
+    "num_pages_ptr": "*i32",
+    "blk_table_ptr": "*i32",
+    "num_blocks_ptr": "*i32",
+    "tail_len_ptr": "*i32",
+    "out_rot_ptr": "*fp32",
+    "lse_ptr": "*fp32",
+    "k_bs_s0": "i64",
+    "k_sd_s0": "i64",
+    "k_sc_s0": "i64",
+    "v_bs_s0": "i64",
+    "v_sd_s0": "i64",
+    "v_sc_s0": "i64",
+    "pt_sb": "i64",
+    "pt_sp": "i64",
+    "bt_s0": "i64",
+    "bt_s1": "i64",
+    "seq_q": "i32",
+    "M_pad": "i32",
+    "num_pool_pages": "i32",
+    "max_pages": "i32",
+    "max_blocks": "i32",
+    "tail_cap": "i32",
+    "window_left": "i64",
+    "window_right": "i64",
+    "split_k": "i32",
+    "H_eff": "i32",
+}
+
+
+@pytest.mark.parametrize("architecture", _TRELLIS_KV_NVIDIA_ARCHS)
+@pytest.mark.parametrize(
+    ("head_dim", "bpw"),
+    [(128, 2), (128, 4), (256, 5), (256, 6)],
+)
+def test_trellis_kv_nvidia_viterbi_encoder_zero_spills(
+    architecture: int,
+    head_dim: int,
+    bpw: int,
+) -> None:
+    target = GPUTarget("cuda", architecture, 32)
+    sched = _trellis_nvidia.policy.select_encoder_schedule(
+        AcceleratorTarget("cuda", f"sm{architecture}"), bpw=bpw
+    )
+    cap = 1 << (11 - bpw)
+    signature = {
+        "w_pairs_u64_ptr": "*u64",
+        "q0_h2_ptr": "*u32",
+        "bp_ptr": "*u16" if bpw == 2 else "*u32",
+        "end_j_ptr": "*u16",
+        "cta_offset": "i32",
+    }
+    attrs = {(idx,): [["tt.divisibility", 16]] for idx in range(4)}
+    constants = {
+        "T": head_dim,
+        "L": 11,
+        "K": bpw,
+        "CAP": cap,
+        "NA": 1 << bpw,
+        "THREADS": sched.threads,
+        "STATES_PER_TH": sched.states_per_thread,
+        "USE_SHFL": sched.use_shfl,
+    }
+    compiled, spills = compile_with_spill_stores(
+        GluonASTSource(
+            _trellis_nvidia.encoder._v1_viterbi_fwd_nvidia_kernel,
+            signature,
+            constexprs=constants,
+            attrs=attrs,
+        ),
+        target=target,
+        options={"num_warps": sched.threads // 32},
+    )
+    assert compiled.asm["cubin"]
+    assert spills == 0
+    assert "fma.rn.f16x2" in compiled.asm["ptx"]
+    assert "set.lt.u32.f16x2" in compiled.asm["ptx"]
+
+
+@pytest.mark.parametrize("architecture", _TRELLIS_KV_NVIDIA_ARCHS)
+@pytest.mark.parametrize(
+    ("head_dim", "m_real", "k_bpw", "v_bpw", "sparse", "windowed"),
+    [
+        pytest.param(128, 8, 4, 4, False, False, id="m0_d128_k4_dense"),
+        pytest.param(128, 8, 6, 6, False, False, id="m0_d128_k6_dense"),
+        pytest.param(128, 8, 2, 2, True, False, id="m0_d128_k2_sparse"),
+        pytest.param(128, 32, 4, 4, False, False, id="m1_d128_bm64_k4"),
+        pytest.param(128, 128, 6, 6, False, False, id="m1_d128_bm128_k6"),
+        pytest.param(256, 8, 5, 5, False, True, id="m0_d256_k5_win"),
+        pytest.param(256, 8, 6, 6, False, True, id="m0_d256_k6_win"),
+        pytest.param(256, 64, 3, 3, False, True, id="m1_d256_bm64_k3_win"),
+    ],
+)
+def test_trellis_kv_nvidia_decode_zero_spills(
+    architecture: int,
+    head_dim: int,
+    m_real: int,
+    k_bpw: int,
+    v_bpw: int,
+    sparse: bool,
+    windowed: bool,
+) -> None:
+    target = GPUTarget("cuda", architecture, 32)
+    sched = _trellis_nvidia.policy.select_decode_schedule(
+        AcceleratorTarget("cuda", f"sm{architecture}"),
+        head_dim=head_dim,
+        m_real=m_real,
+    )
+    constants = {
+        "GQA": 4,
+        "PACK_GQA": m_real < 64,
+        "HAS_PAGE_TABLE": True,
+        "IS_SPARSE_BLK4": sparse,
+        "SPARSE_PER_HEAD": sparse,
+        "HAS_WIN_LEFT": windowed,
+        "HAS_WIN_RIGHT": windowed,
+        "HAS_TAIL_LEN": windowed,
+        "BLOCK_M": sched.block_m,
+        "NUM_WARPS": sched.num_warps,
+        "HEAD_DIM": head_dim,
+        "PAGE_TOK": 64,
+        "K_BPW": k_bpw,
+        "V_BPW": v_bpw,
+    }
+    attrs = {(idx,): [["tt.divisibility", 16]] for idx in range(15)}
+    options: dict[str, object] = {"num_warps": sched.num_warps}
+    if sched.maxnreg is not None:
+        options["maxnreg"] = sched.maxnreg
+    kernel = (
+        _trellis_nvidia.attention._trellis_decode_m0_nvidia_kernel
+        if sched.mode == 0
+        else _trellis_nvidia.attention._trellis_prefill_m1_nvidia_kernel
+    )
+    compiled, spills = compile_with_spill_stores(
+        GluonASTSource(
+            kernel,
+            _TRELLIS_KV_DECODE_SIG,
+            constexprs=constants,
+            attrs=attrs,
+        ),
+        target=target,
+        options=options,
+    )
+    assert compiled.asm["cubin"]
+    assert spills == 0
+    assert ".s32.s8.s8.s32" in compiled.asm["ptx"]
+    assert ".s32.u8.s8.s32" in compiled.asm["ptx"]
+    assert "ld.global.cs." in compiled.asm["ptx"]
+
+
+@pytest.mark.parametrize("architecture", _TRELLIS_KV_NVIDIA_ARCHS)
+@pytest.mark.parametrize("head_dim", [128, 256])
+def test_trellis_kv_nvidia_helper_kernels_zero_spills(architecture: int, head_dim: int) -> None:
+    target = GPUTarget("cuda", architecture, 32)
+    acc_target = AcceleratorTarget("cuda", f"sm{architecture}")
+
+    # Live-tail FlashAttention schedules (decode + prefill regimes).
+    tail_sig = {
+        "q_ptr": "*bf16",
+        "tk_ptr": "*bf16",
+        "tv_ptr": "*bf16",
+        "tail_len_ptr": "*i32",
+        "tail_out_ptr": "*fp32",
+        "tail_lse_ptr": "*fp32",
+        "q_sb": "i64",
+        "q_sh": "i64",
+        "q_ss": "i64",
+        "tk_sb": "i64",
+        "tk_sh": "i64",
+        "tk_st": "i64",
+        "tv_sb": "i64",
+        "tv_sh": "i64",
+        "tv_st": "i64",
+        "seq_q": "i32",
+        "tail_cap": "i32",
+        "M_pad_tail": "i32",
+        "tail_split_k": "i32",
+        "H_eff": "i32",
+        "sm_scale": "fp32",
+        "tail_left": "i64",
+        "tail_right": "i64",
+    }
+    tail_attrs = {(idx,): [["tt.divisibility", 16]] for idx in range(6)}
+    for m_real in (8, 64):
+        sched = _trellis_nvidia.policy.select_decode_schedule(
+            acc_target, head_dim=head_dim, m_real=m_real
+        )
+        compiled, spills = compile_with_spill_stores(
+            ASTSource(
+                _trellis_triton._live_tail_attn_kernel,
+                tail_sig,
+                constexprs={
+                    "GQA": 4,
+                    "PACK_GQA": m_real < 64,
+                    "HAS_LEFT": True,
+                    "HAS_RIGHT": True,
+                    "BLOCK_M": sched.tail_block_m,
+                    "BLOCK_N": sched.tail_block_n,
+                    "D": head_dim,
+                },
+                attrs=tail_attrs,
+            ),
+            target=target,
+            options={"num_warps": sched.tail_num_warps, "num_stages": sched.tail_num_stages},
+        )
+        assert compiled.asm["cubin"]
+        assert spills == 0
+
+    # Vectorized Split-KV reduction + inverse RHT unrotation.
+    reduce_sig = {
+        "out_rot_ptr": "*fp32",
+        "lse_ptr": "*fp32",
+        "tail_out_ptr": "*fp32",
+        "tail_lse_ptr": "*fp32",
+        "sinks_ptr": "*fp32",
+        "final_out_ptr": "*bf16",
+        "final_lse_ptr": "*fp32",
+        "sinks_stride": "i32",
+        "Hq": "i32",
+        "Hkv": "i32",
+        "seq_q": "i32",
+        "M_pad": "i32",
+        "split_k": "i32",
+        "M_pad_tail": "i32",
+        "tail_split_k": "i32",
+    }
+    reduce_attrs = {(idx,): [["tt.divisibility", 16]] for idx in range(7)}
+    compiled, spills = compile_with_spill_stores(
+        ASTSource(
+            _trellis_triton._split_kv_reduce_unrotate_kernel,
+            reduce_sig,
+            constexprs={
+                "GQA": 4,
+                "PACK_GQA": True,
+                "D": head_dim,
+                "HAS_FROZEN": True,
+                "HAS_TAIL": True,
+                "HAS_SINKS": True,
+                "BLOCK_S": 32,
+            },
+            attrs=reduce_attrs,
+        ),
+        target=target,
+        options={"num_warps": 4},
+    )
+    assert compiled.asm["cubin"]
+    assert spills == 0
+
+    # Traceback scatter with NVIDIA PTX dp4a Fix8+Rnd path.
+    tb_sig = {
+        "x_rot_t_ptr": "*fp16",
+        "x_rms_ptr": "*fp32",
+        "bp_ptr": "*u32",
+        "end_j_ptr": "*u16",
+        "page_ids_ptr": "*i32",
+        "bs_out_ptr": "*u32",
+        "seed_out_ptr": "*u16",
+        "scale_out_ptr": "*fp32",
+        "bs_s0": "i64",
+        "sd_s0": "i64",
+        "sc_s0": "i64",
+        "grp_offset": "i64",
+        "cur_ctas": "i64",
+        "total_tokens": "i64",
+        "num_pool_pages": "i32",
+        "kv_heads": "i32",
+    }
+    tb_attrs = {(idx,): [["tt.divisibility", 16]] for idx in range(8)}
+    compiled, spills = compile_with_spill_stores(
+        ASTSource(
+            _trellis_triton._v1_traceback_scatter_paged_kernel,
+            tb_sig,
+            constexprs={
+                "PAGE_TOK": 64,
+                "T": head_dim,
+                "L": 11,
+                "K": 4,
+                "CAP": 128,
+                "WPB": (4 * head_dim) // 32,
+                "INV_SCALE": 256.0 / (147.800537109375 * 63),
+                "IS_VALUE": True,
+                "IS_NVIDIA": True,
+            },
+            attrs=tb_attrs,
+        ),
+        target=target,
+        options={"num_warps": 2},
+    )
+    assert compiled.asm["cubin"]
+    assert spills == 0
+    assert "dp4a.s32.u32" in compiled.asm["ptx"]

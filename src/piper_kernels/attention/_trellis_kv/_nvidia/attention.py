@@ -1,0 +1,74 @@
+"""NVIDIA SM8x/SM12x attention backend plan for Trellis KV decode and prefill."""
+
+from __future__ import annotations
+
+import torch
+
+from piper_kernels._triton.runtime import device_sm_count
+from piper_kernels._triton.targets import AcceleratorTarget
+
+from ..driver import AttentionPlan
+from .decode_kernel import _trellis_decode_m0_nvidia_kernel
+from .policy import select_decode_schedule, select_split_k
+from .prefill_kernel import _trellis_prefill_m1_nvidia_kernel
+
+
+def _reduce_config_nvidia(has_frozen: bool, eff_split_k: int) -> tuple[int, int]:
+    block_s = (
+        32
+        if (has_frozen and eff_split_k >= 32)
+        else (16 if (has_frozen and eff_split_k >= 16) else 1)
+    )
+    return block_s, (4 if block_s > 1 else 1)
+
+
+def plan_attention_nvidia(
+    device: torch.device,
+    head_dim: int,
+    m_real: int,
+) -> AttentionPlan:
+    """Build the NVIDIA SM8x/SM12x attention plan for ``driver.run_trellis_kv_attention_driver``."""
+    target = AcceleratorTarget.from_device(device)
+    schedule = select_decode_schedule(target, head_dim=head_dim, m_real=m_real)
+    num_sms = device_sm_count(device)
+
+    def _split_k(base_ctas: int, total_tiles: int, bytes_per_split: int) -> int:
+        return select_split_k(
+            base_ctas=base_ctas,
+            total_tiles=total_tiles,
+            num_sms=num_sms,
+            bytes_per_split=bytes_per_split,
+            schedule=schedule,
+        )
+
+    frozen_kwargs: dict[str, object] = {
+        "NUM_WARPS": schedule.num_warps,
+        "num_warps": schedule.num_warps,
+    }
+    if schedule.maxnreg is not None:
+        frozen_kwargs["maxnreg"] = schedule.maxnreg
+
+    return AttentionPlan(
+        block_m=schedule.block_m,
+        tile_tokens=schedule.tile_tokens,
+        select_split_k=_split_k,
+        tail_block_m=schedule.tail_block_m,
+        tail_block_n=schedule.tail_block_n,
+        tail_target_ctas=max(1, num_sms * 2),
+        tail_num_warps=schedule.tail_num_warps,
+        tail_num_stages=schedule.tail_num_stages,
+        reduce_config=_reduce_config_nvidia,
+        frozen_kernel=(
+            _trellis_decode_m0_nvidia_kernel
+            if schedule.mode == 0
+            else _trellis_prefill_m1_nvidia_kernel
+        ),
+        frozen_kwargs=frozen_kwargs,
+    )
+
+
+__all__ = [
+    "_trellis_decode_m0_nvidia_kernel",
+    "_trellis_prefill_m1_nvidia_kernel",
+    "plan_attention_nvidia",
+]

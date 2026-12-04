@@ -1,68 +1,25 @@
 """RDNA4 Gluon V=1 L=11 (2-6 bpw) uncentered paged KV encoder with token-major scatter."""
 
 # Gluon/Triton JIT kernels use uppercase constexpr conventions and wide pointer signatures.
-# ruff: noqa: ANN001, ANN202, N803, N806, PLR0912, PLR0913, PLR0915, PLR0917, SIM108
+# ruff: noqa: ANN001, ANN202, N803, N806, PLR0912, PLR0913, PLR0915, PLR0917
 # pyright: reportArgumentType=false, reportAssignmentType=false, reportAttributeAccessIssue=false, reportCallIssue=false, reportGeneralTypeIssues=false, reportIndexIssue=false, reportOperatorIssue=false, reportOptionalMemberAccess=false, reportUnboundVariable=false
 
 from __future__ import annotations
 
-from functools import cache
-
 import torch
-import triton
-import triton.language as tl
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
 from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_options
-from piper_kernels._triton.runtime import device_context
 
-from .._pool import (
-    TRELLIS_KV_CODE_OFFSET,
-    TRELLIS_KV_INV_CODE_SCALE,
-    TRELLIS_KV_LCG_M1,
-    TRELLIS_KV_MB_FIXED,
-    TRELLIS_KV_STATE_BITS,
-)
-from ..triton import _rht_uncentered_pack_kernel
+from .._pool import TRELLIS_KV_STATE_BITS
+from ..driver import EncoderPlan
 
-_CSCALE = 0.5
 _ID_SHARED = gl.constexpr(gl.SwizzledSharedLayout(1, 1, 1, [0]))
-
-
-def _scale_mult_for_bpw(bpw: int) -> float:
-    return {2: 1.05, 3: 1.10, 4: 1.15, 5: 1.20, 6: 1.25}[bpw]
-
-
-@cache
-def _get_v1_l11_codebook_h2(device: torch.device) -> torch.Tensor:
-    """Build and cache the 2048-entry Fix8+Rnd half2 codebook table (8 KB) on ``device``."""
-    with torch.inference_mode(False), torch.no_grad():
-        st = torch.arange(1 << TRELLIS_KV_STATE_BITS, dtype=torch.int64, device="cpu")
-        h0 = (st * TRELLIS_KV_LCG_M1) & 0xFFFFFFFF
-        bsum = (h0 & 0xFF) + ((h0 >> 8) & 0xFF) + ((h0 >> 16) & 0xFF) + ((h0 >> 24) & 0xFF)
-        q_int = ((bsum - TRELLIS_KV_CODE_OFFSET) * TRELLIS_KV_MB_FIXED + 128) >> 8
-        q_f = q_int.to(torch.float32) * (TRELLIS_KV_INV_CODE_SCALE * _CSCALE)
-        q_h = q_f.to(torch.float16).view(torch.uint16).to(torch.int64)
-        q_h2 = (q_h | (q_h << 16)).to(torch.uint32)
-        return q_h2.to(device=device)
 
 
 def _v1_threads(cap: int) -> int:
     return min(max(32, cap), 256)
-
-
-def _compute_slice_ctas(
-    num_ctas: int, head_dim: int, cap: int, bpw: int, l2_budget_mb: int = 24
-) -> int:
-    """Slice Viterbi backpointers to fit Infinity Cache (aligned to 8 CTAs = 64 tokens)."""
-    bp_bytes = 2 if bpw == 2 else (4 if bpw <= 4 else 8)
-    bytes_per_cta = head_dim * cap * bp_bytes
-    if num_ctas * bytes_per_cta <= l2_budget_mb * 1024 * 1024:
-        return num_ctas
-    max_ctas = (l2_budget_mb * 1024 * 1024) // bytes_per_cta
-    max_ctas = max(512, (max_ctas // 8) * 8)
-    return min(num_ctas, max_ctas)
 
 
 @gluon.jit
@@ -557,275 +514,25 @@ def _v1_viterbi_fwd_rdna4_kernel(
     gl.store(end_j_ptr + global_cta * 8 + tid, end_val, mask=tid < 8)
 
 
-@triton.jit
-def _v1_traceback_scatter_paged_kernel(
-    x_rot_t_ptr,  # [cdiv(total_tokens, 64), D, 64] fp16 (RMS-normalized 64-tok groups)
-    x_rms_ptr,  # [total_tokens] fp32 (per-token rotated RMS scale)
-    bp_ptr,  # slice-local BP
-    end_j_ptr,  # [total_tokens] uint16
-    page_ids_ptr,  # [num_new_pages] int32
-    bs_out_ptr,  # [num_pool_pages, kv_heads, PAGE_TOK, WPB] uint32 (strided dim 0)
-    seed_out_ptr,  # [num_pool_pages, kv_heads, PAGE_TOK] uint16 (strided dim 0)
-    scale_out_ptr,  # [num_pool_pages, kv_heads, PAGE_TOK] fp32 (strided dim 0)
-    bs_s0,
-    sd_s0,
-    sc_s0,
-    grp_offset,
-    cur_ctas,
-    total_tokens,
-    num_pool_pages,
-    kv_heads,
-    PAGE_TOK: tl.constexpr,
-    T: tl.constexpr,
-    L: tl.constexpr,
-    K: tl.constexpr,
-    CAP: tl.constexpr,
-    WPB: tl.constexpr,
-    INV_SCALE: tl.constexpr,
-    IS_VALUE: tl.constexpr,
-):
-    """64-thread coalesced traceback scattering directly into token-major paged pool slots."""
-    local_grp = tl.program_id(0).to(tl.int64)
-    global_grp = local_grp + grp_offset
-    lane = tl.arange(0, 64)
-    lane64 = lane.to(tl.int64)
-
-    local_tok = local_grp * 64 + lane64
-    global_tok = global_grp * 64 + lane64
-    in_bounds = (global_tok < total_tokens) & ((local_tok >> 3) < cur_ctas)
-    safe_global_tok = tl.where(in_bounds, global_tok, 0)
-    safe_local_cta = tl.where(in_bounds, local_tok >> 3, 0)
-
-    page_local = safe_global_tok // (kv_heads * PAGE_TOK)
-    rem = safe_global_tok % (kv_heads * PAGE_TOK)
-    h_kv = rem // PAGE_TOK
-    tok_in_page = rem % PAGE_TOK
-
-    dst_page = tl.load(page_ids_ptr + page_local, mask=in_bounds, other=-1).to(tl.int32)
-    valid = in_bounds & (dst_page >= 0) & (dst_page < num_pool_pages)
-    if tl.sum(valid.to(tl.int32), axis=0) == 0:
-        return
-    dst_page64 = tl.where(valid, dst_page, 0).to(tl.int64)
-
-    sub = (lane & 7).to(tl.int32)
-    j = tl.load(end_j_ptr + safe_global_tok, mask=valid, other=0).to(tl.int32)
-
-    M: tl.constexpr = L - K
-    BP_MODE: tl.constexpr = 0 if K == 2 else (1 if K <= 4 else 2)
-    K_MASK: tl.constexpr = (1 << K) - 1
-    bp_step_stride: tl.constexpr = CAP * (2 if BP_MODE == 2 else 1)
-    bp_cta_base = safe_local_cta * (T * bp_step_stride)
-    sub_shift2 = (sub * 2).to(tl.uint32)
-    sub_shift4 = (sub * 4).to(tl.uint32)
-    sub_word = (sub >> 2).to(tl.int64)
-    sub_shift8 = ((sub & 3) * 8).to(tl.uint32)
-
-    x_grp_base = global_grp * (T * 64) + lane64
-    bs_tok_base = dst_page64 * bs_s0 + h_kv * (PAGE_TOK * WPB) + tok_in_page * WPB
-
-    word_acc = tl.zeros((64,), dtype=tl.uint32)
-    xq = tl.zeros((64,), dtype=tl.float32)
-    qq = tl.zeros((64,), dtype=tl.float32)
-    bit_pos = 0
-    word_idx = 0
-
-    for elem in range(T):
-        t_fwd = T - 1 - elem
-        if BP_MODE == 0:
-            bp_w = tl.load(bp_ptr + bp_cta_base + t_fwd * CAP + j.to(tl.int64)).to(tl.uint32)
-            a = ((bp_w >> sub_shift2) & 0x3).to(tl.int32)
-        elif BP_MODE == 1:
-            bp_w = tl.load(bp_ptr + bp_cta_base + t_fwd * CAP + j.to(tl.int64))
-            a = ((bp_w >> sub_shift4) & 0xF).to(tl.int32)
-        else:
-            bp_w = tl.load(bp_ptr + bp_cta_base + (t_fwd * CAP + j.to(tl.int64)) * 2 + sub_word)
-            a = ((bp_w >> sub_shift8) & 0xFF).to(tl.int32)
-
-        st = (a << M) | j
-        h0 = st.to(tl.uint32) * 0x009E3779
-        bsum = tl.inline_asm_elementwise(
-            "v_sad_u8 $0, $1, 0, 0;",
-            "=v,v",
-            [h0],
-            dtype=tl.uint32,
-            is_pure=True,
-            pack=1,
-        )
-        q_int = ((bsum.to(tl.int32) - 510) * 63 + 128) >> 8
-        q_val = q_int.to(tl.float32) * INV_SCALE
-
-        x_val = tl.load(x_rot_t_ptr + x_grp_base + elem * 64, mask=in_bounds, other=0.0).to(
-            tl.float32
-        )
-        xq += x_val * q_val
-        qq += q_val * q_val
-
-        sym = (st & K_MASK).to(tl.uint32)
-        word_acc = word_acc | (sym << bit_pos)
-        next_bp = bit_pos + K
-        if next_bp >= 32:
-            tl.store(bs_out_ptr + bs_tok_base + word_idx, word_acc, mask=valid)
-            word_idx += 1
-            rem_b = next_bp - 32
-            if rem_b > 0:
-                word_acc = sym >> (K - rem_b)
-            else:
-                word_acc = tl.zeros((64,), dtype=tl.uint32)
-            bit_pos = rem_b
-        else:
-            bit_pos = next_bp
-
-        j = st >> K
-
-    sd_off = dst_page64 * sd_s0 + h_kv * PAGE_TOK + tok_in_page
-    sc_off = dst_page64 * sc_s0 + h_kv * PAGE_TOK + tok_in_page
-    tl.store(seed_out_ptr + sd_off, j.to(tl.uint16), mask=valid)
-    rms = tl.load(x_rms_ptr + safe_global_tok, mask=valid, other=0.0)
-    scale_eff = ((xq / tl.maximum(qq, 1e-8)) * INV_SCALE) * rms
-    if IS_VALUE:
-        scale_eff = tl.maximum(scale_eff, 0.0)
-    tl.store(scale_out_ptr + sc_off, scale_eff, mask=valid)
-
-
-def _encode_side_rdna4(
-    raw: torch.Tensor,
-    page_ids: torch.Tensor,
-    bitstreams: torch.Tensor,
-    seeds: torch.Tensor,
-    scales: torch.Tensor,
-    *,
-    bpw: int,
-    is_value: bool,
-) -> None:
-    num_new_pages, kv_heads, page_tokens, head_dim = raw.shape
-    num_pool_pages = bitstreams.shape[0]
-    dev = raw.device
-    total_tokens = num_new_pages * kv_heads * page_tokens
-    l_bits = TRELLIS_KV_STATE_BITS
-    m_bits = l_bits - bpw
+def plan_encoder_rdna4(_device: torch.device, bpw: int) -> EncoderPlan:
+    """Build the RDNA4 encoder plan for ``driver.freeze_trellis_kv_pages_driver``."""
+    m_bits = TRELLIS_KV_STATE_BITS - bpw
     cap = 1 << m_bits
-    na = 1 << bpw
     threads = _v1_threads(cap)
-    states_per_th = cap // threads
-    wpb = (bpw * head_dim) // 32
-    num_ctas = total_tokens // 8
-    num_grps64 = (total_tokens + 63) // 64
-    scale_mult = _scale_mult_for_bpw(bpw)
-    use_readlane = (m_bits < bpw) and (cap == 32)
-    slice_ctas = _compute_slice_ctas(num_ctas, head_dim, cap, bpw)
-    bp_dtype = torch.uint16 if bpw == 2 else torch.uint32
-    bp_words = 2 if bpw > 4 else 1
-    opts = lds_only_fence_options(True)
-    q0_h2 = _get_v1_l11_codebook_h2(dev)
-
-    x_rot_t = torch.empty((num_grps64, head_dim, 64), dtype=torch.float16, device=dev)
-    x_rms = torch.zeros((total_tokens,), dtype=torch.float32, device=dev)
-    w_pairs = torch.zeros((num_ctas, head_dim + 1, 4), dtype=torch.uint32, device=dev)
-    w_pairs_u64 = w_pairs.view(torch.uint64)
-    end_j = torch.empty((total_tokens,), dtype=torch.uint16, device=dev)
-    bp = torch.empty((slice_ctas, head_dim, cap * bp_words), dtype=bp_dtype, device=dev)
-
-    bs_s0 = bitstreams.stride(0) if num_pool_pages > 1 else 0
-    sd_s0 = seeds.stride(0) if num_pool_pages > 1 else 0
-    sc_s0 = scales.stride(0) if num_pool_pages > 1 else 0
-
-    with device_context(dev):
-        _rht_uncentered_pack_kernel[(num_ctas,)](
-            raw,
-            page_ids,
-            x_rot_t,
-            x_rms,
-            w_pairs,
-            raw.stride(0) if num_new_pages > 1 else 0,
-            raw.stride(1) if kv_heads > 1 else 0,
-            raw.stride(2),
-            num_pool_pages,
-            kv_heads,
-            PAGE_TOK=page_tokens,
-            D=head_dim,
-            CSCALE_VAL=_CSCALE,
-            SCALE_MULT=scale_mult,
-            num_warps=4,
-        )
-        for cta0 in range(0, num_ctas, slice_ctas):
-            cur_ctas = min(slice_ctas, num_ctas - cta0)
-            cur_grps = (cur_ctas + 7) // 8
-            _v1_viterbi_fwd_rdna4_kernel[(cur_ctas,)](
-                w_pairs_u64,
-                q0_h2,
-                bp,
-                end_j,
-                cta0,
-                T=head_dim,
-                L=l_bits,
-                K=bpw,
-                CAP=cap,
-                NA=na,
-                THREADS=threads,
-                STATES_PER_TH=states_per_th,
-                USE_READLANE=use_readlane,
-                num_warps=threads // 32,
-                **opts,
-            )
-            _v1_traceback_scatter_paged_kernel[(cur_grps,)](
-                x_rot_t,
-                x_rms,
-                bp,
-                end_j,
-                page_ids,
-                bitstreams,
-                seeds,
-                scales,
-                bs_s0,
-                sd_s0,
-                sc_s0,
-                cta0 // 8,
-                cur_ctas,
-                total_tokens,
-                num_pool_pages,
-                kv_heads,
-                PAGE_TOK=page_tokens,
-                T=head_dim,
-                L=l_bits,
-                K=bpw,
-                CAP=cap,
-                WPB=wpb,
-                INV_SCALE=TRELLIS_KV_INV_CODE_SCALE,
-                IS_VALUE=is_value,
-                num_warps=2,
-            )
-
-
-def freeze_trellis_kv_pages_rdna4(
-    key: torch.Tensor,
-    value: torch.Tensor,
-    page_ids: torch.Tensor,
-    key_bitstreams: torch.Tensor,
-    key_seeds: torch.Tensor,
-    key_scale: torch.Tensor,
-    value_bitstreams: torch.Tensor,
-    value_seeds: torch.Tensor,
-    value_scale: torch.Tensor,
-    *,
-    key_bpw: int,
-    value_bpw: int,
-) -> None:
-    """Freeze finalized K/V pages into RDNA4 TrellisKVPagePool slots in place (uncentered)."""
-    _encode_side_rdna4(
-        key,
-        page_ids,
-        key_bitstreams,
-        key_seeds,
-        key_scale,
-        bpw=key_bpw,
-        is_value=False,
+    return EncoderPlan(
+        l2_budget_mb=24,
+        rht_num_warps=4,
+        traceback_num_warps=2,
+        is_nvidia=False,
+        viterbi_kernel=_v1_viterbi_fwd_rdna4_kernel,
+        viterbi_kwargs={
+            "THREADS": threads,
+            "STATES_PER_TH": cap // threads,
+            "USE_READLANE": (m_bits < bpw) and (cap == 32),
+            "num_warps": threads // 32,
+            **lds_only_fence_options(True),
+        },
     )
-    _encode_side_rdna4(
-        value,
-        page_ids,
-        value_bitstreams,
-        value_seeds,
-        value_scale,
-        bpw=value_bpw,
-        is_value=True,
-    )
+
+
+__all__ = ["_v1_viterbi_fwd_rdna4_kernel", "plan_encoder_rdna4"]
