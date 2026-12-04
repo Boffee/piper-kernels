@@ -49,8 +49,6 @@ class ConvRotInt8Tensor(UpdatableWeightMixin, QuantizedWeight):  # pyright: igno
 
     _format_name: ClassVar[str] = "ConvRot INT8"
     _update_format_name: ClassVar[str] = "ConvRot"
-    _contiguous_memory_format_only: ClassVar[bool] = True
-    _validates_storage_in_new: ClassVar[bool] = True
 
     tensor_data_names: ClassVar[list[str]] = ["qdata", "scale"]
     tensor_attribute_names: ClassVar[list[str]] = ["group_size", "dtype"]

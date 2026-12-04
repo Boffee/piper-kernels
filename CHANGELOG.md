@@ -37,6 +37,13 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
   `sm80`/`sm86`/`sm89`/`sm120` and `gfx942`/`gfx1100`/`gfx1151`/`gfx1201` (live SM8x,
   AMD ROCm hardware, and Windows remain unexercised locally).
 
+### Removed
+
+- `piper_kernels.weights`: **Breaking:** removed GGUF support and its leftovers completely
+  (`GgufTensor`, the `piper_kernels.weights.gguf` package, GGUF sharding,
+  `QuantizedWeight.default_active_type`, and the fused/tiled GGUF-to-ConvRot-INT8 Triton
+  conversion kernels).
+
 ## [0.9.0rc5] - 2026-12-04
 
 ### Added

@@ -42,7 +42,6 @@ def test_nvidia_preparation_compiles_without_a_device(architecture, static):
             "inverse_sqrt_group": 256**-0.5,
             "activation_fn": "gelu_tanh",
             "accelerator_backend": "cuda",
-            "gguf_quant_type": -1,
             "fold_norm_into_scale": False,
             "up_first": False,
             **({} if static else {"static_scale_ptr": None}),

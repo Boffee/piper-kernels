@@ -16,7 +16,7 @@ Match rigor to blast radius, following the one-way layer graph and fire doors en
 [`tests/test_architecture.py`](tests/test_architecture.py) (`L0` shared toolbox →
 `L1 weights` → `L2 ops` / `collectives` → `L3 attention`; no `ops` ↔ `collectives` cycles):
 
-- **Tier 1 — Public & runtime safety boundaries** (the 7 public `__init__.py` surfaces via
+- **Tier 1 — Public & runtime safety boundaries** (the 6 public `__init__.py` surfaces via
   `__all__`, `QuantizedWeight` storage/ABI, `custom_op` schemas, `_validation.py`,
   `device_context`): everything else under `src/piper_kernels/` starts with `_`. Validate
   metadata once before mutating (route scalar finiteness checks through `_validation.py`;

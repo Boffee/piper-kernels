@@ -86,7 +86,6 @@ def fused_rotate_quantize_input(
             inverse_sqrt_group=group_size**-0.5,
             activation_fn=activation_fn,
             accelerator_backend="hip",
-            gguf_quant_type=-1,
             static_scale_ptr=input_scale,
             fold_norm_into_scale=fold_norm,
             up_first=up_first,

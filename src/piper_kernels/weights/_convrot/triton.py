@@ -1,6 +1,6 @@
 """ConvRot rotation in Triton and the row loaders that feed it.
 
-The portable contract is in ``_rotation``. ConvRot weight conversion and
+The portable contract is in ``_rotation``. ConvRot weight updates and
 activation preparation share these primitives.
 """
 
@@ -15,7 +15,6 @@ import triton.language as tl
 
 from piper_kernels._input_activations.triton import gelu_tanh, swiglu
 from piper_kernels._triton.runtime import device_context
-from piper_kernels.weights.gguf import _triton as gguf_triton
 
 
 @triton.jit
@@ -118,77 +117,6 @@ def load_activated_rotated_chunk(
 
 
 @triton.jit
-def load_gguf_rotated_chunk(
-    data_ptr,
-    row_byte_offset,
-    row_width,
-    chunk_start: tl.constexpr,
-    chunk_offsets,
-    chunk_size: tl.constexpr,
-    group_size: tl.constexpr,
-    inverse_sqrt_group: tl.constexpr,
-    quant_type: tl.constexpr,
-):
-    """Decode and rotate one group-aligned packed GGUF row slice without dense storage."""
-    offsets = chunk_start + chunk_offsets
-    mask = offsets < row_width
-    values = gguf_triton.load_values(
-        data_ptr,
-        row_byte_offset,
-        offsets,
-        mask,
-        quant_type,
-    )
-    values = rotate_hadamard_groups(values, chunk_size, group_size)
-    values *= inverse_sqrt_group
-    return values
-
-
-@triton.jit
-def load_rotated_chunk(
-    input_ptr,
-    input_row_offset,
-    packed_row_offset,
-    row_width,
-    chunk_start,
-    chunk_offsets,
-    chunk_size: tl.constexpr,
-    group_size: tl.constexpr,
-    inverse_sqrt_group: tl.constexpr,
-    activation_fn: tl.constexpr,
-    accelerator_backend: tl.constexpr,
-    gguf_quant_type: tl.constexpr,
-    up_first: tl.constexpr = False,
-):
-    """Load one group-aligned dense/activated or packed GGUF slice and rotate it."""
-    if gguf_quant_type >= 0:
-        return load_gguf_rotated_chunk(
-            input_ptr,
-            packed_row_offset,
-            row_width,
-            chunk_start,
-            chunk_offsets,
-            chunk_size,
-            group_size,
-            inverse_sqrt_group,
-            gguf_quant_type,
-        )
-    return load_activated_rotated_chunk(
-        input_ptr,
-        input_row_offset,
-        row_width,
-        chunk_start,
-        chunk_offsets,
-        chunk_size,
-        group_size,
-        inverse_sqrt_group,
-        activation_fn,
-        accelerator_backend,
-        up_first,
-    )
-
-
-@triton.jit
 def rotate_groups_kernel(
     input_ptr,
     output_ptr,
@@ -232,8 +160,6 @@ def rotate_input(
 
 __all__ = [
     "load_activated_rotated_chunk",
-    "load_gguf_rotated_chunk",
-    "load_rotated_chunk",
     "rotate_groups_kernel",
     "rotate_hadamard_groups",
     "rotate_hadamard_stage",

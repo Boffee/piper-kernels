@@ -489,8 +489,6 @@ class QuantizedWeight(torch.Tensor):
     cpu_validated_slots: ClassVar[tuple[str, ...]] = ()
 
     _format_name: ClassVar[str]
-    _contiguous_memory_format_only: ClassVar[bool] = False
-    _validates_storage_in_new: ClassVar[bool] = False
     _ATEN_OP_TABLE: ClassVar[dict[Any, Callable[..., Any]]] = {}
     _TORCH_FN_TABLE: ClassVar[dict[Any, Callable[..., Any]]] = {}
 
@@ -690,11 +688,6 @@ class QuantizedWeight(torch.Tensor):
         )
 
     @property
-    def default_active_type(self) -> type[torch.Tensor] | None:
-        """Default active execution tensor class, or ``None`` for direct execution as ``cls``."""
-        return None
-
-    @property
     def capabilities(self) -> WeightCapabilities:
         """Return meta-safe layout capabilities for this quantized weight instance."""
         raise NotImplementedError(
@@ -832,24 +825,6 @@ class QuantizedWeight(torch.Tensor):
         )
 
     @classmethod
-    def _from_storage_components(
-        cls,
-        required_tensors: list[torch.Tensor],
-        optional_tensors: dict[str, torch.Tensor | None],
-        required_attrs: list[Any],
-        optional_attrs: dict[str, Any],
-    ) -> Self:
-        weight = cls(
-            *required_tensors,
-            *required_attrs,
-            **optional_tensors,
-            **optional_attrs,
-        )
-        if not cls._validates_storage_in_new:
-            weight._validate_storage_for_export()
-        return weight
-
-    @classmethod
     def from_storage(
         cls,
         tensors: Mapping[str, torch.Tensor],
@@ -860,14 +835,17 @@ class QuantizedWeight(torch.Tensor):
             raise TypeError("QuantizedWeight.from_storage must be called on a concrete subclass")
         required_tensors, optional_tensors = cls._parse_storage_tensors(tensors)
         required_attrs, optional_attrs = cls._parse_storage_metadata(metadata)
-        return cls._from_storage_components(
-            required_tensors, optional_tensors, required_attrs, optional_attrs
+        return cls(
+            *required_tensors,
+            *required_attrs,
+            **optional_tensors,
+            **optional_attrs,
         )
 
     def _validate_memory_format(self, memory_format: object) -> None:
         if memory_format not in (None, torch.preserve_format):
             require_untransposed(self, "to with a different memory format")
-            if self._contiguous_memory_format_only and memory_format is not torch.contiguous_format:
+            if memory_format is not torch.contiguous_format:
                 raise NotImplementedError(
                     f"{self._format_name} only supports contiguous memory format"
                 )

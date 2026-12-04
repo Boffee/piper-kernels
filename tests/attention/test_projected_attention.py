@@ -20,8 +20,7 @@ from piper_kernels import (
     sparse_piper_coarse_residual,
 )
 from piper_kernels.ops import prepare_input
-from piper_kernels.weights import ConvRotInt8Tensor, ConvRotTrellisTensor, GgufTensor
-from piper_kernels.weights.gguf import GGUFQuantizationType
+from piper_kernels.weights import ConvRotInt8Tensor, ConvRotTrellisTensor, QuantizedWeight
 
 _gpu = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA or ROCm")
 
@@ -780,14 +779,16 @@ def test_validation_quantized_autograd_and_mutation_safety_cpu() -> None:
     qw_sp, kw_sp, vw_sp, ow_sp, _, _, _, _ = _make_dense_weights(128, 2, 1, 64, 128, seed=72)
     sparse2 = SparsePiperAttention([0.5] * 2)
 
-    # Unsupported quantized format (GgufTensor) -> TypeError
-    gguf_w = GgufTensor.from_quantized(
-        torch.zeros(32, 18, dtype=torch.uint8),
-        quant_type=GGUFQuantizationType.Q4_0,
-        logical_dtype=torch.float32,
-    )
-    with pytest.raises(TypeError, match="GgufTensor"):
-        projected_attention(x, gguf_w, kw, vw, ow, head_dim=8, attention="sdpa")
+    # Unsupported quantized format -> TypeError
+    class _UnsupportedQuantizedWeight(QuantizedWeight):
+        def __new__(cls):
+            return torch.Tensor._make_wrapper_subclass(
+                cls, (32, 32), dtype=torch.float32, requires_grad=False
+            )
+
+    unsupported_w = _UnsupportedQuantizedWeight()
+    with pytest.raises(TypeError, match="_UnsupportedQuantizedWeight"):
+        projected_attention(x, unsupported_w, kw, vw, ow, head_dim=8, attention="sdpa")
 
     # Quantized weight on CPU -> ValueError (both attention="sdpa" and default attention="piper")
     int8_x = torch.randn(1, 8, 128, dtype=torch.bfloat16)

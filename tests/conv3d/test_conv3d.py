@@ -7,8 +7,7 @@ import torch
 from torch.nn import functional
 
 from piper_kernels.ops import conv3d
-from piper_kernels.weights import ConvRotInt8Tensor, GgufTensor
-from piper_kernels.weights.gguf import GGUFQuantizationType
+from piper_kernels.weights import ConvRotInt8Tensor, ConvRotTrellisTensor
 
 
 def _dense_reference(  # noqa: PLR0913
@@ -331,10 +330,15 @@ def test_conv3d_rejects_unsupported_quantized_weight_types_and_shapes() -> None:
     with pytest.raises(ValueError, match="static activation scale"):
         conv3d(x, w_dynamic)
 
-    gguf = GgufTensor.from_quantized(
-        torch.zeros(16, 18, dtype=torch.uint8),
-        quant_type=GGUFQuantizationType.Q4_0,
+    trellis = ConvRotTrellisTensor.from_quantized(
+        torch.zeros(16, 4, 8, dtype=torch.uint8),
+        torch.full((16, 4), 0x80, dtype=torch.uint8),
+        torch.ones(16, 1, dtype=torch.float32),
+        block_size=16,
+        group_size=16,
         logical_dtype=torch.float16,
     )
-    with pytest.raises(TypeError, match="does not support quantized weight type GgufTensor"):
-        conv3d(x, gguf)
+    with pytest.raises(
+        TypeError, match="does not support quantized weight type ConvRotTrellisTensor"
+    ):
+        conv3d(x, trellis)

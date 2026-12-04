@@ -25,10 +25,8 @@ from piper_kernels.ops._linear.convrot.int8 import (
     _functional,
 )
 from piper_kernels.ops._linear.convrot.int8 import triton as linear_triton
-from piper_kernels.weights import ConvRotInt8Tensor, GgufTensor
+from piper_kernels.weights import ConvRotInt8Tensor
 from piper_kernels.weights._convrot.int8 import _update
-from piper_kernels.weights._convrot.int8 import triton as int8_weight_triton
-from piper_kernels.weights.gguf import GGUFQuantizationType
 
 nvidia = _backend._nvidia_backend
 amd = _backend._amd_backend
@@ -362,16 +360,6 @@ def test_auxiliary_operations_keep_their_own_support_rules(monkeypatch):
     mock_triton_driver(monkeypatch, backend="cuda", arch=120)
     value = SimpleNamespace(device=torch.device("cuda"), shape=(2, 256), numel=lambda: 512)
     wide_value = SimpleNamespace(device=torch.device("cuda"), shape=(2, 16640), numel=lambda: 33280)
-    called: list[tuple[object, ...]] = []
-    monkeypatch.setattr(int8_weight_triton, "convert_gguf_out", lambda *args: called.append(args))
-    with FakeTensorMode():
-        for width in (256, 16640):
-            gguf = GgufTensor.from_quantized(
-                torch.empty((2, width * 4), dtype=torch.uint8, device="cuda:0"),
-                quant_type=GGUFQuantizationType.F32,
-            )
-            gguf.transcode_into(gguf.empty_active(ConvRotInt8Tensor, device="cuda:0"))
-    assert len(called) == 2
     assert _update._use_triton(value)
     assert not _update._use_triton(wide_value)
 

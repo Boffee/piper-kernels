@@ -3,8 +3,7 @@
 import pytest
 import torch
 
-from piper_kernels.weights import ConvRotInt8Tensor, GgufTensor
-from piper_kernels.weights.gguf import GGUFQuantizationType
+from piper_kernels.weights import ConvRotInt8Tensor
 
 
 def _weight(wrapper, rows=32):
@@ -132,17 +131,3 @@ def test_compiled_same_shape_view_preserves_wrapper_and_aliases(wrapper):
 
     compiled = torch.compile(view, backend="aot_eager", fullgraph=True)
     _assert_weight_view(compiled(weight), weight)
-
-
-def test_gguf_structural_views():
-    packed = torch.randint(0, 256, (16, 68), dtype=torch.uint8)
-    weight = GgufTensor.from_quantized(
-        packed, quant_type=GGUFQuantizationType.Q8_0, logical_dtype=torch.float16
-    )
-    _assert_weight_view(weight.view(weight.shape), weight)
-    _assert_weight_view(weight.view(-1, 64), weight)
-    _assert_weight_view(weight.as_strided(weight.shape, weight.stride(), 0), weight)
-    with pytest.raises(NotImplementedError):
-        weight.t()
-    with pytest.raises(NotImplementedError):
-        weight.view(-1)

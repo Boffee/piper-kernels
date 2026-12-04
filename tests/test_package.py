@@ -14,7 +14,6 @@ import piper_kernels.attention
 import piper_kernels.collectives
 import piper_kernels.ops
 import piper_kernels.weights
-import piper_kernels.weights.gguf
 import piper_kernels.weights.trellis
 from piper_kernels import (
     SparsePiperAttention,
@@ -40,7 +39,6 @@ from piper_kernels.weights import (
     ConvRotInt8Tensor,
     ConvRotTrellisTensor,
     GatherSlotSpan,
-    GgufTensor,
     QuantizedWeight,
     RowSlicePlan,
     SlotSpan,
@@ -119,13 +117,11 @@ def test_public_package_exports_and_canonical_identities() -> None:
         "ConvRotInt8Tensor",
         "ConvRotTrellisTensor",
         "GatherSlotSpan",
-        "GgufTensor",
         "QuantizedWeight",
         "RowSlicePlan",
         "SlotSpan",
         "StridedSlotSpan",
         "WeightCapabilities",
-        "gguf",
         "shard_quantized_weight",
         "trellis",
         "trellis_row_shard_byte_range",
@@ -136,12 +132,6 @@ def test_public_package_exports_and_canonical_identities() -> None:
         "TrellisStorage",
         "resolve_block_size",
         "resolve_layout",
-    ]
-    assert piper_kernels.weights.gguf.__all__ == [
-        "GGUF_QUANT_SIZES",
-        "SUPPORTED_GGUF_QUANT_TYPES",
-        "GGUFQuantizationType",
-        "logical_shape",
     ]
     assert piper_kernels.collectives.__all__ == [
         "CollectiveCapabilities",
@@ -188,7 +178,6 @@ def test_public_package_exports_and_canonical_identities() -> None:
         ("ConvRotInt8Tensor", ConvRotInt8Tensor),
         ("ConvRotTrellisTensor", ConvRotTrellisTensor),
         ("GatherSlotSpan", GatherSlotSpan),
-        ("GgufTensor", GgufTensor),
         ("QuantizedWeight", QuantizedWeight),
         ("RowSlicePlan", RowSlicePlan),
         ("SUPPORTED_GROUP_SIZES", SUPPORTED_GROUP_SIZES),
@@ -236,8 +225,9 @@ def test_public_package_exports_and_canonical_identities() -> None:
         assert not hasattr(piper_kernels, non_root)
 
     # Removed legacy attributes on surviving domains.
-    for attr in ("GgufTensor", "validate_storage"):
-        assert not hasattr(piper_kernels.weights.gguf, attr)
+    for attr in ("GgufTensor", "gguf"):
+        assert not hasattr(piper_kernels.weights, attr)
+    assert not hasattr(QuantizedWeight, "default_active_type")
     for attr in (
         "PiperKVChunkPool",
         "freeze_kv_chunks_",
@@ -350,6 +340,7 @@ def test_removed_legacy_packages_and_ops_are_absent() -> None:
         "piper_kernels.weights.convrot.int8",
         "piper_kernels.weights.convrot.trellis",
         "piper_kernels.weights.sharding",
+        "piper_kernels.weights.gguf",
         "piper_kernels.weights.gguf.tensor",
         "piper_kernels.collectives.triton",
         "piper_kernels.collectives.reference",

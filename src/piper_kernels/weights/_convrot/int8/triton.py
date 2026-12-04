@@ -1,7 +1,4 @@
-"""ConvRot INT8 rotation and quantization kernels, and weight conversion and update launchers.
-
-ConvRot INT8 activation preparation and weight conversion share the row quantization kernels.
-"""
+"""ConvRot INT8 rotation, quantization, and weight update kernels and launchers."""
 
 # Triton's constexpr annotations reject the Python literals its JIT accepts, and its
 # launcher accepts compile-time options outside its Python signature.
@@ -26,11 +23,7 @@ from piper_kernels.collectives._triton import (
 )
 from piper_kernels.weights._convrot import triton as convrot_backend
 from piper_kernels.weights._convrot.triton import rotate_hadamard_groups
-from piper_kernels.weights.gguf import _triton as gguf_backend
 
-from ._packing import fused_preparation_chunks
-
-_DEFAULT_FUSED_MAX_WIDTH = 8192
 _SPLIT_K_BLOCK_K = 1024
 _SPLIT_K_REDUCE_BLOCK = 256
 _SPLIT_K_NUM_WARPS = 4
@@ -38,8 +31,6 @@ _SPLIT_K_WORKSPACE_BYTES = 32 * 1024 * 1024
 _STREAMING_K_BLOCK_K = 2048
 _STREAMING_K_NUM_WARPS = 8
 _DEFAULT_STREAMING_MIN_ROWS = 128
-_GGUF_TILE_SIZE = 1024
-_GGUF_MAXIMA_BYTES = 1024 * 1024
 # Amortize GEMM/launch overhead while bounding scratch independently of output rows.
 _UPDATE_WORKSPACE_BYTES = 32 * 1024 * 1024
 # Shared conservative schedule for fused addmm_; only block_n varies with group_size.
@@ -113,7 +104,6 @@ def _load_and_store_static_chunk(
     x_ptr,
     q_ptr,
     input_row_offset,
-    packed_row_offset,
     output_row_offset,
     row_width,
     scale,
@@ -123,14 +113,12 @@ def _load_and_store_static_chunk(
     inverse_sqrt_group: tl.constexpr,
     activation_fn: tl.constexpr,
     accelerator_backend: tl.constexpr,
-    gguf_quant_type: tl.constexpr,
     up_first: tl.constexpr = False,
 ):
     chunk_offsets = tl.arange(0, chunk_size)
-    values = convrot_backend.load_rotated_chunk(
+    values = convrot_backend.load_activated_rotated_chunk(
         x_ptr,
         input_row_offset,
-        packed_row_offset,
         row_width,
         chunk_start,
         chunk_offsets,
@@ -139,7 +127,6 @@ def _load_and_store_static_chunk(
         inverse_sqrt_group,
         activation_fn,
         accelerator_backend,
-        gguf_quant_type,
         up_first,
     )
     _store_quantized_chunk(
@@ -167,7 +154,6 @@ def rotate_quantize_rows_kernel(
     inverse_sqrt_group: tl.constexpr,
     activation_fn: tl.constexpr,
     accelerator_backend: tl.constexpr,
-    gguf_quant_type: tl.constexpr,
     static_scale_ptr=None,
     fold_norm_into_scale: tl.constexpr = False,
     up_first: tl.constexpr = False,
@@ -184,12 +170,6 @@ def rotate_quantize_rows_kernel(
     row_i64 = row.to(tl.int64)
     input_row_width = row_width * (2 if activation_fn == "swiglu" else 1)
     input_row_offset = row_i64 * input_row_width
-    packed_row_offset = 0
-    if gguf_quant_type >= 0:
-        packed_row_offset = row_i64 * gguf_backend.packed_row_size(
-            row_width,
-            gguf_quant_type,
-        )
     output_row_offset = row_i64 * row_width
 
     if static_scale_ptr is not None:
@@ -198,7 +178,6 @@ def rotate_quantize_rows_kernel(
             x_ptr,
             q_ptr,
             input_row_offset,
-            packed_row_offset,
             output_row_offset,
             row_width,
             scale,
@@ -211,7 +190,6 @@ def rotate_quantize_rows_kernel(
             inverse_sqrt_group,
             activation_fn,
             accelerator_backend,
-            gguf_quant_type,
             up_first,
         )
         if block1 > 0:
@@ -223,7 +201,6 @@ def rotate_quantize_rows_kernel(
                 inverse_sqrt_group,
                 activation_fn,
                 accelerator_backend,
-                gguf_quant_type,
                 up_first,
             )
         if block2 > 0:
@@ -235,16 +212,15 @@ def rotate_quantize_rows_kernel(
                 inverse_sqrt_group,
                 activation_fn,
                 accelerator_backend,
-                gguf_quant_type,
                 up_first,
             )
         tl.store(scale_ptr + row_i64, scale)
         return
 
     load_norm: tl.constexpr = tl.constexpr(1.0) if fold_norm_into_scale else inverse_sqrt_group
-    load_head = (x_ptr, input_row_offset, packed_row_offset, row_width)
+    load_head = (x_ptr, input_row_offset, row_width)
     offsets0 = tl.arange(0, block0)
-    values0 = convrot_backend.load_rotated_chunk(
+    values0 = convrot_backend.load_activated_rotated_chunk(
         *load_head,
         0,
         offsets0,
@@ -253,13 +229,12 @@ def rotate_quantize_rows_kernel(
         load_norm,
         activation_fn,
         accelerator_backend,
-        gguf_quant_type,
         up_first,
     )
     row_max = tl.max(tl.abs(values0).to(tl.float32), axis=0)
     if block1 > 0:
         offsets1 = tl.arange(0, block1)
-        values1 = convrot_backend.load_rotated_chunk(
+        values1 = convrot_backend.load_activated_rotated_chunk(
             *load_head,
             block0,
             offsets1,
@@ -268,13 +243,12 @@ def rotate_quantize_rows_kernel(
             load_norm,
             activation_fn,
             accelerator_backend,
-            gguf_quant_type,
             up_first,
         )
         row_max = tl.maximum(row_max, tl.max(tl.abs(values1).to(tl.float32), axis=0))
     if block2 > 0:
         offsets2 = tl.arange(0, block2)
-        values2 = convrot_backend.load_rotated_chunk(
+        values2 = convrot_backend.load_activated_rotated_chunk(
             *load_head,
             block0 + block1,
             offsets2,
@@ -283,7 +257,6 @@ def rotate_quantize_rows_kernel(
             load_norm,
             activation_fn,
             accelerator_backend,
-            gguf_quant_type,
             up_first,
         )
         row_max = tl.maximum(row_max, tl.max(tl.abs(values2).to(tl.float32), axis=0))
@@ -321,47 +294,6 @@ def rotate_quantize_rows_kernel(
             accelerator_backend,
         )
     tl.store(scale_ptr + row_i64, scale)
-
-
-@triton.jit
-def convert_gguf_tiles_kernel(
-    data_ptr,
-    q_ptr,
-    scale_ptr,
-    maxima_ptr,
-    row_width,
-    tiles_per_row,
-    block_size: tl.constexpr,
-    group_size: tl.constexpr,
-    quant_type: tl.constexpr,
-    write_maxima: tl.constexpr,
-    accelerator_backend: tl.constexpr,
-):
-    """Decode/rotate twice, retaining only tile maxima between the two passes."""
-    row = tl.program_id(0).to(tl.int64)
-    tile = tl.program_id(1)
-    offsets = tl.arange(0, block_size)
-    start = tile * block_size
-    row_bytes = gguf_backend.packed_row_size(row_width, quant_type)
-    tile_bytes = gguf_backend.packed_row_size(block_size, quant_type)
-    values = convrot_backend.load_gguf_rotated_chunk(
-        data_ptr,
-        row * row_bytes + tile.to(tl.int64) * tile_bytes,
-        row_width - start,
-        0,
-        offsets,
-        block_size,
-        group_size,
-        group_size**-0.5,
-        quant_type,
-    )
-    if write_maxima:
-        maximum = tl.max(tl.abs(values).to(tl.float32), axis=0)
-        tl.store(maxima_ptr + row * tiles_per_row + tile, maximum)
-    else:
-        scale = tl.load(scale_ptr + row)
-        quantized = _quantize_int8(values, scale, accelerator_backend)
-        tl.store(q_ptr + row * row_width + start + offsets, quantized, start + offsets < row_width)
 
 
 @triton.jit
@@ -1891,82 +1823,6 @@ def _addmm_fused_(
         # Every packing CTA must finish reading the old scales before replacement.
         if tiles > 1:
             scale.copy_(new_scale)
-
-
-def select_conversion_chunks(target: AcceleratorTarget, in_features: int) -> tuple[int, int] | None:
-    """Return fused ``(chunk_count, chunk_size)``, or None for bounded tiled execution."""
-    # Fusion wins for moderate gfx1201 widths. Keep the same conservative
-    # default for other Triton targets without imposing a GPU-model allowlist.
-    if target.is_nvidia_cuda or in_features <= _DEFAULT_FUSED_MAX_WIDTH:
-        return fused_preparation_chunks(in_features)
-    return None
-
-
-def convert_gguf_out(data, quant_type, group_size, qdata, scale):
-    """Share fused conversion across accelerators, with a bounded wide-row fallback."""
-    rows, width = qdata.shape
-    if rows == 0 or width == 0:
-        scale.fill_(1e-30)
-        return
-    target = AcceleratorTarget.from_device(data.device)
-    chunks = select_conversion_chunks(target, width)
-    with device_context(data.device):
-        if chunks is not None:
-            chunk_count, chunk_size = chunks
-            rotate_quantize_rows_kernel[(rows,)](
-                data,
-                qdata,
-                scale,
-                width,
-                block0=chunk_size,
-                block1=chunk_size if chunk_count >= 2 else 0,
-                block2=chunk_size if chunk_count >= 3 else 0,
-                group_size=group_size,
-                inverse_sqrt_group=group_size**-0.5,
-                activation_fn=None,
-                accelerator_backend=target.backend,
-                gguf_quant_type=quant_type,
-                num_warps=4,
-            )
-            return
-        _convert_gguf_tiled_out(data, quant_type, group_size, qdata, scale)
-
-
-def _convert_gguf_tiled_out(data, quant_type, group_size, qdata, scale):
-    """Convert with at most 1 MiB of maxima, or one row's maxima."""
-    resolved = AcceleratorTarget.from_device(data.device)
-    rows, width = qdata.shape
-    tiles = (width + _GGUF_TILE_SIZE - 1) // _GGUF_TILE_SIZE
-    batch_rows = min(rows, max(1, _GGUF_MAXIMA_BYTES // (tiles * 4)))
-    maxima = torch.empty((batch_rows, tiles), device=data.device, dtype=torch.float32)
-    with device_context(data.device):
-        for start in range(0, rows, batch_rows):
-            stop = min(start + batch_rows, rows)
-            packed, output, scales = data[start:stop], qdata[start:stop], scale[start:stop]
-            for write_maxima in (True, False):
-                convert_gguf_tiles_kernel[(stop - start, tiles)](
-                    packed,
-                    output,
-                    scales,
-                    maxima,
-                    width,
-                    tiles,
-                    block_size=_GGUF_TILE_SIZE,
-                    group_size=group_size,
-                    quant_type=quant_type,
-                    write_maxima=write_maxima,
-                    accelerator_backend=resolved.backend,
-                    num_warps=4,
-                )
-                if write_maxima:
-                    reduce_row_scales_kernel[(stop - start,)](
-                        maxima,
-                        scales,
-                        tiles,
-                        block_size=triton.next_power_of_2(tiles),
-                        reciprocal_scale=resolved.is_amd_hip,
-                        num_warps=4,
-                    )
 
 
 def addmm_(

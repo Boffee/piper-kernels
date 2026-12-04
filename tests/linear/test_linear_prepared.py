@@ -33,8 +33,7 @@ from piper_kernels.ops import (
 )
 from piper_kernels.ops._linear.convrot.int8 import _functional as int8_functional
 from piper_kernels.ops._recurrent.reference import rms_norm_reference
-from piper_kernels.weights import ConvRotInt8Tensor, ConvRotTrellisTensor, GgufTensor
-from piper_kernels.weights.gguf import GGUFQuantizationType
+from piper_kernels.weights import ConvRotInt8Tensor, ConvRotTrellisTensor, QuantizedWeight
 from piper_kernels.weights.trellis import resolve_layout
 
 _T = TypeVar("_T")
@@ -540,16 +539,19 @@ def test_prepare_operand_and_projection_validation_cpu() -> None:
     x = torch.randn(4, k, dtype=torch.bfloat16)
     w_dense = torch.randn(16, k, dtype=torch.bfloat16)
     w_int8_64 = ConvRotInt8Tensor.from_hp(torch.randn(16, k, dtype=torch.bfloat16), group_size=64)
-    w_gguf = GgufTensor.from_quantized(
-        torch.zeros(16, 36, dtype=torch.uint8),
-        quant_type=GGUFQuantizationType.Q4_0,
-        logical_dtype=torch.bfloat16,
-    )
+
+    class _UnsupportedQuantizedWeight(QuantizedWeight):
+        def __new__(cls):
+            return torch.Tensor._make_wrapper_subclass(
+                cls, (16, k), dtype=torch.bfloat16, requires_grad=False
+            )
+
+    w_unsupported = _UnsupportedQuantizedWeight()
 
     with pytest.raises(TypeError, match="dense tensor"):
         prepare_input(w_int8_64, w_dense)
     with pytest.raises(TypeError, match="does not support quantized weight type"):
-        prepare_input(x, w_gguf)
+        prepare_input(x, w_unsupported)
     with pytest.raises(NotImplementedError, match="transposed"):
         prepare_input(x, w_int8_64.T)
     with pytest.raises(ValueError, match="2-D"):
