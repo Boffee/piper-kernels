@@ -3,9 +3,9 @@
 [README](../README.md) · [Development](development.md) ·
 [Benchmarks](../benchmarks/README.md)
 
-The repository targets **NVIDIA SM8x/SM12x** (with **SM80+** including SM90 for linear,
-FFN, MoE, and recurrent ops) and **AMD RDNA4 (`gfx1200`, `gfx1201`)** on Linux and 64-bit
-Windows; see [supported accelerators](../README.md#supported-accelerators). Its `uv` sources
+The repository targets consumer GPUs — **NVIDIA SM8x/SM12x** and **AMD RDNA4 (`gfx1200`,
+`gfx1201`)** — on Linux and 64-bit Windows; see
+[supported accelerators](../README.md#supported-accelerators). Its `uv` sources
 target the default CUDA development environment. Use separate environments for CUDA and ROCm
 stacks, and keep persistent compiler caches on a local filesystem.
 

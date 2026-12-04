@@ -2,8 +2,8 @@
 
 Reusable GPU inference operators, quantized weight formats (`from_hp`/storage), and
 single-node Triton collectives for **Python 3.14**, **PyTorch 2.15**, and **Triton 3.9**
-(verify `triton.__version__`), targeting **NVIDIA SM8x/SM12x** (**SM80+** including SM90
-where automatic) and **AMD RDNA4 (`gfx1200`/`gfx1201`)** on Linux and 64-bit Windows.
+(verify `triton.__version__`), targeting consumer GPUs: **NVIDIA SM8x/SM12x** and
+**AMD RDNA4 (`gfx1200`/`gfx1201`)** on Linux and 64-bit Windows.
 
 ## Communication
 
