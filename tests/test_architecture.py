@@ -1,8 +1,8 @@
-"""Repository architecture and boundary ratchets.
+"""Repository architecture, containment, and boundary guardrails.
 
-Keep these non-increasing ceilings strict: lower counts and remove allowlist
-entries whenever cleanup reduces legacy surface area or private imports, and
-never raise a ceiling without explicit justification and review.
+Keep legacy allowlists and ceilings strictly non-increasing: remove entries and
+lower ceilings whenever cleanup lands, and never expand a legacy allowlist
+without explicit justification and review.
 """
 
 import ast
@@ -16,11 +16,43 @@ _TESTS_ROOT = _REPO_ROOT / "tests"
 _BENCHMARKS_ROOT = _REPO_ROOT / "benchmarks"
 _SCRIPTS_ROOT = _REPO_ROOT / "scripts"
 
-# Legacy surface-area ceilings in src/piper_kernels (lower as refactors land).
+# Legacy FX/fusion surfaces remain strictly zero (direct format-polymorphic dispatch only).
 _MAX_FUSION_PACKAGES = 0
-_MAX_CUSTOM_OPS = 26  # +1 budgeted for #406 piper_kernels::sparse_indexer_topk
 _MAX_COMPILER_PASSES = 0
 _MAX_PATTERN_MATCHER_PASSES = 0
+
+# Explicit manifest of all torch.library.custom_op registrations in src/piper_kernels/.
+# Adding or removing a custom_op shows up directly in PR diffs here.
+_REGISTERED_CUSTOM_OPS = frozenset(
+    {
+        "piper_kernels::causal_conv1d",
+        "piper_kernels::convrot_int8_add_",
+        "piper_kernels::convrot_int8_addmm_",
+        "piper_kernels::convrot_int8_conv3d",
+        "piper_kernels::convrot_int8_ffn",
+        "piper_kernels::convrot_int8_ffn_update_",
+        "piper_kernels::convrot_int8_linear",
+        "piper_kernels::convrot_int8_linear_prepared",
+        "piper_kernels::convrot_int8_piper_project_key",
+        "piper_kernels::convrot_int8_piper_project_value",
+        "piper_kernels::convrot_int8_piper_projected_query_attention_output",
+        "piper_kernels::convrot_int8_piper_projected_query_attention_residual_add_",
+        "piper_kernels::convrot_int8_prepare_input",
+        "piper_kernels::convrot_int8_sparse_piper_project_key",
+        "piper_kernels::convrot_int8_sparse_piper_project_value",
+        "piper_kernels::convrot_int8_sparse_piper_projected_query_attention_output",
+        "piper_kernels::convrot_int8_sparse_piper_projected_query_attention_residual_add_",
+        "piper_kernels::convrot_trellis_linear",
+        "piper_kernels::gated_delta_net",
+        "piper_kernels::moe_ffn",
+        "piper_kernels::moe_ffn_",
+        "piper_kernels::piper_attention",
+        "piper_kernels::sparse_indexer_topk",
+        "piper_kernels::sparse_piper_attention",
+        "piper_kernels::trellis_attention_decode",
+        "piper_kernels::trellis_kv_freeze_pages_",
+    }
+)
 
 # Exact public package surface: every other file/dir in src/piper_kernels/ must start with `_`.
 _PUBLIC_PACKAGE_INITS = frozenset(
@@ -35,6 +67,144 @@ _PUBLIC_PACKAGE_INITS = frozenset(
     }
 )
 
+# Domain dependency layers: L0 shared toolbox -> L1 weights -> L2 ops/collectives -> L3 attention.
+_L0_SHARED_MODULES = frozenset(
+    {
+        "_input_activations",
+        "_residual",
+        "_source_hash",
+        "_stochastic_quantization",
+        "_triton",
+        "_validation",
+    }
+)
+_ZERO_INTERNAL_DEP_MODULES = frozenset({"_triton", "_validation"})
+_DOMAIN_LAYERS: dict[str, int] = {
+    **dict.fromkeys(_L0_SHARED_MODULES, 0),
+    "weights": 1,
+    "ops": 2,
+    "collectives": 2,
+    "attention": 3,
+}
+
+# Grandfathered domain-layer violations (shrink to zero; never add new entries).
+_LEGACY_DOMAIN_LAYER_IMPORTS: frozenset[tuple[str, str]] = frozenset(
+    {
+        ("src/piper_kernels/collectives/_ops.py", "piper_kernels.ops"),
+        ("src/piper_kernels/collectives/_reference.py", "piper_kernels.ops"),
+        ("src/piper_kernels/ops/_linear/_ops.py", "piper_kernels.collectives"),
+        ("src/piper_kernels/weights/_convrot/int8/tensor.py", "piper_kernels.ops"),
+        ("src/piper_kernels/weights/_convrot/int8/triton.py", "piper_kernels.collectives"),
+        ("src/piper_kernels/weights/_convrot/trellis/tensor.py", "piper_kernels.ops"),
+    }
+)
+
+# Shared internal toolboxes that features may legally import from.
+_SHARED_INTERNAL_TOOLBOXES = frozenset(
+    {
+        "piper_kernels._input_activations",
+        "piper_kernels._residual",
+        "piper_kernels._source_hash",
+        "piper_kernels._stochastic_quantization",
+        "piper_kernels._triton",
+        "piper_kernels._validation",
+        "piper_kernels.attention._kernels",
+        "piper_kernels.attention._scheduling",
+        "piper_kernels.attention._validation",
+        "piper_kernels.weights._convrot",
+        "piper_kernels.weights._dispatch",
+        "piper_kernels.weights._matmul",
+        "piper_kernels.weights._sharding",
+        "piper_kernels.weights._update",
+        "piper_kernels.weights._views",
+        "piper_kernels.weights.gguf",
+        "piper_kernels.weights.trellis",
+    }
+)
+
+# Grandfathered feature-to-feature private imports (keyed by feature so splitting files
+# inside an existing feature never breaks this list; never add new cross-feature edges).
+_LEGACY_CROSS_FEATURE_IMPORTS: frozenset[tuple[str, str]] = frozenset(
+    {
+        ("piper_kernels.attention._convrot_int8", "piper_kernels.attention._convrot_int8_piper"),
+        (
+            "piper_kernels.attention._convrot_int8",
+            "piper_kernels.attention._convrot_int8_sparse_piper",
+        ),
+        ("piper_kernels.attention._convrot_int8", "piper_kernels.attention._ops"),
+        ("piper_kernels.attention._convrot_int8", "piper_kernels.attention._piper"),
+        ("piper_kernels.attention._convrot_int8", "piper_kernels.attention._sparse_piper"),
+        ("piper_kernels.attention._convrot_int8", "piper_kernels.ops._linear"),
+        (
+            "piper_kernels.attention._convrot_int8_piper",
+            "piper_kernels.attention._convrot_int8_projection",
+        ),
+        ("piper_kernels.attention._convrot_int8_piper", "piper_kernels.attention._fusion"),
+        ("piper_kernels.attention._convrot_int8_piper", "piper_kernels.attention._piper"),
+        ("piper_kernels.attention._convrot_int8_piper", "piper_kernels.ops._linear"),
+        ("piper_kernels.attention._convrot_int8_projection", "piper_kernels.attention._fusion"),
+        ("piper_kernels.attention._convrot_int8_projection", "piper_kernels.ops._linear"),
+        (
+            "piper_kernels.attention._convrot_int8_sparse_piper",
+            "piper_kernels.attention._convrot_int8_projection",
+        ),
+        ("piper_kernels.attention._convrot_int8_sparse_piper", "piper_kernels.attention._fusion"),
+        (
+            "piper_kernels.attention._convrot_int8_sparse_piper",
+            "piper_kernels.attention._sparse_piper",
+        ),
+        ("piper_kernels.attention._convrot_int8_sparse_piper", "piper_kernels.ops._linear"),
+        ("piper_kernels.attention._fusion", "piper_kernels.attention._sparse_piper"),
+        ("piper_kernels.attention._ops", "piper_kernels.attention._convrot_int8"),
+        ("piper_kernels.attention._ops", "piper_kernels.attention._piper"),
+        ("piper_kernels.attention._ops", "piper_kernels.attention._sparse_piper"),
+        ("piper_kernels.attention._ops", "piper_kernels.ops._linear"),
+        ("piper_kernels.collectives", "piper_kernels.ops._recurrent"),
+        ("piper_kernels.ops._ffn", "piper_kernels.ops._linear"),
+        ("piper_kernels.ops._linear", "piper_kernels.collectives"),
+        ("piper_kernels.ops._linear", "piper_kernels.ops._moe"),
+        ("piper_kernels.ops._linear", "piper_kernels.ops._recurrent"),
+        ("piper_kernels.ops._moe", "piper_kernels.ops._linear"),
+        ("piper_kernels.weights._convrot", "piper_kernels.collectives"),
+        ("piper_kernels.weights._convrot", "piper_kernels.ops._conv3d"),
+        ("piper_kernels.weights._convrot", "piper_kernels.ops._linear"),
+    }
+)
+
+# Grandfathered imports reaching into another feature's _nvidia/ or _amd/ vendor folder.
+_LEGACY_CROSS_FEATURE_VENDOR_IMPORTS: frozenset[tuple[str, str]] = frozenset(
+    {
+        (
+            "piper_kernels.attention._convrot_int8_piper",
+            "piper_kernels.attention._convrot_int8_projection._amd",
+        ),
+        (
+            "piper_kernels.attention._convrot_int8_piper",
+            "piper_kernels.attention._convrot_int8_projection._nvidia",
+        ),
+        (
+            "piper_kernels.attention._convrot_int8_piper",
+            "piper_kernels.attention._piper._nvidia",
+        ),
+        (
+            "piper_kernels.attention._convrot_int8_projection",
+            "piper_kernels.ops._linear.convrot.int8._nvidia",
+        ),
+        (
+            "piper_kernels.attention._convrot_int8_sparse_piper",
+            "piper_kernels.attention._convrot_int8_projection._amd",
+        ),
+        (
+            "piper_kernels.attention._convrot_int8_sparse_piper",
+            "piper_kernels.attention._convrot_int8_projection._nvidia",
+        ),
+        (
+            "piper_kernels.attention._convrot_int8_sparse_piper",
+            "piper_kernels.attention._sparse_piper._nvidia",
+        ),
+    }
+)
+
 # Legacy tests that inspect src/ ASTs (empty: zero AST tests outside this file).
 _TEST_AST_ALLOWLIST: frozenset[str] = frozenset()
 
@@ -42,7 +212,6 @@ _TEST_AST_ALLOWLIST: frozenset[str] = frozenset()
 _TRITON_ALWAYS_COMPILE_ALLOWLIST = frozenset({"tests/_nvidia_resources.py"})
 
 # Legacy private piper_kernels imports in benchmarks/ (lower/delete on cleanup).
-# Re-baselined after enforcing strict `_` boundaries on all internal kernel/reference modules.
 _BENCHMARK_PRIVATE_IMPORT_MAX: dict[str, int] = {
     "benchmarks/bench_recurrent.py": 1,
     "benchmarks/lib/attention_tuning.py": 4,
@@ -54,13 +223,11 @@ _BENCHMARK_PRIVATE_IMPORT_MAX: dict[str, int] = {
     "benchmarks/tune_piper_attention.py": 4,
 }
 
-# Legacy private piper_kernels import totals in tests/ (lower as tests decouple).
-# Re-baselined after enforcing strict `_` boundaries on all internal kernel/reference modules.
-_MAX_TEST_PRIVATE_IMPORT_FILES = 112
-_MAX_TEST_PRIVATE_IMPORTS = 420
+# Legacy private-plumbing imports in tests/ (exempting *.reference and _triton.targets).
+_MAX_TEST_PRIVATE_IMPORT_FILES = 104
+_MAX_TEST_PRIVATE_IMPORTS = 346
 
 # Legacy private-global monkeypatch totals in tests/ (lower as tests decouple).
-# Re-baselined after enforcing strict `_` boundaries on all internal kernel/reference modules.
 _MAX_TEST_PRIVATE_MONKEYPATCH_FILES = 15
 _MAX_TEST_PRIVATE_MONKEYPATCHES = 56
 
@@ -85,23 +252,101 @@ def _callable_name(func: ast.expr) -> str:
     return ""
 
 
-def _is_piper_custom_op_call(node: ast.Call) -> bool:
+def _custom_op_name(node: ast.Call) -> str | None:
     if _callable_name(node.func) != "custom_op":
-        return False
+        return None
     name_arg: ast.expr | None = node.args[0] if node.args else None
     if name_arg is None:
         name_arg = next(
             (kw.value for kw in node.keywords if kw.arg == "name"),
             None,
         )
-    return (
+    if (
         isinstance(name_arg, ast.Constant)
         and isinstance(name_arg.value, str)
         and "::" in name_arg.value
-    )
+    ):
+        return name_arg.value
+    return None
 
 
-def _count_private_piper_imports(path: Path) -> int:
+def _resolve_src_import_targets(path: Path) -> set[str]:
+    """Return fully-qualified piper_kernels.* module/symbol targets imported by a src file."""
+    rel = path.relative_to(_SRC_ROOT)
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    targets: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "piper_kernels" or alias.name.startswith("piper_kernels."):
+                    targets.add(alias.name)
+        elif isinstance(node, ast.ImportFrom):
+            if node.level == 0:
+                if not node.module or not (
+                    node.module == "piper_kernels" or node.module.startswith("piper_kernels.")
+                ):
+                    continue
+                targets.add(node.module)
+                for alias in node.names:
+                    targets.add(f"{node.module}.{alias.name}")
+            else:
+                base = list(rel.parts[:-1])
+                up = node.level - 1
+                if up > len(base):
+                    continue
+                prefix = ["piper_kernels", *base[: len(base) - up]]
+                if node.module:
+                    prefix.append(node.module)
+                targets.add(".".join(prefix))
+                for alias in node.names:
+                    targets.add(".".join([*prefix, alias.name]))
+    return targets
+
+
+def _feature_owner(parts: tuple[str, ...]) -> str | None:
+    """Return the owning feature package for a src/piper_kernels relative file path."""
+    if len(parts) < 2:
+        return None
+    domain = parts[0]
+    if domain == "collectives":
+        return "piper_kernels.collectives"
+    if domain in ("attention", "ops", "weights"):
+        sub = parts[1].removesuffix(".py")
+        if sub == "__init__":
+            return None
+        return f"piper_kernels.{domain}.{sub}"
+    return None
+
+
+def _private_feature_target(parts: tuple[str, ...]) -> str | None:
+    """Return the owning private feature for an import target, or None for public API imports."""
+    if len(parts) < 2:
+        return None
+    domain, sub = parts[0], parts[1]
+    if not sub.startswith("_") or (sub.startswith("__") and sub.endswith("__")):
+        return None
+    if domain == "collectives":
+        return "piper_kernels.collectives"
+    if domain in ("attention", "ops", "weights"):
+        return f"piper_kernels.{domain}.{sub}"
+    return None
+
+
+def _is_exempt_test_import(module: str, imported_name: str | None = None) -> bool:
+    """Allow tests to import authoritative reference.py specs and AcceleratorTarget."""
+    parts = module.split(".")
+    if parts[0] != "piper_kernels":
+        return True
+    if module == "piper_kernels._triton.targets" or (
+        module == "piper_kernels._triton" and imported_name == "targets"
+    ):
+        return True
+    if parts[-1] in ("reference", "_reference"):
+        return imported_name is None or not imported_name.startswith("_")
+    return imported_name in ("reference", "_reference")
+
+
+def _count_private_piper_imports(path: Path, *, exempt_test_contracts: bool = False) -> int:
     tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
     count = 0
     for node in ast.walk(tree):
@@ -109,15 +354,20 @@ def _count_private_piper_imports(path: Path) -> int:
             for alias in node.names:
                 parts = alias.name.split(".")
                 if parts[0] == "piper_kernels" and any(part.startswith("_") for part in parts[1:]):
+                    if exempt_test_contracts and _is_exempt_test_import(alias.name):
+                        continue
                     count += 1
         elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
             parts = node.module.split(".")
             if parts[0] != "piper_kernels":
                 continue
             module_is_private = any(part.startswith("_") for part in parts[1:])
-            count += sum(
-                1 for alias in node.names if module_is_private or alias.name.startswith("_")
-            )
+            for alias in node.names:
+                if not (module_is_private or alias.name.startswith("_")):
+                    continue
+                if exempt_test_contracts and _is_exempt_test_import(node.module, alias.name):
+                    continue
+                count += 1
     return count
 
 
@@ -257,16 +507,17 @@ def _uses_always_compile(path: Path) -> bool:
     return False
 
 
-def _count_src_metrics() -> tuple[int, int, int]:
-    custom_ops = 0
+def _collect_src_ops_and_passes() -> tuple[set[str], int, int]:
+    custom_ops: set[str] = set()
     compiler_passes = 0
     pattern_matcher_passes = 0
     for path in _iter_python_files(_SRC_ROOT):
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
         for node in ast.walk(tree):
             if isinstance(node, ast.Call):
-                if _is_piper_custom_op_call(node):
-                    custom_ops += 1
+                op_name = _custom_op_name(node)
+                if op_name is not None:
+                    custom_ops.add(op_name)
                 elif _callable_name(node.func) == "PatternMatcherPass":
                     pattern_matcher_passes += 1
             elif isinstance(node, ast.ClassDef) and any(
@@ -333,28 +584,149 @@ def test_strict_public_package_surface() -> None:
             )
 
 
-def test_src_surface_area_ratchets() -> None:
-    """Block Cartesian fusion package, custom_op, compiler-pass, and pattern growth."""
+def test_registered_custom_ops_and_no_fx_passes() -> None:
+    """Keep custom_ops explicitly listed and block Inductor FX compiler passes."""
     fusion_packages = _fusion_subpackages()
-    custom_ops, compiler_passes, pattern_matcher_passes = _count_src_metrics()
+    actual_ops, compiler_passes, pattern_matcher_passes = _collect_src_ops_and_passes()
 
     assert len(fusion_packages) <= _MAX_FUSION_PACKAGES, (
-        f"Fusion subpackage count grew to {len(fusion_packages)} "
-        f"(max {_MAX_FUSION_PACKAGES}); parameterize existing packages instead "
-        f"(see AGENTS.md). Found: {fusion_packages}"
+        f"Legacy fusions/ subpackages are disallowed: {fusion_packages}"
     )
-    assert custom_ops <= _MAX_CUSTOM_OPS, (
-        f"Custom op count grew to {custom_ops} (max {_MAX_CUSTOM_OPS}); "
-        "parameterize existing ops unless mutates_args forces a split (see AGENTS.md)."
+    unexpected_ops = sorted(actual_ops - _REGISTERED_CUSTOM_OPS)
+    assert not unexpected_ops, (
+        "New torch.library.custom_op registrations must be justified (only split when "
+        "PyTorch's schema forces it) and added to _REGISTERED_CUSTOM_OPS in "
+        f"tests/test_architecture.py: {unexpected_ops}"
+    )
+    stale_ops = sorted(_REGISTERED_CUSTOM_OPS - actual_ops)
+    assert not stale_ops, (
+        "Remove deleted custom_ops from _REGISTERED_CUSTOM_OPS in "
+        f"tests/test_architecture.py: {stale_ops}"
     )
     assert compiler_passes <= _MAX_COMPILER_PASSES, (
-        f"Compiler pass class count grew to {compiler_passes} "
-        f"(max {_MAX_COMPILER_PASSES}); unify into a phase-ordered pipeline (see AGENTS.md)."
+        f"Inductor FX compiler passes are not used in piper-kernels (found {compiler_passes}); "
+        "fused operators dispatch directly through public APIs (see AGENTS.md)."
     )
     assert pattern_matcher_passes <= _MAX_PATTERN_MATCHER_PASSES, (
-        f"PatternMatcherPass count grew to {pattern_matcher_passes} "
-        f"(max {_MAX_PATTERN_MATCHER_PASSES}); prefer imperative anchor matching "
-        "(see AGENTS.md)."
+        f"PatternMatcherPass is not used in piper-kernels (found {pattern_matcher_passes}); "
+        "fused operators dispatch directly through public APIs (see AGENTS.md)."
+    )
+
+
+def test_domain_dependency_layers() -> None:
+    """Enforce one-way domain layers (L0 -> weights -> ops/collectives -> attention)."""
+    violations: set[tuple[str, str]] = set()
+    for path in _iter_python_files(_SRC_ROOT):
+        rel = path.relative_to(_SRC_ROOT)
+        if rel == Path("__init__.py"):
+            continue
+        rel_posix = path.relative_to(_REPO_ROOT).as_posix()
+        src_domain = rel.parts[0].removesuffix(".py")
+        src_layer = _DOMAIN_LAYERS.get(src_domain)
+        assert src_layer is not None, (
+            f"Unclassified top-level module/package under src/piper_kernels/: {src_domain!r}. "
+            "Add it to _DOMAIN_LAYERS in tests/test_architecture.py."
+        )
+        for target in _resolve_src_import_targets(path):
+            parts = target.split(".")[1:]
+            if not parts:
+                continue
+            dst_domain = parts[0]
+            if dst_domain == src_domain or dst_domain not in _DOMAIN_LAYERS:
+                continue
+            dst_layer = _DOMAIN_LAYERS[dst_domain]
+            if (
+                src_domain in _ZERO_INTERNAL_DEP_MODULES
+                or src_layer < dst_layer
+                or {src_domain, dst_domain} == {"ops", "collectives"}
+            ):
+                violations.add((rel_posix, f"piper_kernels.{dst_domain}"))
+
+    unexpected = sorted(violations - _LEGACY_DOMAIN_LAYER_IMPORTS)
+    assert not unexpected, (
+        "Domain layering violation (L0 -> weights -> ops/collectives -> attention, "
+        "no ops <-> collectives cycles; move shared GPU helpers to L0 instead): "
+        f"{unexpected}"
+    )
+    stale = sorted(_LEGACY_DOMAIN_LAYER_IMPORTS - violations)
+    assert not stale, (
+        "Tighten _LEGACY_DOMAIN_LAYER_IMPORTS in tests/test_architecture.py by removing "
+        f"resolved violations: {stale}"
+    )
+
+
+def test_feature_fire_doors_and_vendor_isolation() -> None:
+    """Keep features self-contained and block sideways imports into other features' internals."""
+    cross_feature: set[tuple[str, str]] = set()
+    vendor_leaks: set[tuple[str, str]] = set()
+    for path in _iter_python_files(_SRC_ROOT):
+        rel = path.relative_to(_SRC_ROOT)
+        if rel == Path("__init__.py") or (len(rel.parts) == 2 and rel.name == "__init__.py"):
+            continue
+        src_feature = _feature_owner(rel.parts)
+        if src_feature is None:
+            continue
+        src_pkg = ".".join(["piper_kernels", *rel.parts[:-1]])
+        for target in _resolve_src_import_targets(path):
+            parts = tuple(target.split(".")[1:])
+            dst_feature = _private_feature_target(parts)
+            if (
+                dst_feature is not None
+                and dst_feature != src_feature
+                and dst_feature not in _SHARED_INTERNAL_TOOLBOXES
+            ):
+                cross_feature.add((src_feature, dst_feature))
+            for idx, part in enumerate(parts):
+                if part in ("_nvidia", "_amd"):
+                    owner = ".".join(["piper_kernels", *parts[:idx]])
+                    is_own_vendor = src_pkg == owner or src_pkg.startswith(owner + ".")
+                    is_shared_toolbox_vendor = (
+                        owner.startswith("piper_kernels.attention._kernels")
+                        or owner == "piper_kernels.weights.trellis"
+                    )
+                    if not is_own_vendor and not is_shared_toolbox_vendor:
+                        vendor_leaks.add(
+                            (src_feature, ".".join(["piper_kernels", *parts[: idx + 1]]))
+                        )
+                    break
+
+    unexpected_feature = sorted(cross_feature - _LEGACY_CROSS_FEATURE_IMPORTS)
+    assert not unexpected_feature, (
+        "New cross-feature private import blocked (use public domain APIs or promote shared "
+        "GPU/validation building blocks to a Layer 0 toolbox instead; see AGENTS.md): "
+        f"{unexpected_feature}"
+    )
+    stale_feature = sorted(_LEGACY_CROSS_FEATURE_IMPORTS - cross_feature)
+    assert not stale_feature, (
+        "Tighten _LEGACY_CROSS_FEATURE_IMPORTS in tests/test_architecture.py by removing "
+        f"resolved edges: {stale_feature}"
+    )
+
+    unexpected_vendor = sorted(vendor_leaks - _LEGACY_CROSS_FEATURE_VENDOR_IMPORTS)
+    assert not unexpected_vendor, (
+        "New cross-feature _nvidia/_amd vendor import blocked (promote shared GPU helpers to a "
+        f"Layer 0 toolbox instead; see docs/dev/accelerators.md): {unexpected_vendor}"
+    )
+    stale_vendor = sorted(_LEGACY_CROSS_FEATURE_VENDOR_IMPORTS - vendor_leaks)
+    assert not stale_vendor, (
+        "Tighten _LEGACY_CROSS_FEATURE_VENDOR_IMPORTS in tests/test_architecture.py by removing "
+        f"resolved edges: {stale_vendor}"
+    )
+
+
+def test_package_init_docstrings() -> None:
+    """Require every package __init__.py under src/piper_kernels/ to carry an overview docstring."""
+    missing: list[str] = []
+    for path in _iter_python_files(_SRC_ROOT):
+        if path.name != "__init__.py":
+            continue
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        doc = ast.get_docstring(tree)
+        if not doc or not doc.strip():
+            missing.append(path.relative_to(_REPO_ROOT).as_posix())
+    assert not missing, (
+        "Every package __init__.py must have a brief plain-English overview docstring "
+        f"(see docs/dev/writing-ops.md): {missing}"
     )
 
 
@@ -369,8 +741,8 @@ def test_no_new_ast_source_inspection_tests() -> None:
 
     unexpected = sorted(actual - _TEST_AST_ALLOWLIST)
     assert not unexpected, (
-        "New AST-based source-inspection tests are disallowed (see AGENTS.md and "
-        f"docs/development.md#writing-tests): {unexpected}"
+        "New AST-based source-inspection tests are disallowed "
+        f"(see docs/dev/testing-and-bugs.md#writing-tests): {unexpected}"
     )
     stale = sorted(_TEST_AST_ALLOWLIST - actual)
     assert not stale, (
@@ -390,7 +762,7 @@ def test_no_always_compile_in_tests() -> None:
     unexpected = sorted(actual - _TRITON_ALWAYS_COMPILE_ALLOWLIST)
     assert not unexpected, (
         "Do not disable Triton's compiler cache with always_compile or TRITON_ALWAYS_COMPILE "
-        f"in tests (see docs/development.md#writing-tests): {unexpected}"
+        f"in tests (see docs/dev/testing-and-bugs.md#writing-tests): {unexpected}"
     )
 
 
@@ -423,10 +795,10 @@ def test_benchmark_private_import_ratchet() -> None:
 
 
 def test_test_private_import_ratchet() -> None:
-    """Bound whitebox coupling to private piper_kernels internals across tests/."""
+    """Bound whitebox coupling to private plumbing in tests/ (exempting reference & targets)."""
     actual_by_file: dict[str, int] = {}
     for path in _iter_python_files(_TESTS_ROOT):
-        count = _count_private_piper_imports(path)
+        count = _count_private_piper_imports(path, exempt_test_contracts=True)
         if count > 0:
             actual_by_file[path.relative_to(_REPO_ROOT).as_posix()] = count
 
@@ -434,19 +806,19 @@ def test_test_private_import_ratchet() -> None:
     total_imports = sum(actual_by_file.values())
 
     assert total_files <= _MAX_TEST_PRIVATE_IMPORT_FILES, (
-        f"Files importing private piper_kernels symbols grew to {total_files} "
-        f"(max {_MAX_TEST_PRIVATE_IMPORT_FILES}); test public contracts and compiler "
-        "invariants instead (see AGENTS.md and docs/development.md#writing-tests)."
+        f"Files importing private piper_kernels plumbing grew to {total_files} "
+        f"(max {_MAX_TEST_PRIVATE_IMPORT_FILES}); tests may import public APIs, *.reference, "
+        "and piper_kernels._triton.targets (see docs/dev/testing-and-bugs.md#writing-tests)."
     )
     assert total_imports <= _MAX_TEST_PRIVATE_IMPORTS, (
-        f"Private piper_kernels imports in tests/ grew to {total_imports} "
-        f"(max {_MAX_TEST_PRIVATE_IMPORTS}); test public contracts and compiler "
-        "invariants instead (see AGENTS.md and docs/development.md#writing-tests)."
+        f"Private piper_kernels plumbing imports in tests/ grew to {total_imports} "
+        f"(max {_MAX_TEST_PRIVATE_IMPORTS}); tests may import public APIs, *.reference, "
+        "and piper_kernels._triton.targets (see docs/dev/testing-and-bugs.md#writing-tests)."
     )
 
 
 def test_private_monkeypatch_ratchet() -> None:
-    """Block new private-global monkeypatches across tests/ (see AGENTS.md Rule 8)."""
+    """Block new private-global monkeypatches across tests/."""
     actual_by_file: dict[str, int] = {}
     for path in _iter_python_files(_TESTS_ROOT):
         if path.relative_to(_REPO_ROOT).as_posix() == "tests/test_architecture.py":
@@ -461,17 +833,41 @@ def test_private_monkeypatch_ratchet() -> None:
     assert total_files <= _MAX_TEST_PRIVATE_MONKEYPATCH_FILES, (
         f"Files with private-global monkeypatches grew to {total_files} "
         f"(max {_MAX_TEST_PRIVATE_MONKEYPATCH_FILES}); test observable contracts or use "
-        "explicit dependency injection instead (see AGENTS.md Rule 8)."
+        "explicit dependency injection instead (see docs/dev/testing-and-bugs.md#writing-tests)."
     )
     assert total_patches <= _MAX_TEST_PRIVATE_MONKEYPATCHES, (
         f"Private-global monkeypatches in tests/ grew to {total_patches} "
         f"(max {_MAX_TEST_PRIVATE_MONKEYPATCHES}); test observable contracts or use "
-        "explicit dependency injection instead (see AGENTS.md Rule 8)."
+        "explicit dependency injection instead (see docs/dev/testing-and-bugs.md#writing-tests)."
     )
 
 
-def test_private_monkeypatch_detector_catches_all_patterns() -> None:
-    """Verify the AST ratchet catches string, attribute, and private-import patches."""
+def test_architecture_detectors_catch_violations() -> None:
+    """Verify helper classifiers catch private plumbing, feature leaks, and monkeypatches."""
+    assert _private_feature_target(("weights", "QuantizedWeight")) is None
+    assert _private_feature_target(("ops", "prepare_input")) is None
+    assert _private_feature_target(("collectives", "CollectiveMailbox")) is None
+    assert _private_feature_target(("attention", "piper_attention")) is None
+    assert _private_feature_target(("weights", "__all__")) is None
+    assert (
+        _private_feature_target(("weights", "_convrot", "int8")) == "piper_kernels.weights._convrot"
+    )
+    assert _private_feature_target(("ops", "_linear", "_ops")) == "piper_kernels.ops._linear"
+    assert _private_feature_target(("collectives", "_triton")) == "piper_kernels.collectives"
+    assert _private_feature_target(("attention", "_piper", "_backend")) == (
+        "piper_kernels.attention._piper"
+    )
+
+    assert _is_exempt_test_import("piper_kernels._triton.targets", "AcceleratorTarget")
+    assert _is_exempt_test_import("piper_kernels._triton", "targets")
+    assert _is_exempt_test_import("piper_kernels.attention._sparse_indexer.reference", "fn")
+    assert _is_exempt_test_import("piper_kernels.attention._sparse_indexer", "reference")
+    assert not _is_exempt_test_import(
+        "piper_kernels.attention._sparse_indexer.reference", "_private_helper"
+    )
+    assert not _is_exempt_test_import("piper_kernels.ops._moe._ops", "moe_ffn")
+    assert not _is_exempt_test_import("piper_kernels.attention._piper._backend", "select_backend")
+
     assert (
         _count_private_monkeypatches_in_source(
             'monkeypatch.setattr("pkg._mod._fn", fake)\n'

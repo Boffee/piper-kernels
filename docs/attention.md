@@ -123,7 +123,7 @@ K64 block. Sequence storage must then have exactly `64 * len(block_lengths)` row
 valid tokens occupy the beginning of each block. Padding is excluded from
 attention. Output keeps that physical layout, and padded query outputs are
 unspecified: gather only valid rows. Supplying valid length values is the caller's
-responsibility under the [validation contract](development.md#validation-contract).
+responsibility under the [validation contract](dev/writing-ops.md#validation-contract).
 
 Native sparse backends cover NVIDIA SM8x/SM120 and AMD RDNA4 (`gfx1200`/`gfx1201`).
 CPU and unsupported GPUs raise `ValueError` (`meta` and CUDA `FakeTensorMode` shape

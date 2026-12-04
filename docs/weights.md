@@ -73,7 +73,7 @@ scale must be a finite positive FP32 scalar tensor on the weight device, calibra
 **after** any activation and rotation for the chosen group size. It moves and
 serializes with the weight. Conversion/dequantization alone do not need an
 activation scale. Numerical values are caller preconditions, not runtime scans;
-see the [validation contract](development.md#validation-contract).
+see the [validation contract](dev/writing-ops.md#validation-contract).
 
 For explicit activated linears, call `linear_projections` (or `prepare_input` +
 `linear_prepared`) from `piper_kernels` / `piper_kernels.ops`. Its

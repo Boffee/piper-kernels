@@ -1,0 +1,63 @@
+# Testing & Debugging Kernel Bugs
+
+[Development Hub](../development.md) · [Writing Operators](writing-ops.md) · [Environments](../environments.md)
+
+Open this guide when writing tests or tracking down a kernel bug or compilation failure.
+
+## Fixing kernel bugs
+
+1. **Confirm which GPU kernel actually ran:** Call the public operator with the failing
+   inputs on the affected hardware and verify the *intended* fast path executed. A GPU-side
+   fallback (e.g., Gluon → Triton or a scratch-buffer path) can mask a broken fast path.
+   For compilation failures, reproduce with the affected target and report whether you also
+   validated on hardware.
+2. **Pinpoint numerical vs. mutation errors:** Compare numerical bugs against the feature's
+   `reference.py`. For mutation bugs, check both mutated caller storage and untouched guard
+   regions.
+3. **Prove the fix:** Trace the bug to its owning code, check sibling variants for the same
+   root cause, verify the regression test fails before the fix and passes after, and report
+   any target or OS path you could not exercise.
+
+## Writing tests
+
+Keep tests narrow, local, and lazily importing backends; share one parametrized suite
+across orthogonal formats and variants instead of cloned test directories.
+
+- **Allowed imports:** Public APIs, feature `reference.py` modules (the single authoritative
+  math oracle—do not duplicate references in `tests/`), and `piper_kernels._triton.targets`
+  (`AcceleratorTarget`).
+- **Avoid whitebox coupling:** Do not import internal GPU plumbing/dispatch, monkeypatch
+  private globals, assert hardcoded tile tuples, or inspect `src/` ASTs outside
+  `tests/test_architecture.py`. Keep performance timings in `benchmarks/`.
+- **Assert observable invariants:** Fused op in `torch.compile(fullgraph=True,
+  dynamic=True)` graph, compile/launch counts, spill/stack/shared-memory budgets, storage
+  aliasing/guard regions, and numerical parity against `reference.py`.
+- **Keep compiler caches enabled:** Never set `always_compile = True` or use throwaway
+  cache directories in permanent tests; cache derived compiler metrics alongside
+  `TRITON_CACHE_DIR` keyed by compiled kernel hash.
+
+### Hardware & offline-compile gotchas
+
+- **ROCm vs. SM120:** AMD RX 9070 XT (`gfx1201`) reports CUDA capability `(12, 0)`. Always
+  use `AcceleratorTarget`, and use `exact_sm120_available()` from
+  [`tests/_accelerators.py`](../../tests/_accelerators.py) for NVIDIA SM120.
+- **Offline Gluon compile:** Include `[["tt.divisibility", 16]]` on pointer `attrs` in
+  `GluonASTSource` tests to match contiguous PyTorch tensors.
+- **Keep compile matrices tight:** Gate broad sweeps on a small canary subset across CPU
+  workers, and cover distinct codegen paths rather than Cartesian target/flag products
+  (don't multiply identical-ISA targets like `gfx1200` and `gfx1201` across every flag).
+- **Hardware markers:** Mark GPU tests with `@pytest.mark.gpu`. CI and pre-commit run
+  portable checks with `CUDA_VISIBLE_DEVICES=""`. Run
+  [`scripts/run_rocm_regressions.py`](../../scripts/run_rocm_regressions.py) for RDNA4
+  validation (see [ROCm regressions](../environments.md#rocm-regressions)).
+
+## Automated guardrails (`tests/test_architecture.py`)
+
+| Check | What it enforces |
+|---|---|
+| Public surface | Only the 7 declared package `__init__.py` modules are unprefixed; `__all__` is consistent |
+| Domain DAG & fire doors | One-way layers (`L0 → weights → ops/collectives → attention`), no `ops ↔ collectives` cycles, no new sideways feature or `_nvidia/`/`_amd/` imports |
+| Package docs | Every package `__init__.py` carries an overview docstring |
+| `custom_op` manifest & FX ban | All `custom_op`s listed in `_REGISTERED_CUSTOM_OPS`; zero Inductor FX passes |
+| Runtime safety | Every native Triton/Gluon launch wrapped in `device_context`; no raw `math.isfinite`/`isnan`/`isinf` in `src/` |
+| Test & script hygiene | No new private-plumbing test imports (exempting `*.reference` and `_triton.targets`), private monkeypatches, `always_compile`, AST tests, or broken `scripts/` imports |
