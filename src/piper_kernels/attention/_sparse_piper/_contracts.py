@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, NamedTuple, Protocol
 
@@ -20,6 +21,13 @@ if TYPE_CHECKING:
 
 # Activation and output dtypes supported by sparse Piper kernels.
 SUPPORTED_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
+
+
+def _disable_autocast(device: torch.device) -> contextlib.AbstractContextManager[object]:
+    """Disable active autocast for device types that support it so FP32 paths stay FP32."""
+    if torch.amp.is_autocast_available(device.type):
+        return torch.amp.autocast(device_type=device.type, enabled=False)
+    return contextlib.nullcontext()
 
 
 def validate_output_dtype(dtype: torch.dtype) -> None:

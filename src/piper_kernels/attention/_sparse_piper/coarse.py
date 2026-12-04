@@ -11,6 +11,7 @@ from piper_kernels.attention._kernels.sparse_piper.layout import TILE_ROWS as _B
 
 from ._contracts import (
     _ROUTING_NAME_BY_MODE,
+    _disable_autocast,
     routing_mode_from_name,
     valid_block_rows,
     validate_block_lengths,
@@ -168,7 +169,8 @@ def _coarse_attention_unchecked(
     pooled_value: torch.Tensor,
 ) -> torch.Tensor:
     """Apply dense FP32 attention to validated block logits and pooled V."""
-    return torch.matmul(torch.softmax(block_scores, dim=-1), pooled_value)
+    with _disable_autocast(block_scores.device):
+        return torch.matmul(torch.softmax(block_scores, dim=-1), pooled_value)
 
 
 def _apply_coarse_attention_residual_unchecked(

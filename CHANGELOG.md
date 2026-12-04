@@ -50,8 +50,9 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
   `SymInt` attributes into Dynamo's `SourcelessBuilder`, ConvRot INT8 input prep caches
   match activations by object identity (`is`) instead of `id(...)` dict keys (eliminating
   per-call Dynamo recompiles), and `sparse_piper_coarse_residual` routes non-grad block
-  scoring through `sparse_piper_attention(..., coarse_only=True)` with invalid
-  `torch.Tensor` pointer annotations removed across `_sparse_piper` `@triton.jit` kernels
+  scoring through `sparse_piper_attention(..., coarse_only=True)` with autocast disabled
+  for FP32 block scoring/coarse attention and invalid `torch.Tensor` pointer annotations
+  removed across `_sparse_piper` `@triton.jit` kernels
   (verified live on RTX 5090 `sm120` and CPU; live SM8x, AMD ROCm, and Windows remain
   unexercised locally).
 

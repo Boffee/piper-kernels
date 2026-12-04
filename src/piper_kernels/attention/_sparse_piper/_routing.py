@@ -13,6 +13,7 @@ from . import _backend
 from ._budget import _UINT16_ROUTE_CAPACITY, _ResolvedRouteLayout
 from ._contracts import (
     _MEAN_ROUTING,
+    _disable_autocast,
     valid_block_rows,
     validate_block_lengths,
     validate_routing_mode,
@@ -509,32 +510,33 @@ def _routing_scores_unchecked(
         batch * kv_heads, (heads // kv_heads) * query_blocks, head_dim
     )
     flat_key_primary = key_primary.reshape(batch * kv_heads, key_blocks, head_dim)
-    if score_scale is None:
-        scores = torch.bmm(flat_query, flat_key_primary.transpose(1, 2))
-    else:
-        scores = torch.baddbmm(
-            flat_query[:, :1, :1],
-            flat_query,
-            flat_key_primary.transpose(1, 2),
-            beta=0,
-            alpha=score_scale,
-        )
-    if routing_mode != _MEAN_ROUTING:
-        flat_key_aux = key_aux.reshape(batch * kv_heads, key_blocks, head_dim)
+    with _disable_autocast(query_summary.device):
         if score_scale is None:
-            auxiliary_scores = torch.bmm(flat_query, flat_key_aux.transpose(1, 2))
+            scores = torch.bmm(flat_query, flat_key_primary.transpose(1, 2))
         else:
-            auxiliary_scores = torch.baddbmm(
+            scores = torch.baddbmm(
                 flat_query[:, :1, :1],
                 flat_query,
-                flat_key_aux.transpose(1, 2),
+                flat_key_primary.transpose(1, 2),
                 beta=0,
                 alpha=score_scale,
             )
-        if scores.requires_grad or auxiliary_scores.requires_grad:
-            scores = torch.maximum(scores, auxiliary_scores)
-        else:
-            torch.maximum(scores, auxiliary_scores, out=scores)
+        if routing_mode != _MEAN_ROUTING:
+            flat_key_aux = key_aux.reshape(batch * kv_heads, key_blocks, head_dim)
+            if score_scale is None:
+                auxiliary_scores = torch.bmm(flat_query, flat_key_aux.transpose(1, 2))
+            else:
+                auxiliary_scores = torch.baddbmm(
+                    flat_query[:, :1, :1],
+                    flat_query,
+                    flat_key_aux.transpose(1, 2),
+                    beta=0,
+                    alpha=score_scale,
+                )
+            if scores.requires_grad or auxiliary_scores.requires_grad:
+                scores = torch.maximum(scores, auxiliary_scores)
+            else:
+                torch.maximum(scores, auxiliary_scores, out=scores)
     return scores.reshape(batch, heads, query_blocks, key_blocks)
 
 
