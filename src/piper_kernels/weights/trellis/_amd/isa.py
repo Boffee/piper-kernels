@@ -366,70 +366,41 @@ def _gluon_load_circular_pair(
     blk_word_base,
     fw0,
     wpb_step,
-    align_bits,
-    last_word,
-    has_align: gl.constexpr,
     evict_b: gl.constexpr,
 ):
-    """Load circularly wrapped logical block words ``(w0, w1)`` at ``fw0`` and ``(fw0+1)%wpb``."""
+    """Load circular 4-byte-aligned block words ``(w0, w1)`` at ``fw0`` and ``(fw0 + 1) % wpb``."""
     fw1 = gl.where(fw0 + 1 < wpb_step, fw0 + 1, gl.zeros_like(fw0))
     idx0 = blk_word_base + fw0
     idx1 = blk_word_base + fw1
-    if not has_align:
-        if evict_b:
-            w0 = gl.load(bs_u32_ptr + idx0, eviction_policy="evict_first")
-            w1 = gl.load(bs_u32_ptr + idx1, eviction_policy="evict_first")
-        else:
-            w0 = gl.load(bs_u32_ptr + idx0)
-            w1 = gl.load(bs_u32_ptr + idx1)
-        return w0, w1
-    idx0_hi = gl.minimum(idx0 + 1, last_word)
-    idx1_hi = gl.minimum(idx1 + 1, last_word)
     if evict_b:
-        a0 = gl.load(bs_u32_ptr + idx0, eviction_policy="evict_first")
-        b0 = gl.load(bs_u32_ptr + idx0_hi, eviction_policy="evict_first")
-        a1 = gl.load(bs_u32_ptr + idx1, eviction_policy="evict_first")
-        b1 = gl.load(bs_u32_ptr + idx1_hi, eviction_policy="evict_first")
+        w0 = gl.load(bs_u32_ptr + idx0, eviction_policy="evict_first")
+        w1 = gl.load(bs_u32_ptr + idx1, eviction_policy="evict_first")
     else:
-        a0 = gl.load(bs_u32_ptr + idx0)
-        b0 = gl.load(bs_u32_ptr + idx0_hi)
-        a1 = gl.load(bs_u32_ptr + idx1)
-        b1 = gl.load(bs_u32_ptr + idx1_hi)
-    return _gluon_alignbit(b0, a0, align_bits), _gluon_alignbit(b1, a1, align_bits)
+        w0 = gl.load(bs_u32_ptr + idx0)
+        w1 = gl.load(bs_u32_ptr + idx1)
+    return w0, w1
 
 
 @gluon.jit
 def _gluon_v2_bit_params_sub(
     sub,
     gk,
-    zero_b,
     row_w,
-    step_bits,
-    num_wide_steps,
     block_size: gl.constexpr,
     block_k: gl.constexpr,
-    variable_rows: gl.constexpr,
 ):
     """Compute logical ``(sbit0, d1)`` for 2-state (4-weight) V=2 groups in ``b_dec_layout``."""
     num_steps: gl.constexpr = block_size // 2
     s0_1d = (sub * (block_k // 2) + gk * 2).to(gl.uint32)
-    if variable_rows:
-        code_bits = row_w << 3
-        sb = (code_bits // num_steps)[:, None]
-        wd = (code_bits - (code_bits // num_steps) * num_steps)[:, None]
-        s0 = s0_1d[None, :]
-        b0 = sb * s0
-        p0 = wd * (s0 + 1)
-        sbit0 = b0 + (p0 // num_steps)
-        sbit1 = b0 + sb + ((p0 + wd) // num_steps)
-        return sbit0, sbit1 - sbit0
-    sb_u = (gk * 0 + step_bits).to(gl.uint32)
-    wd_u = (gk * 0 + num_wide_steps).to(gl.uint32)
-    b0 = sb_u * s0_1d
-    p0 = wd_u * (s0_1d + 1)
+    code_bits = row_w << 3
+    sb = (code_bits // num_steps)[:, None]
+    wd = (code_bits - (code_bits // num_steps) * num_steps)[:, None]
+    s0 = s0_1d[None, :]
+    b0 = sb * s0
+    p0 = wd * (s0 + 1)
     sbit0 = b0 + (p0 // num_steps)
-    sbit1 = b0 + sb_u + ((p0 + wd_u) // num_steps)
-    return sbit0[None, :] + zero_b, (sbit1 - sbit0)[None, :] + zero_b
+    sbit1 = b0 + sb + ((p0 + wd) // num_steps)
+    return sbit0, sbit1 - sbit0
 
 
 @gluon.jit
@@ -445,23 +416,16 @@ def _gluon_pipelined_loop(
     blk_word_base,
     bsc_off,
     gk,
-    zero_b,
     row_w,
     wpb_step,
-    step_bits,
-    num_wide_steps,
-    align_bits,
     sbit0_0,
     d1_0,
     chunk_bits,
-    last_word,
     total_chunks,
     rnd_b,
     k_chunks: gl.constexpr,
     block_size: gl.constexpr,
     block_k: gl.constexpr,
-    variable_rows: gl.constexpr,
-    has_align: gl.constexpr,
     decode_pos: gl.constexpr,
     evict_b: gl.constexpr,
     a_dot_layout: gl.constexpr,
@@ -487,9 +451,7 @@ def _gluon_pipelined_loop(
         rel0 = sbit0_cur & 31
         d1_cur = d1_0
 
-    w0, w1 = _gluon_load_circular_pair(
-        bs_u32_ptr, blk_word_base, fw0, wpb_step, align_bits, last_word, has_align, evict_b
-    )
+    w0, w1 = _gluon_load_circular_pair(bs_u32_ptr, blk_word_base, fw0, wpb_step, evict_b)
     a_val = gl.load(a_ptr + a_off)
     a_off += block_k
 
@@ -521,13 +483,9 @@ def _gluon_pipelined_loop(
             sbit0_sub, d1_cur = _gluon_v2_bit_params_sub(
                 sub,
                 gk,
-                zero_b,
                 row_w,
-                step_bits,
-                num_wide_steps,
                 block_size=block_size,
                 block_k=block_k,
-                variable_rows=variable_rows,
             )
             fw0 = sbit0_sub >> 5
             rel0 = sbit0_sub & 31
@@ -536,9 +494,7 @@ def _gluon_pipelined_loop(
             rel0 = sbit0_cur & 31
             d1_cur = d1_0
 
-        w0, w1 = _gluon_load_circular_pair(
-            bs_u32_ptr, blk_word_base, fw0, wpb_step, align_bits, last_word, has_align, evict_b
-        )
+        w0, w1 = _gluon_load_circular_pair(bs_u32_ptr, blk_word_base, fw0, wpb_step, evict_b)
         a_val = gl.load(a_ptr + a_off)
         a_off += block_k
 
@@ -664,15 +620,10 @@ def gluon_w8a8_tile_matmul(
     tile_len,
     out_features,
     blocks_per_row,
-    bytes_per_block,
-    step_bits,
-    num_wide_steps,
-    max_words,
     blk_start,
     blk_end,
     compact_to_pair_ptr,
     top_k,
-    slot_align_bits,
     block_m: gl.constexpr,
     block_n: gl.constexpr,
     block_k: gl.constexpr,
@@ -681,15 +632,13 @@ def gluon_w8a8_tile_matmul(
     block_size: gl.constexpr,
     has_bias: gl.constexpr,
     accumulator_seed: gl.constexpr,
-    variable_rows: gl.constexpr = False,
-    has_align: gl.constexpr = False,
     write_raw_int32: gl.constexpr = False,
     gather_free: gl.constexpr = False,
     b_threads_m: gl.constexpr = 2,
     decode_pos: gl.constexpr = 0,
     evict_b: gl.constexpr = False,
 ):
-    """Decode uniform or variable-row Trellis v4 blocks into LDS and accumulate INT8 WMMAs."""
+    """Decode variable-row Trellis v4 blocks into LDS and accumulate INT8 WMMAs."""
     if tile_len <= 0:
         return
 
@@ -762,7 +711,6 @@ def gluon_w8a8_tile_matmul(
         rm_a_safe = m_start + gl.minimum(offs_m_a, tile_len - 1)
     bpr_u32 = blocks_per_row.to(gl.uint32)
     blk_start_u32 = gl.full((), blk_start, gl.uint32)
-    align_u32 = gl.full((), slot_align_bits, gl.uint32)
     k_stride_u32 = bpr_u32 * block_size
     a_off = (
         rm_a_safe.to(gl.uint32)[:, None] * k_stride_u32
@@ -776,70 +724,37 @@ def gluon_w8a8_tile_matmul(
     zero_b = gl.zeros([block_n, b_u32_cols], gl.uint32, layout=b_dec_layout)
     rnd_b = gl.full([block_n, b_u32_cols], 128, gl.int32, layout=b_dec_layout)
 
-    if variable_rows:
-        base_off_bytes = gl.load(row_offsets_ptr).to(gl.uint32)
-        row_off_bytes = gl.load(row_offsets_ptr + rn_b_safe).to(gl.uint32)
-        row_next_bytes = gl.load(row_offsets_ptr + rn_b_safe + 1).to(gl.uint32)
-        rel_off_bytes = row_off_bytes - base_off_bytes
-        row_w = row_next_bytes - row_off_bytes
-        wpb_step = (row_w >> 2)[:, None]
-        blk_word_base = ((rel_off_bytes >> 2) * bpr_u32 + blk_start_u32 * (row_w >> 2))[:, None]
-    else:
-        row_w = gl.full((), bytes_per_block, gl.uint32)
-        wpb_step = gl.full((), bytes_per_block >> 2, gl.uint32)
-        blk_word_base = ((rn_b_safe.to(gl.uint32) * bpr_u32 + blk_start_u32) * wpb_step)[:, None]
+    base_off_bytes = gl.load(row_offsets_ptr).to(gl.uint32)
+    row_off_bytes = gl.load(row_offsets_ptr + rn_b_safe).to(gl.uint32)
+    row_next_bytes = gl.load(row_offsets_ptr + rn_b_safe + 1).to(gl.uint32)
+    rel_off_bytes = row_off_bytes - base_off_bytes
+    row_w = row_next_bytes - row_off_bytes
+    wpb_step = (row_w >> 2)[:, None]
+    blk_word_base = ((rel_off_bytes >> 2) * bpr_u32 + blk_start_u32 * (row_w >> 2))[:, None]
 
     sbit0_0, d1_0 = _gluon_v2_bit_params_sub(
         0,
         gk,
-        zero_b,
         row_w,
-        step_bits,
-        num_wide_steps,
         block_size=block_size,
         block_k=block_k,
-        variable_rows=variable_rows,
     )
     chunk_bits_shift: gl.constexpr = 3 if k_chunks == 1 else (2 if k_chunks == 2 else 1)
-    if variable_rows:
-        chunk_bits = (row_w << chunk_bits_shift)[:, None]
-    else:
-        chunk_bits = bytes_per_block.to(gl.uint32) << chunk_bits_shift
+    chunk_bits = (row_w << chunk_bits_shift)[:, None]
 
     bsc_off = (rn_b_safe.to(gl.uint32) * bpr_u32 + blk_start_u32)[:, None] + zero_b
     acc = gl.full([block_m, block_n], accumulator_seed, gl.int32, layout=wmma_layout)
-    last_word = (gl.maximum(max_words, 1) - 1).to(gl.uint32)
 
     if blk_start < blk_end:
         total_chunks = (blk_end - blk_start) * k_chunks
-        if has_align:
-            if slot_align_bits == 0:
-                acc = _gluon_pipelined_loop(
-                    a_ptr, bs_u32_ptr, b_scale_ptr, smem_a, smem_b, smem_b_u32, acc, a_off,
-                    blk_word_base, bsc_off, gk, zero_b, row_w, wpb_step, step_bits, num_wide_steps,
-                    align_u32, sbit0_0, d1_0, chunk_bits, last_word, total_chunks, rnd_b,
-                    k_chunks=k_chunks, block_size=block_size, block_k=block_k,
-                    variable_rows=variable_rows, has_align=False, decode_pos=decode_pos,
-                    evict_b=evict_b, a_dot_layout=a_dot_layout, b_dot_layout=b_dot_layout,
-                )  # fmt: skip
-            else:
-                acc = _gluon_pipelined_loop(
-                    a_ptr, bs_u32_ptr, b_scale_ptr, smem_a, smem_b, smem_b_u32, acc, a_off,
-                    blk_word_base, bsc_off, gk, zero_b, row_w, wpb_step, step_bits, num_wide_steps,
-                    align_u32, sbit0_0, d1_0, chunk_bits, last_word, total_chunks, rnd_b,
-                    k_chunks=k_chunks, block_size=block_size, block_k=block_k,
-                    variable_rows=variable_rows, has_align=True, decode_pos=decode_pos,
-                    evict_b=evict_b, a_dot_layout=a_dot_layout, b_dot_layout=b_dot_layout,
-                )  # fmt: skip
-        else:
-            acc = _gluon_pipelined_loop(
-                a_ptr, bs_u32_ptr, b_scale_ptr, smem_a, smem_b, smem_b_u32, acc, a_off,
-                blk_word_base, bsc_off, gk, zero_b, row_w, wpb_step, step_bits, num_wide_steps,
-                align_u32, sbit0_0, d1_0, chunk_bits, last_word, total_chunks, rnd_b,
-                k_chunks=k_chunks, block_size=block_size, block_k=block_k,
-                variable_rows=variable_rows, has_align=False, decode_pos=decode_pos,
-                evict_b=evict_b, a_dot_layout=a_dot_layout, b_dot_layout=b_dot_layout,
-            )  # fmt: skip
+        acc = _gluon_pipelined_loop(
+            a_ptr, bs_u32_ptr, b_scale_ptr, smem_a, smem_b, smem_b_u32, acc, a_off,
+            blk_word_base, bsc_off, gk, row_w, wpb_step,
+            sbit0_0, d1_0, chunk_bits, total_chunks, rnd_b,
+            k_chunks=k_chunks, block_size=block_size, block_k=block_k,
+            decode_pos=decode_pos, evict_b=evict_b,
+            a_dot_layout=a_dot_layout, b_dot_layout=b_dot_layout,
+        )  # fmt: skip
 
     _gluon_epilogue_store(
         acc,
@@ -878,25 +793,6 @@ def gluon_bpermute2_1src(src, a0, a1):
 
 
 @gluon.jit
-def gluon_bpermute2_2row_1src(src0, src1, a0, a1):
-    """Batch 4 wave32 cross-lane reads across 2 rows from 1 source each with a single DS wait."""
-    return gl.inline_asm_elementwise(
-        asm=(
-            "ds_bpermute_b32 $0, $6, $4;\n\t"
-            "ds_bpermute_b32 $1, $7, $4;\n\t"
-            "ds_bpermute_b32 $2, $6, $5;\n\t"
-            "ds_bpermute_b32 $3, $7, $5;\n\t"
-            "s_wait_dscnt 0x0;"
-        ),
-        constraints="=&v,=&v,=&v,=&v,v,v,v,v",
-        args=[src0.to(gl.uint32), src1.to(gl.uint32), a0, a1],
-        dtype=(gl.uint32, gl.uint32, gl.uint32, gl.uint32),
-        is_pure=True,
-        pack=1,
-    )
-
-
-@gluon.jit
 def gluon_bpermute4_1src(src, a0, a1, a2, a3):
     """Batch 4 wave32 cross-lane register reads from 1 source with a single DS wait."""
     return gl.inline_asm_elementwise(
@@ -910,38 +806,6 @@ def gluon_bpermute4_1src(src, a0, a1, a2, a3):
         constraints="=&v,=&v,=&v,=&v,v,v,v,v,v",
         args=[src.to(gl.uint32), a0, a1, a2, a3],
         dtype=(gl.uint32, gl.uint32, gl.uint32, gl.uint32),
-        is_pure=True,
-        pack=1,
-    )
-
-
-@gluon.jit
-def gluon_bpermute4_2row_1src(src0, src1, a0, a1, a2, a3):
-    """Batch 8 wave32 cross-lane reads across 2 rows from 1 source each with a single DS wait."""
-    return gl.inline_asm_elementwise(
-        asm=(
-            "ds_bpermute_b32 $0, $10, $8;\n\t"
-            "ds_bpermute_b32 $1, $11, $8;\n\t"
-            "ds_bpermute_b32 $2, $12, $8;\n\t"
-            "ds_bpermute_b32 $3, $13, $8;\n\t"
-            "ds_bpermute_b32 $4, $10, $9;\n\t"
-            "ds_bpermute_b32 $5, $11, $9;\n\t"
-            "ds_bpermute_b32 $6, $12, $9;\n\t"
-            "ds_bpermute_b32 $7, $13, $9;\n\t"
-            "s_wait_dscnt 0x0;"
-        ),
-        constraints="=&v,=&v,=&v,=&v,=&v,=&v,=&v,=&v,v,v,v,v,v,v",
-        args=[src0.to(gl.uint32), src1.to(gl.uint32), a0, a1, a2, a3],
-        dtype=(
-            gl.uint32,
-            gl.uint32,
-            gl.uint32,
-            gl.uint32,
-            gl.uint32,
-            gl.uint32,
-            gl.uint32,
-            gl.uint32,
-        ),
         is_pure=True,
         pack=1,
     )
@@ -981,9 +845,7 @@ def gluon_dot4_i32_i8(a, b, acc):
 
 __all__ = [
     "gluon_bpermute2_1src",
-    "gluon_bpermute2_2row_1src",
     "gluon_bpermute4_1src",
-    "gluon_bpermute4_2row_1src",
     "gluon_bpermute4_2src",
     "gluon_decode_v2_4w_int8",
     "gluon_decode_v2_8w_int8",

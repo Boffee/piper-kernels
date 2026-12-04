@@ -140,13 +140,13 @@ def _make_weight(
         scale = (
             torch.rand((out_features, 1), dtype=torch.float32, generator=generator) * 0.02 + 0.005
         )
-        row_offsets: torch.Tensor | None = None
         if kind == "convrot_trellis":
             bytes_per_block = resolve_layout(block_size, 4.0).bytes_per_block
+            row_offsets = torch.arange(out_features + 1, dtype=torch.int32) * bytes_per_block
             bitstreams = torch.randint(
                 0,
                 256,
-                (out_features, blocks_per_row, bytes_per_block),
+                (out_features * blocks_per_row * bytes_per_block,),
                 dtype=torch.uint8,
                 generator=generator,
             )
@@ -157,19 +157,19 @@ def _make_weight(
             choices = (lo, mid, hi)
             cumulative = [0]
             for row_idx in range(out_features):
-                cumulative.append(cumulative[-1] + choices[row_idx % len(choices)] * blocks_per_row)
+                cumulative.append(cumulative[-1] + choices[row_idx % len(choices)])
             row_offsets = torch.tensor(cumulative, dtype=torch.int32)
             bitstreams = torch.randint(
-                0, 256, (cumulative[-1],), dtype=torch.uint8, generator=generator
+                0, 256, (cumulative[-1] * blocks_per_row,), dtype=torch.uint8, generator=generator
             )
         return ConvRotTrellisTensor.from_quantized(
             bitstreams.to(device),
             block_scales.to(device),
             scale.to(device),
+            row_offsets.to(device),
             block_size=block_size,
             group_size=group_size,
             logical_dtype=dtype,
-            row_offsets=None if row_offsets is None else row_offsets.to(device),
             act_per_tensor_scale=None if act_scale is None else act_scale.to(device),
         )
     raise AssertionError(f"unknown weight kind {kind!r}")
@@ -229,17 +229,19 @@ gu_i8 = ConvRotInt8Tensor.from_hp(gu_dense, group_size=64)
 down_i8 = ConvRotInt8Tensor.from_hp(down_dense, group_size=64)
 bpb = resolve_layout(64, 4.0).bytes_per_block
 gu_tr = ConvRotTrellisTensor.from_quantized(
-    torch.randint(0, 256, (256, 1, bpb), dtype=torch.uint8),
+    torch.randint(0, 256, (256 * bpb,), dtype=torch.uint8),
     torch.randint(1, 200, (256, 1), dtype=torch.uint8),
     torch.full((256, 1), 0.01, dtype=torch.float32),
+    torch.arange(257, dtype=torch.int32) * bpb,
     block_size=64,
     group_size=64,
     logical_dtype=torch.bfloat16,
 )
 down_tr = ConvRotTrellisTensor.from_quantized(
-    torch.randint(0, 256, (64, 2, bpb), dtype=torch.uint8),
+    torch.randint(0, 256, (64 * 2 * bpb,), dtype=torch.uint8),
     torch.randint(1, 200, (64, 2), dtype=torch.uint8),
     torch.full((64, 1), 0.01, dtype=torch.float32),
+    torch.arange(65, dtype=torch.int32) * bpb,
     block_size=64,
     group_size=64,
     logical_dtype=torch.bfloat16,

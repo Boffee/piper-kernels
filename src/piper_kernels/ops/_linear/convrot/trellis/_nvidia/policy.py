@@ -167,9 +167,7 @@ def select_w8a8_gemv_schedule(
     out_features: int,
     in_features: int,
     block_size: int,
-    bytes_per_block: int,
     input_dtype: torch.dtype,
-    variable_rows: bool,
 ) -> NvidiaW8A8GemvSchedule | None:
     """Select the fused SM80+ zero-SMEM Gluon ``dp4a`` W8A8 GEMV schedule when eligible."""
     if (
@@ -181,30 +179,28 @@ def select_w8a8_gemv_schedule(
         or in_features <= 0
         or block_size not in (64, 128, 192, 256)
         or in_features % block_size != 0
-        or (not variable_rows and (bytes_per_block <= 0 or bytes_per_block % 4 != 0))
         or rows * out_features >= 2**31
         or rows * in_features >= 2**31
     ):
         return None
     blocks_per_row = in_features // block_size
-    if variable_rows:
-        _, max_width = stored_bytes_bounds(block_size)
-        if out_features * max_width >= 2**31 or out_features * blocks_per_row * max_width >= 2**33:
-            return None
+    _, max_width = stored_bytes_bounds(block_size)
+    if out_features * max_width >= 2**31 or out_features * blocks_per_row * max_width >= 2**33:
+        return None
     block_k = 128
     low_n = ((out_features + 3) // 4) <= max(1, num_sms) * 8
     maxnreg: int | None = None
-    if rows >= 5 or (variable_rows and block_size == 192 and rows >= 3):
+    if rows >= 5 or (block_size == 192 and rows >= 3):
         num_warps, rows_per_warp = (1, 2)
     else:
         num_warps, rows_per_warp = (1, 4)
-    if target.is_sm12x and variable_rows and block_size == 256 and rows <= 3:
+    if target.is_sm12x and block_size == 256 and rows <= 3:
         maxnreg = 80
 
     if low_n:
         block_n = num_warps * rows_per_warp
         n_tiles = (out_features + block_n - 1) // block_n
-        effective_bytes = ((4 * block_size + 31) // 32) * 4 if variable_rows else bytes_per_block
+        effective_bytes = ((4 * block_size + 31) // 32) * 4
         max_sk = min(
             4 if rows == 1 else 8,
             max(1, (32 * 1024 * 1024) // max(1, rows * out_features * 4)),
@@ -282,8 +278,6 @@ def select_gluon_w8a8_schedule(
     out_features: int,
     in_features: int,
     block_size: int,
-    bytes_per_block: int,
-    variable_rows: bool,
     stream_bytes: int | None = None,
 ) -> NvidiaGluonW8A8Schedule | None:
     """Select the fused SM80+ Gluon SMEM W8A8 ``mma_v2`` schedule when eligible."""
@@ -291,7 +285,6 @@ def select_gluon_w8a8_schedule(
         not target.cuda_capability_at_least(8, 0)
         or not NVIDIA_W8A8_GEMV_MAX_ROWS < rows <= NVIDIA_GLUON_W8A8_MAX_ROWS
         or block_size not in (64, 128, 192, 256)
-        or (not variable_rows and (bytes_per_block <= 0 or bytes_per_block % 4 != 0))
         or out_features <= 0
         or in_features <= 0
         or in_features % block_size != 0
@@ -312,24 +305,19 @@ def select_gluon_w8a8_schedule(
         max_part_bytes,
     ) = next(entry for entry in _SM12X_GLUON_REGIMES if rows <= entry[0])
     blocks_per_row = in_features // block_size
-    if variable_rows:
-        min_stored, max_stored = stored_bytes_bounds(block_size)
-        min_bytes = out_features * blocks_per_row * min_stored
-        if (
-            out_features * max_stored >= 2**31
-            or (stream_bytes is not None and (stream_bytes < min_bytes or stream_bytes >= 2**33))
-            or (stream_bytes is None and out_features * blocks_per_row * max_stored >= 2**33)
-        ):
-            return None
-        weight_bytes = (
-            stream_bytes
-            if stream_bytes is not None
-            else out_features * blocks_per_row * (((4 * block_size + 31) // 32) * 4)
-        )
-    else:
-        weight_bytes = out_features * blocks_per_row * bytes_per_block
-        if weight_bytes >= 2**31:
-            return None
+    min_stored, max_stored = stored_bytes_bounds(block_size)
+    min_bytes = out_features * blocks_per_row * min_stored
+    if (
+        out_features * max_stored >= 2**31
+        or (stream_bytes is not None and (stream_bytes < min_bytes or stream_bytes >= 2**33))
+        or (stream_bytes is None and out_features * blocks_per_row * max_stored >= 2**33)
+    ):
+        return None
+    weight_bytes = (
+        stream_bytes
+        if stream_bytes is not None
+        else out_features * blocks_per_row * (((4 * block_size + 31) // 32) * 4)
+    )
     padded_rows = ((rows + block_m - 1) // block_m) * block_m
     if padded_rows * in_features >= 2**31 or padded_rows * out_features >= 2**31:
         return None

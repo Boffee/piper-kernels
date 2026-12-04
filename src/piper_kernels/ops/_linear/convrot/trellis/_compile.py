@@ -13,11 +13,7 @@ from piper_kernels._triton.primitives import (
     default_triton_compile,
 )
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.weights.trellis._layout import (
-    TrellisLayout,
-    default_layout_for_block_size,
-    validate_block_size,
-)
+from piper_kernels.weights.trellis._layout import validate_block_size
 
 from ._policy import select_schedule
 from .triton import REDUCE_BLOCK_N, trellis_gemv_splitk_kernel, trellis_splitk_reduce_kernel
@@ -32,11 +28,8 @@ def _compile_amd_kernels(  # noqa: PLR0913
     out_features: int,
     input_features: int,
     block_size: int,
-    effective_bytes: int,
-    layout: TrellisLayout,
     input_dtype: torch.dtype,
     bias_dtype: torch.dtype | None,
-    variable_rows: bool,
     num_sms: int,
     compile_fn: TritonCompileFn,
 ) -> None:
@@ -52,9 +45,7 @@ def _compile_amd_kernels(  # noqa: PLR0913
         out_features=out_features,
         in_features=input_features,
         block_size=block_size,
-        bytes_per_block=effective_bytes,
         input_dtype=input_dtype,
-        variable_rows=variable_rows,
     )
     if int8_gemv_schedule is not None:
         from ._amd.gemv_int8 import compile_int8_gemv  # noqa: PLC0415
@@ -63,10 +54,8 @@ def _compile_amd_kernels(  # noqa: PLR0913
             target,
             schedule=int8_gemv_schedule,
             block_size=block_size,
-            layout=layout,
             input_dtype=input_dtype,
             bias_dtype=bias_dtype,
-            variable_rows=variable_rows,
             compile_fn=compile_fn,
         )
         if int8_gemv_schedule.split_k > 1:
@@ -85,8 +74,6 @@ def _compile_amd_kernels(  # noqa: PLR0913
         out_features=out_features,
         in_features=input_features,
         block_size=block_size,
-        bytes_per_block=effective_bytes,
-        variable_rows=variable_rows,
         num_sms=num_sms,
     )
     if gluon_schedule is not None:
@@ -98,11 +85,9 @@ def _compile_amd_kernels(  # noqa: PLR0913
             out_features=out_features,
             input_features=input_features,
             block_size=block_size,
-            layout=layout,
             input_dtype=input_dtype,
             bias_dtype=bias_dtype,
             rows=rows,
-            variable_rows=variable_rows,
             compile_fn=compile_fn,
         )
         if gluon_schedule.split_k > 1:
@@ -123,11 +108,8 @@ def _compile_nvidia_kernels(  # noqa: PLR0913
     out_features: int,
     input_features: int,
     block_size: int,
-    effective_bytes: int,
-    layout: TrellisLayout,
     input_dtype: torch.dtype,
     bias_dtype: torch.dtype | None,
-    variable_rows: bool,
     num_sms: int,
     compile_fn: TritonCompileFn,
 ) -> None:
@@ -143,9 +125,7 @@ def _compile_nvidia_kernels(  # noqa: PLR0913
         out_features=out_features,
         in_features=input_features,
         block_size=block_size,
-        bytes_per_block=effective_bytes,
         input_dtype=input_dtype,
-        variable_rows=variable_rows,
     )
     if gemv_w8a8_schedule is not None:
         from ._nvidia.gemv_w8a8 import compile_w8a8_gemv  # noqa: PLC0415
@@ -155,10 +135,8 @@ def _compile_nvidia_kernels(  # noqa: PLR0913
                 target,
                 schedule=gemv_w8a8_schedule,
                 block_size=block_size,
-                layout=layout,
                 input_dtype=input_dtype,
                 bias_dtype=bias_dtype,
-                variable_rows=variable_rows,
                 compile_fn=compile_fn,
             )
         )
@@ -170,8 +148,6 @@ def _compile_nvidia_kernels(  # noqa: PLR0913
         out_features=out_features,
         in_features=input_features,
         block_size=block_size,
-        bytes_per_block=effective_bytes,
-        variable_rows=variable_rows,
     )
     if gluon_schedule is not None:
         from ._nvidia.gluon import compile_gluon_w8a8  # noqa: PLC0415
@@ -181,16 +157,14 @@ def _compile_nvidia_kernels(  # noqa: PLR0913
                 target,
                 schedule=gluon_schedule,
                 block_size=block_size,
-                layout=layout,
                 input_dtype=input_dtype,
                 bias_dtype=bias_dtype,
-                variable_rows=variable_rows,
                 compile_fn=compile_fn,
             )
         )
 
 
-def compile_trellis_kernels(  # noqa: PLR0913
+def compile_trellis_kernels(
     target: GPUTarget,
     *,
     rows: int,
@@ -199,8 +173,6 @@ def compile_trellis_kernels(  # noqa: PLR0913
     block_size: int,
     input_dtype: torch.dtype,
     bias_dtype: torch.dtype | None = None,
-    variable_rows: bool = False,
-    bytes_per_block: int | None = None,
     num_sms: int = 64,
     compile_fn: TritonCompileFn = default_triton_compile,
 ) -> dict[str, triton.compiler.CompiledKernel]:
@@ -224,8 +196,7 @@ def compile_trellis_kernels(  # noqa: PLR0913
     )
     bias_constexpr: dict[str, object] = {"bias_ptr": None} if bias_dtype is None else {}
     blocks_per_row = input_features // block_size
-    layout = default_layout_for_block_size(block_size, bytes_per_block)
-    effective_bytes = layout.bytes_per_block
+    effective_bytes = ((4 * block_size + 31) // 32) * 4
     weight_bytes = out_features * blocks_per_row * effective_bytes
 
     tile_steps = triton.next_power_of_2(block_size)
@@ -240,8 +211,6 @@ def compile_trellis_kernels(  # noqa: PLR0913
     )
     is_splitk = schedule.split_k > 1
     exact_pow2 = block_size == tile_steps
-    has_tail_bytes = (weight_bytes % 4) != 0 or variable_rows
-    ptr_aligned = True
 
     gemv_signature: dict[str, str] = {
         "x_rot_ptr": "*fp32",
@@ -249,15 +218,13 @@ def compile_trellis_kernels(  # noqa: PLR0913
         "block_scales_ptr": "*u8",
         "row_scale_ptr": "*fp32",
         **bias_signature,
+        "row_offsets_ptr": "*i32",
         "output_ptr": "*fp32" if is_splitk else out_ty,
         "rows": "i32",
         "out_features": "i32",
         "blocks_per_row": "i32",
         "bitstreams_bytes": "i64",
         "block_size": "i32",
-        "step_bits": "i32",
-        "num_wide_steps": "i32",
-        "bytes_per_block": "i32",
         "stride_xm": "i32",
         "stride_om": "i32",
         "split_k": "i32",
@@ -268,21 +235,14 @@ def compile_trellis_kernels(  # noqa: PLR0913
         "block_m": schedule.block_m,
         "block_n": schedule.block_n,
         "is_splitk": is_splitk,
-        "variable_rows": variable_rows,
         "exact_pow2": exact_pow2,
         "has_bias": has_bias,
         "use_dp4a": schedule.use_dp4a,
         "use_sad_u8": schedule.use_sad_u8,
         "split_x_loads": schedule.split_x_loads,
-        "has_tail_bytes": has_tail_bytes,
-        "ptr_aligned": ptr_aligned,
         "x_mul4": (block_size % 4 == 0 and input_features % 4 == 0),
         "unroll_k": schedule.unroll_k,
     }
-    if variable_rows:
-        gemv_signature["row_offsets_ptr"] = "*i32"
-    else:
-        gemv_constexprs["row_offsets_ptr"] = None
 
     gemv_attrs = {
         (trellis_gemv_splitk_kernel.arg_names.index(name),): [["tt.divisibility", 16]]
@@ -291,6 +251,7 @@ def compile_trellis_kernels(  # noqa: PLR0913
             "bitstreams_ptr",
             "block_scales_ptr",
             "row_scale_ptr",
+            "row_offsets_ptr",
             "output_ptr",
         )
     }
@@ -345,11 +306,8 @@ def compile_trellis_kernels(  # noqa: PLR0913
             out_features=out_features,
             input_features=input_features,
             block_size=block_size,
-            effective_bytes=effective_bytes,
-            layout=layout,
             input_dtype=input_dtype,
             bias_dtype=bias_dtype,
-            variable_rows=variable_rows,
             num_sms=num_sms,
             compile_fn=compile_fn,
         )
@@ -362,11 +320,8 @@ def compile_trellis_kernels(  # noqa: PLR0913
             out_features=out_features,
             input_features=input_features,
             block_size=block_size,
-            effective_bytes=effective_bytes,
-            layout=layout,
             input_dtype=input_dtype,
             bias_dtype=bias_dtype,
-            variable_rows=variable_rows,
             num_sms=num_sms,
             compile_fn=compile_fn,
         )

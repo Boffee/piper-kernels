@@ -55,15 +55,17 @@ def _make_int8_conv3d(*, device: str = "cpu") -> ConvRotInt8Tensor:
     )
 
 
-def _make_trellis_uniform() -> ConvRotTrellisTensor:
+def _make_trellis_uniform_widths() -> ConvRotTrellisTensor:
     rows, blocks, block_size = 8, 4, 16
-    bitstreams = torch.randint(0, 256, (rows, blocks, 8), dtype=torch.uint8)
+    row_offsets = torch.arange(rows + 1, dtype=torch.int32) * 8
+    bitstreams = torch.randint(0, 256, (rows * blocks * 8,), dtype=torch.uint8)
     block_scales = torch.full((rows, blocks), 0x80, dtype=torch.uint8)
     scale = torch.full((rows, 1), 0.25, dtype=torch.float32)
     return ConvRotTrellisTensor.from_quantized(
         bitstreams,
         block_scales,
         scale,
+        row_offsets,
         block_size=block_size,
         group_size=16,
         logical_dtype=torch.bfloat16,
@@ -83,10 +85,10 @@ def _make_trellis_variable_row() -> ConvRotTrellisTensor:
         bitstreams,
         block_scales,
         scale,
+        row_offsets,
         block_size=block_size,
         group_size=16,
         logical_dtype=torch.bfloat16,
-        row_offsets=row_offsets,
     )
 
 
@@ -129,7 +131,7 @@ def _assert_zero_copy_storage_round_trip(weight: QuantizedWeight) -> QuantizedWe
         lambda: _make_int8_2d(static_act=False),
         lambda: _make_int8_2d(static_act=True),
         _make_int8_conv3d,
-        _make_trellis_uniform,
+        _make_trellis_uniform_widths,
         _make_trellis_variable_row,
     ],
 )
@@ -221,11 +223,30 @@ def test_storage_boundary_rejects_invalid_inputs() -> None:
     with pytest.raises(ValueError, match="divisible"):
         ConvRotInt8Tensor.from_storage(tensors, {**metadata, "group_size": 256})
 
+
+def test_trellis_storage_boundary_rejects_invalid_inputs() -> None:
     trellis_var = _make_trellis_variable_row()
     t_tensors, t_meta = trellis_var.as_storage()
     strided_bits = torch.empty(t_tensors["bitstreams"].numel() * 2, dtype=torch.uint8)[::2]
     with pytest.raises(ValueError, match="contiguous"):
         ConvRotTrellisTensor.from_storage({**t_tensors, "bitstreams": strided_bits}, t_meta)
+    with pytest.raises(ValueError, match="missing required tensors"):
+        ConvRotTrellisTensor.from_storage(
+            {k: v for k, v in t_tensors.items() if k != "row_offsets"}, t_meta
+        )
+    with pytest.raises(ValueError, match="1-D uint8"):
+        ConvRotTrellisTensor.from_storage(
+            {**t_tensors, "bitstreams": torch.zeros(8, 4, 8, dtype=torch.uint8)}, t_meta
+        )
+    with pytest.raises(ValueError, match="byte length must be a multiple of 4"):
+        ConvRotTrellisTensor.from_storage(
+            {**t_tensors, "bitstreams": t_tensors["bitstreams"][:-1].clone()}, t_meta
+        )
+    unaligned_bits = torch.zeros(t_tensors["bitstreams"].numel() + 4, dtype=torch.uint8)[
+        1 : 1 + t_tensors["bitstreams"].numel()
+    ]
+    with pytest.raises(ValueError, match="storage offset must be 4-byte aligned"):
+        ConvRotTrellisTensor.from_storage({**t_tensors, "bitstreams": unaligned_bits}, t_meta)
     with pytest.raises(ValueError, match="row_offsets"):
         ConvRotTrellisTensor.from_storage(
             {**t_tensors, "row_offsets": torch.ones(9, dtype=torch.uint8)},
@@ -235,11 +256,11 @@ def test_storage_boundary_rejects_invalid_inputs() -> None:
 
 def test_stable_cache_key_covers_flattened_storage_across_formats() -> None:
     int8 = _make_int8_2d(static_act=False)
-    trellis_uni = _make_trellis_uniform()
+    trellis_uni = _make_trellis_uniform_widths()
     trellis_var = _make_trellis_variable_row()
 
     keys = {weight._stable_hash_for_caching() for weight in (int8, trellis_uni, trellis_var)}
-    assert len(keys) == 3
+    assert len(keys) == 2  # same flattened storage schema for both trellis widths
     for weight in (int8, trellis_uni, trellis_var):
         assert weight._stable_hash_for_caching() != weight.t()._stable_hash_for_caching()
         assert (
@@ -273,9 +294,10 @@ weights = (
         logical_dtype=torch.bfloat16,
     ),
     ConvRotTrellisTensor.from_quantized(
-        torch.zeros(8, 4, 8, dtype=torch.uint8),
+        torch.zeros(8 * 4 * 8, dtype=torch.uint8),
         torch.full((8, 4), 0x80, dtype=torch.uint8),
         torch.ones(8, 1, dtype=torch.float32),
+        torch.arange(9, dtype=torch.int32) * 8,
         block_size=16,
         group_size=16,
         logical_dtype=torch.bfloat16,
@@ -312,7 +334,7 @@ def test_storage_boundary_round_trip_and_offload_cuda() -> None:
     torch.manual_seed(29)
     linear_weights: list[QuantizedWeight] = [
         _make_int8_2d(device="cuda", static_act=True),
-        _make_trellis_uniform().to("cuda"),
+        _make_trellis_uniform_widths().to("cuda"),
         _make_trellis_variable_row().to("cuda"),
     ]
     if trellis_encoder_available():
@@ -394,7 +416,7 @@ def _assert_nonfoldable_3d_views_match(
     [
         ("cuda", lambda: _make_int8_2d(device="cuda", static_act=False)),
         ("cuda", lambda: _make_int8_2d(device="cuda", static_act=True)),
-        ("cuda", lambda: _make_trellis_uniform().to("cuda")),
+        ("cuda", lambda: _make_trellis_uniform_widths().to("cuda")),
         ("cuda", lambda: _make_trellis_variable_row().to("cuda")),
         (
             "trellis_encode",
@@ -474,40 +496,31 @@ def _make_meta_trellis(
     blocks: int = 4,
     block_size: int = 16,
     group_size: int = 16,
-    variable_rows: bool = False,
+    widths: tuple[int, ...] = (4, 8, 12, 8),
     extra_tail_bytes: int = 0,
     with_act_scale: bool = False,
     dtype: torch.dtype = torch.bfloat16,
-) -> tuple[ConvRotTrellisTensor, torch.Tensor | None]:
+) -> tuple[ConvRotTrellisTensor, torch.Tensor]:
     act_scale = torch.empty((), dtype=torch.float32, device="meta") if with_act_scale else None
     block_scales = torch.empty((rows, blocks), dtype=torch.uint8, device="meta")
     scale = torch.empty((rows, 1), dtype=torch.float32, device="meta")
-    if variable_rows:
-        cpu_widths = torch.tensor(
-            [[4, 8, 12, 8][i % 4] for i in range(rows)],
-            dtype=torch.int32,
-            device="cpu",
-        )
-        cpu_offsets = torch.zeros((rows + 1,), dtype=torch.int32, device="cpu")
-        if rows > 0:
-            cpu_offsets[1:] = cpu_widths.cumsum(dim=0)
-        total_bytes = int(cpu_offsets[-1].item()) * blocks + extra_tail_bytes
-        bitstreams = torch.empty((total_bytes,), dtype=torch.uint8, device="meta")
-        meta_offsets = torch.empty((rows + 1,), dtype=torch.int32, device="meta")
-        tensors: dict[str, torch.Tensor] = {
-            "bitstreams": bitstreams,
-            "block_scales": block_scales,
-            "scale": scale,
-            "row_offsets": meta_offsets,
-        }
-    else:
-        cpu_offsets = None
-        bitstreams = torch.empty((rows, blocks, 12), dtype=torch.uint8, device="meta")
-        tensors = {
-            "bitstreams": bitstreams,
-            "block_scales": block_scales,
-            "scale": scale,
-        }
+    cpu_widths = torch.tensor(
+        [widths[i % len(widths)] for i in range(rows)],
+        dtype=torch.int32,
+        device="cpu",
+    )
+    cpu_offsets = torch.zeros((rows + 1,), dtype=torch.int32, device="cpu")
+    if rows > 0:
+        cpu_offsets[1:] = cpu_widths.cumsum(dim=0)
+    total_bytes = int(cpu_offsets[-1].item()) * blocks + extra_tail_bytes
+    bitstreams = torch.empty((total_bytes,), dtype=torch.uint8, device="meta")
+    meta_offsets = torch.empty((rows + 1,), dtype=torch.int32, device="meta")
+    tensors: dict[str, torch.Tensor] = {
+        "bitstreams": bitstreams,
+        "block_scales": block_scales,
+        "scale": scale,
+        "row_offsets": meta_offsets,
+    }
     if act_scale is not None:
         tensors["act_per_tensor_scale"] = act_scale
     meta_weight = ConvRotTrellisTensor.from_storage(
@@ -608,12 +621,10 @@ def test_capabilities_int8_and_trellis_meta_and_cpu() -> None:
                 column_sharding=False,
             )
 
-    # ConvRotTrellisTensor: uniform & variable-row, with & without act_per_tensor_scale.
-    for variable_rows in (False, True):
+    # ConvRotTrellisTensor: uniform & mixed widths, with & without act_per_tensor_scale.
+    for widths in ((12,), (4, 8, 12, 8)):
         for with_act_scale in (False, True):
-            trellis, _ = _make_meta_trellis(
-                variable_rows=variable_rows, with_act_scale=with_act_scale
-            )
+            trellis, _ = _make_meta_trellis(widths=widths, with_act_scale=with_act_scale)
             assert trellis.capabilities == WeightCapabilities(
                 direct_execution=True,
                 addmm_update=False,
@@ -624,23 +635,19 @@ def test_capabilities_int8_and_trellis_meta_and_cpu() -> None:
 
 
 def test_trellis_cpu_slot_validation_meta() -> None:
-    uniform, _ = _make_meta_trellis(variable_rows=False, with_act_scale=True)
-    assert uniform.cpu_validated_slots == ("row_offsets",)
-    assert uniform.act_per_tensor_scale is not None
-    uniform.validate_cpu_slots({})
-    with pytest.raises(ValueError, match="unexpected CPU slots"):
-        uniform.validate_cpu_slots({"row_offsets": torch.arange(0, 9 * 12, 12, dtype=torch.int32)})
-    with pytest.raises(TypeError, match="mapping"):
-        uniform.validate_cpu_slots([])  # type: ignore[arg-type]
-
     variable, offsets = _make_meta_trellis(
-        variable_rows=True, extra_tail_bytes=37, with_act_scale=True, dtype=torch.float16
+        extra_tail_bytes=36, with_act_scale=True, dtype=torch.float16
     )
-    assert offsets is not None
+    assert variable.cpu_validated_slots == ("row_offsets",)
+    assert variable.act_per_tensor_scale is not None
     variable.validate_cpu_slots({"row_offsets": offsets})
 
-    empty_var, empty_offsets = _make_meta_trellis(rows=0, variable_rows=True)
-    assert empty_offsets is not None
+    with pytest.raises(TypeError, match="mapping"):
+        variable.validate_cpu_slots([])  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="unexpected CPU slots"):
+        variable.validate_cpu_slots({"row_offsets": offsets, "extra": offsets})
+
+    empty_var, empty_offsets = _make_meta_trellis(rows=0)
     empty_var.validate_cpu_slots({"row_offsets": empty_offsets})
 
     with pytest.raises(ValueError, match="missing CPU slots"):
@@ -665,7 +672,7 @@ def test_trellis_cpu_slot_validation_meta() -> None:
     bad_align[1:] = bad_align[1:] + 2
     with pytest.raises(ValueError, match="multiples of 4"):
         variable.validate_cpu_slots({"row_offsets": bad_align})
-    short_var, _ = _make_meta_trellis(variable_rows=True, extra_tail_bytes=0)
+    short_var, _ = _make_meta_trellis(extra_tail_bytes=0)
     with pytest.raises(ValueError, match="shorter than row_offsets requires"):
         short_var.validate_cpu_slots(
             {"row_offsets": torch.arange(0, 9 * 12, 12, dtype=torch.int32)}
@@ -673,11 +680,9 @@ def test_trellis_cpu_slot_validation_meta() -> None:
 
 
 def test_trellis_act_scale_and_empty_active_meta() -> None:
-    uniform_with, _ = _make_meta_trellis(variable_rows=False, with_act_scale=True)
-    uniform_no, _ = _make_meta_trellis(variable_rows=False, with_act_scale=False)
-    variable_with, _ = _make_meta_trellis(
-        variable_rows=True, with_act_scale=True, dtype=torch.float16
-    )
+    uniform_with, _ = _make_meta_trellis(widths=(12,), with_act_scale=True)
+    uniform_no, _ = _make_meta_trellis(widths=(12,), with_act_scale=False)
+    variable_with, _ = _make_meta_trellis(with_act_scale=True, dtype=torch.float16)
     for src, has_act in ((uniform_with, True), (variable_with, True), (uniform_no, False)):
         active = src.empty_active(ConvRotInt8Tensor, device="meta")
         assert isinstance(active, ConvRotInt8Tensor)
@@ -736,37 +741,16 @@ def test_row_slice_plan_int8_and_trellis_meta_and_cpu() -> None:
                 assert sliced.act_per_tensor_scale is int8_w.act_per_tensor_scale
 
     act_scale = torch.tensor(0.25, dtype=torch.float32)
-    uniform_base = _make_trellis_uniform()
-    uniform_t = ConvRotTrellisTensor.from_quantized(
-        uniform_base.bitstreams,
-        uniform_base.block_scales,
-        uniform_base.scale,
-        block_size=uniform_base.block_size,
-        group_size=uniform_base.group_size,
-        logical_dtype=uniform_base.dtype,
-        act_per_tensor_scale=act_scale,
-    )
-    for start, end in ((0, 0), (3, 3), (8, 8), (2, 6), (0, 8)):
-        plan = uniform_t.to("meta").row_slice_plan(start, end)
-        sliced = _apply_row_slice_plan(uniform_t, plan)
-        assert sliced.shape == (end - start, uniform_t.shape[1])
-        assert sliced.act_per_tensor_scale is act_scale
-        if end > start:
-            torch.testing.assert_close(
-                sliced.dequantize(), uniform_t.dequantize()[start:end], rtol=0, atol=0
-            )
-
     var_base = _make_trellis_variable_row()
-    assert var_base.row_offsets is not None
-    padded_bits = torch.cat([var_base.bitstreams, torch.zeros(19, dtype=torch.uint8)])
+    padded_bits = torch.cat([var_base.bitstreams, torch.zeros(20, dtype=torch.uint8)])
     var_t = ConvRotTrellisTensor.from_quantized(
         padded_bits,
         var_base.block_scales,
         var_base.scale,
+        var_base.row_offsets,
         block_size=var_base.block_size,
         group_size=var_base.group_size,
         logical_dtype=var_base.dtype,
-        row_offsets=var_base.row_offsets,
         act_per_tensor_scale=act_scale,
     )
     var_meta = var_t.to("meta")
@@ -848,51 +832,18 @@ def test_col_slice_plan_int8_meta_and_cpu() -> None:
     assert int8_zero.to("meta").col_slice_plan(16, 48).slots["qdata"] == SlotSpan(0, (0, 32))
 
 
-def test_col_slice_plan_trellis_uniform_meta_and_cpu() -> None:
-    act_scale = torch.tensor(0.25, dtype=torch.float32)
-    uniform_base = _make_trellis_uniform()
-    uniform_t = ConvRotTrellisTensor.from_quantized(
-        uniform_base.bitstreams,
-        uniform_base.block_scales,
-        uniform_base.scale,
-        block_size=uniform_base.block_size,
-        group_size=uniform_base.group_size,
-        logical_dtype=uniform_base.dtype,
-        act_per_tensor_scale=act_scale,
-    )
-    for start, end in ((0, 0), (16, 16), (64, 64), (0, 32), (16, 48), (0, 64)):
-        plan = uniform_t.to("meta").col_slice_plan(start, end)
-        assert plan == uniform_t.col_slice_plan(start, end)
-        assert plan.slots["scale"] is None
-        assert plan.slots["act_per_tensor_scale"] is None
-        if start == end or (start == 0 and end == 64):
-            assert isinstance(plan.slots["bitstreams"], SlotSpan)
-            assert isinstance(plan.slots["block_scales"], SlotSpan)
-        else:
-            assert isinstance(plan.slots["bitstreams"], StridedSlotSpan)
-            assert isinstance(plan.slots["block_scales"], StridedSlotSpan)
-        sliced = _apply_col_slice_plan(uniform_t, plan)
-        assert sliced.shape == (8, end - start)
-        assert sliced.scale is uniform_t.scale
-        assert sliced.act_per_tensor_scale is act_scale
-        if end > start:
-            expected = shard_quantized_weight(uniform_t, dim=1, start=start, length=end - start)
-            torch.testing.assert_close(sliced.dequantize(), expected.dequantize(), rtol=0, atol=0)
-
-
 def test_col_slice_plan_trellis_variable_row_meta_and_cpu() -> None:
     act_scale = torch.tensor(0.25, dtype=torch.float32)
     var_base = _make_trellis_variable_row()
-    assert var_base.row_offsets is not None
-    padded_bits = torch.cat([var_base.bitstreams, torch.zeros(19, dtype=torch.uint8)])
+    padded_bits = torch.cat([var_base.bitstreams, torch.zeros(20, dtype=torch.uint8)])
     var_t = ConvRotTrellisTensor.from_quantized(
         padded_bits,
         var_base.block_scales,
         var_base.scale,
+        var_base.row_offsets,
         block_size=var_base.block_size,
         group_size=var_base.group_size,
         logical_dtype=var_base.dtype,
-        row_offsets=var_base.row_offsets,
         act_per_tensor_scale=act_scale,
     )
     var_meta = var_t.to("meta")
@@ -923,9 +874,9 @@ def test_col_slice_plan_trellis_variable_row_meta_and_cpu() -> None:
         torch.randint(0, 256, (8 * 4 * 12,), dtype=torch.uint8),
         var_base.block_scales,
         var_base.scale,
+        uni_offsets,
         block_size=16,
         group_size=16,
-        row_offsets=uni_offsets,
     )
     uni_plan = uni_var.to("meta").col_slice_plan(16, 48, cpu_slots={"row_offsets": uni_offsets})
     assert uni_plan.slots["bitstreams"] == StridedSlotSpan(
@@ -944,9 +895,9 @@ def test_col_slice_plan_trellis_variable_row_meta_and_cpu() -> None:
         var_base.bitstreams,
         var_base.block_scales,
         var_base.scale,
+        shifted_offsets,
         block_size=16,
         group_size=16,
-        row_offsets=shifted_offsets,
     )
     shifted_plan = shifted_var.to("meta").col_slice_plan(
         16, 48, cpu_slots={"row_offsets": shifted_offsets}
@@ -958,7 +909,6 @@ def test_col_slice_plan_trellis_variable_row_meta_and_cpu() -> None:
         atol=0,
     )
     one_var = shard_quantized_weight(var_base, dim=0, start=0, length=1)
-    assert one_var.row_offsets is not None
     one_var_plan = one_var.to("meta").col_slice_plan(
         16, 48, cpu_slots={"row_offsets": one_var.row_offsets}
     )
@@ -1000,17 +950,19 @@ def test_col_slice_plan_rejects_unsupported_formats_alignment_and_bounds() -> No
         int8_meta.col_slice_plan(0, 24)
 
     # Trellis block_size alignment (block_size=32 > group_size=16).
+    b32_offsets = torch.arange(5, dtype=torch.int32) * 16
     trellis_b32 = ConvRotTrellisTensor.from_quantized(
-        torch.randint(0, 256, (4, 4, 16), dtype=torch.uint8),
+        torch.randint(0, 256, (4 * 4 * 16,), dtype=torch.uint8),
         torch.full((4, 4), 0x80, dtype=torch.uint8),
         torch.ones((4, 1), dtype=torch.float32) * 0.05,
+        b32_offsets,
         block_size=32,
         group_size=16,
     )
     with pytest.raises(ValueError, match="block_size 32"):
-        trellis_b32.to("meta").col_slice_plan(16, 48)
+        trellis_b32.to("meta").col_slice_plan(16, 48, cpu_slots={"row_offsets": b32_offsets})
     with pytest.raises(ValueError, match="block_size 32"):
-        trellis_b32.to("meta").col_slice_plan(0, 48)
+        trellis_b32.to("meta").col_slice_plan(0, 48, cpu_slots={"row_offsets": b32_offsets})
 
     # Variable-row Trellis on meta requires cpu_slots={"row_offsets": ...}.
     var_meta = _make_trellis_variable_row().to("meta")
@@ -1022,7 +974,7 @@ def _build_cuda_trellis(
     seed: int,
     act_val: float,
     *,
-    variable_rows: bool,
+    widths: tuple[int, ...],
     with_act_scale: bool,
 ) -> ConvRotTrellisTensor:
     gen = torch.Generator().manual_seed(seed)
@@ -1030,28 +982,24 @@ def _build_cuda_trellis(
     block_scales = torch.randint(0x68, 0x98, (rows, blocks), dtype=torch.uint8, generator=gen)
     scale = torch.rand((rows, 1), generator=gen) * 0.05 + 0.01
     act_scale = torch.tensor(act_val, dtype=torch.float32) if with_act_scale else None
-    if variable_rows:
-        widths = torch.tensor([[4, 8, 12, 8][i % 4] for i in range(rows)], dtype=torch.int32)
-        row_offsets = torch.zeros((rows + 1,), dtype=torch.int32)
-        row_offsets[1:] = widths.cumsum(dim=0)
-        bitstreams = torch.randint(
-            0,
-            256,
-            (int(row_offsets[-1].item()) * blocks,),
-            dtype=torch.uint8,
-            generator=gen,
-        )
-    else:
-        row_offsets = None
-        bitstreams = torch.randint(0, 256, (rows, blocks, 12), dtype=torch.uint8, generator=gen)
+    widths_t = torch.tensor([widths[i % len(widths)] for i in range(rows)], dtype=torch.int32)
+    row_offsets = torch.zeros((rows + 1,), dtype=torch.int32)
+    row_offsets[1:] = widths_t.cumsum(dim=0)
+    bitstreams = torch.randint(
+        0,
+        256,
+        (int(row_offsets[-1].item()) * blocks,),
+        dtype=torch.uint8,
+        generator=gen,
+    )
     return ConvRotTrellisTensor.from_quantized(
         bitstreams,
         block_scales,
         scale,
+        row_offsets,
         block_size=block_size,
         group_size=group_size,
         logical_dtype=torch.bfloat16,
-        row_offsets=row_offsets,
         act_per_tensor_scale=act_scale,
     ).to("cuda")
 
@@ -1083,18 +1031,14 @@ def _assert_trellis_transcode_rejections(
 
 @pytest.mark.gpu
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA or ROCm GPU")
-@pytest.mark.parametrize("variable_rows", [False, True])
+@pytest.mark.parametrize("widths", [(12,), (4, 8, 12, 8)])
 @pytest.mark.parametrize("with_act_scale", [False, True])
 def test_trellis_transcode_into_cuda_parity_act_scale_and_stream_lifetime(
-    variable_rows: bool,
+    widths: tuple[int, ...],
     with_act_scale: bool,
 ) -> None:
-    src1 = _build_cuda_trellis(
-        301, 0.25, variable_rows=variable_rows, with_act_scale=with_act_scale
-    )
-    src2 = _build_cuda_trellis(
-        302, 0.75, variable_rows=variable_rows, with_act_scale=with_act_scale
-    )
+    src1 = _build_cuda_trellis(301, 0.25, widths=widths, with_act_scale=with_act_scale)
+    src2 = _build_cuda_trellis(302, 0.75, widths=widths, with_act_scale=with_act_scale)
 
     # Direct F.linear stays allowed on ConvRotTrellisTensor even when act_per_tensor_scale is set.
     x = torch.randn(3, src1.shape[1], device="cuda", dtype=src1.dtype)
@@ -1111,9 +1055,7 @@ def test_trellis_transcode_into_cuda_parity_act_scale_and_stream_lifetime(
 
     stream = torch.cuda.Stream()
     with torch.cuda.stream(stream):
-        scratch = _build_cuda_trellis(
-            301, 0.25, variable_rows=variable_rows, with_act_scale=with_act_scale
-        )
+        scratch = _build_cuda_trellis(301, 0.25, widths=widths, with_act_scale=with_act_scale)
         scratch_ref = weakref.ref(scratch.bitstreams)
         scratch.transcode_into(target)
         del scratch

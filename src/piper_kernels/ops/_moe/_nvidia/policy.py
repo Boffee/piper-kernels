@@ -79,8 +79,6 @@ def select_trellis_w8a8_gemv_schedule(
     out_features: int,
     in_features: int,
     block_size: int,
-    bytes_per_block: int,
-    variable_rows: bool,
 ) -> NvidiaMoeW8A8GemvSchedule | None:
     """Select the fused SM80+ zero-SMEM Gluon ``dp4a`` W8A8 MoE GEMV schedule when eligible."""
     if (
@@ -90,15 +88,13 @@ def select_trellis_w8a8_gemv_schedule(
         or in_features <= 0
         or block_size not in _SM12X_W8A8_GEMV_BLOCK_SIZES
         or in_features % block_size != 0
-        or (not variable_rows and (bytes_per_block <= 0 or bytes_per_block % 4 != 0))
     ):
         return None
-    if variable_rows:
-        blocks_per_row = in_features // block_size
-        _, max_width = stored_bytes_bounds(block_size)
-        # Keep per-slot row_offsets (int32) and per-slot word offsets (< 2^31 words) in bounds.
-        if out_features * max_width >= 2**31 or out_features * blocks_per_row * max_width >= 2**33:
-            return None
+    blocks_per_row = in_features // block_size
+    _, max_width = stored_bytes_bounds(block_size)
+    # Keep per-slot row_offsets (int32) and per-slot word offsets (< 2^31 words) in bounds.
+    if out_features * max_width >= 2**31 or out_features * blocks_per_row * max_width >= 2**33:
+        return None
     is_consumer_sm8x = target.is_cuda_capability(8) and not target.is_cuda_capability(8, 0)
     if not batched:
         block_m = 1
@@ -112,19 +108,16 @@ def select_trellis_w8a8_gemv_schedule(
             if num_pairs < max(1, expected_slots)
             else TRELLIS_GEMV_BATCH_BLOCK_M
         )
-        # Single-warp sparse variable-row bs=256 CTAs unlock the zero-SMEM 2-stage whole-block
-        # pipeline (wpb <= 32) on SM80/SM90/SM12x while keeping dense bm=4 and uniform at 4 warps.
+        # Single-warp sparse bs=256 CTAs unlock the zero-SMEM 2-stage whole-block pipeline
+        # (wpb <= 32) on SM80/SM90/SM12x while keeping dense bm=4 at 4 warps.
         use_single_warp_batched = (
             not is_consumer_sm8x
-            and variable_rows
             and block_size == 256
             and block_m == TRELLIS_GEMV_GFX120X_SPARSE_BLOCK_M
         )
         num_warps = 1 if use_single_warp_batched else 4
         rows_per_warp = 4
-    maxnreg = (
-        96 if (target.is_sm12x and num_warps == 1 and variable_rows and block_size == 256) else None
-    )
+    maxnreg = 96 if (target.is_sm12x and num_warps == 1 and block_size == 256) else None
     return NvidiaMoeW8A8GemvSchedule(
         block_m=block_m,
         block_k=_SM12X_W8A8_GEMV_BLOCK_K,
@@ -186,7 +179,7 @@ def _resolve_nvidia_gluon_w8a8_tier(
     )
 
 
-def select_trellis_gluon_w8a8_schedule(  # noqa: PLR0913 - mirrors MoE prefill eligibility inputs
+def select_trellis_gluon_w8a8_schedule(
     target: AcceleratorTarget,
     *,
     chunk_rows: int,
@@ -196,10 +189,7 @@ def select_trellis_gluon_w8a8_schedule(  # noqa: PLR0913 - mirrors MoE prefill e
     out_features: int,
     in_features: int,
     block_size: int,
-    bytes_per_block: int,
-    variable_rows: bool,
     bucket_block_m: int | None = None,
-    stream_bytes: int | None = None,
 ) -> NvidiaMoeGluonW8A8Schedule | None:
     """Select the fused SM80+ Gluon SMEM W8A8 ``mma_v2`` MoE schedule when eligible."""
     num_pairs = chunk_rows * top_k
@@ -217,20 +207,8 @@ def select_trellis_gluon_w8a8_schedule(  # noqa: PLR0913 - mirrors MoE prefill e
     ):
         return None
     blocks_per_row = in_features // block_size
-    if variable_rows:
-        min_stored, max_stored = stored_bytes_bounds(block_size)
-        min_bytes = out_features * blocks_per_row * min_stored
-        if (
-            out_features * max_stored >= 2**31
-            or (stream_bytes is not None and (stream_bytes < min_bytes or stream_bytes >= 2**33))
-            or (stream_bytes is None and out_features * blocks_per_row * max_stored >= 2**33)
-        ):
-            return None
-    elif (
-        bytes_per_block <= 0
-        or bytes_per_block % 4 != 0
-        or out_features * blocks_per_row * bytes_per_block >= 2**31
-    ):
+    _, max_stored = stored_bytes_bounds(block_size)
+    if out_features * max_stored >= 2**31 or out_features * blocks_per_row * max_stored >= 2**33:
         return None
     eff_slots = min(num_slots, active_slots_hint) if active_slots_hint > 0 else num_slots
     avg_m = cdiv(num_pairs, max(1, eff_slots))
@@ -255,14 +233,8 @@ def select_trellis_gluon_prefill_pair(  # noqa: PLR0913 - pairs up/down prefill 
     gate_up_out: int,
     up_block_size: int,
     down_block_size: int,
-    up_bytes_per_block: int,
-    down_bytes_per_block: int,
-    up_variable_rows: bool,
-    down_variable_rows: bool,
     up_eligible: bool = True,
     down_eligible: bool = True,
-    up_stream_bytes: int | None = None,
-    down_stream_bytes: int | None = None,
 ) -> NvidiaMoeGluonPrefillPlan:
     """Resolve aligned SM80+ Gluon W8A8 schedules and bucket tile height for one prefill chunk."""
     up_gluon = (
@@ -275,9 +247,6 @@ def select_trellis_gluon_prefill_pair(  # noqa: PLR0913 - pairs up/down prefill 
             out_features=gate_up_out,
             in_features=hidden_size,
             block_size=up_block_size,
-            bytes_per_block=up_bytes_per_block,
-            variable_rows=up_variable_rows,
-            stream_bytes=up_stream_bytes,
         )
         if up_eligible
         else None
@@ -292,9 +261,6 @@ def select_trellis_gluon_prefill_pair(  # noqa: PLR0913 - pairs up/down prefill 
             out_features=hidden_size,
             in_features=intermediate_size,
             block_size=down_block_size,
-            bytes_per_block=down_bytes_per_block,
-            variable_rows=down_variable_rows,
-            stream_bytes=down_stream_bytes,
         )
         if down_eligible
         else None
@@ -315,10 +281,7 @@ def select_trellis_gluon_prefill_pair(  # noqa: PLR0913 - pairs up/down prefill 
             out_features=gate_up_out,
             in_features=hidden_size,
             block_size=up_block_size,
-            bytes_per_block=up_bytes_per_block,
-            variable_rows=up_variable_rows,
             bucket_block_m=fallback_block_m,
-            stream_bytes=up_stream_bytes,
         )
         if up_gluon is not None
         else None
@@ -333,10 +296,7 @@ def select_trellis_gluon_prefill_pair(  # noqa: PLR0913 - pairs up/down prefill 
             out_features=hidden_size,
             in_features=intermediate_size,
             block_size=down_block_size,
-            bytes_per_block=down_bytes_per_block,
-            variable_rows=down_variable_rows,
             bucket_block_m=fallback_block_m,
-            stream_bytes=down_stream_bytes,
         )
         if dn_gluon is not None
         else None

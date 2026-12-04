@@ -305,17 +305,20 @@ class TrellisStorage:
     """The stored tensors of one Trellis v4 coded ConvRot INT8 linear weight.
 
     For a logical ``[out, in]`` weight cut into blocks of ``T = block_size``
-    weights, ``bitstreams`` is uint8 ``[out, in / T, bytes]`` (guard-free,
+    weights, ``bitstreams`` is 1-D uint8 ``[total_bytes]`` (guard-free,
     4-byte-aligned), ``block_scales`` is uint8 ``[out, in / T]`` (fixed-point
-    6-bit scale ``m_b = code & 63``), and ``scale`` is the float32 row scale
-    ``[out, 1]``. Wrap them with ``ConvRotTrellisTensor`` (for direct execution
-    or transcoding into ``ConvRotInt8Tensor`` via ``empty_active`` /
-    ``transcode_into``); the package README specifies the format.
+    6-bit scale ``m_b = code & 63``), ``scale`` is the float32 row scale
+    ``[out, 1]``, and ``row_offsets`` is 1-D int32 ``[out + 1]`` giving each
+    row's cumulative 4-byte-aligned per-block byte offset. Wrap them with
+    ``ConvRotTrellisTensor`` (for direct execution or transcoding into
+    ``ConvRotInt8Tensor`` via ``empty_active`` / ``transcode_into``); the
+    package README specifies the format.
     """
 
     bitstreams: torch.Tensor
     block_scales: torch.Tensor
     scale: torch.Tensor
+    row_offsets: torch.Tensor
     block_size: int
 
     @classmethod
@@ -392,8 +395,13 @@ class TrellisStorage:
 
             from ._encoder import encode_matrix  # noqa: PLC0415 - keep encoder kernels lazy
 
-            bitstreams, block_scales, scale = encode_matrix(rotated, layout, feedback=feedback)
-        return cls(bitstreams, block_scales, scale, layout.block_size)
+            bitstreams_3d, block_scales, scale = encode_matrix(rotated, layout, feedback=feedback)
+            bitstreams = bitstreams_3d.reshape(-1)
+            row_offsets = (
+                torch.arange(source.shape[0] + 1, dtype=torch.int32, device=source.device)
+                * layout.bytes_per_block
+            )
+        return cls(bitstreams, block_scales, scale, row_offsets, layout.block_size)
 
 
 __all__ = ["TrellisHessian", "TrellisStorage"]

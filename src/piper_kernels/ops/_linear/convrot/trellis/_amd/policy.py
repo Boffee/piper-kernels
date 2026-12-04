@@ -47,15 +47,14 @@ class Rdna4Int8GemvSchedule:
 
 def _int8_gemv_max_rows(
     *,
-    variable_rows: bool,
     out_features: int,
     in_features: int,
     block_size: int,
 ) -> int:
     """Resolve the RDNA4 INT8 GEMV vs Gluon W8A8 batch-size boundary."""
     # Variable-rate N >= K projections (up/gate/qkv/o) win on Gluon's CTA-level 3-tier
-    # WMMA path starting at M = 5; uniform and deep-K (N < K) projections win on GEMV up to M = 8.
-    if variable_rows and block_size % 64 == 0 and out_features >= in_features:
+    # WMMA path starting at M = 5; deep-K (N < K) projections win on GEMV up to M = 8.
+    if block_size % 64 == 0 and out_features >= in_features:
         return 4
     return RDNA4_INT8_GEMV_MAX_ROWS
 
@@ -68,14 +67,11 @@ def select_int8_gemv_schedule(
     out_features: int,
     in_features: int,
     block_size: int,
-    bytes_per_block: int,
     input_dtype: torch.dtype,
-    variable_rows: bool,
     stream_bytes: int | None = None,
 ) -> Rdna4Int8GemvSchedule | None:
     """Select the fused RDNA4 INT8 ``v_dot4_i32_i8`` W8A8 GEMV schedule when eligible."""
     max_rows = _int8_gemv_max_rows(
-        variable_rows=variable_rows,
         out_features=out_features,
         in_features=in_features,
         block_size=block_size,
@@ -91,7 +87,6 @@ def select_int8_gemv_schedule(
         or block_size > MAX_BLOCK_SIZE
         or block_size % 4 != 0
         or in_features % block_size != 0
-        or (not variable_rows and (bytes_per_block <= 0 or bytes_per_block % 4 != 0))
         or rows * (in_features // 4) >= 2**31
         or rows * out_features >= 2**31
     ):
@@ -102,14 +97,14 @@ def select_int8_gemv_schedule(
             return None
         weight_bytes = stream_bytes
     else:
-        effective_bytes = ((4 * block_size + 31) // 32) * 4 if variable_rows else bytes_per_block
+        effective_bytes = ((4 * block_size + 31) // 32) * 4
         weight_bytes = out_features * blocks_per_row * effective_bytes
         if weight_bytes < 4 or (weight_bytes >> 2) >= 2**31:
             return None
 
     block_m = 1 if rows == 1 else (2 if rows == 2 else (4 if rows <= 4 else 8))
     # Variable-rate rows run block_n=1 for zero-divergence scalar outer tier dispatch.
-    block_n = 1 if variable_rows else (2 if out_features >= 2 else 1)
+    block_n = 1
     num_warps = 1
     unroll_k = 2
     split_k = select_generic_split_k(
@@ -181,14 +176,11 @@ def select_gluon_w8a8_schedule(
     out_features: int,
     in_features: int,
     block_size: int,
-    bytes_per_block: int,
-    variable_rows: bool,
     num_sms: int = 32,
     stream_bytes: int | None = None,
 ) -> Rdna4GluonW8A8Schedule | None:
     """Select the fused RDNA4 Gluon LDS W8A8 WMMA schedule when eligible."""
     gemv_max_rows = _int8_gemv_max_rows(
-        variable_rows=variable_rows,
         out_features=out_features,
         in_features=in_features,
         block_size=block_size,
@@ -207,20 +199,15 @@ def select_gluon_w8a8_schedule(
     ):
         return None
     blocks_per_row = in_features // block_size
-    if variable_rows:
-        min_stored, _ = stored_bytes_bounds(block_size)
-        min_bytes = out_features * blocks_per_row * min_stored
-        if stream_bytes is not None:
-            if stream_bytes < min_bytes or stream_bytes % 4 != 0 or stream_bytes >= 2**31:
-                return None
-            weight_bytes = stream_bytes
-        else:
-            effective_bytes = ((4 * block_size + 31) // 32) * 4
-            weight_bytes = out_features * blocks_per_row * effective_bytes
-    else:
-        if bytes_per_block <= 0 or bytes_per_block % 4 != 0:
+    min_stored, _ = stored_bytes_bounds(block_size)
+    min_bytes = out_features * blocks_per_row * min_stored
+    if stream_bytes is not None:
+        if stream_bytes < min_bytes or stream_bytes % 4 != 0 or stream_bytes >= 2**31:
             return None
-        weight_bytes = out_features * blocks_per_row * bytes_per_block
+        weight_bytes = stream_bytes
+    else:
+        effective_bytes = ((4 * block_size + 31) // 32) * 4
+        weight_bytes = out_features * blocks_per_row * effective_bytes
     if weight_bytes >= 2**31:
         return None
 

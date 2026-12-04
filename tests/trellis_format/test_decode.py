@@ -10,6 +10,18 @@ from trellis_format._vectors import RESEARCH_VECTORS, ResearchVector
 _gpu = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA or ROCm")
 
 
+def _decode_variable_rows_out(
+    bitstreams: torch.Tensor,
+    block_scales: torch.Tensor,
+    row_offsets: torch.Tensor,
+    block_size: int,
+    out: torch.Tensor,
+) -> None:
+    from piper_kernels.weights.trellis._triton import decode_variable_rows_int8_out  # noqa: PLC0415
+
+    decode_variable_rows_int8_out(bitstreams, block_scales, row_offsets, block_size, out)
+
+
 def _vector_tensors(
     vector: ResearchVector,
 ) -> tuple[TrellisLayout, torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -42,12 +54,17 @@ def test_reference_matches_research_encodings(vector: ResearchVector) -> None:
 @_gpu
 @pytest.mark.parametrize("vector", RESEARCH_VECTORS, ids=lambda v: f"{v.block_size}x{v.block_bits}")
 def test_triton_matches_research_encodings(vector: ResearchVector) -> None:
-    from piper_kernels.weights.trellis._triton import decode_int8_out  # noqa: PLC0415
-
     layout, bitstreams, scales, expected = _vector_tensors(vector)
+    row_offsets = torch.tensor([0, layout.bytes_per_block], dtype=torch.int32, device="cuda")
     values = torch.empty(1, layout.block_size, dtype=torch.int8, device="cuda")
 
-    decode_int8_out(bitstreams.cuda(), scales.cuda(), layout, values)
+    _decode_variable_rows_out(
+        bitstreams.reshape(-1).cuda(),
+        scales.unsqueeze(1).cuda(),
+        row_offsets,
+        layout.block_size,
+        values,
+    )
 
     assert torch.equal(values.cpu(), expected)
 
@@ -76,12 +93,19 @@ def test_triton_matches_research_encodings(vector: ResearchVector) -> None:
 def test_triton_matches_reference_on_arbitrary_streams(
     layout: TrellisLayout, num_blocks: int
 ) -> None:
-    from piper_kernels.weights.trellis._triton import decode_int8_out  # noqa: PLC0415
-
     bitstreams, scales = _random_storage(layout, num_blocks, seed=layout.block_bits)
+    row_offsets = (
+        torch.arange(num_blocks + 1, dtype=torch.int32, device="cuda") * layout.bytes_per_block
+    )
     values = torch.empty(num_blocks, layout.block_size, dtype=torch.int8, device="cuda")
 
-    decode_int8_out(bitstreams.cuda(), scales.cuda(), layout, values)
+    _decode_variable_rows_out(
+        bitstreams.reshape(-1).cuda(),
+        scales.unsqueeze(1).cuda(),
+        row_offsets,
+        layout.block_size,
+        values,
+    )
 
     assert torch.equal(values.cpu(), trellis_reference.decode_reference(bitstreams, scales, layout))
 
@@ -89,14 +113,19 @@ def test_triton_matches_reference_on_arbitrary_streams(
 @pytest.mark.gpu
 @_gpu
 def test_triton_all_256_scale_codes_match_reference() -> None:
-    from piper_kernels.weights.trellis._triton import decode_int8_out  # noqa: PLC0415
-
     layout = TrellisLayout(256, 1120)
     bitstreams, _ = _random_storage(layout, 256, seed=99)
     scales = torch.arange(256, dtype=torch.uint8)
+    row_offsets = torch.arange(257, dtype=torch.int32, device="cuda") * layout.bytes_per_block
     values = torch.empty(256, layout.block_size, dtype=torch.int8, device="cuda")
 
-    decode_int8_out(bitstreams.cuda(), scales.cuda(), layout, values)
+    _decode_variable_rows_out(
+        bitstreams.reshape(-1).cuda(),
+        scales.unsqueeze(1).cuda(),
+        row_offsets,
+        layout.block_size,
+        values,
+    )
     expected = trellis_reference.decode_reference(bitstreams, scales, layout)
 
     assert torch.equal(values.cpu(), expected)
@@ -174,14 +203,12 @@ def _random_variable_storage(
 def test_triton_variable_rows_matches_reference(
     block_size: int, widths: list[int], blocks_per_row: int
 ) -> None:
-    from piper_kernels.weights.trellis._triton import decode_variable_rows_int8_out  # noqa: PLC0415
-
     bitstreams, scales, row_offsets = _random_variable_storage(
         block_size, widths, blocks_per_row, seed=block_size + len(widths)
     )
     values = torch.empty(len(widths), blocks_per_row * block_size, dtype=torch.int8, device="cuda")
 
-    decode_variable_rows_int8_out(
+    _decode_variable_rows_out(
         bitstreams.cuda(),
         scales.cuda(),
         row_offsets.cuda(),
@@ -251,21 +278,31 @@ def test_variable_rows_reference_handles_strided_and_rejects_bad_shapes() -> Non
 @_gpu
 @pytest.mark.parametrize(
     ("block_size", "width", "num_bytes"),
-    [(16, 4, 0), (16, 4, 1), (64, 24, 4)],
-    ids=["bs16-0B", "bs16-1B", "bs64-4B"],
+    [(16, 4, 0), (64, 24, 4), (64, 24, 8)],
+    ids=["bs16-0B", "bs64-4B", "bs64-8B"],
 )
 def test_triton_variable_rows_bounds_clamp_handles_truncated_bitstreams(
     block_size: int, width: int, num_bytes: int
 ) -> None:
-    from piper_kernels.weights.trellis._triton import decode_variable_rows_int8_out  # noqa: PLC0415
-
     bitstreams = torch.arange(1, 1 + num_bytes, dtype=torch.uint8, device="cuda")
     scales = torch.full((1, 1), 0x30, dtype=torch.uint8, device="cuda")
     row_offsets = torch.tensor([0, width], dtype=torch.int32, device="cuda")
     values = torch.empty(1, block_size, dtype=torch.int8, device="cuda")
 
-    decode_variable_rows_int8_out(bitstreams, scales, row_offsets, block_size, values)
+    _decode_variable_rows_out(bitstreams, scales, row_offsets, block_size, values)
     expected = trellis_reference.decode_variable_rows_reference(
         bitstreams.cpu(), scales.cpu(), row_offsets.cpu(), block_size
     )
     assert torch.equal(values.cpu(), expected)
+
+
+@pytest.mark.gpu
+@_gpu
+def test_triton_variable_rows_rejects_unaligned_bitstreams() -> None:
+    raw = torch.zeros(16, dtype=torch.uint8, device="cuda")
+    scales = torch.full((1, 1), 0x30, dtype=torch.uint8, device="cuda")
+    row_offsets = torch.tensor([0, 4], dtype=torch.int32, device="cuda")
+    values = torch.empty(1, 16, dtype=torch.int8, device="cuda")
+
+    with pytest.raises(ValueError, match="4-byte-aligned"):
+        _decode_variable_rows_out(raw[1:5], scales, row_offsets, 16, values)

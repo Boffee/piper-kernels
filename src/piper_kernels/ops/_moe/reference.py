@@ -17,11 +17,7 @@ from piper_kernels._input_activations import apply_input_activation
 from piper_kernels._validation import validate_positive_finite_float
 from piper_kernels.ops._linear.convrot.int8 import reference as int8_ref
 from piper_kernels.weights._convrot._rotation import rotate_groups
-from piper_kernels.weights.trellis._layout import TrellisLayout
-from piper_kernels.weights.trellis._reference import (
-    decode_reference,
-    decode_variable_rows_reference,
-)
+from piper_kernels.weights.trellis._reference import decode_variable_rows_reference
 
 type MoEActivation = Literal["gelu_tanh", "swiglu", "swiglu_clamped"]
 
@@ -147,27 +143,16 @@ def _prepare_trellis_reference_rows(
 def _decode_trellis_slot(
     qdata: torch.Tensor,
     block_scales: torch.Tensor,
-    row_offsets: torch.Tensor | None,
-    slot_offsets: torch.Tensor | None,
+    row_offsets: torch.Tensor,
+    slot_offsets: torch.Tensor,
     safe_slot_1d: torch.Tensor,
     block_size: int,
 ) -> torch.Tensor:
     slot_block_scales = torch.index_select(block_scales, 0, safe_slot_1d).squeeze(0)
-    if row_offsets is None:
-        layout = TrellisLayout.from_storage(block_size, qdata.shape[3])
-        slot_qdata = torch.index_select(qdata, 0, safe_slot_1d).squeeze(0)
-        return decode_reference(slot_qdata, slot_block_scales, layout).reshape(
-            slot_block_scales.shape[0], -1
-        )
     slot_row_offsets = torch.index_select(row_offsets, 0, safe_slot_1d).squeeze(0)
-    if slot_offsets is None:
-        stream = torch.index_select(qdata, 0, safe_slot_1d).squeeze(0)
-        base_offset = None
-    else:
-        stream = qdata
-        base_offset = torch.index_select(slot_offsets, 0, safe_slot_1d).squeeze(0)
+    base_offset = torch.index_select(slot_offsets, 0, safe_slot_1d).squeeze(0)
     return decode_variable_rows_reference(
-        stream,
+        qdata,
         slot_block_scales,
         slot_row_offsets,
         block_size,
@@ -204,6 +189,10 @@ def _make_slot_evaluator(
         assert down_block_scales is not None
         assert gate_up_scale is not None
         assert down_scale is not None
+        assert gate_up_row_offsets is not None
+        assert down_row_offsets is not None
+        assert gate_up_slot_offsets is not None
+        assert down_slot_offsets is not None
         if prepared_data is not None and prepared_scale is not None:
             active_2d = (
                 prepared_data.reshape(rows, hidden_size).float()

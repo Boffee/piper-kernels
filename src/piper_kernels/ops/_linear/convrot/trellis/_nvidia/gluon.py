@@ -23,7 +23,6 @@ from piper_kernels._triton.primitives import (
     default_triton_compile,
 )
 from piper_kernels._triton.runtime import device_context
-from piper_kernels.weights.trellis._layout import TrellisLayout
 from piper_kernels.weights.trellis._nvidia.gluon_w8a8 import gluon_w8a8_tile_matmul
 
 from .._policy import GluonW8A8Launch
@@ -45,9 +44,6 @@ def _mma_k_for_schedule(schedule: NvidiaGluonW8A8Schedule) -> int:
         "n",
         "blocks_per_row",
         "bitstreams_bytes",
-        "bytes_per_block",
-        "step_bits",
-        "num_wide_steps",
         "split_k",
     ]
 )
@@ -64,9 +60,6 @@ def trellis_gluon_w8a8_kernel(
     n,
     blocks_per_row,
     bitstreams_bytes,
-    bytes_per_block,
-    step_bits,
-    num_wide_steps,
     split_k,
     block_m: gl.constexpr,
     block_n: gl.constexpr,
@@ -77,9 +70,8 @@ def trellis_gluon_w8a8_kernel(
     block_size: gl.constexpr,
     has_bias: gl.constexpr,
     is_splitk: gl.constexpr,
-    variable_rows: gl.constexpr = False,
 ):
-    """Decode uniform or variable-row Trellis v4 blocks via ``shfl.sync`` and run ``mma_v2``."""
+    """Decode variable-row Trellis v4 blocks via ``shfl.sync`` and run ``mma_v2``."""
     num_pid_m = (m + block_m - 1) // block_m
     num_pid_n = (n + block_n - 1) // block_n
     if is_splitk:
@@ -124,15 +116,9 @@ def trellis_gluon_w8a8_kernel(
         n,
         blocks_per_row,
         bitstreams_bytes,
-        bytes_per_block,
-        step_bits,
-        num_wide_steps,
         b_start,
         b_end,
         1,
-        0,
-        0,
-        0,
         block_m=block_m,
         block_n=block_n,
         block_k=block_k,
@@ -142,10 +128,7 @@ def trellis_gluon_w8a8_kernel(
         block_size=block_size,
         has_bias=has_bias,
         write_raw_int32=is_splitk,
-        variable_rows=variable_rows,
         gather_free=False,
-        has_tail_bytes=False,
-        has_align=False,
     )
 
 
@@ -189,7 +172,7 @@ def launch_w8a8(
     bitstreams: torch.Tensor,
     block_scales: torch.Tensor,
     scale: torch.Tensor,
-    row_offsets: torch.Tensor | None,
+    row_offsets: torch.Tensor,
     bias_arg: torch.Tensor,
     output: torch.Tensor,
     *,
@@ -202,8 +185,6 @@ def launch_w8a8(
         or bitstreams.data_ptr() % 4 != 0
         or bitstreams.numel() < 4
         or bitstreams.numel() % 4 != 0
-        or (not launch.variable_rows and launch.layout is None)
-        or (launch.variable_rows and row_offsets is None)
     ):
         return False
 
@@ -214,9 +195,6 @@ def launch_w8a8(
         if is_splitk
         else (launch.m_tiles * launch.n_tiles,)
     )
-    bytes_per_block = 0 if launch.layout is None else launch.layout.bytes_per_block
-    step_bits = 0 if launch.layout is None else launch.layout.step_bits
-    num_wide_steps = 0 if launch.layout is None else launch.layout.num_wide_steps
 
     with device_context(input_qdata.device):
         partial = (
@@ -234,16 +212,13 @@ def launch_w8a8(
             bitstreams,
             block_scales,
             scale,
-            row_offsets if launch.variable_rows else None,
+            row_offsets,
             bias_arg,
             partial if partial is not None else output,
             launch.m,
             launch.n,
             launch.blocks_per_row,
             bitstreams.numel(),
-            bytes_per_block,
-            step_bits,
-            num_wide_steps,
             schedule.split_k,
             block_m=schedule.block_m,
             block_n=schedule.block_n,
@@ -254,7 +229,6 @@ def launch_w8a8(
             block_size=launch.block_size,
             has_bias=False if is_splitk else launch.has_bias,
             is_splitk=is_splitk,
-            variable_rows=launch.variable_rows,
             num_warps=schedule.num_warps,
         )
         if partial is not None:
@@ -279,14 +253,11 @@ def compile_gluon_w8a8(
     *,
     schedule: NvidiaGluonW8A8Schedule,
     block_size: int,
-    layout: TrellisLayout,
     input_dtype: torch.dtype,
     bias_dtype: torch.dtype | None,
-    variable_rows: bool = False,
     compile_fn: TritonCompileFn = default_triton_compile,
 ) -> dict[str, triton.compiler.CompiledKernel]:
     """Compile the SM80+ Gluon W8A8 kernel (and Split-K reducer if used) offline."""
-    del layout
     out_ty = TRITON_FLOAT_POINTER_TYPES[input_dtype]
     bias_ty = out_ty if bias_dtype is None else TRITON_FLOAT_POINTER_TYPES[bias_dtype]
     is_splitk = schedule.split_k > 1
@@ -298,20 +269,16 @@ def compile_gluon_w8a8(
         "bs_ptr": "*u8",
         "b_scale_ptr": "*u8",
         "r_scale_ptr": "*fp32",
-        **({"row_offsets_ptr": "*i32"} if variable_rows else {}),
+        "row_offsets_ptr": "*i32",
         "bias_ptr": bias_ty,
         "out_ptr": "*i32" if is_splitk else out_ty,
         "m": "i32",
         "n": "i32",
         "blocks_per_row": "i32",
         "bitstreams_bytes": "i64",
-        "bytes_per_block": "i32",
-        "step_bits": "i32",
-        "num_wide_steps": "i32",
         "split_k": "i32",
     }
     constexprs: dict[str, object] = {
-        **({} if variable_rows else {"row_offsets_ptr": None}),
         "block_m": schedule.block_m,
         "block_n": schedule.block_n,
         "block_k": schedule.block_k,
@@ -321,7 +288,6 @@ def compile_gluon_w8a8(
         "block_size": block_size,
         "has_bias": False if is_splitk else has_bias,
         "is_splitk": is_splitk,
-        "variable_rows": variable_rows,
     }
     attrs = {
         (trellis_gluon_w8a8_kernel.arg_names.index(name),): [["tt.divisibility", 16]]

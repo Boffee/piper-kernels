@@ -14,39 +14,28 @@ from piper_kernels.weights import (
 )
 
 
-def _sample_trellis_weight(*, variable_rows: bool = False) -> ConvRotTrellisTensor:
-    generator = torch.Generator().manual_seed(41 if variable_rows else 40)
+def _sample_trellis_weight(*, widths: tuple[int, ...] = (12,)) -> ConvRotTrellisTensor:
+    generator = torch.Generator().manual_seed(41 if len(widths) > 1 else 40)
     rows, block_size, blocks_per_row, group_size = 8, 16, 4, 16
     block_scales = torch.randint(
         0x68, 0x98, (rows, blocks_per_row), dtype=torch.uint8, generator=generator
     )
     scale = torch.rand(rows, 1, generator=generator) * 0.05 + 1e-3
-    if variable_rows:
-        widths = torch.tensor([8, 12, 16, 12, 8, 12, 16, 12], dtype=torch.int32)
-        row_offsets = torch.zeros(rows + 1, dtype=torch.int32)
-        row_offsets[1:] = widths.cumsum(0)
-        bitstreams = torch.randint(
-            0,
-            256,
-            (blocks_per_row * int(row_offsets[-1].item()),),
-            dtype=torch.uint8,
-            generator=generator,
-        )
-        return ConvRotTrellisTensor.from_quantized(
-            bitstreams,
-            block_scales,
-            scale,
-            block_size=block_size,
-            group_size=group_size,
-            row_offsets=row_offsets,
-        )
+    widths_t = torch.tensor([widths[i % len(widths)] for i in range(rows)], dtype=torch.int32)
+    row_offsets = torch.zeros(rows + 1, dtype=torch.int32)
+    row_offsets[1:] = widths_t.cumsum(0)
     bitstreams = torch.randint(
-        0, 256, (rows, blocks_per_row, 12), dtype=torch.uint8, generator=generator
+        0,
+        256,
+        (blocks_per_row * int(row_offsets[-1].item()),),
+        dtype=torch.uint8,
+        generator=generator,
     )
     return ConvRotTrellisTensor.from_quantized(
         bitstreams,
         block_scales,
         scale,
+        row_offsets,
         block_size=block_size,
         group_size=group_size,
     )
@@ -69,9 +58,10 @@ def test_weight_cpu_storage_sharding_and_update_rejection() -> None:
     assert torch.isfinite(weight.dequantize()).all()
 
     trellis = ConvRotTrellisTensor.from_quantized(
-        torch.randint(0, 256, (8, 4, 12), dtype=torch.uint8),
+        torch.randint(0, 256, (8 * 4 * 12,), dtype=torch.uint8),
         torch.full((8, 4), 0x80, dtype=torch.uint8),
         torch.ones(8, 1, dtype=torch.float32) * 0.05,
+        torch.arange(9, dtype=torch.int32) * 12,
         block_size=16,
         group_size=16,
     )
@@ -92,10 +82,10 @@ def test_weight_cpu_storage_sharding_and_update_rejection() -> None:
 )
 def test_mmap_checkpoint_and_parameter_assignment_preserve_storage(tmp_path, weight_type):
     if weight_type == "convrot_trellis_uniform":
-        weight = _sample_trellis_weight(variable_rows=False)
+        weight = _sample_trellis_weight(widths=(12,))
         expected_type = ConvRotTrellisTensor
     elif weight_type == "convrot_trellis_variable":
-        weight = _sample_trellis_weight(variable_rows=True)
+        weight = _sample_trellis_weight(widths=(8, 12, 16, 12))
         expected_type = ConvRotTrellisTensor
     else:
         source = torch.randn(8, 64)

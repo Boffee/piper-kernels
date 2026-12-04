@@ -1462,10 +1462,10 @@ def _validate_weight_contract(
             weight.bitstreams,
             weight.block_scales,
             weight.scale,
+            weight.row_offsets,
             weight.block_size,
             weight.group_size,
             weight_dtype,
-            row_offsets=weight.row_offsets,
             act_per_tensor_scale=weight.act_per_tensor_scale,
             require_contiguous=True,
         )

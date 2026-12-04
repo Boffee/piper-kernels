@@ -56,14 +56,14 @@ def convrot_trellis_linear_prepared(
     if not isinstance(weight, ConvRotTrellisTensor):
         raise TypeError("Prepared ConvRot Trellis linear requires a ConvRotTrellisTensor weight")
     require_untransposed(weight, "linear")
-    out_features, in_features, _ = validate_trellis_storage(
+    out_features, in_features = validate_trellis_storage(
         weight.bitstreams,
         weight.block_scales,
         weight.scale,
+        weight.row_offsets,
         weight.block_size,
         weight.group_size,
         weight.dtype,
-        row_offsets=weight.row_offsets,
         act_per_tensor_scale=weight.act_per_tensor_scale,
         require_contiguous=True,
     )
@@ -130,14 +130,14 @@ def linear_dispatch(
     require_untransposed(weight, "linear")
     converted_input, converted_weight, bias = apply_linear_autocast(linear_input, weight, bias)
     assert isinstance(converted_weight, ConvRotTrellisTensor)
-    out_features, in_features, _ = validate_trellis_storage(
+    out_features, in_features = validate_trellis_storage(
         converted_weight.bitstreams,
         converted_weight.block_scales,
         converted_weight.scale,
+        converted_weight.row_offsets,
         converted_weight.block_size,
         converted_weight.group_size,
         converted_weight.dtype,
-        row_offsets=converted_weight.row_offsets,
         act_per_tensor_scale=converted_weight.act_per_tensor_scale,
         require_contiguous=True,
     )

@@ -47,7 +47,6 @@ def _trellis_weight(
     features=256,
     block_size=64,
     group_size=64,
-    variable_rows=False,
     widths=(16, 20, 24, 32, 40, 48),
     extra_tail_bytes=0,
     dtype=torch.bfloat16,
@@ -60,29 +59,22 @@ def _trellis_weight(
         0x68, 0x98, (rows, blocks_per_row), dtype=torch.uint8, generator=generator
     )
     scale = torch.rand(rows, 1, generator=generator) * 0.02 + 0.005
-    if variable_rows:
-        widths_t = torch.tensor(
-            [widths[idx % len(widths)] for idx in range(rows)],
-            dtype=torch.int32,
-        )
-        row_offsets = torch.zeros(rows + 1, dtype=torch.int32)
-        row_offsets[1:] = widths_t.cumsum(0)
-        total_bytes = blocks_per_row * int(row_offsets[-1].item()) + extra_tail_bytes
-        bitstreams = torch.randint(0, 256, (total_bytes,), dtype=torch.uint8, generator=generator)
-    else:
-        row_offsets = None
-        bytes_per_block = widths[0]
-        bitstreams = torch.randint(
-            0, 256, (rows, blocks_per_row, bytes_per_block), dtype=torch.uint8, generator=generator
-        )
+    widths_t = torch.tensor(
+        [widths[idx % len(widths)] for idx in range(rows)],
+        dtype=torch.int32,
+    )
+    row_offsets = torch.zeros(rows + 1, dtype=torch.int32)
+    row_offsets[1:] = widths_t.cumsum(0)
+    total_bytes = blocks_per_row * int(row_offsets[-1].item()) + extra_tail_bytes
+    bitstreams = torch.randint(0, 256, (total_bytes,), dtype=torch.uint8, generator=generator)
     weight = ConvRotTrellisTensor.from_quantized(
         bitstreams,
         block_scales,
         scale,
+        row_offsets,
         block_size=block_size,
         group_size=group_size,
         logical_dtype=dtype,
-        row_offsets=row_offsets,
     )
     return weight if device == "cpu" else weight.to(device)
 
@@ -232,21 +224,19 @@ def test_cuda_quantized_linear_composition(compiled, creation_device):
 
 
 @pytest.mark.parametrize(
-    ("variable_rows", "widths", "extra_tail_bytes"),
+    ("widths", "extra_tail_bytes"),
     [
-        (False, (28,), 0),
-        (True, (28,), 0),
-        (True, (16, 20, 24, 32, 40, 48), 0),
-        (True, (16, 20, 28, 48), 19),
+        ((28,), 0),
+        ((16, 20, 24, 32, 40, 48), 0),
+        ((16, 20, 28, 48), 20),
     ],
 )
-def test_trellis_sharding_preserves_full_weight_and_linear(variable_rows, widths, extra_tail_bytes):
+def test_trellis_sharding_preserves_full_weight_and_linear(widths, extra_tail_bytes):
     full = _trellis_weight(
         rows=18,
         features=256,
         block_size=64,
         group_size=64,
-        variable_rows=variable_rows,
         widths=widths,
         extra_tail_bytes=extra_tail_bytes,
     )
@@ -293,15 +283,14 @@ def test_trellis_sharding_preserves_full_weight_and_linear(variable_rows, widths
         torch.testing.assert_close(combined, expected_linear, rtol=1e-5, atol=2e-5)
 
 
-@pytest.mark.parametrize("variable_rows", [False, True])
-def test_trellis_full_extent_nested_and_lcm_alignment(variable_rows):
+@pytest.mark.parametrize("widths", [(112,), (56, 80, 112, 140, 168)])
+def test_trellis_full_extent_nested_and_lcm_alignment(widths):
     full = _trellis_weight(
         rows=12,
         features=2688,
         block_size=224,
         group_size=64,
-        variable_rows=variable_rows,
-        widths=(56, 80, 112, 140, 168) if variable_rows else (112,),
+        widths=widths,
     )
     reference = full.dequantize(torch.float32)
 
@@ -343,9 +332,8 @@ def test_trellis_row_shard_byte_range_and_validation():
         features=256,
         block_size=64,
         group_size=64,
-        variable_rows=True,
         widths=(16, 20, 24, 32, 48),
-        extra_tail_bytes=11,
+        extra_tail_bytes=12,
     )
     assert full.row_offsets is not None
     blocks_per_row = full.shape[1] // full.block_size
@@ -444,7 +432,6 @@ def test_trellis_sharding_boundary_rejections_and_meta():
         features=256,
         block_size=64,
         group_size=64,
-        variable_rows=True,
         widths=(16, 24, 32, 48),
     )
     _, metadata = full.as_storage()
@@ -455,12 +442,12 @@ def test_trellis_sharding_boundary_rejections_and_meta():
             trellis_row_shard_byte_range(fake_offsets, blocks_per_row=4, start=0, length=2)
 
     truncated = ConvRotTrellisTensor.from_quantized(
-        full.bitstreams[:-15].clone(),
+        full.bitstreams[:-16].clone(),
         full.block_scales,
         full.scale,
+        full.row_offsets,
         block_size=full.block_size,
         group_size=full.group_size,
-        row_offsets=full.row_offsets,
     )
     with pytest.raises(ValueError, match="shorter than row_offsets requires"):
         shard_quantized_weight(truncated, dim=0, start=6, length=2)
@@ -474,12 +461,10 @@ def test_trellis_sharding_boundary_rejections_and_meta():
         features=256,
         block_size=64,
         group_size=64,
-        variable_rows=True,
         widths=(1, 2, 1, 2),
     )
     assert shard_quantized_weight(out_of_range, dim=0, start=1, length=2).shape == (2, 256)
     assert shard_quantized_weight(out_of_range, dim=1, start=64, length=128).shape == (4, 128)
-    assert out_of_range.row_offsets is not None
     assert trellis_row_shard_byte_range(
         out_of_range.row_offsets, blocks_per_row=4, start=1, length=2
     ) == ByteRange(4, 12)
@@ -493,7 +478,6 @@ def test_trellis_sharding_boundary_rejections_and_meta():
         features=256,
         block_size=64,
         group_size=64,
-        variable_rows=True,
         widths=(16, 24, 32, 48),
     )
     noncontig_var.bitstreams = torch.empty(noncontig_var.bitstreams.numel() * 2, dtype=torch.uint8)[
@@ -510,24 +494,17 @@ def test_trellis_sharding_boundary_rejections_and_meta():
         with pytest.raises(NotImplementedError, match="materialized"):
             shard_quantized_weight(meta_var, dim=dim, start=0, length=64 if dim == 1 else 2)
 
-    meta_uni = ConvRotTrellisTensor.from_storage(
-        {k: v.to("meta") for k, v in _trellis_weight(rows=8, features=256).as_storage()[0].items()},
-        metadata,
-    )
-    assert shard_quantized_weight(meta_uni, dim=0, start=2, length=4).shape == (4, 256)
-    assert shard_quantized_weight(meta_uni, dim=1, start=64, length=128).shape == (8, 128)
-
 
 @pytest.mark.gpu
-@pytest.mark.parametrize("mode", ["uniform_hp", "uniform", "variable"])
+@pytest.mark.parametrize("mode", ["from_hp", "uniform_widths", "variable_widths"])
 @pytest.mark.parametrize("compiled", [False, True])
 @pytest.mark.parametrize("creation_device", ["cpu", "cuda"])
 def test_cuda_trellis_linear_composition(mode, compiled, creation_device):
     if not torch.cuda.is_available():
         pytest.skip("requires a CUDA or ROCm device")
-    if mode == "uniform_hp" and not trellis_encoder_available():
+    if mode == "from_hp" and not trellis_encoder_available():
         pytest.skip("requires an SM80+ NVIDIA GPU for Trellis encoding")
-    if mode == "uniform_hp":
+    if mode == "from_hp":
         torch.manual_seed(131)
         source = torch.randn(384, 512, device="cuda", dtype=torch.bfloat16) * 0.05
         full = ConvRotTrellisTensor.from_hp(source, group_size=64, bits_per_weight=4.5).to(
@@ -539,8 +516,7 @@ def test_cuda_trellis_linear_composition(mode, compiled, creation_device):
             features=512,
             block_size=64,
             group_size=64,
-            variable_rows=mode == "variable",
-            widths=(16, 24, 32, 48) if mode == "variable" else (36,),
+            widths=(16, 24, 32, 48) if mode == "variable_widths" else (36,),
             device=creation_device,
         )
     bias = torch.randn(384, device="cuda", dtype=torch.bfloat16)
@@ -587,13 +563,11 @@ def test_cuda_variable_row_trellis_multichunk_dim1_shard():
         features=8192,
         block_size=64,
         group_size=64,
-        variable_rows=True,
         widths=(24, 32, 40, 48),
-        extra_tail_bytes=37,
+        extra_tail_bytes=36,
         device="cuda",
         seed=211,
     )
-    assert full.row_offsets is not None
     span = trellis_row_shard_byte_range(
         full.row_offsets, blocks_per_row=128, start=256, length=512, block_size=64
     )
@@ -619,7 +593,7 @@ def test_cuda_variable_row_trellis_multichunk_dim1_shard():
                 shard.bitstreams.cpu(),
                 shard.block_scales.cpu(),
                 shard.scale.cpu(),
-                None if shard.row_offsets is None else shard.row_offsets.cpu(),
+                shard.row_offsets.cpu(),
                 None,
                 shard.block_size,
                 shard.group_size,
@@ -629,19 +603,19 @@ def test_cuda_variable_row_trellis_multichunk_dim1_shard():
         torch.testing.assert_close(actual, expected, rtol=2.5e-2, atol=2.5e-2)
 
 
-@pytest.mark.parametrize("variable_rows", [False, True])
+@pytest.mark.parametrize("widths", [(28,), (16, 20, 24, 32, 40, 48)])
 @pytest.mark.parametrize("dim", [0, 1])
-def test_trellis_shard_preserves_and_clones_act_per_tensor_scale(variable_rows, dim):
-    base = _trellis_weight(variable_rows=variable_rows)
+def test_trellis_shard_preserves_and_clones_act_per_tensor_scale(widths, dim):
+    base = _trellis_weight(widths=widths)
     act_scale = torch.tensor(0.375, dtype=torch.float32)
     full = ConvRotTrellisTensor.from_quantized(
         base.bitstreams,
         base.block_scales,
         base.scale,
+        base.row_offsets,
         block_size=base.block_size,
         group_size=base.group_size,
         logical_dtype=base.dtype,
-        row_offsets=base.row_offsets,
         act_per_tensor_scale=act_scale,
     )
     length = full.shape[dim] // 2

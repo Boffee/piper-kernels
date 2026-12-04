@@ -18,10 +18,7 @@ def _assert_decode_compiles_zero_spills(
     target: GPUTarget,
     *,
     tile_steps: int,
-    variable_rows: bool,
     exact_pow2: bool,
-    has_tail_bytes: bool,
-    ptr_aligned: bool,
     q_u32_aligned: bool,
     has_row_indices: bool = False,
 ) -> None:
@@ -29,13 +26,11 @@ def _assert_decode_compiles_zero_spills(
         "bitstreams": "*u8",
         "block_scales": "*u8",
         "qdata": "*i8",
+        "row_offsets": "*i32",
         "num_blocks": "i32",
         "blocks_per_row": "i32",
         "bitstreams_bytes": "i64",
         "block_size": "i32",
-        "step_bits": "i32",
-        "num_wide_steps": "i32",
-        "bytes_per_block": "i32",
         "row_start": "i32",
     }
     is_rdna4 = target.backend == "hip" and target.arch in ("gfx1200", "gfx1201")
@@ -44,19 +39,12 @@ def _assert_decode_compiles_zero_spills(
     constexprs: dict[str, object] = {
         "tile_steps": tile_steps,
         "tile_blocks": 4,
-        "variable_rows": variable_rows,
         "exact_pow2": exact_pow2,
         "use_dp4a": target.backend == "cuda",
-        "has_tail_bytes": has_tail_bytes,
-        "ptr_aligned": ptr_aligned,
         "q_u32_aligned": q_u32_aligned,
         "use_sad_u8": use_sad_u8,
         "has_row_indices": has_row_indices,
     }
-    if variable_rows:
-        signature["row_offsets"] = "*i32"
-    else:
-        constexprs["row_offsets"] = None
     if has_row_indices:
         signature["row_indices"] = "*i64"
     else:
@@ -98,11 +86,11 @@ def _assert_decode_compiles_zero_spills(
 
 
 @pytest.mark.parametrize(
-    ("variable_rows", "exact_pow2", "has_row_indices"),
+    ("exact_pow2", "has_row_indices"),
     [
-        pytest.param(False, True, False, id="uniform-pow2"),
-        pytest.param(True, False, False, id="var-nonpow2"),
-        pytest.param(True, False, True, id="var-row-indices"),
+        pytest.param(True, False, id="pow2"),
+        pytest.param(False, False, id="nonpow2"),
+        pytest.param(False, True, id="row-indices"),
     ],
 )
 @pytest.mark.parametrize(
@@ -116,134 +104,49 @@ def _assert_decode_compiles_zero_spills(
 )
 def test_decode_kernel_compiles(
     target: GPUTarget,
-    variable_rows: bool,
     exact_pow2: bool,
     has_row_indices: bool,
 ) -> None:
     _assert_decode_compiles_zero_spills(
         target,
         tile_steps=256,
-        variable_rows=variable_rows,
         exact_pow2=exact_pow2,
-        has_tail_bytes=variable_rows,
-        ptr_aligned=True,
         q_u32_aligned=True,
         has_row_indices=has_row_indices,
     )
 
 
 @pytest.mark.parametrize(
-    (
-        "target",
-        "tile_steps",
-        "variable_rows",
-        "exact_pow2",
-        "has_tail_bytes",
-        "ptr_aligned",
-        "q_u32_aligned",
-    ),
+    ("target", "tile_steps", "exact_pow2", "q_u32_aligned"),
     [
+        pytest.param(GPUTarget("cuda", 120, 32), 64, True, True, id="sm120-t64-pow2"),
+        pytest.param(GPUTarget("cuda", 120, 32), 64, False, False, id="sm120-t64-q-unaligned"),
+        pytest.param(GPUTarget("cuda", 120, 32), 128, False, True, id="sm120-t128-nonpow2"),
+        pytest.param(GPUTarget("cuda", 120, 32), 256, False, False, id="sm120-t256-q-unaligned"),
+        pytest.param(GPUTarget("hip", "gfx942", 64), 256, True, True, marks=_HIP, id="gfx942-t256"),
         pytest.param(
-            GPUTarget("cuda", 120, 32),
-            64,
-            False,
-            True,
-            False,
-            True,
-            True,
-            id="sm120-t64-u-pow2",
-        ),
-        pytest.param(
-            GPUTarget("cuda", 120, 32),
-            64,
-            True,
-            False,
-            True,
-            True,
-            False,
-            id="sm120-t64-var-nonpow2-q-unaligned",
-        ),
-        pytest.param(
-            GPUTarget("cuda", 120, 32),
-            128,
-            False,
-            False,
-            False,
-            True,
-            True,
-            id="sm120-t128-u-nonpow2",
-        ),
-        pytest.param(
-            GPUTarget("cuda", 120, 32),
-            256,
-            True,
-            False,
-            True,
-            False,
-            True,
-            id="sm120-t256-var-ptr-unaligned",
-        ),
-        pytest.param(
-            GPUTarget("cuda", 120, 32),
-            256,
-            True,
-            False,
-            True,
-            True,
-            False,
-            id="sm120-t256-var-q-unaligned",
-        ),
-        pytest.param(
-            GPUTarget("hip", "gfx942", 64),
-            256,
-            False,
-            True,
-            False,
-            True,
-            True,
-            marks=_HIP,
-            id="gfx942-t256-u-pow2",
+            GPUTarget("hip", "gfx1201", 32), 256, True, True, marks=_HIP, id="gfx1201-t256-aligned"
         ),
         pytest.param(
             GPUTarget("hip", "gfx1201", 32),
             256,
             False,
-            True,
-            False,
-            True,
-            True,
-            marks=_HIP,
-            id="gfx1201-t256-u-pow2-aligned",
-        ),
-        pytest.param(
-            GPUTarget("hip", "gfx1201", 32),
-            256,
-            True,
-            False,
-            True,
-            False,
             False,
             marks=_HIP,
-            id="gfx1201-t256-var-unaligned",
+            id="gfx1201-t256-q-unaligned",
         ),
     ],
 )
 def test_decode_kernel_variant_paths_compile(
     target: GPUTarget,
     tile_steps: int,
-    variable_rows: bool,
     exact_pow2: bool,
-    has_tail_bytes: bool,
-    ptr_aligned: bool,
     q_u32_aligned: bool,
 ) -> None:
     _assert_decode_compiles_zero_spills(
         target,
         tile_steps=tile_steps,
-        variable_rows=variable_rows,
         exact_pow2=exact_pow2,
-        has_tail_bytes=has_tail_bytes,
-        ptr_aligned=ptr_aligned,
         q_u32_aligned=q_u32_aligned,
     )
 

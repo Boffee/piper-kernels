@@ -1,7 +1,7 @@
 """RDNA4 Gluon wave32 ``ds_bpermute_b32`` + ``v_dot4_i32_i8`` W8A8 Linear GEMV."""
 
 # Gluon JIT kernels and constexpr signatures are not fully modeled by static type checkers.
-# ruff: noqa: ANN001, ANN202, PLR0913, PLR0915, PLR0917
+# ruff: noqa: ANN001, ANN202, PLR0913, PLR0917
 # pyright: reportArgumentType=false, reportAssignmentType=false, reportCallIssue=false
 # pyright: reportGeneralTypeIssues=false, reportIndexIssue=false, reportOperatorIssue=false
 # pyright: reportReturnType=false
@@ -27,9 +27,7 @@ from piper_kernels.ops._linear.convrot.int8.triton import (
 )
 from piper_kernels.weights.trellis._amd.gemv_int8 import (
     gluon_int8_dot4_gemv_accumulate_k_blocks,
-    uniform_gemv_tier_flags,
 )
-from piper_kernels.weights.trellis._layout import TrellisLayout
 
 from .._policy import GluonW8A8Launch
 from .policy import Rdna4Int8GemvSchedule
@@ -70,9 +68,6 @@ def _store_int8_row(
         "out_features",
         "blocks_per_row",
         "bitstreams_bytes",
-        "step_bits",
-        "num_wide_steps",
-        "bytes_per_block",
         "split_k",
     ]
 )
@@ -89,26 +84,17 @@ def trellis_int8_dot4_gemv_kernel(
     out_features,
     blocks_per_row,
     bitstreams_bytes,
-    step_bits,
-    num_wide_steps,
-    bytes_per_block,
     split_k,
     block_size: gl.constexpr,
     block_m: gl.constexpr,
-    block_n: gl.constexpr,
-    variable_rows: gl.constexpr,
     is_splitk: gl.constexpr,
     has_bias: gl.constexpr,
-    single_b32: gl.constexpr,
-    one_win: gl.constexpr,
-    odd_wpb_mode: gl.constexpr,
     unroll_k: gl.constexpr,
 ):
     """Fused RDNA4 wave32 ``ds_bpermute_b32`` + ``v_dot4_i32_i8`` Split-K W8A8 Linear GEMV."""
     gl.static_assert((block_m >= 1) & (block_m <= 8))
-    gl.static_assert((block_n == 1) | (block_n == 2))
 
-    pid_n = gl.program_id(0) * block_n
+    pid_n = gl.program_id(0)
     pid_m = gl.program_id(1)
     pid_k = gl.program_id(2) if is_splitk else gl.full((), 0, gl.int32)
     n0_in = pid_n < out_features
@@ -117,34 +103,16 @@ def trellis_int8_dot4_gemv_kernel(
     row0_blk = n0.to(gl.int64) * bpr64
     num_steps: gl.constexpr = block_size // 2
 
-    if variable_rows:
-        base_off = gl.load(row_offsets_ptr).to(gl.int64)
-        row_off = gl.load(row_offsets_ptr + n0, mask=n0_in, other=0).to(gl.int64)
-        row_next = gl.load(row_offsets_ptr + n0 + 1, mask=n0_in, other=0).to(gl.int64)
-        rel_off = row_off - base_off
-        width_bytes = (row_next - row_off).to(gl.int32)
-        row0_base = gl.maximum(rel_off, 0) * bpr64
-        eff_code_bits = gl.minimum(gl.maximum(width_bytes, 0) * 8, num_steps * 12)
-        eff_sb = eff_code_bits // num_steps
-        eff_ws = eff_code_bits - eff_sb * num_steps
-        ne0 = n0_in & (rel_off >= 0) & (width_bytes > 0)
-    else:
-        width_bytes = bytes_per_block
-        row0_base = row0_blk * bytes_per_block.to(gl.int64)
-        eff_sb = step_bits
-        eff_ws = num_wide_steps
-        ne0 = n0_in
-
-    if block_n == 2:
-        n1_in = (pid_n + 1) < out_features
-        n1 = gl.minimum(pid_n + 1, out_features - 1)
-        row1_blk = n1.to(gl.int64) * bpr64
-        row1_base = row1_blk * bytes_per_block.to(gl.int64)
-    else:
-        n1_in = False
-        n1 = n0
-        row1_blk = row0_blk
-        row1_base = row0_base
+    base_off = gl.load(row_offsets_ptr).to(gl.int64)
+    row_off = gl.load(row_offsets_ptr + n0, mask=n0_in, other=0).to(gl.int64)
+    row_next = gl.load(row_offsets_ptr + n0 + 1, mask=n0_in, other=0).to(gl.int64)
+    rel_off = row_off - base_off
+    width_bytes = (row_next - row_off).to(gl.int32)
+    row0_base = gl.maximum(rel_off, 0) * bpr64
+    eff_code_bits = gl.minimum(gl.maximum(width_bytes, 0) * 8, num_steps * 12)
+    eff_sb = eff_code_bits // num_steps
+    eff_ws = eff_code_bits - eff_sb * num_steps
+    ne0 = n0_in & (rel_off >= 0) & (width_bytes > 0)
 
     m0 = pid_m * block_m
     m0_safe = gl.minimum(m0, rows - 1).to(gl.int64)
@@ -156,10 +124,7 @@ def trellis_int8_dot4_gemv_kernel(
     m6_safe = gl.minimum(m0 + 6, rows - 1).to(gl.int64) if block_m >= 7 else m0_safe
     m7_safe = gl.minimum(m0 + 7, rows - 1).to(gl.int64) if block_m >= 8 else m0_safe
 
-    (
-        a0_0, a0_1, a0_2, a0_3, a0_4, a0_5, a0_6, a0_7,
-        a1_0, a1_1, a1_2, a1_3, a1_4, a1_5, a1_6, a1_7,
-    ) = gluon_int8_dot4_gemv_accumulate_k_blocks(
+    a0_0, a0_1, a0_2, a0_3, a0_4, a0_5, a0_6, a0_7 = gluon_int8_dot4_gemv_accumulate_k_blocks(
         xq_u32_ptr,
         bs_u8_ptr,
         bscale_u8_ptr,
@@ -181,20 +146,11 @@ def trellis_int8_dot4_gemv_kernel(
         blocks_per_row,
         bitstreams_bytes.to(gl.int64),
         split_k,
-        row_blk1=row1_blk,
-        row_base1=row1_base,
         block_size=block_size,
         block_m=block_m,
-        block_n=block_n,
-        variable_rows=variable_rows,
-        single_b32=single_b32,
-        one_win=one_win,
-        has_tail_bytes=False,
         is_splitk=is_splitk,
         unroll_k=unroll_k,
-        may_be_unaligned=False,
-        odd_wpb_mode=odd_wpb_mode,
-    )  # fmt: skip
+    )
 
     rs0 = gl.load(rscale_ptr + n0, mask=n0_in, other=0.0) if not is_splitk else 0.0
     bi0 = (
@@ -212,23 +168,6 @@ def trellis_int8_dot4_gemv_kernel(
             is_splitk,
         )  # fmt: skip
 
-    if block_n == 2:
-        rs1 = gl.load(rscale_ptr + n1, mask=n1_in, other=0.0) if not is_splitk else 0.0
-        bi1 = (
-            gl.load(bias_ptr + n1, mask=n1_in, other=0.0).to(gl.float32)
-            if (has_bias and not is_splitk)
-            else 0.0
-        )
-        for mi in gl.static_range(block_m):
-            acc1 = (
-                a1_0 if mi == 0 else a1_1 if mi == 1 else a1_2 if mi == 2 else a1_3 if mi == 3 else
-                a1_4 if mi == 4 else a1_5 if mi == 5 else a1_6 if mi == 6 else a1_7
-            )  # fmt: skip
-            _store_int8_row(
-                acc1, x_scale_ptr, out_ptr, rs1, bi1, m0 + mi, rows, out_features, n1, pid_k,
-                n1_in, is_splitk,
-            )  # fmt: skip
-
 
 def launch_w8a8_gemv(
     input_qdata: torch.Tensor,
@@ -236,7 +175,7 @@ def launch_w8a8_gemv(
     bitstreams: torch.Tensor,
     block_scales: torch.Tensor,
     scale: torch.Tensor,
-    row_offsets: torch.Tensor | None,
+    row_offsets: torch.Tensor,
     bias: torch.Tensor | None,
     output: torch.Tensor,
     *,
@@ -253,19 +192,10 @@ def launch_w8a8_gemv(
     ):
         return False
 
-    if launch.variable_rows:
-        single_b32 = launch.block_size <= 128
-        one_win = False
-        odd_wpb_mode = 2
-    else:
-        single_b32, one_win, odd_wpb_mode = uniform_gemv_tier_flags(
-            launch.block_size, launch.bytes_per_block
-        )
-
     is_splitk = schedule.split_k > 1
     row_scale = scale.reshape(-1)
     grid = (
-        triton.cdiv(launch.n, schedule.block_n),
+        launch.n,
         triton.cdiv(launch.m, schedule.block_m),
         schedule.split_k,
     )
@@ -296,19 +226,11 @@ def launch_w8a8_gemv(
             launch.n,
             launch.blocks_per_row,
             bitstreams.numel(),
-            launch.step_bits,
-            launch.num_wide_steps,
-            launch.bytes_per_block,
             schedule.split_k,
             block_size=launch.block_size,
             block_m=schedule.block_m,
-            block_n=schedule.block_n,
-            variable_rows=launch.variable_rows,
             is_splitk=is_splitk,
             has_bias=(not is_splitk) and launch.has_bias,
-            single_b32=single_b32,
-            one_win=one_win,
-            odd_wpb_mode=odd_wpb_mode,
             unroll_k=schedule.unroll_k,
             num_warps=schedule.num_warps,
         )
@@ -341,10 +263,8 @@ def compile_int8_gemv(
     *,
     schedule: Rdna4Int8GemvSchedule,
     block_size: int,
-    layout: TrellisLayout,
     input_dtype: torch.dtype,
     bias_dtype: torch.dtype | None = None,
-    variable_rows: bool = False,
     compile_fn: TritonCompileFn = default_triton_compile,
 ) -> triton.compiler.CompiledKernel:
     """Compile the RDNA4 Gluon INT8 ``v_dot4_i32_i8`` W8A8 GEMV kernel offline for ``target``."""
@@ -356,14 +276,6 @@ def compile_int8_gemv(
     is_splitk = schedule.split_k > 1
     out_ty = "*i32" if is_splitk else TRITON_FLOAT_POINTER_TYPES[input_dtype]
     has_bias = (not is_splitk) and (bias_dtype is not None)
-    if variable_rows:
-        single_b32 = block_size <= 128
-        one_win = False
-        odd_wpb_mode = 2
-    else:
-        single_b32, one_win, odd_wpb_mode = uniform_gemv_tier_flags(
-            block_size, layout.bytes_per_block
-        )
 
     signature: dict[str, str] = {
         "xq_u32_ptr": "*u32",
@@ -372,29 +284,20 @@ def compile_int8_gemv(
         "bscale_u8_ptr": "*u8",
         "rscale_ptr": "*fp32",
         **({"bias_ptr": TRITON_FLOAT_POINTER_TYPES[bias_dtype]} if has_bias and bias_dtype else {}),
-        **({"row_offsets_ptr": "*i32"} if variable_rows else {}),
+        "row_offsets_ptr": "*i32",
         "out_ptr": out_ty,
         "rows": "i32",
         "out_features": "i32",
         "blocks_per_row": "i32",
         "bitstreams_bytes": "i64",
-        "step_bits": "i32",
-        "num_wide_steps": "i32",
-        "bytes_per_block": "i32",
         "split_k": "i32",
     }
     constexprs: dict[str, object] = {
         **({} if has_bias else {"bias_ptr": None}),
-        **({} if variable_rows else {"row_offsets_ptr": None}),
         "block_size": block_size,
         "block_m": schedule.block_m,
-        "block_n": schedule.block_n,
-        "variable_rows": variable_rows,
         "is_splitk": is_splitk,
         "has_bias": has_bias,
-        "single_b32": single_b32,
-        "one_win": one_win,
-        "odd_wpb_mode": odd_wpb_mode,
         "unroll_k": schedule.unroll_k,
     }
     attrs = {

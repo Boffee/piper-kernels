@@ -231,10 +231,10 @@ def _trellis_shard(
         weight.bitstreams,
         weight.block_scales,
         weight.scale,
+        weight.row_offsets,
         weight.block_size,
         weight.group_size,
         weight.dtype,
-        row_offsets=weight.row_offsets,
         act_per_tensor_scale=weight.act_per_tensor_scale,
         require_contiguous=True,
     )
@@ -245,30 +245,6 @@ def _trellis_shard(
     _, metadata = weight.__tensor_flatten__()
     block_start = start // weight.block_size
     block_length = length // weight.block_size
-
-    if weight.row_offsets is None:
-        if dim == 0:
-            bitstreams = weight.bitstreams.narrow(0, start, length)
-            block_scales = weight.block_scales.narrow(0, start, length)
-            scale = weight.scale.narrow(0, start, length)
-        else:
-            bitstreams = weight.bitstreams.narrow(1, block_start, block_length)
-            block_scales = weight.block_scales.narrow(1, block_start, block_length)
-            scale = weight.scale
-        tensors = {
-            name: value.clone(memory_format=torch.contiguous_format)
-            for name, value in (
-                ("bitstreams", bitstreams),
-                ("block_scales", block_scales),
-                ("scale", scale),
-            )
-        }
-        if weight.act_per_tensor_scale is not None:
-            tensors["act_per_tensor_scale"] = weight.act_per_tensor_scale.clone(
-                memory_format=torch.contiguous_format
-            )
-        return type(weight).__tensor_unflatten__(tensors, metadata, None, None)
-
     blocks_per_row = int(weight.block_scales.shape[1])
     if dim == 0:
         offsets_cpu, _ = _validate_trellis_row_offsets(
@@ -335,16 +311,15 @@ def shard_quantized_weight[Weight: QuantizedWeight](
     """Copy one aligned row or input-channel partition without requantization.
 
     Accepts contiguous, untransposed 2-D ``ConvRotInt8Tensor`` and
-    ``ConvRotTrellisTensor`` (uniform and variable-row ``row_offsets``)
-    weights on CPU or CUDA (variable-row Trellis
-    requires materialized ``row_offsets``, not ``meta``). ``dim`` is 0 (output
+    ``ConvRotTrellisTensor`` weights on CPU or CUDA (Trellis requires
+    materialized ``row_offsets``, not ``meta``). ``dim`` is 0 (output
     rows) or 1 (input channels), with negative dimensions also accepted.
     ``start`` must be nonnegative and ``length`` positive. Input partitions must
     align to Trellis's ``block_size`` and ConvRot groups.
 
     The result owns its tensor storage and retains the concrete wrapper,
-    scales, rotation, and rate layout configuration. Variable-row Trellis
-    ``dim=1`` bitstreams are repacked from each row's selected blocks. No
+    scales, rotation, and rate layout configuration. Trellis ``dim=1``
+    bitstreams are repacked from each row's selected blocks. No
     high-precision weight is materialized. This is a copy operation; ordinary
     slice/narrow views remain unsupported.
 

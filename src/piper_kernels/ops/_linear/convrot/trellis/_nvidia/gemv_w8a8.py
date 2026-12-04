@@ -22,9 +22,7 @@ from piper_kernels._triton.primitives import (
     default_triton_compile,
 )
 from piper_kernels._triton.runtime import device_context
-from piper_kernels.weights.trellis._layout import TrellisLayout
 from piper_kernels.weights.trellis._nvidia.gemv_w8a8 import dp4a_w8a8_gemv_accumulate
-from piper_kernels.weights.trellis._nvidia.isa import is_one_win_layout
 
 from .gluon import REDUCE_BLOCK_N, trellis_gluon_w8a8_reduce_kernel
 from .policy import NvidiaW8A8GemvSchedule
@@ -64,9 +62,6 @@ def _store_w8a8_row(
         "n",
         "blocks_per_row",
         "bitstreams_bytes",
-        "bytes_per_block",
-        "step_bits",
-        "num_wide_steps",
         "split_k",
     ]
 )
@@ -83,9 +78,6 @@ def trellis_dp4a_w8a8_gemv_kernel(
     n,
     blocks_per_row,
     bitstreams_bytes,
-    bytes_per_block,
-    step_bits,
-    num_wide_steps,
     split_k,
     block_m: gl.constexpr,
     block_k: gl.constexpr,
@@ -93,9 +85,6 @@ def trellis_dp4a_w8a8_gemv_kernel(
     rows_per_warp: gl.constexpr,
     num_warps_cfg: gl.constexpr,
     has_bias: gl.constexpr,
-    variable_rows: gl.constexpr,
-    one_win: gl.constexpr,
-    whole_blk: gl.constexpr,
     is_splitk: gl.constexpr,
 ):
     """Fused SM80+ zero-SMEM Gluon ``dp4a`` W8A8 Split-K GEMV for Trellis v4."""
@@ -141,55 +130,42 @@ def trellis_dp4a_w8a8_gemv_kernel(
         zero_b = gl.zeros([block_n, k_u32], gl.uint32, layout=b_layout)
         k_u32_stride = blocks_per_row.to(gl.int64) * block_u32
 
-        if variable_rows:
-            base_off = gl.load(row_offsets_ptr).to(gl.int64)
-            row_off = gl.load(row_offsets_ptr + rn_safe).to(gl.int64)
-            row_next = gl.load(row_offsets_ptr + rn_safe + 1).to(gl.int64)
-            rel_off = row_off - base_off
-            width = (row_next - row_off).to(gl.int32)
-            max_width: gl.constexpr = (6 * block_size) // 8
-            valid_w = (width >= 4) & (width <= max_width)
-            safe_rel_off = gl.maximum(rel_off, 0)
-            safe_width = gl.where(valid_w, width, 0)
-            eff_bits = safe_width * 8
-            eff_step_bits = eff_bits // num_steps
-            eff_wide_steps = eff_bits - eff_step_bits * num_steps
-            row_base_bytes = safe_rel_off * blocks_per_row.to(gl.int64)
-            row_end_bytes = row_base_bytes + blocks_per_row.to(gl.int64) * safe_width.to(gl.int64)
-            row_safe_1d = (
-                (base_off >= 0)
-                & (rel_off >= 0)
-                & valid_w
-                & n_mask
-                & (row_end_bytes <= bitstreams_bytes)
-            )
-            row_safe_2d = row_safe_1d[:, None]
-            row_wb = gl.where(row_safe_2d, (row_base_bytes >> 2)[:, None], 0).to(gl.int32)
-            wpb = gl.where(row_safe_2d, (safe_width >> 2)[:, None], 0)
-        else:
-            wpb = bytes_per_block >> 2
-            row_wb = 0
-            eff_step_bits = step_bits
-            eff_wide_steps = num_wide_steps
-            row_safe_1d = True
-            row_safe_2d = True
+        base_off = gl.load(row_offsets_ptr).to(gl.int64)
+        row_off = gl.load(row_offsets_ptr + rn_safe).to(gl.int64)
+        row_next = gl.load(row_offsets_ptr + rn_safe + 1).to(gl.int64)
+        rel_off = row_off - base_off
+        width = (row_next - row_off).to(gl.int32)
+        max_width: gl.constexpr = (6 * block_size) // 8
+        valid_w = (width >= 4) & (width <= max_width)
+        safe_rel_off = gl.maximum(rel_off, 0)
+        safe_width = gl.where(valid_w, width, 0)
+        eff_bits = safe_width * 8
+        eff_step_bits = eff_bits // num_steps
+        eff_wide_steps = eff_bits - eff_step_bits * num_steps
+        row_base_bytes = safe_rel_off * blocks_per_row.to(gl.int64)
+        row_end_bytes = row_base_bytes + blocks_per_row.to(gl.int64) * safe_width.to(gl.int64)
+        row_safe_1d = (
+            (base_off >= 0)
+            & (rel_off >= 0)
+            & valid_w
+            & n_mask
+            & (row_end_bytes <= bitstreams_bytes)
+        )
+        row_safe_2d = row_safe_1d[:, None]
+        row_wb = gl.where(row_safe_2d, (row_base_bytes >> 2)[:, None], 0).to(gl.int32)
+        wpb = gl.where(row_safe_2d, (safe_width >> 2)[:, None], 0)
 
         acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7 = dp4a_w8a8_gemv_accumulate(
             acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7,
             bs_u32_ptr, b_scale_ptr, x_u32_ptr,
-            row_bscale_base, row_wb, wpb, row_safe_1d, row_safe_2d, 0, 0, 0, g_u32,
+            row_bscale_base, row_wb, wpb, row_safe_1d, row_safe_2d, g_u32,
             eff_step_bits, eff_wide_steps, zero_b,
             0, k_u32_stride, 2 * k_u32_stride, 3 * k_u32_stride,
             4 * k_u32_stride, 5 * k_u32_stride, 6 * k_u32_stride, 7 * k_u32_stride,
             b_start, b_end,
             block_size=block_size,
             block_m=block_m,
-            variable_rows=variable_rows,
-            one_win=one_win,
-            has_tail_bytes=False,
-            has_align=False,
             single_warp=(num_warps_cfg == 1),
-            whole_blk=whole_blk,
         )  # fmt: skip
 
     r_sc = (
@@ -248,7 +224,7 @@ def launch_w8a8_gemv(
     bitstreams: torch.Tensor,
     block_scales: torch.Tensor,
     row_scale: torch.Tensor,
-    row_offsets: torch.Tensor | None,
+    row_offsets: torch.Tensor,
     bias: torch.Tensor | None,
     output: torch.Tensor,
     *,
@@ -266,22 +242,7 @@ def launch_w8a8_gemv(
 
     m = input_qdata.shape[0]
     n, blocks_per_row = block_scales.shape
-    variable_rows = row_offsets is not None
-    if variable_rows:
-        row_offsets_arg = row_offsets.contiguous()
-        bytes_per_block = step_bits = num_wide_steps = 0
-        one_win = False
-        whole_blk = False
-    else:
-        layout = TrellisLayout.from_storage(block_size, bitstreams.shape[2])
-        row_offsets_arg = None
-        bytes_per_block = layout.bytes_per_block
-        step_bits = layout.step_bits
-        num_wide_steps = layout.num_wide_steps
-        one_win = is_one_win_layout(block_size, bytes_per_block) and (
-            input_qdata.data_ptr() % 8 == 0
-        )
-        whole_blk = block_size == 256 and bytes_per_block <= 128
+    row_offsets_arg = row_offsets.contiguous()
 
     is_splitk = schedule.split_k > 1
     has_bias = bias is not None
@@ -311,9 +272,6 @@ def launch_w8a8_gemv(
             n,
             blocks_per_row,
             bitstreams.numel(),
-            bytes_per_block,
-            step_bits,
-            num_wide_steps,
             schedule.split_k,
             block_m=schedule.block_m,
             block_k=schedule.block_k,
@@ -321,9 +279,6 @@ def launch_w8a8_gemv(
             rows_per_warp=schedule.rows_per_warp,
             num_warps_cfg=schedule.num_warps,
             has_bias=False if is_splitk else has_bias,
-            variable_rows=variable_rows,
-            one_win=one_win,
-            whole_blk=whole_blk,
             is_splitk=is_splitk,
             **launch_opts,
         )
@@ -349,10 +304,8 @@ def compile_w8a8_gemv(
     *,
     schedule: NvidiaW8A8GemvSchedule,
     block_size: int,
-    layout: TrellisLayout,
     input_dtype: torch.dtype,
     bias_dtype: torch.dtype | None = None,
-    variable_rows: bool = False,
     compile_fn: TritonCompileFn = default_triton_compile,
 ) -> dict[str, triton.compiler.CompiledKernel]:
     """Compile the SM80+ zero-SMEM Gluon ``dp4a`` W8A8 GEMV (and Split-K reducer) offline."""
@@ -365,37 +318,28 @@ def compile_w8a8_gemv(
     has_bias = bias_dtype is not None
     out_ty = TRITON_FLOAT_POINTER_TYPES[input_dtype]
     bias_ty = out_ty if bias_dtype is None else TRITON_FLOAT_POINTER_TYPES[bias_dtype]
-    one_win = (not variable_rows) and is_one_win_layout(block_size, layout.bytes_per_block)
-    whole_blk = (not variable_rows) and block_size == 256 and layout.bytes_per_block <= 128
     signature: dict[str, str] = {
         "x_u32_ptr": "*u32",
         "x_scale_ptr": "*fp32",
         "bs_ptr": "*u8",
         "b_scale_ptr": "*u8",
         "r_scale_ptr": "*fp32",
-        **({"row_offsets_ptr": "*i32"} if variable_rows else {}),
+        "row_offsets_ptr": "*i32",
         "bias_ptr": bias_ty,
         "out_ptr": "*i32" if is_splitk else out_ty,
         "m": "i32",
         "n": "i32",
         "blocks_per_row": "i32",
         "bitstreams_bytes": "i64",
-        "bytes_per_block": "i32",
-        "step_bits": "i32",
-        "num_wide_steps": "i32",
         "split_k": "i32",
     }
     constexprs: dict[str, object] = {
-        **({} if variable_rows else {"row_offsets_ptr": None}),
         "block_m": schedule.block_m,
         "block_k": schedule.block_k,
         "block_size": block_size,
         "rows_per_warp": schedule.rows_per_warp,
         "num_warps_cfg": schedule.num_warps,
         "has_bias": False if is_splitk else has_bias,
-        "variable_rows": variable_rows,
-        "one_win": one_win,
-        "whole_blk": whole_blk,
         "is_splitk": is_splitk,
     }
     attrs = {
