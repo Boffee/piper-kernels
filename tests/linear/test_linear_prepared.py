@@ -2423,11 +2423,6 @@ def _load_int8_triton():
     [
         *[pytest.param(("cuda", arch, 32), id=f"cuda-{arch}") for arch in (80, 89, 120)],
         pytest.param(
-            ("hip", "gfx942", 64),
-            id="hip-gfx942",
-            marks=pytest.mark.skipif(sys.platform != "linux", reason="HIP compiler is Linux-only"),
-        ),
-        pytest.param(
             ("hip", "gfx1201", 32),
             id="hip-gfx1201",
             marks=pytest.mark.skipif(sys.platform != "linux", reason="HIP compiler is Linux-only"),
@@ -2626,12 +2621,7 @@ def test_fused_norm_rotate_quantize_dynamic_matches_eager_codegen(
 @pytest.mark.parametrize(
     "target",
     [
-        *[pytest.param(("cuda", arch, 32), id=f"cuda-{arch}") for arch in (75, 80, 120)],
-        pytest.param(
-            ("hip", "gfx942", 64),
-            id="hip-gfx942",
-            marks=pytest.mark.skipif(sys.platform != "linux", reason="HIP compiler is Linux-only"),
-        ),
+        *[pytest.param(("cuda", arch, 32), id=f"cuda-{arch}") for arch in (80, 120)],
         pytest.param(
             ("hip", "gfx1201", 32),
             id="hip-gfx1201",

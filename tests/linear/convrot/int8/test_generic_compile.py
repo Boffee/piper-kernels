@@ -12,33 +12,24 @@ from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.weights._convrot.int8 import triton as kernels_weights
 from piper_kernels.weights._convrot.triton import rotate_groups_kernel
 
-# Triton 3.9 removed RDNA2 (gfx103x) compile targets.
 _TARGETS = [
-    GPUTarget("cuda", 70, 32),
-    GPUTarget("cuda", 75, 32),
-    *[
-        pytest.param(
-            GPUTarget("hip", architecture, 64 if architecture == "gfx942" else 32),
-            marks=pytest.mark.skipif(sys.platform != "linux", reason="HIP compiler is Linux-only"),
-        )
-        for architecture in ("gfx942", "gfx1201")
-    ],
+    GPUTarget("cuda", 80, 32),
+    GPUTarget("cuda", 120, 32),
+    pytest.param(
+        GPUTarget("hip", "gfx1201", 32),
+        marks=pytest.mark.skipif(sys.platform != "linux", reason="HIP compiler is Linux-only"),
+    ),
 ]
 
 
 @pytest.mark.parametrize(
     "target",
     [
-        *[GPUTarget("cuda", architecture, 32) for architecture in (80, 89, 120)],
-        *[
-            pytest.param(
-                GPUTarget("hip", architecture, 64 if architecture == "gfx942" else 32),
-                marks=pytest.mark.skipif(
-                    sys.platform != "linux", reason="HIP compiler is Linux-only"
-                ),
-            )
-            for architecture in ("gfx1100", "gfx942", "gfx1201")
-        ],
+        *[GPUTarget("cuda", architecture, 32) for architecture in (80, 89, 120, 121)],
+        pytest.param(
+            GPUTarget("hip", "gfx1201", 32),
+            marks=pytest.mark.skipif(sys.platform != "linux", reason="HIP compiler is Linux-only"),
+        ),
     ],
 )
 @pytest.mark.parametrize("dtype", ["fp16", "bf16", "fp32"])

@@ -13,7 +13,7 @@ from triton.language.extra import libdevice
 
 from piper_kernels._stochastic_quantization.triton import stochastic_round_to_int
 from piper_kernels._triton.runtime import device_context
-from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels._triton.targets import GFX120X_ARCHITECTURES, AcceleratorTarget
 from piper_kernels.collectives._triton import (
     _advance_step,
     _all_reduce_canonical_sum,
@@ -44,8 +44,8 @@ _shares_storage: Callable[[torch.Tensor, torch.Tensor], bool] = torch._C._is_ali
 
 
 def _supports_fused_addmm(target: AcceleratorTarget) -> bool:
-    """NVIDIA SM80+ (BF16/TF32x3 dots) and HIP (IEEE FP32 dots) share one fused merge."""
-    return target.cuda_capability_at_least(8) or target.is_amd_hip
+    """NVIDIA SM80+ (BF16/TF32x3 dots) and AMD RDNA4 (IEEE FP32 dots) share one fused merge."""
+    return target.cuda_capability_at_least(8) or target.is_hip_architecture(*GFX120X_ARCHITECTURES)
 
 
 @triton.jit

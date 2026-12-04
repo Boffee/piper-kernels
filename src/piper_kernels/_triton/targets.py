@@ -109,19 +109,9 @@ class AcceleratorTarget:
         return capability is not None and capability >= (major, minor)
 
     @property
-    def is_blackwell_cuda(self) -> bool:
-        """Return whether this target is an NVIDIA Blackwell (SM10x+) CUDA GPU."""
-        return self.cuda_capability_at_least(10)
-
-    @property
     def is_sm12x(self) -> bool:
         """Return whether this target is a consumer Blackwell SM12x CUDA GPU."""
         return self.is_cuda_capability(12)
-
-    @property
-    def is_exact_sm120(self) -> bool:
-        """Return whether this target is an exact NVIDIA SM120 CUDA GPU."""
-        return self.is_cuda_capability(12, 0)
 
     @property
     def supports_uint8_int8_mma(self) -> bool:

@@ -65,12 +65,13 @@ def test_collective_capabilities_nvidia_targets_and_platforms(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(sys, "platform", "linux")
-    mock_cuda_target(monkeypatch, (7, 0))
-    caps_sm70 = collective_capabilities("cuda:0")
-    assert not caps_sm70.supported
-    assert not caps_sm70.default_enabled
+    for unsupported_cap in ((7, 0), (7, 5)):
+        mock_cuda_target(monkeypatch, unsupported_cap)
+        caps_old = collective_capabilities("cuda:0")
+        assert not caps_old.supported
+        assert not caps_old.default_enabled
 
-    for capability in ((7, 5), (8, 0), (8, 9), (12, 0)):
+    for capability in ((8, 0), (8, 9), (12, 0), (12, 1)):
         mock_cuda_target(monkeypatch, capability)
         caps = collective_capabilities("cuda:0")
         assert caps.supported
@@ -107,14 +108,8 @@ def test_collective_capabilities_amd_targets(monkeypatch: pytest.MonkeyPatch) ->
         assert caps.default_enabled
         assert caps.reason is None
 
-    # CDNA3 (gfx942): supported with system-scope fences, opt-in until multi-GPU verified.
-    mock_rocm_target(monkeypatch, "gfx942")
-    caps_cdna3 = collective_capabilities("cuda:0")
-    assert caps_cdna3.supported
-    assert not caps_cdna3.default_enabled
-
-    # RDNA3 (gfx1100) and RDNA2 iGPU (gfx1036): rejected (no L2/MALL sys wb/inv).
-    for unsupported in ("gfx1100", "gfx1036"):
+    # Pre-RDNA4 and CDNA architectures are unsupported.
+    for unsupported in ("gfx942", "gfx1100", "gfx1036"):
         mock_rocm_target(monkeypatch, unsupported)
         caps_bad = collective_capabilities("cuda:0")
         assert not caps_bad.supported
@@ -397,8 +392,7 @@ def test_all_reduce_reference_fp32_accumulation() -> None:
 @pytest.mark.parametrize(
     "target",
     [
-        *[GPUTarget("cuda", arch, 32) for arch in (75, 80, 120)],
-        pytest.param(GPUTarget("hip", "gfx942", 64), marks=HIP_ONLY),
+        *[GPUTarget("cuda", arch, 32) for arch in (80, 120)],
         pytest.param(GPUTarget("hip", "gfx1201", 32), marks=HIP_ONLY),
     ],
     ids=lambda t: f"{t.backend}-{t.arch}",
@@ -430,9 +424,8 @@ def test_all_reduce_kernel_compiles_zero_spills_and_vectorized(
 @pytest.mark.parametrize(
     "target",
     [
-        GPUTarget("cuda", 75, 32),
+        GPUTarget("cuda", 80, 32),
         GPUTarget("cuda", 120, 32),
-        pytest.param(GPUTarget("hip", "gfx942", 64), marks=HIP_ONLY),
         pytest.param(GPUTarget("hip", "gfx1201", 32), marks=HIP_ONLY),
     ],
     ids=lambda t: f"{t.backend}-{t.arch}",

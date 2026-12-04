@@ -13,7 +13,7 @@ import torch
 import triton.language as tl
 from torch._subclasses.fake_tensor import FakeTensor
 
-from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels._triton.targets import GFX120X_ARCHITECTURES, AcceleratorTarget
 
 from ._triton import warmup_mailbox_kernels
 
@@ -43,7 +43,7 @@ _SUPPORTED_REDUCE_DTYPES: tuple[torch.dtype, ...] = (
     torch.bfloat16,
     torch.float32,
 )
-_SUPPORTED_AMD_ARCHITECTURES: tuple[str, ...] = ("gfx1200", "gfx1201", "gfx942")
+_SUPPORTED_AMD_ARCHITECTURES: tuple[str, ...] = GFX120X_ARCHITECTURES
 _LINUX_DEFAULT_TIMEOUT_NS = 2_000_000_000
 _WINDOWS_DEFAULT_TIMEOUT_NS = 250_000_000
 _WARMUP_LOCAL = threading.local()
@@ -141,9 +141,9 @@ def _validate_control_tensor(
 def _target_unsupported_reason(target: AcceleratorTarget) -> str | None:
     """Return a diagnostic reason when ``target`` lacks required ISA/coherence support."""
     if target.is_nvidia_cuda:
-        if target.cuda_capability_at_least(7, 5):
+        if target.cuda_capability_at_least(8, 0):
             return None
-        return f"unsupported NVIDIA compute capability {target.architecture}; requires SM75+"
+        return f"unsupported NVIDIA compute capability {target.architecture}; requires SM80+"
     if target.is_amd_hip:
         if target.is_hip_architecture(*_SUPPORTED_AMD_ARCHITECTURES):
             return None
@@ -241,23 +241,16 @@ def collective_capabilities(
         )
 
     # NVIDIA Linux and AMD RDNA4 Linux are the validated rollout tiers; Windows WDDM
-    # and unverified AMD targets remain opt-in via allow_unvalidated=True until tested
-    # on multi-GPU hardware.
+    # remains opt-in via allow_unvalidated=True until tested on multi-GPU hardware.
     if is_windows:
         default_enabled = False
         reason: str | None = (
             "Windows WDDM multi-GPU collectives require opt-in (allow_unvalidated=True) "
             "and post-launch stream flushes until validated on multi-GPU WDDM hardware"
         )
-    elif target.is_nvidia_cuda or target.is_hip_architecture("gfx1200", "gfx1201"):
+    else:
         default_enabled = True
         reason = None
-    else:
-        default_enabled = False
-        reason = (
-            f"target {target.architecture!r} is compiled-supported but requires opt-in "
-            "(allow_unvalidated=True) until validated on multi-GPU hardware"
-        )
 
     return CollectiveCapabilities(
         supported=True,

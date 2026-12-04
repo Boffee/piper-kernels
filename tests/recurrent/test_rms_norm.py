@@ -557,8 +557,7 @@ def test_rms_norm_residual_validation_meta_and_cpu_rejection() -> None:
 @pytest.mark.parametrize(
     "target",
     [
-        *[GPUTarget("cuda", arch, 32) for arch in (75, 80, 120)],
-        pytest.param(GPUTarget("hip", "gfx942", 64), marks=_HIP),
+        *[GPUTarget("cuda", arch, 32) for arch in (80, 120)],
         pytest.param(GPUTarget("hip", "gfx1201", 32), marks=_HIP),
     ],
     ids=lambda t: f"{t.backend}-{t.arch}",
@@ -571,7 +570,7 @@ def test_rms_norm_kernel_compiles_zero_spills(
     is_grouped: bool,
     has_hc: bool,
 ) -> None:
-    ptr_ty = "*fp16" if (target.backend == "cuda" and target.arch == 75) else "*bf16"
+    ptr_ty = "*bf16"
     sig = {
         "x_ptr": ptr_ty,
         "res_ptr": ptr_ty,
@@ -648,8 +647,7 @@ def test_rms_norm_kernel_compiles_zero_spills(
 @pytest.mark.parametrize(
     "target",
     [
-        *[GPUTarget("cuda", arch, 32) for arch in (75, 80, 120)],
-        pytest.param(GPUTarget("hip", "gfx942", 64), marks=_HIP),
+        *[GPUTarget("cuda", arch, 32) for arch in (80, 120)],
         pytest.param(GPUTarget("hip", "gfx1201", 32), marks=_HIP),
     ],
     ids=lambda t: f"{t.backend}-{t.arch}",
@@ -660,7 +658,7 @@ def test_hc_gate_mix_kernel_compiles_zero_spills(
     block_h: int,
     num_warps: int,
 ) -> None:
-    ptr_ty = "*fp16" if (target.backend == "cuda" and target.arch == 75) else "*bf16"
+    ptr_ty = "*bf16"
     sig = {
         "gate_ptr": ptr_ty,
         "x_ptr": ptr_ty,
