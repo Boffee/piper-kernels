@@ -5,6 +5,8 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ## [Unreleased]
 
+## [0.9.0rc6] - 2026-12-04
+
 ### Added
 
 - `piper_kernels.ops`: added unquantized FP16/BF16/FP32 weight support
@@ -2201,7 +2203,8 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 - Initial ConvRot INT8 tensor, reference implementation, Triton backend, and in-place
   low-rank update support.
 
-[Unreleased]: https://github.com/Boffee/piper-kernels/compare/v0.9.0rc5...HEAD
+[Unreleased]: https://github.com/Boffee/piper-kernels/compare/v0.9.0rc6...HEAD
+[0.9.0rc6]: https://github.com/Boffee/piper-kernels/compare/v0.9.0rc5...v0.9.0rc6
 [0.9.0rc5]: https://github.com/Boffee/piper-kernels/compare/v0.9.0rc4...v0.9.0rc5
 [0.9.0rc4]: https://github.com/Boffee/piper-kernels/compare/v0.9.0rc3...v0.9.0rc4
 [0.9.0rc3]: https://github.com/Boffee/piper-kernels/compare/v0.9.0rc2...v0.9.0rc3
