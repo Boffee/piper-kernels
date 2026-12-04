@@ -8,6 +8,7 @@ from collections.abc import Callable
 import torch
 import triton
 import triton.language as tl
+from torch.fx.experimental.symbolic_shapes import statically_known_true
 from triton.language.extra import libdevice
 
 from piper_kernels._stochastic_quantization.triton import stochastic_round_to_int
@@ -1008,17 +1009,34 @@ def rms_norm_rotate_quantize_rows_kernel(
     block_k: tl.constexpr,
     accelerator_backend: tl.constexpr,
     reciprocal_scale: tl.constexpr = False,
+    all_row_contiguous: tl.constexpr = False,
 ):
     """Fuse optional in-place residual add, generalized RMSNorm, ConvRot, and INT8 quantize."""
     row = tl.program_id(0).to(tl.int64)
     if row >= rows:
         return
-    width_i64 = tl.cast(row_width, tl.int64)
-    x_row_off = row * tl.cast(sx_row, tl.int64)
-    r_row_off = row * tl.cast(sr_row, tl.int64)
-    g_row_off = row * tl.cast(sg_row, tl.int64)
-    n_row_off = row * tl.cast(sn_row, tl.int64)
+    # ConvRot validates row_width % group_size == 0 (and group_dim % group_size == 0).
+    # Re-materializing the multiple-of-group_size factor preserves Triton's 128-bit vector
+    # loads/stores and FP32 reduction layout even when Inductor traces row_width as an
+    # unspecialized SymInt under torch.compile(dynamic=True).
+    aligned_width = tl.cast((tl.cast(row_width, tl.uint32) // group_size) * group_size, tl.int32)
+    aligned_group_dim = tl.cast(
+        (tl.cast(group_dim, tl.uint32) // group_size) * group_size, tl.int32
+    )
+    width_i64 = tl.cast(aligned_width, tl.int64)
     out_row_off = row * width_i64
+    if all_row_contiguous:
+        x_row_off = out_row_off
+        r_row_off = out_row_off
+        g_row_off = out_row_off
+        n_row_off = out_row_off
+        aligned_sw_group = tl.cast(aligned_group_dim, tl.int64)
+    else:
+        x_row_off = row * tl.cast(sx_row, tl.int64)
+        r_row_off = row * tl.cast(sr_row, tl.int64)
+        g_row_off = row * tl.cast(sg_row, tl.int64)
+        n_row_off = row * tl.cast(sn_row, tl.int64)
+        aligned_sw_group = tl.cast(sw_group, tl.int64)
 
     if grouped_in_row:
         _grouped_in_row_single_pass(
@@ -1032,13 +1050,13 @@ def rms_norm_rotate_quantize_rows_kernel(
             static_scale_ptr,
             row,
             num_groups,
-            group_dim,
+            aligned_group_dim,
             x_row_off,
             r_row_off,
             g_row_off,
             n_row_off,
             out_row_off,
-            sw_group,
+            aligned_sw_group,
             sw,
             eps,
             weight_offset,
@@ -1058,11 +1076,13 @@ def rms_norm_rotate_quantize_rows_kernel(
         )
         return
 
-    w_group_off = (row % num_groups) * sw_group if (has_norm_weight and is_grouped_weight) else 0
+    w_group_off = (
+        (row % num_groups) * aligned_sw_group if (has_norm_weight and is_grouped_weight) else 0
+    )
     if single_pass:
         offs = tl.arange(0, block_k)
         offs_i64 = offs.to(tl.int64)
-        mask = offs < row_width
+        mask = offs < aligned_width
         vals = tl.load(x_ptr + x_row_off + offs_i64, mask=mask, other=0.0).to(tl.float32)
         _norm_rotate_quantize_tile(
             vals,
@@ -1075,7 +1095,7 @@ def rms_norm_rotate_quantize_rows_kernel(
             scale_ptr,
             static_scale_ptr,
             row,
-            row_width,
+            aligned_width,
             r_row_off,
             g_row_off,
             n_row_off,
@@ -1111,7 +1131,7 @@ def rms_norm_rotate_quantize_rows_kernel(
         scale_ptr,
         static_scale_ptr,
         row,
-        row_width,
+        aligned_width,
         x_row_off,
         r_row_off,
         g_row_off,
@@ -1318,6 +1338,43 @@ def _select_fused_norm_warps(tile_elems: int) -> int:
     return 16
 
 
+def _select_fused_norm_schedule(
+    row_width: int,
+    num_groups: int,
+    group_dim: int,
+    group_size: int,
+    *,
+    grouped_in_row: bool,
+) -> tuple[bool, int, int, int]:
+    """Select ``(single_pass, block_g, block_k, num_warps)`` for fused norm+ConvRot+INT8."""
+    if grouped_in_row:
+        block_g = triton.next_power_of_2(num_groups)
+        block_k = max(group_size, triton.next_power_of_2(group_dim))
+        return True, block_g, block_k, _select_fused_norm_warps(block_g * block_k)
+    if row_width <= _FUSED_NORM_SINGLE_PASS_MAX_WIDTH:
+        block_k = max(group_size, triton.next_power_of_2(row_width))
+        return True, 1, block_k, _select_fused_norm_warps(block_k)
+    return False, 1, _FUSED_NORM_TWO_PASS_BLOCK_K, 8
+
+
+def _all_rows_contiguous(
+    row_width: int | torch.SymInt,
+    group_dim: int | torch.SymInt,
+    *,
+    is_grouped_weight: bool,
+    norm_weight: torch.Tensor | None,
+    tensors: tuple[torch.Tensor | None, ...],
+) -> bool:
+    """Return whether every active 2-D tensor has row stride equal to its logical width."""
+    if not all(t is None or bool(statically_known_true(t.stride(0) == row_width)) for t in tensors):
+        return False
+    return (
+        not is_grouped_weight
+        or norm_weight is None
+        or bool(statically_known_true(norm_weight.stride(0) == group_dim))
+    )
+
+
 def rms_norm_rotate_quantize_input(
     input_2d: torch.Tensor,
     group_size: int,
@@ -1347,29 +1404,20 @@ def rms_norm_rotate_quantize_input(
     if is_grouped_weight:
         assert norm_weight is not None
         num_groups_int = int(norm_weight.shape[0])
-        group_dim_int = int(norm_weight.shape[1])
+        group_dim_raw: int | torch.SymInt = norm_weight.shape[1]
+        group_dim_int = int(group_dim_raw)
         sw_group: int | torch.SymInt = norm_weight.stride(0)
         sw: int | torch.SymInt = norm_weight.stride(1)
     else:
         num_groups_int = 1
+        group_dim_raw = row_width
         group_dim_int = row_width_int
         sw_group = 0
         sw = norm_weight.stride(0) if norm_weight is not None else 0
 
-    if grouped_in_row:
-        single_pass = True
-        block_g = triton.next_power_of_2(num_groups_int)
-        block_k = max(group_size, triton.next_power_of_2(group_dim_int))
-        num_warps = _select_fused_norm_warps(block_g * block_k)
-    else:
-        block_g = 1
-        single_pass = row_width_int <= _FUSED_NORM_SINGLE_PASS_MAX_WIDTH
-        if single_pass:
-            block_k = max(group_size, triton.next_power_of_2(row_width_int))
-            num_warps = _select_fused_norm_warps(block_k)
-        else:
-            block_k = _FUSED_NORM_TWO_PASS_BLOCK_K
-            num_warps = 8
+    single_pass, block_g, block_k, num_warps = _select_fused_norm_schedule(
+        row_width_int, num_groups_int, group_dim_int, group_size, grouped_in_row=grouped_in_row
+    )
 
     has_residual = residual_2d is not None
     has_norm_weight = has_rms_norm and norm_weight is not None
@@ -1394,6 +1442,13 @@ def rms_norm_rotate_quantize_input(
     sr_row = residual_2d.stride(0) if residual_2d is not None else row_width_int
     sg_row = norm_gate_2d.stride(0) if norm_gate_2d is not None else row_width_int
     sn_row = norm_out_2d.stride(0) if norm_out_2d is not None else row_width_int
+    all_row_contiguous = _all_rows_contiguous(
+        row_width,
+        group_dim_raw,
+        is_grouped_weight=is_grouped_weight,
+        norm_weight=norm_weight,
+        tensors=(input_2d, residual_2d, norm_gate_2d, norm_out_2d),
+    )
 
     with device_context(input_2d.device):
         rms_norm_rotate_quantize_rows_kernel[(rows,)](
@@ -1433,6 +1488,7 @@ def rms_norm_rotate_quantize_input(
             block_k=block_k,
             accelerator_backend=resolved.backend,
             reciprocal_scale=resolved.is_amd_hip,
+            all_row_contiguous=all_row_contiguous,
             num_warps=num_warps,
         )
     return q_out, scale_out
