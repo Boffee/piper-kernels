@@ -2,7 +2,7 @@
 
 # Gluon JIT kernels use uppercase constexpr conventions, wide pointer signatures, and
 # untyped Gluon tensor locals.
-# ruff: noqa: ANN001, ANN202, N803, N806, PLR0913, PLR0915, PLR0917
+# ruff: noqa: ANN001, ANN202, N803, N806, PLR0912, PLR0913, PLR0915, PLR0917
 # pyright: reportArgumentType=false, reportAssignmentType=false, reportAttributeAccessIssue=false, reportCallIssue=false, reportGeneralTypeIssues=false, reportIndexIssue=false, reportOperatorIssue=false, reportOptionalMemberAccess=false, reportUnboundVariable=false
 
 from __future__ import annotations
@@ -114,6 +114,20 @@ def _m1_scale_sg(
 
 
 @gluon.jit
+def _m1_mask_union_sg(scores, um_rd, row0_bit, row1_bit, sg: gl.constexpr):
+    """Apply MODE 1 per-token union+window bitmasks loaded from SMEM to 4 subgroup scores."""
+    neg_inf = -float("inf")
+    s0, s1, s2, s3 = scores
+    um = lds_u32(um_rd, sg * 16)
+    s0 = gl.where((um & row0_bit) != 0, s0, neg_inf)
+    s1 = gl.where((um & (row0_bit << 16)) != 0, s1, neg_inf)
+    s2 = gl.where((um & row1_bit) != 0, s2, neg_inf)
+    s3 = gl.where((um & (row1_bit << 16)) != 0, s3, neg_inf)
+    sched_barrier()
+    return s0, s1, s2, s3
+
+
+@gluon.jit
 def _trellis_prefill_m1_nvidia_kernel(
     q_int8_ptr,  # [B, H_eff, M_pad, D] int8
     q_scale_ptr,  # [B, H_eff, M_pad] fp32 (pre-scaled by sm_scale * LOG2E)
@@ -126,9 +140,11 @@ def _trellis_prefill_m1_nvidia_kernel(
     page_table_ptr,  # [B, max_pages] int32 (dummy when not HAS_PAGE_TABLE)
     num_pages_ptr,  # [B] int32
     blk_table_ptr,  # [B, (Hkv,) (Q,) max_blocks] int32 (dummy when not IS_SPARSE_BLK4)
-    num_blocks_ptr,  # [B] or [B, Q] int32 (dummy when not IS_SPARSE_BLK4)
+    num_blocks_ptr,  # [B] or [B, Q] or [B, (Hkv,) n_groups] int32
     tail_len_ptr,  # [B] int32 (dummy when not HAS_TAIL_LEN)
     q_offsets_ptr,  # [B] int32 (dummy when not HAS_Q_OFFSETS)
+    union_mask_ptr,  # [B, (Hkv,) n_groups, u_cap, 2] int32 (packed 4x uint16 per-token masks)
+    union_cnt_ptr,  # [B, (Hkv,) n_groups] int32 (unused in MODE 1)
     out_rot_ptr,  # [B, H_eff, split_k, M_pad, D] fp32
     lse_ptr,  # [B, H_eff, split_k, M_pad] fp32 (base-2 log)
     k_bs_s0,
@@ -143,6 +159,7 @@ def _trellis_prefill_m1_nvidia_kernel(
     bt_s1,
     bt_sq,
     nb_sb,
+    nb_sh,
     nb_sq,
     seq_q,
     M_pad,
@@ -155,6 +172,7 @@ def _trellis_prefill_m1_nvidia_kernel(
     q_offset_scalar,
     split_k,
     H_eff,
+    n_union_groups,
     GQA: gl.constexpr,
     PACK_GQA: gl.constexpr,
     HAS_PAGE_TABLE: gl.constexpr,
@@ -171,11 +189,18 @@ def _trellis_prefill_m1_nvidia_kernel(
     PAGE_TOK: gl.constexpr,
     K_BPW: gl.constexpr,
     V_BPW: gl.constexpr,
+    HAS_UNION_MASK: gl.constexpr = False,
+    SPARSE_GROUP_Q: gl.constexpr = 1,
+    IS_FALLBACK_M0: gl.constexpr = False,
+    FALLBACK_M_PAD: gl.constexpr = 1,
 ):
     """MODE 1 cooperative kernel: 32 tok (D=128 4w / D=256 Split-D 8w) or 64 tok (D=128 8w)."""
+    _ = (union_cnt_ptr, n_union_groups, IS_FALLBACK_M0, FALLBACK_M_PAD)
     SPLIT_D: gl.constexpr = HEAD_DIM == 256
     HAS_WINDOW: gl.constexpr = (not IS_SPARSE_BLK4) and (HAS_WIN_LEFT or HAS_WIN_RIGHT)
-    HAS_SPARSE_WINDOW: gl.constexpr = IS_SPARSE_BLK4 and (HAS_WIN_LEFT or HAS_WIN_RIGHT)
+    HAS_SPARSE_WINDOW: gl.constexpr = (
+        (not HAS_UNION_MASK) and IS_SPARSE_BLK4 and (HAS_WIN_LEFT or HAS_WIN_RIGHT)
+    )
     M_BLOCKS_PER_Q: gl.constexpr = (GQA + BLOCK_M - 1) // BLOCK_M
     THREADS: gl.constexpr = NUM_WARPS * 32
     TILE_TOK: gl.constexpr = 32 if SPLIT_D else (NUM_WARPS * 8)
@@ -201,6 +226,16 @@ def _trellis_prefill_m1_nvidia_kernel(
         else 0
     )
 
+    if HAS_UNION_MASK:
+        nb_off_u = (
+            b.to(gl.int64) * nb_sb
+            + (h_kv.to(gl.int64) * nb_sh if SPARSE_PER_HEAD else 0)
+            + q_idx.to(gl.int64) * nb_sq
+        )
+        raw_nb_u = gl.load(num_blocks_ptr + nb_off_u).to(gl.int32)
+        if raw_nb_u < 0:
+            return
+
     layout: gl.constexpr = gl.BlockedLayout([1], [32], [NUM_WARPS], [0])
     tid = gl.arange(0, THREADS, layout).to(gl.int32)
     warp_id = tid >> 5
@@ -215,21 +250,57 @@ def _trellis_prefill_m1_nvidia_kernel(
     m_warp = (warp_id & 3) if SPLIT_D else warp_id
     is_last_d = d_half == 1
 
-    q_row0 = m_block * BLOCK_M + m_warp * 16 + gid
+    row_in_blk0 = m_warp * 16 + gid
+    row_in_blk1 = row_in_blk0 + 8
+    q_row0 = m_block * BLOCK_M + row_in_blk0
     q_row1 = q_row0 + 8
 
-    active_items, t_start, t_end, k_lo0, k_lo1, k_hi0, k_hi1 = _compute_tile_window_bounds(
-        b, q_idx, m_block, split_id, q_row0, q_row1, zero_i32,
-        num_pages_ptr, num_blocks_ptr, tail_len_ptr, nb_sb, nb_sq,
-        seq_q, max_pages, max_blocks, tail_cap, window_left, window_right, split_k,
-        GQA, PACK_GQA, IS_SPARSE_BLK4, SPARSE_PER_QUERY,
-        HAS_WINDOW, HAS_WIN_LEFT, HAS_WIN_RIGHT, HAS_TAIL_LEN,
-        BLOCK_M, TILE_TOK, TILE_BLKS4, PAGE_TOK,
-    )  # fmt: skip
+    if HAS_UNION_MASK:
+        active_items = gl.maximum(0, gl.minimum(raw_nb_u, max_blocks))
+        total_tiles_u = (active_items + TILE_BLKS4 - 1) // TILE_BLKS4
+        tiles_per_split_u = (total_tiles_u + split_k - 1) // split_k
+        t_start = split_id * tiles_per_split_u
+        t_end = gl.minimum(t_start + tiles_per_split_u, total_tiles_u)
+        k_lo0, k_lo1, k_hi0, k_hi1 = zero_i32, zero_i32, zero_i32, zero_i32
+    else:
+        active_items, t_start, t_end, k_lo0, k_lo1, k_hi0, k_hi1 = _compute_tile_window_bounds(
+            b, q_idx, m_block, split_id, q_row0, q_row1, zero_i32,
+            num_pages_ptr, num_blocks_ptr, tail_len_ptr, nb_sb, nb_sq,
+            seq_q, max_pages, max_blocks, tail_cap, window_left, window_right, split_k,
+            GQA, PACK_GQA, IS_SPARSE_BLK4, SPARSE_PER_QUERY,
+            HAS_WINDOW, HAS_WIN_LEFT, HAS_WIN_RIGHT, HAS_TAIL_LEN,
+            BLOCK_M, TILE_TOK, TILE_BLKS4, PAGE_TOK,
+        )  # fmt: skip
+
     sp_blk_lo, sp_rem_lo, sp_blk_hi, sp_rem_hi = _compute_sparse_window_bounds(
         b, q_idx, q_offsets_ptr, q_offset_scalar, window_left, window_right,
         HAS_SPARSE_WINDOW, HAS_Q_OFFSETS, HAS_WIN_LEFT, HAS_WIN_RIGHT,
     )  # fmt: skip
+
+    if HAS_UNION_MASK:
+        ql0 = row_in_blk0 // GQA
+        ql1 = row_in_blk1 // GQA
+        row_bits = gl.where(ql0 < SPARSE_GROUP_Q, (1 << ql0).to(gl.uint32), 0) | (
+            gl.where(ql1 < SPARSE_GROUP_Q, (1 << ql1).to(gl.uint32), 0) << 16
+        )
+    else:
+        row_bits = zero_i32.to(gl.uint32)
+
+    META_STRIDE: gl.constexpr = TILE_TOK * 4
+    KS_OFF: gl.constexpr = 0
+    VS_OFF: gl.constexpr = META_STRIDE
+    VB_OFF: gl.constexpr = 2 * META_STRIDE
+    VM_OFF: gl.constexpr = 3 * META_STRIDE
+    UM_OFF: gl.constexpr = 640 if SPLIT_D else (4 * META_STRIDE)
+
+    # Single power-of-2 shared-memory allocation:
+    # - D=128: 16 KB (4w) or 32 KB (8w) for K + V + meta + 64/128 B union mask.
+    # - D=256: 64 KB (8 KB K + 8 KB V + 16 KB disjoint QK exchange + meta/sink).
+    SMEM_WORDS: gl.constexpr = 16384 if SPLIT_D else (META_SMEM_OFF // 2)
+    smem = gl.allocate_shared_memory(gl.uint32, [SMEM_WORDS], _ID_SHARED)
+    smem_addr = shared_address(smem)
+    meta_addr = smem_addr + META_SMEM_OFF
+    sp_sink = meta_addr + (UM_OFF + TILE_TOK * 2) + tid * 4
 
     bh_row0 = bh_eff.to(gl.int64) * M_pad + q_row0.to(gl.int64)
     q_scale0 = gl.load(q_scale_ptr + bh_row0)
@@ -245,13 +316,6 @@ def _trellis_prefill_m1_nvidia_kernel(
     q1_0, q1_1, q1_2, q1_3 = _load_q_chunk(q_base_ptr, 1, HEAD_DIM)
     q2_0, q2_1, q2_2, q2_3 = _load_q_chunk(q_base_ptr, 2, HEAD_DIM)
     q3_0, q3_1, q3_2, q3_3 = _load_q_chunk(q_base_ptr, 3, HEAD_DIM)
-
-    # Single power-of-2 shared-memory allocation:
-    # - D=128: 16 KB (4w) or 32 KB (8w) for K + V + meta.
-    # - D=256: 64 KB (8 KB K + 8 KB V + 16 KB disjoint QK exchange + 640 B meta/sink).
-    SMEM_WORDS: gl.constexpr = 16384 if SPLIT_D else (META_SMEM_OFF // 2)
-    smem = gl.allocate_shared_memory(gl.uint32, [SMEM_WORDS], _ID_SHARED)
-    smem_addr = shared_address(smem)
 
     acc0 = (zero_f32,) * 16
     acc1 = (zero_f32,) * 16
@@ -270,14 +334,16 @@ def _trellis_prefill_m1_nvidia_kernel(
         + (h_kv.to(gl.int64) * bt_s1 if (IS_SPARSE_BLK4 and SPARSE_PER_HEAD) else 0)
         + (q_idx.to(gl.int64) * bt_sq if (IS_SPARSE_BLK4 and SPARSE_PER_QUERY) else 0)
     )
+    um_row = (
+        union_mask_ptr
+        + (
+            b.to(gl.int64) * bt_s0
+            + (h_kv.to(gl.int64) * bt_s1 if (HAS_UNION_MASK and SPARSE_PER_HEAD) else 0)
+            + (q_idx.to(gl.int64) * bt_sq if HAS_UNION_MASK else 0)
+        )
+        * 2
+    )
 
-    META_STRIDE: gl.constexpr = TILE_TOK * 4
-    KS_OFF: gl.constexpr = 0
-    VS_OFF: gl.constexpr = META_STRIDE
-    VB_OFF: gl.constexpr = 2 * META_STRIDE
-    VM_OFF: gl.constexpr = 3 * META_STRIDE
-
-    meta_addr = smem_addr + META_SMEM_OFF
     k_half_off = (d_half * 4096) if SPLIT_D else zero_i32
     k_ld_b0 = smem_addr + k_half_off + (gid * 8 + (tid4 ^ gid)) * 4
     k_ld_b1 = smem_addr + k_half_off + (gid * 8 + ((4 + tid4) ^ gid)) * 4
@@ -295,6 +361,17 @@ def _trellis_prefill_m1_nvidia_kernel(
             TILE_TOK, TILE_BLKS4, PAGE_TOK, BLKS4_PER_PAGE,
             IS_SPARSE_BLK4, HAS_PAGE_TABLE, HAS_SPARSE_WINDOW, HAS_WIN_LEFT, HAS_WIN_RIGHT,
         )  # fmt: skip
+        if HAS_UNION_MASK:
+            blk4_slot_w = tile_idx * TILE_BLKS4 + (tok_w >> 2)
+            in_blks_w = blk4_slot_w < active_items
+            um_word_w = blk4_slot_w * 2 + ((tok_w >> 1) & 1)
+            raw_um_w = gl.load(
+                um_row + gl.where(in_blks_w, um_word_w, 0).to(gl.int64),
+                mask=in_blks_w,
+                other=0,
+            ).to(gl.uint32)
+        else:
+            raw_um_w = zero_i32.to(gl.uint32)
         h_kv64 = h_kv.to(gl.int64)
         h_meta_off = h_kv64 * PAGE_TOK
         p64, t64 = pid_w.to(gl.int64), tip_w.to(gl.int64)
@@ -328,6 +405,12 @@ def _trellis_prefill_m1_nvidia_kernel(
             ),
         )
         sts_u32(m_a, m_v, 0)
+
+        if HAS_UNION_MASK:
+            is_rep = (((tok_w & 1) == 0) & (d_half == 0)) if SPLIT_D else ((tok_w & 1) == 0)
+            st_um = meta_addr + UM_OFF + (tok_w >> 1) * 4
+            sts_u32(gl.where(is_rep & (tid4 == 0), st_um, sp_sink), raw_um_w, 0)
+            sched_barrier()
 
         _m1_decode_store_kv_smem(
             k_seed_ptr, k_bs_ptr, k_sd_s0, k_bs_s0, p64, t64, h_kv64, h_meta_off, val_w,
@@ -421,6 +504,14 @@ def _trellis_prefill_m1_nvidia_kernel(
                 qk3, q_scale0, q_scale1, ks_rd, vb_rd, t_ev0, rel_lo0, rel_hi0, rel_lo1, rel_hi1,
                 3, HAS_WINDOW, HAS_WIN_LEFT, HAS_WIN_RIGHT,
             )  # fmt: skip
+            if HAS_UNION_MASK:
+                row0_bit = row_bits & 0xFFFF
+                row1_bit = row_bits >> 16
+                um_rd = meta_addr + (UM_OFF + sub * 64) + tid4 * 4
+                s0 = _m1_mask_union_sg(s0, um_rd, row0_bit, row1_bit, 0)
+                s1 = _m1_mask_union_sg(s1, um_rd, row0_bit, row1_bit, 1)
+                s2 = _m1_mask_union_sg(s2, um_rd, row0_bit, row1_bit, 2)
+                s3 = _m1_mask_union_sg(s3, um_rd, row0_bit, row1_bit, 3)
 
             vm_rd = meta_addr + (VM_OFF + sub * 128)
             v_tmax = gl.maximum(

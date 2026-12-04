@@ -2677,3 +2677,564 @@ def test_trellis_per_query_sparse_graph_replay_and_non_current_gpu() -> None:
             )
             assert _cosine_sim(out1, ref1) >= 0.999
             assert (lse1 - rlse1).abs().max().item() <= 0.06
+
+
+def _assert_sparse_parity(
+    out: torch.Tensor, lse: torch.Tensor, ref: torch.Tensor, rlse: torch.Tensor
+) -> None:
+    valid = torch.isfinite(rlse)
+    assert valid.any()
+    assert torch.equal(torch.isfinite(lse), valid)
+    assert _cosine_sim(out[valid], ref[valid]) >= 0.999
+    assert (lse[valid] - rlse[valid]).abs().max().item() <= 0.08
+
+
+def _build_mixed_union_overflow_routes(
+    *,
+    batch: int,
+    kv_heads: int,
+    seq_q: int,
+    max_blocks: int,
+    total_blks: int,
+    per_head: bool,
+    dev: torch.device,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Build per-query sparse routes mixing union, overflow fallback, duplicates, and sentinels."""
+    shape = (batch, kv_heads, seq_q, max_blocks) if per_head else (batch, seq_q, max_blocks)
+    bi = torch.empty(shape, dtype=torch.int32, device=dev)
+    nb = torch.full((batch, seq_q), max_blocks, dtype=torch.int32, device=dev)
+
+    # Blocks in [20..400] keep active entries AND straddle causal/window boundaries.
+    base_hi = torch.arange(20, 20 + max_blocks, dtype=torch.int32, device=dev)
+    for sq in range(seq_q):
+        row_hi = (base_hi + (sq % 3)) % total_blks
+        if per_head:
+            bi[:, :, sq, :] = row_hi
+        else:
+            bi[:, sq, :] = row_hi
+
+    # Force 0% overlap (union > u_cap -> MODE 0 fallback); for per_head, overflow ONLY head 0
+    # so head 0 takes MODE 0 fallback while head 1 stays on MODE 1 union in the same group.
+    ov_start = 8 if seq_q < 64 else 16
+    ov_end = min(seq_q, ov_start + 16)
+    for b_idx in range(batch):
+        for sq in range(ov_start, ov_end):
+            disjoint = (
+                torch.arange(max_blocks, dtype=torch.int32, device=dev)
+                + (sq - ov_start) * max_blocks
+                + b_idx * 17
+            ) % total_blks
+            if per_head:
+                bi[b_idx, 0, sq, :] = disjoint
+            else:
+                bi[b_idx, sq, :] = disjoint
+
+    dup_row = torch.tensor(
+        [27, 27, 27, 23, -1, total_blks + 50, 27, 23, 22, -5, 27, 23],
+        dtype=torch.int32,
+        device=dev,
+    )
+    if per_head:
+        bi[0, :, 1, :] = dup_row
+        bi[1, :, seq_q - 1, :] = dup_row.flip(0)
+    else:
+        bi[0, 1, :] = dup_row
+        bi[1, seq_q - 1, :] = dup_row.flip(0)
+    nb[0, 0] = 0
+    nb[1, ov_start] = 0
+    nb[0, 2] = 5
+    return bi, nb
+
+
+@pytest.mark.gpu
+@_REQUIRE_TRELLIS_KV_GPU
+@pytest.mark.parametrize(
+    ("head_dim", "seq_q", "kv_heads", "gqa", "per_head", "with_window"),
+    [
+        (256, 27, 2, 8, False, True),
+        (256, 133, 2, 6, True, True),
+        (128, 131, 2, 12, False, False),
+        (256, 19, 2, 8, True, False),
+    ],
+)
+def test_trellis_sparse_block_union_exact_parity_and_overflow_fallback(
+    head_dim: int,
+    seq_q: int,
+    kv_heads: int,
+    gqa: int,
+    per_head: bool,
+    with_window: bool,
+) -> None:
+    """Verify exact MODE 1 block-union, MODE 0 overflow fallback, and duplicate preservation."""
+    dev = torch.device("cuda")
+    torch.manual_seed(501 + seq_q + head_dim)
+    batch, num_pages, page_tokens, max_blocks = 2, 32, 64, 12
+    total_blks = num_pages * (page_tokens // 4)
+    q_heads = kv_heads * gqa
+
+    pool = TrellisKVPagePool.empty(
+        num_pages, kv_heads, head_dim, page_tokens=page_tokens, key_bpw=4, value_bpw=4, device=dev
+    )
+    k_raw, v_raw = _make_structured_kv(
+        num_pages, kv_heads, page_tokens, head_dim, device=dev, dtype=torch.bfloat16, seed=502
+    )
+    freeze_trellis_kv_pages_(
+        k_raw, v_raw, pool, torch.arange(num_pages, dtype=torch.int32, device=dev)
+    )
+    pt = torch.arange(num_pages, dtype=torch.int32, device=dev).unsqueeze(0).expand(batch, -1)
+    pt = pt.contiguous()
+    q = _make_peaky_query(k_raw, batch, q_heads, seq_q, seed=503)
+    bi, nb = _build_mixed_union_overflow_routes(
+        batch=batch,
+        kv_heads=kv_heads,
+        seq_q=seq_q,
+        max_blocks=max_blocks,
+        total_blks=total_blks,
+        per_head=per_head,
+        dev=dev,
+    )
+
+    q_off = torch.tensor([240, 180], dtype=torch.int32, device=dev) if with_window else None
+    win_left = 256 if with_window else None
+    tk = (
+        torch.randn((batch, kv_heads, 16, head_dim), device=dev, dtype=torch.bfloat16) * 0.2
+        if with_window
+        else None
+    )
+    tv = torch.randn_like(tk) if tk is not None else None
+    tl = torch.tensor([11, 5], dtype=torch.int32, device=dev) if with_window else None
+    sinks = (
+        torch.linspace(-1.0, 0.5, q_heads, device=dev, dtype=torch.float32) if with_window else None
+    )
+
+    with torch.inference_mode():
+        out, lse = trellis_attention_decode(
+            q,
+            pool,
+            pt,
+            block_indices=bi,
+            num_blocks=nb,
+            tail_key=tk,
+            tail_value=tv,
+            tail_len=tl,
+            sinks=sinks,
+            is_causal=with_window,
+            window_left=win_left,
+            query_offset=q_off,
+            return_lse=True,
+        )
+        ref, rlse = trellis_kv_attention_reference(
+            q,
+            pool,
+            pt,
+            block_indices=bi,
+            num_blocks=nb,
+            tail_key=tk,
+            tail_value=tv,
+            tail_len=tl,
+            sinks=sinks,
+            is_causal=with_window,
+            window_left=win_left,
+            query_offset=q_off,
+        )
+
+    valid = torch.isfinite(rlse)
+    assert valid.any()
+    assert torch.equal(torch.isfinite(lse), valid)
+    assert (out[~valid] == 0.0).all()
+    assert _cosine_sim(out[valid], ref[valid]) >= 0.999
+    assert (lse[valid] - rlse[valid]).abs().max().item() <= 0.08
+    assert torch.isfinite(rlse[0, :, 1]).all()
+    assert _cosine_sim(out[0, :, 1, :], ref[0, :, 1, :]) >= 0.999
+    assert (lse[0, :, 1] - rlse[0, :, 1]).abs().max().item() <= 0.08
+
+
+@pytest.mark.gpu
+@_REQUIRE_TRELLIS_KV_GPU
+def test_trellis_sparse_block_union_graph_dynamic_overflow_replay() -> None:
+    """Verify a single captured graph dynamically switches between union MODE 1 and MODE 0."""
+    dev = torch.device("cuda:0")
+    torch.manual_seed(511)
+    batch, kv_heads, gqa, head_dim, num_pages, page_tokens = 2, 2, 8, 256, 32, 64
+    q_heads, total_blks, seq_q, max_blocks = kv_heads * gqa, num_pages * 16, 32, 16
+
+    pool = TrellisKVPagePool.empty(
+        num_pages, kv_heads, head_dim, page_tokens=page_tokens, key_bpw=4, value_bpw=4, device=dev
+    )
+    k_raw, v_raw = _make_structured_kv(
+        num_pages, kv_heads, page_tokens, head_dim, device=dev, dtype=torch.bfloat16, seed=512
+    )
+    freeze_trellis_kv_pages_(
+        k_raw, v_raw, pool, torch.arange(num_pages, dtype=torch.int32, device=dev)
+    )
+    pt = torch.arange(num_pages, dtype=torch.int32, device=dev).unsqueeze(0).expand(batch, -1)
+    pt = pt.contiguous()
+    q = _make_peaky_query(k_raw, batch, q_heads, seq_q, seed=513)
+
+    base = torch.arange(max_blocks, dtype=torch.int32, device=dev)
+    q_rng = torch.arange(seq_q, device=dev, dtype=torch.int32).view(1, seq_q, 1)
+    bi_hi = ((base.view(1, 1, max_blocks) + q_rng) % total_blks).expand(batch, -1, -1).contiguous()
+    bi_zero = (
+        ((base.view(1, 1, max_blocks) + q_rng * max_blocks) % total_blks)
+        .expand(batch, -1, -1)
+        .contiguous()
+    )
+    bi_mix = bi_hi.clone()
+    bi_mix[:, 8:16, :] = bi_zero[:, 8:16, :]
+    bi_mix[0, 1, :6] = torch.tensor([5, 5, 5, 5, -1, total_blks + 9], dtype=torch.int32, device=dev)
+
+    bi_g = bi_hi.clone()
+    nb_g = torch.full((batch, seq_q), max_blocks, dtype=torch.int32, device=dev)
+    off_g = torch.tensor([240, 180], dtype=torch.int32, device=dev)
+    out_g = torch.empty_like(q)
+    lse_g = torch.empty((batch, q_heads, seq_q), dtype=torch.float32, device=dev)
+
+    with torch.inference_mode():
+        for _ in range(2):
+            trellis_attention_decode(
+                q,
+                pool,
+                pt,
+                block_indices=bi_g,
+                num_blocks=nb_g,
+                is_causal=True,
+                window_left=512,
+                query_offset=off_g,
+                return_lse=True,
+            )
+        torch.cuda.synchronize(dev)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            o_cap, l_cap = trellis_attention_decode(
+                q,
+                pool,
+                pt,
+                block_indices=bi_g,
+                num_blocks=nb_g,
+                is_causal=True,
+                window_left=512,
+                query_offset=off_g,
+                return_lse=True,
+            )
+            out_g.copy_(o_cap)
+            lse_g.copy_(l_cap)
+
+        nb_mix = (
+            torch.where(torch.arange(seq_q, device=dev) == 3, 0, max_blocks)
+            .expand(batch, -1)
+            .to(torch.int32)
+        )
+        for bi_step, nb_step, off_step in (
+            (
+                bi_hi,
+                torch.full_like(nb_g, max_blocks),
+                torch.tensor([240, 180], dtype=torch.int32, device=dev),
+            ),
+            (
+                bi_zero,
+                torch.full_like(nb_g, max_blocks),
+                torch.tensor([1600, 1200], dtype=torch.int32, device=dev),
+            ),
+            (bi_mix, nb_mix, torch.tensor([500, 300], dtype=torch.int32, device=dev)),
+        ):
+            bi_g.copy_(bi_step)
+            nb_g.copy_(nb_step)
+            off_g.copy_(off_step)
+            graph.replay()
+            torch.cuda.synchronize(dev)
+            ref_s, rlse_s = trellis_kv_attention_reference(
+                q,
+                pool,
+                pt,
+                block_indices=bi_g,
+                num_blocks=nb_g,
+                is_causal=True,
+                window_left=512,
+                query_offset=off_g,
+            )
+            valid_s = torch.isfinite(rlse_s)
+            assert valid_s.any()
+            assert torch.equal(torch.isfinite(lse_g), valid_s)
+            assert _cosine_sim(out_g[valid_s], ref_s[valid_s]) >= 0.999
+            assert (lse_g[valid_s] - rlse_s[valid_s]).abs().max().item() <= 0.08
+
+
+@pytest.mark.gpu
+@_REQUIRE_TRELLIS_KV_GPU
+def test_trellis_sparse_block_union_compile_opcheck_and_1d_mode1() -> None:
+    """Verify dynamic torch.compile across Q regimes, opcheck, and 1-D shared MODE 1."""
+    dev = torch.device("cuda:0")
+    torch.manual_seed(514)
+    batch, kv_heads, gqa, num_pages, page_tokens = 2, 2, 8, 32, 64
+    q_heads, total_blks, max_blocks = kv_heads * gqa, num_pages * 16, 16
+
+    pool = TrellisKVPagePool.empty(
+        num_pages, kv_heads, 256, page_tokens=page_tokens, key_bpw=4, value_bpw=4, device=dev
+    )
+    k_raw, v_raw = _make_structured_kv(
+        num_pages, kv_heads, page_tokens, 256, device=dev, dtype=torch.bfloat16, seed=515
+    )
+    freeze_trellis_kv_pages_(
+        k_raw, v_raw, pool, torch.arange(num_pages, dtype=torch.int32, device=dev)
+    )
+    pt = torch.arange(num_pages, dtype=torch.int32, device=dev).unsqueeze(0).expand(batch, -1)
+    pt = pt.contiguous()
+    off_g = torch.tensor([500, 300], dtype=torch.int32, device=dev)
+
+    with torch.inference_mode():
+        # 1. Native MODE 1 for 1-D shared sparse routes + query_offset (D=128 & D=256).
+        nb_1d = torch.tensor([24, 19], dtype=torch.int32, device=dev)
+        off_1d = torch.tensor([600, 420], dtype=torch.int32, device=dev)
+        for hd_1d in (128, 256):
+            if hd_1d == 128:
+                pool_1d = TrellisKVPagePool.empty(
+                    16, kv_heads, 128, page_tokens=64, key_bpw=4, value_bpw=4, device=dev
+                )
+                k128, v128 = _make_structured_kv(
+                    16, kv_heads, 64, 128, device=dev, dtype=torch.bfloat16, seed=516
+                )
+                freeze_trellis_kv_pages_(
+                    k128, v128, pool_1d, torch.arange(16, dtype=torch.int32, device=dev)
+                )
+                pt_1d = (
+                    torch.arange(16, dtype=torch.int32, device=dev).expand(batch, -1).contiguous()
+                )
+                q_1d = _make_peaky_query(k128, batch, q_heads, 129, seed=517)
+                bi_1d = torch.randint(0, 256, (batch, 24), dtype=torch.int32, device=dev)
+            else:
+                pool_1d, pt_1d = pool, pt
+                q_1d = _make_peaky_query(k_raw, batch, q_heads, 129, seed=518)
+                bi_1d = torch.randint(0, total_blks, (batch, 24), dtype=torch.int32, device=dev)
+            out_1d, lse_1d = trellis_attention_decode(
+                q_1d,
+                pool_1d,
+                pt_1d,
+                block_indices=bi_1d,
+                num_blocks=nb_1d,
+                is_causal=True,
+                window_left=300,
+                query_offset=off_1d,
+                return_lse=True,
+            )
+            ref_1d, rlse_1d = trellis_kv_attention_reference(
+                q_1d,
+                pool_1d,
+                pt_1d,
+                block_indices=bi_1d,
+                num_blocks=nb_1d,
+                is_causal=True,
+                window_left=300,
+                query_offset=off_1d,
+            )
+            _assert_sparse_parity(out_1d, lse_1d, ref_1d, rlse_1d)
+
+        # 2. torch.compile(fullgraph=True, dynamic=True) across Q=8 -> Q=32 -> Q=132 -> Q=260.
+        counter = CompileCounterWithBackend("inductor")
+        base = torch.arange(max_blocks, dtype=torch.int32, device=dev)
+
+        @torch.compile(backend=counter, fullgraph=True, dynamic=True)
+        def _compiled_union_dyn(
+            q_in: torch.Tensor, bi_in: torch.Tensor, nb_in: torch.Tensor, off_in: torch.Tensor
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            return trellis_attention_decode(
+                q_in,
+                pool,
+                pt,
+                block_indices=bi_in,
+                num_blocks=nb_in,
+                is_causal=True,
+                window_left=512,
+                query_offset=off_in,
+                return_lse=True,
+            )
+
+        for dyn_q in (8, 32, 132, 260):
+            q_d = _make_peaky_query(k_raw, batch, q_heads, dyn_q, seed=520 + dyn_q)
+            q_rng = torch.arange(dyn_q, device=dev, dtype=torch.int32).view(1, dyn_q, 1)
+            bi_d = (
+                ((base.view(1, 1, max_blocks) + q_rng) % total_blks)
+                .expand(batch, -1, -1)
+                .contiguous()
+            )
+            nb_d = torch.full((batch, dyn_q), max_blocks, dtype=torch.int32, device=dev)
+            out_d, lse_d = _compiled_union_dyn(q_d, bi_d, nb_d, off_g)
+            ref_d, rlse_d = trellis_kv_attention_reference(
+                q_d,
+                pool,
+                pt,
+                block_indices=bi_d,
+                num_blocks=nb_d,
+                is_causal=True,
+                window_left=512,
+                query_offset=off_g,
+            )
+            _assert_sparse_parity(out_d, lse_d, ref_d, rlse_d)
+        assert counter.frame_count == 1
+
+        # 3. opcheck on grouped union + overflow batch.
+        q32 = _make_peaky_query(k_raw, batch, q_heads, 32, seed=530)
+        bi32, nb32 = _build_mixed_union_overflow_routes(
+            batch=batch,
+            kv_heads=kv_heads,
+            seq_q=32,
+            max_blocks=12,
+            total_blks=total_blks,
+            per_head=False,
+            dev=dev,
+        )
+        res_u = torch.library.opcheck(
+            torch.ops.piper_kernels.trellis_attention_decode.default,
+            (
+                q32,
+                *pool.buffers(),
+                pt,
+                None,
+                bi32,
+                nb32,
+                None,
+                None,
+                None,
+                None,
+                None,
+                True,
+                0,
+                512,
+                -1,
+                off_g,
+                -1,
+            ),
+            test_utils=_OPCHECK_UTILS,
+        )
+        assert set(res_u.values()) == {"SUCCESS"}
+
+
+@pytest.mark.gpu
+@_REQUIRE_TRELLIS_KV_GPU
+@pytest.mark.parametrize("head_dim", [128, 256])
+def test_trellis_bm256_mask32_dense_and_duplicate_overflow_parity(head_dim: int) -> None:
+    """Verify BLOCK_M=256 (G_Q=32, 32-bit mask), dense prefill, 1-D shared, and 32/33-dup parity."""
+    dev = torch.device("cuda")
+    torch.manual_seed(600 + head_dim)
+    batch, kv_heads, gqa, page_tokens = 2, 2, 8, 64
+    q_heads = kv_heads * gqa
+    num_pages = 8
+    total_blks = num_pages * (page_tokens // 4)
+    pool = TrellisKVPagePool.empty(
+        num_pages, kv_heads, head_dim, page_tokens=page_tokens, key_bpw=4, value_bpw=4, device=dev
+    )
+    k_raw, v_raw = _make_structured_kv(
+        num_pages,
+        kv_heads,
+        page_tokens,
+        head_dim,
+        device=dev,
+        dtype=torch.bfloat16,
+        seed=601 + head_dim,
+    )
+    freeze_trellis_kv_pages_(
+        k_raw, v_raw, pool, torch.arange(num_pages, dtype=torch.int32, device=dev)
+    )
+    pt = torch.arange(num_pages, dtype=torch.int32, device=dev).expand(batch, -1).contiguous()
+    np_t = torch.full((batch,), num_pages, dtype=torch.int32, device=dev)
+    seq_q = 260  # Exercises G_Q=32 / BLOCK_M=256 plus non-multiple-of-32 tail group (4 queries).
+    q = _make_peaky_query(k_raw, batch, q_heads, seq_q, seed=602 + head_dim)
+
+    with torch.inference_mode():
+        # 1. Dense prefill at BLOCK_M=256 (unbounded and causal + sliding window).
+        for causal, wl in ((False, None), (True, 192)):
+            out_d, lse_d = trellis_attention_decode(
+                q,
+                pool,
+                pt,
+                num_pages=np_t,
+                is_causal=causal,
+                window_left=wl,
+                return_lse=True,
+            )
+            ref_d, rlse_d = trellis_kv_attention_reference(
+                q, pool, pt, num_pages=np_t, is_causal=causal, window_left=wl
+            )
+            _assert_sparse_parity(out_d, lse_d, ref_d, rlse_d)
+
+        # 2. 1-D shared sparse with causal + sliding window at G_Q=32 (MASK_WORDS=4).
+        bi_1d = torch.randint(0, total_blks, (batch, kv_heads, 32), dtype=torch.int32, device=dev)
+        nb_1d = torch.full((batch,), 32, dtype=torch.int32, device=dev)
+        out_1d, lse_1d = trellis_attention_decode(
+            q,
+            pool,
+            pt,
+            block_indices=bi_1d,
+            num_blocks=nb_1d,
+            is_causal=True,
+            window_left=200,
+            query_offset=200,
+            return_lse=True,
+        )
+        ref_1d, rlse_1d = trellis_kv_attention_reference(
+            q,
+            pool,
+            pt,
+            block_indices=bi_1d,
+            num_blocks=nb_1d,
+            is_causal=True,
+            window_left=200,
+            query_offset=200,
+        )
+        _assert_sparse_parity(out_1d, lse_1d, ref_1d, rlse_1d)
+
+        # 3. Per-query sparse at Q=260 with mixed high-overlap + overflow groups + causal window.
+        bi_2d, nb_2d = _build_mixed_union_overflow_routes(
+            batch=batch,
+            kv_heads=kv_heads,
+            seq_q=seq_q,
+            max_blocks=12,
+            total_blks=total_blks,
+            per_head=True,
+            dev=dev,
+        )
+        out_2d, lse_2d = trellis_attention_decode(
+            q,
+            pool,
+            pt,
+            block_indices=bi_2d,
+            num_blocks=nb_2d,
+            is_causal=True,
+            window_left=256,
+            query_offset=220,
+            return_lse=True,
+        )
+        ref_2d, rlse_2d = trellis_kv_attention_reference(
+            q,
+            pool,
+            pt,
+            block_indices=bi_2d,
+            num_blocks=nb_2d,
+            is_causal=True,
+            window_left=256,
+            query_offset=220,
+        )
+        _assert_sparse_parity(out_2d, lse_2d, ref_2d, rlse_2d)
+
+        # 4. Per-query duplicate multiplicity boundary: 32 identical copies (fits hash table)
+        #    and 33 identical copies (overflows 5-bit dup_idx -> zero-sync MODE 0 fallback).
+        if head_dim == 256:
+            q_dup = q[:, :, :32, :].contiguous()
+            for n_dups in (32, 33):
+                bi_dup = torch.full(
+                    (batch, kv_heads, 32, n_dups + 2), 3, dtype=torch.int32, device=dev
+                )
+                bi_dup[:, :, :, -2] = 7
+                bi_dup[:, :, :, -1] = 11
+                nb_dup = torch.full((batch, 32), n_dups + 2, dtype=torch.int32, device=dev)
+                out_dup, lse_dup = trellis_attention_decode(
+                    q_dup,
+                    pool,
+                    pt,
+                    block_indices=bi_dup,
+                    num_blocks=nb_dup,
+                    return_lse=True,
+                )
+                ref_dup, rlse_dup = trellis_kv_attention_reference(
+                    q_dup, pool, pt, block_indices=bi_dup, num_blocks=nb_dup
+                )
+                _assert_sparse_parity(out_dup, lse_dup, ref_dup, rlse_dup)

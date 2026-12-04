@@ -4,11 +4,12 @@ Module map:
 - ``policy.py``: Triton-free RDNA4 target support and decode/Split-KV schedule selection.
 - ``encoder.py``: RDNA4 Viterbi forward Gluon kernel and encoder plan builder.
 - ``attention.py``: RDNA4 paged/sparse Gluon attention kernel and attention plan builder.
+- ``sparse_union.py``: RDNA4 lock-free LDS hash-table sparse block union Gluon kernel.
 """
 
 from __future__ import annotations
 
-from . import attention, encoder, policy
+from . import attention, encoder, policy, sparse_union
 from .attention import plan_attention_rdna4
 from .encoder import plan_encoder_rdna4
 
@@ -18,4 +19,5 @@ __all__ = [
     "plan_attention_rdna4",
     "plan_encoder_rdna4",
     "policy",
+    "sparse_union",
 ]

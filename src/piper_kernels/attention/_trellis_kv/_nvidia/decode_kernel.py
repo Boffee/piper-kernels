@@ -165,14 +165,20 @@ def _m0_get_q_scale(
     gid,
     BLOCK_M: gl.constexpr,
     STREAM_Q_SCALE: gl.constexpr,
+    IS_FALLBACK_M0: gl.constexpr = False,
+    SPARSE_GROUP_Q: gl.constexpr = 1,
+    FALLBACK_M_PAD: gl.constexpr = 1,
+    GQA: gl.constexpr = 1,
 ):
     """Return ``(qs0, qs1)``, streaming L1-hot ``q_scale`` in windowed >=5 bpw to save 2 regs."""
     if STREAM_Q_SCALE:
-        q_sc_row = (
-            ctaid_i32(1).to(gl.int64) * M_pad
-            + ctaid_i32(0).to(gl.int64) * BLOCK_M
-            + gid.to(gl.int64)
+        m_blk = ctaid_i32(0).to(gl.int64)
+        m_row_base = (
+            ((m_blk // SPARSE_GROUP_Q) * FALLBACK_M_PAD + (m_blk % SPARSE_GROUP_Q) * GQA)
+            if IS_FALLBACK_M0
+            else (m_blk * BLOCK_M)
         )
+        q_sc_row = ctaid_i32(1).to(gl.int64) * M_pad + m_row_base + gid.to(gl.int64)
         return gl.load(q_scale_ptr + q_sc_row), gl.load(q_scale_ptr + q_sc_row + 8)
     return q_scale0, q_scale1
 
@@ -241,6 +247,8 @@ def _merge_store_warps_kpair(
     kp: gl.constexpr,
     HEAD_DIM: gl.constexpr,
     NUM_WARPS: gl.constexpr,
+    MASK_GQA: gl.constexpr = False,
+    GQA: gl.constexpr = 1,
 ):
     """Merge ``NUM_WARPS`` warps' scaled [16, 32] accumulators in SMEM and write ``out_rot``."""
     st_r0 = smem_addr + (warp_id * 512 + gid * 32 + d_off_a) * 4
@@ -262,10 +270,25 @@ def _merge_store_warps_kpair(
         val = lds_f32(rd_addr, 0)
         for w in gl.static_range(1, NUM_WARPS):
             val = val + lds_f32(rd_addr, w * 2048)
-        gl.store(
-            out_rot_ptr + out_tile_base + r.to(gl.int64) * HEAD_DIM + kp * 32 + lane.to(gl.int64),
-            val,
-        )
+        if MASK_GQA:
+            gl.store(
+                out_rot_ptr
+                + out_tile_base
+                + r.to(gl.int64) * HEAD_DIM
+                + kp * 32
+                + lane.to(gl.int64),
+                val,
+                mask=r < GQA,
+            )
+        else:
+            gl.store(
+                out_rot_ptr
+                + out_tile_base
+                + r.to(gl.int64) * HEAD_DIM
+                + kp * 32
+                + lane.to(gl.int64),
+                val,
+            )
     gl.barrier()
 
 
@@ -285,6 +308,8 @@ def _trellis_decode_m0_nvidia_kernel(
     num_blocks_ptr,  # [B] or [B, Q] int32 (dummy when not IS_SPARSE_BLK4)
     tail_len_ptr,  # [B] int32 (dummy when not HAS_TAIL_LEN)
     q_offsets_ptr,  # [B] int32 (dummy when not HAS_Q_OFFSETS)
+    union_mask_ptr,  # [B, (Hkv,) n_groups, u_cap, 2] int32 (unused in MODE 0)
+    union_cnt_ptr,  # [B, (Hkv,) n_groups] int32 (dummy when not IS_FALLBACK_M0)
     out_rot_ptr,  # [B, H_eff, split_k, M_pad, D] fp32
     lse_ptr,  # [B, H_eff, split_k, M_pad] fp32 (base-2 log)
     k_bs_s0,
@@ -299,6 +324,7 @@ def _trellis_decode_m0_nvidia_kernel(
     bt_s1,
     bt_sq,
     nb_sb,
+    nb_sh,
     nb_sq,
     seq_q,
     M_pad,
@@ -311,6 +337,7 @@ def _trellis_decode_m0_nvidia_kernel(
     q_offset_scalar,
     split_k,
     H_eff,
+    n_union_groups,
     GQA: gl.constexpr,
     PACK_GQA: gl.constexpr,
     HAS_PAGE_TABLE: gl.constexpr,
@@ -327,8 +354,13 @@ def _trellis_decode_m0_nvidia_kernel(
     PAGE_TOK: gl.constexpr,
     K_BPW: gl.constexpr,
     V_BPW: gl.constexpr,
+    HAS_UNION_MASK: gl.constexpr = False,
+    SPARSE_GROUP_Q: gl.constexpr = 1,
+    IS_FALLBACK_M0: gl.constexpr = False,
+    FALLBACK_M_PAD: gl.constexpr = 1,
 ):
     """MODE 0 decode kernel: Split-N (D=128) and Split-D (D=256) with 8 KB SMEM footprint."""
+    _ = (union_mask_ptr, nb_sh, HAS_UNION_MASK)
     SPLIT_D: gl.constexpr = HEAD_DIM == 256
     HAS_WINDOW: gl.constexpr = (not IS_SPARSE_BLK4) and (HAS_WIN_LEFT or HAS_WIN_RIGHT)
     HAS_SPARSE_WINDOW: gl.constexpr = IS_SPARSE_BLK4 and (HAS_WIN_LEFT or HAS_WIN_RIGHT)
@@ -347,8 +379,18 @@ def _trellis_decode_m0_nvidia_kernel(
     b = bh_eff // H_eff
     h_eff = bh_eff % H_eff
     h_kv = h_eff if PACK_GQA else (h_eff // GQA)
+
+    if IS_FALLBACK_M0:
+        grp_fb = m_block // SPARSE_GROUP_Q
+        q_loc_fb = m_block % SPARSE_GROUP_Q
+        uc_off = (bh_eff if SPARSE_PER_HEAD else b).to(gl.int64) * n_union_groups + grp_fb.to(
+            gl.int64
+        )
+        if gl.load(union_cnt_ptr + uc_off).to(gl.int32) >= 0:
+            return
+
     q_idx = (
-        (m_block if M_BLOCKS_PER_Q == 1 else (m_block // M_BLOCKS_PER_Q))
+        (m_block if (IS_FALLBACK_M0 or M_BLOCKS_PER_Q == 1) else (m_block // M_BLOCKS_PER_Q))
         if (IS_SPARSE_BLK4 and SPARSE_PER_QUERY)
         else 0
     )
@@ -366,7 +408,10 @@ def _trellis_decode_m0_nvidia_kernel(
     d_half = warp_id if SPLIT_D else zero_i32
     is_last_d = d_half == 1
 
-    q_row0 = m_block * BLOCK_M + gid
+    m_row_base = (
+        (grp_fb * FALLBACK_M_PAD + q_loc_fb * GQA) if IS_FALLBACK_M0 else (m_block * BLOCK_M)
+    )
+    q_row0 = m_row_base + gid
     q_row1 = q_row0 + 8
 
     active_items, t_start, t_end, k_lo0, k_lo1, k_hi0, k_hi1 = _compute_tile_window_bounds(
@@ -394,7 +439,7 @@ def _trellis_decode_m0_nvidia_kernel(
     # Single per-lane Q base pointer (constant byte offsets inside _load_q_chunk prevent LLVM LICM
     # from hoisting 16 separate 64-bit pointers into 32 registers across the tile loop).
     q_tile_ptr = q_int8_ptr.to(gl.pointer_type(gl.uint32)) + (
-        bh_eff.to(gl.int64) * M_pad + m_block.to(gl.int64) * BLOCK_M
+        bh_eff.to(gl.int64) * M_pad + m_row_base.to(gl.int64)
     ) * (HEAD_DIM // 4)
     q_base_ptr = q_tile_ptr + (gid * (HEAD_DIM // 4) + (d_half * 32 if SPLIT_D else 0) + tid4).to(
         gl.int64
@@ -487,7 +532,17 @@ def _trellis_decode_m0_nvidia_kernel(
                 _store_qk4_smem(qk_st_base, qk_sg, sg * 512)
             elif sg == 0:
                 qs0, qs1 = _m0_get_q_scale(
-                    q_scale_ptr, q_scale0, q_scale1, M_pad, gid, BLOCK_M, STREAM_Q_SCALE
+                    q_scale_ptr,
+                    q_scale0,
+                    q_scale1,
+                    M_pad,
+                    gid,
+                    BLOCK_M,
+                    STREAM_Q_SCALE,
+                    IS_FALLBACK_M0,
+                    SPARSE_GROUP_Q,
+                    FALLBACK_M_PAD,
+                    GQA,
                 )
                 s0 = _m0_scale_sg(
                     qk_sg, qs0, qs1, ks_rd, t_abs0, k_lo0, k_hi0, k_lo1, k_hi1, 0,
@@ -520,7 +575,17 @@ def _trellis_decode_m0_nvidia_kernel(
         if SPLIT_D:
             gl.barrier()
             qs0, qs1 = _m0_get_q_scale(
-                q_scale_ptr, q_scale0, q_scale1, M_pad, gid, BLOCK_M, STREAM_Q_SCALE
+                q_scale_ptr,
+                q_scale0,
+                q_scale1,
+                M_pad,
+                gid,
+                BLOCK_M,
+                STREAM_Q_SCALE,
+                IS_FALLBACK_M0,
+                SPARSE_GROUP_Q,
+                FALLBACK_M_PAD,
+                GQA,
             )
             qk_rd_lo = smem_addr + lane * 4
             s0 = _m0_scale_sg(
@@ -616,7 +681,20 @@ def _trellis_decode_m0_nvidia_kernel(
         out_row1,
         lse_row0,
         lse_row1,
-    ) = _epilogue_coords(split_k, M_pad, BLOCK_M, HEAD_DIM, THREADS, SPLIT_D, False, layout)
+    ) = _epilogue_coords(
+        split_k,
+        M_pad,
+        BLOCK_M,
+        HEAD_DIM,
+        THREADS,
+        SPLIT_D,
+        False,
+        layout,
+        IS_FALLBACK_M0,
+        SPARSE_GROUP_Q,
+        FALLBACK_M_PAD,
+        GQA,
+    )
 
     if (not SPLIT_D) and NUM_WARPS > 1:
         gl.barrier()
@@ -666,35 +744,50 @@ def _trellis_decode_m0_nvidia_kernel(
         inv_g1 = gl.where(has1, 1.0 / gl.maximum(den_glob1, 1e-30), 0.0)
         lse0 = gl.where(has0, m_glob0 + gl.log2(gl.maximum(den_glob0, 1e-30)), -float("inf"))
         lse1 = gl.where(has1, m_glob1 + gl.log2(gl.maximum(den_glob1, 1e-30)), -float("inf"))
-        gl.store(lse_ptr + lse_row0, lse0, mask=(warp_id_e == 0) & (tid4_e == 0))
-        gl.store(lse_ptr + lse_row1, lse1, mask=(warp_id_e == 0) & (tid4_e == 0))
+        lse_m0 = (
+            ((warp_id_e == 0) & (tid4_e == 0) & (gid_e < GQA))
+            if IS_FALLBACK_M0
+            else ((warp_id_e == 0) & (tid4_e == 0))
+        )
+        lse_m1 = (
+            ((warp_id_e == 0) & (tid4_e == 0) & ((gid_e + 8) < GQA))
+            if IS_FALLBACK_M0
+            else ((warp_id_e == 0) & (tid4_e == 0))
+        )
+        gl.store(lse_ptr + lse_row0, lse0, mask=lse_m0)
+        gl.store(lse_ptr + lse_row1, lse1, mask=lse_m1)
 
         sc0 = my_w0 * inv_g0
         sc1 = my_w1 * inv_g1
-        out_tile_base = (split_base + m_block_e * 16) * HEAD_DIM
+        m_row_tile_e = (
+            ((m_block_e // SPARSE_GROUP_Q) * FALLBACK_M_PAD + (m_block_e % SPARSE_GROUP_Q) * GQA)
+            if IS_FALLBACK_M0
+            else (m_block_e * 16)
+        )
+        out_tile_base = (split_base + m_row_tile_e) * HEAD_DIM
         gl.barrier()
 
         _merge_store_warps_kpair(
             smem_addr, acc0, sc0, sc1, out_rot_ptr, out_tile_base,
-            warp_id_e, lane_e, gid_e, d_off_a, 0, HEAD_DIM, NUM_WARPS,
+            warp_id_e, lane_e, gid_e, d_off_a, 0, HEAD_DIM, NUM_WARPS, IS_FALLBACK_M0, GQA,
         )  # fmt: skip
         _merge_store_warps_kpair(
             smem_addr, acc1, sc0, sc1, out_rot_ptr, out_tile_base,
-            warp_id_e, lane_e, gid_e, d_off_a, 1, HEAD_DIM, NUM_WARPS,
+            warp_id_e, lane_e, gid_e, d_off_a, 1, HEAD_DIM, NUM_WARPS, IS_FALLBACK_M0, GQA,
         )  # fmt: skip
         _merge_store_warps_kpair(
             smem_addr, acc2, sc0, sc1, out_rot_ptr, out_tile_base,
-            warp_id_e, lane_e, gid_e, d_off_a, 2, HEAD_DIM, NUM_WARPS,
+            warp_id_e, lane_e, gid_e, d_off_a, 2, HEAD_DIM, NUM_WARPS, IS_FALLBACK_M0, GQA,
         )  # fmt: skip
         _merge_store_warps_kpair(
             smem_addr, acc3, sc0, sc1, out_rot_ptr, out_tile_base,
-            warp_id_e, lane_e, gid_e, d_off_a, 3, HEAD_DIM, NUM_WARPS,
+            warp_id_e, lane_e, gid_e, d_off_a, 3, HEAD_DIM, NUM_WARPS, IS_FALLBACK_M0, GQA,
         )  # fmt: skip
     else:
         _store_direct_epilogue(
             out_rot_ptr, lse_ptr, out_row0, out_row1, lse_row0, lse_row1,
             acc0, acc1, acc2, acc3, running_max0, running_max1, running_denom0, running_denom1,
-            d_half_e, tid4_e, d_off_a, SPLIT_D,
+            d_half_e, tid4_e, d_off_a, SPLIT_D, IS_FALLBACK_M0, GQA, gid_e,
         )  # fmt: skip
 
 

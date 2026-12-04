@@ -53,15 +53,18 @@ def select_decode_schedule(
 
     ``target_ctas_per_wgp`` reflects hardware WGP residency (each RDNA4 WGP contains 2 CUs;
     MODE 0 compiles to <=192 VGPRs / 8 KB LDS -> 4 CTAs/CU = 8 CTAs/WGP; MODE 1 uses 32 KB
-    LDS -> 2 CTAs/CU = 4 CTAs/WGP at bm=64, or 1 CTA/CU = 2 CTAs/WGP at bm=128).
+    LDS -> 2 CTAs/CU = 4 CTAs/WGP at bm=64, 1 CTA/CU = 2 CTAs/WGP at bm=128, or 64 KB LDS /
+    16 warps -> 1 CTA/WGP at bm=256).
     """
     eff_tail_m = m_real if tail_m_real is None else tail_m_real
     if m_real <= 16:
         mode, block_m, num_warps, ctas_per_wgp, max_splits = 0, 16, 4, 8, 128
     elif m_real <= 64:
         mode, block_m, num_warps, ctas_per_wgp, max_splits = 1, 64, 4, 4, 64
-    else:
+    elif m_real <= 128:
         mode, block_m, num_warps, ctas_per_wgp, max_splits = 1, 128, 8, 2, 64
+    else:
+        mode, block_m, num_warps, ctas_per_wgp, max_splits = 1, 256, 16, 1, 64
     return TrellisKVRdna4DecodeSchedule(
         mode=mode,
         block_m=block_m,
