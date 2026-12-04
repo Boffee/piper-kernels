@@ -12,6 +12,7 @@ from piper_kernels._validation import validate_nonnegative_int
 type _SymInt = int | torch.SymInt
 
 _SUPPORTED_KEY_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
+_SUPPORTED_POOLED_DTYPES = (*_SUPPORTED_KEY_DTYPES, torch.int8)
 _MAX_HEAD_DIM = 256
 _INT64_MAX = (1 << 63) - 1
 
@@ -109,6 +110,53 @@ def _check_disjoint_tensors(named_tensors: tuple[tuple[str, torch.Tensor | None]
                 raise ValueError(f"{name_a} and {name_b} must not overlap in storage")
 
 
+def _validate_key_scales(
+    key_scales: torch.Tensor | None,
+    *,
+    is_int8: bool,
+    batch: _SymInt,
+    max_blocks: _SymInt,
+    device: torch.device,
+) -> None:
+    if not is_int8:
+        if key_scales is not None:
+            raise ValueError("key_scales is only valid when pooled_keys has dtype int8")
+        return
+    if key_scales is None:
+        raise ValueError("key_scales is required when pooled_keys has dtype int8")
+    checked = _require_strided_tensor(key_scales, name="key_scales")
+    if checked.device != device:
+        raise ValueError(f"key_scales must be on {device}, got {checked.device}")
+    if checked.dtype is not torch.float32:
+        raise ValueError(f"key_scales must have dtype float32, got {checked.dtype}")
+    expected_shape = (batch, max_blocks)
+    if tuple(checked.shape) != expected_shape:
+        raise ValueError(f"key_scales must have shape {expected_shape}, got {tuple(checked.shape)}")
+    _check_last_dim_contiguous(checked, name="key_scales")
+    _check_no_internal_overlap(checked, name="key_scales")
+
+
+def _check_tail_device_dtype(
+    checked: torch.Tensor,
+    *,
+    device: torch.device,
+    pooled_dtype: torch.dtype,
+) -> None:
+    if checked.device != device:
+        raise ValueError(f"tail_keys must be on {device}, got {checked.device}")
+    if pooled_dtype is torch.int8:
+        if checked.dtype not in _SUPPORTED_KEY_DTYPES:
+            raise ValueError(
+                "tail_keys must have dtype float16, bfloat16, or float32 when pooled_keys "
+                f"is int8, got {checked.dtype}"
+            )
+    elif checked.dtype is not pooled_dtype:
+        raise ValueError(
+            f"tail_keys must match pooled_keys device ({device}) and dtype ({pooled_dtype}), "
+            f"got {checked.device}, {checked.dtype}"
+        )
+
+
 def _validate_tail_keys(
     tail_keys: torch.Tensor | None,
     *,
@@ -116,17 +164,13 @@ def _validate_tail_keys(
     batch: _SymInt,
     head_dim: _SymInt,
     device: torch.device,
-    dtype: torch.dtype,
+    pooled_dtype: torch.dtype,
 ) -> None:
     if k_group > 1:
         if tail_keys is None:
             raise ValueError("tail_keys is required when k_group > 1")
         checked = _require_strided_tensor(tail_keys, name="tail_keys")
-        if checked.device != device or checked.dtype is not dtype:
-            raise ValueError(
-                f"tail_keys must match pooled_keys device ({device}) and dtype ({dtype}), "
-                f"got {checked.device}, {checked.dtype}"
-            )
+        _check_tail_device_dtype(checked, device=device, pooled_dtype=pooled_dtype)
         expected_tail = (batch, k_group - 1, head_dim)
         if tuple(checked.shape) != expected_tail:
             raise ValueError(
@@ -136,11 +180,7 @@ def _validate_tail_keys(
         _check_no_internal_overlap(checked, name="tail_keys")
     elif tail_keys is not None:
         checked = _require_strided_tensor(tail_keys, name="tail_keys")
-        if checked.device != device or checked.dtype is not dtype:
-            raise ValueError(
-                f"tail_keys must match pooled_keys device ({device}) and dtype ({dtype}), "
-                f"got {checked.device}, {checked.dtype}"
-            )
+        _check_tail_device_dtype(checked, device=device, pooled_dtype=pooled_dtype)
         if tuple(checked.shape) != (batch, 0, head_dim):
             raise ValueError(
                 f"tail_keys must have shape ({batch}, 0, {head_dim}) when k_group == 1, "
@@ -191,14 +231,17 @@ class SparseIndexerKeyCache:
     """Caller-owned persistent cache of compressed block-pooled indexer keys and open tails.
 
     Stores:
-    - ``pooled_keys``: ``[batch, max_blocks, head_dim]`` compressed complete-block keys.
+    - ``pooled_keys``: ``[batch, max_blocks, head_dim]`` compressed complete-block keys in
+      ``float16``, ``bfloat16``, ``float32``, or symmetric per-block ``int8``.
     - ``num_tokens``: contiguous 1-D ``int32`` ``[batch]`` committed token count per sequence.
       Committed complete blocks equal ``num_tokens // k_group`` and committed open-group tail
       lengths equal ``num_tokens % k_group``.
     - ``tail_keys``: optional ``[batch, k_group - 1, head_dim]`` raw (un-normed, un-rotated)
-      keys of the currently open partial group when ``k_group > 1``.
+      floating-point keys of the currently open partial group when ``k_group > 1``.
     - ``tail_cos`` / ``tail_sin``: optional ``[batch, rope_dim]`` group-start rotary embeddings
       for the currently open partial group when ``k_group > 1`` and RoPE is enabled.
+    - ``key_scales``: required ``[batch, max_blocks]`` ``float32`` per-block dequantization
+      scales when ``pooled_keys.dtype is torch.int8`` (``None`` for floating-point caches).
 
     Allocation and wrapping are supported on CPU (for host staging), ``meta``, and GPU.
     """
@@ -209,6 +252,7 @@ class SparseIndexerKeyCache:
     tail_keys: torch.Tensor | None = None
     tail_cos: torch.Tensor | None = None
     tail_sin: torch.Tensor | None = None
+    key_scales: torch.Tensor | None = None
 
     def __post_init__(self) -> None:
         k_group = _require_positive_int(self.k_group, name="k_group")
@@ -221,14 +265,14 @@ class SparseIndexerKeyCache:
                 f"pooled_keys must have shape [batch, max_blocks, head_dim], "
                 f"got {tuple(pooled.shape)}"
             )
-        if pooled.dtype not in _SUPPORTED_KEY_DTYPES:
+        if pooled.dtype not in _SUPPORTED_POOLED_DTYPES:
             raise ValueError(
-                f"pooled_keys dtype must be float16, bfloat16, or float32, got {pooled.dtype}"
+                f"pooled_keys dtype must be float16, bfloat16, float32, or int8, got {pooled.dtype}"
             )
         _check_last_dim_contiguous(pooled, name="pooled_keys")
         _check_no_internal_overlap(pooled, name="pooled_keys")
 
-        batch, _max_blocks, head_dim = pooled.shape
+        batch, max_blocks, head_dim = pooled.shape
         if not isinstance(head_dim, torch.SymInt) and (head_dim < 1 or head_dim > _MAX_HEAD_DIM):
             raise ValueError(
                 f"pooled_keys head_dim must be in [1, {_MAX_HEAD_DIM}], got {head_dim}"
@@ -246,13 +290,20 @@ class SparseIndexerKeyCache:
         if not num_tokens.is_contiguous():
             raise ValueError("num_tokens must be contiguous")
 
+        _validate_key_scales(
+            self.key_scales,
+            is_int8=pooled.dtype is torch.int8,
+            batch=batch,
+            max_blocks=max_blocks,
+            device=device,
+        )
         _validate_tail_keys(
             self.tail_keys,
             k_group=k_group,
             batch=batch,
             head_dim=head_dim,
             device=device,
-            dtype=pooled.dtype,
+            pooled_dtype=pooled.dtype,
         )
         _validate_tail_rope(
             self.tail_cos,
@@ -268,6 +319,7 @@ class SparseIndexerKeyCache:
                 ("tail_keys", self.tail_keys),
                 ("tail_cos", self.tail_cos),
                 ("tail_sin", self.tail_sin),
+                ("key_scales", self.key_scales),
             )
         )
 
@@ -281,6 +333,7 @@ class SparseIndexerKeyCache:
         k_group: int = 4,
         rope_dim: int | None = None,
         dtype: torch.dtype = torch.bfloat16,
+        tail_dtype: torch.dtype | None = None,
         rope_dtype: torch.dtype | None = None,
         device: torch.device | str = "cuda",
     ) -> SparseIndexerKeyCache:
@@ -295,9 +348,22 @@ class SparseIndexerKeyCache:
         assert isinstance(resolved_d, int)
         resolved_k_group = _require_positive_int(k_group, name="k_group")
         assert isinstance(resolved_k_group, int)
-        if dtype not in _SUPPORTED_KEY_DTYPES:
-            raise ValueError(f"dtype must be float16, bfloat16, or float32, got {dtype}")
-        resolved_rope_dtype = dtype if rope_dtype is None else rope_dtype
+        if dtype not in _SUPPORTED_POOLED_DTYPES:
+            raise ValueError(f"dtype must be float16, bfloat16, float32, or int8, got {dtype}")
+        is_int8 = dtype is torch.int8
+        if is_int8:
+            resolved_tail_dtype = torch.bfloat16 if tail_dtype is None else tail_dtype
+            if resolved_tail_dtype not in _SUPPORTED_KEY_DTYPES:
+                raise ValueError(
+                    f"tail_dtype must be float16, bfloat16, or float32, got {resolved_tail_dtype}"
+                )
+        else:
+            if tail_dtype is not None and tail_dtype is not dtype:
+                raise ValueError(
+                    f"tail_dtype ({tail_dtype}) must match floating-point dtype ({dtype})"
+                )
+            resolved_tail_dtype = dtype
+        resolved_rope_dtype = resolved_tail_dtype if rope_dtype is None else rope_dtype
         if resolved_rope_dtype not in _SUPPORTED_KEY_DTYPES:
             raise ValueError(
                 f"rope_dtype must be float16, bfloat16, or float32, got {resolved_rope_dtype}"
@@ -307,10 +373,17 @@ class SparseIndexerKeyCache:
         pooled_keys = torch.empty(
             (batch_size, max_blocks, resolved_d), dtype=dtype, device=target_device
         )
+        key_scales = (
+            torch.empty((batch_size, max_blocks), dtype=torch.float32, device=target_device)
+            if is_int8
+            else None
+        )
         num_tokens = torch.zeros((batch_size,), dtype=torch.int32, device=target_device)
         tail_keys = (
             torch.zeros(
-                (batch_size, resolved_k_group - 1, resolved_d), dtype=dtype, device=target_device
+                (batch_size, resolved_k_group - 1, resolved_d),
+                dtype=resolved_tail_dtype,
+                device=target_device,
             )
             if resolved_k_group > 1
             else None
@@ -345,6 +418,7 @@ class SparseIndexerKeyCache:
             tail_keys=tail_keys,
             tail_cos=tail_cos,
             tail_sin=tail_sin,
+            key_scales=key_scales,
         )
 
     @classmethod
@@ -357,6 +431,7 @@ class SparseIndexerKeyCache:
         tail_keys: torch.Tensor | None = None,
         tail_cos: torch.Tensor | None = None,
         tail_sin: torch.Tensor | None = None,
+        key_scales: torch.Tensor | None = None,
     ) -> SparseIndexerKeyCache:
         """Wrap caller-owned tensors zero-copy as a validated ``SparseIndexerKeyCache``."""
         return cls(
@@ -366,6 +441,7 @@ class SparseIndexerKeyCache:
             tail_keys=tail_keys,
             tail_cos=tail_cos,
             tail_sin=tail_sin,
+            key_scales=key_scales,
         )
 
     @property

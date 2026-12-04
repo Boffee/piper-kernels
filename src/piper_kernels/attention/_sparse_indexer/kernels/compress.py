@@ -9,7 +9,7 @@ from __future__ import annotations
 import triton
 import triton.language as tl
 
-from ._common import _as_f32, _as_i64
+from ._common import _as_f32, _as_i64, _round_symmetric_i8
 
 
 @triton.jit
@@ -17,6 +17,7 @@ def _compress_one_group(
     raw_k_ptr,
     tail_k_ptr,
     pooled_k_ptr,
+    key_scales_ptr,
     cos_ptr,
     sin_ptr,
     tail_cos_ptr,
@@ -28,6 +29,7 @@ def _compress_one_group(
     stride_tks,
     stride_pkb,
     stride_pkblk,
+    stride_ksb,
     stride_cb,
     stride_cs,
     stride_sb,
@@ -48,6 +50,7 @@ def _compress_one_group(
     HAS_NORM: tl.constexpr,
     HAS_ROPE: tl.constexpr,
     HAS_PASS: tl.constexpr,
+    QUANTIZE_INT8: tl.constexpr,
     BLOCK_D: tl.constexpr,
     HALF_ROPE_PAD: tl.constexpr,
     PASS_PAD: tl.constexpr,
@@ -134,11 +137,26 @@ def _compress_one_group(
         rot_hi = acc_hi * c_hi + acc_lo * s_hi
 
         out_base = pooled_k_ptr + b_i64 * stride_pkb + _as_i64(dest_block) * stride_pkblk
-        out_dtype = pooled_k_ptr.dtype.element_ty
-        tl.store(out_base + r_lo, rot_lo.to(out_dtype), mask=r_mask)
-        tl.store(out_base + r_hi, rot_hi.to(out_dtype), mask=r_mask)
-        if HAS_PASS:
-            tl.store(out_base + p_d, acc_pass.to(out_dtype), mask=p_mask)
+        if QUANTIZE_INT8:
+            amax = tl.max(
+                tl.where(r_mask, tl.maximum(tl.abs(rot_lo), tl.abs(rot_hi)), 0.0),
+                axis=0,
+            )
+            if HAS_PASS:
+                amax = tl.maximum(amax, tl.max(tl.where(p_mask, tl.abs(acc_pass), 0.0), axis=0))
+            k_sc = amax / 127.0
+            inv_sc = tl.where(amax > 0.0, 127.0 / amax, 0.0)
+            tl.store(out_base + r_lo, _round_symmetric_i8(rot_lo * inv_sc), mask=r_mask)
+            tl.store(out_base + r_hi, _round_symmetric_i8(rot_hi * inv_sc), mask=r_mask)
+            if HAS_PASS:
+                tl.store(out_base + p_d, _round_symmetric_i8(acc_pass * inv_sc), mask=p_mask)
+            tl.store(key_scales_ptr + b_i64 * stride_ksb + _as_i64(dest_block), k_sc)
+        else:
+            out_dtype = pooled_k_ptr.dtype.element_ty
+            tl.store(out_base + r_lo, rot_lo.to(out_dtype), mask=r_mask)
+            tl.store(out_base + r_hi, rot_hi.to(out_dtype), mask=r_mask)
+            if HAS_PASS:
+                tl.store(out_base + p_d, acc_pass.to(out_dtype), mask=p_mask)
     else:
         d_offs = tl.arange(0, BLOCK_D)
         d_mask = d_offs < D_idx
@@ -165,8 +183,15 @@ def _compress_one_group(
             pooled = (pooled * inv_rms) * w
 
         out_base = pooled_k_ptr + b_i64 * stride_pkb + _as_i64(dest_block) * stride_pkblk
-        out_dtype = pooled_k_ptr.dtype.element_ty
-        tl.store(out_base + d_i64, pooled.to(out_dtype), mask=d_mask)
+        if QUANTIZE_INT8:
+            amax = tl.max(tl.where(d_mask, tl.abs(pooled), 0.0), axis=0)
+            k_sc = amax / 127.0
+            inv_sc = tl.where(amax > 0.0, 127.0 / amax, 0.0)
+            tl.store(out_base + d_i64, _round_symmetric_i8(pooled * inv_sc), mask=d_mask)
+            tl.store(key_scales_ptr + b_i64 * stride_ksb + _as_i64(dest_block), k_sc)
+        else:
+            out_dtype = pooled_k_ptr.dtype.element_ty
+            tl.store(out_base + d_i64, pooled.to(out_dtype), mask=d_mask)
 
 
 @triton.jit
@@ -246,6 +271,7 @@ def _compress_and_update_small_kernel(
     raw_k_ptr,
     tail_k_ptr,
     pooled_k_ptr,
+    key_scales_ptr,
     cos_ptr,
     sin_ptr,
     tail_cos_ptr,
@@ -260,6 +286,7 @@ def _compress_and_update_small_kernel(
     stride_tks,
     stride_pkb,
     stride_pkblk,
+    stride_ksb,
     stride_cb,
     stride_cs,
     stride_sb,
@@ -279,6 +306,7 @@ def _compress_and_update_small_kernel(
     HAS_PASS: tl.constexpr,
     HAS_VALID_TOKENS: tl.constexpr,
     COMMIT: tl.constexpr,
+    QUANTIZE_INT8: tl.constexpr,
     BLOCK_D: tl.constexpr,
     HALF_ROPE_PAD: tl.constexpr,
     PASS_PAD: tl.constexpr,
@@ -302,6 +330,7 @@ def _compress_and_update_small_kernel(
             raw_k_ptr,
             tail_k_ptr,
             pooled_k_ptr,
+            key_scales_ptr,
             cos_ptr,
             sin_ptr,
             tail_cos_ptr,
@@ -313,6 +342,7 @@ def _compress_and_update_small_kernel(
             stride_tks,
             stride_pkb,
             stride_pkblk,
+            stride_ksb,
             stride_cb,
             stride_cs,
             stride_sb,
@@ -333,6 +363,7 @@ def _compress_and_update_small_kernel(
             HAS_NORM=HAS_NORM,
             HAS_ROPE=HAS_ROPE,
             HAS_PASS=HAS_PASS,
+            QUANTIZE_INT8=QUANTIZE_INT8,
             BLOCK_D=BLOCK_D,
             HALF_ROPE_PAD=HALF_ROPE_PAD,
             PASS_PAD=PASS_PAD,
@@ -380,6 +411,7 @@ def _compress_blocks_parallel_kernel(
     raw_k_ptr,
     tail_k_ptr,
     pooled_k_ptr,
+    key_scales_ptr,
     cos_ptr,
     sin_ptr,
     tail_cos_ptr,
@@ -393,6 +425,7 @@ def _compress_blocks_parallel_kernel(
     stride_tks,
     stride_pkb,
     stride_pkblk,
+    stride_ksb,
     stride_cb,
     stride_cs,
     stride_sb,
@@ -411,6 +444,7 @@ def _compress_blocks_parallel_kernel(
     HAS_ROPE: tl.constexpr,
     HAS_PASS: tl.constexpr,
     HAS_VALID_TOKENS: tl.constexpr,
+    QUANTIZE_INT8: tl.constexpr,
     BLOCK_D: tl.constexpr,
     HALF_ROPE_PAD: tl.constexpr,
     PASS_PAD: tl.constexpr,
@@ -435,6 +469,7 @@ def _compress_blocks_parallel_kernel(
         raw_k_ptr,
         tail_k_ptr,
         pooled_k_ptr,
+        key_scales_ptr,
         cos_ptr,
         sin_ptr,
         tail_cos_ptr,
@@ -446,6 +481,7 @@ def _compress_blocks_parallel_kernel(
         stride_tks,
         stride_pkb,
         stride_pkblk,
+        stride_ksb,
         stride_cb,
         stride_cs,
         stride_sb,
@@ -466,6 +502,7 @@ def _compress_blocks_parallel_kernel(
         HAS_NORM=HAS_NORM,
         HAS_ROPE=HAS_ROPE,
         HAS_PASS=HAS_PASS,
+        QUANTIZE_INT8=QUANTIZE_INT8,
         BLOCK_D=BLOCK_D,
         HALF_ROPE_PAD=HALF_ROPE_PAD,
         PASS_PAD=PASS_PAD,

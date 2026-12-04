@@ -5,7 +5,8 @@ Module map:
 - ``_ops.py``: boundary validation, ``custom_op`` registration, and public entry points.
 - ``reference.py``: Triton-free FP32 mathematical oracle for parity tests.
 - ``policy.py``: shared Triton-free schedule dataclasses and portable defaults.
-- ``_nvidia/policy.py``: NVIDIA SM80+ score tiling and radix scheduling overrides.
+- ``_amd/policy.py``: AMD ROCm / RDNA4 score tiling (float/INT8) and 10-bit radix overrides.
+- ``_nvidia/policy.py``: NVIDIA SM80+ score tiling (float/INT8) and 11-bit radix overrides.
 - ``driver.py``: query chunking, transient workspace sizing, and GPU launch orchestration.
 - ``kernels/``: shared Triton compute kernels split by stage (``score``, ``radix``, ``compress``).
 """

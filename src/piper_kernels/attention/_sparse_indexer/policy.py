@@ -1,7 +1,8 @@
 """Shared Triton-free schedule dataclasses and portable defaults for sparse indexing.
 
 Kept Triton-free so scheduling decisions can be inspected and unit-tested without
-importing Triton. NVIDIA SM80+ overrides live in ``_nvidia/policy.py``.
+importing Triton. NVIDIA SM80+ overrides live in ``_nvidia/policy.py`` and AMD
+ROCm / RDNA4 overrides live in ``_amd/policy.py``.
 """
 
 from __future__ import annotations
@@ -62,6 +63,7 @@ class SparseIndexerRadixSchedule:
     finalize_warps: int
     single_cta_block_n: int
     single_cta_warps: int
+    hist_bits: int = 11
 
 
 def select_portable_score_schedule(
@@ -69,17 +71,25 @@ def select_portable_score_schedule(
     h_idx: int,
     d_idx: int,
     dtype: torch.dtype,
+    *,
+    key_dtype: torch.dtype | None = None,
 ) -> SparseIndexerScoreSchedule:
-    """Select portable score tiling defaults (validated on AMD RDNA4)."""
+    """Select portable score tiling defaults (safe across CUDA and ROCm targets)."""
     block_q, block_h = resolve_qh_tiling(q_chunk, h_idx)
-    max_bd = 32 if dtype is torch.float32 else 64
-    block_d = max_bd if d_idx >= max_bd else max(16, next_power_of_2(d_idx))
+    is_int8 = key_dtype is torch.int8
+    is_fp32 = not is_int8 and dtype is torch.float32
+    if is_int8:
+        # Minimum BLOCK_D=32 ensures native INT8 MMA/WMMA on both CUDA and ROCm.
+        block_d = 64 if d_idx >= 64 else 32
+    else:
+        max_bd = 32 if is_fp32 else 64
+        block_d = max_bd if d_idx >= max_bd else max(16, next_power_of_2(d_idx))
     return SparseIndexerScoreSchedule(
         block_q=block_q,
         block_h=block_h,
         block_k=64,
         block_d=block_d,
-        num_warps=8 if dtype is torch.float32 else 4,
+        num_warps=8 if is_fp32 else 4,
         num_stages=2,
         swap_grid=False,
     )

@@ -334,9 +334,19 @@ Key contracts:
   speculative MTP verification, pass `commit=False` to write speculative completed blocks
   without mutating `cache.num_tokens` or `cache.tail_*`, then follow up with
   `valid_tokens=accepted_counts` and `commit=True` (zero host readbacks).
+- **Optional symmetric per-block INT8 cache (`dtype=torch.int8`):** Passing
+  `dtype=torch.int8` to `SparseIndexerKeyCache.empty` (with optional floating-point
+  `tail_dtype`, defaulting to `bfloat16`) or wrapping `int8` `pooled_keys` alongside
+  `float32` `key_scales` (`[batch, max_blocks]`) via `SparseIndexerKeyCache.from_tensors`
+  halves pooled key VRAM footprint. `update_sparse_indexer_keys_` fuses per-block
+  symmetric INT8 quantization (`scale = max(|x|) / 127`) into block compression while
+  keeping open-group `tail_keys` in floating point; pass `key_scales=cache.key_scales` to
+  `sparse_indexer_topk` to score against INT8 keys with dynamic per-head INT8 queries.
 - **Fused scoring & deterministic `topk_per_row` (`sparse_indexer_topk`):** Scores
-  `query` (`[batch, seq_q, h_idx, d_idx]`) against `key` (`[batch, k_blocks, d_idx]`)
-  with `sum_h w[b, q, h] * ReLU(scale * dot(q_h, k))` (unit weights when
+  `query` (`[batch, seq_q, h_idx, d_idx]`, `float16`/`bfloat16`/`float32`) against `key`
+  (`[batch, k_blocks, d_idx]`, matching `query.dtype` or `int8` paired with `float32`
+  `key_scales` of shape `[batch, k_blocks]`) with
+  `sum_h w[b, q, h] * ReLU(scale * dot(q_h, k))` (unit weights when
   `head_weights=None`, default `scale = d_idx**-0.5`) over bounded query chunks without
   materializing full `[B, Q, K_blocks]` matrices. Returns `int32` `block_ids`
   (`[batch, seq_q, top_k]`, strictly ascending valid IDs padded with `-1`) and

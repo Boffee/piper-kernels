@@ -54,6 +54,7 @@ def sparse_indexer_topk_reference(
     query_offset: int | torch.Tensor | None = None,
     num_key_blocks: torch.Tensor | None = None,
     return_open_tail: Literal[False] = False,
+    key_scales: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]: ...
 
 
@@ -72,6 +73,7 @@ def sparse_indexer_topk_reference(
     query_offset: int | torch.Tensor | None = None,
     num_key_blocks: torch.Tensor | None = None,
     return_open_tail: Literal[True],
+    key_scales: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]: ...
 
 
@@ -89,6 +91,7 @@ def sparse_indexer_topk_reference(  # noqa: PLR0912, PLR0913, PLR0915
     query_offset: int | torch.Tensor | None = None,
     num_key_blocks: torch.Tensor | None = None,
     return_open_tail: bool = False,
+    key_scales: torch.Tensor | None = None,
 ) -> (
     tuple[torch.Tensor, torch.Tensor]
     | tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
@@ -176,7 +179,12 @@ def sparse_indexer_topk_reference(  # noqa: PLR0912, PLR0913, PLR0915
 
         # Compute FP32 scores: [B, Q, H, D] x [B, 1, D, K] -> [B, Q, K]
         q_f = query.to(torch.float32)
-        k_f = key.to(torch.float32)
+        if key.dtype is torch.int8:
+            if key_scales is None:
+                raise ValueError("key_scales is required when key has dtype int8")
+            k_f = key.to(torch.float32) * key_scales.to(torch.float32).unsqueeze(-1)
+        else:
+            k_f = key.to(torch.float32)
         dots = torch.matmul(q_f, k_f.transpose(-1, -2).unsqueeze(1))
         act = torch.relu(dots * resolved_scale)
         if head_weights is not None:
@@ -287,7 +295,24 @@ def update_sparse_indexer_keys_reference_(  # noqa: PLR0912, PLR0915
                 write_end = min(ob + nb, max_blocks)
                 write_cnt = max(0, write_end - ob)
                 if write_cnt > 0:
-                    cache.pooled_keys[b, ob:write_end] = pooled[:write_cnt].to(cache.dtype)
+                    vals = pooled[:write_cnt]
+                    if cache.dtype is torch.int8:
+                        amax = vals.abs().amax(dim=-1)
+                        scales = amax / 127.0
+                        inv_scales = torch.where(amax > 0.0, 127.0 / amax, torch.zeros_like(amax))
+                        scaled = vals * inv_scales.unsqueeze(-1)
+                        rounded = torch.where(
+                            scaled >= 0.0,
+                            torch.floor(scaled + 0.5),
+                            torch.ceil(scaled - 0.5),
+                        )
+                        cache.pooled_keys[b, ob:write_end] = rounded.clamp(-127.0, 127.0).to(
+                            torch.int8
+                        )
+                        assert cache.key_scales is not None
+                        cache.key_scales[b, ob:write_end] = scales
+                    else:
+                        cache.pooled_keys[b, ob:write_end] = vals.to(cache.dtype)
 
             if commit:
                 if k_group > 1 and cache.tail_keys is not None and nt > 0:

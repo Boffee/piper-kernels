@@ -23,6 +23,13 @@ def _as_f32(x):
 
 
 @triton.jit
+def _round_symmetric_i8(x_scaled):
+    """Symmetric round-half-away-from-zero to ``int8`` clamped to ``[-127, 127]``."""
+    rounded = tl.where(x_scaled >= 0.0, tl.floor(x_scaled + 0.5), tl.ceil(x_scaled - 0.5))
+    return tl.minimum(tl.maximum(rounded, -127.0), 127.0).to(tl.int8)
+
+
+@triton.jit
 def _row_visibility_bounds(
     p_q,
     avail_blocks,
