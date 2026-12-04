@@ -15,6 +15,7 @@ from torch.nn import functional as F  # noqa: N812
 
 type ConvActivation = Literal["none", "silu"]
 type NormGateType = Literal["silu", "sigmoid"]
+type ResidualScaleMode = Literal["identity", "hc_sigmoid"]
 
 
 def _autocast_disabled(device: torch.device) -> AbstractContextManager[object]:
@@ -190,7 +191,35 @@ def causal_conv1d_reference(
     return output
 
 
-def rms_norm_reference(
+def _apply_residual_combine_reference(
+    x: torch.Tensor,
+    residual: torch.Tensor,
+    *,
+    residual_scale: torch.Tensor | None,
+    residual_scale_mode: ResidualScaleMode,
+    residual_aux: torch.Tensor | None,
+    residual_aux_gate: torch.Tensor | None,
+) -> torch.Tensor:
+    delta_f32 = x.to(torch.float32)
+    if residual_aux is not None:
+        aux_f32 = residual_aux.to(torch.float32)
+        if residual_aux_gate is not None:
+            ag_f32 = residual_aux_gate.to(torch.float32)
+            if ag_f32.ndim == x.ndim - 1:
+                ag_f32 = ag_f32.unsqueeze(-1)
+            aux_f32 = torch.sigmoid(ag_f32) * aux_f32
+        delta_f32 = delta_f32 + aux_f32
+    if residual_scale is not None:
+        scale_f32 = residual_scale.to(torch.float32)
+        if residual_scale_mode == "hc_sigmoid":
+            scale_f32 = 2.0 * torch.sigmoid(scale_f32 / residual.shape[-2])
+        delta_f32 = delta_f32.unsqueeze(-2) * scale_f32.unsqueeze(-1)
+    updated = (residual.to(torch.float32) + delta_f32).to(residual.dtype)
+    residual.copy_(updated)
+    return updated.to(torch.float32)
+
+
+def rms_norm_reference(  # noqa: PLR0913
     x: torch.Tensor,
     weight: torch.Tensor | None = None,
     *,
@@ -199,11 +228,18 @@ def rms_norm_reference(
     eps: float = 1e-6,
     weight_offset: float = 0.0,
     residual: torch.Tensor | None = None,
+    residual_scale: torch.Tensor | None = None,
+    residual_scale_mode: ResidualScaleMode = "identity",
+    residual_aux: torch.Tensor | None = None,
+    residual_aux_gate: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Portable FP32-accumulated reference for plain, gated, and residual-add RMSNorm."""
+    """Portable FP32-accumulated reference for plain, grouped, gated, and residual-add RMSNorm."""
+    out_shape = residual.shape if residual is not None else x.shape
     with _autocast_disabled(x.device):
-        if x.numel() == 0:
-            out = x.to(torch.float32) * 0.0
+        if x.numel() == 0 or (residual is not None and residual.numel() == 0):
+            out = x.new_zeros(out_shape, dtype=torch.float32)
+            if x.requires_grad:
+                out = out + (x.to(torch.float32) * 0.0).sum()
             if weight is not None:
                 out = out + weight.to(torch.float32) * 0.0
             if gate is not None:
@@ -211,9 +247,14 @@ def rms_norm_reference(
             return out.to(x.dtype)
 
         if residual is not None:
-            updated = (residual.to(torch.float32) + x.to(torch.float32)).to(residual.dtype)
-            residual.copy_(updated)
-            x_f32 = updated.to(torch.float32)
+            x_f32 = _apply_residual_combine_reference(
+                x,
+                residual,
+                residual_scale=residual_scale,
+                residual_scale_mode=residual_scale_mode,
+                residual_aux=residual_aux,
+                residual_aux_gate=residual_aux_gate,
+            )
         else:
             x_f32 = x.to(torch.float32)
         inv_rms = torch.rsqrt(x_f32.pow(2).mean(dim=-1, keepdim=True) + eps)
@@ -229,6 +270,27 @@ def rms_norm_reference(
             gate_act = F.silu(gate_f32) if gate_type == "silu" else torch.sigmoid(gate_f32)
             out = out * gate_act
         return out.to(x.dtype)
+
+
+def hc_gate_mix_reference(
+    gate: torch.Tensor,
+    x: torch.Tensor,
+) -> torch.Tensor:
+    """Portable FP32-accumulated reference for ``(sigmoid(gate) * x).mean(dim=-2)``."""
+    with _autocast_disabled(x.device):
+        num_groups, hidden_dim = x.shape[-2], x.shape[-1]
+        gate_view = (
+            gate.unflatten(-1, (num_groups, hidden_dim)) if gate.ndim == x.ndim - 1 else gate
+        )
+        if x.numel() == 0:
+            out = x.new_zeros((*x.shape[:-2], hidden_dim), dtype=torch.float32)
+            if x.requires_grad:
+                out = out + (x.to(torch.float32) * 0.0).sum()
+            if gate.requires_grad:
+                out = out + (gate_view.to(torch.float32) * 0.0).sum()
+            return out.to(x.dtype)
+        mixed = (torch.sigmoid(gate_view.to(torch.float32)) * x.to(torch.float32)).mean(dim=-2)
+        return mixed.to(x.dtype)
 
 
 def _l2_normalize_f32(x: torch.Tensor, eps: float) -> torch.Tensor:
@@ -423,8 +485,10 @@ def softplus_decay_gates_reference(
 __all__ = [
     "ConvActivation",
     "NormGateType",
+    "ResidualScaleMode",
     "causal_conv1d_reference",
     "gated_delta_net_reference",
+    "hc_gate_mix_reference",
     "rms_norm_reference",
     "softplus_decay_gates_reference",
 ]

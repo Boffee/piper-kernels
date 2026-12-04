@@ -484,22 +484,35 @@ q, k, v = linear_projections(x, [(w_q, b_q), (w_k, b_k), (w_v, b_v)])
   `norm_eps`, `norm_weight_offset`, `norm_gate`, `norm_gate_type`), mutually exclusive with
   `activation_fn`/`up_first`, as well as optional GPU collective parameters (`mailbox`,
   `collective_timeout_ns`) for single-node tensor parallelism (`prepare_input` also accepts
-  `norm_out` to materialize the pre-rotation normalized hidden state for MoE routers while emitting
-  the rotated INT8 snapshot for experts). When `residual` is provided (inference-only), `residual`
-  is updated in place to `(residual.float() + x.float()).to(residual.dtype)` (where `x` is the
-  all-reduced tensor when `mailbox` is provided) before normalization and encoding, matching
+  `norm_out` to materialize the pre-rotation normalized hidden state for MoE routers or
+  Hyper-Connections stream mixing while emitting the rotated INT8 snapshot for projections).
+  `norm_weight` may be 1-D `[H]` or grouped 2-D `[G, H]`; grouped `[G, H]` weights normalize each
+  group independently over `H` and compose with both per-group weights `[out, H]` and flattened
+  weights `[out, G * H]` (accepting either `[..., G, H]` or flattened `[..., G * H]` inputs). When
+  `residual` is provided (inference-only), `residual` is updated in place to
+  `(residual.float() + x.float()).to(residual.dtype)` (where `x` is the all-reduced tensor when
+  `mailbox` is provided) before normalization and encoding, matching
   `piper_kernels.rms_norm(..., residual=residual)` (`residual` and `norm_out` must have no internal
   element aliasing and must not overlap weights, biases, `norm_weight`, `norm_gate`, each other, or
   partially-overlapping views of `input`; an identical full alias with `input` is allowed). On
   supported GPUs, `ConvRotInt8Tensor` and SM80+/RDNA4 `ConvRotTrellisTensor` / ConvRot `MoEWeights`
-  execute `(residual_add +) rms_norm (+ gate + norm_out) + ConvRot + INT8 quantize` in a single
-  fused Triton kernel, and when `mailbox` is supplied for decode shapes fitting one mailbox slot
-  (`rows <= mailbox.specs.max_blocks`, `K <= 8192`), fuse all five stages (`all_reduce` through
-  INT8 quantization) into one 1-CTA-per-row kernel with transparent two-kernel fallback (`all_reduce`
-  + fused norm/rotate/quantize) for wider/prefill shapes. Heterogeneous `linear_projections` apply
-  the collective, residual update, and RMSNorm once up front so `residual` is never double-added.
-  Precompile mailbox-backed decode calls before the startup host barrier with
-  `with mailbox.warmup_only():`.
+  fuse `(residual_add +) rms_norm (+ gate + norm_out) + ConvRot + INT8 quantize` into a single
+  Triton kernel (including grouped `[G, H]` per-group rows and single-pass flattened rows where
+  `H % group_size == 0` and `next_pow2(G) * max(group_size, next_pow2(H)) <= 8192`, composing
+  grouped `rms_norm` + `prepare_input` for wider or non-divisible grouped rows), and when `mailbox`
+  is supplied for decode shapes fitting one mailbox slot (`rows <= mailbox.specs.max_blocks`,
+  `K <= 8192`), fuse all five stages (`all_reduce` through INT8 quantization) into one 1-CTA-per-row
+  kernel with transparent two-kernel fallback for wider/prefill shapes. Heterogeneous
+  `linear_projections` apply the collective, residual update, and RMSNorm once up front so
+  `residual` is never double-added. Precompile mailbox-backed decode calls before the startup host
+  barrier with `with mailbox.warmup_only():`.
+- For Hyper-Connections multi-stream combine and mixing, `piper_kernels.ops.rms_norm` accepts
+  grouped 2-D `weight: [G, H]` and optional multi-stream `residual_scale` (`[..., G]`,
+  `residual_scale_mode` in `{"identity", "hc_sigmoid"}`), `residual_aux`, and `residual_aux_gate`
+  to fuse in-place stream residual combine + grouped RMSNorm in one kernel, and
+  `piper_kernels.ops.hc_gate_mix(gate, x)` computes FP32-accumulated
+  `(sigmoid(gate) * x).mean(dim=-2)` over `[..., G, H]` streams (accepting `[..., G, H]` or
+  flattened `[..., G * H]` gates).
 - On NVIDIA SM80+ and AMD RDNA4 (`gfx1200`/`gfx1201`), `ConvRotTrellisTensor` and aligned
   ConvRot Trellis `MoEWeights` prepare the exact same dynamic rotated INT8 `(int8, float32)`
   snapshot (`format="convrot_int8"`) as dynamic `ConvRotInt8Tensor` / ConvRot INT8 `MoEWeights`

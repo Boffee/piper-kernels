@@ -735,6 +735,7 @@ def _load_and_update_residual(
 def _apply_norm_scale_gate(
     vals,
     w_ptr,
+    w_group_off,
     gate_ptr,
     g_row_off,
     offs_i64,
@@ -747,7 +748,7 @@ def _apply_norm_scale_gate(
     gate_is_sigmoid: tl.constexpr,
 ):
     if has_norm_weight:
-        w_vals = tl.load(w_ptr + offs_i64 * sw, mask=mask, other=0.0).to(tl.float32)
+        w_vals = tl.load(w_ptr + w_group_off + offs_i64 * sw, mask=mask, other=0.0).to(tl.float32)
         if has_norm_weight_offset:
             w_vals = w_vals + weight_offset
         vals = vals * w_vals
@@ -763,6 +764,7 @@ def _norm_rotate_quantize_tile(
     vals,
     res_ptr,
     w_ptr,
+    w_group_off,
     gate_ptr,
     norm_out_ptr,
     q_ptr,
@@ -800,10 +802,11 @@ def _norm_rotate_quantize_tile(
         vals = h_vals.to(tl.float32)
     if has_rms_norm:
         vals = tl.where(mask, vals, 0.0)
-        inv_rms = tl.rsqrt(tl.sum(vals * vals, axis=0) / row_width.to(tl.float32) + eps)
+        inv_rms = tl.rsqrt(tl.sum(vals * vals, axis=0) / tl.cast(row_width, tl.float32) + eps)
         vals = _apply_norm_scale_gate(
             vals * inv_rms,
             w_ptr,
+            w_group_off,
             gate_ptr,
             g_row_off,
             offs_i64,
@@ -839,6 +842,7 @@ def _rms_norm_rotate_quantize_two_pass(
     x_ptr,
     res_ptr,
     w_ptr,
+    w_group_off,
     gate_ptr,
     norm_out_ptr,
     q_ptr,
@@ -886,6 +890,7 @@ def _rms_norm_rotate_quantize_two_pass(
                 _apply_norm_scale_gate(
                     vals,
                     w_ptr,
+                    w_group_off,
                     gate_ptr,
                     g_row_off,
                     offs_i64,
@@ -923,6 +928,7 @@ def _rms_norm_rotate_quantize_two_pass(
             vals = _apply_norm_scale_gate(
                 vals * inv_rms,
                 w_ptr,
+                w_group_off,
                 gate_ptr,
                 g_row_off,
                 offs_i64,
@@ -947,6 +953,91 @@ def _rms_norm_rotate_quantize_two_pass(
         tl.store(q_ptr + out_row_off + offs_i64, quantized, mask=mask)
 
 
+@triton.jit
+def _grouped_in_row_single_pass(
+    x_ptr,
+    res_ptr,
+    w_ptr,
+    gate_ptr,
+    norm_out_ptr,
+    q_ptr,
+    scale_ptr,
+    static_scale_ptr,
+    row,
+    num_groups,
+    group_dim,
+    x_row_off,
+    r_row_off,
+    g_row_off,
+    n_row_off,
+    out_row_off,
+    sw_group,
+    sw,
+    eps,
+    weight_offset,
+    group_size: tl.constexpr,
+    has_residual: tl.constexpr,
+    has_rms_norm: tl.constexpr,
+    has_norm_weight: tl.constexpr,
+    has_norm_weight_offset: tl.constexpr,
+    has_norm_gate: tl.constexpr,
+    gate_is_sigmoid: tl.constexpr,
+    has_norm_out: tl.constexpr,
+    has_static_scale: tl.constexpr,
+    block_g: tl.constexpr,
+    block_k: tl.constexpr,
+    accelerator_backend: tl.constexpr,
+    reciprocal_scale: tl.constexpr,
+):
+    """Single-pass grouped RMSNorm + ConvRot + INT8 for rows with ``block_g * block_k <= 8192``."""
+    offs_g = tl.arange(0, block_g)[:, None]
+    offs_h = tl.arange(0, block_k)[None, :]
+    mask = (offs_g < num_groups) & (offs_h < group_dim)
+    elem_off = offs_g.to(tl.int64) * group_dim + offs_h.to(tl.int64)
+
+    vals = tl.load(x_ptr + x_row_off + elem_off, mask=mask, other=0.0).to(tl.float32)
+    if has_residual:
+        r_vals = tl.load(res_ptr + r_row_off + elem_off, mask=mask, other=0.0).to(tl.float32)
+        h_vals = (vals + r_vals).to(res_ptr.dtype.element_ty)
+        tl.store(res_ptr + r_row_off + elem_off, h_vals, mask=mask)
+        vals = h_vals.to(tl.float32)
+    vals = tl.where(mask, vals, 0.0)
+    if has_rms_norm:
+        inv_rms = tl.rsqrt(tl.sum(vals * vals, axis=1) / group_dim + eps)[:, None]
+        vals = vals * inv_rms
+        if has_norm_weight:
+            w_off = offs_g.to(tl.int64) * sw_group + offs_h.to(tl.int64) * sw
+            w_vals = tl.load(w_ptr + w_off, mask=mask, other=0.0).to(tl.float32)
+            if has_norm_weight_offset:
+                w_vals = w_vals + weight_offset
+            vals = vals * w_vals
+        if has_norm_gate:
+            g_vals = tl.load(gate_ptr + g_row_off + elem_off, mask=mask, other=0.0).to(tl.float32)
+            g_act = tl.sigmoid(g_vals) if gate_is_sigmoid else (g_vals * tl.sigmoid(g_vals))
+            vals = vals * g_act
+        vals = tl.where(mask, vals, 0.0)
+        if has_norm_out:
+            tl.store(
+                norm_out_ptr + n_row_off + elem_off,
+                vals.to(norm_out_ptr.dtype.element_ty),
+                mask=mask,
+            )
+
+    # Precondition checked at launch: group_size divides both group_dim and block_k, so no
+    # Hadamard group crosses a norm-group boundary and masked tail blocks stay all-zero.
+    flat = tl.reshape(vals, (block_g * block_k,))
+    rot_flat = rotate_hadamard_groups(flat, block_g * block_k, group_size, normalize=True)
+    rotated = tl.reshape(rot_flat, (block_g, block_k))
+    if has_static_scale:
+        scale = tl.load(static_scale_ptr)
+    else:
+        row_amax = tl.max(tl.abs(rotated))
+        scale = tl.maximum(int8_scale_from_max(row_amax, reciprocal_scale), 1e-30)
+    quantized = _quantize_int8(rotated, scale, accelerator_backend)
+    tl.store(q_ptr + out_row_off + elem_off, quantized, mask=mask)
+    tl.store(scale_ptr + row, scale)
+
+
 @triton.jit(do_not_specialize=["rows"])
 def rms_norm_rotate_quantize_rows_kernel(
     x_ptr,
@@ -959,8 +1050,11 @@ def rms_norm_rotate_quantize_rows_kernel(
     static_scale_ptr,
     rows,
     row_width,
+    num_groups,
+    group_dim,
     sx_row,
     sr_row,
+    sw_group,
     sw,
     sg_row,
     sn_row,
@@ -970,12 +1064,15 @@ def rms_norm_rotate_quantize_rows_kernel(
     has_residual: tl.constexpr,
     has_rms_norm: tl.constexpr,
     has_norm_weight: tl.constexpr,
+    is_grouped_weight: tl.constexpr,
+    grouped_in_row: tl.constexpr,
     has_norm_weight_offset: tl.constexpr,
     has_norm_gate: tl.constexpr,
     gate_is_sigmoid: tl.constexpr,
     has_norm_out: tl.constexpr,
     has_static_scale: tl.constexpr,
     single_pass: tl.constexpr,
+    block_g: tl.constexpr,
     block_k: tl.constexpr,
     accelerator_backend: tl.constexpr,
     reciprocal_scale: tl.constexpr = False,
@@ -984,13 +1081,52 @@ def rms_norm_rotate_quantize_rows_kernel(
     row = tl.program_id(0).to(tl.int64)
     if row >= rows:
         return
-    width_i64 = row_width.to(tl.int64)
-    x_row_off = row * sx_row.to(tl.int64)
-    r_row_off = row * sr_row.to(tl.int64)
-    g_row_off = row * sg_row.to(tl.int64)
-    n_row_off = row * sn_row.to(tl.int64)
+    width_i64 = tl.cast(row_width, tl.int64)
+    x_row_off = row * tl.cast(sx_row, tl.int64)
+    r_row_off = row * tl.cast(sr_row, tl.int64)
+    g_row_off = row * tl.cast(sg_row, tl.int64)
+    n_row_off = row * tl.cast(sn_row, tl.int64)
     out_row_off = row * width_i64
 
+    if grouped_in_row:
+        _grouped_in_row_single_pass(
+            x_ptr,
+            res_ptr,
+            w_ptr,
+            gate_ptr,
+            norm_out_ptr,
+            q_ptr,
+            scale_ptr,
+            static_scale_ptr,
+            row,
+            num_groups,
+            group_dim,
+            x_row_off,
+            r_row_off,
+            g_row_off,
+            n_row_off,
+            out_row_off,
+            sw_group,
+            sw,
+            eps,
+            weight_offset,
+            group_size=group_size,
+            has_residual=has_residual,
+            has_rms_norm=has_rms_norm,
+            has_norm_weight=has_norm_weight,
+            has_norm_weight_offset=has_norm_weight_offset,
+            has_norm_gate=has_norm_gate,
+            gate_is_sigmoid=gate_is_sigmoid,
+            has_norm_out=has_norm_out,
+            has_static_scale=has_static_scale,
+            block_g=block_g,
+            block_k=block_k,
+            accelerator_backend=accelerator_backend,
+            reciprocal_scale=reciprocal_scale,
+        )
+        return
+
+    w_group_off = (row % num_groups) * sw_group if (has_norm_weight and is_grouped_weight) else 0
     if single_pass:
         offs = tl.arange(0, block_k)
         offs_i64 = offs.to(tl.int64)
@@ -1000,6 +1136,7 @@ def rms_norm_rotate_quantize_rows_kernel(
             vals,
             res_ptr,
             w_ptr,
+            w_group_off,
             gate_ptr,
             norm_out_ptr,
             q_ptr,
@@ -1035,6 +1172,7 @@ def rms_norm_rotate_quantize_rows_kernel(
         x_ptr,
         res_ptr,
         w_ptr,
+        w_group_off,
         gate_ptr,
         norm_out_ptr,
         q_ptr,
@@ -1193,6 +1331,7 @@ def all_reduce_rms_norm_rotate_quantize_rows_kernel(
             vals,
             res_ptr,
             w_ptr,
+            0,
             gate_ptr,
             norm_out_ptr,
             q_ptr,
@@ -1228,6 +1367,25 @@ def all_reduce_rms_norm_rotate_quantize_rows_kernel(
     _advance_step(state_ptr, base_step, rows)
 
 
+def can_fuse_grouped_in_row(num_groups: int, group_dim: int, group_size: int) -> bool:
+    """Return whether grouped-in-row RMSNorm + ConvRot + INT8 fits the single-pass 2-D tile."""
+    if num_groups <= 0 or group_dim <= 0 or group_dim % group_size != 0:
+        return False
+    block_g = triton.next_power_of_2(num_groups)
+    block_h = max(group_size, triton.next_power_of_2(group_dim))
+    return block_g * block_h <= _FUSED_NORM_SINGLE_PASS_MAX_WIDTH
+
+
+def _select_fused_norm_warps(tile_elems: int) -> int:
+    if tile_elems <= 256:
+        return 2
+    if tile_elems <= 1024:
+        return 4
+    if tile_elems <= 4096:
+        return 8
+    return 16
+
+
 def rms_norm_rotate_quantize_input(
     input_2d: torch.Tensor,
     group_size: int,
@@ -1241,6 +1399,7 @@ def rms_norm_rotate_quantize_input(
     norm_gate_type: str = "silu",
     norm_out_2d: torch.Tensor | None = None,
     input_scale: torch.Tensor | None = None,
+    grouped_in_row: bool = False,
     target: AcceleratorTarget | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Launch fused (residual_add +) rms_norm + ConvRot + INT8 quantization on GPU."""
@@ -1252,20 +1411,33 @@ def rms_norm_rotate_quantize_input(
         return q_out, scale_out
 
     row_width_int = int(row_width)
-    single_pass = row_width_int <= _FUSED_NORM_SINGLE_PASS_MAX_WIDTH
-    if single_pass:
-        block_k = max(group_size, triton.next_power_of_2(row_width_int))
-        if block_k <= 256:
-            num_warps = 2
-        elif block_k <= 1024:
-            num_warps = 4
-        elif block_k <= 4096:
-            num_warps = 8
-        else:
-            num_warps = 16
+    is_grouped_weight = has_rms_norm and norm_weight is not None and norm_weight.ndim == 2
+    if is_grouped_weight:
+        assert norm_weight is not None
+        num_groups_int = int(norm_weight.shape[0])
+        group_dim_int = int(norm_weight.shape[1])
+        sw_group: int | torch.SymInt = norm_weight.stride(0)
+        sw: int | torch.SymInt = norm_weight.stride(1)
     else:
-        block_k = _FUSED_NORM_TWO_PASS_BLOCK_K
-        num_warps = 8
+        num_groups_int = 1
+        group_dim_int = row_width_int
+        sw_group = 0
+        sw = norm_weight.stride(0) if norm_weight is not None else 0
+
+    if grouped_in_row:
+        single_pass = True
+        block_g = triton.next_power_of_2(num_groups_int)
+        block_k = max(group_size, triton.next_power_of_2(group_dim_int))
+        num_warps = _select_fused_norm_warps(block_g * block_k)
+    else:
+        block_g = 1
+        single_pass = row_width_int <= _FUSED_NORM_SINGLE_PASS_MAX_WIDTH
+        if single_pass:
+            block_k = max(group_size, triton.next_power_of_2(row_width_int))
+            num_warps = _select_fused_norm_warps(block_k)
+        else:
+            block_k = _FUSED_NORM_TWO_PASS_BLOCK_K
+            num_warps = 8
 
     has_residual = residual_2d is not None
     has_norm_weight = has_rms_norm and norm_weight is not None
@@ -1288,7 +1460,6 @@ def rms_norm_rotate_quantize_input(
 
     sx_row = input_2d.stride(0)
     sr_row = residual_2d.stride(0) if residual_2d is not None else row_width_int
-    sw = norm_weight.stride(0) if norm_weight is not None else 0
     sg_row = norm_gate_2d.stride(0) if norm_gate_2d is not None else row_width_int
     sn_row = norm_out_2d.stride(0) if norm_out_2d is not None else row_width_int
 
@@ -1304,8 +1475,11 @@ def rms_norm_rotate_quantize_input(
             static_arg,
             rows,
             row_width_int,
+            num_groups_int,
+            group_dim_int,
             sx_row,
             sr_row,
+            sw_group,
             sw,
             sg_row,
             sn_row,
@@ -1315,12 +1489,15 @@ def rms_norm_rotate_quantize_input(
             has_residual=has_residual,
             has_rms_norm=has_rms_norm,
             has_norm_weight=has_norm_weight,
+            is_grouped_weight=is_grouped_weight,
+            grouped_in_row=grouped_in_row,
             has_norm_weight_offset=has_norm_weight_offset,
             has_norm_gate=has_norm_gate,
             gate_is_sigmoid=norm_gate_type == "sigmoid",
             has_norm_out=has_norm_out,
             has_static_scale=has_static_scale,
             single_pass=single_pass,
+            block_g=block_g,
             block_k=block_k,
             accelerator_backend=resolved.backend,
             reciprocal_scale=resolved.is_amd_hip,

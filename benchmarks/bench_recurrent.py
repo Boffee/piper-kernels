@@ -11,16 +11,12 @@ import torch
 from piper_kernels.ops import (
     causal_conv1d,
     gated_delta_net,
+    hc_gate_mix,
     prepare_input,
     rms_norm,
     softplus_decay_gates,
 )
-from piper_kernels.ops._recurrent.reference import (
-    causal_conv1d_reference,
-    gated_delta_net_reference,
-    rms_norm_reference,
-    softplus_decay_gates_reference,
-)
+from piper_kernels.ops._recurrent import reference as recurrent_ref
 from piper_kernels.weights import ConvRotInt8Tensor
 
 
@@ -93,7 +89,7 @@ def _bench_conv1d(dtype: torch.dtype, *, cudagraph: bool = False) -> None:
             )
             ref_us = _bench_us(
                 lambda x_=x, w_=w, s_=state, px_=px, pl_=pl, d_=d, a_=act, c_=commit: (
-                    causal_conv1d_reference(
+                    recurrent_ref.causal_conv1d_reference(
                         x_,
                         w_,
                         dilation=d_,
@@ -143,7 +139,7 @@ def _bench_rms_norm(dtype: torch.dtype, *, cudagraph: bool = False) -> None:
                 cudagraph=cudagraph,
             )
             ref_us = _bench_us(
-                lambda x_=x, w_=w, g_=gate, gt_=gt: rms_norm_reference(
+                lambda x_=x, w_=w, g_=gate, gt_=gt: recurrent_ref.rms_norm_reference(
                     x_,
                     w_,
                     gate=g_,
@@ -227,6 +223,129 @@ def _bench_fused_prepare_input(dtype: torch.dtype, *, cudagraph: bool = False) -
             )
 
 
+def _bench_grouped_hc(dtype: torch.dtype, *, cudagraph: bool = False) -> None:
+    print(f"\n=== Qwen4 grouped rms_norm & HC combine / gate_mix (G=4, {dtype}) ===")
+    for h in (2048, 2560, 5120):
+        w4 = torch.randn(4, h, device="cuda", dtype=dtype)
+        w1_list = [w4[g].contiguous() for g in range(4)]
+        for rows in (1, 4, 512):
+            x4 = torch.randn(rows, 4, h, device="cuda", dtype=dtype)
+            x1 = torch.randn(rows, h, device="cuda", dtype=dtype) * 1e-3
+            res_f = torch.randn(rows, 4, h, device="cuda", dtype=dtype)
+            res_u = res_f.clone()
+            rs = torch.randn(rows, 4, device="cuda", dtype=dtype)
+            aux = torch.randn(rows, h, device="cuda", dtype=dtype) * 1e-3
+            ag = torch.randn(rows, 1, device="cuda", dtype=dtype)
+            gate_up = torch.randn(rows, 4 * h, device="cuda", dtype=dtype)
+
+            with torch.inference_mode():
+                g4_us = _bench_us(
+                    lambda x_=x4, w_=w4: rms_norm(x_, w_, weight_offset=1.0),
+                    cudagraph=cudagraph,
+                )
+                four_1d_us = _bench_us(
+                    lambda x_=x4, ws_=w1_list: torch.stack(
+                        [rms_norm(x_[:, g], ws_[g], weight_offset=1.0) for g in range(4)], dim=-2
+                    ),
+                    cudagraph=cudagraph,
+                )
+                hc_fused_us = _bench_us(
+                    lambda x_=x1, w_=w4, r_=res_f, s_=rs, a_=aux, g_=ag: rms_norm(
+                        x_,
+                        w_,
+                        weight_offset=1.0,
+                        residual=r_,
+                        residual_scale=s_,
+                        residual_scale_mode="hc_sigmoid",
+                        residual_aux=a_,
+                        residual_aux_gate=g_,
+                    ),
+                    cudagraph=cudagraph,
+                )
+                hc_ref_us = _bench_us(
+                    lambda x_=x1, w_=w4, r_=res_u, s_=rs, a_=aux, g_=ag: (
+                        recurrent_ref.rms_norm_reference(
+                            x_,
+                            w_,
+                            weight_offset=1.0,
+                            residual=r_,
+                            residual_scale=s_,
+                            residual_scale_mode="hc_sigmoid",
+                            residual_aux=a_,
+                            residual_aux_gate=g_,
+                        )
+                    ),
+                    warmup=5,
+                    iters=25,
+                    cudagraph=cudagraph,
+                )
+                mix_us = _bench_us(
+                    lambda g_=gate_up, x_=x4: hc_gate_mix(g_, x_),
+                    cudagraph=cudagraph,
+                )
+                mix_ref_us = _bench_us(
+                    lambda g_=gate_up, x_=x4: recurrent_ref.hc_gate_mix_reference(g_, x_),
+                    warmup=5,
+                    iters=25,
+                    cudagraph=cudagraph,
+                )
+            print(
+                f"  4x{h:4d} M={rows:3d}: grouped={g4_us:5.2f}us "
+                f"({four_1d_us / g4_us:4.2f}x vs 4x1D)"
+                f" | hc+norm={hc_fused_us:5.2f}us ({hc_ref_us / hc_fused_us:4.2f}x vs eager)"
+                f" | mix={mix_us:5.2f}us ({mix_ref_us / mix_us:4.2f}x vs eager)"
+            )
+
+    print(f"\n=== Qwen4 grouped prepare_input (G=4 -> K=4H, ConvRot INT8, {dtype}) ===")
+    for h in (2048, 2560, 5120):
+        w_q = ConvRotInt8Tensor.from_hp(
+            torch.randn(256, 4 * h, device="cuda", dtype=dtype) * 0.05, group_size=256
+        )
+        nw = torch.randn(4, h, device="cuda", dtype=dtype)
+        for rows in (1, 4, 512):
+            x4 = torch.randn(rows, 4, h, device="cuda", dtype=dtype)
+            x1 = torch.randn(rows, h, device="cuda", dtype=dtype) * 1e-3
+            res1 = torch.randn(rows, 4, h, device="cuda", dtype=dtype)
+            rs = torch.randn(rows, 4, device="cuda", dtype=dtype)
+            aux = torch.randn(rows, h, device="cuda", dtype=dtype) * 1e-3
+            ag = torch.randn(rows, 1, device="cuda", dtype=dtype)
+            no = torch.empty_like(res1)
+            with torch.inference_mode():
+                two_op_us = _bench_us(
+                    lambda x_=x4, nw_=nw, w_=w_q: prepare_input(
+                        rms_norm(x_, nw_, weight_offset=1.0).flatten(-2), w_
+                    ),
+                    cudagraph=cudagraph,
+                )
+                fused_us = _bench_us(
+                    lambda x_=x4, nw_=nw, w_=w_q, no_=no: prepare_input(
+                        x_, w_, norm_weight=nw_, norm_weight_offset=1.0, norm_out=no_
+                    ),
+                    cudagraph=cudagraph,
+                )
+                hc_two_op_us = _bench_us(
+                    lambda x_=x1, nw_=nw, w_=w_q, r_=res1, s_=rs, a_=aux, g_=ag: prepare_input(
+                        rms_norm(
+                            x_,
+                            nw_,
+                            weight_offset=1.0,
+                            residual=r_,
+                            residual_scale=s_,
+                            residual_scale_mode="hc_sigmoid",
+                            residual_aux=a_,
+                            residual_aux_gate=g_,
+                        ).flatten(-2),
+                        w_,
+                    ),
+                    cudagraph=cudagraph,
+                )
+            print(
+                f"  K={4 * h:5d} M={rows:3d}: grouped={fused_us:6.2f}us "
+                f"(2-op={two_op_us:6.2f}us, {two_op_us / fused_us:4.2f}x)"
+                f" | hc+norm+prep(2-op)={hc_two_op_us:6.2f}us"
+            )
+
+
 def _bench_gdn(dtype: torch.dtype, *, cudagraph: bool = False) -> None:
     print(f"\n=== gated_delta_net ({dtype}) ===")
     cases = [
@@ -281,7 +400,7 @@ def _bench_gdn(dtype: torch.dtype, *, cudagraph: bool = False) -> None:
             commit=commit,
         )
         run_ref = partial(
-            gated_delta_net_reference,
+            recurrent_ref.gated_delta_net_reference,
             q,
             k,
             v,
@@ -337,8 +456,8 @@ def _bench_decay_gates(dtype: torch.dtype, *, cudagraph: bool = False) -> None:
                 cudagraph=cudagraph,
             )
             ref_us = _bench_us(
-                lambda a_=a, b_=b, al_=a_log, dt_=dt_bias: softplus_decay_gates_reference(
-                    a_, b_, al_, dt_
+                lambda a_=a, b_=b, al_=a_log, dt_=dt_bias: (
+                    recurrent_ref.softplus_decay_gates_reference(a_, b_, al_, dt_)
                 ),
                 warmup=5,
                 iters=25,
@@ -365,6 +484,7 @@ def main() -> None:
     _bench_conv1d(dtype, cudagraph=args.cudagraph)
     _bench_rms_norm(dtype, cudagraph=args.cudagraph)
     _bench_fused_prepare_input(dtype, cudagraph=args.cudagraph)
+    _bench_grouped_hc(dtype, cudagraph=args.cudagraph)
     _bench_gdn(dtype, cudagraph=args.cudagraph)
     _bench_decay_gates(dtype, cudagraph=args.cudagraph)
 

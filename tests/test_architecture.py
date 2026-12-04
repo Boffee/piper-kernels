@@ -44,7 +44,7 @@ _TRITON_ALWAYS_COMPILE_ALLOWLIST = frozenset({"tests/_nvidia_resources.py"})
 # Legacy private piper_kernels imports in benchmarks/ (lower/delete on cleanup).
 # Re-baselined after enforcing strict `_` boundaries on all internal kernel/reference modules.
 _BENCHMARK_PRIVATE_IMPORT_MAX: dict[str, int] = {
-    "benchmarks/bench_recurrent.py": 4,
+    "benchmarks/bench_recurrent.py": 1,
     "benchmarks/lib/attention_tuning.py": 4,
     "benchmarks/lib/sparse_piper.py": 1,
     "benchmarks/lib/suite_attention.py": 8,
