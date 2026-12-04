@@ -78,7 +78,7 @@ def test_cuda_capability_matching_distinguishes_family_and_exact_target() -> Non
     )
     for arch, blackwell_expected, sm12x_expected, exact_sm120_expected, trellis_expected in (
         ("sm70", False, False, False, False),
-        ("sm75", False, False, False, True),
+        ("sm75", False, False, False, False),
         ("sm80", False, False, False, True),
         ("sm89", False, False, False, True),
         ("sm90", False, False, False, True),

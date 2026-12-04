@@ -179,8 +179,6 @@ def _load_activate_rotate_tile(
     has_gate_bound: tl.constexpr,
     has_up_bound: tl.constexpr,
     accelerator_backend: tl.constexpr,
-    round_to_logical: tl.constexpr = False,
-    logical_ref_ptr=None,
 ):
     """Load gate/up intermediates, apply activation (+ bounds), and optional ConvRot."""
     inter_i64 = intermediate_size.to(tl.int64)
@@ -204,52 +202,33 @@ def _load_activate_rotate_tile(
         ).to(tl.float32)
         vals = gelu_tanh(vals, accelerator_backend)
     vals = tl.where(k_valid, vals, 0.0)
-    if round_to_logical:
-        # Round activation outputs to logical_dtype before optional FP32 ConvRot rotation.
-        vals = vals.to(
-            logical_ref_ptr.dtype.element_ty  # pyright: ignore[reportOptionalMemberAccess]
-        ).to(tl.float32)
     if group_size > 0:
         vals = rotate_hadamard_groups(vals, block_k, group_size, normalize=True)
     return vals
 
 
 @triton.jit(do_not_specialize=["num_pairs", "gate_bound", "up_bound"])
-def moe_m1_activate_rotate_kernel(
+def moe_activate_kernel(
     mid_ptr,
     act_ptr,
-    logical_ref_ptr,
-    topk_ids_ptr,
-    expert_to_slot_ptr,
+    compact_to_pair_ptr,
     intermediate_size,
-    num_experts,
-    num_slots,
     num_pairs,
     gate_bound,
     up_bound,
     block_size: tl.constexpr,
-    group_size: tl.constexpr,
     is_gated: tl.constexpr,
     up_first: tl.constexpr,
     has_gate_bound: tl.constexpr,
     has_up_bound: tl.constexpr,
     accelerator_backend: tl.constexpr,
-    has_slot_map: tl.constexpr,
 ):
-    """Apply SwiGLU (optionally bounded) or GeLU-tanh and optional ConvRot transform."""
+    """Apply SwiGLU (optionally bounded) or GeLU-tanh for compacted unquantized MoE pairs."""
     n_tiles = tl.cdiv(intermediate_size, block_size)
     tile_idx, k_idx = _unpack_2d_tile_pid(n_tiles)
     if k_idx >= num_pairs:
         return
-    slot = _resolve_slot(
-        topk_ids_ptr,
-        expert_to_slot_ptr,
-        k_idx,
-        num_experts,
-        num_slots,
-        has_slot_map,
-    )
-    if slot < 0:
+    if tl.load(compact_to_pair_ptr + k_idx) < 0:
         return
 
     offs = tile_idx * block_size + tl.arange(0, block_size)
@@ -264,14 +243,12 @@ def moe_m1_activate_rotate_kernel(
         gate_bound,
         up_bound,
         block_k=block_size,
-        group_size=group_size,
+        group_size=0,
         is_gated=is_gated,
         up_first=up_first,
         has_gate_bound=has_gate_bound,
         has_up_bound=has_up_bound,
         accelerator_backend=accelerator_backend,
-        round_to_logical=True,
-        logical_ref_ptr=logical_ref_ptr,
     )
     tl.store(
         act_ptr + pair_i64 * intermediate_size + offs.to(tl.int64),
@@ -281,7 +258,7 @@ def moe_m1_activate_rotate_kernel(
 
 
 @triton.jit
-def _reduce_splitk_slot_value(
+def _reduce_splitk_int8_slot_value(
     partial_ptr,
     input_scale_ptr,
     weight_scale_ptr,
@@ -294,38 +271,22 @@ def _reduce_splitk_slot_value(
     split_stride,
     split_k,
     block_n: tl.constexpr,
-    is_int8: tl.constexpr,
-    has_row_scale: tl.constexpr = False,
     top_k=1,
     scale_by_token: tl.constexpr = False,
 ):
     base_ptr = partial_ptr + pair_idx * out_features + offs_n_i64
-    if is_int8:
-        acc_i32 = tl.zeros((block_n,), dtype=tl.int32)
-        ptr = base_ptr
-        for _ in range(split_k):
-            acc_i32 += tl.load(ptr, mask=n_valid, other=0)
-            ptr += split_stride
-        in_scale = tl.load(input_scale_ptr + (pair_idx // top_k if scale_by_token else pair_idx))
-        w_scale = tl.load(
-            weight_scale_ptr + slot * weight_scale_slot_stride + offs_n_i64,
-            mask=n_valid,
-            other=0.0,
-        )
-        return acc_i32.to(tl.float32) * in_scale * w_scale
-    expert_val = tl.zeros((block_n,), dtype=tl.float32)
+    acc_i32 = tl.zeros((block_n,), dtype=tl.int32)
     ptr = base_ptr
     for _ in range(split_k):
-        expert_val += tl.load(ptr, mask=n_valid, other=0.0)
+        acc_i32 += tl.load(ptr, mask=n_valid, other=0)
         ptr += split_stride
-    if has_row_scale:
-        w_scale = tl.load(
-            weight_scale_ptr + slot * weight_scale_slot_stride + offs_n_i64,
-            mask=n_valid,
-            other=0.0,
-        ).to(tl.float32)
-        return expert_val * w_scale
-    return expert_val
+    in_scale = tl.load(input_scale_ptr + (pair_idx // top_k if scale_by_token else pair_idx))
+    w_scale = tl.load(
+        weight_scale_ptr + slot * weight_scale_slot_stride + offs_n_i64,
+        mask=n_valid,
+        other=0.0,
+    )
+    return acc_i32.to(tl.float32) * in_scale * w_scale
 
 
 @triton.jit(do_not_specialize=["weight_scale_slot_stride", "split_k"])
@@ -344,11 +305,9 @@ def moe_splitk_reduce_kernel(
     top_k,
     split_k,
     block_n: tl.constexpr,
-    is_int8: tl.constexpr,
     has_slot_map: tl.constexpr,
-    has_row_scale: tl.constexpr = False,
 ):
-    """Deterministically reduce Split-K gate/up partials across active slots."""
+    """Deterministically reduce Split-K W8A8 gate/up INT32 partials across active slots."""
     n_tiles = tl.cdiv(out_features, block_n)
     pid_n, k_idx = _unpack_2d_tile_pid(n_tiles)
     if k_idx >= num_pairs:
@@ -368,7 +327,7 @@ def moe_splitk_reduce_kernel(
         return
 
     split_stride = tl.full((), num_pairs, tl.int64) * out_features
-    reduced = _reduce_splitk_slot_value(
+    reduced = _reduce_splitk_int8_slot_value(
         partial_ptr,
         input_scale_ptr,
         weight_scale_ptr,
@@ -381,13 +340,14 @@ def moe_splitk_reduce_kernel(
         split_stride,
         split_k,
         block_n,
-        is_int8,
-        has_row_scale,
         top_k=top_k,
-        scale_by_token=is_int8,
+        scale_by_token=True,
     )
-    out_val = reduced.to(output_ptr.dtype.element_ty) if is_int8 else reduced
-    tl.store(output_ptr + k_idx.to(tl.int64) * out_features + offs_n_i64, out_val, mask=n_valid)
+    tl.store(
+        output_ptr + k_idx.to(tl.int64) * out_features + offs_n_i64,
+        reduced.to(output_ptr.dtype.element_ty),
+        mask=n_valid,
+    )
 
 
 @triton.jit
@@ -413,7 +373,6 @@ def _weighted_reduce_vec_k(
     is_int8: tl.constexpr,
     has_slot_map: tl.constexpr,
     use_compact_map: tl.constexpr,
-    has_row_scale: tl.constexpr,
     is_splitk: tl.constexpr,
 ):
     """Vectorized 2-D weighted reduce over ``[vec_k_block, block_n]`` with parallel K loads."""
@@ -465,23 +424,7 @@ def _weighted_reduce_vec_k(
         ).to(tl.float32)
         expert_vals = acc_i32.to(tl.float32) * in_scales[:, None] * w_scales
     else:
-        if is_splitk:
-            expert_vals = tl.zeros((vec_k_block, block_n), dtype=tl.float32)
-            for s_idx in range(split_k):
-                expert_vals += tl.load(
-                    partial_ptr + tl.full((), s_idx, tl.int64) * split_stride + row_offs,
-                    mask=mask_2d,
-                    other=0.0,
-                ).to(tl.float32)
-        else:
-            expert_vals = tl.load(partial_ptr + row_offs, mask=mask_2d, other=0.0).to(tl.float32)
-        if has_row_scale:
-            w_scales = tl.load(
-                weight_scale_ptr + safe_slots[:, None] * w_stride_i64 + offs_n_i64[None, :],
-                mask=mask_2d,
-                other=0.0,
-            ).to(tl.float32)
-            expert_vals = expert_vals * w_scales
+        expert_vals = tl.load(partial_ptr + row_offs, mask=mask_2d, other=0.0).to(tl.float32)
     return tl.sum(expert_vals * router_weights[:, None], axis=0), had_hit
 
 
@@ -507,7 +450,6 @@ def moe_m1_weighted_reduce_kernel(
     has_slot_map: tl.constexpr,
     accumulate: tl.constexpr,
     use_compact_map: tl.constexpr = False,
-    has_row_scale: tl.constexpr = False,
     vec_k_block: tl.constexpr = 0,
     is_splitk: tl.constexpr = False,
 ):
@@ -544,7 +486,6 @@ def moe_m1_weighted_reduce_kernel(
             is_int8,
             has_slot_map,
             use_compact_map,
-            has_row_scale,
             is_splitk,
         )
     else:
@@ -574,7 +515,7 @@ def moe_m1_weighted_reduce_kernel(
                 )
                 if slot >= 0:
                     had_hit = tl.full((), 1, tl.int32)
-                    expert_val = _reduce_splitk_slot_value(
+                    expert_val = _reduce_splitk_int8_slot_value(
                         partial_ptr,
                         input_scale_ptr,
                         weight_scale_ptr,
@@ -587,8 +528,6 @@ def moe_m1_weighted_reduce_kernel(
                         split_stride,
                         split_k,
                         block_n,
-                        is_int8,
-                        has_row_scale,
                     )
                     router_weight = tl.load(topk_weights_ptr + pair_idx).to(tl.float32)
                     total += expert_val * router_weight
@@ -675,35 +614,6 @@ def moe_prefill_bucket_scatter_kernel(
     tl.store(tile_slots_ptr + tile_id, slot.to(tl.int32), mask=is_tile_start)
     tl.store(tile_m_start_ptr + tile_id, compact_idx.to(tl.int32), mask=is_tile_start)
     tl.store(tile_m_len_ptr + tile_id, tile_len, mask=is_tile_start)
-
-
-@triton.jit
-def moe_prefill_gather_kernel(
-    input_ptr,
-    input_scale_ptr,
-    compact_to_pair_ptr,
-    out_ptr,
-    out_scale_ptr,
-    hidden_size,
-    top_k,
-    block_k: tl.constexpr,
-    has_scale: tl.constexpr,
-):
-    """Gather routed input rows (and optional INT8 scales) into contiguous slot-compacted order."""
-    pid_k = tl.program_id(0)
-    compact_idx = tl.program_id(1).to(tl.int64)
-    pair_id = tl.load(compact_to_pair_ptr + compact_idx).to(tl.int64)
-    if pair_id < 0:
-        return
-    src_row = pair_id // top_k
-    k_offs = pid_k * block_k + tl.arange(0, block_k)
-    k_valid = k_offs < hidden_size
-    stride = hidden_size.to(tl.int64)
-    vals = tl.load(input_ptr + src_row * stride + k_offs, mask=k_valid)
-    tl.store(out_ptr + compact_idx * stride + k_offs, vals, mask=k_valid)
-    if has_scale and pid_k == 0:
-        in_scale = tl.load(input_scale_ptr + src_row)
-        tl.store(out_scale_ptr + compact_idx, in_scale)
 
 
 @dataclass(frozen=True, slots=True)

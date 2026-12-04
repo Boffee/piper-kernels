@@ -28,7 +28,6 @@ from piper_kernels.collectives._mailbox import CollectiveMailbox
 from piper_kernels.collectives._triton import can_fuse_all_reduce_rows
 from piper_kernels.ops._recurrent import _ops as recurrent_ops
 from piper_kernels.ops._recurrent.reference import NormGateType
-from piper_kernels.weights._convrot._rotation import rotate_groups
 from piper_kernels.weights._convrot.int8 import triton as int8_triton
 from piper_kernels.weights._convrot.int8._quantization import (
     validate_activation_scale as validate_int8_activation_scale,
@@ -43,7 +42,6 @@ from piper_kernels.weights._convrot.trellis.tensor import (
 from piper_kernels.weights._convrot.trellis.tensor import (
     validate_storage as validate_trellis_storage,
 )
-from piper_kernels.weights._convrot.triton import rotate_input
 from piper_kernels.weights._dispatch import QuantizedWeight
 from piper_kernels.weights._views import require_untransposed
 
@@ -62,7 +60,6 @@ _VALID_NORM_GATE_TYPES = frozenset({"silu", "sigmoid"})
 type PreparedInputFormat = Literal[
     "dense",
     "convrot_int8",
-    "convrot_rotated",
 ]
 type LinearProjectionSpec = torch.Tensor | tuple[torch.Tensor, torch.Tensor | None]
 
@@ -977,63 +974,6 @@ def _prepare_convrot_int8(
     )
 
 
-def _prepare_moe_convrot_rotated(
-    input: torch.Tensor,  # noqa: A002
-    weights: MoEWeights,
-    *,
-    leading_shape: tuple[int | torch.SymInt, ...],
-    rows: int | torch.SymInt,
-    is_empty: bool,
-    norm_spec: _NormSpec | None,
-    collective_spec: _CollectiveSpec | None,
-) -> PreparedInput:
-    hidden_size = weights.hidden_size
-    if is_empty or input.device.type == "meta":
-        return PreparedInput(
-            format="convrot_rotated",
-            data=input.new_empty((*leading_shape, hidden_size), dtype=torch.float32),
-            logical_dtype=weights.logical_dtype,
-            leading_shape=leading_shape,
-            in_features=hidden_size,
-            group_size=weights.group_size,
-        )
-    is_compiling = torch.compiler.is_compiling()
-    is_fake = _in_fake_mode() or isinstance(input, FakeTensor) or _is_fake_tensor(input)
-    if not is_compiling and not is_fake and not runtime.supports_device(input.device):
-        raise ValueError(
-            f"MoE input preparation requires a supported CUDA or ROCm GPU, got {input.device}"
-        )
-    source = _apply_collective_norm_or_residual(input, collective_spec, norm_spec)
-    if collective_spec is not None and collective_spec.mailbox._is_warmup_only():
-        return PreparedInput(
-            format="convrot_rotated",
-            data=input.new_empty((*leading_shape, hidden_size), dtype=torch.float32),
-            logical_dtype=weights.logical_dtype,
-            leading_shape=leading_shape,
-            in_features=hidden_size,
-            group_size=weights.group_size,
-        )
-    resolved = source.resolve_neg().resolve_conj().contiguous()
-    if not is_compiling and not is_fake:
-        assert isinstance(rows, int)
-        rotated_2d = torch.empty((rows, hidden_size), device=input.device, dtype=torch.float32)
-        rotate_input(
-            resolved.reshape(rows, hidden_size), rotated_2d, weights.group_size, num_warps=4
-        )
-        rotated = rotated_2d.view(*leading_shape, hidden_size)
-    else:
-        with _autocast_disabled(input.device):
-            rotated = rotate_groups(resolved.float(), weights.group_size)
-    return PreparedInput(
-        format="convrot_rotated",
-        data=rotated,
-        logical_dtype=weights.logical_dtype,
-        leading_shape=leading_shape,
-        in_features=hidden_size,
-        group_size=weights.group_size,
-    )
-
-
 def _prepare_moe_weights_input(
     input: torch.Tensor,  # noqa: A002
     weights: MoEWeights,
@@ -1108,41 +1048,27 @@ def _prepare_moe_weights_input(
             in_features=hidden_size,
         )
 
-    is_int8 = weights.weight_format == "convrot_int8" or weights._supports_trellis_int8_prep(
-        input.device
-    )
-    if is_int8:
-        if is_empty:
-            return PreparedInput(
-                format="convrot_int8",
-                data=input.new_empty((*leading_shape, hidden_size), dtype=torch.int8),
-                logical_dtype=weights.logical_dtype,
-                leading_shape=leading_shape,
-                in_features=hidden_size,
-                scale=input.new_empty(leading_shape, dtype=torch.float32),
-                group_size=weights.group_size,
-            )
-        prep_input = (
-            input
-            if (norm_spec is not None or collective_spec is not None)
-            else input.resolve_neg().resolve_conj().contiguous()
-        )
-        return _prepare_convrot_int8(
-            prep_input,
+    if is_empty:
+        return PreparedInput(
+            format="convrot_int8",
+            data=input.new_empty((*leading_shape, hidden_size), dtype=torch.int8),
             logical_dtype=weights.logical_dtype,
             leading_shape=leading_shape,
             in_features=hidden_size,
+            scale=input.new_empty(leading_shape, dtype=torch.float32),
             group_size=weights.group_size,
-            norm_spec=norm_spec,
-            collective_spec=collective_spec,
         )
-
-    return _prepare_moe_convrot_rotated(
-        input,
-        weights,
+    prep_input = (
+        input
+        if (norm_spec is not None or collective_spec is not None)
+        else input.resolve_neg().resolve_conj().contiguous()
+    )
+    return _prepare_convrot_int8(
+        prep_input,
+        logical_dtype=weights.logical_dtype,
         leading_shape=leading_shape,
-        rows=rows,
-        is_empty=is_empty,
+        in_features=hidden_size,
+        group_size=weights.group_size,
         norm_spec=norm_spec,
         collective_spec=collective_spec,
     )

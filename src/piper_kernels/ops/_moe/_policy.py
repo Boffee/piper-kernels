@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+from typing import Literal
+
 import torch
 
 from piper_kernels._triton.targets import GFX120X_ARCHITECTURES, AcceleratorTarget
@@ -9,6 +12,22 @@ from piper_kernels._triton.targets import GFX120X_ARCHITECTURES, AcceleratorTarg
 from . import _schedule
 from ._amd import policy as _amd_policy
 from ._nvidia import policy as _nvidia_policy
+
+type TrellisW8A8DecodePlan = (
+    _nvidia_policy.NvidiaMoeW8A8DecodePlan | _amd_policy.Rdna4MoeInt8DecodePlan
+)
+type TrellisGluonPrefillPlan = (
+    _nvidia_policy.NvidiaMoeGluonPrefillPlan | _amd_policy.Rdna4MoeGluonPrefillPlan
+)
+
+
+@dataclass(frozen=True, slots=True)
+class TrellisMoeExecutionPlan:
+    """Resolved ConvRot Trellis MoE execution plan shared by runtime and offline compile."""
+
+    kind: Literal["w8a8_decode", "prefill"]
+    chunk_rows: int
+    decode_plan: TrellisW8A8DecodePlan | None = None
 
 
 def select_int8_launch_schedule(target: AcceleratorTarget) -> _schedule.Int8LaunchSchedule:
@@ -46,30 +65,129 @@ def select_int8_prefill_schedule(
     )
 
 
-def select_trellis_schedule(
+def plan_trellis_moe_execution(  # noqa: PLR0913 - shared runtime/compile plan inputs
     target: AcceleratorTarget,
     *,
-    batched: bool,
-    num_pairs: int,
-    expected_slots: int,
-) -> _schedule.TrellisMoeSchedule:
-    """Resolve the Trellis GEMV schedule for ``target``."""
+    rows: int,
+    top_k: int,
+    num_slots: int,
+    active_slots_hint: int,
+    logical_dtype: torch.dtype,
+    hidden_size: int,
+    intermediate_size: int,
+    gate_up_out: int,
+    up_block_size: int,
+    down_block_size: int,
+    up_aligned: bool = True,
+    down_aligned: bool = True,
+) -> TrellisMoeExecutionPlan:
+    """Resolve whether ConvRot Trellis MoE runs fused W8A8 GEMV decode or grouped W8A8 prefill."""
+    bytes_per_pair = _schedule.prefill_bytes_per_pair(
+        is_int8=True,
+        hidden_size=hidden_size,
+        intermediate_size=intermediate_size,
+        gate_up_out=gate_up_out,
+        logical_elem_bytes=logical_dtype.itemsize,
+    )
+    regime, chunk_rows = _schedule.select_moe_execution_regime(rows, top_k, bytes_per_pair)
+    expected_slots = min(num_slots, active_slots_hint) if active_slots_hint > 0 else num_slots
+    decode_plan: TrellisW8A8DecodePlan | None = None
     if target.is_nvidia_cuda:
-        return _nvidia_policy.select_trellis_schedule(
-            target, batched=batched, num_pairs=num_pairs, expected_slots=expected_slots
+        decode_plan = _nvidia_policy.select_trellis_w8a8_decode_plan(
+            target,
+            regime=regime,
+            rows=rows,
+            chunk_rows=chunk_rows,
+            top_k=top_k,
+            expected_slots=expected_slots,
+            logical_dtype=logical_dtype,
+            hidden_size=hidden_size,
+            intermediate_size=intermediate_size,
+            gate_up_out=gate_up_out,
+            up_block_size=up_block_size,
+            down_block_size=down_block_size,
+            up_aligned=up_aligned,
+            down_aligned=down_aligned,
         )
+    elif target.is_amd_hip and regime != "prefill":
+        decode_plan = _amd_policy.select_trellis_int8_decode_plan(
+            target,
+            batched=(regime == "batched"),
+            num_pairs=chunk_rows * top_k,
+            expected_slots=expected_slots,
+            logical_dtype=logical_dtype,
+            hidden_size=hidden_size,
+            intermediate_size=intermediate_size,
+            gate_up_out=gate_up_out,
+            up_block_size=up_block_size,
+            down_block_size=down_block_size,
+            up_aligned=up_aligned,
+            down_aligned=down_aligned,
+        )
+    if decode_plan is not None:
+        return TrellisMoeExecutionPlan(
+            kind="w8a8_decode",
+            chunk_rows=chunk_rows,
+            decode_plan=decode_plan,
+        )
+    prefill_chunk_rows = (
+        chunk_rows
+        if regime == "prefill"
+        else _schedule.select_prefill_chunk_rows(rows, top_k, bytes_per_pair)
+    )
+    return TrellisMoeExecutionPlan(kind="prefill", chunk_rows=prefill_chunk_rows)
+
+
+def select_trellis_gluon_prefill_pair(  # noqa: PLR0913 - shared runtime/compile gluon prefill
+    target: AcceleratorTarget,
+    *,
+    chunk_rows: int,
+    top_k: int,
+    num_slots: int,
+    active_slots_hint: int,
+    fallback_block_m: int,
+    hidden_size: int,
+    intermediate_size: int,
+    gate_up_out: int,
+    up_block_size: int,
+    down_block_size: int,
+    up_eligible: bool = True,
+    down_eligible: bool = True,
+) -> TrellisGluonPrefillPlan | None:
+    """Resolve fused Gluon W8A8 prefill schedules and bucket tile height for ``target``."""
     if target.is_amd_hip:
-        return _amd_policy.select_trellis_schedule(
-            target, batched=batched, num_pairs=num_pairs, expected_slots=expected_slots
+        return _amd_policy.select_trellis_gluon_prefill_pair(
+            target,
+            chunk_rows=chunk_rows,
+            top_k=top_k,
+            num_slots=num_slots,
+            active_slots_hint=active_slots_hint,
+            fallback_block_m=fallback_block_m,
+            hidden_size=hidden_size,
+            intermediate_size=intermediate_size,
+            gate_up_out=gate_up_out,
+            up_block_size=up_block_size,
+            down_block_size=down_block_size,
+            up_eligible=up_eligible,
+            down_eligible=down_eligible,
         )
-    return _schedule.default_trellis_schedule(batched=batched)
-
-
-def supports_trellis_int8_prefill(target: AcceleratorTarget) -> bool:
-    """Return whether ``target`` permits routing Trellis prefill through an INT8 backend."""
-    if target.is_nvidia_cuda:
-        return _nvidia_policy.supports_trellis_int8_prefill(target)
-    return True
+    if target.cuda_capability_at_least(8, 0):
+        return _nvidia_policy.select_trellis_gluon_prefill_pair(
+            target,
+            chunk_rows=chunk_rows,
+            top_k=top_k,
+            num_slots=num_slots,
+            active_slots_hint=active_slots_hint,
+            fallback_block_m=fallback_block_m,
+            hidden_size=hidden_size,
+            intermediate_size=intermediate_size,
+            gate_up_out=gate_up_out,
+            up_block_size=up_block_size,
+            down_block_size=down_block_size,
+            up_eligible=up_eligible,
+            down_eligible=down_eligible,
+        )
+    return None
 
 
 def trellis_prefill_scratch_bytes(target: AcceleratorTarget) -> int:

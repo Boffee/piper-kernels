@@ -285,15 +285,8 @@ def validate_named_weight_format(
         return
 
     label = "ConvRot INT8 MoE" if weight_format == "convrot_int8" else "ConvRot Trellis MoE"
-    if (
-        weight_format == "convrot_int8"
-        and accel is not None
-        and accel.is_nvidia_cuda
-        and not accel.cuda_capability_at_least(8)
-    ):
-        raise ValueError(
-            f"ConvRot INT8 MoE requires NVIDIA SM80+ or supported AMD GPU, got {accel}"
-        )
+    if accel is not None and accel.is_nvidia_cuda and not accel.cuda_capability_at_least(8):
+        raise ValueError(f"{label} requires NVIDIA SM80+ or supported AMD GPU, got {accel}")
     _validate_convrot_widths(label, group_size, hidden_size, intermediate_size)
     if weight_format == "convrot_trellis" and block_size is not None:
         validate_block_size(block_size)
@@ -646,9 +639,7 @@ def _validate_op_operands(ops: _MoEOperands) -> tuple[_MoEWeightKind, int, int]:
         )
         if tuple(ops.prepared_data.shape) != (rows, hidden_size):
             raise ValueError("MoE prepared_input does not match input shape")
-        if weight_format == "convrot_int8" or (
-            weight_format == "convrot_trellis" and ops.prepared_data.dtype is torch.int8
-        ):
+        if weight_format != "unquantized":
             if ops.prepared_data.dtype is not torch.int8:
                 raise ValueError("ConvRot INT8 prepared_input data must be int8")
             if ops.prepared_scale is None or ops.prepared_scale.dtype is not torch.float32:
@@ -664,12 +655,10 @@ def _validate_op_operands(ops: _MoEOperands) -> tuple[_MoEWeightKind, int, int]:
                 )
         else:
             if ops.prepared_scale is not None:
-                raise ValueError("MoE prepared_input scale must be None for rotated A16 weights")
-            expected_prepared_dtype = torch.float32 if ops.weights.group_size > 0 else inp.dtype
-            if ops.prepared_data.dtype is not expected_prepared_dtype:
+                raise ValueError("MoE prepared_input scale must be None for unquantized weights")
+            if ops.prepared_data.dtype is not inp.dtype:
                 raise ValueError(
-                    f"MoE prepared_input data must be {expected_prepared_dtype}, "
-                    f"got {ops.prepared_data.dtype}"
+                    f"MoE prepared_input data must be {inp.dtype}, got {ops.prepared_data.dtype}"
                 )
 
     out = ops.out
@@ -827,11 +816,11 @@ def _resolve_gpu_target(
     target = AcceleratorTarget.from_device(device)
     if weight_format == "unquantized":
         return target
-    if weight_format == "convrot_int8":
-        if target.is_nvidia_cuda and not target.cuda_capability_at_least(8):
-            return None
-        return target if int8_backend.select_linear_backend_for_target(target) is not None else None
-    return target if target.supports_trellis_moe else None
+    if target.is_nvidia_cuda and not target.cuda_capability_at_least(8):
+        return None
+    if weight_format == "convrot_trellis" and not target.supports_trellis_moe:
+        return None
+    return target if int8_backend.select_linear_backend_for_target(target) is not None else None
 
 
 def _require_gpu_target(

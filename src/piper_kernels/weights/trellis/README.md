@@ -107,9 +107,9 @@ unrounded FP32 weight path).
 
 ## Backend status & implementations
 
-- **Shared Triton (`_triton.py`, `ops/_linear/convrot/trellis/triton.py`, `ops/_moe/_trellis_triton.py`):**
+- **Shared Triton (`_triton.py`, `ops/_linear/convrot/trellis/triton.py`):**
   Single circular 2-word V=2 L=18 Fix8+Rnd kernel (`decode_int8_kernel`,
-  `decode_slots_int8_kernel`, `trellis_gemv_splitk_kernel`, `trellis_moe_gemv_kernel`).
+  `decode_slots_int8_kernel`, `trellis_gemv_splitk_kernel`).
   Uses `packed32_u24_sad_2states_4_numerators_i32` + `pack_4_fixedpt_int8_u32` on AMD RDNA4,
   `packed32_dp4a_2states_4_numerators_i32` on NVIDIA CUDA, and portable 64-bit extraction
   elsewhere. Handles 4-byte-aligned variable-row 1-D linear bitstreams and 1-D
