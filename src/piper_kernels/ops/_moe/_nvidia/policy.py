@@ -10,15 +10,14 @@ from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.weights.trellis._layout import stored_bytes_bounds
 
 from .._schedule import (
+    BATCH_BLOCK_M,
     BATCH_MAX_ROWS,
     BUCKET_MAX_PAIRS,
     TRELLIS_GEMV_BATCH_BLOCK_M,
-    TRELLIS_GEMV_GFX120X_SPARSE_BLOCK_M,
-    TRELLIS_GEMV_NUM_WARPS,
+    TRELLIS_GEMV_SPARSE_BLOCK_M,
     TRELLIS_LARGE_SCRATCH_BYTES,
     TRELLIS_SCRATCH_BYTES,
     Int8LaunchSchedule,
-    TrellisMoeSchedule,
     cdiv,
 )
 
@@ -26,29 +25,6 @@ from .._schedule import (
 def select_int8_launch_schedule(_target: AcceleratorTarget) -> Int8LaunchSchedule:
     """Resolve NVIDIA ConvRot INT8 MoE K-tiling and pipeline-stage schedule."""
     return Int8LaunchSchedule(block_k=64, num_stages=2, lds_only_fences=False)
-
-
-def select_trellis_schedule(
-    target: AcceleratorTarget,
-    *,
-    batched: bool,
-    num_pairs: int,
-    expected_slots: int,
-) -> TrellisMoeSchedule:
-    """Resolve NVIDIA ConvRot Trellis MoE GEMV schedule for ``target``."""
-    del num_pairs, expected_slots
-    is_sm12x = target.is_sm12x
-    block_m = TRELLIS_GEMV_BATCH_BLOCK_M if batched else 1
-    return TrellisMoeSchedule(
-        block_m=block_m,
-        block_n=2 if is_sm12x else 1,
-        num_warps=TRELLIS_GEMV_NUM_WARPS,
-        unroll_k=2 if is_sm12x else 1,
-        use_dp4a=True,
-        use_sad_u8=False,
-        split_x_loads=False,
-        use_subtile_splitk=is_sm12x,
-    )
 
 
 _SM12X_W8A8_GEMV_BLOCK_SIZES = (64, 128, 192, 256)
@@ -106,16 +82,14 @@ def select_trellis_w8a8_gemv_schedule(
         rows_per_warp = 4
     else:
         block_m = (
-            TRELLIS_GEMV_GFX120X_SPARSE_BLOCK_M
+            TRELLIS_GEMV_SPARSE_BLOCK_M
             if num_pairs < max(1, expected_slots)
             else TRELLIS_GEMV_BATCH_BLOCK_M
         )
         # Single-warp sparse bs=256 CTAs unlock the zero-SMEM 2-stage whole-block pipeline
         # (wpb <= 32) on SM80/SM90/SM12x while keeping dense bm=4 at 4 warps.
         use_single_warp_batched = (
-            not is_consumer_sm8x
-            and block_size == 256
-            and block_m == TRELLIS_GEMV_GFX120X_SPARSE_BLOCK_M
+            not is_consumer_sm8x and block_size == 256 and block_m == TRELLIS_GEMV_SPARSE_BLOCK_M
         )
         num_warps = 1 if use_single_warp_batched else 4
         rows_per_warp = 4
@@ -157,6 +131,87 @@ def use_trellis_w8a8_batched_decode(
         _max_batched_pairs_for_block_size(down_block_size, expected_slots),
     )
     return num_pairs <= max_pairs
+
+
+@dataclass(frozen=True, slots=True)
+class NvidiaMoeW8A8DecodePlan:
+    """Resolved paired NVIDIA SM80+ Trellis ``dp4a`` W8A8 MoE GEMV decode plan."""
+
+    batched: bool
+    up_schedule: NvidiaMoeW8A8GemvSchedule
+    down_schedule: NvidiaMoeW8A8GemvSchedule
+
+    @property
+    def bucket_block_m(self) -> int:
+        """Bucket tile row height shared by token bucketing and both GEMV projections."""
+        return (
+            max(self.up_schedule.block_m, self.down_schedule.block_m)
+            if self.batched
+            else BATCH_BLOCK_M
+        )
+
+
+def select_trellis_w8a8_decode_plan(  # noqa: PLR0913 - pairs up/down decode eligibility
+    target: AcceleratorTarget,
+    *,
+    regime: str,
+    rows: int,
+    chunk_rows: int,
+    top_k: int,
+    expected_slots: int,
+    logical_dtype: torch.dtype,
+    hidden_size: int,
+    intermediate_size: int,
+    gate_up_out: int,
+    up_block_size: int,
+    down_block_size: int,
+    up_aligned: bool = True,
+    down_aligned: bool = True,
+) -> NvidiaMoeW8A8DecodePlan | None:
+    """Select the paired SM80+ Trellis W8A8 ``dp4a`` GEMV decode plan when eligible."""
+    if not target.cuda_capability_at_least(8, 0) or not (up_aligned and down_aligned):
+        return None
+    use_w8a8_decode = regime != "prefill" or (
+        chunk_rows == rows
+        and use_trellis_w8a8_batched_decode(
+            rows=rows,
+            top_k=top_k,
+            expected_slots=expected_slots,
+            up_block_size=up_block_size,
+            down_block_size=down_block_size,
+        )
+    )
+    if not use_w8a8_decode:
+        return None
+    batched = regime != "m1"
+    num_pairs = chunk_rows * top_k
+    up_sched = select_trellis_w8a8_gemv_schedule(
+        target,
+        batched=batched,
+        num_pairs=num_pairs,
+        expected_slots=expected_slots,
+        logical_dtype=logical_dtype,
+        out_features=gate_up_out,
+        in_features=hidden_size,
+        block_size=up_block_size,
+    )
+    down_sched = select_trellis_w8a8_gemv_schedule(
+        target,
+        batched=batched,
+        num_pairs=num_pairs,
+        expected_slots=expected_slots,
+        logical_dtype=logical_dtype,
+        out_features=hidden_size,
+        in_features=intermediate_size,
+        block_size=down_block_size,
+    )
+    if up_sched is None or down_sched is None:
+        return None
+    return NvidiaMoeW8A8DecodePlan(
+        batched=batched,
+        up_schedule=up_sched,
+        down_schedule=down_sched,
+    )
 
 
 NVIDIA_MOE_GLUON_W8A8_MAX_AVG_M = 512
@@ -345,8 +400,3 @@ def trellis_prefill_scratch_bytes(target: AcceleratorTarget) -> int:
     return (
         TRELLIS_LARGE_SCRATCH_BYTES if target.is_cuda_capability(12, 0) else TRELLIS_SCRATCH_BYTES
     )
-
-
-def supports_trellis_int8_prefill(target: AcceleratorTarget) -> bool:
-    """Return whether NVIDIA ``target`` supports Trellis INT8 W8A8 prefill scratch."""
-    return target.cuda_capability_at_least(8)

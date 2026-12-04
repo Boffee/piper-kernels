@@ -256,10 +256,9 @@ projection, or pass `activation_fn="swiglu_clamped"` with positive finite `gate_
 all MoE formats and `up_first` orders (passing bounds with `"swiglu"` or `"gelu_tanh"` raises
 `ValueError`). `prepare_input` with `MoEWeights` returns an independent `PreparedInput` snapshot
 safe to reuse across waves even when accumulating into `out=input` (storing an independent
-contiguous floating-point snapshot with `format="dense"` for `"unquantized"` weights,
-`(int8, float32)` rotated quantized activations with `format="convrot_int8"` for `"convrot_int8"`
-and W8A8-eligible `"convrot_trellis"`, and FP32 rotated activations with `format="convrot_rotated"`
-for non-INT8 `"convrot_trellis"` paths across FP16, BF16, and FP32 inputs). Calling `moe_ffn`
+contiguous floating-point snapshot with `format="dense"` for `"unquantized"` weights and
+`(int8, float32)` rotated quantized activations with `format="convrot_int8"` for both
+`"convrot_int8"` and `"convrot_trellis"` across FP16, BF16, and FP32 inputs). Calling `moe_ffn`
 without `out` returns a freshly allocated contiguous tensor; multi-row (`M > 1`) calls compact
 and batch active expert slots on-device across unquantized, ConvRot INT8, and ConvRot Trellis
 (chunked under a bounded workspace for large prompts).
@@ -510,15 +509,15 @@ q, k, v = linear_projections(x, [(w_q, b_q), (w_k, b_k), (w_v, b_v)])
   `piper_kernels.ops.hc_gate_mix(gate, x)` computes FP32-accumulated
   `(sigmoid(gate) * x).mean(dim=-2)` over `[..., G, H]` streams (accepting `[..., G, H]` or
   flattened `[..., G * H]` gates).
-- On NVIDIA SM80+ and AMD RDNA4 (`gfx1200`/`gfx1201`), `ConvRotTrellisTensor` and
+- On NVIDIA SM80+ and supported AMD GPUs, `ConvRotTrellisTensor` (on SM80+ and RDNA4) and
   ConvRot Trellis `MoEWeights` prepare the exact same dynamic rotated INT8 `(int8, float32)`
   snapshot (`format="convrot_int8"`) as dynamic `ConvRotInt8Tensor` / ConvRot INT8 `MoEWeights`
   with matching `group_size`. A single `prepare_input` call can be passed to `linear_prepared`,
   `piper_kernels.ffn(..., prepared_input=prepared)`, and
   `piper_kernels.moe_ffn(..., prepared_input=prepared)` with bit-exact parity. On GPUs
-  without Trellis W8A8 support (such as NVIDIA SM75), `ConvRotTrellisTensor` prepares a dense
-  activation (`format="dense"`) while ConvRot `MoEWeights` prepare FP32 rotated activations
-  (`format="convrot_rotated"`). Quantized input preparation and fused `norm_*` options raise
+  without Trellis linear W8A8 support (such as NVIDIA SM75), `ConvRotTrellisTensor` prepares a
+  dense activation (`format="dense"`), while quantized `MoEWeights` execution requires NVIDIA
+  SM80+ or a supported AMD GPU. Quantized input preparation and fused `norm_*` options raise
   `ValueError` on CPU without mutating `residual`.
 - `linear_projections` validates all sibling operands up front, deduplicates preparation
   by `(format, logical_dtype, group_size, input_scale_source)`,

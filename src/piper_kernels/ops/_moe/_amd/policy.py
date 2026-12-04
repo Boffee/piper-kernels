@@ -10,12 +10,10 @@ from piper_kernels._triton.targets import GFX120X_ARCHITECTURES, AcceleratorTarg
 from piper_kernels.weights.trellis._layout import MAX_BLOCK_SIZE, stored_bytes_bounds
 
 from .._schedule import (
+    BATCH_BLOCK_M,
     TRELLIS_GEMV_BATCH_BLOCK_M,
-    TRELLIS_GEMV_GFX120X_SPARSE_BLOCK_M,
-    TRELLIS_GEMV_NUM_WARPS,
     Int8LaunchSchedule,
     Int8PrefillSchedule,
-    TrellisMoeSchedule,
     build_int8_prefill_schedule,
     cdiv,
 )
@@ -120,36 +118,22 @@ def select_int8_prefill_schedule(
     )
 
 
-def select_trellis_schedule(
-    target: AcceleratorTarget,
-    *,
-    batched: bool,
-    num_pairs: int,
-    expected_slots: int,
-) -> TrellisMoeSchedule:
-    """Resolve AMD ConvRot Trellis MoE GEMV schedule for gfx120x and fallback targets."""
-    is_gfx120x = target.is_hip_architecture(*GFX120X_ARCHITECTURES)
-    if not batched:
-        block_m, block_n = 1, 1
-    elif is_gfx120x:
-        block_m = (
-            TRELLIS_GEMV_GFX120X_SPARSE_BLOCK_M
-            if num_pairs * 2 <= 3 * max(1, expected_slots)
-            else TRELLIS_GEMV_BATCH_BLOCK_M
+@dataclass(frozen=True, slots=True)
+class Rdna4MoeInt8DecodePlan:
+    """Resolved paired RDNA4 Trellis INT8 ``v_dot4_i32_i8`` W8A8 MoE GEMV decode plan."""
+
+    batched: bool
+    up_schedule: Rdna4MoeInt8GemvSchedule
+    down_schedule: Rdna4MoeInt8GemvSchedule
+
+    @property
+    def bucket_block_m(self) -> int:
+        """Bucket tile row height shared by token bucketing and both GEMV projections."""
+        return (
+            max(self.up_schedule.block_m, self.down_schedule.block_m)
+            if self.batched
+            else BATCH_BLOCK_M
         )
-        block_n = 2
-    else:
-        block_m, block_n = TRELLIS_GEMV_BATCH_BLOCK_M, 1
-    return TrellisMoeSchedule(
-        block_m=block_m,
-        block_n=block_n,
-        num_warps=TRELLIS_GEMV_NUM_WARPS,
-        unroll_k=1,
-        use_dp4a=False,
-        use_sad_u8=is_gfx120x,
-        split_x_loads=is_gfx120x,
-        use_subtile_splitk=is_gfx120x,
-    )
 
 
 def select_trellis_int8_gemv_schedule(
@@ -194,6 +178,53 @@ def select_trellis_int8_gemv_schedule(
         block_n=block_n,
         num_warps=num_warps,
         unroll_k=unroll_k,
+    )
+
+
+def select_trellis_int8_decode_plan(  # noqa: PLR0913 - pairs up/down decode eligibility
+    target: AcceleratorTarget,
+    *,
+    batched: bool,
+    num_pairs: int,
+    expected_slots: int,
+    logical_dtype: torch.dtype,
+    hidden_size: int,
+    intermediate_size: int,
+    gate_up_out: int,
+    up_block_size: int,
+    down_block_size: int,
+    up_aligned: bool = True,
+    down_aligned: bool = True,
+) -> Rdna4MoeInt8DecodePlan | None:
+    """Select the paired RDNA4 Trellis INT8 ``v_dot4_i32_i8`` GEMV decode plan when eligible."""
+    if not target.is_hip_architecture(*GFX120X_ARCHITECTURES) or not (up_aligned and down_aligned):
+        return None
+    up_sched = select_trellis_int8_gemv_schedule(
+        target,
+        batched=batched,
+        num_pairs=num_pairs,
+        expected_slots=expected_slots,
+        logical_dtype=logical_dtype,
+        out_features=gate_up_out,
+        in_features=hidden_size,
+        block_size=up_block_size,
+    )
+    down_sched = select_trellis_int8_gemv_schedule(
+        target,
+        batched=batched,
+        num_pairs=num_pairs,
+        expected_slots=expected_slots,
+        logical_dtype=logical_dtype,
+        out_features=hidden_size,
+        in_features=intermediate_size,
+        block_size=down_block_size,
+    )
+    if up_sched is None or down_sched is None:
+        return None
+    return Rdna4MoeInt8DecodePlan(
+        batched=batched,
+        up_schedule=up_sched,
+        down_schedule=down_sched,
     )
 
 
@@ -383,11 +414,12 @@ __all__ = [
     "RDNA4_MOE_INT8_GEMV_SPARSE_MAX_AVG_M",
     "Rdna4MoeGluonPrefillPlan",
     "Rdna4MoeGluonW8A8Schedule",
+    "Rdna4MoeInt8DecodePlan",
     "Rdna4MoeInt8GemvSchedule",
     "select_int8_launch_schedule",
     "select_int8_prefill_schedule",
     "select_trellis_gluon_prefill_pair",
     "select_trellis_gluon_w8a8_schedule",
+    "select_trellis_int8_decode_plan",
     "select_trellis_int8_gemv_schedule",
-    "select_trellis_schedule",
 ]

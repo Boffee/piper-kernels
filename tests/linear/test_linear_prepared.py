@@ -1270,21 +1270,11 @@ def test_torch_compile_dense_nn_parameter_fullgraph() -> None:
 def test_unified_prepare_input_validation_boundaries_cpu() -> None:
     from piper_kernels.ops import (  # noqa: PLC0415
         MoEWeights,
-        ffn,
         moe_ffn,
     )
 
     torch.manual_seed(105)
     hidden, inter, slots = 64, 64, 3
-    w_router = ConvRotInt8Tensor.from_hp(
-        torch.randn(slots, hidden, dtype=torch.bfloat16) * 0.1, group_size=64
-    )
-    w_shared_gu = ConvRotInt8Tensor.from_hp(
-        torch.randn(2 * inter, hidden, dtype=torch.bfloat16) * 0.1, group_size=64
-    )
-    w_shared_down = ConvRotInt8Tensor.from_hp(
-        torch.randn(hidden, inter, dtype=torch.bfloat16) * 0.1, group_size=64
-    )
     moe_weights = MoEWeights.from_hp(
         torch.randn(slots, 2 * inter, hidden, dtype=torch.bfloat16) * 0.1,
         torch.randn(slots, hidden, inter, dtype=torch.bfloat16) * 0.1,
@@ -1300,21 +1290,6 @@ def test_unified_prepare_input_validation_boundaries_cpu() -> None:
         prepare_input(x2d, moe_weights, up_first=True)
     with pytest.raises(ValueError, match="requires a supported CUDA or ROCm GPU"):
         prepare_input(x2d, moe_weights)
-
-    # convrot_rotated snapshot is valid for MoE but rejected by linear_prepared and ffn.
-    rot_prep = PreparedInput(
-        format="convrot_rotated",
-        data=torch.zeros(2, hidden, dtype=torch.float32),
-        logical_dtype=torch.bfloat16,
-        leading_shape=(2,),
-        in_features=hidden,
-        scale=None,
-        group_size=64,
-    )
-    with pytest.raises(ValueError, match="incompatible"):
-        linear_prepared(rot_prep, w_router)
-    with pytest.raises(ValueError, match="incompatible"):
-        ffn(x2d, w_shared_gu, w_shared_down, prepared_input=rot_prep)
 
     # Static-scaled ConvRot INT8 PreparedInput is rejected by dynamic-only MoE.
     static_scale = torch.tensor(0.25, dtype=torch.float32)

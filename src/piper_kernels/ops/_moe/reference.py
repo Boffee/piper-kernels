@@ -128,18 +128,6 @@ def _resolve_slot_tensor(
     return safe_slot_1d, is_hit
 
 
-def _prepare_trellis_reference_rows(
-    input_2d: torch.Tensor,
-    prepared_data: torch.Tensor | None,
-    group_size: int,
-) -> torch.Tensor:
-    if prepared_data is not None:
-        return prepared_data.reshape(input_2d.shape)
-    if group_size > 0:
-        return rotate_groups(input_2d.float(), group_size)
-    return input_2d
-
-
 def _decode_trellis_slot(
     qdata: torch.Tensor,
     block_scales: torch.Tensor,
@@ -193,13 +181,15 @@ def _make_slot_evaluator(
         assert down_row_offsets is not None
         assert gate_up_slot_offsets is not None
         assert down_slot_offsets is not None
-        if prepared_data is not None and prepared_scale is not None:
+        if prepared_data is not None:
+            if prepared_scale is None:
+                raise ValueError("ConvRot Trellis prepared_data requires prepared_scale")
             active_2d = (
                 prepared_data.reshape(rows, hidden_size).float()
                 * prepared_scale.reshape(rows, 1).float()
             )
         else:
-            active_2d = _prepare_trellis_reference_rows(input_2d, prepared_data, group_size)
+            active_2d = rotate_groups(input_2d.float(), group_size)
 
         def eval_trellis(row_index: int, safe_slot_1d: torch.Tensor) -> torch.Tensor:
             up_q = _decode_trellis_slot(

@@ -23,8 +23,7 @@ UNQUANTIZED_PREFILL_BLOCK_K_16 = 32
 UNQUANTIZED_PREFILL_BLOCK_K_32 = 32
 
 TRELLIS_GEMV_BATCH_BLOCK_M = 4
-TRELLIS_GEMV_GFX120X_SPARSE_BLOCK_M = 2
-TRELLIS_GEMV_NUM_WARPS = 1
+TRELLIS_GEMV_SPARSE_BLOCK_M = 2
 TRELLIS_MAX_SPLIT_K = 8
 TRELLIS_MIN_SPLITK_WEIGHT_BYTES = 1024 * 1024
 TRELLIS_SCRATCH_BYTES = 32 * 1024 * 1024
@@ -37,7 +36,6 @@ BUCKET_MAX_PAIRS = 1024
 PREFILL_WORKSPACE_BYTES = 512 * 1024 * 1024
 PREFILL_MAX_PAIRS = 65_535
 PREFILL_BUCKET_BLOCK_P = 256
-PREFILL_GATHER_BLOCK_K = 256
 PREFILL_GROUP_M = 8
 PREFILL_INT8_SPARSE_BLOCK_M = 16
 PREFILL_INT8_DENSE_BLOCK_M = 64
@@ -116,20 +114,6 @@ class UnquantizedPrefillSchedule:
     num_stages: int
 
 
-@dataclass(frozen=True, slots=True)
-class TrellisMoeSchedule:
-    """Target-dependent kernel choices for ``trellis_moe_gemv_kernel``."""
-
-    block_m: int
-    block_n: int
-    num_warps: int
-    unroll_k: int
-    use_dp4a: bool
-    use_sad_u8: bool = False
-    split_x_loads: bool = False
-    use_subtile_splitk: bool = False
-
-
 def cdiv(value: int, divisor: int) -> int:
     """Return ceiling integer division ``ceil(value / divisor)``."""
     return (value + divisor - 1) // divisor
@@ -163,22 +147,17 @@ def prefill_bytes_per_pair(
     intermediate_size: int,
     gate_up_out: int,
     logical_elem_bytes: int,
-    group_size: int,
-    gather_up: bool = True,
 ) -> int:
     """Estimate peak-live temporary workspace bytes required per routed `(token, k)` pair."""
     if is_int8:
-        up_in = (hidden_size + 4) if gather_up else 0
         mid = gate_up_out * logical_elem_bytes
         act = intermediate_size + 4
         down = hidden_size * 4
-        return max(up_in + mid, mid + act, act + down)
-    active_elem_bytes = 4 if group_size > 0 else logical_elem_bytes
-    up_in = (hidden_size * active_elem_bytes) if gather_up else 0
+        return max(mid + act, act + down)
     mid = gate_up_out * 4
-    act = intermediate_size * active_elem_bytes
+    act = intermediate_size * logical_elem_bytes
     down = hidden_size * 4
-    return max(up_in + mid, mid + act, act + down)
+    return max(mid + act, act + down)
 
 
 def select_prefill_chunk_rows(rows: int, top_k: int, bytes_per_pair: int) -> int:
@@ -349,18 +328,4 @@ def select_unquantized_prefill_schedule(
         block_k=UNQUANTIZED_PREFILL_BLOCK_K_32,
         num_warps=4,
         num_stages=num_stages,
-    )
-
-
-def default_trellis_schedule(*, batched: bool) -> TrellisMoeSchedule:
-    """Return the portable baseline ConvRot Trellis MoE GEMV schedule."""
-    return TrellisMoeSchedule(
-        block_m=TRELLIS_GEMV_BATCH_BLOCK_M if batched else 1,
-        block_n=1,
-        num_warps=TRELLIS_GEMV_NUM_WARPS,
-        unroll_k=1,
-        use_dp4a=False,
-        use_sad_u8=False,
-        split_x_loads=False,
-        use_subtile_splitk=False,
     )
