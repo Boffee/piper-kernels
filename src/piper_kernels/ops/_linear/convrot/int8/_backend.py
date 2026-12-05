@@ -267,7 +267,7 @@ class LinearBackend:
             gate_alpha=gate_alpha,
             up_bias=up_bias,
         )
-        input_2d = input.reshape(-1, input.shape[-1]).contiguous()
+        input_2d = input.resolve_neg().resolve_conj().reshape(-1, input.shape[-1]).contiguous()
         m = input_2d.shape[0]
         leading_shape = input.shape[:-1]
         expected_q_shape = (*leading_shape, in_features)

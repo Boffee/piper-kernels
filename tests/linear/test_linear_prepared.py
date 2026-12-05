@@ -3240,3 +3240,48 @@ def test_prepare_input_grouped_validation_meta_and_fake() -> None:
             norm_weight=nw.clone().requires_grad_(True),
         )
     torch.testing.assert_close(res, res_orig, rtol=0.0, atol=0.0)
+
+
+@pytest.mark.gpu
+@_int8_gpu
+def test_prepare_input_resolves_lazy_neg_view_2d_and_3d_gpu() -> None:
+    from piper_kernels.ops import moe_ffn  # noqa: PLC0415
+
+    torch.manual_seed(911)
+    x = torch.randn(2, 64, device="cuda", dtype=torch.bfloat16)
+    neg_view = torch._neg_view(x)
+    assert neg_view.is_contiguous()
+    assert neg_view.is_neg()
+
+    w_2d = ConvRotInt8Tensor.from_hp(
+        torch.randn(32, 64, device="cuda", dtype=torch.bfloat16), group_size=64
+    )
+    gu_dense = torch.randn(2, 128, 64, device="cuda", dtype=torch.bfloat16)
+    dn_dense = torch.randn(2, 64, 64, device="cuda", dtype=torch.bfloat16)
+    gu_int8 = ConvRotInt8Tensor.from_hp(gu_dense, group_size=64)
+    dn_int8 = ConvRotInt8Tensor.from_hp(dn_dense, group_size=64)
+    ids = torch.tensor([[0, 1], [1, 0]], device="cuda", dtype=torch.int64)
+    wts = torch.tensor([[0.6, 0.4], [0.3, 0.7]], device="cuda", dtype=torch.bfloat16)
+
+    with torch.inference_mode():
+        for weight in (w_2d, gu_int8, gu_dense):
+            p_view = prepare_input(neg_view, weight)
+            p_ref = prepare_input(-x, weight)
+            assert torch.equal(p_view.data, p_ref.data)
+            if p_ref.scale is not None:
+                assert p_view.scale is not None
+                assert torch.equal(p_view.scale, p_ref.scale)
+
+        # Verify end-to-end moe_ffn reuse with lazy negative view matches eager -x.
+        p_moe = prepare_input(neg_view, gu_int8)
+        out_view = moe_ffn(neg_view, gu_int8, dn_int8, ids, wts, prepared_input=p_moe)
+        out_ref = moe_ffn(-x, gu_int8, dn_int8, ids, wts)
+        assert torch.equal(out_view, out_ref)
+
+        @torch.compile(fullgraph=True, dynamic=True)
+        def compiled_moe(inp: torch.Tensor) -> torch.Tensor:
+            neg = torch._neg_view(inp)
+            p = prepare_input(neg, gu_int8)
+            return moe_ffn(neg, gu_int8, dn_int8, ids, wts, prepared_input=p)
+
+        assert torch.equal(compiled_moe(x), out_ref)

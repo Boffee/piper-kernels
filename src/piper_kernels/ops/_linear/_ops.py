@@ -981,7 +981,7 @@ def _prepare_convrot_int8(
                     return fused
             source = _apply_norm_or_residual_fallback(source, norm_spec)
     else:
-        source = input
+        source = input.resolve_neg().resolve_conj()
 
     with _autocast_disabled(source.device):
         qdata, row_scales = int8_ops.prepare_input(
