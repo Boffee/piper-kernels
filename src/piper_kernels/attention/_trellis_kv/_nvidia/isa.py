@@ -48,6 +48,38 @@ def warp_sync():
 
 
 @gluon.jit
+def membar_cta():
+    """CTA-scope memory fence ensuring inter-warp global/SMEM visibility before a barrier."""
+    gl.inline_asm("membar.cta;", (), [], (), is_pure=False)
+
+
+@gluon.jit
+def redux_min_u32(val):
+    """Warp-wide unsigned 32-bit minimum via SM80+ ``redux.sync.min.u32``."""
+    return gl.inline_asm_elementwise(
+        asm="redux.sync.min.u32 $0, $1, 0xffffffff;",
+        constraints="=r,r",
+        args=[val.to(gl.uint32)],
+        dtype=gl.uint32,
+        is_pure=True,
+        pack=1,
+    )
+
+
+@gluon.jit
+def dp4a_fix8_rnd(h0):
+    """Compute ``(bsum(h0) - 510) * 63 + 128`` via one ``dp4a.s32.u32`` (>> 8 for ``q_int``)."""
+    return gl.inline_asm_elementwise(
+        asm=f"dp4a.s32.u32 $0, {_MB_X4_HEX}, $1, {_BIAS_I32};",
+        constraints="=r,r",
+        args=[h0.to(gl.uint32)],
+        dtype=gl.int32,
+        is_pure=True,
+        pack=1,
+    )
+
+
+@gluon.jit
 def sched_barrier():
     """Zero-instruction compiler barrier preventing cross-stage load hoisting / reg bloat."""
     gl.inline_asm("", (), [], (), is_pure=False)
@@ -337,6 +369,54 @@ def sts_v4_u32(addr, v0, v1, v2, v3, offset: gl.constexpr = 0):
         f"st.shared.v4.u32 [$0+{offset}], {{$1, $2, $3, $4}};",
         ("r", "r", "r", "r", "r"),
         [addr, v0, v1, v2, v3],
+        (),
+        is_pure=False,
+    )
+
+
+@gluon.jit
+def sts_u32_if(addr, val, pred):
+    """Predicated 32-bit shared-memory store."""
+    gl.inline_asm(
+        "{ .reg .pred p; setp.ne.b32 p, $2, 0; @p st.shared.u32 [$0], $1; }",
+        ("r", "r", "r"),
+        [addr, val.to(gl.uint32), pred.to(gl.int32)],
+        (),
+        is_pure=False,
+    )
+
+
+@gluon.jit
+def stg_u32_if(ptr, val, pred):
+    """Predicated 32-bit global store."""
+    gl.inline_asm(
+        "{ .reg .pred p; setp.ne.b32 p, $2, 0; @p st.global.u32 [$0], $1; }",
+        ("l", "r", "r"),
+        [ptr, val.to(gl.uint32), pred.to(gl.int32)],
+        (),
+        is_pure=False,
+    )
+
+
+@gluon.jit
+def stg_v2_u32(ptr, v0, v1):
+    """Coalesced 64-bit (2 x u32) global store."""
+    gl.inline_asm(
+        "st.global.v2.u32 [$0], {$1, $2};",
+        ("l", "r", "r"),
+        [ptr, v0.to(gl.uint32), v1.to(gl.uint32)],
+        (),
+        is_pure=False,
+    )
+
+
+@gluon.jit
+def stg_v4_u32(ptr, v0, v1, v2, v3):
+    """Coalesced 128-bit (4 x u32) global store."""
+    gl.inline_asm(
+        "st.global.v4.u32 [$0], {$1, $2, $3, $4};",
+        ("l", "r", "r", "r", "r"),
+        [ptr, v0.to(gl.uint32), v1.to(gl.uint32), v2.to(gl.uint32), v3.to(gl.uint32)],
         (),
         is_pure=False,
     )
