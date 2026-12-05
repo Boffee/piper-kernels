@@ -12,10 +12,13 @@ import torch
 import torch.distributed as dist
 from _accelerators import (
     convrot_int8_w8a8_available,
+    exact_gfx1201_available,
     forbid_device_probes,
     forbid_triton_driver,
     mock_cuda_target,
     rdna4_available,
+    sm8x_available,
+    sm12x_available,
     sm80_plus_available,
 )
 from _compile_capture import FunctionalTargetCapturePass, TargetCapturePass
@@ -1871,11 +1874,27 @@ def test_gpu_convrot_int8_ffn_parameterized_swiglu_fused_epilogue(
 
     torch.manual_seed(1715 + int(up_first) + (0 if dtype is torch.bfloat16 else 100))
     device = torch.device("cuda")
-    gu_big = _make_weight("convrot_int8", 512, 256, dtype=dtype, device="cuda", seed=1713)
-    down_big = _make_weight("convrot_int8", 256, 256, dtype=dtype, device="cuda", seed=1714)
-    gu_bias_b = torch.randn(512, device=device, dtype=dtype) * 0.2
-    down_bias_b = torch.randn(256, device=device, dtype=dtype) * 0.2
-    x_big = torch.randn(160, 256, device=device, dtype=dtype) * 3.0
+    # Shape crosses fused-SwiGLU dispatch thresholds on gfx1201 (rows > 64, I % 128 == 0),
+    # SM12x TMA (rows * ceil(I / 256) >= 128 * 72), and SM8x async-copy
+    # (rows >= 256, rows * ceil(I / 128) >= 256 * 48), with non-tile-multiple tail rows.
+    rows, in_features, inter_features, out_features = 1029, 256, 2560, 256
+    gu_big = _make_weight(
+        "convrot_int8", 2 * inter_features, in_features, dtype=dtype, device="cuda", seed=1713
+    )
+    down_big = _make_weight(
+        "convrot_int8", out_features, inter_features, dtype=dtype, device="cuda", seed=1714
+    )
+    gu_bias_b = torch.randn(2 * inter_features, device=device, dtype=dtype) * 0.2
+    down_bias_b = torch.randn(out_features, device=device, dtype=dtype) * 0.2
+    x_big = torch.randn(rows, in_features, device=device, dtype=dtype) * 3.0
+
+    expected_fused_kernel: str | None = None
+    if exact_gfx1201_available():
+        expected_fused_kernel = "paired_int8_matmul"
+    elif sm12x_available():
+        expected_fused_kernel = "_int8_tma_swiglu_matmul_kernel"
+    elif sm8x_available():
+        expected_fused_kernel = "_int8_swiglu_matmul_kernel"
 
     with torch.inference_mode():
         launched: list[str] = []
@@ -1892,6 +1911,7 @@ def test_gpu_convrot_int8_ffn_parameterized_swiglu_fused_epilogue(
                 (7.0, 7.0, 1.702, 1.0),
                 (8.0, 5.0, 1.5, 0.5),
                 (7.0, None, None, None),
+                (None, None, 1.702, 1.0),
             )
         ):
             kw: dict[str, object] = {
@@ -1904,19 +1924,19 @@ def test_gpu_convrot_int8_ffn_parameterized_swiglu_fused_epilogue(
                 "gate_alpha": alpha,
                 "up_bias": bias,
             }
-            if idx == 0:
-                triton.knobs.runtime.launch_enter_hook.add(_hook)
+            launched.clear()
+            triton.knobs.runtime.launch_enter_hook.add(_hook)
             try:
                 out = ffn(x_big, gu_big, down_big, **kw)  # type: ignore[arg-type]
             finally:
-                if idx == 0:
-                    triton.knobs.runtime.launch_enter_hook.remove(_hook)
+                triton.knobs.runtime.launch_enter_hook.remove(_hook)
             if idx == 0:
                 first_out = out
-                if rdna4_available() or sm80_plus_available():
-                    assert any(
-                        "paired_int8_matmul" in name or "swiglu_matmul" in name for name in launched
-                    ), f"expected fused parameterized SwiGLU GEMM epilogue, saw: {launched}"
+            if expected_fused_kernel is not None:
+                assert any(expected_fused_kernel in name for name in launched), (
+                    f"expected fused parameterized SwiGLU GEMM epilogue "
+                    f"({expected_fused_kernel}), saw: {launched}"
+                )
             ref = _reference_ffn(x_big, gu_big, down_big, **kw)  # type: ignore[arg-type]
             rel_l2 = ((out.float() - ref.float()).norm() / ref.float().norm()).item()
             assert rel_l2 < 1e-2
