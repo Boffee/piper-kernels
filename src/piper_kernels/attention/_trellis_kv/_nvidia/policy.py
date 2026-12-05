@@ -54,6 +54,7 @@ class TrellisKVDecodeSchedule:
     tail_num_warps: int
     tail_num_stages: int
     maxnreg: int | None = None
+    warp_specialized: bool = False
 
 
 def supports_target(target: AcceleratorTarget) -> bool:
@@ -132,7 +133,8 @@ def select_decode_schedule(
             maxnreg=maxnreg,
         )
     if head_dim == 256:
-        # MODE 1 Split-D: 4 M-warps (64 Q rows) x 2 D-halves = 8 warps, 64 tok/tile, 64 KB SMEM.
+        # MODE 1 Split-D: 4 M-warps (64 Q rows) x 2 D-halves = 8 consumer warps, 64 tok/tile.
+        # SM12x uses 8 producer + 8 consumer warp specialization (84 KB SMEM, 2-stage ping-pong).
         return TrellisKVDecodeSchedule(
             mode=1,
             block_m=64,
@@ -144,6 +146,7 @@ def select_decode_schedule(
             tail_block_n=tail_bn,
             tail_num_warps=tail_nw,
             tail_num_stages=tail_stg,
+            warp_specialized=target.is_sm12x,
         )
     if m_real <= 64:
         # MODE 1 D=128 bm=64: 4 warps, 64 tok/tile, 32 KB SMEM -> 2 resident CTAs/SM.
@@ -161,7 +164,8 @@ def select_decode_schedule(
             tail_num_stages=tail_stg,
             maxnreg=255,
         )
-    # MODE 1 D=128 bm=128: 8 warps (~190 regs, 32 KB SMEM -> 1 resident CTA/SM).
+    # MODE 1 D=128 bm=128: 8 consumer warps, 64 tok/tile -> 1 resident CTA/SM.
+    # SM12x adds 4 producer warps (12 warps total, 72 KB SMEM, 3-stage ring).
     return TrellisKVDecodeSchedule(
         mode=1,
         block_m=128,
@@ -173,6 +177,7 @@ def select_decode_schedule(
         tail_block_n=tail_bn,
         tail_num_warps=tail_nw,
         tail_num_stages=tail_stg,
+        warp_specialized=target.is_sm12x,
     )
 
 

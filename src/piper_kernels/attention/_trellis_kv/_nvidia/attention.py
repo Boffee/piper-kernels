@@ -16,6 +16,7 @@ from .policy import (
     select_split_k,
 )
 from .prefill_kernel import _trellis_prefill_m1_nvidia_kernel
+from .prefill_ws_kernel import _trellis_prefill_m1_ws_sm12x_nvidia_kernel
 from .sparse_union import (
     _build_sparse_union_hash_nvidia_kernel,
     select_nvidia_sparse_union_hash_kwargs,
@@ -73,7 +74,11 @@ def plan_attention_nvidia(
         frozen_kernel=(
             _trellis_decode_m0_nvidia_kernel
             if schedule.mode == 0
-            else _trellis_prefill_m1_nvidia_kernel
+            else (
+                _trellis_prefill_m1_ws_sm12x_nvidia_kernel
+                if schedule.warp_specialized
+                else _trellis_prefill_m1_nvidia_kernel
+            )
         ),
         frozen_kwargs=frozen_kwargs,
         sparse_union_hash=SparseUnionHashConfig(
@@ -88,5 +93,6 @@ def plan_attention_nvidia(
 __all__ = [
     "_trellis_decode_m0_nvidia_kernel",
     "_trellis_prefill_m1_nvidia_kernel",
+    "_trellis_prefill_m1_ws_sm12x_nvidia_kernel",
     "plan_attention_nvidia",
 ]
