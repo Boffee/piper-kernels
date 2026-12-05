@@ -777,6 +777,7 @@ def _apply_norm_scale_gate(
     has_norm_weight_offset: tl.constexpr,
     has_norm_gate: tl.constexpr,
     gate_is_sigmoid: tl.constexpr,
+    gate_broadcast_width: tl.constexpr = 1,
 ):
     if has_norm_weight:
         w_vals = tl.load(w_ptr + w_group_off + offs_i64 * sw, mask=mask, other=0.0).to(tl.float32)
@@ -784,7 +785,8 @@ def _apply_norm_scale_gate(
             w_vals = w_vals + weight_offset
         vals = vals * w_vals
     if has_norm_gate:
-        g_vals = tl.load(gate_ptr + g_row_off + offs_i64, mask=mask, other=0.0).to(tl.float32)
+        g_offs = offs_i64 if gate_broadcast_width == 1 else (offs_i64 // gate_broadcast_width)
+        g_vals = tl.load(gate_ptr + g_row_off + g_offs, mask=mask, other=0.0).to(tl.float32)
         g_act = tl.sigmoid(g_vals) if gate_is_sigmoid else (g_vals * tl.sigmoid(g_vals))
         vals = vals * g_act
     return tl.where(mask, vals, 0.0)
@@ -824,8 +826,9 @@ def _norm_rotate_quantize_tile(
     block_k: tl.constexpr,
     accelerator_backend: tl.constexpr,
     reciprocal_scale: tl.constexpr,
+    gate_broadcast_width: tl.constexpr = 1,
 ):
-    """Apply optional residual add, RMSNorm, optional norm_out store, ConvRot, and INT8 quantize."""
+    """Apply optional residual add, RMSNorm, optional gate, ConvRot, and INT8 quantize."""
     if has_residual:
         r_vals = tl.load(res_ptr + r_row_off + offs_i64, mask=mask, other=0.0).to(tl.float32)
         h_vals = (vals + r_vals).to(res_ptr.dtype.element_ty)
@@ -834,8 +837,10 @@ def _norm_rotate_quantize_tile(
     if has_rms_norm:
         vals = tl.where(mask, vals, 0.0)
         inv_rms = tl.rsqrt(tl.sum(vals * vals, axis=0) / tl.cast(row_width, tl.float32) + eps)
+        vals = vals * inv_rms
+    if has_rms_norm or has_norm_gate:
         vals = _apply_norm_scale_gate(
-            vals * inv_rms,
+            vals,
             w_ptr,
             w_group_off,
             gate_ptr,
@@ -848,6 +853,7 @@ def _norm_rotate_quantize_tile(
             has_norm_weight_offset,
             has_norm_gate,
             gate_is_sigmoid,
+            gate_broadcast_width,
         )
         if has_norm_out:
             tl.store(
@@ -901,6 +907,7 @@ def _rms_norm_rotate_quantize_two_pass(
     block_k: tl.constexpr,
     accelerator_backend: tl.constexpr,
     reciprocal_scale: tl.constexpr,
+    gate_broadcast_width: tl.constexpr = 1,
 ):
     # Linearity of Hadamard rotation lets Pass 1 measure the unnormalized rotated row maximum
     # alongside sum_sq, then scale by inv_rms once before Pass 2 quantizes.
@@ -932,8 +939,9 @@ def _rms_norm_rotate_quantize_two_pass(
                     has_norm_weight_offset,
                     has_norm_gate,
                     gate_is_sigmoid,
+                    gate_broadcast_width,
                 )
-                if has_rms_norm
+                if (has_rms_norm or has_norm_gate)
                 else tl.where(mask, vals, 0.0)
             )
             rot = rotate_hadamard_groups(y_vals, block_k, group_size, normalize=True)
@@ -956,8 +964,10 @@ def _rms_norm_rotate_quantize_two_pass(
         mask = offs < row_width
         vals = tl.load(src_ptr + src_row_off + offs_i64, mask=mask, other=0.0).to(tl.float32)
         if has_rms_norm:
+            vals = vals * inv_rms
+        if has_rms_norm or has_norm_gate:
             vals = _apply_norm_scale_gate(
-                vals * inv_rms,
+                vals,
                 w_ptr,
                 w_group_off,
                 gate_ptr,
@@ -970,6 +980,7 @@ def _rms_norm_rotate_quantize_two_pass(
                 has_norm_weight_offset,
                 has_norm_gate,
                 gate_is_sigmoid,
+                gate_broadcast_width,
             )
             if has_norm_out:
                 tl.store(
@@ -1108,8 +1119,9 @@ def rms_norm_rotate_quantize_rows_kernel(
     accelerator_backend: tl.constexpr,
     reciprocal_scale: tl.constexpr = False,
     all_row_contiguous: tl.constexpr = False,
+    gate_broadcast_width: tl.constexpr = 1,
 ):
-    """Fuse optional in-place residual add, generalized RMSNorm, ConvRot, and INT8 quantize."""
+    """Fuse optional in-place residual add, RMSNorm, input gate, ConvRot, and INT8 quantize."""
     row = tl.program_id(0).to(tl.int64)
     if row >= rows:
         return
@@ -1126,7 +1138,9 @@ def rms_norm_rotate_quantize_rows_kernel(
     if all_row_contiguous:
         x_row_off = out_row_off
         r_row_off = out_row_off
-        g_row_off = out_row_off
+        g_row_off = (
+            out_row_off if gate_broadcast_width == 1 else row * (width_i64 // gate_broadcast_width)
+        )
         n_row_off = out_row_off
         aligned_sw_group = tl.cast(aligned_group_dim, tl.int64)
     else:
@@ -1215,6 +1229,7 @@ def rms_norm_rotate_quantize_rows_kernel(
             block_k=block_k,
             accelerator_backend=accelerator_backend,
             reciprocal_scale=reciprocal_scale,
+            gate_broadcast_width=gate_broadcast_width,
         )
         return
 
@@ -1250,6 +1265,7 @@ def rms_norm_rotate_quantize_rows_kernel(
         block_k=block_k,
         accelerator_backend=accelerator_backend,
         reciprocal_scale=reciprocal_scale,
+        gate_broadcast_width=gate_broadcast_width,
     )
 
 
@@ -1462,15 +1478,68 @@ def _all_rows_contiguous(
     is_grouped_weight: bool,
     norm_weight: torch.Tensor | None,
     tensors: tuple[torch.Tensor | None, ...],
+    norm_gate_2d: torch.Tensor | None = None,
+    gate_broadcast_width: int = 1,
 ) -> bool:
     """Return whether every active 2-D tensor has row stride equal to its logical width."""
     if not all(t is None or bool(statically_known_true(t.stride(0) == row_width)) for t in tensors):
         return False
+    if norm_gate_2d is not None:
+        gate_row_width = (
+            row_width if gate_broadcast_width == 1 else (row_width // gate_broadcast_width)
+        )
+        if not bool(statically_known_true(norm_gate_2d.stride(0) == gate_row_width)):
+            return False
     return (
         not is_grouped_weight
         or norm_weight is None
         or bool(statically_known_true(norm_weight.stride(0) == group_dim))
     )
+
+
+def _resolve_fused_norm_buffers(
+    input_2d: torch.Tensor,
+    norm_gate_2d: torch.Tensor | None,
+    gate_broadcast_width: int,
+    out: tuple[torch.Tensor, torch.Tensor] | None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Validate optional gate/out metadata and return contiguous ``(q_out, scale_out)``."""
+    rows, row_width = input_2d.shape
+    row_width_int = int(row_width)
+    if gate_broadcast_width < 1 or row_width_int % gate_broadcast_width != 0:
+        raise ValueError(
+            f"gate_broadcast_width ({gate_broadcast_width}) must divide row_width ({row_width_int})"
+        )
+    if norm_gate_2d is not None:
+        expected_gate_cols = row_width_int // gate_broadcast_width
+        if norm_gate_2d.ndim != 2 or norm_gate_2d.shape != (rows, expected_gate_cols):
+            raise ValueError(
+                f"norm_gate_2d must have shape ({rows}, {expected_gate_cols}), "
+                f"got {tuple(norm_gate_2d.shape)}"
+            )
+        if expected_gate_cols > 1 and norm_gate_2d.stride(1) != 1:
+            raise ValueError("norm_gate_2d inner dimension must be contiguous")
+    if out is None:
+        return (
+            torch.empty((rows, row_width), device=input_2d.device, dtype=torch.int8),
+            torch.empty((rows,), device=input_2d.device, dtype=torch.float32),
+        )
+    q_out, scale_out = out
+    if (
+        q_out.shape != (rows, row_width)
+        or q_out.dtype is not torch.int8
+        or q_out.device != input_2d.device
+        or not q_out.is_contiguous()
+        or scale_out.shape != (rows,)
+        or scale_out.dtype is not torch.float32
+        or scale_out.device != input_2d.device
+        or not scale_out.is_contiguous()
+    ):
+        raise ValueError(
+            "fused preparation out buffers must be contiguous int8 [rows, row_width] "
+            "and float32 [rows] on input device"
+        )
+    return q_out, scale_out
 
 
 def rms_norm_rotate_quantize_input(
@@ -1484,20 +1553,23 @@ def rms_norm_rotate_quantize_input(
     norm_weight_offset: float = 0.0,
     norm_gate_2d: torch.Tensor | None = None,
     norm_gate_type: str = "silu",
+    gate_broadcast_width: int = 1,
     norm_out_2d: torch.Tensor | None = None,
     input_scale: torch.Tensor | None = None,
     grouped_in_row: bool = False,
+    out: tuple[torch.Tensor, torch.Tensor] | None = None,
     target: AcceleratorTarget | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Launch fused (residual_add +) rms_norm + ConvRot + INT8 quantization on GPU."""
+    """Launch fused ``(residual_add +) (rms_norm +) (gate +) ConvRot + INT8`` on GPU."""
     resolved = AcceleratorTarget.from_device(input_2d.device) if target is None else target
     rows, row_width = input_2d.shape
-    q_out = torch.empty((rows, row_width), device=input_2d.device, dtype=torch.int8)
-    scale_out = torch.empty((rows,), device=input_2d.device, dtype=torch.float32)
+    row_width_int = int(row_width)
+    q_out, scale_out = _resolve_fused_norm_buffers(
+        input_2d, norm_gate_2d, gate_broadcast_width, out
+    )
     if isinstance(rows, int) and rows == 0:
         return q_out, scale_out
 
-    row_width_int = int(row_width)
     is_grouped_weight = has_rms_norm and norm_weight is not None and norm_weight.ndim == 2
     if is_grouped_weight:
         assert norm_weight is not None
@@ -1524,7 +1596,7 @@ def rms_norm_rotate_quantize_input(
         or isinstance(norm_weight_offset, torch.SymFloat)
         or norm_weight_offset != 0.0
     )
-    has_norm_gate = has_rms_norm and norm_gate_2d is not None
+    has_norm_gate = norm_gate_2d is not None
     has_norm_out = has_rms_norm and norm_out_2d is not None
     has_static_scale = input_scale is not None
 
@@ -1545,7 +1617,9 @@ def rms_norm_rotate_quantize_input(
         group_dim_raw,
         is_grouped_weight=is_grouped_weight,
         norm_weight=norm_weight,
-        tensors=(input_2d, residual_2d, norm_gate_2d, norm_out_2d),
+        tensors=(input_2d, residual_2d, norm_out_2d),
+        norm_gate_2d=norm_gate_2d,
+        gate_broadcast_width=gate_broadcast_width,
     )
 
     with device_context(input_2d.device):
@@ -1587,6 +1661,7 @@ def rms_norm_rotate_quantize_input(
             accelerator_backend=resolved.backend,
             reciprocal_scale=resolved.is_amd_hip,
             all_row_contiguous=all_row_contiguous,
+            gate_broadcast_width=gate_broadcast_width,
             num_warps=num_warps,
         )
     return q_out, scale_out

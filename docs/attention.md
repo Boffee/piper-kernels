@@ -12,7 +12,7 @@ oracles, not runtime fallbacks).
 
 | Operator | Use when | Q/K/V layout | Input dtype |
 |---|---|---|---|
-| `projected_attention` | Full stateless attention block (Q/K/V/O projections, optional QK-Norm, RoPE, dense/sparse attention, learned `sinks`, bounded query chunking, head slicing, residual update) | `[batch, sequence, features]` | FP16, BF16 (FP32/FP64 with `attention="sdpa"`) |
+| `projected_attention` | Full stateless attention block (Q/K/V/O projections, optional QK-Norm, RoPE, dense/sparse attention, learned `sinks`, output `attn_gate`, bounded query chunking, head slicing, residual update) | `[batch, sequence, features]` | FP16, BF16 (FP32/FP64 with `attention="sdpa"`) |
 | `piper_attention` | Every query attends all keys, or causal / sliding-window attention (with optional `sinks`) is needed | `[batch, heads, sequence, features]` | FP16, BF16 |
 | `trellis_attention_decode` | Dense paged or 4-token micro-block sparse decoding against a `TrellisKVPagePool` (`2..6 bpw`, `D=128/256`, optional live tail & learned `sinks`) | Query `[batch, q_heads, seq_q, features]`; paged pool (`16`/`32`/`64` tok/page) + optional `[batch, kv_heads, tail_cap, features]` | FP16, BF16 |
 | `SparsePiperAttention` | The model supplies a block layout and per-head sparse budgets (with optional `sinks`) | `[batch, sequence, heads, features]` | FP16, BF16, FP32 |
@@ -460,11 +460,15 @@ Key contracts:
   quantized or sparse calls, and `out != None` are inference-only (`RuntimeError` under
   autograd); quantized weights require a supported GPU (`ValueError` on CPU; `meta`
   tracing is supported).
-- **Optional attention sinks (`sinks`):** Accepts strided 1-D `[q_heads]` natural-log
-  sink logits (`float16`/`bfloat16`/`float32`, plus `float64` with `attention="sdpa"`)
-  and forwards them through dense `"piper"`, `"sdpa"`, `SparsePiperAttention`, and fused
-  ConvRot INT8 dense/sparse fast paths (including bounded `chunk_rows` windows and
-  `head_slices > 1`).
+- **Optional attention sinks (`sinks`) & output gating (`attn_gate`):** Accepts strided
+  1-D `[q_heads]` natural-log `sinks` and optional strided 4-D `attn_gate`
+  (`[batch, seq_q, q_heads, 1]` per-head scalar or `[batch, seq_q, q_heads, head_dim]`
+  elementwise, `float16`/`bfloat16`/`float32`, plus `float64` with `attention="sdpa"`).
+  `attn_gate` applies `attn_out * sigmoid(attn_gate)` in FP32 (or FP64) immediately before
+  `o_proj` (after optional coarse residual), forwarding across dense `"piper"`, `"sdpa"`
+  (differentiable), `SparsePiperAttention`, and fused ConvRot INT8 dense/sparse fast paths
+  (including bounded `chunk_rows` windows and `head_slices > 1`, with zero extra
+  intermediate activation buffers).
 - **Direct ConvRot INT8 fast paths:** Homogeneous `ConvRotInt8Tensor` blocks with per-head
   Q/K RMSNorm and split-half RoPE on supported GPUs (SM89/SM12x and AMD RDNA4; MHA for
   sparse, MHA/GQA and self/cross-attention for dense with `attention="piper"`) dispatch

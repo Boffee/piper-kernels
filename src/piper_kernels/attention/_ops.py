@@ -31,7 +31,9 @@ from piper_kernels.attention._sparse_piper.coarse import sparse_piper_coarse_res
 from piper_kernels.attention._sparse_piper.dispatch import SparsePiperAttention
 from piper_kernels.attention._validation import (
     SINK_DTYPES,
+    apply_attention_gate,
     fold_attention_sink,
+    validate_attention_gate,
     validate_attention_sinks,
 )
 from piper_kernels.ops._linear._ops import (
@@ -215,6 +217,7 @@ class _AttentionPlan:
     residual: _ResidualSpec
     prepared_input: PreparedInput | None
     sinks: torch.Tensor | None = None
+    attn_gate: torch.Tensor | None = None
 
 
 def _validate_weight(
@@ -971,6 +974,7 @@ def _run_general_single_slice(
     q_heads: int,
     kv_heads: int,
     sinks: torch.Tensor | None,
+    attn_gate: torch.Tensor | None,
 ) -> torch.Tensor:
     q_proj, k_proj, v_proj = _project_qkv_general(
         input,
@@ -1039,7 +1043,6 @@ def _run_general_single_slice(
                 block_lengths=sparse_spec.block_lengths,
             )
             attended = (attended.float() + coarse.float()).to(dtype=attended.dtype)
-        merged = attended.reshape(batch, seq_q, q_heads * plan.head_dim)
     else:
         q_bhsd = q.transpose(1, 2)
         k_bhsd = k.transpose(1, 2)
@@ -1067,8 +1070,11 @@ def _run_general_single_slice(
                 window_right=plan.window_right,
                 sinks=sinks,
             )
-        merged = attended_bhsd.transpose(1, 2).reshape(batch, seq_q, q_heads * plan.head_dim)
+        attended = attended_bhsd.transpose(1, 2)
 
+    if attn_gate is not None:
+        attended = apply_attention_gate(attended, attn_gate)
+    merged = attended.reshape(batch, seq_q, q_heads * plan.head_dim)
     return _linear_op(merged, weights.o, weights.o_bias)
 
 
@@ -1107,6 +1113,7 @@ def _run_general_projected_attention(input: torch.Tensor, plan: _AttentionPlan) 
             q_heads=plan.q_heads,
             kv_heads=plan.kv_heads,
             sinks=plan.sinks,
+            attn_gate=plan.attn_gate,
         )
     else:
         w = plan.weights
@@ -1176,6 +1183,7 @@ def _run_general_projected_attention(input: torch.Tensor, plan: _AttentionPlan) 
                 q_heads=q_slice_heads,
                 kv_heads=kv_slice_heads,
                 sinks=None if plan.sinks is None else plan.sinks[h0:h1],
+                attn_gate=None if plan.attn_gate is None else plan.attn_gate[:, :, h0:h1, :],
             )
             part_accum = part.to(dtype=accum_dtype)
             accum = part_accum if accum is None else accum + part_accum
@@ -1244,6 +1252,7 @@ def _validate_and_plan(  # noqa: PLR0912, PLR0913
     head_slices: int,
     prepared_input: PreparedInput | None,
     sinks: torch.Tensor | None,
+    attn_gate: torch.Tensor | None,
 ) -> _AttentionPlan:
     if (
         not isinstance(input, torch.Tensor)
@@ -1356,16 +1365,28 @@ def _validate_and_plan(  # noqa: PLR0912, PLR0913
         head_dim=head_dim,
         seq_kv=seq_kv,
     )
+    allowed_extra_dtypes = (
+        _SDPA_SINK_DTYPES
+        if resolved_attention == "sdpa" and sparse_spec.module is None
+        else SINK_DTYPES
+    )
     validate_attention_sinks(
         "projected_attention",
         sinks,
         heads=q_heads,
         device=input.device,
-        allowed_dtypes=(
-            _SDPA_SINK_DTYPES
-            if resolved_attention == "sdpa" and sparse_spec.module is None
-            else SINK_DTYPES
-        ),
+        allowed_dtypes=allowed_extra_dtypes,
+        check_autograd=False,
+    )
+    validate_attention_gate(
+        "projected_attention",
+        attn_gate,
+        batch=batch,
+        sequence=seq_q,
+        heads=q_heads,
+        head_dim=head_dim,
+        device=input.device,
+        allowed_dtypes=allowed_extra_dtypes,
         check_autograd=False,
     )
     resolved_head_slices = _resolve_head_slices(
@@ -1414,6 +1435,7 @@ def _validate_and_plan(  # noqa: PLR0912, PLR0913
         sparse_spec.coarse_gate_weight,
         sparse_spec.coarse_gate_bias,
         sinks,
+        attn_gate,
         residual_gate,
         residual_gate_indices,
     )
@@ -1462,6 +1484,7 @@ def _validate_and_plan(  # noqa: PLR0912, PLR0913
         residual=residual_spec,
         prepared_input=prepared_input,
         sinks=sinks,
+        attn_gate=attn_gate,
     )
 
 
@@ -1511,6 +1534,7 @@ def projected_attention(  # noqa: PLR0913
     head_slices: int = 1,
     prepared_input: PreparedInput | None = None,
     sinks: torch.Tensor | None = None,
+    attn_gate: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Run stateless projected attention (Q/K/V/O, QK-Norm, RoPE, attention, residual).
 
@@ -1539,7 +1563,10 @@ def projected_attention(  # noqa: PLR0913
     cross-attention via ``kv_input``, with optional ``is_causal`` and sliding window).
     Optional ``sinks`` (strided 1-D ``[q_heads]``) folds natural-log attention
     sinks across dense, sparse, SDPA, and fused ConvRot INT8 paths (including
-    bounded ``chunk_rows`` and ``head_slices``).
+    bounded ``chunk_rows`` and ``head_slices``). Optional ``attn_gate`` (strided
+    4-D ``[batch, seq_q, q_heads, 1]`` or ``[batch, seq_q, q_heads, head_dim]``)
+    applies ``attn_out * sigmoid(attn_gate)`` in FP32 (or FP64 under ``"sdpa"``)
+    immediately before ``o_proj`` across general and chunked ConvRot INT8 paths.
     """
     plan = _validate_and_plan(
         input,
@@ -1585,6 +1612,7 @@ def projected_attention(  # noqa: PLR0913
         head_slices=head_slices,
         prepared_input=prepared_input,
         sinks=sinks,
+        attn_gate=attn_gate,
     )
     if (
         input.device.type == "cuda"
