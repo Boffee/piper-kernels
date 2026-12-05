@@ -15,6 +15,7 @@ from ._linear._ops import (
     prepare_input,
 )
 from ._moe._functional import MoEActivation, moe_ffn
+from ._moe_router import MoERouterScoring, moe_router
 from ._recurrent._gdn_ops import gated_delta_net, softplus_decay_gates
 from ._recurrent._ops import (
     ConvActivation,
@@ -26,6 +27,7 @@ __all__ = [
     "ConvActivation",
     "LinearProjectionSpec",
     "MoEActivation",
+    "MoERouterScoring",
     "NormGateType",
     "PreparedInput",
     "PreparedInputFormat",
@@ -39,6 +41,7 @@ __all__ = [
     "linear_prepared",
     "linear_projections",
     "moe_ffn",
+    "moe_router",
     "prepare_input",
     "rms_norm",
     "softplus_decay_gates",
