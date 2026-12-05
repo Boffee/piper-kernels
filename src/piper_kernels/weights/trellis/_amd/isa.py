@@ -150,19 +150,6 @@ def pack_4_fixedpt_int8_u32(n0, n1, n2, n3, mb_i32):
 
 
 @gluon.jit
-def _gluon_alignbit(hi, lo, shift):
-    """Return ``((hi << 32) | lo) >> (shift & 31)`` via single-cycle ``v_alignbit_b32``."""
-    return gl.inline_asm_elementwise(
-        asm="v_alignbit_b32 $0, $1, $2, $3;",
-        constraints="=v,v,v,v",
-        args=[hi.to(gl.uint32), lo.to(gl.uint32), shift.to(gl.uint32)],
-        dtype=gl.uint32,
-        is_pure=True,
-        pack=1,
-    )
-
-
-@gluon.jit
 def _gluon_pack_byte1_4w(p0, p1, p2, p3):
     """Pack byte 1 of four signed ``n * m_b + 128`` values into one 4xINT8 ``uint32``."""
     packed, _ = gl.inline_asm_elementwise(
@@ -199,25 +186,6 @@ def _gluon_pack_byte1_8w(p0, p1, p2, p3, p4, p5, p6, p7):
         pack=1,
     )
     return pa, pb
-
-
-@gluon.jit
-def gluon_unpack4_states_18(w0, w1, rel0, d1, d2, d3):
-    """Unpack 4 consecutive 18-bit states from ``(w0, w1)`` when ``d3 <= 14`` (<= 2.25 bpw)."""
-    return gl.inline_asm_elementwise(
-        asm=(
-            "v_alignbit_b32 $0, $5, $4, $6;\n\t"
-            "v_bfe_u32 $1, $0, $7, 18;\n\t"
-            "v_bfe_u32 $2, $0, $8, 18;\n\t"
-            "v_bfe_u32 $3, $0, $9, 18;\n\t"
-            "v_and_b32 $0, 0x3ffff, $0;"
-        ),
-        constraints="=&v,=&v,=&v,=&v,v,v,v,v,v,v",
-        args=[w0.to(gl.uint32), w1.to(gl.uint32), rel0, d1, d2, d3],
-        dtype=(gl.uint32, gl.uint32, gl.uint32, gl.uint32),
-        is_pure=True,
-        pack=1,
-    )
 
 
 @gluon.jit
@@ -422,25 +390,16 @@ def _gluon_load_circular_pair(
 
 
 @gluon.jit
-def _gluon_v2_bit_params_sub(
-    sub,
+def _gluon_v2_bit_params_0(
     gk,
     row_w,
     block_size: gl.constexpr,
-    block_k: gl.constexpr,
 ):
-    """Compute logical ``(sbit0, d1)`` for 2-state (4-weight) V=2 groups in ``b_dec_layout``."""
+    """Compute logical ``(sbit0, d1)`` for chunk 0 of 2-state (4-weight) V=2 groups."""
     num_steps: gl.constexpr = block_size // 2
-    s0_1d = (sub * (block_k // 2) + gk * 2).to(gl.uint32)
-    code_bits = row_w << 3
-    sb = (code_bits // num_steps)[:, None]
-    wd = (code_bits - (code_bits // num_steps) * num_steps)[:, None]
-    s0 = s0_1d[None, :]
-    b0 = sb * s0
-    p0 = wd * (s0 + 1)
-    sbit0 = b0 + (p0 // num_steps)
-    sbit1 = b0 + sb + ((p0 + wd) // num_steps)
-    return sbit0, sbit1 - sbit0
+    s0 = (gk * 2).to(gl.uint32)[None, :]
+    sb = ((row_w << 3) // num_steps)[:, None]
+    return sb * s0, sb + gl.zeros_like(s0)
 
 
 @gluon.jit
@@ -455,16 +414,13 @@ def _gluon_pipelined_loop(
     a_off,
     blk_word_base,
     bsc_off,
-    gk,
-    row_w,
     wpb_step,
     sbit0_0,
-    d1_0,
+    d1,
     chunk_bits,
     total_chunks,
     rnd_b,
     k_chunks: gl.constexpr,
-    block_size: gl.constexpr,
     block_k: gl.constexpr,
     decode_pos: gl.constexpr,
     evict_b: gl.constexpr,
@@ -485,18 +441,16 @@ def _gluon_pipelined_loop(
     if k_chunks == 1:
         fw0 = fw0_const
         rel0 = rel0_const
-        d1_cur = d1_0
     else:
         fw0 = sbit0_cur >> 5
         rel0 = sbit0_cur & 31
-        d1_cur = d1_0
 
     w0, w1 = _gluon_load_circular_pair(bs_u32_ptr, blk_word_base, fw0, wpb_step, evict_b)
     a_val = gl.load(a_ptr + a_off)
     a_off += block_k
 
     mb_cur = b_sc_u8.to(gl.int32) & _SCALE_MASK_GL
-    packed = _gluon_decode_v2_4w_vec_mb(w0, w1, rel0, d1_cur, mb_cur, rnd_b)
+    packed = _gluon_decode_v2_4w_vec_mb(w0, w1, rel0, d1, mb_cur, rnd_b)
     smem_a.store(a_val)
     smem_b_u32.store(packed)
 
@@ -504,7 +458,7 @@ def _gluon_pipelined_loop(
     if k_chunks == 1:
         blk_word_base += wpb_step
         bsc_off += 1
-    elif k_chunks != 3:
+    else:
         sbit0_cur = sbit0_0 + chunk_bits
 
     for _ in range(1, total_chunks):
@@ -518,21 +472,9 @@ def _gluon_pipelined_loop(
         if k_chunks == 1:
             fw0 = fw0_const
             rel0 = rel0_const
-            d1_cur = d1_0
-        elif k_chunks == 3:
-            sbit0_sub, d1_cur = _gluon_v2_bit_params_sub(
-                sub,
-                gk,
-                row_w,
-                block_size=block_size,
-                block_k=block_k,
-            )
-            fw0 = sbit0_sub >> 5
-            rel0 = sbit0_sub & 31
         else:
             fw0 = sbit0_cur >> 5
             rel0 = sbit0_cur & 31
-            d1_cur = d1_0
 
         w0, w1 = _gluon_load_circular_pair(bs_u32_ptr, blk_word_base, fw0, wpb_step, evict_b)
         a_val = gl.load(a_ptr + a_off)
@@ -544,7 +486,7 @@ def _gluon_pipelined_loop(
             acc = rdna4.wmma(af0, bf0, acc)
             if sub == 0:
                 mb_cur = b_sc_u8.to(gl.int32) & _SCALE_MASK_GL
-            packed = _gluon_decode_v2_4w_vec_mb(w0, w1, rel0, d1_cur, mb_cur, rnd_b)
+            packed = _gluon_decode_v2_4w_vec_mb(w0, w1, rel0, d1, mb_cur, rnd_b)
             af1 = smem_a.slice(16, 16, dim=1).load(a_dot_layout)
             bf1 = smem_b.slice(16, 16, dim=1).permute((1, 0)).load(b_dot_layout)
             acc = rdna4.wmma(af1, bf1, acc)
@@ -557,7 +499,7 @@ def _gluon_pipelined_loop(
             acc = rdna4.wmma(af, bf, acc)
             if sub == 0:
                 mb_cur = b_sc_u8.to(gl.int32) & _SCALE_MASK_GL
-            packed = _gluon_decode_v2_4w_vec_mb(w0, w1, rel0, d1_cur, mb_cur, rnd_b)
+            packed = _gluon_decode_v2_4w_vec_mb(w0, w1, rel0, d1, mb_cur, rnd_b)
 
         gl.barrier()
         smem_a.store(a_val)
@@ -570,11 +512,10 @@ def _gluon_pipelined_loop(
             sub += 1
             if sub == k_chunks:
                 sub = 0
-                if k_chunks != 3:
-                    sbit0_cur = sbit0_0
+                sbit0_cur = sbit0_0
                 blk_word_base += wpb_step
                 bsc_off += 1
-            elif k_chunks != 3:
+            else:
                 sbit0_cur = sbit0_cur + chunk_bits
 
     gl.barrier()
@@ -683,7 +624,7 @@ def gluon_w8a8_tile_matmul(
         return
 
     k_chunks: gl.constexpr = block_size // block_k
-    gl.static_assert((k_chunks >= 1) & (k_chunks <= 4))
+    gl.static_assert((k_chunks == 1) | (k_chunks == 2) | (k_chunks == 4))
     b_u32_cols: gl.constexpr = block_k // 4
 
     if num_warps_cfg == 32:
@@ -772,13 +713,7 @@ def gluon_w8a8_tile_matmul(
     wpb_step = (row_w >> 2)[:, None]
     blk_word_base = ((rel_off_bytes >> 2) * bpr_u32 + blk_start_u32 * (row_w >> 2))[:, None]
 
-    sbit0_0, d1_0 = _gluon_v2_bit_params_sub(
-        0,
-        gk,
-        row_w,
-        block_size=block_size,
-        block_k=block_k,
-    )
+    sbit0_0, d1_0 = _gluon_v2_bit_params_0(gk, row_w, block_size=block_size)
     chunk_bits_shift: gl.constexpr = 3 if k_chunks == 1 else (2 if k_chunks == 2 else 1)
     chunk_bits = (row_w << chunk_bits_shift)[:, None]
 
@@ -789,9 +724,9 @@ def gluon_w8a8_tile_matmul(
         total_chunks = (blk_end - blk_start) * k_chunks
         acc = _gluon_pipelined_loop(
             a_ptr, bs_u32_ptr, b_scale_ptr, smem_a, smem_b, smem_b_u32, acc, a_off,
-            blk_word_base, bsc_off, gk, row_w, wpb_step,
+            blk_word_base, bsc_off, wpb_step,
             sbit0_0, d1_0, chunk_bits, total_chunks, rnd_b,
-            k_chunks=k_chunks, block_size=block_size, block_k=block_k,
+            k_chunks=k_chunks, block_k=block_k,
             decode_pos=decode_pos, evict_b=evict_b,
             a_dot_layout=a_dot_layout, b_dot_layout=b_dot_layout,
         )  # fmt: skip
@@ -846,25 +781,6 @@ def gluon_bpermute2_1src(src, a0, a1):
 
 
 @gluon.jit
-def gluon_bpermute4_1src(src, a0, a1, a2, a3):
-    """Batch 4 wave32 cross-lane register reads from 1 source with a single DS wait."""
-    return gl.inline_asm_elementwise(
-        asm=(
-            "ds_bpermute_b32 $0, $5, $4;\n\t"
-            "ds_bpermute_b32 $1, $6, $4;\n\t"
-            "ds_bpermute_b32 $2, $7, $4;\n\t"
-            "ds_bpermute_b32 $3, $8, $4;\n\t"
-            "s_wait_dscnt 0x0;"
-        ),
-        constraints="=&v,=&v,=&v,=&v,v,v,v,v,v",
-        args=[src.to(gl.uint32), a0, a1, a2, a3],
-        dtype=(gl.uint32, gl.uint32, gl.uint32, gl.uint32),
-        is_pure=True,
-        pack=1,
-    )
-
-
-@gluon.jit
 def gluon_bpermute4_2src(we, wo, ae_a, ao_a, ae_b, ao_b):
     """Batch 4 wave32 cross-lane register reads from ``(we, wo)`` with a single DS wait."""
     return gl.inline_asm_elementwise(
@@ -899,13 +815,11 @@ def gluon_dot4_i32_i8(a, b, acc):
 __all__ = [
     "gluon_bpermute1_1src",
     "gluon_bpermute2_1src",
-    "gluon_bpermute4_1src",
     "gluon_bpermute4_2src",
     "gluon_decode_v2_4w_int8",
     "gluon_decode_v2_8w_int8",
     "gluon_dot4_i32_i8",
     "gluon_unpack2_states_18",
-    "gluon_unpack4_states_18",
     "gluon_unpack4_states_18_w128",
     "gluon_unpack4_states_18_win64",
     "gluon_w8a8_compiler_options",

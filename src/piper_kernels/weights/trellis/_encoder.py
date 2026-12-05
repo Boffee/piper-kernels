@@ -88,15 +88,13 @@ def _estimate_block_scales_kernel(
     num_blocks,
     c_q,
     block_size: tl.constexpr,
-    tile_t: tl.constexpr,
 ):
     """Per-block 17-point log-grid search of the 1MAD Bennett + tail-clipping proxy."""
     bid = tl.program_id(0)
     if bid >= num_blocks:
         return
-    t = tl.arange(0, tile_t)
-    mask = t < block_size
-    w = tl.load(w_ptr + bid * block_size + t, mask=mask, other=0.0).to(tl.float32)
+    t = tl.arange(0, block_size)
+    w = tl.load(w_ptr + bid * block_size + t).to(tl.float32)
     w_abs = tl.abs(w)
     amax = tl.max(w_abs, axis=0)
     u_scale = tl.maximum(amax, _MIN_SCALE_TL)
@@ -113,9 +111,9 @@ def _estimate_block_scales_kernel(
     u = u_lo
     for _ in range(17):
         z = tl.minimum(u_abs / u, 3.05)
-        q_term = tl.sum(tl.where(mask, tl.exp(0.37 * z * z), 0.0), axis=0)
+        q_term = tl.sum(tl.exp(0.37 * z * z), axis=0)
         clip = tl.maximum(u_abs - 3.05 * u, 0.0)
-        clip_term = tl.sum(tl.where(mask, clip * clip, 0.0), axis=0)
+        clip_term = tl.sum(clip * clip, axis=0)
         e = 0.62 * c_q * (u * u) * q_term + clip_term
         better = e < best_e
         best_e = tl.where(better, e, best_e)
@@ -137,7 +135,6 @@ def _score_row_multipliers_kernel(
     blocks_per_row,
     c_q,
     block_size: tl.constexpr,
-    tile_t: tl.constexpr,
     num_mults: tl.constexpr,
 ):
     """Score all ``num_mults`` candidate row scales per block in registers."""
@@ -146,9 +143,8 @@ def _score_row_multipliers_kernel(
         return
     row = bid // blocks_per_row
     s0 = tl.load(sc_ptr + row * num_mults).to(tl.float32)
-    t = tl.arange(0, tile_t)
-    mask = t < block_size
-    w = tl.load(w_ptr + bid * block_size + t, mask=mask, other=0.0).to(tl.float32)
+    t = tl.arange(0, block_size)
+    w = tl.load(w_ptr + bid * block_size + t).to(tl.float32)
     wn = w / s0
     wn_abs = tl.abs(wn)
     for m in range(num_mults):
@@ -157,12 +153,12 @@ def _score_row_multipliers_kernel(
         q = tl.minimum(tl.maximum(libdevice.nearbyint(w / sc), -126.0), 126.0)
         sc_n = sc / s0
         eff_n = eff_s / s0
-        d_i8 = tl.where(mask, wn - q * sc_n, 0.0)
+        d_i8 = wn - q * sc_n
         i8_e = tl.sum(d_i8 * d_i8, axis=0)
         z = tl.minimum(wn_abs / eff_n, 3.05)
-        q_term = tl.sum(tl.where(mask, tl.exp(0.37 * z * z), 0.0), axis=0)
+        q_term = tl.sum(tl.exp(0.37 * z * z), axis=0)
         clip = tl.maximum(wn_abs - 3.05 * eff_n, 0.0)
-        clip_term = tl.sum(tl.where(mask, clip * clip, 0.0), axis=0)
+        clip_term = tl.sum(clip * clip, axis=0)
         t_e = 0.62 * c_q * (eff_n * eff_n) * q_term + clip_term
         tl.store(out_err_ptr + bid * num_mults + m, i8_e + t_e)
 
@@ -176,18 +172,16 @@ def _refit_block_scale_kernel(
     out_idx_ptr,
     num_blocks,
     num_steps: tl.constexpr,
-    tile_steps: tl.constexpr,
     num_cands: tl.constexpr,
 ):
     """Best fixed-point ``m_b`` index in ``window_codes`` for the fixed V=2 ``states`` walk."""
     bid = tl.program_id(0)
     if bid >= num_blocks:
         return
-    t = tl.arange(0, tile_steps)
-    mask = t < num_steps
-    w0 = tl.load(w_ptr + bid * (num_steps * 2) + t * 2, mask=mask, other=0.0).to(tl.float32)
-    w1 = tl.load(w_ptr + bid * (num_steps * 2) + t * 2 + 1, mask=mask, other=0.0).to(tl.float32)
-    st = tl.load(states_ptr + bid * num_steps + t, mask=mask, other=0).to(tl.uint32)
+    t = tl.arange(0, num_steps)
+    w0 = tl.load(w_ptr + bid * (num_steps * 2) + t * 2).to(tl.float32)
+    w1 = tl.load(w_ptr + bid * (num_steps * 2) + t * 2 + 1).to(tl.float32)
+    st = tl.load(states_ptr + bid * num_steps + t).to(tl.uint32)
     n0, n1 = _decode_lcg_numerator_pair_i32(st, use_dp4a=True)
     p2 = tl.load(p2_ptr + bid).to(tl.float32)
     w0_scaled = w0 / p2
@@ -199,8 +193,8 @@ def _refit_block_scale_kernel(
         mb = tl.load(window_codes_ptr + bid * num_cands + c).to(tl.int32)
         q0 = ((n0 * mb + _BLOCK_SCALE_ROUND_TL) >> _BLOCK_SCALE_SHIFT_TL).to(tl.float32)
         q1 = ((n1 * mb + _BLOCK_SCALE_ROUND_TL) >> _BLOCK_SCALE_SHIFT_TL).to(tl.float32)
-        d0 = tl.where(mask, w0_scaled - q0, 0.0)
-        d1 = tl.where(mask, w1_scaled - q1, 0.0)
+        d0 = w0_scaled - q0
+        d1 = w1_scaled - q1
         err = tl.sum(d0 * d0 + d1 * d1, axis=0)
         better = err < best_err
         best_err = tl.where(better, err, best_err)
@@ -218,14 +212,13 @@ def _estimate_initial_scales(
     w = w_rows.reshape(-1, block_size)
     num_blocks = w.shape[0]
     device = w.device
-    tile_t = triton.next_power_of_2(block_size)
     c_q = 2.0 ** (-2.0 * layout.block_bits / block_size)
 
     best_s = torch.empty(num_blocks, dtype=torch.float32, device=device)
     cap_amax = torch.empty(num_blocks, dtype=torch.float32, device=device)
     with device_context(device):
         _estimate_block_scales_kernel[(num_blocks,)](
-            w, best_s, cap_amax, num_blocks, c_q, block_size=block_size, tile_t=tile_t, num_warps=4
+            w, best_s, cap_amax, num_blocks, c_q, block_size=block_size, num_warps=4
         )
 
     s_from_rms = best_s.view(rows, blocks_per_row).amax(-1) / _MAX_STD_Q
@@ -251,7 +244,6 @@ def _estimate_initial_scales(
             blocks_per_row,
             c_q,
             block_size=block_size,
-            tile_t=tile_t,
             num_mults=len(_ROW_MULTIPLIERS),
             num_warps=4,
         )
@@ -271,10 +263,8 @@ def _search_and_refit_blocks(
     """Stages 2 and 3: coarse scale search, wrap-overlap L=18 V=2 Viterbi, and ``m_b`` refit."""
     num_steps = layout.num_steps
     num_blocks = w_flat.shape[0]
-    widths = layout.compute_step_widths()
-    # Reversing step order aligns Viterbi's left-shift transitions with little-endian windows;
-    # keep the (w0, w1) pair order intact within each V=2 step.
-    viterbi_widths = (widths[0], *widths[:0:-1])
+    step_bits = layout.step_bits
+    viterbi_widths = (step_bits,) * num_steps
     w_norm_h = (
         ((w_flat / p2_flat[:, None]).clamp(-256.0, 256.0) * FP16_SCALE)
         .to(torch.float16)
@@ -283,7 +273,7 @@ def _search_and_refit_blocks(
     w_rev_h = w_norm_h.flip(1).contiguous()
 
     # 2. Cost-only coarse block-scale refinement (L_coarse in {12, 14} so >= 2 overlap bits).
-    coarse_bits = 12 if max(widths) <= 10 else 14
+    coarse_bits = 12 if step_bits <= 10 else 14
     cand_codes = _compute_scale_window(block_codes, _SCALE_SEARCH_RADIUS)
     num_cands = cand_codes.shape[1]
     costs_coarse = run_viterbi(
@@ -298,14 +288,13 @@ def _search_and_refit_blocks(
     # 3. L=18 wrap overlap (rate-adaptive span: 24 steps at k<=6 down to 12 at k=12),
     #    constrained L=18 V=2 walk, and fused fixed-point refit.
     half = num_steps // 2
-    span = min(half, max(12, min(_OVERLAP_WINDOW, 144 // min(widths))))
-    rolled_widths = viterbi_widths[-half:] + viterbi_widths[:-half]
-    ov_widths = rolled_widths[half - span : half + span]
+    span = min(half, max(12, min(_OVERLAP_WINDOW, 144 // step_bits)))
+    ov_widths = (step_bits,) * (2 * span)
     ov_w_h = w_rev_h.roll(half, 1)[:, half - span : half + span, :].contiguous()
     ov_states = run_viterbi(
         STATE_BITS, ov_widths, ov_w_h, block_codes, cost_only=False, write_bp_from=span
     )
-    overlap = (ov_states[:, 0] >> viterbi_widths[0]).contiguous()
+    overlap = (ov_states[:, 0] >> step_bits).contiguous()
 
     v_states = run_viterbi(
         STATE_BITS, viterbi_widths, w_rev_h, block_codes, overlap, cost_only=False, write_bp_from=0
@@ -323,7 +312,6 @@ def _search_and_refit_blocks(
             best_idx,
             num_blocks,
             num_steps=num_steps,
-            tile_steps=triton.next_power_of_2(num_steps),
             num_cands=refit_codes.shape[1],
             num_warps=4,
         )
@@ -352,7 +340,6 @@ def _encode_rows_ldlq(
     block_size = layout.block_size
     blocks_per_row = cols // block_size
     device = w_rows.device
-    tile_t = triton.next_power_of_2(block_size)
     c_q = 2.0 ** (-2.0 * layout.block_bits / block_size)
 
     row_scale, _, _ = _estimate_initial_scales(w_rows, layout)
@@ -377,7 +364,6 @@ def _encode_rows_ldlq(
                 rows,
                 c_q,
                 block_size=block_size,
-                tile_t=tile_t,
                 num_warps=4,
             )
         block_codes = _round_block_scale_positive((best_s / row_scale) * CODE_RECIPROCAL)
@@ -398,10 +384,11 @@ def _build_pack_tables(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Cached ``(source_index, shift_amount)`` little-endian bit-packing tables on ``device``."""
     total = layout.block_bits
+    width = layout.step_bits
     sources = [0] * total
     shifts = [0] * total
-    widths = layout.compute_step_widths()
-    for t, (offset, width) in enumerate(zip(layout.compute_state_offsets(), widths, strict=True)):
+    for t in range(layout.num_steps):
+        offset = width * t
         for i in range(width):
             position = (offset + STATE_BITS - width + i) % total
             sources[position] = t

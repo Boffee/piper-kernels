@@ -139,17 +139,18 @@ def _make_trellis_proj_slab(
         1.0, (in_features / 256.0) ** 0.5
     )
 
-    low_bytes = ((2 * block_size + 31) // 32) * 4
-    high_bytes = ((6 * block_size) // 32) * 4
+    step_bytes = max(4, block_size // 16)
+    low_bytes = block_size // 4
+    high_bytes = (3 * block_size) // 4
     if bits_per_weight <= 4.0:
         high_bytes = max(
             low_bytes, min(high_bytes, resolve_layout(block_size, bits_per_weight).bytes_per_block)
         )
-    num_choices = (high_bytes - low_bytes) // 4 + 1
+    num_choices = (high_bytes - low_bytes) // step_bytes + 1
     # Vary widths across both rows and slots (making 1-D slot totals asymmetric).
     row_widths = (
         low_bytes
-        + torch.randint(0, num_choices, (num_slots, out_features), generator=generator) * 4
+        + torch.randint(0, num_choices, (num_slots, out_features), generator=generator) * step_bytes
     ).to(torch.int32)
     if num_slots > 1 and out_features > 0:
         row_widths[0, 0] = low_bytes
@@ -1659,24 +1660,24 @@ def test_reference_trellis_layouts_dtypes_block_sizes(
     _assert_matches_reference(expected, oracle, weight_format="convrot_trellis", dtype=dtype)
 
     if dtype is torch.bfloat16:
-        # Non-power-of-two T = 224 on widths divisible by 224 and group_size=16.
-        weights_224 = _make_trellis_moe_weights(
+        # Non-power-of-two matrix widths (448, 192) resolve to power-of-two block_size = 64.
+        weights_64 = _make_trellis_moe_weights(
             2,
             448,
-            224,
+            192,
             group_size=16,
             activation_fn="gelu_tanh",
             dtype=dtype,
             seed=151,
         )
-        assert weights_224.gate_up_block_size == 224
-        assert weights_224.down_block_size == 224
-        x_224 = torch.randn((1, 448), dtype=dtype)
-        ids_224 = torch.tensor([[1, 0]], dtype=torch.int64)
-        wts_224 = torch.tensor([[0.55, 0.45]], dtype=dtype)
-        ref_224 = _reference_for_weights(x_224, weights_224, ids_224, wts_224)
-        oracle_224 = _independent_moe_oracle(x_224, weights_224, ids_224, wts_224)
-        _assert_matches_reference(ref_224, oracle_224, weight_format="convrot_trellis", dtype=dtype)
+        assert weights_64.gate_up_block_size == 64
+        assert weights_64.down_block_size == 64
+        x_64 = torch.randn((1, 448), dtype=dtype)
+        ids_64 = torch.tensor([[1, 0]], dtype=torch.int64)
+        wts_64 = torch.tensor([[0.55, 0.45]], dtype=dtype)
+        ref_64 = _reference_for_weights(x_64, weights_64, ids_64, wts_64)
+        oracle_64 = _independent_moe_oracle(x_64, weights_64, ids_64, wts_64)
+        _assert_matches_reference(ref_64, oracle_64, weight_format="convrot_trellis", dtype=dtype)
 
 
 def test_cpu_trellis_validation_and_empty_hp() -> None:
@@ -4291,7 +4292,7 @@ def test_gpu_prefill_noncurrent_device() -> None:
 
 _TRELLIS_COMPILE_LAYOUTS = [
     pytest.param((256, 512, 512), id="bs256"),
-    pytest.param((224, 896, 896), id="bs224"),
+    pytest.param((32, 256, 256), id="bs32"),
 ]
 _TRELLIS_COMPILE_REGIMES = [
     pytest.param(("m1", 1, 2, 1, False), id="m1"),
@@ -4337,13 +4338,13 @@ def _assert_sm12x_trellis_compiled_keys(
     if regime == "prefill":
         assert {"trellis_decode", "int8_grouped_up", "int8_grouped_down"}.issubset(compiled)
         assert fast_w8a8_gemv.isdisjoint(compiled)
-        if block_size in (64, 128, 192, 256):
+        if block_size in (64, 128, 256):
             assert fast_gluon.issubset(compiled)
             for name in fast_gluon:
                 _assert_sm12x_trellis_gluon_ptx(compiled[name])
         else:
             assert fast_gluon.isdisjoint(compiled)
-    elif block_size in (64, 128, 192, 256):
+    elif block_size in (64, 128, 256):
         assert (fast_w8a8_gemv | {"int8_activate_quant", "weighted_reduce"}).issubset(compiled)
         assert fast_gluon.isdisjoint(compiled)
         assert ("int8_reduce" in compiled) is (split_k > 1)
@@ -4472,9 +4473,7 @@ def test_offline_amd_trellis_compile_matrix_and_fences(
         "int8_activate_quant",
         "weighted_reduce",
     }
-    expect_int8_decode = (
-        is_rdna4 and regime != "prefill" and block_size >= 16 and block_size % 4 == 0
-    )
+    expect_int8_decode = is_rdna4 and regime != "prefill" and block_size in (16, 32, 64, 128, 256)
     if expect_int8_decode:
         assert fast_int8.issubset(compiled)
         assert ("int8_reduce" in compiled) == (split_k > 1)
@@ -4482,7 +4481,7 @@ def test_offline_amd_trellis_compile_matrix_and_fences(
         assert fast_gluon.isdisjoint(compiled)
     else:
         assert {"trellis_decode", "int8_grouped_up", "int8_grouped_down"}.issubset(compiled)
-        expect_gluon = is_rdna4 and block_size % 64 == 0
+        expect_gluon = is_rdna4 and block_size in (64, 128, 256)
         assert fast_gluon.issubset(compiled) if expect_gluon else fast_gluon.isdisjoint(compiled)
         assert {
             "trellis_int8_gemv_up",
@@ -4562,12 +4561,12 @@ def test_offline_rdna4_trellis_moe_fast_paths_and_exclusions() -> None:
             "gfx1201",
         )
 
-    # 2. INT8 v_dot4 GEMV across fp16, fp32, non-pow2 T=224, and block_size=16.
+    # 2. INT8 v_dot4 GEMV across fp16, fp32, and all power-of-two block sizes (16..256).
     for rows, top_k, hidden_size, inter_size, block_size, group_size, dtype in (
         (1, 1, 256, 256, 64, 64, torch.float16),
         (4, 2, 256, 256, 16, 16, torch.float16),
         (1, 2, 256, 256, 64, 64, torch.float32),
-        (4, 2, 448, 448, 224, 16, torch.bfloat16),
+        (4, 2, 256, 256, 32, 16, torch.bfloat16),
         (8, 8, 256, 256, 256, 64, torch.bfloat16),
     ):
         compiled = moe_triton.compile_moe_kernels(
@@ -4591,8 +4590,8 @@ def test_offline_rdna4_trellis_moe_fast_paths_and_exclusions() -> None:
         }.issubset(compiled)
         _assert_amd_trellis_compiled_kernels(compiled, "gfx1201")
 
-    # 3. Exclusions on RDNA4: block_size % 4 != 0 decode, avg_m > 512 prefill, T=224 prefill
-    #    all route cleanly through W8A8 decoded INT8 scratch grouped GEMM.
+    # 3. Exclusions on RDNA4: avg_m > 512 prefill and block_size < 64 prefill
+    #    route cleanly through W8A8 decoded INT8 scratch grouped GEMM.
     fast_keys = {
         "trellis_int8_gemv_up",
         "trellis_int8_gemv_down",
@@ -4601,15 +4600,6 @@ def test_offline_rdna4_trellis_moe_fast_paths_and_exclusions() -> None:
         "trellis_gluon_w8a8_down",
     }
     for ex_kwargs in (
-        {
-            "logical_dtype": torch.bfloat16,
-            "rows": 1,
-            "top_k": 2,
-            "hidden_size": 288,
-            "intermediate_size": 288,
-            "block_size": 18,
-            "group_size": 16,
-        },
         {
             "logical_dtype": torch.bfloat16,
             "rows": 2080,
@@ -4621,10 +4611,10 @@ def test_offline_rdna4_trellis_moe_fast_paths_and_exclusions() -> None:
             "logical_dtype": torch.bfloat16,
             "rows": 32,
             "top_k": 2,
-            "hidden_size": 448,
-            "intermediate_size": 448,
+            "hidden_size": 256,
+            "intermediate_size": 256,
             "group_size": 16,
-            "block_size": 224,
+            "block_size": 32,
         },
     ):
         compiled_ex = moe_triton.compile_moe_kernels(
@@ -4677,21 +4667,21 @@ def test_offline_nvidia_sm12x_trellis_w8a8_fast_paths_and_exclusions() -> None:
     w8a8_gemv_keys = {"trellis_w8a8_gemv_up", "trellis_w8a8_gemv_down"}
     gluon_keys = {"trellis_gluon_w8a8_up", "trellis_gluon_w8a8_down"}
 
-    # 1. Eligible SM80+ decode shapes (m1 + batched, bs=64/128/192/256,
+    # 1. Eligible SM80+ decode shapes (m1 + batched, bs=64/128/256,
     #    bf16/fp16/fp32) compile zero-spill, zero-SMEM dp4a W8A8 MoE GEMV kernels.
     for target, rows, bs, hidden, inter, split_k, dtype in (
         (sm80, 1, 256, 512, 512, 2, torch.bfloat16),
         (sm86, 8, 256, 512, 512, 1, torch.bfloat16),
-        (sm89, 1, 192, 384, 384, 1, torch.float16),
+        (sm89, 1, 128, 256, 256, 1, torch.float16),
         (sm90, 1, 256, 512, 512, 2, torch.bfloat16),
         (sm120, 1, 64, 256, 256, 2, torch.bfloat16),
         (sm120, 4, 128, 256, 256, 1, torch.float16),
-        (sm120, 1, 192, 384, 384, 2, torch.float32),
-        (sm120, 8, 192, 384, 384, 1, torch.bfloat16),
+        (sm120, 1, 128, 256, 256, 2, torch.float32),
+        (sm120, 8, 128, 256, 256, 1, torch.bfloat16),
         (sm120, 1, 256, 512, 512, 1, torch.bfloat16),
         (sm120, 8, 256, 512, 512, 1, torch.bfloat16),
         (sm121, 1, 256, 512, 512, 2, torch.bfloat16),
-        (sm121, 8, 192, 384, 384, 1, torch.float16),
+        (sm121, 8, 128, 256, 256, 1, torch.float16),
     ):
         compiled = _compile_nvidia_and_assert_clean(
             target,
@@ -4724,7 +4714,7 @@ def test_offline_nvidia_sm12x_trellis_w8a8_fast_paths_and_exclusions() -> None:
         (sm90, 512, 256, 512, 512, torch.bfloat16),
         (sm120, 32, 64, 256, 256, torch.bfloat16),
         (sm120, 128, 128, 256, 256, torch.float16),
-        (sm120, 256, 192, 384, 384, torch.float32),
+        (sm120, 256, 128, 256, 256, torch.float32),
         (sm120, 512, 256, 512, 512, torch.bfloat16),
         (sm120, 1600, 256, 512, 512, torch.bfloat16),
         (sm121, 32, 64, 256, 256, torch.bfloat16),
@@ -4750,7 +4740,7 @@ def test_offline_nvidia_sm12x_trellis_w8a8_fast_paths_and_exclusions() -> None:
         for name in gluon_keys:
             _assert_sm12x_trellis_gluon_ptx(compiled[name])
 
-    # 3. Exclusions: avg_m > 512 prefill and unsupported block_size (224/16) fall back to scratch.
+    # 3. Exclusions: avg_m > 512 prefill and block_size < 64 (16/32) fall back to scratch.
     all_fast = amd_keys | w8a8_gemv_keys | gluon_keys
     for target, ex_kwargs in (
         (
@@ -4766,9 +4756,9 @@ def test_offline_nvidia_sm12x_trellis_w8a8_fast_paths_and_exclusions() -> None:
             {
                 "rows": 4,
                 "logical_dtype": torch.bfloat16,
-                "block_size": 224,
-                "hidden_size": 448,
-                "intermediate_size": 448,
+                "block_size": 32,
+                "hidden_size": 256,
+                "intermediate_size": 256,
                 "group_size": 16,
             },
         ),
@@ -4777,9 +4767,9 @@ def test_offline_nvidia_sm12x_trellis_w8a8_fast_paths_and_exclusions() -> None:
             {
                 "rows": 32,
                 "logical_dtype": torch.bfloat16,
-                "block_size": 224,
-                "hidden_size": 448,
-                "intermediate_size": 448,
+                "block_size": 32,
+                "hidden_size": 256,
+                "intermediate_size": 256,
                 "group_size": 16,
             },
         ),
@@ -4818,7 +4808,7 @@ def test_offline_trellis_compile_validation_errors() -> None:
         )
 
 
-def test_offline_trellis_non_multiple_of_16_block_size_compiles() -> None:
+def test_offline_trellis_small_block_size_scratch_compiles() -> None:
     sm80 = GPUTarget("cuda", 80, 32)
     sm120 = GPUTarget("cuda", 120, 32)
     decode_sm80 = _compile_nvidia_and_assert_clean(
@@ -4827,10 +4817,10 @@ def test_offline_trellis_non_multiple_of_16_block_size_compiles() -> None:
         weight_format="convrot_trellis",
         rows=1,
         top_k=2,
-        hidden_size=3200,
-        intermediate_size=3200,
+        hidden_size=512,
+        intermediate_size=512,
         group_size=64,
-        block_size=200,
+        block_size=32,
     )
     decode_sm120 = _compile_nvidia_and_assert_clean(
         sm120,
@@ -4838,10 +4828,10 @@ def test_offline_trellis_non_multiple_of_16_block_size_compiles() -> None:
         weight_format="convrot_trellis",
         rows=1,
         top_k=2,
-        hidden_size=3200,
-        intermediate_size=3200,
+        hidden_size=512,
+        intermediate_size=512,
         group_size=64,
-        block_size=200,
+        block_size=32,
     )
     prefill_compiled = _compile_nvidia_and_assert_clean(
         sm120,
@@ -4849,10 +4839,10 @@ def test_offline_trellis_non_multiple_of_16_block_size_compiles() -> None:
         weight_format="convrot_trellis",
         rows=256,
         top_k=6,
-        hidden_size=3200,
-        intermediate_size=3200,
+        hidden_size=512,
+        intermediate_size=512,
         group_size=64,
-        block_size=200,
+        block_size=32,
     )
     assert {"trellis_decode", "int8_grouped_up", "int8_grouped_down"}.issubset(decode_sm80)
     assert {"trellis_decode", "int8_grouped_up", "int8_grouped_down"}.issubset(decode_sm120)
@@ -5428,7 +5418,7 @@ def test_gpu_rdna4_trellis_prefill_gluon_w8a8_bit_exact() -> None:
         (48, 2, 4, 256, 192, 64, 6.0, torch.float16, "gelu_tanh"),
         (96, 2, 4, 256, 256, 128, 6.0, torch.float32, "swiglu"),
         (192, 2, 4, 192, 192, 64, 6.0, torch.bfloat16, "swiglu"),
-        (256, 2, 4, 192, 192, 192, 4.5, torch.bfloat16, "swiglu"),
+        (256, 2, 4, 256, 256, 128, 4.5, torch.bfloat16, "swiglu"),
         (384, 2, 4, 256, 256, 256, 4.5, torch.float16, "gelu_tanh"),
         (512, 2, 4, 256, 256, 128, 4.5, torch.bfloat16, "swiglu"),
         (1024, 2, 4, 256, 256, 256, 4.5, torch.bfloat16, "swiglu"),
@@ -5747,11 +5737,11 @@ def test_gpu_sm120_trellis_w8a8_decode_and_prefill_bit_exact() -> None:
             "swiglu",
         ),
         (
-            "bs192_fp32",
-            384,
-            192,
-            192,
-            192,
+            "bs128_fp32",
+            256,
+            128,
+            128,
+            128,
             4.5,
             torch.float32,
             False,
@@ -5816,12 +5806,12 @@ def test_gpu_sm120_trellis_w8a8_decode_and_prefill_bit_exact() -> None:
                 assert not any("rotate" in name or "quantize_rows" in name for name in launches)
             assert torch.equal(actual, moe_ffn(x, w_int8, ids, wts)), f"{label} rows={rows}"
 
-    # 2. Prefill: Gluon SMEM mma_v2 across all 4 avg_m tiers (16, 32, 64, 128), bs=64/128/192/256,
+    # 2. Prefill: Gluon SMEM mma_v2 across all 4 avg_m tiers (16, 32, 64, 128), bs=64/128/256,
     #    gather-free up, bit-exact INT8.
     prefill_specs = [
         (32, 2, 4, 256, 128, 64, 64, 6.0, torch.bfloat16, "swiglu"),
         (96, 2, 4, 256, 128, 128, 128, 4.5, torch.float16, "gelu_tanh"),
-        (200, 2, 4, 384, 192, 192, 192, 4.5, torch.float32, "swiglu"),
+        (200, 2, 4, 384, 192, 128, 64, 4.5, torch.float32, "swiglu"),
         (400, 2, 4, 256, 128, 256, 128, 4.5, torch.bfloat16, "swiglu_clamped"),
     ]
     for idx, spec in enumerate(prefill_specs):
@@ -5942,37 +5932,37 @@ def test_gpu_sm120_trellis_w8a8_cuda_graph_shifted_offsets_and_fallback() -> Non
         assert sum(expect_kernel in name for name in sh_launches) >= 2
         assert torch.equal(out_sh, moe_ffn(x_sh, w_graph, ids_sh, wts_sh))
 
-    # 3. Ineligible block_size=224 on SM120 falls back cleanly to scratch W8A8 bit-exact with INT8.
-    w_224 = _make_trellis_moe_weights(
+    # 3. Ineligible block_size=32 on SM120 falls back cleanly to scratch W8A8 bit-exact with INT8.
+    w_32 = _make_trellis_moe_weights(
         3,
-        448,
-        224,
+        256,
+        128,
         group_size=16,
         dtype=torch.bfloat16,
         device="cuda",
         seed=9890,
-        up_block_size=224,
-        down_block_size=224,
+        up_block_size=32,
+        down_block_size=32,
     )
-    w_224_i8 = _decode_trellis_moe_weights_to_int8(w_224)
+    w_32_i8 = _decode_trellis_moe_weights_to_int8(w_32)
     for rows in (2, 24):
-        x_fb = torch.randn((rows, 448), device="cuda", dtype=torch.bfloat16) * 0.25
+        x_fb = torch.randn((rows, 256), device="cuda", dtype=torch.bfloat16) * 0.25
         ids_fb = torch.randint(0, 3, (rows, 2), device="cuda", dtype=torch.int64)
         wts_fb = (torch.rand((rows, 2), device="cuda", dtype=torch.bfloat16) + 0.1).to(
             torch.bfloat16
         )
         out_fb, launches_fb = _record_triton_launches(
-            lambda x_fb=x_fb, ids_fb=ids_fb, wts_fb=wts_fb: moe_ffn(x_fb, w_224, ids_fb, wts_fb)
+            lambda x_fb=x_fb, ids_fb=ids_fb, wts_fb=wts_fb: moe_ffn(x_fb, w_32, ids_fb, wts_fb)
         )
         assert any("decode_slots_int8_kernel" in name for name in launches_fb)
         assert not any("trellis_moe_dp4a_w8a8_gemv_kernel" in name for name in launches_fb)
         assert not any("trellis_moe_gluon_w8a8_kernel" in name for name in launches_fb)
-        assert torch.equal(out_fb, moe_ffn(x_fb, w_224_i8, ids_fb, wts_fb))
-        prep_fb = prepare_input(x_fb, w_224)
-        _assert_trellis_int8_prepared(prep_fb, rows, 448)
+        assert torch.equal(out_fb, moe_ffn(x_fb, w_32_i8, ids_fb, wts_fb))
+        prep_fb = prepare_input(x_fb, w_32)
+        _assert_trellis_int8_prepared(prep_fb, rows, 256)
         out_fb_prep, launches_fb_prep = _record_triton_launches(
             lambda x_fb=x_fb, ids_fb=ids_fb, wts_fb=wts_fb, prep_fb=prep_fb: moe_ffn(
-                x_fb, w_224, ids_fb, wts_fb, prepared_input=prep_fb
+                x_fb, w_32, ids_fb, wts_fb, prepared_input=prep_fb
             )
         )
         assert not any("rotate" in name or "quantize_rows" in name for name in launches_fb_prep)
@@ -5984,25 +5974,25 @@ def test_gpu_sm120_trellis_w8a8_cuda_graph_shifted_offsets_and_fallback() -> Non
 def test_gpu_sm80_trellis_prepare_input_zero_rows_and_capability_gate(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    w_224 = _make_trellis_moe_weights(
+    w_32 = _make_trellis_moe_weights(
         2,
-        448,
-        224,
+        256,
+        128,
         group_size=16,
         dtype=torch.bfloat16,
         device="cuda",
         seed=9895,
-        up_block_size=224,
-        down_block_size=224,
+        up_block_size=32,
+        down_block_size=32,
     )
-    x_zero = torch.empty((0, 448), device="cuda", dtype=torch.bfloat16)
-    _assert_trellis_int8_prepared(prepare_input(x_zero, w_224), 0, 448)
+    x_zero = torch.empty((0, 256), device="cuda", dtype=torch.bfloat16)
+    _assert_trellis_int8_prepared(prepare_input(x_zero, w_32), 0, 256)
 
-    x_cap = torch.randn((2, 448), device="cuda", dtype=torch.bfloat16) * 0.25
+    x_cap = torch.randn((2, 256), device="cuda", dtype=torch.bfloat16) * 0.25
     for cap in ((8, 0), (8, 6), (8, 9), (9, 0)):
         with monkeypatch.context() as mp:
             mock_cuda_target(mp, cap)
-            _assert_trellis_int8_prepared(prepare_input(x_cap, w_224), 2, 448)
+            _assert_trellis_int8_prepared(prepare_input(x_cap, w_32), 2, 256)
 
 
 @pytest.mark.gpu
@@ -7814,15 +7804,15 @@ def test_gpu_stride0_slab_parity_all_formats_and_cudagraph() -> None:
             ),
         ),
         (
-            "trellis_fallback_bs48",
+            "trellis_fallback_bs32",
             _make_trellis_moe_weights(
                 num_slots,
                 96,
                 96,
                 group_size=16,
                 device=device,
-                up_block_size=48,
-                down_block_size=48,
+                up_block_size=32,
+                down_block_size=32,
                 seed=1425,
             ),
         ),
@@ -8668,10 +8658,6 @@ def test_nvidia_trellis_midbatch_avgm_dispatch_and_offline_zero_spills() -> None
     assert use_batched(rows=32, top_k=8, expected_slots=256, up_block_size=128, down_block_size=128)
     assert not use_batched(
         rows=33, top_k=8, expected_slots=256, up_block_size=128, down_block_size=128
-    )
-    assert use_batched(rows=24, top_k=8, expected_slots=256, up_block_size=192, down_block_size=192)
-    assert not use_batched(
-        rows=32, top_k=8, expected_slots=256, up_block_size=192, down_block_size=192
     )
     # Asymmetric up/down block sizes use the stricter ceiling.
     assert not use_batched(

@@ -546,19 +546,17 @@ def _compile_trellis_prefill(
     cfg: _CompileConfig, chunk_rows: int
 ) -> dict[str, triton.compiler.CompiledKernel]:
     compiled = _compile_int8_prefill(cfg, chunk_rows, slot_window=True)
-    tile_steps = triton.next_power_of_2(cfg.block_size)
     use_dp4a, use_sad_u8, num_warps = _decode_stream_flags(cfg.accel)
     compiled["trellis_decode"] = _compile_kernel(
         cfg,
         decode_slots_int8_kernel,
         constexprs={
-            "tile_steps": tile_steps,
+            "tile_steps": cfg.block_size,
             "tile_blocks": 4,
-            "exact_pow2": cfg.block_size == tile_steps,
             "filter_active": True,
             "use_dp4a": use_dp4a,
             "use_sad_u8": use_sad_u8,
-            "q_u32_aligned": (cfg.block_size % 4 == 0),
+            "q_u32_aligned": True,
         },
         overrides={
             "qdata": "*i8",

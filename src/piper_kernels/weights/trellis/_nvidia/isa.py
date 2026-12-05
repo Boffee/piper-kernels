@@ -140,48 +140,31 @@ def gluon_subtile_meta_v2_shfl(
     sub: gl.constexpr,
     g_u32,
     step_bits,
-    num_wide_steps,
     wpb,
     block_k: gl.constexpr,
     block_size: gl.constexpr,
-    k_offset: gl.constexpr = 0,
     whole_block: gl.constexpr = False,
 ):
     """Compute circular guard-free V=2 subtile word offsets and warp-shuffle decode metadata.
 
     For whole-block tiles (``block_k == block_size`` or ``whole_block=True`` with ``wpb <= 32``),
-    ``wpb <= seg_lanes`` and circular wrap points straight to lane ``0``. For multi-subtile blocks
-    (``block_size in (192, 256)``), only the final subtile wraps; because its span is at most
-    ``24 <= 31`` (``block_k=128``) or ``12 <= 15`` (``block_k=64``) words, lane ``seg_lanes - 1``
-    is always free to hold ``W[0]``.
+    ``wpb <= seg_lanes`` and circular wrap points straight to lane ``0``. For two-subtile blocks
+    (``block_size == 256, block_k == 128``), only the final subtile wraps; because its span is at
+    most ``24 <= 31`` words, lane ``seg_lanes - 1`` is always free to hold ``W[0]``.
     """
-    num_steps: gl.constexpr = block_size // 2
-    ns_is_pow2: gl.constexpr = (num_steps & (num_steps - 1)) == 0
-    ns_log2: gl.constexpr = 7 if num_steps == 128 else (6 if num_steps == 64 else 5)
     seg_lanes: gl.constexpr = block_k // 4
-    base_step: gl.constexpr = (sub * block_k + k_offset) // 2
+    base_step: gl.constexpr = (sub * block_k) // 2
     is_whole_block: gl.constexpr = (block_k == block_size) or whole_block
-    is_last_subtile: gl.constexpr = (sub * block_k + k_offset + block_k) == block_size
+    is_last_subtile: gl.constexpr = (sub * block_k + block_k) == block_size
 
     wpb_u = gl.maximum(wpb, 1).to(gl.uint32)
     s0 = base_step + g_u32 * 2
-    s1 = s0 + 1
-    if ns_is_pow2:
-        sb0 = (step_bits * s0 + (((s0 + 1) * num_wide_steps) >> ns_log2)).to(gl.uint32)
-        sb1 = (step_bits * s1 + (((s1 + 1) * num_wide_steps) >> ns_log2)).to(gl.uint32)
-        w_min = ((step_bits * base_step + (((base_step + 1) * num_wide_steps) >> ns_log2)) >> 5).to(
-            gl.uint32
-        )
-    else:
-        sb0 = (step_bits * s0 + ((s0 + 1) * num_wide_steps) // num_steps).to(gl.uint32)
-        sb1 = (step_bits * s1 + ((s1 + 1) * num_wide_steps) // num_steps).to(gl.uint32)
-        w_min = ((step_bits * base_step + ((base_step + 1) * num_wide_steps) // num_steps) >> 5).to(
-            gl.uint32
-        )
+    sb0 = (step_bits * s0).to(gl.uint32)
+    w_min = ((step_bits * base_step) >> 5).to(gl.uint32)
 
     fw0 = sb0 >> 5
     rel0 = sb0 & 31
-    d1 = sb1 - sb0
+    d1 = step_bits.to(gl.uint32) + gl.zeros_like(rel0)
     if is_whole_block:
         word_off = gl.minimum(g_u32, wpb_u - 1).to(gl.int32)
         fw0_rel = fw0
@@ -195,10 +178,7 @@ def gluon_subtile_meta_v2_shfl(
         fw1_rel = gl.where(fw0 + 1 < wpb_u, fw0_rel + 1, wrap_lane)
     else:
         last_step: gl.constexpr = base_step + block_k // 2 - 1
-        if ns_is_pow2:
-            last_sb = step_bits * last_step + (((last_step + 1) * num_wide_steps) >> ns_log2)
-        else:
-            last_sb = step_bits * last_step + ((last_step + 1) * num_wide_steps) // num_steps
+        last_sb = step_bits * last_step
         w_max = gl.minimum(((last_sb + 17) >> 5).to(gl.uint32), wpb_u - 1)
         word_off = gl.minimum(w_min + g_u32, w_max).to(gl.int32)
         fw0_rel = fw0 - w_min
@@ -211,11 +191,9 @@ def gluon_pack_subtile_meta_v2_shfl(
     sub: gl.constexpr,
     g_u32,
     step_bits,
-    num_wide_steps,
     wpb,
     block_k: gl.constexpr,
     block_size: gl.constexpr,
-    k_offset: gl.constexpr = 0,
     whole_block: gl.constexpr = False,
 ):
     """Pack per-row circular V=2 subtile metadata into 26 bits of one ``uint32`` register.
@@ -228,11 +206,9 @@ def gluon_pack_subtile_meta_v2_shfl(
         sub,
         g_u32[None, :].to(gl.uint32),
         step_bits[:, None],
-        num_wide_steps[:, None],
         wpb,
         block_k=block_k,
         block_size=block_size,
-        k_offset=k_offset,
         whole_block=whole_block,
     )
     return rel0 | (fw0_rel << 5) | (fw1_rel << 10) | (d1 << 15) | (word_off.to(gl.uint32) << 20)

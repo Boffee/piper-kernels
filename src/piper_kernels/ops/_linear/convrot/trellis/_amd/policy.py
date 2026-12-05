@@ -11,7 +11,7 @@ from piper_kernels._triton.targets import (
     AcceleratorTarget,
 )
 from piper_kernels.ops._linear._splitk import INT8_MIN_SPLITK_WEIGHT_BYTES, select_split_k
-from piper_kernels.weights.trellis._layout import MAX_BLOCK_SIZE, stored_bytes_bounds
+from piper_kernels.weights.trellis._layout import VALID_BLOCK_SIZES, stored_bytes_bounds
 
 from .._policy import (
     TRELLIS_DEFAULT_SCRATCH_DECODE_MAX_BYTES,
@@ -50,7 +50,7 @@ def _int8_gemv_max_rows(
     """Resolve the RDNA4 INT8 GEMV vs Gluon W8A8 batch-size boundary."""
     # Variable-rate N >= K projections (up/gate/qkv/o) win on Gluon's CTA-level 3-tier
     # WMMA path starting at M = 5; deep-K (N < K) projections win on GEMV up to M = 8.
-    if block_size % 64 == 0 and out_features >= in_features:
+    if block_size >= 64 and out_features >= in_features:
         return 4
     return RDNA4_INT8_GEMV_MAX_ROWS
 
@@ -79,9 +79,7 @@ def select_int8_gemv_schedule(
         or not 1 <= rows <= max_rows
         or out_features <= 0
         or in_features <= 0
-        or block_size < 16
-        or block_size > MAX_BLOCK_SIZE
-        or block_size % 4 != 0
+        or block_size not in VALID_BLOCK_SIZES
         or in_features % block_size != 0
         or rows * (in_features // 4) >= 2**31
         or rows * out_features >= 2**31
@@ -93,7 +91,7 @@ def select_int8_gemv_schedule(
             return None
         weight_bytes = stream_bytes
     else:
-        effective_bytes = ((4 * block_size + 31) // 32) * 4
+        effective_bytes = block_size // 2
         weight_bytes = out_features * blocks_per_row * effective_bytes
         if weight_bytes < 4 or (weight_bytes >> 2) >= 2**31:
             return None
@@ -184,9 +182,7 @@ def select_gluon_w8a8_schedule(
     if (
         not target.is_hip_architecture(*GFX120X_ARCHITECTURES)
         or not gemv_max_rows < rows <= RDNA4_GLUON_W8A8_MAX_ROWS
-        or block_size <= 0
-        or block_size > MAX_BLOCK_SIZE
-        or block_size % 64 != 0
+        or block_size not in (64, 128, 256)
         or out_features <= 0
         or in_features <= 0
         or in_features % block_size != 0
@@ -202,7 +198,7 @@ def select_gluon_w8a8_schedule(
             return None
         weight_bytes = stream_bytes
     else:
-        effective_bytes = ((4 * block_size + 31) // 32) * 4
+        effective_bytes = block_size // 2
         weight_bytes = out_features * blocks_per_row * effective_bytes
     if weight_bytes >= 2**31:
         return None

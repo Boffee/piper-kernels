@@ -27,7 +27,7 @@ def select_int8_launch_schedule(_target: AcceleratorTarget) -> Int8LaunchSchedul
     return Int8LaunchSchedule(block_k=64, num_stages=2, lds_only_fences=False)
 
 
-_SM12X_W8A8_GEMV_BLOCK_SIZES = (64, 128, 192, 256)
+_SM12X_W8A8_GEMV_BLOCK_SIZES = (64, 128, 256)
 _SM12X_W8A8_GEMV_BLOCK_K = 128
 
 
@@ -105,11 +105,7 @@ def select_trellis_w8a8_gemv_schedule(
 
 def _max_batched_pairs_for_block_size(block_size: int, expected_slots: int) -> int:
     slots = max(1, expected_slots)
-    if block_size in (64, 256):
-        return 2 * slots
-    if block_size == 128:
-        return slots
-    return slots - 1
+    return slots if block_size == 128 else 2 * slots
 
 
 def use_trellis_w8a8_batched_decode(

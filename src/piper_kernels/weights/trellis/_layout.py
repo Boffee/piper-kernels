@@ -29,7 +29,8 @@ MAX_STEP_BITS = MAX_BITS_PER_WEIGHT * VECTOR_DIM
 
 MIN_BLOCK_SIZE = 16
 MAX_BLOCK_SIZE = 256
-"""Weights per block (even, 16..256). At least 16 (32 code bits >= 18), so windows wrap once."""
+VALID_BLOCK_SIZES = (16, 32, 64, 128, 256)
+"""Weights per block (power of two in 16..256; >= 16 gives >= 32 code bits so windows wrap once)."""
 
 BLOCK_SCALE_BITS = 8
 """Each block stores one uint8 fixed-point scale byte whose low 6 bits hold ``m_b in [0, 63]``."""
@@ -74,14 +75,13 @@ CODE_RECIPROCAL = float.fromhex("0x1.bb688ep-8")
 class TrellisLayout:
     """How each block of a Trellis v4 matrix stores its code bits.
 
-    A ``[N, K]`` matrix is cut into ``K / block_size`` blocks per row, each
-    encoding ``block_bits`` code bits in ``block_bits // 8`` stored bytes (a multiple
-    of 4, with no trailing wrap guard bytes): ``num_steps = block_size // 2`` steps
-    per block, each decoding 2 weights and shifting in ``step_bits`` or ``step_bits + 1``
-    bits with ``step_bits = block_bits // num_steps`` in ``[4, 12]``. Steps of both
-    widths are interleaved by a fixed rule, so these two numbers determine every step's
-    width. ``block_size`` is even in ``[16, 256]``, and ``block_bits`` is a multiple of
-    32 from 2 to 6 code bits per weight.
+    A ``[N, K]`` matrix is cut into ``K / block_size`` blocks per row, where
+    ``block_size`` is a power of two in ``{16, 32, 64, 128, 256}``. Each block has
+    ``num_steps = block_size // 2`` V=2 trellis steps, every step decoding 2 weights
+    and shifting in the exact same ``step_bits = block_bits // num_steps`` bits in
+    ``[4, 12]`` (constant stride, zero wide steps). Stored block byte width is a
+    multiple of ``block_width_step(block_size) = max(4, block_size // 16)`` (16 bytes
+    for ``block_size = 256``, 8 bytes for ``128``, 4 bytes for ``16..64``).
     """
 
     block_size: int
@@ -92,11 +92,13 @@ class TrellisLayout:
         if isinstance(self.block_bits, bool) or not isinstance(self.block_bits, int):
             raise TypeError(f"trellis block_bits must be an integer, got {self.block_bits!r}")
         lowest, highest = _code_bits_bounds(size)
-        if self.block_bits % 32 or not lowest <= self.block_bits <= highest:
+        step_bytes = block_width_step(size)
+        step_bits_unit = 8 * step_bytes
+        if self.block_bits % step_bits_unit or not lowest <= self.block_bits <= highest:
             min_stored, max_stored = stored_bytes_bounds(size)
             raise ValueError(
                 f"trellis blocks of {size} weights take {min_stored} to {max_stored} "
-                f"code bytes in multiples of 4 ({MIN_BITS_PER_WEIGHT} to "
+                f"code bytes in multiples of {step_bytes} ({MIN_BITS_PER_WEIGHT} to "
                 f"{MAX_BITS_PER_WEIGHT} bits per weight), got {self.block_bits} bits"
             )
 
@@ -114,13 +116,8 @@ class TrellisLayout:
 
     @property
     def step_bits(self) -> int:
-        """Bits shifted in at a narrow V=2 step; wide steps shift in one more."""
+        """Constant code bits shifted in at every V=2 step (in ``[4, 12]``)."""
         return self.block_bits // self.num_steps
-
-    @property
-    def num_wide_steps(self) -> int:
-        """Steps that shift in ``step_bits + 1`` bits."""
-        return self.block_bits - self.step_bits * self.num_steps
 
     @property
     def code_bytes(self) -> int:
@@ -133,29 +130,24 @@ class TrellisLayout:
         return self.code_bytes + WRAP_GUARD_BYTES
 
     def compute_step_widths(self) -> tuple[int, ...]:
-        """Bits shifted in at each step: ``step_bits`` plus one at evenly spaced steps.
-
-        Step ``t`` (``0 <= t < num_steps``) is wide when ``⌊(t + 1)·w / S⌋ > ⌊t·w / S⌋``
-        for ``w`` wide steps among ``S = num_steps``.
-        """
-        steps, wide, narrow = self.num_steps, self.num_wide_steps, self.step_bits
-        return tuple(narrow + (t + 1) * wide // steps - t * wide // steps for t in range(steps))
+        """Constant per-step bit widths ``(step_bits,) * num_steps``."""
+        return (self.step_bits,) * self.num_steps
 
     def compute_state_offsets(self) -> tuple[int, ...]:
-        """Circular bit offset of each step's 18-bit state window in the block's stream.
+        """Circular bit offset ``step_bits * t`` of each step's 18-bit state window."""
+        stride = self.step_bits
+        return tuple(stride * t for t in range(self.num_steps))
 
-        ``offset_t`` is the sum of the widths of steps ``1..t`` (``offset_0 = 0``):
-        ``step_bits·t + ⌊(t + 1)·w / S⌋`` for ``0 <= t < S = num_steps``.
-        """
-        steps, wide, narrow = self.num_steps, self.num_wide_steps, self.step_bits
-        return tuple(narrow * t + (t + 1) * wide // steps for t in range(steps))
+
+def block_width_step(block_size: int) -> int:
+    """Return required stored byte width multiple for validated ``block_size``."""
+    size = validate_block_size(block_size)
+    return max(BLOCK_ALIGN_BYTES, size // (8 * VECTOR_DIM))
 
 
 def _code_bits_bounds(size: int) -> tuple[int, int]:
-    """Return 32-bit-aligned inclusive ``(lowest_bits, highest_bits)`` for validated ``size``."""
-    lowest = ((MIN_BITS_PER_WEIGHT * size + 31) // 32) * 32
-    highest = ((MAX_BITS_PER_WEIGHT * size) // 32) * 32
-    return lowest, highest
+    """Return inclusive ``(lowest_bits, highest_bits)`` for validated power-of-two ``size``."""
+    return MIN_BITS_PER_WEIGHT * size, MAX_BITS_PER_WEIGHT * size
 
 
 def stored_bytes_bounds(block_size: int) -> tuple[int, int]:
@@ -169,26 +161,24 @@ def stored_bytes_bounds(block_size: int) -> tuple[int, int]:
 
 
 def validate_block_size(block_size: int) -> int:
-    """Validate that ``block_size`` is an even integer in ``[16, 256]`` and return it."""
+    """Validate that ``block_size`` is a power of two in ``{16, 32, 64, 128, 256}``."""
     if isinstance(block_size, bool) or not isinstance(block_size, int):
         raise TypeError(f"trellis block_size must be an integer, got {block_size!r}")
-    if not MIN_BLOCK_SIZE <= block_size <= MAX_BLOCK_SIZE:
+    if block_size not in VALID_BLOCK_SIZES:
         raise ValueError(
-            f"trellis blocks hold {MIN_BLOCK_SIZE} to {MAX_BLOCK_SIZE} weights, got {block_size}"
+            f"trellis block_size must be a power of two in {VALID_BLOCK_SIZES}, got {block_size}"
         )
-    if block_size % VECTOR_DIM != 0:
-        raise ValueError(f"trellis block_size must be a multiple of {VECTOR_DIM}, got {block_size}")
     return block_size
 
 
 def resolve_block_size(in_features: int) -> int:
-    """The encoder's block size for ``in_features``-wide rows: the largest multiple
-    of 16, up to 256, that divides it. Raises ``TypeError`` or ``ValueError`` when invalid."""
+    """The encoder's block size for ``in_features``-wide rows: the largest power of two
+    in ``{16, 32, 64, 128, 256}`` that divides it."""
     if isinstance(in_features, bool) or not isinstance(in_features, int):
         raise TypeError(f"trellis in_features must be an integer, got {in_features!r}")
     if in_features <= 0:
         raise ValueError(f"trellis rows must be a positive multiple of 16 wide, got {in_features}")
-    for block_size in range(MAX_BLOCK_SIZE, 0, -16):
+    for block_size in reversed(VALID_BLOCK_SIZES):
         if in_features % block_size == 0:
             return block_size
     raise ValueError(f"trellis rows must be a positive multiple of 16 wide, got {in_features}")
@@ -198,9 +188,9 @@ def resolve_layout(in_features: int, bits_per_weight: float) -> TrellisLayout:
     """The layout that encodes ``in_features``-wide rows in at most ``bits_per_weight``.
 
     ``bits_per_weight`` counts each block's code bits and its 8-bit scale; a block of
-    ``resolve_block_size(in_features)`` weights takes the most 4-byte-aligned code
-    bytes within it. Raises ``ValueError`` when that leaves a block outside 2 to 6
-    code bits per weight.
+    ``resolve_block_size(in_features)`` weights takes the largest constant-stride
+    width multiple (``block_width_step(block_size)`` bytes) within it. Raises
+    ``ValueError`` when that leaves a block outside 2 to 6 code bits per weight.
     """
     block_size = resolve_block_size(in_features)
     if isinstance(bits_per_weight, bool) or not isinstance(bits_per_weight, (int, float)):
@@ -211,7 +201,8 @@ def resolve_layout(in_features: int, bits_per_weight: float) -> TrellisLayout:
         raise ValueError(
             f"trellis bits_per_weight must be finite, got {bits_per_weight!r}"
         ) from error
-    block_bits = budget - budget % 32
+    step_bits_unit = 8 * block_width_step(block_size)
+    block_bits = budget - budget % step_bits_unit
     lowest, highest = _code_bits_bounds(block_size)
     if not lowest <= block_bits <= highest:
         low = (lowest + BLOCK_OVERHEAD_BITS) / block_size
@@ -245,9 +236,11 @@ __all__ = [
     "MIN_STEP_BITS",
     "STATE_BITS",
     "STATE_MASK",
+    "VALID_BLOCK_SIZES",
     "VECTOR_DIM",
     "WRAP_GUARD_BYTES",
     "TrellisLayout",
+    "block_width_step",
     "resolve_block_size",
     "resolve_layout",
     "stored_bytes_bounds",

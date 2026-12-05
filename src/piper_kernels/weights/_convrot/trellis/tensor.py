@@ -37,6 +37,7 @@ from piper_kernels.weights._dispatch import (
 from piper_kernels.weights._matmul import register_matrix_ops
 from piper_kernels.weights._views import register_view_ops
 from piper_kernels.weights.trellis._layout import (
+    block_width_step,
     stored_bytes_bounds,
     validate_block_size,
 )
@@ -173,10 +174,11 @@ def validate_row_offsets_values(
         if block_size is not None:
             size = validate_block_size(block_size)
             min_bytes, max_bytes = stored_bytes_bounds(size)
-            if low < min_bytes or high > max_bytes or bool((widths_cpu % 4 != 0).any()):
+            step_bytes = block_width_step(size)
+            if low < min_bytes or high > max_bytes or bool((widths_cpu % step_bytes != 0).any()):
                 raise ValueError(
-                    f"trellis variable-row widths for block size {size} must be multiples of 4 in "
-                    f"[{min_bytes}, {max_bytes}] bytes, got [{low}, {high}]"
+                    f"trellis variable-row widths for block size {size} must be multiples of "
+                    f"{step_bytes} in [{min_bytes}, {max_bytes}] bytes, got [{low}, {high}]"
                 )
         elif low < 0:
             raise ValueError(
@@ -255,8 +257,8 @@ class ConvRotTrellisTensor(QuantizedWeight):  # pyright: ignore[reportIncompatib
 
     Caller preconditions match trellis decoding: ``row_offsets`` starts at 0
     with per-row diffs ``row_offsets[r + 1] - row_offsets[r]`` (guard-free code bytes per
-    block) being multiples of 4 in
-    ``[ceil(2 * block_size / 32) * 4, floor(6 * block_size / 32) * 4]``
+    block) being multiples of ``max(4, block_size // 16)`` in
+    ``[block_size // 4, 3 * block_size // 4]``
     and ``row_offsets[out] * blocks`` fitting within ``bitstreams``. Every execution path
     and ``dequantize()`` decode the exact same canonical INT8 weights
     ``q = (n * (block_scale & 63) + 128) >> 8`` in ``[-126, 126]``, matching

@@ -86,29 +86,6 @@ def _load_u32_word(
 
 
 @triton.jit
-def _le_step_bit(step, step_bits, num_wide_steps, denom_steps, num_steps, exact_pow2: tl.constexpr):
-    """Compute bit start offset for one V=2 trellis step."""
-    c = step if exact_pow2 else tl.minimum(step, num_steps - 1)
-    return step_bits * c + (c + 1) * num_wide_steps // denom_steps
-
-
-@triton.jit
-def le_step_bits_2(
-    first_step,
-    step_bits,
-    num_wide_steps,
-    denom_steps,
-    num_steps,
-    exact_pow2: tl.constexpr,
-):
-    """Compute bit start offsets for a 2-state (4-weight) V=2 group."""
-    return (
-        _le_step_bit(first_step, step_bits, num_wide_steps, denom_steps, num_steps, exact_pow2),
-        _le_step_bit(first_step + 1, step_bits, num_wide_steps, denom_steps, num_steps, exact_pow2),
-    )
-
-
-@triton.jit
 def _decode_words_2(
     u32_ptr,
     base_byte,
@@ -200,9 +177,8 @@ def _resolve_decode_addresses(
     limit_bytes = bitstreams_bytes.to(tl.int64)
     eff_code_bits = tl.minimum(tl.maximum(width, 0) * 8, denom_steps * 12)
     eff_step_bits = (eff_code_bits // denom_steps)[:, None]
-    eff_wide_steps = eff_code_bits[:, None] - eff_step_bits * denom_steps
     wpb = tl.maximum(width >> 2, 1)[:, None]
-    return base_bytes, limit_bytes, valid_base, eff_step_bits, eff_wide_steps, wpb
+    return base_bytes, limit_bytes, valid_base, eff_step_bits, wpb
 
 
 @triton.jit
@@ -218,9 +194,7 @@ def _store_decoded_group(
     n2,
     n3,
     mb,
-    block_size,
-    denom_weights,
-    exact_pow2: tl.constexpr,
+    tile_steps: tl.constexpr,
     q_u32_aligned: tl.constexpr,
     use_sad_u8: tl.constexpr = False,
 ):
@@ -235,19 +209,18 @@ def _store_decoded_group(
             q3 = ((n3 * mb + _BLOCK_SCALE_ROUND) >> _BLOCK_SCALE_SHIFT).to(tl.uint32) & 0xFF
             packed = q0 | (q1 << 8) | (q2 << 16) | (q3 << 24)
         q_u32_ptr = out_ptr.to(tl.pointer_type(tl.uint32))
-        dst_u32 = blocks.to(tl.int64)[:, None] * (denom_weights >> 2) + g[None, :]
+        dst_u32 = blocks.to(tl.int64)[:, None] * (tile_steps // 4) + g[None, :]
         tl.store(q_u32_ptr + dst_u32, packed, mask=group_valid)
     else:
         o0 = ((n0 * mb + _BLOCK_SCALE_ROUND) >> _BLOCK_SCALE_SHIFT).to(tl.int8)
         o1 = ((n1 * mb + _BLOCK_SCALE_ROUND) >> _BLOCK_SCALE_SHIFT).to(tl.int8)
         o2 = ((n2 * mb + _BLOCK_SCALE_ROUND) >> _BLOCK_SCALE_SHIFT).to(tl.int8)
         o3 = ((n3 * mb + _BLOCK_SCALE_ROUND) >> _BLOCK_SCALE_SHIFT).to(tl.int8)
-        dst_base = blocks.to(tl.int64)[:, None] * denom_weights
+        dst_base = blocks.to(tl.int64)[:, None] * tile_steps
         m_base = block_mask[:, None]
         for k in tl.static_range(4):  # pyright: ignore[reportGeneralTypeIssues]
             val = o0 if k == 0 else (o1 if k == 1 else (o2 if k == 2 else o3))
-            m_k = m_base if exact_pow2 else (m_base & ((first_weight + k) < block_size)[None, :])
-            tl.store(out_ptr + dst_base + (first_weight + k)[None, :], val, mask=m_k)
+            tl.store(out_ptr + dst_base + (first_weight + k)[None, :], val, mask=m_base)
 
 
 @triton.jit
@@ -259,7 +232,6 @@ def _decode_blocks_le(
     num_blocks,
     blocks_per_row,
     bitstreams_bytes,
-    block_size,
     active_counts_ptr,
     slot_offsets_ptr,
     rows_per_slot,
@@ -267,7 +239,6 @@ def _decode_blocks_le(
     row_offsets_stride,
     tile_steps: tl.constexpr,
     tile_blocks: tl.constexpr,
-    exact_pow2: tl.constexpr,
     filter_active: tl.constexpr,
     has_slot_offsets: tl.constexpr,
     use_dp4a: tl.constexpr,
@@ -285,77 +256,58 @@ def _decode_blocks_le(
             return
         block_mask = block_mask & slot_active
 
-    denom_weights = tile_steps if exact_pow2 else block_size
-    num_steps = block_size >> 1
-    denom_steps = (tile_steps // 2) if exact_pow2 else num_steps
+    denom_steps: tl.constexpr = tile_steps // 2
     num_groups: tl.constexpr = tile_steps // 4
     g = tl.arange(0, num_groups)
     first_weight = g * 4
     first_step = g * 2
 
-    base_bytes, limit_bytes, valid_base, eff_step_bits, eff_wide_steps, wpb = (
-        _resolve_decode_addresses(
-            row_offsets,
-            slot_offsets_ptr,
-            row_indices_ptr,
-            blocks,
-            blocks_per_row,
-            bitstreams_bytes,
-            denom_steps,
-            rows_per_slot,
-            row_start,
-            row_offsets_stride,
-            block_mask,
-            has_slot_offsets,
-            has_row_indices=has_row_indices,
-        )
+    base_bytes, limit_bytes, valid_base, eff_step_bits, wpb = _resolve_decode_addresses(
+        row_offsets,
+        slot_offsets_ptr,
+        row_indices_ptr,
+        blocks,
+        blocks_per_row,
+        bitstreams_bytes,
+        denom_steps,
+        rows_per_slot,
+        row_start,
+        row_offsets_stride,
+        block_mask,
+        has_slot_offsets,
+        has_row_indices=has_row_indices,
     )
 
-    sbit0, sbit1 = le_step_bits_2(
-        first_step[None, :], eff_step_bits, eff_wide_steps, denom_steps, num_steps, exact_pow2
-    )
+    sbit0 = first_step[None, :] * eff_step_bits
     fw0 = sbit0 >> 5
     fw1 = tl.where(fw0 + 1 < wpb, fw0 + 1, 0)
     rel0 = sbit0 & 31
-    d1 = sbit1 - sbit0
-    decode_valid = (
-        valid_base[:, None]
-        if exact_pow2
-        else (valid_base[:, None] & (first_weight < block_size)[None, :])
-    )
     w0, w1 = _decode_words_2(
         bitstreams.to(tl.pointer_type(tl.uint32)),
         base_bytes,
         fw0,
         fw1,
         limit_bytes >> 2,
-        decode_valid,
+        valid_base[:, None],
     )
     n0, n1, n2, n3 = _decode_nums_from_words(
-        w0, w1, rel0, d1, use_dp4a=use_dp4a, use_sad_u8=use_sad_u8
+        w0, w1, rel0, eff_step_bits, use_dp4a=use_dp4a, use_sad_u8=use_sad_u8
     )
     sc = tl.load(block_scales + blocks.to(tl.int64), mask=block_mask, other=0)
     mb = (sc & _BLOCK_SCALE_MASK).to(tl.int32)[:, None]
-    group_valid = (
-        block_mask[:, None]
-        if exact_pow2
-        else (block_mask[:, None] & (first_weight < block_size)[None, :])
-    )
     _store_decoded_group(
         out_ptr,
         blocks,
         g,
         first_weight,
         block_mask,
-        group_valid,
+        block_mask[:, None],
         n0,
         n1,
         n2,
         n3,
         mb,
-        block_size,
-        denom_weights,
-        exact_pow2,
+        tile_steps,
         q_u32_aligned,
         use_sad_u8=use_sad_u8,
     )
@@ -366,7 +318,6 @@ def _decode_blocks_le(
         "num_blocks",
         "blocks_per_row",
         "bitstreams_bytes",
-        "block_size",
         "row_start",
     ]
 )
@@ -378,11 +329,9 @@ def decode_int8_kernel(
     num_blocks,
     blocks_per_row,
     bitstreams_bytes,
-    block_size,
     row_start,
     tile_steps: tl.constexpr,
     tile_blocks: tl.constexpr,
-    exact_pow2: tl.constexpr,
     use_dp4a: tl.constexpr,
     q_u32_aligned: tl.constexpr,
     use_sad_u8: tl.constexpr = False,
@@ -398,7 +347,6 @@ def decode_int8_kernel(
         num_blocks,
         blocks_per_row,
         bitstreams_bytes,
-        block_size,
         None,
         None,
         0,
@@ -406,7 +354,6 @@ def decode_int8_kernel(
         0,
         tile_steps=tile_steps,
         tile_blocks=tile_blocks,
-        exact_pow2=exact_pow2,
         filter_active=False,
         has_slot_offsets=False,
         use_dp4a=use_dp4a,
@@ -422,7 +369,6 @@ def decode_int8_kernel(
         "num_blocks",
         "blocks_per_row",
         "bitstreams_bytes",
-        "block_size",
         "rows_per_slot",
         "row_start",
         "row_offsets_stride",
@@ -438,13 +384,11 @@ def decode_slots_int8_kernel(
     num_blocks,
     blocks_per_row,
     bitstreams_bytes,
-    block_size,
     rows_per_slot,
     row_start,
     row_offsets_stride,
     tile_steps: tl.constexpr,
     tile_blocks: tl.constexpr,
-    exact_pow2: tl.constexpr,
     filter_active: tl.constexpr,
     use_dp4a: tl.constexpr,
     q_u32_aligned: tl.constexpr,
@@ -459,7 +403,6 @@ def decode_slots_int8_kernel(
         num_blocks,
         blocks_per_row,
         bitstreams_bytes,
-        block_size,
         active_counts_ptr,
         slot_offsets_ptr,
         rows_per_slot,
@@ -467,7 +410,6 @@ def decode_slots_int8_kernel(
         row_offsets_stride,
         tile_steps=tile_steps,
         tile_blocks=tile_blocks,
-        exact_pow2=exact_pow2,
         filter_active=filter_active,
         has_slot_offsets=True,
         use_dp4a=use_dp4a,
@@ -539,7 +481,6 @@ def decode_variable_rows_int8_out(
         raise ValueError(
             "decode_variable_rows_int8_out requires contiguous 4-byte-aligned bitstreams"
         )
-    tile_steps = triton.next_power_of_2(block_size)
     grid = (triton.cdiv(num_blocks, _BLOCKS_PER_PROGRAM),)
     use_dp4a, use_sad_u8, q_u32_aligned, num_warps = _decode_launch_flags(
         bitstreams, qdata, block_size
@@ -554,11 +495,9 @@ def decode_variable_rows_int8_out(
             num_blocks,
             blocks_per_row,
             bitstreams.numel(),
-            block_size,
             row_start,
-            tile_steps=tile_steps,
+            tile_steps=block_size,
             tile_blocks=_BLOCKS_PER_PROGRAM,
-            exact_pow2=block_size == tile_steps,
             use_dp4a=use_dp4a,
             q_u32_aligned=q_u32_aligned,
             use_sad_u8=use_sad_u8,
@@ -584,7 +523,6 @@ def decode_slots_int8_out(
     num_blocks = chunk_slots * rows_per_slot * blocks_per_row
     if num_blocks == 0:
         return
-    tile_steps = triton.next_power_of_2(block_size)
     grid = (triton.cdiv(num_blocks, _BLOCKS_PER_PROGRAM),)
     filter_active = active_counts is not None
     row_offsets_stride = row_offsets.stride(0) if row_offsets.ndim == 2 else rows_per_slot + 1
@@ -606,13 +544,11 @@ def decode_slots_int8_out(
             num_blocks,
             blocks_per_row,
             bitstreams.numel(),
-            block_size,
             rows_per_slot,
             row_start,
             row_offsets_stride,
-            tile_steps=tile_steps,
+            tile_steps=block_size,
             tile_blocks=_BLOCKS_PER_PROGRAM,
-            exact_pow2=block_size == tile_steps,
             filter_active=filter_active,
             use_dp4a=use_dp4a,
             q_u32_aligned=q_u32_aligned,
@@ -626,5 +562,4 @@ __all__ = [
     "decode_slots_int8_kernel",
     "decode_slots_int8_out",
     "decode_variable_rows_int8_out",
-    "le_step_bits_2",
 ]

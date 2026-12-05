@@ -20,7 +20,7 @@ guard-free (`WRAP_GUARD_BYTES = 0`), 4-byte-aligned, and supports variable rates
 ## Stored tensors
 
 A logical `[out, in]` weight, already rotated for its ConvRot group size, is cut
-into blocks of `T = block_size` consecutive weights of a row (even, `16 <= T <= 256`,
+into blocks of `T = block_size` consecutive weights of a row (`T ∈ {16, 32, 64, 128, 256}`,
 giving `num_steps = T / 2` V=2 trellis steps per block). Each block is one circular
 tail-biting trellis sequence with its own 1-byte fixed-point block scale and **zero
 wrap guard bytes**. `TrellisStorage` holds the tensors and the block size:
@@ -30,7 +30,7 @@ wrap guard bytes**. `TrellisStorage` holds the tensors and the block size:
 | `bitstreams` | `[total_bytes]` | uint8 | Row-concatenated guard-free circular little-endian block bitstreams (`total_bytes % 4 == 0`, 4-byte-aligned `storage_offset` and `data_ptr`) |
 | `block_scales` | `[out, in / T]` | uint8 | Fixed-point 6-bit block scale `m_b = code & 63` (`0..63`, top 2 bits masked/reserved) |
 | `scale` | `[out]` or `[out, 1]` | float32 | Row scale, the ConvRot INT8 `scale` unchanged |
-| `row_offsets` | `[out + 1]` | int32 | Cumulative per-block stored bytes per row (`width_r = row_offsets[r + 1] - row_offsets[r]`, multiple of 4) |
+| `row_offsets` | `[out + 1]` | int32 | Cumulative per-block stored bytes per row (`width_r = row_offsets[r + 1] - row_offsets[r]`, multiple of `max(4, T / 16)`) |
 
 Every Trellis weight uses the single variable-row 1-D representation: row `r`'s `in / T` blocks
 of `width_r = row_offsets[r + 1] - row_offsets[r]` stored bytes (`B_r = 8 · width_r` code bits,
@@ -39,8 +39,9 @@ of `width_r = row_offsets[r + 1] - row_offsets[r]` stored bytes (`B_r = 8 · wid
 (`BLOCK_OVERHEAD_BITS = 8`, `+0.03125 bpw` at `T = 256`). Besides the tensors, a checkpoint
 needs only the block size `T`, the ConvRot group size, and the logical dtype.
 
-`row_offsets` must be non-negative and non-decreasing, each row width must be a multiple of 4 in
-`[⌈2·T / 32⌉·4, ⌊6·T / 32⌋·4]`, and `(in / T) · (row_offsets[out] - row_offsets[0])` must fit
+`row_offsets` must be non-negative and non-decreasing, each row width must be a multiple of
+`max(4, T / 16)` in `[T / 4, 3·T / 4]` (constant V=2 step width `step_bits ∈ [4, 12]`, `0.5 bpw`
+granularity at `T ∈ {64, 128, 256}`), and `(in / T) · (row_offsets[out] - row_offsets[0])` must fit
 within `bitstreams.numel()`; these are caller preconditions (no host readback or synchronization
 at decode time). `TrellisStorage.from_hp` encodes uniform-rate blocks into this same 1-D
 `bitstreams` + `row_offsets` layout. `"convrot_trellis"` MoE slabs use the exact same 4-byte-aligned
@@ -59,26 +60,26 @@ A block's `B = 8 · bytes` code bits are stored little-endian (`bit 0` is the LS
 byte `0`) in `wpb = bytes / 4` logical `uint32` words `W[0 .. wpb - 1]` and wrap
 circularly modulo `B` (word-wise `fw1 = (fw0 + 1) % wpb`).
 
-1. **V=2 step widths.** Let `num_steps = T / 2`. Trellis step `t` (`0 <= t < num_steps`,
-   producing weights `2t` and `2t + 1`) shifts in `k_t ∈ [4, 12]` bits:
-   `step_bits = ⌊B / num_steps⌋`, `num_wide_steps = B - step_bits · num_steps`, and
-   `k_t = step_bits + ⌊(t + 1) · num_wide_steps / num_steps⌋ - ⌊t · num_wide_steps / num_steps⌋`.
-   For example, `T = 256` (`num_steps = 128`) at 2.25 code bpw (`bytes = 72`, `B = 576`)
-   has `step_bits = 4`, `num_wide_steps = 64` (alternating 4- and 5-bit steps).
+1. **Constant V=2 step width.** Let `num_steps = T / 2`. Every trellis step `t`
+   (`0 <= t < num_steps`, producing weights `2t` and `2t + 1`) shifts in the exact same
+   integer width `step_bits = B / num_steps = 16 · bytes / T ∈ [4, 12]` bits (`0.5 bpw`
+   code granularity at `T ∈ {64, 128, 256}`). For example, `T = 256` (`num_steps = 128`)
+   at `2.5` code bpw (`bytes = 80`, `B = 640`) has `step_bits = 5` on every step.
 2. **Circular 18-bit states.** Step `t`'s 18-bit state `s_t ∈ [0, 2^18 - 1]` is the
-   circular little-endian bit window starting at
-   `o_t = step_bits · t + ⌊(t + 1) · num_wide_steps / num_steps⌋` (bits
+   circular little-endian bit window starting at `o_t = step_bits · t` (bits
    `(o_t + b) mod B` for `b = 0..17`, LSB to MSB).
    - **Single 2-word window across 2.0–6.0 bpw:** For any consecutive pair of states
-     `(s_{2g}, s_{2g+1})` (= 4 weights), `d1 = o_{2g+1} - o_{2g} <= 12`, so
+     `(s_{2g}, s_{2g+1})` (= 4 weights), `d1 = step_bits <= 12`, so
      `d1 + 18 <= 30 <= 32`. Both states ALWAYS fit inside ONE 32-bit funnel shift
      `win = alignbit(W[(fw0 + 1) % wpb], W[fw0], o_{2g} & 31)` where `fw0 = o_{2g} >> 5`:
-     `s_{2g} = win & 0x3FFFF`, `s_{2g+1} = (win >> d1) & 0x3FFFF`. There is NO 3-word
+     `s_{2g} = win & 0x3FFFF`, `s_{2g+1} = (win >> step_bits) & 0x3FFFF`. There is NO 3-word
      (`needs_w2`) path anywhere in Trellis v4.
-   - **4-state 1-window fast path (`<= 2.25 bpw`):** Whenever `24 · bytes <= 7 · T`
-     (e.g., `64, 68, 72` bytes at `T = 256`), 4 consecutive states (= 8 weights) satisfy
-     `d3 = o_{4t+3} - o_{4t} <= 14`, so `d3 + 18 <= 32` and all 4 states extract from
-     ONE 32-bit window (`2` cross-lane shuffles instead of `4`).
+   - **4-state 1-window fast path (`2.0 bpw`):** At `step_bits == 4` (`bytes == 64` at `T = 256`),
+     4 consecutive states (= 8 weights) satisfy `3 · step_bits = 12 <= 14`, so all 4 states
+     extract from ONE 32-bit window (`2` cross-lane shuffles instead of `4`).
+   - **4-state 64-bit window fast path (`2.5–3.0 bpw`):** At `step_bits ∈ {5, 6}` (`bytes ∈ {80, 96}`
+     at `T = 256`), 4 consecutive states span at most 36 bits from `o_{4t}`, extracting cleanly from
+     one 64-bit `(w1:w0)` pair (`2` cross-lane shuffles).
 3. **Chained 24-bit 1MAD hash.** Each 18-bit state `s_t` emits two signed numerators
    `(n_{2t}, n_{2t+1}) ∈ [-510, +510]^2`:
    ```text
@@ -119,13 +120,13 @@ unrounded FP32 weight path).
     ([`_amd/gemv_int8.py`](_amd/gemv_int8.py)): serves low-`M` linear (`M = 1..8`, or
     `M = 1..4` for `N >= K` projections) and MoE decode/batched (`avg_m <= 8`,
     4-byte-aligned 1-D `slot_offsets`). Uses 2-stage software-prefetched K-block
-    pipelining (`unroll_k = 2`), scalar per-row tier dispatch (`block_n = 1`), the
-    `one_win` 4-state fast path at `<= 2.25 bpw`, 4-`bpermute` interleaved
-    `gluon_decode_v2_8w_int8` (`V2-ch4s`) above `2.25 bpw`, and mirrors `W[0]` into
-    unused `wo[wpb >> 1]` on odd-word `b64` rates so circular wrap stays branchless
-    inside the inner loop.
+    pipelining (`unroll_k = 2`), scalar per-row 3-tier dispatch (`block_n = 1`) for
+    `T = 256`: fixed-stride `w128` (`4.0 bpw`), `win64` (`2.0–3.0 bpw`) 4-state fast
+    paths, and clean 64-bit `b64` loads (`3.5` and `4.5–6.0 bpw`; every `T = 256`
+    block width is a multiple of 16 bytes, so `wpb % 4 == 0` is always even with zero
+    odd-word wrap or tail-peeling paths).
   - *Fused Gluon LDS W8A8 WMMA* ([`_amd/isa.py`](_amd/isa.py)): serves linear `M = 9..512`
-    and MoE prefill `avg_m <= 512` (`block_size % 64 == 0`, 1-D `slot_offsets`)
+    and MoE prefill `avg_m <= 512` (`block_size ∈ {64, 128, 256}`, 1-D `slot_offsets`)
     with a single circular 2-word Fix8+Rnd decode tier (no `tier=0/1/2` or `needs_w2`
     branches).
 - **NVIDIA SM80+ (`sm80`–`sm121`) — Verified live on RTX 5090 (`sm120`) and offline on `sm80`/`sm86`/`sm89`/`sm90`/`sm121`:**
@@ -142,7 +143,7 @@ unrounded FP32 weight path).
     [`ops/_linear/convrot/trellis/_nvidia/gemv_w8a8.py`](../../ops/_linear/convrot/trellis/_nvidia/gemv_w8a8.py),
     [`ops/_moe/_nvidia/gemv_w8a8.py`](../../ops/_moe/_nvidia/gemv_w8a8.py)): serves linear `M = 1..8`
     and MoE decode/batched (`m1` and `batched`, 4-byte-aligned 1-D `slot_offsets`,
-    `block_size ∈ {64, 128, 192, 256}`). Fuses Fix8+Rnd scaling and `-510` byte-sum
+    `block_size ∈ {64, 128, 256}`). Fuses Fix8+Rnd scaling and `-510` byte-sum
     offset into one `dp4a.s32.u32(mb_x4, h, 128 - 510 * m_b)` per weight (zero FP32,
     zero clamp), uses `shr.u32` + `and.b32` / `shf.r.wrap.b32` without `bfe.u32`, uses
     2-stage whole-block prefetch for `bs = 256 <= 4.0 bpw` (single-warp CTAs via
@@ -152,7 +153,7 @@ unrounded FP32 weight path).
     ([`_nvidia/gluon_w8a8.py`](_nvidia/gluon_w8a8.py),
     [`ops/_linear/convrot/trellis/_nvidia/gluon.py`](../../ops/_linear/convrot/trellis/_nvidia/gluon.py),
     [`ops/_moe/_nvidia/gluon.py`](../../ops/_moe/_nvidia/gluon.py)): serves linear `M = 9..256`
-    (`block_size = 256`; `M = 9..128` for `64/128/192`, with `group_m = 8` L2 tile
+    (`block_size = 256`; `M = 9..128` for `64/128`, with `group_m = 8` L2 tile
     swizzling) and MoE prefill (`avg_m <= 512`, 4-byte-aligned 1-D `slot_offsets`)
     with a single circular 2-word Fix8+Rnd decode tier and Ampere `cp.async` activation
     pipelining feeding `mma.sync.aligned.m16n8k32` (no `needs_w2` tier).
@@ -161,27 +162,30 @@ unrounded FP32 weight path).
 
 | Value | Supported | Why |
 |---|---|---|
-| Block size `T` | Even integer in `16..256` | `num_steps = T / 2` V=2 steps; one decode tile covers a block |
-| Code bits per block `B` | Multiples of 32 bits from `⌈2·T/32⌉·32` to `⌊6·T/32⌋·32` (`bytes = B/8`) | `k_t ∈ [4, 12]` bits per V=2 step in guard-free 4-byte-aligned blocks |
+| Block size `T` | Power of two in `{16, 32, 64, 128, 256}` | Matches ConvRot powers of two; eliminates non-pow2 `block_size` subtile/division paths |
+| Code bits per block `B` | Multiples of `8 · max(4, T / 16)` in `[2·T, 6·T]` (`bytes = B / 8`) | Constant `step_bits ∈ [4, 12]` per V=2 step in guard-free 4-byte-aligned blocks (`0.5 bpw` granularity for `T >= 64`) |
 
-Four-byte alignment costs at most `1/8` bit per weight of rate granularity at `T = 256`
-and keeps every bitstream load aligned to 32-bit `uint32` words across linear and MoE
-kernels with zero unaligned byte-stitching or tail-byte paths.
+Constant V=2 step width gives `0.5 bpw` rate granularity at `T ∈ {64, 128, 256}` (16-byte
+multiples at `T = 256`, 8-byte multiples at `T = 128`, 4-byte multiples at `T = 64`) and
+eliminates fractional-step bit-offset math, odd-word wrap patching, and non-power-of-two
+kernel specializations across all backends.
 
 The block size must divide the weight's input width. `resolve_block_size` chooses the
-largest multiple of 16 up to 256 that divides it: 256 for most widths, 224 for 2688.
+largest power of two in `{16, 32, 64, 128, 256}` that divides it: 256 for most widths,
+128 for 2688.
 
 ## Encoding
 
 `TrellisStorage.from_hp(weight, group_size=..., bits_per_weight=...)` (or a
-4-byte-aligned `bytes_per_block=...` in place of `bits_per_weight`) rotates the
+`max(4, T / 16)`-aligned `bytes_per_block=...` in place of `bits_per_weight`) rotates the
 weight in FP32 and encodes each block. When using `bits_per_weight`, the rate
 counts each block's 1-byte fixed-point scale (8 bits overhead, zero guard bytes):
 a block of `T` weights allocates `⌊bits_per_weight · T⌋ - 8` bits, rounded down to
-a multiple of 32 bits. On `T = 256`, valid `bits_per_weight` spans `2.03125` to
-`6.03125`: at `4.53125` (`bytes_per_block = 144`) a block stores 144 code bytes; at
-`4.03125` (`128` bytes) 128 code bytes (`k = 8` bits per V=2 step); at `2.03125`
-(`64` bytes) 64 code bytes (`k = 4` bits per V=2 step).
+a multiple of `8 · max(4, T / 16)` bits. On `T = 256`, valid `bits_per_weight` spans `2.03125` to
+`6.03125` in `0.5 bpw` steps (`bytes_per_block ∈ {64, 80, 96, 112, 128, 144, 160, 176, 192}`):
+at `4.53125` (`144` bytes) a block stores 144 code bytes (`step_bits = 9`); at `4.03125`
+(`128` bytes) 128 code bytes (`step_bits = 8`); at `2.03125` (`64` bytes) 64 code bytes
+(`step_bits = 4`).
 
 The [encoder](_encoder.py) reverses V=2 step order into the persistent Viterbi solver,
 packs guard-free circular little-endian 18-bit bitstreams, and minimizes squared error

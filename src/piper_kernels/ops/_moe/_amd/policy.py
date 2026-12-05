@@ -7,7 +7,7 @@ from dataclasses import dataclass
 import torch
 
 from piper_kernels._triton.targets import GFX120X_ARCHITECTURES, AcceleratorTarget
-from piper_kernels.weights.trellis._layout import MAX_BLOCK_SIZE, stored_bytes_bounds
+from piper_kernels.weights.trellis._layout import VALID_BLOCK_SIZES, stored_bytes_bounds
 
 from .._schedule import (
     BATCH_BLOCK_M,
@@ -150,9 +150,7 @@ def select_trellis_int8_gemv_schedule(
         or logical_dtype not in (torch.float16, torch.bfloat16, torch.float32)
         or out_features <= 0
         or in_features <= 0
-        or block_size < 16
-        or block_size > MAX_BLOCK_SIZE
-        or block_size % 4 != 0
+        or block_size not in VALID_BLOCK_SIZES
         or in_features % block_size != 0
     ):
         return None
@@ -311,9 +309,7 @@ def select_trellis_gluon_w8a8_schedule(
     num_pairs = chunk_rows * top_k
     if (
         not target.is_hip_architecture(*GFX120X_ARCHITECTURES)
-        or block_size <= 0
-        or block_size > MAX_BLOCK_SIZE
-        or block_size % 64 != 0
+        or block_size not in (64, 128, 256)
         or out_features <= 0
         or in_features <= 0
         or in_features % block_size != 0

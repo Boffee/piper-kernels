@@ -149,9 +149,7 @@ def trellis_moe_dp4a_w8a8_gemv_kernel(
     has_slot_stride: gl.constexpr = False,
 ):
     """Fused SM80+ zero-SMEM Gluon ``dp4a`` W8A8 Split-K GEMV for ``m1`` and ``batched`` MoE."""
-    gl.static_assert(
-        (block_size == 64) | (block_size == 128) | (block_size == 192) | (block_size == 256)
-    )
+    gl.static_assert((block_size == 64) | (block_size == 128) | (block_size == 256))
     gl.static_assert(block_k == 128)
     gl.static_assert((block_m >= 1) & (block_m <= 4))
 
@@ -263,9 +261,7 @@ def trellis_moe_dp4a_w8a8_gemv_kernel(
         max_width: gl.constexpr = (6 * block_size) // 8
         valid_w = valid_off & (width >= 4) & (width <= max_width)
         safe_width = gl.where(valid_w, width, 0)
-        eff_bits = safe_width * 8
-        eff_step_bits = eff_bits // num_steps
-        eff_wide_steps = eff_bits - eff_step_bits * num_steps
+        eff_step_bits = (safe_width * 8) // num_steps
         row_in_slot_bytes = rel_off.to(gl.int64) * blocks_per_row.to(gl.int64)
         row_end_bytes = safe_slot_base + rel_end.to(gl.int64) * blocks_per_row.to(gl.int64)
         row_safe_1d = valid_slot & valid_w & n_mask & (row_end_bytes <= slot_limit_bytes)
@@ -277,7 +273,7 @@ def trellis_moe_dp4a_w8a8_gemv_kernel(
             acc0, acc1, acc2, acc3, acc0, acc0, acc0, acc0,
             slot_bs_u32_ptr, slot_b_scale_ptr, x_u32_ptr,
             row_bscale_base, row_wb, wpb, row_safe_1d, row_safe_2d, g_u32,
-            eff_step_bits, eff_wide_steps, zero_b,
+            eff_step_bits, zero_b,
             m0 * k_u32_stride, m1 * k_u32_stride, m2 * k_u32_stride, m3 * k_u32_stride,
             zero_i64, zero_i64, zero_i64, zero_i64,
             b_start, b_end,

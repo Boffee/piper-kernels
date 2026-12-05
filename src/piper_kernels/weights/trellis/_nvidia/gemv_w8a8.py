@@ -115,7 +115,7 @@ def _loop_bs256_whole(
     acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7,
     bs_u32_ptr, b_scale_ptr, x_u32_ptr,
     row_bscale_base, row_wb, wpb, row_safe_1d, row_safe_2d,
-    g_u32, step_bits, num_wide_steps, zero_b,
+    g_u32, step_bits, zero_b,
     x_row0, x_row1, x_row2, x_row3, x_row4, x_row5, x_row6, x_row7,
     b_start, b_end,
     block_m: gl.constexpr,
@@ -124,16 +124,12 @@ def _loop_bs256_whole(
     zero_b_i32 = zero_b.to(gl.int32)
     meta0 = gl.where(
         row_safe_2d,
-        gluon_pack_subtile_meta_v2_shfl(
-            0, g_u32, step_bits, num_wide_steps, wpb, 128, 256, whole_block=True
-        ),
+        gluon_pack_subtile_meta_v2_shfl(0, g_u32, step_bits, wpb, 128, 256, whole_block=True),
         0,
     )
     meta1 = gl.where(
         row_safe_2d,
-        gluon_pack_subtile_meta_v2_shfl(
-            1, g_u32, step_bits, num_wide_steps, wpb, 128, 256, whole_block=True
-        ),
+        gluon_pack_subtile_meta_v2_shfl(1, g_u32, step_bits, wpb, 128, 256, whole_block=True),
         0,
     )
     off = (meta0 >> 20).to(gl.int32)
@@ -199,7 +195,7 @@ def _loop_bs256_sub2(
     acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7,
     bs_u32_ptr, b_scale_ptr, x_u32_ptr,
     row_bscale_base, row_wb, wpb, row_safe_1d, row_safe_2d,
-    g_u32, step_bits, num_wide_steps, zero_b,
+    g_u32, step_bits, zero_b,
     x_row0, x_row1, x_row2, x_row3, x_row4, x_row5, x_row6, x_row7,
     b_start, b_end,
     block_m: gl.constexpr,
@@ -208,12 +204,12 @@ def _loop_bs256_sub2(
     zero_b_i32 = zero_b.to(gl.int32)
     meta0 = gl.where(
         row_safe_2d,
-        gluon_pack_subtile_meta_v2_shfl(0, g_u32, step_bits, num_wide_steps, wpb, 128, 256),
+        gluon_pack_subtile_meta_v2_shfl(0, g_u32, step_bits, wpb, 128, 256),
         0,
     )
     meta1 = gl.where(
         row_safe_2d,
-        gluon_pack_subtile_meta_v2_shfl(1, g_u32, step_bits, num_wide_steps, wpb, 128, 256),
+        gluon_pack_subtile_meta_v2_shfl(1, g_u32, step_bits, wpb, 128, 256),
         0,
     )
     off0 = (meta0 >> 20).to(gl.int32)
@@ -270,7 +266,7 @@ def _loop_bs256(
     acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7,
     bs_u32_ptr, b_scale_ptr, x_u32_ptr,
     row_bscale_base, row_wb, wpb, row_safe_1d, row_safe_2d,
-    g_u32, step_bits, num_wide_steps, zero_b,
+    g_u32, step_bits, zero_b,
     x_row0, x_row1, x_row2, x_row3, x_row4, x_row5, x_row6, x_row7,
     b_start, b_end,
     block_m: gl.constexpr,
@@ -283,7 +279,7 @@ def _loop_bs256(
                 acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7,
                 bs_u32_ptr, b_scale_ptr, x_u32_ptr,
                 row_bscale_base, row_wb, wpb, row_safe_1d, row_safe_2d,
-                g_u32, step_bits, num_wide_steps, zero_b,
+                g_u32, step_bits, zero_b,
                 x_row0, x_row1, x_row2, x_row3, x_row4, x_row5, x_row6, x_row7,
                 b_start, b_end, block_m,
             )  # fmt: skip
@@ -292,7 +288,7 @@ def _loop_bs256(
                 acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7,
                 bs_u32_ptr, b_scale_ptr, x_u32_ptr,
                 row_bscale_base, row_wb, wpb, row_safe_1d, row_safe_2d,
-                g_u32, step_bits, num_wide_steps, zero_b,
+                g_u32, step_bits, zero_b,
                 x_row0, x_row1, x_row2, x_row3, x_row4, x_row5, x_row6, x_row7,
                 b_start, b_end, block_m,
             )  # fmt: skip
@@ -301,7 +297,7 @@ def _loop_bs256(
             acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7,
             bs_u32_ptr, b_scale_ptr, x_u32_ptr,
             row_bscale_base, row_wb, wpb, row_safe_1d, row_safe_2d,
-            g_u32, step_bits, num_wide_steps, zero_b,
+            g_u32, step_bits, zero_b,
             x_row0, x_row1, x_row2, x_row3, x_row4, x_row5, x_row6, x_row7,
             b_start, b_end, block_m,
         )  # fmt: skip
@@ -340,7 +336,7 @@ def _loop_bs128(
     acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7,
     bs_u32_ptr, b_scale_ptr, x_u32_ptr,
     row_bscale_base, row_wb, wpb, row_safe_1d, row_safe_2d,
-    g_u32, step_bits, num_wide_steps, zero_b,
+    g_u32, step_bits, zero_b,
     x_row0, x_row1, x_row2, x_row3, x_row4, x_row5, x_row6, x_row7,
     b_start, b_end,
     block_m: gl.constexpr,
@@ -349,7 +345,7 @@ def _loop_bs128(
     zero_b_i32 = zero_b.to(gl.int32)
     meta0 = gl.where(
         row_safe_2d,
-        gluon_pack_subtile_meta_v2_shfl(0, g_u32, step_bits, num_wide_steps, wpb, 128, 128),
+        gluon_pack_subtile_meta_v2_shfl(0, g_u32, step_bits, wpb, 128, 128),
         0,
     )
     off0 = (meta0 >> 20).to(gl.int32)
@@ -455,7 +451,7 @@ def _loop_bs64(
     acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7,
     bs_u32_ptr, b_scale_ptr, x_u32_ptr,
     row_bscale_base, row_wb, wpb, row_safe_2d,
-    g_u32, step_bits, num_wide_steps, zero_b,
+    g_u32, step_bits, zero_b,
     x_row0, x_row1, x_row2, x_row3, x_row4, x_row5, x_row6, x_row7,
     b_start, b_end,
     block_m: gl.constexpr,
@@ -466,7 +462,7 @@ def _loop_bs64(
     is_hi = half == 1
     meta0 = gl.where(
         row_safe_2d,
-        gluon_pack_subtile_meta_v2_shfl(0, g_loc, step_bits, num_wide_steps, wpb, 64, 64),
+        gluon_pack_subtile_meta_v2_shfl(0, g_loc, step_bits, wpb, 64, 64),
         0,
     )
     pair_off = (half[None, :] * wpb) + (meta0 >> 20).to(gl.int32)
@@ -552,117 +548,25 @@ def _loop_bs64(
 
 
 @gluon.jit
-def _loop_bs192(
-    acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7,
-    bs_u32_ptr, b_scale_ptr, x_u32_ptr,
-    row_bscale_base, row_wb, wpb, row_safe_1d, row_safe_2d,
-    g_u32, step_bits, num_wide_steps, zero_b,
-    x_row0, x_row1, x_row2, x_row3, x_row4, x_row5, x_row6, x_row7,
-    b_start, b_end,
-    block_m: gl.constexpr,
-):  # fmt: skip
-    half = g_u32 >> 4
-    g_loc = g_u32 & 15
-    is_hi = half == 1
-    zero_b_i32 = zero_b.to(gl.int32)
-    blk_wb = row_wb + b_start * wpb
-    meta0 = gl.where(
-        row_safe_2d,
-        gluon_pack_subtile_meta_v2_shfl(0, g_u32, step_bits, num_wide_steps, wpb, 128, 192),
-        0,
-    )
-    m1_lo = gluon_pack_subtile_meta_v2_shfl(2, g_loc, step_bits, num_wide_steps, wpb, 64, 192)
-    m1_hi = gluon_pack_subtile_meta_v2_shfl(0, g_loc, step_bits, num_wide_steps, wpb, 64, 192)
-    meta1 = gl.where(row_safe_2d, gl.where(is_hi[None, :], m1_hi, m1_lo), 0)
-    meta2 = gl.where(
-        row_safe_2d,
-        gluon_pack_subtile_meta_v2_shfl(
-            0, g_u32, step_bits, num_wide_steps, wpb, 128, 192, k_offset=64
-        ),
-        0,
-    )
-    w0_init_idx = blk_wb + (meta0 >> 20).to(gl.int32)
-    w1_init_idx = blk_wb + gl.where(
-        is_hi[None, :], wpb + (meta1 >> 20).to(gl.int32), (meta1 >> 20).to(gl.int32)
-    )
-
-    has_b1_0 = b_start + 1 < b_end
-    w0_cur = _load_bs_word(bs_u32_ptr, w0_init_idx, True, False)
-    w1_cur = _load_bs_word(bs_u32_ptr, w1_init_idx, ((~is_hi) | has_b1_0)[None, :], True)
-
-    for blk in range(b_start, b_end, 2):
-        mb_x4_0, bias_0 = gluon_prep_mb_dp4a(
-            gl.load(b_scale_ptr + row_bscale_base + blk), row_safe_1d
-        )
-        p0 = ptx_shfl_decode_v2_4w_packed(
-            w0_cur, meta0, mb_x4_0[:, None] + zero_b, bias_0[:, None] + zero_b_i32, 31
-        )
-        has_nxt = blk + 2 < b_end
-        nxt_wb = blk_wb + 2 * wpb
-        w0_nxt_idx = nxt_wb + (meta0 >> 20).to(gl.int32)
-        w2_idx = blk_wb + wpb + (meta2 >> 20).to(gl.int32)
-        blk_wb = nxt_wb
-        w0_cur = _load_bs_word(bs_u32_ptr, w0_nxt_idx, has_nxt, True)
-        x_base = blk.to(gl.int64) * 48 + g_u32
-        acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7 = _dp4a_subtile(
-            acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7, p0, x_u32_ptr, x_base, True, zero_b,
-            x_row0, x_row1, x_row2, x_row3, x_row4, x_row5, x_row6, x_row7, block_m, False,
-        )  # fmt: skip
-
-        has_b1 = blk + 1 < b_end
-        blk1 = gl.minimum(blk + 1, b_end - 1)
-        mb_x4_1, bias_1 = gluon_prep_mb_dp4a(
-            gl.load(b_scale_ptr + row_bscale_base + blk1, mask=has_b1, other=0),
-            row_safe_1d,
-        )
-        mb_x4_h = gl.where(is_hi[None, :], mb_x4_1[:, None], mb_x4_0[:, None]) + zero_b
-        bias_h = gl.where(is_hi[None, :], bias_1[:, None], bias_0[:, None]) + zero_b_i32
-        w2 = _load_bs_word(bs_u32_ptr, w2_idx, has_b1, True)
-        p1 = ptx_shfl_decode_v2_4w_packed(w1_cur, meta1, mb_x4_h, bias_h, 0x101F)
-        w1_nxt_idx = blk_wb + gl.where(
-            is_hi[None, :], wpb + (meta1 >> 20).to(gl.int32), (meta1 >> 20).to(gl.int32)
-        )
-        w1_nxt_m = (has_nxt & ((~is_hi) | (blk + 3 < b_end)))[None, :]
-        w1_cur = _load_bs_word(bs_u32_ptr, w1_nxt_idx, w1_nxt_m, True)
-        acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7 = _dp4a_subtile(
-            acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7, p1, x_u32_ptr, x_base + 32,
-            (~is_hi) | has_b1, zero_b,
-            x_row0, x_row1, x_row2, x_row3, x_row4, x_row5, x_row6, x_row7, block_m, True,
-        )  # fmt: skip
-
-        p2 = ptx_shfl_decode_v2_4w_packed(
-            w2, meta2, mb_x4_1[:, None] + zero_b, bias_1[:, None] + zero_b_i32, 31
-        )
-        acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7 = _dp4a_subtile(
-            acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7, p2, x_u32_ptr, x_base + 64, has_b1,
-            zero_b, x_row0, x_row1, x_row2, x_row3, x_row4, x_row5, x_row6, x_row7, block_m, True,
-        )  # fmt: skip
-
-    return acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7
-
-
-@gluon.jit
 def dp4a_w8a8_gemv_accumulate(
     acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7,
     bs_u32_ptr, b_scale_ptr, x_u32_ptr,
     row_bscale_base, row_wb, wpb, row_safe_1d, row_safe_2d,
-    g_u32, step_bits, num_wide_steps, zero_b,
+    g_u32, step_bits, zero_b,
     x_row0, x_row1, x_row2, x_row3, x_row4, x_row5, x_row6, x_row7,
     b_start, b_end,
     block_size: gl.constexpr,
     block_m: gl.constexpr,
     single_warp: gl.constexpr = True,
 ):  # fmt: skip
-    """Run SM80+ zero-SMEM Gluon ``dp4a`` W8A8 GEMV loop for ``block_size`` in 64..256."""
-    gl.static_assert(
-        (block_size == 64) | (block_size == 128) | (block_size == 192) | (block_size == 256)
-    )
+    """Run SM80+ zero-SMEM Gluon ``dp4a`` W8A8 GEMV loop for ``block_size`` in 64/128/256."""
+    gl.static_assert((block_size == 64) | (block_size == 128) | (block_size == 256))
     if block_size == 64:
         res = _loop_bs64(
             acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7,
             bs_u32_ptr, b_scale_ptr, x_u32_ptr,
             row_bscale_base, row_wb, wpb, row_safe_2d,
-            g_u32, step_bits, num_wide_steps, zero_b,
+            g_u32, step_bits, zero_b,
             x_row0, x_row1, x_row2, x_row3, x_row4, x_row5, x_row6, x_row7,
             b_start, b_end, block_m,
         )  # fmt: skip
@@ -671,16 +575,7 @@ def dp4a_w8a8_gemv_accumulate(
             acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7,
             bs_u32_ptr, b_scale_ptr, x_u32_ptr,
             row_bscale_base, row_wb, wpb, row_safe_1d, row_safe_2d,
-            g_u32, step_bits, num_wide_steps, zero_b,
-            x_row0, x_row1, x_row2, x_row3, x_row4, x_row5, x_row6, x_row7,
-            b_start, b_end, block_m,
-        )  # fmt: skip
-    elif block_size == 192:
-        res = _loop_bs192(
-            acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7,
-            bs_u32_ptr, b_scale_ptr, x_u32_ptr,
-            row_bscale_base, row_wb, wpb, row_safe_1d, row_safe_2d,
-            g_u32, step_bits, num_wide_steps, zero_b,
+            g_u32, step_bits, zero_b,
             x_row0, x_row1, x_row2, x_row3, x_row4, x_row5, x_row6, x_row7,
             b_start, b_end, block_m,
         )  # fmt: skip
@@ -689,7 +584,7 @@ def dp4a_w8a8_gemv_accumulate(
             acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7,
             bs_u32_ptr, b_scale_ptr, x_u32_ptr,
             row_bscale_base, row_wb, wpb, row_safe_1d, row_safe_2d,
-            g_u32, step_bits, num_wide_steps, zero_b,
+            g_u32, step_bits, zero_b,
             x_row0, x_row1, x_row2, x_row3, x_row4, x_row5, x_row6, x_row7,
             b_start, b_end, block_m, single_warp,
         )  # fmt: skip
