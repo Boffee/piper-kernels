@@ -98,7 +98,7 @@ class AttentionPlan:
     frozen_kwargs: dict[str, object]
     sparse_union_hash: SparseUnionHashConfig | None = None
     compact_m_out: bool = False
-    reduce_stage1_chunk_s: Callable[[bool, int, int], int] | None = None
+    reduce_stage1_max_rows: int = 0
 
 
 EncoderPlanner = Callable[[torch.device, int], EncoderPlan]
@@ -883,17 +883,13 @@ def run_trellis_kv_attention_driver(  # noqa: PLR0912, PLR0913, PLR0915
         sinks_arg = sinks if sinks is not None else final_lse
         sinks_stride = _stride_if(sinks, 0, q_heads > 1)
         total_rows = batch * q_heads * seq_q
-        stage1_chunk_s = (
-            plan.reduce_stage1_chunk_s(has_frozen, eff_split_k, total_rows)
-            if plan.reduce_stage1_chunk_s is not None
-            else 0
-        )
         reduce_out_rot = out_rot
         reduce_lse = lse
         reduce_m_out = m_out
         reduce_split_k = eff_split_k
         reduce_frozen_flat = False
-        if has_frozen and stage1_chunk_s > 0 and eff_split_k > stage1_chunk_s:
+        if has_frozen and eff_split_k > 64 and total_rows <= plan.reduce_stage1_max_rows:
+            stage1_chunk_s = 32
             num_chunks = triton.cdiv(eff_split_k, stage1_chunk_s)
             mid_out = torch.empty(
                 (total_rows, num_chunks, head_dim), dtype=torch.float32, device=dev

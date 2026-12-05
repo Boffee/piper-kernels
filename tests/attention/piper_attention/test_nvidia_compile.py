@@ -584,8 +584,6 @@ def test_trellis_kv_nvidia_decode_zero_spills(
         "IS_FALLBACK_M0": False,
         "FALLBACK_M_PAD": 1,
     }
-    if sched.mode == 0:
-        constants["COMPACT_M_OUT"] = True
     attrs = {(idx,): [["tt.divisibility", 16]] for idx in range(18)}
     options: dict[str, object] = {"num_warps": sched.num_warps}
     if sched.maxnreg is not None:
@@ -916,8 +914,6 @@ def test_trellis_kv_nvidia_sparse_union_and_fallback_zero_spills(architecture: i
             "IS_FALLBACK_M0": is_fb,
             "FALLBACK_M_PAD": fb_mpad,
         }
-        if sched.mode == 0:
-            consts["COMPACT_M_OUT"] = True
         opts: dict[str, object] = {"num_warps": sched.num_warps}
         if sched.maxnreg is not None:
             opts["maxnreg"] = sched.maxnreg

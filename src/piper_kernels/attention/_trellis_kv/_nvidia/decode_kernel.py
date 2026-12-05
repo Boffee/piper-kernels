@@ -233,73 +233,13 @@ def _sum_qk4_smem_pair(lo_addr, hi_addr, off_bytes: gl.constexpr):
 
 
 @gluon.jit
-def _merge_store_warps_kpair(
-    smem_addr,
-    acc_kp,
-    sc0,
-    sc1,
-    out_rot_ptr,
-    out_tile_base,
-    warp_id,
-    lane,
-    gid,
-    d_off_a,
-    kp: gl.constexpr,
-    HEAD_DIM: gl.constexpr,
-    NUM_WARPS: gl.constexpr,
-    MASK_GQA: gl.constexpr = False,
-    GQA=1,
-):
-    """Merge ``NUM_WARPS`` warps' scaled [16, 32] accumulators in SMEM and write ``out_rot``."""
-    st_r0 = smem_addr + (warp_id * 512 + gid * 32 + d_off_a) * 4
-    st_r1 = st_r0 + 8 * 32 * 4
-    sts_v2_f32(st_r0, acc_kp[0] * sc0, acc_kp[1] * sc0, 0)
-    sts_v2_f32(st_r1, acc_kp[2] * sc1, acc_kp[3] * sc1, 0)
-    sts_v2_f32(st_r0, acc_kp[4] * sc0, acc_kp[5] * sc0, 16)
-    sts_v2_f32(st_r1, acc_kp[6] * sc1, acc_kp[7] * sc1, 16)
-    sts_v2_f32(st_r0, acc_kp[8] * sc0, acc_kp[9] * sc0, 64)
-    sts_v2_f32(st_r1, acc_kp[10] * sc1, acc_kp[11] * sc1, 64)
-    sts_v2_f32(st_r0, acc_kp[12] * sc0, acc_kp[13] * sc0, 80)
-    sts_v2_f32(st_r1, acc_kp[14] * sc1, acc_kp[15] * sc1, 80)
-    gl.barrier()
-
-    ROWS_PER_WARP: gl.constexpr = 16 // NUM_WARPS
-    for r_loc in gl.static_range(ROWS_PER_WARP):
-        r = warp_id * ROWS_PER_WARP + r_loc
-        rd_addr = smem_addr + (r * 32 + lane) * 4
-        val = lds_f32(rd_addr, 0)
-        for w in gl.static_range(1, NUM_WARPS):
-            val = val + lds_f32(rd_addr, w * 2048)
-        if MASK_GQA:
-            gl.store(
-                out_rot_ptr
-                + out_tile_base
-                + r.to(gl.int64) * HEAD_DIM
-                + kp * 32
-                + lane.to(gl.int64),
-                val,
-                mask=r < GQA,
-            )
-        else:
-            gl.store(
-                out_rot_ptr
-                + out_tile_base
-                + r.to(gl.int64) * HEAD_DIM
-                + kp * 32
-                + lane.to(gl.int64),
-                val,
-            )
-    gl.barrier()
-
-
-@gluon.jit
-def _merge_store_2warps_le8(
+def _merge_store_row_half(
     smem_addr,
     acc0,
     acc1,
     acc2,
     acc3,
-    sc0,
+    sc,
     out_rot_ptr,
     out_tile_base,
     warp_id,
@@ -307,23 +247,31 @@ def _merge_store_2warps_le8(
     gid,
     d_off_a,
     HEAD_DIM: gl.constexpr,
+    NUM_WARPS: gl.constexpr,
+    ROW_HALF: gl.constexpr,
     m_limit,
 ):
-    """1-barrier SMEM merge+store for 2 warps when <= 8 output rows are active (8 KB total)."""
+    """Merge ``NUM_WARPS`` warps' scaled [8, 128] row half in SMEM (4 KB/warp) to ``out_rot``."""
+    OFF: gl.constexpr = ROW_HALF * 2
+    ROW_BASE: gl.constexpr = ROW_HALF * 8
+    ROWS_PER_WARP: gl.constexpr = 8 // NUM_WARPS
     accs = (acc0, acc1, acc2, acc3)
     for kp in gl.static_range(4):
         a = accs[kp]
-        st_r0 = smem_addr + (warp_id * 1024 + gid * 128 + kp * 32 + d_off_a) * 4
-        sts_v2_f32(st_r0, a[0] * sc0, a[1] * sc0, 0)
-        sts_v2_f32(st_r0, a[4] * sc0, a[5] * sc0, 16)
-        sts_v2_f32(st_r0, a[8] * sc0, a[9] * sc0, 64)
-        sts_v2_f32(st_r0, a[12] * sc0, a[13] * sc0, 80)
+        st_r = smem_addr + (warp_id * 1024 + gid * 128 + kp * 32 + d_off_a) * 4
+        sts_v2_f32(st_r, a[OFF] * sc, a[OFF + 1] * sc, 0)
+        sts_v2_f32(st_r, a[OFF + 4] * sc, a[OFF + 5] * sc, 16)
+        sts_v2_f32(st_r, a[OFF + 8] * sc, a[OFF + 9] * sc, 64)
+        sts_v2_f32(st_r, a[OFF + 12] * sc, a[OFF + 13] * sc, 80)
     gl.barrier()
-    for r_loc in gl.static_range(4):
-        r = warp_id * 4 + r_loc
+    for r_loc in gl.static_range(ROWS_PER_WARP):
+        r_smem = warp_id * ROWS_PER_WARP + r_loc
+        r = ROW_BASE + r_smem
         for kp in gl.static_range(4):
-            rd = smem_addr + (r * 128 + kp * 32 + lane) * 4
-            val = lds_f32(rd, 0) + lds_f32(rd, 4096)
+            rd = smem_addr + (r_smem * 128 + kp * 32 + lane) * 4
+            val = lds_f32(rd, 0)
+            for w in gl.static_range(1, NUM_WARPS):
+                val = val + lds_f32(rd, w * 4096)
             gl.store(
                 out_rot_ptr
                 + out_tile_base
@@ -401,7 +349,6 @@ def _trellis_decode_m0_nvidia_kernel(
     SPARSE_GROUP_Q: gl.constexpr = 1,
     IS_FALLBACK_M0: gl.constexpr = False,
     FALLBACK_M_PAD: gl.constexpr = 1,
-    COMPACT_M_OUT: gl.constexpr = False,
 ):
     """MODE 0 decode kernel: Split-N (D=128) and Split-D (D=256) with 8 KB SMEM footprint."""
     _ = (union_mask_ptr, nb_sh, HAS_UNION_MASK)
@@ -523,7 +470,7 @@ def _trellis_decode_m0_nvidia_kernel(
     w_tok_base = zero_i32 if SPLIT_D else (warp_id * 32)
 
     for tile_idx in range(t_start, t_end):
-        if STREAM_Q_SCALE:
+        if SPLIT_D and STREAM_Q_SCALE:
             h_eff_cur = ctaid_i32(1) % H_eff
             h_kv_cur = h_eff_cur if PACK_GQA else (h_eff_cur // GQA)
             h_meta_cur = h_kv_cur * PAGE_TOK
@@ -722,15 +669,9 @@ def _trellis_decode_m0_nvidia_kernel(
         )  # fmt: skip
         warp_sync()
 
-    USE_COMPACT_M: gl.constexpr = COMPACT_M_OUT and (not IS_FALLBACK_M0)
-    COMPACT_PER_Q: gl.constexpr = USE_COMPACT_M and IS_SPARSE_BLK4 and SPARSE_PER_QUERY
-    MASK_OUT: gl.constexpr = IS_FALLBACK_M0 or USE_COMPACT_M
+    COMPACT_PER_Q: gl.constexpr = (not IS_FALLBACK_M0) and IS_SPARSE_BLK4 and SPARSE_PER_QUERY
     OUT_M_STEP: gl.constexpr = GQA if COMPACT_PER_Q else BLOCK_M
-    m_out_stride = (
-        (seq_q * GQA)
-        if COMPACT_PER_Q
-        else (((GQA * seq_q) if PACK_GQA else seq_q) if USE_COMPACT_M else M_pad)
-    )
+    m_out_stride = M_pad if IS_FALLBACK_M0 else ((GQA * seq_q) if PACK_GQA else seq_q)
 
     (
         m_block_e,
@@ -748,7 +689,7 @@ def _trellis_decode_m0_nvidia_kernel(
     ) = _epilogue_coords(
         split_k,
         m_out_stride,
-        BLOCK_M,
+        OUT_M_STEP,
         HEAD_DIM,
         THREADS,
         SPLIT_D,
@@ -758,7 +699,6 @@ def _trellis_decode_m0_nvidia_kernel(
         SPARSE_GROUP_Q,
         FALLBACK_M_PAD,
         GQA,
-        OUT_M_STEP=OUT_M_STEP,
     )
     m_limit = (
         GQA
@@ -814,16 +754,8 @@ def _trellis_decode_m0_nvidia_kernel(
         inv_g1 = gl.where(has1, 1.0 / gl.maximum(den_glob1, 1e-30), 0.0)
         lse0 = gl.where(has0, m_glob0 + gl.log2(gl.maximum(den_glob0, 1e-30)), -float("inf"))
         lse1 = gl.where(has1, m_glob1 + gl.log2(gl.maximum(den_glob1, 1e-30)), -float("inf"))
-        lse_m0 = (
-            ((warp_id_e == 0) & (tid4_e == 0) & (gid_e < m_limit))
-            if MASK_OUT
-            else ((warp_id_e == 0) & (tid4_e == 0))
-        )
-        lse_m1 = (
-            ((warp_id_e == 0) & (tid4_e == 0) & ((gid_e + 8) < m_limit))
-            if MASK_OUT
-            else ((warp_id_e == 0) & (tid4_e == 0))
-        )
+        lse_m0 = (warp_id_e == 0) & (tid4_e == 0) & (gid_e < m_limit)
+        lse_m1 = (warp_id_e == 0) & (tid4_e == 0) & ((gid_e + 8) < m_limit)
         gl.store(lse_ptr + lse_row0, lse0, mask=lse_m0)
         gl.store(lse_ptr + lse_row1, lse1, mask=lse_m1)
 
@@ -837,33 +769,21 @@ def _trellis_decode_m0_nvidia_kernel(
         out_tile_base = (split_base + m_row_tile_e) * HEAD_DIM
         gl.barrier()
 
-        if MASK_OUT and (NUM_WARPS == 2) and (m_limit <= 8):
-            _merge_store_2warps_le8(
-                smem_addr, acc0, acc1, acc2, acc3, sc0, out_rot_ptr, out_tile_base,
-                warp_id_e, lane_e, gid_e, d_off_a, HEAD_DIM, m_limit,
-            )  # fmt: skip
-        else:
-            _merge_store_warps_kpair(
-                smem_addr, acc0, sc0, sc1, out_rot_ptr, out_tile_base,
-                warp_id_e, lane_e, gid_e, d_off_a, 0, HEAD_DIM, NUM_WARPS, MASK_OUT, m_limit,
-            )  # fmt: skip
-            _merge_store_warps_kpair(
-                smem_addr, acc1, sc0, sc1, out_rot_ptr, out_tile_base,
-                warp_id_e, lane_e, gid_e, d_off_a, 1, HEAD_DIM, NUM_WARPS, MASK_OUT, m_limit,
-            )  # fmt: skip
-            _merge_store_warps_kpair(
-                smem_addr, acc2, sc0, sc1, out_rot_ptr, out_tile_base,
-                warp_id_e, lane_e, gid_e, d_off_a, 2, HEAD_DIM, NUM_WARPS, MASK_OUT, m_limit,
-            )  # fmt: skip
-            _merge_store_warps_kpair(
-                smem_addr, acc3, sc0, sc1, out_rot_ptr, out_tile_base,
-                warp_id_e, lane_e, gid_e, d_off_a, 3, HEAD_DIM, NUM_WARPS, MASK_OUT, m_limit,
+        _merge_store_row_half(
+            smem_addr, acc0, acc1, acc2, acc3, sc0, out_rot_ptr, out_tile_base,
+            warp_id_e, lane_e, gid_e, d_off_a, HEAD_DIM, NUM_WARPS, 0, m_limit,
+        )  # fmt: skip
+        if m_limit > 8:
+            gl.barrier()
+            _merge_store_row_half(
+                smem_addr, acc0, acc1, acc2, acc3, sc1, out_rot_ptr, out_tile_base,
+                warp_id_e, lane_e, gid_e, d_off_a, HEAD_DIM, NUM_WARPS, 1, m_limit,
             )  # fmt: skip
     else:
         _store_direct_epilogue(
             out_rot_ptr, lse_ptr, out_row0, out_row1, lse_row0, lse_row1,
             acc0, acc1, acc2, acc3, running_max0, running_max1, running_denom0, running_denom1,
-            d_half_e, tid4_e, d_off_a, SPLIT_D, MASK_OUT, m_limit, gid_e,
+            d_half_e, tid4_e, d_off_a, SPLIT_D, True, m_limit, gid_e,
         )  # fmt: skip
 
 
