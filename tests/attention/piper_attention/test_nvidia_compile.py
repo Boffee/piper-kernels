@@ -495,6 +495,7 @@ def test_trellis_kv_nvidia_viterbi_encoder_zero_spills(
         pytest.param(128, 8, 6, 6, False, False, False, id="m0_d128_k6_dense"),
         pytest.param(128, 8, 2, 2, True, False, False, id="m0_d128_k2_sparse"),
         pytest.param(128, 32, 4, 4, False, False, False, id="m1_d128_bm64_k4"),
+        pytest.param(128, 128, 4, 4, False, False, True, id="m1_d128_bm128_k4_win"),
         pytest.param(128, 128, 6, 6, False, False, False, id="m1_d128_bm128_k6"),
         pytest.param(256, 8, 5, 5, False, False, True, id="m0_d256_k5_win"),
         pytest.param(256, 8, 6, 6, False, False, True, id="m0_d256_k6_win"),
@@ -566,6 +567,10 @@ def test_trellis_kv_nvidia_decode_zero_spills(
     assert ".s32.s8.s8.s32" in compiled.asm["ptx"]
     assert ".s32.u8.s8.s32" in compiled.asm["ptx"]
     assert "ld.global.cs." in compiled.asm["ptx"]
+    if sched.mode == 1:
+        assert "ldmatrix.sync.aligned.m8n8.x4.shared.b16" in compiled.asm["ptx"]
+        if k_bpw == 4:
+            assert "st.shared.v4.u32" in compiled.asm["ptx"]
 
 
 @pytest.mark.parametrize("architecture", _TRELLIS_KV_NVIDIA_ARCHS)
