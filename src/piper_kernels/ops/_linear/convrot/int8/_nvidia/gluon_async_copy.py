@@ -23,8 +23,11 @@ import torch
 import triton
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
-from triton.experimental.gluon.language.nvidia.ampere import async_copy, mma_v2
 
+from piper_kernels._triton._nvidia_gluon_int8 import (
+    _accumulate,
+    _accumulate_pair,
+)
 from piper_kernels._triton.runtime import device_context
 
 from .policy import NvidiaExecutionPlan
@@ -46,203 +49,6 @@ _GL_SWIGLU_BLOCK_N = gl.constexpr(_SWIGLU_BLOCK_N)
 _GL_SWIGLU_WARPS_M = gl.constexpr(_SWIGLU_WARPS_M)
 _GL_SWIGLU_MMA_K = gl.constexpr(_SWIGLU_MMA_K)
 _GL_SWIGLU_CHUNK_M = gl.constexpr(_SWIGLU_CHUNK_M)
-
-
-@gluon.jit
-def _stage_buffers(
-    block_rows: gl.constexpr,
-    block_k: gl.constexpr,
-    stages: gl.constexpr,
-):
-    """Allocate one shared-memory buffer per pipeline stage."""
-    layout: gl.constexpr = gl.NVMMASharedLayout.get_default_for([block_rows, block_k], gl.int8)
-    buffers = (
-        gl.allocate_shared_memory(gl.int8, [block_rows, block_k], layout),
-        gl.allocate_shared_memory(gl.int8, [block_rows, block_k], layout),
-        gl.allocate_shared_memory(gl.int8, [block_rows, block_k], layout),
-    )
-    if stages == 4:
-        # Gluon's frontend has no starred unpacking; tuple concatenation is supported.
-        fourth = gl.allocate_shared_memory(gl.int8, [block_rows, block_k], layout)
-        buffers = buffers + (fourth,)  # noqa: RUF005
-    return buffers
-
-
-@gluon.jit
-def _copy_tile(
-    buffer, pointers, rows_valid, columns, k_offset, k, num_k, tile, masked: gl.constexpr
-):
-    """Start one K tile's copy; missing rows, columns, and tiles are zero-filled."""
-    mask = rows_valid[:, None] & (columns[None, :] < k - k_offset) if masked else tile < num_k
-    async_copy.async_load(buffer, pointers + k_offset, mask=mask)
-
-
-@gluon.jit
-def _accumulate_pair(
-    input_pointers,
-    weight_pointers,
-    second_weight_pointers,
-    input_valid,
-    weight_valid,
-    columns,
-    k,
-    num_k,
-    accumulator,
-    second_accumulator,
-    block_k: gl.constexpr,
-    stages: gl.constexpr,
-    input_layout: gl.constexpr,
-    weight_layout: gl.constexpr,
-    masked: gl.constexpr,
-    mma_k: gl.constexpr,
-    dual: gl.constexpr = False,
-):
-    """Accumulate one or two exact INT32 tile products through a copy pipeline.
-
-    Each K tile's operands load and multiply in ``mma_k``-wide slices. Slices narrower
-    than ``block_k`` hold fewer operand registers at once, for callers whose warp tiles
-    or dual accumulators leave little room beside the accumulators.
-    """
-    # Buffers allocated here end before the epilogue, which reuses their shared memory.
-    input_buffers = _stage_buffers(accumulator.shape[0], block_k, stages)
-    weight_buffers = _stage_buffers(accumulator.shape[1], block_k, stages)
-    second_weight_buffers = (
-        _stage_buffers(accumulator.shape[1], block_k, stages) if dual else weight_buffers
-    )
-    for stage in gl.static_range(stages - 1):
-        offset = stage * block_k
-        _copy_tile(
-            input_buffers[stage],
-            input_pointers,
-            input_valid,
-            columns,
-            offset,
-            k,
-            num_k,
-            stage,
-            masked,
-        )
-        _copy_tile(
-            weight_buffers[stage],
-            weight_pointers,
-            weight_valid,
-            columns,
-            offset,
-            k,
-            num_k,
-            stage,
-            masked,
-        )
-        if dual:
-            _copy_tile(
-                second_weight_buffers[stage],
-                second_weight_pointers,
-                weight_valid,
-                columns,
-                offset,
-                k,
-                num_k,
-                stage,
-                masked,
-            )
-        async_copy.commit_group()
-    # Stage indices stay static within each group of K tiles.
-    for first_tile in range(0, num_k, stages):
-        for stage in gl.static_range(stages):
-            async_copy.wait_group(stages - 2)
-            gl.barrier()
-            tile = first_tile + stage + stages - 1
-            offset = tile * block_k
-            _copy_tile(
-                input_buffers[(stage + stages - 1) % stages],
-                input_pointers,
-                input_valid,
-                columns,
-                offset,
-                k,
-                num_k,
-                tile,
-                masked,
-            )
-            _copy_tile(
-                weight_buffers[(stage + stages - 1) % stages],
-                weight_pointers,
-                weight_valid,
-                columns,
-                offset,
-                k,
-                num_k,
-                tile,
-                masked,
-            )
-            if dual:
-                _copy_tile(
-                    second_weight_buffers[(stage + stages - 1) % stages],
-                    second_weight_pointers,
-                    weight_valid,
-                    columns,
-                    offset,
-                    k,
-                    num_k,
-                    tile,
-                    masked,
-                )
-            async_copy.commit_group()
-            for first_column in gl.static_range(0, block_k, mma_k):
-                values = input_buffers[stage].slice(first_column, mma_k, dim=1).load(input_layout)
-                weight = weight_buffers[stage].slice(first_column, mma_k, dim=1).permute([1, 0])
-                accumulator = mma_v2(values, weight.load(weight_layout), accumulator)
-                if dual:
-                    second_weight = (
-                        second_weight_buffers[stage]
-                        .slice(first_column, mma_k, dim=1)
-                        .permute([1, 0])
-                    )
-                    second_accumulator = mma_v2(
-                        values, second_weight.load(weight_layout), second_accumulator
-                    )
-    async_copy.wait_group(0)
-    return accumulator, second_accumulator
-
-
-@gluon.jit
-def _accumulate(
-    input_pointers,
-    weight_pointers,
-    input_valid,
-    weight_valid,
-    columns,
-    k,
-    num_k,
-    accumulator,
-    block_k: gl.constexpr,
-    stages: gl.constexpr,
-    input_layout: gl.constexpr,
-    weight_layout: gl.constexpr,
-    masked: gl.constexpr,
-    mma_k: gl.constexpr,
-):
-    """Accumulate the exact INT32 tile product through a ``stages``-deep copy pipeline."""
-    accumulator, _ = _accumulate_pair(
-        input_pointers,
-        weight_pointers,
-        weight_pointers,
-        input_valid,
-        weight_valid,
-        columns,
-        k,
-        num_k,
-        accumulator,
-        0,
-        block_k,
-        stages,
-        input_layout,
-        weight_layout,
-        masked,
-        mma_k,
-        False,
-    )
-    return accumulator
 
 
 @gluon.jit
@@ -724,11 +530,6 @@ def _int8_swiglu_matmul_kernel(
         has_bias,
         second_has_bias,
     )
-
-
-def operands_aligned(*operands: torch.Tensor) -> bool:
-    """Return whether INT8 GEMM operands start and step in whole 16-byte copies."""
-    return all(operand.data_ptr() % 16 == 0 and operand.stride(0) % 16 == 0 for operand in operands)
 
 
 def launch_int8_matmul(

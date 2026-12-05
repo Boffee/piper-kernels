@@ -12,9 +12,7 @@ from torch.fx.experimental.symbolic_shapes import statically_known_true
 from triton.language.extra import libdevice
 
 from piper_kernels._stochastic_quantization.triton import stochastic_round_to_int
-from piper_kernels._triton.runtime import device_context
-from piper_kernels._triton.targets import GFX120X_ARCHITECTURES, AcceleratorTarget
-from piper_kernels.collectives._triton import (
+from piper_kernels._triton._collectives import (
     _advance_step,
     _all_reduce_canonical_sum,
     _all_reduce_single_chunk_exchange,
@@ -22,6 +20,8 @@ from piper_kernels.collectives._triton import (
     _launch_kernel,
     _tile_offs,
 )
+from piper_kernels._triton.runtime import device_context
+from piper_kernels._triton.targets import GFX120X_ARCHITECTURES, AcceleratorTarget
 from piper_kernels.weights._convrot import triton as convrot_backend
 from piper_kernels.weights._convrot.triton import rotate_hadamard_groups
 

@@ -13,9 +13,9 @@ from triton.experimental.gluon import language as gl
 
 from piper_kernels._triton.runtime import device_context
 from piper_kernels.attention._convrot_int8_projection import triton as shared_projection
-from piper_kernels.attention._convrot_int8_projection._amd import fragments
-from piper_kernels.attention._convrot_int8_projection._amd import policy as amd_policy
-from piper_kernels.attention._convrot_int8_projection._plan import ProjectionExecutionPlan
+from piper_kernels.attention._kernels.convrot_int8_projection._amd import fragments
+from piper_kernels.attention._kernels.convrot_int8_projection._amd import policy as amd_policy
+from piper_kernels.attention._kernels.convrot_int8_projection._plan import ProjectionExecutionPlan
 from piper_kernels.attention._kernels.qk_quantization.int8.sage.reference import (
     resolve_qk_quantization,
 )

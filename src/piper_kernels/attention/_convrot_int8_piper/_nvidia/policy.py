@@ -1,8 +1,10 @@
 """NVIDIA target support and resolved dense Q/K/V projection choices."""
 
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.attention._convrot_int8_projection._nvidia import policy as projection_policy
-from piper_kernels.attention._convrot_int8_projection._nvidia.policy import (
+from piper_kernels.attention._kernels.convrot_int8_projection._nvidia import (
+    policy as projection_policy,
+)
+from piper_kernels.attention._kernels.convrot_int8_projection._nvidia.policy import (
     NvidiaExecutionPlan,
     ProjectionOperation,
 )

@@ -21,12 +21,25 @@ from piper_kernels._input_activations import (
     validate_input_activation,
     validate_up_first,
 )
+from piper_kernels._rms_norm import (
+    NormGateType,
+    rms_norm_impl,
+    validate_rms_norm,
+    validate_rms_norm_residual,
+)
 from piper_kernels._triton import runtime
-from piper_kernels.collectives import _ops as collective_ops
-from piper_kernels.collectives._mailbox import CollectiveMailbox
-from piper_kernels.collectives._triton import can_fuse_all_reduce_rows
-from piper_kernels.ops._recurrent import _ops as recurrent_ops
-from piper_kernels.ops._recurrent.reference import NormGateType
+from piper_kernels._triton._collectives import can_fuse_all_reduce_rows
+from piper_kernels._validation import (
+    INT64_MAX,
+    check_tensor_mutability,
+    require_int_in_range,
+    require_strided,
+    spans_overlap,
+    strided_byte_span,
+    tensors_may_overlap,
+)
+from piper_kernels._validation import reject_autograd as _reject_autograd
+from piper_kernels.collectives import CollectiveMailbox, all_reduce
 from piper_kernels.weights._convrot.int8 import triton as int8_triton
 from piper_kernels.weights._convrot.int8._quantization import (
     validate_activation_scale as validate_int8_activation_scale,
@@ -48,7 +61,9 @@ from . import _bias
 from ._dispatch import linear_autocast_dtype
 from ._storage import same_tensor_storage
 from .convrot.int8 import _backend as int8_backend
+from .convrot.int8 import _functional as _int8_functional  # noqa: F401
 from .convrot.int8 import _ops as int8_ops
+from .convrot.trellis import _functional as _trellis_functional  # noqa: F401
 from .convrot.trellis import _ops as trellis_ops
 
 if TYPE_CHECKING:
@@ -163,7 +178,7 @@ def _validate_norm_out(
     norm_weight: torch.Tensor | None,
     norm_gate: torch.Tensor | None,
 ) -> None:
-    recurrent_ops._require_strided(norm_out, name="norm_out", allow_neg_conj=False)
+    require_strided(norm_out, name="norm_out", allow_neg_conj=False)
     if norm_out.device != x.device:
         raise ValueError(f"norm_out must be on {x.device}, got {norm_out.device}")
     if norm_out.dtype is not x.dtype:
@@ -173,7 +188,7 @@ def _validate_norm_out(
             f"norm_out shape {tuple(norm_out.shape)} must match input shape {tuple(x.shape)}"
         )
     if not torch.compiler.is_compiling():
-        collective_ops._check_tensor_mutability(norm_out, name="norm_out")
+        check_tensor_mutability(norm_out, name="norm_out")
     if (
         not torch.compiler.is_compiling()
         and not norm_out.is_contiguous()
@@ -194,19 +209,19 @@ def _validate_norm_out(
         if other is not None and norm_out is other:
             raise ValueError(f"norm_out must be disjoint from {other_name}")
     if not torch.compiler.is_compiling():
-        out_span = collective_ops._strided_byte_span(norm_out)
+        out_span = strided_byte_span(norm_out)
         for other_name, other in (
             ("residual", residual),
             ("norm_weight", norm_weight),
             ("norm_gate", norm_gate),
         ):
             if other is not None and (
-                recurrent_ops._tensors_may_overlap(norm_out, other)
-                or collective_ops._spans_overlap(out_span, collective_ops._strided_byte_span(other))
+                tensors_may_overlap(norm_out, other)
+                or spans_overlap(out_span, strided_byte_span(other))
             ):
                 raise ValueError(f"norm_out must be disjoint from {other_name}")
-        in_span = collective_ops._strided_byte_span(x)
-        if collective_ops._spans_overlap(in_span, out_span) and in_span != out_span:
+        in_span = strided_byte_span(x)
+        if spans_overlap(in_span, out_span) and in_span != out_span:
             raise ValueError(
                 "norm_out must either be disjoint from input or match its exact storage span"
             )
@@ -235,20 +250,20 @@ def _parse_norm_spec(  # noqa: PLR0913
         assert norm_weight.ndim == 2
         g, h = norm_weight.shape
         if norm_gate is not None:
-            recurrent_ops._require_strided(norm_gate, name="gate", allow_neg_conj=True)
+            require_strided(norm_gate, name="gate", allow_neg_conj=True)
             if tuple(norm_gate.shape) != tuple(input.shape):
                 raise ValueError(
                     f"gate shape {tuple(norm_gate.shape)} must match x shape {tuple(input.shape)}"
                 )
         if residual is not None:
-            recurrent_ops._validate_rms_norm_residual(residual, x=input)
+            validate_rms_norm_residual(residual, x=input)
         val_x = input.unflatten(-1, (g, h))
         val_gate = None if norm_gate is None else norm_gate.unflatten(-1, (g, h))
         val_res = None if residual is None else residual.unflatten(-1, (g, h))
     else:
         val_x, val_gate, val_res = input, norm_gate, residual
     if has_rms_norm:
-        resolved_eps, resolved_offset = recurrent_ops._validate_rms_norm(
+        resolved_eps, resolved_offset = validate_rms_norm(
             val_x,
             norm_weight,
             val_gate,
@@ -263,7 +278,7 @@ def _parse_norm_spec(  # noqa: PLR0913
             raise ValueError(
                 f"residual add requires float16, bfloat16, or float32 input, got {input.dtype}"
             )
-        recurrent_ops._validate_rms_norm_residual(residual, x=input)
+        validate_rms_norm_residual(residual, x=input)
         resolved_eps = 1e-6
         resolved_offset = 0.0
     if norm_out is not None:
@@ -275,9 +290,7 @@ def _parse_norm_spec(  # noqa: PLR0913
             norm_gate=norm_gate,
         )
     if reject_autograd or residual is not None or norm_out is not None:
-        recurrent_ops._reject_autograd(
-            input, norm_weight, norm_gate, residual, norm_out, operator=operator
-        )
+        _reject_autograd(input, norm_weight, norm_gate, residual, norm_out, operator=operator)
     return _NormSpec(
         residual=residual,
         has_rms_norm=has_rms_norm,
@@ -290,6 +303,18 @@ def _parse_norm_spec(  # noqa: PLR0913
         grouped_in_row=grouped_in_row,
         flatten_groups=flatten_groups,
     )
+
+
+def _validate_collective_input(input: torch.Tensor, device: torch.device) -> None:  # noqa: A002
+    require_strided(input, name="input", allow_neg_conj=False)
+    _reject_autograd(input, operator="piper_kernels.collectives")
+    if input.device != device:
+        raise ValueError(f"input must be on {device}, got {input.device}")
+    supported_dtypes = (torch.float16, torch.bfloat16, torch.float32)
+    if input.dtype not in supported_dtypes:
+        raise ValueError(f"input dtype must be one of {supported_dtypes}, got {input.dtype}")
+    if not input.is_contiguous():
+        raise ValueError("input must be contiguous")
 
 
 def _parse_collective_spec(
@@ -307,14 +332,17 @@ def _parse_collective_spec(
         raise RuntimeError(
             "mailbox collectives are eager/CUDA-Graph operations and do not support torch.compile"
         )
-    mb = collective_ops._validate_mailbox(mailbox)
-    resolved_timeout = collective_ops._resolve_timeout_ns(mb, collective_timeout_ns)
-    collective_ops._validate_tensor_arg(
-        input,
-        name="input",
-        device=mb.device,
-        supported_dtypes=(torch.float16, torch.bfloat16, torch.float32),
+    if not isinstance(mailbox, CollectiveMailbox):
+        raise TypeError(f"mailbox must be a CollectiveMailbox, got {type(mailbox).__name__}")
+    mb = mailbox
+    resolved_timeout = (
+        mb.timeout_ns
+        if collective_timeout_ns is None
+        else require_int_in_range(
+            collective_timeout_ns, name="timeout_ns", minimum=0, maximum=INT64_MAX
+        )
     )
+    _validate_collective_input(input, mb.device)
     if norm_spec is not None:
         if norm_spec.weight is not None and (
             norm_spec.weight.is_neg() or norm_spec.weight.is_conj()
@@ -323,7 +351,7 @@ def _parse_collective_spec(
         if norm_spec.gate is not None and (norm_spec.gate.is_neg() or norm_spec.gate.is_conj()):
             raise ValueError("norm_gate must not use negated or conjugated views with mailbox")
         if norm_spec.residual is not None:
-            collective_ops._check_tensor_mutability(norm_spec.residual, name="residual")
+            check_tensor_mutability(norm_spec.residual, name="residual")
             if not _can_view_2d(norm_spec.residual, flatten_groups=norm_spec.flatten_groups):
                 raise ValueError(
                     "residual must be contiguous or 2-D row-strided with unit last stride "
@@ -400,7 +428,7 @@ def _apply_norm_or_residual_fallback(
                 else None
             )
             with _autocast_disabled(input.device):
-                out_unflat = recurrent_ops._rms_norm_impl(
+                out_unflat = rms_norm_impl(
                     x_in,
                     norm_spec.weight,
                     gate=gate_in,
@@ -419,7 +447,7 @@ def _apply_norm_or_residual_fallback(
                 else None
             )
             with _autocast_disabled(input.device):
-                out = recurrent_ops._rms_norm_impl(
+                out = rms_norm_impl(
                     input,
                     norm_spec.weight,
                     gate=norm_spec.gate,
@@ -458,15 +486,15 @@ def _apply_collective_norm_or_residual(
         return input if norm_spec is None else _apply_norm_or_residual_fallback(input, norm_spec)
     mb = collective_spec.mailbox
     if norm_spec is None:
-        return collective_ops.all_reduce(input, mb, timeout_ns=collective_spec.timeout_ns)
+        return all_reduce(input, mb, timeout_ns=collective_spec.timeout_ns)
     if norm_spec.weight is not None and norm_spec.weight.ndim == 2:
-        reduced = collective_ops.all_reduce(input, mb, timeout_ns=collective_spec.timeout_ns)
+        reduced = all_reduce(input, mb, timeout_ns=collective_spec.timeout_ns)
         if mb._is_warmup_only():
             return reduced.flatten(-2) if norm_spec.flatten_groups else reduced
         return _apply_norm_or_residual_fallback(reduced, norm_spec)
     norm_out = norm_spec.norm_out
     out_arg = norm_out if (norm_out is not None and norm_out.is_contiguous()) else None
-    result = collective_ops.all_reduce(
+    result = all_reduce(
         input,
         mb,
         out=out_arg,
@@ -906,7 +934,7 @@ def _prepare_convrot_int8(
                 )
                 if fused is not None:
                     return fused
-            source = collective_ops.all_reduce(
+            source = all_reduce(
                 input, collective_spec.mailbox, timeout_ns=collective_spec.timeout_ns
             )
             if collective_spec.mailbox._is_warmup_only():

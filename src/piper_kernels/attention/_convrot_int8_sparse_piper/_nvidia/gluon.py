@@ -26,8 +26,8 @@ from triton.experimental.gluon import language as gl
 
 from piper_kernels._triton.runtime import device_context
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.attention._convrot_int8_projection._nvidia import fragments
-from piper_kernels.attention._convrot_int8_projection._nvidia.policy import (
+from piper_kernels.attention._kernels.convrot_int8_projection._nvidia import fragments
+from piper_kernels.attention._kernels.convrot_int8_projection._nvidia.policy import (
     NvidiaExecutionPlan,
     ProjectionOperation,
 )

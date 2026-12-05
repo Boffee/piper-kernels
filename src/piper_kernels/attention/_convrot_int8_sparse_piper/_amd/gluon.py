@@ -20,8 +20,8 @@ from triton.experimental.gluon import language as gl
 from triton.experimental.gluon.language.amd import cdna3
 
 from piper_kernels._triton.runtime import device_context
-from piper_kernels.attention._convrot_int8_projection._amd import fragments
-from piper_kernels.attention._convrot_int8_projection._plan import ProjectionExecutionPlan
+from piper_kernels.attention._kernels.convrot_int8_projection._amd import fragments
+from piper_kernels.attention._kernels.convrot_int8_projection._plan import ProjectionExecutionPlan
 from piper_kernels.attention._kernels.sparse_piper.layout import TILE_ROWS, ValueFormat
 from piper_kernels.attention._sparse_piper._contracts import _MEAN_ROUTING
 

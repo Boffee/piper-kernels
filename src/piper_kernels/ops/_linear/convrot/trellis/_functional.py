@@ -113,6 +113,8 @@ def convrot_trellis_linear_prepared(
     )
 
 
+@ConvRotTrellisTensor.implements(torch.ops.aten.linear.default)
+@ConvRotTrellisTensor.implements_torch_function(torch.nn.functional.linear)
 def linear_dispatch(
     _func: Callable[..., torch.Tensor],
     _types: tuple[type, ...],

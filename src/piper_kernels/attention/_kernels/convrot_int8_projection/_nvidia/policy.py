@@ -9,8 +9,9 @@ from dataclasses import dataclass, replace
 from typing import Literal
 
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.attention._convrot_int8_projection._plan import ProjectionExecutionPlan
-from piper_kernels.attention._convrot_int8_projection._plan import (
+
+from .._plan import ProjectionExecutionPlan
+from .._plan import (
     ProjectionOperation as ProjectionOperation,  # noqa: PLC0414
 )
 

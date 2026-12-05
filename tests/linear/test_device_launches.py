@@ -8,6 +8,7 @@ import pytest
 import torch
 import triton
 from torch._subclasses.fake_tensor import FakeTensorMode
+from triton.experimental.gluon.nvidia import hopper
 
 from piper_kernels._residual import ResidualAdd, ReusableUpdate
 from piper_kernels._residual import triton as residual_kernels
@@ -261,13 +262,15 @@ def test_sm120_tma_projections_and_residual_own_device_context(launches, monkeyp
     launches.fail = fail
     descriptor_contexts = []
 
-    def make_descriptor(*args, **kwargs):
+    real_validate_block_shape = hopper.validate_block_shape
+
+    def record_descriptor_context(block_shape):
         assert launches.current == 0
         descriptor_contexts.append(launches.current)
-        return object()
+        return real_validate_block_shape(block_shape)
 
     monkeypatch.setattr(nvidia.kernels.gluon_tma, "operands_aligned", lambda *operands: True)
-    monkeypatch.setattr(nvidia.kernels.gluon_tma, "TensorDescriptor", make_descriptor)
+    monkeypatch.setattr(hopper, "validate_block_shape", record_descriptor_context)
     launches.watch(nvidia.kernels.gluon_tma, "_int8_tma_matmul_kernel")
     launches.watch(nvidia.kernels.gluon_tma, "_int8_tma_residual_matmul_kernel")
     with FakeTensorMode():

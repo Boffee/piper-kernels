@@ -31,14 +31,13 @@ from triton.experimental.gluon.language.nvidia.hopper import tma
 from triton.experimental.gluon.nvidia.hopper import TensorDescriptor
 from triton.language.extra import libdevice
 
+from piper_kernels._triton import _nvidia_gluon_int8 as linear_gluon
+from piper_kernels._triton._nvidia_gluon_int8 import (
+    _accumulate as _accumulate_tiles,
+)
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.attention._kernels.qk_quantization.int8.sage._rotation import (
     SIGNED_HADAMARD_MASK,
-)
-from piper_kernels.ops._linear.convrot.int8._nvidia import gluon_async_copy as linear_gluon
-from piper_kernels.ops._linear.convrot.int8._nvidia import gluon_tma
-from piper_kernels.ops._linear.convrot.int8._nvidia.gluon_async_copy import (
-    _accumulate as _accumulate_tiles,
 )
 
 from .._plan import resolve_row_block_launches
@@ -82,7 +81,7 @@ def resolve_execution_plan(
         head_dim=head_dim,
         rotary_dim=rotary_dim,
         operands_aligned=(
-            linear_gluon.operands_aligned(input_qdata, weight_qdata)
+            linear_gluon.async_copy_operands_aligned(input_qdata, weight_qdata)
             and input_qdata.is_contiguous()
             and weight_qdata.is_contiguous()
         ),
@@ -97,8 +96,8 @@ def resolve_operands(
     """Return TMA descriptors or raw tensor operands matching ``execution_plan.kernel``."""
     if execution_plan.kernel == "gluon_tma":
         return (
-            gluon_tma.build_matrix_descriptor(input_qdata, BLOCK_M),
-            gluon_tma.build_matrix_descriptor(weight_qdata, HEAD_DIM),
+            linear_gluon.build_matrix_descriptor(input_qdata, BLOCK_M),
+            linear_gluon.build_matrix_descriptor(weight_qdata, HEAD_DIM),
         )
     if execution_plan.kernel == "gluon_async_copy":
         return input_qdata, weight_qdata
@@ -340,7 +339,7 @@ def project_rmsnorm_rope(
     )
     if isinstance(input_ptr, tma.tensor_descriptor):
         gl.static_assert(isinstance(weight_ptr, tma.tensor_descriptor))
-        accumulator = gluon_tma.accumulate_tma(
+        accumulator = linear_gluon.accumulate_tma(
             input_ptr,
             weight_ptr,
             input_row_start + first_row,
@@ -471,7 +470,7 @@ def project_value_tiles(
     )
     if isinstance(input_ptr, tma.tensor_descriptor):
         gl.static_assert(isinstance(weight_ptr, tma.tensor_descriptor))
-        accumulator = gluon_tma.accumulate_tma(
+        accumulator = linear_gluon.accumulate_tma(
             input_ptr,
             weight_ptr,
             input_row_start + row_block * _GL_BLOCK_M,

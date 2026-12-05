@@ -10,13 +10,13 @@ import triton.language as tl
 
 from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_options
 from piper_kernels._triton.runtime import device_context
-from piper_kernels.attention._convrot_int8_projection._plan import ProjectionExecutionPlan
 from piper_kernels.attention._convrot_int8_projection.triton import (
     project_rmsnorm_rope_tile,
     project_tile,
     project_value_chunk_means,
     projection_tile_ids,
 )
+from piper_kernels.attention._kernels.convrot_int8_projection._plan import ProjectionExecutionPlan
 from piper_kernels.attention._kernels.piper.triton import pack_amd_wmma_token
 from piper_kernels.attention._kernels.qk_quantization.int8.sage import triton as qk_quantization
 from piper_kernels.attention._kernels.qk_quantization.int8.sage.reference import (

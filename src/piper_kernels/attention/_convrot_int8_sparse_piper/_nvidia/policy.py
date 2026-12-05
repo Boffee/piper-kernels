@@ -3,18 +3,19 @@
 from dataclasses import replace
 
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.attention._convrot_int8_projection._nvidia import policy as projection_policy
-from piper_kernels.attention._convrot_int8_projection._nvidia.policy import (
+from piper_kernels.attention._kernels.convrot_int8_projection._nvidia import (
+    policy as projection_policy,
+)
+from piper_kernels.attention._kernels.convrot_int8_projection._nvidia.policy import (
     NvidiaExecutionPlan,
     ProjectionOperation,
 )
 from piper_kernels.attention._kernels.sparse_piper.layout import TILE_ROWS
-from piper_kernels.attention._sparse_piper._nvidia import policy as attention_policy
 
 
 def supports_target(target: AcceleratorTarget) -> bool:
     """Match the native sparse Piper attention targets: NVIDIA SM8x and SM12x."""
-    return attention_policy.supports_target(target)
+    return target.supports_uint8_int8_mma
 
 
 _SM120_QUERY_EXECUTION_PLAN = NvidiaExecutionPlan(

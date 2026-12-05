@@ -27,12 +27,12 @@ import torch
 import triton
 import triton.language as tl
 
+from piper_kernels._rms_norm.triton import _collapse_outer_dims
 from piper_kernels._triton.runtime import device_context
 from piper_kernels._triton.targets import AcceleratorTarget
 
 from ._nvidia import policy as _nvidia_policy
 from ._nvidia.policy import GdnChunkSchedule
-from .triton_norm import _collapse_outer_dims
 
 _CHUNK_SIZE = 64
 _CHUNK_MIN_SEQ_LEN = 16

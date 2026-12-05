@@ -3,7 +3,7 @@
 import torch
 
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.attention._convrot_int8_projection._amd import policy as amd_policy
+from piper_kernels.attention._kernels.convrot_int8_projection._amd import policy as amd_policy
 
 from ._amd import gluon as _amd_projection
 from ._interfaces import ProjectionBackend
