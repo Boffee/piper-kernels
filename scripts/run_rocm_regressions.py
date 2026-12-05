@@ -34,6 +34,7 @@ _SUITE = (
     "tests/trellis_format/test_decode.py",
     "tests/weights/convrot/int8/test_trellis.py",
     "tests/ffn",
+    "tests/hyper_connections",
     "tests/attention/sparse_piper_attention/test_dispatch.py",
     "tests/attention/sparse_piper_attention/test_amd_attention.py",
     "tests/attention/convrot_int8_sparse_piper/test_amd.py",

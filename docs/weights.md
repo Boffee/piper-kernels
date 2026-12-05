@@ -527,7 +527,15 @@ q, k, v = linear_projections(x, [(w_q, b_q), (w_k, b_k), (w_v, b_v)])
   to fuse in-place stream residual combine + grouped RMSNorm in one kernel, and
   `piper_kernels.ops.hc_gate_mix(gate, x)` computes FP32-accumulated
   `(sigmoid(gate) * x).mean(dim=-2)` over `[..., G, H]` streams (accepting `[..., G, H]` or
-  flattened `[..., G * H]` gates).
+  flattened `[..., G * H]` gates). For Manifold-Constrained Hyper-Connections (mHC),
+  `piper_kernels.ops.mhc_prepare(x, weight, bias=None, ...)` fuses flat `RMSNorm(G * H)`,
+  routing projection `[G * (G + 2), G * H]` (with any static `norm_weight` and `alpha_*`
+  folded into `weight` once at load time), Sinkhorn-Knopp doubly-stochastic normalization on
+  `[..., G, G]`, and stream collapse into `(branch_in, h_res, h_post)`, and
+  `piper_kernels.ops.mhc_combine(x, branch_out, h_res, h_post, out=...)` computes
+  FP32-accumulated `h_res @ x + h_post * branch_out` (supporting zero-extra-VRAM in-place
+  `out=x` updates; eager validates aliasing/overlap while `torch.compile` treats non-aliasing
+  as a caller precondition matching `rms_norm`).
 - On NVIDIA SM8x/SM12x and AMD RDNA4 (`gfx1200`/`gfx1201`), 2-D and 3-D `ConvRotTrellisTensor`
   weights prepare the exact same dynamic rotated INT8 `(int8, float32)` snapshot
   (`format="convrot_int8"`) as dynamic 2-D and 3-D `ConvRotInt8Tensor` weights with matching
