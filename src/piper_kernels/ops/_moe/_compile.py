@@ -11,7 +11,6 @@ import triton
 from triton.backends.compiler import GPUTarget
 from triton.compiler import ASTSource
 
-from piper_kernels._triton import amd_compiler_workarounds
 from piper_kernels._triton.primitives import (
     TRITON_FLOAT_POINTER_TYPES,
     TritonCompileFn,
@@ -21,7 +20,6 @@ from piper_kernels._triton.targets import (
     AcceleratorTarget,
     rdna4_int8_accumulator_seed,
 )
-from piper_kernels.ops._linear.convrot.int8.triton import splitk_accumulator_seed
 from piper_kernels.weights.trellis._triton import _decode_stream_flags, decode_slots_int8_kernel
 
 from . import (
@@ -394,28 +392,11 @@ def _compile_int8_prefill(
 def _compile_int8_gemv(
     cfg: _CompileConfig,
     *,
-    regime: str,
-    rows: int,
     chunk_rows: int,
-    include_utilities: bool,
+    gemv_plan: _schedule.Int8GemvPlan,
 ) -> dict[str, triton.compiler.CompiledKernel]:
-    plan = _policy.select_raw_int8_gemv_plan(
-        cfg.accel,
-        regime=regime,
-        rows=rows,
-        chunk_rows=chunk_rows,
-        top_k=cfg.top_k,
-        num_slots=cfg.num_slots,
-        active_slots_hint=cfg.active_slots_hint,
-        logical_dtype=cfg.logical_dtype,
-        hidden_size=cfg.hidden_size,
-        intermediate_size=cfg.intermediate_size,
-        gate_up_out=cfg.gate_up_out,
-    )
-    if plan is None:
-        return {}
-    up_sched, dn_sched = plan.up_schedule, plan.down_schedule
-    batched = plan.batched
+    up_sched, dn_sched = gemv_plan.up_schedule, gemv_plan.down_schedule
+    batched = gemv_plan.batched
     num_pairs = chunk_rows * cfg.top_k
     compiled: dict[str, triton.compiler.CompiledKernel] = {
         "int8_gemv_up": _int8_gemv_gluon.compile_int8_gemv(
@@ -430,7 +411,7 @@ def _compile_int8_gemv(
             compile_fn=cfg.compile_fn,
         ),
     }
-    if plan.use_fused_down and (not cfg.is_splitk):
+    if gemv_plan.use_fused_down and (not cfg.is_splitk):
         compiled["int8_gemv_down_fused"] = _int8_gemv_gluon.compile_int8_down_fused(
             cfg.target,
             schedule=dn_sched,
@@ -452,8 +433,19 @@ def _compile_int8_gemv(
             is_splitk=True,
             compile_fn=cfg.compile_fn,
         )
-    if batched and (include_utilities or up_sched.block_m != _schedule.BATCH_BLOCK_M):
-        compiled["int8_gemv_bucket"] = _compile_kernel(
+    compiled.update(
+        _compile_int8_activate_quant(
+            cfg,
+            key="int8_activate_quant",
+            num_pairs=num_pairs,
+            use_compact_map=False,
+        )
+    )
+    compiled["weighted_reduce"] = _compile_reduce(cfg, weighted=True, is_int8=True)
+    if cfg.is_splitk:
+        compiled["int8_reduce"] = _compile_reduce(cfg, weighted=False, is_int8=True)
+    if batched:
+        compiled["bucket"] = _compile_kernel(
             cfg,
             _routing_triton.moe_bucket_tokens_kernel,
             constexprs={
@@ -463,108 +455,6 @@ def _compile_int8_gemv(
             },
             overrides={"expert_to_slot_ptr": _opt_ptr(cfg.has_slot_map, "*i64")},
         )
-    if include_utilities:
-        compiled.update(
-            _compile_int8_activate_quant(
-                cfg,
-                key="int8_gemv_activate_quant",
-                num_pairs=num_pairs,
-                use_compact_map=False,
-            )
-        )
-        compiled["int8_gemv_weighted_reduce"] = _compile_reduce(cfg, weighted=True, is_int8=True)
-        if cfg.is_splitk:
-            compiled["int8_gemv_reduce"] = _compile_reduce(cfg, weighted=False, is_int8=True)
-    return compiled
-
-
-def _compile_int8_decode(
-    cfg: _CompileConfig, *, batched: bool, rows: int, num_pairs: int
-) -> dict[str, triton.compiler.CompiledKernel]:
-    sched = _policy.select_int8_launch_schedule(cfg.accel)
-    block_k = sched.block_k
-    opts: dict[str, object] = {
-        "num_stages": sched.num_stages,
-        "num_warps": 4,
-        **amd_compiler_workarounds.lds_only_fence_options(sched.lds_only_fences),
-    }
-    expected_tiles = _schedule.expected_bucket_tiles(
-        num_pairs, cfg.num_slots, cfg.active_slots_hint, batched=batched
-    )
-    seed_rows = expected_tiles * _schedule.INT8_GEMM_BLOCK_M
-    kernel_fn: _JitKernel = (
-        _int8_triton.int8_moe_batched_matmul_kernel
-        if batched
-        else _int8_triton.int8_moe_m1_matmul_kernel
-    )
-    base_ptrs: dict[str, str | None] = {
-        "input_ptr": "*i8",
-        "weight_ptr": "*i8",
-        **({} if batched else {"expert_to_slot_ptr": _opt_ptr(cfg.has_slot_map, "*i64")}),
-    }
-    base_const: dict[str, object] = {
-        "block_m": _schedule.BATCH_BLOCK_M if batched else _schedule.INT8_GEMM_BLOCK_M,
-        "block_n": _schedule.INT8_GEMM_BLOCK_N,
-        "block_k": block_k,
-        **({} if batched else {"has_slot_map": cfg.has_slot_map}),
-    }
-    compiled: dict[str, triton.compiler.CompiledKernel] = {}
-    for key, per_expert, is_splitk, out_ty, out_f, in_f in (
-        (
-            "int8_matmul_up",
-            False,
-            cfg.is_splitk,
-            "*i32" if cfg.is_splitk else cfg.out_ty,
-            cfg.gate_up_out,
-            cfg.hidden_size,
-        ),
-        ("int8_matmul_down", True, True, "*i32", cfg.hidden_size, cfg.intermediate_size),
-    ):
-        seed = splitk_accumulator_seed(
-            cfg.accel,
-            rows=seed_rows,
-            out_features=out_f,
-            in_features=in_f,
-            block_m=_schedule.INT8_GEMM_BLOCK_M,
-            block_n=_schedule.INT8_GEMM_BLOCK_N,
-            block_k=block_k,
-            paired=False,
-            split_k=cfg.split_k,
-        )
-        compiled[key] = _compile_kernel(
-            cfg,
-            kernel_fn,
-            constexprs={
-                **base_const,
-                "per_expert_input": per_expert,
-                "is_splitk": is_splitk,
-                "dequant_output": not is_splitk,
-                "aligned_nk": out_f % _schedule.INT8_GEMM_BLOCK_N == 0 and in_f % block_k == 0,
-                "accumulator_seed": seed,
-            },
-            overrides={**base_ptrs, "output_ptr": out_ty},
-            options=opts,
-        )
-    compiled.update(
-        _compile_int8_activate_quant(
-            cfg,
-            key="int8_activate_quant",
-            num_pairs=num_pairs,
-            use_compact_map=False,
-        )
-    )
-    if cfg.is_splitk:
-        compiled["int8_reduce"] = _compile_reduce(cfg, weighted=False, is_int8=True)
-    compiled["weighted_reduce"] = _compile_reduce(cfg, weighted=True, is_int8=True)
-    compiled.update(
-        _compile_int8_gemv(
-            cfg,
-            regime="batched" if batched else "m1",
-            rows=cfg.rows,
-            chunk_rows=rows,
-            include_utilities=False,
-        )
-    )
     return compiled
 
 
@@ -873,41 +763,25 @@ def _dispatch_compile(cfg: _CompileConfig) -> dict[str, triton.compiler.Compiled
             )
         return _compile_trellis_prefill(cfg, plan.chunk_rows)
 
-    bytes_per_pair = _schedule.prefill_bytes_per_pair(
-        is_int8=True,
+    int8_plan = _policy.plan_int8_moe_execution(
+        cfg.accel,
+        rows=cfg.rows,
+        top_k=cfg.top_k,
+        num_slots=cfg.num_slots,
+        active_slots_hint=cfg.active_slots_hint,
+        logical_dtype=cfg.logical_dtype,
         hidden_size=cfg.hidden_size,
         intermediate_size=cfg.intermediate_size,
         gate_up_out=cfg.gate_up_out,
-        logical_elem_bytes=cfg.logical_dtype.itemsize,
     )
-    regime, chunk_rows = _schedule.select_moe_execution_regime(cfg.rows, cfg.top_k, bytes_per_pair)
-    if regime == "prefill":
-        compiled = _compile_int8_prefill(cfg, chunk_rows)
-        compiled.update(
-            _compile_int8_gemv(
-                cfg,
-                regime="prefill",
-                rows=cfg.rows,
-                chunk_rows=chunk_rows,
-                include_utilities=True,
-            )
-        )
-        return compiled
-    batched = regime == "batched"
-    num_pairs = chunk_rows * cfg.top_k
-    compiled = _compile_int8_decode(cfg, batched=batched, rows=chunk_rows, num_pairs=num_pairs)
-    if batched:
-        compiled["bucket"] = _compile_kernel(
+    if int8_plan.kind == "gemv":
+        assert int8_plan.gemv_plan is not None
+        return _compile_int8_gemv(
             cfg,
-            _routing_triton.moe_bucket_tokens_kernel,
-            constexprs={
-                "block_p": triton.next_power_of_2(max(16, num_pairs)),
-                "block_m": _schedule.BATCH_BLOCK_M,
-                "has_slot_map": cfg.has_slot_map,
-            },
-            overrides={"expert_to_slot_ptr": _opt_ptr(cfg.has_slot_map, "*i64")},
+            chunk_rows=int8_plan.chunk_rows,
+            gemv_plan=int8_plan.gemv_plan,
         )
-    return compiled
+    return _compile_int8_prefill(cfg, int8_plan.chunk_rows)
 
 
 def compile_moe_kernels(  # noqa: PLR0913 - public offline compile contract

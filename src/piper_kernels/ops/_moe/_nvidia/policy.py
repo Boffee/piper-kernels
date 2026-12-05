@@ -18,18 +18,50 @@ from .._schedule import (
     TRELLIS_LARGE_SCRATCH_BYTES,
     TRELLIS_SCRATCH_BYTES,
     Int8GemvSchedule,
-    Int8LaunchSchedule,
+    Int8PrefillSchedule,
     cdiv,
 )
 
-
-def select_int8_launch_schedule(_target: AcceleratorTarget) -> Int8LaunchSchedule:
-    """Resolve NVIDIA ConvRot INT8 MoE K-tiling and pipeline-stage schedule."""
-    return Int8LaunchSchedule(block_k=64, num_stages=2, lds_only_fences=False)
-
-
+NVIDIA_INT8_PREFILL_SPARSE_MAX_AVG_M = 16
+NVIDIA_INT8_PREFILL_MID_MAX_AVG_M = 32
 NVIDIA_MOE_RAW_INT8_GEMV_MAX_AVG_M = 8
 NVIDIA_MOE_RAW_INT8_GEMV_BLOCK_M = 8
+
+
+def select_int8_prefill_schedule(
+    _target: AcceleratorTarget,
+    *,
+    chunk_rows: int,
+    top_k: int,
+    num_slots: int,
+    active_slots_hint: int,
+) -> Int8PrefillSchedule:
+    """Resolve NVIDIA SM80+ ConvRot INT8 MoE grouped prefill schedule."""
+    eff_slots = min(num_slots, active_slots_hint) if active_slots_hint > 0 else num_slots
+    avg_m = cdiv(chunk_rows * top_k, max(1, eff_slots))
+    if avg_m <= NVIDIA_INT8_PREFILL_SPARSE_MAX_AVG_M:
+        return Int8PrefillSchedule(
+            block_m=16,
+            block_n=64,
+            block_k=128,
+            num_warps=4,
+            num_stages=3,
+        )
+    if avg_m <= NVIDIA_INT8_PREFILL_MID_MAX_AVG_M:
+        return Int8PrefillSchedule(
+            block_m=32,
+            block_n=64,
+            block_k=128,
+            num_warps=4,
+            num_stages=3,
+        )
+    return Int8PrefillSchedule(
+        block_m=64,
+        block_n=128,
+        block_k=128,
+        num_warps=8,
+        num_stages=3,
+    )
 
 
 def select_nvidia_int8_gemv_schedule(
