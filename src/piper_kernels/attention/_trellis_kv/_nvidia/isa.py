@@ -257,6 +257,17 @@ def sts_u32(addr, val, offset: gl.constexpr = 0):
 
 
 @gluon.jit
+def sts_u32_if(addr, val, keep, offset: gl.constexpr = 0):
+    gl.inline_asm(
+        f"{{ .reg .pred p; setp.ne.b32 p, $2, 0; @p st.shared.u32 [$0+{offset}], $1; }}",
+        ("r", "r", "r"),
+        [addr, val, keep],
+        (),
+        is_pure=False,
+    )
+
+
+@gluon.jit
 def sts_f32_if(addr, val, keep, offset: gl.constexpr = 0):
     gl.inline_asm(
         f"{{ .reg .pred p; setp.ne.b32 p, $2, 0; @p st.shared.f32 [$0+{offset}], $1; }}",

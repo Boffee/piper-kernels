@@ -72,12 +72,13 @@ class EncoderPlan:
 
 @dataclass(frozen=True, slots=True)
 class SparseUnionHashConfig:
-    """Optional backend-specific LDS hash-table sparse block union kernel config."""
+    """Optional backend-specific LDS/SMEM hash-table sparse block union kernel config."""
 
     kernel: Any
     max_ucap: int
     max_dups: int
     kwargs: dict[str, object]
+    select_kwargs: Callable[[int], dict[str, object]] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -383,16 +384,19 @@ def _build_sparse_union_buffers(  # noqa: PLR0913
     }
     with device_context(dev):
         if use_hash_union and hash_cfg is not None:
+            hash_kwargs = (
+                hash_cfg.kwargs if hash_cfg.select_kwargs is None else hash_cfg.select_kwargs(u_cap)
+            )
             hash_cfg.kernel[(n_union_groups, union_bh)](
                 *common_args,
                 MASK_WORDS=mask_words,
                 **common_kwargs,
-                **hash_cfg.kwargs,
+                **hash_kwargs,
             )
         else:
             raw_items = (frozen_group_q * orig.max_blocks) if sparse_per_query else orig.max_blocks
             n_pad_u = max(32, triton.next_power_of_2(raw_items))
-            max_nw = 8 if hash_cfg is not None else 16
+            max_nw = 8 if supports_rdna4_trellis_kv(dev) else 16
             union_nw = min(max_nw, max(4, n_pad_u // 256))
             _build_sparse_block_union_kernel[(n_union_groups, union_bh)](
                 *common_args,
