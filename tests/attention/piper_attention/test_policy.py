@@ -402,7 +402,9 @@ def test_trellis_kv_nvidia_decode_schedule_and_split_k_invariants(
         assert sched.mode == 1
         assert sched.block_m == (64 if m_real <= 64 else 128)
         assert sched.num_warps in (4, 8)
-        assert sched.warp_specialized is (target.is_sm12x and (head_dim == 256 or m_real > 64))
+        assert sched.warp_specialized is target.is_sm12x
+        if head_dim == 128 and m_real <= 64:
+            assert sched.maxnreg == (128 if target.is_sm12x else 255)
     assert sched.tail_block_m in (16, 32, 64)
     assert sched.tail_block_n in (32, 64)
     assert sched.tail_num_warps in (4, 8)
@@ -484,8 +486,14 @@ def test_trellis_kv_nvidia_sparse_union_schedule_invariants(
                 if max_blocks <= max_hash_blks:
                     assert sched is not None
                     group_q, block_m, max_ratio = sched
-                    assert 2 <= group_q <= 32
-                    assert block_m == 64
+                    use_d256_bm128 = (
+                        head_dim == 256
+                        and gqa >= 8
+                        and max_blocks <= 1024
+                        and not target.is_cuda_capability(8, 0)
+                    )
+                    assert 2 <= group_q <= (16 if use_d256_bm128 else 32)
+                    assert block_m == (128 if (use_d256_bm128 and group_q * gqa > 64) else 64)
                     assert group_q * gqa <= block_m
                     assert 2 <= max_ratio <= group_q
                     # Always stays within the 64 KB SMEM hash-union capacity (no bitonic sort).
@@ -520,6 +528,14 @@ def test_trellis_kv_nvidia_sparse_union_schedule_invariants(
     assert _trellis_kv_policy.select_sparse_union_schedule(
         target, head_dim=head_dim, gqa=2, seq_q=256, max_blocks=1024, per_query=True
     ) == (32, 64, 5)
+    # High-GQA D=256 per-query sparse unlocks non-Split-D BLOCK_M=128 (MASK_WORDS=2) on SM86+.
+    d256_gqa8 = _trellis_kv_policy.select_sparse_union_schedule(
+        target, head_dim=head_dim, gqa=8, seq_q=256, max_blocks=1024, per_query=True
+    )
+    if head_dim == 256 and not target.is_cuda_capability(8, 0):
+        assert d256_gqa8 == (16, 128, 5)
+    else:
+        assert d256_gqa8 == (8, 64, 4)
 
     # 1-D shared sparse routes unlock G_Q=32 / BM=128 on SM86+ (D=128 & D=256) for seq_q >= 128.
     shared_sched = _trellis_kv_policy.select_sparse_union_schedule(

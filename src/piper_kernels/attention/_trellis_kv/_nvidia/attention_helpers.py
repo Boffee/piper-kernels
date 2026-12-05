@@ -722,8 +722,10 @@ def _store_direct_epilogue(
     GQA: gl.constexpr = 1,
     gid_e=None,
     CONTIGUOUS_D: gl.constexpr = False,
+    accs_hi=None,
+    FULL_D256: gl.constexpr = False,
 ):
-    """Normalize and store per-warp 128-dim accumulators and base-2 LSE directly to global."""
+    """Normalize and store per-warp 128-dim (or full 256-dim) accumulators and base-2 LSE."""
     has0 = running_denom0 > 0.0
     has1 = running_denom1 > 0.0
     inv0 = gl.where(has0, 1.0 / gl.maximum(running_denom0, 1e-30), 0.0)
@@ -732,62 +734,18 @@ def _store_direct_epilogue(
     lse1 = gl.where(has1, running_max1 + gl.log2(gl.maximum(running_denom1, 1e-30)), -float("inf"))
     m0 = (gid_e < GQA) if (MASK_GQA and gid_e is not None) else None
     m1 = ((gid_e + 8) < GQA) if (MASK_GQA and gid_e is not None) else None
-    _store_acc_kpair_direct(
-        out_rot_ptr,
-        out_row0,
-        out_row1,
-        acc0,
-        inv0,
-        inv1,
-        d_off_a,
-        0,
-        MASK_GQA,
-        m0,
-        m1,
-        CONTIGUOUS_D,
-    )
-    _store_acc_kpair_direct(
-        out_rot_ptr,
-        out_row0,
-        out_row1,
-        acc1,
-        inv0,
-        inv1,
-        d_off_a,
-        1,
-        MASK_GQA,
-        m0,
-        m1,
-        CONTIGUOUS_D,
-    )
-    _store_acc_kpair_direct(
-        out_rot_ptr,
-        out_row0,
-        out_row1,
-        acc2,
-        inv0,
-        inv1,
-        d_off_a,
-        2,
-        MASK_GQA,
-        m0,
-        m1,
-        CONTIGUOUS_D,
-    )
-    _store_acc_kpair_direct(
-        out_rot_ptr,
-        out_row0,
-        out_row1,
-        acc3,
-        inv0,
-        inv1,
-        d_off_a,
-        3,
-        MASK_GQA,
-        m0,
-        m1,
-        CONTIGUOUS_D,
-    )
+    accs_lo = (acc0, acc1, acc2, acc3)
+    for kp in gl.static_range(4):
+        _store_acc_kpair_direct(
+            out_rot_ptr, out_row0, out_row1, accs_lo[kp], inv0, inv1, d_off_a, kp,
+            MASK_GQA, m0, m1, CONTIGUOUS_D,
+        )  # fmt: skip
+    if FULL_D256 and accs_hi is not None:
+        for kp in gl.static_range(4):
+            _store_acc_kpair_direct(
+                out_rot_ptr, out_row0 + 128, out_row1 + 128, accs_hi[kp], inv0, inv1, d_off_a, kp,
+                MASK_GQA, m0, m1, CONTIGUOUS_D,
+            )  # fmt: skip
     lse_mask = ((d_half_e == 0) & (tid4_e == 0)) if SPLIT_D else (tid4_e == 0)
     gl.store(lse_ptr + lse_row0, lse0, mask=(lse_mask & m0) if MASK_GQA else lse_mask)
     gl.store(lse_ptr + lse_row1, lse1, mask=(lse_mask & m1) if MASK_GQA else lse_mask)
@@ -816,7 +774,6 @@ __all__ = [
     "_resolve_tok8",
     "_scale_mask_qk4",
     "_softmax_pack_tile",
-    "_store_acc_kpair_direct",
     "_store_direct_epilogue",
     "_store_qk4_smem",
     "_store_swizzled_tok8",

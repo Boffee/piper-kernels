@@ -15,6 +15,7 @@ from .attention_helpers import (
     _compute_sparse_window_bounds,
     _compute_tile_window_bounds,
     _epilogue_coords,
+    _store_direct_epilogue,
 )
 from .isa import sched_barrier, shared_address
 from .prefill_helpers import (
@@ -28,18 +29,14 @@ from .prefill_helpers import (
     _m1_kv_smem_store_addrs,
     _m1_load_k_and_scales,
     _m1_load_q_tile,
-    _m1_load_q_tile_hybrid,
     _m1_load_v_burst,
     _m1_prefetch_kv_payload,
     _m1_prefetch_tok_meta,
     _m1_pv_tile_64tok,
-    _m1_pv_tile_64tok_full_d256,
     _m1_qk_tile_64tok,
-    _m1_qk_tile_64tok_full_d256,
     _m1_softmax_pack_64tok,
     _m1_sparse_row_ptrs,
     _m1_stage_8tok_pass,
-    _m1_store_epilogue,
     _m1_store_stage_meta,
     _m1_union_row_bits,
     _unpack_burst_le4,
@@ -207,17 +204,11 @@ def _trellis_prefill_m1_nvidia_kernel(
     smem_addr = shared_address(smem)
     meta_addr = smem_addr + META_SMEM_OFF
 
-    if FULL_D256:
-        q_scales, q_frags, q_ldm_addr, q3_ldm_addr = _m1_load_q_tile_hybrid(
-            q_int8_ptr, q_scale_ptr, smem_addr + QK_EXCH_OFF, zero_i32,
-            bh_eff, m_block, M_pad, warp_id, lane, gid, tid4, q_row0, zero_i32, 4,
-        )  # fmt: skip
-    else:
-        q_scales, q_frags = _m1_load_q_tile(
-            q_int8_ptr, q_scale_ptr, bh_eff, m_block, M_pad, m_warp, gid, tid4, d_half, q_row0,
-            BLOCK_M, HEAD_DIM, SPLIT_D,
-        )  # fmt: skip
-        q_ldm_addr, q3_ldm_addr = zero_i32, zero_i32
+    q_scales, q_frags, q_ldm_addr = _m1_load_q_tile(
+        q_int8_ptr, q_scale_ptr, smem_addr + QK_EXCH_OFF, bh_eff, m_block, M_pad,
+        m_warp, lane, gid, tid4, d_half, q_row0, zero_i32,
+        BLOCK_M, HEAD_DIM, SPLIT_D, FULL_D256,
+    )  # fmt: skip
     accs = ((zero_f32,) * 16, (zero_f32,) * 16, (zero_f32,) * 16, (zero_f32,) * 16)
     accs_hi = ((zero_f32,) * 16, (zero_f32,) * 16, (zero_f32,) * 16, (zero_f32,) * 16)
     neg_inf = gl.full([THREADS], -float("inf"), gl.float32, layout)
@@ -330,24 +321,18 @@ def _trellis_prefill_m1_nvidia_kernel(
             k_lo1 - tile_k_base if HAS_WIN_LEFT else zero_i32,
             k_hi1 - tile_k_base if HAS_WIN_RIGHT else zero_i32,
         )
-        if FULL_D256:
-            scores = _m1_qk_tile_64tok_full_d256(
-                q_frags, q_ldm_addr, q3_ldm_addr, q_scales, k_ldm_addr, meta_addr,
-                tid4, zero_i32, win, row_bits, 4, True,
-                HAS_WINDOW, HAS_WIN_LEFT, HAS_WIN_RIGHT, HAS_UNION_MASK, MASK_WORDS,
-            )  # fmt: skip
+        if SPLIT_D:
+            st_qk0 = smem_addr + QK_EXCH_OFF + d_half * 8192 + m_warp * 2048 + lane * 4
+            rd_qk0 = smem_addr + QK_EXCH_OFF + (1 - d_half) * 8192 + m_warp * 2048 + lane * 4
+            qk_exch = (st_qk0, rd_qk0, st_qk0 - QK_EXCH_OFF, rd_qk0 - QK_EXCH_OFF)
         else:
-            if SPLIT_D:
-                st_qk0 = smem_addr + QK_EXCH_OFF + d_half * 8192 + m_warp * 2048 + lane * 4
-                rd_qk0 = smem_addr + QK_EXCH_OFF + (1 - d_half) * 8192 + m_warp * 2048 + lane * 4
-                qk_exch = (st_qk0, rd_qk0, st_qk0 - QK_EXCH_OFF, rd_qk0 - QK_EXCH_OFF)
-            else:
-                qk_exch = (zero_i32, zero_i32, zero_i32, zero_i32)
+            qk_exch = (zero_i32, zero_i32, zero_i32, zero_i32)
 
-            scores = _m1_qk_tile_64tok(
-                q_frags, q_scales, k_ldm_addr, meta_addr, qk_exch, tid4, zero_i32, win, row_bits,
-                SPLIT_D, HAS_WINDOW, HAS_WIN_LEFT, HAS_WIN_RIGHT, HAS_UNION_MASK, MASK_WORDS,
-            )  # fmt: skip
+        scores = _m1_qk_tile_64tok(
+            q_frags, q_ldm_addr, q_scales, k_ldm_addr, meta_addr, qk_exch, tid4, zero_i32,
+            win, row_bits, FULL_D256, SPLIT_D, IS_D256,
+            HAS_WINDOW, HAS_WIN_LEFT, HAS_WIN_RIGHT, HAS_UNION_MASK, MASK_WORDS,
+        )  # fmt: skip
 
         # Runtime-zero data-dependency mask keeps Hop 1 out of QK, Hop 2 out of Softmax,
         # and orders each PV kpair's LDSM after the prior kpair's acc update (zero spills).
@@ -378,16 +363,10 @@ def _trellis_prefill_m1_nvidia_kernel(
                 PAGE_TOK, K_WPB, V_WPB, K_BPW, V_BPW, IS_D256,
             )  # fmt: skip
 
-        if FULL_D256:
-            accs, accs_hi = _m1_pv_tile_64tok_full_d256(
-                accs, accs_hi, p_frags, k_ldm_addr, pv_weights, zero_i32,
-                softmax_done, zero_mask, V_SMEM_OFF,
-            )  # fmt: skip
-        else:
-            accs = _m1_pv_tile_64tok(
-                accs, p_frags, k_ldm_addr, pv_weights, zero_i32, softmax_done, zero_mask,
-                V_SMEM_OFF, True,
-            )  # fmt: skip
+        accs, accs_hi = _m1_pv_tile_64tok(
+            accs, accs_hi, p_frags, k_ldm_addr, pv_weights, zero_i32,
+            softmax_done, zero_mask, V_SMEM_OFF, True, FULL_D256,
+        )  # fmt: skip
         gl.barrier()
 
     (
@@ -396,9 +375,12 @@ def _trellis_prefill_m1_nvidia_kernel(
     ) = _epilogue_coords(
         split_k, M_pad, BLOCK_M, HEAD_DIM, THREADS, SPLIT_D, True, layout, CONTIGUOUS_D=True
     )  # fmt: skip
-    _m1_store_epilogue(
+    _store_direct_epilogue(
         out_rot_ptr, lse_ptr, out_row0, out_row1, lse_row0, lse_row1,
-        accs, accs_hi, sm_state, d_half_e, tid4_e, d_off_a, FULL_D256, SPLIT_D,
+        accs[0], accs[1], accs[2], accs[3],
+        sm_state[0], sm_state[1], sm_state[2], sm_state[3],
+        d_half_e, tid4_e, d_off_a, SPLIT_D, CONTIGUOUS_D=True,
+        accs_hi=accs_hi, FULL_D256=FULL_D256,
     )  # fmt: skip
 
 
