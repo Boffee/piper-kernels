@@ -6,38 +6,44 @@ import torch
 from torch._guards import detect_fake_mode
 
 from piper_kernels._triton import runtime
-from piper_kernels._validation import require_strided as _require_strided
 
 from . import triton as hc_triton
-from .reference import hc_gate_mix_reference
+from .reference import hc_gate_mix_reference, mhc_combine_reference, mhc_prepare_reference
+from .validation import (
+    validate_hc_gate_mix,
+    validate_mhc_combine,
+    validate_mhc_prepare,
+)
 
-_SUPPORTED_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
+
+def _resolve_neg_conj(tensor: torch.Tensor | None) -> torch.Tensor | None:
+    if tensor is None:
+        return None
+    return torch.resolve_neg(torch.resolve_conj(tensor))
 
 
-def _validate_hc_gate_mix(gate: torch.Tensor, x: torch.Tensor) -> None:
-    _require_strided(x, name="x", allow_neg_conj=True)
-    _require_strided(gate, name="gate", allow_neg_conj=True)
-    if x.ndim < 2:
-        raise ValueError(
-            f"x must have shape [..., num_groups, hidden_dim] with ndim >= 2, got {tuple(x.shape)}"
-        )
-    if x.dtype not in _SUPPORTED_DTYPES:
-        raise ValueError(f"x dtype must be float16, bfloat16, or float32, got {x.dtype}")
-    num_groups, hidden_dim = x.shape[-2], x.shape[-1]
-    if isinstance(num_groups, torch.SymInt):
-        torch._check(num_groups >= 1, lambda: "hc_gate_mix requires num_groups >= 1")
-    elif num_groups < 1:
-        raise ValueError(f"hc_gate_mix requires num_groups >= 1, got {num_groups}")
-    if gate.device != x.device:
-        raise ValueError(f"gate must be on {x.device}, got {gate.device}")
-    if gate.dtype not in (x.dtype, torch.float32):
-        raise ValueError(f"gate dtype must match x ({x.dtype}) or float32, got {gate.dtype}")
-    flat_shape = (*x.shape[:-2], num_groups * hidden_dim)
-    if tuple(gate.shape) not in (tuple(x.shape), flat_shape):
-        raise ValueError(
-            f"gate shape {tuple(gate.shape)} must match x shape {tuple(x.shape)} "
-            f"or flattened shape {flat_shape}"
-        )
+def _check_runtime_mode(
+    device: torch.device,
+    all_tensors: tuple[torch.Tensor, ...],
+    *,
+    op_name: str,
+    needs_grad: bool,
+) -> tuple[bool, bool]:
+    """Validate GPU backend support and return ``(is_compiling, can_use_triton_base)``."""
+    is_compiling = torch.compiler.is_compiling()
+    is_standalone_fake = (not is_compiling) and (detect_fake_mode(all_tensors) is not None)
+    if (
+        device.type == "cuda"
+        and not is_compiling
+        and not is_standalone_fake
+        and not needs_grad
+        and not runtime.supports_device(device)
+    ):
+        raise ValueError(f"{op_name} requires a supported CUDA or ROCm GPU, got {device}")
+    can_triton = (device.type == "cuda") and (not needs_grad) and (not is_standalone_fake)
+    if can_triton and not is_compiling:
+        can_triton = not any(t.is_neg() or t.is_conj() for t in all_tensors)
+    return is_compiling, can_triton
 
 
 def hc_gate_mix(gate: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
@@ -56,43 +62,176 @@ def hc_gate_mix(gate: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
         fused Triton kernel on supported GPUs (eager, CUDA Graph, and ``torch.compile``),
         with GPU PyTorch fallback for autograd and non-Triton layouts.
     """
-    _validate_hc_gate_mix(gate, x)
+    validate_hc_gate_mix(gate, x)
     if x.device.type not in ("cuda", "meta"):
         raise ValueError(f"hc_gate_mix requires a supported CUDA or ROCm GPU, got {x.device}")
     out_shape = (*x.shape[:-2], x.shape[-1])
-    needs_grad = torch.is_grad_enabled() and (x.requires_grad or gate.requires_grad)
+    all_tensors = (gate, x)
+    needs_grad = torch.is_grad_enabled() and any(t.requires_grad for t in all_tensors)
     if (x.device.type == "meta" or x.numel() == 0) and not needs_grad:
         return torch.empty(out_shape, dtype=x.dtype, device=x.device)
-    is_compiling = torch.compiler.is_compiling()
-    is_standalone_fake = (not is_compiling) and (detect_fake_mode((gate, x)) is not None)
-    if (
-        x.device.type == "cuda"
-        and not is_compiling
-        and not is_standalone_fake
-        and not needs_grad
-        and not runtime.supports_device(x.device)
-    ):
-        raise ValueError(f"hc_gate_mix requires a supported CUDA or ROCm GPU, got {x.device}")
-    hidden_dim = x.shape[-1]
-    triton_ok = (
-        (x.device.type == "cuda")
-        and (not needs_grad)
-        and (not is_standalone_fake)
-        and (not isinstance(hidden_dim, torch.SymInt))
-        and (x.stride(-1) == 1)
-        and (gate.stride(-1) == 1)
+    is_compiling, can_triton = _check_runtime_mode(
+        x.device, all_tensors, op_name="hc_gate_mix", needs_grad=needs_grad
     )
-    if triton_ok and not is_compiling:
-        triton_ok = not (x.is_neg() or x.is_conj() or gate.is_neg() or gate.is_conj())
-    if triton_ok:
+    if can_triton and hc_triton.can_launch_hc_gate_mix(gate, x):
         if is_compiling:
             x = torch.resolve_neg(torch.resolve_conj(x))
             gate = torch.resolve_neg(torch.resolve_conj(gate))
-        if hc_triton.can_launch_hc_gate_mix(gate, x):
-            return hc_triton.hc_gate_mix_triton(gate, x)
+        return hc_triton.hc_gate_mix_triton(gate, x)
     return hc_gate_mix_reference(gate, x)
+
+
+def mhc_prepare(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None = None,
+    *,
+    norm_eps: float | None = None,
+    sinkhorn_iters: int | None = None,
+    sinkhorn_eps: float | None = None,
+    post_scale: float | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Compute Manifold-Constrained Hyper-Connections (mHC) routing coefficients and branch input.
+
+    Fuses flat ``RMSNorm(G * H)`` + routing projection ``[G * (G + 2), G * H]`` in a
+    single read of ``x`` (never materializing a normalized ``[..., G, H]`` copy), runs
+    register-resident ``sinkhorn_iters`` Sinkhorn-Knopp normalization on each token's
+    ``[G, G]`` residual mixing matrix, and collapses streams into the branch input
+    ``sum_g(h_pre[..., g] * x[..., g, :])``.
+
+    Models with separate per-channel ``norm_weight`` and per-head ``alpha_*`` scalars
+    should fold them into ``weight`` once at load time
+    (``W_eff = alpha_rows[:, None] * W * (norm_weight + offset)[None, :]``) and pack
+    biases as ``bias = cat([bias_pre, bias_post, bias_res.flatten()])``. Keeping the
+    folded ``weight`` in ``float32`` preserves full FP32 accuracy at tensor-core speed.
+
+    Args:
+        x: Multi-stream residual tensor ``[..., num_streams, hidden_dim]`` in
+            ``float16``, ``bfloat16``, or ``float32``.
+        weight: Routing projection weight ``[G * (G + 2), G * H]`` matching ``x.dtype``
+            or in ``float32`` with row layout ``[pre (G) | post (G) | res (G * G)]``.
+        bias: Optional packed additive logit bias ``[G * (G + 2)]`` matching ``x.dtype``
+            or in ``float32`` with the same ``[pre | post | res]`` layout.
+        norm_eps: Positive finite epsilon added inside flat RMSNorm (default ``1e-6``).
+        sinkhorn_iters: Number of alternating row/column Sinkhorn-Knopp steps
+            (``>= 1``, default ``20``).
+        sinkhorn_eps: Non-negative finite epsilon added to row/column sums (default ``1e-6``).
+        post_scale: Finite scalar multiplying ``sigmoid(post_logits)`` (default ``2.0``).
+
+    Returns:
+        ``(branch_in, h_res, h_post)`` where ``branch_in`` has shape ``[..., H]`` in
+        ``x.dtype``, ``h_res`` has shape ``[..., G, G]`` in ``float32``, and ``h_post``
+        has shape ``[..., G]`` in ``float32`` (matching :func:`mhc_combine` argument
+        order).
+    """
+    resolved_norm_eps, resolved_iters, resolved_sinkhorn_eps, resolved_post_scale = (
+        validate_mhc_prepare(
+            x,
+            weight,
+            bias,
+            norm_eps=norm_eps,
+            sinkhorn_iters=sinkhorn_iters,
+            sinkhorn_eps=sinkhorn_eps,
+            post_scale=post_scale,
+        )
+    )
+    if x.device.type not in ("cuda", "meta"):
+        raise ValueError(f"mhc_prepare requires a supported CUDA or ROCm GPU, got {x.device}")
+
+    leading = x.shape[:-2]
+    num_streams, hidden_dim = x.shape[-2], x.shape[-1]
+    all_tensors = (x, weight) if bias is None else (x, weight, bias)
+    needs_grad = torch.is_grad_enabled() and any(t.requires_grad for t in all_tensors)
+    if (x.device.type == "meta" or x.numel() == 0) and not needs_grad:
+        return (
+            torch.empty((*leading, hidden_dim), dtype=x.dtype, device=x.device),
+            torch.empty((*leading, num_streams, num_streams), dtype=torch.float32, device=x.device),
+            torch.empty((*leading, num_streams), dtype=torch.float32, device=x.device),
+        )
+    is_compiling, can_triton = _check_runtime_mode(
+        x.device, all_tensors, op_name="mhc_prepare", needs_grad=needs_grad
+    )
+    if can_triton and hc_triton.can_launch_mhc_prepare(x, weight, bias=bias):
+        if is_compiling:
+            x = torch.resolve_neg(torch.resolve_conj(x))
+            weight = torch.resolve_neg(torch.resolve_conj(weight))
+            bias = _resolve_neg_conj(bias)
+        return hc_triton.mhc_prepare_triton(
+            x,
+            weight,
+            bias=bias,
+            norm_eps=resolved_norm_eps,
+            sinkhorn_iters=resolved_iters,
+            sinkhorn_eps=resolved_sinkhorn_eps,
+            post_scale=resolved_post_scale,
+        )
+    return mhc_prepare_reference(
+        x,
+        weight,
+        bias=bias,
+        norm_eps=resolved_norm_eps,
+        sinkhorn_iters=resolved_iters,
+        sinkhorn_eps=resolved_sinkhorn_eps,
+        post_scale=resolved_post_scale,
+    )
+
+
+def mhc_combine(
+    x: torch.Tensor,
+    branch_out: torch.Tensor,
+    h_res: torch.Tensor,
+    h_post: torch.Tensor,
+    *,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Compute fused FP32-accumulated ``h_res @ x + h_post * branch_out`` over mHC streams.
+
+    Supports both out-of-place (``out=None`` or disjoint ``out``) and zero-extra-VRAM
+    in-place (``out=x``) stream updates.
+
+    Args:
+        x: Multi-stream residual tensor ``[..., num_streams, hidden_dim]`` in
+            ``float16``, ``bfloat16``, or ``float32``.
+        branch_out: Sublayer output tensor ``[..., hidden_dim]`` matching ``x.dtype``
+            or ``float32``.
+        h_res: Per-token stream mixing matrix ``[..., num_streams, num_streams]`` in
+            ``float32`` or ``x.dtype``.
+        h_post: Per-token write-back weights ``[..., num_streams]`` in ``float32``
+            or ``x.dtype``.
+        out: Optional caller-owned destination tensor ``[..., num_streams, hidden_dim]``
+            in ``x.dtype``. Must be non-overlapping internally, disjoint from
+            ``branch_out``, ``h_res``, and ``h_post``, and either disjoint from ``x``
+            or an identical full alias of ``x``. Eager calls validate these aliasing
+            and mutability constraints up front; under ``torch.compile``, callers must
+            uphold them as preconditions (matching :func:`rms_norm`).
+
+    Returns:
+        Updated multi-stream tensor ``[..., num_streams, hidden_dim]`` in ``x.dtype``
+        (``out`` when provided).
+    """
+    validate_mhc_combine(x, branch_out, h_res, h_post, out=out)
+    if x.device.type not in ("cuda", "meta"):
+        raise ValueError(f"mhc_combine requires a supported CUDA or ROCm GPU, got {x.device}")
+
+    all_tensors = tuple(t for t in (x, branch_out, h_res, h_post, out) if t is not None)
+    needs_grad = torch.is_grad_enabled() and any(t.requires_grad for t in all_tensors)
+    if (x.device.type == "meta" or x.numel() == 0) and not needs_grad:
+        return torch.empty(x.shape, dtype=x.dtype, device=x.device) if out is None else out
+    is_compiling, can_triton = _check_runtime_mode(
+        x.device, all_tensors, op_name="mhc_combine", needs_grad=needs_grad
+    )
+    if can_triton and hc_triton.can_launch_mhc_combine(x, branch_out, h_res, h_post, out=out):
+        if is_compiling:
+            x = torch.resolve_neg(torch.resolve_conj(x))
+            branch_out = torch.resolve_neg(torch.resolve_conj(branch_out))
+            h_res = torch.resolve_neg(torch.resolve_conj(h_res))
+            h_post = torch.resolve_neg(torch.resolve_conj(h_post))
+        return hc_triton.mhc_combine_triton(x, branch_out, h_res, h_post, out=out)
+    return mhc_combine_reference(x, branch_out, h_res, h_post, out=out)
 
 
 __all__ = [
     "hc_gate_mix",
+    "mhc_combine",
+    "mhc_prepare",
 ]

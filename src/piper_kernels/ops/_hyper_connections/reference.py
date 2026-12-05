@@ -39,6 +39,72 @@ def hc_gate_mix_reference(
         return mixed.to(x.dtype)
 
 
+def mhc_prepare_reference(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None = None,
+    *,
+    norm_eps: float = 1e-6,
+    sinkhorn_iters: int = 20,
+    sinkhorn_eps: float = 1e-6,
+    post_scale: float = 2.0,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Portable FP32 reference for Manifold-Constrained Hyper-Connections preparation."""
+    with _autocast_disabled(x.device):
+        leading = x.shape[:-2]
+        num_streams, hidden_dim = x.shape[-2], x.shape[-1]
+        flat_dim = num_streams * hidden_dim
+
+        x_f32 = x.to(torch.float32)
+        x_flat = x_f32.reshape(*leading, flat_dim)
+        rms = torch.rsqrt(x_flat.square().mean(dim=-1, keepdim=True) + norm_eps)
+        phi = torch.matmul(x_flat * rms, weight.to(torch.float32).transpose(-1, -2))
+        if bias is not None:
+            phi = phi + bias.to(torch.float32)
+
+        h_pre = torch.sigmoid(phi[..., :num_streams])
+        h_post = post_scale * torch.sigmoid(phi[..., num_streams : 2 * num_streams])
+        res_logits = phi[..., 2 * num_streams :].reshape(*leading, num_streams, num_streams)
+
+        if x.numel() == 0:
+            layer_in = (h_pre.unsqueeze(-1) * x_f32).sum(dim=-2).to(x.dtype)
+            return layer_in, res_logits, h_post
+
+        mat_max = res_logits.amax(dim=(-2, -1), keepdim=True)
+        m = torch.exp(res_logits - mat_max)
+        for _ in range(sinkhorn_iters):
+            m = m / (m.sum(dim=-1, keepdim=True) + sinkhorn_eps)
+            m = m / (m.sum(dim=-2, keepdim=True) + sinkhorn_eps)
+
+        layer_in = (h_pre.unsqueeze(-1) * x_f32).sum(dim=-2).to(x.dtype)
+        return layer_in, m, h_post
+
+
+def mhc_combine_reference(
+    x: torch.Tensor,
+    branch_out: torch.Tensor,
+    h_res: torch.Tensor,
+    h_post: torch.Tensor,
+    *,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Portable FP32 reference for ``h_res @ x + h_post * branch_out``."""
+    with _autocast_disabled(x.device):
+        x_f32 = x.to(torch.float32)
+        br_f32 = branch_out.to(torch.float32)
+        hr_f32 = h_res.to(torch.float32)
+        hp_f32 = h_post.to(torch.float32)
+        mixed = (torch.matmul(hr_f32, x_f32) + hp_f32.unsqueeze(-1) * br_f32.unsqueeze(-2)).to(
+            x.dtype
+        )
+        if out is not None:
+            out.copy_(mixed)
+            return out
+        return mixed
+
+
 __all__ = [
     "hc_gate_mix_reference",
+    "mhc_combine_reference",
+    "mhc_prepare_reference",
 ]

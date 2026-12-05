@@ -6,7 +6,7 @@ from piper_kernels._rms_norm import NormGateType, ResidualScaleMode, rms_norm
 
 from ._conv3d._ops import SpatialPaddingMode, conv3d
 from ._ffn._ops import ffn
-from ._hyper_connections._ops import hc_gate_mix
+from ._hyper_connections._ops import hc_gate_mix, mhc_combine, mhc_prepare
 from ._linear._ops import (
     LinearProjectionSpec,
     PreparedInput,
@@ -40,6 +40,8 @@ __all__ = [
     "hc_gate_mix",
     "linear_prepared",
     "linear_projections",
+    "mhc_combine",
+    "mhc_prepare",
     "moe_ffn",
     "moe_router",
     "prepare_input",

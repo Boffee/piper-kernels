@@ -1,0 +1,281 @@
+"""Pure-Python metadata, shape, scalar, and aliasing validation for Hyper-Connections ops."""
+
+from __future__ import annotations
+
+import torch
+from torch._subclasses.fake_tensor import FakeTensor
+
+from piper_kernels._validation import (
+    check_tensor_mutability,
+    reject_autograd,
+    require_strided,
+    tensors_may_overlap,
+    validate_finite_float,
+    validate_nonnegative_int,
+    validate_positive_finite_float,
+)
+
+SUPPORTED_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
+
+
+def _require_positive_dim(dim: int | torch.SymInt, *, name: str, op: str) -> None:
+    if isinstance(dim, torch.SymInt):
+        torch._check(dim >= 1, lambda: f"{op} requires {name} >= 1")
+    elif dim < 1:
+        raise ValueError(f"{op} requires {name} >= 1, got {dim}")
+
+
+def _validate_stream_tensor(
+    x: torch.Tensor, *, op: str
+) -> tuple[int | torch.SymInt, int | torch.SymInt]:
+    require_strided(x, name="x", allow_neg_conj=True)
+    if x.ndim < 2:
+        raise ValueError(
+            f"x must have shape [..., num_streams, hidden_dim] with ndim >= 2, got {tuple(x.shape)}"
+        )
+    if x.dtype not in SUPPORTED_DTYPES:
+        raise ValueError(f"x dtype must be float16, bfloat16, or float32, got {x.dtype}")
+    num_streams, hidden_dim = x.shape[-2], x.shape[-1]
+    _require_positive_dim(num_streams, name="num_streams", op=op)
+    _require_positive_dim(hidden_dim, name="hidden_dim", op=op)
+    return num_streams, hidden_dim
+
+
+def _validate_matching_tensor(
+    tensor: torch.Tensor | None,
+    *,
+    name: str,
+    device: torch.device,
+    dtype: torch.dtype,
+    valid_shapes: tuple[tuple[int | torch.SymInt, ...], ...],
+) -> None:
+    if tensor is None:
+        return
+    require_strided(tensor, name=name, allow_neg_conj=True)
+    if tensor.device != device:
+        raise ValueError(f"{name} must be on {device}, got {tensor.device}")
+    if tensor.dtype not in (dtype, torch.float32):
+        raise ValueError(f"{name} dtype must match x ({dtype}) or float32, got {tensor.dtype}")
+    if tuple(tensor.shape) not in valid_shapes:
+        expected = " or ".join(str(s) for s in valid_shapes)
+        raise ValueError(f"{name} shape {tuple(tensor.shape)} must match {expected}")
+
+
+def _has_internal_stride_overlap(tensor: torch.Tensor) -> bool:
+    if (
+        torch.compiler.is_compiling()
+        or tensor.device.type == "meta"
+        or isinstance(tensor, FakeTensor)
+        or tensor.numel() <= 1
+    ):
+        return False
+    if any(isinstance(s, torch.SymInt) for s in tensor.shape) or any(
+        isinstance(st, torch.SymInt) for st in tensor.stride()
+    ):
+        return False
+    dims = [(int(st), int(s)) for s, st in zip(tensor.shape, tensor.stride(), strict=True) if s > 1]
+    if any(st <= 0 for st, _ in dims):
+        return True
+    dims.sort(key=lambda item: item[0])
+    max_reach = 0
+    for st, size in dims:
+        if st <= max_reach:
+            return True
+        max_reach += (size - 1) * st
+    return False
+
+
+def _is_identical_view(a: torch.Tensor, b: torch.Tensor) -> bool:
+    if a is b:
+        return True
+    if (
+        torch.compiler.is_compiling()
+        or a.device.type == "meta"
+        or isinstance(a, FakeTensor)
+        or isinstance(b, FakeTensor)
+    ):
+        return False
+    if a.device != b.device or a.dtype is not b.dtype or tuple(a.shape) != tuple(b.shape):
+        return False
+    if any(
+        sa != sb for dim, sa, sb in zip(a.shape, a.stride(), b.stride(), strict=True) if dim > 1
+    ):
+        return False
+    return bool(
+        a.untyped_storage().data_ptr() == b.untyped_storage().data_ptr()
+        and a.storage_offset() == b.storage_offset()
+    )
+
+
+def validate_hc_gate_mix(gate: torch.Tensor, x: torch.Tensor) -> None:
+    """Validate metadata for :func:`hc_gate_mix`."""
+    require_strided(x, name="x", allow_neg_conj=True)
+    require_strided(gate, name="gate", allow_neg_conj=True)
+    if x.ndim < 2:
+        raise ValueError(
+            f"x must have shape [..., num_groups, hidden_dim] with ndim >= 2, got {tuple(x.shape)}"
+        )
+    if x.dtype not in SUPPORTED_DTYPES:
+        raise ValueError(f"x dtype must be float16, bfloat16, or float32, got {x.dtype}")
+    num_groups, hidden_dim = x.shape[-2], x.shape[-1]
+    if isinstance(num_groups, torch.SymInt):
+        torch._check(num_groups >= 1, lambda: "hc_gate_mix requires num_groups >= 1")
+    elif num_groups < 1:
+        raise ValueError(f"hc_gate_mix requires num_groups >= 1, got {num_groups}")
+    if gate.device != x.device:
+        raise ValueError(f"gate must be on {x.device}, got {gate.device}")
+    if gate.dtype not in (x.dtype, torch.float32):
+        raise ValueError(f"gate dtype must match x ({x.dtype}) or float32, got {gate.dtype}")
+    flat_shape = (*x.shape[:-2], num_groups * hidden_dim)
+    if tuple(gate.shape) not in (tuple(x.shape), flat_shape):
+        raise ValueError(
+            f"gate shape {tuple(gate.shape)} must match x shape {tuple(x.shape)} "
+            f"or flattened shape {flat_shape}"
+        )
+
+
+def validate_mhc_prepare(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None,
+    *,
+    norm_eps: float | None,
+    sinkhorn_iters: int | None,
+    sinkhorn_eps: float | None,
+    post_scale: float | None,
+) -> tuple[float, int, float, float]:
+    """Validate metadata for :func:`mhc_prepare` and return resolved scalar parameters."""
+    num_streams, hidden_dim = _validate_stream_tensor(x, op="mhc_prepare")
+    device = x.device
+    dtype = x.dtype
+    flat_dim = num_streams * hidden_dim
+    out_dim = num_streams * (num_streams + 2)
+
+    _validate_matching_tensor(
+        weight,
+        name="weight",
+        device=device,
+        dtype=dtype,
+        valid_shapes=((out_dim, flat_dim),),
+    )
+    _validate_matching_tensor(
+        bias,
+        name="bias",
+        device=device,
+        dtype=dtype,
+        valid_shapes=((out_dim,),),
+    )
+
+    resolved_norm_eps = (
+        1e-6
+        if norm_eps is None
+        else validate_positive_finite_float(
+            norm_eps, "mhc_prepare norm_eps must be finite and positive"
+        )
+    )
+    if sinkhorn_iters is None:
+        resolved_iters = 20
+    else:
+        resolved_iters = validate_nonnegative_int(
+            sinkhorn_iters, "mhc_prepare sinkhorn_iters must be an integer >= 1"
+        )
+        if torch.compiler.is_compiling() or isinstance(resolved_iters, torch.SymInt):
+            torch._check(resolved_iters >= 1, lambda: "mhc_prepare sinkhorn_iters must be >= 1")
+        elif resolved_iters < 1:
+            raise ValueError(f"mhc_prepare sinkhorn_iters must be >= 1, got {resolved_iters}")
+    if sinkhorn_eps is None:
+        resolved_sinkhorn_eps = 1e-6
+    else:
+        resolved_sinkhorn_eps = validate_finite_float(
+            sinkhorn_eps, "mhc_prepare sinkhorn_eps must be finite and non-negative"
+        )
+        if torch.compiler.is_compiling() or isinstance(resolved_sinkhorn_eps, torch.SymFloat):
+            torch._check(
+                resolved_sinkhorn_eps >= 0.0,
+                lambda: "mhc_prepare sinkhorn_eps must be non-negative",
+            )
+        elif resolved_sinkhorn_eps < 0.0:
+            raise ValueError(
+                f"mhc_prepare sinkhorn_eps must be non-negative, got {resolved_sinkhorn_eps}"
+            )
+    resolved_post_scale = (
+        2.0
+        if post_scale is None
+        else validate_finite_float(post_scale, "mhc_prepare post_scale must be a finite float")
+    )
+    return resolved_norm_eps, resolved_iters, resolved_sinkhorn_eps, resolved_post_scale
+
+
+def _validate_mhc_combine_out(
+    out: torch.Tensor,
+    *,
+    x: torch.Tensor,
+    branch_out: torch.Tensor,
+    h_res: torch.Tensor,
+    h_post: torch.Tensor,
+) -> None:
+    require_strided(out, name="out")
+    if out.device != x.device:
+        raise ValueError(f"out must be on {x.device}, got {out.device}")
+    if out.dtype is not x.dtype:
+        raise ValueError(f"out dtype must match x ({x.dtype}), got {out.dtype}")
+    if tuple(out.shape) != tuple(x.shape):
+        raise ValueError(f"out shape {tuple(out.shape)} must match x shape {tuple(x.shape)}")
+    reject_autograd(x, branch_out, h_res, h_post, out, operator="mhc_combine with out=")
+    if torch.compiler.is_compiling():
+        return
+    check_tensor_mutability(out, name="out")
+    if _has_internal_stride_overlap(out):
+        raise ValueError("out must not use broadcast, negative, or internally overlapping strides")
+    for other_name, other in (("branch_out", branch_out), ("h_res", h_res), ("h_post", h_post)):
+        if tensors_may_overlap(out, other):
+            raise ValueError(f"out must not alias or overlap {other_name}")
+    if tensors_may_overlap(out, x) and not _is_identical_view(out, x):
+        raise ValueError("out must be disjoint from x or an identical full alias of x")
+
+
+def validate_mhc_combine(
+    x: torch.Tensor,
+    branch_out: torch.Tensor,
+    h_res: torch.Tensor,
+    h_post: torch.Tensor,
+    *,
+    out: torch.Tensor | None,
+) -> None:
+    """Validate metadata, mutability, and aliasing for :func:`mhc_combine`."""
+    num_streams, hidden_dim = _validate_stream_tensor(x, op="mhc_combine")
+    leading = x.shape[:-2]
+    device = x.device
+    dtype = x.dtype
+
+    _validate_matching_tensor(
+        branch_out,
+        name="branch_out",
+        device=device,
+        dtype=dtype,
+        valid_shapes=((*leading, hidden_dim),),
+    )
+    _validate_matching_tensor(
+        h_res,
+        name="h_res",
+        device=device,
+        dtype=dtype,
+        valid_shapes=((*leading, num_streams, num_streams),),
+    )
+    _validate_matching_tensor(
+        h_post,
+        name="h_post",
+        device=device,
+        dtype=dtype,
+        valid_shapes=((*leading, num_streams),),
+    )
+    if out is not None:
+        _validate_mhc_combine_out(out, x=x, branch_out=branch_out, h_res=h_res, h_post=h_post)
+
+
+__all__ = [
+    "SUPPORTED_DTYPES",
+    "validate_hc_gate_mix",
+    "validate_mhc_combine",
+    "validate_mhc_prepare",
+]
