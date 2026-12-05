@@ -262,7 +262,7 @@ def moe_ffn(  # noqa: PLR0913 - mirrors piper_kernels.ops.ffn activation & routi
     (``[num_slots, H, I]``) may be plain FP16/BF16/FP32 tensors, 3-D
     :class:`~piper_kernels.weights.ConvRotInt8Tensor` weights, or 3-D
     :class:`~piper_kernels.weights.ConvRotTrellisTensor` weights (including
-    zero-copy 1-DMA byte-slab views built via ``from_slab``).
+    zero-copy byte-slab or paged-arena views built via ``from_storage``).
     """
     if not isinstance(accumulate, bool):
         raise TypeError("MoE accumulate must be a bool")

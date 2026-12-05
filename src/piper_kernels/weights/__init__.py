@@ -22,12 +22,11 @@ from ._metadata import (
     encode_weight_metadata,
     resolve_weight_format,
 )
-from ._sharding import ByteRange, shard_quantized_weight, trellis_row_shard_byte_range
+from ._sharding import shard_quantized_weight
 
 __all__ = [
     "SUPPORTED_GROUP_SIZES",
     "SUPPORTED_WEIGHT_FORMATS",
-    "ByteRange",
     "ColSlicePlan",
     "ConvRotInt8Tensor",
     "ConvRotTrellisTensor",
@@ -43,5 +42,4 @@ __all__ = [
     "resolve_weight_format",
     "shard_quantized_weight",
     "trellis",
-    "trellis_row_shard_byte_range",
 ]

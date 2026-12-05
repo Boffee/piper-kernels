@@ -176,7 +176,7 @@ plain floating-point `torch.Tensor` (FP16/BF16/FP32), 3-D `ConvRotInt8Tensor`, o
 `row_offsets`, or plain dense weights) may be either contiguous or an outer-strided slab view with
 contiguous inner dimensions and `stride(0) >= inner_numel` (such as per-field slices over an
 interleaved `[num_slots, record_stride]` 1-DMA offload pool), wrapped zero-copy with
-`from_quantized`, `from_storage`, or `QuantizedWeight.from_slab`.
+`from_quantized` or `from_storage`.
 
 Plain 3-D floating-point weights (`torch.Tensor` with FP16, BF16, or FP32 dtype and arbitrary
 positive `hidden_size` / `intermediate_size`) execute on NVIDIA SM8x/SM12x or AMD RDNA4
@@ -186,23 +186,21 @@ CPU or unsupported GPUs before mutating `out`, while still supporting CPU stagin
 `meta` tracing).
 
 3-D `ConvRotInt8Tensor` weights use `int8` `[num_slots, out, in]` `qdata`, `float32` per-row
-`scale` (`[num_slots, out, 1]`, with `[num_slots, out]` also accepted by `from_quantized` and
-`from_slab`), `group_size` in `{16, 64, 256}`, and widths up to `131_071` so INT32 accumulators
+`scale` (`[num_slots, out, 1]`, with `[num_slots, out]` also accepted by `from_quantized`),
+`group_size` in `{16, 64, 256}`, and widths up to `131_071` so INT32 accumulators
 never wrap; execution requires NVIDIA SM8x/SM12x or AMD RDNA4 (`gfx1200`/`gfx1201`) (raising
 `ValueError` on CPU or unsupported GPUs).
 
 3-D `ConvRotTrellisTensor` weights store `uint8` fixed-point block scales (`m_b = code & 63`)
 `[num_slots, out, in / block_size]`, `float32` per-row scales (`[num_slots, out, 1]`, with
-`[num_slots, out]` also accepted by `from_quantized` and `from_slab`), `int32` per-slot row offsets
+`[num_slots, out]` also accepted by `from_quantized`), `int32` per-slot row offsets
 `[num_slots, out + 1]`, `int64` per-slot byte offsets `slot_offsets` `[num_slots]`, `group_size` in
 `{16, 64, 256}`, widths divisible by `block_size` (power of two in `{16, 32, 64, 128, 256}`) and at
 most `131_071`, and a single guard-free 4-byte-aligned 1-D variable-row bitstream buffer per
 projection: `uint8 [total_bytes]` (`total_bytes % 4 == 0`, with 4-byte-aligned `storage_offset` and
-`data_ptr`). Both tightly packed resident mixed-rate pools (`slot_offsets = cumsum(expert_bytes)`)
-and 1-DMA fixed-stride CPU↔GPU swap slabs (`ConvRotTrellisTensor.from_slab(slab, field_offsets,
-slot_shapes, metadata)`, which constructs `bitstreams = slab.reshape(-1)`, outer-strided
-`block_scales`/`scale`/`row_offsets` views, and static `slot_offsets = arange(num_slots) *
-record_stride + field_offsets["bitstreams"]`) wrap zero-copy through this single layout.
+`data_ptr`). Tightly packed resident mixed-rate pools (`slot_offsets = cumsum(expert_bytes)`),
+1-DMA fixed-stride swap slabs (`bitstreams = slab.reshape(-1)`), and paged size-class byte arenas
+with live mutable `slot_offsets` all wrap zero-copy through `from_storage(...)`.
 
 Caller preconditions (not checked via host readbacks when wrapping or dispatching; validate
 untrusted checkpoints once on CPU with `weight.validate_cpu_slots(...)`): all 256 `block_scales`
@@ -550,22 +548,14 @@ packed storage across `ConvRotInt8Tensor` and `ConvRotTrellisTensor` (repacking
 `dim=1` bitstreams without dequantizing):
 
 ```python
-from piper_kernels.weights import (
-    shard_quantized_weight,
-    trellis_row_shard_byte_range,
-)
+from piper_kernels.weights import shard_quantized_weight
 
 row_shard = shard_quantized_weight(int8_weight, dim=0, start=0, length=64)
-byte_span = trellis_row_shard_byte_range(
-    row_offsets, blocks_per_row=in_features // block_size, start=0, length=64
-)
 ```
 
-`dim=0` splits output rows at any nonempty interval (`trellis_row_shard_byte_range`
-returns `ByteRange(offset, length)` inside 1-D variable-row `bitstreams` from
-`row_offsets` alone, enabling zero-materialization Direct I/O `Shard(0)` reads; pass
-`block_size` to also validate 2–6 bpw width bounds). `dim=1` aligns both `start`
-and `length` to ConvRot groups and Trellis `block_size`.
+`dim=0` splits output rows at any nonempty interval (for zero-materialization Direct I/O row or
+column reads from disk, use `weight.row_slice_plan(...)` / `weight.col_slice_plan(...)` below).
+`dim=1` aligns both `start` and `length` to ConvRot groups and Trellis `block_size`.
 `ConvRotTrellisTensor` sharding requires materialized `row_offsets` (not `device="meta"`).
 Direct narrow/slice views are unsupported. Distributed sharding,
 collectives, and multi-device orchestration live outside `piper_kernels`.
@@ -585,19 +575,21 @@ row/column-slicing, and transcoding boundary (exporting `QuantizedWeight`,
   `torch.Tensor` buffers alongside a dictionary of plain non-tensor metadata (no tensor references
   or transpose state).
 - `type(weight).from_storage(gpu_tensors, metadata)` reconstructs the concrete
-  quantized weight zero-copy around caller-owned buffers while enforcing boundary
-  metadata and layout preconditions.
-- `cls.from_slab(slab, field_offsets, slot_shapes, metadata)` wraps a contiguous 2-D
-  `uint8 [num_slots, record_stride]` offload byte slab zero-copy as a 3-D stacked
-  `[num_slots, out, in]` weight, painting outer-strided per-field views and any format-specific
-  static indexing tensors (such as `ConvRotTrellisTensor` `slot_offsets`) internally.
+  quantized weight zero-copy around caller-owned buffers (including outer-strided 3-D byte-slab
+  views and shared 1-D variable-byte arenas with live mutable `slot_offsets`) while enforcing
+  boundary metadata, alignment, and layout preconditions. Formats with variable-byte 3-D payloads
+  declare `cls.variable_storage_slots` as `(payload_slot, offset_slot)` pairs (e.g.
+  `ConvRotTrellisTensor`: `(("bitstreams", "slot_offsets"),)`; `ConvRotInt8Tensor`: `()`), so
+  offload pools can pack variable payloads into a byte arena and mutate offsets in place without
+  re-wrapping or CUDA/HIP Graph recapture.
 - `encode_weight_metadata(weight)` and `decode_weight_metadata(leaf)` round-trip a single weight's
   format (`cls.format_id` in `SUPPORTED_WEIGHT_FORMATS`, resolved via `resolve_weight_format`) and
   attributes between plain JSON-serializable dicts (e.g.
   `{"format": "convrot_int8", "group_size": 64, "dtype": "bfloat16"}`) and hashable
   `WeightMetadataSpec` objects whose `.weight_type`, `.metadata`, `.required_slots`,
-  `.optional_slots`, and `.cpu_validated_slots` plug directly into `from_storage`, `from_slab`,
-  and `validate_cpu_slots` (checkpoint envelope layout and key naming stay in the caller/loader).
+  `.optional_slots`, `.cpu_validated_slots`, and `.variable_storage_slots` plug directly into
+  `from_storage` and `validate_cpu_slots` (checkpoint envelope layout and key naming stay in the
+  caller/loader).
 - `weight.capabilities` returns a meta-safe `WeightCapabilities` reporting layout-exact
   `direct_execution`, `addmm_update`, `add_update`, and `column_sharding`.
 - `weight.cpu_validated_slots` and `weight.validate_cpu_slots(cpu_slots)` validate

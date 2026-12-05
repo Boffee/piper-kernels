@@ -3,14 +3,12 @@
 from __future__ import annotations
 
 import functools
-import math
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, NamedTuple, Self, cast
 
 import torch
-from torch._guards import detect_fake_mode
 from torch._subclasses.fake_tensor import FakeTensor
 from torch.utils._python_dispatch import return_and_correct_aliasing
 
@@ -115,175 +113,6 @@ def is_slot_contiguous(tensor: torch.Tensor) -> bool:
     if tensor.shape[0] > 1:
         return bool(tensor.stride(0) >= expected)
     return bool(tensor.stride(0) >= 0)
-
-
-def validate_slab_tensor(slab: object, *, cls_name: str) -> tuple[int, int]:
-    """Validate a raw 2-D ``uint8[num_slots, record_stride]`` offload byte slab."""
-    if not isinstance(slab, torch.Tensor) or isinstance(slab, QuantizedWeight):
-        raise TypeError(f"{cls_name} from_slab slab must be a plain torch.Tensor")
-    if slab.layout is not torch.strided:
-        raise ValueError(f"{cls_name} from_slab slab must use strided layout")
-    if slab.dtype is not torch.uint8 or slab.ndim != 2:
-        raise ValueError(
-            f"{cls_name} from_slab slab must be a 2-D uint8 tensor [num_slots, record_stride], "
-            f"got {slab.dtype} {tuple(slab.shape)}"
-        )
-    if not slab.is_contiguous():
-        raise ValueError(f"{cls_name} from_slab slab must be contiguous")
-    if not torch.compiler.is_compiling() and (slab.is_neg() or slab.is_conj()):
-        raise ValueError(f"{cls_name} from_slab slab must not use negated or conjugated views")
-    return int(slab.shape[0]), int(slab.shape[1])
-
-
-def _parse_slab_offsets(
-    cls_name: str,
-    field_offsets: object,
-    required_fields: Sequence[str],
-) -> dict[str, int]:
-    if not isinstance(field_offsets, Mapping):
-        raise TypeError(f"{cls_name} from_slab field_offsets must be a mapping")
-    required_set = set(required_fields)
-    missing = [name for name in required_fields if name not in field_offsets]
-    if missing:
-        raise ValueError(f"{cls_name} from_slab missing field_offsets: {missing}")
-    extra = sorted(set(field_offsets) - required_set)
-    if extra:
-        raise ValueError(f"{cls_name} from_slab received unexpected field_offsets: {extra}")
-    parsed: dict[str, int] = {}
-    for name in required_fields:
-        raw_offset = field_offsets[name]
-        if type(raw_offset) is not int:
-            raise TypeError(
-                f"{cls_name} from_slab field_offsets[{name!r}] must be an integer, "
-                f"got {type(raw_offset).__name__}"
-            )
-        if raw_offset < 0:
-            raise ValueError(
-                f"{cls_name} from_slab field_offsets[{name!r}] must be non-negative, "
-                f"got {raw_offset}"
-            )
-        parsed[name] = raw_offset
-    return parsed
-
-
-def _parse_slab_shapes(
-    cls_name: str,
-    slot_shapes: object,
-    required_fields: Sequence[str],
-    optional_shape_fields: Sequence[str],
-) -> dict[str, tuple[int, ...]]:
-    if not isinstance(slot_shapes, Mapping):
-        raise TypeError(f"{cls_name} from_slab slot_shapes must be a mapping")
-    required_set = set(required_fields)
-    optional_shapes = set(optional_shape_fields)
-    missing = [
-        name for name in required_fields if name not in optional_shapes and name not in slot_shapes
-    ]
-    if missing:
-        raise ValueError(f"{cls_name} from_slab missing slot_shapes: {missing}")
-    extra = sorted(set(slot_shapes) - required_set)
-    if extra:
-        raise ValueError(f"{cls_name} from_slab received unexpected slot_shapes: {extra}")
-    parsed: dict[str, tuple[int, ...]] = {}
-    for name, raw_shape in slot_shapes.items():
-        if isinstance(raw_shape, (str, bytes)) or not isinstance(raw_shape, Sequence):
-            raise TypeError(
-                f"{cls_name} from_slab slot_shapes[{name!r}] must be a sequence of integers"
-            )
-        dims: list[int] = []
-        for dim in raw_shape:
-            if type(dim) is not int:
-                raise TypeError(
-                    f"{cls_name} from_slab slot_shapes[{name!r}] dims must be integers, "
-                    f"got {type(dim).__name__}"
-                )
-            if dim < 0:
-                raise ValueError(
-                    f"{cls_name} from_slab slot_shapes[{name!r}] dims must be non-negative, "
-                    f"got {tuple(raw_shape)}"
-                )
-            dims.append(dim)
-        parsed[name] = tuple(dims)
-    return parsed
-
-
-def validate_slab_mappings(
-    cls_name: str,
-    field_offsets: object,
-    slot_shapes: object,
-    *,
-    required_fields: Sequence[str],
-    optional_shape_fields: Sequence[str] = (),
-) -> tuple[dict[str, int], dict[str, tuple[int, ...]]]:
-    """Validate ``field_offsets`` and ``slot_shapes`` for :meth:`QuantizedWeight.from_slab`."""
-    return (
-        _parse_slab_offsets(cls_name, field_offsets, required_fields),
-        _parse_slab_shapes(cls_name, slot_shapes, required_fields, optional_shape_fields),
-    )
-
-
-def slab_strided_view(
-    slab: torch.Tensor,
-    *,
-    name: str,
-    byte_offset: int,
-    dtype: torch.dtype,
-    slot_shape: tuple[int, ...],
-    cls_name: str,
-) -> torch.Tensor:
-    """Paint a zero-copy outer-strided ``[num_slots, *slot_shape]`` native view onto ``slab``."""
-    num_slots, record_stride = int(slab.shape[0]), int(slab.shape[1])
-    elem_bytes = dtype.itemsize
-    slot_elems = math.prod(slot_shape)
-    slot_nbytes = slot_elems * elem_bytes
-    if byte_offset + slot_nbytes > record_stride:
-        raise ValueError(
-            f"{cls_name} from_slab field {name!r} ({byte_offset} + {slot_nbytes} bytes) "
-            f"exceeds record_stride {record_stride}"
-        )
-    if byte_offset % elem_bytes != 0:
-        raise ValueError(
-            f"{cls_name} from_slab field {name!r} offset {byte_offset} must be aligned to "
-            f"{elem_bytes} bytes for {dtype}"
-        )
-    if record_stride % elem_bytes != 0:
-        raise ValueError(
-            f"{cls_name} from_slab record_stride {record_stride} must be aligned to "
-            f"{elem_bytes} bytes for {dtype}"
-        )
-    if slab.storage_offset() % elem_bytes != 0:
-        raise ValueError(
-            f"{cls_name} from_slab slab storage offset {slab.storage_offset()} must be aligned "
-            f"to {elem_bytes} bytes for {dtype}"
-        )
-    if (
-        slab.device.type != "meta"
-        and not torch.compiler.is_compiling()
-        and not isinstance(slab, FakeTensor)
-        and detect_fake_mode() is None
-        and slab.numel() > 0
-        and slab.data_ptr() % elem_bytes != 0
-    ):
-        raise ValueError(
-            f"{cls_name} from_slab slab data pointer {slab.data_ptr()} must be aligned to "
-            f"{elem_bytes} bytes for {dtype}"
-        )
-    inner_strides: list[int] = [1] * len(slot_shape)
-    running = 1
-    for idx in range(len(slot_shape) - 1, -1, -1):
-        inner_strides[idx] = running
-        running *= slot_shape[idx]
-    outer_stride = record_stride // elem_bytes
-    flat_typed = slab.reshape(-1).view(dtype)
-    base_offset = flat_typed.storage_offset()
-    elem_offset = (
-        base_offset + (byte_offset // elem_bytes)
-        if num_slots > 0 and slot_elems > 0
-        else base_offset
-    )
-    return flat_typed.as_strided(
-        (num_slots, *slot_shape), (outer_stride, *inner_strides), elem_offset
-    )
 
 
 def validate_cpu_slot_mapping(
@@ -675,11 +504,12 @@ def _pin_memory_dispatch(
 class QuantizedWeight(torch.Tensor):
     """Base tensor subclass for Piper quantized weights and zero-copy storage transport."""
 
-    tensor_data_names: ClassVar[list[str]]
-    tensor_attribute_names: ClassVar[list[str]]
-    optional_tensor_data_names: ClassVar[list[str]] = []
-    optional_tensor_attribute_names: ClassVar[list[str]] = []
+    tensor_data_names: ClassVar[tuple[str, ...]]
+    tensor_attribute_names: ClassVar[tuple[str, ...]]
+    optional_tensor_data_names: ClassVar[tuple[str, ...]] = ()
+    optional_tensor_attribute_names: ClassVar[tuple[str, ...]] = ()
     cpu_validated_slots: ClassVar[tuple[str, ...]] = ()
+    variable_storage_slots: ClassVar[tuple[tuple[str, str], ...]] = ()
     format_id: ClassVar[str] = ""
 
     _format_name: ClassVar[str]
@@ -1036,18 +866,6 @@ class QuantizedWeight(torch.Tensor):
             **optional_attrs,
         )
 
-    @classmethod
-    def from_slab(
-        cls,
-        slab: torch.Tensor,
-        field_offsets: Mapping[str, int],
-        slot_shapes: Mapping[str, Sequence[int]],
-        metadata: Mapping[str, Any],
-    ) -> Self:
-        """Wrap a contiguous 2-D ``uint8[num_slots, record_stride]`` byte slab zero-copy."""
-        del slab, field_offsets, slot_shapes, metadata
-        raise NotImplementedError(f"{cls.__name__} does not implement slab wrapping")
-
     def _validate_memory_format(self, memory_format: object) -> None:
         if memory_format not in (None, torch.preserve_format):
             require_untransposed(self, "to with a different memory format")
@@ -1155,14 +973,11 @@ __all__ = [
     "WeightCapabilities",
     "is_slot_contiguous",
     "require_untransposed",
-    "slab_strided_view",
     "strided_2d_slot_span",
     "unsupported_operation_dispatch",
     "validate_col_slice_bounds",
     "validate_cpu_slot_mapping",
     "validate_empty_active_args",
     "validate_row_slice_bounds",
-    "validate_slab_mappings",
-    "validate_slab_tensor",
     "validate_transcode_target_type",
 ]

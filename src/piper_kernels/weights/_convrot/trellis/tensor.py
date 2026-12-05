@@ -2,8 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
-from contextlib import nullcontext
+from collections.abc import Callable, Mapping
 from typing import Any, ClassVar, Self, cast
 
 import torch
@@ -29,15 +28,12 @@ from piper_kernels.weights._dispatch import (
     WeightCapabilities,
     is_slot_contiguous,
     require_untransposed,
-    slab_strided_view,
     strided_2d_slot_span,
     unsupported_operation_dispatch,
     validate_col_slice_bounds,
     validate_cpu_slot_mapping,
     validate_empty_active_args,
     validate_row_slice_bounds,
-    validate_slab_mappings,
-    validate_slab_tensor,
     validate_transcode_target_type,
 )
 from piper_kernels.weights._matmul import register_matrix_ops
@@ -380,25 +376,29 @@ class ConvRotTrellisTensor(QuantizedWeight):  # pyright: ignore[reportIncompatib
     required ``slot_offsets`` (int64 ``[num_slots]``) for 3-D stacked weights.
 
     For 3-D weights, per-slot tensors accept an arbitrary non-overlapping outer
-    ``stride(0)`` so interleaved 1-DMA byte slabs wrap zero-copy via :meth:`from_slab`
-    or :meth:`from_storage`. Wrapping and inference never issue host readbacks or
-    synchronizations; validate untrusted ``row_offsets`` once on CPU with
-    :meth:`validate_cpu_slots`.
+    ``stride(0)`` and 1-D ``bitstreams`` accepts an arbitrary byte arena indexed by
+    caller-owned ``slot_offsets``, so interleaved slabs and paged arenas wrap
+    zero-copy via :meth:`from_storage`. Wrapping and inference never issue host
+    readbacks or synchronizations; validate untrusted ``row_offsets`` once on CPU
+    with :meth:`validate_cpu_slots`.
     """
 
     format_id: ClassVar[str] = "convrot_trellis"
     _format_name: ClassVar[str] = "ConvRot Trellis"
 
-    tensor_data_names: ClassVar[list[str]] = [
+    tensor_data_names: ClassVar[tuple[str, ...]] = (
         "bitstreams",
         "block_scales",
         "scale",
         "row_offsets",
-    ]
-    tensor_attribute_names: ClassVar[list[str]] = ["block_size", "group_size", "dtype"]
-    optional_tensor_data_names: ClassVar[list[str]] = ["act_per_tensor_scale", "slot_offsets"]
-    optional_tensor_attribute_names: ClassVar[list[str]] = ["transposed"]
+    )
+    tensor_attribute_names: ClassVar[tuple[str, ...]] = ("block_size", "group_size", "dtype")
+    optional_tensor_data_names: ClassVar[tuple[str, ...]] = ("act_per_tensor_scale", "slot_offsets")
+    optional_tensor_attribute_names: ClassVar[tuple[str, ...]] = ("transposed",)
     cpu_validated_slots: ClassVar[tuple[str, ...]] = ("row_offsets",)
+    variable_storage_slots: ClassVar[tuple[tuple[str, str], ...]] = (
+        ("bitstreams", "slot_offsets"),
+    )
 
     bitstreams: torch.Tensor
     block_scales: torch.Tensor
@@ -587,118 +587,6 @@ class ConvRotTrellisTensor(QuantizedWeight):  # pyright: ignore[reportIncompatib
             act_per_tensor_scale,
             None,
             _validate=False,
-        )
-
-    @classmethod
-    def from_slab(
-        cls,
-        slab: torch.Tensor,
-        field_offsets: Mapping[str, int],
-        slot_shapes: Mapping[str, Sequence[int]],
-        metadata: Mapping[str, Any],
-    ) -> Self:
-        """Wrap a 2-D ``uint8[num_slots, record_stride]`` byte slab zero-copy as a 3-D weight."""
-        num_slots, record_stride = validate_slab_tensor(slab, cls_name=cls.__name__)
-        offsets, shapes = validate_slab_mappings(
-            cls.__name__,
-            field_offsets,
-            slot_shapes,
-            required_fields=("bitstreams", "block_scales", "scale", "row_offsets"),
-            optional_shape_fields=("bitstreams",),
-        )
-        block_scales_shape = shapes["block_scales"]
-        if len(block_scales_shape) != 2:
-            raise ValueError(
-                f"{cls.__name__} from_slab slot_shapes['block_scales'] must be 2-D (out, blocks), "
-                f"got {block_scales_shape}"
-            )
-        out_features = block_scales_shape[0]
-        raw_scale_shape = shapes["scale"]
-        if raw_scale_shape not in ((out_features,), (out_features, 1)):
-            raise ValueError(
-                f"{cls.__name__} from_slab slot_shapes['scale'] must be {(out_features,)} or "
-                f"{(out_features, 1)}, got {raw_scale_shape}"
-            )
-        row_offsets_shape = shapes["row_offsets"]
-        if row_offsets_shape != (out_features + 1,):
-            raise ValueError(
-                f"{cls.__name__} from_slab slot_shapes['row_offsets'] must be "
-                f"{(out_features + 1,)}, got {row_offsets_shape}"
-            )
-        bitstreams_offset = offsets["bitstreams"]
-        if bitstreams_offset > record_stride:
-            raise ValueError(
-                f"{cls.__name__} from_slab field 'bitstreams' offset {bitstreams_offset} "
-                f"exceeds record_stride {record_stride}"
-            )
-        if "bitstreams" in shapes:
-            bs_shape = shapes["bitstreams"]
-            if len(bs_shape) != 1:
-                raise ValueError(
-                    f"{cls.__name__} from_slab slot_shapes['bitstreams'] must be 1-D (max_bytes,), "
-                    f"got {bs_shape}"
-                )
-            if bitstreams_offset + bs_shape[0] > record_stride:
-                raise ValueError(
-                    f"{cls.__name__} from_slab field 'bitstreams' "
-                    f"({bitstreams_offset} + {bs_shape[0]} bytes) exceeds "
-                    f"record_stride {record_stride}"
-                )
-        if bitstreams_offset % 4 != 0:
-            raise ValueError(
-                f"{cls.__name__} from_slab field 'bitstreams' offset {bitstreams_offset} "
-                "must be 4-byte aligned"
-            )
-        if record_stride % 4 != 0:
-            raise ValueError(
-                f"{cls.__name__} from_slab record_stride {record_stride} must be 4-byte aligned"
-            )
-        bitstreams = slab.reshape(-1)
-        validate_bitstream_alignment(bitstreams, prefix="ConvRot Trellis 3-D")
-        block_scales = slab_strided_view(
-            slab,
-            name="block_scales",
-            byte_offset=offsets["block_scales"],
-            dtype=torch.uint8,
-            slot_shape=block_scales_shape,
-            cls_name=cls.__name__,
-        )
-        scale = slab_strided_view(
-            slab,
-            name="scale",
-            byte_offset=offsets["scale"],
-            dtype=torch.float32,
-            slot_shape=(out_features, 1),
-            cls_name=cls.__name__,
-        )
-        row_offsets = slab_strided_view(
-            slab,
-            name="row_offsets",
-            byte_offset=offsets["row_offsets"],
-            dtype=torch.int32,
-            slot_shape=row_offsets_shape,
-            cls_name=cls.__name__,
-        )
-        use_dev_ctx = (
-            slab.device.type == "cuda"
-            and not isinstance(slab, FakeTensor)
-            and detect_fake_mode() is None
-        )
-        dev_ctx = runtime.device_context(slab.device) if use_dev_ctx else nullcontext()
-        with torch.inference_mode(slab.is_inference()), dev_ctx:
-            slot_offsets = (
-                torch.arange(num_slots, device=slab.device, dtype=torch.int64) * record_stride
-                + bitstreams_offset
-            )
-        return cls.from_storage(
-            {
-                "bitstreams": bitstreams,
-                "block_scales": block_scales,
-                "scale": scale,
-                "row_offsets": row_offsets,
-                "slot_offsets": slot_offsets,
-            },
-            metadata,
         )
 
     @classmethod
