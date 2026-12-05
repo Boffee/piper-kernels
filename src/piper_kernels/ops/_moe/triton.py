@@ -34,6 +34,7 @@ from ._routing_triton import (
     moe_bucket_tokens_kernel,
     moe_m1_weighted_reduce_kernel,
     moe_prefill_bucket_count_kernel,
+    moe_prefill_bucket_scan_kernel,
     moe_prefill_bucket_scatter_kernel,
     moe_splitk_reduce_kernel,
 )
@@ -75,11 +76,13 @@ def _launch_moe_prefill_bucket(
     slot_counts = torch.zeros((num_slots,), device=device, dtype=torch.int32)
     pair_slots = torch.empty((num_pairs,), device=device, dtype=torch.int32)
     pair_pos = torch.empty((num_pairs,), device=device, dtype=torch.int32)
-    tile_slots = torch.full((max_tiles,), -1, device=device, dtype=torch.int32)
-    tile_m_start = torch.zeros((max_tiles,), device=device, dtype=torch.int32)
-    tile_m_len = torch.zeros((max_tiles,), device=device, dtype=torch.int32)
-    compact_to_pair = torch.full((num_pairs,), -1, device=device, dtype=torch.int32)
-    pair_to_compact = torch.full((num_pairs,), -1, device=device, dtype=torch.int32)
+    slot_offsets = torch.empty((num_slots,), device=device, dtype=torch.int32)
+    slot_tile_base = torch.empty((num_slots,), device=device, dtype=torch.int32)
+    tile_slots = torch.empty((max_tiles,), device=device, dtype=torch.int32)
+    tile_m_start = torch.empty((max_tiles,), device=device, dtype=torch.int32)
+    tile_m_len = torch.empty((max_tiles,), device=device, dtype=torch.int32)
+    compact_to_pair = torch.empty((num_pairs,), device=device, dtype=torch.int32)
+    pair_to_compact = torch.empty((num_pairs,), device=device, dtype=torch.int32)
     grid = (triton.cdiv(num_pairs, _schedule.PREFILL_BUCKET_BLOCK_P),)
 
     with device_context(device):
@@ -96,9 +99,19 @@ def _launch_moe_prefill_bucket(
             has_slot_map=has_slot_map,
             num_warps=4,
         )
-        slot_offsets = torch.cumsum(slot_counts, dim=0, dtype=torch.int32) - slot_counts
-        tiles_per_slot = (slot_counts + (block_m - 1)) // block_m
-        slot_tile_base = torch.cumsum(tiles_per_slot, dim=0, dtype=torch.int32) - tiles_per_slot
+        moe_prefill_bucket_scan_kernel[(1,)](
+            slot_counts,
+            slot_offsets,
+            slot_tile_base,
+            tile_slots,
+            compact_to_pair,
+            num_slots,
+            max_tiles,
+            num_pairs,
+            block_s=_schedule.PREFILL_BUCKET_SCAN_BLOCK_S,
+            block_m=block_m,
+            num_warps=4,
+        )
         moe_prefill_bucket_scatter_kernel[grid](
             pair_slots,
             pair_pos,
@@ -281,6 +294,10 @@ def _launch_weighted_reduce(
     use_compact_map: bool = False,
 ) -> None:
     vec_k_block = _schedule.select_weighted_reduce_vec_k(top_k)
+    num_warps = _schedule.select_weighted_reduce_num_warps(
+        use_compact_map=use_compact_map,
+        is_amd_hip=ctx.target.is_amd_hip,
+    )
     with device_context(down_partial.device):
         moe_m1_weighted_reduce_kernel[
             (triton.cdiv(ctx.hidden_size, _schedule.WEIGHTED_REDUCE_BLOCK_N), out_chunk.shape[0])
@@ -307,7 +324,7 @@ def _launch_weighted_reduce(
             use_compact_map=use_compact_map,
             vec_k_block=vec_k_block,
             is_splitk=split_k > 1,
-            num_warps=4,
+            num_warps=num_warps,
         )
 
 

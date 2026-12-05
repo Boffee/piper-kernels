@@ -122,6 +122,10 @@ def _compile_reduce(
             },
         )
     eff_split_k = 1 if use_compact_map else cfg.split_k
+    reduce_num_warps = _schedule.select_weighted_reduce_num_warps(
+        use_compact_map=use_compact_map,
+        is_amd_hip=cfg.accel.is_amd_hip,
+    )
     return _compile_kernel(
         cfg,
         _routing_triton.moe_m1_weighted_reduce_kernel,
@@ -143,6 +147,7 @@ def _compile_reduce(
             "expert_to_slot_ptr": _opt_ptr(eff_slot_map, "*i64"),
             "output_ptr": cfg.out_ty,
         },
+        options={"num_warps": reduce_num_warps},
     )
 
 
@@ -179,7 +184,11 @@ def _compile_int8_activate_quant(
     use_compact_map: bool,
 ) -> dict[str, triton.compiler.CompiledKernel]:
     eff_slot_map = False if use_compact_map else cfg.has_slot_map
-    single_tile, block_k, num_warps = _schedule.select_int8_activate_schedule(cfg.intermediate_size)
+    single_tile, block_k, num_warps = _schedule.select_int8_activate_schedule(
+        cfg.intermediate_size,
+        use_compact_map=use_compact_map,
+        is_amd_hip=cfg.accel.is_amd_hip,
+    )
     split_i = _schedule.use_int8_activate_split(num_pairs, cfg.intermediate_size)
     compiled: dict[str, triton.compiler.CompiledKernel] = {
         key: _compile_kernel(
@@ -238,6 +247,14 @@ def _compile_prefill_utilities(
                 "has_slot_map": cfg.has_slot_map,
             },
             overrides={"expert_to_slot_ptr": _opt_ptr(cfg.has_slot_map, "*i64")},
+        ),
+        "bucket_scan": _compile_kernel(
+            cfg,
+            _routing_triton.moe_prefill_bucket_scan_kernel,
+            constexprs={
+                "block_s": _schedule.PREFILL_BUCKET_SCAN_BLOCK_S,
+                "block_m": block_m,
+            },
         ),
         "bucket_scatter": _compile_kernel(
             cfg,
@@ -443,6 +460,14 @@ def _compile_trellis_prefill(
     if gluon_plan is None:
         return compiled
     if gluon_plan.bucket_block_m != int8_sched.block_m:
+        compiled["bucket_scan"] = _compile_kernel(
+            cfg,
+            _routing_triton.moe_prefill_bucket_scan_kernel,
+            constexprs={
+                "block_s": _schedule.PREFILL_BUCKET_SCAN_BLOCK_S,
+                "block_m": gluon_plan.bucket_block_m,
+            },
+        )
         compiled["bucket_scatter"] = _compile_kernel(
             cfg,
             _routing_triton.moe_prefill_bucket_scatter_kernel,

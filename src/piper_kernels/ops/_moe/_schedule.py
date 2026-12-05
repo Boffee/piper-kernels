@@ -34,6 +34,7 @@ BUCKET_MAX_PAIRS = 1024
 PREFILL_WORKSPACE_BYTES = 512 * 1024 * 1024
 PREFILL_MAX_PAIRS = 65_535
 PREFILL_BUCKET_BLOCK_P = 256
+PREFILL_BUCKET_SCAN_BLOCK_S = 1024
 PREFILL_GROUP_M = 8
 PREFILL_INT8_SPARSE_BLOCK_M = 16
 PREFILL_INT8_DENSE_BLOCK_M = 64
@@ -60,12 +61,27 @@ def select_weighted_reduce_vec_k(top_k: int) -> int:
     return 0
 
 
-def select_int8_activate_schedule(intermediate_size: int) -> tuple[bool, int, int]:
+def select_weighted_reduce_num_warps(*, use_compact_map: bool, is_amd_hip: bool) -> int:
+    """Return warp count for ``moe_m1_weighted_reduce_kernel`` (2 warps on RDNA4 prefill)."""
+    return 2 if (use_compact_map and is_amd_hip) else 4
+
+
+def select_int8_activate_schedule(
+    intermediate_size: int,
+    *,
+    use_compact_map: bool = False,
+    is_amd_hip: bool = False,
+) -> tuple[bool, int, int]:
     """Return ``(single_tile, block_k, num_warps)`` for ``int8_moe_activate_quant_kernel``."""
     if intermediate_size <= INT8_ACTIVATE_SINGLE_TILE_MAX_WIDTH:
         width = max(INT8_ACTIVATE_MIN_BLOCK_K, intermediate_size)
         block_k = 1 << (width - 1).bit_length()
-        num_warps = 8 if block_k >= 4096 else 4
+        if block_k >= 4096:
+            num_warps = 8
+        elif use_compact_map and is_amd_hip and block_k <= 1024:
+            num_warps = 2
+        else:
+            num_warps = 4
         return True, block_k, num_warps
     return False, INT8_ACTIVATE_TILED_BLOCK_K, 4
 
@@ -195,10 +211,11 @@ def prefill_bytes_per_pair(
 
 
 def select_prefill_chunk_rows(rows: int, top_k: int, bytes_per_pair: int) -> int:
-    """Bound rows per prefill chunk to fit temporary workspace and pair budgets."""
+    """Bound and balance rows per prefill chunk to fit workspace and pair budgets."""
     max_pairs_mem = max(1, PREFILL_WORKSPACE_BYTES // max(1, bytes_per_pair))
-    max_rows = min(rows, PREFILL_MAX_PAIRS // top_k, max_pairs_mem // top_k)
-    return max(1, max_rows)
+    max_rows = max(1, min(rows, PREFILL_MAX_PAIRS // top_k, max_pairs_mem // top_k))
+    num_chunks = cdiv(rows, max_rows)
+    return cdiv(rows, num_chunks)
 
 
 def select_moe_execution_regime(

@@ -267,7 +267,11 @@ def launch_int8_activate_quant(
     num_pairs = mid.shape[0]
     if num_pairs == 0:
         return
-    single_tile, block_k, num_warps = _schedule.select_int8_activate_schedule(intermediate_size)
+    single_tile, block_k, num_warps = _schedule.select_int8_activate_schedule(
+        intermediate_size,
+        use_compact_map=use_compact_map,
+        is_amd_hip=(accelerator_backend == "hip"),
+    )
     split_i = _schedule.use_int8_activate_split(num_pairs, intermediate_size)
     with device_context(mid.device):
         if split_i:
@@ -409,66 +413,77 @@ def int8_moe_grouped_gemm_kernel(
     m_start = tl.load(tile_m_start_ptr + tile_idx).to(tl.int64)
     tile_len = tl.load(tile_m_len_ptr + tile_idx)
 
-    offs_m = tl.arange(0, block_m)
-    offs_m_i64 = offs_m.to(tl.int64)
     offs_n_local = pid_n * block_n + tl.arange(0, block_n)
     offs_n_global_i64 = (n_base + offs_n_local).to(tl.int64)
-    m_valid = offs_m < tile_len
     n_valid = offs_n_local < active_n_rows
     k_stride = in_features.to(tl.int64)
-    # Hoist input-scale loads before the K-loop so 64-bit gather indices do not stay live across it.
-    if gather_free:
-        orig_pair = tl.load(
-            compact_to_pair_ptr + m_start + offs_m_i64,
-            mask=m_valid,
-            other=-1,
-        )
-        pair_valid = m_valid & (orig_pair >= 0)
-        safe_pair = tl.where(pair_valid, orig_pair, 0)
-        src_rows = tl.where(pair_valid, safe_pair // top_k, num_input_rows)
-        slot_input_ptr = input_ptr
-        a_offs_m = src_rows
-        a_m_bound = num_input_rows
-        in_scale = tl.load(input_scale_ptr + src_rows.to(tl.int64), mask=pair_valid, other=0.0)
-    else:
-        slot_input_ptr = input_ptr + m_start * k_stride
-        a_offs_m = offs_m
-        a_m_bound = tile_len
-        in_scale = tl.load(input_scale_ptr + m_start + offs_m_i64, mask=m_valid, other=0.0)
     weight_slot = (slot - slot_start) if slot_window else slot
     slot_weight_ptr = weight_ptr + weight_slot * weight_slot_stride
 
-    acc = _accumulate_int8_tile(
-        slot_input_ptr,
-        slot_weight_ptr,
-        a_offs_m,
-        offs_n_local,
-        a_m_bound,
-        active_n_rows,
-        in_features,
-        0,
-        tl.cdiv(in_features, block_k),
-        block_m,
-        block_n,
-        block_k,
-        False,
-        aligned_nk,
-        accumulator_seed,
-    )
-    w_scale = tl.load(
-        weight_scale_ptr + slot * weight_scale_slot_stride + offs_n_global_i64,
-        mask=n_valid,
-        other=0.0,
-    )
-    out_vals = ((acc - accumulator_seed).to(tl.float32) * in_scale[:, None] * w_scale[None, :]).to(
-        output_ptr.dtype.element_ty
-    )
+    # Narrow M-tile height on partial aligned 128-row tiles to skip dead A loads and WMMAs.
+    n_levels: tl.constexpr = 3 if (block_m >= 128 and aligned_nk) else 1  # pyright: ignore[reportAssignmentType]
+    for lvl in tl.static_range(n_levels):  # pyright: ignore[reportGeneralTypeIssues]
+        if (tile_len > (0 if lvl == 0 else (block_m >> (n_levels - lvl)))) & (
+            (lvl == n_levels - 1) | (tile_len <= (block_m >> (n_levels - 1 - lvl)))
+        ):
+            offs_m = tl.arange(0, block_m >> (n_levels - 1 - lvl))
+            offs_m_i64 = offs_m.to(tl.int64)
+            m_valid = offs_m < tile_len
+            # Hoist input-scale loads before the K-loop so 64-bit gather indices do not stay live.
+            if gather_free:
+                orig_pair = tl.load(
+                    compact_to_pair_ptr + m_start + offs_m_i64,
+                    mask=m_valid,
+                    other=-1,
+                )
+                pair_valid = m_valid & (orig_pair >= 0)
+                safe_pair = tl.where(pair_valid, orig_pair, 0)
+                src_rows = tl.where(pair_valid, safe_pair // top_k, num_input_rows)
+                slot_input_ptr = input_ptr
+                a_offs_m = src_rows
+                a_m_bound = num_input_rows
+                in_scale = tl.load(
+                    input_scale_ptr + src_rows.to(tl.int64), mask=pair_valid, other=0.0
+                )
+            else:
+                slot_input_ptr = input_ptr + m_start * k_stride
+                a_offs_m = offs_m
+                a_m_bound = tile_len
+                in_scale = tl.load(input_scale_ptr + m_start + offs_m_i64, mask=m_valid, other=0.0)
 
-    tl.store(
-        output_ptr + (m_start + offs_m_i64)[:, None] * out_features + offs_n_global_i64[None, :],
-        out_vals,
-        mask=m_valid[:, None] & n_valid[None, :],
-    )
+            acc = _accumulate_int8_tile(
+                slot_input_ptr,
+                slot_weight_ptr,
+                a_offs_m,
+                offs_n_local,
+                a_m_bound,
+                active_n_rows,
+                in_features,
+                0,
+                tl.cdiv(in_features, block_k),
+                block_m >> (n_levels - 1 - lvl),
+                block_n,
+                block_k,
+                False,
+                aligned_nk,
+                accumulator_seed,
+            )
+            w_scale = tl.load(
+                weight_scale_ptr + slot * weight_scale_slot_stride + offs_n_global_i64,
+                mask=n_valid,
+                other=0.0,
+            )
+            out_vals = (
+                (acc - accumulator_seed).to(tl.float32) * in_scale[:, None] * w_scale[None, :]
+            ).to(output_ptr.dtype.element_ty)
+
+            tl.store(
+                output_ptr
+                + (m_start + offs_m_i64)[:, None] * out_features
+                + offs_n_global_i64[None, :],
+                out_vals,
+                mask=m_valid[:, None] & n_valid[None, :],
+            )
 
 
 def int8_prefill_compiler_options(schedule: _schedule.Int8PrefillSchedule) -> dict[str, object]:

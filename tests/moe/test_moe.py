@@ -3336,9 +3336,13 @@ def test_offline_amd_small_batch_compile_matrix_and_fences(
     if expect_rdna4_dot4:
         assert {"int8_gemv_up", "int8_gemv_down", "bucket"}.issubset(compiled)
     else:
-        assert {"int8_grouped_up", "int8_grouped_down", "bucket_count", "bucket_scatter"}.issubset(
-            compiled
-        )
+        assert {
+            "int8_grouped_up",
+            "int8_grouped_down",
+            "bucket_count",
+            "bucket_scan",
+            "bucket_scatter",
+        }.issubset(compiled)
     for name, kernel in compiled.items():
         _assert_clean_amd_compile(
             kernel,
@@ -4015,7 +4019,7 @@ def test_offline_nvidia_prefill_compile_zero_spills(
         group_size=256,
         accumulate=accumulate,
     )
-    for key in ("bucket_count", "bucket_scatter", "weighted_reduce"):
+    for key in ("bucket_count", "bucket_scan", "bucket_scatter", "weighted_reduce"):
         assert key in compiled
     assert "gather" not in compiled
     assert "int8_grouped_up" in compiled
@@ -4823,7 +4827,7 @@ def test_offline_rdna4_trellis_dense_batched_compiles_zero_spills(
 @pytest.mark.skipif(sys.platform != "linux", reason="ROCm HIP compiler is Linux-only")
 def test_offline_rdna4_trellis_moe_fast_paths_and_exclusions() -> None:
     gfx1201 = GPUTarget("hip", "gfx1201", 32)
-    # 1. Gluon W8A8 all 6 M-tiers across bs=64/128/256 (including batched avg_m > 8, 256 & 512).
+    # 1. Gluon W8A8 all 3 adaptive M-tiers (32/128/256) across bs=64/128/256.
     for block_size in (64, 128, 256):
         for rows, top_k, num_slots in (
             (16, 1, 1),
@@ -5830,7 +5834,7 @@ def test_gpu_rdna4_trellis_prefill_gluon_w8a8_bit_exact() -> None:
 )
 def test_gpu_convrot_int8_gather_free_prefill_tiers_and_trellis_parity() -> None:
     torch.manual_seed(9865)
-    # Exercise all three RDNA4 INT8 prefill avg_m tiers (20 <= 64, 100 <= 144, 160 > 144)
+    # Exercise both RDNA4 INT8 prefill avg_m tiers (20 <= 48, 100 & 160 > 48)
     # plus unaligned (N, K) tail handling across dtypes (gather-free up projection).
     for dtype in (torch.bfloat16, torch.float16):
         w_i8 = _make_moe_weights(
@@ -10143,3 +10147,199 @@ def test_gpu_parameterized_swiglu_moe_magi2_shape_compile_opcheck_and_graph() ->
         weight_format="convrot_int8",
         dtype=torch.bfloat16,
     )
+
+
+def test_prefill_chunk_balance_and_rdna4_schedules() -> None:
+    sched = moe_triton._schedule
+    amd_pol = moe_triton._policy._amd_policy
+    gfx1201 = moe_triton.AcceleratorTarget.from_compiler_target(GPUTarget("hip", "gfx1201", 32))
+
+    # Balanced multi-chunk sizing keeps chunk count identical while eliminating tiny tail chunks.
+    bpp_qwen4 = sched.prefill_bytes_per_pair(
+        is_int8=True,
+        hidden_size=2048,
+        intermediate_size=512,
+        gate_up_out=1024,
+        logical_elem_bytes=2,
+    )
+    assert sched.select_prefill_chunk_rows(4096, 8, bpp_qwen4) == 4096
+    assert sched.select_prefill_chunk_rows(8192, 8, bpp_qwen4) == 4096
+    assert sched.select_prefill_chunk_rows(12288, 8, bpp_qwen4) == 6144
+    bpp_mc = sched.prefill_bytes_per_pair(
+        is_int8=True,
+        hidden_size=4096,
+        intermediate_size=1024,
+        gate_up_out=2048,
+        logical_elem_bytes=2,
+    )
+    assert sched.select_prefill_chunk_rows(600, 64, bpp_mc) == 300
+    assert sched.select_prefill_chunk_rows(8, sched.PREFILL_MAX_PAIRS + 1, bpp_qwen4) == 1
+    for rows, top_k, bpp in ((500, 8, 8192), (10_000, 8, 9000), (20_000, 8, 12_000)):
+        max_pairs_mem = max(1, sched.PREFILL_WORKSPACE_BYTES // bpp)
+        max_rows = max(1, min(rows, sched.PREFILL_MAX_PAIRS // top_k, max_pairs_mem // top_k))
+        chunk = sched.select_prefill_chunk_rows(rows, top_k, bpp)
+        assert 1 <= chunk <= max_rows
+        assert sched.cdiv(rows, chunk) == sched.cdiv(rows, max_rows)
+
+    # RDNA4 prefill uses 2 warps for compact weighted_reduce and narrow activate_quant only.
+    assert sched.select_weighted_reduce_num_warps(use_compact_map=True, is_amd_hip=True) == 2
+    assert sched.select_weighted_reduce_num_warps(use_compact_map=False, is_amd_hip=True) == 4
+    assert sched.select_weighted_reduce_num_warps(use_compact_map=True, is_amd_hip=False) == 4
+    assert sched.select_int8_activate_schedule(512, use_compact_map=True, is_amd_hip=True) == (
+        True,
+        512,
+        2,
+    )
+    assert sched.select_int8_activate_schedule(768, use_compact_map=True, is_amd_hip=True) == (
+        True,
+        1024,
+        2,
+    )
+    assert sched.select_int8_activate_schedule(2048, use_compact_map=True, is_amd_hip=True) == (
+        True,
+        2048,
+        4,
+    )
+    assert sched.select_int8_activate_schedule(512, use_compact_map=False, is_amd_hip=True) == (
+        True,
+        512,
+        4,
+    )
+    assert sched.select_int8_activate_schedule(512, use_compact_map=True, is_amd_hip=False) == (
+        True,
+        512,
+        4,
+    )
+
+    # RDNA4 Trellis 3 adaptive tiers (32/128/256) and 2-tier ConvRot INT8 prefill thresholds.
+    tier_checks = (
+        (8, 32),
+        (24, 32),
+        (25, 128),
+        (48, 128),
+        (192, 128),
+        (193, 256),
+        (512, 256),
+    )
+    for avg_m, expected_bm in tier_checks:
+        g_sched = amd_pol.resolve_trellis_gluon_w8a8_schedule(gfx1201, avg_m=avg_m, block_size=256)
+        assert g_sched is not None
+        assert g_sched.block_m == expected_bm
+    assert amd_pol.resolve_trellis_gluon_w8a8_schedule(gfx1201, avg_m=513, block_size=256) is None
+    fb_sched = amd_pol.resolve_trellis_gluon_w8a8_schedule(
+        gfx1201, avg_m=16, block_size=256, bucket_block_m=16
+    )
+    assert fb_sched is not None
+    assert fb_sched.block_m == 16
+    assert (
+        amd_pol.resolve_trellis_gluon_w8a8_schedule(
+            gfx1201, avg_m=32, block_size=256, bucket_block_m=64
+        )
+        is None
+    )
+    assert (
+        amd_pol.select_int8_prefill_schedule(
+            gfx1201, chunk_rows=24, top_k=2, num_slots=1, active_slots_hint=0
+        ).block_m
+        == 16
+    )
+    assert (
+        amd_pol.select_int8_prefill_schedule(
+            gfx1201, chunk_rows=32, top_k=2, num_slots=1, active_slots_hint=0
+        ).block_m
+        == 128
+    )
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(
+    not _INT8_MOE_GPU_AVAILABLE,
+    reason="requires supported ConvRot INT8 GPU target (ROCm or NVIDIA SM80+)",
+)
+def test_gpu_prefill_bucket_scan_large_slots_and_misses() -> None:
+    # Exercise multi-iteration bucket scan (> PREFILL_BUCKET_SCAN_BLOCK_S = 1024 slots),
+    # mixed hits/misses, and all-miss caller output preservation.
+    torch.manual_seed(9880)
+    num_slots = 1152
+    rows, top_k, hidden, inter = 64, 4, 128, 128
+    w = _make_moe_weights(
+        num_slots,
+        hidden,
+        inter,
+        weight_format="convrot_int8",
+        group_size=64,
+        dtype=torch.bfloat16,
+        device="cuda",
+        seed=9881,
+    )
+    x = torch.randn((rows, hidden), device="cuda", dtype=torch.bfloat16) * 0.25
+    ids = torch.randint(-32, num_slots + 32, (rows, top_k), device="cuda", dtype=torch.int64)
+    # Guarantee hits in both the first (< 1024) and second (>= 1024) scan blocks.
+    ids[:8, 0] = torch.arange(1100, 1108, device="cuda", dtype=torch.int64)
+    ids[8:16, 0] = torch.arange(0, 8, device="cuda", dtype=torch.int64)
+    wts = (torch.rand((rows, top_k), device="cuda", dtype=torch.bfloat16) + 0.1).to(torch.bfloat16)
+
+    actual, launches = _record_triton_launches(lambda: _call_moe(x, w, ids, wts))
+    assert "moe_prefill_bucket_scan_kernel" in launches
+    expected = _reference_for_weights(x, w, ids, wts)
+    _assert_matches_reference(actual, expected, weight_format="convrot_int8", dtype=torch.bfloat16)
+
+    all_miss = torch.full((rows, top_k), -1, device="cuda", dtype=torch.int64)
+    neg_zero = torch.full_like(x, -0.0)
+    _call_moe(x, w, all_miss, wts, out=neg_zero, accumulate=True)
+    assert torch.signbit(neg_zero).all()
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(
+    not (_TRELLIS_MOE_GPU_AVAILABLE and _INT8_MOE_GPU_AVAILABLE and _is_rdna4_gpu()),
+    reason="requires AMD RDNA4 ROCm GPU with ConvRot INT8 W8A8 support",
+)
+def test_gpu_rdna4_trellis_adaptive_m_tiles_bit_exact() -> None:
+    # Construct skewed per-slot counts so a single launch exercises quarter, half, and full
+    # adaptive M-tile branches across all 3 tiers (32, 128, 256) and bs=64/128/256.
+    cases = [
+        ([4, 16, 18, 34], 256),  # avg_m=18 -> bm=32 (hits <=16 and >16, plus 32+2 tail)
+        ([12, 46, 90, 148], 64),  # avg_m=74 -> bm=128 (hits <=32, <=64, >64, plus 128+20 tail)
+        ([16, 48, 80, 144], 128),  # avg_m=72 -> bm=128 bs=128 (hits <=32, <=64, >64, 128+16)
+        ([20, 96, 200, 564], 256),  # avg_m=220 -> bm=256 (hits <=64, <=128, >128, plus 256+256+52)
+    ]
+    for idx, (counts, block_size) in enumerate(cases):
+        torch.manual_seed(9890 + idx)
+        num_slots = len(counts)
+        total_pairs = sum(counts)
+        rows = total_pairs // 2
+        assert total_pairs % 2 == 0
+        w = _make_trellis_moe_weights(
+            num_slots,
+            256,
+            256,
+            group_size=64,
+            dtype=torch.bfloat16,
+            device="cuda",
+            seed=9895 + idx,
+            up_block_size=block_size,
+            down_block_size=block_size,
+            bits_per_weight=4.5,
+        )
+        w_i8 = _decode_trellis_moe_weights_to_int8(w)
+        flat_ids = torch.cat(
+            [torch.full((c,), s, device="cuda", dtype=torch.int64) for s, c in enumerate(counts)]
+        )
+        perm = torch.randperm(total_pairs, device="cuda")
+        ids = flat_ids[perm].view(rows, 2).contiguous()
+        x = torch.randn((rows, 256), device="cuda", dtype=torch.bfloat16) * 0.25
+        wts = (torch.rand((rows, 2), device="cuda", dtype=torch.bfloat16) + 0.1).to(torch.bfloat16)
+
+        actual, launches = _record_triton_launches(
+            lambda x=x, w=w, ids=ids, wts=wts: _call_moe(x, w, ids, wts)
+        )
+        expected = _call_moe(x, w_i8, ids, wts)
+        assert sum("trellis_moe_gluon_w8a8_kernel" in name for name in launches) == 2
+        assert torch.equal(actual, expected)
+        # Also verify aligned 128-row ConvRot INT8 adaptive M-tiles against CPU reference.
+        if idx == 1:
+            ref = _reference_for_weights(x, w_i8, ids, wts)
+            _assert_matches_reference(
+                expected, ref, weight_format="convrot_int8", dtype=torch.bfloat16
+            )
