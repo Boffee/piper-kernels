@@ -5,6 +5,50 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ## [Unreleased]
 
+## [0.10.0rc1] - 2026-12-05
+
+First release candidate for `0.10.0` unifying stacked 3-D MoE weights under `QuantizedWeight`,
+adding the single-weight JSON metadata leaf codec, adding attention sinks, and unifying
+parameterized SwiGLU.
+
+### Added
+
+- `piper_kernels.weights`: added 3-D stacked `[num_slots, out, in]` weight support (`from_hp`,
+  `from_quantized`, `as_storage` / `from_storage`, `dequantize`, `capabilities`, 3-D
+  `validate_cpu_slots`) and zero-copy 1-DMA byte-slab wrapping (`QuantizedWeight.from_slab`) to
+  `ConvRotInt8Tensor` and `ConvRotTrellisTensor` (#500).
+- `piper_kernels.weights`: added `QuantizedWeight.format_id` (`"convrot_int8"`,
+  `"convrot_trellis"`), `SUPPORTED_WEIGHT_FORMATS`, `resolve_weight_format`, immutable hashable
+  `WeightMetadataSpec`, `encode_weight_metadata`, and `decode_weight_metadata` for single-weight
+  JSON metadata serialization (#501).
+- `piper_kernels.attention`: added optional attention sinks across dense and sparse Piper
+  attention, projected attention, and quantized dispatch (#499).
+
+### Changed
+
+- `piper_kernels.ops`: **Breaking:** updated `moe_ffn` to take 3-D `gate_up_weight` and
+  `down_weight` directly (`torch.Tensor`, `ConvRotInt8Tensor`, or `ConvRotTrellisTensor`) plus
+  activation controls mirroring `ffn`, unified 2-D and 3-D `prepare_input`, and tightened
+  architecture cross-feature fire doors (#500).
+- `piper_kernels.ops`: **Breaking:** unified parameterized SwiGLU (`gate_bound`, `up_bound`,
+  `gate_alpha`, `up_bias` under `activation_fn="swiglu"`) across linear, FFN, and MoE (#491).
+- `piper_kernels.ops`, `piper_kernels.attention`: optimized NVIDIA W8A8 Trellis/MoE Gluon prefill
+  (`mma_k=32`) and `dp4a` GEMV policies (#492, #493, #496), AMD RDNA4 Trellis linear decode grid
+  cliffs and GEMV/WMMA boundaries (#495), and NVIDIA SMEM hash sparse union for Trellis KV
+  prefill (#497).
+
+### Fixed
+
+- `piper_kernels.ops`: resolved lazy negative and conjugate views before ConvRot INT8 input
+  preparation across 2-D linear and 3-D MoE paths (#500), and fixed ConvRot INT8 fused SwiGLU
+  test shape and target guards (#498).
+
+### Removed
+
+- `piper_kernels.ops`: **Breaking:** removed `MoEWeights` and `MoEWeightFormat` (superseded by
+  3-D `QuantizedWeight` and plain 3-D floating-point tensors) (#500), and removed the
+  `"swiglu_clamped"` activation alias (superseded by parameterized `"swiglu"`) (#491).
+
 ## [0.9.0] - 2026-12-04
 
 First stable `0.9.0` release graduating the `0.9.0rc1`–`0.9.0rc6` series with finalized Trellis v4
@@ -2269,7 +2313,8 @@ RDNA4.
 - Initial ConvRot INT8 tensor, reference implementation, Triton backend, and in-place
   low-rank update support.
 
-[Unreleased]: https://github.com/Boffee/piper-kernels/compare/v0.9.0...HEAD
+[Unreleased]: https://github.com/Boffee/piper-kernels/compare/v0.10.0rc1...HEAD
+[0.10.0rc1]: https://github.com/Boffee/piper-kernels/compare/v0.9.0...v0.10.0rc1
 [0.9.0]: https://github.com/Boffee/piper-kernels/compare/v0.9.0rc6...v0.9.0
 [0.9.0rc6]: https://github.com/Boffee/piper-kernels/compare/v0.9.0rc5...v0.9.0rc6
 [0.9.0rc5]: https://github.com/Boffee/piper-kernels/compare/v0.9.0rc4...v0.9.0rc5
