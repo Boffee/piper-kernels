@@ -5,6 +5,72 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-04
+
+First stable `0.9.0` release graduating the `0.9.0rc1`–`0.9.0rc6` series with finalized Trellis v4
+storage/codebook contracts and unified W8A8 MoE/linear kernels across NVIDIA SM8x/SM12x and AMD
+RDNA4.
+
+### Added
+
+- `piper_kernels.ops`: added shared zero-SMEM Gluon ConvRot INT8 MoE GEMV across NVIDIA SM80+
+  (`dp4a`) and AMD RDNA4 (`global_load_b128` + `v_dot4_i32_i8`), including fused `M=1` and sparse
+  multi-row `down_proj` + weighted reduction under a unified 2-tier decode/prefill execution plan
+  (#476, #483, #486).
+- `piper_kernels.attention`, `piper_kernels.ops`: enabled uniform NVIDIA `SM12x` (`SM120` +
+  `SM121`) support across dense and sparse Piper attention, fused projections, ConvRot INT8 linear,
+  and quantized Conv3D (#475).
+
+### Changed
+
+- `piper_kernels.weights.trellis`, `piper_kernels.ops`: **Breaking:** finalized the Trellis v4
+  (`V=2`, `L=18`, `Fix8+Rnd`) wire format and codebook across CPU reference, Triton, AMD RDNA4,
+  NVIDIA SM80+/SM12x, and the persistent Viterbi encoder:
+  - Required 1-D 4-byte-aligned variable-row `bitstreams` with explicit `row_offsets` (and
+    required 4-byte-aligned `slot_offsets` on MoE slabs), retiring uniform 3-D/4-D and 2-D per-slot
+    Trellis weight storage (#468).
+  - Restricted `block_size` to power-of-two ConvRot sizes (`{16, 32, 64, 128, 256}`) and required
+    constant-stride V=2 widths (`step_bits` in `4..12`, width multiples of
+    `max(4, block_size // 16)` bytes), simplifying all decoders and the persistent Viterbi encoder
+    (#479, #482).
+  - Upgraded the V=2 codebook hash to parallel 24-bit multipliers (`0x009E3779`, `0x00DA9423`)
+    with signed `int8` byte sums (`v_dot4_i32_i8` / `dp4a.s32.s32`, canonical INT8 weights in
+    `[-126, +125]`), eliminating `CODE_OFFSET`, per-block bias arithmetic/registers, and `0xFFFFFF`
+    masks while fusing scaling and byte-1 packing directly into standalone Triton decode (#489).
+- `piper_kernels.ops`, `piper_kernels.collectives`, `piper_kernels.attention`: **Breaking:**
+  aligned supported accelerator targets across ConvRot INT8/Trellis linear, MoE (unquantized,
+  INT8, Trellis), collectives, and sparse indexer onto NVIDIA SM8x/SM12x (SM80+) and AMD RDNA4
+  (`gfx1200`/`gfx1201`), removing `sm75` and legacy AMD (`gfx942`/`gfx1100`/`gfx1151`) policy
+  branches and documenting the supported target matrix up front (#473, #474, #478).
+- `piper_kernels.ops`: optimized MoE decode and prefill across NVIDIA and AMD:
+  - NVIDIA SM80+/SM12x: vectorized 2-D weighted reduce, aligned `var1d` slot-offset hoist,
+    single-warp sparse batched GEMV, inline `-1` bucket initialization (#467), sparse mid-batch
+    bucketed `dp4a` GEMV routing avoiding `M=17..64` prefill cliffs (#470), and 3-tier zero-spill
+    ConvRot INT8 prefill schedules (#486).
+  - AMD RDNA4: specialized `block_size=256` Trellis unpack tiers (`w128`/`win64`), fused `M=1`
+    and sparse multi-row `down_proj` + weighted reduction (#476, #484), and shared MoE GEMV/prefill
+    policy and compile plumbing deduplication (#488).
+- `piper_kernels.attention`: optimized Trellis KV sparse prefill with grouped block union, a
+  120+ TOPS RDNA4 kernel, LDS hash union, and overflow-safe `int64` window bounds (#469).
+- Eliminated all remaining domain-layer and cross-feature vendor import violations enforced by
+  `tests/test_architecture.py` (#480).
+
+### Fixed
+
+- `piper_kernels.ops`: preserved 16-element vector alignment in fused RMSNorm + ConvRot + INT8
+  under `torch.compile(dynamic=True)`, preventing scalar load/store fallback and 1-ULP reduction
+  drift (#477).
+- `piper_kernels.ops`: released temporary W8A8 MoE split-K and activation workspaces promptly
+  between stages to reduce peak VRAM (#481), and fixed the RDNA4 Gluon prefill pool-size guard to
+  check per-slot bounds so `> 8 GiB` 1-D MoE pools stay eligible (#468).
+
+### Removed
+
+- `piper_kernels.ops`, `piper_kernels.weights`: **Breaking:** removed the unused A16 Trellis
+  linear and MoE paths (`linear_a16`, `convrot_rotated` MoE format), unifying
+  `ConvRotTrellisTensor` and Trellis MoE on dynamic W8A8 (#471, #472), and retired the superseded
+  `int8_moe_m1_matmul_kernel` and `int8_moe_batched_matmul_kernel` (#486).
+
 ## [0.9.0rc6] - 2026-12-04
 
 ### Added
@@ -2203,7 +2269,8 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 - Initial ConvRot INT8 tensor, reference implementation, Triton backend, and in-place
   low-rank update support.
 
-[Unreleased]: https://github.com/Boffee/piper-kernels/compare/v0.9.0rc6...HEAD
+[Unreleased]: https://github.com/Boffee/piper-kernels/compare/v0.9.0...HEAD
+[0.9.0]: https://github.com/Boffee/piper-kernels/compare/v0.9.0rc6...v0.9.0
 [0.9.0rc6]: https://github.com/Boffee/piper-kernels/compare/v0.9.0rc5...v0.9.0rc6
 [0.9.0rc5]: https://github.com/Boffee/piper-kernels/compare/v0.9.0rc4...v0.9.0rc5
 [0.9.0rc4]: https://github.com/Boffee/piper-kernels/compare/v0.9.0rc3...v0.9.0rc4
