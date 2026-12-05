@@ -10,7 +10,6 @@ from __future__ import annotations
 import torch
 import triton
 from triton.backends.compiler import GPUTarget
-from triton.compiler import ASTSource
 from triton.experimental import gluon
 from triton.experimental.gluon import GluonASTSource
 from triton.experimental.gluon import language as gl
@@ -22,16 +21,13 @@ from piper_kernels._triton.primitives import (
 )
 from piper_kernels._triton.runtime import device_context
 from piper_kernels._triton.targets import AcceleratorTarget, rdna4_int8_accumulator_seed
-from piper_kernels.ops._linear.convrot.int8.triton import (
-    INT8_SPLITK_REDUCE_BLOCK_N,
-    int8_splitk_reduce_kernel,
-)
 from piper_kernels.weights.trellis._amd.isa import (
     gluon_w8a8_compiler_options,
     gluon_w8a8_tile_matmul,
 )
 
 from .._policy import GluonW8A8Launch
+from .._splitk_reduce import launch_w8a8_splitk_reduce
 from .policy import Rdna4GluonW8A8Schedule
 
 
@@ -223,25 +219,16 @@ def launch_w8a8(
             num_warps=schedule.num_warps,
         )
         if partial is not None:
-            reduce_tiles = triton.cdiv(launch.n, INT8_SPLITK_REDUCE_BLOCK_N)
-            int8_splitk_reduce_kernel[(reduce_tiles, launch.m)](
+            launch_w8a8_splitk_reduce(
                 partial,
                 input_scale,
                 scale,
-                bias if bias is not None else output,
-                scale,
-                bias if bias is not None else output,
+                bias,
                 output,
-                launch.m,
-                launch.n,
-                schedule.split_k,
-                output.stride(0),
-                block_n=INT8_SPLITK_REDUCE_BLOCK_N,
-                has_bias=launch.has_bias,
-                paired=False,
-                second_has_bias=False,
+                m=launch.m,
+                n=launch.n,
+                split_k=schedule.split_k,
                 explicit_bias_fma=False,
-                num_warps=4,
             )
     return True
 
@@ -327,48 +314,8 @@ def compile_gluon_w8a8(
     )
 
 
-def compile_gluon_w8a8_reduce(
-    target: GPUTarget,
-    *,
-    input_dtype: torch.dtype,
-    bias_dtype: torch.dtype | None,
-    compile_fn: TritonCompileFn = default_triton_compile,
-) -> triton.compiler.CompiledKernel:
-    """Compile the deterministic INT32 Split-K reduction kernel offline for ``target``."""
-    out_ty = TRITON_FLOAT_POINTER_TYPES[input_dtype]
-    bias_ty = out_ty if bias_dtype is None else TRITON_FLOAT_POINTER_TYPES[bias_dtype]
-    return compile_fn(
-        ASTSource(
-            int8_splitk_reduce_kernel,
-            {
-                "partial_ptr": "*i32",
-                "input_scale_ptr": "*fp32",
-                "weight_scale_ptr": "*fp32",
-                "bias_ptr": bias_ty,
-                "second_scale_ptr": "*fp32",
-                "second_bias_ptr": out_ty,
-                "output_ptr": out_ty,
-                "m": "i32",
-                "n": "i32",
-                "split_k": "i32",
-                "output_row_stride": "i32",
-            },
-            constexprs={
-                "block_n": INT8_SPLITK_REDUCE_BLOCK_N,
-                "has_bias": bias_dtype is not None,
-                "paired": False,
-                "second_has_bias": False,
-                "explicit_bias_fma": False,
-            },
-        ),
-        target,
-        {"num_warps": 4},
-    )
-
-
 __all__ = [
     "compile_gluon_w8a8",
-    "compile_gluon_w8a8_reduce",
     "launch_w8a8",
     "trellis_gluon_w8a8_kernel",
 ]

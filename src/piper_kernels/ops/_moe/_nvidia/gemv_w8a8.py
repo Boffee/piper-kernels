@@ -20,7 +20,9 @@ from piper_kernels._triton.primitives import (
     default_triton_compile,
 )
 from piper_kernels._triton.runtime import device_context
+from piper_kernels.weights.trellis._nvidia import gluon_w8a8_launch_opts
 from piper_kernels.weights.trellis._nvidia.gemv_w8a8 import dp4a_w8a8_gemv_accumulate
+from piper_kernels.weights.trellis._nvidia.isa import gluon_decode_row_bounds
 
 from .. import _schedule
 from .._gluon_common import (
@@ -127,7 +129,6 @@ def trellis_moe_dp4a_w8a8_gemv_kernel(
     gl.static_assert((block_m >= 1) & (block_m <= 4))
 
     block_u32: gl.constexpr = block_size // 4
-    num_steps: gl.constexpr = block_size // 2
     k_u32: gl.constexpr = 32
     block_n: gl.constexpr = rows_per_warp * num_warps_cfg
 
@@ -214,30 +215,20 @@ def trellis_moe_dp4a_w8a8_gemv_kernel(
             (raw_slot_base >= 0) & (raw_slot_base < bitstreams_bytes) & ((raw_slot_base & 3) == 0)
         )
         safe_slot_base = gl.where(valid_slot, raw_slot_base, 0)
-        slot_limit_bytes = gl.where(valid_slot, bitstreams_bytes, 0)
+        slot_avail_bytes = gl.where(valid_slot, bitstreams_bytes - safe_slot_base, 0)
         slot_bs_u32_ptr = bs_u32_ptr + (safe_slot_base >> 2)
 
         slot_off_base = (
             slot * roff_slot_stride if has_slot_stride else slot * (out_features.to(gl.int64) + 1)
         )
-        off_idx = slot_off_base + rn_safe.to(gl.int64)
-        base_off = gl.load(row_offsets_ptr + slot_off_base).to(gl.int32)
-        row_off = gl.load(row_offsets_ptr + off_idx).to(gl.int32)
-        row_next = gl.load(row_offsets_ptr + off_idx + 1).to(gl.int32)
-        valid_off = (base_off >= 0) & (row_off >= base_off) & (row_next >= row_off)
-        rel_off = gl.where(valid_off, row_off - base_off, 0)
-        rel_end = gl.where(valid_off, row_next - base_off, 0)
-        width = gl.where(valid_off, row_next - row_off, 0)
-        max_width: gl.constexpr = (6 * block_size) // 8
-        valid_w = valid_off & (width >= 4) & (width <= max_width)
-        safe_width = gl.where(valid_w, width, 0)
-        eff_step_bits = (safe_width * 8) // num_steps
-        row_in_slot_bytes = rel_off.to(gl.int64) * blocks_per_row.to(gl.int64)
-        row_end_bytes = safe_slot_base + rel_end.to(gl.int64) * blocks_per_row.to(gl.int64)
-        row_safe_1d = valid_slot & valid_w & n_mask & (row_end_bytes <= slot_limit_bytes)
-        row_safe_2d = row_safe_1d[:, None]
-        row_wb = gl.where(row_safe_2d, (row_in_slot_bytes >> 2)[:, None], 0).to(gl.int32)
-        wpb = gl.where(row_safe_2d, (safe_width >> 2)[:, None], 0)
+        eff_step_bits, row_safe_1d, row_safe_2d, row_wb, wpb = gluon_decode_row_bounds(
+            row_offsets_ptr + slot_off_base,
+            rn_safe,
+            n_mask,
+            blocks_per_row,
+            slot_avail_bytes,
+            block_size=block_size,
+        )
 
         acc0, acc1, acc2, acc3, _, _, _, _ = dp4a_w8a8_gemv_accumulate(
             acc0, acc1, acc2, acc3, acc0, acc0, acc0, acc0,
@@ -334,9 +325,7 @@ def launch_trellis_w8a8_proj(
         is_amd_hip=False,
         split_k=split_k if is_splitk else 1,
     )
-    launch_opts: dict[str, int] = {"num_warps": schedule.num_warps}
-    if schedule.maxnreg is not None:
-        launch_opts["maxnreg"] = schedule.maxnreg
+    launch_opts = gluon_w8a8_launch_opts(schedule.num_warps, schedule.maxnreg)
     with device_context(x_q.device):
         trellis_moe_dp4a_w8a8_gemv_kernel[grid](
             x_q.view(-1).view(torch.uint32),

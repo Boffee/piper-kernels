@@ -118,6 +118,38 @@ def gluon_prep_mb_dp4a(b_sc_u8, row_safe):
 
 
 @gluon.jit
+def gluon_decode_row_bounds(
+    row_offsets_ptr,
+    rn_safe,
+    n_mask,
+    blocks_per_row,
+    slot_avail_bytes,
+    block_size: gl.constexpr,
+):
+    """Validate Trellis row offsets and return ``(step_bits, safe_1d, safe_2d, row_wb, wpb)``."""
+    num_steps: gl.constexpr = block_size // 2
+    max_width: gl.constexpr = (6 * block_size) // 8
+    base_off = gl.load(row_offsets_ptr).to(gl.int32)
+    row_off = gl.load(row_offsets_ptr + rn_safe).to(gl.int32)
+    row_next = gl.load(row_offsets_ptr + rn_safe + 1).to(gl.int32)
+    valid_off = (base_off >= 0) & (row_off >= base_off) & (row_next >= row_off)
+    rel_off = gl.where(valid_off, row_off - base_off, 0)
+    rel_end = gl.where(valid_off, row_next - base_off, 0)
+    width = gl.where(valid_off, row_next - row_off, 0)
+    valid_w = valid_off & (width >= 4) & (width <= max_width)
+    safe_width = gl.where(valid_w, width, 0)
+    eff_step_bits = (safe_width * 8) // num_steps
+    bpr_i64 = blocks_per_row.to(gl.int64)
+    row_in_slot_bytes = rel_off.to(gl.int64) * bpr_i64
+    row_end_in_slot = rel_end.to(gl.int64) * bpr_i64
+    row_safe_1d = valid_w & n_mask & (row_end_in_slot <= slot_avail_bytes)
+    row_safe_2d = row_safe_1d[:, None]
+    row_wb = gl.where(row_safe_2d, (row_in_slot_bytes >> 2)[:, None], 0).to(gl.int32)
+    wpb = gl.where(row_safe_2d, (safe_width >> 2)[:, None], 0)
+    return eff_step_bits, row_safe_1d, row_safe_2d, row_wb, wpb
+
+
+@gluon.jit
 def gluon_load_bs_word(
     bs_u32_ptr,
     word_idx,
@@ -268,6 +300,7 @@ def ptx_dp4a_s32(a_u32, b_u32, c_i32):
 
 __all__ = [
     "dp4a_lcg_numerator_i32",
+    "gluon_decode_row_bounds",
     "gluon_load_bs_word",
     "gluon_pack_subtile_meta_v2_shfl",
     "gluon_prep_mb_dp4a",

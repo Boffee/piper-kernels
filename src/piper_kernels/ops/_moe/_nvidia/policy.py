@@ -8,6 +8,7 @@ import torch
 
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.weights.trellis._layout import stored_bytes_bounds
+from piper_kernels.weights.trellis._nvidia import gluon_w8a8_maxnreg
 
 from .._schedule import (
     BATCH_MAX_ROWS,
@@ -100,8 +101,8 @@ def select_nvidia_int8_gemv_schedule(
     return Int8GemvSchedule(block_m=NVIDIA_MOE_RAW_INT8_GEMV_BLOCK_M, warps_n=4)
 
 
-_SM12X_W8A8_GEMV_BLOCK_SIZES = (64, 128, 256)
-_SM12X_W8A8_GEMV_BLOCK_K = 128
+_W8A8_GEMV_BLOCK_SIZES = (64, 128, 256)
+_W8A8_GEMV_BLOCK_K = 128
 
 
 @dataclass(frozen=True, slots=True)
@@ -137,7 +138,7 @@ def select_trellis_w8a8_gemv_schedule(
         or logical_dtype not in (torch.float16, torch.bfloat16, torch.float32)
         or out_features <= 0
         or in_features <= 0
-        or block_size not in _SM12X_W8A8_GEMV_BLOCK_SIZES
+        or block_size not in _W8A8_GEMV_BLOCK_SIZES
         or in_features % block_size != 0
     ):
         return None
@@ -171,7 +172,7 @@ def select_trellis_w8a8_gemv_schedule(
     maxnreg = 80 if (target.is_sm12x and num_warps == 1 and block_size in (128, 256)) else None
     return NvidiaMoeW8A8GemvSchedule(
         block_m=block_m,
-        block_k=_SM12X_W8A8_GEMV_BLOCK_K,
+        block_k=_W8A8_GEMV_BLOCK_K,
         num_warps=num_warps,
         rows_per_warp=rows_per_warp,
         maxnreg=maxnreg,
@@ -193,8 +194,8 @@ def use_trellis_w8a8_batched_decode(
     slots = max(1, expected_slots)
     if rows <= BATCH_MAX_ROWS:
         if (
-            up_block_size in _SM12X_W8A8_GEMV_BLOCK_SIZES
-            and down_block_size in _SM12X_W8A8_GEMV_BLOCK_SIZES
+            up_block_size in _W8A8_GEMV_BLOCK_SIZES
+            and down_block_size in _W8A8_GEMV_BLOCK_SIZES
             and num_pairs <= slots * NVIDIA_MOE_GLUON_W8A8_MAX_AVG_M
         ):
             return num_pairs <= 2 * slots
@@ -320,7 +321,7 @@ def resolve_trellis_gluon_w8a8_schedule(
         block_k=128 if block_size in (128, 256) else 64,
         warps_m=warps_m,
         warps_n=warps_n,
-        maxnreg=128 if (target.is_sm12x and block_size == 256 and block_m <= 64) else None,
+        maxnreg=gluon_w8a8_maxnreg(target, block_size, block_m),
     )
 
 

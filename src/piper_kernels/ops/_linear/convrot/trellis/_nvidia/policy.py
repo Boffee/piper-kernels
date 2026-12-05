@@ -9,6 +9,7 @@ import torch
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.ops._linear._splitk import select_split_k
 from piper_kernels.weights.trellis._layout import stored_bytes_bounds
+from piper_kernels.weights.trellis._nvidia import gluon_w8a8_maxnreg
 
 from .._policy import (
     TRELLIS_DEFAULT_SCRATCH_DECODE_MAX_BYTES,
@@ -21,11 +22,11 @@ from .._policy import (
 
 NVIDIA_W8A8_GEMV_MAX_ROWS = 8
 NVIDIA_GLUON_W8A8_MAX_ROWS = 256
-_SM12X_GLUON_SUB256_MAX_ROWS = 128
-_SM12X_GLUON_M16_SPLITK_PARTIAL_BYTES = 16 * 1024 * 1024
-_SM12X_GLUON_M32_SPLITK_PARTIAL_BYTES = 16 * 1024 * 1024
-_SM12X_GLUON_M64_SPLITK_PARTIAL_BYTES = 32 * 1024 * 1024
-_SM12X_GLUON_M128_SPLITK_PARTIAL_BYTES = 16 * 1024 * 1024
+_GLUON_SUB256_MAX_ROWS = 128
+_GLUON_M16_SPLITK_PARTIAL_BYTES = 16 * 1024 * 1024
+_GLUON_M32_SPLITK_PARTIAL_BYTES = 16 * 1024 * 1024
+_GLUON_M64_SPLITK_PARTIAL_BYTES = 32 * 1024 * 1024
+_GLUON_M128_SPLITK_PARTIAL_BYTES = 16 * 1024 * 1024
 
 _SM120_SPLITK_MIN_WEIGHT_BYTES = 4 * 1024 * 1024
 _SM120_LARGE_WEIGHT_DECODED_BYTES = 128 * 1024 * 1024
@@ -191,10 +192,10 @@ class NvidiaGluonW8A8Schedule:
         return self.warps_m * self.warps_n
 
 
-_SM12X_GLUON_REGIMES: tuple[tuple[int, int, int, int, int, int, int, int, int], ...] = (
-    (16, 16, 32, 1, 4, 48, 8, 512, _SM12X_GLUON_M16_SPLITK_PARTIAL_BYTES),
-    (32, 32, 32, 2, 2, 24, 4, 1024, _SM12X_GLUON_M32_SPLITK_PARTIAL_BYTES),
-    (64, 64, 64, 4, 2, 12, 4, 1024, _SM12X_GLUON_M64_SPLITK_PARTIAL_BYTES),
+_GLUON_REGIMES: tuple[tuple[int, int, int, int, int, int, int, int, int], ...] = (
+    (16, 16, 32, 1, 4, 48, 8, 512, _GLUON_M16_SPLITK_PARTIAL_BYTES),
+    (32, 32, 32, 2, 2, 24, 4, 1024, _GLUON_M32_SPLITK_PARTIAL_BYTES),
+    (64, 64, 64, 4, 2, 12, 4, 1024, _GLUON_M64_SPLITK_PARTIAL_BYTES),
     (
         NVIDIA_GLUON_W8A8_MAX_ROWS,
         128,
@@ -204,7 +205,7 @@ _SM12X_GLUON_REGIMES: tuple[tuple[int, int, int, int, int, int, int, int, int], 
         1,
         2,
         1024,
-        _SM12X_GLUON_M128_SPLITK_PARTIAL_BYTES,
+        _GLUON_M128_SPLITK_PARTIAL_BYTES,
     ),
 )
 
@@ -229,7 +230,7 @@ def select_gluon_w8a8_schedule(
         or in_features % block_size != 0
     ):
         return None
-    if rows > _SM12X_GLUON_SUB256_MAX_ROWS and block_size < 256:
+    if rows > _GLUON_SUB256_MAX_ROWS and block_size < 256:
         return None
     block_k = 128 if block_size in (128, 256) else 64
     (
@@ -242,7 +243,7 @@ def select_gluon_w8a8_schedule(
         max_sk,
         min_k_per_split,
         max_part_bytes,
-    ) = next(entry for entry in _SM12X_GLUON_REGIMES if rows <= entry[0])
+    ) = next(entry for entry in _GLUON_REGIMES if rows <= entry[0])
     blocks_per_row = in_features // block_size
     min_stored, max_stored = stored_bytes_bounds(block_size)
     min_bytes = out_features * blocks_per_row * min_stored
@@ -301,7 +302,7 @@ def select_gluon_w8a8_schedule(
         warps_m=warps_m,
         warps_n=warps_n,
         split_k=split_k,
-        maxnreg=128 if (target.is_sm12x and block_size == 256 and block_m <= 64) else None,
+        maxnreg=gluon_w8a8_maxnreg(target, block_size, block_m),
     )
 
 

@@ -2670,7 +2670,7 @@ def test_gpu_sm120_gluon_w8a8_launches_and_matches_int8(
         actual, launched = _record_triton_launches(lambda b=active_bias: F.linear(x, w_trellis, b))
         assert "trellis_gluon_w8a8_kernel" in launched
         if exact_sm120_available():
-            assert ("trellis_gluon_w8a8_reduce_kernel" in launched) is splitk
+            assert ("int8_splitk_reduce_kernel" in launched) is splitk
         assert torch.equal(actual, F.linear(x, w_int8, active_bias))
 
     if variable_rows and rows == 32 and block_size == 256 and not splitk:
@@ -2745,7 +2745,6 @@ def test_gpu_sm120_gluon_w8a8_ineligible_fallbacks(
     x_fb = torch.randn(rows, in_features, dtype=torch.bfloat16, device="cuda") * 0.05
     out_fb, launched_fb = _record_triton_launches(lambda: F.linear(x_fb, w_fb))
     assert "trellis_gluon_w8a8_kernel" not in launched_fb
-    assert "trellis_gluon_w8a8_reduce_kernel" not in launched_fb
     w_fb_i8 = _decode_trellis_to_int8(
         w_fb.bitstreams,
         w_fb.block_scales,
@@ -2974,7 +2973,7 @@ def test_gpu_sm120_w8a8_gemv_launches_and_matches_int8(
         actual, launched = _record_triton_launches(lambda b=active_bias: F.linear(x, weight, b))
         assert "trellis_dp4a_w8a8_gemv_kernel" in launched
         if exact_sm120_available():
-            assert ("trellis_gluon_w8a8_reduce_kernel" in launched) is splitk
+            assert ("int8_splitk_reduce_kernel" in launched) is splitk
         assert torch.equal(actual, F.linear(x, w_int8, active_bias))
 
     if variable_rows and rows == 1 and block_size == 256 and not splitk and out_features >= 64:
@@ -3127,7 +3126,7 @@ def test_gpu_sm120_w8a8_gemv_compile_and_cuda_graph() -> None:
             )
             assert "trellis_dp4a_w8a8_gemv_kernel" in launched
             if exact_sm120_available():
-                assert ("trellis_gluon_w8a8_reduce_kernel" in launched) is expect_sk
+                assert ("int8_splitk_reduce_kernel" in launched) is expect_sk
             torch.cuda.synchronize()
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph):

@@ -21,15 +21,12 @@ from piper_kernels._triton.primitives import (
     default_triton_compile,
 )
 from piper_kernels._triton.runtime import device_context
-from piper_kernels.ops._linear.convrot.int8.triton import (
-    INT8_SPLITK_REDUCE_BLOCK_N,
-    int8_splitk_reduce_kernel,
-)
 from piper_kernels.weights.trellis._amd.gemv_int8 import (
     gluon_int8_dot4_gemv_accumulate_k_blocks,
 )
 
 from .._policy import GluonW8A8Launch
+from .._splitk_reduce import launch_w8a8_splitk_reduce
 from .policy import Rdna4Int8GemvSchedule
 
 
@@ -229,25 +226,16 @@ def launch_w8a8_gemv(
             num_warps=schedule.num_warps,
         )
         if partial is not None:
-            reduce_tiles = triton.cdiv(launch.n, INT8_SPLITK_REDUCE_BLOCK_N)
-            int8_splitk_reduce_kernel[(reduce_tiles, launch.m)](
+            launch_w8a8_splitk_reduce(
                 partial,
-                input_scale.reshape(-1),
+                input_scale,
                 row_scale,
-                bias if bias is not None else output,
-                row_scale,
-                bias if bias is not None else output,
+                bias,
                 output,
-                launch.m,
-                launch.n,
-                schedule.split_k,
-                output.stride(0),
-                block_n=INT8_SPLITK_REDUCE_BLOCK_N,
-                has_bias=launch.has_bias,
-                paired=False,
-                second_has_bias=False,
+                m=launch.m,
+                n=launch.n,
+                split_k=schedule.split_k,
                 explicit_bias_fma=False,
-                num_warps=4,
             )
     return True
 
