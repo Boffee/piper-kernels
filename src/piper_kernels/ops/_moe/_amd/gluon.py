@@ -68,7 +68,6 @@ def trellis_moe_gluon_w8a8_kernel(
     accumulator_seed: gl.constexpr,
     gather_free: gl.constexpr = False,
     num_stages: gl.constexpr = 1,
-    evict_b: gl.constexpr = False,
 ):
     """Decode variable-row MoE Trellis blocks into LDS and accumulate INT8 WMMAs."""
     pid_n = gl.program_id(0)
@@ -87,37 +86,44 @@ def trellis_moe_gluon_w8a8_kernel(
     slot_roff_ptr = row_offsets_ptr + safe_slot * roff_slot_stride
     slot_bscale_ptr = b_scale_ptr + safe_slot * bscale_slot_stride
     slot_rscale_ptr = r_scale_ptr + safe_slot * rscale_slot_stride
-    gluon_w8a8_tile_matmul(
-        a_ptr,
-        a_scale_ptr,
-        slot_bs_u32_ptr,
-        slot_bscale_ptr,
-        slot_rscale_ptr,
-        None,
-        out_ptr,
-        slot_roff_ptr,
-        pid_n,
-        m_start,
-        tile_len,
-        out_features,
-        blocks_per_row,
-        0,
-        blk_end,
-        compact_to_pair_ptr,
-        top_k,
-        block_m=block_m,
-        block_n=block_n,
-        block_k=block_k,
-        warps_m=warps_m,
-        num_warps_cfg=num_warps_cfg,
-        block_size=block_size,
-        has_bias=False,
-        accumulator_seed=accumulator_seed,
-        write_raw_int32=False,
-        gather_free=gather_free,
-        num_stages=num_stages,
-        evict_b=evict_b,
-    )
+
+    # Uniformly narrow M-tile height on partial tiles so tail experts skip unused A loads/WMMAs.
+    n_levels: gl.constexpr = 3 if block_m >= 64 else (2 if block_m >= 32 else 1)
+    for lvl in gl.static_range(n_levels):
+        if (tile_len > (0 if lvl == 0 else (block_m >> (n_levels - lvl)))) & (
+            (lvl == n_levels - 1) | (tile_len <= (block_m >> (n_levels - 1 - lvl)))
+        ):
+            gluon_w8a8_tile_matmul(
+                a_ptr,
+                a_scale_ptr,
+                slot_bs_u32_ptr,
+                slot_bscale_ptr,
+                slot_rscale_ptr,
+                None,
+                out_ptr,
+                slot_roff_ptr,
+                pid_n,
+                m_start,
+                tile_len,
+                out_features,
+                blocks_per_row,
+                0,
+                blk_end,
+                compact_to_pair_ptr,
+                top_k,
+                block_m=block_m >> (n_levels - 1 - lvl),
+                block_n=block_n,
+                block_k=block_k,
+                warps_m=min(warps_m, (block_m >> (n_levels - 1 - lvl)) // 16),
+                num_warps_cfg=num_warps_cfg,
+                block_size=block_size,
+                has_bias=False,
+                accumulator_seed=accumulator_seed,
+                write_raw_int32=False,
+                gather_free=gather_free,
+                num_stages=num_stages,
+                evict_b=True,
+            )
 
 
 def launch_moe_gluon_w8a8(
@@ -173,7 +179,6 @@ def launch_moe_gluon_w8a8(
             accumulator_seed=accumulator_seed,
             gather_free=gather_free,
             num_stages=schedule.num_stages,
-            evict_b=schedule.evict_b,
             **gluon_w8a8_compiler_options(),
             num_warps=schedule.num_warps,
         )
@@ -208,7 +213,6 @@ def compile_moe_gluon_w8a8(
             "accumulator_seed": accumulator_seed,
             "gather_free": gather_free,
             "num_stages": schedule.num_stages,
-            "evict_b": schedule.evict_b,
         },
         overrides={"out_ptr": TRITON_FLOAT_POINTER_TYPES[out_dtype]},
         options=gluon_w8a8_compiler_options(),

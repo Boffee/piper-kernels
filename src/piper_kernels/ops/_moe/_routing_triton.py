@@ -589,6 +589,52 @@ def moe_prefill_bucket_count_kernel(
     tl.store(pair_pos_ptr + p_offs, pos, mask=is_hit)
 
 
+@triton.jit(do_not_specialize=["num_slots", "max_tiles", "num_pairs"])
+def moe_prefill_bucket_scan_kernel(
+    slot_counts_ptr,
+    slot_offsets_ptr,
+    slot_tile_base_ptr,
+    tile_slots_ptr,
+    compact_to_pair_ptr,
+    num_slots,
+    max_tiles,
+    num_pairs,
+    block_s: tl.constexpr,
+    block_m: tl.constexpr,
+):
+    """Compute exclusive slot/tile offsets and mark inactive tail entries in one CTA."""
+    s_lane = tl.arange(0, block_s)
+    running_hits = tl.full((), 0, tl.int32)
+    running_tiles = tl.full((), 0, tl.int32)
+    for s_base in range(0, num_slots, block_s):
+        s_offs = s_base + s_lane
+        s_valid = s_offs < num_slots
+        cnt = tl.load(slot_counts_ptr + s_offs.to(tl.int64), mask=s_valid, other=0)
+        inc_off = tl.cumsum(cnt, axis=0)
+        tl.store(
+            slot_offsets_ptr + s_offs.to(tl.int64),
+            running_hits + inc_off - cnt,
+            mask=s_valid,
+        )
+        tiles = (cnt + (block_m - 1)) // block_m
+        inc_tiles = tl.cumsum(tiles, axis=0)
+        tl.store(
+            slot_tile_base_ptr + s_offs.to(tl.int64),
+            running_tiles + inc_tiles - tiles,
+            mask=s_valid,
+        )
+        running_hits += tl.sum(cnt, axis=0)
+        running_tiles += tl.sum(tiles, axis=0)
+
+    neg_one = tl.full((block_s,), -1, tl.int32)
+    for t_base in range(running_tiles, max_tiles, block_s):
+        t_offs = t_base + s_lane
+        tl.store(tile_slots_ptr + t_offs.to(tl.int64), neg_one, mask=t_offs < max_tiles)
+    for p_base in range(running_hits, num_pairs, block_s):
+        p_offs = p_base + s_lane
+        tl.store(compact_to_pair_ptr + p_offs.to(tl.int64), neg_one, mask=p_offs < num_pairs)
+
+
 @triton.jit
 def moe_prefill_bucket_scatter_kernel(
     pair_slots_ptr,
@@ -615,7 +661,11 @@ def moe_prefill_bucket_scatter_kernel(
     slot_off = tl.load(slot_offsets_ptr + safe_slot, mask=is_hit, other=0).to(tl.int64)
     compact_idx = slot_off + pos
     tl.store(compact_to_pair_ptr + compact_idx, p_offs.to(tl.int32), mask=is_hit)
-    tl.store(pair_to_compact_ptr + p_offs, compact_idx.to(tl.int32), mask=is_hit)
+    tl.store(
+        pair_to_compact_ptr + p_offs,
+        tl.where(is_hit, compact_idx.to(tl.int32), -1),
+        mask=valid,
+    )
 
     is_tile_start = is_hit & ((pos % block_m) == 0)
     tile_base = tl.load(slot_tile_base_ptr + safe_slot, mask=is_tile_start, other=0).to(tl.int64)

@@ -18,8 +18,7 @@ from .._schedule import (
     cdiv,
 )
 
-RDNA4_INT8_PREFILL_SPARSE_MAX_AVG_M = 64
-RDNA4_INT8_PREFILL_MID_MAX_AVG_M = 144
+RDNA4_INT8_PREFILL_SPARSE_MAX_AVG_M = 48
 _RDNA4_MOE_UNBATCHED_MAX_ROWS = 2
 RDNA4_MOE_RAW_INT8_GEMV_MAX_ROWS = 4
 _RDNA4_MOE_RAW_INT8_FUSED_DOWN_MAX_PAIR_RATIO_DENOM = 4
@@ -73,7 +72,6 @@ class Rdna4MoeGluonW8A8Schedule:
     num_warps: int
     block_k: int = 64
     num_stages: int = 1
-    evict_b: bool = False
 
 
 def select_int8_prefill_schedule(
@@ -92,16 +90,6 @@ def select_int8_prefill_schedule(
             block_m=16,
             block_n=64,
             block_k=256,
-            num_warps=4,
-            num_stages=2,
-            lds_only_fences=True,
-            use_iterative_ilp=True,
-        )
-    if avg_m <= RDNA4_INT8_PREFILL_MID_MAX_AVG_M:
-        return Int8PrefillSchedule(
-            block_m=32,
-            block_n=128,
-            block_k=128,
             num_warps=4,
             num_stages=2,
             lds_only_fences=True,
@@ -306,6 +294,19 @@ def select_rdna4_int8_decode_plan(
     )
 
 
+# (block_size % 128 == 0, tier) -> (block_n, warps_m, num_warps, block_k, num_stages)
+_RDNA4_TRELLIS_GLUON_TIERS: dict[tuple[bool, int], tuple[int, int, int, int, int]] = {
+    (True, 16): (32, 1, 4, 128, 2),
+    (False, 16): (64, 1, 4, 64, 2),
+    (True, 32): (32, 2, 4, 128, 2),
+    (False, 32): (64, 2, 4, 64, 2),
+    (True, 128): (64, 4, 8, 128, 1),
+    (False, 128): (64, 4, 8, 64, 2),
+    (True, 256): (64, 8, 16, 128, 1),
+    (False, 256): (64, 8, 16, 64, 1),
+}
+
+
 def resolve_trellis_gluon_w8a8_schedule(
     target: AcceleratorTarget,
     *,
@@ -319,50 +320,28 @@ def resolve_trellis_gluon_w8a8_schedule(
         or avg_m > RDNA4_MOE_GLUON_W8A8_MAX_AVG_M
     ):
         return None
+    # Pick bucket tile heights above avg_m to absorb routing skew without overflowing into extra
+    # weight-decode tiles; trellis_moe_gluon_w8a8_kernel adapts down on partial tiles.
     tier = (
         bucket_block_m
         if bucket_block_m is not None
-        else (
-            16
-            if avg_m <= 16
-            else (
-                32
-                if avg_m <= 32
-                else (
-                    64 if avg_m <= 64 else (128 if avg_m <= 128 else (256 if avg_m <= 256 else 512))
-                )
-            )
-        )
+        else (32 if avg_m <= 24 else (128 if avg_m <= 192 else 256))
     )
-    div128 = block_size % 128 == 0
-    if tier == 16:
-        cfg = (16, 32, 1, 4, 128, 2) if div128 else (16, 64, 1, 4, 64, 2)
-    elif tier == 32:
-        cfg = (32, 32, 2, 4, 128, 2) if div128 else (32, 64, 2, 4, 64, 2)
-    elif tier == 64:
-        cfg = (64, 64, 4, 8, 128 if div128 else 64, 2)
-    elif tier == 128:
-        cfg = (128, 64, 4, 8, 128, 1) if div128 else (128, 64, 4, 8, 64, 2)
-    elif tier == 256:
-        cfg = (256, 64, 8, 16, 128, 1) if div128 else (256, 64, 4, 8, 64, 1)
-    elif tier == 512:
-        cfg = (512, 128, 16, 32, 64, 1)
-    else:
+    cfg = _RDNA4_TRELLIS_GLUON_TIERS.get((block_size % 128 == 0, tier))
+    if cfg is None:
         return None
-    block_m, block_n, warps_m, num_warps, block_k, num_stages = cfg
+    block_n, warps_m, num_warps, block_k, num_stages = cfg
     return Rdna4MoeGluonW8A8Schedule(
-        block_m=block_m,
+        block_m=tier,
         block_n=block_n,
         warps_m=warps_m,
         num_warps=num_warps,
         block_k=block_k,
         num_stages=num_stages,
-        evict_b=True,
     )
 
 
 __all__ = [
-    "RDNA4_INT8_PREFILL_MID_MAX_AVG_M",
     "RDNA4_INT8_PREFILL_SPARSE_MAX_AVG_M",
     "RDNA4_MOE_GLUON_W8A8_MAX_AVG_M",
     "RDNA4_MOE_INT8_GEMV_MAX_AVG_M",
