@@ -39,7 +39,7 @@ def select_int8_launch_schedule(target: AcceleratorTarget) -> _schedule.Int8Laun
     return _schedule.default_int8_launch_schedule()
 
 
-def select_raw_int8_gemv_pair(  # noqa: PLR0913 - shared runtime/compile raw INT8 GEMV router
+def select_raw_int8_gemv_plan(  # noqa: PLR0913 - shared runtime/compile raw INT8 GEMV router
     target: AcceleratorTarget,
     *,
     regime: str,
@@ -52,28 +52,22 @@ def select_raw_int8_gemv_pair(  # noqa: PLR0913 - shared runtime/compile raw INT
     hidden_size: int,
     intermediate_size: int,
     gate_up_out: int,
-) -> tuple[_schedule.Int8GemvSchedule, _schedule.Int8GemvSchedule] | None:
-    """Resolve paired up/down ConvRot INT8 Gluon GEMV schedules for NVIDIA SM80+ or AMD RDNA4."""
+) -> _schedule.Int8GemvPlan | None:
+    """Resolve paired up/down ConvRot INT8 Gluon GEMV plan for NVIDIA SM80+ or AMD RDNA4."""
     if target.is_amd_hip:
-        up = _amd_policy.select_rdna4_int8_gemv_schedule(
+        return _amd_policy.select_rdna4_int8_decode_plan(
             target,
             regime=regime,
             chunk_rows=chunk_rows,
+            num_pairs=chunk_rows * top_k,
+            num_slots=num_slots,
+            active_slots_hint=active_slots_hint,
             logical_dtype=logical_dtype,
-            out_features=gate_up_out,
-            in_features=hidden_size,
-            is_down=False,
+            hidden_size=hidden_size,
+            intermediate_size=intermediate_size,
+            gate_up_out=gate_up_out,
         )
-        dn = _amd_policy.select_rdna4_int8_gemv_schedule(
-            target,
-            regime=regime,
-            chunk_rows=chunk_rows,
-            logical_dtype=logical_dtype,
-            out_features=hidden_size,
-            in_features=intermediate_size,
-            is_down=True,
-        )
-    elif target.is_nvidia_cuda:
+    if target.is_nvidia_cuda:
         expected_slots = min(num_slots, active_slots_hint) if active_slots_hint > 0 else num_slots
         up = _nvidia_policy.select_nvidia_int8_gemv_schedule(
             target,
@@ -97,11 +91,15 @@ def select_raw_int8_gemv_pair(  # noqa: PLR0913 - shared runtime/compile raw INT
             out_features=hidden_size,
             in_features=intermediate_size,
         )
-    else:
-        return None
-    if up is None or dn is None:
-        return None
-    return up, dn
+        if up is None or dn is None:
+            return None
+        return _schedule.Int8GemvPlan(
+            batched=(regime != "m1"),
+            up_schedule=up,
+            down_schedule=dn,
+            use_fused_down=(regime == "m1"),
+        )
+    return None
 
 
 def select_int8_prefill_schedule(
@@ -186,6 +184,7 @@ def plan_trellis_moe_execution(  # noqa: PLR0913 - shared runtime/compile plan i
             gate_up_out=gate_up_out,
             up_block_size=up_block_size,
             down_block_size=down_block_size,
+            chunk_rows=chunk_rows,
             up_aligned=up_aligned,
             down_aligned=down_aligned,
         )

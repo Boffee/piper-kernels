@@ -199,7 +199,7 @@ def trellis_moe_int8_dot4_gemv_kernel(
             zero_i64,
         )
         v1, v2, v3, v4, v5, v6, v7 = False, False, False, False, False, False, False
-        m0 = sp0 if per_expert_input else zero_i64
+        m0 = sp0 if per_expert_input else (sp0 // top_k)
         m1, m2, m3, m4, m5, m6, m7 = m0, m0, m0, m0, m0, m0, m0
 
     bpr64 = blocks_per_row.to(gl.int64)
@@ -354,7 +354,7 @@ def trellis_moe_int8_dot4_down_fused_kernel(
     unroll_k: gl.constexpr,
     fast_bpr2: gl.constexpr = False,
 ):
-    """Fused M=1 RDNA4 wave32 ``v_dot4_i32_i8`` Trellis ``down_proj`` + weighted reduction."""
+    """Fused sparse-decode RDNA4 wave32 ``v_dot4_i32_i8`` Trellis ``down_proj`` + reduce."""
     n0 = gl.program_id(0)
     if n0 >= out_features:
         return
@@ -471,7 +471,7 @@ def launch_trellis_int8_proj(
         grid_tiles = routing.tile_slots.shape[0] * sub_tiles
     else:
         bucket_block_m = 1
-        grid_tiles = routing.top_k
+        grid_tiles = routing.num_pairs
 
     roff_slot_stride = row_offsets.stride(0)
     bscale_slot_stride = block_scales.stride(0)
@@ -541,7 +541,7 @@ def launch_trellis_int8_down_fused(
     accumulate: bool,
     schedule: Rdna4MoeInt8GemvSchedule,
 ) -> None:
-    """Launch fused M=1 RDNA4 wave32 ``v_dot4_i32_i8`` Trellis ``down_proj`` + weighted reduce."""
+    """Launch fused sparse-decode RDNA4 wave32 ``v_dot4_i32_i8`` Trellis ``down_proj`` + reduce."""
     blocks_per_row = block_scales.shape[2]
     if out_features <= 0 or output.shape[0] <= 0:
         return
@@ -551,13 +551,9 @@ def launch_trellis_int8_down_fused(
     x_align = 8 if block_size == 256 else 4
     if x_q.data_ptr() % x_align != 0:
         x_q = x_q.clone()
-    # Dodge gfx1201's ~11 us dispatch stall cliff at 2033..2048 wave32 CTAs (65056..65536 threads);
+    # Dodge gfx1201's dispatch stall cliff at grid_x in 2033..2048 wave32 CTAs;
     # extra CTAs immediately return on `n0 >= out_features`.
-    grid_n = (
-        2064
-        if (schedule.num_warps == 1 and output.shape[0] == 1 and 2033 <= out_features <= 2048)
-        else out_features
-    )
+    grid_n = 2064 if (schedule.num_warps == 1 and 2033 <= out_features <= 2048) else out_features
     grid = (grid_n, output.shape[0])
     with device_context(x_q.device):
         trellis_moe_int8_dot4_down_fused_kernel[grid](
@@ -673,7 +669,7 @@ def compile_moe_int8_down_fused(
     fast_bpr2: bool = False,
     compile_fn: TritonCompileFn = default_triton_compile,
 ) -> triton.compiler.CompiledKernel:
-    """Compile the fused M=1 RDNA4 Gluon ``v_dot4_i32_i8`` Trellis ``down_proj`` + reduce."""
+    """Compile fused sparse-decode RDNA4 Gluon ``v_dot4_i32_i8`` Trellis ``down_proj`` + reduce."""
     out_ty = TRITON_FLOAT_POINTER_TYPES[logical_dtype]
     signature: dict[str, str] = {
         "xq_u32_ptr": "*u32",

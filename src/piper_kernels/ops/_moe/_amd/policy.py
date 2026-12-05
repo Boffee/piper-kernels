@@ -12,6 +12,7 @@ from piper_kernels.weights.trellis._layout import VALID_BLOCK_SIZES, stored_byte
 from .._schedule import (
     BATCH_BLOCK_M,
     TRELLIS_GEMV_BATCH_BLOCK_M,
+    Int8GemvPlan,
     Int8GemvSchedule,
     Int8LaunchSchedule,
     Int8PrefillSchedule,
@@ -20,10 +21,37 @@ from .._schedule import (
 
 RDNA4_INT8_PREFILL_SPARSE_MAX_AVG_M = 64
 RDNA4_INT8_PREFILL_MID_MAX_AVG_M = 144
+_RDNA4_MOE_UNBATCHED_MAX_ROWS = 2
 RDNA4_MOE_RAW_INT8_GEMV_MAX_ROWS = 4
+_RDNA4_MOE_RAW_INT8_FUSED_DOWN_MAX_PAIR_RATIO_DENOM = 4
 RDNA4_MOE_INT8_GEMV_SPARSE_MAX_AVG_M = 3
 RDNA4_MOE_INT8_GEMV_MAX_AVG_M = 8
 RDNA4_MOE_GLUON_W8A8_MAX_AVG_M = 512
+
+
+def _use_rdna4_moe_unbatched(
+    *,
+    batched: bool,
+    chunk_rows: int,
+    num_pairs: int,
+    expected_slots: int,
+) -> bool:
+    """Return True when sparse RDNA4 decode skips token bucketing (M=1 or sparse M=2)."""
+    return (not batched) or (
+        chunk_rows <= _RDNA4_MOE_UNBATCHED_MAX_ROWS and num_pairs <= max(1, expected_slots)
+    )
+
+
+def _use_rdna4_int8_fused_down(
+    *,
+    chunk_rows: int,
+    num_pairs: int,
+    expected_slots: int,
+) -> bool:
+    """Return True when RDNA4 ConvRot INT8 decode uses fused ``down_proj`` + weighted reduce."""
+    return (chunk_rows == 1) or (
+        num_pairs * _RDNA4_MOE_RAW_INT8_FUSED_DOWN_MAX_PAIR_RATIO_DENOM <= max(1, expected_slots)
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -113,6 +141,7 @@ class Rdna4MoeInt8DecodePlan:
     batched: bool
     up_schedule: Rdna4MoeInt8GemvSchedule
     down_schedule: Rdna4MoeInt8GemvSchedule
+    use_fused_down: bool = False
 
     @property
     def bucket_block_m(self) -> int:
@@ -180,15 +209,23 @@ def select_trellis_int8_decode_plan(  # noqa: PLR0913 - pairs up/down decode eli
     gate_up_out: int,
     up_block_size: int,
     down_block_size: int,
+    chunk_rows: int = 1,
     up_aligned: bool = True,
     down_aligned: bool = True,
 ) -> Rdna4MoeInt8DecodePlan | None:
     """Select the paired RDNA4 Trellis INT8 ``v_dot4_i32_i8`` GEMV decode plan when eligible."""
     if not target.is_hip_architecture(*GFX120X_ARCHITECTURES) or not (up_aligned and down_aligned):
         return None
+    eff_batched = not _use_rdna4_moe_unbatched(
+        batched=batched,
+        chunk_rows=chunk_rows,
+        num_pairs=num_pairs,
+        expected_slots=expected_slots,
+    )
+    use_fused_down = (not eff_batched) or (num_pairs <= max(1, expected_slots))
     up_sched = select_trellis_int8_gemv_schedule(
         target,
-        batched=batched,
+        batched=eff_batched,
         num_pairs=num_pairs,
         expected_slots=expected_slots,
         logical_dtype=logical_dtype,
@@ -198,7 +235,7 @@ def select_trellis_int8_decode_plan(  # noqa: PLR0913 - pairs up/down decode eli
     )
     down_sched = select_trellis_int8_gemv_schedule(
         target,
-        batched=batched,
+        batched=eff_batched,
         num_pairs=num_pairs,
         expected_slots=expected_slots,
         logical_dtype=logical_dtype,
@@ -209,26 +246,25 @@ def select_trellis_int8_decode_plan(  # noqa: PLR0913 - pairs up/down decode eli
     if up_sched is None or down_sched is None:
         return None
     return Rdna4MoeInt8DecodePlan(
-        batched=batched,
+        batched=eff_batched,
         up_schedule=up_sched,
         down_schedule=down_sched,
+        use_fused_down=use_fused_down,
     )
 
 
-def select_rdna4_int8_gemv_schedule(
+def _select_rdna4_int8_gemv_schedule(
     target: AcceleratorTarget,
     *,
-    regime: str,
+    batched: bool,
     chunk_rows: int,
     logical_dtype: torch.dtype,
     out_features: int,
     in_features: int,
     is_down: bool,
+    use_fused_down: bool,
 ) -> Int8GemvSchedule | None:
     """Select the RDNA4 wave32 ``v_dot4_i32_i8`` ConvRot INT8 MoE GEMV schedule when eligible."""
-    if regime == "prefill":
-        return None
-    batched = regime == "batched"
     if (
         not target.is_hip_architecture(*GFX120X_ARCHITECTURES)
         or logical_dtype not in (torch.float16, torch.bfloat16, torch.float32)
@@ -240,8 +276,66 @@ def select_rdna4_int8_gemv_schedule(
         return None
     block_m = RDNA4_MOE_RAW_INT8_GEMV_MAX_ROWS if batched else 1
     warps_n = 4
-    rows_per_warp = 2 if (not batched and is_down and out_features >= 2 * warps_n) else 1
+    rows_per_warp = 2 if (is_down and use_fused_down and out_features >= 2 * warps_n) else 1
     return Int8GemvSchedule(block_m=block_m, warps_n=warps_n, rows_per_warp=rows_per_warp)
+
+
+def select_rdna4_int8_decode_plan(
+    target: AcceleratorTarget,
+    *,
+    regime: str,
+    chunk_rows: int,
+    num_pairs: int,
+    num_slots: int,
+    active_slots_hint: int,
+    logical_dtype: torch.dtype,
+    hidden_size: int,
+    intermediate_size: int,
+    gate_up_out: int,
+) -> Int8GemvPlan | None:
+    """Select the paired RDNA4 ConvRot INT8 ``v_dot4_i32_i8`` MoE GEMV decode plan when eligible."""
+    if regime == "prefill" or not target.is_hip_architecture(*GFX120X_ARCHITECTURES):
+        return None
+    expected_slots = min(num_slots, active_slots_hint) if active_slots_hint > 0 else num_slots
+    eff_batched = not _use_rdna4_moe_unbatched(
+        batched=(regime == "batched"),
+        chunk_rows=chunk_rows,
+        num_pairs=num_pairs,
+        expected_slots=expected_slots,
+    )
+    use_fused_down = _use_rdna4_int8_fused_down(
+        chunk_rows=chunk_rows,
+        num_pairs=num_pairs,
+        expected_slots=expected_slots,
+    )
+    up_sched = _select_rdna4_int8_gemv_schedule(
+        target,
+        batched=eff_batched,
+        chunk_rows=chunk_rows,
+        logical_dtype=logical_dtype,
+        out_features=gate_up_out,
+        in_features=hidden_size,
+        is_down=False,
+        use_fused_down=False,
+    )
+    dn_sched = _select_rdna4_int8_gemv_schedule(
+        target,
+        batched=eff_batched,
+        chunk_rows=chunk_rows,
+        logical_dtype=logical_dtype,
+        out_features=hidden_size,
+        in_features=intermediate_size,
+        is_down=True,
+        use_fused_down=use_fused_down,
+    )
+    if up_sched is None or dn_sched is None:
+        return None
+    return Int8GemvPlan(
+        batched=eff_batched,
+        up_schedule=up_sched,
+        down_schedule=dn_sched,
+        use_fused_down=use_fused_down,
+    )
 
 
 def _resolve_gluon_w8a8_tier(tier: int, block_size: int) -> Rdna4MoeGluonW8A8Schedule | None:
@@ -433,7 +527,7 @@ __all__ = [
     "Rdna4MoeInt8GemvSchedule",
     "select_int8_launch_schedule",
     "select_int8_prefill_schedule",
-    "select_rdna4_int8_gemv_schedule",
+    "select_rdna4_int8_decode_plan",
     "select_trellis_gluon_prefill_pair",
     "select_trellis_gluon_w8a8_schedule",
     "select_trellis_int8_decode_plan",

@@ -100,6 +100,16 @@ class Int8GemvSchedule:
 
 
 @dataclass(frozen=True, slots=True)
+class Int8GemvPlan:
+    """Resolved paired zero-SMEM Gluon ConvRot INT8 MoE GEMV decode plan."""
+
+    batched: bool
+    up_schedule: Int8GemvSchedule
+    down_schedule: Int8GemvSchedule
+    use_fused_down: bool = False
+
+
+@dataclass(frozen=True, slots=True)
 class Int8PrefillSchedule:
     """ConvRot INT8 MoE grouped prefill GEMM schedule."""
 
