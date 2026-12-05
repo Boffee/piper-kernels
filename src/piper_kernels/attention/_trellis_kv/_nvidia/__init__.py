@@ -7,6 +7,7 @@ Module map:
 - ``attention_helpers.py``: shared Gluon device helpers (token resolution, windows, softmax, PV).
 - ``decode_kernel.py``: MODE 0 (low-M decode) Split-N / Split-D Gluon attention kernel.
 - ``prefill_kernel.py``: MODE 1 (cooperative prefill / MTP) Gluon attention kernel.
+- ``prefill_ws_kernel.py``: SM12x warp-specialized ping-pong MODE 1 Gluon attention kernel.
 - ``sparse_union.py``: SM80+ lock-free SMEM hash-table sparse block union Gluon kernel.
 - ``attention.py``: NVIDIA attention plan builder and frozen-kernel launch hook.
 """
