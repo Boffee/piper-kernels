@@ -451,3 +451,76 @@ def test_trellis_kv_nvidia_decode_schedule_and_split_k_invariants(
         assert mtp_sched.mode == 0
         assert mtp_sched.block_m == 16
         assert mtp_sched.tail_block_m == (32 if head_dim == 256 else 64)
+
+
+@pytest.mark.parametrize(
+    "target", [_SM80, AcceleratorTarget("cuda", "sm86"), _SM89, _SM120, _SM121]
+)
+@pytest.mark.parametrize("head_dim", [128, 256])
+def test_trellis_kv_nvidia_sparse_union_schedule_invariants(
+    target: AcceleratorTarget,
+    head_dim: int,
+) -> None:
+    max_hash_ucap = _trellis_kv_policy.NVIDIA_SPARSE_UNION_HASH_MAX_UCAP_64K
+    max_hash_blks = max_hash_ucap // 2
+    max_pad = 4096 if target.is_cuda_capability(8, 0) else 8192
+
+    for gqa in (1, 2, 3, 4, 6, 8, 12, 16):
+        for seq_q in (16, 64, 128, 1024):
+            for max_blocks in (12, 256, 512, 1024, 2048, 2560, 2600, 4096):
+                sched = _trellis_kv_policy.select_sparse_union_schedule(
+                    target,
+                    head_dim=head_dim,
+                    gqa=gqa,
+                    seq_q=seq_q,
+                    max_blocks=max_blocks,
+                    per_query=True,
+                )
+                if max_blocks <= max_hash_blks:
+                    assert sched is not None
+                    group_q, block_m, max_ratio = sched
+                    assert 2 <= group_q <= 32
+                    assert block_m == 64
+                    assert group_q * gqa <= block_m
+                    assert 2 <= max_ratio <= group_q
+                    # Always stays within the 64 KB SMEM hash-union capacity (no bitonic sort).
+                    assert min(group_q, max_ratio) * max_blocks <= max_hash_ucap
+                    if max_blocks <= 512:
+                        # Common topk<=512 stays inside the 32 KB (3 CTAs/SM) hash-union tier.
+                        assert (
+                            min(group_q, max_ratio) * max_blocks
+                            <= _trellis_kv_policy.NVIDIA_SPARSE_UNION_HASH_MAX_UCAP_32K
+                        )
+                elif target.is_cuda_capability(8, 0):
+                    assert sched is None
+                else:
+                    assert sched is not None
+                    group_q, block_m, max_ratio = sched
+                    # Triton bitonic fallback encodes q_loc in 4 bits (G_Q <= 16).
+                    assert 2 <= group_q <= 16
+                    assert group_q * max_blocks <= max_pad
+                    assert block_m == 64
+                    assert 2 <= max_ratio <= group_q
+
+    # Per-query topk=1024/2048 at GQA=4/8 no longer drops group_q below full BLOCK_M=64 occupancy.
+    assert _trellis_kv_policy.select_sparse_union_schedule(
+        target, head_dim=head_dim, gqa=4, seq_q=256, max_blocks=1024, per_query=True
+    ) == (16, 64, 5)
+    assert _trellis_kv_policy.select_sparse_union_schedule(
+        target, head_dim=head_dim, gqa=4, seq_q=256, max_blocks=2048, per_query=True
+    ) == (16, 64, 2)
+    assert _trellis_kv_policy.select_sparse_union_schedule(
+        target, head_dim=head_dim, gqa=8, seq_q=256, max_blocks=2048, per_query=True
+    ) == (8, 64, 2)
+    assert _trellis_kv_policy.select_sparse_union_schedule(
+        target, head_dim=head_dim, gqa=2, seq_q=256, max_blocks=1024, per_query=True
+    ) == (32, 64, 5)
+
+    # 1-D shared sparse routes unlock G_Q=32 / BLOCK_M=128 on SM86+ D=128 when seq_q >= 128.
+    shared_sched = _trellis_kv_policy.select_sparse_union_schedule(
+        target, head_dim=head_dim, gqa=4, seq_q=256, max_blocks=1024, per_query=False
+    )
+    if head_dim == 128 and not target.is_cuda_capability(8, 0):
+        assert shared_sched == (32, 128, 1)
+    else:
+        assert shared_sched == (16, 64, 1)

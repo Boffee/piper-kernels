@@ -14,6 +14,18 @@ from piper_kernels._triton.targets import AcceleratorTarget
 
 from .._pool import TRELLIS_KV_STATE_BITS
 
+# NVIDIA SMEM lock-free hash-table sparse union capacity tiers (~62.5% max load factor):
+# - 32 KB SMEM (4096 slots): 2-3 CTAs/SM for u_cap <= 2560 (topk <= 512 at up to 5x union).
+# - 64 KB SMEM (8192 slots): 1-2 CTAs/SM for 2560 < u_cap <= 5120 (topk up to 2560, no sort).
+NVIDIA_SPARSE_UNION_HASH_CAP_32K = 4096
+NVIDIA_SPARSE_UNION_HASH_MAX_UCAP_32K = 2560
+NVIDIA_SPARSE_UNION_HASH_CAP_64K = 8192
+NVIDIA_SPARSE_UNION_HASH_MAX_UCAP_64K = 5120
+# 31 guarantees (blk << 5) | dup_idx can never collide with EMPTY=0xffffffff even at blk=2^27-1,
+# while still accommodating 32 identical copies for any blk < 2^27-1 with fallback armed.
+NVIDIA_SPARSE_UNION_HASH_MAX_DUPS = 31
+NVIDIA_SPARSE_UNION_HASH_WARPS = 16
+
 
 @dataclass(frozen=True, slots=True)
 class TrellisKVEncoderSchedule:
@@ -198,21 +210,39 @@ def select_sparse_union_schedule(
     is_sm80 = target.is_cuda_capability(8, 0)
     max_pad = 4096 if is_sm80 else 8192
     min_seq_q = 16 if per_query else 2
-    max_blk_limit = (max_pad // 2) if per_query else max_pad
+    max_hash_blks = NVIDIA_SPARSE_UNION_HASH_MAX_UCAP_64K // 2
+    max_blk_limit = max(max_hash_blks, max_pad // 2) if per_query else max_pad
     if seq_q < min_seq_q or gqa < 1 or gqa > 16 or max_blocks < 1 or max_blocks > max_blk_limit:
         return None
+    if per_query:
+        # Per-query sparse prefill uses BLOCK_M=64 (2 CTAs/SM at D=128, tighter per-group unions).
+        # For max_blocks <= 2560, the SMEM hash-table builder lifts the 8192-item bitonic cap
+        # and supports up to 32 queries per group (MASK_WORDS=4) for low-GQA models.
+        # Rare >2560-block routes fall back to the 4-bit Triton bitonic union (G_Q <= 16).
+        if max_blocks <= max_hash_blks:
+            group_q = min(32, 64 // gqa, seq_q)
+            ratio_cap = NVIDIA_SPARSE_UNION_HASH_MAX_UCAP_64K // max_blocks
+            max_ratio = min(group_q, max(2, min(group_q // 2, 5)), ratio_cap)
+        else:
+            group_q = min(16, 64 // gqa, seq_q, max_pad // max_blocks)
+            max_ratio = min(group_q, max(2, group_q // 2))
+        return None if group_q < 2 else (group_q, 64, max_ratio)
+    # 1-D shared sparse routes have zero union inflation; pack up to BLOCK_M=128 (G_Q <= 32).
     target_bm = 64 if (head_dim == 256 or is_sm80) else (128 if seq_q >= 128 else 64)
-    pad_q_cap = (max_pad // max_blocks) if per_query else 16
-    group_q = min(16, target_bm // gqa, seq_q, pad_q_cap)
-    if group_q < 2 or (not per_query and (seq_q * gqa) <= 16):
+    group_q = min(32, target_bm // gqa, seq_q)
+    if group_q < 2 or (seq_q * gqa) <= 16:
         return None
     block_m = 64 if (target_bm == 64 or (group_q * gqa <= 64)) else 128
-    ratio_div = 3 if block_m == 128 else 2
-    max_ratio = min(group_q, max(2, group_q // ratio_div)) if per_query else 1
-    return group_q, block_m, max_ratio
+    return group_q, block_m, 1
 
 
 __all__ = [
+    "NVIDIA_SPARSE_UNION_HASH_CAP_32K",
+    "NVIDIA_SPARSE_UNION_HASH_CAP_64K",
+    "NVIDIA_SPARSE_UNION_HASH_MAX_DUPS",
+    "NVIDIA_SPARSE_UNION_HASH_MAX_UCAP_32K",
+    "NVIDIA_SPARSE_UNION_HASH_MAX_UCAP_64K",
+    "NVIDIA_SPARSE_UNION_HASH_WARPS",
     "TrellisKVDecodeSchedule",
     "TrellisKVEncoderSchedule",
     "select_decode_schedule",

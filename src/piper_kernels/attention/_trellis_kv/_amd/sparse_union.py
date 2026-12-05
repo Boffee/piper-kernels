@@ -2,7 +2,7 @@
 
 # Gluon JIT kernels use uppercase constexpr conventions, wide pointer signatures, and
 # untyped Gluon tensor locals.
-# ruff: noqa: ANN001, ANN202, N803, N806, PLR0912, PLR0913, PLR0915, PLR0917
+# ruff: noqa: ANN001, ANN202, N803, N806, PLR0913, PLR0915, PLR0917
 # pyright: reportArgumentType=false, reportAssignmentType=false, reportAttributeAccessIssue=false, reportCallIssue=false, reportGeneralTypeIssues=false, reportIndexIssue=false, reportOperatorIssue=false, reportOptionalMemberAccess=false, reportUnboundVariable=false
 
 from __future__ import annotations
@@ -10,6 +10,13 @@ from __future__ import annotations
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
+from .._sparse_union_gluon import (
+    _EMPTY_HASH_KEY,
+    _compute_union_window_bounds,
+    _count_valid_8keys,
+    _load_union_item,
+    _store_union_8slots,
+)
 from .attention_helpers import (
     _ID_SHARED,
     _lds_load_4u32,
@@ -103,34 +110,6 @@ def _hash_insert_rdna4(
 
 
 @gluon.jit
-def _tok_win_mask_u32(
-    tok_abs,
-    lo_b,
-    hi_b,
-    HAS_WIN_LEFT: gl.constexpr,
-    HAS_WIN_RIGHT: gl.constexpr,
-    G_Q: gl.constexpr,
-):
-    """Return G_Q-bit query-validity mask for token position ``tok_abs`` in ``[lo_b+q, hi_b+q]``."""
-    FULL: gl.constexpr = 0xFFFFFFFF if G_Q == 32 else ((1 << G_Q) - 1)
-    layout: gl.constexpr = tok_abs.type.layout
-    m = gl.full(tok_abs.shape, FULL, dtype=gl.uint32, layout=layout)
-    if HAS_WIN_LEFT:
-        sh_l = gl.maximum(0, gl.minimum(tok_abs - lo_b + 1, 32)).to(gl.uint64)
-        mask_l = ((gl.full(tok_abs.shape, 1, dtype=gl.uint64, layout=layout) << sh_l) - 1).to(
-            gl.uint32
-        )
-        m = m & mask_l
-    if HAS_WIN_RIGHT:
-        sh_r = gl.maximum(0, gl.minimum(tok_abs - hi_b, 32)).to(gl.uint64)
-        mask_r = (gl.full(tok_abs.shape, 0xFFFFFFFF, dtype=gl.uint64, layout=layout) << sh_r).to(
-            gl.uint32
-        )
-        m = m & mask_r
-    return m
-
-
-@gluon.jit
 def _build_sparse_union_hash_rdna4_kernel(
     bt_ptr,
     nb_ptr,
@@ -181,46 +160,18 @@ def _build_sparse_union_hash_rdna4_kernel(
     n_groups = gl.num_programs(0).to(gl.int64)
     q0 = (pid_g * G_Q).to(gl.int32)
 
-    HAS_WIN: gl.constexpr = HAS_WIN_LEFT or HAS_WIN_RIGHT
-    zero32 = gl.zeros((), dtype=gl.int32)
-    if HAS_WIN:
-        zero64 = gl.zeros((), dtype=gl.int64)
-        lim64 = zero64 + 0x3FFFFFFF
-        q_base = (
-            gl.load(q_offsets_ptr + b).to(gl.int64) if HAS_Q_OFFSETS else (zero64 + q_offset_scalar)
-        )
-        q0_64 = q0.to(gl.int64)
-        if HAS_WIN_LEFT:
-            wl64 = zero64 + win_left
-            # Exact clamp of (q_base + q0 - wl64) to [-32, 0x3FFFFFFF] without int64 overflow.
-            d_pos = gl.minimum(q_base - wl64, lim64) + q0_64
-            g_neg = q_base + q0_64
-            g_neg_c = gl.maximum(g_neg, zero64 - 33)
-            lo_neg = gl.where(wl64 > (g_neg_c + 32), zero64 - 32, g_neg - wl64)
-            lo_64 = gl.where(q_base >= 0, d_pos, lo_neg)
-            lo_b = gl.maximum(-32, gl.minimum(0x3FFFFFFF, lo_64)).to(gl.int32)
-        else:
-            lo_b = zero32
-        if HAS_WIN_RIGHT:
-            wr64 = zero64 + win_right
-            # Exact clamp of (q_base + q0 + wr64) to [-32, 0x3FFFFFFF] without int64 overflow.
-            g_hi = gl.minimum(gl.minimum(q_base, lim64) + q0_64, lim64)
-            hi_raw = gl.where(g_hi >= 0, g_hi + gl.minimum(wr64, lim64 - g_hi), g_hi + wr64)
-            hi_b = gl.maximum(-32, gl.minimum(0x3FFFFFFF, hi_raw)).to(gl.int32)
-        else:
-            hi_b = zero32
-    else:
-        lo_b = zero32
-        hi_b = zero32
+    lo_b, hi_b = _compute_union_window_bounds(
+        q_offsets_ptr, b, q0, win_left, win_right, q_offset_scalar,
+        HAS_Q_OFFSETS, HAS_WIN_LEFT, HAS_WIN_RIGHT,
+    )  # fmt: skip
 
     SMEM_U32: gl.constexpr = HASH_CAP * 2
     smem = gl.allocate_shared_memory(gl.uint32, [SMEM_U32], _ID_SHARED)
     smem_addr = gl.inline_asm("v_mov_b32 $0, $1;", ("=v", "v"), [smem], gl.int32, is_pure=False)
     MASK_LDS_OFF: gl.constexpr = HASH_CAP * 4
-    EMPTY: gl.constexpr = 0xFFFFFFFF
 
     # 1. Clear key and mask arrays in 32 KB LDS.
-    empty_v = gl.full([THREADS], EMPTY, gl.uint32, layout)
+    empty_v = gl.full([THREADS], _EMPTY_HASH_KEY, gl.uint32, layout)
     zero_v = gl.zeros([THREADS], gl.uint32, layout)
     th_lds_base = smem_addr + tid * 4
     STRIDE_B: gl.constexpr = THREADS * 4
@@ -230,44 +181,30 @@ def _build_sparse_union_hash_rdna4_kernel(
     _wait_dscnt0()
     gl.barrier()
 
-    # 2. Stream all G_Q * max_blocks entries into the lock-free LDS hash table.
+    # 2. Stream all G_Q * max_blocks entries into the lock-free LDS hash table (division-free).
     total_items = G_Q * max_blocks
     n_iters = (total_items + THREADS - 1) // THREADS
+    q_step = THREADS // max_blocks
+    s_step = THREADS % max_blocks
+    q_loc = tid // max_blocks
+    slot = tid % max_blocks
     bt_bh_base = bt_ptr + b * bt_sb + (h * bt_sh if SPARSE_PER_HEAD else 0)
     nb_b_base = nb_ptr + b * nb_sb
     th_ovf = gl.zeros([THREADS], gl.uint32, layout)
+    one_v = gl.full([THREADS], 1, gl.uint32, layout)
 
-    for it in range(n_iters):
-        idx = it * THREADS + tid
-        in_it = idx < total_items
-        q_loc = gl.where(in_it, idx // max_blocks, 0)
-        slot = gl.where(in_it, idx % max_blocks, 0)
-        q_abs = q0 + q_loc
-        in_q = in_it & (q_loc < G_Q) & (q_abs < seq_q)
-        nb = gl.load(
-            nb_b_base + gl.where(in_q, q_abs, 0).to(gl.int64) * nb_sq, mask=in_q, other=0
-        ).to(gl.int32)
-        nb = gl.maximum(0, gl.minimum(nb, max_blocks))
-        valid_slot = in_q & (slot < nb)
-        blk = gl.load(
-            bt_bh_base
-            + gl.where(valid_slot, q_abs, 0).to(gl.int64) * bt_sq
-            + gl.where(valid_slot, slot, 0).to(gl.int64),
-            mask=valid_slot,
-            other=-1,
-        ).to(gl.int32)
-        valid = valid_slot & (blk >= 0) & (blk < max_valid_blk)
-        if HAS_WIN:
-            t0_in = blk * 4
-            if HAS_WIN_LEFT:
-                valid = valid & ((t0_in + 3) >= (lo_b + q_loc))
-            if HAS_WIN_RIGHT:
-                valid = valid & (t0_in <= (hi_b + q_loc))
-        key = blk.to(gl.uint32) << 5
-        q_bit = gl.full([THREADS], 1, gl.uint32, layout) << q_loc.to(gl.uint32)
+    for _ in range(n_iters):
+        valid_u32, key, q_bit = _load_union_item(
+            bt_bh_base, nb_b_base, bt_sq, nb_sq, q0, q_loc, slot, seq_q,
+            max_blocks, max_valid_blk, lo_b, hi_b, one_v, G_Q, HAS_WIN_LEFT, HAS_WIN_RIGHT,
+        )  # fmt: skip
         th_ovf = _hash_insert_rdna4(
-            smem_addr, valid.to(gl.uint32), key, q_bit, th_ovf, HASH_CAP, MASK_LDS_OFF
+            smem_addr, valid_u32, key, q_bit, th_ovf, HASH_CAP, MASK_LDS_OFF
         )
+        slot = slot + s_step
+        wrap = slot >= max_blocks
+        slot = gl.where(wrap, slot - max_blocks, slot)
+        q_loc = q_loc + q_step + wrap.to(gl.int32)
 
     gl.barrier()
 
@@ -292,9 +229,7 @@ def _build_sparse_union_hash_rdna4_kernel(
     )
     ks = (k0, k1, k2, k3, k4, k5, k6, k7)
     ms = (m0, m1, m2, m3, m4, m5, m6, m7)
-    my_cnt = gl.zeros([THREADS], gl.uint32, layout)
-    for s in gl.static_range(8):
-        my_cnt = my_cnt + (ks[s] != EMPTY).to(gl.uint32)
+    my_cnt = _count_valid_8keys(ks)
     w_ovf, _ = gl.inline_asm_elementwise(
         "v_cmp_ne_u32_e32 vcc_lo, 0, $2;\n\t"
         "s_cmp_lg_u32 vcc_lo, 0;\n\t"
@@ -351,44 +286,10 @@ def _build_sparse_union_hash_rdna4_kernel(
     # 5. Compact non-empty slots into global union block + mask buffers.
     out_base = (bh * n_groups + pid_g) * u_cap
     cur_gid = (warp_base + th_off_in_warp).to(gl.int64)
-    for s in gl.static_range(8):
-        kv = ks[s]
-        mv = ms[s]
-        is_v = kv != EMPTY
-        do_st = is_v & (~overflow) & (cur_gid < u_cap)
-        blk_out = (kv >> 5).to(gl.int32)
-        safe_g = gl.where(do_st, cur_gid, 0)
-        gl.store(out_blk_ptr + out_base + safe_g, blk_out, mask=do_st)
-        m_base = (out_base + safe_g) * MASK_WORDS
-        if MASK_WORDS == 2:
-            if HAS_WIN:
-                t0 = blk_out * 4
-                m01 = (
-                    mv & _tok_win_mask_u32(t0 + 0, lo_b, hi_b, HAS_WIN_LEFT, HAS_WIN_RIGHT, G_Q)
-                ) | (
-                    (mv & _tok_win_mask_u32(t0 + 1, lo_b, hi_b, HAS_WIN_LEFT, HAS_WIN_RIGHT, G_Q))
-                    << 16
-                )
-                m23 = (
-                    mv & _tok_win_mask_u32(t0 + 2, lo_b, hi_b, HAS_WIN_LEFT, HAS_WIN_RIGHT, G_Q)
-                ) | (
-                    (mv & _tok_win_mask_u32(t0 + 3, lo_b, hi_b, HAS_WIN_LEFT, HAS_WIN_RIGHT, G_Q))
-                    << 16
-                )
-            else:
-                m01 = mv | (mv << 16)
-                m23 = m01
-            gl.store(out_mask_ptr + m_base + 0, m01.to(gl.int32), mask=do_st)
-            gl.store(out_mask_ptr + m_base + 1, m23.to(gl.int32), mask=do_st)
-        elif HAS_WIN:
-            t0 = blk_out * 4
-            for j in gl.static_range(4):
-                mj = mv & _tok_win_mask_u32(t0 + j, lo_b, hi_b, HAS_WIN_LEFT, HAS_WIN_RIGHT, G_Q)
-                gl.store(out_mask_ptr + m_base + j, mj.to(gl.int32), mask=do_st)
-        else:
-            for j in gl.static_range(4):
-                gl.store(out_mask_ptr + m_base + j, mv.to(gl.int32), mask=do_st)
-        cur_gid = cur_gid + is_v.to(gl.int64)
+    _store_union_8slots(
+        out_blk_ptr, out_mask_ptr, out_base, cur_gid, ks, ms,
+        overflow, u_cap, lo_b, hi_b, G_Q, MASK_WORDS, HAS_WIN_LEFT, HAS_WIN_RIGHT,
+    )  # fmt: skip
 
 
 __all__ = [

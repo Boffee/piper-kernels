@@ -7,10 +7,19 @@ import torch
 from piper_kernels._triton.runtime import device_sm_count
 from piper_kernels._triton.targets import AcceleratorTarget
 
-from ..driver import AttentionPlan
+from ..driver import AttentionPlan, SparseUnionHashConfig
 from .decode_kernel import _trellis_decode_m0_nvidia_kernel
-from .policy import select_decode_schedule, select_split_k
+from .policy import (
+    NVIDIA_SPARSE_UNION_HASH_MAX_DUPS,
+    NVIDIA_SPARSE_UNION_HASH_MAX_UCAP_64K,
+    select_decode_schedule,
+    select_split_k,
+)
 from .prefill_kernel import _trellis_prefill_m1_nvidia_kernel
+from .sparse_union import (
+    _build_sparse_union_hash_nvidia_kernel,
+    select_nvidia_sparse_union_hash_kwargs,
+)
 
 
 def _reduce_config_nvidia(has_frozen: bool, eff_split_k: int) -> tuple[int, int]:
@@ -67,6 +76,12 @@ def plan_attention_nvidia(
             else _trellis_prefill_m1_nvidia_kernel
         ),
         frozen_kwargs=frozen_kwargs,
+        sparse_union_hash=SparseUnionHashConfig(
+            kernel=_build_sparse_union_hash_nvidia_kernel,
+            max_ucap=NVIDIA_SPARSE_UNION_HASH_MAX_UCAP_64K,
+            max_dups=NVIDIA_SPARSE_UNION_HASH_MAX_DUPS,
+            kwargs=select_nvidia_sparse_union_hash_kwargs,
+        ),
     )
 
 
