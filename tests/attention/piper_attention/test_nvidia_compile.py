@@ -504,6 +504,7 @@ def _select_trellis_decode_kernel(sched: _trellis_nvidia.policy.TrellisKVDecodeS
         pytest.param(128, 8, 2, 2, True, False, False, id="m0_d128_k2_sparse"),
         pytest.param(128, 32, 4, 4, False, False, False, id="m1_d128_bm64_k4"),
         pytest.param(128, 128, 4, 4, False, False, True, id="m1_d128_bm128_k4_win"),
+        pytest.param(128, 128, 5, 3, False, False, True, id="m1_d128_bm128_k5v3_win"),
         pytest.param(128, 128, 6, 6, False, False, False, id="m1_d128_bm128_k6"),
         pytest.param(256, 8, 5, 5, False, False, True, id="m0_d256_k5_win"),
         pytest.param(256, 8, 6, 6, False, False, True, id="m0_d256_k6_win"),
@@ -511,6 +512,7 @@ def _select_trellis_decode_kernel(sched: _trellis_nvidia.policy.TrellisKVDecodeS
         pytest.param(256, 12, 6, 6, True, True, True, id="m0_d256_k6_spq_win"),
         pytest.param(256, 32, 4, 4, True, True, True, id="m1_d256_k4_spq_win"),
         pytest.param(256, 64, 3, 3, False, False, True, id="m1_d256_bm64_k3_win"),
+        pytest.param(256, 64, 5, 5, False, False, True, id="m1_d256_bm64_k5_win"),
         pytest.param(256, 64, 6, 6, False, False, True, id="m1_d256_bm64_k6_win"),
     ],
 )
@@ -574,8 +576,7 @@ def test_trellis_kv_nvidia_decode_zero_spills(
     assert "ld.global.cs." in compiled.asm["ptx"]
     if sched.mode == 1:
         assert "ldmatrix.sync.aligned.m8n8.x4.shared.b16" in compiled.asm["ptx"]
-        if k_bpw == 4:
-            assert "st.shared.v4.u32" in compiled.asm["ptx"]
+        assert "st.shared.v4.u32" in compiled.asm["ptx"]
         if sched.warp_specialized:
             assert "setmaxnreg." in compiled.asm["ptx"]
             assert "mbarrier.try_wait." in compiled.asm["ptx"]

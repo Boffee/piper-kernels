@@ -3,8 +3,8 @@
 Uses Triton Gluon ``gl.warp_specialize`` with dynamic ``setmaxnreg`` reallocation and
 ``mbarrier`` ring synchronization to overlap INT32 Trellis KV decoding + 4x4 V-transpose
 on producer warps directly against Tensor Core QK/PV MMAs and SFU softmax on consumer warps:
-- ``HEAD_DIM == 128, BLOCK_M == 128``: 4 producer warps (64 regs) + 8 consumer warps (216 regs),
-  3-stage SMEM ring (68 KB dense / 72 KB union <= 99 KB).
+- ``HEAD_DIM == 128, BLOCK_M == 128``: 4 producer warps (64/80/88 regs by BPW)
+  + 8 consumer warps (216/208/200 regs), 3-stage SMEM ring (68 KB dense / 72 KB union <= 99 KB).
 - ``HEAD_DIM == 256, BLOCK_M == 64``:  8 producer warps (64 regs) + 8 consumer warps (192 regs),
   2-stage SMEM ring (84 KB <= 99 KB).
 """
@@ -144,16 +144,15 @@ def _m1_ws_producer(
     meta_base = shared_address(meta_smem)
     kv_st_base = kv_addr + ((d_half * 8192) if SPLIT_D else zero_i32)
     tok_w0, tok_w1 = w_sub * 8 + gid, w_sub * 8 + gid + 32
-    k_st0, v_st0 = _m1_kv_smem_store_addrs(
-        kv_st_base, w_sub, gid, g_lo, g_hi, tid4, V_SMEM_OFF, K_BPW, V_BPW
-    )
+    k_st0, v_st0 = _m1_kv_smem_store_addrs(kv_st_base, w_sub, gid, g_lo, g_hi, tid4, V_SMEM_OFF)
 
     h_kv64 = h_kv.to(gl.int64)
     h_meta_off = h_kv64 * PAGE_TOK
-    # BPW <= 4 fits overlapped global prefetch before mbarrier.wait inside 64 producer regs
-    # (except D=256 union-mask, which uses the 2-pass loop like BPW 5/6 to stay zero-spill).
-    OVERLAP_LOADS: gl.constexpr = (
-        (K_BPW <= 4) and (V_BPW <= 4) and (not (SPLIT_D and HAS_UNION_MASK))
+    # Overlapped global prefetch before mbarrier.wait fits inside PROD_REGS (64/80/88) across
+    # all K2..K6 / V2..V6 rates (except D=256 union-mask, which uses the 2-pass runtime loop).
+    OVERLAP_LOADS: gl.constexpr = not (SPLIT_D and HAS_UNION_MASK)
+    PREFETCH_BOTH_PASSES: gl.constexpr = (
+        (not SPLIT_D) and (not HAS_UNION_MASK) and (not HAS_SPARSE_WINDOW)
     )
 
     n_tiles = t_end - t_start
@@ -184,7 +183,7 @@ def _m1_ws_producer(
                 SPLIT_D, PAGE_TOK, V_WPB, V_BPW,
             )  # fmt: skip
 
-            if not SPLIT_D and not HAS_UNION_MASK and not HAS_SPARSE_WINDOW:
+            if PREFETCH_BOTH_PASSES:
                 # D=128 dense/windowed has enough producer reg headroom to prefetch Pass 1 too.
                 p1_p64, p1_t64, p1_ks, p1_vs, p1_kb = _m1_load_k_and_scales(
                     p1_pid, p1_tip, p1_val, h_kv64, h_meta_off, kv_ptrs, d_half, is_last_d, tid4,
@@ -477,6 +476,11 @@ def _trellis_prefill_m1_ws_sm12x_nvidia_kernel(
     META_STAGE_BYTES: gl.constexpr = 2048 if (SPLIT_D or HAS_UNION_MASK) else 1024
     N_STAGES: gl.constexpr = 2 if SPLIT_D else 3
     PROD_WARPS: gl.constexpr = 8 if SPLIT_D else 4
+    PROD_REGS: gl.constexpr = (
+        88
+        if ((not SPLIT_D) and (K_BPW == 5 or V_BPW == 5))
+        else (80 if ((not SPLIT_D) and (K_BPW == 6 or V_BPW == 6)) else 64)
+    )
     KV_ALLOC_STAGES: gl.constexpr = 2 if SPLIT_D else 4
 
     m_block = gl.program_id(0)
@@ -565,7 +569,7 @@ def _trellis_prefill_m1_ws_sm12x_nvidia_kernel(
             ),
         ],
         worker_num_warps=[PROD_WARPS],
-        worker_num_regs=[64],
+        worker_num_regs=[PROD_REGS],
     )  # fmt: skip
 
     for s in gl.static_range(N_STAGES):
