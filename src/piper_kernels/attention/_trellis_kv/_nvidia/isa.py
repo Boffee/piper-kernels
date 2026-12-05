@@ -246,6 +246,59 @@ def lds_v4_u32(addr, offset: gl.constexpr = 0):
 
 
 @gluon.jit
+def ldmatrix_x4_shared(addr, offset: gl.constexpr = 0):
+    """Load four 8x16-byte SMEM matrices into four ``u32`` MMA B-operand fragments."""
+    return gl.inline_asm_elementwise(
+        f"ldmatrix.sync.aligned.m8n8.x4.shared.b16 {{$0, $1, $2, $3}}, [$4+{offset}];",
+        "=r,=r,=r,=r,r",
+        [addr],
+        dtype=(gl.uint32, gl.uint32, gl.uint32, gl.uint32),
+        is_pure=False,
+        pack=1,
+    )
+
+
+@gluon.jit
+def transpose_4x4_bytes_gid(x, sel1, sel2):
+    """Transpose 4x4 int8 bytes across 4 ``gid`` lanes ``(g_lo = 0..3)`` via butterfly + prmt."""
+    return gl.inline_asm_elementwise(
+        asm=(
+            "{\n\t"
+            ".reg .b32 t, p, u;\n\t"
+            "shfl.sync.bfly.b32 t, $1, 4, 31, 0xffffffff;\n\t"
+            "prmt.b32 p, $1, t, $2;\n\t"
+            "shfl.sync.bfly.b32 u, p, 8, 31, 0xffffffff;\n\t"
+            "prmt.b32 $0, p, u, $3;\n\t"
+            "}"
+        ),
+        constraints="=&r,r,r,r",
+        args=[x.to(gl.uint32), sel1.to(gl.uint32), sel2.to(gl.uint32)],
+        dtype=gl.uint32,
+        is_pure=True,
+        pack=1,
+    )
+
+
+@gluon.jit
+def swizzle_p_u8x4_tid4(x, sel):
+    """Pack ``[t0,t1,t8,t9]``/``[t2,t3,t10,t11]`` pairs across ``tid4`` bit 0 into 4-token quads."""
+    return gl.inline_asm_elementwise(
+        asm=(
+            "{\n\t"
+            ".reg .b32 t;\n\t"
+            "shfl.sync.bfly.b32 t, $1, 1, 31, 0xffffffff;\n\t"
+            "prmt.b32 $0, $1, t, $2;\n\t"
+            "}"
+        ),
+        constraints="=&r,r,r",
+        args=[x.to(gl.uint32), sel.to(gl.uint32)],
+        dtype=gl.uint32,
+        is_pure=True,
+        pack=1,
+    )
+
+
+@gluon.jit
 def sts_u32(addr, val, offset: gl.constexpr = 0):
     gl.inline_asm(
         f"st.shared.u32 [$0+{offset}], $1;",
@@ -456,6 +509,34 @@ def _burst_word(burst, idx: gl.constexpr, K: gl.constexpr):
         else (w1 if r6 == 1 else (w2 if r6 == 2 else (w3 if r6 == 3 else (w4 if r6 == 4 else w5))))
     )
     return shfl_idx_imm_u32(reg6, (idx & 7) >> 1, _SHFL_QUAD_C)
+
+
+@gluon.jit
+def prmt_mid_u32(lo, hi):
+    """Extract bits ``16..47`` from ``(hi << 32) | lo`` via a single ``prmt.b32``."""
+    return gl.inline_asm_elementwise(
+        asm="prmt.b32 $0, $1, $2, 0x5432;",
+        constraints="=r,r,r",
+        args=[lo.to(gl.uint32), hi.to(gl.uint32)],
+        dtype=gl.uint32,
+        is_pure=True,
+        pack=1,
+    )
+
+
+@gluon.jit
+def decode_k4_pair_local(w_cur, w_next):
+    """Decode two adjacent 4-bpw 4-weight packs (8 int8s) directly from local ``LDG.128`` words."""
+    return (
+        decode_v1_4w_from_win(w_cur, 4),
+        decode_v1_4w_from_win(prmt_mid_u32(w_cur, w_next), 4),
+    )
+
+
+@gluon.jit
+def decode_k4_overlap_word(w0, w_end, tid4):
+    """Fetch each ``tid4``'s 7-bit overlap word for local 4-bpw decode using a single quad shfl."""
+    return gl.where(tid4 < 3, shfl_idx_u32(w0, (tid4 + 1) & 3, _SHFL_QUAD_C), w_end)
 
 
 @gluon.jit

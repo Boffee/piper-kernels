@@ -132,12 +132,12 @@ def select_decode_schedule(
             maxnreg=maxnreg,
         )
     if head_dim == 256:
-        # MODE 1 Split-D: 4 M-warps (64 query rows) x 2 D-halves = 8 warps (~183 regs -> 1 CTA/SM).
+        # MODE 1 Split-D: 4 M-warps (64 Q rows) x 2 D-halves = 8 warps, 64 tok/tile, 64 KB SMEM.
         return TrellisKVDecodeSchedule(
             mode=1,
             block_m=64,
             num_warps=8,
-            tile_tokens=32,
+            tile_tokens=64,
             target_ctas_per_sm=1,
             max_splits=256,
             tail_block_m=tail_bm,
@@ -146,13 +146,13 @@ def select_decode_schedule(
             tail_num_stages=tail_stg,
         )
     if m_real <= 64:
-        # MODE 1 D=128 bm=64: 4 warps (175..215 regs, 16 KB SMEM -> 2 resident CTAs/SM).
+        # MODE 1 D=128 bm=64: 4 warps, 64 tok/tile, 32 KB SMEM -> 2 resident CTAs/SM.
         # Pin maxnreg=255 so ptxas stays in the 2-CTA/SM tier without spilling on SM80/SM120.
         return TrellisKVDecodeSchedule(
             mode=1,
             block_m=64,
             num_warps=4,
-            tile_tokens=32,
+            tile_tokens=64,
             target_ctas_per_sm=2,
             max_splits=256,
             tail_block_m=tail_bm,
