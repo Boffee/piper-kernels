@@ -5,10 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Literal
 
-from piper_kernels.ops._linear._splitk import select_int8_split_k_for_tiles, select_split_k
+from piper_kernels.ops._linear._splitk import select_split_k
 
-INT8_GEMM_BLOCK_M = 16
-INT8_GEMM_BLOCK_N = 64
 SPLITK_REDUCE_BLOCK_N = 128
 
 UNQUANTIZED_PREFILL_SPARSE_BLOCK_M = 16
@@ -79,15 +77,6 @@ def use_int8_activate_split(num_pairs: int, intermediate_size: int) -> bool:
         and 0 < num_pairs <= INT8_ACTIVATE_SPLIT_MAX_PAIRS
         and num_pairs * intermediate_size * 4 <= INT8_ACTIVATE_SPLIT_MAX_BYTES
     )
-
-
-@dataclass(frozen=True, slots=True)
-class Int8LaunchSchedule:
-    """ConvRot INT8 MoE GEMV/batched K-tiling and barrier-fence schedule."""
-
-    block_k: int
-    num_stages: int
-    lds_only_fences: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -217,23 +206,6 @@ def select_prefill_block_m(
     return sparse_m if avg_m <= sparse_m else dense_m
 
 
-def select_int8_split_k(
-    num_sms: int,
-    active_slots: int,
-    out_features: int,
-    in_features: int,
-    block_k: int,
-) -> int:
-    """Select Split-K count for ConvRot INT8 MoE projections."""
-    return select_int8_split_k_for_tiles(
-        num_sms,
-        output_tiles=active_slots * cdiv(out_features, INT8_GEMM_BLOCK_N),
-        in_features=in_features,
-        block_k=block_k,
-        weight_bytes=active_slots * out_features * in_features,
-    )
-
-
 def select_trellis_split_k(
     num_sms: int,
     active_tiles: int,
@@ -256,15 +228,14 @@ def select_trellis_split_k(
     )
 
 
-def build_int8_prefill_schedule(
-    launch: Int8LaunchSchedule,
+def default_int8_prefill_schedule(
     *,
     chunk_rows: int,
     top_k: int,
     num_slots: int,
     active_slots_hint: int,
 ) -> Int8PrefillSchedule:
-    """Resolve grouped prefill INT8 tiling from a target's base launch schedule."""
+    """Return the portable baseline ConvRot INT8 MoE grouped prefill schedule."""
     block_m = select_prefill_block_m(
         chunk_rows,
         top_k,
@@ -277,24 +248,17 @@ def build_int8_prefill_schedule(
         return Int8PrefillSchedule(
             block_m=block_m,
             block_n=PREFILL_INT8_SPARSE_BLOCK_N,
-            block_k=launch.block_k,
+            block_k=PREFILL_INT8_DENSE_BLOCK_K,
             num_warps=4,
-            num_stages=launch.num_stages,
-            lds_only_fences=launch.lds_only_fences,
+            num_stages=1,
         )
     return Int8PrefillSchedule(
         block_m=block_m,
         block_n=PREFILL_INT8_DENSE_BLOCK_N,
         block_k=PREFILL_INT8_DENSE_BLOCK_K,
         num_warps=8,
-        num_stages=launch.num_stages,
-        lds_only_fences=launch.lds_only_fences,
+        num_stages=1,
     )
-
-
-def default_int8_launch_schedule() -> Int8LaunchSchedule:
-    """Return the portable baseline ConvRot INT8 MoE launch schedule."""
-    return Int8LaunchSchedule(block_k=64, num_stages=1, lds_only_fences=False)
 
 
 def select_unquantized_prefill_schedule(

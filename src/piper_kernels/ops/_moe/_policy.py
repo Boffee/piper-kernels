@@ -22,21 +22,21 @@ type TrellisGluonPrefillPlan = (
 
 
 @dataclass(frozen=True, slots=True)
+class Int8MoeExecutionPlan:
+    """Resolved ConvRot INT8 MoE execution plan shared by runtime and offline compile."""
+
+    kind: Literal["gemv", "prefill"]
+    chunk_rows: int
+    gemv_plan: _schedule.Int8GemvPlan | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class TrellisMoeExecutionPlan:
     """Resolved ConvRot Trellis MoE execution plan shared by runtime and offline compile."""
 
     kind: Literal["w8a8_decode", "prefill"]
     chunk_rows: int
     decode_plan: TrellisW8A8DecodePlan | None = None
-
-
-def select_int8_launch_schedule(target: AcceleratorTarget) -> _schedule.Int8LaunchSchedule:
-    """Resolve the INT8 decode launch schedule for ``target``."""
-    if target.is_nvidia_cuda:
-        return _nvidia_policy.select_int8_launch_schedule(target)
-    if target.is_amd_hip:
-        return _amd_policy.select_int8_launch_schedule(target)
-    return _schedule.default_int8_launch_schedule()
 
 
 def select_raw_int8_gemv_plan(  # noqa: PLR0913 - shared runtime/compile raw INT8 GEMV router
@@ -102,6 +102,59 @@ def select_raw_int8_gemv_plan(  # noqa: PLR0913 - shared runtime/compile raw INT
     return None
 
 
+def plan_int8_moe_execution(
+    target: AcceleratorTarget,
+    *,
+    rows: int,
+    top_k: int,
+    num_slots: int,
+    active_slots_hint: int,
+    logical_dtype: torch.dtype,
+    hidden_size: int,
+    intermediate_size: int,
+    gate_up_out: int,
+    weights_aligned: bool = True,
+) -> Int8MoeExecutionPlan:
+    """Resolve whether ConvRot INT8 MoE runs zero-SMEM Gluon GEMV or grouped prefill."""
+    bytes_per_pair = _schedule.prefill_bytes_per_pair(
+        is_int8=True,
+        hidden_size=hidden_size,
+        intermediate_size=intermediate_size,
+        gate_up_out=gate_up_out,
+        logical_elem_bytes=logical_dtype.itemsize,
+    )
+    regime, chunk_rows = _schedule.select_moe_execution_regime(rows, top_k, bytes_per_pair)
+    gemv_plan = (
+        select_raw_int8_gemv_plan(
+            target,
+            regime=regime,
+            rows=rows,
+            chunk_rows=min(rows, chunk_rows),
+            top_k=top_k,
+            num_slots=num_slots,
+            active_slots_hint=active_slots_hint,
+            logical_dtype=logical_dtype,
+            hidden_size=hidden_size,
+            intermediate_size=intermediate_size,
+            gate_up_out=gate_up_out,
+        )
+        if weights_aligned
+        else None
+    )
+    if gemv_plan is not None:
+        return Int8MoeExecutionPlan(
+            kind="gemv",
+            chunk_rows=chunk_rows,
+            gemv_plan=gemv_plan,
+        )
+    prefill_chunk_rows = (
+        chunk_rows
+        if regime == "prefill"
+        else _schedule.select_prefill_chunk_rows(rows, top_k, bytes_per_pair)
+    )
+    return Int8MoeExecutionPlan(kind="prefill", chunk_rows=prefill_chunk_rows)
+
+
 def select_int8_prefill_schedule(
     target: AcceleratorTarget,
     *,
@@ -111,6 +164,14 @@ def select_int8_prefill_schedule(
     active_slots_hint: int,
 ) -> _schedule.Int8PrefillSchedule:
     """Resolve the INT8 grouped prefill schedule for ``target``."""
+    if target.is_nvidia_cuda:
+        return _nvidia_policy.select_int8_prefill_schedule(
+            target,
+            chunk_rows=chunk_rows,
+            top_k=top_k,
+            num_slots=num_slots,
+            active_slots_hint=active_slots_hint,
+        )
     if target.is_amd_hip:
         return _amd_policy.select_int8_prefill_schedule(
             target,
@@ -119,8 +180,7 @@ def select_int8_prefill_schedule(
             num_slots=num_slots,
             active_slots_hint=active_slots_hint,
         )
-    return _schedule.build_int8_prefill_schedule(
-        select_int8_launch_schedule(target),
+    return _schedule.default_int8_prefill_schedule(
         chunk_rows=chunk_rows,
         top_k=top_k,
         num_slots=num_slots,

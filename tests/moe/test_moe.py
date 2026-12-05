@@ -91,7 +91,7 @@ def _compile_nvidia_and_assert_clean(
         limit = 0 if max_spill_stores is None else max_spill_stores.get(name, 0)
         assert spills_by_hash[kernel.hash] <= limit
         assert kernel.metadata.shared <= _SM120_SHARED_MEMORY_LIMIT
-        if check_int8_mma and name.startswith(("int8_matmul", "int8_grouped")):
+        if check_int8_mma and name.startswith("int8_grouped"):
             assert "mma.sync" in ptx or "wgmma.mma_async" in ptx
         if name in ("int8_gemv_up", "int8_gemv_down", "int8_gemv_down_fused"):
             assert kernel.metadata.shared == 0
@@ -2167,13 +2167,14 @@ def test_offline_nvidia_compile_zero_spills(
         split_k=split_k,
         accumulate=accumulate,
     )
-    assert "int8_matmul_up" in compiled
-    assert "int8_matmul_down" in compiled
     assert "int8_gemv_up" in compiled
     assert ".v4.b32" in compiled["int8_gemv_up"].asm["ptx"]
     down_key = "int8_gemv_down_fused" if split_k == 1 else "int8_gemv_down"
     assert down_key in compiled
     assert ".v4.b32" in compiled[down_key].asm["ptx"]
+    assert "int8_activate_quant" in compiled
+    assert "weighted_reduce" in compiled
+    assert ("int8_reduce" in compiled) == (split_k > 1)
 
 
 def test_offline_compile_validation_and_sm120_routing() -> None:
@@ -2211,10 +2212,14 @@ def test_offline_compile_validation_and_sm120_routing() -> None:
     with pytest.raises(ValueError, match="must be positive"):
         moe_triton.compile_moe_kernels(sm120, rows=0)
 
-    for prefill_rows, prefill_top_k in ((17, 6), (16, 65)):
-        routed = _compile_nvidia_and_assert_clean(sm120, rows=prefill_rows, top_k=prefill_top_k)
+    for prefill_rows, prefill_top_k, prefill_slots in ((17, 6, 8), (16, 65, 64)):
+        routed = _compile_nvidia_and_assert_clean(
+            sm120, rows=prefill_rows, top_k=prefill_top_k, num_slots=prefill_slots
+        )
         assert "int8_grouped_up" in routed
         assert "bucket_count" in routed
+    sparse_mid = _compile_nvidia_and_assert_clean(sm120, rows=17, top_k=6, num_slots=64)
+    assert {"int8_gemv_up", "int8_gemv_down", "bucket"}.issubset(sparse_mid)
 
     wide_sm120 = _compile_nvidia_and_assert_clean(sm120, rows=20000, top_k=6)
     assert "int8_grouped_up" in wide_sm120
@@ -2259,34 +2264,8 @@ def test_offline_compile_validation_and_sm120_routing() -> None:
 
     if sys.platform == "linux":
         gfx1201 = GPUTarget("hip", "gfx1201", 32)
-        # m1 RDNA4 INT8 seed tracks expected_bucket_tiles(top_k, ...) rather than a fixed 1 tile.
-        m1_seeded = moe_triton.compile_moe_kernels(
-            gfx1201,
-            weight_format="convrot_int8",
-            logical_dtype=torch.bfloat16,
-            rows=1,
-            top_k=4,
-            num_slots=64,
-            hidden_size=4096,
-            intermediate_size=1024,
-            group_size=256,
-        )
-        m1_unseeded = moe_triton.compile_moe_kernels(
-            gfx1201,
-            weight_format="convrot_int8",
-            logical_dtype=torch.bfloat16,
-            rows=1,
-            top_k=4,
-            num_slots=64,
-            active_slots_hint=1,
-            hidden_size=4096,
-            intermediate_size=1024,
-            group_size=256,
-        )
-        assert m1_seeded["int8_matmul_up"].hash != m1_unseeded["int8_matmul_up"].hash
-
-        # Batched RDNA4 INT8 seed tracks expected_bucket_tiles(num_pairs, num_slots, ...).
-        batched_few_slots = moe_triton.compile_moe_kernels(
+        # Rows > 4 on RDNA4 route to grouped prefill whose seed tracks expected_bucket_tiles.
+        grouped_few_slots = moe_triton.compile_moe_kernels(
             gfx1201,
             weight_format="convrot_int8",
             logical_dtype=torch.bfloat16,
@@ -2297,7 +2276,7 @@ def test_offline_compile_validation_and_sm120_routing() -> None:
             intermediate_size=512,
             group_size=256,
         )
-        batched_many_slots = moe_triton.compile_moe_kernels(
+        grouped_many_slots = moe_triton.compile_moe_kernels(
             gfx1201,
             weight_format="convrot_int8",
             logical_dtype=torch.bfloat16,
@@ -2308,7 +2287,9 @@ def test_offline_compile_validation_and_sm120_routing() -> None:
             intermediate_size=512,
             group_size=256,
         )
-        assert batched_few_slots["int8_matmul_up"].hash != batched_many_slots["int8_matmul_up"].hash
+        assert (
+            grouped_few_slots["int8_grouped_up"].hash != grouped_many_slots["int8_grouped_up"].hash
+        )
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="ROCm HIP compiler is Linux-only")
@@ -2332,21 +2313,14 @@ def test_offline_amd_compile_matrix_and_fences(
         accumulate=accumulate,
     )
     assert compiled
-    assert "int8_matmul_up" in compiled
-    assert "int8_matmul_down" in compiled
+    down_key = "int8_gemv_down_fused" if split_k == 1 else "int8_gemv_down"
+    assert {"int8_gemv_up", down_key, "int8_activate_quant", "weighted_reduce"}.issubset(compiled)
     for name, kernel in compiled.items():
-        # RDNA4 short-batch INT8 intentionally uses wide block_k=256 for cold-DRAM
-        # coalescing (matching linear/convrot/int8), staging tiles in VGPR scratch
-        # while keeping global_scratch_size == 0.
-        check_spills = not name.startswith("int8_matmul")
-        _assert_clean_amd_compile(
-            kernel,
-            arch,
-            check_vgpr_spills=check_spills,
-            check_lds_fences=name.startswith("int8_matmul"),
-        )
-        if name.startswith("int8_matmul"):
-            assert "v_wmma_i32" in kernel.asm["amdgcn"]
+        _assert_clean_amd_compile(kernel, arch, check_vgpr_spills=True)
+        if name in ("int8_gemv_up", "int8_gemv_down", "int8_gemv_down_fused"):
+            assert kernel.metadata.shared == 0
+            assert "v_dot4_i32_i8" in kernel.asm["amdgcn"]
+            assert "load_b128" in kernel.asm["amdgcn"]
 
 
 @pytest.mark.gpu
@@ -2608,35 +2582,30 @@ def test_gpu_launch_canary_int8() -> None:
     _assert_matches_reference(
         int8_first, ref_int8_up, weight_format="convrot_int8", dtype=torch.bfloat16
     )
-    if _is_rdna4_gpu() or sm80_plus_available():
-        assert "int8_moe_gemv_kernel" in int8_launches
-        assert "int8_moe_down_fused_kernel" in int8_launches
-        w_narrow_sk = _make_moe_weights(
-            2,
-            16384,
-            128,
-            weight_format="convrot_int8",
-            group_size=64,
-            dtype=torch.bfloat16,
-            device="cuda",
-            seed=403,
-        )
-        sk_out, sk_launches = _record_triton_launches(
-            lambda: moe_ffn(x_up, w_narrow_sk, ids, wts, active_slots_hint=1)
-        )
-        assert "int8_moe_gemv_kernel" in sk_launches
-        assert "moe_splitk_reduce_kernel" in sk_launches
-        assert "int8_moe_down_fused_kernel" in sk_launches
-        _assert_matches_reference(
-            sk_out,
-            _reference_for_weights(x_up, w_narrow_sk, ids, wts),
-            weight_format="convrot_int8",
-            dtype=torch.bfloat16,
-        )
-    else:
-        assert "int8_moe_m1_matmul_kernel" in int8_launches
-        assert "moe_splitk_reduce_kernel" in int8_launches
-        assert "moe_m1_weighted_reduce_kernel" in int8_launches
+    assert "int8_moe_gemv_kernel" in int8_launches
+    assert "int8_moe_down_fused_kernel" in int8_launches
+    w_narrow_sk = _make_moe_weights(
+        2,
+        16384,
+        128,
+        weight_format="convrot_int8",
+        group_size=64,
+        dtype=torch.bfloat16,
+        device="cuda",
+        seed=403,
+    )
+    sk_out, sk_launches = _record_triton_launches(
+        lambda: moe_ffn(x_up, w_narrow_sk, ids, wts, active_slots_hint=1)
+    )
+    assert "int8_moe_gemv_kernel" in sk_launches
+    assert "moe_splitk_reduce_kernel" in sk_launches
+    assert "int8_moe_down_fused_kernel" in sk_launches
+    _assert_matches_reference(
+        sk_out,
+        _reference_for_weights(x_up, w_narrow_sk, ids, wts),
+        weight_format="convrot_int8",
+        dtype=torch.bfloat16,
+    )
 
     # Down-projection Split-K parity and repeatability (H=512, I=16384, active_slots_hint=1).
     x_down = torch.randn((1, 512), device="cuda", dtype=torch.bfloat16)
@@ -3079,10 +3048,7 @@ def test_offline_nvidia_small_batch_compile_zero_spills(
         split_k=split_k,
         accumulate=accumulate,
     )
-    assert "bucket" in compiled
-    assert "int8_matmul_up" in compiled
-    assert "int8_matmul_down" in compiled
-    assert {"int8_gemv_up", "int8_gemv_down", "int8_gemv_bucket"}.issubset(compiled)
+    assert {"int8_gemv_up", "int8_gemv_down", "bucket", "int8_activate_quant"}.issubset(compiled)
     assert ".v4.b32" in compiled["int8_gemv_up"].asm["ptx"]
     assert ".v4.b32" in compiled["int8_gemv_down"].asm["ptx"]
 
@@ -3110,21 +3076,21 @@ def test_offline_amd_small_batch_compile_matrix_and_fences(
         split_k=split_k,
         accumulate=accumulate,
     )
-    assert "bucket" in compiled
-    assert "int8_matmul_up" in compiled
-    assert "int8_matmul_down" in compiled
     expect_rdna4_dot4 = arch in ("gfx1200", "gfx1201") and rows <= 4
-    dot4_keys = {"int8_gemv_up", "int8_gemv_down", "int8_gemv_bucket"}
-    assert dot4_keys.issubset(compiled) if expect_rdna4_dot4 else dot4_keys.isdisjoint(compiled)
+    if expect_rdna4_dot4:
+        assert {"int8_gemv_up", "int8_gemv_down", "bucket"}.issubset(compiled)
+    else:
+        assert {"int8_grouped_up", "int8_grouped_down", "bucket_count", "bucket_scatter"}.issubset(
+            compiled
+        )
     for name, kernel in compiled.items():
-        check_spills = not name.startswith("int8_matmul")
         _assert_clean_amd_compile(
             kernel,
             arch,
-            check_vgpr_spills=check_spills,
-            check_lds_fences=name.startswith("int8_matmul"),
+            check_vgpr_spills=True,
+            check_lds_fences=name.startswith("int8_grouped"),
         )
-        if name.startswith("int8_matmul"):
+        if name.startswith("int8_grouped"):
             assert "v_wmma_i32" in kernel.asm["amdgcn"]
         elif name in ("int8_gemv_up", "int8_gemv_down", "int8_gemv_down_fused"):
             assert kernel.metadata.shared == 0
@@ -3146,8 +3112,8 @@ def test_offline_amd_small_batch_compile_matrix_and_fences(
             _assert_clean_amd_compile(
                 kernel,
                 arch,
-                check_vgpr_spills=not n_name.startswith("int8_matmul"),
-                check_lds_fences=n_name.startswith("int8_matmul"),
+                check_vgpr_spills=True,
+                check_lds_fences=n_name.startswith("int8_grouped"),
             )
 
 
@@ -3182,7 +3148,7 @@ def test_offline_rdna4_int8_sparse_decode_policy(
         split_k=1,
     )
     assert "int8_gemv_up" in compiled
-    assert ("int8_gemv_bucket" in compiled) is expect_bucket
+    assert ("bucket" in compiled) is expect_bucket
     assert ("int8_gemv_down_fused" in compiled) is expect_fused_down
     assert ("int8_gemv_down" in compiled) is (not expect_fused_down)
     for name, kernel in compiled.items():
@@ -3419,15 +3385,14 @@ def test_gpu_small_batch_edge_cases_and_launch_counts() -> None:
         _, launches = _record_triton_launches(
             lambda x_r=x_r, ids_r=ids_r, wts_r=wts_r, w=w: moe_ffn(x_r, w, ids_r, wts_r)
         )
-        assert launches.count("moe_bucket_tokens_kernel") == 1
+        use_gemv = (_is_rdna4_gpu() and rows_cnt <= 4) or sm80_plus_available()
+        if use_gemv:
+            assert launches.count("moe_bucket_tokens_kernel") == 1
+            assert launches.count("int8_moe_gemv_kernel") == 2
+        else:
+            assert launches.count("moe_prefill_bucket_count_kernel") == 1
+            assert launches.count("int8_moe_grouped_gemm_kernel") == 2
         assert launches.count("moe_m1_weighted_reduce_kernel") == 1
-        expected_proj = (
-            "int8_moe_gemv_kernel"
-            if ((_is_rdna4_gpu() and rows_cnt <= 4) or sm80_plus_available())
-            else "int8_moe_batched_matmul_kernel"
-        )
-        assert launches.count(expected_proj) == 2
-        assert "int8_moe_m1_matmul_kernel" not in launches
 
 
 @pytest.mark.gpu
@@ -3555,7 +3520,7 @@ def test_gpu_small_batch_splitk_with_misses() -> None:
         if (_is_rdna4_gpu() or sm80_plus_available()) and rows <= 4:
             assert "int8_moe_gemv_kernel" in launches
         else:
-            assert "moe_splitk_reduce_kernel" in launches
+            assert "int8_moe_grouped_gemm_kernel" in launches
         expected = _reference_for_weights(x, weights, ids, wts, expert_to_slot=slot_map)
         _assert_matches_reference(actual, expected, weight_format=weight_format, dtype=dtype)
 
@@ -3774,8 +3739,8 @@ def test_gpu_small_batch_noncurrent_device() -> None:
         )
 
 
-@pytest.mark.parametrize("target", _NVIDIA_TARGETS)
-@pytest.mark.parametrize(("rows", "accumulate"), [(128, False), (256, True)])
+@pytest.mark.parametrize("target", [*_NVIDIA_TARGETS, GPUTarget("cuda", 121, 32)])
+@pytest.mark.parametrize(("rows", "accumulate"), [(128, False), (256, False), (512, True)])
 def test_offline_nvidia_prefill_compile_zero_spills(
     target: GPUTarget,
     rows: int,
@@ -3799,6 +3764,22 @@ def test_offline_nvidia_prefill_compile_zero_spills(
     assert "gather" not in compiled
     assert "int8_grouped_up" in compiled
     assert "int8_grouped_down" in compiled
+    if rows == 512:
+        # Exercise FP16 and FP32 dense-tier epilogues (64x128x128) zero-spill on every target.
+        for extra_dtype in (torch.float16, torch.float32):
+            extra = _compile_nvidia_and_assert_clean(
+                target,
+                check_int8_mma=True,
+                weight_format="convrot_int8",
+                logical_dtype=extra_dtype,
+                rows=rows,
+                top_k=6,
+                num_slots=64,
+                hidden_size=5120,
+                intermediate_size=2304,
+                group_size=256,
+            )
+            assert {"int8_grouped_up", "int8_grouped_down"}.issubset(extra)
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="ROCm HIP compiler is Linux-only")
@@ -3958,7 +3939,7 @@ def _assert_prefill_launch_counts(launches: list[str]) -> None:
     ):
         assert launches.count(k_name) == 1
     assert launches.count("int8_moe_grouped_gemm_kernel") == 2
-    assert "int8_moe_batched_matmul_kernel" not in launches
+    assert "int8_moe_gemv_kernel" not in launches
 
 
 @pytest.mark.gpu
@@ -6631,12 +6612,7 @@ def _assert_m1_grid_y_splitk(ids: torch.Tensor, wts: torch.Tensor, top_k: int) -
     )
     torch.cuda.synchronize()
     peak_delta = torch.cuda.max_memory_allocated() - baseline
-    expected_sk_kernel = (
-        "int8_moe_gemv_kernel"
-        if (_is_rdna4_gpu() or sm80_plus_available())
-        else "int8_moe_m1_matmul_kernel"
-    )
-    assert expected_sk_kernel in launches_sk
+    assert "int8_moe_gemv_kernel" in launches_sk
     assert "moe_splitk_reduce_kernel" in launches_sk
     assert "int8_moe_activate_quant_kernel" in launches_sk
     # Guard against overlapping up_partial and down_partial allocations in _run_w8a8_chunk.
@@ -6673,12 +6649,7 @@ def test_gpu_m1_top_k_exceeds_cuda_grid_y_limit() -> None:
         ("convrot_trellis", 64, 2048, 256, expected_trellis_gemv),
     ]
     if _INT8_MOE_GPU_AVAILABLE:
-        expected_int8_m1 = (
-            "int8_moe_gemv_kernel"
-            if (_is_rdna4_gpu() or sm80_plus_available())
-            else "int8_moe_m1_matmul_kernel"
-        )
-        formats.append(("convrot_int8", 64, 64, 64, expected_int8_m1))
+        formats.append(("convrot_int8", 64, 64, 64, "int8_moe_gemv_kernel"))
 
     top_k = 70_000
     hit_cols = torch.tensor([0, 35_000, 69_999], device="cuda", dtype=torch.int64)
@@ -6739,12 +6710,8 @@ def test_gpu_m1_top_k_exceeds_cuda_grid_y_limit() -> None:
         actual_two, launches_two = _record_triton_launches(
             lambda: moe_ffn(x_two, w_int8, ids_two, wts_two, active_slots_hint=2)
         )
-        if _is_rdna4_gpu() or sm80_plus_available():
-            assert "int8_moe_gemv_kernel" in launches_two
-            assert "int8_moe_down_fused_kernel" in launches_two
-        else:
-            assert "int8_moe_m1_matmul_kernel" in launches_two
-            assert "moe_m1_weighted_reduce_kernel" in launches_two
+        assert "int8_moe_gemv_kernel" in launches_two
+        assert "int8_moe_down_fused_kernel" in launches_two
         _assert_matches_reference(
             actual_two,
             _independent_moe_oracle(x_two, w_int8, ids_two, wts_two),
@@ -7347,7 +7314,7 @@ def test_offline_amd_swiglu_clamped_and_wide_int8_compile(
             up_bound=7.0,
         )
         for name, kernel in compiled.items():
-            check_spills = not name.startswith(("int8_matmul", "int8_grouped"))
+            check_spills = not name.startswith("int8_grouped")
             _assert_clean_amd_compile(kernel, arch, check_vgpr_spills=check_spills)
 
     for inter_size, gs in ((130_816, 256), (131_056, 16)):
@@ -9090,9 +9057,8 @@ def test_offline_nvidia_int8_dp4a_gemv_matrix_and_exclusions(target: GPUTarget) 
             assert "int8_gemv_down_fused" not in compiled
             assert ".v4.b32" in compiled["int8_gemv_down"].asm["ptx"]
         if rows > 1:
-            assert "int8_gemv_bucket" in compiled
-        if rows > 16:
-            assert {"int8_gemv_activate_quant", "int8_gemv_weighted_reduce"}.issubset(compiled)
+            assert "bucket" in compiled
+        assert {"int8_activate_quant", "weighted_reduce"}.issubset(compiled)
 
     # 2. Narrow vector widths (vec_u32=1, 2, 4) compile spill-free.
     for hidden, inter, group_size, expect_vec in (
@@ -9116,8 +9082,10 @@ def test_offline_nvidia_int8_dp4a_gemv_matrix_and_exclusions(target: GPUTarget) 
             assert expect_vec in narrow["int8_gemv_up"].asm["ptx"]
             assert expect_vec in narrow["int8_gemv_down_fused"].asm["ptx"]
 
-    # 3. Exclusions: avg_m > 8 (batched or prefill) and num_pairs > 1024 stay on Tensor-Core.
-    for rows, top_k, num_slots in ((8, 2, 1), (32, 2, 4), (256, 8, 128)):
+    # 3. Exclusions: avg_m > 8 (batched or prefill) and num_pairs > 1024 route to grouped GEMM
+    #    with distinct tile hashes across the 16 / 32 / 64 avg_m prefill tiers.
+    tier_hashes: list[str] = []
+    for rows, top_k, num_slots in ((8, 2, 1), (32, 2, 4), (256, 8, 64), (512, 8, 64)):
         excluded = _compile_nvidia_and_assert_clean(
             target,
             check_int8_mma=True,
@@ -9131,6 +9099,10 @@ def test_offline_nvidia_int8_dp4a_gemv_matrix_and_exclusions(target: GPUTarget) 
             group_size=64,
         )
         assert not any(k.startswith("int8_gemv") for k in excluded)
+        assert {"int8_grouped_up", "int8_grouped_down"}.issubset(excluded)
+        if rows in (8, 256, 512):
+            tier_hashes.append(excluded["int8_grouped_up"].hash)
+    assert len(set(tier_hashes)) == 3
 
 
 def _assert_nvidia_dp4a_strided_slabs(w_base: MoEWeights, x_m1: torch.Tensor) -> None:
@@ -9167,6 +9139,33 @@ def _assert_nvidia_dp4a_strided_slabs(w_base: MoEWeights, x_m1: torch.Tensor) ->
         assert "int8_moe_gemv_kernel" in s_launches
         assert "int8_moe_down_fused_kernel" in s_launches
         assert torch.equal(out_s, expected)
+
+    # Unaligned slot stride (stride(0) % 4 != 0) falls back cleanly to grouped GEMM.
+    up_unaligned_buf = torch.empty(
+        (4, up_raw.shape[1] * up_raw.shape[2] + 1), device=device, dtype=torch.int8
+    )
+    up_unaligned = up_unaligned_buf[:, : up_raw.shape[1] * up_raw.shape[2]].view_as(up_raw)
+    up_unaligned.copy_(up_raw)
+    w_unaligned = MoEWeights.from_quantized(
+        up_unaligned,
+        w_base.gate_up_scale,
+        w_base.down_qdata,
+        w_base.down_scale,
+        logical_dtype=torch.bfloat16,
+        group_size=64,
+        activation_fn="swiglu",
+    )
+    out_u, u_launches = _record_triton_launches(
+        lambda: moe_ffn(x_m1, w_unaligned, ids_hit, wts_hit)
+    )
+    assert u_launches.count("int8_moe_grouped_gemm_kernel") == 2
+    assert "int8_moe_gemv_kernel" not in u_launches
+    _assert_matches_reference(
+        out_u,
+        _reference_for_weights(x_m1, w_unaligned, ids_hit, wts_hit),
+        weight_format="convrot_int8",
+        dtype=torch.bfloat16,
+    )
 
 
 @pytest.mark.gpu
@@ -9333,7 +9332,7 @@ def test_gpu_nvidia_int8_dp4a_gemv_regimes_splitk_and_compile() -> None:
         wts = torch.full((rows, 2), 0.5, device=device, dtype=torch.bfloat16)
         return x, ids, wts
 
-    batches = {rows: _make_reg_batch(rows) for rows in (1, 4, 16, 32, 64, 128)}
+    batches = {rows: _make_reg_batch(rows) for rows in (1, 4, 16, 32, 64, 128, 256, 512)}
     eager_outs: dict[int, torch.Tensor] = {}
     for rows, (xb, idsb, wtsb) in batches.items():
         out_b, launches_b = _record_triton_launches(
@@ -9356,6 +9355,34 @@ def test_gpu_nvidia_int8_dp4a_gemv_regimes_splitk_and_compile() -> None:
             dtype=torch.bfloat16,
         )
 
+    # 3. Verify FP16 and FP32 dense-tier (64x128x128) prefill parity with hoisted input_scale.
+    for extra_dtype in (torch.float16, torch.float32):
+        w_extra = _make_moe_weights(
+            4,
+            256,
+            256,
+            weight_format="convrot_int8",
+            group_size=64,
+            dtype=extra_dtype,
+            device=device,
+            seed=1550 + extra_dtype.itemsize,
+        )
+        x_extra = torch.randn((128, 256), device=device, dtype=extra_dtype) * 0.25
+        ids_extra = (torch.arange(256, device=device, dtype=torch.int64) % 4).view(128, 2)
+        wts_extra = torch.full((128, 2), 0.5, device=device, dtype=extra_dtype)
+        out_extra, extra_launches = _record_triton_launches(
+            lambda x_e=x_extra, w_e=w_extra, i_e=ids_extra, wt_e=wts_extra: moe_ffn(
+                x_e, w_e, i_e, wt_e
+            )
+        )
+        assert extra_launches.count("int8_moe_grouped_gemm_kernel") == 2
+        _assert_matches_reference(
+            out_extra,
+            _reference_for_weights(x_extra, w_extra, ids_extra, wts_extra),
+            weight_format="convrot_int8",
+            dtype=extra_dtype,
+        )
+
     def _run_reg(inp: torch.Tensor, r_ids: torch.Tensor, r_wts: torch.Tensor) -> torch.Tensor:
         return moe_ffn(inp, w_reg, r_ids, r_wts)
 
@@ -9364,12 +9391,12 @@ def test_gpu_nvidia_int8_dp4a_gemv_regimes_splitk_and_compile() -> None:
     counted = torch.compile(_run_reg, fullgraph=True, dynamic=True, backend=counter)
     with torch.inference_mode():
         # Start at rows >= 2 so Dynamo does not 0/1-specialize dim 0.
-        for rows in (4, 16, 32, 64, 128):
+        for rows in (4, 16, 32, 64, 128, 256, 512):
             counted(*batches[rows])
     assert counter.frame_count == 1
 
     torch._dynamo.reset()
     compiled_fn = torch.compile(_run_reg, fullgraph=True, dynamic=True)
     with torch.inference_mode():
-        for rows in (1, 4, 16, 32, 64, 128):
+        for rows in (1, 4, 16, 32, 64, 128, 256, 512):
             assert torch.equal(compiled_fn(*batches[rows]), eager_outs[rows])

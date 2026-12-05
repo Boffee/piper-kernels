@@ -14,7 +14,6 @@ from .._schedule import (
     TRELLIS_GEMV_BATCH_BLOCK_M,
     Int8GemvPlan,
     Int8GemvSchedule,
-    Int8LaunchSchedule,
     Int8PrefillSchedule,
     cdiv,
 )
@@ -85,11 +84,6 @@ class Rdna4MoeGluonPrefillPlan:
     bucket_block_m: int
     up_schedule: Rdna4MoeGluonW8A8Schedule | None
     down_schedule: Rdna4MoeGluonW8A8Schedule | None
-
-
-def select_int8_launch_schedule(_target: AcceleratorTarget) -> Int8LaunchSchedule:
-    """Resolve RDNA4 ConvRot INT8 MoE K-tiling and LDS-only fence options."""
-    return Int8LaunchSchedule(block_k=256, num_stages=2, lds_only_fences=True)
 
 
 def select_int8_prefill_schedule(
@@ -525,7 +519,6 @@ __all__ = [
     "Rdna4MoeGluonW8A8Schedule",
     "Rdna4MoeInt8DecodePlan",
     "Rdna4MoeInt8GemvSchedule",
-    "select_int8_launch_schedule",
     "select_int8_prefill_schedule",
     "select_rdna4_int8_decode_plan",
     "select_trellis_gluon_prefill_pair",

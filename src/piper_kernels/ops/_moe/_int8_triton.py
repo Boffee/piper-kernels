@@ -11,19 +11,16 @@ import triton
 import triton.language as tl
 
 from piper_kernels._triton import amd_compiler_workarounds
-from piper_kernels._triton.primitives import splitk_tile_bounds, swizzle_grouped_pid
+from piper_kernels._triton.primitives import swizzle_grouped_pid
 from piper_kernels._triton.runtime import device_context
 from piper_kernels.ops._linear.convrot.int8.triton import _accumulate_int8_tile
 from piper_kernels.weights._convrot.int8.triton import _quantize_int8, int8_scale_from_max
 
 from . import _schedule
 from ._routing_triton import (
-    ChunkRouting,
     PrefillBuckets,
     _load_activate_rotate_tile,
     _resolve_slot,
-    _unpack_2d_tile_pid,
-    moe_2d_tile_grid,
 )
 from .reference import _ActivationConfig
 
@@ -335,236 +332,6 @@ def launch_int8_activate_quant(
         )
 
 
-@triton.jit
-def _dequant_int8_epilogue(
-    acc,
-    input_scale_ptr,
-    weight_scale_ptr,
-    in_scale_offs,
-    in_scale_mask,
-    slot,
-    weight_scale_slot_stride,
-    offs_n_i64,
-    n_valid,
-    output_ptr,
-    accumulator_seed: tl.constexpr,
-    dequant_output: tl.constexpr = True,
-    scalar_in_scale: tl.constexpr = False,
-):
-    """Remove accumulator seed and optionally dequantize INT32 accumulators to output dtype."""
-    centered = acc - accumulator_seed
-    if not dequant_output:
-        return centered
-    if scalar_in_scale:
-        in_scale = tl.load(input_scale_ptr + in_scale_offs)
-    else:
-        in_scale = tl.load(input_scale_ptr + in_scale_offs, mask=in_scale_mask, other=0.0)[:, None]
-    w_scale = tl.load(
-        weight_scale_ptr + slot * weight_scale_slot_stride + offs_n_i64,
-        mask=n_valid,
-        other=0.0,
-    )
-    return (centered.to(tl.float32) * in_scale * w_scale[None, :]).to(output_ptr.dtype.element_ty)
-
-
-@triton.jit(do_not_specialize=["split_k"])
-def int8_moe_m1_matmul_kernel(
-    input_ptr,
-    weight_ptr,
-    topk_ids_ptr,
-    expert_to_slot_ptr,
-    input_scale_ptr,
-    weight_scale_ptr,
-    output_ptr,
-    out_features,
-    in_features,
-    weight_slot_stride,
-    weight_scale_slot_stride,
-    num_experts,
-    num_slots,
-    top_k,
-    split_k,
-    block_m: tl.constexpr,
-    block_n: tl.constexpr,
-    block_k: tl.constexpr,
-    has_slot_map: tl.constexpr,
-    per_expert_input: tl.constexpr,
-    is_splitk: tl.constexpr,
-    dequant_output: tl.constexpr,
-    aligned_nk: tl.constexpr,
-    accumulator_seed: tl.constexpr = 0,
-):
-    """Single-token ConvRot INT8 projection across ``(N * top_k_x, grid_y, split_k)``."""
-    n_tiles = tl.cdiv(out_features, block_n)
-    pid_n, k_idx = _unpack_2d_tile_pid(n_tiles)
-    if k_idx >= top_k:
-        return
-    pid_k = tl.program_id(2)
-    offs_n = pid_n * block_n + tl.arange(0, block_n)
-    offs_n_i64 = offs_n.to(tl.int64)
-    slot = _resolve_slot(
-        topk_ids_ptr,
-        expert_to_slot_ptr,
-        k_idx,
-        num_experts,
-        num_slots,
-        has_slot_map,
-    )
-    if slot < 0:
-        return
-
-    offs_m = tl.arange(0, block_m)
-
-    k_start, k_end = splitk_tile_bounds(tl.cdiv(in_features, block_k), pid_k, split_k)
-
-    slot_input_ptr = input_ptr + (k_idx.to(tl.int64) * in_features if per_expert_input else 0)
-    slot_weight_ptr = weight_ptr + slot * weight_slot_stride
-    acc = _accumulate_int8_tile(
-        slot_input_ptr,
-        slot_weight_ptr,
-        offs_m,
-        offs_n,
-        1,
-        out_features,
-        in_features,
-        k_start,
-        k_end,
-        block_m,
-        block_n,
-        block_k,
-        False,
-        aligned_nk,
-        accumulator_seed,
-    )
-    out_vals = _dequant_int8_epilogue(
-        acc,
-        input_scale_ptr,
-        weight_scale_ptr,
-        k_idx if per_expert_input else 0,
-        None,
-        slot,
-        weight_scale_slot_stride,
-        offs_n_i64,
-        offs_n < out_features,
-        output_ptr,
-        accumulator_seed=accumulator_seed,
-        dequant_output=dequant_output,
-        scalar_in_scale=True,
-    )
-
-    row_idx = pid_k.to(tl.int64) * top_k + k_idx if is_splitk else k_idx.to(tl.int64)
-    out_ptrs = (
-        output_ptr
-        + row_idx * out_features
-        + tl.broadcast_to(offs_n_i64[None, :], (block_m, block_n))
-    )
-    row0_mask = (offs_m[:, None] == 0) & (offs_n[None, :] < out_features)
-    tl.store(out_ptrs, out_vals, mask=row0_mask)
-
-
-@triton.jit(do_not_specialize=["split_k"])
-def int8_moe_batched_matmul_kernel(
-    input_ptr,
-    weight_ptr,
-    tile_slots_ptr,
-    tile_pair_ids_ptr,
-    input_scale_ptr,
-    weight_scale_ptr,
-    output_ptr,
-    out_features,
-    in_features,
-    weight_slot_stride,
-    weight_scale_slot_stride,
-    num_pairs,
-    top_k,
-    split_k,
-    block_m: tl.constexpr,
-    block_n: tl.constexpr,
-    block_k: tl.constexpr,
-    per_expert_input: tl.constexpr,
-    is_splitk: tl.constexpr,
-    dequant_output: tl.constexpr,
-    aligned_nk: tl.constexpr,
-    accumulator_seed: tl.constexpr = 0,
-):
-    """Slot-batched ConvRot INT8 projection across ``(N, bucket_tile, split_k)``."""
-    pid_n = tl.program_id(0)
-    tile_idx = tl.program_id(1)
-    pid_k = tl.program_id(2)
-    slot = tl.load(tile_slots_ptr + tile_idx).to(tl.int64)
-    if slot < 0:
-        return
-
-    offs_m = tl.arange(0, block_m)
-    offs_n = pid_n * block_n + tl.arange(0, block_n)
-    offs_n_i64 = offs_n.to(tl.int64)
-    pair_ids = tl.load(tile_pair_ids_ptr + tile_idx.to(tl.int64) * block_m + offs_m).to(tl.int64)
-    row_valid = pair_ids >= 0
-    src_rows = tl.where(row_valid, pair_ids if per_expert_input else pair_ids // top_k, 0)
-
-    k_start, k_end = splitk_tile_bounds(tl.cdiv(in_features, block_k), pid_k, split_k)
-
-    offsets_k = tl.arange(0, block_k)
-    offsets_k_i64 = offsets_k.to(tl.int64)
-    k_stride = tl.full((), in_features, tl.int64)
-    slot_weight_ptr = weight_ptr + slot * weight_slot_stride
-    weight_pointers = (
-        slot_weight_ptr
-        + offs_n_i64[None, :] * k_stride
-        + (tl.full((), k_start, tl.int64) * block_k + offsets_k_i64)[:, None]
-    )
-    src_row_offsets = src_rows * k_stride
-    accumulator = tl.full((block_m, block_n), accumulator_seed, tl.int32)
-
-    for k_offset in range(k_start, k_end):
-        k_base = tl.full((), k_offset, tl.int64) * block_k
-        in_ptrs = input_ptr + src_row_offsets[:, None] + (k_base + offsets_k_i64)[None, :]
-        if aligned_nk:
-            input_values = tl.load(in_ptrs, mask=row_valid[:, None], other=0)
-            weight = tl.load(weight_pointers)
-        else:
-            remaining_k = in_features - k_offset * block_k
-            input_values = tl.load(
-                in_ptrs,
-                mask=row_valid[:, None] & (offsets_k[None, :] < remaining_k),
-                other=0,
-            )
-            weight = tl.load(
-                weight_pointers,
-                mask=(offs_n[None, :] < out_features) & (offsets_k[:, None] < remaining_k),
-                other=0,
-            )
-        if accumulator_seed:
-            accumulator = tl.dot(input_values, weight, accumulator)
-        else:
-            accumulator += tl.dot(input_values, weight)
-        weight_pointers += block_k
-
-    out_vals = _dequant_int8_epilogue(
-        accumulator,
-        input_scale_ptr,
-        weight_scale_ptr,
-        src_rows,
-        row_valid,
-        slot,
-        weight_scale_slot_stride,
-        offs_n_i64,
-        offs_n < out_features,
-        output_ptr,
-        accumulator_seed=accumulator_seed,
-        dequant_output=dequant_output,
-    )
-
-    dst_rows = tl.where(
-        row_valid, pid_k.to(tl.int64) * num_pairs + pair_ids if is_splitk else pair_ids, 0
-    )
-    tl.store(
-        output_ptr + dst_rows[:, None] * out_features + offs_n_i64[None, :],
-        out_vals,
-        mask=row_valid[:, None] & (offs_n[None, :] < out_features),
-    )
-
-
 @triton.jit(
     do_not_specialize=[
         "max_tiles",
@@ -626,6 +393,7 @@ def int8_moe_grouped_gemm_kernel(
     m_valid = offs_m < tile_len
     n_valid = offs_n_local < active_n_rows
     k_stride = in_features.to(tl.int64)
+    # Hoist input-scale loads before the K-loop so 64-bit gather indices do not stay live across it.
     if gather_free:
         orig_pair = tl.load(
             compact_to_pair_ptr + m_start + offs_m_i64,
@@ -638,14 +406,12 @@ def int8_moe_grouped_gemm_kernel(
         slot_input_ptr = input_ptr
         a_offs_m = src_rows
         a_m_bound = num_input_rows
-        in_scale_offs = src_rows.to(tl.int64)
-        in_scale_mask = pair_valid
+        in_scale = tl.load(input_scale_ptr + src_rows.to(tl.int64), mask=pair_valid, other=0.0)
     else:
         slot_input_ptr = input_ptr + m_start * k_stride
         a_offs_m = offs_m
         a_m_bound = tile_len
-        in_scale_offs = m_start + offs_m_i64
-        in_scale_mask = m_valid
+        in_scale = tl.load(input_scale_ptr + m_start + offs_m_i64, mask=m_valid, other=0.0)
     weight_slot = (slot - slot_start) if slot_window else slot
     slot_weight_ptr = weight_ptr + weight_slot * weight_slot_stride
 
@@ -666,18 +432,13 @@ def int8_moe_grouped_gemm_kernel(
         aligned_nk,
         accumulator_seed,
     )
-    out_vals = _dequant_int8_epilogue(
-        acc,
-        input_scale_ptr,
-        weight_scale_ptr,
-        in_scale_offs,
-        in_scale_mask,
-        slot,
-        weight_scale_slot_stride,
-        offs_n_global_i64,
-        n_valid,
-        output_ptr,
-        accumulator_seed=accumulator_seed,
+    w_scale = tl.load(
+        weight_scale_ptr + slot * weight_scale_slot_stride + offs_n_global_i64,
+        mask=n_valid,
+        other=0.0,
+    )
+    out_vals = ((acc - accumulator_seed).to(tl.float32) * in_scale[:, None] * w_scale[None, :]).to(
+        output_ptr.dtype.element_ty
     )
 
     tl.store(
@@ -685,99 +446,6 @@ def int8_moe_grouped_gemm_kernel(
         out_vals,
         mask=m_valid[:, None] & n_valid[None, :],
     )
-
-
-def launch_int8_proj(
-    x_q: torch.Tensor,
-    w_q: torch.Tensor,
-    in_scale: torch.Tensor,
-    w_scale: torch.Tensor,
-    routing: ChunkRouting,
-    output: torch.Tensor,
-    *,
-    out_tiles: int,
-    out_features: int,
-    in_features: int,
-    num_slots: int,
-    split_k: int,
-    block_m: int,
-    schedule: _schedule.Int8LaunchSchedule,
-    compiler_options: dict[str, object],
-    per_expert_input: bool,
-    is_splitk: bool,
-    aligned_nk: bool,
-    accumulator_seed: int,
-    is_amd_hip: bool = False,
-) -> None:
-    weight_slot_stride = w_q.stride(0)
-    weight_scale_slot_stride = w_scale.stride(0)
-    with device_context(x_q.device):
-        if routing.tile_slots is not None:
-            assert routing.tile_pair_ids is not None
-            int8_moe_batched_matmul_kernel[(out_tiles, routing.tile_slots.shape[0], split_k)](
-                x_q,
-                w_q,
-                routing.tile_slots,
-                routing.tile_pair_ids,
-                in_scale,
-                w_scale,
-                output,
-                out_features,
-                in_features,
-                weight_slot_stride,
-                weight_scale_slot_stride,
-                routing.num_pairs,
-                routing.top_k,
-                split_k,
-                block_m=block_m,
-                block_n=_schedule.INT8_GEMM_BLOCK_N,
-                block_k=schedule.block_k,
-                per_expert_input=per_expert_input,
-                is_splitk=is_splitk,
-                dequant_output=not is_splitk,
-                aligned_nk=aligned_nk,
-                accumulator_seed=accumulator_seed,
-                **compiler_options,
-                num_stages=schedule.num_stages,
-                num_warps=4,
-            )
-        else:
-            grid = moe_2d_tile_grid(
-                out_tiles,
-                routing.top_k,
-                num_warps=4,
-                is_amd_hip=is_amd_hip,
-                split_k=split_k,
-            )
-            int8_moe_m1_matmul_kernel[grid](
-                x_q,
-                w_q,
-                routing.topk_ids_flat,
-                routing.expert_to_slot,
-                in_scale,
-                w_scale,
-                output,
-                out_features,
-                in_features,
-                weight_slot_stride,
-                weight_scale_slot_stride,
-                routing.num_experts,
-                num_slots,
-                routing.top_k,
-                split_k,
-                block_m=block_m,
-                block_n=_schedule.INT8_GEMM_BLOCK_N,
-                block_k=schedule.block_k,
-                has_slot_map=routing.has_slot_map,
-                per_expert_input=per_expert_input,
-                is_splitk=is_splitk,
-                dequant_output=not is_splitk,
-                aligned_nk=aligned_nk,
-                accumulator_seed=accumulator_seed,
-                **compiler_options,
-                num_stages=schedule.num_stages,
-                num_warps=4,
-            )
 
 
 def int8_prefill_compiler_options(schedule: _schedule.Int8PrefillSchedule) -> dict[str, object]:
