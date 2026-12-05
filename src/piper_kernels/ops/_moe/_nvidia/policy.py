@@ -156,17 +156,19 @@ def select_trellis_w8a8_gemv_schedule(
     else:
         block_m = (
             TRELLIS_GEMV_SPARSE_BLOCK_M
-            if num_pairs < max(1, expected_slots)
+            if num_pairs <= max(1, expected_slots)
             else TRELLIS_GEMV_BATCH_BLOCK_M
         )
-        # Single-warp sparse bs=256 CTAs unlock the zero-SMEM 2-stage whole-block pipeline
-        # (wpb <= 32) on SM80/SM12x while keeping dense bm=4 at 4 warps.
+        # Single-warp sparse bs=128/256 CTAs unlock the zero-SMEM 2-stage whole-block pipeline
+        # (bs=256 wpb <= 32) and 80-reg occupancy on SM80/SM12x while keeping bm=4 at 4 warps.
         use_single_warp_batched = (
-            not is_consumer_sm8x and block_size == 256 and block_m == TRELLIS_GEMV_SPARSE_BLOCK_M
+            not is_consumer_sm8x
+            and block_size in (128, 256)
+            and block_m == TRELLIS_GEMV_SPARSE_BLOCK_M
         )
         num_warps = 1 if use_single_warp_batched else 4
         rows_per_warp = 4
-    maxnreg = 96 if (target.is_sm12x and num_warps == 1 and block_size == 256) else None
+    maxnreg = 80 if (target.is_sm12x and num_warps == 1 and block_size in (128, 256)) else None
     return NvidiaMoeW8A8GemvSchedule(
         block_m=block_m,
         block_k=_SM12X_W8A8_GEMV_BLOCK_K,
@@ -174,11 +176,6 @@ def select_trellis_w8a8_gemv_schedule(
         rows_per_warp=rows_per_warp,
         maxnreg=maxnreg,
     )
-
-
-def _max_batched_pairs_for_block_size(block_size: int, expected_slots: int) -> int:
-    slots = max(1, expected_slots)
-    return slots if block_size == 128 else 2 * slots
 
 
 def use_trellis_w8a8_batched_decode(
@@ -193,13 +190,16 @@ def use_trellis_w8a8_batched_decode(
     num_pairs = rows * top_k
     if rows <= 1 or num_pairs > BUCKET_MAX_PAIRS:
         return False
+    slots = max(1, expected_slots)
     if rows <= BATCH_MAX_ROWS:
+        if (
+            up_block_size in _SM12X_W8A8_GEMV_BLOCK_SIZES
+            and down_block_size in _SM12X_W8A8_GEMV_BLOCK_SIZES
+            and num_pairs <= slots * NVIDIA_MOE_GLUON_W8A8_MAX_AVG_M
+        ):
+            return num_pairs <= 2 * slots
         return True
-    max_pairs = min(
-        _max_batched_pairs_for_block_size(up_block_size, expected_slots),
-        _max_batched_pairs_for_block_size(down_block_size, expected_slots),
-    )
-    return num_pairs <= max_pairs
+    return num_pairs <= slots
 
 
 type NvidiaMoeW8A8DecodePlan = MoeGemvPlan[NvidiaMoeW8A8GemvSchedule]
@@ -225,7 +225,7 @@ def select_trellis_w8a8_decode_plan(  # noqa: PLR0913 - pairs up/down decode eli
     """Select the paired SM80+ Trellis W8A8 ``dp4a`` GEMV decode plan when eligible."""
     if not target.cuda_capability_at_least(8, 0) or not (up_aligned and down_aligned):
         return None
-    use_w8a8_decode = regime != "prefill" or (
+    use_w8a8_decode = regime == "m1" or (
         chunk_rows == rows
         and use_trellis_w8a8_batched_decode(
             rows=rows,
@@ -280,6 +280,7 @@ class NvidiaMoeGluonW8A8Schedule:
     block_k: int
     warps_m: int
     warps_n: int
+    maxnreg: int | None = None
 
     @property
     def num_warps(self) -> int:
@@ -319,6 +320,7 @@ def resolve_trellis_gluon_w8a8_schedule(
         block_k=128 if block_size in (128, 256) else 64,
         warps_m=warps_m,
         warps_n=warps_n,
+        maxnreg=128 if (target.is_sm12x and block_size == 256 and block_m <= 64) else None,
     )
 
 

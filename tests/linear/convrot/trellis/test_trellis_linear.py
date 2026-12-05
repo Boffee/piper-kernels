@@ -755,8 +755,22 @@ def test_sm12x_gluon_w8a8_policy_is_bounded() -> None:
                             input_dtype=dtype,
                         )
                         _assert_w8a8_gemv_contract(sched, rows, out_features)
+                        assert sched is not None
+                        exp_rpw = (
+                            4
+                            if (rows <= 4 or block_size == 128 or (cc >= 120 and block_size == 256))
+                            else 2
+                        )
+                        assert sched.rows_per_warp == exp_rpw
                         if cc < 120:
-                            assert sched is not None
+                            assert sched.maxnreg is None
+                        elif block_size == 256:
+                            assert sched.maxnreg == (
+                                80 if rows <= 3 else (96 if rows == 4 else None)
+                            )
+                        elif block_size == 128:
+                            assert sched.maxnreg == (80 if rows <= 4 else 96)
+                        else:
                             assert sched.maxnreg is None
 
         for rows, out_f, in_f, bs, dtype in (
@@ -780,7 +794,7 @@ def test_sm12x_gluon_w8a8_policy_is_bounded() -> None:
                 is None
             )
 
-    def _check_gluon(accel: AcceleratorTarget) -> None:
+    def _check_gluon(accel: AcceleratorTarget, cc: int) -> None:
         for rows in (9, 16, 32, 64, 96, 128):
             for block_size, in_features in (
                 (64, 4096),
@@ -800,6 +814,11 @@ def test_sm12x_gluon_w8a8_policy_is_bounded() -> None:
                         block_size=block_size,
                     )
                     _assert_gluon_w8a8_contract(sched, rows, out_features, block_size)
+                    assert sched is not None
+                    exp_mr = (
+                        128 if (cc >= 120 and block_size == 256 and sched.block_m <= 64) else None
+                    )
+                    assert sched.maxnreg == exp_mr
 
         for rows in (129, 192, 256):
             for out_features, in_features in ((4096, 4096), (4096, 14336), (14336, 4096)):
@@ -840,7 +859,7 @@ def test_sm12x_gluon_w8a8_policy_is_bounded() -> None:
     for cc in (80, 86, 89, 90, 120, 121):
         accel = AcceleratorTarget("cuda", f"sm{cc}")
         _check_gemv(accel, cc)
-        _check_gluon(accel)
+        _check_gluon(accel, cc)
 
     for cc_other, sms in ((75, 68),):
         other = AcceleratorTarget("cuda", f"sm{cc_other}")

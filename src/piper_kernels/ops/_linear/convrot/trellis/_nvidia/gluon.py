@@ -196,6 +196,10 @@ def launch_w8a8(
         else (launch.m_tiles * launch.n_tiles,)
     )
 
+    launch_opts: dict[str, int] = {"num_warps": schedule.num_warps}
+    if schedule.maxnreg is not None:
+        launch_opts["maxnreg"] = schedule.maxnreg
+
     with device_context(input_qdata.device):
         partial = (
             torch.empty(
@@ -229,7 +233,7 @@ def launch_w8a8(
             block_size=launch.block_size,
             has_bias=False if is_splitk else launch.has_bias,
             is_splitk=is_splitk,
-            num_warps=schedule.num_warps,
+            **launch_opts,
         )
         if partial is not None:
             trellis_gluon_w8a8_reduce_kernel[(triton.cdiv(launch.n, REDUCE_BLOCK_N), launch.m)](
@@ -294,6 +298,9 @@ def compile_gluon_w8a8(
         for name, ty in signature.items()
         if ty.startswith("*")
     }
+    compile_opts: dict[str, int] = {"num_warps": schedule.num_warps}
+    if schedule.maxnreg is not None:
+        compile_opts["maxnreg"] = schedule.maxnreg
     compiled: dict[str, triton.compiler.CompiledKernel] = {
         "gluon_w8a8": compile_fn(
             GluonASTSource(
@@ -303,7 +310,7 @@ def compile_gluon_w8a8(
                 constexprs=constexprs,
             ),
             target,
-            {"num_warps": schedule.num_warps},
+            compile_opts,
         )
     }
     if is_splitk:
