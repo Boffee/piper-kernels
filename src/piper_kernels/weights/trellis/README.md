@@ -129,14 +129,14 @@ unrounded FP32 weight path).
     and MoE prefill `avg_m <= 512` (`block_size ∈ {64, 128, 256}`, 1-D `slot_offsets`)
     with a single circular 2-word Fix8+Rnd decode tier (no `tier=0/1/2` or `needs_w2`
     branches).
-- **NVIDIA SM80+ (`sm80`–`sm121`) — Verified live on RTX 5090 (`sm120`) and offline on `sm80`/`sm86`/`sm89`/`sm90`/`sm121`:**
+- **NVIDIA SM8x & SM12x (`sm80`–`sm89`, `sm120`–`sm121`) — Verified live on RTX 5090 (`sm120`) and offline on `sm80`/`sm86`/`sm89`/`sm121`:**
   - *Persistent FP16×2 V=2 L=18 Viterbi encoder* ([`_nvidia/gluon_forward.py`](_nvidia/gluon_forward.py)):
     unified state-major `[2, CAP, PAIRS]` ping-pong kernel with `v4.u32` (128-bit) state
     loads/stores, `i`-outer / `p`-inner decode amortization (`4` or `12` pairs/CTA selected
-    by batch size), 9-op `dp4a`/`prmt` Fix8+Rnd decode PTX, fused `fma` argmin and warm-up
-    cost PTX, and tight `uint8`/`uint16`/`uint32` backpointers — running in SMEM
-    (`L - min_k <= 10`: `L = 18, min_k >= 8` and coarse `L ∈ {12, 14}`) or zero-SMEM
-    persistent L2 (`L - min_k >= 11`: `L = 18, min_k ∈ {4..7}`), bucket-packed directly by
+    by batch size), 9-op `dp4a`/`prmt` Fix8+Rnd decode PTX, fused `fma` argmin and cost-only
+    PTX, and tight `uint8`/`uint16`/`uint32` backpointers — running in SMEM
+    (`L - k <= 10`: `L = 18, k >= 8` and coarse `L ∈ {12, 14}`) or zero-SMEM
+    persistent L2 (`L - k >= 11`: `L = 18, k ∈ {4..7}`), bucket-packed directly by
     the 63 non-zero `m_b = code & 63` values.
   - *Zero-SMEM Gluon `shfl.sync` + `dp4a.s32.s32` W8A8 GEMV*
     ([`_nvidia/gemv_w8a8.py`](_nvidia/gemv_w8a8.py),

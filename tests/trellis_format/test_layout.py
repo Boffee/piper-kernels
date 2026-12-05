@@ -1,7 +1,5 @@
 """Tests for the Trellis v4 (V=2, L=18, guard-free) block layout."""
 
-import itertools
-
 import pytest
 
 from piper_kernels.weights.trellis import (
@@ -32,23 +30,11 @@ LAYOUTS = [
 
 
 @pytest.mark.parametrize("layout", LAYOUTS, ids=str)
-def test_step_widths_are_constant_within_bounds(layout: TrellisLayout) -> None:
-    widths = layout.compute_step_widths()
-
-    assert len(widths) == layout.num_steps == layout.block_size // 2
-    assert sum(widths) == layout.block_bits
-    assert set(widths) == {layout.step_bits}
+def test_layout_step_bits_and_byte_sizes_are_consistent(layout: TrellisLayout) -> None:
+    assert layout.num_steps == layout.block_size // 2
+    assert layout.num_steps * layout.step_bits == layout.block_bits
     assert 4 <= layout.step_bits <= 12
-
-
-@pytest.mark.parametrize("layout", LAYOUTS, ids=str)
-def test_state_offsets_accumulate_step_widths(layout: TrellisLayout) -> None:
-    widths = layout.compute_step_widths()
-
-    assert layout.compute_state_offsets() == (0, *itertools.accumulate(widths[1:]))
-    assert layout.compute_state_offsets() == tuple(
-        layout.step_bits * step for step in range(layout.num_steps)
-    )
+    assert layout.code_bytes == layout.bytes_per_block == layout.block_bits // 8
 
 
 def test_rate_follows_from_the_stored_bytes() -> None:
@@ -66,7 +52,6 @@ def test_rate_follows_from_the_stored_bytes() -> None:
         144,
         144,
     )
-    assert layout.compute_step_widths() == (9,) * 128
     assert TrellisLayout.from_storage(256, 64) == TrellisLayout(256, 512)
     assert TrellisLayout.from_storage(256, 192) == TrellisLayout(256, 1536)
     assert TrellisLayout(256, 1536).step_bits == 12

@@ -199,7 +199,7 @@ def test_from_hp_encodes_outlier_rows() -> None:
     heterogeneous_cuda = heterogeneous.cuda()
 
     heterogeneous_storage = TrellisStorage.from_hp(
-        heterogeneous_cuda, group_size=64, bits_per_weight=4.5
+        heterogeneous_cuda, group_size=64, bits_per_weight=4.54
     )
     heterogeneous_decoded = _decode_trellis_to_int8(
         heterogeneous_storage.bitstreams,
@@ -219,7 +219,7 @@ def test_from_hp_encodes_outlier_rows() -> None:
     spike_row[:, :256] += 10.0 * 0.02 * h256_row
     spike_cuda = spike_row.cuda()
 
-    spike_storage = TrellisStorage.from_hp(spike_cuda, group_size=256, bits_per_weight=4.5)
+    spike_storage = TrellisStorage.from_hp(spike_cuda, group_size=256, bits_per_weight=4.54)
     spike_decoded = _decode_trellis_to_int8(
         spike_storage.bitstreams,
         spike_storage.block_scales,

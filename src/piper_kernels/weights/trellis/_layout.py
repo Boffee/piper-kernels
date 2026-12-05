@@ -129,15 +129,6 @@ class TrellisLayout:
         """Stored bytes per block (equal to ``code_bytes`` in Trellis v4)."""
         return self.code_bytes + WRAP_GUARD_BYTES
 
-    def compute_step_widths(self) -> tuple[int, ...]:
-        """Constant per-step bit widths ``(step_bits,) * num_steps``."""
-        return (self.step_bits,) * self.num_steps
-
-    def compute_state_offsets(self) -> tuple[int, ...]:
-        """Circular bit offset ``step_bits * t`` of each step's 18-bit state window."""
-        stride = self.step_bits
-        return tuple(stride * t for t in range(self.num_steps))
-
 
 def block_width_step(block_size: int) -> int:
     """Return required stored byte width multiple for validated ``block_size``."""
