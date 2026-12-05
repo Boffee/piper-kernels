@@ -400,7 +400,7 @@ def test_trellis_kv_nvidia_decode_schedule_and_split_k_invariants(
             assert sched.target_ctas_per_sm >= sm80_sched.target_ctas_per_sm
     else:
         assert sched.mode == 1
-        assert sched.block_m >= 32
+        assert sched.block_m == (64 if m_real <= 64 else 128)
         assert sched.num_warps in (4, 8)
         assert sched.warp_specialized is (target.is_sm12x and (head_dim == 256 or m_real > 64))
     assert sched.tail_block_m in (16, 32, 64)
@@ -521,11 +521,11 @@ def test_trellis_kv_nvidia_sparse_union_schedule_invariants(
         target, head_dim=head_dim, gqa=2, seq_q=256, max_blocks=1024, per_query=True
     ) == (32, 64, 5)
 
-    # 1-D shared sparse routes unlock G_Q=32 / BLOCK_M=128 on SM86+ D=128 when seq_q >= 128.
+    # 1-D shared sparse routes unlock G_Q=32 / BM=128 on SM86+ (D=128 & D=256) for seq_q >= 128.
     shared_sched = _trellis_kv_policy.select_sparse_union_schedule(
         target, head_dim=head_dim, gqa=4, seq_q=256, max_blocks=1024, per_query=False
     )
-    if head_dim == 128 and not target.is_cuda_capability(8, 0):
+    if not target.is_cuda_capability(8, 0):
         assert shared_sched == (32, 128, 1)
     else:
         assert shared_sched == (16, 64, 1)

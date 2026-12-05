@@ -816,6 +816,7 @@ __all__ = [
     "_resolve_tok8",
     "_scale_mask_qk4",
     "_softmax_pack_tile",
+    "_store_acc_kpair_direct",
     "_store_direct_epilogue",
     "_store_qk4_smem",
     "_store_swizzled_tok8",
