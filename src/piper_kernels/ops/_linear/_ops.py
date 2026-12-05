@@ -118,7 +118,7 @@ class PreparedInput:
 
 @dataclass(frozen=True, slots=True)
 class _NormSpec:
-    """Validated optional residual-add and RMSNorm specification for input preparation."""
+    """Validated optional residual-add, RMSNorm, and input-gating spec for preparation."""
 
     residual: torch.Tensor | None
     has_rms_norm: bool
@@ -130,6 +130,7 @@ class _NormSpec:
     norm_out: torch.Tensor | None = None
     grouped_in_row: bool = False
     flatten_groups: bool = False
+    gate_broadcast_width: int = 1
 
 
 @dataclass(frozen=True, slots=True)
@@ -140,7 +141,7 @@ class _CollectiveSpec:
     timeout_ns: int
 
 
-def _check_norm_options(
+def _check_norm_options(  # noqa: PLR0913
     *,
     activation_fn: InputActivation | None,
     up_first: bool,
@@ -151,27 +152,39 @@ def _check_norm_options(
     norm_gate: torch.Tensor | None,
     norm_gate_type: str,
     norm_out: torch.Tensor | None = None,
+    input_gate: torch.Tensor | None = None,
+    input_gate_type: str = "sigmoid",
 ) -> tuple[bool, bool]:
-    if norm_gate_type not in _VALID_NORM_GATE_TYPES:
-        raise ValueError(
-            f"norm_gate_type must be one of {sorted(_VALID_NORM_GATE_TYPES)}, "
-            f"got {norm_gate_type!r}"
-        )
+    for type_name, gate_type in (
+        ("norm_gate_type", norm_gate_type),
+        ("input_gate_type", input_gate_type),
+    ):
+        if gate_type not in _VALID_NORM_GATE_TYPES:
+            raise ValueError(
+                f"{type_name} must be one of {sorted(_VALID_NORM_GATE_TYPES)}, got {gate_type!r}"
+            )
     has_rms_norm = any(
         arg is not None for arg in (norm_weight, norm_eps, norm_weight_offset, norm_gate)
     )
     if norm_out is not None and not has_rms_norm:
         raise ValueError("norm_out requires at least one norm_* option")
-    has_any = has_rms_norm or residual is not None
+    if input_gate is not None and has_rms_norm:
+        raise ValueError(
+            "Cannot combine input_gate with norm_* options; use norm_gate for gated RMSNorm"
+        )
+    has_any = has_rms_norm or residual is not None or input_gate is not None
     if not has_any:
         return False, False
     if activation_fn is not None or up_first:
-        raise ValueError("Cannot combine residual or norm_* options with activation_fn or up_first")
+        raise ValueError(
+            "Cannot combine residual, norm_*, or input_gate options with activation_fn or up_first"
+        )
     for name, tensor in (
         ("residual", residual),
         ("norm_weight", norm_weight),
         ("norm_gate", norm_gate),
         ("norm_out", norm_out),
+        ("input_gate", input_gate),
     ):
         if tensor is not None and (
             not isinstance(tensor, torch.Tensor) or isinstance(tensor, QuantizedWeight)
@@ -237,6 +250,55 @@ def _validate_norm_out(
             )
 
 
+def _validate_input_gate(
+    input: torch.Tensor,  # noqa: A002
+    input_gate: torch.Tensor,
+    *,
+    residual: torch.Tensor | None,
+) -> int:
+    require_strided(input_gate, name="input_gate", allow_neg_conj=True)
+    if input_gate.device != input.device:
+        raise ValueError(f"input_gate must share device {input.device}, got {input_gate.device}")
+    allowed_dtypes = (
+        (torch.float16, torch.bfloat16, torch.float32, torch.float64)
+        if input.dtype is torch.float64
+        else (torch.float16, torch.bfloat16, torch.float32)
+    )
+    if input_gate.dtype not in allowed_dtypes:
+        dtype_list = ", ".join(str(dt).removeprefix("torch.") for dt in allowed_dtypes)
+        raise ValueError(f"input_gate must use {dtype_list}, got {input_gate.dtype}")
+    if input_gate.ndim != input.ndim or tuple(input_gate.shape[:-1]) != tuple(input.shape[:-1]):
+        raise ValueError(
+            f"input_gate leading shape must match input {tuple(input.shape[:-1])}, "
+            f"got {tuple(input_gate.shape)}"
+        )
+    in_cols = input.shape[-1]
+    gate_cols = input_gate.shape[-1]
+    if not isinstance(in_cols, torch.SymInt) and in_cols == 0:
+        if gate_cols != 0:
+            raise ValueError(
+                f"input_gate shape {tuple(input_gate.shape)} must match input shape "
+                f"{tuple(input.shape)}"
+            )
+        broadcast_width = 1
+    elif gate_cols < 1 or in_cols % gate_cols != 0:
+        raise ValueError(
+            f"input_gate last dimension ({gate_cols}) must be a positive divisor of "
+            f"input features ({in_cols})"
+        )
+    else:
+        broadcast_width = int(in_cols // gate_cols)
+    if residual is not None:
+        if residual is input_gate:
+            raise ValueError("residual must be disjoint from input_gate")
+        if not torch.compiler.is_compiling() and (
+            tensors_may_overlap(residual, input_gate)
+            or spans_overlap(strided_byte_span(residual), strided_byte_span(input_gate))
+        ):
+            raise ValueError("residual must be disjoint from input_gate")
+    return broadcast_width
+
+
 def _parse_norm_spec(  # noqa: PLR0913
     input: torch.Tensor,  # noqa: A002
     *,
@@ -247,6 +309,8 @@ def _parse_norm_spec(  # noqa: PLR0913
     norm_gate: torch.Tensor | None,
     norm_gate_type: NormGateType,
     norm_out: torch.Tensor | None = None,
+    input_gate: torch.Tensor | None = None,
+    input_gate_type: NormGateType = "sigmoid",
     grouped_in_row: bool = False,
     flatten_groups: bool = False,
     reject_autograd: bool,
@@ -272,6 +336,7 @@ def _parse_norm_spec(  # noqa: PLR0913
         val_res = None if residual is None else residual.unflatten(-1, (g, h))
     else:
         val_x, val_gate, val_res = input, norm_gate, residual
+    gate_broadcast_width = 1
     if has_rms_norm:
         resolved_eps, resolved_offset = validate_rms_norm(
             val_x,
@@ -282,15 +347,21 @@ def _parse_norm_spec(  # noqa: PLR0913
             norm_weight_offset,
             val_res,
         )
+        resolved_gate = norm_gate
+        resolved_gate_type = norm_gate_type
     else:
-        assert residual is not None
-        if input.dtype not in (torch.float16, torch.bfloat16, torch.float32):
-            raise ValueError(
-                f"residual add requires float16, bfloat16, or float32 input, got {input.dtype}"
-            )
-        validate_rms_norm_residual(residual, x=input)
+        if residual is not None:
+            if input.dtype not in (torch.float16, torch.bfloat16, torch.float32):
+                raise ValueError(
+                    f"residual add requires float16, bfloat16, or float32 input, got {input.dtype}"
+                )
+            validate_rms_norm_residual(residual, x=input)
+        if input_gate is not None:
+            gate_broadcast_width = _validate_input_gate(input, input_gate, residual=residual)
         resolved_eps = 1e-6
         resolved_offset = 0.0
+        resolved_gate = input_gate
+        resolved_gate_type = input_gate_type
     if norm_out is not None:
         _validate_norm_out(
             norm_out,
@@ -300,18 +371,19 @@ def _parse_norm_spec(  # noqa: PLR0913
             norm_gate=norm_gate,
         )
     if reject_autograd or residual is not None or norm_out is not None:
-        _reject_autograd(input, norm_weight, norm_gate, residual, norm_out, operator=operator)
+        _reject_autograd(input, norm_weight, resolved_gate, residual, norm_out, operator=operator)
     return _NormSpec(
         residual=residual,
         has_rms_norm=has_rms_norm,
         weight=norm_weight,
         eps=resolved_eps,
         weight_offset=resolved_offset,
-        gate=norm_gate,
-        gate_type=norm_gate_type,
+        gate=resolved_gate,
+        gate_type=resolved_gate_type,
         norm_out=norm_out,
         grouped_in_row=grouped_in_row,
         flatten_groups=flatten_groups,
+        gate_broadcast_width=gate_broadcast_width,
     )
 
 
@@ -359,7 +431,8 @@ def _parse_collective_spec(
         ):
             raise ValueError("norm_weight must not use negated or conjugated views with mailbox")
         if norm_spec.gate is not None and (norm_spec.gate.is_neg() or norm_spec.gate.is_conj()):
-            raise ValueError("norm_gate must not use negated or conjugated views with mailbox")
+            gate_name = "norm_gate" if norm_spec.has_rms_norm else "input_gate"
+            raise ValueError(f"{gate_name} must not use negated or conjugated views with mailbox")
         if norm_spec.residual is not None:
             check_tensor_mutability(norm_spec.residual, name="residual")
             if not _can_view_2d(norm_spec.residual, flatten_groups=norm_spec.flatten_groups):
@@ -416,6 +489,25 @@ def _as_2d_view(
     if tensor.ndim == 1:
         return tensor.unsqueeze(0)
     return tensor.view(rows, width)
+
+
+def _apply_input_gate(
+    x: torch.Tensor,
+    gate: torch.Tensor,
+    gate_type: NormGateType,
+    broadcast_width: int,
+) -> torch.Tensor:
+    with _autocast_disabled(x.device):
+        calc_dtype = (
+            torch.float64
+            if x.dtype is torch.float64 or gate.dtype is torch.float64
+            else torch.float32
+        )
+        gate_f = gate.to(dtype=calc_dtype)
+        if broadcast_width > 1:
+            gate_f = gate_f.repeat_interleave(broadcast_width, dim=-1)
+        gate_act = torch.sigmoid(gate_f) if gate_type == "sigmoid" else F.silu(gate_f)
+        return (x.to(dtype=calc_dtype) * gate_act).to(dtype=x.dtype)
 
 
 def _apply_norm_or_residual_fallback(
@@ -475,16 +567,22 @@ def _apply_norm_or_residual_fallback(
             else:
                 norm_spec.norm_out.copy_(out)
         return out.flatten(-2) if norm_spec.flatten_groups else out
-    residual = norm_spec.residual
-    assert residual is not None
-    if input.device.type == "meta" or (
-        not isinstance(input.numel(), torch.SymInt) and input.numel() == 0
-    ):
-        return torch.empty(input.shape, dtype=input.dtype, device=input.device)
-    with _autocast_disabled(input.device):
-        updated = (residual.to(torch.float32) + input.to(torch.float32)).to(residual.dtype)
-        residual.copy_(updated)
-        return updated
+    current = input
+    if norm_spec.residual is not None:
+        residual = norm_spec.residual
+        if current.device.type == "meta" or (
+            not isinstance(current.numel(), torch.SymInt) and current.numel() == 0
+        ):
+            return torch.empty(current.shape, dtype=current.dtype, device=current.device)
+        with _autocast_disabled(current.device):
+            updated = (residual.to(torch.float32) + current.to(torch.float32)).to(residual.dtype)
+            residual.copy_(updated)
+            current = updated
+    if norm_spec.gate is not None:
+        return _apply_input_gate(
+            current, norm_spec.gate, norm_spec.gate_type, norm_spec.gate_broadcast_width
+        )
+    return current
 
 
 def _apply_collective_norm_or_residual(
@@ -499,9 +597,25 @@ def _apply_collective_norm_or_residual(
         return all_reduce(input, mb, timeout_ns=collective_spec.timeout_ns)
     if norm_spec.weight is not None and norm_spec.weight.ndim == 2:
         reduced = all_reduce(input, mb, timeout_ns=collective_spec.timeout_ns)
-        if mb._is_warmup_only():
-            return reduced.flatten(-2) if norm_spec.flatten_groups else reduced
-        return _apply_norm_or_residual_fallback(reduced, norm_spec)
+        return (
+            (reduced.flatten(-2) if norm_spec.flatten_groups else reduced)
+            if mb._is_warmup_only()
+            else _apply_norm_or_residual_fallback(reduced, norm_spec)
+        )
+    if not norm_spec.has_rms_norm and norm_spec.gate is not None:
+        reduced = all_reduce(
+            input,
+            mb,
+            residual=norm_spec.residual,
+            timeout_ns=collective_spec.timeout_ns,
+        )
+        return (
+            reduced
+            if mb._is_warmup_only()
+            else _apply_input_gate(
+                reduced, norm_spec.gate, norm_spec.gate_type, norm_spec.gate_broadcast_width
+            )
+        )
     norm_out = norm_spec.norm_out
     out_arg = norm_out if (norm_out is not None and norm_out.is_contiguous()) else None
     result = all_reduce(
@@ -692,6 +806,7 @@ def _try_fused_convrot_int8_collective(
         or isinstance(rows, torch.SymInt)
         or isinstance(in_features, torch.SymInt)
         or (norm_spec is not None and norm_spec.weight is not None and norm_spec.weight.ndim == 2)
+        or (norm_spec is not None and not norm_spec.has_rms_norm and norm_spec.gate is not None)
         or not runtime.supports_device(input.device)
     ):
         return None
@@ -857,10 +972,15 @@ def _try_fused_convrot_int8_norm(
         if norm_spec.residual is None
         else _as_2d_view(norm_spec.residual, rows, in_features, flatten_groups=flatten_groups)
     )
+    gate_cols = (
+        in_features
+        if norm_spec.gate_broadcast_width == 1
+        else (in_features // norm_spec.gate_broadcast_width)
+    )
     gate_2d = (
         None
         if n_gate is None
-        else _as_2d_view(n_gate, rows, in_features, flatten_groups=flatten_groups)
+        else _as_2d_view(n_gate, rows, gate_cols, flatten_groups=flatten_groups)
     )
     norm_out_2d = (
         None
@@ -878,6 +998,7 @@ def _try_fused_convrot_int8_norm(
             norm_weight_offset=norm_spec.weight_offset,
             norm_gate_2d=gate_2d,
             norm_gate_type=norm_spec.gate_type,
+            gate_broadcast_width=norm_spec.gate_broadcast_width,
             norm_out_2d=norm_out_2d,
             input_scale=static_scale,
             grouped_in_row=norm_spec.grouped_in_row,
@@ -1154,6 +1275,8 @@ def prepare_input(  # noqa: PLR0913
     norm_gate: torch.Tensor | None = None,
     norm_gate_type: NormGateType = "silu",
     norm_out: torch.Tensor | None = None,
+    input_gate: torch.Tensor | None = None,
+    input_gate_type: NormGateType = "sigmoid",
     mailbox: CollectiveMailbox | None = None,
     collective_timeout_ns: int | None = None,
 ) -> PreparedInput:
@@ -1168,9 +1291,16 @@ def prepare_input(  # noqa: PLR0913
 
     When ``residual`` and/or any ``norm_*`` option (``norm_weight``, ``norm_eps``,
     ``norm_weight_offset``, ``norm_gate``) is provided (mutually exclusive with
-    ``activation_fn``/``up_first``), applies optional in-place FP32-accumulated
-    residual addition (``residual = (residual + input).to(residual.dtype)``,
+    ``activation_fn``/``up_first`` and ``input_gate``), applies optional in-place
+    FP32-accumulated residual addition (``residual = (residual + input).to(residual.dtype)``,
     inference-only) and optional generalized RMSNorm before encoding the snapshot.
+    Alternatively, optional ``input_gate`` (mutually exclusive with ``norm_*`` and
+    ``activation_fn``/``up_first``) applies ungated ``x * sigmoid(input_gate)``
+    (``input_gate_type="sigmoid"``) or ``x * silu(input_gate)``
+    (``input_gate_type="silu"``) in FP32 (or FP64 for FP64 dense inputs) right
+    before encoding, supporting elementwise ``[..., K]`` or per-group scalar
+    broadcast ``[..., G]`` (where ``K % G == 0``) gates in a single fused
+    ``ConvRot + INT8`` pass on GPU.
     ``norm_weight`` may be 1-D ``[H]`` or grouped 2-D ``[G, H]``; grouped weights
     normalize each group independently over ``H`` and compose with both per-group
     ``[out, H]`` and flattened ``[out, G * H]`` weights (accepting ``[..., G, H]``
@@ -1203,6 +1333,8 @@ def prepare_input(  # noqa: PLR0913
         norm_gate=norm_gate,
         norm_gate_type=norm_gate_type,
         norm_out=norm_out,
+        input_gate=input_gate,
+        input_gate_type=input_gate_type,
     )
     is_stacked = isinstance(weight, torch.Tensor) and weight.ndim == 3
     if is_stacked:
@@ -1252,6 +1384,8 @@ def prepare_input(  # noqa: PLR0913
             norm_gate=norm_gate,
             norm_gate_type=norm_gate_type,
             norm_out=norm_out,
+            input_gate=input_gate,
+            input_gate_type=input_gate_type,
             grouped_in_row=grouped_in_row,
             flatten_groups=flatten_groups,
             reject_autograd=(
@@ -1770,6 +1904,8 @@ def linear_projections(  # noqa: PLR0913
     norm_weight_offset: float | None = None,
     norm_gate: torch.Tensor | None = None,
     norm_gate_type: NormGateType = "silu",
+    input_gate: torch.Tensor | None = None,
+    input_gate_type: NormGateType = "sigmoid",
     mailbox: CollectiveMailbox | None = None,
     collective_timeout_ns: int | None = None,
 ) -> tuple[torch.Tensor, ...]:
@@ -1781,13 +1917,14 @@ def linear_projections(  # noqa: PLR0913
     matching ``group_size``) share a single input preparation call.
 
     Optional ``residual``, ``norm_*`` (including grouped 2-D ``norm_weight: [G, H]``),
-    and ``mailbox`` / ``collective_timeout_ns``
+    ``input_gate`` / ``input_gate_type``, and ``mailbox`` / ``collective_timeout_ns``
     arguments follow the same contract as :func:`prepare_input` (including disjoint
-    ``residual`` storage from sibling weights and biases): when all siblings share one
-    preparation descriptor, ``(all_reduce +) (residual_add +) rms_norm`` fuses
-    directly into that single preparation pass; when siblings span multiple
-    preparation formats, the collective, residual update, and RMSNorm run once up
-    front so neither ``mailbox`` nor ``residual`` is ever applied twice.
+    ``residual`` storage from sibling weights, biases, and ``input_gate``): when all
+    siblings share one preparation descriptor, ``(all_reduce +) (residual_add +)
+    (rms_norm | input_gate)`` fuses directly into that single preparation pass; when
+    siblings span multiple preparation formats, the collective, residual update, and
+    norm/gate run once up front so neither ``mailbox`` nor ``residual`` is ever
+    applied twice.
     """
     validated_input = _validate_input_metadata(input, "linear_projections")
     if isinstance(projections, torch.Tensor):
@@ -1809,6 +1946,8 @@ def linear_projections(  # noqa: PLR0913
         norm_weight_offset=norm_weight_offset,
         norm_gate=norm_gate,
         norm_gate_type=norm_gate_type,
+        input_gate=input_gate,
+        input_gate_type=input_gate_type,
     )
     normalized = [_normalize_projection(spec) for spec in projections]
     autocast_dtype = linear_autocast_dtype(validated_input)
@@ -1842,6 +1981,8 @@ def linear_projections(  # noqa: PLR0913
             norm_weight_offset=norm_weight_offset,
             norm_gate=norm_gate,
             norm_gate_type=norm_gate_type,
+            input_gate=input_gate,
+            input_gate_type=input_gate_type,
             grouped_in_row=grouped_in_row,
             flatten_groups=flatten_groups,
             reject_autograd=any_quantized or residual is not None or mailbox is not None,

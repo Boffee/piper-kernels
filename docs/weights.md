@@ -491,10 +491,18 @@ q, k, v = linear_projections(x, [(w_q, b_q), (w_k, b_k), (w_v, b_v)])
 - `prepare_input` (for both 2-D linear and 3-D stacked MoE weights) and `linear_projections` also
   accept optional fused pre-norm and in-place residual-add parameters (`residual`, `norm_weight`,
   `norm_eps`, `norm_weight_offset`, `norm_gate`, `norm_gate_type`), mutually exclusive with
-  `activation_fn`/`up_first`, as well as optional GPU collective parameters (`mailbox`,
+  `activation_fn`/`up_first` and `input_gate`, or optional ungated input gating (`input_gate`,
+  `input_gate_type` in `{"sigmoid", "silu"}`, defaulting to `"sigmoid"`, mutually exclusive with
+  `norm_*` and `activation_fn`/`up_first`) as well as optional GPU collective parameters (`mailbox`,
   `collective_timeout_ns`) for single-node tensor parallelism (`prepare_input` also accepts
   `norm_out` to materialize the pre-rotation normalized hidden state for MoE routers or
   Hyper-Connections stream mixing while emitting the rotated INT8 snapshot for projections).
+  `input_gate` accepts strided `float16`/`bfloat16`/`float32` (plus `float64` for FP64 dense
+  inputs) tensors matching `input`'s leading shape with last dimension `G` dividing `in_features`
+  (`K`)—covering elementwise `[..., K]` (e.g., Qwen3.5 / QSA `o_proj` gating) and per-head/group
+  scalar broadcast `[..., G]`—applying `x * sigmoid/silu(input_gate)` in FP32 (or FP64 for FP64
+  dense inputs, differentiable on dense 2-D weights) right before encoding, fused into the single
+  `ConvRot + INT8` preparation pass on GPU for both `ConvRotInt8Tensor` and `ConvRotTrellisTensor`.
   `norm_weight` may be 1-D `[H]` or grouped 2-D `[G, H]`; grouped `[G, H]` weights normalize each
   group independently over `H` and compose with both per-group weights `[out, H]` and flattened
   weights `[out, G * H]` (accepting either `[..., G, H]` or flattened `[..., G * H]` inputs). When
