@@ -124,13 +124,16 @@ def select_w8a8_gemv_schedule(
         return None
     block_k = 128
     low_n = ((out_features + 3) // 4) <= max(1, num_sms) * 8
+    num_warps = 1
+    rows_per_warp = (
+        4 if (rows <= 4 or block_size == 128 or (target.is_sm12x and block_size == 256)) else 2
+    )
     maxnreg: int | None = None
-    if rows >= 5:
-        num_warps, rows_per_warp = (1, 2)
-    else:
-        num_warps, rows_per_warp = (1, 4)
-    if target.is_sm12x and block_size == 256 and rows <= 3:
-        maxnreg = 80
+    if target.is_sm12x:
+        if block_size == 256:
+            maxnreg = 80 if rows <= 3 else (96 if rows == 4 else None)
+        elif block_size == 128:
+            maxnreg = 80 if rows <= 4 else 96
 
     if low_n:
         block_n = num_warps * rows_per_warp
@@ -180,6 +183,7 @@ class NvidiaGluonW8A8Schedule:
     warps_m: int
     warps_n: int
     split_k: int
+    maxnreg: int | None = None
 
     @property
     def num_warps(self) -> int:
@@ -297,6 +301,7 @@ def select_gluon_w8a8_schedule(
         warps_m=warps_m,
         warps_n=warps_n,
         split_k=split_k,
+        maxnreg=128 if (target.is_sm12x and block_size == 256 and block_m <= 64) else None,
     )
 
 

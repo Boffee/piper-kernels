@@ -153,6 +153,10 @@ def launch_moe_gluon_w8a8(
     n_tiles = triton.cdiv(out_features, schedule.block_n)
     mma_k = _mma_k_for_schedule(schedule)
 
+    launch_opts: dict[str, int] = {"num_warps": schedule.num_warps}
+    if schedule.maxnreg is not None:
+        launch_opts["maxnreg"] = schedule.maxnreg
+
     with device_context(x_q.device):
         trellis_moe_gluon_w8a8_kernel[(n_tiles, buckets.max_tiles)](
             x_q,
@@ -182,7 +186,7 @@ def launch_moe_gluon_w8a8(
             warps_n=schedule.warps_n,
             block_size=block_size,
             gather_free=gather_free,
-            num_warps=schedule.num_warps,
+            **launch_opts,
         )
 
 
@@ -196,6 +200,9 @@ def compile_moe_gluon_w8a8(
     compile_fn: TritonCompileFn = default_triton_compile,
 ) -> triton.compiler.CompiledKernel:
     """Compile the SM80+ Gluon SMEM W8A8 MoE grouped ``mma_v2`` kernel offline for ``target``."""
+    compile_opts: dict[str, object] = (
+        {"maxnreg": schedule.maxnreg} if schedule.maxnreg is not None else {}
+    )
     return compile_gluon_kernel(
         trellis_moe_gluon_w8a8_kernel,
         target,
@@ -213,6 +220,7 @@ def compile_moe_gluon_w8a8(
             "out_ptr": TRITON_FLOAT_POINTER_TYPES[out_dtype],
             "compact_to_pair_ptr": opt_ptr(gather_free, "*i32"),
         },
+        options=compile_opts,
         num_warps=schedule.num_warps,
         compile_fn=compile_fn,
     )
