@@ -565,8 +565,10 @@ collectives, and multi-device orchestration live outside `piper_kernels`.
 ## Storage and checkpoint compatibility
 
 Both quantized weight formats subclass `piper_kernels.weights.QuantizedWeight`,
-which exposes a format-independent zero-copy transport, capability, row/column-slicing, and
-transcoding boundary (exporting `QuantizedWeight`, `WeightCapabilities`, `SlotSpan`,
+which exposes a format-independent zero-copy transport, metadata leaf codec, capability,
+row/column-slicing, and transcoding boundary (exporting `QuantizedWeight`,
+`WeightCapabilities`, `WeightMetadataSpec`, `SUPPORTED_WEIGHT_FORMATS`,
+`resolve_weight_format`, `encode_weight_metadata`, `decode_weight_metadata`, `SlotSpan`,
 `StridedSlotSpan`, `GatherSlotSpan`, `RowSlicePlan`, and `ColSlicePlan` from
 `piper_kernels.weights`):
 
@@ -581,6 +583,13 @@ transcoding boundary (exporting `QuantizedWeight`, `WeightCapabilities`, `SlotSp
   `uint8 [num_slots, record_stride]` offload byte slab zero-copy as a 3-D stacked
   `[num_slots, out, in]` weight, painting outer-strided per-field views and any format-specific
   static indexing tensors (such as `ConvRotTrellisTensor` `slot_offsets`) internally.
+- `encode_weight_metadata(weight)` and `decode_weight_metadata(leaf)` round-trip a single weight's
+  format (`cls.format_id` in `SUPPORTED_WEIGHT_FORMATS`, resolved via `resolve_weight_format`) and
+  attributes between plain JSON-serializable dicts (e.g.
+  `{"format": "convrot_int8", "group_size": 64, "dtype": "bfloat16"}`) and hashable
+  `WeightMetadataSpec` objects whose `.weight_type`, `.metadata`, `.required_slots`,
+  `.optional_slots`, and `.cpu_validated_slots` plug directly into `from_storage`, `from_slab`,
+  and `validate_cpu_slots` (checkpoint envelope layout and key naming stay in the caller/loader).
 - `weight.capabilities` returns a meta-safe `WeightCapabilities` reporting layout-exact
   `direct_execution`, `addmm_update`, `add_update`, and `column_sharding`.
 - `weight.cpu_validated_slots` and `weight.validate_cpu_slots(cpu_slots)` validate

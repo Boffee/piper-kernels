@@ -53,6 +53,7 @@ class ConvRotInt8Tensor(UpdatableWeightMixin, QuantizedWeight):  # pyright: igno
     dynamic per-row scaling only and reject ``act_per_tensor_scale``.
     """
 
+    format_id: ClassVar[str] = "convrot_int8"
     _format_name: ClassVar[str] = "ConvRot INT8"
     _update_format_name: ClassVar[str] = "ConvRot"
 

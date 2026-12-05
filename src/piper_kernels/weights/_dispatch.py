@@ -680,6 +680,7 @@ class QuantizedWeight(torch.Tensor):
     optional_tensor_data_names: ClassVar[list[str]] = []
     optional_tensor_attribute_names: ClassVar[list[str]] = []
     cpu_validated_slots: ClassVar[tuple[str, ...]] = ()
+    format_id: ClassVar[str] = ""
 
     _format_name: ClassVar[str]
     _ATEN_OP_TABLE: ClassVar[dict[Any, Callable[..., Any]]] = {}
