@@ -27,6 +27,57 @@ def select_int8_launch_schedule(_target: AcceleratorTarget) -> Int8LaunchSchedul
     return Int8LaunchSchedule(block_k=64, num_stages=2, lds_only_fences=False)
 
 
+NVIDIA_MOE_RAW_INT8_GEMV_SPARSE_MAX_AVG_M = 2
+NVIDIA_MOE_RAW_INT8_GEMV_MAX_AVG_M = 8
+
+
+@dataclass(frozen=True, slots=True)
+class NvidiaMoeRawInt8GemvSchedule:
+    """Resolved NVIDIA SM80+ zero-SMEM Gluon warp32 ``dp4a`` ConvRot INT8 MoE GEMV config."""
+
+    block_m: int
+    warps_n: int
+    unroll_k: int
+
+
+def select_nvidia_int8_gemv_schedule(
+    target: AcceleratorTarget,
+    *,
+    regime: str,
+    rows: int,
+    chunk_rows: int,
+    top_k: int,
+    expected_slots: int,
+    logical_dtype: torch.dtype,
+    out_features: int,
+    in_features: int,
+) -> NvidiaMoeRawInt8GemvSchedule | None:
+    """Select SM80+ zero-SMEM Gluon ``dp4a`` ConvRot INT8 MoE GEMV schedule when eligible."""
+    if (
+        not target.cuda_capability_at_least(8, 0)
+        or logical_dtype not in (torch.float16, torch.bfloat16, torch.float32)
+        or out_features <= 0
+        or in_features <= 0
+        or in_features % 4 != 0
+        or rows <= 0
+        or chunk_rows <= 0
+        or top_k <= 0
+    ):
+        return None
+    if regime == "m1":
+        return NvidiaMoeRawInt8GemvSchedule(block_m=1, warps_n=4, unroll_k=1)
+    if regime == "prefill" and chunk_rows != rows:
+        return None
+    num_pairs = chunk_rows * top_k
+    if num_pairs > BUCKET_MAX_PAIRS:
+        return None
+    avg_m = cdiv(num_pairs, max(1, expected_slots))
+    if avg_m > NVIDIA_MOE_RAW_INT8_GEMV_MAX_AVG_M:
+        return None
+    block_m = 4 if avg_m <= NVIDIA_MOE_RAW_INT8_GEMV_SPARSE_MAX_AVG_M else 8
+    return NvidiaMoeRawInt8GemvSchedule(block_m=block_m, warps_n=4, unroll_k=1)
+
+
 _SM12X_W8A8_GEMV_BLOCK_SIZES = (64, 128, 256)
 _SM12X_W8A8_GEMV_BLOCK_K = 128
 
