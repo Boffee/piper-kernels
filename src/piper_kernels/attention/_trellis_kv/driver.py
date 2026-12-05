@@ -77,8 +77,7 @@ class SparseUnionHashConfig:
     kernel: Any
     max_ucap: int
     max_dups: int
-    kwargs: dict[str, object]
-    select_kwargs: Callable[[int], dict[str, object]] | None = None
+    kwargs: dict[str, object] | Callable[[int], dict[str, object]]
 
 
 @dataclass(frozen=True, slots=True)
@@ -384,9 +383,7 @@ def _build_sparse_union_buffers(  # noqa: PLR0913
     }
     with device_context(dev):
         if use_hash_union and hash_cfg is not None:
-            hash_kwargs = (
-                hash_cfg.kwargs if hash_cfg.select_kwargs is None else hash_cfg.select_kwargs(u_cap)
-            )
+            hash_kwargs = hash_cfg.kwargs(u_cap) if callable(hash_cfg.kwargs) else hash_cfg.kwargs
             hash_cfg.kernel[(n_union_groups, union_bh)](
                 *common_args,
                 MASK_WORDS=mask_words,

@@ -300,20 +300,11 @@ def _trellis_prefill_m1_nvidia_kernel(
     if HAS_UNION_MASK:
         ql0 = row_in_blk0 // GQA
         ql1 = row_in_blk1 // GQA
-        if MASK_WORDS == 4:
-            row0_bit_u = gl.where(ql0 < SPARSE_GROUP_Q, (1 << gl.minimum(ql0, 31)).to(gl.uint32), 0)
-            row1_bit_u = gl.where(ql1 < SPARSE_GROUP_Q, (1 << gl.minimum(ql1, 31)).to(gl.uint32), 0)
-            row_bits = zero_i32.to(gl.uint32)
-        else:
-            row_bits = gl.where(
-                ql0 < SPARSE_GROUP_Q, (1 << gl.minimum(ql0, 15)).to(gl.uint32), 0
-            ) | (gl.where(ql1 < SPARSE_GROUP_Q, (1 << gl.minimum(ql1, 15)).to(gl.uint32), 0) << 16)
-            row0_bit_u = zero_i32.to(gl.uint32)
-            row1_bit_u = zero_i32.to(gl.uint32)
+        row0_bit = gl.where(ql0 < SPARSE_GROUP_Q, (1 << gl.minimum(ql0, 31)).to(gl.uint32), 0)
+        row1_bit = gl.where(ql1 < SPARSE_GROUP_Q, (1 << gl.minimum(ql1, 31)).to(gl.uint32), 0)
     else:
-        row_bits = zero_i32.to(gl.uint32)
-        row0_bit_u = zero_i32.to(gl.uint32)
-        row1_bit_u = zero_i32.to(gl.uint32)
+        row0_bit = zero_i32.to(gl.uint32)
+        row1_bit = zero_i32.to(gl.uint32)
 
     META_STRIDE: gl.constexpr = TILE_TOK * 4
     KS_OFF: gl.constexpr = 0
@@ -556,14 +547,11 @@ def _trellis_prefill_m1_nvidia_kernel(
                 3, HAS_WINDOW, HAS_WIN_LEFT, HAS_WIN_RIGHT,
             )  # fmt: skip
             if HAS_UNION_MASK:
-                if MASK_WORDS == 4:
-                    row0_bit = row0_bit_u
-                    row1_bit = row1_bit_u
-                    um_rd = meta_addr + (UM_OFF + sub * 128) + tid4 * 8
-                else:
-                    row0_bit = row_bits & 0xFFFF
-                    row1_bit = row_bits >> 16
-                    um_rd = meta_addr + (UM_OFF + sub * 64) + tid4 * 4
+                um_rd = meta_addr + (
+                    (UM_OFF + sub * 128) + tid4 * 8
+                    if MASK_WORDS == 4
+                    else (UM_OFF + sub * 64) + tid4 * 4
+                )
                 s0 = _m1_mask_union_sg(s0, um_rd, row0_bit, row1_bit, 0, MASK_WORDS)
                 s1 = _m1_mask_union_sg(s1, um_rd, row0_bit, row1_bit, 1, MASK_WORDS)
                 s2 = _m1_mask_union_sg(s2, um_rd, row0_bit, row1_bit, 2, MASK_WORDS)
