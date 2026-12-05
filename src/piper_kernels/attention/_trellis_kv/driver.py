@@ -29,6 +29,7 @@ from .triton import (
     _live_tail_attn_kernel,
     _prep_query_int8_kernel,
     _rht_uncentered_pack_kernel,
+    _split_kv_reduce_stage1_kernel,
     _split_kv_reduce_unrotate_kernel,
     _v1_traceback_scatter_paged_kernel,
     compute_viterbi_slice_ctas,
@@ -96,6 +97,8 @@ class AttentionPlan:
     frozen_kernel: Any
     frozen_kwargs: dict[str, object]
     sparse_union_hash: SparseUnionHashConfig | None = None
+    compact_m_out: bool = False
+    reduce_stage1_chunk_s: Callable[[bool, int, int], int] | None = None
 
 
 EncoderPlanner = Callable[[torch.device, int], EncoderPlan]
@@ -562,7 +565,9 @@ def run_trellis_kv_attention_driver(  # noqa: PLR0912, PLR0913, PLR0915
     plan = planner(dev, head_dim, m_real_frozen, m_real_tail)
 
     m_pad = 1
+    m_out = 1
     m_pad_per_q = 1
+    m_out_per_q = 1
     frozen_group_q = 1
     eff_split_k = 1
     out_rot = final_out
@@ -577,6 +582,7 @@ def run_trellis_kv_attention_driver(  # noqa: PLR0912, PLR0913, PLR0915
             needs_fallback = False
             use_hash_union = False
             fallback_plan: AttentionPlan | None = None
+            use_compact_m_out = plan.compact_m_out and (not use_sparse_union)
             if union_cfg is not None:
                 frozen_group_q, _union_bm, max_union_ratio = union_cfg
                 n_union_groups = triton.cdiv(seq_q, frozen_group_q)
@@ -592,16 +598,21 @@ def run_trellis_kv_attention_driver(  # noqa: PLR0912, PLR0913, PLR0915
                 if needs_fallback:
                     fallback_plan = planner(dev, head_dim, gqa, m_real_tail)
                 m_pad_per_q = plan.block_m
+                m_out_per_q = m_pad_per_q
                 m_blocks = n_union_groups
                 # Trailing 16 guard rows keep MODE 0 fallback's 16-row Q loads strictly in-bounds.
                 m_pad = n_union_groups * plan.block_m + (16 if needs_fallback else 0)
+                m_out = m_pad
             elif use_per_query_frozen:
                 m_blocks_per_q = triton.cdiv(gqa, plan.block_m)
                 m_pad_per_q = m_blocks_per_q * plan.block_m
+                m_out_per_q = gqa if use_compact_m_out else m_pad_per_q
                 m_blocks = seq_q * m_blocks_per_q
                 m_pad = seq_q * m_pad_per_q
+                m_out = seq_q * m_out_per_q
             else:
                 m_pad = triton.cdiv(m_real_frozen, plan.block_m) * plan.block_m
+                m_out = m_real_frozen if use_compact_m_out else m_pad
                 m_blocks = m_pad // plan.block_m
 
             if is_sparse:
@@ -631,7 +642,7 @@ def run_trellis_kv_attention_driver(  # noqa: PLR0912, PLR0913, PLR0915
                 total_tiles = max(1, triton.cdiv(max(1, hint_pages) * page_tokens, tile_tok))
 
             base_ctas = batch * h_eff_frozen * m_blocks
-            bytes_per_split = batch * h_eff_frozen * m_pad * head_dim * 4
+            bytes_per_split = batch * h_eff_frozen * m_out * head_dim * 4
             eff_split_k = plan.select_split_k(base_ctas, total_tiles, bytes_per_split)
 
             q_int8 = torch.empty(
@@ -639,10 +650,10 @@ def run_trellis_kv_attention_driver(  # noqa: PLR0912, PLR0913, PLR0915
             )
             q_scale = torch.empty((batch, h_eff_frozen, m_pad), dtype=torch.float32, device=dev)
             out_rot = torch.empty(
-                (batch, h_eff_frozen, eff_split_k, m_pad, head_dim), dtype=torch.float32, device=dev
+                (batch, h_eff_frozen, eff_split_k, m_out, head_dim), dtype=torch.float32, device=dev
             )
             lse = torch.empty(
-                (batch, h_eff_frozen, eff_split_k, m_pad), dtype=torch.float32, device=dev
+                (batch, h_eff_frozen, eff_split_k, m_out), dtype=torch.float32, device=dev
             )
 
             _prep_query_int8_kernel[(batch * h_eff_frozen * m_pad,)](
@@ -871,10 +882,52 @@ def run_trellis_kv_attention_driver(  # noqa: PLR0912, PLR0913, PLR0915
 
         sinks_arg = sinks if sinks is not None else final_lse
         sinks_stride = _stride_if(sinks, 0, q_heads > 1)
-        reduce_block_s, reduce_num_warps = plan.reduce_config(has_frozen, eff_split_k)
-        _split_kv_reduce_unrotate_kernel[(batch * q_heads * seq_q,)](
-            out_rot,
-            lse,
+        total_rows = batch * q_heads * seq_q
+        stage1_chunk_s = (
+            plan.reduce_stage1_chunk_s(has_frozen, eff_split_k, total_rows)
+            if plan.reduce_stage1_chunk_s is not None
+            else 0
+        )
+        reduce_out_rot = out_rot
+        reduce_lse = lse
+        reduce_m_out = m_out
+        reduce_split_k = eff_split_k
+        reduce_frozen_flat = False
+        if has_frozen and stage1_chunk_s > 0 and eff_split_k > stage1_chunk_s:
+            num_chunks = triton.cdiv(eff_split_k, stage1_chunk_s)
+            mid_out = torch.empty(
+                (total_rows, num_chunks, head_dim), dtype=torch.float32, device=dev
+            )
+            mid_lse = torch.empty((total_rows, num_chunks), dtype=torch.float32, device=dev)
+            _split_kv_reduce_stage1_kernel[(total_rows, num_chunks)](
+                out_rot,
+                lse,
+                mid_out,
+                mid_lse,
+                q_heads,
+                kv_heads,
+                seq_q,
+                m_out,
+                eff_split_k,
+                num_chunks,
+                GQA=gqa,
+                PACK_GQA=pack_gqa_tail,
+                D=head_dim,
+                CHUNK_S=stage1_chunk_s,
+                FROZEN_PER_QUERY=use_per_query_frozen,
+                M_PAD_PER_Q=m_out_per_q,
+                FROZEN_GROUP_Q=frozen_group_q,
+                num_warps=4,
+            )
+            reduce_out_rot = mid_out
+            reduce_lse = mid_lse
+            reduce_m_out = 1
+            reduce_split_k = num_chunks
+            reduce_frozen_flat = True
+        reduce_block_s, reduce_num_warps = plan.reduce_config(has_frozen, reduce_split_k)
+        _split_kv_reduce_unrotate_kernel[(total_rows,)](
+            reduce_out_rot,
+            reduce_lse,
             tail_out,
             tail_lse,
             sinks_arg,
@@ -884,8 +937,8 @@ def run_trellis_kv_attention_driver(  # noqa: PLR0912, PLR0913, PLR0915
             q_heads,
             kv_heads,
             seq_q,
-            m_pad,
-            eff_split_k,
+            reduce_m_out,
+            reduce_split_k,
             m_pad_tail,
             tail_split_k,
             GQA=gqa,
@@ -896,8 +949,9 @@ def run_trellis_kv_attention_driver(  # noqa: PLR0912, PLR0913, PLR0915
             HAS_SINKS=has_sinks,
             BLOCK_S=reduce_block_s,
             FROZEN_PER_QUERY=use_per_query_frozen,
-            M_PAD_PER_Q=m_pad_per_q,
+            M_PAD_PER_Q=m_out_per_q,
             FROZEN_GROUP_Q=frozen_group_q,
+            FROZEN_FLAT=reduce_frozen_flat,
             num_warps=reduce_num_warps,
         )
 

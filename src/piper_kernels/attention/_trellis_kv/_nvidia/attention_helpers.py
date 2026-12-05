@@ -651,6 +651,7 @@ def _epilogue_coords(
     FALLBACK_M_PAD: gl.constexpr = 1,
     GQA: gl.constexpr = 1,
     CONTIGUOUS_D: gl.constexpr = False,
+    OUT_M_STEP: gl.constexpr = 0,
 ):
     """Recompute CTA/thread epilogue coordinates via non-CSE'd reads to cut loop live ranges."""
     m_block_e = ctaid_i32(0).to(gl.int64)
@@ -673,7 +674,8 @@ def _epilogue_coords(
             ) * GQA
             q_row0_e = m_row_e + gid_e.to(gl.int64)
         else:
-            q_row0_e = m_block_e * BLOCK_M + gid_e.to(gl.int64)
+            M_STEP: gl.constexpr = OUT_M_STEP if OUT_M_STEP > 0 else BLOCK_M
+            q_row0_e = m_block_e * M_STEP + gid_e.to(gl.int64)
     d_off_a = (tid4_e * 2) if CONTIGUOUS_D else ((tid4_e >> 1) * 8 + (tid4_e & 1) * 2)
     q_row1_e = q_row0_e + 8
     split_base = (bh_eff_e * split_k + split_id_e) * M_pad
@@ -719,7 +721,7 @@ def _store_direct_epilogue(
     d_off_a,
     SPLIT_D: gl.constexpr,
     MASK_GQA: gl.constexpr = False,
-    GQA: gl.constexpr = 1,
+    GQA=1,
     gid_e=None,
     CONTIGUOUS_D: gl.constexpr = False,
     accs_hi=None,

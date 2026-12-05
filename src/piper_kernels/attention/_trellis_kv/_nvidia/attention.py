@@ -24,12 +24,13 @@ from .sparse_union import (
 
 
 def _reduce_config_nvidia(has_frozen: bool, eff_split_k: int) -> tuple[int, int]:
-    block_s = (
-        32
-        if (has_frozen and eff_split_k >= 32)
-        else (16 if (has_frozen and eff_split_k >= 16) else 1)
-    )
-    return block_s, (4 if block_s > 1 else 1)
+    if (not has_frozen) or eff_split_k < 4:
+        return 1, 1
+    if eff_split_k > 16:
+        return 32, 4
+    if eff_split_k > 8:
+        return 16, 4
+    return 8, 2
 
 
 def plan_attention_nvidia(
@@ -54,10 +55,22 @@ def plan_attention_nvidia(
             schedule=schedule,
         )
 
+    def _stage1_chunk_s(has_frozen: bool, eff_split_k: int, total_rows: int) -> int:
+        # Parallelize reduction across split chunks when row count under-saturates SMs.
+        if (
+            has_frozen
+            and eff_split_k > 64
+            and (total_rows <= (num_sms // 2) or (total_rows < num_sms and eff_split_k >= 192))
+        ):
+            return 32
+        return 0
+
     frozen_kwargs: dict[str, object] = {
         "NUM_WARPS": schedule.num_warps,
         "num_warps": schedule.num_warps,
     }
+    if schedule.mode == 0:
+        frozen_kwargs["COMPACT_M_OUT"] = True
     if schedule.maxnreg is not None:
         frozen_kwargs["maxnreg"] = schedule.maxnreg
 
@@ -87,6 +100,8 @@ def plan_attention_nvidia(
             max_dups=NVIDIA_SPARSE_UNION_HASH_MAX_DUPS,
             kwargs=select_nvidia_sparse_union_hash_kwargs,
         ),
+        compact_m_out=schedule.mode == 0,
+        reduce_stage1_chunk_s=_stage1_chunk_s,
     )
 
 

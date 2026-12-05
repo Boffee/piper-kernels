@@ -248,7 +248,7 @@ def _merge_store_warps_kpair(
     HEAD_DIM: gl.constexpr,
     NUM_WARPS: gl.constexpr,
     MASK_GQA: gl.constexpr = False,
-    GQA: gl.constexpr = 1,
+    GQA=1,
 ):
     """Merge ``NUM_WARPS`` warps' scaled [16, 32] accumulators in SMEM and write ``out_rot``."""
     st_r0 = smem_addr + (warp_id * 512 + gid * 32 + d_off_a) * 4
@@ -290,6 +290,49 @@ def _merge_store_warps_kpair(
                 val,
             )
     gl.barrier()
+
+
+@gluon.jit
+def _merge_store_2warps_le8(
+    smem_addr,
+    acc0,
+    acc1,
+    acc2,
+    acc3,
+    sc0,
+    out_rot_ptr,
+    out_tile_base,
+    warp_id,
+    lane,
+    gid,
+    d_off_a,
+    HEAD_DIM: gl.constexpr,
+    m_limit,
+):
+    """1-barrier SMEM merge+store for 2 warps when <= 8 output rows are active (8 KB total)."""
+    accs = (acc0, acc1, acc2, acc3)
+    for kp in gl.static_range(4):
+        a = accs[kp]
+        st_r0 = smem_addr + (warp_id * 1024 + gid * 128 + kp * 32 + d_off_a) * 4
+        sts_v2_f32(st_r0, a[0] * sc0, a[1] * sc0, 0)
+        sts_v2_f32(st_r0, a[4] * sc0, a[5] * sc0, 16)
+        sts_v2_f32(st_r0, a[8] * sc0, a[9] * sc0, 64)
+        sts_v2_f32(st_r0, a[12] * sc0, a[13] * sc0, 80)
+    gl.barrier()
+    for r_loc in gl.static_range(4):
+        r = warp_id * 4 + r_loc
+        for kp in gl.static_range(4):
+            rd = smem_addr + (r * 128 + kp * 32 + lane) * 4
+            val = lds_f32(rd, 0) + lds_f32(rd, 4096)
+            gl.store(
+                out_rot_ptr
+                + out_tile_base
+                + r.to(gl.int64) * HEAD_DIM
+                + kp * 32
+                + lane.to(gl.int64),
+                val,
+                mask=r < m_limit,
+            )
 
 
 @gluon.jit
@@ -358,6 +401,7 @@ def _trellis_decode_m0_nvidia_kernel(
     SPARSE_GROUP_Q: gl.constexpr = 1,
     IS_FALLBACK_M0: gl.constexpr = False,
     FALLBACK_M_PAD: gl.constexpr = 1,
+    COMPACT_M_OUT: gl.constexpr = False,
 ):
     """MODE 0 decode kernel: Split-N (D=128) and Split-D (D=256) with 8 KB SMEM footprint."""
     _ = (union_mask_ptr, nb_sh, HAS_UNION_MASK)
@@ -479,6 +523,16 @@ def _trellis_decode_m0_nvidia_kernel(
     w_tok_base = zero_i32 if SPLIT_D else (warp_id * 32)
 
     for tile_idx in range(t_start, t_end):
+        if STREAM_Q_SCALE:
+            h_eff_cur = ctaid_i32(1) % H_eff
+            h_kv_cur = h_eff_cur if PACK_GQA else (h_eff_cur // GQA)
+            h_meta_cur = h_kv_cur * PAGE_TOK
+            h_k_bs_cur = h_kv_cur * (PAGE_TOK * K_WPB)
+            h_v_bs_cur = h_kv_cur * (PAGE_TOK * V_WPB)
+        else:
+            h_meta_cur = h_meta_off
+            h_k_bs_cur = h_k_bs_off
+            h_v_bs_cur = h_v_bs_off
         if STREAM_SPARSE_WIN:
             m_blk_s = ctaid_i32(0)
             b_s = ctaid_i32(1) // H_eff
@@ -502,7 +556,7 @@ def _trellis_decode_m0_nvidia_kernel(
             warp_v_smem + META_OFF, tile_idx, w_tok_base + lane, lane, active_items, num_pool_pages,
             max_pages, pt_row, pt_sp, bt_row, cur_sp_blo, cur_sp_rlo, cur_sp_bhi, cur_sp_rhi,
             k_scale_ptr, v_scale_ptr, k_seed_ptr,
-            v_seed_ptr, k_sc_s0, v_sc_s0, k_sd_s0, v_sd_s0, h_meta_off,
+            v_seed_ptr, k_sc_s0, v_sc_s0, k_sd_s0, v_sd_s0, h_meta_cur,
             TILE_TOK, TILE_BLKS4, PAGE_TOK, BLKS4_PER_PAGE, IS_SPARSE_BLK4, HAS_PAGE_TABLE,
             HAS_SPARSE_WINDOW, HAS_WIN_LEFT, HAS_WIN_RIGHT,
         )  # fmt: skip
@@ -513,7 +567,7 @@ def _trellis_decode_m0_nvidia_kernel(
 
         # 2-deep K burst pipelining for K_BPW <= 4; 1-deep at K_BPW >= 5 (stays <= 168 regs).
         kb_cur = _m0_load_burst_sg(
-            pid_32, mp_32, 0, gid, tid4, k_bs_ptr, k_bs_s0, h_k_bs_off, d_k_off,
+            pid_32, mp_32, 0, gid, tid4, k_bs_ptr, k_bs_s0, h_k_bs_cur, d_k_off,
             is_last_d, SPLIT_D, K_WPB, K_BPW, False,
         )  # fmt: skip
         qs0, qs1 = zero_f32, zero_f32
@@ -524,7 +578,7 @@ def _trellis_decode_m0_nvidia_kernel(
         for sg in gl.static_range(4):
             if PIPE_K and sg < 3:
                 kb_nxt = _m0_load_burst_sg(
-                    pid_32, mp_32, sg + 1, gid, tid4, k_bs_ptr, k_bs_s0, h_k_bs_off, d_k_off,
+                    pid_32, mp_32, sg + 1, gid, tid4, k_bs_ptr, k_bs_s0, h_k_bs_cur, d_k_off,
                     is_last_d, SPLIT_D, K_WPB, K_BPW, False,
                 )  # fmt: skip
             qk_sg = _m0_qk_from_burst(kb_cur, q_base_ptr, tid4, zero_i32, HEAD_DIM, K_BPW)
@@ -568,7 +622,7 @@ def _trellis_decode_m0_nvidia_kernel(
                     kb_cur = kb_nxt
                 else:
                     kb_cur = _m0_load_burst_sg(
-                        pid_32, mp_32, sg + 1, gid, tid4, k_bs_ptr, k_bs_s0, h_k_bs_off, d_k_off,
+                        pid_32, mp_32, sg + 1, gid, tid4, k_bs_ptr, k_bs_s0, h_k_bs_cur, d_k_off,
                         is_last_d, SPLIT_D, K_WPB, K_BPW, False,
                     )  # fmt: skip
 
@@ -623,7 +677,7 @@ def _trellis_decode_m0_nvidia_kernel(
         d_v_off = d_half * (4 * V_BPW) if SPLIT_D else zero_i32
         if PIPE_V:
             vb_cur = _m0_load_burst_sg(
-                pid_32, mp_32, 0, gid, tid4, v_bs_ptr, v_bs_s0, h_v_bs_off, d_v_off,
+                pid_32, mp_32, 0, gid, tid4, v_bs_ptr, v_bs_s0, h_v_bs_cur, d_v_off,
                 is_last_d, SPLIT_D, V_WPB, V_BPW, True,
             )  # fmt: skip
         else:
@@ -641,13 +695,13 @@ def _trellis_decode_m0_nvidia_kernel(
             warp_sync()
         if not PIPE_V:
             vb_cur = _m0_load_burst_sg(
-                pid_32, mp_32, 0, gid, tid4, v_bs_ptr, v_bs_s0, h_v_bs_off, d_v_off,
+                pid_32, mp_32, 0, gid, tid4, v_bs_ptr, v_bs_s0, h_v_bs_cur, d_v_off,
                 is_last_d, SPLIT_D, V_WPB, V_BPW, True,
             )  # fmt: skip
         for sg in gl.static_range(4):
             if PIPE_V and sg < 3:
                 vb_nxt = _m0_load_burst_sg(
-                    pid_32, mp_32, sg + 1, gid, tid4, v_bs_ptr, v_bs_s0, h_v_bs_off, d_v_off,
+                    pid_32, mp_32, sg + 1, gid, tid4, v_bs_ptr, v_bs_s0, h_v_bs_cur, d_v_off,
                     is_last_d, SPLIT_D, V_WPB, V_BPW, True,
                 )  # fmt: skip
             _m0_decode_store_v_sg(vb_cur, warp_v_smem, gid, tid4, sg, V_BPW)
@@ -656,7 +710,7 @@ def _trellis_decode_m0_nvidia_kernel(
                     vb_cur = vb_nxt
                 else:
                     vb_cur = _m0_load_burst_sg(
-                        pid_32, mp_32, sg + 1, gid, tid4, v_bs_ptr, v_bs_s0, h_v_bs_off, d_v_off,
+                        pid_32, mp_32, sg + 1, gid, tid4, v_bs_ptr, v_bs_s0, h_v_bs_cur, d_v_off,
                         is_last_d, SPLIT_D, V_WPB, V_BPW, True,
                     )  # fmt: skip
         warp_sync()
@@ -667,6 +721,16 @@ def _trellis_decode_m0_nvidia_kernel(
             old_w0, old_w1, pv_sc0, pv_sc1, zero_i32,
         )  # fmt: skip
         warp_sync()
+
+    USE_COMPACT_M: gl.constexpr = COMPACT_M_OUT and (not IS_FALLBACK_M0)
+    COMPACT_PER_Q: gl.constexpr = USE_COMPACT_M and IS_SPARSE_BLK4 and SPARSE_PER_QUERY
+    MASK_OUT: gl.constexpr = IS_FALLBACK_M0 or USE_COMPACT_M
+    OUT_M_STEP: gl.constexpr = GQA if COMPACT_PER_Q else BLOCK_M
+    m_out_stride = (
+        (seq_q * GQA)
+        if COMPACT_PER_Q
+        else (((GQA * seq_q) if PACK_GQA else seq_q) if USE_COMPACT_M else M_pad)
+    )
 
     (
         m_block_e,
@@ -683,7 +747,7 @@ def _trellis_decode_m0_nvidia_kernel(
         lse_row1,
     ) = _epilogue_coords(
         split_k,
-        M_pad,
+        m_out_stride,
         BLOCK_M,
         HEAD_DIM,
         THREADS,
@@ -694,6 +758,12 @@ def _trellis_decode_m0_nvidia_kernel(
         SPARSE_GROUP_Q,
         FALLBACK_M_PAD,
         GQA,
+        OUT_M_STEP=OUT_M_STEP,
+    )
+    m_limit = (
+        GQA
+        if (IS_FALLBACK_M0 or COMPACT_PER_Q)
+        else (m_out_stride - m_block_e.to(gl.int32) * BLOCK_M)
     )
 
     if (not SPLIT_D) and NUM_WARPS > 1:
@@ -745,13 +815,13 @@ def _trellis_decode_m0_nvidia_kernel(
         lse0 = gl.where(has0, m_glob0 + gl.log2(gl.maximum(den_glob0, 1e-30)), -float("inf"))
         lse1 = gl.where(has1, m_glob1 + gl.log2(gl.maximum(den_glob1, 1e-30)), -float("inf"))
         lse_m0 = (
-            ((warp_id_e == 0) & (tid4_e == 0) & (gid_e < GQA))
-            if IS_FALLBACK_M0
+            ((warp_id_e == 0) & (tid4_e == 0) & (gid_e < m_limit))
+            if MASK_OUT
             else ((warp_id_e == 0) & (tid4_e == 0))
         )
         lse_m1 = (
-            ((warp_id_e == 0) & (tid4_e == 0) & ((gid_e + 8) < GQA))
-            if IS_FALLBACK_M0
+            ((warp_id_e == 0) & (tid4_e == 0) & ((gid_e + 8) < m_limit))
+            if MASK_OUT
             else ((warp_id_e == 0) & (tid4_e == 0))
         )
         gl.store(lse_ptr + lse_row0, lse0, mask=lse_m0)
@@ -762,32 +832,38 @@ def _trellis_decode_m0_nvidia_kernel(
         m_row_tile_e = (
             ((m_block_e // SPARSE_GROUP_Q) * FALLBACK_M_PAD + (m_block_e % SPARSE_GROUP_Q) * GQA)
             if IS_FALLBACK_M0
-            else (m_block_e * 16)
+            else (m_block_e * OUT_M_STEP)
         )
         out_tile_base = (split_base + m_row_tile_e) * HEAD_DIM
         gl.barrier()
 
-        _merge_store_warps_kpair(
-            smem_addr, acc0, sc0, sc1, out_rot_ptr, out_tile_base,
-            warp_id_e, lane_e, gid_e, d_off_a, 0, HEAD_DIM, NUM_WARPS, IS_FALLBACK_M0, GQA,
-        )  # fmt: skip
-        _merge_store_warps_kpair(
-            smem_addr, acc1, sc0, sc1, out_rot_ptr, out_tile_base,
-            warp_id_e, lane_e, gid_e, d_off_a, 1, HEAD_DIM, NUM_WARPS, IS_FALLBACK_M0, GQA,
-        )  # fmt: skip
-        _merge_store_warps_kpair(
-            smem_addr, acc2, sc0, sc1, out_rot_ptr, out_tile_base,
-            warp_id_e, lane_e, gid_e, d_off_a, 2, HEAD_DIM, NUM_WARPS, IS_FALLBACK_M0, GQA,
-        )  # fmt: skip
-        _merge_store_warps_kpair(
-            smem_addr, acc3, sc0, sc1, out_rot_ptr, out_tile_base,
-            warp_id_e, lane_e, gid_e, d_off_a, 3, HEAD_DIM, NUM_WARPS, IS_FALLBACK_M0, GQA,
-        )  # fmt: skip
+        if MASK_OUT and (NUM_WARPS == 2) and (m_limit <= 8):
+            _merge_store_2warps_le8(
+                smem_addr, acc0, acc1, acc2, acc3, sc0, out_rot_ptr, out_tile_base,
+                warp_id_e, lane_e, gid_e, d_off_a, HEAD_DIM, m_limit,
+            )  # fmt: skip
+        else:
+            _merge_store_warps_kpair(
+                smem_addr, acc0, sc0, sc1, out_rot_ptr, out_tile_base,
+                warp_id_e, lane_e, gid_e, d_off_a, 0, HEAD_DIM, NUM_WARPS, MASK_OUT, m_limit,
+            )  # fmt: skip
+            _merge_store_warps_kpair(
+                smem_addr, acc1, sc0, sc1, out_rot_ptr, out_tile_base,
+                warp_id_e, lane_e, gid_e, d_off_a, 1, HEAD_DIM, NUM_WARPS, MASK_OUT, m_limit,
+            )  # fmt: skip
+            _merge_store_warps_kpair(
+                smem_addr, acc2, sc0, sc1, out_rot_ptr, out_tile_base,
+                warp_id_e, lane_e, gid_e, d_off_a, 2, HEAD_DIM, NUM_WARPS, MASK_OUT, m_limit,
+            )  # fmt: skip
+            _merge_store_warps_kpair(
+                smem_addr, acc3, sc0, sc1, out_rot_ptr, out_tile_base,
+                warp_id_e, lane_e, gid_e, d_off_a, 3, HEAD_DIM, NUM_WARPS, MASK_OUT, m_limit,
+            )  # fmt: skip
     else:
         _store_direct_epilogue(
             out_rot_ptr, lse_ptr, out_row0, out_row1, lse_row0, lse_row1,
             acc0, acc1, acc2, acc3, running_max0, running_max1, running_denom0, running_denom1,
-            d_half_e, tid4_e, d_off_a, SPLIT_D, IS_FALLBACK_M0, GQA, gid_e,
+            d_half_e, tid4_e, d_off_a, SPLIT_D, MASK_OUT, m_limit, gid_e,
         )  # fmt: skip
 
 

@@ -3471,3 +3471,144 @@ def test_trellis_sparse_union_hash_64k_and_probe_overflow_parity() -> None:
             q, pool, pt, block_indices=bi, num_blocks=nb, is_causal=False
         )
     _assert_sparse_parity(out, lse, ref, rlse)
+
+
+@pytest.mark.gpu
+@_REQUIRE_TRELLIS_KV_GPU
+@pytest.mark.parametrize("head_dim", [128, 256])
+def test_trellis_m0_compact_high_split_k_two_stage_reduce_and_compile(head_dim: int) -> None:
+    """Verify MODE 0 compact M_out, 2-stage Split-KV reduce, tail+sinks, and dynamic compile."""
+    dev = torch.device("cuda")
+    torch.manual_seed(9400 + head_dim)
+    batch, kv_heads, phys_pages, logical_pages, page_tokens = 1, 2, 16, 256, 64
+
+    pool = TrellisKVPagePool.empty(
+        phys_pages, kv_heads, head_dim, page_tokens=page_tokens, key_bpw=4, value_bpw=4, device=dev
+    )
+    k_raw, v_raw = _make_structured_kv(
+        phys_pages,
+        kv_heads,
+        page_tokens,
+        head_dim,
+        device=dev,
+        dtype=torch.bfloat16,
+        seed=9401 + head_dim,
+    )
+    freeze_trellis_kv_pages_(
+        k_raw, v_raw, pool, torch.arange(phys_pages, dtype=torch.int32, device=dev)
+    )
+    # Map 256 logical pages (16K tokens -> eff_split_k >= 128 on wide GPUs) onto 16 physical pages.
+    pt = (torch.arange(logical_pages, dtype=torch.int32, device=dev) % phys_pages).unsqueeze(0)
+    np_t = torch.full((batch,), logical_pages, dtype=torch.int32, device=dev)
+
+    tail_cap = 64
+    tk = torch.randn((batch, kv_heads, tail_cap, head_dim), dtype=torch.bfloat16, device=dev) * 0.5
+    tv = torch.randn((batch, kv_heads, tail_cap, head_dim), dtype=torch.bfloat16, device=dev) * 0.5
+    tlen = torch.tensor([48], dtype=torch.int32, device=dev)
+
+    # 1. Dense MODE 0 compact M_out across <=8 (1-barrier D=128 epilogue), 12, and 16 active rows,
+    #    both frozen-only and with live tail + sinks (exercising 2-stage reduce + FROZEN_FLAT).
+    for gqa, seq_q, with_tail_sinks in (
+        (8, 1, False),
+        (8, 1, True),
+        (12, 1, True),
+        (8, 2, False),
+    ):
+        q_heads = kv_heads * gqa
+        q = _make_peaky_query(k_raw, batch, q_heads, seq_q, seed=9410 + gqa * 10 + seq_q)
+        sinks = (
+            torch.linspace(-1.0, 1.0, q_heads, dtype=torch.float32, device=dev)
+            if with_tail_sinks
+            else None
+        )
+        with torch.inference_mode():
+            out, lse = trellis_attention_decode(
+                q,
+                pool,
+                pt,
+                num_pages=np_t,
+                tail_key=tk if with_tail_sinks else None,
+                tail_value=tv if with_tail_sinks else None,
+                tail_len=tlen if with_tail_sinks else None,
+                sinks=sinks,
+                is_causal=True,
+                return_lse=True,
+            )
+            ref, rlse = trellis_kv_attention_reference(
+                q,
+                pool,
+                pt,
+                num_pages=np_t,
+                tail_key=tk if with_tail_sinks else None,
+                tail_value=tv if with_tail_sinks else None,
+                tail_len=tlen if with_tail_sinks else None,
+                sinks=sinks,
+                is_causal=True,
+            )
+        _assert_sparse_parity(out, lse, ref, rlse)
+
+    # 2. Per-query sparse MTP decode (Q=4, GQA=8, tail=48): compact per-query M_out + tail BM=16.
+    gqa_mtp, seq_mtp, max_blks = 8, 4, 512
+    q_mtp = _make_peaky_query(k_raw, batch, kv_heads * gqa_mtp, seq_mtp, seed=9450 + head_dim)
+    total_blks = logical_pages * (page_tokens // _SPARSE_BLOCK_TOKENS)
+    bi_mtp = torch.randint(
+        0, total_blks, (batch, kv_heads, seq_mtp, max_blks), dtype=torch.int32, device=dev
+    )
+    nb_mtp = torch.full((batch, seq_mtp), max_blks, dtype=torch.int32, device=dev)
+    with torch.inference_mode():
+        out_m, lse_m = trellis_attention_decode(
+            q_mtp,
+            pool,
+            pt,
+            block_indices=bi_mtp,
+            num_blocks=nb_mtp,
+            tail_key=tk,
+            tail_value=tv,
+            tail_len=tlen,
+            is_causal=True,
+            return_lse=True,
+        )
+        ref_m, rlse_m = trellis_kv_attention_reference(
+            q_mtp,
+            pool,
+            pt,
+            block_indices=bi_mtp,
+            num_blocks=nb_mtp,
+            tail_key=tk,
+            tail_value=tv,
+            tail_len=tlen,
+            is_causal=True,
+        )
+    _assert_sparse_parity(out_m, lse_m, ref_m, rlse_m)
+
+    # 3. torch.compile(fullgraph=True, dynamic=True) over 2-stage reduce + tail + sinks.
+    #    Use gqa=2 with seq_q=3 (m_real=6 <= 8) and seq_q=5 (m_real=10 > 8) to avoid Dynamo
+    #    0/1 or duck-size (kv_heads=2) specialization while hitting both compact epilogue paths.
+    q_c1 = _make_peaky_query(k_raw, batch, kv_heads * 2, 3, seed=9460 + head_dim)
+    q_c2 = _make_peaky_query(k_raw, batch, kv_heads * 2, 5, seed=9461 + head_dim)
+    sinks_c = torch.linspace(-0.5, 0.5, kv_heads * 2, dtype=torch.float32, device=dev)
+    counter = CompileCounterWithBackend("inductor")
+
+    def _run(q_in: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        return trellis_attention_decode(
+            q_in,
+            pool,
+            pt,
+            num_pages=np_t,
+            tail_key=tk,
+            tail_value=tv,
+            tail_len=tlen,
+            sinks=sinks_c,
+            is_causal=True,
+            return_lse=True,
+        )
+
+    compiled_fn = torch.compile(_run, fullgraph=True, dynamic=True, backend=counter)
+    with torch.inference_mode():
+        for q_in in (q_c1, q_c2):
+            out_e, lse_e = _run(q_in)
+            out_c, lse_c = compiled_fn(q_in)
+            torch.testing.assert_close(out_c, out_e, atol=0.0, rtol=0.0)
+            torch.testing.assert_close(lse_c, lse_e, atol=0.0, rtol=0.0)
+    assert counter.frame_count == 1
+    assert counter.op_count >= 1

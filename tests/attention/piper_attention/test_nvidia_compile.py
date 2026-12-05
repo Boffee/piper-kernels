@@ -520,7 +520,10 @@ def _select_trellis_decode_kernel(sched: _trellis_nvidia.policy.TrellisKVDecodeS
     ("head_dim", "m_real", "k_bpw", "v_bpw", "sparse", "per_query", "windowed"),
     [
         pytest.param(128, 8, 4, 4, False, False, False, id="m0_d128_k4_dense"),
+        pytest.param(128, 8, 5, 5, False, False, True, id="m0_d128_k5_win"),
         pytest.param(128, 8, 6, 6, False, False, False, id="m0_d128_k6_dense"),
+        pytest.param(128, 8, 6, 6, False, False, True, id="m0_d128_k6_win"),
+        pytest.param(128, 12, 6, 6, False, False, True, id="m0_d128_m12_k6_win"),
         pytest.param(128, 8, 2, 2, True, False, False, id="m0_d128_k2_sparse"),
         pytest.param(128, 32, 4, 4, False, False, False, id="m1_d128_bm64_k4"),
         pytest.param(128, 64, 5, 5, False, False, True, id="m1_d128_bm64_k5_win"),
@@ -581,6 +584,8 @@ def test_trellis_kv_nvidia_decode_zero_spills(
         "IS_FALLBACK_M0": False,
         "FALLBACK_M_PAD": 1,
     }
+    if sched.mode == 0:
+        constants["COMPACT_M_OUT"] = True
     attrs = {(idx,): [["tt.divisibility", 16]] for idx in range(18)}
     options: dict[str, object] = {"num_warps": sched.num_warps}
     if sched.maxnreg is not None:
@@ -642,7 +647,7 @@ def test_trellis_kv_nvidia_helper_kernels_zero_spills(architecture: int, head_di
         "tail_right": "i64",
     }
     tail_attrs = {(idx,): [["tt.divisibility", 16]] for idx in range(6)}
-    for m_real in (8, 64):
+    for m_real in (8, 64, 256):
         sched = _trellis_nvidia.policy.select_decode_schedule(
             acc_target, head_dim=head_dim, m_real=m_real
         )
@@ -667,7 +672,47 @@ def test_trellis_kv_nvidia_helper_kernels_zero_spills(architecture: int, head_di
         assert compiled.asm["cubin"]
         assert spills == 0
 
-    # Vectorized Split-KV reduction + inverse RHT unrotation.
+    # Parallel-S Stage-1 Split-KV reduction.
+    stage1_sig = {
+        "out_rot_ptr": "*fp32",
+        "lse_ptr": "*fp32",
+        "mid_out_ptr": "*fp32",
+        "mid_lse_ptr": "*fp32",
+        "Hq": "i32",
+        "Hkv": "i32",
+        "seq_q": "i32",
+        "M_pad": "i32",
+        "split_k": "i32",
+        "num_chunks": "i32",
+    }
+    stage1_attrs = {(idx,): [["tt.divisibility", 16]] for idx in range(4)}
+    for frozen_per_query, m_pad_per_q, frozen_group_q in (
+        (False, 1, 1),
+        (True, 8, 1),
+        (True, 64, 8),
+    ):
+        compiled, spills = compile_with_spill_stores(
+            ASTSource(
+                _trellis_triton._split_kv_reduce_stage1_kernel,
+                stage1_sig,
+                constexprs={
+                    "GQA": 8,
+                    "PACK_GQA": True,
+                    "D": head_dim,
+                    "CHUNK_S": 32,
+                    "FROZEN_PER_QUERY": frozen_per_query,
+                    "M_PAD_PER_Q": m_pad_per_q,
+                    "FROZEN_GROUP_Q": frozen_group_q,
+                },
+                attrs=stage1_attrs,
+            ),
+            target=target,
+            options={"num_warps": 4},
+        )
+        assert compiled.asm["cubin"]
+        assert spills == 0
+
+    # Vectorized Split-KV reduction + inverse RHT unrotation (1-stage & Stage-2 flat).
     reduce_sig = {
         "out_rot_ptr": "*fp32",
         "lse_ptr": "*fp32",
@@ -686,10 +731,12 @@ def test_trellis_kv_nvidia_helper_kernels_zero_spills(architecture: int, head_di
         "tail_split_k": "i32",
     }
     reduce_attrs = {(idx,): [["tt.divisibility", 16]] for idx in range(7)}
-    for frozen_per_query, m_pad_per_q, frozen_group_q in (
-        (False, 1, 1),
-        (True, 16, 1),
-        (True, 64, 8),
+    for frozen_per_query, m_pad_per_q, frozen_group_q, frozen_flat, block_s, nw in (
+        (False, 1, 1, False, 32, 4),
+        (False, 1, 1, True, 8, 2),
+        (False, 1, 1, True, 16, 4),
+        (True, 16, 1, False, 32, 4),
+        (True, 64, 8, False, 32, 4),
     ):
         compiled, spills = compile_with_spill_stores(
             ASTSource(
@@ -702,15 +749,16 @@ def test_trellis_kv_nvidia_helper_kernels_zero_spills(architecture: int, head_di
                     "HAS_FROZEN": True,
                     "HAS_TAIL": True,
                     "HAS_SINKS": True,
-                    "BLOCK_S": 32,
+                    "BLOCK_S": block_s,
                     "FROZEN_PER_QUERY": frozen_per_query,
                     "M_PAD_PER_Q": m_pad_per_q,
                     "FROZEN_GROUP_Q": frozen_group_q,
+                    "FROZEN_FLAT": frozen_flat,
                 },
                 attrs=reduce_attrs,
             ),
             target=target,
-            options={"num_warps": 4},
+            options={"num_warps": nw},
         )
         assert compiled.asm["cubin"]
         assert spills == 0
@@ -868,6 +916,8 @@ def test_trellis_kv_nvidia_sparse_union_and_fallback_zero_spills(architecture: i
             "IS_FALLBACK_M0": is_fb,
             "FALLBACK_M_PAD": fb_mpad,
         }
+        if sched.mode == 0:
+            consts["COMPACT_M_OUT"] = True
         opts: dict[str, object] = {"num_warps": sched.num_warps}
         if sched.maxnreg is not None:
             opts["maxnreg"] = sched.maxnreg
