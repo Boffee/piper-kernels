@@ -81,21 +81,20 @@ def _step_bs256_whole(
     wc, sc, next_wi, cur_blk,
     bs_u32_ptr, b_scale_ptr, x_u32_ptr,
     row_bscale_base, row_safe_1d, meta0, meta1,
-    g_u32, zero_b, zero_b_i32,
+    g_u32, zero_b,
     x_row0, x_row1, x_row2, x_row3, x_row4, x_row5, x_row6, x_row7,
     block_m: gl.constexpr,
     do_prefetch: gl.constexpr,
 ):  # fmt: skip
-    mx, bi = gluon_prep_mb_dp4a(sc, row_safe_1d)
+    mx = gluon_prep_mb_dp4a(sc, row_safe_1d)
     mb_x4 = mx[:, None] + zero_b
-    bias = bi[:, None] + zero_b_i32
     x_off = cur_blk.to(gl.int64) * 64 + g_u32
-    p0 = ptx_shfl_decode_v2_4w_packed(wc, meta0, mb_x4, bias, 31)
+    p0 = ptx_shfl_decode_v2_4w_packed(wc, meta0, mb_x4, 31)
     acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7 = _dp4a_subtile(
         acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7, p0, x_u32_ptr, x_off, True, zero_b,
         x_row0, x_row1, x_row2, x_row3, x_row4, x_row5, x_row6, x_row7, block_m, False,
     )  # fmt: skip
-    p1 = ptx_shfl_decode_v2_4w_packed(wc, meta1, mb_x4, bias, 31)
+    p1 = ptx_shfl_decode_v2_4w_packed(wc, meta1, mb_x4, 31)
     w_out, s_out = wc, sc
     if do_prefetch:
         w_out = _load_bs_word(bs_u32_ptr, next_wi, True, False)
@@ -121,7 +120,6 @@ def _loop_bs256_whole(
     block_m: gl.constexpr,
 ):  # fmt: skip
     """Whole-block 2-stage ``block_size == 256, wpb <= 32`` (``<= 4.0 bpw``) GEMV loop."""
-    zero_b_i32 = zero_b.to(gl.int32)
     meta0 = gl.where(
         row_safe_2d,
         gluon_pack_subtile_meta_v2_shfl(0, g_u32, step_bits, wpb, 128, 256, whole_block=True),
@@ -142,7 +140,7 @@ def _loop_bs256_whole(
         acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7 = _step_bs256_whole(
             acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7, w0, s0, wi0, b_start,
             bs_u32_ptr, b_scale_ptr, x_u32_ptr, row_bscale_base,
-            row_safe_1d, meta0, meta1, g_u32, zero_b, zero_b_i32,
+            row_safe_1d, meta0, meta1, g_u32, zero_b,
             x_row0, x_row1, x_row2, x_row3, x_row4, x_row5, x_row6, x_row7, block_m, False,
         )  # fmt: skip
     else:
@@ -157,14 +155,14 @@ def _loop_bs256_whole(
             acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7, w0, s0 = _step_bs256_whole(
                 acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7, w0, s0, wi, blk,
                 bs_u32_ptr, b_scale_ptr, x_u32_ptr, row_bscale_base,
-                row_safe_1d, meta0, meta1, g_u32, zero_b, zero_b_i32,
+                row_safe_1d, meta0, meta1, g_u32, zero_b,
                 x_row0, x_row1, x_row2, x_row3, x_row4, x_row5, x_row6, x_row7, block_m, True,
             )  # fmt: skip
             wi = wi + wpb
             acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7, w1, s1 = _step_bs256_whole(
                 acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7, w1, s1, wi, blk + 1,
                 bs_u32_ptr, b_scale_ptr, x_u32_ptr, row_bscale_base,
-                row_safe_1d, meta0, meta1, g_u32, zero_b, zero_b_i32,
+                row_safe_1d, meta0, meta1, g_u32, zero_b,
                 x_row0, x_row1, x_row2, x_row3, x_row4, x_row5, x_row6, x_row7, block_m, True,
             )  # fmt: skip
 
@@ -173,7 +171,7 @@ def _loop_bs256_whole(
             acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7, w2, s2 = _step_bs256_whole(
                 acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7, w0, s0, wi, b_end - 3,
                 bs_u32_ptr, b_scale_ptr, x_u32_ptr, row_bscale_base,
-                row_safe_1d, meta0, meta1, g_u32, zero_b, zero_b_i32,
+                row_safe_1d, meta0, meta1, g_u32, zero_b,
                 x_row0, x_row1, x_row2, x_row3, x_row4, x_row5, x_row6, x_row7, block_m, True,
             )  # fmt: skip
             w0, s0, w1, s1 = w1, s1, w2, s2
@@ -183,7 +181,7 @@ def _loop_bs256_whole(
                 acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7,
                 w0 if j == 0 else w1, s0 if j == 0 else s1, wi, b_end - 2 + j,
                 bs_u32_ptr, b_scale_ptr, x_u32_ptr, row_bscale_base,
-                row_safe_1d, meta0, meta1, g_u32, zero_b, zero_b_i32,
+                row_safe_1d, meta0, meta1, g_u32, zero_b,
                 x_row0, x_row1, x_row2, x_row3, x_row4, x_row5, x_row6, x_row7, block_m, False,
             )  # fmt: skip
 
@@ -201,7 +199,6 @@ def _loop_bs256_sub2(
     block_m: gl.constexpr,
 ):  # fmt: skip
     """Two-subtile ``block_size == 256`` loop (covers rates up to 6.0 bpw / ``wpb <= 48``)."""
-    zero_b_i32 = zero_b.to(gl.int32)
     meta0 = gl.where(
         row_safe_2d,
         gluon_pack_subtile_meta_v2_shfl(0, g_u32, step_bits, wpb, 128, 256),
@@ -226,10 +223,9 @@ def _loop_bs256_sub2(
         nb = blk + 1
         w_idx0 = w_idx0 + wpb
         w_idx1 = w_idx1 + wpb
-        mb_x4_1d, bias_1d = gluon_prep_mb_dp4a(b_sc_u8, row_safe_1d)
+        mb_x4_1d = gluon_prep_mb_dp4a(b_sc_u8, row_safe_1d)
         mb_x4 = mb_x4_1d[:, None] + zero_b
-        bias = bias_1d[:, None] + zero_b_i32
-        p0 = ptx_shfl_decode_v2_4w_packed(w_cur, meta0, mb_x4, bias, 31)
+        p0 = ptx_shfl_decode_v2_4w_packed(w_cur, meta0, mb_x4, 31)
         w_cur = _load_bs_word(bs_u32_ptr, w_idx0, True, False)
         b_sc_u8 = gl.load(b_scale_ptr + row_bscale_base + nb)
         x_off0 = blk.to(gl.int64) * 64 + g_u32
@@ -237,7 +233,7 @@ def _loop_bs256_sub2(
             acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7, p0, x_u32_ptr, x_off0, True, zero_b,
             x_row0, x_row1, x_row2, x_row3, x_row4, x_row5, x_row6, x_row7, block_m, False,
         )  # fmt: skip
-        p1 = ptx_shfl_decode_v2_4w_packed(w_nxt, meta1, mb_x4, bias, 31)
+        p1 = ptx_shfl_decode_v2_4w_packed(w_nxt, meta1, mb_x4, 31)
         w_nxt = _load_bs_word(bs_u32_ptr, w_idx1, True, False)
         acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7 = _dp4a_subtile(
             acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7, p1, x_u32_ptr, x_off0 + 32, True,
@@ -245,16 +241,15 @@ def _loop_bs256_sub2(
         )  # fmt: skip
 
     lb = b_end - 1
-    mb_x4_1d, bias_1d = gluon_prep_mb_dp4a(b_sc_u8, row_safe_1d)
+    mb_x4_1d = gluon_prep_mb_dp4a(b_sc_u8, row_safe_1d)
     mb_x4 = mb_x4_1d[:, None] + zero_b
-    bias = bias_1d[:, None] + zero_b_i32
     x_off0 = lb.to(gl.int64) * 64 + g_u32
-    p0 = ptx_shfl_decode_v2_4w_packed(w_cur, meta0, mb_x4, bias, 31)
+    p0 = ptx_shfl_decode_v2_4w_packed(w_cur, meta0, mb_x4, 31)
     acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7 = _dp4a_subtile(
         acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7, p0, x_u32_ptr, x_off0, True, zero_b,
         x_row0, x_row1, x_row2, x_row3, x_row4, x_row5, x_row6, x_row7, block_m, False,
     )  # fmt: skip
-    p1 = ptx_shfl_decode_v2_4w_packed(w_nxt, meta1, mb_x4, bias, 31)
+    p1 = ptx_shfl_decode_v2_4w_packed(w_nxt, meta1, mb_x4, 31)
     return _dp4a_subtile(
         acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7, p1, x_u32_ptr, x_off0 + 32, True, zero_b,
         x_row0, x_row1, x_row2, x_row3, x_row4, x_row5, x_row6, x_row7, block_m, False,
@@ -309,13 +304,13 @@ def _step_bs128(
     acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7,
     wc, sc, next_wi, cur_blk,
     bs_u32_ptr, b_scale_ptr, x_u32_ptr,
-    row_bscale_base, row_safe_1d, meta0, g_u32, zero_b, zero_b_i32,
+    row_bscale_base, row_safe_1d, meta0, g_u32, zero_b,
     x_row0, x_row1, x_row2, x_row3, x_row4, x_row5, x_row6, x_row7,
     block_m: gl.constexpr,
     do_prefetch: gl.constexpr,
 ):  # fmt: skip
-    mx, bi = gluon_prep_mb_dp4a(sc, row_safe_1d)
-    p0 = ptx_shfl_decode_v2_4w_packed(wc, meta0, mx[:, None] + zero_b, bi[:, None] + zero_b_i32, 31)
+    mx = gluon_prep_mb_dp4a(sc, row_safe_1d)
+    p0 = ptx_shfl_decode_v2_4w_packed(wc, meta0, mx[:, None] + zero_b, 31)
     w_out, s_out = wc, sc
     if do_prefetch:
         w_out = _load_bs_word(bs_u32_ptr, next_wi, True, False)
@@ -342,7 +337,6 @@ def _loop_bs128(
     block_m: gl.constexpr,
 ):  # fmt: skip
     """Two-stage whole-block ``block_size == 128`` GEMV loop."""
-    zero_b_i32 = zero_b.to(gl.int32)
     meta0 = gl.where(
         row_safe_2d,
         gluon_pack_subtile_meta_v2_shfl(0, g_u32, step_bits, wpb, 128, 128),
@@ -358,7 +352,7 @@ def _loop_bs128(
         acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7 = _step_bs128(
             acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7, w0, s0, wi0, b_start,
             bs_u32_ptr, b_scale_ptr, x_u32_ptr, row_bscale_base,
-            row_safe_1d, meta0, g_u32, zero_b, zero_b_i32,
+            row_safe_1d, meta0, g_u32, zero_b,
             x_row0, x_row1, x_row2, x_row3, x_row4, x_row5, x_row6, x_row7, block_m, False,
         )  # fmt: skip
     else:
@@ -373,14 +367,14 @@ def _loop_bs128(
             acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7, w0, s0 = _step_bs128(
                 acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7, w0, s0, wi, blk,
                 bs_u32_ptr, b_scale_ptr, x_u32_ptr, row_bscale_base,
-                row_safe_1d, meta0, g_u32, zero_b, zero_b_i32,
+                row_safe_1d, meta0, g_u32, zero_b,
                 x_row0, x_row1, x_row2, x_row3, x_row4, x_row5, x_row6, x_row7, block_m, True,
             )  # fmt: skip
             wi = wi + wpb
             acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7, w1, s1 = _step_bs128(
                 acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7, w1, s1, wi, blk + 1,
                 bs_u32_ptr, b_scale_ptr, x_u32_ptr, row_bscale_base,
-                row_safe_1d, meta0, g_u32, zero_b, zero_b_i32,
+                row_safe_1d, meta0, g_u32, zero_b,
                 x_row0, x_row1, x_row2, x_row3, x_row4, x_row5, x_row6, x_row7, block_m, True,
             )  # fmt: skip
 
@@ -389,7 +383,7 @@ def _loop_bs128(
             acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7, w2, s2 = _step_bs128(
                 acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7, w0, s0, wi, b_end - 3,
                 bs_u32_ptr, b_scale_ptr, x_u32_ptr, row_bscale_base,
-                row_safe_1d, meta0, g_u32, zero_b, zero_b_i32,
+                row_safe_1d, meta0, g_u32, zero_b,
                 x_row0, x_row1, x_row2, x_row3, x_row4, x_row5, x_row6, x_row7, block_m, True,
             )  # fmt: skip
             w0, s0, w1, s1 = w1, s1, w2, s2
@@ -399,7 +393,7 @@ def _loop_bs128(
                 acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7,
                 w0 if j == 0 else w1, s0 if j == 0 else s1, wi, b_end - 2 + j,
                 bs_u32_ptr, b_scale_ptr, x_u32_ptr, row_bscale_base,
-                row_safe_1d, meta0, g_u32, zero_b, zero_b_i32,
+                row_safe_1d, meta0, g_u32, zero_b,
                 x_row0, x_row1, x_row2, x_row3, x_row4, x_row5, x_row6, x_row7, block_m, False,
             )  # fmt: skip
 
@@ -418,8 +412,8 @@ def _step_bs64(
     has_next_mask: gl.constexpr,
     has_cur_mask: gl.constexpr,
 ):  # fmt: skip
-    mb_x4, bias = gluon_prep_mb_dp4a(sc, row_safe_2d)
-    p0 = ptx_shfl_decode_v2_4w_packed(wc, meta0, mb_x4, bias, 0x101F)
+    mb_x4 = gluon_prep_mb_dp4a(sc, row_safe_2d)
+    p0 = ptx_shfl_decode_v2_4w_packed(wc, meta0, mb_x4, 0x101F)
     w_out, s_out = wc, sc
     if do_prefetch:
         if has_next_mask:

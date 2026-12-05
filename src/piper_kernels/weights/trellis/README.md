@@ -10,12 +10,13 @@ and its encoder; the
 shows the API.
 
 Trellis v4 is a **universal single-decoder** 2-D vector trellis (`VECTOR_DIM = 2`,
-`STATE_BITS = 18`) using a chained 24-bit zero-increment 1MAD hash
-(`0x009E3779 -> 0x006B43A9`, derived from QTIP,
-[Tseng et al., 2024, arXiv:2406.11235](https://arxiv.org/abs/2406.11235)) and an exact
-6-bit fixed-point integer block scale (`Fix8+Rnd`). Every block is tail-biting,
-guard-free (`WRAP_GUARD_BYTES = 0`), 4-byte-aligned, and supports variable rates from
-2.0 to 6.0 code bits per weight with zero 3-word paths and zero FP32 decode arithmetic.
+`STATE_BITS = 18`) using a parallel 24-bit zero-increment 1MAD hash
+(`0x009E3779`, `0x00DA9423`, derived from QTIP,
+[Tseng et al., 2024, arXiv:2406.11235](https://arxiv.org/abs/2406.11235)) with signed
+`int8` byte sums and an exact 6-bit fixed-point integer block scale (`Fix8+Rnd`). Every
+block is tail-biting, guard-free (`WRAP_GUARD_BYTES = 0`), 4-byte-aligned, and supports
+variable rates from 2.0 to 6.0 code bits per weight with zero 3-word paths and zero FP32
+decode arithmetic.
 
 ## Stored tensors
 
@@ -80,26 +81,28 @@ circularly modulo `B` (word-wise `fw1 = (fw0 + 1) % wpb`).
    - **4-state 64-bit window fast path (`2.5–3.0 bpw`):** At `step_bits ∈ {5, 6}` (`bytes ∈ {80, 96}`
      at `T = 256`), 4 consecutive states span at most 36 bits from `o_{4t}`, extracting cleanly from
      one 64-bit `(w1:w0)` pair (`2` cross-lane shuffles).
-3. **Chained 24-bit 1MAD hash.** Each 18-bit state `s_t` emits two signed numerators
-   `(n_{2t}, n_{2t+1}) ∈ [-510, +510]^2`:
+3. **Parallel 24-bit signed-byte 1MAD hash.** Each 18-bit state `s_t` emits two signed
+   numerators `(n_{2t}, n_{2t+1}) ∈ [-512, +508]^2`:
    ```text
    h0 = (0x009E3779 * s_t) & 0xFFFFFFFF
-   h1 = (0x006B43A9 * (h0 & 0xFFFFFF)) & 0xFFFFFFFF
-   n0 = byte_sum(h0) - 510
-   n1 = byte_sum(h1) - 510
+   h1 = (0x00DA9423 * s_t) & 0xFFFFFFFF
+   n0 = signed_int8_byte_sum(h0)
+   n1 = signed_int8_byte_sum(h1)
    ```
-   On AMD RDNA4, `v_mul_u32_u24` masks its operand to 24 bits automatically (so `h1`
-   needs no explicit `and 0xffffff`). On NVIDIA, PTX executes `and.b32 ..., 0xffffff`
-   before `mul.lo.u32` and computes `byte_sum - 510` via `dp4a.s32.u32 ..., 0x01010101, ..., -510`.
+   Because `h0` and `h1` depend only on `s_t` (not on each other), neither backend needs
+   a `0xFFFFFF` mask or a serial multiply dependency: AMD RDNA4 issues parallel
+   `v_mul_u32_u24` + `v_dot4_i32_i8`, and NVIDIA issues parallel `mul.lo.u32` +
+   `dp4a.s32.s32`.
 4. **Canonical Fix8+Rnd INT8 weight.** With `m_b = block_scales[blk] & 63` (`0 <= m_b <= 63`,
    so all 256 `uint8` codes are valid without host scans):
    ```text
    q_i = (n_i * m_b + 128) >> 8    # exact arithmetic right shift (floor div by 256)
    ```
-   Since `n_i ∈ [-510, +510]` and `m_b ∈ [0, 63]`, `n_i * m_b + 128 ∈ [-32002, +32258]`,
-   so `q_i` is ALWAYS strictly inside `[-126, +126]` and equals **byte 1** of the 32-bit
-   two's-complement integer `n_i * m_b + 128` — zero FP32, zero clamp, zero shift (just
-   `v_mad_i32_i24` + `v_perm_b32` on RDNA4; `mad.lo.s32` + `prmt.b32` on NVIDIA).
+   Since `n_i ∈ [-512, +508]` and `m_b ∈ [0, 63]`, `n_i * m_b + 128 ∈ [-32128, +32132]`,
+   so `q_i` is ALWAYS strictly inside `[-126, +125]` and equals **byte 1** of the 32-bit
+   two's-complement integer `n_i * m_b + 128` — zero FP32, zero clamp, zero shift, and
+   constant rounding offset `128` with zero per-block bias computation (fused directly into
+   `v_dot4_i32_i8(mb_x4, h, 128)` on RDNA4 and `dp4a.s32.s32(mb_x4, h, 128)` on NVIDIA).
 
 **One canonical decoded weight everywhere:** `ConvRotTrellisTensor.dequantize()`,
 `transcode_into(ConvRotInt8Tensor)`, `linear_w8a8`, MoE, CPU, AMD, and
@@ -111,8 +114,8 @@ unrounded FP32 weight path).
 - **Shared Triton (`_triton.py`, `ops/_linear/convrot/trellis/triton.py`):**
   Single circular 2-word V=2 L=18 Fix8+Rnd decode kernels (`decode_int8_kernel`,
   `decode_slots_int8_kernel`).
-  Uses `packed32_u24_sad_2states_4_numerators_i32` + `pack_4_fixedpt_int8_u32` on AMD RDNA4,
-  `packed32_dp4a_2states_4_numerators_i32` on NVIDIA CUDA, and portable 64-bit extraction
+  Uses `packed32_u24_dot4_2states_4w_int8` on AMD RDNA4,
+  `packed32_dp4a_2states_4w_int8` on NVIDIA CUDA, and portable 64-bit extraction
   elsewhere. Handles 4-byte-aligned variable-row 1-D linear bitstreams and 1-D
   `slot_offsets` MoE slabs via direct aligned `uint32` word loads.
 - **AMD RDNA4 (`gfx1200`/`gfx1201`) — Complete & verified on RX 9070 XT:**
@@ -133,7 +136,7 @@ unrounded FP32 weight path).
   - *Persistent FP16×2 V=2 L=18 Viterbi encoder* ([`_nvidia/gluon_forward.py`](_nvidia/gluon_forward.py)):
     unified state-major `[2, CAP, PAIRS]` ping-pong kernel with `v4.u32` (128-bit) state
     loads/stores, `i`-outer / `p`-inner decode amortization (`4` or `12` pairs/CTA selected
-    by batch size), 9-op `dp4a`/`prmt` Fix8+Rnd decode PTX, fused `fma` argmin and cost-only
+    by batch size), 8-op `dp4a`/`prmt` Fix8+Rnd decode PTX, fused `fma` argmin and cost-only
     PTX, and tight `uint8`/`uint16`/`uint32` backpointers — running in SMEM
     (`L - k <= 10`: `L = 18, k >= 8` and coarse `L ∈ {12, 14}`) or zero-SMEM
     persistent L2 (`L - k >= 11`: `L = 18, k ∈ {4..7}`), bucket-packed directly by
@@ -143,9 +146,9 @@ unrounded FP32 weight path).
     [`ops/_linear/convrot/trellis/_nvidia/gemv_w8a8.py`](../../ops/_linear/convrot/trellis/_nvidia/gemv_w8a8.py),
     [`ops/_moe/_nvidia/gemv_w8a8.py`](../../ops/_moe/_nvidia/gemv_w8a8.py)): serves linear `M = 1..8`
     and MoE decode/batched (`m1` and `batched`, 4-byte-aligned 1-D `slot_offsets`,
-    `block_size ∈ {64, 128, 256}`). Fuses Fix8+Rnd scaling and `-510` byte-sum
-    offset into one `dp4a.s32.u32(mb_x4, h, 128 - 510 * m_b)` per weight (zero FP32,
-    zero clamp), uses `shr.u32` + `and.b32` / `shf.r.wrap.b32` without `bfe.u32`, uses
+    `block_size ∈ {64, 128, 256}`). Fuses signed byte-sum and Fix8+Rnd scaling into one
+    `dp4a.s32.s32(mb_x4, h, 128)` per weight (zero FP32, zero per-block bias, zero clamp),
+    uses `shr.u32` + `and.b32` / `shf.r.wrap.b32` without `bfe.u32`, uses
     2-stage whole-block prefetch for `bs = 256 <= 4.0 bpw` (single-warp CTAs via
     warp-local `max(wpb) <= 32`), `bs = 128`, and `bs = 64`, and mirrors `W[0]` into the
     free final lane of wrapping subtiles above `4.0 bpw`.

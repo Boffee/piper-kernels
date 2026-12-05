@@ -12,7 +12,7 @@ import triton.language as tl
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
-from .._layout import BLOCK_SCALE_MASK, BLOCK_SCALE_ROUND, CODE_OFFSET
+from .._layout import BLOCK_SCALE_MASK
 from .isa import (
     gluon_bpermute1_1src,
     gluon_bpermute2_1src,
@@ -26,8 +26,6 @@ from .isa import (
 )
 
 _SCALE_MASK_GL = gl.constexpr(BLOCK_SCALE_MASK)
-_ROUND_GL = gl.constexpr(BLOCK_SCALE_ROUND)
-_CODE_OFFSET_GL = gl.constexpr(CODE_OFFSET)
 
 
 @gluon.jit
@@ -144,22 +142,21 @@ def _decode_row_groups(
     """Route words via ``ds_bpermute_b32`` and decode 1 or 2 packed 4xINT8 V=2 weight words."""
     mb = (sc_u8 & _SCALE_MASK_GL).to(gl.int32)
     mb_x4 = (mb * 0x01010101).to(gl.uint32)
-    bias = _ROUND_GL - _CODE_OFFSET_GL * mb
     if not two_groups:
         w0, w1 = gluon_bpermute2_1src(we, le_a, lo_a)
         s0, s1 = gluon_unpack2_states_18(w0, w1, r0_a, d1_a)
-        p = gluon_decode_v2_4w_int8(s0, s1, mb_x4, bias)
+        p = gluon_decode_v2_4w_int8(s0, s1, mb_x4)
         return p, p
 
     if w128:
         w1 = gluon_bpermute1_1src(we, lo_a)
         s0, s1, s2, s3 = gluon_unpack4_states_18_w128(we, w1)
-        return gluon_decode_v2_8w_int8(s0, s1, s2, s3, mb_x4, bias)
+        return gluon_decode_v2_8w_int8(s0, s1, s2, s3, mb_x4)
 
     if win64:
         w0, w1 = gluon_bpermute2_1src(we, le_a, lo_a)
         s0, s1, s2, s3 = gluon_unpack4_states_18_win64(w0, w1, r0_a, d1_a, d2_a, d3_a)
-        return gluon_decode_v2_8w_int8(s0, s1, s2, s3, mb_x4, bias)
+        return gluon_decode_v2_8w_int8(s0, s1, s2, s3, mb_x4)
 
     ea, oa, eb, ob = gluon_bpermute4_2src(we, wo, le_a, lo_a, le_b, lo_b)
     w0a = gl.where(odd_a, oa, ea)
@@ -168,7 +165,7 @@ def _decode_row_groups(
     w1b = gl.where(odd_b, eb, ob)
     s0, s1 = gluon_unpack2_states_18(w0a, w1a, r0_a, d1_a)
     s2, s3 = gluon_unpack2_states_18(w0b, w1b, r0_b, d1_b)
-    return gluon_decode_v2_8w_int8(s0, s1, s2, s3, mb_x4, bias)
+    return gluon_decode_v2_8w_int8(s0, s1, s2, s3, mb_x4)
 
 
 @gluon.jit

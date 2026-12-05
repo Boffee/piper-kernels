@@ -169,7 +169,7 @@ def _compile_decode_kernel(
     block_size: int,
     compile_fn: TritonCompileFn,
 ) -> triton.compiler.CompiledKernel:
-    use_dp4a, use_sad_u8, num_warps = _decode_stream_flags(accel)
+    use_dp4a, use_rdna4_dot4, num_warps = _decode_stream_flags(accel)
     return compile_fn(
         ASTSource(
             decode_int8_kernel,
@@ -188,7 +188,7 @@ def _compile_decode_kernel(
                 "tile_blocks": 4,
                 "use_dp4a": use_dp4a,
                 "q_u32_aligned": True,
-                "use_sad_u8": use_sad_u8,
+                "use_rdna4_dot4": use_rdna4_dot4,
                 "row_indices": None,
                 "has_row_indices": False,
             },

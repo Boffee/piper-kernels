@@ -16,8 +16,6 @@ from triton.experimental.gluon import language as gl
 from .._layout import (
     BLOCK_SCALE_MASK,
     BLOCK_SCALE_ROUND,
-    CODE_OFFSET,
-    LCG_INCREMENT,
     LCG_MULTIPLIER,
     LCG_MULTIPLIER_2,
     STATE_BITS,
@@ -27,17 +25,15 @@ from .._layout import (
 if (
     VECTOR_DIM != 2
     or STATE_BITS != 18
-    or LCG_INCREMENT != 0
     or LCG_MULTIPLIER != 0x009E3779
-    or LCG_MULTIPLIER_2 != 0x006B43A9
-    or CODE_OFFSET != 510
+    or LCG_MULTIPLIER_2 != 0x00DA9423
     or BLOCK_SCALE_MASK != 63
     or BLOCK_SCALE_ROUND != 128
 ):
     raise AssertionError(
-        "NVIDIA PTX Trellis v4 ISA hardcodes V=2, L=18, A=0x009E3779, A2=0x006B43A9, "
-        f"B=0, offset=510, scale_mask=63, round=128; got V={VECTOR_DIM}, L={STATE_BITS}, "
-        f"A={LCG_MULTIPLIER:#x}, A2={LCG_MULTIPLIER_2:#x}, B={LCG_INCREMENT}, offset={CODE_OFFSET}"
+        "NVIDIA PTX Trellis v4 ISA hardcodes V=2, L=18, A=0x009E3779, A2=0x00DA9423, "
+        f"scale_mask=63, round=128; got V={VECTOR_DIM}, L={STATE_BITS}, "
+        f"A={LCG_MULTIPLIER:#x}, A2={LCG_MULTIPLIER_2:#x}"
     )
 
 _SCALE_MASK_GL = gl.constexpr(BLOCK_SCALE_MASK)
@@ -45,9 +41,9 @@ _SCALE_MASK_GL = gl.constexpr(BLOCK_SCALE_MASK)
 
 @triton.jit
 def dp4a_lcg_numerator_i32(x: tl.tensor) -> tl.tensor:
-    """Sum the four unsigned bytes of ``x`` minus 510 via NVIDIA ``dp4a.s32.u32``."""
+    """Sum the four signed int8 bytes of ``x`` via NVIDIA ``dp4a.s32.s32``."""
     return tl.inline_asm_elementwise(
-        asm="dp4a.s32.u32 $0, 0x01010101, $1, -510;",
+        asm="dp4a.s32.s32 $0, 0x01010101, $1, 0;",
         constraints="=r,r",
         args=[x],
         dtype=tl.int32,
@@ -57,13 +53,14 @@ def dp4a_lcg_numerator_i32(x: tl.tensor) -> tl.tensor:
 
 
 @triton.jit
-def packed32_dp4a_2states_4_numerators_i32(
+def packed32_dp4a_2states_4w_int8(
     w0: tl.tensor,
     w1: tl.tensor,
     rel0: tl.tensor,
     d1: tl.tensor,
-) -> tuple[tl.tensor, tl.tensor, tl.tensor, tl.tensor]:
-    """Extract 2 consecutive 18-bit V=2 states from ``(w0, w1)`` and decode 4 dp4a numerators.
+    mb_x4: tl.tensor,
+) -> tl.tensor:
+    """Extract 2 consecutive 18-bit V=2 states from ``(w0, w1)`` and pack 4 Fix8+Rnd INT8 weights.
 
     Since ``d1 <= 12`` and ``STATE_BITS == 18``, ``d1 + 18 <= 30 <= 32`` holds across all
     supported rates (2..6 bpw) without a third word.
@@ -71,25 +68,30 @@ def packed32_dp4a_2states_4_numerators_i32(
     zero_u = tl.zeros(w0.shape, dtype=tl.uint32)
     rel0_b = rel0.to(tl.uint32) + zero_u
     d1_b = d1.to(tl.uint32) + zero_u
+    mb_x4_b = mb_x4.to(tl.uint32) + zero_u
     return tl.inline_asm_elementwise(
-        asm=(
-            "shf.r.clamp.b32 $0, $4, $5, $6;\n\t"
-            "bfe.u32 $2, $0, $7, 18;\n\t"
-            "and.b32 $0, $0, 0x3ffff;\n\t"
-            "mul.lo.u32 $0, $0, 0x009e3779;\n\t"
-            "mul.lo.u32 $2, $2, 0x009e3779;\n\t"
-            "and.b32 $1, $0, 0xffffff;\n\t"
-            "and.b32 $3, $2, 0xffffff;\n\t"
-            "mul.lo.u32 $1, $1, 0x006b43a9;\n\t"
-            "mul.lo.u32 $3, $3, 0x006b43a9;\n\t"
-            "dp4a.s32.u32 $0, 0x01010101, $0, -510;\n\t"
-            "dp4a.s32.u32 $1, 0x01010101, $1, -510;\n\t"
-            "dp4a.s32.u32 $2, 0x01010101, $2, -510;\n\t"
-            "dp4a.s32.u32 $3, 0x01010101, $3, -510;"
-        ),
-        constraints="=&r,=&r,=&r,=&r,r,r,r,r",
-        args=[w0.to(tl.uint32), w1.to(tl.uint32), rel0_b, d1_b],
-        dtype=(tl.int32, tl.int32, tl.int32, tl.int32),
+        asm="""
+        {
+            .reg .u32 s0, s1, h0a, h1a, h0b, h1b;
+            shf.r.clamp.b32 s0, $1, $2, $3;
+            bfe.u32 s1, s0, $4, 18;
+            and.b32 s0, s0, 0x3ffff;
+            mul.lo.u32 h0a, s0, 0x009e3779;
+            mul.lo.u32 h1a, s0, 0x00da9423;
+            mul.lo.u32 h0b, s1, 0x009e3779;
+            mul.lo.u32 h1b, s1, 0x00da9423;
+            dp4a.s32.s32 h0a, $5, h0a, 128;
+            dp4a.s32.s32 h1a, $5, h1a, 128;
+            dp4a.s32.s32 h0b, $5, h0b, 128;
+            dp4a.s32.s32 h1b, $5, h1b, 128;
+            prmt.b32 h0a, h0a, h1a, 0x0051;
+            prmt.b32 h0b, h0b, h1b, 0x0051;
+            prmt.b32 $0, h0a, h0b, 0x5410;
+        }
+        """,
+        constraints="=&r,r,r,r,r,r",
+        args=[w0.to(tl.uint32), w1.to(tl.uint32), rel0_b, d1_b, mb_x4_b],
+        dtype=tl.uint32,
         is_pure=True,
         pack=1,
     )
@@ -97,19 +99,19 @@ def packed32_dp4a_2states_4_numerators_i32(
 
 @gluon.jit
 def gluon_prep_mb_dp4a(b_sc_u8, row_safe):
-    """Prepare ``(mb_x4, bias)`` to fuse byte-sum and Fix8+Rnd scale into one ``dp4a.s32.u32``.
+    """Prepare ``mb_x4`` to fuse signed byte-sum and Fix8+Rnd scale into one ``dp4a.s32.s32``.
 
-    For ``m_b = b_sc_u8 & 63`` in ``[0, 63]``, ``mb_x4 = {m_b, m_b, m_b, m_b}`` (signed int8)
-    and ``bias = 128 - 510 * m_b``, so ``dp4a.s32.u32(mb_x4, h, bias) == (byte_sum(h) - 510)
-    * m_b + 128 == n * m_b + 128`` whose byte 1 is exact ``Fix8+Rnd`` ``q`` in ``[-126, 126]``.
-    Masking ``m_b = 0`` for unsafe rows produces ``0 * byte_sum + 128 = 128`` (byte 1 == 0).
+    For ``m_b = b_sc_u8 & 63`` in ``[0, 63]``, ``mb_x4 = {m_b, m_b, m_b, m_b}`` (signed int8),
+    so ``dp4a.s32.s32(mb_x4, h, 128) == signed_byte_sum(h) * m_b + 128 == n * m_b + 128``
+    whose byte 1 is exact ``Fix8+Rnd`` ``q`` in ``[-126, 125]``. Masking ``m_b = 0`` for unsafe
+    rows produces ``0 * signed_byte_sum + 128 = 128`` (byte 1 == 0).
     """
     mb = gl.where(row_safe, (b_sc_u8 & _SCALE_MASK_GL).to(gl.int32), 0)
     return gl.inline_asm_elementwise(
-        asm="prmt.b32 $0, $2, $2, 0x0000;\n\tmad.lo.s32 $1, $2, -510, 128;",
-        constraints="=&r,=&r,r",
+        asm="prmt.b32 $0, $1, $1, 0x0000;",
+        constraints="=r,r",
         args=[mb],
-        dtype=(gl.uint32, gl.int32),
+        dtype=gl.uint32,
         is_pure=True,
         pack=1,
     )
@@ -215,7 +217,7 @@ def gluon_pack_subtile_meta_v2_shfl(
 
 
 @gluon.jit
-def ptx_shfl_decode_v2_4w_packed(w_lane, packed_meta, mb_x4, bias, shfl_c: gl.constexpr):
+def ptx_shfl_decode_v2_4w_packed(w_lane, packed_meta, mb_x4, shfl_c: gl.constexpr):
     """Unpack 26-bit per-row V=2 metadata, shuffle ``(w0, w1)``, and decode 4xINT8 u32."""
     return gl.inline_asm_elementwise(
         asm=f"""
@@ -231,22 +233,20 @@ def ptx_shfl_decode_v2_4w_packed(w_lane, packed_meta, mb_x4, bias, shfl_c: gl.co
             and.b32 s0, s0, 0x3ffff;
             and.b32 s1, s1, 0x3ffff;
             mul.lo.u32 h0a, s0, 0x009e3779;
+            mul.lo.u32 h1a, s0, 0x00da9423;
             mul.lo.u32 h0b, s1, 0x009e3779;
-            and.b32 h1a, h0a, 0xffffff;
-            and.b32 h1b, h0b, 0xffffff;
-            mul.lo.u32 h1a, h1a, 0x006b43a9;
-            mul.lo.u32 h1b, h1b, 0x006b43a9;
-            dp4a.s32.u32 h0a, $3, h0a, $4;
-            dp4a.s32.u32 h1a, $3, h1a, $4;
-            dp4a.s32.u32 h0b, $3, h0b, $4;
-            dp4a.s32.u32 h1b, $3, h1b, $4;
+            mul.lo.u32 h1b, s1, 0x00da9423;
+            dp4a.s32.s32 h0a, $3, h0a, 128;
+            dp4a.s32.s32 h1a, $3, h1a, 128;
+            dp4a.s32.s32 h0b, $3, h0b, 128;
+            dp4a.s32.s32 h1b, $3, h1b, 128;
             prmt.b32 h0a, h0a, h1a, 0x0051;
             prmt.b32 h0b, h0b, h1b, 0x0051;
             prmt.b32 $0, h0a, h0b, 0x5410;
         }}
         """,
-        constraints="=&r,r,r,r,r",
-        args=[w_lane, packed_meta, mb_x4, bias],
+        constraints="=&r,r,r,r",
+        args=[w_lane, packed_meta, mb_x4],
         dtype=gl.uint32,
         is_pure=True,
         pack=1,
@@ -272,7 +272,7 @@ __all__ = [
     "gluon_pack_subtile_meta_v2_shfl",
     "gluon_prep_mb_dp4a",
     "gluon_subtile_meta_v2_shfl",
-    "packed32_dp4a_2states_4_numerators_i32",
+    "packed32_dp4a_2states_4w_int8",
     "ptx_dp4a_s32",
     "ptx_shfl_decode_v2_4w_packed",
 ]

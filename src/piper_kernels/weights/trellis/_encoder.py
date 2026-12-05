@@ -12,7 +12,7 @@ against the format's exact fixed-point INT8 decode ``q = (n * m_b + 128) >> 8``
 2. **Coarse cost check:** one cost-only ``FP16x2`` Viterbi pass (``COST_ONLY``,
    no backpointers or traceback) at ``L_coarse`` (12 for ``k <= 10``, 14 for
    ``k in {11, 12}``) over the 5 nearest ``m_b`` codes (``radius=2``) picks each
-   block's winning ``m_b`` against actual V=2 chained-1MAD trellis dynamics.
+   block's winning ``m_b`` against actual V=2 parallel-1MAD trellis dynamics.
 3. **Final L=18 pass & ``m_b`` refit:** QTIP Algorithm 4's wrap overlap over
    ``2 · span`` V=2 steps around the boundary, one constrained 18-bit ``FP16x2``
    Viterbi pass, and a fused exact integer refit over the 17 nearest ``m_b`` codes

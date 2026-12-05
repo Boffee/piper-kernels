@@ -134,7 +134,7 @@ def test_triton_all_256_scale_codes_match_reference() -> None:
     # Top 2 scale bits are masked (m_b = code & 63), so code 0, 64, 128, 192 all yield zero.
     assert bool((expected[0::64] == 0).all())
     assert int(expected.min().item()) >= -126
-    assert int(expected.max().item()) <= 126
+    assert int(expected.max().item()) <= 125
 
 
 def test_circular_wrap_and_fixedpt_scale_semantics() -> None:
@@ -156,9 +156,11 @@ def test_circular_wrap_and_fixedpt_scale_semantics() -> None:
         win = ((word >> shift) | ((word << (32 - shift)) if shift else 0)) & 0xFFFFFFFF
         st = win & 0x3FFFF
         h0 = (st * 0x009E3779) & 0xFFFFFFFF
-        h1 = ((h0 & 0xFFFFFF) * 0x006B43A9) & 0xFFFFFFFF
-        n0 = (h0 & 255) + ((h0 >> 8) & 255) + ((h0 >> 16) & 255) + (h0 >> 24) - 510
-        n1 = (h1 & 255) + ((h1 >> 8) & 255) + ((h1 >> 16) & 255) + (h1 >> 24) - 510
+        h1 = (st * 0x00DA9423) & 0xFFFFFFFF
+        h0_s = h0 ^ 0x80808080
+        h1_s = h1 ^ 0x80808080
+        n0 = (h0_s & 255) + ((h0_s >> 8) & 255) + ((h0_s >> 16) & 255) + (h0_s >> 24) - 512
+        n1 = (h1_s & 255) + ((h1_s >> 8) & 255) + ((h1_s >> 16) & 255) + (h1_s >> 24) - 512
         expected_vals.append((n0 * 37 + 128) >> 8)
         expected_vals.append((n1 * 37 + 128) >> 8)
     assert torch.equal(ref_lo[0], torch.tensor(expected_vals, dtype=torch.int8))

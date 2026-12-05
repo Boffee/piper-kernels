@@ -54,15 +54,12 @@ BLOCK_OVERHEAD_BITS = BLOCK_SCALE_BITS + 8 * WRAP_GUARD_BYTES
 """Total non-code metadata overhead bits per block (one uint8 scale byte = 8 bits)."""
 
 LCG_MULTIPLIER = 0x009E3779
-LCG_MULTIPLIER_2 = 0x006B43A9
-LCG_INCREMENT = 0
-"""Chained 24-bit zero-increment 1MAD code:
+LCG_MULTIPLIER_2 = 0x00DA9423
+"""Parallel 24-bit zero-increment 1MAD code:
 ``h0 = (0x009E3779 · state) mod 2^32``,
-``h1 = (0x006B43A9 · (h0 & 0xFFFFFF)) mod 2^32``.
+``h1 = (0x00DA9423 · state) mod 2^32``.
+Each code numerator is the sum of ``h``'s four signed int8 bytes, in ``[-512, 508]``.
 """
-
-CODE_OFFSET = 510
-"""Each code numerator is the sum of ``h``'s four bytes minus 510, in ``[-510, 510]``."""
 
 CODE_DIVISOR = 147.800537109375
 """QTIP's 1MAD normalizer, exact in FP32: the unit-variance code value is ``numerator / 147.8``."""
@@ -214,9 +211,7 @@ __all__ = [
     "BLOCK_SCALE_ROUND",
     "BLOCK_SCALE_SHIFT",
     "CODE_DIVISOR",
-    "CODE_OFFSET",
     "CODE_RECIPROCAL",
-    "LCG_INCREMENT",
     "LCG_MULTIPLIER",
     "LCG_MULTIPLIER_2",
     "MAX_BITS_PER_WEIGHT",
