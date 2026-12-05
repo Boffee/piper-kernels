@@ -8069,30 +8069,14 @@ def _wrap_in_interleaved_slab(weights: _MoEFixture) -> tuple[torch.Tensor, _MoEF
         slab, views = _pack_interleaved_slot_slab(
             [
                 weights.gate_up_qdata,
-                weights.gate_up_scale,
+                weights.gate_up_scale.unsqueeze(-1),
                 weights.down_qdata,
-                weights.down_scale,
+                weights.down_scale.unsqueeze(-1),
             ]
         )
         gu_meta = {"group_size": weights.group_size, "dtype": weights.logical_dtype}
-        gu = ConvRotInt8Tensor.from_slab(
-            slab,
-            {"qdata": views[0].storage_offset(), "scale": views[1].storage_offset() * 4},
-            {
-                "qdata": tuple(weights.gate_up_qdata.shape[1:]),
-                "scale": tuple(weights.gate_up_scale.shape[1:]),
-            },
-            gu_meta,
-        )
-        dn = ConvRotInt8Tensor.from_slab(
-            slab,
-            {"qdata": views[2].storage_offset(), "scale": views[3].storage_offset() * 4},
-            {
-                "qdata": tuple(weights.down_qdata.shape[1:]),
-                "scale": tuple(weights.down_scale.shape[1:]),
-            },
-            gu_meta,
-        )
+        gu = ConvRotInt8Tensor.from_storage({"qdata": views[0], "scale": views[1]}, gu_meta)
+        dn = ConvRotInt8Tensor.from_storage({"qdata": views[2], "scale": views[3]}, gu_meta)
         return slab, replace(weights, gate_up=gu, down=dn)
     assert weights.gate_up_block_scales is not None
     assert weights.down_block_scales is not None
@@ -8133,28 +8117,25 @@ def _wrap_in_interleaved_slab(weights: _MoEFixture) -> tuple[torch.Tensor, _MoEF
     )
     fields_list: list[torch.Tensor] = [
         up_2d,
-        weights.gate_up_scale,
+        weights.gate_up_scale.unsqueeze(-1),
         weights.gate_up_block_scales,
         dn_2d,
-        weights.down_scale,
+        weights.down_scale.unsqueeze(-1),
         weights.down_block_scales,
         weights.gate_up_row_offsets,
         weights.down_row_offsets,
     ]
     slab, views = _pack_interleaved_slot_slab(fields_list)
-    gu = ConvRotTrellisTensor.from_slab(
-        slab,
+    num_slots, record_stride = slab.shape
+    base_offsets = torch.arange(num_slots, device=slab.device, dtype=torch.int64) * record_stride
+    slab_1d = slab.reshape(-1)
+    gu = ConvRotTrellisTensor.from_storage(
         {
-            "bitstreams": views[0].storage_offset(),
-            "scale": views[1].storage_offset() * 4,
-            "block_scales": views[2].storage_offset(),
-            "row_offsets": views[6].storage_offset() * 4,
-        },
-        {
-            "bitstreams": (up_2d.shape[1],),
-            "scale": tuple(weights.gate_up_scale.shape[1:]),
-            "block_scales": tuple(weights.gate_up_block_scales.shape[1:]),
-            "row_offsets": tuple(weights.gate_up_row_offsets.shape[1:]),
+            "bitstreams": slab_1d,
+            "scale": views[1],
+            "block_scales": views[2],
+            "row_offsets": views[6],
+            "slot_offsets": base_offsets + views[0].storage_offset(),
         },
         {
             "block_size": weights.gate_up_block_size,
@@ -8162,19 +8143,13 @@ def _wrap_in_interleaved_slab(weights: _MoEFixture) -> tuple[torch.Tensor, _MoEF
             "dtype": weights.logical_dtype,
         },
     )
-    dn = ConvRotTrellisTensor.from_slab(
-        slab,
+    dn = ConvRotTrellisTensor.from_storage(
         {
-            "bitstreams": views[3].storage_offset(),
-            "scale": views[4].storage_offset() * 4,
-            "block_scales": views[5].storage_offset(),
-            "row_offsets": views[7].storage_offset() * 4,
-        },
-        {
-            "bitstreams": (dn_2d.shape[1],),
-            "scale": tuple(weights.down_scale.shape[1:]),
-            "block_scales": tuple(weights.down_block_scales.shape[1:]),
-            "row_offsets": tuple(weights.down_row_offsets.shape[1:]),
+            "bitstreams": slab_1d,
+            "scale": views[4],
+            "block_scales": views[5],
+            "row_offsets": views[7],
+            "slot_offsets": base_offsets + views[3].storage_offset(),
         },
         {
             "block_size": weights.down_block_size,
@@ -8375,6 +8350,186 @@ def test_gpu_stride0_slab_parity_all_formats_and_cudagraph() -> None:
                 torch.cuda.synchronize()
                 expected = _call_moe(x_buf, w_contig, ids_buf, wts_buf, expert_to_slot=slot_map)
                 assert torch.equal(out_buf, expected)
+
+
+def _pack_trellis_split_arena_moe(
+    w_contig: _MoEFixture,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, _MoEFixture]:
+    """Pack Trellis MoE fixed metadata into one meta_slab and bitstreams into one shared arena."""
+    assert w_contig.gate_up_scale is not None
+    assert w_contig.down_scale is not None
+    assert w_contig.gate_up_block_scales is not None
+    assert w_contig.down_block_scales is not None
+    assert w_contig.gate_up_row_offsets is not None
+    assert w_contig.down_row_offsets is not None
+    assert w_contig.gate_up_slot_offsets is not None
+    assert w_contig.down_slot_offsets is not None
+
+    device = w_contig.gate_up_qdata.device
+    num_slots = w_contig.num_slots
+    meta_slab, views = _pack_interleaved_slot_slab(
+        [
+            w_contig.gate_up_scale.unsqueeze(-1),
+            w_contig.gate_up_block_scales,
+            w_contig.down_scale.unsqueeze(-1),
+            w_contig.down_block_scales,
+            w_contig.gate_up_row_offsets,
+            w_contig.down_row_offsets,
+        ]
+    )
+    up_blocks = w_contig.gate_up_block_scales.shape[2]
+    dn_blocks = w_contig.down_block_scales.shape[2]
+    arena_chunks: list[torch.Tensor] = []
+    up_offsets = [0] * num_slots
+    dn_offsets = [0] * num_slots
+    cursor = 0
+    gap = 16
+    for s in reversed(range(num_slots)):
+        up_start = int(w_contig.gate_up_slot_offsets[s].item())
+        up_len = int(w_contig.gate_up_row_offsets[s, -1].item()) * up_blocks
+        dn_start = int(w_contig.down_slot_offsets[s].item())
+        dn_len = int(w_contig.down_row_offsets[s, -1].item()) * dn_blocks
+        up_offsets[s] = cursor
+        arena_chunks.append(w_contig.gate_up_qdata[up_start : up_start + up_len].clone())
+        arena_chunks.append(torch.full((gap,), 0x5A, dtype=torch.uint8, device=device))
+        cursor += up_len + gap
+        dn_offsets[s] = cursor
+        arena_chunks.append(w_contig.down_qdata[dn_start : dn_start + dn_len].clone())
+        arena_chunks.append(torch.full((gap,), 0xA5, dtype=torch.uint8, device=device))
+        cursor += dn_len + gap
+    payload_arena = torch.cat(arena_chunks)
+    up_slot_offsets = torch.tensor(up_offsets, dtype=torch.int64, device=device)
+    dn_slot_offsets = torch.tensor(dn_offsets, dtype=torch.int64, device=device)
+
+    gu = ConvRotTrellisTensor.from_storage(
+        {
+            "bitstreams": payload_arena,
+            "scale": views[0],
+            "block_scales": views[1],
+            "row_offsets": views[4],
+            "slot_offsets": up_slot_offsets,
+        },
+        {
+            "block_size": w_contig.gate_up_block_size,
+            "group_size": w_contig.group_size,
+            "dtype": w_contig.logical_dtype,
+        },
+    )
+    dn = ConvRotTrellisTensor.from_storage(
+        {
+            "bitstreams": payload_arena,
+            "scale": views[2],
+            "block_scales": views[3],
+            "row_offsets": views[5],
+            "slot_offsets": dn_slot_offsets,
+        },
+        {
+            "block_size": w_contig.down_block_size,
+            "group_size": w_contig.group_size,
+            "dtype": w_contig.logical_dtype,
+        },
+    )
+    assert gu.bitstreams is payload_arena
+    assert dn.bitstreams is payload_arena
+    assert gu.slot_offsets is up_slot_offsets
+    assert dn.slot_offsets is dn_slot_offsets
+    return (
+        meta_slab,
+        payload_arena,
+        up_slot_offsets,
+        dn_slot_offsets,
+        replace(w_contig, gate_up=gu, down=dn),
+    )
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not _INT8_MOE_GPU_AVAILABLE, reason="requires supported MoE GPU target")
+def test_gpu_trellis_split_arena_mixed_bpw_in_place_rebind_compile_and_cudagraph() -> None:
+    """Shared 1-D Trellis payload arena + in-place slot_offsets swap under compile & CUDAGraph."""
+    torch.manual_seed(1430)
+    device = torch.device("cuda")
+    num_slots, hidden, inter = 6, 128, 64
+    slot_map = torch.tensor([0, -1, 1, 2, -1, 3, 4, 5], device=device, dtype=torch.int64)
+    w_contig = _make_trellis_moe_weights(
+        num_slots,
+        hidden,
+        inter,
+        group_size=64,
+        device=device,
+        up_block_size=64,
+        down_block_size=64,
+        seed=1431,
+    )
+    meta_slab, _payload_arena, up_slot_offsets, dn_slot_offsets, w_arena = (
+        _pack_trellis_split_arena_moe(w_contig)
+    )
+    gu, dn = w_arena.gate_up, w_arena.down
+    assert isinstance(gu, ConvRotTrellisTensor)
+    assert isinstance(dn, ConvRotTrellisTensor)
+
+    # Eager parity across decode (rows=1), batched (rows=4), and prefill (rows=40) + accumulate.
+    for rows in (1, 4, 40):
+        x = torch.randn((rows, hidden), device=device, dtype=torch.bfloat16)
+        ids = torch.randint(0, slot_map.shape[0], (rows, 2), device=device, dtype=torch.int64)
+        wts = torch.softmax(torch.randn((rows, 2), device=device, dtype=torch.float32), dim=-1).to(
+            torch.bfloat16
+        )
+        assert torch.equal(
+            _call_moe(x, w_arena, ids, wts, expert_to_slot=slot_map),
+            _call_moe(x, w_contig, ids, wts, expert_to_slot=slot_map),
+        )
+        out_c = torch.randn_like(x)
+        out_a = out_c.clone()
+        _call_moe(x, w_contig, ids, wts, expert_to_slot=slot_map, out=out_c, accumulate=True)
+        _call_moe(x, w_arena, ids, wts, expert_to_slot=slot_map, out=out_a, accumulate=True)
+        assert torch.equal(out_a, out_c)
+
+    # torch.compile(fullgraph=True, dynamic=True) parity.
+    compiled_moe = torch.compile(
+        lambda x_in, ids_in, wts_in: moe_ffn(x_in, gu, dn, ids_in, wts_in, expert_to_slot=slot_map),
+        fullgraph=True,
+        dynamic=True,
+    )
+    for rows in (1, 16):
+        x = torch.randn((rows, hidden), device=device, dtype=torch.bfloat16)
+        ids = torch.randint(0, slot_map.shape[0], (rows, 2), device=device, dtype=torch.int64)
+        wts = torch.full((rows, 2), 0.5, device=device, dtype=torch.bfloat16)
+        assert torch.equal(
+            compiled_moe(x, ids, wts),
+            _call_moe(x, w_contig, ids, wts, expert_to_slot=slot_map),
+        )
+
+    # Capture CUDAGraph, then swap slot 0 <-> slot 5 in place (meta_slab + live slot_offsets)
+    # and replay the SAME captured graph and compiled function without re-wrapping or recapturing.
+    x_buf = torch.randn((1, hidden), device=device, dtype=torch.bfloat16)
+    ids_buf = torch.tensor([[0, 7]], device=device, dtype=torch.int64)
+    wts_buf = torch.tensor([[0.75, 0.25]], device=device, dtype=torch.bfloat16)
+    out_buf = torch.empty_like(x_buf)
+    _call_moe(x_buf, w_arena, ids_buf, wts_buf, expert_to_slot=slot_map, out=out_buf)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        _call_moe(x_buf, w_arena, ids_buf, wts_buf, expert_to_slot=slot_map, out=out_buf)
+
+    row0 = meta_slab[0].clone()
+    meta_slab[0].copy_(meta_slab[5])
+    meta_slab[5].copy_(row0)
+    for so in (up_slot_offsets, dn_slot_offsets):
+        tmp = so[0].clone()
+        so[0].copy_(so[5])
+        so[5].copy_(tmp)
+
+    swapped_slot_map = slot_map.clone()
+    swapped_slot_map[0] = 5
+    swapped_slot_map[7] = 0
+
+    x_buf.copy_(torch.randn_like(x_buf))
+    graph.replay()
+    torch.cuda.synchronize()
+    expected_after_swap = _call_moe(
+        x_buf, w_contig, ids_buf, wts_buf, expert_to_slot=swapped_slot_map
+    )
+    assert torch.equal(out_buf, expected_after_swap)
+    assert torch.equal(compiled_moe(x_buf, ids_buf, wts_buf), expected_after_swap)
 
 
 def test_unquantized_moe_weights_constructors_and_validation() -> None:

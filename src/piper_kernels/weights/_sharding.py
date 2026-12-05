@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import NamedTuple, cast
+from typing import cast
 
 import torch
 from torch._subclasses.fake_tensor import FakeTensor
@@ -17,23 +17,14 @@ from piper_kernels.weights._convrot.trellis.tensor import (
     validate_storage as validate_trellis_storage,
 )
 from piper_kernels.weights._dispatch import QuantizedWeight, require_untransposed
-from piper_kernels.weights.trellis._layout import validate_block_size
 
 _GPU_GATHER_CHUNK_BYTES = 2 * 1024 * 1024
 _INT32_MAX = (1 << 31) - 1
 
 
-class ByteRange(NamedTuple):
-    """Contiguous byte span ``[offset, offset + length)`` inside a 1-D bitstream."""
-
-    offset: int
-    length: int
-
-
 def _validate_trellis_row_offsets(
     row_offsets: torch.Tensor,
     *,
-    block_size: int | None,
     start: int | None = None,
     length: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -53,7 +44,6 @@ def _validate_trellis_row_offsets(
             f"got {row_offsets.dtype} {tuple(row_offsets.shape)}"
         )
     num_rows = int(row_offsets.shape[0]) - 1
-    size = None if block_size is None else validate_block_size(block_size)
     if (
         start is not None
         and length is not None
@@ -66,60 +56,12 @@ def _validate_trellis_row_offsets(
         )
     source_offsets = (
         row_offsets[: start + length + 1]
-        if size is None and start is not None and length is not None
+        if start is not None and length is not None
         else row_offsets
     )
     offsets_cpu = source_offsets.detach().to(device="cpu", dtype=torch.int64)
-    widths_cpu = validate_row_offsets_values(offsets_cpu, block_size=size)
+    widths_cpu = validate_row_offsets_values(offsets_cpu, block_size=None)
     return offsets_cpu, widths_cpu
-
-
-def _row_shard_byte_range_from_offsets(
-    offsets_cpu: torch.Tensor,
-    *,
-    blocks_per_row: int,
-    start: int,
-    length: int,
-) -> ByteRange:
-    offset, byte_length = row_slice_byte_range(
-        offsets_cpu,
-        blocks_per_row=blocks_per_row,
-        start=start,
-        length=length,
-    )
-    return ByteRange(offset, byte_length)
-
-
-def trellis_row_shard_byte_range(
-    row_offsets: torch.Tensor,
-    *,
-    blocks_per_row: int,
-    start: int,
-    length: int,
-    block_size: int | None = None,
-) -> ByteRange:
-    """Compute the contiguous bitstream ``ByteRange(offset, length)`` for output rows.
-
-    Intended for zero-materialization Direct I/O ``Shard(0)`` reads of variable-row
-    2-6 bpw Trellis weights. Pass ``block_size`` to also enforce per-row legal byte
-    width bounds.
-    """
-    if any(type(value) is not int for value in (blocks_per_row, start, length)):
-        raise TypeError("blocks_per_row, start, and length must be concrete integers")
-    if blocks_per_row <= 0:
-        raise ValueError(f"blocks_per_row must be positive, got {blocks_per_row}")
-    offsets_cpu, _ = _validate_trellis_row_offsets(
-        row_offsets,
-        block_size=block_size,
-        start=start,
-        length=length,
-    )
-    return _row_shard_byte_range_from_offsets(
-        offsets_cpu,
-        blocks_per_row=blocks_per_row,
-        start=start,
-        length=length,
-    )
 
 
 def _validate_partition(weight: QuantizedWeight, dim: int, start: int, length: int) -> int:
@@ -249,23 +191,22 @@ def _trellis_shard(
     if dim == 0:
         offsets_cpu, _ = _validate_trellis_row_offsets(
             weight.row_offsets,
-            block_size=None,
             start=start,
             length=length,
         )
-        byte_range = _row_shard_byte_range_from_offsets(
+        byte_offset, byte_length = row_slice_byte_range(
             offsets_cpu,
             blocks_per_row=blocks_per_row,
             start=start,
             length=length,
         )
-        required_end = byte_range.offset + byte_range.length
+        required_end = byte_offset + byte_length
         if required_end > weight.bitstreams.numel():
             raise ValueError(
                 "ConvRot Trellis variable-row bitstreams is shorter than row_offsets requires: "
                 f"need {required_end} bytes, got {weight.bitstreams.numel()}"
             )
-        bitstreams = weight.bitstreams.narrow(0, byte_range.offset, byte_range.length).clone(
+        bitstreams = weight.bitstreams.narrow(0, byte_offset, byte_length).clone(
             memory_format=torch.contiguous_format
         )
         block_scales = weight.block_scales.narrow(0, start, length)
@@ -275,7 +216,7 @@ def _trellis_shard(
             torch.int32
         )
     else:
-        offsets_cpu, widths_cpu = _validate_trellis_row_offsets(weight.row_offsets, block_size=None)
+        offsets_cpu, widths_cpu = _validate_trellis_row_offsets(weight.row_offsets)
         total_required = int((offsets_cpu[-1] - offsets_cpu[0]).item()) * blocks_per_row
         if total_required > weight.bitstreams.numel():
             raise ValueError(
@@ -343,4 +284,4 @@ def shard_quantized_weight[Weight: QuantizedWeight](
     return cast(Weight, type(weight).__tensor_unflatten__(tensors, metadata, None, None))
 
 
-__all__ = ["ByteRange", "shard_quantized_weight", "trellis_row_shard_byte_range"]
+__all__ = ["shard_quantized_weight"]

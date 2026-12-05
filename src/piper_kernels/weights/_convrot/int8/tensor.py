@@ -1,6 +1,6 @@
 """Rotated INT8 W8A8 tensor subclass."""
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Mapping
 from typing import Any, ClassVar, Self
 
 import torch
@@ -21,12 +21,9 @@ from piper_kernels.weights._dispatch import (
     WeightCapabilities,
     is_slot_contiguous,
     require_untransposed,
-    slab_strided_view,
     strided_2d_slot_span,
     validate_col_slice_bounds,
     validate_row_slice_bounds,
-    validate_slab_mappings,
-    validate_slab_tensor,
 )
 from piper_kernels.weights._matmul import register_matrix_ops
 from piper_kernels.weights._update import UpdatableWeightMixin, register_update_ops
@@ -38,9 +35,10 @@ from . import _update
 class ConvRotInt8Tensor(UpdatableWeightMixin, QuantizedWeight):  # pyright: ignore[reportIncompatibleMethodOverride]
     """INT8 rotated weight with per-output scale and logical floating dtype.
 
-    Use :meth:`from_quantized` for existing quantized storage, :meth:`from_slab`
-    to wrap an interleaved 1-DMA byte slab zero-copy, or :meth:`from_hp` to
-    rotate and quantize a floating-point weight. Linear weights are 2-D
+    Use :meth:`from_quantized` for existing quantized storage, :meth:`from_storage`
+    to wrap caller-owned buffers (including outer-strided 3-D byte-slab views)
+    zero-copy, or :meth:`from_hp` to rotate and quantize a floating-point weight.
+    Linear weights are 2-D
     ``[out, in]``; stacked slot weights are 3-D ``[num_slots, out, in]`` (accepting
     arbitrary non-overlapping outer ``stride(0)``); causal 3x3x3 convolution
     weights have logical shape ``[out, in, 3, 3, 3]`` and packed shape
@@ -57,11 +55,11 @@ class ConvRotInt8Tensor(UpdatableWeightMixin, QuantizedWeight):  # pyright: igno
     _format_name: ClassVar[str] = "ConvRot INT8"
     _update_format_name: ClassVar[str] = "ConvRot"
 
-    tensor_data_names: ClassVar[list[str]] = ["qdata", "scale"]
-    tensor_attribute_names: ClassVar[list[str]] = ["group_size", "dtype"]
-    optional_tensor_data_names: ClassVar[list[str]] = ["act_per_tensor_scale"]
+    tensor_data_names: ClassVar[tuple[str, ...]] = ("qdata", "scale")
+    tensor_attribute_names: ClassVar[tuple[str, ...]] = ("group_size", "dtype")
+    optional_tensor_data_names: ClassVar[tuple[str, ...]] = ("act_per_tensor_scale",)
     act_per_tensor_scale: torch.Tensor | None = None
-    optional_tensor_attribute_names: ClassVar[list[str]] = ["transposed"]
+    optional_tensor_attribute_names: ClassVar[tuple[str, ...]] = ("transposed",)
     transposed: bool = False
 
     def __new__(
@@ -181,53 +179,6 @@ class ConvRotInt8Tensor(UpdatableWeightMixin, QuantizedWeight):  # pyright: igno
             logical_dtype,
             act_per_tensor_scale,
         )
-
-    @classmethod
-    def from_slab(
-        cls,
-        slab: torch.Tensor,
-        field_offsets: Mapping[str, int],
-        slot_shapes: Mapping[str, Sequence[int]],
-        metadata: Mapping[str, Any],
-    ) -> Self:
-        """Wrap a 2-D ``uint8[num_slots, record_stride]`` byte slab zero-copy as a 3-D weight."""
-        validate_slab_tensor(slab, cls_name=cls.__name__)
-        offsets, shapes = validate_slab_mappings(
-            cls.__name__,
-            field_offsets,
-            slot_shapes,
-            required_fields=("qdata", "scale"),
-        )
-        qdata_shape = shapes["qdata"]
-        if len(qdata_shape) != 2:
-            raise ValueError(
-                f"{cls.__name__} from_slab slot_shapes['qdata'] must be 2-D (out, in), "
-                f"got {qdata_shape}"
-            )
-        out_features = qdata_shape[0]
-        raw_scale_shape = shapes["scale"]
-        if raw_scale_shape not in ((out_features,), (out_features, 1)):
-            raise ValueError(
-                f"{cls.__name__} from_slab slot_shapes['scale'] must be {(out_features,)} or "
-                f"{(out_features, 1)}, got {raw_scale_shape}"
-            )
-        qdata = slab_strided_view(
-            slab,
-            name="qdata",
-            byte_offset=offsets["qdata"],
-            dtype=torch.int8,
-            slot_shape=qdata_shape,
-            cls_name=cls.__name__,
-        )
-        scale = slab_strided_view(
-            slab,
-            name="scale",
-            byte_offset=offsets["scale"],
-            dtype=torch.float32,
-            slot_shape=(out_features, 1),
-            cls_name=cls.__name__,
-        )
-        return cls.from_storage({"qdata": qdata, "scale": scale}, metadata)
 
     @classmethod
     def from_hp(

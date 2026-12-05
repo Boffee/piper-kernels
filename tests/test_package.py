@@ -35,7 +35,6 @@ from piper_kernels import (
 from piper_kernels.attention import merge_attention_lse
 from piper_kernels.weights import (
     SUPPORTED_GROUP_SIZES,
-    ByteRange,
     ColSlicePlan,
     ConvRotInt8Tensor,
     ConvRotTrellisTensor,
@@ -46,7 +45,6 @@ from piper_kernels.weights import (
     StridedSlotSpan,
     WeightCapabilities,
     shard_quantized_weight,
-    trellis_row_shard_byte_range,
 )
 
 
@@ -115,7 +113,6 @@ def test_public_package_exports_and_canonical_identities() -> None:
     assert piper_kernels.weights.__all__ == [
         "SUPPORTED_GROUP_SIZES",
         "SUPPORTED_WEIGHT_FORMATS",
-        "ByteRange",
         "ColSlicePlan",
         "ConvRotInt8Tensor",
         "ConvRotTrellisTensor",
@@ -131,7 +128,6 @@ def test_public_package_exports_and_canonical_identities() -> None:
         "resolve_weight_format",
         "shard_quantized_weight",
         "trellis",
-        "trellis_row_shard_byte_range",
     ]
     assert piper_kernels.weights.trellis.__all__ == [
         "TrellisHessian",
@@ -181,7 +177,6 @@ def test_public_package_exports_and_canonical_identities() -> None:
         assert getattr(piper_kernels.ops, name) is obj
 
     for name, obj in (
-        ("ByteRange", ByteRange),
         ("ColSlicePlan", ColSlicePlan),
         ("ConvRotInt8Tensor", ConvRotInt8Tensor),
         ("ConvRotTrellisTensor", ConvRotTrellisTensor),
@@ -193,7 +188,6 @@ def test_public_package_exports_and_canonical_identities() -> None:
         ("StridedSlotSpan", StridedSlotSpan),
         ("WeightCapabilities", WeightCapabilities),
         ("shard_quantized_weight", shard_quantized_weight),
-        ("trellis_row_shard_byte_range", trellis_row_shard_byte_range),
     ):
         assert getattr(piper_kernels.weights, name) is obj
 

@@ -156,18 +156,23 @@ class WeightMetadataSpec:
 
     @property
     def required_slots(self) -> tuple[str, ...]:
-        """Required raw tensor storage slot names for ``from_storage`` / ``from_slab``."""
-        return tuple(self.weight_type.tensor_data_names)
+        """Required raw tensor storage slot names for ``from_storage``."""
+        return self.weight_type.tensor_data_names
 
     @property
     def optional_slots(self) -> tuple[str, ...]:
         """Optional raw tensor storage slot names accepted by ``from_storage``."""
-        return tuple(self.weight_type.optional_tensor_data_names)
+        return self.weight_type.optional_tensor_data_names
 
     @property
     def cpu_validated_slots(self) -> tuple[str, ...]:
         """Host-resident storage slots validated via ``validate_cpu_slots``."""
-        return tuple(self.weight_type.cpu_validated_slots)
+        return self.weight_type.cpu_validated_slots
+
+    @property
+    def variable_storage_slots(self) -> tuple[tuple[str, str], ...]:
+        """``(payload_slot, offset_slot)`` pairs for variable-byte 3-D arena storage."""
+        return self.weight_type.variable_storage_slots
 
     def to_json_dict(self) -> dict[str, Any]:
         """Return a deterministic JSON-serializable leaf dict for this weight."""
