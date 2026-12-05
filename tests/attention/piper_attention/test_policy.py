@@ -388,6 +388,7 @@ def test_trellis_kv_nvidia_decode_schedule_and_split_k_invariants(
     assert sched.maxnreg is None or 64 <= sched.maxnreg <= 255
     if m_real <= 16:
         assert sched.mode == 0
+        assert not sched.warp_specialized
         assert sched.num_warps in (2, 4)
         if target.is_sm12x:
             sm80_sched = _trellis_kv_policy.select_decode_schedule(
@@ -398,6 +399,7 @@ def test_trellis_kv_nvidia_decode_schedule_and_split_k_invariants(
         assert sched.mode == 1
         assert sched.block_m >= 32
         assert sched.num_warps in (4, 8)
+        assert sched.warp_specialized is (target.is_sm12x and (head_dim == 256 or m_real > 64))
     assert sched.tail_block_m in (16, 32, 64)
     assert sched.tail_block_n in (32, 64)
     assert sched.tail_num_warps in (4, 8)
