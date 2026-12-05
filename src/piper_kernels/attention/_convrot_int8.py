@@ -506,7 +506,6 @@ def _can_use_sparse_fast_path(input: torch.Tensor, plan: _AttentionPlan) -> bool
         input.device.type != "cuda"
         or input.dtype not in _ACTIVATION_DTYPES
         or plan.head_dim not in (64, 128)
-        or plan.q_heads != plan.kv_heads
         or (isinstance(plan.seq_q, int) and plan.seq_q < 64)
         or not (t.q_use_norm and t.k_use_norm)
         or t.cos is None

@@ -7,11 +7,8 @@ from dataclasses import dataclass
 
 import torch
 
-from piper_kernels._residual import ResidualAdd
-from piper_kernels._residual import validate_residual_add as _validate_residual_add_operands
 from piper_kernels.attention._kernels.sparse_piper.layout import (
     QUERY_SCALE_ROWS,
-    SUPPORTED_HEAD_DIMS,
     TILE_ROWS,
     ValueFormat,
     padded_sequence_length,
@@ -49,68 +46,6 @@ def has_optional_operands(
     if any(value is None for value in required):
         raise ValueError(message)
     return True
-
-
-def validate_residual_add(
-    base: torch.Tensor,
-    gate: torch.Tensor,
-    gate_indices: torch.Tensor,
-    python_indexing: bool,
-    key: torch.Tensor,
-    logical_sequence_length: int,
-    block_lengths: torch.Tensor | None,
-    output_features: int,
-    force_tile_ids: torch.Tensor | None = None,
-    force_tile_counts: torch.Tensor | None = None,
-) -> ResidualAdd:
-    """Check from metadata that ``base`` has the projected output's rows and dtype."""
-    sequence_length = validate_output_metadata(
-        key,
-        logical_sequence_length,
-        block_lengths,
-        output_dtype=base.dtype,
-        force_tile_ids=force_tile_ids,
-        force_tile_counts=force_tile_counts,
-    )
-    if base.ndim != 3 or base.shape[:2] != (key.shape[0], sequence_length):
-        raise ValueError("sparse Piper residual base must have one row per output row")
-    if base.device != key.device:
-        raise ValueError("sparse Piper residual base must share the attention storage device")
-    residual_add = ResidualAdd(
-        base=base,
-        gate=gate,
-        gate_indices=gate_indices,
-        python_indexing=python_indexing,
-    )
-    _validate_residual_add_operands(base, residual_add, output_features)
-    return residual_add
-
-
-def fake_projected_output(
-    storage: torch.Tensor,
-    logical_sequence_length: int,
-    block_lengths: torch.Tensor | None,
-    output_features: int,
-    *,
-    output_dtype: torch.dtype,
-    force_tile_ids: torch.Tensor | None = None,
-    force_tile_counts: torch.Tensor | None = None,
-) -> torch.Tensor:
-    """Validate sparse attention-output metadata and allocate its fake output."""
-    sequence_length = validate_output_metadata(
-        storage,
-        logical_sequence_length,
-        block_lengths,
-        output_dtype=output_dtype,
-        force_tile_ids=force_tile_ids,
-        force_tile_counts=force_tile_counts,
-    )
-    return new_projected_output(
-        storage,
-        sequence_length,
-        output_features,
-        output_dtype=output_dtype,
-    )
 
 
 def validate_optional_block_lengths(
@@ -224,43 +159,6 @@ class _PreparedAttentionContext:
     sinks: torch.Tensor | None = None
 
 
-def new_projected_output(
-    attention_storage: torch.Tensor,
-    sequence_length: int,
-    output_features: int,
-    *,
-    output_dtype: torch.dtype,
-) -> torch.Tensor:
-    """Allocate the projected output after its boundary validates metadata."""
-    return attention_storage.new_empty(
-        (attention_storage.shape[0], sequence_length, output_features),
-        dtype=output_dtype,
-    )
-
-
-def validate_attention_output(
-    attention_storage: torch.Tensor,
-    logical_sequence_length: int,
-    query_chunk_rows: int,
-) -> int:
-    """Validate the common boundary and return the flattened head width."""
-    if attention_storage.ndim != 4:
-        raise ValueError("fused sparse Piper output requires four-dimensional quantized storage")
-    batch, heads, _storage_sequence_length, head_dim = attention_storage.shape
-    if batch < 1 or head_dim not in SUPPORTED_HEAD_DIMS:
-        raise ValueError("fused sparse Piper output requires nonempty batches with D64/D128 heads")
-    if isinstance(logical_sequence_length, bool) or not isinstance(logical_sequence_length, int):
-        raise TypeError("fused sparse Piper logical sequence length must be an integer")
-    if (
-        isinstance(query_chunk_rows, bool)
-        or not isinstance(query_chunk_rows, int)
-        or query_chunk_rows < TILE_ROWS
-        or query_chunk_rows % TILE_ROWS
-    ):
-        raise ValueError("fused sparse Piper query chunk rows must be a positive multiple of 64")
-    return heads * head_dim
-
-
 def prepare_attention_context(  # noqa: PLR0913, PLR0917
     key: torch.Tensor,
     key_scale: torch.Tensor,
@@ -362,59 +260,6 @@ def validate_coarse_gate(
         raise ValueError("sparse Piper coarse gate must match the attention output")
 
 
-def _run_chunked_attention_pipeline(  # noqa: PLR0913
-    attention_storage: torch.Tensor,
-    sequence_length: int,
-    has_coarse_residual: bool,
-    coarse_gate: torch.Tensor | None,
-    output_features: int,
-    query_chunk_rows: int,
-    launch_chunk: output_pipeline.AttentionChunkLauncher,
-    project_chunk: ChunkProjector,
-    projector_tensors: Sequence[torch.Tensor],
-    *,
-    project_coarse_gate_chunk: CoarseGateChunkProjector | None = None,
-    output_dtype: torch.dtype = torch.bfloat16,
-    reuse_output_for_attention: bool = False,
-    out: torch.Tensor | None = None,
-) -> torch.Tensor:
-    """Validate sparse coarse gates and supply the shared pipeline's output shape."""
-    validate_output_dtype(output_dtype)
-    if has_coarse_residual and (coarse_gate is None) == (project_coarse_gate_chunk is None):
-        raise ValueError("coarse attention requires exactly one coarse gate source")
-    if not has_coarse_residual and (
-        coarse_gate is not None or project_coarse_gate_chunk is not None
-    ):
-        raise ValueError("coarse gate source requires coarse attention")
-    batch, heads, _storage_sequence_length, head_dim = attention_storage.shape
-    if coarse_gate is not None:
-        validate_coarse_gate(
-            coarse_gate,
-            batch=batch,
-            sequence_length=sequence_length,
-            heads=heads,
-            head_dim=head_dim,
-            dtype=output_dtype,
-            device=attention_storage.device,
-        )
-
-    return output_pipeline.run_chunked_attention_output(
-        (batch, sequence_length, heads, head_dim),
-        attention_storage.device,
-        output_features,
-        query_chunk_rows,
-        launch_chunk,
-        project_chunk,
-        projector_tensors,
-        auxiliary_input=coarse_gate,
-        project_auxiliary_chunk=project_coarse_gate_chunk,
-        auxiliary_pipeline_min_chunks=_MIN_PROJECTED_GATE_PIPELINE_CHUNKS,
-        output_dtype=output_dtype,
-        reuse_output_for_attention=reuse_output_for_attention,
-        out=out,
-    )
-
-
 def launch_projected_query_chunk(
     prepared: _PreparedAttentionContext,
     project_query_chunk: QueryChunkProjector,
@@ -456,6 +301,29 @@ def run_chunked_projected_query_attention_output(
     out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Project, route, attend, and consume one bounded Q window at a time."""
+    validate_output_dtype(output_dtype)
+    has_coarse_residual = prepared.quantized_context.pooled_value is not None
+    coarse_gate = prepared.coarse_gate
+    if has_coarse_residual and (coarse_gate is None) == (project_coarse_gate_chunk is None):
+        raise ValueError("coarse attention requires exactly one coarse gate source")
+    if not has_coarse_residual and (
+        coarse_gate is not None or project_coarse_gate_chunk is not None
+    ):
+        raise ValueError("coarse gate source requires coarse attention")
+    kernel_context = prepared.quantized_context.kernel_context
+    key = kernel_context.key
+    batch, _kv_heads, _storage_sequence_length, head_dim = key.shape
+    query_heads = kernel_context.head_keep_blocks.numel()
+    if coarse_gate is not None:
+        validate_coarse_gate(
+            coarse_gate,
+            batch=batch,
+            sequence_length=prepared.sequence_length,
+            heads=query_heads,
+            head_dim=head_dim,
+            dtype=output_dtype,
+            device=key.device,
+        )
 
     def launch_chunk(
         attention_chunk: torch.Tensor,
@@ -472,17 +340,17 @@ def run_chunked_projected_query_attention_output(
             coarse_gate=gate_chunk,
         )
 
-    return _run_chunked_attention_pipeline(
-        prepared.quantized_context.kernel_context.key,
-        prepared.sequence_length,
-        prepared.quantized_context.pooled_value is not None,
-        prepared.coarse_gate,
+    return output_pipeline.run_chunked_attention_output(
+        (batch, prepared.sequence_length, query_heads, head_dim),
+        key.device,
         output_features,
         query_chunk_rows,
         launch_chunk,
         project_chunk,
         projector_tensors,
-        project_coarse_gate_chunk=project_coarse_gate_chunk,
+        auxiliary_input=coarse_gate,
+        project_auxiliary_chunk=project_coarse_gate_chunk,
+        auxiliary_pipeline_min_chunks=_MIN_PROJECTED_GATE_PIPELINE_CHUNKS,
         output_dtype=output_dtype,
         reuse_output_for_attention=reuse_output_for_attention,
         out=out,
@@ -494,17 +362,13 @@ __all__ = [
     "allocate_key_storage",
     "allocate_query_storage",
     "allocate_value_storage",
-    "fake_projected_output",
     "has_optional_operands",
     "launch_projected_query_chunk",
-    "new_projected_output",
     "output_sequence_length",
     "prepare_attention_context",
     "run_chunked_projected_query_attention_output",
-    "validate_attention_output",
     "validate_coarse_gate",
     "validate_optional_block_lengths",
     "validate_output_metadata",
     "validate_query_range",
-    "validate_residual_add",
 ]

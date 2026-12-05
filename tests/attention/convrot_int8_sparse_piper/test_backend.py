@@ -40,7 +40,7 @@ from piper_kernels.attention._kernels.sparse_piper.layout import ValueFormat
 _ = (key, output, query, value)
 _MEAN_ROUTING = 1
 _MINMAX_ROUTING = 0
-_DEFAULT_PROFILE = SparsePiperAttention((0.5, 1.0))._ratio_profile
+_DEFAULT_PROFILE = SparsePiperAttention((0.5, 0.75, 1.0))._ratio_profile
 
 
 def _mock_target(
@@ -286,6 +286,10 @@ def test_unvalidated_output_integration_is_rejected(monkeypatch, platform, targe
 
 
 def _run_output_fusion(operands, storage, *, query_chunk_rows=128):
+    device = storage.device
+    q_width = operands[2].shape[0]
+    weight_qdata = torch.empty((384, q_width), device=device, dtype=torch.int8)
+    weight_scale = torch.empty((384, 1), device=device, dtype=torch.float32)
     arguments = (
         storage,
         storage,
@@ -300,10 +304,10 @@ def _run_output_fusion(operands, storage, *, query_chunk_rows=128):
         4,
         193,
         _MINMAX_ROUTING,
-        storage,
-        storage,
+        weight_qdata,
+        weight_scale,
         None,
-        16,
+        64,
         query_chunk_rows,
     )
     return output._projected_query_attention_output_op._init_fn(
@@ -315,10 +319,11 @@ def _run_output_fusion(operands, storage, *, query_chunk_rows=128):
 def test_output_fusion_rejects_before_attention_preparation_or_allocation(monkeypatch, missing):
     if missing == "output":
         mock_cuda_target(monkeypatch, (12, 0))
+        capabilities = iter([(12, 0), (9, 0)])
         monkeypatch.setattr(
             torch.cuda,
             "get_device_capability",
-            lambda dev=None: (12, 0) if dev is None or torch.device(dev).index == 0 else (9, 0),
+            lambda _dev=None: next(capabilities, (9, 0)),
         )
         operand_device = "cuda:0"
     else:
@@ -326,7 +331,9 @@ def test_output_fusion_rejects_before_attention_preparation_or_allocation(monkey
         operand_device = "cuda:1"
     with FakeTensorMode():
         operands = _operands(device=operand_device)
-        storage = torch.empty((2, 3, 256, 128), device="cuda:1", dtype=torch.int8)
+        storage = torch.empty((2, 3, 256, 128), device=operand_device, dtype=torch.int8)
+        weight_qdata = torch.empty((384, 3 * 128), device=operand_device, dtype=torch.int8)
+        weight_scale = torch.empty((384, 1), device=operand_device, dtype=torch.float32)
         allocate = Mock(side_effect=AssertionError("allocated unsupported workspace"))
         monkeypatch.setattr(torch, "empty", allocate)
         message = (
@@ -338,7 +345,29 @@ def test_output_fusion_rejects_before_attention_preparation_or_allocation(monkey
             forbid_triton_driver("prepared unsupported attention"),
             pytest.raises(ValueError, match=message),
         ):
-            _run_output_fusion(operands, storage)
+            output._projected_query_attention_output_op._init_fn(
+                *operands,
+                1e-6,
+                128**-0.5,
+                storage,
+                storage,
+                storage,
+                storage,
+                storage,
+                storage,
+                storage,
+                storage,
+                storage,
+                _DEFAULT_PROFILE,
+                4,
+                193,
+                _MINMAX_ROUTING,
+                weight_qdata,
+                weight_scale,
+                None,
+                64,
+                128,
+            )
     allocate.assert_not_called()
 
 
@@ -363,8 +392,8 @@ def test_output_fusion_selects_once_before_preparation_and_reuses_backend(monkey
         )
     )
     monkeypatch.setattr(output_common, "prepare_attention_context", prepare)
-    projector = Mock(return_value=(384, Mock(), ()))
-    monkeypatch.setattr(output, "_prepare_output_chunk_projector", projector)
+    projector = Mock(return_value=(Mock(), ()))
+    monkeypatch.setattr(output.SparseProjectedQueryOperands, "prepare_chunk_projector", projector)
     result = object()
 
     def run(*args, **kwargs):

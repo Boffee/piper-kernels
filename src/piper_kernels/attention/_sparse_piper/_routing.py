@@ -143,8 +143,12 @@ class PackedRouteAndCoarseBuilder:
     ) -> None:
         if pooled_value.ndim != 4 or pooled_value.shape[-1] < 1:
             raise ValueError("pooled V must use [batch,heads,key blocks,features]")
-        if pooled_value.shape[:2] != (batch, heads):
-            raise ValueError("pooled V must match the routing batch and heads")
+        if (
+            pooled_value.shape[0] != batch
+            or pooled_value.shape[1] < 1
+            or heads % pooled_value.shape[1] != 0
+        ):
+            raise ValueError("pooled V must match the routing batch and divide query heads")
         coarse_key_blocks = pooled_value.shape[2]
         if not sparse_key_blocks <= coarse_key_blocks:
             raise ValueError("coarse attention must include every sparse key block")
@@ -465,8 +469,11 @@ def packed_routes_and_coarse_from_summaries(
     """Route sparsely and attend coarsely from the same summary score chunks."""
     _validate_summaries(query_summary, key_primary, key_aux, routing_mode)
     validate_coarse_scale(coarse_scale)
-    if key_primary.shape[2] != pooled_value.shape[2]:
-        raise ValueError("coarse score key blocks must match pooled V blocks")
+    if (
+        key_primary.shape[1] != pooled_value.shape[1]
+        or key_primary.shape[2] != pooled_value.shape[2]
+    ):
+        raise ValueError("coarse score key heads and blocks must match pooled V")
     batch, heads, query_blocks, _head_dim = query_summary.shape
     builder = PackedRouteAndCoarseBuilder(
         layout,

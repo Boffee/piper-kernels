@@ -57,14 +57,22 @@ def validate_coarse_residual_inputs(  # noqa: PLR0912
         raise ValueError(
             f"{routing_label} coarse attention tensors must use [batch,sequence,heads,features]"
         )
-    if query.shape != key.shape or query.shape != value.shape:
-        raise ValueError(f"{routing_label} coarse attention requires equal Q/K/V shapes")
-    if query.shape[1] < 1 or query.shape[2] < 1:
+    if query.shape[1] < 1 or query.shape[2] < 1 or key.shape[2] < 1:
         raise ValueError(
             f"{routing_label} coarse attention requires nonempty sequence and head dimensions"
         )
+    if (
+        query.shape[:2] != key.shape[:2]
+        or query.shape[3] != key.shape[3]
+        or key.shape != value.shape
+        or query.shape[2] % key.shape[2] != 0
+    ):
+        raise ValueError(
+            f"{routing_label} coarse attention requires matching batch/sequence/features, "
+            "matching K/V shapes, and query heads divisible by KV heads"
+        )
     if coarse_gate.shape != query.shape:
-        raise ValueError(f"{routing_label} coarse attention gate must match Q/K/V")
+        raise ValueError(f"{routing_label} coarse attention gate must match query shape")
     if any(tensor.device != query.device for tensor in (key, value, coarse_gate)):
         raise ValueError(f"{routing_label} coarse attention tensors must share a device")
     if any(not tensor.is_floating_point() for tensor in (query, key, value)):
@@ -169,8 +177,14 @@ def _coarse_attention_unchecked(
     pooled_value: torch.Tensor,
 ) -> torch.Tensor:
     """Apply dense FP32 attention to validated block logits and pooled V."""
+    batch, heads, query_blocks, key_blocks = block_scores.shape
+    kv_heads = pooled_value.shape[1]
+    head_dim = pooled_value.shape[-1]
     with _disable_autocast(block_scores.device):
-        return torch.matmul(torch.softmax(block_scores, dim=-1), pooled_value)
+        probs = torch.softmax(block_scores, dim=-1)
+        flat_probs = probs.reshape(batch * kv_heads, (heads // kv_heads) * query_blocks, key_blocks)
+        flat_value = pooled_value.reshape(batch * kv_heads, key_blocks, head_dim)
+        return torch.bmm(flat_probs, flat_value).reshape(batch, heads, query_blocks, head_dim)
 
 
 def _apply_coarse_attention_residual_unchecked(
@@ -288,9 +302,11 @@ def sparse_piper_coarse_residual(
 ) -> torch.Tensor:
     """Return a gated coarse branch using the selected block-summary policy.
 
-    All token tensors use ``[batch,sequence,heads,features]``. Compact storage
-    may end in one partial block. With ``block_lengths``, storage instead holds
-    complete physical K64 blocks whose valid rows occupy each block's prefix.
+    All token tensors use ``[batch,sequence,heads,features]``. Query heads may be
+    an integer multiple of the shared K/V head count (grouped-query attention);
+    ``coarse_gate`` must match ``query``'s shape. Compact storage may end in one
+    partial block. With ``block_lengths``, storage instead holds complete
+    physical K64 blocks whose valid rows occupy each block's prefix.
     ``coarse_key_blocks`` defaults to every available K64 block.
     """
     return _coarse_residual_impl(
