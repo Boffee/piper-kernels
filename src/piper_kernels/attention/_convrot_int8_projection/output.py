@@ -8,7 +8,21 @@ from piper_kernels._residual import ResidualAdd
 from piper_kernels.attention._fusion._output import ChunkProjector
 from piper_kernels.ops._linear import _bias
 from piper_kernels.ops._linear.convrot.int8._backend import LinearBackend
+from piper_kernels.weights._convrot.int8 import triton as convrot_int8_triton
 from piper_kernels.weights._convrot.int8._quantization import validate_storage
+
+
+def _view_gate_2d(gate_chunk: torch.Tensor, head_dim: int) -> tuple[torch.Tensor, int]:
+    """Return ``(gate_2d, broadcast_width)`` with unit inner stride, zero-copy when possible."""
+    rows, heads, last_dim = gate_chunk.shape
+    if last_dim == 1:
+        gate_2d = gate_chunk.squeeze(-1)
+        if heads > 1 and gate_2d.stride(1) != 1:
+            gate_2d = gate_2d.contiguous()
+        return gate_2d, head_dim
+    if gate_chunk.stride(2) == 1 and (heads == 1 or gate_chunk.stride(1) == head_dim):
+        return gate_chunk.view(rows, heads * head_dim), 1
+    return gate_chunk.reshape(rows, heads * head_dim).contiguous(), 1
 
 
 def validate_output_projection(
@@ -56,6 +70,7 @@ def prepare_chunk_projector(
     backend: LinearBackend,
     output_input_scale: torch.Tensor | None = None,
     residual_add: ResidualAdd | None = None,
+    attn_gate: torch.Tensor | None = None,
 ) -> tuple[ChunkProjector, tuple[torch.Tensor, ...]]:
     """Allocate bounded preparation scratch and project each batch of a chunk.
 
@@ -80,12 +95,30 @@ def prepare_chunk_projector(
     ) -> None:
         prepared = (prepared_input[:rows], prepared_scale[:rows])
         for batch_index in range(attention_chunk.shape[0]):
-            backend.prepare_input(
-                attention_chunk[batch_index, :rows].reshape(rows, input_features),
-                group_size,
-                input_scale=output_input_scale,
-                out=prepared,
-            )
+            chunk_b = attention_chunk[batch_index, :rows]
+            chunk_2d = chunk_b.reshape(rows, input_features)
+            if attn_gate is None:
+                backend.prepare_input(
+                    chunk_2d,
+                    group_size,
+                    input_scale=output_input_scale,
+                    out=prepared,
+                )
+            else:
+                gate_2d, gate_broadcast = _view_gate_2d(
+                    attn_gate[batch_index, start : start + rows],
+                    head_dim=chunk_b.shape[2],
+                )
+                convrot_int8_triton.rms_norm_rotate_quantize_input(
+                    chunk_2d,
+                    group_size,
+                    has_rms_norm=False,
+                    norm_gate_2d=gate_2d,
+                    norm_gate_type="sigmoid",
+                    gate_broadcast_width=gate_broadcast,
+                    input_scale=output_input_scale,
+                    out=prepared,
+                )
             if residual_add is None:
                 backend.linear_prepared(
                     *prepared,
@@ -117,6 +150,7 @@ def prepare_chunk_projector(
             weight_scale,
             bias,
             output_input_scale,
+            attn_gate,
             *residual_tensors,
         )
         if tensor is not None

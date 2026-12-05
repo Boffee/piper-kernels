@@ -122,6 +122,30 @@ def validate_attention_inputs(
     )
 
 
+def _validate_optional_tensor(
+    operator: str,
+    name: str,
+    tensor: torch.Tensor,
+    *,
+    device: torch.device,
+    allowed_dtypes: tuple[torch.dtype, ...],
+    check_autograd: bool,
+) -> None:
+    if not isinstance(tensor, torch.Tensor):
+        raise TypeError(f"{operator} {name} must be a torch.Tensor or None")
+    if tensor.layout is not torch.strided:
+        raise ValueError(f"{operator} {name} must use strided layout")
+    if tensor.device != device:
+        raise ValueError(f"{operator} {name} must share device {device}, got {tensor.device}")
+    if tensor.dtype not in allowed_dtypes:
+        dtype_list = ", ".join(str(dt).removeprefix("torch.") for dt in allowed_dtypes)
+        raise ValueError(f"{operator} {name} must use {dtype_list}, got {tensor.dtype}")
+    if check_autograd and torch.is_grad_enabled() and tensor.requires_grad:
+        raise RuntimeError(
+            f"{operator} is an inference-only operator and does not support autograd"
+        )
+
+
 def validate_attention_sinks(
     operator: str,
     sinks: torch.Tensor | None,
@@ -134,21 +158,16 @@ def validate_attention_sinks(
     """Validate optional 1-D per-head ``[heads]`` natural-log attention sinks."""
     if sinks is None:
         return
-    if not isinstance(sinks, torch.Tensor):
-        raise TypeError(f"{operator} sinks must be a torch.Tensor or None")
-    if sinks.layout is not torch.strided:
-        raise ValueError(f"{operator} sinks must use strided layout")
-    if sinks.device != device:
-        raise ValueError(f"{operator} sinks must share device {device}, got {sinks.device}")
-    if sinks.dtype not in allowed_dtypes:
-        dtype_list = ", ".join(str(dt).removeprefix("torch.") for dt in allowed_dtypes)
-        raise ValueError(f"{operator} sinks must use {dtype_list}, got {sinks.dtype}")
+    _validate_optional_tensor(
+        operator,
+        "sinks",
+        sinks,
+        device=device,
+        allowed_dtypes=allowed_dtypes,
+        check_autograd=check_autograd,
+    )
     if sinks.ndim != 1 or sinks.shape[0] != heads:
         raise ValueError(f"{operator} sinks must have shape ({heads},), got {tuple(sinks.shape)}")
-    if check_autograd and torch.is_grad_enabled() and sinks.requires_grad:
-        raise RuntimeError(
-            f"{operator} is an inference-only operator and does not support autograd"
-        )
 
 
 def fold_attention_sink(
@@ -191,3 +210,53 @@ def fold_attention_sink(
         ),
     )
     return folded_out, folded_lse
+
+
+def validate_attention_gate(
+    operator: str,
+    attn_gate: torch.Tensor | None,
+    *,
+    batch: int | torch.SymInt,
+    sequence: int | torch.SymInt,
+    heads: int | torch.SymInt,
+    head_dim: int | torch.SymInt,
+    device: torch.device,
+    allowed_dtypes: tuple[torch.dtype, ...] = SINK_DTYPES,
+    check_autograd: bool = True,
+) -> None:
+    """Validate optional 4-D attention output gate ``[batch, sequence, heads, 1|head_dim]``."""
+    if attn_gate is None:
+        return
+    _validate_optional_tensor(
+        operator,
+        "attn_gate",
+        attn_gate,
+        device=device,
+        allowed_dtypes=allowed_dtypes,
+        check_autograd=check_autograd,
+    )
+    if (
+        attn_gate.ndim != 4
+        or attn_gate.shape[0] != batch
+        or attn_gate.shape[1] != sequence
+        or attn_gate.shape[2] != heads
+        or attn_gate.shape[3] not in (1, head_dim)
+    ):
+        raise ValueError(
+            f"{operator} attn_gate must have shape ({batch}, {sequence}, {heads}, 1) or "
+            f"({batch}, {sequence}, {heads}, {head_dim}), got {tuple(attn_gate.shape)}"
+        )
+
+
+def apply_attention_gate(
+    attended: torch.Tensor,
+    attn_gate: torch.Tensor,
+) -> torch.Tensor:
+    """Apply ``attended * sigmoid(attn_gate)`` in FP32 (or FP64) and cast back."""
+    calc_dtype = (
+        torch.float64
+        if attended.dtype is torch.float64 or attn_gate.dtype is torch.float64
+        else torch.float32
+    )
+    gated = attended.to(dtype=calc_dtype) * torch.sigmoid(attn_gate.to(dtype=calc_dtype))
+    return gated.to(dtype=attended.dtype)

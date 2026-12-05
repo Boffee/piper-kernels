@@ -2410,12 +2410,42 @@ def _load_int8_triton():
 
 
 @pytest.mark.parametrize(
-    ("grouped_in_row", "single_pass", "is_grouped_weight", "block_g", "block_k", "num_warps"),
+    (
+        "grouped_in_row",
+        "single_pass",
+        "is_grouped_weight",
+        "block_g",
+        "block_k",
+        "num_warps",
+        "has_rms_norm",
+        "gate_is_sigmoid",
+        "gate_broadcast_width",
+    ),
     [
-        pytest.param(False, True, False, 1, 4096, 8, id="single-pass-4096-w8"),
-        pytest.param(False, True, True, 1, 8192, 16, id="single-pass-8192-grouped-w16"),
-        pytest.param(False, False, False, 1, 2048, 8, id="two-pass-2048-w8"),
-        pytest.param(True, True, True, 4, 2048, 16, id="grouped-single-4x2048-w16"),
+        pytest.param(False, True, False, 1, 4096, 8, True, False, 1, id="single-pass-4096-w8"),
+        pytest.param(
+            False, True, True, 1, 8192, 16, True, False, 1, id="single-pass-8192-grouped-w16"
+        ),
+        pytest.param(False, False, False, 1, 2048, 8, True, False, 1, id="two-pass-2048-w8"),
+        pytest.param(True, True, True, 4, 2048, 16, True, False, 1, id="grouped-single-4x2048-w16"),
+        pytest.param(
+            False, True, False, 1, 4096, 8, False, True, 1, id="ungated-norm-sigmoid-elem-4096"
+        ),
+        pytest.param(
+            False, True, False, 1, 4096, 8, False, True, 128, id="ungated-norm-sigmoid-scalar-4096"
+        ),
+        pytest.param(
+            False,
+            False,
+            False,
+            1,
+            2048,
+            8,
+            False,
+            True,
+            128,
+            id="ungated-norm-sigmoid-scalar-twopass",
+        ),
     ],
 )
 @pytest.mark.parametrize(
@@ -2437,6 +2467,9 @@ def test_fused_norm_rotate_quantize_kernel_compiles_zero_spills(
     block_g: int,
     block_k: int,
     num_warps: int,
+    has_rms_norm: bool,
+    gate_is_sigmoid: bool,
+    gate_broadcast_width: int,
 ) -> None:
     triton = pytest.importorskip("triton")
     from triton.backends.compiler import GPUTarget  # noqa: PLC0415
@@ -2468,23 +2501,24 @@ def test_fused_norm_rotate_quantize_kernel_compiles_zero_spills(
         "weight_offset": "fp32",
     }
     constexprs: dict[str, object] = {
-        "group_size": 256,
-        "has_residual": True,
-        "has_rms_norm": True,
-        "has_norm_weight": True,
+        "group_size": 256 if has_rms_norm else 64,
+        "has_residual": has_rms_norm,
+        "has_rms_norm": has_rms_norm,
+        "has_norm_weight": has_rms_norm,
         "is_grouped_weight": is_grouped_weight,
         "grouped_in_row": grouped_in_row,
-        "has_norm_weight_offset": True,
+        "has_norm_weight_offset": has_rms_norm,
         "has_norm_gate": True,
-        "gate_is_sigmoid": False,
-        "has_norm_out": True,
+        "gate_is_sigmoid": gate_is_sigmoid,
+        "has_norm_out": has_rms_norm,
         "has_static_scale": False,
         "single_pass": single_pass,
         "block_g": block_g,
         "block_k": block_k,
         "accelerator_backend": gpu_target.backend,
         "reciprocal_scale": gpu_target.backend == "hip",
-        "all_row_contiguous": False,
+        "all_row_contiguous": not has_rms_norm,
+        "gate_broadcast_width": gate_broadcast_width,
     }
     source = ASTSource(int8_triton.rms_norm_rotate_quantize_rows_kernel, sig, constexprs=constexprs)
     if gpu_target.backend == "hip":
@@ -2568,6 +2602,7 @@ def test_fused_norm_rotate_quantize_dynamic_matches_eager_codegen(
         "accelerator_backend": gpu_target.backend,
         "reciprocal_scale": gpu_target.backend == "hip",
         "all_row_contiguous": True,
+        "gate_broadcast_width": 1,
     }
     # Inductor dynamic=True marks pointer alignment only, omitting divisibility on SymInt widths.
     dynamic_attrs = {(i,): [["tt.divisibility", 16]] for i in (0, 1, 2, 3, 4, 5, 6, 7, 14)}

@@ -259,3 +259,30 @@ def test_compiled_multichunk_dense_output_with_cudagraphs_enabled(head_dim):
             torch.compiler.cudagraph_mark_step_begin()
             actual = compiled(*args)
             _assert_output_close(actual, _reference(args, head_dim))
+
+
+@pytest.mark.gpu
+@_NATIVE
+@pytest.mark.parametrize("gate_last_dim", [1, 64])
+def test_dense_output_custom_ops_pass_opcheck_with_attn_gate(gate_last_dim):
+    args = _arguments(head_dim=64, sequence=129, causal=False, output_features=80)
+    batch, sequence = args[0].shape[0], args[0].shape[1]
+    attn_gate = torch.randn(batch, sequence, 3, gate_last_dim, device="cuda", dtype=torch.bfloat16)
+    with torch.no_grad():
+        out_res = torch.library.opcheck(
+            output._projected_query_attention_output_op,
+            args,
+            {"attn_gate": attn_gate, "head_dim": 64, "query_chunk_rows": 128},
+        )
+        assert set(out_res.values()) == {"SUCCESS"}
+
+        base = torch.randn(batch, sequence, 80, device="cuda", dtype=torch.bfloat16)
+        gate = torch.full((2, 80), 0.5, device="cuda", dtype=torch.bfloat16)
+        gate_indices = torch.zeros(batch * sequence, device="cuda", dtype=torch.int64)
+        res_args = (base, gate, gate_indices, False, *args[:19], *args[20:])
+        res_res = torch.library.opcheck(
+            output._projected_query_attention_residual_add_op,
+            res_args,
+            {"attn_gate": attn_gate, "head_dim": 64, "query_chunk_rows": 128},
+        )
+        assert set(res_res.values()) == {"SUCCESS"}

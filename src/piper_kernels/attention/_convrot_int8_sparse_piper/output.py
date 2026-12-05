@@ -11,6 +11,7 @@ from piper_kernels._residual import ResidualAdd
 from piper_kernels.attention._convrot_int8_projection import output as projection_output
 from piper_kernels.attention._fusion import _sparse_output as output_common
 from piper_kernels.attention._sparse_piper._contracts import _SparsePiperRatioProfile
+from piper_kernels.attention._validation import validate_attention_gate
 from piper_kernels.ops._linear import _bias
 from piper_kernels.ops._linear.convrot.int8 import _backend as linear_backend
 from piper_kernels.ops._linear.convrot.int8._backend import LinearBackend
@@ -203,6 +204,7 @@ def _prepare_output_chunk_projector(  # noqa: PLR0913
     output_dtype: torch.dtype = torch.bfloat16,
     output_input_scale: torch.Tensor | None = None,
     residual_add: ResidualAdd | None = None,
+    attn_gate: torch.Tensor | None = None,
 ) -> tuple[int, output_common.ChunkProjector, tuple[torch.Tensor, ...]]:
     """Prepare output-chunk buffers using the fusion's already-selected backend.
 
@@ -210,6 +212,15 @@ def _prepare_output_chunk_projector(  # noqa: PLR0913
     rows instead of filling output rows that attention may borrow.
     """
     validate_activation_scale(output_input_scale, attention_storage.device)
+    validate_attention_gate(
+        "sparse Piper output",
+        attn_gate,
+        batch=attention_storage.shape[0],
+        sequence=sequence_length,
+        heads=attention_storage.shape[1],
+        head_dim=attention_storage.shape[3],
+        device=attention_storage.device,
+    )
     _input_features, output_features = _validate_output_projection(
         attention_storage,
         weight_qdata,
@@ -230,6 +241,7 @@ def _prepare_output_chunk_projector(  # noqa: PLR0913
         backend=backend,
         output_input_scale=output_input_scale,
         residual_add=residual_add,
+        attn_gate=attn_gate,
     )
     return output_features, project_chunk, retained
 
@@ -323,6 +335,7 @@ class SparseProjectedQueryOperands:
     force_tile_ids: torch.Tensor | None = None
     force_tile_counts: torch.Tensor | None = None
     sinks: torch.Tensor | None = None
+    attn_gate: torch.Tensor | None = None
 
     def _project_query_chunk(
         self,
@@ -442,6 +455,7 @@ class SparseProjectedQueryOperands:
             output_dtype=self.output_dtype,
             output_input_scale=self.output_input_scale,
             residual_add=residual_add,
+            attn_gate=self.attn_gate,
         )
         return output_common.run_chunked_projected_query_attention_output(
             prepared,
@@ -507,6 +521,7 @@ def _projected_query_attention_output_op(  # noqa: PLR0913, PLR0917
     force_tile_ids: torch.Tensor | None = None,
     force_tile_counts: torch.Tensor | None = None,
     sinks: torch.Tensor | None = None,
+    attn_gate: torch.Tensor | None = None,
     *,
     output_dtype: torch.dtype = torch.bfloat16,
 ) -> torch.Tensor:
@@ -559,6 +574,7 @@ def _projected_query_attention_output_op(  # noqa: PLR0913, PLR0917
         force_tile_ids=force_tile_ids,
         force_tile_counts=force_tile_counts,
         sinks=sinks,
+        attn_gate=attn_gate,
     )
     return operands.run(gate_projection=gate_projection)
 
@@ -607,6 +623,7 @@ def _projected_query_attention_output_op_fake(
     force_tile_ids: torch.Tensor | None = None,
     force_tile_counts: torch.Tensor | None = None,
     _sinks: torch.Tensor | None = None,
+    _attn_gate: torch.Tensor | None = None,
     *,
     output_dtype: torch.dtype = torch.bfloat16,
 ) -> torch.Tensor:
@@ -690,6 +707,7 @@ def _projected_query_attention_residual_add_op(  # noqa: PLR0913, PLR0917
     force_tile_ids: torch.Tensor | None = None,
     force_tile_counts: torch.Tensor | None = None,
     sinks: torch.Tensor | None = None,
+    attn_gate: torch.Tensor | None = None,
     *,
     head_slice_index: int = 0,
     num_head_slices: int = 1,
@@ -766,6 +784,7 @@ def _projected_query_attention_residual_add_op(  # noqa: PLR0913, PLR0917
         force_tile_ids=force_tile_ids,
         force_tile_counts=force_tile_counts,
         sinks=sinks,
+        attn_gate=attn_gate,
     )
     operands.run(
         gate_projection=gate_projection,
@@ -823,6 +842,7 @@ def _projected_query_attention_residual_add_op_fake(  # noqa: PLR0913, PLR0917
     force_tile_ids: torch.Tensor | None = None,
     force_tile_counts: torch.Tensor | None = None,
     _sinks: torch.Tensor | None = None,
+    _attn_gate: torch.Tensor | None = None,
     *,
     head_slice_index: int = 0,
     num_head_slices: int = 1,

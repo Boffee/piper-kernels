@@ -12,7 +12,7 @@ from piper_kernels.attention._kernels.qk_quantization.int8.sage.reference import
     resolve_qk_quantization,
 )
 from piper_kernels.attention._piper import _quantized_dispatch as attention
-from piper_kernels.attention._validation import validate_attention_sinks
+from piper_kernels.attention._validation import validate_attention_gate, validate_attention_sinks
 from piper_kernels.ops._linear.convrot.int8 import _backend as linear_backend
 from piper_kernels.weights._convrot.int8._quantization import validate_activation_scale
 
@@ -54,6 +54,7 @@ class DenseOutputOperands:
     head_dim: int
     query_chunk_rows: int = DEFAULT_QUERY_CHUNK_ROWS
     sinks: torch.Tensor | None = None
+    attn_gate: torch.Tensor | None = None
 
     def validate(self) -> tuple[int, int, int, int]:
         """Validate producer, native context, and output metadata without tensor work."""
@@ -97,6 +98,15 @@ class DenseOutputOperands:
             "dense Piper output",
             self.sinks,
             heads=heads,
+            device=self.input_qdata.device,
+        )
+        validate_attention_gate(
+            "dense Piper output",
+            self.attn_gate,
+            batch=batch,
+            sequence=sequence,
+            heads=heads,
+            head_dim=head_dim,
             device=self.input_qdata.device,
         )
         projection_output.validate_output_projection(
@@ -207,6 +217,7 @@ class DenseOutputOperands:
             backend=backend,
             output_input_scale=self.output_input_scale,
             residual_add=residual_add,
+            attn_gate=self.attn_gate,
         )
 
     def run(
@@ -291,6 +302,7 @@ def _projected_query_attention_output_op(  # noqa: PLR0913, PLR0917
     group_size: int,
     output_input_scale: torch.Tensor | None = None,
     sinks: torch.Tensor | None = None,
+    attn_gate: torch.Tensor | None = None,
     *,
     head_dim: int,
     query_chunk_rows: int = DEFAULT_QUERY_CHUNK_ROWS,
@@ -325,6 +337,7 @@ def _projected_query_attention_output_op(  # noqa: PLR0913, PLR0917
         head_dim,
         query_chunk_rows,
         sinks,
+        attn_gate,
     )
     shape = operands.validate()
     if shape[0] == 0:
@@ -360,6 +373,7 @@ def _projected_query_attention_output_op_fake(  # noqa: PLR0913, PLR0917
     group_size: int,
     output_input_scale: torch.Tensor | None = None,
     sinks: torch.Tensor | None = None,
+    attn_gate: torch.Tensor | None = None,
     *,
     head_dim: int,
     query_chunk_rows: int = DEFAULT_QUERY_CHUNK_ROWS,
@@ -393,6 +407,7 @@ def _projected_query_attention_output_op_fake(  # noqa: PLR0913, PLR0917
         head_dim,
         query_chunk_rows,
         sinks,
+        attn_gate,
     )
     batch, _, sequence, _ = operands.validate()
     return input_qdata.new_empty((batch, sequence, weight_qdata.shape[0]), dtype=output_dtype)
@@ -433,6 +448,7 @@ def _projected_query_attention_residual_add_op(  # noqa: PLR0913, PLR0917
     group_size: int,
     output_input_scale: torch.Tensor | None = None,
     sinks: torch.Tensor | None = None,
+    attn_gate: torch.Tensor | None = None,
     *,
     head_dim: int,
     query_chunk_rows: int = DEFAULT_QUERY_CHUNK_ROWS,
@@ -472,6 +488,7 @@ def _projected_query_attention_residual_add_op(  # noqa: PLR0913, PLR0917
         head_dim,
         query_chunk_rows,
         sinks,
+        attn_gate,
     )
     shape, residual_add = operands.validate_residual_add(
         (base, gate, gate_indices, python_indexing)
@@ -512,6 +529,7 @@ def _projected_query_attention_residual_add_op_fake(  # noqa: PLR0913, PLR0917
     group_size: int,
     output_input_scale: torch.Tensor | None = None,
     sinks: torch.Tensor | None = None,
+    attn_gate: torch.Tensor | None = None,
     *,
     head_dim: int,
     query_chunk_rows: int = DEFAULT_QUERY_CHUNK_ROWS,
@@ -545,6 +563,7 @@ def _projected_query_attention_residual_add_op_fake(  # noqa: PLR0913, PLR0917
         head_dim,
         query_chunk_rows,
         sinks,
+        attn_gate,
     )
     operands.validate_residual_add((base, gate, gate_indices, python_indexing))
 

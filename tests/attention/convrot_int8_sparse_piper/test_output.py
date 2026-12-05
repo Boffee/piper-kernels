@@ -435,6 +435,33 @@ def test_projected_query_attention_output_custom_op_passes_opcheck(static: bool)
     assert set(result.values()) == {"SUCCESS"}
 
 
+@pytest.mark.gpu
+@pytest.mark.skipif(not output_available(), reason="requires fused sparse output support")
+@pytest.mark.parametrize("gate_last_dim", [1, 128])
+def test_sparse_output_custom_ops_pass_opcheck_with_attn_gate(gate_last_dim: int) -> None:
+    arguments, _attention_arguments, _expected = _arguments(batch=1, sequence_length=128, bias=True)
+    heads = arguments[9].shape[1]
+    attn_gate = torch.randn(1, 128, heads, gate_last_dim, device="cuda", dtype=torch.bfloat16)
+
+    with torch.no_grad():
+        out_res = torch.library.opcheck(
+            output_fusion._projected_query_attention_output_op,
+            (*arguments, 64),
+            {"attn_gate": attn_gate},
+        )
+        assert set(out_res.values()) == {"SUCCESS"}
+
+        base = torch.randn(1, 128, _OUTPUT_FEATURES, device="cuda", dtype=torch.bfloat16)
+        gate = torch.full((2, _OUTPUT_FEATURES), 0.5, device="cuda", dtype=torch.bfloat16)
+        gate_indices = torch.zeros(128, device="cuda", dtype=torch.int64)
+        res_res = torch.library.opcheck(
+            output_fusion._projected_query_attention_residual_add_op,
+            (base, gate, gate_indices, False, *arguments, 64),
+            {"attn_gate": attn_gate},
+        )
+        assert set(res_res.values()) == {"SUCCESS"}
+
+
 def _meta_projected_query_arguments(
     *,
     logical_sequence_length: int = 191,
