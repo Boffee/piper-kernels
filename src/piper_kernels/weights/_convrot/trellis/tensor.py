@@ -386,6 +386,7 @@ class ConvRotTrellisTensor(QuantizedWeight):  # pyright: ignore[reportIncompatib
     :meth:`validate_cpu_slots`.
     """
 
+    format_id: ClassVar[str] = "convrot_trellis"
     _format_name: ClassVar[str] = "ConvRot Trellis"
 
     tensor_data_names: ClassVar[list[str]] = [

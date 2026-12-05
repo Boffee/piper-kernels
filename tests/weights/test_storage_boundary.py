@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import gc
+import json
 import math
 import shutil
 import subprocess
@@ -21,6 +22,7 @@ from torch.nn import functional as F  # noqa: N812
 import piper_kernels
 import piper_kernels.weights as weights_pkg
 from piper_kernels.weights import (
+    SUPPORTED_WEIGHT_FORMATS,
     ColSlicePlan,
     ConvRotInt8Tensor,
     ConvRotTrellisTensor,
@@ -30,6 +32,10 @@ from piper_kernels.weights import (
     SlotSpan,
     StridedSlotSpan,
     WeightCapabilities,
+    WeightMetadataSpec,
+    decode_weight_metadata,
+    encode_weight_metadata,
+    resolve_weight_format,
     shard_quantized_weight,
 )
 from piper_kernels.weights.trellis import TrellisStorage
@@ -540,9 +546,14 @@ def test_weights_public_contract_exports_and_meta_no_cuda_init() -> None:
         "QuantizedWeight",
         "RowSlicePlan",
         "SUPPORTED_GROUP_SIZES",
+        "SUPPORTED_WEIGHT_FORMATS",
         "SlotSpan",
         "StridedSlotSpan",
         "WeightCapabilities",
+        "WeightMetadataSpec",
+        "decode_weight_metadata",
+        "encode_weight_metadata",
+        "resolve_weight_format",
         "shard_quantized_weight",
         "trellis",
         "trellis_row_shard_byte_range",
@@ -550,6 +561,7 @@ def test_weights_public_contract_exports_and_meta_no_cuda_init() -> None:
 
     # Verify meta-only probing never initializes CUDA in a cold subprocess.
     script = """
+import json
 import torch
 from piper_kernels.weights import (
     ConvRotInt8Tensor,
@@ -558,6 +570,8 @@ from piper_kernels.weights import (
     RowSlicePlan,
     SlotSpan,
     WeightCapabilities,
+    decode_weight_metadata,
+    encode_weight_metadata,
 )
 
 trellis = ConvRotTrellisTensor.from_storage(
@@ -570,6 +584,9 @@ trellis = ConvRotTrellisTensor.from_storage(
     },
     {"block_size": 16, "group_size": 16, "dtype": torch.bfloat16},
 )
+leaf = json.loads(json.dumps(encode_weight_metadata(trellis)))
+spec = decode_weight_metadata(leaf)
+assert spec.weight_type is ConvRotTrellisTensor
 cpu_offsets = torch.arange(0, 5 * 12, 12, dtype=torch.int32)
 trellis.validate_cpu_slots({"row_offsets": cpu_offsets})
 t_plan = trellis.row_slice_plan(1, 3, cpu_slots={"row_offsets": cpu_offsets})
@@ -1691,3 +1708,137 @@ def test_stacked_3d_from_slab_and_dequantize_gpu_parity() -> None:
             "slot_offsets": trellis_gpu.slot_offsets.cpu(),
         }
     )
+
+
+# ---------------------------------------------------------------------------
+# Single-weight JSON metadata leaf codec & format registry
+# ---------------------------------------------------------------------------
+
+
+def test_weight_metadata_codec_round_trip_and_storage_handoff() -> None:
+    assert SUPPORTED_WEIGHT_FORMATS == ("convrot_int8", "convrot_trellis")
+    assert QuantizedWeight.format_id == ""
+    assert ConvRotInt8Tensor.format_id == "convrot_int8"
+    assert ConvRotTrellisTensor.format_id == "convrot_trellis"
+    assert resolve_weight_format("convrot_int8") is ConvRotInt8Tensor
+    assert resolve_weight_format("convrot_trellis") is ConvRotTrellisTensor
+
+    samples: tuple[QuantizedWeight, ...] = (
+        _make_int8_2d(static_act=False),
+        _make_int8_2d(static_act=True),
+        _make_int8_conv3d(),
+        _make_int8_3d(dtype=torch.float32),
+        _make_trellis_uniform_widths(),
+        _make_trellis_variable_row(),
+        _make_trellis_3d(dtype=torch.float16),
+    )
+    for weight in samples:
+        encoded = encode_weight_metadata(weight)
+        assert encoded == encode_weight_metadata(weight.to("meta"))
+        round_tripped_json = json.loads(json.dumps(encoded, sort_keys=True))
+        spec = decode_weight_metadata(round_tripped_json)
+
+        assert spec.format == type(weight).format_id
+        assert spec.weight_type is type(weight)
+        assert spec.to_json_dict() == encoded
+        assert encode_weight_metadata(spec) == encoded
+        assert encode_weight_metadata(spec.weight_type, spec.metadata) == encoded
+        assert spec.required_slots == tuple(type(weight).tensor_data_names)
+        assert spec.optional_slots == tuple(type(weight).optional_tensor_data_names)
+        assert spec.cpu_validated_slots == tuple(type(weight).cpu_validated_slots)
+
+        # Direct zero-copy handoff into from_storage() without extra conversion.
+        tensors, orig_meta = weight.as_storage()
+        assert dict(spec.metadata) == orig_meta
+        rebuilt = spec.weight_type.from_storage(tensors, spec.metadata)
+        assert type(rebuilt) is type(weight)
+        assert rebuilt.shape == weight.shape
+        assert rebuilt.dtype is weight.dtype
+        for name, buf in tensors.items():
+            assert getattr(rebuilt, name).data_ptr() == buf.data_ptr()
+
+    # Direct zero-copy handoff into from_slab() for 3-D weights.
+    int8_3d = _make_int8_3d()
+    int8_spec = decode_weight_metadata(encode_weight_metadata(int8_3d))
+    slab_i8, off_i8, sh_i8 = _pack_int8_slab(int8_3d)
+    rebuilt_i8 = int8_spec.weight_type.from_slab(slab_i8, off_i8, sh_i8, int8_spec.metadata)
+    assert isinstance(rebuilt_i8, ConvRotInt8Tensor)
+    torch.testing.assert_close(rebuilt_i8.dequantize(), int8_3d.dequantize(), rtol=0, atol=0)
+
+    trellis_3d = _make_trellis_3d()
+    trellis_spec = decode_weight_metadata(encode_weight_metadata(trellis_3d))
+    slab_tr, off_tr, sh_tr = _pack_trellis_slab(trellis_3d)
+    rebuilt_tr = trellis_spec.weight_type.from_slab(slab_tr, off_tr, sh_tr, trellis_spec.metadata)
+    assert isinstance(rebuilt_tr, ConvRotTrellisTensor)
+    torch.testing.assert_close(rebuilt_tr.dequantize(), trellis_3d.dequantize(), rtol=0, atol=0)
+
+
+def test_weight_metadata_spec_immutable_and_hashable() -> None:
+    s1 = decode_weight_metadata({"format": "convrot_int8", "group_size": 64, "dtype": "bfloat16"})
+    s2 = WeightMetadataSpec(
+        "convrot_int8", ConvRotInt8Tensor, {"group_size": 64, "dtype": torch.bfloat16}
+    )
+    s3 = decode_weight_metadata(
+        {"format": "convrot_trellis", "block_size": 256, "group_size": 64, "dtype": "bfloat16"}
+    )
+    assert s1 == s2
+    assert hash(s1) == hash(s2)
+    assert s1 != s3
+    buckets = {s1: "int8", s3: "trellis"}
+    assert buckets[s2] == "int8"
+    with pytest.raises(TypeError):
+        s1.metadata["group_size"] = 16  # type: ignore[index]
+
+
+def test_weight_metadata_codec_rejects_invalid_inputs() -> None:
+    with pytest.raises(TypeError, match="format_id must be a str"):
+        resolve_weight_format(123)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="unsupported quantized weight format"):
+        resolve_weight_format("nvfp4")
+
+    with pytest.raises(TypeError, match="mapping"):
+        decode_weight_metadata("not-a-dict")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="missing required field 'format'"):
+        decode_weight_metadata({"group_size": 64, "dtype": "bfloat16"})
+    with pytest.raises(ValueError, match="field 'format' must be a str"):
+        decode_weight_metadata({"format": 3, "group_size": 64, "dtype": "bfloat16"})
+    with pytest.raises(ValueError, match="unsupported quantized weight format"):
+        decode_weight_metadata({"format": "int8_tensorwise", "group_size": 64, "dtype": "bfloat16"})
+    with pytest.raises(ValueError, match="missing required fields"):
+        decode_weight_metadata({"format": "convrot_int8", "group_size": 64})
+    with pytest.raises(ValueError, match="unexpected fields"):
+        decode_weight_metadata(
+            {"format": "convrot_int8", "group_size": 64, "dtype": "bfloat16", "extra": 1}
+        )
+    with pytest.raises(ValueError, match="must be an int"):
+        decode_weight_metadata({"format": "convrot_int8", "group_size": True, "dtype": "bfloat16"})
+    with pytest.raises(ValueError, match="group size"):
+        decode_weight_metadata({"format": "convrot_int8", "group_size": 32, "dtype": "bfloat16"})
+    with pytest.raises(ValueError, match="block_size"):
+        decode_weight_metadata(
+            {"format": "convrot_trellis", "block_size": 48, "group_size": 64, "dtype": "bfloat16"}
+        )
+    with pytest.raises(ValueError, match="field 'dtype' must be one of"):
+        decode_weight_metadata({"format": "convrot_int8", "group_size": 64, "dtype": "float64"})
+
+    # encode_weight_metadata rejections.
+    int8_2d = _make_int8_2d()
+    with pytest.raises(NotImplementedError, match="transposed"):
+        encode_weight_metadata(int8_2d.t())
+    with pytest.raises(ValueError, match="does not accept metadata alongside a QuantizedWeight"):
+        encode_weight_metadata(int8_2d, {"group_size": 16, "dtype": torch.bfloat16})
+    spec = decode_weight_metadata({"format": "convrot_int8", "group_size": 64, "dtype": "bfloat16"})
+    with pytest.raises(ValueError, match="does not accept metadata alongside a WeightMetadataSpec"):
+        encode_weight_metadata(spec, {"group_size": 64, "dtype": torch.bfloat16})
+    with pytest.raises(ValueError, match="requires metadata"):
+        encode_weight_metadata(ConvRotInt8Tensor)
+    with pytest.raises(ValueError, match="not a registered"):
+        encode_weight_metadata(QuantizedWeight, {})
+    with pytest.raises(ValueError, match="field 'dtype' must be one of"):
+        encode_weight_metadata(ConvRotInt8Tensor, {"group_size": 64, "dtype": "bfloat16"})
+    with pytest.raises(TypeError, match="encode_weight_metadata expects"):
+        encode_weight_metadata(torch.empty(2, 2))  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="does not match"):
+        WeightMetadataSpec(
+            "convrot_trellis", ConvRotInt8Tensor, {"group_size": 64, "dtype": torch.bfloat16}
+        )

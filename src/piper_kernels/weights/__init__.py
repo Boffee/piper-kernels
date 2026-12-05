@@ -15,10 +15,18 @@ from ._dispatch import (
     StridedSlotSpan,
     WeightCapabilities,
 )
+from ._metadata import (
+    SUPPORTED_WEIGHT_FORMATS,
+    WeightMetadataSpec,
+    decode_weight_metadata,
+    encode_weight_metadata,
+    resolve_weight_format,
+)
 from ._sharding import ByteRange, shard_quantized_weight, trellis_row_shard_byte_range
 
 __all__ = [
     "SUPPORTED_GROUP_SIZES",
+    "SUPPORTED_WEIGHT_FORMATS",
     "ByteRange",
     "ColSlicePlan",
     "ConvRotInt8Tensor",
@@ -29,6 +37,10 @@ __all__ = [
     "SlotSpan",
     "StridedSlotSpan",
     "WeightCapabilities",
+    "WeightMetadataSpec",
+    "decode_weight_metadata",
+    "encode_weight_metadata",
+    "resolve_weight_format",
     "shard_quantized_weight",
     "trellis",
     "trellis_row_shard_byte_range",

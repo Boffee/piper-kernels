@@ -110,6 +110,7 @@ def test_public_package_exports_and_canonical_identities() -> None:
     ]
     assert piper_kernels.weights.__all__ == [
         "SUPPORTED_GROUP_SIZES",
+        "SUPPORTED_WEIGHT_FORMATS",
         "ByteRange",
         "ColSlicePlan",
         "ConvRotInt8Tensor",
@@ -120,6 +121,10 @@ def test_public_package_exports_and_canonical_identities() -> None:
         "SlotSpan",
         "StridedSlotSpan",
         "WeightCapabilities",
+        "WeightMetadataSpec",
+        "decode_weight_metadata",
+        "encode_weight_metadata",
+        "resolve_weight_format",
         "shard_quantized_weight",
         "trellis",
         "trellis_row_shard_byte_range",
