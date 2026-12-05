@@ -39,6 +39,71 @@ def select_int8_launch_schedule(target: AcceleratorTarget) -> _schedule.Int8Laun
     return _schedule.default_int8_launch_schedule()
 
 
+def select_raw_int8_gemv_pair(  # noqa: PLR0913 - shared runtime/compile raw INT8 GEMV router
+    target: AcceleratorTarget,
+    *,
+    regime: str,
+    rows: int,
+    chunk_rows: int,
+    top_k: int,
+    num_slots: int,
+    active_slots_hint: int,
+    logical_dtype: torch.dtype,
+    hidden_size: int,
+    intermediate_size: int,
+    gate_up_out: int,
+) -> tuple[_schedule.Int8GemvSchedule, _schedule.Int8GemvSchedule] | None:
+    """Resolve paired up/down ConvRot INT8 Gluon GEMV schedules for NVIDIA SM80+ or AMD RDNA4."""
+    if target.is_amd_hip:
+        up = _amd_policy.select_rdna4_int8_gemv_schedule(
+            target,
+            regime=regime,
+            chunk_rows=chunk_rows,
+            logical_dtype=logical_dtype,
+            out_features=gate_up_out,
+            in_features=hidden_size,
+            is_down=False,
+        )
+        dn = _amd_policy.select_rdna4_int8_gemv_schedule(
+            target,
+            regime=regime,
+            chunk_rows=chunk_rows,
+            logical_dtype=logical_dtype,
+            out_features=hidden_size,
+            in_features=intermediate_size,
+            is_down=True,
+        )
+    elif target.is_nvidia_cuda:
+        expected_slots = min(num_slots, active_slots_hint) if active_slots_hint > 0 else num_slots
+        up = _nvidia_policy.select_nvidia_int8_gemv_schedule(
+            target,
+            regime=regime,
+            rows=rows,
+            chunk_rows=chunk_rows,
+            top_k=top_k,
+            expected_slots=expected_slots,
+            logical_dtype=logical_dtype,
+            out_features=gate_up_out,
+            in_features=hidden_size,
+        )
+        dn = _nvidia_policy.select_nvidia_int8_gemv_schedule(
+            target,
+            regime=regime,
+            rows=rows,
+            chunk_rows=chunk_rows,
+            top_k=top_k,
+            expected_slots=expected_slots,
+            logical_dtype=logical_dtype,
+            out_features=hidden_size,
+            in_features=intermediate_size,
+        )
+    else:
+        return None
+    if up is None or dn is None:
+        return None
+    return up, dn
+
+
 def select_int8_prefill_schedule(
     target: AcceleratorTarget,
     *,

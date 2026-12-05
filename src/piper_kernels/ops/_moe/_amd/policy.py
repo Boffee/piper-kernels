@@ -12,6 +12,7 @@ from piper_kernels.weights.trellis._layout import VALID_BLOCK_SIZES, stored_byte
 from .._schedule import (
     BATCH_BLOCK_M,
     TRELLIS_GEMV_BATCH_BLOCK_M,
+    Int8GemvSchedule,
     Int8LaunchSchedule,
     Int8PrefillSchedule,
     cdiv,
@@ -23,16 +24,6 @@ RDNA4_MOE_RAW_INT8_GEMV_MAX_ROWS = 4
 RDNA4_MOE_INT8_GEMV_SPARSE_MAX_AVG_M = 3
 RDNA4_MOE_INT8_GEMV_MAX_AVG_M = 8
 RDNA4_MOE_GLUON_W8A8_MAX_AVG_M = 512
-
-
-@dataclass(frozen=True, slots=True)
-class Rdna4MoeRawInt8GemvSchedule:
-    """Resolved RDNA4 Gluon wave32 ``v_dot4_i32_i8`` ConvRot INT8 MoE GEMV configuration."""
-
-    block_m: int
-    warps_n: int
-    rows_per_warp: int
-    unroll_k: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -227,14 +218,17 @@ def select_trellis_int8_decode_plan(  # noqa: PLR0913 - pairs up/down decode eli
 def select_rdna4_int8_gemv_schedule(
     target: AcceleratorTarget,
     *,
-    batched: bool,
+    regime: str,
     chunk_rows: int,
     logical_dtype: torch.dtype,
     out_features: int,
     in_features: int,
     is_down: bool,
-) -> Rdna4MoeRawInt8GemvSchedule | None:
+) -> Int8GemvSchedule | None:
     """Select the RDNA4 wave32 ``v_dot4_i32_i8`` ConvRot INT8 MoE GEMV schedule when eligible."""
+    if regime == "prefill":
+        return None
+    batched = regime == "batched"
     if (
         not target.is_hip_architecture(*GFX120X_ARCHITECTURES)
         or logical_dtype not in (torch.float16, torch.bfloat16, torch.float32)
@@ -247,12 +241,7 @@ def select_rdna4_int8_gemv_schedule(
     block_m = RDNA4_MOE_RAW_INT8_GEMV_MAX_ROWS if batched else 1
     warps_n = 4
     rows_per_warp = 2 if (not batched and is_down and out_features >= 2 * warps_n) else 1
-    return Rdna4MoeRawInt8GemvSchedule(
-        block_m=block_m,
-        warps_n=warps_n,
-        rows_per_warp=rows_per_warp,
-        unroll_k=1,
-    )
+    return Int8GemvSchedule(block_m=block_m, warps_n=warps_n, rows_per_warp=rows_per_warp)
 
 
 def _resolve_gluon_w8a8_tier(tier: int, block_size: int) -> Rdna4MoeGluonW8A8Schedule | None:
@@ -442,7 +431,6 @@ __all__ = [
     "Rdna4MoeGluonW8A8Schedule",
     "Rdna4MoeInt8DecodePlan",
     "Rdna4MoeInt8GemvSchedule",
-    "Rdna4MoeRawInt8GemvSchedule",
     "select_int8_launch_schedule",
     "select_int8_prefill_schedule",
     "select_rdna4_int8_gemv_schedule",

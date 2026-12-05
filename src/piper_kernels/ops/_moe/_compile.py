@@ -25,6 +25,7 @@ from piper_kernels.ops._linear.convrot.int8.triton import splitk_accumulator_see
 from piper_kernels.weights.trellis._triton import _decode_stream_flags, decode_slots_int8_kernel
 
 from . import (
+    _int8_gemv_gluon,
     _int8_triton,
     _ops,
     _policy,
@@ -390,7 +391,7 @@ def _compile_int8_prefill(
     return compiled
 
 
-def _compile_nvidia_int8_dp4a_gemv(
+def _compile_int8_gemv(
     cfg: _CompileConfig,
     *,
     regime: str,
@@ -398,56 +399,41 @@ def _compile_nvidia_int8_dp4a_gemv(
     chunk_rows: int,
     include_utilities: bool,
 ) -> dict[str, triton.compiler.CompiledKernel]:
-    from ._nvidia import int8_gemv as _nvidia_int8_gemv  # noqa: PLC0415
-    from ._nvidia import policy as _nvidia_policy  # noqa: PLC0415
-
-    expected_slots = (
-        min(cfg.num_slots, cfg.active_slots_hint) if cfg.active_slots_hint > 0 else cfg.num_slots
-    )
-    up_dp4a = _nvidia_policy.select_nvidia_int8_gemv_schedule(
+    gemv_pair = _policy.select_raw_int8_gemv_pair(
         cfg.accel,
         regime=regime,
         rows=rows,
         chunk_rows=chunk_rows,
         top_k=cfg.top_k,
-        expected_slots=expected_slots,
+        num_slots=cfg.num_slots,
+        active_slots_hint=cfg.active_slots_hint,
         logical_dtype=cfg.logical_dtype,
-        out_features=cfg.gate_up_out,
-        in_features=cfg.hidden_size,
+        hidden_size=cfg.hidden_size,
+        intermediate_size=cfg.intermediate_size,
+        gate_up_out=cfg.gate_up_out,
     )
-    dn_dp4a = _nvidia_policy.select_nvidia_int8_gemv_schedule(
-        cfg.accel,
-        regime=regime,
-        rows=rows,
-        chunk_rows=chunk_rows,
-        top_k=cfg.top_k,
-        expected_slots=expected_slots,
-        logical_dtype=cfg.logical_dtype,
-        out_features=cfg.hidden_size,
-        in_features=cfg.intermediate_size,
-    )
-    if up_dp4a is None or dn_dp4a is None:
+    if gemv_pair is None:
         return {}
+    up_sched, dn_sched = gemv_pair
     batched = regime != "m1"
     num_pairs = chunk_rows * cfg.top_k
     compiled: dict[str, triton.compiler.CompiledKernel] = {
-        "int8_dp4a_gemv_up": _nvidia_int8_gemv.compile_nvidia_int8_gemv(
+        "int8_gemv_up": _int8_gemv_gluon.compile_int8_gemv(
             cfg.target,
-            schedule=up_dp4a,
+            schedule=up_sched,
             in_features=cfg.hidden_size,
             logical_dtype=cfg.logical_dtype,
             has_slot_map=cfg.has_slot_map,
             batched=batched,
             per_expert_input=False,
             is_splitk=cfg.is_splitk,
-            split_k=cfg.split_k,
             compile_fn=cfg.compile_fn,
         ),
     }
     if (not batched) and (not cfg.is_splitk):
-        compiled["int8_dp4a_gemv_down_fused"] = _nvidia_int8_gemv.compile_nvidia_int8_down_fused(
+        compiled["int8_gemv_down_fused"] = _int8_gemv_gluon.compile_int8_down_fused(
             cfg.target,
-            schedule=dn_dp4a,
+            schedule=dn_sched,
             in_features=cfg.intermediate_size,
             logical_dtype=cfg.logical_dtype,
             has_slot_map=cfg.has_slot_map,
@@ -455,25 +441,24 @@ def _compile_nvidia_int8_dp4a_gemv(
             compile_fn=cfg.compile_fn,
         )
     else:
-        compiled["int8_dp4a_gemv_down"] = _nvidia_int8_gemv.compile_nvidia_int8_gemv(
+        compiled["int8_gemv_down"] = _int8_gemv_gluon.compile_int8_gemv(
             cfg.target,
-            schedule=dn_dp4a,
+            schedule=dn_sched,
             in_features=cfg.intermediate_size,
             logical_dtype=cfg.logical_dtype,
             has_slot_map=cfg.has_slot_map,
             batched=batched,
             per_expert_input=True,
             is_splitk=True,
-            split_k=cfg.split_k,
             compile_fn=cfg.compile_fn,
         )
-    if batched and (include_utilities or up_dp4a.block_m != _schedule.BATCH_BLOCK_M):
-        compiled["int8_dp4a_bucket"] = _compile_kernel(
+    if batched and (include_utilities or up_sched.block_m != _schedule.BATCH_BLOCK_M):
+        compiled["int8_gemv_bucket"] = _compile_kernel(
             cfg,
             _routing_triton.moe_bucket_tokens_kernel,
             constexprs={
                 "block_p": triton.next_power_of_2(max(16, num_pairs)),
-                "block_m": up_dp4a.block_m,
+                "block_m": up_sched.block_m,
                 "has_slot_map": cfg.has_slot_map,
             },
             overrides={"expert_to_slot_ptr": _opt_ptr(cfg.has_slot_map, "*i64")},
@@ -482,14 +467,14 @@ def _compile_nvidia_int8_dp4a_gemv(
         compiled.update(
             _compile_int8_activate_quant(
                 cfg,
-                key="int8_dp4a_activate_quant",
+                key="int8_gemv_activate_quant",
                 num_pairs=num_pairs,
                 use_compact_map=False,
             )
         )
-        compiled["int8_dp4a_weighted_reduce"] = _compile_reduce(cfg, weighted=True, is_int8=True)
+        compiled["int8_gemv_weighted_reduce"] = _compile_reduce(cfg, weighted=True, is_int8=True)
         if cfg.is_splitk:
-            compiled["int8_dp4a_reduce"] = _compile_reduce(cfg, weighted=False, is_int8=True)
+            compiled["int8_gemv_reduce"] = _compile_reduce(cfg, weighted=False, is_int8=True)
     return compiled
 
 
@@ -571,87 +556,15 @@ def _compile_int8_decode(
     if cfg.is_splitk:
         compiled["int8_reduce"] = _compile_reduce(cfg, weighted=False, is_int8=True)
     compiled["weighted_reduce"] = _compile_reduce(cfg, weighted=True, is_int8=True)
-    if cfg.accel.is_amd_hip:
-        from ._amd import int8_gemv as _amd_int8_gemv  # noqa: PLC0415
-        from ._amd import policy as _amd_policy  # noqa: PLC0415
-
-        up_dot4 = _amd_policy.select_rdna4_int8_gemv_schedule(
-            cfg.accel,
-            batched=batched,
+    compiled.update(
+        _compile_int8_gemv(
+            cfg,
+            regime="batched" if batched else "m1",
+            rows=cfg.rows,
             chunk_rows=rows,
-            logical_dtype=cfg.logical_dtype,
-            out_features=cfg.gate_up_out,
-            in_features=cfg.hidden_size,
-            is_down=False,
+            include_utilities=False,
         )
-        dn_dot4 = _amd_policy.select_rdna4_int8_gemv_schedule(
-            cfg.accel,
-            batched=batched,
-            chunk_rows=rows,
-            logical_dtype=cfg.logical_dtype,
-            out_features=cfg.hidden_size,
-            in_features=cfg.intermediate_size,
-            is_down=True,
-        )
-        if up_dot4 is not None and dn_dot4 is not None:
-            compiled["int8_dot4_gemv_up"] = _amd_int8_gemv.compile_rdna4_int8_gemv(
-                cfg.target,
-                schedule=up_dot4,
-                in_features=cfg.hidden_size,
-                logical_dtype=cfg.logical_dtype,
-                has_slot_map=cfg.has_slot_map,
-                batched=batched,
-                per_expert_input=False,
-                is_splitk=cfg.is_splitk,
-                split_k=cfg.split_k,
-                compile_fn=cfg.compile_fn,
-            )
-            if (not batched) and (not cfg.is_splitk):
-                compiled["int8_dot4_gemv_down_fused"] = (
-                    _amd_int8_gemv.compile_rdna4_int8_down_fused(
-                        cfg.target,
-                        schedule=dn_dot4,
-                        in_features=cfg.intermediate_size,
-                        logical_dtype=cfg.logical_dtype,
-                        has_slot_map=cfg.has_slot_map,
-                        accumulate=cfg.accumulate,
-                        compile_fn=cfg.compile_fn,
-                    )
-                )
-            else:
-                compiled["int8_dot4_gemv_down"] = _amd_int8_gemv.compile_rdna4_int8_gemv(
-                    cfg.target,
-                    schedule=dn_dot4,
-                    in_features=cfg.intermediate_size,
-                    logical_dtype=cfg.logical_dtype,
-                    has_slot_map=cfg.has_slot_map,
-                    batched=batched,
-                    per_expert_input=True,
-                    is_splitk=True,
-                    split_k=cfg.split_k,
-                    compile_fn=cfg.compile_fn,
-                )
-            if batched and up_dot4.block_m != _schedule.BATCH_BLOCK_M:
-                compiled["int8_dot4_bucket"] = _compile_kernel(
-                    cfg,
-                    _routing_triton.moe_bucket_tokens_kernel,
-                    constexprs={
-                        "block_p": triton.next_power_of_2(max(16, num_pairs)),
-                        "block_m": up_dot4.block_m,
-                        "has_slot_map": cfg.has_slot_map,
-                    },
-                    overrides={"expert_to_slot_ptr": _opt_ptr(cfg.has_slot_map, "*i64")},
-                )
-    elif cfg.accel.is_nvidia_cuda:
-        compiled.update(
-            _compile_nvidia_int8_dp4a_gemv(
-                cfg,
-                regime="batched" if batched else "m1",
-                rows=cfg.rows,
-                chunk_rows=rows,
-                include_utilities=False,
-            )
-        )
+    )
     return compiled
 
 
@@ -966,16 +879,15 @@ def _dispatch_compile(cfg: _CompileConfig) -> dict[str, triton.compiler.Compiled
     regime, chunk_rows = _schedule.select_moe_execution_regime(cfg.rows, cfg.top_k, bytes_per_pair)
     if regime == "prefill":
         compiled = _compile_int8_prefill(cfg, chunk_rows)
-        if cfg.accel.is_nvidia_cuda:
-            compiled.update(
-                _compile_nvidia_int8_dp4a_gemv(
-                    cfg,
-                    regime="prefill",
-                    rows=cfg.rows,
-                    chunk_rows=chunk_rows,
-                    include_utilities=True,
-                )
+        compiled.update(
+            _compile_int8_gemv(
+                cfg,
+                regime="prefill",
+                rows=cfg.rows,
+                chunk_rows=chunk_rows,
+                include_utilities=True,
             )
+        )
         return compiled
     batched = regime == "batched"
     num_pairs = chunk_rows * cfg.top_k

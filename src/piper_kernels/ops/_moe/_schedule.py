@@ -91,6 +91,15 @@ class Int8LaunchSchedule:
 
 
 @dataclass(frozen=True, slots=True)
+class Int8GemvSchedule:
+    """Resolved zero-SMEM Gluon warp32/wave32 ConvRot INT8 MoE GEMV configuration."""
+
+    block_m: int
+    warps_n: int
+    rows_per_warp: int = 1
+
+
+@dataclass(frozen=True, slots=True)
 class Int8PrefillSchedule:
     """ConvRot INT8 MoE grouped prefill GEMM schedule."""
 
