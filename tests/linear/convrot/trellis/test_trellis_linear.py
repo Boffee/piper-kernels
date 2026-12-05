@@ -980,7 +980,7 @@ def _compile_and_assert_zero_spills(
             assert int(priv.group(1)) == 0, f"{target.arch} {name} used private memory"
             if name == "decode":
                 is_rdna4 = target.arch in ("gfx1200", "gfx1201")
-                assert ("v_sad_u8" in amdgcn) == is_rdna4
+                assert ("v_dot4_i32_i8" in amdgcn) == is_rdna4
                 assert "v_mul_u32_u24" in amdgcn
         else:
             assert asm["ptx"]
@@ -1102,7 +1102,8 @@ def test_trellis_sm120_regimes_compile_without_spills(
     )
     assert expected_key in kernels
     ptx = kernels[expected_key].asm["ptx"]
-    assert "dp4a.s32.u32" in ptx
+    assert "dp4a.s32.s32" in ptx
+    assert "dp4a.s32.u32" not in ptx
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="HIP compiler is Linux-only")
@@ -1152,7 +1153,8 @@ def test_trellis_rdna4_regimes_compile_without_spills(
     )
     assert expected_key in kernels
     amdgcn = kernels[expected_key].asm["amdgcn"]
-    assert ("v_sad_u8" if expected_key == "decode" else "v_dot4_u32_u8") in amdgcn
+    assert "v_dot4_i32_i8" in amdgcn
+    assert "v_dot4_u32_u8" not in amdgcn
     assert "v_mul_u32_u24" in amdgcn
     lds = re.search(r"\.group_segment_fixed_size:\s*(\d+)", amdgcn)
     assert lds is not None
@@ -1218,8 +1220,8 @@ def test_trellis_rdna4_gluon_w8a8_compiles_without_spills(
     assert int(sgpr_spill.group(1)) == 0, f"{arch} gluon_w8a8 spilled {sgpr_spill.group(1)} SGPRs"
     assert "v_wmma_i32_16x16x16_iu8" in amdgcn
     assert "v_mul_u32_u24" in amdgcn
-    assert "v_dot4_u32_u8" in amdgcn
-    assert "v_mul_i32_i24" in amdgcn
+    assert "v_dot4_i32_i8" in amdgcn
+    assert "v_dot4_u32_u8" not in amdgcn
     assert "v_perm_b32" in amdgcn
     assert "v_alignbit_b32" in amdgcn
     assert "v_rndne_f32" not in amdgcn
@@ -1291,11 +1293,11 @@ def test_trellis_rdna4_gluon_w8a8_splitk_and_highcta_compile_without_spills(
     for instr in (
         "v_wmma_i32_16x16x16_iu8",
         "v_mul_u32_u24",
-        "v_dot4_u32_u8",
-        "v_mul_i32_i24",
+        "v_dot4_i32_i8",
         "v_alignbit_b32",
     ):
         assert instr in gluon_asm
+    assert "v_dot4_u32_u8" not in gluon_asm
     assert "v_rndne_f32" not in gluon_asm
     if rocm_fences_only_lds():
         assert "global_inv" not in gluon_asm
@@ -1445,7 +1447,8 @@ def test_trellis_sm12x_gluon_w8a8_compiles_without_spills(
     ptx = kernels["gluon_w8a8"].asm["ptx"]
     assert "mma.sync.aligned" in ptx
     assert "shfl.sync.idx.b32" in ptx
-    assert "dp4a.s32.u32" in ptx
+    assert "dp4a.s32.s32" in ptx
+    assert "dp4a.s32.u32" not in ptx
     assert "prmt.b32" in ptx
     assert "cvt.rni.s32.f32" not in ptx
     assert "shf.r.wrap.b32" in ptx
@@ -1566,7 +1569,7 @@ def test_trellis_sm12x_w8a8_gemv_compiles_without_spills(
     assert "bar.sync" not in ptx
     assert "shfl.sync.idx.b32" in ptx
     assert "dp4a.s32.s32" in ptx
-    assert "dp4a.s32.u32" in ptx
+    assert "dp4a.s32.u32" not in ptx
     assert "prmt.b32" in ptx
     assert "cvt.rni.s32.f32" not in ptx
     assert "shf.r.wrap.b32" in ptx
@@ -1637,9 +1640,9 @@ def test_trellis_rdna4_int8_gemv_compiles_without_spills(
     assert lds is not None
     assert int(lds.group(1)) == 0
     assert "v_dot4_i32_i8" in amdgcn
+    assert "v_dot4_u32_u8" not in amdgcn
     assert "ds_bpermute_b32" in amdgcn
     assert "v_mul_u32_u24" in amdgcn
-    assert "v_dot4_u32_u8" in amdgcn
     assert "v_perm_b32" in amdgcn
     assert "v_rndne_f32" not in amdgcn
 

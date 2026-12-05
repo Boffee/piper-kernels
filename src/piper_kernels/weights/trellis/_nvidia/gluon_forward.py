@@ -4,7 +4,7 @@ One Gluon launch executes all ``T`` V=2 steps for a batch, packing two rows per 
 word (``half2``) in registers, shared memory, and L2 workspace. Weights are pre-normalized
 once by the caller as ``(w / p2) * FP16_SCALE`` with shape ``[N, T, 2]``, and
 ``scale_codes`` holds the 6-bit integer block scale ``m_b = code & 63`` (``[N]``). Every
-step decodes each state via the chained 24-bit 1MAD hash and exact ``Fix8+Rnd`` integer
+step decodes each state via the parallel 24-bit 1MAD hash and exact ``Fix8+Rnd`` integer
 scaling ``q_i = (n_i * m_b + 128) >> 8`` into native ``half2`` values and evaluates
 ``(w0 - q0)^2 + (w1 - q1)^2`` without host-managed step loops.
 
@@ -49,8 +49,6 @@ from .._layout import (
     BLOCK_SCALE_MASK,
     BLOCK_SCALE_ROUND,
     BLOCK_SCALE_SHIFT,
-    CODE_OFFSET,
-    LCG_INCREMENT,
     LCG_MULTIPLIER,
     LCG_MULTIPLIER_2,
     VECTOR_DIM,
@@ -58,10 +56,8 @@ from .._layout import (
 
 if (
     VECTOR_DIM != 2
-    or LCG_INCREMENT != 0
     or LCG_MULTIPLIER != 0x009E3779
-    or LCG_MULTIPLIER_2 != 0x006B43A9
-    or CODE_OFFSET != 510
+    or LCG_MULTIPLIER_2 != 0x00DA9423
     or BLOCK_SCALE_MASK != 63
     or BLOCK_SCALE_ROUND != 128
     or BLOCK_SCALE_SHIFT != 8
@@ -154,22 +150,21 @@ def _bp_bytes(step_bits: int) -> int:
 
 @gluon.constexpr_function
 def _decode_v2_h2_asm() -> str:
-    """Chained 24-bit 1MAD + fused Fix8+Rnd ``dp4a`` + ``0x5000`` ``prmt`` FP16x2 decode.
+    """Parallel 24-bit 1MAD + fused Fix8+Rnd ``dp4a`` + ``0x5000`` ``prmt`` FP16x2 decode.
 
-    ``$3`` is ``mb_x4 = mb * 0x01010101`` and ``$4`` is ``32896 - 510 * mb`` so
-    ``u = dp4a(mb_x4, h, $4)`` places ``q + 128`` in unsigned byte 1 (``u >> 8 in [2, 254]``).
-    Combining byte 1 with ``0x5000`` (IEEE-754 FP16 ``32.0``, ULP ``= 0.03125 = FP16_SCALE``)
-    yields exact ``36.0 + q * FP16_SCALE`` duplicated in ``half2``, and adding ``-36.0``
-    (``0xD080D080``) produces the bit-exact ``q * FP16_SCALE`` pair without ``I2F``/``F2FP``.
+    ``$3`` is ``mb_x4 = mb * 0x01010101`` so ``u = dp4a.s32.s32(mb_x4, h, 32896)`` places
+    ``q + 128`` in unsigned byte 1 (``u >> 8 in [2, 253]``). Combining byte 1 with ``0x5000``
+    (IEEE-754 FP16 ``32.0``, ULP ``= 0.03125 = FP16_SCALE``) yields exact
+    ``36.0 + q * FP16_SCALE`` duplicated in ``half2``, and adding ``-36.0`` (``0xD080D080``)
+    produces the bit-exact ``q * FP16_SCALE`` pair without ``I2F``/``F2FP``.
     """
     return (
         "{ .reg .u32 h0, h1, u0, u1; .reg .b32 r0, r1, neg36; "
         "mov.b32 neg36, 0xD080D080; "
         "mul.lo.u32 h0, $2, 0x009e3779; "
-        "and.b32 h1, h0, 0xffffff; "
-        "mul.lo.u32 h1, h1, 0x006b43a9; "
-        "dp4a.s32.u32 u0, $3, h0, $4; "
-        "dp4a.s32.u32 u1, $3, h1, $4; "
+        "mul.lo.u32 h1, $2, 0x00da9423; "
+        "dp4a.s32.s32 u0, $3, h0, 32896; "
+        "dp4a.s32.s32 u1, $3, h1, 32896; "
         "prmt.b32 r0, u0, 0x00005000, 0x5151; "
         "prmt.b32 r1, u1, 0x00005000, 0x5151; "
         "add.rn.f16x2 $0, r0, neg36; "
@@ -405,11 +400,11 @@ def _load_l2_pairs(p_ptr, PAIRS: gl.constexpr):
 
 
 @gluon.jit
-def _decode_v2_h2(state, mb_x4, bias_mb):
+def _decode_v2_h2(state, mb_x4):
     return gl.inline_asm_elementwise(
         _decode_v2_h2_asm(),
-        "=r,=r,r,r,r",
-        [state, mb_x4, bias_mb],
+        "=r,=r,r,r",
+        [state, mb_x4],
         dtype=(gl.uint32, gl.uint32),
         is_pure=True,
         pack=1,
@@ -505,7 +500,7 @@ def _merge_h2_candidates(b0, b1, a0, a1, COST_ONLY: gl.constexpr):
 
 @gluon.jit
 def _step_pingpong_smem(
-    t, low_addr, high_addr, pair_idx, mb_x4, bias_mb, w0_pair_ptr, w1_pair_ptr,
+    t, low_addr, high_addr, pair_idx, mb_x4, w0_pair_ptr, w1_pair_ptr,
     bp_pair_ptr, num_pairs, write_bp_from,
     L: gl.constexpr, CAP: gl.constexpr, PAIRS: gl.constexpr, K: gl.constexpr,
     MIN_ONLY: gl.constexpr, BP_BYTES: gl.constexpr,
@@ -571,7 +566,7 @@ def _step_pingpong_smem(
                 prev_s = _load_smem_pairs(in_lo_addr, in_hi_addr, p_idx0, LOW_P, HIGH_P)
 
             for i in gl.static_range(CHUNK):
-                q0, q1 = _decode_v2_h2(s_base + (i << OUT_BITS), mb_x4, bias_mb)
+                q0, q1 = _decode_v2_h2(s_base + (i << OUT_BITS), mb_x4)
                 if SHIFT >= 3:
                     prevs = prev_s
                 else:
@@ -608,7 +603,7 @@ def _step_pingpong_smem(
 
 @gluon.jit
 def _step_pingpong_l2(
-    t, ws_cta, cta, mb_x4, bias_mb, w0_pair_ptr, w1_pair_ptr,
+    t, ws_cta, cta, mb_x4, w0_pair_ptr, w1_pair_ptr,
     bp_pair_ptr, num_pairs, write_bp_from,
     L: gl.constexpr, CAP: gl.constexpr, PAIRS: gl.constexpr, K: gl.constexpr,
     MIN_ONLY: gl.constexpr, BP_BYTES: gl.constexpr,
@@ -648,7 +643,7 @@ def _step_pingpong_l2(
             bests = ()
             args = ()
             for i in gl.static_range(CHUNK):
-                q0, q1 = _decode_v2_h2(s_base + (i << OUT_BITS), mb_x4, bias_mb)
+                q0, q1 = _decode_v2_h2(s_base + (i << OUT_BITS), mb_x4)
                 p_idx = (i << GROUP) | j_hi
                 prevs = _load_l2_pairs(in_ptr + p_idx.to(gl.int64) * PAIRS, PAIRS)
                 new_bests = ()
@@ -700,7 +695,7 @@ def _step_pingpong_l2(
                 a_base = (a_it * CHUNK).to(gl.uint32)
                 s_base = (a_base << OUT_BITS) | j.to(gl.uint32)
                 for i in gl.static_range(CHUNK):
-                    q0, q1 = _decode_v2_h2(s_base + (i << OUT_BITS), mb_x4, bias_mb)
+                    q0, q1 = _decode_v2_h2(s_base + (i << OUT_BITS), mb_x4)
                     p_idx = (((a_base + i).to(gl.int32)) << GROUP) | j_hi
                     prevs = _load_l2_pairs(in_ptr + p_idx.to(gl.int64) * PAIRS, PAIRS)
                     cand_a = a_base + i
@@ -931,10 +926,8 @@ def _forward_smem_kernel(
     low_addr = _shared_address(low)
     high_addr = _shared_address(high)
 
-    mb_i32 = gl.load(mb_cta_ptr + cta)
-    mb_u32 = mb_i32.to(gl.uint32)
+    mb_u32 = gl.load(mb_cta_ptr + cta).to(gl.uint32)
     mb_x4 = mb_u32 | (mb_u32 << 8) | (mb_u32 << 16) | (mb_u32 << 24)
-    bias_mb = (32896 - 510 * mb_i32).to(gl.int32)
     pair_idx = ()
     for p in gl.static_range(PAIRS):
         pair_idx = pair_idx + (cta * PAIRS + p,)
@@ -945,13 +938,13 @@ def _forward_smem_kernel(
     for t in range(length):
         if HAS_WARMUP and (t < write_bp_from):
             _step_pingpong_smem(
-                t, low_addr, high_addr, pair_idx, mb_x4, bias_mb,
+                t, low_addr, high_addr, pair_idx, mb_x4,
                 w0_pair_ptr, w1_pair_ptr, bp_pair_ptr, num_pairs, write_bp_from,
                 L, CAP, PAIRS, K, True, BP_BYTES,
             )  # fmt: skip
         else:
             _step_pingpong_smem(
-                t, low_addr, high_addr, pair_idx, mb_x4, bias_mb,
+                t, low_addr, high_addr, pair_idx, mb_x4,
                 w0_pair_ptr, w1_pair_ptr, bp_pair_ptr, num_pairs, write_bp_from,
                 L, CAP, PAIRS, K, COST_ONLY, BP_BYTES,
             )  # fmt: skip
@@ -994,10 +987,8 @@ def _forward_l2_kernel(
     zero_dyn = length & 0
     cta = pid
     while cta < total_ctas:
-        mb_i32 = gl.load(mb_cta_ptr + cta)
-        mb_u32 = mb_i32.to(gl.uint32)
+        mb_u32 = gl.load(mb_cta_ptr + cta).to(gl.uint32)
         mb_x4 = mb_u32 | (mb_u32 << 8) | (mb_u32 << 16) | (mb_u32 << 24)
-        bias_mb = (32896 - 510 * mb_i32).to(gl.int32)
 
         _init_l2(ws_cta, cta, start_pair_ptr, constrained, zero_dyn, THREADS, PAIRS, OUT_BITS)
         gl.barrier()
@@ -1005,13 +996,13 @@ def _forward_l2_kernel(
         for t in range(length):
             if HAS_WARMUP and (t < write_bp_from):
                 _step_pingpong_l2(
-                    t, ws_cta, cta, mb_x4, bias_mb,
+                    t, ws_cta, cta, mb_x4,
                     w0_pair_ptr, w1_pair_ptr, bp_pair_ptr, num_pairs, write_bp_from,
                     L, CAP, PAIRS, K, True, BP_BYTES,
                 )  # fmt: skip
             else:
                 _step_pingpong_l2(
-                    t, ws_cta, cta, mb_x4, bias_mb,
+                    t, ws_cta, cta, mb_x4,
                     w0_pair_ptr, w1_pair_ptr, bp_pair_ptr, num_pairs, write_bp_from,
                     L, CAP, PAIRS, K, COST_ONLY, BP_BYTES,
                 )  # fmt: skip

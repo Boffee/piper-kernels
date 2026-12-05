@@ -6,7 +6,7 @@ Two consecutive states (4 weights) span at most ``12 + 18 = 30 <= 32`` bits, so 
 single 2-word ``(w0, w1)`` circular load covers the entire 2.0..6.0 bpw range with
 no third-word path. Each decoded numerator pair ``(n0, n1)`` scales via exact
 fixed-point integer arithmetic ``q = (n * (block_scale & 63) + 128) >> 8`` in
-``[-126, 126]``.
+``[-126, 125]``.
 """
 
 # Triton's JIT launcher and constexpr arguments are not fully represented by its
@@ -23,27 +23,21 @@ import triton.language as tl
 from piper_kernels._triton.runtime import device_context
 from piper_kernels._triton.targets import GFX120X_ARCHITECTURES, AcceleratorTarget
 
-from ._amd.isa import (
-    pack_4_fixedpt_int8_u32,
-    packed32_u24_sad_2states_4_numerators_i32,
-    u24_sad_lcg_numerator_pair_i32,
-)
+from ._amd.isa import packed32_u24_dot4_2states_4w_int8
 from ._layout import (
     BLOCK_SCALE_MASK,
     BLOCK_SCALE_ROUND,
     BLOCK_SCALE_SHIFT,
-    CODE_OFFSET,
     LCG_MULTIPLIER,
     LCG_MULTIPLIER_2,
     STATE_MASK,
 )
-from ._nvidia.isa import dp4a_lcg_numerator_i32, packed32_dp4a_2states_4_numerators_i32
+from ._nvidia.isa import dp4a_lcg_numerator_i32, packed32_dp4a_2states_4w_int8
 
 _BLOCKS_PER_PROGRAM = 4
 _DEFAULT_DECODE_WARPS = 2
 _LCG_MULTIPLIER = tl.constexpr(LCG_MULTIPLIER)
 _LCG_MULTIPLIER_2 = tl.constexpr(LCG_MULTIPLIER_2)
-_CODE_OFFSET = tl.constexpr(CODE_OFFSET)
 _STATE_MASK = tl.constexpr(STATE_MASK)
 _BLOCK_SCALE_MASK = tl.constexpr(BLOCK_SCALE_MASK)
 _BLOCK_SCALE_ROUND = tl.constexpr(BLOCK_SCALE_ROUND)
@@ -54,21 +48,21 @@ _BLOCK_SCALE_SHIFT = tl.constexpr(BLOCK_SCALE_SHIFT)
 def _decode_lcg_numerator_pair_i32(
     states,
     use_dp4a: tl.constexpr,
-    use_sad_u8: tl.constexpr = False,
 ):
-    """Compute signed chained-24-bit LCG byte-sum numerator pair ``(n0, n1)`` from 18-bit states."""
-    if use_sad_u8:
-        return u24_sad_lcg_numerator_pair_i32(states)
+    """Compute parallel 24-bit LCG signed-byte-sum numerators ``(n0, n1)`` from 18-bit states."""
     h0 = states * _LCG_MULTIPLIER
-    h1 = (h0 & 0xFFFFFF) * _LCG_MULTIPLIER_2
+    h1 = states * _LCG_MULTIPLIER_2
     if use_dp4a:
         return dp4a_lcg_numerator_i32(h0), dp4a_lcg_numerator_i32(h1)
-    n0 = ((h0 & 255) + ((h0 >> 8) & 255) + ((h0 >> 16) & 255) + (h0 >> 24)).to(
+    sign_flip = tl.full((), 0x80808080, tl.uint32)
+    h0_s = h0.to(tl.uint32) ^ sign_flip
+    h1_s = h1.to(tl.uint32) ^ sign_flip
+    n0 = ((h0_s & 255) + ((h0_s >> 8) & 255) + ((h0_s >> 16) & 255) + ((h0_s >> 24) & 255)).to(
         tl.int32
-    ) - _CODE_OFFSET
-    n1 = ((h1 & 255) + ((h1 >> 8) & 255) + ((h1 >> 16) & 255) + (h1 >> 24)).to(
+    ) - 512
+    n1 = ((h1_s & 255) + ((h1_s >> 8) & 255) + ((h1_s >> 16) & 255) + ((h1_s >> 24) & 255)).to(
         tl.int32
-    ) - _CODE_OFFSET
+    ) - 512
     return n0, n1
 
 
@@ -101,26 +95,33 @@ def _decode_words_2(
 
 
 @triton.jit
-def _decode_nums_from_words(
+def _decode_4w_packed_u32(
     w0,
     w1,
     rel0,
     d1,
+    mb,
     use_dp4a: tl.constexpr,
-    use_sad_u8: tl.constexpr = False,
+    use_rdna4_dot4: tl.constexpr = False,
 ):
-    """Extract 2 consecutive 18-bit LE states from ``(w0, w1)`` and return 4 int32 numerators."""
-    if use_sad_u8:
-        return packed32_u24_sad_2states_4_numerators_i32(w0, w1, rel0, d1)
+    """Extract 2 consecutive 18-bit LE states from ``(w0, w1)`` and pack 4 Fix8+Rnd INT8 weights."""
+    if use_rdna4_dot4:
+        mb_x4 = (mb * 0x01010101).to(tl.uint32)
+        return packed32_u24_dot4_2states_4w_int8(w0, w1, rel0, d1, mb_x4)
     if use_dp4a:
-        return packed32_dp4a_2states_4_numerators_i32(w0, w1, rel0, d1)
+        mb_x4 = (mb * 0x01010101).to(tl.uint32)
+        return packed32_dp4a_2states_4w_int8(w0, w1, rel0, d1, mb_x4)
     bits64 = (w1.to(tl.uint64) << 32) | w0.to(tl.uint64)
     win = (bits64 >> rel0.to(tl.uint64)).to(tl.uint32)
     st0 = win & _STATE_MASK
     st1 = (win >> d1.to(tl.uint32)) & _STATE_MASK
-    n0, n1 = _decode_lcg_numerator_pair_i32(st0, use_dp4a=False, use_sad_u8=False)
-    n2, n3 = _decode_lcg_numerator_pair_i32(st1, use_dp4a=False, use_sad_u8=False)
-    return n0, n1, n2, n3
+    n0, n1 = _decode_lcg_numerator_pair_i32(st0, use_dp4a=False)
+    n2, n3 = _decode_lcg_numerator_pair_i32(st1, use_dp4a=False)
+    q0 = ((n0 * mb + _BLOCK_SCALE_ROUND) >> _BLOCK_SCALE_SHIFT).to(tl.uint32) & 0xFF
+    q1 = ((n1 * mb + _BLOCK_SCALE_ROUND) >> _BLOCK_SCALE_SHIFT).to(tl.uint32) & 0xFF
+    q2 = ((n2 * mb + _BLOCK_SCALE_ROUND) >> _BLOCK_SCALE_SHIFT).to(tl.uint32) & 0xFF
+    q3 = ((n3 * mb + _BLOCK_SCALE_ROUND) >> _BLOCK_SCALE_SHIFT).to(tl.uint32) & 0xFF
+    return q0 | (q1 << 8) | (q2 << 16) | (q3 << 24)
 
 
 @triton.jit
@@ -189,37 +190,20 @@ def _store_decoded_group(
     first_weight,
     block_mask,
     group_valid,
-    n0,
-    n1,
-    n2,
-    n3,
-    mb,
+    packed,
     tile_steps: tl.constexpr,
     q_u32_aligned: tl.constexpr,
-    use_sad_u8: tl.constexpr = False,
 ):
-    """Apply fixed-point ``(n * m_b + 128) >> 8`` and store 4 INT8 weights."""
+    """Store one packed 4xINT8 ``uint32`` word (aligned ``u32`` or byte-wise fallback)."""
     if q_u32_aligned:
-        if use_sad_u8:
-            packed = pack_4_fixedpt_int8_u32(n0, n1, n2, n3, mb)
-        else:
-            q0 = ((n0 * mb + _BLOCK_SCALE_ROUND) >> _BLOCK_SCALE_SHIFT).to(tl.uint32) & 0xFF
-            q1 = ((n1 * mb + _BLOCK_SCALE_ROUND) >> _BLOCK_SCALE_SHIFT).to(tl.uint32) & 0xFF
-            q2 = ((n2 * mb + _BLOCK_SCALE_ROUND) >> _BLOCK_SCALE_SHIFT).to(tl.uint32) & 0xFF
-            q3 = ((n3 * mb + _BLOCK_SCALE_ROUND) >> _BLOCK_SCALE_SHIFT).to(tl.uint32) & 0xFF
-            packed = q0 | (q1 << 8) | (q2 << 16) | (q3 << 24)
         q_u32_ptr = out_ptr.to(tl.pointer_type(tl.uint32))
         dst_u32 = blocks.to(tl.int64)[:, None] * (tile_steps // 4) + g[None, :]
         tl.store(q_u32_ptr + dst_u32, packed, mask=group_valid)
     else:
-        o0 = ((n0 * mb + _BLOCK_SCALE_ROUND) >> _BLOCK_SCALE_SHIFT).to(tl.int8)
-        o1 = ((n1 * mb + _BLOCK_SCALE_ROUND) >> _BLOCK_SCALE_SHIFT).to(tl.int8)
-        o2 = ((n2 * mb + _BLOCK_SCALE_ROUND) >> _BLOCK_SCALE_SHIFT).to(tl.int8)
-        o3 = ((n3 * mb + _BLOCK_SCALE_ROUND) >> _BLOCK_SCALE_SHIFT).to(tl.int8)
         dst_base = blocks.to(tl.int64)[:, None] * tile_steps
         m_base = block_mask[:, None]
         for k in tl.static_range(4):  # pyright: ignore[reportGeneralTypeIssues]
-            val = o0 if k == 0 else (o1 if k == 1 else (o2 if k == 2 else o3))
+            val = (packed >> (8 * k)).to(tl.int8)
             tl.store(out_ptr + dst_base + (first_weight + k)[None, :], val, mask=m_base)
 
 
@@ -243,7 +227,7 @@ def _decode_blocks_le(
     has_slot_offsets: tl.constexpr,
     use_dp4a: tl.constexpr,
     q_u32_aligned: tl.constexpr,
-    use_sad_u8: tl.constexpr = False,
+    use_rdna4_dot4: tl.constexpr = False,
     row_indices_ptr=None,
     has_row_indices: tl.constexpr = False,
 ):
@@ -290,11 +274,11 @@ def _decode_blocks_le(
         limit_bytes >> 2,
         valid_base[:, None],
     )
-    n0, n1, n2, n3 = _decode_nums_from_words(
-        w0, w1, rel0, eff_step_bits, use_dp4a=use_dp4a, use_sad_u8=use_sad_u8
-    )
     sc = tl.load(block_scales + blocks.to(tl.int64), mask=block_mask, other=0)
     mb = (sc & _BLOCK_SCALE_MASK).to(tl.int32)[:, None]
+    packed = _decode_4w_packed_u32(
+        w0, w1, rel0, eff_step_bits, mb, use_dp4a=use_dp4a, use_rdna4_dot4=use_rdna4_dot4
+    )
     _store_decoded_group(
         out_ptr,
         blocks,
@@ -302,14 +286,9 @@ def _decode_blocks_le(
         first_weight,
         block_mask,
         block_mask[:, None],
-        n0,
-        n1,
-        n2,
-        n3,
-        mb,
+        packed,
         tile_steps,
         q_u32_aligned,
-        use_sad_u8=use_sad_u8,
     )
 
 
@@ -334,7 +313,7 @@ def decode_int8_kernel(
     tile_blocks: tl.constexpr,
     use_dp4a: tl.constexpr,
     q_u32_aligned: tl.constexpr,
-    use_sad_u8: tl.constexpr = False,
+    use_rdna4_dot4: tl.constexpr = False,
     row_indices=None,
     has_row_indices: tl.constexpr = False,
 ):
@@ -358,7 +337,7 @@ def decode_int8_kernel(
         has_slot_offsets=False,
         use_dp4a=use_dp4a,
         q_u32_aligned=q_u32_aligned,
-        use_sad_u8=use_sad_u8,
+        use_rdna4_dot4=use_rdna4_dot4,
         row_indices_ptr=row_indices,
         has_row_indices=has_row_indices,
     )
@@ -392,7 +371,7 @@ def decode_slots_int8_kernel(
     filter_active: tl.constexpr,
     use_dp4a: tl.constexpr,
     q_u32_aligned: tl.constexpr,
-    use_sad_u8: tl.constexpr = False,
+    use_rdna4_dot4: tl.constexpr = False,
 ):
     """Unified LE decode of MoE slot-major 1-D variable-row Trellis v4 blocks into INT8."""
     _decode_blocks_le(
@@ -414,12 +393,12 @@ def decode_slots_int8_kernel(
         has_slot_offsets=True,
         use_dp4a=use_dp4a,
         q_u32_aligned=q_u32_aligned,
-        use_sad_u8=use_sad_u8,
+        use_rdna4_dot4=use_rdna4_dot4,
     )
 
 
 def _decode_stream_flags(target: AcceleratorTarget) -> tuple[bool, bool, int]:
-    """Return ``(use_dp4a, use_sad_u8, num_warps)``."""
+    """Return ``(use_dp4a, use_rdna4_dot4, num_warps)``."""
     is_gfx120x = target.is_hip_architecture(*GFX120X_ARCHITECTURES)
     return (
         target.is_nvidia_cuda,
@@ -433,11 +412,11 @@ def _decode_launch_flags(
     out: torch.Tensor,
     block_size: int,
 ) -> tuple[bool, bool, bool, int]:
-    """Return ``(use_dp4a, use_sad_u8, q_u32_aligned, num_warps)``."""
+    """Return ``(use_dp4a, use_rdna4_dot4, q_u32_aligned, num_warps)``."""
     target = AcceleratorTarget.from_device(bitstreams.device)
-    use_dp4a, use_sad_u8, num_warps = _decode_stream_flags(target)
+    use_dp4a, use_rdna4_dot4, num_warps = _decode_stream_flags(target)
     q_u32_aligned = block_size % 4 == 0 and out.is_contiguous() and out.data_ptr() % 4 == 0
-    return use_dp4a, use_sad_u8, q_u32_aligned, num_warps
+    return use_dp4a, use_rdna4_dot4, q_u32_aligned, num_warps
 
 
 def decode_variable_rows_int8_out(
@@ -482,7 +461,7 @@ def decode_variable_rows_int8_out(
             "decode_variable_rows_int8_out requires contiguous 4-byte-aligned bitstreams"
         )
     grid = (triton.cdiv(num_blocks, _BLOCKS_PER_PROGRAM),)
-    use_dp4a, use_sad_u8, q_u32_aligned, num_warps = _decode_launch_flags(
+    use_dp4a, use_rdna4_dot4, q_u32_aligned, num_warps = _decode_launch_flags(
         bitstreams, qdata, block_size
     )
     row_indices_arg = None if row_indices is None else row_indices.to(torch.int64).contiguous()
@@ -500,7 +479,7 @@ def decode_variable_rows_int8_out(
             tile_blocks=_BLOCKS_PER_PROGRAM,
             use_dp4a=use_dp4a,
             q_u32_aligned=q_u32_aligned,
-            use_sad_u8=use_sad_u8,
+            use_rdna4_dot4=use_rdna4_dot4,
             row_indices=row_indices_arg,
             has_row_indices=row_indices_arg is not None,
             num_warps=num_warps,
@@ -529,7 +508,7 @@ def decode_slots_int8_out(
 
     if not bitstreams.is_contiguous() or bitstreams.data_ptr() % 4 != 0:
         raise ValueError("decode_slots_int8_out requires contiguous 4-byte-aligned bitstreams")
-    use_dp4a, use_sad_u8, q_u32_aligned, num_warps = _decode_launch_flags(
+    use_dp4a, use_rdna4_dot4, q_u32_aligned, num_warps = _decode_launch_flags(
         bitstreams, q_out, block_size
     )
 
@@ -552,7 +531,7 @@ def decode_slots_int8_out(
             filter_active=filter_active,
             use_dp4a=use_dp4a,
             q_u32_aligned=q_u32_aligned,
-            use_sad_u8=use_sad_u8,
+            use_rdna4_dot4=use_rdna4_dot4,
             num_warps=num_warps,
         )
 

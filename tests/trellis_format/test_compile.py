@@ -32,14 +32,14 @@ def _assert_decode_compiles_zero_spills(
         "row_start": "i32",
     }
     is_rdna4 = target.backend == "hip" and target.arch in ("gfx1200", "gfx1201")
-    use_sad_u8 = is_rdna4
+    use_rdna4_dot4 = is_rdna4
     num_warps = 1 if is_rdna4 else 2
     constexprs: dict[str, object] = {
         "tile_steps": tile_steps,
         "tile_blocks": 4,
         "use_dp4a": target.backend == "cuda",
         "q_u32_aligned": q_u32_aligned,
-        "use_sad_u8": use_sad_u8,
+        "use_rdna4_dot4": use_rdna4_dot4,
         "has_row_indices": has_row_indices,
     }
     if has_row_indices:
@@ -54,14 +54,13 @@ def _assert_decode_compiles_zero_spills(
         )
         assert compiled.asm["hsaco"]
         amdgcn = compiled.asm["amdgcn"]
-        assert ("v_sad_u8" in amdgcn) is use_sad_u8
+        assert ("v_dot4_i32_i8" in amdgcn) is use_rdna4_dot4
         assert "v_mul_u32_u24" in amdgcn
-        if use_sad_u8:
+        if use_rdna4_dot4:
             assert "v_alignbit_b32" in amdgcn
             assert "v_bfe_u32" in amdgcn
-            if q_u32_aligned:
-                assert "v_mad_i32_i24" in amdgcn
-                assert "v_perm_b32" in amdgcn
+            assert "v_perm_b32" in amdgcn
+            assert "v_mad_i32_i24" not in amdgcn
         vgpr_spills = re.search(r"\.vgpr_spill_count:\s*(\d+)", amdgcn)
         priv_size = re.search(r"\.private_segment_fixed_size:\s*(\d+)", amdgcn)
         assert vgpr_spills is not None
@@ -76,7 +75,9 @@ def _assert_decode_compiles_zero_spills(
     )
     ptx = compiled.asm["ptx"]
     assert ptx
-    assert "dp4a.s32.u32" in ptx
+    assert "dp4a.s32.s32" in ptx
+    assert "dp4a.s32.u32" not in ptx
+    assert "prmt.b32" in ptx
     assert "shf.r.clamp.b32" in ptx
     assert "bfe.u32" in ptx
     assert spills == 0

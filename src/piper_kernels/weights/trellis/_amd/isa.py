@@ -17,8 +17,6 @@ from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_option
 from .._layout import (
     BLOCK_SCALE_MASK,
     BLOCK_SCALE_ROUND,
-    CODE_OFFSET,
-    LCG_INCREMENT,
     LCG_MULTIPLIER,
     LCG_MULTIPLIER_2,
     STATE_BITS,
@@ -28,20 +26,17 @@ from .._layout import (
 if (
     VECTOR_DIM != 2
     or STATE_BITS != 18
-    or LCG_INCREMENT != 0
     or LCG_MULTIPLIER != 0x009E3779
-    or LCG_MULTIPLIER_2 != 0x006B43A9
-    or CODE_OFFSET != 510
+    or LCG_MULTIPLIER_2 != 0x00DA9423
     or BLOCK_SCALE_MASK != 63
     or BLOCK_SCALE_ROUND != 128
 ):
     raise AssertionError(
-        "AMD RDNA4 Trellis v4 ISA hardcodes V=2, L=18, A=0x009E3779, A2=0x006B43A9, "
-        "B=0, offset=510, scale_mask=63, round=128"
+        "AMD RDNA4 Trellis v4 ISA hardcodes V=2, L=18, A=0x009E3779, A2=0x00DA9423, "
+        "scale_mask=63, round=128"
     )
 
-_NEG_CODE_OFFSET = tl.constexpr(-CODE_OFFSET)
-_ROUND_TL = tl.constexpr(BLOCK_SCALE_ROUND)
+_ROUND_GL = gl.constexpr(BLOCK_SCALE_ROUND)
 
 
 def gluon_w8a8_compiler_options() -> dict[str, object]:
@@ -58,32 +53,14 @@ def gluon_w8a8_compiler_options() -> dict[str, object]:
 
 
 @triton.jit
-def u24_sad_lcg_numerator_pair_i32(state: tl.tensor) -> tuple[tl.tensor, tl.tensor]:
-    """Compute chained u24 LCG byte-sum numerator pair ``(n0, n1)`` for 18-bit ``state``."""
-    offset = tl.full(state.shape, _NEG_CODE_OFFSET, tl.int32)
-    return tl.inline_asm_elementwise(
-        asm=(
-            "v_mul_u32_u24 $0, 0x9e3779, $2;\n\t"
-            "v_mul_u32_u24 $1, 0x6b43a9, $0;\n\t"
-            "v_sad_u8 $0, $0, 0, $3;\n\t"
-            "v_sad_u8 $1, $1, 0, $3;"
-        ),
-        constraints="=&v,=&v,v,v",
-        args=[state.to(tl.uint32), offset],
-        dtype=(tl.int32, tl.int32),
-        is_pure=True,
-        pack=1,
-    )
-
-
-@triton.jit
-def packed32_u24_sad_2states_4_numerators_i32(
+def packed32_u24_dot4_2states_4w_int8(
     w0: tl.tensor,
     w1: tl.tensor,
     rel0: tl.tensor,
     d1: tl.tensor,
-) -> tuple[tl.tensor, tl.tensor, tl.tensor, tl.tensor]:
-    """Extract 2 consecutive 18-bit V=2 states from ``(w0, w1)`` and decode 4 numerators.
+    mb_x4: tl.tensor,
+) -> tl.tensor:
+    """Extract 2 consecutive 18-bit V=2 states from ``(w0, w1)`` and pack 4 Fix8+Rnd INT8 weights.
 
     Since ``d1 <= 12`` and ``STATE_BITS == 18``, ``d1 + 18 <= 30 <= 32`` holds across all
     rates (2..6 bpw) without a third word.
@@ -91,75 +68,27 @@ def packed32_u24_sad_2states_4_numerators_i32(
     zero_u = tl.zeros(w0.shape, dtype=tl.uint32)
     rel0_b = rel0.to(tl.uint32) + zero_u
     d1_b = d1.to(tl.uint32) + zero_u
-    offset = tl.full(w0.shape, _NEG_CODE_OFFSET, tl.int32)
-    return tl.inline_asm_elementwise(
+    mb_x4_b = mb_x4.to(tl.uint32) + zero_u
+    packed, _, _, _ = tl.inline_asm_elementwise(
         asm=(
             "v_alignbit_b32 $0, $5, $4, $6;\n\t"
             "v_bfe_u32 $2, $0, $7, 18;\n\t"
             "v_and_b32 $0, 0x3ffff, $0;\n\t"
+            "v_mul_u32_u24 $1, 0xda9423, $0;\n\t"
+            "v_mul_u32_u24 $3, 0xda9423, $2;\n\t"
             "v_mul_u32_u24 $0, 0x9e3779, $0;\n\t"
             "v_mul_u32_u24 $2, 0x9e3779, $2;\n\t"
-            "v_mul_u32_u24 $1, 0x6b43a9, $0;\n\t"
-            "v_mul_u32_u24 $3, 0x6b43a9, $2;\n\t"
-            "v_sad_u8 $0, $0, 0, $8;\n\t"
-            "v_sad_u8 $1, $1, 0, $8;\n\t"
-            "v_sad_u8 $2, $2, 0, $8;\n\t"
-            "v_sad_u8 $3, $3, 0, $8;"
+            "v_dot4_i32_i8 $0, $8, $0, 128;\n\t"
+            "v_dot4_i32_i8 $1, $8, $1, 128;\n\t"
+            "v_dot4_i32_i8 $2, $8, $2, 128;\n\t"
+            "v_dot4_i32_i8 $3, $8, $3, 128;\n\t"
+            "v_perm_b32 $0, $1, $0, 0x00000501;\n\t"
+            "v_perm_b32 $2, $3, $2, 0x00000501;\n\t"
+            "v_perm_b32 $0, $2, $0, 0x05040100;"
         ),
         constraints="=&v,=&v,=&v,=&v,v,v,v,v,v",
-        args=[w0.to(tl.uint32), w1.to(tl.uint32), rel0_b, d1_b, offset],
-        dtype=(tl.int32, tl.int32, tl.int32, tl.int32),
-        is_pure=True,
-        pack=1,
-    )
-
-
-@triton.jit
-def pack_4_fixedpt_int8_u32(n0, n1, n2, n3, mb_i32):
-    """Apply ``q = (n * m_b + 128) >> 8`` (``m_b in [0, 63]``) and pack 4xINT8 via byte-1 perm."""
-    zero_i = tl.zeros(n0.shape, dtype=tl.int32)
-    mb_v = mb_i32.to(tl.int32) + zero_i
-    rnd_v = tl.full(n0.shape, _ROUND_TL, tl.int32)
-    p0, p1, p2, p3 = tl.inline_asm_elementwise(
-        asm=(
-            "v_mad_i32_i24 $0, $4, $8, $9;\n\t"
-            "v_mad_i32_i24 $1, $5, $8, $9;\n\t"
-            "v_mad_i32_i24 $2, $6, $8, $9;\n\t"
-            "v_mad_i32_i24 $3, $7, $8, $9;"
-        ),
-        constraints="=&v,=&v,=&v,=&v,v,v,v,v,v,v",
-        args=[n0, n1, n2, n3, mb_v, rnd_v],
+        args=[w0.to(tl.uint32), w1.to(tl.uint32), rel0_b, d1_b, mb_x4_b],
         dtype=(tl.uint32, tl.uint32, tl.uint32, tl.uint32),
-        is_pure=True,
-        pack=1,
-    )
-    packed, _ = tl.inline_asm_elementwise(
-        asm=(
-            "v_perm_b32 $0, $3, $2, 0x00000501;\n\t"
-            "v_perm_b32 $1, $5, $4, 0x00000501;\n\t"
-            "v_perm_b32 $0, $1, $0, 0x05040100;"
-        ),
-        constraints="=&v,=&v,v,v,v,v",
-        args=[p0, p1, p2, p3],
-        dtype=(tl.uint32, tl.uint32),
-        is_pure=True,
-        pack=1,
-    )
-    return packed
-
-
-@gluon.jit
-def _gluon_pack_byte1_4w(p0, p1, p2, p3):
-    """Pack byte 1 of four signed ``n * m_b + 128`` values into one 4xINT8 ``uint32``."""
-    packed, _ = gl.inline_asm_elementwise(
-        asm=(
-            "v_perm_b32 $0, $3, $2, 0x00000501;\n\t"
-            "v_perm_b32 $1, $5, $4, 0x00000501;\n\t"
-            "v_perm_b32 $0, $1, $0, 0x05040100;"
-        ),
-        constraints="=&v,=&v,v,v,v,v",
-        args=[p0, p1, p2, p3],
-        dtype=(gl.uint32, gl.uint32),
         is_pure=True,
         pack=1,
     )
@@ -224,85 +153,85 @@ def gluon_unpack2_states_18(w0, w1, rel0, d1):
 
 
 @gluon.jit
-def _gluon_mb_to_dot4_params_vec(sc_u8):
-    """Map per-element block-scale byte (low 6 bits = ``m_b``) to ``(mb_x4, 128 - 510*m_b)``."""
+def _gluon_mb_x4_vec(sc_u8):
+    """Map per-element block-scale byte (low 6 bits = ``m_b``) to replicated ``mb_x4``."""
     return gl.inline_asm_elementwise(
-        asm=(
-            "v_and_b32 $0, 63, $2;\n\t"
-            "v_mul_i32_i24 $1, $0, -510;\n\t"
-            "v_perm_b32 $0, 0, $0, 0;\n\t"
-            "v_add_nc_u32 $1, 128, $1;"
-        ),
-        constraints="=&v,=&v,v",
+        asm=("v_and_b32 $0, 63, $1;\n\tv_perm_b32 $0, 0, $0, 0;"),
+        constraints="=&v,v",
         args=[sc_u8.to(gl.uint32)],
-        dtype=(gl.uint32, gl.int32),
+        dtype=gl.uint32,
         is_pure=True,
         pack=1,
     )
 
 
 @gluon.jit
-def gluon_decode_v2_4w_int8(s0, s1, mb_x4, bias):
+def gluon_decode_v2_4w_int8(s0, s1, mb_x4):
     """Decode 2 18-bit V=2 states into one packed 4xINT8 ``uint32`` via Fix8+Rnd."""
-    p0, p1, p2, p3 = gl.inline_asm_elementwise(
+    c128 = gl.full((), _ROUND_GL, gl.int32)
+    packed, _, _, _ = gl.inline_asm_elementwise(
         asm=(
             "v_mul_u32_u24 $0, 0x9e3779, $4;\n\t"
+            "v_mul_u32_u24 $1, 0xda9423, $4;\n\t"
             "v_mul_u32_u24 $2, 0x9e3779, $5;\n\t"
-            "v_mul_u32_u24 $1, 0x6b43a9, $0;\n\t"
-            "v_mul_u32_u24 $3, 0x6b43a9, $2;\n\t"
-            "v_dot4_u32_u8 $0, $6, $0, $7;\n\t"
-            "v_dot4_u32_u8 $1, $6, $1, $7;\n\t"
-            "v_dot4_u32_u8 $2, $6, $2, $7;\n\t"
-            "v_dot4_u32_u8 $3, $6, $3, $7;"
+            "v_mul_u32_u24 $3, 0xda9423, $5;\n\t"
+            "v_dot4_i32_i8 $0, $6, $0, $7;\n\t"
+            "v_dot4_i32_i8 $1, $6, $1, $7;\n\t"
+            "v_dot4_i32_i8 $2, $6, $2, $7;\n\t"
+            "v_dot4_i32_i8 $3, $6, $3, $7;\n\t"
+            "v_perm_b32 $0, $1, $0, 0x00000501;\n\t"
+            "v_perm_b32 $2, $3, $2, 0x00000501;\n\t"
+            "v_perm_b32 $0, $2, $0, 0x05040100;"
         ),
         constraints="=&v,=&v,=&v,=&v,v,v,s,s",
-        args=[s0, s1, mb_x4, bias],
+        args=[s0, s1, mb_x4, c128],
         dtype=(gl.uint32, gl.uint32, gl.uint32, gl.uint32),
         is_pure=True,
         pack=1,
     )
-    return _gluon_pack_byte1_4w(p0, p1, p2, p3)
+    return packed
 
 
 @gluon.jit
-def gluon_decode_v2_8w_int8(s0, s1, s2, s3, mb_x4, bias):
-    """Decode 4 18-bit V=2 states (interleaved h0->h1) into two packed 4xINT8 ``uint32`` words."""
-    h0a, h0b, h0c, h0d = gl.inline_asm_elementwise(
+def gluon_decode_v2_8w_int8(s0, s1, s2, s3, mb_x4):
+    """Decode 4 18-bit V=2 states (parallel h0/h1) into two packed 4xINT8 ``uint32`` words."""
+    c128 = gl.full((), _ROUND_GL, gl.int32)
+    h0a, h0b, h0c, h0d, h1a, h1b, h1c, h1d = gl.inline_asm_elementwise(
         asm=(
-            "v_mul_u32_u24 $0, 0x9e3779, $4;\n\t"
-            "v_mul_u32_u24 $1, 0x9e3779, $5;\n\t"
-            "v_mul_u32_u24 $2, 0x9e3779, $6;\n\t"
-            "v_mul_u32_u24 $3, 0x9e3779, $7;"
+            "v_mul_u32_u24 $4, 0xda9423, $8;\n\t"
+            "v_mul_u32_u24 $5, 0xda9423, $9;\n\t"
+            "v_mul_u32_u24 $6, 0xda9423, $10;\n\t"
+            "v_mul_u32_u24 $7, 0xda9423, $11;\n\t"
+            "v_mul_u32_u24 $0, 0x9e3779, $8;\n\t"
+            "v_mul_u32_u24 $1, 0x9e3779, $9;\n\t"
+            "v_mul_u32_u24 $2, 0x9e3779, $10;\n\t"
+            "v_mul_u32_u24 $3, 0x9e3779, $11;"
         ),
-        constraints="=&v,=&v,=&v,=&v,v,v,v,v",
+        constraints="=v,=v,=v,=v,=&v,=&v,=&v,=&v,0,1,2,3",
         args=[s0, s1, s2, s3],
-        dtype=(gl.uint32, gl.uint32, gl.uint32, gl.uint32),
-        is_pure=True,
-        pack=1,
-    )
-    h1a, h1b, h1c, h1d = gl.inline_asm_elementwise(
-        asm=(
-            "v_mul_u32_u24 $0, 0x6b43a9, $4;\n\t"
-            "v_mul_u32_u24 $1, 0x6b43a9, $5;\n\t"
-            "v_mul_u32_u24 $2, 0x6b43a9, $6;\n\t"
-            "v_mul_u32_u24 $3, 0x6b43a9, $7;"
+        dtype=(
+            gl.uint32,
+            gl.uint32,
+            gl.uint32,
+            gl.uint32,
+            gl.uint32,
+            gl.uint32,
+            gl.uint32,
+            gl.uint32,
         ),
-        constraints="=&v,=&v,=&v,=&v,v,v,v,v",
-        args=[h0a, h0b, h0c, h0d],
-        dtype=(gl.uint32, gl.uint32, gl.uint32, gl.uint32),
         is_pure=True,
         pack=1,
     )
     pa, pb, _, _, _, _, _, _ = gl.inline_asm_elementwise(
         asm=(
-            "v_dot4_u32_u8 $0, $16, $0, $17;\n\t"
-            "v_dot4_u32_u8 $1, $16, $1, $17;\n\t"
-            "v_dot4_u32_u8 $2, $16, $2, $17;\n\t"
-            "v_dot4_u32_u8 $3, $16, $3, $17;\n\t"
-            "v_dot4_u32_u8 $4, $16, $4, $17;\n\t"
-            "v_dot4_u32_u8 $5, $16, $5, $17;\n\t"
-            "v_dot4_u32_u8 $6, $16, $6, $17;\n\t"
-            "v_dot4_u32_u8 $7, $16, $7, $17;\n\t"
+            "v_dot4_i32_i8 $0, $16, $0, $17;\n\t"
+            "v_dot4_i32_i8 $1, $16, $1, $17;\n\t"
+            "v_dot4_i32_i8 $2, $16, $2, $17;\n\t"
+            "v_dot4_i32_i8 $3, $16, $3, $17;\n\t"
+            "v_dot4_i32_i8 $4, $16, $4, $17;\n\t"
+            "v_dot4_i32_i8 $5, $16, $5, $17;\n\t"
+            "v_dot4_i32_i8 $6, $16, $6, $17;\n\t"
+            "v_dot4_i32_i8 $7, $16, $7, $17;\n\t"
             "v_perm_b32 $0, $1, $0, 0x00000501;\n\t"
             "v_perm_b32 $2, $3, $2, 0x00000501;\n\t"
             "v_perm_b32 $4, $5, $4, 0x00000501;\n\t"
@@ -311,7 +240,7 @@ def gluon_decode_v2_8w_int8(s0, s1, s2, s3, mb_x4, bias):
             "v_perm_b32 $1, $6, $4, 0x05040100;"
         ),
         constraints="=v,=v,=v,=v,=v,=v,=v,=v,0,1,2,3,4,5,6,7,s,s",
-        args=[h0a, h1a, h0b, h1b, h0c, h1c, h0d, h1d, mb_x4, bias],
+        args=[h0a, h1a, h0b, h1b, h0c, h1c, h0d, h1d, mb_x4, c128],
         dtype=(
             gl.uint32,
             gl.uint32,
@@ -329,29 +258,33 @@ def gluon_decode_v2_8w_int8(s0, s1, s2, s3, mb_x4, bias):
 
 
 @gluon.jit
-def _gluon_decode_v2_4w_vec_mb(w0, w1, rel0, d1, mb_x4_v32, bias_v32):
+def _gluon_decode_v2_4w_vec_mb(w0, w1, rel0, d1, mb_x4_v32):
     """Extract 2 18-bit V=2 states from ``(w0, w1)`` and pack 4xINT8 with per-element ``mb``."""
-    p0, p1, p2, p3 = gl.inline_asm_elementwise(
+    c128 = gl.full((), _ROUND_GL, gl.int32)
+    packed, _, _, _ = gl.inline_asm_elementwise(
         asm=(
             "v_alignbit_b32 $0, $5, $4, $6;\n\t"
             "v_bfe_u32 $2, $0, $7, 18;\n\t"
             "v_and_b32 $0, 0x3ffff, $0;\n\t"
+            "v_mul_u32_u24 $1, 0xda9423, $0;\n\t"
+            "v_mul_u32_u24 $3, 0xda9423, $2;\n\t"
             "v_mul_u32_u24 $0, 0x9e3779, $0;\n\t"
             "v_mul_u32_u24 $2, 0x9e3779, $2;\n\t"
-            "v_mul_u32_u24 $1, 0x6b43a9, $0;\n\t"
-            "v_mul_u32_u24 $3, 0x6b43a9, $2;\n\t"
-            "v_dot4_u32_u8 $0, $8, $0, $9;\n\t"
-            "v_dot4_u32_u8 $1, $8, $1, $9;\n\t"
-            "v_dot4_u32_u8 $2, $8, $2, $9;\n\t"
-            "v_dot4_u32_u8 $3, $8, $3, $9;"
+            "v_dot4_i32_i8 $0, $8, $0, $9;\n\t"
+            "v_dot4_i32_i8 $1, $8, $1, $9;\n\t"
+            "v_dot4_i32_i8 $2, $8, $2, $9;\n\t"
+            "v_dot4_i32_i8 $3, $8, $3, $9;\n\t"
+            "v_perm_b32 $0, $1, $0, 0x00000501;\n\t"
+            "v_perm_b32 $2, $3, $2, 0x00000501;\n\t"
+            "v_perm_b32 $0, $2, $0, 0x05040100;"
         ),
-        constraints="=&v,=&v,=&v,=&v,v,v,v,v,v,v",
-        args=[w0, w1, rel0, d1, mb_x4_v32, bias_v32],
+        constraints="=&v,=&v,=&v,=&v,v,v,v,v,v,s",
+        args=[w0, w1, rel0, d1, mb_x4_v32, c128],
         dtype=(gl.uint32, gl.uint32, gl.uint32, gl.uint32),
         is_pure=True,
         pack=1,
     )
-    return _gluon_pack_byte1_4w(p0, p1, p2, p3)
+    return packed
 
 
 @gluon.jit
@@ -434,8 +367,8 @@ def _gluon_pipelined_loop(
     a_val = gl.load(a_ptr + a_off)
     a_off += block_k
 
-    mb_x4_cur, bias_cur = _gluon_mb_to_dot4_params_vec(b_sc_u8)
-    packed = _gluon_decode_v2_4w_vec_mb(w0, w1, rel0, d1, mb_x4_cur, bias_cur)
+    mb_x4_cur = _gluon_mb_x4_vec(b_sc_u8)
+    packed = _gluon_decode_v2_4w_vec_mb(w0, w1, rel0, d1, mb_x4_cur)
     smem_a.store(a_val)
     smem_b_u32.store(packed)
 
@@ -470,8 +403,8 @@ def _gluon_pipelined_loop(
             bf0 = smem_b.slice(0, 16, dim=1).permute((1, 0)).load(b_dot_layout)
             acc = rdna4.wmma(af0, bf0, acc)
             if sub == 0:
-                mb_x4_cur, bias_cur = _gluon_mb_to_dot4_params_vec(b_sc_u8)
-            packed = _gluon_decode_v2_4w_vec_mb(w0, w1, rel0, d1, mb_x4_cur, bias_cur)
+                mb_x4_cur = _gluon_mb_x4_vec(b_sc_u8)
+            packed = _gluon_decode_v2_4w_vec_mb(w0, w1, rel0, d1, mb_x4_cur)
             af1 = smem_a.slice(16, 16, dim=1).load(a_dot_layout)
             bf1 = smem_b.slice(16, 16, dim=1).permute((1, 0)).load(b_dot_layout)
             acc = rdna4.wmma(af1, bf1, acc)
@@ -483,8 +416,8 @@ def _gluon_pipelined_loop(
             bf = smem_b.permute((1, 0)).load(b_dot_layout)
             acc = rdna4.wmma(af, bf, acc)
             if sub == 0:
-                mb_x4_cur, bias_cur = _gluon_mb_to_dot4_params_vec(b_sc_u8)
-            packed = _gluon_decode_v2_4w_vec_mb(w0, w1, rel0, d1, mb_x4_cur, bias_cur)
+                mb_x4_cur = _gluon_mb_x4_vec(b_sc_u8)
+            packed = _gluon_decode_v2_4w_vec_mb(w0, w1, rel0, d1, mb_x4_cur)
 
         gl.barrier()
         smem_a.store(a_val)
@@ -808,7 +741,5 @@ __all__ = [
     "gluon_unpack4_states_18_win64",
     "gluon_w8a8_compiler_options",
     "gluon_w8a8_tile_matmul",
-    "pack_4_fixedpt_int8_u32",
-    "packed32_u24_sad_2states_4_numerators_i32",
-    "u24_sad_lcg_numerator_pair_i32",
+    "packed32_u24_dot4_2states_4w_int8",
 ]

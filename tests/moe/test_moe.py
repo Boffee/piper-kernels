@@ -4342,7 +4342,7 @@ def _assert_sm12x_trellis_w8a8_gemv_ptx(kernel: triton.compiler.CompiledKernel) 
     assert "bar.sync" not in ptx
     assert "shfl.sync.idx.b32" in ptx
     assert "dp4a.s32.s32" in ptx
-    assert "dp4a.s32.u32" in ptx
+    assert "dp4a.s32.u32" not in ptx
     assert "prmt.b32" in ptx
     assert "cvt.rni.s32.f32" not in ptx
     assert "shf.r.wrap.b32" in ptx
@@ -4353,7 +4353,8 @@ def _assert_sm12x_trellis_gluon_ptx(kernel: triton.compiler.CompiledKernel) -> N
     ptx = kernel.asm["ptx"]
     assert "mma.sync.aligned" in ptx
     assert "shfl.sync.idx.b32" in ptx
-    assert "dp4a.s32.u32" in ptx
+    assert "dp4a.s32.s32" in ptx
+    assert "dp4a.s32.u32" not in ptx
     assert "prmt.b32" in ptx
     assert "cvt.rni.s32.f32" not in ptx
     assert "cp.async" in ptx
@@ -4443,13 +4444,13 @@ def _assert_amd_trellis_compiled_kernels(
                 assert "global_inv" not in amdgcn
             for instr in (
                 "v_wmma_i32",
-                "v_dot4_u32_u8",
+                "v_dot4_i32_i8",
                 "v_perm_b32",
                 "v_mul_u32_u24",
-                "v_mul_i32_i24",
                 "v_alignbit_b32",
             ):
                 assert instr in amdgcn
+            assert "v_dot4_u32_u8" not in amdgcn
             assert "v_rndne_f32" not in amdgcn
         elif name.startswith("trellis_int8_gemv"):
             assert kernel.metadata.shared == 0
@@ -4457,13 +4458,13 @@ def _assert_amd_trellis_compiled_kernels(
                 "v_dot4_i32_i8",
                 "ds_bpermute_b32",
                 "v_perm_b32",
-                "v_dot4_u32_u8",
                 "v_mul_u32_u24",
             ):
                 assert instr in amdgcn
+            assert "v_dot4_u32_u8" not in amdgcn
             assert "v_rndne_f32" not in amdgcn
         elif name == "trellis_decode":
-            assert "v_sad_u8" in amdgcn
+            assert "v_dot4_i32_i8" in amdgcn
             assert "v_mul_u32_u24" in amdgcn
 
 
