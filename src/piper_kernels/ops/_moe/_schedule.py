@@ -32,7 +32,8 @@ BATCH_MAX_ROWS = 16
 BUCKET_MAX_PAIRS = 1024
 
 PREFILL_WORKSPACE_BYTES = 512 * 1024 * 1024
-PREFILL_MAX_PAIRS = 65_535
+PREFILL_BUCKET_LIVE_BYTES_PER_PAIR = 8  # compact_to_pair + pair_to_compact (2x int32)
+PREFILL_BUCKET_TEMP_BYTES_PER_PAIR = 8  # pair_slots + pair_pos (2x int32 during bucketing)
 PREFILL_BUCKET_BLOCK_P = 256
 PREFILL_BUCKET_SCAN_BLOCK_S = 1024
 PREFILL_GROUP_M = 8
@@ -203,17 +204,23 @@ def prefill_bytes_per_pair(
         mid = gate_up_out * logical_elem_bytes
         act = intermediate_size + 4
         down = hidden_size * 4
-        return max(mid + act, act + down)
-    mid = gate_up_out * 4
-    act = intermediate_size * logical_elem_bytes
-    down = hidden_size * 4
-    return max(mid + act, act + down)
+    else:
+        mid = gate_up_out * 4
+        act = intermediate_size * logical_elem_bytes
+        down = hidden_size * 4
+    return PREFILL_BUCKET_LIVE_BYTES_PER_PAIR + max(
+        mid + act, act + down, PREFILL_BUCKET_TEMP_BYTES_PER_PAIR
+    )
+
+
+def max_prefill_pairs(bytes_per_pair: int) -> int:
+    """Return the maximum routed pairs per prefill chunk fitting ``PREFILL_WORKSPACE_BYTES``."""
+    return max(1, PREFILL_WORKSPACE_BYTES // max(1, bytes_per_pair))
 
 
 def select_prefill_chunk_rows(rows: int, top_k: int, bytes_per_pair: int) -> int:
-    """Bound and balance rows per prefill chunk to fit workspace and pair budgets."""
-    max_pairs_mem = max(1, PREFILL_WORKSPACE_BYTES // max(1, bytes_per_pair))
-    max_rows = max(1, min(rows, PREFILL_MAX_PAIRS // top_k, max_pairs_mem // top_k))
+    """Bound and balance rows per prefill chunk to fit the prefill workspace budget."""
+    max_rows = max(1, min(rows, max_prefill_pairs(bytes_per_pair) // top_k))
     num_chunks = cdiv(rows, max_rows)
     return cdiv(rows, num_chunks)
 
@@ -228,10 +235,9 @@ def select_moe_execution_regime(
         return "m1", 1
     if rows <= BATCH_MAX_ROWS and rows * top_k <= BUCKET_MAX_PAIRS:
         return "batched", rows
-    chunk_rows = select_prefill_chunk_rows(rows, top_k, bytes_per_pair)
-    if chunk_rows == 1 and top_k > PREFILL_MAX_PAIRS:
+    if top_k > max_prefill_pairs(bytes_per_pair):
         return "m1", 1
-    return "prefill", chunk_rows
+    return "prefill", select_prefill_chunk_rows(rows, top_k, bytes_per_pair)
 
 
 def select_prefill_block_m(
