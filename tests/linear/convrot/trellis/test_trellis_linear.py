@@ -1163,6 +1163,39 @@ def test_trellis_w8a8_compiles_without_spills_secondary_targets(target: GPUTarge
     )
 
 
+@pytest.mark.parametrize("target", [*_PRIMARY_ISA_TARGETS, *_SECONDARY_ISA_TARGETS])
+@pytest.mark.parametrize(
+    ("rows", "out_features", "block_size", "num_projs", "bias_dtype"),
+    [
+        (1, 4096, 128, 4, None),
+        (4, 4096, 128, 3, torch.bfloat16),
+        (8, 4096, 256, 2, torch.float32),
+    ],
+    ids=["m1-bs128-p4-nobias", "m4-bs128-p3-bias", "m8-bs256-p2-fp32bias"],
+)
+def test_trellis_multi_gemv_compiles_without_spills(
+    target: GPUTarget,
+    rows: int,
+    out_features: int,
+    block_size: int,
+    num_projs: int,
+    bias_dtype: torch.dtype | None,
+) -> None:
+    kernels = _compile_and_assert_zero_spills(
+        target,
+        rows=rows,
+        out_features=out_features,
+        input_features=2048,
+        block_size=block_size,
+        input_dtype=torch.bfloat16,
+        bias_dtype=bias_dtype,
+        num_sms=64,
+        num_projs=num_projs,
+    )
+    expected_key = "gemv_int8_multi" if target.backend == "hip" else "gemv_w8a8_multi"
+    assert expected_key in kernels
+
+
 @pytest.mark.parametrize(
     (
         "rows",

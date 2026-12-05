@@ -3,10 +3,15 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.ops._linear._splitk import select_split_k
 
+if TYPE_CHECKING:
+    import torch
+
+MAX_MULTI_GEMV_PROJS = 4
 TRELLIS_GEMV_MAX_SPLITK_ROWS = 8
 TRELLIS_DEFAULT_SCRATCH_DECODE_MAX_BYTES = 32 * 1024 * 1024
 TRELLIS_LARGE_SCRATCH_DECODE_MAX_BYTES = 64 * 1024 * 1024
@@ -116,13 +121,37 @@ def prepare_gluon_w8a8_launch(
     )
 
 
+@dataclass(frozen=True, slots=True)
+class TrellisMultiGemvSlots:
+    """Validated and 4-slot-padded operands for fused vendor multi-projection W8A8 GEMV."""
+
+    num_projs: int
+    m: int
+    in_features: int
+    blocks_per_row: int
+    block_size: int
+    total_n: int
+    total_stream_bytes: int
+    bias_mask: int
+    bitstreams: tuple[torch.Tensor, ...]
+    block_scales: tuple[torch.Tensor, ...]
+    scales: tuple[torch.Tensor, ...]
+    row_offsets: tuple[torch.Tensor, ...]
+    biases: tuple[torch.Tensor, ...]
+    outputs: tuple[torch.Tensor, ...]
+    ns: tuple[int, ...]
+    bs_bytes: tuple[int, ...]
+
+
 __all__ = [
+    "MAX_MULTI_GEMV_PROJS",
     "TRELLIS_DEFAULT_SCRATCH_DECODE_MAX_BYTES",
     "TRELLIS_GEMV_MAX_SPLITK_ROWS",
     "TRELLIS_LARGE_SCRATCH_DECODE_MAX_BYTES",
     "TRELLIS_LARGE_SCRATCH_MIN_ROWS",
     "TRELLIS_SPLITK_MIN_WEIGHT_BYTES",
     "GluonW8A8Launch",
+    "TrellisMultiGemvSlots",
     "default_w8a8_scratch_budget",
     "prepare_gluon_w8a8_launch",
     "select_generic_split_k",

@@ -1,8 +1,11 @@
 """Stable ConvRot Trellis custom-op schema with runtime backend dispatch."""
 
+from collections.abc import Sequence
+
 import torch
 
 from piper_kernels._triton import runtime
+from piper_kernels._validation import reject_autograd
 
 from . import triton as trellis_triton
 
@@ -92,4 +95,111 @@ def _linear_fake(
     return input.new_empty((*input.shape[:-1], block_scales.shape[0]))
 
 
-__all__ = ["linear"]
+def _validate_trellis_multi_args(
+    input: torch.Tensor,  # noqa: A002
+    input_scale: torch.Tensor,
+    bitstreams: Sequence[torch.Tensor],
+    block_scales: Sequence[torch.Tensor],
+    scales: Sequence[torch.Tensor],
+    row_offsets: Sequence[torch.Tensor],
+    biases: Sequence[torch.Tensor | None],
+    logical_dtype: torch.dtype,
+) -> None:
+    count = len(bitstreams)
+    if (
+        count == 0
+        or len(block_scales) != count
+        or len(scales) != count
+        or len(row_offsets) != count
+        or len(biases) != count
+    ):
+        raise ValueError(
+            "ConvRot Trellis linear_projections requires non-empty matching projection sequences"
+        )
+    if input.dtype is not torch.int8:
+        raise ValueError(f"Prepared ConvRot Trellis input must be int8, got {input.dtype}")
+    if input_scale.dtype is not torch.float32:
+        raise ValueError(
+            f"Prepared ConvRot Trellis input_scale must be float32, got {input_scale.dtype}"
+        )
+    if logical_dtype not in (torch.float16, torch.bfloat16, torch.float32):
+        raise ValueError(
+            "Prepared ConvRot Trellis linear requires float16, bfloat16, or float32 "
+            f"logical_dtype, got {logical_dtype}"
+        )
+
+
+@torch.library.custom_op("piper_kernels::convrot_trellis_linear_projections", mutates_args=())
+def linear_projections(
+    input: torch.Tensor,  # noqa: A002
+    input_scale: torch.Tensor,
+    bitstreams: Sequence[torch.Tensor],
+    block_scales: Sequence[torch.Tensor],
+    scales: Sequence[torch.Tensor],
+    row_offsets: Sequence[torch.Tensor],
+    biases: Sequence[torch.Tensor | None],
+    block_size: int,
+    logical_dtype: torch.dtype,
+) -> list[torch.Tensor]:
+    """Dispatch sibling prepared ConvRot Trellis linear projections sharing one INT8 activation."""
+    reject_autograd(input_scale, *scales, *block_scales, *biases, operator="ConvRot linear")
+    _validate_trellis_multi_args(
+        input,
+        input_scale,
+        bitstreams,
+        block_scales,
+        scales,
+        row_offsets,
+        biases,
+        logical_dtype,
+    )
+    leading = input.shape[:-1]
+    if input.device.type == "meta":
+        return [
+            input.new_empty((*leading, bsc.shape[0]), dtype=logical_dtype) for bsc in block_scales
+        ]
+    if not runtime.supports_device(input.device):
+        raise ValueError(
+            f"ConvRot Trellis linear requires a supported CUDA or ROCm GPU, got {input.device}"
+        )
+    return trellis_triton.linear_prepared_multi(
+        input,
+        input_scale,
+        bitstreams,
+        block_scales,
+        scales,
+        row_offsets,
+        biases,
+        block_size,
+        logical_dtype,
+    )
+
+
+@linear_projections.register_fake
+def _linear_projections_fake(
+    input: torch.Tensor,  # noqa: A002
+    input_scale: torch.Tensor,
+    bitstreams: Sequence[torch.Tensor],
+    block_scales: Sequence[torch.Tensor],
+    scales: Sequence[torch.Tensor],
+    row_offsets: Sequence[torch.Tensor],
+    biases: Sequence[torch.Tensor | None],
+    _block_size: int,
+    logical_dtype: torch.dtype,
+) -> list[torch.Tensor]:
+    reject_autograd(input_scale, *scales, *block_scales, *biases, operator="ConvRot linear")
+    _validate_trellis_multi_args(
+        input,
+        input_scale,
+        bitstreams,
+        block_scales,
+        scales,
+        row_offsets,
+        biases,
+        logical_dtype,
+    )
+    leading = input.shape[:-1]
+    return [input.new_empty((*leading, bsc.shape[0]), dtype=logical_dtype) for bsc in block_scales]
+
+
+__all__ = ["linear", "linear_projections"]

@@ -28,6 +28,7 @@ _SUITE = (
     "tests/linear/convrot/int8/test_splitk.py",
     "tests/linear/convrot/int8/test_static_input.py",
     "tests/linear/convrot/trellis/test_trellis_linear.py",
+    "tests/linear/test_multi_projections.py",
     "tests/moe/test_moe.py",
     "tests/moe/test_moe_router.py",
     "tests/trellis_format/test_decode.py",

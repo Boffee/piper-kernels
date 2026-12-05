@@ -12,6 +12,7 @@ and remaining shapes/targets stream bounded scratch-decoded N chunks through
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 
 import torch
 
@@ -22,6 +23,8 @@ from piper_kernels.ops._linear.convrot.int8 import _backend as convrot_int8_back
 from piper_kernels.weights.trellis._triton import decode_variable_rows_int8_out
 
 from ._policy import (
+    MAX_MULTI_GEMV_PROJS,
+    TrellisMultiGemvSlots,
     prepare_gluon_w8a8_launch,
     w8a8_chunk_rows,
     w8a8_scratch_budget,
@@ -203,6 +206,54 @@ def _try_launch_nvidia_fused_w8a8(
     )
 
 
+def _is_valid_w8a8_input(input_qdata: torch.Tensor, input_scale: torch.Tensor) -> bool:
+    return (
+        input_qdata.ndim == 2
+        and input_qdata.dtype is torch.int8
+        and input_scale.dtype is torch.float32
+        and input_qdata.is_contiguous()
+        and input_scale.is_contiguous()
+        and input_scale.numel() == input_qdata.shape[0]
+    )
+
+
+def _is_valid_w8a8_proj(
+    bitstreams: torch.Tensor,
+    block_scales: torch.Tensor,
+    scale: torch.Tensor,
+    row_offsets: torch.Tensor,
+    bias: torch.Tensor | None,
+    output: torch.Tensor,
+    *,
+    rows: int,
+    in_features: int,
+    block_size: int,
+) -> bool:
+    n = block_scales.shape[0]
+    return (
+        n > 0
+        and output.ndim == 2
+        and output.shape == (rows, n)
+        and output.is_contiguous()
+        and bitstreams.dtype is torch.uint8
+        and bitstreams.ndim == 1
+        and bitstreams.numel() % 4 == 0
+        and bitstreams.is_contiguous()
+        and block_scales.dtype is torch.uint8
+        and block_scales.ndim == 2
+        and block_scales.shape[1] * block_size == in_features
+        and block_scales.is_contiguous()
+        and scale.dtype is torch.float32
+        and scale.numel() == n
+        and scale.is_contiguous()
+        and row_offsets.dtype is torch.int32
+        and row_offsets.ndim == 1
+        and row_offsets.shape[0] == n + 1
+        and row_offsets.is_contiguous()
+        and (bias is None or (bias.ndim == 1 and bias.shape[0] == n and bias.is_contiguous()))
+    )
+
+
 def _try_launch_fused_w8a8(
     input_qdata: torch.Tensor,
     input_scale: torch.Tensor,
@@ -217,31 +268,16 @@ def _try_launch_fused_w8a8(
     target: AcceleratorTarget,
 ) -> bool:
     """Validate shared W8A8 operands and launch fused vendor INT8 GEMV or Gluon WMMA."""
-    n = block_scales.shape[0]
-    if (
-        input_qdata.ndim != 2
-        or output.ndim != 2
-        or input_qdata.dtype != torch.int8
-        or input_scale.dtype != torch.float32
-        or bitstreams.dtype != torch.uint8
-        or bitstreams.ndim != 1
-        or bitstreams.numel() % 4 != 0
-        or block_scales.dtype != torch.uint8
-        or scale.dtype != torch.float32
-        or row_offsets.dtype != torch.int32
-        or row_offsets.ndim != 1
-        or row_offsets.shape[0] != n + 1
-        or not input_qdata.is_contiguous()
-        or not input_scale.is_contiguous()
-        or not bitstreams.is_contiguous()
-        or not block_scales.is_contiguous()
-        or not scale.is_contiguous()
-        or not row_offsets.is_contiguous()
-        or not output.is_contiguous()
-        or output.shape != (input_qdata.shape[0], n)
-        or input_scale.numel() != input_qdata.shape[0]
-        or scale.numel() != n
-        or (bias is not None and (bias.ndim != 1 or bias.shape[0] != n or not bias.is_contiguous()))
+    if not _is_valid_w8a8_input(input_qdata, input_scale) or not _is_valid_w8a8_proj(
+        bitstreams,
+        block_scales,
+        scale,
+        row_offsets,
+        bias,
+        output,
+        rows=input_qdata.shape[0],
+        in_features=input_qdata.shape[1],
+        block_size=block_size,
     ):
         return False
 
@@ -466,7 +502,283 @@ def linear(
     )
 
 
+def _prepare_multi_gemv_slots(
+    input_qdata: torch.Tensor,
+    input_scale: torch.Tensor,
+    bitstreams: Sequence[torch.Tensor],
+    block_scales: Sequence[torch.Tensor],
+    scales: Sequence[torch.Tensor],
+    row_offsets: Sequence[torch.Tensor],
+    biases: Sequence[torch.Tensor | None],
+    outputs: Sequence[torch.Tensor],
+    *,
+    block_size: int,
+) -> TrellisMultiGemvSlots | None:
+    """Validate sibling W8A8 operands once and pack 4 padded slots for vendor GEMV."""
+    num_projs = len(bitstreams)
+    if not 2 <= num_projs <= MAX_MULTI_GEMV_PROJS or not _is_valid_w8a8_input(
+        input_qdata, input_scale
+    ):
+        return None
+
+    rows, in_features = input_qdata.shape
+    logical_dtype = outputs[0].dtype
+    total_n = 0
+    total_stream_bytes = 0
+    bias_dtype: torch.dtype | None = None
+    dummy_bias: torch.Tensor | None = None
+    bias_mask = 0
+    for idx in range(num_projs):
+        b = biases[idx]
+        if outputs[idx].dtype is not logical_dtype or not _is_valid_w8a8_proj(
+            bitstreams[idx],
+            block_scales[idx],
+            scales[idx],
+            row_offsets[idx],
+            b,
+            outputs[idx],
+            rows=rows,
+            in_features=in_features,
+            block_size=block_size,
+        ):
+            return None
+        if b is not None:
+            if bias_dtype is None:
+                bias_dtype = b.dtype
+                dummy_bias = b
+            elif b.dtype is not bias_dtype:
+                return None
+            bias_mask |= 1 << idx
+        total_n += block_scales[idx].shape[0]
+        total_stream_bytes += bitstreams[idx].numel()
+
+    fallback_bias = dummy_bias if dummy_bias is not None else outputs[0]
+    pad_bs = [t.view(-1) for t in bitstreams]
+    pad_bsc = list(block_scales)
+    pad_rsc = [t.reshape(-1) for t in scales]
+    pad_roff = list(row_offsets)
+    pad_bias = [b if b is not None else fallback_bias for b in biases]
+    pad_out = list(outputs)
+    ns = [t.shape[0] for t in block_scales]
+    bs_bytes = [t.numel() for t in bitstreams]
+    while len(pad_bs) < MAX_MULTI_GEMV_PROJS:
+        pad_bs.append(pad_bs[-1])
+        pad_bsc.append(pad_bsc[-1])
+        pad_rsc.append(pad_rsc[-1])
+        pad_roff.append(pad_roff[-1])
+        pad_bias.append(pad_bias[-1])
+        pad_out.append(pad_out[-1])
+        ns.append(0)
+        bs_bytes.append(bs_bytes[-1])
+
+    return TrellisMultiGemvSlots(
+        num_projs=num_projs,
+        m=rows,
+        in_features=in_features,
+        blocks_per_row=block_scales[0].shape[1],
+        block_size=block_size,
+        total_n=total_n,
+        total_stream_bytes=total_stream_bytes,
+        bias_mask=bias_mask,
+        bitstreams=tuple(pad_bs),
+        block_scales=tuple(pad_bsc),
+        scales=tuple(pad_rsc),
+        row_offsets=tuple(pad_roff),
+        biases=tuple(pad_bias),
+        outputs=tuple(pad_out),
+        ns=tuple(ns),
+        bs_bytes=tuple(bs_bytes),
+    )
+
+
+def _try_launch_fused_multi_w8a8(
+    input_qdata: torch.Tensor,
+    input_scale: torch.Tensor,
+    bitstreams: Sequence[torch.Tensor],
+    block_scales: Sequence[torch.Tensor],
+    scales: Sequence[torch.Tensor],
+    row_offsets: Sequence[torch.Tensor],
+    biases: Sequence[torch.Tensor | None],
+    outputs: Sequence[torch.Tensor],
+    *,
+    block_size: int,
+    target: AcceleratorTarget,
+) -> bool:
+    """Validate once and launch fused vendor multi-projection W8A8 GEMV across 2..4 siblings."""
+    slots = _prepare_multi_gemv_slots(
+        input_qdata,
+        input_scale,
+        bitstreams,
+        block_scales,
+        scales,
+        row_offsets,
+        biases,
+        outputs,
+        block_size=block_size,
+    )
+    if slots is None:
+        return False
+    logical_dtype = outputs[0].dtype
+    num_sms = device_sm_count(input_qdata.device)
+
+    if target.is_amd_hip:
+        from ._amd import gemv_int8 as amd_gemv_int8  # noqa: PLC0415
+        from ._amd import policy as amd_policy  # noqa: PLC0415
+
+        sched = amd_policy.select_int8_gemv_schedule(
+            target,
+            num_sms,
+            slots.m,
+            out_features=slots.total_n,
+            in_features=slots.in_features,
+            block_size=block_size,
+            input_dtype=logical_dtype,
+            stream_bytes=slots.total_stream_bytes,
+        )
+        return (
+            sched is not None
+            and sched.split_k == 1
+            and amd_gemv_int8.launch_w8a8_multi_gemv(
+                input_qdata, input_scale, slots, schedule=sched
+            )
+        )
+
+    if not target.is_nvidia_cuda:
+        return False
+    from ._nvidia import gemv_w8a8 as nvidia_gemv_w8a8  # noqa: PLC0415
+    from ._nvidia import policy as nvidia_policy  # noqa: PLC0415
+
+    nv_sched = nvidia_policy.select_w8a8_gemv_schedule(
+        target,
+        num_sms,
+        slots.m,
+        out_features=slots.total_n,
+        in_features=slots.in_features,
+        block_size=block_size,
+        input_dtype=logical_dtype,
+    )
+    return (
+        nv_sched is not None
+        and nv_sched.split_k == 1
+        and nvidia_gemv_w8a8.launch_w8a8_multi_gemv(
+            input_qdata, input_scale, slots, schedule=nv_sched
+        )
+    )
+
+
+def _group_trellis_multi_chunks(
+    block_scales: Sequence[torch.Tensor],
+    biases: Sequence[torch.Tensor | None],
+) -> list[list[int]]:
+    """Partition non-empty projections into chunks of <=4 with matching bias dtype."""
+    chunks: list[list[int]] = []
+    cur: list[int] = []
+    cur_bias_dtype: torch.dtype | None = None
+    for idx, (bsc, b) in enumerate(zip(block_scales, biases, strict=True)):
+        if bsc.shape[0] == 0:
+            continue
+        b_dt = None if b is None else b.dtype
+        conflict = cur_bias_dtype is not None and b_dt is not None and b_dt is not cur_bias_dtype
+        if len(cur) >= MAX_MULTI_GEMV_PROJS or conflict:
+            chunks.append(cur)
+            cur = []
+            cur_bias_dtype = None
+        cur.append(idx)
+        if b_dt is not None:
+            cur_bias_dtype = b_dt
+    if cur:
+        chunks.append(cur)
+    return chunks
+
+
+def linear_prepared_multi(
+    input_qdata: torch.Tensor,
+    input_scale: torch.Tensor,
+    bitstreams: Sequence[torch.Tensor],
+    block_scales: Sequence[torch.Tensor],
+    scales: Sequence[torch.Tensor],
+    row_offsets: Sequence[torch.Tensor],
+    biases: Sequence[torch.Tensor | None],
+    block_size: int,
+    logical_dtype: torch.dtype,
+    *,
+    target: AcceleratorTarget | None = None,
+) -> list[torch.Tensor]:
+    """Execute sibling ConvRot Trellis W8A8 projections on one prepared INT8 activation."""
+    resolved_target = (
+        AcceleratorTarget.from_device(input_qdata.device) if target is None else target
+    )
+    int8_backend = convrot_int8_backend.select_linear_backend(input_qdata, target=resolved_target)
+    if int8_backend is None:
+        raise ValueError(
+            "Prepared INT8 ConvRot Trellis linear requires a supported ConvRot INT8 GPU backend, "
+            f"got {input_qdata.device}"
+        )
+
+    num_projs = len(bitstreams)
+    leading_shape = input_qdata.shape[:-1]
+    rows = math.prod(leading_shape)
+    in_features = block_scales[0].shape[1] * block_size
+    results: list[torch.Tensor | None] = [None] * num_projs
+
+    for idx, bsc in enumerate(block_scales):
+        if bsc.shape[0] == 0 or rows == 0:
+            results[idx] = input_qdata.new_empty(
+                (*leading_shape, bsc.shape[0]), dtype=logical_dtype
+            )
+    if rows == 0:
+        return [out for out in results if out is not None]
+
+    q_2d = input_qdata.reshape(rows, in_features).contiguous()
+    s_1d = input_scale.reshape(rows).contiguous()
+
+    for chunk in _group_trellis_multi_chunks(block_scales, biases):
+        launched = False
+        if len(chunk) >= 2 and in_features > 0:
+            chunk_outs = [
+                torch.empty(
+                    (rows, block_scales[i].shape[0]),
+                    device=input_qdata.device,
+                    dtype=logical_dtype,
+                )
+                for i in chunk
+            ]
+            launched = _try_launch_fused_multi_w8a8(
+                q_2d,
+                s_1d,
+                [bitstreams[i] for i in chunk],
+                [block_scales[i] for i in chunk],
+                [scales[i] for i in chunk],
+                [row_offsets[i] for i in chunk],
+                [biases[i] for i in chunk],
+                chunk_outs,
+                block_size=block_size,
+                target=resolved_target,
+            )
+            if launched:
+                for idx, out in zip(chunk, chunk_outs, strict=True):
+                    results[idx] = out.reshape(*leading_shape, block_scales[idx].shape[0])
+        if not launched:
+            for idx in chunk:
+                results[idx] = _linear_w8a8_prepared(
+                    input_qdata,
+                    input_scale,
+                    bitstreams[idx],
+                    block_scales[idx],
+                    scales[idx],
+                    row_offsets[idx],
+                    biases[idx],
+                    block_size,
+                    logical_dtype,
+                    int8_backend=int8_backend,
+                    target=resolved_target,
+                )
+
+    return [out for out in results if out is not None]
+
+
 __all__ = [
     "linear",
     "linear_prepared",
+    "linear_prepared_multi",
 ]
