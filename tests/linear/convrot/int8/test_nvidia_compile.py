@@ -1,6 +1,7 @@
 """Offline compilation checks for kernels moved behind the NVIDIA implementation."""
 
 import pytest
+import torch
 import triton
 from _nvidia_resources import compile_with_spill_stores
 from triton.backends.compiler import GPUTarget
@@ -1057,3 +1058,43 @@ def test_nvidia_non_splitk_workloads_skip_splitk_compilation(
         )
         == {}
     )
+
+
+@pytest.mark.parametrize("architecture", [80, 86, 89, 120, 121])
+@pytest.mark.parametrize(
+    ("rows", "num_projs", "bias_dtype", "aligned_nk"),
+    [
+        (1, 4, None, True),
+        (2, 3, torch.float32, True),
+        (4, 4, None, True),
+        (4, 3, torch.float32, False),
+    ],
+    ids=["gemv-m1-p4", "gemv-m2-p3-bias", "matmul-m4-p4-aligned", "matmul-m4-p3-tail"],
+)
+def test_nvidia_multi_projection_compiles_without_spills(
+    architecture: int,
+    rows: int,
+    num_projs: int,
+    bias_dtype: torch.dtype | None,
+    aligned_nk: bool,
+) -> None:
+    spills_holder: list[int] = []
+
+    def _compile(src, tgt, opts):
+        compiled, spills = compile_with_spill_stores(src, target=tgt, options=opts)
+        spills_holder.append(spills)
+        return compiled
+
+    compiled = kernels.compile_int8_multi_kernel(
+        GPUTarget("cuda", architecture, 32),
+        rows=rows,
+        num_projs=num_projs,
+        input_dtype=torch.bfloat16,
+        bias_dtype=bias_dtype,
+        aligned_nk=aligned_nk,
+        compile_fn=_compile,
+    )
+    assert spills_holder == [0]
+    ptx = compiled.asm["ptx"]
+    if rows > 2:
+        assert "mma.sync" in ptx

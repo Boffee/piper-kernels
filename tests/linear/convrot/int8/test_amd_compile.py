@@ -6,6 +6,7 @@ from dataclasses import replace
 from functools import partial
 
 import pytest
+import torch
 import triton
 from _accelerators import rocm_fences_only_lds
 from triton.backends.compiler import GPUTarget
@@ -796,3 +797,42 @@ def test_amd_non_splitk_workloads_skip_splitk_compilation(
         )
         == {}
     )
+
+
+@pytest.mark.parametrize("architecture", ["gfx1200", "gfx1201"])
+@pytest.mark.parametrize(
+    ("rows", "num_projs", "bias_dtype", "aligned_nk"),
+    [
+        (1, 4, None, True),
+        (2, 3, torch.float32, True),
+        (4, 4, None, True),
+        (4, 3, torch.float32, False),
+    ],
+    ids=["gemv-m1-p4", "gemv-m2-p3-bias", "matmul-m4-p4-aligned", "matmul-m4-p3-tail"],
+)
+def test_amd_multi_projection_compiles_without_spills(
+    architecture: str,
+    rows: int,
+    num_projs: int,
+    bias_dtype: torch.dtype | None,
+    aligned_nk: bool,
+) -> None:
+    compiled = kernels.compile_int8_multi_kernel(
+        GPUTarget("hip", architecture, 32),
+        rows=rows,
+        num_projs=num_projs,
+        input_dtype=torch.bfloat16,
+        bias_dtype=bias_dtype,
+        aligned_nk=aligned_nk,
+    )
+    amdgcn = compiled.asm["amdgcn"]
+    vgpr_spills = re.search(r"\.vgpr_spill_count:\s*(\d+)", amdgcn)
+    assert vgpr_spills is not None
+    assert int(vgpr_spills.group(1)) == 0
+    priv_size = re.search(r"\.private_segment_fixed_size:\s*(\d+)", amdgcn)
+    assert priv_size is not None
+    assert int(priv_size.group(1)) == 0
+    if rows > 2:
+        assert "v_wmma_i32" in amdgcn
+    if rocm_fences_only_lds():
+        assert "global_inv" not in amdgcn

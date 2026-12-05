@@ -8,6 +8,7 @@ once in :class:`LinearBackend`.
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 from typing import Any, Protocol
 
 import torch
@@ -21,11 +22,12 @@ from piper_kernels._input_activations import (
 from piper_kernels._residual import ResidualAdd
 from piper_kernels._residual.triton import apply_residual_add
 from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels.ops._linear._dispatch import group_multi_projection_chunks
 from piper_kernels.ops._linear._splitk import device_sm_count
 from piper_kernels.weights._convrot import triton as _convrot_triton
 from piper_kernels.weights._convrot.int8 import triton as _convrot_int8_triton
 
-from . import _generic
+from . import _generic, _multi_triton
 from ._amd import policy as amd_policy
 from ._amd import triton as _amd_kernels
 from ._nvidia import policy as nvidia_policy
@@ -595,6 +597,78 @@ class LinearBackend:
             second_projection=second_projection,
             target=target,
         )
+
+    def linear_prepared_multi(
+        self,
+        input_qdata: torch.Tensor,
+        input_scale: torch.Tensor,
+        weight_qdata: Sequence[torch.Tensor],
+        weight_scales: Sequence[torch.Tensor],
+        biases: Sequence[torch.Tensor | None],
+        logical_dtype: torch.dtype,
+        *,
+        target: AcceleratorTarget | None = None,
+    ) -> list[torch.Tensor]:
+        """Execute sibling ConvRot INT8 projections sharing one prepared INT8 activation."""
+        resolved_target = (
+            AcceleratorTarget.from_device(input_qdata.device) if target is None else target
+        )
+        leading_shape = input_qdata.shape[:-1]
+        rows = math.prod(leading_shape)
+        in_features = input_qdata.shape[-1]
+        results: list[torch.Tensor | None] = [None] * len(weight_qdata)
+        for idx, wq in enumerate(weight_qdata):
+            if wq.shape[0] == 0 or rows == 0:
+                results[idx] = input_qdata.new_empty(
+                    (*leading_shape, wq.shape[0]), dtype=logical_dtype
+                )
+        if rows == 0:
+            return [out for out in results if out is not None]
+
+        q_2d = input_qdata.reshape(rows, in_features).contiguous()
+        s_1d = input_scale.reshape(rows).contiguous()
+
+        for chunk in group_multi_projection_chunks(
+            weight_qdata, biases, max_projs=_multi_triton.MAX_INT8_MULTI_PROJS
+        ):
+            launched = False
+            if (
+                len(chunk) >= 2
+                and in_features > 0
+                and rows <= _multi_triton.MAX_INT8_MULTI_MATMUL_ROWS
+            ):
+                chunk_outs = [
+                    torch.empty(
+                        (rows, weight_qdata[i].shape[0]),
+                        device=input_qdata.device,
+                        dtype=logical_dtype,
+                    )
+                    for i in chunk
+                ]
+                launched = _multi_triton.try_launch_int8_multi_chunk(
+                    q_2d,
+                    s_1d,
+                    [weight_qdata[i] for i in chunk],
+                    [weight_scales[i] for i in chunk],
+                    [biases[i] for i in chunk],
+                    chunk_outs,
+                    target=resolved_target,
+                )
+                if launched:
+                    for idx, out in zip(chunk, chunk_outs, strict=True):
+                        results[idx] = out.reshape(*leading_shape, weight_qdata[idx].shape[0])
+            if not launched:
+                for idx in chunk:
+                    results[idx] = self.linear_prepared(
+                        input_qdata,
+                        input_scale,
+                        weight_qdata[idx],
+                        weight_scales[idx],
+                        biases[idx],
+                        logical_dtype,
+                        target=resolved_target,
+                    )
+        return [out for out in results if out is not None]
 
     def supports_prepared_swiglu(
         self,

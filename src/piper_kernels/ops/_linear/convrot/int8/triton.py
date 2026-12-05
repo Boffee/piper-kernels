@@ -1070,3 +1070,28 @@ def launch_int8_matmul(
             num_stages=plan.matmul_num_stages,
             num_warps=plan.matmul_num_warps,
         )
+
+
+def compile_int8_multi_kernel(
+    target: Any,
+    *,
+    rows: int,
+    num_projs: int,
+    input_dtype: torch.dtype,
+    bias_dtype: torch.dtype | None = None,
+    aligned_nk: bool = True,
+    compile_fn: Any = None,
+) -> Any:
+    """Compile the ConvRot INT8 multi-projection GEMV or small-batch matmul offline."""
+    from ._multi_triton import compile_int8_multi_kernel as _compile_multi  # noqa: PLC0415
+
+    extra = {} if compile_fn is None else {"compile_fn": compile_fn}
+    return _compile_multi(
+        target,
+        rows=rows,
+        num_projs=num_projs,
+        input_dtype=input_dtype,
+        bias_dtype=bias_dtype,
+        aligned_nk=aligned_nk,
+        **extra,
+    )

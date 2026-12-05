@@ -1736,14 +1736,20 @@ def _find_matching_prepared_index(
     return None
 
 
-def _execute_batched_projections(
+def _group_batched_projections(
     prepared_specs: Sequence[
         tuple[torch.Tensor, torch.Tensor | None, int | torch.SymInt, _PrepDescriptor]
     ],
     prepared_per_spec: Sequence[tuple[int, PreparedInput]],
-) -> tuple[torch.Tensor, ...]:
-    """Batch compatible sibling Trellis and floating-point projections into fused launches."""
-    outputs: list[torch.Tensor | None] = [None] * len(prepared_specs)
+) -> tuple[
+    dict[tuple[int, torch.dtype], list[tuple[int, ConvRotInt8Tensor, torch.Tensor | None]]],
+    dict[tuple[int, int, torch.dtype], list[tuple[int, ConvRotTrellisTensor, torch.Tensor | None]]],
+    dict[tuple[int, torch.dtype], list[tuple[int, torch.Tensor, torch.Tensor | None]]],
+]:
+    int8_groups: dict[
+        tuple[int, torch.dtype],
+        list[tuple[int, ConvRotInt8Tensor, torch.Tensor | None]],
+    ] = {}
     trellis_groups: dict[
         tuple[int, int, torch.dtype],
         list[tuple[int, ConvRotTrellisTensor, torch.Tensor | None]],
@@ -1757,7 +1763,9 @@ def _execute_batched_projections(
     for idx, ((weight, bias, _in_f, _desc), (prep_idx, prepared)) in enumerate(
         zip(prepared_specs, prepared_per_spec, strict=True)
     ):
-        if _is_convrot_trellis(weight):
+        if _is_convrot_int8(weight):
+            int8_groups.setdefault((prep_idx, weight.dtype), []).append((idx, weight, bias))
+        elif _is_convrot_trellis(weight):
             trellis_groups.setdefault((prep_idx, weight.block_size, weight.dtype), []).append(
                 (idx, weight, bias)
             )
@@ -1775,6 +1783,36 @@ def _execute_batched_projections(
             )
         ):
             float_groups.setdefault((prep_idx, weight.dtype), []).append((idx, weight, bias))
+    return int8_groups, trellis_groups, float_groups
+
+
+def _execute_batched_projections(
+    prepared_specs: Sequence[
+        tuple[torch.Tensor, torch.Tensor | None, int | torch.SymInt, _PrepDescriptor]
+    ],
+    prepared_per_spec: Sequence[tuple[int, PreparedInput]],
+) -> tuple[torch.Tensor, ...]:
+    """Batch compatible sibling INT8, Trellis, and float projections into fused launches."""
+    outputs: list[torch.Tensor | None] = [None] * len(prepared_specs)
+    int8_groups, trellis_groups, float_groups = _group_batched_projections(
+        prepared_specs, prepared_per_spec
+    )
+
+    for (_prep_idx, logical_dtype), entries in int8_groups.items():
+        if len(entries) < 2:
+            continue
+        prepared = prepared_per_spec[entries[0][0]][1]
+        assert prepared.scale is not None
+        batch_outs = int8_ops.linear_projections(
+            prepared.data,
+            prepared.scale,
+            [w.qdata for _, w, _ in entries],
+            [w.scale for _, w, _ in entries],
+            [b for _, _, b in entries],
+            logical_dtype,
+        )
+        for (idx, _, _), out in zip(entries, batch_outs, strict=True):
+            outputs[idx] = out
 
     for (_prep_idx, block_size, logical_dtype), entries in trellis_groups.items():
         if len(entries) < 2:

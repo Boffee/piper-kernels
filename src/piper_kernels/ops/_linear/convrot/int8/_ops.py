@@ -7,12 +7,15 @@ Runtime bodies resolve implementations at dispatch time.
 # Explicit custom-op schemas take flat tensor arguments required by torch.library.
 # ruff: noqa: PLR0913, PLR0917
 
+from collections.abc import Sequence
+
 import torch
 
 from piper_kernels._input_activations import (
     input_activation_width,
     validate_activation_spec,
 )
+from piper_kernels._validation import reject_autograd
 
 from . import _backend
 
@@ -174,4 +177,79 @@ def _linear_prepared_fake(
     )
 
 
-__all__ = ["linear", "linear_prepared", "prepare_input"]
+def _validate_int8_multi_args(
+    input_qdata: torch.Tensor,
+    input_scale: torch.Tensor,
+    weight_qdata: Sequence[torch.Tensor],
+    weight_scales: Sequence[torch.Tensor],
+    biases: Sequence[torch.Tensor | None],
+    logical_dtype: torch.dtype,
+) -> None:
+    count = len(weight_qdata)
+    if count == 0 or len(weight_scales) != count or len(biases) != count:
+        raise ValueError(
+            "ConvRot INT8 linear_projections requires non-empty matching projection sequences"
+        )
+    if input_qdata.dtype is not torch.int8:
+        raise ValueError(f"Prepared ConvRot INT8 input must be int8, got {input_qdata.dtype}")
+    if input_scale.dtype is not torch.float32:
+        raise ValueError(
+            f"Prepared ConvRot INT8 input_scale must be float32, got {input_scale.dtype}"
+        )
+    if logical_dtype not in (torch.float16, torch.bfloat16, torch.float32):
+        raise ValueError(
+            "Prepared ConvRot INT8 linear requires float16, bfloat16, or float32 "
+            f"logical_dtype, got {logical_dtype}"
+        )
+
+
+@torch.library.custom_op("piper_kernels::convrot_int8_linear_projections", mutates_args=())
+def linear_projections(
+    input_qdata: torch.Tensor,
+    input_scale: torch.Tensor,
+    weight_qdata: Sequence[torch.Tensor],
+    weight_scales: Sequence[torch.Tensor],
+    biases: Sequence[torch.Tensor | None],
+    logical_dtype: torch.dtype,
+) -> list[torch.Tensor]:
+    """Dispatch sibling prepared ConvRot INT8 projections sharing one INT8 activation."""
+    reject_autograd(input_scale, *weight_scales, *biases, operator="ConvRot linear")
+    _validate_int8_multi_args(
+        input_qdata, input_scale, weight_qdata, weight_scales, biases, logical_dtype
+    )
+    leading = input_qdata.shape[:-1]
+    if input_qdata.device.type == "meta":
+        return [
+            input_qdata.new_empty((*leading, wq.shape[0]), dtype=logical_dtype)
+            for wq in weight_qdata
+        ]
+    return _backend.require_linear_backend(input_qdata).linear_prepared_multi(
+        input_qdata,
+        input_scale,
+        weight_qdata,
+        weight_scales,
+        biases,
+        logical_dtype,
+    )
+
+
+@linear_projections.register_fake
+def _linear_projections_fake(
+    input_qdata: torch.Tensor,
+    input_scale: torch.Tensor,
+    weight_qdata: Sequence[torch.Tensor],
+    weight_scales: Sequence[torch.Tensor],
+    biases: Sequence[torch.Tensor | None],
+    logical_dtype: torch.dtype,
+) -> list[torch.Tensor]:
+    reject_autograd(input_scale, *weight_scales, *biases, operator="ConvRot linear")
+    _validate_int8_multi_args(
+        input_qdata, input_scale, weight_qdata, weight_scales, biases, logical_dtype
+    )
+    leading = input_qdata.shape[:-1]
+    return [
+        input_qdata.new_empty((*leading, wq.shape[0]), dtype=logical_dtype) for wq in weight_qdata
+    ]
+
+
+__all__ = ["linear", "linear_prepared", "linear_projections", "prepare_input"]

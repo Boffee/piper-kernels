@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 from typing import Any
 
 import torch
@@ -154,10 +155,42 @@ def validate_linear_operands(
     return None if bias is None else bias.contiguous()
 
 
+def group_multi_projection_chunks(
+    out_tensors: Sequence[torch.Tensor],
+    biases: Sequence[torch.Tensor | None],
+    *,
+    max_projs: int = 4,
+) -> list[list[int]]:
+    """Partition non-empty projections into chunks of <= ``max_projs`` with matching bias dtype."""
+    chunks: list[list[int]] = []
+    cur: list[int] = []
+    cur_bias_dtype: torch.dtype | None = None
+    for idx, (tensor, bias) in enumerate(zip(out_tensors, biases, strict=True)):
+        if tensor.shape[0] == 0:
+            continue
+        bias_dtype = None if bias is None else bias.dtype
+        conflict = (
+            cur_bias_dtype is not None
+            and bias_dtype is not None
+            and bias_dtype is not cur_bias_dtype
+        )
+        if len(cur) >= max_projs or conflict:
+            chunks.append(cur)
+            cur = []
+            cur_bias_dtype = None
+        cur.append(idx)
+        if bias_dtype is not None:
+            cur_bias_dtype = bias_dtype
+    if cur:
+        chunks.append(cur)
+    return chunks
+
+
 __all__ = [
     "apply_linear_autocast",
     "bind_linear_arguments",
     "empty_linear_output",
+    "group_multi_projection_chunks",
     "linear_autocast_dtype",
     "validate_linear_operands",
 ]
