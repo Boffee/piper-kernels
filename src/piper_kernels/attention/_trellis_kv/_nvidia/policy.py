@@ -114,9 +114,11 @@ def select_encoder_schedule(target: AcceleratorTarget, *, bpw: int) -> TrellisKV
     )
 
 
-def _select_tail_schedule(head_dim: int, tail_m_real: int) -> tuple[int, int, int, int]:
+def _select_tail_schedule(
+    target: AcceleratorTarget, head_dim: int, tail_m_real: int
+) -> tuple[int, int, int, int]:
     """Choose ``(block_m, block_n, num_warps, num_stages)`` for live-tail FlashAttention."""
-    if tail_m_real <= 16:
+    if tail_m_real <= 128 and (head_dim == 128 or target.is_sm12x or tail_m_real < 64):
         return 16, 32, 4, 2
     if head_dim == 256:
         return 32, 32, 4, 2
@@ -141,7 +143,7 @@ def select_decode_schedule(
     tail-wave quantization.
     """
     eff_tail_m = m_real if tail_m_real is None else tail_m_real
-    tail_bm, tail_bn, tail_nw, tail_stg = _select_tail_schedule(head_dim, eff_tail_m)
+    tail_bm, tail_bn, tail_nw, tail_stg = _select_tail_schedule(target, head_dim, eff_tail_m)
     if m_real <= 16:
         # MODE 0: 2 warps, 8 KB SMEM.
         # - SM12x: <= 168 regs -> 6 resident CTAs/SM (12 warps/SM, zero spills) to saturate GDDR7.

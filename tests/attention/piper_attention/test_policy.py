@@ -449,15 +449,24 @@ def test_trellis_kv_nvidia_decode_schedule_and_split_k_invariants(
         == 1
     )
 
-    # Independent live-tail m_real (e.g. per-query sparse MTP Q=4 with GQA=8 -> m_real=8, tail=32)
-    # keeps MODE 0 for frozen tiles while upgrading tail_block_m for dense multi-query tail work.
+    # Independent live-tail m_real (e.g. per-query sparse MTP Q=4 with GQA=8 -> m_real=8, tail=32,
+    # or large prefill tail=256) keeps MODE 0 for frozen tiles while matching tail tiling to size.
     if m_real <= 16:
         mtp_sched = _trellis_kv_policy.select_decode_schedule(
             target, head_dim=head_dim, m_real=m_real, tail_m_real=64
         )
         assert mtp_sched.mode == 0
         assert mtp_sched.block_m == 16
-        assert mtp_sched.tail_block_m == (32 if head_dim == 256 else 64)
+        assert mtp_sched.tail_block_m == (32 if (head_dim == 256 and not target.is_sm12x) else 16)
+        small_tail_sched = _trellis_kv_policy.select_decode_schedule(
+            target, head_dim=head_dim, m_real=m_real, tail_m_real=32
+        )
+        assert small_tail_sched.tail_block_m == 16
+        prefill_tail_sched = _trellis_kv_policy.select_decode_schedule(
+            target, head_dim=head_dim, m_real=m_real, tail_m_real=256
+        )
+        assert prefill_tail_sched.mode == 0
+        assert prefill_tail_sched.tail_block_m == (32 if head_dim == 256 else 64)
 
 
 @pytest.mark.parametrize(

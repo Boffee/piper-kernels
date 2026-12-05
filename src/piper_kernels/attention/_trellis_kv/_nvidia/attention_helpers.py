@@ -719,7 +719,7 @@ def _store_direct_epilogue(
     d_off_a,
     SPLIT_D: gl.constexpr,
     MASK_GQA: gl.constexpr = False,
-    GQA: gl.constexpr = 1,
+    GQA=1,
     gid_e=None,
     CONTIGUOUS_D: gl.constexpr = False,
     accs_hi=None,

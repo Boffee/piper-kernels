@@ -414,6 +414,122 @@ def _live_tail_attn_kernel(
 
 
 @triton.jit
+def _resolve_frozen_row_coords(
+    b,
+    hq,
+    sq,
+    Hkv,
+    seq_q,
+    GQA: tl.constexpr,
+    PACK_GQA: tl.constexpr,
+    FROZEN_PER_QUERY: tl.constexpr,
+    M_PAD_PER_Q: tl.constexpr,
+    FROZEN_GROUP_Q: tl.constexpr,
+):
+    """Map logical ``(b, hq, sq)`` to ``(bh_f, m_f)`` inside frozen ``out_rot`` / ``lse``."""
+    if FROZEN_PER_QUERY:
+        h_eff_f = hq // GQA
+        g_f = hq % GQA
+        if FROZEN_GROUP_Q > 1:
+            grp_f = sq // FROZEN_GROUP_Q
+            q_loc_f = sq % FROZEN_GROUP_Q
+            m_f = grp_f * M_PAD_PER_Q + q_loc_f * GQA + g_f
+        else:
+            m_f = sq * M_PAD_PER_Q + g_f
+        return b * Hkv + h_eff_f, m_f
+    if PACK_GQA:
+        return b * Hkv + (hq // GQA), (hq % GQA) * seq_q + sq
+    return b * (Hkv * GQA) + hq, sq
+
+
+@triton.jit
+def _merge_lse_pair(acc_a, lse_a, acc_b, lse_b):
+    """Merge two normalized attention outputs and base-2 LSE scalars."""
+    m = tl.maximum(lse_a, lse_b)
+    safe_m = tl.where(m > -float("inf"), m, 0.0)
+    wa = tl.where(lse_a > -float("inf"), tl.math.exp2(lse_a - safe_m), 0.0)
+    wb = tl.where(lse_b > -float("inf"), tl.math.exp2(lse_b - safe_m), 0.0)
+    den = wa + wb
+    inv = tl.where(den > 0.0, 1.0 / tl.maximum(den, 1e-30), 0.0)
+    acc = (acc_a * wa + acc_b * wb) * inv
+    lse = tl.where(den > 0.0, m + tl.math.log2(tl.maximum(den, 1e-30)), -float("inf"))
+    return acc, lse
+
+
+@triton.jit
+def _reduce_lse_chunk(
+    out_rot_ptr,
+    lse_ptr,
+    bh_f,
+    m_f,
+    M_pad,
+    split_k,
+    s_base,
+    d,
+    CHUNK_S: tl.constexpr,
+    D: tl.constexpr,
+):
+    """Single-pass LSE reduction over up to ``CHUNK_S`` splits starting at ``s_base``."""
+    s_idx = s_base + tl.arange(0, CHUNK_S)
+    s_mask = s_idx < split_k
+    lse_blk = tl.load(
+        lse_ptr + (bh_f * split_k + s_idx) * M_pad + m_f, mask=s_mask, other=-float("inf")
+    )
+    max_lse = tl.max(lse_blk, axis=0)
+    safe_m = tl.where(max_lse > -float("inf"), max_lse, 0.0)
+    w_blk = tl.where(s_mask & (lse_blk > -float("inf")), tl.math.exp2(lse_blk - safe_m), 0.0)
+    den = tl.sum(w_blk, axis=0)
+    o_blk = tl.load(
+        out_rot_ptr + ((bh_f * split_k + s_idx[:, None]) * M_pad + m_f) * D + d[None, :],
+        mask=s_mask[:, None],
+        other=0.0,
+    )
+    acc = tl.sum(o_blk * w_blk[:, None], axis=0)
+    inv_d = tl.where(den > 0.0, 1.0 / tl.maximum(den, 1e-30), 0.0)
+    lse_out = tl.where(den > 0.0, max_lse + tl.math.log2(tl.maximum(den, 1e-30)), -float("inf"))
+    return acc * inv_d, lse_out
+
+
+@triton.jit
+def _split_kv_reduce_stage1_kernel(
+    out_rot_ptr,
+    lse_ptr,
+    mid_out_ptr,
+    mid_lse_ptr,
+    Hq,
+    Hkv,
+    seq_q,
+    M_pad,
+    split_k,
+    num_chunks,
+    GQA: tl.constexpr,
+    PACK_GQA: tl.constexpr,
+    D: tl.constexpr,
+    CHUNK_S: tl.constexpr,
+    FROZEN_PER_QUERY: tl.constexpr = False,
+    M_PAD_PER_Q: tl.constexpr = 1,
+    FROZEN_GROUP_Q: tl.constexpr = 1,
+):
+    """Parallel-S stage-1 LSE reduction across SMs for high split_k and small ``B * Hq * Q``."""
+    pid = tl.program_id(0).to(tl.int64)
+    chunk_id = tl.program_id(1).to(tl.int64)
+    sq = pid % seq_q
+    bhq = pid // seq_q
+    b = bhq // Hq
+    hq = bhq % Hq
+    bh_f, m_f = _resolve_frozen_row_coords(
+        b, hq, sq, Hkv, seq_q, GQA, PACK_GQA, FROZEN_PER_QUERY, M_PAD_PER_Q, FROZEN_GROUP_Q
+    )
+    d = tl.arange(0, D)
+    out_c, lse_c = _reduce_lse_chunk(
+        out_rot_ptr, lse_ptr, bh_f, m_f, M_pad, split_k, chunk_id * CHUNK_S, d, CHUNK_S, D
+    )
+    dst = pid * num_chunks + chunk_id
+    tl.store(mid_out_ptr + dst * D + d, out_c)
+    tl.store(mid_lse_ptr + dst, lse_c)
+
+
+@triton.jit
 def _split_kv_reduce_unrotate_kernel(
     out_rot_ptr,
     lse_ptr,
@@ -440,6 +556,7 @@ def _split_kv_reduce_unrotate_kernel(
     FROZEN_PER_QUERY: tl.constexpr = False,
     M_PAD_PER_Q: tl.constexpr = 1,
     FROZEN_GROUP_Q: tl.constexpr = 1,
+    FROZEN_FLAT: tl.constexpr = False,
 ):
     """Fused Split-KV reduction, inverse signed RHT, live-tail LSE merge, and optional sinks."""
     pid = tl.program_id(0).to(tl.int64)
@@ -456,19 +573,13 @@ def _split_kv_reduce_unrotate_kernel(
         m_t = sq
         bh_t = b * Hq + hq
 
-    if FROZEN_PER_QUERY:
-        h_eff_f = hq // GQA
-        g_f = hq % GQA
-        if FROZEN_GROUP_Q > 1:
-            grp_f = sq // FROZEN_GROUP_Q
-            q_loc_f = sq % FROZEN_GROUP_Q
-            m_f = grp_f * M_PAD_PER_Q + q_loc_f * GQA + g_f
-        else:
-            m_f = sq * M_PAD_PER_Q + g_f
-        bh_f = b * Hkv + h_eff_f
+    if FROZEN_FLAT:
+        bh_f = pid
+        m_f = tl.zeros((), dtype=tl.int64)
     else:
-        m_f = m_t
-        bh_f = bh_t
+        bh_f, m_f = _resolve_frozen_row_coords(
+            b, hq, sq, Hkv, seq_q, GQA, PACK_GQA, FROZEN_PER_QUERY, M_PAD_PER_Q, FROZEN_GROUP_Q
+        )
 
     d = tl.arange(0, D)
 
@@ -477,46 +588,15 @@ def _split_kv_reduce_unrotate_kernel(
             lse_f = tl.load(lse_ptr + bh_f * M_pad + m_f)
             acc_f_rot = tl.load(out_rot_ptr + (bh_f * M_pad + m_f) * D + d)
         elif BLOCK_S > 1:
-            s_off = tl.arange(0, BLOCK_S)
-            max_lse_f = tl.full((), -float("inf"), tl.float32)
-            for s_base in range(0, split_k, BLOCK_S):
-                s_idx = s_base + s_off
-                s_mask = s_idx < split_k
-                lse_blk = tl.load(
-                    lse_ptr + (bh_f * split_k + s_idx) * M_pad + m_f,
-                    mask=s_mask,
-                    other=-float("inf"),
-                )
-                max_lse_f = tl.maximum(max_lse_f, tl.max(lse_blk, axis=0))
-            has_f = max_lse_f > -float("inf")
-            safe_mf = tl.where(has_f, max_lse_f, 0.0)
-            acc_f_rot = tl.zeros((D,), dtype=tl.float32)
-            den_f = tl.zeros((), dtype=tl.float32)
-            for s_base in range(0, split_k, BLOCK_S):
-                s_idx = s_base + s_off
-                s_mask = s_idx < split_k
-                lse_blk = tl.load(
-                    lse_ptr + (bh_f * split_k + s_idx) * M_pad + m_f,
-                    mask=s_mask,
-                    other=-float("inf"),
-                )
-                w_blk = tl.where(
-                    s_mask & (lse_blk > -float("inf")), tl.math.exp2(lse_blk - safe_mf), 0.0
-                )
-                den_f += tl.sum(w_blk, axis=0)
-                o_blk = tl.load(
-                    out_rot_ptr
-                    + ((bh_f * split_k + s_idx[:, None]) * M_pad + m_f) * D
-                    + d[None, :],
-                    mask=s_mask[:, None],
-                    other=0.0,
-                )
-                acc_f_rot += tl.sum(o_blk * w_blk[:, None], axis=0)
-            inv_f = tl.where(den_f > 0.0, 1.0 / tl.maximum(den_f, 1e-30), 0.0)
-            acc_f_rot = acc_f_rot * inv_f
-            lse_f = tl.where(
-                den_f > 0.0, max_lse_f + tl.math.log2(tl.maximum(den_f, 1e-30)), -float("inf")
+            zero64 = tl.zeros((), dtype=tl.int64)
+            acc_f_rot, lse_f = _reduce_lse_chunk(
+                out_rot_ptr, lse_ptr, bh_f, m_f, M_pad, split_k, zero64, d, BLOCK_S, D
             )
+            for s_base in range(BLOCK_S, split_k, BLOCK_S):
+                acc_c, lse_c = _reduce_lse_chunk(
+                    out_rot_ptr, lse_ptr, bh_f, m_f, M_pad, split_k, zero64 + s_base, d, BLOCK_S, D
+                )
+                acc_f_rot, lse_f = _merge_lse_pair(acc_f_rot, lse_f, acc_c, lse_c)
         else:
             max_lse_f = -float("inf")
             for s in range(split_k):
@@ -566,17 +646,7 @@ def _split_kv_reduce_unrotate_kernel(
             )
 
     if HAS_FROZEN and HAS_TAIL:
-        m_both = tl.maximum(lse_f, lse_t)
-        has_both = m_both > -float("inf")
-        safe_mb = tl.where(has_both, m_both, 0.0)
-        wf = tl.where(lse_f > -float("inf"), tl.math.exp2(lse_f - safe_mb), 0.0)
-        wt = tl.where(lse_t > -float("inf"), tl.math.exp2(lse_t - safe_mb), 0.0)
-        den_both = wf + wt
-        inv_both = tl.where(den_both > 0.0, 1.0 / tl.maximum(den_both, 1e-30), 0.0)
-        out_final = (acc_f * wf + acc_t * wt) * inv_both
-        lse_final_log2 = tl.where(
-            den_both > 0.0, m_both + tl.math.log2(tl.maximum(den_both, 1e-30)), -float("inf")
-        )
+        out_final, lse_final_log2 = _merge_lse_pair(acc_f, lse_f, acc_t, lse_t)
     elif HAS_FROZEN:
         out_final = acc_f
         lse_final_log2 = lse_f
