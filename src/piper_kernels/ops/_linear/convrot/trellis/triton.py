@@ -4,7 +4,7 @@ All supported CUDA and ROCm targets execute W8A8 bit-exact with ``ConvRotInt8``:
 small batches run fused in-register INT8 GEMV (zero-SMEM Gluon ``dp4a`` for
 ``M = 1..8`` on NVIDIA SM80+; fused ``v_dot4_i32_i8`` for ``M = 1..8`` on AMD
 RDNA4), medium batches run fused Gluon tensor-core W8A8 (SMEM ``mma_v2`` for
-``M = 9..256`` on SM80+; LDS WMMA for ``M = 5..512`` / ``M = 9..512`` on RDNA4),
+``M = 9..256`` on SM80+; LDS WMMA up to ``M = 512`` on RDNA4),
 and remaining shapes/targets stream bounded scratch-decoded N chunks through
 ``ConvRotInt8``.
 """

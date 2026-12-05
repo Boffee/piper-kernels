@@ -29,6 +29,40 @@ from .._policy import GluonW8A8Launch
 from .._splitk_reduce import launch_w8a8_splitk_reduce
 from .policy import Rdna4Int8GemvSchedule
 
+_GFX1201_WAVE_GRID_PERIOD = 2048
+_GFX1201_WAVE_GRID_CLIFF_LO = 2033
+_GFX1201_WAVE_GRID_PAD_OFFSET = 256
+_GFX1201_WIDE_M_MAX_PAD_N = 4352
+
+
+def _resolve_int8_gemv_grid_n(
+    out_features: int,
+    *,
+    block_m: int,
+    num_warps: int,
+    is_splitk: bool,
+) -> int:
+    """Pad wave32 ``grid_x`` past gfx1201's 2048-CTA occupancy-multiple stall windows.
+
+    Extra CTAs exit immediately on ``pid_n >= out_features``. For ``block_m > 4``
+    (higher VGPR count), only pad up through the 2048/4096 cliffs so large
+    ``N`` shapes like 14336 keep balanced multi-wave scheduling.
+    """
+    if (
+        num_warps != 1
+        or is_splitk
+        or out_features < _GFX1201_WAVE_GRID_CLIFF_LO
+        or (block_m > 4 and out_features > _GFX1201_WIDE_M_MAX_PAD_N)
+    ):
+        return out_features
+    cliff_lead = _GFX1201_WAVE_GRID_PERIOD - _GFX1201_WAVE_GRID_CLIFF_LO
+    shifted = out_features + cliff_lead
+    if shifted % _GFX1201_WAVE_GRID_PERIOD < cliff_lead + _GFX1201_WAVE_GRID_PAD_OFFSET:
+        return (
+            shifted // _GFX1201_WAVE_GRID_PERIOD
+        ) * _GFX1201_WAVE_GRID_PERIOD + _GFX1201_WAVE_GRID_PAD_OFFSET
+    return out_features
+
 
 @gluon.jit
 def _store_int8_row(
@@ -42,21 +76,19 @@ def _store_int8_row(
     out_features,
     col_n,
     pid_k,
-    n_in,
     is_splitk: gl.constexpr,
 ):
     """Finalize one linear output scalar for ``(row_m, col_n)`` or store Split-K INT32 partial."""
     total_i32 = gl.sum(acc, axis=0)
     m_in = row_m < rows
-    mask = n_in & m_in
     if is_splitk:
         off = (pid_k.to(gl.int64) * rows.to(gl.int64) + row_m.to(gl.int64)) * out_features + col_n
-        gl.store(out_ptr + off, total_i32, mask=mask)
+        gl.store(out_ptr + off, total_i32, mask=m_in)
     else:
         xs = gl.load(x_scale_ptr + row_m, mask=m_in, other=0.0)
         val = (total_i32.to(gl.float32) * xs) * rscale + bias_val
         off = row_m.to(gl.int64) * out_features + col_n
-        gl.store(out_ptr + off, val.to(out_ptr.dtype.element_ty), mask=mask)
+        gl.store(out_ptr + off, val.to(out_ptr.dtype.element_ty), mask=m_in)
 
 
 @gluon.jit(
@@ -85,28 +117,30 @@ def trellis_int8_dot4_gemv_kernel(
     is_splitk: gl.constexpr,
     has_bias: gl.constexpr,
     unroll_k: gl.constexpr,
+    fast_bpr2: gl.constexpr = False,
 ):
     """Fused RDNA4 wave32 ``ds_bpermute_b32`` + ``v_dot4_i32_i8`` Split-K W8A8 Linear GEMV."""
     gl.static_assert((block_m >= 1) & (block_m <= 8))
 
     pid_n = gl.program_id(0)
+    if pid_n >= out_features:
+        return
     pid_m = gl.program_id(1)
     pid_k = gl.program_id(2) if is_splitk else gl.full((), 0, gl.int32)
-    n0_in = pid_n < out_features
-    n0 = gl.minimum(pid_n, out_features - 1)
+    n0 = pid_n
     bpr64 = blocks_per_row.to(gl.int64)
     row0_blk = n0.to(gl.int64) * bpr64
     num_steps: gl.constexpr = block_size // 2
 
     base_off = gl.load(row_offsets_ptr).to(gl.int64)
-    row_off = gl.load(row_offsets_ptr + n0, mask=n0_in, other=0).to(gl.int64)
-    row_next = gl.load(row_offsets_ptr + n0 + 1, mask=n0_in, other=0).to(gl.int64)
+    row_off = gl.load(row_offsets_ptr + n0).to(gl.int64)
+    row_next = gl.load(row_offsets_ptr + n0 + 1).to(gl.int64)
     rel_off = row_off - base_off
     width_bytes = (row_next - row_off).to(gl.int32)
     row0_base = gl.maximum(rel_off, 0) * bpr64
     eff_code_bits = gl.minimum(gl.maximum(width_bytes, 0) * 8, num_steps * 12)
     eff_sb = eff_code_bits // num_steps
-    ne0 = n0_in & (rel_off >= 0) & (width_bytes > 0)
+    ne0 = (rel_off >= 0) & (width_bytes > 0)
 
     m0 = pid_m * block_m
     m0_safe = gl.minimum(m0, rows - 1).to(gl.int64)
@@ -142,21 +176,18 @@ def trellis_int8_dot4_gemv_kernel(
         block_m=block_m,
         is_splitk=is_splitk,
         unroll_k=unroll_k,
+        fast_bpr2=fast_bpr2,
     )
 
-    rs0 = gl.load(rscale_ptr + n0, mask=n0_in, other=0.0) if not is_splitk else 0.0
-    bi0 = (
-        gl.load(bias_ptr + n0, mask=n0_in, other=0.0).to(gl.float32)
-        if (has_bias and not is_splitk)
-        else 0.0
-    )
+    rs0 = gl.load(rscale_ptr + n0) if not is_splitk else 0.0
+    bi0 = gl.load(bias_ptr + n0).to(gl.float32) if (has_bias and not is_splitk) else 0.0
     for mi in gl.static_range(block_m):
         acc0 = (
             a0_0 if mi == 0 else a0_1 if mi == 1 else a0_2 if mi == 2 else a0_3 if mi == 3 else
             a0_4 if mi == 4 else a0_5 if mi == 5 else a0_6 if mi == 6 else a0_7
         )  # fmt: skip
         _store_int8_row(
-            acc0, x_scale_ptr, out_ptr, rs0, bi0, m0 + mi, rows, out_features, n0, pid_k, n0_in,
+            acc0, x_scale_ptr, out_ptr, rs0, bi0, m0 + mi, rows, out_features, n0, pid_k,
             is_splitk,
         )  # fmt: skip
 
@@ -186,8 +217,15 @@ def launch_w8a8_gemv(
 
     is_splitk = schedule.split_k > 1
     row_scale = scale.reshape(-1)
-    grid = (
+    grid_n = _resolve_int8_gemv_grid_n(
         launch.n,
+        block_m=schedule.block_m,
+        num_warps=schedule.num_warps,
+        is_splitk=is_splitk,
+    )
+    fast_bpr2 = (not is_splitk) and (schedule.block_m == 1) and (launch.blocks_per_row == 2)
+    grid = (
+        grid_n,
         triton.cdiv(launch.m, schedule.block_m),
         schedule.split_k,
     )
@@ -223,6 +261,7 @@ def launch_w8a8_gemv(
             is_splitk=is_splitk,
             has_bias=(not is_splitk) and launch.has_bias,
             unroll_k=schedule.unroll_k,
+            fast_bpr2=fast_bpr2,
             num_warps=schedule.num_warps,
         )
         if partial is not None:
@@ -247,6 +286,7 @@ def compile_int8_gemv(
     block_size: int,
     input_dtype: torch.dtype,
     bias_dtype: torch.dtype | None = None,
+    fast_bpr2: bool = False,
     compile_fn: TritonCompileFn = default_triton_compile,
 ) -> triton.compiler.CompiledKernel:
     """Compile the RDNA4 Gluon INT8 ``v_dot4_i32_i8`` W8A8 GEMV kernel offline for ``target``."""
@@ -280,6 +320,7 @@ def compile_int8_gemv(
         "is_splitk": is_splitk,
         "has_bias": has_bias,
         "unroll_k": schedule.unroll_k,
+        "fast_bpr2": (not is_splitk) and (schedule.block_m == 1) and fast_bpr2,
     }
     attrs = {
         (trellis_int8_dot4_gemv_kernel.arg_names.index(name),): [["tt.divisibility", 16]]

@@ -35,10 +35,10 @@ class Rdna4Int8GemvSchedule:
     """Resolved RDNA4 INT8 ``v_dot4_i32_i8`` W8A8 GEMV launch configuration."""
 
     block_m: int
-    block_n: int
-    num_warps: int
-    split_k: int
-    unroll_k: int
+    split_k: int = 1
+    block_n: int = 1
+    num_warps: int = 1
+    unroll_k: int = 2
 
 
 def _int8_gemv_max_rows(
@@ -48,10 +48,17 @@ def _int8_gemv_max_rows(
     block_size: int,
 ) -> int:
     """Resolve the RDNA4 INT8 GEMV vs Gluon W8A8 batch-size boundary."""
-    # Variable-rate N >= K projections (up/gate/qkv/o) win on Gluon's CTA-level 3-tier
-    # WMMA path starting at M = 5; deep-K (N < K) projections win on GEMV up to M = 8.
-    if block_size >= 64 and out_features >= in_features:
-        return 4
+    # bs=256 fills all 32 lanes with 2 v_dot4 per block and wins up to M = 8 once
+    # K is deep enough to amortize the 8-row epilogue; shallow K (<= 1024) with
+    # wide N (>= 1024) hands off to Gluon WMMA at M = 5.
+    if block_size == 256:
+        return 4 if (in_features <= 1024 and out_features >= 1024) else RDNA4_INT8_GEMV_MAX_ROWS
+    # bs=128 runs 1 v_dot4 per block: wins M = 1..4 on wide N > 2048, WMMA wins at M = 5+.
+    if block_size == 128:
+        return 4 if out_features > 2048 else RDNA4_INT8_GEMV_MAX_ROWS
+    # bs=64 leaves half of wave32 idle: hand off to WMMA on wide N > 2048 starting at M = 2.
+    if block_size == 64:
+        return 1 if out_features > 2048 else RDNA4_INT8_GEMV_MAX_ROWS
     return RDNA4_INT8_GEMV_MAX_ROWS
 
 
@@ -98,19 +105,10 @@ def select_int8_gemv_schedule(
 
     block_m = 1 if rows == 1 else (2 if rows == 2 else (4 if rows <= 4 else 8))
     # Variable-rate rows run block_n=1 for zero-divergence scalar outer tier dispatch.
-    block_n = 1
-    num_warps = 1
-    unroll_k = 2
     split_k = select_generic_split_k(
-        num_sms, rows, out_features, blocks_per_row, weight_bytes, block_m, block_n=block_n
+        num_sms, rows, out_features, blocks_per_row, weight_bytes, block_m, block_n=1
     )
-    return Rdna4Int8GemvSchedule(
-        block_m=block_m,
-        block_n=block_n,
-        num_warps=num_warps,
-        split_k=split_k,
-        unroll_k=unroll_k,
-    )
+    return Rdna4Int8GemvSchedule(block_m=block_m, split_k=split_k)
 
 
 @dataclass(frozen=True, slots=True)
