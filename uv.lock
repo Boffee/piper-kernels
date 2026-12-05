@@ -1,12 +1,10 @@
 version = 1
-revision = 3
+revision = 5
 requires-python = ">=3.14"
 resolution-markers = [
     "sys_platform == 'linux' or sys_platform == 'win32'",
     "sys_platform != 'linux' and sys_platform != 'win32'",
 ]
-
-[manifest]
 
 [[manifest.dependency-metadata]]
 name = "sageattention"
@@ -413,7 +411,7 @@ wheels = [
 
 [[package]]
 name = "piper-kernels"
-version = "0.9.0"
+version = "0.10.0rc1"
 source = { editable = "." }
 dependencies = [
     { name = "torch", version = "2.15.0", source = { registry = "https://pypi.org/simple" }, marker = "sys_platform != 'linux' and sys_platform != 'win32'" },
