@@ -22,7 +22,7 @@ from .._policy import (
 
 NVIDIA_W8A8_GEMV_MAX_ROWS = 8
 NVIDIA_GLUON_W8A8_MAX_ROWS = 256
-_GLUON_SUB256_MAX_ROWS = 128
+_GLUON_MIN_K_PER_SPLIT = 1024
 _GLUON_M16_SPLITK_PARTIAL_BYTES = 16 * 1024 * 1024
 _GLUON_M32_SPLITK_PARTIAL_BYTES = 16 * 1024 * 1024
 _GLUON_M64_SPLITK_PARTIAL_BYTES = 32 * 1024 * 1024
@@ -192,21 +192,11 @@ class NvidiaGluonW8A8Schedule:
         return self.warps_m * self.warps_n
 
 
-_GLUON_REGIMES: tuple[tuple[int, int, int, int, int, int, int, int, int], ...] = (
-    (16, 16, 32, 1, 4, 48, 8, 512, _GLUON_M16_SPLITK_PARTIAL_BYTES),
-    (32, 32, 32, 2, 2, 24, 4, 1024, _GLUON_M32_SPLITK_PARTIAL_BYTES),
-    (64, 64, 64, 4, 2, 12, 4, 1024, _GLUON_M64_SPLITK_PARTIAL_BYTES),
-    (
-        NVIDIA_GLUON_W8A8_MAX_ROWS,
-        128,
-        64,
-        4,
-        4,
-        1,
-        2,
-        1024,
-        _GLUON_M128_SPLITK_PARTIAL_BYTES,
-    ),
+_GLUON_REGIMES: tuple[tuple[int, int, int, int, int, int, int, int], ...] = (
+    (16, 16, 32, 1, 4, 8, 8, _GLUON_M16_SPLITK_PARTIAL_BYTES),
+    (32, 32, 32, 2, 2, 4, 4, _GLUON_M32_SPLITK_PARTIAL_BYTES),
+    (64, 64, 64, 4, 2, 3, 4, _GLUON_M64_SPLITK_PARTIAL_BYTES),
+    (NVIDIA_GLUON_W8A8_MAX_ROWS, 128, 64, 4, 4, 1, 2, _GLUON_M128_SPLITK_PARTIAL_BYTES),
 )
 
 
@@ -230,8 +220,6 @@ def select_gluon_w8a8_schedule(
         or in_features % block_size != 0
     ):
         return None
-    if rows > _GLUON_SUB256_MAX_ROWS and block_size < 256:
-        return None
     block_k = 128 if block_size in (128, 256) else 64
     (
         _,
@@ -241,7 +229,6 @@ def select_gluon_w8a8_schedule(
         warps_n,
         cta_mult,
         max_sk,
-        min_k_per_split,
         max_part_bytes,
     ) = next(entry for entry in _GLUON_REGIMES if rows <= entry[0])
     blocks_per_row = in_features // block_size
@@ -272,7 +259,7 @@ def select_gluon_w8a8_schedule(
         max_part_bytes // max(1, rows * out_features * 4),
         max_sk_i32,
     )
-    min_blocks_per_split = max(2, (min_k_per_split + block_size - 1) // block_size)
+    min_blocks_per_split = max(2, (_GLUON_MIN_K_PER_SPLIT + block_size - 1) // block_size)
     min_weight_bytes = (
         TRELLIS_SPLITK_MIN_WEIGHT_BYTES
         if output_tiles <= max(1, num_sms)
@@ -302,7 +289,7 @@ def select_gluon_w8a8_schedule(
         warps_m=warps_m,
         warps_n=warps_n,
         split_k=split_k,
-        maxnreg=gluon_w8a8_maxnreg(target, block_size, block_m),
+        maxnreg=gluon_w8a8_maxnreg(target, block_size),
     )
 
 

@@ -21,7 +21,7 @@ from piper_kernels._triton.primitives import (
     default_triton_compile,
 )
 from piper_kernels._triton.runtime import device_context
-from piper_kernels.weights.trellis._nvidia import gluon_w8a8_launch_opts, gluon_w8a8_mma_k
+from piper_kernels.weights.trellis._nvidia import gluon_w8a8_launch_opts
 from piper_kernels.weights.trellis._nvidia.gluon_w8a8 import gluon_w8a8_tile_matmul
 
 from .._policy import GluonW8A8Launch
@@ -57,7 +57,6 @@ def trellis_gluon_w8a8_kernel(
     block_m: gl.constexpr,
     block_n: gl.constexpr,
     block_k: gl.constexpr,
-    mma_k: gl.constexpr,
     warps_m: gl.constexpr,
     warps_n: gl.constexpr,
     block_size: gl.constexpr,
@@ -115,7 +114,6 @@ def trellis_gluon_w8a8_kernel(
         block_m=block_m,
         block_n=block_n,
         block_k=block_k,
-        mma_k=mma_k,
         warps_m=warps_m,
         warps_n=warps_n,
         block_size=block_size,
@@ -148,7 +146,6 @@ def launch_w8a8(
         return False
 
     is_splitk = schedule.split_k > 1
-    mma_k = gluon_w8a8_mma_k(schedule.block_m, schedule.block_k)
     grid: tuple[int, ...] = (
         (schedule.split_k, launch.m_tiles * launch.n_tiles)
         if is_splitk
@@ -183,7 +180,6 @@ def launch_w8a8(
             block_m=schedule.block_m,
             block_n=schedule.block_n,
             block_k=schedule.block_k,
-            mma_k=mma_k,
             warps_m=schedule.warps_m,
             warps_n=schedule.warps_n,
             block_size=launch.block_size,
@@ -240,7 +236,6 @@ def compile_gluon_w8a8(
         "block_m": schedule.block_m,
         "block_n": schedule.block_n,
         "block_k": schedule.block_k,
-        "mma_k": gluon_w8a8_mma_k(schedule.block_m, schedule.block_k),
         "warps_m": schedule.warps_m,
         "warps_n": schedule.warps_n,
         "block_size": block_size,

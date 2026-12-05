@@ -3385,7 +3385,7 @@ def test_gpu_small_batch_edge_cases_and_launch_counts() -> None:
         _, launches = _record_triton_launches(
             lambda x_r=x_r, ids_r=ids_r, wts_r=wts_r, w=w: moe_ffn(x_r, w, ids_r, wts_r)
         )
-        use_gemv = (_is_rdna4_gpu() and rows_cnt <= 4) or sm80_plus_available()
+        use_gemv = (_is_rdna4_gpu() or sm80_plus_available()) and rows_cnt <= 4
         if use_gemv:
             assert launches.count("moe_bucket_tokens_kernel") == 1
             assert launches.count("int8_moe_gemv_kernel") == 2
@@ -3504,20 +3504,20 @@ def test_gpu_small_batch_splitk_with_misses() -> None:
         seed=771 + group_size,
     )
     slot_map = torch.tensor([1, -1, 0], device="cuda", dtype=torch.int64)
-    for rows in (4, 8):
+    for rows in (2, 8):
         x = torch.randn((rows, 16384), device="cuda", dtype=dtype)
         ids = torch.tensor(
             [[0, 1], [1, 2], [2, 0], [1, 1]], device="cuda", dtype=torch.int64
-        ).repeat(rows // 4, 1)
+        ).repeat((rows + 3) // 4, 1)[:rows]
         wts = torch.tensor(
             [[0.6, 0.4], [0.3, 0.7], [0.5, 0.5], [0.5, 0.5]], device="cuda", dtype=dtype
-        ).repeat(rows // 4, 1)
+        ).repeat((rows + 3) // 4, 1)[:rows]
         actual, launches = _record_triton_launches(
             lambda x=x, ids=ids, wts=wts: moe_ffn(
                 x, weights, ids, wts, expert_to_slot=slot_map, active_slots_hint=1
             )
         )
-        if (_is_rdna4_gpu() or sm80_plus_available()) and rows <= 4:
+        if (_is_rdna4_gpu() or sm80_plus_available()) and rows <= 2:
             assert "int8_moe_gemv_kernel" in launches
         else:
             assert "int8_moe_grouped_gemm_kernel" in launches
@@ -3535,19 +3535,17 @@ def test_gpu_small_batch_splitk_with_misses() -> None:
             device="cuda",
             seed=772 + group_size,
         )
-        x4 = torch.randn((4, 16384), device="cuda", dtype=dtype)
-        ids4 = torch.tensor([[0, 1], [1, 2], [2, 0], [1, 1]], device="cuda", dtype=torch.int64)
-        wts4 = torch.tensor(
-            [[0.6, 0.4], [0.3, 0.7], [0.5, 0.5], [0.5, 0.5]], device="cuda", dtype=dtype
+        x2 = torch.randn((2, 16384), device="cuda", dtype=dtype)
+        ids2 = torch.tensor([[0, 1], [1, 2]], device="cuda", dtype=torch.int64)
+        wts2 = torch.tensor([[0.6, 0.4], [0.3, 0.7]], device="cuda", dtype=dtype)
+        actual2, launches2 = _record_triton_launches(
+            lambda: moe_ffn(x2, w_narrow, ids2, wts2, expert_to_slot=slot_map, active_slots_hint=1)
         )
-        actual4, launches4 = _record_triton_launches(
-            lambda: moe_ffn(x4, w_narrow, ids4, wts4, expert_to_slot=slot_map, active_slots_hint=1)
-        )
-        assert "int8_moe_gemv_kernel" in launches4
-        assert "moe_splitk_reduce_kernel" in launches4
+        assert "int8_moe_gemv_kernel" in launches2
+        assert "moe_splitk_reduce_kernel" in launches2
         _assert_matches_reference(
-            actual4,
-            _reference_for_weights(x4, w_narrow, ids4, wts4, expert_to_slot=slot_map),
+            actual2,
+            _reference_for_weights(x2, w_narrow, ids2, wts2, expert_to_slot=slot_map),
             weight_format=weight_format,
             dtype=dtype,
         )
@@ -8674,12 +8672,12 @@ def test_nvidia_batched_sparse_variable_trellis_schedule_and_offline_zero_spills
             assert other.num_warps == 4
             assert other.maxnreg is None
 
-        # SM12x Gluon W8A8 sets maxnreg=128 on bs=256 tiles with block_m <= 64 only.
+        # SM12x Gluon W8A8 sets maxnreg=128 on all bs=256 tiles.
         for bs in (64, 128, 256):
             for avg_m in (16, 32, 64, 128):
                 g_sched = resolve_gluon(target, avg_m=avg_m, block_size=bs)
                 assert g_sched is not None
-                exp_gluon_mr = 128 if (arch in (120, 121) and bs == 256 and avg_m <= 64) else None
+                exp_gluon_mr = 128 if (arch in (120, 121) and bs == 256) else None
                 assert g_sched.maxnreg == exp_gluon_mr
 
         # Offline zero-spill compilation for sparse batched Trellis (rows=4, K=4, slots=32).
@@ -9050,7 +9048,7 @@ def test_offline_nvidia_int8_dp4a_gemv_matrix_and_exclusions(target: GPUTarget) 
         (1, 8, 128, 2, False, 4096, 768),
         (4, 8, 128, 1, False, 4096, 1536),
         (64, 8, 128, 1, False, 4096, 1536),
-        (128, 8, 128, 1, True, 4096, 1536),
+        (128, 8, 256, 1, True, 4096, 1536),
     ):
         compiled = _compile_nvidia_and_assert_clean(
             target,
@@ -9102,10 +9100,16 @@ def test_offline_nvidia_int8_dp4a_gemv_matrix_and_exclusions(target: GPUTarget) 
             assert expect_vec in narrow["int8_gemv_up"].asm["ptx"]
             assert expect_vec in narrow["int8_gemv_down_fused"].asm["ptx"]
 
-    # 3. Exclusions: avg_m > 8 (batched or prefill) and num_pairs > 1024 route to grouped GEMM
+    # 3. Exclusions: avg_m > 4 (batched or prefill) and num_pairs > 1024 route to grouped GEMM
     #    with distinct tile hashes across the 16 / 32 / 64 avg_m prefill tiers.
     tier_hashes: list[str] = []
-    for rows, top_k, num_slots in ((8, 2, 1), (32, 2, 4), (256, 8, 64), (512, 8, 64)):
+    for rows, top_k, num_slots in (
+        (8, 2, 1),
+        (32, 2, 4),
+        (128, 8, 128),
+        (256, 8, 64),
+        (512, 8, 64),
+    ):
         excluded = _compile_nvidia_and_assert_clean(
             target,
             check_int8_mma=True,
@@ -9333,7 +9337,7 @@ def test_gpu_nvidia_int8_dp4a_gemv_regimes_splitk_and_compile() -> None:
             dtype=torch.bfloat16,
         )
 
-    # 2. Sparse mid-batch prefill (avg_m=4/8 -> dp4a bm=8) vs dense (avg_m=16 -> grouped GEMM)
+    # 2. Sparse mid-batch prefill (avg_m<=4 -> dp4a bm=8) vs dense (avg_m>=8 -> grouped GEMM)
     #    and single-frame torch.compile(fullgraph=True, dynamic=True) across all regimes.
     w_reg = _make_moe_weights(
         16,
@@ -9362,7 +9366,7 @@ def test_gpu_nvidia_int8_dp4a_gemv_regimes_splitk_and_compile() -> None:
         if rows == 1:
             assert "int8_moe_gemv_kernel" in launches_b
             assert "int8_moe_down_fused_kernel" in launches_b
-        elif rows <= 64:
+        elif rows <= 32:
             assert launches_b.count("int8_moe_gemv_kernel") == 2
             assert "int8_moe_grouped_gemm_kernel" not in launches_b
         else:

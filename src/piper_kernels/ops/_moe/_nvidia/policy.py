@@ -25,7 +25,7 @@ from .._schedule import (
 
 NVIDIA_INT8_PREFILL_SPARSE_MAX_AVG_M = 16
 NVIDIA_INT8_PREFILL_MID_MAX_AVG_M = 32
-NVIDIA_MOE_RAW_INT8_GEMV_MAX_AVG_M = 8
+NVIDIA_MOE_RAW_INT8_GEMV_MAX_AVG_M = 4
 NVIDIA_MOE_RAW_INT8_GEMV_BLOCK_M = 8
 
 
@@ -321,7 +321,7 @@ def resolve_trellis_gluon_w8a8_schedule(
         block_k=128 if block_size in (128, 256) else 64,
         warps_m=warps_m,
         warps_n=warps_n,
-        maxnreg=gluon_w8a8_maxnreg(target, block_size, block_m),
+        maxnreg=gluon_w8a8_maxnreg(target, block_size),
     )
 
 
