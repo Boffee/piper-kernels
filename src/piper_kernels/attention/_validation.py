@@ -8,6 +8,7 @@ from piper_kernels._validation import validate_positive_finite_float
 
 _SUPPORTED_DTYPES = (torch.float16, torch.bfloat16)
 _SUPPORTED_HEAD_DIMS = (64, 128)
+SINK_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 
 
 def _validate_tensor(operator: str, name: str, tensor: torch.Tensor) -> None:
@@ -119,3 +120,74 @@ def validate_attention_inputs(
         scale,
         f"{operator} scale must be finite and positive",
     )
+
+
+def validate_attention_sinks(
+    operator: str,
+    sinks: torch.Tensor | None,
+    *,
+    heads: int | torch.SymInt,
+    device: torch.device,
+    allowed_dtypes: tuple[torch.dtype, ...] = SINK_DTYPES,
+    check_autograd: bool = True,
+) -> None:
+    """Validate optional 1-D per-head ``[heads]`` natural-log attention sinks."""
+    if sinks is None:
+        return
+    if not isinstance(sinks, torch.Tensor):
+        raise TypeError(f"{operator} sinks must be a torch.Tensor or None")
+    if sinks.layout is not torch.strided:
+        raise ValueError(f"{operator} sinks must use strided layout")
+    if sinks.device != device:
+        raise ValueError(f"{operator} sinks must share device {device}, got {sinks.device}")
+    if sinks.dtype not in allowed_dtypes:
+        dtype_list = ", ".join(str(dt).removeprefix("torch.") for dt in allowed_dtypes)
+        raise ValueError(f"{operator} sinks must use {dtype_list}, got {sinks.dtype}")
+    if sinks.ndim != 1 or sinks.shape[0] != heads:
+        raise ValueError(f"{operator} sinks must have shape ({heads},), got {tuple(sinks.shape)}")
+    if check_autograd and torch.is_grad_enabled() and sinks.requires_grad:
+        raise RuntimeError(
+            f"{operator} is an inference-only operator and does not support autograd"
+        )
+
+
+def fold_attention_sink(
+    output: torch.Tensor,
+    lse_kv: torch.Tensor,
+    sink_logits: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fold natural-log sink logits (broadcastable to ``lse_kv``) into ``(output, lse_kv)``."""
+    sink = sink_logits.to(dtype=lse_kv.dtype).broadcast_to(lse_kv.shape)
+    kv_nan = torch.isnan(lse_kv) | torch.isposinf(lse_kv)
+    sink_nan = torch.isnan(sink) | torch.isposinf(sink)
+    is_nan = kv_nan | sink_nan
+    kv_valid = (lse_kv != -float("inf")) & (~kv_nan)
+    sink_valid = (sink != -float("inf")) & (~sink_nan)
+    both_valid = kv_valid & sink_valid
+
+    safe_kv = torch.where(both_valid, lse_kv, 0.0)
+    safe_sink = torch.where(both_valid, sink, 0.0)
+    m = torch.maximum(safe_kv, safe_sink)
+    w_kv = torch.exp(safe_kv - m)
+    w_sink = torch.exp(safe_sink - m)
+    den = w_kv + w_sink
+    out_scale = torch.where(
+        is_nan,
+        float("nan"),
+        torch.where(both_valid, w_kv / den, torch.where(kv_valid, 1.0, 0.0)),
+    )
+    folded_out = torch.where(
+        is_nan.unsqueeze(-1),
+        float("nan"),
+        torch.where(kv_valid.unsqueeze(-1), output * out_scale.unsqueeze(-1), 0.0),
+    )
+    folded_lse = torch.where(
+        is_nan,
+        float("nan"),
+        torch.where(
+            both_valid,
+            m + torch.log(den),
+            torch.where(kv_valid, lse_kv, torch.where(sink_valid, sink, -float("inf"))),
+        ),
+    )
+    return folded_out, folded_lse

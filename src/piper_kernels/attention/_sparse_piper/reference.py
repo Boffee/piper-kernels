@@ -10,6 +10,7 @@ from piper_kernels.attention._kernels.qk_quantization.int8.sage.reference import
     quantize_tile_centered_query_key,
 )
 from piper_kernels.attention._kernels.sparse_piper.layout import TILE_ROWS as _BLOCK_ROWS
+from piper_kernels.attention._validation import fold_attention_sink
 
 from ._budget import _normalize_head_keep_ratios, _resolve_route_layout
 from ._contracts import routing_mode_from_name, valid_block_rows
@@ -151,7 +152,7 @@ def _resolve_reference_routes(
     )
 
 
-def reference_sparse_piper_attention(  # noqa: PLR0915
+def reference_sparse_piper_attention(  # noqa: PLR0913, PLR0915
     query: torch.Tensor,
     key: torch.Tensor,
     value: torch.Tensor,
@@ -163,6 +164,7 @@ def reference_sparse_piper_attention(  # noqa: PLR0915
     sparse_query_blocks: int | None = None,
     head_keep_ratios: Sequence[float] | None = None,
     routing: str = "minmax",
+    sinks: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Evaluate the selected quantized Sparse Piper algorithm in PyTorch.
 
@@ -335,7 +337,11 @@ def reference_sparse_piper_attention(  # noqa: PLR0915
                         )
                     running_max = next_max
 
-                block_output = numerator / (denominator.clamp_min(1e-30)[:, None] * _P_UINT8_RANGE)
+                safe_denom = denominator.clamp_min(1e-30)
+                block_output = numerator / (safe_denom[:, None] * _P_UINT8_RANGE)
+                if sinks is not None:
+                    lse_kv = running_max + torch.log(safe_denom)
+                    block_output, _ = fold_attention_sink(block_output, lse_kv, sinks[head])
                 output[batch_index, head, query_start:query_stop] = block_output.to(query.dtype)
 
     return output.transpose(1, 2).contiguous()
@@ -351,6 +357,7 @@ def reference_exact_sparse_attention(
     scale: float,
     block_lengths: torch.Tensor | None = None,
     sparse_query_blocks: int | None = None,
+    sinks: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Apply the same routes with exact BF16 inputs and FP32 attention math."""
     batch, sequence, heads, _head_dim = query.shape
@@ -384,7 +391,9 @@ def reference_exact_sparse_attention(
                 if valid_keys is not None:
                     scores = scores.masked_fill(~valid_keys[None, :], -float("inf"))
                 probability = torch.softmax(scores, dim=-1)
-                output[batch_index, query_start:query_stop, head] = (
-                    probability @ selected_value
-                ).to(value.dtype)
+                block_output = probability @ selected_value
+                if sinks is not None:
+                    lse_kv = torch.logsumexp(scores, dim=-1)
+                    block_output, _ = fold_attention_sink(block_output, lse_kv, sinks[head])
+                output[batch_index, query_start:query_stop, head] = block_output.to(value.dtype)
     return output

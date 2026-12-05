@@ -54,8 +54,10 @@ from piper_kernels.attention._kernels.piper._amd.fragments import (
 from piper_kernels.attention._kernels.piper.gluon import (
     advance_tile_max,
     advance_tile_max_safe,
+    fold_attention_sink_log2,
     max_propagate_nan,
 )
+from piper_kernels.attention._validation import validate_attention_sinks
 
 from .. import _quantization
 from .._validation import (
@@ -317,19 +319,12 @@ def _fold_safe_value_mean(numerator, chunk_denom, value_mean):
 
 
 @gluon.jit
-def _normalize_safe_output(numerator, denominator, running_max):
-    """Normalize FP32 numerator with empty-row guards and return output/mask/denom."""
+def _finalize_safe_output(numerator, denominator, running_max, running_bias):
+    """Normalize FP32 numerator and natural-log LSE with empty-row guards."""
     has_any = running_max != -float("inf")
     safe_denom = gl.where(has_any & (denominator != 0.0), denominator, 1.0)
     inverse_denominator = 1.0 / (safe_denom * 255.0)
     output = gl.where(has_any[:, :, None], numerator * inverse_denominator[:, :, None], 0.0)
-    return output, has_any, safe_denom
-
-
-@gluon.jit
-def _finalize_safe_output(numerator, denominator, running_max, running_bias):
-    """Normalize FP32 numerator and natural-log LSE with empty-row guards."""
-    output, has_any, safe_denom = _normalize_safe_output(numerator, denominator, running_max)
     lse = gl.where(
         has_any,
         ((running_max + running_bias) + gl.log2(safe_denom)) * _GL_LN2,
@@ -353,6 +348,7 @@ def _finalize_safe_output(numerator, denominator, running_max, running_bias):
         "stride_om",
         "stride_lb",
         "stride_lh",
+        "stride_s",
         "window_left",
         "window_right",
     ]
@@ -389,6 +385,9 @@ def _dense_piper_kernel(  # noqa: PLR0912, PLR0915
     store_lse: gl.constexpr = False,
     window_left=-1,
     window_right=-1,
+    sinks_ptr=None,
+    stride_s=0,
+    has_sink: gl.constexpr = False,
 ):
     is_causal_mode: gl.constexpr = window_mode == "causal"
     is_windowed_mode: gl.constexpr = window_mode == "windowed"
@@ -648,8 +647,17 @@ def _dense_piper_kernel(  # noqa: PLR0912, PLR0915
         else:
             numerator += (chunk_denom * 255.0)[:, :, None] * value_mean[:, None, :]
         gl.barrier()
-    if safe_softmax:
-        output, lse = _finalize_safe_output(numerator, denominator, running_max, running_bias)
+    if safe_softmax or has_sink:
+        if has_sink:
+            has_any = running_max != -float("inf")
+            safe_denom = gl.where(has_any & (denominator != 0.0), denominator, 1.0)
+            lse_kv_log2 = (running_max + running_bias) + gl.log2(safe_denom)
+            sink_ln = gl.load(sinks_ptr + head * stride_s).to(gl.float32)
+            out_scale, lse = fold_attention_sink_log2(lse_kv_log2, has_any, sink_ln)
+            row_scale = out_scale * (1.0 / (safe_denom * 255.0))
+            output = numerator * row_scale[:, :, None]
+        else:
+            output, lse = _finalize_safe_output(numerator, denominator, running_max, running_bias)
         if store_lse:
             gl.store(
                 lse_ptr + batch * stride_lb + head * stride_lh + output_rows[None, :].to(gl.int64),
@@ -777,6 +785,7 @@ def _launch_window_into(
     query_start: int,
     rows: int,
     lse: torch.Tensor | None = None,
+    sinks: torch.Tensor | None = None,
 ) -> torch.Tensor:
     batch, heads, _, head_dim = query.shape
     query_storage = query.data.shape[2]
@@ -818,6 +827,9 @@ def _launch_window_into(
             store_lse=lse is not None,
             window_left=-1 if eff_left is None else eff_left,
             window_right=-1 if eff_right is None else eff_right,
+            sinks_ptr=sinks,
+            stride_s=0 if sinks is None else sinks.stride(0),
+            has_sink=sinks is not None,
             num_warps=4,
             num_stages=1,
             llvm_fn_attrs=_LLVM_FN_ATTRS,
@@ -833,6 +845,7 @@ def launch_attention_into(
     query_start: int = 0,
     query_rows: int | None = None,
     lse: torch.Tensor | None = None,
+    sinks: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Fill a caller-owned output for an aligned window of prepared Q."""
     batch, heads, query_length, head_dim = query.shape
@@ -857,6 +870,12 @@ def launch_attention_into(
             shape=(batch, heads, rows),
             device=query.data.device,
         )
+    validate_attention_sinks(
+        "Piper Attention",
+        sinks,
+        heads=heads,
+        device=query.data.device,
+    )
     if batch == 0:
         return output
     return _launch_window_into(
@@ -866,6 +885,7 @@ def launch_attention_into(
         query_start=query_start,
         rows=rows,
         lse=lse,
+        sinks=sinks,
     )
 
 
@@ -883,6 +903,7 @@ def run_attention(
     *,
     window_left: int | None = None,
     window_right: int | None = None,
+    sinks: torch.Tensor | None = None,
     return_lse: bool = False,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     if query.shape[0] == 0:
@@ -904,7 +925,9 @@ def run_attention(
         if return_lse
         else None
     )
-    output = launch_attention_into(prepared.context, prepared.query, prepared.output, lse=lse)
+    output = launch_attention_into(
+        prepared.context, prepared.query, prepared.output, lse=lse, sinks=sinks
+    )
     if return_lse:
         assert lse is not None
         return output, lse

@@ -7,7 +7,10 @@ from torch._guards import detect_fake_mode
 
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels._validation import validate_nonnegative_int
-from piper_kernels.attention._validation import validate_attention_inputs
+from piper_kernels.attention._validation import (
+    validate_attention_inputs,
+    validate_attention_sinks,
+)
 
 from . import _backend
 
@@ -45,6 +48,7 @@ def _triton_piper_attention(
     window_left: int = -1,
     window_right: int = -1,
     return_lse: bool = False,
+    sinks: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Run the selected native preparation and integer-PV recurrence."""
     eff_left, eff_right = _decode_op_window(window_left, window_right)
@@ -62,6 +66,7 @@ def _triton_piper_attention(
         is_causal,
         window_left=eff_left,
         window_right=eff_right,
+        sinks=sinks,
         return_lse=return_lse,
     )
     if return_lse:
@@ -81,6 +86,7 @@ def _triton_piper_attention_fake(
     window_left: int = -1,
     window_right: int = -1,
     return_lse: bool = False,
+    _sinks: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     _validate_op_window_bound(window_left, "window_left")
     _validate_op_window_bound(window_right, "window_right")
@@ -101,6 +107,7 @@ def _validate_inputs(
     is_causal: bool,
     window_left: int | None,
     window_right: int | None,
+    sinks: torch.Tensor | None,
     return_lse: bool,
 ) -> tuple[float, int, int]:
     if not isinstance(is_causal, bool):
@@ -115,6 +122,12 @@ def _validate_inputs(
         scale,
         is_causal,
         allow_gqa=True,
+    )
+    validate_attention_sinks(
+        "Piper Attention",
+        sinks,
+        heads=query.shape[1],
+        device=query.device,
     )
     resolved_left = (
         -1
@@ -145,6 +158,7 @@ def piper_attention(
     is_causal: bool = False,
     window_left: int | None = None,
     window_right: int | None = None,
+    sinks: torch.Tensor | None = None,
     return_lse: Literal[False] = False,
 ) -> torch.Tensor: ...
 
@@ -159,6 +173,7 @@ def piper_attention(
     is_causal: bool = False,
     window_left: int | None = None,
     window_right: int | None = None,
+    sinks: torch.Tensor | None = None,
     return_lse: Literal[True],
 ) -> tuple[torch.Tensor, torch.Tensor]: ...
 
@@ -173,6 +188,7 @@ def piper_attention(
     is_causal: bool = False,
     window_left: int | None = None,
     window_right: int | None = None,
+    sinks: torch.Tensor | None = None,
     return_lse: bool = False,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]: ...
 
@@ -186,6 +202,7 @@ def piper_attention(
     is_causal: bool = False,
     window_left: int | None = None,
     window_right: int | None = None,
+    sinks: torch.Tensor | None = None,
     return_lse: bool = False,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Compute dense, causal, or windowed quantized attention, including grouped queries.
@@ -205,7 +222,12 @@ def piper_attention(
     distances (or ``None`` for unlimited): query position ``q_pos`` attends
     key position ``k_pos`` iff ``q_pos - window_left <= k_pos <= q_pos + eff_right``.
     Queries whose visible key intersection is empty return ``0.0`` output and
-    ``-inf`` LSE.
+    ``-inf`` LSE (or ``sinks`` when ``sinks`` is provided).
+
+    Optional ``sinks`` adds a natural-log logit to each query's softmax
+    denominator with zero value contribution (``O * sigmoid(LSE - s)`` and
+    ``logaddexp(LSE, s)``). Accepts strided 1-D FP16, BF16, or FP32 tensors on
+    the query device with shape ``[query_heads]``.
 
     Pass ``return_lse=True`` to receive ``(output, lse)`` with FP32 natural-log
     ``lse`` of shape ``[batch, query_heads, query_sequence]``. Without
@@ -231,13 +253,13 @@ def piper_attention(
         is_causal,
         window_left,
         window_right,
+        sinks,
         return_lse,
     )
     if query.device.type != "meta":
         is_compiling = torch.compiler.is_compiling()
-        is_standalone_fake = (not is_compiling) and (
-            detect_fake_mode((query, key, value)) is not None
-        )
+        fake_inputs = (query, key, value) if sinks is None else (query, key, value, sinks)
+        is_standalone_fake = (not is_compiling) and (detect_fake_mode(fake_inputs) is not None)
         if is_standalone_fake:
             if query.device.type != "cuda":
                 raise ValueError(
@@ -260,6 +282,7 @@ def piper_attention(
         resolved_left,
         resolved_right,
         return_lse,
+        sinks,
     )
     return (output, lse) if return_lse else output
 

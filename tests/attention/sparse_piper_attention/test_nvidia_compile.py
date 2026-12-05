@@ -33,8 +33,8 @@ def _tensor_descriptor_type(rows: int, cols: int) -> str:
     return f"tensordesc<i8[{rows},{cols}],{layout!r}>"
 
 
-def _common_pointer_signature() -> dict[str, str]:
-    return {
+def _common_pointer_signature(*, has_sink: bool = False) -> dict[str, str]:
+    sig = {
         "query_scale_ptr": "*fp32",
         "key_scale_ptr": "*fp32",
         "key_center_ptr": "*i8",
@@ -48,7 +48,11 @@ def _common_pointer_signature() -> dict[str, str]:
         "head_keep_blocks_ptr": "*i32",
         "route_head_offsets_ptr": "*i32",
         "output_ptr": "*bf16",
+        "sinks_ptr": "*fp32" if has_sink else "constexpr",
     }
+    if has_sink:
+        sig.update(stride_s="i64")
+    return sig
 
 
 def _aligned_attrs(kernel, signature: dict[str, str]) -> dict[tuple[int], list[list[object]]]:
@@ -101,6 +105,8 @@ def test_sm120_d128_recurrence_keeps_two_cta_smem_and_low_spills(
         "skip_dense_routing": False,
         "mask_output_tail": mask_output_tail,
         "use_tma": True,
+        "has_sink": False,
+        "sinks_ptr": None,
     }
     signature = {name: "i32" for name in kernel.arg_names if name not in constants}
     signature.update(
@@ -150,6 +156,8 @@ def test_sm120_d64_schedules_compile_within_budgets(
         "skip_dense_routing": skip_dense_routing,
         "mask_output_tail": False,
         "use_tma": True,
+        "has_sink": False,
+        "sinks_ptr": None,
     }
     signature = {name: "i32" for name in kernel.arg_names if name not in constants}
     signature.update(
@@ -195,6 +203,8 @@ def test_sm8x_async_copy_kernels_compile_within_stack_budget(monkeypatch, archit
         "skip_dense_routing": False,
         "mask_output_tail": True,
         "use_tma": False,
+        "has_sink": False,
+        "sinks_ptr": None,
     }
     signature = {name: "i32" for name in kernel.arg_names if name not in constants}
     signature.update(
@@ -219,4 +229,60 @@ def test_sm8x_async_copy_kernels_compile_within_stack_budget(monkeypatch, archit
     assert ".s32.s8.s8.s32" in compiled.asm["ptx"]
     assert ".s32.u8.s8.s32" in compiled.asm["ptx"]
     assert "piper_attention_u8s8_dot_marker" not in compiled.asm["ptx"]
+    assert stack_frame_bytes(compiled.asm["cubin"]) <= ATTENTION_STACK_BUDGET_BYTES
+
+
+@pytest.mark.parametrize(
+    ("architecture", "head_dim", "use_tma"),
+    [(80, 128, False), (89, 128, False), (120, 64, True), (120, 128, True)],
+)
+def test_nvidia_sparse_sinks_compile_within_budgets(monkeypatch, architecture, head_dim, use_tma):
+    kernel = gluon._sparse_piper_attention_kernel
+    constants = {
+        "query_heads_per_kv_head": 1,
+        "head_dim": head_dim,
+        "mask_block_lengths": False,
+        "mask_ragged_tail": True,
+        "has_dense_query_suffix": True,
+        "apply_coarse_residual": True,
+        "block_m": TILE_ROWS,
+        "mma_warps": 4,
+        "skip_dense_routing": False,
+        "mask_output_tail": True,
+        "use_tma": use_tma,
+        "has_sink": True,
+    }
+    signature = {name: "i32" for name in kernel.arg_names if name not in constants}
+    if use_tma:
+        signature.update(
+            query_operand=_tensor_descriptor_type(TILE_ROWS, head_dim),
+            key_operand=_tensor_descriptor_type(TILE_ROWS, head_dim),
+            value_operand=_tensor_descriptor_type(head_dim, TILE_ROWS),
+            **_common_pointer_signature(has_sink=True),
+        )
+    else:
+        signature.update(
+            query_operand="*i8",
+            key_operand="*i8",
+            value_operand="*i8",
+            **_common_pointer_signature(has_sink=True),
+        )
+    source = GluonASTSource(
+        kernel, signature, constexprs=constants, attrs=_aligned_attrs(kernel, signature)
+    )
+    options: dict[str, object] = {"num_warps": 4, "num_stages": 1}
+    if not use_tma:
+        max_registers = policy.select_sm8x_max_registers(head_dim)
+        if max_registers is not None:
+            options["maxnreg"] = max_registers
+    monkeypatch.setattr(
+        triton.knobs.runtime, "add_stages_inspection_hook", _MixedInt8StageHook(None)
+    )
+    compiled = triton.compile(source, target=GPUTarget("cuda", architecture, 32), options=options)
+    assert compiled.asm["cubin"]
+    assert ".s32.s8.s8.s32" in compiled.asm["ptx"]
+    assert ".s32.u8.s8.s32" in compiled.asm["ptx"]
+    assert "piper_attention_u8s8_dot_marker" not in compiled.asm["ptx"]
+    if use_tma:
+        assert compiled.metadata.shared <= _SM120_TWO_CTA_SHARED_MEMORY_LIMIT
     assert stack_frame_bytes(compiled.asm["cubin"]) <= ATTENTION_STACK_BUDGET_BYTES

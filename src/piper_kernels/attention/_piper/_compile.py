@@ -160,6 +160,7 @@ def compile_merge_attention_lse_kernel(  # noqa: PLR0912
     head_dim: int = 128,
     num_waves: int = 2,
     is_contiguous: bool = True,
+    has_sink: bool = False,
     compile_fn: Callable[[object, object, dict[str, object]], object] | None = None,
 ) -> object:
     """Offline-compile the unified 1..8-wave LSE merge kernel for ``target``."""
@@ -178,6 +179,7 @@ def compile_merge_attention_lse_kernel(  # noqa: PLR0912
         "exact_d": exact_d,
         "num_waves": num_waves,
         "is_contiguous": is_contiguous,
+        "has_sink": has_sink,
     }
     overrides: dict[str, str] = {
         "out_dst_ptr": f"*{triton_dtype}",
@@ -196,8 +198,13 @@ def compile_merge_attention_lse_kernel(  # noqa: PLR0912
             constants[f"lse_{wave_idx}_ptr"] = None
             overrides[f"out_{wave_idx}_ptr"] = "constexpr"
             overrides[f"lse_{wave_idx}_ptr"] = "constexpr"
+    if has_sink:
+        overrides["sinks_ptr"] = "*fp32"
+    else:
+        constants["sinks_ptr"] = None
+        overrides["sinks_ptr"] = "constexpr"
     if is_contiguous:
-        for field in MERGE_STRIDE_FIELDS:
+        for field in (*MERGE_STRIDE_FIELDS, "ss0", "ss1", "ss2", "ss3"):
             constants[field] = None
             overrides[field] = "constexpr"
     else:
@@ -210,6 +217,12 @@ def compile_merge_attention_lse_kernel(  # noqa: PLR0912
                 for field in wave_fields:
                     constants[field] = None
                     overrides[field] = "constexpr"
+        for field in ("ss0", "ss1", "ss2", "ss3"):
+            if has_sink:
+                overrides[field] = "i64"
+            else:
+                constants[field] = None
+                overrides[field] = "constexpr"
     merge_source = build_kernel_source(
         _merge_two_attention_waves_kernel,
         constants=constants,

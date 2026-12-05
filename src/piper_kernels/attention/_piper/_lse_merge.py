@@ -258,6 +258,12 @@ def _merge_two_attention_waves_kernel(  # noqa: PLR0912, PLR0915
     exact_d: tl.constexpr,
     num_waves: tl.constexpr,
     is_contiguous: tl.constexpr,
+    sinks_ptr=None,
+    ss0=None,
+    ss1=None,
+    ss2=None,
+    ss3=None,
+    has_sink: tl.constexpr = False,
 ):
     """Merge 1..8 attention waves and natural-log LSE values into ``(out_dst, lse_dst)``."""
     row = tl.program_id(0).to(tl.int64)
@@ -335,6 +341,16 @@ def _merge_two_attention_waves_kernel(  # noqa: PLR0912, PLR0915
         l_vals += (l_w,)
         v_vals += (v_w,)
 
+    if has_sink:
+        s_val = _load_wave_lse(sinks_ptr, row, idx, (ss0, ss1, ss2, ss3), is_contiguous)
+        s_nan = (s_val != s_val) | (s_val == float("inf"))
+        s_valid = (s_val != -float("inf")) & (~s_nan)
+        has_nan = has_nan | s_nan
+        max_l = tl.maximum(max_l, tl.where(s_valid, s_val, -float("inf")))
+    else:
+        s_val = tl.full((), -float("inf"), dtype=tl.float32)
+        s_valid = tl.full((), False, dtype=tl.int1)
+
     if num_waves == 2:
         two_a_wins = v_vals[0] & (~v_vals[1])
         two_b_wins = (~v_vals[0]) & v_vals[1]
@@ -346,9 +362,9 @@ def _merge_two_attention_waves_kernel(  # noqa: PLR0912, PLR0915
         tl.store(lse_dst_ptr + row, float("nan"))
         _store_wave_fill(out_dst_ptr, row, head_dim, float("nan"), block_d, exact_d)
     elif not has_any:
-        tl.store(lse_dst_ptr + row, -float("inf"))
+        tl.store(lse_dst_ptr + row, tl.where(s_valid, s_val, -float("inf")))
         _store_wave_fill(out_dst_ptr, row, head_dim, 0.0, block_d, exact_d)
-    elif num_waves == 1 or ((num_waves == 2) and two_a_wins):
+    elif (not s_valid) and (num_waves == 1 or ((num_waves == 2) and two_a_wins)):
         tl.store(lse_dst_ptr + row, l_vals[0])
         _store_wave_copy(
             out_dst_ptr,
@@ -361,7 +377,7 @@ def _merge_two_attention_waves_kernel(  # noqa: PLR0912, PLR0915
             exact_d,
             is_contiguous,
         )
-    elif (num_waves == 2) and two_b_wins:
+    elif (not s_valid) and ((num_waves == 2) and two_b_wins):
         tl.store(lse_dst_ptr + row, l_vals[1])
         _store_wave_copy(
             out_dst_ptr,
@@ -381,6 +397,8 @@ def _merge_two_attention_waves_kernel(  # noqa: PLR0912, PLR0915
             w_w = tl.where(v_vals[w], tl.math.exp(l_vals[w] - max_l), 0.0)
             w_vals += (w_w,)
             denom = w_w if w == 0 else (denom + w_w)
+        if has_sink:
+            denom = denom + tl.where(s_valid, tl.math.exp(s_val - max_l), 0.0)
 
         merged_lse = max_l + tl.math.log(denom)
         tl.store(lse_dst_ptr + row, merged_lse)
@@ -418,20 +436,23 @@ def _coalesce_4d_strides(
     outputs: Sequence[torch.Tensor],
     lses: Sequence[torch.Tensor],
     leading_dims: tuple[int, ...],
-) -> tuple[tuple[int, int, int], list[tuple[int, ...]]] | None:
+    sinks: torch.Tensor | None = None,
+) -> tuple[tuple[int, int, int], list[tuple[int, ...]], tuple[int, ...]] | None:
     """Coalesce leading dimensions to <= 4 axes across all strided waves, or return None."""
     dims = list(leading_dims)
     out_strides = [list(out.stride()[:-1]) for out in outputs]
     lse_strides = [list(lse.stride()) for lse in lses]
+    sink_strides = [list(sinks.stride())] if sinks is not None else []
+    all_strides = (*out_strides, *lse_strides, *sink_strides)
     idx = len(dims) - 2
     while len(dims) > 4 and idx >= 0:
         can_merge = all(
             dims[idx] == 1 or dims[idx + 1] == 1 or s[idx] == s[idx + 1] * dims[idx + 1]
-            for s in (*out_strides, *lse_strides)
+            for s in all_strides
         )
         if can_merge:
             merged_dim = dims[idx] * dims[idx + 1]
-            for s in (*out_strides, *lse_strides):
+            for s in all_strides:
                 kept = (
                     s[idx + 1] if dims[idx] == 1 else (s[idx] if dims[idx + 1] == 1 else s[idx + 1])
                 )
@@ -450,18 +471,21 @@ def _coalesce_4d_strides(
         padded_os = ([0] * pad) + os
         padded_ls = ([0] * pad) + ls
         per_wave_strides.append((*padded_os, out.stride(-1), *padded_ls))
-    return (padded_dims[1], padded_dims[2], padded_dims[3]), per_wave_strides
+    padded_sink = tuple(([0] * pad) + sink_strides[0]) if sink_strides else (0, 0, 0, 0)
+    return (padded_dims[1], padded_dims[2], padded_dims[3]), per_wave_strides, padded_sink
 
 
 def can_launch_merge_attention_lse(
     outputs: Sequence[torch.Tensor],
     lses: Sequence[torch.Tensor],
+    sinks: torch.Tensor | None = None,
 ) -> bool:
-    """Return whether ``outputs`` and ``lses`` can run in the fused Triton merge kernel."""
+    """Return whether ``outputs``, ``lses``, and ``sinks`` can run in the fused Triton kernel."""
     leading_dims = tuple(outputs[0].shape[:-1])
-    if len(leading_dims) <= 4 or all(t.is_contiguous() for t in (*outputs, *lses)):
+    check_tensors = (*outputs, *lses) if sinks is None else (*outputs, *lses, sinks)
+    if len(leading_dims) <= 4 or all(t.is_contiguous() for t in check_tensors):
         return True
-    return _coalesce_4d_strides(outputs, lses, leading_dims) is not None
+    return _coalesce_4d_strides(outputs, lses, leading_dims, sinks=sinks) is not None
 
 
 def launch_merge_attention_lse_chunk(
@@ -469,8 +493,10 @@ def launch_merge_attention_lse_chunk(
     lses: Sequence[torch.Tensor],
     out_dst: torch.Tensor,
     lse_dst: torch.Tensor,
+    *,
+    sinks: torch.Tensor | None = None,
 ) -> None:
-    """Merge 1..8 waves into contiguous ``(out_dst, lse_dst)`` in one Triton launch."""
+    """Merge 1..8 waves (and optional sinks) into contiguous ``(out_dst, lse_dst)``."""
     num_waves = len(outputs)
     assert 1 <= num_waves <= MAX_MERGE_WAVES
     head_dim = out_dst.shape[-1]
@@ -483,22 +509,29 @@ def launch_merge_attention_lse_chunk(
 
     block_d = min(256, max(16, triton.next_power_of_2(head_dim)))
     exact_d = head_dim == block_d
-    is_contiguous = all(t.is_contiguous() for t in (*outputs, *lses))
+    check_tensors = (*outputs, *lses) if sinks is None else (*outputs, *lses, sinks)
+    is_contiguous = all(t.is_contiguous() for t in check_tensors)
     if is_contiguous:
         dim1 = 1
         dim2 = 1
         dim3 = 1
         stride_args: list[object] = [None] * (MAX_MERGE_WAVES * 9)
+        sink_stride_args: tuple[object, object, object, object] = (None, None, None, None)
     else:
-        coalesced = _coalesce_4d_strides(outputs, lses, leading_dims)
+        coalesced = _coalesce_4d_strides(outputs, lses, leading_dims, sinks=sinks)
         assert coalesced is not None
-        (dim1, dim2, dim3), per_wave = coalesced
+        (dim1, dim2, dim3), per_wave, sink_4d = coalesced
         stride_args = []
         for idx in range(MAX_MERGE_WAVES):
             if idx < num_waves:
                 stride_args.extend(per_wave[idx])
             else:
                 stride_args.extend([None] * 9)
+        sink_stride_args = (
+            (sink_4d[0], sink_4d[1], sink_4d[2], sink_4d[3])
+            if sinks is not None
+            else (None, None, None, None)
+        )
 
     ptr_args: list[object] = []
     for idx in range(MAX_MERGE_WAVES):
@@ -521,6 +554,12 @@ def launch_merge_attention_lse_chunk(
             exact_d=exact_d,
             num_waves=num_waves,
             is_contiguous=is_contiguous,
+            sinks_ptr=sinks,
+            ss0=sink_stride_args[0],
+            ss1=sink_stride_args[1],
+            ss2=sink_stride_args[2],
+            ss3=sink_stride_args[3],
+            has_sink=sinks is not None,
             num_warps=REDUCE_NUM_WARPS,
         )
 
@@ -531,9 +570,76 @@ def _require_tensor(value: object, *, name: str) -> torch.Tensor:
     return value
 
 
+def _validate_lse_sinks(
+    sinks: torch.Tensor,
+    *,
+    ref_lse_shape: tuple[int, ...],
+    ref_device: torch.device,
+) -> None:
+    checked_sinks = _require_tensor(sinks, name="sinks")
+    if checked_sinks.device != ref_device:
+        raise ValueError(f"sinks must share device {ref_device}, got {checked_sinks.device}")
+    if checked_sinks.layout is not torch.strided:
+        raise ValueError("sinks must use strided layout")
+    if checked_sinks.dtype not in _SUPPORTED_LSE_DTYPES:
+        raise ValueError(
+            "sinks must use a supported floating dtype "
+            f"(float16, bfloat16, float32, or float64), got {checked_sinks.dtype}"
+        )
+    if checked_sinks.ndim != len(ref_lse_shape) or not all(
+        s_dim in (l_dim, 1) for s_dim, l_dim in zip(checked_sinks.shape, ref_lse_shape, strict=True)
+    ):
+        hint = (
+            " (for per-head [H] sinks on [B, H, Q] inputs, reshape to [1, H, 1])"
+            if len(ref_lse_shape) == 3 and checked_sinks.ndim == 1
+            else ""
+        )
+        raise ValueError(
+            f"sinks shape {tuple(checked_sinks.shape)} must have rank {len(ref_lse_shape)} "
+            f"and broadcast to lses shape {ref_lse_shape}{hint}"
+        )
+
+
+def _launch_triton_lse_merge(
+    outputs: Sequence[torch.Tensor],
+    lses: Sequence[torch.Tensor],
+    sinks_expanded: torch.Tensor | None,
+    *,
+    ref_shape: tuple[int, ...],
+    ref_lse_shape: tuple[int, ...],
+    ref_dtype: torch.dtype,
+    ref_device: torch.device,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    total_rows = 1
+    for dim in ref_lse_shape:
+        total_rows *= dim
+    merged_out = torch.empty(ref_shape, device=ref_device, dtype=ref_dtype)
+    merged_lse = torch.empty(ref_lse_shape, device=ref_device, dtype=torch.float32)
+    if total_rows == 0:
+        return merged_out, merged_lse
+    if len(outputs) <= 8:
+        launch_merge_attention_lse_chunk(
+            outputs, lses, merged_out, merged_lse, sinks=sinks_expanded
+        )
+        return merged_out, merged_lse
+    remaining_out = list(outputs)
+    remaining_lse = list(lses)
+    while len(remaining_out) > 8:
+        acc_out = torch.empty(ref_shape, device=ref_device, dtype=torch.float32)
+        acc_lse = torch.empty(ref_lse_shape, device=ref_device, dtype=torch.float32)
+        launch_merge_attention_lse_chunk(remaining_out[:7], remaining_lse[:7], acc_out, acc_lse)
+        remaining_out = [acc_out, *remaining_out[7:]]
+        remaining_lse = [acc_lse, *remaining_lse[7:]]
+    launch_merge_attention_lse_chunk(
+        remaining_out, remaining_lse, merged_out, merged_lse, sinks=sinks_expanded
+    )
+    return merged_out, merged_lse
+
+
 def _validate_lse_waves(
     outputs: Sequence[torch.Tensor],
     lses: Sequence[torch.Tensor],
+    sinks: torch.Tensor | None = None,
 ) -> tuple[tuple[int, ...], torch.dtype, torch.device]:
     if (
         not isinstance(outputs, Sequence)
@@ -589,14 +695,19 @@ def _validate_lse_waves(
                 )
             if tuple(tensor.shape) != expected_shape:
                 raise ValueError(f"{label} shape {tuple(tensor.shape)} must match {expected_shape}")
+
+    if sinks is not None:
+        _validate_lse_sinks(sinks, ref_lse_shape=ref_lse_shape, ref_device=ref_device)
     return ref_shape, ref_dtype, ref_device
 
 
 def merge_attention_lse(
     outputs: Sequence[torch.Tensor],
     lses: Sequence[torch.Tensor],
+    *,
+    sinks: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Merge multi-wave attention outputs and natural-log LSE values.
+    """Merge multi-wave attention outputs, natural-log LSE values, and optional sinks.
 
     Args:
         outputs: Non-empty sequence of strided attention outputs sharing shape
@@ -605,63 +716,59 @@ def merge_attention_lse(
         lses: Matching-length sequence of strided natural-log LSE tensors sharing
             shape ``outputs[0].shape[:-1]`` and device, each independently using a dtype
             in ``{float16, bfloat16, float32, float64}``.
+        sinks: Optional strided natural-log attention sink tensor on the same device
+            with dtype in ``{float16, bfloat16, float32, float64}`` and same-rank shape
+            matching or broadcasting (via size-1 axes, e.g., ``[1, H, 1]`` for
+            ``[B, H, Q]``) to ``outputs[0].shape[:-1]``. Adds ``exp(sinks)`` once to
+            the merged softmax denominator with zero value contribution.
 
     Returns:
         ``(merged_out, merged_lse)`` with ``merged_out`` cast back to
         ``outputs[0].dtype`` and ``merged_lse`` in ``float64`` if any input uses
         ``float64``, otherwise ``float32``. Accumulates under disabled autocast with
-        exact ``-inf`` wave masking and ``NaN`` propagation (``+inf`` LSE yields
-        ``NaN``), supporting differentiable autograd, eager execution, and
+        exact ``-inf`` wave/sink masking and ``NaN`` propagation (``+inf`` LSE or sink
+        yields ``NaN``), supporting differentiable autograd, eager execution, and
         ``torch.compile(fullgraph=True)``.
     """
-    ref_shape, ref_dtype, ref_device = _validate_lse_waves(outputs, lses)
+    ref_shape, ref_dtype, ref_device = _validate_lse_waves(outputs, lses, sinks)
+    ref_lse_shape = ref_shape[:-1]
+    all_inputs = (*outputs, *lses) if sinks is None else (*outputs, *lses, sinks)
     acc_dtype = (
         torch.float64
-        if ref_dtype is torch.float64 or any(lse.dtype is torch.float64 for lse in lses)
+        if ref_dtype is torch.float64
+        or any(lse.dtype is torch.float64 for lse in lses)
+        or (sinks is not None and sinks.dtype is torch.float64)
         else torch.float32
     )
-    needs_grad = torch.is_grad_enabled() and any(t.requires_grad for t in (*outputs, *lses))
+    needs_grad = torch.is_grad_enabled() and any(t.requires_grad for t in all_inputs)
     is_compiling = torch.compiler.is_compiling()
-    is_standalone_fake = (not is_compiling) and (detect_fake_mode((*outputs, *lses)) is not None)
+    is_standalone_fake = (not is_compiling) and (detect_fake_mode(all_inputs) is not None)
     triton_ok = (
         (ref_device.type == "cuda")
         and (not needs_grad)
         and (acc_dtype is torch.float32)
         and (not is_standalone_fake)
+        and (is_compiling or not any(t.is_neg() or t.is_conj() for t in all_inputs))
     )
-    if triton_ok and not is_compiling:
-        triton_ok = not any(t.is_neg() or t.is_conj() for t in (*outputs, *lses))
-    if triton_ok:
+    if triton_ok and (is_compiling or runtime.supports_device(ref_device)):
         if is_compiling:
             outputs = [torch.resolve_neg(torch.resolve_conj(t)) for t in outputs]
             lses = [torch.resolve_neg(torch.resolve_conj(t)) for t in lses]
-        if is_compiling or runtime.supports_device(ref_device):
-            head_dim = ref_shape[-1]
-            if head_dim > 0 and can_launch_merge_attention_lse(outputs, lses):
-                total_rows = 1
-                for dim in ref_shape[:-1]:
-                    total_rows *= dim
-                merged_out = torch.empty(ref_shape, device=ref_device, dtype=ref_dtype)
-                merged_lse = torch.empty(ref_shape[:-1], device=ref_device, dtype=torch.float32)
-                if total_rows == 0:
-                    return merged_out, merged_lse
-                if len(outputs) <= 8:
-                    launch_merge_attention_lse_chunk(outputs, lses, merged_out, merged_lse)
-                    return merged_out, merged_lse
-                remaining_out = list(outputs)
-                remaining_lse = list(lses)
-                while len(remaining_out) > 8:
-                    acc_out = torch.empty(ref_shape, device=ref_device, dtype=torch.float32)
-                    acc_lse = torch.empty(ref_shape[:-1], device=ref_device, dtype=torch.float32)
-                    launch_merge_attention_lse_chunk(
-                        remaining_out[:7], remaining_lse[:7], acc_out, acc_lse
-                    )
-                    remaining_out = [acc_out, *remaining_out[7:]]
-                    remaining_lse = [acc_lse, *remaining_lse[7:]]
-                launch_merge_attention_lse_chunk(
-                    remaining_out, remaining_lse, merged_out, merged_lse
-                )
-                return merged_out, merged_lse
+            if sinks is not None:
+                sinks = torch.resolve_neg(torch.resolve_conj(sinks))
+        sinks_expanded = None if sinks is None else sinks.expand(ref_lse_shape)
+        if ref_shape[-1] > 0 and can_launch_merge_attention_lse(
+            outputs, lses, sinks=sinks_expanded
+        ):
+            return _launch_triton_lse_merge(
+                outputs,
+                lses,
+                sinks_expanded,
+                ref_shape=ref_shape,
+                ref_lse_shape=ref_lse_shape,
+                ref_dtype=ref_dtype,
+                ref_device=ref_device,
+            )
 
     autocast_ctx = (
         torch.amp.autocast(device_type=ref_device.type, enabled=False)
@@ -669,35 +776,42 @@ def merge_attention_lse(
         else nullcontext()
     )
     with autocast_ctx:
+        num_waves = len(outputs)
         out_stack = torch.stack([out.to(acc_dtype) for out in outputs], dim=0)
         lse_stack = torch.stack([lse.to(acc_dtype) for lse in lses], dim=0)
-        valid = lse_stack != -float("inf")
-        has_nan = torch.isnan(lse_stack).any(dim=0)
-        max_lse = torch.where(has_nan, float("nan"), lse_stack.amax(dim=0))
-        has_any = max_lse != -float("inf")
-        safe_max = torch.where(has_any, max_lse, 0.0)
+        lse_all = (
+            lse_stack
+            if sinks is None
+            else torch.cat((lse_stack, sinks.to(acc_dtype).expand(ref_lse_shape).unsqueeze(0)), 0)
+        )
+        all_nan = torch.isnan(lse_all) | torch.isposinf(lse_all)
+        valid = (lse_all != -float("inf")) & (~all_nan)
+        has_nan = all_nan.any(dim=0)
+        has_any = valid.any(dim=0)
+        active = has_any & (~has_nan)
+        max_lse = torch.where(valid, lse_all, -float("inf")).amax(dim=0)
+        safe_max = torch.where(active, max_lse, 0.0)
         weights = torch.where(
             valid,
-            torch.exp(torch.where(valid, lse_stack - safe_max.unsqueeze(0), 0.0)),
+            torch.exp(torch.where(valid, lse_all - safe_max.unsqueeze(0), 0.0)),
             0.0,
         )
-        safe_out = torch.where(valid.unsqueeze(-1), out_stack, 0.0)
-        denom = weights.sum(dim=0)
-        safe_denom = torch.where(has_any, denom, 1.0)
-        norm_weights = torch.where(
-            has_any.unsqueeze(0),
-            weights / safe_denom.unsqueeze(0),
-            0.0,
-        )
+        safe_denom = torch.where(active, weights.sum(dim=0), 1.0)
+        wave_weights = torch.where(active.unsqueeze(0), weights[:num_waves] / safe_denom, 0.0)
+        safe_out = torch.where(valid[:num_waves].unsqueeze(-1), out_stack, 0.0)
         merged_out = torch.where(
-            has_any.unsqueeze(-1),
-            (norm_weights.unsqueeze(-1) * safe_out).sum(dim=0),
-            0.0,
+            has_nan.unsqueeze(-1),
+            float("nan"),
+            torch.where(
+                valid[:num_waves].any(dim=0).unsqueeze(-1),
+                (wave_weights.unsqueeze(-1) * safe_out).sum(dim=0),
+                0.0,
+            ),
         )
         merged_lse = torch.where(
-            has_any,
-            safe_max + torch.log(safe_denom),
-            -float("inf"),
+            has_nan,
+            float("nan"),
+            torch.where(has_any, safe_max + torch.log(safe_denom), -float("inf")),
         )
         return merged_out.to(ref_dtype), merged_lse
 

@@ -44,6 +44,7 @@ from piper_kernels.attention._kernels.piper.gluon import (
     advance_tile_max,
     advance_tile_max_safe,
     conservative_value_log_scale_bound,
+    fold_attention_sink_log2,
     max_propagate_nan,
 )
 from piper_kernels.attention._kernels.qk_quantization.int8.sage._rotation import (
@@ -341,6 +342,7 @@ def _compute_chunk_k_bias(
         "stride_om",
         "stride_lb",
         "stride_lh",
+        "stride_s",
         "window_left",
         "window_right",
     ]
@@ -385,6 +387,9 @@ def _dense_piper_attention_kernel(  # noqa: PLR0912 - constexpr launch variants
     window_left=-1,
     window_right=-1,
     store_lse: gl.constexpr = False,
+    sinks_ptr=None,
+    stride_s=0,
+    has_sink: gl.constexpr = False,
 ):
     """Fused UINT8-P/INT8-V online attention with K1024+V1024 centering for one query tile."""
     is_causal_mode: gl.constexpr = window_mode == "causal"
@@ -752,16 +757,23 @@ def _dense_piper_attention_kernel(  # noqa: PLR0912 - constexpr launch variants
             if chunk + 1 < chunk_count:
                 chunk_denom = gl.zeros([block_q], gl.float32, row_layout)
 
-    if safe_softmax:
+    if safe_softmax or has_sink:
         has_any = running_max != -float("inf")
         safe_denom = gl.where(has_any & (denominator != 0.0), denominator, 1.0)
-        output = gl.where(has_any[:, None], accumulator / (safe_denom * 255.0)[:, None], 0.0)
-        if store_lse:
+        if has_sink:
+            lse_kv_log2 = (running_max + running_bias) + gl.log2(safe_denom)
+            sink_ln = gl.load(sinks_ptr + head.to(gl.int64) * stride_s).to(gl.float32)
+            out_scale, lse = fold_attention_sink_log2(lse_kv_log2, has_any, sink_ln)
+            row_scale = out_scale / (safe_denom * 255.0)
+            output = accumulator * row_scale[:, None]
+        else:
+            output = gl.where(has_any[:, None], accumulator / (safe_denom * 255.0)[:, None], 0.0)
             lse = gl.where(
                 has_any,
                 ((running_max + running_bias) + gl.log2(safe_denom)) * _GL_LN2,
                 -float("inf"),
             )
+        if store_lse:
             gl.store(
                 lse_ptr
                 + batch.to(gl.int64) * stride_lb
@@ -813,6 +825,7 @@ def launch_attention(
     window_left: int | None = None,
     window_right: int | None = None,
     lse: torch.Tensor | None = None,
+    sinks: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Launch the recurrence on INT8 K/V stored in whole K64 tiles."""
     batch, heads, query_rows, head_dim = output.shape
@@ -865,6 +878,9 @@ def launch_attention(
             window_left=-1 if eff_left is None else eff_left,
             window_right=-1 if eff_right is None else eff_right,
             store_lse=lse is not None,
+            sinks_ptr=sinks,
+            stride_s=0 if sinks is None else sinks.stride(0),
+            has_sink=sinks is not None,
             num_warps=_NUM_WARPS,
             num_stages=1,
             **compile_options,

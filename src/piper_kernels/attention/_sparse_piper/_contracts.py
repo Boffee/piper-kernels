@@ -245,6 +245,7 @@ class LaunchAttention(Protocol):
         query_block_count: int | None = None,
         coarse_output: torch.Tensor | None = None,
         coarse_gate: torch.Tensor | None = None,
+        sinks: torch.Tensor | None = None,
     ) -> None: ...
 
 

@@ -23,6 +23,7 @@ from piper_kernels.attention._sparse_piper._contracts import (
     validate_block_lengths,
     validate_output_dtype,
 )
+from piper_kernels.attention._validation import validate_attention_sinks
 
 from . import _output as output_pipeline
 
@@ -220,6 +221,7 @@ class _PreparedAttentionContext:
     quantized_context: _quantized_dispatch._PreparedQuantizedSparsePiperContext
     sequence_length: int
     coarse_gate: torch.Tensor | None
+    sinks: torch.Tensor | None = None
 
 
 def new_projected_output(
@@ -284,6 +286,7 @@ def prepare_attention_context(  # noqa: PLR0913, PLR0917
     force_tile_counts: torch.Tensor | None = None,
     start_head: int = 0,
     end_head: int | None = None,
+    sinks: torch.Tensor | None = None,
 ) -> _PreparedAttentionContext:
     """Prepare global K/V state for bounded, independently projected Q chunks.
 
@@ -319,6 +322,13 @@ def prepare_attention_context(  # noqa: PLR0913, PLR0917
         start_head=start_head,
         end_head=end_head,
     )
+    resolved_heads = (ratio_profile.num_heads if end_head is None else end_head) - start_head
+    validate_attention_sinks(
+        "sparse Piper",
+        sinks,
+        heads=resolved_heads,
+        device=key.device,
+    )
     return _PreparedAttentionContext(
         quantized_context=quantized_context,
         sequence_length=output_sequence_length(
@@ -327,6 +337,7 @@ def prepare_attention_context(  # noqa: PLR0913, PLR0917
             block_lengths,
         ),
         coarse_gate=coarse_gate,
+        sinks=sinks,
     )
 
 
@@ -427,6 +438,7 @@ def launch_projected_query_chunk(
         attention_chunk.transpose(1, 2),
         coarse_output=coarse_output,
         coarse_gate=coarse_gate,
+        sinks=prepared.sinks,
     )
 
 

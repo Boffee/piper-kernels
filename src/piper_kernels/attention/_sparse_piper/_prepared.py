@@ -14,6 +14,7 @@ from piper_kernels.attention._kernels.sparse_piper.layout import (
     TILE_ROWS,
     ValueFormat,
 )
+from piper_kernels.attention._validation import validate_attention_sinks
 
 from ._contracts import SUPPORTED_DTYPES, validate_sparse_query_blocks
 
@@ -28,6 +29,7 @@ _DO_NOT_SPECIALIZE_ARGUMENTS = (
     "sparse_query_blocks",
     "stride_rb",
     "stride_rq",
+    "stride_s",
 )
 
 
@@ -166,13 +168,16 @@ class _ValidatedAttentionLaunch:
     output_strides: tuple[int, int, int]
     coarse_strides: tuple[int, int, int]
     gate_strides: tuple[int, int, int]
+    sink_stride: int
     coarse_output: torch.Tensor
     coarse_gate: torch.Tensor
+    sinks: torch.Tensor | None
     block_lengths: torch.Tensor
     mask_block_lengths: bool
     mask_ragged_tail: bool
     has_dense_query_suffix: bool
     apply_coarse_residual: bool
+    has_sink: bool
     skip_dense_routing: bool
 
     @property
@@ -219,6 +224,7 @@ def validate_attention_launch(
     query_block_count: int | None,
     coarse_output: torch.Tensor | None,
     coarse_gate: torch.Tensor | None,
+    sinks: torch.Tensor | None = None,
 ) -> _ValidatedAttentionLaunch:
     """Validate output, epilogue, and range metadata for prepared operands.
 
@@ -272,6 +278,12 @@ def validate_attention_launch(
             or coarse_gate.stride(-1) != 1
         ):
             raise ValueError("sparse Piper coarse gate must match the local attention output")
+    validate_attention_sinks(
+        "sparse Piper",
+        sinks,
+        heads=heads,
+        device=query.device,
+    )
     has_dense_query_suffix = context.sparse_query_blocks is not None
     sparse_query_blocks = (
         storage_sequence_length // TILE_ROWS
@@ -319,13 +331,16 @@ def validate_attention_launch(
             if coarse_gate is None
             else (coarse_gate.stride(0), coarse_gate.stride(2), coarse_gate.stride(1))
         ),
+        sink_stride=0 if sinks is None else sinks.stride(0),
         coarse_output=resolved_coarse_output,
         coarse_gate=resolved_coarse_gate,
+        sinks=sinks,
         block_lengths=block_lengths_operand,
         mask_block_lengths=has_block_lengths,
         mask_ragged_tail=mask_ragged_tail,
         has_dense_query_suffix=has_dense_query_suffix,
         apply_coarse_residual=has_coarse_residual,
+        has_sink=sinks is not None,
         skip_dense_routing=context.routes_per_query == 0,
     )
 
@@ -354,6 +369,7 @@ class _ContextLauncher:
         query_block_count: int | None = None,
         coarse_output: torch.Tensor | None = None,
         coarse_gate: torch.Tensor | None = None,
+        sinks: torch.Tensor | None = None,
     ) -> None:
         """Execute a query window against the bound global context."""
         launch = validate_attention_launch(
@@ -364,6 +380,7 @@ class _ContextLauncher:
             query_block_count,
             coarse_output,
             coarse_gate,
+            sinks=sinks,
         )
         self._dispatch(self.context, query_state, output, launch)
 

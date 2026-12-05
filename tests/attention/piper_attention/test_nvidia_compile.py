@@ -41,6 +41,8 @@ def _compile_pointer_dense(
     window_mode: str,
     store_lse: bool,
     aligned_queries: bool,
+    *,
+    has_sink: bool = False,
 ) -> None:
     causal = window_mode != "none"
     plan = replace(
@@ -65,6 +67,7 @@ def _compile_pointer_dense(
         head_dim=head_dim,
         window_mode=window_mode,
         store_lse=store_lse,
+        has_sink=has_sink,
         block_n=64,
         aligned_queries=aligned_queries,
         unmasked_key_tiles=window_mode == "none",
@@ -75,6 +78,8 @@ def _compile_pointer_dense(
     )
     if not store_lse:
         constants["lse_ptr"] = None
+    if not has_sink:
+        constants["sinks_ptr"] = None
     signature = {name: "i32" for name in _piper_attention_kernel.arg_names if name not in constants}
     signature.update(
         query_ptr="*i8",
@@ -92,6 +97,9 @@ def _compile_pointer_dense(
         window_right="i64",
     )
     signature["lse_ptr"] = "*fp32" if store_lse else "constexpr"
+    signature["sinks_ptr"] = "*fp32" if has_sink else "constexpr"
+    if has_sink:
+        signature.update(stride_s="i64")
     # Install only the compiler-stage rewrite; no device/driver probe is needed.
     monkeypatch.setattr(
         triton.knobs.runtime, "add_stages_inspection_hook", _MixedInt8StageHook(None)
@@ -114,6 +122,8 @@ def _compile_sm89_gluon_dense(
     store_lse: bool,
     full_launch: bool,
     quantized_query: bool,
+    *,
+    has_sink: bool = False,
 ) -> None:
     causal = window_mode != "none"
     plan = select_execution_plan(
@@ -130,6 +140,7 @@ def _compile_sm89_gluon_dense(
         "head_dim": head_dim,
         "window_mode": window_mode,
         "store_lse": store_lse,
+        "has_sink": has_sink,
         "block_q": plan.block_m,
         "quantize_query": plan.fuse_query_quantization,
         "full_query": full_launch,
@@ -141,6 +152,8 @@ def _compile_sm89_gluon_dense(
         constants["query_scale_ptr"] = None
     if not store_lse:
         constants["lse_ptr"] = None
+    if not has_sink:
+        constants["sinks_ptr"] = None
     signature = {
         name: "i32" for name in _dense_piper_attention_kernel.arg_names if name not in constants
     }
@@ -159,6 +172,9 @@ def _compile_sm89_gluon_dense(
         window_right="i64",
     )
     signature["lse_ptr"] = "*fp32" if store_lse else "constexpr"
+    signature["sinks_ptr"] = "*fp32" if has_sink else "constexpr"
+    if has_sink:
+        signature.update(stride_s="i64")
     # A launch specializes pointers, K64/Q64-padded storage lengths, and Q strides
     # as 16-byte aligned, which every cp.async copy requires. Window coordinates and
     # output strides stay unspecialized.
@@ -243,6 +259,31 @@ def test_nvidia_dense_store_lse_non_windowed_compile(monkeypatch, head_dim, wind
     )
 
 
+@pytest.mark.parametrize("head_dim", [64, 128])
+@pytest.mark.parametrize("window_mode", ["none", "causal", "windowed"])
+@pytest.mark.parametrize("store_lse", [False, True])
+def test_nvidia_dense_sinks_compile(monkeypatch, head_dim, window_mode, store_lse):
+    for architecture in (89, 120):
+        _compile_pointer_dense(
+            monkeypatch,
+            architecture,
+            head_dim,
+            window_mode,
+            store_lse=store_lse,
+            aligned_queries=False,
+            has_sink=True,
+        )
+    _compile_sm89_gluon_dense(
+        monkeypatch,
+        head_dim,
+        window_mode,
+        store_lse=store_lse,
+        full_launch=True,
+        quantized_query=False,
+        has_sink=True,
+    )
+
+
 @pytest.mark.parametrize("architecture", [89, 120])
 @pytest.mark.parametrize("head_dim", [64, 128])
 def test_nvidia_value_preparation_accepts_runtime_head_count(architecture, head_dim):
@@ -322,10 +363,12 @@ def _assert_zero_spill_kernels(
 @pytest.mark.parametrize("target", _MERGE_COMPILE_TARGETS, ids=lambda t: f"{t.backend}-{t.arch}")
 @pytest.mark.parametrize("num_waves", [1, 2, 8])
 @pytest.mark.parametrize("is_contiguous", [True, False])
+@pytest.mark.parametrize("has_sink", [False, True])
 def test_merge_attention_lse_9_target_compile_zero_spills(
     target: GPUTarget,
     num_waves: int,
     is_contiguous: bool,
+    has_sink: bool,
 ) -> None:
     _assert_zero_spill_kernels(
         target,
@@ -337,6 +380,7 @@ def test_merge_attention_lse_9_target_compile_zero_spills(
                 head_dim=128 if is_contiguous else 96,
                 num_waves=num_waves,
                 is_contiguous=is_contiguous,
+                has_sink=has_sink,
                 compile_fn=compile_fn,
             ),
         ),

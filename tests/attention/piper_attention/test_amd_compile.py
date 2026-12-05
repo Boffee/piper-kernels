@@ -30,6 +30,7 @@ def _compile_dense_kernel(
     *,
     window_mode=None,
     store_lse=False,
+    has_sink=False,
     llvm_fn_attrs=amd_gluon._LLVM_FN_ATTRS,
 ):
     resolved_mode = ("causal" if causal else "none") if window_mode is None else window_mode
@@ -40,12 +41,18 @@ def _compile_dense_kernel(
         "wide_query_offsets": wide,
         "wide_context_offsets": wide,
         "store_lse": store_lse,
+        "has_sink": has_sink,
     }
     if not store_lse:
         constants["lse_ptr"] = None
+    if not has_sink:
+        constants["sinks_ptr"] = None
     kernel = amd_gluon._dense_piper_kernel
     signature = {name: "i32" for name in kernel.arg_names if name not in constants}
     signature["lse_ptr"] = "*fp32" if store_lse else "constexpr"
+    signature["sinks_ptr"] = "*fp32" if has_sink else "constexpr"
+    if has_sink:
+        signature.update(stride_s="i64")
     if wide:
         signature["window_left"] = "i64"
         signature["window_right"] = "i64"
@@ -223,6 +230,23 @@ def test_dense_amd_k1024_v1024_compile_zero_spills(head_dim: int, dtype: torch.d
         assert "global_load_b128" in key_gcn
         assert "global_load_b128" in value_gcn
         assert "global_store_b64" in value_gcn
+
+
+@pytest.mark.parametrize("head_dim", [64, 128])
+@pytest.mark.parametrize("window_mode", ["none", "causal", "windowed"])
+@pytest.mark.parametrize("store_lse", [False, True])
+def test_dense_amd_sinks_compile_zero_spills(
+    head_dim: int,
+    window_mode: str,
+    store_lse: bool,
+) -> None:
+    compiled = _compile_dense_kernel(
+        head_dim=head_dim,
+        window_mode=window_mode,
+        store_lse=store_lse,
+        has_sink=True,
+    )
+    _assert_zero_spills_amdgcn(compiled, check_sgpr_spills=True)
 
 
 def test_dense_amd_k1024_v1024_gfx1200_smoke() -> None:

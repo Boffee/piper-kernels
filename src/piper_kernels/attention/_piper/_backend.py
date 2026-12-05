@@ -28,6 +28,7 @@ class AttentionImplementation(Protocol):
         *,
         window_left: int | None = None,
         window_right: int | None = None,
+        sinks: torch.Tensor | None = None,
         return_lse: bool = False,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]: ...
 

@@ -28,11 +28,13 @@ from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.attention._kernels.piper.triton import (
     advance_tile_max_safe,
     conservative_value_log_scale_bound,
+    fold_attention_sink_log2,
     max_propagate_nan,
 )
 from piper_kernels.attention._kernels.qk_quantization.int8.sage import (
     triton as qk_quantization,
 )
+from piper_kernels.attention._validation import validate_attention_sinks
 
 from .. import _quantization
 from .._validation import (
@@ -315,13 +317,22 @@ def _store_pv_output(
     split_pv_head_dim: tl.constexpr,
     head_dim: tl.constexpr,
     mask_empty: tl.constexpr,
+    is_reciprocal_scale: tl.constexpr = False,  # pyright: ignore[reportArgumentType]
 ):
     """Normalize single or split-head-dim PV accumulators and store output rows."""
     if split_pv_head_dim:
         half_head_dim: tl.constexpr = head_dim // 2
         accumulator_low, accumulator_high = numerator
-        output_low = accumulator_low / denominator_code_units
-        output_high = accumulator_high / denominator_code_units
+        output_low = (
+            accumulator_low * denominator_code_units
+            if is_reciprocal_scale
+            else accumulator_low / denominator_code_units
+        )
+        output_high = (
+            accumulator_high * denominator_code_units
+            if is_reciprocal_scale
+            else accumulator_high / denominator_code_units
+        )
         if mask_empty:
             output_low = tl.where(has_any[:, None], output_low, 0.0)
             output_high = tl.where(has_any[:, None], output_high, 0.0)
@@ -332,7 +343,11 @@ def _store_pv_output(
             mask=valid_queries[:, None],
         )
     else:
-        output = numerator / denominator_code_units
+        output = (
+            numerator * denominator_code_units
+            if is_reciprocal_scale
+            else numerator / denominator_code_units
+        )
         if mask_empty:
             output = tl.where(has_any[:, None], output, 0.0)
         tl.store(output_base + offsets_d[None, :], output, mask=valid_queries[:, None])
@@ -856,6 +871,7 @@ def _piper_attention_query_tile(  # noqa: PLR0912, PLR0915
     value_mean_ptr,
     output_ptr,
     lse_ptr,
+    sinks_ptr,
     query_block,
     head,
     query_storage_length,
@@ -869,6 +885,7 @@ def _piper_attention_query_tile(  # noqa: PLR0912, PLR0915
     stride_om,
     stride_lb,
     stride_lh,
+    stride_s,
     window_left,
     window_right,
     heads,
@@ -888,6 +905,7 @@ def _piper_attention_query_tile(  # noqa: PLR0912, PLR0915
     derive_value_log_bound: tl.constexpr,
     contiguous_output: tl.constexpr,
     store_lse: tl.constexpr,
+    has_sink: tl.constexpr,
     unmasked_query_tiles: tl.constexpr,
     use_query_tensor_descriptor: tl.constexpr,
     padded_kv: tl.constexpr = False,  # pyright: ignore[reportArgumentType]
@@ -1108,16 +1126,22 @@ def _piper_attention_query_tile(  # noqa: PLR0912, PLR0915
                 has_boundary=tl.constexpr(False),
             )
 
-    if safe_softmax:
+    if safe_softmax or has_sink:
         has_any = running_max != -float("inf")
         safe_denom = tl.where(has_any & (denominator != 0.0), denominator, 1.0)
-        denominator_code_units = safe_denom[:, None] * _P_UINT8_RANGE
-        if store_lse:
+        if has_sink:
+            lse_kv_log2 = (running_max + running_bias) + tl.math.log2(safe_denom)
+            sink_ln = tl.load(sinks_ptr + head.to(tl.int64) * stride_s).to(tl.float32)
+            out_scale, lse = fold_attention_sink_log2(lse_kv_log2, has_any, sink_ln)
+            denominator_code_units = (out_scale / (safe_denom * _P_UINT8_RANGE))[:, None]
+        else:
+            denominator_code_units = safe_denom[:, None] * _P_UINT8_RANGE
             lse = tl.where(
                 has_any,
                 ((running_max + running_bias) + tl.math.log2(safe_denom)) * _LN2,
                 -float("inf"),
             )
+        if store_lse:
             tl.store(
                 lse_ptr
                 + batch.to(tl.int64) * stride_lb
@@ -1152,7 +1176,8 @@ def _piper_attention_query_tile(  # noqa: PLR0912, PLR0915
         has_any,
         split_pv_head_dim=split_pv_head_dim,
         head_dim=head_dim,
-        mask_empty=safe_softmax,
+        mask_empty=tl.constexpr(safe_softmax and (not has_sink)),
+        is_reciprocal_scale=has_sink,
     )
 
 
@@ -1170,6 +1195,7 @@ def _piper_attention_query_tile(  # noqa: PLR0912, PLR0915
         "stride_om",
         "stride_lb",
         "stride_lh",
+        "stride_s",
         "window_left",
         "window_right",
     ]
@@ -1222,6 +1248,9 @@ def _piper_attention_kernel(
     window_left=-1,
     window_right=-1,
     store_lse: tl.constexpr = False,  # pyright: ignore[reportArgumentType]
+    sinks_ptr=None,
+    stride_s=0,
+    has_sink: tl.constexpr = False,  # pyright: ignore[reportArgumentType]
 ):
     """Cover full query tiles and their ragged tail in one grid."""
     if full_query:
@@ -1251,6 +1280,7 @@ def _piper_attention_kernel(
         value_mean_ptr,
         output_ptr,
         lse_ptr,
+        sinks_ptr,
         query_block,
         head,
         query_storage_length,
@@ -1264,6 +1294,7 @@ def _piper_attention_kernel(
         stride_om,
         stride_lb,
         stride_lh,
+        stride_s,
         window_left,
         window_right,
         heads,
@@ -1286,6 +1317,7 @@ def _piper_attention_kernel(
             derive_value_log_bound,
             contiguous_output,
             store_lse,
+            has_sink,
         )
     )
     # This CTA-uniform branch folds away for aligned queries. Only the tail
@@ -1525,6 +1557,7 @@ def _launch_triton_window_into(
     query_start: int,
     rows: int,
     lse: torch.Tensor | None = None,
+    sinks: torch.Tensor | None = None,
 ) -> torch.Tensor:
     batch, heads, _, head_dim = query.shape
     plan = context.execution_plan
@@ -1596,6 +1629,9 @@ def _launch_triton_window_into(
             window_left=-1 if eff_left is None else eff_left,
             window_right=-1 if eff_right is None else eff_right,
             store_lse=lse is not None,
+            sinks_ptr=sinks,
+            stride_s=0 if sinks is None else sinks.stride(0),
+            has_sink=sinks is not None,
             num_warps=plan.num_warps,
             num_stages=plan.num_stages,
             maxnreg=(
@@ -1615,6 +1651,7 @@ def _launch_piper_attention_into(
     query_start: int = 0,
     query_rows: int | None = None,
     lse: torch.Tensor | None = None,
+    sinks: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Launch a local Q window into caller-owned BHSD output storage."""
     batch, heads, query_length, head_dim = query.shape
@@ -1641,6 +1678,12 @@ def _launch_piper_attention_into(
             shape=(batch, heads, rows),
             device=query.data.device,
         )
+    validate_attention_sinks(
+        "Piper Attention",
+        sinks,
+        heads=heads,
+        device=query.data.device,
+    )
     if plan.attention_kernel == "gluon_async_copy":
         assert isinstance(context.key, torch.Tensor)
         assert isinstance(context.value, torch.Tensor)
@@ -1667,6 +1710,7 @@ def _launch_piper_attention_into(
             window_left=context.window_left,
             window_right=context.window_right,
             lse=lse,
+            sinks=sinks,
         )
     return _launch_triton_window_into(
         context,
@@ -1675,6 +1719,7 @@ def _launch_piper_attention_into(
         query_start=query_start,
         rows=rows,
         lse=lse,
+        sinks=sinks,
     )
 
 
@@ -1692,6 +1737,7 @@ def _run_piper_attention(
     *,
     window_left: int | None = None,
     window_right: int | None = None,
+    sinks: torch.Tensor | None = None,
     return_lse: bool = False,
     execution_plan: PiperAttentionExecutionPlan | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
@@ -1733,6 +1779,7 @@ def _run_piper_attention(
         prepared.query,
         prepared.output,
         lse=lse,
+        sinks=sinks,
     )
     if return_lse:
         assert lse is not None

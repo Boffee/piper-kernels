@@ -23,6 +23,7 @@ def _compile_attention(
     head_dim=128,
     output_dtype="bf16",
     query_heads_per_kv_head=1,
+    has_sink=False,
 ):
     kernel = amd_gluon._sparse_piper_attention_kernel
     constants = {
@@ -39,7 +40,10 @@ def _compile_attention(
         "mask_block_lengths": mask_block_lengths,
         "has_dense_query_suffix": has_dense_query_suffix,
         "apply_coarse_residual": apply_coarse_residual,
+        "has_sink": has_sink,
     }
+    if not has_sink:
+        constants["sinks_ptr"] = None
     signature = {name: "i32" for name in kernel.arg_names if name not in constants}
     signature.update(
         {
@@ -58,8 +62,11 @@ def _compile_attention(
             "head_keep_blocks_ptr": "*i32",
             "route_head_offsets_ptr": "*i32",
             "output_ptr": f"*{output_dtype}",
+            "sinks_ptr": "*fp32" if has_sink else "constexpr",
         }
     )
+    if has_sink:
+        signature.update(stride_s="i64")
     return triton.compile(
         GluonASTSource(kernel, signature, constexprs=constants),
         target=GPUTarget("hip", architecture, 32),
@@ -106,6 +113,22 @@ def test_fused_amd_compilation(
     assert "ds_bpermute" not in compiled.asm["amdgcn"]
     assert re.search(r"amdhsa_private_segment_fixed_size\s+0\b", compiled.asm["amdgcn"])
     assert compiled.metadata.shared <= 6208
+
+
+@pytest.mark.parametrize("head_dim", [64, 128])
+@pytest.mark.parametrize("apply_coarse_residual", [False, True])
+def test_sparse_amd_sinks_compile_zero_spills(head_dim, apply_coarse_residual):
+    compiled = _compile_attention(
+        "gfx1201",
+        False,
+        True,
+        apply_coarse_residual,
+        head_dim=head_dim,
+        has_sink=True,
+    )
+    assert compiled.asm["hsaco"]
+    assert compiled.metadata.global_scratch_size == 0
+    assert re.search(r"amdhsa_private_segment_fixed_size\s+0\b", compiled.asm["amdgcn"])
 
 
 @pytest.mark.parametrize("dtype", ["fp16", "fp32"])

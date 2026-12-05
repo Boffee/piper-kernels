@@ -3,6 +3,8 @@
 # Triton device-function signatures are not Python runtime values.
 # pyright: reportArgumentType=false
 
+import math
+
 import triton
 import triton.language as tl
 
@@ -10,6 +12,55 @@ from . import LOG2_255, VALUE_LOG_BOUND_CORRECTION
 
 _P_UINT8_LOG2_RANGE = tl.constexpr(LOG2_255)
 _VALUE_LOG_BOUND_CORRECTION = tl.constexpr(VALUE_LOG_BOUND_CORRECTION)
+_LN2 = tl.constexpr(math.log(2.0))
+_LOG2_E = tl.constexpr(1.4426950408889634)
+
+
+@triton.jit
+def fold_attention_sink_log2(lse_kv_log2, has_kv, sink_ln):
+    """Fold natural-log sink logits into base-2 KV LSE in the final FP32 epilogue.
+
+    Returns ``(out_scale, lse_out_ln)`` matching an appended zero-value
+    softmax entry with score ``sink_ln``:
+    - finite KV + finite sink: ``out_scale = sigmoid(LSE_kv - sink_ln)``,
+      ``lse_out_ln = logaddexp(LSE_kv, sink_ln)``
+    - empty KV (``-inf``) + finite sink: ``out_scale = 0.0``, ``lse_out_ln = sink_ln``
+    - finite KV + ``-inf`` sink: ``out_scale = 1.0``, ``lse_out_ln = LSE_kv``
+    - empty KV + ``-inf`` sink: ``out_scale = 0.0``, ``lse_out_ln = -inf``
+    - ``NaN`` or ``+inf`` in either input: ``out_scale = NaN``, ``lse_out_ln = NaN``
+    """
+    kv_nan = (lse_kv_log2 != lse_kv_log2) | (lse_kv_log2 == float("inf"))  # noqa: PLR0124
+    sink_nan = (sink_ln != sink_ln) | (sink_ln == float("inf"))  # noqa: PLR0124
+    is_nan = kv_nan | sink_nan
+    kv_valid = has_kv & (~kv_nan)
+    sink_valid = (sink_ln != -float("inf")) & (~sink_nan)
+    both_valid = kv_valid & sink_valid
+
+    lse_kv_ln = lse_kv_log2 * _LN2
+    safe_kv = tl.where(both_valid, lse_kv_ln, 0.0)
+    safe_sink = tl.where(both_valid, sink_ln, 0.0)
+    m = tl.maximum(safe_kv, safe_sink)
+    w_kv = tl.exp2((safe_kv - m) * _LOG2_E)
+    w_sink = tl.exp2((safe_sink - m) * _LOG2_E)
+    den = w_kv + w_sink
+    both_scale = w_kv / den
+    both_lse_ln = m + tl.math.log2(den) * _LN2
+
+    out_scale = tl.where(
+        is_nan,
+        float("nan"),
+        tl.where(both_valid, both_scale, tl.where(kv_valid, 1.0, 0.0)),
+    )
+    lse_out_ln = tl.where(
+        is_nan,
+        float("nan"),
+        tl.where(
+            both_valid,
+            both_lse_ln,
+            tl.where(kv_valid, lse_kv_ln, tl.where(sink_valid, sink_ln, -float("inf"))),
+        ),
+    )
+    return out_scale, lse_out_ln
 
 
 @triton.jit

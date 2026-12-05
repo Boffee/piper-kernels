@@ -5,6 +5,8 @@
 # pyright: reportArgumentType=false, reportAssignmentType=false, reportCallIssue=false
 # pyright: reportIndexIssue=false
 
+import math
+
 import triton.language as tl
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
@@ -13,7 +15,46 @@ from . import LOG2_255, VALUE_LOG_BOUND_CORRECTION
 
 _GL_LOG2_255 = gl.constexpr(LOG2_255)
 _GL_VALUE_LOG_BOUND_CORRECTION = gl.constexpr(VALUE_LOG_BOUND_CORRECTION)
+_GL_LN2 = gl.constexpr(math.log(2.0))
+_GL_LOG2_E = gl.constexpr(1.4426950408889634)
 TILE_COLUMN_LAYOUT = gl.constexpr(gl.BlockedLayout([1, 1], [16, 2], [4, 1], [0, 1]))
+
+
+@gluon.jit
+def fold_attention_sink_log2(lse_kv_log2, has_kv, sink_ln):
+    """Fold natural-log sink logits into base-2 KV LSE in the final FP32 epilogue."""
+    kv_nan = (lse_kv_log2 != lse_kv_log2) | (lse_kv_log2 == float("inf"))  # noqa: PLR0124
+    sink_nan = (sink_ln != sink_ln) | (sink_ln == float("inf"))  # noqa: PLR0124
+    is_nan = kv_nan | sink_nan
+    kv_valid = has_kv & (~kv_nan)
+    sink_valid = (sink_ln != -float("inf")) & (~sink_nan)
+    both_valid = kv_valid & sink_valid
+
+    lse_kv_ln = lse_kv_log2 * _GL_LN2
+    safe_kv = gl.where(both_valid, lse_kv_ln, 0.0)
+    safe_sink = gl.where(both_valid, sink_ln, 0.0)
+    m = gl.maximum(safe_kv, safe_sink)
+    w_kv = gl.exp2((safe_kv - m) * _GL_LOG2_E)
+    w_sink = gl.exp2((safe_sink - m) * _GL_LOG2_E)
+    den = w_kv + w_sink
+    both_scale = w_kv / den
+    both_lse_ln = m + gl.log2(den) * _GL_LN2
+
+    out_scale = gl.where(
+        is_nan,
+        float("nan"),
+        gl.where(both_valid, both_scale, gl.where(kv_valid, 1.0, 0.0)),
+    )
+    lse_out_ln = gl.where(
+        is_nan,
+        float("nan"),
+        gl.where(
+            both_valid,
+            both_lse_ln,
+            gl.where(kv_valid, lse_kv_ln, gl.where(sink_valid, sink_ln, -float("inf"))),
+        ),
+    )
+    return out_scale, lse_out_ln
 
 
 @gluon.jit

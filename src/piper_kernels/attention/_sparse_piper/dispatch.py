@@ -9,6 +9,7 @@ import torch
 from piper_kernels._validation import validate_positive_finite_float
 from piper_kernels.attention._kernels.sparse_piper.layout import SUPPORTED_HEAD_DIMS
 from piper_kernels.attention._kernels.sparse_piper.layout import TILE_ROWS as _BLOCK_ROWS
+from piper_kernels.attention._validation import validate_attention_sinks
 
 from . import _backend
 from ._budget import (
@@ -93,6 +94,7 @@ class SparsePiperAttention(torch.nn.Module):
         block_lengths: torch.Tensor | None = None,
         force_tile_ids: torch.Tensor | None = None,
         force_tile_counts: torch.Tensor | None = None,
+        sinks: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Route leading query blocks over a sparse K64 prefix and dense suffix.
 
@@ -115,6 +117,9 @@ class SparsePiperAttention(torch.nn.Module):
         score. ID/count contents may change at fixed shapes without recompiling.
         Compatible projection/output fusions preserve these runtime inputs,
         including chunked query execution and the independent coarse residual.
+        Optional ``sinks`` (strided 1-D FP16/BF16/FP32 ``[heads]``) folds
+        natural-log attention sinks into the final FP32 epilogue before any
+        optional coarse residual.
         """
         converted_scale = _validate_inputs(
             query,
@@ -125,6 +130,7 @@ class SparsePiperAttention(torch.nn.Module):
             sparse_query_blocks=sparse_query_blocks,
             scale=scale,
             block_lengths=block_lengths,
+            sinks=sinks,
         )
         validate_force_tiles(
             force_tile_ids,
@@ -144,6 +150,8 @@ class SparsePiperAttention(torch.nn.Module):
             sparse_query_blocks,
             force_tile_ids,
             force_tile_counts,
+            False,
+            sinks,
         )
 
 
@@ -180,6 +188,7 @@ def _validate_inputs(
     sparse_query_blocks: int | None,
     scale: float | None,
     block_lengths: torch.Tensor | None,
+    sinks: torch.Tensor | None = None,
 ) -> float:
     tensors = (query, key, value)
     if any(tensor.ndim != 4 for tensor in tensors):
@@ -231,6 +240,12 @@ def _validate_inputs(
         query_blocks=(sequence + _BLOCK_ROWS - 1) // _BLOCK_ROWS,
         context="sparse Piper",
     )
+    validate_attention_sinks(
+        "sparse Piper",
+        sinks,
+        heads=heads,
+        device=query.device,
+    )
     if scale is None:
         return head_dim**-0.5
     return validate_positive_finite_float(
@@ -252,6 +267,7 @@ def _run_sparse_piper_attention(  # noqa: PLR0913
     block_lengths: torch.Tensor | None,
     force_tile_ids: torch.Tensor | None = None,
     force_tile_counts: torch.Tensor | None = None,
+    sinks: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Execute validated sparse routing outside Dynamo tracing."""
     backend = _backend.select_attention_backend(query)
@@ -336,7 +352,7 @@ def _run_sparse_piper_attention(  # noqa: PLR0913
         # coexists with the other or with routing's scratch storage.
         del operands
         output = torch.empty_like(query, memory_format=torch.contiguous_format)
-    prepared.launch(prepared.query, output.transpose(1, 2))
+    prepared.launch(prepared.query, output.transpose(1, 2), sinks=sinks)
     return output
 
 
@@ -358,6 +374,7 @@ def _sparse_piper_attention_op(  # noqa: PLR0913, PLR0917
     force_tile_ids: torch.Tensor | None = None,
     force_tile_counts: torch.Tensor | None = None,
     coarse_only: bool = False,
+    sinks: torch.Tensor | None = None,
 ) -> torch.Tensor:
     validate_routing_mode(routing_mode)
     if coarse_only:
@@ -387,6 +404,7 @@ def _sparse_piper_attention_op(  # noqa: PLR0913, PLR0917
         block_lengths=block_lengths,
         force_tile_ids=force_tile_ids,
         force_tile_counts=force_tile_counts,
+        sinks=sinks,
     )
 
 
@@ -404,6 +422,7 @@ def _sparse_piper_attention_op_fake(
     _force_tile_ids: torch.Tensor | None = None,
     _force_tile_counts: torch.Tensor | None = None,
     coarse_only: bool = False,
+    _sinks: torch.Tensor | None = None,
 ) -> torch.Tensor:
     validate_routing_mode(routing_mode)
     if coarse_only:
