@@ -27,16 +27,15 @@ from .attention_helpers import (
 )
 from .isa import (
     acc4_update_inplace,
-    decode_k4_overlap_word,
-    decode_k4_pair_local,
-    decode_kpair_from_128d,
+    decode_local_overlap_word,
+    decode_local_pair,
     gid8_max_f32,
     ldmatrix_x4_shared,
     lds_f32,
     lds_u32,
     lds_v2_f32,
     lds_v2_u32,
-    load_128d_quad_burst,
+    load_128d_local_burst,
     mma_m16n8k32_s8s8,
     mma_m16n8k32_u8s8,
     sched_barrier,
@@ -183,40 +182,18 @@ def _m1_k_ldm_base(kv_addr, d_half, lane, zero_i32, SPLIT_D: gl.constexpr):
 
 
 @gluon.jit
-def _m1_kv_smem_store_addrs(
-    kv_st_base,
-    w_sub,
-    gid,
-    g_lo,
-    g_hi,
-    tid4,
-    V_SMEM_OFF: gl.constexpr,
-    K_BPW: gl.constexpr,
-    V_BPW: gl.constexpr,
-):
-    """Compute bank-conflict-free SMEM store addresses ``(k_st, v_st)`` for 32-token subtile 0."""
+def _m1_kv_smem_store_addrs(kv_st_base, w_sub, gid, g_lo, g_hi, tid4, V_SMEM_OFF: gl.constexpr):
+    """Compute unified bank-conflict-free SMEM store addrs ``(k_st, v_st)`` for ``K2..K6``."""
     tok_in_sub = w_sub * 8 + gid
-    if K_BPW == 4:
-        k_st = kv_st_base + tid4 * 1024 + tok_in_sub * 32 + g_hi * 16
-    else:
-        k_st = kv_st_base + tok_in_sub * 32 + g_hi * 16 + tid4 * 4
-    if V_BPW == 4:
-        v_st = (
-            kv_st_base
-            + V_SMEM_OFF
-            + tid4 * 1024
-            + g_lo * 32
-            + (w_sub >> 1) * 16
-            + (g_hi * 2 + (w_sub & 1)) * 4
-        )
-    else:
-        v_st = (
-            kv_st_base
-            + V_SMEM_OFF
-            + (tid4 * 4 + g_lo) * 32
-            + ((w_sub >> 1) ^ (tid4 & 1)) * 16
-            + (g_hi * 2 + (w_sub & 1)) * 4
-        )
+    k_st = kv_st_base + tid4 * 1024 + tok_in_sub * 32 + g_hi * 16
+    v_st = (
+        kv_st_base
+        + V_SMEM_OFF
+        + tid4 * 1024
+        + g_lo * 32
+        + (w_sub >> 1) * 16
+        + (g_hi * 2 + (w_sub & 1)) * 4
+    )
     return k_st, v_st
 
 
@@ -263,7 +240,7 @@ def _m1_load_kv_burst(
         + t64 * WPB
         + (d_half.to(gl.int64) * (4 * BPW) if SPLIT_D else 0)
     )
-    return load_128d_quad_burst(bs_half, tid4, sd_w, is_last_d, SPLIT_D, BPW)
+    return load_128d_local_burst(bs_half, tid4, sd_w, is_last_d, SPLIT_D, BPW)
 
 
 @gluon.jit
@@ -326,60 +303,30 @@ def _m1_load_v_burst(
 
 @gluon.jit
 def _m1_decode_store_k_16b_smem(burst, tid4, k_st, BPW: gl.constexpr):
-    """Decode all 4 kpairs of K and store 16B-XOR-swizzled for zero-conflict ``ldmatrix.x4``."""
-    if BPW == 4:
-        w0, w1, w2, w3, _w4, _w5, w_end = burst
-        w4 = decode_k4_overlap_word(w0, w_end, tid4)
-        d0, d1 = decode_k4_pair_local(w0, w1)
-        d2, d3 = decode_k4_pair_local(w1, w2)
-        sts_v4_u32(k_st, d0, d1, d2, d3, 0)
-        sched_barrier()
-        d4, d5 = decode_k4_pair_local(w2, w3)
-        d6, d7 = decode_k4_pair_local(w3, w4)
-        sts_v4_u32(k_st ^ 16, d4, d5, d6, d7, 0)
-        sched_barrier()
-    else:
-        k_st_b1 = k_st ^ 16
-        for kp in gl.static_range(4):
-            b0, b1 = decode_kpair_from_128d(burst, tid4, kp, BPW)
-            sts_u32(k_st, b0, kp * 1024)
-            sts_u32(k_st_b1, b1, kp * 1024)
-            sched_barrier()
+    """Decode all 4 kpairs of K locally and ``STS.128`` 16B-XOR-swizzled for ``ldmatrix.x4``."""
+    w_ov = decode_local_overlap_word(burst[0], burst[6], tid4)
+    d0, d1 = decode_local_pair(burst, w_ov, 0, BPW)
+    d2, d3 = decode_local_pair(burst, w_ov, 1, BPW)
+    sts_v4_u32(k_st, d0, d1, d2, d3, 0)
+    sched_barrier()
+    d4, d5 = decode_local_pair(burst, w_ov, 2, BPW)
+    d6, d7 = decode_local_pair(burst, w_ov, 3, BPW)
+    sts_v4_u32(k_st ^ 16, d4, d5, d6, d7, 0)
+    sched_barrier()
 
 
 @gluon.jit
 def _m1_decode_transpose_store_v_smem(burst, tid4, g_lo, v_st, BPW: gl.constexpr):
-    """Decode 4 kpairs of V, 4x4-byte transpose, and store dim-major for ``ldmatrix``."""
+    """Decode 4 kpairs of V locally, 4x4-byte transpose, and store dim-major for ``ldmatrix``."""
     sel_tr1 = gl.where((g_lo & 1) == 0, 0x6240, 0x3715).to(gl.uint32)
     sel_tr2 = gl.where(g_lo < 2, 0x5410, 0x3276).to(gl.uint32)
-    if BPW == 4:
-        w0, w1, w2, w3, _w4, _w5, w_end = burst
-        w4 = decode_k4_overlap_word(w0, w_end, tid4)
-        v_st1 = v_st ^ 16
-        d0, d1 = decode_k4_pair_local(w0, w1)
-        sts_u32(v_st, transpose_4x4_bytes_gid(d0, sel_tr1, sel_tr2), 0)
-        sts_u32(v_st1, transpose_4x4_bytes_gid(d1, sel_tr1, sel_tr2), 128)
+    w_ov = decode_local_overlap_word(burst[0], burst[6], tid4)
+    v_st1 = v_st ^ 16
+    for pair_i in gl.static_range(4):
+        d0, d1 = decode_local_pair(burst, w_ov, pair_i, BPW)
+        sts_u32(v_st, transpose_4x4_bytes_gid(d0, sel_tr1, sel_tr2), pair_i * 256)
+        sts_u32(v_st1, transpose_4x4_bytes_gid(d1, sel_tr1, sel_tr2), pair_i * 256 + 128)
         sched_barrier()
-        d2, d3 = decode_k4_pair_local(w1, w2)
-        sts_u32(v_st, transpose_4x4_bytes_gid(d2, sel_tr1, sel_tr2), 256)
-        sts_u32(v_st1, transpose_4x4_bytes_gid(d3, sel_tr1, sel_tr2), 384)
-        sched_barrier()
-        d4, d5 = decode_k4_pair_local(w2, w3)
-        sts_u32(v_st, transpose_4x4_bytes_gid(d4, sel_tr1, sel_tr2), 512)
-        sts_u32(v_st1, transpose_4x4_bytes_gid(d5, sel_tr1, sel_tr2), 640)
-        sched_barrier()
-        d6, d7 = decode_k4_pair_local(w3, w4)
-        sts_u32(v_st, transpose_4x4_bytes_gid(d6, sel_tr1, sel_tr2), 768)
-        sts_u32(v_st1, transpose_4x4_bytes_gid(d7, sel_tr1, sel_tr2), 896)
-        sched_barrier()
-    else:
-        for kp in gl.static_range(4):
-            b0, b1 = decode_kpair_from_128d(burst, tid4, kp, BPW)
-            vt0 = transpose_4x4_bytes_gid(b0, sel_tr1, sel_tr2)
-            vt1 = transpose_4x4_bytes_gid(b1, sel_tr1, sel_tr2)
-            sts_u32(v_st, vt0, kp * 1024 + 0)
-            sts_u32(v_st, vt1, kp * 1024 + 512)
-            sched_barrier()
 
 
 @gluon.jit

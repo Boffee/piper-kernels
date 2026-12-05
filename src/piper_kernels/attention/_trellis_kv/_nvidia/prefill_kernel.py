@@ -224,9 +224,7 @@ def _trellis_prefill_m1_nvidia_kernel(
     else:
         w_sub, tok_w_base = m_warp, m_warp * 8 + gid
         kv_st_base = smem_addr + ((d_half * 8192) if SPLIT_D else zero_i32)
-    k_st, v_st = _m1_kv_smem_store_addrs(
-        kv_st_base, w_sub, gid, g_lo, g_hi, tid4, V_SMEM_OFF, K_BPW, V_BPW
-    )
+    k_st, v_st = _m1_kv_smem_store_addrs(kv_st_base, w_sub, gid, g_lo, g_hi, tid4, V_SMEM_OFF)
 
     OVERLAP_V_LOAD: gl.constexpr = (K_BPW <= 4) and (V_BPW <= 4)
     PREFETCH_NEXT: gl.constexpr = (

@@ -512,10 +512,92 @@ def _burst_word(burst, idx: gl.constexpr, K: gl.constexpr):
 
 
 @gluon.jit
-def prmt_mid_u32(lo, hi):
-    """Extract bits ``16..47`` from ``(hi << 32) | lo`` via a single ``prmt.b32``."""
+def load_128d_local_burst(
+    tok_bs_half_ptr,
+    tid4,
+    seed_u32,
+    is_last_d,
+    SPLIT_D: gl.constexpr,
+    K: gl.constexpr,
+):
+    """Load each ``tid4`` lane's ``K`` contiguous ``u32`` words (32 dims) for local decode.
+
+    Across all ``K in {2..6}``, a 128-dim half spans ``4*K`` words so ``tid4 in {0..3}``
+    owns ``K`` contiguous words at ``tok_bs_half_ptr + tid4 * K``, enabling zero-shuffle
+    lane-local decoding (with a single overlap shuffle) and ``STS.128`` K stores.
+    """
+    tid4_64 = tid4.to(gl.int64)
+    if K == 2:
+        w0, w1 = ldg_v2_u32(tok_bs_half_ptr + tid4_64 * 2, 0)
+        w2, w3, w4, w5 = w0, w0, w0, w0
+    elif K == 3:
+        p3 = tok_bs_half_ptr + tid4_64 * 3
+        w0 = ldg_u32(p3, 0)
+        w1 = ldg_u32(p3, 4)
+        w2 = ldg_u32(p3, 8)
+        w3, w4, w5 = w0, w0, w0
+    elif K == 4:
+        w0, w1, w2, w3 = ldg_v4_u32(tok_bs_half_ptr + tid4_64 * 4)
+        w4, w5 = w0, w0
+    elif K == 5:
+        p5 = tok_bs_half_ptr + tid4_64 * 5
+        w0 = ldg_u32(p5, 0)
+        w1 = ldg_u32(p5, 4)
+        w2 = ldg_u32(p5, 8)
+        w3 = ldg_u32(p5, 12)
+        w4 = ldg_u32(p5, 16)
+        w5 = w0
+    else:
+        p6 = tok_bs_half_ptr + tid4_64 * 6
+        w0, w1 = ldg_v2_u32(p6, 0)
+        w2, w3 = ldg_v2_u32(p6, 8)
+        w4, w5 = ldg_v2_u32(p6, 16)
+    w_end = ldg_u32_if(tok_bs_half_ptr, ~is_last_d, seed_u32, 16 * K) if SPLIT_D else seed_u32
+    return w0, w1, w2, w3, w4, w5, w_end
+
+
+@gluon.jit
+def _local_word(burst, w_ov, idx: gl.constexpr, K: gl.constexpr):
+    """Select compile-time word ``idx`` from lane-local burst words or ``w_ov``."""
+    w0, w1, w2, w3, w4, w5, _w_end = burst
+    if idx == K:
+        out = w_ov
+    elif idx == 0:
+        out = w0
+    elif idx == 1:
+        out = w1
+    elif idx == 2:
+        out = w2
+    elif idx == 3:
+        out = w3
+    elif idx == 4:
+        out = w4
+    else:
+        out = w5
+    return out
+
+
+@gluon.jit
+def _extract_local_win(burst, w_ov, bit_off: gl.constexpr, K: gl.constexpr):
+    """Extract a 32-bit window starting at compile-time ``bit_off`` from lane-local words."""
+    wi: gl.constexpr = bit_off // 32
+    sh: gl.constexpr = bit_off & 31
+    lo = _local_word(burst, w_ov, wi, K)
+    if sh == 0:
+        return lo
+    hi = _local_word(burst, w_ov, wi + 1, K)
+    if (sh & 7) == 0:
+        sel: gl.constexpr = "0x4321" if sh == 8 else ("0x5432" if sh == 16 else "0x6543")
+        return gl.inline_asm_elementwise(
+            asm=f"prmt.b32 $0, $1, $2, {sel};",
+            constraints="=r,r,r",
+            args=[lo.to(gl.uint32), hi.to(gl.uint32)],
+            dtype=gl.uint32,
+            is_pure=True,
+            pack=1,
+        )
     return gl.inline_asm_elementwise(
-        asm="prmt.b32 $0, $1, $2, 0x5432;",
+        asm=f"shf.r.clamp.b32 $0, $1, $2, {sh};",
         constraints="=r,r,r",
         args=[lo.to(gl.uint32), hi.to(gl.uint32)],
         dtype=gl.uint32,
@@ -525,18 +607,20 @@ def prmt_mid_u32(lo, hi):
 
 
 @gluon.jit
-def decode_k4_pair_local(w_cur, w_next):
-    """Decode two adjacent 4-bpw 4-weight packs (8 int8s) directly from local ``LDG.128`` words."""
-    return (
-        decode_v1_4w_from_win(w_cur, 4),
-        decode_v1_4w_from_win(prmt_mid_u32(w_cur, w_next), 4),
-    )
+def decode_local_overlap_word(w0, w_end, tid4):
+    """Fetch each ``tid4``'s overlap word for lane-local ``K in {2..6}`` decode (1 quad shfl)."""
+    return gl.where(tid4 < 3, shfl_idx_u32(w0, (tid4 + 1) & 3, _SHFL_QUAD_C), w_end)
 
 
 @gluon.jit
-def decode_k4_overlap_word(w0, w_end, tid4):
-    """Fetch each ``tid4``'s 7-bit overlap word for local 4-bpw decode using a single quad shfl."""
-    return gl.where(tid4 < 3, shfl_idx_u32(w0, (tid4 + 1) & 3, _SHFL_QUAD_C), w_end)
+def decode_local_pair(burst, w_ov, pair_idx: gl.constexpr, K: gl.constexpr):
+    """Decode two adjacent 4-weight packs (8 int8s) for ``pair_idx in {0..3}`` at any ``K``."""
+    b0: gl.constexpr = (pair_idx * 2) * (4 * K)
+    b1: gl.constexpr = (pair_idx * 2 + 1) * (4 * K)
+    return (
+        decode_v1_4w_from_win(_extract_local_win(burst, w_ov, b0, K), K),
+        decode_v1_4w_from_win(_extract_local_win(burst, w_ov, b1, K), K),
+    )
 
 
 @gluon.jit
