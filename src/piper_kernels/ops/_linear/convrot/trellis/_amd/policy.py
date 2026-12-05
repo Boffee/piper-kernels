@@ -122,43 +122,30 @@ class Rdna4GluonW8A8Schedule:
     block_k: int = 64
     split_k: int = 1
     group_m: int = 0
-    b_threads_m: int = 2
-    decode_pos: int = 0
+    num_stages: int = 1
     evict_b: bool = False
 
 
 def _resolve_gluon_w8a8_tile(
-    rows: int, block_size: int
-) -> tuple[int, int, int, int, int, int, int, bool, int]:
-    """Resolve RDNA4 Gluon W8A8 tile, warp, decode position, eviction, and L2 swizzle config."""
+    rows: int, block_size: int, out_features: int
+) -> tuple[int, int, int, int, int, int, bool, int]:
+    """Resolve RDNA4 Gluon W8A8 tile, warp, stage, eviction, and L2 swizzle config."""
     div128 = block_size % 128 == 0
     if rows <= 16:
-        cfg = (
-            (16, 32, 1, 4, block_size, 1, 0, True, 0)
-            if block_size in (128, 256)
-            else (16, 64, 1, 4, 64, 2, 0, True, 0)
-        )
-    elif rows <= 32:
-        cfg = (
-            (32, 32, 2, 4, 256, 1, 0, True, 0)
-            if block_size == 256
-            else (
-                (32, 64, 2, 8, 128, 2, 0, True, 0)
-                if block_size == 128
-                else (32, 64, 2, 4, 64, 2, 0, True, 0)
-            )
-        )
-    elif rows <= 64:
-        cfg = (64, 64, 4, 8, 128 if div128 else 64, 2, 0, True, 0)
-    elif rows <= 128:
-        cfg = (128, 64, 4, 8, 128 if div128 else 64, 2, 0 if div128 else 1, False, 4)
-    elif rows <= 256:
-        cfg = (
-            (256, 64, 8, 16, 128, 2, 0, False, 4) if div128 else (256, 64, 4, 8, 64, 2, 1, False, 4)
-        )
-    else:
-        cfg = (512, 128, 16, 32, 64, 2, 1, False, 4)
-    return cfg
+        return (16, 32, 1, 4, 128, 2, True, 0) if div128 else (16, 64, 1, 4, 64, 2, True, 0)
+    if rows <= 32:
+        return (32, 32, 2, 4, 128, 2, True, 0) if div128 else (32, 64, 2, 4, 64, 2, True, 0)
+    if rows <= 64:
+        return (64, 64, 4, 8, 128 if div128 else 64, 2, True, 0)
+    if rows <= 128 or 256 < rows <= 384:
+        return (128, 64, 4, 8, 128, 1, False, 4) if div128 else (128, 64, 4, 8, 64, 2, False, 4)
+    if rows <= 256:
+        return (256, 64, 8, 16, 128, 1, False, 4) if div128 else (256, 64, 4, 8, 64, 1, False, 4)
+    return (
+        (256, 128, 8, 16, 128, 1, False, 8)
+        if (div128 and out_features < 4096)
+        else (512, 128, 16, 32, 64, 1, False, 8)
+    )
 
 
 def select_gluon_w8a8_schedule(
@@ -207,11 +194,10 @@ def select_gluon_w8a8_schedule(
         warps_m,
         num_warps,
         block_k,
-        b_threads_m,
-        decode_pos,
+        num_stages,
         evict_b,
         group_m,
-    ) = _resolve_gluon_w8a8_tile(rows, block_size)
+    ) = _resolve_gluon_w8a8_tile(rows, block_size, out_features)
 
     output_tiles = ((rows + block_m - 1) // block_m) * ((out_features + block_n - 1) // block_n)
     split_k = (
@@ -244,8 +230,7 @@ def select_gluon_w8a8_schedule(
         block_k=block_k,
         split_k=split_k,
         group_m=group_m,
-        b_threads_m=b_threads_m,
-        decode_pos=decode_pos,
+        num_stages=num_stages,
         evict_b=evict_b,
     )
 

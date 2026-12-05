@@ -1300,8 +1300,12 @@ def test_trellis_rdna4_regimes_compile_without_spills(
         (48, 256, torch.float16, None),
         (64, 128, torch.bfloat16, torch.bfloat16),
         (128, 256, torch.bfloat16, torch.bfloat16),
+        (256, 64, torch.bfloat16, torch.bfloat16),
         (256, 128, torch.float16, None),
         (256, 256, torch.bfloat16, None),
+        (384, 256, torch.bfloat16, torch.bfloat16),
+        (384, 64, torch.float16, None),
+        (512, 128, torch.bfloat16, torch.bfloat16),
         (512, 256, torch.bfloat16, torch.bfloat16),
         (512, 64, torch.float16, None),
     ],
@@ -1315,8 +1319,12 @@ def test_trellis_rdna4_regimes_compile_without_spills(
         "m48-bs256-fp16-nobias",
         "m64-bs128-bf16",
         "m128-bs256-bf16",
+        "m256-bs64-bf16",
         "m256-bs128-fp16-nobias",
         "m256-bs256-bf16-nobias",
+        "m384-bs256-bf16",
+        "m384-bs64-fp16-nobias",
+        "m512-bs128-bf16",
         "m512-bs256-bf16",
         "m512-bs64-fp16-nobias",
     ],
@@ -1374,6 +1382,8 @@ def test_trellis_rdna4_gluon_w8a8_compiles_without_spills(
         (32, 2048, 14336, 128, torch.bfloat16, torch.bfloat16, True),
         (32, 2048, 14336, 256, torch.float32, torch.float32, True),
         (256, 8192, 4096, 256, torch.bfloat16, torch.bfloat16, False),
+        (384, 4096, 4096, 256, torch.bfloat16, torch.bfloat16, False),
+        (512, 2048, 4096, 256, torch.bfloat16, torch.bfloat16, False),
         (512, 8192, 4096, 256, torch.bfloat16, torch.bfloat16, False),
     ],
     ids=[
@@ -1384,6 +1394,8 @@ def test_trellis_rdna4_gluon_w8a8_compiles_without_spills(
         "m32-splitk-nw8-bk128-bf16",
         "m32-splitk-bk256-fp32",
         "m256-highcta-bf16",
+        "m384-highcta-bf16",
+        "m512-smalln-bf16",
         "m512-highcta-bf16",
     ],
 )
@@ -2575,6 +2587,9 @@ def test_gpu_large_batch_w8a8_multi_chunk_matches_int8(
         (64, 77, 64, None, True, torch.bfloat16),
         (128, 129, 256, None, True, torch.bfloat16),
         (256, 77, 64, None, True, torch.float16),
+        (300, 128, 256, None, True, torch.bfloat16),
+        (384, 129, 256, None, True, torch.bfloat16),
+        (384, 77, 64, None, True, torch.float16),
         (512, 129, 256, None, True, torch.bfloat16),
     ],
     ids=[
@@ -2602,6 +2617,9 @@ def test_gpu_large_batch_w8a8_multi_chunk_matches_int8(
         "m64-n77-bs64-var-bf16",
         "m128-n129-bs256-var-bf16",
         "m256-n77-bs64-var-fp16",
+        "m300-n128-bs256-var-bf16",
+        "m384-n129-bs256-var-bf16",
+        "m384-n77-bs64-var-fp16",
         "m512-n129-bs256-var-bf16",
     ],
 )
@@ -2662,6 +2680,88 @@ def test_gpu_rdna4_gluon_w8a8_edge_cases_match_int8(
         actual = F.linear(x, w_trellis, active_bias)
         expected = F.linear(x, w_int8, active_bias)
         assert torch.equal(actual, expected)
+
+
+@pytest.mark.gpu
+@_gpu
+@pytest.mark.skipif(
+    not convrot_int8_w8a8_available(),
+    reason="requires a ConvRot INT8 W8A8 capable GPU",
+)
+@pytest.mark.parametrize(
+    ("rows", "out_features", "block_size", "blocks_per_row", "half_rates"),
+    [
+        (32, 128, 256, 1, True),
+        (64, 128, 128, 1, True),
+        (64, 128, 64, 1, True),
+        (128, 128, 256, 2, True),
+        (512, 4096, 256, 2, True),
+    ],
+    ids=[
+        "m32-bs256-bpr1-4b-aligned",
+        "m64-bs128-bpr1-4b-aligned",
+        "m64-bs64-bpr1-4b-aligned",
+        "m128-bs256-bpr2-4b-aligned",
+        "m512-n4096-bs256-halfbpw-4b-aligned",
+    ],
+)
+def test_gpu_rdna4_gluon_w8a8_4b_aligned_and_single_block_match_int8(
+    rows: int,
+    out_features: int,
+    block_size: int,
+    blocks_per_row: int,
+    half_rates: bool,
+) -> None:
+    """Verify bit-exact parity for 4B-aligned non-8B bitstreams, bpr=1, and half-integer bpw."""
+    in_features = block_size * blocks_per_row
+    group_size = 256 if block_size == 256 else 64
+    if half_rates:
+        half_widths = {
+            256: (80, 112, 144, 176),
+            128: (40, 56, 72, 88),
+            64: (20, 28, 36, 44),
+        }[block_size]
+        row_widths = [half_widths[i % len(half_widths)] for i in range(out_features)]
+    else:
+        row_widths = _variable_row_widths(out_features, block_size)
+    bitstreams, block_scales, scale, offsets = _make_trellis_inputs(
+        out_features,
+        in_features,
+        block_size=block_size,
+        bytes_per_block=None,
+        row_widths=row_widths,
+        seed=880 + rows + block_size + blocks_per_row,
+    )
+    # Force bitstreams.data_ptr() % 8 == 4 (4-byte aligned, non-8-byte aligned).
+    padded = torch.empty(bitstreams.numel() + 4, dtype=torch.uint8, device="cuda")
+    gpu_bs = padded[4:]
+    assert gpu_bs.data_ptr() % 8 == 4
+    gpu_bs.copy_(bitstreams)
+    gpu_sc = block_scales.cuda()
+    gpu_scale = scale.cuda()
+    gpu_offsets = offsets.cuda()
+
+    w_trellis = ConvRotTrellisTensor.from_quantized(
+        gpu_bs,
+        gpu_sc,
+        gpu_scale,
+        gpu_offsets,
+        block_size=block_size,
+        group_size=group_size,
+        logical_dtype=torch.bfloat16,
+    )
+    w_int8 = _decode_trellis_to_int8(
+        gpu_bs,
+        gpu_sc,
+        gpu_scale,
+        gpu_offsets,
+        block_size=block_size,
+        group_size=group_size,
+        logical_dtype=torch.bfloat16,
+    )
+    torch.manual_seed(890 + rows)
+    x = torch.randn(rows, in_features, dtype=torch.bfloat16, device="cuda") * 0.05
+    assert torch.equal(F.linear(x, w_trellis), F.linear(x, w_int8))
 
 
 @pytest.mark.gpu

@@ -4698,6 +4698,11 @@ def _assert_amd_trellis_compiled_kernels(
         if name.startswith("int8_grouped"):
             assert "v_wmma_i32" in amdgcn
         elif name.startswith("trellis_gluon_w8a8"):
+            sgpr_spill = re.search(r"\.sgpr_spill_count:\s*(\d+)", amdgcn)
+            assert sgpr_spill is not None, f"missing .sgpr_spill_count in {arch} {name}"
+            assert int(sgpr_spill.group(1)) == 0, (
+                f"{arch} {name} spilled {sgpr_spill.group(1)} SGPRs"
+            )
             if rocm_fences_only_lds():
                 assert "global_inv" not in amdgcn
             for instr in (
@@ -4818,41 +4823,42 @@ def test_offline_rdna4_trellis_dense_batched_compiles_zero_spills(
 @pytest.mark.skipif(sys.platform != "linux", reason="ROCm HIP compiler is Linux-only")
 def test_offline_rdna4_trellis_moe_fast_paths_and_exclusions() -> None:
     gfx1201 = GPUTarget("hip", "gfx1201", 32)
-    # 1. Gluon W8A8 all 6 M-tiers (including batched avg_m > 8, 256 & 512).
-    for rows, top_k, num_slots in (
-        (16, 1, 1),
-        (32, 2, 8),
-        (96, 2, 8),
-        (192, 2, 8),
-        (384, 2, 8),
-        (800, 2, 8),
-        (1600, 2, 8),
-    ):
-        compiled = moe_triton.compile_moe_kernels(
-            gfx1201,
-            weight_format="convrot_trellis",
-            logical_dtype=torch.bfloat16,
-            rows=rows,
-            top_k=top_k,
-            num_slots=num_slots,
-            hidden_size=256,
-            intermediate_size=256,
-            group_size=64,
-            block_size=64,
-        )
-        assert "gather" not in compiled
-        assert {"trellis_gluon_w8a8_up", "trellis_gluon_w8a8_down"}.issubset(compiled)
-        assert {
-            "trellis_int8_gemv_up",
-            "trellis_int8_gemv_down",
-            "trellis_int8_gemv_down_fused",
-        }.isdisjoint(compiled)
-        assert 0 < compiled["trellis_gluon_w8a8_up"].metadata.shared <= 64 * 1024
-        assert 0 < compiled["trellis_gluon_w8a8_down"].metadata.shared <= 64 * 1024
-        _assert_amd_trellis_compiled_kernels(
-            {k: v for k, v in compiled.items() if not k.startswith("int8_grouped")},
-            "gfx1201",
-        )
+    # 1. Gluon W8A8 all 6 M-tiers across bs=64/128/256 (including batched avg_m > 8, 256 & 512).
+    for block_size in (64, 128, 256):
+        for rows, top_k, num_slots in (
+            (16, 1, 1),
+            (32, 2, 8),
+            (96, 2, 8),
+            (192, 2, 8),
+            (384, 2, 8),
+            (800, 2, 8),
+            (1600, 2, 8),
+        ):
+            compiled = moe_triton.compile_moe_kernels(
+                gfx1201,
+                weight_format="convrot_trellis",
+                logical_dtype=torch.bfloat16,
+                rows=rows,
+                top_k=top_k,
+                num_slots=num_slots,
+                hidden_size=256,
+                intermediate_size=256,
+                group_size=64,
+                block_size=block_size,
+            )
+            assert "gather" not in compiled
+            assert {"trellis_gluon_w8a8_up", "trellis_gluon_w8a8_down"}.issubset(compiled)
+            assert {
+                "trellis_int8_gemv_up",
+                "trellis_int8_gemv_down",
+                "trellis_int8_gemv_down_fused",
+            }.isdisjoint(compiled)
+            assert 0 < compiled["trellis_gluon_w8a8_up"].metadata.shared <= 64 * 1024
+            assert 0 < compiled["trellis_gluon_w8a8_down"].metadata.shared <= 64 * 1024
+            _assert_amd_trellis_compiled_kernels(
+                {k: v for k, v in compiled.items() if not k.startswith("int8_grouped")},
+                "gfx1201",
+            )
 
     # 2. INT8 v_dot4 GEMV across fp16, fp32, and all power-of-two block sizes (16..256),
     #    covering unbatched M=1 / sparse M=2, sparse M=4 fused-down, and dense M=8 batched.

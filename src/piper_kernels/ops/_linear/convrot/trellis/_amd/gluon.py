@@ -21,7 +21,7 @@ from piper_kernels._triton.primitives import (
 )
 from piper_kernels._triton.runtime import device_context
 from piper_kernels._triton.targets import AcceleratorTarget, rdna4_int8_accumulator_seed
-from piper_kernels.weights.trellis._amd.isa import (
+from piper_kernels.weights.trellis._amd.gluon_w8a8 import (
     gluon_w8a8_compiler_options,
     gluon_w8a8_tile_matmul,
 )
@@ -74,8 +74,7 @@ def trellis_gluon_w8a8_kernel(
     accumulator_seed: gl.constexpr,
     write_raw_int32: gl.constexpr = False,
     group_m: gl.constexpr = 0,
-    b_threads_m: gl.constexpr = 2,
-    decode_pos: gl.constexpr = 0,
+    num_stages: gl.constexpr = 1,
     evict_b: gl.constexpr = False,
 ):
     """Decode variable-row Trellis blocks into LDS and accumulate INT8 WMMAs."""
@@ -131,8 +130,7 @@ def trellis_gluon_w8a8_kernel(
         accumulator_seed=accumulator_seed,
         write_raw_int32=write_raw_int32,
         gather_free=False,
-        b_threads_m=b_threads_m,
-        decode_pos=decode_pos,
+        num_stages=num_stages,
         evict_b=evict_b,
     )
 
@@ -212,8 +210,7 @@ def launch_w8a8(
             accumulator_seed=accumulator_seed,
             write_raw_int32=write_raw_int32,
             group_m=schedule.group_m,
-            b_threads_m=schedule.b_threads_m,
-            decode_pos=schedule.decode_pos,
+            num_stages=schedule.num_stages,
             evict_b=schedule.evict_b,
             **compiler_options,
             num_warps=schedule.num_warps,
@@ -289,8 +286,7 @@ def compile_gluon_w8a8(
         "accumulator_seed": accumulator_seed,
         "write_raw_int32": write_raw_int32,
         "group_m": schedule.group_m,
-        "b_threads_m": schedule.b_threads_m,
-        "decode_pos": schedule.decode_pos,
+        "num_stages": schedule.num_stages,
         "evict_b": schedule.evict_b,
     }
     attrs = {
