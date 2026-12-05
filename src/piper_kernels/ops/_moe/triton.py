@@ -298,10 +298,19 @@ def _launch_weighted_reduce(
         use_compact_map=use_compact_map,
         is_amd_hip=ctx.target.is_amd_hip,
     )
+    n_tiles = triton.cdiv(ctx.hidden_size, _schedule.WEIGHTED_REDUCE_BLOCK_N)
+    reduce_grid = (
+        moe_2d_tile_grid(
+            n_tiles,
+            out_chunk.shape[0],
+            num_warps=num_warps,
+            is_amd_hip=ctx.target.is_amd_hip,
+        )
+        if use_compact_map
+        else (n_tiles, out_chunk.shape[0])
+    )
     with device_context(down_partial.device):
-        moe_m1_weighted_reduce_kernel[
-            (triton.cdiv(ctx.hidden_size, _schedule.WEIGHTED_REDUCE_BLOCK_N), out_chunk.shape[0])
-        ](
+        moe_m1_weighted_reduce_kernel[reduce_grid](
             down_partial,
             input_scale,
             weight_scale,

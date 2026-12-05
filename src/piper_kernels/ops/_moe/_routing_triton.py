@@ -439,6 +439,74 @@ def _weighted_reduce_vec_k(
     return tl.sum(expert_vals * router_weights[:, None], axis=0), had_hit
 
 
+@triton.jit
+def _weighted_reduce_scalar_k(
+    partial_ptr,
+    input_scale_ptr,
+    weight_scale_ptr,
+    topk_ids_ptr,
+    topk_weights_ptr,
+    expert_to_slot_ptr,
+    pair_base,
+    offs_n_i64,
+    n_valid,
+    out_features,
+    weight_scale_slot_stride,
+    split_stride,
+    num_experts,
+    num_slots,
+    top_k,
+    split_k,
+    block_n: tl.constexpr,
+    has_slot_map: tl.constexpr,
+    use_compact_map: tl.constexpr,
+):
+    """Scalar loop weighted reduce over ``range(top_k)`` for wide ``top_k``."""
+    total = tl.zeros((block_n,), dtype=tl.float32)
+    had_hit = tl.full((), 0, tl.int32)
+    for k_idx in range(top_k):
+        pair_idx = pair_base + k_idx
+        if use_compact_map:
+            compact_idx = tl.load(topk_ids_ptr + pair_idx).to(tl.int64)
+            if compact_idx >= 0:
+                had_hit = tl.full((), 1, tl.int32)
+                expert_val = tl.load(
+                    partial_ptr + compact_idx * out_features + offs_n_i64,
+                    mask=n_valid,
+                    other=0.0,
+                )
+                router_weight = tl.load(topk_weights_ptr + pair_idx).to(tl.float32)
+                total += expert_val * router_weight
+        else:
+            slot = _resolve_slot(
+                topk_ids_ptr,
+                expert_to_slot_ptr,
+                pair_idx,
+                num_experts,
+                num_slots,
+                has_slot_map,
+            )
+            if slot >= 0:
+                had_hit = tl.full((), 1, tl.int32)
+                expert_val = _reduce_splitk_int8_slot_value(
+                    partial_ptr,
+                    input_scale_ptr,
+                    weight_scale_ptr,
+                    pair_idx,
+                    slot,
+                    offs_n_i64,
+                    n_valid,
+                    out_features,
+                    weight_scale_slot_stride,
+                    split_stride,
+                    split_k,
+                    block_n,
+                )
+                router_weight = tl.load(topk_weights_ptr + pair_idx).to(tl.float32)
+                total += expert_val * router_weight
+    return total, had_hit
+
+
 @triton.jit(do_not_specialize=["weight_scale_slot_stride", "split_k"])
 def moe_m1_weighted_reduce_kernel(
     partial_ptr,
@@ -465,12 +533,20 @@ def moe_m1_weighted_reduce_kernel(
     is_splitk: tl.constexpr = False,
 ):
     """Deterministically combine active expert ``down`` partials across ``(N, rows)``."""
-    pid_n = tl.program_id(0)
-    row_idx = tl.program_id(1).to(tl.int64)
+    if use_compact_map:
+        n_tiles = tl.cdiv(out_features, block_n)
+        pid_n, row_idx_i32 = _unpack_2d_tile_pid(n_tiles)
+        row_idx = row_idx_i32.to(tl.int64)
+        pair_base = row_idx * top_k
+        if pair_base >= num_pairs:
+            return
+    else:
+        pid_n = tl.program_id(0)
+        row_idx = tl.program_id(1).to(tl.int64)
+        pair_base = row_idx * top_k
     offs_n = pid_n * block_n + tl.arange(0, block_n)
     offs_n_i64 = offs_n.to(tl.int64)
     n_valid = offs_n < out_features
-    pair_base = row_idx * top_k
     out_f_i64 = out_features.to(tl.int64)
     split_stride = tl.full((), num_pairs, tl.int64) * out_f_i64
 
@@ -500,48 +576,27 @@ def moe_m1_weighted_reduce_kernel(
             is_splitk,
         )
     else:
-        total = tl.zeros((block_n,), dtype=tl.float32)
-        had_hit = tl.full((), 0, tl.int32)
-        for k_idx in range(top_k):
-            pair_idx = pair_base + k_idx
-            if use_compact_map:
-                compact_idx = tl.load(topk_ids_ptr + pair_idx).to(tl.int64)
-                if compact_idx >= 0:
-                    had_hit = tl.full((), 1, tl.int32)
-                    expert_val = tl.load(
-                        partial_ptr + compact_idx * out_features + offs_n_i64,
-                        mask=n_valid,
-                        other=0.0,
-                    )
-                    router_weight = tl.load(topk_weights_ptr + pair_idx).to(tl.float32)
-                    total += expert_val * router_weight
-            else:
-                slot = _resolve_slot(
-                    topk_ids_ptr,
-                    expert_to_slot_ptr,
-                    pair_idx,
-                    num_experts,
-                    num_slots,
-                    has_slot_map,
-                )
-                if slot >= 0:
-                    had_hit = tl.full((), 1, tl.int32)
-                    expert_val = _reduce_splitk_int8_slot_value(
-                        partial_ptr,
-                        input_scale_ptr,
-                        weight_scale_ptr,
-                        pair_idx,
-                        slot,
-                        offs_n_i64,
-                        n_valid,
-                        out_features,
-                        weight_scale_slot_stride,
-                        split_stride,
-                        split_k,
-                        block_n,
-                    )
-                    router_weight = tl.load(topk_weights_ptr + pair_idx).to(tl.float32)
-                    total += expert_val * router_weight
+        total, had_hit = _weighted_reduce_scalar_k(
+            partial_ptr,
+            input_scale_ptr,
+            weight_scale_ptr,
+            topk_ids_ptr,
+            topk_weights_ptr,
+            expert_to_slot_ptr,
+            pair_base,
+            offs_n_i64,
+            n_valid,
+            out_features,
+            weight_scale_slot_stride,
+            split_stride,
+            num_experts,
+            num_slots,
+            top_k,
+            split_k,
+            block_n,
+            has_slot_map,
+            use_compact_map,
+        )
 
     out_row_ptr = output_ptr + row_idx * out_row_stride.to(tl.int64) + offs_n_i64
     if accumulate:

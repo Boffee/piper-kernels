@@ -22,13 +22,14 @@ from piper_kernels._triton.runtime import device_context
 from piper_kernels.weights.trellis._nvidia import gluon_w8a8_launch_opts
 from piper_kernels.weights.trellis._nvidia.gluon_w8a8 import gluon_w8a8_tile_matmul
 
-from .._gluon_common import compile_gluon_kernel, opt_ptr
-from .._routing_triton import PrefillBuckets
+from .._gluon_common import _gluon_unpack_2d_tile_pid, compile_gluon_kernel, opt_ptr
+from .._routing_triton import PrefillBuckets, moe_2d_tile_grid
 from .policy import NvidiaMoeGluonW8A8Schedule
 
 
 @gluon.jit(
     do_not_specialize=[
+        "max_tiles",
         "out_features",
         "blocks_per_row",
         "bitstreams_bytes",
@@ -51,6 +52,7 @@ def trellis_moe_gluon_w8a8_kernel(
     tile_m_len_ptr,
     out_ptr,
     compact_to_pair_ptr,
+    max_tiles,
     out_features,
     blocks_per_row,
     bitstreams_bytes,
@@ -67,8 +69,10 @@ def trellis_moe_gluon_w8a8_kernel(
     gather_free: gl.constexpr = False,
 ):
     """Decode variable-row Trellis v4 MoE blocks into SMEM and run SM80+ ``mma_v2``."""
-    pid_n = gl.program_id(0)
-    pid_tile = gl.program_id(1)
+    n_tiles = (out_features + block_n - 1) // block_n
+    pid_n, pid_tile = _gluon_unpack_2d_tile_pid(n_tiles)
+    if pid_tile >= max_tiles:
+        return
     slot = gl.load(tile_slots_ptr + pid_tile).to(gl.int64)
     tile_len = gl.where(slot >= 0, gl.load(tile_m_len_ptr + pid_tile), 0)
     if tile_len <= 0:
@@ -143,10 +147,16 @@ def launch_moe_gluon_w8a8(
     rscale_slot_stride = row_scale.stride(0)
     bitstreams_bytes = qdata.numel()
     n_tiles = triton.cdiv(out_features, schedule.block_n)
+    grid = moe_2d_tile_grid(
+        n_tiles,
+        buckets.max_tiles,
+        num_warps=schedule.num_warps,
+        is_amd_hip=False,
+    )
     launch_opts = gluon_w8a8_launch_opts(schedule.num_warps, schedule.maxnreg)
 
     with device_context(x_q.device):
-        trellis_moe_gluon_w8a8_kernel[(n_tiles, buckets.max_tiles)](
+        trellis_moe_gluon_w8a8_kernel[grid](
             x_q,
             x_scale,
             qdata,
@@ -159,6 +169,7 @@ def launch_moe_gluon_w8a8(
             buckets.tile_m_len,
             output,
             buckets.compact_to_pair if gather_free else None,
+            buckets.max_tiles,
             out_features,
             blocks_per_row,
             bitstreams_bytes,

@@ -6981,18 +6981,19 @@ def test_gpu_m1_top_k_exceeds_cuda_grid_y_limit() -> None:
         del weights, x, actual
 
     if _INT8_MOE_GPU_AVAILABLE:
-        # rows=2, top_k=70_000 triggers _select_moe_execution_regime prefill-to-M1 fallback.
+        # rows=2, top_k=70_000 with H=2048, I=512 overflows 512 MiB workspace on a single row,
+        # triggering select_moe_execution_regime prefill-to-M1 fallback.
         w_int8 = _make_moe_weights(
             2,
-            64,
-            64,
+            2048,
+            512,
             weight_format="convrot_int8",
             group_size=64,
             dtype=torch.bfloat16,
             device="cuda",
             seed=1005,
         )
-        x_two = torch.randn((2, 64), device="cuda", dtype=torch.bfloat16)
+        x_two = torch.randn((2, 2048), device="cuda", dtype=torch.bfloat16)
         ids_two = ids.repeat(2, 1)
         wts_two = wts.repeat(2, 1)
         actual_two, launches_two = _record_triton_launches(
@@ -10154,7 +10155,9 @@ def test_prefill_chunk_balance_and_rdna4_schedules() -> None:
     amd_pol = moe_triton._policy._amd_policy
     gfx1201 = moe_triton.AcceleratorTarget.from_compiler_target(GPUTarget("hip", "gfx1201", 32))
 
-    # Balanced multi-chunk sizing keeps chunk count identical while eliminating tiny tail chunks.
+    # Balanced multi-chunk sizing keeps chunk count identical while eliminating tiny tail chunks,
+    # driven purely by PREFILL_WORKSPACE_BYTES (no 65,535 pair ceiling).
+    assert not hasattr(sched, "PREFILL_MAX_PAIRS")
     bpp_qwen4 = sched.prefill_bytes_per_pair(
         is_int8=True,
         hidden_size=2048,
@@ -10173,13 +10176,41 @@ def test_prefill_chunk_balance_and_rdna4_schedules() -> None:
         logical_elem_bytes=2,
     )
     assert sched.select_prefill_chunk_rows(600, 64, bpp_mc) == 300
-    assert sched.select_prefill_chunk_rows(8, sched.PREFILL_MAX_PAIRS + 1, bpp_qwen4) == 1
-    for rows, top_k, bpp in ((500, 8, 8192), (10_000, 8, 9000), (20_000, 8, 12_000)):
-        max_pairs_mem = max(1, sched.PREFILL_WORKSPACE_BYTES // bpp)
-        max_rows = max(1, min(rows, sched.PREFILL_MAX_PAIRS // top_k, max_pairs_mem // top_k))
+    max_pairs_qwen4 = sched.max_prefill_pairs(bpp_qwen4)
+    assert sched.select_prefill_chunk_rows(8, max_pairs_qwen4 + 1, bpp_qwen4) == 1
+    assert sched.select_moe_execution_regime(8, max_pairs_qwen4 + 1, bpp_qwen4) == ("m1", 1)
+
+    # Narrow shapes fit >65,535 rows and >65,535 pairs in a single prefill chunk within 512 MiB.
+    bpp_narrow = sched.prefill_bytes_per_pair(
+        is_int8=True,
+        hidden_size=256,
+        intermediate_size=256,
+        gate_up_out=512,
+        logical_elem_bytes=2,
+    )
+    assert sched.max_prefill_pairs(bpp_narrow) > 65_535
+    assert sched.select_moe_execution_regime(70_000, 1, bpp_narrow) == ("prefill", 70_000)
+    assert sched.select_moe_execution_regime(35_000, 2, bpp_narrow) == ("prefill", 35_000)
+    assert sched.select_prefill_chunk_rows(20_000, 8, 4368) == 10_000
+
+    for rows, top_k, bpp in (
+        (500, 8, 8192),
+        (10_000, 8, 9000),
+        (20_000, 8, 4096),
+        (20_000, 8, 12_000),
+    ):
+        max_pairs_mem = sched.max_prefill_pairs(bpp)
+        max_rows = max(1, min(rows, max_pairs_mem // top_k))
         chunk = sched.select_prefill_chunk_rows(rows, top_k, bpp)
         assert 1 <= chunk <= max_rows
         assert sched.cdiv(rows, chunk) == sched.cdiv(rows, max_rows)
+
+    # 2-D tile-grid packing keeps grid_y==1 when workitems fit and spills cleanly above HIP limit.
+    assert moe_triton.moe_2d_tile_grid(4, 70_000, num_warps=8, is_amd_hip=True) == (280_000, 1, 1)
+    gx_hip, gy_hip, gz_hip = moe_triton.moe_2d_tile_grid(1024, 70_000, num_warps=8, is_amd_hip=True)
+    assert gz_hip == 1
+    assert gy_hip > 1
+    assert gx_hip * 8 * 64 <= 0xFFFF_FFFF
 
     # RDNA4 prefill uses 2 warps for compact weighted_reduce and narrow activate_quant only.
     assert sched.select_weighted_reduce_num_warps(use_compact_map=True, is_amd_hip=True) == 2
@@ -10343,3 +10374,94 @@ def test_gpu_rdna4_trellis_adaptive_m_tiles_bit_exact() -> None:
             _assert_matches_reference(
                 expected, ref, weight_format="convrot_int8", dtype=torch.bfloat16
             )
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA/ROCm GPU")
+def test_gpu_prefill_exceeds_65535_rows_and_pairs() -> None:
+    """Verify single-chunk prefill executes cleanly above 65,535 rows and 65,535 routed pairs."""
+    torch.manual_seed(9920)
+    rows_hi = 70_000
+    sample_rows_hi = [0, 1, 32_767, 65_534, 65_535, 65_536, 69_998, 69_999]
+    ids_hi = torch.randint(0, 2, (rows_hi, 1), device="cuda", dtype=torch.int64)
+    ids_hi[65_536, 0] = -1
+    wts_hi = (torch.rand((rows_hi, 1), device="cuda", dtype=torch.bfloat16) + 0.1).to(
+        torch.bfloat16
+    )
+
+    # rows=70_000, top_k=1 exercises packed 2-D grid in moe_m1_weighted_reduce_kernel (>65,535 rows)
+    # and >65,535 pairs in a single chunk for unquantized and ConvRot INT8.
+    formats_hi: list[tuple[MoEFormat, int, str]] = [
+        ("unquantized", 0, "unquantized_moe_grouped_gemm_kernel"),
+    ]
+    if _INT8_MOE_GPU_AVAILABLE:
+        formats_hi.append(("convrot_int8", 64, "int8_moe_grouped_gemm_kernel"))
+
+    for weight_format, group_size, expected_gemm in formats_hi:
+        w = _make_moe_weights(
+            2,
+            64,
+            64,
+            weight_format=weight_format,
+            group_size=group_size,
+            dtype=torch.bfloat16,
+            device="cuda",
+            seed=9925 + group_size,
+        )
+        x = torch.randn((rows_hi, 64), device="cuda", dtype=torch.bfloat16) * 0.25
+        actual, launches = _record_triton_launches(
+            lambda x=x, w=w: _call_moe(x, w, ids_hi, wts_hi, active_slots_hint=2)
+        )
+        assert launches.count("moe_prefill_bucket_count_kernel") == 1
+        assert launches.count("moe_m1_weighted_reduce_kernel") == 1
+        assert expected_gemm in launches
+        assert torch.all(actual[65_536] == 0)
+        ref = _reference_for_weights(
+            x[sample_rows_hi], w, ids_hi[sample_rows_hi], wts_hi[sample_rows_hi]
+        )
+        _assert_matches_reference(
+            actual[sample_rows_hi], ref, weight_format=weight_format, dtype=torch.bfloat16
+        )
+        del w, x, actual
+
+    # rows=35_000, top_k=2 (70,000 pairs) with 140 slots (avg_m=500 <= 512) exercises
+    # Trellis Gluon W8A8 prefill in a single chunk on RDNA4 and NVIDIA SM80+.
+    if _TRELLIS_MOE_GPU_AVAILABLE and _INT8_MOE_GPU_AVAILABLE:
+        rows_tr = 35_000
+        num_slots_tr = 140
+        sample_rows_tr = [0, 1, 16_384, 32_767, 32_768, 34_998, 34_999]
+        w_tr = _make_trellis_moe_weights(
+            num_slots_tr,
+            64,
+            64,
+            group_size=64,
+            dtype=torch.bfloat16,
+            device="cuda",
+            seed=9930,
+            up_block_size=64,
+            down_block_size=64,
+            bits_per_weight=4.5,
+        )
+        w_tr_i8 = _decode_trellis_moe_weights_to_int8(w_tr)
+        x_tr = torch.randn((rows_tr, 64), device="cuda", dtype=torch.bfloat16) * 0.25
+        ids_tr = torch.randint(0, num_slots_tr, (rows_tr, 2), device="cuda", dtype=torch.int64)
+        ids_tr[32_768] = -1
+        wts_tr = (torch.rand((rows_tr, 2), device="cuda", dtype=torch.bfloat16) + 0.1).to(
+            torch.bfloat16
+        )
+        actual_tr, launches_tr = _record_triton_launches(
+            lambda: _call_moe(x_tr, w_tr, ids_tr, wts_tr, active_slots_hint=num_slots_tr)
+        )
+        expected_tr = _call_moe(x_tr, w_tr_i8, ids_tr, wts_tr, active_slots_hint=num_slots_tr)
+        assert launches_tr.count("moe_prefill_bucket_count_kernel") == 1
+        assert launches_tr.count("moe_m1_weighted_reduce_kernel") == 1
+        if _is_rdna4_gpu() or sm80_plus_available():
+            assert sum("trellis_moe_gluon_w8a8_kernel" in name for name in launches_tr) == 2
+        assert torch.all(actual_tr[32_768] == 0)
+        assert torch.equal(actual_tr, expected_tr)
+        ref_tr = _reference_for_weights(
+            x_tr[sample_rows_tr], w_tr_i8, ids_tr[sample_rows_tr], wts_tr[sample_rows_tr]
+        )
+        _assert_matches_reference(
+            actual_tr[sample_rows_tr], ref_tr, weight_format="convrot_int8", dtype=torch.bfloat16
+        )

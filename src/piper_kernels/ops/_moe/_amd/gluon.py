@@ -25,13 +25,14 @@ from piper_kernels.weights.trellis._amd.gluon_w8a8 import (
     gluon_w8a8_tile_matmul,
 )
 
-from .._gluon_common import compile_gluon_kernel
-from .._routing_triton import PrefillBuckets
+from .._gluon_common import _gluon_unpack_2d_tile_pid, compile_gluon_kernel
+from .._routing_triton import PrefillBuckets, moe_2d_tile_grid
 from .policy import Rdna4MoeGluonW8A8Schedule
 
 
 @gluon.jit(
     do_not_specialize=[
+        "max_tiles",
         "out_features",
         "blocks_per_row",
         "bscale_slot_stride",
@@ -53,6 +54,7 @@ def trellis_moe_gluon_w8a8_kernel(
     tile_m_len_ptr,
     out_ptr,
     compact_to_pair_ptr,
+    max_tiles,
     out_features,
     blocks_per_row,
     bscale_slot_stride,
@@ -70,8 +72,10 @@ def trellis_moe_gluon_w8a8_kernel(
     num_stages: gl.constexpr = 1,
 ):
     """Decode variable-row MoE Trellis blocks into LDS and accumulate INT8 WMMAs."""
-    pid_n = gl.program_id(0)
-    pid_tile = gl.program_id(1)
+    n_tiles = (out_features + block_n - 1) // block_n
+    pid_n, pid_tile = _gluon_unpack_2d_tile_pid(n_tiles)
+    if pid_tile >= max_tiles:
+        return
     slot = gl.load(tile_slots_ptr + pid_tile).to(gl.int64)
     tile_len = gl.where(slot >= 0, gl.load(tile_m_len_ptr + pid_tile), 0)
     if tile_len <= 0:
@@ -149,9 +153,15 @@ def launch_moe_gluon_w8a8(
     bscale_slot_stride = block_scales.stride(0)
     rscale_slot_stride = row_scale.stride(0)
     n_tiles = triton.cdiv(out_features, schedule.block_n)
+    grid = moe_2d_tile_grid(
+        n_tiles,
+        buckets.max_tiles,
+        num_warps=schedule.num_warps,
+        is_amd_hip=True,
+    )
 
     with device_context(x_q.device):
-        trellis_moe_gluon_w8a8_kernel[(n_tiles, buckets.max_tiles)](
+        trellis_moe_gluon_w8a8_kernel[grid](
             x_q,
             x_scale,
             qdata,
@@ -164,6 +174,7 @@ def launch_moe_gluon_w8a8(
             buckets.tile_m_len,
             output,
             buckets.compact_to_pair,
+            buckets.max_tiles,
             out_features,
             blocks_per_row,
             bscale_slot_stride,
