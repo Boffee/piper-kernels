@@ -12,10 +12,10 @@ oracles, not runtime fallbacks).
 
 | Operator | Use when | Q/K/V layout | Input dtype |
 |---|---|---|---|
-| `projected_attention` | Full stateless attention block (Q/K/V/O projections, optional QK-Norm, RoPE, dense/sparse attention, bounded query chunking, head slicing, residual update) | `[batch, sequence, features]` | FP16, BF16 (FP32/FP64 with `attention="sdpa"`) |
-| `piper_attention` | Every query attends all keys, or causal / sliding-window attention is needed | `[batch, heads, sequence, features]` | FP16, BF16 |
+| `projected_attention` | Full stateless attention block (Q/K/V/O projections, optional QK-Norm, RoPE, dense/sparse attention, learned `sinks`, bounded query chunking, head slicing, residual update) | `[batch, sequence, features]` | FP16, BF16 (FP32/FP64 with `attention="sdpa"`) |
+| `piper_attention` | Every query attends all keys, or causal / sliding-window attention (with optional `sinks`) is needed | `[batch, heads, sequence, features]` | FP16, BF16 |
 | `trellis_attention_decode` | Dense paged or 4-token micro-block sparse decoding against a `TrellisKVPagePool` (`2..6 bpw`, `D=128/256`, optional live tail & learned `sinks`) | Query `[batch, q_heads, seq_q, features]`; paged pool (`16`/`32`/`64` tok/page) + optional `[batch, kv_heads, tail_cap, features]` | FP16, BF16 |
-| `SparsePiperAttention` | The model supplies a block layout and per-head sparse budgets | `[batch, sequence, heads, features]` | FP16, BF16, FP32 |
+| `SparsePiperAttention` | The model supplies a block layout and per-head sparse budgets (with optional `sinks`) | `[batch, sequence, heads, features]` | FP16, BF16, FP32 |
 
 Dense `piper_attention` and `SparsePiperAttention` require head dimensions of 64 or
 128 (`TrellisKVPagePool` supports 128 or 256); all require a contiguous final feature
@@ -55,7 +55,11 @@ inclusive sliding-window bounds `window_left: int | None = None` and
 query `i` attends key `j` iff `(window_left is None or j >= i - window_left)` and
 `(eff_right is None or j <= i + eff_right)` where `eff_right = 0` when
 `is_causal=True` (caps any positive `window_right` to `0`) and `eff_right = window_right`
-otherwise. Queries whose visible key set is empty return `0.0` output and `-inf` LSE.
+otherwise. Queries whose visible key set is empty return `0.0` output and `-inf` LSE
+(or `sinks` when `sinks` is provided). Optional `sinks` (strided 1-D FP16, BF16, or FP32
+on the query device with shape `[query_heads]`, matching `trellis_attention_decode`) adds
+`exp(sinks)` to the softmax denominator with zero value contribution
+(`O * sigmoid(LSE - s)` and `logaddexp(LSE, s)`), folded purely in the FP32 epilogue.
 `scale` defaults to `head_dim**-0.5` and, when supplied, must be finite and positive.
 This entry point does not accept arbitrary attention masks or dropout.
 
@@ -117,7 +121,9 @@ dense Piper's `V` quantization.
 must be between 1 and `min(sequence_length // 64, 65536)`. A compact partial final
 block therefore belongs to the dense suffix. `sparse_query_blocks` may range from
 zero through `ceil(sequence_length / 64)`. `scale` has the same contract as dense
-attention.
+attention. Optional `sinks` (strided 1-D FP16, BF16, or FP32 on the input device with
+shape `[query_heads]`) folds a natural-log attention sink into the FP32 epilogue before
+any optional coarse residual.
 
 For a layout with padding **inside** blocks, pass `block_lengths`: a contiguous
 INT32 tensor on the input device containing one length in `[1, 64]` per physical
@@ -273,15 +279,18 @@ Pool and operator contract:
   softmax denominator with zero value contribution (yielding `0.0` output and
   `lse == sinks[h]` when zero keys are visible). Combine multi-wave results (e.g.,
   frozen pages + local BF16 window/tail) with `return_lse=True` and
-  `merge_attention_lse(outputs, lses)`: it accepts strided `outputs` sharing dtype in
-  `{float16, bfloat16, float32, float64}` and matching-device `lses` whose per-wave
-  dtypes may vary independently within that set, returns `merged_out` in
+  `merge_attention_lse(outputs, lses, sinks=...)`: it accepts strided `outputs` sharing
+  dtype in `{float16, bfloat16, float32, float64}`, matching-device `lses` whose per-wave
+  dtypes may vary independently within that set, and optional same-rank broadcastable
+  `sinks` (matching `outputs[0].shape[:-1]` via size-1 axes, e.g. `[1, H, 1]` for
+  `[B, H, Q]`, folded once into the final merge step). It returns `merged_out` in
   `outputs[0].dtype` and `merged_lse` in `float64` whenever any input uses `float64`
-  (else `float32`), masks exact `-inf` waves, propagates `NaN` (`+inf` LSE yields
-  `NaN`), and executes a single-launch fused Triton kernel on GPU for `1..8` waves
-  (7-wave chunks for `> 8` waves) across arbitrary `head_dim`, strided `[..., head_dim]`
-  views, and `torch.compile(fullgraph=True, dynamic=True)`, falling back to PyTorch for
-  CPU, autograd, `float64`, and negated/conjugated views.
+  (else `float32`), masks exact `-inf` waves/sinks, propagates `NaN` (`+inf` LSE or sink
+  yields `NaN`), and executes a single-launch fused Triton kernel on GPU for `1..8` waves
+  (7-wave chunks for `> 8` waves, folding `sinks` once on the final chunk) across
+  arbitrary `head_dim`, strided `[..., head_dim]` views, and
+  `torch.compile(fullgraph=True, dynamic=True)`, falling back to PyTorch for CPU,
+  autograd, `float64`, and negated/conjugated views.
 - **Supported targets & graphs:** `TrellisKVPagePool` storage allocation and wrapping
   work on CPU for host staging, and `meta` / CUDA `FakeTensorMode` tracing are supported.
   Native `freeze_trellis_kv_pages_` and `trellis_attention_decode` compute kernels
@@ -451,6 +460,11 @@ Key contracts:
   quantized or sparse calls, and `out != None` are inference-only (`RuntimeError` under
   autograd); quantized weights require a supported GPU (`ValueError` on CPU; `meta`
   tracing is supported).
+- **Optional attention sinks (`sinks`):** Accepts strided 1-D `[q_heads]` natural-log
+  sink logits (`float16`/`bfloat16`/`float32`, plus `float64` with `attention="sdpa"`)
+  and forwards them through dense `"piper"`, `"sdpa"`, `SparsePiperAttention`, and fused
+  ConvRot INT8 dense/sparse fast paths (including bounded `chunk_rows` windows and
+  `head_slices > 1`).
 - **Direct ConvRot INT8 fast paths:** Homogeneous `ConvRotInt8Tensor` blocks with per-head
   Q/K RMSNorm and split-half RoPE on supported GPUs (SM89/SM12x and AMD RDNA4; MHA for
   sparse, MHA/GQA and self/cross-attention for dense with `attention="piper"`) dispatch

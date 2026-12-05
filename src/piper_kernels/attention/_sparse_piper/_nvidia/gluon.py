@@ -33,6 +33,7 @@ from piper_kernels.attention._kernels.piper._nvidia.fragments import (
     uint8_int8_mma,
 )
 from piper_kernels.attention._kernels.piper.gluon import (
+    fold_attention_sink_log2,
     load_tile_column,
     split_bf16_pair,
     store_tile_column,
@@ -1236,6 +1237,9 @@ def _sparse_piper_attention_kernel(
     mask_output_tail: gl.constexpr,
     use_tma: gl.constexpr,
     output_sequence_length,
+    sinks_ptr=None,
+    stride_s=0,
+    has_sink: gl.constexpr = False,
 ):
     """Pair native logical K64 tiles in one shared Piper probability coordinate."""
     gl.static_assert(
@@ -1570,8 +1574,17 @@ def _sparse_piper_attention_kernel(
             )
         )
 
-        denom_scale = (gl.maximum(denominator, 1e-30) * 255.0)[:, None]
+        safe_denom = gl.maximum(denominator, 1e-30)
         valid_queries = global_query_block * _GL_BLOCK_N + offsets_m < logical_sequence_length
+        if has_sink:
+            lse_kv_log2 = running_max + gl.log2(safe_denom)
+            sink_ln = gl.load(sinks_ptr + head.to(gl.int64) * stride_s).to(gl.float32)
+            sink_scale, _lse_sink = fold_attention_sink_log2(
+                lse_kv_log2, gl.full([64], True, gl.int1, row_layout), sink_ln
+            )
+            denom_scale = (sink_scale / (safe_denom * 255.0))[:, None]
+        else:
+            denom_scale = (safe_denom * 255.0)[:, None]
         strip_common_args = (
             denom_scale,
             valid_queries,
@@ -1601,8 +1614,12 @@ def _sparse_piper_attention_kernel(
                 mask_output_tail,
             )
         )
-        store_attention_output_strip(accumulator_0, *strip_common_args, 0, *strip_options)
-        store_attention_output_strip(accumulator_1, *strip_common_args, 64, *strip_options)
+        store_attention_output_strip(
+            accumulator_0, *strip_common_args, 0, *strip_options, is_reciprocal_scale=has_sink
+        )
+        store_attention_output_strip(
+            accumulator_1, *strip_common_args, 64, *strip_options, is_reciprocal_scale=has_sink
+        )
     else:
         query = query_shared.load(query_layout)
         accumulator = gl.zeros([block_m, head_dim], gl.float32, mma_layout)
@@ -1705,6 +1722,7 @@ def _sparse_piper_attention_kernel(
         store_attention_output(
             accumulator,
             denominator,
+            running_max,
             coarse_output_ptr,
             coarse_gate_ptr,
             output_ptr,
@@ -1729,6 +1747,9 @@ def _sparse_piper_attention_kernel(
             mask_ragged_tail,
             apply_coarse_residual,
             mask_output_tail,
+            sinks_ptr=sinks_ptr,
+            stride_s=stride_s,
+            has_sink=has_sink,
         )
 
     if use_tma:
@@ -1822,6 +1843,9 @@ def _launch_kernel(
             launch.output_sequence_length % block_m != 0,
             use_tma,
             launch.output_sequence_length,
+            sinks_ptr=launch.sinks,
+            stride_s=launch.sink_stride,
+            has_sink=launch.has_sink,
             num_warps=num_warps,
             num_stages=1,
             **compile_options,

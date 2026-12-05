@@ -29,6 +29,11 @@ from piper_kernels.attention._sparse_piper._contracts import (
 )
 from piper_kernels.attention._sparse_piper.coarse import sparse_piper_coarse_residual
 from piper_kernels.attention._sparse_piper.dispatch import SparsePiperAttention
+from piper_kernels.attention._validation import (
+    SINK_DTYPES,
+    fold_attention_sink,
+    validate_attention_sinks,
+)
 from piper_kernels.ops._linear._ops import (
     PreparedInput,
     _validate_prepared_compatibility,
@@ -46,6 +51,7 @@ from . import _convrot_int8
 type ProjectedAttentionBackend = Literal["piper", "sdpa"]
 
 _ACTIVATION_DTYPES = (torch.float16, torch.bfloat16)
+_SDPA_SINK_DTYPES = (torch.float16, torch.bfloat16, torch.float32, torch.float64)
 _ATTENTION_BACKENDS = ("piper", "sdpa")
 
 
@@ -208,6 +214,7 @@ class _AttentionPlan:
     sparse: _SparseSpec
     residual: _ResidualSpec
     prepared_input: PreparedInput | None
+    sinks: torch.Tensor | None = None
 
 
 def _validate_weight(
@@ -809,8 +816,9 @@ def _dense_sdpa(
     is_causal: bool,
     window_left: int | None,
     window_right: int | None,
+    sinks: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    if window_left is None and window_right is None:
+    if window_left is None and window_right is None and sinks is None:
         if enable_gqa:
             return functional.scaled_dot_product_attention(
                 query, key, value, is_causal=is_causal, scale=scale, enable_gqa=True
@@ -819,14 +827,8 @@ def _dense_sdpa(
             query, key, value, is_causal=is_causal, scale=scale, enable_gqa=False
         )
     seq_q, seq_kv = query.shape[2], key.shape[2]
-    q_pos = torch.arange(seq_q, device=query.device)[:, None]
-    k_pos = torch.arange(seq_kv, device=query.device)[None, :]
     eff_right = 0 if is_causal else window_right
-    allowed = torch.ones((seq_q, seq_kv), dtype=torch.bool, device=query.device)
-    if window_left is not None:
-        allowed = allowed & (k_pos >= q_pos - window_left)
-    if eff_right is not None:
-        allowed = allowed & (k_pos <= q_pos + eff_right)
+    has_mask = (window_left is not None) or (eff_right is not None)
     calc_dtype = torch.float32 if query.dtype in _ACTIVATION_DTYPES else query.dtype
     k_exp = key.repeat_interleave(query.shape[1] // key.shape[1], dim=1) if enable_gqa else key
     v_exp = value.repeat_interleave(query.shape[1] // key.shape[1], dim=1) if enable_gqa else value
@@ -834,12 +836,29 @@ def _dense_sdpa(
         torch.matmul(query.to(dtype=calc_dtype), k_exp.to(dtype=calc_dtype).transpose(-2, -1))
         * scale
     )
-    has_any = allowed.any(dim=-1)
-    safe_scores = scores.masked_fill(~allowed[None, None, :, :], -math.inf)
-    safe_scores = safe_scores.masked_fill(~has_any[None, None, :, None], 0.0)
-    probs = safe_scores.softmax(dim=-1)
-    probs = torch.where(has_any[None, None, :, None], probs, torch.zeros_like(probs))
-    return torch.matmul(probs, v_exp.to(dtype=calc_dtype)).to(dtype=query.dtype)
+    if has_mask:
+        q_pos = torch.arange(seq_q, device=query.device)[:, None]
+        k_pos = torch.arange(seq_kv, device=query.device)[None, :]
+        allowed = torch.ones((seq_q, seq_kv), dtype=torch.bool, device=query.device)
+        if window_left is not None:
+            allowed = allowed & (k_pos >= q_pos - window_left)
+        if eff_right is not None:
+            allowed = allowed & (k_pos <= q_pos + eff_right)
+        has_any_b = allowed.any(dim=-1)[None, None, :]
+        scores = scores.masked_fill(~allowed[None, None, :, :], -math.inf)
+        safe_scores = scores.masked_fill(~has_any_b.unsqueeze(-1), 0.0)
+        probs = torch.where(has_any_b.unsqueeze(-1), safe_scores.softmax(dim=-1), 0.0)
+    else:
+        has_any_b = None
+        safe_scores = scores
+        probs = scores.softmax(dim=-1)
+    out = torch.matmul(probs, v_exp.to(dtype=calc_dtype))
+    if sinks is not None:
+        lse_kv = torch.logsumexp(safe_scores, dim=-1)
+        if has_any_b is not None:
+            lse_kv = torch.where(has_any_b, lse_kv, -math.inf)
+        out, _ = fold_attention_sink(out, lse_kv, sinks.view(1, -1, 1))
+    return out.to(dtype=query.dtype)
 
 
 def _dense_linear(
@@ -951,6 +970,7 @@ def _run_general_single_slice(
     sparse_spec: _SparseSpec,
     q_heads: int,
     kv_heads: int,
+    sinks: torch.Tensor | None,
 ) -> torch.Tensor:
     q_proj, k_proj, v_proj = _project_qkv_general(
         input,
@@ -994,6 +1014,7 @@ def _run_general_single_slice(
             block_lengths=sparse_spec.block_lengths,
             force_tile_ids=sparse_spec.force_tile_ids,
             force_tile_counts=sparse_spec.force_tile_counts,
+            sinks=sinks,
         )
         if sparse_spec.coarse_gate is not None or sparse_spec.coarse_gate_weight is not None:
             assert sparse_spec.coarse_scale is not None
@@ -1032,6 +1053,7 @@ def _run_general_single_slice(
                 is_causal=plan.is_causal,
                 window_left=plan.window_left,
                 window_right=plan.window_right,
+                sinks=sinks,
             )
         else:
             attended_bhsd = _dense_sdpa(
@@ -1043,6 +1065,7 @@ def _run_general_single_slice(
                 is_causal=plan.is_causal,
                 window_left=plan.window_left,
                 window_right=plan.window_right,
+                sinks=sinks,
             )
         merged = attended_bhsd.transpose(1, 2).reshape(batch, seq_q, q_heads * plan.head_dim)
 
@@ -1083,6 +1106,7 @@ def _run_general_projected_attention(input: torch.Tensor, plan: _AttentionPlan) 
             sparse_spec=plan.sparse,
             q_heads=plan.q_heads,
             kv_heads=plan.kv_heads,
+            sinks=plan.sinks,
         )
     else:
         w = plan.weights
@@ -1151,6 +1175,7 @@ def _run_general_projected_attention(input: torch.Tensor, plan: _AttentionPlan) 
                 sparse_spec=slice_sparse,
                 q_heads=q_slice_heads,
                 kv_heads=kv_slice_heads,
+                sinks=None if plan.sinks is None else plan.sinks[h0:h1],
             )
             part_accum = part.to(dtype=accum_dtype)
             accum = part_accum if accum is None else accum + part_accum
@@ -1218,6 +1243,7 @@ def _validate_and_plan(  # noqa: PLR0912, PLR0913
     chunk_rows: int | None,
     head_slices: int,
     prepared_input: PreparedInput | None,
+    sinks: torch.Tensor | None,
 ) -> _AttentionPlan:
     if (
         not isinstance(input, torch.Tensor)
@@ -1330,6 +1356,18 @@ def _validate_and_plan(  # noqa: PLR0912, PLR0913
         head_dim=head_dim,
         seq_kv=seq_kv,
     )
+    validate_attention_sinks(
+        "projected_attention",
+        sinks,
+        heads=q_heads,
+        device=input.device,
+        allowed_dtypes=(
+            _SDPA_SINK_DTYPES
+            if resolved_attention == "sdpa" and sparse_spec.module is None
+            else SINK_DTYPES
+        ),
+        check_autograd=False,
+    )
     resolved_head_slices = _resolve_head_slices(
         head_slices,
         q_heads=q_heads,
@@ -1375,6 +1413,7 @@ def _validate_and_plan(  # noqa: PLR0912, PLR0913
         sparse_spec.coarse_gate,
         sparse_spec.coarse_gate_weight,
         sparse_spec.coarse_gate_bias,
+        sinks,
         residual_gate,
         residual_gate_indices,
     )
@@ -1422,6 +1461,7 @@ def _validate_and_plan(  # noqa: PLR0912, PLR0913
         sparse=sparse_spec,
         residual=residual_spec,
         prepared_input=prepared_input,
+        sinks=sinks,
     )
 
 
@@ -1470,6 +1510,7 @@ def projected_attention(  # noqa: PLR0913
     chunk_rows: int | None = None,
     head_slices: int = 1,
     prepared_input: PreparedInput | None = None,
+    sinks: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Run stateless projected attention (Q/K/V/O, QK-Norm, RoPE, attention, residual).
 
@@ -1496,6 +1537,9 @@ def projected_attention(  # noqa: PLR0913
     block-sparse DiT attention with optional coarse residual (``coarse_gate`` or
     fused ``coarse_gate_weight``); omit ``sparse`` for dense attention (self or
     cross-attention via ``kv_input``, with optional ``is_causal`` and sliding window).
+    Optional ``sinks`` (strided 1-D ``[q_heads]``) folds natural-log attention
+    sinks across dense, sparse, SDPA, and fused ConvRot INT8 paths (including
+    bounded ``chunk_rows`` and ``head_slices``).
     """
     plan = _validate_and_plan(
         input,
@@ -1540,6 +1584,7 @@ def projected_attention(  # noqa: PLR0913
         chunk_rows=chunk_rows,
         head_slices=head_slices,
         prepared_input=prepared_input,
+        sinks=sinks,
     )
     if (
         input.device.type == "cuda"

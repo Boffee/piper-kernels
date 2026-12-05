@@ -268,7 +268,8 @@ def _run_dense_slices(
     v_bias = None if w.v_bias is None else w.v_bias.contiguous()
     o_bias = None if w.o_bias is None else w.o_bias.contiguous()
     slices = plan.head_slices
-    q_slice_rows = (plan.q_heads // slices) * plan.head_dim
+    q_slice_heads = plan.q_heads // slices
+    q_slice_rows = q_slice_heads * plan.head_dim
     kv_slice_rows = (plan.kv_heads // slices) * plan.head_dim
     slice_chunk_rows = resolved_chunk_rows * slices
     key_length = cast(int, plan.kv_source.shape[1])
@@ -276,6 +277,8 @@ def _run_dense_slices(
     for idx in range(slices):
         qs0, qs1 = idx * q_slice_rows, (idx + 1) * q_slice_rows
         ks0, ks1 = idx * kv_slice_rows, (idx + 1) * kv_slice_rows
+        h0, h1 = idx * q_slice_heads, (idx + 1) * q_slice_heads
+        sinks_slice = plan.sinks if (slices == 1 or plan.sinks is None) else plan.sinks[h0:h1]
         qw_q = w.q.qdata if slices == 1 else w.q.qdata[qs0:qs1]
         qw_s = w.q.scale if slices == 1 else w.q.scale[qs0:qs1]
         qb = q_bias if (slices == 1 or q_bias is None) else q_bias[qs0:qs1]
@@ -341,6 +344,7 @@ def _run_dense_slices(
             w.o.act_per_tensor_scale,
             head_dim=plan.head_dim,
             query_chunk_rows=slice_chunk_rows,
+            sinks=sinks_slice,
         )
         del key_q, key_s, key_c, val_q, val_m, val_l, val_mean
     return base_target
@@ -464,6 +468,7 @@ def try_run_dense(input: torch.Tensor, plan: _AttentionPlan) -> torch.Tensor | N
             w.o.act_per_tensor_scale,
             head_dim=plan.head_dim,
             query_chunk_rows=resolved_chunk_rows,
+            sinks=plan.sinks,
         )
     return apply_optional_residual(
         proj,
@@ -606,6 +611,7 @@ def _run_sparse_slices(
             )
         )
         cgb = cg_bias if (cg_bias is None or slices == 1) else cg_bias[qs0:qs1]
+        sinks_slice = plan.sinks if (slices == 1 or plan.sinks is None) else plan.sinks[h0:h1]
 
         key_q, key_s, key_c, key_cs, key_sum, key_aux = sparse_key._project_key_op(
             fast.k_in[0],
@@ -679,6 +685,7 @@ def _run_sparse_slices(
             sp.force_tile_counts,
             head_slice_index=idx,
             num_head_slices=slices,
+            sinks=sinks_slice,
         )
         del key_q, key_s, key_c, key_cs, key_sum, key_aux, val_q, val_m, val_mean
     return base_target
@@ -821,6 +828,7 @@ def try_run_sparse(input: torch.Tensor, plan: _AttentionPlan) -> torch.Tensor | 
             sp.force_tile_ids,
             sp.force_tile_counts,
             output_dtype=input.dtype,
+            sinks=plan.sinks,
         )
     return apply_optional_residual(
         proj,

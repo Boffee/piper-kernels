@@ -17,6 +17,7 @@ from piper_kernels.attention._kernels.qk_quantization.int8.sage.reference import
     QKQuantizationGranularity,
     quantize_centered_query_key,
 )
+from piper_kernels.attention._validation import fold_attention_sink
 
 from ._validation import normalize_window_bounds
 
@@ -154,6 +155,7 @@ def reference_piper_attention(  # noqa: PLR0915
     qk_quantization: QKQuantizationGranularity = "per_thread",
     window_left: int | None = None,
     window_right: int | None = None,
+    sinks: torch.Tensor | None = None,
     return_lse: bool = False,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Evaluate Piper Attention with K1024 + V1024 chunk centering and INT8 Q/K/V."""
@@ -271,20 +273,19 @@ def reference_piper_attention(  # noqa: PLR0915
 
     has_any = running_max != -float("inf")
     safe_denom = torch.where(has_any & (denominator != 0.0), denominator, 1.0)
-    output = (
-        torch.where(
-            has_any[..., None],
-            numerator / (safe_denom[..., None] * _P_UINT8_RANGE),
-            0.0,
-        )
-        .reshape(query.shape)
-        .to(output_dtype)
-    )
-    if not return_lse:
-        return output
+    output_f32 = torch.where(
+        has_any[..., None],
+        numerator / (safe_denom[..., None] * _P_UINT8_RANGE),
+        0.0,
+    ).reshape(query.shape)
     lse = torch.where(
         has_any,
         (running_max + running_bias) + torch.log(safe_denom),
         -float("inf"),
     ).reshape(query.shape[:3])
+    if sinks is not None:
+        output_f32, lse = fold_attention_sink(output_f32, lse, sinks.view(1, -1, 1))
+    output = output_f32.to(output_dtype)
+    if not return_lse:
+        return output
     return output, lse

@@ -30,6 +30,7 @@ from piper_kernels.attention._kernels.piper._amd.fragments import (
     split_columns,
 )
 from piper_kernels.attention._kernels.piper.gluon import (
+    fold_attention_sink_log2,
     load_tile_column,
     store_tile_column,
 )
@@ -135,6 +136,9 @@ def _sparse_piper_attention_kernel(
     mask_block_lengths: gl.constexpr,
     has_dense_query_suffix: gl.constexpr,
     apply_coarse_residual: gl.constexpr,
+    sinks_ptr=None,
+    stride_s=0,
+    has_sink: gl.constexpr = False,
 ):
     # Keep global tensor bases in i64. Structural flags select fragment-local
     # address widths without making dynamic sequence lengths compile-time values.
@@ -379,8 +383,16 @@ def _sparse_piper_attention_kernel(
         gl.barrier()
 
     features = gl.arange(0, head_dim, gl.SliceLayout(0, gl.SliceLayout(1, MMA_LAYOUT)))
-    inverse_denominator = 1.0 / (gl.maximum(denominator, 1e-30) * 255.0)
-    result = numerator * inverse_denominator[:, :, None]
+    safe_denom = gl.maximum(denominator, 1e-30)
+    row_scale = 1.0 / (safe_denom * 255.0)
+    if has_sink:
+        lse_kv_log2 = running_max + gl.log2(safe_denom)
+        sink_ln = gl.load(sinks_ptr + head * stride_s).to(gl.float32)
+        out_scale, _lse_sink = fold_attention_sink_log2(
+            lse_kv_log2, gl.full([1, 64], True, gl.int1, row_layout), sink_ln
+        )
+        row_scale = out_scale * row_scale
+    result = numerator * row_scale[:, :, None]
     output_rows = (local_query_block * 64 + rows).to(gl.int64)
     valid_rows = (global_query_block * 64 + rows < logical_sequence_length) | mask_block_lengths
     if apply_coarse_residual:
@@ -961,6 +973,9 @@ def bind_context(context: _PreparedSparsePiperContext) -> _ContextLauncher:
                 launch.mask_block_lengths,
                 launch.has_dense_query_suffix,
                 launch.apply_coarse_residual,
+                sinks_ptr=launch.sinks,
+                stride_s=launch.sink_stride,
+                has_sink=launch.has_sink,
                 num_warps=4,
                 num_stages=1,
                 llvm_fn_attrs=_LLVM_FN_ATTRS,

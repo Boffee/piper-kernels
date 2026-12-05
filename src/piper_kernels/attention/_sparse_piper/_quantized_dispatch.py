@@ -246,6 +246,7 @@ def _launch_quantized_sparse_piper_attention(
     query_block_count: int | None = None,
     coarse_output: torch.Tensor | None = None,
     coarse_gate: torch.Tensor | None = None,
+    sinks: torch.Tensor | None = None,
 ) -> None:
     """Launch a prepared quantized sparse-Piper query range."""
     prepared.launch(
@@ -255,4 +256,5 @@ def _launch_quantized_sparse_piper_attention(
         query_block_count=query_block_count,
         coarse_output=coarse_output,
         coarse_gate=coarse_gate,
+        sinks=sinks,
     )

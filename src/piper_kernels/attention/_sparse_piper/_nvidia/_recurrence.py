@@ -23,7 +23,10 @@ from piper_kernels.attention._kernels.piper._nvidia.fragments import (
     rescale_packed,
     uint8_int8_mma,
 )
-from piper_kernels.attention._kernels.piper.gluon import conservative_value_log_scale_bound
+from piper_kernels.attention._kernels.piper.gluon import (
+    conservative_value_log_scale_bound,
+    fold_attention_sink_log2,
+)
 from piper_kernels.attention._kernels.sparse_piper.gluon import tile_offset
 from piper_kernels.attention._kernels.sparse_piper.layout import TILE_ROWS
 
@@ -528,12 +531,15 @@ def store_attention_output_strip(
     mask_ragged_tail: gl.constexpr,
     apply_coarse_residual: gl.constexpr,
     mask_output_tail: gl.constexpr,
+    is_reciprocal_scale: gl.constexpr = False,
 ):
     """Normalize one head-width strip, add an optional coarse residual, and store."""
     width: gl.constexpr = accumulator_strip.shape[1]
     column_layout: gl.constexpr = gl.SliceLayout(0, mma_layout)
     offsets_d = strip_offset + gl.arange(0, width, column_layout)
-    output = accumulator_strip / denom_scale
+    output = (
+        accumulator_strip * denom_scale if is_reciprocal_scale else accumulator_strip / denom_scale
+    )
     if apply_coarse_residual:
         coarse = gl.load(
             coarse_output_ptr
@@ -578,6 +584,7 @@ def store_attention_output_strip(
 def store_attention_output(
     accumulator,
     denominator,
+    running_max,
     coarse_output_ptr,
     coarse_gate_ptr,
     output_ptr,
@@ -602,16 +609,29 @@ def store_attention_output(
     mask_ragged_tail: gl.constexpr,
     apply_coarse_residual: gl.constexpr,
     mask_output_tail: gl.constexpr,
+    sinks_ptr=None,
+    stride_s=0,
+    has_sink: gl.constexpr = False,
 ):
-    """Normalize, add an optional coarse residual, and store once."""
+    """Normalize, fold optional sink & coarse residual, and store once."""
     block_m: gl.constexpr = accumulator.shape[0]
-    denom_scale = (gl.maximum(denominator, 1e-30) * 255.0)[:, None]
+    safe_denom = gl.maximum(denominator, 1e-30)
     valid_queries = global_query_block * _GL_BLOCK_N + offsets_m < logical_sequence_length
     if block_m == 128:
         valid_queries = output_start_m + offsets_m < output_sequence_length
+    if has_sink:
+        row_layout: gl.constexpr = running_max.type.layout
+        lse_kv_log2 = running_max + gl.log2(safe_denom)
+        sink_ln = gl.load(sinks_ptr + head.to(gl.int64) * stride_s).to(gl.float32)
+        sink_scale, _lse_sink = fold_attention_sink_log2(
+            lse_kv_log2, gl.full([block_m], True, gl.int1, row_layout), sink_ln
+        )
+        scale_arg = (sink_scale / (safe_denom * 255.0))[:, None]
+    else:
+        scale_arg = (safe_denom * 255.0)[:, None]
     store_attention_output_strip(
         accumulator,
-        denom_scale,
+        scale_arg,
         valid_queries,
         coarse_output_ptr,
         coarse_gate_ptr,
@@ -635,4 +655,5 @@ def store_attention_output(
         mask_ragged_tail,
         apply_coarse_residual,
         mask_output_tail,
+        is_reciprocal_scale=has_sink,
     )

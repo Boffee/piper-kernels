@@ -188,6 +188,7 @@ def launch_quantized_attention_into(
     output: torch.Tensor,
     *,
     global_row_offset: int = 0,
+    sinks: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Consume local Q storage and fill a validated BHSD output window."""
     batch, heads, rows, head_dim = output.shape
@@ -207,7 +208,7 @@ def launch_quantized_attention_into(
             dtype=output.dtype,
             global_row_offset=global_row_offset,
         )
-        return nvidia_backend._launch_piper_attention_into(context, prepared, output)
+        return nvidia_backend._launch_piper_attention_into(context, prepared, output, sinks=sinks)
     prepared = PreparedQuery(
         data=query,
         scale=query_scale,
@@ -215,4 +216,4 @@ def launch_quantized_attention_into(
         dtype=output.dtype,
         global_row_offset=global_row_offset,
     )
-    return amd_backend.launch_attention_into(context, prepared, output)
+    return amd_backend.launch_attention_into(context, prepared, output, sinks=sinks)
