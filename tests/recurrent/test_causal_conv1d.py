@@ -499,6 +499,23 @@ def test_causal_conv1d_validation_meta_and_cpu_rejection() -> None:
     assert meta_y.dtype is torch.bfloat16
 
 
+@pytest.mark.parametrize("device", _DEVICES)
+def test_causal_conv1d_prefill_large_batch(device: str) -> None:
+    """Batch sizes > 65,535 stay valid on CUDA by flattening prefill onto gridDim.x."""
+    gen = torch.Generator(device="cpu").manual_seed(911)
+    x = torch.randn((65536, 17, 1), generator=gen, dtype=torch.bfloat16).to(device)
+    w = torch.randn((1, 4), generator=gen, dtype=torch.bfloat16).to(device)
+    state = torch.randn((65536, 3, 1), generator=gen, dtype=torch.bfloat16).to(device)
+
+    ref_state = state.clone()
+    ref_y = causal_conv1d_reference(x, w, conv_state=ref_state, activation="silu", commit=True)
+    got_y = causal_conv1d(x, w, conv_state=state, activation="silu", commit=True)
+
+    atol, rtol = _tolerance(torch.bfloat16)
+    torch.testing.assert_close(got_y, ref_y, atol=atol, rtol=rtol)
+    torch.testing.assert_close(state, ref_state, atol=atol, rtol=rtol)
+
+
 def _assert_zero_spills(
     kernel: object,
     signature: dict[str, str],
@@ -530,7 +547,7 @@ def _assert_zero_spills(
     "target",
     [
         *[GPUTarget("cuda", arch, 32) for arch in (80, 120)],
-        pytest.param(GPUTarget("hip", "gfx1201", 32), marks=_HIP),
+        *[pytest.param(GPUTarget("hip", arch, 32), marks=_HIP) for arch in ("gfx1200", "gfx1201")],
     ],
     ids=lambda t: f"{t.backend}-{t.arch}",
 )
@@ -584,21 +601,22 @@ def test_causal_conv1d_kernels_compile_zero_spills(target: GPUTarget) -> None:
         target,
         num_warps=4,
     )
-    _assert_zero_spills(
-        causal_conv1d_prefill_kernel,
-        common_sig,
-        {
-            "has_bias": True,
-            "apply_silu": True,
-            "has_state": True,
-            "has_state_indices": True,
-            "has_pending": True,
-            "block_t": 16,
-            "block_c": 64,
-        },
-        target,
-        num_warps=4,
-    )
+    for prefill_block_c in (64, 128):
+        _assert_zero_spills(
+            causal_conv1d_prefill_kernel,
+            common_sig,
+            {
+                "has_bias": True,
+                "apply_silu": True,
+                "has_state": True,
+                "has_state_indices": True,
+                "has_pending": True,
+                "block_t": 16,
+                "block_c": prefill_block_c,
+            },
+            target,
+            num_warps=4,
+        )
     excluded = {
         "w_ptr",
         "bias_ptr",

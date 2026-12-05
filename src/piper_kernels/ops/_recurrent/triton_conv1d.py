@@ -21,9 +21,9 @@ from piper_kernels._triton.runtime import device_context
 from .reference import ConvActivation
 
 _STEP_MAX_SEQ_LEN = 16
-# 16x64 keeps SM80/SM120/RDNA4 prefill tiles spill-free while doubling sequence CTA parallelism.
+# 16x64/16x128 keeps SM80/SM89/SM120/RDNA4 prefill tiles spill-free while keeping
+# contiguous channel tiles adjacent in launch order for L2/MALL row reuse.
 _PREFILL_BLOCK_T = 16
-_PREFILL_BLOCK_C = 64
 
 
 @triton.jit
@@ -408,9 +408,13 @@ def causal_conv1d_prefill_kernel(
     block_c: tl.constexpr,
 ):
     """Multi-CTA time-parallel causal depthwise conv1d prefill kernel (read-only state)."""
-    b = tl.program_id(0).to(tl.int64)
+    # Pack (chan_tiles, batch) into gridDim.x with chan_tiles fastest so contiguous channel
+    # rows stay adjacent in launch order while large batches avoid CUDA's 65,535 y/z limit.
+    num_c_tiles = tl.cdiv(channels, block_c)
+    pid_cb = tl.program_id(0)
+    pid_c = (pid_cb % num_c_tiles).to(tl.int64)
+    b = (pid_cb // num_c_tiles).to(tl.int64)
     pid_t = tl.program_id(1).to(tl.int64)
-    pid_c = tl.program_id(2).to(tl.int64)
 
     offs_t = pid_t * block_t + tl.arange(0, block_t).to(tl.int64)
     offs_c = pid_c * block_c + tl.arange(0, block_c).to(tl.int64)
@@ -616,9 +620,10 @@ def causal_conv1d_triton(
     pend_arg = pending_x if has_pending else None
     pend_len_arg = pending_len if has_pending else None
 
+    block_c = 64 if channels <= 256 else 128
+
     with device_context(x.device):
         if seq_len <= _STEP_MAX_SEQ_LEN:
-            block_c = 64 if channels <= 256 else 128
             num_warps = 2 if block_c == 64 else 4
             grid = (batch, triton.cdiv(channels, block_c))
             causal_conv1d_step_kernel[grid](
@@ -666,9 +671,8 @@ def causal_conv1d_triton(
             return output
 
         grid_prefill = (
-            batch,
+            triton.cdiv(channels, block_c) * batch,
             triton.cdiv(seq_len, _PREFILL_BLOCK_T),
-            triton.cdiv(channels, _PREFILL_BLOCK_C),
         )
         causal_conv1d_prefill_kernel[grid_prefill](
             x,
@@ -709,13 +713,12 @@ def causal_conv1d_triton(
             has_state_indices=has_state_indices,
             has_pending=has_pending,
             block_t=_PREFILL_BLOCK_T,
-            block_c=_PREFILL_BLOCK_C,
+            block_c=block_c,
             num_warps=4,
         )
         if has_state and (commit or has_pending):
-            block_c_commit = 64 if channels <= 256 else 128
-            num_warps_commit = 2 if block_c_commit == 64 else 4
-            grid_commit = (batch, triton.cdiv(channels, block_c_commit))
+            num_warps_commit = 2 if block_c == 64 else 4
+            grid_commit = (batch, triton.cdiv(channels, block_c))
             causal_conv1d_commit_state_kernel[grid_commit](
                 x,
                 state_arg,
@@ -741,7 +744,7 @@ def causal_conv1d_triton(
                 has_state_indices=has_state_indices,
                 has_pending=has_pending,
                 commit_x=commit,
-                block_c=block_c_commit,
+                block_c=block_c,
                 num_warps=num_warps_commit,
             )
 
