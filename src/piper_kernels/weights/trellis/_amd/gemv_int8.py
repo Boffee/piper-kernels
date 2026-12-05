@@ -12,7 +12,7 @@ import triton.language as tl
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
-from .._layout import BLOCK_SCALE_MASK, BLOCK_SCALE_ROUND
+from .._layout import BLOCK_SCALE_MASK, BLOCK_SCALE_ROUND, CODE_OFFSET
 from .isa import (
     gluon_bpermute1_1src,
     gluon_bpermute2_1src,
@@ -27,6 +27,7 @@ from .isa import (
 
 _SCALE_MASK_GL = gl.constexpr(BLOCK_SCALE_MASK)
 _ROUND_GL = gl.constexpr(BLOCK_SCALE_ROUND)
+_CODE_OFFSET_GL = gl.constexpr(CODE_OFFSET)
 
 
 @gluon.jit
@@ -124,7 +125,6 @@ def _decode_row_groups(
     we,
     wo,
     sc_u8,
-    rnd_v,
     le_a,
     lo_a,
     odd_a,
@@ -143,21 +143,23 @@ def _decode_row_groups(
 ):
     """Route words via ``ds_bpermute_b32`` and decode 1 or 2 packed 4xINT8 V=2 weight words."""
     mb = (sc_u8 & _SCALE_MASK_GL).to(gl.int32)
+    mb_x4 = (mb * 0x01010101).to(gl.uint32)
+    bias = _ROUND_GL - _CODE_OFFSET_GL * mb
     if not two_groups:
         w0, w1 = gluon_bpermute2_1src(we, le_a, lo_a)
         s0, s1 = gluon_unpack2_states_18(w0, w1, r0_a, d1_a)
-        p = gluon_decode_v2_4w_int8(s0, s1, mb, rnd_v)
+        p = gluon_decode_v2_4w_int8(s0, s1, mb_x4, bias)
         return p, p
 
     if w128:
         w1 = gluon_bpermute1_1src(we, lo_a)
         s0, s1, s2, s3 = gluon_unpack4_states_18_w128(we, w1)
-        return gluon_decode_v2_8w_int8(s0, s1, s2, s3, mb, rnd_v)
+        return gluon_decode_v2_8w_int8(s0, s1, s2, s3, mb_x4, bias)
 
     if win64:
         w0, w1 = gluon_bpermute2_1src(we, le_a, lo_a)
         s0, s1, s2, s3 = gluon_unpack4_states_18_win64(w0, w1, r0_a, d1_a, d2_a, d3_a)
-        return gluon_decode_v2_8w_int8(s0, s1, s2, s3, mb, rnd_v)
+        return gluon_decode_v2_8w_int8(s0, s1, s2, s3, mb_x4, bias)
 
     ea, oa, eb, ob = gluon_bpermute4_2src(we, wo, le_a, lo_a, le_b, lo_b)
     w0a = gl.where(odd_a, oa, ea)
@@ -166,7 +168,7 @@ def _decode_row_groups(
     w1b = gl.where(odd_b, eb, ob)
     s0, s1 = gluon_unpack2_states_18(w0a, w1a, r0_a, d1_a)
     s2, s3 = gluon_unpack2_states_18(w0b, w1b, r0_b, d1_b)
-    return gluon_decode_v2_8w_int8(s0, s1, s2, s3, mb, rnd_v)
+    return gluon_decode_v2_8w_int8(s0, s1, s2, s3, mb_x4, bias)
 
 
 @gluon.jit
@@ -357,7 +359,6 @@ def _decode_and_accum_step(
     b,
     k_u32,
     t,
-    rnd_v,
     le_a,
     lo_a,
     odd_a,
@@ -391,7 +392,7 @@ def _decode_and_accum_step(
         b64 = b.to(gl.int64)
         x0a, x0b = _load_x_row(xq_u32_ptr, m0, b64, k_u32, t, num_groups, two_groups, exact_full)
         p0a, p0b = _decode_row_groups(
-            we0, wo0, sc0, rnd_v,
+            we0, wo0, sc0,
             le_a, lo_a, odd_a, r0_a, d1_a, d2_a, d3_a,
             le_b, lo_b, odd_b, r0_b, d1_b,
             two_groups, w128, win64,
@@ -453,7 +454,7 @@ def _decode_and_accum_step(
         num_groups, two_groups, exact_full, block_m,
     )  # fmt: skip
     p0a, p0b = _decode_row_groups(
-        we0, wo0, sc0, rnd_v,
+        we0, wo0, sc0,
         le_a, lo_a, odd_a, r0_a, d1_a, d2_a, d3_a,
         le_b, lo_b, odd_b, r0_b, d1_b,
         two_groups, w128, win64,
@@ -531,7 +532,6 @@ def _run_k_loop(
         else:
             le_b, lo_b, odd_b, r0_b, d1_b = le_a, lo_a, odd_a, r0_a, d1_a
 
-    rnd_v = gl.full((32,), _ROUND_GL, gl.int32, layout=lane_layout)
     a0_0 = gl.zeros((32,), dtype=gl.int32, layout=lane_layout)
     a0_1 = gl.zeros((32,), dtype=gl.int32, layout=lane_layout)
     a0_2 = gl.zeros((32,), dtype=gl.int32, layout=lane_layout)
@@ -563,10 +563,10 @@ def _run_k_loop(
             )  # fmt: skip
             we0_0, wo0_0 = _load_block_fast(bs_u32_ptr, row0_w, lane_off, single_b32)
             we0_1, wo0_1 = _load_block_fast(bs_u32_ptr, row0_w + wpb64, lane_off, single_b32)
-            sc0_0 = gl.load(bscale_u8_ptr + row_blk0, eviction_policy="evict_first")
-            sc0_1 = gl.load(bscale_u8_ptr + row_blk0 + 1, eviction_policy="evict_first")
+            sc0_0 = gl.load(bscale_u8_ptr + row_blk0)
+            sc0_1 = gl.load(bscale_u8_ptr + row_blk0 + 1)
             p0a, p0b = _decode_row_groups(
-                we0_0, wo0_0, sc0_0, rnd_v,
+                we0_0, wo0_0, sc0_0,
                 le_a, lo_a, odd_a, r0_a, d1_a, d2_a, d3_a,
                 le_b, lo_b, odd_b, r0_b, d1_b,
                 two_groups, w128, win64,
@@ -575,7 +575,7 @@ def _run_k_loop(
             if two_groups:
                 a0_0 = gluon_dot4_i32_i8(p0b, x0b, a0_0)
             p1a, p1b = _decode_row_groups(
-                we0_1, wo0_1, sc0_1, rnd_v,
+                we0_1, wo0_1, sc0_1,
                 le_a, lo_a, odd_a, r0_a, d1_a, d2_a, d3_a,
                 le_b, lo_b, odd_b, r0_b, d1_b,
                 two_groups, w128, win64,
@@ -589,7 +589,7 @@ def _run_k_loop(
         we0, wo0 = _load_block_fast(
             bs_u32_ptr, row0_w + blk_start.to(gl.int64) * wpb64, lane_off, single_b32
         )
-        sc0 = gl.load(bscale_u8_ptr + row_blk0 + blk_start, eviction_policy="evict_first")
+        sc0 = gl.load(bscale_u8_ptr + row_blk0 + blk_start)
         for b in tl.range(blk_start, blk_end - 1, loop_unroll_factor=unroll_k):
             if single_m_fast:
                 xa, xb = _load_x_row(
@@ -598,9 +598,8 @@ def _run_k_loop(
                 we0_n, wo0_n = _load_block_fast(
                     bs_u32_ptr, row0_w + (b + 1).to(gl.int64) * wpb64, lane_off, single_b32
                 )
-                sc0_n = gl.load(bscale_u8_ptr + row_blk0 + b + 1, eviction_policy="evict_first")
                 p0a, p0b = _decode_row_groups(
-                    we0, wo0, sc0, rnd_v,
+                    we0, wo0, sc0,
                     le_a, lo_a, odd_a, r0_a, d1_a, d2_a, d3_a,
                     le_b, lo_b, odd_b, r0_b, d1_b,
                     two_groups, w128, win64,
@@ -608,26 +607,27 @@ def _run_k_loop(
                 a0_0 = gluon_dot4_i32_i8(p0a, xa, a0_0)
                 if two_groups:
                     a0_0 = gluon_dot4_i32_i8(p0b, xb, a0_0)
+                sc0_n = gl.load(bscale_u8_ptr + row_blk0 + b + 1)
             else:
                 we0_n, wo0_n = _load_block_fast(
                     bs_u32_ptr, row0_w + (b + 1).to(gl.int64) * wpb64, lane_off, single_b32
                 )
-                sc0_n = gl.load(bscale_u8_ptr + row_blk0 + b + 1, eviction_policy="evict_first")
                 a0_0, a0_1, a0_2, a0_3, a0_4, a0_5, a0_6, a0_7 = _decode_and_accum_step(
                     we0, wo0, sc0, xq_u32_ptr,
                     m0, m1, m2, m3, m4, m5, m6, m7, v1, v2, v3, v4, v5, v6, v7,
-                    b, k_u32, t, rnd_v,
+                    b, k_u32, t,
                     le_a, lo_a, odd_a, r0_a, d1_a, d2_a, d3_a,
                     le_b, lo_b, odd_b, r0_b, d1_b,
                     a0_0, a0_1, a0_2, a0_3, a0_4, a0_5, a0_6, a0_7,
                     num_groups, two_groups, exact_full, block_m, sparse_m, w128, win64,
                 )  # fmt: skip
+                sc0_n = gl.load(bscale_u8_ptr + row_blk0 + b + 1)
             we0, wo0, sc0 = we0_n, wo0_n, sc0_n
 
         a0_0, a0_1, a0_2, a0_3, a0_4, a0_5, a0_6, a0_7 = _decode_and_accum_step(
             we0, wo0, sc0, xq_u32_ptr,
             m0, m1, m2, m3, m4, m5, m6, m7, v1, v2, v3, v4, v5, v6, v7,
-            blk_end - 1, k_u32, t, rnd_v,
+            blk_end - 1, k_u32, t,
             le_a, lo_a, odd_a, r0_a, d1_a, d2_a, d3_a,
             le_b, lo_b, odd_b, r0_b, d1_b,
             a0_0, a0_1, a0_2, a0_3, a0_4, a0_5, a0_6, a0_7,

@@ -1152,7 +1152,7 @@ def test_trellis_rdna4_regimes_compile_without_spills(
     )
     assert expected_key in kernels
     amdgcn = kernels[expected_key].asm["amdgcn"]
-    assert "v_sad_u8" in amdgcn
+    assert ("v_sad_u8" if expected_key == "decode" else "v_dot4_u32_u8") in amdgcn
     assert "v_mul_u32_u24" in amdgcn
     lds = re.search(r"\.group_segment_fixed_size:\s*(\d+)", amdgcn)
     assert lds is not None
@@ -1218,8 +1218,8 @@ def test_trellis_rdna4_gluon_w8a8_compiles_without_spills(
     assert int(sgpr_spill.group(1)) == 0, f"{arch} gluon_w8a8 spilled {sgpr_spill.group(1)} SGPRs"
     assert "v_wmma_i32_16x16x16_iu8" in amdgcn
     assert "v_mul_u32_u24" in amdgcn
-    assert "v_sad_u8" in amdgcn
-    assert "v_mad_i32_i24" in amdgcn
+    assert "v_dot4_u32_u8" in amdgcn
+    assert "v_mul_i32_i24" in amdgcn
     assert "v_perm_b32" in amdgcn
     assert "v_alignbit_b32" in amdgcn
     assert "v_rndne_f32" not in amdgcn
@@ -1291,8 +1291,8 @@ def test_trellis_rdna4_gluon_w8a8_splitk_and_highcta_compile_without_spills(
     for instr in (
         "v_wmma_i32_16x16x16_iu8",
         "v_mul_u32_u24",
-        "v_sad_u8",
-        "v_mad_i32_i24",
+        "v_dot4_u32_u8",
+        "v_mul_i32_i24",
         "v_alignbit_b32",
     ):
         assert instr in gluon_asm
@@ -1639,7 +1639,7 @@ def test_trellis_rdna4_int8_gemv_compiles_without_spills(
     assert "v_dot4_i32_i8" in amdgcn
     assert "ds_bpermute_b32" in amdgcn
     assert "v_mul_u32_u24" in amdgcn
-    assert "v_sad_u8" in amdgcn
+    assert "v_dot4_u32_u8" in amdgcn
     assert "v_perm_b32" in amdgcn
     assert "v_rndne_f32" not in amdgcn
 

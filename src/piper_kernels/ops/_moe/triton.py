@@ -889,19 +889,17 @@ def _int8_gemv_weights_aligned(ctx: _MoERunContext) -> bool:
     w = ctx.weights
     assert w.gate_up_scale is not None
     assert w.down_scale is not None
-    for qdata, scale, in_f in (
-        (w.gate_up_qdata, w.gate_up_scale, ctx.hidden_size),
-        (w.down_qdata, w.down_scale, ctx.intermediate_size),
-    ):
-        if (
-            qdata.stride(2) != 1
-            or qdata.stride(1) != in_f
-            or qdata.stride(0) % 4 != 0
-            or qdata.data_ptr() % 4 != 0
-            or scale.stride(1) != 1
-        ):
-            return False
-    return True
+    return all(
+        qdata.stride(2) == 1
+        and qdata.stride(1) == in_f
+        and qdata.stride(0) % 4 == 0
+        and qdata.data_ptr() % 4 == 0
+        and scale.stride(1) == 1
+        for qdata, scale, in_f in (
+            (w.gate_up_qdata, w.gate_up_scale, ctx.hidden_size),
+            (w.down_qdata, w.down_scale, ctx.intermediate_size),
+        )
+    )
 
 
 def _try_dispatch_int8_gemv(
@@ -922,7 +920,7 @@ def _try_dispatch_int8_gemv(
         return False
     rows = input_2d.shape[0]
     top_k = ids_2d.shape[1]
-    gemv_pair = _policy.select_raw_int8_gemv_pair(
+    plan = _policy.select_raw_int8_gemv_plan(
         ctx.target,
         regime=regime,
         rows=rows,
@@ -935,14 +933,15 @@ def _try_dispatch_int8_gemv(
         intermediate_size=ctx.intermediate_size,
         gate_up_out=ctx.gate_up_out,
     )
-    if gemv_pair is None:
+    if plan is None:
         return False
 
     w = ctx.weights
     assert w.gate_up_scale is not None
     assert w.down_scale is not None
-    up_sched, down_sched = gemv_pair
-    batched = regime != "m1"
+    eff_batched = plan.batched
+    fused_down_eligible = plan.use_fused_down
+    up_sched, down_sched = plan.up_schedule, plan.down_schedule
     is_amd_hip = ctx.target.is_amd_hip
     up_prep_plan = (
         None
@@ -968,13 +967,13 @@ def _try_dispatch_int8_gemv(
     up_k_iters = triton.cdiv(ctx.hidden_size, up_step_k)
     dn_k_iters = triton.cdiv(ctx.intermediate_size, down_step_k)
     up_n_tiles = triton.cdiv(ctx.gate_up_out, up_sched.warps_n)
-    dn_cta_n = down_sched.warps_n * (down_sched.rows_per_warp if not batched else 1)
+    dn_cta_n = down_sched.warps_n * (down_sched.rows_per_warp if fused_down_eligible else 1)
     dn_n_tiles = triton.cdiv(ctx.hidden_size, dn_cta_n)
 
     for start in range(0, rows, chunk_rows):
         end = min(start + chunk_rows, rows)
         num_pairs = (end - start) * top_k
-        if batched:
+        if eff_batched:
             expected_tiles = min(
                 _schedule.max_bucket_tiles(num_pairs, ctx.num_slots, up_sched.block_m),
                 _schedule.expected_bucket_tiles(
@@ -987,7 +986,7 @@ def _try_dispatch_int8_gemv(
             )
         else:
             expected_tiles = _schedule.expected_bucket_tiles(
-                top_k, ctx.num_slots, ctx.active_slots_hint, batched=False
+                num_pairs, ctx.num_slots, ctx.active_slots_hint, batched=False
             )
         split_k_up = _schedule.select_trellis_split_k(
             num_sms,
@@ -998,7 +997,7 @@ def _try_dispatch_int8_gemv(
         )
         split_k_down = _schedule.select_trellis_split_k(
             num_sms,
-            1 if not batched else expected_tiles,
+            (end - start) if fused_down_eligible else expected_tiles,
             dn_n_tiles,
             dn_k_iters,
             max(1, expected_tiles * ctx.hidden_size * ctx.intermediate_size),
@@ -1023,7 +1022,7 @@ def _try_dispatch_int8_gemv(
                 in_features=ctx.intermediate_size if per_expert_input else ctx.hidden_size,
                 num_slots=ctx.num_slots,
                 split_k=split_k,
-                batched=batched,
+                batched=eff_batched,
                 per_expert_input=per_expert_input,
                 is_splitk=per_expert_input or split_k > 1,
                 is_amd_hip=is_amd_hip,
@@ -1053,7 +1052,7 @@ def _try_dispatch_int8_gemv(
                 schedule=down_sched,
             )
 
-        use_fused_down = (not batched) and (split_k_down == 1)
+        use_fused_down = fused_down_eligible and (split_k_down == 1)
         _run_w8a8_chunk(
             ctx,
             inp_q_2d[start:end],
@@ -1061,10 +1060,10 @@ def _try_dispatch_int8_gemv(
             ids_2d[start:end],
             weights_2d[start:end],
             out_2d[start:end],
-            batched=batched,
+            batched=eff_batched,
             split_k_up=split_k_up,
             split_k_down=split_k_down,
-            bucket_block_m=up_sched.block_m if batched else _schedule.BATCH_BLOCK_M,
+            bucket_block_m=up_sched.block_m if eff_batched else _schedule.BATCH_BLOCK_M,
             launch_proj=_launch_step,
             launch_fused_down=_launch_fused_down if use_fused_down else None,
         )
@@ -1204,6 +1203,122 @@ def _dispatch_int8_moe(
         )
 
 
+def _build_trellis_w8a8_launchers(
+    ctx: _MoERunContext,
+    decode_plan: _policy.TrellisW8A8DecodePlan,
+) -> tuple[
+    Callable[[bool, torch.Tensor, torch.Tensor, ChunkRouting, torch.Tensor, int], None],
+    Callable[[torch.Tensor, torch.Tensor, ChunkRouting, torch.Tensor, torch.Tensor], None] | None,
+]:
+    w = ctx.weights
+    batched = decode_plan.batched
+    if ctx.target.is_amd_hip:
+        from ._amd import gemv_int8 as _amd_gemv_int8  # noqa: PLC0415
+        from ._amd import policy as _amd_policy  # noqa: PLC0415
+
+        assert isinstance(decode_plan, _amd_policy.Rdna4MoeInt8DecodePlan)
+        amd_plan = decode_plan
+
+        def _launch_step(
+            per_expert_input: bool,
+            x_q: torch.Tensor,
+            x_s: torch.Tensor,
+            routing: ChunkRouting,
+            output: torch.Tensor,
+            split_k: int,
+        ) -> None:
+            proj = w.trellis_proj(is_down=per_expert_input)
+            assert proj is not None
+            _amd_gemv_int8.launch_trellis_int8_proj(
+                x_q,
+                x_s,
+                w.down_qdata if per_expert_input else w.gate_up_qdata,
+                proj.block_scales,
+                w.down_scale if per_expert_input else w.gate_up_scale,
+                proj.row_offsets,
+                proj.slot_offsets,
+                proj.block_size,
+                routing,
+                output,
+                out_features=ctx.hidden_size if per_expert_input else ctx.gate_up_out,
+                num_slots=ctx.num_slots,
+                split_k=split_k,
+                batched=batched,
+                per_expert_input=per_expert_input,
+                is_splitk=per_expert_input or split_k > 1,
+                schedule=amd_plan.down_schedule if per_expert_input else amd_plan.up_schedule,
+            )
+
+        def _launch_fused_down(
+            act_q: torch.Tensor,
+            act_s: torch.Tensor,
+            routing: ChunkRouting,
+            topk_weights_flat: torch.Tensor,
+            out_slice: torch.Tensor,
+        ) -> None:
+            proj = w.trellis_proj(is_down=True)
+            assert proj is not None
+            assert w.down_scale is not None
+            _amd_gemv_int8.launch_trellis_int8_down_fused(
+                act_q,
+                act_s,
+                w.down_qdata,
+                proj.block_scales,
+                w.down_scale,
+                proj.row_offsets,
+                proj.slot_offsets,
+                proj.block_size,
+                routing,
+                topk_weights_flat,
+                out_slice,
+                out_features=ctx.hidden_size,
+                num_slots=ctx.num_slots,
+                accumulate=ctx.accumulate,
+                schedule=amd_plan.down_schedule,
+            )
+
+        return _launch_step, (_launch_fused_down if amd_plan.use_fused_down else None)
+
+    from ._nvidia import gemv_w8a8 as _nvidia_gemv_w8a8  # noqa: PLC0415
+    from ._nvidia import policy as _nvidia_policy  # noqa: PLC0415
+
+    assert isinstance(decode_plan, _nvidia_policy.NvidiaMoeW8A8DecodePlan)
+    nv_plan = decode_plan
+
+    def _launch_nv_step(
+        per_expert_input: bool,
+        x_q: torch.Tensor,
+        x_s: torch.Tensor,
+        routing: ChunkRouting,
+        output: torch.Tensor,
+        split_k: int,
+    ) -> None:
+        proj = w.trellis_proj(is_down=per_expert_input)
+        assert proj is not None
+        _nvidia_gemv_w8a8.launch_trellis_w8a8_proj(
+            x_q,
+            x_s,
+            w.down_qdata if per_expert_input else w.gate_up_qdata,
+            proj.block_scales,
+            w.down_scale if per_expert_input else w.gate_up_scale,
+            proj.row_offsets,
+            proj.slot_offsets,
+            proj.block_size,
+            routing,
+            output,
+            out_features=ctx.hidden_size if per_expert_input else ctx.gate_up_out,
+            num_slots=ctx.num_slots,
+            split_k=split_k,
+            batched=batched,
+            per_expert_input=per_expert_input,
+            is_splitk=split_k > 1,
+            write_raw_int32=per_expert_input or split_k > 1,
+            schedule=nv_plan.down_schedule if per_expert_input else nv_plan.up_schedule,
+        )
+
+    return _launch_nv_step, None
+
+
 def _dispatch_trellis_w8a8_decode(
     ctx: _MoERunContext,
     input_2d: torch.Tensor,
@@ -1247,106 +1362,7 @@ def _dispatch_trellis_w8a8_decode(
         int8_backend=int8_backend,
         up_prep_plan=up_prep_plan,
     )
-    if ctx.target.is_amd_hip:
-        from ._amd import gemv_int8 as _amd_gemv_int8  # noqa: PLC0415
-
-        def _launch_step(
-            per_expert_input: bool,
-            x_q: torch.Tensor,
-            x_s: torch.Tensor,
-            routing: ChunkRouting,
-            output: torch.Tensor,
-            split_k: int,
-        ) -> None:
-            proj = w.trellis_proj(is_down=per_expert_input)
-            assert proj is not None
-            _amd_gemv_int8.launch_trellis_int8_proj(
-                x_q,
-                x_s,
-                w.down_qdata if per_expert_input else w.gate_up_qdata,
-                proj.block_scales,
-                w.down_scale if per_expert_input else w.gate_up_scale,
-                proj.row_offsets,
-                proj.slot_offsets,
-                proj.block_size,
-                routing,
-                output,
-                out_features=ctx.hidden_size if per_expert_input else ctx.gate_up_out,
-                num_slots=ctx.num_slots,
-                split_k=split_k,
-                batched=batched,
-                per_expert_input=per_expert_input,
-                is_splitk=per_expert_input or split_k > 1,
-                schedule=down_sched if per_expert_input else up_sched,  # type: ignore[arg-type]
-            )
-
-        def _launch_fused_down(
-            act_q: torch.Tensor,
-            act_s: torch.Tensor,
-            routing: ChunkRouting,
-            topk_weights_flat: torch.Tensor,
-            out_slice: torch.Tensor,
-        ) -> None:
-            proj = w.trellis_proj(is_down=True)
-            assert proj is not None
-            assert w.down_scale is not None
-            _amd_gemv_int8.launch_trellis_int8_down_fused(
-                act_q,
-                act_s,
-                w.down_qdata,
-                proj.block_scales,
-                w.down_scale,
-                proj.row_offsets,
-                proj.slot_offsets,
-                proj.block_size,
-                routing,
-                topk_weights_flat,
-                out_slice,
-                out_features=ctx.hidden_size,
-                num_slots=ctx.num_slots,
-                accumulate=ctx.accumulate,
-                schedule=down_sched,  # type: ignore[arg-type]
-            )
-
-        fused_down_cb: (
-            Callable[[torch.Tensor, torch.Tensor, ChunkRouting, torch.Tensor, torch.Tensor], None]
-            | None
-        ) = _launch_fused_down
-    else:
-        from ._nvidia import gemv_w8a8 as _nvidia_gemv_w8a8  # noqa: PLC0415
-
-        fused_down_cb = None
-
-        def _launch_step(
-            per_expert_input: bool,
-            x_q: torch.Tensor,
-            x_s: torch.Tensor,
-            routing: ChunkRouting,
-            output: torch.Tensor,
-            split_k: int,
-        ) -> None:
-            proj = w.trellis_proj(is_down=per_expert_input)
-            assert proj is not None
-            _nvidia_gemv_w8a8.launch_trellis_w8a8_proj(
-                x_q,
-                x_s,
-                w.down_qdata if per_expert_input else w.gate_up_qdata,
-                proj.block_scales,
-                w.down_scale if per_expert_input else w.gate_up_scale,
-                proj.row_offsets,
-                proj.slot_offsets,
-                proj.block_size,
-                routing,
-                output,
-                out_features=ctx.hidden_size if per_expert_input else ctx.gate_up_out,
-                num_slots=ctx.num_slots,
-                split_k=split_k,
-                batched=batched,
-                per_expert_input=per_expert_input,
-                is_splitk=split_k > 1,
-                write_raw_int32=per_expert_input or split_k > 1,
-                schedule=down_sched if per_expert_input else up_sched,  # type: ignore[arg-type]
-            )
+    launch_step, fused_down_cb = _build_trellis_w8a8_launchers(ctx, decode_plan)
 
     for start in range(0, rows, chunk_rows):
         end = min(start + chunk_rows, rows)
@@ -1364,7 +1380,7 @@ def _dispatch_trellis_w8a8_decode(
             )
         else:
             active_tiles = _schedule.expected_bucket_tiles(
-                top_k, ctx.num_slots, ctx.active_slots_hint, batched=False
+                num_pairs, ctx.num_slots, ctx.active_slots_hint, batched=False
             )
         split_k_up = _schedule.select_trellis_split_k(
             num_sms,
@@ -1375,7 +1391,7 @@ def _dispatch_trellis_w8a8_decode(
         )
         split_k_down = _schedule.select_trellis_split_k(
             num_sms,
-            active_tiles,
+            (end - start) if fused_down_cb is not None else active_tiles,
             triton.cdiv(ctx.hidden_size, down_sched.block_n),
             down_blocks,
             max(1, down_slot_bytes * active_tiles),
@@ -1390,9 +1406,9 @@ def _dispatch_trellis_w8a8_decode(
             batched=batched,
             split_k_up=split_k_up,
             split_k_down=split_k_down,
-            launch_proj=_launch_step,
+            launch_proj=launch_step,
             bucket_block_m=bucket_block_m,
-            launch_fused_down=fused_down_cb if ((not batched) and split_k_down == 1) else None,
+            launch_fused_down=fused_down_cb if split_k_down == 1 else None,
         )
 
 

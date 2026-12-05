@@ -379,7 +379,7 @@ def int8_moe_gemv_kernel(
             zero_i64, zero_i64, zero_i64, zero_i64, zero_i64, zero_i64, zero_i64,
         )  # fmt: skip
         v1, v2, v3, v4, v5, v6, v7 = False, False, False, False, False, False, False
-        m0 = p0 if per_expert_input else zero_i64
+        m0 = p0 if per_expert_input else (p0 // top_k)
         m1, m2, m3, m4, m5, m6, m7 = m0, m0, m0, m0, m0, m0, m0
 
     step_u32: gl.constexpr = 32 * vec_u32
@@ -642,7 +642,7 @@ def launch_int8_gemv(
         assert routing.tile_pair_ids is not None
         grid_tiles = routing.tile_slots.shape[0]
     else:
-        grid_tiles = routing.top_k
+        grid_tiles = routing.num_pairs
     if grid_tiles <= 0:
         return
 
@@ -685,7 +685,7 @@ def launch_int8_down_fused(
     is_amd_hip: bool,
     schedule: Int8GemvSchedule,
 ) -> None:
-    """Launch shared fused M=1 zero-SMEM Gluon ConvRot INT8 ``down_proj`` + weighted reduction."""
+    """Launch shared fused sparse-decode Gluon ConvRot INT8 ``down_proj`` + weighted reduce."""
     if out_features <= 0 or in_features <= 0 or output.shape[0] <= 0:
         return
     x_u32, vec_u32, k_vec, w_slot_stride_vec = _prepare_gemv_u32_args(x_q, w_q, in_features)
@@ -794,7 +794,7 @@ def compile_int8_down_fused(
     accumulate: bool,
     compile_fn: TritonCompileFn = default_triton_compile,
 ) -> triton.compiler.CompiledKernel:
-    """Compile the shared fused M=1 Gluon ConvRot INT8 ``down_proj`` + reduce kernel offline."""
+    """Compile shared fused sparse-decode Gluon ConvRot INT8 ``down_proj`` + reduce offline."""
     out_ty = TRITON_FLOAT_POINTER_TYPES[logical_dtype]
     signature: dict[str, str] = {
         **_COMMON_GEMV_SIG,

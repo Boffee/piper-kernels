@@ -399,7 +399,7 @@ def _compile_int8_gemv(
     chunk_rows: int,
     include_utilities: bool,
 ) -> dict[str, triton.compiler.CompiledKernel]:
-    gemv_pair = _policy.select_raw_int8_gemv_pair(
+    plan = _policy.select_raw_int8_gemv_plan(
         cfg.accel,
         regime=regime,
         rows=rows,
@@ -412,10 +412,10 @@ def _compile_int8_gemv(
         intermediate_size=cfg.intermediate_size,
         gate_up_out=cfg.gate_up_out,
     )
-    if gemv_pair is None:
+    if plan is None:
         return {}
-    up_sched, dn_sched = gemv_pair
-    batched = regime != "m1"
+    up_sched, dn_sched = plan.up_schedule, plan.down_schedule
+    batched = plan.batched
     num_pairs = chunk_rows * cfg.top_k
     compiled: dict[str, triton.compiler.CompiledKernel] = {
         "int8_gemv_up": _int8_gemv_gluon.compile_int8_gemv(
@@ -430,7 +430,7 @@ def _compile_int8_gemv(
             compile_fn=cfg.compile_fn,
         ),
     }
-    if (not batched) and (not cfg.is_splitk):
+    if plan.use_fused_down and (not cfg.is_splitk):
         compiled["int8_gemv_down_fused"] = _int8_gemv_gluon.compile_int8_down_fused(
             cfg.target,
             schedule=dn_sched,
@@ -692,11 +692,13 @@ def _compile_trellis_w8a8_decode(
     compiled: dict[str, triton.compiler.CompiledKernel] = {}
     if cfg.accel.is_amd_hip:
         from ._amd import gemv_int8 as _amd_gemv_int8  # noqa: PLC0415
+        from ._amd import policy as _amd_policy  # noqa: PLC0415
 
+        assert isinstance(decode_plan, _amd_policy.Rdna4MoeInt8DecodePlan)
         amd_bucket_bm = bucket_block_m if batched else 1
         compiled["trellis_int8_gemv_up"] = _amd_gemv_int8.compile_moe_int8_gemv(
             cfg.target,
-            schedule=decode_plan.up_schedule,  # type: ignore[arg-type]
+            schedule=decode_plan.up_schedule,
             block_size=cfg.block_size,
             logical_dtype=cfg.logical_dtype,
             has_slot_map=cfg.has_slot_map,
@@ -706,10 +708,10 @@ def _compile_trellis_w8a8_decode(
             bucket_block_m=amd_bucket_bm,
             compile_fn=cfg.compile_fn,
         )
-        if (not batched) and (not cfg.is_splitk):
+        if decode_plan.use_fused_down and (not cfg.is_splitk):
             compiled["trellis_int8_gemv_down_fused"] = _amd_gemv_int8.compile_moe_int8_down_fused(
                 cfg.target,
-                schedule=decode_plan.down_schedule,  # type: ignore[arg-type]
+                schedule=decode_plan.down_schedule,
                 block_size=cfg.block_size,
                 logical_dtype=cfg.logical_dtype,
                 has_slot_map=cfg.has_slot_map,
@@ -720,7 +722,7 @@ def _compile_trellis_w8a8_decode(
         else:
             compiled["trellis_int8_gemv_down"] = _amd_gemv_int8.compile_moe_int8_gemv(
                 cfg.target,
-                schedule=decode_plan.down_schedule,  # type: ignore[arg-type]
+                schedule=decode_plan.down_schedule,
                 block_size=cfg.block_size,
                 logical_dtype=cfg.logical_dtype,
                 has_slot_map=cfg.has_slot_map,
@@ -732,10 +734,12 @@ def _compile_trellis_w8a8_decode(
             )
     else:
         from ._nvidia import gemv_w8a8 as _nvidia_gemv_w8a8  # noqa: PLC0415
+        from ._nvidia import policy as _nvidia_policy  # noqa: PLC0415
 
+        assert isinstance(decode_plan, _nvidia_policy.NvidiaMoeW8A8DecodePlan)
         compiled["trellis_w8a8_gemv_up"] = _nvidia_gemv_w8a8.compile_moe_w8a8_gemv(
             cfg.target,
-            schedule=decode_plan.up_schedule,  # type: ignore[arg-type]
+            schedule=decode_plan.up_schedule,
             block_size=cfg.block_size,
             logical_dtype=cfg.logical_dtype,
             has_slot_map=cfg.has_slot_map,
@@ -748,7 +752,7 @@ def _compile_trellis_w8a8_decode(
         )
         compiled["trellis_w8a8_gemv_down"] = _nvidia_gemv_w8a8.compile_moe_w8a8_gemv(
             cfg.target,
-            schedule=decode_plan.down_schedule,  # type: ignore[arg-type]
+            schedule=decode_plan.down_schedule,
             block_size=cfg.block_size,
             logical_dtype=cfg.logical_dtype,
             has_slot_map=cfg.has_slot_map,
