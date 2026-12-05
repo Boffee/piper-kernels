@@ -56,6 +56,7 @@ def _compile_amd_kernels(  # noqa: PLR0913
             block_size=block_size,
             input_dtype=input_dtype,
             bias_dtype=bias_dtype,
+            fast_bpr2=(input_features // block_size) == 2,
             compile_fn=compile_fn,
         )
         if int8_gemv_schedule.split_k > 1:
