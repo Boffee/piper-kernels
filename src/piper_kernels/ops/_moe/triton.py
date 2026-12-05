@@ -403,25 +403,29 @@ def _run_w8a8_chunk(
         bucket_block_m=bucket_block_m,
     )
 
-    mid = torch.empty((routing.num_pairs, ctx.gate_up_out), device=device, dtype=out_chunk.dtype)
-    up_target = (
-        torch.empty(
+    if split_k_up > 1:
+        up_partial = torch.empty(
             (split_k_up, routing.num_pairs, ctx.gate_up_out), device=device, dtype=torch.int32
         )
-        if split_k_up > 1
-        else mid
-    )
-    launch_proj(False, input_q_chunk, input_s_chunk, routing, up_target, split_k_up)
-    if split_k_up > 1:
+        launch_proj(False, input_q_chunk, input_s_chunk, routing, up_partial, split_k_up)
+        mid = torch.empty(
+            (routing.num_pairs, ctx.gate_up_out), device=device, dtype=out_chunk.dtype
+        )
         _launch_splitk_reduce(
             ctx,
-            up_target,
+            up_partial,
             input_s_chunk,
             w.gate_up_scale,
             routing,
             mid,
             split_k=split_k_up,
         )
+        del up_partial
+    else:
+        mid = torch.empty(
+            (routing.num_pairs, ctx.gate_up_out), device=device, dtype=out_chunk.dtype
+        )
+        launch_proj(False, input_q_chunk, input_s_chunk, routing, mid, 1)
 
     act_q = torch.empty((routing.num_pairs, ctx.intermediate_size), device=device, dtype=torch.int8)
     act_s = torch.empty((routing.num_pairs,), device=device, dtype=torch.float32)
@@ -448,6 +452,7 @@ def _run_w8a8_chunk(
         (split_k_down, routing.num_pairs, ctx.hidden_size), device=device, dtype=torch.int32
     )
     launch_proj(True, act_q, act_s, routing, down_partial, split_k_down)
+    del act_q
     _launch_weighted_reduce(
         ctx,
         down_partial,

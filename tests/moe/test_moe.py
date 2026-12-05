@@ -2438,6 +2438,7 @@ def test_gpu_moe_tails_splitk_multirow_and_deepseek_anchor() -> None:
     )
     x_ds = torch.randn((1, 5120), device="cuda", dtype=torch.bfloat16)
     w_ds = MoEWeights.from_hp(up_hp, down_hp, weight_format="convrot_int8", group_size=256)
+    del up_hp, down_hp
     actual_ds = moe_ffn(x_ds, w_ds, ds_ids, ds_wts)
     expected_ds = _reference_for_weights(x_ds, w_ds, ds_ids, ds_wts)
     _assert_matches_reference(
@@ -6387,6 +6388,64 @@ def test_offline_optional_null_pointers_compile_zero_spills(
             _assert_clean_amd_compile(kernel, "gfx1201", check_vgpr_spills=check_spills)
 
 
+def _select_m1_grid_y_splitk_shape(num_sms: int) -> tuple[int, int, int, int, int]:
+    """Return minimal ``(slots, hidden, inter, group_size, est_split_k_up)`` triggering Split-K."""
+    if _is_rdna4_gpu():
+        slots, hidden, inter, group_size = 2, 4096, 64, 64
+        est_split_k_up = min((4 * num_sms) // (slots * ((2 * inter) // 4)), 8)
+        return slots, hidden, inter, group_size, est_split_k_up
+    if num_sms >= 128:
+        slots, hidden, inter, group_size = 4, 2048, 512, 256
+    elif num_sms >= 64:
+        slots, hidden, inter, group_size = 4, 4096, 256, 256
+    else:
+        slots, hidden, inter, group_size = 4, 8192, 128, 128
+    est_split_k_up = min(num_sms // (slots * ((2 * inter) // 64)), 16)
+    return slots, hidden, inter, group_size, est_split_k_up
+
+
+def _assert_m1_grid_y_splitk(ids: torch.Tensor, wts: torch.Tensor, top_k: int) -> None:
+    """Exercise flattened ``moe_splitk_reduce_kernel`` and guard ``up_partial`` peak VRAM."""
+    num_sms = torch.cuda.get_device_properties(0).multi_processor_count
+    if num_sms < 32:
+        return
+    sk_slots, sk_h, sk_i, sk_g, est_split_k_up = _select_m1_grid_y_splitk_shape(num_sms)
+    w_splitk = _make_moe_weights(
+        sk_slots,
+        sk_h,
+        sk_i,
+        weight_format="convrot_int8",
+        group_size=sk_g,
+        dtype=torch.bfloat16,
+        device="cuda",
+        seed=1006,
+    )
+    x_splitk = torch.randn((1, sk_h), device="cuda", dtype=torch.bfloat16)
+    torch.cuda.synchronize()
+    baseline = torch.cuda.memory_allocated()
+    torch.cuda.reset_peak_memory_stats()
+    actual_sk, launches_sk = _record_triton_launches(
+        lambda: moe_ffn(x_splitk, w_splitk, ids, wts, active_slots_hint=sk_slots)
+    )
+    torch.cuda.synchronize()
+    peak_delta = torch.cuda.max_memory_allocated() - baseline
+    assert (
+        "int8_moe_dot4_gemv_kernel" if _is_rdna4_gpu() else "int8_moe_m1_matmul_kernel"
+    ) in launches_sk
+    assert "moe_splitk_reduce_kernel" in launches_sk
+    assert "int8_moe_activate_quant_kernel" in launches_sk
+    # Guard against overlapping up_partial and down_partial allocations in _run_w8a8_chunk.
+    up_partial_bytes = max(2, est_split_k_up) * top_k * (2 * sk_i) * 4
+    down_partial_bytes = top_k * sk_h * 4
+    assert peak_delta < up_partial_bytes + down_partial_bytes
+    _assert_matches_reference(
+        actual_sk,
+        _independent_moe_oracle(x_splitk, w_splitk, ids, wts),
+        weight_format="convrot_int8",
+        dtype=torch.bfloat16,
+    )
+
+
 @pytest.mark.gpu
 @pytest.mark.skipif(
     not _TRELLIS_MOE_GPU_AVAILABLE,
@@ -6406,7 +6465,7 @@ def test_gpu_m1_top_k_exceeds_cuda_grid_y_limit() -> None:
     formats: list[tuple[MoEFormat, int, int, int, str]] = [
         ("convrot_trellis", 64, 256, 256, expected_trellis_gemv),
         # Wide H on ConvRot Trellis M1 (down_proj grid_x * blockDim.x exceeds HIP grid_size_x).
-        ("convrot_trellis", 64, 4096, 256, expected_trellis_gemv),
+        ("convrot_trellis", 64, 2048, 256, expected_trellis_gemv),
     ]
     if _INT8_MOE_GPU_AVAILABLE:
         expected_int8_m1 = (
@@ -6453,6 +6512,7 @@ def test_gpu_m1_top_k_exceeds_cuda_grid_y_limit() -> None:
                 weight_format=weight_format,
                 dtype=torch.bfloat16,
             )
+        del weights, x, actual
 
     if _INT8_MOE_GPU_AVAILABLE:
         # rows=2, top_k=70_000 triggers _select_moe_execution_regime prefill-to-M1 fallback.
@@ -6484,34 +6544,8 @@ def test_gpu_m1_top_k_exceeds_cuda_grid_y_limit() -> None:
             weight_format="convrot_int8",
             dtype=torch.bfloat16,
         )
-
-        # Wide H triggers Split-K on gate_up and exercises flattened moe_splitk_reduce_kernel.
-        if torch.cuda.get_device_properties(0).multi_processor_count >= 32:
-            w_splitk = _make_moe_weights(
-                2,
-                16384,
-                64 if _is_rdna4_gpu() else 256,
-                weight_format="convrot_int8",
-                group_size=64 if _is_rdna4_gpu() else 256,
-                dtype=torch.bfloat16,
-                device="cuda",
-                seed=1006,
-            )
-            x_splitk = torch.randn((1, 16384), device="cuda", dtype=torch.bfloat16)
-            actual_sk, launches_sk = _record_triton_launches(
-                lambda: moe_ffn(x_splitk, w_splitk, ids, wts, active_slots_hint=2)
-            )
-            assert (
-                "int8_moe_dot4_gemv_kernel" if _is_rdna4_gpu() else "int8_moe_m1_matmul_kernel"
-            ) in launches_sk
-            assert "moe_splitk_reduce_kernel" in launches_sk
-            assert "int8_moe_activate_quant_kernel" in launches_sk
-            _assert_matches_reference(
-                actual_sk,
-                _independent_moe_oracle(x_splitk, w_splitk, ids, wts),
-                weight_format="convrot_int8",
-                dtype=torch.bfloat16,
-            )
+        del w_int8, x_two, ids_two, wts_two, actual_two
+        _assert_m1_grid_y_splitk(ids, wts, top_k)
 
 
 @pytest.mark.gpu
