@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING
 import torch
 import triton
 
+from piper_kernels._input_activations import ActivationSpec
 from piper_kernels._triton.runtime import device_context
 from piper_kernels._triton.targets import (
     AcceleratorTarget,
@@ -36,7 +37,6 @@ from ._routing_triton import (
     moe_prefill_bucket_scatter_kernel,
     moe_splitk_reduce_kernel,
 )
-from .reference import _ActivationConfig
 
 if TYPE_CHECKING:
     from piper_kernels.ops._linear.convrot.int8._backend import LinearBackend, LinearExecutionPlan
@@ -56,7 +56,7 @@ class _MoERunContext:
     hidden_size: int
     intermediate_size: int
     gate_up_out: int
-    activation: _ActivationConfig
+    activation: ActivationSpec
 
 
 def _launch_moe_prefill_bucket(
@@ -211,12 +211,14 @@ def _launch_activate(
             num_pairs,
             ctx.activation.gate_bound_value,
             ctx.activation.up_bound_value,
+            ctx.activation.gate_alpha_value,
+            ctx.activation.up_bias_value,
             block_size=block_size,
-            is_gated=ctx.activation.is_gated,
+            activation_fn=ctx.activation.activation_fn,
             up_first=ctx.activation.up_first,
-            has_gate_bound=ctx.activation.gate_bound is not None,
-            has_up_bound=ctx.activation.up_bound is not None,
             accelerator_backend=ctx.target.backend,
+            is_clamped=ctx.activation.is_clamped,
+            has_affine=ctx.activation.has_affine,
             num_warps=4,
         )
 
@@ -1440,6 +1442,8 @@ def moe_ffn(
     down_block_size: int = 0,
     gate_bound: float | None = None,
     up_bound: float | None = None,
+    gate_alpha: float | None = None,
+    up_bias: float | None = None,
 ) -> torch.Tensor:
     """Thin flat-argument wrapper around ``run_moe_ffn``."""
     return run_moe_ffn(
@@ -1465,6 +1469,8 @@ def moe_ffn(
                 down_block_size,
                 gate_bound,
                 up_bound,
+                gate_alpha,
+                up_bias,
             ),
             expert_to_slot,
             prepared_data,

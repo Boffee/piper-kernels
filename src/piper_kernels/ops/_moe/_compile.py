@@ -9,6 +9,7 @@ import torch
 import triton
 from triton.backends.compiler import GPUTarget
 
+from piper_kernels._input_activations import ActivationSpec
 from piper_kernels._triton.primitives import (
     TRITON_FLOAT_POINTER_TYPES,
     TritonCompileFn,
@@ -31,7 +32,7 @@ from . import (
 )
 from ._gluon_common import _JitKernel, build_kernel_source
 from ._gluon_common import opt_ptr as _opt_ptr
-from .reference import _ActivationConfig, validate_moe_activation_bounds
+from .reference import validate_moe_activation
 
 
 @dataclass(frozen=True, slots=True)
@@ -49,7 +50,7 @@ class _CompileConfig:
     intermediate_size: int
     gate_up_out: int
     group_size: int
-    activation: _ActivationConfig
+    activation: ActivationSpec
     has_slot_map: bool
     split_k: int
     accumulate: bool
@@ -85,11 +86,11 @@ def _activation_constexprs(cfg: _CompileConfig, *, active: bool = True) -> dict[
     act = cfg.activation
     return {
         "group_size": cfg.group_size,
-        "is_gated": act.is_gated if active else False,
+        "activation_fn": act.activation_fn if active else "gelu_tanh",
         "up_first": act.up_first if active else False,
-        "has_gate_bound": active and act.gate_bound is not None,
-        "has_up_bound": active and act.up_bound is not None,
         "accelerator_backend": cfg.accel.backend if active else "cuda",
+        "is_clamped": act.is_clamped if active else False,
+        "has_affine": act.has_affine if active else False,
     }
 
 
@@ -155,11 +156,11 @@ def _compile_activate(
         _routing_triton.moe_activate_kernel,
         constexprs={
             "block_size": block_size,
-            "is_gated": act.is_gated,
+            "activation_fn": act.activation_fn,
             "up_first": act.up_first,
-            "has_gate_bound": act.gate_bound is not None,
-            "has_up_bound": act.up_bound is not None,
             "accelerator_backend": cfg.accel.backend,
+            "is_clamped": act.is_clamped,
+            "has_affine": act.has_affine,
         },
         overrides={
             "mid_ptr": "*fp32",
@@ -749,6 +750,8 @@ def compile_moe_kernels(  # noqa: PLR0913 - public offline compile contract
     block_size: int = 256,
     gate_bound: float | None = None,
     up_bound: float | None = None,
+    gate_alpha: float | None = None,
+    up_bias: float | None = None,
     compiler: TritonCompileFn | None = None,
 ) -> dict[str, triton.compiler.CompiledKernel]:
     """Compile unquantized or quantized MoE Triton kernels matching runtime regime selection."""
@@ -762,8 +765,13 @@ def compile_moe_kernels(  # noqa: PLR0913 - public offline compile contract
     resolved_group_size = (
         (0 if weight_format == "unquantized" else 64) if group_size is None else group_size
     )
-    resolved_gate_bound, resolved_up_bound = validate_moe_activation_bounds(
-        activation_fn, gate_bound, up_bound
+    activation = validate_moe_activation(
+        activation_fn,
+        up_first=up_first,
+        gate_bound=gate_bound,
+        up_bound=up_bound,
+        gate_alpha=gate_alpha,
+        up_bias=up_bias,
     )
     accel = AcceleratorTarget.from_compiler_target(target)
     _ops.validate_named_weight_format(
@@ -773,12 +781,6 @@ def compile_moe_kernels(  # noqa: PLR0913 - public offline compile contract
         intermediate_size=intermediate_size,
         accel=accel,
         block_size=block_size,
-    )
-    activation = _ActivationConfig(
-        activation_fn=activation_fn,
-        up_first=up_first,
-        gate_bound=resolved_gate_bound,
-        up_bound=resolved_up_bound,
     )
     return _dispatch_compile(
         _CompileConfig(

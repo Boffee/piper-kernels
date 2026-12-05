@@ -4,9 +4,15 @@ Fake implementations describe shared tensor contracts without selecting hardware
 Runtime bodies resolve implementations at dispatch time.
 """
 
+# Explicit custom-op schemas take flat tensor arguments required by torch.library.
+# ruff: noqa: PLR0913, PLR0917
+
 import torch
 
-from piper_kernels._input_activations import input_activation_width, validate_up_first
+from piper_kernels._input_activations import (
+    input_activation_width,
+    validate_activation_spec,
+)
 
 from . import _backend
 
@@ -21,18 +27,33 @@ def linear(
     activation_fn: str | None = None,
     input_scale: torch.Tensor | None = None,
     up_first: bool = False,
+    gate_bound: float | None = None,
+    up_bound: float | None = None,
+    gate_alpha: float | None = None,
+    up_bias: float | None = None,
 ) -> torch.Tensor:
     """Dispatch the stable linear operation to a supported implementation."""
-    validate_up_first(up_first)
+    act = validate_activation_spec(
+        activation_fn,
+        up_first=up_first,
+        gate_bound=gate_bound,
+        up_bound=up_bound,
+        gate_alpha=gate_alpha,
+        up_bias=up_bias,
+    )
     return _backend.require_linear_backend(input).linear(
         input,
         weight_qdata,
         weight_scale,
         bias,
         group_size,
-        activation_fn,
+        act.activation_fn,
         input_scale,
-        up_first=up_first,
+        up_first=act.up_first,
+        gate_bound=act.gate_bound,
+        up_bound=act.up_bound,
+        gate_alpha=act.gate_alpha,
+        up_bias=act.up_bias,
     )
 
 
@@ -43,11 +64,22 @@ def _linear_fake(
     weight_scale: torch.Tensor,
     _bias: torch.Tensor | None,
     _group_size: int,
-    _activation_fn: str | None = None,
+    activation_fn: str | None = None,
     _input_scale: torch.Tensor | None = None,
     up_first: bool = False,
+    gate_bound: float | None = None,
+    up_bound: float | None = None,
+    gate_alpha: float | None = None,
+    up_bias: float | None = None,
 ) -> torch.Tensor:
-    validate_up_first(up_first)
+    validate_activation_spec(
+        activation_fn,
+        up_first=up_first,
+        gate_bound=gate_bound,
+        up_bound=up_bound,
+        gate_alpha=gate_alpha,
+        up_bias=up_bias,
+    )
     return input.new_empty((*input.shape[:-1], weight_scale.shape[0]))
 
 
@@ -58,12 +90,30 @@ def prepare_input(
     activation_fn: str | None = None,
     input_scale: torch.Tensor | None = None,
     up_first: bool = False,
+    gate_bound: float | None = None,
+    up_bound: float | None = None,
+    gate_alpha: float | None = None,
+    up_bias: float | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Dispatch the stable prepare_input operation to a supported implementation."""
-    validate_up_first(up_first)
-    input_activation_width(activation_fn)
+    act = validate_activation_spec(
+        activation_fn,
+        up_first=up_first,
+        gate_bound=gate_bound,
+        up_bound=up_bound,
+        gate_alpha=gate_alpha,
+        up_bias=up_bias,
+    )
     return _backend.select_preparation_backend(input).prepare_input(
-        input, group_size, activation_fn, input_scale, up_first=up_first
+        input,
+        group_size,
+        act.activation_fn,
+        input_scale,
+        up_first=act.up_first,
+        gate_bound=act.gate_bound,
+        up_bound=act.up_bound,
+        gate_alpha=act.gate_alpha,
+        up_bias=act.up_bias,
     )
 
 
@@ -74,9 +124,20 @@ def _prepare_input_fake(
     activation_fn: str | None = None,
     _input_scale: torch.Tensor | None = None,
     up_first: bool = False,
+    gate_bound: float | None = None,
+    up_bound: float | None = None,
+    gate_alpha: float | None = None,
+    up_bias: float | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    validate_up_first(up_first)
-    input_width = input.shape[-1] // input_activation_width(activation_fn)
+    act = validate_activation_spec(
+        activation_fn,
+        up_first=up_first,
+        gate_bound=gate_bound,
+        up_bound=up_bound,
+        gate_alpha=gate_alpha,
+        up_bias=up_bias,
+    )
+    input_width = input.shape[-1] // input_activation_width(act.activation_fn)
     return (
         input.new_empty((*input.shape[:-1], input_width), dtype=torch.int8),
         input.new_empty(input.shape[:-1], dtype=torch.float32),

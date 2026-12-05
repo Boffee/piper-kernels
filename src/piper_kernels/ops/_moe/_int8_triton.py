@@ -10,6 +10,7 @@ import torch
 import triton
 import triton.language as tl
 
+from piper_kernels._input_activations import ActivationSpec
 from piper_kernels._triton import amd_compiler_workarounds
 from piper_kernels._triton.primitives import swizzle_grouped_pid
 from piper_kernels._triton.runtime import device_context
@@ -22,10 +23,18 @@ from ._routing_triton import (
     _load_activate_rotate_tile,
     _resolve_slot,
 )
-from .reference import _ActivationConfig
 
 
-@triton.jit(do_not_specialize=["num_pairs", "num_tiles", "gate_bound", "up_bound"])
+@triton.jit(
+    do_not_specialize=[
+        "num_pairs",
+        "num_tiles",
+        "gate_bound",
+        "up_bound",
+        "gate_alpha",
+        "up_bias",
+    ]
+)
 def int8_moe_activate_quant_kernel(
     mid_ptr,
     routing_ids_ptr,
@@ -41,17 +50,19 @@ def int8_moe_activate_quant_kernel(
     num_tiles,
     gate_bound,
     up_bound,
+    gate_alpha,
+    up_bias,
     block_k: tl.constexpr,
     group_size: tl.constexpr,
     single_tile: tl.constexpr,
     split_i: tl.constexpr,
-    is_gated: tl.constexpr,
+    activation_fn: tl.constexpr,
     up_first: tl.constexpr,
-    has_gate_bound: tl.constexpr,
-    has_up_bound: tl.constexpr,
     has_slot_map: tl.constexpr,
     use_compact_map: tl.constexpr,
     accelerator_backend: tl.constexpr,
+    is_clamped: tl.constexpr = False,
+    has_affine: tl.constexpr = False,
 ):
     """Apply MoE activation (with optional bounds), ConvRot Hadamard rotation, and INT8 quant."""
     pair = tl.program_id(0).to(tl.int64)
@@ -96,13 +107,15 @@ def int8_moe_activate_quant_kernel(
             intermediate_size,
             gate_bound,
             up_bound,
+            gate_alpha,
+            up_bias,
             block_k=block_k,
             group_size=group_size,
-            is_gated=is_gated,
+            activation_fn=activation_fn,
             up_first=up_first,
-            has_gate_bound=has_gate_bound,
-            has_up_bound=has_up_bound,
             accelerator_backend=accelerator_backend,
+            is_clamped=is_clamped,
+            has_affine=has_affine,
         )
         tl.store(rot_out_ptr + pair * inter_i64 + k_offs.to(tl.int64), vals, mask=k_valid)
         tl.store(
@@ -120,13 +133,15 @@ def int8_moe_activate_quant_kernel(
             intermediate_size,
             gate_bound,
             up_bound,
+            gate_alpha,
+            up_bias,
             block_k=block_k,
             group_size=group_size,
-            is_gated=is_gated,
+            activation_fn=activation_fn,
             up_first=up_first,
-            has_gate_bound=has_gate_bound,
-            has_up_bound=has_up_bound,
             accelerator_backend=accelerator_backend,
+            is_clamped=is_clamped,
+            has_affine=has_affine,
         )
         row_amax = tl.max(tl.abs(vals), axis=0)
         row_scale = tl.maximum(
@@ -149,13 +164,15 @@ def int8_moe_activate_quant_kernel(
                 intermediate_size,
                 gate_bound,
                 up_bound,
+                gate_alpha,
+                up_bias,
                 block_k=block_k,
                 group_size=group_size,
-                is_gated=is_gated,
+                activation_fn=activation_fn,
                 up_first=up_first,
-                has_gate_bound=has_gate_bound,
-                has_up_bound=has_up_bound,
                 accelerator_backend=accelerator_backend,
+                is_clamped=is_clamped,
+                has_affine=has_affine,
             )
             row_amax = tl.maximum(row_amax, tl.max(tl.abs(vals), axis=0))
 
@@ -175,13 +192,15 @@ def int8_moe_activate_quant_kernel(
                 intermediate_size,
                 gate_bound,
                 up_bound,
+                gate_alpha,
+                up_bias,
                 block_k=block_k,
                 group_size=group_size,
-                is_gated=is_gated,
+                activation_fn=activation_fn,
                 up_first=up_first,
-                has_gate_bound=has_gate_bound,
-                has_up_bound=has_up_bound,
                 accelerator_backend=accelerator_backend,
+                is_clamped=is_clamped,
+                has_affine=has_affine,
             )
             quantized = _quantize_int8(vals, row_scale, accelerator_backend)
             tl.store(q_out_ptr + pair * inter_i64 + k_offs.to(tl.int64), quantized, mask=k_valid)
@@ -240,7 +259,7 @@ def launch_int8_activate_quant(
     group_size: int,
     num_experts: int,
     num_slots: int,
-    activation: _ActivationConfig,
+    activation: ActivationSpec,
     has_slot_map: bool,
     use_compact_map: bool,
     accelerator_backend: str,
@@ -274,17 +293,19 @@ def launch_int8_activate_quant(
                 num_tiles,
                 activation.gate_bound_value,
                 activation.up_bound_value,
+                activation.gate_alpha_value,
+                activation.up_bias_value,
                 block_k=block_k,
                 group_size=group_size,
                 single_tile=False,
                 split_i=True,
-                is_gated=activation.is_gated,
+                activation_fn=activation.activation_fn,
                 up_first=activation.up_first,
-                has_gate_bound=activation.gate_bound is not None,
-                has_up_bound=activation.up_bound is not None,
                 has_slot_map=has_slot_map,
                 use_compact_map=use_compact_map,
                 accelerator_backend=accelerator_backend,
+                is_clamped=activation.is_clamped,
+                has_affine=activation.has_affine,
                 num_warps=num_warps,
             )
             int8_moe_quantize_split_kernel[(num_pairs, num_tiles)](
@@ -317,17 +338,19 @@ def launch_int8_activate_quant(
             1,
             activation.gate_bound_value,
             activation.up_bound_value,
+            activation.gate_alpha_value,
+            activation.up_bias_value,
             block_k=block_k,
             group_size=group_size,
             single_tile=single_tile,
             split_i=False,
-            is_gated=activation.is_gated,
+            activation_fn=activation.activation_fn,
             up_first=activation.up_first,
-            has_gate_bound=activation.gate_bound is not None,
-            has_up_bound=activation.up_bound is not None,
             has_slot_map=has_slot_map,
             use_compact_map=use_compact_map,
             accelerator_backend=accelerator_backend,
+            is_clamped=activation.is_clamped,
+            has_affine=activation.has_affine,
             num_warps=num_warps,
         )
 

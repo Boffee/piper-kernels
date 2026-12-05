@@ -182,6 +182,7 @@ def test_rdna4_projection_barriers_fence_only_lds():
         (9216, "*bf16", "swiglu", True),
         (12288, "*bf16", "swiglu", True),
         (14336, "*bf16", "swiglu", True),
+        (11008, "*bf16", "swiglu_param", True),
         (16384, "*fp16", "gelu_tanh", False),
         (16384, "*bf16", "gelu_tanh", True),
     ],
@@ -196,16 +197,20 @@ def test_amd_activated_preparation_compiles(
         block0, block1, block2 = blocks
     else:
         block0, block1, block2 = max(128, triton.next_power_of_2(width)), 0, 0
+    parameterized = activation == "swiglu_param"
+    resolved_activation = "swiglu" if parameterized else activation
     constants = {
         "block0": block0,
         "block1": block1,
         "block2": block2,
         "group_size": 256,
         "inverse_sqrt_group": 256**-0.5,
-        "activation_fn": activation,
+        "activation_fn": resolved_activation,
         "accelerator_backend": "hip",
         "fold_norm_into_scale": fold_norm,
         "up_first": False,
+        "is_clamped": parameterized,
+        "has_affine": parameterized,
         **({} if static else {"static_scale_ptr": None}),
     }
     source = ASTSource(
@@ -216,6 +221,10 @@ def test_amd_activated_preparation_compiles(
             "scale_ptr": "*fp32",
             "row_width": "i32",
             **({"static_scale_ptr": "*fp32"} if static else {}),
+            "gate_bound": "fp32",
+            "up_bound": "fp32",
+            "gate_alpha": "fp32",
+            "up_bias": "fp32",
         },
         constexprs=constants,
     )
@@ -261,6 +270,8 @@ def _assert_amd_split_k_compiles_without_spills(
     activation: str | None,
     up_first: bool,
     static: bool,
+    is_clamped: bool = False,
+    has_affine: bool = False,
 ) -> None:
     signature = {
         "x_ptr": dtype,
@@ -272,6 +283,10 @@ def _assert_amd_split_k_compiles_without_spills(
         "rows": "i32",
         "row_width": "i32",
         "num_tiles": "i32",
+        "gate_bound": "fp32",
+        "up_bound": "fp32",
+        "gate_alpha": "fp32",
+        "up_bias": "fp32",
     }
     constexprs = {
         **(
@@ -285,6 +300,8 @@ def _assert_amd_split_k_compiles_without_spills(
         "accelerator_backend": "hip",
         "up_first": up_first,
         "has_static_scale": static,
+        "is_clamped": is_clamped,
+        "has_affine": has_affine,
     }
     compiled = triton.compile(
         ASTSource(kernels_weights.rotate_quantize_split_k_kernel, signature, constexprs=constexprs),
@@ -350,6 +367,8 @@ def _assert_amd_streaming_rows_compiles_without_spills(
     dtype: str,
     activation: str | None,
     up_first: bool,
+    is_clamped: bool = False,
+    has_affine: bool = False,
 ) -> None:
     compiled = triton.compile(
         ASTSource(
@@ -360,6 +379,10 @@ def _assert_amd_streaming_rows_compiles_without_spills(
                 "scale_out_ptr": "*fp32",
                 "rows": "i32",
                 "row_width": "i32",
+                "gate_bound": "fp32",
+                "up_bound": "fp32",
+                "gate_alpha": "fp32",
+                "up_bias": "fp32",
             },
             constexprs={
                 "block_k": 2048,
@@ -367,6 +390,8 @@ def _assert_amd_streaming_rows_compiles_without_spills(
                 "activation_fn": activation,
                 "accelerator_backend": "hip",
                 "up_first": up_first,
+                "is_clamped": is_clamped,
+                "has_affine": has_affine,
             },
         ),
         target=GPUTarget("hip", architecture, 32),
@@ -381,12 +406,38 @@ def _assert_amd_streaming_rows_compiles_without_spills(
 
 
 def test_amd_wide_k_preparation_up_first_and_gfx1200_smoke_compile():
-    """Cover up_first=True and identical-ISA gfx1200 target wiring without Cartesian matrices."""
+    """Cover up_first=True, parameterized SwiGLU, and gfx1200 smoke without Cartesian matrices."""
     _assert_amd_split_k_compiles_without_spills(
         "gfx1201", dtype="*bf16", activation="swiglu", up_first=True, static=False
     )
     _assert_amd_streaming_rows_compiles_without_spills(
         "gfx1201", dtype="*bf16", activation="swiglu", up_first=True
+    )
+    _assert_amd_split_k_compiles_without_spills(
+        "gfx1201",
+        dtype="*bf16",
+        activation="swiglu",
+        up_first=True,
+        static=False,
+        is_clamped=True,
+        has_affine=True,
+    )
+    _assert_amd_split_k_compiles_without_spills(
+        "gfx1201",
+        dtype="*bf16",
+        activation="swiglu",
+        up_first=False,
+        static=True,
+        is_clamped=True,
+        has_affine=True,
+    )
+    _assert_amd_streaming_rows_compiles_without_spills(
+        "gfx1201",
+        dtype="*bf16",
+        activation="swiglu",
+        up_first=False,
+        is_clamped=True,
+        has_affine=True,
     )
     _assert_amd_split_k_compiles_without_spills(
         "gfx1200", dtype="*bf16", activation="swiglu", up_first=False, static=False
@@ -397,20 +448,24 @@ def test_amd_wide_k_preparation_up_first_and_gfx1200_smoke_compile():
 
 
 @pytest.mark.parametrize(
-    ("output_type", "fuse_swiglu", "full_rows", "has_bias"),
+    ("output_type", "fuse_swiglu", "full_rows", "has_bias", "is_clamped", "has_affine"),
     [
-        ("*bf16", False, False, False),
-        ("*bf16", False, False, True),
-        ("*bf16", False, True, False),
-        ("*bf16", False, True, True),
-        ("*bf16", True, False, False),
-        ("*bf16", True, True, True),
-        ("*fp16", True, False, True),
-        ("*fp16", True, True, False),
+        ("*bf16", False, False, False, False, False),
+        ("*bf16", False, False, True, False, False),
+        ("*bf16", False, True, False, False, False),
+        ("*bf16", False, True, True, False, False),
+        ("*bf16", True, False, False, False, False),
+        ("*bf16", True, True, True, False, False),
+        ("*fp16", True, False, True, False, False),
+        ("*fp16", True, True, False, False, False),
+        ("*bf16", True, False, False, True, True),
+        ("*bf16", True, True, True, True, True),
+        ("*fp16", True, False, True, True, True),
+        ("*fp16", True, True, False, True, True),
     ],
 )
 def test_rdna4_unpacked_paired_matmul_compiles_spill_free(
-    output_type, fuse_swiglu, full_rows, has_bias
+    output_type, fuse_swiglu, full_rows, has_bias, is_clamped, has_affine
 ):
     target = AcceleratorTarget("hip", "gfx1201")
     source = ASTSource(
@@ -427,15 +482,21 @@ def test_rdna4_unpacked_paired_matmul_compiles_spill_free(
             "second_bias_ptr": output_type,
             "m": "i32",
             "output_row_stride": "i32",
+            "gate_bound": "fp32",
+            "up_bound": "fp32",
+            "gate_alpha_log2e": "fp32",
+            "up_bias": "fp32",
         },
         constexprs={
-            "n": 14336,
-            "k": 5376,
+            "n": 11008 if (is_clamped or has_affine) else 14336,
+            "k": 4096 if (is_clamped or has_affine) else 5376,
             "has_bias": has_bias,
             "second_has_bias": has_bias,
             "full_rows": full_rows,
             "accumulator_seed": 0x155555,
             "fuse_swiglu": fuse_swiglu,
+            "is_clamped": is_clamped,
+            "has_affine": has_affine,
         },
         attrs={
             **{(index,): [["tt.divisibility", 16], ["tt.pointer_range", 32]] for index in range(9)},

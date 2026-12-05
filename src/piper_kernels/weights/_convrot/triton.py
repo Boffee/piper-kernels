@@ -80,6 +80,12 @@ def load_activated_rotated_chunk(
     accelerator_backend: tl.constexpr,
     up_first: tl.constexpr = False,
     normalize_per_stage: tl.constexpr = False,
+    gate_bound=0.0,
+    up_bound=0.0,
+    gate_alpha=1.0,
+    up_bias=0.0,
+    is_clamped: tl.constexpr = False,
+    has_affine: tl.constexpr = False,
 ):
     """Load, optionally activate, and rotate one group-aligned row slice."""
     offsets = chunk_start + chunk_offsets
@@ -106,7 +112,16 @@ def load_activated_rotated_chunk(
         gate = values
 
     if activation_fn == "swiglu":
-        values = swiglu(values, gate)
+        values = swiglu(
+            values,
+            gate,
+            gate_bound=gate_bound,
+            up_bound=up_bound,
+            gate_alpha=gate_alpha,
+            up_bias=up_bias,
+            is_clamped=is_clamped,
+            has_affine=has_affine,
+        )
     elif activation_fn == "gelu_tanh":
         values = gelu_tanh(values, accelerator_backend)
 

@@ -172,28 +172,35 @@ def _load_activate_rotate_tile(
     intermediate_size,
     gate_bound,
     up_bound,
+    gate_alpha,
+    up_bias,
     block_k: tl.constexpr,
     group_size: tl.constexpr,
-    is_gated: tl.constexpr,
+    activation_fn: tl.constexpr,
     up_first: tl.constexpr,
-    has_gate_bound: tl.constexpr,
-    has_up_bound: tl.constexpr,
     accelerator_backend: tl.constexpr,
+    is_clamped: tl.constexpr = False,
+    has_affine: tl.constexpr = False,
 ):
-    """Load gate/up intermediates, apply activation (+ bounds), and optional ConvRot."""
+    """Load intermediates, apply parameterized ``activation_fn``, and optional ConvRot."""
     inter_i64 = intermediate_size.to(tl.int64)
     k_offs_i64 = k_offs.to(tl.int64)
-    if is_gated:
+    if activation_fn == "swiglu":
         base = pair_idx * (inter_i64 * 2) + k_offs_i64
         first = tl.load(mid_ptr + base, mask=k_valid, other=0.0).to(tl.float32)
         second = tl.load(mid_ptr + base + inter_i64, mask=k_valid, other=0.0).to(tl.float32)
         up = first if up_first else second
         gate = second if up_first else first
-        if has_gate_bound:
-            gate = tl.minimum(gate, gate_bound)
-        if has_up_bound:
-            up = tl.clamp(up, -up_bound, up_bound)
-        vals = swiglu(up, gate)
+        vals = swiglu(
+            up,
+            gate,
+            gate_bound=gate_bound,
+            up_bound=up_bound,
+            gate_alpha=gate_alpha,
+            up_bias=up_bias,
+            is_clamped=is_clamped,
+            has_affine=has_affine,
+        )
     else:
         vals = tl.load(
             mid_ptr + pair_idx * inter_i64 + k_offs_i64,
@@ -207,7 +214,7 @@ def _load_activate_rotate_tile(
     return vals
 
 
-@triton.jit(do_not_specialize=["num_pairs", "gate_bound", "up_bound"])
+@triton.jit(do_not_specialize=["num_pairs", "gate_bound", "up_bound", "gate_alpha", "up_bias"])
 def moe_activate_kernel(
     mid_ptr,
     act_ptr,
@@ -216,14 +223,16 @@ def moe_activate_kernel(
     num_pairs,
     gate_bound,
     up_bound,
+    gate_alpha,
+    up_bias,
     block_size: tl.constexpr,
-    is_gated: tl.constexpr,
+    activation_fn: tl.constexpr,
     up_first: tl.constexpr,
-    has_gate_bound: tl.constexpr,
-    has_up_bound: tl.constexpr,
     accelerator_backend: tl.constexpr,
+    is_clamped: tl.constexpr = False,
+    has_affine: tl.constexpr = False,
 ):
-    """Apply SwiGLU (optionally bounded) or GeLU-tanh for compacted unquantized MoE pairs."""
+    """Apply parameterized SwiGLU or GeLU-tanh for compacted unquantized MoE pairs."""
     n_tiles = tl.cdiv(intermediate_size, block_size)
     tile_idx, k_idx = _unpack_2d_tile_pid(n_tiles)
     if k_idx >= num_pairs:
@@ -242,13 +251,15 @@ def moe_activate_kernel(
         intermediate_size,
         gate_bound,
         up_bound,
+        gate_alpha,
+        up_bias,
         block_k=block_size,
         group_size=0,
-        is_gated=is_gated,
+        activation_fn=activation_fn,
         up_first=up_first,
-        has_gate_bound=has_gate_bound,
-        has_up_bound=has_up_bound,
         accelerator_backend=accelerator_backend,
+        is_clamped=is_clamped,
+        has_affine=has_affine,
     )
     tl.store(
         act_ptr + pair_i64 * intermediate_size + offs.to(tl.int64),

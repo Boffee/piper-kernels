@@ -78,10 +78,16 @@ see the [validation contract](dev/writing-ops.md#validation-contract).
 For explicit activated linears, call `linear_projections` (or `prepare_input` +
 `linear_prepared`) from `piper_kernels` / `piper_kernels.ops`. Its
 `activation_fn="gelu_tanh"` applies tanh-approximate GELU; `"swiglu"` consumes
-`[..., 2 * in_features]` ordered as `[gate | up]` by default (`up_first=False`) or
-`[up | gate]` when `up_first=True` and computes `silu(gate) * up`. Omitting the
-argument is ordinary linear. Fused preparation uses FP32 arithmetic and may choose
-neighboring INT8 codes compared with separately materialized low-precision activations.
+`[..., 2 * in_features]` ordered as `[gate | up]` by default (`up_first=False`)
+or `[up | gate]` when `up_first=True`, with optional FP32 parameters
+`gate_bound` (`gate = min(gate, gate_bound)`), `up_bound`
+(`up = clamp(up, -up_bound, up_bound)`), `gate_alpha` (sigmoid slope, default
+`1.0`), and `up_bias` (additive up offset, default `0.0`), evaluating
+`(up + up_bias) * (gate * sigmoid(gate_alpha * gate))` (for example,
+`gate_bound=7.0, up_bound=7.0, gate_alpha=1.702, up_bias=1.0` for GPT-OSS /
+MAGI-2 SwiGLU). Omitting `activation_fn` is ordinary linear. Fused preparation
+uses FP32 arithmetic and may choose neighboring INT8 codes compared with
+separately materialized low-precision activations.
 
 ## Look up embedding rows
 
@@ -115,9 +121,15 @@ weights, `ConvRotInt8Tensor`, and `ConvRotTrellisTensor`, including mixed `gate_
 weight formats on plain local tensors (callers manage sharding and collectives outside
 `ffn`).
 
-For `activation_fn="swiglu"` (default), `gate_up_weight` is a single fused `[2 * I, H]`
-matrix ordered as `[gate | up]` when `up_first=False` (default) or `[up | gate]` when
-`up_first=True`. For `activation_fn="gelu_tanh"`, `gate_up_weight` has shape `[I, H]`.
+For `activation_fn="swiglu"` (default), `gate_up_weight` is a single fused
+`[2 * I, H]` matrix ordered as `[gate | up]` when `up_first=False` (default) or
+`[up | gate]` when `up_first=True`. Optional SwiGLU parameters (`gate_bound`,
+`up_bound`, `gate_alpha`, `up_bias`, all `float | None = None`) clamp
+`gate = min(gate, gate_bound)` and `up = clamp(up, -up_bound, up_bound)` when
+set and evaluate `(up + up_bias) * (gate * sigmoid(gate_alpha * gate))` in FP32
+(defaults `gate_alpha=1.0`, `up_bias=0.0`; e.g. `gate_bound=7.0, up_bound=7.0,
+gate_alpha=1.702, up_bias=1.0` for GPT-OSS / MAGI-2). For
+`activation_fn="gelu_tanh"`, `gate_up_weight` has shape `[I, H]`.
 
 ```python
 import torch
@@ -250,10 +262,12 @@ assert torch.isfinite(output).all()
 
 Set `up_first=True` when checkpoints pack `[up | gate]` halves instead of the default
 `[gate | up]` layout, pass `activation_fn="gelu_tanh"` for `tanh`-GELU experts without a paired gate
-projection, or pass `activation_fn="swiglu_clamped"` with positive finite `gate_bound` and
-`up_bound` floats to evaluate `silu(min(gate, gate_bound)) * clamp(up, -up_bound, up_bound)` across
-all MoE formats and `up_first` orders (passing bounds with `"swiglu"` or `"gelu_tanh"` raises
-`ValueError`). `prepare_input` with `MoEWeights` returns an independent `PreparedInput` snapshot
+projection, or pass optional `gate_bound`, `up_bound`, `gate_alpha` (default `1.0`), and `up_bias`
+(default `0.0`) with `activation_fn="swiglu"` across all MoE formats and `up_first` orders to
+evaluate `(up + up_bias) * (gate * sigmoid(gate_alpha * gate))` after optional
+`gate = min(gate, gate_bound)` and `up = clamp(up, -up_bound, up_bound)` clamping (for example,
+`gate_bound=7.0, up_bound=7.0, gate_alpha=1.702, up_bias=1.0` for GPT-OSS / MAGI-2; passing bounds
+or non-default `gate_alpha`/`up_bias` with `"gelu_tanh"` raises `ValueError`). `prepare_input` with `MoEWeights` returns an independent `PreparedInput` snapshot
 safe to reuse across waves even when accumulating into `out=input` (storing an independent
 contiguous floating-point snapshot with `format="dense"` for `"unquantized"` weights and
 `(int8, float32)` rotated quantized activations with `format="convrot_int8"` for both
@@ -470,7 +484,8 @@ q, k, v = linear_projections(x, [(w_q, b_q), (w_k, b_k), (w_v, b_v)])
 - Supported targets for `prepare_input` are dense floating-point 2-D `torch.Tensor`,
   `ConvRotInt8Tensor`, `ConvRotTrellisTensor`, and `MoEWeights`.
 - `prepare_input` (for 2-D linear weights) and `linear_projections` also accept `activation_fn`
-  (`None`, `"gelu_tanh"`, or `"swiglu"`) and `up_first: bool = False`, fusing
+  (`None`, `"gelu_tanh"`, or `"swiglu"`), `up_first: bool = False`, and optional SwiGLU parameters
+  `gate_bound`, `up_bound`, `gate_alpha`, and `up_bias` (all `float | None = None`), fusing
   activation, rotation, and quantization into a single preparation pass where supported.
 - `prepare_input` (for both 2-D linear weights and `MoEWeights`) and `linear_projections` also
   accept optional fused pre-norm and in-place residual-add parameters (`residual`, `norm_weight`,

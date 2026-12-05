@@ -27,7 +27,12 @@ def operations(monkeypatch):
         *,
         out=None,
         up_first=False,
+        gate_bound=None,
+        up_bound=None,
+        gate_alpha=None,
+        up_bias=None,
     ):
+        del gate_bound, up_bound, gate_alpha, up_bias
         prepared = reference.prepare_input(
             apply_activation(input, activation_fn, up_first=up_first),
             group_size,
@@ -122,14 +127,26 @@ def test_ffn_uses_fused_swiglu_operation_and_halves_projection_workspace(
     value = torch.linspace(-1, 1, 160).reshape(2, 5, 16)
     gate_up, down = _weight(64, 16), _weight(20, 32)
 
-    def project_swiglu(qdata, scale, weight, weight_scale, bias, second_projection, dtype, *, out):
+    def project_swiglu(
+        qdata,
+        scale,
+        weight,
+        weight_scale,
+        bias,
+        second_projection,
+        dtype,
+        *,
+        activation=None,
+        out,
+    ):
         second_weight, second_scale, second_bias = second_projection
         up_result = reference.linear_prepared(qdata, scale, weight, weight_scale, dtype, bias)
         gate_result = reference.linear_prepared(
             qdata, scale, second_weight, second_scale, dtype, second_bias
         )
         paired = torch.cat((gate_result, up_result), dim=-1)
-        out.copy_(apply_activation(paired, "swiglu", dtype=dtype))
+        act_fn = "swiglu" if activation is None else activation.activation_fn
+        out.copy_(apply_activation(paired, act_fn, dtype=dtype))
         return out
 
     backend.supports_prepared_swiglu = Mock(return_value=True)

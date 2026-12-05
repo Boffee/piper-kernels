@@ -8,6 +8,7 @@ from typing import Any, Literal
 
 import torch
 
+from piper_kernels._input_activations import ActivationSpec
 from piper_kernels.ops._linear._ops import PreparedInput, prepare_input
 from piper_kernels.weights._convrot.int8._quantization import quantize_weight
 from piper_kernels.weights.trellis import TrellisStorage
@@ -22,7 +23,7 @@ from .reference import (
     MoEActivation,
     _autocast_disabled,
     is_gated_activation,
-    validate_moe_activation_bounds,
+    validate_moe_activation,
 )
 
 type MoEWeightFormat = Literal["unquantized", "convrot_int8", "convrot_trellis"]
@@ -70,6 +71,8 @@ class MoEWeights:
     down_block_size: int = 0
     gate_bound: float | None = None
     up_bound: float | None = None
+    gate_alpha: float | None = None
+    up_bias: float | None = None
 
     def _weight_storage(self) -> _ops._MoEWeightStorage:
         return _ops._MoEWeightStorage(
@@ -90,6 +93,8 @@ class MoEWeights:
             down_block_size=self.down_block_size,
             gate_bound=self.gate_bound,
             up_bound=self.up_bound,
+            gate_alpha=self.gate_alpha,
+            up_bias=self.up_bias,
         )
 
     def __post_init__(self) -> None:
@@ -97,11 +102,18 @@ class MoEWeights:
             raise ValueError(
                 f"MoE logical_dtype must be float16, bfloat16, or float32, got {self.logical_dtype}"
             )
-        resolved_gate_bound, resolved_up_bound = validate_moe_activation_bounds(
-            self.activation_fn, self.gate_bound, self.up_bound
+        act = validate_moe_activation(
+            self.activation_fn,
+            up_first=self.up_first,
+            gate_bound=self.gate_bound,
+            up_bound=self.up_bound,
+            gate_alpha=self.gate_alpha,
+            up_bias=self.up_bias,
         )
-        object.__setattr__(self, "gate_bound", resolved_gate_bound)
-        object.__setattr__(self, "up_bound", resolved_up_bound)
+        object.__setattr__(self, "gate_bound", act.gate_bound)
+        object.__setattr__(self, "up_bound", act.up_bound)
+        object.__setattr__(self, "gate_alpha", act.gate_alpha)
+        object.__setattr__(self, "up_bias", act.up_bias)
         weight_format, _, _, _, _ = _ops._validate_weight_storage(self._weight_storage())
         if weight_format == "unquantized" and self.logical_dtype is not self.gate_up_qdata.dtype:
             raise ValueError(
@@ -166,6 +178,8 @@ class MoEWeights:
         down_block_size: int = 0,
         gate_bound: float | None = None,
         up_bound: float | None = None,
+        gate_alpha: float | None = None,
+        up_bias: float | None = None,
     ) -> MoEWeights:
         """Wrap existing expert-major quantized storage without copying."""
         if gate_up_scale.ndim == 3 and gate_up_scale.shape[2] == 1:
@@ -191,6 +205,8 @@ class MoEWeights:
             down_block_size=down_block_size,
             gate_bound=gate_bound,
             up_bound=up_bound,
+            gate_alpha=gate_alpha,
+            up_bias=up_bias,
         )
 
     @classmethod
@@ -203,6 +219,8 @@ class MoEWeights:
         up_first: bool = False,
         gate_bound: float | None = None,
         up_bound: float | None = None,
+        gate_alpha: float | None = None,
+        up_bias: float | None = None,
     ) -> MoEWeights:
         """Wrap existing expert-major unquantized FP16/BF16/FP32 storage without copying."""
         return cls(
@@ -216,10 +234,12 @@ class MoEWeights:
             up_first=up_first,
             gate_bound=gate_bound,
             up_bound=up_bound,
+            gate_alpha=gate_alpha,
+            up_bias=up_bias,
         )
 
     @classmethod
-    def from_hp(
+    def from_hp(  # noqa: PLR0913 - mirrors public weight config fields
         cls,
         gate_up_hp: torch.Tensor,
         down_hp: torch.Tensor,
@@ -232,12 +252,14 @@ class MoEWeights:
         bytes_per_block: int | None = None,
         gate_bound: float | None = None,
         up_bound: float | None = None,
+        gate_alpha: float | None = None,
+        up_bias: float | None = None,
     ) -> MoEWeights:
         """Pack or quantize ``[S, gate_up_out, H]`` and ``[S, H, I]`` weights into slot storage."""
         resolved_group_size = (
             (0 if weight_format == "unquantized" else 64) if group_size is None else group_size
         )
-        resolved_gate_bound, resolved_up_bound = _validate_from_hp_inputs(
+        act = _validate_from_hp_inputs(
             gate_up_hp,
             down_hp,
             weight_format=weight_format,
@@ -248,6 +270,8 @@ class MoEWeights:
             bytes_per_block=bytes_per_block,
             gate_bound=gate_bound,
             up_bound=up_bound,
+            gate_alpha=gate_alpha,
+            up_bias=up_bias,
         )
         up_src = gate_up_hp.detach()
         down_src = down_hp.detach()
@@ -262,9 +286,11 @@ class MoEWeights:
                 logical_dtype=up_src.dtype,
                 group_size=0,
                 activation_fn=activation_fn,
-                up_first=up_first,
-                gate_bound=resolved_gate_bound,
-                up_bound=resolved_up_bound,
+                up_first=act.up_first,
+                gate_bound=act.gate_bound,
+                up_bound=act.up_bound,
+                gate_alpha=act.gate_alpha,
+                up_bias=act.up_bias,
             )
         if not (bool(torch.isfinite(up_src).all()) and bool(torch.isfinite(down_src).all())):
             raise ValueError("cannot quantize non-finite MoE weights")
@@ -283,14 +309,16 @@ class MoEWeights:
             logical_dtype=up_src.dtype,
             group_size=resolved_group_size,
             activation_fn=activation_fn,
-            up_first=up_first,
-            gate_bound=resolved_gate_bound,
-            up_bound=resolved_up_bound,
+            up_first=act.up_first,
+            gate_bound=act.gate_bound,
+            up_bound=act.up_bound,
+            gate_alpha=act.gate_alpha,
+            up_bias=act.up_bias,
             **storage_kwargs,
         )
 
 
-def _validate_from_hp_inputs(
+def _validate_from_hp_inputs(  # noqa: PLR0913
     gate_up_hp: torch.Tensor,
     down_hp: torch.Tensor,
     *,
@@ -302,10 +330,17 @@ def _validate_from_hp_inputs(
     bytes_per_block: int | None,
     gate_bound: float | None,
     up_bound: float | None,
-) -> tuple[float | None, float | None]:
-    resolved_bounds = validate_moe_activation_bounds(activation_fn, gate_bound, up_bound)
-    if not isinstance(up_first, bool):
-        raise TypeError("MoE up_first must be a boolean")
+    gate_alpha: float | None,
+    up_bias: float | None,
+) -> ActivationSpec:
+    act = validate_moe_activation(
+        activation_fn,
+        up_first=up_first,
+        gate_bound=gate_bound,
+        up_bound=up_bound,
+        gate_alpha=gate_alpha,
+        up_bias=up_bias,
+    )
     if isinstance(group_size, bool) or not isinstance(group_size, int):
         raise TypeError(f"MoE group_size must be an integer, got {group_size!r}")
     if weight_format != "convrot_trellis" and (
@@ -340,7 +375,7 @@ def _validate_from_hp_inputs(
         bytes_per_block is None
     ):
         raise ValueError("specify exactly one of bits_per_weight or bytes_per_block")
-    return resolved_bounds
+    return act
 
 
 def _quantize_hp_trellis(

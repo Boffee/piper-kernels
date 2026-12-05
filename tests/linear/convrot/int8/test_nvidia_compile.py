@@ -33,6 +33,10 @@ def test_nvidia_preparation_compiles_without_a_device(architecture, static):
             "scale_ptr": "*fp32",
             "row_width": "i32",
             **({"static_scale_ptr": "*fp32"} if static else {}),
+            "gate_bound": "fp32",
+            "up_bound": "fp32",
+            "gate_alpha": "fp32",
+            "up_bias": "fp32",
         },
         constexprs={
             "block0": chunk_size,
@@ -44,6 +48,8 @@ def test_nvidia_preparation_compiles_without_a_device(architecture, static):
             "accelerator_backend": "cuda",
             "fold_norm_into_scale": False,
             "up_first": False,
+            "is_clamped": False,
+            "has_affine": False,
             **({} if static else {"static_scale_ptr": None}),
         },
     )
@@ -59,7 +65,13 @@ def test_nvidia_preparation_compiles_without_a_device(architecture, static):
 
 
 def _assert_nvidia_split_k_compiles_without_spills(
-    architecture: int, *, dtype: str, activation: str | None, static: bool
+    architecture: int,
+    *,
+    dtype: str,
+    activation: str | None,
+    static: bool,
+    is_clamped: bool = False,
+    has_affine: bool = False,
 ) -> None:
     signature = {
         "x_ptr": dtype,
@@ -71,6 +83,10 @@ def _assert_nvidia_split_k_compiles_without_spills(
         "rows": "i32",
         "row_width": "i32",
         "num_tiles": "i32",
+        "gate_bound": "fp32",
+        "up_bound": "fp32",
+        "gate_alpha": "fp32",
+        "up_bias": "fp32",
     }
     constexprs = {
         **(
@@ -84,6 +100,8 @@ def _assert_nvidia_split_k_compiles_without_spills(
         "accelerator_backend": "cuda",
         "up_first": False,
         "has_static_scale": static,
+        "is_clamped": is_clamped,
+        "has_affine": has_affine,
     }
     compiled, spill_stores = compile_with_spill_stores(
         ASTSource(kernels_weights.rotate_quantize_split_k_kernel, signature, constexprs=constexprs),
@@ -142,7 +160,12 @@ def test_nvidia_split_k_quantize_rows_compiles_without_spills(architecture):
 
 
 def _assert_nvidia_streaming_rows_compiles_without_spills(
-    architecture: int, *, dtype: str, activation: str | None
+    architecture: int,
+    *,
+    dtype: str,
+    activation: str | None,
+    is_clamped: bool = False,
+    has_affine: bool = False,
 ) -> None:
     compiled, spill_stores = compile_with_spill_stores(
         ASTSource(
@@ -153,6 +176,10 @@ def _assert_nvidia_streaming_rows_compiles_without_spills(
                 "scale_out_ptr": "*fp32",
                 "rows": "i32",
                 "row_width": "i32",
+                "gate_bound": "fp32",
+                "up_bound": "fp32",
+                "gate_alpha": "fp32",
+                "up_bias": "fp32",
             },
             constexprs={
                 "block_k": 2048,
@@ -160,6 +187,8 @@ def _assert_nvidia_streaming_rows_compiles_without_spills(
                 "activation_fn": activation,
                 "accelerator_backend": "cuda",
                 "up_first": False,
+                "is_clamped": is_clamped,
+                "has_affine": has_affine,
             },
         ),
         GPUTarget("cuda", architecture, 32),
@@ -185,7 +214,7 @@ def test_nvidia_streaming_rows_preparation_compiles_without_spills(architecture,
 
 
 def test_nvidia_wide_k_preparation_sm80_and_sm121_smoke_compile():
-    """Cover sm80 and identical-ISA sm121 target wiring without Cartesian matrices."""
+    """Cover sm80, identical-ISA sm121, and parameterized SwiGLU without Cartesian matrices."""
     for arch in (80, 121):
         _assert_nvidia_split_k_compiles_without_spills(
             arch, dtype="*bf16", activation="swiglu", static=False
@@ -193,6 +222,21 @@ def test_nvidia_wide_k_preparation_sm80_and_sm121_smoke_compile():
         _assert_nvidia_streaming_rows_compiles_without_spills(
             arch, dtype="*bf16", activation="swiglu"
         )
+    _assert_nvidia_split_k_compiles_without_spills(
+        120,
+        dtype="*bf16",
+        activation="swiglu",
+        static=False,
+        is_clamped=True,
+        has_affine=True,
+    )
+    _assert_nvidia_streaming_rows_compiles_without_spills(
+        120,
+        dtype="*bf16",
+        activation="swiglu",
+        is_clamped=True,
+        has_affine=True,
+    )
 
 
 @pytest.mark.parametrize("architecture", [80, 89, 120])
@@ -463,6 +507,8 @@ def _tma_swiglu_source(
     stages: int,
     tail_refills: int,
     divisible_stride: bool,
+    is_clamped: bool = False,
+    has_affine: bool = False,
 ):
     kernel = gluon_tma._int8_tma_swiglu_matmul_kernel
     signature = {
@@ -479,6 +525,10 @@ def _tma_swiglu_source(
         "n": "i32",
         "output_row_stride": "i32",
         "full_groups": "i32",
+        "gate_bound": "fp32",
+        "up_bound": "fp32",
+        "gate_alpha": "fp32",
+        "up_bias": "fp32",
     }
     aligned = [
         "output_ptr",
@@ -500,6 +550,8 @@ def _tma_swiglu_source(
             "group_m": 16,
             "has_bias": has_bias,
             "second_has_bias": second_has_bias,
+            "is_clamped": is_clamped,
+            "has_affine": has_affine,
         },
     )
 
@@ -553,6 +605,22 @@ def test_sm120_tma_swiglu_ragged_stride_compiles_without_spills(output):
     )
 
 
+@pytest.mark.parametrize("output", ["*fp16", "*bf16"])
+def test_sm120_tma_parameterized_swiglu_kernel_compiles_without_spills(output):
+    _assert_sm120_tma_zero_spills(
+        _tma_swiglu_source(
+            output=output,
+            has_bias=True,
+            second_has_bias=True,
+            stages=3,
+            tail_refills=1,
+            divisible_stride=True,
+            is_clamped=True,
+            has_affine=True,
+        )
+    )
+
+
 def _async_copy_swiglu_source(
     *,
     block_m: int,
@@ -563,6 +631,8 @@ def _async_copy_swiglu_source(
     whole_k_tiles: bool,
     divisible_stride: bool,
     group_m: int = 8,
+    is_clamped: bool = False,
+    has_affine: bool = False,
 ):
     kernel = gluon._int8_swiglu_matmul_kernel
     signature = {
@@ -579,6 +649,10 @@ def _async_copy_swiglu_source(
         "n": "i32",
         "k": "i32",
         "output_row_stride": "i32",
+        "gate_bound": "fp32",
+        "up_bound": "fp32",
+        "gate_alpha": "fp32",
+        "up_bias": "fp32",
     }
     aligned = ["input_ptr", "weight_ptr", "second_weight_ptr", "k"]
     if divisible_stride:
@@ -595,6 +669,8 @@ def _async_copy_swiglu_source(
             "has_bias": has_bias,
             "second_has_bias": second_has_bias,
             "whole_k_tiles": whole_k_tiles,
+            "is_clamped": is_clamped,
+            "has_affine": has_affine,
         },
     )
 
@@ -672,6 +748,25 @@ def test_async_copy_swiglu_fp16_tail_ragged_ungrouped_compiles_without_spills(
             whole_k_tiles=False,
             divisible_stride=False,
             group_m=0,
+        ),
+    )
+
+
+@pytest.mark.parametrize("architecture", [80, 86, 89, 120])
+@pytest.mark.parametrize("output", ["*fp16", "*bf16"])
+def test_async_copy_parameterized_swiglu_compiles_without_spills(architecture, output):
+    _assert_async_copy_swiglu_zero_spills(
+        architecture,
+        _async_copy_swiglu_source(
+            block_m=128,
+            stages=3,
+            output=output,
+            has_bias=True,
+            second_has_bias=True,
+            whole_k_tiles=True,
+            divisible_stride=True,
+            is_clamped=True,
+            has_affine=True,
         ),
     )
 

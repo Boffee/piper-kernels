@@ -12,7 +12,11 @@ when operands do not meet the selected Gluon kernel's alignment contract.
 import torch
 import triton
 
-from piper_kernels._input_activations import input_activation_width, validate_up_first
+from piper_kernels._input_activations import (
+    ActivationSpec,
+    input_activation_width,
+    validate_activation_spec,
+)
 from piper_kernels._residual import ResidualAdd
 from piper_kernels._triton.runtime import device_context
 from piper_kernels._triton.targets import AcceleratorTarget
@@ -46,6 +50,10 @@ def fused_rotate_quantize_input(
     activation_fn: str | None = None,
     input_scale: torch.Tensor | None = None,
     up_first: bool = False,
+    gate_bound: float | None = None,
+    up_bound: float | None = None,
+    gate_alpha: float | None = None,
+    up_bias: float | None = None,
     num_warps: int,
     target: AcceleratorTarget | None = None,
 ) -> None:
@@ -55,14 +63,21 @@ def fused_rotate_quantize_input(
     ``[gate | up]`` input (or ``[up | gate]`` when ``up_first=True``) with
     twice that width.
     """
-    validate_up_first(up_first)
+    spec = validate_activation_spec(
+        activation_fn,
+        up_first=up_first,
+        gate_bound=gate_bound,
+        up_bound=up_bound,
+        gate_alpha=gate_alpha,
+        up_bias=up_bias,
+    )
     if input.ndim != 2 or input_qdata.ndim != 2:
         raise ValueError(
             "fused preparation tensors must be 2-D, "
             f"got shapes {tuple(input.shape)} and {tuple(input_qdata.shape)}"
         )
     m, k = input_qdata.shape
-    expected_input_shape = (m, k * input_activation_width(activation_fn))
+    expected_input_shape = (m, k * input_activation_width(spec.activation_fn))
     if tuple(input.shape) != expected_input_shape:
         raise ValueError(
             f"fused preparation input must have shape {expected_input_shape}, "
@@ -86,10 +101,11 @@ def fused_rotate_quantize_input(
             block2=chunk_size if chunk_count >= 3 else 0,
             group_size=group_size,
             inverse_sqrt_group=group_size**-0.5,
-            activation_fn=activation_fn,
+            activation_fn=spec.activation_fn,
             static_scale_ptr=input_scale,
             accelerator_backend=target.backend,
-            up_first=up_first,
+            up_first=spec.up_first,
+            **spec.swiglu_kernel_kwargs(),
             num_warps=num_warps,
         )
 
@@ -256,6 +272,7 @@ def try_launch_prepared_swiglu(
     second_scale: torch.Tensor,
     second_bias: torch.Tensor | None,
     *,
+    activation_spec: ActivationSpec | None = None,
     execution_plan: LinearExecutionPlan,
     target: AcceleratorTarget,
 ) -> bool:
@@ -284,6 +301,7 @@ def try_launch_prepared_swiglu(
             second_weight,
             second_scale,
             second_bias,
+            activation_spec=activation_spec,
             execution_plan=execution_plan,
         )
     return True

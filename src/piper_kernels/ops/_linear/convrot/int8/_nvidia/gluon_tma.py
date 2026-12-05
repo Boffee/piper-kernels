@@ -26,6 +26,7 @@ import triton
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
+from piper_kernels._input_activations import ActivationSpec
 from piper_kernels._residual import ResidualAdd
 from piper_kernels._triton._nvidia_gluon_int8 import (
     _accumulate_tma,
@@ -332,7 +333,7 @@ def _int8_tma_residual_matmul_kernel(
         gl.store(output_ptr + offsets, final, mask=valid)
 
 
-@gluon.jit(do_not_specialize=["m"])
+@gluon.jit(do_not_specialize=["m", "gate_bound", "up_bound", "gate_alpha", "up_bias"])
 def _int8_tma_swiglu_matmul_kernel(
     input_descriptor,
     weight_descriptor,
@@ -347,11 +348,17 @@ def _int8_tma_swiglu_matmul_kernel(
     n,
     output_row_stride,
     full_groups,
+    gate_bound,
+    up_bound,
+    gate_alpha,
+    up_bias,
     stages: gl.constexpr,
     tail_refills: gl.constexpr,
     group_m: gl.constexpr,
     has_bias: gl.constexpr,
     second_has_bias: gl.constexpr,
+    is_clamped: gl.constexpr = False,
+    has_affine: gl.constexpr = False,
 ):
     """Project paired TMA-loaded INT8 weights and fuse 16-bit SwiGLU without spills.
 
@@ -393,12 +400,18 @@ def _int8_tma_swiglu_matmul_kernel(
         m,
         n,
         output_row_stride,
+        gate_bound,
+        up_bound,
+        gate_alpha,
+        up_bias,
         mma_layout,
         _GL_BLOCK_M,
         _GL_SWIGLU_BLOCK_N,
         _GL_NUM_WARPS,
         has_bias,
         second_has_bias,
+        is_clamped=is_clamped,
+        has_affine=has_affine,
     )
 
 
@@ -533,9 +546,11 @@ def launch_int8_swiglu_matmul(
     second_scale: torch.Tensor,
     second_bias: torch.Tensor | None,
     *,
+    activation_spec: ActivationSpec | None = None,
     execution_plan: NvidiaExecutionPlan,
 ) -> None:
     """Launch one dual-accumulator SM120 TMA GEMM with fused BF16/FP16 SwiGLU."""
+    spec = ActivationSpec(activation_fn="swiglu") if activation_spec is None else activation_spec
     m, k = input_qdata.shape
     n = weight_qdata.shape[0]
     stages, full_groups, tail_refills = _compute_k_schedule(k)
@@ -558,10 +573,16 @@ def launch_int8_swiglu_matmul(
             n,
             output.stride(0),
             full_groups,
+            spec.gate_bound_value,
+            spec.up_bound_value,
+            spec.gate_alpha_value,
+            spec.up_bias_value,
             stages,
             tail_refills,
             execution_plan.matmul_group_m,
             bias is not None,
             second_bias is not None,
+            spec.is_clamped,
+            spec.has_affine,
             num_warps=_NUM_WARPS,
         )

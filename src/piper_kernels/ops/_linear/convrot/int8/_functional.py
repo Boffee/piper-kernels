@@ -8,7 +8,7 @@ from torch._subclasses.fake_tensor import FakeTensor
 
 from piper_kernels._input_activations import (
     input_activation_width,
-    validate_up_first,
+    validate_activation_spec,
 )
 from piper_kernels.ops._linear._dispatch import (
     apply_linear_autocast,
@@ -47,7 +47,7 @@ def _validate_linear(
     )
 
 
-def linear(
+def linear(  # noqa: PLR0913
     input: torch.Tensor,  # noqa: A002
     qdata: torch.Tensor,
     scale: torch.Tensor,
@@ -58,6 +58,10 @@ def linear(
     activation_fn: str | None = None,
     input_scale: torch.Tensor | None = None,
     up_first: bool = False,
+    gate_bound: float | None = None,
+    up_bound: float | None = None,
+    gate_alpha: float | None = None,
+    up_bias: float | None = None,
 ) -> torch.Tensor:
     """Apply raw ConvRot INT8 storage to a floating-point activation.
 
@@ -68,7 +72,14 @@ def linear(
     """
     if qdata.ndim != 2:
         raise ValueError("ConvRot INT8 linear requires 2-D qdata")
-    validate_up_first(up_first)
+    act = validate_activation_spec(
+        activation_fn,
+        up_first=up_first,
+        gate_bound=gate_bound,
+        up_bound=up_bound,
+        gate_alpha=gate_alpha,
+        up_bias=up_bias,
+    )
     validate_activation_scale(input_scale, qdata.device)
     in_features = qdata.shape[1]
     bias = _validate_linear(
@@ -78,7 +89,7 @@ def linear(
         dtype,
         group_size,
         bias,
-        in_features * input_activation_width(activation_fn),
+        in_features * input_activation_width(act.activation_fn),
     )
     if input.device.type == "meta":
         return input.new_empty((*input.shape[:-1], qdata.shape[0]))
@@ -94,9 +105,13 @@ def linear(
             scale,
             bias,
             group_size,
-            activation_fn,
+            act.activation_fn,
             input_scale,
-            up_first,
+            act.up_first,
+            act.gate_bound,
+            act.up_bound,
+            act.gate_alpha,
+            act.up_bias,
         )
     backend = _backend.require_linear_backend(input)
     if is_compiling:
@@ -106,9 +121,13 @@ def linear(
             scale,
             bias,
             group_size,
-            activation_fn,
+            act.activation_fn,
             input_scale,
-            up_first,
+            act.up_first,
+            act.gate_bound,
+            act.up_bound,
+            act.gate_alpha,
+            act.up_bias,
         )
     return backend.linear(
         input,
@@ -116,9 +135,13 @@ def linear(
         scale,
         bias,
         group_size,
-        activation_fn,
+        act.activation_fn,
         input_scale,
-        up_first=up_first,
+        up_first=act.up_first,
+        gate_bound=act.gate_bound,
+        up_bound=act.up_bound,
+        gate_alpha=act.gate_alpha,
+        up_bias=act.up_bias,
     )
 
 

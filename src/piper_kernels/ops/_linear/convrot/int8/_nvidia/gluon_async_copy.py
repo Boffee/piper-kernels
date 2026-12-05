@@ -24,6 +24,7 @@ import triton
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
+from piper_kernels._input_activations import ActivationSpec
 from piper_kernels._triton._nvidia_gluon_int8 import (
     _accumulate,
     _accumulate_pair,
@@ -223,6 +224,10 @@ def _store_swiglu_epilogue(
     m,
     n,
     output_row_stride,
+    gate_bound,
+    up_bound,
+    gate_alpha,
+    up_bias,
     mma_layout: gl.constexpr,
     block_m: gl.constexpr,
     block_n: gl.constexpr,
@@ -230,6 +235,8 @@ def _store_swiglu_epilogue(
     has_bias: gl.constexpr,
     second_has_bias: gl.constexpr,
     chunk_m: gl.constexpr = _GL_SWIGLU_CHUNK_M,
+    is_clamped: gl.constexpr = False,
+    has_affine: gl.constexpr = False,
 ):
     """Stage 16-bit up/gate projections in SMEM and store fused SwiGLU in row chunks."""
     offsets_m = pid_m * block_m + gl.arange(0, block_m, gl.SliceLayout(1, mma_layout))
@@ -279,9 +286,16 @@ def _store_swiglu_epilogue(
     for chunk_row in gl.static_range(0, block_m, chunk_m):
         up_chunk = up_shared.slice(chunk_row, chunk_m, dim=0).load(chunk_layout).to(gl.float32)
         gate_chunk = gate_shared.slice(chunk_row, chunk_m, dim=0).load(chunk_layout).to(gl.float32)
-        activated = (up_chunk * (gate_chunk / (1.0 + gl.exp(-gate_chunk)))).to(
-            output_ptr.dtype.element_ty
-        )
+        if is_clamped:
+            gate_chunk = gl.minimum(gate_chunk, gate_bound)
+            up_chunk = gl.maximum(gl.minimum(up_chunk, up_bound), -up_bound)
+        if has_affine:
+            activated_fp32 = (up_chunk + up_bias) * (
+                gate_chunk / (1.0 + gl.exp(-(gate_alpha * gate_chunk)))
+            )
+        else:
+            activated_fp32 = up_chunk * (gate_chunk / (1.0 + gl.exp(-gate_chunk)))
+        activated = activated_fp32.to(output_ptr.dtype.element_ty)
         rows = pid_m * block_m + chunk_row + gl.arange(0, chunk_m, gl.SliceLayout(1, chunk_layout))
         output_pointers = (
             output_ptr + rows.to(gl.int64)[:, None] * output_row_stride + columns[None, :]
@@ -411,7 +425,7 @@ def _int8_matmul_kernel(
     )
 
 
-@gluon.jit(do_not_specialize=["m"])
+@gluon.jit(do_not_specialize=["m", "gate_bound", "up_bound", "gate_alpha", "up_bias"])
 def _int8_swiglu_matmul_kernel(
     input_ptr,
     weight_ptr,
@@ -426,6 +440,10 @@ def _int8_swiglu_matmul_kernel(
     n,
     k,
     output_row_stride,
+    gate_bound,
+    up_bound,
+    gate_alpha,
+    up_bias,
     block_m: gl.constexpr,
     block_k: gl.constexpr,
     stages: gl.constexpr,
@@ -433,6 +451,8 @@ def _int8_swiglu_matmul_kernel(
     has_bias: gl.constexpr,
     second_has_bias: gl.constexpr,
     whole_k_tiles: gl.constexpr,
+    is_clamped: gl.constexpr = False,
+    has_affine: gl.constexpr = False,
 ):
     """Project paired async-copy INT8 weights and fuse 16-bit SwiGLU without spills.
 
@@ -523,12 +543,18 @@ def _int8_swiglu_matmul_kernel(
         m,
         n,
         output_row_stride,
+        gate_bound,
+        up_bound,
+        gate_alpha,
+        up_bias,
         mma_layout,
         block_m,
         _GL_SWIGLU_BLOCK_N,
         num_warps,
         has_bias,
         second_has_bias,
+        is_clamped=is_clamped,
+        has_affine=has_affine,
     )
 
 
@@ -593,10 +619,12 @@ def launch_int8_swiglu_matmul(
     second_scale: torch.Tensor,
     second_bias: torch.Tensor | None,
     *,
+    activation_spec: ActivationSpec | None = None,
     execution_plan: NvidiaExecutionPlan,
 ) -> None:
     """Launch one dual-accumulator async-copy Gluon GEMM with fused 16-bit SwiGLU."""
     plan = execution_plan
+    spec = ActivationSpec(activation_fn="swiglu") if activation_spec is None else activation_spec
     m, k = input_qdata.shape
     n = weight_qdata.shape[0]
     block_m, block_k = plan.matmul_block_m, plan.matmul_block_k
@@ -616,6 +644,10 @@ def launch_int8_swiglu_matmul(
             n,
             k,
             output.stride(0),
+            spec.gate_bound_value,
+            spec.up_bound_value,
+            spec.gate_alpha_value,
+            spec.up_bias_value,
             block_m,
             block_k,
             plan.matmul_num_stages,
@@ -623,5 +655,7 @@ def launch_int8_swiglu_matmul(
             bias is not None,
             second_bias is not None,
             k % block_k == 0,
+            spec.is_clamped,
+            spec.has_affine,
             num_warps=_SWIGLU_NUM_WARPS,
         )
