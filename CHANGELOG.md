@@ -5,6 +5,47 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ## [Unreleased]
 
+## [0.10.0rc2] - 2026-12-05
+
+Second release candidate for `0.10.0` simplifying the quantized weight storage boundary onto
+`from_storage` + `variable_storage_slots`, adding fused `moe_router`, attention/linear gating,
+sparse GQA, and NVIDIA Trellis KV / RDNA4 MoE & GDN performance improvements.
+
+### Added
+
+- `piper_kernels.ops`: added fused `moe_router` operator (#516).
+- `piper_kernels.weights`: added immutable `QuantizedWeight.variable_storage_slots`
+  (`(("bitstreams", "slot_offsets"),)` on `ConvRotTrellisTensor`, `()` on `ConvRotInt8Tensor`) and
+  `WeightMetadataSpec.variable_storage_slots` so offload pools can manage variable-byte arenas
+  with live mutable `slot_offsets` through `from_storage` (#515).
+- `piper_kernels.ops`, `piper_kernels.attention`: added optional `attn_gate` output gating in
+  `projected_attention` (#505), fused optional `input_gate` into `prepare_input` and
+  `linear_projections` (#507), and added GQA support to fused sparse `projected_attention` and
+  `sparse_piper_coarse_residual` (#511).
+
+### Changed
+
+- `piper_kernels.weights`: converted `QuantizedWeight` slot/attribute `ClassVar` declarations
+  (`tensor_data_names`, `tensor_attribute_names`, `optional_tensor_data_names`,
+  `optional_tensor_attribute_names`) to immutable `tuple[str, ...]` (#515).
+- `piper_kernels.ops`: optimized MoE prefill bucketing, workspace-byte chunking, and RDNA4
+  adaptive M-tiles (#508, #514), and added RDNA4 GDN schedules (#510).
+- `piper_kernels.attention`: optimized NVIDIA Trellis KV prefill and decode with `ldmatrix.x4` /
+  64-tok PV / staggered KV prefetch (#502), SM12x warp-specialized ping-pong MODE 1 prefill
+  (#509), unified K2..K6 lane-local decode + `STS.128` + SM12x WS prefetch (#512), fused Viterbi
+  forward and paged traceback with shared codebook (#513), and non-Split-D `BLOCK_M=128` hybrid-Q
+  `D=256` prefill (#517).
+
+### Fixed
+
+- `piper_kernels.ops`: fixed `causal_conv1d` prefill launch grid (#510).
+
+### Removed
+
+- `piper_kernels.weights`: **Breaking:** removed `QuantizedWeight.from_slab` (superseded by
+  zero-copy `from_storage` + `variable_storage_slots`) and unused `trellis_row_shard_byte_range`
+  and `ByteRange` exports (superseded by `weight.row_slice_plan`) (#515).
+
 ## [0.10.0rc1] - 2026-12-05
 
 First release candidate for `0.10.0` unifying stacked 3-D MoE weights under `QuantizedWeight`,
@@ -2313,7 +2354,8 @@ RDNA4.
 - Initial ConvRot INT8 tensor, reference implementation, Triton backend, and in-place
   low-rank update support.
 
-[Unreleased]: https://github.com/Boffee/piper-kernels/compare/v0.10.0rc1...HEAD
+[Unreleased]: https://github.com/Boffee/piper-kernels/compare/v0.10.0rc2...HEAD
+[0.10.0rc2]: https://github.com/Boffee/piper-kernels/compare/v0.10.0rc1...v0.10.0rc2
 [0.10.0rc1]: https://github.com/Boffee/piper-kernels/compare/v0.9.0...v0.10.0rc1
 [0.9.0]: https://github.com/Boffee/piper-kernels/compare/v0.9.0rc6...v0.9.0
 [0.9.0rc6]: https://github.com/Boffee/piper-kernels/compare/v0.9.0rc5...v0.9.0rc6
