@@ -33,6 +33,7 @@ _REGISTERED_CUSTOM_OPS = frozenset(
         "piper_kernels::convrot_int8_ffn_update_",
         "piper_kernels::convrot_int8_linear",
         "piper_kernels::convrot_int8_linear_prepared",
+        "piper_kernels::convrot_int8_linear_projections",
         "piper_kernels::convrot_int8_piper_project_key",
         "piper_kernels::convrot_int8_piper_project_value",
         "piper_kernels::convrot_int8_piper_projected_query_attention_output",

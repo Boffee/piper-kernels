@@ -17,7 +17,10 @@ from collections.abc import Sequence
 import torch
 
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.ops._linear._dispatch import empty_linear_output
+from piper_kernels.ops._linear._dispatch import (
+    empty_linear_output,
+    group_multi_projection_chunks,
+)
 from piper_kernels.ops._linear._splitk import device_sm_count
 from piper_kernels.ops._linear.convrot.int8 import _backend as convrot_int8_backend
 from piper_kernels.weights.trellis._triton import decode_variable_rows_int8_out
@@ -666,31 +669,6 @@ def _try_launch_fused_multi_w8a8(
     )
 
 
-def _group_trellis_multi_chunks(
-    block_scales: Sequence[torch.Tensor],
-    biases: Sequence[torch.Tensor | None],
-) -> list[list[int]]:
-    """Partition non-empty projections into chunks of <=4 with matching bias dtype."""
-    chunks: list[list[int]] = []
-    cur: list[int] = []
-    cur_bias_dtype: torch.dtype | None = None
-    for idx, (bsc, b) in enumerate(zip(block_scales, biases, strict=True)):
-        if bsc.shape[0] == 0:
-            continue
-        b_dt = None if b is None else b.dtype
-        conflict = cur_bias_dtype is not None and b_dt is not None and b_dt is not cur_bias_dtype
-        if len(cur) >= MAX_MULTI_GEMV_PROJS or conflict:
-            chunks.append(cur)
-            cur = []
-            cur_bias_dtype = None
-        cur.append(idx)
-        if b_dt is not None:
-            cur_bias_dtype = b_dt
-    if cur:
-        chunks.append(cur)
-    return chunks
-
-
 def linear_prepared_multi(
     input_qdata: torch.Tensor,
     input_scale: torch.Tensor,
@@ -732,7 +710,9 @@ def linear_prepared_multi(
     q_2d = input_qdata.reshape(rows, in_features).contiguous()
     s_1d = input_scale.reshape(rows).contiguous()
 
-    for chunk in _group_trellis_multi_chunks(block_scales, biases):
+    for chunk in group_multi_projection_chunks(
+        block_scales, biases, max_projs=MAX_MULTI_GEMV_PROJS
+    ):
         launched = False
         if len(chunk) >= 2 and in_features > 0:
             chunk_outs = [

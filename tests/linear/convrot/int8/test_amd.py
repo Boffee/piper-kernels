@@ -441,7 +441,9 @@ def test_amd_compiled_shared_preparation(monkeypatch):
     launched.clear()
     actual = call(value)
     assert capture.targets.count(torch.ops.piper_kernels.convrot_int8_prepare_input.default) == 1
-    assert capture.targets.count(torch.ops.piper_kernels.convrot_int8_linear_prepared.default) == 2
+    assert (
+        capture.targets.count(torch.ops.piper_kernels.convrot_int8_linear_projections.default) == 1
+    )
     assert any("quantize" in name for name in launched)
     for result, reference_result in zip(actual, expected, strict=True):
         torch.testing.assert_close(result, reference_result, rtol=0, atol=0)

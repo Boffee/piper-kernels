@@ -9,7 +9,36 @@ from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.fx.experimental.symbolic_shapes import ShapeEnv
 
 from piper_kernels.ops import linear_prepared, linear_projections, prepare_input, rms_norm
-from piper_kernels.weights import ConvRotTrellisTensor
+from piper_kernels.weights import ConvRotInt8Tensor, ConvRotTrellisTensor
+
+
+def _make_convrot_int8(
+    out_features: int,
+    in_features: int,
+    *,
+    group_size: int = 256,
+    dtype: torch.dtype = torch.bfloat16,
+    device: torch.device | str = "cuda",
+    act_scale: torch.Tensor | None = None,
+    seed: int = 42,
+) -> ConvRotInt8Tensor:
+    if str(device) == "meta":
+        qdata = torch.empty((out_features, in_features), dtype=torch.int8, device="meta")
+        scale = torch.empty((out_features,), dtype=torch.float32, device="meta")
+    else:
+        g = torch.Generator(device="cpu").manual_seed(seed)
+        qdata = torch.randint(-127, 128, (out_features, in_features), generator=g, dtype=torch.int8)
+        qdata = qdata.to(device)
+        scale = (torch.rand((out_features,), generator=g, dtype=torch.float32) * 0.02 + 0.005).to(
+            device
+        )
+    return ConvRotInt8Tensor.from_quantized(
+        qdata,
+        scale,
+        group_size=group_size,
+        logical_dtype=dtype,
+        act_per_tensor_scale=act_scale,
+    )
 
 
 def _make_var_trellis(
@@ -76,6 +105,14 @@ def _make_var_trellis(
 
 def test_meta_and_faketensor_multi_projection_contracts() -> None:
     x_meta = torch.empty((2, 3, 256), dtype=torch.bfloat16, device="meta")
+    ws_int8 = [_make_convrot_int8(n, 256, device="meta") for n in (128, 64, 32, 16, 48)]
+    outs_i8 = linear_projections(x_meta, ws_int8)
+    assert len(outs_i8) == 5
+    for out, n in zip(outs_i8, (128, 64, 32, 16, 48), strict=True):
+        assert out.device.type == "meta"
+        assert out.dtype is torch.bfloat16
+        assert out.shape == (2, 3, n)
+
     ws_trellis = [_make_var_trellis(n, 256, device="meta") for n in (128, 64, 32, 16, 48)]
     outs_t = linear_projections(x_meta, ws_trellis)
     assert len(outs_t) == 5
@@ -107,6 +144,20 @@ def test_meta_and_faketensor_multi_projection_contracts() -> None:
         assert outs_fake[0].shape == (sym_m, 64)
         assert outs_fake[1].shape == (sym_m, 32)
 
+        q_fake = torch.empty((sym_m, 256), dtype=torch.int8, device="cuda")
+        s_fake = torch.empty((sym_m,), dtype=torch.float32, device="cuda")
+        wq0 = torch.empty((64, 256), dtype=torch.int8, device="cuda")
+        wq1 = torch.empty((32, 256), dtype=torch.int8, device="cuda")
+        ws0 = torch.empty((64,), dtype=torch.float32, device="cuda")
+        ws1 = torch.empty((32,), dtype=torch.float32, device="cuda")
+        outs_i8_fake = torch.ops.piper_kernels.convrot_int8_linear_projections.default(
+            q_fake, s_fake, [wq0, wq1], [ws0, ws1], [None, None], torch.bfloat16
+        )
+        assert len(outs_i8_fake) == 2
+        assert outs_i8_fake[0].shape == (sym_m, 64)
+        assert outs_i8_fake[1].shape == (sym_m, 32)
+        assert outs_i8_fake[0].dtype is torch.bfloat16
+
 
 def test_custom_op_cpu_and_validation_errors() -> None:
     x_cpu = torch.randn(4, 64, dtype=torch.bfloat16)
@@ -126,10 +177,96 @@ def test_custom_op_cpu_and_validation_errors() -> None:
             torch.empty((4, 64), dtype=torch.bfloat16, device="meta"), [], []
         )
 
+    wi0 = _make_convrot_int8(32, 256, device="meta")
+    wi1 = _make_convrot_int8(16, 256, device="meta")
+    with pytest.raises(RuntimeError, match="autograd"):
+        linear_projections(x_grad, [wi0, wi1])
+
+    with pytest.raises(ValueError, match="non-empty"):
+        torch.ops.piper_kernels.convrot_int8_linear_projections.default(
+            torch.empty((4, 64), dtype=torch.int8, device="meta"),
+            torch.empty((4,), dtype=torch.float32, device="meta"),
+            [],
+            [],
+            [],
+            torch.bfloat16,
+        )
+
     # Public linear_projections on CPU still works for floating-point weights.
     cpu_outs = linear_projections(x_cpu, [w0, w1])
     torch.testing.assert_close(cpu_outs[0], F.linear(x_cpu, w0))
     torch.testing.assert_close(cpu_outs[1], F.linear(x_cpu, w1))
+
+
+# ---------------------------------------------------------------------------
+# GPU ConvRot INT8 multi-projection parity (bit-exact vs linear_prepared)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA or ROCm GPU")
+@pytest.mark.parametrize(
+    "m", [0, 1, 2, 4, 8, 16, 32], ids=["m0", "m1", "m2", "m4", "m8", "m16", "m32"]
+)
+@pytest.mark.parametrize(
+    "dims",
+    [
+        pytest.param((512, 256), id="p2-unequal"),
+        pytest.param((512, 128, 64), id="p3-qkv"),
+        pytest.param((256, 128, 77, 33), id="p4-unaligned-n"),
+        pytest.param((128, 64, 96, 32, 48), id="p5-chunked-4+1"),
+        pytest.param((64, 32, 48, 16, 80, 24), id="p6-chunked-4+2"),
+    ],
+)
+def test_gpu_convrot_int8_multi_projection_bit_exact(m: int, dims: tuple[int, ...]) -> None:
+    device = torch.device("cuda")
+    in_features = 512
+    ws = [
+        _make_convrot_int8(n, in_features, group_size=256, seed=100 + i) for i, n in enumerate(dims)
+    ]
+    x = torch.randn((m, in_features), dtype=torch.bfloat16, device=device)
+    nw = torch.ones((in_features,), dtype=torch.bfloat16, device=device)
+
+    actual = linear_projections(x, ws, norm_weight=nw, norm_eps=1e-6)
+    prepared = prepare_input(x, ws[0], norm_weight=nw, norm_eps=1e-6)
+    expected = tuple(linear_prepared(prepared, w) for w in ws)
+
+    assert len(actual) == len(dims)
+    for out, ref in zip(actual, expected, strict=True):
+        assert out.shape == ref.shape
+        assert out.dtype is ref.dtype
+        assert out.is_contiguous()
+        assert torch.equal(out, ref)
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA or ROCm GPU")
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+@pytest.mark.parametrize("m", [1, 2, 4], ids=["m1", "m2", "m4"])
+def test_gpu_convrot_int8_dtypes_mixed_biases_and_static_scale(dtype: torch.dtype, m: int) -> None:
+    device = torch.device("cuda")
+    in_features = 512
+    act_scale = torch.tensor(0.05, dtype=torch.float32, device=device)
+    ws = [
+        _make_convrot_int8(n, in_features, dtype=dtype, act_scale=act_scale, seed=200 + i)
+        for i, n in enumerate((256, 128, 64, 96))
+    ]
+    b0 = torch.randn((256,), dtype=dtype, device=device) * 0.1
+    b2 = torch.randn((64,), dtype=torch.float32, device=device) * 0.1
+    b3 = torch.randn((96,), dtype=dtype, device=device) * 0.1
+    specs = [(ws[0], b0), ws[1], (ws[2], b2), (ws[3], b3)]
+
+    x = torch.randn((m, in_features), dtype=dtype, device=device)
+    actual = linear_projections(x, specs)
+    prepared = prepare_input(x, ws[0])
+    expected = (
+        linear_prepared(prepared, ws[0], b0),
+        linear_prepared(prepared, ws[1]),
+        linear_prepared(prepared, ws[2], b2),
+        linear_prepared(prepared, ws[3], b3),
+    )
+    for out, ref in zip(actual, expected, strict=True):
+        assert torch.equal(out, ref)
 
 
 # ---------------------------------------------------------------------------
@@ -258,7 +395,9 @@ def test_gpu_mixed_formats_views_duplicate_weights_and_autograd() -> None:
     device = torch.device("cuda")
     in_features = 512
 
-    # Interleaved Trellis + floating-point siblings preserve exact output order.
+    # Interleaved ConvRotInt8 + Trellis + floating-point siblings preserve exact output order.
+    wi0 = _make_convrot_int8(192, in_features, seed=3)
+    wi1 = _make_convrot_int8(64, in_features, seed=4)
     wt0 = _make_var_trellis(256, in_features, seed=1)
     wt1 = _make_var_trellis(128, in_features, seed=2)
     wf0 = torch.randn((32, in_features), dtype=torch.bfloat16, device=device) * 0.05
@@ -266,16 +405,18 @@ def test_gpu_mixed_formats_views_duplicate_weights_and_autograd() -> None:
     nw = torch.ones((in_features,), dtype=torch.bfloat16, device=device)
 
     x = torch.randn((2, in_features), dtype=torch.bfloat16, device=device)
-    outs = linear_projections(x, [wt0, wf0, wt1, wf1], norm_weight=nw, norm_eps=1e-6)
-    assert [o.shape for o in outs] == [(2, 256), (2, 32), (2, 128), (2, 32)]
+    outs = linear_projections(x, [wt0, wi0, wf0, wt1, wi1, wf1], norm_weight=nw, norm_eps=1e-6)
+    assert [o.shape for o in outs] == [(2, 256), (2, 192), (2, 32), (2, 128), (2, 64), (2, 32)]
 
     # Mixed preparation formats apply rms_norm once up front before per-format prepare_input.
     x_norm = rms_norm(x, nw, eps=1e-6)
     p_t = prepare_input(x_norm, wt0)
     assert torch.equal(outs[0], linear_prepared(p_t, wt0))
-    assert torch.equal(outs[2], linear_prepared(p_t, wt1))
-    torch.testing.assert_close(outs[1], F.linear(x_norm, wf0), atol=2e-2, rtol=2e-2)
-    torch.testing.assert_close(outs[3], F.linear(x_norm, wf1), atol=2e-2, rtol=2e-2)
+    assert torch.equal(outs[1], linear_prepared(p_t, wi0))
+    assert torch.equal(outs[3], linear_prepared(p_t, wt1))
+    assert torch.equal(outs[4], linear_prepared(p_t, wi1))
+    torch.testing.assert_close(outs[2], F.linear(x_norm, wf0), atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(outs[5], F.linear(x_norm, wf1), atol=2e-2, rtol=2e-2)
 
     # Duplicate weight aliasing, 1-D input, and lazy neg view on floating-point siblings.
     x_1d = torch.randn((in_features,), dtype=torch.bfloat16, device=device)
@@ -305,6 +446,8 @@ def test_gpu_mixed_formats_views_duplicate_weights_and_autograd() -> None:
 def test_gpu_opcheck_both_custom_ops() -> None:
     device = torch.device("cuda")
     in_features = 512
+    wi0 = _make_convrot_int8(128, in_features, seed=13)
+    wi1 = _make_convrot_int8(64, in_features, seed=14)
     wt0 = _make_var_trellis(128, in_features, seed=11)
     wt1 = _make_var_trellis(64, in_features, seed=12)
     bt0 = torch.randn((128,), dtype=torch.bfloat16, device=device) * 0.1
@@ -312,13 +455,25 @@ def test_gpu_opcheck_both_custom_ops() -> None:
     wf1 = torch.randn((32, in_features), dtype=torch.bfloat16, device=device) * 0.05
     bf1 = torch.randn((32,), dtype=torch.bfloat16, device=device) * 0.1
 
+    int8_op = torch.ops.piper_kernels.convrot_int8_linear_projections.default
     trellis_op = torch.ops.piper_kernels.convrot_trellis_linear_projections.default
     float_op = torch.ops.piper_kernels.linear_projections.default
 
-    for m in (4, 16):
+    for m in (1, 4, 32):
         x = torch.randn((m, in_features), dtype=torch.bfloat16, device=device)
         p = prepare_input(x, wt0)
         assert p.scale is not None
+        torch.library.opcheck(
+            int8_op,
+            (
+                p.data,
+                p.scale,
+                [wi0.qdata, wi1.qdata],
+                [wi0.scale, wi1.scale],
+                [bt0, None],
+                torch.bfloat16,
+            ),
+        )
         torch.library.opcheck(
             trellis_op,
             (
@@ -341,6 +496,8 @@ def test_gpu_opcheck_both_custom_ops() -> None:
 def test_gpu_torch_compile_fullgraph_dynamic() -> None:
     device = torch.device("cuda")
     in_features = 512
+    wi0 = _make_convrot_int8(192, in_features, seed=23)
+    wi1 = _make_convrot_int8(64, in_features, seed=24)
     wt0 = _make_var_trellis(256, in_features, seed=21)
     wt1 = _make_var_trellis(128, in_features, seed=22)
     wf0 = torch.randn((32, in_features), dtype=torch.bfloat16, device=device) * 0.05
@@ -355,30 +512,35 @@ def test_gpu_torch_compile_fullgraph_dynamic() -> None:
         return gm.forward
 
     def fn(x: torch.Tensor) -> tuple[torch.Tensor, ...]:
-        return linear_projections(x, [wt0, wt1, wf0, wf1])
+        return linear_projections(x, [wi0, wi1, wt0, wt1, wf0, wf1])
 
     compiled_inspect = torch.compile(fn, fullgraph=True, dynamic=True, backend=inspect_backend)
     _ = compiled_inspect(torch.randn((2, in_features), dtype=torch.bfloat16, device=device))
+    assert torch.ops.piper_kernels.convrot_int8_linear_projections.default in captured_targets
     assert torch.ops.piper_kernels.convrot_trellis_linear_projections.default in captured_targets
     assert torch.ops.piper_kernels.linear_projections.default in captured_targets
 
     compiled = torch.compile(fn, fullgraph=True, dynamic=True)
-    for m in (1, 4, 16, 32):
+    for m in (1, 2, 4, 16, 32):
         x = torch.randn((m, in_features), dtype=torch.bfloat16, device=device)
-        o0, o1, o2, o3 = compiled(x)
+        oi0, oi1, ot0, ot1, of0, of1 = compiled(x)
         p_t = prepare_input(x, wt0)
-        assert torch.equal(o0, linear_prepared(p_t, wt0))
-        assert torch.equal(o1, linear_prepared(p_t, wt1))
-        torch.testing.assert_close(o2, F.linear(x, wf0), atol=2e-2, rtol=2e-2)
-        torch.testing.assert_close(o3, F.linear(x, wf1), atol=2e-2, rtol=2e-2)
+        assert torch.equal(oi0, linear_prepared(p_t, wi0))
+        assert torch.equal(oi1, linear_prepared(p_t, wi1))
+        assert torch.equal(ot0, linear_prepared(p_t, wt0))
+        assert torch.equal(ot1, linear_prepared(p_t, wt1))
+        torch.testing.assert_close(of0, F.linear(x, wf0), atol=2e-2, rtol=2e-2)
+        torch.testing.assert_close(of1, F.linear(x, wf1), atol=2e-2, rtol=2e-2)
 
 
 @pytest.mark.gpu
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA or ROCm GPU")
-@pytest.mark.parametrize("m", [1, 4], ids=["graph-m1", "graph-m4"])
+@pytest.mark.parametrize("m", [1, 2, 4], ids=["graph-m1", "graph-m2", "graph-m4"])
 def test_gpu_cuda_graph_capture_and_replay(m: int) -> None:
     device = torch.device("cuda")
     in_features = 512
+    wi0 = _make_convrot_int8(192, in_features, seed=33)
+    wi1 = _make_convrot_int8(64, in_features, seed=34)
     wt0 = _make_var_trellis(256, in_features, seed=31)
     wt1 = _make_var_trellis(128, in_features, seed=32)
     wf0 = torch.randn((32, in_features), dtype=torch.bfloat16, device=device) * 0.05
@@ -386,13 +548,13 @@ def test_gpu_cuda_graph_capture_and_replay(m: int) -> None:
     nw = torch.ones((in_features,), dtype=torch.bfloat16, device=device)
 
     x_buf = torch.randn((m, in_features), dtype=torch.bfloat16, device=device)
-    _ = linear_projections(x_buf, [wt0, wt1, wf0, wf1], norm_weight=nw, norm_eps=1e-6)
+    _ = linear_projections(x_buf, [wi0, wi1, wt0, wt1, wf0, wf1], norm_weight=nw, norm_eps=1e-6)
     torch.cuda.synchronize()
 
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        o0, o1, o2, o3 = linear_projections(
-            x_buf, [wt0, wt1, wf0, wf1], norm_weight=nw, norm_eps=1e-6
+        oi0, oi1, ot0, ot1, of0, of1 = linear_projections(
+            x_buf, [wi0, wi1, wt0, wt1, wf0, wf1], norm_weight=nw, norm_eps=1e-6
         )
     torch.cuda.synchronize()
 
@@ -403,7 +565,9 @@ def test_gpu_cuda_graph_capture_and_replay(m: int) -> None:
 
     x_norm = rms_norm(x_new, nw, eps=1e-6)
     p_t = prepare_input(x_norm, wt0)
-    assert torch.equal(o0, linear_prepared(p_t, wt0))
-    assert torch.equal(o1, linear_prepared(p_t, wt1))
-    torch.testing.assert_close(o2, F.linear(x_norm, wf0), atol=2e-2, rtol=2e-2)
-    torch.testing.assert_close(o3, F.linear(x_norm, wf1), atol=2e-2, rtol=2e-2)
+    assert torch.equal(oi0, linear_prepared(p_t, wi0))
+    assert torch.equal(oi1, linear_prepared(p_t, wi1))
+    assert torch.equal(ot0, linear_prepared(p_t, wt0))
+    assert torch.equal(ot1, linear_prepared(p_t, wt1))
+    torch.testing.assert_close(of0, F.linear(x_norm, wf0), atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(of1, F.linear(x_norm, wf1), atol=2e-2, rtol=2e-2)
