@@ -530,7 +530,7 @@ def _assert_zero_spills(
     "target",
     [
         *[GPUTarget("cuda", arch, 32) for arch in (80, 120)],
-        pytest.param(GPUTarget("hip", "gfx1201", 32), marks=_HIP),
+        *[pytest.param(GPUTarget("hip", arch, 32), marks=_HIP) for arch in ("gfx1200", "gfx1201")],
     ],
     ids=lambda t: f"{t.backend}-{t.arch}",
 )
@@ -584,21 +584,22 @@ def test_causal_conv1d_kernels_compile_zero_spills(target: GPUTarget) -> None:
         target,
         num_warps=4,
     )
-    _assert_zero_spills(
-        causal_conv1d_prefill_kernel,
-        common_sig,
-        {
-            "has_bias": True,
-            "apply_silu": True,
-            "has_state": True,
-            "has_state_indices": True,
-            "has_pending": True,
-            "block_t": 16,
-            "block_c": 64,
-        },
-        target,
-        num_warps=4,
-    )
+    for prefill_block_c in (64, 128):
+        _assert_zero_spills(
+            causal_conv1d_prefill_kernel,
+            common_sig,
+            {
+                "has_bias": True,
+                "apply_silu": True,
+                "has_state": True,
+                "has_state_indices": True,
+                "has_pending": True,
+                "block_t": 16,
+                "block_c": prefill_block_c,
+            },
+            target,
+            num_warps=4,
+        )
     excluded = {
         "w_ptr",
         "bias_ptr",

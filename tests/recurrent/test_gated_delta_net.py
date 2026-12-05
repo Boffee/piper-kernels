@@ -955,10 +955,12 @@ def _assert_zero_spills(
     target: GPUTarget,
     num_warps: int,
     num_stages: int | None = None,
+    lds_only_fences: bool = False,
 ) -> None:
-    options: dict[str, int] = {"num_warps": num_warps}
+    options: dict[str, object] = {"num_warps": num_warps}
     if num_stages is not None:
         options["num_stages"] = num_stages
+    options.update(triton_gdn.lds_only_fence_options(lds_only_fences))
     if target.backend == "hip":
         compiled = triton.compile(source, target=target, options=options)
         assert compiled.asm["hsaco"]
@@ -969,15 +971,18 @@ def _assert_zero_spills(
         assert int(vgpr_spills.group(1)) == 0
         assert priv_size is not None
         assert int(priv_size.group(1)) == 0
+        if lds_only_fences and torch.version.hip is not None:
+            assert re.search(r"\bglobal_inv\b", amdgcn) is None
         return
     compiled, spills = compile_with_spill_stores(source, target=target, options=options)
     assert compiled.asm["ptx"]
     assert spills == 0
 
 
-def _gdn_zero_spill_specs(target: GPUTarget) -> list[tuple[ASTSource, int, int | None]]:
+def _gdn_zero_spill_specs(
+    target: GPUTarget,
+) -> list[tuple[ASTSource, int, int | None, bool]]:
     accel = AcceleratorTarget.from_compiler_target(target)
-    rec_bv, rec_nw = triton_gdn._select_recurrent_schedule(accel, 128)
     sched_bf16 = triton_gdn._select_chunk_schedule(
         accel, dtype=torch.bfloat16, block_k=128, d_v=128
     )
@@ -1256,8 +1261,10 @@ def _gdn_zero_spill_specs(target: GPUTarget) -> list[tuple[ASTSource, int, int |
             "i64",
         ),
     }
-    return [
-        (
+
+    def _rec_spec(block_k: int) -> tuple[ASTSource, int, int | None, bool]:
+        rec = triton_gdn._select_recurrent_schedule(accel, block_k)
+        return (
             ASTSource(
                 triton_gdn.gdn_recurrent_kernel,
                 rec_sig,
@@ -1268,13 +1275,62 @@ def _gdn_zero_spill_specs(target: GPUTarget) -> list[tuple[ASTSource, int, int |
                     "has_state_indices": True,
                     "has_pending": True,
                     "commit_x": True,
-                    "block_k": 128,
-                    "block_v": rec_bv,
+                    "block_k": block_k,
+                    "block_v": rec.block_v,
                 },
             ),
-            rec_nw,
+            rec.num_warps,
             None,
-        ),
+            rec.lds_only_fences,
+        )
+
+    def _scan_spec(
+        sched: triton_gdn.GdnChunkSchedule, slice_k: int
+    ) -> tuple[ASTSource, int, int | None, bool]:
+        return (
+            ASTSource(
+                triton_gdn.gdn_chunk_state_scan_kernel,
+                scan_sig,
+                constexprs={
+                    "has_g": True,
+                    "has_state": True,
+                    "has_state_indices": True,
+                    "commit_x": True,
+                    "is_fp32": False,
+                    "has_k2": False,
+                    "chunk_size": 64,
+                    "slice_k": slice_k,
+                    "block_v": sched.scan_block_v,
+                },
+            ),
+            sched.scan_warps,
+            sched.scan_stages,
+            sched.lds_only_fences,
+        )
+
+    def _out_spec(
+        sig: dict[str, str], sched: triton_gdn.GdnChunkSchedule
+    ) -> tuple[ASTSource, int, int | None, bool]:
+        return (
+            ASTSource(
+                triton_gdn.gdn_chunk_output_kernel,
+                sig,
+                constexprs={
+                    "has_g": True,
+                    "is_fp32": False,
+                    "pre_decay_q": sched.out_pre_decay_q,
+                    "chunk_size": 64,
+                    "block_k": sched.out_block_k,
+                    "block_v": sched.out_block_v,
+                },
+            ),
+            sched.out_warps,
+            sched.out_stages,
+            sched.lds_only_fences,
+        )
+
+    specs: list[tuple[ASTSource, int, int | None, bool]] = [
+        _rec_spec(128),
         (
             ASTSource(
                 triton_gdn.gdn_prepare_qk_kernel,
@@ -1285,8 +1341,9 @@ def _gdn_zero_spill_specs(target: GPUTarget) -> list[tuple[ASTSource, int, int |
                     "block_k": 128,
                 },
             ),
-            sched_bf16.prep_warps,
+            4,
             None,
+            False,
         ),
         (
             ASTSource(
@@ -1296,6 +1353,7 @@ def _gdn_zero_spill_specs(target: GPUTarget) -> list[tuple[ASTSource, int, int |
             ),
             4,
             None,
+            sched_bf16.lds_only_fences,
         ),
         (
             ASTSource(
@@ -1305,6 +1363,7 @@ def _gdn_zero_spill_specs(target: GPUTarget) -> list[tuple[ASTSource, int, int |
             ),
             sched_bf16.tril_warps,
             None,
+            sched_bf16.lds_only_fences,
         ),
         (
             ASTSource(
@@ -1318,59 +1377,12 @@ def _gdn_zero_spill_specs(target: GPUTarget) -> list[tuple[ASTSource, int, int |
                 },
             ),
             sched_bf16.wy_warps,
-            sched_bf16.wy_stages,
+            1,
+            sched_bf16.lds_only_fences,
         ),
-        (
-            ASTSource(
-                triton_gdn.gdn_chunk_state_scan_kernel,
-                scan_sig,
-                constexprs={
-                    "has_g": True,
-                    "has_state": True,
-                    "has_state_indices": True,
-                    "commit_x": True,
-                    "is_fp32": False,
-                    "has_k2": False,
-                    "chunk_size": 64,
-                    "slice_k": 128,
-                    "block_v": sched_bf16.scan_block_v,
-                },
-            ),
-            sched_bf16.scan_warps,
-            sched_bf16.scan_stages,
-        ),
-        (
-            ASTSource(
-                triton_gdn.gdn_chunk_output_kernel,
-                out_sig,
-                constexprs={
-                    "has_g": True,
-                    "is_fp32": False,
-                    "pre_decay_q": sched_bf16.out_pre_decay_q,
-                    "chunk_size": 64,
-                    "block_k": sched_bf16.out_block_k,
-                    "block_v": sched_bf16.out_block_v,
-                },
-            ),
-            sched_bf16.out_warps,
-            sched_bf16.out_stages,
-        ),
-        (
-            ASTSource(
-                triton_gdn.gdn_chunk_output_kernel,
-                out_fp16_sig,
-                constexprs={
-                    "has_g": True,
-                    "is_fp32": False,
-                    "pre_decay_q": sched_fp16.out_pre_decay_q,
-                    "chunk_size": 64,
-                    "block_k": sched_fp16.out_block_k,
-                    "block_v": sched_fp16.out_block_v,
-                },
-            ),
-            sched_fp16.out_warps,
-            sched_fp16.out_stages,
-        ),
+        _scan_spec(sched_bf16, 128),
+        _out_spec(out_sig, sched_bf16),
+        _out_spec(out_fp16_sig, sched_fp16),
         (
             ASTSource(
                 triton_gdn.softplus_decay_gates_kernel,
@@ -1379,18 +1391,82 @@ def _gdn_zero_spill_specs(target: GPUTarget) -> list[tuple[ASTSource, int, int |
             ),
             1,
             None,
+            False,
         ),
     ]
+    if target.backend == "hip":
+        sched_d64 = triton_gdn._select_chunk_schedule(
+            accel, dtype=torch.bfloat16, block_k=64, d_v=64
+        )
+        specs.extend(
+            [
+                _rec_spec(64),
+                _rec_spec(256),
+                _scan_spec(sched_d64, 64),
+                _out_spec(out_sig, sched_d64),
+            ]
+        )
+    return specs
+
+
+@pytest.mark.parametrize("arch", ["gfx1200", "gfx1201"])
+def test_gdn_rdna4_policy_schedules(arch: str) -> None:
+    target = AcceleratorTarget("hip", arch)
+
+    rec_64 = triton_gdn._select_recurrent_schedule(target, 64)
+    rec_128 = triton_gdn._select_recurrent_schedule(target, 128)
+    rec_256 = triton_gdn._select_recurrent_schedule(target, 256)
+    assert (rec_64.block_v, rec_64.num_warps, rec_64.lds_only_fences) == (32, 2, True)
+    assert (rec_128.block_v, rec_128.num_warps, rec_128.lds_only_fences) == (64, 8, True)
+    assert (rec_256.block_v, rec_256.num_warps, rec_256.lds_only_fences) == (32, 8, True)
+
+    for dtype in (torch.bfloat16, torch.float16):
+        s128 = triton_gdn._select_chunk_schedule(target, dtype=dtype, block_k=128, d_v=128)
+        assert s128.lds_only_fences is True
+        assert s128.tril_warps == 2
+        assert (s128.wy_block_d, s128.wy_warps) == (128, 8)
+        assert (s128.scan_block_v, s128.scan_warps, s128.scan_stages) == (64, 8, 1)
+        assert (s128.out_pre_decay_q, s128.out_block_k, s128.out_block_v, s128.out_warps) == (
+            False,
+            64,
+            128,
+            8,
+        )
+
+        s64 = triton_gdn._select_chunk_schedule(target, dtype=dtype, block_k=64, d_v=64)
+        assert (s64.wy_block_d, s64.wy_warps) == (64, 8)
+        assert (s64.scan_block_v, s64.scan_warps) == (16, 4)
+        assert (s64.out_pre_decay_q, s64.out_block_v, s64.out_warps) == (False, 64, 4)
+
+    s_fp32 = triton_gdn._select_chunk_schedule(target, dtype=torch.float32, block_k=128, d_v=128)
+    assert s_fp32.lds_only_fences is True
+    assert (s_fp32.tril_warps, s_fp32.out_block_k, s_fp32.out_block_v) == (2, 32, 64)
+
+    # Non-RDNA4 HIP targets stay on the generic conservative fallback without LDS-only fences.
+    cdna = AcceleratorTarget("hip", "gfx942")
+    assert triton_gdn._select_recurrent_schedule(cdna, 128).lds_only_fences is False
+    assert (
+        triton_gdn._select_chunk_schedule(
+            cdna, dtype=torch.bfloat16, block_k=128, d_v=128
+        ).lds_only_fences
+        is False
+    )
 
 
 @pytest.mark.parametrize(
     "target",
     [
         *[GPUTarget("cuda", arch, 32) for arch in (80, 89, 120)],
-        pytest.param(GPUTarget("hip", "gfx1201", 32), marks=_HIP),
+        *[pytest.param(GPUTarget("hip", arch, 32), marks=_HIP) for arch in ("gfx1200", "gfx1201")],
     ],
     ids=lambda t: f"{t.backend}-{t.arch}",
 )
 def test_gdn_and_gate_kernels_compile_zero_spills(target: GPUTarget) -> None:
-    for source, num_warps, num_stages in _gdn_zero_spill_specs(target):
-        _assert_zero_spills(source, target=target, num_warps=num_warps, num_stages=num_stages)
+    for source, num_warps, num_stages, lds_only_fences in _gdn_zero_spill_specs(target):
+        _assert_zero_spills(
+            source,
+            target=target,
+            num_warps=num_warps,
+            num_stages=num_stages,
+            lds_only_fences=lds_only_fences,
+        )

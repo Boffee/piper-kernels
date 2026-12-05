@@ -28,11 +28,13 @@ import triton
 import triton.language as tl
 
 from piper_kernels._rms_norm.triton import _collapse_outer_dims
+from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_options
 from piper_kernels._triton.runtime import device_context
 from piper_kernels._triton.targets import AcceleratorTarget
 
+from ._amd import policy as _amd_policy
 from ._nvidia import policy as _nvidia_policy
-from ._nvidia.policy import GdnChunkSchedule
+from ._schedule import GdnChunkSchedule, GdnRecurrentSchedule
 
 _CHUNK_SIZE = 64
 _CHUNK_MIN_SEQ_LEN = 16
@@ -40,11 +42,13 @@ _CHUNK_MAX_DK = 128
 _RECURRENT_MAX_DK = 256
 
 
-def _select_recurrent_schedule(target: AcceleratorTarget, block_k: int) -> tuple[int, int]:
-    """Return ``(block_v, num_warps)`` for ``gdn_recurrent_kernel`` on ``target``."""
+def _select_recurrent_schedule(target: AcceleratorTarget, block_k: int) -> GdnRecurrentSchedule:
+    """Return the launch schedule for ``gdn_recurrent_kernel`` on ``target``."""
     if _nvidia_policy.supports_target(target):
         return _nvidia_policy.select_gdn_recurrent_schedule(target, block_k)
-    return (16 if block_k > 128 else 32), 4
+    if _amd_policy.supports_target(target):
+        return _amd_policy.select_gdn_recurrent_schedule(target, block_k)
+    return GdnRecurrentSchedule(block_v=16 if block_k > 128 else 32, num_warps=4)
 
 
 def _select_chunk_schedule(
@@ -59,22 +63,14 @@ def _select_chunk_schedule(
         return _nvidia_policy.select_gdn_chunk_schedule(
             target, dtype=dtype, block_k=block_k, d_v=d_v
         )
+    if _amd_policy.supports_target(target):
+        return _amd_policy.select_gdn_chunk_schedule(target, dtype=dtype, block_k=block_k, d_v=d_v)
     is_bf16 = dtype is torch.bfloat16
     return GdnChunkSchedule(
-        prep_block_t=8,
-        prep_warps=4,
         tril_warps=4,
-        wy_block_d=64,
         wy_warps=4,
-        wy_stages=1,
-        scan_block_v=16,
-        scan_warps=8,
-        scan_stages=1,
         out_pre_decay_q=is_bf16,
-        out_block_k=64,
         out_block_v=64 if is_bf16 else 32,
-        out_warps=8,
-        out_stages=1,
     )
 
 
@@ -1132,9 +1128,9 @@ def _launch_gdn_recurrent(
     has_pending = pending_key is not None and pending_key.shape[1] > 0
 
     block_k = max(16, triton.next_power_of_2(d_k))
-    block_v, num_warps = _select_recurrent_schedule(
-        AcceleratorTarget.from_device(query.device), block_k
-    )
+    rec_sched = _select_recurrent_schedule(AcceleratorTarget.from_device(query.device), block_k)
+    block_v = rec_sched.block_v
+    num_warps = rec_sched.num_warps
 
     stride_qb, stride_qt, stride_qh, stride_qd = query.stride()
     stride_kb, stride_kt, stride_kh, stride_kd = key.stride()
@@ -1246,6 +1242,7 @@ def _launch_gdn_recurrent(
             block_k=block_k,
             block_v=block_v,
             num_warps=num_warps,
+            **lds_only_fence_options(rec_sched.lds_only_fences),
         )
 
 
@@ -1324,6 +1321,8 @@ def _launch_gdn_chunked(
         num_slots = 0
     stride_si = state_indices.stride(0) if has_state_indices and state_indices is not None else 0
 
+    fence_opts = lds_only_fence_options(sched.lds_only_fences)
+
     with device_context(device):
         # Stage 0: Coalesce and optionally L2-normalize Q and K once across H_k heads.
         gdn_prepare_qk_kernel[(batch * h_k, triton.cdiv(seq_len, sched.prep_block_t))](
@@ -1343,7 +1342,7 @@ def _launch_gdn_chunked(
             use_qk_l2norm=use_qk_l2norm,
             block_t=sched.prep_block_t,
             block_k=block_k,
-            num_warps=sched.prep_warps,
+            num_warps=4,
         )
 
         # Stage 1A + 1B: Chunk cumsum G, strictly lower A, and 64x64 T = (I + A)^{-1}.
@@ -1375,6 +1374,7 @@ def _launch_gdn_chunked(
             chunk_size=_CHUNK_SIZE,
             block_k=block_k,
             num_warps=4,
+            **fence_opts,
         )
         gdn_chunk_solve_tril_kernel[(batch * h_v, num_chunks)](
             a_buf,
@@ -1386,6 +1386,7 @@ def _launch_gdn_chunked(
             t_buf.stride(1),
             t_buf.stride(2),
             num_warps=sched.tril_warps,
+            **fence_opts,
         )
 
         # Stage 2: Single-CTA fused WY factors U and W (reads T and beta once per chunk).
@@ -1424,7 +1425,8 @@ def _launch_gdn_chunked(
             chunk_size=_CHUNK_SIZE,
             block_d=sched.wy_block_d,
             num_warps=sched.wy_warps,
-            num_stages=sched.wy_stages,
+            num_stages=1,
+            **fence_opts,
         )
 
         # Stage 3: Sequential chunk state scan in FP32 registers -> chunk-initial H and V_new.
@@ -1478,6 +1480,7 @@ def _launch_gdn_chunked(
             block_v=sched.scan_block_v,
             num_warps=sched.scan_warps,
             num_stages=sched.scan_stages,
+            **fence_opts,
         )
 
         # Stage 4: Fully parallel tiled inter+intra chunk output.
@@ -1520,6 +1523,7 @@ def _launch_gdn_chunked(
             block_v=sched.out_block_v,
             num_warps=sched.out_warps,
             num_stages=sched.out_stages,
+            **fence_opts,
         )
 
 
