@@ -8,12 +8,14 @@ from functools import partial
 import torch
 
 from piper_kernels._residual import ResidualAdd
+from piper_kernels._residual import validate_residual_add as validate_residual_add_operands
 from piper_kernels.attention._convrot_int8_projection import output as projection_output
 from piper_kernels.attention._fusion import _sparse_output as output_common
+from piper_kernels.attention._kernels.sparse_piper.layout import SUPPORTED_HEAD_DIMS, TILE_ROWS
 from piper_kernels.attention._sparse_piper._contracts import _SparsePiperRatioProfile
-from piper_kernels.attention._validation import validate_attention_gate
+from piper_kernels.attention._sparse_piper.coarse import validate_coarse_scale
+from piper_kernels.attention._validation import validate_attention_gate, validate_attention_sinks
 from piper_kernels.ops._linear import _bias
-from piper_kernels.ops._linear.convrot.int8 import _backend as linear_backend
 from piper_kernels.ops._linear.convrot.int8._backend import LinearBackend
 from piper_kernels.weights._convrot.int8._quantization import validate_activation_scale
 
@@ -51,27 +53,33 @@ class _GateProjection:
             )
 
 
-def _prepare_gate_projection(
-    attention_storage: torch.Tensor,
-    logical_sequence_length: int,
-    block_lengths: torch.Tensor | None,
-    input_data: torch.Tensor,
+def _validate_optional_gate_projection(
+    input_data: torch.Tensor | None,
     input_scale: torch.Tensor | None,
-    weight_qdata: torch.Tensor,
-    weight_scale: torch.Tensor,
+    weight_qdata: torch.Tensor | None,
+    weight_scale: torch.Tensor | None,
     bias: torch.Tensor | None,
-) -> _GateProjection:
-    """Validate prepared INT8 inputs and one D64/D128-per-head gate weight."""
-    sequence_length = output_common.output_sequence_length(
-        attention_storage,
-        logical_sequence_length,
-        block_lengths,
-    )
-    batch, heads, _storage_sequence_length, head_dim = attention_storage.shape
+    *,
+    batch: int,
+    sequence_length: int,
+    output_features: int,
+    device: torch.device,
+) -> bool:
+    """Validate an absent or complete ConvRot INT8 coarse-gate operand set without tensor work."""
+    required = input_data, weight_qdata, weight_scale
+    if not output_common.has_optional_operands(
+        required,
+        (input_scale, bias),
+        "projected ConvRot INT8 gate requires input and weight storage",
+    ):
+        return False
+    assert input_data is not None
+    assert weight_qdata is not None
+    assert weight_scale is not None
     if (
         input_data.ndim != 3
         or input_data.shape[:2] != (batch, sequence_length)
-        or input_data.device != attention_storage.device
+        or input_data.device != device
         or input_data.layout is not torch.strided
         or not input_data.is_contiguous()
     ):
@@ -82,29 +90,26 @@ def _prepare_gate_projection(
         input_scale is None
         or input_scale.shape != (batch, sequence_length)
         or input_scale.dtype is not torch.float32
-        or input_scale.device != attention_storage.device
+        or input_scale.device != device
         or not input_scale.is_contiguous()
     ):
         raise ValueError("fused ConvRot INT8 gate input scale must match its prepared rows")
-    output_features = heads * head_dim
     if (
         weight_qdata.shape != (output_features, input_data.shape[-1])
         or weight_qdata.dtype is not torch.int8
-        or weight_qdata.device != attention_storage.device
+        or weight_qdata.device != device
         or not weight_qdata.is_contiguous()
     ):
         raise ValueError("fused ConvRot INT8 gate weight must produce one D64/D128 vector per head")
     if (
         weight_scale.shape != (output_features, 1)
         or weight_scale.dtype is not torch.float32
-        or weight_scale.device != attention_storage.device
+        or weight_scale.device != device
         or not weight_scale.is_contiguous()
     ):
         raise ValueError("fused ConvRot INT8 gate weight scale must contain one FP32 value per row")
     if bias is not None and (
-        bias.shape != (output_features,)
-        or bias.device != attention_storage.device
-        or not bias.is_contiguous()
+        bias.shape != (output_features,) or bias.device != device or not bias.is_contiguous()
     ):
         raise ValueError("fused ConvRot INT8 gate bias must be contiguous per output feature")
     if bias is not None:
@@ -116,181 +121,20 @@ def _prepare_gate_projection(
         or (bias is not None and bias.requires_grad)
     ):
         raise RuntimeError("fused ConvRot INT8 gate projection is inference-only")
-    return _GateProjection(
-        input_data,
-        input_scale,
-        weight_qdata,
-        weight_scale,
-        bias,
-        linear_backend.require_linear_backend(input_data),
-    )
+    return True
 
 
-def _prepare_optional_gate_projection(
-    attention_storage: torch.Tensor,
-    logical_sequence_length: int,
-    block_lengths: torch.Tensor | None,
-    input_data: torch.Tensor | None,
-    input_scale: torch.Tensor | None,
-    weight_qdata: torch.Tensor | None,
-    weight_scale: torch.Tensor | None,
-    bias: torch.Tensor | None,
-) -> _GateProjection | None:
-    """Resolve an absent or complete ConvRot INT8 gate operand set."""
-    required = input_data, weight_qdata, weight_scale
-    if not output_common.has_optional_operands(
-        required,
-        (input_scale, bias),
-        "projected ConvRot INT8 gate requires input and weight storage",
-    ):
-        return None
-    assert input_data is not None
-    assert weight_qdata is not None
-    assert weight_scale is not None
-    return _prepare_gate_projection(
-        attention_storage,
-        logical_sequence_length,
-        block_lengths,
-        input_data,
-        input_scale,
-        weight_qdata,
-        weight_scale,
-        bias,
-    )
+@dataclass(frozen=True, slots=True)
+class _ValidatedSparseOutput:
+    """Validated query-head dimensions and head-slice bounds shared by fake and live runs."""
 
-
-def _validate_output_projection(
-    attention_storage: torch.Tensor,
-    weight_qdata: torch.Tensor,
-    weight_scale: torch.Tensor,
-    bias: torch.Tensor | None,
-    group_size: int,
-    logical_sequence_length: int,
-    query_chunk_rows: int,
-    *,
-    output_dtype: torch.dtype = torch.bfloat16,
-) -> tuple[int, int]:
-    """Validate the projection boundary and return input and output widths."""
-    input_features = output_common.validate_attention_output(
-        attention_storage,
-        logical_sequence_length,
-        query_chunk_rows,
-    )
-
-    output_features = projection_output.validate_output_projection(
-        weight_qdata,
-        weight_scale,
-        bias,
-        group_size,
-        input_features=input_features,
-        device=attention_storage.device,
-        output_dtype=output_dtype,
-        name="fused sparse Piper output",
-    )
-    return input_features, output_features
-
-
-def _prepare_output_chunk_projector(  # noqa: PLR0913
-    attention_storage: torch.Tensor,
-    sequence_length: int,
-    weight_qdata: torch.Tensor,
-    weight_scale: torch.Tensor,
-    bias: torch.Tensor | None,
-    group_size: int,
-    logical_sequence_length: int,
-    query_chunk_rows: int,
-    *,
-    backend: LinearBackend,
-    output_dtype: torch.dtype = torch.bfloat16,
-    output_input_scale: torch.Tensor | None = None,
-    residual_add: ResidualAdd | None = None,
-    attn_gate: torch.Tensor | None = None,
-) -> tuple[int, output_common.ChunkProjector, tuple[torch.Tensor, ...]]:
-    """Prepare output-chunk buffers using the fusion's already-selected backend.
-
-    With a validated ``residual_add``, chunks add their gated projection into its base
-    rows instead of filling output rows that attention may borrow.
-    """
-    validate_activation_scale(output_input_scale, attention_storage.device)
-    validate_attention_gate(
-        "sparse Piper output",
-        attn_gate,
-        batch=attention_storage.shape[0],
-        sequence=sequence_length,
-        heads=attention_storage.shape[1],
-        head_dim=attention_storage.shape[3],
-        device=attention_storage.device,
-    )
-    _input_features, output_features = _validate_output_projection(
-        attention_storage,
-        weight_qdata,
-        weight_scale,
-        bias,
-        group_size,
-        logical_sequence_length,
-        query_chunk_rows,
-        output_dtype=output_dtype,
-    )
-    project_chunk, retained = projection_output.prepare_chunk_projector(
-        sequence_length,
-        query_chunk_rows,
-        weight_qdata,
-        weight_scale,
-        bias,
-        group_size,
-        backend=backend,
-        output_input_scale=output_input_scale,
-        residual_add=residual_add,
-        attn_gate=attn_gate,
-    )
-    return output_features, project_chunk, retained
-
-
-def _validate_projected_query_input(  # noqa: PLR0913
-    query_input: torch.Tensor,
-    query_input_scale: torch.Tensor,
-    query_weight_qdata: torch.Tensor,
-    query_weight_scale: torch.Tensor,
-    key: torch.Tensor,
-    sequence_length: int,
-    *,
-    query_norm_weight: torch.Tensor | None,
-    cos: torch.Tensor,
-    sin: torch.Tensor,
-    query_norm_epsilon: float,
-    softmax_scale: float,
-    query_bias: torch.Tensor | None = None,
-) -> tuple[int, int, int, int]:
-    """Validate prepared INT8 Q inputs and return ``(batch, sequence, heads, head_dim)``."""
-    if key.ndim != 4:
-        raise ValueError("fused sparse Piper output requires four-dimensional quantized storage")
-    batch, heads, _storage_sequence_length, head_dim = key.shape
-    if (
-        query_input.ndim != 3
-        or query_input.shape[:2] != (batch, sequence_length)
-        or query_input.shape[-1] != query_weight_qdata.shape[-1]
-        or query_input.device != key.device
-        or query_input.layout is not torch.strided
-    ):
-        raise ValueError(
-            "fused ConvRot INT8 Q input must match the global attention rows and width"
-        )
-    _, _, query_heads = query_projection._validate_inputs(
-        query_input,
-        query_input_scale,
-        query_weight_qdata,
-        query_weight_scale,
-        query_norm_weight,
-        cos,
-        sin,
-        norm_epsilon=query_norm_epsilon,
-        softmax_scale=softmax_scale,
-        head_dim=head_dim,
-        bias=query_bias,
-    )
-    if query_heads != heads:
-        raise ValueError("fused ConvRot INT8 Q heads must match sparse attention key heads")
-    return batch, sequence_length, query_heads, head_dim
+    batch: int
+    heads: int
+    sequence_length: int
+    head_dim: int
+    start_head: int
+    end_head: int
+    has_projected_gate: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -329,13 +173,183 @@ class SparseProjectedQueryOperands:
     coarse_scale: float | None = None
     coarse_key_blocks: int | None = None
     sparse_query_blocks: int | None = None
-    output_dtype: torch.dtype = torch.bfloat16
+    gate_input: torch.Tensor | None = None
+    gate_input_scale: torch.Tensor | None = None
+    gate_weight_qdata: torch.Tensor | None = None
+    gate_weight_scale: torch.Tensor | None = None
+    gate_bias: torch.Tensor | None = None
     query_bias: torch.Tensor | None = None
     output_input_scale: torch.Tensor | None = None
     force_tile_ids: torch.Tensor | None = None
     force_tile_counts: torch.Tensor | None = None
     sinks: torch.Tensor | None = None
     attn_gate: torch.Tensor | None = None
+    output_dtype: torch.dtype = torch.bfloat16
+
+    def validate(
+        self,
+        *,
+        head_slice_index: int = 0,
+        num_head_slices: int = 1,
+    ) -> _ValidatedSparseOutput:
+        """Validate producer, sparse boundary, gate, and output metadata without tensor work."""
+        if self.key.ndim != 4:
+            raise ValueError(
+                "fused sparse Piper output requires four-dimensional quantized storage"
+            )
+        key_batch, kv_heads, _storage_sequence_length, head_dim = self.key.shape
+        if key_batch < 1 or kv_heads < 1 or head_dim not in SUPPORTED_HEAD_DIMS:
+            raise ValueError(
+                "fused sparse Piper output requires nonempty batches, KV heads, and D64/D128 heads"
+            )
+        if isinstance(self.logical_sequence_length, bool) or not isinstance(
+            self.logical_sequence_length, (int, torch.SymInt)
+        ):
+            raise TypeError("fused sparse Piper logical sequence length must be an integer")
+        if (
+            isinstance(self.query_chunk_rows, bool)
+            or not isinstance(self.query_chunk_rows, int)
+            or self.query_chunk_rows < TILE_ROWS
+            or self.query_chunk_rows % TILE_ROWS
+        ):
+            raise ValueError(
+                "fused sparse Piper query chunk rows must be a positive multiple of 64"
+            )
+        sequence_length = output_common.validate_output_metadata(
+            self.key,
+            self.logical_sequence_length,
+            self.block_lengths,
+            output_dtype=self.output_dtype,
+            force_tile_ids=self.force_tile_ids,
+            force_tile_counts=self.force_tile_counts,
+        )
+        if (
+            self.query_input.ndim != 3
+            or self.query_input.shape[:2] != (key_batch, sequence_length)
+            or self.query_input.shape[-1] != self.query_weight_qdata.shape[-1]
+            or self.query_input.device != self.key.device
+            or self.query_input.layout is not torch.strided
+        ):
+            raise ValueError(
+                "fused ConvRot INT8 Q input must match the global attention rows and width"
+            )
+        batch, _, query_heads = query_projection._validate_inputs(
+            self.query_input,
+            self.query_input_scale,
+            self.query_weight_qdata,
+            self.query_weight_scale,
+            self.query_norm_weight,
+            self.cos,
+            self.sin,
+            norm_epsilon=self.query_norm_epsilon,
+            softmax_scale=self.softmax_scale,
+            head_dim=head_dim,
+            bias=self.query_bias,
+        )
+        if query_heads < 1 or query_heads % kv_heads != 0:
+            raise ValueError(
+                "fused ConvRot INT8 Q heads must be divisible by sparse attention key heads"
+            )
+        if not 0 <= head_slice_index < num_head_slices:
+            raise ValueError("sparse Piper head slice index must lie in [0, num_head_slices)")
+        if self.ratio_profile.num_heads != query_heads * num_head_slices:
+            raise ValueError("sparse Piper ratio profile must cover every head slice's query heads")
+        start_head = head_slice_index * query_heads
+        end_head = start_head + query_heads
+
+        input_features = query_heads * head_dim
+        has_projected_gate = _validate_optional_gate_projection(
+            self.gate_input,
+            self.gate_input_scale,
+            self.gate_weight_qdata,
+            self.gate_weight_scale,
+            self.gate_bias,
+            batch=batch,
+            sequence_length=sequence_length,
+            output_features=input_features,
+            device=self.key.device,
+        )
+        if self.coarse_gate is not None and has_projected_gate:
+            raise ValueError("coarse gate cannot be both materialized and projected")
+        has_coarse = self.coarse_gate is not None or has_projected_gate
+        if (self.coarse_scale is not None) != has_coarse or (
+            self.coarse_key_blocks is not None
+        ) != has_coarse:
+            raise ValueError("coarse output requires a coarse gate, scale, and key block scope")
+        if self.coarse_scale is not None:
+            validate_coarse_scale(self.coarse_scale)
+        if self.coarse_gate is not None:
+            output_common.validate_coarse_gate(
+                self.coarse_gate,
+                batch=batch,
+                sequence_length=sequence_length,
+                heads=query_heads,
+                head_dim=head_dim,
+                dtype=self.output_dtype,
+                device=self.key.device,
+            )
+
+        validate_attention_sinks(
+            "sparse Piper",
+            self.sinks,
+            heads=query_heads,
+            device=self.key.device,
+        )
+        validate_attention_gate(
+            "sparse Piper output",
+            self.attn_gate,
+            batch=batch,
+            sequence=sequence_length,
+            heads=query_heads,
+            head_dim=head_dim,
+            device=self.key.device,
+        )
+        validate_activation_scale(self.output_input_scale, self.key.device)
+        projection_output.validate_output_projection(
+            self.weight_qdata,
+            self.weight_scale,
+            self.bias,
+            self.group_size,
+            input_features=input_features,
+            device=self.key.device,
+            output_dtype=self.output_dtype,
+            name="fused sparse Piper output",
+        )
+        return _ValidatedSparseOutput(
+            batch=batch,
+            heads=query_heads,
+            sequence_length=sequence_length,
+            head_dim=head_dim,
+            start_head=start_head,
+            end_head=end_head,
+            has_projected_gate=has_projected_gate,
+        )
+
+    def validate_residual_add(
+        self,
+        residual: tuple[torch.Tensor, torch.Tensor, torch.Tensor, bool],
+        *,
+        head_slice_index: int = 0,
+        num_head_slices: int = 1,
+    ) -> tuple[_ValidatedSparseOutput, ResidualAdd]:
+        """Validate sparse output and residual-add metadata without tensor work."""
+        validated = self.validate(
+            head_slice_index=head_slice_index,
+            num_head_slices=num_head_slices,
+        )
+        base, gate, gate_indices, python_indexing = residual
+        if base.ndim != 3 or base.shape[:2] != (validated.batch, validated.sequence_length):
+            raise ValueError("sparse Piper residual base must have one row per output row")
+        if base.device != self.key.device:
+            raise ValueError("sparse Piper residual base must share the attention storage device")
+        residual_add = ResidualAdd(
+            base=base,
+            gate=gate,
+            gate_indices=gate_indices,
+            python_indexing=python_indexing,
+        )
+        validate_residual_add_operands(base, residual_add, self.weight_qdata.shape[0])
+        return validated, residual_add
 
     def _project_query_chunk(
         self,
@@ -360,25 +374,55 @@ class SparseProjectedQueryOperands:
             chunk_start=start,
             chunk_rows=rows,
             backend=projection_backend,
-            head_dim=self.key.shape[-1],
+            head_dim=validated_shape[3],
             bias=self.query_bias,
             validated_shape=validated_shape,
         )
 
-    def prepare_context(
+    def _build_gate_projection(self, backend: LinearBackend) -> _GateProjection:
+        assert self.gate_input is not None
+        assert self.gate_input_scale is not None
+        assert self.gate_weight_qdata is not None
+        assert self.gate_weight_scale is not None
+        return _GateProjection(
+            self.gate_input,
+            self.gate_input_scale,
+            self.gate_weight_qdata,
+            self.gate_weight_scale,
+            self.gate_bias,
+            backend,
+        )
+
+    def prepare_chunk_projector(
         self,
+        sequence_length: int,
         *,
-        has_projected_coarse_gate: bool = False,
-        start_head: int = 0,
-        end_head: int | None = None,
-    ) -> tuple[
-        LinearBackend,
-        output_common._PreparedAttentionContext,
-        output_common.QueryChunkProjector,
-    ]:
-        """Validate Q/K/V and build shared sparse context plus bounded query chunk projector."""
+        backend: LinearBackend,
+        residual_add: ResidualAdd | None = None,
+    ) -> tuple[output_common.ChunkProjector, tuple[torch.Tensor, ...]]:
+        """Build chunked output-projection storage for the fusion's selected backend."""
+        return projection_output.prepare_chunk_projector(
+            sequence_length,
+            self.query_chunk_rows,
+            self.weight_qdata,
+            self.weight_scale,
+            self.bias,
+            self.group_size,
+            backend=backend,
+            output_input_scale=self.output_input_scale,
+            residual_add=residual_add,
+            attn_gate=self.attn_gate,
+        )
+
+    def run(
+        self,
+        validated: _ValidatedSparseOutput,
+        *,
+        residual_add: ResidualAdd | None = None,
+    ) -> torch.Tensor:
+        """Lifetime-chunk Q through routing, attention, and ConvRot INT8 output."""
         projection_backend = fusion_backend.require_projection_backend(
-            self.query_input, head_dim=self.key.shape[-1]
+            self.query_input, head_dim=validated.head_dim
         )
         backend = fusion_backend.require_output_backend(self.key)
         prepared = output_common.prepare_attention_context(
@@ -400,66 +444,34 @@ class SparseProjectedQueryOperands:
             self.coarse_scale,
             self.coarse_key_blocks,
             self.sparse_query_blocks,
-            has_projected_coarse_gate=has_projected_coarse_gate,
+            has_projected_coarse_gate=validated.has_projected_gate,
             force_tile_ids=self.force_tile_ids,
             force_tile_counts=self.force_tile_counts,
-            start_head=start_head,
-            end_head=end_head,
+            start_head=validated.start_head,
+            end_head=validated.end_head,
             sinks=self.sinks,
-        )
-        validated_shape = _validate_projected_query_input(
-            self.query_input,
-            self.query_input_scale,
-            self.query_weight_qdata,
-            self.query_weight_scale,
-            self.key,
-            prepared.sequence_length,
-            query_norm_weight=self.query_norm_weight,
-            cos=self.cos,
-            sin=self.sin,
-            query_norm_epsilon=self.query_norm_epsilon,
-            softmax_scale=self.softmax_scale,
-            query_bias=self.query_bias,
         )
         project_query_chunk = partial(
             self._project_query_chunk,
             projection_backend=projection_backend,
-            validated_shape=validated_shape,
+            validated_shape=(
+                validated.batch,
+                validated.sequence_length,
+                validated.heads,
+                validated.head_dim,
+            ),
         )
-        return backend, prepared, project_query_chunk
-
-    def run(
-        self,
-        *,
-        gate_projection: _GateProjection | None = None,
-        residual_add: ResidualAdd | None = None,
-        start_head: int = 0,
-        end_head: int | None = None,
-    ) -> torch.Tensor:
-        """Lifetime-chunk Q through routing, attention, and ConvRot INT8 output."""
-        backend, prepared, project_query_chunk = self.prepare_context(
-            has_projected_coarse_gate=gate_projection is not None,
-            start_head=start_head,
-            end_head=end_head,
-        )
-        output_features, project_chunk, projector_tensors = _prepare_output_chunk_projector(
-            self.key,
-            prepared.sequence_length,
-            self.weight_qdata,
-            self.weight_scale,
-            self.bias,
-            self.group_size,
-            self.logical_sequence_length,
-            self.query_chunk_rows,
+        project_chunk, projector_tensors = self.prepare_chunk_projector(
+            validated.sequence_length,
             backend=backend,
-            output_dtype=self.output_dtype,
-            output_input_scale=self.output_input_scale,
             residual_add=residual_add,
-            attn_gate=self.attn_gate,
+        )
+        gate_projection = (
+            self._build_gate_projection(backend) if validated.has_projected_gate else None
         )
         return output_common.run_chunked_projected_query_attention_output(
             prepared,
-            output_features,
+            self.weight_qdata.shape[0],
             self.query_chunk_rows,
             project_query_chunk,
             project_chunk,
@@ -525,16 +537,6 @@ def _projected_query_attention_output_op(  # noqa: PLR0913, PLR0917
     *,
     output_dtype: torch.dtype = torch.bfloat16,
 ) -> torch.Tensor:
-    gate_projection = _prepare_optional_gate_projection(
-        key,
-        logical_sequence_length,
-        block_lengths,
-        gate_input,
-        gate_input_scale,
-        gate_weight_qdata,
-        gate_weight_scale,
-        gate_bias,
-    )
     operands = SparseProjectedQueryOperands(
         query_input,
         query_input_scale,
@@ -568,91 +570,122 @@ def _projected_query_attention_output_op(  # noqa: PLR0913, PLR0917
         coarse_scale,
         coarse_key_blocks,
         sparse_query_blocks,
-        output_dtype=output_dtype,
-        query_bias=query_bias,
-        output_input_scale=output_input_scale,
-        force_tile_ids=force_tile_ids,
-        force_tile_counts=force_tile_counts,
-        sinks=sinks,
-        attn_gate=attn_gate,
+        gate_input,
+        gate_input_scale,
+        gate_weight_qdata,
+        gate_weight_scale,
+        gate_bias,
+        query_bias,
+        output_input_scale,
+        force_tile_ids,
+        force_tile_counts,
+        sinks,
+        attn_gate,
+        output_dtype,
     )
-    return operands.run(gate_projection=gate_projection)
+    validated = operands.validate()
+    return operands.run(validated)
 
 
 @_projected_query_attention_output_op.register_fake
-def _projected_query_attention_output_op_fake(
-    _query_input: torch.Tensor,
-    _query_input_scale: torch.Tensor,
-    _query_weight_qdata: torch.Tensor,
-    _query_weight_scale: torch.Tensor,
-    _query_norm_weight: torch.Tensor | None,
-    _cos: torch.Tensor,
-    _sin: torch.Tensor,
-    _query_norm_epsilon: float,
-    _softmax_scale: float,
+def _projected_query_attention_output_op_fake(  # noqa: PLR0913, PLR0917
+    query_input: torch.Tensor,
+    query_input_scale: torch.Tensor,
+    query_weight_qdata: torch.Tensor,
+    query_weight_scale: torch.Tensor,
+    query_norm_weight: torch.Tensor | None,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    query_norm_epsilon: float,
+    softmax_scale: float,
     key: torch.Tensor,
-    _key_scale: torch.Tensor,
-    _key_center: torch.Tensor,
-    _key_center_scale: torch.Tensor,
-    _key_summary: torch.Tensor,
-    _key_aux: torch.Tensor,
-    _value: torch.Tensor,
-    _value_scale_multiplier: torch.Tensor,
-    _value_mean: torch.Tensor,
-    _ratio_profile: _SparsePiperRatioProfile,
-    _sparse_key_blocks: int,
+    key_scale: torch.Tensor,
+    key_center: torch.Tensor,
+    key_center_scale: torch.Tensor,
+    key_summary: torch.Tensor,
+    key_aux: torch.Tensor,
+    value: torch.Tensor,
+    value_scale_multiplier: torch.Tensor,
+    value_mean: torch.Tensor,
+    ratio_profile: _SparsePiperRatioProfile,
+    sparse_key_blocks: int,
     logical_sequence_length: int,
-    _routing_mode: int,
+    routing_mode: int,
     weight_qdata: torch.Tensor,
-    _weight_scale: torch.Tensor,
-    _bias: torch.Tensor | None,
-    _group_size: int,
-    _query_chunk_rows: int = _DEFAULT_QUERY_CHUNK_ROWS,
+    weight_scale: torch.Tensor,
+    bias: torch.Tensor | None,
+    group_size: int,
+    query_chunk_rows: int = _DEFAULT_QUERY_CHUNK_ROWS,
     block_lengths: torch.Tensor | None = None,
-    _coarse_gate: torch.Tensor | None = None,
-    _coarse_scale: float | None = None,
-    _coarse_key_blocks: int | None = None,
-    _sparse_query_blocks: int | None = None,
-    _gate_input: torch.Tensor | None = None,
-    _gate_input_scale: torch.Tensor | None = None,
-    _gate_weight_qdata: torch.Tensor | None = None,
-    _gate_weight_scale: torch.Tensor | None = None,
-    _gate_bias: torch.Tensor | None = None,
-    _query_bias: torch.Tensor | None = None,
-    _output_input_scale: torch.Tensor | None = None,
+    coarse_gate: torch.Tensor | None = None,
+    coarse_scale: float | None = None,
+    coarse_key_blocks: int | None = None,
+    sparse_query_blocks: int | None = None,
+    gate_input: torch.Tensor | None = None,
+    gate_input_scale: torch.Tensor | None = None,
+    gate_weight_qdata: torch.Tensor | None = None,
+    gate_weight_scale: torch.Tensor | None = None,
+    gate_bias: torch.Tensor | None = None,
+    query_bias: torch.Tensor | None = None,
+    output_input_scale: torch.Tensor | None = None,
     force_tile_ids: torch.Tensor | None = None,
     force_tile_counts: torch.Tensor | None = None,
-    _sinks: torch.Tensor | None = None,
-    _attn_gate: torch.Tensor | None = None,
+    sinks: torch.Tensor | None = None,
+    attn_gate: torch.Tensor | None = None,
     *,
     output_dtype: torch.dtype = torch.bfloat16,
 ) -> torch.Tensor:
-    return output_common.fake_projected_output(
+    operands = SparseProjectedQueryOperands(
+        query_input,
+        query_input_scale,
+        query_weight_qdata,
+        query_weight_scale,
+        query_norm_weight,
+        cos,
+        sin,
+        query_norm_epsilon,
+        softmax_scale,
         key,
+        key_scale,
+        key_center,
+        key_center_scale,
+        key_summary,
+        key_aux,
+        value,
+        value_scale_multiplier,
+        value_mean,
+        ratio_profile,
+        sparse_key_blocks,
         logical_sequence_length,
+        routing_mode,
+        weight_qdata,
+        weight_scale,
+        bias,
+        group_size,
+        query_chunk_rows,
         block_lengths,
-        weight_qdata.shape[0],
-        output_dtype=output_dtype,
-        force_tile_ids=force_tile_ids,
-        force_tile_counts=force_tile_counts,
+        coarse_gate,
+        coarse_scale,
+        coarse_key_blocks,
+        sparse_query_blocks,
+        gate_input,
+        gate_input_scale,
+        gate_weight_qdata,
+        gate_weight_scale,
+        gate_bias,
+        query_bias,
+        output_input_scale,
+        force_tile_ids,
+        force_tile_counts,
+        sinks,
+        attn_gate,
+        output_dtype,
     )
-
-
-def _resolve_head_slice(
-    ratio_profile: _SparsePiperRatioProfile,
-    query_weight_qdata: torch.Tensor,
-    key: torch.Tensor,
-    head_slice_index: int,
-    num_head_slices: int,
-) -> tuple[int, int]:
-    """Return the profile heads ``[start_head, end_head)`` that this call's Q covers."""
-    if not 0 <= head_slice_index < num_head_slices:
-        raise ValueError("sparse Piper head slice index must lie in [0, num_head_slices)")
-    query_heads = query_weight_qdata.shape[0] // key.shape[-1]
-    if ratio_profile.num_heads != query_heads * num_head_slices:
-        raise ValueError("sparse Piper ratio profile must cover every head slice's query heads")
-    start_head = head_slice_index * query_heads
-    return start_head, start_head + query_heads
+    validated = operands.validate()
+    return key.new_empty(
+        (validated.batch, validated.sequence_length, weight_qdata.shape[0]),
+        dtype=output_dtype,
+    )
 
 
 @torch.library.custom_op(
@@ -720,31 +753,6 @@ def _projected_query_attention_residual_add_op(  # noqa: PLR0913, PLR0917
     dtype is ``base``'s. The linear backend adds each window's projection into its
     ``base`` rows in FP32; its native epilogue preserves projection rounding without scratch.
     """
-    start_head, end_head = _resolve_head_slice(
-        ratio_profile, query_weight_qdata, key, head_slice_index, num_head_slices
-    )
-    residual_add = output_common.validate_residual_add(
-        base,
-        gate,
-        gate_indices,
-        python_indexing,
-        key,
-        logical_sequence_length,
-        block_lengths,
-        weight_qdata.shape[0],
-        force_tile_ids,
-        force_tile_counts,
-    )
-    gate_projection = _prepare_optional_gate_projection(
-        key,
-        logical_sequence_length,
-        block_lengths,
-        gate_input,
-        gate_input_scale,
-        gate_weight_qdata,
-        gate_weight_scale,
-        gate_bias,
-    )
     operands = SparseProjectedQueryOperands(
         query_input,
         query_input_scale,
@@ -778,20 +786,25 @@ def _projected_query_attention_residual_add_op(  # noqa: PLR0913, PLR0917
         coarse_scale,
         coarse_key_blocks,
         sparse_query_blocks,
-        output_dtype=base.dtype,
-        query_bias=query_bias,
-        output_input_scale=output_input_scale,
-        force_tile_ids=force_tile_ids,
-        force_tile_counts=force_tile_counts,
-        sinks=sinks,
-        attn_gate=attn_gate,
+        gate_input,
+        gate_input_scale,
+        gate_weight_qdata,
+        gate_weight_scale,
+        gate_bias,
+        query_bias,
+        output_input_scale,
+        force_tile_ids,
+        force_tile_counts,
+        sinks,
+        attn_gate,
+        base.dtype,
     )
-    operands.run(
-        gate_projection=gate_projection,
-        residual_add=residual_add,
-        start_head=start_head,
-        end_head=end_head,
+    validated, residual_add = operands.validate_residual_add(
+        (base, gate, gate_indices, python_indexing),
+        head_slice_index=head_slice_index,
+        num_head_slices=num_head_slices,
     )
+    operands.run(validated, residual_add=residual_add)
 
 
 @_projected_query_attention_residual_add_op.register_fake
@@ -800,65 +813,103 @@ def _projected_query_attention_residual_add_op_fake(  # noqa: PLR0913, PLR0917
     gate: torch.Tensor,
     gate_indices: torch.Tensor,
     python_indexing: bool,
-    _query_input: torch.Tensor,
-    _query_input_scale: torch.Tensor,
+    query_input: torch.Tensor,
+    query_input_scale: torch.Tensor,
     query_weight_qdata: torch.Tensor,
-    _query_weight_scale: torch.Tensor,
-    _query_norm_weight: torch.Tensor | None,
-    _cos: torch.Tensor,
-    _sin: torch.Tensor,
-    _query_norm_epsilon: float,
-    _softmax_scale: float,
+    query_weight_scale: torch.Tensor,
+    query_norm_weight: torch.Tensor | None,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    query_norm_epsilon: float,
+    softmax_scale: float,
     key: torch.Tensor,
-    _key_scale: torch.Tensor,
-    _key_center: torch.Tensor,
-    _key_center_scale: torch.Tensor,
-    _key_summary: torch.Tensor,
-    _key_aux: torch.Tensor,
-    _value: torch.Tensor,
-    _value_scale_multiplier: torch.Tensor,
-    _value_mean: torch.Tensor,
+    key_scale: torch.Tensor,
+    key_center: torch.Tensor,
+    key_center_scale: torch.Tensor,
+    key_summary: torch.Tensor,
+    key_aux: torch.Tensor,
+    value: torch.Tensor,
+    value_scale_multiplier: torch.Tensor,
+    value_mean: torch.Tensor,
     ratio_profile: _SparsePiperRatioProfile,
-    _sparse_key_blocks: int,
+    sparse_key_blocks: int,
     logical_sequence_length: int,
-    _routing_mode: int,
+    routing_mode: int,
     weight_qdata: torch.Tensor,
-    _weight_scale: torch.Tensor,
-    _bias: torch.Tensor | None,
-    _group_size: int,
-    _query_chunk_rows: int = _DEFAULT_QUERY_CHUNK_ROWS,
+    weight_scale: torch.Tensor,
+    bias: torch.Tensor | None,
+    group_size: int,
+    query_chunk_rows: int = _DEFAULT_QUERY_CHUNK_ROWS,
     block_lengths: torch.Tensor | None = None,
-    _coarse_gate: torch.Tensor | None = None,
-    _coarse_scale: float | None = None,
-    _coarse_key_blocks: int | None = None,
-    _sparse_query_blocks: int | None = None,
-    _gate_input: torch.Tensor | None = None,
-    _gate_input_scale: torch.Tensor | None = None,
-    _gate_weight_qdata: torch.Tensor | None = None,
-    _gate_weight_scale: torch.Tensor | None = None,
-    _gate_bias: torch.Tensor | None = None,
-    _query_bias: torch.Tensor | None = None,
-    _output_input_scale: torch.Tensor | None = None,
+    coarse_gate: torch.Tensor | None = None,
+    coarse_scale: float | None = None,
+    coarse_key_blocks: int | None = None,
+    sparse_query_blocks: int | None = None,
+    gate_input: torch.Tensor | None = None,
+    gate_input_scale: torch.Tensor | None = None,
+    gate_weight_qdata: torch.Tensor | None = None,
+    gate_weight_scale: torch.Tensor | None = None,
+    gate_bias: torch.Tensor | None = None,
+    query_bias: torch.Tensor | None = None,
+    output_input_scale: torch.Tensor | None = None,
     force_tile_ids: torch.Tensor | None = None,
     force_tile_counts: torch.Tensor | None = None,
-    _sinks: torch.Tensor | None = None,
-    _attn_gate: torch.Tensor | None = None,
+    sinks: torch.Tensor | None = None,
+    attn_gate: torch.Tensor | None = None,
     *,
     head_slice_index: int = 0,
     num_head_slices: int = 1,
 ) -> None:
-    _resolve_head_slice(ratio_profile, query_weight_qdata, key, head_slice_index, num_head_slices)
-    output_common.validate_residual_add(
-        base,
-        gate,
-        gate_indices,
-        python_indexing,
+    operands = SparseProjectedQueryOperands(
+        query_input,
+        query_input_scale,
+        query_weight_qdata,
+        query_weight_scale,
+        query_norm_weight,
+        cos,
+        sin,
+        query_norm_epsilon,
+        softmax_scale,
         key,
+        key_scale,
+        key_center,
+        key_center_scale,
+        key_summary,
+        key_aux,
+        value,
+        value_scale_multiplier,
+        value_mean,
+        ratio_profile,
+        sparse_key_blocks,
         logical_sequence_length,
+        routing_mode,
+        weight_qdata,
+        weight_scale,
+        bias,
+        group_size,
+        query_chunk_rows,
         block_lengths,
-        weight_qdata.shape[0],
+        coarse_gate,
+        coarse_scale,
+        coarse_key_blocks,
+        sparse_query_blocks,
+        gate_input,
+        gate_input_scale,
+        gate_weight_qdata,
+        gate_weight_scale,
+        gate_bias,
+        query_bias,
+        output_input_scale,
         force_tile_ids,
         force_tile_counts,
+        sinks,
+        attn_gate,
+        base.dtype,
+    )
+    operands.validate_residual_add(
+        (base, gate, gate_indices, python_indexing),
+        head_slice_index=head_slice_index,
+        num_head_slices=num_head_slices,
     )
 
 

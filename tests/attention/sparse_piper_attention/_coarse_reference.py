@@ -42,7 +42,10 @@ def mean_pool_block_values(
 
 def coarse_attention(block_scores: torch.Tensor, pooled_value: torch.Tensor) -> torch.Tensor:
     """Reference dense FP32 attention over coarse block scores and pooled values."""
-    return torch.matmul(torch.softmax(block_scores, dim=-1), pooled_value)
+    value = pooled_value
+    if block_scores.shape[1] != value.shape[1]:
+        value = value.repeat_interleave(block_scores.shape[1] // value.shape[1], dim=1)
+    return torch.matmul(torch.softmax(block_scores, dim=-1), value)
 
 
 def apply_coarse_attention_residual(

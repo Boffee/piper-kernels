@@ -228,19 +228,25 @@ def test_sparse_output_uses_operations_and_preserves_output_views(operations, dt
     backend, select = operations
     sequence = 65
     value = torch.linspace(-1, 1, 2 * sequence * 128).reshape(2, sequence, 128).to(dtype)
-    storage = torch.empty(2, 1, 128, 128, dtype=torch.int8)
     weight, scale, bias = _weight(7, 128)
-    width, project, prepared = sparse_output._prepare_output_chunk_projector(
-        storage,
-        sequence,
+    width = sparse_output.projection_output.validate_output_projection(
         weight,
         scale,
         bias,
         16,
+        input_features=128,
+        device=value.device,
+        output_dtype=dtype,
+        name="fused sparse Piper output",
+    )
+    project, prepared = sparse_output.projection_output.prepare_chunk_projector(
         sequence,
         64,
+        weight,
+        scale,
+        bias,
+        16,
         backend=backend,
-        output_dtype=dtype,
     )
     assert width == 7
     backing = torch.full((2, sequence, 9), -999, dtype=dtype)
@@ -262,13 +268,21 @@ def test_sparse_output_uses_operations_and_preserves_output_views(operations, dt
 
 def test_sparse_gate_uses_selected_projection_operation(operations):
     backend, select = operations
-    storage = torch.empty(2, 1, 5, 128, dtype=torch.int8)
     value = torch.linspace(-1, 1, 2 * 5 * 16).reshape(2, 5, 16).to(torch.bfloat16)
     qdata, scale = reference.prepare_input(value, 16)
     weight, weight_scale, bias = _weight(128, 16)
-    gate = sparse_output._prepare_gate_projection(
-        storage, 5, None, qdata, scale, weight, weight_scale, bias
+    assert sparse_output._validate_optional_gate_projection(
+        qdata,
+        scale,
+        weight,
+        weight_scale,
+        bias,
+        batch=2,
+        sequence_length=5,
+        output_features=128,
+        device=qdata.device,
     )
+    gate = sparse_output._GateProjection(qdata, scale, weight, weight_scale, bias, backend)
     output = torch.full((2, 3, 1, 128), -999, dtype=torch.bfloat16)
     gate.project(output, 2, 2)
     expected = reference.linear_prepared(
@@ -276,6 +290,6 @@ def test_sparse_gate_uses_selected_projection_operation(operations):
     )
     torch.testing.assert_close(output[:, :2, 0], expected, rtol=0, atol=0)
     assert torch.all(output[:, 2] == -999)
-    select.assert_called_once_with(qdata)
+    select.assert_not_called()
     assert backend.prepare_input.call_count == 0
     assert backend.linear_prepared.call_count == 2

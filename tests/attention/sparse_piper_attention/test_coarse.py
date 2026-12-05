@@ -482,3 +482,162 @@ def test_sparse_piper_coarse_residual_preserves_fp32_contract_under_autocast(
     assert compiled_out.dtype is torch.float32
     torch.testing.assert_close(eager_out.detach(), reference, rtol=1e-5, atol=1e-5)
     torch.testing.assert_close(compiled_out.detach(), reference, rtol=1e-4, atol=1e-4)
+
+
+@pytest.mark.parametrize("routing", ["mean", "minmax"])
+@pytest.mark.parametrize("kv_heads", [1, 2])
+@pytest.mark.parametrize("padded", [False, True])
+@pytest.mark.parametrize(
+    ("device", "dtype", "head_dim"),
+    [
+        ("cpu", torch.float32, 16),
+        pytest.param("cuda", torch.bfloat16, 128, marks=pytest.mark.gpu),
+    ],
+)
+def test_sparse_piper_coarse_residual_gqa_matches_repeated_kv(
+    routing: str,
+    kv_heads: int,
+    padded: bool,
+    device: str,
+    dtype: torch.dtype,
+    head_dim: int,
+) -> None:
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    q_heads = 4
+    repeat = q_heads // kv_heads
+    torch.manual_seed(931)
+    block_lengths = torch.tensor([64, 17, 51], dtype=torch.int32, device=device) if padded else None
+    seq = 3 * 64 if padded else 193
+    coarse_key_blocks = 2 if not padded else 3
+    query = torch.randn((2, seq, q_heads, head_dim), device=device, dtype=dtype)
+    key = torch.randn((2, seq, kv_heads, head_dim), device=device, dtype=dtype)
+    value = torch.randn((2, seq, kv_heads, head_dim), device=device, dtype=dtype)
+    coarse_gate = torch.randn((2, seq, q_heads, head_dim), device=device, dtype=dtype)
+    scale = head_dim**-0.5
+
+    actual = sparse_piper_coarse_residual(
+        query,
+        key,
+        value,
+        coarse_gate,
+        routing=routing,  # type: ignore[arg-type]
+        coarse_key_blocks=coarse_key_blocks,
+        coarse_scale=scale,
+        block_lengths=block_lengths,
+    )
+    expected = sparse_piper_coarse_residual(
+        query,
+        key.repeat_interleave(repeat, dim=2).contiguous(),
+        value.repeat_interleave(repeat, dim=2).contiguous(),
+        coarse_gate,
+        routing=routing,  # type: ignore[arg-type]
+        coarse_key_blocks=coarse_key_blocks,
+        coarse_scale=scale,
+        block_lengths=block_lengths,
+    )
+    assert actual.shape == query.shape
+    tol = 1e-5 if dtype is torch.float32 else 1e-2
+    torch.testing.assert_close(actual, expected, rtol=tol, atol=tol)
+
+
+@pytest.mark.parametrize("routing", ["mean", "minmax"])
+@pytest.mark.parametrize("compile_function", [False, True])
+def test_sparse_piper_coarse_residual_gqa_preserves_gradients(
+    routing: str,
+    compile_function: bool,
+) -> None:
+    generator = torch.Generator().manual_seed(932)
+    q_heads, kv_heads, head_dim = 4, 2, 8
+    query = torch.randn((1, 129, q_heads, head_dim), generator=generator, requires_grad=True)
+    key = torch.randn((1, 129, kv_heads, head_dim), generator=generator, requires_grad=True)
+    value = torch.randn((1, 129, kv_heads, head_dim), generator=generator, requires_grad=True)
+    coarse_gate = torch.randn((1, 129, q_heads, head_dim), generator=generator, requires_grad=True)
+
+    fn = (
+        torch.compile(sparse_piper_coarse_residual, backend="eager", fullgraph=True)
+        if compile_function
+        else sparse_piper_coarse_residual
+    )
+    output = fn(
+        query,
+        key,
+        value,
+        coarse_gate,
+        routing=routing,  # type: ignore[arg-type]
+        coarse_key_blocks=2,
+        coarse_scale=head_dim**-0.5,
+    )
+    output.square().sum().backward()
+
+    for tensor in (query, key, value, coarse_gate):
+        assert tensor.grad is not None
+        assert bool(torch.all(torch.isfinite(tensor.grad)))
+
+
+def test_sparse_piper_coarse_residual_gqa_rejects_invalid_head_counts() -> None:
+    q = torch.randn(1, 64, 4, 8)
+    g = torch.randn(1, 64, 4, 8)
+    k_bad = torch.randn(1, 64, 3, 8)
+    v_bad = torch.randn(1, 64, 3, 8)
+    with pytest.raises(ValueError, match="divisible by KV heads"):
+        sparse_piper_coarse_residual(q, k_bad, v_bad, g, routing="mean", coarse_scale=0.25)
+
+    k_ok = torch.randn(1, 64, 2, 8)
+    v_ok = torch.randn(1, 64, 2, 8)
+    with pytest.raises(ValueError, match="gate must match query shape"):
+        sparse_piper_coarse_residual(
+            q, k_ok, v_ok, torch.randn(1, 64, 2, 8), routing="mean", coarse_scale=0.25
+        )
+    with pytest.raises(ValueError, match="matching K/V shapes"):
+        sparse_piper_coarse_residual(
+            q, k_ok, torch.randn(1, 64, 4, 8), g, routing="mean", coarse_scale=0.25
+        )
+
+
+@pytest.mark.gpu
+def test_sparse_piper_coarse_residual_gqa_inductor_dynamic_sequence_single_compile() -> None:
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+
+    inductor = torch._dynamo.lookup_backend("inductor")
+    compile_count = 0
+
+    def counting_inductor(gm: torch.fx.GraphModule, example_inputs: list[object]):
+        nonlocal compile_count
+        compile_count += 1
+        return inductor(gm, example_inputs)
+
+    @torch.compile(backend=counting_inductor, fullgraph=True, dynamic=True)
+    def run_compiled(
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        gate: torch.Tensor,
+    ) -> torch.Tensor:
+        return sparse_piper_coarse_residual(
+            query,
+            key,
+            value,
+            gate,
+            routing="minmax",
+            coarse_scale=128**-0.5,
+        )
+
+    torch.manual_seed(933)
+    torch._dynamo.reset()
+    try:
+        with torch.inference_mode():
+            for seq in (192, 150, 256):
+                q = torch.randn(1, seq, 4, 128, device="cuda", dtype=torch.bfloat16)
+                k = torch.randn(1, seq, 2, 128, device="cuda", dtype=torch.bfloat16)
+                v = torch.randn(1, seq, 2, 128, device="cuda", dtype=torch.bfloat16)
+                g = torch.randn(1, seq, 4, 128, device="cuda", dtype=torch.bfloat16)
+                expected = sparse_piper_coarse_residual(
+                    q, k, v, g, routing="minmax", coarse_scale=128**-0.5
+                )
+                actual = run_compiled(q, k, v, g)
+                torch.testing.assert_close(actual, expected, rtol=1e-2, atol=1e-2)
+        assert compile_count == 1
+    finally:
+        torch._dynamo.reset()

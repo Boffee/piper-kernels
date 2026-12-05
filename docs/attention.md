@@ -161,9 +161,10 @@ lengths or force capacities in `torch.compile`, mark those dimensions with
 `sparse_piper_coarse_residual` returns a separate branch residual (pure PyTorch,
 runnable on CPU and GPU): it derives
 mean/minmax block scores, mean-pools `V`, expands to token rows, and multiplies
-the supplied gate directly without applying an activation. Q/K/V and the gate
-must match in shape (equal head counts) with matching query dtype/device on the
-gate. Pass `routing="mean"` or `"minmax"` and a finite positive `coarse_scale`;
+the supplied gate directly without applying an activation. It supports the same
+GQA head relationship as `SparsePiperAttention` (`q_heads % kv_heads == 0` with
+matching K/V shapes), and `coarse_gate` must match `query`'s shape, dtype, and
+device. Pass `routing="mean"` or `"minmax"` and a finite positive `coarse_scale`;
 `coarse_key_blocks` defaults to all available blocks and supports compact tails and
 `block_lengths`. See [coarse.py](../src/piper_kernels/attention/_sparse_piper/coarse.py).
 Fused `projected_attention` paths can accumulate fine and coarse outputs in FP32 before
@@ -470,7 +471,7 @@ Key contracts:
   (including bounded `chunk_rows` windows and `head_slices > 1`, with zero extra
   intermediate activation buffers).
 - **Direct ConvRot INT8 fast paths:** Homogeneous `ConvRotInt8Tensor` blocks with per-head
-  Q/K RMSNorm and split-half RoPE on supported GPUs (SM89/SM12x and AMD RDNA4; MHA for
+  Q/K RMSNorm and split-half RoPE on supported GPUs (SM89/SM12x and AMD RDNA4; MHA/GQA for
   sparse, MHA/GQA and self/cross-attention for dense with `attention="piper"`) dispatch
   directly to fused direct-to-INT8 Q/K/V projection, bounded `chunk_rows` query-window
   attention-to-output projection, optional `head_slices` K/V slicing, and fused residual

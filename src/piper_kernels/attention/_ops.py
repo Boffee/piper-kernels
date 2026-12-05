@@ -383,7 +383,6 @@ def _validate_sparse_coarse(
     *,
     input: torch.Tensor,  # noqa: A002
     q_heads: int,
-    kv_heads: int,
     head_dim: int,
     in_features: int | torch.SymInt,
 ) -> bool:
@@ -398,8 +397,6 @@ def _validate_sparse_coarse(
                 "coarse_scale and coarse_key_blocks require coarse_gate or coarse_gate_weight"
             )
         return False
-    if q_heads != kv_heads:
-        raise ValueError("Sparse coarse residual requires equal query and KV head counts")
     if spec.coarse_scale is None:
         raise ValueError("Sparse coarse residual requires a finite positive coarse_scale")
     validate_positive_finite_float(
@@ -566,7 +563,6 @@ def _validate_attention_mode(
     kv_input: torch.Tensor | None,
     kv_cos: torch.Tensor | None,
     q_heads: int,
-    kv_heads: int,
     head_dim: int,
     seq_kv: int | torch.SymInt,
 ) -> tuple[ProjectedAttentionBackend, bool]:
@@ -616,7 +612,6 @@ def _validate_attention_mode(
         spec,
         input=input,
         q_heads=q_heads,
-        kv_heads=kv_heads,
         head_dim=head_dim,
         in_features=input.shape[2],
     )
@@ -1361,7 +1356,6 @@ def _validate_and_plan(  # noqa: PLR0912, PLR0913
         kv_input=kv_input,
         kv_cos=transform_inputs.kv_cos,
         q_heads=q_heads,
-        kv_heads=kv_heads,
         head_dim=head_dim,
         seq_kv=seq_kv,
     )

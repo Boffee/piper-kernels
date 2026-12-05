@@ -696,7 +696,8 @@ def test_validation_error_contracts_cpu() -> None:
     x_sp = torch.randn(1, 64, 128)
     qw_sp, kw_sp, vw_sp, ow_sp, _, _, _, _ = _make_dense_weights(128, 2, 1, 64, 128, seed=72)
     sparse2 = SparsePiperAttention([0.5] * 2)
-    with pytest.raises(ValueError, match="equal query and KV head counts"):
+    # GQA coarse_gate must match q_heads (2), not kv_heads (1).
+    with pytest.raises(ValueError, match="coarse_gate must be a strided"):
         projected_attention(
             x_sp,
             qw_sp,
@@ -706,7 +707,7 @@ def test_validation_error_contracts_cpu() -> None:
             head_dim=64,
             sparse=sparse2,
             sparse_key_blocks=1,
-            coarse_gate=torch.zeros(1, 64, 2, 64),
+            coarse_gate=torch.zeros(1, 64, 1, 64),
             coarse_scale=0.1,
         )
     with pytest.raises(ValueError, match="at most one"):
@@ -1188,7 +1189,10 @@ def test_gpu_convrot_int8_dense_dispatches_fused_residual_add() -> None:
 @pytest.mark.gpu
 @pytest.mark.parametrize("routing", ["minmax", "mean"])
 @pytest.mark.parametrize("head_dim", [64, 128])
-@pytest.mark.parametrize("coarse_mode", ["none_mha", "none_gqa", "tensor", "fused_weight"])
+@pytest.mark.parametrize(
+    "coarse_mode",
+    ["none_mha", "none_gqa", "tensor", "tensor_gqa", "fused_weight", "fused_weight_gqa"],
+)
 def test_gpu_convrot_int8_sparse_fast_path_parity(
     routing: str,
     head_dim: int,
@@ -1196,7 +1200,7 @@ def test_gpu_convrot_int8_sparse_fast_path_parity(
 ) -> None:
     torch.manual_seed(201)
     b, s, q_heads = 2, 256, 4
-    kv_heads = 2 if coarse_mode == "none_gqa" else 4
+    kv_heads = 2 if coarse_mode.endswith("_gqa") else 4
     dim = q_heads * head_dim
     x = torch.randn(b, s, dim, device="cuda", dtype=torch.bfloat16) * 0.5
     qw_hp, kw_hp, vw_hp, ow_hp, qb, kb, vb, ob = _make_dense_weights(
@@ -1222,10 +1226,10 @@ def test_gpu_convrot_int8_sparse_fast_path_parity(
     cg_bias: torch.Tensor | None = None
     cg_weight_hp: torch.Tensor | None = None
     coarse_scale: float | None = None
-    if coarse_mode == "tensor":
+    if coarse_mode in ("tensor", "tensor_gqa"):
         cg_tensor = torch.randn(b, s, q_heads, head_dim, device="cuda", dtype=torch.bfloat16) * 0.3
         coarse_scale = 0.25
-    elif coarse_mode == "fused_weight":
+    elif coarse_mode in ("fused_weight", "fused_weight_gqa"):
         cg_weight_hp = torch.randn(dim, dim, device="cuda", dtype=torch.bfloat16) * (
             0.2 / math.sqrt(dim)
         )
@@ -1239,38 +1243,47 @@ def test_gpu_convrot_int8_sparse_fast_path_parity(
     res_buf = residual.clone()
     ptr_before = res_buf.data_ptr()
 
-    actual = projected_attention(
-        x,
-        qw,
-        kw,
-        vw,
-        ow,
-        head_dim=head_dim,
-        q_bias=qb,
-        k_bias=kb,
-        v_bias=vb,
-        o_bias=ob,
-        q_norm_weight=qn,
-        k_norm_weight=kn,
-        cos=cos,
-        sin=sin,
-        sparse=sparse,
-        sparse_key_blocks=4,
-        force_tile_ids=force_ids,
-        force_tile_counts=force_counts,
-        coarse_gate=cg_tensor,
-        coarse_gate_weight=cg_weight,
-        coarse_gate_bias=cg_bias,
-        coarse_scale=coarse_scale,
-        residual=res_buf,
-        residual_gate=gate,
-        residual_gate_indices=gate_idx,
-        out=res_buf,
-        chunk_rows=128,
-        head_slices=2,
-    )
+    with _CapturePiperOps() as cap:
+        actual = projected_attention(
+            x,
+            qw,
+            kw,
+            vw,
+            ow,
+            head_dim=head_dim,
+            q_bias=qb,
+            k_bias=kb,
+            v_bias=vb,
+            o_bias=ob,
+            q_norm_weight=qn,
+            k_norm_weight=kn,
+            cos=cos,
+            sin=sin,
+            sparse=sparse,
+            sparse_key_blocks=4,
+            force_tile_ids=force_ids,
+            force_tile_counts=force_counts,
+            coarse_gate=cg_tensor,
+            coarse_gate_weight=cg_weight,
+            coarse_gate_bias=cg_bias,
+            coarse_scale=coarse_scale,
+            residual=res_buf,
+            residual_gate=gate,
+            residual_gate_indices=gate_idx,
+            out=res_buf,
+            chunk_rows=128,
+            head_slices=2,
+        )
     assert actual is res_buf
     assert actual.data_ptr() == ptr_before
+    assert (
+        sum(
+            "convrot_int8_sparse_piper_projected_query_attention_residual_add" in op
+            for op in cap.ops
+        )
+        == 2
+    )
+    assert not any(op.endswith("sparse_piper_attention.default") for op in cap.ops)
 
     # Compare against dense-weight reference running the same sparse operator
     ref_cg = (
@@ -2345,6 +2358,204 @@ def test_gpu_sparse_vsa_projected_attention_out_inductor_single_compile(
                 )
                 actual = run_compiled(inp, sparse, block_lengths, res_compiled)
                 assert actual.data_ptr() == res_compiled.data_ptr()
+                torch.testing.assert_close(actual, expected, rtol=2e-2, atol=2e-2)
+                if idx == 0:
+                    warmup_compiles = compile_count
+        assert compile_count == warmup_compiles
+    finally:
+        torch._dynamo.reset()
+
+
+@_gpu
+@pytest.mark.gpu
+@pytest.mark.parametrize(
+    ("head_dim", "q_heads", "kv_heads", "out_dim", "gate_last_dim"),
+    [
+        (64, 4, 1, 256, 1),  # MQA + output buffer reuse + scalar attn_gate
+        (128, 4, 2, 384, 128),  # GQA + narrow output (no reuse) + elementwise attn_gate
+        (128, 6, 2, 768, 1),  # Non-power-of-2 GQA (3:1, QSA-style) + output reuse
+    ],
+)
+def test_gpu_convrot_int8_sparse_gqa_output_op_and_dynamic_compile(
+    head_dim: int,
+    q_heads: int,
+    kv_heads: int,
+    out_dim: int,
+    gate_last_dim: int,
+) -> None:
+    """Verify fused ConvRot INT8 sparse GQA/MQA dispatches fast path and compiles dynamically."""
+    torch.manual_seed(361)
+    q_width = q_heads * head_dim
+    in_dim = q_width
+    qw_hp, kw_hp, vw_hp, ow_hp, qb, kb, vb, ob = _make_dense_weights(
+        in_dim,
+        q_heads,
+        kv_heads,
+        head_dim,
+        out_dim,
+        device="cuda",
+        dtype=torch.bfloat16,
+        with_bias=True,
+        seed=363,
+    )
+    cgw_hp = torch.randn(q_width, in_dim, device="cuda", dtype=torch.bfloat16) * (
+        0.2 / math.sqrt(in_dim)
+    )
+    cgb = torch.randn(q_width, device="cuda", dtype=torch.bfloat16) * 0.05
+    qw, kw, vw, ow, cgw = (_quantize_int8(w) for w in (qw_hp, kw_hp, vw_hp, ow_hp, cgw_hp))
+    qn = torch.randn(head_dim, device="cuda", dtype=torch.bfloat16) * 0.1 + 1.0
+    kn = torch.randn(head_dim, device="cuda", dtype=torch.bfloat16) * 0.1 + 1.0
+    sinks = torch.randn(q_heads, device="cuda", dtype=torch.float32) * 0.25
+    ratios = (*(0.5 if idx % 2 == 0 else 0.75 for idx in range(q_heads - 1)), 1.0)
+    sparse = SparsePiperAttention(ratios, routing="minmax")
+
+    # 1) Eager dispatch verification + parity against dense reference (non-residual output op)
+    seq_eager = 192
+    x_eager = torch.randn(1, seq_eager, in_dim, device="cuda", dtype=torch.bfloat16) * 0.5
+    cos_e, sin_e = _make_rope(seq_eager, head_dim, device="cuda")
+    attn_gate_e = (
+        torch.randn(1, seq_eager, q_heads, gate_last_dim, device="cuda", dtype=torch.bfloat16) * 0.5
+    )
+    block_lengths_e = torch.tensor([64, 41, 53], dtype=torch.int32, device="cuda")
+    with torch.no_grad(), _CapturePiperOps() as cap:
+        actual_e = projected_attention(
+            x_eager,
+            qw,
+            kw,
+            vw,
+            ow,
+            head_dim=head_dim,
+            q_bias=qb,
+            k_bias=kb,
+            v_bias=vb,
+            o_bias=ob,
+            q_norm_weight=qn,
+            k_norm_weight=kn,
+            cos=cos_e,
+            sin=sin_e,
+            sparse=sparse,
+            sparse_key_blocks=3,
+            block_lengths=block_lengths_e,
+            coarse_gate_weight=cgw,
+            coarse_gate_bias=cgb,
+            coarse_scale=0.25,
+            chunk_rows=64,
+            sinks=sinks,
+            attn_gate=attn_gate_e,
+        )
+    assert any("convrot_int8_sparse_piper_projected_query_attention_output" in op for op in cap.ops)
+    assert not any(op.endswith("sparse_piper_attention.default") for op in cap.ops)
+    with torch.no_grad():
+        ref_e = projected_attention(
+            x_eager,
+            qw_hp,
+            kw_hp,
+            vw_hp,
+            ow_hp,
+            head_dim=head_dim,
+            q_bias=qb,
+            k_bias=kb,
+            v_bias=vb,
+            o_bias=ob,
+            q_norm_weight=qn,
+            k_norm_weight=kn,
+            cos=cos_e,
+            sin=sin_e,
+            sparse=sparse,
+            sparse_key_blocks=3,
+            block_lengths=block_lengths_e,
+            coarse_gate=functional.linear(x_eager, cgw_hp, cgb).view(
+                1, seq_eager, q_heads, head_dim
+            ),
+            coarse_scale=0.25,
+            sinks=sinks,
+            attn_gate=attn_gate_e,
+        )
+    for blk, valid in enumerate(block_lengths_e.tolist()):
+        sl = slice(blk * 64, blk * 64 + valid)
+        cos_sim = functional.cosine_similarity(
+            actual_e[:, sl].float().flatten(), ref_e[:, sl].float().flatten(), dim=0
+        )
+        assert cos_sim.item() > 0.99
+        torch.testing.assert_close(actual_e[:, sl], ref_e[:, sl], rtol=1e-1, atol=1e-1)
+
+    # 2) torch.compile(fullgraph=True, dynamic=True) single-compile invariance across seq lengths
+    inductor = torch._dynamo.lookup_backend("inductor")
+    compile_count = 0
+
+    def counting_inductor(gm: torch.fx.GraphModule, example_inputs: list[object]):
+        nonlocal compile_count
+        compile_count += 1
+        return inductor(gm, example_inputs)
+
+    @torch.compile(backend=counting_inductor, fullgraph=True, dynamic=True)
+    def run_compiled(
+        inp: torch.Tensor,
+        c: torch.Tensor,
+        sn: torch.Tensor,
+        ag: torch.Tensor,
+    ) -> torch.Tensor:
+        return piper_kernels.projected_attention(
+            inp,
+            qw,
+            kw,
+            vw,
+            ow,
+            head_dim=head_dim,
+            q_bias=qb,
+            k_bias=kb,
+            v_bias=vb,
+            o_bias=ob,
+            q_norm_weight=qn,
+            k_norm_weight=kn,
+            cos=c,
+            sin=sn,
+            sparse=sparse,
+            sparse_key_blocks=2,
+            coarse_gate_weight=cgw,
+            coarse_gate_bias=cgb,
+            coarse_scale=0.25,
+            chunk_rows=128,
+            sinks=sinks,
+            attn_gate=ag,
+        )
+
+    torch._dynamo.reset()
+    try:
+        with torch.inference_mode():
+            warmup_compiles = 0
+            for idx, seq in enumerate((192, 193, 256)):
+                inp = torch.randn(1, seq, in_dim, device="cuda", dtype=torch.bfloat16) * 0.5
+                c, sn = _make_rope(seq, head_dim, device="cuda")
+                ag = (
+                    torch.randn(1, seq, q_heads, gate_last_dim, device="cuda", dtype=torch.bfloat16)
+                    * 0.5
+                )
+                expected = projected_attention(
+                    inp,
+                    qw,
+                    kw,
+                    vw,
+                    ow,
+                    head_dim=head_dim,
+                    q_bias=qb,
+                    k_bias=kb,
+                    v_bias=vb,
+                    o_bias=ob,
+                    q_norm_weight=qn,
+                    k_norm_weight=kn,
+                    cos=c,
+                    sin=sn,
+                    sparse=sparse,
+                    sparse_key_blocks=2,
+                    coarse_gate_weight=cgw,
+                    coarse_gate_bias=cgb,
+                    coarse_scale=0.25,
+                    chunk_rows=128,
+                    sinks=sinks,
+                    attn_gate=ag,
+                )
+                actual = run_compiled(inp, c, sn, ag)
                 torch.testing.assert_close(actual, expected, rtol=2e-2, atol=2e-2)
                 if idx == 0:
                     warmup_compiles = compile_count
