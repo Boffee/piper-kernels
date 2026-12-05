@@ -1,15 +1,8 @@
-"""Internal quantized MoE FFN operators and expert-major weight storage."""
+"""Internal quantized MoE FFN operators over 3-D expert-major slot weights."""
 
-from ._functional import (
-    MoEActivation,
-    MoEWeightFormat,
-    MoEWeights,
-    moe_ffn,
-)
+from ._functional import MoEActivation, moe_ffn
 
 __all__ = [
     "MoEActivation",
-    "MoEWeightFormat",
-    "MoEWeights",
     "moe_ffn",
 ]

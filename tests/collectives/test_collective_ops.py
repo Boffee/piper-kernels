@@ -33,7 +33,6 @@ from piper_kernels.collectives._reference import (
     reduce_scatter_reference,
 )
 from piper_kernels.ops import (
-    MoEWeights,
     linear_prepared,
     linear_projections,
     prepare_input,
@@ -937,7 +936,7 @@ def _verify_prepare_mailbox_case(
     streams: list[torch.cuda.Stream],
     rows: int,
     hidden: int,
-    weight_obj: ConvRotInt8Tensor | MoEWeights,
+    weight_obj: ConvRotInt8Tensor,
     nw: torch.Tensor,
 ) -> None:
     xs = [_sample_tensor((rows, hidden), torch.bfloat16, device, 9600 + rows + r) for r in range(2)]
@@ -984,7 +983,7 @@ def _verify_prepare_mailbox_case(
         torch.testing.assert_close(norm_outs[r], ref_norm, rtol=1e-2, atol=1e-2)
         prep_r = preps[r]
         assert prep_r is not None
-        if isinstance(weight_obj, ConvRotInt8Tensor):
+        if weight_obj.ndim == 2:
             torch.testing.assert_close(
                 linear_prepared(prep_r, weight_obj),  # type: ignore[arg-type]
                 linear_prepared(ref_prep, weight_obj),
@@ -1066,10 +1065,8 @@ def test_prepare_input_and_linear_projections_with_mailbox_same_device(
         _sample_tensor((48, hidden), torch.bfloat16, device, 9501), group_size=256
     )
     w_dense = _sample_tensor((32, hidden), torch.bfloat16, device, 9502)
-    moe_w = MoEWeights.from_hp(
+    moe_w = ConvRotInt8Tensor.from_hp(
         _sample_tensor((2, 512, hidden), torch.bfloat16, device, 9503),
-        _sample_tensor((2, hidden, 256), torch.bfloat16, device, 9504),
-        weight_format="convrot_int8",
         group_size=256,
     )
     nw = _sample_tensor((hidden,), torch.bfloat16, device, 9505)

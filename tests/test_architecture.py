@@ -151,7 +151,6 @@ _LEGACY_CROSS_FEATURE_IMPORTS: frozenset[tuple[str, str]] = frozenset(
         ("piper_kernels.attention._ops", "piper_kernels.attention._sparse_piper"),
         ("piper_kernels.attention._ops", "piper_kernels.ops._linear"),
         ("piper_kernels.ops._ffn", "piper_kernels.ops._linear"),
-        ("piper_kernels.ops._linear", "piper_kernels.ops._moe"),
         ("piper_kernels.ops._moe", "piper_kernels.ops._linear"),
     }
 )

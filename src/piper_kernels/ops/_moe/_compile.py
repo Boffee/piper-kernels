@@ -19,6 +19,7 @@ from piper_kernels._triton.targets import (
     AcceleratorTarget,
     rdna4_int8_accumulator_seed,
 )
+from piper_kernels.weights.trellis._layout import validate_block_size
 from piper_kernels.weights.trellis._triton import _decode_stream_flags, decode_slots_int8_kernel
 
 from . import (
@@ -730,6 +731,40 @@ def _dispatch_compile(cfg: _CompileConfig) -> dict[str, triton.compiler.Compiled
     return _compile_int8_prefill(cfg, int8_plan.chunk_rows)
 
 
+_SUPPORTED_WEIGHT_FORMATS = ("unquantized", "convrot_int8", "convrot_trellis")
+
+
+def _validate_compile_weight_format(
+    weight_format: str,
+    *,
+    group_size: int,
+    hidden_size: int,
+    intermediate_size: int,
+    accel: AcceleratorTarget,
+    block_size: int,
+) -> None:
+    if weight_format not in _SUPPORTED_WEIGHT_FORMATS:
+        raise ValueError(f"Unsupported MoE weight_format {weight_format!r}")
+    if not accel.supports_trellis_moe:
+        raise ValueError(
+            f"MoE ({weight_format}) requires NVIDIA SM80+ or AMD RDNA4 GPU, got {accel}"
+        )
+    if weight_format == "unquantized":
+        if group_size != 0:
+            raise ValueError(f"Unquantized MoE requires group_size=0, got {group_size}")
+        if hidden_size <= 0 or intermediate_size <= 0:
+            raise ValueError("MoE hidden_size and intermediate_size must be positive")
+        return
+    label = "ConvRot INT8 MoE" if weight_format == "convrot_int8" else "ConvRot Trellis MoE"
+    _ops._validate_convrot_widths(label, group_size, hidden_size, intermediate_size)
+    if weight_format == "convrot_trellis":
+        validate_block_size(block_size)
+        if hidden_size % block_size or intermediate_size % block_size:
+            raise ValueError(
+                f"ConvRot Trellis MoE dimensions must be divisible by block_size {block_size}"
+            )
+
+
 def compile_moe_kernels(  # noqa: PLR0913 - public offline compile contract
     target: GPUTarget,
     *,
@@ -774,7 +809,7 @@ def compile_moe_kernels(  # noqa: PLR0913 - public offline compile contract
         up_bias=up_bias,
     )
     accel = AcceleratorTarget.from_compiler_target(target)
-    _ops.validate_named_weight_format(
+    _validate_compile_weight_format(
         weight_format,
         group_size=resolved_group_size,
         hidden_size=hidden_size,

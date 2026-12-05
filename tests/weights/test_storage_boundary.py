@@ -1089,3 +1089,605 @@ def test_trellis_transcode_into_cuda_parity_act_scale_and_stream_lifetime(
     if with_act_scale:
         assert empty_target.act_per_tensor_scale is not None
         assert empty_target.act_per_tensor_scale.item() == pytest.approx(0.25)
+
+
+# ---------------------------------------------------------------------------
+# 3-D stacked QuantizedWeight, from_slab, and 3-D validate_cpu_slots contracts
+# ---------------------------------------------------------------------------
+
+
+def _make_int8_3d(
+    num_slots: int = 3,
+    out_features: int = 16,
+    in_features: int = 64,
+    *,
+    group_size: int = 16,
+    dtype: torch.dtype = torch.bfloat16,
+    device: str = "cpu",
+) -> ConvRotInt8Tensor:
+    gen = torch.Generator().manual_seed(401)
+    dense = torch.randn((num_slots, out_features, in_features), generator=gen, dtype=dtype) * 0.25
+    return ConvRotInt8Tensor.from_hp(dense.to(device), group_size=group_size)
+
+
+def _make_trellis_3d(
+    num_slots: int = 3,
+    out_features: int = 8,
+    blocks: int = 4,
+    *,
+    block_size: int = 16,
+    group_size: int = 16,
+    widths_per_slot: tuple[tuple[int, ...], ...] = (
+        (4, 8, 12, 8),
+        (8, 12, 4, 8),
+        (12, 4, 8, 12),
+    ),
+    dtype: torch.dtype = torch.bfloat16,
+    device: str = "cpu",
+) -> ConvRotTrellisTensor:
+    gen = torch.Generator().manual_seed(409)
+    bs_chunks: list[torch.Tensor] = []
+    block_scales_list: list[torch.Tensor] = []
+    scale_list: list[torch.Tensor] = []
+    row_offsets_list: list[torch.Tensor] = []
+    slot_offsets_list: list[int] = []
+    cursor = 0
+    for slot in range(num_slots):
+        widths_pattern = widths_per_slot[slot % len(widths_per_slot)]
+        widths = torch.tensor(
+            [widths_pattern[row % len(widths_pattern)] for row in range(out_features)],
+            dtype=torch.int32,
+        )
+        row_offsets = torch.zeros((out_features + 1,), dtype=torch.int32)
+        row_offsets[1:] = widths.cumsum(dim=0)
+        slot_bytes = int(row_offsets[-1].item()) * blocks
+        bits = torch.randint(0, 256, (slot_bytes,), dtype=torch.uint8, generator=gen)
+        bscales = torch.randint(
+            0x68, 0x98, (out_features, blocks), dtype=torch.uint8, generator=gen
+        )
+        sc = torch.rand((out_features, 1), generator=gen, dtype=torch.float32) * 0.05 + 0.01
+        slot_offsets_list.append(cursor)
+        cursor += slot_bytes
+        bs_chunks.append(bits)
+        block_scales_list.append(bscales)
+        scale_list.append(sc)
+        row_offsets_list.append(row_offsets)
+    bitstreams = torch.cat(bs_chunks) if bs_chunks else torch.empty((0,), dtype=torch.uint8)
+    block_scales = (
+        torch.stack(block_scales_list)
+        if block_scales_list
+        else torch.empty((0, out_features, blocks), dtype=torch.uint8)
+    )
+    scale = (
+        torch.stack(scale_list)
+        if scale_list
+        else torch.empty((0, out_features, 1), dtype=torch.float32)
+    )
+    row_offsets = (
+        torch.stack(row_offsets_list)
+        if row_offsets_list
+        else torch.empty((0, out_features + 1), dtype=torch.int32)
+    )
+    slot_offsets = torch.tensor(slot_offsets_list, dtype=torch.int64)
+    return ConvRotTrellisTensor.from_quantized(
+        bitstreams.to(device),
+        block_scales.to(device),
+        scale.to(device),
+        row_offsets.to(device),
+        block_size=block_size,
+        group_size=group_size,
+        logical_dtype=dtype,
+        slot_offsets=slot_offsets.to(device),
+    )
+
+
+def _pack_int8_slab(
+    weight: ConvRotInt8Tensor,
+    *,
+    pad_between: int = 16,
+    pad_tail: int = 12,
+    leading_pad_rows: int = 0,
+) -> tuple[torch.Tensor, dict[str, int], dict[str, tuple[int, ...]]]:
+    num_slots, out_features, in_features = weight.shape
+    q_bytes = out_features * in_features
+    s_offset = ((q_bytes + pad_between + 3) // 4) * 4
+    s_bytes = out_features * 4
+    record_stride = ((s_offset + s_bytes + pad_tail + 3) // 4) * 4
+    backing = torch.zeros(
+        (leading_pad_rows + num_slots, record_stride),
+        dtype=torch.uint8,
+        device=weight.device,
+    )
+    slab = backing[leading_pad_rows:]
+    for s in range(num_slots):
+        slab[s, :q_bytes].copy_(weight.qdata[s].reshape(-1).view(torch.uint8))
+        slab[s, s_offset : s_offset + s_bytes].copy_(weight.scale[s].reshape(-1).view(torch.uint8))
+    return (
+        slab,
+        {"qdata": 0, "scale": s_offset},
+        {"qdata": (out_features, in_features), "scale": (out_features, 1)},
+    )
+
+
+def _pack_trellis_slab(
+    weight: ConvRotTrellisTensor,
+    *,
+    pad_between: int = 16,
+    pad_tail: int = 12,
+    leading_pad_rows: int = 0,
+) -> tuple[torch.Tensor, dict[str, int], dict[str, tuple[int, ...]]]:
+    assert weight.slot_offsets is not None
+    num_slots, out_features, in_features = weight.shape
+    blocks = in_features // weight.block_size
+    max_bs = max(
+        (int(weight.row_offsets[s, -1].item()) * blocks for s in range(num_slots)),
+        default=0,
+    )
+    bs_offset = 0
+    bscale_offset = ((max_bs + pad_between + 3) // 4) * 4
+    bscale_bytes = out_features * blocks
+    scale_offset = ((bscale_offset + bscale_bytes + pad_between + 3) // 4) * 4
+    scale_bytes = out_features * 4
+    row_offset = ((scale_offset + scale_bytes + pad_between + 3) // 4) * 4
+    row_bytes = (out_features + 1) * 4
+    record_stride = ((row_offset + row_bytes + pad_tail + 3) // 4) * 4
+    backing = torch.zeros(
+        (leading_pad_rows + num_slots, record_stride),
+        dtype=torch.uint8,
+        device=weight.device,
+    )
+    slab = backing[leading_pad_rows:]
+    for s in range(num_slots):
+        start = int(weight.slot_offsets[s].item())
+        nbytes = int(weight.row_offsets[s, -1].item()) * blocks
+        slab[s, bs_offset : bs_offset + nbytes].copy_(weight.bitstreams[start : start + nbytes])
+        slab[s, bscale_offset : bscale_offset + bscale_bytes].copy_(
+            weight.block_scales[s].reshape(-1)
+        )
+        slab[s, scale_offset : scale_offset + scale_bytes].copy_(
+            weight.scale[s].reshape(-1).view(torch.uint8)
+        )
+        slab[s, row_offset : row_offset + row_bytes].copy_(
+            weight.row_offsets[s].reshape(-1).view(torch.uint8)
+        )
+    return (
+        slab,
+        {
+            "bitstreams": bs_offset,
+            "block_scales": bscale_offset,
+            "scale": scale_offset,
+            "row_offsets": row_offset,
+        },
+        {
+            "bitstreams": (max_bs,),
+            "block_scales": (out_features, blocks),
+            "scale": (out_features, 1),
+            "row_offsets": (out_features + 1,),
+        },
+    )
+
+
+def test_stacked_3d_int8_and_trellis_storage_round_trip_and_capabilities() -> None:
+    int8_3d = _make_int8_3d()
+    trellis_3d = _make_trellis_3d()
+
+    for weight in (int8_3d, trellis_3d):
+        assert weight.ndim == 3
+        assert weight.capabilities == WeightCapabilities(direct_execution=True)
+        assert weight.to("meta").capabilities == WeightCapabilities(direct_execution=True)
+
+        rebuilt = _assert_zero_copy_storage_round_trip(weight)
+        torch.testing.assert_close(rebuilt.dequantize(), weight.dequantize(), rtol=0, atol=0)
+        _assert_zero_copy_storage_round_trip(weight.to("meta"))
+
+    # 3-D ConvRotInt8Tensor.from_hp matches per-slot 2-D from_hp bit-for-bit.
+    gen = torch.Generator().manual_seed(412)
+    hp = torch.randn((3, 16, 64), generator=gen, dtype=torch.bfloat16) * 0.25
+    stacked_hp = ConvRotInt8Tensor.from_hp(hp, group_size=16)
+    per_slot = [ConvRotInt8Tensor.from_hp(hp[s], group_size=16) for s in range(3)]
+    assert torch.equal(stacked_hp.qdata, torch.stack([w.qdata for w in per_slot]))
+    assert torch.equal(stacked_hp.scale, torch.stack([w.scale for w in per_slot]))
+    torch.testing.assert_close(
+        stacked_hp.dequantize(),
+        torch.stack([w.dequantize() for w in per_slot]),
+        rtol=0,
+        atol=0,
+    )
+
+    # 3-D ConvRotTrellisTensor.dequantize matches per-slot 2-D dequantize bit-for-bit.
+    assert trellis_3d.slot_offsets is not None
+    blocks = trellis_3d.shape[2] // trellis_3d.block_size
+    expected_slots = []
+    for s in range(trellis_3d.shape[0]):
+        start = int(trellis_3d.slot_offsets[s].item())
+        nbytes = int(trellis_3d.row_offsets[s, -1].item()) * blocks
+        slot_w = ConvRotTrellisTensor.from_quantized(
+            trellis_3d.bitstreams[start : start + nbytes],
+            trellis_3d.block_scales[s],
+            trellis_3d.scale[s],
+            trellis_3d.row_offsets[s],
+            block_size=trellis_3d.block_size,
+            group_size=trellis_3d.group_size,
+            logical_dtype=trellis_3d.dtype,
+        )
+        expected_slots.append(slot_w.dequantize())
+    torch.testing.assert_close(trellis_3d.dequantize(), torch.stack(expected_slots), rtol=0, atol=0)
+
+    # 2-D ConvRotTrellisTensor as_storage omits slot_offsets; 3-D includes it.
+    assert "slot_offsets" not in _make_trellis_uniform_widths().as_storage()[0]
+    assert "slot_offsets" in trellis_3d.as_storage()[0]
+
+    # Empty 0-slot 3-D weights round-trip cleanly.
+    empty_int8 = ConvRotInt8Tensor.from_hp(
+        torch.empty((0, 16, 64), dtype=torch.bfloat16), group_size=16
+    )
+    assert empty_int8.shape == (0, 16, 64)
+    assert empty_int8.dequantize().shape == (0, 16, 64)
+    _assert_zero_copy_storage_round_trip(empty_int8)
+
+    empty_trellis = _make_trellis_3d(num_slots=0)
+    assert empty_trellis.shape == (0, 8, 64)
+    assert empty_trellis.dequantize().shape == (0, 8, 64)
+    _assert_zero_copy_storage_round_trip(empty_trellis)
+
+
+def test_from_slab_int8_zero_copy_and_edge_cases() -> None:
+    int8_3d = _make_int8_3d()
+    slab, offsets, shapes = _pack_int8_slab(int8_3d)
+    meta = {"group_size": int8_3d.group_size, "dtype": int8_3d.dtype}
+
+    # Both (out, 1) and (out,) scale shapes work zero-copy and canonicalize to [S, out, 1].
+    for scale_shape in ((16, 1), (16,)):
+        wrapped = ConvRotInt8Tensor.from_slab(slab, offsets, {**shapes, "scale": scale_shape}, meta)
+        assert isinstance(wrapped, ConvRotInt8Tensor)
+        assert wrapped.shape == int8_3d.shape
+        assert wrapped.scale.shape == (3, 16, 1)
+        assert wrapped.qdata.untyped_storage().data_ptr() == slab.untyped_storage().data_ptr()
+        assert wrapped.scale.untyped_storage().data_ptr() == slab.untyped_storage().data_ptr()
+        assert not wrapped.qdata.is_contiguous()
+        assert not wrapped.scale.is_contiguous()
+        torch.testing.assert_close(wrapped.dequantize(), int8_3d.dequantize(), rtol=0, atol=0)
+        _assert_zero_copy_storage_round_trip(wrapped)
+
+    # Sliced slab with non-zero storage_offset preserves exact offsets and values.
+    sliced_slab, sliced_offsets, sliced_shapes = _pack_int8_slab(int8_3d, leading_pad_rows=2)
+    assert sliced_slab.storage_offset() > 0
+    sliced_int8 = ConvRotInt8Tensor.from_slab(sliced_slab, sliced_offsets, sliced_shapes, meta)
+    assert (
+        sliced_int8.qdata.untyped_storage().data_ptr() == sliced_slab.untyped_storage().data_ptr()
+    )
+    torch.testing.assert_close(sliced_int8.dequantize(), int8_3d.dequantize(), rtol=0, atol=0)
+
+    # Meta slab & 0-slot slab for INT8.
+    meta_int8 = ConvRotInt8Tensor.from_slab(slab.to("meta"), offsets, shapes, meta)
+    assert meta_int8.device.type == "meta"
+    assert meta_int8.shape == int8_3d.shape
+    empty_int8 = ConvRotInt8Tensor.from_slab(slab[:0], offsets, shapes, meta)
+    assert empty_int8.shape == (0, 16, 64)
+    assert empty_int8.dequantize().shape == (0, 16, 64)
+
+
+def test_from_slab_trellis_zero_copy_and_edge_cases() -> None:
+    # ConvRotTrellisTensor.from_slab: with and without optional "bitstreams" in slot_shapes,
+    # both (out, 1) and (out,) scale shapes, and sliced slab with non-zero storage_offset.
+    trellis_3d = _make_trellis_3d()
+    t_slab, t_offsets, t_shapes = _pack_trellis_slab(trellis_3d)
+    t_meta = {
+        "block_size": trellis_3d.block_size,
+        "group_size": trellis_3d.group_size,
+        "dtype": trellis_3d.dtype,
+    }
+    shapes_no_bs = {k: v for k, v in t_shapes.items() if k != "bitstreams"}
+    for cand_shapes in (t_shapes, shapes_no_bs, {**shapes_no_bs, "scale": (8,)}):
+        wrapped_t = ConvRotTrellisTensor.from_slab(t_slab, t_offsets, cand_shapes, t_meta)
+        assert isinstance(wrapped_t, ConvRotTrellisTensor)
+        assert wrapped_t.shape == trellis_3d.shape
+        assert wrapped_t.scale.shape == (3, 8, 1)
+        assert wrapped_t.slot_offsets is not None
+        expected_slot_offsets = (
+            torch.arange(3, dtype=torch.int64) * t_slab.shape[1] + t_offsets["bitstreams"]
+        )
+        assert torch.equal(wrapped_t.slot_offsets, expected_slot_offsets)
+        for buf in (
+            wrapped_t.bitstreams,
+            wrapped_t.block_scales,
+            wrapped_t.scale,
+            wrapped_t.row_offsets,
+        ):
+            assert buf.untyped_storage().data_ptr() == t_slab.untyped_storage().data_ptr()
+        torch.testing.assert_close(wrapped_t.dequantize(), trellis_3d.dequantize(), rtol=0, atol=0)
+        _assert_zero_copy_storage_round_trip(wrapped_t)
+
+    # Sliced Trellis slab with non-zero storage_offset.
+    sliced_t_slab, sliced_t_offsets, sliced_t_shapes = _pack_trellis_slab(
+        trellis_3d, leading_pad_rows=2
+    )
+    assert sliced_t_slab.storage_offset() > 0
+    sliced_trellis = ConvRotTrellisTensor.from_slab(
+        sliced_t_slab, sliced_t_offsets, sliced_t_shapes, t_meta
+    )
+    torch.testing.assert_close(sliced_trellis.dequantize(), trellis_3d.dequantize(), rtol=0, atol=0)
+
+    # Meta slab & 0-slot slab for Trellis.
+    meta_trellis = ConvRotTrellisTensor.from_slab(t_slab.to("meta"), t_offsets, t_shapes, t_meta)
+    assert meta_trellis.device.type == "meta"
+    assert meta_trellis.shape == trellis_3d.shape
+    empty_trellis = ConvRotTrellisTensor.from_slab(t_slab[:0], t_offsets, t_shapes, t_meta)
+    assert empty_trellis.shape == (0, 8, 64)
+    assert empty_trellis.slot_offsets is not None
+    assert empty_trellis.slot_offsets.shape == (0,)
+
+    # Inference-mode parity for static slot_offsets across both inference and normal slabs.
+    with torch.inference_mode():
+        inf_slab = t_slab.clone()
+        wrapped_inf = ConvRotTrellisTensor.from_slab(inf_slab, t_offsets, t_shapes, t_meta)
+        wrapped_non_inf = ConvRotTrellisTensor.from_slab(t_slab, t_offsets, t_shapes, t_meta)
+    assert wrapped_inf.slot_offsets is not None
+    assert wrapped_inf.slot_offsets.is_inference()
+    assert wrapped_non_inf.slot_offsets is not None
+    assert not wrapped_non_inf.slot_offsets.is_inference()
+
+
+def test_from_slab_validation_rejections() -> None:
+    int8_3d = _make_int8_3d()
+    slab, offsets, shapes = _pack_int8_slab(int8_3d)
+    meta = {"group_size": int8_3d.group_size, "dtype": int8_3d.dtype}
+
+    with pytest.raises(NotImplementedError, match="does not implement slab wrapping"):
+        QuantizedWeight.from_slab(slab, offsets, shapes, meta)
+    with pytest.raises(TypeError, match=r"plain torch\.Tensor"):
+        ConvRotInt8Tensor.from_slab(int8_3d, offsets, shapes, meta)
+    with pytest.raises(ValueError, match="2-D uint8"):
+        ConvRotInt8Tensor.from_slab(slab.reshape(-1), offsets, shapes, meta)
+    with pytest.raises(ValueError, match="2-D uint8"):
+        ConvRotInt8Tensor.from_slab(slab.view(torch.int8), offsets, shapes, meta)
+    with pytest.raises(ValueError, match="contiguous"):
+        ConvRotInt8Tensor.from_slab(slab[:, ::2], offsets, shapes, meta)
+    with pytest.raises(ValueError, match="missing field_offsets"):
+        ConvRotInt8Tensor.from_slab(slab, {"qdata": 0}, shapes, meta)
+    with pytest.raises(ValueError, match="unexpected field_offsets"):
+        ConvRotInt8Tensor.from_slab(slab, {**offsets, "extra": 0}, shapes, meta)
+    with pytest.raises(ValueError, match="non-negative"):
+        ConvRotInt8Tensor.from_slab(slab, {"qdata": -4, "scale": offsets["scale"]}, shapes, meta)
+    with pytest.raises(ValueError, match="missing slot_shapes"):
+        ConvRotInt8Tensor.from_slab(slab, offsets, {"qdata": (16, 64)}, meta)
+    with pytest.raises(ValueError, match="unexpected slot_shapes"):
+        ConvRotInt8Tensor.from_slab(slab, offsets, {**shapes, "extra": (1,)}, meta)
+    with pytest.raises(ValueError, match="exceeds record_stride"):
+        ConvRotInt8Tensor.from_slab(slab, {"qdata": 0, "scale": slab.shape[1] - 4}, shapes, meta)
+    with pytest.raises(ValueError, match="aligned to 4 bytes"):
+        ConvRotInt8Tensor.from_slab(slab, {"qdata": 0, "scale": offsets["scale"] + 2}, shapes, meta)
+    misaligned_slab = torch.zeros((3, slab.shape[1] + 2), dtype=torch.uint8)
+    with pytest.raises(ValueError, match="aligned to 4 bytes"):
+        ConvRotInt8Tensor.from_slab(misaligned_slab, offsets, shapes, meta)
+    misaligned_offset = torch.zeros((3 * slab.shape[1] + 2,), dtype=torch.uint8)[2:].view(
+        3, slab.shape[1]
+    )
+    with pytest.raises(ValueError, match="aligned to 4 bytes"):
+        ConvRotInt8Tensor.from_slab(misaligned_offset, offsets, shapes, meta)
+
+    trellis_3d = _make_trellis_3d()
+    t_slab, t_offsets, t_shapes = _pack_trellis_slab(trellis_3d)
+    t_meta = {
+        "block_size": trellis_3d.block_size,
+        "group_size": trellis_3d.group_size,
+        "dtype": trellis_3d.dtype,
+    }
+    with pytest.raises(ValueError, match="4-byte aligned"):
+        ConvRotTrellisTensor.from_slab(t_slab, {**t_offsets, "bitstreams": 2}, t_shapes, t_meta)
+    with pytest.raises(ValueError, match="exceeds record_stride"):
+        ConvRotTrellisTensor.from_slab(
+            t_slab, t_offsets, {**t_shapes, "bitstreams": (t_slab.shape[1] + 4,)}, t_meta
+        )
+    with pytest.raises(ValueError, match="slot_shapes\\['row_offsets'\\]"):
+        ConvRotTrellisTensor.from_slab(t_slab, t_offsets, {**t_shapes, "row_offsets": (8,)}, t_meta)
+
+
+def test_trellis_3d_validate_cpu_slots() -> None:
+    trellis_3d = _make_trellis_3d()
+    assert trellis_3d.slot_offsets is not None
+    meta_3d = trellis_3d.to("meta")
+
+    # CPU 3-D validates using self.slot_offsets when omitted, or with explicit cpu_slots.
+    trellis_3d.validate_cpu_slots({"row_offsets": trellis_3d.row_offsets})
+    trellis_3d.validate_cpu_slots(
+        {"row_offsets": trellis_3d.row_offsets, "slot_offsets": trellis_3d.slot_offsets}
+    )
+    meta_3d.validate_cpu_slots(
+        {"row_offsets": trellis_3d.row_offsets, "slot_offsets": trellis_3d.slot_offsets}
+    )
+
+    # Single-slot meta weight can validate with row_offsets alone (slot_offsets optional).
+    single = _make_trellis_3d(num_slots=1)
+    single.to("meta").validate_cpu_slots({"row_offsets": single.row_offsets})
+
+    # Empty 0-slot meta weight validates cleanly.
+    empty = _make_trellis_3d(num_slots=0)
+    assert empty.slot_offsets is not None
+    empty.to("meta").validate_cpu_slots(
+        {"row_offsets": empty.row_offsets, "slot_offsets": empty.slot_offsets}
+    )
+
+    # Format-agnostic callers passing only cls.cpu_validated_slots ("row_offsets",)
+    # validate row starts, widths, and total bitstream capacity without knowing slot_offsets.
+    meta_3d.validate_cpu_slots({"row_offsets": trellis_3d.row_offsets})
+    short_meta = ConvRotTrellisTensor.from_quantized(
+        torch.empty((4,), dtype=torch.uint8, device="meta"),
+        trellis_3d.block_scales.to("meta"),
+        trellis_3d.scale.to("meta"),
+        trellis_3d.row_offsets.to("meta"),
+        block_size=trellis_3d.block_size,
+        group_size=trellis_3d.group_size,
+        logical_dtype=trellis_3d.dtype,
+        slot_offsets=trellis_3d.slot_offsets.to("meta"),
+    )
+    with pytest.raises(ValueError, match="shorter than row_offsets requires"):
+        short_meta.validate_cpu_slots({"row_offsets": trellis_3d.row_offsets})
+
+    # Non-zero slot start row_offsets[:, 0] != 0 rejected.
+    bad_start = trellis_3d.row_offsets.clone()
+    bad_start[1, :] += 4
+    with pytest.raises(ValueError, match="start at 0"):
+        meta_3d.validate_cpu_slots(
+            {"row_offsets": bad_start, "slot_offsets": trellis_3d.slot_offsets}
+        )
+
+    # Out-of-range / non-4-byte-multiple row width rejected.
+    bad_width = trellis_3d.row_offsets.clone()
+    bad_width[0, 1:] += 2
+    with pytest.raises(ValueError, match="multiples of 4"):
+        meta_3d.validate_cpu_slots(
+            {"row_offsets": bad_width, "slot_offsets": trellis_3d.slot_offsets}
+        )
+
+    # Negative / unaligned / out-of-bounds slot_offsets rejected.
+    bad_neg = trellis_3d.slot_offsets.clone()
+    bad_neg[0] = -4
+    with pytest.raises(ValueError, match="slot_offsets"):
+        meta_3d.validate_cpu_slots({"row_offsets": trellis_3d.row_offsets, "slot_offsets": bad_neg})
+
+    bad_align = trellis_3d.slot_offsets.clone()
+    bad_align[1] += 2
+    with pytest.raises(ValueError, match="multiples of 4"):
+        meta_3d.validate_cpu_slots(
+            {"row_offsets": trellis_3d.row_offsets, "slot_offsets": bad_align}
+        )
+
+    bad_overflow = trellis_3d.slot_offsets.clone()
+    bad_overflow[-1] = trellis_3d.bitstreams.numel()
+    with pytest.raises(ValueError, match="shorter than"):
+        meta_3d.validate_cpu_slots(
+            {"row_offsets": trellis_3d.row_offsets, "slot_offsets": bad_overflow}
+        )
+
+    # Wrong shape/dtype or non-CPU tensor rejected.
+    with pytest.raises(ValueError, match="2-D int32"):
+        meta_3d.validate_cpu_slots(
+            {
+                "row_offsets": trellis_3d.row_offsets.to(torch.int64),
+                "slot_offsets": trellis_3d.slot_offsets,
+            }
+        )
+    with pytest.raises(ValueError, match="1-D int64"):
+        meta_3d.validate_cpu_slots(
+            {
+                "row_offsets": trellis_3d.row_offsets,
+                "slot_offsets": trellis_3d.slot_offsets.to(torch.int32),
+            }
+        )
+    with pytest.raises(ValueError, match="materialized CPU"):
+        meta_3d.validate_cpu_slots(
+            {
+                "row_offsets": trellis_3d.row_offsets.to("meta"),
+                "slot_offsets": trellis_3d.slot_offsets,
+            }
+        )
+
+
+def test_stacked_3d_rejects_2d_only_operations_and_invalid_options() -> None:
+    int8_3d = _make_int8_3d()
+    trellis_3d = _make_trellis_3d()
+    x = torch.randn((2, 64), dtype=torch.bfloat16)
+
+    for w in (int8_3d, trellis_3d):
+        with pytest.raises(NotImplementedError):
+            _ = w.t()
+        with pytest.raises(NotImplementedError):
+            _ = w.mT
+        with pytest.raises((NotImplementedError, ValueError)):
+            F.linear(x, w)
+        with pytest.raises((NotImplementedError, ValueError)):
+            F.embedding(torch.tensor([0, 1]), w)
+        with pytest.raises(NotImplementedError, match="2-D"):
+            w.row_slice_plan(0, 2)
+        with pytest.raises(NotImplementedError, match="2-D"):
+            w.col_slice_plan(0, 32)
+        with pytest.raises(NotImplementedError):
+            w.empty_active(ConvRotInt8Tensor, device="meta")
+        with pytest.raises(NotImplementedError):
+            w.transcode_into(torch.empty((3, 16, 64), dtype=torch.bfloat16))
+
+    with pytest.raises(ValueError, match="2-D"):
+        piper_kernels.ops.ffn(x, int8_3d, int8_3d)
+    with pytest.raises(ValueError, match="2-D"):
+        piper_kernels.ops.ffn(x, trellis_3d, trellis_3d)
+
+    # act_per_tensor_scale rejected on 3-D; slot_offsets rejected on 2-D.
+    act_scale = torch.tensor(0.25, dtype=torch.float32)
+    with pytest.raises(ValueError, match="act_per_tensor_scale"):
+        ConvRotInt8Tensor.from_hp(
+            torch.randn((2, 16, 64), dtype=torch.bfloat16),
+            group_size=16,
+            act_per_tensor_scale=act_scale,
+        )
+    with pytest.raises(ValueError, match="act_per_tensor_scale"):
+        ConvRotTrellisTensor.from_quantized(
+            trellis_3d.bitstreams,
+            trellis_3d.block_scales,
+            trellis_3d.scale,
+            trellis_3d.row_offsets,
+            block_size=trellis_3d.block_size,
+            group_size=trellis_3d.group_size,
+            logical_dtype=trellis_3d.dtype,
+            slot_offsets=trellis_3d.slot_offsets,
+            act_per_tensor_scale=act_scale,
+        )
+    trellis_2d = _make_trellis_uniform_widths()
+    with pytest.raises(ValueError, match="slot_offsets"):
+        ConvRotTrellisTensor.from_quantized(
+            trellis_2d.bitstreams,
+            trellis_2d.block_scales,
+            trellis_2d.scale,
+            trellis_2d.row_offsets,
+            block_size=trellis_2d.block_size,
+            group_size=trellis_2d.group_size,
+            logical_dtype=trellis_2d.dtype,
+            slot_offsets=torch.zeros((1,), dtype=torch.int64),
+        )
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA or ROCm GPU")
+def test_stacked_3d_from_slab_and_dequantize_gpu_parity() -> None:
+    int8_cpu = _make_int8_3d()
+    int8_slab, int8_offsets, int8_shapes = _pack_int8_slab(int8_cpu)
+    int8_gpu = ConvRotInt8Tensor.from_slab(
+        int8_slab.to("cuda"),
+        int8_offsets,
+        int8_shapes,
+        {"group_size": int8_cpu.group_size, "dtype": int8_cpu.dtype},
+    )
+    assert (
+        int8_gpu.qdata.untyped_storage().data_ptr() == int8_gpu.scale.untyped_storage().data_ptr()
+    )
+    torch.testing.assert_close(int8_gpu.dequantize().cpu(), int8_cpu.dequantize(), rtol=0, atol=0)
+
+    trellis_cpu = _make_trellis_3d()
+    t_slab, t_offsets, t_shapes = _pack_trellis_slab(trellis_cpu)
+    t_gpu_slab = t_slab.to("cuda")
+    trellis_gpu = ConvRotTrellisTensor.from_slab(
+        t_gpu_slab,
+        t_offsets,
+        t_shapes,
+        {
+            "block_size": trellis_cpu.block_size,
+            "group_size": trellis_cpu.group_size,
+            "dtype": trellis_cpu.dtype,
+        },
+    )
+    assert trellis_gpu.slot_offsets is not None
+    assert trellis_gpu.slot_offsets.device == t_gpu_slab.device
+    assert (
+        trellis_gpu.bitstreams.untyped_storage().data_ptr()
+        == t_gpu_slab.untyped_storage().data_ptr()
+    )
+    torch.testing.assert_close(
+        trellis_gpu.dequantize().cpu(), trellis_cpu.dequantize(), rtol=0, atol=0
+    )
+    # GPU validate_cpu_slots validates using CPU shadow tensors without GPU sync.
+    trellis_gpu.validate_cpu_slots(
+        {
+            "row_offsets": trellis_cpu.row_offsets,
+            "slot_offsets": trellis_gpu.slot_offsets.cpu(),
+        }
+    )

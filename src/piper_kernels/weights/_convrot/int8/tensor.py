@@ -1,6 +1,6 @@
 """Rotated INT8 W8A8 tensor subclass."""
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any, ClassVar, Self
 
 import torch
@@ -19,10 +19,14 @@ from piper_kernels.weights._dispatch import (
     RowSlicePlan,
     SlotSpan,
     WeightCapabilities,
+    is_slot_contiguous,
     require_untransposed,
+    slab_strided_view,
     strided_2d_slot_span,
     validate_col_slice_bounds,
     validate_row_slice_bounds,
+    validate_slab_mappings,
+    validate_slab_tensor,
 )
 from piper_kernels.weights._matmul import register_matrix_ops
 from piper_kernels.weights._update import UpdatableWeightMixin, register_update_ops
@@ -34,17 +38,19 @@ from . import _update
 class ConvRotInt8Tensor(UpdatableWeightMixin, QuantizedWeight):  # pyright: ignore[reportIncompatibleMethodOverride]
     """INT8 rotated weight with per-output scale and logical floating dtype.
 
-    Use :meth:`from_quantized` for existing quantized storage or :meth:`from_hp`
-    to rotate and quantize a floating-point weight. Linear weights are 2-D;
-    causal 3x3x3 convolution weights have logical shape ``[out, in, 3, 3, 3]``
-    and packed shape ``[out, 3, 3, 3, in]``. Both use one scale per output.
+    Use :meth:`from_quantized` for existing quantized storage, :meth:`from_slab`
+    to wrap an interleaved 1-DMA byte slab zero-copy, or :meth:`from_hp` to
+    rotate and quantize a floating-point weight. Linear weights are 2-D
+    ``[out, in]``; stacked slot weights are 3-D ``[num_slots, out, in]`` (accepting
+    arbitrary non-overlapping outer ``stride(0)``); causal 3x3x3 convolution
+    weights have logical shape ``[out, in, 3, 3, 3]`` and packed shape
+    ``[out, 3, 3, 3, in]``. All layouts use one scale per output channel.
 
     Convolution execution requires a finite positive FP32 scalar tensor in
     ``act_per_tensor_scale``, on the weight device. It is checkpoint storage,
-    moved and serialized with the weight. Linear execution
-    uses this scale when present, or dynamic per-row scaling when it is None.
-    Calibrate the input after any activation and rotation for the chosen group size.
-    Weight conversion and dequantization alone do not need an activation scale.
+    moved and serialized with the weight. Linear execution uses this scale when
+    present, or dynamic per-row scaling when it is None. 3-D stacked weights use
+    dynamic per-row scaling only and reject ``act_per_tensor_scale``.
     """
 
     _format_name: ClassVar[str] = "ConvRot INT8"
@@ -67,10 +73,12 @@ class ConvRotInt8Tensor(UpdatableWeightMixin, QuantizedWeight):  # pyright: igno
         transposed: bool = False,
     ) -> "ConvRotInt8Tensor":
         validate_storage(qdata, scale, group_size, dtype)
+        if qdata.ndim == 3 and act_per_tensor_scale is not None:
+            raise ValueError("ConvRot INT8 3-D weights do not support act_per_tensor_scale")
         validate_activation_scale(act_per_tensor_scale, qdata.device)
         if type(transposed) is not bool:
             raise TypeError("ConvRot INT8 transposed must be bool")
-        if qdata.ndim == 5 and transposed:
+        if qdata.ndim != 2 and transposed:
             raise NotImplementedError("ConvRot INT8 transpose requires a 2-D weight")
         shape = (
             (qdata.shape[0], qdata.shape[4], *qdata.shape[1:4]) if qdata.ndim == 5 else qdata.shape
@@ -127,13 +135,36 @@ class ConvRotInt8Tensor(UpdatableWeightMixin, QuantizedWeight):  # pyright: igno
         """Build a weight from quantized storage and canonicalize its layout.
 
         ``qdata`` contains the rotated INT8 weight and ``scale`` contains one
-        float32 value per output channel. A flat scale or an ``[out, 1]``
-        scale is accepted. ``logical_dtype`` controls the wrapper's floating
-        dtype and default dequantization dtype. Convolution qdata has shape
-        ``[out, 3, 3, 3, in]``. Contiguous checkpoint storage is reused without
-        copying; noncontiguous storage is canonicalized. The optional static
-        activation scale is retained directly and must be finite and positive.
+        float32 value per output channel. A flat scale or a trailing-1 scale is
+        accepted for 2-D, 3-D, and 5-D weights. ``logical_dtype`` controls the
+        wrapper's floating dtype and default dequantization dtype. Slot-contiguous
+        3-D storage (including interleaved 1-DMA slab views) and contiguous
+        2-D/5-D storage are reused without copying; non-contiguous storage is
+        canonicalized.
         """
+        if qdata.ndim == 3:
+            num_slots, out_features = qdata.shape[0], qdata.shape[1]
+            valid_scale_shapes = ((num_slots, out_features), (num_slots, out_features, 1))
+            if tuple(scale.shape) not in valid_scale_shapes:
+                raise ValueError(
+                    "ConvRot INT8 3-D from_quantized scale must have shape "
+                    f"{(num_slots, out_features)} or {(num_slots, out_features, 1)}, "
+                    f"got {tuple(scale.shape)}"
+                )
+            canonical_scale = scale.unsqueeze(2) if scale.ndim == 2 else scale
+            canonical_qdata = qdata if is_slot_contiguous(qdata) else qdata.contiguous()
+            canonical_scale = (
+                canonical_scale
+                if is_slot_contiguous(canonical_scale)
+                else canonical_scale.contiguous()
+            )
+            return cls(
+                canonical_qdata,
+                canonical_scale,
+                group_size,
+                logical_dtype,
+                act_per_tensor_scale,
+            )
         if qdata.ndim in (2, 5):
             out_features = qdata.shape[0]
             valid_scale_shapes = ((out_features,), (out_features, 1))
@@ -151,6 +182,53 @@ class ConvRotInt8Tensor(UpdatableWeightMixin, QuantizedWeight):  # pyright: igno
         )
 
     @classmethod
+    def from_slab(
+        cls,
+        slab: torch.Tensor,
+        field_offsets: Mapping[str, int],
+        slot_shapes: Mapping[str, Sequence[int]],
+        metadata: Mapping[str, Any],
+    ) -> Self:
+        """Wrap a 2-D ``uint8[num_slots, record_stride]`` byte slab zero-copy as a 3-D weight."""
+        validate_slab_tensor(slab, cls_name=cls.__name__)
+        offsets, shapes = validate_slab_mappings(
+            cls.__name__,
+            field_offsets,
+            slot_shapes,
+            required_fields=("qdata", "scale"),
+        )
+        qdata_shape = shapes["qdata"]
+        if len(qdata_shape) != 2:
+            raise ValueError(
+                f"{cls.__name__} from_slab slot_shapes['qdata'] must be 2-D (out, in), "
+                f"got {qdata_shape}"
+            )
+        out_features = qdata_shape[0]
+        raw_scale_shape = shapes["scale"]
+        if raw_scale_shape not in ((out_features,), (out_features, 1)):
+            raise ValueError(
+                f"{cls.__name__} from_slab slot_shapes['scale'] must be {(out_features,)} or "
+                f"{(out_features, 1)}, got {raw_scale_shape}"
+            )
+        qdata = slab_strided_view(
+            slab,
+            name="qdata",
+            byte_offset=offsets["qdata"],
+            dtype=torch.int8,
+            slot_shape=qdata_shape,
+            cls_name=cls.__name__,
+        )
+        scale = slab_strided_view(
+            slab,
+            name="scale",
+            byte_offset=offsets["scale"],
+            dtype=torch.float32,
+            slot_shape=(out_features, 1),
+            cls_name=cls.__name__,
+        )
+        return cls.from_storage({"qdata": qdata, "scale": scale}, metadata)
+
+    @classmethod
     def from_hp(
         cls,
         hp_tensor: torch.Tensor,
@@ -160,6 +238,8 @@ class ConvRotInt8Tensor(UpdatableWeightMixin, QuantizedWeight):  # pyright: igno
     ) -> "ConvRotInt8Tensor":
         """Rotate and quantize a high-precision weight into ConvRot INT8 storage."""
         source = hp_tensor.detach()
+        if source.ndim == 3 and act_per_tensor_scale is not None:
+            raise ValueError("ConvRot INT8 3-D weights do not support act_per_tensor_scale")
         qdata, scale = quantize_weight(source, group_size)
         return cls(qdata, scale, group_size, source.dtype, act_per_tensor_scale)
 
@@ -174,6 +254,8 @@ class ConvRotInt8Tensor(UpdatableWeightMixin, QuantizedWeight):  # pyright: igno
     def _validate_storage_for_export(self) -> None:
         require_untransposed(self, "storage export")
         validate_storage(self.qdata, self.scale, self.group_size, self.dtype)
+        if self.ndim == 3 and self.act_per_tensor_scale is not None:
+            raise ValueError("ConvRot INT8 3-D weights do not support act_per_tensor_scale")
         validate_activation_scale(self.act_per_tensor_scale, self.device)
 
     @property
@@ -188,6 +270,8 @@ class ConvRotInt8Tensor(UpdatableWeightMixin, QuantizedWeight):  # pyright: igno
                 add_update=True,
                 column_sharding=True,
             )
+        if self.ndim == 3:
+            return WeightCapabilities(direct_execution=True)
         if self.ndim == 5:
             return WeightCapabilities(
                 direct_execution=(
