@@ -1,338 +1,102 @@
-"""Offload-first quantized MoE FFN operators and expert-major weight storage."""
+"""Offload-first unquantized and quantized MoE FFN operators over 3-D slot weights."""
 
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
-from typing import Any, Literal
 
 import torch
 
 from piper_kernels._input_activations import ActivationSpec
-from piper_kernels.ops._linear._ops import PreparedInput, prepare_input
-from piper_kernels.weights._convrot.int8._quantization import quantize_weight
-from piper_kernels.weights.trellis import TrellisStorage
-from piper_kernels.weights.trellis._layout import (
-    TrellisLayout,
-    resolve_block_size,
-    resolve_layout,
-)
+from piper_kernels.ops._linear._ops import PreparedInput
+from piper_kernels.weights._convrot.int8.tensor import ConvRotInt8Tensor
+from piper_kernels.weights._convrot.trellis.tensor import ConvRotTrellisTensor
+from piper_kernels.weights._dispatch import QuantizedWeight
 
 from . import _ops
-from .reference import (
-    MoEActivation,
-    _autocast_disabled,
-    is_gated_activation,
-    validate_moe_activation,
-)
-
-type MoEWeightFormat = Literal["unquantized", "convrot_int8", "convrot_trellis"]
+from .reference import MoEActivation, validate_moe_activation
 
 _SUPPORTED_LOGICAL_DTYPES = _ops._SUPPORTED_LOGICAL_DTYPES
 
 
-@dataclass(frozen=True, slots=True)
-class MoEWeights:
-    """Zero-copy view of expert-major unquantized or quantized MoE weights (``[num_slots, ...]``).
-
-    All multi-dimensional per-slot tensors accept an arbitrary non-overlapping outer
-    ``stride(0)`` (contiguous within each expert slot) so interleaved per-slot slab pools
-    wrap zero-copy without repacking.
-
-    For ``"convrot_trellis"``, every weight uses 4-byte-aligned 1-D variable-row storage:
-    contiguous 1-D ``qdata`` (uint8 ``[total_bytes]`` with ``total_bytes % 4 == 0``),
-    required ``row_offsets`` (int32 ``[num_slots, out + 1]``), and required ``slot_offsets``
-    (int64 ``[num_slots]``). Interleaved 1-DMA slab pools wrap zero-copy by passing
-    ``slab.view(-1)`` for ``qdata`` with static ``slot_offsets`` alongside outer-strided
-    ``block_scales``, ``scale``, and ``row_offsets`` views. Wrapping and dispatch perform no
-    host readbacks: callers must ensure ``row_offsets`` starts at 0 per slot with per-row
-    diffs ``row_offsets[s, r + 1] - row_offsets[s, r]`` (guard-free stored bytes per block)
-    being multiples of ``max(4, block_size // 16)`` in ``[block_size // 4, 3 * block_size // 4]``
-    with each slot fitting in ``qdata.numel() - slot_offsets[s]``, and ``slot_offsets``
-    entries are non-negative multiples of 4 within ``qdata.numel()``. ``block_scales`` stores
-    ``uint8`` fixed-point block scales ``m_b = code & 63`` (all 256 byte values are valid).
-    """
-
-    gate_up_qdata: torch.Tensor
-    gate_up_scale: torch.Tensor | None
-    down_qdata: torch.Tensor
-    down_scale: torch.Tensor | None
-    logical_dtype: torch.dtype
-    group_size: int = 0
-    activation_fn: MoEActivation = "swiglu"
-    up_first: bool = False
-    gate_up_block_scales: torch.Tensor | None = None
-    down_block_scales: torch.Tensor | None = None
-    gate_up_row_offsets: torch.Tensor | None = None
-    down_row_offsets: torch.Tensor | None = None
-    gate_up_slot_offsets: torch.Tensor | None = None
-    down_slot_offsets: torch.Tensor | None = None
-    gate_up_block_size: int = 0
-    down_block_size: int = 0
-    gate_bound: float | None = None
-    up_bound: float | None = None
-    gate_alpha: float | None = None
-    up_bias: float | None = None
-
-    def _weight_storage(self) -> _ops._MoEWeightStorage:
-        return _ops._MoEWeightStorage(
-            gate_up_qdata=self.gate_up_qdata,
-            gate_up_scale=self.gate_up_scale,
-            down_qdata=self.down_qdata,
-            down_scale=self.down_scale,
-            group_size=self.group_size,
-            activation_fn=self.activation_fn,
-            up_first=self.up_first,
-            gate_up_block_scales=self.gate_up_block_scales,
-            down_block_scales=self.down_block_scales,
-            gate_up_row_offsets=self.gate_up_row_offsets,
-            down_row_offsets=self.down_row_offsets,
-            gate_up_slot_offsets=self.gate_up_slot_offsets,
-            down_slot_offsets=self.down_slot_offsets,
-            gate_up_block_size=self.gate_up_block_size,
-            down_block_size=self.down_block_size,
-            gate_bound=self.gate_bound,
-            up_bound=self.up_bound,
-            gate_alpha=self.gate_alpha,
-            up_bias=self.up_bias,
+def _extract_quantized_storage(
+    gate_up_weight: ConvRotInt8Tensor | ConvRotTrellisTensor,
+    down_weight: ConvRotInt8Tensor | ConvRotTrellisTensor,
+    *,
+    activation_fn: MoEActivation,
+    act: ActivationSpec,
+) -> tuple[_ops._MoEWeightStorage, torch.dtype, int, torch.device, str]:
+    gate_up_weight._validate_storage_for_export()
+    down_weight._validate_storage_for_export()
+    if gate_up_weight.dtype is not down_weight.dtype:
+        raise ValueError(
+            "MoE gate_up_weight and down_weight must share logical_dtype, "
+            f"got {gate_up_weight.dtype} and {down_weight.dtype}"
         )
-
-    def __post_init__(self) -> None:
-        if self.logical_dtype not in _SUPPORTED_LOGICAL_DTYPES:
-            raise ValueError(
-                f"MoE logical_dtype must be float16, bfloat16, or float32, got {self.logical_dtype}"
-            )
-        act = validate_moe_activation(
-            self.activation_fn,
-            up_first=self.up_first,
-            gate_bound=self.gate_bound,
-            up_bound=self.up_bound,
-            gate_alpha=self.gate_alpha,
-            up_bias=self.up_bias,
+    if gate_up_weight.group_size != down_weight.group_size:
+        raise ValueError(
+            "MoE gate_up_weight and down_weight must share group_size, "
+            f"got {gate_up_weight.group_size} and {down_weight.group_size}"
         )
-        object.__setattr__(self, "gate_bound", act.gate_bound)
-        object.__setattr__(self, "up_bound", act.up_bound)
-        object.__setattr__(self, "gate_alpha", act.gate_alpha)
-        object.__setattr__(self, "up_bias", act.up_bias)
-        weight_format, _, _, _, _ = _ops._validate_weight_storage(self._weight_storage())
-        if weight_format == "unquantized" and self.logical_dtype is not self.gate_up_qdata.dtype:
-            raise ValueError(
-                f"Unquantized MoE logical_dtype {self.logical_dtype} must match weight dtype "
-                f"{self.gate_up_qdata.dtype}"
-            )
-
-    @property
-    def weight_format(self) -> MoEWeightFormat:
-        """Return the storage format identifier."""
-        if self.gate_up_block_scales is not None or self.down_block_scales is not None:
-            return "convrot_trellis"
-        if self.gate_up_qdata.is_floating_point():
-            return "unquantized"
-        return "convrot_int8"
-
-    @property
-    def num_slots(self) -> int:
-        """Return the number of resident expert slots wrapped by this storage."""
-        if self.down_block_scales is not None:
-            return self.down_block_scales.shape[0]
-        return self.down_qdata.shape[0]
-
-    @property
-    def hidden_size(self) -> int:
-        """Return the logical model hidden width ``H``."""
-        if self.down_block_scales is not None:
-            return self.down_block_scales.shape[1]
-        return self.down_qdata.shape[1]
-
-    @property
-    def intermediate_size(self) -> int:
-        """Return the per-expert FFN intermediate width ``I``."""
-        if self.down_block_scales is not None:
-            return self.down_block_scales.shape[2] * self.down_block_size
-        return self.down_qdata.shape[2]
-
-    @property
-    def device(self) -> torch.device:
-        """Return the storage device shared by all tensors."""
-        return self.down_qdata.device
-
-    @classmethod
-    def from_quantized(  # noqa: PLR0913 - flat storage constructor mirrors fields
-        cls,
-        gate_up_qdata: torch.Tensor,
-        gate_up_scale: torch.Tensor,
-        down_qdata: torch.Tensor,
-        down_scale: torch.Tensor,
-        *,
-        logical_dtype: torch.dtype,
-        group_size: int = 0,
-        activation_fn: MoEActivation = "swiglu",
-        up_first: bool = False,
-        gate_up_block_scales: torch.Tensor | None = None,
-        down_block_scales: torch.Tensor | None = None,
-        gate_up_row_offsets: torch.Tensor | None = None,
-        down_row_offsets: torch.Tensor | None = None,
-        gate_up_slot_offsets: torch.Tensor | None = None,
-        down_slot_offsets: torch.Tensor | None = None,
-        gate_up_block_size: int = 0,
-        down_block_size: int = 0,
-        gate_bound: float | None = None,
-        up_bound: float | None = None,
-        gate_alpha: float | None = None,
-        up_bias: float | None = None,
-    ) -> MoEWeights:
-        """Wrap existing expert-major quantized storage without copying."""
-        if gate_up_scale.ndim == 3 and gate_up_scale.shape[2] == 1:
-            gate_up_scale = gate_up_scale.squeeze(2)
-        if down_scale.ndim == 3 and down_scale.shape[2] == 1:
-            down_scale = down_scale.squeeze(2)
-        return cls(
-            gate_up_qdata=gate_up_qdata,
-            gate_up_scale=gate_up_scale,
-            down_qdata=down_qdata,
-            down_scale=down_scale,
-            logical_dtype=logical_dtype,
-            group_size=group_size,
+    if isinstance(gate_up_weight, ConvRotTrellisTensor):
+        assert isinstance(down_weight, ConvRotTrellisTensor)
+        storage = _ops._MoEWeightStorage(
+            gate_up_qdata=gate_up_weight.bitstreams,
+            gate_up_scale=gate_up_weight.scale.squeeze(2),
+            down_qdata=down_weight.bitstreams,
+            down_scale=down_weight.scale.squeeze(2),
+            group_size=gate_up_weight.group_size,
             activation_fn=activation_fn,
-            up_first=up_first,
-            gate_up_block_scales=gate_up_block_scales,
-            down_block_scales=down_block_scales,
-            gate_up_row_offsets=gate_up_row_offsets,
-            down_row_offsets=down_row_offsets,
-            gate_up_slot_offsets=gate_up_slot_offsets,
-            down_slot_offsets=down_slot_offsets,
-            gate_up_block_size=gate_up_block_size,
-            down_block_size=down_block_size,
-            gate_bound=gate_bound,
-            up_bound=up_bound,
-            gate_alpha=gate_alpha,
-            up_bias=up_bias,
+            up_first=act.up_first,
+            gate_up_block_scales=gate_up_weight.block_scales,
+            down_block_scales=down_weight.block_scales,
+            gate_up_row_offsets=gate_up_weight.row_offsets,
+            down_row_offsets=down_weight.row_offsets,
+            gate_up_slot_offsets=gate_up_weight.slot_offsets,
+            down_slot_offsets=down_weight.slot_offsets,
+            gate_up_block_size=gate_up_weight.block_size,
+            down_block_size=down_weight.block_size,
+            gate_bound=act.gate_bound,
+            up_bound=act.up_bound,
+            gate_alpha=act.gate_alpha,
+            up_bias=act.up_bias,
         )
-
-    @classmethod
-    def from_unquantized(
-        cls,
-        gate_up_weight: torch.Tensor,
-        down_weight: torch.Tensor,
-        *,
-        activation_fn: MoEActivation = "swiglu",
-        up_first: bool = False,
-        gate_bound: float | None = None,
-        up_bound: float | None = None,
-        gate_alpha: float | None = None,
-        up_bias: float | None = None,
-    ) -> MoEWeights:
-        """Wrap existing expert-major unquantized FP16/BF16/FP32 storage without copying."""
-        return cls(
-            gate_up_qdata=gate_up_weight,
-            gate_up_scale=None,
-            down_qdata=down_weight,
-            down_scale=None,
-            logical_dtype=gate_up_weight.dtype,
-            group_size=0,
-            activation_fn=activation_fn,
-            up_first=up_first,
-            gate_bound=gate_bound,
-            up_bound=up_bound,
-            gate_alpha=gate_alpha,
-            up_bias=up_bias,
-        )
-
-    @classmethod
-    def from_hp(  # noqa: PLR0913 - mirrors public weight config fields
-        cls,
-        gate_up_hp: torch.Tensor,
-        down_hp: torch.Tensor,
-        *,
-        weight_format: MoEWeightFormat = "convrot_int8",
-        group_size: int | None = None,
-        activation_fn: MoEActivation = "swiglu",
-        up_first: bool = False,
-        bits_per_weight: float | None = None,
-        bytes_per_block: int | None = None,
-        gate_bound: float | None = None,
-        up_bound: float | None = None,
-        gate_alpha: float | None = None,
-        up_bias: float | None = None,
-    ) -> MoEWeights:
-        """Pack or quantize ``[S, gate_up_out, H]`` and ``[S, H, I]`` weights into slot storage."""
-        resolved_group_size = (
-            (0 if weight_format == "unquantized" else 64) if group_size is None else group_size
-        )
-        act = _validate_from_hp_inputs(
-            gate_up_hp,
-            down_hp,
-            weight_format=weight_format,
-            group_size=resolved_group_size,
-            activation_fn=activation_fn,
-            up_first=up_first,
-            bits_per_weight=bits_per_weight,
-            bytes_per_block=bytes_per_block,
-            gate_bound=gate_bound,
-            up_bound=up_bound,
-            gate_alpha=gate_alpha,
-            up_bias=up_bias,
-        )
-        up_src = gate_up_hp.detach()
-        down_src = down_hp.detach()
-        if weight_format == "unquantized":
-            up_weight = up_src if _ops._is_slot_contiguous(up_src) else up_src.contiguous()
-            down_weight = down_src if _ops._is_slot_contiguous(down_src) else down_src.contiguous()
-            return cls(
-                gate_up_qdata=up_weight,
-                gate_up_scale=None,
-                down_qdata=down_weight,
-                down_scale=None,
-                logical_dtype=up_src.dtype,
-                group_size=0,
-                activation_fn=activation_fn,
-                up_first=act.up_first,
-                gate_bound=act.gate_bound,
-                up_bound=act.up_bound,
-                gate_alpha=act.gate_alpha,
-                up_bias=act.up_bias,
-            )
-        if not (bool(torch.isfinite(up_src).all()) and bool(torch.isfinite(down_src).all())):
-            raise ValueError("cannot quantize non-finite MoE weights")
-
-        if weight_format == "convrot_trellis":
-            storage_kwargs = _quantize_hp_trellis(
-                up_src,
-                down_src,
-                group_size=resolved_group_size,
-                bits_per_weight=bits_per_weight,
-                bytes_per_block=bytes_per_block,
-            )
-        else:
-            storage_kwargs = _quantize_hp_int8(up_src, down_src, group_size=resolved_group_size)
-        return cls(
-            logical_dtype=up_src.dtype,
-            group_size=resolved_group_size,
+        weight_format = "convrot_trellis"
+    else:
+        assert isinstance(down_weight, ConvRotInt8Tensor)
+        storage = _ops._MoEWeightStorage(
+            gate_up_qdata=gate_up_weight.qdata,
+            gate_up_scale=gate_up_weight.scale.squeeze(2),
+            down_qdata=down_weight.qdata,
+            down_scale=down_weight.scale.squeeze(2),
+            group_size=gate_up_weight.group_size,
             activation_fn=activation_fn,
             up_first=act.up_first,
             gate_bound=act.gate_bound,
             up_bound=act.up_bound,
             gate_alpha=act.gate_alpha,
             up_bias=act.up_bias,
-            **storage_kwargs,
         )
+        weight_format = "convrot_int8"
+    return (
+        storage,
+        gate_up_weight.dtype,
+        int(down_weight.shape[1]),
+        down_weight.device,
+        weight_format,
+    )
 
 
-def _validate_from_hp_inputs(  # noqa: PLR0913
-    gate_up_hp: torch.Tensor,
-    down_hp: torch.Tensor,
+def _extract_weight_storage(
+    gate_up_weight: object,
+    down_weight: object,
     *,
-    weight_format: MoEWeightFormat,
-    group_size: int,
     activation_fn: MoEActivation,
     up_first: bool,
-    bits_per_weight: float | None,
-    bytes_per_block: int | None,
     gate_bound: float | None,
     up_bound: float | None,
     gate_alpha: float | None,
     up_bias: float | None,
-) -> ActivationSpec:
+) -> tuple[_ops._MoEWeightStorage, torch.dtype, int, torch.device, str]:
     act = validate_moe_activation(
         activation_fn,
         up_first=up_first,
@@ -341,143 +105,60 @@ def _validate_from_hp_inputs(  # noqa: PLR0913
         gate_alpha=gate_alpha,
         up_bias=up_bias,
     )
-    if isinstance(group_size, bool) or not isinstance(group_size, int):
-        raise TypeError(f"MoE group_size must be an integer, got {group_size!r}")
-    if weight_format != "convrot_trellis" and (
-        bits_per_weight is not None or bytes_per_block is not None
-    ):
-        raise ValueError("bits_per_weight and bytes_per_block apply only to convrot_trellis")
-    if gate_up_hp.layout is not torch.strided or down_hp.layout is not torch.strided:
-        raise ValueError("MoE from_hp weights must use strided layout")
-    if gate_up_hp.ndim != 3 or down_hp.ndim != 3:
-        raise ValueError("MoE from_hp requires 3-D [num_slots, out, in] tensors")
-    logical_dtype = gate_up_hp.dtype
-    if logical_dtype not in _SUPPORTED_LOGICAL_DTYPES or down_hp.dtype is not logical_dtype:
-        raise ValueError("MoE from_hp weights must share fp16, bf16, or fp32 dtype")
-    if gate_up_hp.device != down_hp.device or gate_up_hp.device.type == "meta":
-        raise ValueError("MoE from_hp weights must share a non-meta device")
-    num_slots, hidden_size, intermediate_size = down_hp.shape
-    gate_up_out = intermediate_size * (2 if is_gated_activation(activation_fn) else 1)
-    if (
-        num_slots != gate_up_hp.shape[0]
-        or hidden_size <= 0
-        or intermediate_size <= 0
-        or tuple(gate_up_hp.shape) != (num_slots, gate_up_out, hidden_size)
-    ):
-        raise ValueError("MoE from_hp gate_up_hp and down_hp shapes are incompatible")
-    _ops.validate_named_weight_format(
-        weight_format,
-        group_size=group_size,
-        hidden_size=hidden_size,
-        intermediate_size=intermediate_size,
+    if not isinstance(gate_up_weight, torch.Tensor) or not isinstance(down_weight, torch.Tensor):
+        raise TypeError(
+            "MoE gate_up_weight and down_weight must be torch.Tensor instances, "
+            f"got {type(gate_up_weight).__name__} and {type(down_weight).__name__}"
+        )
+    if gate_up_weight.ndim != 3 or down_weight.ndim != 3:
+        raise ValueError(
+            "MoE gate_up_weight and down_weight must be 3-D [num_slots, out, in] tensors, "
+            f"got {gate_up_weight.ndim}-D and {down_weight.ndim}-D"
+        )
+
+    if isinstance(gate_up_weight, QuantizedWeight) or isinstance(down_weight, QuantizedWeight):
+        if type(gate_up_weight) is not type(down_weight):
+            raise ValueError(
+                "MoE gate_up_weight and down_weight must use the same weight format, "
+                f"got {type(gate_up_weight).__name__} and {type(down_weight).__name__}"
+            )
+        if isinstance(gate_up_weight, (ConvRotTrellisTensor, ConvRotInt8Tensor)):
+            assert isinstance(down_weight, (ConvRotTrellisTensor, ConvRotInt8Tensor))
+            return _extract_quantized_storage(
+                gate_up_weight, down_weight, activation_fn=activation_fn, act=act
+            )
+        raise TypeError(f"MoE FFN does not support weight type {type(gate_up_weight).__name__}")
+
+    if gate_up_weight.dtype not in _SUPPORTED_LOGICAL_DTYPES:
+        raise ValueError(
+            f"Unquantized MoE weight dtype must be float16, bfloat16, or float32, "
+            f"got {gate_up_weight.dtype}"
+        )
+    if down_weight.dtype is not gate_up_weight.dtype:
+        raise ValueError(
+            "Unquantized MoE gate_up_weight and down_weight must share dtype, "
+            f"got {gate_up_weight.dtype} and {down_weight.dtype}"
+        )
+    storage = _ops._MoEWeightStorage(
+        gate_up_qdata=gate_up_weight,
+        gate_up_scale=None,
+        down_qdata=down_weight,
+        down_scale=None,
+        group_size=0,
+        activation_fn=activation_fn,
+        up_first=act.up_first,
+        gate_bound=act.gate_bound,
+        up_bound=act.up_bound,
+        gate_alpha=act.gate_alpha,
+        up_bias=act.up_bias,
     )
-    if weight_format == "convrot_trellis" and (bits_per_weight is None) == (
-        bytes_per_block is None
-    ):
-        raise ValueError("specify exactly one of bits_per_weight or bytes_per_block")
-    return act
-
-
-def _quantize_hp_trellis(
-    up_src: torch.Tensor,
-    down_src: torch.Tensor,
-    *,
-    group_size: int,
-    bits_per_weight: float | None,
-    bytes_per_block: int | None,
-) -> dict[str, Any]:
-    num_slots, hidden_size, intermediate_size = down_src.shape
-    up_out = up_src.shape[1]
-    if bits_per_weight is not None:
-        up_layout = resolve_layout(hidden_size, bits_per_weight)
-        down_layout = resolve_layout(intermediate_size, bits_per_weight)
-    else:
-        assert bytes_per_block is not None
-        up_layout = TrellisLayout.from_storage(resolve_block_size(hidden_size), bytes_per_block)
-        down_layout = TrellisLayout.from_storage(
-            resolve_block_size(intermediate_size), bytes_per_block
-        )
-    up_blocks = hidden_size // up_layout.block_size
-    down_blocks = intermediate_size // down_layout.block_size
-    up_slot_bytes = up_out * up_blocks * up_layout.bytes_per_block
-    down_slot_bytes = hidden_size * down_blocks * down_layout.bytes_per_block
-    if num_slots == 0:
-        return {
-            "gate_up_qdata": up_src.new_empty((0,), dtype=torch.uint8),
-            "gate_up_scale": up_src.new_empty((0, up_out), dtype=torch.float32),
-            "down_qdata": down_src.new_empty((0,), dtype=torch.uint8),
-            "down_scale": down_src.new_empty((0, hidden_size), dtype=torch.float32),
-            "gate_up_block_scales": up_src.new_empty((0, up_out, up_blocks), dtype=torch.uint8),
-            "down_block_scales": down_src.new_empty(
-                (0, hidden_size, down_blocks), dtype=torch.uint8
-            ),
-            "gate_up_row_offsets": up_src.new_empty((0, up_out + 1), dtype=torch.int32),
-            "down_row_offsets": down_src.new_empty((0, hidden_size + 1), dtype=torch.int32),
-            "gate_up_slot_offsets": up_src.new_empty((0,), dtype=torch.int64),
-            "down_slot_offsets": down_src.new_empty((0,), dtype=torch.int64),
-            "gate_up_block_size": up_layout.block_size,
-            "down_block_size": down_layout.block_size,
-        }
-    with _autocast_disabled(up_src.device):
-        up_items, down_items = (
-            [
-                TrellisStorage.from_hp(
-                    src[s],
-                    group_size=group_size,
-                    bits_per_weight=bits_per_weight,
-                    bytes_per_block=bytes_per_block,
-                )
-                for s in range(num_slots)
-            ]
-            for src in (up_src, down_src)
-        )
-    slot_idx = torch.arange(num_slots, device=up_src.device, dtype=torch.int64)
-    return {
-        "gate_up_qdata": torch.cat([item.bitstreams for item in up_items]).contiguous(),
-        "gate_up_scale": torch.stack([item.scale for item in up_items]).squeeze(-1).contiguous(),
-        "down_qdata": torch.cat([item.bitstreams for item in down_items]).contiguous(),
-        "down_scale": torch.stack([item.scale for item in down_items]).squeeze(-1).contiguous(),
-        "gate_up_block_scales": torch.stack([item.block_scales for item in up_items]).contiguous(),
-        "down_block_scales": torch.stack([item.block_scales for item in down_items]).contiguous(),
-        "gate_up_row_offsets": torch.stack([item.row_offsets for item in up_items]).contiguous(),
-        "down_row_offsets": torch.stack([item.row_offsets for item in down_items]).contiguous(),
-        "gate_up_slot_offsets": slot_idx * up_slot_bytes,
-        "down_slot_offsets": slot_idx * down_slot_bytes,
-        "gate_up_block_size": up_layout.block_size,
-        "down_block_size": down_layout.block_size,
-    }
-
-
-def _quantize_hp_int8(
-    up_src: torch.Tensor,
-    down_src: torch.Tensor,
-    *,
-    group_size: int,
-) -> dict[str, Any]:
-    num_slots, hidden_size, intermediate_size = down_src.shape
-    up_out = up_src.shape[1]
-    if num_slots == 0:
-        return {
-            "gate_up_qdata": up_src.new_empty((0, up_out, hidden_size), dtype=torch.int8),
-            "gate_up_scale": up_src.new_empty((0, up_out), dtype=torch.float32),
-            "down_qdata": down_src.new_empty((0, hidden_size, intermediate_size), dtype=torch.int8),
-            "down_scale": down_src.new_empty((0, hidden_size), dtype=torch.float32),
-        }
-    with _autocast_disabled(up_src.device):
-        up_pairs, down_pairs = (
-            [quantize_weight(src[s], group_size) for s in range(num_slots)]
-            for src in (up_src, down_src)
-        )
-        up_scale = torch.stack([pair[1] for pair in up_pairs]).squeeze(-1).contiguous()
-        down_scale = torch.stack([pair[1] for pair in down_pairs]).squeeze(-1).contiguous()
-    if not (bool(torch.isfinite(up_scale).all()) and bool(torch.isfinite(down_scale).all())):
-        raise ValueError("ConvRot INT8 quantization produced non-finite scales")
-    return {
-        "gate_up_qdata": torch.stack([pair[0] for pair in up_pairs]).contiguous(),
-        "gate_up_scale": up_scale,
-        "down_qdata": torch.stack([pair[0] for pair in down_pairs]).contiguous(),
-        "down_scale": down_scale,
-    }
+    return (
+        storage,
+        gate_up_weight.dtype,
+        int(down_weight.shape[1]),
+        down_weight.device,
+        "unquantized",
+    )
 
 
 def _unwrap_int8_prepared_input(
@@ -486,13 +167,13 @@ def _unwrap_int8_prepared_input(
     expected_leading: tuple[int | torch.SymInt, ...],
     rows: int | torch.SymInt,
     data_2d: torch.Tensor,
-    weights: MoEWeights,
+    device: torch.device,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     if (
         prepared_input.data.dtype is not torch.int8
         or prepared_input.scale is None
         or prepared_input.scale.dtype is not torch.float32
-        or prepared_input.scale.device != weights.device
+        or prepared_input.scale.device != device
         or prepared_input.scale.layout is not torch.strided
         or not prepared_input.scale.is_contiguous()
         or tuple(prepared_input.scale.shape) != expected_leading
@@ -504,7 +185,12 @@ def _unwrap_int8_prepared_input(
 def _unwrap_prepared_input(
     prepared_input: PreparedInput | None,
     input: torch.Tensor,  # noqa: A002 - match linear terminology
-    weights: MoEWeights,
+    *,
+    weight_format: str,
+    logical_dtype: torch.dtype,
+    hidden_size: int,
+    device: torch.device,
+    group_size: int,
 ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
     if prepared_input is None:
         return None, None
@@ -513,13 +199,13 @@ def _unwrap_prepared_input(
     expected_leading = tuple(input.shape[:-1])
     if (
         tuple(prepared_input.leading_shape) != expected_leading
-        or prepared_input.in_features != weights.hidden_size
-        or prepared_input.logical_dtype is not weights.logical_dtype
-        or prepared_input.data.device != weights.device
+        or prepared_input.in_features != hidden_size
+        or prepared_input.logical_dtype is not logical_dtype
+        or prepared_input.data.device != device
         or prepared_input.input_scale_source is not None
     ):
         raise ValueError("MoE prepared_input does not match weights")
-    expected_data_shape = (*expected_leading, weights.hidden_size)
+    expected_data_shape = (*expected_leading, hidden_size)
     if (
         prepared_input.data.layout is not torch.strided
         or not prepared_input.data.is_contiguous()
@@ -527,57 +213,86 @@ def _unwrap_prepared_input(
     ):
         raise ValueError("MoE prepared_input data must be contiguous and match input shape")
     rows = math.prod(expected_leading)
-    data_2d = prepared_input.data.view(rows, weights.hidden_size)
+    data_2d = prepared_input.data.view(rows, hidden_size)
 
-    if weights.weight_format != "unquantized":
-        if (
-            prepared_input.format != "convrot_int8"
-            or prepared_input.group_size != weights.group_size
-        ):
+    if weight_format != "unquantized":
+        if prepared_input.format != "convrot_int8" or prepared_input.group_size != group_size:
             raise ValueError("MoE prepared_input does not match weights")
         return _unwrap_int8_prepared_input(
             prepared_input,
             expected_leading=expected_leading,
             rows=rows,
             data_2d=data_2d,
-            weights=weights,
+            device=device,
         )
 
     if prepared_input.format != "dense" or prepared_input.group_size != 0:
         raise ValueError("MoE prepared_input does not match weights")
     if prepared_input.scale is not None:
         raise ValueError("MoE prepared_input scale must be None")
-    if prepared_input.data.dtype is not weights.logical_dtype:
+    if prepared_input.data.dtype is not logical_dtype:
         raise ValueError(
-            f"MoE prepared_input data must be {weights.logical_dtype}, "
-            f"got {prepared_input.data.dtype}"
+            f"MoE prepared_input data must be {logical_dtype}, got {prepared_input.data.dtype}"
         )
     return data_2d, None
 
 
-def moe_ffn(
+def moe_ffn(  # noqa: PLR0913 - mirrors piper_kernels.ops.ffn activation & routing controls
     input: torch.Tensor,  # noqa: A002 - match linear terminology
-    weights: MoEWeights,
+    gate_up_weight: torch.Tensor,
+    down_weight: torch.Tensor,
     topk_ids: torch.Tensor,
     topk_weights: torch.Tensor,
     *,
+    activation_fn: MoEActivation = "swiglu",
+    up_first: bool = False,
+    gate_bound: float | None = None,
+    up_bound: float | None = None,
+    gate_alpha: float | None = None,
+    up_bias: float | None = None,
     expert_to_slot: torch.Tensor | None = None,
     out: torch.Tensor | None = None,
     accumulate: bool = False,
     prepared_input: PreparedInput | None = None,
     active_slots_hint: int | None = None,
 ) -> torch.Tensor:
-    """Execute a routed MoE FFN with optional slot indirection and in-place accumulation."""
+    """Execute a routed MoE FFN over 3-D unquantized or quantized slot weights.
+
+    ``gate_up_weight`` (``[num_slots, gate_up_out, H]``) and ``down_weight``
+    (``[num_slots, H, I]``) may be plain FP16/BF16/FP32 tensors, 3-D
+    :class:`~piper_kernels.weights.ConvRotInt8Tensor` weights, or 3-D
+    :class:`~piper_kernels.weights.ConvRotTrellisTensor` weights (including
+    zero-copy 1-DMA byte-slab views built via ``from_slab``).
+    """
     if not isinstance(accumulate, bool):
         raise TypeError("MoE accumulate must be a bool")
     if accumulate and out is None:
         raise ValueError("accumulate=True requires a caller-owned out tensor")
-    if input.dtype is not weights.logical_dtype:
+
+    storage, logical_dtype, hidden_size, device, weight_format = _extract_weight_storage(
+        gate_up_weight,
+        down_weight,
+        activation_fn=activation_fn,
+        up_first=up_first,
+        gate_bound=gate_bound,
+        up_bound=up_bound,
+        gate_alpha=gate_alpha,
+        up_bias=up_bias,
+    )
+    if input.dtype is not logical_dtype:
         raise ValueError(
-            f"MoE input dtype {input.dtype} must match weight logical_dtype {weights.logical_dtype}"
+            f"MoE input dtype {input.dtype} must match weight logical_dtype {logical_dtype}"
         )
 
-    prepared_data, prepared_scale = _unwrap_prepared_input(prepared_input, input, weights)
+    prepared_data, prepared_scale = _unwrap_prepared_input(
+        prepared_input,
+        input,
+        weight_format=weight_format,
+        logical_dtype=logical_dtype,
+        hidden_size=hidden_size,
+        device=device,
+        group_size=storage.group_size,
+    )
 
     if active_slots_hint is None:
         hint = 0
@@ -595,7 +310,7 @@ def moe_ffn(
             input=input,
             topk_ids=topk_ids,
             topk_weights=topk_weights,
-            weights=weights._weight_storage(),
+            weights=storage,
             expert_to_slot=expert_to_slot,
             prepared_data=prepared_data,
             prepared_scale=prepared_scale,
@@ -608,9 +323,5 @@ def moe_ffn(
 
 __all__ = [
     "MoEActivation",
-    "MoEWeightFormat",
-    "MoEWeights",
-    "PreparedInput",
     "moe_ffn",
-    "prepare_input",
 ]

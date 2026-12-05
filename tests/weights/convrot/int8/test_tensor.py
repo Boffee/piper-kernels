@@ -190,7 +190,7 @@ def test_from_hp_quantizes_cuda_weight() -> None:
 @pytest.mark.parametrize(
     ("weight", "message"),
     [
-        (torch.empty(2, 3, 16), "must be 2-D"),
+        (torch.empty(2, 2, 3, 16), "must be 2-D, 3-D, or 5-D"),
         (torch.empty(2, 16, dtype=torch.int32), "must use float16, bfloat16, or float32"),
         (torch.empty(2, 16, device="meta"), "cannot quantize a meta tensor"),
         (torch.empty(2, 24), "is not divisible by group size"),

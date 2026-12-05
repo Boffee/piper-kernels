@@ -91,8 +91,6 @@ def test_public_package_exports_and_canonical_identities() -> None:
         "ConvActivation",
         "LinearProjectionSpec",
         "MoEActivation",
-        "MoEWeightFormat",
-        "MoEWeights",
         "NormGateType",
         "PreparedInput",
         "PreparedInputFormat",
@@ -227,6 +225,8 @@ def test_public_package_exports_and_canonical_identities() -> None:
     # Removed legacy attributes on surviving domains.
     for attr in ("GgufTensor", "gguf"):
         assert not hasattr(piper_kernels.weights, attr)
+    for attr in ("MoEWeights", "MoEWeightFormat"):
+        assert not hasattr(piper_kernels.ops, attr)
     assert not hasattr(QuantizedWeight, "default_active_type")
     for attr in (
         "PiperKVChunkPool",

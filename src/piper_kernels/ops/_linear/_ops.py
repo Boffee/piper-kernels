@@ -6,7 +6,7 @@ import math
 from collections.abc import Sequence
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Literal, TypeGuard
+from typing import Literal, TypeGuard
 
 import torch
 from torch._guards import detect_fake_mode
@@ -54,7 +54,7 @@ from piper_kernels.weights._convrot.trellis.tensor import (
 from piper_kernels.weights._convrot.trellis.tensor import (
     validate_storage as validate_trellis_storage,
 )
-from piper_kernels.weights._dispatch import QuantizedWeight
+from piper_kernels.weights._dispatch import QuantizedWeight, is_slot_contiguous
 from piper_kernels.weights._views import require_untransposed
 
 from . import _bias
@@ -66,9 +66,6 @@ from .convrot.int8 import _ops as int8_ops
 from .convrot.trellis import _functional as _trellis_functional  # noqa: F401
 from .convrot.trellis import _ops as trellis_ops
 
-if TYPE_CHECKING:
-    from piper_kernels.ops._moe._functional import MoEWeights
-
 _VALID_NORM_GATE_TYPES = frozenset({"silu", "sigmoid"})
 _DEFAULT_ACTIVATION = ActivationSpec()
 
@@ -79,18 +76,30 @@ type PreparedInputFormat = Literal[
 type LinearProjectionSpec = torch.Tensor | tuple[torch.Tensor, torch.Tensor | None]
 
 
-def _is_moe_weights(weight: object) -> TypeGuard[MoEWeights]:
-    from piper_kernels.ops._moe._functional import MoEWeights  # noqa: PLC0415 - cycle breaker
-
-    return isinstance(weight, MoEWeights)
-
-
 def _is_convrot_int8(weight: object) -> TypeGuard[ConvRotInt8Tensor]:
     return isinstance(weight, ConvRotInt8Tensor)
 
 
 def _is_convrot_trellis(weight: object) -> TypeGuard[ConvRotTrellisTensor]:
     return isinstance(weight, ConvRotTrellisTensor)
+
+
+def _validate_stacked_prepare_weight(weight: torch.Tensor) -> None:
+    """Validate a 3-D ``[num_slots, out, in]`` weight for ``prepare_input``."""
+    if isinstance(weight, QuantizedWeight):
+        if not (_is_convrot_int8(weight) or _is_convrot_trellis(weight)):
+            raise TypeError(
+                f"Prepared input does not support quantized weight type {type(weight).__name__}"
+            )
+        weight._validate_storage_for_export()
+        return
+    if weight.dtype not in (torch.float16, torch.bfloat16, torch.float32):
+        raise ValueError(
+            f"MoE 3-D weight dtype must be float16, bfloat16, or float32, got {weight.dtype}"
+        )
+    require_strided(weight, name="MoE 3-D weight")
+    if not is_slot_contiguous(weight):
+        raise ValueError("MoE 3-D weight must be contiguous per expert slot")
 
 
 @dataclass(frozen=True, slots=True)
@@ -616,13 +625,15 @@ def _validate_prepare_metadata(
     weight_dtype: torch.dtype,
     activation_fn: InputActivation | None,
     norm_weight: torch.Tensor | None = None,
+    min_leading_dims: int = 0,
 ) -> tuple[int | torch.SymInt, tuple[int | torch.SymInt, ...], bool, bool]:
-    in_features = weight.shape[1]
+    in_features = weight.shape[-1]
     leading_shape, grouped_in_row, flatten_groups = _resolve_input_layout(
         input,
         in_features,
         activation_fn=activation_fn,
         norm_weight=norm_weight,
+        min_leading_dims=min_leading_dims,
     )
     if input.device != weight.device:
         raise ValueError(
@@ -632,9 +643,14 @@ def _validate_prepare_metadata(
         raise ValueError(
             f"Linear input must match the weight's logical dtype, got {input_dtype}/{weight_dtype}"
         )
-    if isinstance(weight, QuantizedWeight) and torch.is_grad_enabled() and input.requires_grad:
+    if (
+        (weight.ndim == 3 or isinstance(weight, QuantizedWeight))
+        and torch.is_grad_enabled()
+        and input.requires_grad
+    ):
         raise RuntimeError(
-            "Quantized linear does not support autograd; detach inputs or use no_grad"
+            "Quantized or MoE input preparation does not support autograd; "
+            "detach inputs or use no_grad"
         )
     return in_features, leading_shape, grouped_in_row, flatten_groups
 
@@ -991,103 +1007,60 @@ def _prepare_convrot_int8(
     )
 
 
-def _prepare_moe_weights_input(
-    input: torch.Tensor,  # noqa: A002
-    weights: MoEWeights,
-    *,
+def _prepare_stacked_dense_input(
+    converted_input: torch.Tensor,
+    logical_dtype: torch.dtype,
     leading_shape: tuple[int | torch.SymInt, ...],
-    activation_fn: InputActivation | None,
-    up_first: bool,
+    in_features: int | torch.SymInt,
     norm_spec: _NormSpec | None,
     collective_spec: _CollectiveSpec | None,
 ) -> PreparedInput:
-    if activation_fn is not None:
-        raise ValueError("MoE input preparation does not support activation_fn")
-    if up_first:
-        raise ValueError("MoE input preparation does not support up_first=True")
-    if input.dtype is not weights.logical_dtype:
+    is_fake = (
+        _in_fake_mode()
+        or isinstance(converted_input, FakeTensor)
+        or _is_fake_tensor(converted_input)
+    )
+    if converted_input.device.type not in ("cuda", "meta") or (
+        converted_input.device.type == "cuda"
+        and not torch.compiler.is_compiling()
+        and not is_fake
+        and not runtime.supports_device(converted_input.device)
+    ):
         raise ValueError(
-            f"MoE input dtype {input.dtype} must match weight logical_dtype {weights.logical_dtype}"
+            "MoE input preparation requires a supported CUDA or ROCm GPU, "
+            f"got {converted_input.device}"
         )
-    if input.device != weights.device:
-        raise ValueError(f"MoE input device {input.device} must match weights on {weights.device}")
-    if torch.is_grad_enabled() and input.requires_grad:
-        raise RuntimeError("MoE FFN is inference-only and does not support gradients on input")
-
-    hidden_size = weights.hidden_size
     rows = math.prod(leading_shape)
-    is_empty = isinstance(rows, int) and rows == 0
-    if input.device.type not in ("cuda", "meta"):
-        raise ValueError(
-            f"MoE input preparation requires a supported CUDA or ROCm GPU, got {input.device}"
-        )
-    if weights.weight_format == "unquantized":
-        is_compiling = torch.compiler.is_compiling()
-        is_fake = _in_fake_mode() or isinstance(input, FakeTensor) or _is_fake_tensor(input)
-        if (
-            input.device.type != "meta"
-            and not is_compiling
-            and not is_fake
-            and not runtime.supports_device(input.device)
-        ):
-            raise ValueError(
-                f"MoE input preparation requires a supported CUDA or ROCm GPU, got {input.device}"
-            )
-        if is_empty or input.device.type == "meta":
-            return PreparedInput(
-                format="dense",
-                data=input.new_empty((*leading_shape, hidden_size), dtype=weights.logical_dtype),
-                logical_dtype=weights.logical_dtype,
-                leading_shape=leading_shape,
-                in_features=hidden_size,
-            )
-        source = _apply_collective_norm_or_residual(input, collective_spec, norm_spec)
-        if collective_spec is not None and collective_spec.mailbox._is_warmup_only():
-            return PreparedInput(
-                format="dense",
-                data=input.new_empty((*leading_shape, hidden_size), dtype=weights.logical_dtype),
-                logical_dtype=weights.logical_dtype,
-                leading_shape=leading_shape,
-                in_features=hidden_size,
-            )
-        resolved = source.resolve_neg().resolve_conj()
-        needs_clone = (
-            not resolved.is_contiguous()
-            or (norm_spec is None and collective_spec is None)
-            or (norm_spec is not None and norm_spec.norm_out is not None)
-        )
-        data = resolved.clone(memory_format=torch.contiguous_format) if needs_clone else resolved
+    if (isinstance(rows, int) and rows == 0) or converted_input.device.type == "meta":
         return PreparedInput(
             format="dense",
-            data=data,
-            logical_dtype=weights.logical_dtype,
+            data=converted_input.new_empty((*leading_shape, in_features), dtype=logical_dtype),
+            logical_dtype=logical_dtype,
             leading_shape=leading_shape,
-            in_features=hidden_size,
+            in_features=in_features,
         )
-
-    if is_empty:
+    source = _apply_collective_norm_or_residual(converted_input, collective_spec, norm_spec)
+    if collective_spec is not None and collective_spec.mailbox._is_warmup_only():
         return PreparedInput(
-            format="convrot_int8",
-            data=input.new_empty((*leading_shape, hidden_size), dtype=torch.int8),
-            logical_dtype=weights.logical_dtype,
+            format="dense",
+            data=converted_input.new_empty((*leading_shape, in_features), dtype=logical_dtype),
+            logical_dtype=logical_dtype,
             leading_shape=leading_shape,
-            in_features=hidden_size,
-            scale=input.new_empty(leading_shape, dtype=torch.float32),
-            group_size=weights.group_size,
+            in_features=in_features,
         )
-    prep_input = (
-        input
-        if (norm_spec is not None or collective_spec is not None)
-        else input.resolve_neg().resolve_conj().contiguous()
+    resolved = source.resolve_neg().resolve_conj()
+    needs_clone = (
+        not resolved.is_contiguous()
+        or (norm_spec is None and collective_spec is None)
+        or (norm_spec is not None and norm_spec.norm_out is not None)
     )
-    return _prepare_convrot_int8(
-        prep_input,
-        logical_dtype=weights.logical_dtype,
+    data = resolved.clone(memory_format=torch.contiguous_format) if needs_clone else resolved
+    return PreparedInput(
+        format="dense",
+        data=data,
+        logical_dtype=logical_dtype,
         leading_shape=leading_shape,
-        in_features=hidden_size,
-        group_size=weights.group_size,
-        norm_spec=norm_spec,
-        collective_spec=collective_spec,
+        in_features=in_features,
     )
 
 
@@ -1131,6 +1104,16 @@ def _prepare_validated_input(
             collective_spec=collective_spec,
         )
 
+    if converted_weight.ndim == 3:
+        return _prepare_stacked_dense_input(
+            converted_input,
+            converted_weight.dtype,
+            leading_shape,
+            in_features,
+            norm_spec,
+            collective_spec,
+        )
+
     converted_input = _apply_collective_norm_or_residual(
         converted_input, collective_spec, norm_spec
     )
@@ -1156,7 +1139,7 @@ def _prepare_validated_input(
 
 def prepare_input(  # noqa: PLR0913
     input: torch.Tensor,  # noqa: A002 - match linear terminology
-    weight: torch.Tensor | MoEWeights,
+    weight: torch.Tensor,
     *,
     activation_fn: InputActivation | None = None,
     up_first: bool = False,
@@ -1176,12 +1159,12 @@ def prepare_input(  # noqa: PLR0913
 ) -> PreparedInput:
     """Prepare ``input`` once for reuse across compatible linear, FFN, and MoE operators.
 
-    Supports dense floating-point 2-D weights, ``ConvRotInt8Tensor``,
-    ``ConvRotTrellisTensor``, and ``MoEWeights``. ``ConvRotTrellisTensor`` and
-    aligned ConvRot Trellis ``MoEWeights`` always emit the exact same rotated
-    INT8 snapshot as dynamic ``ConvRotInt8Tensor`` / ConvRot INT8 ``MoEWeights``
-    with matching ``group_size``, enabling a single preparation pass to feed
-    sibling projections, dense FFNs, and routed MoE experts.
+    Supports dense floating-point 2-D and 3-D weights, ``ConvRotInt8Tensor``
+    (2-D and 3-D), and ``ConvRotTrellisTensor`` (2-D and 3-D). 2-D and 3-D
+    ``ConvRotTrellisTensor`` weights always emit the exact same rotated INT8
+    snapshot as dynamic ``ConvRotInt8Tensor`` with matching ``group_size``,
+    enabling a single preparation pass to feed sibling projections, dense FFNs,
+    and routed MoE experts.
 
     When ``residual`` and/or any ``norm_*`` option (``norm_weight``, ``norm_eps``,
     ``norm_weight_offset``, ``norm_gate``) is provided (mutually exclusive with
@@ -1221,53 +1204,16 @@ def prepare_input(  # noqa: PLR0913
         norm_gate_type=norm_gate_type,
         norm_out=norm_out,
     )
-    if _is_moe_weights(weight):
+    is_stacked = isinstance(weight, torch.Tensor) and weight.ndim == 3
+    if is_stacked:
         if activation_spec.activation_fn is not None:
             raise ValueError("MoE input preparation does not support activation_fn")
         if activation_spec.up_first:
             raise ValueError("MoE input preparation does not support up_first=True")
-        moe_leading, moe_grouped_in_row, moe_flatten_groups = _resolve_input_layout(
-            validated_input,
-            weight.hidden_size,
-            activation_fn=None,
-            norm_weight=norm_weight,
-            min_leading_dims=1,
-        )
-        moe_norm_spec = (
-            _parse_norm_spec(
-                validated_input,
-                residual=residual,
-                norm_weight=norm_weight,
-                norm_eps=norm_eps,
-                norm_weight_offset=norm_weight_offset,
-                norm_gate=norm_gate,
-                norm_gate_type=norm_gate_type,
-                norm_out=norm_out,
-                grouped_in_row=moe_grouped_in_row,
-                flatten_groups=moe_flatten_groups,
-                reject_autograd=True,
-                operator="MoE input preparation",
-            )
-            if has_norm_or_residual
-            else None
-        )
-        moe_collective_spec = _parse_collective_spec(
-            validated_input,
-            mailbox=mailbox,
-            collective_timeout_ns=collective_timeout_ns,
-            norm_spec=moe_norm_spec,
-        )
-        return _prepare_moe_weights_input(
-            validated_input,
-            weight,
-            leading_shape=moe_leading,
-            activation_fn=activation_spec.activation_fn,
-            up_first=activation_spec.up_first,
-            norm_spec=moe_norm_spec,
-            collective_spec=moe_collective_spec,
-        )
-    weight = _validate_supported_weight(weight)
-    autocast_dtype = linear_autocast_dtype(validated_input)
+        _validate_stacked_prepare_weight(weight)
+    else:
+        weight = _validate_supported_weight(weight)
+    autocast_dtype = None if is_stacked else linear_autocast_dtype(validated_input)
     input_dtype = _autocast_effective_dtype(
         validated_input, validated_input.device.type, autocast_dtype
     )
@@ -1286,13 +1232,15 @@ def prepare_input(  # noqa: PLR0913
         weight_dtype=weight_dtype,
         activation_fn=activation_spec.activation_fn,
         norm_weight=norm_weight,
+        min_leading_dims=1 if is_stacked else 0,
     )
-    _validate_weight_contract(
-        validated_input.device,
-        weight,
-        None,
-        weight_dtype=weight_dtype,
-    )
+    if not is_stacked:
+        _validate_weight_contract(
+            validated_input.device,
+            weight,
+            None,
+            weight_dtype=weight_dtype,
+        )
     converted_input = _cast_for_autocast(validated_input, input_dtype)
     norm_spec = (
         _parse_norm_spec(
@@ -1307,12 +1255,13 @@ def prepare_input(  # noqa: PLR0913
             grouped_in_row=grouped_in_row,
             flatten_groups=flatten_groups,
             reject_autograd=(
-                isinstance(weight, QuantizedWeight)
+                is_stacked
+                or isinstance(weight, QuantizedWeight)
                 or residual is not None
                 or norm_out is not None
                 or mailbox is not None
             ),
-            operator="prepare_input",
+            operator="MoE input preparation" if is_stacked else "prepare_input",
         )
         if has_norm_or_residual
         else None
@@ -1323,7 +1272,7 @@ def prepare_input(  # noqa: PLR0913
         collective_timeout_ns=collective_timeout_ns,
         norm_spec=norm_spec,
     )
-    converted_weight = _cast_for_autocast(weight, weight_dtype)
+    converted_weight = weight if is_stacked else _cast_for_autocast(weight, weight_dtype)
     return _prepare_validated_input(
         converted_input,
         converted_weight,

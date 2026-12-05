@@ -19,9 +19,12 @@ from torch._subclasses.fake_tensor import FakeTensor
 from piper_kernels._input_activations import ActivationSpec
 from piper_kernels._triton import runtime
 from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels._validation import require_strided
 from piper_kernels.ops._linear._splitk import INT8_MAX_REDUCTION_WIDTH
 from piper_kernels.ops._linear.convrot.int8 import _backend as int8_backend
 from piper_kernels.weights._convrot._rotation import validate_group_size
+from piper_kernels.weights._convrot.trellis.tensor import validate_bitstream_alignment
+from piper_kernels.weights._dispatch import is_slot_contiguous as _is_slot_contiguous
 from piper_kernels.weights.trellis._layout import validate_block_size
 
 from . import reference
@@ -29,11 +32,6 @@ from . import reference
 type _MoEWeightKind = Literal["unquantized", "convrot_int8", "convrot_trellis"]
 
 _SUPPORTED_LOGICAL_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
-_SUPPORTED_WEIGHT_FORMATS = (
-    "unquantized",
-    "convrot_int8",
-    "convrot_trellis",
-)
 _PREVALIDATED_STATE: ContextVar[
     tuple[tuple[object, ...], tuple[_MoEWeightKind, int, int]] | None
 ] = ContextVar("piper_moe_prevalidated_state", default=None)
@@ -275,57 +273,6 @@ def _validate_convrot_widths(
         )
 
 
-def validate_named_weight_format(
-    weight_format: str,
-    *,
-    group_size: int,
-    hidden_size: int,
-    intermediate_size: int,
-    accel: AcceleratorTarget | None = None,
-    block_size: int | None = None,
-) -> None:
-    """Validate named MoE format constraints shared by ``from_hp`` and offline compilation."""
-    if weight_format not in _SUPPORTED_WEIGHT_FORMATS:
-        raise ValueError(f"Unsupported MoE weight_format {weight_format!r}")
-    if accel is not None and not accel.supports_trellis_moe:
-        raise ValueError(
-            f"MoE ({weight_format}) requires NVIDIA SM80+ or AMD RDNA4 GPU, got {accel}"
-        )
-
-    if weight_format == "unquantized":
-        if group_size != 0:
-            raise ValueError(f"Unquantized MoE requires group_size=0, got {group_size}")
-        if hidden_size <= 0 or intermediate_size <= 0:
-            raise ValueError("MoE hidden_size and intermediate_size must be positive")
-        return
-
-    label = "ConvRot INT8 MoE" if weight_format == "convrot_int8" else "ConvRot Trellis MoE"
-    _validate_convrot_widths(label, group_size, hidden_size, intermediate_size)
-    if weight_format == "convrot_trellis" and block_size is not None:
-        validate_block_size(block_size)
-        if hidden_size % block_size or intermediate_size % block_size:
-            raise ValueError(
-                f"ConvRot Trellis MoE dimensions must be divisible by block_size {block_size}"
-            )
-
-
-def _is_slot_contiguous(tensor: torch.Tensor) -> bool:
-    """Return whether ``tensor`` is contiguous within each dim-0 slot with disjoint slots."""
-    if tensor.is_contiguous():
-        return True
-    if tensor.ndim < 2:
-        return False
-    expected: int | torch.SymInt = 1
-    for dim in range(tensor.ndim - 1, 0, -1):
-        size = tensor.shape[dim]
-        if size != 1 and tensor.stride(dim) != expected:
-            return False
-        expected = expected * size
-    if tensor.shape[0] > 1:
-        return bool(tensor.stride(0) >= expected)
-    return bool(tensor.stride(0) >= 0)
-
-
 def _require_strided_contiguous(
     tensor: torch.Tensor,
     *,
@@ -334,12 +281,9 @@ def _require_strided_contiguous(
 ) -> None:
     if tensor.device != device:
         raise ValueError(f"{name} must be on {device}, got {tensor.device}")
-    if tensor.layout is not torch.strided:
-        raise ValueError(f"{name} must use strided layout")
+    require_strided(tensor, name=name)
     if not tensor.is_contiguous():
         raise ValueError(f"{name} must be contiguous per expert slot")
-    if tensor.is_neg() or tensor.is_conj():
-        raise ValueError(f"{name} must not use negated or conjugated views")
 
 
 def _require_slot_contiguous(
@@ -350,32 +294,9 @@ def _require_slot_contiguous(
 ) -> None:
     if tensor.device != device:
         raise ValueError(f"{name} must be on {device}, got {tensor.device}")
-    if tensor.layout is not torch.strided:
-        raise ValueError(f"{name} must use strided layout")
+    require_strided(tensor, name=name)
     if not _is_slot_contiguous(tensor):
         raise ValueError(f"{name} must be contiguous per expert slot")
-    if tensor.is_neg() or tensor.is_conj():
-        raise ValueError(f"{name} must not use negated or conjugated views")
-
-
-def _validate_trellis_qdata_alignment(qdata: torch.Tensor, *, name: str) -> None:
-    if qdata.storage_offset() % 4 != 0:
-        raise ValueError(
-            f"ConvRot Trellis MoE {name}_qdata storage offset must be 4-byte aligned, "
-            f"got {qdata.storage_offset()}"
-        )
-    if (
-        qdata.device.type != "meta"
-        and not torch.compiler.is_compiling()
-        and not isinstance(qdata, FakeTensor)
-        and detect_fake_mode() is None
-        and qdata.numel() > 0
-        and qdata.data_ptr() % 4 != 0
-    ):
-        raise ValueError(
-            f"ConvRot Trellis MoE {name}_qdata data pointer must be 4-byte aligned, "
-            f"got {qdata.data_ptr()}"
-        )
 
 
 def _validate_trellis_projection(
@@ -418,12 +339,7 @@ def _validate_trellis_projection(
             f"ConvRot Trellis MoE 1-D {name}_qdata must be 1-D [total_bytes], "
             f"got {tuple(qdata.shape)}"
         )
-    if qdata.shape[0] % 4 != 0:
-        raise ValueError(
-            f"ConvRot Trellis MoE 1-D {name}_qdata byte length must be a multiple of 4, "
-            f"got {qdata.shape[0]}"
-        )
-    _validate_trellis_qdata_alignment(qdata, name=name)
+    validate_bitstream_alignment(qdata, prefix=f"ConvRot Trellis MoE 1-D {name}")
     if block_scales.dtype is not torch.uint8 or tuple(block_scales.shape) != (
         num_slots,
         out_features,
@@ -689,8 +605,7 @@ def _validate_op_operands(ops: _MoEOperands) -> tuple[_MoEWeightKind, int, int]:
             raise ValueError(
                 "MoE out tensor must match input shape/dtype/device with stride(-1)==1"
             )
-        if out.is_neg() or out.is_conj():
-            raise ValueError("MoE out tensor must not use negated or conjugated views")
+        require_strided(out, name="MoE out tensor")
         if rows > 0:
             try:
                 out_2d = out.view(rows, hidden_size)

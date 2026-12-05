@@ -412,6 +412,7 @@ def _validate_quantized_weight_storage(
             raise RuntimeError("Quantized FFN is inference-only and does not support autograd")
         return
     if _is_convrot_trellis(weight):
+        weight._require_matrix("ffn")
         validate_trellis_storage(
             weight.bitstreams,
             weight.block_scales,

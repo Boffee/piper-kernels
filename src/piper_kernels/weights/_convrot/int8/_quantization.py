@@ -1,9 +1,12 @@
 """Portable ConvRot INT8 weight quantization and storage validation."""
 
 import torch
+from torch._guards import detect_fake_mode
+from torch._subclasses.fake_tensor import FakeTensor
 
 from piper_kernels._stochastic_quantization import stochastic_round_to_int
 from piper_kernels.weights._convrot._rotation import rotate_groups, validate_group_size
+from piper_kernels.weights._dispatch import is_slot_contiguous
 
 _SUPPORTED_LOGICAL_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 
@@ -11,12 +14,16 @@ _SUPPORTED_LOGICAL_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 def validate_hp_weight(weight: torch.Tensor, group_size: int, *, ndims: tuple[int, ...]) -> None:
     """Validate a high-precision weight for ConvRot INT8 quantization or encoding.
 
-    ``ndims`` lists the accepted ranks: 2 for a linear weight, 5 for an OI-DHW
-    convolution weight.
+    ``ndims`` lists the accepted ranks: 2 for a linear weight, 3 for a stacked
+    slot weight ``[num_slots, out, in]``, and 5 for an OI-DHW convolution weight.
     """
     validate_group_size(group_size)
     if weight.ndim not in ndims:
-        ranks = " or ".join(f"{ndim}-D" for ndim in ndims)
+        rank_labels = [f"{ndim}-D" for ndim in ndims]
+        if len(rank_labels) <= 2:
+            ranks = " or ".join(rank_labels)
+        else:
+            ranks = f"{', '.join(rank_labels[:-1])}, or {rank_labels[-1]}"
         raise ValueError(
             f"ConvRot INT8 high-precision weight must be {ranks}, got shape {tuple(weight.shape)}"
         )
@@ -29,9 +36,10 @@ def validate_hp_weight(weight: torch.Tensor, group_size: int, *, ndims: tuple[in
         raise ValueError("ConvRot INT8 high-precision weight must use strided layout")
     if weight.device.type == "meta":
         raise ValueError("ConvRot INT8 cannot quantize a meta tensor without values")
-    if weight.shape[1] % group_size:
+    in_features = weight.shape[2] if weight.ndim == 3 else weight.shape[1]
+    if in_features % group_size:
         raise ValueError(
-            f"ConvRot in_features {weight.shape[1]} is not divisible by group size {group_size}"
+            f"ConvRot in_features {in_features} is not divisible by group size {group_size}"
         )
 
 
@@ -39,8 +47,22 @@ def quantize_weight(
     weight: torch.Tensor,
     group_size: int,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Quantize a linear or OI-DHW convolution weight per output channel."""
-    validate_hp_weight(weight, group_size, ndims=(2, 5))
+    """Quantize a linear, stacked 3-D, or OI-DHW convolution weight per output channel."""
+    validate_hp_weight(weight, group_size, ndims=(2, 3, 5))
+    if weight.ndim == 3:
+        is_concrete = not isinstance(weight, FakeTensor) and detect_fake_mode() is None
+        if is_concrete and not bool(torch.isfinite(weight).all()):
+            raise ValueError("cannot quantize non-finite ConvRot INT8 weights")
+        if weight.numel() == 0:
+            return (
+                weight.new_empty(weight.shape, dtype=torch.int8),
+                weight.new_empty((weight.shape[0], weight.shape[1], 1), dtype=torch.float32),
+            )
+        with torch.amp.autocast(weight.device.type, enabled=False):
+            qdata, scale = dynamic_quantize_rows(rotate_groups(weight.float(), group_size))
+        if is_concrete and not bool(torch.isfinite(scale).all()):
+            raise ValueError("ConvRot INT8 quantization produced non-finite scales")
+        return qdata.contiguous(), scale.contiguous()
     if weight.ndim == 5:
         if tuple(weight.shape[2:]) != (3, 3, 3) or weight.shape[0] <= 0:
             raise ValueError("ConvRot INT8 Conv3D weight must have shape [out, in, 3, 3, 3]")
@@ -62,9 +84,10 @@ def validate_storage(
 ) -> None:
     """Validate INT8 ConvRot storage and its logical floating-point dtype."""
     validate_group_size(group_size)
-    if qdata.dtype is not torch.int8 or qdata.ndim not in (2, 5):
+    if qdata.dtype is not torch.int8 or qdata.ndim not in (2, 3, 5):
         raise ValueError(
-            f"ConvRot INT8 qdata must be a 2-D or 5-D int8 tensor, got {qdata.dtype} {qdata.shape}"
+            "ConvRot INT8 qdata must be a 2-D, 3-D, or 5-D int8 tensor, "
+            f"got {qdata.dtype} {qdata.shape}"
         )
     if qdata.ndim == 5:
         if tuple(qdata.shape[1:4]) != (3, 3, 3) or qdata.shape[0] <= 0:
@@ -74,7 +97,9 @@ def validate_storage(
         raise ValueError(
             f"ConvRot in_features {qdata.shape[-1]} is not divisible by group size {group_size}"
         )
-    expected_scale_shape = (qdata.shape[0], 1)
+    expected_scale_shape = (
+        (qdata.shape[0], qdata.shape[1], 1) if qdata.ndim == 3 else (qdata.shape[0], 1)
+    )
     if scale.dtype is not torch.float32 or tuple(scale.shape) != expected_scale_shape:
         raise ValueError(
             f"ConvRot INT8 scale must be float32 with shape {expected_scale_shape}, "
@@ -86,7 +111,17 @@ def validate_storage(
         )
     if qdata.layout is not torch.strided or scale.layout is not torch.strided:
         raise ValueError("ConvRot INT8 weight storage must use strided layout")
-    if not qdata.is_contiguous() or not scale.is_contiguous():
+    if qdata.ndim == 3:
+        if not torch.compiler.is_compiling() and (
+            qdata.is_neg() or qdata.is_conj() or scale.is_neg() or scale.is_conj()
+        ):
+            raise ValueError("ConvRot INT8 3-D storage must not use negated or conjugated views")
+        if not is_slot_contiguous(qdata) or not is_slot_contiguous(scale):
+            raise ValueError(
+                "ConvRot INT8 3-D qdata and scale must be contiguous per slot; "
+                "use from_quantized to canonicalize storage"
+            )
+    elif not qdata.is_contiguous() or not scale.is_contiguous():
         raise ValueError(
             "ConvRot INT8 qdata and scale must be contiguous; "
             "use from_quantized to canonicalize storage"
@@ -129,7 +164,13 @@ def dequantize_weight(
     """Restore the logical layout using FP32 rescaling and inverse rotation."""
     if output_dtype not in _SUPPORTED_LOGICAL_DTYPES:
         raise ValueError("ConvRot INT8 dequantization output dtype must be floating point")
-    rotated = qdata.float() * scale.reshape(-1, *((1,) * (qdata.ndim - 1)))
+    out_shape = (
+        (qdata.shape[0], qdata.shape[4], *qdata.shape[1:4]) if qdata.ndim == 5 else qdata.shape
+    )
+    if qdata.device.type == "meta" or qdata.numel() == 0:
+        return qdata.new_empty(out_shape, dtype=output_dtype)
+    scale_view = scale.reshape(-1, 1, 1, 1, 1) if qdata.ndim == 5 else scale
+    rotated = qdata.float() * scale_view
     result = rotate_groups(rotated, group_size)
     if qdata.ndim == 5:
         result = result.permute(0, 4, 1, 2, 3)

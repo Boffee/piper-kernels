@@ -167,60 +167,62 @@ Plain dense `torch.Tensor` weights run standard PyTorch `F.linear` on CPU, GPU, 
 
 ## Run an unquantized or quantized MoE FFN
 
-`piper_kernels.ops.moe_ffn` (also re-exported as `piper_kernels.moe_ffn`) with `piper_kernels.ops.MoEWeights` provides offload-first single-token (`M = 1`), small-batch, and prefill
-(`M > 1`) execution across expert-major slabs stored as `[num_slots, ...]`:
-unquantized floating-point (`"unquantized"`, FP16/BF16/FP32), ConvRot INT8 W8A8 (`"convrot_int8"`),
-and ConvRot Trellis (`"convrot_trellis"`). Each slot-major tensor (`gate_up_qdata`,
-`gate_up_scale`, `down_qdata`, `down_scale`, plus ConvRot Trellis `block_scales` and
-`row_offsets`) may be either contiguous or an outer-strided slab view with contiguous
-inner dimensions and `stride(0) >= inner_numel` (such as per-field slices over an
+`piper_kernels.ops.moe_ffn` (also re-exported as `piper_kernels.moe_ffn`) provides offload-first
+single-token (`M = 1`), small-batch, and prefill (`M > 1`) execution across 3-D stacked
+`[num_slots, out, in]` weights passed directly as `gate_up_weight` and `down_weight`:
+plain floating-point `torch.Tensor` (FP16/BF16/FP32), 3-D `ConvRotInt8Tensor`, or 3-D
+`ConvRotTrellisTensor`. Both projections must use the same format, logical dtype, device, and
+(when quantized) `group_size`. Each per-slot storage tensor (`qdata`, `scale`, `block_scales`,
+`row_offsets`, or plain dense weights) may be either contiguous or an outer-strided slab view with
+contiguous inner dimensions and `stride(0) >= inner_numel` (such as per-field slices over an
 interleaved `[num_slots, record_stride]` 1-DMA offload pool), wrapped zero-copy with
-`MoEWeights.from_unquantized` or `MoEWeights.from_quantized`.
+`from_quantized`, `from_storage`, or `QuantizedWeight.from_slab`.
 
-Unquantized slabs (`"unquantized"`, `MoEWeights.from_unquantized(gate_up_weight, down_weight, ...)`
-or `MoEWeights.from_hp(..., weight_format="unquantized")`) store FP16, BF16, or FP32 `gate_up_qdata`
-and `down_qdata` with `gate_up_scale=None`, `down_scale=None`, `group_size=0`, and arbitrary
-positive `hidden_size` / `intermediate_size`; they execute on NVIDIA SM8x/SM12x or AMD RDNA4
+Plain 3-D floating-point weights (`torch.Tensor` with FP16, BF16, or FP32 dtype and arbitrary
+positive `hidden_size` / `intermediate_size`) execute on NVIDIA SM8x/SM12x or AMD RDNA4
 (`gfx1200`/`gfx1201`) via a gather-free grouped Triton GEMM kernel with
 `torch.compile(fullgraph=True, dynamic=True)` and CUDA/HIP Graph support (raising `ValueError` on
 CPU or unsupported GPUs before mutating `out`, while still supporting CPU staging/wrapping and
 `meta` tracing).
 
-ConvRot INT8 slabs use `int8` values, `float32` per-row scales (`[num_slots, out]` or
-`[num_slots, out, 1]`), `group_size` in `{16, 64, 256}`, and widths up to `131_071` so
-INT32 accumulators never wrap; execution requires NVIDIA SM8x/SM12x or AMD RDNA4
-(`gfx1200`/`gfx1201`) (raising `ValueError` on CPU or unsupported GPUs).
+3-D `ConvRotInt8Tensor` weights use `int8` `[num_slots, out, in]` `qdata`, `float32` per-row
+`scale` (`[num_slots, out, 1]`, with `[num_slots, out]` also accepted by `from_quantized` and
+`from_slab`), `group_size` in `{16, 64, 256}`, and widths up to `131_071` so INT32 accumulators
+never wrap; execution requires NVIDIA SM8x/SM12x or AMD RDNA4 (`gfx1200`/`gfx1201`) (raising
+`ValueError` on CPU or unsupported GPUs).
 
-ConvRot Trellis (`"convrot_trellis"`) slabs store `uint8` fixed-point block scales (`m_b = code & 63`)
-`[num_slots, out, in / block_size]`, `float32` per-row scales (`[num_slots, out]` or
-`[num_slots, out, 1]`), `int32` per-slot row offsets `[num_slots, out + 1]`, `int64` per-slot byte
-offsets `[num_slots]`, `group_size` in `{16, 64, 256}`, widths divisible by `block_size` (power of
-two in `{16, 32, 64, 128, 256}`) and at most `131_071`, and a single guard-free 4-byte-aligned 1-D
-variable-row bitstream layout per projection: `uint8 [total_bytes]` (`total_bytes % 4 == 0`, with
-4-byte-aligned `storage_offset` and `data_ptr`). Both tightly packed resident mixed-rate pools
-(`slot_offsets = cumsum(expert_bytes)`) and 1-DMA fixed-stride CPU↔GPU swap slabs
-(`qdata = slab.view(-1)` with static `slot_offsets = arange(num_slots) * record_stride + field_off`
-alongside outer-strided `block_scales`, `scale`, and `row_offsets` views) wrap zero-copy through
-this single layout.
+3-D `ConvRotTrellisTensor` weights store `uint8` fixed-point block scales (`m_b = code & 63`)
+`[num_slots, out, in / block_size]`, `float32` per-row scales (`[num_slots, out, 1]`, with
+`[num_slots, out]` also accepted by `from_quantized` and `from_slab`), `int32` per-slot row offsets
+`[num_slots, out + 1]`, `int64` per-slot byte offsets `slot_offsets` `[num_slots]`, `group_size` in
+`{16, 64, 256}`, widths divisible by `block_size` (power of two in `{16, 32, 64, 128, 256}`) and at
+most `131_071`, and a single guard-free 4-byte-aligned 1-D variable-row bitstream buffer per
+projection: `uint8 [total_bytes]` (`total_bytes % 4 == 0`, with 4-byte-aligned `storage_offset` and
+`data_ptr`). Both tightly packed resident mixed-rate pools (`slot_offsets = cumsum(expert_bytes)`)
+and 1-DMA fixed-stride CPU↔GPU swap slabs (`ConvRotTrellisTensor.from_slab(slab, field_offsets,
+slot_shapes, metadata)`, which constructs `bitstreams = slab.reshape(-1)`, outer-strided
+`block_scales`/`scale`/`row_offsets` views, and static `slot_offsets = arange(num_slots) *
+record_stride + field_offsets["bitstreams"]`) wrap zero-copy through this single layout.
 
-Caller preconditions (not checked via host readbacks when wrapping or dispatching): all 256
-`block_scales` bytes are safe (`m_b = code & 63`), `row_offsets[:, 0] == 0`, each
-variable-row width `row_offsets[s, r + 1] - row_offsets[s, r]` must be a multiple of
-`max(4, block_size // 16)` in `[block_size // 4, 3 * block_size // 4]` (guard-free constant-stride
-circular bitstreams),
-each slot's `(in / block_size) · row_offsets[s, out]` must fit within `qdata.numel() - slot_offsets[s]`,
-and `slot_offsets` must be non-negative, 4-byte aligned (`slot_offsets[s] % 4 == 0`), and within
-`qdata.numel()`. At runtime on NVIDIA SM8x/SM12x and AMD RDNA4 (`gfx1200`/`gfx1201`), all batch
-sizes match `ConvRotInt8` W8A8 semantics (decoding directly from packed 1-D `slot_offsets` slabs
-via fused Gluon W8A8 GEMV for decode/batched and Gluon SMEM/LDS MMA/WMMA for prefill, falling
-back to a bounded INT8 scratch workspace for ineligible shapes; `prepare_input` always emits
-direct INT8 `(int8, float32)` snapshots matching dynamic `ConvRotInt8`). Execution on CPU or
-unsupported GPUs raises `ValueError` (host slabs can still be constructed, inspected, and staged
-on CPU).
+Caller preconditions (not checked via host readbacks when wrapping or dispatching; validate
+untrusted checkpoints once on CPU with `weight.validate_cpu_slots(...)`): all 256 `block_scales`
+bytes are safe (`m_b = code & 63`), `row_offsets[:, 0] == 0`, each variable-row width
+`row_offsets[s, r + 1] - row_offsets[s, r]` must be a multiple of `max(4, block_size // 16)` in
+`[block_size // 4, 3 * block_size // 4]` (guard-free constant-stride circular bitstreams), each
+slot's `(in / block_size) · row_offsets[s, out]` must fit within `bitstreams.numel() -
+slot_offsets[s]`, and `slot_offsets` must be non-negative, 4-byte aligned (`slot_offsets[s] % 4 ==
+0`), and within `bitstreams.numel()`. At runtime on NVIDIA SM8x/SM12x and AMD RDNA4
+(`gfx1200`/`gfx1201`), all batch sizes match `ConvRotInt8` W8A8 semantics (decoding directly from
+packed 1-D `slot_offsets` slabs via fused Gluon W8A8 GEMV for decode/batched and Gluon SMEM/LDS
+MMA/WMMA for prefill, falling back to a bounded INT8 scratch workspace for ineligible shapes;
+`prepare_input` always emits direct INT8 `(int8, float32)` snapshots matching dynamic
+`ConvRotInt8`). Execution on CPU or unsupported GPUs raises `ValueError` (host slabs can still be
+constructed, inspected, dequantized, and staged on CPU).
 
 ```python
 import torch
-from piper_kernels.ops import MoEWeights, moe_ffn, prepare_input
+from piper_kernels.ops import moe_ffn, prepare_input
+from piper_kernels.weights import ConvRotInt8Tensor
 
 device = "cuda"
 num_slots, hidden_size, intermediate_size = 4, 128, 128
@@ -236,21 +238,19 @@ topk_weights = torch.tensor([[0.5, 0.3, 0.2]], device=device, dtype=torch.bfloat
 expert_to_slot = torch.tensor([2, -1, 0, -1, 3, 1], device=device, dtype=torch.int64)
 residual_out = torch.zeros_like(hidden_states)
 
-weights = MoEWeights.from_hp(
-    gate_up_hp,  # [num_slots, 2 * I, H] ordered [gate | up] by default (up_first=False)
-    down_hp,  # [num_slots, H, I]
-    weight_format="convrot_int8",
-    group_size=64,
-    activation_fn="swiglu",
-    up_first=False,
-)
+# [num_slots, 2 * I, H] ordered [gate | up] by default (up_first=False), and [num_slots, H, I].
+gate_up_weight = ConvRotInt8Tensor.from_hp(gate_up_hp, group_size=64)
+down_weight = ConvRotInt8Tensor.from_hp(down_hp, group_size=64)
 with torch.inference_mode():
-    prepared = prepare_input(hidden_states, weights)  # optional reuse across waves/FFN/linear
+    prepared = prepare_input(hidden_states, gate_up_weight)  # reuse across waves/FFN/linear
     output = moe_ffn(
         hidden_states,
-        weights,
+        gate_up_weight,
+        down_weight,
         topk_ids,
         topk_weights,
+        activation_fn="swiglu",
+        up_first=False,
         expert_to_slot=expert_to_slot,  # negative or out-of-range slots skip cleanly on-device
         out=residual_out,
         accumulate=True,  # add weighted slot hits into caller-owned out; all-miss leaves out intact
@@ -267,18 +267,19 @@ projection, or pass optional `gate_bound`, `up_bound`, `gate_alpha` (default `1.
 evaluate `(up + up_bias) * (gate * sigmoid(gate_alpha * gate))` after optional
 `gate = min(gate, gate_bound)` and `up = clamp(up, -up_bound, up_bound)` clamping (for example,
 `gate_bound=7.0, up_bound=7.0, gate_alpha=1.702, up_bias=1.0` for GPT-OSS / MAGI-2; passing bounds
-or non-default `gate_alpha`/`up_bias` with `"gelu_tanh"` raises `ValueError`). `prepare_input` with `MoEWeights` returns an independent `PreparedInput` snapshot
-safe to reuse across waves even when accumulating into `out=input` (storing an independent
-contiguous floating-point snapshot with `format="dense"` for `"unquantized"` weights and
-`(int8, float32)` rotated quantized activations with `format="convrot_int8"` for both
-`"convrot_int8"` and `"convrot_trellis"` across FP16, BF16, and FP32 inputs). Calling `moe_ffn`
-without `out` returns a freshly allocated contiguous tensor; multi-row (`M > 1`) calls compact
-and batch active expert slots on-device across unquantized, ConvRot INT8, and ConvRot Trellis
-(chunked under a bounded workspace for large prompts).
-Caller-supplied `out` must match input
-shape/dtype/device, have `stride(-1) == 1` with disjoint rows (`out.view(rows, H).stride(0) >= H`
-when `rows > 1`), must not use negated/conjugated views or alias weight storage, and must be
-writable in the active inference/autograd mode (`out is input` is supported zero-copy at `M = 1`).
+or non-default `gate_alpha`/`up_bias` with `"gelu_tanh"` raises `ValueError`). `prepare_input` with
+a 3-D weight (`torch.Tensor`, `ConvRotInt8Tensor`, or `ConvRotTrellisTensor`) returns an independent
+`PreparedInput` snapshot safe to reuse across waves even when accumulating into `out=input`
+(storing an independent contiguous floating-point snapshot with `format="dense"` for plain 3-D
+floating-point weights and `(int8, float32)` rotated quantized activations with
+`format="convrot_int8"` for both 3-D `ConvRotInt8Tensor` and 3-D `ConvRotTrellisTensor` across
+FP16, BF16, and FP32 inputs). Calling `moe_ffn` without `out` returns a freshly allocated
+contiguous tensor; multi-row (`M > 1`) calls compact and batch active expert slots on-device across
+unquantized, ConvRot INT8, and ConvRot Trellis (chunked under a bounded workspace for large
+prompts). Caller-supplied `out` must match input shape/dtype/device, have `stride(-1) == 1` with
+disjoint rows (`out.view(rows, H).stride(0) >= H` when `rows > 1`), must not use
+negated/conjugated views or alias weight storage, and must be writable in the active
+inference/autograd mode (`out is input` is supported zero-copy at `M = 1`).
 
 ## Run a Conv3D
 
@@ -481,13 +482,13 @@ v = linear_prepared(prepared, w_v, b_v)
 q, k, v = linear_projections(x, [(w_q, b_q), (w_k, b_k), (w_v, b_v)])
 ```
 
-- Supported targets for `prepare_input` are dense floating-point 2-D `torch.Tensor`,
-  `ConvRotInt8Tensor`, `ConvRotTrellisTensor`, and `MoEWeights`.
+- Supported targets for `prepare_input` are dense floating-point 2-D or 3-D `torch.Tensor`,
+  2-D or 3-D `ConvRotInt8Tensor`, and 2-D or 3-D `ConvRotTrellisTensor`.
 - `prepare_input` (for 2-D linear weights) and `linear_projections` also accept `activation_fn`
   (`None`, `"gelu_tanh"`, or `"swiglu"`), `up_first: bool = False`, and optional SwiGLU parameters
   `gate_bound`, `up_bound`, `gate_alpha`, and `up_bias` (all `float | None = None`), fusing
   activation, rotation, and quantization into a single preparation pass where supported.
-- `prepare_input` (for both 2-D linear weights and `MoEWeights`) and `linear_projections` also
+- `prepare_input` (for both 2-D linear and 3-D stacked MoE weights) and `linear_projections` also
   accept optional fused pre-norm and in-place residual-add parameters (`residual`, `norm_weight`,
   `norm_eps`, `norm_weight_offset`, `norm_gate`, `norm_gate_type`), mutually exclusive with
   `activation_fn`/`up_first`, as well as optional GPU collective parameters (`mailbox`,
@@ -503,7 +504,7 @@ q, k, v = linear_projections(x, [(w_q, b_q), (w_k, b_k), (w_v, b_v)])
   `piper_kernels.rms_norm(..., residual=residual)` (`residual` and `norm_out` must have no internal
   element aliasing and must not overlap weights, biases, `norm_weight`, `norm_gate`, each other, or
   partially-overlapping views of `input`; an identical full alias with `input` is allowed). On
-  supported GPUs, `ConvRotInt8Tensor`, `ConvRotTrellisTensor`, and ConvRot `MoEWeights`
+  supported GPUs, 2-D and 3-D `ConvRotInt8Tensor` and `ConvRotTrellisTensor` weights
   fuse `(residual_add +) rms_norm (+ gate + norm_out) + ConvRot + INT8 quantize` into a single
   Triton kernel (including grouped `[G, H]` per-group rows and single-pass flattened rows where
   `H % group_size == 0` and `next_pow2(G) * max(group_size, next_pow2(H)) <= 8192`, composing
@@ -521,10 +522,10 @@ q, k, v = linear_projections(x, [(w_q, b_q), (w_k, b_k), (w_v, b_v)])
   `piper_kernels.ops.hc_gate_mix(gate, x)` computes FP32-accumulated
   `(sigmoid(gate) * x).mean(dim=-2)` over `[..., G, H]` streams (accepting `[..., G, H]` or
   flattened `[..., G * H]` gates).
-- On NVIDIA SM8x/SM12x and AMD RDNA4 (`gfx1200`/`gfx1201`), `ConvRotTrellisTensor` and
-  ConvRot Trellis `MoEWeights` prepare the exact same dynamic rotated INT8 `(int8, float32)`
-  snapshot (`format="convrot_int8"`) as dynamic `ConvRotInt8Tensor` / ConvRot INT8 `MoEWeights`
-  with matching `group_size`. A single `prepare_input` call can be passed to `linear_prepared`,
+- On NVIDIA SM8x/SM12x and AMD RDNA4 (`gfx1200`/`gfx1201`), 2-D and 3-D `ConvRotTrellisTensor`
+  weights prepare the exact same dynamic rotated INT8 `(int8, float32)` snapshot
+  (`format="convrot_int8"`) as dynamic 2-D and 3-D `ConvRotInt8Tensor` weights with matching
+  `group_size`. A single `prepare_input` call can be passed to `linear_prepared`,
   `piper_kernels.ffn(..., prepared_input=prepared)`, and
   `piper_kernels.moe_ffn(..., prepared_input=prepared)` with bit-exact parity. Quantized
   input preparation and fused `norm_*` options raise `ValueError` on CPU without mutating
@@ -570,15 +571,21 @@ transcoding boundary (exporting `QuantizedWeight`, `WeightCapabilities`, `SlotSp
 `piper_kernels.weights`):
 
 - `tensors, metadata = weight.as_storage()` validates untransposed contiguous
-  storage and returns a dictionary of raw storage `torch.Tensor` buffers alongside a
-  dictionary of plain non-tensor metadata (no tensor references or transpose state).
+  (or, for 3-D stacked weights, slot-contiguous) storage and returns a dictionary of raw storage
+  `torch.Tensor` buffers alongside a dictionary of plain non-tensor metadata (no tensor references
+  or transpose state).
 - `type(weight).from_storage(gpu_tensors, metadata)` reconstructs the concrete
   quantized weight zero-copy around caller-owned buffers while enforcing boundary
   metadata and layout preconditions.
+- `cls.from_slab(slab, field_offsets, slot_shapes, metadata)` wraps a contiguous 2-D
+  `uint8 [num_slots, record_stride]` offload byte slab zero-copy as a 3-D stacked
+  `[num_slots, out, in]` weight, painting outer-strided per-field views and any format-specific
+  static indexing tensors (such as `ConvRotTrellisTensor` `slot_offsets`) internally.
 - `weight.capabilities` returns a meta-safe `WeightCapabilities` reporting layout-exact
   `direct_execution`, `addmm_update`, `add_update`, and `column_sharding`.
 - `weight.cpu_validated_slots` and `weight.validate_cpu_slots(cpu_slots)` validate
-  host-resident metadata slots (such as `ConvRotTrellisTensor` `row_offsets`),
+  host-resident metadata slots (such as 2-D or 3-D `ConvRotTrellisTensor` `row_offsets`, plus
+  optional `slot_offsets` for 3-D weights),
   `weight.row_slice_plan(start, end, cpu_slots=...)` computes contiguous per-slot
   `SlotSpan`s and `from_storage`-compatible metadata for 2-D untransposed row slices
   (including empty intervals; layouts requiring repacking raise `NotImplementedError`),

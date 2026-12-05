@@ -561,7 +561,11 @@ def test_prepare_operand_and_projection_validation_cpu() -> None:
     with pytest.raises(NotImplementedError, match="transposed"):
         prepare_input(x, w_int8_64.T)
     with pytest.raises(ValueError, match="2-D"):
+        prepare_input(x, torch.randn(2, 4, 16, k, dtype=torch.bfloat16))
+    with pytest.raises(ValueError, match="GPU"):
         prepare_input(x, torch.randn(4, 16, k, dtype=torch.bfloat16))
+    with pytest.raises(ValueError, match="2-D"):
+        linear_projections(x, [torch.randn(4, 16, k, dtype=torch.bfloat16)])
     with pytest.raises(ValueError, match="non-scalar floating-point"):
         prepare_input(torch.tensor(1.0, dtype=torch.bfloat16), w_dense)
     with pytest.raises(ValueError, match="non-scalar floating-point"):
@@ -1266,28 +1270,27 @@ def test_torch_compile_dense_nn_parameter_fullgraph() -> None:
 
 
 def test_unified_prepare_input_validation_boundaries_cpu() -> None:
-    from piper_kernels.ops import (  # noqa: PLC0415
-        MoEWeights,
-        moe_ffn,
-    )
+    from piper_kernels.ops import moe_ffn  # noqa: PLC0415
 
     torch.manual_seed(105)
     hidden, inter, slots = 64, 64, 3
-    moe_weights = MoEWeights.from_hp(
+    moe_gu = ConvRotInt8Tensor.from_hp(
         torch.randn(slots, 2 * inter, hidden, dtype=torch.bfloat16) * 0.1,
+        group_size=64,
+    )
+    moe_down = ConvRotInt8Tensor.from_hp(
         torch.randn(slots, hidden, inter, dtype=torch.bfloat16) * 0.1,
-        weight_format="convrot_int8",
         group_size=64,
     )
 
     # Validation boundaries between MoE and linear/FFN preparation contracts.
     x2d = torch.randn(2, hidden, dtype=torch.bfloat16)
     with pytest.raises(ValueError, match="activation_fn"):
-        prepare_input(x2d, moe_weights, activation_fn="swiglu")
+        prepare_input(x2d, moe_gu, activation_fn="swiglu")
     with pytest.raises(ValueError, match="up_first"):
-        prepare_input(x2d, moe_weights, up_first=True)
+        prepare_input(x2d, moe_gu, up_first=True)
     with pytest.raises(ValueError, match="requires a supported CUDA or ROCm GPU"):
-        prepare_input(x2d, moe_weights)
+        prepare_input(x2d, moe_gu)
 
     # Static-scaled ConvRot INT8 PreparedInput is rejected by dynamic-only MoE.
     static_scale = torch.tensor(0.25, dtype=torch.float32)
@@ -1304,7 +1307,7 @@ def test_unified_prepare_input_validation_boundaries_cpu() -> None:
     ids2d = torch.zeros((2, 1), dtype=torch.int64)
     wts2d = torch.ones((2, 1), dtype=torch.bfloat16)
     with pytest.raises(ValueError, match="prepared_input"):
-        moe_ffn(x2d, moe_weights, ids2d, wts2d, prepared_input=static_prep)
+        moe_ffn(x2d, moe_gu, moe_down, ids2d, wts2d, prepared_input=static_prep)
 
 
 def _make_shared_moe_block_weights(
@@ -1314,9 +1317,7 @@ def _make_shared_moe_block_weights(
     inter: int,
     slots: int,
     device: torch.device,
-) -> tuple[ConvRotInt8Tensor, torch.Tensor, torch.Tensor, object]:
-    from piper_kernels.ops import MoEWeights  # noqa: PLC0415
-
+) -> tuple[ConvRotInt8Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     w_router = ConvRotInt8Tensor.from_hp(
         torch.randn(slots, hidden, dtype=torch.bfloat16) * 0.05, group_size=256
     ).to(device)
@@ -1327,13 +1328,15 @@ def _make_shared_moe_block_weights(
         w_shared_down: torch.Tensor = ConvRotInt8Tensor.from_hp(
             torch.randn(hidden, inter, dtype=torch.bfloat16) * 0.05, group_size=256
         ).to(device)
-        moe_weights = MoEWeights.from_hp(
+        moe_gu: torch.Tensor = ConvRotInt8Tensor.from_hp(
             torch.randn(slots, 2 * inter, hidden, device=device, dtype=torch.bfloat16) * 0.05,
-            torch.randn(slots, hidden, inter, device=device, dtype=torch.bfloat16) * 0.05,
-            weight_format="convrot_int8",
             group_size=256,
         )
-        return w_router, w_shared_gu, w_shared_down, moe_weights
+        moe_down: torch.Tensor = ConvRotInt8Tensor.from_hp(
+            torch.randn(slots, hidden, inter, device=device, dtype=torch.bfloat16) * 0.05,
+            group_size=256,
+        )
+        return w_router, w_shared_gu, w_shared_down, moe_gu, moe_down
 
     w_shared_gu = _make_trellis_weight(
         2 * inter, hidden, block_size=256, group_size=256, device=device, seed=31
@@ -1357,27 +1360,27 @@ def _make_shared_moe_block_weights(
     gu_slot_bytes = 2 * inter * bpb
     down_slot_bytes = hidden * bpb
     slot_idx = torch.arange(slots, device=device, dtype=torch.int64)
-    moe_weights = MoEWeights.from_quantized(
+    moe_gu = ConvRotTrellisTensor.from_quantized(
         torch.randint(0, 256, (slots * gu_slot_bytes,), device=device, dtype=torch.uint8),
+        torch.randint(1, 64, (slots, 2 * inter, 1), device=device, dtype=torch.uint8),
         torch.full((slots, 2 * inter), 0.02, device=device, dtype=torch.float32),
-        torch.randint(0, 256, (slots * down_slot_bytes,), device=device, dtype=torch.uint8),
-        torch.full((slots, hidden), 0.02, device=device, dtype=torch.float32),
-        logical_dtype=torch.bfloat16,
+        gu_row_offsets,
+        block_size=256,
         group_size=256,
-        gate_up_block_scales=torch.randint(
-            1, 64, (slots, 2 * inter, 1), device=device, dtype=torch.uint8
-        ),
-        down_block_scales=torch.randint(
-            1, 64, (slots, hidden, 1), device=device, dtype=torch.uint8
-        ),
-        gate_up_block_size=256,
-        down_block_size=256,
-        gate_up_row_offsets=gu_row_offsets,
-        down_row_offsets=down_row_offsets,
-        gate_up_slot_offsets=slot_idx * gu_slot_bytes,
-        down_slot_offsets=slot_idx * down_slot_bytes,
+        logical_dtype=torch.bfloat16,
+        slot_offsets=slot_idx * gu_slot_bytes,
     )
-    return w_router, w_shared_gu, w_shared_down, moe_weights
+    moe_down = ConvRotTrellisTensor.from_quantized(
+        torch.randint(0, 256, (slots * down_slot_bytes,), device=device, dtype=torch.uint8),
+        torch.randint(1, 64, (slots, hidden, 1), device=device, dtype=torch.uint8),
+        torch.full((slots, hidden), 0.02, device=device, dtype=torch.float32),
+        down_row_offsets,
+        block_size=256,
+        group_size=256,
+        logical_dtype=torch.bfloat16,
+        slot_offsets=slot_idx * down_slot_bytes,
+    )
+    return w_router, w_shared_gu, w_shared_down, moe_gu, moe_down
 
 
 def _assert_shared_moe_block_compile_and_cudagraph(
@@ -1387,17 +1390,16 @@ def _assert_shared_moe_block_compile_and_cudagraph(
     w_router: ConvRotInt8Tensor,
     w_shared_gu: torch.Tensor,
     w_shared_down: torch.Tensor,
-    moe_weights: object,
+    moe_gu: torch.Tensor,
+    moe_down: torch.Tensor,
     *,
     slots: int,
 ) -> None:
     from piper_kernels.ops import (  # noqa: PLC0415
-        MoEWeights,
         ffn,
         moe_ffn,
     )
 
-    assert isinstance(moe_weights, MoEWeights)
     hidden = x.shape[-1]
     device = x.device
 
@@ -1405,10 +1407,10 @@ def _assert_shared_moe_block_compile_and_cudagraph(
     def compiled_block(
         inp: torch.Tensor, ids: torch.Tensor, wts: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        p = prepare_input(inp, moe_weights)
+        p = prepare_input(inp, moe_gu)
         r = linear_prepared(p, w_router)
         shared = ffn(inp, w_shared_gu, w_shared_down, prepared_input=p)
-        routed = moe_ffn(inp, moe_weights, ids, wts, prepared_input=p)
+        routed = moe_ffn(inp, moe_gu, moe_down, ids, wts, prepared_input=p)
         return r, (shared.float() + routed.float()).to(inp.dtype)
 
     for rows in (3, 7):
@@ -1419,7 +1421,7 @@ def _assert_shared_moe_block_compile_and_cudagraph(
         assert torch.equal(r_c, F.linear(xi, w_router))
         ref_y = (
             ffn(xi, w_shared_gu, w_shared_down).float()
-            + moe_ffn(xi, moe_weights, ids_i, wts_i).float()
+            + moe_ffn(xi, moe_gu, moe_down, ids_i, wts_i).float()
         ).to(xi.dtype)
         torch.testing.assert_close(y_c, ref_y, rtol=1e-2, atol=1e-2)
 
@@ -1430,11 +1432,12 @@ def _assert_shared_moe_block_compile_and_cudagraph(
     graph = torch.cuda.CUDAGraph()
     torch.cuda.synchronize()
     with torch.cuda.graph(graph):
-        p_g = prepare_input(static_x, moe_weights)
+        p_g = prepare_input(static_x, moe_gu)
         ffn(static_x, w_shared_gu, w_shared_down, out=static_out, prepared_input=p_g)
         moe_ffn(
             static_x,
-            moe_weights,
+            moe_gu,
+            moe_down,
             static_ids,
             static_wts,
             out=static_out,
@@ -1446,7 +1449,7 @@ def _assert_shared_moe_block_compile_and_cudagraph(
     torch.cuda.synchronize()
     expected_g = ffn(static_x, w_shared_gu, w_shared_down)
     expected_g = moe_ffn(
-        static_x, moe_weights, static_ids, static_wts, out=expected_g, accumulate=True
+        static_x, moe_gu, moe_down, static_ids, static_wts, out=expected_g, accumulate=True
     )
     assert torch.equal(static_out, expected_g)
 
@@ -1455,7 +1458,6 @@ def _assert_shared_moe_block_compile_and_cudagraph(
 @pytest.mark.parametrize("moe_kind", ["convrot_int8", "convrot_trellis"])
 def test_unified_prepare_input_shared_across_linear_ffn_and_moe_gpu(moe_kind: str) -> None:
     from piper_kernels.ops import (  # noqa: PLC0415
-        MoEWeights,
         ffn,
         moe_ffn,
     )
@@ -1463,30 +1465,28 @@ def test_unified_prepare_input_shared_across_linear_ffn_and_moe_gpu(moe_kind: st
     torch.manual_seed(106)
     device = torch.device("cuda")
     hidden, inter, slots = 256, 256, 4
-    w_router, w_shared_gu, w_shared_down, moe_weights_obj = _make_shared_moe_block_weights(
+    w_router, w_shared_gu, w_shared_down, moe_gu, moe_down = _make_shared_moe_block_weights(
         moe_kind, hidden=hidden, inter=inter, slots=slots, device=device
     )
-    assert isinstance(moe_weights_obj, MoEWeights)
-    moe_weights = moe_weights_obj
 
     x = torch.randn(4, hidden, device=device, dtype=torch.bfloat16) * 0.25
     topk_ids = torch.randint(0, slots, (4, 2), device=device, dtype=torch.int64)
     topk_weights = torch.full((4, 2), 0.5, device=device, dtype=torch.bfloat16)
 
     # Warm up Triton compilation before measuring launch counts.
-    prep = prepare_input(x, moe_weights)
+    prep = prepare_input(x, moe_gu)
     assert prep.format == "convrot_int8"
     _ = linear_prepared(prep, w_router)
     _ = ffn(x, w_shared_gu, w_shared_down)
     _ = ffn(x, w_shared_gu, w_shared_down, prepared_input=prep)
-    _ = moe_ffn(x, moe_weights, topk_ids, topk_weights)
-    _ = moe_ffn(x, moe_weights, topk_ids, topk_weights, prepared_input=prep)
+    _ = moe_ffn(x, moe_gu, moe_down, topk_ids, topk_weights)
+    _ = moe_ffn(x, moe_gu, moe_down, topk_ids, topk_weights, prepared_input=prep)
 
     def _count_preps(fn: Callable[[], _T]) -> tuple[_T, int]:
         out, launches = _record_triton_launches(fn)
         return out, len([name for name in launches if _is_int8_prep_kernel(name)])
 
-    p, prep_count = _count_preps(lambda: prepare_input(x, moe_weights))
+    p, prep_count = _count_preps(lambda: prepare_input(x, moe_gu))
     assert prep_count == 1
     router_out, router_preps = _count_preps(lambda: linear_prepared(p, w_router))
     assert router_preps == 0
@@ -1498,7 +1498,8 @@ def test_unified_prepare_input_shared_across_linear_ffn_and_moe_gpu(moe_kind: st
     expected_block, moe_direct_preps = _count_preps(
         lambda: moe_ffn(
             x,
-            moe_weights,
+            moe_gu,
+            moe_down,
             topk_ids,
             topk_weights,
             out=expected_shared.clone(),
@@ -1508,7 +1509,8 @@ def test_unified_prepare_input_shared_across_linear_ffn_and_moe_gpu(moe_kind: st
     block_out, moe_reused_preps = _count_preps(
         lambda: moe_ffn(
             x,
-            moe_weights,
+            moe_gu,
+            moe_down,
             topk_ids,
             topk_weights,
             out=shared_out.clone(),
@@ -1529,7 +1531,8 @@ def test_unified_prepare_input_shared_across_linear_ffn_and_moe_gpu(moe_kind: st
         w_router,
         w_shared_gu,
         w_shared_down,
-        moe_weights,
+        moe_gu,
+        moe_down,
         slots=slots,
     )
 
@@ -2016,15 +2019,14 @@ def _assert_fused_moe_block_cudagraph(
     topk_weights: torch.Tensor,
     w_shared_gu: torch.Tensor,
     w_shared_down: torch.Tensor,
-    moe_weights: object,
+    moe_gu: torch.Tensor,
+    moe_down: torch.Tensor,
 ) -> None:
     from piper_kernels.ops import (  # noqa: PLC0415
-        MoEWeights,
         ffn,
         moe_ffn,
     )
 
-    assert isinstance(moe_weights, MoEWeights)
     static_delta = delta.clone()
     static_h = torch.randn_like(delta)
     static_ids = topk_ids.clone()
@@ -2035,7 +2037,7 @@ def _assert_fused_moe_block_cudagraph(
     with torch.cuda.graph(graph):
         p_g = prepare_input(
             static_delta,
-            moe_weights,
+            moe_gu,
             residual=static_h,
             norm_weight=nw,
             norm_weight_offset=1.0,
@@ -2043,7 +2045,8 @@ def _assert_fused_moe_block_cudagraph(
         ffn(static_delta, w_shared_gu, w_shared_down, out=static_out, prepared_input=p_g)
         moe_ffn(
             static_delta,
-            moe_weights,
+            moe_gu,
+            moe_down,
             static_ids,
             static_wts,
             out=static_out,
@@ -2057,13 +2060,12 @@ def _assert_fused_moe_block_cudagraph(
     graph.replay()
     torch.cuda.synchronize()
     h_exp = new_h.clone()
-    p_exp = prepare_input(
-        new_delta, moe_weights, residual=h_exp, norm_weight=nw, norm_weight_offset=1.0
-    )
+    p_exp = prepare_input(new_delta, moe_gu, residual=h_exp, norm_weight=nw, norm_weight_offset=1.0)
     out_exp = ffn(new_delta, w_shared_gu, w_shared_down, prepared_input=p_exp)
     out_exp = moe_ffn(
         new_delta,
-        moe_weights,
+        moe_gu,
+        moe_down,
         static_ids,
         static_wts,
         out=out_exp,
@@ -2078,7 +2080,6 @@ def _assert_fused_moe_block_cudagraph(
 @pytest.mark.parametrize("moe_kind", ["convrot_int8", "convrot_trellis"])
 def test_prepare_input_fused_norm_shared_moe_block_gpu(moe_kind: str) -> None:
     from piper_kernels.ops import (  # noqa: PLC0415
-        MoEWeights,
         ffn,
         moe_ffn,
     )
@@ -2086,11 +2087,9 @@ def test_prepare_input_fused_norm_shared_moe_block_gpu(moe_kind: str) -> None:
     torch.manual_seed(741)
     device = torch.device("cuda")
     hidden, inter, slots = 256, 256, 4
-    w_router, w_shared_gu, w_shared_down, moe_weights_obj = _make_shared_moe_block_weights(
+    w_router, w_shared_gu, w_shared_down, moe_gu, moe_down = _make_shared_moe_block_weights(
         moe_kind, hidden=hidden, inter=inter, slots=slots, device=device
     )
-    assert isinstance(moe_weights_obj, MoEWeights)
-    moe_weights = moe_weights_obj
 
     delta = torch.randn(4, hidden, device=device, dtype=torch.bfloat16) * 0.25
     nw = torch.randn(hidden, device=device, dtype=torch.bfloat16)
@@ -2100,21 +2099,19 @@ def test_prepare_input_fused_norm_shared_moe_block_gpu(moe_kind: str) -> None:
     with torch.inference_mode():
         p_warm = prepare_input(
             delta,
-            moe_weights,
+            moe_gu,
             residual=torch.randn_like(delta),
             norm_weight=nw,
             norm_weight_offset=1.0,
         )
         _ = linear_prepared(p_warm, w_router)
         _ = ffn(delta, w_shared_gu, w_shared_down, prepared_input=p_warm)
-        _ = moe_ffn(delta, moe_weights, topk_ids, topk_weights, prepared_input=p_warm)
+        _ = moe_ffn(delta, moe_gu, moe_down, topk_ids, topk_weights, prepared_input=p_warm)
 
         h = torch.randn_like(delta)
         h_init = h.clone()
         p_fused, launches = _record_triton_launches(
-            lambda: prepare_input(
-                delta, moe_weights, residual=h, norm_weight=nw, norm_weight_offset=1.0
-            )
+            lambda: prepare_input(delta, moe_gu, residual=h, norm_weight=nw, norm_weight_offset=1.0)
         )
         assert len(launches) == 1
         assert "rms_norm_rotate_quantize_rows_kernel" in launches[0]
@@ -2141,7 +2138,8 @@ def test_prepare_input_fused_norm_shared_moe_block_gpu(moe_kind: str) -> None:
         shared_fused = ffn(delta, w_shared_gu, w_shared_down, prepared_input=p_fused)
         block_fused = moe_ffn(
             delta,
-            moe_weights,
+            moe_gu,
+            moe_down,
             topk_ids,
             topk_weights,
             out=shared_fused.clone(),
@@ -2152,7 +2150,8 @@ def test_prepare_input_fused_norm_shared_moe_block_gpu(moe_kind: str) -> None:
         shared_ref = ffn(delta, w_shared_gu, w_shared_down, prepared_input=p_ref)
         block_ref = moe_ffn(
             delta,
-            moe_weights,
+            moe_gu,
+            moe_down,
             topk_ids,
             topk_weights,
             out=shared_ref.clone(),
@@ -2163,7 +2162,7 @@ def test_prepare_input_fused_norm_shared_moe_block_gpu(moe_kind: str) -> None:
         torch.testing.assert_close(block_fused, block_ref, rtol=2e-2, atol=2e-2)
 
         _assert_fused_moe_block_cudagraph(
-            delta, nw, topk_ids, topk_weights, w_shared_gu, w_shared_down, moe_weights
+            delta, nw, topk_ids, topk_weights, w_shared_gu, w_shared_down, moe_gu, moe_down
         )
 
 
@@ -3087,14 +3086,14 @@ def test_prepare_input_and_linear_projections_grouped_trellis_moe_dense_gpu() ->
         assert empty_out == ()
         torch.testing.assert_close(res_empty, res_q, rtol=1e-2, atol=1e-2)
 
-        # Grouped MoEWeights preparation flattening [B, G, H] -> [B, G * H].
-        _, _, _, moe_weights = _make_shared_moe_block_weights(
+        # Grouped 3-D MoE weight preparation flattening [B, G, H] -> [B, G * H].
+        _, _, _, moe_gu, _ = _make_shared_moe_block_weights(
             "convrot_int8", hidden=k, inter=256, slots=2, device=device
         )
         res_moe = res_init.clone()
         p_moe = prepare_input(
             x_in,
-            moe_weights,  # type: ignore[arg-type]
+            moe_gu,
             residual=res_moe,
             norm_weight=nw,
             norm_weight_offset=1.0,

@@ -55,6 +55,7 @@ def convrot_trellis_linear_prepared(
         raise TypeError("Prepared ConvRot Trellis linear requires tensor input_qdata and scale")
     if not isinstance(weight, ConvRotTrellisTensor):
         raise TypeError("Prepared ConvRot Trellis linear requires a ConvRotTrellisTensor weight")
+    weight._require_matrix("linear")
     require_untransposed(weight, "linear")
     out_features, in_features = validate_trellis_storage(
         weight.bitstreams,
@@ -129,6 +130,7 @@ def linear_dispatch(
         )
     if bias is not None and not isinstance(bias, torch.Tensor):
         raise TypeError(f"ConvRot linear bias must be a tensor or None, got {type(bias).__name__}")
+    weight._require_matrix("linear")
     require_untransposed(weight, "linear")
     converted_input, converted_weight, bias = apply_linear_autocast(linear_input, weight, bias)
     assert isinstance(converted_weight, ConvRotTrellisTensor)
