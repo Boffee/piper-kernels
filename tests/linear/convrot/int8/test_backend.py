@@ -536,17 +536,35 @@ def test_backend_prepared_swiglu_falls_back_when_kernels_decline() -> None:
 
 def test_nvidia_supports_prepared_swiglu_covers_sm8x_and_sm120_alignment() -> None:
     sm89 = AcceleratorTarget("cuda", "sm89")
+    sm90 = AcceleratorTarget("cuda", "sm90")
     sm120 = AcceleratorTarget("cuda", "sm120")
+    sm121 = AcceleratorTarget("cuda", "sm121")
     aligned_k = 256
+    small_weight = torch.empty((256, aligned_k), device="meta", dtype=torch.int8)
     medium_weight = torch.empty((1024, aligned_k), device="meta", dtype=torch.int8)
-    large_weight = torch.empty((2048, aligned_k), device="meta", dtype=torch.int8)
+    large_weight = torch.empty((2560, aligned_k), device="meta", dtype=torch.int8)
     unaligned_weight = torch.empty((1024, 264), device="meta", dtype=torch.int8)
 
     assert nvidia.supports_prepared_swiglu(
         medium_weight, medium_weight, torch.bfloat16, rows=4096, target=sm89
     )
     assert nvidia.supports_prepared_swiglu(
-        large_weight, large_weight, torch.float16, rows=4096, target=sm89
+        large_weight, large_weight, torch.float16, rows=1029, target=sm89
+    )
+    assert nvidia.supports_prepared_swiglu(
+        large_weight, large_weight, torch.bfloat16, rows=1029, target=sm120
+    )
+    assert nvidia.supports_prepared_swiglu(
+        large_weight, large_weight, torch.float16, rows=1029, target=sm121
+    )
+    assert not nvidia.supports_prepared_swiglu(
+        small_weight, small_weight, torch.bfloat16, rows=160, target=sm89
+    )
+    assert not nvidia.supports_prepared_swiglu(
+        small_weight, small_weight, torch.bfloat16, rows=160, target=sm120
+    )
+    assert not nvidia.supports_prepared_swiglu(
+        large_weight, large_weight, torch.bfloat16, rows=1029, target=sm90
     )
     assert not nvidia.supports_prepared_swiglu(
         medium_weight, medium_weight, torch.bfloat16, rows=16, target=sm89
@@ -575,7 +593,15 @@ def test_amd_supports_prepared_swiglu_enforces_rdna4_row_and_srd_bounds() -> Non
     gfx1201 = AcceleratorTarget("hip", "gfx1201")
     gfx1200 = AcceleratorTarget("hip", "gfx1200")
     weight = torch.empty((14_336, 5_376), device="meta", dtype=torch.int8)
+    ffn_weight = torch.empty((2_560, 256), device="meta", dtype=torch.int8)
     wide_k_weight = torch.empty((6_144, 8_192), device="meta", dtype=torch.int8)
+
+    assert amd.supports_prepared_swiglu(
+        ffn_weight, ffn_weight, torch.bfloat16, rows=1_029, target=gfx1201
+    )
+    assert not amd.supports_prepared_swiglu(
+        ffn_weight, ffn_weight, torch.bfloat16, rows=1_029, target=gfx1200
+    )
 
     assert amd.supports_prepared_swiglu(weight, weight, torch.bfloat16, rows=4_096, target=gfx1201)
     assert amd.supports_prepared_swiglu(weight, weight, torch.float16, rows=65, target=gfx1201)
