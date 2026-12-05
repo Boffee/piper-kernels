@@ -1,7 +1,7 @@
 """NVIDIA SM80+ zero-SMEM Gluon ``dp4a`` W8A8 GEMV kernel and offline compiler for Trellis v4."""
 
 # Gluon exposes low-level signatures and layouts that are not modeled by static type checkers.
-# ruff: noqa: ANN001, ANN202, PLR0913, PLR0915, PLR0917
+# ruff: noqa: ANN001, ANN202, PLR0913, PLR0917
 # pyright: reportArgumentType=false, reportAssignmentType=false, reportAttributeAccessIssue=false
 # pyright: reportCallIssue=false, reportGeneralTypeIssues=false
 # pyright: reportIndexIssue=false, reportOperatorIssue=false
@@ -11,7 +11,6 @@ from __future__ import annotations
 import torch
 import triton
 from triton.backends.compiler import GPUTarget
-from triton.compiler import ASTSource
 from triton.experimental import gluon
 from triton.experimental.gluon import GluonASTSource
 from triton.experimental.gluon import language as gl
@@ -22,9 +21,11 @@ from piper_kernels._triton.primitives import (
     default_triton_compile,
 )
 from piper_kernels._triton.runtime import device_context
+from piper_kernels.weights.trellis._nvidia import gluon_w8a8_launch_opts
 from piper_kernels.weights.trellis._nvidia.gemv_w8a8 import dp4a_w8a8_gemv_accumulate
+from piper_kernels.weights.trellis._nvidia.isa import gluon_decode_row_bounds
 
-from .gluon import REDUCE_BLOCK_N, trellis_gluon_w8a8_reduce_kernel
+from .._splitk_reduce import launch_w8a8_splitk_reduce
 from .policy import NvidiaW8A8GemvSchedule
 
 
@@ -93,7 +94,6 @@ def trellis_dp4a_w8a8_gemv_kernel(
     gl.static_assert((block_m >= 1) & (block_m <= 8))
 
     block_u32: gl.constexpr = block_size // 4
-    num_steps: gl.constexpr = block_size // 2
     k_u32: gl.constexpr = 32
     block_n: gl.constexpr = rows_per_warp * num_warps_cfg
 
@@ -128,28 +128,14 @@ def trellis_dp4a_w8a8_gemv_kernel(
         zero_b = gl.zeros([block_n, k_u32], gl.uint32, layout=b_layout)
         k_u32_stride = blocks_per_row.to(gl.int64) * block_u32
 
-        base_off = gl.load(row_offsets_ptr).to(gl.int64)
-        row_off = gl.load(row_offsets_ptr + rn_safe).to(gl.int64)
-        row_next = gl.load(row_offsets_ptr + rn_safe + 1).to(gl.int64)
-        rel_off = row_off - base_off
-        width = (row_next - row_off).to(gl.int32)
-        max_width: gl.constexpr = (6 * block_size) // 8
-        valid_w = (width >= 4) & (width <= max_width)
-        safe_rel_off = gl.maximum(rel_off, 0)
-        safe_width = gl.where(valid_w, width, 0)
-        eff_step_bits = (safe_width * 8) // num_steps
-        row_base_bytes = safe_rel_off * blocks_per_row.to(gl.int64)
-        row_end_bytes = row_base_bytes + blocks_per_row.to(gl.int64) * safe_width.to(gl.int64)
-        row_safe_1d = (
-            (base_off >= 0)
-            & (rel_off >= 0)
-            & valid_w
-            & n_mask
-            & (row_end_bytes <= bitstreams_bytes)
+        eff_step_bits, row_safe_1d, row_safe_2d, row_wb, wpb = gluon_decode_row_bounds(
+            row_offsets_ptr,
+            rn_safe,
+            n_mask,
+            blocks_per_row,
+            bitstreams_bytes,
+            block_size=block_size,
         )
-        row_safe_2d = row_safe_1d[:, None]
-        row_wb = gl.where(row_safe_2d, (row_base_bytes >> 2)[:, None], 0).to(gl.int32)
-        wpb = gl.where(row_safe_2d, (safe_width >> 2)[:, None], 0)
 
         acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7 = dp4a_w8a8_gemv_accumulate(
             acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7,
@@ -245,9 +231,10 @@ def launch_w8a8_gemv(
     bias_arg = bias if bias is not None else output
     n_tiles = triton.cdiv(n, schedule.block_n)
     grid: tuple[int, ...] = (n_tiles, schedule.split_k) if is_splitk else (n_tiles,)
-    launch_opts: dict[str, int] = {"num_warps": schedule.num_warps}
-    if schedule.maxnreg is not None and (is_splitk or not has_bias):
-        launch_opts["maxnreg"] = schedule.maxnreg
+    launch_opts = gluon_w8a8_launch_opts(
+        schedule.num_warps,
+        schedule.maxnreg if (is_splitk or not has_bias) else None,
+    )
 
     with device_context(input_qdata.device):
         partial = (
@@ -279,18 +266,16 @@ def launch_w8a8_gemv(
             **launch_opts,
         )
         if partial is not None:
-            trellis_gluon_w8a8_reduce_kernel[(triton.cdiv(n, REDUCE_BLOCK_N), m)](
+            launch_w8a8_splitk_reduce(
                 partial,
                 input_scale,
-                row_scale.reshape(-1),
-                bias_arg,
+                row_scale,
+                bias,
                 output,
-                m,
-                n,
-                schedule.split_k,
-                block_n=REDUCE_BLOCK_N,
-                has_bias=has_bias,
-                num_warps=4,
+                m=m,
+                n=n,
+                split_k=schedule.split_k,
+                explicit_bias_fma=True,
             )
     return True
 
@@ -303,8 +288,8 @@ def compile_w8a8_gemv(
     input_dtype: torch.dtype,
     bias_dtype: torch.dtype | None = None,
     compile_fn: TritonCompileFn = default_triton_compile,
-) -> dict[str, triton.compiler.CompiledKernel]:
-    """Compile the SM80+ zero-SMEM Gluon ``dp4a`` W8A8 GEMV (and Split-K reducer) offline."""
+) -> triton.compiler.CompiledKernel:
+    """Compile the SM80+ zero-SMEM Gluon ``dp4a`` W8A8 GEMV kernel offline."""
     if input_dtype not in TRITON_FLOAT_POINTER_TYPES:
         raise ValueError(f"Unsupported SM80+ W8A8 GEMV input dtype: {input_dtype}")
     if bias_dtype is not None and bias_dtype not in TRITON_FLOAT_POINTER_TYPES:
@@ -343,43 +328,20 @@ def compile_w8a8_gemv(
         for name, ty in signature.items()
         if ty.startswith("*")
     }
-    compile_opts: dict[str, int] = {"num_warps": schedule.num_warps}
-    if schedule.maxnreg is not None and (is_splitk or not has_bias):
-        compile_opts["maxnreg"] = schedule.maxnreg
-    compiled: dict[str, triton.compiler.CompiledKernel] = {
-        "gemv_w8a8": compile_fn(
-            GluonASTSource(
-                trellis_dp4a_w8a8_gemv_kernel,
-                signature,
-                attrs=attrs,
-                constexprs=constexprs,
-            ),
-            target,
-            compile_opts,
-        )
-    }
-    if is_splitk:
-        reduce_signature: dict[str, str] = {
-            "partial_ptr": "*i32",
-            "a_scale_ptr": "*fp32",
-            "r_scale_ptr": "*fp32",
-            "bias_ptr": bias_ty,
-            "out_ptr": out_ty,
-            "m": "i32",
-            "n": "i32",
-            "split_k": "i32",
-        }
-        compiled["gluon_w8a8_reduce"] = compile_fn(
-            ASTSource(
-                trellis_gluon_w8a8_reduce_kernel,
-                reduce_signature,
-                attrs={(i,): [["tt.divisibility", 16]] for i in range(5)},
-                constexprs={"block_n": REDUCE_BLOCK_N, "has_bias": has_bias},
-            ),
-            target,
-            {"num_warps": 4},
-        )
-    return compiled
+    compile_opts = gluon_w8a8_launch_opts(
+        schedule.num_warps,
+        schedule.maxnreg if (is_splitk or not has_bias) else None,
+    )
+    return compile_fn(
+        GluonASTSource(
+            trellis_dp4a_w8a8_gemv_kernel,
+            signature,
+            attrs=attrs,
+            constexprs=constexprs,
+        ),
+        target,
+        compile_opts,
+    )
 
 
 __all__ = [

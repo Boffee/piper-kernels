@@ -10,9 +10,7 @@ from __future__ import annotations
 
 import torch
 import triton
-import triton.language as tl
 from triton.backends.compiler import GPUTarget
-from triton.compiler import ASTSource
 from triton.experimental import gluon
 from triton.experimental.gluon import GluonASTSource
 from triton.experimental.gluon import language as gl
@@ -23,19 +21,14 @@ from piper_kernels._triton.primitives import (
     default_triton_compile,
 )
 from piper_kernels._triton.runtime import device_context
+from piper_kernels.weights.trellis._nvidia import gluon_w8a8_launch_opts, gluon_w8a8_mma_k
 from piper_kernels.weights.trellis._nvidia.gluon_w8a8 import gluon_w8a8_tile_matmul
 
 from .._policy import GluonW8A8Launch
+from .._splitk_reduce import launch_w8a8_splitk_reduce
 from .policy import NvidiaGluonW8A8Schedule
 
-REDUCE_BLOCK_N = 128
 _GROUP_M = gl.constexpr(8)
-_MMA_K = 32
-_MMA_K_128 = 64
-
-
-def _mma_k_for_schedule(schedule: NvidiaGluonW8A8Schedule) -> int:
-    return _MMA_K_128 if schedule.block_m == 128 and schedule.block_k == 128 else _MMA_K
 
 
 @gluon.jit(
@@ -132,40 +125,6 @@ def trellis_gluon_w8a8_kernel(
     )
 
 
-@triton.jit
-def trellis_gluon_w8a8_reduce_kernel(
-    partial_ptr,
-    a_scale_ptr,
-    r_scale_ptr,
-    bias_ptr,
-    out_ptr,
-    m,
-    n,
-    split_k,
-    block_n: tl.constexpr,
-    has_bias: tl.constexpr,
-):
-    """Reduce ``int32`` Split-K partials and apply ``row_scaled * r_scale + bias`` FMA."""
-    pid_n = tl.program_id(0)
-    pid_m = tl.program_id(1)
-    offs_n = pid_n * block_n + tl.arange(0, block_n)
-    n_mask = offs_n < n
-    acc = tl.zeros([block_n], dtype=tl.int32)
-    stride_sk = m * n
-    row_base = pid_m * n + offs_n
-    for sk in range(split_k):
-        acc += tl.load(partial_ptr + sk * stride_sk + row_base, mask=n_mask, other=0)
-    a_sc = tl.load(a_scale_ptr + pid_m)
-    r_sc = tl.load(r_scale_ptr + offs_n, mask=n_mask, other=0.0)
-    row_scaled = acc.to(tl.float32) * a_sc
-    if has_bias:
-        bias = tl.load(bias_ptr + offs_n, mask=n_mask, other=0.0).to(tl.float32)
-        out = tl.fma(row_scaled, r_sc, bias)
-    else:
-        out = row_scaled * r_sc
-    tl.store(out_ptr + row_base, out.to(out_ptr.dtype.element_ty), mask=n_mask)
-
-
 def launch_w8a8(
     input_qdata: torch.Tensor,
     input_scale: torch.Tensor,
@@ -189,16 +148,13 @@ def launch_w8a8(
         return False
 
     is_splitk = schedule.split_k > 1
-    mma_k = _mma_k_for_schedule(schedule)
+    mma_k = gluon_w8a8_mma_k(schedule.block_m, schedule.block_k)
     grid: tuple[int, ...] = (
         (schedule.split_k, launch.m_tiles * launch.n_tiles)
         if is_splitk
         else (launch.m_tiles * launch.n_tiles,)
     )
-
-    launch_opts: dict[str, int] = {"num_warps": schedule.num_warps}
-    if schedule.maxnreg is not None:
-        launch_opts["maxnreg"] = schedule.maxnreg
+    launch_opts = gluon_w8a8_launch_opts(schedule.num_warps, schedule.maxnreg)
 
     with device_context(input_qdata.device):
         partial = (
@@ -236,18 +192,16 @@ def launch_w8a8(
             **launch_opts,
         )
         if partial is not None:
-            trellis_gluon_w8a8_reduce_kernel[(triton.cdiv(launch.n, REDUCE_BLOCK_N), launch.m)](
+            launch_w8a8_splitk_reduce(
                 partial,
                 input_scale,
                 scale,
-                bias_arg,
+                bias_arg if launch.has_bias else None,
                 output,
-                launch.m,
-                launch.n,
-                schedule.split_k,
-                block_n=REDUCE_BLOCK_N,
-                has_bias=launch.has_bias,
-                num_warps=4,
+                m=launch.m,
+                n=launch.n,
+                split_k=schedule.split_k,
+                explicit_bias_fma=True,
             )
     return True
 
@@ -260,8 +214,8 @@ def compile_gluon_w8a8(
     input_dtype: torch.dtype,
     bias_dtype: torch.dtype | None,
     compile_fn: TritonCompileFn = default_triton_compile,
-) -> dict[str, triton.compiler.CompiledKernel]:
-    """Compile the SM80+ Gluon W8A8 kernel (and Split-K reducer if used) offline."""
+) -> triton.compiler.CompiledKernel:
+    """Compile the SM80+ Gluon W8A8 kernel offline for ``target``."""
     out_ty = TRITON_FLOAT_POINTER_TYPES[input_dtype]
     bias_ty = out_ty if bias_dtype is None else TRITON_FLOAT_POINTER_TYPES[bias_dtype]
     is_splitk = schedule.split_k > 1
@@ -286,7 +240,7 @@ def compile_gluon_w8a8(
         "block_m": schedule.block_m,
         "block_n": schedule.block_n,
         "block_k": schedule.block_k,
-        "mma_k": _mma_k_for_schedule(schedule),
+        "mma_k": gluon_w8a8_mma_k(schedule.block_m, schedule.block_k),
         "warps_m": schedule.warps_m,
         "warps_n": schedule.warps_n,
         "block_size": block_size,
@@ -298,53 +252,20 @@ def compile_gluon_w8a8(
         for name, ty in signature.items()
         if ty.startswith("*")
     }
-    compile_opts: dict[str, int] = {"num_warps": schedule.num_warps}
-    if schedule.maxnreg is not None:
-        compile_opts["maxnreg"] = schedule.maxnreg
-    compiled: dict[str, triton.compiler.CompiledKernel] = {
-        "gluon_w8a8": compile_fn(
-            GluonASTSource(
-                trellis_gluon_w8a8_kernel,
-                signature,
-                attrs=attrs,
-                constexprs=constexprs,
-            ),
-            target,
-            compile_opts,
-        )
-    }
-    if is_splitk:
-        reduce_signature: dict[str, str] = {
-            "partial_ptr": "*i32",
-            "a_scale_ptr": "*fp32",
-            "r_scale_ptr": "*fp32",
-            "bias_ptr": bias_ty,
-            "out_ptr": out_ty,
-            "m": "i32",
-            "n": "i32",
-            "split_k": "i32",
-        }
-        reduce_constexprs: dict[str, object] = {
-            "block_n": REDUCE_BLOCK_N,
-            "has_bias": has_bias,
-        }
-        compiled["gluon_w8a8_reduce"] = compile_fn(
-            ASTSource(
-                trellis_gluon_w8a8_reduce_kernel,
-                reduce_signature,
-                attrs={(i,): [["tt.divisibility", 16]] for i in range(5)},
-                constexprs=reduce_constexprs,
-            ),
-            target,
-            {"num_warps": 4},
-        )
-    return compiled
+    return compile_fn(
+        GluonASTSource(
+            trellis_gluon_w8a8_kernel,
+            signature,
+            attrs=attrs,
+            constexprs=constexprs,
+        ),
+        target,
+        gluon_w8a8_launch_opts(schedule.num_warps, schedule.maxnreg),
+    )
 
 
 __all__ = [
-    "REDUCE_BLOCK_N",
     "compile_gluon_w8a8",
     "launch_w8a8",
     "trellis_gluon_w8a8_kernel",
-    "trellis_gluon_w8a8_reduce_kernel",
 ]

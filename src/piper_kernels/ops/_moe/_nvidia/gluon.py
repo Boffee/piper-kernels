@@ -19,18 +19,12 @@ from piper_kernels._triton.primitives import (
     default_triton_compile,
 )
 from piper_kernels._triton.runtime import device_context
+from piper_kernels.weights.trellis._nvidia import gluon_w8a8_launch_opts, gluon_w8a8_mma_k
 from piper_kernels.weights.trellis._nvidia.gluon_w8a8 import gluon_w8a8_tile_matmul
 
 from .._gluon_common import compile_gluon_kernel, opt_ptr
 from .._routing_triton import PrefillBuckets
 from .policy import NvidiaMoeGluonW8A8Schedule
-
-_MMA_K = 32
-_MMA_K_128 = 64
-
-
-def _mma_k_for_schedule(schedule: NvidiaMoeGluonW8A8Schedule) -> int:
-    return _MMA_K_128 if schedule.block_m == 128 and schedule.block_k == 128 else _MMA_K
 
 
 @gluon.jit(
@@ -151,11 +145,8 @@ def launch_moe_gluon_w8a8(
     rscale_slot_stride = row_scale.stride(0)
     bitstreams_bytes = qdata.numel()
     n_tiles = triton.cdiv(out_features, schedule.block_n)
-    mma_k = _mma_k_for_schedule(schedule)
-
-    launch_opts: dict[str, int] = {"num_warps": schedule.num_warps}
-    if schedule.maxnreg is not None:
-        launch_opts["maxnreg"] = schedule.maxnreg
+    mma_k = gluon_w8a8_mma_k(schedule.block_m, schedule.block_k)
+    launch_opts = gluon_w8a8_launch_opts(schedule.num_warps, schedule.maxnreg)
 
     with device_context(x_q.device):
         trellis_moe_gluon_w8a8_kernel[(n_tiles, buckets.max_tiles)](
@@ -210,7 +201,7 @@ def compile_moe_gluon_w8a8(
             "block_m": schedule.block_m,
             "block_n": schedule.block_n,
             "block_k": schedule.block_k,
-            "mma_k": _mma_k_for_schedule(schedule),
+            "mma_k": gluon_w8a8_mma_k(schedule.block_m, schedule.block_k),
             "warps_m": schedule.warps_m,
             "warps_n": schedule.warps_n,
             "block_size": block_size,

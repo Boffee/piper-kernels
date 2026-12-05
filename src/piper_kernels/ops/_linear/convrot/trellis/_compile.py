@@ -16,6 +16,8 @@ from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.weights.trellis._layout import validate_block_size
 from piper_kernels.weights.trellis._triton import _decode_stream_flags, decode_int8_kernel
 
+from ._splitk_reduce import compile_w8a8_splitk_reduce
+
 
 def _compile_amd_kernels(  # noqa: PLR0913
     target: GPUTarget,
@@ -57,12 +59,11 @@ def _compile_amd_kernels(  # noqa: PLR0913
             compile_fn=compile_fn,
         )
         if int8_gemv_schedule.split_k > 1:
-            from ._amd.gluon import compile_gluon_w8a8_reduce  # noqa: PLC0415
-
-            compiled["gemv_int8_reduce"] = compile_gluon_w8a8_reduce(
+            compiled["gemv_int8_reduce"] = compile_w8a8_splitk_reduce(
                 target,
                 input_dtype=input_dtype,
                 bias_dtype=bias_dtype,
+                explicit_bias_fma=False,
                 compile_fn=compile_fn,
             )
 
@@ -75,7 +76,7 @@ def _compile_amd_kernels(  # noqa: PLR0913
         num_sms=num_sms,
     )
     if gluon_schedule is not None:
-        from ._amd.gluon import compile_gluon_w8a8, compile_gluon_w8a8_reduce  # noqa: PLC0415
+        from ._amd.gluon import compile_gluon_w8a8  # noqa: PLC0415
 
         compiled["gluon_w8a8"] = compile_gluon_w8a8(
             target,
@@ -89,10 +90,11 @@ def _compile_amd_kernels(  # noqa: PLR0913
             compile_fn=compile_fn,
         )
         if gluon_schedule.split_k > 1:
-            compiled["gluon_w8a8_reduce"] = compile_gluon_w8a8_reduce(
+            compiled["gluon_w8a8_reduce"] = compile_w8a8_splitk_reduce(
                 target,
                 input_dtype=input_dtype,
                 bias_dtype=bias_dtype,
+                explicit_bias_fma=False,
                 compile_fn=compile_fn,
             )
 
@@ -128,16 +130,22 @@ def _compile_nvidia_kernels(  # noqa: PLR0913
     if gemv_w8a8_schedule is not None:
         from ._nvidia.gemv_w8a8 import compile_w8a8_gemv  # noqa: PLC0415
 
-        compiled.update(
-            compile_w8a8_gemv(
+        compiled["gemv_w8a8"] = compile_w8a8_gemv(
+            target,
+            schedule=gemv_w8a8_schedule,
+            block_size=block_size,
+            input_dtype=input_dtype,
+            bias_dtype=bias_dtype,
+            compile_fn=compile_fn,
+        )
+        if gemv_w8a8_schedule.split_k > 1:
+            compiled["gluon_w8a8_reduce"] = compile_w8a8_splitk_reduce(
                 target,
-                schedule=gemv_w8a8_schedule,
-                block_size=block_size,
                 input_dtype=input_dtype,
                 bias_dtype=bias_dtype,
+                explicit_bias_fma=True,
                 compile_fn=compile_fn,
             )
-        )
 
     gluon_schedule = select_gluon_w8a8_schedule(
         accel,
@@ -150,16 +158,22 @@ def _compile_nvidia_kernels(  # noqa: PLR0913
     if gluon_schedule is not None:
         from ._nvidia.gluon import compile_gluon_w8a8  # noqa: PLC0415
 
-        compiled.update(
-            compile_gluon_w8a8(
+        compiled["gluon_w8a8"] = compile_gluon_w8a8(
+            target,
+            schedule=gluon_schedule,
+            block_size=block_size,
+            input_dtype=input_dtype,
+            bias_dtype=bias_dtype,
+            compile_fn=compile_fn,
+        )
+        if gluon_schedule.split_k > 1:
+            compiled["gluon_w8a8_reduce"] = compile_w8a8_splitk_reduce(
                 target,
-                schedule=gluon_schedule,
-                block_size=block_size,
                 input_dtype=input_dtype,
                 bias_dtype=bias_dtype,
+                explicit_bias_fma=True,
                 compile_fn=compile_fn,
             )
-        )
 
 
 def _compile_decode_kernel(

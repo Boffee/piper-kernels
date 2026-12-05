@@ -13,6 +13,7 @@ from triton.experimental.gluon import language as gl
 from triton.experimental.gluon.language.nvidia.ampere import async_copy, mma_v2
 
 from .isa import (
+    gluon_decode_row_bounds,
     gluon_load_bs_word,
     gluon_pack_subtile_meta_v2_shfl,
     gluon_prep_mb_dp4a,
@@ -125,6 +126,8 @@ def _loop_two_subtiles(
     use_whole_mask: gl.constexpr = mma_k == 32
     is_whole = (wpb <= 32) if use_whole_mask else False
     need_sub1 = (~is_whole) if use_whole_mask else True
+    blk_wb = row_wb + b_start * wpb
+    b_sc_u8 = gl.load(b_scale_ptr + row_bscale_base + b_start)
     if use_whole_mask:
         meta0 = gl.where(
             is_whole,
@@ -142,8 +145,6 @@ def _loop_two_subtiles(
         )
         off0 = 0
         off1 = 0
-        blk_wb = row_wb + b_start * wpb
-        b_sc_u8 = gl.load(b_scale_ptr + row_bscale_base + b_start)
         w_cur = gluon_load_bs_word(bs_u32_ptr, blk_wb + (meta0 >> 20).to(gl.int32), True, False)
         w_sub1_raw = gluon_load_bs_word(
             bs_u32_ptr, blk_wb + (meta1 >> 20).to(gl.int32), need_sub1, True
@@ -154,8 +155,6 @@ def _loop_two_subtiles(
         meta1 = _prepare_subtile_meta(1, g_u32, step_bits, wpb, row_safe_2d, block_k, block_size)
         off0 = (meta0 >> 20).to(gl.int32)
         off1 = (meta1 >> 20).to(gl.int32)
-        blk_wb = row_wb + b_start * wpb
-        b_sc_u8 = gl.load(b_scale_ptr + row_bscale_base + b_start)
         w_cur = gluon_load_bs_word(bs_u32_ptr, blk_wb + off0, True, False)
         w_nxt = gluon_load_bs_word(bs_u32_ptr, blk_wb + off1, True, False)
     async_copy.async_load(smem_a.index(0), a_ptr + a_row_base + b_start * block_size, mask=a_m_mask)
@@ -360,7 +359,6 @@ def gluon_w8a8_tile_matmul(
 ):
     """Decode variable-row Trellis v4 blocks into SMEM and run SM80+ ``mma_v2``."""
     num_warps_cfg: gl.constexpr = warps_m * warps_n
-    num_steps: gl.constexpr = block_size // 2
     sub_tiles: gl.constexpr = block_size // block_k
     gl.static_assert((sub_tiles == 1) | (sub_tiles == 2))
     k_u32: gl.constexpr = block_k // 4
@@ -430,23 +428,14 @@ def gluon_w8a8_tile_matmul(
         row_bscale_base = rn_b_safe * blocks_per_row
         zero_b = gl.zeros([block_n, k_u32], gl.uint32, layout=b_dec_layout)
 
-        base_off = gl.load(row_offsets_ptr).to(gl.int32)
-        row_off = gl.load(row_offsets_ptr + rn_b_safe).to(gl.int32)
-        row_next = gl.load(row_offsets_ptr + rn_b_safe + 1).to(gl.int32)
-        valid_off = (base_off >= 0) & (row_off >= base_off) & (row_next >= row_off)
-        rel_off = gl.where(valid_off, row_off - base_off, 0)
-        rel_end = gl.where(valid_off, row_next - base_off, 0)
-        width = gl.where(valid_off, row_next - row_off, 0)
-        max_width: gl.constexpr = (6 * block_size) // 8
-        valid_w = valid_off & (width >= 4) & (width <= max_width)
-        safe_width = gl.where(valid_w, width, 0)
-        eff_step_bits = (safe_width * 8) // num_steps
-        row_in_slot_bytes = rel_off.to(gl.int64) * blocks_per_row.to(gl.int64)
-        row_end_in_slot = rel_end.to(gl.int64) * blocks_per_row.to(gl.int64)
-        row_safe_1d = valid_w & (rn_b < n) & (row_end_in_slot <= slot_avail_bytes)
-        row_safe_2d = row_safe_1d[:, None]
-        row_wb = gl.where(row_safe_2d, (row_in_slot_bytes >> 2)[:, None], 0).to(gl.int32)
-        wpb = gl.where(row_safe_2d, (safe_width >> 2)[:, None], 0)
+        eff_step_bits, row_safe_1d, row_safe_2d, row_wb, wpb = gluon_decode_row_bounds(
+            row_offsets_ptr,
+            rn_b_safe,
+            rn_b < n,
+            blocks_per_row,
+            slot_avail_bytes,
+            block_size=block_size,
+        )
 
         if sub_tiles == 2:
             acc = _loop_two_subtiles(
