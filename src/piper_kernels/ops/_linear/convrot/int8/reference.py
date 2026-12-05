@@ -57,7 +57,7 @@ def linear_prepared(
     return result.to(logical_dtype).reshape(*leading_shape, weight_qdata.shape[0])
 
 
-def linear(
+def linear(  # noqa: PLR0913
     input: torch.Tensor,  # noqa: A002
     weight_qdata: torch.Tensor,
     weight_scale: torch.Tensor,
@@ -67,9 +67,21 @@ def linear(
     activation_fn: str | None = None,
     input_scale: torch.Tensor | None = None,
     up_first: bool = False,
+    gate_bound: float | None = None,
+    up_bound: float | None = None,
+    gate_alpha: float | None = None,
+    up_bias: float | None = None,
 ) -> torch.Tensor:
     """Run the portable PyTorch ConvRot W8A8 linear implementation."""
-    prepared_input = apply_input_activation(input, activation_fn, up_first=up_first)
+    prepared_input = apply_input_activation(
+        input,
+        activation_fn,
+        up_first=up_first,
+        gate_bound=gate_bound,
+        up_bound=up_bound,
+        gate_alpha=gate_alpha,
+        up_bias=up_bias,
+    )
     input_qdata, row_scales = prepare_input(prepared_input, group_size, input_scale)
     return linear_prepared(
         input_qdata,

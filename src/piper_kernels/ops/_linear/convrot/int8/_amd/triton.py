@@ -14,7 +14,11 @@ import torch
 import triton
 import triton.language as tl
 
-from piper_kernels._input_activations import input_activation_width, validate_up_first
+from piper_kernels._input_activations import (
+    ActivationSpec,
+    input_activation_width,
+    validate_activation_spec,
+)
 from piper_kernels._residual import ResidualAdd
 from piper_kernels._residual.triton import add_residual
 from piper_kernels._triton import amd_compiler_workarounds
@@ -39,6 +43,10 @@ def fused_rotate_quantize_input(
     activation_fn: str | None = None,
     input_scale: torch.Tensor | None = None,
     up_first: bool = False,
+    gate_bound: float | None = None,
+    up_bound: float | None = None,
+    gate_alpha: float | None = None,
+    up_bias: float | None = None,
     num_warps: int,
     target: AcceleratorTarget | None = None,
 ) -> None:
@@ -48,14 +56,21 @@ def fused_rotate_quantize_input(
     ``[gate | up]`` input (or ``[up | gate]`` when ``up_first=True``) with
     twice that width.
     """
-    validate_up_first(up_first)
+    spec = validate_activation_spec(
+        activation_fn,
+        up_first=up_first,
+        gate_bound=gate_bound,
+        up_bound=up_bound,
+        gate_alpha=gate_alpha,
+        up_bias=up_bias,
+    )
     if input.ndim != 2 or input_qdata.ndim != 2:
         raise ValueError(
             "fused preparation tensors must be 2-D, "
             f"got shapes {tuple(input.shape)} and {tuple(input_qdata.shape)}"
         )
     m, k = input_qdata.shape
-    expected_input_shape = (m, k * input_activation_width(activation_fn))
+    expected_input_shape = (m, k * input_activation_width(spec.activation_fn))
     if tuple(input.shape) != expected_input_shape:
         raise ValueError(
             f"fused preparation input must have shape {expected_input_shape}, "
@@ -84,11 +99,12 @@ def fused_rotate_quantize_input(
             block2=block2,
             group_size=group_size,
             inverse_sqrt_group=group_size**-0.5,
-            activation_fn=activation_fn,
+            activation_fn=spec.activation_fn,
             accelerator_backend="hip",
             static_scale_ptr=input_scale,
             fold_norm_into_scale=fold_norm,
-            up_first=up_first,
+            up_first=spec.up_first,
+            **spec.swiglu_kernel_kwargs(),
             num_warps=num_warps,
         )
 
@@ -110,7 +126,9 @@ def _amd_matmul_compiler_options(
     }
 
 
-_LOG2E = tl.constexpr(1.4426950408889634)
+_LOG2E_FLOAT = 1.4426950408889634
+_LOG2E = tl.constexpr(_LOG2E_FLOAT)
+_FALSE = tl.constexpr(False)
 
 
 @triton.jit
@@ -138,20 +156,34 @@ def _amd_rcp_f32(value):
 
 
 @triton.jit
-def _amd_fast_swiglu(up, gate):
-    """Apply ``up * silu(gate)`` via ``exp2`` + ``v_rcp_f32`` in GEMM epilogues.
+def _amd_fast_swiglu(
+    up,
+    gate,
+    gate_bound=0.0,
+    up_bound=0.0,
+    gate_alpha_log2e=1.4426950408889634,
+    up_bias=0.0,
+    is_clamped: tl.constexpr = _FALSE,
+    has_affine: tl.constexpr = _FALSE,
+):
+    """Apply parameterized SwiGLU via ``exp2`` + ``v_rcp_f32``.
 
     Avoids Triton/HIP's multi-instruction IEEE division and ``tl.exp``
     range-reduction wrapper across 64 elements/lane to keep zero VGPR spills.
     Matches eager 16-bit SwiGLU within ``2 * eps`` across all FP16 values and
-    normal BF16 activations; for extreme negative BF16 inputs (``gate <= -88.5``),
-    ``1.0 + exp2(-gate * log2(e))`` exceeds ``2**126`` and ``v_rcp_f32`` flushes
-    the subnormal FP32 reciprocal to ``0.0``.
+    normal BF16 activations; for extreme negative BF16 inputs
+    (``gate_alpha * gate <= -88.5``), ``1.0 + exp2(...)`` exceeds ``2**126`` and
+    ``v_rcp_f32`` flushes the subnormal FP32 reciprocal to ``0.0``.
     """
+    if is_clamped:
+        gate = tl.minimum(gate, gate_bound)
+        up = tl.clamp(up, -up_bound, up_bound)
+    if has_affine:
+        return (up + up_bias) * (gate * _amd_rcp_f32(1.0 + tl.exp2(-gate * gate_alpha_log2e)))
     return up * (gate * _amd_rcp_f32(1.0 + tl.exp2(-gate * _LOG2E)))
 
 
-@triton.jit(do_not_specialize=["m"])
+@triton.jit(do_not_specialize=["m", "gate_bound", "up_bound", "gate_alpha_log2e", "up_bias"])
 def _paired_int8_matmul_kernel(
     input_ptr,
     weight_ptr,
@@ -164,6 +196,10 @@ def _paired_int8_matmul_kernel(
     second_bias_ptr,
     m,
     output_row_stride,
+    gate_bound,
+    up_bound,
+    gate_alpha_log2e,
+    up_bias,
     n: tl.constexpr,
     k: tl.constexpr,
     has_bias: tl.constexpr,
@@ -171,6 +207,8 @@ def _paired_int8_matmul_kernel(
     full_rows: tl.constexpr,
     accumulator_seed: tl.constexpr,
     fuse_swiglu: tl.constexpr,
+    is_clamped: tl.constexpr = _FALSE,
+    has_affine: tl.constexpr = _FALSE,
 ):
     """Project one prepared input into two adjacent 128-column-tiled weights.
 
@@ -235,6 +273,12 @@ def _paired_int8_matmul_kernel(
         activated = _amd_fast_swiglu(
             first_rounded.to(tl.float32),  # pyright: ignore[reportPossiblyUnboundVariable]
             second_rounded.to(tl.float32),
+            gate_bound=gate_bound,
+            up_bound=up_bound,
+            gate_alpha_log2e=gate_alpha_log2e,
+            up_bias=up_bias,
+            is_clamped=is_clamped,
+            has_affine=has_affine,
         )
         tl.store(dest, activated, mask=valid_rows)
     else:
@@ -255,9 +299,11 @@ def _launch_paired_int8_matmul(
     *,
     target: AcceleratorTarget,
     fuse_swiglu: bool,
+    activation_spec: ActivationSpec | None = None,
 ) -> None:
     m, k = input_qdata.shape
     n = weight_qdata.shape[0]
+    spec = ActivationSpec(activation_fn="swiglu") if activation_spec is None else activation_spec
     output_tiles = triton.cdiv(m, 128) * (n // 128)
     with device_context(input_qdata.device):
         _paired_int8_matmul_kernel[(output_tiles,)](
@@ -272,6 +318,10 @@ def _launch_paired_int8_matmul(
             second_bias if second_bias is not None else output,
             m,
             output.stride(0),
+            spec.gate_bound_value,
+            spec.up_bound_value,
+            spec.gate_alpha_value * _LOG2E_FLOAT,
+            spec.up_bias_value,
             n=n,
             k=k,
             has_bias=bias is not None,
@@ -279,6 +329,8 @@ def _launch_paired_int8_matmul(
             full_rows=m % 128 == 0,
             accumulator_seed=policy.matmul_accumulator_seed(target, k, output_tiles),
             fuse_swiglu=fuse_swiglu,
+            is_clamped=spec.is_clamped,
+            has_affine=spec.has_affine,
             **_amd_matmul_compiler_options(target),
             num_stages=2,
             num_warps=8,
@@ -557,6 +609,7 @@ def try_launch_prepared_swiglu(
     second_scale: torch.Tensor,
     second_bias: torch.Tensor | None,
     *,
+    activation_spec: ActivationSpec | None = None,
     execution_plan: LinearExecutionPlan,
     target: AcceleratorTarget,
 ) -> bool:
@@ -592,6 +645,7 @@ def try_launch_prepared_swiglu(
         second_bias,
         target=target,
         fuse_swiglu=True,
+        activation_spec=activation_spec,
     )
     return True
 

@@ -25,6 +25,10 @@ def prepare_input(
     input_scale: torch.Tensor | None = None,
     *,
     up_first: bool = False,
+    gate_bound: float | None = None,
+    up_bound: float | None = None,
+    gate_alpha: float | None = None,
+    up_bias: float | None = None,
     out: PreparedInput | None = None,
 ) -> PreparedInput:
     """Rotate and quantize on a supported GPU without requiring a tuned INT8 matrix backend."""
@@ -49,7 +53,15 @@ def prepare_input(
         raise ValueError(
             f"ConvRot INT8 preparation requires a supported CUDA or ROCm GPU, got {input.device}"
         )
-    value = apply_input_activation(input, activation_fn, up_first=up_first).contiguous()
+    value = apply_input_activation(
+        input,
+        activation_fn,
+        up_first=up_first,
+        gate_bound=gate_bound,
+        up_bound=up_bound,
+        gate_alpha=gate_alpha,
+        up_bias=up_bias,
+    ).contiguous()
     if out is None:
         out = (
             torch.empty(shapes[0], dtype=dtypes[0], device=value.device),

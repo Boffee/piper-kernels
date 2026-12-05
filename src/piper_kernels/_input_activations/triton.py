@@ -13,6 +13,7 @@ from . import (
 
 _GELU_TANH_CUBIC_COEFFICIENT = tl.constexpr(GELU_TANH_CUBIC_COEFFICIENT)
 _GELU_TANH_SCALE_COEFFICIENT = tl.constexpr(GELU_TANH_SCALE_COEFFICIENT)
+_FALSE = tl.constexpr(False)
 
 
 @triton.jit
@@ -46,6 +47,20 @@ def gelu_tanh(
 
 
 @triton.jit
-def swiglu(up, gate):
-    """Apply packed ``up * silu(gate)`` with FP32 intermediates."""
+def swiglu(
+    up,
+    gate,
+    gate_bound=0.0,
+    up_bound=0.0,
+    gate_alpha=1.0,
+    up_bias=0.0,
+    is_clamped: tl.constexpr = _FALSE,
+    has_affine: tl.constexpr = _FALSE,
+):
+    """Apply plain or clamped/affine SwiGLU with FP32 intermediates."""
+    if is_clamped:
+        gate = tl.minimum(gate, gate_bound)
+        up = tl.clamp(up, -up_bound, up_bound)
+    if has_affine:
+        return (up + up_bias) * (gate / (1.0 + tl.exp(-(gate * gate_alpha))))
     return up * (gate / (1.0 + tl.exp(-gate)))

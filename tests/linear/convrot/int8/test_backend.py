@@ -420,6 +420,10 @@ def test_backend_owns_plans_and_forwards_preparation_and_projection_buffers(
         "activation_fn": "swiglu",
         "input_scale": input_scale,
         "up_first": False,
+        "gate_bound": None,
+        "up_bound": None,
+        "gate_alpha": None,
+        "up_bias": None,
         "num_warps": expected_prep_plan.fused_num_warps,
         "target": target,
     }
@@ -683,7 +687,18 @@ def _assert_validated_linear_calls_selected_implementation(monkeypatch, execute,
     actual = _functional._ops.linear._init_fn(*call_args, **call_kwargs)
     assert actual is expected_output
     execute.assert_called_once_with(
-        activation, qdata, scale, bias, 16, "swiglu", None, up_first=False
+        activation,
+        qdata,
+        scale,
+        bias,
+        16,
+        "swiglu",
+        None,
+        up_first=False,
+        gate_bound=None,
+        up_bound=None,
+        gate_alpha=None,
+        up_bias=None,
     )
 
 

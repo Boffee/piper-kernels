@@ -28,10 +28,12 @@ class _JitKernel(Protocol):
 _EXACT_ARG_TYPES: dict[str, str] = {
     "a_ptr": "*i8",
     "bitstreams_bytes": "i64",
+    "gate_alpha": "fp32",
     "gate_bound": "fp32",
     "row_offsets_stride": "i64",
     "slot_offsets_ptr": "*i64",
     "topk_ids_ptr": "*i64",
+    "up_bias": "fp32",
     "up_bound": "fp32",
 }
 _SUFFIX_ARG_TYPES: tuple[tuple[tuple[str, ...], str], ...] = (

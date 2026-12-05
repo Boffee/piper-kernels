@@ -13,10 +13,10 @@ from torch._guards import detect_fake_mode
 from torch._subclasses.fake_tensor import FakeTensor
 
 from piper_kernels._input_activations import (
+    ActivationSpec,
     InputActivation,
     input_activation_width,
-    parse_input_activation,
-    validate_up_first,
+    validate_activation_spec,
 )
 from piper_kernels._residual import ResidualAdd, apply_residual_add, validate_residual_add
 from piper_kernels.ops._linear._ops import (
@@ -49,7 +49,7 @@ _GENERIC_CHUNK_GRANULARITY = 128
 
 @dataclass(frozen=True, slots=True)
 class _ValidatedFfn:
-    activation_fn: InputActivation
+    activation_spec: ActivationSpec
     input_dtype: torch.dtype
     gu_dtype: torch.dtype
     down_dtype: torch.dtype
@@ -568,8 +568,7 @@ def _run_convrot_int8_fast_path(  # noqa: PLR0913
     down: ConvRotInt8Tensor,
     gate_up_bias: torch.Tensor | None,
     down_bias: torch.Tensor | None,
-    activation_fn: InputActivation,
-    up_first: bool,
+    activation_spec: ActivationSpec,
     *,
     leading_shape: tuple[int | torch.SymInt, ...],
     rows: int | torch.SymInt,
@@ -582,6 +581,8 @@ def _run_convrot_int8_fast_path(  # noqa: PLR0913
     chunk_rows: int | None,
     prepared_input: PreparedInput | None,
 ) -> torch.Tensor:
+    activation_fn = activation_spec.activation_fn
+    assert activation_fn is not None
     contiguous_input = converted_input.contiguous()
     canonical_gu_bias = None if gate_up_bias is None else gate_up_bias.contiguous()
     canonical_down_bias = None if down_bias is None else down_bias.contiguous()
@@ -614,16 +615,16 @@ def _run_convrot_int8_fast_path(  # noqa: PLR0913
         down.group_size,
         down.act_per_tensor_scale,
     )
-    compiled_prepared_args = () if prepared_pair is None else prepared_pair
+    prepared_qdata = None if prepared_pair is None else prepared_pair[0]
+    prepared_scale = None if prepared_pair is None else prepared_pair[1]
     ops = _ChunkedFastPath(
         validate=lambda: (
             int8_ffn.validate_ffn(
                 contiguous_input,
                 gu_operands,
                 down_operands,
-                activation_fn,
+                activation_spec,
                 resolved_chunk_rows,
-                up_first=up_first,
             ),
             None
             if prepared_pair is None
@@ -633,9 +634,8 @@ def _run_convrot_int8_fast_path(  # noqa: PLR0913
             contiguous_input,
             gu_operands,
             down_operands,
-            activation_fn,
+            activation_spec,
             resolved_chunk_rows,
-            up_first=up_first,
             residual_add=residual_add,
             out=target_out,
             prepared_input=prepared_pair,
@@ -654,8 +654,13 @@ def _run_convrot_int8_fast_path(  # noqa: PLR0913
             resolved_chunk_rows,
             gate_up.act_per_tensor_scale,
             down.act_per_tensor_scale,
-            up_first,
-            *compiled_prepared_args,
+            activation_spec.up_first,
+            prepared_qdata,
+            prepared_scale,
+            activation_spec.gate_bound,
+            activation_spec.up_bound,
+            activation_spec.gate_alpha,
+            activation_spec.up_bias,
         ),
         run_compiled_update=lambda target, fused: int8_ffn.convrot_int8_ffn_update_op(
             contiguous_input,
@@ -677,8 +682,13 @@ def _run_convrot_int8_fast_path(  # noqa: PLR0913
             None,
             gate_up.act_per_tensor_scale,
             down.act_per_tensor_scale,
-            up_first,
-            *compiled_prepared_args,
+            activation_spec.up_first,
+            prepared_qdata,
+            prepared_scale,
+            activation_spec.gate_bound,
+            activation_spec.up_bound,
+            activation_spec.gate_alpha,
+            activation_spec.up_bias,
         ),
     )
     return _run_chunked_fast_path(
@@ -737,11 +747,12 @@ def _run_generic_ffn_slice(
     down_weight: torch.Tensor,
     gate_up_bias: torch.Tensor | None,
     down_bias: torch.Tensor | None,
-    activation_fn: InputActivation,
-    up_first: bool,
+    activation_spec: ActivationSpec,
     *,
     prepared_slice: PreparedInput | None = None,
 ) -> torch.Tensor:
+    activation_fn = activation_spec.activation_fn
+    assert activation_fn is not None
     if not isinstance(gate_up_weight, QuantizedWeight) and not isinstance(
         down_weight, QuantizedWeight
     ):
@@ -752,8 +763,7 @@ def _run_generic_ffn_slice(
             down_weight,
             gate_up_bias,
             down_bias,
-            activation_fn,
-            up_first,
+            activation_spec,
         )
 
     prepared_in = (
@@ -764,7 +774,11 @@ def _run_generic_ffn_slice(
         projected,
         down_weight,
         activation_fn=activation_fn,
-        up_first=up_first,
+        up_first=activation_spec.up_first,
+        gate_bound=activation_spec.gate_bound,
+        up_bound=activation_spec.up_bound,
+        gate_alpha=activation_spec.gate_alpha,
+        up_bias=activation_spec.up_bias,
     )
     return linear_prepared(prepared_act, down_weight, down_bias)
 
@@ -775,8 +789,7 @@ def _run_generic_ffn(  # noqa: PLR0913
     down_weight: torch.Tensor,
     gate_up_bias: torch.Tensor | None,
     down_bias: torch.Tensor | None,
-    activation_fn: InputActivation,
-    up_first: bool,
+    activation_spec: ActivationSpec,
     *,
     leading_shape: tuple[int | torch.SymInt, ...],
     rows: int | torch.SymInt,
@@ -807,8 +820,7 @@ def _run_generic_ffn(  # noqa: PLR0913
             down_weight,
             gate_up_bias,
             down_bias,
-            activation_fn,
-            up_first,
+            activation_spec,
             prepared_slice=prepared_input,
         )
         return apply_residual(
@@ -843,8 +855,7 @@ def _run_generic_ffn(  # noqa: PLR0913
                 down_weight,
                 gate_up_bias,
                 down_bias,
-                activation_fn,
-                up_first,
+                activation_spec,
                 prepared_slice=chunk_prepared,
             )
             chunk_gate = (
@@ -897,8 +908,7 @@ def _run_generic_ffn(  # noqa: PLR0913
                     down_weight,
                     gate_up_bias,
                     down_bias,
-                    activation_fn,
-                    up_first,
+                    activation_spec,
                     prepared_slice=chunk_prepared,
                 )
                 apply_residual_add(chunk_out, fused_residual, start)
@@ -924,8 +934,7 @@ def _run_generic_ffn(  # noqa: PLR0913
                 down_weight,
                 gate_up_bias,
                 down_bias,
-                activation_fn,
-                up_first,
+                activation_spec,
                 prepared_slice=chunk_prepared,
             )
             chunk_gate = (
@@ -969,8 +978,7 @@ def _run_generic_ffn(  # noqa: PLR0913
             down_weight,
             gate_up_bias,
             down_bias,
-            activation_fn,
-            up_first,
+            activation_spec,
             prepared_slice=chunk_prepared,
         )
         output_2d[start:stop].copy_(chunk_out)
@@ -1070,6 +1078,10 @@ def _validate_ffn(  # noqa: PLR0913
     down_bias: torch.Tensor | None,
     activation_fn: InputActivation,
     up_first: bool,
+    gate_bound: float | None,
+    up_bound: float | None,
+    gate_alpha: float | None,
+    up_bias: float | None,
     residual: torch.Tensor | None,
     residual_gate: torch.Tensor | None,
     residual_gate_indices: torch.Tensor | None,
@@ -1102,8 +1114,18 @@ def _validate_ffn(  # noqa: PLR0913
         raise ValueError("FFN input must be a non-scalar floating-point tensor")
     if input.layout is not torch.strided:
         raise ValueError("FFN input must use strided layout")
-    parsed_activation = parse_input_activation(activation_fn, name="FFN")
-    validate_up_first(up_first)
+    activation_spec = validate_activation_spec(
+        activation_fn,
+        up_first=up_first,
+        gate_bound=gate_bound,
+        up_bound=up_bound,
+        gate_alpha=gate_alpha,
+        up_bias=up_bias,
+        require_activation=True,
+        name="FFN",
+    )
+    parsed_activation = activation_spec.activation_fn
+    assert parsed_activation is not None
     if chunk_rows is not None and (
         isinstance(chunk_rows, bool) or not isinstance(chunk_rows, int) or chunk_rows < 1
     ):
@@ -1225,7 +1247,7 @@ def _validate_ffn(  # noqa: PLR0913
     _validate_quantized_ffn_device(input, gate_up_weight, down_weight)
 
     return _ValidatedFfn(
-        activation_fn=parsed_activation,
+        activation_spec=activation_spec,
         input_dtype=input_dtype,
         gu_dtype=gu_dtype,
         down_dtype=down_dtype,
@@ -1247,6 +1269,10 @@ def ffn(  # noqa: PLR0913
     down_bias: torch.Tensor | None = None,
     activation_fn: InputActivation = "swiglu",
     up_first: bool = False,
+    gate_bound: float | None = None,
+    up_bound: float | None = None,
+    gate_alpha: float | None = None,
+    up_bias: float | None = None,
     residual: torch.Tensor | None = None,
     residual_gate: torch.Tensor | None = None,
     residual_gate_indices: torch.Tensor | None = None,
@@ -1261,10 +1287,17 @@ def ffn(  # noqa: PLR0913
     ``ConvRotInt8Tensor``, and ``ConvRotTrellisTensor``, including mixed
     ``gate_up`` / ``down`` combinations.
 
-    For ``activation_fn="swiglu"``, ``gate_up_weight`` has shape ``[2 * I, H]``,
-    ordered as ``[gate | up]`` when ``up_first=False`` (default) or ``[up | gate]``
-    when ``up_first=True``. For ``activation_fn="gelu_tanh"``, ``gate_up_weight``
-    has shape ``[I, H]``.
+    For ``activation_fn="swiglu"`` (default), ``gate_up_weight`` has shape
+    ``[2 * I, H]``, ordered as ``[gate | up]`` when ``up_first=False`` (default)
+    or ``[up | gate]`` when ``up_first=True``. Optional SwiGLU parameters apply
+    in FP32: ``gate_bound`` caps ``gate = min(gate, gate_bound)``, ``up_bound``
+    clamps ``up = clamp(up, -up_bound, up_bound)``, ``gate_alpha`` scales the
+    sigmoid slope (default ``1.0``), and ``up_bias`` adds a constant offset to
+    ``up`` (default ``0.0``), evaluating
+    ``(up + up_bias) * (gate * sigmoid(gate_alpha * gate))`` (e.g.
+    ``gate_bound=7.0, up_bound=7.0, gate_alpha=1.702, up_bias=1.0`` for
+    GPT-OSS / MAGI-2 SwiGLU). For ``activation_fn="gelu_tanh"``,
+    ``gate_up_weight`` has shape ``[I, H]``.
 
     Pass ``prepared_input`` (from ``piper_kernels.ops.prepare_input``) to reuse a
     prepared input snapshot for ``gate_up_weight`` across sibling projections,
@@ -1283,6 +1316,10 @@ def ffn(  # noqa: PLR0913
         down_bias=down_bias,
         activation_fn=activation_fn,
         up_first=up_first,
+        gate_bound=gate_bound,
+        up_bound=up_bound,
+        gate_alpha=gate_alpha,
+        up_bias=up_bias,
         residual=residual,
         residual_gate=residual_gate,
         residual_gate_indices=residual_gate_indices,
@@ -1353,8 +1390,7 @@ def ffn(  # noqa: PLR0913
             converted_down,
             converted_gu_bias,
             converted_down_bias,
-            spec.activation_fn,
-            up_first,
+            spec.activation_spec,
             leading_shape=spec.leading_shape,
             rows=spec.rows,
             out_features=spec.out_features,
@@ -1373,8 +1409,7 @@ def ffn(  # noqa: PLR0913
         converted_down,
         converted_gu_bias,
         converted_down_bias,
-        spec.activation_fn,
-        up_first,
+        spec.activation_spec,
         leading_shape=spec.leading_shape,
         rows=spec.rows,
         out_features=spec.out_features,

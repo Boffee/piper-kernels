@@ -11,6 +11,7 @@ import triton.language as tl
 from torch.fx.experimental.symbolic_shapes import statically_known_true
 from triton.language.extra import libdevice
 
+from piper_kernels._input_activations import ActivationSpec
 from piper_kernels._stochastic_quantization.triton import stochastic_round_to_int
 from piper_kernels._triton._collectives import (
     _advance_step,
@@ -115,6 +116,12 @@ def _load_and_store_static_chunk(
     activation_fn: tl.constexpr,
     accelerator_backend: tl.constexpr,
     up_first: tl.constexpr = False,
+    gate_bound=0.0,
+    up_bound=0.0,
+    gate_alpha=1.0,
+    up_bias=0.0,
+    is_clamped: tl.constexpr = False,
+    has_affine: tl.constexpr = False,
 ):
     chunk_offsets = tl.arange(0, chunk_size)
     values = convrot_backend.load_activated_rotated_chunk(
@@ -129,6 +136,13 @@ def _load_and_store_static_chunk(
         activation_fn,
         accelerator_backend,
         up_first,
+        False,
+        gate_bound,
+        up_bound,
+        gate_alpha,
+        up_bias,
+        is_clamped,
+        has_affine,
     )
     _store_quantized_chunk(
         q_ptr,
@@ -142,7 +156,7 @@ def _load_and_store_static_chunk(
     )
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["gate_bound", "up_bound", "gate_alpha", "up_bias"])
 def rotate_quantize_rows_kernel(
     x_ptr,
     q_ptr,
@@ -158,6 +172,12 @@ def rotate_quantize_rows_kernel(
     static_scale_ptr=None,
     fold_norm_into_scale: tl.constexpr = False,
     up_first: tl.constexpr = False,
+    gate_bound=0.0,
+    up_bound=0.0,
+    gate_alpha=1.0,
+    up_bias=0.0,
+    is_clamped: tl.constexpr = False,
+    has_affine: tl.constexpr = False,
 ):
     """Rotate and quantize a row held as one, two, or three group-aligned chunks.
 
@@ -192,6 +212,12 @@ def rotate_quantize_rows_kernel(
             activation_fn,
             accelerator_backend,
             up_first,
+            gate_bound,
+            up_bound,
+            gate_alpha,
+            up_bias,
+            is_clamped,
+            has_affine,
         )
         if block1 > 0:
             _load_and_store_static_chunk(
@@ -203,6 +229,12 @@ def rotate_quantize_rows_kernel(
                 activation_fn,
                 accelerator_backend,
                 up_first,
+                gate_bound,
+                up_bound,
+                gate_alpha,
+                up_bias,
+                is_clamped,
+                has_affine,
             )
         if block2 > 0:
             _load_and_store_static_chunk(
@@ -214,6 +246,12 @@ def rotate_quantize_rows_kernel(
                 activation_fn,
                 accelerator_backend,
                 up_first,
+                gate_bound,
+                up_bound,
+                gate_alpha,
+                up_bias,
+                is_clamped,
+                has_affine,
             )
         tl.store(scale_ptr + row_i64, scale)
         return
@@ -231,6 +269,13 @@ def rotate_quantize_rows_kernel(
         activation_fn,
         accelerator_backend,
         up_first,
+        False,
+        gate_bound,
+        up_bound,
+        gate_alpha,
+        up_bias,
+        is_clamped,
+        has_affine,
     )
     row_max = tl.max(tl.abs(values0).to(tl.float32), axis=0)
     if block1 > 0:
@@ -245,6 +290,13 @@ def rotate_quantize_rows_kernel(
             activation_fn,
             accelerator_backend,
             up_first,
+            False,
+            gate_bound,
+            up_bound,
+            gate_alpha,
+            up_bias,
+            is_clamped,
+            has_affine,
         )
         row_max = tl.maximum(row_max, tl.max(tl.abs(values1).to(tl.float32), axis=0))
     if block2 > 0:
@@ -259,6 +311,13 @@ def rotate_quantize_rows_kernel(
             activation_fn,
             accelerator_backend,
             up_first,
+            False,
+            gate_bound,
+            up_bound,
+            gate_alpha,
+            up_bias,
+            is_clamped,
+            has_affine,
         )
         row_max = tl.maximum(row_max, tl.max(tl.abs(values2).to(tl.float32), axis=0))
 
@@ -342,7 +401,9 @@ def quantize_rows_kernel(
     tl.store(scale_ptr + row_i64, scale)
 
 
-@triton.jit(do_not_specialize=["rows", "num_tiles"])
+@triton.jit(
+    do_not_specialize=["rows", "num_tiles", "gate_bound", "up_bound", "gate_alpha", "up_bias"]
+)
 def rotate_quantize_split_k_kernel(
     x_ptr,
     rot_out_ptr,
@@ -359,6 +420,12 @@ def rotate_quantize_split_k_kernel(
     accelerator_backend: tl.constexpr,
     up_first: tl.constexpr = False,
     has_static_scale: tl.constexpr = False,
+    gate_bound=0.0,
+    up_bound=0.0,
+    gate_alpha=1.0,
+    up_bias=0.0,
+    is_clamped: tl.constexpr = False,
+    has_affine: tl.constexpr = False,
 ):
     """Rotate one wide-K tile in parallel; quantize directly if static, else emit tile amax."""
     row = tl.program_id(0).to(tl.int64)
@@ -382,6 +449,12 @@ def rotate_quantize_split_k_kernel(
         accelerator_backend,
         up_first,
         normalize_per_stage=True,
+        gate_bound=gate_bound,
+        up_bound=up_bound,
+        gate_alpha=gate_alpha,
+        up_bias=up_bias,
+        is_clamped=is_clamped,
+        has_affine=has_affine,
     )
     offsets = chunk_start + chunk_offsets
     valid = offsets < row_width
@@ -443,7 +516,7 @@ def quantize_split_k_rows_kernel(
     tl.store(q_out_ptr + elem_offset, quantized, mask=valid)
 
 
-@triton.jit(do_not_specialize=["rows"])
+@triton.jit(do_not_specialize=["rows", "gate_bound", "up_bound", "gate_alpha", "up_bias"])
 def rotate_quantize_streaming_rows_kernel(
     x_ptr,
     q_out_ptr,
@@ -455,6 +528,12 @@ def rotate_quantize_streaming_rows_kernel(
     activation_fn: tl.constexpr,
     accelerator_backend: tl.constexpr,
     up_first: tl.constexpr = False,
+    gate_bound=0.0,
+    up_bound=0.0,
+    gate_alpha=1.0,
+    up_bias=0.0,
+    is_clamped: tl.constexpr = False,
+    has_affine: tl.constexpr = False,
 ):
     """Stream wide rows across K-tiles twice per CTA without intermediate FP32 storage."""
     row = tl.program_id(0).to(tl.int64)
@@ -480,6 +559,12 @@ def rotate_quantize_streaming_rows_kernel(
             accelerator_backend,
             up_first,
             normalize_per_stage=True,
+            gate_bound=gate_bound,
+            up_bound=up_bound,
+            gate_alpha=gate_alpha,
+            up_bias=up_bias,
+            is_clamped=is_clamped,
+            has_affine=has_affine,
         )
         row_amax = tl.maximum(row_amax, tl.max(tl.abs(values), axis=0))
 
@@ -504,11 +589,20 @@ def rotate_quantize_streaming_rows_kernel(
             accelerator_backend,
             up_first,
             normalize_per_stage=True,
+            gate_bound=gate_bound,
+            up_bound=up_bound,
+            gate_alpha=gate_alpha,
+            up_bias=up_bias,
+            is_clamped=is_clamped,
+            has_affine=has_affine,
         )
         offsets = chunk_start + chunk_offsets
         valid = offsets < row_width
         quantized = _quantize_int8(values, row_scale, accelerator_backend)
         tl.store(q_out_ptr + out_row_offset + offsets.to(tl.int64), quantized, mask=valid)
+
+
+_DEFAULT_ACTIVATION = ActivationSpec()
 
 
 def split_rotate_quantize_input(
@@ -517,13 +611,13 @@ def split_rotate_quantize_input(
     row_scales: torch.Tensor,
     group_size: int,
     *,
-    activation_fn: str | None = None,
+    activation: ActivationSpec = _DEFAULT_ACTIVATION,
     input_scale: torch.Tensor | None = None,
-    up_first: bool = False,
     target: AcceleratorTarget | None = None,
     streaming_min_rows: int = _DEFAULT_STREAMING_MIN_ROWS,
 ) -> None:
     """Rotate and quantize wide rows via single-pass static, streaming-K, or split-K tiling."""
+    act = activation
     resolved = AcceleratorTarget.from_device(input.device) if target is None else target
     m, k = input_qdata.shape
     if m == 0:
@@ -536,6 +630,7 @@ def split_rotate_quantize_input(
         return
     num_tiles = triton.cdiv(k, _SPLIT_K_BLOCK_K)
     has_static = input_scale is not None
+    act_kwargs = act.swiglu_kernel_kwargs()
     with device_context(input.device):
         if has_static:
             rotate_quantize_split_k_kernel[(m, num_tiles)](
@@ -550,10 +645,11 @@ def split_rotate_quantize_input(
                 num_tiles,
                 block_k=_SPLIT_K_BLOCK_K,
                 group_size=group_size,
-                activation_fn=activation_fn,
+                activation_fn=act.activation_fn,
                 accelerator_backend=resolved.backend,
-                up_first=up_first,
+                up_first=act.up_first,
                 has_static_scale=True,
+                **act_kwargs,
                 num_warps=_SPLIT_K_NUM_WARPS,
             )
             return
@@ -567,9 +663,10 @@ def split_rotate_quantize_input(
                 k,
                 block_k=_STREAMING_K_BLOCK_K,
                 group_size=group_size,
-                activation_fn=activation_fn,
+                activation_fn=act.activation_fn,
                 accelerator_backend=resolved.backend,
-                up_first=up_first,
+                up_first=act.up_first,
+                **act_kwargs,
                 num_warps=_STREAMING_K_NUM_WARPS,
             )
             return
@@ -594,10 +691,11 @@ def split_rotate_quantize_input(
                 num_tiles,
                 block_k=_SPLIT_K_BLOCK_K,
                 group_size=group_size,
-                activation_fn=activation_fn,
+                activation_fn=act.activation_fn,
                 accelerator_backend=resolved.backend,
-                up_first=up_first,
+                up_first=act.up_first,
                 has_static_scale=False,
+                **act_kwargs,
                 num_warps=_SPLIT_K_NUM_WARPS,
             )
             quantize_split_k_rows_kernel[(n_rows, num_tiles)](

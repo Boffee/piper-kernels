@@ -32,7 +32,7 @@ class _RecordingBackend:
     def __init__(self):
         self.calls = []
 
-    def linear(
+    def linear(  # noqa: PLR0913
         self,
         value,
         weight_qdata,
@@ -43,6 +43,10 @@ class _RecordingBackend:
         input_scale=None,
         *,
         up_first=False,
+        gate_bound=None,
+        up_bound=None,
+        gate_alpha=None,
+        up_bias=None,
     ):
         self.calls.append("linear")
         return reference.linear(
@@ -54,6 +58,10 @@ class _RecordingBackend:
             activation_fn=activation_fn,
             input_scale=input_scale,
             up_first=up_first,
+            gate_bound=gate_bound,
+            up_bound=up_bound,
+            gate_alpha=gate_alpha,
+            up_bias=up_bias,
         )
 
     def prepare_input(
@@ -64,8 +72,13 @@ class _RecordingBackend:
         input_scale=None,
         *,
         up_first=False,
+        gate_bound=None,
+        up_bound=None,
+        gate_alpha=None,
+        up_bias=None,
         out=None,
     ):
+        del gate_bound, up_bound, gate_alpha, up_bias
         self.calls.append("prepare")
         prepared = reference.prepare_input(
             apply_activation(value, activation_fn, up_first=up_first), group_size, input_scale

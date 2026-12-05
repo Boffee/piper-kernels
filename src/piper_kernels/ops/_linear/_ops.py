@@ -15,11 +15,11 @@ from torch._subclasses.fake_tensor import is_fake as _is_fake_tensor
 from torch.nn import functional as F  # noqa: N812
 
 from piper_kernels._input_activations import (
+    ActivationSpec,
     InputActivation,
-    apply_input_activation,
+    apply_activation_spec,
     input_activation_width,
-    validate_input_activation,
-    validate_up_first,
+    validate_activation_spec,
 )
 from piper_kernels._rms_norm import (
     NormGateType,
@@ -70,6 +70,7 @@ if TYPE_CHECKING:
     from piper_kernels.ops._moe._functional import MoEWeights
 
 _VALID_NORM_GATE_TYPES = frozenset({"silu", "sigmoid"})
+_DEFAULT_ACTIVATION = ActivationSpec()
 
 type PreparedInputFormat = Literal[
     "dense",
@@ -643,10 +644,9 @@ def _prepare_dense_activation(
     logical_dtype: torch.dtype,
     leading_shape: tuple[int | torch.SymInt, ...],
     in_features: int | torch.SymInt,
-    activation_fn: InputActivation | None,
-    up_first: bool,
+    activation_spec: ActivationSpec,
 ) -> PreparedInput:
-    activated = apply_input_activation(input, activation_fn, up_first=up_first)
+    activated = apply_activation_spec(input, activation_spec)
     if activated.dtype is not logical_dtype:
         activated = activated.to(dtype=logical_dtype)
     return PreparedInput(
@@ -890,12 +890,13 @@ def _prepare_convrot_int8(
     leading_shape: tuple[int | torch.SymInt, ...],
     in_features: int | torch.SymInt,
     group_size: int,
-    activation_fn: InputActivation | None = None,
+    activation_spec: ActivationSpec = _DEFAULT_ACTIVATION,
     input_scale_source: torch.Tensor | None = None,
-    up_first: bool = False,
     norm_spec: _NormSpec | None = None,
     collective_spec: _CollectiveSpec | None = None,
 ) -> PreparedInput:
+    activation_fn = activation_spec.activation_fn
+    up_first = activation_spec.up_first
     if input.device.type not in ("cuda", "meta"):
         raise ValueError(
             "ConvRot INT8 input preparation requires a supported CUDA or ROCm GPU, "
@@ -973,6 +974,10 @@ def _prepare_convrot_int8(
             activation_fn,
             input_scale_source,
             up_first=up_first,
+            gate_bound=activation_spec.gate_bound,
+            up_bound=activation_spec.up_bound,
+            gate_alpha=activation_spec.gate_alpha,
+            up_bias=activation_spec.up_bias,
         )
     return PreparedInput(
         format="convrot_int8",
@@ -1091,8 +1096,7 @@ def _prepare_validated_input(
     converted_weight: torch.Tensor,
     leading_shape: tuple[int | torch.SymInt, ...],
     in_features: int | torch.SymInt,
-    activation_fn: InputActivation | None,
-    up_first: bool,
+    activation_spec: ActivationSpec,
     norm_spec: _NormSpec | None = None,
     collective_spec: _CollectiveSpec | None = None,
 ) -> PreparedInput:
@@ -1103,9 +1107,8 @@ def _prepare_validated_input(
             leading_shape=leading_shape,
             in_features=in_features,
             group_size=converted_weight.group_size,
-            activation_fn=activation_fn,
+            activation_spec=activation_spec,
             input_scale_source=converted_weight.act_per_tensor_scale,
-            up_first=up_first,
             norm_spec=norm_spec,
             collective_spec=collective_spec,
         )
@@ -1122,9 +1125,8 @@ def _prepare_validated_input(
             leading_shape=leading_shape,
             in_features=in_features,
             group_size=converted_weight.group_size,
-            activation_fn=activation_fn,
+            activation_spec=activation_spec,
             input_scale_source=None,
-            up_first=up_first,
             norm_spec=norm_spec,
             collective_spec=collective_spec,
         )
@@ -1148,8 +1150,7 @@ def _prepare_validated_input(
         converted_weight.dtype,
         leading_shape,
         in_features,
-        activation_fn,
-        up_first,
+        activation_spec,
     )
 
 
@@ -1159,6 +1160,10 @@ def prepare_input(  # noqa: PLR0913
     *,
     activation_fn: InputActivation | None = None,
     up_first: bool = False,
+    gate_bound: float | None = None,
+    up_bound: float | None = None,
+    gate_alpha: float | None = None,
+    up_bias: float | None = None,
     residual: torch.Tensor | None = None,
     norm_weight: torch.Tensor | None = None,
     norm_eps: float | None = None,
@@ -1197,11 +1202,17 @@ def prepare_input(  # noqa: PLR0913
     + ConvRot + INT8 quantize`` runs as a single fused Triton kernel.
     """
     validated_input = _validate_input_metadata(input, "prepare_input")
-    validate_input_activation(activation_fn)
-    validate_up_first(up_first)
-    has_norm_or_residual, _ = _check_norm_options(
-        activation_fn=activation_fn,
+    activation_spec = validate_activation_spec(
+        activation_fn,
         up_first=up_first,
+        gate_bound=gate_bound,
+        up_bound=up_bound,
+        gate_alpha=gate_alpha,
+        up_bias=up_bias,
+    )
+    has_norm_or_residual, _ = _check_norm_options(
+        activation_fn=activation_spec.activation_fn,
+        up_first=activation_spec.up_first,
         residual=residual,
         norm_weight=norm_weight,
         norm_eps=norm_eps,
@@ -1211,9 +1222,9 @@ def prepare_input(  # noqa: PLR0913
         norm_out=norm_out,
     )
     if _is_moe_weights(weight):
-        if activation_fn is not None:
+        if activation_spec.activation_fn is not None:
             raise ValueError("MoE input preparation does not support activation_fn")
-        if up_first:
+        if activation_spec.up_first:
             raise ValueError("MoE input preparation does not support up_first=True")
         moe_leading, moe_grouped_in_row, moe_flatten_groups = _resolve_input_layout(
             validated_input,
@@ -1250,8 +1261,8 @@ def prepare_input(  # noqa: PLR0913
             validated_input,
             weight,
             leading_shape=moe_leading,
-            activation_fn=activation_fn,
-            up_first=up_first,
+            activation_fn=activation_spec.activation_fn,
+            up_first=activation_spec.up_first,
             norm_spec=moe_norm_spec,
             collective_spec=moe_collective_spec,
         )
@@ -1273,7 +1284,7 @@ def prepare_input(  # noqa: PLR0913
         weight,
         input_dtype=input_dtype,
         weight_dtype=weight_dtype,
-        activation_fn=activation_fn,
+        activation_fn=activation_spec.activation_fn,
         norm_weight=norm_weight,
     )
     _validate_weight_contract(
@@ -1318,8 +1329,7 @@ def prepare_input(  # noqa: PLR0913
         converted_weight,
         leading_shape,
         in_features,
-        activation_fn,
-        up_first,
+        activation_spec,
         norm_spec,
         collective_spec,
     )
@@ -1768,8 +1778,7 @@ def _warmup_linear_projections(
     ],
     num_unique_descriptors: int,
     leading_shape: tuple[int | torch.SymInt, ...],
-    activation_fn: InputActivation | None,
-    up_first: bool,
+    activation_spec: ActivationSpec,
     norm_spec: _NormSpec | None,
     collective_spec: _CollectiveSpec,
 ) -> tuple[torch.Tensor, ...]:
@@ -1782,8 +1791,7 @@ def _warmup_linear_projections(
             first_weight,
             leading_shape,
             first_in_features,
-            activation_fn,
-            up_first,
+            activation_spec,
             norm_spec,
             collective_spec,
         )
@@ -1803,6 +1811,10 @@ def linear_projections(  # noqa: PLR0913
     *,
     activation_fn: InputActivation | None = None,
     up_first: bool = False,
+    gate_bound: float | None = None,
+    up_bound: float | None = None,
+    gate_alpha: float | None = None,
+    up_bias: float | None = None,
     residual: torch.Tensor | None = None,
     norm_weight: torch.Tensor | None = None,
     norm_eps: float | None = None,
@@ -1831,11 +1843,17 @@ def linear_projections(  # noqa: PLR0913
     validated_input = _validate_input_metadata(input, "linear_projections")
     if isinstance(projections, torch.Tensor):
         raise TypeError("projections must be a sequence of weights or (weight, bias) pairs")
-    validate_input_activation(activation_fn)
-    validate_up_first(up_first)
-    has_norm_or_residual, _ = _check_norm_options(
-        activation_fn=activation_fn,
+    activation_spec = validate_activation_spec(
+        activation_fn,
         up_first=up_first,
+        gate_bound=gate_bound,
+        up_bound=up_bound,
+        gate_alpha=gate_alpha,
+        up_bias=up_bias,
+    )
+    has_norm_or_residual, _ = _check_norm_options(
+        activation_fn=activation_spec.activation_fn,
+        up_first=activation_spec.up_first,
         residual=residual,
         norm_weight=norm_weight,
         norm_eps=norm_eps,
@@ -1861,7 +1879,7 @@ def linear_projections(  # noqa: PLR0913
             normalized,
             autocast_dtype=autocast_dtype,
             input_dtype=input_dtype,
-            activation_fn=activation_fn,
+            activation_fn=activation_spec.activation_fn,
             norm_weight=norm_weight,
         )
     )
@@ -1931,8 +1949,7 @@ def linear_projections(  # noqa: PLR0913
             prepared_specs,
             num_unique_descriptors,
             leading_shape,
-            activation_fn,
-            up_first,
+            activation_spec,
             norm_spec,
             collective_spec,
         )
@@ -1955,8 +1972,7 @@ def linear_projections(  # noqa: PLR0913
                 converted_weight,
                 leading_shape,
                 in_features,
-                activation_fn,
-                up_first,
+                activation_spec,
                 prep_norm_spec,
                 prep_collective_spec,
             )

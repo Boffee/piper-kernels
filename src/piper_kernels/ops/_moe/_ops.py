@@ -16,6 +16,7 @@ import torch
 from torch._guards import detect_fake_mode
 from torch._subclasses.fake_tensor import FakeTensor
 
+from piper_kernels._input_activations import ActivationSpec
 from piper_kernels._triton import runtime
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.ops._linear._splitk import INT8_MAX_REDUCTION_WIDTH
@@ -65,14 +66,18 @@ class _MoEWeightStorage:
     down_block_size: int = 0
     gate_bound: float | None = None
     up_bound: float | None = None
+    gate_alpha: float | None = None
+    up_bias: float | None = None
 
     @property
-    def activation(self) -> reference._ActivationConfig:
-        return reference._ActivationConfig(
-            activation_fn=self.activation_fn,
+    def activation(self) -> ActivationSpec:
+        return ActivationSpec(
+            activation_fn=cast(reference.MoEActivation, self.activation_fn),
             up_first=self.up_first,
             gate_bound=self.gate_bound,
             up_bound=self.up_bound,
+            gate_alpha=self.gate_alpha,
+            up_bias=self.up_bias,
         )
 
     @property
@@ -137,6 +142,8 @@ _OP_TAIL_DEFAULTS: tuple[object, ...] = (
     None,
     0,
     0,
+    None,
+    None,
     None,
     None,
 )
@@ -213,6 +220,8 @@ class _MoEOperands:
             w.down_block_size,
             w.gate_bound,
             w.up_bound,
+            w.gate_alpha,
+            w.up_bias,
         )
         if inplace:
             assert self.out is not None
@@ -244,6 +253,8 @@ class _MoEOperands:
             w.down_block_size,
             w.gate_bound,
             w.up_bound,
+            w.gate_alpha,
+            w.up_bias,
         )
 
 
@@ -451,11 +462,14 @@ def _validate_trellis_projection(
 def _validate_weight_storage(
     weights: _MoEWeightStorage,
 ) -> tuple[_MoEWeightKind, int, int, int, torch.device]:
-    reference.validate_moe_activation_bounds(
-        weights.activation_fn, weights.gate_bound, weights.up_bound
+    reference.validate_moe_activation(
+        weights.activation_fn,
+        up_first=weights.up_first,
+        gate_bound=weights.gate_bound,
+        up_bound=weights.up_bound,
+        gate_alpha=weights.gate_alpha,
+        up_bias=weights.up_bias,
     )
-    if not isinstance(weights.up_first, bool):
-        raise TypeError("MoE up_first must be a boolean")
     group_size = weights.group_size
     if isinstance(group_size, bool) or not isinstance(group_size, (int, torch.SymInt)):
         raise TypeError(f"MoE group_size must be an integer, got {group_size!r}")
@@ -923,6 +937,8 @@ def moe_ffn(
     down_block_size: int = 0,
     gate_bound: float | None = None,
     up_bound: float | None = None,
+    gate_alpha: float | None = None,
+    up_bias: float | None = None,
 ) -> torch.Tensor:
     """Execute a slot-indirect unquantized or quantized MoE FFN and return a fresh output tensor."""
     return _run_moe_ffn(
@@ -948,6 +964,8 @@ def moe_ffn(
                 down_block_size,
                 gate_bound,
                 up_bound,
+                gate_alpha,
+                up_bias,
             ),
             expert_to_slot,
             prepared_data,
@@ -1000,6 +1018,8 @@ def moe_ffn_(
     down_block_size: int = 0,
     gate_bound: float | None = None,
     up_bound: float | None = None,
+    gate_alpha: float | None = None,
+    up_bias: float | None = None,
 ) -> None:
     """Execute a slot-indirect unquantized or quantized MoE FFN into caller-owned ``out``."""
     _run_moe_ffn(
@@ -1025,6 +1045,8 @@ def moe_ffn_(
                 down_block_size,
                 gate_bound,
                 up_bound,
+                gate_alpha,
+                up_bias,
             ),
             expert_to_slot,
             prepared_data,

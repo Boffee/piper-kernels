@@ -8,105 +8,53 @@ from __future__ import annotations
 import contextlib
 import math
 from collections.abc import Callable
-from dataclasses import dataclass
-from typing import Literal, cast
 
 import torch
 
-from piper_kernels._input_activations import apply_input_activation
-from piper_kernels._validation import validate_positive_finite_float
+from piper_kernels._input_activations import (
+    ActivationSpec,
+    InputActivation,
+    apply_activation_spec,
+    validate_activation_spec,
+)
 from piper_kernels.ops._linear.convrot.int8 import reference as int8_ref
 from piper_kernels.weights._convrot._rotation import rotate_groups
 from piper_kernels.weights.trellis._reference import decode_variable_rows_reference
 
-type MoEActivation = Literal["gelu_tanh", "swiglu", "swiglu_clamped"]
-
-_MOE_ACTIVATIONS = ("gelu_tanh", "swiglu", "swiglu_clamped")
-_GATED_MOE_ACTIVATIONS = ("swiglu", "swiglu_clamped")
+type MoEActivation = InputActivation
 
 
 def is_gated_activation(activation_fn: str) -> bool:
     """Return whether a MoE activation consumes paired ``[gate, up]`` projections."""
-    return activation_fn in _GATED_MOE_ACTIVATIONS
+    return activation_fn == "swiglu"
 
 
-@dataclass(frozen=True, slots=True)
-class _ActivationConfig:
-    """Normalized MoE intermediate activation configuration."""
-
-    activation_fn: str = "swiglu"
-    up_first: bool = False
-    gate_bound: float | None = None
-    up_bound: float | None = None
-
-    @property
-    def is_gated(self) -> bool:
-        return is_gated_activation(self.activation_fn)
-
-    @property
-    def gate_bound_value(self) -> float:
-        return 0.0 if self.gate_bound is None else float(self.gate_bound)
-
-    @property
-    def up_bound_value(self) -> float:
-        return 0.0 if self.up_bound is None else float(self.up_bound)
-
-
-def parse_moe_activation(activation_fn: str, *, name: str = "MoE") -> MoEActivation:
-    """Validate and narrow a MoE activation name."""
-    if activation_fn not in _MOE_ACTIVATIONS:
-        raise ValueError(
-            f"{name} activation_fn must be 'gelu_tanh', 'swiglu', or 'swiglu_clamped', "
-            f"got {activation_fn!r}"
-        )
-    return cast(MoEActivation, activation_fn)
-
-
-def validate_moe_activation_bounds(
+def validate_moe_activation(
     activation_fn: str,
-    gate_bound: float | None,
-    up_bound: float | None,
-) -> tuple[float | None, float | None]:
-    """Validate ``activation_fn`` alongside optional bounded-SwiGLU bounds (SymFloat-safe)."""
-    parsed = parse_moe_activation(activation_fn, name="MoE")
-    if parsed == "swiglu_clamped":
-        if gate_bound is None or up_bound is None:
-            raise ValueError("MoE 'swiglu_clamped' requires both gate_bound and up_bound")
-        return (
-            validate_positive_finite_float(
-                gate_bound, "MoE gate_bound must be finite and positive"
-            ),
-            validate_positive_finite_float(up_bound, "MoE up_bound must be finite and positive"),
-        )
-    if gate_bound is not None or up_bound is not None:
-        raise ValueError(f"MoE activation_fn={parsed!r} does not accept gate_bound or up_bound")
-    return None, None
+    *,
+    up_first: bool = False,
+    gate_bound: float | None = None,
+    up_bound: float | None = None,
+    gate_alpha: float | None = None,
+    up_bias: float | None = None,
+) -> ActivationSpec:
+    """Validate MoE activation name, half order, bounds, slope, and up bias (SymFloat-safe)."""
+    return validate_activation_spec(
+        activation_fn,
+        up_first=up_first,
+        gate_bound=gate_bound,
+        up_bound=up_bound,
+        gate_alpha=gate_alpha,
+        up_bias=up_bias,
+        require_activation=True,
+        name="MoE",
+    )
 
 
 def _autocast_disabled(device: torch.device) -> contextlib.AbstractContextManager[object]:
     if device.type in ("cpu", "cuda"):
         return torch.amp.autocast(device_type=device.type, enabled=False)
     return contextlib.nullcontext()
-
-
-def _activate_intermediate(
-    values: torch.Tensor,
-    activation_fn: str,
-    *,
-    up_first: bool,
-    gate_bound: float | None = None,
-    up_bound: float | None = None,
-) -> torch.Tensor:
-    activated_fn = parse_moe_activation(activation_fn, name="MoE")
-    if is_gated_activation(activated_fn):
-        first, second = values.float().chunk(2, dim=-1)
-        up, gate = (first, second) if up_first else (second, first)
-        if gate_bound is not None:
-            gate = torch.clamp(gate, max=gate_bound)
-        if up_bound is not None:
-            up = torch.clamp(up, min=-up_bound, max=up_bound)
-        return torch.nn.functional.silu(gate) * up
-    return apply_input_activation(values, "gelu_tanh")
 
 
 def _resolve_slot_tensor(
@@ -159,8 +107,7 @@ def _make_slot_evaluator(
     prepared_data: torch.Tensor | None,
     prepared_scale: torch.Tensor | None,
     group_size: int,
-    activation_fn: str,
-    up_first: bool,
+    activation: ActivationSpec,
     gate_up_block_scales: torch.Tensor | None,
     down_block_scales: torch.Tensor | None,
     gate_up_row_offsets: torch.Tensor | None,
@@ -169,8 +116,6 @@ def _make_slot_evaluator(
     down_slot_offsets: torch.Tensor | None,
     gate_up_block_size: int,
     down_block_size: int,
-    gate_bound: float | None = None,
-    up_bound: float | None = None,
 ) -> Callable[[int, torch.Tensor], torch.Tensor]:
     rows, hidden_size = input_2d.shape
     if gate_up_block_scales is not None:
@@ -203,13 +148,7 @@ def _make_slot_evaluator(
             up_s = torch.index_select(gate_up_scale, 0, safe_slot_1d).squeeze(0)
             up_w = up_q.float() * up_s.unsqueeze(1)
             mid = active_2d[row_index : row_index + 1].float() @ up_w.t()
-            activated = _activate_intermediate(
-                mid,
-                activation_fn,
-                up_first=up_first,
-                gate_bound=gate_bound,
-                up_bound=up_bound,
-            ).to(logical_dtype)
+            activated = apply_activation_spec(mid, activation).to(logical_dtype)
             act_rot = rotate_groups(activated.float(), group_size)
             down_q = _decode_trellis_slot(
                 down_qdata,
@@ -234,13 +173,7 @@ def _make_slot_evaluator(
             mid = torch.nn.functional.linear(
                 active_2d[row_index : row_index + 1].float(), up_w.float()
             )
-            activated = _activate_intermediate(
-                mid,
-                activation_fn,
-                up_first=up_first,
-                gate_bound=gate_bound,
-                up_bound=up_bound,
-            ).to(logical_dtype)
+            activated = apply_activation_spec(mid, activation).to(logical_dtype)
             return torch.nn.functional.linear(activated.float(), down_w.float())
 
         return eval_unquantized
@@ -268,13 +201,7 @@ def _make_slot_evaluator(
             up_s,
             logical_dtype,
         )
-        activated = _activate_intermediate(
-            mid,
-            activation_fn,
-            up_first=up_first,
-            gate_bound=gate_bound,
-            up_bound=up_bound,
-        )
+        activated = apply_activation_spec(mid, activation)
         down_q, down_s = int8_ref.prepare_input(activated, group_size)
         return int8_ref.linear_prepared(
             down_q,
@@ -314,10 +241,17 @@ def moe_ffn_reference(
     down_block_size: int = 0,
     gate_bound: float | None = None,
     up_bound: float | None = None,
+    gate_alpha: float | None = None,
+    up_bias: float | None = None,
 ) -> torch.Tensor:
     """Run an independent PyTorch reference across routed expert slots."""
-    resolved_gate_bound, resolved_up_bound = validate_moe_activation_bounds(
-        activation_fn, gate_bound, up_bound
+    act = validate_moe_activation(
+        activation_fn,
+        up_first=up_first,
+        gate_bound=gate_bound,
+        up_bound=up_bound,
+        gate_alpha=gate_alpha,
+        up_bias=up_bias,
     )
     rows = math.prod(input.shape[:-1])
     hidden_size = input.shape[-1]
@@ -343,8 +277,7 @@ def moe_ffn_reference(
             prepared_data=prepared_data,
             prepared_scale=prepared_scale,
             group_size=group_size,
-            activation_fn=activation_fn,
-            up_first=up_first,
+            activation=act,
             gate_up_block_scales=gate_up_block_scales,
             down_block_scales=down_block_scales,
             gate_up_row_offsets=gate_up_row_offsets,
@@ -353,8 +286,6 @@ def moe_ffn_reference(
             down_slot_offsets=down_slot_offsets,
             gate_up_block_size=gate_up_block_size,
             down_block_size=down_block_size,
-            gate_bound=resolved_gate_bound,
-            up_bound=resolved_up_bound,
         )
         topk_ids_2d = topk_ids.reshape(rows, top_k)
         topk_weights_2d = topk_weights.reshape(rows, top_k)

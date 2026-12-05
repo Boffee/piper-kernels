@@ -7,6 +7,7 @@ import re
 import subprocess
 import sys
 from collections.abc import Callable
+from dataclasses import fields, replace
 from pathlib import Path
 from typing import Any, Literal
 
@@ -22,7 +23,7 @@ from _accelerators import (
     trellis_moe_available,
 )
 from _nvidia_resources import capture_cuda_spill_stores
-from torch._dynamo.testing import CompileCounter
+from torch._dynamo.testing import CompileCounter, CompileCounterWithBackend
 from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.nn import functional as F  # noqa: N812
 from triton.backends.compiler import GPUTarget
@@ -196,6 +197,8 @@ def _make_trellis_moe_weights(  # noqa: PLR0913 - test fixture mirrors MoEWeight
     seed: int = 101,
     gate_bound: float | None = None,
     up_bound: float | None = None,
+    gate_alpha: float | None = None,
+    up_bias: float | None = None,
     up_block_size: int | None = None,
     down_block_size: int | None = None,
     bits_per_weight: float = 4.5,
@@ -243,6 +246,8 @@ def _make_trellis_moe_weights(  # noqa: PLR0913 - test fixture mirrors MoEWeight
         down_block_size=resolved_dn_bs,
         gate_bound=gate_bound,
         up_bound=up_bound,
+        gate_alpha=gate_alpha,
+        up_bias=up_bias,
     )
 
 
@@ -296,6 +301,8 @@ def _decode_trellis_moe_weights_to_int8(weights: MoEWeights) -> MoEWeights:
         up_first=weights.up_first,
         gate_bound=weights.gate_bound,
         up_bound=weights.up_bound,
+        gate_alpha=weights.gate_alpha,
+        up_bias=weights.up_bias,
     )
 
 
@@ -313,6 +320,8 @@ def _make_moe_weights(  # noqa: PLR0913 - test fixture mirrors MoEWeights fields
     seed: int = 101,
     gate_bound: float | None = None,
     up_bound: float | None = None,
+    gate_alpha: float | None = None,
+    up_bias: float | None = None,
 ) -> MoEWeights:
     if weight_format == "convrot_trellis":
         return _make_trellis_moe_weights(
@@ -327,6 +336,8 @@ def _make_moe_weights(  # noqa: PLR0913 - test fixture mirrors MoEWeights fields
             seed=seed,
             gate_bound=gate_bound,
             up_bound=up_bound,
+            gate_alpha=gate_alpha,
+            up_bias=up_bias,
         )
     gate_up_hp, down_hp = _make_dense_weights(
         num_slots,
@@ -346,6 +357,8 @@ def _make_moe_weights(  # noqa: PLR0913 - test fixture mirrors MoEWeights fields
         up_first=up_first,
         gate_bound=gate_bound,
         up_bound=up_bound,
+        gate_alpha=gate_alpha,
+        up_bias=up_bias,
     )
 
 
@@ -404,6 +417,8 @@ def _reference_for_weights(
         down_block_size=weights.down_block_size,
         gate_bound=weights.gate_bound,
         up_bound=weights.up_bound,
+        gate_alpha=weights.gate_alpha,
+        up_bias=weights.up_bias,
     )
 
 
@@ -453,7 +468,9 @@ def _oracle_slot_output(
             gate = torch.clamp(gate, max=weights.gate_bound)
         if weights.up_bound is not None:
             up = torch.clamp(up, min=-weights.up_bound, max=weights.up_bound)
-        activated = F.silu(gate) * up
+        alpha = 1.0 if weights.gate_alpha is None else weights.gate_alpha
+        bias = 0.0 if weights.up_bias is None else weights.up_bias
+        activated = (up + bias) * (gate * torch.sigmoid(alpha * gate))
     else:
         activated = F.gelu(mid, approximate="tanh")
     if weights.weight_format == "convrot_int8":
@@ -5459,16 +5476,17 @@ def test_gpu_rdna4_trellis_prefill_gluon_w8a8_bit_exact() -> None:
             float,
             torch.dtype,
             ActivationKind,
+            float | None,
         ]
     ] = [
-        (32, 2, 8, 192, 192, 64, 4.5, torch.bfloat16, "swiglu_clamped"),
-        (48, 2, 4, 256, 192, 64, 6.0, torch.float16, "gelu_tanh"),
-        (96, 2, 4, 256, 256, 128, 6.0, torch.float32, "swiglu"),
-        (192, 2, 4, 192, 192, 64, 6.0, torch.bfloat16, "swiglu"),
-        (256, 2, 4, 256, 256, 128, 4.5, torch.bfloat16, "swiglu"),
-        (384, 2, 4, 256, 256, 256, 4.5, torch.float16, "gelu_tanh"),
-        (512, 2, 4, 256, 256, 128, 4.5, torch.bfloat16, "swiglu"),
-        (1024, 2, 4, 256, 256, 256, 4.5, torch.bfloat16, "swiglu"),
+        (32, 2, 8, 192, 192, 64, 4.5, torch.bfloat16, "swiglu", 6.0),
+        (48, 2, 4, 256, 192, 64, 6.0, torch.float16, "gelu_tanh", None),
+        (96, 2, 4, 256, 256, 128, 6.0, torch.float32, "swiglu", None),
+        (192, 2, 4, 192, 192, 64, 6.0, torch.bfloat16, "swiglu", None),
+        (256, 2, 4, 256, 256, 128, 4.5, torch.bfloat16, "swiglu", None),
+        (384, 2, 4, 256, 256, 256, 4.5, torch.float16, "gelu_tanh", None),
+        (512, 2, 4, 256, 256, 128, 4.5, torch.bfloat16, "swiglu", None),
+        (1024, 2, 4, 256, 256, 256, 4.5, torch.bfloat16, "swiglu", None),
     ]
     for idx, (
         rows,
@@ -5480,6 +5498,7 @@ def test_gpu_rdna4_trellis_prefill_gluon_w8a8_bit_exact() -> None:
         bpw,
         dtype,
         act,
+        bound,
     ) in enumerate(cases):
         torch.manual_seed(9800 + idx)
         w = _make_trellis_moe_weights(
@@ -5494,8 +5513,8 @@ def test_gpu_rdna4_trellis_prefill_gluon_w8a8_bit_exact() -> None:
             up_block_size=block_size,
             down_block_size=block_size,
             bits_per_weight=bpw,
-            gate_bound=6.0 if act == "swiglu_clamped" else None,
-            up_bound=6.0 if act == "swiglu_clamped" else None,
+            gate_bound=bound,
+            up_bound=bound,
         )
         w_i8 = _decode_trellis_moe_weights_to_int8(w)
         x = torch.randn((rows, hidden_size), device="cuda", dtype=dtype) * 0.25
@@ -5960,12 +5979,13 @@ def test_gpu_sm120_trellis_w8a8_decode_and_prefill_bit_exact() -> None:
             4.5,
             torch.bfloat16,
             True,
-            "swiglu_clamped",
+            "swiglu",
         ),
     ]
     for idx, (label, hidden, inter, up_bs, dn_bs, bpw, dtype, use_prep, act) in enumerate(
         decode_specs
     ):
+        bound = 7.0 if label == "bf16_clamped" else None
         w = _make_trellis_moe_weights(
             4,
             hidden,
@@ -5978,8 +5998,8 @@ def test_gpu_sm120_trellis_w8a8_decode_and_prefill_bit_exact() -> None:
             up_block_size=up_bs,
             down_block_size=dn_bs,
             bits_per_weight=bpw,
-            gate_bound=7.0 if act == "swiglu_clamped" else None,
-            up_bound=7.0 if act == "swiglu_clamped" else None,
+            gate_bound=bound,
+            up_bound=bound,
         )
         w_int8 = _decode_trellis_moe_weights_to_int8(w)
         for rows in (1, 4):
@@ -6001,14 +6021,16 @@ def test_gpu_sm120_trellis_w8a8_decode_and_prefill_bit_exact() -> None:
 
     # 2. Prefill: Gluon SMEM mma_v2 across all 4 avg_m tiers (16, 32, 64, 128), bs=64/128/256,
     #    gather-free up, bit-exact INT8.
-    prefill_specs = [
-        (32, 2, 4, 256, 128, 64, 64, 6.0, torch.bfloat16, "swiglu"),
-        (96, 2, 4, 256, 128, 128, 128, 4.5, torch.float16, "gelu_tanh"),
-        (200, 2, 4, 384, 192, 128, 64, 4.5, torch.float32, "swiglu"),
-        (400, 2, 4, 256, 128, 256, 128, 4.5, torch.bfloat16, "swiglu_clamped"),
+    prefill_specs: list[
+        tuple[int, int, int, int, int, int, int, float, torch.dtype, ActivationKind, float | None]
+    ] = [
+        (32, 2, 4, 256, 128, 64, 64, 6.0, torch.bfloat16, "swiglu", None),
+        (96, 2, 4, 256, 128, 128, 128, 4.5, torch.float16, "gelu_tanh", None),
+        (200, 2, 4, 384, 192, 128, 64, 4.5, torch.float32, "swiglu", None),
+        (400, 2, 4, 256, 128, 256, 128, 4.5, torch.bfloat16, "swiglu", 7.0),
     ]
     for idx, spec in enumerate(prefill_specs):
-        rows, top_k, num_slots, hidden, inter, up_bs, dn_bs, bpw, dtype, act = spec
+        rows, top_k, num_slots, hidden, inter, up_bs, dn_bs, bpw, dtype, act, bound = spec
         w = _make_trellis_moe_weights(
             num_slots,
             hidden,
@@ -6021,8 +6043,8 @@ def test_gpu_sm120_trellis_w8a8_decode_and_prefill_bit_exact() -> None:
             up_block_size=up_bs,
             down_block_size=dn_bs,
             bits_per_weight=bpw,
-            gate_bound=7.0 if act == "swiglu_clamped" else None,
-            up_bound=7.0 if act == "swiglu_clamped" else None,
+            gate_bound=bound,
+            up_bound=bound,
         )
         w_int8 = _decode_trellis_moe_weights_to_int8(w)
         x = torch.randn((rows, hidden), device="cuda", dtype=dtype) * 0.25
@@ -6812,71 +6834,70 @@ def test_swiglu_clamped_validation_bounds_out_version_and_linear_isolation() -> 
     ids = torch.tensor([[0, 1], [1, 0]], dtype=torch.int64)
     wts = torch.full((2, 2), 0.5, dtype=torch.float32)
 
-    # Plain swiglu / gelu_tanh reject non-None bounds.
-    for plain_act in ("swiglu", "gelu_tanh"):
-        up_hp, down_hp = _make_dense_weights(
-            2, 64, 64, activation_fn=plain_act, dtype=torch.float32, seed=1102
-        )
-        for bad_pair in ((1.0, None), (None, 1.0), (1.0, 1.0)):
-            with pytest.raises(ValueError, match="does not accept"):
-                MoEWeights.from_hp(
-                    up_hp,
-                    down_hp,
-                    weight_format="convrot_int8",
-                    group_size=64,
-                    activation_fn=plain_act,
-                    gate_bound=bad_pair[0],
-                    up_bound=bad_pair[1],
-                )
-            with pytest.raises(ValueError, match="does not accept"):
-                torch.ops.piper_kernels.moe_ffn(
-                    x,
-                    ids,
-                    wts,
-                    w_base.gate_up_qdata,
-                    w_base.gate_up_scale,
-                    w_base.down_qdata,
-                    w_base.down_scale,
-                    group_size=64,
-                    activation_fn=plain_act,
-                    gate_bound=bad_pair[0],
-                    up_bound=bad_pair[1],
-                )
-            with pytest.raises(ValueError, match="does not accept"):
-                moe_triton.compile_moe_kernels(
-                    GPUTarget("cuda", 120, 32),
-                    activation_fn=plain_act,
-                    gate_bound=bad_pair[0],
-                    up_bound=bad_pair[1],
-                )
-
-    # swiglu_clamped requires both bounds and validates positive finite real scalars.
-    up_hp, down_hp = _make_dense_weights(
-        2, 64, 64, activation_fn="swiglu_clamped", dtype=torch.float32, seed=1103
+    # gelu_tanh rejects non-None bounds; unsupported activation_fn="swiglu_clamped" is rejected.
+    up_gelu_hp, down_gelu_hp = _make_dense_weights(
+        2, 64, 64, activation_fn="gelu_tanh", dtype=torch.float32, seed=1102
     )
-    for missing_pair in ((None, None), (2.0, None), (None, 2.0)):
-        with pytest.raises(ValueError, match="requires both"):
+    for bad_pair in ((1.0, None), (None, 1.0), (1.0, 1.0)):
+        with pytest.raises(ValueError, match="does not accept"):
             MoEWeights.from_hp(
-                up_hp,
-                down_hp,
+                up_gelu_hp,
+                down_gelu_hp,
                 weight_format="convrot_int8",
                 group_size=64,
-                activation_fn="swiglu_clamped",
-                gate_bound=missing_pair[0],
-                up_bound=missing_pair[1],
+                activation_fn="gelu_tanh",
+                gate_bound=bad_pair[0],
+                up_bound=bad_pair[1],
             )
-        with pytest.raises(ValueError, match="requires both"):
-            MoEWeights.from_quantized(
+        with pytest.raises(ValueError, match="does not accept"):
+            torch.ops.piper_kernels.moe_ffn(
+                x,
+                ids,
+                wts,
                 w_base.gate_up_qdata,
                 w_base.gate_up_scale,
                 w_base.down_qdata,
                 w_base.down_scale,
-                logical_dtype=torch.float32,
                 group_size=64,
-                activation_fn="swiglu_clamped",
-                gate_bound=missing_pair[0],
-                up_bound=missing_pair[1],
+                activation_fn="gelu_tanh",
+                gate_bound=bad_pair[0],
+                up_bound=bad_pair[1],
             )
+        with pytest.raises(ValueError, match="does not accept"):
+            moe_triton.compile_moe_kernels(
+                GPUTarget("cuda", 120, 32),
+                activation_fn="gelu_tanh",
+                gate_bound=bad_pair[0],
+                up_bound=bad_pair[1],
+            )
+
+    # swiglu accepts independent positive finite bounds and rejects invalid values / removed names.
+    up_hp, down_hp = _make_dense_weights(
+        2, 64, 64, activation_fn="swiglu", dtype=torch.float32, seed=1103
+    )
+    with pytest.raises(ValueError, match="activation_fn"):
+        MoEWeights.from_hp(
+            up_hp,
+            down_hp,
+            weight_format="convrot_int8",
+            group_size=64,
+            activation_fn="swiglu_clamped",  # type: ignore[arg-type]
+            gate_bound=2.0,
+            up_bound=2.0,
+        )
+    for ok_pair in ((None, None), (2.0, None), (None, 2.0), (2.0, 3.0)):
+        w_ok = MoEWeights.from_quantized(
+            w_base.gate_up_qdata,
+            w_base.gate_up_scale,
+            w_base.down_qdata,
+            w_base.down_scale,
+            logical_dtype=torch.float32,
+            group_size=64,
+            activation_fn="swiglu",
+            gate_bound=ok_pair[0],
+            up_bound=ok_pair[1],
+        )
+        assert (w_ok.gate_bound, w_ok.up_bound) == ok_pair
 
     for bad_val in (0.0, -1.0, math.inf, -math.inf, math.nan):
         with pytest.raises(ValueError, match="finite and positive"):
@@ -6885,7 +6906,7 @@ def test_swiglu_clamped_validation_bounds_out_version_and_linear_isolation() -> 
                 down_hp,
                 weight_format="convrot_int8",
                 group_size=64,
-                activation_fn="swiglu_clamped",
+                activation_fn="swiglu",
                 gate_bound=bad_val,
                 up_bound=2.0,
             )
@@ -6899,7 +6920,7 @@ def test_swiglu_clamped_validation_bounds_out_version_and_linear_isolation() -> 
                 w_base.down_qdata,
                 w_base.down_scale,
                 group_size=64,
-                activation_fn="swiglu_clamped",
+                activation_fn="swiglu",
                 gate_bound=2.0,
                 up_bound=bad_val,
             )
@@ -6913,7 +6934,7 @@ def test_swiglu_clamped_validation_bounds_out_version_and_linear_isolation() -> 
                 w_base.down_scale,
                 logical_dtype=torch.float32,
                 group_size=64,
-                activation_fn="swiglu_clamped",
+                activation_fn="swiglu",
                 gate_bound=bad_type,  # type: ignore[arg-type]
                 up_bound=2.0,
             )
@@ -6933,7 +6954,7 @@ def test_swiglu_clamped_validation_bounds_out_version_and_linear_isolation() -> 
             w_base.down_scale,
             out,
             group_size=64,
-            activation_fn="swiglu_clamped",
+            activation_fn="swiglu",
             gate_bound=-2.0,
             up_bound=2.0,
         )
@@ -6953,19 +6974,21 @@ def test_swiglu_clamped_validation_bounds_out_version_and_linear_isolation() -> 
                 w_base.down_scale,
                 inf_out,
                 group_size=64,
-                activation_fn="swiglu_clamped",
+                activation_fn="swiglu",
                 gate_bound=-2.0,
                 up_bound=2.0,
             )
         assert torch.equal(inf_out, expected_inf)
 
-    # Linear ConvRot INT8 must continue rejecting MoE-only "swiglu_clamped".
+    # Linear ConvRot INT8 rejects removed "swiglu_clamped" and unknown activation names.
     lin_w = ConvRotInt8Tensor.from_hp(torch.randn(32, 64, dtype=torch.float32), group_size=64)
     lin_x = torch.randn(2, 128, dtype=torch.float32)
     with pytest.raises(ValueError, match="unsupported input activation"):
         prepare_input(lin_x, lin_w, activation_fn="swiglu_clamped")  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="unsupported input activation"):
         torch.ops.piper_kernels.convrot_int8_prepare_input(lin_x, 64, "swiglu_clamped")
+    with pytest.raises(ValueError, match="unsupported input activation"):
+        prepare_input(lin_x, lin_w, activation_fn="swiglu_unknown")  # type: ignore[arg-type]
 
 
 def test_swiglu_clamped_faketensor_all_formats() -> None:
@@ -6983,7 +7006,7 @@ def test_swiglu_clamped_faketensor_all_formats() -> None:
             64,
             weight_format=weight_format,
             group_size=group_size,
-            activation_fn="swiglu_clamped",
+            activation_fn="swiglu",
             gate_bound=5.0,
             up_bound=6.0,
             dtype=torch.bfloat16,
@@ -7000,7 +7023,7 @@ def test_swiglu_clamped_faketensor_all_formats() -> None:
                 fake_mode.from_tensor(real_w.down_scale).to("cuda"),
                 logical_dtype=torch.bfloat16,
                 group_size=real_w.group_size,
-                activation_fn="swiglu_clamped",
+                activation_fn="swiglu",
                 up_first=False,
                 gate_up_block_scales=(
                     None
@@ -7071,7 +7094,7 @@ def test_swiglu_clamped_semantics_asymmetry_and_up_first_reference() -> None:
         down_hp,
         weight_format="convrot_int8",
         group_size=64,
-        activation_fn="swiglu_clamped",
+        activation_fn="swiglu",
         up_first=False,
         gate_bound=gate_bound,
         up_bound=up_bound,
@@ -7085,7 +7108,7 @@ def test_swiglu_clamped_semantics_asymmetry_and_up_first_reference() -> None:
         down_hp,
         weight_format="convrot_int8",
         group_size=64,
-        activation_fn="swiglu_clamped",
+        activation_fn="swiglu",
         up_first=True,
         gate_bound=gate_bound,
         up_bound=up_bound,
@@ -7119,7 +7142,7 @@ def test_swiglu_clamped_symfloat_dynamic_compile() -> None:
         64,
         weight_format="convrot_int8",
         group_size=64,
-        activation_fn="swiglu_clamped",
+        activation_fn="swiglu",
         gate_bound=3.0,
         up_bound=4.0,
         dtype=torch.float32,
@@ -7140,7 +7163,7 @@ def test_swiglu_clamped_symfloat_dynamic_compile() -> None:
             weights.down_qdata,
             weights.down_scale,
             group_size=64,
-            activation_fn="swiglu_clamped",
+            activation_fn="swiglu",
             up_first=False,
             gate_bound=bound,
             up_bound=bound,
@@ -7159,7 +7182,7 @@ def test_swiglu_clamped_symfloat_dynamic_compile() -> None:
             weights.down_qdata.cpu(),
             weights.down_scale.cpu(),
             group_size=64,
-            activation_fn="swiglu_clamped",
+            activation_fn="swiglu",
             up_first=False,
             gate_bound=bound,
             up_bound=bound,
@@ -7220,7 +7243,7 @@ def test_swiglu_clamped_compile_hashes() -> None:
             group_size=gs,
             rows=rows,
             top_k=2,
-            activation_fn="swiglu_clamped",
+            activation_fn="swiglu",
             gate_bound=6.0,
             up_bound=6.0,
         )
@@ -7230,7 +7253,7 @@ def test_swiglu_clamped_compile_hashes() -> None:
             group_size=gs,
             rows=rows,
             top_k=2,
-            activation_fn="swiglu_clamped",
+            activation_fn="swiglu",
             gate_bound=11.0,
             up_bound=13.0,
         )
@@ -7261,7 +7284,7 @@ def test_offline_nvidia_swiglu_clamped_and_wide_int8_zero_spills(
             hidden_size=256,
             intermediate_size=256,
             group_size=group_size,
-            activation_fn="swiglu_clamped",
+            activation_fn="swiglu",
             up_first=up_first,
             gate_bound=7.0,
             up_bound=7.0,
@@ -7269,12 +7292,11 @@ def test_offline_nvidia_swiglu_clamped_and_wide_int8_zero_spills(
 
     # Wide intermediate_size up to 131_056 must compile activate_quant (+ split pass) cleanly.
     for inter_size, gs in ((130_816, 256), (131_056, 16)):
-        for act in ("swiglu", "swiglu_clamped", "gelu_tanh"):
-            bounds = (
-                {"gate_bound": 7.0, "up_bound": 7.0}
-                if act == "swiglu_clamped"
-                else {"gate_bound": None, "up_bound": None}
-            )
+        for act, bounds in (
+            ("swiglu", {"gate_bound": None, "up_bound": None}),
+            ("swiglu", {"gate_bound": 7.0, "up_bound": 7.0}),
+            ("gelu_tanh", {"gate_bound": None, "up_bound": None}),
+        ):
             for rows in (1, 64):
                 compiled = _compile_nvidia_and_assert_clean(
                     target,
@@ -7317,7 +7339,7 @@ def test_offline_amd_swiglu_clamped_and_wide_int8_compile(
             hidden_size=256,
             intermediate_size=256,
             group_size=64,
-            activation_fn="swiglu_clamped",
+            activation_fn="swiglu",
             up_first=up_first,
             gate_bound=7.0,
             up_bound=7.0,
@@ -7327,12 +7349,11 @@ def test_offline_amd_swiglu_clamped_and_wide_int8_compile(
             _assert_clean_amd_compile(kernel, arch, check_vgpr_spills=check_spills)
 
     for inter_size, gs in ((130_816, 256), (131_056, 16)):
-        for act in ("swiglu", "swiglu_clamped", "gelu_tanh"):
-            bounds = (
-                {"gate_bound": 7.0, "up_bound": 7.0}
-                if act == "swiglu_clamped"
-                else {"gate_bound": None, "up_bound": None}
-            )
+        for act, bounds in (
+            ("swiglu", {"gate_bound": None, "up_bound": None}),
+            ("swiglu", {"gate_bound": 7.0, "up_bound": 7.0}),
+            ("gelu_tanh", {"gate_bound": None, "up_bound": None}),
+        ):
             for rows in (1, 64):
                 compiled = moe_triton.compile_moe_kernels(
                     target,
@@ -7403,7 +7424,7 @@ def test_gpu_swiglu_clamped_parity_all_formats_and_regimes(
         inter_size,
         weight_format=weight_format,
         group_size=group_size,
-        activation_fn="swiglu_clamped",
+        activation_fn="swiglu",
         up_first=up_first,
         gate_bound=gate_bound,
         up_bound=up_bound,
@@ -7473,7 +7494,7 @@ def test_gpu_int8_decoupled_wide_tiled_misses_splitk_compile_and_cuda_graph() ->
             6144,
             weight_format="convrot_int8",
             group_size=64,
-            activation_fn="swiglu_clamped",
+            activation_fn="swiglu",
             up_first=up_first,
             gate_bound=1.5,
             up_bound=2.0,
@@ -7503,7 +7524,7 @@ def test_gpu_int8_decoupled_wide_tiled_misses_splitk_compile_and_cuda_graph() ->
         512,
         weight_format="convrot_int8",
         group_size=64,
-        activation_fn="swiglu_clamped",
+        activation_fn="swiglu",
         up_first=False,
         gate_bound=2.0,
         up_bound=2.0,
@@ -7538,7 +7559,7 @@ def test_gpu_int8_decoupled_wide_tiled_misses_splitk_compile_and_cuda_graph() ->
         256,
         weight_format="convrot_int8",
         group_size=64,
-        activation_fn="swiglu_clamped",
+        activation_fn="swiglu",
         up_first=False,
         gate_bound=1.5,
         up_bound=2.5,
@@ -7694,7 +7715,7 @@ def _assert_moe_custom_ops_pass_opcheck(device: str) -> None:
         64,
         weight_format="convrot_int8",
         group_size=16,
-        activation_fn="swiglu_clamped",
+        activation_fn="swiglu",
         up_first=False,
         gate_bound=3.0,
         up_bound=4.0,
@@ -7709,7 +7730,7 @@ def _assert_moe_custom_ops_pass_opcheck(device: str) -> None:
     min_kwargs = {"group_size": w.group_size}
     full_kwargs = {
         "group_size": w.group_size,
-        "activation_fn": "swiglu_clamped",
+        "activation_fn": "swiglu",
         "up_first": False,
         "active_slots_hint": 2,
         "gate_bound": 3.0,
@@ -7878,6 +7899,8 @@ def _wrap_in_interleaved_slab(weights: MoEWeights) -> tuple[torch.Tensor, MoEWei
         down_block_size=weights.down_block_size,
         gate_bound=weights.gate_bound,
         up_bound=weights.up_bound,
+        gate_alpha=weights.gate_alpha,
+        up_bias=weights.up_bias,
     )
 
 
@@ -8214,7 +8237,7 @@ def test_unquantized_moe_reference_matches_oracle(dtype: torch.dtype) -> None:
     for act_fn, up_first, g_bound, u_bound in (
         ("swiglu", False, None, None),
         ("swiglu", True, None, None),
-        ("swiglu_clamped", False, 2.5, 3.0),
+        ("swiglu", False, 2.5, 3.0),
         ("gelu_tanh", False, None, None),
     ):
         gu_hp, dn_hp = _make_dense_weights(
@@ -8313,7 +8336,7 @@ def test_gpu_unquantized_moe_correctness_and_features(dtype: torch.dtype) -> Non
     for hidden, inter, act_fn, up_first, g_bound, u_bound in (
         (128, 64, "swiglu", False, None, None),
         (77, 35, "swiglu", True, None, None),
-        (96, 48, "swiglu_clamped", False, 2.0, 2.5),
+        (96, 48, "swiglu", False, 2.0, 2.5),
         (80, 40, "gelu_tanh", False, None, None),
     ):
         gu_hp, dn_hp = _make_dense_weights(
@@ -9420,3 +9443,430 @@ def test_gpu_nvidia_int8_dp4a_gemv_regimes_splitk_and_compile() -> None:
     with torch.inference_mode():
         for rows in (1, 4, 16, 32, 64, 128, 256, 512):
             assert torch.equal(compiled_fn(*batches[rows]), eager_outs[rows])
+
+
+def test_parameterized_swiglu_moe_validation_reference_and_faketensor() -> None:
+    torch.manual_seed(1702)
+    # 1) Validation of gate_alpha and up_bias alongside activation_fn and bounds.
+    w_base = _make_moe_weights(
+        2, 64, 64, weight_format="convrot_int8", group_size=64, activation_fn="swiglu", seed=1702
+    )
+    w_gelu = _make_moe_weights(
+        2, 64, 64, weight_format="convrot_int8", group_size=64, activation_fn="gelu_tanh", seed=1703
+    )
+    for w_src, bad_kwargs, match in (
+        (w_base, {"gate_alpha": 0.0}, "gate_alpha must be finite and positive"),
+        (w_base, {"gate_alpha": -1.702}, "gate_alpha must be finite and positive"),
+        (w_base, {"gate_alpha": float("inf")}, "gate_alpha must be finite and positive"),
+        (w_base, {"up_bias": float("nan")}, "up_bias must be finite"),
+        (w_base, {"up_bias": float("-inf")}, "up_bias must be finite"),
+        (w_gelu, {"gate_alpha": 1.702}, "does not accept gate_alpha"),
+        (w_gelu, {"up_bias": 1.0}, "does not accept up_bias"),
+    ):
+        with pytest.raises(ValueError, match=match):
+            replace(w_src, **bad_kwargs)
+
+    # 2) Reference parity across GPT-OSS, custom, one-sided bounds, and unclamped affine SwiGLU.
+    hidden, inter = 6, 8
+    x = torch.ones((1, hidden), dtype=torch.float32)
+    ids = torch.tensor([[0]], dtype=torch.int64)
+    wts = torch.tensor([[1.0]], dtype=torch.float32)
+    gate_vals = torch.tensor([-20.0, -7.0, -1.0, 0.0, 1.5, 7.0, 12.0, 25.0], dtype=torch.float32)
+    up_vals = torch.tensor([10.0, -12.0, 0.0, 0.0, 2.0, -7.0, 7.0, 15.0], dtype=torch.float32)
+    down_hp = torch.eye(hidden, inter, dtype=torch.float32).unsqueeze(0)
+
+    for g_b, u_b, alpha, bias in (
+        (7.0, 7.0, 1.702, 1.0),
+        (8.0, 5.0, 1.5, 0.5),
+        (7.0, None, None, None),
+        (None, 7.0, None, None),
+        (None, None, 1.702, 1.0),
+    ):
+        g_c = gate_vals if g_b is None else gate_vals.clamp(max=g_b)
+        u_c = up_vals if u_b is None else up_vals.clamp(-u_b, u_b)
+        eff_alpha = 1.0 if alpha is None else alpha
+        eff_bias = 0.0 if bias is None else bias
+        expected_out = (g_c * torch.sigmoid(eff_alpha * g_c) * (u_c + eff_bias))[:hidden].unsqueeze(
+            0
+        )
+        for up_first in (False, True):
+            gu_hp = torch.zeros((1, 2 * inter, hidden), dtype=torch.float32)
+            gu_hp[0, :inter, 0] = up_vals if up_first else gate_vals
+            gu_hp[0, inter:, 0] = gate_vals if up_first else up_vals
+            out = moe_reference.moe_ffn_reference(
+                x,
+                ids,
+                wts,
+                gu_hp,
+                None,
+                down_hp,
+                None,
+                activation_fn="swiglu",
+                up_first=up_first,
+                gate_bound=g_b,
+                up_bound=u_b,
+                gate_alpha=alpha,
+                up_bias=bias,
+            )
+            torch.testing.assert_close(out, expected_out, rtol=1e-5, atol=1e-5)
+
+    # 3) FakeTensor tracing across all three MoE formats with parameterized SwiGLU.
+    ids_ft = torch.tensor([[0, 1], [1, 0]], dtype=torch.int64)
+    x_ft = torch.randn(2, 64, dtype=torch.bfloat16)
+    wts_ft = torch.full((2, 2), 0.5, dtype=torch.bfloat16)
+    for fmt, gs in (("unquantized", 0), ("convrot_int8", 64), ("convrot_trellis", 64)):
+        w = _make_moe_weights(
+            2,
+            64,
+            64,
+            weight_format=fmt,
+            group_size=gs,
+            activation_fn="swiglu",
+            gate_bound=7.0,
+            up_bound=7.0,
+            gate_alpha=1.702,
+            up_bias=1.0,
+            dtype=torch.bfloat16,
+            seed=1705 + gs,
+        )
+        with FakeTensorMode() as fake_mode:
+            fw = replace(
+                w,
+                **{
+                    f.name: fake_mode.from_tensor(val).to("meta")
+                    for f in fields(w)
+                    if isinstance(val := getattr(w, f.name), torch.Tensor)
+                },
+            )
+            fout = moe_ffn(
+                fake_mode.from_tensor(x_ft).to("meta"),
+                fw,
+                fake_mode.from_tensor(ids_ft).to("meta"),
+                fake_mode.from_tensor(wts_ft).to("meta"),
+            )
+            assert fout.shape == (2, 64)
+            assert fout.dtype is torch.bfloat16
+
+
+def test_parameterized_swiglu_moe_compile_hashes_and_offline_targets() -> None:
+    # Distinct compile hashes for plain / clamped / clamped+affine, and identical hash reuse
+    # across distinct runtime (gate_bound, up_bound, gate_alpha, up_bias) values.
+    target_nv = GPUTarget("cuda", 120, 32)
+    for fmt, gs, rows, key in (
+        ("unquantized", 0, 64, "activate"),
+        ("convrot_int8", 64, 1, "int8_activate_quant"),
+        ("convrot_int8", 64, 64, "int8_activate_quant"),
+        ("convrot_trellis", 64, 64, "int8_activate_quant"),
+    ):
+        base = {"weight_format": fmt, "group_size": gs, "rows": rows, "top_k": 2}
+        c_plain = moe_triton.compile_moe_kernels(target_nv, activation_fn="swiglu", **base)
+        c_clamped = moe_triton.compile_moe_kernels(
+            target_nv, activation_fn="swiglu", gate_bound=7.0, up_bound=7.0, **base
+        )
+        c_one_sided = moe_triton.compile_moe_kernels(
+            target_nv, activation_fn="swiglu", gate_bound=7.0, **base
+        )
+        c_gpt_oss = moe_triton.compile_moe_kernels(
+            target_nv,
+            activation_fn="swiglu",
+            gate_bound=7.0,
+            up_bound=7.0,
+            gate_alpha=1.702,
+            up_bias=1.0,
+            **base,
+        )
+        c_custom = moe_triton.compile_moe_kernels(
+            target_nv,
+            activation_fn="swiglu",
+            gate_bound=8.0,
+            up_bound=5.0,
+            gate_alpha=1.5,
+            up_bias=0.5,
+            **base,
+        )
+        assert c_clamped[key].hash == c_one_sided[key].hash
+        assert c_gpt_oss[key].hash == c_custom[key].hash
+        assert len({c_plain[key].hash, c_clamped[key].hash, c_gpt_oss[key].hash}) == 3
+
+    # Clean zero-spill offline compile on NVIDIA SM80/SM86/SM89/SM120 and AMD gfx1201/gfx1200.
+    gpt_oss_kwargs: dict[str, Any] = {
+        "activation_fn": "swiglu",
+        "gate_bound": 7.0,
+        "up_bound": 7.0,
+        "gate_alpha": 1.702,
+        "up_bias": 1.0,
+    }
+    magi2_cases = (
+        ("convrot_int8", 64, 1),
+        ("convrot_int8", 64, 64),
+        ("convrot_trellis", 64, 1),
+        ("convrot_trellis", 64, 64),
+    )
+    for target in _NVIDIA_TARGETS:
+        for fmt, gs, rows in magi2_cases:
+            _compile_nvidia_and_assert_clean(
+                target,
+                weight_format=fmt,
+                logical_dtype=torch.bfloat16,
+                rows=rows,
+                top_k=6,
+                hidden_size=256,
+                intermediate_size=1280,
+                group_size=gs,
+                up_first=False,
+                **gpt_oss_kwargs,
+            )
+        _compile_nvidia_and_assert_clean(
+            target,
+            weight_format="convrot_int8",
+            logical_dtype=torch.bfloat16,
+            rows=1,
+            top_k=2,
+            hidden_size=256,
+            intermediate_size=130_816,
+            group_size=256,
+            up_first=True,
+            **gpt_oss_kwargs,
+        )
+
+    for arch, formats in (("gfx1201", magi2_cases), ("gfx1200", (("convrot_int8", 64, 64),))):
+        target = GPUTarget("hip", arch, 32)
+        for fmt, gs, rows in formats:
+            compiled = moe_triton.compile_moe_kernels(
+                target,
+                weight_format=fmt,
+                logical_dtype=torch.bfloat16,
+                rows=rows,
+                top_k=6,
+                hidden_size=256,
+                intermediate_size=1280,
+                group_size=gs,
+                up_first=False,
+                **gpt_oss_kwargs,
+            )
+            for name, kernel in compiled.items():
+                _assert_clean_amd_compile(
+                    kernel, arch, check_vgpr_spills=not name.startswith("int8_grouped")
+                )
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not _TRELLIS_MOE_GPU_AVAILABLE, reason="requires GPU MoE backend")
+@pytest.mark.parametrize(
+    ("weight_format", "group_size"),
+    [("unquantized", 0), ("convrot_int8", 64), ("convrot_trellis", 64)],
+)
+@pytest.mark.parametrize("rows", [1, 4, 64])
+@pytest.mark.parametrize("up_first", [False, True])
+def test_gpu_parameterized_swiglu_moe_parity_all_formats_and_regimes(
+    weight_format: MoEFormat,
+    group_size: int,
+    rows: int,
+    up_first: bool,
+) -> None:
+    if weight_format == "convrot_int8" and not _INT8_MOE_GPU_AVAILABLE:
+        pytest.skip("requires INT8 GPU MoE backend")
+
+    torch.manual_seed(1750 + rows + group_size + int(up_first))
+    num_slots, hidden_size, inter_size, top_k = 3, 256, 256, 2
+    base_weights = _make_moe_weights(
+        num_slots,
+        hidden_size,
+        inter_size,
+        weight_format=weight_format,
+        group_size=group_size,
+        activation_fn="swiglu",
+        up_first=up_first,
+        gate_bound=7.0,
+        up_bound=7.0,
+        gate_alpha=1.702,
+        up_bias=1.0,
+        dtype=torch.bfloat16,
+        device="cuda",
+        seed=1760 + rows + int(up_first),
+    )
+    x = torch.randn((rows, hidden_size), device="cuda", dtype=torch.bfloat16) * 3.0
+    ids = torch.randint(0, num_slots, (rows, top_k), device="cuda", dtype=torch.int64)
+    wts = torch.softmax(torch.randn((rows, top_k), device="cuda"), dim=-1).to(torch.bfloat16)
+    trellis_as_int8 = weight_format == "convrot_trellis" and (
+        rows >= 17 or _is_rdna4_gpu() or sm80_plus_available()
+    )
+
+    def _check(w: MoEWeights) -> torch.Tensor:
+        actual = moe_ffn(x, w, ids, wts)
+        ref_w = _decode_trellis_moe_weights_to_int8(w) if trellis_as_int8 else w
+        ref_fmt: MoEFormat = "convrot_int8" if trellis_as_int8 else weight_format
+        _assert_matches_reference(
+            actual, _reference_for_weights(x, ref_w, ids, wts), weight_format=ref_fmt, dtype=x.dtype
+        )
+        return actual
+
+    actual_gpt_oss = _check(base_weights)
+    _check(replace(base_weights, gate_bound=7.0, up_bound=None, gate_alpha=None, up_bias=None))
+    _check(replace(base_weights, gate_bound=None, up_bound=None, gate_alpha=1.5, up_bias=0.5))
+
+    plain_weights = replace(
+        base_weights, gate_bound=None, up_bound=None, gate_alpha=None, up_bias=None
+    )
+    assert (
+        float((actual_gpt_oss.float() - moe_ffn(x, plain_weights, ids, wts).float()).abs().max())
+        > 0.5
+    )
+
+    prep = prepare_input(x, base_weights)
+    torch.testing.assert_close(
+        moe_ffn(x, base_weights, ids, wts, prepared_input=prep),
+        actual_gpt_oss,
+        rtol=1e-3,
+        atol=1e-3,
+    )
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not _INT8_MOE_GPU_AVAILABLE, reason="requires INT8 GPU MoE backend")
+def test_gpu_parameterized_swiglu_moe_magi2_shape_compile_opcheck_and_graph() -> None:
+    torch.manual_seed(1780)
+    # MAGI-2 Preview Multi-Head MoE per-head shape: H=256, I=1280, top_k=6, strided head output.
+    w_m2 = _make_moe_weights(
+        8,
+        256,
+        1280,
+        weight_format="convrot_int8",
+        group_size=64,
+        activation_fn="swiglu",
+        up_first=False,
+        gate_bound=7.0,
+        up_bound=7.0,
+        gate_alpha=1.702,
+        up_bias=1.0,
+        dtype=torch.bfloat16,
+        device="cuda",
+        seed=1781,
+    )
+
+    def _batch(
+        num_rows: int, scale: float = 2.5
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        return (
+            torch.randn((num_rows, 256), device="cuda", dtype=torch.bfloat16) * scale,
+            torch.randint(0, 8, (num_rows, 6), device="cuda", dtype=torch.int64),
+            torch.softmax(torch.randn((num_rows, 6), device="cuda"), dim=-1).to(torch.bfloat16),
+        )
+
+    rows = 48
+    x, ids, wts = _batch(rows)
+    multihead_out = torch.full((rows, 4, 256), 9.0, device="cuda", dtype=torch.bfloat16)
+    head_view = multihead_out[:, 1, :]
+    moe_ffn(x, w_m2, ids, wts, out=head_view)
+    _assert_matches_reference(
+        head_view,
+        _reference_for_weights(x, w_m2, ids, wts),
+        weight_format="convrot_int8",
+        dtype=x.dtype,
+    )
+    assert torch.equal(multihead_out[:, 0, :], torch.full_like(head_view, 9.0))
+    assert torch.equal(multihead_out[:, 2:, :], torch.full_like(multihead_out[:, 2:, :], 9.0))
+
+    # Plain MoEWeights stays at 1 Inductor frame (no SymFloat restart); parameterized SwiGLU
+    # stays at 1 Dynamo frame across dynamic rows and traces varying float params without breaks.
+    w_plain = replace(w_m2, gate_bound=None, up_bound=None, gate_alpha=None, up_bias=None)
+    torch._dynamo.reset()
+    plain_counter = CompileCounterWithBackend("inductor")
+    compiled_plain = torch.compile(
+        lambda inp, inp_ids, inp_wts: moe_ffn(inp, w_plain, inp_ids, inp_wts),
+        backend=plain_counter,
+        fullgraph=True,
+        dynamic=True,
+    )
+    for r in (5, 17):
+        xr, ir, wr = _batch(r)
+        torch.testing.assert_close(
+            compiled_plain(xr, ir, wr), moe_ffn(xr, w_plain, ir, wr), rtol=0, atol=0
+        )
+    assert plain_counter.frame_count == 1
+
+    torch._dynamo.reset()
+    counter = CompileCounter()
+    compiled_gpu = torch.compile(
+        lambda inp, inp_ids, inp_wts: moe_ffn(inp, w_m2, inp_ids, inp_wts),
+        backend=counter,
+        fullgraph=True,
+        dynamic=True,
+    )
+    for r in (5, 17, 48):
+        xr, ir, wr = _batch(r)
+        _assert_matches_reference(
+            compiled_gpu(xr, ir, wr),
+            _reference_for_weights(xr, w_m2, ir, wr),
+            weight_format="convrot_int8",
+            dtype=torch.bfloat16,
+        )
+    assert counter.frame_count == 1
+    torch._dynamo.reset()
+
+    op_mid = (
+        w_m2.gate_up_qdata,
+        w_m2.gate_up_scale,
+        w_m2.down_qdata,
+        w_m2.down_scale,
+        None,
+        None,
+        None,
+        64,
+        "swiglu",
+        False,
+        0,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        0,
+        0,
+    )
+    compiled_params = torch.compile(
+        lambda inp, inp_ids, inp_wts, g_b, u_b, alpha, bias: torch.ops.piper_kernels.moe_ffn(
+            inp, inp_ids, inp_wts, *op_mid, g_b, u_b, alpha, bias
+        ),
+        backend="eager",
+        fullgraph=True,
+        dynamic=True,
+    )
+    for r, g_b, u_b, alpha, bias in (
+        (5, 7.0, 7.0, 1.702, 1.0),
+        (17, 8.0, 6.0, 1.5, 0.5),
+        (48, 5.5, 9.0, 2.0, -0.25),
+    ):
+        xr, ir, wr = _batch(r)
+        w_cur = replace(w_m2, gate_bound=g_b, up_bound=u_b, gate_alpha=alpha, up_bias=bias)
+        _assert_matches_reference(
+            compiled_params(xr, ir, wr, g_b, u_b, alpha, bias),
+            _reference_for_weights(xr, w_cur, ir, wr),
+            weight_format="convrot_int8",
+            dtype=torch.bfloat16,
+        )
+    torch._dynamo.reset()
+
+    # opcheck & CUDA / HIP graph capture and replay.
+    x_op, ids_op, wts_op = _batch(4, scale=2.0)
+    torch.library.opcheck(
+        torch.ops.piper_kernels.moe_ffn, (x_op, ids_op, wts_op, *op_mid, 7.0, 7.0, 1.702, 1.0)
+    )
+
+    x_buf, ids_buf, wts_buf = _batch(24)
+    out_buf = torch.empty_like(x_buf)
+    moe_ffn(x_buf, w_m2, ids_buf, wts_buf, out=out_buf)
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        moe_ffn(x_buf, w_m2, ids_buf, wts_buf, out=out_buf)
+    x_buf.copy_(torch.randn_like(x_buf) * 2.5)
+    graph.replay()
+    torch.cuda.synchronize()
+    _assert_matches_reference(
+        out_buf,
+        _reference_for_weights(x_buf, w_m2, ids_buf, wts_buf),
+        weight_format="convrot_int8",
+        dtype=torch.bfloat16,
+    )
