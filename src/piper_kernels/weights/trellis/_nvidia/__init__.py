@@ -4,22 +4,10 @@ from __future__ import annotations
 
 from piper_kernels._triton.targets import AcceleratorTarget
 
-_MMA_K = 32
-_MMA_K_128 = 64
 
-
-def gluon_w8a8_mma_k(block_m: int, block_k: int) -> int:
-    """Return ``mma_k`` chunk width for ``gluon_w8a8_tile_matmul``."""
-    return _MMA_K_128 if block_m == 128 and block_k == 128 else _MMA_K
-
-
-def gluon_w8a8_maxnreg(
-    target: AcceleratorTarget,
-    block_size: int,
-    block_m: int,
-) -> int | None:
+def gluon_w8a8_maxnreg(target: AcceleratorTarget, block_size: int) -> int | None:
     """Return SM12x ``maxnreg`` cap for ``gluon_w8a8_tile_matmul`` tiles when beneficial."""
-    return 128 if (target.is_sm12x and block_size == 256 and block_m <= 64) else None
+    return 128 if (target.is_sm12x and block_size == 256) else None
 
 
 def gluon_w8a8_launch_opts(num_warps: int, maxnreg: int | None = None) -> dict[str, int]:
@@ -33,5 +21,4 @@ def gluon_w8a8_launch_opts(num_warps: int, maxnreg: int | None = None) -> dict[s
 __all__ = [
     "gluon_w8a8_launch_opts",
     "gluon_w8a8_maxnreg",
-    "gluon_w8a8_mma_k",
 ]

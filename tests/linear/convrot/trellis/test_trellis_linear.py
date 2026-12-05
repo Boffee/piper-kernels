@@ -911,7 +911,7 @@ def test_sm12x_gluon_w8a8_policy_is_bounded() -> None:
             )
 
     def _check_gluon(accel: AcceleratorTarget, cc: int) -> None:
-        for rows in (9, 16, 32, 64, 96, 128):
+        for rows in (9, 16, 32, 64, 96, 128, 192, 256):
             for block_size, in_features in (
                 (64, 4096),
                 (128, 4096),
@@ -931,28 +931,14 @@ def test_sm12x_gluon_w8a8_policy_is_bounded() -> None:
                     )
                     _assert_gluon_w8a8_contract(sched, rows, out_features, block_size)
                     assert sched is not None
-                    exp_mr = (
-                        128 if (cc >= 120 and block_size == 256 and sched.block_m <= 64) else None
-                    )
+                    exp_mr = 128 if (cc >= 120 and block_size == 256) else None
                     assert sched.maxnreg == exp_mr
-
-        for rows in (129, 192, 256):
-            for out_features, in_features in ((4096, 4096), (4096, 14336), (14336, 4096)):
-                sched = nvidia_policy.select_gluon_w8a8_schedule(
-                    accel,
-                    170,
-                    rows,
-                    out_features=out_features,
-                    in_features=in_features,
-                    block_size=256,
-                )
-                _assert_gluon_w8a8_contract(sched, rows, out_features, 256)
 
         for rows, out_f, in_f, bs, stream_bytes in (
             (8, 4096, 4096, 256, None),
             (257, 4096, 4096, 256, None),
-            (129, 14336, 4096, 64, None),
-            (129, 14336, 4096, 128, None),
+            (257, 14336, 4096, 64, None),
+            (257, 14336, 4096, 128, None),
             (16, 4096, 4608, 192, None),
             (16, 4096, 4480, 320, None),
             (16, 4096, 4096, 32, None),
@@ -1471,8 +1457,8 @@ def test_trellis_rdna4_gluon_w8a8_splitk_and_highcta_compile_without_spills(
         pytest.param(GPUTarget("cuda", 120, 32), 8, 256, id="sm120-m8"),
         pytest.param(GPUTarget("cuda", 120, 32), 257, 256, id="sm120-m257"),
         pytest.param(GPUTarget("cuda", 120, 32), 16, 32, id="sm120-bs32"),
-        pytest.param(GPUTarget("cuda", 120, 32), 129, 64, id="sm120-m129-bs64"),
-        pytest.param(GPUTarget("cuda", 120, 32), 129, 128, id="sm120-m129-bs128"),
+        pytest.param(GPUTarget("cuda", 120, 32), 257, 64, id="sm120-m257-bs64"),
+        pytest.param(GPUTarget("cuda", 120, 32), 257, 128, id="sm120-m257-bs128"),
     ],
 )
 def test_trellis_gluon_w8a8_excludes_ineligible_configs(
@@ -1528,6 +1514,14 @@ def test_trellis_gluon_w8a8_excludes_ineligible_configs(
         pytest.param(
             (120, 128, 14336, 4096, 128, torch.float16, None, False),
             id="sm120-m128-bs128-unsplit",
+        ),
+        pytest.param(
+            (120, 256, 14336, 4096, 64, torch.bfloat16, None, False),
+            id="sm120-m256-bs64-unsplit",
+        ),
+        pytest.param(
+            (120, 256, 14336, 4096, 128, torch.float16, None, False),
+            id="sm120-m256-bs128-unsplit",
         ),
         pytest.param(
             (120, 256, 14336, 4096, 256, torch.float16, None, False),
@@ -2695,6 +2689,8 @@ def test_gpu_rdna4_gluon_w8a8_edge_cases_match_int8(
         (64, 129, 512, 128, 72, False, torch.bfloat16, False),
         (65, 14336, 4096, 256, 144, False, torch.bfloat16, False),
         (128, 14336, 4096, 128, 96, False, torch.float16, False),
+        (192, 4096, 4096, 64, 40, False, torch.bfloat16, False),
+        (192, 4096, 4096, 128, 96, False, torch.bfloat16, False),
         (192, 4096, 4096, 256, 144, False, torch.bfloat16, False),
         (256, 2048, 4096, 256, 192, False, torch.float16, True),
         # Split-K: blocks_per_row=17 w/ split_k=8 tests empty tails; M=64/96/128 exercise Split-K.
@@ -2722,6 +2718,8 @@ def test_gpu_rdna4_gluon_w8a8_edge_cases_match_int8(
         "m64-oddn-bs128-bf16",
         "m65-14336x4096-bs256",
         "m128-14336x4096-bs128-w2",
+        "m192-4096x4096-bs64-multi-mtile",
+        "m192-4096x4096-bs128-multi-mtile",
         "m192-4096x4096-bs256-multi-mtile",
         "m256-bs256-w2-multi-mtile-splitk",
         "m16-1024x4352-splitk-empty-tails",
@@ -2832,16 +2830,16 @@ def test_gpu_sm120_gluon_w8a8_launches_and_matches_int8(
         (16, 128, 512, 32, 16, None, False),
         (257, 2048, 8448, 256, 256, 144, False),
         (257, 2048, 8448, 256, 256, None, True),
-        (129, 4096, 4096, 64, 64, 40, False),
-        (129, 4096, 4096, 128, 64, 96, False),
+        (257, 4096, 4096, 64, 64, 40, False),
+        (257, 4096, 4096, 128, 64, 96, False),
     ],
     ids=[
         "m16-bs32-variable",
         "m16-bs32",
         "m257-over-max",
         "m257-over-max-variable",
-        "m129-bs64",
-        "m129-bs128",
+        "m257-bs64",
+        "m257-bs128",
     ],
 )
 def test_gpu_sm120_gluon_w8a8_ineligible_fallbacks(
