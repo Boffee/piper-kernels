@@ -523,6 +523,8 @@ def _select_trellis_decode_kernel(sched: _trellis_nvidia.policy.TrellisKVDecodeS
         pytest.param(128, 8, 6, 6, False, False, False, id="m0_d128_k6_dense"),
         pytest.param(128, 8, 2, 2, True, False, False, id="m0_d128_k2_sparse"),
         pytest.param(128, 32, 4, 4, False, False, False, id="m1_d128_bm64_k4"),
+        pytest.param(128, 64, 5, 5, False, False, True, id="m1_d128_bm64_k5_win"),
+        pytest.param(128, 64, 6, 6, False, False, True, id="m1_d128_bm64_k6_win"),
         pytest.param(128, 128, 4, 4, False, False, True, id="m1_d128_bm128_k4_win"),
         pytest.param(128, 128, 5, 3, False, False, True, id="m1_d128_bm128_k5v3_win"),
         pytest.param(128, 128, 6, 6, False, False, False, id="m1_d128_bm128_k6"),
@@ -909,7 +911,14 @@ def test_trellis_kv_nvidia_sparse_union_hash_sm86_sm121_zero_spills(architecture
         assert spills_h == 0
 
     attrs = {(idx,): [["tt.divisibility", 16]] for idx in range(18)}
-    for head_dim, m_real, bpw in ((128, 64, 4), (128, 128, 6), (256, 64, 4), (256, 128, 6)):
+    for head_dim, m_real, bpw in (
+        (128, 64, 4),
+        (128, 64, 6),
+        (128, 128, 6),
+        (256, 64, 4),
+        (256, 64, 6),
+        (256, 128, 6),
+    ):
         sched = _trellis_nvidia.policy.select_decode_schedule(
             acc_target, head_dim=head_dim, m_real=m_real
         )

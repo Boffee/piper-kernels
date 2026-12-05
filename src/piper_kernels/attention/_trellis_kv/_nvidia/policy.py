@@ -179,8 +179,9 @@ def select_decode_schedule(
                 tail_num_stages=tail_stg,
                 warp_specialized=target.is_sm12x,
             )
-        # MODE 1 D=128 bm=64: 4 warps, 64 tok/tile, 32 KB SMEM -> 2 resident CTAs/SM.
-        # Pin maxnreg=255 so ptxas stays in the 2-CTA/SM tier without spilling on SM80/SM120.
+        # MODE 1 D=128 bm=64: 4 consumer warps, 64 tok/tile -> 2 resident CTAs/SM.
+        # - SM12x: +4 producer warps (8w/CTA, 36 KB 2-stage ring, maxnreg=128 -> 2 CTAs/SM).
+        # - SM8x:  4 warps, 32 KB SMEM, maxnreg=255 -> 2 CTAs/SM.
         return TrellisKVDecodeSchedule(
             mode=1,
             block_m=64,
@@ -192,7 +193,8 @@ def select_decode_schedule(
             tail_block_n=tail_bn,
             tail_num_warps=tail_nw,
             tail_num_stages=tail_stg,
-            maxnreg=255,
+            maxnreg=128 if target.is_sm12x else 255,
+            warp_specialized=target.is_sm12x,
         )
     # MODE 1 bm=128 (D=128 & D=256): 8 consumer warps, 64 tok/tile -> 1 resident CTA/SM.
     # SM12x adds 4 producer warps (12 warps total; 3-stage ring D=128, 2-stage hybrid-Q D=256).
@@ -242,8 +244,6 @@ def select_sparse_union_schedule(
     per_query: bool,
 ) -> tuple[int, int, int] | None:
     """Return ``(group_q, block_m, max_union_ratio)`` for NVIDIA MODE 1 sparse union/windowing."""
-    # Shared policy signature across NVIDIA/AMD backends; NVIDIA D=128 and D=256 share tiers.
-    _ = head_dim
     is_sm80 = target.is_cuda_capability(8, 0)
     max_pad = 4096 if is_sm80 else 8192
     min_seq_q = 16 if per_query else 2
@@ -252,17 +252,22 @@ def select_sparse_union_schedule(
     if seq_q < min_seq_q or gqa < 1 or gqa > 16 or max_blocks < 1 or max_blocks > max_blk_limit:
         return None
     if per_query:
-        # Per-query sparse prefill uses BLOCK_M=64 (2 CTAs/SM at D=128, tighter per-group unions).
-        # For max_blocks <= 2560, the SMEM hash-table builder lifts the 8192-item bitonic cap
-        # and supports up to 32 queries per group (MASK_WORDS=4) for low-GQA models.
+        # Per-query sparse prefill uses BLOCK_M=64 (2 CTAs/SM at D=128, tighter per-group unions),
+        # except high-GQA D=256 (gqa >= 8, max_blocks <= 1024 on SM86+) where non-Split-D
+        # BLOCK_M=128 packs 8-16 queries/group (MASK_WORDS=2) for higher arithmetic intensity.
         # Rare >2560-block routes fall back to the 4-bit Triton bitonic union (G_Q <= 16).
         if max_blocks <= max_hash_blks:
-            group_q = min(32, 64 // gqa, seq_q)
+            use_d256_bm128 = (
+                (head_dim == 256) and (gqa >= 8) and (max_blocks <= 1024) and (not is_sm80)
+            )
+            target_bm = 128 if use_d256_bm128 else 64
+            group_q = min(16 if use_d256_bm128 else 32, target_bm // gqa, seq_q)
+            block_m = 128 if (use_d256_bm128 and (group_q * gqa > 64)) else 64
             ratio_cap = NVIDIA_SPARSE_UNION_HASH_MAX_UCAP_64K // max_blocks
             max_ratio = min(group_q, max(2, min(group_q // 2, 5)), ratio_cap)
-        else:
-            group_q = min(16, 64 // gqa, seq_q, max_pad // max_blocks)
-            max_ratio = min(group_q, max(2, group_q // 2))
+            return None if group_q < 2 else (group_q, block_m, max_ratio)
+        group_q = min(16, 64 // gqa, seq_q, max_pad // max_blocks)
+        max_ratio = min(group_q, max(2, group_q // 2))
         return None if group_q < 2 else (group_q, 64, max_ratio)
     # 1-D shared sparse routes have zero union inflation; pack up to BLOCK_M=128 (G_Q <= 32).
     target_bm = 64 if is_sm80 else (128 if seq_q >= 128 else 64)
