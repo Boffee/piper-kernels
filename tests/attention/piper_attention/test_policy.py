@@ -357,10 +357,13 @@ def test_trellis_kv_nvidia_encoder_schedule_invariants(target: AcceleratorTarget
     sched = _trellis_kv_policy.select_encoder_schedule(target, bpw=bpw)
     cap = 1 << (11 - bpw)
     assert sched.threads % 32 == 0
-    assert 32 <= sched.threads <= 256
-    assert sched.threads * sched.states_per_thread == cap
-    assert sched.use_shfl is (bpw == 6)
-    assert sched.l2_budget_mb >= 4
+    assert 64 <= sched.threads <= 128
+    assert sched.grp_threads % 32 == 0
+    assert sched.grp_threads * sched.states_per_thread == cap
+    assert sched.groups_per_cta >= 1
+    assert (sched.groups_per_cta == 1) or (sched.grp_threads == 32)
+    assert sched.target_ctas_per_sm >= 4
+    assert sched.l2_budget_mb >= 64
     # Higher-L2 NVIDIA families never receive a smaller Viterbi scratch budget.
     sm86_mb = _trellis_kv_policy.select_encoder_schedule(
         AcceleratorTarget("cuda", "sm86"), bpw=bpw
@@ -368,7 +371,7 @@ def test_trellis_kv_nvidia_encoder_schedule_invariants(target: AcceleratorTarget
     sm80_mb = _trellis_kv_policy.select_encoder_schedule(_SM80, bpw=bpw).l2_budget_mb
     sm89_mb = _trellis_kv_policy.select_encoder_schedule(_SM89, bpw=bpw).l2_budget_mb
     sm120_mb = _trellis_kv_policy.select_encoder_schedule(_SM120, bpw=bpw).l2_budget_mb
-    assert 4 <= sm86_mb <= sm80_mb <= sm89_mb <= sm120_mb
+    assert 64 <= sm86_mb <= sm80_mb <= sm89_mb <= sm120_mb
 
 
 @pytest.mark.parametrize("target", [_SM80, _SM89, _SM120, _SM121])

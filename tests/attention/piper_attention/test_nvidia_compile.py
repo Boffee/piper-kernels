@@ -441,7 +441,7 @@ _TRELLIS_KV_DECODE_SIG: dict[str, str] = {
 @pytest.mark.parametrize("architecture", _TRELLIS_KV_NVIDIA_ARCHS)
 @pytest.mark.parametrize(
     ("head_dim", "bpw"),
-    [(128, 2), (128, 4), (256, 5), (256, 6)],
+    [(128, 2), (128, 3), (128, 4), (128, 5), (128, 6), (256, 2), (256, 4), (256, 6)],
 )
 def test_trellis_kv_nvidia_viterbi_encoder_zero_spills(
     architecture: int,
@@ -456,24 +456,40 @@ def test_trellis_kv_nvidia_viterbi_encoder_zero_spills(
     signature = {
         "w_pairs_u64_ptr": "*u64",
         "q0_h2_ptr": "*u32",
-        "bp_ptr": "*u16" if bpw == 2 else "*u32",
-        "end_j_ptr": "*u16",
-        "cta_offset": "i32",
+        "bp_u32_ptr": "*u32",
+        "x_rot_t_ptr": "*fp16",
+        "x_rms_ptr": "*fp32",
+        "page_ids_ptr": "*i32",
+        "bs_out_ptr": "*u32",
+        "seed_out_ptr": "*u16",
+        "scale_out_ptr": "*fp32",
+        "bs_s0": "i64",
+        "sd_s0": "i64",
+        "sc_s0": "i64",
+        "num_groups": "i64",
+        "grid_slots": "i64",
+        "num_pool_pages": "i32",
+        "kv_heads": "i32",
     }
-    attrs = {(idx,): [["tt.divisibility", 16]] for idx in range(4)}
+    attrs = {(idx,): [["tt.divisibility", 16]] for idx in range(9)}
     constants = {
+        "PAGE_TOK": 64,
         "T": head_dim,
         "L": 11,
         "K": bpw,
         "CAP": cap,
         "NA": 1 << bpw,
-        "THREADS": sched.threads,
+        "WPB": (bpw * head_dim) // 32,
+        "INV_SCALE": 256.0 / (147.800537109375 * 63),
+        "IS_VALUE": True,
+        "GROUPS_PER_CTA": sched.groups_per_cta,
+        "GRP_THREADS": sched.grp_threads,
         "STATES_PER_TH": sched.states_per_thread,
-        "USE_SHFL": sched.use_shfl,
+        "DOUBLE_BUF": sched.double_buf,
     }
     compiled, spills = compile_with_spill_stores(
         GluonASTSource(
-            _trellis_nvidia.encoder._v1_viterbi_fwd_nvidia_kernel,
+            _trellis_nvidia.encoder._v1_viterbi_encode_paged_nvidia_kernel,
             signature,
             constexprs=constants,
             attrs=attrs,
@@ -485,6 +501,10 @@ def test_trellis_kv_nvidia_viterbi_encoder_zero_spills(
     assert spills == 0
     assert "fma.rn.f16x2" in compiled.asm["ptx"]
     assert "set.lt.u32.f16x2" in compiled.asm["ptx"]
+    assert "redux.sync.min.u32" in compiled.asm["ptx"]
+    assert "dp4a.s32.u32" in compiled.asm["ptx"]
+    expected_stg = "st.global.v2.u32" if bpw in (2, 6) else "st.global.v4.u32"
+    assert expected_stg in compiled.asm["ptx"]
 
 
 def _select_trellis_decode_kernel(sched: _trellis_nvidia.policy.TrellisKVDecodeSchedule):
@@ -687,50 +707,6 @@ def test_trellis_kv_nvidia_helper_kernels_zero_spills(architecture: int, head_di
         )
         assert compiled.asm["cubin"]
         assert spills == 0
-
-    # Traceback scatter with NVIDIA PTX dp4a Fix8+Rnd path.
-    tb_sig = {
-        "x_rot_t_ptr": "*fp16",
-        "x_rms_ptr": "*fp32",
-        "bp_ptr": "*u32",
-        "end_j_ptr": "*u16",
-        "page_ids_ptr": "*i32",
-        "bs_out_ptr": "*u32",
-        "seed_out_ptr": "*u16",
-        "scale_out_ptr": "*fp32",
-        "bs_s0": "i64",
-        "sd_s0": "i64",
-        "sc_s0": "i64",
-        "grp_offset": "i64",
-        "cur_ctas": "i64",
-        "total_tokens": "i64",
-        "num_pool_pages": "i32",
-        "kv_heads": "i32",
-    }
-    tb_attrs = {(idx,): [["tt.divisibility", 16]] for idx in range(8)}
-    compiled, spills = compile_with_spill_stores(
-        ASTSource(
-            _trellis_triton._v1_traceback_scatter_paged_kernel,
-            tb_sig,
-            constexprs={
-                "PAGE_TOK": 64,
-                "T": head_dim,
-                "L": 11,
-                "K": 4,
-                "CAP": 128,
-                "WPB": (4 * head_dim) // 32,
-                "INV_SCALE": 256.0 / (147.800537109375 * 63),
-                "IS_VALUE": True,
-                "IS_NVIDIA": True,
-            },
-            attrs=tb_attrs,
-        ),
-        target=target,
-        options={"num_warps": 2},
-    )
-    assert compiled.asm["cubin"]
-    assert spills == 0
-    assert "dp4a.s32.u32" in compiled.asm["ptx"]
 
 
 _TRELLIS_KV_UNION_SIG: dict[str, str] = {

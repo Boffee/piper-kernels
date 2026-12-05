@@ -29,14 +29,19 @@ NVIDIA_SPARSE_UNION_HASH_WARPS = 16
 
 @dataclass(frozen=True, slots=True)
 class TrellisKVEncoderSchedule:
-    """Resolved NVIDIA SM80+ launch schedule for V=1 L=11 Viterbi KV encoding."""
+    """Resolved NVIDIA SM80+ launch schedule for fused V=1 L=11 Viterbi + traceback encoding."""
 
-    threads: int
+    groups_per_cta: int
+    grp_threads: int
     states_per_thread: int
-    use_shfl: bool
+    double_buf: bool
+    target_ctas_per_sm: int
     l2_budget_mb: int
     rht_num_warps: int = 4
-    traceback_num_warps: int = 2
+
+    @property
+    def threads(self) -> int:
+        return self.groups_per_cta * self.grp_threads
 
 
 @dataclass(frozen=True, slots=True)
@@ -63,26 +68,48 @@ def supports_target(target: AcceleratorTarget) -> bool:
 
 
 def _encoder_l2_budget_mb(target: AcceleratorTarget) -> int:
-    """Choose backpointer L2-slice budget (MiB) by NVIDIA architecture family."""
+    """Choose persistent backpointer scratch cap (MiB) by NVIDIA architecture family."""
     if target.is_sm12x:
-        return 64
+        return 256
     if target.is_cuda_capability(8, 9):
-        return 32
+        return 192
     if target.is_cuda_capability(8, 0):
-        return 24
+        return 192
     # SM86 (e.g., RTX 3090, 6 MiB L2) and conservative fallback for other SM8x parts.
-    return 4
+    return 64
+
+
+# Per-bitrate fused encoder geometry: (groups_per_cta, grp_threads, states_per_thread,
+# double_buf, target_ctas_per_sm).
+# - K=4..6 pack 4 independent 1-warp groups/CTA sharing one 8 KB codebook (zero CTA barriers,
+#   zero idle sibling warps in fused traceback, 10-16 KB SMEM/CTA).
+# - K=2..3 use 1 group/CTA (4w/2w) with 4 adjacent states/thread (4x LDS.128 reuse, vectorized
+#   STG.64/STG.128 BP stores, parallel-warp traceback across all warps in the group).
+_NVIDIA_ENCODER_GEOMETRY: dict[int, tuple[int, int, int, bool, int]] = {
+    2: (1, 128, 4, True, 4),
+    3: (1, 64, 4, False, 6),
+    4: (4, 32, 4, False, 5),
+    5: (4, 32, 2, False, 6),
+    6: (4, 32, 1, False, 8),
+}
 
 
 def select_encoder_schedule(target: AcceleratorTarget, *, bpw: int) -> TrellisKVEncoderSchedule:
-    """Resolve NVIDIA SM80+ Viterbi encoder geometry and L2 backpointer budget."""
-    m_bits = TRELLIS_KV_STATE_BITS - bpw
-    cap = 1 << m_bits
-    threads = min(max(32, cap), 256)
+    """Resolve NVIDIA SM80+ fused Viterbi + traceback encoder geometry and scratch budget."""
+    cap = 1 << (TRELLIS_KV_STATE_BITS - bpw)
+    groups_per_cta, grp_threads, states_per_thread, double_buf, target_ctas_per_sm = (
+        _NVIDIA_ENCODER_GEOMETRY[bpw]
+    )
+    if grp_threads * states_per_thread != cap:
+        raise AssertionError(
+            f"Encoder geometry mismatch for bpw={bpw}: {grp_threads} * {states_per_thread} != {cap}"
+        )
     return TrellisKVEncoderSchedule(
-        threads=threads,
-        states_per_thread=cap // threads,
-        use_shfl=(m_bits < bpw) and (cap == 32),
+        groups_per_cta=groups_per_cta,
+        grp_threads=grp_threads,
+        states_per_thread=states_per_thread,
+        double_buf=double_buf,
+        target_ctas_per_sm=target_ctas_per_sm,
         l2_budget_mb=_encoder_l2_budget_mb(target),
     )
 

@@ -523,7 +523,6 @@ def plan_encoder_rdna4(_device: torch.device, bpw: int) -> EncoderPlan:
         l2_budget_mb=24,
         rht_num_warps=4,
         traceback_num_warps=2,
-        is_nvidia=False,
         viterbi_kernel=_v1_viterbi_fwd_rdna4_kernel,
         viterbi_kwargs={
             "THREADS": threads,

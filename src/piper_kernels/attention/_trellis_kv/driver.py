@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 import torch
@@ -64,10 +64,10 @@ class EncoderPlan:
 
     l2_budget_mb: int
     rht_num_warps: int
-    traceback_num_warps: int
-    is_nvidia: bool
-    viterbi_kernel: Any
-    viterbi_kwargs: dict[str, object]
+    traceback_num_warps: int = 2
+    viterbi_kernel: Any = None
+    viterbi_kwargs: dict[str, object] = field(default_factory=dict)
+    run_fused: Callable[..., None] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -180,19 +180,12 @@ def _encode_side(
     num_ctas = total_tokens // 8
     num_grps64 = (total_tokens + 63) // 64
     scale_mult = scale_mult_for_bpw(bpw)
-    slice_ctas = compute_viterbi_slice_ctas(
-        num_ctas, head_dim, cap, bpw, l2_budget_mb=plan.l2_budget_mb
-    )
-    bp_dtype = torch.uint16 if bpw == 2 else torch.uint32
-    bp_words = 2 if bpw > 4 else 1
     q0_h2 = get_v1_l11_codebook_h2(dev)
 
     x_rot_t = torch.empty((num_grps64, head_dim, 64), dtype=torch.float16, device=dev)
     x_rms = torch.zeros((total_tokens,), dtype=torch.float32, device=dev)
     w_pairs = torch.zeros((num_ctas, head_dim + 1, 4), dtype=torch.uint32, device=dev)
     w_pairs_u64 = w_pairs.view(torch.uint64)
-    end_j = torch.empty((total_tokens,), dtype=torch.uint16, device=dev)
-    bp = torch.empty((slice_ctas, head_dim, cap * bp_words), dtype=bp_dtype, device=dev)
 
     bs_s0 = _stride_if(bitstreams, 0, num_pool_pages > 1)
     sd_s0 = _stride_if(seeds, 0, num_pool_pages > 1)
@@ -216,6 +209,35 @@ def _encode_side(
             SCALE_MULT=scale_mult,
             num_warps=plan.rht_num_warps,
         )
+        if plan.run_fused is not None:
+            plan.run_fused(
+                w_pairs_u64=w_pairs_u64,
+                q0_h2=q0_h2,
+                x_rot_t=x_rot_t,
+                x_rms=x_rms,
+                page_ids=page_ids,
+                bitstreams=bitstreams,
+                seeds=seeds,
+                scales=scales,
+                bs_s0=bs_s0,
+                sd_s0=sd_s0,
+                sc_s0=sc_s0,
+                num_groups=num_ctas,
+                num_pool_pages=num_pool_pages,
+                kv_heads=kv_heads,
+                page_tokens=page_tokens,
+                head_dim=head_dim,
+                is_value=is_value,
+            )
+            return
+
+        slice_ctas = compute_viterbi_slice_ctas(
+            num_ctas, head_dim, cap, bpw, l2_budget_mb=plan.l2_budget_mb
+        )
+        bp_dtype = torch.uint16 if bpw == 2 else torch.uint32
+        bp_words = 2 if bpw > 4 else 1
+        end_j = torch.empty((total_tokens,), dtype=torch.uint16, device=dev)
+        bp = torch.empty((slice_ctas, head_dim, cap * bp_words), dtype=bp_dtype, device=dev)
         for cta0 in range(0, num_ctas, slice_ctas):
             cur_ctas = min(slice_ctas, num_ctas - cta0)
             cur_grps = (cur_ctas + 7) // 8
@@ -257,7 +279,6 @@ def _encode_side(
                 WPB=wpb,
                 INV_SCALE=TRELLIS_KV_INV_CODE_SCALE,
                 IS_VALUE=is_value,
-                IS_NVIDIA=plan.is_nvidia,
                 num_warps=plan.traceback_num_warps,
             )
 
