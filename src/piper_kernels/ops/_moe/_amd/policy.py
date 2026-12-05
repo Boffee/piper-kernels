@@ -72,8 +72,7 @@ class Rdna4MoeGluonW8A8Schedule:
     warps_m: int
     num_warps: int
     block_k: int = 64
-    b_threads_m: int = 2
-    decode_pos: int = 0
+    num_stages: int = 1
     evict_b: bool = False
 
 
@@ -337,36 +336,27 @@ def resolve_trellis_gluon_w8a8_schedule(
     )
     div128 = block_size % 128 == 0
     if tier == 16:
-        cfg = (
-            (16, 32, 1, 4, block_size, 1, 0)
-            if block_size in (128, 256)
-            else (16, 64, 1, 4, 64, 2, 0)
-        )
+        cfg = (16, 32, 1, 4, 128, 2) if div128 else (16, 64, 1, 4, 64, 2)
     elif tier == 32:
-        cfg = (
-            (32, 32, 2, 4, 256, 1, 0)
-            if block_size == 256
-            else ((32, 64, 2, 8, 128, 2, 0) if block_size == 128 else (32, 64, 2, 4, 64, 2, 0))
-        )
+        cfg = (32, 32, 2, 4, 128, 2) if div128 else (32, 64, 2, 4, 64, 2)
     elif tier == 64:
-        cfg = (64, 64, 4, 8, 128 if div128 else 64, 2, 0)
+        cfg = (64, 64, 4, 8, 128 if div128 else 64, 2)
     elif tier == 128:
-        cfg = (128, 64, 4, 8, 128 if div128 else 64, 2, 0 if div128 else 1)
+        cfg = (128, 64, 4, 8, 128, 1) if div128 else (128, 64, 4, 8, 64, 2)
     elif tier == 256:
-        cfg = (256, 64, 4, 8, 64, 2, 1)
+        cfg = (256, 64, 8, 16, 128, 1) if div128 else (256, 64, 4, 8, 64, 1)
     elif tier == 512:
-        cfg = (512, 128, 16, 32, 64, 2, 1)
+        cfg = (512, 128, 16, 32, 64, 1)
     else:
         return None
-    block_m, block_n, warps_m, num_warps, block_k, b_threads_m, decode_pos = cfg
+    block_m, block_n, warps_m, num_warps, block_k, num_stages = cfg
     return Rdna4MoeGluonW8A8Schedule(
         block_m=block_m,
         block_n=block_n,
         warps_m=warps_m,
         num_warps=num_warps,
         block_k=block_k,
-        b_threads_m=b_threads_m,
-        decode_pos=decode_pos,
+        num_stages=num_stages,
         evict_b=True,
     )
 
