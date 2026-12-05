@@ -89,7 +89,7 @@ _PRIMARY_ISA_TARGETS = [
 _SECONDARY_ISA_TARGETS = [
     pytest.param(GPUTarget("cuda", 86, 32), id="cuda-86"),
     pytest.param(GPUTarget("cuda", 89, 32), id="cuda-89"),
-    pytest.param(GPUTarget("cuda", 90, 32), id="cuda-90"),
+    pytest.param(GPUTarget("cuda", 121, 32), id="cuda-121"),
     _hip_target_param("gfx1200", 32),
 ]
 
@@ -1390,7 +1390,7 @@ def test_trellis_gluon_w8a8_excludes_ineligible_configs(
             (120, 256, 14336, 4096, 256, torch.float16, None, False),
             id="sm120-m256-bs256-unsplit",
         ),
-        # SM80/SM86/SM89/SM90/SM121 canaries covering Split-K and unsplit codegen.
+        # SM80/SM86/SM89/SM121 canaries covering Split-K and unsplit codegen.
         pytest.param(
             (80, 64, 5120, 14336, 256, torch.bfloat16, torch.bfloat16, True),
             id="sm80-m64-bs256-splitk-canary",
@@ -1406,14 +1406,6 @@ def test_trellis_gluon_w8a8_excludes_ineligible_configs(
         pytest.param(
             (89, 128, 14336, 4096, 128, torch.bfloat16, None, False),
             id="sm89-m128-bs128-unsplit-canary",
-        ),
-        pytest.param(
-            (90, 64, 5120, 14336, 256, torch.bfloat16, torch.bfloat16, True),
-            id="sm90-m64-bs256-splitk-canary",
-        ),
-        pytest.param(
-            (90, 256, 14336, 4096, 256, torch.float16, None, False),
-            id="sm90-m256-bs256-unsplit-canary",
         ),
         pytest.param(
             (121, 64, 5120, 14336, 256, torch.bfloat16, torch.bfloat16, True),
@@ -1515,7 +1507,7 @@ def test_trellis_sm12x_gluon_w8a8_compiles_without_spills(
             (120, 8, 77, 512, 256, torch.bfloat16, torch.bfloat16, False),
             id="sm120-m8-bs256-oddn-bf16",
         ),
-        # SM80/SM86/SM89/SM90/SM121 canaries covering zero-spill unsplit and Split-K GEMV.
+        # SM80/SM86/SM89/SM121 canaries covering zero-spill unsplit and Split-K GEMV.
         pytest.param(
             (80, 1, 4096, 4096, 256, torch.bfloat16, torch.bfloat16, True),
             id="sm80-m1-bs256-splitk-canary",
@@ -1527,10 +1519,6 @@ def test_trellis_sm12x_gluon_w8a8_compiles_without_spills(
         pytest.param(
             (89, 8, 4096, 4096, 128, torch.bfloat16, torch.bfloat16, True),
             id="sm89-m8-bs128-splitk-canary",
-        ),
-        pytest.param(
-            (90, 4, 4096, 4096, 256, torch.float16, torch.float32, True),
-            id="sm90-m4-bs256-splitk-canary",
         ),
         pytest.param(
             (121, 1, 4096, 4096, 256, torch.bfloat16, torch.bfloat16, True),

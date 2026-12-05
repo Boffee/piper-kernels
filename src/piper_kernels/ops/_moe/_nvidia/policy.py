@@ -76,7 +76,7 @@ def select_trellis_w8a8_gemv_schedule(
     is_consumer_sm8x = target.is_cuda_capability(8) and not target.is_cuda_capability(8, 0)
     if not batched:
         block_m = 1
-        # Consumer SM8x (SM86/SM87/SM89) caps at 16 CTAs/SM (vs 32 on SM80/SM90 and 24 on SM12x);
+        # Consumer SM8x (SM86/SM87/SM89) caps at 16 CTAs/SM (vs 32 on SM80 and 24 on SM12x);
         # 2 warps/CTA doubles warp occupancy (32 vs 16 warps/SM) and eliminates ptxas spills.
         num_warps = 2 if is_consumer_sm8x else 1
         rows_per_warp = 4
@@ -87,7 +87,7 @@ def select_trellis_w8a8_gemv_schedule(
             else TRELLIS_GEMV_BATCH_BLOCK_M
         )
         # Single-warp sparse bs=256 CTAs unlock the zero-SMEM 2-stage whole-block pipeline
-        # (wpb <= 32) on SM80/SM90/SM12x while keeping dense bm=4 at 4 warps.
+        # (wpb <= 32) on SM80/SM12x while keeping dense bm=4 at 4 warps.
         use_single_warp_batched = (
             not is_consumer_sm8x and block_size == 256 and block_m == TRELLIS_GEMV_SPARSE_BLOCK_M
         )

@@ -4661,7 +4661,6 @@ def test_offline_nvidia_sm12x_trellis_w8a8_fast_paths_and_exclusions() -> None:
     sm80 = GPUTarget("cuda", 80, 32)
     sm86 = GPUTarget("cuda", 86, 32)
     sm89 = GPUTarget("cuda", 89, 32)
-    sm90 = GPUTarget("cuda", 90, 32)
     sm120 = GPUTarget("cuda", 120, 32)
     sm121 = GPUTarget("cuda", 121, 32)
     amd_keys = {"trellis_int8_gemv_up", "trellis_int8_gemv_down"}
@@ -4674,7 +4673,6 @@ def test_offline_nvidia_sm12x_trellis_w8a8_fast_paths_and_exclusions() -> None:
         (sm80, 1, 256, 512, 512, 2, torch.bfloat16),
         (sm86, 8, 256, 512, 512, 1, torch.bfloat16),
         (sm89, 1, 128, 256, 256, 1, torch.float16),
-        (sm90, 1, 256, 512, 512, 2, torch.bfloat16),
         (sm120, 1, 64, 256, 256, 2, torch.bfloat16),
         (sm120, 4, 128, 256, 256, 1, torch.float16),
         (sm120, 1, 128, 256, 256, 2, torch.float32),
@@ -4711,8 +4709,6 @@ def test_offline_nvidia_sm12x_trellis_w8a8_fast_paths_and_exclusions() -> None:
         (sm80, 512, 256, 512, 512, torch.bfloat16),
         (sm86, 128, 128, 256, 256, torch.float16),
         (sm89, 512, 256, 512, 512, torch.bfloat16),
-        (sm90, 32, 64, 256, 256, torch.bfloat16),
-        (sm90, 512, 256, 512, 512, torch.bfloat16),
         (sm120, 32, 64, 256, 256, torch.bfloat16),
         (sm120, 128, 128, 256, 256, torch.float16),
         (sm120, 256, 128, 256, 256, torch.float32),
@@ -8446,14 +8442,13 @@ def test_nvidia_batched_sparse_variable_trellis_schedule_and_offline_zero_spills
         (80, 1, None),
         (86, 4, None),
         (89, 4, None),
-        (90, 1, None),
         (120, 1, 96),
         (121, 1, 96),
     ):
         gt = GPUTarget("cuda", arch, 32)
         target = from_compiler(gt)
         # Sparse batched (num_pairs < expected_slots -> block_m=2) variable bs=256 unlocks
-        # single-warp whole-block pipelining on SM80/SM90/SM12x (4 warps on consumer SM8x).
+        # single-warp whole-block pipelining on SM80/SM12x (4 warps on consumer SM8x).
         sparse_var = select_sched(
             target,
             batched=True,

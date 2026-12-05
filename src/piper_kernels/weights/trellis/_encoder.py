@@ -264,7 +264,6 @@ def _search_and_refit_blocks(
     num_steps = layout.num_steps
     num_blocks = w_flat.shape[0]
     step_bits = layout.step_bits
-    viterbi_widths = (step_bits,) * num_steps
     w_norm_h = (
         ((w_flat / p2_flat[:, None]).clamp(-256.0, 256.0) * FP16_SCALE)
         .to(torch.float16)
@@ -278,7 +277,7 @@ def _search_and_refit_blocks(
     num_cands = cand_codes.shape[1]
     costs_coarse = run_viterbi(
         coarse_bits,
-        viterbi_widths,
+        step_bits,
         w_rev_h.repeat(num_cands, 1, 1),
         cand_codes.T.reshape(-1).contiguous(),
         cost_only=True,
@@ -289,15 +288,14 @@ def _search_and_refit_blocks(
     #    constrained L=18 V=2 walk, and fused fixed-point refit.
     half = num_steps // 2
     span = min(half, max(12, min(_OVERLAP_WINDOW, 144 // step_bits)))
-    ov_widths = (step_bits,) * (2 * span)
     ov_w_h = w_rev_h.roll(half, 1)[:, half - span : half + span, :].contiguous()
     ov_states = run_viterbi(
-        STATE_BITS, ov_widths, ov_w_h, block_codes, cost_only=False, write_bp_from=span
+        STATE_BITS, step_bits, ov_w_h, block_codes, cost_only=False, write_bp_from=span
     )
     overlap = (ov_states[:, 0] >> step_bits).contiguous()
 
     v_states = run_viterbi(
-        STATE_BITS, viterbi_widths, w_rev_h, block_codes, overlap, cost_only=False, write_bp_from=0
+        STATE_BITS, step_bits, w_rev_h, block_codes, overlap, cost_only=False, write_bp_from=0
     )
     states = v_states.flip(1).contiguous()
 
