@@ -7,14 +7,14 @@ from dataclasses import dataclass
 import torch
 
 from piper_kernels._triton.targets import GFX120X_ARCHITECTURES, AcceleratorTarget
-from piper_kernels.weights.trellis._layout import VALID_BLOCK_SIZES, stored_bytes_bounds
+from piper_kernels.weights.trellis._layout import VALID_BLOCK_SIZES
 
 from .._schedule import (
-    BATCH_BLOCK_M,
     TRELLIS_GEMV_BATCH_BLOCK_M,
     Int8GemvPlan,
     Int8GemvSchedule,
     Int8PrefillSchedule,
+    MoeGemvPlan,
     cdiv,
 )
 
@@ -77,15 +77,6 @@ class Rdna4MoeGluonW8A8Schedule:
     evict_b: bool = False
 
 
-@dataclass(frozen=True, slots=True)
-class Rdna4MoeGluonPrefillPlan:
-    """Resolved RDNA4 Gluon W8A8 prefill schedules and shared bucket row height."""
-
-    bucket_block_m: int
-    up_schedule: Rdna4MoeGluonW8A8Schedule | None
-    down_schedule: Rdna4MoeGluonW8A8Schedule | None
-
-
 def select_int8_prefill_schedule(
     _target: AcceleratorTarget,
     *,
@@ -128,23 +119,7 @@ def select_int8_prefill_schedule(
     )
 
 
-@dataclass(frozen=True, slots=True)
-class Rdna4MoeInt8DecodePlan:
-    """Resolved paired RDNA4 Trellis INT8 ``v_dot4_i32_i8`` W8A8 MoE GEMV decode plan."""
-
-    batched: bool
-    up_schedule: Rdna4MoeInt8GemvSchedule
-    down_schedule: Rdna4MoeInt8GemvSchedule
-    use_fused_down: bool = False
-
-    @property
-    def bucket_block_m(self) -> int:
-        """Bucket tile row height shared by token bucketing and both GEMV projections."""
-        return (
-            max(self.up_schedule.block_m, self.down_schedule.block_m)
-            if self.batched
-            else BATCH_BLOCK_M
-        )
+type Rdna4MoeInt8DecodePlan = MoeGemvPlan[Rdna4MoeInt8GemvSchedule]
 
 
 def select_trellis_int8_gemv_schedule(
@@ -239,7 +214,7 @@ def select_trellis_int8_decode_plan(  # noqa: PLR0913 - pairs up/down decode eli
     )
     if up_sched is None or down_sched is None:
         return None
-    return Rdna4MoeInt8DecodePlan(
+    return MoeGemvPlan(
         batched=eff_batched,
         up_schedule=up_sched,
         down_schedule=down_sched,
@@ -324,7 +299,7 @@ def select_rdna4_int8_decode_plan(
     )
     if up_sched is None or dn_sched is None:
         return None
-    return Int8GemvPlan(
+    return MoeGemvPlan(
         batched=eff_batched,
         up_schedule=up_sched,
         down_schedule=dn_sched,
@@ -332,8 +307,34 @@ def select_rdna4_int8_decode_plan(
     )
 
 
-def _resolve_gluon_w8a8_tier(tier: int, block_size: int) -> Rdna4MoeGluonW8A8Schedule | None:
-    """Resolve RDNA4 Gluon W8A8 MoE tile, K-chunk, and cache policy for ``(tier, block_size)``."""
+def resolve_trellis_gluon_w8a8_schedule(
+    target: AcceleratorTarget,
+    *,
+    avg_m: int,
+    block_size: int,
+    bucket_block_m: int | None = None,
+) -> Rdna4MoeGluonW8A8Schedule | None:
+    """Resolve RDNA4 Gluon LDS W8A8 MoE tile schedule for ``(avg_m, block_size)``."""
+    if (
+        not target.is_hip_architecture(*GFX120X_ARCHITECTURES)
+        or avg_m > RDNA4_MOE_GLUON_W8A8_MAX_AVG_M
+    ):
+        return None
+    tier = (
+        bucket_block_m
+        if bucket_block_m is not None
+        else (
+            16
+            if avg_m <= 16
+            else (
+                32
+                if avg_m <= 32
+                else (
+                    64 if avg_m <= 64 else (128 if avg_m <= 128 else (256 if avg_m <= 256 else 512))
+                )
+            )
+        )
+    )
     div128 = block_size % 128 == 0
     if tier == 16:
         cfg = (
@@ -370,144 +371,6 @@ def _resolve_gluon_w8a8_tier(tier: int, block_size: int) -> Rdna4MoeGluonW8A8Sch
     )
 
 
-def select_trellis_gluon_w8a8_schedule(
-    target: AcceleratorTarget,
-    *,
-    chunk_rows: int,
-    top_k: int,
-    num_slots: int,
-    active_slots_hint: int,
-    out_features: int,
-    in_features: int,
-    block_size: int,
-    bucket_block_m: int | None = None,
-) -> Rdna4MoeGluonW8A8Schedule | None:
-    """Select the fused RDNA4 Gluon LDS W8A8 MoE WMMA schedule when eligible."""
-    num_pairs = chunk_rows * top_k
-    if (
-        not target.is_hip_architecture(*GFX120X_ARCHITECTURES)
-        or block_size not in (64, 128, 256)
-        or out_features <= 0
-        or in_features <= 0
-        or in_features % block_size != 0
-        or num_slots <= 0
-        or chunk_rows <= 0
-        or top_k <= 0
-        or num_pairs * in_features >= 2**31
-        or num_pairs * out_features >= 2**31
-    ):
-        return None
-    blocks_per_row = in_features // block_size
-    _, max_stored = stored_bytes_bounds(block_size)
-    if out_features * max_stored >= 2**31 or out_features * blocks_per_row * max_stored >= 2**33:
-        return None
-    eff_slots = min(num_slots, active_slots_hint) if active_slots_hint > 0 else num_slots
-    avg_m = cdiv(num_pairs, max(1, eff_slots))
-    if avg_m > RDNA4_MOE_GLUON_W8A8_MAX_AVG_M:
-        return None
-
-    if bucket_block_m is not None:
-        return _resolve_gluon_w8a8_tier(bucket_block_m, block_size)
-    tier = (
-        16
-        if avg_m <= 16
-        else (
-            32
-            if avg_m <= 32
-            else (64 if avg_m <= 64 else (128 if avg_m <= 128 else (256 if avg_m <= 256 else 512)))
-        )
-    )
-    return _resolve_gluon_w8a8_tier(tier, block_size)
-
-
-def select_trellis_gluon_prefill_pair(  # noqa: PLR0913 - pairs up/down prefill eligibility
-    target: AcceleratorTarget,
-    *,
-    chunk_rows: int,
-    top_k: int,
-    num_slots: int,
-    active_slots_hint: int,
-    fallback_block_m: int,
-    hidden_size: int,
-    intermediate_size: int,
-    gate_up_out: int,
-    up_block_size: int,
-    down_block_size: int,
-    up_eligible: bool = True,
-    down_eligible: bool = True,
-) -> Rdna4MoeGluonPrefillPlan:
-    """Resolve aligned RDNA4 Gluon W8A8 schedules and bucket tile height for one chunk."""
-    up_gluon = (
-        select_trellis_gluon_w8a8_schedule(
-            target,
-            chunk_rows=chunk_rows,
-            top_k=top_k,
-            num_slots=num_slots,
-            active_slots_hint=active_slots_hint,
-            out_features=gate_up_out,
-            in_features=hidden_size,
-            block_size=up_block_size,
-        )
-        if up_eligible
-        else None
-    )
-    dn_gluon = (
-        select_trellis_gluon_w8a8_schedule(
-            target,
-            chunk_rows=chunk_rows,
-            top_k=top_k,
-            num_slots=num_slots,
-            active_slots_hint=active_slots_hint,
-            out_features=hidden_size,
-            in_features=intermediate_size,
-            block_size=down_block_size,
-        )
-        if down_eligible
-        else None
-    )
-    if up_gluon is not None and dn_gluon is not None:
-        return Rdna4MoeGluonPrefillPlan(
-            bucket_block_m=up_gluon.block_m,
-            up_schedule=up_gluon,
-            down_schedule=dn_gluon,
-        )
-    up_aligned = (
-        select_trellis_gluon_w8a8_schedule(
-            target,
-            chunk_rows=chunk_rows,
-            top_k=top_k,
-            num_slots=num_slots,
-            active_slots_hint=active_slots_hint,
-            out_features=gate_up_out,
-            in_features=hidden_size,
-            block_size=up_block_size,
-            bucket_block_m=fallback_block_m,
-        )
-        if up_gluon is not None
-        else None
-    )
-    dn_aligned = (
-        select_trellis_gluon_w8a8_schedule(
-            target,
-            chunk_rows=chunk_rows,
-            top_k=top_k,
-            num_slots=num_slots,
-            active_slots_hint=active_slots_hint,
-            out_features=hidden_size,
-            in_features=intermediate_size,
-            block_size=down_block_size,
-            bucket_block_m=fallback_block_m,
-        )
-        if dn_gluon is not None
-        else None
-    )
-    return Rdna4MoeGluonPrefillPlan(
-        bucket_block_m=fallback_block_m,
-        up_schedule=up_aligned,
-        down_schedule=dn_aligned,
-    )
-
-
 __all__ = [
     "RDNA4_INT8_PREFILL_MID_MAX_AVG_M",
     "RDNA4_INT8_PREFILL_SPARSE_MAX_AVG_M",
@@ -515,14 +378,12 @@ __all__ = [
     "RDNA4_MOE_INT8_GEMV_MAX_AVG_M",
     "RDNA4_MOE_INT8_GEMV_SPARSE_MAX_AVG_M",
     "RDNA4_MOE_RAW_INT8_GEMV_MAX_ROWS",
-    "Rdna4MoeGluonPrefillPlan",
     "Rdna4MoeGluonW8A8Schedule",
     "Rdna4MoeInt8DecodePlan",
     "Rdna4MoeInt8GemvSchedule",
+    "resolve_trellis_gluon_w8a8_schedule",
     "select_int8_prefill_schedule",
     "select_rdna4_int8_decode_plan",
-    "select_trellis_gluon_prefill_pair",
-    "select_trellis_gluon_w8a8_schedule",
     "select_trellis_int8_decode_plan",
     "select_trellis_int8_gemv_schedule",
 ]

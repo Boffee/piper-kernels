@@ -8,14 +8,11 @@
 
 from __future__ import annotations
 
-from typing import Protocol
-
 import torch
 import triton
 import triton.language as tl
 from triton.backends.compiler import GPUTarget
 from triton.experimental import gluon
-from triton.experimental.gluon import GluonASTSource
 from triton.experimental.gluon import language as gl
 
 from piper_kernels._triton.primitives import (
@@ -25,35 +22,15 @@ from piper_kernels._triton.primitives import (
 )
 from piper_kernels._triton.runtime import device_context
 
+from ._gluon_common import (
+    _gluon_resolve_slot,
+    _gluon_unpack_2d_tile_pid,
+    _load_tile_lane,
+    compile_gluon_kernel,
+    opt_ptr,
+)
 from ._routing_triton import ChunkRouting, moe_2d_tile_grid
 from ._schedule import Int8GemvSchedule
-
-
-@gluon.jit
-def _gluon_unpack_2d_tile_pid(n_tiles):
-    """Unpack ``(pid_n, item_idx)`` from ``(n_tiles * items_per_x, grid_y[, split_k])``."""
-    pid_0 = gl.program_id(0)
-    pid_n = pid_0 % n_tiles
-    item_idx = pid_0 // n_tiles
-    if gl.num_programs(1) > 1:
-        items_per_x = gl.num_programs(0) // n_tiles
-        item_idx = gl.program_id(1) * items_per_x + item_idx
-    return pid_n, item_idx
-
-
-@gluon.jit
-def _gluon_resolve_slot(
-    topk_ids_ptr, expert_to_slot_ptr, k_idx, num_experts, num_slots, has_slot_map: gl.constexpr
-):
-    """Resolve logical expert ID for ``k_idx`` to a slot index, or ``-1`` on miss."""
-    expert_id = gl.load(topk_ids_ptr + k_idx).to(gl.int64)
-    if has_slot_map:
-        in_range = (expert_id >= 0) & (expert_id < num_experts)
-        slot = gl.load(expert_to_slot_ptr + gl.where(in_range, expert_id, 0)).to(gl.int64)
-        slot = gl.where(in_range, slot, -1)
-    else:
-        slot = expert_id
-    return gl.where((slot >= 0) & (slot < num_slots), slot, -1)
 
 
 @gluon.jit
@@ -151,24 +128,6 @@ def _load_u32_vec(ptr, kb, z_w, k64, masked: gl.constexpr, evict_first: gl.const
     if evict_first:
         return gl.load(ptr, mask=k_mask, other=0, eviction_policy="evict_first")
     return gl.load(ptr, mask=k_mask, other=0)
-
-
-@gluon.jit
-def _load_tile_lane(
-    tile_pair_ids_ptr,
-    pair_base,
-    lane: gl.constexpr,
-    m0,
-    top_k,
-    per_expert_input: gl.constexpr,
-    enabled: gl.constexpr,
-):
-    """Load one batched tile lane ``(pair_id, valid, input_row_idx)`` when ``enabled``."""
-    if not enabled:
-        return gl.full((), 0, gl.int64), False, m0
-    p = gl.load(tile_pair_ids_ptr + pair_base + lane).to(gl.int64)
-    v = p >= 0
-    return p, v, (p if per_expert_input else (p // top_k)) if v else m0
 
 
 @gluon.jit
@@ -702,39 +661,6 @@ def launch_int8_down_fused(
         )  # fmt: skip
 
 
-class _GluonKernel(Protocol):
-    arg_names: list[str]
-
-
-_COMMON_GEMV_SIG: dict[str, str] = {
-    "xq_u32_ptr": "*u32",
-    "x_scale_ptr": "*fp32",
-    "wq_i8_ptr": "*i8",
-    "w_scale_ptr": "*fp32",
-}
-
-
-def _compile_gluon(
-    kernel: _GluonKernel,
-    signature: dict[str, str],
-    constexprs: dict[str, object],
-    target: GPUTarget,
-    num_warps: int,
-    compile_fn: TritonCompileFn,
-) -> triton.compiler.CompiledKernel:
-    """Compile a Gluon kernel offline with 16-byte pointer divisibility attributes."""
-    attrs = {
-        (kernel.arg_names.index(name),): [["tt.divisibility", 16]]
-        for name, ty in signature.items()
-        if ty.startswith("*")
-    }
-    return compile_fn(
-        GluonASTSource(kernel, signature, attrs=attrs, constexprs=constexprs),
-        target,
-        {"num_warps": num_warps},
-    )
-
-
 def compile_int8_gemv(
     target: GPUTarget,
     *,
@@ -748,39 +674,28 @@ def compile_int8_gemv(
     compile_fn: TritonCompileFn = default_triton_compile,
 ) -> triton.compiler.CompiledKernel:
     """Compile the shared Gluon ConvRot INT8 MoE GEMV kernel offline."""
-    out_ty = "*i32" if is_splitk else TRITON_FLOAT_POINTER_TYPES[logical_dtype]
-    signature: dict[str, str] = {
-        **_COMMON_GEMV_SIG,
-        **({} if batched else {"topk_ids_ptr": "*i64"}),
-        **({"expert_to_slot_ptr": "*i64"} if (not batched and has_slot_map) else {}),
-        **({"tile_slots_ptr": "*i32", "tile_pair_ids_ptr": "*i32"} if batched else {}),
-        "output_ptr": out_ty,
-        "out_features": "i32",
-        "k_vec": "i32",
-        "w_slot_stride_vec": "i64",
-        "w_scale_slot_stride": "i64",
-        "num_experts": "i32",
-        "num_slots": "i32",
-        "num_pairs": "i32",
-        "top_k": "i32",
-        "grid_tiles": "i32",
-        "split_k": "i32",
-    }
-    constexprs: dict[str, object] = {
-        **({"topk_ids_ptr": None} if batched else {}),
-        **({} if (not batched and has_slot_map) else {"expert_to_slot_ptr": None}),
-        **({} if batched else {"tile_slots_ptr": None, "tile_pair_ids_ptr": None}),
-        "block_m": schedule.block_m,
-        "warps_n": schedule.warps_n,
-        "vec_u32": resolve_int8_vec_u32(in_features),
-        "batched": batched,
-        "has_slot_map": False if batched else has_slot_map,
-        "per_expert_input": per_expert_input,
-        "is_splitk": is_splitk,
-        "is_amd_hip": target.backend == "hip",
-    }
-    return _compile_gluon(
-        int8_moe_gemv_kernel, signature, constexprs, target, schedule.warps_n, compile_fn
+    return compile_gluon_kernel(
+        int8_moe_gemv_kernel,
+        target,
+        constexprs={
+            "block_m": schedule.block_m,
+            "warps_n": schedule.warps_n,
+            "vec_u32": resolve_int8_vec_u32(in_features),
+            "batched": batched,
+            "has_slot_map": False if batched else has_slot_map,
+            "per_expert_input": per_expert_input,
+            "is_splitk": is_splitk,
+            "is_amd_hip": target.backend == "hip",
+        },
+        overrides={
+            "topk_ids_ptr": opt_ptr(not batched, "*i64"),
+            "expert_to_slot_ptr": opt_ptr(not batched and has_slot_map, "*i64"),
+            "tile_slots_ptr": opt_ptr(batched, "*i32"),
+            "tile_pair_ids_ptr": opt_ptr(batched, "*i32"),
+            "output_ptr": "*i32" if is_splitk else TRITON_FLOAT_POINTER_TYPES[logical_dtype],
+        },
+        num_warps=schedule.warps_n,
+        compile_fn=compile_fn,
     )
 
 
@@ -796,38 +711,29 @@ def compile_int8_down_fused(
 ) -> triton.compiler.CompiledKernel:
     """Compile shared fused sparse-decode Gluon ConvRot INT8 ``down_proj`` + reduce offline."""
     out_ty = TRITON_FLOAT_POINTER_TYPES[logical_dtype]
-    signature: dict[str, str] = {
-        **_COMMON_GEMV_SIG,
-        "topk_ids_ptr": "*i64",
-        "topk_weights_ptr": out_ty,
-        **({"expert_to_slot_ptr": "*i64"} if has_slot_map else {}),
-        "output_ptr": out_ty,
-        "out_features": "i32",
-        "out_row_stride": "i64",
-        "k_vec": "i32",
-        "w_slot_stride_vec": "i64",
-        "w_scale_slot_stride": "i64",
-        "num_experts": "i32",
-        "num_slots": "i32",
-        "top_k": "i32",
-    }
-    constexprs: dict[str, object] = {
-        **({} if has_slot_map else {"expert_to_slot_ptr": None}),
-        "warps_n": schedule.warps_n,
-        "rows_per_warp": schedule.rows_per_warp,
-        "vec_u32": resolve_int8_vec_u32(in_features),
-        "has_slot_map": has_slot_map,
-        "accumulate": accumulate,
-        "is_amd_hip": target.backend == "hip",
-    }
-    return _compile_gluon(
-        int8_moe_down_fused_kernel, signature, constexprs, target, schedule.warps_n, compile_fn
+    return compile_gluon_kernel(
+        int8_moe_down_fused_kernel,
+        target,
+        constexprs={
+            "warps_n": schedule.warps_n,
+            "rows_per_warp": schedule.rows_per_warp,
+            "vec_u32": resolve_int8_vec_u32(in_features),
+            "has_slot_map": has_slot_map,
+            "accumulate": accumulate,
+            "is_amd_hip": target.backend == "hip",
+        },
+        overrides={
+            "topk_weights_ptr": out_ty,
+            "expert_to_slot_ptr": opt_ptr(has_slot_map, "*i64"),
+            "output_ptr": out_ty,
+            "out_row_stride": "i64",
+        },
+        num_warps=schedule.warps_n,
+        compile_fn=compile_fn,
     )
 
 
 __all__ = [
-    "_gluon_resolve_slot",
-    "_gluon_unpack_2d_tile_pid",
     "compile_int8_down_fused",
     "compile_int8_gemv",
     "int8_moe_down_fused_kernel",

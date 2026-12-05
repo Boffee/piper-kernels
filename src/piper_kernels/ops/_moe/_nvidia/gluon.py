@@ -11,7 +11,6 @@ import torch
 import triton
 from triton.backends.compiler import GPUTarget
 from triton.experimental import gluon
-from triton.experimental.gluon import GluonASTSource
 from triton.experimental.gluon import language as gl
 
 from piper_kernels._triton.primitives import (
@@ -22,6 +21,7 @@ from piper_kernels._triton.primitives import (
 from piper_kernels._triton.runtime import device_context
 from piper_kernels.weights.trellis._nvidia.gluon_w8a8 import gluon_w8a8_tile_matmul
 
+from .._gluon_common import compile_gluon_kernel, opt_ptr
 from .._routing_triton import PrefillBuckets
 from .policy import NvidiaMoeGluonW8A8Schedule
 
@@ -196,53 +196,25 @@ def compile_moe_gluon_w8a8(
     compile_fn: TritonCompileFn = default_triton_compile,
 ) -> triton.compiler.CompiledKernel:
     """Compile the SM80+ Gluon SMEM W8A8 MoE grouped ``mma_v2`` kernel offline for ``target``."""
-    out_ty = TRITON_FLOAT_POINTER_TYPES[out_dtype]
-    signature: dict[str, str] = {
-        "a_ptr": "*i8",
-        "a_scale_ptr": "*fp32",
-        "bs_ptr": "*u8",
-        "b_scale_ptr": "*u8",
-        "r_scale_ptr": "*fp32",
-        "row_offsets_ptr": "*i32",
-        "slot_offsets_ptr": "*i64",
-        "tile_slots_ptr": "*i32",
-        "tile_m_start_ptr": "*i32",
-        "tile_m_len_ptr": "*i32",
-        "out_ptr": out_ty,
-        **({"compact_to_pair_ptr": "*i32"} if gather_free else {}),
-        "out_features": "i32",
-        "blocks_per_row": "i32",
-        "bitstreams_bytes": "i64",
-        "bscale_slot_stride": "i64",
-        "rscale_slot_stride": "i64",
-        "roff_slot_stride": "i64",
-        "top_k": "i32",
-    }
-    constexprs: dict[str, object] = {
-        **({} if gather_free else {"compact_to_pair_ptr": None}),
-        "block_m": schedule.block_m,
-        "block_n": schedule.block_n,
-        "block_k": schedule.block_k,
-        "mma_k": _mma_k_for_schedule(schedule),
-        "warps_m": schedule.warps_m,
-        "warps_n": schedule.warps_n,
-        "block_size": block_size,
-        "gather_free": gather_free,
-    }
-    attrs = {
-        (trellis_moe_gluon_w8a8_kernel.arg_names.index(name),): [["tt.divisibility", 16]]
-        for name, ty in signature.items()
-        if ty.startswith("*")
-    }
-    return compile_fn(
-        GluonASTSource(
-            trellis_moe_gluon_w8a8_kernel,
-            signature,
-            attrs=attrs,
-            constexprs=constexprs,
-        ),
+    return compile_gluon_kernel(
+        trellis_moe_gluon_w8a8_kernel,
         target,
-        {"num_warps": schedule.num_warps},
+        constexprs={
+            "block_m": schedule.block_m,
+            "block_n": schedule.block_n,
+            "block_k": schedule.block_k,
+            "mma_k": _mma_k_for_schedule(schedule),
+            "warps_m": schedule.warps_m,
+            "warps_n": schedule.warps_n,
+            "block_size": block_size,
+            "gather_free": gather_free,
+        },
+        overrides={
+            "out_ptr": TRITON_FLOAT_POINTER_TYPES[out_dtype],
+            "compact_to_pair_ptr": opt_ptr(gather_free, "*i32"),
+        },
+        num_warps=schedule.num_warps,
+        compile_fn=compile_fn,
     )
 
 
