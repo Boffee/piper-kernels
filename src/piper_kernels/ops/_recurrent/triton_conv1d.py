@@ -408,9 +408,13 @@ def causal_conv1d_prefill_kernel(
     block_c: tl.constexpr,
 ):
     """Multi-CTA time-parallel causal depthwise conv1d prefill kernel (read-only state)."""
-    pid_c = tl.program_id(0).to(tl.int64)
+    # Pack (chan_tiles, batch) into gridDim.x with chan_tiles fastest so contiguous channel
+    # rows stay adjacent in launch order while large batches avoid CUDA's 65,535 y/z limit.
+    num_c_tiles = tl.cdiv(channels, block_c)
+    pid_cb = tl.program_id(0)
+    pid_c = (pid_cb % num_c_tiles).to(tl.int64)
+    b = (pid_cb // num_c_tiles).to(tl.int64)
     pid_t = tl.program_id(1).to(tl.int64)
-    b = tl.program_id(2).to(tl.int64)
 
     offs_t = pid_t * block_t + tl.arange(0, block_t).to(tl.int64)
     offs_c = pid_c * block_c + tl.arange(0, block_c).to(tl.int64)
@@ -667,9 +671,8 @@ def causal_conv1d_triton(
             return output
 
         grid_prefill = (
-            triton.cdiv(channels, block_c),
+            triton.cdiv(channels, block_c) * batch,
             triton.cdiv(seq_len, _PREFILL_BLOCK_T),
-            batch,
         )
         causal_conv1d_prefill_kernel[grid_prefill](
             x,
