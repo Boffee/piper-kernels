@@ -132,10 +132,13 @@ def select_decode_schedule(
 ) -> TrellisKVDecodeSchedule:
     """Resolve NVIDIA SM80+ decode mode, tiling, occupancy, and live-tail staging.
 
-    At ``head_dim == 256``, warps are paired along ``D`` (Split-D: 128 dims per warp) so
-    every warp keeps only 64 FP32 accumulators in the register file (zero spills across
-    SM80/SM89/SM120). ``target_ctas_per_sm`` reflects the hardware register/SMEM residency
-    tier so ``select_split_k`` fills one resident wave without tail-wave quantization.
+    At ``head_dim == 256``, small-M tiers (``m_real <= 64``) pair warps along ``D``
+    (Split-D: 128 dims/warp), while large-M prefill (``m_real > 64``) uses ``BLOCK_M=128``
+    with hybrid Q staging (``q_lo`` in registers, ``q_hi`` in warp-private SMEM) so every
+    consumer warp owns 16 Q rows x all 256 dims with zero Split-D exchange and zero spills
+    across SM80/SM86/SM89/SM120/SM121. ``target_ctas_per_sm`` reflects the hardware
+    register/SMEM residency tier so ``select_split_k`` fills one resident wave without
+    tail-wave quantization.
     """
     eff_tail_m = m_real if tail_m_real is None else tail_m_real
     tail_bm, tail_bn, tail_nw, tail_stg = _select_tail_schedule(head_dim, eff_tail_m)
@@ -159,23 +162,23 @@ def select_decode_schedule(
             tail_num_stages=tail_stg,
             maxnreg=maxnreg,
         )
-    if head_dim == 256:
-        # MODE 1 Split-D: 4 M-warps (64 Q rows) x 2 D-halves = 8 consumer warps, 64 tok/tile.
-        # SM12x uses 8 producer + 8 consumer warp specialization (84 KB SMEM, 2-stage ping-pong).
-        return TrellisKVDecodeSchedule(
-            mode=1,
-            block_m=64,
-            num_warps=8,
-            tile_tokens=64,
-            target_ctas_per_sm=1,
-            max_splits=256,
-            tail_block_m=tail_bm,
-            tail_block_n=tail_bn,
-            tail_num_warps=tail_nw,
-            tail_num_stages=tail_stg,
-            warp_specialized=target.is_sm12x,
-        )
     if m_real <= 64:
+        if head_dim == 256:
+            # MODE 1 D=256 bm=64 Split-D: 4 M-warps x 2 D-halves = 8 consumer warps, 64 tok/tile.
+            # SM12x uses 8 producer + 8 consumer warp specialization (84 KB SMEM, 2-stage ring).
+            return TrellisKVDecodeSchedule(
+                mode=1,
+                block_m=64,
+                num_warps=8,
+                tile_tokens=64,
+                target_ctas_per_sm=1,
+                max_splits=256,
+                tail_block_m=tail_bm,
+                tail_block_n=tail_bn,
+                tail_num_warps=tail_nw,
+                tail_num_stages=tail_stg,
+                warp_specialized=target.is_sm12x,
+            )
         # MODE 1 D=128 bm=64: 4 warps, 64 tok/tile, 32 KB SMEM -> 2 resident CTAs/SM.
         # Pin maxnreg=255 so ptxas stays in the 2-CTA/SM tier without spilling on SM80/SM120.
         return TrellisKVDecodeSchedule(
@@ -191,8 +194,8 @@ def select_decode_schedule(
             tail_num_stages=tail_stg,
             maxnreg=255,
         )
-    # MODE 1 D=128 bm=128: 8 consumer warps, 64 tok/tile -> 1 resident CTA/SM.
-    # SM12x adds 4 producer warps (12 warps total, 72 KB SMEM, 3-stage ring).
+    # MODE 1 bm=128 (D=128 & D=256): 8 consumer warps, 64 tok/tile -> 1 resident CTA/SM.
+    # SM12x adds 4 producer warps (12 warps total; 3-stage ring D=128, 2-stage hybrid-Q D=256).
     return TrellisKVDecodeSchedule(
         mode=1,
         block_m=128,
@@ -239,6 +242,8 @@ def select_sparse_union_schedule(
     per_query: bool,
 ) -> tuple[int, int, int] | None:
     """Return ``(group_q, block_m, max_union_ratio)`` for NVIDIA MODE 1 sparse union/windowing."""
+    # Shared policy signature across NVIDIA/AMD backends; NVIDIA D=128 and D=256 share tiers.
+    _ = head_dim
     is_sm80 = target.is_cuda_capability(8, 0)
     max_pad = 4096 if is_sm80 else 8192
     min_seq_q = 16 if per_query else 2
@@ -260,7 +265,7 @@ def select_sparse_union_schedule(
             max_ratio = min(group_q, max(2, group_q // 2))
         return None if group_q < 2 else (group_q, 64, max_ratio)
     # 1-D shared sparse routes have zero union inflation; pack up to BLOCK_M=128 (G_Q <= 32).
-    target_bm = 64 if (head_dim == 256 or is_sm80) else (128 if seq_q >= 128 else 64)
+    target_bm = 64 if is_sm80 else (128 if seq_q >= 128 else 64)
     group_q = min(32, target_bm // gqa, seq_q)
     if group_q < 2 or (seq_q * gqa) <= 16:
         return None
