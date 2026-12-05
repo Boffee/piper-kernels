@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Literal
+from typing import Literal, Protocol
 
 from piper_kernels.ops._linear._splitk import select_split_k
 
@@ -79,6 +79,11 @@ def use_int8_activate_split(num_pairs: int, intermediate_size: int) -> bool:
     )
 
 
+class _HasBlockM(Protocol):
+    @property
+    def block_m(self) -> int: ...
+
+
 @dataclass(frozen=True, slots=True)
 class Int8GemvSchedule:
     """Resolved zero-SMEM Gluon warp32/wave32 ConvRot INT8 MoE GEMV configuration."""
@@ -89,13 +94,34 @@ class Int8GemvSchedule:
 
 
 @dataclass(frozen=True, slots=True)
-class Int8GemvPlan:
-    """Resolved paired zero-SMEM Gluon ConvRot INT8 MoE GEMV decode plan."""
+class MoeGemvPlan[TSched: _HasBlockM]:
+    """Resolved paired up/down MoE GEMV decode plan shared across INT8 and Trellis."""
 
     batched: bool
-    up_schedule: Int8GemvSchedule
-    down_schedule: Int8GemvSchedule
+    up_schedule: TSched
+    down_schedule: TSched
     use_fused_down: bool = False
+
+    @property
+    def bucket_block_m(self) -> int:
+        """Bucket tile row height shared by token bucketing and both GEMV projections."""
+        return (
+            max(self.up_schedule.block_m, self.down_schedule.block_m)
+            if self.batched
+            else BATCH_BLOCK_M
+        )
+
+
+type Int8GemvPlan = MoeGemvPlan[Int8GemvSchedule]
+
+
+@dataclass(frozen=True, slots=True)
+class TrellisGluonPrefillPlan[TSched]:
+    """Resolved Gluon W8A8 prefill schedules and shared bucket tile height."""
+
+    bucket_block_m: int
+    up_schedule: TSched | None
+    down_schedule: TSched | None
 
 
 @dataclass(frozen=True, slots=True)

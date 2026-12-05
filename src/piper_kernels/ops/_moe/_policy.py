@@ -8,6 +8,7 @@ from typing import Literal
 import torch
 
 from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels.weights.trellis._layout import stored_bytes_bounds
 
 from . import _schedule
 from ._amd import policy as _amd_policy
@@ -16,9 +17,12 @@ from ._nvidia import policy as _nvidia_policy
 type TrellisW8A8DecodePlan = (
     _nvidia_policy.NvidiaMoeW8A8DecodePlan | _amd_policy.Rdna4MoeInt8DecodePlan
 )
-type TrellisGluonPrefillPlan = (
-    _nvidia_policy.NvidiaMoeGluonPrefillPlan | _amd_policy.Rdna4MoeGluonPrefillPlan
+type TrellisGluonW8A8Schedule = (
+    _nvidia_policy.NvidiaMoeGluonW8A8Schedule | _amd_policy.Rdna4MoeGluonW8A8Schedule
 )
+type TrellisGluonPrefillPlan = _schedule.TrellisGluonPrefillPlan[TrellisGluonW8A8Schedule]
+
+_TRELLIS_GLUON_BLOCK_SIZES = (64, 128, 256)
 
 
 @dataclass(frozen=True, slots=True)
@@ -93,7 +97,7 @@ def select_raw_int8_gemv_plan(  # noqa: PLR0913 - shared runtime/compile raw INT
         )
         if up is None or dn is None:
             return None
-        return _schedule.Int8GemvPlan(
+        return _schedule.MoeGemvPlan(
             batched=(regime != "m1"),
             up_schedule=up,
             down_schedule=dn,
@@ -262,6 +266,49 @@ def plan_trellis_moe_execution(  # noqa: PLR0913 - shared runtime/compile plan i
     return TrellisMoeExecutionPlan(kind="prefill", chunk_rows=prefill_chunk_rows)
 
 
+def _select_trellis_gluon_w8a8_schedule(
+    target: AcceleratorTarget,
+    *,
+    chunk_rows: int,
+    top_k: int,
+    num_slots: int,
+    active_slots_hint: int,
+    out_features: int,
+    in_features: int,
+    block_size: int,
+    bucket_block_m: int | None = None,
+) -> TrellisGluonW8A8Schedule | None:
+    """Validate shared int32/block-size bounds and resolve target Gluon W8A8 prefill schedule."""
+    num_pairs = chunk_rows * top_k
+    if (
+        block_size not in _TRELLIS_GLUON_BLOCK_SIZES
+        or out_features <= 0
+        or in_features <= 0
+        or in_features % block_size != 0
+        or num_slots <= 0
+        or chunk_rows <= 0
+        or top_k <= 0
+        or num_pairs * in_features >= 2**31
+        or num_pairs * out_features >= 2**31
+    ):
+        return None
+    blocks_per_row = in_features // block_size
+    _, max_stored = stored_bytes_bounds(block_size)
+    if out_features * max_stored >= 2**31 or out_features * blocks_per_row * max_stored >= 2**33:
+        return None
+    eff_slots = min(num_slots, active_slots_hint) if active_slots_hint > 0 else num_slots
+    avg_m = _schedule.cdiv(num_pairs, max(1, eff_slots))
+    if target.is_amd_hip:
+        return _amd_policy.resolve_trellis_gluon_w8a8_schedule(
+            target, avg_m=avg_m, block_size=block_size, bucket_block_m=bucket_block_m
+        )
+    if target.is_nvidia_cuda:
+        return _nvidia_policy.resolve_trellis_gluon_w8a8_schedule(
+            target, avg_m=avg_m, block_size=block_size, bucket_block_m=bucket_block_m
+        )
+    return None
+
+
 def select_trellis_gluon_prefill_pair(  # noqa: PLR0913 - shared runtime/compile gluon prefill
     target: AcceleratorTarget,
     *,
@@ -278,40 +325,57 @@ def select_trellis_gluon_prefill_pair(  # noqa: PLR0913 - shared runtime/compile
     up_eligible: bool = True,
     down_eligible: bool = True,
 ) -> TrellisGluonPrefillPlan | None:
-    """Resolve fused Gluon W8A8 prefill schedules and bucket tile height for ``target``."""
-    if target.is_amd_hip:
-        return _amd_policy.select_trellis_gluon_prefill_pair(
+    """Resolve aligned fused Gluon W8A8 prefill schedules and bucket tile height for ``target``."""
+    if not (target.is_amd_hip or target.cuda_capability_at_least(8, 0)):
+        return None
+
+    def _select_proj(
+        out_features: int,
+        in_features: int,
+        block_size: int,
+        *,
+        eligible: bool,
+        bucket_block_m: int | None = None,
+    ) -> TrellisGluonW8A8Schedule | None:
+        if not eligible:
+            return None
+        return _select_trellis_gluon_w8a8_schedule(
             target,
             chunk_rows=chunk_rows,
             top_k=top_k,
             num_slots=num_slots,
             active_slots_hint=active_slots_hint,
-            fallback_block_m=fallback_block_m,
-            hidden_size=hidden_size,
-            intermediate_size=intermediate_size,
-            gate_up_out=gate_up_out,
-            up_block_size=up_block_size,
-            down_block_size=down_block_size,
-            up_eligible=up_eligible,
-            down_eligible=down_eligible,
+            out_features=out_features,
+            in_features=in_features,
+            block_size=block_size,
+            bucket_block_m=bucket_block_m,
         )
-    if target.cuda_capability_at_least(8, 0):
-        return _nvidia_policy.select_trellis_gluon_prefill_pair(
-            target,
-            chunk_rows=chunk_rows,
-            top_k=top_k,
-            num_slots=num_slots,
-            active_slots_hint=active_slots_hint,
-            fallback_block_m=fallback_block_m,
-            hidden_size=hidden_size,
-            intermediate_size=intermediate_size,
-            gate_up_out=gate_up_out,
-            up_block_size=up_block_size,
-            down_block_size=down_block_size,
-            up_eligible=up_eligible,
-            down_eligible=down_eligible,
+
+    up_gluon = _select_proj(gate_up_out, hidden_size, up_block_size, eligible=up_eligible)
+    dn_gluon = _select_proj(hidden_size, intermediate_size, down_block_size, eligible=down_eligible)
+    if up_gluon is not None and dn_gluon is not None:
+        return _schedule.TrellisGluonPrefillPlan(
+            bucket_block_m=up_gluon.block_m,
+            up_schedule=up_gluon,
+            down_schedule=dn_gluon,
         )
-    return None
+    return _schedule.TrellisGluonPrefillPlan(
+        bucket_block_m=fallback_block_m,
+        up_schedule=_select_proj(
+            gate_up_out,
+            hidden_size,
+            up_block_size,
+            eligible=up_gluon is not None,
+            bucket_block_m=fallback_block_m,
+        ),
+        down_schedule=_select_proj(
+            hidden_size,
+            intermediate_size,
+            down_block_size,
+            eligible=dn_gluon is not None,
+            bucket_block_m=fallback_block_m,
+        ),
+    )
 
 
 def trellis_prefill_scratch_bytes(target: AcceleratorTarget) -> int:

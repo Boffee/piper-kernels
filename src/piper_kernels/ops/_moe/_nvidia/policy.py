@@ -10,7 +10,6 @@ from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.weights.trellis._layout import stored_bytes_bounds
 
 from .._schedule import (
-    BATCH_BLOCK_M,
     BATCH_MAX_ROWS,
     BUCKET_MAX_PAIRS,
     TRELLIS_GEMV_BATCH_BLOCK_M,
@@ -19,6 +18,7 @@ from .._schedule import (
     TRELLIS_SCRATCH_BYTES,
     Int8GemvSchedule,
     Int8PrefillSchedule,
+    MoeGemvPlan,
     cdiv,
 )
 
@@ -202,22 +202,7 @@ def use_trellis_w8a8_batched_decode(
     return num_pairs <= max_pairs
 
 
-@dataclass(frozen=True, slots=True)
-class NvidiaMoeW8A8DecodePlan:
-    """Resolved paired NVIDIA SM80+ Trellis ``dp4a`` W8A8 MoE GEMV decode plan."""
-
-    batched: bool
-    up_schedule: NvidiaMoeW8A8GemvSchedule
-    down_schedule: NvidiaMoeW8A8GemvSchedule
-
-    @property
-    def bucket_block_m(self) -> int:
-        """Bucket tile row height shared by token bucketing and both GEMV projections."""
-        return (
-            max(self.up_schedule.block_m, self.down_schedule.block_m)
-            if self.batched
-            else BATCH_BLOCK_M
-        )
+type NvidiaMoeW8A8DecodePlan = MoeGemvPlan[NvidiaMoeW8A8GemvSchedule]
 
 
 def select_trellis_w8a8_decode_plan(  # noqa: PLR0913 - pairs up/down decode eligibility
@@ -276,7 +261,7 @@ def select_trellis_w8a8_decode_plan(  # noqa: PLR0913 - pairs up/down decode eli
     )
     if up_sched is None or down_sched is None:
         return None
-    return NvidiaMoeW8A8DecodePlan(
+    return MoeGemvPlan(
         batched=batched,
         up_schedule=up_sched,
         down_schedule=down_sched,
@@ -302,19 +287,21 @@ class NvidiaMoeGluonW8A8Schedule:
         return self.warps_m * self.warps_n
 
 
-@dataclass(frozen=True, slots=True)
-class NvidiaMoeGluonPrefillPlan:
-    """Resolved NVIDIA SM80+ Gluon W8A8 prefill schedules and shared bucket row height."""
-
-    bucket_block_m: int
-    up_schedule: NvidiaMoeGluonW8A8Schedule | None
-    down_schedule: NvidiaMoeGluonW8A8Schedule | None
-
-
-def _resolve_nvidia_gluon_w8a8_tier(
-    tier: int, block_size: int
+def resolve_trellis_gluon_w8a8_schedule(
+    target: AcceleratorTarget,
+    *,
+    avg_m: int,
+    block_size: int,
+    bucket_block_m: int | None = None,
 ) -> NvidiaMoeGluonW8A8Schedule | None:
-    block_k = 128 if block_size in (128, 256) else 64
+    """Resolve NVIDIA SM80+ Gluon SMEM W8A8 ``mma_v2`` tile schedule for ``(avg_m, block_size)``."""
+    if not target.cuda_capability_at_least(8, 0) or avg_m > NVIDIA_MOE_GLUON_W8A8_MAX_AVG_M:
+        return None
+    tier = (
+        bucket_block_m
+        if bucket_block_m is not None
+        else (16 if avg_m <= 16 else (32 if avg_m <= 32 else (64 if avg_m <= 64 else 128)))
+    )
     if tier == 16:
         cfg = (16, 32, 1, 4)
     elif tier == 32:
@@ -329,138 +316,9 @@ def _resolve_nvidia_gluon_w8a8_tier(
     return NvidiaMoeGluonW8A8Schedule(
         block_m=block_m,
         block_n=block_n,
-        block_k=block_k,
+        block_k=128 if block_size in (128, 256) else 64,
         warps_m=warps_m,
         warps_n=warps_n,
-    )
-
-
-def select_trellis_gluon_w8a8_schedule(
-    target: AcceleratorTarget,
-    *,
-    chunk_rows: int,
-    top_k: int,
-    num_slots: int,
-    active_slots_hint: int,
-    out_features: int,
-    in_features: int,
-    block_size: int,
-    bucket_block_m: int | None = None,
-) -> NvidiaMoeGluonW8A8Schedule | None:
-    """Select the fused SM80+ Gluon SMEM W8A8 ``mma_v2`` MoE schedule when eligible."""
-    num_pairs = chunk_rows * top_k
-    if (
-        not target.cuda_capability_at_least(8, 0)
-        or block_size not in _SM12X_W8A8_GEMV_BLOCK_SIZES
-        or out_features <= 0
-        or in_features <= 0
-        or in_features % block_size != 0
-        or num_slots <= 0
-        or chunk_rows <= 0
-        or top_k <= 0
-        or num_pairs * in_features >= 2**31
-        or num_pairs * out_features >= 2**31
-    ):
-        return None
-    blocks_per_row = in_features // block_size
-    _, max_stored = stored_bytes_bounds(block_size)
-    if out_features * max_stored >= 2**31 or out_features * blocks_per_row * max_stored >= 2**33:
-        return None
-    eff_slots = min(num_slots, active_slots_hint) if active_slots_hint > 0 else num_slots
-    avg_m = cdiv(num_pairs, max(1, eff_slots))
-    if avg_m > NVIDIA_MOE_GLUON_W8A8_MAX_AVG_M:
-        return None
-    if bucket_block_m is not None:
-        return _resolve_nvidia_gluon_w8a8_tier(bucket_block_m, block_size)
-    tier = 16 if avg_m <= 16 else (32 if avg_m <= 32 else (64 if avg_m <= 64 else 128))
-    return _resolve_nvidia_gluon_w8a8_tier(tier, block_size)
-
-
-def select_trellis_gluon_prefill_pair(  # noqa: PLR0913 - pairs up/down prefill eligibility
-    target: AcceleratorTarget,
-    *,
-    chunk_rows: int,
-    top_k: int,
-    num_slots: int,
-    active_slots_hint: int,
-    fallback_block_m: int,
-    hidden_size: int,
-    intermediate_size: int,
-    gate_up_out: int,
-    up_block_size: int,
-    down_block_size: int,
-    up_eligible: bool = True,
-    down_eligible: bool = True,
-) -> NvidiaMoeGluonPrefillPlan:
-    """Resolve aligned SM80+ Gluon W8A8 schedules and bucket tile height for one prefill chunk."""
-    up_gluon = (
-        select_trellis_gluon_w8a8_schedule(
-            target,
-            chunk_rows=chunk_rows,
-            top_k=top_k,
-            num_slots=num_slots,
-            active_slots_hint=active_slots_hint,
-            out_features=gate_up_out,
-            in_features=hidden_size,
-            block_size=up_block_size,
-        )
-        if up_eligible
-        else None
-    )
-    dn_gluon = (
-        select_trellis_gluon_w8a8_schedule(
-            target,
-            chunk_rows=chunk_rows,
-            top_k=top_k,
-            num_slots=num_slots,
-            active_slots_hint=active_slots_hint,
-            out_features=hidden_size,
-            in_features=intermediate_size,
-            block_size=down_block_size,
-        )
-        if down_eligible
-        else None
-    )
-    if up_gluon is not None and dn_gluon is not None:
-        return NvidiaMoeGluonPrefillPlan(
-            bucket_block_m=up_gluon.block_m,
-            up_schedule=up_gluon,
-            down_schedule=dn_gluon,
-        )
-    up_aligned = (
-        select_trellis_gluon_w8a8_schedule(
-            target,
-            chunk_rows=chunk_rows,
-            top_k=top_k,
-            num_slots=num_slots,
-            active_slots_hint=active_slots_hint,
-            out_features=gate_up_out,
-            in_features=hidden_size,
-            block_size=up_block_size,
-            bucket_block_m=fallback_block_m,
-        )
-        if up_gluon is not None
-        else None
-    )
-    dn_aligned = (
-        select_trellis_gluon_w8a8_schedule(
-            target,
-            chunk_rows=chunk_rows,
-            top_k=top_k,
-            num_slots=num_slots,
-            active_slots_hint=active_slots_hint,
-            out_features=hidden_size,
-            in_features=intermediate_size,
-            block_size=down_block_size,
-            bucket_block_m=fallback_block_m,
-        )
-        if dn_gluon is not None
-        else None
-    )
-    return NvidiaMoeGluonPrefillPlan(
-        bucket_block_m=fallback_block_m,
-        up_schedule=up_aligned,
-        down_schedule=dn_aligned,
     )
 
 

@@ -4,12 +4,10 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Protocol
 
 import torch
 import triton
 from triton.backends.compiler import GPUTarget
-from triton.compiler import ASTSource
 
 from piper_kernels._triton.primitives import (
     TRITON_FLOAT_POINTER_TYPES,
@@ -31,11 +29,9 @@ from . import (
     _schedule,
     _unquantized_triton,
 )
+from ._gluon_common import _JitKernel, build_kernel_source
+from ._gluon_common import opt_ptr as _opt_ptr
 from .reference import _ActivationConfig, validate_moe_activation_bounds
-
-
-class _JitKernel(Protocol):
-    arg_names: list[str]
 
 
 @dataclass(frozen=True, slots=True)
@@ -65,61 +61,6 @@ class _CompileConfig:
         return self.split_k > 1
 
 
-_EXACT_ARG_TYPES: dict[str, str] = {
-    "gate_bound": "fp32",
-    "up_bound": "fp32",
-    "bitstreams_bytes": "i64",
-    "row_offsets_stride": "i64",
-    "topk_ids_ptr": "*i64",
-}
-_SUFFIX_ARG_TYPES: tuple[tuple[tuple[str, ...], str], ...] = (
-    (("_slot_stride",), "i64"),
-    (("_q_ptr", "bitstreams", "bitstreams_ptr", "block_scales", "block_scales_ptr"), "*u8"),
-    (("_scale_ptr", "_rs_ptr", "_gs_ptr", "scale_out_ptr", "x_rot_ptr"), "*fp32"),
-    (("_ptr",), "*i32"),
-)
-
-
-def _default_arg_type(name: str) -> str:
-    if name in _EXACT_ARG_TYPES:
-        return _EXACT_ARG_TYPES[name]
-    for suffixes, ty in _SUFFIX_ARG_TYPES:
-        if name.endswith(suffixes):
-            return ty
-    return "i32"
-
-
-def build_kernel_source(
-    kernel: _JitKernel,
-    *,
-    constexprs: Mapping[str, object],
-    overrides: Mapping[str, str | None] | None = None,
-    div16_ints: Sequence[str] = (),
-    align_ptrs: bool = False,
-) -> ASTSource:
-    """Build a Triton ``ASTSource`` with canonical pointer defaults and ``i32`` scalar defaults."""
-    resolved_constexprs = dict(constexprs)
-    ov = overrides or {}
-    sig: dict[str, str] = {}
-    for name in kernel.arg_names:
-        if name in resolved_constexprs:
-            continue
-        if name in ov:
-            ty = ov[name]
-            if ty is None:
-                resolved_constexprs[name] = None
-            else:
-                sig[name] = ty
-        else:
-            sig[name] = _default_arg_type(name)
-    attrs: dict[tuple[int, ...], list[list[object]]] | None = None
-    if align_ptrs or div16_ints:
-        aligned = [name for name, ty in sig.items() if ty.startswith("*")] if align_ptrs else []
-        aligned.extend(div16_ints)
-        attrs = {(kernel.arg_names.index(name),): [["tt.divisibility", 16]] for name in aligned}
-    return ASTSource(kernel, sig, constexprs=resolved_constexprs, attrs=attrs)
-
-
 def _compile_kernel(
     cfg: _CompileConfig,
     kernel: _JitKernel,
@@ -138,10 +79,6 @@ def _compile_kernel(
         align_ptrs=align_ptrs,
     )
     return cfg.compile_fn(src, cfg.target, dict(options or {"num_warps": 4}))
-
-
-def _opt_ptr(flag: bool, ty: str) -> str | None:
-    return ty if flag else None
 
 
 def _activation_constexprs(cfg: _CompileConfig, *, active: bool = True) -> dict[str, object]:
@@ -514,6 +451,7 @@ def _compile_trellis_prefill(
         )
     if cfg.accel.is_amd_hip:
         from ._amd import gluon as _amd_gluon  # noqa: PLC0415
+        from ._amd import policy as _amd_policy  # noqa: PLC0415
 
         expected_tiles = _schedule.expected_bucket_tiles(
             chunk_rows * cfg.top_k,
@@ -523,9 +461,10 @@ def _compile_trellis_prefill(
             batched=True,
         )
         if gluon_plan.up_schedule is not None:
+            assert isinstance(gluon_plan.up_schedule, _amd_policy.Rdna4MoeGluonW8A8Schedule)
             compiled["trellis_gluon_w8a8_up"] = _amd_gluon.compile_moe_gluon_w8a8(
                 cfg.target,
-                schedule=gluon_plan.up_schedule,  # type: ignore[arg-type]
+                schedule=gluon_plan.up_schedule,
                 out_features=cfg.gate_up_out,
                 input_features=cfg.hidden_size,
                 block_size=cfg.block_size,
@@ -535,9 +474,10 @@ def _compile_trellis_prefill(
                 compile_fn=cfg.compile_fn,
             )
         if gluon_plan.down_schedule is not None:
+            assert isinstance(gluon_plan.down_schedule, _amd_policy.Rdna4MoeGluonW8A8Schedule)
             compiled["trellis_gluon_w8a8_down"] = _amd_gluon.compile_moe_gluon_w8a8(
                 cfg.target,
-                schedule=gluon_plan.down_schedule,  # type: ignore[arg-type]
+                schedule=gluon_plan.down_schedule,
                 out_features=cfg.hidden_size,
                 input_features=cfg.intermediate_size,
                 block_size=cfg.block_size,
@@ -548,20 +488,23 @@ def _compile_trellis_prefill(
             )
     else:
         from ._nvidia import gluon as _nvidia_gluon  # noqa: PLC0415
+        from ._nvidia import policy as _nvidia_policy  # noqa: PLC0415
 
         if gluon_plan.up_schedule is not None:
+            assert isinstance(gluon_plan.up_schedule, _nvidia_policy.NvidiaMoeGluonW8A8Schedule)
             compiled["trellis_gluon_w8a8_up"] = _nvidia_gluon.compile_moe_gluon_w8a8(
                 cfg.target,
-                schedule=gluon_plan.up_schedule,  # type: ignore[arg-type]
+                schedule=gluon_plan.up_schedule,
                 block_size=cfg.block_size,
                 out_dtype=cfg.logical_dtype,
                 gather_free=True,
                 compile_fn=cfg.compile_fn,
             )
         if gluon_plan.down_schedule is not None:
+            assert isinstance(gluon_plan.down_schedule, _nvidia_policy.NvidiaMoeGluonW8A8Schedule)
             compiled["trellis_gluon_w8a8_down"] = _nvidia_gluon.compile_moe_gluon_w8a8(
                 cfg.target,
-                schedule=gluon_plan.down_schedule,  # type: ignore[arg-type]
+                schedule=gluon_plan.down_schedule,
                 block_size=cfg.block_size,
                 out_dtype=torch.float32,
                 gather_free=False,
@@ -584,7 +527,8 @@ def _compile_trellis_w8a8_decode(
         from ._amd import gemv_int8 as _amd_gemv_int8  # noqa: PLC0415
         from ._amd import policy as _amd_policy  # noqa: PLC0415
 
-        assert isinstance(decode_plan, _amd_policy.Rdna4MoeInt8DecodePlan)
+        assert isinstance(decode_plan.up_schedule, _amd_policy.Rdna4MoeInt8GemvSchedule)
+        assert isinstance(decode_plan.down_schedule, _amd_policy.Rdna4MoeInt8GemvSchedule)
         amd_bucket_bm = bucket_block_m if batched else 1
         compiled["trellis_int8_gemv_up"] = _amd_gemv_int8.compile_moe_int8_gemv(
             cfg.target,
@@ -626,7 +570,8 @@ def _compile_trellis_w8a8_decode(
         from ._nvidia import gemv_w8a8 as _nvidia_gemv_w8a8  # noqa: PLC0415
         from ._nvidia import policy as _nvidia_policy  # noqa: PLC0415
 
-        assert isinstance(decode_plan, _nvidia_policy.NvidiaMoeW8A8DecodePlan)
+        assert isinstance(decode_plan.up_schedule, _nvidia_policy.NvidiaMoeW8A8GemvSchedule)
+        assert isinstance(decode_plan.down_schedule, _nvidia_policy.NvidiaMoeW8A8GemvSchedule)
         compiled["trellis_w8a8_gemv_up"] = _nvidia_gemv_w8a8.compile_moe_w8a8_gemv(
             cfg.target,
             schedule=decode_plan.up_schedule,

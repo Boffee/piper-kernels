@@ -12,7 +12,6 @@ import torch
 import triton
 from triton.backends.compiler import GPUTarget
 from triton.experimental import gluon
-from triton.experimental.gluon import GluonASTSource
 from triton.experimental.gluon import language as gl
 
 from piper_kernels._triton.primitives import (
@@ -24,7 +23,13 @@ from piper_kernels._triton.runtime import device_context
 from piper_kernels.weights.trellis._nvidia.gemv_w8a8 import dp4a_w8a8_gemv_accumulate
 
 from .. import _schedule
-from .._int8_gemv_gluon import _gluon_resolve_slot, _gluon_unpack_2d_tile_pid
+from .._gluon_common import (
+    _gluon_resolve_slot,
+    _gluon_unpack_2d_tile_pid,
+    _load_tile_lane,
+    compile_gluon_kernel,
+    opt_ptr,
+)
 from .._routing_triton import ChunkRouting, moe_2d_tile_grid
 from .policy import NvidiaMoeW8A8GemvSchedule
 
@@ -143,22 +148,19 @@ def trellis_moe_dp4a_w8a8_gemv_kernel(
         pair_base = bucket_idx.to(gl.int64) * bucket_block_m + sub_idx * block_m
         p0 = gl.load(tile_pair_ids_ptr + pair_base).to(gl.int64)
         v0 = p0 >= 0
-        p1 = gl.load(tile_pair_ids_ptr + pair_base + 1).to(gl.int64) if block_m >= 2 else zero_i64
-        v1 = (p1 >= 0) if block_m >= 2 else False
-        p2 = gl.load(tile_pair_ids_ptr + pair_base + 2).to(gl.int64) if block_m >= 3 else zero_i64
-        v2 = (p2 >= 0) if block_m >= 3 else False
-        p3 = gl.load(tile_pair_ids_ptr + pair_base + 3).to(gl.int64) if block_m >= 4 else zero_i64
-        v3 = (p3 >= 0) if block_m >= 4 else False
+        sp0 = gl.where(v0, p0, 0)
+        m0 = sp0 if per_expert_input else (sp0 // top_k)
+        sp1, v1, m1 = _load_tile_lane(
+            tile_pair_ids_ptr, pair_base, 1, m0, top_k, per_expert_input, block_m >= 2
+        )
+        sp2, v2, m2 = _load_tile_lane(
+            tile_pair_ids_ptr, pair_base, 2, m0, top_k, per_expert_input, block_m >= 3
+        )
+        sp3, v3, m3 = _load_tile_lane(
+            tile_pair_ids_ptr, pair_base, 3, m0, top_k, per_expert_input, block_m >= 4
+        )
         if not (v0 | v1 | v2 | v3):
             return
-        sp0 = gl.where(v0, p0, 0)
-        sp1 = gl.where(v1, p1, 0)
-        sp2 = gl.where(v2, p2, 0)
-        sp3 = gl.where(v3, p3, 0)
-        m0 = sp0 if per_expert_input else (sp0 // top_k)
-        m1 = gl.where(v1, sp1 if per_expert_input else (sp1 // top_k), m0)
-        m2 = gl.where(v2, sp2 if per_expert_input else (sp2 // top_k), m0)
-        m3 = gl.where(v3, sp3 if per_expert_input else (sp3 // top_k), m0)
     else:
         slot = _gluon_resolve_slot(
             topk_ids_ptr,
@@ -393,66 +395,36 @@ def compile_moe_w8a8_gemv(
     compile_fn: TritonCompileFn = default_triton_compile,
 ) -> triton.compiler.CompiledKernel:
     """Compile the SM80+ zero-SMEM Gluon ``dp4a`` W8A8 MoE GEMV kernel offline."""
-    out_ty = "*i32" if write_raw_int32 else TRITON_FLOAT_POINTER_TYPES[logical_dtype]
-    signature: dict[str, str] = {
-        "x_u32_ptr": "*u32",
-        "x_scale_ptr": "*fp32",
-        "bs_ptr": "*u8",
-        "b_scale_ptr": "*u8",
-        "r_scale_ptr": "*fp32",
-        "row_offsets_ptr": "*i32",
-        "slot_offsets_ptr": "*i64",
-        **({} if batched else {"topk_ids_ptr": "*i64"}),
-        **({"expert_to_slot_ptr": "*i64"} if (not batched and has_slot_map) else {}),
-        **({"tile_slots_ptr": "*i32", "tile_pair_ids_ptr": "*i32"} if batched else {}),
-        "output_ptr": out_ty,
-        "out_features": "i32",
-        "blocks_per_row": "i32",
-        "bitstreams_bytes": "i64",
-        "bscale_slot_stride": "i64",
-        "rscale_slot_stride": "i64",
-        "roff_slot_stride": "i64",
-        "num_experts": "i32",
-        "num_slots": "i32",
-        "num_pairs": "i32",
-        "top_k": "i32",
-        "grid_tiles": "i32",
-        "split_k": "i32",
-    }
-    constexprs: dict[str, object] = {
-        **({"topk_ids_ptr": None} if batched else {}),
-        **({} if (not batched and has_slot_map) else {"expert_to_slot_ptr": None}),
-        **({} if batched else {"tile_slots_ptr": None, "tile_pair_ids_ptr": None}),
-        "block_m": schedule.block_m,
-        "block_k": schedule.block_k,
-        "block_size": block_size,
-        "rows_per_warp": schedule.rows_per_warp,
-        "num_warps_cfg": schedule.num_warps,
-        "batched": batched,
-        "has_slot_map": False if batched else has_slot_map,
-        "per_expert_input": per_expert_input,
-        "is_splitk": is_splitk,
-        "write_raw_int32": write_raw_int32,
-        "bucket_block_m": bucket_block_m,
-        "has_slot_stride": has_slot_stride,
-    }
-    attrs = {
-        (trellis_moe_dp4a_w8a8_gemv_kernel.arg_names.index(name),): [["tt.divisibility", 16]]
-        for name, ty in signature.items()
-        if ty.startswith("*")
-    }
-    compile_opts: dict[str, int] = {"num_warps": schedule.num_warps}
-    if schedule.maxnreg is not None:
-        compile_opts["maxnreg"] = schedule.maxnreg
-    return compile_fn(
-        GluonASTSource(
-            trellis_moe_dp4a_w8a8_gemv_kernel,
-            signature,
-            attrs=attrs,
-            constexprs=constexprs,
-        ),
+    compile_opts: dict[str, object] = (
+        {"maxnreg": schedule.maxnreg} if schedule.maxnreg is not None else {}
+    )
+    return compile_gluon_kernel(
+        trellis_moe_dp4a_w8a8_gemv_kernel,
         target,
-        compile_opts,
+        constexprs={
+            "block_m": schedule.block_m,
+            "block_k": schedule.block_k,
+            "block_size": block_size,
+            "rows_per_warp": schedule.rows_per_warp,
+            "num_warps_cfg": schedule.num_warps,
+            "batched": batched,
+            "has_slot_map": False if batched else has_slot_map,
+            "per_expert_input": per_expert_input,
+            "is_splitk": is_splitk,
+            "write_raw_int32": write_raw_int32,
+            "bucket_block_m": bucket_block_m,
+            "has_slot_stride": has_slot_stride,
+        },
+        overrides={
+            "topk_ids_ptr": opt_ptr(not batched, "*i64"),
+            "expert_to_slot_ptr": opt_ptr(not batched and has_slot_map, "*i64"),
+            "tile_slots_ptr": opt_ptr(batched, "*i32"),
+            "tile_pair_ids_ptr": opt_ptr(batched, "*i32"),
+            "output_ptr": "*i32" if write_raw_int32 else TRITON_FLOAT_POINTER_TYPES[logical_dtype],
+        },
+        options=compile_opts,
+        num_warps=schedule.num_warps,
+        compile_fn=compile_fn,
     )
 
 

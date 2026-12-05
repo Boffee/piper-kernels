@@ -11,7 +11,6 @@ import torch
 import triton
 from triton.backends.compiler import GPUTarget
 from triton.experimental import gluon
-from triton.experimental.gluon import GluonASTSource
 from triton.experimental.gluon import language as gl
 
 from piper_kernels._triton.primitives import (
@@ -26,6 +25,7 @@ from piper_kernels.weights.trellis._amd.isa import (
     gluon_w8a8_tile_matmul,
 )
 
+from .._gluon_common import compile_gluon_kernel
 from .._routing_triton import PrefillBuckets
 from .policy import Rdna4MoeGluonW8A8Schedule
 
@@ -195,61 +195,29 @@ def compile_moe_gluon_w8a8(
     compile_fn: TritonCompileFn = default_triton_compile,
 ) -> triton.compiler.CompiledKernel:
     """Compile the RDNA4 Gluon LDS W8A8 MoE grouped WMMA kernel offline for ``target``."""
-    out_ty = TRITON_FLOAT_POINTER_TYPES[out_dtype]
     accel = AcceleratorTarget.from_compiler_target(target)
     output_tiles = expected_tiles * triton.cdiv(out_features, schedule.block_n)
     accumulator_seed = rdna4_int8_accumulator_seed(accel, input_features, output_tiles)
-    signature: dict[str, str] = {
-        "a_ptr": "*i8",
-        "a_scale_ptr": "*fp32",
-        "bs_ptr": "*u8",
-        "b_scale_ptr": "*u8",
-        "r_scale_ptr": "*fp32",
-        "row_offsets_ptr": "*i32",
-        "slot_offsets_ptr": "*i64",
-        "tile_slots_ptr": "*i32",
-        "tile_m_start_ptr": "*i32",
-        "tile_m_len_ptr": "*i32",
-        "out_ptr": out_ty,
-        "compact_to_pair_ptr": "*i32",
-        "out_features": "i32",
-        "blocks_per_row": "i32",
-        "bscale_slot_stride": "i64",
-        "rscale_slot_stride": "i64",
-        "roff_slot_stride": "i64",
-        "top_k": "i32",
-    }
-    constexprs: dict[str, object] = {
-        "block_m": schedule.block_m,
-        "block_n": schedule.block_n,
-        "block_k": schedule.block_k,
-        "warps_m": schedule.warps_m,
-        "num_warps_cfg": schedule.num_warps,
-        "block_size": block_size,
-        "accumulator_seed": accumulator_seed,
-        "gather_free": gather_free,
-        "b_threads_m": schedule.b_threads_m,
-        "decode_pos": schedule.decode_pos,
-        "evict_b": schedule.evict_b,
-    }
-    attrs = {
-        (trellis_moe_gluon_w8a8_kernel.arg_names.index(name),): [["tt.divisibility", 16]]
-        for name, ty in signature.items()
-        if ty.startswith("*")
-    }
-    options: dict[str, object] = {
-        "num_warps": schedule.num_warps,
-        **gluon_w8a8_compiler_options(),
-    }
-    return compile_fn(
-        GluonASTSource(
-            trellis_moe_gluon_w8a8_kernel,
-            signature,
-            attrs=attrs,
-            constexprs=constexprs,
-        ),
+    return compile_gluon_kernel(
+        trellis_moe_gluon_w8a8_kernel,
         target,
-        options,
+        constexprs={
+            "block_m": schedule.block_m,
+            "block_n": schedule.block_n,
+            "block_k": schedule.block_k,
+            "warps_m": schedule.warps_m,
+            "num_warps_cfg": schedule.num_warps,
+            "block_size": block_size,
+            "accumulator_seed": accumulator_seed,
+            "gather_free": gather_free,
+            "b_threads_m": schedule.b_threads_m,
+            "decode_pos": schedule.decode_pos,
+            "evict_b": schedule.evict_b,
+        },
+        overrides={"out_ptr": TRITON_FLOAT_POINTER_TYPES[out_dtype]},
+        options=gluon_w8a8_compiler_options(),
+        num_warps=schedule.num_warps,
+        compile_fn=compile_fn,
     )
 
 
