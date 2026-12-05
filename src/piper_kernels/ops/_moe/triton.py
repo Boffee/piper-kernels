@@ -25,7 +25,7 @@ from piper_kernels.ops._linear.convrot.int8 import _backend as int8_backend_mod
 from piper_kernels.ops._linear.convrot.int8.triton import splitk_accumulator_seed
 from piper_kernels.weights.trellis._triton import decode_slots_int8_out
 
-from . import _int8_triton, _ops, _policy, _schedule, _unquantized_triton
+from . import _int8_gemv_gluon, _int8_triton, _ops, _policy, _schedule, _unquantized_triton
 from ._compile import compile_moe_kernels
 from ._routing_triton import (
     ChunkRouting,
@@ -43,7 +43,7 @@ from .reference import _ActivationConfig
 if TYPE_CHECKING:
     from piper_kernels.ops._linear.convrot.int8._backend import LinearBackend, LinearExecutionPlan
 
-    from ._amd.policy import Rdna4MoeGluonW8A8Schedule, Rdna4MoeRawInt8GemvSchedule
+    from ._amd.policy import Rdna4MoeGluonW8A8Schedule
     from ._nvidia.policy import NvidiaMoeGluonW8A8Schedule
 
 
@@ -885,15 +885,7 @@ def _dispatch_int8_prefill_chunks(
         )
 
 
-def _select_rdna4_int8_gemv_pair(
-    ctx: _MoERunContext,
-    *,
-    batched: bool,
-    chunk_rows: int,
-    logical_dtype: torch.dtype,
-) -> tuple[Rdna4MoeRawInt8GemvSchedule, Rdna4MoeRawInt8GemvSchedule] | None:
-    if not ctx.target.is_amd_hip:
-        return None
+def _int8_gemv_weights_aligned(ctx: _MoERunContext) -> bool:
     w = ctx.weights
     assert w.gate_up_scale is not None
     assert w.down_scale is not None
@@ -908,33 +900,11 @@ def _select_rdna4_int8_gemv_pair(
             or qdata.data_ptr() % 4 != 0
             or scale.stride(1) != 1
         ):
-            return None
-    from ._amd import policy as _amd_policy  # noqa: PLC0415
-
-    up_sched = _amd_policy.select_rdna4_int8_gemv_schedule(
-        ctx.target,
-        batched=batched,
-        chunk_rows=chunk_rows,
-        logical_dtype=logical_dtype,
-        out_features=ctx.gate_up_out,
-        in_features=ctx.hidden_size,
-        is_down=False,
-    )
-    dn_sched = _amd_policy.select_rdna4_int8_gemv_schedule(
-        ctx.target,
-        batched=batched,
-        chunk_rows=chunk_rows,
-        logical_dtype=logical_dtype,
-        out_features=ctx.hidden_size,
-        in_features=ctx.intermediate_size,
-        is_down=True,
-    )
-    if up_sched is None or dn_sched is None:
-        return None
-    return up_sched, dn_sched
+            return False
+    return True
 
 
-def _try_dispatch_rdna4_int8_gemv(
+def _try_dispatch_int8_gemv(
     ctx: _MoERunContext,
     input_2d: torch.Tensor,
     ids_2d: torch.Tensor,
@@ -944,27 +914,36 @@ def _try_dispatch_rdna4_int8_gemv(
     out_2d: torch.Tensor,
     *,
     int8_backend: LinearBackend,
-    batched: bool,
+    regime: str,
     chunk_rows: int,
 ) -> bool:
-    """Run RDNA4 zero-spill wave32 ``v_dot4_i32_i8`` ConvRot INT8 MoE GEMV for M=1..4."""
+    """Run shared zero-SMEM Gluon ConvRot INT8 MoE GEMV on NVIDIA SM80+ and AMD RDNA4."""
+    if not _int8_gemv_weights_aligned(ctx):
+        return False
     rows = input_2d.shape[0]
     top_k = ids_2d.shape[1]
-    gemv_pair = _select_rdna4_int8_gemv_pair(
-        ctx,
-        batched=batched,
+    gemv_pair = _policy.select_raw_int8_gemv_pair(
+        ctx.target,
+        regime=regime,
+        rows=rows,
         chunk_rows=min(rows, chunk_rows),
+        top_k=top_k,
+        num_slots=ctx.num_slots,
+        active_slots_hint=ctx.active_slots_hint,
         logical_dtype=out_2d.dtype,
+        hidden_size=ctx.hidden_size,
+        intermediate_size=ctx.intermediate_size,
+        gate_up_out=ctx.gate_up_out,
     )
     if gemv_pair is None:
         return False
-
-    from ._amd import int8_gemv as _amd_int8_gemv  # noqa: PLC0415
 
     w = ctx.weights
     assert w.gate_up_scale is not None
     assert w.down_scale is not None
     up_sched, down_sched = gemv_pair
+    batched = regime != "m1"
+    is_amd_hip = ctx.target.is_amd_hip
     up_prep_plan = (
         None
         if prepared_data is not None
@@ -980,10 +959,10 @@ def _try_dispatch_rdna4_int8_gemv(
         up_prep_plan=up_prep_plan,
     )
     num_sms = device_sm_count(input_2d.device)
-    up_step_k = 128 * _amd_int8_gemv.resolve_int8_vec_u32(
+    up_step_k = 128 * _int8_gemv_gluon.resolve_int8_vec_u32(
         ctx.hidden_size, w.gate_up_qdata.data_ptr(), w.gate_up_qdata.stride(0)
     )
-    down_step_k = 128 * _amd_int8_gemv.resolve_int8_vec_u32(
+    down_step_k = 128 * _int8_gemv_gluon.resolve_int8_vec_u32(
         ctx.intermediate_size, w.down_qdata.data_ptr(), w.down_qdata.stride(0)
     )
     up_k_iters = triton.cdiv(ctx.hidden_size, up_step_k)
@@ -1033,7 +1012,7 @@ def _try_dispatch_rdna4_int8_gemv(
             output: torch.Tensor,
             split_k: int,
         ) -> None:
-            _amd_int8_gemv.launch_rdna4_int8_gemv(
+            _int8_gemv_gluon.launch_int8_gemv(
                 x_q,
                 x_s,
                 w.down_qdata if per_expert_input else w.gate_up_qdata,
@@ -1047,6 +1026,7 @@ def _try_dispatch_rdna4_int8_gemv(
                 batched=batched,
                 per_expert_input=per_expert_input,
                 is_splitk=per_expert_input or split_k > 1,
+                is_amd_hip=is_amd_hip,
                 schedule=down_sched if per_expert_input else up_sched,
             )
 
@@ -1057,7 +1037,7 @@ def _try_dispatch_rdna4_int8_gemv(
             topk_weights_flat: torch.Tensor,
             out_chunk: torch.Tensor,
         ) -> None:
-            _amd_int8_gemv.launch_rdna4_int8_down_fused(
+            _int8_gemv_gluon.launch_int8_down_fused(
                 act_q,
                 act_s,
                 w.down_qdata,
@@ -1069,6 +1049,7 @@ def _try_dispatch_rdna4_int8_gemv(
                 in_features=ctx.intermediate_size,
                 num_slots=ctx.num_slots,
                 accumulate=ctx.accumulate,
+                is_amd_hip=is_amd_hip,
                 schedule=down_sched,
             )
 
@@ -1113,6 +1094,20 @@ def _dispatch_int8_moe(
     )
     regime, chunk_rows = _schedule.select_moe_execution_regime(rows, top_k, bytes_per_pair)
 
+    if _try_dispatch_int8_gemv(
+        ctx,
+        input_2d,
+        ids_2d,
+        weights_2d,
+        prepared_data,
+        prepared_scale,
+        out_2d,
+        int8_backend=int8_backend,
+        regime=regime,
+        chunk_rows=chunk_rows,
+    ):
+        return
+
     if regime == "prefill":
         _dispatch_int8_prefill_chunks(
             ctx,
@@ -1128,19 +1123,6 @@ def _dispatch_int8_moe(
         return
 
     batched = regime == "batched"
-    if ctx.target.is_amd_hip and _try_dispatch_rdna4_int8_gemv(
-        ctx,
-        input_2d,
-        ids_2d,
-        weights_2d,
-        prepared_data,
-        prepared_scale,
-        out_2d,
-        int8_backend=int8_backend,
-        batched=batched,
-        chunk_rows=chunk_rows,
-    ):
-        return
     up_prep_plan = (
         None
         if prepared_data is not None

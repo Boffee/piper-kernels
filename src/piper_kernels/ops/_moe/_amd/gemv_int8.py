@@ -26,41 +26,9 @@ from piper_kernels.weights.trellis._amd.gemv_int8 import (
     gluon_int8_dot4_gemv_accumulate_k_blocks,
 )
 
+from .._int8_gemv_gluon import _gluon_resolve_slot, _gluon_unpack_2d_tile_pid
 from .._routing_triton import ChunkRouting, moe_2d_tile_grid
 from .policy import Rdna4MoeInt8GemvSchedule
-
-
-@gluon.jit
-def _gluon_unpack_2d_tile_pid(n_tiles):
-    """Unpack ``(pid_n, item_idx)`` from ``moe_2d_tile_grid`` layout."""
-    pid_0 = gl.program_id(0)
-    pid_n = pid_0 % n_tiles
-    item_idx = pid_0 // n_tiles
-    if gl.num_programs(1) > 1:
-        items_per_x = gl.num_programs(0) // n_tiles
-        item_idx = gl.program_id(1) * items_per_x + item_idx
-    return pid_n, item_idx
-
-
-@gluon.jit
-def _gluon_resolve_slot(
-    topk_ids_ptr,
-    expert_to_slot_ptr,
-    k_idx,
-    num_experts,
-    num_slots,
-    has_slot_map: gl.constexpr,
-):
-    """Resolve logical expert ID for ``k_idx`` to a slot index, or ``-1`` on miss."""
-    expert_id = gl.load(topk_ids_ptr + k_idx).to(gl.int64)
-    if has_slot_map:
-        in_range = (expert_id >= 0) & (expert_id < num_experts)
-        safe_expert = gl.where(in_range, expert_id, 0)
-        slot = gl.load(expert_to_slot_ptr + safe_expert).to(gl.int64)
-        slot = gl.where(in_range, slot, -1)
-    else:
-        slot = expert_id
-    return gl.where((slot >= 0) & (slot < num_slots), slot, -1)
 
 
 @gluon.jit
