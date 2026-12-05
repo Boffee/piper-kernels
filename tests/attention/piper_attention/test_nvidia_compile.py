@@ -443,6 +443,14 @@ def test_trellis_kv_nvidia_viterbi_encoder_zero_spills(
     assert "set.lt.u32.f16x2" in compiled.asm["ptx"]
 
 
+def _select_trellis_decode_kernel(sched: _trellis_nvidia.policy.TrellisKVDecodeSchedule):
+    if sched.mode == 0:
+        return _trellis_nvidia.attention._trellis_decode_m0_nvidia_kernel
+    if sched.warp_specialized:
+        return _trellis_nvidia.attention._trellis_prefill_m1_ws_sm12x_nvidia_kernel
+    return _trellis_nvidia.attention._trellis_prefill_m1_nvidia_kernel
+
+
 @pytest.mark.parametrize("architecture", _TRELLIS_KV_NVIDIA_ARCHS)
 @pytest.mark.parametrize(
     ("head_dim", "m_real", "k_bpw", "v_bpw", "sparse", "per_query", "windowed"),
@@ -504,15 +512,7 @@ def test_trellis_kv_nvidia_decode_zero_spills(
     options: dict[str, object] = {"num_warps": sched.num_warps}
     if sched.maxnreg is not None:
         options["maxnreg"] = sched.maxnreg
-    kernel = (
-        _trellis_nvidia.attention._trellis_decode_m0_nvidia_kernel
-        if sched.mode == 0
-        else (
-            _trellis_nvidia.attention._trellis_prefill_m1_ws_sm12x_nvidia_kernel
-            if sched.warp_specialized
-            else _trellis_nvidia.attention._trellis_prefill_m1_nvidia_kernel
-        )
-    )
+    kernel = _select_trellis_decode_kernel(sched)
     compiled, spills = compile_with_spill_stores(
         GluonASTSource(
             kernel,
@@ -814,15 +814,7 @@ def test_trellis_kv_nvidia_sparse_union_and_fallback_zero_spills(architecture: i
         sched = _trellis_nvidia.policy.select_decode_schedule(
             acc_target, head_dim=head_dim, m_real=m_real
         )
-        kern = (
-            _trellis_nvidia.attention._trellis_decode_m0_nvidia_kernel
-            if sched.mode == 0
-            else (
-                _trellis_nvidia.attention._trellis_prefill_m1_ws_sm12x_nvidia_kernel
-                if sched.warp_specialized
-                else _trellis_nvidia.attention._trellis_prefill_m1_nvidia_kernel
-            )
-        )
+        kern = _select_trellis_decode_kernel(sched)
         consts = {
             "GQA": 8,
             "PACK_GQA": bool(spq or m_real < 64),
@@ -895,11 +887,7 @@ def test_trellis_kv_nvidia_sparse_union_hash_sm86_sm121_zero_spills(architecture
         opts: dict[str, object] = {"num_warps": sched.num_warps}
         if sched.maxnreg is not None:
             opts["maxnreg"] = sched.maxnreg
-        kern = (
-            _trellis_nvidia.attention._trellis_prefill_m1_ws_sm12x_nvidia_kernel
-            if sched.warp_specialized
-            else _trellis_nvidia.attention._trellis_prefill_m1_nvidia_kernel
-        )
+        kern = _select_trellis_decode_kernel(sched)
         compiled, spills = compile_with_spill_stores(
             GluonASTSource(
                 kern,
