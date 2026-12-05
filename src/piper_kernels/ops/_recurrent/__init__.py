@@ -8,7 +8,6 @@ from ._ops import (
     NormGateType,
     ResidualScaleMode,
     causal_conv1d,
-    hc_gate_mix,
     rms_norm,
 )
 
@@ -18,7 +17,6 @@ __all__ = [
     "ResidualScaleMode",
     "causal_conv1d",
     "gated_delta_net",
-    "hc_gate_mix",
     "rms_norm",
     "softplus_decay_gates",
 ]

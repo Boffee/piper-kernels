@@ -284,7 +284,11 @@ def _bench_grouped_hc(dtype: torch.dtype, *, cudagraph: bool = False) -> None:
                     cudagraph=cudagraph,
                 )
                 mix_ref_us = _bench_us(
-                    lambda g_=gate_up, x_=x4: recurrent_ref.hc_gate_mix_reference(g_, x_),
+                    lambda g_=gate_up, x_=x4: (
+                        (torch.sigmoid(g_.unflatten(-1, x_.shape[-2:]).float()) * x_.float()).mean(
+                            dim=-2
+                        )
+                    ).to(x_.dtype),
                     warmup=5,
                     iters=25,
                     cudagraph=cudagraph,

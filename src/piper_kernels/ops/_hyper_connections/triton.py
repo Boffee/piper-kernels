@@ -1,7 +1,6 @@
-"""Pure-Triton Hyper-Connections stream-mix kernel (and RMSNorm kernel re-exports)."""
+"""Pure-Triton Hyper-Connections stream-mixing kernels."""
 
 # Triton JIT kernels do not use Python runtime type annotations or narrow signatures.
-# ruff: noqa: ANN001, ANN202, PLR0913, PLR0917
 # pyright: reportArgumentType=false, reportAttributeAccessIssue=false, reportCallIssue=false, reportGeneralTypeIssues=false, reportIndexIssue=false
 
 from __future__ import annotations
@@ -12,12 +11,7 @@ import torch
 import triton
 import triton.language as tl
 
-from piper_kernels._rms_norm.triton import (
-    _collapse_2d_row_stride,
-    can_launch_rms_norm,
-    rms_norm_kernel,
-    rms_norm_triton,
-)
+from piper_kernels._rms_norm.triton import _collapse_2d_row_stride
 from piper_kernels._triton.runtime import device_context
 
 _HC_MIX_SMALL_ROWS_MAX = 16
@@ -130,9 +124,6 @@ def hc_gate_mix_triton(gate: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
 
 __all__ = [
     "can_launch_hc_gate_mix",
-    "can_launch_rms_norm",
     "hc_gate_mix_kernel",
     "hc_gate_mix_triton",
-    "rms_norm_kernel",
-    "rms_norm_triton",
 ]
