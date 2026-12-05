@@ -29,6 +29,7 @@ _SUITE = (
     "tests/linear/convrot/int8/test_static_input.py",
     "tests/linear/convrot/trellis/test_trellis_linear.py",
     "tests/moe/test_moe.py",
+    "tests/moe/test_moe_router.py",
     "tests/trellis_format/test_decode.py",
     "tests/weights/convrot/int8/test_trellis.py",
     "tests/ffn",

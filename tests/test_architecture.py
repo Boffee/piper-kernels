@@ -46,6 +46,7 @@ _REGISTERED_CUSTOM_OPS = frozenset(
         "piper_kernels::gated_delta_net",
         "piper_kernels::moe_ffn",
         "piper_kernels::moe_ffn_",
+        "piper_kernels::moe_router",
         "piper_kernels::piper_attention",
         "piper_kernels::sparse_indexer_topk",
         "piper_kernels::sparse_piper_attention",
