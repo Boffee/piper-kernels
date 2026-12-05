@@ -16,6 +16,7 @@ from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.weights.trellis._layout import validate_block_size
 from piper_kernels.weights.trellis._triton import _decode_stream_flags, decode_int8_kernel
 
+from ._policy import MAX_MULTI_GEMV_PROJS
 from ._splitk_reduce import compile_w8a8_splitk_reduce
 
 
@@ -31,6 +32,7 @@ def _compile_amd_kernels(  # noqa: PLR0913
     input_dtype: torch.dtype,
     bias_dtype: torch.dtype | None,
     num_sms: int,
+    num_projs: int,
     compile_fn: TritonCompileFn,
 ) -> None:
     from ._amd.policy import (  # noqa: PLC0415
@@ -47,6 +49,21 @@ def _compile_amd_kernels(  # noqa: PLR0913
         block_size=block_size,
         input_dtype=input_dtype,
     )
+    if num_projs > 1:
+        if int8_gemv_schedule is not None and int8_gemv_schedule.split_k == 1:
+            from ._amd.gemv_int8 import compile_int8_multi_gemv  # noqa: PLC0415
+
+            compiled["gemv_int8_multi"] = compile_int8_multi_gemv(
+                target,
+                num_projs=num_projs,
+                schedule=int8_gemv_schedule,
+                block_size=block_size,
+                input_dtype=input_dtype,
+                bias_dtype=bias_dtype,
+                fast_bpr2=(input_features // block_size) == 2,
+                compile_fn=compile_fn,
+            )
+        return
     if int8_gemv_schedule is not None:
         from ._amd.gemv_int8 import compile_int8_gemv  # noqa: PLC0415
 
@@ -112,6 +129,7 @@ def _compile_nvidia_kernels(  # noqa: PLR0913
     input_dtype: torch.dtype,
     bias_dtype: torch.dtype | None,
     num_sms: int,
+    num_projs: int,
     compile_fn: TritonCompileFn,
 ) -> None:
     from ._nvidia.policy import (  # noqa: PLC0415
@@ -128,6 +146,20 @@ def _compile_nvidia_kernels(  # noqa: PLR0913
         block_size=block_size,
         input_dtype=input_dtype,
     )
+    if num_projs > 1:
+        if gemv_w8a8_schedule is not None and gemv_w8a8_schedule.split_k == 1:
+            from ._nvidia.gemv_w8a8 import compile_w8a8_multi_gemv  # noqa: PLC0415
+
+            compiled["gemv_w8a8_multi"] = compile_w8a8_multi_gemv(
+                target,
+                num_projs=num_projs,
+                schedule=gemv_w8a8_schedule,
+                block_size=block_size,
+                input_dtype=input_dtype,
+                bias_dtype=bias_dtype,
+                compile_fn=compile_fn,
+            )
+        return
     if gemv_w8a8_schedule is not None:
         from ._nvidia.gemv_w8a8 import compile_w8a8_gemv  # noqa: PLC0415
 
@@ -223,11 +255,14 @@ def compile_trellis_kernels(
     input_dtype: torch.dtype,
     bias_dtype: torch.dtype | None = None,
     num_sms: int = 64,
+    num_projs: int = 1,
     compile_fn: TritonCompileFn = default_triton_compile,
 ) -> dict[str, triton.compiler.CompiledKernel]:
     """Compile production Trellis W8A8 linear kernels (vendor Gluon or INT8 scratch decode)."""
     if rows <= 0 or out_features <= 0 or input_features <= 0 or num_sms <= 0:
         raise ValueError("Workload dimensions and SM count must be positive integers")
+    if not 1 <= num_projs <= MAX_MULTI_GEMV_PROJS:
+        raise ValueError(f"num_projs must be in 1..{MAX_MULTI_GEMV_PROJS}, got {num_projs}")
     validate_block_size(block_size)
     if input_features % block_size:
         raise ValueError(
@@ -252,6 +287,7 @@ def compile_trellis_kernels(
             input_dtype=input_dtype,
             bias_dtype=bias_dtype,
             num_sms=num_sms,
+            num_projs=num_projs,
             compile_fn=compile_fn,
         )
     elif accel.is_nvidia_cuda:
@@ -266,9 +302,10 @@ def compile_trellis_kernels(
             input_dtype=input_dtype,
             bias_dtype=bias_dtype,
             num_sms=num_sms,
+            num_projs=num_projs,
             compile_fn=compile_fn,
         )
-    if not compiled:
+    if not compiled and num_projs == 1:
         compiled["decode"] = _compile_decode_kernel(
             target, accel, block_size=block_size, compile_fn=compile_fn
         )

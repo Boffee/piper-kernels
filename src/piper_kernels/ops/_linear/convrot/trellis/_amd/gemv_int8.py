@@ -25,7 +25,7 @@ from piper_kernels.weights.trellis._amd.gemv_int8 import (
     gluon_int8_dot4_gemv_accumulate_k_blocks,
 )
 
-from .._policy import GluonW8A8Launch
+from .._policy import MAX_MULTI_GEMV_PROJS, GluonW8A8Launch, TrellisMultiGemvSlots
 from .._splitk_reduce import launch_w8a8_splitk_reduce
 from .policy import Rdna4Int8GemvSchedule
 
@@ -91,15 +91,8 @@ def _store_int8_row(
         gl.store(out_ptr + off, val.to(out_ptr.dtype.element_ty), mask=m_in)
 
 
-@gluon.jit(
-    do_not_specialize=[
-        "rows",
-        "out_features",
-        "blocks_per_row",
-        "split_k",
-    ]
-)
-def trellis_int8_dot4_gemv_kernel(
+@gluon.jit
+def _run_int8_gemv_row(
     xq_u32_ptr,
     x_scale_ptr,
     bs_u8_ptr,
@@ -108,33 +101,29 @@ def trellis_int8_dot4_gemv_kernel(
     bias_ptr,
     row_offsets_ptr,
     out_ptr,
-    rows,
+    local_n,
     out_features,
+    pid_m,
+    pid_k,
+    rows,
     blocks_per_row,
     split_k,
+    has_bias_active,
     block_size: gl.constexpr,
     block_m: gl.constexpr,
     is_splitk: gl.constexpr,
     has_bias: gl.constexpr,
     unroll_k: gl.constexpr,
-    fast_bpr2: gl.constexpr = False,
+    fast_bpr2: gl.constexpr,
 ):
-    """Fused RDNA4 wave32 ``ds_bpermute_b32`` + ``v_dot4_i32_i8`` Split-K W8A8 Linear GEMV."""
-    gl.static_assert((block_m >= 1) & (block_m <= 8))
-
-    pid_n = gl.program_id(0)
-    if pid_n >= out_features:
-        return
-    pid_m = gl.program_id(1)
-    pid_k = gl.program_id(2) if is_splitk else gl.full((), 0, gl.int32)
-    n0 = pid_n
+    """Shared RDNA4 wave32 row decode, ``v_dot4_i32_i8`` K-loop, and epilogue store."""
     bpr64 = blocks_per_row.to(gl.int64)
-    row0_blk = n0.to(gl.int64) * bpr64
+    row0_blk = local_n.to(gl.int64) * bpr64
     num_steps: gl.constexpr = block_size // 2
 
     base_off = gl.load(row_offsets_ptr).to(gl.int64)
-    row_off = gl.load(row_offsets_ptr + n0).to(gl.int64)
-    row_next = gl.load(row_offsets_ptr + n0 + 1).to(gl.int64)
+    row_off = gl.load(row_offsets_ptr + local_n).to(gl.int64)
+    row_next = gl.load(row_offsets_ptr + local_n + 1).to(gl.int64)
     rel_off = row_off - base_off
     width_bytes = (row_next - row_off).to(gl.int32)
     row0_base = gl.maximum(rel_off, 0) * bpr64
@@ -179,17 +168,82 @@ def trellis_int8_dot4_gemv_kernel(
         fast_bpr2=fast_bpr2,
     )
 
-    rs0 = gl.load(rscale_ptr + n0) if not is_splitk else 0.0
-    bi0 = gl.load(bias_ptr + n0).to(gl.float32) if (has_bias and not is_splitk) else 0.0
+    rs0 = gl.load(rscale_ptr + local_n) if not is_splitk else 0.0
+    if has_bias and not is_splitk:
+        bi0 = gl.load(bias_ptr + local_n, mask=has_bias_active, other=0.0).to(gl.float32)
+    else:
+        bi0 = 0.0
     for mi in gl.static_range(block_m):
         acc0 = (
             a0_0 if mi == 0 else a0_1 if mi == 1 else a0_2 if mi == 2 else a0_3 if mi == 3 else
             a0_4 if mi == 4 else a0_5 if mi == 5 else a0_6 if mi == 6 else a0_7
         )  # fmt: skip
         _store_int8_row(
-            acc0, x_scale_ptr, out_ptr, rs0, bi0, m0 + mi, rows, out_features, n0, pid_k,
+            acc0, x_scale_ptr, out_ptr, rs0, bi0, m0 + mi, rows, out_features, local_n, pid_k,
             is_splitk,
         )  # fmt: skip
+
+
+@gluon.jit(
+    do_not_specialize=[
+        "rows",
+        "out_features",
+        "blocks_per_row",
+        "split_k",
+    ]
+)
+def trellis_int8_dot4_gemv_kernel(
+    xq_u32_ptr,
+    x_scale_ptr,
+    bs_u8_ptr,
+    bscale_u8_ptr,
+    rscale_ptr,
+    bias_ptr,
+    row_offsets_ptr,
+    out_ptr,
+    rows,
+    out_features,
+    blocks_per_row,
+    split_k,
+    block_size: gl.constexpr,
+    block_m: gl.constexpr,
+    is_splitk: gl.constexpr,
+    has_bias: gl.constexpr,
+    unroll_k: gl.constexpr,
+    fast_bpr2: gl.constexpr = False,
+):
+    """Fused RDNA4 wave32 ``ds_bpermute_b32`` + ``v_dot4_i32_i8`` Split-K W8A8 Linear GEMV."""
+    gl.static_assert((block_m >= 1) & (block_m <= 8))
+
+    pid_n = gl.program_id(0)
+    if pid_n >= out_features:
+        return
+    pid_m = gl.program_id(1)
+    pid_k = gl.program_id(2) if is_splitk else gl.full((), 0, gl.int32)
+    _run_int8_gemv_row(
+        xq_u32_ptr,
+        x_scale_ptr,
+        bs_u8_ptr,
+        bscale_u8_ptr,
+        rscale_ptr,
+        bias_ptr,
+        row_offsets_ptr,
+        out_ptr,
+        pid_n,
+        out_features,
+        pid_m,
+        pid_k,
+        rows,
+        blocks_per_row,
+        split_k,
+        True,
+        block_size=block_size,
+        block_m=block_m,
+        is_splitk=is_splitk,
+        has_bias=has_bias,
+        unroll_k=unroll_k,
+        fast_bpr2=fast_bpr2,
+    )
 
 
 def launch_w8a8_gemv(
@@ -339,8 +393,337 @@ def compile_int8_gemv(
     )
 
 
+@gluon.jit
+def _select_amd_multi_proj(
+    pid_n,
+    bs0_ptr,
+    bscale0_ptr,
+    rscale0_ptr,
+    bias0_ptr,
+    roff0_ptr,
+    out0_ptr,
+    n0,
+    bs1_ptr,
+    bscale1_ptr,
+    rscale1_ptr,
+    bias1_ptr,
+    roff1_ptr,
+    out1_ptr,
+    n1,
+    bs2_ptr,
+    bscale2_ptr,
+    rscale2_ptr,
+    bias2_ptr,
+    roff2_ptr,
+    out2_ptr,
+    n2,
+    bs3_ptr,
+    bscale3_ptr,
+    rscale3_ptr,
+    bias3_ptr,
+    roff3_ptr,
+    out3_ptr,
+    n3,
+    num_projs: gl.constexpr,
+    bias_mask: gl.constexpr,
+):
+    """Uniform scalar SGPR projection pointer selection for RDNA4 multi-projection GEMV."""
+    c01 = n0 + n1
+    c012 = c01 + n2
+    if num_projs >= 4 and pid_n >= c012:
+        return (
+            pid_n - c012,
+            n3,
+            bs3_ptr,
+            bscale3_ptr,
+            rscale3_ptr,
+            bias3_ptr,
+            roff3_ptr,
+            out3_ptr,
+            (bias_mask & 8) != 0,
+        )
+    if num_projs >= 3 and pid_n >= c01:
+        return (
+            pid_n - c01,
+            n2,
+            bs2_ptr,
+            bscale2_ptr,
+            rscale2_ptr,
+            bias2_ptr,
+            roff2_ptr,
+            out2_ptr,
+            (bias_mask & 4) != 0,
+        )
+    if pid_n >= n0:
+        return (
+            pid_n - n0,
+            n1,
+            bs1_ptr,
+            bscale1_ptr,
+            rscale1_ptr,
+            bias1_ptr,
+            roff1_ptr,
+            out1_ptr,
+            (bias_mask & 2) != 0,
+        )
+    return (
+        pid_n,
+        n0,
+        bs0_ptr,
+        bscale0_ptr,
+        rscale0_ptr,
+        bias0_ptr,
+        roff0_ptr,
+        out0_ptr,
+        (bias_mask & 1) != 0,
+    )
+
+
+@gluon.jit(
+    do_not_specialize=[
+        "rows",
+        "n0",
+        "n1",
+        "n2",
+        "n3",
+        "blocks_per_row",
+    ]
+)
+def trellis_int8_dot4_multi_gemv_kernel(
+    xq_u32_ptr,
+    x_scale_ptr,
+    bs0_ptr,
+    bscale0_ptr,
+    rscale0_ptr,
+    bias0_ptr,
+    roff0_ptr,
+    out0_ptr,
+    n0,
+    bs1_ptr,
+    bscale1_ptr,
+    rscale1_ptr,
+    bias1_ptr,
+    roff1_ptr,
+    out1_ptr,
+    n1,
+    bs2_ptr,
+    bscale2_ptr,
+    rscale2_ptr,
+    bias2_ptr,
+    roff2_ptr,
+    out2_ptr,
+    n2,
+    bs3_ptr,
+    bscale3_ptr,
+    rscale3_ptr,
+    bias3_ptr,
+    roff3_ptr,
+    out3_ptr,
+    n3,
+    rows,
+    blocks_per_row,
+    num_projs: gl.constexpr,
+    block_size: gl.constexpr,
+    block_m: gl.constexpr,
+    bias_mask: gl.constexpr,
+    unroll_k: gl.constexpr,
+    fast_bpr2: gl.constexpr = False,
+):
+    """Fused RDNA4 wave32 ``v_dot4_i32_i8`` GEMV across 2..4 sibling Trellis weights."""
+    gl.static_assert((block_m >= 1) & (block_m <= 8))
+    gl.static_assert((num_projs >= 2) & (num_projs <= 4))
+
+    pid_n = gl.program_id(0)
+    total_n = n0 + n1 + (n2 if num_projs >= 3 else 0) + (n3 if num_projs >= 4 else 0)
+    if pid_n >= total_n:
+        return
+    pid_m = gl.program_id(1)
+    (
+        local_n,
+        out_n,
+        bs_ptr,
+        bscale_ptr,
+        rscale_ptr,
+        bias_ptr,
+        roff_ptr,
+        out_ptr,
+        has_bias_p,
+    ) = _select_amd_multi_proj(
+        pid_n,
+        bs0_ptr,
+        bscale0_ptr,
+        rscale0_ptr,
+        bias0_ptr,
+        roff0_ptr,
+        out0_ptr,
+        n0,
+        bs1_ptr,
+        bscale1_ptr,
+        rscale1_ptr,
+        bias1_ptr,
+        roff1_ptr,
+        out1_ptr,
+        n1,
+        bs2_ptr,
+        bscale2_ptr,
+        rscale2_ptr,
+        bias2_ptr,
+        roff2_ptr,
+        out2_ptr,
+        n2,
+        bs3_ptr,
+        bscale3_ptr,
+        rscale3_ptr,
+        bias3_ptr,
+        roff3_ptr,
+        out3_ptr,
+        n3,
+        num_projs=num_projs,
+        bias_mask=bias_mask,
+    )
+
+    _run_int8_gemv_row(
+        xq_u32_ptr,
+        x_scale_ptr,
+        bs_ptr,
+        bscale_ptr,
+        rscale_ptr,
+        bias_ptr,
+        roff_ptr,
+        out_ptr,
+        local_n,
+        out_n,
+        pid_m,
+        gl.full((), 0, gl.int32),
+        rows,
+        blocks_per_row,
+        1,
+        has_bias_p,
+        block_size=block_size,
+        block_m=block_m,
+        is_splitk=False,
+        has_bias=(bias_mask != 0),
+        unroll_k=unroll_k,
+        fast_bpr2=fast_bpr2,
+    )
+
+
+def launch_w8a8_multi_gemv(
+    input_qdata: torch.Tensor,
+    input_scale: torch.Tensor,
+    slots: TrellisMultiGemvSlots,
+    *,
+    schedule: Rdna4Int8GemvSchedule,
+) -> bool:
+    """Launch fused RDNA4 multi-projection W8A8 GEMV across 2..4 aligned siblings."""
+    x_align = 8 if slots.block_size == 256 else 4
+    if (
+        schedule.split_k != 1
+        or input_qdata.data_ptr() % x_align != 0
+        or any(
+            bs.data_ptr() % 4 != 0 or bs.numel() < 4 for bs in slots.bitstreams[: slots.num_projs]
+        )
+    ):
+        return False
+
+    grid_n = _resolve_int8_gemv_grid_n(
+        slots.total_n,
+        block_m=schedule.block_m,
+        num_warps=schedule.num_warps,
+        is_splitk=False,
+    )
+    fast_bpr2 = (schedule.block_m == 1) and (slots.blocks_per_row == 2)
+    grid = (grid_n, triton.cdiv(slots.m, schedule.block_m))
+    proj_args = [
+        arg
+        for i in range(MAX_MULTI_GEMV_PROJS)
+        for arg in (
+            slots.bitstreams[i],
+            slots.block_scales[i],
+            slots.scales[i],
+            slots.biases[i],
+            slots.row_offsets[i],
+            slots.outputs[i],
+            slots.ns[i],
+        )
+    ]
+    with device_context(input_qdata.device):
+        trellis_int8_dot4_multi_gemv_kernel[grid](
+            input_qdata.view(torch.uint32),
+            input_scale.reshape(-1),
+            *proj_args,
+            slots.m,
+            slots.blocks_per_row,
+            num_projs=slots.num_projs,
+            block_size=slots.block_size,
+            block_m=schedule.block_m,
+            bias_mask=slots.bias_mask,
+            unroll_k=schedule.unroll_k,
+            fast_bpr2=fast_bpr2,
+            num_warps=schedule.num_warps,
+        )
+    return True
+
+
+def compile_int8_multi_gemv(
+    target: GPUTarget,
+    *,
+    num_projs: int,
+    schedule: Rdna4Int8GemvSchedule,
+    block_size: int,
+    input_dtype: torch.dtype,
+    bias_dtype: torch.dtype | None = None,
+    fast_bpr2: bool = False,
+    compile_fn: TritonCompileFn = default_triton_compile,
+) -> triton.compiler.CompiledKernel:
+    """Compile the RDNA4 multi-projection W8A8 GEMV kernel offline for ``target``."""
+    out_ty = TRITON_FLOAT_POINTER_TYPES[input_dtype]
+    bias_ty = out_ty if bias_dtype is None else TRITON_FLOAT_POINTER_TYPES[bias_dtype]
+    bias_mask = ((1 << num_projs) - 1) if bias_dtype is not None else 0
+    signature: dict[str, str] = {"xq_u32_ptr": "*u32", "x_scale_ptr": "*fp32"}
+    for i in range(4):
+        signature.update(
+            {
+                f"bs{i}_ptr": "*u8",
+                f"bscale{i}_ptr": "*u8",
+                f"rscale{i}_ptr": "*fp32",
+                f"bias{i}_ptr": bias_ty,
+                f"roff{i}_ptr": "*i32",
+                f"out{i}_ptr": out_ty,
+                f"n{i}": "i32",
+            }
+        )
+    signature.update({"rows": "i32", "blocks_per_row": "i32"})
+    constexprs: dict[str, object] = {
+        "num_projs": num_projs,
+        "block_size": block_size,
+        "block_m": schedule.block_m,
+        "bias_mask": bias_mask,
+        "unroll_k": schedule.unroll_k,
+        "fast_bpr2": (schedule.block_m == 1) and fast_bpr2,
+    }
+    attrs = {
+        (trellis_int8_dot4_multi_gemv_kernel.arg_names.index(name),): [["tt.divisibility", 16]]
+        for name, ty in signature.items()
+        if ty.startswith("*")
+    }
+    return compile_fn(
+        GluonASTSource(
+            trellis_int8_dot4_multi_gemv_kernel,
+            signature,
+            constexprs=constexprs,
+            attrs=attrs,
+        ),
+        target,
+        {"num_warps": schedule.num_warps},
+    )
+
+
 __all__ = [
     "compile_int8_gemv",
+    "compile_int8_multi_gemv",
     "launch_w8a8_gemv",
+    "launch_w8a8_multi_gemv",
     "trellis_int8_dot4_gemv_kernel",
+    "trellis_int8_dot4_multi_gemv_kernel",
 ]

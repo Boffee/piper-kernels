@@ -57,7 +57,7 @@ from piper_kernels.weights._convrot.trellis.tensor import (
 from piper_kernels.weights._dispatch import QuantizedWeight, is_slot_contiguous
 from piper_kernels.weights._views import require_untransposed
 
-from . import _bias
+from . import _bias, _multi_gemv_triton
 from ._dispatch import linear_autocast_dtype
 from ._storage import same_tensor_storage
 from .convrot.int8 import _backend as int8_backend
@@ -1726,14 +1726,94 @@ def _descriptors_match(left: _PrepDescriptor, right: _PrepDescriptor) -> bool:
     )
 
 
-def _find_matching_prepared(
+def _find_matching_prepared_index(
     cache: list[tuple[_PrepDescriptor, PreparedInput]],
     descriptor: _PrepDescriptor,
-) -> PreparedInput | None:
-    for cached_descriptor, prepared in cache:
+) -> int | None:
+    for idx, (cached_descriptor, _prepared) in enumerate(cache):
         if _descriptors_match(cached_descriptor, descriptor):
-            return prepared
+            return idx
     return None
+
+
+def _execute_batched_projections(
+    prepared_specs: Sequence[
+        tuple[torch.Tensor, torch.Tensor | None, int | torch.SymInt, _PrepDescriptor]
+    ],
+    prepared_per_spec: Sequence[tuple[int, PreparedInput]],
+) -> tuple[torch.Tensor, ...]:
+    """Batch compatible sibling Trellis and floating-point projections into fused launches."""
+    outputs: list[torch.Tensor | None] = [None] * len(prepared_specs)
+    trellis_groups: dict[
+        tuple[int, int, torch.dtype],
+        list[tuple[int, ConvRotTrellisTensor, torch.Tensor | None]],
+    ] = {}
+    float_groups: dict[
+        tuple[int, torch.dtype],
+        list[tuple[int, torch.Tensor, torch.Tensor | None]],
+    ] = {}
+    grad_enabled = torch.is_grad_enabled()
+
+    for idx, ((weight, bias, _in_f, _desc), (prep_idx, prepared)) in enumerate(
+        zip(prepared_specs, prepared_per_spec, strict=True)
+    ):
+        if _is_convrot_trellis(weight):
+            trellis_groups.setdefault((prep_idx, weight.block_size, weight.dtype), []).append(
+                (idx, weight, bias)
+            )
+        elif (
+            not isinstance(weight, QuantizedWeight)
+            and weight.device.type in ("cuda", "meta")
+            and weight.dtype in (torch.float16, torch.bfloat16, torch.float32)
+            and not (
+                grad_enabled
+                and (
+                    prepared.data.requires_grad
+                    or weight.requires_grad
+                    or (bias is not None and bias.requires_grad)
+                )
+            )
+        ):
+            float_groups.setdefault((prep_idx, weight.dtype), []).append((idx, weight, bias))
+
+    for (_prep_idx, block_size, logical_dtype), entries in trellis_groups.items():
+        if len(entries) < 2:
+            continue
+        prepared = prepared_per_spec[entries[0][0]][1]
+        assert prepared.scale is not None
+        batch_outs = trellis_ops.linear_projections(
+            prepared.data,
+            prepared.scale,
+            [w.bitstreams for _, w, _ in entries],
+            [w.block_scales for _, w, _ in entries],
+            [w.scale for _, w, _ in entries],
+            [w.row_offsets for _, w, _ in entries],
+            [b for _, _, b in entries],
+            block_size,
+            logical_dtype,
+        )
+        for (idx, _, _), out in zip(entries, batch_outs, strict=True):
+            outputs[idx] = out
+
+    for (_prep_idx, _dtype), entries in float_groups.items():
+        if len(entries) < 2:
+            continue
+        prepared = prepared_per_spec[entries[0][0]][1]
+        batch_outs = _multi_gemv_triton.unquantized_linear_projections(
+            prepared.data,
+            [w for _, w, _ in entries],
+            [b for _, _, b in entries],
+        )
+        for (idx, _, _), out in zip(entries, batch_outs, strict=True):
+            outputs[idx] = out
+
+    for idx, ((weight, bias, _in_f, _desc), (_prep_idx, prepared)) in enumerate(
+        zip(prepared_specs, prepared_per_spec, strict=True)
+    ):
+        if outputs[idx] is None:
+            outputs[idx] = _execute_validated_linear_prepared(prepared, weight, bias)
+
+    return tuple(out for out in outputs if out is not None)
 
 
 def _validate_projection_siblings(
@@ -2053,10 +2133,10 @@ def linear_projections(  # noqa: PLR0913
         prep_collective_spec = collective_spec
 
     cache: list[tuple[_PrepDescriptor, PreparedInput]] = []
-    outputs: list[torch.Tensor] = []
-    for converted_weight, canonical_bias, in_features, descriptor in prepared_specs:
-        prepared = _find_matching_prepared(cache, descriptor)
-        if prepared is None:
+    prepared_per_spec: list[tuple[int, PreparedInput]] = []
+    for converted_weight, _canonical_bias, in_features, descriptor in prepared_specs:
+        match_idx = _find_matching_prepared_index(cache, descriptor)
+        if match_idx is None:
             prepared = _prepare_validated_input(
                 prep_input,
                 converted_weight,
@@ -2066,11 +2146,10 @@ def linear_projections(  # noqa: PLR0913
                 prep_norm_spec,
                 prep_collective_spec,
             )
+            match_idx = len(cache)
             cache.append((descriptor, prepared))
-        outputs.append(
-            _execute_validated_linear_prepared(prepared, converted_weight, canonical_bias)
-        )
-    return tuple(outputs)
+        prepared_per_spec.append((match_idx, cache[match_idx][1]))
+    return _execute_batched_projections(prepared_specs, prepared_per_spec)
 
 
 __all__ = [

@@ -25,6 +25,7 @@ from piper_kernels.weights.trellis._nvidia import gluon_w8a8_launch_opts
 from piper_kernels.weights.trellis._nvidia.gemv_w8a8 import dp4a_w8a8_gemv_accumulate
 from piper_kernels.weights.trellis._nvidia.isa import gluon_decode_row_bounds
 
+from .._policy import MAX_MULTI_GEMV_PROJS, TrellisMultiGemvSlots
 from .._splitk_reduce import launch_w8a8_splitk_reduce
 from .policy import NvidiaW8A8GemvSchedule
 
@@ -57,16 +58,8 @@ def _store_w8a8_row(
         gl.store(out_ptr + out_row, out.to(out_ptr.dtype.element_ty), mask=n_mask)
 
 
-@gluon.jit(
-    do_not_specialize=[
-        "m",
-        "n",
-        "blocks_per_row",
-        "bitstreams_bytes",
-        "split_k",
-    ]
-)
-def trellis_dp4a_w8a8_gemv_kernel(
+@gluon.jit
+def _run_w8a8_gemv_tile(
     x_u32_ptr,
     x_scale_ptr,
     bs_ptr,
@@ -75,11 +68,15 @@ def trellis_dp4a_w8a8_gemv_kernel(
     row_offsets_ptr,
     bias_ptr,
     out_ptr,
+    local_pid_n,
     m,
     n,
     blocks_per_row,
     bitstreams_bytes,
-    split_k,
+    pid_k,
+    b_start,
+    b_end,
+    has_bias_active,
     block_m: gl.constexpr,
     block_k: gl.constexpr,
     block_size: gl.constexpr,
@@ -88,7 +85,7 @@ def trellis_dp4a_w8a8_gemv_kernel(
     has_bias: gl.constexpr,
     is_splitk: gl.constexpr,
 ):
-    """Fused SM80+ zero-SMEM Gluon ``dp4a`` W8A8 Split-K GEMV for Trellis v4."""
+    """Shared SM80+ zero-SMEM ``dp4a`` W8A8 tile accumulate and epilogue store."""
     gl.static_assert((block_size == 64) | (block_size == 128) | (block_size == 256))
     gl.static_assert(block_k == 128)
     gl.static_assert((block_m >= 1) & (block_m <= 8))
@@ -96,13 +93,6 @@ def trellis_dp4a_w8a8_gemv_kernel(
     block_u32: gl.constexpr = block_size // 4
     k_u32: gl.constexpr = 32
     block_n: gl.constexpr = rows_per_warp * num_warps_cfg
-
-    pid_n = gl.program_id(0)
-    pid_k = gl.program_id(1) if is_splitk else 0
-
-    b_per_split = (blocks_per_row + split_k - 1) // split_k if is_splitk else blocks_per_row
-    b_start = pid_k * b_per_split if is_splitk else 0
-    b_end = gl.minimum(b_start + b_per_split, blocks_per_row) if is_splitk else blocks_per_row
 
     b_layout: gl.constexpr = gl.BlockedLayout(
         [rows_per_warp, 1], [1, k_u32], [num_warps_cfg, 1], [1, 0]
@@ -118,7 +108,7 @@ def trellis_dp4a_w8a8_gemv_kernel(
     acc6 = gl.zeros([block_n, k_u32], gl.int32, layout=b_layout) if block_m >= 7 else acc0
     acc7 = gl.zeros([block_n, k_u32], gl.int32, layout=b_layout) if block_m >= 8 else acc0
 
-    rn = pid_n * block_n + gl.arange(0, block_n, layout=gl.SliceLayout(1, b_layout))
+    rn = local_pid_n * block_n + gl.arange(0, block_n, layout=gl.SliceLayout(1, b_layout))
     n_mask = rn < n
 
     if b_start < b_end:
@@ -156,48 +146,84 @@ def trellis_dp4a_w8a8_gemv_kernel(
         else gl.load(r_scale_ptr + rn, mask=n_mask, other=0.0).to(gl.float32)
     )
     bias_val = (
-        gl.load(bias_ptr + rn, mask=n_mask, other=0.0).to(gl.float32)
+        gl.load(bias_ptr + rn, mask=n_mask & has_bias_active, other=0.0).to(gl.float32)
         if (has_bias and not is_splitk)
         else gl.zeros([block_n], gl.float32, layout=gl.SliceLayout(1, b_layout))
     )
-    _store_w8a8_row(
-        acc0, 0, m, n, rn, n_mask, pid_k, x_scale_ptr, r_sc, bias_val, out_ptr, is_splitk, has_bias
+    for mi in gl.static_range(block_m):
+        acc_i = (
+            acc0 if mi == 0 else acc1 if mi == 1 else acc2 if mi == 2 else acc3 if mi == 3 else
+            acc4 if mi == 4 else acc5 if mi == 5 else acc6 if mi == 6 else acc7
+        )  # fmt: skip
+        _store_w8a8_row(
+            acc_i, mi, m, n, rn, n_mask, pid_k, x_scale_ptr, r_sc, bias_val, out_ptr,
+            is_splitk, has_bias,
+        )  # fmt: skip
+
+
+@gluon.jit(
+    do_not_specialize=[
+        "m",
+        "n",
+        "blocks_per_row",
+        "bitstreams_bytes",
+        "split_k",
+    ]
+)
+def trellis_dp4a_w8a8_gemv_kernel(
+    x_u32_ptr,
+    x_scale_ptr,
+    bs_ptr,
+    b_scale_ptr,
+    r_scale_ptr,
+    row_offsets_ptr,
+    bias_ptr,
+    out_ptr,
+    m,
+    n,
+    blocks_per_row,
+    bitstreams_bytes,
+    split_k,
+    block_m: gl.constexpr,
+    block_k: gl.constexpr,
+    block_size: gl.constexpr,
+    rows_per_warp: gl.constexpr,
+    num_warps_cfg: gl.constexpr,
+    has_bias: gl.constexpr,
+    is_splitk: gl.constexpr,
+):
+    """Fused SM80+ zero-SMEM Gluon ``dp4a`` W8A8 Split-K GEMV for Trellis v4."""
+    pid_n = gl.program_id(0)
+    pid_k = gl.program_id(1) if is_splitk else 0
+    b_per_split = (blocks_per_row + split_k - 1) // split_k if is_splitk else blocks_per_row
+    b_start = pid_k * b_per_split if is_splitk else gl.full((), 0, gl.int32)
+    b_end = gl.minimum(b_start + b_per_split, blocks_per_row) if is_splitk else blocks_per_row
+    _run_w8a8_gemv_tile(
+        x_u32_ptr,
+        x_scale_ptr,
+        bs_ptr,
+        b_scale_ptr,
+        r_scale_ptr,
+        row_offsets_ptr,
+        bias_ptr,
+        out_ptr,
+        pid_n,
+        m,
+        n,
+        blocks_per_row,
+        bitstreams_bytes,
+        pid_k,
+        b_start,
+        b_end,
+        True,
+        block_m=block_m,
+        block_k=block_k,
+        block_size=block_size,
+        rows_per_warp=rows_per_warp,
+        num_warps_cfg=num_warps_cfg,
+        has_bias=has_bias,
+        is_splitk=is_splitk,
     )
-    if block_m >= 2:
-        _store_w8a8_row(
-            acc1, 1, m, n, rn, n_mask, pid_k, x_scale_ptr, r_sc, bias_val, out_ptr, is_splitk,
-            has_bias,
-        )  # fmt: skip
-    if block_m >= 3:
-        _store_w8a8_row(
-            acc2, 2, m, n, rn, n_mask, pid_k, x_scale_ptr, r_sc, bias_val, out_ptr, is_splitk,
-            has_bias,
-        )  # fmt: skip
-    if block_m >= 4:
-        _store_w8a8_row(
-            acc3, 3, m, n, rn, n_mask, pid_k, x_scale_ptr, r_sc, bias_val, out_ptr, is_splitk,
-            has_bias,
-        )  # fmt: skip
-    if block_m >= 5:
-        _store_w8a8_row(
-            acc4, 4, m, n, rn, n_mask, pid_k, x_scale_ptr, r_sc, bias_val, out_ptr, is_splitk,
-            has_bias,
-        )  # fmt: skip
-    if block_m >= 6:
-        _store_w8a8_row(
-            acc5, 5, m, n, rn, n_mask, pid_k, x_scale_ptr, r_sc, bias_val, out_ptr, is_splitk,
-            has_bias,
-        )  # fmt: skip
-    if block_m >= 7:
-        _store_w8a8_row(
-            acc6, 6, m, n, rn, n_mask, pid_k, x_scale_ptr, r_sc, bias_val, out_ptr, is_splitk,
-            has_bias,
-        )  # fmt: skip
-    if block_m >= 8:
-        _store_w8a8_row(
-            acc7, 7, m, n, rn, n_mask, pid_k, x_scale_ptr, r_sc, bias_val, out_ptr, is_splitk,
-            has_bias,
-        )  # fmt: skip
 
 
 def launch_w8a8_gemv(
@@ -344,8 +370,374 @@ def compile_w8a8_gemv(
     )
 
 
+@gluon.jit
+def _select_nvidia_multi_proj(
+    pid_n,
+    bs0_ptr,
+    b_scale0_ptr,
+    r_scale0_ptr,
+    row_offsets0_ptr,
+    bias0_ptr,
+    out0_ptr,
+    n0,
+    bs0_bytes,
+    bs1_ptr,
+    b_scale1_ptr,
+    r_scale1_ptr,
+    row_offsets1_ptr,
+    bias1_ptr,
+    out1_ptr,
+    n1,
+    bs1_bytes,
+    bs2_ptr,
+    b_scale2_ptr,
+    r_scale2_ptr,
+    row_offsets2_ptr,
+    bias2_ptr,
+    out2_ptr,
+    n2,
+    bs2_bytes,
+    bs3_ptr,
+    b_scale3_ptr,
+    r_scale3_ptr,
+    row_offsets3_ptr,
+    bias3_ptr,
+    out3_ptr,
+    n3,
+    bs3_bytes,
+    block_n: gl.constexpr,
+    num_projs: gl.constexpr,
+    bias_mask: gl.constexpr,
+):
+    """Tile-aligned uniform scalar projection selection for NVIDIA multi-projection GEMV."""
+    t0 = (n0 + block_n - 1) // block_n
+    t01 = t0 + (n1 + block_n - 1) // block_n
+    t012 = t01 + ((n2 + block_n - 1) // block_n if num_projs >= 3 else 0)
+    if num_projs >= 4 and pid_n >= t012:
+        return (
+            pid_n - t012,
+            bs3_ptr,
+            b_scale3_ptr,
+            r_scale3_ptr,
+            row_offsets3_ptr,
+            bias3_ptr,
+            out3_ptr,
+            n3,
+            bs3_bytes,
+            (bias_mask & 8) != 0,
+        )
+    if num_projs >= 3 and pid_n >= t01:
+        return (
+            pid_n - t01,
+            bs2_ptr,
+            b_scale2_ptr,
+            r_scale2_ptr,
+            row_offsets2_ptr,
+            bias2_ptr,
+            out2_ptr,
+            n2,
+            bs2_bytes,
+            (bias_mask & 4) != 0,
+        )
+    if pid_n >= t0:
+        return (
+            pid_n - t0,
+            bs1_ptr,
+            b_scale1_ptr,
+            r_scale1_ptr,
+            row_offsets1_ptr,
+            bias1_ptr,
+            out1_ptr,
+            n1,
+            bs1_bytes,
+            (bias_mask & 2) != 0,
+        )
+    return (
+        pid_n,
+        bs0_ptr,
+        b_scale0_ptr,
+        r_scale0_ptr,
+        row_offsets0_ptr,
+        bias0_ptr,
+        out0_ptr,
+        n0,
+        bs0_bytes,
+        (bias_mask & 1) != 0,
+    )
+
+
+@gluon.jit(
+    do_not_specialize=[
+        "m",
+        "n0",
+        "bs0_bytes",
+        "n1",
+        "bs1_bytes",
+        "n2",
+        "bs2_bytes",
+        "n3",
+        "bs3_bytes",
+        "blocks_per_row",
+    ]
+)
+def trellis_dp4a_w8a8_multi_gemv_kernel(
+    x_u32_ptr,
+    x_scale_ptr,
+    bs0_ptr,
+    b_scale0_ptr,
+    r_scale0_ptr,
+    row_offsets0_ptr,
+    bias0_ptr,
+    out0_ptr,
+    n0,
+    bs0_bytes,
+    bs1_ptr,
+    b_scale1_ptr,
+    r_scale1_ptr,
+    row_offsets1_ptr,
+    bias1_ptr,
+    out1_ptr,
+    n1,
+    bs1_bytes,
+    bs2_ptr,
+    b_scale2_ptr,
+    r_scale2_ptr,
+    row_offsets2_ptr,
+    bias2_ptr,
+    out2_ptr,
+    n2,
+    bs2_bytes,
+    bs3_ptr,
+    b_scale3_ptr,
+    r_scale3_ptr,
+    row_offsets3_ptr,
+    bias3_ptr,
+    out3_ptr,
+    n3,
+    bs3_bytes,
+    m,
+    blocks_per_row,
+    num_projs: gl.constexpr,
+    block_m: gl.constexpr,
+    block_k: gl.constexpr,
+    block_size: gl.constexpr,
+    rows_per_warp: gl.constexpr,
+    num_warps_cfg: gl.constexpr,
+    bias_mask: gl.constexpr,
+):
+    """Fused SM80+ zero-SMEM Gluon ``dp4a`` W8A8 GEMV across 2..4 sibling Trellis weights."""
+    gl.static_assert((num_projs >= 2) & (num_projs <= 4))
+    block_n: gl.constexpr = rows_per_warp * num_warps_cfg
+
+    (
+        local_pid_n,
+        bs_ptr,
+        b_scale_ptr,
+        r_scale_ptr,
+        row_offsets_ptr,
+        bias_ptr,
+        out_ptr,
+        n,
+        bitstreams_bytes,
+        has_bias_p,
+    ) = _select_nvidia_multi_proj(
+        gl.program_id(0),
+        bs0_ptr,
+        b_scale0_ptr,
+        r_scale0_ptr,
+        row_offsets0_ptr,
+        bias0_ptr,
+        out0_ptr,
+        n0,
+        bs0_bytes,
+        bs1_ptr,
+        b_scale1_ptr,
+        r_scale1_ptr,
+        row_offsets1_ptr,
+        bias1_ptr,
+        out1_ptr,
+        n1,
+        bs1_bytes,
+        bs2_ptr,
+        b_scale2_ptr,
+        r_scale2_ptr,
+        row_offsets2_ptr,
+        bias2_ptr,
+        out2_ptr,
+        n2,
+        bs2_bytes,
+        bs3_ptr,
+        b_scale3_ptr,
+        r_scale3_ptr,
+        row_offsets3_ptr,
+        bias3_ptr,
+        out3_ptr,
+        n3,
+        bs3_bytes,
+        block_n=block_n,
+        num_projs=num_projs,
+        bias_mask=bias_mask,
+    )
+    _run_w8a8_gemv_tile(
+        x_u32_ptr,
+        x_scale_ptr,
+        bs_ptr,
+        b_scale_ptr,
+        r_scale_ptr,
+        row_offsets_ptr,
+        bias_ptr,
+        out_ptr,
+        local_pid_n,
+        m,
+        n,
+        blocks_per_row,
+        bitstreams_bytes,
+        0,
+        gl.full((), 0, gl.int32),
+        blocks_per_row,
+        has_bias_p,
+        block_m=block_m,
+        block_k=block_k,
+        block_size=block_size,
+        rows_per_warp=rows_per_warp,
+        num_warps_cfg=num_warps_cfg,
+        has_bias=(bias_mask != 0),
+        is_splitk=False,
+    )
+
+
+def _multi_gemv_maxnreg(
+    schedule: NvidiaW8A8GemvSchedule,
+    block_size: int,
+    bias_mask: int,
+) -> int | None:
+    """Resolve ``maxnreg`` for multi-projection GEMV without spurious SM120 spills."""
+    # On SM120 at block_size=128, M=1, ptxas-blackwell naturally uses 79-80 regs with
+    # 0 spills when uncapped, whereas maxnreg=80 triggers a spurious 4-byte spill.
+    if bias_mask != 0 or (block_size == 128 and schedule.block_m == 1):
+        return None
+    return schedule.maxnreg
+
+
+def launch_w8a8_multi_gemv(
+    input_qdata: torch.Tensor,
+    input_scale: torch.Tensor,
+    slots: TrellisMultiGemvSlots,
+    *,
+    schedule: NvidiaW8A8GemvSchedule,
+) -> bool:
+    """Launch SM80+ zero-SMEM Gluon ``dp4a`` W8A8 GEMV across 2..4 aligned siblings."""
+    if (
+        schedule.split_k != 1
+        or input_qdata.data_ptr() % 4 != 0
+        or any(
+            bs.data_ptr() % 4 != 0 or bs.numel() < 4 for bs in slots.bitstreams[: slots.num_projs]
+        )
+    ):
+        return False
+
+    total_tiles = sum(triton.cdiv(n, schedule.block_n) for n in slots.ns[: slots.num_projs])
+    launch_opts = gluon_w8a8_launch_opts(
+        schedule.num_warps,
+        _multi_gemv_maxnreg(schedule, slots.block_size, slots.bias_mask),
+    )
+    proj_args = [
+        arg
+        for i in range(MAX_MULTI_GEMV_PROJS)
+        for arg in (
+            slots.bitstreams[i],
+            slots.block_scales[i],
+            slots.scales[i],
+            slots.row_offsets[i],
+            slots.biases[i],
+            slots.outputs[i],
+            slots.ns[i],
+            slots.bs_bytes[i],
+        )
+    ]
+    with device_context(input_qdata.device):
+        trellis_dp4a_w8a8_multi_gemv_kernel[(total_tiles,)](
+            input_qdata.view(-1).view(torch.uint32),
+            input_scale.view(-1),
+            *proj_args,
+            slots.m,
+            slots.blocks_per_row,
+            num_projs=slots.num_projs,
+            block_m=schedule.block_m,
+            block_k=schedule.block_k,
+            block_size=slots.block_size,
+            rows_per_warp=schedule.rows_per_warp,
+            num_warps_cfg=schedule.num_warps,
+            bias_mask=slots.bias_mask,
+            **launch_opts,
+        )
+    return True
+
+
+def compile_w8a8_multi_gemv(
+    target: GPUTarget,
+    *,
+    num_projs: int,
+    schedule: NvidiaW8A8GemvSchedule,
+    block_size: int,
+    input_dtype: torch.dtype,
+    bias_dtype: torch.dtype | None = None,
+    compile_fn: TritonCompileFn = default_triton_compile,
+) -> triton.compiler.CompiledKernel:
+    """Compile the SM80+ multi-projection Gluon ``dp4a`` W8A8 GEMV kernel offline."""
+    out_ty = TRITON_FLOAT_POINTER_TYPES[input_dtype]
+    bias_ty = out_ty if bias_dtype is None else TRITON_FLOAT_POINTER_TYPES[bias_dtype]
+    bias_mask = ((1 << num_projs) - 1) if bias_dtype is not None else 0
+    signature: dict[str, str] = {"x_u32_ptr": "*u32", "x_scale_ptr": "*fp32"}
+    for i in range(4):
+        signature.update(
+            {
+                f"bs{i}_ptr": "*u8",
+                f"b_scale{i}_ptr": "*u8",
+                f"r_scale{i}_ptr": "*fp32",
+                f"row_offsets{i}_ptr": "*i32",
+                f"bias{i}_ptr": bias_ty,
+                f"out{i}_ptr": out_ty,
+                f"n{i}": "i32",
+                f"bs{i}_bytes": "i64",
+            }
+        )
+    signature.update({"m": "i32", "blocks_per_row": "i32"})
+    constexprs: dict[str, object] = {
+        "num_projs": num_projs,
+        "block_m": schedule.block_m,
+        "block_k": schedule.block_k,
+        "block_size": block_size,
+        "rows_per_warp": schedule.rows_per_warp,
+        "num_warps_cfg": schedule.num_warps,
+        "bias_mask": bias_mask,
+    }
+    attrs = {
+        (trellis_dp4a_w8a8_multi_gemv_kernel.arg_names.index(name),): [["tt.divisibility", 16]]
+        for name, ty in signature.items()
+        if ty.startswith("*")
+    }
+    compile_opts = gluon_w8a8_launch_opts(
+        schedule.num_warps,
+        _multi_gemv_maxnreg(schedule, block_size, bias_mask),
+    )
+    return compile_fn(
+        GluonASTSource(
+            trellis_dp4a_w8a8_multi_gemv_kernel,
+            signature,
+            attrs=attrs,
+            constexprs=constexprs,
+        ),
+        target,
+        compile_opts,
+    )
+
+
 __all__ = [
     "compile_w8a8_gemv",
+    "compile_w8a8_multi_gemv",
     "launch_w8a8_gemv",
+    "launch_w8a8_multi_gemv",
     "trellis_dp4a_w8a8_gemv_kernel",
+    "trellis_dp4a_w8a8_multi_gemv_kernel",
 ]
