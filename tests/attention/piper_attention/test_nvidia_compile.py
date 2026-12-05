@@ -708,50 +708,6 @@ def test_trellis_kv_nvidia_helper_kernels_zero_spills(architecture: int, head_di
         assert compiled.asm["cubin"]
         assert spills == 0
 
-    # Traceback scatter with NVIDIA PTX dp4a Fix8+Rnd path.
-    tb_sig = {
-        "x_rot_t_ptr": "*fp16",
-        "x_rms_ptr": "*fp32",
-        "bp_ptr": "*u32",
-        "end_j_ptr": "*u16",
-        "page_ids_ptr": "*i32",
-        "bs_out_ptr": "*u32",
-        "seed_out_ptr": "*u16",
-        "scale_out_ptr": "*fp32",
-        "bs_s0": "i64",
-        "sd_s0": "i64",
-        "sc_s0": "i64",
-        "grp_offset": "i64",
-        "cur_ctas": "i64",
-        "total_tokens": "i64",
-        "num_pool_pages": "i32",
-        "kv_heads": "i32",
-    }
-    tb_attrs = {(idx,): [["tt.divisibility", 16]] for idx in range(8)}
-    compiled, spills = compile_with_spill_stores(
-        ASTSource(
-            _trellis_triton._v1_traceback_scatter_paged_kernel,
-            tb_sig,
-            constexprs={
-                "PAGE_TOK": 64,
-                "T": head_dim,
-                "L": 11,
-                "K": 4,
-                "CAP": 128,
-                "WPB": (4 * head_dim) // 32,
-                "INV_SCALE": 256.0 / (147.800537109375 * 63),
-                "IS_VALUE": True,
-                "IS_NVIDIA": True,
-            },
-            attrs=tb_attrs,
-        ),
-        target=target,
-        options={"num_warps": 2},
-    )
-    assert compiled.asm["cubin"]
-    assert spills == 0
-    assert "dp4a.s32.u32" in compiled.asm["ptx"]
-
 
 _TRELLIS_KV_UNION_SIG: dict[str, str] = {
     "bt_ptr": "*i32",

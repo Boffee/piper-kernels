@@ -6,24 +6,25 @@
 
 from __future__ import annotations
 
+from functools import partial
+
 import torch
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
+from piper_kernels._triton.runtime import device_context, device_sm_count
 from piper_kernels._triton.targets import AcceleratorTarget
 
-from .._pool import TRELLIS_KV_LCG_M1
+from .._pool import TRELLIS_KV_INV_CODE_SCALE, TRELLIS_KV_LCG_M1, TRELLIS_KV_STATE_BITS
 from ..driver import EncoderPlan
 from .isa import (
     dp4a_fix8_rnd,
     lds_u32,
     lds_v2_u32,
     lds_v4_u32,
-    membar_cta,
     pack_4pair_bytes,
     redux_min_u32,
     shared_address,
-    stg_u32_if,
     stg_v2_u32,
     stg_v4_u32,
     sts_u32_if,
@@ -32,42 +33,31 @@ from .isa import (
     viterbi_h2_step_4pairs,
     warp_sync,
 )
-from .policy import select_encoder_schedule
+from .policy import TrellisKVEncoderSchedule, select_encoder_schedule
 
 _ID_SHARED = gl.constexpr(gl.SwizzledSharedLayout(1, 1, 1, [0]))
 _LCG_M1 = gl.constexpr(TRELLIS_KV_LCG_M1)
 
 
 @gluon.jit
-def _pack_4pair_2bits_u32(a0, a1, a2, a3):
+def _pack_4pair_bits_u32(a0, a1, a2, a3, BITS: gl.constexpr):
+    """Pack low/high uint16 backpointers from 4 pairs into 8 ``BITS``-bit fields (2 or 4)."""
+    mask: gl.constexpr = (1 << BITS) - 1
     return (
-        (a0 & 3)
-        | (((a0 >> 16) & 3) << 2)
-        | ((a1 & 3) << 4)
-        | (((a1 >> 16) & 3) << 6)
-        | ((a2 & 3) << 8)
-        | (((a2 >> 16) & 3) << 10)
-        | ((a3 & 3) << 12)
-        | (((a3 >> 16) & 3) << 14)
+        (a0 & mask)
+        | (((a0 >> 16) & mask) << BITS)
+        | ((a1 & mask) << (2 * BITS))
+        | (((a1 >> 16) & mask) << (3 * BITS))
+        | ((a2 & mask) << (4 * BITS))
+        | (((a2 >> 16) & mask) << (5 * BITS))
+        | ((a3 & mask) << (6 * BITS))
+        | (((a3 >> 16) & mask) << (7 * BITS))
     )
 
 
 @gluon.jit
-def _pack_4pair_nibbles_u32(a0, a1, a2, a3):
-    return (
-        (a0 & 15)
-        | (((a0 >> 16) & 15) << 4)
-        | ((a1 & 15) << 8)
-        | (((a1 >> 16) & 15) << 12)
-        | ((a2 & 15) << 16)
-        | (((a2 >> 16) & 15) << 20)
-        | ((a3 & 15) << 24)
-        | (((a3 >> 16) & 15) << 28)
-    )
-
-
-@gluon.jit
-def _pack_cost_idx_8(c0, c1, c2, c3, ju):
+def _pack_cost_idx_8(fc, ju):
+    c0, c1, c2, c3 = fc
     return (
         ((c0 & 0xFFFF) << 16) | ju,
         (c0 & 0xFFFF0000) | ju,
@@ -90,7 +80,16 @@ def _group_sync(GRP_THREADS: gl.constexpr):
 
 
 @gluon.jit
-def _viterbi_step_s4(
+def _load_q_states(q_base, offset: gl.constexpr, STATES: gl.constexpr):
+    return (
+        lds_v4_u32(q_base, offset)
+        if STATES == 4
+        else (lds_v2_u32(q_base, offset) if STATES == 2 else (lds_u32(q_base, offset),))
+    )
+
+
+@gluon.jit
+def _viterbi_step(
     w0,
     w1,
     w2,
@@ -102,160 +101,71 @@ def _viterbi_step_s4(
     g_tid,
     zero_u32,
     NA: gl.constexpr,
+    STATES: gl.constexpr,
+    SHARE_P: gl.constexpr,
     Q_STRIDE_BYTES: gl.constexpr,
     P_STRIDE_BYTES: gl.constexpr,
     BP_MODE: gl.constexpr,
     DOUBLE_BUF: gl.constexpr,
     GRP_THREADS: gl.constexpr,
 ):
-    """Advance 4 adjacent states sharing one ``LDS.128`` prev-cost load and ``LDS.128`` codebook."""
-    q0, q1, q2, q3 = lds_v4_u32(q_base, 0)
+    """Advance ``STATES`` adjacent states (1, 2, or 4) sharing one ``LDS.128`` prev-cost load."""
+    S_IDX: gl.constexpr = (0, 1, 2, 3) if STATES == 4 else ((0, 1) if STATES == 2 else (0,))
+    qs = _load_q_states(q_base, 0, STATES)
     p0, p1, p2, p3 = lds_v4_u32(p_base, 0)
-    b0_0, b1_0, b2_0, b3_0 = viterbi_h2_first_4pairs(w0, w1, w2, w3, q0, p0, p1, p2, p3)
-    b0_1, b1_1, b2_1, b3_1 = viterbi_h2_first_4pairs(w0, w1, w2, w3, q1, p0, p1, p2, p3)
-    b0_2, b1_2, b2_2, b3_2 = viterbi_h2_first_4pairs(w0, w1, w2, w3, q2, p0, p1, p2, p3)
-    b0_3, b1_3, b2_3, b3_3 = viterbi_h2_first_4pairs(w0, w1, w2, w3, q3, p0, p1, p2, p3)
-    a0_0, a1_0, a2_0, a3_0 = zero_u32, zero_u32, zero_u32, zero_u32
-    a0_1, a1_1, a2_1, a3_1 = zero_u32, zero_u32, zero_u32, zero_u32
-    a0_2, a1_2, a2_2, a3_2 = zero_u32, zero_u32, zero_u32, zero_u32
-    a0_3, a1_3, a2_3, a3_3 = zero_u32, zero_u32, zero_u32, zero_u32
+    bs = [viterbi_h2_first_4pairs(w0, w1, w2, w3, q, p0, p1, p2, p3) for q in qs]
+    as_ = [(zero_u32, zero_u32, zero_u32, zero_u32) for _ in S_IDX]
 
     for a_idx in gl.static_range(1, NA):
-        q0, q1, q2, q3 = lds_v4_u32(q_base, a_idx * Q_STRIDE_BYTES)
-        p0, p1, p2, p3 = lds_v4_u32(p_base, a_idx * P_STRIDE_BYTES)
-        b0_0, b1_0, b2_0, b3_0, a0_0, a1_0, a2_0, a3_0 = viterbi_h2_step_4pairs(
-            w0, w1, w2, w3, q0, p0, p1, p2, p3,
-            b0_0, b1_0, b2_0, b3_0, a0_0, a1_0, a2_0, a3_0, a_idx,
-        )  # fmt: skip
-        b0_1, b1_1, b2_1, b3_1, a0_1, a1_1, a2_1, a3_1 = viterbi_h2_step_4pairs(
-            w0, w1, w2, w3, q1, p0, p1, p2, p3,
-            b0_1, b1_1, b2_1, b3_1, a0_1, a1_1, a2_1, a3_1, a_idx,
-        )  # fmt: skip
-        b0_2, b1_2, b2_2, b3_2, a0_2, a1_2, a2_2, a3_2 = viterbi_h2_step_4pairs(
-            w0, w1, w2, w3, q2, p0, p1, p2, p3,
-            b0_2, b1_2, b2_2, b3_2, a0_2, a1_2, a2_2, a3_2, a_idx,
-        )  # fmt: skip
-        b0_3, b1_3, b2_3, b3_3, a0_3, a1_3, a2_3, a3_3 = viterbi_h2_step_4pairs(
-            w0, w1, w2, w3, q3, p0, p1, p2, p3,
-            b0_3, b1_3, b2_3, b3_3, a0_3, a1_3, a2_3, a3_3, a_idx,
-        )  # fmt: skip
+        qs = _load_q_states(q_base, a_idx * Q_STRIDE_BYTES, STATES)
+        if (not SHARE_P) or ((a_idx & 1) == 0):
+            p0, p1, p2, p3 = lds_v4_u32(
+                p_base, ((a_idx // 2) if SHARE_P else a_idx) * P_STRIDE_BYTES
+            )
+        step = [
+            viterbi_h2_step_4pairs(
+                w0,
+                w1,
+                w2,
+                w3,
+                qs[s],
+                p0,
+                p1,
+                p2,
+                p3,
+                bs[s][0],
+                bs[s][1],
+                bs[s][2],
+                bs[s][3],
+                as_[s][0],
+                as_[s][1],
+                as_[s][2],
+                as_[s][3],
+                a_idx,
+            )
+            for s in S_IDX
+        ]
+        bs = [(step[s][0], step[s][1], step[s][2], step[s][3]) for s in S_IDX]
+        as_ = [(step[s][4], step[s][5], step[s][6], step[s][7]) for s in S_IDX]
 
     if not DOUBLE_BUF:
         _group_sync(GRP_THREADS)
-    sts_v4_u32(o_addr, b0_0, b1_0, b2_0, b3_0, 0)
-    sts_v4_u32(o_addr, b0_1, b1_1, b2_1, b3_1, 16)
-    sts_v4_u32(o_addr, b0_2, b1_2, b2_2, b3_2, 32)
-    sts_v4_u32(o_addr, b0_3, b1_3, b2_3, b3_3, 48)
+    for s in gl.static_range(STATES):
+        sts_v4_u32(o_addr, bs[s][0], bs[s][1], bs[s][2], bs[s][3], s * 16)
     _group_sync(GRP_THREADS)
 
     if BP_MODE == 0:
-        u0 = _pack_4pair_2bits_u32(a0_0, a1_0, a2_0, a3_0)
-        u1 = _pack_4pair_2bits_u32(a0_1, a1_1, a2_1, a3_1)
-        u2 = _pack_4pair_2bits_u32(a0_2, a1_2, a2_2, a3_2)
-        u3 = _pack_4pair_2bits_u32(a0_3, a1_3, a2_3, a3_3)
-        stg_v2_u32(bp_step_ptr + g_tid * 2, u0 | (u1 << 16), u2 | (u3 << 16))
+        u = [_pack_4pair_bits_u32(as_[s][0], as_[s][1], as_[s][2], as_[s][3], 2) for s in S_IDX]
+        stg_v2_u32(bp_step_ptr + g_tid * 2, u[0] | (u[1] << 16), u[2] | (u[3] << 16))
+    elif BP_MODE == 1:
+        n = [_pack_4pair_bits_u32(as_[s][0], as_[s][1], as_[s][2], as_[s][3], 4) for s in S_IDX]
+        stg_v4_u32(bp_step_ptr + g_tid * 4, n[0], n[1], n[2], n[3])
+    elif STATES == 2:
+        p_bp = [pack_4pair_bytes(as_[s][0], as_[s][1], as_[s][2], as_[s][3]) for s in S_IDX]
+        stg_v4_u32(bp_step_ptr + g_tid * 4, p_bp[0][0], p_bp[0][1], p_bp[1][0], p_bp[1][1])
     else:
-        n0 = _pack_4pair_nibbles_u32(a0_0, a1_0, a2_0, a3_0)
-        n1 = _pack_4pair_nibbles_u32(a0_1, a1_1, a2_1, a3_1)
-        n2 = _pack_4pair_nibbles_u32(a0_2, a1_2, a2_2, a3_2)
-        n3 = _pack_4pair_nibbles_u32(a0_3, a1_3, a2_3, a3_3)
-        stg_v4_u32(bp_step_ptr + g_tid * 4, n0, n1, n2, n3)
-
-
-@gluon.jit
-def _viterbi_step_s2(
-    w0,
-    w1,
-    w2,
-    w3,
-    q_base,
-    p_base,
-    o_addr,
-    bp_step_ptr,
-    g_tid,
-    zero_u32,
-    NA: gl.constexpr,
-    Q_STRIDE_BYTES: gl.constexpr,
-    P_STRIDE_BYTES: gl.constexpr,
-    DOUBLE_BUF: gl.constexpr,
-    GRP_THREADS: gl.constexpr,
-):
-    """Advance 2 adjacent states (K=5) sharing one ``LDS.128`` prev-cost and ``LDS.64`` codebook."""
-    q0, q1 = lds_v2_u32(q_base, 0)
-    p0, p1, p2, p3 = lds_v4_u32(p_base, 0)
-    b0_0, b1_0, b2_0, b3_0 = viterbi_h2_first_4pairs(w0, w1, w2, w3, q0, p0, p1, p2, p3)
-    b0_1, b1_1, b2_1, b3_1 = viterbi_h2_first_4pairs(w0, w1, w2, w3, q1, p0, p1, p2, p3)
-    a0_0, a1_0, a2_0, a3_0 = zero_u32, zero_u32, zero_u32, zero_u32
-    a0_1, a1_1, a2_1, a3_1 = zero_u32, zero_u32, zero_u32, zero_u32
-
-    for a_idx in gl.static_range(1, NA):
-        q0, q1 = lds_v2_u32(q_base, a_idx * Q_STRIDE_BYTES)
-        p0, p1, p2, p3 = lds_v4_u32(p_base, a_idx * P_STRIDE_BYTES)
-        b0_0, b1_0, b2_0, b3_0, a0_0, a1_0, a2_0, a3_0 = viterbi_h2_step_4pairs(
-            w0, w1, w2, w3, q0, p0, p1, p2, p3,
-            b0_0, b1_0, b2_0, b3_0, a0_0, a1_0, a2_0, a3_0, a_idx,
-        )  # fmt: skip
-        b0_1, b1_1, b2_1, b3_1, a0_1, a1_1, a2_1, a3_1 = viterbi_h2_step_4pairs(
-            w0, w1, w2, w3, q1, p0, p1, p2, p3,
-            b0_1, b1_1, b2_1, b3_1, a0_1, a1_1, a2_1, a3_1, a_idx,
-        )  # fmt: skip
-
-    if not DOUBLE_BUF:
-        _group_sync(GRP_THREADS)
-    sts_v4_u32(o_addr, b0_0, b1_0, b2_0, b3_0, 0)
-    sts_v4_u32(o_addr, b0_1, b1_1, b2_1, b3_1, 16)
-    _group_sync(GRP_THREADS)
-
-    bp0_lo, bp0_hi = pack_4pair_bytes(a0_0, a1_0, a2_0, a3_0)
-    bp1_lo, bp1_hi = pack_4pair_bytes(a0_1, a1_1, a2_1, a3_1)
-    stg_v4_u32(bp_step_ptr + g_tid * 4, bp0_lo, bp0_hi, bp1_lo, bp1_hi)
-
-
-@gluon.jit
-def _viterbi_step_s1_k6(
-    w0,
-    w1,
-    w2,
-    w3,
-    q_base,
-    p_base,
-    o_addr,
-    bp_step_ptr,
-    g_tid,
-    zero_u32,
-    NA: gl.constexpr,
-    Q_STRIDE_BYTES: gl.constexpr,
-    DOUBLE_BUF: gl.constexpr,
-    GRP_THREADS: gl.constexpr,
-):
-    """Advance 1 state/lane (K=6, M<K): pair ``(2k, 2k+1)`` shares one ``LDS.128`` prev-cost."""
-    p0, p1, p2, p3 = lds_v4_u32(p_base, 0)
-    qa = lds_u32(q_base, 0)
-    qb = lds_u32(q_base, Q_STRIDE_BYTES)
-    b0, b1, b2, b3 = viterbi_h2_first_4pairs(w0, w1, w2, w3, qa, p0, p1, p2, p3)
-    a0, a1, a2, a3 = zero_u32, zero_u32, zero_u32, zero_u32
-    b0, b1, b2, b3, a0, a1, a2, a3 = viterbi_h2_step_4pairs(
-        w0, w1, w2, w3, qb, p0, p1, p2, p3, b0, b1, b2, b3, a0, a1, a2, a3, 1
-    )
-
-    for a_idx in gl.static_range(2, NA, 2):
-        p0, p1, p2, p3 = lds_v4_u32(p_base, (a_idx // 2) * 16)
-        qa = lds_u32(q_base, a_idx * Q_STRIDE_BYTES)
-        qb = lds_u32(q_base, (a_idx + 1) * Q_STRIDE_BYTES)
-        b0, b1, b2, b3, a0, a1, a2, a3 = viterbi_h2_step_4pairs(
-            w0, w1, w2, w3, qa, p0, p1, p2, p3, b0, b1, b2, b3, a0, a1, a2, a3, a_idx
-        )
-        b0, b1, b2, b3, a0, a1, a2, a3 = viterbi_h2_step_4pairs(
-            w0, w1, w2, w3, qb, p0, p1, p2, p3, b0, b1, b2, b3, a0, a1, a2, a3, a_idx + 1
-        )
-
-    if not DOUBLE_BUF:
-        _group_sync(GRP_THREADS)
-    sts_v4_u32(o_addr, b0, b1, b2, b3, 0)
-    _group_sync(GRP_THREADS)
-
-    bp_lo, bp_hi = pack_4pair_bytes(a0, a1, a2, a3)
-    stg_v2_u32(bp_step_ptr + g_tid * 2, bp_lo, bp_hi)
+        bp_lo, bp_hi = pack_4pair_bytes(as_[0][0], as_[0][1], as_[0][2], as_[0][3])
+        stg_v2_u32(bp_step_ptr + g_tid * 2, bp_lo, bp_hi)
 
 
 @gluon.jit
@@ -305,10 +215,11 @@ def _v1_viterbi_encode_paged_nvidia_kernel(
     TOKS_PER_WARP: gl.constexpr = 8 // W_GRP
     N_STATES: gl.constexpr = 1 << L
     M: gl.constexpr = L - K
+    SHARE_P: gl.constexpr = M < K
     BP_MODE: gl.constexpr = 0 if K == 2 else (1 if K <= 4 else 2)
     K_MASK: gl.constexpr = (1 << K) - 1
     Q_STRIDE_BYTES: gl.constexpr = CAP * 4
-    P_STRIDE_BYTES: gl.constexpr = (1 << (M - K)) * 16 if M >= K else 16
+    P_STRIDE_BYTES: gl.constexpr = 16 if SHARE_P else ((1 << (M - K)) * 16)
     PHASE_BYTES: gl.constexpr = CAP * 16
     WS_GRP_WORDS: gl.constexpr = (2 if DOUBLE_BUF else 1) * CAP * 4
     BP_STEP_U32: gl.constexpr = (CAP // 2) if BP_MODE == 0 else (CAP if BP_MODE == 1 else CAP * 2)
@@ -333,7 +244,7 @@ def _v1_viterbi_encode_paged_nvidia_kernel(
     # by g_tid share the exact same prev_j = (a << (M - K)) | (j >> K).
     j_base = g_tid * STATES_PER_TH
     q_base = q_addr + j_base * 4
-    p_off = 0 if M < K else ((j_base >> K) * 16)
+    p_off = 0 if SHARE_P else ((j_base >> K) * 16)
     o_off = j_base * 16
 
     cta_id = gl.program_id(0).to(gl.int64)
@@ -364,29 +275,18 @@ def _v1_viterbi_encode_paged_nvidia_kernel(
 
             if DOUBLE_BUF:
                 in_phase = t & 1
-                out_phase = in_phase ^ 1
                 p_base = ws_grp_base + in_phase * PHASE_BYTES + p_off
-                o_addr = ws_grp_base + out_phase * PHASE_BYTES + o_off
+                o_addr = ws_grp_base + (in_phase ^ 1) * PHASE_BYTES + o_off
             else:
                 p_base = ws_grp_base + p_off
                 o_addr = ws_grp_base + o_off
 
-            bp_step_ptr = bp_slot_base + t * BP_STEP_U32
-            if STATES_PER_TH == 4:
-                _viterbi_step_s4(
-                    w0, w1, w2, w3, q_base, p_base, o_addr, bp_step_ptr, g_tid, zero_u32,
-                    NA, Q_STRIDE_BYTES, P_STRIDE_BYTES, BP_MODE, DOUBLE_BUF, GRP_THREADS,
-                )  # fmt: skip
-            elif STATES_PER_TH == 2:
-                _viterbi_step_s2(
-                    w0, w1, w2, w3, q_base, p_base, o_addr, bp_step_ptr, g_tid, zero_u32,
-                    NA, Q_STRIDE_BYTES, P_STRIDE_BYTES, DOUBLE_BUF, GRP_THREADS,
-                )  # fmt: skip
-            else:
-                _viterbi_step_s1_k6(
-                    w0, w1, w2, w3, q_base, p_base, o_addr, bp_step_ptr, g_tid, zero_u32,
-                    NA, Q_STRIDE_BYTES, DOUBLE_BUF, GRP_THREADS,
-                )  # fmt: skip
+            _viterbi_step(
+                w0, w1, w2, w3, q_base, p_base, o_addr,
+                bp_slot_base + t * BP_STEP_U32, g_tid, zero_u32,
+                NA, STATES_PER_TH, SHARE_P, Q_STRIDE_BYTES, P_STRIDE_BYTES,
+                BP_MODE, DOUBLE_BUF, GRP_THREADS,
+            )  # fmt: skip
 
             w01_cur, w23_cur = w01_nxt, w23_nxt
 
@@ -394,35 +294,23 @@ def _v1_viterbi_encode_paged_nvidia_kernel(
         ju0 = j_base.to(gl.uint32)
         fin_phase: gl.constexpr = (T & 1) if DOUBLE_BUF else 0
         fin_addr = ws_grp_base + fin_phase * PHASE_BYTES + o_off
-        fc0, fc1, fc2, fc3 = lds_v4_u32(fin_addr, 0)
-        e0, e1, e2, e3, e4, e5, e6, e7 = _pack_cost_idx_8(fc0, fc1, fc2, fc3, ju0)
+        es = _pack_cost_idx_8(lds_v4_u32(fin_addr, 0), ju0)
         for s_i in gl.static_range(1, STATES_PER_TH):
-            fc0, fc1, fc2, fc3 = lds_v4_u32(fin_addr, s_i * 16)
-            k0, k1, k2, k3, k4, k5, k6, k7 = _pack_cost_idx_8(fc0, fc1, fc2, fc3, ju0 + s_i)
-            e0, e1 = gl.minimum(e0, k0), gl.minimum(e1, k1)
-            e2, e3 = gl.minimum(e2, k2), gl.minimum(e3, k3)
-            e4, e5 = gl.minimum(e4, k4), gl.minimum(e5, k5)
-            e6, e7 = gl.minimum(e6, k6), gl.minimum(e7, k7)
-
-        e0, e1 = redux_min_u32(e0), redux_min_u32(e1)
-        e2, e3 = redux_min_u32(e2), redux_min_u32(e3)
-        e4, e5 = redux_min_u32(e4), redux_min_u32(e5)
-        e6, e7 = redux_min_u32(e6), redux_min_u32(e7)
+            ks = _pack_cost_idx_8(lds_v4_u32(fin_addr, s_i * 16), ju0 + s_i)
+            es = [gl.minimum(es[i], ks[i]) for i in (0, 1, 2, 3, 4, 5, 6, 7)]
+        es = [redux_min_u32(e) for e in es]
 
         g_warp = g_tid // 32
         lane = g_tid & 31
         sub_all = lane & 7
-        mine = gl.where(sub_all == 0, e0, e7)
-        mine = gl.where(sub_all == 1, e1, mine)
-        mine = gl.where(sub_all == 2, e2, mine)
-        mine = gl.where(sub_all == 3, e3, mine)
-        mine = gl.where(sub_all == 4, e4, mine)
-        mine = gl.where(sub_all == 5, e5, mine)
-        mine = gl.where(sub_all == 6, e6, mine)
+        mine = es[7]
+        for i in gl.static_range(7):
+            mine = gl.where(sub_all == i, es[i], mine)
 
+        # Rendezvous all group threads before ws_grp_base reuse (W_GRP > 1) and order
+        # step T-1's global BP stores before traceback loads (bar.sync implies membar.cta).
+        _group_sync(GRP_THREADS)
         if W_GRP > 1:
-            # Fence inter-warp BP global stores and combine per-warp mins via ws_grp_base.
-            membar_cta()
             sts_u32_if(ws_grp_base + g_warp * 32 + lane * 4, mine, lane < 8)
             _group_sync(GRP_THREADS)
             # Distribute the 8 tokens evenly across all W_GRP warps (TOKS_PER_WARP each).
@@ -498,7 +386,11 @@ def _v1_viterbi_encode_paged_nvidia_kernel(
             word_acc = word_acc | (sym << bit_pos.to(gl.uint32))
             next_bp = bit_pos + K
             flush = next_bp >= 32
-            stg_u32_if(bs_out_ptr + bs_tok_base + word_idx.to(gl.int64), word_acc, active & flush)
+            gl.store(
+                bs_out_ptr + bs_tok_base + word_idx.to(gl.int64),
+                word_acc,
+                mask=active & flush,
+            )
             word_idx = word_idx + flush.to(gl.int32)
             rem_b = next_bp - 32
             word_acc = gl.where(
@@ -525,6 +417,79 @@ def _v1_viterbi_encode_paged_nvidia_kernel(
         grp_base += grid_slots
 
 
+def _launch_fused_nvidia_viterbi(
+    schedule: TrellisKVEncoderSchedule,
+    bpw: int,
+    *,
+    w_pairs_u64: torch.Tensor,
+    q0_h2: torch.Tensor,
+    x_rot_t: torch.Tensor,
+    x_rms: torch.Tensor,
+    page_ids: torch.Tensor,
+    bitstreams: torch.Tensor,
+    seeds: torch.Tensor,
+    scales: torch.Tensor,
+    bs_s0: int,
+    sd_s0: int,
+    sc_s0: int,
+    num_groups: int,
+    num_pool_pages: int,
+    kv_heads: int,
+    page_tokens: int,
+    head_dim: int,
+    is_value: bool,
+) -> None:
+    """Size persistent SM-wave scratch slots and launch the fused NVIDIA Viterbi encoder."""
+    dev = w_pairs_u64.device
+    l_bits = TRELLIS_KV_STATE_BITS
+    cap = 1 << (l_bits - bpw)
+    bp_step_u32 = (cap // 2) if bpw == 2 else (cap if bpw <= 4 else cap * 2)
+    bp_bytes_per_grp = head_dim * bp_step_u32 * 4
+    num_sms = max(1, device_sm_count(dev))
+    g_cta = schedule.groups_per_cta
+    needed_ctas = (num_groups + g_cta - 1) // g_cta
+    max_ctas_per_sm_by_mem = (schedule.l2_budget_mb * 1024 * 1024) // max(
+        1, num_sms * bp_bytes_per_grp * g_cta
+    )
+    ctas_per_sm = max(1, min(schedule.target_ctas_per_sm, max_ctas_per_sm_by_mem))
+    grid_ctas = min(needed_ctas, num_sms * ctas_per_sm)
+    grid_slots = grid_ctas * g_cta
+    bp_u32 = torch.empty((grid_slots, head_dim, bp_step_u32), dtype=torch.uint32, device=dev)
+    with device_context(dev):
+        _v1_viterbi_encode_paged_nvidia_kernel[(grid_ctas,)](
+            w_pairs_u64,
+            q0_h2,
+            bp_u32,
+            x_rot_t,
+            x_rms,
+            page_ids,
+            bitstreams,
+            seeds,
+            scales,
+            bs_s0,
+            sd_s0,
+            sc_s0,
+            num_groups,
+            grid_slots,
+            num_pool_pages,
+            kv_heads,
+            PAGE_TOK=page_tokens,
+            T=head_dim,
+            L=l_bits,
+            K=bpw,
+            CAP=cap,
+            NA=1 << bpw,
+            WPB=(bpw * head_dim) // 32,
+            INV_SCALE=TRELLIS_KV_INV_CODE_SCALE,
+            IS_VALUE=is_value,
+            GROUPS_PER_CTA=g_cta,
+            GRP_THREADS=schedule.grp_threads,
+            STATES_PER_TH=schedule.states_per_thread,
+            DOUBLE_BUF=schedule.double_buf,
+            num_warps=schedule.threads // 32,
+        )
+
+
 def plan_encoder_nvidia(device: torch.device, bpw: int) -> EncoderPlan:
     """Build the NVIDIA SM8x/SM12x fused encoder plan for ``freeze_trellis_kv_pages_driver``."""
     target = AcceleratorTarget.from_device(device)
@@ -532,19 +497,7 @@ def plan_encoder_nvidia(device: torch.device, bpw: int) -> EncoderPlan:
     return EncoderPlan(
         l2_budget_mb=schedule.l2_budget_mb,
         rht_num_warps=schedule.rht_num_warps,
-        traceback_num_warps=2,
-        is_nvidia=True,
-        viterbi_kernel=None,
-        viterbi_kwargs={
-            "GROUPS_PER_CTA": schedule.groups_per_cta,
-            "GRP_THREADS": schedule.grp_threads,
-            "STATES_PER_TH": schedule.states_per_thread,
-            "DOUBLE_BUF": schedule.double_buf,
-            "num_warps": schedule.threads // 32,
-        },
-        fused_viterbi_kernel=_v1_viterbi_encode_paged_nvidia_kernel,
-        groups_per_cta=schedule.groups_per_cta,
-        target_ctas_per_sm=schedule.target_ctas_per_sm,
+        run_fused=partial(_launch_fused_nvidia_viterbi, schedule, bpw),
     )
 
 

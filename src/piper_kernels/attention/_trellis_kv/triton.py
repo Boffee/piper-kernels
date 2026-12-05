@@ -862,7 +862,6 @@ def _v1_traceback_scatter_paged_kernel(
     WPB: tl.constexpr,
     INV_SCALE: tl.constexpr,
     IS_VALUE: tl.constexpr,
-    IS_NVIDIA: tl.constexpr = False,
 ):
     """64-thread coalesced traceback scattering directly into token-major paged pool slots."""
     local_grp = tl.program_id(0).to(tl.int64)
@@ -923,26 +922,15 @@ def _v1_traceback_scatter_paged_kernel(
 
         st = (a << M) | j
         h0 = st.to(tl.uint32) * 0x009E3779
-        if IS_NVIDIA:
-            q_num = tl.inline_asm_elementwise(
-                "dp4a.s32.u32 $0, 0x3f3f3f3f, $1, -32002;",
-                "=r,r",
-                [h0],
-                dtype=tl.int32,
-                is_pure=True,
-                pack=1,
-            )
-            q_int = q_num >> 8
-        else:
-            bsum = tl.inline_asm_elementwise(
-                "v_sad_u8 $0, $1, 0, 0;",
-                "=v,v",
-                [h0],
-                dtype=tl.uint32,
-                is_pure=True,
-                pack=1,
-            )
-            q_int = ((bsum.to(tl.int32) - 510) * 63 + 128) >> 8
+        bsum = tl.inline_asm_elementwise(
+            "v_sad_u8 $0, $1, 0, 0;",
+            "=v,v",
+            [h0],
+            dtype=tl.uint32,
+            is_pure=True,
+            pack=1,
+        )
+        q_int = ((bsum.to(tl.int32) - 510) * 63 + 128) >> 8
         q_val = q_int.to(tl.float32) * INV_SCALE
 
         x_val = tl.load(x_rot_t_ptr + x_grp_base + elem * 64, mask=in_bounds, other=0.0).to(

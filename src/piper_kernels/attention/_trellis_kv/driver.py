@@ -6,13 +6,13 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 import torch
 import triton
 
-from piper_kernels._triton.runtime import device_context, device_sm_count
+from piper_kernels._triton.runtime import device_context
 from piper_kernels._triton.targets import AcceleratorTarget
 
 from ._overlap import _SymInt
@@ -64,13 +64,10 @@ class EncoderPlan:
 
     l2_budget_mb: int
     rht_num_warps: int
-    traceback_num_warps: int
-    is_nvidia: bool
-    viterbi_kernel: Any
-    viterbi_kwargs: dict[str, object]
-    fused_viterbi_kernel: Any = None
-    groups_per_cta: int = 1
-    target_ctas_per_sm: int = 1
+    traceback_num_warps: int = 2
+    viterbi_kernel: Any = None
+    viterbi_kwargs: dict[str, object] = field(default_factory=dict)
+    run_fused: Callable[..., None] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -183,11 +180,6 @@ def _encode_side(
     num_ctas = total_tokens // 8
     num_grps64 = (total_tokens + 63) // 64
     scale_mult = scale_mult_for_bpw(bpw)
-    slice_ctas = compute_viterbi_slice_ctas(
-        num_ctas, head_dim, cap, bpw, l2_budget_mb=plan.l2_budget_mb
-    )
-    bp_dtype = torch.uint16 if bpw == 2 else torch.uint32
-    bp_words = 2 if bpw > 4 else 1
     q0_h2 = get_v1_l11_codebook_h2(dev)
 
     x_rot_t = torch.empty((num_grps64, head_dim, 64), dtype=torch.float16, device=dev)
@@ -217,51 +209,33 @@ def _encode_side(
             SCALE_MULT=scale_mult,
             num_warps=plan.rht_num_warps,
         )
-        if plan.fused_viterbi_kernel is not None:
-            bp_step_u32 = (cap // 2) if bpw == 2 else (cap if bpw <= 4 else cap * 2)
-            bp_bytes_per_grp = head_dim * bp_step_u32 * 4
-            num_sms = max(1, device_sm_count(dev))
-            g_cta = plan.groups_per_cta
-            needed_ctas = (num_ctas + g_cta - 1) // g_cta
-            max_ctas_per_sm_by_mem = (plan.l2_budget_mb * 1024 * 1024) // max(
-                1, num_sms * bp_bytes_per_grp * g_cta
-            )
-            ctas_per_sm = max(1, min(plan.target_ctas_per_sm, max_ctas_per_sm_by_mem))
-            grid_ctas = min(needed_ctas, num_sms * ctas_per_sm)
-            grid_slots = grid_ctas * g_cta
-            bp_u32 = torch.empty(
-                (grid_slots, head_dim, bp_step_u32), dtype=torch.uint32, device=dev
-            )
-            plan.fused_viterbi_kernel[(grid_ctas,)](
-                w_pairs_u64,
-                q0_h2,
-                bp_u32,
-                x_rot_t,
-                x_rms,
-                page_ids,
-                bitstreams,
-                seeds,
-                scales,
-                bs_s0,
-                sd_s0,
-                sc_s0,
-                num_ctas,
-                grid_slots,
-                num_pool_pages,
-                kv_heads,
-                PAGE_TOK=page_tokens,
-                T=head_dim,
-                L=l_bits,
-                K=bpw,
-                CAP=cap,
-                NA=na,
-                WPB=wpb,
-                INV_SCALE=TRELLIS_KV_INV_CODE_SCALE,
-                IS_VALUE=is_value,
-                **plan.viterbi_kwargs,
+        if plan.run_fused is not None:
+            plan.run_fused(
+                w_pairs_u64=w_pairs_u64,
+                q0_h2=q0_h2,
+                x_rot_t=x_rot_t,
+                x_rms=x_rms,
+                page_ids=page_ids,
+                bitstreams=bitstreams,
+                seeds=seeds,
+                scales=scales,
+                bs_s0=bs_s0,
+                sd_s0=sd_s0,
+                sc_s0=sc_s0,
+                num_groups=num_ctas,
+                num_pool_pages=num_pool_pages,
+                kv_heads=kv_heads,
+                page_tokens=page_tokens,
+                head_dim=head_dim,
+                is_value=is_value,
             )
             return
 
+        slice_ctas = compute_viterbi_slice_ctas(
+            num_ctas, head_dim, cap, bpw, l2_budget_mb=plan.l2_budget_mb
+        )
+        bp_dtype = torch.uint16 if bpw == 2 else torch.uint32
+        bp_words = 2 if bpw > 4 else 1
         end_j = torch.empty((total_tokens,), dtype=torch.uint16, device=dev)
         bp = torch.empty((slice_ctas, head_dim, cap * bp_words), dtype=bp_dtype, device=dev)
         for cta0 in range(0, num_ctas, slice_ctas):
@@ -305,7 +279,6 @@ def _encode_side(
                 WPB=wpb,
                 INV_SCALE=TRELLIS_KV_INV_CODE_SCALE,
                 IS_VALUE=is_value,
-                IS_NVIDIA=plan.is_nvidia,
                 num_warps=plan.traceback_num_warps,
             )
 

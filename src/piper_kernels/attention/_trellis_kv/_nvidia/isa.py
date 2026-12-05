@@ -48,12 +48,6 @@ def warp_sync():
 
 
 @gluon.jit
-def membar_cta():
-    """CTA-scope memory fence ensuring inter-warp global/SMEM visibility before a barrier."""
-    gl.inline_asm("membar.cta;", (), [], (), is_pure=False)
-
-
-@gluon.jit
 def redux_min_u32(val):
     """Warp-wide unsigned 32-bit minimum via SM80+ ``redux.sync.min.u32``."""
     return gl.inline_asm_elementwise(
@@ -381,18 +375,6 @@ def sts_u32_if(addr, val, pred):
         "{ .reg .pred p; setp.ne.b32 p, $2, 0; @p st.shared.u32 [$0], $1; }",
         ("r", "r", "r"),
         [addr, val.to(gl.uint32), pred.to(gl.int32)],
-        (),
-        is_pure=False,
-    )
-
-
-@gluon.jit
-def stg_u32_if(ptr, val, pred):
-    """Predicated 32-bit global store."""
-    gl.inline_asm(
-        "{ .reg .pred p; setp.ne.b32 p, $2, 0; @p st.global.u32 [$0], $1; }",
-        ("l", "r", "r"),
-        [ptr, val.to(gl.uint32), pred.to(gl.int32)],
         (),
         is_pure=False,
     )
