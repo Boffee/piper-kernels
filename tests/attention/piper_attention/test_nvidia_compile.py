@@ -503,6 +503,7 @@ def test_trellis_kv_nvidia_viterbi_encoder_zero_spills(
         pytest.param(256, 12, 6, 6, True, True, True, id="m0_d256_k6_spq_win"),
         pytest.param(256, 32, 4, 4, True, True, True, id="m1_d256_k4_spq_win"),
         pytest.param(256, 64, 3, 3, False, False, True, id="m1_d256_bm64_k3_win"),
+        pytest.param(256, 64, 6, 6, False, False, True, id="m1_d256_bm64_k6_win"),
     ],
 )
 def test_trellis_kv_nvidia_decode_zero_spills(
@@ -550,7 +551,11 @@ def test_trellis_kv_nvidia_decode_zero_spills(
     kernel = (
         _trellis_nvidia.attention._trellis_decode_m0_nvidia_kernel
         if sched.mode == 0
-        else _trellis_nvidia.attention._trellis_prefill_m1_nvidia_kernel
+        else (
+            _trellis_nvidia.attention._trellis_prefill_m1_ws_sm12x_nvidia_kernel
+            if sched.warp_specialized
+            else _trellis_nvidia.attention._trellis_prefill_m1_nvidia_kernel
+        )
     )
     compiled, spills = compile_with_spill_stores(
         GluonASTSource(
@@ -571,6 +576,9 @@ def test_trellis_kv_nvidia_decode_zero_spills(
         assert "ldmatrix.sync.aligned.m8n8.x4.shared.b16" in compiled.asm["ptx"]
         if k_bpw == 4:
             assert "st.shared.v4.u32" in compiled.asm["ptx"]
+        if sched.warp_specialized:
+            assert "setmaxnreg." in compiled.asm["ptx"]
+            assert "mbarrier.try_wait." in compiled.asm["ptx"]
 
 
 @pytest.mark.parametrize("architecture", _TRELLIS_KV_NVIDIA_ARCHS)
@@ -853,7 +861,11 @@ def test_trellis_kv_nvidia_sparse_union_and_fallback_zero_spills(architecture: i
         kern = (
             _trellis_nvidia.attention._trellis_decode_m0_nvidia_kernel
             if sched.mode == 0
-            else _trellis_nvidia.attention._trellis_prefill_m1_nvidia_kernel
+            else (
+                _trellis_nvidia.attention._trellis_prefill_m1_ws_sm12x_nvidia_kernel
+                if sched.warp_specialized
+                else _trellis_nvidia.attention._trellis_prefill_m1_nvidia_kernel
+            )
         )
         consts = {
             "GQA": 8,
@@ -927,9 +939,14 @@ def test_trellis_kv_nvidia_sparse_union_hash_sm86_sm121_zero_spills(architecture
         opts: dict[str, object] = {"num_warps": sched.num_warps}
         if sched.maxnreg is not None:
             opts["maxnreg"] = sched.maxnreg
+        kern = (
+            _trellis_nvidia.attention._trellis_prefill_m1_ws_sm12x_nvidia_kernel
+            if sched.warp_specialized
+            else _trellis_nvidia.attention._trellis_prefill_m1_nvidia_kernel
+        )
         compiled, spills = compile_with_spill_stores(
             GluonASTSource(
-                _trellis_nvidia.attention._trellis_prefill_m1_nvidia_kernel,
+                kern,
                 _TRELLIS_KV_DECODE_SIG,
                 constexprs={
                     "GQA": 4 if m_real == 128 else 2,

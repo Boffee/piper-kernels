@@ -312,7 +312,6 @@ def _m1_store_stage_meta(
     d_half,
     lane,
     tid4,
-    tid,
     meta_addr,
     SPLIT_D: gl.constexpr,
     HAS_UNION_MASK: gl.constexpr,
@@ -365,7 +364,7 @@ def _m1_store_stage_meta(
                 else (((tok_w & 1) == 0) & (tid4 == 0))
             )
             st_um = meta_addr + UM_OFF + (tok_w >> 1) * 4
-        sp_sink = meta_addr + SINK_OFF + tid * 4
+        sp_sink = meta_addr + SINK_OFF + lane * 4
         sts_u32(gl.where(is_rep, st_um, sp_sink), raw_um_w, 0)
         sched_barrier()
 
@@ -428,7 +427,6 @@ def _m1_stage_8tok_pass(
     VM_OFF: gl.constexpr,
     UM_OFF: gl.constexpr,
     SINK_OFF: gl.constexpr,
-    tid,
 ):
     """Cooperatively load, decode, transpose V, and stage 8 tokens/warp into SMEM."""
     is_last_d = d_half == 1
@@ -455,7 +453,7 @@ def _m1_stage_8tok_pass(
             d_half, is_last_d, tid4, SPLIT_D, PAGE_TOK, V_WPB, V_BPW,
         )  # fmt: skip
     _m1_store_stage_meta(
-        tok_w, val_w, raw_um_w, ks_w, vs_w, d_half, lane, tid4, tid, meta_addr,
+        tok_w, val_w, raw_um_w, ks_w, vs_w, d_half, lane, tid4, meta_addr,
         SPLIT_D, HAS_UNION_MASK, MASK_WORDS, KS_OFF, VS_OFF, VB_OFF, VM_OFF, UM_OFF, SINK_OFF,
     )  # fmt: skip
     _m1_decode_store_k_16b_smem(k_burst, tid4, k_st, K_BPW)
@@ -528,11 +526,11 @@ def _m1_scale_sg(
     q_scale1,
     ks_rd,
     vb_rd,
-    t_ev0,
     rel_lo0,
     rel_hi0,
     rel_lo1,
     rel_hi1,
+    sub: gl.constexpr,
     sg: gl.constexpr,
     HAS_WINDOW: gl.constexpr,
     HAS_WIN_LEFT: gl.constexpr,
@@ -541,8 +539,11 @@ def _m1_scale_sg(
     """Load subgroup ``sg`` K-scale/valid-bias from MODE 1 meta SMEM and scale+mask QK."""
     ks_e, ks_o = lds_v2_f32(ks_rd, sg * 32)
     vb_e, vb_o = lds_v2_f32(vb_rd, sg * 32)
+    # Callers fold ``-tid4 * 2`` into ``rel_lo/rel_hi`` so ``tok_even`` stays a compile-time
+    # immediate (eliminating 16 LICM-hoisted ``tid4 * 2 + const`` registers).
+    tok_even: gl.constexpr = sub * 32 + sg * 8
     return _scale_mask_qk4(
-        qk, q_scale0, q_scale1, ks_e, ks_o, vb_e, vb_o, t_ev0 + sg * 8,
+        qk, q_scale0, q_scale1, ks_e, ks_o, vb_e, vb_o, tok_even,
         rel_lo0, rel_hi0, rel_lo1, rel_hi1, HAS_WINDOW, HAS_WIN_LEFT, HAS_WIN_RIGHT,
     )  # fmt: skip
 
@@ -599,22 +600,21 @@ def _m1_scale_mask_subtile(
     """Scale, window-mask, and optional union-mask one 32-token subtile of INT32 QK scores."""
     ks_rd = meta_addr + (KS_OFF + sub * 128) + tid4 * 8
     vb_rd = meta_addr + (VB_OFF + sub * 128) + tid4 * 8
-    t_ev0 = sub * 32 + tid4 * 2
     s0 = _m1_scale_sg(
-        qk0, q_scale0, q_scale1, ks_rd, vb_rd, t_ev0, rel_lo0, rel_hi0, rel_lo1, rel_hi1,
-        0, HAS_WINDOW, HAS_WIN_LEFT, HAS_WIN_RIGHT,
+        qk0, q_scale0, q_scale1, ks_rd, vb_rd, rel_lo0, rel_hi0, rel_lo1, rel_hi1,
+        sub, 0, HAS_WINDOW, HAS_WIN_LEFT, HAS_WIN_RIGHT,
     )  # fmt: skip
     s1 = _m1_scale_sg(
-        qk1, q_scale0, q_scale1, ks_rd, vb_rd, t_ev0, rel_lo0, rel_hi0, rel_lo1, rel_hi1,
-        1, HAS_WINDOW, HAS_WIN_LEFT, HAS_WIN_RIGHT,
+        qk1, q_scale0, q_scale1, ks_rd, vb_rd, rel_lo0, rel_hi0, rel_lo1, rel_hi1,
+        sub, 1, HAS_WINDOW, HAS_WIN_LEFT, HAS_WIN_RIGHT,
     )  # fmt: skip
     s2 = _m1_scale_sg(
-        qk2, q_scale0, q_scale1, ks_rd, vb_rd, t_ev0, rel_lo0, rel_hi0, rel_lo1, rel_hi1,
-        2, HAS_WINDOW, HAS_WIN_LEFT, HAS_WIN_RIGHT,
+        qk2, q_scale0, q_scale1, ks_rd, vb_rd, rel_lo0, rel_hi0, rel_lo1, rel_hi1,
+        sub, 2, HAS_WINDOW, HAS_WIN_LEFT, HAS_WIN_RIGHT,
     )  # fmt: skip
     s3 = _m1_scale_sg(
-        qk3, q_scale0, q_scale1, ks_rd, vb_rd, t_ev0, rel_lo0, rel_hi0, rel_lo1, rel_hi1,
-        3, HAS_WINDOW, HAS_WIN_LEFT, HAS_WIN_RIGHT,
+        qk3, q_scale0, q_scale1, ks_rd, vb_rd, rel_lo0, rel_hi0, rel_lo1, rel_hi1,
+        sub, 3, HAS_WINDOW, HAS_WIN_LEFT, HAS_WIN_RIGHT,
     )  # fmt: skip
     if HAS_UNION_MASK:
         um_rd = meta_addr + (
@@ -865,6 +865,14 @@ def _trellis_prefill_m1_nvidia_kernel(
             HAS_WINDOW, HAS_WIN_LEFT, HAS_WIN_RIGHT, HAS_TAIL_LEN,
             BLOCK_M, TILE_TOK, TILE_BLKS4, PAGE_TOK,
         )  # fmt: skip
+        if HAS_WINDOW:
+            lane_tok_off = tid4 * 2
+            if HAS_WIN_LEFT:
+                k_lo0 = k_lo0 - lane_tok_off
+                k_lo1 = k_lo1 - lane_tok_off
+            if HAS_WIN_RIGHT:
+                k_hi0 = k_hi0 - lane_tok_off
+                k_hi1 = k_hi1 - lane_tok_off
 
     sp_blk_lo, sp_rem_lo, sp_blk_hi, sp_rem_hi = _compute_sparse_window_bounds(
         b, q_idx, q_offsets_ptr, q_offset_scalar, window_left, window_right,
@@ -1011,7 +1019,7 @@ def _trellis_prefill_m1_nvidia_kernel(
             g_lo_s = (lane >> 2) & 3
             if N_STAGE_PASSES == 1:
                 _m1_store_stage_meta(
-                    tok_w_base, cur_val, cur_um, cur_ks, cur_vs, d_half, lane, tid4, tid,
+                    tok_w_base, cur_val, cur_um, cur_ks, cur_vs, d_half, lane, tid4,
                     meta_addr, SPLIT_D, HAS_UNION_MASK, MASK_WORDS,
                     KS_OFF, VS_OFF, VB_OFF, VM_OFF, UM_OFF, SINK_OFF,
                 )  # fmt: skip
@@ -1025,7 +1033,7 @@ def _trellis_prefill_m1_nvidia_kernel(
                 #   Pass 0 V decode hides Pass 1 K scales+burst;
                 #   Pass 1 K decode hides Pass 1 V burst (cur_vb & p1_vb stay disjoint -> -5 regs).
                 _m1_store_stage_meta(
-                    tok_w_base, cur_val, cur_um, cur_ks, cur_vs, d_half, lane, tid4, tid,
+                    tok_w_base, cur_val, cur_um, cur_ks, cur_vs, d_half, lane, tid4,
                     meta_addr, SPLIT_D, HAS_UNION_MASK, MASK_WORDS,
                     KS_OFF, VS_OFF, VB_OFF, VM_OFF, UM_OFF, SINK_OFF,
                 )  # fmt: skip
@@ -1059,7 +1067,7 @@ def _trellis_prefill_m1_nvidia_kernel(
                     p1_val, d_half, is_last_d_s, tid4, SPLIT_D, PAGE_TOK, V_WPB, V_BPW,
                 )  # fmt: skip
                 _m1_store_stage_meta(
-                    tok_w_base + 32, p1_val, p1_um, p1_ks, p1_vs, d_half, lane, tid4, tid,
+                    tok_w_base + 32, p1_val, p1_um, p1_ks, p1_vs, d_half, lane, tid4,
                     meta_addr, SPLIT_D, HAS_UNION_MASK, MASK_WORDS,
                     KS_OFF, VS_OFF, VB_OFF, VM_OFF, UM_OFF, SINK_OFF,
                 )  # fmt: skip
@@ -1076,7 +1084,7 @@ def _trellis_prefill_m1_nvidia_kernel(
                 TILE_TOK, TILE_BLKS4, PAGE_TOK, BLKS4_PER_PAGE,
                 K_WPB, V_WPB, K_BPW, V_BPW, SPLIT_D, IS_SPARSE_BLK4, HAS_PAGE_TABLE,
                 HAS_SPARSE_WINDOW, HAS_WIN_LEFT, HAS_WIN_RIGHT, HAS_UNION_MASK, MASK_WORDS,
-                OVERLAP_V_LOAD, KS_OFF, VS_OFF, VB_OFF, VM_OFF, UM_OFF, SINK_OFF, tid,
+                OVERLAP_V_LOAD, KS_OFF, VS_OFF, VB_OFF, VM_OFF, UM_OFF, SINK_OFF,
             )  # fmt: skip
         else:
             # Runtime 2-pass loop prevents ptxas from overlapping pass 1 loads across pass 0
@@ -1093,7 +1101,7 @@ def _trellis_prefill_m1_nvidia_kernel(
                     TILE_TOK, TILE_BLKS4, PAGE_TOK, BLKS4_PER_PAGE,
                     K_WPB, V_WPB, K_BPW, V_BPW, SPLIT_D, IS_SPARSE_BLK4, HAS_PAGE_TABLE,
                     HAS_SPARSE_WINDOW, HAS_WIN_LEFT, HAS_WIN_RIGHT, HAS_UNION_MASK, MASK_WORDS,
-                    OVERLAP_V_LOAD, KS_OFF, VS_OFF, VB_OFF, VM_OFF, UM_OFF, SINK_OFF, tid,
+                    OVERLAP_V_LOAD, KS_OFF, VS_OFF, VB_OFF, VM_OFF, UM_OFF, SINK_OFF,
                 )  # fmt: skip
         gl.barrier()
 
