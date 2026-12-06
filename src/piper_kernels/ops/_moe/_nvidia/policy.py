@@ -153,15 +153,20 @@ def select_trellis_w8a8_gemv_schedule(
     # Keep per-slot row_offsets (int32) and per-slot word offsets (< 2^31 words) in bounds.
     if out_features * max_width >= 2**31 or out_features * blocks_per_row * max_width >= 2**33:
         return None
-    is_consumer_sm8x = target.is_cuda_capability(8) and not target.is_cuda_capability(8, 0)
+    is_sm89 = target.is_cuda_capability(8, 9)
+    # SM86/SM87 cap at 16 CTAs/SM (vs 24 on SM89/SM12x and 32 on SM80), so they keep
+    # multi-warp CTAs to maintain warp occupancy and avoid ptxas spills.
+    is_low_cta_sm8x = (
+        target.is_cuda_capability(8) and not target.is_cuda_capability(8, 0) and not is_sm89
+    )
     batched_whole2 = False
     fused_down_maxnreg: int | None = None
     if not batched:
         block_m = 1
-        # Consumer SM8x (SM86/SM87/SM89) caps at 16 CTAs/SM (vs 32 on SM80 and 24 on SM12x);
-        # 2 warps/CTA doubles warp occupancy (32 vs 16 warps/SM) and eliminates ptxas spills.
-        num_warps = 2 if is_consumer_sm8x else 1
-        rows_per_warp = 4
+        num_warps = 2 if is_low_cta_sm8x else 1
+        # On SM89 (24 CTAs/SM), 2 rows/warp in a 1-warp CTA fits <=80 regs naturally (0 spills,
+        # full 24 CTAs/SM) and unlocks the 2-stage whole-block pipeline at wpb <= 32.
+        rows_per_warp = 2 if (is_sm89 and block_size in (128, 256)) else 4
         maxnreg = 80 if (target.is_sm12x and num_warps == 1 and block_size in (128, 256)) else None
         if is_down and target.is_cuda_capability(8, 0) and block_size == 256:
             # SM80 bs=256 spills 4 stores uncapped when has_slot_map or has_slot_stride is set;
@@ -175,11 +180,13 @@ def select_trellis_w8a8_gemv_schedule(
         )
         block_m = TRELLIS_GEMV_SPARSE_BLOCK_M if use_sparse_bm2 else TRELLIS_GEMV_BATCH_BLOCK_M
         # Single-warp sparse bs=128/256 CTAs unlock the zero-SMEM 2-stage whole-block pipeline
-        # (bs=256 wpb <= 32) and 80-reg occupancy on SM80/SM12x while keeping bm=4 at 4 warps.
+        # (bs=256 wpb <= 32): always on SM80/SM12x, and on SM89 at very sparse pair densities
+        # (< 0.5 pairs/slot) before 4-warp CTA amortization wins at higher batch sizes.
         use_single_warp_batched = (
-            not is_consumer_sm8x
+            not is_low_cta_sm8x
             and block_size in (128, 256)
             and block_m == TRELLIS_GEMV_SPARSE_BLOCK_M
+            and (not is_sm89 or num_pairs * 2 < max(1, expected_slots))
         )
         num_warps = 1 if use_single_warp_batched else 4
         rows_per_warp = 4

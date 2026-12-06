@@ -6,8 +6,12 @@ from piper_kernels._triton.targets import AcceleratorTarget
 
 
 def gluon_w8a8_maxnreg(target: AcceleratorTarget, block_size: int) -> int | None:
-    """Return SM12x ``maxnreg`` cap for ``gluon_w8a8_tile_matmul`` tiles when beneficial."""
-    return 128 if (target.is_sm12x and block_size == 256) else None
+    """Return SM89/SM12x ``maxnreg`` cap for ``gluon_w8a8_tile_matmul`` tiles when beneficial."""
+    return (
+        128
+        if ((target.is_sm12x or target.is_cuda_capability(8, 9)) and block_size == 256)
+        else None
+    )
 
 
 def gluon_w8a8_launch_opts(num_warps: int, maxnreg: int | None = None) -> dict[str, int]:
