@@ -15,7 +15,7 @@ oracles, not runtime fallbacks).
 | `projected_attention` | Full stateless attention block (Q/K/V/O projections, optional QK-Norm, RoPE, dense/sparse attention, learned `sinks`, output `attn_gate`, bounded query chunking, head slicing, residual update) | `[batch, sequence, features]` | FP16, BF16 (FP32/FP64 with `attention="sdpa"`) |
 | `piper_attention` | Every query attends all keys, or causal / sliding-window attention (with optional `sinks`) is needed | `[batch, heads, sequence, features]` | FP16, BF16 |
 | `trellis_attention_decode` | Dense paged or 4-token micro-block sparse decoding against a `TrellisKVPagePool` (`2..6 bpw`, `D=128/256`, optional live tail & learned `sinks`) | Query `[batch, q_heads, seq_q, features]`; paged pool (`16`/`32`/`64` tok/page) + optional `[batch, kv_heads, tail_cap, features]` | FP16, BF16 |
-| `SparsePiperAttention` | The model supplies a block layout and per-head sparse budgets (with optional `sinks`) | `[batch, sequence, heads, features]` | FP16, BF16, FP32 |
+| `SparsePiperAttention` | The model supplies a block layout and per-head sparse budgets (with optional `sinks`) | `[batch, heads, sequence, features]` | FP16, BF16, FP32 |
 
 Dense `piper_attention` and `SparsePiperAttention` require head dimensions of 64 or
 128 (`TrellisKVPagePool` supports 128 or 256); all require a contiguous final feature
@@ -83,16 +83,18 @@ for arithmetic, architecture differences, and scheduling.
 ## Sparse attention
 
 Sparse Piper is non-causal self-attention. Q/K/V must have the same sequence length,
-at least 64 rows. It supports the same GQA head relationship as dense Piper, but
-uses sequence-major tensors and one keep ratio per **query** head.
+at least 64 rows. It supports the same head-major `[batch, heads, sequence, features]`
+layout and GQA head relationship as dense Piper (with output preserving `query`'s stride
+order, so `[batch, sequence, heads, features].transpose(1, 2)` inputs write zero-copy
+sequence-major outputs), using one keep ratio per **query** head.
 
 ```python
 import torch
 from piper_kernels import SparsePiperAttention
 
 device = "cuda"
-q = torch.randn(1, 193, 4, 64, device=device, dtype=torch.bfloat16)
-k = torch.randn(1, 193, 2, 64, device=device, dtype=torch.bfloat16)
+q = torch.randn(1, 4, 193, 64, device=device, dtype=torch.bfloat16)
+k = torch.randn(1, 2, 193, 64, device=device, dtype=torch.bfloat16)
 v = torch.randn_like(k)
 attention = SparsePiperAttention((0.5, 0.5, 1.0, 1.0), routing="minmax")
 
@@ -139,18 +141,18 @@ tracing remain supported). Quantized and exact sparse references live in
 [`reference.py`](../src/piper_kernels/attention/_sparse_piper/reference.py)
 for parity testing, not runtime fallbacks.
 
-### Caller-forced tiles (experimental)
+### Caller-forced blocks (experimental)
 
-Pass contiguous device INT32 `force_tile_ids` (`[query_blocks, capacity]`) and
-`force_tile_counts` (`[query_blocks]`) to pin active prefix IDs across batches and
-heads, filling each head's remaining keep budget by score selection (dense suffixes
+Pass contiguous device INT32 `force_block_indices` (`[query_blocks, capacity]`) and
+`force_block_counts` (`[query_blocks]`) to pin active prefix block indices across batches
+and heads, filling each head's remaining keep budget by score selection (dense suffixes
 ignore routes). As metadata-only caller preconditions: supply one row per physical
 query block, keep counts in `[0, min(capacity, min(budgets))]` where
 `budgets = attention.resolve_head_keep_blocks(sparse_key_blocks)` (budgets couple
 across heads, so recompute when the profile or `sparse_key_blocks` changes), and keep
-active IDs unique in `[0, sparse_key_blocks)`.
+active indices unique in `[0, sparse_key_blocks)`.
 
-IDs and counts can update in place at fixed shapes without recompiling (zeros disable
+Indices and counts can update in place at fixed shapes without recompiling (zeros disable
 forcing), explicit CUDA graphs replay updated buffers, and compatible ConvRot INT8
 fusions preserve forced routing (coarse residual is unaffected). For dynamic sequence
 lengths or force capacities in `torch.compile`, mark those dimensions with
@@ -161,12 +163,13 @@ lengths or force capacities in `torch.compile`, mark those dimensions with
 `sparse_piper_coarse_residual` returns a separate branch residual (pure PyTorch,
 runnable on CPU and GPU): it derives
 mean/minmax block scores, mean-pools `V`, expands to token rows, and multiplies
-the supplied gate directly without applying an activation. It supports the same
-GQA head relationship as `SparsePiperAttention` (`q_heads % kv_heads == 0` with
-matching K/V shapes), and `coarse_gate` must match `query`'s shape, dtype, and
-device. Pass `routing="mean"` or `"minmax"` and a finite positive `coarse_scale`;
-`coarse_key_blocks` defaults to all available blocks and supports compact tails and
-`block_lengths`. See [coarse.py](../src/piper_kernels/attention/_sparse_piper/coarse.py).
+the supplied gate directly without applying an activation. It uses the same
+head-major `[batch, heads, sequence, features]` layout and GQA head relationship as
+`SparsePiperAttention` (`q_heads % kv_heads == 0` with matching K/V shapes), and
+`coarse_gate` must match `query`'s shape, dtype, and device. Pass `routing="mean"` or
+`"minmax"` and a finite positive `coarse_scale`; `coarse_key_blocks` defaults to all
+available blocks and supports compact tails and `block_lengths`. See
+[coarse.py](../src/piper_kernels/attention/_sparse_piper/coarse.py).
 Fused `projected_attention` paths can accumulate fine and coarse outputs in FP32 before
 casting, so outputs can differ slightly from standalone addition.
 
@@ -350,8 +353,8 @@ Key contracts:
 - **Block-key compression & MTP rollback (`update_sparse_indexer_keys_`):** Averages
   un-normed, un-rotated `raw_keys` (`[batch, seq_len, head_dim]`, `float16`/`bfloat16`/
   `float32`, `1 <= head_dim <= 256`) over each complete `k_group`-token group in FP32,
-  then applies optional RMSNorm (`weight_offset + norm_weight`, defaulting to
-  `weight_offset=1.0`) and optional split-half group-start RoPE (`cos`, `sin` of shape
+  then applies optional RMSNorm (`norm_weight_offset + norm_weight`, defaulting to
+  `norm_weight_offset=1.0`) and optional split-half group-start RoPE (`cos`, `sin` of shape
   `[1 or batch, seq_len, rope_dim]` for even `rope_dim <= head_dim`), maintaining the
   `0..k_group - 1` open-group tail and group-start `(cos, sin)` in `cache`. For
   speculative MTP verification, pass `commit=False` to write speculative completed blocks

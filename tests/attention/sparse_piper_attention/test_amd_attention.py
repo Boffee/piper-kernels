@@ -31,23 +31,21 @@ pytestmark = [
 def test_fused_amd_matches_reference(sequence, routing_mode, head_dim, dtype):
     generator = torch.Generator(device="cuda").manual_seed(913 + sequence)
     q, k, v = [
-        torch.randn((2, sequence, 2, head_dim), dtype=dtype, device="cuda", generator=generator)
+        torch.randn((2, 2, sequence, head_dim), dtype=dtype, device="cuda", generator=generator)
         for _ in range(3)
     ]
     blocks = max(1, sequence // 64 - 1)
     layout = _budget._resolve_route_layout(
         _budget._normalize_head_keep_ratios((0.5, 1.0)), blocks, q.device
     )
-    routes = _routing.packed_routes_from_sequences(
-        q.transpose(1, 2), k.transpose(1, 2)[:, :, : blocks * 64], layout, routing_mode
-    )
-    backend = _backend.require_attention_backend(q.transpose(1, 2))
+    routes = _routing.packed_routes_from_sequences(q, k[:, :, : blocks * 64], layout, routing_mode)
+    backend = _backend.require_attention_backend(q)
     prepared = backend.prepare(
-        q.transpose(1, 2),
+        q,
         head_dim**-0.5,
         sparse_key_blocks=blocks,
-        combined_key=k.transpose(1, 2),
-        combined_value=v.transpose(1, 2),
+        combined_key=k,
+        combined_value=v,
     ).with_routes(
         routes.indices,
         routes.head_keep_blocks,
@@ -59,7 +57,7 @@ def test_fused_amd_matches_reference(sequence, routing_mode, head_dim, dtype):
     )
     storage = torch.full((q.numel() + 16,), -123, device=q.device, dtype=q.dtype)
     actual = storage[8:-8].view(q.shape)
-    prepared.launch(prepared.query, actual.transpose(1, 2))
+    prepared.launch(prepared.query, actual)
     error = (actual.float() - expected.float()).norm() / expected.float().norm()
     assert torch.isfinite(actual).all()
     assert error < 0.015, error.item()
@@ -158,7 +156,7 @@ def test_fused_amd_partial_chunk_bias_boundary_matches_reference(kept, head_dim)
     generator = torch.Generator(device="cuda").manual_seed(1703 + kept + head_dim)
     q, k, v = [
         torch.randn(
-            (1, sequence, heads, head_dim), dtype=torch.bfloat16, device="cuda", generator=generator
+            (1, heads, sequence, head_dim), dtype=torch.bfloat16, device="cuda", generator=generator
         )
         for _ in range(3)
     ]
@@ -166,16 +164,14 @@ def test_fused_amd_partial_chunk_bias_boundary_matches_reference(kept, head_dim)
         _budget._normalize_head_keep_ratios((kept / blocks,) * heads), blocks, q.device
     )
     assert layout.head_keep_blocks.tolist() == [kept] * heads
-    routes = _routing.packed_routes_from_sequences(
-        q.transpose(1, 2), k.transpose(1, 2), layout, _contracts._MINMAX_ROUTING
-    )
-    backend = _backend.require_attention_backend(q.transpose(1, 2))
+    routes = _routing.packed_routes_from_sequences(q, k, layout, _contracts._MINMAX_ROUTING)
+    backend = _backend.require_attention_backend(q)
     prepared = backend.prepare(
-        q.transpose(1, 2),
+        q,
         head_dim**-0.5,
         sparse_key_blocks=blocks,
-        combined_key=k.transpose(1, 2),
-        combined_value=v.transpose(1, 2),
+        combined_key=k,
+        combined_value=v,
     ).with_routes(
         routes.indices,
         routes.head_keep_blocks,
@@ -187,7 +183,7 @@ def test_fused_amd_partial_chunk_bias_boundary_matches_reference(kept, head_dim)
     )
     storage = torch.full((q.numel() + 16,), -123, device=q.device, dtype=q.dtype)
     actual = storage[8:-8].view(q.shape)
-    prepared.launch(prepared.query, actual.transpose(1, 2))
+    prepared.launch(prepared.query, actual)
     error = (actual.float() - expected.float()).norm() / expected.float().norm()
     assert torch.isfinite(actual).all()
     assert error < 0.015, error.item()
@@ -382,18 +378,18 @@ def test_amd_prepare_operands_edge_shapes_summaries_and_attention(
     ).transpose(1, 2)
     prepared.launch(prepared.query, output)
     expected = reference_sparse_piper_attention(
-        q_ref.transpose(1, 2),
-        k_ref.transpose(1, 2),
-        v_ref.transpose(1, 2),
+        q_ref,
+        k_ref,
+        v_ref,
         routes,
         sparse_key_blocks=sparse_key_blocks,
         scale=head_dim**-0.5,
         block_lengths=lengths,
     )
-    actual = output.transpose(1, 2)
+    actual = output
     if padded:
         valid_out = (torch.arange(64, device="cuda")[None, :] < lengths[:, None]).reshape(
-            1, sequence, 1, 1
+            1, 1, sequence, 1
         )
         actual, expected = torch.where(valid_out, actual, 0), torch.where(valid_out, expected, 0)
     assert torch.isfinite(actual).all()

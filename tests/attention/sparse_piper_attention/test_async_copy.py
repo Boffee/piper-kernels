@@ -365,7 +365,7 @@ def test_sm8x_sequence_lengths_share_specialization(head_dim, ratios, sequences)
     launched: list[Any] = []
 
     def make_inputs(length: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        shape = (1, length, len(ratios), head_dim)
+        shape = (1, len(ratios), length, head_dim)
         return (
             torch.randn(shape, device="cuda", dtype=torch.bfloat16, generator=generator),
             torch.randn(shape, device="cuda", dtype=torch.bfloat16, generator=generator),

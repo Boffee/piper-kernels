@@ -37,7 +37,7 @@ def _select_single_load_block_k(sparse_key_blocks: int) -> int | None:
 
 
 @triton.jit(do_not_specialize=["capacity", "mask_words", "query_blocks"])
-def _scatter_force_tile_bits(
+def _scatter_force_block_bits(
     ids_ptr,
     counts_ptr,
     mask_ptr,
@@ -60,7 +60,7 @@ def _scatter_force_tile_bits(
     )
 
 
-def build_force_tile_bitmask(
+def build_force_block_bitmask(
     ids: torch.Tensor, counts: torch.Tensor, sparse_key_blocks: int
 ) -> torch.Tensor:
     """Pack active IDs; membership is shared by every batch and query head."""
@@ -71,7 +71,7 @@ def build_force_tile_bitmask(
             device=ids.device,
         )
         if ids.numel():
-            _scatter_force_tile_bits[(triton.cdiv(ids.numel(), 256),)](
+            _scatter_force_block_bits[(triton.cdiv(ids.numel(), 256),)](
                 ids,
                 counts,
                 mask,
@@ -440,7 +440,7 @@ def tiled_radix_select_packed_routes(
     route_head_offsets: torch.Tensor,
     *,
     query_block_offset: int,
-    force_tile_mask: torch.Tensor | None = None,
+    force_block_mask: torch.Tensor | None = None,
 ) -> None:
     """Write exact stable FP32 top-k routes directly into packed UINT16 storage."""
     if scores.ndim != 4 or scores.stride(-1) != 1 or scores.dtype != torch.float32:
@@ -471,11 +471,11 @@ def tiled_radix_select_packed_routes(
     if routes.shape[0] != scores.shape[0]:
         raise ValueError("tiled scores and packed routes must share the batch dimension")
     batch, heads, query_blocks, sparse_key_blocks = scores.shape
-    if force_tile_mask is not None and (
-        force_tile_mask.shape != (routes.shape[1], triton.cdiv(sparse_key_blocks, 32))
-        or force_tile_mask.dtype is not torch.int32
-        or force_tile_mask.device != scores.device
-        or not force_tile_mask.is_contiguous()
+    if force_block_mask is not None and (
+        force_block_mask.shape != (routes.shape[1], triton.cdiv(sparse_key_blocks, 32))
+        or force_block_mask.dtype is not torch.int32
+        or force_block_mask.device != scores.device
+        or not force_block_mask.is_contiguous()
     ):
         raise ValueError("forced membership must use contiguous INT32 [query_blocks,key_words]")
     common_args = (
@@ -483,7 +483,7 @@ def tiled_radix_select_packed_routes(
         routes,
         head_keep_blocks,
         route_head_offsets,
-        head_keep_blocks if force_tile_mask is None else force_tile_mask,
+        head_keep_blocks if force_block_mask is None else force_block_mask,
         sparse_key_blocks,
         query_block_offset,
         scores.stride(0),
@@ -492,9 +492,9 @@ def tiled_radix_select_packed_routes(
         routes.stride(0),
         routes.stride(1),
         routes.stride(2),
-        0 if force_tile_mask is None else force_tile_mask.stride(0),
+        0 if force_block_mask is None else force_block_mask.stride(0),
     )
-    has_force = force_tile_mask is not None
+    has_force = force_block_mask is not None
     single_load_block_k = _select_single_load_block_k(sparse_key_blocks)
     with device_context(scores.device):
         if single_load_block_k is not None:

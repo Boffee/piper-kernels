@@ -9,7 +9,7 @@ from _accelerators import sparse_piper_native_available
 from piper_kernels import SparsePiperAttention
 from piper_kernels.attention._sparse_piper import _backend
 from piper_kernels.attention._sparse_piper._budget import _ResolvedRouteLayout
-from piper_kernels.attention._sparse_piper._contracts import validate_force_tiles
+from piper_kernels.attention._sparse_piper._contracts import validate_force_blocks
 from piper_kernels.attention._sparse_piper._routing import (
     PackedRouteAndCoarseBuilder,
     PackedRouteBuilder,
@@ -82,7 +82,7 @@ def test_forced_routes_keep_exact_budget_and_scores(device, ties, num_key_blocks
         query_blocks=6,
         sparse_key_blocks=num_key_blocks,
         device=device,
-        force_tile_mask=_backend.build_force_tile_bitmask(
+        force_block_mask=_backend.build_force_block_bitmask(
             ids.to(device), counts.to(device), num_key_blocks
         ),
     )
@@ -107,7 +107,7 @@ def test_forced_routes_leave_coarse_attention_unchanged(device):
         query_blocks=4,
         sparse_key_blocks=8,
         device=device,
-        force_tile_mask=_backend.build_force_tile_bitmask(ids, counts, 8),
+        force_block_mask=_backend.build_force_block_bitmask(ids, counts, 8),
     )
     builder.write(scores, query_block_offset=0)
     result = builder.finish()
@@ -120,10 +120,10 @@ def test_forced_routes_leave_coarse_attention_unchanged(device):
 @pytest.mark.parametrize("routing", ["mean", "minmax"])
 def test_public_forced_routes_and_dense_query_suffix(routing):
     device = torch.device("cuda", 0)
-    q = torch.zeros(1, 9 * 64, 2, 64, device=device, dtype=torch.bfloat16)
+    q = torch.zeros(1, 2, 9 * 64, 64, device=device, dtype=torch.bfloat16)
     v = (
         torch.arange(9, device=device)
-        .repeat_interleave(64)[None, :, None, None]
+        .repeat_interleave(64)[None, None, :, None]
         .expand_as(q)
         .contiguous()
         .to(q.dtype)
@@ -137,15 +137,15 @@ def test_public_forced_routes_and_dense_query_suffix(routing):
         v,
         sparse_key_blocks=8,
         sparse_query_blocks=8,
-        force_tile_ids=ids,
-        force_tile_counts=counts,
+        force_block_indices=ids,
+        force_block_counts=counts,
     )
     expected = torch.tensor([(7 + 0 + 8) / 3, (7 + 0 + 1 + 2 + 8) / 5], device=device)
     torch.testing.assert_close(
-        result[0, : 8 * 64, :, 0].float(), expected.expand(8 * 64, 2), atol=0.04, rtol=0
+        result[0, :, : 8 * 64, 0].float(), expected[:, None].expand(2, 8 * 64), atol=0.04, rtol=0
     )
     torch.testing.assert_close(
-        result[:, 8 * 64 :], torch.full_like(result[:, 8 * 64 :], 4), atol=0.04, rtol=0
+        result[:, :, 8 * 64 :], torch.full_like(result[:, :, 8 * 64 :], 4), atol=0.04, rtol=0
     )
 
 
@@ -154,10 +154,10 @@ def test_public_forced_routes_and_dense_query_suffix(routing):
 def test_changing_forced_data_reuses_one_compiled_graph():
     device = torch.device("cuda", 0)
     attention = SparsePiperAttention((0.25,))
-    q = torch.zeros(1, 8 * 64, 1, 64, device=device)
+    q = torch.zeros(1, 1, 8 * 64, 64, device=device)
     v = (
         torch.arange(8, device=device)
-        .repeat_interleave(64)[None, :, None, None]
+        .repeat_interleave(64)[None, None, :, None]
         .expand_as(q)
         .contiguous()
         .float()
@@ -175,10 +175,10 @@ def test_changing_forced_data_reuses_one_compiled_graph():
         ids[:, 0], ids[:, 1] = first, second
         counts.fill_(active)
         actual = compiled(
-            q, q, v, sparse_key_blocks=8, force_tile_ids=ids, force_tile_counts=counts
+            q, q, v, sparse_key_blocks=8, force_block_indices=ids, force_block_counts=counts
         )
         expected = attention(
-            q, q, v, sparse_key_blocks=8, force_tile_ids=ids, force_tile_counts=counts
+            q, q, v, sparse_key_blocks=8, force_block_indices=ids, force_block_counts=counts
         )
         torch.testing.assert_close(actual, expected, atol=0, rtol=0)
     assert len(graphs) == 1
@@ -190,8 +190,8 @@ def test_changing_forced_data_reuses_one_compiled_graph():
 @pytest.mark.parametrize("ratio", [0.34, 1.0])
 def test_empty_forces_and_full_keep_match_baseline_with_gqa(routing, ratio):
     device = torch.device("cuda", 0)
-    q = torch.randn(1, 193, 2, 64, device=device, dtype=torch.bfloat16)
-    k = torch.randn(1, 193, 1, 64, device=device, dtype=torch.bfloat16)
+    q = torch.randn(1, 2, 193, 64, device=device, dtype=torch.bfloat16)
+    k = torch.randn(1, 1, 193, 64, device=device, dtype=torch.bfloat16)
     v = torch.randn_like(k)
     ids = torch.full((4, 2), -999, dtype=torch.int32, device=device)
     counts = torch.zeros(4, dtype=torch.int32, device=device)
@@ -200,7 +200,9 @@ def test_empty_forces_and_full_keep_match_baseline_with_gqa(routing, ratio):
         counts.fill_(1)
     attention = SparsePiperAttention((ratio, ratio), routing=routing)
     expected = attention(q, k, v, sparse_key_blocks=3)
-    actual = attention(q, k, v, sparse_key_blocks=3, force_tile_ids=ids, force_tile_counts=counts)
+    actual = attention(
+        q, k, v, sparse_key_blocks=3, force_block_indices=ids, force_block_counts=counts
+    )
     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
 
@@ -217,7 +219,7 @@ def test_forced_metadata_is_validated(mistake):
     else:
         ids = torch.zeros((4, 4), dtype=torch.int32)[:, ::2]
     with pytest.raises(ValueError, match="force"):
-        validate_force_tiles(ids, counts, query_blocks=4, device=torch.device("cpu"))
+        validate_force_blocks(ids, counts, query_blocks=4, device=torch.device("cpu"))
 
 
 @pytest.mark.gpu
@@ -228,18 +230,18 @@ def test_graph_replay_reads_mutated_forced_ids_and_counts():
     device = torch.device("cuda", 0)
     num_key_blocks = 65
     total_blocks = num_key_blocks + 1
-    q = torch.zeros((1, total_blocks * 64, 2, 64), device=device, dtype=torch.bfloat16)
+    q = torch.zeros((1, 2, total_blocks * 64, 64), device=device, dtype=torch.bfloat16)
     k = torch.zeros_like(q)
     # Monotone key feature gives deterministic score rank without quadratic scaling.
     k[..., 0] = (
         torch.arange(total_blocks, device=device, dtype=torch.bfloat16)
-        .repeat_interleave(64)[None, :, None]
-        .expand(1, total_blocks * 64, 2)
+        .repeat_interleave(64)[None, None, :]
+        .expand(1, 2, total_blocks * 64)
     )
     q[..., 0] = 1.0
     v = (
         torch.arange(total_blocks, device=device, dtype=torch.bfloat16)
-        .repeat_interleave(64)[None, :, None, None]
+        .repeat_interleave(64)[None, None, :, None]
         .expand_as(q)
         .contiguous()
     )
@@ -255,12 +257,12 @@ def test_graph_replay_reads_mutated_forced_ids_and_counts():
             sparse_key_blocks=num_key_blocks,
             sparse_query_blocks=4,
             scale=1e-4,
-            force_tile_ids=ids,
-            force_tile_counts=counts,
+            force_block_indices=ids,
+            force_block_counts=counts,
         )
 
     launched: dict[str, list[Any]] = {
-        "_scatter_force_tile_bits": [],
+        "_scatter_force_block_bits": [],
         "_single_load_radix_select_packed_routes_kernel": [],
     }
 

@@ -24,7 +24,7 @@ from piper_kernels.attention._piper import _backend as _piper_backend
 from piper_kernels.attention._piper.dispatch import piper_attention
 from piper_kernels.attention._sparse_piper._contracts import (
     validate_block_lengths,
-    validate_force_tiles,
+    validate_force_blocks,
     validate_sparse_query_blocks,
 )
 from piper_kernels.attention._sparse_piper.coarse import sparse_piper_coarse_residual
@@ -154,8 +154,8 @@ class _SparseSpec:
     key_blocks: int | None
     query_blocks: int | None
     block_lengths: torch.Tensor | None
-    force_tile_ids: torch.Tensor | None
-    force_tile_counts: torch.Tensor | None
+    force_block_indices: torch.Tensor | None
+    force_block_counts: torch.Tensor | None
     coarse_gate: torch.Tensor | None
     coarse_gate_weight: torch.Tensor | None
     coarse_gate_bias: torch.Tensor | None
@@ -500,10 +500,10 @@ def _validate_sparse_routing(
             max_coarse_blocks,
             "projected_attention coarse_key_blocks cannot exceed available K64 blocks",
         )
-    if spec.force_tile_ids is not None or spec.force_tile_counts is not None:
-        validate_force_tiles(
-            spec.force_tile_ids,
-            spec.force_tile_counts,
+    if spec.force_block_indices is not None or spec.force_block_counts is not None:
+        validate_force_blocks(
+            spec.force_block_indices,
+            spec.force_block_counts,
             query_blocks=query_blocks,
             device=input.device,
         )
@@ -579,8 +579,8 @@ def _validate_attention_mode(
             spec.key_blocks,
             spec.query_blocks,
             spec.block_lengths,
-            spec.force_tile_ids,
-            spec.force_tile_counts,
+            spec.force_block_indices,
+            spec.force_block_counts,
             spec.coarse_gate,
             spec.coarse_gate_weight,
             spec.coarse_gate_bias,
@@ -1000,19 +1000,22 @@ def _run_general_single_slice(
         sin=t.k_sin,
     )
     v = v_proj.view(batch, seq_kv, kv_heads, plan.head_dim)
+    q_bhsd = q.transpose(1, 2)
+    k_bhsd = k.transpose(1, 2)
+    v_bhsd = v.transpose(1, 2)
 
     if sparse_spec.module is not None:
         assert sparse_spec.key_blocks is not None
-        attended = sparse_spec.module(
-            q.contiguous(),
-            k.contiguous(),
-            v.contiguous(),
+        attended_bhsd = sparse_spec.module(
+            q_bhsd,
+            k_bhsd,
+            v_bhsd,
             sparse_key_blocks=sparse_spec.key_blocks,
             sparse_query_blocks=sparse_spec.query_blocks,
             scale=plan.eff_scale,
             block_lengths=sparse_spec.block_lengths,
-            force_tile_ids=sparse_spec.force_tile_ids,
-            force_tile_counts=sparse_spec.force_tile_counts,
+            force_block_indices=sparse_spec.force_block_indices,
+            force_block_counts=sparse_spec.force_block_counts,
             sinks=sinks,
         )
         if sparse_spec.coarse_gate is not None or sparse_spec.coarse_gate_weight is not None:
@@ -1027,45 +1030,43 @@ def _run_general_single_slice(
                     sparse_spec.coarse_gate_bias,
                     prepared=plan.prepared_input,
                 ).view(batch, seq_q, q_heads, plan.head_dim)
-            coarse = sparse_piper_coarse_residual(
-                q,
-                k,
-                v,
-                gate_tensor,
+            coarse_bhsd = sparse_piper_coarse_residual(
+                q_bhsd,
+                k_bhsd,
+                v_bhsd,
+                gate_tensor.transpose(1, 2),
                 routing=cast(Literal["mean", "minmax"], sparse_spec.module.routing),
                 coarse_scale=sparse_spec.coarse_scale,
                 coarse_key_blocks=sparse_spec.coarse_key_blocks,
                 block_lengths=sparse_spec.block_lengths,
             )
-            attended = (attended.float() + coarse.float()).to(dtype=attended.dtype)
+            attended_bhsd = (attended_bhsd.float() + coarse_bhsd.float()).to(
+                dtype=attended_bhsd.dtype
+            )
+    elif plan.attention == "piper":
+        attended_bhsd = piper_attention(
+            q_bhsd,
+            k_bhsd,
+            v_bhsd,
+            scale=plan.eff_scale,
+            is_causal=plan.is_causal,
+            window_left=plan.window_left,
+            window_right=plan.window_right,
+            sinks=sinks,
+        )
     else:
-        q_bhsd = q.transpose(1, 2)
-        k_bhsd = k.transpose(1, 2)
-        v_bhsd = v.transpose(1, 2)
-        if plan.attention == "piper":
-            attended_bhsd = piper_attention(
-                q_bhsd,
-                k_bhsd,
-                v_bhsd,
-                scale=plan.eff_scale,
-                is_causal=plan.is_causal,
-                window_left=plan.window_left,
-                window_right=plan.window_right,
-                sinks=sinks,
-            )
-        else:
-            attended_bhsd = _dense_sdpa(
-                q_bhsd,
-                k_bhsd,
-                v_bhsd,
-                enable_gqa=bool(q_heads != kv_heads),
-                scale=plan.eff_scale,
-                is_causal=plan.is_causal,
-                window_left=plan.window_left,
-                window_right=plan.window_right,
-                sinks=sinks,
-            )
-        attended = attended_bhsd.transpose(1, 2)
+        attended_bhsd = _dense_sdpa(
+            q_bhsd,
+            k_bhsd,
+            v_bhsd,
+            enable_gqa=bool(q_heads != kv_heads),
+            scale=plan.eff_scale,
+            is_causal=plan.is_causal,
+            window_left=plan.window_left,
+            window_right=plan.window_right,
+            sinks=sinks,
+        )
+    attended = attended_bhsd.transpose(1, 2)
 
     if attn_gate is not None:
         attended = apply_attention_gate(attended, attn_gate)
@@ -1156,8 +1157,8 @@ def _run_general_projected_attention(input: torch.Tensor, plan: _AttentionPlan) 
                 key_blocks=sp.key_blocks,
                 query_blocks=sp.query_blocks,
                 block_lengths=sp.block_lengths,
-                force_tile_ids=sp.force_tile_ids,
-                force_tile_counts=sp.force_tile_counts,
+                force_block_indices=sp.force_block_indices,
+                force_block_counts=sp.force_block_counts,
                 coarse_gate=None if sp.coarse_gate is None else sp.coarse_gate[:, :, h0:h1, :],
                 coarse_gate_weight=(
                     None
@@ -1512,8 +1513,8 @@ def projected_attention(  # noqa: PLR0913
     sparse_key_blocks: int | None = None,
     sparse_query_blocks: int | None = None,
     block_lengths: torch.Tensor | None = None,
-    force_tile_ids: torch.Tensor | None = None,
-    force_tile_counts: torch.Tensor | None = None,
+    force_block_indices: torch.Tensor | None = None,
+    force_block_counts: torch.Tensor | None = None,
     coarse_gate: torch.Tensor | None = None,
     coarse_gate_weight: torch.Tensor | None = None,
     coarse_gate_bias: torch.Tensor | None = None,
@@ -1586,8 +1587,8 @@ def projected_attention(  # noqa: PLR0913
             key_blocks=sparse_key_blocks,
             query_blocks=sparse_query_blocks,
             block_lengths=block_lengths,
-            force_tile_ids=force_tile_ids,
-            force_tile_counts=force_tile_counts,
+            force_block_indices=force_block_indices,
+            force_block_counts=force_block_counts,
             coarse_gate=coarse_gate,
             coarse_gate_weight=coarse_gate_weight,
             coarse_gate_bias=coarse_gate_bias,

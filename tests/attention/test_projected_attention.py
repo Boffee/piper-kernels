@@ -224,7 +224,7 @@ def _quantize_int8(
     return ConvRotInt8Tensor.from_hp(weight, group_size=group_size)
 
 
-def _make_force_tiles(
+def _make_force_blocks(
     query_blocks: int,
     sparse_key_blocks: int,
     *,
@@ -822,7 +822,7 @@ def test_validation_quantized_autograd_and_mutation_safety_cpu() -> None:
 
     # Validation failure never mutates out
     out_sentinel = torch.full_like(x_sp, 7.0)
-    with pytest.raises(ValueError, match="force_tile_ids"):
+    with pytest.raises(ValueError, match="force_block_indices"):
         projected_attention(
             x_sp,
             qw_sp,
@@ -832,7 +832,7 @@ def test_validation_quantized_autograd_and_mutation_safety_cpu() -> None:
             head_dim=64,
             sparse=sparse2,
             sparse_key_blocks=1,
-            force_tile_ids=torch.zeros(1, 1, dtype=torch.int32),
+            force_block_indices=torch.zeros(1, 1, dtype=torch.int32),
             out=out_sentinel,
         )
     assert torch.equal(out_sentinel, torch.full_like(x_sp, 7.0))
@@ -1219,7 +1219,7 @@ def test_gpu_convrot_int8_sparse_fast_path_parity(
     kn = torch.randn(head_dim, device="cuda", dtype=torch.bfloat16) * 0.1 + 1.0
     cos, sin = _make_rope(s, head_dim, device="cuda")
     sparse = SparsePiperAttention([0.5] * q_heads, routing=routing)  # type: ignore[arg-type]
-    force_ids, force_counts = _make_force_tiles(s // 64, 4, device="cuda")
+    force_ids, force_counts = _make_force_blocks(s // 64, 4, device="cuda")
 
     cg_tensor: torch.Tensor | None = None
     cg_weight: ConvRotInt8Tensor | None = None
@@ -1261,8 +1261,8 @@ def test_gpu_convrot_int8_sparse_fast_path_parity(
             sin=sin,
             sparse=sparse,
             sparse_key_blocks=4,
-            force_tile_ids=force_ids,
-            force_tile_counts=force_counts,
+            force_block_indices=force_ids,
+            force_block_counts=force_counts,
             coarse_gate=cg_tensor,
             coarse_gate_weight=cg_weight,
             coarse_gate_bias=cg_bias,
@@ -1312,8 +1312,8 @@ def test_gpu_convrot_int8_sparse_fast_path_parity(
         sin=sin,
         sparse=sparse,
         sparse_key_blocks=4,
-        force_tile_ids=force_ids,
-        force_tile_counts=force_counts,
+        force_block_indices=force_ids,
+        force_block_counts=force_counts,
         coarse_gate=ref_cg,
         coarse_scale=coarse_scale,
         residual=residual.clone(),
@@ -1373,12 +1373,15 @@ def test_gpu_convrot_int8_sparse_dispatches_fused_residual_add() -> None:
             k.float() * c[None, :, None, :]
             + torch.cat((-kb_half, ka), dim=-1) * sn[None, :, None, :]
         ).to(inp.dtype)
-        attn = sparse(q, k, v, sparse_key_blocks=4, block_lengths=bl)
-        cg = functional.linear(inp, cgw, cgb).view(b, s, 4, head_dim)
+        q_bhsd = q.transpose(1, 2)
+        k_bhsd = k.transpose(1, 2)
+        v_bhsd = v.transpose(1, 2)
+        attn = sparse(q_bhsd, k_bhsd, v_bhsd, sparse_key_blocks=4, block_lengths=bl)
+        cg = functional.linear(inp, cgw, cgb).view(b, s, 4, head_dim).transpose(1, 2)
         coarse = sparse_piper_coarse_residual(
-            q, k, v, cg, routing="minmax", coarse_scale=0.25, block_lengths=bl
+            q_bhsd, k_bhsd, v_bhsd, cg, routing="minmax", coarse_scale=0.25, block_lengths=bl
         )
-        merged = (attn + coarse).reshape(b, s, dim)
+        merged = (attn + coarse).transpose(1, 2).reshape(b, s, dim)
         out = functional.linear(merged, ow, ob)
         return res + out * g[gi].view(b, s, dim)
 

@@ -37,7 +37,7 @@ def _layout(counts, device):
     )
 
 
-def _expected_routes(scores, counts, *, query_block_offset=0, force_tile_mask=None):
+def _expected_routes(scores, counts, *, query_block_offset=0, force_block_mask=None):
     layout = _layout(counts, "cpu")
     routes = torch.full(
         (scores.shape[0], query_block_offset + scores.shape[2] + 2, layout.routes_per_query),
@@ -50,7 +50,7 @@ def _expected_routes(scores, counts, *, query_block_offset=0, force_tile_mask=No
         layout.route_head_offsets.tolist(),
         counts,
         query_block_offset=query_block_offset,
-        force_tile_mask=force_tile_mask,
+        force_block_mask=force_block_mask,
     )
     return routes
 
@@ -256,7 +256,7 @@ def test_radix_early_exit_with_forced_tiles_and_extremes(
         torch.tensor(forced_ids, device="cuda", dtype=torch.int32).expand(2, -1).contiguous()
     )
     force_counts = torch.full((2,), len(forced_ids), device="cuda", dtype=torch.int32)
-    force_mask = _routes_triton.build_force_tile_bitmask(force_ids, force_counts, key_blocks)
+    force_mask = _routes_triton.build_force_block_bitmask(force_ids, force_counts, key_blocks)
     layout = _layout(counts, "cuda")
     actual = torch.full((1, 2, sum(counts)), 0xA5A5, device="cuda", dtype=torch.uint16)
     route_selector(
@@ -265,7 +265,7 @@ def test_radix_early_exit_with_forced_tiles_and_extremes(
         layout.head_keep_blocks,
         layout.route_head_offsets,
         query_block_offset=0,
-        force_tile_mask=force_mask,
+        force_block_mask=force_mask,
     )
-    expected = _expected_routes(scores, counts, force_tile_mask=force_mask.cpu())[:, :2]
+    expected = _expected_routes(scores, counts, force_block_mask=force_mask.cpu())[:, :2]
     torch.testing.assert_close(actual.cpu(), expected, atol=0, rtol=0)

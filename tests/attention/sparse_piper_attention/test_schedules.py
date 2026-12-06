@@ -97,16 +97,17 @@ def _assert_sampled_matches_fp64(prepared, output, blocks, *, coarse=None):
 @pytest.mark.parametrize("sequence", [65, 193, 1797, 8193, 32833])
 def test_skip_dense_routing_matches_materialized_routes(sequence):
     operands, prepared = _prepared(sequence, [1.0, 1.0])
+    bhsd_operands = [x.transpose(1, 2) for x in operands]
     sparse_blocks = sequence // 64
-    actual = SparsePiperAttention([1.0, 1.0])(*operands, sparse_key_blocks=sparse_blocks)
-    expected_head0 = SparsePiperAttention([1.0, 0.5])(*operands, sparse_key_blocks=sparse_blocks)[
-        :, :, :1
-    ]
-    expected_head1 = SparsePiperAttention([0.5, 1.0])(*operands, sparse_key_blocks=sparse_blocks)[
-        :, :, 1:
-    ]
-    torch.testing.assert_close(actual[:, :, :1], expected_head0, atol=0, rtol=0)
-    torch.testing.assert_close(actual[:, :, 1:], expected_head1, atol=0, rtol=0)
+    actual = SparsePiperAttention([1.0, 1.0])(*bhsd_operands, sparse_key_blocks=sparse_blocks)
+    expected_head0 = SparsePiperAttention([1.0, 0.5])(
+        *bhsd_operands, sparse_key_blocks=sparse_blocks
+    )[:, :1]
+    expected_head1 = SparsePiperAttention([0.5, 1.0])(
+        *bhsd_operands, sparse_key_blocks=sparse_blocks
+    )[:, 1:]
+    torch.testing.assert_close(actual[:, :1], expected_head0, atol=0, rtol=0)
+    torch.testing.assert_close(actual[:, 1:], expected_head1, atol=0, rtol=0)
 
     graph = torch.cuda.CUDAGraph()
     # Prepared operands also exercise replay without rebuilding CPU metadata.
@@ -117,9 +118,9 @@ def test_skip_dense_routing_matches_materialized_routes(sequence):
         ),
         query=replace(prepared.query, routes=prepared.query.routes[:, :, :0].contiguous()),
     )
-    direct.launch(direct.query, actual.transpose(1, 2))
+    direct.launch(direct.query, actual)
     with torch.cuda.graph(graph):
-        direct.launch(direct.query, actual.transpose(1, 2))
+        direct.launch(direct.query, actual)
     expected_graph = actual.clone()
     actual.fill_(float("nan"))
     graph.replay()
@@ -148,12 +149,14 @@ def test_two_warps_preserve_mixed_routes_dense_suffix_and_coarse(coarse):
 def test_large_tile_preserves_odd_query_ranges_and_output_guards():
     sequence = 32833
     operands, prepared = _prepared(sequence, [1.0, 1.0])
+    bhsd_operands = [x.transpose(1, 2) for x in operands]
     sparse_blocks = sequence // 64
-    expected = SparsePiperAttention([1.0, 1.0])(*operands, sparse_key_blocks=sparse_blocks)
-    expected_head0 = SparsePiperAttention([1.0, 0.5])(*operands, sparse_key_blocks=sparse_blocks)[
-        :, :, :1
-    ]
-    torch.testing.assert_close(expected[:, :, :1], expected_head0, atol=0, rtol=0)
+    expected = SparsePiperAttention([1.0, 1.0])(*bhsd_operands, sparse_key_blocks=sparse_blocks)
+    expected_head0 = SparsePiperAttention([1.0, 0.5])(
+        *bhsd_operands, sparse_key_blocks=sparse_blocks
+    )[:, :1]
+    torch.testing.assert_close(expected[:, :1], expected_head0, atol=0, rtol=0)
+    expected_bshd = expected.transpose(1, 2)
 
     context = replace(prepared.context, routes_per_query=0)
     routes = prepared.query.routes[:, :, :0].contiguous()
@@ -165,7 +168,7 @@ def test_large_tile_preserves_odd_query_ranges_and_output_guards():
     rows = sequence - 64
     guarded = torch.full((1, rows + 2, 2, 64), 123.0, device="cuda", dtype=torch.bfloat16)
     direct.launch(direct.query, guarded[:, 1:-1].transpose(1, 2), query_block_offset=1)
-    torch.testing.assert_close(guarded[:, 1:-1], expected[:, 64:], atol=0, rtol=0)
+    torch.testing.assert_close(guarded[:, 1:-1], expected_bshd[:, 64:], atol=0, rtol=0)
     assert torch.all(guarded[:, (0, -1)] == 123.0)
 
     local = replace(
@@ -179,7 +182,7 @@ def test_large_tile_preserves_odd_query_ranges_and_output_guards():
         ),
     )
     local.launch(local.query, guarded[:, 1:-1].transpose(1, 2))
-    torch.testing.assert_close(guarded[:, 1:-1], expected[:, 64:], atol=0, rtol=0)
+    torch.testing.assert_close(guarded[:, 1:-1], expected_bshd[:, 64:], atol=0, rtol=0)
     assert torch.all(guarded[:, (0, -1)] == 123.0)
 
 
@@ -191,19 +194,20 @@ def test_large_tile_preserves_internally_padded_blocks():
     lengths[::3] = 17
     lengths[-1] = 51
     operands, _ = _prepared(sequence, [1.0, 1.0], block_lengths=lengths)
+    bhsd_operands = [x.transpose(1, 2) for x in operands]
     sparse_blocks = sequence // 64
     actual = SparsePiperAttention([1.0, 1.0])(
-        *operands, sparse_key_blocks=sparse_blocks, block_lengths=lengths
+        *bhsd_operands, sparse_key_blocks=sparse_blocks, block_lengths=lengths
     )
     expected_head0 = SparsePiperAttention([1.0, 0.5])(
-        *operands, sparse_key_blocks=sparse_blocks, block_lengths=lengths
-    )[:, :, :1]
+        *bhsd_operands, sparse_key_blocks=sparse_blocks, block_lengths=lengths
+    )[:, :1]
     expected_head1 = SparsePiperAttention([0.5, 1.0])(
-        *operands, sparse_key_blocks=sparse_blocks, block_lengths=lengths
-    )[:, :, 1:]
+        *bhsd_operands, sparse_key_blocks=sparse_blocks, block_lengths=lengths
+    )[:, 1:]
     valid = torch.arange(sequence, device="cuda") % 64 < lengths.repeat_interleave(64)
-    torch.testing.assert_close(actual[:, valid, :1], expected_head0[:, valid], atol=0, rtol=0)
-    torch.testing.assert_close(actual[:, valid, 1:], expected_head1[:, valid], atol=0, rtol=0)
+    torch.testing.assert_close(actual[:, :1, valid], expected_head0[:, :, valid], atol=0, rtol=0)
+    torch.testing.assert_close(actual[:, 1:, valid], expected_head1[:, :, valid], atol=0, rtol=0)
 
 
 @pytest.mark.gpu

@@ -13,7 +13,7 @@ from ._budget import _resolve_route_layout, _ResolvedRouteLayout
 from ._contracts import (
     LaunchAttention,
     _SparsePiperRatioProfile,
-    validate_force_tiles,
+    validate_force_blocks,
     validate_output_dtype,
     validate_routing_mode,
 )
@@ -41,7 +41,7 @@ class _PreparedQuantizedSparsePiperContext:
     launch: LaunchAttention
     pooled_value: torch.Tensor | None = None
     coarse_scale: float | None = None
-    force_tile_mask: torch.Tensor | None = None
+    force_block_mask: torch.Tensor | None = None
 
     @property
     def kernel_context(self) -> _PreparedSparsePiperContext:
@@ -67,8 +67,8 @@ def _prepare_quantized_sparse_piper_context(  # noqa: PLR0913, PLR0917
     coarse_key_blocks: int | None = None,
     sparse_query_blocks: int | None = None,
     *,
-    force_tile_ids: torch.Tensor | None = None,
-    force_tile_counts: torch.Tensor | None = None,
+    force_block_indices: torch.Tensor | None = None,
+    force_block_counts: torch.Tensor | None = None,
     start_head: int = 0,
     end_head: int | None = None,
 ) -> _PreparedQuantizedSparsePiperContext:
@@ -122,17 +122,17 @@ def _prepare_quantized_sparse_piper_context(  # noqa: PLR0913, PLR0917
         block_lengths=block_lengths,
         sparse_query_blocks=sparse_query_blocks,
     )
-    validate_force_tiles(
-        force_tile_ids,
-        force_tile_counts,
+    validate_force_blocks(
+        force_block_indices,
+        force_block_counts,
         query_blocks=key.shape[2] // TILE_ROWS,
         device=key.device,
     )
-    force_tile_mask = None
-    if force_tile_ids is not None and not layout.keeps_all_blocks(sparse_key_blocks):
-        assert force_tile_counts is not None
-        force_tile_mask = _backend.build_force_tile_bitmask(
-            force_tile_ids, force_tile_counts, sparse_key_blocks
+    force_block_mask = None
+    if force_block_indices is not None and not layout.keeps_all_blocks(sparse_key_blocks):
+        assert force_block_counts is not None
+        force_block_mask = _backend.build_force_block_bitmask(
+            force_block_indices, force_block_counts, sparse_key_blocks
         )
     return _PreparedQuantizedSparsePiperContext(
         route_layout=layout,
@@ -141,7 +141,7 @@ def _prepare_quantized_sparse_piper_context(  # noqa: PLR0913, PLR0917
         routing_mode=routing_mode,
         launch=backend.bind_context(kernel_context),
         pooled_value=pooled_value,
-        force_tile_mask=force_tile_mask,
+        force_block_mask=force_block_mask,
         coarse_scale=coarse_scale,
     )
 
@@ -155,9 +155,9 @@ def _prepare_quantized_sparse_piper_query(
     global_block_offset: int,
 ) -> tuple[_PreparedSparsePiperAttention, torch.Tensor | None]:
     """Route and prepare one compact Q chunk against global K/V state."""
-    force_tile_mask = context.force_tile_mask
-    if force_tile_mask is not None:
-        force_tile_mask = force_tile_mask[
+    force_block_mask = context.force_block_mask
+    if force_block_mask is not None:
+        force_block_mask = force_block_mask[
             global_block_offset : global_block_offset + query_summary.shape[2]
         ]
     if context.pooled_value is None:
@@ -168,7 +168,7 @@ def _prepare_quantized_sparse_piper_query(
             context.route_layout,
             context.routing_mode,
             skip_dense_routing=context.kernel_context.routes_per_query == 0,
-            force_tile_mask=force_tile_mask,
+            force_block_mask=force_block_mask,
         )
         coarse_output = None
     else:
@@ -183,7 +183,7 @@ def _prepare_quantized_sparse_piper_query(
             coarse_scale=context.coarse_scale,
             routing_mode=context.routing_mode,
             skip_dense_routing=context.kernel_context.routes_per_query == 0,
-            force_tile_mask=force_tile_mask,
+            force_block_mask=force_block_mask,
         )
         routed = routed_with_coarse.routes
         coarse_output = routed_with_coarse.coarse_output
@@ -217,8 +217,8 @@ def validate_quantized_attention_output(
     block_lengths: torch.Tensor | None,
     *,
     output_dtype: torch.dtype,
-    force_tile_ids: torch.Tensor | None = None,
-    force_tile_counts: torch.Tensor | None = None,
+    force_block_indices: torch.Tensor | None = None,
+    force_block_counts: torch.Tensor | None = None,
 ) -> int:
     """Validate output dtype and forced-route metadata, returning the output rows.
 
@@ -229,9 +229,9 @@ def validate_quantized_attention_output(
     sequence_length = _quantized_attention_output_sequence_length(
         attention_storage, logical_sequence_length, block_lengths
     )
-    validate_force_tiles(
-        force_tile_ids,
-        force_tile_counts,
+    validate_force_blocks(
+        force_block_indices,
+        force_block_counts,
         query_blocks=(sequence_length + TILE_ROWS - 1) // TILE_ROWS,
         device=attention_storage.device,
     )

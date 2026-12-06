@@ -10,7 +10,7 @@ from ._coarse_reference import coarse_attention_residual, mean_pool_block_values
 
 def test_sparse_piper_coarse_residual_matches_explicit_mean_composition() -> None:
     generator = torch.Generator().manual_seed(918)
-    shape = (1, 385 * 64 + 1, 2, 8)
+    shape = (1, 2, 385 * 64 + 1, 8)
     query = torch.randn(shape, generator=generator)
     key = torch.randn(shape, generator=generator)
     value = torch.randn(shape, generator=generator)
@@ -42,7 +42,7 @@ def test_sparse_piper_coarse_residual_matches_explicit_mean_composition() -> Non
 def test_coarse_residual_rejects_non_rank_four_layout_before_accessing_dimensions() -> None:
     tensors = [torch.zeros(1) for _ in range(4)]
 
-    with pytest.raises(ValueError, match=r"\[batch,sequence,heads,features\]"):
+    with pytest.raises(ValueError, match=r"\[batch,heads,sequence,features\]"):
         sparse_piper_coarse_residual(
             *tensors,
             routing="mean",
@@ -51,7 +51,7 @@ def test_coarse_residual_rejects_non_rank_four_layout_before_accessing_dimension
 
 
 def test_sparse_piper_coarse_residual_rejects_unknown_routing() -> None:
-    tensors = [torch.zeros((1, 64, 1, 4)) for _ in range(4)]
+    tensors = [torch.zeros((1, 1, 64, 4)) for _ in range(4)]
 
     with pytest.raises(ValueError, match="routing must be 'mean' or 'minmax'"):
         sparse_piper_coarse_residual(
@@ -64,7 +64,7 @@ def test_sparse_piper_coarse_residual_rejects_unknown_routing() -> None:
 def test_sparse_piper_coarse_residual_supports_valid_front_padded_blocks() -> None:
     generator = torch.Generator().manual_seed(919)
     block_lengths = torch.tensor([64, 17, 51], dtype=torch.int32)
-    shape = (1, 3 * 64, 2, 8)
+    shape = (1, 2, 3 * 64, 8)
     query, key, value, coarse_gate = [torch.randn(shape, generator=generator) for _ in range(4)]
     coarse_key_blocks = 3
     coarse_scale = shape[-1] ** -0.5
@@ -93,7 +93,7 @@ def test_sparse_piper_coarse_residual_supports_valid_front_padded_blocks() -> No
 
 def test_sparse_piper_coarse_residual_can_include_a_partial_block() -> None:
     generator = torch.Generator().manual_seed(922)
-    shape = (1, 129, 1, 4)
+    shape = (1, 1, 129, 4)
     query, key, value, coarse_gate = [torch.randn(shape, generator=generator) for _ in range(4)]
     coarse_scale = shape[-1] ** -0.5
 
@@ -122,7 +122,7 @@ def test_sparse_piper_coarse_residual_can_include_a_partial_block() -> None:
 def test_sparse_piper_coarse_residual_rejects_invalid_coarse_scope(
     coarse_key_blocks: int,
 ) -> None:
-    tensors = [torch.zeros((1, 3 * 64, 1, 4)) for _ in range(4)]
+    tensors = [torch.zeros((1, 1, 3 * 64, 4)) for _ in range(4)]
 
     with pytest.raises(ValueError, match="coarse_key_blocks"):
         sparse_piper_coarse_residual(
@@ -138,7 +138,7 @@ def test_sparse_piper_coarse_residual_preserves_gradients(
     compile_function: bool,
 ) -> None:
     generator = torch.Generator().manual_seed(920)
-    shape = (1, 65, 1, 4)
+    shape = (1, 1, 65, 4)
     tensors = [torch.randn(shape, generator=generator, requires_grad=True) for _ in range(4)]
     query, key, value, coarse_gate = tensors
 
@@ -164,7 +164,7 @@ def test_sparse_piper_coarse_residual_preserves_gradients(
 
 def test_sparse_piper_coarse_residual_compiles_with_dynamic_block_lengths() -> None:
     generator = torch.Generator().manual_seed(921)
-    shape = (1, 2 * 64, 1, 4)
+    shape = (1, 1, 2 * 64, 4)
     query, key, value, coarse_gate = [torch.randn(shape, generator=generator) for _ in range(4)]
     captured_graphs = []
 
@@ -195,7 +195,7 @@ def test_sparse_piper_coarse_residual_compiles_with_dynamic_block_lengths() -> N
 
 def test_pooling_policies_feed_the_same_coarse_attention_contract() -> None:
     generator = torch.Generator().manual_seed(804)
-    shape = (1, 3 * 64, 2, 8)
+    shape = (1, 2, 3 * 64, 8)
     query, key, value, coarse_gate = [torch.randn(shape, generator=generator) for _ in range(4)]
 
     mean_output = sparse_piper_coarse_residual(
@@ -211,7 +211,7 @@ def test_pooling_policies_feed_the_same_coarse_attention_contract() -> None:
 
 def test_zero_gate_produces_exact_bfloat16_zero_residual() -> None:
     generator = torch.Generator().manual_seed(802)
-    shape = (1, 65, 2, 8)
+    shape = (1, 2, 65, 8)
     query, key, value = [
         torch.randn(shape, generator=generator, dtype=torch.bfloat16) for _ in range(3)
     ]
@@ -225,12 +225,12 @@ def test_zero_gate_produces_exact_bfloat16_zero_residual() -> None:
 
 def test_noncontiguous_gate_produces_contiguous_residual() -> None:
     generator = torch.Generator().manual_seed(803)
-    shape = (1, 65, 2, 4)
+    shape = (1, 2, 65, 4)
     query, key, value = [
         torch.randn(shape, generator=generator, dtype=torch.bfloat16) for _ in range(3)
     ]
     coarse_gate = (
-        torch.arange(1 * 2 * 65 * 4, dtype=torch.bfloat16).reshape(1, 2, 65, 4).transpose(1, 2)
+        torch.arange(1 * 65 * 2 * 4, dtype=torch.bfloat16).reshape(1, 65, 2, 4).transpose(1, 2)
     )
     assert not coarse_gate.is_contiguous()
 
@@ -254,7 +254,7 @@ def test_sparse_piper_coarse_residual_rejects_noncontiguous_block_lengths(
 ) -> None:
     if device == "cuda" and not torch.cuda.is_available():
         pytest.skip("requires CUDA")
-    shape = (1, 2 * 64, 2, 64)
+    shape = (1, 2, 2 * 64, 64)
     tensors = [torch.randn(shape, device=device, dtype=torch.bfloat16) for _ in range(4)]
     strided_lengths = torch.tensor([64, 17, 64, 17], dtype=torch.int32, device=device)[::2]
     assert not strided_lengths.is_contiguous()
@@ -279,9 +279,9 @@ def test_sparse_piper_coarse_residual_rejects_noncontiguous_feature_stride(
     compile_function: bool,
     bad_operand: str,
 ) -> None:
-    shape = (1, 64, 2, 16)
+    shape = (1, 2, 64, 16)
     query, key, value, coarse_gate = [torch.randn(shape) for _ in range(4)]
-    strided = torch.randn(1, 64, 2, 32)[..., ::2]
+    strided = torch.randn(1, 2, 64, 32)[..., ::2]
     if bad_operand == "query":
         query = strided
     else:
@@ -297,7 +297,7 @@ def test_sparse_piper_coarse_residual_rejects_noncontiguous_feature_stride(
 
 
 @pytest.mark.parametrize("compile_function", [False, True])
-@pytest.mark.parametrize("shape", [(1, 0, 2, 16), (1, 64, 0, 16)])
+@pytest.mark.parametrize("shape", [(1, 2, 0, 16), (1, 0, 64, 16)])
 def test_sparse_piper_coarse_residual_rejects_empty_sequence_or_zero_heads(
     compile_function: bool,
     shape: tuple[int, int, int, int],
@@ -314,7 +314,7 @@ def test_sparse_piper_coarse_residual_rejects_empty_sequence_or_zero_heads(
 
 
 def test_routing_rejects_invalid_routing_mode() -> None:
-    tensor = torch.zeros((1, 2 * 64, 1, 16))
+    tensor = torch.zeros((1, 1, 2 * 64, 16))
     with pytest.raises(ValueError, match="routing"):
         sparse_piper_coarse_residual(
             tensor,
@@ -380,7 +380,7 @@ def test_sparse_piper_coarse_residual_inductor_dynamic_sequence_single_compile(
             )
             for seq, block_lengths in lengths_cases:
                 q, k, v, g = (
-                    torch.randn(1, seq, 2, 128, device="cuda", dtype=torch.bfloat16)
+                    torch.randn(1, 2, seq, 128, device="cuda", dtype=torch.bfloat16)
                     for _ in range(4)
                 )
                 expected = sparse_piper_coarse_residual(
@@ -420,7 +420,7 @@ def test_sparse_piper_coarse_residual_preserves_fp32_contract_under_autocast(
         pytest.skip("requires CUDA")
 
     torch.manual_seed(921)
-    shape = (1, 128, 2, 64)
+    shape = (1, 2, 128, 64)
     base = [torch.randn(shape, device=device, dtype=torch.float32) for _ in range(4)]
     scale = shape[-1] ** -0.5
 
@@ -510,10 +510,10 @@ def test_sparse_piper_coarse_residual_gqa_matches_repeated_kv(
     block_lengths = torch.tensor([64, 17, 51], dtype=torch.int32, device=device) if padded else None
     seq = 3 * 64 if padded else 193
     coarse_key_blocks = 2 if not padded else 3
-    query = torch.randn((2, seq, q_heads, head_dim), device=device, dtype=dtype)
-    key = torch.randn((2, seq, kv_heads, head_dim), device=device, dtype=dtype)
-    value = torch.randn((2, seq, kv_heads, head_dim), device=device, dtype=dtype)
-    coarse_gate = torch.randn((2, seq, q_heads, head_dim), device=device, dtype=dtype)
+    query = torch.randn((2, q_heads, seq, head_dim), device=device, dtype=dtype)
+    key = torch.randn((2, kv_heads, seq, head_dim), device=device, dtype=dtype)
+    value = torch.randn((2, kv_heads, seq, head_dim), device=device, dtype=dtype)
+    coarse_gate = torch.randn((2, q_heads, seq, head_dim), device=device, dtype=dtype)
     scale = head_dim**-0.5
 
     actual = sparse_piper_coarse_residual(
@@ -528,8 +528,8 @@ def test_sparse_piper_coarse_residual_gqa_matches_repeated_kv(
     )
     expected = sparse_piper_coarse_residual(
         query,
-        key.repeat_interleave(repeat, dim=2).contiguous(),
-        value.repeat_interleave(repeat, dim=2).contiguous(),
+        key.repeat_interleave(repeat, dim=1).contiguous(),
+        value.repeat_interleave(repeat, dim=1).contiguous(),
         coarse_gate,
         routing=routing,  # type: ignore[arg-type]
         coarse_key_blocks=coarse_key_blocks,
@@ -549,10 +549,10 @@ def test_sparse_piper_coarse_residual_gqa_preserves_gradients(
 ) -> None:
     generator = torch.Generator().manual_seed(932)
     q_heads, kv_heads, head_dim = 4, 2, 8
-    query = torch.randn((1, 129, q_heads, head_dim), generator=generator, requires_grad=True)
-    key = torch.randn((1, 129, kv_heads, head_dim), generator=generator, requires_grad=True)
-    value = torch.randn((1, 129, kv_heads, head_dim), generator=generator, requires_grad=True)
-    coarse_gate = torch.randn((1, 129, q_heads, head_dim), generator=generator, requires_grad=True)
+    query = torch.randn((1, q_heads, 129, head_dim), generator=generator, requires_grad=True)
+    key = torch.randn((1, kv_heads, 129, head_dim), generator=generator, requires_grad=True)
+    value = torch.randn((1, kv_heads, 129, head_dim), generator=generator, requires_grad=True)
+    coarse_gate = torch.randn((1, q_heads, 129, head_dim), generator=generator, requires_grad=True)
 
     fn = (
         torch.compile(sparse_piper_coarse_residual, backend="eager", fullgraph=True)
@@ -576,22 +576,22 @@ def test_sparse_piper_coarse_residual_gqa_preserves_gradients(
 
 
 def test_sparse_piper_coarse_residual_gqa_rejects_invalid_head_counts() -> None:
-    q = torch.randn(1, 64, 4, 8)
-    g = torch.randn(1, 64, 4, 8)
-    k_bad = torch.randn(1, 64, 3, 8)
-    v_bad = torch.randn(1, 64, 3, 8)
+    q = torch.randn(1, 4, 64, 8)
+    g = torch.randn(1, 4, 64, 8)
+    k_bad = torch.randn(1, 3, 64, 8)
+    v_bad = torch.randn(1, 3, 64, 8)
     with pytest.raises(ValueError, match="divisible by KV heads"):
         sparse_piper_coarse_residual(q, k_bad, v_bad, g, routing="mean", coarse_scale=0.25)
 
-    k_ok = torch.randn(1, 64, 2, 8)
-    v_ok = torch.randn(1, 64, 2, 8)
+    k_ok = torch.randn(1, 2, 64, 8)
+    v_ok = torch.randn(1, 2, 64, 8)
     with pytest.raises(ValueError, match="gate must match query shape"):
         sparse_piper_coarse_residual(
-            q, k_ok, v_ok, torch.randn(1, 64, 2, 8), routing="mean", coarse_scale=0.25
+            q, k_ok, v_ok, torch.randn(1, 2, 64, 8), routing="mean", coarse_scale=0.25
         )
     with pytest.raises(ValueError, match="matching K/V shapes"):
         sparse_piper_coarse_residual(
-            q, k_ok, torch.randn(1, 64, 4, 8), g, routing="mean", coarse_scale=0.25
+            q, k_ok, torch.randn(1, 4, 64, 8), g, routing="mean", coarse_scale=0.25
         )
 
 
@@ -629,10 +629,10 @@ def test_sparse_piper_coarse_residual_gqa_inductor_dynamic_sequence_single_compi
     try:
         with torch.inference_mode():
             for seq in (192, 150, 256):
-                q = torch.randn(1, seq, 4, 128, device="cuda", dtype=torch.bfloat16)
-                k = torch.randn(1, seq, 2, 128, device="cuda", dtype=torch.bfloat16)
-                v = torch.randn(1, seq, 2, 128, device="cuda", dtype=torch.bfloat16)
-                g = torch.randn(1, seq, 4, 128, device="cuda", dtype=torch.bfloat16)
+                q = torch.randn(1, 4, seq, 128, device="cuda", dtype=torch.bfloat16)
+                k = torch.randn(1, 2, seq, 128, device="cuda", dtype=torch.bfloat16)
+                v = torch.randn(1, 2, seq, 128, device="cuda", dtype=torch.bfloat16)
+                g = torch.randn(1, 4, seq, 128, device="cuda", dtype=torch.bfloat16)
                 expected = sparse_piper_coarse_residual(
                     q, k, v, g, routing="minmax", coarse_scale=128**-0.5
                 )

@@ -28,7 +28,7 @@ from ._coarse_reference import (
 
 
 def _sequence_block_means(sequence, block_lengths=None):
-    return mean_pool_block_values(sequence.transpose(1, 2), block_lengths)
+    return mean_pool_block_values(sequence, block_lengths)
 
 
 def _run_quantized_sparse_piper_attention(  # noqa: PLR0913, PLR0917
@@ -51,8 +51,8 @@ def _run_quantized_sparse_piper_attention(  # noqa: PLR0913, PLR0917
     block_lengths=None,
     sparse_query_blocks=None,
     *,
-    force_tile_ids=None,
-    force_tile_counts=None,
+    force_block_indices=None,
+    force_block_counts=None,
     coarse_gate=None,
     coarse_scale=None,
     coarse_key_blocks=None,
@@ -76,8 +76,8 @@ def _run_quantized_sparse_piper_attention(  # noqa: PLR0913, PLR0917
         coarse_scale,
         coarse_key_blocks,
         sparse_query_blocks,
-        force_tile_ids=force_tile_ids,
-        force_tile_counts=force_tile_counts,
+        force_block_indices=force_block_indices,
+        force_block_counts=force_block_counts,
     )
     prepared, coarse_output = _quantized_dispatch._prepare_quantized_sparse_piper_query(
         context, query, query_scale, query_summary, global_block_offset=0
@@ -116,7 +116,9 @@ def packed_minmax_pool_routes_from_sequences(query, key, layout, block_lengths=N
 
 
 def _assert_fp32_coarse_composition(actual, fine_output, coarse_output, coarse_gate):
-    residual = apply_coarse_attention_residual(coarse_output, coarse_gate.float())
+    residual = apply_coarse_attention_residual(
+        coarse_output, coarse_gate.transpose(1, 2).float()
+    ).transpose(1, 2)
     expected = fine_output.float() + residual
 
     # The standalone fine result is already BF16; the fused epilogue retains
@@ -241,15 +243,15 @@ def test_ragged_quantized_path_matches_materialized_dispatch(
         sequence_length,
         _contracts._MINMAX_ROUTING,
     )
-    force_tiles = (
+    force_blocks = (
         {
-            "force_tile_ids": torch.full(
+            "force_block_indices": torch.full(
                 ((sequence_length + 63) // 64, 1),
                 sparse_key_blocks - 1,
                 device="cuda",
                 dtype=torch.int32,
             ),
-            "force_tile_counts": torch.ones(
+            "force_block_counts": torch.ones(
                 (sequence_length + 63) // 64, device="cuda", dtype=torch.int32
             ),
         }
@@ -258,13 +260,13 @@ def test_ragged_quantized_path_matches_materialized_dispatch(
     )
     with torch.no_grad():
         expected = SparsePiperAttention(ratios)(
-            query,
-            key,
-            value,
+            query_head_major,
+            key_head_major,
+            value_head_major,
             sparse_key_blocks=sparse_key_blocks,
-            **force_tiles,
-        )
-        actual = _run_quantized_sparse_piper_attention(*quantized_arguments, **force_tiles)
+            **force_blocks,
+        ).transpose(1, 2)
+        actual = _run_quantized_sparse_piper_attention(*quantized_arguments, **force_blocks)
 
     assert actual.shape == query.shape
     assert actual.is_contiguous()
@@ -774,11 +776,11 @@ def test_mean_pool_summaries_feed_the_common_quantized_attention() -> None:
 
     with torch.no_grad():
         expected = SparsePiperAttention((0.5, 1.0), routing="mean")(
-            query,
-            key,
-            value,
+            query_head_major,
+            key_head_major,
+            value_head_major,
             sparse_key_blocks=sparse_key_blocks,
-        )
+        ).transpose(1, 2)
         actual = _run_quantized_sparse_piper_attention(*arguments)
 
     assert torch.equal(actual, expected)

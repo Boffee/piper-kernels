@@ -144,8 +144,8 @@ def _resolve_reference_routes(
         query.device,
     )
     return packed_routes_from_sequences(
-        query.transpose(1, 2),
-        key[:, : sparse_key_blocks * _BLOCK_ROWS].transpose(1, 2),
+        query,
+        key[:, :, : sparse_key_blocks * _BLOCK_ROWS],
         layout,
         routing_mode_from_name(routing),
         block_lengths,
@@ -184,11 +184,12 @@ def reference_sparse_piper_attention(  # noqa: PLR0913, PLR0915
         block_lengths=block_lengths,
     )
     resolved_scale = query.shape[-1] ** -0.5 if scale is None else scale
-    batch, sequence, heads, head_dim = query.shape
+    batch, heads, sequence, head_dim = query.shape
+    kv_heads = key.shape[1]
     query_blocks = (sequence + _BLOCK_ROWS - 1) // _BLOCK_ROWS
-    query_head_major = query.transpose(1, 2)
-    key_head_major = key.transpose(1, 2)
-    value_head_major = value.transpose(1, 2)
+    query_head_major = query
+    key_head_major = key
+    value_head_major = value
 
     if block_lengths is not None:
         valid_rows = valid_block_rows(block_lengths).reshape(-1)
@@ -200,9 +201,9 @@ def reference_sparse_piper_attention(  # noqa: PLR0913, PLR0915
     value_float = value_head_major.float()
     tile_count = (sequence + _BLOCK_ROWS - 1) // _BLOCK_ROWS
     storage_length = tile_count * _BLOCK_ROWS
-    padded_value = value_float.new_zeros((batch, key.shape[2], storage_length, head_dim))
+    padded_value = value_float.new_zeros((batch, kv_heads, storage_length, head_dim))
     padded_value[:, :, :sequence] = value_float
-    grouped_value = padded_value.reshape(batch, key.shape[2], tile_count, _BLOCK_ROWS, head_dim)
+    grouped_value = padded_value.reshape(batch, kv_heads, tile_count, _BLOCK_ROWS, head_dim)
     valid_tile_rows = _resolve_valid_tile_rows(sequence, tile_count, block_lengths, query.device)
     masked_value = torch.where(valid_tile_rows[None, None, :, :, None], grouped_value, 0.0)
     valid_count = valid_tile_rows.sum(dim=1, keepdim=True).clamp_min(1.0)
@@ -224,12 +225,12 @@ def reference_sparse_piper_attention(  # noqa: PLR0913, PLR0915
         value_mean,
         valid_tile_rows,
     )
-    output = torch.empty_like(query_head_major)
+    output = torch.empty_like(query)
     route_head_offsets = resolved_routes.route_head_offsets.detach().cpu().tolist()
 
     for batch_index in range(batch):
         for head in range(heads):
-            kv_head = head // (heads // key.shape[2])
+            kv_head = head // (heads // kv_heads)
             for query_block in range(query_blocks):
                 key_indices, tile_indices, valid_keys = _active_indices(
                     resolved_routes,
@@ -344,7 +345,7 @@ def reference_sparse_piper_attention(  # noqa: PLR0913, PLR0915
                     block_output, _ = fold_attention_sink(block_output, lse_kv, sinks[head])
                 output[batch_index, head, query_start:query_stop] = block_output.to(query.dtype)
 
-    return output.transpose(1, 2).contiguous()
+    return output
 
 
 def reference_exact_sparse_attention(
@@ -360,14 +361,14 @@ def reference_exact_sparse_attention(
     sinks: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Apply the same routes with exact BF16 inputs and FP32 attention math."""
-    batch, sequence, heads, _head_dim = query.shape
+    batch, heads, sequence, _head_dim = query.shape
     query_blocks = (sequence + _BLOCK_ROWS - 1) // _BLOCK_ROWS
     output = torch.empty_like(query)
     route_head_offsets = routes.route_head_offsets.detach().cpu().tolist()
 
     for batch_index in range(batch):
         for head in range(heads):
-            kv_head = head // (heads // key.shape[2])
+            kv_head = head // (heads // key.shape[1])
             for query_block in range(query_blocks):
                 key_indices, _tile_indices, valid_keys = _active_indices(
                     routes,
@@ -384,9 +385,9 @@ def reference_exact_sparse_attention(
                 )
                 query_start = query_block * _BLOCK_ROWS
                 query_stop = min(query_start + _BLOCK_ROWS, sequence)
-                block_query = query[batch_index, query_start:query_stop, head].float()
-                selected_key = key[batch_index, key_indices, kv_head].float()
-                selected_value = value[batch_index, key_indices, kv_head].float()
+                block_query = query[batch_index, head, query_start:query_stop].float()
+                selected_key = key[batch_index, kv_head, key_indices].float()
+                selected_value = value[batch_index, kv_head, key_indices].float()
                 scores = block_query @ selected_key.mT * scale
                 if valid_keys is not None:
                     scores = scores.masked_fill(~valid_keys[None, :], -float("inf"))
@@ -395,5 +396,5 @@ def reference_exact_sparse_attention(
                 if sinks is not None:
                     lse_kv = torch.logsumexp(scores, dim=-1)
                     block_output, _ = fold_attention_sink(block_output, lse_kv, sinks[head])
-                output[batch_index, query_start:query_stop, head] = block_output.to(value.dtype)
+                output[batch_index, head, query_start:query_stop] = block_output.to(value.dtype)
     return output

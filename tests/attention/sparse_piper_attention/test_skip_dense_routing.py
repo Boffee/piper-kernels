@@ -59,14 +59,14 @@ def test_skip_dense_routing_preserves_coarse_output():
 
 @pytest.mark.parametrize("head_dim", [64, 128])
 def test_skip_dense_routing_matches_portable_reference(head_dim):
-    operands = [torch.randn(1, 193, 2, head_dim, dtype=torch.bfloat16) for _ in range(3)]
+    operands = [torch.randn(1, 2, 193, head_dim, dtype=torch.bfloat16) for _ in range(3)]
     query, key, _ = operands
     layout = _resolve_route_layout(_normalize_head_keep_ratios([1.0, 1.0]), 3, query.device)
     outputs = []
     for skip_dense_routing in (False, True):
         routes = _routing.packed_routes_from_sequences(
-            query.transpose(1, 2),
-            key.transpose(1, 2)[:, :, :192],
+            query,
+            key[:, :, :192],
             layout,
             _MINMAX_ROUTING,
             skip_dense_routing=skip_dense_routing,

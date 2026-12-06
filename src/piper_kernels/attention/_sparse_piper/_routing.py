@@ -62,7 +62,7 @@ class PackedRouteBuilder:
         sparse_key_blocks: int,
         device: torch.device,
         skip_dense_routing: bool = False,
-        force_tile_mask: torch.Tensor | None = None,
+        force_block_mask: torch.Tensor | None = None,
     ) -> None:
         _validate_route_layout(layout, heads, sparse_key_blocks, device)
         self._layout = layout
@@ -82,7 +82,7 @@ class PackedRouteBuilder:
                 _backend.fill_full_keep_routes(self.routes.indices, sparse_key_blocks)
             return
         self._select_routes = _backend.select_route_selector(self.routes.indices)
-        self._force_tile_mask = force_tile_mask
+        self._force_block_mask = force_block_mask
         self._route_head_offsets = (
             None
             if self._select_routes is not None
@@ -110,7 +110,7 @@ class PackedRouteBuilder:
                 self._layout.head_keep_blocks,
                 self._layout.route_head_offsets,
                 query_block_offset=query_block_offset,
-                force_tile_mask=self._force_tile_mask,
+                force_block_mask=self._force_block_mask,
             )
             return
         assert self._route_head_offsets is not None
@@ -121,7 +121,7 @@ class PackedRouteBuilder:
             self._route_head_offsets,
             self._head_keep_block_values,
             query_block_offset=query_block_offset,
-            force_tile_mask=self._force_tile_mask,
+            force_block_mask=self._force_block_mask,
         )
 
 
@@ -139,7 +139,7 @@ class PackedRouteAndCoarseBuilder:
         sparse_key_blocks: int,
         device: torch.device,
         skip_dense_routing: bool = False,
-        force_tile_mask: torch.Tensor | None = None,
+        force_block_mask: torch.Tensor | None = None,
     ) -> None:
         if pooled_value.ndim != 4 or pooled_value.shape[-1] < 1:
             raise ValueError("pooled V must use [batch,heads,key blocks,features]")
@@ -164,7 +164,7 @@ class PackedRouteAndCoarseBuilder:
             sparse_key_blocks=sparse_key_blocks,
             device=device,
             skip_dense_routing=skip_dense_routing,
-            force_tile_mask=force_tile_mask,
+            force_block_mask=force_block_mask,
         )
         self._pooled_value = pooled_value
         self._sparse_key_blocks = sparse_key_blocks
@@ -239,13 +239,13 @@ def _select_portable_routes(
     head_keep_block_values: list[int],
     *,
     query_block_offset: int,
-    force_tile_mask: torch.Tensor | None = None,
+    force_block_mask: torch.Tensor | None = None,
 ) -> None:
     query_stop = query_block_offset + scores.shape[2]
     forced = None
-    if force_tile_mask is not None:
+    if force_block_mask is not None:
         key_ids = torch.arange(scores.shape[-1], device=scores.device)
-        words = force_tile_mask[query_block_offset:query_stop, key_ids // 32]
+        words = force_block_mask[query_block_offset:query_stop, key_ids // 32]
         forced = ((words >> (key_ids % 32)) & 1).bool()
     for head, count in enumerate(head_keep_block_values):
         # Stable partition by priority after the score sort; scores remain intact
@@ -377,7 +377,7 @@ def packed_routes_from_sequences(
     block_lengths: torch.Tensor | None = None,
     *,
     skip_dense_routing: bool = False,
-    force_tile_mask: torch.Tensor | None = None,
+    force_block_mask: torch.Tensor | None = None,
     validate: bool = True,
 ) -> PackedRoutes:
     """Select routes for compact or valid-front padded Q and K64 sequences."""
@@ -395,7 +395,7 @@ def packed_routes_from_sequences(
             sparse_key_blocks=key.shape[2] // _BLOCK_ROWS,
             device=query.device,
             skip_dense_routing=skip_dense_routing,
-            force_tile_mask=force_tile_mask,
+            force_block_mask=force_block_mask,
         ).routes
     query_summary, key_primary, key_aux = sequence_block_summaries(
         query,
@@ -411,7 +411,7 @@ def packed_routes_from_sequences(
         layout,
         routing_mode,
         skip_dense_routing=skip_dense_routing,
-        force_tile_mask=force_tile_mask,
+        force_block_mask=force_block_mask,
         validate=False,
     )
 
@@ -424,7 +424,7 @@ def packed_routes_from_summaries(
     routing_mode: int,
     *,
     skip_dense_routing: bool = False,
-    force_tile_mask: torch.Tensor | None = None,
+    force_block_mask: torch.Tensor | None = None,
     validate: bool = True,
 ) -> PackedRoutes:
     """Select routes through the fixed policy-independent summary contract."""
@@ -439,7 +439,7 @@ def packed_routes_from_summaries(
         sparse_key_blocks=key_primary.shape[2],
         device=query_summary.device,
         skip_dense_routing=skip_dense_routing,
-        force_tile_mask=force_tile_mask,
+        force_block_mask=force_block_mask,
     )
     if layout.keeps_all_blocks(key_primary.shape[2]):
         return builder.routes
@@ -464,7 +464,7 @@ def packed_routes_and_coarse_from_summaries(
     coarse_scale: float,
     routing_mode: int,
     skip_dense_routing: bool = False,
-    force_tile_mask: torch.Tensor | None = None,
+    force_block_mask: torch.Tensor | None = None,
 ) -> PackedRoutesAndCoarseOutput:
     """Route sparsely and attend coarsely from the same summary score chunks."""
     _validate_summaries(query_summary, key_primary, key_aux, routing_mode)
@@ -484,7 +484,7 @@ def packed_routes_and_coarse_from_summaries(
         sparse_key_blocks=sparse_key_blocks,
         device=query_summary.device,
         skip_dense_routing=skip_dense_routing,
-        force_tile_mask=force_tile_mask,
+        force_block_mask=force_block_mask,
     )
     for start, scores in score_chunks(
         query_summary,

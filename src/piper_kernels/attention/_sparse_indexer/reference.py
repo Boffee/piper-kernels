@@ -228,7 +228,7 @@ def update_sparse_indexer_keys_reference_(  # noqa: PLR0912, PLR0915
     sin: torch.Tensor | None = None,
     norm_weight: torch.Tensor | None = None,
     norm_eps: float = 1e-6,
-    weight_offset: float = 1.0,
+    norm_weight_offset: float = 1.0,
     valid_tokens: torch.Tensor | None = None,
     commit: bool = True,
 ) -> torch.Tensor:
@@ -270,7 +270,7 @@ def update_sparse_indexer_keys_reference_(  # noqa: PLR0912, PLR0915
                 if norm_weight is not None:
                     var = pooled.pow(2).mean(dim=-1, keepdim=True)
                     pooled = pooled * torch.rsqrt(var + norm_eps)
-                    pooled = pooled * (weight_offset + norm_weight.to(torch.float32))
+                    pooled = pooled * (norm_weight_offset + norm_weight.to(torch.float32))
 
                 if has_rope:
                     assert cos is not None
