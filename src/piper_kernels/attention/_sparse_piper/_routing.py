@@ -24,7 +24,7 @@ from .coarse import (
     validate_coarse_scale,
 )
 
-_QUERY_CHUNK_BLOCKS = 384
+_SCORE_WORKSPACE_BYTES = 64 * 1024 * 1024
 
 
 @dataclass(frozen=True, slots=True)
@@ -450,6 +450,7 @@ def packed_routes_from_summaries(
         routing_mode,
     ):
         builder.write(scores, query_block_offset=start)
+        del scores
     return builder.routes
 
 
@@ -492,8 +493,10 @@ def packed_routes_and_coarse_from_summaries(
         key_aux,
         routing_mode,
         score_scale=coarse_scale,
+        include_probabilities=True,
     ):
         builder.write(scores, query_block_offset=start)
+        del scores
     return builder.finish()
 
 
@@ -566,6 +569,38 @@ def routing_scores(
     )
 
 
+def _select_score_chunk_blocks(
+    query_summary: torch.Tensor,
+    key_primary: torch.Tensor,
+    key_aux: torch.Tensor,
+    routing_mode: int,
+    *,
+    include_probabilities: bool = False,
+    workspace_bytes: int = _SCORE_WORKSPACE_BYTES,
+) -> int:
+    """Choose a tile-aligned query-block chunk fitting ``workspace_bytes``."""
+    batch, heads, query_blocks, _ = query_summary.shape
+    key_blocks = key_primary.shape[2]
+    # Unfused bmm minmax materializes primary and auxiliary FP32 score matrices
+    # simultaneously; coarse softmax adds one live FP32 probability matrix.
+    live_matrices = 1
+    if (
+        routing_mode != _MEAN_ROUTING
+        and _backend.select_minmax_scores(query_summary, key_primary, key_aux) is None
+    ):
+        live_matrices += 1
+    if include_probabilities:
+        live_matrices += 1
+    bytes_per_query_block = batch * heads * key_blocks * 4 * live_matrices
+    raw_blocks = max(1, workspace_bytes // bytes_per_query_block)
+    if raw_blocks >= query_blocks:
+        return query_blocks
+    for alignment in (128, 64, 32):
+        if raw_blocks >= alignment:
+            return (raw_blocks // alignment) * alignment
+    return raw_blocks
+
+
 def score_chunks(
     query_summary: torch.Tensor,
     key_primary: torch.Tensor,
@@ -573,11 +608,21 @@ def score_chunks(
     routing_mode: int,
     *,
     score_scale: float | None = None,
+    include_probabilities: bool = False,
+    workspace_bytes: int = _SCORE_WORKSPACE_BYTES,
 ) -> Iterator[tuple[int, torch.Tensor]]:
-    """Yield bounded query-block score chunks for either routing policy."""
+    """Yield workspace-bounded query-block score chunks for either routing policy."""
     validate_routing_mode(routing_mode)
-    for start in range(0, query_summary.shape[2], _QUERY_CHUNK_BLOCKS):
-        stop = min(start + _QUERY_CHUNK_BLOCKS, query_summary.shape[2])
+    chunk_blocks = _select_score_chunk_blocks(
+        query_summary,
+        key_primary,
+        key_aux,
+        routing_mode,
+        include_probabilities=include_probabilities,
+        workspace_bytes=workspace_bytes,
+    )
+    for start in range(0, query_summary.shape[2], chunk_blocks):
+        stop = min(start + chunk_blocks, query_summary.shape[2])
         yield (
             start,
             _routing_scores_unchecked(
