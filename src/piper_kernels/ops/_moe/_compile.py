@@ -573,16 +573,35 @@ def _compile_trellis_w8a8_decode(
             compile_fn=cfg.compile_fn,
         )
         if decode_plan.use_fused_down and (not cfg.is_splitk):
-            compiled["trellis_int8_gemv_down_fused"] = _amd_gemv_int8.compile_moe_int8_down_fused(
-                cfg.target,
-                schedule=decode_plan.down_schedule,
+            blocks_per_row = cfg.intermediate_size // cfg.block_size
+            if _amd_policy.use_trellis_down_fused_coop(
+                top_k=cfg.top_k,
                 block_size=cfg.block_size,
-                logical_dtype=cfg.logical_dtype,
-                has_slot_map=cfg.has_slot_map,
-                accumulate=cfg.accumulate,
-                fast_bpr2=(cfg.intermediate_size == 2 * cfg.block_size),
-                compile_fn=cfg.compile_fn,
-            )
+                blocks_per_row=blocks_per_row,
+            ):
+                compiled["trellis_int8_gemv_down_fused"] = (
+                    _amd_gemv_int8.compile_moe_int8_down_fused_coop(
+                        cfg.target,
+                        logical_dtype=cfg.logical_dtype,
+                        has_slot_map=cfg.has_slot_map,
+                        accumulate=cfg.accumulate,
+                        bpr=blocks_per_row,
+                        compile_fn=cfg.compile_fn,
+                    )
+                )
+            else:
+                compiled["trellis_int8_gemv_down_fused"] = (
+                    _amd_gemv_int8.compile_moe_int8_down_fused(
+                        cfg.target,
+                        schedule=decode_plan.down_schedule,
+                        block_size=cfg.block_size,
+                        logical_dtype=cfg.logical_dtype,
+                        has_slot_map=cfg.has_slot_map,
+                        accumulate=cfg.accumulate,
+                        fast_bpr2=(cfg.intermediate_size == 2 * cfg.block_size),
+                        compile_fn=cfg.compile_fn,
+                    )
+                )
         else:
             compiled["trellis_int8_gemv_down"] = _amd_gemv_int8.compile_moe_int8_gemv(
                 cfg.target,

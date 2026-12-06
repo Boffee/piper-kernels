@@ -25,6 +25,13 @@ _RDNA4_MOE_RAW_INT8_FUSED_DOWN_MAX_PAIR_RATIO_DENOM = 4
 RDNA4_MOE_INT8_GEMV_SPARSE_MAX_AVG_M = 3
 RDNA4_MOE_INT8_GEMV_MAX_AVG_M = 8
 RDNA4_MOE_GLUON_W8A8_MAX_AVG_M = 512
+FUSED_DOWN_COOP_WARPS_K = 4
+FUSED_DOWN_COOP_ROWS_PER_CTA = 4
+_FUSED_DOWN_COOP_MIN_TOP_K = 4
+_FUSED_DOWN_COOP_MAX_BLOCKS_PER_ROW = 3
+_GFX1201_WAVE_GRID_PERIOD = 2048
+_GFX1201_WAVE_GRID_CLIFF_LO = 2033
+_GFX1201_COOP_GRID_PAD_CTAS = 4
 
 
 def _use_rdna4_moe_unbatched(
@@ -341,7 +348,47 @@ def resolve_trellis_gluon_w8a8_schedule(
     )
 
 
+def use_trellis_down_fused_coop(
+    *,
+    top_k: int,
+    block_size: int,
+    blocks_per_row: int,
+) -> bool:
+    """Return True when cooperative 4-warp x 4-row ``down_fused`` beats the 1-warp kernel.
+
+    Sharing ``x_q`` and expert metadata across 4 output rows hits full 32 waves/CU occupancy
+    (bypassing RDNA4's 16-CTA/CU cap on 1-warp CTAs) and handles ``top_k % 4 in (1, 2)``
+    cooperatively at runtime. Short-K ``bs=256`` shapes (``blocks_per_row in 1..3``, i.e.
+    ``K in (256, 512, 768)``) with ``top_k >= 4`` benefit strongly, while ``top_k < 4``,
+    ``bs in (64, 128)``, and longer ``K >= 1024`` stay on the 1-warp 3-tier kernel.
+    """
+    return (
+        block_size == 256
+        and top_k >= _FUSED_DOWN_COOP_MIN_TOP_K
+        and 1 <= blocks_per_row <= _FUSED_DOWN_COOP_MAX_BLOCKS_PER_ROW
+    )
+
+
+def resolve_trellis_down_fused_coop_grid_n(out_features: int) -> int:
+    """Resolve cooperative 4-warp x 4-row ``grid_x``, dodging gfx1201's 2048-wave stall cliffs."""
+    raw = cdiv(out_features, FUSED_DOWN_COOP_ROWS_PER_CTA)
+    waves = raw * FUSED_DOWN_COOP_WARPS_K
+    cliff_lead = _GFX1201_WAVE_GRID_PERIOD - _GFX1201_WAVE_GRID_CLIFF_LO
+    shifted = waves + cliff_lead
+    if waves >= _GFX1201_WAVE_GRID_CLIFF_LO and (
+        shifted % _GFX1201_WAVE_GRID_PERIOD
+        < cliff_lead + _GFX1201_COOP_GRID_PAD_CTAS * FUSED_DOWN_COOP_WARPS_K
+    ):
+        base_ctas = (shifted // _GFX1201_WAVE_GRID_PERIOD) * (
+            _GFX1201_WAVE_GRID_PERIOD // FUSED_DOWN_COOP_WARPS_K
+        )
+        return base_ctas + _GFX1201_COOP_GRID_PAD_CTAS
+    return raw
+
+
 __all__ = [
+    "FUSED_DOWN_COOP_ROWS_PER_CTA",
+    "FUSED_DOWN_COOP_WARPS_K",
     "RDNA4_INT8_PREFILL_SPARSE_MAX_AVG_M",
     "RDNA4_MOE_GLUON_W8A8_MAX_AVG_M",
     "RDNA4_MOE_INT8_GEMV_MAX_AVG_M",
@@ -350,9 +397,11 @@ __all__ = [
     "Rdna4MoeGluonW8A8Schedule",
     "Rdna4MoeInt8DecodePlan",
     "Rdna4MoeInt8GemvSchedule",
+    "resolve_trellis_down_fused_coop_grid_n",
     "resolve_trellis_gluon_w8a8_schedule",
     "select_int8_prefill_schedule",
     "select_rdna4_int8_decode_plan",
     "select_trellis_int8_decode_plan",
     "select_trellis_int8_gemv_schedule",
+    "use_trellis_down_fused_coop",
 ]
