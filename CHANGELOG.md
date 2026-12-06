@@ -5,6 +5,27 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ## [Unreleased]
 
+### Added
+
+- `piper_kernels.weights.trellis`: added `supported_code_bits(block_size)`,
+  `TrellisLayout.from_code_bits(block_size, code_bits)`, and `TrellisLayout.code_bits` for
+  exact payload code-bit rungs independent of block-scale overhead.
+- `piper_kernels.weights`: added batched variable-row `code_bits` tensor support (`[out]` for
+  2-D and `[num_slots, out]` for 3-D), optional `block_size`, and shared 2-D `hessian`
+  Block-LDLQ support on 3-D weights to `ConvRotTrellisTensor.from_hp`.
+
+### Changed
+
+- `piper_kernels.weights`: **Breaking:** replaced `bits_per_weight` / `bytes_per_block` on
+  `ConvRotTrellisTensor.from_hp` with orthogonal `code_bits: float | torch.Tensor` and
+  `block_size: int | None = None` (exact rungs, no silent rounding).
+
+### Removed
+
+- `piper_kernels.weights`, `piper_kernels.weights.trellis`: **Breaking:** removed
+  `TrellisStorage`, `ConvRotTrellisTensor.from_trellis_storage`, and `resolve_layout`
+  (superseded by `ConvRotTrellisTensor.from_hp` and `TrellisLayout.from_code_bits`).
+
 ## [0.10.0rc2] - 2026-12-05
 
 Second release candidate for `0.10.0` simplifying the quantized weight storage boundary onto

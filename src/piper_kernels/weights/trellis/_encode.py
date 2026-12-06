@@ -1,0 +1,283 @@
+"""Triton-free orchestration for 2-D and 3-D uniform and variable-row Trellis v4 encoding."""
+
+from __future__ import annotations
+
+import torch
+
+from piper_kernels._triton import runtime
+from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels.weights._convrot._rotation import rotate_groups
+from piper_kernels.weights._convrot.int8._quantization import validate_hp_weight
+
+from ._hessian import TrellisHessian, factorize_rotated_hessian, validate_hessian_argument
+from ._layout import (
+    TrellisLayout,
+    resolve_block_size,
+    resolve_code_bits_widths,
+    validate_block_size,
+)
+
+_INT32_MAX = (1 << 31) - 1
+_MAX_SCATTER_WORDS = 4 * 1024 * 1024  # 32 MiB int64 scatter index buffer cap.
+
+
+def _require_encoder_device(device: torch.device) -> None:
+    """Raise unless ``device`` is an NVIDIA SM80+ CUDA GPU with Triton 3.9+ Gluon support."""
+    target = AcceleratorTarget.from_device(device)
+    supported = target.is_nvidia_cuda and runtime.supports_device(device)
+    if supported:
+        from ._nvidia import gluon_forward  # noqa: PLC0415 - keep NVIDIA Gluon lazy off CUDA
+
+        supported = gluon_forward.supports_device(device)
+    if not supported:
+        raise ValueError(
+            "trellis encoding requires an NVIDIA CUDA device (SM80+) with Triton 3.9+, "
+            f"got {device}"
+        )
+
+
+def _encode_chunk(
+    src_rows: torch.Tensor,
+    layout: TrellisLayout,
+    *,
+    group_size: int,
+    feedback: torch.Tensor | None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    from ._encoder import encode_matrix  # noqa: PLC0415 - keep Triton/Gluon encoder kernels lazy
+
+    rotated = rotate_groups(src_rows.float(), group_size)
+    if not bool(torch.isfinite(rotated).all()):
+        raise ValueError("trellis encoding requires a finite weight")
+    return encode_matrix(rotated, layout, feedback=feedback)
+
+
+def _encode_uniform_rows(
+    flat_source: torch.Tensor,
+    layout: TrellisLayout,
+    *,
+    group_size: int,
+    chunk_rows: int,
+    feedback: torch.Tensor | None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    total_rows, in_features = flat_source.shape
+    if total_rows <= chunk_rows:
+        bits_3d, block_scales, scale = _encode_chunk(
+            flat_source, layout, group_size=group_size, feedback=feedback
+        )
+        return bits_3d.reshape(-1), block_scales, scale
+    device = flat_source.device
+    blocks = in_features // layout.block_size
+    bits_3d = torch.empty(
+        (total_rows, blocks, layout.bytes_per_block), dtype=torch.uint8, device=device
+    )
+    block_scales = torch.empty((total_rows, blocks), dtype=torch.uint8, device=device)
+    scale = torch.empty((total_rows, 1), dtype=torch.float32, device=device)
+    for start in range(0, total_rows, chunk_rows):
+        end = min(total_rows, start + chunk_rows)
+        bits_3d[start:end], block_scales[start:end], scale[start:end] = _encode_chunk(
+            flat_source[start:end], layout, group_size=group_size, feedback=feedback
+        )
+    return bits_3d.reshape(-1), block_scales, scale
+
+
+def _encode_variable_rows(
+    flat_source: torch.Tensor,
+    widths_2d_cpu: torch.Tensor,
+    unique_widths: list[int],
+    *,
+    block_size: int,
+    group_size: int,
+    chunk_rows: int,
+    feedback: torch.Tensor | None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    num_slots, out_features = widths_2d_cpu.shape
+    total_rows, in_features = flat_source.shape
+    blocks = in_features // block_size
+    device = flat_source.device
+
+    row_offsets_i64 = torch.zeros((num_slots, out_features + 1), dtype=torch.int64)
+    torch.cumsum(widths_2d_cpu.to(torch.int64), dim=1, out=row_offsets_i64[:, 1:])
+    slot_end = row_offsets_i64[:, -1]
+    if (max_end := int(slot_end.max().item())) > _INT32_MAX:
+        raise ValueError(
+            f"trellis row_offsets exceed int32 limit ({_INT32_MAX}); max slot sum is {max_end}"
+        )
+
+    slot_bytes = slot_end * blocks
+    slot_offsets_cpu = torch.zeros((num_slots,), dtype=torch.int64)
+    if num_slots > 1:
+        torch.cumsum(slot_bytes[:-1], dim=0, out=slot_offsets_cpu[1:])
+    row_word_starts = (slot_offsets_cpu[:, None] + row_offsets_i64[:, :-1] * blocks).reshape(
+        -1
+    ) // 4
+
+    bitstreams = torch.empty((int(slot_bytes.sum().item()),), dtype=torch.uint8, device=device)
+    bitstreams_i32 = bitstreams.view(torch.int32)
+    block_scales = torch.empty((total_rows, blocks), dtype=torch.uint8, device=device)
+    scale = torch.empty((total_rows, 1), dtype=torch.float32, device=device)
+
+    flat_widths = widths_2d_cpu.reshape(-1)
+    for width in unique_widths:
+        layout = TrellisLayout.from_storage(block_size, width)
+        bucket_rows = torch.nonzero(flat_widths == width, as_tuple=False).reshape(-1)
+        words_per_row = (blocks * width) // 4
+        word_offsets = torch.arange(words_per_row, dtype=torch.int64, device=device)
+        bucket_chunk = min(chunk_rows, max(1, _MAX_SCATTER_WORDS // words_per_row))
+        for start in range(0, bucket_rows.numel(), bucket_chunk):
+            idx_cpu = bucket_rows[start : start + bucket_chunk]
+            idx_gpu = idx_cpu.to(device=device)
+            chunk_bits, chunk_bscales, chunk_scale = _encode_chunk(
+                flat_source.index_select(0, idx_gpu),
+                layout,
+                group_size=group_size,
+                feedback=feedback,
+            )
+            block_scales.index_copy_(0, idx_gpu, chunk_bscales)
+            scale.index_copy_(0, idx_gpu, chunk_scale)
+            dst_idx = (
+                row_word_starts.index_select(0, idx_cpu).to(device=device)[:, None]
+                + word_offsets[None, :]
+            ).reshape(-1)
+            bitstreams_i32.scatter_(0, dst_idx, chunk_bits.reshape(-1).view(torch.int32))
+
+    return (
+        bitstreams,
+        block_scales,
+        scale,
+        row_offsets_i64.to(device=device, dtype=torch.int32),
+        slot_offsets_cpu.to(device=device, dtype=torch.int64),
+    )
+
+
+def _resolve_feedback(
+    hessian: torch.Tensor | TrellisHessian | None,
+    damping: float | None,
+    *,
+    group_size: int,
+    block_size: int,
+    device: torch.device,
+) -> torch.Tensor | None:
+    if isinstance(hessian, TrellisHessian):
+        return hessian.feedback.detach()
+    if isinstance(hessian, torch.Tensor):
+        assert damping is not None
+        feedback, _ = factorize_rotated_hessian(
+            hessian, group_size=group_size, block_size=block_size, damping=damping, device=device
+        )
+        return feedback
+    return None
+
+
+def encode_hp_trellis(
+    source: torch.Tensor,
+    *,
+    group_size: int,
+    code_bits: float | torch.Tensor,
+    block_size: int | None = None,
+    hessian: torch.Tensor | TrellisHessian | None = None,
+    hessian_damping: float | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None, int]:
+    """Rotate and Trellis v4 encode a 2-D ``[out, in]`` or 3-D ``[slots, out, in]`` weight."""
+    validate_hp_weight(source, group_size, ndims=(2, 3))
+    is_stacked = source.ndim == 3
+    lead_shape = source.shape[:-1]
+    num_slots, out_features, in_features = (
+        source.shape if is_stacked else (1, source.shape[0], source.shape[1])
+    )
+    resolved_block = (
+        resolve_block_size(in_features) if block_size is None else validate_block_size(block_size)
+    )
+    if in_features <= 0 or in_features % resolved_block:
+        raise ValueError(
+            f"trellis in_features {in_features} must be a positive multiple of "
+            f"block_size {resolved_block}"
+        )
+
+    uniform_width, row_widths_cpu = resolve_code_bits_widths(
+        code_bits,
+        block_size=resolved_block,
+        expected_shape=tuple(lead_shape),
+        weight_device=source.device,
+    )
+    damping = validate_hessian_argument(
+        hessian,
+        hessian_damping,
+        in_features=in_features,
+        group_size=group_size,
+        block_size=resolved_block,
+        weight_device=source.device,
+    )
+
+    blocks = in_features // resolved_block
+    total_rows = num_slots * out_features
+    device = source.device
+    if total_rows == 0:
+        return (
+            source.new_empty((0,), dtype=torch.uint8),
+            source.new_empty((*lead_shape, blocks), dtype=torch.uint8),
+            source.new_empty((*lead_shape, 1), dtype=torch.float32),
+            torch.zeros((*lead_shape[:-1], out_features + 1), dtype=torch.int32, device=device),
+            torch.zeros((num_slots,), dtype=torch.int64, device=device) if is_stacked else None,
+            resolved_block,
+        )
+
+    unique_widths = (
+        [int(w) for w in torch.unique(row_widths_cpu, sorted=True).tolist()]
+        if row_widths_cpu is not None
+        else []
+    )
+    if len(unique_widths) == 1:
+        uniform_width = unique_widths[0]
+
+    _require_encoder_device(device)
+    with torch.no_grad(), torch.amp.autocast(device.type, enabled=False):
+        feedback = _resolve_feedback(
+            hessian, damping, group_size=group_size, block_size=resolved_block, device=device
+        )
+        from ._encoder import max_encode_chunk_rows  # noqa: PLC0415 - keep encoder lazy
+
+        chunk_rows = max_encode_chunk_rows(in_features, has_feedback=feedback is not None)
+        flat_source = source.reshape(total_rows, in_features)
+        if uniform_width is not None:
+            slot_end = out_features * uniform_width
+            if slot_end > _INT32_MAX:
+                raise ValueError(
+                    f"trellis row_offsets exceed int32 limit ({_INT32_MAX}); slot sum is {slot_end}"
+                )
+            bitstreams, bscales_2d, scale_2d = _encode_uniform_rows(
+                flat_source,
+                TrellisLayout.from_storage(resolved_block, uniform_width),
+                group_size=group_size,
+                chunk_rows=chunk_rows,
+                feedback=feedback,
+            )
+            base = torch.arange(out_features + 1, dtype=torch.int32, device=device) * uniform_width
+            row_offsets_2d = base.unsqueeze(0).expand(num_slots, out_features + 1).contiguous()
+            slot_offsets_1d = torch.arange(num_slots, dtype=torch.int64, device=device) * (
+                slot_end * blocks
+            )
+        else:
+            assert row_widths_cpu is not None
+            bitstreams, bscales_2d, scale_2d, row_offsets_2d, slot_offsets_1d = (
+                _encode_variable_rows(
+                    flat_source,
+                    row_widths_cpu.reshape(num_slots, out_features),
+                    unique_widths,
+                    block_size=resolved_block,
+                    group_size=group_size,
+                    chunk_rows=chunk_rows,
+                    feedback=feedback,
+                )
+            )
+
+    return (
+        bitstreams,
+        bscales_2d.view(*lead_shape, blocks),
+        scale_2d.view(*lead_shape, 1),
+        row_offsets_2d if is_stacked else row_offsets_2d.squeeze(0),
+        slot_offsets_1d if is_stacked else None,
+        resolved_block,
+    )
+
+
+__all__ = ["encode_hp_trellis"]

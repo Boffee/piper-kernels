@@ -38,18 +38,16 @@ from piper_kernels.weights._dispatch import (
 )
 from piper_kernels.weights._matmul import register_matrix_ops
 from piper_kernels.weights._views import register_view_ops
+from piper_kernels.weights.trellis._encode import encode_hp_trellis
+from piper_kernels.weights.trellis._hessian import TrellisHessian
 from piper_kernels.weights.trellis._layout import (
-    TrellisLayout,
     block_width_step,
-    resolve_block_size,
-    resolve_layout,
     stored_bytes_bounds,
     validate_block_size,
 )
 from piper_kernels.weights.trellis._reference import (
     decode_variable_rows_reference,
 )
-from piper_kernels.weights.trellis._storage import TrellisHessian, TrellisStorage
 from piper_kernels.weights.trellis._triton import (
     decode_slots_int8_out,
     decode_variable_rows_int8_out,
@@ -366,8 +364,8 @@ def validate_stacked_storage(
 class ConvRotTrellisTensor(QuantizedWeight):  # pyright: ignore[reportIncompatibleMethodOverride]
     """Trellis v4 coded ConvRot weight for 2-D linear/embedding and 3-D stacked MoE execution.
 
-    Stores the variable-row packed tensors encoded by
-    :class:`~piper_kernels.weights.trellis.TrellisStorage`:
+    Stores the variable-row packed tensors produced by :meth:`from_hp` or wrapped
+    via :meth:`from_quantized`:
     ``bitstreams`` (4-byte-aligned 1-D uint8 ``[total_bytes]`` with guard-free
     4-byte-aligned blocks), ``block_scales`` (uint8 ``[out, blocks]`` or
     ``[num_slots, out, blocks]`` whose low 6 bits hold fixed-point block scale
@@ -590,115 +588,66 @@ class ConvRotTrellisTensor(QuantizedWeight):  # pyright: ignore[reportIncompatib
         )
 
     @classmethod
-    def from_trellis_storage(
-        cls,
-        storage: TrellisStorage,
-        *,
-        group_size: int,
-        logical_dtype: torch.dtype = torch.bfloat16,
-        act_per_tensor_scale: torch.Tensor | None = None,
-    ) -> ConvRotTrellisTensor:
-        """Wrap an encoded :class:`~piper_kernels.weights.trellis.TrellisStorage` zero-copy."""
-        return cls.from_quantized(
-            storage.bitstreams,
-            storage.block_scales,
-            storage.scale,
-            storage.row_offsets,
-            block_size=storage.block_size,
-            group_size=group_size,
-            logical_dtype=logical_dtype,
-            act_per_tensor_scale=act_per_tensor_scale,
-        )
-
-    @classmethod
     def from_hp(
         cls,
         hp_tensor: torch.Tensor,
         *,
         group_size: int,
-        bits_per_weight: float | None = None,
-        bytes_per_block: int | None = None,
+        code_bits: float | torch.Tensor,
+        block_size: int | None = None,
         hessian: torch.Tensor | TrellisHessian | None = None,
         hessian_damping: float | None = None,
         act_per_tensor_scale: torch.Tensor | None = None,
     ) -> ConvRotTrellisTensor:
-        """Rotate and trellis-encode a 2-D or 3-D high-precision weight.
+        """Rotate and Trellis v4 encode a 2-D or 3-D high-precision weight.
 
-        Delegates per-matrix encoding to
-        :meth:`~piper_kernels.weights.trellis.TrellisStorage.from_hp`, which
-        requires an NVIDIA SM80+ GPU and finite input weights.
+        ``hp_tensor`` is a float16, bfloat16, or float32 tensor of shape ``[out, in]``
+        or ``[num_slots, out, in]``. Non-empty encoding requires an NVIDIA SM80+ CUDA
+        device (Triton 3.9+) and finite rotated values; ``hp_tensor`` is detached first.
+
+        ``group_size`` sets the ConvRot block-Hadamard rotation width (16, 64, or 256).
+        ``block_size`` optionally sets the Trellis block width in
+        ``{16, 32, 64, 128, 256}`` dividing ``in``, defaulting to
+        :func:`~piper_kernels.weights.trellis.resolve_block_size`. ``code_bits`` sets
+        the exact payload code bits per weight (excluding the 8-bit block scale) as
+        either a uniform scalar or a per-row tensor (``[out]`` for 2-D or
+        ``[num_slots, out]`` for 3-D), with every value an exact rung in
+        :func:`~piper_kernels.weights.trellis.supported_code_bits`.
+
+        Optionally pass ``hessian`` (a raw 2-D unrotated second-moment matrix
+        ``[in, in]`` or a reusable :class:`~piper_kernels.weights.trellis.TrellisHessian`)
+        and ``hessian_damping`` (default ``0.1`` for raw tensors) to run Block-LDLQ
+        error feedback across blocks from right to left. ``act_per_tensor_scale`` is
+        accepted on 2-D weights only.
         """
         source = hp_tensor.detach()
+        validate_hp_weight(source, group_size, ndims=(2, 3))
         if source.ndim == 3:
-            if hessian is not None or hessian_damping is not None:
-                raise ValueError(
-                    "ConvRot Trellis 3-D from_hp does not support hessian or hessian_damping"
-                )
             if act_per_tensor_scale is not None:
                 raise ValueError("ConvRot Trellis 3-D weights do not support act_per_tensor_scale")
-            validate_hp_weight(source, group_size, ndims=(3,))
-            if (bits_per_weight is None) == (bytes_per_block is None):
-                raise ValueError("specify exactly one of bits_per_weight or bytes_per_block")
-            num_slots, out_features, in_features = source.shape
-            if bits_per_weight is not None:
-                layout = resolve_layout(in_features, bits_per_weight)
-            else:
-                assert bytes_per_block is not None
-                layout = TrellisLayout.from_storage(
-                    resolve_block_size(in_features), bytes_per_block
-                )
-            blocks = in_features // layout.block_size
-            if num_slots == 0:
-                return cls(
-                    source.new_empty((0,), dtype=torch.uint8),
-                    source.new_empty((0, out_features, blocks), dtype=torch.uint8),
-                    source.new_empty((0, out_features, 1), dtype=torch.float32),
-                    source.new_empty((0, out_features + 1), dtype=torch.int32),
-                    layout.block_size,
-                    group_size,
-                    source.dtype,
-                    None,
-                    source.new_empty((0,), dtype=torch.int64),
-                )
-            with torch.amp.autocast(source.device.type, enabled=False):
-                items = [
-                    TrellisStorage.from_hp(
-                        source[s],
-                        group_size=group_size,
-                        bits_per_weight=bits_per_weight,
-                        bytes_per_block=bytes_per_block,
-                    )
-                    for s in range(num_slots)
-                ]
-            offsets_list: list[int] = []
-            cursor = 0
-            for item in items:
-                offsets_list.append(cursor)
-                cursor += item.bitstreams.numel()
-            return cls(
-                torch.cat([item.bitstreams for item in items]).contiguous(),
-                torch.stack([item.block_scales for item in items]).contiguous(),
-                torch.stack([item.scale for item in items]).contiguous(),
-                torch.stack([item.row_offsets for item in items]).contiguous(),
-                layout.block_size,
-                group_size,
-                source.dtype,
-                None,
-                torch.tensor(offsets_list, device=source.device, dtype=torch.int64),
+        else:
+            validate_activation_scale(act_per_tensor_scale, source.device, prefix="ConvRot Trellis")
+        bitstreams, block_scales, scale, row_offsets, slot_offsets, resolved_block_size = (
+            encode_hp_trellis(
+                source,
+                group_size=group_size,
+                code_bits=code_bits,
+                block_size=block_size,
+                hessian=hessian,
+                hessian_damping=hessian_damping,
             )
-        storage = TrellisStorage.from_hp(
-            source,
-            group_size=group_size,
-            bits_per_weight=bits_per_weight,
-            bytes_per_block=bytes_per_block,
-            hessian=hessian,
-            hessian_damping=hessian_damping,
         )
-        return cls.from_trellis_storage(
-            storage,
-            group_size=group_size,
-            logical_dtype=source.dtype,
-            act_per_tensor_scale=act_per_tensor_scale,
+        return cls(
+            bitstreams,
+            block_scales,
+            scale,
+            row_offsets,
+            resolved_block_size,
+            group_size,
+            source.dtype,
+            act_per_tensor_scale,
+            slot_offsets,
+            _validate=False,
         )
 
     def _decode_rows_to_int8(

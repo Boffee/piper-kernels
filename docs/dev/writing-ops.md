@@ -58,7 +58,7 @@ device moves included):
   preconditions: never add host readbacks (`.item()`, `.cpu()`, `bool(tensor)`),
   synchronizations, scans, validation kernels, or extra allocations on inference,
   compilation, or weight-wrapping paths.
-- Offline quantizers/converters (such as `TrellisStorage.from_hp(...)`) may validate
+- Offline quantizers/converters (such as `ConvRotTrellisTensor.from_hp(...)`) may validate
   inputs and derived scales as documented, and valid-input algorithmic guards (such as
   all-zero dynamic scaling) are still required.
 - Validate metadata **before** mutating caller-owned storage (`out=`, in-place updates,

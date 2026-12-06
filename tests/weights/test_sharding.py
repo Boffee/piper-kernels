@@ -391,7 +391,7 @@ def test_cuda_trellis_linear_composition(mode, compiled, creation_device):
     if mode == "from_hp":
         torch.manual_seed(131)
         source = torch.randn(384, 512, device="cuda", dtype=torch.bfloat16) * 0.05
-        full = ConvRotTrellisTensor.from_hp(source, group_size=64, bits_per_weight=4.5).to(
+        full = ConvRotTrellisTensor.from_hp(source, group_size=64, code_bits=4.5).to(
             creation_device
         )
     else:

@@ -1,19 +1,17 @@
-"""Trellis-coded weight storage and encoding API.
+"""Trellis v4 layout, Hessian feedback, and format helpers.
 
-The package README specifies the format. Encode a weight with
-``TrellisStorage.from_hp`` and wrap or transcode it with
-``piper_kernels.weights.ConvRotTrellisTensor``.
+The package README specifies the format. Encode high-precision weights directly
+with ``piper_kernels.weights.ConvRotTrellisTensor.from_hp``.
 """
 
 from __future__ import annotations
 
-from ._layout import TrellisLayout, resolve_block_size, resolve_layout
-from ._storage import TrellisHessian, TrellisStorage
+from ._hessian import TrellisHessian
+from ._layout import TrellisLayout, resolve_block_size, supported_code_bits
 
 __all__ = [
     "TrellisHessian",
     "TrellisLayout",
-    "TrellisStorage",
     "resolve_block_size",
-    "resolve_layout",
+    "supported_code_bits",
 ]
