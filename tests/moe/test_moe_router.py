@@ -7,7 +7,7 @@ import torch
 from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.fx.experimental.symbolic_shapes import ShapeEnv
 
-from piper_kernels import moe_ffn, moe_router
+from piper_kernels import ffn, moe_ffn, moe_router
 from piper_kernels.ops import MoERouterScoring
 from piper_kernels.ops._moe_router.reference import (
     moe_router_reference,
@@ -94,6 +94,55 @@ def test_reference_extreme_logits_ties_and_empty() -> None:
     assert w_1d.shape == (3,)
 
 
+def test_reference_shared_experts() -> None:
+    g = torch.Generator().manual_seed(7)
+    x = torch.randn(5, 32, generator=g, dtype=torch.bfloat16)
+    w = torch.randn(16, 32, generator=g, dtype=torch.float32) * 0.2
+    sw1 = torch.randn(1, 32, generator=g, dtype=torch.bfloat16) * 0.2
+    sw3 = torch.randn(3, 32, generator=g, dtype=torch.float32) * 0.2
+
+    # Ungated shared experts keep weight 1.0 unaffected by renormalize or scaling_factor.
+    ids_u, wts_u = moe_router_reference(x, w, top_k=4, scaling_factor=2.5, num_shared_experts=2)
+    assert ids_u.shape == (5, 6)
+    assert wts_u.shape == (5, 6)
+    assert ids_u[:, 4:].tolist() == [[16, 17]] * 5
+    torch.testing.assert_close(wts_u[:, :4].sum(dim=-1), torch.full((5,), 2.5))
+    torch.testing.assert_close(wts_u[:, 4:], torch.ones((5, 2), dtype=torch.float32))
+
+    # Single sigmoid-gated shared expert auto-infers num_shared_experts=1.
+    ids_g1, wts_g1 = moe_router_reference(x, w, top_k=4, shared_gate_weight=sw1)
+    expected_g1 = torch.sigmoid(x.float() @ sw1.float().T)
+    assert ids_g1.shape == (5, 5)
+    assert ids_g1[:, 4].tolist() == [16] * 5
+    torch.testing.assert_close(wts_g1[:, 4:], expected_g1)
+
+    # 1-row shared_gate_weight broadcasts across num_shared_experts=4 slices.
+    ids_gb, wts_gb = moe_router_reference(
+        x, w, top_k=4, num_shared_experts=4, shared_gate_weight=sw1
+    )
+    assert ids_gb.shape == (5, 8)
+    assert ids_gb[:, 4:].tolist() == [[16, 17, 18, 19]] * 5
+    torch.testing.assert_close(wts_gb[:, 4:], expected_g1.expand(5, 4))
+
+    # Independently gated shared experts ([3, H]).
+    ids_g3, wts_g3 = moe_router_reference(x, w, top_k=4, shared_gate_weight=sw3)
+    expected_g3 = torch.sigmoid(x.float() @ sw3.float().T)
+    assert ids_g3.shape == (5, 7)
+    assert ids_g3[:, 4:].tolist() == [[16, 17, 18]] * 5
+    torch.testing.assert_close(wts_g3[:, 4:], expected_g3)
+
+    # Empty batch and 1-D input preserve total_k = top_k + num_shared_experts.
+    ids_empty, wts_empty = moe_router_reference(
+        torch.empty(2, 0, 32, dtype=torch.bfloat16), w, top_k=4, shared_gate_weight=sw1
+    )
+    assert ids_empty.shape == (2, 0, 5)
+    assert wts_empty.shape == (2, 0, 5)
+    ids_1d, wts_1d = moe_router_reference(x[0], w, top_k=4, num_shared_experts=2)
+    assert ids_1d.shape == (6,)
+    assert wts_1d.shape == (6,)
+    assert ids_1d[4:].tolist() == [16, 17]
+
+
 def test_meta_and_faketensor_contracts() -> None:
     # Eager meta tensors (both public API and direct custom_op).
     x_meta = torch.empty((2, 5, 64), dtype=torch.bfloat16, device="meta")
@@ -126,6 +175,22 @@ def test_meta_and_faketensor_contracts() -> None:
     assert wts_op.shape == (2, 5, 4)
     assert wts_op.dtype is torch.float32
 
+    sw_meta = torch.empty((1, 64), dtype=torch.bfloat16, device="meta")
+    ids_ms, wts_ms = moe_router(
+        x_meta,
+        w_meta,
+        top_k=4,
+        num_shared_experts=3,
+        shared_gate_weight=sw_meta,
+    )
+    assert ids_ms.shape == (2, 5, 7)
+    assert wts_ms.shape == (2, 5, 7)
+    ids_ops, wts_ops = torch.ops.piper_kernels.moe_router.default(
+        x_meta, w_meta, 4, None, "softmax", True, None, 1.0, None, sw_meta
+    )
+    assert ids_ops.shape == (2, 5, 5)
+    assert wts_ops.shape == (2, 5, 5)
+
     # FakeTensorMode on cuda with symbolic leading dimension (no GPU driver required).
     shape_env = ShapeEnv()
     with FakeTensorMode(shape_env=shape_env):
@@ -133,12 +198,18 @@ def test_meta_and_faketensor_contracts() -> None:
         torch._check(sym_m >= 1)
         x_fake = torch.empty((sym_m, 64), dtype=torch.bfloat16, device="cuda")
         w_fake = torch.empty((16, 64), dtype=torch.float32, device="cuda")
+        sw_fake = torch.empty((1, 64), dtype=torch.bfloat16, device="cuda")
         ids_f, wts_f = moe_router(x_fake, w_fake, top_k=4, scoring="softmax")
         assert ids_f.device.type == "cuda"
         assert ids_f.dtype is torch.int32
         assert wts_f.dtype is torch.float32
         assert ids_f.shape == (sym_m, 4)
         assert wts_f.shape == (sym_m, 4)
+        ids_fs, wts_fs = moe_router(
+            x_fake, w_fake, top_k=4, num_shared_experts=2, shared_gate_weight=sw_fake
+        )
+        assert ids_fs.shape == (sym_m, 6)
+        assert wts_fs.shape == (sym_m, 6)
 
 
 def test_device_and_autograd_error_contracts() -> None:
@@ -163,10 +234,18 @@ def test_device_and_autograd_error_contracts() -> None:
     w_grad = torch.empty((8, 16), dtype=torch.float32, device="meta")
     with pytest.raises(RuntimeError, match="autograd"):
         moe_router(x_grad, w_grad, top_k=2)
+    sw_grad = torch.empty((1, 16), dtype=torch.float32, device="meta", requires_grad=True)
+    with pytest.raises(RuntimeError, match="autograd"):
+        moe_router(
+            torch.empty((4, 16), dtype=torch.float32, device="meta"),
+            w_grad,
+            top_k=2,
+            shared_gate_weight=sw_grad,
+        )
     with torch.inference_mode():
-        ids_ok, wts_ok = moe_router(x_grad, w_grad, top_k=2)
-        assert ids_ok.shape == (4, 2)
-        assert wts_ok.shape == (4, 2)
+        ids_ok, wts_ok = moe_router(x_grad, w_grad, top_k=2, shared_gate_weight=sw_grad)
+        assert ids_ok.shape == (4, 3)
+        assert wts_ok.shape == (4, 3)
 
 
 def test_shape_dtype_and_scalar_validation() -> None:
@@ -219,6 +298,52 @@ def test_shape_dtype_and_scalar_validation() -> None:
             w_m,
             top_k=2,
             correction_bias=torch.empty((8,), dtype=torch.float16, device="meta"),
+        )
+
+
+def test_shared_expert_validation() -> None:
+    x_m = torch.empty((4, 16), dtype=torch.bfloat16, device="meta")
+    w_m = torch.empty((8, 16), dtype=torch.bfloat16, device="meta")
+    with pytest.raises(TypeError, match="num_shared_experts must be an integer"):
+        moe_router(x_m, w_m, top_k=2, num_shared_experts=True)
+    with pytest.raises(ValueError, match="num_shared_experts must be >= 0"):
+        moe_router(x_m, w_m, top_k=2, num_shared_experts=-1)
+    with pytest.raises(ValueError, match="shared_gate_weight must be 2-D"):
+        moe_router(
+            x_m,
+            w_m,
+            top_k=2,
+            shared_gate_weight=torch.empty((16,), dtype=torch.bfloat16, device="meta"),
+        )
+    with pytest.raises(ValueError, match="shared_gate_weight hidden_size"):
+        moe_router(
+            x_m,
+            w_m,
+            top_k=2,
+            shared_gate_weight=torch.empty((1, 32), dtype=torch.bfloat16, device="meta"),
+        )
+    with pytest.raises(ValueError, match="shared_gate_weight dtype"):
+        moe_router(
+            x_m,
+            w_m,
+            top_k=2,
+            shared_gate_weight=torch.empty((1, 16), dtype=torch.float16, device="meta"),
+        )
+    with pytest.raises(ValueError, match="num_shared_experts must be >= 1"):
+        moe_router(
+            x_m,
+            w_m,
+            top_k=2,
+            num_shared_experts=0,
+            shared_gate_weight=torch.empty((1, 16), dtype=torch.bfloat16, device="meta"),
+        )
+    with pytest.raises(ValueError, match="must match shared_gate_weight rows"):
+        moe_router(
+            x_m,
+            w_m,
+            top_k=2,
+            num_shared_experts=3,
+            shared_gate_weight=torch.empty((2, 16), dtype=torch.bfloat16, device="meta"),
         )
 
 
@@ -453,6 +578,78 @@ def test_gpu_opcheck() -> None:
         corr = torch.randn(32, device=device, dtype=torch.float32) * 0.1
         torch.library.opcheck(op, (x, w, 4, None, "softmax", True, None, 1.0))
         torch.library.opcheck(op, (x, w, 4, bias, "sigmoid", True, corr, 2.0))
+        sw = torch.randn(1, 64, device=device, dtype=torch.bfloat16) * 0.1
+        torch.library.opcheck(op, (x, w, 4, None, "softmax", True, None, 1.0, 2, None))
+        torch.library.opcheck(op, (x, w, 4, bias, "sigmoid", True, corr, 2.0, 2, sw))
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA or ROCm GPU")
+@pytest.mark.parametrize("m", [0, 1, 4, 12, 24, 48], ids=["m0", "m1", "m4", "m12", "m24", "m48"])
+@pytest.mark.parametrize(
+    ("weight_dtype", "shared_dtype"),
+    [
+        pytest.param(torch.bfloat16, torch.bfloat16, id="bf16-bf16"),
+        pytest.param(torch.float32, torch.bfloat16, id="fp32-bf16"),
+        pytest.param(torch.bfloat16, torch.float32, id="bf16-fp32"),
+        pytest.param(torch.float32, torch.float32, id="fp32-fp32"),
+    ],
+)
+def test_gpu_parity_shared_experts(
+    m: int, weight_dtype: torch.dtype, shared_dtype: torch.dtype
+) -> None:
+    device = torch.device("cuda")
+    num_experts, hidden_size, top_k = 256, 256, 8
+    x, w = _make_well_conditioned_inputs(
+        m,
+        num_experts,
+        hidden_size,
+        input_dtype=torch.bfloat16,
+        weight_dtype=weight_dtype,
+        seed=201 + m,
+        device=device,
+    )
+    g = torch.Generator(device="cpu").manual_seed(301 + m)
+    sw1 = (torch.randn(1, hidden_size, generator=g) * (hidden_size**-0.5)).to(
+        device=device, dtype=shared_dtype
+    )
+    # Non-contiguous strided multi-gate shared weights.
+    sw_base = (torch.randn(6, hidden_size + 16, generator=g) * (hidden_size**-0.5)).to(
+        device=device, dtype=shared_dtype
+    )
+    sw3 = sw_base[::2, 8 : 8 + hidden_size]
+
+    cases: list[dict[str, object]] = [
+        {"num_shared_experts": 1, "scaling_factor": 2.5},
+        {"num_shared_experts": 2, "scoring": "sigmoid", "scaling_factor": 1.5},
+        {"shared_gate_weight": sw1},
+        {"num_shared_experts": 4, "shared_gate_weight": sw1},
+        {"shared_gate_weight": sw3},
+    ]
+    if m == 4 and weight_dtype is torch.bfloat16 and shared_dtype is torch.bfloat16:
+        # Exercise reference fallback when num_shared_experts > _TRITON_MAX_SHARED (64).
+        cases.append({"num_shared_experts": 70, "shared_gate_weight": sw1})
+    if m == 48 and weight_dtype is torch.float32 and shared_dtype is torch.float32:
+        # Exercise BLAS shared-gate path (> _SHARED_GATE_TRITON_MAX_GATES) under autocast.
+        sw10 = (torch.randn(10, hidden_size, generator=g) * (hidden_size**-0.5)).to(
+            device=device, dtype=shared_dtype
+        )
+        cases.append({"shared_gate_weight": sw10})
+
+    for kwargs in cases:
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=(m == 48)):
+            ids, wts = moe_router(x, w, top_k=top_k, **kwargs)  # type: ignore[arg-type]
+        ref_ids, ref_wts = moe_router_reference(
+            x,
+            w,
+            top_k=top_k,
+            **kwargs,  # type: ignore[arg-type]
+        )
+        assert ids.shape == ref_ids.shape
+        assert wts.shape == ref_wts.shape
+        if m > 0:
+            assert torch.equal(ids, ref_ids)
+            torch.testing.assert_close(wts, ref_wts, atol=2e-4, rtol=2e-4)
 
 
 @pytest.mark.gpu
@@ -466,7 +663,7 @@ def test_gpu_torch_compile_fullgraph_dynamic() -> None:
         return gm.forward
 
     def fn(
-        x: torch.Tensor, w: torch.Tensor, corr: torch.Tensor
+        x: torch.Tensor, w: torch.Tensor, corr: torch.Tensor, sw: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
         return moe_router(
             x,
@@ -476,14 +673,16 @@ def test_gpu_torch_compile_fullgraph_dynamic() -> None:
             renormalize=True,
             correction_bias=corr,
             scaling_factor=1.5,
+            shared_gate_weight=sw,
         )
 
     w = torch.randn(64, 128, device=device, dtype=torch.float32) * 0.1
     corr = torch.randn(64, device=device, dtype=torch.float32) * 0.05
+    sw = torch.randn(1, 128, device=device, dtype=torch.bfloat16) * 0.1
 
     compiled_inspect = torch.compile(fn, fullgraph=True, dynamic=True, backend=inspect_backend)
     x_init = torch.randn(4, 128, device=device, dtype=torch.bfloat16)
-    ids_i, wts_i = compiled_inspect(x_init, w, corr)
+    ids_i, wts_i = compiled_inspect(x_init, w, corr, sw)
     assert torch.ops.piper_kernels.moe_router.default in captured_ops
     ref_ids_i, ref_wts_i = moe_router_reference(
         x_init,
@@ -493,6 +692,7 @@ def test_gpu_torch_compile_fullgraph_dynamic() -> None:
         renormalize=True,
         correction_bias=corr,
         scaling_factor=1.5,
+        shared_gate_weight=sw,
     )
     assert torch.equal(ids_i, ref_ids_i)
     torch.testing.assert_close(wts_i, ref_wts_i, atol=1e-4, rtol=1e-4)
@@ -500,7 +700,7 @@ def test_gpu_torch_compile_fullgraph_dynamic() -> None:
     compiled = torch.compile(fn, fullgraph=True, dynamic=True)
     for m in (1, 4, 16, 48):
         x = torch.randn(m, 128, device=device, dtype=torch.bfloat16)
-        ids, wts = compiled(x, w, corr)
+        ids, wts = compiled(x, w, corr, sw)
         ref_ids, ref_wts = moe_router_reference(
             x,
             w,
@@ -509,6 +709,7 @@ def test_gpu_torch_compile_fullgraph_dynamic() -> None:
             renormalize=True,
             correction_bias=corr,
             scaling_factor=1.5,
+            shared_gate_weight=sw,
         )
         assert torch.equal(ids, ref_ids)
         torch.testing.assert_close(wts, ref_wts, atol=1e-4, rtol=1e-4)
@@ -528,13 +729,16 @@ def test_gpu_cuda_graph_capture_and_replay(m: int) -> None:
         seed=31 + m,
         device=device,
     )
+    sw = torch.randn(1, 256, device=device, dtype=torch.bfloat16) * 0.1
     # Warm up Triton compilation before graph capture.
-    _ = moe_router(x_buf, w, top_k=4, scoring="softmax", renormalize=True)
+    _ = moe_router(x_buf, w, top_k=4, scoring="softmax", renormalize=True, shared_gate_weight=sw)
     torch.cuda.synchronize()
 
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        ids_out, wts_out = moe_router(x_buf, w, top_k=4, scoring="softmax", renormalize=True)
+        ids_out, wts_out = moe_router(
+            x_buf, w, top_k=4, scoring="softmax", renormalize=True, shared_gate_weight=sw
+        )
     torch.cuda.synchronize()
 
     # Overwrite input buffer with new activations and replay graph.
@@ -551,7 +755,9 @@ def test_gpu_cuda_graph_capture_and_replay(m: int) -> None:
     graph.replay()
     torch.cuda.synchronize()
 
-    ref_ids, ref_wts = moe_router_reference(x_new, w, top_k=4, scoring="softmax", renormalize=True)
+    ref_ids, ref_wts = moe_router_reference(
+        x_new, w, top_k=4, scoring="softmax", renormalize=True, shared_gate_weight=sw
+    )
     assert torch.equal(ids_out, ref_ids)
     torch.testing.assert_close(wts_out, ref_wts, atol=2e-4, rtol=2e-4)
 
@@ -577,3 +783,75 @@ def test_gpu_composes_directly_with_moe_ffn() -> None:
     assert out.shape == (m, hidden_size)
     assert out.dtype is torch.bfloat16
     assert bool(torch.isfinite(out).all())
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA or ROCm GPU")
+def test_gpu_folded_shared_expert_matches_unfolded_ffn_and_offload_waves() -> None:
+    """Folded router+moe_ffn matches separate routed+shared ffn, including 2-wave offloading."""
+    device = torch.device("cuda")
+    torch.manual_seed(515)
+    m, num_experts, hidden_size, inter_size, top_k = 4, 8, 64, 32, 2
+    x = torch.randn(m, hidden_size, device=device, dtype=torch.bfloat16)
+    w_router = torch.randn(num_experts, hidden_size, device=device, dtype=torch.float32) * 0.15
+    w_sg = torch.randn(1, hidden_size, device=device, dtype=torch.bfloat16) * 0.15
+
+    routed_gu = (
+        torch.randn(num_experts, inter_size * 2, hidden_size, device=device, dtype=torch.bfloat16)
+        * 0.05
+    )
+    routed_dn = (
+        torch.randn(num_experts, hidden_size, inter_size, device=device, dtype=torch.bfloat16)
+        * 0.05
+    )
+    shared_gu = torch.randn(inter_size * 2, hidden_size, device=device, dtype=torch.bfloat16) * 0.05
+    shared_dn = torch.randn(hidden_size, inter_size, device=device, dtype=torch.bfloat16) * 0.05
+
+    stacked_gu = torch.cat((routed_gu, shared_gu.unsqueeze(0)), dim=0)
+    stacked_dn = torch.cat((routed_dn, shared_dn.unsqueeze(0)), dim=0)
+
+    # 1. Unfolded baseline: separate routed moe_ffn + sigmoid-gated standalone ffn.
+    routed_ids, routed_wts = moe_router(x, w_router, top_k=top_k)
+    routed_out = moe_ffn(x, routed_gu, routed_dn, routed_ids, routed_wts)
+    gate_val = torch.sigmoid(torch.nn.functional.linear(x.float(), w_sg.float()))
+    shared_out = (ffn(x, shared_gu, shared_dn).float() * gate_val).to(x.dtype)
+    expected = (routed_out.float() + shared_out.float()).to(x.dtype)
+
+    # 2. Folded single-pass: shared expert appended as slot num_experts.
+    folded_ids, folded_wts = moe_router(x, w_router, top_k=top_k, shared_gate_weight=w_sg)
+    folded_out = moe_ffn(x, stacked_gu, stacked_dn, folded_ids, folded_wts)
+    torch.testing.assert_close(folded_out, expected, atol=2e-2, rtol=2e-2)
+
+    # 3. Simulated 2-wave RAM offloading via expert_to_slot:
+    # Wave 1 holds routed [0..3] + pinned shared expert [8]; Wave 2 streams routed [4..7]
+    # with expert_to_slot[8] = -1 so the shared expert executes exactly once.
+    wave1_gu = torch.cat((routed_gu[:4], shared_gu.unsqueeze(0)), dim=0)
+    wave1_dn = torch.cat((routed_dn[:4], shared_dn.unsqueeze(0)), dim=0)
+    wave1_map = torch.tensor([0, 1, 2, 3, -1, -1, -1, -1, 4], device=device, dtype=torch.int32)
+
+    wave2_gu = routed_gu[4:]
+    wave2_dn = routed_dn[4:]
+    wave2_map = torch.tensor([-1, -1, -1, -1, 0, 1, 2, 3, -1], device=device, dtype=torch.int32)
+
+    wave_out = torch.empty_like(x)
+    moe_ffn(
+        x,
+        wave1_gu,
+        wave1_dn,
+        folded_ids,
+        folded_wts,
+        out=wave_out,
+        expert_to_slot=wave1_map,
+        accumulate=False,
+    )
+    moe_ffn(
+        x,
+        wave2_gu,
+        wave2_dn,
+        folded_ids,
+        folded_wts,
+        out=wave_out,
+        expert_to_slot=wave2_map,
+        accumulate=True,
+    )
+    torch.testing.assert_close(wave_out, expected, atol=2e-2, rtol=2e-2)
