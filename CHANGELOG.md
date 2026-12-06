@@ -16,6 +16,11 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- `piper_kernels.ops`, `piper_kernels.weights`: optimized NVIDIA SM80+ low-N ConvRot Trellis W8A8
+  GEMV (shrinking `rows_per_warp` `4 → 2 → 1` to saturate SMs before Split-K) and extended
+  single-pass grouped-in-row RMSNorm + gate + ConvRot + INT8 fusion to sub-`group_size` power-of-2
+  head widths (`group_size % group_dim == 0`, `block_g * group_dim <= 4096`), eliminating separate
+  `rms_norm` and `int8_splitk_reduce` launches on GDN/attention `out_proj` decode paths.
 - `piper_kernels.ops`: fused NVIDIA SM80+ `M=1` ConvRot Trellis `moe_ffn` `down_proj` with weighted
   reduction (4 → 3 launches with `prepared_input`) and enabled adaptive `block_m=4` tile-fill
   dispatch for `M=3..32` MTP / small-batch decode (#537).

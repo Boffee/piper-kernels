@@ -32,6 +32,8 @@ _SM120_SPLITK_MIN_WEIGHT_BYTES = 4 * 1024 * 1024
 _SM120_LARGE_WEIGHT_DECODED_BYTES = 128 * 1024 * 1024
 _SM120_LARGE_WEIGHT_MAX_SMALL_BATCH = 128
 _SM120_GLUON_TMA_MIN_PRODUCT = 128 * 72
+_GEMV_MIN_CTAS_PER_SM = 12
+_GEMV_TINY_N_SPLITK_MIN_WEIGHT_BYTES = 512 * 1024
 
 
 def _sm120_chunk_uses_gluon_tma(rows: int, chunk_rows: int) -> bool:
@@ -95,6 +97,81 @@ class NvidiaW8A8GemvSchedule:
         return self.num_warps * self.rows_per_warp
 
 
+def _select_w8a8_gemv_rpw_and_split_k(
+    num_sms: int,
+    rows: int,
+    *,
+    out_features: int,
+    blocks_per_row: int,
+    block_size: int,
+    max_rpw: int,
+) -> tuple[int, int]:
+    """Select ``(rows_per_warp, split_k)`` preferring row-parallel saturation over Split-K.
+
+    At ``block_size=256`` each row block is a full 128B coalesced load, so shrinking
+    ``rows_per_warp`` down to 1 avoids ``int8_splitk_reduce`` overhead while keeping
+    bandwidth high. At ``block_size=64/128``, keep ``max_rpw`` + Split-K when ``rpw=2``
+    cannot saturate SMs, shrinking to ``rpw=1`` only if Split-K stays at 1 on tiny ``N``.
+    """
+    sms = max(1, num_sms)
+    min_ctas = sms * _GEMV_MIN_CTAS_PER_SM
+    if (out_features + max_rpw - 1) // max_rpw >= min_ctas:
+        return max_rpw, 1
+    if max_rpw >= 4 and (out_features + 1) // 2 >= min_ctas:
+        return 2, 1
+
+    if block_size == 256:
+        rows_per_warp = 1
+        if out_features >= min_ctas:
+            return rows_per_warp, 1
+    else:
+        rows_per_warp = max_rpw
+
+    n_tiles = (out_features + rows_per_warp - 1) // rows_per_warp
+    max_sk = min(
+        4 if rows == 1 else 8,
+        max(1, (32 * 1024 * 1024) // max(1, rows * out_features * 4)),
+        max(1, (2**31 - 1) // max(1, rows * out_features)),
+    )
+    if max_sk <= 1:
+        raw_sk = 1
+    elif block_size == 256:
+        very_low_n = n_tiles < sms * 4
+        raw_sk = select_split_k(
+            num_sms,
+            output_tiles=n_tiles,
+            k_tiles=blocks_per_row,
+            weight_bytes=out_features * blocks_per_row * (block_size // 2),
+            min_weight_bytes=(
+                _GEMV_TINY_N_SPLITK_MIN_WEIGHT_BYTES
+                if n_tiles < sms * 2
+                else TRELLIS_SPLITK_MIN_WEIGHT_BYTES
+            ),
+            max_split_k=max_sk,
+            cta_multiplier=16,
+            min_k_tiles=16 if very_low_n else 32,
+            min_tiles_per_split=4 if very_low_n else 16,
+            round_up=False,
+        )
+    else:
+        raw_sk = select_split_k(
+            num_sms,
+            output_tiles=n_tiles,
+            k_tiles=blocks_per_row,
+            weight_bytes=out_features * blocks_per_row * (block_size // 2),
+            min_weight_bytes=TRELLIS_SPLITK_MIN_WEIGHT_BYTES,
+            max_split_k=max_sk,
+            cta_multiplier=32,
+            min_k_tiles=8,
+            min_tiles_per_split=2,
+            round_up=False,
+        )
+    split_k = 1 << (max(1, raw_sk).bit_length() - 1)
+    if block_size != 256 and split_k == 1 and n_tiles < sms * 2:
+        rows_per_warp = 1
+    return rows_per_warp, split_k
+
+
 def select_w8a8_gemv_schedule(
     target: AcceleratorTarget,
     num_sms: int,
@@ -124,9 +201,8 @@ def select_w8a8_gemv_schedule(
     if out_features * max_width >= 2**31 or out_features * blocks_per_row * max_width >= 2**33:
         return None
     block_k = 128
-    low_n = ((out_features + 3) // 4) <= max(1, num_sms) * 8
     num_warps = 1
-    rows_per_warp = (
+    max_rpw = (
         4 if (rows <= 4 or block_size == 128 or (target.is_sm12x and block_size == 256)) else 2
     )
     maxnreg: int | None = None
@@ -136,34 +212,14 @@ def select_w8a8_gemv_schedule(
         elif block_size == 128:
             maxnreg = 80 if rows <= 4 else 96
 
-    if low_n:
-        block_n = num_warps * rows_per_warp
-        n_tiles = (out_features + block_n - 1) // block_n
-        effective_bytes = block_size // 2
-        max_sk = min(
-            4 if rows == 1 else 8,
-            max(1, (32 * 1024 * 1024) // max(1, rows * out_features * 4)),
-            max(1, (2**31 - 1) // max(1, rows * out_features)),
-        )
-        raw_sk = (
-            select_split_k(
-                num_sms,
-                output_tiles=n_tiles,
-                k_tiles=blocks_per_row,
-                weight_bytes=out_features * blocks_per_row * effective_bytes,
-                min_weight_bytes=TRELLIS_SPLITK_MIN_WEIGHT_BYTES,
-                max_split_k=max_sk,
-                cta_multiplier=32,
-                min_k_tiles=8,
-                min_tiles_per_split=2,
-                round_up=False,
-            )
-            if max_sk > 1
-            else 1
-        )
-        split_k = 1 << (max(1, raw_sk).bit_length() - 1)
-    else:
-        split_k = 1
+    rows_per_warp, split_k = _select_w8a8_gemv_rpw_and_split_k(
+        num_sms,
+        rows,
+        out_features=out_features,
+        blocks_per_row=blocks_per_row,
+        block_size=block_size,
+        max_rpw=max_rpw,
+    )
     return NvidiaW8A8GemvSchedule(
         block_m=rows,
         block_k=block_k,

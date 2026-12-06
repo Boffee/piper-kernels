@@ -2428,6 +2428,8 @@ def _load_int8_triton():
         ),
         pytest.param(False, False, False, 1, 2048, 8, True, False, 1, id="two-pass-2048-w8"),
         pytest.param(True, True, True, 4, 2048, 16, True, False, 1, id="grouped-single-4x2048-w16"),
+        pytest.param(True, True, True, 32, 128, 8, True, False, 1, id="grouped-subgs-32x128-w8"),
+        pytest.param(True, True, True, 16, 64, 4, True, False, 1, id="grouped-subgs-16x64-w4"),
         pytest.param(
             False, True, False, 1, 4096, 8, False, True, 1, id="ungated-norm-sigmoid-elem-4096"
         ),
@@ -3318,3 +3320,215 @@ def test_prepare_input_resolves_lazy_neg_view_2d_and_3d_gpu() -> None:
             return moe_ffn(neg, gu_int8, dn_int8, ids, wts, prepared_input=p)
 
         assert torch.equal(compiled_moe(x), out_ref)
+
+
+def test_can_fuse_grouped_in_row_sub_group_size_contracts() -> None:
+    int8_triton = _load_int8_triton()
+    # Supported sub-group-size shapes: group_size % group_dim == 0, row aligned, <= 4096 tile.
+    for g, h, gs in (
+        (32, 128, 256),
+        (24, 128, 256),
+        (16, 128, 256),
+        (16, 64, 256),
+        (64, 64, 256),
+        (64, 32, 64),
+        (16, 16, 256),
+        (4, 2048, 256),
+    ):
+        assert int8_triton.can_fuse_grouped_in_row(g, h, gs), (g, h, gs)
+    # Rejected: exceeds 4096 sub-group spill bound, straddles Hadamard group, or non-divisor.
+    for g, h, gs in (
+        (48, 128, 256),
+        (64, 128, 256),
+        (3, 128, 256),
+        (32, 96, 256),
+        (0, 128, 256),
+        (32, 0, 256),
+        (32, 128, 0),
+    ):
+        assert not int8_triton.can_fuse_grouped_in_row(g, h, gs), (g, h, gs)
+
+
+@pytest.mark.gpu
+@_int8_gpu
+@pytest.mark.parametrize(
+    ("g", "h", "gs", "broadcast_w", "flat_in", "gate_type"),
+    [
+        pytest.param(32, 128, 256, True, False, "silu", id="32x128-bcast-3d-silu"),
+        pytest.param(32, 128, 256, False, True, "sigmoid", id="32x128-uniq-flat-sigmoid"),
+        pytest.param(24, 128, 256, True, False, "silu", id="24x128-nonpow2-silu"),
+        pytest.param(16, 64, 256, True, False, "silu", id="16x64-4heads-per-gs"),
+    ],
+)
+def test_prepare_input_grouped_sub_group_size_fused_gpu(
+    g: int,
+    h: int,
+    gs: int,
+    broadcast_w: bool,
+    flat_in: bool,
+    gate_type: str,
+) -> None:
+    from piper_kernels.ops import rms_norm  # noqa: PLC0415
+
+    device = torch.device("cuda", 0)
+    torch.manual_seed(977 + g + h)
+    int8_triton = _load_int8_triton()
+
+    with torch.inference_mode():
+        k = g * h
+        w_q = ConvRotInt8Tensor.from_hp(
+            torch.randn(32, k, device=device, dtype=torch.bfloat16) * 0.05, group_size=gs
+        )
+        x3 = torch.randn(3, g, h, device=device, dtype=torch.bfloat16)
+        gate3 = torch.randn(3, g, h, device=device, dtype=torch.bfloat16)
+        res3 = torch.randn(3, g, h, device=device, dtype=torch.bfloat16)
+        nw = (
+            torch.randn(1, h, device=device, dtype=torch.bfloat16).expand(g, h)
+            if broadcast_w
+            else torch.randn(g, h, device=device, dtype=torch.bfloat16)
+        )
+        res_ref = res3.clone()
+        norm_ref = rms_norm(
+            x3,
+            nw,
+            gate=gate3,
+            gate_type=gate_type,  # type: ignore[arg-type]
+            eps=1e-6,
+            weight_offset=0.25,
+            residual=res_ref,
+        )
+        p_ref = prepare_input(norm_ref.flatten(-2), w_q)
+
+        x_in = x3.flatten(-2) if flat_in else x3
+        g_in = gate3.flatten(-2) if flat_in else gate3
+        res_in = res3.flatten(-2).clone() if flat_in else res3.clone()
+        norm_out = torch.empty_like(x_in)
+
+        launched: list[str] = []
+        orig_run = int8_triton.rms_norm_rotate_quantize_rows_kernel.run
+        orig_rot = int8_triton.rotate_quantize_rows_kernel.run
+
+        def _track_fused(*args, **kwargs):
+            launched.append("fused")
+            return orig_run(*args, **kwargs)
+
+        def _track_rot(*args, **kwargs):
+            launched.append("unfused_rot")
+            return orig_rot(*args, **kwargs)
+
+        int8_triton.rms_norm_rotate_quantize_rows_kernel.run = _track_fused  # type: ignore[method-assign]
+        int8_triton.rotate_quantize_rows_kernel.run = _track_rot  # type: ignore[method-assign]
+        try:
+            p_fused = prepare_input(
+                x_in,
+                w_q,
+                residual=res_in,
+                norm_weight=nw,
+                norm_eps=1e-6,
+                norm_weight_offset=0.25,
+                norm_gate=g_in,
+                norm_gate_type=gate_type,  # type: ignore[arg-type]
+                norm_out=norm_out,
+            )
+        finally:
+            int8_triton.rms_norm_rotate_quantize_rows_kernel.run = orig_run  # type: ignore[method-assign]
+            int8_triton.rotate_quantize_rows_kernel.run = orig_rot  # type: ignore[method-assign]
+
+        assert launched == ["fused"]
+        assert p_fused.scale is not None
+        assert p_ref.scale is not None
+        assert int((p_fused.data.int() - p_ref.data.int()).abs().max().item()) <= 1
+        torch.testing.assert_close(p_fused.scale, p_ref.scale, rtol=1e-4, atol=1e-4)
+        torch.testing.assert_close(res_in.view_as(res_ref), res_ref, rtol=0.0, atol=0.0)
+        torch.testing.assert_close(norm_out.view_as(norm_ref), norm_ref, rtol=1e-2, atol=1e-2)
+
+
+@pytest.mark.gpu
+@_int8_gpu
+def test_prepare_input_grouped_sub_group_size_compile_and_cudagraph_gpu() -> None:
+    device = torch.device("cuda", 0)
+    torch.manual_seed(978)
+    torch.compiler.reset()
+    w_32 = ConvRotInt8Tensor.from_hp(
+        torch.randn(64, 4096, device=device, dtype=torch.bfloat16) * 0.05, group_size=256
+    )
+    nw_bcast = torch.randn(1, 128, device=device, dtype=torch.bfloat16).expand(32, 128)
+
+    def _prep(inp: torch.Tensor, gate: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        p = prepare_input(inp, w_32, norm_weight=nw_bcast, norm_eps=1e-6, norm_gate=gate)
+        assert p.scale is not None
+        return p.data, p.scale
+
+    counter = CompileCounterWithBackend("inductor")
+    compiled = torch.compile(_prep, backend=counter, fullgraph=True, dynamic=True)
+    with torch.inference_mode():
+        for m in (2, 5):
+            xi = torch.randn(m, 32, 128, device=device, dtype=torch.bfloat16)
+            gi = torch.randn(m, 32, 128, device=device, dtype=torch.bfloat16)
+            qc, sc = compiled(xi, gi)
+            qe, se = _prep(xi, gi)
+            assert int((qc.int() - qe.int()).abs().max().item()) <= 1
+            torch.testing.assert_close(sc, se, rtol=1e-4, atol=1e-4)
+        assert counter.frame_count == 1
+
+        gx = torch.randn(1, 32, 128, device=device, dtype=torch.bfloat16)
+        gg = torch.randn(1, 32, 128, device=device, dtype=torch.bfloat16)
+        _ = _prep(gx, gg)
+        torch.cuda.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            gq, gs = _prep(gx, gg)
+        nx = torch.randn_like(gx)
+        ng = torch.randn_like(gg)
+        gx.copy_(nx)
+        gg.copy_(ng)
+        graph.replay()
+        torch.cuda.synchronize()
+        eq, es = _prep(nx, ng)
+        assert torch.equal(gq, eq)
+        torch.testing.assert_close(gs, es, rtol=0.0, atol=0.0)
+
+
+@pytest.mark.gpu
+@_int8_gpu
+def test_linear_projections_grouped_sub_group_size_trellis_two_launches_gpu() -> None:
+    from torch.profiler import ProfilerActivity, profile  # noqa: PLC0415
+
+    from piper_kernels.ops import rms_norm  # noqa: PLC0415
+    from piper_kernels.weights import ConvRotTrellisTensor  # noqa: PLC0415
+
+    device = torch.device("cuda", 0)
+    if torch.cuda.get_device_capability(device)[0] < 8:
+        pytest.skip("requires NVIDIA SM80+ GPU")
+    torch.manual_seed(979)
+
+    with torch.inference_mode():
+        # GDN out_proj decode shape: [1, 32, 128] -> [1, 2048] with broadcast per-head weight.
+        w_trellis = ConvRotTrellisTensor.from_hp(
+            torch.randn(2048, 4096, device=device, dtype=torch.bfloat16) * 0.02,
+            block_size=256,
+            group_size=256,
+            code_bits=4,
+        )
+        y = torch.randn(1, 32, 128, device=device, dtype=torch.bfloat16)
+        gate = torch.randn(1, 32, 128, device=device, dtype=torch.bfloat16)
+        nw = torch.randn(1, 128, device=device, dtype=torch.bfloat16).expand(32, 128)
+
+        ref_norm = rms_norm(y, nw, gate=gate, eps=1e-6).flatten(-2)
+        ref_out = linear_projections(ref_norm, [w_trellis])[0]
+
+        # Warm up compilation before profiling exact CUDA kernel launches.
+        _ = linear_projections(y, [w_trellis], norm_weight=nw, norm_eps=1e-6, norm_gate=gate)[0]
+        torch.cuda.synchronize()
+        with profile(activities=[ProfilerActivity.CUDA]) as prof:
+            fused_out = linear_projections(
+                y, [w_trellis], norm_weight=nw, norm_eps=1e-6, norm_gate=gate
+            )[0]
+            torch.cuda.synchronize()
+
+        cuda_kernels = [e.name for e in prof.events() if e.device_type.name == "CUDA"]
+        assert cuda_kernels == [
+            "rms_norm_rotate_quantize_rows_kernel",
+            "trellis_dp4a_w8a8_gemv_kernel",
+        ]
+        torch.testing.assert_close(fused_out, ref_out, rtol=5e-2, atol=5e-2)
