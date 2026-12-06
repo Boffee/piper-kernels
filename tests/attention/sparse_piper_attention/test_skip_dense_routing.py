@@ -111,10 +111,18 @@ def test_score_chunk_selection_bounds_workspace_and_aligns_tiles():
     assert _routing._select_score_chunk_blocks(q, k_long, k_empty, _MEAN_ROUTING) == 64
     assert _routing._select_score_chunk_blocks(q, k_long, k_long, _MINMAX_ROUTING) == 32
 
-    # Extreme budget clamps cleanly to >= 1 block.
+    # Extreme budget clamps cleanly to >= 1 block, and empty batches avoid division by zero.
     assert (
         _routing._select_score_chunk_blocks(
             q, k_long, k_long, _MINMAX_ROUTING, workspace_bytes=1024
         )
         == 1
+    )
+    q_empty_batch = torch.empty((0, 1, 2, 4), device="meta", dtype=torch.float32)
+    k_empty_batch = torch.empty((0, 1, 2, 4), device="meta", dtype=torch.float32)
+    assert (
+        _routing._select_score_chunk_blocks(
+            q_empty_batch, k_empty_batch, k_empty_batch[:, :, :0], _MEAN_ROUTING
+        )
+        == 2
     )

@@ -592,6 +592,8 @@ def _select_score_chunk_blocks(
     if include_probabilities:
         live_matrices += 1
     bytes_per_query_block = batch * heads * key_blocks * 4 * live_matrices
+    if bytes_per_query_block <= 0:
+        return max(1, query_blocks)
     raw_blocks = max(1, workspace_bytes // bytes_per_query_block)
     if raw_blocks >= query_blocks:
         return query_blocks
