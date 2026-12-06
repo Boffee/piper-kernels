@@ -10,8 +10,8 @@ against the format's exact fixed-point INT8 decode ``q = (n * m_b + 128) >> 8``
    ``m · s_c0`` (INT8 error plus trellis error at snapped ``m_b in [1, 63]``) to
    fix the row scale ``p2`` and initial uint8 ``block_scales`` code.
 2. **Coarse cost check:** one cost-only ``FP16x2`` Viterbi pass (``COST_ONLY``,
-   no backpointers or traceback) at ``L_coarse`` (12 for ``k <= 10``, 14 for
-   ``k in {11, 12}``) over the 5 nearest ``m_b`` codes (``radius=2``) picks each
+   no backpointers or traceback) at ``L_coarse`` (10 for ``k <= 9``, 12 for
+   ``k >= 10``) over the 5 nearest ``m_b`` codes (``radius=2``) picks each
    block's winning ``m_b`` against actual V=2 trellis dynamics.
 3. **Final L=18 pass & ``m_b`` refit:** QTIP Algorithm 4's wrap overlap over
    ``2 · span`` V=2 steps around the boundary, one constrained 18-bit ``FP16x2``
@@ -355,8 +355,8 @@ def _search_and_refit_blocks(
     )
     w_rev_h = w_norm_h.flip(1).contiguous()
 
-    # 2. Cost-only coarse block-scale refinement (L_coarse in {12, 14} so >= 2 overlap bits).
-    coarse_bits = 12 if step_bits <= 10 else 14
+    # 2. Cost-only coarse block-scale refinement (L_coarse = 10 for k <= 9, 12 for k >= 10).
+    coarse_bits = 10 if step_bits <= 9 else 12
     cand_codes = _compute_scale_window(block_codes, _SCALE_SEARCH_RADIUS)
     num_cands = cand_codes.shape[1]
     costs_coarse = run_viterbi(

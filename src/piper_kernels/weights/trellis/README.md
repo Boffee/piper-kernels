@@ -136,12 +136,13 @@ unrounded FP32 weight path).
 - **NVIDIA SM8x & SM12x (`sm80`–`sm89`, `sm120`–`sm121`) — Verified live on RTX 5090 (`sm120`) and offline on `sm80`/`sm86`/`sm89`/`sm121`:**
   - *Persistent FP16×2 V=2 L=18 Viterbi encoder* ([`_nvidia/gluon_forward.py`](_nvidia/gluon_forward.py)):
     unified state-major `[2, CAP, PAIRS]` ping-pong kernel with vectorized `u32`/`v2.u32`/`v4.u32`
-    state loads/stores, `i`-outer / `p`-inner decode amortization (`1`, `2`, `4`, or `12` pairs/CTA
-    selected by batch size), 8-op `dp4a`/`prmt` Fix8+Rnd decode PTX, deterministic tie-breaking
-    fused `fma` argmin and cost-only PTX, and tight `uint8`/`uint16`/`uint32` backpointers —
-    running in SMEM whenever `2 * CAP * PAIRS * 4 <= 96 KiB` (covering `L = 18, k >= 8`,
-    small/medium `k ∈ {5, 6, 7}`, and coarse `L ∈ {12, 14}`) or zero-SMEM persistent L2
-    otherwise, with zero-sync GPU `m_b` bucket packing.
+    state loads/stores, `i`-outer / `p`-inner decode amortization (`1`, `2`, `4`, `8`, or `12`
+    pairs/CTA selected by batch size), 8-op `dp4a`/`prmt` Fix8+Rnd decode PTX, bit-exact 2-level
+    chunked argmin on SMEM `k >= 9`, 2-state `j` tiling + load-before-decode on L2 `k ∈ {4, 5}`,
+    deterministic tie-breaking fused `fma` argmin and cost-only PTX, and tight
+    `uint8`/`uint16`/`uint32` backpointers — running in SMEM whenever `2 * CAP * PAIRS * 4 <= 96 KiB`
+    (covering `L = 18, k >= 8`, small/medium `k ∈ {5, 6, 7}`, and coarse `L ∈ {10, 12}`) or
+    zero-SMEM persistent L2 otherwise, with zero-sync GPU `m_b` bucket packing.
   - *Zero-SMEM Gluon `shfl.sync` + `dp4a.s32.s32` W8A8 GEMV*
     ([`_nvidia/gemv_w8a8.py`](_nvidia/gemv_w8a8.py),
     [`ops/_linear/convrot/trellis/_nvidia/gemv_w8a8.py`](../../ops/_linear/convrot/trellis/_nvidia/gemv_w8a8.py),
@@ -201,8 +202,8 @@ packs guard-free circular little-endian 18-bit bitstreams, and minimizes squared
 against exact Fix8+Rnd INT8 weights in the rotated basis:
 1. Stage 1 analytically estimates per-block scales from a Bennett 4-byte-sum + tail-clipping
    proxy and selects each row's scale across 29 multipliers (snapping `m_b ∈ [1..63]`).
-2. Stage 2 runs a cost-only coarse Viterbi check (`L = 14` for `k <= 10`, `L = 16` for
-   `k ∈ {11, 12}`) over the 5 nearest `m_b` codes (`radius = 2`).
+2. Stage 2 runs a cost-only coarse Viterbi check (`L = 10` for `k <= 9`, `L = 12` for
+   `k >= 10`) over the 5 nearest `m_b` codes (`radius = 2`).
 3. Stage 3 runs one tail-biting `L = 18` Viterbi pass (QTIP Algorithm 4 overlap) and
    refits each block's `m_b` across 17 nearby integer codes (`radius = 8`).
 

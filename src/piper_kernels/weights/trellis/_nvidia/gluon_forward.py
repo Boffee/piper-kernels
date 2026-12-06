@@ -10,18 +10,20 @@ scaling ``q_i = (n_i * m_b + 128) >> 8`` into native ``half2`` values and evalua
 
 Two unified ping-pong regimes cover the full constant-stride ``k in [4..12]`` (2-6 bpw)
 range using state-major ``[2, CAP, PAIRS]`` storage for 128-bit vectorized loads and stores
-and an ``i``-outer / ``p``-inner loop that amortizes each state decode across 8 or 24 rows
-(``PAIRS in {4, 12}``, chosen by batch size to avoid wave-tail stalls on small batches):
+and an ``i``-outer / ``p``-inner loop that amortizes each state decode across 2 to 24 rows
+(``PAIRS in {1, 2, 4, 8, 12}``, chosen by batch size to avoid wave-tail stalls):
 
 - **SMEM ping-pong** (``L - k <= 10``, i.e. ``CAP <= 1024``: ``L == 18, k >= 8`` and coarse
-  ``L in {12, 14}``): two alternating ``[CAP, PAIRS]`` SMEM buffers fit inside ``96 KiB``
-  with ``PAIRS <= 12`` (24 rows/CTA) and ``PARTS = 1`` wherever ``CAP >= 64`` so
-  ``ld.shared.v4.u32`` broadcasts uniformly across warps.
+  ``L in {10, 12, 14}``): two alternating ``[CAP, PAIRS]`` SMEM buffers fit inside ``96 KiB``
+  with ``PAIRS <= 12`` (24 rows/CTA), hoisted ``prevs`` reloads when ``SHIFT > 0``, and
+  bit-exact 2-level chunked argmin on ``L == 18, k >= 9`` (5-op ``MIN_ONLY`` over chunks +
+  winning-chunk 2-state argmin recovery).
 - **Persistent L2 ping-pong** (``L - k >= 11``, i.e. ``CAP >= 2048``:
   ``L == 18, k in {4, 5, 6, 7}``): one persistent CTA per SM loops over row batches using a
   contiguous L2-resident ``[GRID, 2, CAP, PAIRS]`` workspace (``<= 85 MiB`` on SM120's
-  96 MiB L2) with ``0 KiB`` ping-pong SMEM so the full per-SM L1 cache backs
-  ``ld.global.ca.v4.u32`` state reads.
+  96 MiB L2) with ``0 KiB`` ping-pong SMEM, load-before-decode L2 latency hiding,
+  ``maxnreg=128`` on 512-thread CTAs, and 2-state ``j`` tiling on ``k in {4, 5}`` so one
+  L1/L2 ``prevs`` load feeds two adjacent output states sharing ``j >> k``.
 """
 
 # Kernel constexprs are short upper-case names (L = state_bits, K = step_bits). Gluon's
@@ -97,27 +99,26 @@ def _geometry(L: int, K: int) -> tuple[int, int]:
     if cap_bits >= 14:
         return (512, 4)
     if cap_bits == 13:
-        return (1024, 4)
+        return (512, 8)
     if cap_bits >= 11:
         return (512, 12)
     if cap_bits >= 8:
         return (256, 12)
-    if cap_bits == 7:
+    if cap_bits == 7 or (cap_bits == 6 and K >= 10):
         return (128, 12)
-    return (64, 12)
+    return (32 if cap_bits == 0 else 64, 12)
 
 
 def _threads_for_schedule(L: int, K: int, pairs: int) -> int:
     """Zero-spill CTA thread count for ``(L, K, pairs)``.
 
-    For ``L == 18`` and ``pairs in {1, 2, 4}``, 1024 threads per CTA (except ``K=4, PAIRS=4``
-    which keeps 512) pins occupancy to 1 CTA/SM: faster solo on ``K >= 7`` and prevents
-    GigaThread from piling multiple small-SMEM CTAs onto a subset of SMs during multi-stream
-    multi-rate encoding.
+    For ``L == 18`` and ``pairs in {1, 2, 4}``, 512 threads on ``PAIRS=4`` for L2 ``K in {4, 5}``
+    and 2-level SMEM ``K >= 9`` avoids 64-reg spills; remaining small/medium tiers use 1024
+    threads (1 CTA/SM) to avoid multi-CTA SM pile-up during concurrent multi-rate encoding.
     """
-    if L != 18 or pairs == 12:
+    if L != 18 or pairs >= 8:
         return _geometry(L, K)[0]
-    if K == 4 and pairs == 4:
+    if pairs == 4 and (K <= 5 or K >= 9):
         return 512
     return 1024
 
@@ -142,13 +143,7 @@ def _select_schedule(
             # K=6 PAIRS=2 stays in SMEM (1024t) and beats PAIRS=4 L2 up to ~2 waves of PAIRS=12.
             pairs = 2
         else:
-            if step_bits == 12:
-                # K=12 PAIRS=12 runs 64t vs 1024t at PAIRS=4, so PAIRS=4 wins up to ~8 waves.
-                min_waves = 8
-            elif step_bits == 6:
-                min_waves = 2
-            else:
-                min_waves = 3
+            min_waves = 2 if step_bits in (5, 6) else 3
             if max_pairs > 4 and num_rows >= 2 * max_pairs * min_waves * num_sms:
                 pairs = max_pairs
             else:
@@ -160,6 +155,33 @@ def _select_schedule(
         pairs = 4 if num_rows < 2 * max_pairs * min_waves * num_sms else max_pairs
     threads = _threads_for_schedule(state_bits, step_bits, pairs)
     return threads, pairs, _use_l2(state_bits, step_bits, pairs)
+
+
+@gluon.constexpr_function
+def _smem_2level_chunk(L: int, K: int, pairs: int, min_only: bool) -> int:
+    """Chunk size for bit-exact 2-level SMEM argmin (0 = direct 1-level update)."""
+    if min_only or L != 18 or K < 9:
+        return 0
+    if K == 9:
+        return 4
+    if K == 10:
+        return 8
+    return 16 if pairs >= 8 else 8
+
+
+@gluon.constexpr_function
+def _prev_reload_period(shift: int, chunk: int) -> int:
+    """Consecutive ``i`` steps within ``chunk`` sharing one SMEM ``prevs`` load."""
+    if shift <= 0:
+        return 1
+    period = 1 << shift
+    return chunk if period >= chunk else period
+
+
+@gluon.constexpr_function
+def _l2_states_per_thread(L: int, K: int, threads: int) -> int:
+    """Adjacent output states tiled per thread sharing one L1/L2 ``prevs`` load."""
+    return 2 if (L == 18 and threads == 512 and K in (4, 5)) else 1
 
 
 @gluon.constexpr_function
@@ -219,81 +241,78 @@ def _decode_v2_h2_asm() -> str:
 
 
 @gluon.constexpr_function
-def _h2_v2_min_fma_step_asm() -> str:
-    """5-op ``min(best, fma(d1, d1, fma(d0, d0, prev)))`` shared by cost-only and warmup."""
+def _decode_v2_two_h2_asm() -> str:
+    """Decode two independent states (``$2`` lo half, ``$3`` hi half) into packed ``half2``."""
     return (
-        "{ .reg .b32 d0, d1, t; "
-        "sub.f16x2 d0, $1, $3; "
-        "sub.f16x2 d1, $2, $4; "
-        "fma.rn.f16x2 t, d0, d0, $5; "
-        "fma.rn.f16x2 t, d1, d1, t; "
-        "min.f16x2 $0, $6, t; }"
+        "{ .reg .u32 h0l, h1l, h0h, h1h, u0l, u1l, u0h, u1h; .reg .b32 t0, t1, r0, r1, neg36; "
+        "mov.b32 neg36, 0xD080D080; "
+        "mul.lo.u32 h0l, $2, 0x009e3779; "
+        "mul.lo.u32 h1l, $2, 0x00da9423; "
+        "mul.lo.u32 h0h, $3, 0x009e3779; "
+        "mul.lo.u32 h1h, $3, 0x00da9423; "
+        "dp4a.s32.s32 u0l, $4, h0l, 32896; "
+        "dp4a.s32.s32 u1l, $4, h1l, 32896; "
+        "dp4a.s32.s32 u0h, $4, h0h, 32896; "
+        "dp4a.s32.s32 u1h, $4, h1h, 32896; "
+        "prmt.b32 t0, u0l, u0h, 0x0501; "
+        "prmt.b32 t1, u1l, u1h, 0x0501; "
+        "lop3.b32 r0, t0, 0x00FF00FF, 0x50005000, 0xEA; "
+        "lop3.b32 r1, t1, 0x00FF00FF, 0x50005000, 0xEA; "
+        "add.rn.f16x2 $0, r0, neg36; "
+        "add.rn.f16x2 $1, r1, neg36; }"
     )
 
 
 @gluon.constexpr_function
-def _h2_v2_min_fma_first_asm() -> str:
-    """4-op ``fma(d1, d1, fma(d0, d0, prev))`` for candidate 0."""
+def _h2_v2_asm(mode: str, const_c: int = 0) -> str:
+    """Build V=2 ``(w0-q0)^2 + (w1-q1)^2 + prev`` PTX for ``first``/``min``/``const``/``dyn``."""
+    o = 1 if mode in ("first", "min") else 2
+    head = (
+        f"sub.f16x2 d0, ${o}, ${o + 2}; "
+        f"sub.f16x2 d1, ${o + 1}, ${o + 3}; "
+        f"fma.rn.f16x2 t, d0, d0, ${o + 4}; "
+    )
+    if mode == "first":
+        return f"{{ .reg .b32 d0, d1, t; {head}fma.rn.f16x2 $0, d1, d1, t; }}"
+    if mode == "min":
+        return f"{{ .reg .b32 d0, d1, t; {head}fma.rn.f16x2 t, d1, d1, t; min.f16x2 $0, $6, t; }}"
+    cand = str((const_c << 16) | const_c) if mode == "const" else "$9"
     return (
-        "{ .reg .b32 d0, d1, t; "
-        "sub.f16x2 d0, $1, $3; "
-        "sub.f16x2 d1, $2, $4; "
-        "fma.rn.f16x2 t, d0, d0, $5; "
-        "fma.rn.f16x2 $0, d1, d1, t; }"
+        f"{{ .reg .b32 d0, d1, t, p; {head}fma.rn.f16x2 t, d1, d1, t; "
+        f"set.lt.u32.f16x2 p, t, $7; min.f16x2 $0, $7, t; lop3.b32 $1, p, {cand}, $8, 0xCA; }}"
     )
 
 
 @gluon.constexpr_function
-def _h2_v2_argmin_const_asm(c: int) -> str:
-    """Fused V=2 argmin update (``fma(d1, d1, fma(d0, d0, prev))``) for constant index ``c``."""
-    cc = (c << 16) | c
-    return (
-        "{ .reg .b32 d0, d1, t, p; "
-        "sub.f16x2 d0, $2, $4; "
-        "sub.f16x2 d1, $3, $5; "
-        "fma.rn.f16x2 t, d0, d0, $6; "
-        "fma.rn.f16x2 t, d1, d1, t; "
-        "set.lt.u32.f16x2 p, t, $7; "
-        "min.f16x2 $0, $7, t; "
-        f"lop3.b32 $1, p, {cc}, $8, 0xCA; }}"
-    )
-
-
-@gluon.constexpr_function
-def _h2_v2_argmin_dyn_asm() -> str:
-    """Fused V=2 argmin update (``fma(d1, d1, fma(d0, d0, prev))``) for runtime ``cand_a``."""
-    return (
-        "{ .reg .b32 d0, d1, t, p; "
-        "sub.f16x2 d0, $2, $4; "
-        "sub.f16x2 d1, $3, $5; "
-        "fma.rn.f16x2 t, d0, d0, $6; "
-        "fma.rn.f16x2 t, d1, d1, t; "
-        "set.lt.u32.f16x2 p, t, $7; "
-        "min.f16x2 $0, $7, t; "
-        "lop3.b32 $1, p, $9, $8, 0xCA; }"
-    )
-
-
-@gluon.constexpr_function
-def _merge_shfl_asm(mask_val: int) -> str:
-    """Butterfly min+argmin with deterministic smallest-index tie-breaking (indices <= 16383).
+def _tiebreak_merge_asm(mask_val: int = 0) -> str:
+    """Deterministic smallest-index FP16x2 min+argmin merge (indices <= 16383).
 
     Adding ``0x0400`` to each packed uint16 index maps ``[0, 16383]`` monotonically into normal
-    positive FP16 ``[0x0400, 0x43FF]`` with zero carry between halves, enabling 2-way tie-break
-    comparison via ``set.lt.u32.f16x2`` so all ``PARTS`` schedules match sequential ``PARTS == 1``.
+    positive FP16 ``[0x0400, 0x43FF]`` with zero inter-half carry, enabling 2-way tie-break
+    comparison via ``set.lt.u32.f16x2``. When ``mask_val > 0``, fetches the peer lane via
+    ``shfl.sync.bfly.b32`` so all ``PARTS`` schedules match sequential ``PARTS == 1``.
     """
+    if mask_val > 0:
+        decl = ".reg .b32 ob, oa, "
+        fetch = (
+            f"shfl.sync.bfly.b32 ob, $2, {mask_val}, 31, 0xffffffff; "
+            f"shfl.sync.bfly.b32 oa, $3, {mask_val}, 31, 0xffffffff; "
+        )
+        b0, a0, b1, a1 = "$2", "$3", "ob", "oa"
+    else:
+        decl = ".reg .b32 "
+        fetch = ""
+        b0, a0, b1, a1 = "$2", "$4", "$3", "$5"
     return (
-        "{ .reg .b32 ob, oa, p_lt, p_eq, fa, foa, p_a, p; "
-        f"shfl.sync.bfly.b32 ob, $2, {mask_val}, 31, 0xffffffff; "
-        f"shfl.sync.bfly.b32 oa, $3, {mask_val}, 31, 0xffffffff; "
-        "set.lt.u32.f16x2 p_lt, ob, $2; "
-        "set.eq.u32.f16x2 p_eq, ob, $2; "
-        "add.u32 fa, $3, 0x04000400; "
-        "add.u32 foa, oa, 0x04000400; "
-        "set.lt.u32.f16x2 p_a, foa, fa; "
-        "lop3.b32 p, p_lt, p_eq, p_a, 0xF8; "
-        "min.f16x2 $0, $2, ob; "
-        "lop3.b32 $1, p, oa, $3, 0xCA; }"
+        f"{{ {decl}p_lt, p_eq, fa0, fa1, p_a, p; {fetch}"
+        f"set.lt.u32.f16x2 p_lt, {b1}, {b0}; "
+        f"set.eq.u32.f16x2 p_eq, {b1}, {b0}; "
+        f"add.u32 fa0, {a0}, 0x04000400; "
+        f"add.u32 fa1, {a1}, 0x04000400; "
+        f"set.lt.u32.f16x2 p_a, fa1, fa0; "
+        f"lop3.b32 p, p_lt, p_eq, p_a, 0xF8; "
+        f"min.f16x2 $0, {b0}, {b1}; "
+        f"lop3.b32 $1, p, {a1}, {a0}, 0xCA; }}"
     )
 
 
@@ -344,18 +363,9 @@ def _st_vec_asm(n: int, offset: int, shared: bool, predicated: bool) -> str:
     return f"{{ .reg .pred p; setp.ne.b32 p, ${n + 1}, 0; @p {inst} }}" if predicated else inst
 
 
-@gluon.jit
-def _st_shared_u32_if(addr, val, keep, offset: gl.constexpr):
-    gl.inline_asm(
-        _st_vec_asm(1, offset, True, True), ("r", "r", "r"), [addr, val, keep], (), is_pure=False
-    )
-
-
-@gluon.jit
-def _ldg_u32_ca(ptr):
-    return gl.inline_asm_elementwise(
-        "ld.global.ca.u32 $0, [$1];", "=r,l", [ptr], dtype=gl.uint32, is_pure=False, pack=1
-    )
+@gluon.constexpr_function
+def _st_vec_cons(n: int, shared: bool, predicated: bool) -> tuple[str, ...]:
+    return ("r" if shared else "l",) + ("r",) * (n + (1 if predicated else 0))
 
 
 @gluon.jit
@@ -387,41 +397,22 @@ def _store_u32_vec(
     SHARED: gl.constexpr, keep, PREDICATED: gl.constexpr,
 ):  # fmt: skip
     asm: gl.constexpr = _st_vec_asm(N, offset, SHARED, PREDICATED)
-    ptr_c: gl.constexpr = "r" if SHARED else "l"
+    cons: gl.constexpr = _st_vec_cons(N, SHARED, PREDICATED)
     if N == 1:
-        if PREDICATED:
-            gl.inline_asm(asm, (ptr_c, "r", "r"), [addr, vals[start], keep], (), is_pure=False)
-        else:
-            gl.inline_asm(asm, (ptr_c, "r"), [addr, vals[start]], (), is_pure=False)
+        args = [addr, vals[start], keep] if PREDICATED else [addr, vals[start]]
     elif N == 2:
-        if PREDICATED:
-            gl.inline_asm(
-                asm,
-                (ptr_c, "r", "r", "r"),
-                [addr, vals[start], vals[start + 1], keep],
-                (),
-                is_pure=False,
-            )
-        else:
-            gl.inline_asm(
-                asm, (ptr_c, "r", "r"), [addr, vals[start], vals[start + 1]], (), is_pure=False
-            )
-    elif PREDICATED:
-        gl.inline_asm(
-            asm,
-            (ptr_c, "r", "r", "r", "r", "r"),
-            [addr, vals[start], vals[start + 1], vals[start + 2], vals[start + 3], keep],
-            (),
-            is_pure=False,
+        args = (
+            [addr, vals[start], vals[start + 1], keep]
+            if PREDICATED
+            else [addr, vals[start], vals[start + 1]]
         )
     else:
-        gl.inline_asm(
-            asm,
-            (ptr_c, "r", "r", "r", "r"),
-            [addr, vals[start], vals[start + 1], vals[start + 2], vals[start + 3]],
-            (),
-            is_pure=False,
+        args = (
+            [addr, vals[start], vals[start + 1], vals[start + 2], vals[start + 3], keep]
+            if PREDICATED
+            else [addr, vals[start], vals[start + 1], vals[start + 2], vals[start + 3]]
         )
+    gl.inline_asm(asm, cons, args, (), is_pure=False)
 
 
 @gluon.jit
@@ -488,6 +479,34 @@ def _decode_v2_h2(state, mb_x4):
 
 
 @gluon.jit
+def _decode_v2_two_h2(s_lo, s_hi, mb_x4):
+    return gl.inline_asm_elementwise(
+        _decode_v2_two_h2_asm(),
+        "=r,=r,r,r,r",
+        [s_lo, s_hi, mb_x4],
+        dtype=(gl.uint32, gl.uint32),
+        is_pure=True,
+        pack=1,
+    )
+
+
+@gluon.jit
+def _merge_chunk_min(best, cb, win_a, a_base_h2):
+    """3-op per-chunk strict-``<`` winner update preserving smallest-index tie-breaking."""
+    return gl.inline_asm_elementwise(
+        "{ .reg .b32 p; "
+        "set.lt.u32.f16x2 p, $3, $2; "
+        "min.f16x2 $0, $2, $3; "
+        "lop3.b32 $1, p, $5, $4, 0xCA; }",
+        "=r,=r,r,r,r,r",
+        [best, cb, win_a, a_base_h2],
+        dtype=(gl.uint32, gl.uint32),
+        is_pure=True,
+        pack=1,
+    )
+
+
+@gluon.jit
 def _pack_bp(arg, BP_BYTES: gl.constexpr):
     if BP_BYTES == 1:
         return ((arg & 0xF) | ((arg >> 12) & 0xF0)).to(gl.uint8)
@@ -498,35 +517,66 @@ def _pack_bp(arg, BP_BYTES: gl.constexpr):
 
 
 @gluon.jit
-def _update_pairs_h2(
+def _v2_update_one(
+    w0, w1, q0, q1, prev, best, arg, cand_a_h2, zero_u32,
+    MIN_ONLY: gl.constexpr, CONST_I: gl.constexpr,
+):  # fmt: skip
+    """Single-pair V=2 FMA update: ``CONST_I == 0`` first, ``> 0`` const argmin, ``< 0`` dyn."""
+    if CONST_I == 0:
+        b = gl.inline_asm_elementwise(
+            _h2_v2_asm("first"),
+            "=r,r,r,r,r,r",
+            [w0, w1, q0, q1, prev],
+            dtype=gl.uint32,
+            is_pure=True,
+            pack=1,
+        )
+        return b, zero_u32
+    elif MIN_ONLY:
+        b = gl.inline_asm_elementwise(
+            _h2_v2_asm("min"),
+            "=r,r,r,r,r,r,r",
+            [w0, w1, q0, q1, prev, best],
+            dtype=gl.uint32,
+            is_pure=True,
+            pack=1,
+        )
+        return b, zero_u32
+    elif CONST_I > 0:
+        return gl.inline_asm_elementwise(
+            _h2_v2_asm("const", CONST_I),
+            "=r,=r,r,r,r,r,r,r,r",
+            [w0, w1, q0, q1, prev, best, arg],
+            dtype=(gl.uint32, gl.uint32),
+            is_pure=True,
+            pack=1,
+        )
+    else:
+        return gl.inline_asm_elementwise(
+            _h2_v2_asm("dyn"),
+            "=r,=r,r,r,r,r,r,r,r,r",
+            [w0, w1, q0, q1, prev, best, arg, cand_a_h2],
+            dtype=(gl.uint32, gl.uint32),
+            is_pure=True,
+            pack=1,
+        )
+
+
+@gluon.jit
+def _update_v2_pairs(
     w0p, w1p, q0, q1, prevs, bests, args, cand_a_h2, zero_u32,
-    PAIRS: gl.constexpr, MIN_ONLY: gl.constexpr,
+    OFFSET: gl.constexpr, PAIRS: gl.constexpr, MIN_ONLY: gl.constexpr, CONST_I: gl.constexpr,
 ):  # fmt: skip
     new_bests = ()
     new_args = ()
     for p in gl.static_range(PAIRS):
-        if MIN_ONLY:
-            bp_cur = gl.inline_asm_elementwise(
-                _h2_v2_min_fma_step_asm(),
-                "=r,r,r,r,r,r,r",
-                [w0p[p], w1p[p], q0, q1, prevs[p], bests[p]],
-                dtype=gl.uint32,
-                is_pure=True,
-                pack=1,
-            )
-            new_bests = new_bests + (bp_cur,)
-            new_args = new_args + (zero_u32,)
-        else:
-            bp_cur, ap_cur = gl.inline_asm_elementwise(
-                _h2_v2_argmin_dyn_asm(),
-                "=r,=r,r,r,r,r,r,r,r,r",
-                [w0p[p], w1p[p], q0, q1, prevs[p], bests[p], args[p], cand_a_h2],
-                dtype=(gl.uint32, gl.uint32),
-                is_pure=True,
-                pack=1,
-            )
-            new_bests = new_bests + (bp_cur,)
-            new_args = new_args + (ap_cur,)
+        b_in = zero_u32 if CONST_I == 0 else bests[OFFSET + p]
+        a_in = zero_u32 if (CONST_I == 0 or MIN_ONLY) else args[OFFSET + p]
+        bp_cur, ap_cur = _v2_update_one(
+            w0p[p], w1p[p], q0, q1, prevs[p], b_in, a_in, cand_a_h2, zero_u32, MIN_ONLY, CONST_I
+        )
+        new_bests = new_bests + (bp_cur,)
+        new_args = new_args + (ap_cur,)
     return new_bests, new_args
 
 
@@ -546,7 +596,7 @@ def _reduce_parts_bfly(best, arg, PARTS: gl.constexpr, MIN_ONLY: gl.constexpr):
         return best, arg
     for sh in gl.static_range(_bit_length_minus_1(PARTS)):
         best, arg = gl.inline_asm_elementwise(
-            _merge_shfl_asm(1 << sh),
+            _tiebreak_merge_asm(1 << sh),
             "=r,=r,r,r",
             [best, arg],
             dtype=(gl.uint32, gl.uint32),
@@ -564,15 +614,7 @@ def _merge_h2_candidates(b0, b1, a0, a1, COST_ONLY: gl.constexpr):
         )
         return best, a0
     return gl.inline_asm_elementwise(
-        "{ .reg .b32 m_lt, m_eq, fa0, fa1, m_a, m; "
-        "set.lt.u32.f16x2 m_lt, $3, $2; "
-        "set.eq.u32.f16x2 m_eq, $3, $2; "
-        "add.u32 fa0, $4, 0x04000400; "
-        "add.u32 fa1, $5, 0x04000400; "
-        "set.lt.u32.f16x2 m_a, fa1, fa0; "
-        "lop3.b32 m, m_lt, m_eq, m_a, 0xF8; "
-        "min.f16x2 $0, $2, $3; "
-        "lop3.b32 $1, m, $5, $4, 0xCA; }",
+        _tiebreak_merge_asm(0),
         "=r,=r,r,r,r,r",
         [b0, b1, a0, a1],
         dtype=(gl.uint32, gl.uint32),
@@ -582,23 +624,68 @@ def _merge_h2_candidates(b0, b1, a0, a1, COST_ONLY: gl.constexpr):
 
 
 @gluon.jit
+def _smem_prev_idx(a, j, SHIFT: gl.constexpr, OUT_BITS: gl.constexpr, K: gl.constexpr):
+    if SHIFT >= 1:
+        return (a >> SHIFT).to(gl.int32)
+    return (a.to(gl.int32) << (OUT_BITS - K)) | (j >> K)
+
+
+@gluon.jit
+def _refine_smem_chunk(
+    in_lo_addr, in_hi_addr, j, j_u32, w0, w1, win_a_p, mb_x4, zero_u32,
+    P_IDX: gl.constexpr, LOW_P: gl.constexpr, HIGH_P: gl.constexpr,
+    SHIFT: gl.constexpr, OUT_BITS: gl.constexpr, K: gl.constexpr,
+    CHUNK: gl.constexpr, RELOAD_P: gl.constexpr,
+):  # fmt: skip
+    """Pass 2 of 2-level SMEM argmin: recover exact winning offset inside ``win_a_p``'s chunk."""
+    lo_base = win_a_p & 0xFFFF
+    hi_base = win_a_p >> 16
+    s_lo0 = (lo_base << OUT_BITS) | j_u32
+    s_hi0 = (hi_base << OUT_BITS) | j_u32
+    p_base_addr = (in_lo_addr + P_IDX * 4) if P_IDX < LOW_P else (in_hi_addr + (P_IDX - LOW_P) * 4)
+    p_stride = (LOW_P if P_IDX < LOW_P else HIGH_P) * 4
+    b_loc = zero_u32
+    a_loc = zero_u32
+    for grp in gl.static_range(CHUNK // RELOAD_P):
+        idx_l = _smem_prev_idx(lo_base + (grp * RELOAD_P), j, SHIFT, OUT_BITS, K)
+        idx_h = _smem_prev_idx(hi_base + (grp * RELOAD_P), j, SHIFT, OUT_BITS, K)
+        pl = _load_u32_vec(p_base_addr + idx_l * p_stride, 1, 0, True)[0]
+        ph = _load_u32_vec(p_base_addr + idx_h * p_stride, 1, 0, True)[0]
+        pv = (pl & 0xFFFF) | (ph & 0xFFFF0000)
+        for sub in gl.static_range(RELOAD_P):
+            q0, q1 = _decode_v2_two_h2(
+                s_lo0 + ((grp * RELOAD_P + sub) << OUT_BITS),
+                s_hi0 + ((grp * RELOAD_P + sub) << OUT_BITS),
+                mb_x4,
+            )
+            b_loc, a_loc = _v2_update_one(
+                w0, w1, q0, q1, pv, b_loc, a_loc, zero_u32, zero_u32, False, grp * RELOAD_P + sub
+            )
+    return win_a_p + a_loc
+
+
+@gluon.jit
 def _step_pingpong_smem(
-    t, low_addr, high_addr, pair_idx, mb_x4, w0_pair_ptr, w1_pair_ptr,
+    t, low_addr, high_addr, cta, mb_x4, w0_pair_ptr, w1_pair_ptr,
     bp_pair_ptr, num_pairs, write_bp_from,
     L: gl.constexpr, CAP: gl.constexpr, THREADS: gl.constexpr, PAIRS: gl.constexpr, K: gl.constexpr,
     MIN_ONLY: gl.constexpr, BP_BYTES: gl.constexpr,
 ):  # fmt: skip
-    """SMEM ping-pong step in ``[2, CAP, PAIRS]`` layout with ``i``-outer vectorized loads."""
+    """SMEM ping-pong step in ``[2, CAP, PAIRS]`` layout with hoisted loads and 2-level argmin."""
     gl.static_assert((L & 1) == 0)
     OUT_BITS: gl.constexpr = L - K
     PARTS: gl.constexpr = _pingpong_parts(THREADS, OUT_BITS)
+    gl.static_assert(PARTS <= 32)
     PART_BITS: gl.constexpr = _bit_length_minus_1(PARTS)
     NUM_GROUPS: gl.constexpr = THREADS // PARTS
     OUTPUTS: gl.constexpr = (1 << OUT_BITS) // NUM_GROUPS
-    CHUNK: gl.constexpr = 8
+    TWO_LEVEL: gl.constexpr = _smem_2level_chunk(L, K, PAIRS, MIN_ONLY)
+    CHUNK: gl.constexpr = TWO_LEVEL if TWO_LEVEL > 0 else 8
     A_STRIDE: gl.constexpr = PARTS * CHUNK
+    gl.static_assert((1 << K) >= A_STRIDE)
     A_ITERS: gl.constexpr = (1 << K) // A_STRIDE
     SHIFT: gl.constexpr = K - OUT_BITS
+    RELOAD_P: gl.constexpr = _prev_reload_period(SHIFT, CHUNK)
     LOW_P: gl.constexpr = _low_pairs(PAIRS)
     HIGH_P: gl.constexpr = PAIRS - LOW_P
     TL: gl.constexpr = _thread_layout(THREADS)
@@ -618,13 +705,14 @@ def _step_pingpong_smem(
     w0p = ()
     w1p = ()
     bp_base = ()
+    cta_pair0 = cta * PAIRS
     bp_t = t - write_bp_from
     for p in gl.static_range(PAIRS):
-        w_off = t * num_pairs + pair_idx[p]
+        w_off = t * num_pairs + cta_pair0 + p
         w0p = w0p + (gl.load(w0_pair_ptr + w_off),)
         w1p = w1p + (gl.load(w1_pair_ptr + w_off),)
         if not MIN_ONLY:
-            pair_off = (bp_t * num_pairs + pair_idx[p]).to(gl.int64) * CAP
+            pair_off = (bp_t * num_pairs + cta_pair0 + p).to(gl.int64) * CAP
             bp_base = bp_base + (bp_pair_ptr + pair_off,)
 
     inf_h2 = gl.full([THREADS], 0x7C007C00, gl.uint32, TL)
@@ -632,6 +720,7 @@ def _step_pingpong_smem(
 
     for e in range(OUTPUTS):
         j = e * NUM_GROUPS + idx
+        j_u32 = j.to(gl.uint32)
         bests = ()
         args = ()
         for _ in gl.static_range(PAIRS):
@@ -640,33 +729,60 @@ def _step_pingpong_smem(
 
         for a_it in range(A_ITERS):
             a_base = (a_it * A_STRIDE + part * CHUNK).to(gl.uint32)
-            s_base = (a_base << OUT_BITS) | j.to(gl.uint32)
-
-            prev_s = ()
-            if SHIFT >= 3:
-                p_idx0 = (a_base >> SHIFT).to(gl.int32)
-                prev_s = _load_smem_pairs(in_lo_addr, in_hi_addr, p_idx0, LOW_P, HIGH_P)
-
-            for i in gl.static_range(CHUNK):
-                q0, q1 = _decode_v2_h2(s_base + (i << OUT_BITS), mb_x4)
-                if SHIFT >= 3:
-                    prevs = prev_s
-                else:
-                    if SHIFT == 2:
-                        p_idx = ((a_base + (i & 4)) >> 2).to(gl.int32)
-                    else:
-                        p_idx = (((a_base + i).to(gl.int32)) << (OUT_BITS - K)) | (j >> K)
-                    prevs = _load_smem_pairs(in_lo_addr, in_hi_addr, p_idx, LOW_P, HIGH_P)
-
-                cand_a = a_base + i
-                bests, args = _update_pairs_h2(
-                    w0p, w1p, q0, q1, prevs, bests, args, cand_a | (cand_a << 16), zero_u32,
-                    PAIRS, MIN_ONLY,
-                )  # fmt: skip
+            s_base = (a_base << OUT_BITS) | j_u32
+            cb = bests
+            ca = args
+            for grp in gl.static_range(CHUNK // RELOAD_P):
+                p_idx = _smem_prev_idx(a_base + (grp * RELOAD_P), j, SHIFT, OUT_BITS, K)
+                prevs = _load_smem_pairs(in_lo_addr, in_hi_addr, p_idx, LOW_P, HIGH_P)
+                for sub in gl.static_range(RELOAD_P):
+                    q0, q1 = _decode_v2_h2(s_base + ((grp * RELOAD_P + sub) << OUT_BITS), mb_x4)
+                    cand_a = a_base + (grp * RELOAD_P + sub)
+                    cb, ca = _update_v2_pairs(
+                        w0p, w1p, q0, q1, prevs, cb, ca, cand_a | (cand_a << 16), zero_u32,
+                        0, PAIRS, True if TWO_LEVEL > 0 else MIN_ONLY,
+                        0 if (TWO_LEVEL > 0 and grp == 0 and sub == 0) else -1,
+                    )  # fmt: skip
+            if TWO_LEVEL > 0:
+                a_base_h2 = a_base | (a_base << 16)
+                new_bests = ()
+                new_args = ()
+                for p in gl.static_range(PAIRS):
+                    b_cur, wa_cur = _merge_chunk_min(bests[p], cb[p], args[p], a_base_h2)
+                    new_bests = new_bests + (b_cur,)
+                    new_args = new_args + (wa_cur,)
+                bests = new_bests
+                args = new_args
+            else:
+                bests = cb
+                args = ca
 
         out_u = ()
         for p in gl.static_range(PAIRS):
-            best, arg = _reduce_parts_bfly(bests[p], args[p], PARTS, MIN_ONLY)
+            arg_p = (
+                _refine_smem_chunk(
+                    in_lo_addr,
+                    in_hi_addr,
+                    j,
+                    j_u32,
+                    w0p[p],
+                    w1p[p],
+                    args[p],
+                    mb_x4,
+                    zero_u32,
+                    p,
+                    LOW_P,
+                    HIGH_P,
+                    SHIFT,
+                    OUT_BITS,
+                    K,
+                    CHUNK,
+                    RELOAD_P,
+                )
+                if TWO_LEVEL > 0
+                else args[p]
+            )
+            best, arg = _reduce_parts_bfly(bests[p], arg_p, PARTS, MIN_ONLY)
             out_u = out_u + (best,)
             if not MIN_ONLY:
                 if PARTS == 1:
@@ -684,21 +800,50 @@ def _step_pingpong_smem(
 
 
 @gluon.jit
+def _l2_eval_cand(
+    in_ptr, cand_a, cand_a_h2, j_hi, j_u32, mb_x4, w0p, w1p, bests, args, zero_u32,
+    GROUP: gl.constexpr, OUT_BITS: gl.constexpr, LANES_PER_G: gl.constexpr,
+    S: gl.constexpr, PAIRS: gl.constexpr, MIN_ONLY: gl.constexpr, CONST_I: gl.constexpr,
+):  # fmt: skip
+    p_idx = (cand_a.to(gl.int32) << GROUP) | j_hi
+    prevs = _load_l2_pairs(in_ptr + p_idx.to(gl.int64) * PAIRS, PAIRS)
+    s_hi = (cand_a << OUT_BITS) | j_u32
+    new_bests = ()
+    new_args = ()
+    for si in gl.static_range(S):
+        q0, q1 = _decode_v2_h2(s_hi + (si * LANES_PER_G), mb_x4)
+        bs, ag = _update_v2_pairs(
+            w0p, w1p, q0, q1, prevs, bests, args, cand_a_h2, zero_u32,
+            si * PAIRS, PAIRS, MIN_ONLY, CONST_I,
+        )  # fmt: skip
+        new_bests = new_bests + bs
+        new_args = new_args + ag
+    return new_bests, new_args
+
+
+@gluon.jit
 def _step_pingpong_l2(
     t, ws_cta, cta, mb_x4, w0_pair_ptr, w1_pair_ptr,
     bp_pair_ptr, num_pairs, write_bp_from,
     L: gl.constexpr, CAP: gl.constexpr, THREADS: gl.constexpr, PAIRS: gl.constexpr, K: gl.constexpr,
     MIN_ONLY: gl.constexpr, BP_BYTES: gl.constexpr,
 ):  # fmt: skip
-    """Contiguous L2 ping-pong step in ``[2, CAP, PAIRS]`` layout (``PARTS == 1``)."""
+    """Contiguous L2 ping-pong step in ``[2, CAP, PAIRS]`` layout with ``S``-state ``j`` tiling."""
     OUT_BITS: gl.constexpr = L - K
-    OUTPUTS: gl.constexpr = (1 << OUT_BITS) // THREADS
+    S: gl.constexpr = _l2_states_per_thread(L, K, THREADS)
+    OUTPUTS: gl.constexpr = (1 << OUT_BITS) // (THREADS * S)
     CHUNK: gl.constexpr = 16 if K == 4 else 8
     A_ITERS: gl.constexpr = (1 << K) // CHUNK
     GROUP: gl.constexpr = OUT_BITS - K
+    LANES_PER_G: gl.constexpr = (1 << K) // S
+    LANE_MASK: gl.constexpr = LANES_PER_G - 1
+    LANE_BITS: gl.constexpr = _bit_length_minus_1(LANES_PER_G)
+    GROUPS_PER_STEP: gl.constexpr = THREADS // LANES_PER_G
     TL: gl.constexpr = _thread_layout(THREADS)
 
     tid = _thread_index(THREADS)
+    lane_in_g = tid & LANE_MASK
+    g_in_step = tid >> LANE_BITS
     in_phase = t & 1
     out_phase = in_phase ^ 1
     in_ptr = ws_cta + in_phase * (CAP * PAIRS)
@@ -717,89 +862,72 @@ def _step_pingpong_l2(
     zero_u32 = gl.full([THREADS], 0, gl.uint32, TL)
 
     for e in range(OUTPUTS):
-        j = e * THREADS + tid
-        j_hi = j >> K
+        j_hi = e * GROUPS_PER_STEP + g_in_step
+        j_base = (j_hi << K) | lane_in_g
+        j_u32 = j_base.to(gl.uint32)
+        bests = ()
+        args = ()
         if A_ITERS == 1:
-            s_base = j.to(gl.uint32)
-            bests = ()
-            args = ()
             for i in gl.static_range(CHUNK):
-                q0, q1 = _decode_v2_h2(s_base + (i << OUT_BITS), mb_x4)
-                p_idx = (i << GROUP) | j_hi
-                prevs = _load_l2_pairs(in_ptr + p_idx.to(gl.int64) * PAIRS, PAIRS)
-                new_bests = ()
-                new_args = ()
-                for p in gl.static_range(PAIRS):
-                    if i == 0:
-                        bp_cur = gl.inline_asm_elementwise(
-                            _h2_v2_min_fma_first_asm(),
-                            "=r,r,r,r,r,r",
-                            [w0p[p], w1p[p], q0, q1, prevs[p]],
-                            dtype=gl.uint32,
-                            is_pure=True,
-                            pack=1,
-                        )
-                        new_bests = new_bests + (bp_cur,)
-                        new_args = new_args + (zero_u32,)
-                    elif MIN_ONLY:
-                        bp_cur = gl.inline_asm_elementwise(
-                            _h2_v2_min_fma_step_asm(),
-                            "=r,r,r,r,r,r,r",
-                            [w0p[p], w1p[p], q0, q1, prevs[p], bests[p]],
-                            dtype=gl.uint32,
-                            is_pure=True,
-                            pack=1,
-                        )
-                        new_bests = new_bests + (bp_cur,)
-                        new_args = new_args + (zero_u32,)
-                    else:
-                        bp_cur, ap_cur = gl.inline_asm_elementwise(
-                            _h2_v2_argmin_const_asm(i),
-                            "=r,=r,r,r,r,r,r,r,r",
-                            [w0p[p], w1p[p], q0, q1, prevs[p], bests[p], args[p]],
-                            dtype=(gl.uint32, gl.uint32),
-                            is_pure=True,
-                            pack=1,
-                        )
-                        new_bests = new_bests + (bp_cur,)
-                        new_args = new_args + (ap_cur,)
-                bests = new_bests
-                args = new_args
+                bests, args = _l2_eval_cand(
+                    in_ptr, gl.full([THREADS], i, gl.uint32, TL), zero_u32, j_hi, j_u32, mb_x4,
+                    w0p, w1p, bests, args, zero_u32, GROUP, OUT_BITS, LANES_PER_G,
+                    S, PAIRS, MIN_ONLY, i,
+                )  # fmt: skip
         else:
-            bests = ()
-            args = ()
-            for _ in gl.static_range(PAIRS):
+            for _ in gl.static_range(S * PAIRS):
                 bests = bests + (inf_h2,)
                 args = args + (zero_u32,)
-
             for a_it in range(A_ITERS):
                 a_base = (a_it * CHUNK).to(gl.uint32)
-                s_base = (a_base << OUT_BITS) | j.to(gl.uint32)
                 for i in gl.static_range(CHUNK):
-                    q0, q1 = _decode_v2_h2(s_base + (i << OUT_BITS), mb_x4)
-                    p_idx = (((a_base + i).to(gl.int32)) << GROUP) | j_hi
-                    prevs = _load_l2_pairs(in_ptr + p_idx.to(gl.int64) * PAIRS, PAIRS)
                     cand_a = a_base + i
-                    bests, args = _update_pairs_h2(
-                        w0p, w1p, q0, q1, prevs, bests, args, cand_a | (cand_a << 16), zero_u32,
-                        PAIRS, MIN_ONLY,
+                    bests, args = _l2_eval_cand(
+                        in_ptr, cand_a, cand_a | (cand_a << 16), j_hi, j_u32, mb_x4,
+                        w0p, w1p, bests, args, zero_u32, GROUP, OUT_BITS, LANES_PER_G,
+                        S, PAIRS, MIN_ONLY, -1,
                     )  # fmt: skip
 
-        out_j = out_ptr + j.to(gl.int64) * PAIRS
-        _store_l2_pairs(out_j, bests, PAIRS)
-        if not MIN_ONLY:
+        for si in gl.static_range(S):
+            j_s = j_base + si * LANES_PER_G
+            b_slice = ()
             for p in gl.static_range(PAIRS):
-                gl.store(
-                    bp_pair_ptr + (bp_t_base + p) * CAP + j,
-                    _pack_bp(args[p], BP_BYTES),
-                    eviction_policy="evict_first",
-                )
+                b_slice = b_slice + (bests[si * PAIRS + p],)
+            _store_l2_pairs(out_ptr + j_s.to(gl.int64) * PAIRS, b_slice, PAIRS)
+            if not MIN_ONLY:
+                for p in gl.static_range(PAIRS):
+                    gl.store(
+                        bp_pair_ptr + (bp_t_base + p) * CAP + j_s,
+                        _pack_bp(args[si * PAIRS + p], BP_BYTES),
+                        eviction_policy="evict_first",
+                    )
     gl.barrier()
 
 
 @gluon.jit
+def _load_start_states(start_pair_ptr, cta_pair0, constrained, PAIRS: gl.constexpr):
+    s0s = ()
+    s1s = ()
+    for p in gl.static_range(PAIRS):
+        sp = gl.load(start_pair_ptr + cta_pair0 + p, mask=constrained != 0, other=-1)
+        s0s = s0s + (sp & 0xFFFF,)
+        s1s = s1s + ((sp >> 16) & 0xFFFF,)
+    return s0s, s1s
+
+
+@gluon.jit
+def _init_cost_vals(v, s0s, s1s, constrained, zero_u32, h_inf_lo, h_inf_hi, PAIRS: gl.constexpr):
+    vals = ()
+    for p in gl.static_range(PAIRS):
+        lo = gl.where((v == s0s[p]) | (constrained == 0), zero_u32, h_inf_lo)
+        hi = gl.where((v == s1s[p]) | (constrained == 0), zero_u32, h_inf_hi)
+        vals = vals + (lo | hi,)
+    return vals
+
+
+@gluon.jit
 def _init_smem(
-    low_addr, high_addr, pair_idx, start_pair_ptr, constrained,
+    low_addr, high_addr, cta, start_pair_ptr, constrained,
     THREADS: gl.constexpr, PAIRS: gl.constexpr, WIDTH0: gl.constexpr,
 ):  # fmt: skip
     TL: gl.constexpr = _thread_layout(THREADS)
@@ -810,30 +938,16 @@ def _init_smem(
     zero_u32 = gl.full([THREADS], 0, gl.uint32, TL)
     h_inf_lo = gl.full([THREADS], 0x00007C00, gl.uint32, TL)
     h_inf_hi = gl.full([THREADS], 0x7C000000, gl.uint32, TL)
-
-    s0s = ()
-    s1s = ()
-    for p in gl.static_range(PAIRS):
-        sp = gl.load(start_pair_ptr + pair_idx[p], mask=constrained != 0, other=-1)
-        s0s = s0s + (sp & 0xFFFF,)
-        s1s = s1s + ((sp >> 16) & 0xFFFF,)
+    s0s, s1s = _load_start_states(start_pair_ptr, cta * PAIRS, constrained, PAIRS)
 
     if SIZE >= THREADS:
         for i in gl.static_range(SIZE // THREADS):
             v = i * THREADS + tid
-            vals = ()
-            for p in gl.static_range(PAIRS):
-                lo = gl.where((v == s0s[p]) | (constrained == 0), zero_u32, h_inf_lo)
-                hi = gl.where((v == s1s[p]) | (constrained == 0), zero_u32, h_inf_hi)
-                vals = vals + (lo | hi,)
+            vals = _init_cost_vals(v, s0s, s1s, constrained, zero_u32, h_inf_lo, h_inf_hi, PAIRS)
             _store_smem_pairs(low_addr, high_addr, v, vals, tid, False, LOW_P, HIGH_P)
     else:
         keep = (tid < SIZE).to(gl.int32)
-        vals = ()
-        for p in gl.static_range(PAIRS):
-            lo = gl.where((tid == s0s[p]) | (constrained == 0), zero_u32, h_inf_lo)
-            hi = gl.where((tid == s1s[p]) | (constrained == 0), zero_u32, h_inf_hi)
-            vals = vals + (lo | hi,)
+        vals = _init_cost_vals(tid, s0s, s1s, constrained, zero_u32, h_inf_lo, h_inf_hi, PAIRS)
         _store_smem_pairs(low_addr, high_addr, tid, vals, keep, True, LOW_P, HIGH_P)
 
 
@@ -848,71 +962,33 @@ def _init_l2(
     zero_u32 = gl.full([THREADS], 0, gl.uint32, TL)
     h_inf_lo = gl.full([THREADS], 0x00007C00, gl.uint32, TL)
     h_inf_hi = gl.full([THREADS], 0x7C000000, gl.uint32, TL)
-
-    s0s = ()
-    s1s = ()
-    cta_pair0 = cta * PAIRS
-    for p in gl.static_range(PAIRS):
-        sp = gl.load(start_pair_ptr + cta_pair0 + p, mask=constrained != 0, other=-1)
-        s0s = s0s + (sp & 0xFFFF,)
-        s1s = s1s + ((sp >> 16) & 0xFFFF,)
+    s0s, s1s = _load_start_states(start_pair_ptr, cta * PAIRS, constrained, PAIRS)
 
     for init_i in range(zero_dyn + (SIZE // THREADS)):
         v = init_i * THREADS + tid
-        vals = ()
-        for p in gl.static_range(PAIRS):
-            lo = gl.where((v == s0s[p]) | (constrained == 0), zero_u32, h_inf_lo)
-            hi = gl.where((v == s1s[p]) | (constrained == 0), zero_u32, h_inf_hi)
-            vals = vals + (lo | hi,)
-        dst = ws_cta + v.to(gl.int64) * PAIRS
-        _store_l2_pairs(dst, vals, PAIRS)
-
-
-@gluon.jit
-def _finish_pair_reduction(
-    best, arg, out_ptr, pair_id, red_buf, red_addr, tid, warp, is_lane0, z_i32,
-    THREADS: gl.constexpr, COST_ONLY: gl.constexpr,
-):  # fmt: skip
-    TL: gl.constexpr = _thread_layout(THREADS)
-    NUM_WARPS: gl.constexpr = THREADS // 32
-    best, arg = _reduce_parts_bfly(best, arg, 32, COST_ONLY)
-    _st_shared_u32_if(red_addr + warp * 4, best, is_lane0, 0)
-    if not COST_ONLY:
-        _st_shared_u32_if(red_addr + (NUM_WARPS + warp) * 4, arg, is_lane0, 0)
-    gl.barrier()
-    if NUM_WARPS > 1:
-        b = red_buf.gather(z_i32, 0)
-        a = red_buf.gather(gl.full([THREADS], NUM_WARPS, gl.int32, TL), 0) if not COST_ONLY else b
-        for w_i in gl.static_range(1, NUM_WARPS):
-            bw = red_buf.gather(gl.full([THREADS], w_i, gl.int32, TL), 0)
-            aw = (
-                red_buf.gather(gl.full([THREADS], NUM_WARPS + w_i, gl.int32, TL), 0)
-                if not COST_ONLY
-                else a
-            )
-            b, a = _merge_h2_candidates(b, bw, a, aw, COST_ONLY)
-        res = b if COST_ONLY else a
-    else:
-        res = best if COST_ONLY else arg
-    gl.store(out_ptr + pair_id + z_i32, res, mask=tid == 0)
-    gl.barrier()
+        vals = _init_cost_vals(v, s0s, s1s, constrained, zero_u32, h_inf_lo, h_inf_hi, PAIRS)
+        _store_l2_pairs(ws_cta + v.to(gl.int64) * PAIRS, vals, PAIRS)
 
 
 @gluon.jit
 def _reduce_final_min_smem(
-    low, high, red_buf, pair_idx, out_ptr, lo_phase_off, hi_phase_off,
+    low, high, red_buf, cta, out_ptr, lo_phase_off, hi_phase_off,
     THREADS: gl.constexpr, PAIRS: gl.constexpr, WIDTH0: gl.constexpr, COST_ONLY: gl.constexpr,
 ):  # fmt: skip
     TL: gl.constexpr = _thread_layout(THREADS)
     LOW_P: gl.constexpr = _low_pairs(PAIRS)
     HIGH_P: gl.constexpr = PAIRS - LOW_P
+    NUM_WARPS: gl.constexpr = THREADS // 32
     SIZE: gl.constexpr = 1 << WIDTH0
     tid = _thread_index(THREADS)
     red_addr = _shared_address(red_buf)
+    lane = tid & 31
     warp = tid >> 5
-    is_lane0 = ((tid & 31) == 0).to(gl.int32)
+    is_lane0 = (lane == 0).to(gl.int32)
     z_i32 = gl.zeros_like(tid)
+    w_slot = lane & (NUM_WARPS - 1)
     inf_h2 = gl.full([THREADS], 0x7C007C00, gl.uint32, TL)
+    cta_pair0 = cta * PAIRS
 
     for p in gl.static_range(PAIRS):
         buf = low if p < LOW_P else high
@@ -929,13 +1005,22 @@ def _reduce_final_min_smem(
                 )
         else:
             safe_tid = gl.where(tid < SIZE, tid, 0)
-            raw = buf.gather(first + safe_tid * stride, 0)
-            best = gl.where(tid < SIZE, raw, inf_h2)
+            best = gl.where(tid < SIZE, buf.gather(first + safe_tid * stride, 0), inf_h2)
             arg = (safe_tid | (safe_tid << 16)).to(gl.uint32)
-        _finish_pair_reduction(
-            best, arg, out_ptr, pair_idx[p], red_buf, red_addr, tid, warp, is_lane0, z_i32,
-            THREADS, COST_ONLY,
-        )  # fmt: skip
+        best, arg = _reduce_parts_bfly(best, arg, 32, COST_ONLY)
+        _store_u32_vec(red_addr + warp * 4, (best,), 0, 1, 0, True, is_lane0, True)
+        if not COST_ONLY:
+            _store_u32_vec(red_addr + (NUM_WARPS + warp) * 4, (arg,), 0, 1, 0, True, is_lane0, True)
+        gl.barrier()
+        if NUM_WARPS > 1:
+            wb = red_buf.gather(w_slot, 0)
+            wa = red_buf.gather(NUM_WARPS + w_slot, 0) if not COST_ONLY else wb
+            wb, wa = _reduce_parts_bfly(wb, wa, NUM_WARPS, COST_ONLY)
+            res = wb if COST_ONLY else wa
+        else:
+            res = best if COST_ONLY else arg
+        gl.store(out_ptr + cta_pair0 + p + z_i32, res, mask=tid == 0)
+        gl.barrier()
 
 
 @gluon.jit
@@ -955,11 +1040,11 @@ def _reduce_final_min_l2(
 
     for p in range(zero_dyn + PAIRS):
         base_ptr = ws_final + p
-        best = _ldg_u32_ca(base_ptr + tid.to(gl.int64) * PAIRS)
+        best = _load_u32_vec(base_ptr + tid.to(gl.int64) * PAIRS, 1, 0, False)[0]
         arg = (tid | (tid << 16)).to(gl.uint32)
         for i in range(1, zero_dyn + (SIZE // THREADS)):
             v = i * THREADS + tid
-            val = _ldg_u32_ca(base_ptr + v.to(gl.int64) * PAIRS)
+            val = _load_u32_vec(base_ptr + v.to(gl.int64) * PAIRS, 1, 0, False)[0]
             best, arg = _merge_h2_candidates(
                 best, val, arg, (v | (v << 16)).to(gl.uint32), COST_ONLY
             )
@@ -968,8 +1053,8 @@ def _reduce_final_min_l2(
         if not COST_ONLY:
             gl.store(ws_scratch + NUM_WARPS + warp, arg, mask=lane == 0)
         gl.barrier()
-        wb = _ldg_u32_ca(ws_scratch + w_slot)
-        wa = _ldg_u32_ca(ws_scratch + NUM_WARPS + w_slot) if not COST_ONLY else wb
+        wb = _load_u32_vec(ws_scratch + w_slot, 1, 0, False)[0]
+        wa = _load_u32_vec(ws_scratch + NUM_WARPS + w_slot, 1, 0, False)[0] if not COST_ONLY else wb
         wb, wa = _reduce_parts_bfly(wb, wa, NUM_WARPS, COST_ONLY)
         res = wb if COST_ONLY else wa
         gl.store(out_ptr + cta_pair0 + p + z_i32, res, mask=tid == 0)
@@ -1005,25 +1090,20 @@ def _forward_smem_kernel(
 
         mb_u32 = gl.load(mb_cta_ptr + cta_offset + cta).to(gl.uint32)
         mb_x4 = mb_u32 | (mb_u32 << 8) | (mb_u32 << 16) | (mb_u32 << 24)
-        pair_idx = ()
-        for p in gl.static_range(PAIRS):
-            pair_idx = pair_idx + (cta * PAIRS + p,)
 
-        _init_smem(
-            low_addr, high_addr, pair_idx, start_pair_ptr, constrained, THREADS, PAIRS, OUT_BITS
-        )
+        _init_smem(low_addr, high_addr, cta, start_pair_ptr, constrained, THREADS, PAIRS, OUT_BITS)
         gl.barrier()
 
         for t in range(length):
             if HAS_WARMUP and (t < write_bp_from):
                 _step_pingpong_smem(
-                    t, low_addr, high_addr, pair_idx, mb_x4,
+                    t, low_addr, high_addr, cta, mb_x4,
                     w0_pair_ptr, w1_pair_ptr, bp_pair_ptr, num_pairs, write_bp_from,
                     L, CAP, THREADS, PAIRS, K, True, BP_BYTES,
                 )  # fmt: skip
             else:
                 _step_pingpong_smem(
-                    t, low_addr, high_addr, pair_idx, mb_x4,
+                    t, low_addr, high_addr, cta, mb_x4,
                     w0_pair_ptr, w1_pair_ptr, bp_pair_ptr, num_pairs, write_bp_from,
                     L, CAP, THREADS, PAIRS, K, COST_ONLY, BP_BYTES,
                 )  # fmt: skip
@@ -1033,7 +1113,7 @@ def _forward_smem_kernel(
             lo_phase_off = final_phase * (CAP * LOW_P)
             hi_phase_off = final_phase * (CAP * HIGH_P)
             _reduce_final_min_smem(
-                low, high, red_buf, pair_idx, out_ptr, lo_phase_off, hi_phase_off,
+                low, high, red_buf, cta, out_ptr, lo_phase_off, hi_phase_off,
                 THREADS, PAIRS, OUT_BITS, COST_ONLY,
             )  # fmt: skip
 
@@ -1291,11 +1371,7 @@ def _compile_args(
 
 
 def _bp_dtype(bp_bytes: int) -> torch.dtype:
-    if bp_bytes == 1:
-        return torch.uint8
-    if bp_bytes == 2:
-        return torch.uint16
-    return torch.uint32
+    return {1: torch.uint8, 2: torch.uint16, 4: torch.uint32}[bp_bytes]
 
 
 @functools.cache
@@ -1327,21 +1403,6 @@ def _wave_ctas_for_index(specialization: _Specialization, index: int) -> int:
         kernel.metadata.shared + _RESERVED_SHARED
     )
     return props.multi_processor_count * min(by_threads, by_registers, by_shared)
-
-
-def _wave_ctas(
-    state_bits: int,
-    step_bits: int,
-    threads: int,
-    pairs_per_cta: int,
-    cost_only: bool,
-    has_warmup: bool,
-    device: torch.device,
-) -> int:
-    return _wave_ctas_for_index(
-        (state_bits, step_bits, threads, pairs_per_cta, cost_only, has_warmup),
-        _index(device),
-    )
 
 
 def _max_bucket_ctas(n: int, rows_per_cta: int) -> int:
@@ -1457,23 +1518,23 @@ def _launch_forward(
     use_l2: bool,
     num_sms: int,
 ) -> None:
-    num_warps = threads // 32
+    kwargs = _compile_args(state_bits, step_bits, threads, pairs_per_cta, cost_only, has_warmup)
     with device_context(w0_packed.device):
         if use_l2:
             assert ws is not None
             grid = min(nb_ctas, num_sms)
+            # Persistent L2 launches at most 1 CTA/SM, so give 512-thread CTAs the full 128-reg
+            # budget to avoid 64-reg spills and hide L2 load latency.
+            if threads <= 512:
+                kwargs["maxnreg"] = min(255, 65536 // threads)
             _forward_l2_kernel[(grid,)](
                 w0_packed, w1_packed, mb_cta, active_ctas, start_pair, out_pair, bp_pair, ws,
-                nb_pairs, cta_offset, nb_ctas, grid, length, constrained, write_bp_from,
-                L=state_bits, K=step_bits, THREADS=threads, PAIRS=pairs_per_cta,
-                COST_ONLY=cost_only, HAS_WARMUP=has_warmup, num_warps=num_warps,
+                nb_pairs, cta_offset, nb_ctas, grid, length, constrained, write_bp_from, **kwargs,
             )  # fmt: skip
         else:
             _forward_smem_kernel[(nb_ctas,)](
                 w0_packed, w1_packed, mb_cta, active_ctas, start_pair, out_pair, bp_pair,
-                nb_pairs, cta_offset, length, constrained, write_bp_from,
-                L=state_bits, K=step_bits, THREADS=threads, PAIRS=pairs_per_cta,
-                COST_ONLY=cost_only, HAS_WARMUP=has_warmup, num_warps=num_warps,
+                nb_pairs, cta_offset, length, constrained, write_bp_from, **kwargs,
             )  # fmt: skip
 
 
@@ -1553,7 +1614,9 @@ def _run_walk(
     with device_context(device):
         wave_ctas = max(
             1,
-            _wave_ctas(state_bits, step_bits, threads, pairs_per_cta, False, has_warmup, device),
+            _wave_ctas_for_index(
+                (state_bits, step_bits, threads, pairs_per_cta, False, has_warmup), _index(device)
+            ),
         )
         max_bp_ctas = max(
             1, max_backpointer_bytes // (pairs_per_cta * trace_steps * cap * bp_bytes_per_pair)
