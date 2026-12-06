@@ -24,20 +24,14 @@ _load_bs_word = gluon_load_bs_word
 
 @gluon.jit
 def _dp4a_row(acc, p_w, x_u32_ptr, x_row, x_base_i64, x_mask, zero_b, has_mask: gl.constexpr):
-    if isinstance(x_row, gl.tensor) and len(x_row.shape) == 2:
-        x_off = x_row + x_base_i64[None, :]
-        if has_mask:
-            xv = gl.load(x_u32_ptr + x_off, mask=x_mask[None, :] & (zero_b == 0), other=0)
-        else:
-            xv = gl.load(x_u32_ptr + x_off)
-        return ptx_dp4a_s32(p_w, xv, acc)
+    per_row: gl.constexpr = isinstance(x_row, gl.tensor) and len(x_row.shape) == 2
+    x_off = x_row + (x_base_i64[None, :] if per_row else x_base_i64)
+    if has_mask:
+        mask = (x_mask[None, :] & (zero_b == 0)) if per_row else x_mask
+        xv = gl.load(x_u32_ptr + x_off, mask=mask, other=0)
     else:
-        x_off = x_row + x_base_i64
-        if has_mask:
-            xv = gl.load(x_u32_ptr + x_off, mask=x_mask, other=0)
-        else:
-            xv = gl.load(x_u32_ptr + x_off)
-        return ptx_dp4a_s32(p_w, xv[None, :] + zero_b, acc)
+        xv = gl.load(x_u32_ptr + x_off)
+    return ptx_dp4a_s32(p_w, xv if per_row else (xv[None, :] + zero_b), acc)
 
 
 @gluon.jit

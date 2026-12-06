@@ -26,6 +26,7 @@ from ._gluon_common import (
     _gluon_resolve_slot,
     _gluon_unpack_2d_tile_pid,
     _load_tile_lane,
+    _weighted_mul_f32,
     compile_gluon_kernel,
     opt_ptr,
 )
@@ -42,21 +43,6 @@ def _dot4_s8(a, b, acc, is_amd_hip: gl.constexpr):
     constraints: gl.constexpr = "=v,v,v,v" if is_amd_hip else "=r,r,r,r"
     return gl.inline_asm_elementwise(
         asm=asm, constraints=constraints, args=[a, b, acc], dtype=gl.int32, is_pure=True, pack=1
-    )
-
-
-@gluon.jit
-def _weighted_mul_f32(val, weight, is_amd_hip: gl.constexpr):
-    """Multiply by router weight; unfused ``mul.rn.f32`` on CUDA matches ``weighted_reduce``."""
-    if is_amd_hip:
-        return val * weight
-    return gl.inline_asm_elementwise(
-        asm="mul.rn.f32 $0, $1, $2;",
-        constraints="=f,f,f",
-        args=[val, weight],
-        dtype=gl.float32,
-        is_pure=True,
-        pack=1,
     )
 
 

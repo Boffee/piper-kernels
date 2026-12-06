@@ -103,8 +103,8 @@ def select_nvidia_int8_gemv_schedule(
 
 _W8A8_GEMV_BLOCK_SIZES = (64, 128, 256)
 _W8A8_GEMV_BLOCK_K = 128
-_W8A8_FUSED_DOWN_WARPS_K = 4
-_W8A8_FUSED_DOWN_ROWS_PER_WARP = 2
+FUSED_DOWN_WARPS_K = 4
+FUSED_DOWN_ROWS_PER_WARP = 2
 
 
 @dataclass(frozen=True, slots=True)
@@ -116,10 +116,7 @@ class NvidiaMoeW8A8GemvSchedule:
     num_warps: int
     rows_per_warp: int
     maxnreg: int | None = None
-    fused_down_warps_k: int = 0
-    fused_down_rows_per_warp: int = 0
     fused_down_maxnreg: int | None = None
-    adaptive_m1_whole2: bool = False
     batched_whole2: bool = False
 
     @property
@@ -157,10 +154,7 @@ def select_trellis_w8a8_gemv_schedule(
     if out_features * max_width >= 2**31 or out_features * blocks_per_row * max_width >= 2**33:
         return None
     is_consumer_sm8x = target.is_cuda_capability(8) and not target.is_cuda_capability(8, 0)
-    adaptive_m1_whole2 = False
     batched_whole2 = False
-    fused_down_warps_k = 0
-    fused_down_rows_per_warp = 0
     fused_down_maxnreg: int | None = None
     if not batched:
         block_m = 1
@@ -169,14 +163,10 @@ def select_trellis_w8a8_gemv_schedule(
         num_warps = 2 if is_consumer_sm8x else 1
         rows_per_warp = 4
         maxnreg = 80 if (target.is_sm12x and num_warps == 1 and block_size in (128, 256)) else None
-        if is_down:
-            fused_down_warps_k = _W8A8_FUSED_DOWN_WARPS_K
-            fused_down_rows_per_warp = _W8A8_FUSED_DOWN_ROWS_PER_WARP
+        if is_down and target.is_cuda_capability(8, 0) and block_size == 256:
             # SM80 bs=256 spills 4 stores uncapped when has_slot_map or has_slot_stride is set;
             # capping at 128 eliminates spills on SM80 without hurting SM86+/SM12x occupancy.
-            fused_down_maxnreg = (
-                128 if (target.is_cuda_capability(8, 0) and block_size == 256) else None
-            )
+            fused_down_maxnreg = 128
     else:
         use_sparse_bm2 = (
             rows <= TRELLIS_GEMV_SPARSE_BLOCK_M
@@ -193,19 +183,11 @@ def select_trellis_w8a8_gemv_schedule(
         )
         num_warps = 1 if use_single_warp_batched else 4
         rows_per_warp = 4
-        if block_m == TRELLIS_GEMV_BATCH_BLOCK_M and block_size == 256:
-            # 2-way uniform tile-fill dispatch runs whole-block 2-stage on 1-token tiles so
-            # M>=3 avoids splitting correlated/MTP experts without regressing disjoint routing.
-            adaptive_m1_whole2 = True
-            batched_whole2 = target.is_cuda_capability(8, 0)
+        is_bm4_bs256 = block_m == TRELLIS_GEMV_BATCH_BLOCK_M and block_size == 256
+        batched_whole2 = is_bm4_bs256 and target.is_cuda_capability(8, 0)
         if target.is_sm12x and num_warps == 1 and block_size in (128, 256):
             maxnreg = 80
-        elif (
-            target.is_sm12x
-            and block_m == TRELLIS_GEMV_BATCH_BLOCK_M
-            and block_size == 256
-            and not is_down
-        ):
+        elif target.is_sm12x and is_bm4_bs256 and not is_down:
             maxnreg = 96
         else:
             maxnreg = None
@@ -215,10 +197,7 @@ def select_trellis_w8a8_gemv_schedule(
         num_warps=num_warps,
         rows_per_warp=rows_per_warp,
         maxnreg=maxnreg,
-        fused_down_warps_k=fused_down_warps_k,
-        fused_down_rows_per_warp=fused_down_rows_per_warp,
         fused_down_maxnreg=fused_down_maxnreg,
-        adaptive_m1_whole2=adaptive_m1_whole2,
         batched_whole2=batched_whole2,
     )
 

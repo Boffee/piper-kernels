@@ -9225,13 +9225,11 @@ def test_nvidia_batched_sparse_variable_trellis_schedule_and_offline_zero_spills
                 assert other is not None
                 assert other.num_warps == 4
                 is_bm4_bs256 = other.block_m == 4 and kwargs["block_size"] == 256
-                assert other.adaptive_m1_whole2 is is_bm4_bs256
                 assert other.batched_whole2 is (is_bm4_bs256 and arch == 80)
                 exp_other_mr = 96 if (is_bm4_bs256 and arch in (120, 121) and not is_down) else None
                 assert other.maxnreg == exp_other_mr
 
-        # rows=2 stays on block_m=2 (single-warp on SM80/SM12x), whereas M=1 down populates
-        # fused parallel-expert metadata with SM80 bs=256 maxnreg=128.
+        # rows=2 stays on block_m=2 (single-warp on SM80/SM12x), whereas M=1 down caps SM80 bs=256.
         for bs in (64, 128, 256):
             m2 = select_sched(
                 target,
@@ -9259,8 +9257,6 @@ def test_nvidia_batched_sparse_variable_trellis_schedule_and_offline_zero_spills
                 is_down=True,
             )
             assert m1_dn is not None
-            assert m1_dn.fused_down_warps_k == 4
-            assert m1_dn.fused_down_rows_per_warp == 2
             assert m1_dn.fused_down_maxnreg == (128 if (arch == 80 and bs == 256) else None)
 
         # SM12x Gluon W8A8 sets maxnreg=128 on all bs=256 tiles.
@@ -10767,9 +10763,10 @@ def test_gpu_sm80_plus_trellis_w8a8_m1_fused_down_contracts() -> None:
     """Verify NVIDIA SM80+ M=1 parallel-expert fused Trellis down_proj contracts."""
     torch.manual_seed(9940)
     device = torch.device("cuda")
+    num_slots, hidden, inter = 12, 512, 512
+    slot_map = torch.full((24,), -1, device=device, dtype=torch.int64)
+    slot_map[2 : 2 + num_slots] = torch.arange(num_slots, device=device, dtype=torch.int64)
 
-    # 1. Exact 3-launch prepared_input path across bs=64/128/256, variable bpw, odd/even top_k,
-    #    dtypes, accumulate=False/True, and partial/all-miss expert_to_slot mapping.
     for idx, (bs, bpw, top_k, dtype) in enumerate(
         (
             (256, 4.0, 8, torch.bfloat16),
@@ -10778,8 +10775,6 @@ def test_gpu_sm80_plus_trellis_w8a8_m1_fused_down_contracts() -> None:
             (64, 5.5, 4, torch.float32),
         )
     ):
-        num_slots = 12
-        hidden, inter = 512, 512
         w = _make_trellis_moe_weights(
             num_slots,
             hidden,
@@ -10790,7 +10785,7 @@ def test_gpu_sm80_plus_trellis_w8a8_m1_fused_down_contracts() -> None:
             seed=9941 + idx,
             up_block_size=bs,
             down_block_size=bs,
-            bits_per_weight=bpw,
+            code_bits=bpw,
         )
         w_i8 = _decode_trellis_moe_weights_to_int8(w)
         x = torch.randn((1, hidden), device=device, dtype=dtype) * 0.25
@@ -10810,18 +10805,16 @@ def test_gpu_sm80_plus_trellis_w8a8_m1_fused_down_contracts() -> None:
             "int8_moe_activate_quant_kernel",
             "trellis_moe_dp4a_w8a8_down_fused_kernel",
         ]
-        ref = _reference_for_weights(x, w_i8, ids, wts)
-        _assert_matches_reference(actual, ref, weight_format="convrot_trellis", dtype=dtype)
+        _assert_matches_reference(
+            actual,
+            _reference_for_weights(x, w_i8, ids, wts),
+            weight_format="convrot_trellis",
+            dtype=dtype,
+        )
 
-        # Partial hits + accumulate=True via expert_to_slot.
-        num_experts = 24
-        slot_map = torch.full((num_experts,), -1, device=device, dtype=torch.int64)
-        slot_map[2 : 2 + num_slots] = torch.arange(num_slots, device=device, dtype=torch.int64)
-        mixed_ids = ids.clone()
-        mixed_ids[0, 0] = 0  # unmapped miss
-        mixed_ids[0, 1] = 3  # mapped hit -> slot 1
-        if top_k > 2:
-            mixed_ids[0, 2:] = (mixed_ids[0, 2:] + 2).clamp(max=num_experts - 1)
+        # Partial hits + accumulate=True, and all-miss -0.0 / zero handling via expert_to_slot.
+        mixed_ids = (ids + 2).clamp(max=23)
+        mixed_ids[0, 0] = 0
         base = torch.randn((1, hidden), device=device, dtype=dtype) * 0.5
         out_acc = base.clone()
         _call_moe(
@@ -10841,8 +10834,7 @@ def test_gpu_sm80_plus_trellis_w8a8_m1_fused_down_contracts() -> None:
             out_acc, ref_acc.to(dtype), weight_format="convrot_trellis", dtype=dtype
         )
 
-        # All-miss sentinel: preserve -0.0 on accumulate=True, zero on accumulate=False.
-        miss_ids = torch.full((1, top_k), 0, device=device, dtype=torch.int64)
+        miss_ids = torch.zeros_like(ids)
         sentinel = torch.full((1, hidden), -0.0, device=device, dtype=dtype)
         _call_moe(
             x,
@@ -10857,18 +10849,18 @@ def test_gpu_sm80_plus_trellis_w8a8_m1_fused_down_contracts() -> None:
         assert torch.equal(
             sentinel.view(torch.uint8), torch.full_like(sentinel, -0.0).view(torch.uint8)
         )
-        out_miss_zero = torch.ones((1, hidden), device=device, dtype=dtype)
+        out_zero = torch.ones((1, hidden), device=device, dtype=dtype)
         _call_moe(
             x,
             w,
             miss_ids,
             wts,
             expert_to_slot=slot_map,
-            out=out_miss_zero,
+            out=out_zero,
             accumulate=False,
             prepared_input=prep,
         )
-        assert torch.all(out_miss_zero == 0)
+        assert torch.all(out_zero == 0)
 
 
 @pytest.mark.gpu
@@ -10887,7 +10879,7 @@ def test_gpu_sm80_plus_trellis_w8a8_m1_fused_down_strided_compile_and_graph() ->
         seed=9960,
         up_block_size=256,
         down_block_size=256,
-        bits_per_weight=4.5,
+        code_bits=4.5,
     )
     assert w_full.gate_up_row_offsets is not None
     assert w_full.down_row_offsets is not None
@@ -10918,21 +10910,20 @@ def test_gpu_sm80_plus_trellis_w8a8_m1_fused_down_strided_compile_and_graph() ->
     wts_s = torch.tensor([[0.1, 0.2, 0.3, 0.4]], device=device, dtype=torch.bfloat16)
     out_s, launches_s = _record_triton_launches(lambda: _call_moe(x_s, w_strided, ids_s, wts_s))
     assert "trellis_moe_dp4a_w8a8_down_fused_kernel" in launches_s
-    w_strided_i8 = _decode_trellis_moe_weights_to_int8(w_strided)
     _assert_matches_reference(
         out_s,
-        _reference_for_weights(x_s, w_strided_i8, ids_s, wts_s),
+        _reference_for_weights(x_s, _decode_trellis_moe_weights_to_int8(w_strided), ids_s, wts_s),
         weight_format="convrot_trellis",
         dtype=torch.bfloat16,
     )
 
     # top_k=1 uses unfused GEMV + weighted_reduce; top_k=8 works under torch.compile & CUDA Graph.
+    w_full_i8 = _decode_trellis_moe_weights_to_int8(w_full)
     ids_k1 = torch.tensor([[2]], device=device, dtype=torch.int64)
     wts_k1 = torch.tensor([[0.75]], device=device, dtype=torch.bfloat16)
     out_k1, launches_k1 = _record_triton_launches(lambda: _call_moe(x_s, w_full, ids_k1, wts_k1))
     assert "trellis_moe_dp4a_w8a8_down_fused_kernel" not in launches_k1
     assert "moe_m1_weighted_reduce_kernel" in launches_k1
-    w_full_i8 = _decode_trellis_moe_weights_to_int8(w_full)
     _assert_matches_reference(
         out_k1,
         _reference_for_weights(x_s, w_full_i8, ids_k1, wts_k1),
@@ -10942,14 +10933,16 @@ def test_gpu_sm80_plus_trellis_w8a8_m1_fused_down_strided_compile_and_graph() ->
 
     ids_k8 = torch.arange(8, device=device, dtype=torch.int64).unsqueeze(0)
     wts_k8 = torch.full((1, 8), 0.125, device=device, dtype=torch.bfloat16)
-    compiled_fn = torch.compile(
-        lambda a, i, wt: _call_moe(a, w_full, i, wt),
-        fullgraph=True,
-        dynamic=True,
-    )
-    out_c = compiled_fn(x_s, ids_k8, wts_k8)
     ref_k8 = _reference_for_weights(x_s, w_full_i8, ids_k8, wts_k8)
-    _assert_matches_reference(out_c, ref_k8, weight_format="convrot_trellis", dtype=torch.bfloat16)
+    compiled_fn = torch.compile(
+        lambda a, i, wt: _call_moe(a, w_full, i, wt), fullgraph=True, dynamic=True
+    )
+    _assert_matches_reference(
+        compiled_fn(x_s, ids_k8, wts_k8),
+        ref_k8,
+        weight_format="convrot_trellis",
+        dtype=torch.bfloat16,
+    )
 
     prep_g = _prep_moe(x_s, w_full)
     out_g = torch.randn_like(x_s)
@@ -10977,9 +10970,7 @@ def test_gpu_sm80_plus_trellis_w8a8_mtp_batched_adaptive_tiles() -> None:
     """Verify M=2..16 NVIDIA Trellis MTP adaptive tile-fill dispatch across routing patterns."""
     torch.manual_seed(9970)
     device = torch.device("cuda")
-    num_slots = 64
-    top_k = 4
-    hidden, inter = 512, 512
+    num_slots, top_k, hidden, inter = 64, 4, 512, 512
 
     for idx, (bs, bpw) in enumerate(((256, 4.0), (256, 5.0), (128, 4.5), (64, 4.0))):
         w = _make_trellis_moe_weights(
@@ -10992,7 +10983,7 @@ def test_gpu_sm80_plus_trellis_w8a8_mtp_batched_adaptive_tiles() -> None:
             seed=9971 + idx,
             up_block_size=bs,
             down_block_size=bs,
-            bits_per_weight=bpw,
+            code_bits=bpw,
         )
         w_i8 = _decode_trellis_moe_weights_to_int8(w)
         for rows in (2, 3, 4, 8, 16):
@@ -11001,9 +10992,6 @@ def test_gpu_sm80_plus_trellis_w8a8_mtp_batched_adaptive_tiles() -> None:
                 torch.randn((rows, top_k), device=device, dtype=torch.float32), dim=-1
             ).to(torch.bfloat16)
             prep = _prep_moe(x, w)
-
-            # Shared (full bm=4 tiles), MTP-mixed (mix of 1-token and multi-token tiles), and
-            # disjoint (100% 1-token tiles triggering the adaptive fast path).
             ids_shared = torch.arange(top_k, device=device, dtype=torch.int64).expand(rows, top_k)
             ids_disjoint = (
                 torch.arange(rows * top_k, device=device, dtype=torch.int64).reshape(rows, top_k)
@@ -11011,9 +10999,8 @@ def test_gpu_sm80_plus_trellis_w8a8_mtp_batched_adaptive_tiles() -> None:
             )
             ids_mixed = ids_disjoint.clone()
             ids_mixed[:, :2] = torch.tensor([0, 1], device=device, dtype=torch.int64)
-            ids_mixed[-1, -1] = -1  # exercise partial miss alongside mixed tiles
-
-            for pattern_name, ids in (
+            ids_mixed[-1, -1] = -1
+            for name, ids in (
                 ("shared", ids_shared),
                 ("mixed", ids_mixed),
                 ("disjoint", ids_disjoint),
@@ -11023,12 +11010,12 @@ def test_gpu_sm80_plus_trellis_w8a8_mtp_batched_adaptive_tiles() -> None:
                         x, w, ids, wts, prepared_input=prep
                     )
                 )
-                assert sum("trellis_moe_dp4a_w8a8_gemv_kernel" in name for name in launches) >= 2
-                expected_i8 = _call_moe(x, w_i8, ids, wts)
-                assert torch.equal(actual, expected_i8), f"bs={bs} rows={rows} {pattern_name}"
+                assert sum("trellis_moe_dp4a_w8a8_gemv_kernel" in n for n in launches) >= 2
+                assert torch.equal(actual, _call_moe(x, w_i8, ids, wts)), (
+                    f"bs={bs} rows={rows} {name}"
+                )
 
         if bs == 256 and bpw == 4.0:
-            # Verify dynamic torch.compile and CUDA Graph replay on MTP M=4 mixed routing.
             x4 = torch.randn((4, hidden), device=device, dtype=torch.bfloat16) * 0.25
             ids4 = torch.tensor(
                 [[0, 1, 2, 3], [0, 1, 4, 5], [0, 1, 6, 7], [0, 1, 8, -1]],
@@ -11038,13 +11025,10 @@ def test_gpu_sm80_plus_trellis_w8a8_mtp_batched_adaptive_tiles() -> None:
             wts4 = torch.full((4, top_k), 0.25, device=device, dtype=torch.bfloat16)
             expected4 = _call_moe(x4, w_i8, ids4, wts4)
             compiled_mtp = torch.compile(
-                lambda a, i, wt, w_cur=w: _call_moe(a, w_cur, i, wt),
-                fullgraph=True,
-                dynamic=True,
+                lambda a, i, wt, w_cur=w: _call_moe(a, w_cur, i, wt), fullgraph=True, dynamic=True
             )
             assert torch.equal(compiled_mtp(x4, ids4, wts4), expected4)
-            prep4 = _prep_moe(x4, w)
-            out4 = torch.empty_like(x4)
+            prep4, out4 = _prep_moe(x4, w), torch.empty_like(x4)
             graph = torch.cuda.CUDAGraph()
             torch.cuda.synchronize()
             with torch.cuda.graph(graph):
