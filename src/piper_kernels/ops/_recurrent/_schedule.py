@@ -5,6 +5,11 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 
+def next_pow2(n: int) -> int:
+    """Return the smallest power of two ``>= n`` for positive integer ``n``."""
+    return 1 << (n - 1).bit_length()
+
+
 @dataclass(frozen=True, slots=True)
 class GdnRecurrentSchedule:
     """Target-aware launch schedule for fused recurrent GDN decode."""

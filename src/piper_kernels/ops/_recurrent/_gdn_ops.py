@@ -9,6 +9,7 @@ from contextvars import ContextVar
 import torch
 from torch._guards import detect_fake_mode
 
+from piper_kernels._rms_norm import NormGateType, validate_rms_norm
 from piper_kernels._triton import runtime
 from piper_kernels._validation import validate_finite_float
 
@@ -245,6 +246,66 @@ def _validate_gdn_state(
         )
 
 
+def _validate_head_vector_1d(
+    tensor: torch.Tensor,
+    *,
+    name: str,
+    num_heads: int | torch.SymInt,
+    device: torch.device,
+    allow_neg_conj: bool = False,
+) -> None:
+    _require_strided(tensor, name=name, allow_neg_conj=allow_neg_conj)
+    if tensor.device != device:
+        raise ValueError(f"{name} must be on {device}, got {tensor.device}")
+    if tensor.dtype not in _SUPPORTED_DTYPES:
+        raise ValueError(f"{name} dtype must be float16, bfloat16, or float32, got {tensor.dtype}")
+    if tensor.ndim != 1 or tensor.shape[0] != num_heads:
+        raise ValueError(f"{name} must have shape [{num_heads}], got {tuple(tensor.shape)}")
+
+
+def _validate_gdn_softplus_params(
+    a_log: torch.Tensor | None,
+    dt_bias: torch.Tensor | None,
+    *,
+    has_g: bool,
+    h_v: int | torch.SymInt,
+    device: torch.device,
+) -> None:
+    if a_log is None:
+        if dt_bias is not None:
+            raise ValueError("dt_bias requires a_log to be provided")
+        return
+    if not has_g:
+        raise ValueError("a_log requires g to be provided")
+    _validate_head_vector_1d(a_log, name="a_log", num_heads=h_v, device=device)
+    if dt_bias is not None:
+        _validate_head_vector_1d(dt_bias, name="dt_bias", num_heads=h_v, device=device)
+
+
+def _validate_gdn_out_norm(
+    value: torch.Tensor,
+    norm_weight: torch.Tensor | None,
+    norm_eps: float | None,
+    norm_weight_offset: float | None,
+    norm_gate: torch.Tensor | None,
+    norm_gate_type: str,
+) -> tuple[float | None, float | None]:
+    has_rms_norm = any(
+        arg is not None for arg in (norm_weight, norm_eps, norm_weight_offset, norm_gate)
+    )
+    if not has_rms_norm:
+        validate_rms_norm(value, None, None, norm_gate_type, None, None)
+        return None, None
+    resolved_norm_eps, resolved_offset = validate_rms_norm(
+        value, norm_weight, norm_gate, norm_gate_type, norm_eps, norm_weight_offset
+    )
+    if norm_weight is not None:
+        _require_strided(norm_weight, name="norm_weight")
+    if norm_gate is not None:
+        _require_strided(norm_gate, name="norm_gate")
+    return resolved_norm_eps, resolved_offset
+
+
 def _validate_gated_delta_net(  # noqa: PLR0913, PLR0917 - mirrors custom_op schema
     query: torch.Tensor,
     key: torch.Tensor,
@@ -262,7 +323,14 @@ def _validate_gated_delta_net(  # noqa: PLR0913, PLR0917 - mirrors custom_op sch
     pending_beta: torch.Tensor | None,
     pending_len: torch.Tensor | None,
     commit: bool,
-) -> tuple[float | None, float]:
+    a_log: torch.Tensor | None,
+    dt_bias: torch.Tensor | None,
+    norm_weight: torch.Tensor | None,
+    norm_eps: float | None,
+    norm_weight_offset: float | None,
+    norm_gate: torch.Tensor | None,
+    norm_gate_type: str,
+) -> tuple[float | None, float, float | None, float | None]:
     """Validate all ``gated_delta_net`` metadata before mutating any state."""
     if not isinstance(use_qk_l2norm, bool):
         raise TypeError(f"use_qk_l2norm must be a bool, got {type(use_qk_l2norm).__name__}")
@@ -287,6 +355,16 @@ def _validate_gated_delta_net(  # noqa: PLR0913, PLR0917 - mirrors custom_op sch
     batch, _seq_len, h_k, d_k, h_v, d_v = _validate_gdn_qkv_and_gates(query, key, value, g, beta)
     device = query.device
     dtype = query.dtype
+
+    _validate_gdn_softplus_params(a_log, dt_bias, has_g=g is not None, h_v=h_v, device=device)
+    resolved_norm_eps, resolved_norm_offset = _validate_gdn_out_norm(
+        value,
+        norm_weight,
+        norm_eps,
+        norm_weight_offset,
+        norm_gate,
+        norm_gate_type,
+    )
 
     _validate_gdn_pending(
         pending_key,
@@ -324,6 +402,10 @@ def _validate_gated_delta_net(  # noqa: PLR0913, PLR0917 - mirrors custom_op sch
                 ("value", value),
                 ("g", g),
                 ("beta", beta),
+                ("a_log", a_log),
+                ("dt_bias", dt_bias),
+                ("norm_weight", norm_weight),
+                ("norm_gate", norm_gate),
                 ("state_indices", state_indices),
                 ("pending_key", pending_key),
                 ("pending_value", pending_value),
@@ -334,7 +416,7 @@ def _validate_gated_delta_net(  # noqa: PLR0913, PLR0917 - mirrors custom_op sch
                 if read_tensor is not None and _tensors_may_overlap(read_tensor, state):
                     raise ValueError(f"{name} must not overlap state in storage")
 
-    return resolved_scale, resolved_eps
+    return resolved_scale, resolved_eps, resolved_norm_eps, resolved_norm_offset
 
 
 @torch.library.custom_op("piper_kernels::gated_delta_net", mutates_args=("state",))
@@ -355,6 +437,13 @@ def _gated_delta_net_op(  # noqa: PLR0913, PLR0917 - PyTorch custom_op schema re
     pending_beta: torch.Tensor | None,
     pending_len: torch.Tensor | None,
     commit: bool,
+    a_log: torch.Tensor | None,
+    dt_bias: torch.Tensor | None,
+    norm_weight: torch.Tensor | None,
+    norm_eps: float | None,
+    norm_weight_offset: float | None,
+    norm_gate: torch.Tensor | None,
+    norm_gate_type: str,
 ) -> torch.Tensor:
     tensors = (
         query,
@@ -369,13 +458,17 @@ def _gated_delta_net_op(  # noqa: PLR0913, PLR0917 - PyTorch custom_op schema re
         pending_g,
         pending_beta,
         pending_len,
+        a_log,
+        dt_bias,
+        norm_weight,
+        norm_gate,
     )
     cached = _VALIDATED_GDN.get()
     if cached is not None:
         _VALIDATED_GDN.set(None)
     if cached is None or cached != tuple(id(t) for t in tensors):
         _reject_autograd(*tensors, operator="gated_delta_net")
-        scale, l2norm_eps = _validate_gated_delta_net(
+        scale, l2norm_eps, norm_eps, norm_weight_offset = _validate_gated_delta_net(
             query,
             key,
             value,
@@ -392,6 +485,13 @@ def _gated_delta_net_op(  # noqa: PLR0913, PLR0917 - PyTorch custom_op schema re
             pending_beta,
             pending_len,
             commit,
+            a_log,
+            dt_bias,
+            norm_weight,
+            norm_eps,
+            norm_weight_offset,
+            norm_gate,
+            norm_gate_type,
         )
 
     batch, seq_len, _h_k, d_k = query.shape
@@ -410,15 +510,23 @@ def _gated_delta_net_op(  # noqa: PLR0913, PLR0917 - PyTorch custom_op schema re
         raise ValueError(
             f"gated_delta_net requires 1 <= d_k <= 256 for Triton execution, got d_k={d_k}"
         )
+    gate_type: NormGateType = "silu" if norm_gate_type == "silu" else "sigmoid"
     return triton_gdn.gated_delta_net_triton(
         query,
         key,
         value,
         g,
         beta,
+        a_log=a_log,
+        dt_bias=dt_bias,
         scale=resolved_scale,
         use_qk_l2norm=use_qk_l2norm,
         l2norm_eps=l2norm_eps,
+        norm_weight=norm_weight,
+        norm_eps=norm_eps,
+        norm_weight_offset=0.0 if norm_weight_offset is None else norm_weight_offset,
+        norm_gate=norm_gate,
+        norm_gate_type=gate_type,
         state=state,
         state_indices=state_indices,
         pending_key=pending_key,
@@ -448,6 +556,13 @@ def _gated_delta_net_fake(  # noqa: PLR0913, PLR0917 - mirrors custom_op schema
     pending_beta: torch.Tensor | None,
     pending_len: torch.Tensor | None,
     commit: bool,
+    a_log: torch.Tensor | None,
+    dt_bias: torch.Tensor | None,
+    norm_weight: torch.Tensor | None,
+    norm_eps: float | None,
+    norm_weight_offset: float | None,
+    norm_gate: torch.Tensor | None,
+    norm_gate_type: str,
 ) -> torch.Tensor:
     tensors = (
         query,
@@ -462,6 +577,10 @@ def _gated_delta_net_fake(  # noqa: PLR0913, PLR0917 - mirrors custom_op schema
         pending_g,
         pending_beta,
         pending_len,
+        a_log,
+        dt_bias,
+        norm_weight,
+        norm_gate,
     )
     _reject_autograd(*tensors, operator="gated_delta_net")
     _validate_gated_delta_net(
@@ -481,6 +600,13 @@ def _gated_delta_net_fake(  # noqa: PLR0913, PLR0917 - mirrors custom_op schema
         pending_beta,
         pending_len,
         commit,
+        a_log,
+        dt_bias,
+        norm_weight,
+        norm_eps,
+        norm_weight_offset,
+        norm_gate,
+        norm_gate_type,
     )
     return torch.empty(
         (query.shape[0], query.shape[1], value.shape[2], value.shape[3]),
@@ -496,9 +622,16 @@ def gated_delta_net(  # noqa: PLR0913 - unified decode/prefill/MTP operator sign
     g: torch.Tensor | None,
     beta: torch.Tensor,
     *,
+    a_log: torch.Tensor | None = None,
+    dt_bias: torch.Tensor | None = None,
     scale: float | None = None,
     use_qk_l2norm: bool = True,
     l2norm_eps: float | None = None,
+    norm_weight: torch.Tensor | None = None,
+    norm_eps: float | None = None,
+    norm_weight_offset: float | None = None,
+    norm_gate: torch.Tensor | None = None,
+    norm_gate_type: NormGateType = "silu",
     state: torch.Tensor | None = None,
     state_indices: torch.Tensor | None = None,
     pending_key: torch.Tensor | None = None,
@@ -516,17 +649,38 @@ def gated_delta_net(  # noqa: PLR0913 - unified decode/prefill/MTP operator sign
         key: Key tensor matching ``query`` shape, dtype, and device.
         value: Value tensor ``[batch, seq_len, h_v, d_v]`` with ``h_v % h_k == 0``
             (native GQA head sharing) matching ``query`` dtype and device.
-        g: Optional non-positive log-decay tensor ``[batch, seq_len, h_v]`` in
-            ``query.dtype`` or ``float32`` (caller precondition: ``g <= 0``; positive
-            values may overflow chunk-level exponentials on GPU chunked prefill). Pass
-            ``None`` for plain DeltaNet (no decay).
-        beta: Update gate tensor ``[batch, seq_len, h_v]`` in ``query.dtype`` or ``float32``.
+        g: Optional decay tensor ``[batch, seq_len, h_v]`` in ``query.dtype`` or
+            ``float32``. When ``a_log`` is ``None``, ``g`` is a precomputed non-positive
+            log-decay (caller precondition: ``g <= 0``; pass ``None`` for plain DeltaNet).
+            When ``a_log`` is provided, ``g`` is the raw decay projection ``a`` transformed
+            in FP32 via ``-exp(a_log) * softplus(a + dt_bias)``.
+        beta: Update gate tensor ``[batch, seq_len, h_v]`` in ``query.dtype`` or
+            ``float32``. When ``a_log`` is provided, ``beta`` is the raw update projection
+            ``b`` transformed in FP32 via ``sigmoid(b)``.
+        a_log: Optional 1-D per-head log-decay multiplier ``[h_v]`` in ``float16``,
+            ``bfloat16``, or ``float32``. Enables fused ``softplus_decay_gates`` inside
+            ``gated_delta_net`` (also applied to ``pending_g``/``pending_beta``).
+        dt_bias: Optional 1-D per-head softplus bias ``[h_v]`` in ``float16``,
+            ``bfloat16``, or ``float32`` (requires ``a_log``).
         scale: Optional query scaling factor; defaults to ``d_k ** -0.5``.
         use_qk_l2norm: Whether to apply FP32 L2 normalization to ``query`` and ``key``
             (and ``pending_key``) prior to recurrence. When ``False``, callers must pass
             well-conditioned keys (e.g., pre-normalized with ``beta * ||k||_2^2 < 2``) so
             the chunked WY triangular inverse remains stable.
         l2norm_eps: Non-negative epsilon for L2 normalization; defaults to ``1e-6``.
+        norm_weight: Optional output per-head RMSNorm weight of shape ``[d_v]`` (shared
+            across heads) or ``[h_v, d_v]`` (per-head) in ``query.dtype`` or ``float32``.
+            Passing any of ``norm_weight``, ``norm_eps``, ``norm_weight_offset``, or
+            ``norm_gate`` fuses per-head output RMSNorm (matching ``rms_norm`` semantics)
+            before the final cast to ``query.dtype``.
+        norm_eps: Optional non-negative epsilon for output RMSNorm; defaults to ``1e-6``.
+        norm_weight_offset: Optional additive offset for ``norm_weight`` (requires
+            ``norm_weight``); defaults to ``0.0``.
+        norm_gate: Optional output gate tensor ``[batch, seq_len, h_v, d_v]`` in
+            ``query.dtype`` or ``float32`` (arbitrary strides supported; zero-copy views
+            of packed ``in_proj_z`` work).
+        norm_gate_type: Activation applied to ``norm_gate`` (``"silu"`` or ``"sigmoid"``;
+            defaults to ``"silu"``).
         state: Optional caller-owned recurrent state ``[num_slots, h_v, d_k, d_v]`` in
             ``float32`` (recommended), ``bfloat16``, or ``float16`` with contiguous ``d_v``
             and non-overlapping slots. Mutated in place when ``commit=True`` or pending
@@ -539,10 +693,11 @@ def gated_delta_net(  # noqa: PLR0913 - unified decode/prefill/MTP operator sign
             guard slots are allowed). When ``None``, row ``b`` maps to ``state[b]``.
         pending_key: Optional uncommitted draft keys ``[batch, pending_cap, h_k, d_k]``.
         pending_value: Optional uncommitted draft values ``[batch, pending_cap, h_v, d_v]``.
-        pending_g: Optional uncommitted draft non-positive log-decay
-            ``[batch, pending_cap, h_v]`` (required iff ``g`` is not ``None`` when
-            pending replay is provided; caller precondition ``pending_g <= 0``).
-        pending_beta: Optional uncommitted draft update gates ``[batch, pending_cap, h_v]``.
+        pending_g: Optional uncommitted draft decay ``[batch, pending_cap, h_v]``
+            (precomputed ``<= 0`` when ``a_log is None``, raw ``a`` when ``a_log`` is set;
+            required iff ``g`` is not ``None`` when pending replay is provided).
+        pending_beta: Optional uncommitted draft update gates ``[batch, pending_cap, h_v]``
+            (precomputed when ``a_log is None``, raw ``b`` when ``a_log`` is set).
         pending_len: Optional 1-D ``int32`` accepted prefix counts ``[batch]`` clamped to
             ``[0, pending_cap]``, replayed into ``state`` before evaluating ``query/key/value``.
         commit: When ``True`` (default), commit ``state`` through ``pending_*`` (if provided)
@@ -570,17 +725,52 @@ def gated_delta_net(  # noqa: PLR0913 - unified decode/prefill/MTP operator sign
         pending_g,
         pending_beta,
         pending_len,
+        a_log,
+        dt_bias,
+        norm_weight,
+        norm_gate,
     )
     _reject_autograd(*tensors, operator="gated_delta_net")
-    resolved_scale, resolved_eps = _validate_gated_delta_net(
+    resolved_scale, resolved_eps, resolved_norm_eps, resolved_norm_offset = (
+        _validate_gated_delta_net(
+            query,
+            key,
+            value,
+            g,
+            beta,
+            scale,
+            use_qk_l2norm,
+            l2norm_eps,
+            state,
+            state_indices,
+            pending_key,
+            pending_value,
+            pending_g,
+            pending_beta,
+            pending_len,
+            commit,
+            a_log,
+            dt_bias,
+            norm_weight,
+            norm_eps,
+            norm_weight_offset,
+            norm_gate,
+            norm_gate_type,
+        )
+    )
+    if query.device.type not in ("cuda", "meta"):
+        raise ValueError(
+            f"gated_delta_net requires a supported CUDA or ROCm GPU, got {query.device}"
+        )
+    op_args = (
         query,
         key,
         value,
         g,
         beta,
-        scale,
+        resolved_scale,
         use_qk_l2norm,
-        l2norm_eps,
+        resolved_eps,
         state,
         state_indices,
         pending_key,
@@ -589,49 +779,18 @@ def gated_delta_net(  # noqa: PLR0913 - unified decode/prefill/MTP operator sign
         pending_beta,
         pending_len,
         commit,
+        a_log,
+        dt_bias,
+        norm_weight,
+        resolved_norm_eps,
+        resolved_norm_offset,
+        norm_gate,
+        norm_gate_type,
     )
-    if query.device.type not in ("cuda", "meta"):
-        raise ValueError(
-            f"gated_delta_net requires a supported CUDA or ROCm GPU, got {query.device}"
-        )
     if _is_fake_or_compiling(tensors):
-        return torch.ops.piper_kernels.gated_delta_net.default(
-            query,
-            key,
-            value,
-            g,
-            beta,
-            resolved_scale,
-            use_qk_l2norm,
-            resolved_eps,
-            state,
-            state_indices,
-            pending_key,
-            pending_value,
-            pending_g,
-            pending_beta,
-            pending_len,
-            commit,
-        )
+        return torch.ops.piper_kernels.gated_delta_net.default(*op_args)
     with _prevalidated_gdn(tensors):
-        return torch.ops.piper_kernels.gated_delta_net.default(
-            query,
-            key,
-            value,
-            g,
-            beta,
-            resolved_scale,
-            use_qk_l2norm,
-            resolved_eps,
-            state,
-            state_indices,
-            pending_key,
-            pending_value,
-            pending_g,
-            pending_beta,
-            pending_len,
-            commit,
-        )
+        return torch.ops.piper_kernels.gated_delta_net.default(*op_args)
 
 
 def _validate_softplus_decay_gates(
@@ -656,24 +815,13 @@ def _validate_softplus_decay_gates(
     if tuple(b.shape) != tuple(a.shape):
         raise ValueError(f"b shape {tuple(b.shape)} must match a shape {tuple(a.shape)}")
 
-    _require_strided(a_log, name="a_log", allow_neg_conj=True)
-    if a_log.device != device:
-        raise ValueError(f"a_log must be on {device}, got {a_log.device}")
-    if a_log.dtype not in _SUPPORTED_DTYPES:
-        raise ValueError(f"a_log dtype must be float16, bfloat16, or float32, got {a_log.dtype}")
-    if a_log.ndim != 1 or a_log.shape[0] != num_heads:
-        raise ValueError(f"a_log must have shape [{num_heads}], got {tuple(a_log.shape)}")
-
+    _validate_head_vector_1d(
+        a_log, name="a_log", num_heads=num_heads, device=device, allow_neg_conj=True
+    )
     if dt_bias is not None:
-        _require_strided(dt_bias, name="dt_bias", allow_neg_conj=True)
-        if dt_bias.device != device:
-            raise ValueError(f"dt_bias must be on {device}, got {dt_bias.device}")
-        if dt_bias.dtype not in _SUPPORTED_DTYPES:
-            raise ValueError(
-                f"dt_bias dtype must be float16, bfloat16, or float32, got {dt_bias.dtype}"
-            )
-        if dt_bias.ndim != 1 or dt_bias.shape[0] != num_heads:
-            raise ValueError(f"dt_bias must have shape [{num_heads}], got {tuple(dt_bias.shape)}")
+        _validate_head_vector_1d(
+            dt_bias, name="dt_bias", num_heads=num_heads, device=device, allow_neg_conj=True
+        )
 
 
 def softplus_decay_gates(

@@ -23,10 +23,13 @@ of ``g = -exp(a_log) * softplus(a + dt_bias)`` and ``beta = sigmoid(b)``.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 import torch
 import triton
 import triton.language as tl
 
+from piper_kernels._rms_norm import NormGateType, rms_norm_impl
 from piper_kernels._rms_norm.triton import _collapse_outer_dims
 from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_options
 from piper_kernels._triton.runtime import device_context
@@ -42,12 +45,25 @@ _CHUNK_MAX_DK = 128
 _RECURRENT_MAX_DK = 256
 
 
-def _select_recurrent_schedule(target: AcceleratorTarget, block_k: int) -> GdnRecurrentSchedule:
+def _select_recurrent_schedule(
+    target: AcceleratorTarget,
+    block_k: int,
+    *,
+    d_v: int = 0,
+    has_rms_norm: bool = False,
+) -> GdnRecurrentSchedule:
     """Return the launch schedule for ``gdn_recurrent_kernel`` on ``target``."""
     if _nvidia_policy.supports_target(target):
-        return _nvidia_policy.select_gdn_recurrent_schedule(target, block_k)
+        return _nvidia_policy.select_gdn_recurrent_schedule(
+            target, block_k, d_v=d_v, has_rms_norm=has_rms_norm
+        )
     if _amd_policy.supports_target(target):
-        return _amd_policy.select_gdn_recurrent_schedule(target, block_k)
+        return _amd_policy.select_gdn_recurrent_schedule(
+            target, block_k, d_v=d_v, has_rms_norm=has_rms_norm
+        )
+    if has_rms_norm and block_k <= 64 and 0 < d_v <= 64:
+        full_v = max(16, triton.next_power_of_2(d_v))
+        return GdnRecurrentSchedule(block_v=full_v, num_warps=8 if full_v > 32 else 4)
     return GdnRecurrentSchedule(block_v=16 if block_k > 128 else 32, num_warps=4)
 
 
@@ -97,12 +113,62 @@ def _l2_normalize_1d(vec, eps):
 
 
 @triton.jit
+def _softplus_decay_f32(a_val, b_val, a_log_val, dt_val, has_dt_bias: tl.constexpr):
+    """Compute exact FP32 ``g = -exp(a_log) * softplus(a + dt_bias)`` and ``beta = sigmoid(b)``."""
+    if has_dt_bias:
+        a_val = a_val + dt_val
+    safe_a = tl.where(a_val > 20.0, 0.0, a_val)
+    exp_a = tl.exp(safe_a)
+    # Higham cancellation-free log1p(exp_a): exact across the entire FP32 negative tail.
+    one_plus = 1.0 + exp_a
+    log1p_exp = tl.where(one_plus == 1.0, exp_a, exp_a * (tl.log(one_plus) / (one_plus - 1.0)))
+    softplus_a = tl.where(a_val > 20.0, a_val, log1p_exp)
+    return -tl.exp(a_log_val) * softplus_a, tl.sigmoid(b_val)
+
+
+@triton.jit
+def _apply_rms_norm_gate(
+    out_val,
+    d_v,
+    v_mask,
+    norm_eps,
+    nw_val,
+    z_val,
+    has_norm_weight: tl.constexpr,
+    has_norm_gate: tl.constexpr,
+    norm_gate_silu: tl.constexpr,
+    reduce_axis: tl.constexpr,
+):
+    """Apply FP32 per-head RMSNorm and optional SiLU/sigmoid gate along ``reduce_axis``."""
+    if reduce_axis == 0:
+        sq = tl.where(v_mask, out_val * out_val, 0.0)
+        rstd = tl.rsqrt(tl.sum(sq, axis=0) / d_v + norm_eps)
+        out_val = out_val * rstd
+        if has_norm_weight:
+            out_val = out_val * nw_val
+    else:
+        sq = tl.where(v_mask[None, :], out_val * out_val, 0.0)
+        rstd = tl.rsqrt(tl.sum(sq, axis=1) / d_v + norm_eps)
+        out_val = out_val * rstd[:, None]
+        if has_norm_weight:
+            out_val = out_val * nw_val[None, :]
+    if has_norm_gate:
+        gate_act = z_val * tl.sigmoid(z_val) if norm_gate_silu else tl.sigmoid(z_val)
+        out_val = out_val * gate_act
+    return out_val
+
+
+@triton.jit
 def gdn_recurrent_kernel(
     q_ptr,
     k_ptr,
     v_ptr,
     g_ptr,
     beta_ptr,
+    a_log_ptr,
+    dt_bias_ptr,
+    nw_ptr,
+    z_ptr,
     state_ptr,
     state_idx_ptr,
     pk_ptr,
@@ -120,6 +186,8 @@ def gdn_recurrent_kernel(
     pend_cap,
     scale,
     l2norm_eps,
+    norm_eps,
+    norm_weight_offset,
     stride_qb,
     stride_qt,
     stride_qh,
@@ -138,6 +206,14 @@ def gdn_recurrent_kernel(
     stride_bb,
     stride_bt,
     stride_bh,
+    stride_alog,
+    stride_dt,
+    stride_nwh,
+    stride_nw,
+    stride_zb,
+    stride_zt,
+    stride_zh,
+    stride_zd,
     stride_sb,
     stride_sh,
     stride_sk,
@@ -163,7 +239,13 @@ def gdn_recurrent_kernel(
     stride_oh,
     stride_od,
     has_g: tl.constexpr,
+    fuse_softplus: tl.constexpr,
+    has_dt_bias: tl.constexpr,
     use_qk_l2norm: tl.constexpr,
+    fuse_norm: tl.constexpr,
+    has_norm_weight: tl.constexpr,
+    has_norm_gate: tl.constexpr,
+    norm_gate_silu: tl.constexpr,
     has_state: tl.constexpr,
     has_state_indices: tl.constexpr,
     has_pending: tl.constexpr,
@@ -202,6 +284,23 @@ def gdn_recurrent_kernel(
         valid_slot = False
         s_tile = tl.zeros([block_k, block_v], dtype=tl.float32)
 
+    if fuse_softplus:
+        a_log_val = tl.load(a_log_ptr + hv * stride_alog).to(tl.float32)
+        dt_val = tl.load(dt_bias_ptr + hv * stride_dt).to(tl.float32) if has_dt_bias else 0.0
+    else:
+        a_log_val = 0.0
+        dt_val = 0.0
+
+    if fuse_norm and has_norm_weight:
+        nw_val = (
+            tl.load(nw_ptr + hv * stride_nwh + offs_v * stride_nw, mask=v_mask, other=0.0).to(
+                tl.float32
+            )
+            + norm_weight_offset
+        )
+    else:
+        nw_val = tl.zeros([block_v], dtype=tl.float32)
+
     if has_pending:
         raw_p = tl.load(plen_ptr + b * stride_pl).to(tl.int64)
         p_len = tl.minimum(tl.maximum(raw_p, 0), pend_cap)
@@ -226,6 +325,10 @@ def gdn_recurrent_kernel(
                 if has_g
                 else 0.0
             )
+            if fuse_softplus:
+                pg_val, pb_val = _softplus_decay_f32(
+                    pg_val, pb_val, a_log_val, dt_val, has_dt_bias=has_dt_bias
+                )
             s_tile = _gdn_recurrent_step(s_tile, pk_val, pv_val, pg_val, pb_val, has_g=has_g)
 
         # Keep constexpr has_state guard separate from runtime valid_slot predicate.
@@ -266,8 +369,34 @@ def gdn_recurrent_kernel(
             if has_g
             else 0.0
         )
+        if fuse_softplus:
+            g_val, b_val = _softplus_decay_f32(
+                g_val, b_val, a_log_val, dt_val, has_dt_bias=has_dt_bias
+            )
         s_tile = _gdn_recurrent_step(s_tile, k_val, v_val, g_val, b_val, has_g=has_g)
         o_val = tl.sum(s_tile * q_val[:, None], axis=0)
+        if fuse_norm:
+            z_val = (
+                tl.load(
+                    z_ptr + b * stride_zb + t * stride_zt + hv * stride_zh + offs_v * stride_zd,
+                    mask=v_mask,
+                    other=0.0,
+                ).to(tl.float32)
+                if has_norm_gate
+                else tl.zeros([block_v], dtype=tl.float32)
+            )
+            o_val = _apply_rms_norm_gate(
+                o_val,
+                d_v,
+                v_mask,
+                norm_eps,
+                nw_val,
+                z_val,
+                has_norm_weight=has_norm_weight,
+                has_norm_gate=has_norm_gate,
+                norm_gate_silu=norm_gate_silu,
+                reduce_axis=0,
+            )
         tl.store(
             o_ptr + b * stride_ob + t * stride_ot + hv * stride_oh + offs_v * stride_od,
             o_val.to(o_ptr.dtype.element_ty),
@@ -353,6 +482,8 @@ def gdn_chunk_kkt_cumsum_kernel(
     k_ptr,
     g_ptr,
     beta_ptr,
+    a_log_ptr,
+    dt_bias_ptr,
     g_cum_ptr,
     a_ptr,
     seq_len,
@@ -368,6 +499,8 @@ def gdn_chunk_kkt_cumsum_kernel(
     stride_bb,
     stride_bt,
     stride_bh,
+    stride_alog,
+    stride_dt,
     stride_gcb,
     stride_gct,
     stride_gch,
@@ -375,6 +508,8 @@ def gdn_chunk_kkt_cumsum_kernel(
     stride_ac,
     stride_ar,
     has_g: tl.constexpr,
+    fuse_softplus: tl.constexpr,
+    has_dt_bias: tl.constexpr,
     is_fp32: tl.constexpr,
     chunk_size: tl.constexpr,
     block_k: tl.constexpr,
@@ -404,6 +539,14 @@ def gdn_chunk_kkt_cumsum_kernel(
             mask=t_mask,
             other=0.0,
         ).to(tl.float32)
+        if fuse_softplus:
+            a_log_val = tl.load(a_log_ptr + hv * stride_alog).to(tl.float32)
+            dt_val = tl.load(dt_bias_ptr + hv * stride_dt).to(tl.float32) if has_dt_bias else 0.0
+            g_val, beta_val = _softplus_decay_f32(
+                g_val, beta_val, a_log_val, dt_val, has_dt_bias=has_dt_bias
+            )
+            g_val = tl.where(t_mask, g_val, 0.0)
+            beta_val = tl.where(t_mask, beta_val, 0.0)
         # Clamp at FP32 exp underflow (-104 -> exp=0) so hard resets keep local cumsum diffs intact.
         g_val = tl.maximum(g_val, -104.0)
         g_cum = tl.cumsum(g_val, axis=0)
@@ -564,6 +707,7 @@ def gdn_chunk_wy_kernel(
     stride_ut,
     stride_uh,
     has_g: tl.constexpr,
+    fuse_softplus: tl.constexpr,
     is_fp32: tl.constexpr,
     chunk_size: tl.constexpr,
     block_d: tl.constexpr,
@@ -590,6 +734,8 @@ def gdn_chunk_wy_kernel(
         mask=t_mask,
         other=0.0,
     ).to(tl.float32)
+    if fuse_softplus:
+        beta_val = tl.where(t_mask, tl.sigmoid(beta_val), 0.0)
 
     for v_start in range(0, d_v, block_d):
         offs_v = v_start + tl.arange(0, block_d).to(tl.int64)
@@ -870,6 +1016,8 @@ def gdn_chunk_output_kernel(
     h_ptr,
     v_new_ptr,
     g_cum_ptr,
+    nw_ptr,
+    z_ptr,
     o_ptr,
     seq_len,
     h_v,
@@ -877,6 +1025,8 @@ def gdn_chunk_output_kernel(
     d_v,
     gqa_ratio,
     scale,
+    norm_eps,
+    norm_weight_offset,
     stride_qb,
     stride_qt,
     stride_qh,
@@ -892,10 +1042,20 @@ def gdn_chunk_output_kernel(
     stride_gcb,
     stride_gct,
     stride_gch,
+    stride_nwh,
+    stride_nw,
+    stride_zb,
+    stride_zt,
+    stride_zh,
+    stride_zd,
     stride_ob,
     stride_ot,
     stride_oh,
     has_g: tl.constexpr,
+    fuse_norm: tl.constexpr,
+    has_norm_weight: tl.constexpr,
+    has_norm_gate: tl.constexpr,
+    norm_gate_silu: tl.constexpr,
     is_fp32: tl.constexpr,
     pre_decay_q: tl.constexpr,
     chunk_size: tl.constexpr,
@@ -1020,6 +1180,40 @@ def gdn_chunk_output_kernel(
     else:
         out = tl.dot(attn.to(dot_ty), v_new, acc=inter)
     out = out * scale
+    if fuse_norm:
+        nw_val = (
+            tl.load(nw_ptr + hv * stride_nwh + offs_v * stride_nw, mask=v_mask, other=0.0).to(
+                tl.float32
+            )
+            + norm_weight_offset
+            if has_norm_weight
+            else tl.zeros([block_v], dtype=tl.float32)
+        )
+        z_val = (
+            tl.load(
+                z_ptr
+                + b * stride_zb
+                + offs_t[:, None] * stride_zt
+                + hv * stride_zh
+                + offs_v[None, :] * stride_zd,
+                mask=t_mask[:, None] & v_mask[None, :],
+                other=0.0,
+            ).to(tl.float32)
+            if has_norm_gate
+            else tl.zeros([chunk_size, block_v], dtype=tl.float32)
+        )
+        out = _apply_rms_norm_gate(
+            out,
+            d_v,
+            v_mask,
+            norm_eps,
+            nw_val,
+            z_val,
+            has_norm_weight=has_norm_weight,
+            has_norm_gate=has_norm_gate,
+            norm_gate_silu=norm_gate_silu,
+            reduce_axis=1,
+        )
 
     tl.store(
         o_ptr + b * stride_ob + offs_t[:, None] * stride_ot + hv * stride_oh + offs_v[None, :],
@@ -1074,18 +1268,12 @@ def softplus_decay_gates_kernel(
     a_val = tl.load(a_ptr + a_row_off + offs_h * sa_last, mask=h_mask, other=0.0).to(tl.float32)
     b_val = tl.load(b_ptr + b_row_off + offs_h * sb_last, mask=h_mask, other=0.0).to(tl.float32)
     a_log_val = tl.load(a_log_ptr + offs_h * sa_log, mask=h_mask, other=0.0).to(tl.float32)
-    if has_dt_bias:
-        dt_val = tl.load(dt_bias_ptr + offs_h * sdt_bias, mask=h_mask, other=0.0).to(tl.float32)
-        a_val = a_val + dt_val
-
-    safe_a = tl.where(a_val > 20.0, 0.0, a_val)
-    exp_a = tl.exp(safe_a)
-    # Higham cancellation-free log1p(exp_a): exact across the entire FP32 negative tail.
-    one_plus = 1.0 + exp_a
-    log1p_exp = tl.where(one_plus == 1.0, exp_a, exp_a * (tl.log(one_plus) / (one_plus - 1.0)))
-    softplus_a = tl.where(a_val > 20.0, a_val, log1p_exp)
-    g_val = -tl.exp(a_log_val) * softplus_a
-    beta_val = tl.sigmoid(b_val)
+    dt_val = (
+        tl.load(dt_bias_ptr + offs_h * sdt_bias, mask=h_mask, other=0.0).to(tl.float32)
+        if has_dt_bias
+        else 0.0
+    )
+    g_val, beta_val = _softplus_decay_f32(a_val, b_val, a_log_val, dt_val, has_dt_bias=has_dt_bias)
 
     tl.store(g_ptr + out_row_off + offs_h, g_val, mask=h_mask)
     tl.store(beta_ptr + out_row_off + offs_h, beta_val, mask=h_mask)
@@ -1096,6 +1284,65 @@ def can_launch_gdn_triton(d_k: int) -> bool:
     return 1 <= d_k <= _RECURRENT_MAX_DK
 
 
+@dataclass(frozen=True, slots=True)
+class _GdnOutNorm:
+    """Bundled output per-head RMSNorm + optional gate parameters for GDN launchers."""
+
+    weight: torch.Tensor | None
+    eps: float
+    weight_offset: float
+    gate: torch.Tensor | None
+    gate_type: NormGateType
+
+
+def _norm_weight_strides(norm_weight: torch.Tensor | None) -> tuple[int, int]:
+    if norm_weight is None:
+        return 0, 0
+    if norm_weight.ndim == 2:
+        return norm_weight.stride(0), norm_weight.stride(1)
+    return 0, norm_weight.stride(0)
+
+
+def _unpack_out_norm(
+    out_norm: _GdnOutNorm | None, *, fuse_norm: bool
+) -> tuple[
+    torch.Tensor | None,
+    torch.Tensor | None,
+    float,
+    float,
+    bool,
+    bool,
+    bool,
+    int,
+    int,
+    int,
+    int,
+    int,
+    int,
+]:
+    if not fuse_norm or out_norm is None:
+        return None, None, 1e-6, 0.0, False, False, True, 0, 0, 0, 0, 0, 0
+    nw = out_norm.weight
+    ng = out_norm.gate
+    stride_nwh, stride_nw = _norm_weight_strides(nw)
+    stride_zb, stride_zt, stride_zh, stride_zd = ng.stride() if ng is not None else (0, 0, 0, 0)
+    return (
+        nw,
+        ng,
+        out_norm.eps,
+        out_norm.weight_offset,
+        nw is not None,
+        ng is not None,
+        out_norm.gate_type == "silu",
+        stride_nwh,
+        stride_nw,
+        stride_zb,
+        stride_zt,
+        stride_zh,
+        stride_zd,
+    )
+
+
 def _launch_gdn_recurrent(
     query: torch.Tensor,
     key: torch.Tensor,
@@ -1104,10 +1351,13 @@ def _launch_gdn_recurrent(
     beta: torch.Tensor,
     output: torch.Tensor,
     *,
+    a_log: torch.Tensor | None,
+    dt_bias: torch.Tensor | None,
     seq_len: int,
     scale: float,
     use_qk_l2norm: bool,
     l2norm_eps: float,
+    out_norm: _GdnOutNorm | None,
     state: torch.Tensor | None,
     state_indices: torch.Tensor | None,
     pending_key: torch.Tensor | None,
@@ -1116,27 +1366,53 @@ def _launch_gdn_recurrent(
     pending_beta: torch.Tensor | None,
     pending_len: torch.Tensor | None,
     commit: bool,
-) -> None:
+) -> bool:
     batch, _, h_k, d_k = query.shape
     h_v = value.shape[2]
     d_v = value.shape[3]
     gqa_ratio = h_v // h_k
 
     has_g = g is not None
+    fuse_softplus = a_log is not None
+    has_dt_bias = fuse_softplus and dt_bias is not None
     has_state = state is not None and state.shape[0] > 0
     has_state_indices = has_state and state_indices is not None
     has_pending = pending_key is not None and pending_key.shape[1] > 0
+    want_norm = out_norm is not None and seq_len > 0
 
     block_k = max(16, triton.next_power_of_2(d_k))
-    rec_sched = _select_recurrent_schedule(AcceleratorTarget.from_device(query.device), block_k)
+    rec_sched = _select_recurrent_schedule(
+        AcceleratorTarget.from_device(query.device),
+        block_k,
+        d_v=d_v,
+        has_rms_norm=want_norm,
+    )
     block_v = rec_sched.block_v
     num_warps = rec_sched.num_warps
+    fuse_norm = want_norm and block_v >= d_v
+    (
+        norm_weight,
+        norm_gate,
+        norm_eps,
+        norm_weight_offset,
+        has_norm_weight,
+        has_norm_gate,
+        norm_gate_silu,
+        stride_nwh,
+        stride_nw,
+        stride_zb,
+        stride_zt,
+        stride_zh,
+        stride_zd,
+    ) = _unpack_out_norm(out_norm, fuse_norm=fuse_norm)
 
     stride_qb, stride_qt, stride_qh, stride_qd = query.stride()
     stride_kb, stride_kt, stride_kh, stride_kd = key.stride()
     stride_vb, stride_vt, stride_vh, stride_vd = value.stride()
     stride_gb, stride_gt, stride_gh = g.stride() if g is not None else (0, 0, 0)
     stride_bb, stride_bt, stride_bh = beta.stride()
+    stride_alog = a_log.stride(0) if a_log is not None else 0
+    stride_dt = dt_bias.stride(0) if has_dt_bias and dt_bias is not None else 0
     if has_state:
         assert state is not None
         stride_sb, stride_sh, stride_sk, stride_sv = state.stride()
@@ -1174,6 +1450,10 @@ def _launch_gdn_recurrent(
             value,
             g if has_g else None,
             beta,
+            a_log if fuse_softplus else None,
+            dt_bias if has_dt_bias else None,
+            norm_weight if has_norm_weight else None,
+            norm_gate if has_norm_gate else None,
             state if has_state else None,
             state_indices if has_state_indices else None,
             pending_key if has_pending else None,
@@ -1191,6 +1471,8 @@ def _launch_gdn_recurrent(
             pend_cap,
             scale,
             l2norm_eps,
+            norm_eps,
+            norm_weight_offset,
             stride_qb,
             stride_qt,
             stride_qh,
@@ -1209,6 +1491,14 @@ def _launch_gdn_recurrent(
             stride_bb,
             stride_bt,
             stride_bh,
+            stride_alog,
+            stride_dt,
+            stride_nwh,
+            stride_nw,
+            stride_zb,
+            stride_zt,
+            stride_zh,
+            stride_zd,
             stride_sb,
             stride_sh,
             stride_sk,
@@ -1234,7 +1524,13 @@ def _launch_gdn_recurrent(
             stride_oh,
             stride_od,
             has_g=has_g,
+            fuse_softplus=fuse_softplus,
+            has_dt_bias=has_dt_bias,
             use_qk_l2norm=use_qk_l2norm,
+            fuse_norm=fuse_norm,
+            has_norm_weight=has_norm_weight,
+            has_norm_gate=has_norm_gate,
+            norm_gate_silu=norm_gate_silu,
             has_state=has_state,
             has_state_indices=has_state_indices,
             has_pending=has_pending,
@@ -1244,6 +1540,7 @@ def _launch_gdn_recurrent(
             num_warps=num_warps,
             **lds_only_fence_options(rec_sched.lds_only_fences),
         )
+    return fuse_norm
 
 
 def _launch_gdn_chunked(
@@ -1254,13 +1551,16 @@ def _launch_gdn_chunked(
     beta: torch.Tensor,
     output: torch.Tensor,
     *,
+    a_log: torch.Tensor | None,
+    dt_bias: torch.Tensor | None,
     scale: float,
     use_qk_l2norm: bool,
     l2norm_eps: float,
+    out_norm: _GdnOutNorm | None,
     state: torch.Tensor | None,
     state_indices: torch.Tensor | None,
     commit: bool,
-) -> None:
+) -> bool:
     batch, seq_len, h_k, d_k = query.shape
     h_v = value.shape[2]
     d_v = value.shape[3]
@@ -1269,6 +1569,8 @@ def _launch_gdn_chunked(
     dtype = query.dtype
     is_fp32 = dtype is torch.float32
     has_g = g is not None
+    fuse_softplus = a_log is not None
+    has_dt_bias = fuse_softplus and dt_bias is not None
     has_state = state is not None and state.shape[0] > 0
     has_state_indices = has_state and state_indices is not None
 
@@ -1282,6 +1584,22 @@ def _launch_gdn_chunked(
         block_k=block_k,
         d_v=d_v,
     )
+    fuse_norm = out_norm is not None and sched.out_block_v >= d_v
+    (
+        norm_weight,
+        norm_gate,
+        norm_eps,
+        norm_weight_offset,
+        has_norm_weight,
+        has_norm_gate,
+        norm_gate_silu,
+        stride_nwh,
+        stride_nw,
+        stride_zb,
+        stride_zt,
+        stride_zh,
+        stride_zd,
+    ) = _unpack_out_norm(out_norm, fuse_norm=fuse_norm)
 
     # Head-major [B, H, T, D] / [B, H, T] scratch views keep every 64-token chunk contiguous.
     q_prep = torch.empty((batch, h_k, seq_len, d_k), dtype=dtype, device=device).transpose(1, 2)
@@ -1311,6 +1629,8 @@ def _launch_gdn_chunked(
     v_new_buf = torch.empty((batch, h_v, seq_len, d_v), dtype=dtype, device=device).transpose(1, 2)
 
     stride_gb, stride_gt, stride_gh = g.stride() if g is not None else (0, 0, 0)
+    stride_alog = a_log.stride(0) if a_log is not None else 0
+    stride_dt = dt_bias.stride(0) if has_dt_bias and dt_bias is not None else 0
     stride_gcb, stride_gct, stride_gch = g_cum.stride() if g_cum is not None else (0, 0, 0)
     if has_state:
         assert state is not None
@@ -1350,6 +1670,8 @@ def _launch_gdn_chunked(
             k_prep,
             g if has_g else None,
             beta,
+            a_log if fuse_softplus else None,
+            dt_bias if has_dt_bias else None,
             g_cum if has_g else None,
             a_buf,
             seq_len,
@@ -1363,6 +1685,8 @@ def _launch_gdn_chunked(
             stride_gt,
             stride_gh,
             *beta.stride(),
+            stride_alog,
+            stride_dt,
             stride_gcb,
             stride_gct,
             stride_gch,
@@ -1370,6 +1694,8 @@ def _launch_gdn_chunked(
             a_buf.stride(1),
             a_buf.stride(2),
             has_g=has_g,
+            fuse_softplus=fuse_softplus,
+            has_dt_bias=has_dt_bias,
             is_fp32=is_fp32,
             chunk_size=_CHUNK_SIZE,
             block_k=block_k,
@@ -1421,6 +1747,7 @@ def _launch_gdn_chunked(
             u_buf.stride(1),
             u_buf.stride(2),
             has_g=has_g,
+            fuse_softplus=fuse_softplus,
             is_fp32=is_fp32,
             chunk_size=_CHUNK_SIZE,
             block_d=sched.wy_block_d,
@@ -1490,6 +1817,8 @@ def _launch_gdn_chunked(
             h_buf,
             v_new_buf,
             g_cum if has_g else None,
+            norm_weight if has_norm_weight else None,
+            norm_gate if has_norm_gate else None,
             output,
             seq_len,
             h_v,
@@ -1497,6 +1826,8 @@ def _launch_gdn_chunked(
             d_v,
             gqa_ratio,
             scale,
+            norm_eps,
+            norm_weight_offset,
             q_prep.stride(0),
             q_prep.stride(1),
             q_prep.stride(2),
@@ -1512,10 +1843,20 @@ def _launch_gdn_chunked(
             stride_gcb,
             stride_gct,
             stride_gch,
+            stride_nwh,
+            stride_nw,
+            stride_zb,
+            stride_zt,
+            stride_zh,
+            stride_zd,
             output.stride(0),
             output.stride(1),
             output.stride(2),
             has_g=has_g,
+            fuse_norm=fuse_norm,
+            has_norm_weight=has_norm_weight,
+            has_norm_gate=has_norm_gate,
+            norm_gate_silu=norm_gate_silu,
             is_fp32=is_fp32,
             pre_decay_q=sched.out_pre_decay_q,
             chunk_size=_CHUNK_SIZE,
@@ -1525,6 +1866,7 @@ def _launch_gdn_chunked(
             num_stages=sched.out_stages,
             **fence_opts,
         )
+    return fuse_norm
 
 
 def gated_delta_net_triton(
@@ -1534,9 +1876,16 @@ def gated_delta_net_triton(
     g: torch.Tensor | None,
     beta: torch.Tensor,
     *,
+    a_log: torch.Tensor | None = None,
+    dt_bias: torch.Tensor | None = None,
     scale: float,
     use_qk_l2norm: bool,
     l2norm_eps: float,
+    norm_weight: torch.Tensor | None = None,
+    norm_eps: float | None = None,
+    norm_weight_offset: float = 0.0,
+    norm_gate: torch.Tensor | None = None,
+    norm_gate_type: NormGateType = "silu",
     state: torch.Tensor | None,
     state_indices: torch.Tensor | None,
     pending_key: torch.Tensor | None,
@@ -1559,6 +1908,12 @@ def gated_delta_net_triton(
     if seq_len == 0 and not (has_state and has_pending):
         return output
 
+    out_norm = (
+        _GdnOutNorm(norm_weight, norm_eps, norm_weight_offset, norm_gate, norm_gate_type)
+        if norm_eps is not None
+        else None
+    )
+
     # Keep indexed pending replay on the fused recurrent path so out-of-range guard
     # slots retain their replayed state in registers while skipping state writeback.
     if (
@@ -1566,17 +1921,20 @@ def gated_delta_net_triton(
         or d_k > _CHUNK_MAX_DK
         or (has_pending and has_state and state_indices is not None)
     ):
-        _launch_gdn_recurrent(
+        norm_fused = _launch_gdn_recurrent(
             query,
             key,
             value,
             g,
             beta,
             output,
+            a_log=a_log,
+            dt_bias=dt_bias,
             seq_len=seq_len,
             scale=scale,
             use_qk_l2norm=use_qk_l2norm,
             l2norm_eps=l2norm_eps,
+            out_norm=out_norm,
             state=state,
             state_indices=state_indices,
             pending_key=pending_key,
@@ -1586,13 +1944,17 @@ def gated_delta_net_triton(
             pending_len=pending_len,
             commit=commit,
         )
-        return output
-
-    chunk_state = state
-    chunk_state_indices = state_indices
-    chunk_commit = commit
-    if has_pending:
-        if has_state:
+    else:
+        chunk_state = state
+        chunk_state_indices = state_indices
+        chunk_commit = commit
+        if has_pending:
+            if not has_state:
+                chunk_state = torch.zeros(
+                    (batch, h_v, d_k, d_v), dtype=torch.float32, device=query.device
+                )
+                chunk_state_indices = None
+                chunk_commit = False
             _launch_gdn_recurrent(
                 query,
                 key,
@@ -1600,12 +1962,15 @@ def gated_delta_net_triton(
                 g,
                 beta,
                 output,
+                a_log=a_log,
+                dt_bias=dt_bias,
                 seq_len=0,
                 scale=scale,
                 use_qk_l2norm=use_qk_l2norm,
                 l2norm_eps=l2norm_eps,
-                state=state,
-                state_indices=state_indices,
+                out_norm=None,
+                state=chunk_state,
+                state_indices=chunk_state_indices,
                 pending_key=pending_key,
                 pending_value=pending_value,
                 pending_g=pending_g,
@@ -1613,48 +1978,34 @@ def gated_delta_net_triton(
                 pending_len=pending_len,
                 commit=True,
             )
-        else:
-            tmp_state = torch.zeros(
-                (batch, h_v, d_k, d_v), dtype=torch.float32, device=query.device
-            )
-            _launch_gdn_recurrent(
-                query,
-                key,
-                value,
-                g,
-                beta,
-                output,
-                seq_len=0,
-                scale=scale,
-                use_qk_l2norm=use_qk_l2norm,
-                l2norm_eps=l2norm_eps,
-                state=tmp_state,
-                state_indices=None,
-                pending_key=pending_key,
-                pending_value=pending_value,
-                pending_g=pending_g,
-                pending_beta=pending_beta,
-                pending_len=pending_len,
-                commit=True,
-            )
-            chunk_state = tmp_state
-            chunk_state_indices = None
-            chunk_commit = False
 
-    _launch_gdn_chunked(
-        query,
-        key,
-        value,
-        g,
-        beta,
-        output,
-        scale=scale,
-        use_qk_l2norm=use_qk_l2norm,
-        l2norm_eps=l2norm_eps,
-        state=chunk_state,
-        state_indices=chunk_state_indices,
-        commit=chunk_commit,
-    )
+        norm_fused = _launch_gdn_chunked(
+            query,
+            key,
+            value,
+            g,
+            beta,
+            output,
+            a_log=a_log,
+            dt_bias=dt_bias,
+            scale=scale,
+            use_qk_l2norm=use_qk_l2norm,
+            l2norm_eps=l2norm_eps,
+            out_norm=out_norm,
+            state=chunk_state,
+            state_indices=chunk_state_indices,
+            commit=chunk_commit,
+        )
+
+    if out_norm is not None and not norm_fused and seq_len > 0:
+        return rms_norm_impl(
+            output,
+            out_norm.weight,
+            gate=out_norm.gate,
+            gate_type=out_norm.gate_type,
+            eps=out_norm.eps,
+            weight_offset=out_norm.weight_offset,
+        )
     return output
 
 

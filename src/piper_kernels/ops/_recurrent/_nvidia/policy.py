@@ -11,7 +11,7 @@ import torch
 
 from piper_kernels._triton.targets import AcceleratorTarget
 
-from .._schedule import GdnChunkSchedule, GdnRecurrentSchedule
+from .._schedule import GdnChunkSchedule, GdnRecurrentSchedule, next_pow2
 
 
 def supports_target(target: AcceleratorTarget) -> bool:
@@ -19,9 +19,20 @@ def supports_target(target: AcceleratorTarget) -> bool:
     return target.is_nvidia_cuda and target.cuda_capability_at_least(8, 0)
 
 
-def select_gdn_recurrent_schedule(target: AcceleratorTarget, block_k: int) -> GdnRecurrentSchedule:
-    """Return ``GdnRecurrentSchedule`` for ``gdn_recurrent_kernel`` on SM80+ ``target``."""
+def select_gdn_recurrent_schedule(
+    target: AcceleratorTarget,
+    block_k: int,
+    *,
+    d_v: int = 0,
+    has_rms_norm: bool = False,
+) -> GdnRecurrentSchedule:
+    """Return zero-spill ``GdnRecurrentSchedule`` for ``gdn_recurrent_kernel`` on SM80+."""
     del target
+    if has_rms_norm and block_k <= 64 and 0 < d_v <= 64:
+        # Hold full d_v <= 64 heads in-register (0 spills across SM80-SM121); for wider
+        # d_k/d_v = 128 heads, keep 16-wide split-V CTAs to saturate 82-170 SMs cleanly.
+        full_v = max(16, next_pow2(d_v))
+        return GdnRecurrentSchedule(block_v=full_v, num_warps=8 if full_v > 32 else 2)
     if block_k <= 64:
         return GdnRecurrentSchedule(block_v=32, num_warps=2)
     if block_k <= 128:
