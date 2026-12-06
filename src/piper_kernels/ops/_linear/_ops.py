@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 from collections.abc import Sequence
 from contextlib import AbstractContextManager, nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Literal, TypeGuard
 
 import torch
@@ -1700,6 +1700,7 @@ def _normalize_projection(spec: LinearProjectionSpec) -> tuple[torch.Tensor, tor
 
 
 type _PrepDescriptor = tuple[PreparedInputFormat, torch.dtype, int, torch.Tensor | None]
+type _PreparedSpec = tuple[torch.Tensor, torch.Tensor | None, int | torch.SymInt, _PrepDescriptor]
 
 
 def _weight_prep_descriptor(weight: torch.Tensor) -> _PrepDescriptor:
@@ -1737,9 +1738,7 @@ def _find_matching_prepared_index(
 
 
 def _group_batched_projections(
-    prepared_specs: Sequence[
-        tuple[torch.Tensor, torch.Tensor | None, int | torch.SymInt, _PrepDescriptor]
-    ],
+    prepared_specs: Sequence[_PreparedSpec],
     prepared_per_spec: Sequence[tuple[int, PreparedInput]],
 ) -> tuple[
     dict[tuple[int, torch.dtype], list[tuple[int, ConvRotInt8Tensor, torch.Tensor | None]]],
@@ -1787,9 +1786,7 @@ def _group_batched_projections(
 
 
 def _execute_batched_projections(
-    prepared_specs: Sequence[
-        tuple[torch.Tensor, torch.Tensor | None, int | torch.SymInt, _PrepDescriptor]
-    ],
+    prepared_specs: Sequence[_PreparedSpec],
     prepared_per_spec: Sequence[tuple[int, PreparedInput]],
 ) -> tuple[torch.Tensor, ...]:
     """Batch compatible sibling INT8, Trellis, and float projections into fused launches."""
@@ -1834,7 +1831,9 @@ def _execute_batched_projections(
             outputs[idx] = out
 
     for (_prep_idx, _dtype), entries in float_groups.items():
-        if len(entries) < 2:
+        if len(entries) < 2 and not _multi_gemv_triton.is_single_narrow_gemv_eligible(
+            entries[0][1]
+        ):
             continue
         prepared = prepared_per_spec[entries[0][0]][1]
         batch_outs = _multi_gemv_triton.unquantized_linear_projections(
@@ -1941,13 +1940,8 @@ def _convert_projection_specs(
     ],
     *,
     warmup_only: bool = False,
-) -> tuple[
-    list[tuple[torch.Tensor, torch.Tensor | None, int | torch.SymInt, _PrepDescriptor]],
-    int,
-]:
-    prepared_specs: list[
-        tuple[torch.Tensor, torch.Tensor | None, int | torch.SymInt, _PrepDescriptor]
-    ] = []
+) -> tuple[list[_PreparedSpec], int]:
+    prepared_specs: list[_PreparedSpec] = []
     unique_descriptors: list[_PrepDescriptor] = []
     for weight, weight_dtype, bias, bias_dtype, in_features in validated_specs:
         converted_weight = _cast_for_autocast(weight, weight_dtype)
@@ -1972,38 +1966,81 @@ def _convert_projection_specs(
     return prepared_specs, len(unique_descriptors)
 
 
-def _warmup_linear_projections(
+def _prepare_projection_inputs(
     converted_input: torch.Tensor,
-    prepared_specs: Sequence[
-        tuple[torch.Tensor, torch.Tensor | None, int | torch.SymInt, _PrepDescriptor]
-    ],
+    prepared_specs: Sequence[_PreparedSpec],
     num_unique_descriptors: int,
     leading_shape: tuple[int | torch.SymInt, ...],
     activation_spec: ActivationSpec,
     norm_spec: _NormSpec | None,
-    collective_spec: _CollectiveSpec,
-) -> tuple[torch.Tensor, ...]:
-    if num_unique_descriptors > 1:
-        _apply_collective_norm_or_residual(converted_input, collective_spec, norm_spec)
-    else:
-        first_weight, _, first_in_features, _ = prepared_specs[0]
-        _prepare_validated_input(
-            converted_input,
-            first_weight,
-            leading_shape,
-            first_in_features,
-            activation_spec,
-            norm_spec,
-            collective_spec,
+    collective_spec: _CollectiveSpec | None,
+    *,
+    warmup_only: bool = False,
+) -> list[tuple[int, PreparedInput]]:
+    """Prepare and deduplicate sibling inputs, fusing ``norm_out`` into ConvRot when eligible."""
+    cache: list[tuple[_PrepDescriptor, PreparedInput]] = []
+    prep_input = converted_input
+    prep_norm_spec = norm_spec
+    prep_collective_spec = collective_spec
+    if (norm_spec is not None or collective_spec is not None) and num_unique_descriptors > 1:
+        can_fuse_norm_out = (
+            norm_spec is not None
+            and norm_spec.has_rms_norm
+            and activation_spec.activation_fn is None
+            and not activation_spec.up_first
         )
-    return tuple(
-        torch.empty(
-            (*leading_shape, w.shape[0]),
-            dtype=w.dtype,
-            device=converted_input.device,
+        quant_spec = (
+            next((s for s in prepared_specs if s[3][0] == "convrot_int8"), None)
+            if can_fuse_norm_out
+            else None
         )
-        for w, _, _, _ in prepared_specs
-    )
+        if quant_spec is not None:
+            assert norm_spec is not None
+            quant_weight, _, quant_in_features, quant_descriptor = quant_spec
+            norm_buf = torch.empty(
+                converted_input.shape,
+                dtype=converted_input.dtype,
+                device=converted_input.device,
+            )
+            fused_prepared = _prepare_validated_input(
+                converted_input,
+                quant_weight,
+                leading_shape,
+                quant_in_features,
+                activation_spec,
+                replace(norm_spec, norm_out=norm_buf),
+                collective_spec,
+            )
+            cache.append((quant_descriptor, fused_prepared))
+            prep_input = norm_buf.flatten(-2) if norm_spec.flatten_groups else norm_buf
+        else:
+            prep_input = _apply_collective_norm_or_residual(
+                converted_input, collective_spec, norm_spec
+            )
+        if warmup_only:
+            return []
+        prep_norm_spec = None
+        prep_collective_spec = None
+
+    prepared_per_spec: list[tuple[int, PreparedInput]] = []
+    for converted_weight, _canonical_bias, in_features, descriptor in prepared_specs:
+        match_idx = _find_matching_prepared_index(cache, descriptor)
+        if match_idx is None:
+            prepared = _prepare_validated_input(
+                prep_input,
+                converted_weight,
+                leading_shape,
+                in_features,
+                activation_spec,
+                prep_norm_spec,
+                prep_collective_spec,
+            )
+            if warmup_only:
+                return []
+            match_idx = len(cache)
+            cache.append((descriptor, prepared))
+        prepared_per_spec.append((match_idx, cache[match_idx][1]))
+    return prepared_per_spec
 
 
 def linear_projections(  # noqa: PLR0913
@@ -2041,8 +2078,9 @@ def linear_projections(  # noqa: PLR0913
     siblings share one preparation descriptor, ``(all_reduce +) (residual_add +)
     (rms_norm | input_gate)`` fuses directly into that single preparation pass; when
     siblings span multiple preparation formats, the collective, residual update, and
-    norm/gate run once up front so neither ``mailbox`` nor ``residual`` is ever
-    applied twice.
+    norm/gate still run once (fusing ``norm_out`` into the first ``ConvRot``
+    preparation pass whenever ``norm_*`` is active) so neither ``mailbox`` nor
+    ``residual`` is ever applied twice.
     """
     validated_input = _validate_input_metadata(input, "linear_projections")
     if isinstance(projections, torch.Tensor):
@@ -2150,43 +2188,25 @@ def linear_projections(  # noqa: PLR0913
     prepared_specs, num_unique_descriptors = _convert_projection_specs(
         validated_specs, warmup_only=warmup_only
     )
+    prepared_per_spec = _prepare_projection_inputs(
+        converted_input,
+        prepared_specs,
+        num_unique_descriptors,
+        leading_shape,
+        activation_spec,
+        norm_spec,
+        collective_spec,
+        warmup_only=warmup_only,
+    )
     if warmup_only:
-        assert collective_spec is not None
-        return _warmup_linear_projections(
-            converted_input,
-            prepared_specs,
-            num_unique_descriptors,
-            leading_shape,
-            activation_spec,
-            norm_spec,
-            collective_spec,
-        )
-    if (norm_spec is not None or collective_spec is not None) and num_unique_descriptors > 1:
-        prep_input = _apply_collective_norm_or_residual(converted_input, collective_spec, norm_spec)
-        prep_norm_spec: _NormSpec | None = None
-        prep_collective_spec: _CollectiveSpec | None = None
-    else:
-        prep_input = converted_input
-        prep_norm_spec = norm_spec
-        prep_collective_spec = collective_spec
-
-    cache: list[tuple[_PrepDescriptor, PreparedInput]] = []
-    prepared_per_spec: list[tuple[int, PreparedInput]] = []
-    for converted_weight, _canonical_bias, in_features, descriptor in prepared_specs:
-        match_idx = _find_matching_prepared_index(cache, descriptor)
-        if match_idx is None:
-            prepared = _prepare_validated_input(
-                prep_input,
-                converted_weight,
-                leading_shape,
-                in_features,
-                activation_spec,
-                prep_norm_spec,
-                prep_collective_spec,
+        return tuple(
+            torch.empty(
+                (*leading_shape, w.shape[0]),
+                dtype=w.dtype,
+                device=converted_input.device,
             )
-            match_idx = len(cache)
-            cache.append((descriptor, prepared))
-        prepared_per_spec.append((match_idx, cache[match_idx][1]))
+            for w, _, _, _ in prepared_specs
+        )
     return _execute_batched_projections(prepared_specs, prepared_per_spec)
 
 
