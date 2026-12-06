@@ -24,6 +24,38 @@ def _stable_topk(values: torch.Tensor, top_k: int) -> tuple[torch.Tensor, torch.
     return sorted_vals[..., :top_k], sorted_ids[..., :top_k]
 
 
+def _append_shared_experts_reference(
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    *,
+    num_experts: int,
+    num_shared_experts: int,
+    shared_logits: torch.Tensor | None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    if num_shared_experts == 0:
+        return topk_ids.contiguous(), topk_weights.contiguous()
+    leading = topk_ids.shape[:-1]
+    device = topk_ids.device
+    shared_ids = torch.arange(
+        num_experts,
+        num_experts + num_shared_experts,
+        device=device,
+        dtype=torch.int32,
+    ).expand(*leading, num_shared_experts)
+    if shared_logits is not None:
+        shared_weights = torch.sigmoid(shared_logits.to(torch.float32))
+        if shared_weights.shape[-1] == 1 and num_shared_experts > 1:
+            shared_weights = shared_weights.expand(*leading, num_shared_experts)
+    else:
+        shared_weights = torch.ones(
+            (*leading, num_shared_experts), dtype=torch.float32, device=device
+        )
+    return (
+        torch.cat((topk_ids, shared_ids), dim=-1).contiguous(),
+        torch.cat((topk_weights, shared_weights), dim=-1).contiguous(),
+    )
+
+
 def moe_router_topk_reference(
     logits: torch.Tensor,
     *,
@@ -33,8 +65,10 @@ def moe_router_topk_reference(
     renormalize: bool = True,
     correction_bias: torch.Tensor | None = None,
     scaling_factor: float = 1.0,
+    num_shared_experts: int = 0,
+    shared_logits: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Apply FP32 router scoring, top-k selection, renormalization, and scaling to logits.
+    """Apply FP32 router scoring, top-k selection, renormalization, scaling, and shared append.
 
     Args:
         logits: Router logits of shape ``[..., num_experts]``.
@@ -44,10 +78,15 @@ def moe_router_topk_reference(
         renormalize: Whether to normalize selected weights so they sum to 1 before scaling.
         correction_bias: Optional selection-only bias ``[num_experts]`` added to routing
             scores strictly for expert selection (weights come from unbiased scores).
-        scaling_factor: Scalar multiplier applied to the final routing weights.
+        scaling_factor: Scalar multiplier applied to the routed top-k weights.
+        num_shared_experts: Number of always-on shared expert slots appended after ``top_k``
+            with logical expert IDs ``[num_experts, ..., num_experts + num_shared_experts - 1]``.
+        shared_logits: Optional pre-sigmoid shared-expert gate logits ``[..., 1]`` or
+            ``[..., num_shared_experts]``; when ``None``, shared weights default to ``1.0``.
 
     Returns:
-        ``(topk_ids, topk_weights)`` with shapes ``[..., top_k]`` in ``int32`` and ``float32``.
+        ``(topk_ids, topk_weights)`` with shapes ``[..., top_k + num_shared_experts]`` in
+        ``int32`` and ``float32``.
     """
     resolved_scoring = validate_moe_router_scoring(scoring)
     with _autocast_disabled(logits.device):
@@ -82,7 +121,13 @@ def moe_router_topk_reference(
         if scaling_factor != 1.0:
             topk_weights = topk_weights * scaling_factor
 
-        return topk_ids.to(torch.int32).contiguous(), topk_weights.to(torch.float32).contiguous()
+        return _append_shared_experts_reference(
+            topk_ids.to(torch.int32),
+            topk_weights.to(torch.float32),
+            num_experts=logits.shape[-1],
+            num_shared_experts=num_shared_experts,
+            shared_logits=shared_logits,
+        )
 
 
 def moe_router_reference(
@@ -95,9 +140,11 @@ def moe_router_reference(
     renormalize: bool = True,
     correction_bias: torch.Tensor | None = None,
     scaling_factor: float = 1.0,
+    num_shared_experts: int | None = None,
+    shared_gate_weight: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Reference FP32 MoE router projection, scoring, top-k selection, and weighting."""
-    resolved_scoring, resolved_scale = validate_moe_router(
+    """Reference FP32 MoE router projection, scoring, top-k selection, and shared-expert append."""
+    resolved_scoring, resolved_scale, resolved_shared = validate_moe_router(
         input,
         weight,
         top_k=top_k,
@@ -106,15 +153,24 @@ def moe_router_reference(
         renormalize=renormalize,
         correction_bias=correction_bias,
         scaling_factor=scaling_factor,
+        num_shared_experts=num_shared_experts,
+        shared_gate_weight=shared_gate_weight,
     )
     leading = input.shape[:-1]
+    total_k = top_k + resolved_shared
     if input.numel() == 0:
         return (
-            torch.empty((*leading, top_k), dtype=torch.int32, device=input.device),
-            torch.empty((*leading, top_k), dtype=torch.float32, device=input.device),
+            torch.empty((*leading, total_k), dtype=torch.int32, device=input.device),
+            torch.empty((*leading, total_k), dtype=torch.float32, device=input.device),
         )
     with _autocast_disabled(input.device):
-        logits = F.linear(input.to(torch.float32), weight.to(torch.float32))
+        x_f32 = input.to(torch.float32)
+        logits = F.linear(x_f32, weight.to(torch.float32))
+        shared_logits = (
+            F.linear(x_f32, shared_gate_weight.to(torch.float32))
+            if shared_gate_weight is not None
+            else None
+        )
         return moe_router_topk_reference(
             logits,
             top_k=top_k,
@@ -123,6 +179,8 @@ def moe_router_reference(
             renormalize=renormalize,
             correction_bias=correction_bias,
             scaling_factor=resolved_scale,
+            num_shared_experts=resolved_shared,
+            shared_logits=shared_logits,
         )
 
 

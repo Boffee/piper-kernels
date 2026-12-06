@@ -36,6 +36,37 @@ def _check_equal_dim(
         raise ValueError(f"{message}, got {actual} and {expected}")
 
 
+def _validate_weight_2d(
+    tensor: torch.Tensor,
+    *,
+    name: str,
+    rows_label: str,
+    hidden_size: int | torch.SymInt,
+    device: torch.device,
+    input_dtype: torch.dtype,
+) -> int | torch.SymInt:
+    require_strided(tensor, name=name)
+    if tensor.ndim != 2:
+        raise ValueError(
+            f"moe_router {name} must be 2-D [{rows_label}, hidden_size], got {tuple(tensor.shape)}"
+        )
+    if tensor.device != device:
+        raise ValueError(f"moe_router {name} must be on {device}, got {tensor.device}")
+    if tensor.dtype not in (input_dtype, torch.float32):
+        raise ValueError(
+            f"moe_router {name} dtype must match input ({input_dtype}) or float32, "
+            f"got {tensor.dtype}"
+        )
+    num_rows, weight_hidden = tensor.shape
+    _check_positive_dim(num_rows, rows_label)
+    _check_equal_dim(
+        weight_hidden,
+        hidden_size,
+        f"moe_router {name} hidden_size must match input.shape[-1]",
+    )
+    return num_rows
+
+
 def _validate_optional_expert_vector(
     tensor: torch.Tensor | None,
     *,
@@ -62,6 +93,62 @@ def _validate_optional_expert_vector(
     )
 
 
+def _validate_shared_experts(
+    *,
+    num_shared_experts: int | torch.SymInt | None,
+    shared_gate_weight: torch.Tensor | None,
+    hidden_size: int | torch.SymInt,
+    device: torch.device,
+    input_dtype: torch.dtype,
+) -> int | torch.SymInt:
+    if num_shared_experts is not None:
+        if isinstance(num_shared_experts, bool) or not isinstance(
+            num_shared_experts, (int, torch.SymInt)
+        ):
+            raise TypeError(
+                "moe_router num_shared_experts must be an integer or None, "
+                f"got {type(num_shared_experts).__name__}"
+            )
+        if isinstance(num_shared_experts, torch.SymInt):
+            torch._check(
+                num_shared_experts >= 0,
+                lambda: "moe_router num_shared_experts must be >= 0",
+            )
+        elif num_shared_experts < 0:
+            raise ValueError(
+                f"moe_router num_shared_experts must be >= 0, got {num_shared_experts}"
+            )
+
+    if shared_gate_weight is None:
+        return 0 if num_shared_experts is None else num_shared_experts
+
+    num_shared_gates = _validate_weight_2d(
+        shared_gate_weight,
+        name="shared_gate_weight",
+        rows_label="num_shared_gates",
+        hidden_size=hidden_size,
+        device=device,
+        input_dtype=input_dtype,
+    )
+    if num_shared_experts is None:
+        return num_shared_gates
+    _check_positive_dim(num_shared_experts, "num_shared_experts")
+    if isinstance(num_shared_gates, torch.SymInt) or isinstance(num_shared_experts, torch.SymInt):
+        torch._check(
+            (num_shared_gates == 1) | (num_shared_experts == num_shared_gates),
+            lambda: (
+                "moe_router num_shared_experts must match shared_gate_weight rows "
+                "unless shared_gate_weight has 1 row"
+            ),
+        )
+    elif num_shared_gates not in (1, num_shared_experts):
+        raise ValueError(
+            f"moe_router num_shared_experts ({num_shared_experts}) must match "
+            f"shared_gate_weight rows ({num_shared_gates}) unless shared_gate_weight has 1 row"
+        )
+    return num_shared_experts
+
+
 def validate_moe_router_scoring(scoring: str) -> MoERouterScoring:
     """Validate and narrow a router scoring function name."""
     if not isinstance(scoring, str):
@@ -81,7 +168,9 @@ def validate_moe_router(
     renormalize: bool = True,
     correction_bias: torch.Tensor | None = None,
     scaling_factor: float = 1.0,
-) -> tuple[MoERouterScoring, float]:
+    num_shared_experts: int | None = None,
+    shared_gate_weight: torch.Tensor | None = None,
+) -> tuple[MoERouterScoring, float, int]:
     """Validate all metadata, shapes, dtypes, devices, and scalar flags for ``moe_router``."""
     require_strided(input, name="input")
     if input.ndim < 1:
@@ -96,25 +185,13 @@ def validate_moe_router(
     _check_positive_dim(hidden_size, "hidden_size")
     device = input.device
 
-    require_strided(weight, name="weight")
-    if weight.ndim != 2:
-        raise ValueError(
-            f"moe_router weight must be 2-D [num_experts, hidden_size], got {tuple(weight.shape)}"
-        )
-    if weight.device != device:
-        raise ValueError(f"moe_router weight must be on {device}, got {weight.device}")
-    allowed_weight_dtypes = (input.dtype, torch.float32)
-    if weight.dtype not in allowed_weight_dtypes:
-        raise ValueError(
-            f"moe_router weight dtype must match input ({input.dtype}) or float32, "
-            f"got {weight.dtype}"
-        )
-    num_experts, weight_hidden = weight.shape
-    _check_positive_dim(num_experts, "num_experts")
-    _check_equal_dim(
-        weight_hidden,
-        hidden_size,
-        "moe_router weight hidden_size must match input.shape[-1]",
+    num_experts = _validate_weight_2d(
+        weight,
+        name="weight",
+        rows_label="num_experts",
+        hidden_size=hidden_size,
+        device=device,
+        input_dtype=input.dtype,
     )
 
     if isinstance(top_k, bool) or not isinstance(top_k, (int, torch.SymInt)):
@@ -150,8 +227,15 @@ def validate_moe_router(
         device=device,
         allowed_dtypes=allowed_vec_dtypes,
     )
+    resolved_shared = _validate_shared_experts(
+        num_shared_experts=num_shared_experts,
+        shared_gate_weight=shared_gate_weight,
+        hidden_size=hidden_size,
+        device=device,
+        input_dtype=input.dtype,
+    )
 
-    return resolved_scoring, resolved_scale
+    return resolved_scoring, resolved_scale, cast(int, resolved_shared)
 
 
 __all__ = [
