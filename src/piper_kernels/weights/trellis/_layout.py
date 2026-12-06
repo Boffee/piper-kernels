@@ -6,9 +6,11 @@ that vary per tensor (``TrellisLayout``) and the constants the format fixes.
 
 from __future__ import annotations
 
-import math
 from dataclasses import dataclass
-from fractions import Fraction
+
+import torch
+
+from piper_kernels._validation import validate_finite_float
 
 VECTOR_DIM = 2
 """Weights decoded per trellis state: each state produces a pair ``(w_{2t}, w_{2t+1})``."""
@@ -106,6 +108,23 @@ class TrellisLayout:
             raise TypeError(f"trellis bytes_per_block must be an integer, got {bytes_per_block!r}")
         return cls(block_size, 8 * (bytes_per_block - WRAP_GUARD_BYTES))
 
+    @classmethod
+    def from_code_bits(cls, block_size: int, code_bits: float) -> TrellisLayout:
+        """The layout encoding ``block_size`` weights at exact payload rate ``code_bits``."""
+        size = validate_block_size(block_size)
+        rate = validate_finite_float(
+            code_bits,
+            "trellis code_bits must be finite",
+            type_message="trellis code_bits must be a real number",
+        )
+        supported = supported_code_bits(size)
+        if rate not in supported:
+            raise ValueError(
+                f"trellis code_bits for block size {size} must be one of {supported}, "
+                f"got {code_bits!r}"
+            )
+        return cls(size, int(rate * size))
+
     @property
     def num_steps(self) -> int:
         """Number of V=2 trellis steps (18-bit state windows) per block."""
@@ -115,6 +134,11 @@ class TrellisLayout:
     def step_bits(self) -> int:
         """Constant code bits shifted in at every V=2 step (in ``[4, 12]``)."""
         return self.block_bits // self.num_steps
+
+    @property
+    def code_bits(self) -> float:
+        """Payload code bits per weight (``step_bits / 2``, in ``[2.0, 6.0]``)."""
+        return self.step_bits / VECTOR_DIM
 
     @property
     def code_bytes(self) -> int:
@@ -172,35 +196,83 @@ def resolve_block_size(in_features: int) -> int:
     raise ValueError(f"trellis rows must be a positive multiple of 16 wide, got {in_features}")
 
 
-def resolve_layout(in_features: int, bits_per_weight: float) -> TrellisLayout:
-    """The layout that encodes ``in_features``-wide rows in at most ``bits_per_weight``.
+def _step_bits_unit(size: int) -> int:
+    """Required integer multiple of ``step_bits`` for validated ``block_size``."""
+    return (8 * block_width_step(size)) // (size // VECTOR_DIM)
 
-    ``bits_per_weight`` counts each block's code bits and its 8-bit scale; a block of
-    ``resolve_block_size(in_features)`` weights takes the largest constant-stride
-    width multiple (``block_width_step(block_size)`` bytes) within it. Raises
-    ``ValueError`` when that leaves a block outside 2 to 6 code bits per weight.
+
+def supported_code_bits(block_size: int) -> tuple[float, ...]:
+    """Exact payload ``code_bits`` rungs supported for ``block_size``.
+
+    Each V=2 trellis step shifts a constant integer ``step_bits`` in ``[4, 12]``
+    aligned to 4-byte block storage, yielding 0.5-bit steps for block sizes
+    ``64..256``, 1.0-bit steps for ``32``, and 2.0-bit steps for ``16``.
     """
-    block_size = resolve_block_size(in_features)
-    if isinstance(bits_per_weight, bool) or not isinstance(bits_per_weight, (int, float)):
-        raise TypeError(f"trellis bits_per_weight must be a real number, got {bits_per_weight!r}")
-    try:
-        budget = math.floor(Fraction(bits_per_weight) * block_size) - BLOCK_OVERHEAD_BITS
-    except (OverflowError, ValueError) as error:
+    size = validate_block_size(block_size)
+    unit = _step_bits_unit(size)
+    return tuple(step / VECTOR_DIM for step in range(MIN_STEP_BITS, MAX_STEP_BITS + 1, unit))
+
+
+def _validate_code_bits_tensor(
+    code_bits: torch.Tensor,
+    *,
+    expected_shape: tuple[int, ...],
+    weight_device: torch.device,
+) -> None:
+    if code_bits.layout is not torch.strided:
+        raise ValueError("trellis code_bits tensor must use strided layout")
+    if code_bits.device.type == "meta":
+        raise ValueError("trellis code_bits tensor cannot reside on a meta device")
+    if code_bits.device.type != "cpu" and code_bits.device != weight_device:
         raise ValueError(
-            f"trellis bits_per_weight must be finite, got {bits_per_weight!r}"
-        ) from error
-    step_bits_unit = 8 * block_width_step(block_size)
-    block_bits = budget - budget % step_bits_unit
-    lowest, highest = _code_bits_bounds(block_size)
-    if not lowest <= block_bits <= highest:
-        low = (lowest + BLOCK_OVERHEAD_BITS) / block_size
-        high = (highest + BLOCK_OVERHEAD_BITS) / block_size
-        raise ValueError(
-            f"trellis rows {in_features} wide take blocks of {block_size} weights, which "
-            f"store {low:g} to {high:g} bits per weight with their scales, "
-            f"got {bits_per_weight}"
+            f"trellis code_bits tensor device {code_bits.device} must be cpu or match "
+            f"weight device {weight_device}"
         )
-    return TrellisLayout(block_size, block_bits)
+    if code_bits.dtype is torch.bool or code_bits.is_complex():
+        raise ValueError(
+            f"trellis code_bits tensor must have real numeric dtype, got {code_bits.dtype}"
+        )
+    if tuple(code_bits.shape) != expected_shape:
+        raise ValueError(
+            f"trellis code_bits tensor must have shape {expected_shape}, "
+            f"got {tuple(code_bits.shape)}"
+        )
+
+
+def resolve_code_bits_widths(
+    code_bits: float | torch.Tensor,
+    *,
+    block_size: int,
+    expected_shape: tuple[int, ...],
+    weight_device: torch.device,
+) -> tuple[int | None, torch.Tensor | None]:
+    """Validate scalar or per-row ``code_bits`` and convert to per-block stored byte widths.
+
+    Returns ``(uniform_width, None)`` for a scalar rate or ``(None, row_widths_cpu)``
+    with CPU ``int32`` widths of shape ``expected_shape`` for a tensor rate.
+    """
+    size = validate_block_size(block_size)
+    if not isinstance(code_bits, bool) and isinstance(code_bits, (int, float)):
+        return TrellisLayout.from_code_bits(size, code_bits).bytes_per_block, None
+    if not isinstance(code_bits, torch.Tensor):
+        raise TypeError(
+            "trellis code_bits must be a real number or torch.Tensor, "
+            f"got {type(code_bits).__name__}"
+        )
+    _validate_code_bits_tensor(
+        code_bits, expected_shape=expected_shape, weight_device=weight_device
+    )
+    if code_bits.numel() == 0:
+        return None, torch.empty(expected_shape, dtype=torch.int32)
+    supported = supported_code_bits(size)
+    vals = code_bits.detach().to(device="cpu", dtype=torch.float64)
+    if not bool(torch.isfinite(vals).all()):
+        raise ValueError("trellis code_bits tensor must be finite")
+    if not bool(torch.isin(vals, torch.tensor(supported, dtype=torch.float64)).all()):
+        raise ValueError(
+            f"trellis code_bits for block size {size} must contain only values in {supported}"
+        )
+    return None, (vals * (size // 8)).to(torch.int32).contiguous()
 
 
 __all__ = [
@@ -228,7 +300,8 @@ __all__ = [
     "TrellisLayout",
     "block_width_step",
     "resolve_block_size",
-    "resolve_layout",
+    "resolve_code_bits_widths",
     "stored_bytes_bounds",
+    "supported_code_bits",
     "validate_block_size",
 ]

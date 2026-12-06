@@ -38,7 +38,6 @@ from piper_kernels.weights import (
     resolve_weight_format,
     shard_quantized_weight,
 )
-from piper_kernels.weights.trellis import TrellisStorage
 
 
 def _make_int8_2d(*, device: str = "cpu", static_act: bool = False) -> ConvRotInt8Tensor:
@@ -345,17 +344,14 @@ def test_storage_boundary_round_trip_and_offload_cuda() -> None:
     ]
     if trellis_encoder_available():
         dense_trellis = torch.randn(64, 128, device="cuda", dtype=torch.bfloat16) * 0.2
-        trellis_from_hp = ConvRotTrellisTensor.from_hp(
-            dense_trellis, group_size=64, bits_per_weight=4.0
+        trellis_from_hp = ConvRotTrellisTensor.from_hp(dense_trellis, group_size=64, code_bits=4.0)
+        var_rates = torch.tensor(
+            [3.0 if idx % 2 == 0 else 4.5 for idx in range(64)], dtype=torch.float32
         )
-        trellis_storage = TrellisStorage.from_hp(dense_trellis, group_size=64, bits_per_weight=4.0)
-        trellis_from_store = ConvRotTrellisTensor.from_trellis_storage(
-            trellis_storage, group_size=64
+        trellis_var_from_hp = ConvRotTrellisTensor.from_hp(
+            dense_trellis, group_size=64, code_bits=var_rates
         )
-        torch.testing.assert_close(
-            trellis_from_hp.dequantize(), trellis_from_store.dequantize(), rtol=0, atol=0
-        )
-        linear_weights.append(trellis_from_hp)
+        linear_weights.extend((trellis_from_hp, trellis_var_from_hp))
     for weight in linear_weights:
         rebuilt = _assert_zero_copy_storage_round_trip(weight)
         tensors, metadata = weight.as_storage()
@@ -429,7 +425,7 @@ def _assert_nonfoldable_3d_views_match(
             lambda: ConvRotTrellisTensor.from_hp(
                 torch.randn(64, 128, device="cuda", dtype=torch.bfloat16) * 0.2,
                 group_size=64,
-                bits_per_weight=4.0,
+                code_bits=4.0,
             ),
         ),
     ],

@@ -136,9 +136,8 @@ def test_public_package_exports_and_canonical_identities() -> None:
     assert piper_kernels.weights.trellis.__all__ == [
         "TrellisHessian",
         "TrellisLayout",
-        "TrellisStorage",
         "resolve_block_size",
-        "resolve_layout",
+        "supported_code_bits",
     ]
     assert piper_kernels.collectives.__all__ == [
         "CollectiveCapabilities",
@@ -237,6 +236,9 @@ def test_public_package_exports_and_canonical_identities() -> None:
     # Removed legacy attributes on surviving domains.
     for attr in ("GgufTensor", "gguf"):
         assert not hasattr(piper_kernels.weights, attr)
+    for attr in ("TrellisStorage", "resolve_layout"):
+        assert not hasattr(piper_kernels.weights.trellis, attr)
+    assert not hasattr(ConvRotTrellisTensor, "from_trellis_storage")
     for attr in ("MoEWeights", "MoEWeightFormat"):
         assert not hasattr(piper_kernels.ops, attr)
     assert not hasattr(QuantizedWeight, "default_active_type")

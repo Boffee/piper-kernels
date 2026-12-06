@@ -409,6 +409,13 @@ def pack_states(states: torch.Tensor, layout: TrellisLayout) -> torch.Tensor:
     return packed.to(torch.uint8)
 
 
+def max_encode_chunk_rows(cols: int, *, has_feedback: bool) -> int:
+    """Maximum rows encoded per chunk without exceeding encoder VRAM budgets."""
+    if has_feedback:
+        return max(1, min(_MAX_LDLQ_CHUNK_ROWS, _MAX_LDLQ_CHUNK_WEIGHTS // cols))
+    return max(1, _MAX_CHUNK_WEIGHTS // cols)
+
+
 def encode_matrix(
     rotated: torch.Tensor,
     layout: TrellisLayout,
@@ -429,8 +436,8 @@ def encode_matrix(
     )
     block_scales = torch.empty((rows, blocks_per_row), dtype=torch.uint8, device=device)
     scale = torch.empty((rows, 1), dtype=torch.float32, device=device)
+    chunk_rows = max_encode_chunk_rows(cols, has_feedback=feedback is not None)
     if feedback is None:
-        chunk_rows = max(1, _MAX_CHUNK_WEIGHTS // cols)
         for start_row in range(0, rows, chunk_rows):
             end_row = min(rows, start_row + chunk_rows)
             states, chunk_block_scales, chunk_scale = _encode_rows(
@@ -441,7 +448,6 @@ def encode_matrix(
             block_scales[start_row:end_row] = chunk_block_scales.view(-1, blocks_per_row)
             scale[start_row:end_row] = chunk_scale[:, None]
     else:
-        chunk_rows = max(1, min(_MAX_LDLQ_CHUNK_ROWS, _MAX_LDLQ_CHUNK_WEIGHTS // cols))
         for start_row in range(0, rows, chunk_rows):
             end_row = min(rows, start_row + chunk_rows)
             chunk_bits, chunk_bscales, chunk_scale = _encode_rows_ldlq(
@@ -453,4 +459,4 @@ def encode_matrix(
     return bitstreams, block_scales, scale
 
 
-__all__ = ["encode_matrix", "pack_states"]
+__all__ = ["encode_matrix", "max_encode_chunk_rows", "pack_states"]

@@ -5,7 +5,7 @@ import pytest
 from piper_kernels.weights.trellis import (
     TrellisLayout,
     resolve_block_size,
-    resolve_layout,
+    supported_code_bits,
 )
 
 LAYOUTS = [
@@ -34,7 +34,26 @@ def test_layout_step_bits_and_byte_sizes_are_consistent(layout: TrellisLayout) -
     assert layout.num_steps == layout.block_size // 2
     assert layout.num_steps * layout.step_bits == layout.block_bits
     assert 4 <= layout.step_bits <= 12
+    assert layout.code_bits == layout.step_bits / 2
+    assert layout.code_bits in supported_code_bits(layout.block_size)
+    assert TrellisLayout.from_code_bits(layout.block_size, layout.code_bits) == layout
     assert layout.code_bytes == layout.bytes_per_block == layout.block_bits // 8
+
+
+def test_supported_code_bits_and_from_code_bits_rungs() -> None:
+    assert supported_code_bits(16) == (2.0, 4.0, 6.0)
+    assert supported_code_bits(32) == (2.0, 3.0, 4.0, 5.0, 6.0)
+    expected_half_steps = (2.0, 2.5, 3.0, 3.5, 4.0, 4.5, 5.0, 5.5, 6.0)
+    for block_size in (64, 128, 256):
+        assert supported_code_bits(block_size) == expected_half_steps
+        for rate in expected_half_steps:
+            layout = TrellisLayout.from_code_bits(block_size, rate)
+            assert layout.block_size == block_size
+            assert layout.code_bits == rate
+            assert layout.bytes_per_block == int(rate * block_size) // 8
+    assert TrellisLayout.from_code_bits(256, 4) == TrellisLayout(256, 1024)
+    assert TrellisLayout.from_code_bits(256, 4.5) == TrellisLayout(256, 1152)
+    assert TrellisLayout.from_code_bits(16, 4) == TrellisLayout(16, 64)
 
 
 def test_rate_follows_from_the_stored_bytes() -> None:
@@ -109,13 +128,42 @@ def test_resolve_block_size_rejects_non_positive_widths(bad_width: int) -> None:
         resolve_block_size(bad_width)
 
 
-@pytest.mark.parametrize("bad_rate", [False, "4.5"])
-def test_resolve_layout_rejects_non_real_rates(bad_rate: object) -> None:
-    with pytest.raises(TypeError, match="bits_per_weight must be a real number"):
-        resolve_layout(256, bad_rate)  # type: ignore[arg-type]
+@pytest.mark.parametrize("bad_rate", [False, True, "4.5", None, 4 + 0j])
+def test_from_code_bits_rejects_non_real_rates(bad_rate: object) -> None:
+    with pytest.raises(TypeError, match="code_bits must be a real number"):
+        TrellisLayout.from_code_bits(256, bad_rate)  # type: ignore[arg-type]
 
 
-@pytest.mark.parametrize("bad_rate", [float("inf"), float("nan")])
-def test_resolve_layout_rejects_non_finite_rates(bad_rate: float) -> None:
-    with pytest.raises(ValueError, match="bits_per_weight must be finite"):
-        resolve_layout(256, bad_rate)
+@pytest.mark.parametrize("bad_rate", [float("inf"), float("-inf"), float("nan")])
+def test_from_code_bits_rejects_non_finite_rates(bad_rate: float) -> None:
+    with pytest.raises(ValueError, match="code_bits must be finite"):
+        TrellisLayout.from_code_bits(256, bad_rate)
+
+
+@pytest.mark.parametrize(
+    ("block_size", "bad_rate"),
+    [
+        (256, 1.5),
+        (256, 2.25),
+        (256, 4.125),
+        (256, 4.3),
+        (256, 6.5),
+        (64, 3.25),
+        (32, 2.5),
+        (32, 4.5),
+        (16, 3.0),
+        (16, 5.0),
+    ],
+)
+def test_from_code_bits_rejects_non_exact_or_out_of_range_rungs(
+    block_size: int, bad_rate: float
+) -> None:
+    with pytest.raises(ValueError, match=f"code_bits for block size {block_size} must be one of"):
+        TrellisLayout.from_code_bits(block_size, bad_rate)
+
+
+def test_supported_code_bits_validates_block_size() -> None:
+    with pytest.raises(ValueError, match="power of two in"):
+        supported_code_bits(48)
+    with pytest.raises(TypeError, match="block_size must be an integer"):
+        supported_code_bits(True)  # type: ignore[arg-type]

@@ -35,8 +35,6 @@ from piper_kernels.weights import ConvRotInt8Tensor, ConvRotTrellisTensor
 from piper_kernels.weights.trellis import (
     TrellisHessian,
     TrellisLayout,
-    TrellisStorage,
-    resolve_layout,
 )
 
 _gpu = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA or ROCm")
@@ -135,7 +133,7 @@ def _make_trellis_inputs(
     in_features: int,
     *,
     block_size: int = 256,
-    bits_per_weight: float = 4.5,
+    code_bits: float = 4.0,
     bytes_per_block: int | None = None,
     row_widths: list[int] | None = None,
     seed: int = 101,
@@ -155,7 +153,7 @@ def _make_trellis_inputs(
         total_bytes = blocks_per_row * sum(row_widths)
     else:
         if bytes_per_block is None:
-            bytes_per_block = resolve_layout(block_size, bits_per_weight).bytes_per_block
+            bytes_per_block = TrellisLayout.from_code_bits(block_size, code_bits).bytes_per_block
         TrellisLayout.from_storage(block_size, bytes_per_block)
         offsets = torch.arange(out_features + 1, dtype=torch.int32) * bytes_per_block
         total_bytes = out_features * blocks_per_row * bytes_per_block
@@ -171,7 +169,7 @@ def _make_weight(
     group_size: int = 256,
     dtype: torch.dtype = torch.bfloat16,
     device: str | torch.device = "cpu",
-    bits_per_weight: float = 4.5,
+    code_bits: float = 4.0,
     bytes_per_block: int | None = None,
     row_widths: list[int] | None = None,
     seed: int = 101,
@@ -180,7 +178,7 @@ def _make_weight(
         out_features,
         in_features,
         block_size=block_size,
-        bits_per_weight=bits_per_weight,
+        code_bits=code_bits,
         bytes_per_block=bytes_per_block,
         row_widths=row_widths,
         seed=seed,
@@ -260,26 +258,22 @@ def test_from_quantized_reuses_contiguous_storage_and_canonicalizes_strided() ->
     assert torch.equal(canon.dequantize(torch.float32), reused.dequantize(torch.float32))
 
 
-def test_from_storage_and_from_hp_cpu_rejection() -> None:
-    bitstreams, block_scales, scale, offsets = _make_trellis_inputs(4, 256, block_size=256)
-    storage = TrellisStorage(bitstreams, block_scales, scale, offsets, block_size=256)
-    wrapped = ConvRotTrellisTensor.from_trellis_storage(
-        storage, group_size=64, logical_dtype=torch.float32
-    )
-    assert wrapped.shape == (4, 256)
-    assert wrapped.dtype is torch.float32
-    assert wrapped.bitstreams.data_ptr() == bitstreams.data_ptr()
-    assert wrapped.row_offsets.data_ptr() == offsets.data_ptr()
-
+def test_from_hp_cpu_rejection() -> None:
     with pytest.raises(ValueError, match="NVIDIA CUDA device"):
         ConvRotTrellisTensor.from_hp(
-            torch.randn(4, 256, dtype=torch.bfloat16), group_size=64, bits_per_weight=4.5
+            torch.randn(4, 256, dtype=torch.bfloat16), group_size=64, code_bits=4.5
+        )
+    with pytest.raises(ValueError, match="NVIDIA CUDA device"):
+        ConvRotTrellisTensor.from_hp(
+            torch.randn(4, 256, dtype=torch.bfloat16),
+            group_size=64,
+            code_bits=torch.tensor([3.0, 4.0, 4.5, 5.0]),
         )
     with pytest.raises(ValueError, match="hessian_damping requires hessian"):
         ConvRotTrellisTensor.from_hp(
             torch.randn(4, 256, dtype=torch.bfloat16),
             group_size=64,
-            bits_per_weight=4.5,
+            code_bits=4.5,
             hessian_damping=0.01,
         )
 
@@ -291,17 +285,17 @@ def test_gpu_from_hp_forwards_hessian() -> None:
     weight = (torch.randn(16, 512, dtype=torch.bfloat16, device="cuda") * 0.02).contiguous()
     hessian = torch.eye(512, device="cuda") + 0.25
     factor = TrellisHessian.from_hessian(hessian, group_size=256)
-    direct = ConvRotTrellisTensor.from_hp(
-        weight, group_size=256, bits_per_weight=3.0, hessian=factor
+    direct_pre = ConvRotTrellisTensor.from_hp(weight, group_size=256, code_bits=3.0, hessian=factor)
+    direct_raw = ConvRotTrellisTensor.from_hp(
+        weight, group_size=256, code_bits=3.0, hessian=hessian
     )
-    storage = TrellisStorage.from_hp(weight, group_size=256, bits_per_weight=3.0, hessian=factor)
-    assert torch.equal(direct.bitstreams, storage.bitstreams)
-    assert torch.equal(direct.block_scales, storage.block_scales)
-    assert torch.equal(direct.scale, storage.scale)
+    assert torch.equal(direct_pre.bitstreams, direct_raw.bitstreams)
+    assert torch.equal(direct_pre.block_scales, direct_raw.block_scales)
+    assert torch.equal(direct_pre.scale, direct_raw.scale)
     x = torch.randn(4, 512, dtype=torch.bfloat16, device="cuda") * 0.1
     rtol, atol = _tolerance(torch.bfloat16)
     torch.testing.assert_close(
-        F.linear(x, direct), F.linear(x, direct.dequantize()), rtol=rtol, atol=atol
+        F.linear(x, direct_pre), F.linear(x, direct_pre.dequantize()), rtol=rtol, atol=atol
     )
 
 

@@ -1,4 +1,4 @@
-"""Trellis-coded storage of a ConvRot INT8 linear weight, and its encoder entry point."""
+"""Pre-factored Block-LDLQ Hessian feedback matrix for Trellis v4 encoding."""
 
 from __future__ import annotations
 
@@ -6,32 +6,14 @@ from dataclasses import dataclass
 
 import torch
 
-from piper_kernels._triton import runtime
-from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels._validation import validate_finite_float
 from piper_kernels.weights._convrot._rotation import rotate_groups, validate_group_size
-from piper_kernels.weights._convrot.int8._quantization import validate_hp_weight
 
-from ._layout import TrellisLayout, resolve_block_size, resolve_layout, validate_block_size
+from ._layout import resolve_block_size, validate_block_size
 
 _DEFAULT_HESSIAN_DAMPING = 0.1
 _HESSIAN_DAMPING_MULTIPLIERS = (1.0, 2.0, 5.0, 10.0, 25.0)
 _SUPPORTED_HESSIAN_DTYPES = (torch.float16, torch.bfloat16, torch.float32, torch.float64)
-
-
-def _require_encoder_device(device: torch.device) -> None:
-    """Raise unless ``device`` is an NVIDIA SM80+ CUDA GPU with Triton 3.9+ Gluon support."""
-    target = AcceleratorTarget.from_device(device)
-    supported = target.is_nvidia_cuda and runtime.supports_device(device)
-    if supported:
-        from ._nvidia import gluon_forward  # noqa: PLC0415 - keep NVIDIA Gluon lazy off CUDA
-
-        supported = gluon_forward.supports_device(device)
-    if not supported:
-        raise ValueError(
-            "trellis encoding requires an NVIDIA CUDA device (SM80+) with Triton 3.9+, "
-            f"got {device}"
-        )
 
 
 def _validate_damping(damping: float) -> float:
@@ -79,7 +61,7 @@ def _validate_raw_hessian(hessian: torch.Tensor, *, group_size: int, block_size:
 
 
 @torch.no_grad()
-def _factorize_rotated_hessian(
+def factorize_rotated_hessian(
     hessian: torch.Tensor,
     *,
     group_size: int,
@@ -217,7 +199,7 @@ class TrellisHessian:
         target_device = hessian.device if device is None else torch.device(device)
         if target_device.type == "meta":
             raise ValueError("trellis Hessian cannot factorize onto a meta device")
-        feedback, used_damping = _factorize_rotated_hessian(
+        feedback, used_damping = factorize_rotated_hessian(
             hessian,
             group_size=group_size,
             block_size=resolved_block,
@@ -246,7 +228,7 @@ class TrellisHessian:
             )
 
 
-def _validate_hessian_argument(
+def validate_hessian_argument(
     hessian: torch.Tensor | TrellisHessian | None,
     hessian_damping: float | None,
     *,
@@ -255,6 +237,7 @@ def _validate_hessian_argument(
     block_size: int,
     weight_device: torch.device,
 ) -> float | None:
+    """Validate optional ``hessian`` and ``hessian_damping`` arguments for Trellis encoding."""
     if hessian is None:
         if hessian_damping is not None:
             raise ValueError("hessian_damping requires hessian")
@@ -300,109 +283,4 @@ def _validate_hessian_argument(
     )
 
 
-@dataclass(frozen=True, slots=True)
-class TrellisStorage:
-    """The stored tensors of one Trellis v4 coded ConvRot INT8 linear weight.
-
-    For a logical ``[out, in]`` weight cut into blocks of ``T = block_size``
-    weights, ``bitstreams`` is 1-D uint8 ``[total_bytes]`` (guard-free,
-    4-byte-aligned), ``block_scales`` is uint8 ``[out, in / T]`` (fixed-point
-    6-bit scale ``m_b = code & 63``), ``scale`` is the float32 row scale
-    ``[out, 1]``, and ``row_offsets`` is 1-D int32 ``[out + 1]`` giving each
-    row's cumulative 4-byte-aligned per-block byte offset. Wrap them with
-    ``ConvRotTrellisTensor`` (for direct execution or transcoding into
-    ``ConvRotInt8Tensor`` via ``empty_active`` / ``transcode_into``); the
-    package README specifies the format.
-    """
-
-    bitstreams: torch.Tensor
-    block_scales: torch.Tensor
-    scale: torch.Tensor
-    row_offsets: torch.Tensor
-    block_size: int
-
-    @classmethod
-    def from_hp(
-        cls,
-        hp_tensor: torch.Tensor,
-        *,
-        group_size: int,
-        bits_per_weight: float | None = None,
-        bytes_per_block: int | None = None,
-        hessian: torch.Tensor | TrellisHessian | None = None,
-        hessian_damping: float | None = None,
-    ) -> TrellisStorage:
-        """Rotate and trellis-encode a high-precision linear weight.
-
-        ``hp_tensor`` is a 2-D float16, bfloat16 or float32 ``[out, in]`` weight on an
-        NVIDIA SM80+ CUDA device (99 KiB opt-in shared memory, Triton 3.9+); it is rotated
-        in FP32 for ConvRot ``group_size`` and encoded there. Specify either
-        ``bits_per_weight`` (the stored rate counting each block's 8-bit scale: each block
-        takes the largest constant-stride width multiple within it) or an exact
-        ``bytes_per_block`` multiple of ``max(4, block_size // 16)``, both yielding 2 to 6
-        code bits per weight. The block size is the largest power of two in
-        ``{16, 32, 64, 128, 256}`` that divides ``in``. For example, 4.53125 bits per weight
-        or ``bytes_per_block=144`` stores each 256-weight block as 144 code bytes plus its
-        scale byte.
-
-        Optionally pass ``hessian`` (a raw 2-D unrotated second-moment matrix ``[in, in]``
-        or a reusable :class:`TrellisHessian`) and ``hessian_damping`` (default ``0.1`` for
-        raw tensors) to run Block-LDLQ error feedback across blocks from right to left while
-        preserving ``scale``. Encoding searches each block's V=2 L=18 walk and 6-bit fixed-
-        point scale ``m_b`` against the exact INT8 decode. Unlike wrapping supplied storage,
-        it reads the weight's values and raises ``ValueError`` when the rotated weight (or
-        raw Hessian) is not finite. Results are deterministic on a given device and software
-        stack. ``hp_tensor`` is detached first.
-        """
-        source = hp_tensor.detach()
-        validate_hp_weight(source, group_size, ndims=(2,))
-        if (bits_per_weight is None) == (bytes_per_block is None):
-            raise ValueError("specify exactly one of bits_per_weight or bytes_per_block")
-        if bits_per_weight is not None:
-            layout = resolve_layout(source.shape[1], bits_per_weight)
-        else:
-            assert bytes_per_block is not None
-            layout = TrellisLayout.from_storage(
-                resolve_block_size(source.shape[1]), bytes_per_block
-            )
-        damping = _validate_hessian_argument(
-            hessian,
-            hessian_damping,
-            in_features=source.shape[1],
-            group_size=group_size,
-            block_size=layout.block_size,
-            weight_device=source.device,
-        )
-        _require_encoder_device(source.device)
-        with torch.no_grad():
-            rotated = rotate_groups(source.float(), group_size)
-            # Offline conversion reads values: a non-finite weight would encode to
-            # unspecified streams.
-            if not bool(torch.isfinite(rotated).all()):
-                raise ValueError("trellis encoding requires a finite weight")
-
-            feedback: torch.Tensor | None = None
-            if isinstance(hessian, TrellisHessian):
-                feedback = hessian.feedback.detach()
-            elif isinstance(hessian, torch.Tensor):
-                assert damping is not None
-                feedback, _ = _factorize_rotated_hessian(
-                    hessian,
-                    group_size=group_size,
-                    block_size=layout.block_size,
-                    damping=damping,
-                    device=source.device,
-                )
-
-            from ._encoder import encode_matrix  # noqa: PLC0415 - keep encoder kernels lazy
-
-            bitstreams_3d, block_scales, scale = encode_matrix(rotated, layout, feedback=feedback)
-            bitstreams = bitstreams_3d.reshape(-1)
-            row_offsets = (
-                torch.arange(source.shape[0] + 1, dtype=torch.int32, device=source.device)
-                * layout.bytes_per_block
-            )
-        return cls(bitstreams, block_scales, scale, row_offsets, layout.block_size)
-
-
-__all__ = ["TrellisHessian", "TrellisStorage"]
+__all__ = ["TrellisHessian", "factorize_rotated_hessian", "validate_hessian_argument"]

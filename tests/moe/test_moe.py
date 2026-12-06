@@ -40,8 +40,8 @@ from piper_kernels.ops._moe import reference as moe_reference
 from piper_kernels.ops._moe import triton as moe_triton
 from piper_kernels.weights import ConvRotInt8Tensor, ConvRotTrellisTensor, QuantizedWeight
 from piper_kernels.weights.trellis import (
+    TrellisLayout,
     resolve_block_size,
-    resolve_layout,
 )
 
 MoEFormat = Literal[
@@ -270,8 +270,8 @@ class _MoEFixture:
         group_size: int | None = None,
         activation_fn: ActivationKind = "swiglu",
         up_first: bool = False,
-        bits_per_weight: float | None = None,
-        bytes_per_block: int | None = None,
+        code_bits: float | torch.Tensor = 4.5,
+        block_size: int | None = None,
         gate_bound: float | None = None,
         up_bound: float | None = None,
         gate_alpha: float | None = None,
@@ -287,14 +287,14 @@ class _MoEFixture:
             gate_up = ConvRotTrellisTensor.from_hp(
                 gate_up_hp,
                 group_size=resolved_gs,
-                bits_per_weight=bits_per_weight,
-                bytes_per_block=bytes_per_block,
+                code_bits=code_bits,
+                block_size=block_size,
             )
             down = ConvRotTrellisTensor.from_hp(
                 down_hp,
                 group_size=resolved_gs,
-                bits_per_weight=bits_per_weight,
-                bytes_per_block=bytes_per_block,
+                code_bits=code_bits,
+                block_size=block_size,
             )
         else:
             gate_up = ConvRotInt8Tensor.from_hp(gate_up_hp, group_size=resolved_gs)
@@ -437,7 +437,7 @@ def _make_trellis_proj_slab(
     block_size: int,
     generator: torch.Generator,
     device: str | torch.device,
-    bits_per_weight: float = 4.5,
+    code_bits: float = 4.5,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     blocks_per_row = in_features // block_size
     block_scales = _trellis_block_scales((num_slots, out_features, blocks_per_row), generator)
@@ -448,9 +448,10 @@ def _make_trellis_proj_slab(
     step_bytes = max(4, block_size // 16)
     low_bytes = block_size // 4
     high_bytes = (3 * block_size) // 4
-    if bits_per_weight <= 4.0:
+    if code_bits <= 4.0:
         high_bytes = max(
-            low_bytes, min(high_bytes, resolve_layout(block_size, bits_per_weight).bytes_per_block)
+            low_bytes,
+            min(high_bytes, TrellisLayout.from_code_bits(block_size, code_bits).bytes_per_block),
         )
     num_choices = (high_bytes - low_bytes) // step_bytes + 1
     # Vary widths across both rows and slots (making 1-D slot totals asymmetric).
@@ -503,7 +504,7 @@ def _make_trellis_moe_weights(  # noqa: PLR0913 - test fixture mirrors _MoEFixtu
     up_bias: float | None = None,
     up_block_size: int | None = None,
     down_block_size: int | None = None,
-    bits_per_weight: float = 4.5,
+    code_bits: float = 4.5,
 ) -> _MoEFixture:
     generator = torch.Generator(device="cpu").manual_seed(seed)
     up_out = intermediate_size * (2 if moe_reference.is_gated_activation(activation_fn) else 1)
@@ -518,7 +519,7 @@ def _make_trellis_moe_weights(  # noqa: PLR0913 - test fixture mirrors _MoEFixtu
         block_size=resolved_up_bs,
         generator=generator,
         device=device,
-        bits_per_weight=bits_per_weight,
+        code_bits=code_bits,
     )
     dn_qd, dn_bs, dn_sc, dn_ro, dn_so = _make_trellis_proj_slab(
         num_slots,
@@ -527,7 +528,7 @@ def _make_trellis_moe_weights(  # noqa: PLR0913 - test fixture mirrors _MoEFixtu
         block_size=resolved_dn_bs,
         generator=generator,
         device=device,
-        bits_per_weight=bits_per_weight,
+        code_bits=code_bits,
     )
     return _MoEFixture.from_quantized(
         up_qd,
@@ -2013,8 +2014,14 @@ def test_reference_trellis_layouts_dtypes_block_sizes(
 def test_cpu_trellis_validation_and_empty_hp() -> None:
     # 3-D ConvRotTrellisTensor.from_hp validates arguments and builds num_slots=0 storage.
     empty_up, empty_dn = _make_dense_weights(0, 256, 256, dtype=torch.bfloat16, seed=152)
-    empty_gu = ConvRotTrellisTensor.from_hp(empty_up, group_size=64, bits_per_weight=4.5)
-    empty_dn_w = ConvRotTrellisTensor.from_hp(empty_dn, group_size=64, bits_per_weight=4.5)
+    empty_gu = ConvRotTrellisTensor.from_hp(empty_up, group_size=64, code_bits=4.5)
+    empty_dn_w = ConvRotTrellisTensor.from_hp(empty_dn, group_size=64, code_bits=4.5)
+    empty_var = ConvRotTrellisTensor.from_hp(
+        empty_up,
+        group_size=64,
+        code_bits=torch.empty((0, 512), dtype=torch.float32),
+        block_size=128,
+    )
     assert empty_gu.shape == (0, 512, 256)
     assert empty_dn_w.shape == (0, 256, 256)
     assert empty_gu.bitstreams.ndim == 1
@@ -2027,12 +2034,21 @@ def test_cpu_trellis_validation_and_empty_hp() -> None:
     assert empty_dn_w.slot_offsets.shape == (0,)
     assert empty_gu.block_size == 256
     assert empty_dn_w.block_size == 256
+    assert empty_var.block_size == 128
+    assert empty_var.block_scales.shape == (0, 512, 2)
 
-    with pytest.raises(ValueError, match="specify exactly one"):
-        ConvRotTrellisTensor.from_hp(empty_up, group_size=64)
-    with pytest.raises(ValueError, match="specify exactly one"):
+    with pytest.raises(ValueError, match="code_bits for block size 256"):
+        ConvRotTrellisTensor.from_hp(empty_up, group_size=64, code_bits=4.3)
+    with pytest.raises(ValueError, match=r"must have shape \(0, 512\)"):
         ConvRotTrellisTensor.from_hp(
-            empty_up, group_size=64, bits_per_weight=4.5, bytes_per_block=144
+            empty_up, group_size=64, code_bits=torch.empty((1, 512), dtype=torch.float32)
+        )
+    with pytest.raises(ValueError, match="do not support act_per_tensor_scale"):
+        ConvRotTrellisTensor.from_hp(
+            empty_up,
+            group_size=64,
+            code_bits=4.5,
+            act_per_tensor_scale=torch.tensor(1.0, dtype=torch.float32),
         )
 
     weights = _make_trellis_moe_weights(
@@ -5765,7 +5781,7 @@ def test_gpu_rdna4_trellis_prefill_gluon_w8a8_bit_exact() -> None:
             seed=9810 + idx,
             up_block_size=block_size,
             down_block_size=block_size,
-            bits_per_weight=bpw,
+            code_bits=bpw,
             gate_bound=bound,
             up_bound=bound,
         )
@@ -5795,7 +5811,7 @@ def test_gpu_rdna4_trellis_prefill_gluon_w8a8_bit_exact() -> None:
         seed=9851,
         up_block_size=64,
         down_block_size=64,
-        bits_per_weight=6.0,
+        code_bits=6.0,
     )
     w_acc_i8 = _decode_trellis_moe_weights_to_int8(w_acc)
     x_acc = torch.randn((32, 256), device="cuda", dtype=torch.bfloat16) * 0.25
@@ -5921,7 +5937,7 @@ def test_gpu_rdna4_trellis_decode_int8_dot4_edge_cases() -> None:
             seed=9861 + idx,
             up_block_size=up_bs,
             down_block_size=dn_bs,
-            bits_per_weight=bpw,
+            code_bits=bpw,
         )
         w_int8 = _decode_trellis_moe_weights_to_int8(w)
         for rows in (1, 4, 16):
@@ -5962,7 +5978,7 @@ def test_gpu_rdna4_trellis_decode_int8_dot4_edge_cases() -> None:
         seed=9868,
         up_block_size=256,
         down_block_size=256,
-        bits_per_weight=4.5,
+        code_bits=4.5,
     )
     w_qwen_i8 = _decode_trellis_moe_weights_to_int8(w_qwen)
     for rows in (1, 4):
@@ -6023,7 +6039,7 @@ def _make_rdna4_sparse_decode_fixture(
         seed=seed,
         up_block_size=256,
         down_block_size=256,
-        bits_per_weight=4.5,
+        code_bits=4.5,
     )
     w_i8 = _decode_trellis_moe_weights_to_int8(w_trellis)
     slot_map = torch.tensor(
@@ -6187,7 +6203,7 @@ def test_gpu_sm120_trellis_w8a8_decode_and_prefill_bit_exact() -> None:
             256,
             256,
             256,
-            2.1,
+            2.0,
             torch.bfloat16,
             False,
             "swiglu",
@@ -6252,7 +6268,7 @@ def test_gpu_sm120_trellis_w8a8_decode_and_prefill_bit_exact() -> None:
             seed=9876 + idx,
             up_block_size=up_bs,
             down_block_size=dn_bs,
-            bits_per_weight=bpw,
+            code_bits=bpw,
             gate_bound=bound,
             up_bound=bound,
         )
@@ -6297,7 +6313,7 @@ def test_gpu_sm120_trellis_w8a8_decode_and_prefill_bit_exact() -> None:
             seed=9910 + idx,
             up_block_size=up_bs,
             down_block_size=dn_bs,
-            bits_per_weight=bpw,
+            code_bits=bpw,
             gate_bound=bound,
             up_bound=bound,
         )
@@ -9170,7 +9186,7 @@ def test_gpu_trellis_var1d_aligned_and_batched_single_warp() -> None:
             group_size=64,
             up_block_size=256,
             down_block_size=256,
-            bits_per_weight=bpw,
+            code_bits=bpw,
             dtype=dtype,
             device=device,
             seed=1451 + num_slots + int(bpw * 10),
@@ -9201,7 +9217,7 @@ def test_gpu_trellis_var1d_aligned_and_batched_single_warp() -> None:
         group_size=64,
         up_block_size=256,
         down_block_size=256,
-        bits_per_weight=4.0,
+        code_bits=4.0,
         dtype=dtype,
         device=device,
         seed=1460,
@@ -9428,7 +9444,7 @@ def test_gpu_sm80_trellis_midbatch_avgm_dispatch_parity_compile_and_cudagraph() 
         group_size=64,
         up_block_size=256,
         down_block_size=256,
-        bits_per_weight=4.5,
+        code_bits=4.5,
         dtype=dtype,
         device=device,
         seed=1481,
@@ -10506,7 +10522,7 @@ def test_gpu_rdna4_trellis_adaptive_m_tiles_bit_exact() -> None:
             seed=9895 + idx,
             up_block_size=block_size,
             down_block_size=block_size,
-            bits_per_weight=4.5,
+            code_bits=4.5,
         )
         w_i8 = _decode_trellis_moe_weights_to_int8(w)
         flat_ids = torch.cat(
@@ -10595,7 +10611,7 @@ def test_gpu_prefill_exceeds_65535_rows_and_pairs() -> None:
             seed=9930,
             up_block_size=64,
             down_block_size=64,
-            bits_per_weight=4.5,
+            code_bits=4.5,
         )
         w_tr_i8 = _decode_trellis_moe_weights_to_int8(w_tr)
         x_tr = torch.randn((rows_tr, 64), device="cuda", dtype=torch.bfloat16) * 0.25

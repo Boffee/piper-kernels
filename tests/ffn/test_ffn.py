@@ -38,7 +38,7 @@ from piper_kernels.ops import (
 )
 from piper_kernels.ops._linear.convrot.int8 import reference as int8_reference
 from piper_kernels.weights import ConvRotInt8Tensor, ConvRotTrellisTensor, QuantizedWeight
-from piper_kernels.weights.trellis import resolve_layout
+from piper_kernels.weights.trellis import TrellisLayout
 
 _T = TypeVar("_T")
 
@@ -159,7 +159,7 @@ def _make_weight(
             torch.rand((out_features, 1), dtype=torch.float32, generator=generator) * 0.02 + 0.005
         )
         if kind == "convrot_trellis":
-            bytes_per_block = resolve_layout(block_size, 4.0).bytes_per_block
+            bytes_per_block = TrellisLayout.from_code_bits(block_size, 4.0).bytes_per_block
             row_offsets = torch.arange(out_features + 1, dtype=torch.int32) * bytes_per_block
             bitstreams = torch.randint(
                 0,
@@ -169,8 +169,8 @@ def _make_weight(
                 generator=generator,
             )
         else:
-            lo = resolve_layout(block_size, 3.0).bytes_per_block
-            hi = resolve_layout(block_size, 5.5).bytes_per_block
+            lo = TrellisLayout.from_code_bits(block_size, 3.0).bytes_per_block
+            hi = TrellisLayout.from_code_bits(block_size, 5.5).bytes_per_block
             mid = (((lo + hi) // 2) // 4) * 4
             choices = (lo, mid, hi)
             cumulative = [0]
@@ -241,11 +241,11 @@ out_dense = ffn(x, gu_dense, down_dense)
 assert out_dense.shape == (2, 5, 64)
 
 from piper_kernels.weights import ConvRotInt8Tensor, ConvRotTrellisTensor
-from piper_kernels.weights.trellis import resolve_layout
+from piper_kernels.weights.trellis import TrellisLayout
 
 gu_i8 = ConvRotInt8Tensor.from_hp(gu_dense, group_size=64)
 down_i8 = ConvRotInt8Tensor.from_hp(down_dense, group_size=64)
-bpb = resolve_layout(64, 4.0).bytes_per_block
+bpb = TrellisLayout.from_code_bits(64, 4.0).bytes_per_block
 gu_tr = ConvRotTrellisTensor.from_quantized(
     torch.randint(0, 256, (256 * bpb,), dtype=torch.uint8),
     torch.randint(1, 200, (256, 1), dtype=torch.uint8),

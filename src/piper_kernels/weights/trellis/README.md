@@ -24,7 +24,7 @@ A logical `[out, in]` weight, already rotated for its ConvRot group size, is cut
 into blocks of `T = block_size` consecutive weights of a row (`T ∈ {16, 32, 64, 128, 256}`,
 giving `num_steps = T / 2` V=2 trellis steps per block). Each block is one circular
 tail-biting trellis sequence with its own 1-byte fixed-point block scale and **zero
-wrap guard bytes**. `TrellisStorage` holds the tensors and the block size:
+wrap guard bytes**. `ConvRotTrellisTensor` stores these tensors alongside `block_size`:
 
 | Tensor | Shape | Dtype | Meaning |
 |---|---|---|---|
@@ -44,8 +44,9 @@ needs only the block size `T`, the ConvRot group size, and the logical dtype.
 `max(4, T / 16)` in `[T / 4, 3·T / 4]` (constant V=2 step width `step_bits ∈ [4, 12]`, `0.5 bpw`
 granularity at `T ∈ {64, 128, 256}`), and `(in / T) · (row_offsets[out] - row_offsets[0])` must fit
 within `bitstreams.numel()`; these are caller preconditions (no host readback or synchronization
-at decode time). `TrellisStorage.from_hp` encodes uniform-rate blocks into this same 1-D
-`bitstreams` + `row_offsets` layout. `"convrot_trellis"` MoE slabs use the exact same 4-byte-aligned
+at decode time). `ConvRotTrellisTensor.from_hp` encodes both uniform-rate and variable-row
+weights (2-D `[out, in]` and 3-D `[num_slots, out, in]`) directly into this 1-D
+`bitstreams` + `row_offsets` (and `slot_offsets` for 3-D) layout. `"convrot_trellis"` MoE slabs use the exact same 4-byte-aligned
 1-D bitstream buffer (`[total_bytes]`, `total_bytes % 4 == 0`) with required per-slot
 `row_offsets` (`int32 [num_slots, out + 1]`) and 4-byte-aligned `slot_offsets`
 (`int64 [num_slots]`), covering both tightly packed mixed-rate resident pools and 1-DMA
@@ -53,7 +54,7 @@ interleaved swap pools (`qdata = slab.view(-1)` + static `slot_offsets` alongsid
 `block_scales`, `scale`, and `row_offsets` views).
 
 `piper_kernels.weights.trellis` exports `TrellisHessian`, `TrellisLayout`, `resolve_block_size`,
-and `resolve_layout` alongside `TrellisStorage`.
+and `supported_code_bits`.
 
 ## Decoding a block (frozen wire format)
 
@@ -179,16 +180,20 @@ largest power of two in `{16, 32, 64, 128, 256}` that divides it: 256 for most w
 
 ## Encoding
 
-`TrellisStorage.from_hp(weight, group_size=..., bits_per_weight=...)` (or a
-`max(4, T / 16)`-aligned `bytes_per_block=...` in place of `bits_per_weight`) rotates the
-weight in FP32 and encodes each block. When using `bits_per_weight`, the rate
-counts each block's 1-byte fixed-point scale (8 bits overhead, zero guard bytes):
-a block of `T` weights allocates `⌊bits_per_weight · T⌋ - 8` bits, rounded down to
-a multiple of `8 · max(4, T / 16)` bits. On `T = 256`, valid `bits_per_weight` spans `2.03125` to
-`6.03125` in `0.5 bpw` steps (`bytes_per_block ∈ {64, 80, 96, 112, 128, 144, 160, 176, 192}`):
-at `4.53125` (`144` bytes) a block stores 144 code bytes (`step_bits = 9`); at `4.03125`
-(`128` bytes) 128 code bytes (`step_bits = 8`); at `2.03125` (`64` bytes) 64 code bytes
-(`step_bits = 4`).
+`ConvRotTrellisTensor.from_hp(weight, group_size=..., code_bits=..., block_size=None)` rotates
+the weight in FP32 and encodes each block. `code_bits` specifies the exact payload code bits per
+weight (excluding each block's 1-byte fixed-point scale, which adds `8 / T` bits per weight:
+`+0.03125 bpw` at `T = 256`) as either a uniform scalar or a per-row tensor (`[out]` for 2-D or
+`[num_slots, out]` for 3-D). Every entry must be an exact rung in `supported_code_bits(T)`:
+- `T ∈ {64, 128, 256}`: `(2.0, 2.5, 3.0, 3.5, 4.0, 4.5, 5.0, 5.5, 6.0)` (`0.5` steps; on
+  `T = 256`, `bytes_per_block ∈ {64, 80, 96, 112, 128, 144, 160, 176, 192}`, e.g. `4.5` stores
+  144 code bytes with `step_bits = 9`, `4.0` stores 128 code bytes with `step_bits = 8`, and
+  `2.0` stores 64 code bytes with `step_bits = 4`).
+- `T = 32`: `(2.0, 3.0, 4.0, 5.0, 6.0)` (`1.0` steps).
+- `T = 16`: `(2.0, 4.0, 6.0)` (`2.0` steps).
+
+When `code_bits` varies across rows, rows are bucketed by unique rate (at most 9 buckets),
+encoded in memory-bounded chunks, and scattered on GPU as 4-byte-aligned `int32` words.
 
 The [encoder](_encoder.py) reverses V=2 step order into the persistent Viterbi solver,
 packs guard-free circular little-endian 18-bit bitstreams, and minimizes squared error

@@ -1436,7 +1436,7 @@ def test_gpu_general_paths_trellis_mixed_sliding_and_no_rope() -> None:
 
     # 1) ConvRotTrellisTensor weights (general GPU path)
     qw_t, kw_t, vw_t, ow_t = (
-        ConvRotTrellisTensor.from_hp(w, group_size=64, bits_per_weight=4)
+        ConvRotTrellisTensor.from_hp(w, group_size=64, code_bits=4.0)
         for w in (qw_hp, kw_hp, vw_hp, ow_hp)
     )
     out_trellis = projected_attention(
@@ -2125,7 +2125,7 @@ def test_gpu_quantized_weights_explicit_sdpa_backend() -> None:
 
         # 4) ConvRotTrellisTensor + attention="sdpa" uses Trellis linears + SDPA.
         qw_t, kw_t, vw_t, ow_t = (
-            ConvRotTrellisTensor.from_hp(w, group_size=64, bits_per_weight=4)
+            ConvRotTrellisTensor.from_hp(w, group_size=64, code_bits=4.0)
             for w in (qw_hp, kw_hp, vw_hp, ow_hp)
         )
         with _CapturePiperOps() as cap_t:
@@ -2182,7 +2182,7 @@ def test_gpu_quantized_projected_attention_out_compiles_without_recompiles(
         head_slices = 2
     else:
         qw, kw, vw, ow = (
-            ConvRotTrellisTensor.from_hp(w, group_size=64, bits_per_weight=4)
+            ConvRotTrellisTensor.from_hp(w, group_size=64, code_bits=4.0)
             for w in (qw_hp, kw_hp, vw_hp, ow_hp)
         )
         head_slices = 1

@@ -34,7 +34,7 @@ from piper_kernels.ops import (
 from piper_kernels.ops._linear.convrot.int8 import _functional as int8_functional
 from piper_kernels.ops._recurrent.reference import rms_norm_reference
 from piper_kernels.weights import ConvRotInt8Tensor, ConvRotTrellisTensor, QuantizedWeight
-from piper_kernels.weights.trellis import resolve_layout
+from piper_kernels.weights.trellis import TrellisLayout
 
 _T = TypeVar("_T")
 
@@ -85,7 +85,7 @@ def _make_trellis_weight(
     group_size: int = 256,
     dtype: torch.dtype = torch.bfloat16,
     device: str | torch.device = "cpu",
-    bits_per_weight: float = 4.0,
+    code_bits: float = 4.0,
     variable_rows: bool = False,
     seed: int = 17,
 ) -> ConvRotTrellisTensor:
@@ -110,7 +110,7 @@ def _make_trellis_weight(
             0, 256, (cumulative[-1] * blocks_per_row,), dtype=torch.uint8, generator=generator
         )
     else:
-        bytes_per_block = resolve_layout(block_size, bits_per_weight).bytes_per_block
+        bytes_per_block = TrellisLayout.from_code_bits(block_size, code_bits).bytes_per_block
         row_offsets = torch.arange(out_features + 1, dtype=torch.int32) * bytes_per_block
         bitstreams = torch.randint(
             0,
@@ -469,7 +469,7 @@ def test_meta_prepare_linear_and_projections(
         group_size=64,
         logical_dtype=torch.bfloat16,
     )
-    bpb = resolve_layout(64, 4.0).bytes_per_block
+    bpb = TrellisLayout.from_code_bits(64, 4.0).bytes_per_block
     w_trellis = ConvRotTrellisTensor.from_quantized(
         torch.empty(24 * bpb, dtype=torch.uint8, device="meta"),
         torch.empty(24, 1, dtype=torch.uint8, device="meta"),
@@ -500,7 +500,7 @@ def test_fake_tensor_mode_avoids_driver_probes(
     monkeypatch: pytest.MonkeyPatch, device: str
 ) -> None:
     k = 64
-    bpb = resolve_layout(64, 4.0).bytes_per_block
+    bpb = TrellisLayout.from_code_bits(64, 4.0).bytes_per_block
     probe = forbid_device_probes(monkeypatch)
     with forbid_triton_driver() as guard, FakeTensorMode():
         x = torch.empty(4, k, dtype=torch.bfloat16, device=device)
@@ -1344,7 +1344,7 @@ def _make_shared_moe_block_weights(
     w_shared_down = _make_trellis_weight(
         hidden, inter, block_size=256, group_size=256, device=device, seed=32
     )
-    bpb = resolve_layout(256, 4.0).bytes_per_block
+    bpb = TrellisLayout.from_code_bits(256, 4.0).bytes_per_block
     gu_row_offsets = (
         (torch.arange(2 * inter + 1, dtype=torch.int32, device=device) * bpb)
         .unsqueeze(0)

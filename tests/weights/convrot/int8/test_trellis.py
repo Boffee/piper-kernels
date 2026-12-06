@@ -4,10 +4,7 @@ import pytest
 import torch
 
 from piper_kernels.weights import ConvRotInt8Tensor, ConvRotTrellisTensor
-from piper_kernels.weights.trellis import (
-    TrellisLayout,
-    TrellisStorage,
-)
+from piper_kernels.weights.trellis import TrellisLayout
 from piper_kernels.weights.trellis._reference import decode_reference
 
 _gpu = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA or ROCm")
@@ -326,47 +323,33 @@ def test_trellis_variable_rows_rejects_incompatible_shape_without_mutating() -> 
 
 @pytest.mark.gpu
 @_nvidia
-def test_from_hp_bytes_per_block_round_trips_through_variable_row_trellis() -> None:
+def test_from_hp_code_bits_round_trips_through_variable_row_trellis() -> None:
     weight = (torch.randn(8, 512, generator=torch.Generator().manual_seed(7)) * 0.02).cuda()
     weight = weight.to(torch.bfloat16)
-    widths = [64, 80, 96, 128, 144, 176, 64, 192]
+    rates = [2.0, 2.5, 3.0, 4.0, 4.5, 5.5, 2.0, 6.0]
+    widths = [TrellisLayout.from_code_bits(256, r).bytes_per_block for r in rates]
     widths_t = torch.tensor(widths, dtype=torch.int32, device="cuda")
     row_offsets = _row_offsets_from_widths(widths).cuda()
-    blocks_per_row = 2
 
     ref_qdata = torch.empty(8, 512, dtype=torch.int8, device="cuda")
     ref_scale = torch.empty(8, 1, dtype=torch.float32, device="cuda")
-    block_scales = torch.empty(8, blocks_per_row, dtype=torch.uint8, device="cuda")
-    bitstreams = torch.empty(blocks_per_row * sum(widths), dtype=torch.uint8, device="cuda")
 
-    locations = row_offsets[:-1].to(torch.int64) * blocks_per_row
-    for width in sorted(set(widths)):
+    for rate, width in sorted(set(zip(rates, widths, strict=True))):
         ids = (widths_t == width).nonzero().flatten()
-        encoded = TrellisStorage.from_hp(weight[ids], group_size=64, bytes_per_block=width)
-        rect = _transcode_trellis(
-            encoded.bitstreams,
-            encoded.block_scales,
-            encoded.scale,
-            encoded.row_offsets,
-            block_size=256,
-            group_size=64,
-        )
+        encoded = ConvRotTrellisTensor.from_hp(weight[ids], group_size=64, code_bits=rate)
+        rect = encoded.empty_active(ConvRotInt8Tensor, device=encoded.device)
+        assert isinstance(rect, ConvRotInt8Tensor)
+        encoded.transcode_into(rect)
         ref_qdata[ids] = rect.qdata
         ref_scale[ids] = rect.scale
-        block_scales[ids] = encoded.block_scales
-        per_row_streams = encoded.bitstreams.view(ids.numel(), blocks_per_row * width)
-        for row_idx, stream in zip(ids.tolist(), per_row_streams, strict=True):
-            start = int(locations[row_idx].item())
-            bitstreams[start : start + blocks_per_row * width] = stream
 
-    decoded = _transcode_trellis(
-        bitstreams,
-        block_scales,
-        ref_scale.clone(),
-        row_offsets,
-        block_size=256,
-        group_size=64,
+    var_trellis = ConvRotTrellisTensor.from_hp(
+        weight, group_size=64, code_bits=torch.tensor(rates, dtype=torch.float32)
     )
+    assert torch.equal(var_trellis.row_offsets, row_offsets)
+    decoded = var_trellis.empty_active(ConvRotInt8Tensor, device=var_trellis.device)
+    assert isinstance(decoded, ConvRotInt8Tensor)
+    var_trellis.transcode_into(decoded)
     assert torch.equal(decoded.qdata, ref_qdata)
     assert torch.equal(decoded.scale, ref_scale)
 

@@ -400,21 +400,14 @@ buffers.
 
 ## Encode, execute, and decode trellis-coded weights
 
-Trellis coding packs a rotated ConvRot INT8 weight to 2–6 bits per weight for
+Trellis coding packs a rotated ConvRot INT8 weight to 2–6 payload code bits per weight for
 offline export (`block_size <= 256`, independent of ConvRot `group_size`):
 
 ```python
 from piper_kernels.weights import ConvRotInt8Tensor, ConvRotTrellisTensor
-from piper_kernels.weights.trellis import TrellisStorage
 
-storage = TrellisStorage.from_hp(weight, group_size=256, bits_per_weight=4.5)
-
-# Keep packed trellis storage in memory for direct F.linear execution:
-trellis_weight = ConvRotTrellisTensor.from_trellis_storage(
-    storage,
-    group_size=256,
-    logical_dtype=weight.dtype,
-)
+# Encode directly from high-precision weights (uniform scalar or per-row tensor `code_bits`):
+trellis_weight = ConvRotTrellisTensor.from_hp(weight, group_size=256, code_bits=4.5)
 output = torch.nn.functional.linear(input, trellis_weight)
 
 # Or transcode into ordinary ConvRot INT8 storage (e.g. for in-place adapter merges):
@@ -422,36 +415,49 @@ int8_weight = trellis_weight.empty_active(ConvRotInt8Tensor, device=trellis_weig
 trellis_weight.transcode_into(int8_weight)
 ```
 
-`ConvRotTrellisTensor` also wraps checkpoint storage zero-copy via
-`ConvRotTrellisTensor.from_quantized(...)`, accepts `TrellisStorage.from_hp`
-arguments directly via `ConvRotTrellisTensor.from_hp(...)`, preserves an optional
-FP32 scalar `act_per_tensor_scale` across storage transport, transpose, sharding, and
-`ConvRotInt8Tensor` transcoding (direct `F.linear` continues to run dynamic W8A8),
-and supports `dequantize()` (decoding the exact canonical Fix8+Rnd INT8 weights bit-exact
-with `ConvRotInt8Tensor`) and transposed `mm`/`addmm`/`matmul` on GPU; all batch sizes on
-NVIDIA SM8x/SM12x and AMD RDNA4 (`gfx1200`/`gfx1201`) run dynamic W8A8 matching `ConvRotInt8`
-(directly from packed bitstreams via fused Gluon W8A8 kernels, with bounded
-scratch-decoded INT8 fallback for remaining shapes; CPU and unsupported GPU execution raises
-`ValueError`, while CPU storage, sharding, `dequantize()`, and row-only `F.embedding` remain
-supported; in-place weight updates are unsupported on `ConvRotTrellisTensor`).
+`ConvRotTrellisTensor` wraps checkpoint storage zero-copy via
+`ConvRotTrellisTensor.from_quantized(...)`, encodes 2-D `[out, in]` and 3-D
+`[num_slots, out, in]` weights directly via `ConvRotTrellisTensor.from_hp(...)`, preserves
+an optional FP32 scalar `act_per_tensor_scale` on 2-D weights across storage transport,
+transpose, sharding, and `ConvRotInt8Tensor` transcoding (direct `F.linear` continues to
+run dynamic W8A8), and supports `dequantize()` (decoding the exact canonical Fix8+Rnd INT8
+weights bit-exact with `ConvRotInt8Tensor`) and transposed `mm`/`addmm`/`matmul` on GPU;
+all batch sizes on NVIDIA SM8x/SM12x and AMD RDNA4 (`gfx1200`/`gfx1201`) run dynamic W8A8
+matching `ConvRotInt8` (directly from packed bitstreams via fused Gluon W8A8 kernels, with
+bounded scratch-decoded INT8 fallback for remaining shapes; CPU and unsupported GPU
+execution raises `ValueError`, while CPU storage, sharding, `dequantize()`, and row-only
+`F.embedding` remain supported; in-place weight updates are unsupported on
+`ConvRotTrellisTensor`).
 
-A checkpoint stores `(bitstreams, block_scales, scale, row_offsets, block_size, group_size)`.
-`bitstreams` is always 1-D row-concatenated `uint8 [total_bytes]` with 4-byte-aligned length,
-`storage_offset`, and `data_ptr`, paired with required `row_offsets` (`int32 [out + 1]`).
-`TrellisStorage.from_hp` encodes uniform-rate blocks into this layout from `bits_per_weight` or a
-guard-free 4-byte-aligned `bytes_per_block`, plus optional `hessian` (`[in, in]`
-unrotated second-moment matrix or a reusable `TrellisHessian.from_hessian(hessian,
-group_size=...)`) and `hessian_damping` (default `0.1` for raw tensors) for
-Hessian-aware Block-LDLQ encoding, and `piper_kernels.weights.trellis` exports `TrellisHessian`,
-`TrellisLayout`, `resolve_block_size`, and `resolve_layout`.
+A checkpoint stores `(bitstreams, block_scales, scale, row_offsets, block_size, group_size)`
+(plus `slot_offsets` for 3-D stacked weights). `bitstreams` is always 1-D row-concatenated
+`uint8 [total_bytes]` with 4-byte-aligned length, `storage_offset`, and `data_ptr`, paired
+with required `row_offsets` (`int32 [out + 1]` or `[num_slots, out + 1]`).
+`ConvRotTrellisTensor.from_hp` separates its three format axes orthogonally:
+
+- `group_size`: ConvRot block-Hadamard rotation width (`16`, `64`, or `256`).
+- `block_size`: optional Trellis block width in `{16, 32, 64, 128, 256}` dividing `in`,
+  defaulting to `resolve_block_size(in)`.
+- `code_bits`: exact payload code bits per weight (excluding the 8-bit block scale), as
+  either a uniform scalar or a per-row tensor (`[out]` for 2-D or `[num_slots, out]` for
+  3-D) whose entries are exact rungs from `supported_code_bits(block_size)` (no silent
+  rounding).
+
+Pass optional `hessian` (`[in, in]` unrotated second-moment matrix or a reusable
+`TrellisHessian.from_hessian(hessian, group_size=..., block_size=...)`) and
+`hessian_damping` (default `0.1` for raw tensors) for Hessian-aware Block-LDLQ encoding on
+both 2-D and 3-D weights. `piper_kernels.weights.trellis` exports `TrellisHessian`,
+`TrellisLayout` (with `from_code_bits`, `from_storage`, and `code_bits`),
+`resolve_block_size`, and `supported_code_bits`.
 For `ConvRotTrellisTensor.from_quantized` and `from_storage`, non-negative cumulative offsets
 (`row_offsets[r] - row_offsets[0]`), valid row widths (`row_offsets[r + 1] - row_offsets[r]`,
 `2–6` code bits per weight, guard-free constant-stride multiples of `max(4, block_size // 16)` in
 `[block_size // 4, 3 * block_size // 4]`), and bitstream capacity are caller
 preconditions (validatable offline on CPU via `validate_cpu_slots`).
-`TrellisStorage.from_hp` requires an NVIDIA SM8x/SM12x GPU (`>= 96 KiB` opt-in shared memory) and validates finite input weights
-and raw Hessians. GPU decoding and execution require a supported Triton GPU and support
-prescaled INT8 in-place `ConvRotInt8Tensor` refills via `empty_active` / `transcode_into`;
+Non-empty `ConvRotTrellisTensor.from_hp` encoding requires an NVIDIA SM8x/SM12x GPU (`>= 96 KiB`
+opt-in shared memory) and validates finite input weights and raw Hessians. GPU decoding and
+execution require a supported Triton GPU and support prescaled INT8 in-place
+`ConvRotInt8Tensor` refills via `empty_active` / `transcode_into`;
 see [trellis format details](../src/piper_kernels/weights/trellis/README.md).
 
 ## Shared input preparation and sibling projections
