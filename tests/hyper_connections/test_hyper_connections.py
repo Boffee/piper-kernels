@@ -1310,6 +1310,65 @@ def test_hc_prepare_ignores_ambient_autocast(device: str) -> None:
 
 
 @pytest.mark.parametrize("device", _DEVICES)
+def test_hc_prepare_bf16_fp32_bias_precision(device: str) -> None:
+    """Verify FP32 down/up/inject biases preserve FP32 precision across M=1, TC, and prefill."""
+    # 1. FP32 down_bias cancellation (256.5 rounds to 256.0 if cast to BF16 before addition).
+    for shape in ((1, 1, 128), (4, 1, 128), (64, 1, 128), (2, 32, 1, 128)):
+        x = torch.ones(shape, device=device, dtype=torch.bfloat16)
+        w_down = torch.full((1, 128), -2.0, device=device, dtype=torch.bfloat16)
+        b_down = torch.full((1,), 256.5, device=device, dtype=torch.float32)
+        w_up = torch.ones((128, 1), device=device, dtype=torch.bfloat16)
+        with torch.inference_mode():
+            out, launches = _record_triton_launches(
+                lambda x=x, wd=w_down, wu=w_up, bd=b_down: hc_prepare(x, wd, wu, down_bias=bd)
+            )
+            ref = hc_prepare_reference(x, w_down, w_up, down_bias=b_down)
+        rows = math.prod(shape[:-2])
+        if rows > 32:
+            assert launches == ["hc_gate_mix_kernel"]
+        assert isinstance(out, torch.Tensor)
+        assert isinstance(ref, torch.Tensor)
+        assert out.dtype is torch.bfloat16
+        torch.testing.assert_close(out, ref, rtol=1e-2, atol=1e-2)
+
+    # 2. FP32 up_bias and inject_bias cancellation on M=1, M=4, and M=64 (prefill).
+    for rows in (1, 4, 64):
+        x = torch.ones((rows, 1, 128), device=device, dtype=torch.bfloat16)
+        w_down = torch.full((1, 128), 1.0, device=device, dtype=torch.bfloat16)
+        w_up = torch.full((128, 1), -2.0, device=device, dtype=torch.bfloat16)
+        b_up = torch.full((128,), 256.5, device=device, dtype=torch.float32)
+        w_inj = torch.full((1, 128), -2.0, device=device, dtype=torch.bfloat16)
+        b_inj = torch.full((1,), 256.5, device=device, dtype=torch.float32)
+        with torch.inference_mode():
+            (out_u, inj_u), launches = _record_triton_launches(
+                lambda x=x, wd=w_down, wu=w_up, bu=b_up, wi=w_inj, bi=b_inj: hc_prepare(
+                    x,
+                    wd,
+                    wu,
+                    up_bias=bu,
+                    inject_weight=wi,
+                    inject_bias=bi,
+                    activation="none",
+                )
+            )
+            ref_u, ref_i = hc_prepare_reference(
+                x,
+                w_down,
+                w_up,
+                up_bias=b_up,
+                inject_weight=w_inj,
+                inject_bias=b_inj,
+                activation="none",
+            )
+        if rows > 32:
+            assert launches == ["hc_gate_mix_kernel"]
+        assert out_u.dtype is torch.bfloat16
+        assert inj_u.dtype is torch.bfloat16
+        torch.testing.assert_close(out_u, ref_u, rtol=1e-2, atol=1e-2)
+        torch.testing.assert_close(inj_u, ref_i, rtol=1e-2, atol=1e-2)
+
+
+@pytest.mark.parametrize("device", _DEVICES)
 def test_hc_prepare_autograd(device: str) -> None:
     torch.manual_seed(2150)
     num_streams, hidden_dim, rank = 4, 64, 32

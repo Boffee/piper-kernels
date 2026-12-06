@@ -677,6 +677,22 @@ def can_launch_hc_prepare(
     )
 
 
+def _linear_bf16_or_fp32_bias(
+    x_flat: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None,
+) -> torch.Tensor:
+    """Compute ``x_flat @ weight^T + bias``, staying in FP32 when ``bias`` is FP32."""
+    if bias is not None and bias.dtype is torch.float32:
+        out_2d = torch.mm(
+            x_flat.reshape(-1, x_flat.shape[-1]),
+            weight.transpose(0, 1),
+            out_dtype=torch.float32,
+        )
+        return (out_2d + bias).reshape(*x_flat.shape[:-1], weight.shape[0])
+    return F.linear(x_flat, weight, bias)
+
+
 def _hc_prepare_blas_prefill(
     x: torch.Tensor,
     down_weight: torch.Tensor,
@@ -717,29 +733,18 @@ def _hc_prepare_blas_prefill(
             return branch_in, inject_logits.to(x.dtype).reshape(*leading_shape, num_streams)
 
         x_flat = x.reshape(*leading_shape, flat_dim)
-        down_b = (
-            down_bias.to(x.dtype)
-            if (down_bias is not None and down_bias.dtype is not x.dtype)
-            else down_bias
-        )
-        up_b = (
-            up_bias.to(x.dtype)
-            if (up_bias is not None and up_bias.dtype is not x.dtype)
-            else up_bias
-        )
-        h_low = F.linear(x_flat, down_weight, down_b)
+        h_low = _linear_bf16_or_fp32_bias(x_flat, down_weight, down_bias)
         if use_silu:
             h_low = F.silu(h_low)
-        gate = F.linear(h_low, up_weight, up_b)
+        if h_low.dtype is not x.dtype:
+            h_low = h_low.to(x.dtype)
+        gate = _linear_bf16_or_fp32_bias(h_low, up_weight, up_bias)
         branch_in = gate_mix_fn(gate, x)
         if inject_weight is None:
             return branch_in
-        inj_b = (
-            inject_bias.to(x.dtype)
-            if (inject_bias is not None and inject_bias.dtype is not x.dtype)
-            else inject_bias
-        )
-        inject_logits = F.linear(x_flat, inject_weight, inj_b)
+        inject_logits = _linear_bf16_or_fp32_bias(x_flat, inject_weight, inject_bias)
+        if inject_logits.dtype is not x.dtype:
+            inject_logits = inject_logits.to(x.dtype)
         return branch_in, inject_logits
 
 
