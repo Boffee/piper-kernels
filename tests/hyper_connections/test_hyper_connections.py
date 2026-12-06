@@ -981,57 +981,63 @@ def test_hc_prepare_kernels_compile_zero_spills(
     )
     _assert_zero_spills(src_dn_tc, target, num_warps=dn_tc_warps, num_stages=stages)
 
-    # 4. hc_reduce_act_kernel
-    src_red = ASTSource(
-        fn=hc_reduce_act_kernel,
-        signature={
-            "partials_ptr": "*fp32",
-            "down_bias_ptr": ptr,
-            "inj_bias_ptr": ptr,
-            "h_act_ptr": ptr,
-            "inj_out_ptr": ptr,
-            "total_rows": "i32",
-            "rank": "i32",
-            "num_streams": "i32",
-            "n_down": "i32",
-        },
-        constexprs={
-            "use_silu": True,
-            "has_down_bias": True,
-            "has_inj": has_inj,
-            "has_inj_bias": has_inj,
-            "split_k": sk_tc,
-            "block_n": 256,
-        },
-    )
-    _assert_zero_spills(src_red, target, num_warps=4)
+    # 4. hc_reduce_act_kernel & 5. hc_up_mix_packed_tc_kernel (both BF16 and scaled FP16)
+    for tc_ptr, has_h_scale in ((ptr, False), ("*fp16", True)):
+        src_red = ASTSource(
+            fn=hc_reduce_act_kernel,
+            signature={
+                "partials_ptr": "*fp32",
+                "down_bias_ptr": tc_ptr,
+                "inj_bias_ptr": tc_ptr,
+                "h_act_ptr": tc_ptr,
+                "h_scale_ptr": "*fp32",
+                "inj_out_ptr": tc_ptr,
+                "total_rows": "i32",
+                "rank": "i32",
+                "num_streams": "i32",
+                "n_down": "i32",
+            },
+            constexprs={
+                "use_silu": True,
+                "has_down_bias": True,
+                "has_inj": has_inj,
+                "has_inj_bias": has_inj,
+                "has_h_scale": has_h_scale,
+                "r_fits": r_fits if has_h_scale else True,
+                "block_g": 4 if has_h_scale else 2,
+                "split_k": sk_tc,
+                "block_n": 256,
+            },
+        )
+        _assert_zero_spills(src_red, target, num_warps=4)
 
-    # 5. hc_up_mix_packed_tc_kernel
-    src_up_tc = ASTSource(
-        fn=hc_up_mix_packed_tc_kernel,
-        signature={
-            "h_act_ptr": ptr,
-            "w_up_ptr": ptr,
-            "x_ptr": ptr,
-            "up_bias_ptr": ptr,
-            "out_ptr": ptr,
-            "total_rows": "i32",
-            "rank": "i32",
-            "hidden_dim": "i32",
-            "sx_row": "i32",
-            "sw_up_row": "i32",
-        },
-        constexprs={
-            "num_streams": 4,
-            "block_g": 4,
-            "has_up_bias": True,
-            "r_fits": r_fits,
-            "block_m": 16,
-            "block_h": 4,
-            "block_r": br_tc,
-        },
-    )
-    _assert_zero_spills(src_up_tc, target, num_warps=up_tc_warps, num_stages=stages)
+        src_up_tc = ASTSource(
+            fn=hc_up_mix_packed_tc_kernel,
+            signature={
+                "h_act_ptr": tc_ptr,
+                "h_scale_ptr": "*fp32",
+                "w_up_ptr": tc_ptr,
+                "x_ptr": tc_ptr,
+                "up_bias_ptr": tc_ptr,
+                "out_ptr": tc_ptr,
+                "total_rows": "i32",
+                "rank": "i32",
+                "hidden_dim": "i32",
+                "sx_row": "i32",
+                "sw_up_row": "i32",
+            },
+            constexprs={
+                "num_streams": 4,
+                "block_g": 4,
+                "has_h_scale": has_h_scale,
+                "has_up_bias": True,
+                "r_fits": r_fits,
+                "block_m": 16,
+                "block_h": 4,
+                "block_r": br_tc,
+            },
+        )
+        _assert_zero_spills(src_up_tc, target, num_warps=up_tc_warps, num_stages=stages)
 
 
 # ---------------------------------------------------------------------------
@@ -1177,6 +1183,133 @@ def test_hc_prepare_strided_mixed_dtype_and_nd_shapes(device: str) -> None:
 
 
 @pytest.mark.parametrize("device", _DEVICES)
+def test_hc_prepare_fp16_large_bottleneck_no_overflow(device: str) -> None:
+    """Verify FP16 bottleneck values above 65,504 stay finite across M=1, TC, and BLAS prefill."""
+    # Exact single-rank overflow case across M=1 (GEMV), M=2 (TC), and M=64 (BLAS prefill).
+    for rows in (1, 2, 64):
+        x = torch.ones((rows, 1, 128), device=device, dtype=torch.float16)
+        w_down = torch.full((1, 128), 1000.0, device=device, dtype=torch.float16)
+        w_up = torch.full((128, 1), 1e-6, device=device, dtype=torch.float16)
+        with torch.inference_mode():
+            out, launches = _record_triton_launches(
+                lambda x=x, w_down=w_down, w_up=w_up: hc_prepare(x, w_down, w_up)
+            )
+            ref = hc_prepare_reference(x, w_down, w_up)
+        assert isinstance(out, torch.Tensor)
+        assert isinstance(ref, torch.Tensor)
+        if rows == 1:
+            assert launches == ["hc_down_m1_kernel", "hc_up_mix_m1_kernel"]
+        elif rows <= 32:
+            assert launches == [
+                "hc_down_tc_kernel",
+                "hc_reduce_act_kernel",
+                "hc_up_mix_packed_tc_kernel",
+            ]
+        else:
+            assert launches == ["hc_gate_mix_kernel"]
+        assert torch.isfinite(out).all()
+        torch.testing.assert_close(out, ref, rtol=2e-3, atol=2e-3)
+
+    # Wide rank (>256, 2-pass rescale in hc_reduce_act_kernel) + biases + inject + strided prefill.
+    torch.manual_seed(2125)
+    for rows, rank, strided in ((4, 384, False), (64, 64, False), (40, 64, True)):
+        num_streams, hidden_dim = 4, 128
+        flat_dim = num_streams * hidden_dim
+        if strided:
+            x_full = torch.ones(
+                (2, rows, num_streams, hidden_dim), device=device, dtype=torch.float16
+            )
+            x = x_full[:, ::2]
+        else:
+            x = torch.ones((rows, num_streams, hidden_dim), device=device, dtype=torch.float16)
+        w_down = torch.full((rank, flat_dim), 200.0, device=device, dtype=torch.float16)
+        w_down[0] = 500.0  # produces 256,000 (> FP16 max 65,504) in row 0
+        w_up = torch.full((flat_dim, rank), 2e-7, device=device, dtype=torch.float16)
+        b_down = torch.randn(rank, device=device, dtype=torch.float16) * 0.1
+        b_up = torch.randn(flat_dim, device=device, dtype=torch.float16) * 0.1
+        w_inj = torch.randn(num_streams, flat_dim, device=device, dtype=torch.float16) * 0.01
+        b_inj = torch.randn(num_streams, device=device, dtype=torch.float16) * 0.1
+        with torch.inference_mode():
+            out_i, inj_i = hc_prepare(
+                x,
+                w_down,
+                w_up,
+                down_bias=b_down,
+                up_bias=b_up,
+                inject_weight=w_inj,
+                inject_bias=b_inj,
+            )
+            ref_o, ref_i = hc_prepare_reference(
+                x,
+                w_down,
+                w_up,
+                down_bias=b_down,
+                up_bias=b_up,
+                inject_weight=w_inj,
+                inject_bias=b_inj,
+            )
+        assert torch.isfinite(out_i).all()
+        assert torch.isfinite(inj_i).all()
+        torch.testing.assert_close(out_i, ref_o, rtol=2e-3, atol=2e-3)
+        torch.testing.assert_close(inj_i, ref_i, rtol=2e-3, atol=2e-3)
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+def test_hc_prepare_ignores_ambient_autocast(device: str) -> None:
+    """Verify ambient torch.autocast never changes hc_prepare output dtype on any path."""
+    torch.manual_seed(2130)
+    num_streams, hidden_dim, rank = 4, 256, 64
+    flat_dim = num_streams * hidden_dim
+    for input_dtype, autocast_dtype in (
+        (torch.bfloat16, torch.float16),
+        (torch.float16, torch.bfloat16),
+    ):
+        w_down = torch.randn(rank, flat_dim, device=device, dtype=input_dtype) * 0.02
+        w_up = torch.randn(flat_dim, rank, device=device, dtype=input_dtype) * 0.02
+        w_inj = torch.randn(num_streams, flat_dim, device=device, dtype=input_dtype) * 0.02
+        b_down = torch.randn(rank, device=device, dtype=input_dtype) * 0.05
+        b_up = torch.randn(flat_dim, device=device, dtype=input_dtype) * 0.05
+        b_inj = torch.randn(num_streams, device=device, dtype=input_dtype) * 0.05
+        rtol, atol = _tolerance(input_dtype)
+
+        for rows in (1, 4, 64):
+            x = torch.randn(rows, num_streams, hidden_dim, device=device, dtype=input_dtype)
+            with torch.inference_mode(), torch.autocast("cuda", dtype=autocast_dtype):
+                (out_pair, inj_pair), launches = _record_triton_launches(
+                    lambda x=x, wd=w_down, wu=w_up, bd=b_down, bu=b_up, wi=w_inj, bi=b_inj: (
+                        hc_prepare(
+                            x,
+                            wd,
+                            wu,
+                            down_bias=bd,
+                            up_bias=bu,
+                            inject_weight=wi,
+                            inject_bias=bi,
+                        )
+                    )
+                )
+                out_only = hc_prepare(x, w_down, w_up, down_bias=b_down, up_bias=b_up)
+            if rows > 32:
+                assert launches == ["hc_gate_mix_kernel"]
+            assert out_pair.dtype is input_dtype
+            assert inj_pair.dtype is input_dtype
+            assert out_only.dtype is input_dtype
+            with torch.inference_mode():
+                ref_o, ref_i = hc_prepare_reference(
+                    x,
+                    w_down,
+                    w_up,
+                    down_bias=b_down,
+                    up_bias=b_up,
+                    inject_weight=w_inj,
+                    inject_bias=b_inj,
+                )
+            torch.testing.assert_close(out_pair, ref_o, rtol=rtol, atol=atol)
+            torch.testing.assert_close(inj_pair, ref_i, rtol=rtol, atol=atol)
+            torch.testing.assert_close(out_only, ref_o, rtol=rtol, atol=atol)
+
+
+@pytest.mark.parametrize("device", _DEVICES)
 def test_hc_prepare_autograd(device: str) -> None:
     torch.manual_seed(2150)
     num_streams, hidden_dim, rank = 4, 64, 32
@@ -1276,6 +1409,44 @@ def test_hc_prepare_compile_and_cudagraph(device: str) -> None:
             )
             torch.testing.assert_close(g_out, ref_go, rtol=1e-2, atol=1e-2)
             torch.testing.assert_close(g_inj, ref_gi, rtol=1e-2, atol=1e-2)
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+def test_hc_prepare_fp16_compile_dynamic(device: str) -> None:
+    """Verify FP16 scaled bottleneck path compiles single-frame fullgraph dynamic=True."""
+    torch.manual_seed(2210)
+    num_streams, hidden_dim, rank = 4, 256, 64
+    flat_dim = num_streams * hidden_dim
+    wd_f16 = torch.full((rank, flat_dim), 200.0, device=device, dtype=torch.float16)
+    wu_f16 = torch.full((flat_dim, rank), 1e-6, device=device, dtype=torch.float16)
+    wi_f16 = torch.randn(num_streams, flat_dim, device=device, dtype=torch.float16) * 0.02
+    bd_f16 = torch.randn(rank, device=device, dtype=torch.float16) * 0.05
+    bu_f16 = torch.randn(flat_dim, device=device, dtype=torch.float16) * 0.05
+
+    def _fn(
+        x_in: torch.Tensor,
+        wd: torch.Tensor,
+        wu: torch.Tensor,
+        wi: torch.Tensor,
+        bd: torch.Tensor,
+        bu: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        return hc_prepare(x_in, wd, wu, down_bias=bd, up_bias=bu, inject_weight=wi)
+
+    torch.compiler.reset()
+    counter_fp16 = CompileCounterWithBackend("inductor")
+    compiled_fp16 = torch.compile(_fn, backend=counter_fp16, fullgraph=True, dynamic=True)
+    with torch.inference_mode():
+        for rows in (3, 19):
+            xc = torch.ones(rows, num_streams, hidden_dim, device=device, dtype=torch.float16)
+            out_c, inj_c = compiled_fp16(xc, wd_f16, wu_f16, wi_f16, bd_f16, bu_f16)
+            ref_o, ref_i = hc_prepare_reference(
+                xc, wd_f16, wu_f16, down_bias=bd_f16, up_bias=bu_f16, inject_weight=wi_f16
+            )
+            assert torch.isfinite(out_c).all()
+            torch.testing.assert_close(out_c, ref_o, rtol=2e-3, atol=2e-3)
+            torch.testing.assert_close(inj_c, ref_i, rtol=2e-3, atol=2e-3)
+    assert counter_fp16.frame_count == 1
 
 
 def test_hc_prepare_meta_fake_empty_and_validation() -> None:

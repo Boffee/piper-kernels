@@ -18,6 +18,7 @@ from piper_kernels._triton.runtime import device_context, device_sm_count
 from piper_kernels._triton.targets import AcceleratorTarget
 
 from ..policy import select_hc_prepare_m1_schedule, select_hc_prepare_tc_schedule
+from ..reference import _autocast_disabled
 
 _HC_PREPARE_MAX_STREAMS = 8
 
@@ -288,12 +289,153 @@ def hc_down_tc_kernel(
     tl.store(partials_ptr + out_base, acc, mask=m_mask[:, None] & n_mask[None, :])
 
 
+@triton.jit
+def _reduce_tc_low_chunk(
+    partials_ptr,
+    down_bias_ptr,
+    row,
+    total_rows_i64,
+    n_down,
+    r_i64,
+    r_mask,
+    use_silu: tl.constexpr,
+    has_down_bias: tl.constexpr,
+    split_k: tl.constexpr,
+    block_n: tl.constexpr,
+):
+    """Reduce Split-K partials for one ``block_n`` rank slice, adding bias and optional SiLU."""
+    acc = tl.zeros((block_n,), dtype=tl.float32)
+    for sk in range(split_k):
+        acc += tl.load(
+            partials_ptr + (sk * total_rows_i64 + row) * n_down + r_i64,
+            mask=r_mask,
+            other=0.0,
+        )
+    if has_down_bias:
+        acc = acc + tl.load(down_bias_ptr + r_i64, mask=r_mask, other=0.0).to(tl.float32)
+    if use_silu:
+        acc = acc * tl.sigmoid(acc)
+    return tl.where(r_mask, acc, 0.0)
+
+
+@triton.jit
+def _reduce_tc_scaled_row(
+    partials_ptr,
+    down_bias_ptr,
+    inj_bias_ptr,
+    h_act_ptr,
+    h_scale_ptr,
+    inj_out_ptr,
+    row,
+    total_rows_i64,
+    rank,
+    num_streams,
+    n_down,
+    use_silu: tl.constexpr,
+    has_down_bias: tl.constexpr,
+    has_inj: tl.constexpr,
+    has_inj_bias: tl.constexpr,
+    r_fits: tl.constexpr,
+    block_g: tl.constexpr,
+    split_k: tl.constexpr,
+    block_n: tl.constexpr,
+):
+    """Reduce one FP16 token row with dynamic per-row rescaling to prevent FP16 overflow."""
+    if r_fits:
+        offs_r = tl.arange(0, block_n)
+        r_mask = offs_r < rank
+        r_i64 = offs_r.to(tl.int64)
+        h_val = _reduce_tc_low_chunk(
+            partials_ptr,
+            down_bias_ptr,
+            row,
+            total_rows_i64,
+            n_down,
+            r_i64,
+            r_mask,
+            use_silu=use_silu,
+            has_down_bias=has_down_bias,
+            split_k=split_k,
+            block_n=block_n,
+        )
+        row_scale = tl.maximum(tl.max(tl.abs(h_val) * (1.0 / 32768.0), axis=0), 1.0)
+        tl.store(h_scale_ptr + row, row_scale)
+        tl.store(
+            h_act_ptr + row * rank + r_i64,
+            (h_val / row_scale).to(h_act_ptr.dtype.element_ty),
+            mask=r_mask,
+        )
+    else:
+        row_max = tl.full((), 0.0, dtype=tl.float32)
+        for r0 in range(0, rank, block_n):
+            offs_r = r0 + tl.arange(0, block_n)
+            r_mask = offs_r < rank
+            r_i64 = offs_r.to(tl.int64)
+            h_val = _reduce_tc_low_chunk(
+                partials_ptr,
+                down_bias_ptr,
+                row,
+                total_rows_i64,
+                n_down,
+                r_i64,
+                r_mask,
+                use_silu=use_silu,
+                has_down_bias=has_down_bias,
+                split_k=split_k,
+                block_n=block_n,
+            )
+            row_max = tl.maximum(row_max, tl.max(tl.abs(h_val), axis=0))
+        row_scale = tl.maximum(row_max * (1.0 / 32768.0), 1.0)
+        tl.store(h_scale_ptr + row, row_scale)
+        for r0 in range(0, rank, block_n):
+            offs_r = r0 + tl.arange(0, block_n)
+            r_mask = offs_r < rank
+            r_i64 = offs_r.to(tl.int64)
+            h_val = _reduce_tc_low_chunk(
+                partials_ptr,
+                down_bias_ptr,
+                row,
+                total_rows_i64,
+                n_down,
+                r_i64,
+                r_mask,
+                use_silu=use_silu,
+                has_down_bias=has_down_bias,
+                split_k=split_k,
+                block_n=block_n,
+            )
+            tl.store(
+                h_act_ptr + row * rank + r_i64,
+                (h_val / row_scale).to(h_act_ptr.dtype.element_ty),
+                mask=r_mask,
+            )
+    if has_inj:
+        g_offs = tl.arange(0, block_g)
+        g_mask = g_offs < num_streams
+        g_i64 = g_offs.to(tl.int64)
+        inj_val = tl.zeros((block_g,), dtype=tl.float32)
+        for sk in range(split_k):
+            inj_val += tl.load(
+                partials_ptr + (sk * total_rows_i64 + row) * n_down + rank + g_i64,
+                mask=g_mask,
+                other=0.0,
+            )
+        if has_inj_bias:
+            inj_val = inj_val + tl.load(inj_bias_ptr + g_i64, mask=g_mask, other=0.0).to(tl.float32)
+        tl.store(
+            inj_out_ptr + row * num_streams + g_i64,
+            inj_val.to(inj_out_ptr.dtype.element_ty),
+            mask=g_mask,
+        )
+
+
 @triton.jit(do_not_specialize=["total_rows"])
 def hc_reduce_act_kernel(
     partials_ptr,
     down_bias_ptr,
     inj_bias_ptr,
     h_act_ptr,
+    h_scale_ptr,
     inj_out_ptr,
     total_rows,
     rank,
@@ -303,18 +445,51 @@ def hc_reduce_act_kernel(
     has_down_bias: tl.constexpr,
     has_inj: tl.constexpr,
     has_inj_bias: tl.constexpr,
+    has_h_scale: tl.constexpr,
+    r_fits: tl.constexpr,
+    block_g: tl.constexpr,
     split_k: tl.constexpr,
     block_n: tl.constexpr,
 ):
-    """Reduce Split-K ``down_proj`` partials, apply bias + activation, and emit ``inject``."""
+    """Reduce Split-K ``down_proj`` partials, apply bias + activation, and emit ``inject``.
+
+    When ``has_h_scale`` is enabled (FP16 path), rescales each token's bottleneck row by
+    ``max(max(|h|) / 32768, 1.0)`` into ``h_scale_ptr`` so finite FP32 values above 65,504
+    never overflow FP16 before ``up_proj``.
+    """
     row = tl.program_id(0).to(tl.int64)
-    pid_n = tl.program_id(1)
     if row >= total_rows:
         return
+    total_rows_i64 = tl.cast(total_rows, tl.int64)
+
+    if has_h_scale:
+        _reduce_tc_scaled_row(
+            partials_ptr,
+            down_bias_ptr,
+            inj_bias_ptr,
+            h_act_ptr,
+            h_scale_ptr,
+            inj_out_ptr,
+            row,
+            total_rows_i64,
+            rank,
+            num_streams,
+            n_down,
+            use_silu=use_silu,
+            has_down_bias=has_down_bias,
+            has_inj=has_inj,
+            has_inj_bias=has_inj_bias,
+            r_fits=r_fits,
+            block_g=block_g,
+            split_k=split_k,
+            block_n=block_n,
+        )
+        return
+
+    pid_n = tl.program_id(1)
     offs_n = pid_n * block_n + tl.arange(0, block_n)
     n_mask = offs_n < n_down
     n_i64 = offs_n.to(tl.int64)
-    total_rows_i64 = tl.cast(total_rows, tl.int64)
 
     acc = tl.zeros((block_n,), dtype=tl.float32)
     for sk in range(split_k):
@@ -350,6 +525,7 @@ def hc_reduce_act_kernel(
 @triton.jit(do_not_specialize=["total_rows"])
 def hc_up_mix_packed_tc_kernel(
     h_act_ptr,
+    h_scale_ptr,
     w_up_ptr,
     x_ptr,
     up_bias_ptr,
@@ -361,6 +537,7 @@ def hc_up_mix_packed_tc_kernel(
     sw_up_row,
     num_streams: tl.constexpr,
     block_g: tl.constexpr,
+    has_h_scale: tl.constexpr,
     has_up_bias: tl.constexpr,
     r_fits: tl.constexpr,
     block_m: tl.constexpr,
@@ -422,6 +599,10 @@ def hc_up_mix_packed_tc_kernel(
                 eviction_policy="evict_first",
             )
             gate = tl.dot(h_act, tl.trans(w_tile), gate, out_dtype=tl.float32)
+
+    if has_h_scale:
+        h_scale = tl.load(h_scale_ptr + m_i64, mask=m_mask, other=1.0)
+        gate = gate * h_scale[:, None]
 
     if has_up_bias:
         b_vals = tl.load(up_bias_ptr + row_ids, mask=gh_mask, other=0.0).to(tl.float32)
@@ -511,29 +692,55 @@ def _hc_prepare_blas_prefill(
     """Compute-bound prefill path delegating GEMMs to BLAS and mixing via ``hc_gate_mix``."""
     leading_shape = x.shape[:-2]
     num_streams, hidden_dim = x.shape[-2], x.shape[-1]
-    x_flat = x.reshape(*leading_shape, num_streams * hidden_dim)
-    down_b = (
-        down_bias.to(x.dtype)
-        if (down_bias is not None and down_bias.dtype is not x.dtype)
-        else down_bias
-    )
-    up_b = (
-        up_bias.to(x.dtype) if (up_bias is not None and up_bias.dtype is not x.dtype) else up_bias
-    )
-    h_low = F.linear(x_flat, down_weight, down_b)
-    if use_silu:
-        h_low = F.silu(h_low)
-    gate = F.linear(h_low, up_weight, up_b)
-    branch_in = gate_mix_fn(gate, x)
-    if inject_weight is None:
-        return branch_in
-    inj_b = (
-        inject_bias.to(x.dtype)
-        if (inject_bias is not None and inject_bias.dtype is not x.dtype)
-        else inject_bias
-    )
-    inject_logits = F.linear(x_flat, inject_weight, inj_b)
-    return branch_in, inject_logits
+    flat_dim = num_streams * hidden_dim
+    with _autocast_disabled(x.device):
+        if x.dtype is torch.float16:
+            # Keep FP16 bottleneck & gate outputs in FP32 via out_dtype=float32 and per-row
+            # dynamic rescaling so values > 65,504 never overflow before up_proj / sigmoid.
+            x_2d = x.reshape(-1, flat_dim)
+            h_low = torch.mm(x_2d, down_weight.transpose(0, 1), out_dtype=torch.float32)
+            if down_bias is not None:
+                h_low = h_low + down_bias.to(torch.float32)
+            if use_silu:
+                h_low = F.silu(h_low)
+            h_scale = torch.clamp(h_low.abs().amax(dim=-1, keepdim=True) * (1.0 / 32768.0), min=1.0)
+            h_scaled = (h_low / h_scale).to(torch.float16)
+            gate = torch.mm(h_scaled, up_weight.transpose(0, 1), out_dtype=torch.float32) * h_scale
+            if up_bias is not None:
+                gate = gate + up_bias.to(torch.float32)
+            branch_in = gate_mix_fn(gate.reshape(*leading_shape, flat_dim), x)
+            if inject_weight is None:
+                return branch_in
+            inject_logits = torch.mm(x_2d, inject_weight.transpose(0, 1), out_dtype=torch.float32)
+            if inject_bias is not None:
+                inject_logits = inject_logits + inject_bias.to(torch.float32)
+            return branch_in, inject_logits.to(x.dtype).reshape(*leading_shape, num_streams)
+
+        x_flat = x.reshape(*leading_shape, flat_dim)
+        down_b = (
+            down_bias.to(x.dtype)
+            if (down_bias is not None and down_bias.dtype is not x.dtype)
+            else down_bias
+        )
+        up_b = (
+            up_bias.to(x.dtype)
+            if (up_bias is not None and up_bias.dtype is not x.dtype)
+            else up_bias
+        )
+        h_low = F.linear(x_flat, down_weight, down_b)
+        if use_silu:
+            h_low = F.silu(h_low)
+        gate = F.linear(h_low, up_weight, up_b)
+        branch_in = gate_mix_fn(gate, x)
+        if inject_weight is None:
+            return branch_in
+        inj_b = (
+            inject_bias.to(x.dtype)
+            if (inject_bias is not None and inject_bias.dtype is not x.dtype)
+            else inject_bias
+        )
+        inject_logits = F.linear(x_flat, inject_weight, inj_b)
+        return branch_in, inject_logits
 
 
 def hc_prepare_triton(
@@ -665,10 +872,14 @@ def hc_prepare_triton(
         )
 
     # 3. Small-batch / MTP / dynamic torch.compile: 3-kernel packed Tensor-Core/WMMA path.
+    has_h_scale = x.dtype is torch.float16
     partials = torch.empty(
         (sched_tc.split_k, total_rows, n_down), dtype=torch.float32, device=device
     )
     h_act = torch.empty((total_rows, rank), dtype=x.dtype, device=device)
+    h_scale = (
+        torch.empty((total_rows,), dtype=torch.float32, device=device) if has_h_scale else partials
+    )
     branch_in = torch.empty((*leading_shape, hidden_dim), dtype=x.dtype, device=device)
     inject_out = (
         torch.empty((*leading_shape, num_streams), dtype=x.dtype, device=device)
@@ -681,7 +892,9 @@ def hc_prepare_triton(
         triton.cdiv(total_rows, sched_tc.block_m),
         sched_tc.split_k,
     )
-    grid_red = (total_rows, triton.cdiv(n_down, sched_tc.reduce_block_n))
+    grid_red = (
+        (total_rows,) if has_h_scale else (total_rows, triton.cdiv(n_down, sched_tc.reduce_block_n))
+    )
     grid_up = (
         triton.cdiv(hidden_dim, sched_tc.up_block_h),
         triton.cdiv(total_rows, sched_tc.block_m),
@@ -713,6 +926,7 @@ def hc_prepare_triton(
             down_b_arg,
             inj_b_arg,
             h_act,
+            h_scale,
             inject_out,
             total_rows,
             rank,
@@ -722,12 +936,16 @@ def hc_prepare_triton(
             has_down_bias=down_bias is not None,
             has_inj=has_inj,
             has_inj_bias=inject_bias is not None,
+            has_h_scale=has_h_scale,
+            r_fits=(rank <= sched_tc.reduce_block_n) if has_h_scale else True,
+            block_g=max(2, block_g) if has_h_scale else 2,
             split_k=sched_tc.split_k,
             block_n=sched_tc.reduce_block_n,
             num_warps=sched_tc.reduce_num_warps,
         )
         hc_up_mix_packed_tc_kernel[grid_up](
             h_act,
+            h_scale,
             up_weight,
             x,
             up_b_arg,
@@ -739,6 +957,7 @@ def hc_prepare_triton(
             up_weight.stride(0),
             num_streams=num_streams,
             block_g=block_g,
+            has_h_scale=has_h_scale,
             has_up_bias=up_bias is not None,
             r_fits=rank <= sched_tc.up_block_r,
             block_m=sched_tc.block_m,
