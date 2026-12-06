@@ -117,7 +117,7 @@ def test_viterbi_coarse_cost_only_matches_oracle(name: str) -> None:
     if not gluon.supports_device(torch.device("cuda")):
         pytest.skip("this GPU or Triton release does not run the Trellis v4 persistent forward")
     step_bits, length = _SPECS[name]
-    state_bits = 12 if step_bits <= 10 else 14
+    state_bits = 10 if step_bits <= 9 else 12
     w_norm_h, scale_codes = _make_inputs(length, seed=100 + list(_SPECS).index(name))
     got = gluon.run_viterbi(state_bits, step_bits, w_norm_h, scale_codes, cost_only=True)
     expected = _pytorch_viterbi_v2_fp16(
@@ -128,22 +128,43 @@ def test_viterbi_coarse_cost_only_matches_oracle(name: str) -> None:
 
 @pytest.mark.gpu
 @_nvidia
-@pytest.mark.parametrize("step_bits", [4, 6, 8, 12], ids=["k4_l2", "k6_l2", "k8_smem", "k12_smem"])
+@pytest.mark.parametrize(
+    "step_bits",
+    [4, 5, 6, 7, 8, 9, 10, 11, 12],
+    ids=[
+        "k4_l2",
+        "k5_l2_p8",
+        "k6_l2",
+        "k7_l2",
+        "k8_smem",
+        "k9_2lvl",
+        "k10_2lvl",
+        "k11_2lvl",
+        "k12_2lvl",
+    ],
+)
 def test_viterbi_large_batch_matches_small_batch(step_bits: int) -> None:
-    """Exercise the wide-CTA (PAIRS=12) dispatch regime and L2 cost-only oracle."""
+    """Exercise every wide-CTA (PAIRS=4/8/12), L2 S=2, and 2-level SMEM regime bit-exactly."""
     gluon = _gluon()
     if not gluon.supports_device(torch.device("cuda")):
         pytest.skip("this GPU or Triton release does not run the Trellis v4 persistent forward")
     gen = torch.Generator(device="cuda").manual_seed(999 + step_bits)
-    # Large enough to exceed the PAIRS=12 threshold even on high-SM GPUs (e.g. 170-SM SM120).
+    # Large enough to hit max_pairs (PAIRS=8 on k=5, PAIRS=12 on k=6..12) on 170-SM SM120.
     large_n = 16384
     length = 2
     w_base = (torch.randn(16, length, 2, generator=gen, device="cuda") * 2.5 * gluon.FP16_SCALE).to(
         torch.float16
     )
     mb_base = torch.tensor([12, 24, 40, 63], dtype=torch.uint8, device="cuda").repeat(4)
+    ov_base = torch.randint(0, 1 << (18 - step_bits), (16,), generator=gen, device="cuda")
     w_big = w_base.repeat(large_n // 16, 1, 1).contiguous()
     mb_big = mb_base.repeat(large_n // 16).contiguous()
+    ov_big = ov_base.repeat(large_n // 16).contiguous()
+
+    _, pairs_big, _ = gluon._select_schedule(
+        18, step_bits, large_n, gluon._num_sms(w_big.device.index or 0), cost_only=False
+    )
+    assert pairs_big == gluon._geometry(18, step_bits)[1]
 
     expected_cost = _pytorch_viterbi_v2_fp16(18, step_bits, w_base, mb_base, None, cost_only=True)
     got_cost = gluon.run_viterbi(18, step_bits, w_big, mb_big, cost_only=True)
@@ -151,9 +172,17 @@ def test_viterbi_large_batch_matches_small_batch(step_bits: int) -> None:
     assert torch.equal(ref_cost, expected_cost)
     assert torch.equal(got_cost, ref_cost.repeat(large_n // 16))
 
-    got_walk = gluon.run_viterbi(18, step_bits, w_big, mb_big, cost_only=False)
-    ref_walk = gluon.run_viterbi(18, step_bits, w_base, mb_base, cost_only=False)
-    assert torch.equal(got_walk, ref_walk.repeat(large_n // 16, 1))
+    # Exercise unconstrained, constrained (t=0 +inf unreachable states), and warmup paths.
+    got_free = gluon.run_viterbi(18, step_bits, w_big, mb_big, cost_only=False)
+    ref_free = gluon.run_viterbi(18, step_bits, w_base, mb_base, cost_only=False)
+    assert torch.equal(got_free, ref_free.repeat(large_n // 16, 1))
+
+    got_ov = gluon.run_viterbi(18, step_bits, w_big, mb_big, ov_big, cost_only=False)
+    ref_ov = _pytorch_viterbi_v2_fp16(18, step_bits, w_base, mb_base, ov_base, cost_only=False)
+    assert torch.equal(got_ov, ref_ov.repeat(large_n // 16, 1))
+
+    got_warm = gluon.run_viterbi(18, step_bits, w_big, mb_big, cost_only=False, write_bp_from=1)
+    assert torch.equal(got_warm, ref_free[:, 1:].repeat(large_n // 16, 1))
 
 
 @pytest.mark.gpu
