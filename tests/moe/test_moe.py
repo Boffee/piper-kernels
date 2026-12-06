@@ -9306,6 +9306,76 @@ def test_nvidia_batched_sparse_variable_trellis_schedule_and_offline_zero_spills
             assert {"trellis_w8a8_gemv_up", "trellis_w8a8_gemv_down", "bucket"}.issubset(compiled)
 
 
+def _expected_fused_down_plan(arch: int, bs: int, top_k: int) -> tuple[bool, int, int | None]:
+    rem = top_k % 4
+    if bs == 64:
+        return (False, 2, None) if top_k == 2 else (True, 0, None)
+    if rem in (1, 2):
+        has_full = top_k >= 4
+        if arch in (120, 121) and bs == 256 and has_full:
+            return has_full, rem, 64
+        if arch == 80 and bs == 256 and has_full:
+            return has_full, rem, 128
+        return has_full, rem, None
+    return True, 0, (128 if (arch == 80 and bs == 256) else None)
+
+
+def test_nvidia_m1_fused_down_tail_coop_schedule_and_offline_zero_spills() -> None:
+    """Verify M=1 fused-down cooperative-tail policy and zero-spill offline builds on SM80-SM121."""
+    select_sched = moe_triton._policy._nvidia_policy.select_trellis_w8a8_gemv_schedule
+    from_compiler = moe_triton.AcceleratorTarget.from_compiler_target
+
+    for arch in (80, 86, 89, 120, 121):
+        gt = GPUTarget("cuda", arch, 32)
+        target = from_compiler(gt)
+        for bs in (64, 128, 256):
+            for tk in (2, 3, 6, 8, 9):
+                sched = select_sched(
+                    target,
+                    batched=False,
+                    num_pairs=tk,
+                    expected_slots=max(8, tk),
+                    logical_dtype=torch.bfloat16,
+                    out_features=512,
+                    in_features=512,
+                    block_size=bs,
+                    rows=1,
+                    is_down=True,
+                )
+                assert sched is not None
+                exp_hf, exp_tm, exp_mr = _expected_fused_down_plan(arch, bs, tk)
+                assert sched.fused_down_has_full is exp_hf
+                assert sched.fused_down_tail_mode == exp_tm
+                assert sched.fused_down_maxnreg == exp_mr
+
+            for tail_top_k in (2, 6, 9):
+                for has_slot_map, accumulate in ((False, False), (True, True)):
+                    spills_dn, dn_compiler = capture_cuda_spill_stores()
+                    compiled = moe_triton.compile_moe_kernels(
+                        gt,
+                        compiler=dn_compiler,
+                        weight_format="convrot_trellis",
+                        logical_dtype=torch.bfloat16,
+                        rows=1,
+                        top_k=tail_top_k,
+                        num_slots=16,
+                        hidden_size=512,
+                        intermediate_size=512,
+                        group_size=64,
+                        block_size=bs,
+                        has_slot_map=has_slot_map,
+                        accumulate=accumulate,
+                    )
+                    assert "trellis_w8a8_gemv_down_fused" in compiled
+                    dn_kernel = compiled["trellis_w8a8_gemv_down_fused"]
+                    assert dn_kernel.asm.get("cubin")
+                    assert spills_dn[dn_kernel.hash] == 0
+                    _assert_sm12x_trellis_w8a8_down_fused_ptx(dn_kernel)
+                    if bs == 256:
+                        for kernel in compiled.values():
+                            assert spills_dn[kernel.hash] == 0
+
+
 @pytest.mark.gpu
 @pytest.mark.skipif(not _INT8_MOE_GPU_AVAILABLE, reason="requires supported W8A8 MoE GPU")
 def test_gpu_trellis_var1d_aligned_and_batched_single_warp() -> None:
@@ -11059,3 +11129,161 @@ def test_gpu_sm80_plus_trellis_w8a8_mtp_batched_adaptive_tiles() -> None:
             graph.replay()
             torch.cuda.synchronize()
             assert torch.equal(out4, expected4)
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not sm80_plus_available(), reason="requires NVIDIA SM80+ GPU")
+def test_gpu_sm80_plus_trellis_w8a8_m1_fused_down_variable_row_tail_coop() -> None:
+    """Verify M=1 fused-down cooperative tail across variable-row weights, odd K, and graphs."""
+    torch.manual_seed(9980)
+    device = torch.device("cuda")
+    dtype = torch.bfloat16
+
+    # Cover all block sizes, variable-row (2..6 bpw) and <=4 bpw, even and odd blocks_per_row
+    # (including blocks_per_row == 1 and == 3), and all top_k % 4 remainders.
+    configs = (
+        (256, 512, 256, 6.0, (2, 5, 6, 9)),  # bs=256, bpr=1 (odd!), variable 2..6 bpw
+        (256, 512, 512, 6.0, (2, 3, 6, 7, 8, 9, 10)),  # bs=256, bpr=2, variable 2..6 bpw
+        (256, 512, 768, 6.0, (2, 6, 9)),  # bs=256, bpr=3 (odd!), variable 2..6 bpw
+        (256, 512, 512, 4.0, (2, 6, 9)),  # bs=256, bpr=2, <=4.0 bpw
+        (128, 512, 384, 6.0, (2, 6, 9)),  # bs=128, bpr=3 (odd!), variable 2..6 bpw
+        (64, 512, 192, 6.0, (2, 6, 9)),  # bs=64, bpr=3, top_k=2 coop + top_k=6/9 standard
+    )
+    for idx, (bs, hidden, inter, code_bits, top_ks) in enumerate(configs):
+        num_slots = 12
+        w = _make_trellis_moe_weights(
+            num_slots,
+            hidden,
+            inter,
+            group_size=64,
+            dtype=dtype,
+            device=device,
+            seed=9981 + idx,
+            up_block_size=bs,
+            down_block_size=bs,
+            code_bits=code_bits,
+        )
+        w_i8 = _decode_trellis_moe_weights_to_int8(w)
+        x = torch.randn((1, hidden), device=device, dtype=dtype) * 0.25
+        prep = _prep_moe(x, w)
+        for top_k in top_ks:
+            ids = torch.arange(top_k, device=device, dtype=torch.int64).unsqueeze(0)
+            wts = torch.softmax(
+                torch.randn((1, top_k), device=device, dtype=torch.float32), dim=-1
+            ).to(dtype)
+            actual, launches = _record_triton_launches(
+                lambda x=x, w=w, ids=ids, wts=wts, prep=prep: _call_moe(
+                    x, w, ids, wts, prepared_input=prep
+                )
+            )
+            assert launches == [
+                "trellis_moe_dp4a_w8a8_gemv_kernel",
+                "int8_moe_activate_quant_kernel",
+                "trellis_moe_dp4a_w8a8_down_fused_kernel",
+            ]
+            _assert_matches_reference(
+                actual,
+                _reference_for_weights(x, w_i8, ids, wts),
+                weight_format="convrot_trellis",
+                dtype=dtype,
+            )
+
+    # Partial slot maps (misses in both full pass and cooperative tail), accumulate=True -0.0
+    # preservation, torch.compile(fullgraph=True, dynamic=True), and CUDA Graph for top_k in (6, 9).
+    w_q4 = _make_trellis_moe_weights(
+        12,
+        512,
+        512,
+        group_size=64,
+        dtype=dtype,
+        device=device,
+        seed=9995,
+        up_block_size=256,
+        down_block_size=256,
+        code_bits=6.0,
+    )
+    w_q4_i8 = _decode_trellis_moe_weights_to_int8(w_q4)
+    x_q4 = torch.randn((1, 512), device=device, dtype=dtype) * 0.25
+    prep_q4 = _prep_moe(x_q4, w_q4)
+    slot_map = torch.full((24,), -1, device=device, dtype=torch.int64)
+    slot_map[2:14] = torch.arange(12, device=device, dtype=torch.int64)
+    compiled_fn = torch.compile(
+        lambda a, i, wt: _call_moe(a, w_q4, i, wt), fullgraph=True, dynamic=True
+    )
+
+    for top_k in (6, 9):
+        ids = torch.arange(top_k, device=device, dtype=torch.int64).unsqueeze(0)
+        wts = torch.softmax(torch.randn((1, top_k), device=device, dtype=torch.float32), dim=-1).to(
+            dtype
+        )
+        # Miss expert 0 (in main pass) and last expert (in cooperative tail).
+        mixed_ids = ids + 2
+        mixed_ids[0, 0] = 0
+        mixed_ids[0, -1] = 1
+        base = torch.randn((1, 512), device=device, dtype=dtype) * 0.5
+        out_acc = base.clone()
+        _call_moe(
+            x_q4,
+            w_q4,
+            mixed_ids,
+            wts,
+            expert_to_slot=slot_map,
+            out=out_acc,
+            accumulate=True,
+            prepared_input=prep_q4,
+        )
+        ref_acc = base.to(torch.float32) + _reference_for_weights(
+            x_q4, w_q4_i8, mixed_ids, wts, expert_to_slot=slot_map
+        ).to(device=device, dtype=torch.float32)
+        _assert_matches_reference(
+            out_acc, ref_acc.to(dtype), weight_format="convrot_trellis", dtype=dtype
+        )
+
+        # All-miss leaves -0.0 untouched on accumulate=True and zeros on accumulate=False.
+        miss_ids = torch.zeros_like(ids)
+        sentinel = torch.full((1, 512), -0.0, device=device, dtype=dtype)
+        _call_moe(
+            x_q4,
+            w_q4,
+            miss_ids,
+            wts,
+            expert_to_slot=slot_map,
+            out=sentinel,
+            accumulate=True,
+            prepared_input=prep_q4,
+        )
+        assert torch.equal(
+            sentinel.view(torch.uint8), torch.full_like(sentinel, -0.0).view(torch.uint8)
+        )
+        out_zero = torch.ones((1, 512), device=device, dtype=dtype)
+        _call_moe(
+            x_q4,
+            w_q4,
+            miss_ids,
+            wts,
+            expert_to_slot=slot_map,
+            out=out_zero,
+            accumulate=False,
+            prepared_input=prep_q4,
+        )
+        assert torch.all(out_zero == 0)
+
+        # torch.compile(fullgraph=True, dynamic=True) + CUDA Graph parity.
+        ref = _reference_for_weights(x_q4, w_q4_i8, ids, wts)
+        _assert_matches_reference(
+            compiled_fn(x_q4, ids, wts), ref, weight_format="convrot_trellis", dtype=dtype
+        )
+        out_g = base.clone()
+        graph = torch.cuda.CUDAGraph()
+        torch.cuda.synchronize()
+        with torch.cuda.graph(graph):
+            _call_moe(x_q4, w_q4, ids, wts, out=out_g, accumulate=True, prepared_input=prep_q4)
+        out_g.copy_(base)
+        graph.replay()
+        torch.cuda.synchronize()
+        _assert_matches_reference(
+            out_g,
+            (base.to(torch.float32) + ref.to(device=device, dtype=torch.float32)).to(dtype),
+            weight_format="convrot_trellis",
+            dtype=dtype,
+        )

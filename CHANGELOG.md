@@ -16,6 +16,11 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- `piper_kernels.ops`: optimized NVIDIA SM80+ `M=1` ConvRot Trellis `moe_ffn` fused `down_proj`
+  for non-multiple-of-4 `top_k` (`top_k % 4 in (1, 2)`) and variable-row bitrates via a
+  1-row-per-warp cooperative remainder-expert tail (split-K on `rem=1`, 2-expert parallel on
+  `rem=2`) and a per-row predicated unified 2-stage `block_size=256` decode loop with zero
+  register spills across `sm_80..sm_121` (#543).
 - `piper_kernels.ops`: optimized NVIDIA SM8x ConvRot INT8 linear, multi-projection, and FFN
   execution with zero-SMEM Gluon `dp4a` decode GEMV (`M = 1..4`), `128x128`/`128x256`
   `gluon_async_copy` prefill and `128x128` fused SwiGLU tiles, and SM8x fused 16-bit residual
