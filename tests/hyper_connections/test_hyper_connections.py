@@ -16,6 +16,7 @@ from torch._subclasses.fake_tensor import FakeTensorMode
 from triton.backends.compiler import GPUTarget
 from triton.compiler import ASTSource
 
+from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.ops import hc_gate_mix, hc_prepare, mhc_combine, mhc_prepare
 from piper_kernels.ops._hyper_connections import triton as hc_triton
 from piper_kernels.ops._hyper_connections.reference import (
@@ -891,12 +892,16 @@ def test_hc_prepare_kernels_compile_zero_spills(
     is_hip = target.backend == "hip"
     is_sm12x = (not is_hip) and int(target.arch) >= 120
     stages = 1 if is_hip else 2
-    sk_m1 = 2 if is_hip else (8 if is_sm12x else 4)
+    sk_m1 = 4 if is_hip else (8 if is_sm12x else 4)
+    bk_m1 = 1024 if is_hip else 256
+    dn_m1_warps = 4 if is_hip else 1
+    bh_m1 = 8 if is_hip else 4
     sk_tc = 8 if is_hip else (32 if is_sm12x else 16)
-    bk_tc = 64 if is_hip else 128
-    dn_tc_warps = 2 if (is_hip or is_sm12x) else 4
-    br_tc = 256 if r_fits else 128
-    up_tc_warps = 4 if br_tc >= 256 else 2
+    bk_tc = 128
+    dn_tc_warps = 4 if (is_hip or not is_sm12x) else 2
+    bh_tc = 16 if is_hip else 4
+    br_tc = 64 if is_hip else (256 if r_fits else 128)
+    up_tc_warps = 4 if (is_hip or br_tc >= 256) else 2
     ptr = "*bf16"
 
     # 1. hc_down_m1_kernel
@@ -917,10 +922,10 @@ def test_hc_prepare_kernels_compile_zero_spills(
             "has_inj": has_inj,
             "split_k": sk_m1,
             "block_n": 1,
-            "block_k": 256,
+            "block_k": bk_m1,
         },
     )
-    _assert_zero_spills(src_dn_m1, target, num_warps=1, num_stages=stages)
+    _assert_zero_spills(src_dn_m1, target, num_warps=dn_m1_warps, num_stages=stages)
 
     # 2. hc_up_mix_m1_kernel
     src_up_m1 = ASTSource(
@@ -949,37 +954,39 @@ def test_hc_prepare_kernels_compile_zero_spills(
             "has_inj_bias": has_inj,
             "split_k": sk_m1,
             "r_fits": r_fits,
-            "block_h": 4,
+            "block_h": bh_m1,
             "block_r": 256,
         },
     )
     _assert_zero_spills(src_up_m1, target, num_warps=4, num_stages=stages)
 
     # 3. hc_down_tc_kernel
-    src_dn_tc = ASTSource(
-        fn=hc_down_tc_kernel,
-        signature={
-            "x_ptr": ptr,
-            "w_down_ptr": ptr,
-            "w_inj_ptr": ptr,
-            "partials_ptr": "*fp32",
-            "total_rows": "i32",
-            "rank": "i32",
-            "flat_dim": "i32",
-            "n_down": "i32",
-            "sx_row": "i32",
-            "sw_down_row": "i32",
-            "sw_inj_row": "i32",
-        },
-        constexprs={
-            "has_inj": has_inj,
-            "split_k": sk_tc,
-            "block_m": 16,
-            "block_n": 16,
-            "block_k": bk_tc,
-        },
-    )
-    _assert_zero_spills(src_dn_tc, target, num_warps=dn_tc_warps, num_stages=stages)
+    tc_block_ms = (16, 32) if is_hip else (16,)
+    for bm_tc in tc_block_ms:
+        src_dn_tc = ASTSource(
+            fn=hc_down_tc_kernel,
+            signature={
+                "x_ptr": ptr,
+                "w_down_ptr": ptr,
+                "w_inj_ptr": ptr,
+                "partials_ptr": "*fp32",
+                "total_rows": "i32",
+                "rank": "i32",
+                "flat_dim": "i32",
+                "n_down": "i32",
+                "sx_row": "i32",
+                "sw_down_row": "i32",
+                "sw_inj_row": "i32",
+            },
+            constexprs={
+                "has_inj": has_inj,
+                "split_k": sk_tc,
+                "block_m": bm_tc,
+                "block_n": 16,
+                "block_k": bk_tc,
+            },
+        )
+        _assert_zero_spills(src_dn_tc, target, num_warps=dn_tc_warps, num_stages=stages)
 
     # 4. hc_reduce_act_kernel & 5. hc_up_mix_packed_tc_kernel (both BF16 and scaled FP16)
     for tc_ptr, has_h_scale in ((ptr, False), ("*fp16", True)):
@@ -1011,33 +1018,89 @@ def test_hc_prepare_kernels_compile_zero_spills(
         )
         _assert_zero_spills(src_red, target, num_warps=4)
 
-        src_up_tc = ASTSource(
-            fn=hc_up_mix_packed_tc_kernel,
-            signature={
-                "h_act_ptr": tc_ptr,
-                "h_scale_ptr": "*fp32",
-                "w_up_ptr": tc_ptr,
-                "x_ptr": tc_ptr,
-                "up_bias_ptr": tc_ptr,
-                "out_ptr": tc_ptr,
-                "total_rows": "i32",
-                "rank": "i32",
-                "hidden_dim": "i32",
-                "sx_row": "i32",
-                "sw_up_row": "i32",
-            },
-            constexprs={
-                "num_streams": 4,
-                "block_g": 4,
-                "has_h_scale": has_h_scale,
-                "has_up_bias": True,
-                "r_fits": r_fits,
-                "block_m": 16,
-                "block_h": 4,
-                "block_r": br_tc,
-            },
+        for bm_tc in tc_block_ms:
+            src_up_tc = ASTSource(
+                fn=hc_up_mix_packed_tc_kernel,
+                signature={
+                    "h_act_ptr": tc_ptr,
+                    "h_scale_ptr": "*fp32",
+                    "w_up_ptr": tc_ptr,
+                    "x_ptr": tc_ptr,
+                    "up_bias_ptr": tc_ptr,
+                    "out_ptr": tc_ptr,
+                    "total_rows": "i32",
+                    "rank": "i32",
+                    "hidden_dim": "i32",
+                    "sx_row": "i32",
+                    "sw_up_row": "i32",
+                },
+                constexprs={
+                    "num_streams": 4,
+                    "block_g": 4,
+                    "has_h_scale": has_h_scale,
+                    "has_up_bias": True,
+                    "r_fits": r_fits,
+                    "block_m": bm_tc,
+                    "block_h": bh_tc,
+                    "block_r": br_tc,
+                },
+            )
+            _assert_zero_spills(src_up_tc, target, num_warps=up_tc_warps, num_stages=stages)
+
+
+def test_hc_prepare_amd_policy_schedules() -> None:
+    """Verify RDNA4 schedules account for WGP->CU counts and avoid +inject Split-K cliffs."""
+    gfx1201 = AcceleratorTarget(backend="hip", architecture="gfx1201")
+    gfx1200 = AcceleratorTarget(backend="hip", architecture="gfx1200")
+
+    # M=1 Qwen4-35B anchor (4x2048, R=256, +inject): 32 WGPs (64 CUs) -> sk=4, bk=1024, bh=8.
+    m1_9070 = hc_triton.select_hc_prepare_m1_schedule(
+        gfx1201, num_sms=32, num_streams=4, hidden_dim=2048, rank=256, n_down=260
+    )
+    assert (m1_9070.split_k, m1_9070.down_block_k, m1_9070.down_num_warps) == (4, 1024, 4)
+    assert (m1_9070.up_block_h, m1_9070.up_block_r, m1_9070.up_num_warps) == (8, 256, 4)
+
+    # 16-WGP gfx1200 keeps proportional Split-K density; small flat_dim keeps lean bk=256/1-warp.
+    m1_9060 = hc_triton.select_hc_prepare_m1_schedule(
+        gfx1200, num_sms=16, num_streams=4, hidden_dim=2048, rank=256, n_down=260
+    )
+    assert (m1_9060.split_k, m1_9060.down_block_k, m1_9060.down_num_warps) == (2, 1024, 4)
+    m1_small = hc_triton.select_hc_prepare_m1_schedule(
+        gfx1201, num_sms=32, num_streams=4, hidden_dim=256, rank=64, n_down=68
+    )
+    assert (m1_small.down_block_k, m1_small.down_num_warps, m1_small.up_block_h) == (256, 1, 2)
+
+    # Small-batch TC: adding 4 inject rows (256 -> 260, 17 tiles) keeps split_k=8 on both
+    # 32-WGP gfx1201, 16-WGP gfx1200, and dynamic num_sms=0, with bk=128 and packed up gh=64.
+    for target, sms in ((gfx1201, 32), (gfx1200, 16), (gfx1201, 0)):
+        for rows in (4, 16, 32, None):
+            tc = hc_triton.select_hc_prepare_tc_schedule(
+                target,
+                num_sms=sms,
+                total_rows=rows,
+                num_streams=4,
+                hidden_dim=2048,
+                rank=256,
+                n_down=260,
+            )
+            assert (tc.split_k, tc.down_block_k, tc.down_num_warps) == (8, 128, 4)
+            assert (tc.up_block_h, tc.up_block_r, tc.up_num_warps) == (16, 64, 4)
+            assert tc.block_m == (32 if rows is not None and rows > 16 else 16)
+
+    # Non-default stream counts keep 16 <= block_g * up_block_h <= 64.
+    for streams, expected_bh in ((1, 16), (2, 16), (4, 16), (6, 8), (8, 8)):
+        tc_g = hc_triton.select_hc_prepare_tc_schedule(
+            gfx1201,
+            num_sms=32,
+            total_rows=4,
+            num_streams=streams,
+            hidden_dim=2048,
+            rank=256,
+            n_down=256 + streams,
         )
-        _assert_zero_spills(src_up_tc, target, num_warps=up_tc_warps, num_stages=stages)
+        assert tc_g.up_block_h == expected_bh
+        block_g = 1 << (streams - 1).bit_length() if streams > 1 else 1
+        assert 16 <= block_g * tc_g.up_block_h <= 64
 
 
 # ---------------------------------------------------------------------------
