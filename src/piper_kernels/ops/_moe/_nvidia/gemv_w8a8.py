@@ -14,6 +14,7 @@ from triton.backends.compiler import GPUTarget
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
+from piper_kernels._input_activations import ActivationSpec
 from piper_kernels._triton.primitives import (
     TRITON_FLOAT_POINTER_TYPES,
     TritonCompileFn,
@@ -37,12 +38,20 @@ from .._routing_triton import ChunkRouting, moe_2d_tile_grid
 from .policy import (
     FUSED_DOWN_ROWS_PER_WARP,
     FUSED_DOWN_WARPS_K,
+    FUSED_UP_SWIGLU_WARPS,
     NvidiaMoeW8A8GemvSchedule,
 )
 
 _BATCH_BLOCK_M_GL = gl.constexpr(_schedule.BATCH_BLOCK_M)
+_FUSED_UP_SWIGLU_WARPS_GL = gl.constexpr(FUSED_UP_SWIGLU_WARPS)
 _FUSED_DOWN_WARPS_K_GL = gl.constexpr(FUSED_DOWN_WARPS_K)
 _FUSED_DOWN_ROWS_PER_WARP_GL = gl.constexpr(FUSED_DOWN_ROWS_PER_WARP)
+_CUDA_MAX_GRID_Y = 65535
+_LOGICAL_DTYPE_KINDS: dict[torch.dtype, str] = {
+    torch.float16: "fp16",
+    torch.bfloat16: "bf16",
+    torch.float32: "fp32",
+}
 
 
 def _slot_strides(
@@ -404,6 +413,185 @@ def trellis_moe_dp4a_w8a8_gemv_kernel(
 
 
 @gluon.jit
+def _gluon_swiglu(
+    up,
+    gate,
+    gate_bound,
+    up_bound,
+    gate_alpha,
+    up_bias,
+    is_clamped: gl.constexpr,
+    has_affine: gl.constexpr,
+):
+    """Apply plain or clamped/affine SwiGLU in FP32 matching ``_input_activations.triton``."""
+    if is_clamped:
+        gate = gl.minimum(gate, gate_bound)
+        up = gl.minimum(gl.maximum(up, -up_bound), up_bound)
+    if has_affine:
+        return (up + up_bias) * (gate / (1.0 + gl.exp(-(gate * gate_alpha))))
+    return up * (gate / (1.0 + gl.exp(-gate)))
+
+
+@gluon.jit(
+    do_not_specialize=[
+        "inter_size",
+        "blocks_per_row",
+        "bitstreams_bytes",
+        "bscale_slot_stride",
+        "rscale_slot_stride",
+        "roff_slot_stride",
+        "num_experts",
+        "num_slots",
+        "top_k",
+        "gate_bound",
+        "up_bound",
+        "gate_alpha",
+        "up_bias",
+    ]
+)
+def trellis_moe_dp4a_w8a8_up_swiglu_kernel(
+    x_u32_ptr,
+    x_scale_ptr,
+    bs_ptr,
+    b_scale_ptr,
+    r_scale_ptr,
+    row_offsets_ptr,
+    slot_offsets_ptr,
+    topk_ids_ptr,
+    expert_to_slot_ptr,
+    output_ptr,
+    inter_size,
+    blocks_per_row,
+    bitstreams_bytes,
+    bscale_slot_stride,
+    rscale_slot_stride,
+    roff_slot_stride,
+    num_experts,
+    num_slots,
+    top_k,
+    gate_bound,
+    up_bound,
+    gate_alpha,
+    up_bias,
+    block_size: gl.constexpr,
+    has_slot_map: gl.constexpr,
+    has_slot_stride: gl.constexpr = False,
+    up_first: gl.constexpr = False,
+    is_clamped: gl.constexpr = False,
+    has_affine: gl.constexpr = False,
+    logical_dtype_kind: gl.constexpr = "bf16",
+):
+    """Fused M=1 zero-SMEM Gluon ``dp4a`` W8A8 Trellis ``up_proj`` + SwiGLU (variable-row)."""
+    gl.static_assert((block_size == 64) | (block_size == 128) | (block_size == 256))
+
+    num_warps_cfg: gl.constexpr = _FUSED_UP_SWIGLU_WARPS_GL
+    rows_per_warp: gl.constexpr = 2
+    k_u32: gl.constexpr = 32
+    block_n: gl.constexpr = rows_per_warp * num_warps_cfg
+
+    pid_n = gl.program_id(0)
+    pid_tile = gl.program_id(1) + gl.program_id(2) * gl.num_programs(1)
+    if pid_tile >= top_k:
+        return
+
+    slot = _gluon_resolve_slot(
+        topk_ids_ptr, expert_to_slot_ptr, pid_tile, num_experts, num_slots, has_slot_map
+    )
+    if slot < 0:
+        return
+
+    b_layout: gl.constexpr = gl.BlockedLayout(
+        [rows_per_warp, 1], [1, k_u32], [num_warps_cfg, 1], [1, 0]
+    )
+    row_layout: gl.constexpr = gl.SliceLayout(1, b_layout)
+    g_u32 = gl.arange(0, k_u32, layout=gl.SliceLayout(0, b_layout))
+
+    # Each warp owns one paired (col, col + inter_size) column with independent row bounds.
+    flat_id = gl.arange(0, block_n, layout=row_layout)
+    col = pid_n * num_warps_cfg + (flat_id >> 1)
+    is_second = (flat_id & 1) != 0
+    col_mask = col < inter_size
+    col_safe = gl.minimum(col, inter_size - 1)
+    rn_safe = gl.where(is_second, col_safe + inter_size, col_safe)
+    out_features = inter_size * 2
+
+    zero_b = gl.zeros([block_n, k_u32], gl.uint32, layout=b_layout)
+    (
+        slot_bs_u32_ptr,
+        slot_b_scale_ptr,
+        row_bscale_base,
+        eff_step_bits,
+        row_safe_1d,
+        row_safe_2d,
+        row_wb,
+        wpb,
+    ) = _decode_trellis_slot(
+        bs_ptr,
+        b_scale_ptr,
+        row_offsets_ptr,
+        slot_offsets_ptr,
+        slot,
+        True,
+        rn_safe,
+        col_mask,
+        out_features,
+        blocks_per_row,
+        bitstreams_bytes,
+        bscale_slot_stride,
+        roff_slot_stride,
+        block_size=block_size,
+        has_slot_stride=has_slot_stride,
+        per_warp_slot=False,
+    )
+
+    acc = gl.zeros([block_n, k_u32], gl.int32, layout=b_layout)
+    z32 = gl.full((), 0, gl.int32)
+    z64 = gl.full((), 0, gl.int64)
+    acc, _, _, _, _, _, _, _ = dp4a_w8a8_gemv_accumulate(
+        acc, acc, acc, acc, acc, acc, acc, acc,
+        slot_bs_u32_ptr, slot_b_scale_ptr, x_u32_ptr,
+        row_bscale_base, row_wb, wpb, row_safe_1d, row_safe_2d, g_u32,
+        eff_step_bits, zero_b,
+        z64, z64, z64, z64, z64, z64, z64, z64,
+        z32, blocks_per_row,
+        block_size=block_size,
+        block_m=1,
+        single_warp=(block_size == 128),
+        unified_bs256=(block_size == 256),
+        ping_pong_bs256=(block_size == 256),
+    )  # fmt: skip
+
+    acc_1d = gl.sum(acc, axis=1)
+    a_sc = gl.load(x_scale_ptr).to(gl.float32)
+    rscale_base = slot * rscale_slot_stride if has_slot_stride else slot * out_features.to(gl.int64)
+    rs = gl.load(r_scale_ptr + rscale_base + rn_safe.to(gl.int64), mask=col_mask, other=0.0).to(
+        gl.float32
+    )
+    val = (acc_1d.to(gl.float32) * a_sc) * rs
+    # Match unfused up_proj logical_dtype rounding before FP32 SwiGLU for bit-exact INT8 parity.
+    if logical_dtype_kind == "bf16":
+        val = val.to(gl.bfloat16).to(gl.float32)
+    elif logical_dtype_kind == "fp16":
+        val = val.to(gl.float16).to(gl.float32)
+
+    first, second = gl.split(gl.reshape(val, [num_warps_cfg, 2]))
+    up = first if up_first else second
+    gate = second if up_first else first
+    act = _gluon_swiglu(up, gate, gate_bound, up_bound, gate_alpha, up_bias, is_clamped, has_affine)
+
+    out_layout: gl.constexpr = gl.SliceLayout(
+        1, gl.BlockedLayout([1, 1], [1, k_u32], [num_warps_cfg, 1], [1, 0])
+    )
+    out_col = pid_n * num_warps_cfg + gl.arange(0, num_warps_cfg, layout=out_layout)
+    out_off = pid_tile.to(gl.int64) * inter_size.to(gl.int64) + out_col.to(gl.int64)
+    gl.store(
+        output_ptr + out_off,
+        gl.convert_layout(act, out_layout).to(output_ptr.dtype.element_ty),
+        mask=out_col < inter_size,
+    )
+
+
+@gluon.jit
 def _down_fused_pass_step(
     tot, hit, k_idx, k_valid, blk_off, n_blks,
     pair_base, k_u32_stride,
@@ -748,6 +936,72 @@ def launch_trellis_w8a8_proj(
         )
 
 
+def launch_trellis_w8a8_up_swiglu(
+    x_q: torch.Tensor,
+    x_scales: torch.Tensor,
+    qdata: torch.Tensor,
+    block_scales: torch.Tensor,
+    row_scale: torch.Tensor,
+    row_offsets: torch.Tensor,
+    slot_offsets: torch.Tensor,
+    block_size: int,
+    routing: ChunkRouting,
+    output: torch.Tensor,
+    *,
+    inter_size: int,
+    num_slots: int,
+    logical_dtype: torch.dtype,
+    activation: ActivationSpec,
+    schedule: NvidiaMoeW8A8GemvSchedule,
+) -> None:
+    """Launch fused M=1 zero-SMEM Gluon ``dp4a`` W8A8 Trellis ``up_proj`` + SwiGLU."""
+    if inter_size <= 0 or routing.top_k <= 0 or num_slots <= 0 or qdata.numel() < 4:
+        return
+
+    blocks_per_row = block_scales.shape[2]
+    bscale_slot_stride, rscale_slot_stride, roff_slot_stride, has_slot_stride = _slot_strides(
+        block_scales, row_scale, row_offsets
+    )
+    n_tiles = triton.cdiv(inter_size, FUSED_UP_SWIGLU_WARPS)
+    grid_y = min(routing.top_k, _CUDA_MAX_GRID_Y)
+    grid = (n_tiles, grid_y, triton.cdiv(routing.top_k, grid_y))
+    launch_opts = gluon_w8a8_launch_opts(FUSED_UP_SWIGLU_WARPS, schedule.fused_up_maxnreg)
+    with device_context(x_q.device):
+        trellis_moe_dp4a_w8a8_up_swiglu_kernel[grid](
+            x_q.view(-1).view(torch.uint32),
+            x_scales.view(-1),
+            qdata,
+            block_scales,
+            row_scale,
+            row_offsets,
+            slot_offsets,
+            routing.topk_ids_flat,
+            routing.expert_to_slot,
+            output,
+            inter_size,
+            blocks_per_row,
+            qdata.numel(),
+            bscale_slot_stride,
+            rscale_slot_stride,
+            roff_slot_stride,
+            routing.num_experts,
+            num_slots,
+            routing.top_k,
+            float(activation.gate_bound_value),
+            float(activation.up_bound_value),
+            float(activation.gate_alpha_value),
+            float(activation.up_bias_value),
+            block_size=block_size,
+            has_slot_map=routing.has_slot_map,
+            has_slot_stride=has_slot_stride,
+            up_first=activation.up_first,
+            is_clamped=activation.is_clamped,
+            has_affine=activation.has_affine,
+            logical_dtype_kind=_LOGICAL_DTYPE_KINDS[logical_dtype],
+            **launch_opts,
+        )
+
+
 def launch_trellis_w8a8_down_fused(
     x_q: torch.Tensor,
     x_scales: torch.Tensor,
@@ -862,6 +1116,44 @@ def compile_moe_w8a8_gemv(
     )
 
 
+def compile_moe_w8a8_up_swiglu(
+    target: GPUTarget,
+    *,
+    schedule: NvidiaMoeW8A8GemvSchedule,
+    block_size: int,
+    logical_dtype: torch.dtype,
+    has_slot_map: bool,
+    activation: ActivationSpec,
+    has_slot_stride: bool = False,
+    compile_fn: TritonCompileFn = default_triton_compile,
+) -> triton.compiler.CompiledKernel:
+    """Compile the SM80+ fused M=1 Gluon ``dp4a`` W8A8 Trellis ``up_proj`` + SwiGLU kernel."""
+    compile_opts: dict[str, object] = (
+        {"maxnreg": schedule.fused_up_maxnreg} if schedule.fused_up_maxnreg is not None else {}
+    )
+    return compile_gluon_kernel(
+        trellis_moe_dp4a_w8a8_up_swiglu_kernel,
+        target,
+        constexprs={
+            "block_size": block_size,
+            "has_slot_map": has_slot_map,
+            "has_slot_stride": has_slot_stride,
+            "up_first": activation.up_first,
+            "is_clamped": activation.is_clamped,
+            "has_affine": activation.has_affine,
+            "logical_dtype_kind": _LOGICAL_DTYPE_KINDS[logical_dtype],
+        },
+        overrides={
+            "topk_ids_ptr": "*i64",
+            "expert_to_slot_ptr": opt_ptr(has_slot_map, "*i64"),
+            "output_ptr": "*fp32",
+        },
+        options=compile_opts,
+        num_warps=FUSED_UP_SWIGLU_WARPS,
+        compile_fn=compile_fn,
+    )
+
+
 def compile_moe_w8a8_down_fused(
     target: GPUTarget,
     *,
@@ -905,8 +1197,11 @@ def compile_moe_w8a8_down_fused(
 __all__ = [
     "compile_moe_w8a8_down_fused",
     "compile_moe_w8a8_gemv",
+    "compile_moe_w8a8_up_swiglu",
     "launch_trellis_w8a8_down_fused",
     "launch_trellis_w8a8_proj",
+    "launch_trellis_w8a8_up_swiglu",
     "trellis_moe_dp4a_w8a8_down_fused_kernel",
     "trellis_moe_dp4a_w8a8_gemv_kernel",
+    "trellis_moe_dp4a_w8a8_up_swiglu_kernel",
 ]

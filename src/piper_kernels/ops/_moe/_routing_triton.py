@@ -201,13 +201,19 @@ def _load_activate_rotate_tile(
             is_clamped=is_clamped,
             has_affine=has_affine,
         )
-    else:
+    elif activation_fn == "gelu_tanh":
         vals = tl.load(
             mid_ptr + pair_idx * inter_i64 + k_offs_i64,
             mask=k_valid,
             other=0.0,
         ).to(tl.float32)
         vals = gelu_tanh(vals, accelerator_backend)
+    else:
+        vals = tl.load(
+            mid_ptr + pair_idx * inter_i64 + k_offs_i64,
+            mask=k_valid,
+            other=0.0,
+        ).to(tl.float32)
     vals = tl.where(k_valid, vals, 0.0)
     if group_size > 0:
         vals = rotate_hadamard_groups(vals, block_k, group_size, normalize=True)

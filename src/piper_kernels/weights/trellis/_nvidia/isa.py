@@ -177,18 +177,20 @@ def gluon_subtile_meta_v2_shfl(
     wpb,
     block_k: gl.constexpr,
     block_size: gl.constexpr,
-    whole_block: gl.constexpr = False,
+    whole_block=False,
 ):
     """Compute circular guard-free V=2 subtile word offsets and warp-shuffle decode metadata.
 
     For whole-block tiles (``block_k == block_size`` or ``whole_block=True`` with ``wpb <= 32``),
     ``wpb <= seg_lanes`` and circular wrap points straight to lane ``0``. For two-subtile blocks
     (``block_size == 256, block_k == 128``), only the final subtile wraps; because its span is at
-    most ``24 <= 31`` words, lane ``seg_lanes - 1`` is always free to hold ``W[0]``.
+    most ``24 <= 31`` words, lane ``seg_lanes - 1`` is always free to hold ``W[0]``. Passing a
+    runtime boolean tensor for ``whole_block`` selects per-row without duplicating bit arithmetic.
     """
     seg_lanes: gl.constexpr = block_k // 4
     base_step: gl.constexpr = (sub * block_k) // 2
-    is_whole_block: gl.constexpr = (block_k == block_size) or whole_block
+    dynamic_whole: gl.constexpr = isinstance(whole_block, gl.tensor)
+    is_whole_block: gl.constexpr = (not dynamic_whole) and ((block_k == block_size) or whole_block)
     is_last_subtile: gl.constexpr = (sub * block_k + block_k) == block_size
 
     wpb_u = gl.maximum(wpb, 1).to(gl.uint32)
@@ -199,7 +201,23 @@ def gluon_subtile_meta_v2_shfl(
     fw0 = sb0 >> 5
     rel0 = sb0 & 31
     d1 = step_bits.to(gl.uint32) + gl.zeros_like(rel0)
-    if is_whole_block:
+    if dynamic_whole:
+        if is_last_subtile:
+            wrap_lane: gl.constexpr = seg_lanes - 1
+            word_off = gl.where(g_u32 == wrap_lane, 0, gl.minimum(w_min + g_u32, wpb_u - 1)).to(
+                gl.int32
+            )
+            fw0_rel = gl.where(whole_block, fw0, fw0 - w_min)
+            fw1_rel = gl.where(fw0 + 1 < wpb_u, fw0_rel + 1, gl.where(whole_block, 0, wrap_lane))
+        else:
+            last_step: gl.constexpr = base_step + block_k // 2 - 1
+            w_max = gl.minimum(((step_bits * last_step + 17) >> 5).to(gl.uint32), wpb_u - 1)
+            word_off = gl.minimum(w_min + g_u32, gl.where(whole_block, wpb_u - 1, w_max)).to(
+                gl.int32
+            )
+            fw0_rel = fw0 - w_min
+            fw1_rel = gl.where(whole_block & (fw0 + 1 >= wpb_u), 0, fw0_rel + 1)
+    elif is_whole_block:
         word_off = gl.minimum(g_u32, wpb_u - 1).to(gl.int32)
         fw0_rel = fw0
         fw1_rel = gl.where(fw0 + 1 < wpb_u, fw0 + 1, 0)
@@ -228,7 +246,7 @@ def gluon_pack_subtile_meta_v2_shfl(
     wpb,
     block_k: gl.constexpr,
     block_size: gl.constexpr,
-    whole_block: gl.constexpr = False,
+    whole_block=False,
 ):
     """Pack per-row circular V=2 subtile metadata into 26 bits of one ``uint32`` register.
 

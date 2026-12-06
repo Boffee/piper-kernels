@@ -4669,6 +4669,7 @@ def _assert_sm12x_trellis_compiled_keys(
 ) -> None:
     all_w8a8_gemv = {
         "trellis_w8a8_gemv_up",
+        "trellis_w8a8_gemv_up_swiglu",
         "trellis_w8a8_gemv_down",
         "trellis_w8a8_gemv_down_fused",
     }
@@ -4683,17 +4684,21 @@ def _assert_sm12x_trellis_compiled_keys(
         else:
             assert fast_gluon.isdisjoint(compiled)
     elif block_size in (64, 128, 256):
+        expect_fused_up = (regime == "m1") and (split_k == 1)
+        up_key = "trellis_w8a8_gemv_up_swiglu" if expect_fused_up else "trellis_w8a8_gemv_up"
+        other_up_key = "trellis_w8a8_gemv_up" if expect_fused_up else "trellis_w8a8_gemv_up_swiglu"
         expect_fused_down = (regime == "m1") and (top_k >= 2) and (split_k == 1)
         down_key = "trellis_w8a8_gemv_down_fused" if expect_fused_down else "trellis_w8a8_gemv_down"
         other_down_key = (
             "trellis_w8a8_gemv_down" if expect_fused_down else "trellis_w8a8_gemv_down_fused"
         )
         assert {
-            "trellis_w8a8_gemv_up",
+            up_key,
             down_key,
             "int8_activate_quant",
             "weighted_reduce",
         }.issubset(compiled)
+        assert other_up_key not in compiled
         assert other_down_key not in compiled
         assert fast_gluon.isdisjoint(compiled)
         assert ("int8_reduce" in compiled) is (split_k > 1)
@@ -4702,7 +4707,7 @@ def _assert_sm12x_trellis_compiled_keys(
             (regime == "batched") and (block_size == 256) and (rows is None or rows >= 3)
         )
         _assert_sm12x_trellis_w8a8_gemv_ptx(
-            compiled["trellis_w8a8_gemv_up"],
+            compiled[up_key],
             allow_scalar_shared=allow_scalar_shared,
         )
         if expect_fused_down:
@@ -5055,6 +5060,7 @@ def test_offline_nvidia_sm12x_trellis_w8a8_fast_paths_and_exclusions() -> None:
     }
     w8a8_gemv_keys = {
         "trellis_w8a8_gemv_up",
+        "trellis_w8a8_gemv_up_swiglu",
         "trellis_w8a8_gemv_down",
         "trellis_w8a8_gemv_down_fused",
     }
@@ -5362,7 +5368,11 @@ def test_gpu_trellis_m1_and_batched_parity(
     )
 
     expected_gemv = (
-        "trellis_moe_dp4a_w8a8_gemv_kernel"
+        (
+            "trellis_moe_dp4a_w8a8_up_swiglu_kernel"
+            if rows == 1
+            else "trellis_moe_dp4a_w8a8_gemv_kernel"
+        )
         if sm80_plus_available()
         else (
             "trellis_moe_int8_dot4_gemv_kernel"
@@ -6361,7 +6371,12 @@ def test_gpu_sm120_trellis_w8a8_decode_and_prefill_bit_exact() -> None:
                 )
             )
             if rows == 1:
-                assert sum("trellis_moe_dp4a_w8a8_gemv_kernel" in name for name in launches) == 1
+                expected_up = (
+                    "trellis_moe_dp4a_w8a8_up_swiglu_kernel"
+                    if act == "swiglu"
+                    else "trellis_moe_dp4a_w8a8_gemv_kernel"
+                )
+                assert sum(expected_up in name for name in launches) == 1
                 assert (
                     sum("trellis_moe_dp4a_w8a8_down_fused_kernel" in name for name in launches) == 1
                 )
@@ -6441,7 +6456,7 @@ def test_gpu_sm120_trellis_w8a8_cuda_graph_shifted_offsets_and_fallback() -> Non
     )
     w_graph_i8 = _decode_trellis_moe_weights_to_int8(w_graph)
     for rows, expect_kernel in (
-        (1, "trellis_moe_dp4a_w8a8_gemv_kernel"),
+        (1, "trellis_moe_dp4a_w8a8_up_swiglu_kernel"),
         (4, "trellis_moe_dp4a_w8a8_gemv_kernel"),
         (32, "trellis_moe_gluon_w8a8_kernel"),
     ):
@@ -6455,7 +6470,7 @@ def test_gpu_sm120_trellis_w8a8_cuda_graph_shifted_offsets_and_fallback() -> Non
             )
         )
         if rows == 1:
-            assert sum("trellis_moe_dp4a_w8a8_gemv_kernel" in name for name in g_launches) == 1
+            assert sum(expect_kernel in name for name in g_launches) == 1
             assert (
                 sum("trellis_moe_dp4a_w8a8_down_fused_kernel" in name for name in g_launches) == 1
             )
@@ -7027,7 +7042,7 @@ def _assert_m1_grid_y_splitk(ids: torch.Tensor, wts: torch.Tensor, top_k: int) -
 def test_gpu_m1_top_k_exceeds_cuda_grid_y_limit() -> None:
     torch.manual_seed(1001)
     expected_trellis_gemv = (
-        "trellis_moe_dp4a_w8a8_gemv_kernel"
+        "trellis_moe_dp4a_w8a8_up_swiglu_kernel"
         if sm80_plus_available()
         else (
             "trellis_moe_int8_dot4_gemv_kernel"
@@ -7595,7 +7610,8 @@ def test_swiglu_clamped_compile_hashes() -> None:
     sm120 = GPUTarget("cuda", 120, 32)
     for target, fmt, gs, rows, key in (
         (sm120, "unquantized", 0, 1, "activate"),
-        (sm120, "convrot_trellis", 64, 1, "int8_activate_quant"),
+        (sm120, "convrot_trellis", 64, 1, "trellis_w8a8_gemv_up_swiglu"),
+        (sm120, "convrot_trellis", 64, 2, "int8_activate_quant"),
         (sm120, "convrot_int8", 64, 64, "int8_activate_quant"),
         (sm120, "convrot_int8", 64, 1, "int8_activate_quant"),
     ):
@@ -10902,7 +10918,7 @@ def test_gpu_sm80_plus_trellis_w8a8_m1_fused_down_contracts() -> None:
             )
         )
         assert launches == [
-            "trellis_moe_dp4a_w8a8_gemv_kernel",
+            "trellis_moe_dp4a_w8a8_up_swiglu_kernel",
             "int8_moe_activate_quant_kernel",
             "trellis_moe_dp4a_w8a8_down_fused_kernel",
         ]
@@ -11186,7 +11202,7 @@ def test_gpu_sm80_plus_trellis_w8a8_m1_fused_down_variable_row_tail_coop() -> No
                 )
             )
             assert launches == [
-                "trellis_moe_dp4a_w8a8_gemv_kernel",
+                "trellis_moe_dp4a_w8a8_up_swiglu_kernel",
                 "int8_moe_activate_quant_kernel",
                 "trellis_moe_dp4a_w8a8_down_fused_kernel",
             ]
@@ -11588,3 +11604,354 @@ def test_gpu_rdna4_trellis_m1_fused_down_coop_edges_and_compile() -> None:
         )
 
     _assert_rdna4_4b_aligned_down_falls_back(w_q4, w_q4_i8, dtype, device)
+
+
+def test_nvidia_m1_fused_up_swiglu_schedule_and_offline_zero_spills() -> None:
+    """Verify M=1 fused SwiGLU up_proj schedule gating and 0-spill / 0-SMEM builds on SM80-SM121."""
+    plan_fn = moe_triton._policy.plan_trellis_moe_execution
+    from_compiler = moe_triton.AcceleratorTarget.from_compiler_target
+
+    for arch in (80, 86, 89, 120, 121):
+        gt = GPUTarget("cuda", arch, 32)
+        target = from_compiler(gt)
+        for bs in (64, 128, 256):
+            for act_fn in ("swiglu", "gelu_tanh"):
+                for rows in (1, 2):
+                    plan = plan_fn(
+                        target,
+                        rows=rows,
+                        top_k=8,
+                        num_slots=16,
+                        active_slots_hint=0,
+                        logical_dtype=torch.bfloat16,
+                        hidden_size=512,
+                        intermediate_size=256,
+                        gate_up_out=512 if act_fn == "swiglu" else 256,
+                        up_block_size=bs,
+                        down_block_size=bs,
+                        activation_fn=act_fn,
+                    )
+                    assert plan.kind == "w8a8_decode"
+                    assert plan.decode_plan is not None
+                    expect_fused = (rows == 1) and (act_fn == "swiglu")
+                    assert plan.decode_plan.use_fused_up_swiglu is expect_fused
+                    nv_up = plan.decode_plan.up_schedule
+                    assert hasattr(nv_up, "fused_up_maxnreg")
+                    assert nv_up.fused_up_maxnreg == (64 if (rows == 1 and arch >= 120) else None)
+
+            # Audit even and odd blocks_per_row (bpr=1, 2, 3), dtypes, slot_map, and clamped/affine.
+            for hidden_mult, dtype, has_slot_map, up_first, clamped in (
+                (2, torch.bfloat16, False, False, False),
+                (3, torch.float16, True, True, True),
+                (1, torch.float32, True, False, False),
+            ):
+                spills_up, up_compiler = capture_cuda_spill_stores()
+                compiled = moe_triton.compile_moe_kernels(
+                    gt,
+                    compiler=up_compiler,
+                    weight_format="convrot_trellis",
+                    logical_dtype=dtype,
+                    rows=1,
+                    top_k=9,
+                    num_slots=16,
+                    hidden_size=hidden_mult * bs,
+                    intermediate_size=bs,
+                    group_size=64,
+                    activation_fn="swiglu",
+                    up_first=up_first,
+                    has_slot_map=has_slot_map,
+                    block_size=bs,
+                    gate_bound=7.0 if clamped else None,
+                    up_bound=7.0 if clamped else None,
+                    gate_alpha=1.25 if clamped else None,
+                    up_bias=0.5 if clamped else None,
+                )
+                assert "trellis_w8a8_gemv_up_swiglu" in compiled
+                assert "trellis_w8a8_gemv_up" not in compiled
+                up_k = compiled["trellis_w8a8_gemv_up_swiglu"]
+                assert up_k.asm.get("cubin")
+                assert spills_up[up_k.hash] == 0
+                _assert_sm12x_trellis_w8a8_gemv_ptx(up_k, allow_scalar_shared=False)
+
+            # Non-swiglu (gelu_tanh) stays on the unfused up_proj kernel.
+            compiled_gelu = moe_triton.compile_moe_kernels(
+                gt,
+                weight_format="convrot_trellis",
+                logical_dtype=torch.bfloat16,
+                rows=1,
+                top_k=4,
+                num_slots=16,
+                hidden_size=2 * bs,
+                intermediate_size=bs,
+                group_size=64,
+                activation_fn="gelu_tanh",
+                block_size=bs,
+            )
+            assert "trellis_w8a8_gemv_up" in compiled_gelu
+            assert "trellis_w8a8_gemv_up_swiglu" not in compiled_gelu
+
+        # Audit 3-D grid (>65535 top_k) with clamped/affine SwiGLU & slot map.
+        spills_1d, c_1d = capture_cuda_spill_stores()
+        compiled_1d = moe_triton.compile_moe_kernels(
+            gt,
+            compiler=c_1d,
+            weight_format="convrot_trellis",
+            logical_dtype=torch.bfloat16,
+            rows=1,
+            top_k=70_000,
+            num_slots=16,
+            hidden_size=2048,
+            intermediate_size=512,
+            group_size=64,
+            activation_fn="swiglu",
+            up_first=True,
+            has_slot_map=True,
+            block_size=256,
+            gate_bound=6.0,
+            up_bound=6.0,
+            gate_alpha=1.5,
+            up_bias=0.25,
+        )
+        ck = compiled_1d["trellis_w8a8_gemv_up_swiglu"]
+        assert ck.asm.get("cubin")
+        assert spills_1d[ck.hash] == 0
+        _assert_sm12x_trellis_w8a8_gemv_ptx(ck, allow_scalar_shared=False)
+
+
+def _assert_nvidia_up_swiglu_strided_and_misses(device: torch.device) -> None:
+    """Verify strided expert metadata views (has_slot_stride) and partial/all-miss routing."""
+    # 1. Strided expert metadata views (w[::2] stride(0) = 2x dense) + partial misses + odd bpr=3.
+    hidden = 768
+    inter = 256
+    num_slots_full = 8
+    w_full = _make_trellis_moe_weights(
+        num_slots_full,
+        hidden,
+        inter,
+        group_size=64,
+        activation_fn="swiglu",
+        up_first=True,
+        dtype=torch.bfloat16,
+        device=device,
+        seed=11224,
+        up_block_size=256,
+        down_block_size=256,
+        code_bits=6.0,
+        gate_bound=5.0,
+        up_bound=6.0,
+        gate_alpha=1.2,
+        up_bias=0.3,
+    )
+    gu_base = w_full.gate_up
+    dn_base = w_full.down
+    assert isinstance(gu_base, ConvRotTrellisTensor)
+    assert isinstance(dn_base, ConvRotTrellisTensor)
+    gu_strided = ConvRotTrellisTensor.from_quantized(
+        gu_base.bitstreams,
+        gu_base.block_scales[::2],
+        gu_base.scale[::2],
+        gu_base.row_offsets[::2],
+        block_size=gu_base.block_size,
+        group_size=gu_base.group_size,
+        logical_dtype=gu_base.dtype,
+        slot_offsets=gu_base.slot_offsets[::2].contiguous(),
+    )
+    dn_strided = ConvRotTrellisTensor.from_quantized(
+        dn_base.bitstreams,
+        dn_base.block_scales[::2],
+        dn_base.scale[::2],
+        dn_base.row_offsets[::2],
+        block_size=dn_base.block_size,
+        group_size=dn_base.group_size,
+        logical_dtype=dn_base.dtype,
+        slot_offsets=dn_base.slot_offsets[::2].contiguous(),
+    )
+    w_strided = _MoEFixture(
+        gate_up=gu_strided,
+        down=dn_strided,
+        activation_fn=w_full.activation_fn,
+        up_first=w_full.up_first,
+        gate_bound=w_full.gate_bound,
+        up_bound=w_full.up_bound,
+        gate_alpha=w_full.gate_alpha,
+        up_bias=w_full.up_bias,
+    )
+    w_strided_i8 = _decode_trellis_moe_weights_to_int8(w_strided)
+    x = torch.randn((1, hidden), device=device, dtype=torch.bfloat16) * 0.25
+    slot_map = torch.tensor([2, -1, 0, 3, -1, 1], device=device, dtype=torch.int64)
+    ids = torch.tensor([[0, 1, 3, 4, 5]], device=device, dtype=torch.int64)
+    wts = torch.tensor([[0.3, 0.2, 0.25, 0.1, 0.15]], device=device, dtype=torch.bfloat16)
+    prep_strided = _prep_moe(x, w_strided)
+    actual, launches = _record_triton_launches(
+        lambda: _call_moe(
+            x,
+            w_strided,
+            ids,
+            wts,
+            expert_to_slot=slot_map,
+            prepared_input=prep_strided,
+        )
+    )
+    assert launches == [
+        "trellis_moe_dp4a_w8a8_up_swiglu_kernel",
+        "int8_moe_activate_quant_kernel",
+        "trellis_moe_dp4a_w8a8_down_fused_kernel",
+    ]
+    expected_i8 = _call_moe(x, w_strided_i8, ids, wts, expert_to_slot=slot_map)
+    assert torch.equal(actual, expected_i8)
+
+    # 2. All-miss routing produces zero output cleanly without mutating unmapped pairs.
+    ids_miss = torch.tensor([[1, 4, 1, 4]], device=device, dtype=torch.int64)
+    wts_miss = torch.full((1, 4), 0.25, device=device, dtype=torch.bfloat16)
+    actual_miss = _call_moe(x, w_strided, ids_miss, wts_miss, expert_to_slot=slot_map)
+    assert torch.equal(actual_miss, torch.zeros_like(actual_miss))
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not sm80_plus_available(), reason="requires NVIDIA SM80+ GPU")
+def test_gpu_sm80_plus_trellis_w8a8_m1_fused_up_swiglu_variable_row() -> None:
+    """Verify M=1 fused SwiGLU up_proj across variable-row bpw, odd bpr/inter, dtypes, & graphs."""
+    torch.manual_seed(9973)
+    device = torch.device("cuda")
+
+    # 1. Mixed variable-row (2..6 bpw across paired gate/up rows), even & odd blocks_per_row
+    #    (bpr=1, 2, 3, 8), bs=64/128/256, dtypes bf16/fp16/fp32, up_first, clamped/affine,
+    #    and bit-exact torch.equal parity vs ConvRot INT8.
+    cases: tuple[
+        tuple[
+            int,
+            int,
+            int,
+            int,
+            torch.dtype,
+            bool,
+            float | None,
+            float | None,
+            float | None,
+            float | None,
+        ],
+        ...,
+    ] = (
+        (256, 2048, 512, 9, torch.bfloat16, False, None, None, None, None),
+        (256, 768, 256, 6, torch.bfloat16, True, 6.0, 7.0, 1.25, 0.5),
+        (256, 256, 256, 4, torch.float16, False, 5.0, None, None, None),
+        (128, 384, 256, 5, torch.float16, True, None, 6.0, 0.85, -0.25),
+        (64, 192, 128, 3, torch.float32, False, 4.0, 5.0, 1.1, 0.2),
+    )
+    for idx, (bs, hidden, inter, top_k, dtype, up_first, gb, ub, ga, ubi) in enumerate(cases):
+        num_slots = max(12, top_k + 2)
+        w = _make_trellis_moe_weights(
+            num_slots,
+            hidden,
+            inter,
+            group_size=64,
+            activation_fn="swiglu",
+            up_first=up_first,
+            dtype=dtype,
+            device=device,
+            seed=11050 + idx,
+            up_block_size=bs,
+            down_block_size=bs,
+            code_bits=3.5 if idx == 2 else 6.0,
+            gate_bound=gb,
+            up_bound=ub,
+            gate_alpha=ga,
+            up_bias=ubi,
+        )
+        w_i8 = _decode_trellis_moe_weights_to_int8(w)
+        x = torch.randn((1, hidden), device=device, dtype=dtype) * 0.25
+        prep = _prep_moe(x, w)
+        ids = torch.arange(top_k, device=device, dtype=torch.int64).unsqueeze(0)
+        wts = torch.softmax(torch.randn((1, top_k), device=device, dtype=torch.float32), dim=-1).to(
+            dtype
+        )
+
+        actual, launches = _record_triton_launches(
+            lambda x=x, w=w, ids=ids, wts=wts, prep=prep: _call_moe(
+                x, w, ids, wts, prepared_input=prep
+            )
+        )
+        assert launches == [
+            "trellis_moe_dp4a_w8a8_up_swiglu_kernel",
+            "int8_moe_activate_quant_kernel",
+            "trellis_moe_dp4a_w8a8_down_fused_kernel",
+        ]
+        expected_i8 = _call_moe(x, w_i8, ids, wts)
+        if dtype in (torch.bfloat16, torch.float16) or top_k <= 2:
+            assert torch.equal(actual, expected_i8), f"bit-exact mismatch on case {idx}"
+        else:
+            # FP32 down_fused parallel-warp reduction differs from serial INT8 by <=1 ULP for k>=3.
+            torch.testing.assert_close(actual, expected_i8, atol=1e-6, rtol=1e-6)
+        _assert_matches_reference(
+            actual,
+            _reference_for_weights(x, w_i8, ids, wts),
+            weight_format="convrot_trellis",
+            dtype=dtype,
+        )
+
+    # 2. gelu_tanh stays on the unfused GEMV kernel and stays bit-exact.
+    w_gelu = _make_trellis_moe_weights(
+        8,
+        512,
+        256,
+        group_size=64,
+        activation_fn="gelu_tanh",
+        dtype=torch.bfloat16,
+        device=device,
+        seed=11101,
+        up_block_size=256,
+        down_block_size=256,
+        code_bits=4.5,
+    )
+    w_gelu_i8 = _decode_trellis_moe_weights_to_int8(w_gelu)
+    x_g = torch.randn((1, 512), device=device, dtype=torch.bfloat16) * 0.25
+    ids_g = torch.tensor([[0, 3, 5, 7]], device=device, dtype=torch.int64)
+    wts_g = torch.full((1, 4), 0.25, device=device, dtype=torch.bfloat16)
+    prep_g = _prep_moe(x_g, w_gelu)
+    actual_g, launches_g = _record_triton_launches(
+        lambda: _call_moe(x_g, w_gelu, ids_g, wts_g, prepared_input=prep_g)
+    )
+    assert launches_g == [
+        "trellis_moe_dp4a_w8a8_gemv_kernel",
+        "int8_moe_activate_quant_kernel",
+        "trellis_moe_dp4a_w8a8_down_fused_kernel",
+    ]
+    assert torch.equal(actual_g, _call_moe(x_g, w_gelu_i8, ids_g, wts_g))
+
+    # 3. Strided expert metadata views (has_slot_stride=True), partial & all-miss routing.
+    _assert_nvidia_up_swiglu_strided_and_misses(device)
+
+    # 4. torch.compile(fullgraph=True, dynamic=True) + CUDA Graph on variable-row M=1 fused SwiGLU.
+    w_var = _make_trellis_moe_weights(
+        12,
+        512,
+        512,
+        group_size=64,
+        activation_fn="swiglu",
+        dtype=torch.bfloat16,
+        device=device,
+        seed=11199,
+        up_block_size=256,
+        down_block_size=256,
+        code_bits=6.0,
+    )
+    w_var_i8 = _decode_trellis_moe_weights_to_int8(w_var)
+    x_v = torch.randn((1, 512), device=device, dtype=torch.bfloat16) * 0.25
+    ids_v = torch.arange(9, device=device, dtype=torch.int64).unsqueeze(0)
+    wts_v = torch.full((1, 9), 1.0 / 9.0, device=device, dtype=torch.bfloat16)
+    expected_v = _call_moe(x_v, w_var_i8, ids_v, wts_v)
+    compiled_fn = torch.compile(
+        lambda a, i, wt: _call_moe(a, w_var, i, wt), fullgraph=True, dynamic=True
+    )
+    assert torch.equal(compiled_fn(x_v, ids_v, wts_v), expected_v)
+
+    prep_v = _prep_moe(x_v, w_var)
+    out_v = torch.empty_like(x_v)
+    graph = torch.cuda.CUDAGraph()
+    torch.cuda.synchronize()
+    with torch.cuda.graph(graph):
+        _call_moe(x_v, w_var, ids_v, wts_v, out=out_v, prepared_input=prep_v)
+    out_v.zero_()
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(out_v, expected_v)
