@@ -12,6 +12,7 @@ from piper_kernels.ops import (
     causal_conv1d,
     gated_delta_net,
     hc_gate_mix,
+    hc_prepare,
     prepare_input,
     rms_norm,
     softplus_decay_gates,
@@ -298,6 +299,58 @@ def _bench_grouped_hc(dtype: torch.dtype, *, cudagraph: bool = False) -> None:
                 f"({four_1d_us / g4_us:4.2f}x vs 4x1D)"
                 f" | hc+norm={hc_fused_us:5.2f}us ({hc_ref_us / hc_fused_us:4.2f}x vs eager)"
                 f" | mix={mix_us:5.2f}us ({mix_ref_us / mix_us:4.2f}x vs eager)"
+            )
+
+    print(f"\n=== Qwen4 fused hc_prepare (G=4, R=256, {dtype}, cold-DRAM 32 slabs) ===")
+    for h in (2048, 2560):
+        flat = 4 * h
+        rank = 256
+        slabs = 32
+        w_dns = [torch.randn(rank, flat, device="cuda", dtype=dtype) * 0.02 for _ in range(slabs)]
+        w_ups = [torch.randn(flat, rank, device="cuda", dtype=dtype) * 0.02 for _ in range(slabs)]
+        w_injs = [torch.randn(4, flat, device="cuda", dtype=dtype) * 0.02 for _ in range(slabs)]
+        for rows in (1, 4, 16, 512):
+            reps = slabs if rows <= 32 else 4
+            x4 = torch.randn(rows, 4, h, device="cuda", dtype=dtype)
+            xf = x4.reshape(rows, flat)
+            with torch.inference_mode():
+                fused_us = (
+                    _bench_us(
+                        lambda x_=x4, r_=reps, wd_=w_dns, wu_=w_ups, wi_=w_injs: [
+                            hc_prepare(x_, wd_[i], wu_[i], inject_weight=wi_[i]) for i in range(r_)
+                        ],
+                        warmup=5,
+                        iters=20,
+                        cudagraph=cudagraph,
+                    )
+                    / reps
+                )
+                eager_us = (
+                    _bench_us(
+                        lambda x_=x4, xf_=xf, r_=reps, wd_=w_dns, wu_=w_ups, wi_=w_injs: [
+                            (
+                                hc_gate_mix(
+                                    torch.nn.functional.linear(
+                                        torch.nn.functional.silu(
+                                            torch.nn.functional.linear(xf_, wd_[i])
+                                        ),
+                                        wu_[i],
+                                    ),
+                                    x_,
+                                ),
+                                torch.nn.functional.linear(xf_, wi_[i]),
+                            )
+                            for i in range(r_)
+                        ],
+                        warmup=5,
+                        iters=20,
+                        cudagraph=cudagraph,
+                    )
+                    / reps
+                )
+            print(
+                f"  4x{h:4d} M={rows:3d}: fused={fused_us:6.2f}us "
+                f"| eager={eager_us:6.2f}us | speedup={eager_us / fused_us:4.2f}x"
             )
 
     print(f"\n=== Qwen4 grouped prepare_input (G=4 -> K=4H, ConvRot INT8, {dtype}) ===")

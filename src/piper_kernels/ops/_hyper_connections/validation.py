@@ -16,6 +16,7 @@ from piper_kernels._validation import (
 )
 
 SUPPORTED_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
+_VALID_HC_ACTIVATIONS = frozenset({"silu", "none"})
 
 
 def _require_positive_dim(dim: int | torch.SymInt, *, name: str, op: str) -> None:
@@ -132,6 +133,80 @@ def validate_hc_gate_mix(gate: torch.Tensor, x: torch.Tensor) -> None:
             f"gate shape {tuple(gate.shape)} must match x shape {tuple(x.shape)} "
             f"or flattened shape {flat_shape}"
         )
+
+
+def validate_hc_prepare(
+    x: torch.Tensor,
+    down_weight: torch.Tensor,
+    up_weight: torch.Tensor,
+    *,
+    down_bias: torch.Tensor | None,
+    up_bias: torch.Tensor | None,
+    inject_weight: torch.Tensor | None,
+    inject_bias: torch.Tensor | None,
+    activation: object,
+) -> bool:
+    """Validate metadata for :func:`hc_prepare` and return ``use_silu``."""
+    num_streams, hidden_dim = _validate_stream_tensor(x, op="hc_prepare")
+    device = x.device
+    dtype = x.dtype
+    flat_dim = num_streams * hidden_dim
+
+    require_strided(down_weight, name="down_weight", allow_neg_conj=True)
+    if down_weight.device != device:
+        raise ValueError(f"down_weight must be on {device}, got {down_weight.device}")
+    if down_weight.dtype not in (dtype, torch.float32):
+        raise ValueError(
+            f"down_weight dtype must match x ({dtype}) or float32, got {down_weight.dtype}"
+        )
+    if down_weight.ndim != 2 or down_weight.shape[1] != flat_dim:
+        raise ValueError(f"down_weight shape {tuple(down_weight.shape)} must be [rank, {flat_dim}]")
+    rank = down_weight.shape[0]
+    _require_positive_dim(rank, name="rank", op="hc_prepare")
+
+    _validate_matching_tensor(
+        up_weight,
+        name="up_weight",
+        device=device,
+        dtype=dtype,
+        valid_shapes=((flat_dim, rank),),
+    )
+    _validate_matching_tensor(
+        down_bias,
+        name="down_bias",
+        device=device,
+        dtype=dtype,
+        valid_shapes=((rank,),),
+    )
+    _validate_matching_tensor(
+        up_bias,
+        name="up_bias",
+        device=device,
+        dtype=dtype,
+        valid_shapes=((flat_dim,),),
+    )
+    _validate_matching_tensor(
+        inject_weight,
+        name="inject_weight",
+        device=device,
+        dtype=dtype,
+        valid_shapes=((num_streams, flat_dim),),
+    )
+    if inject_bias is not None and inject_weight is None:
+        raise ValueError("hc_prepare inject_bias requires inject_weight")
+    _validate_matching_tensor(
+        inject_bias,
+        name="inject_bias",
+        device=device,
+        dtype=dtype,
+        valid_shapes=((num_streams,),),
+    )
+    if not isinstance(activation, str) or activation not in _VALID_HC_ACTIVATIONS:
+        raise ValueError(
+            f"hc_prepare activation must be one of {sorted(_VALID_HC_ACTIVATIONS)}, "
+            f"got {activation!r}"
+        )
+    return activation == "silu"
 
 
 def validate_mhc_prepare(
@@ -276,6 +351,7 @@ def validate_mhc_combine(
 __all__ = [
     "SUPPORTED_DTYPES",
     "validate_hc_gate_mix",
+    "validate_hc_prepare",
     "validate_mhc_combine",
     "validate_mhc_prepare",
 ]

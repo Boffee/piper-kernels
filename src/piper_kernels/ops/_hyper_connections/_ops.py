@@ -2,15 +2,25 @@
 
 from __future__ import annotations
 
+from typing import overload
+
 import torch
 from torch._guards import detect_fake_mode
 
 from piper_kernels._triton import runtime
 
 from . import triton as hc_triton
-from .reference import hc_gate_mix_reference, mhc_combine_reference, mhc_prepare_reference
+from .kernels import hc_prepare as hc_prepare_kernels
+from .reference import (
+    HCActivation,
+    hc_gate_mix_reference,
+    hc_prepare_reference,
+    mhc_combine_reference,
+    mhc_prepare_reference,
+)
 from .validation import (
     validate_hc_gate_mix,
+    validate_hc_prepare,
     validate_mhc_combine,
     validate_mhc_prepare,
 )
@@ -79,6 +89,162 @@ def hc_gate_mix(gate: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
             gate = torch.resolve_neg(torch.resolve_conj(gate))
         return hc_triton.hc_gate_mix_triton(gate, x)
     return hc_gate_mix_reference(gate, x)
+
+
+@overload
+def hc_prepare(
+    x: torch.Tensor,
+    down_weight: torch.Tensor,
+    up_weight: torch.Tensor,
+    *,
+    down_bias: torch.Tensor | None = None,
+    up_bias: torch.Tensor | None = None,
+    inject_weight: None = None,
+    inject_bias: None = None,
+    activation: HCActivation = "silu",
+) -> torch.Tensor: ...
+
+
+@overload
+def hc_prepare(
+    x: torch.Tensor,
+    down_weight: torch.Tensor,
+    up_weight: torch.Tensor,
+    *,
+    down_bias: torch.Tensor | None = None,
+    up_bias: torch.Tensor | None = None,
+    inject_weight: torch.Tensor,
+    inject_bias: torch.Tensor | None = None,
+    activation: HCActivation = "silu",
+) -> tuple[torch.Tensor, torch.Tensor]: ...
+
+
+@overload
+def hc_prepare(
+    x: torch.Tensor,
+    down_weight: torch.Tensor,
+    up_weight: torch.Tensor,
+    *,
+    down_bias: torch.Tensor | None = None,
+    up_bias: torch.Tensor | None = None,
+    inject_weight: torch.Tensor | None = None,
+    inject_bias: torch.Tensor | None = None,
+    activation: HCActivation = "silu",
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]: ...
+
+
+def hc_prepare(
+    x: torch.Tensor,
+    down_weight: torch.Tensor,
+    up_weight: torch.Tensor,
+    *,
+    down_bias: torch.Tensor | None = None,
+    up_bias: torch.Tensor | None = None,
+    inject_weight: torch.Tensor | None = None,
+    inject_bias: torch.Tensor | None = None,
+    activation: HCActivation = "silu",
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    """Compute fused low-rank gated Hyper-Connections stream mixing (and optional write gates).
+
+    Given grouped-normalized multi-stream activations ``x`` of shape ``[..., G, H]``,
+    computes ``gate = act(x_flat @ down_weight^T + down_bias) @ up_weight^T + up_bias``
+    and collapses streams via ``(sigmoid(gate) * x).mean(dim=-2)`` without materializing
+    the ``[..., G * H]`` gate tensor on decode and small-batch paths. When
+    ``inject_weight`` is provided, fuses ``x_flat @ inject_weight^T + inject_bias`` into
+    the down-projection pass and returns ``(branch_in, inject_logits)``.
+
+    Args:
+        x: Grouped-normalized multi-stream activations ``[..., num_streams, hidden_dim]``
+            in ``float16``, ``bfloat16``, or ``float32``.
+        down_weight: Low-rank down-projection weight ``[rank, num_streams * hidden_dim]``
+            matching ``x.dtype`` or in ``float32``.
+        up_weight: Low-rank up-projection weight ``[num_streams * hidden_dim, rank]``
+            matching ``x.dtype`` or in ``float32``.
+        down_bias: Optional additive bias ``[rank]`` matching ``x.dtype`` or ``float32``.
+        up_bias: Optional additive bias ``[num_streams * hidden_dim]`` matching ``x.dtype``
+            or ``float32``.
+        inject_weight: Optional residual-write gate weight
+            ``[num_streams, num_streams * hidden_dim]`` matching ``x.dtype`` or ``float32``.
+        inject_bias: Optional additive bias ``[num_streams]`` for ``inject_weight``
+            (requires ``inject_weight``).
+        activation: Bottleneck activation applied after ``down_weight`` (``"silu"`` or
+            ``"none"``, default ``"silu"``).
+
+    Returns:
+        ``branch_in`` of shape ``[..., hidden_dim]`` in ``x.dtype`` when ``inject_weight``
+        is ``None``, or ``(branch_in, inject_logits)`` with ``inject_logits`` of shape
+        ``[..., num_streams]`` in ``x.dtype`` when ``inject_weight`` is provided.
+    """
+    use_silu = validate_hc_prepare(
+        x,
+        down_weight,
+        up_weight,
+        down_bias=down_bias,
+        up_bias=up_bias,
+        inject_weight=inject_weight,
+        inject_bias=inject_bias,
+        activation=activation,
+    )
+    if x.device.type not in ("cuda", "meta"):
+        raise ValueError(f"hc_prepare requires a supported CUDA or ROCm GPU, got {x.device}")
+
+    leading = x.shape[:-2]
+    num_streams, hidden_dim = x.shape[-2], x.shape[-1]
+    all_tensors = tuple(
+        t
+        for t in (x, down_weight, up_weight, down_bias, up_bias, inject_weight, inject_bias)
+        if t is not None
+    )
+    needs_grad = torch.is_grad_enabled() and any(t.requires_grad for t in all_tensors)
+    if (x.device.type == "meta" or x.numel() == 0) and not needs_grad:
+        branch_empty = torch.empty((*leading, hidden_dim), dtype=x.dtype, device=x.device)
+        if inject_weight is None:
+            return branch_empty
+        return (
+            branch_empty,
+            torch.empty((*leading, num_streams), dtype=x.dtype, device=x.device),
+        )
+    is_compiling, can_triton = _check_runtime_mode(
+        x.device, all_tensors, op_name="hc_prepare", needs_grad=needs_grad
+    )
+    if can_triton and hc_prepare_kernels.can_launch_hc_prepare(
+        x,
+        down_weight,
+        up_weight,
+        down_bias=down_bias,
+        up_bias=up_bias,
+        inject_weight=inject_weight,
+        inject_bias=inject_bias,
+    ):
+        if is_compiling:
+            x = torch.resolve_neg(torch.resolve_conj(x))
+            down_weight = torch.resolve_neg(torch.resolve_conj(down_weight))
+            up_weight = torch.resolve_neg(torch.resolve_conj(up_weight))
+            down_bias = _resolve_neg_conj(down_bias)
+            up_bias = _resolve_neg_conj(up_bias)
+            inject_weight = _resolve_neg_conj(inject_weight)
+            inject_bias = _resolve_neg_conj(inject_bias)
+        return hc_prepare_kernels.hc_prepare_triton(
+            x,
+            down_weight,
+            up_weight,
+            down_bias=down_bias,
+            up_bias=up_bias,
+            inject_weight=inject_weight,
+            inject_bias=inject_bias,
+            use_silu=use_silu,
+            gate_mix_fn=hc_triton.hc_gate_mix_triton,
+        )
+    return hc_prepare_reference(
+        x,
+        down_weight,
+        up_weight,
+        down_bias=down_bias,
+        up_bias=up_bias,
+        inject_weight=inject_weight,
+        inject_bias=inject_bias,
+        activation=activation,
+    )
 
 
 def mhc_prepare(
@@ -231,7 +397,9 @@ def mhc_combine(
 
 
 __all__ = [
+    "HCActivation",
     "hc_gate_mix",
+    "hc_prepare",
     "mhc_combine",
     "mhc_prepare",
 ]
