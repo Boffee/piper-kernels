@@ -14,7 +14,7 @@ from piper_kernels.attention._validation import validate_attention_sinks
 from . import _backend
 from ._budget import (
     _RATIO_SCALE,
-    _normalize_head_keep_ratios,
+    _normalize_ratio_profile,
     _resolve_head_keep_blocks,
     _resolve_route_layout,
     _ResolvedRouteLayout,
@@ -23,6 +23,7 @@ from ._contracts import (
     _ROUTING_NAME_BY_MODE,
     SUPPORTED_DTYPES,
     _SparsePiperRatioProfile,
+    normalize_per_query_routes,
     routing_mode_from_name,
     validate_block_lengths,
     validate_force_blocks,
@@ -48,14 +49,12 @@ class SparsePiperAttention(torch.nn.Module):
 
     def __init__(
         self,
-        head_keep_ratios: Sequence[float] | torch.Tensor,
+        head_keep_ratios: float | Sequence[float] | torch.Tensor,
         *,
         routing: str = "minmax",
     ) -> None:
         super().__init__()
-        self._ratio_profile = _SparsePiperRatioProfile(
-            _normalize_head_keep_ratios(head_keep_ratios)
-        )
+        self._ratio_profile = _normalize_ratio_profile(head_keep_ratios)
         self._routing_mode = routing_mode_from_name(routing)
 
     @property
@@ -68,19 +67,34 @@ class SparsePiperAttention(torch.nn.Module):
         """Return the block-routing policy selected for this module."""
         return _ROUTING_NAME_BY_MODE[self._routing_mode]
 
-    def resolve_head_keep_blocks(self, sparse_key_blocks: int) -> tuple[int, ...]:
+    def resolve_head_keep_blocks(
+        self,
+        sparse_key_blocks: int,
+        *,
+        num_heads: int | None = None,
+    ) -> tuple[int, ...]:
         """Return the physical K64 keep budget for each query head, in head order.
 
-        ``sparse_key_blocks`` must be an integer in [1, 65536]. Budgets use the
-        same rounding as attention, retain at least one block per head, and
-        exclude the always-dense key suffix. Each forced count must fit the
-        smallest returned budget as well as the caller's index capacity.
+        For score-picked profiles (ratios in ``(0, 1]``), ``sparse_key_blocks``
+        must be an integer in [1, 65536]; budgets retain at least one block per
+        head and exclude the always-dense key suffix. For zero-ratio profiles
+        (exact caller-supplied routes), returns ``0`` per head. For scalar
+        profiles, pass ``num_heads`` to broadcast to that head count (or omit it
+        for a 1-tuple).
 
         Call this host-only configuration query outside compiled forward calls,
         using the current module and a concrete sparse prefix size. It allocates
         no tensors and accesses no device state.
         """
-        return _resolve_head_keep_blocks(self._ratio_profile.units, sparse_key_blocks)
+        if num_heads is not None:
+            if isinstance(num_heads, bool) or not isinstance(num_heads, int):
+                raise TypeError("num_heads must be an integer or None")
+            if num_heads < 1:
+                raise ValueError("num_heads must be positive")
+            units = self._ratio_profile.expand_units(num_heads)
+        else:
+            units = self._ratio_profile.units
+        return _resolve_head_keep_blocks(units, sparse_key_blocks)
 
     def forward(
         self,
@@ -129,7 +143,7 @@ class SparsePiperAttention(torch.nn.Module):
             query,
             key,
             value,
-            self._ratio_profile.num_heads,
+            self._ratio_profile,
             sparse_key_blocks=sparse_key_blocks,
             sparse_query_blocks=sparse_query_blocks,
             scale=scale,
@@ -141,6 +155,10 @@ class SparsePiperAttention(torch.nn.Module):
             force_block_counts,
             query_blocks=(query.shape[2] + _BLOCK_ROWS - 1) // _BLOCK_ROWS,
             device=query.device,
+            batch=query.shape[0],
+            heads=query.shape[1],
+            allow_per_query_routes=self._ratio_profile.is_zero,
+            required=self._ratio_profile.is_zero,
         )
         return _sparse_piper_attention_op(
             query,
@@ -186,7 +204,7 @@ def _validate_inputs(
     query: torch.Tensor,
     key: torch.Tensor,
     value: torch.Tensor,
-    num_heads: int,
+    ratio_profile: _SparsePiperRatioProfile,
     *,
     sparse_key_blocks: int,
     sparse_query_blocks: int | None,
@@ -226,7 +244,7 @@ def _validate_inputs(
         raise ValueError("sparse Piper requires head_dim=64 or 128")
     if sequence < 64:
         raise ValueError("sparse Piper requires at least 64 sequence rows")
-    if num_heads != heads:
+    if not ratio_profile.is_scalar and ratio_profile.num_heads != heads:
         raise ValueError("sparse Piper ratio profile must contain one value per head")
     if block_lengths is not None:
         validate_block_lengths(
@@ -263,7 +281,7 @@ def _run_sparse_piper_attention(  # noqa: PLR0913
     query: torch.Tensor,
     key: torch.Tensor,
     value: torch.Tensor,
-    layout: _ResolvedRouteLayout,
+    layout: _ResolvedRouteLayout | None,
     *,
     sparse_key_blocks: int,
     sparse_query_blocks: int | None,
@@ -281,6 +299,23 @@ def _run_sparse_piper_attention(  # noqa: PLR0913
             "Sparse Piper Attention requires a supported NVIDIA SM80+ or AMD RDNA4 GPU, "
             f"got {query.device}"
         )
+    if layout is None:
+        if force_block_indices is None or force_block_counts is None:
+            raise ValueError("zero keep ratio requires force_block_indices and force_block_counts")
+        routes_4d, counts_3d = normalize_per_query_routes(force_block_indices, force_block_counts)
+        output = torch.empty_like(query)
+        prepared = backend.prepare(
+            query,
+            scale,
+            sparse_key_blocks=sparse_key_blocks,
+            combined_key=key,
+            combined_value=value,
+            block_lengths=block_lengths,
+            sparse_query_blocks=sparse_query_blocks,
+            emit_summaries=False,
+        ).with_per_query_routes(routes_4d, counts_3d, bind=backend.bind_context)
+        prepared.launch(prepared.query, output, sinks=sinks)
+        return output
     sparse_key_rows = sparse_key_blocks * _BLOCK_ROWS
     sparse_key = key[:, :, :sparse_key_rows]
     force_block_mask = None
@@ -389,10 +424,14 @@ def _sparse_piper_attention_op(  # noqa: PLR0913, PLR0917
             routing_mode=routing_mode,
             block_lengths=block_lengths,
         )
-    layout = _resolve_route_layout(
-        ratio_profile.units,
-        sparse_key_blocks,
-        query.device,
+    layout = (
+        None
+        if ratio_profile.is_zero
+        else _resolve_route_layout(
+            ratio_profile.expand_units(query.shape[1]),
+            sparse_key_blocks,
+            query.device,
+        )
     )
     return _run_sparse_piper_attention(
         query,

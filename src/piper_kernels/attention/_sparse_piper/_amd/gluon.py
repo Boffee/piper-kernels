@@ -139,6 +139,13 @@ def _sparse_piper_attention_kernel(
     sinks_ptr=None,
     stride_s=0,
     has_sink: gl.constexpr = False,
+    route_counts_ptr=None,
+    stride_rh=0,
+    stride_cnt_b=0,
+    stride_cnt_h=0,
+    stride_cnt_q=0,
+    route_head_group_size: gl.constexpr = 1,
+    per_query_routes: gl.constexpr = False,
 ):
     # Keep global tensor bases in i64. Structural flags select fragment-local
     # address widths without making dynamic sequence lengths compile-time values.
@@ -153,14 +160,29 @@ def _sparse_piper_attention_kernel(
     block_layout: gl.constexpr = gl.SliceLayout(1, row_layout)
     query_blocks = gl.full([1], query_block, gl.int32, block_layout)
     rows = gl.arange(0, 64, gl.SliceLayout(0, row_layout))
-    route_head_offset = gl.load(route_head_offsets_ptr + head)
-    route_base = (
-        routes_ptr
-        + batch * stride_rb
-        + query_block.to(gl.int64) * stride_rq
-        + route_head_offset * stride_rr
-    )
-    routed_sparse_tile_count = gl.load(head_keep_blocks_ptr + head)
+    if per_query_routes:
+        route_head = head // route_head_group_size
+        route_base = (
+            routes_ptr
+            + batch * stride_rb
+            + route_head * stride_rh
+            + query_block.to(gl.int64) * stride_rq
+        )
+        routed_sparse_tile_count = gl.load(
+            route_counts_ptr
+            + batch * stride_cnt_b
+            + route_head * stride_cnt_h
+            + query_block.to(gl.int64) * stride_cnt_q
+        )
+    else:
+        route_head_offset = gl.load(route_head_offsets_ptr + head)
+        route_base = (
+            routes_ptr
+            + batch * stride_rb
+            + query_block.to(gl.int64) * stride_rq
+            + route_head_offset * stride_rr
+        )
+        routed_sparse_tile_count = gl.load(head_keep_blocks_ptr + head)
     use_sparse_routes = global_query_block < sparse_query_blocks if has_dense_query_suffix else True
     selected_sparse_tile_count = gl.where(
         use_sparse_routes,
@@ -227,6 +249,7 @@ def _sparse_piper_attention_kernel(
                 sparse_key_blocks,
                 stride_rr,
                 use_sparse_routes,
+                mask_route_load=per_query_routes,
             )
         )
         gl.barrier()
@@ -389,7 +412,7 @@ def _sparse_piper_attention_kernel(
         lse_kv_log2 = running_max + gl.log2(safe_denom)
         sink_ln = gl.load(sinks_ptr + head * stride_s).to(gl.float32)
         out_scale, _lse_sink = fold_attention_sink_log2(
-            lse_kv_log2, gl.full([1, 64], True, gl.int1, row_layout), sink_ln
+            lse_kv_log2, running_max != -float("inf"), sink_ln
         )
         row_scale = out_scale * row_scale
     result = numerator * row_scale[:, :, None]
@@ -918,7 +941,7 @@ def launch_operand_preparation(
 
 def bind_context(context: _PreparedSparsePiperContext) -> _ContextLauncher:
     """Own final K/V storage and folded scales for any number of local Q launches."""
-    if context.routes_per_query == 0:
+    if not context.per_query_routes and context.routes_per_query == 0:
         raise ValueError("AMD sparse Piper does not implement skip_dense_routing")
     parameters = prepare_parameters(context)
 
@@ -976,6 +999,13 @@ def bind_context(context: _PreparedSparsePiperContext) -> _ContextLauncher:
                 sinks_ptr=launch.sinks,
                 stride_s=launch.sink_stride,
                 has_sink=launch.has_sink,
+                route_counts_ptr=launch.route_counts,
+                stride_rh=launch.route_head_stride,
+                stride_cnt_b=launch.route_count_strides[0],
+                stride_cnt_h=launch.route_count_strides[1],
+                stride_cnt_q=launch.route_count_strides[2],
+                route_head_group_size=launch.route_head_group_size,
+                per_query_routes=launch.per_query_routes,
                 num_warps=4,
                 num_stages=1,
                 llvm_fn_attrs=_LLVM_FN_ATTRS,

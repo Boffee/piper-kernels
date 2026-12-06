@@ -16,7 +16,7 @@ from piper_kernels.attention._kernels.sparse_piper.layout import (
 )
 from piper_kernels.attention._validation import validate_attention_sinks
 
-from ._contracts import SUPPORTED_DTYPES, validate_sparse_query_blocks
+from ._contracts import SUPPORTED_DTYPES, validate_force_blocks, validate_sparse_query_blocks
 
 if TYPE_CHECKING:
     from ._contracts import BindAttention, LaunchAttention
@@ -28,7 +28,11 @@ _DO_NOT_SPECIALIZE_ARGUMENTS = (
     "sparse_key_blocks",
     "sparse_query_blocks",
     "stride_rb",
+    "stride_rh",
     "stride_rq",
+    "stride_cnt_b",
+    "stride_cnt_h",
+    "stride_cnt_q",
     "stride_s",
 )
 
@@ -55,13 +59,22 @@ class _PreparedSparsePiperContext:
     key_center_scale: torch.Tensor
     value_scale_multiplier: torch.Tensor
     value_mean: torch.Tensor
-    route_head_offsets: torch.Tensor
-    head_keep_blocks: torch.Tensor
+    route_head_offsets: torch.Tensor | None
+    head_keep_blocks: torch.Tensor | None
     routes_per_query: int
     block_lengths: torch.Tensor | None
     sparse_key_blocks: int
     sparse_query_blocks: int | None
     logical_sequence_length: int
+    per_query_routes: bool = False
+    num_query_heads: int = 0
+
+    @property
+    def resolved_query_heads(self) -> int:
+        """Return query head count covered by this bound context."""
+        if self.head_keep_blocks is not None:
+            return self.head_keep_blocks.numel()
+        return self.num_query_heads
 
 
 @dataclass(frozen=True, slots=True)
@@ -72,6 +85,7 @@ class _PreparedSparsePiperQuery:
     scale: torch.Tensor
     routes: torch.Tensor
     global_block_offset: int = 0
+    route_counts: torch.Tensor | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -114,15 +128,16 @@ class _PreparedSparsePiperOperands:
     key_summary: torch.Tensor | None = None
     key_aux: torch.Tensor | None = None
 
-    def with_routes(
+    def _bind(
         self,
         routes: torch.Tensor,
-        head_keep_blocks: torch.Tensor,
-        route_head_offsets: torch.Tensor,
         *,
+        head_keep_blocks: torch.Tensor | None,
+        route_head_offsets: torch.Tensor | None,
+        route_counts: torch.Tensor | None,
         bind: BindAttention,
     ) -> _PreparedSparsePiperAttention:
-        """Bind selected routes to these quantized operands."""
+        per_query = route_counts is not None
         context = _PreparedSparsePiperContext(
             key=self.key,
             value=self.value,
@@ -134,18 +149,54 @@ class _PreparedSparsePiperOperands:
             value_mean=self.value_mean,
             route_head_offsets=route_head_offsets,
             head_keep_blocks=head_keep_blocks,
-            routes_per_query=routes.shape[2],
+            routes_per_query=routes.shape[-1],
             block_lengths=self.block_lengths,
             sparse_key_blocks=self.sparse_key_blocks,
             sparse_query_blocks=self.sparse_query_blocks,
             logical_sequence_length=self.logical_sequence_length,
+            per_query_routes=per_query,
+            num_query_heads=self.query.shape[1],
         )
         query = _PreparedSparsePiperQuery(
             data=self.query,
             scale=self.query_scale,
             routes=routes,
+            route_counts=route_counts,
         )
         return _PreparedSparsePiperAttention(launch=bind(context), query=query)
+
+    def with_routes(
+        self,
+        routes: torch.Tensor,
+        head_keep_blocks: torch.Tensor,
+        route_head_offsets: torch.Tensor,
+        *,
+        bind: BindAttention,
+    ) -> _PreparedSparsePiperAttention:
+        """Bind selected routes to these quantized operands."""
+        return self._bind(
+            routes,
+            head_keep_blocks=head_keep_blocks,
+            route_head_offsets=route_head_offsets,
+            route_counts=None,
+            bind=bind,
+        )
+
+    def with_per_query_routes(
+        self,
+        routes: torch.Tensor,
+        route_counts: torch.Tensor,
+        *,
+        bind: BindAttention,
+    ) -> _PreparedSparsePiperAttention:
+        """Bind direct INT32 per-query block routes without packed head metadata."""
+        return self._bind(
+            routes,
+            head_keep_blocks=None,
+            route_head_offsets=None,
+            route_counts=route_counts,
+            bind=bind,
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -165,6 +216,11 @@ class _ValidatedAttentionLaunch:
     sparse_key_blocks: int
     sparse_query_blocks: int
     route_strides: tuple[int, int, int]
+    route_head_stride: int
+    route_head_group_size: int
+    route_counts: torch.Tensor | None
+    route_count_strides: tuple[int, int, int]
+    per_query_routes: bool
     output_strides: tuple[int, int, int]
     coarse_strides: tuple[int, int, int]
     gate_strides: tuple[int, int, int]
@@ -293,9 +349,40 @@ def validate_attention_launch(
     mask_ragged_tail = not has_block_lengths and logical_sequence_length != storage_sequence_length
     resolved_coarse_output = context.key_scale if coarse_output is None else coarse_output
     resolved_coarse_gate = output if coarse_gate is None else coarse_gate
-    block_lengths_operand = (
-        context.head_keep_blocks if context.block_lengths is None else context.block_lengths
-    )
+    if context.per_query_routes:
+        route_counts = query_state.route_counts
+        if route_counts is None:
+            raise ValueError("per-query sparse routes require route_counts")
+        b_route, h_route, _q_route, _cap = query_state.routes.shape
+        route_strides = (
+            0 if b_route == 1 else query_state.routes.stride(0),
+            query_state.routes.stride(2),
+            query_state.routes.stride(3),
+        )
+        route_head_stride = 0 if h_route == 1 else query_state.routes.stride(1)
+        route_head_group_size = 1 if h_route in (1, heads) else heads // h_route
+        route_count_strides = (
+            0 if b_route == 1 else route_counts.stride(0),
+            0 if h_route == 1 else route_counts.stride(1),
+            route_counts.stride(2),
+        )
+        block_lengths_operand = (
+            route_counts if context.block_lengths is None else context.block_lengths
+        )
+    else:
+        assert context.head_keep_blocks is not None
+        route_counts = None
+        route_strides = (
+            query_state.routes.stride(0),
+            query_state.routes.stride(1),
+            query_state.routes.stride(2),
+        )
+        route_head_stride = 0
+        route_head_group_size = 1
+        route_count_strides = (0, 0, 0)
+        block_lengths_operand = (
+            context.head_keep_blocks if context.block_lengths is None else context.block_lengths
+        )
     # The sparse prefix holds complete blocks; the dense suffix visits a compact
     # ragged tile last.
     return _ValidatedAttentionLaunch(
@@ -311,11 +398,12 @@ def validate_attention_launch(
         logical_sequence_length=logical_sequence_length,
         sparse_key_blocks=context.sparse_key_blocks,
         sparse_query_blocks=sparse_query_blocks,
-        route_strides=(
-            query_state.routes.stride(0),
-            query_state.routes.stride(1),
-            query_state.routes.stride(2),
-        ),
+        route_strides=route_strides,
+        route_head_stride=route_head_stride,
+        route_head_group_size=route_head_group_size,
+        route_counts=route_counts,
+        route_count_strides=route_count_strides,
+        per_query_routes=context.per_query_routes,
         output_strides=(output.stride(0), output.stride(1), output.stride(2)),
         coarse_strides=(
             (0, 0, 0)
@@ -341,7 +429,7 @@ def validate_attention_launch(
         has_dense_query_suffix=has_dense_query_suffix,
         apply_coarse_residual=has_coarse_residual,
         has_sink=sinks is not None,
-        skip_dense_routing=context.routes_per_query == 0,
+        skip_dense_routing=(not context.per_query_routes) and context.routes_per_query == 0,
     )
 
 
@@ -385,7 +473,7 @@ class _ContextLauncher:
         self._dispatch(self.context, query_state, output, launch)
 
 
-def _prepare_sparse_piper_context_from_quantized(  # noqa: PLR0912, PLR0913
+def _prepare_sparse_piper_context_from_quantized(  # noqa: PLR0912, PLR0913, PLR0915
     key: torch.Tensor,
     key_scale: torch.Tensor,
     key_center: torch.Tensor,
@@ -393,8 +481,8 @@ def _prepare_sparse_piper_context_from_quantized(  # noqa: PLR0912, PLR0913
     value: torch.Tensor,
     value_scale_multiplier: torch.Tensor,
     value_mean: torch.Tensor,
-    head_keep_blocks: torch.Tensor,
-    route_head_offsets: torch.Tensor,
+    head_keep_blocks: torch.Tensor | None,
+    route_head_offsets: torch.Tensor | None,
     *,
     value_format: ValueFormat,
     sparse_key_blocks: int,
@@ -402,6 +490,8 @@ def _prepare_sparse_piper_context_from_quantized(  # noqa: PLR0912, PLR0913
     logical_sequence_length: int,
     block_lengths: torch.Tensor | None = None,
     sparse_query_blocks: int | None = None,
+    per_query_routes: bool = False,
+    num_query_heads: int | None = None,
 ) -> _PreparedSparsePiperContext:
     """Validate sequence-global quantized K/V storage and routing policy.
 
@@ -470,8 +560,8 @@ def _prepare_sparse_piper_context_from_quantized(  # noqa: PLR0912, PLR0913
         value,
         value_mean,
         *scales,
-        head_keep_blocks,
-        route_head_offsets,
+        *((head_keep_blocks,) if head_keep_blocks is not None else ()),
+        *((route_head_offsets,) if route_head_offsets is not None else ()),
         *((block_lengths,) if block_lengths is not None else ()),
     )
     if any(tensor.device != key.device for tensor in tensors):
@@ -495,19 +585,36 @@ def _prepare_sparse_piper_context_from_quantized(  # noqa: PLR0912, PLR0913
         query_blocks=total_query_blocks,
         context="quantized sparse Piper",
     )
-    if (
-        head_keep_blocks.ndim != 1
-        or head_keep_blocks.numel() < 1
-        or heads < 1
-        or head_keep_blocks.numel() % heads
-        or head_keep_blocks.dtype is not torch.int32
-    ):
-        raise ValueError("quantized sparse Piper head keep blocks must be one INT32 value per head")
-    if (
-        route_head_offsets.shape != (head_keep_blocks.numel() + 1,)
-        or route_head_offsets.dtype is not torch.int32
-    ):
-        raise ValueError("quantized sparse Piper route offsets must be an INT32 head vector")
+    if per_query_routes:
+        if (
+            num_query_heads is None
+            or num_query_heads < 1
+            or heads < 1
+            or num_query_heads % heads != 0
+        ):
+            raise ValueError(
+                "quantized sparse Piper per-query routes require query heads divisible by KV heads"
+            )
+        resolved_query_heads = num_query_heads
+    else:
+        if (
+            head_keep_blocks is None
+            or head_keep_blocks.ndim != 1
+            or head_keep_blocks.numel() < 1
+            or heads < 1
+            or head_keep_blocks.numel() % heads
+            or head_keep_blocks.dtype is not torch.int32
+        ):
+            raise ValueError(
+                "quantized sparse Piper head keep blocks must be one INT32 value per head"
+            )
+        if (
+            route_head_offsets is None
+            or route_head_offsets.shape != (head_keep_blocks.numel() + 1,)
+            or route_head_offsets.dtype is not torch.int32
+        ):
+            raise ValueError("quantized sparse Piper route offsets must be an INT32 head vector")
+        resolved_query_heads = head_keep_blocks.numel()
     if routes_per_query < 0:
         raise ValueError("route count must be nonnegative")
 
@@ -527,16 +634,19 @@ def _prepare_sparse_piper_context_from_quantized(  # noqa: PLR0912, PLR0913
         sparse_key_blocks=sparse_key_blocks,
         sparse_query_blocks=sparse_query_blocks,
         logical_sequence_length=logical_sequence_length,
+        per_query_routes=per_query_routes,
+        num_query_heads=resolved_query_heads,
     )
 
 
-def _prepare_sparse_piper_query_from_quantized(
+def _prepare_sparse_piper_query_from_quantized(  # noqa: PLR0912
     query: torch.Tensor,
     query_scale: torch.Tensor,
     routes: torch.Tensor,
     context: _PreparedSparsePiperContext,
     *,
     global_block_offset: int = 0,
+    route_counts: torch.Tensor | None = None,
 ) -> _PreparedSparsePiperQuery:
     """Validate query-local quantized storage and locate it globally."""
     if query.ndim != 4 or query.dtype is not torch.int8:
@@ -547,7 +657,7 @@ def _prepare_sparse_piper_query_from_quantized(
     if (
         batch != context.key.shape[0]
         or heads < 1
-        or heads != context.head_keep_blocks.numel()
+        or heads != context.resolved_query_heads
         or context.key.shape[1] < 1
         or heads % context.key.shape[1]
         or head_dim != context.key.shape[-1]
@@ -568,20 +678,43 @@ def _prepare_sparse_piper_query_from_quantized(
         raise ValueError("quantized sparse Piper Q storage must fit the global sequence")
     if query_scale.shape != (batch, heads, storage_sequence_length // QUERY_SCALE_ROWS):
         raise ValueError("quantized sparse Piper Q scales must contain one value per Q32")
-    if routes.shape != (batch, query_block_count, context.routes_per_query):
-        raise ValueError("quantized sparse Piper routes must match batch/query/packed budgets")
     if query_scale.dtype is not torch.float32:
         raise ValueError("quantized sparse Piper Q scales must use FP32")
-    if routes.dtype is not torch.uint16:
-        raise ValueError("quantized sparse Piper routes must use UINT16")
-    tensors = query, query_scale, routes
-    if any(tensor.device != context.key.device for tensor in tensors):
+    if any(tensor.device != context.key.device for tensor in (query, query_scale)):
         raise ValueError("quantized sparse Piper operands must share a device")
-    if any(tensor.layout is not torch.strided or not tensor.is_contiguous() for tensor in tensors):
+    if any(
+        tensor.layout is not torch.strided or not tensor.is_contiguous()
+        for tensor in (query, query_scale)
+    ):
         raise ValueError("quantized sparse Piper operands must be contiguous strided tensors")
+    if context.per_query_routes:
+        validate_force_blocks(
+            routes,
+            route_counts,
+            query_blocks=query_block_count,
+            device=context.key.device,
+            batch=batch,
+            heads=heads,
+            allow_per_query_routes=True,
+            required=True,
+        )
+        if routes.ndim != 4 or routes.shape[3] != context.routes_per_query:
+            raise ValueError(
+                "quantized sparse Piper per-query routes must match batch/head/query dimensions"
+            )
+    else:
+        if routes.shape != (batch, query_block_count, context.routes_per_query):
+            raise ValueError("quantized sparse Piper routes must match batch/query/packed budgets")
+        if routes.dtype is not torch.uint16:
+            raise ValueError("quantized sparse Piper routes must use UINT16")
+        if routes.device != context.key.device:
+            raise ValueError("quantized sparse Piper operands must share a device")
+        if routes.layout is not torch.strided or not routes.is_contiguous():
+            raise ValueError("quantized sparse Piper operands must be contiguous strided tensors")
     return _PreparedSparsePiperQuery(
         data=query,
         scale=query_scale,
         routes=routes,
         global_block_offset=global_block_offset,
+        route_counts=route_counts if context.per_query_routes else None,
     )

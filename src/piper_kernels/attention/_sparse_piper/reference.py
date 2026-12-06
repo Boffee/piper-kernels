@@ -12,8 +12,14 @@ from piper_kernels.attention._kernels.qk_quantization.int8.sage.reference import
 from piper_kernels.attention._kernels.sparse_piper.layout import TILE_ROWS as _BLOCK_ROWS
 from piper_kernels.attention._validation import fold_attention_sink
 
-from ._budget import _normalize_head_keep_ratios, _resolve_route_layout
-from ._contracts import routing_mode_from_name, valid_block_rows
+from ._budget import _normalize_ratio_profile, _resolve_route_layout
+from ._contracts import (
+    build_portable_force_block_bitmask,
+    normalize_per_query_routes,
+    routing_mode_from_name,
+    valid_block_rows,
+    validate_force_blocks,
+)
 from ._routing import PackedRoutes, packed_routes_from_sequences
 
 _RECURRENCE_ROWS = 128
@@ -23,42 +29,60 @@ _SCALE_EPSILON = 1e-7
 _VALUE_MEAN_SCALE_FLOOR = 2.0**-80
 
 
-def _active_indices(
-    routes: PackedRoutes,
+def _active_indices(  # noqa: PLR0913
+    routes: PackedRoutes | None,
     *,
+    per_query_routes: tuple[torch.Tensor, torch.Tensor] | None = None,
     batch: int,
     head: int,
+    heads: int,
     query_block: int,
     sparse_key_blocks: int,
     sequence_length: int,
-    route_head_offsets: list[int],
+    route_head_offsets: list[int] | None,
     block_lengths: torch.Tensor | None,
     use_sparse_routes: bool,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
-    route_start, route_stop = route_head_offsets[head : head + 2]
-    selected_blocks = (
-        routes.indices[
-            batch,
-            query_block,
-            route_start:route_stop,
-        ].long()
-        if use_sparse_routes and routes.indices.shape[-1] != 0
-        else torch.arange(sparse_key_blocks, device=routes.indices.device)
-    )
-    row_offsets = torch.arange(_BLOCK_ROWS, device=routes.indices.device)
+    if per_query_routes is not None:
+        indices_4d, counts_3d = per_query_routes
+        device = indices_4d.device
+        b_idx = 0 if indices_4d.shape[0] == 1 else batch
+        h_route = indices_4d.shape[1]
+        h_idx = 0 if h_route == 1 else head // (heads // h_route)
+        count = int(counts_3d[b_idx, h_idx, query_block].item())
+        selected_blocks = (
+            indices_4d[b_idx, h_idx, query_block, :count].long()
+            if use_sparse_routes
+            else torch.arange(sparse_key_blocks, device=device)
+        )
+    else:
+        assert routes is not None
+        assert route_head_offsets is not None
+        device = routes.indices.device
+        route_start, route_stop = route_head_offsets[head : head + 2]
+        selected_blocks = (
+            routes.indices[
+                batch,
+                query_block,
+                route_start:route_stop,
+            ].long()
+            if use_sparse_routes and routes.indices.shape[-1] != 0
+            else torch.arange(sparse_key_blocks, device=device)
+        )
+    row_offsets = torch.arange(_BLOCK_ROWS, device=device)
     sparse_rows = (selected_blocks[:, None] * _BLOCK_ROWS + row_offsets).flatten()
     sparse_key_rows = sparse_key_blocks * _BLOCK_ROWS
     suffix_rows = torch.arange(
         sparse_key_rows,
         sequence_length,
-        device=routes.indices.device,
+        device=device,
     )
     key_indices = torch.cat((sparse_rows, suffix_rows))
 
     suffix_tiles = torch.arange(
         sparse_key_blocks,
         (sequence_length + _BLOCK_ROWS - 1) // _BLOCK_ROWS,
-        device=routes.indices.device,
+        device=device,
     )
     tile_indices = torch.cat((selected_blocks, suffix_tiles))
     valid_keys = (
@@ -124,31 +148,98 @@ def _quantize_query_key(
     )
 
 
+def _normalize_reference_per_query_routes(
+    query: torch.Tensor,
+    force_block_indices: torch.Tensor | None,
+    force_block_counts: torch.Tensor | None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    validate_force_blocks(
+        force_block_indices,
+        force_block_counts,
+        query_blocks=(query.shape[2] + _BLOCK_ROWS - 1) // _BLOCK_ROWS,
+        device=query.device,
+        batch=query.shape[0],
+        heads=query.shape[1],
+        allow_per_query_routes=True,
+        required=True,
+    )
+    assert force_block_indices is not None
+    assert force_block_counts is not None
+    return normalize_per_query_routes(force_block_indices, force_block_counts)
+
+
+def _empty_block_output(
+    rows: int,
+    head_dim: int,
+    *,
+    device: torch.device,
+    dtype: torch.dtype,
+    sink: torch.Tensor | None,
+) -> torch.Tensor:
+    block_output = torch.zeros((rows, head_dim), device=device, dtype=torch.float32)
+    if sink is not None:
+        lse_kv = torch.full((rows,), -float("inf"), device=device, dtype=torch.float32)
+        block_output, _ = fold_attention_sink(block_output, lse_kv, sink)
+    return block_output.to(dtype)
+
+
 def _resolve_reference_routes(
     query: torch.Tensor,
     key: torch.Tensor,
     routes: PackedRoutes | None,
     *,
     sparse_key_blocks: int,
-    head_keep_ratios: Sequence[float] | None,
+    head_keep_ratios: float | Sequence[float] | None,
     routing: str,
     block_lengths: torch.Tensor | None,
-) -> PackedRoutes:
+    force_block_indices: torch.Tensor | None = None,
+    force_block_counts: torch.Tensor | None = None,
+) -> tuple[PackedRoutes | None, tuple[torch.Tensor, torch.Tensor] | None]:
     if routes is not None:
-        return routes
+        return routes, None
     if head_keep_ratios is None:
-        raise ValueError("either routes or head_keep_ratios must be provided")
+        if force_block_indices is not None or force_block_counts is not None:
+            return None, _normalize_reference_per_query_routes(
+                query, force_block_indices, force_block_counts
+            )
+        raise ValueError("either routes, head_keep_ratios, or force_block_indices must be provided")
+    profile = _normalize_ratio_profile(head_keep_ratios)
+    if profile.is_zero:
+        return None, _normalize_reference_per_query_routes(
+            query, force_block_indices, force_block_counts
+        )
+    validate_force_blocks(
+        force_block_indices,
+        force_block_counts,
+        query_blocks=(query.shape[2] + _BLOCK_ROWS - 1) // _BLOCK_ROWS,
+        device=query.device,
+        batch=query.shape[0],
+        heads=query.shape[1],
+    )
     layout = _resolve_route_layout(
-        _normalize_head_keep_ratios(head_keep_ratios),
+        profile.expand_units(query.shape[1]),
         sparse_key_blocks,
         query.device,
     )
-    return packed_routes_from_sequences(
-        query,
-        key[:, :, : sparse_key_blocks * _BLOCK_ROWS],
-        layout,
-        routing_mode_from_name(routing),
-        block_lengths,
+    force_block_mask = (
+        None
+        if force_block_indices is None or layout.keeps_all_blocks(sparse_key_blocks)
+        else build_portable_force_block_bitmask(
+            force_block_indices,
+            force_block_counts,  # type: ignore[arg-type]
+            sparse_key_blocks,
+        )
+    )
+    return (
+        packed_routes_from_sequences(
+            query,
+            key[:, :, : sparse_key_blocks * _BLOCK_ROWS],
+            layout,
+            routing_mode_from_name(routing),
+            block_lengths,
+            force_block_mask=force_block_mask,
+        ),
+        None,
     )
 
 
@@ -162,8 +253,10 @@ def reference_sparse_piper_attention(  # noqa: PLR0913, PLR0915
     scale: float | None = None,
     block_lengths: torch.Tensor | None = None,
     sparse_query_blocks: int | None = None,
-    head_keep_ratios: Sequence[float] | None = None,
+    head_keep_ratios: float | Sequence[float] | None = None,
     routing: str = "minmax",
+    force_block_indices: torch.Tensor | None = None,
+    force_block_counts: torch.Tensor | None = None,
     sinks: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Evaluate the selected quantized Sparse Piper algorithm in PyTorch.
@@ -174,7 +267,7 @@ def reference_sparse_piper_attention(  # noqa: PLR0913, PLR0915
     and a pre-rounding FP32 denominator. It is a correctness reference, not a
     fast fallback.
     """
-    resolved_routes = _resolve_reference_routes(
+    resolved_routes, per_query_routes = _resolve_reference_routes(
         query,
         key,
         routes,
@@ -182,6 +275,8 @@ def reference_sparse_piper_attention(  # noqa: PLR0913, PLR0915
         head_keep_ratios=head_keep_ratios,
         routing=routing,
         block_lengths=block_lengths,
+        force_block_indices=force_block_indices,
+        force_block_counts=force_block_counts,
     )
     resolved_scale = query.shape[-1] ** -0.5 if scale is None else scale
     batch, heads, sequence, head_dim = query.shape
@@ -226,7 +321,11 @@ def reference_sparse_piper_attention(  # noqa: PLR0913, PLR0915
         valid_tile_rows,
     )
     output = torch.empty_like(query)
-    route_head_offsets = resolved_routes.route_head_offsets.detach().cpu().tolist()
+    route_head_offsets = (
+        None
+        if resolved_routes is None
+        else resolved_routes.route_head_offsets.detach().cpu().tolist()
+    )
 
     for batch_index in range(batch):
         for head in range(heads):
@@ -234,8 +333,10 @@ def reference_sparse_piper_attention(  # noqa: PLR0913, PLR0915
             for query_block in range(query_blocks):
                 key_indices, tile_indices, valid_keys = _active_indices(
                     resolved_routes,
+                    per_query_routes=per_query_routes,
                     batch=batch_index,
                     head=head,
+                    heads=heads,
                     query_block=query_block,
                     sparse_key_blocks=sparse_key_blocks,
                     sequence_length=sequence,
@@ -245,6 +346,17 @@ def reference_sparse_piper_attention(  # noqa: PLR0913, PLR0915
                         sparse_query_blocks is None or query_block < sparse_query_blocks
                     ),
                 )
+                query_start = query_block * _BLOCK_ROWS
+                query_stop = min(query_start + _BLOCK_ROWS, sequence)
+                if key_indices.numel() == 0:
+                    output[batch_index, head, query_start:query_stop] = _empty_block_output(
+                        query_stop - query_start,
+                        head_dim,
+                        device=query.device,
+                        dtype=query.dtype,
+                        sink=None if sinks is None else sinks[head],
+                    )
+                    continue
                 selected_key = key_int8[batch_index, kv_head].index_select(0, key_indices)
                 selected_value = value_int8[batch_index, kv_head].index_select(0, key_indices)
                 selected_key_scale = key_scale[batch_index, kv_head].index_select(0, key_indices)
@@ -257,8 +369,6 @@ def reference_sparse_piper_attention(  # noqa: PLR0913, PLR0915
                     0, tile_indices
                 )
                 selected_value_mean = value_mean[batch_index, kv_head].index_select(0, tile_indices)
-                query_start = query_block * _BLOCK_ROWS
-                query_stop = min(query_start + _BLOCK_ROWS, sequence)
                 block_query = query_int8[batch_index, head, query_start:query_stop]
                 block_query_scale = query_scale[batch_index, head, query_start:query_stop]
                 numerator = torch.zeros(
@@ -348,23 +458,32 @@ def reference_sparse_piper_attention(  # noqa: PLR0913, PLR0915
     return output
 
 
-def reference_exact_sparse_attention(
+def reference_exact_sparse_attention(  # noqa: PLR0913
     query: torch.Tensor,
     key: torch.Tensor,
     value: torch.Tensor,
-    routes: PackedRoutes,
+    routes: PackedRoutes | None = None,
     *,
     sparse_key_blocks: int,
     scale: float,
     block_lengths: torch.Tensor | None = None,
     sparse_query_blocks: int | None = None,
+    force_block_indices: torch.Tensor | None = None,
+    force_block_counts: torch.Tensor | None = None,
     sinks: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Apply the same routes with exact BF16 inputs and FP32 attention math."""
-    batch, heads, sequence, _head_dim = query.shape
+    batch, heads, sequence, head_dim = query.shape
     query_blocks = (sequence + _BLOCK_ROWS - 1) // _BLOCK_ROWS
+    per_query_routes = (
+        _normalize_reference_per_query_routes(query, force_block_indices, force_block_counts)
+        if routes is None
+        else None
+    )
     output = torch.empty_like(query)
-    route_head_offsets = routes.route_head_offsets.detach().cpu().tolist()
+    route_head_offsets = (
+        None if routes is None else routes.route_head_offsets.detach().cpu().tolist()
+    )
 
     for batch_index in range(batch):
         for head in range(heads):
@@ -372,8 +491,10 @@ def reference_exact_sparse_attention(
             for query_block in range(query_blocks):
                 key_indices, _tile_indices, valid_keys = _active_indices(
                     routes,
+                    per_query_routes=per_query_routes,
                     batch=batch_index,
                     head=head,
+                    heads=heads,
                     query_block=query_block,
                     sparse_key_blocks=sparse_key_blocks,
                     sequence_length=sequence,
@@ -385,6 +506,15 @@ def reference_exact_sparse_attention(
                 )
                 query_start = query_block * _BLOCK_ROWS
                 query_stop = min(query_start + _BLOCK_ROWS, sequence)
+                if key_indices.numel() == 0:
+                    output[batch_index, head, query_start:query_stop] = _empty_block_output(
+                        query_stop - query_start,
+                        head_dim,
+                        device=query.device,
+                        dtype=value.dtype,
+                        sink=None if sinks is None else sinks[head],
+                    )
+                    continue
                 block_query = query[batch_index, head, query_start:query_stop].float()
                 selected_key = key[batch_index, kv_head, key_indices].float()
                 selected_value = value[batch_index, kv_head, key_indices].float()

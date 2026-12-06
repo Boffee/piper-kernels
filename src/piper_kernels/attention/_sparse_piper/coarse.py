@@ -189,27 +189,18 @@ def _apply_coarse_attention_residual_unchecked(
     return (coarse_gate.float() * expanded).to(coarse_gate.dtype).contiguous()
 
 
-def _compute_coarse_blocks_unchecked(
-    query: torch.Tensor,
-    key: torch.Tensor,
-    value: torch.Tensor,
+def _coarse_blocks_from_summaries(
+    query_summary: torch.Tensor,
+    key_primary: torch.Tensor,
+    key_aux: torch.Tensor,
+    pooled_value: torch.Tensor,
     *,
-    resolved_blocks: int,
-    coarse_scale: float,
     routing_mode: int,
-    block_lengths: torch.Tensor | None = None,
+    coarse_scale: float,
 ) -> torch.Tensor:
-    """Compute FP32 block-level coarse attention outputs for validated inputs."""
-    from ._routing import _sequence_block_summaries_validated, score_chunks  # noqa: PLC0415
+    """Compute FP32 block-level coarse outputs from precomputed Q/K summaries."""
+    from ._routing import score_chunks  # noqa: PLC0415
 
-    coarse_key = key[:, :, : resolved_blocks * _BLOCK_ROWS]
-    query_summary, key_primary, key_aux = _sequence_block_summaries_validated(
-        query,
-        coarse_key,
-        routing_mode,
-        block_lengths,
-    )
-    pooled_value = _mean_pool_head_major_blocks(value, block_lengths)[:, :, :resolved_blocks]
     coarse_chunks = [
         _coarse_attention_unchecked(scores, pooled_value)
         for _query_offset, scores in score_chunks(
@@ -221,6 +212,37 @@ def _compute_coarse_blocks_unchecked(
         )
     ]
     return coarse_chunks[0] if len(coarse_chunks) == 1 else torch.cat(coarse_chunks, dim=2)
+
+
+def _compute_coarse_blocks_unchecked(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    *,
+    resolved_blocks: int,
+    coarse_scale: float,
+    routing_mode: int,
+    block_lengths: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Compute FP32 block-level coarse attention outputs for validated inputs."""
+    from ._routing import _sequence_block_summaries_validated  # noqa: PLC0415
+
+    coarse_key = key[:, :, : resolved_blocks * _BLOCK_ROWS]
+    query_summary, key_primary, key_aux = _sequence_block_summaries_validated(
+        query,
+        coarse_key,
+        routing_mode,
+        block_lengths,
+    )
+    pooled_value = _mean_pool_head_major_blocks(value, block_lengths)[:, :, :resolved_blocks]
+    return _coarse_blocks_from_summaries(
+        query_summary,
+        key_primary,
+        key_aux,
+        pooled_value,
+        routing_mode=routing_mode,
+        coarse_scale=coarse_scale,
+    )
 
 
 def _coarse_residual_impl(

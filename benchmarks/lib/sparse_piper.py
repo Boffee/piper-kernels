@@ -38,7 +38,7 @@ class _PreparedContext(Protocol):
     @property
     def value_mean(self) -> torch.Tensor: ...
     @property
-    def route_head_offsets(self) -> torch.Tensor: ...
+    def route_head_offsets(self) -> torch.Tensor | None: ...
     @property
     def routes_per_query(self) -> int: ...
     @property
@@ -85,6 +85,7 @@ def _selected_tiles_and_validity(
     stored_blocks = context.key.shape[2] // 64
     use_routes = context.sparse_query_blocks is None or global_block < context.sparse_query_blocks
     if use_routes and context.routes_per_query != 0:
+        assert context.route_head_offsets is not None
         start, stop = context.route_head_offsets[head : head + 2].tolist()
         tiles = query.routes[batch, query_block, start:stop].long()
     else:
