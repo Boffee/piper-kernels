@@ -19,7 +19,7 @@ from piper_kernels._validation import (
     require_int_in_range,
     require_strided,
     spans_overlap,
-    storage_byte_span,
+    strided_byte_span,
     validate_finite_float,
 )
 
@@ -222,7 +222,7 @@ def validate_disjoint_tensors(
     for name, tensor in named_tensors:
         if tensor is None or tensor.numel() == 0:
             continue
-        span = storage_byte_span(tensor)
+        span = strided_byte_span(tensor)
         if span is None:
             continue
         for other_name, other_span in spans:

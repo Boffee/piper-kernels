@@ -959,3 +959,154 @@ def test_gpu_convrot_trellis_moe_2slab_exclusive_end_to_end() -> None:
             torch.testing.assert_close(out_c, out_f, rtol=1e-2, atol=1e-2)
             if step_idx == 5:
                 cache_rebalance_(cache, max_swaps=2)
+
+
+@pytest.mark.gpu
+@_GPU
+def test_gpu_empty_validates_both_initial_lists_before_mutating_shared_directory() -> None:
+    """Failing initial_host_items validation must not mutate caller-owned item_to_slot."""
+    dev = torch.device("cuda:0")
+    h = torch.zeros((4, 16), dtype=torch.uint8, pin_memory=True)
+    d = torch.zeros((4, 16), dtype=torch.uint8, device=dev)
+    shared = torch.tensor([99, -1, -1, -1, -1, -1], dtype=torch.int32, device=dev)
+    before = shared.clone()
+
+    # Oversized initial_host_items
+    with pytest.raises(ValueError, match="initial_host_items"):
+        SlotCache.empty(
+            slabs=(TieredSlab(host=h, device=d),),
+            num_items=6,
+            num_resident=2,
+            num_scratch=2,
+            mode="exclusive",
+            item_to_slot=shared,
+            initial_resident_items=[1, 2],
+            initial_host_items=[3, 4, 5, 0, -1],
+        )
+    assert torch.equal(shared, before)
+
+    # Overlapping initial_resident_items and initial_host_items in exclusive mode
+    with pytest.raises(ValueError, match="exclusive mode forbids"):
+        SlotCache.empty(
+            slabs=(TieredSlab(host=h, device=d),),
+            num_items=6,
+            num_resident=2,
+            num_scratch=2,
+            mode="exclusive",
+            item_to_slot=shared,
+            initial_resident_items=[1, 2],
+            initial_host_items=[2, 3],
+        )
+    assert torch.equal(shared, before)
+
+
+@pytest.mark.gpu
+@_GPU
+def test_gpu_strided_padded_slab_overlap_detection() -> None:
+    """Row-padded 2-D slabs must check full strided byte extents against directory tensors."""
+    dev = torch.device("cuda:0")
+    raw = torch.zeros((128,), dtype=torch.uint8, device=dev)
+    # Rows occupy bytes [0, 16) and [64, 80); numel() alone would only check [0, 32).
+    dev_slab = raw.as_strided((2, 16), (64, 1))
+    host_slab = torch.zeros((4, 16), dtype=torch.uint8, pin_memory=True)
+    specs = slot_cache_storage_specs(num_items=4, num_resident=2, num_scratch=0, mode="inclusive")
+    tensors = {
+        name: torch.zeros(shape, dtype=dtype, device=dev)
+        for name, (shape, dtype) in specs.tensors.items()
+    }
+    tensors["item_to_slot"] = raw[64:80].view(torch.int32)
+    with pytest.raises(ValueError, match="must not alias"):
+        SlotCache.from_tensors(
+            slabs=(TieredSlab(host=host_slab, device=dev_slab),),
+            tensors=tensors,
+            num_items=4,
+            num_resident=2,
+            num_scratch=0,
+            mode="inclusive",
+        )
+
+
+@pytest.mark.gpu
+@_GPU
+def test_gpu_reset_clears_item_zero_with_empty_slots_and_preserves_other_tier() -> None:
+    """GPU reset_() must have no duplicate-index write race on item 0 across empty slots."""
+    dev = torch.device("cuda:0")
+    # 1. Inclusive resident slot 0 = item 0, slots 1..15 empty (-1).
+    h_inc = torch.zeros((8, 16), dtype=torch.uint8, pin_memory=True)
+    d_inc = torch.zeros((16, 16), dtype=torch.uint8, device=dev)
+    inc = SlotCache.empty(
+        slabs=(TieredSlab(host=h_inc, device=d_inc),),
+        num_items=8,
+        num_resident=16,
+        num_scratch=0,
+        mode="inclusive",
+        initial_resident_items=[0],
+        initial_host_items=list(range(8)),
+    )
+    inc.reset_()
+    assert int(inc.item_to_slot[0].item()) == -1
+
+    # 2. Exclusive scratch slot 0 = item 0, scratch slots 1..15 empty (-1).
+    h_exc = torch.zeros((8, 16), dtype=torch.uint8, pin_memory=True)
+    d_exc = torch.zeros((18, 16), dtype=torch.uint8, device=dev)
+    exc = SlotCache.empty(
+        slabs=(TieredSlab(host=h_exc, device=d_exc),),
+        num_items=8,
+        num_resident=2,
+        num_scratch=16,
+        mode="exclusive",
+        initial_resident_items=[1, 2],
+        initial_host_items=[0, 3, 4, 5, 6, 7],
+    )
+    out = cache_fetch_(torch.tensor([0], dtype=torch.int64, device=dev), exc, promote=False)
+    assert int(out[0].item()) == 2
+    assert int(exc.item_to_slot[0].item()) == 2
+    exc.reset_()
+    assert int(exc.item_to_slot[0].item()) == -1
+    assert int(exc.item_to_slot[1].item()) == 0
+
+    # 3. Item 0 owned by another tier stays untouched when all local slots are empty.
+    shared = torch.full((8,), -1, dtype=torch.int32, device=dev)
+    shared[0] = 99
+    tier = SlotCache.empty(
+        slabs=(TieredSlab(host=h_inc, device=d_inc),),
+        num_items=8,
+        num_resident=16,
+        num_scratch=0,
+        mode="inclusive",
+        item_to_slot=shared,
+        initial_resident_items=[],
+        initial_host_items=list(range(8)),
+    )
+    tier.reset_()
+    assert int(shared[0].item()) == 99
+
+
+@pytest.mark.gpu
+@_GPU
+def test_gpu_int64_out_of_range_ids_do_not_wrap_into_int32() -> None:
+    """Out-of-range int64 requested_ids must return -1 without wrapping mod 2**32."""
+    dev = torch.device("cuda:0")
+    gpu_cache, ref_cache, _ = _make_paired_caches(
+        num_items=8,
+        num_resident=2,
+        num_scratch=2,
+        slot_bytes=64,
+        mode="exclusive",
+        prepopulate=False,
+        device=dev,
+        seed=77,
+    )
+    req = torch.tensor(
+        [1 << 32, -(1 << 32), (1 << 32) + 1, -(1 << 62), (1 << 62), 3],
+        dtype=torch.int64,
+        device=dev,
+    )
+    out_gpu = cache_fetch_(req, gpu_cache, promote=True)
+    out_ref = cache_fetch_reference_(req, ref_cache, promote=True)
+    assert torch.equal(out_gpu, out_ref)
+    assert out_gpu[:5].cpu().tolist() == [-1, -1, -1, -1, -1]
+    assert int(gpu_cache.item_to_slot[0].item()) == -1
+    assert int(gpu_cache.item_to_slot[1].item()) == -1
+    assert int(gpu_cache.item_to_slot[3].item()) >= 0
+    _assert_caches_equal(gpu_cache, ref_cache)

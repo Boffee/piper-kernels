@@ -151,8 +151,9 @@ def _ewma_fetch_kernel(
     num_misses = 0
     i = 0
     while i < num_requested:
-        e = tl.load(requested_ids_ptr + i)
-        if (e >= 0) & (e < num_items):
+        raw_e = tl.load(requested_ids_ptr + i).to(tl.int64)
+        if (raw_e >= 0) & (raw_e < num_items):
+            e = raw_e.to(tl.int32)
             cur_slot = tl.load(item_to_slot_ptr + e)
             if (cur_slot >= slot_base) & (cur_slot < (slot_base + num_resident)):
                 tl.store(hit_count_ptr + e, tl.load(hit_count_ptr + e) + 1)
@@ -251,9 +252,10 @@ def _ewma_fetch_kernel(
     while q_base < num_requested:
         q_idx = q_base + offs
         in_q = q_idx < num_requested
-        e = tl.load(requested_ids_ptr + q_idx, mask=in_q, other=-1)
-        valid = in_q & (e >= 0) & (e < num_items)
-        slot = tl.load(item_to_slot_ptr + tl.where(valid, e, 0), mask=valid, other=-1)
+        raw_e = tl.load(requested_ids_ptr + q_idx, mask=in_q, other=-1).to(tl.int64)
+        valid = in_q & (raw_e >= 0) & (raw_e < num_items)
+        e_i32 = tl.where(valid, raw_e, 0).to(tl.int32)
+        slot = tl.load(item_to_slot_ptr + e_i32, mask=valid, other=-1)
         tl.store(out_slots_ptr + q_idx, tl.where(valid, slot, -1), mask=in_q)
         q_base += BLOCK
 

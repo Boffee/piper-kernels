@@ -291,12 +291,10 @@ def _cache_ewma_fetch_op(
     if item_to_slot.device.type == "meta":
         return torch.empty(requested_ids.shape, dtype=torch.int32, device=item_to_slot.device)
 
-    req_i32 = (
-        requested_ids if requested_ids.dtype is torch.int32 else requested_ids.to(torch.int32)
-    ).contiguous()
+    req_contig = requested_ids.contiguous()
     eff_max = requested_ids.numel() if max_promote < 0 else max_promote
     copy_h, copy_v, copy_swap, num_copies, out_flat, max_copies = launch_ewma_fetch_plan(
-        requested_ids_flat=req_i32.view(-1),
+        requested_ids_flat=req_contig.view(-1),
         item_to_slot=item_to_slot,
         item_to_host=item_to_host,
         slot_to_item=slot_to_item,

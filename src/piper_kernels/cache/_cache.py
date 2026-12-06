@@ -202,10 +202,10 @@ def _clear_slot_owners(
         torch.arange(owners.numel(), dtype=torch.int32, device=item_to_slot.device) + base_slot
     )
     cur = item_to_slot.index_select(0, safe)
-    item_to_slot.index_put_(
-        (safe,),
-        torch.where(valid & (cur == expected), torch.full_like(cur, -1), cur),
-    )
+    # Use atomic min reduction so empty slots (mapped to safe index 0 with value cur[0])
+    # cannot race with and overwrite a valid clear (-1) for item 0.
+    vals = torch.where(valid & (cur == expected), torch.full_like(cur, -1), cur)
+    item_to_slot.scatter_reduce_(0, safe, vals, reduce="amin", include_self=True)
     owners.fill_(-1)
 
 
@@ -403,6 +403,8 @@ class SlotCache:
                 )
             return cache
 
+        # Validate both initial lists before mutating caller-owned shared mappings.
+        res_cpu: torch.Tensor | None = None
         seen_res: set[int] = set()
         if initial_resident_items is not None:
             res_cpu, seen_res = _validate_initial_ids(
@@ -411,14 +413,7 @@ class SlotCache:
                 max_len=cache.num_resident,
                 num_items=cache.num_items,
             )
-            res_dev = res_cpu.to(device=dev)
-            cache._slot_to_item[: res_dev.numel()].copy_(res_dev)
-            valid = res_dev >= 0
-            if bool(valid.any().item()):
-                slots = torch.arange(res_dev.numel(), dtype=torch.int32, device=dev)[valid]
-                cache.item_to_slot.index_copy_(
-                    0, res_dev[valid].to(torch.int64), slots + cache.slot_base
-                )
+        host_cpu: torch.Tensor | None = None
         if initial_host_items is not None:
             host_cpu, _ = _validate_initial_ids(
                 initial_host_items,
@@ -427,6 +422,17 @@ class SlotCache:
                 num_items=cache.num_items,
                 forbidden=seen_res if cache.mode == "exclusive" else None,
             )
+
+        if res_cpu is not None:
+            res_dev = res_cpu.to(device=dev)
+            cache._slot_to_item[: res_dev.numel()].copy_(res_dev)
+            valid = res_dev >= 0
+            if bool(valid.any().item()):
+                slots = torch.arange(res_dev.numel(), dtype=torch.int32, device=dev)[valid]
+                cache.item_to_slot.index_copy_(
+                    0, res_dev[valid].to(torch.int64), slots + cache.slot_base
+                )
+        if host_cpu is not None:
             host_dev = host_cpu.to(device=dev)
             valid_h = host_dev >= 0
             if bool(valid_h.any().item()):
