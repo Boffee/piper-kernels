@@ -41,7 +41,7 @@ def _gluon_splitk_bounds(total_blocks, pid_k, split_k, is_splitk: gl.constexpr):
 
 
 @gluon.jit
-def _step_bits_v2_2(
+def gluon_step_bits_v2_2(
     first_step,
     step_bits,
     wpb,
@@ -119,7 +119,7 @@ def _load_x_row(
 
 
 @gluon.jit
-def _decode_row_groups(
+def gluon_decode_row_groups(
     we,
     wo,
     sc_u8,
@@ -388,7 +388,7 @@ def _decode_and_accum_step(
     if sparse_m:
         b64 = b.to(gl.int64)
         x0a, x0b = _load_x_row(xq_u32_ptr, m0, b64, k_u32, t, num_groups, two_groups, exact_full)
-        p0a, p0b = _decode_row_groups(
+        p0a, p0b = gluon_decode_row_groups(
             we0, wo0, sc0,
             le_a, lo_a, odd_a, r0_a, d1_a, d2_a, d3_a,
             le_b, lo_b, odd_b, r0_b, d1_b,
@@ -450,7 +450,7 @@ def _decode_and_accum_step(
         xq_u32_ptr, m0, m1, m2, m3, m4, m5, m6, m7, b, k_u32, t,
         num_groups, two_groups, exact_full, block_m,
     )  # fmt: skip
-    p0a, p0b = _decode_row_groups(
+    p0a, p0b = gluon_decode_row_groups(
         we0, wo0, sc0,
         le_a, lo_a, odd_a, r0_a, d1_a, d2_a, d3_a,
         le_b, lo_b, odd_b, r0_b, d1_b,
@@ -518,12 +518,12 @@ def _run_k_loop(
         le_b, lo_b, odd_b, r0_b, d1_b = le_a, lo_a, odd_a, r0_a, d1_a
     else:
         first_a = (t * 4) if two_groups else (t * 2)
-        le_a, lo_a, odd_a, r0_a, d1_a = _step_bits_v2_2(
+        le_a, lo_a, odd_a, r0_a, d1_a = gluon_step_bits_v2_2(
             first_a, step_bits, wpb, block_size, exact_full, single_b32
         )
         d2_a, d3_a = d1_a, d1_a
         if two_groups:
-            le_b, lo_b, odd_b, r0_b, d1_b = _step_bits_v2_2(
+            le_b, lo_b, odd_b, r0_b, d1_b = gluon_step_bits_v2_2(
                 t * 4 + 2, step_bits, wpb, block_size, exact_full, single_b32
             )
         else:
@@ -562,7 +562,7 @@ def _run_k_loop(
             we0_1, wo0_1 = _load_block_fast(bs_u32_ptr, row0_w + wpb64, lane_off, single_b32)
             sc0_0 = gl.load(bscale_u8_ptr + row_blk0)
             sc0_1 = gl.load(bscale_u8_ptr + row_blk0 + 1)
-            p0a, p0b = _decode_row_groups(
+            p0a, p0b = gluon_decode_row_groups(
                 we0_0, wo0_0, sc0_0,
                 le_a, lo_a, odd_a, r0_a, d1_a, d2_a, d3_a,
                 le_b, lo_b, odd_b, r0_b, d1_b,
@@ -571,7 +571,7 @@ def _run_k_loop(
             a0_0 = gluon_dot4_i32_i8(p0a, x0a, a0_0)
             if two_groups:
                 a0_0 = gluon_dot4_i32_i8(p0b, x0b, a0_0)
-            p1a, p1b = _decode_row_groups(
+            p1a, p1b = gluon_decode_row_groups(
                 we0_1, wo0_1, sc0_1,
                 le_a, lo_a, odd_a, r0_a, d1_a, d2_a, d3_a,
                 le_b, lo_b, odd_b, r0_b, d1_b,
@@ -595,7 +595,7 @@ def _run_k_loop(
                 we0_n, wo0_n = _load_block_fast(
                     bs_u32_ptr, row0_w + (b + 1).to(gl.int64) * wpb64, lane_off, single_b32
                 )
-                p0a, p0b = _decode_row_groups(
+                p0a, p0b = gluon_decode_row_groups(
                     we0, wo0, sc0,
                     le_a, lo_a, odd_a, r0_a, d1_a, d2_a, d3_a,
                     le_b, lo_b, odd_b, r0_b, d1_b,
@@ -715,9 +715,6 @@ def gluon_int8_dot4_gemv_accumulate_k_blocks(
         )  # fmt: skip
     return res
 
-
-gluon_step_bits_v2_2 = _step_bits_v2_2
-gluon_decode_row_groups = _decode_row_groups
 
 __all__ = [
     "gluon_decode_row_groups",
