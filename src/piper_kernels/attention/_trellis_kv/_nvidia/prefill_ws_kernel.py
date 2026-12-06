@@ -509,7 +509,7 @@ def _m1_ws_consumer(
         )  # fmt: skip
 
 
-@gluon.jit
+@gluon.jit(do_not_specialize=["split_k"])
 def _trellis_prefill_m1_ws_sm12x_nvidia_kernel(
     q_int8_ptr,
     q_scale_ptr,

@@ -16,6 +16,10 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- `piper_kernels.attention`: optimized NVIDIA SM8x Trellis KV MODE 1 `D=256` prefill and MTP
+  decode with full warp-private SMEM Q staging (`BLOCK_M=128`), staggered KV prefetch up to
+  `bpw=5` (including union-mask sparse prefill and Split-D), and unspecialized `split_k` to
+  prevent `split_k=1` constant-folding spills on both synchronous SM8x and SM12x kernels.
 - `piper_kernels.ops`, `piper_kernels.weights`: optimized NVIDIA SM80+ low-N ConvRot Trellis W8A8
   GEMV (shrinking `rows_per_warp` `4 → 2 → 1` to saturate SMs before Split-K) and extended
   single-pass grouped-in-row RMSNorm + gate + ConvRot + INT8 fusion to sub-`group_size` power-of-2
