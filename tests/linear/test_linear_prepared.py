@@ -3490,16 +3490,11 @@ def test_prepare_input_grouped_sub_group_size_compile_and_cudagraph_gpu() -> Non
 
 
 @pytest.mark.gpu
-@_int8_gpu
+@pytest.mark.skipif(not sm80_plus_available(), reason="requires NVIDIA SM80+ GPU")
 def test_linear_projections_grouped_sub_group_size_trellis_two_launches_gpu() -> None:
     from torch.profiler import ProfilerActivity, profile  # noqa: PLC0415
 
-    from piper_kernels.ops import rms_norm  # noqa: PLC0415
-    from piper_kernels.weights import ConvRotTrellisTensor  # noqa: PLC0415
-
     device = torch.device("cuda", 0)
-    if torch.cuda.get_device_capability(device)[0] < 8:
-        pytest.skip("requires NVIDIA SM80+ GPU")
     torch.manual_seed(979)
 
     with torch.inference_mode():
