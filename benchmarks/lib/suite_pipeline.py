@@ -191,7 +191,7 @@ class CaptureFusion(CustomInferenceAwareGraphPass):
                 if index < len(node.args)
                 else node.kwargs.get("query_chunk_rows", schema.arguments[index].default_value)
             )
-            assert isinstance(rows, int)
+            assert rows is None or isinstance(rows, int)
             self.query_chunk_rows = rows
 
     def uuid(self) -> bytes:

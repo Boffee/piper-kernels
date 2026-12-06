@@ -168,7 +168,7 @@ class SparseProjectedQueryOperands:
     weight_scale: torch.Tensor
     bias: torch.Tensor | None
     group_size: int
-    query_chunk_rows: int = _DEFAULT_QUERY_CHUNK_ROWS
+    query_chunk_rows: int | None = None
     block_lengths: torch.Tensor | None = None
     coarse_gate: torch.Tensor | None = None
     coarse_scale: float | None = None
@@ -207,7 +207,7 @@ class SparseProjectedQueryOperands:
             self.logical_sequence_length, (int, torch.SymInt)
         ):
             raise TypeError("fused sparse Piper logical sequence length must be an integer")
-        if (
+        if self.query_chunk_rows is not None and (
             isinstance(self.query_chunk_rows, bool)
             or not isinstance(self.query_chunk_rows, int)
             or self.query_chunk_rows < TILE_ROWS
@@ -409,6 +409,7 @@ class SparseProjectedQueryOperands:
     def prepare_chunk_projector(
         self,
         sequence_length: int,
+        query_chunk_rows: int,
         *,
         backend: LinearBackend,
         residual_add: ResidualAdd | None = None,
@@ -416,7 +417,7 @@ class SparseProjectedQueryOperands:
         """Build chunked output-projection storage for the fusion's selected backend."""
         return projection_output.prepare_chunk_projector(
             sequence_length,
-            self.query_chunk_rows,
+            query_chunk_rows,
             self.weight_qdata,
             self.weight_scale,
             self.bias,
@@ -479,8 +480,25 @@ class SparseProjectedQueryOperands:
                 validated.head_dim,
             ),
         )
+        resolved_chunk_rows = (
+            output_common.select_workspace_query_chunk_rows(
+                (validated.batch, validated.sequence_length, validated.heads, validated.head_dim),
+                alignment=TILE_ROWS,
+                device=self.key.device,
+                output_dtype=self.output_dtype,
+                allocates_attention_buffer=(
+                    residual_add is not None
+                    or self.weight_qdata.shape[0] < validated.heads * validated.head_dim
+                ),
+                has_projected_auxiliary=validated.has_projected_gate,
+                balance=True,
+            )
+            if self.query_chunk_rows is None
+            else self.query_chunk_rows
+        )
         project_chunk, projector_tensors = self.prepare_chunk_projector(
             validated.sequence_length,
+            resolved_chunk_rows,
             backend=backend,
             residual_add=residual_add,
         )
@@ -490,7 +508,7 @@ class SparseProjectedQueryOperands:
         return output_common.run_chunked_projected_query_attention_output(
             prepared,
             self.weight_qdata.shape[0],
-            self.query_chunk_rows,
+            resolved_chunk_rows,
             project_query_chunk,
             project_chunk,
             projector_tensors,
@@ -535,7 +553,7 @@ def _projected_query_attention_output_op(  # noqa: PLR0913, PLR0917
     weight_scale: torch.Tensor,
     bias: torch.Tensor | None,
     group_size: int,
-    query_chunk_rows: int = _DEFAULT_QUERY_CHUNK_ROWS,
+    query_chunk_rows: int | None = None,
     block_lengths: torch.Tensor | None = None,
     coarse_gate: torch.Tensor | None = None,
     coarse_scale: float | None = None,
@@ -633,7 +651,7 @@ def _projected_query_attention_output_op_fake(  # noqa: PLR0913, PLR0917
     weight_scale: torch.Tensor,
     bias: torch.Tensor | None,
     group_size: int,
-    query_chunk_rows: int = _DEFAULT_QUERY_CHUNK_ROWS,
+    query_chunk_rows: int | None = None,
     block_lengths: torch.Tensor | None = None,
     coarse_gate: torch.Tensor | None = None,
     coarse_scale: float | None = None,
@@ -742,7 +760,7 @@ def _projected_query_attention_residual_add_op(  # noqa: PLR0913, PLR0917
     weight_scale: torch.Tensor,
     bias: torch.Tensor | None,
     group_size: int,
-    query_chunk_rows: int = _DEFAULT_QUERY_CHUNK_ROWS,
+    query_chunk_rows: int | None = None,
     block_lengths: torch.Tensor | None = None,
     coarse_gate: torch.Tensor | None = None,
     coarse_scale: float | None = None,
@@ -857,7 +875,7 @@ def _projected_query_attention_residual_add_op_fake(  # noqa: PLR0913, PLR0917
     weight_scale: torch.Tensor,
     bias: torch.Tensor | None,
     group_size: int,
-    query_chunk_rows: int = _DEFAULT_QUERY_CHUNK_ROWS,
+    query_chunk_rows: int | None = None,
     block_lengths: torch.Tensor | None = None,
     coarse_gate: torch.Tensor | None = None,
     coarse_scale: float | None = None,

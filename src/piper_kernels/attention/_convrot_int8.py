@@ -35,7 +35,6 @@ if TYPE_CHECKING:
 
 _ACTIVATION_DTYPES = (torch.float16, torch.bfloat16)
 _FAST_NORM_AND_BIAS_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
-_DEFAULT_CHUNK_ROWS = 8192
 
 
 @dataclass(frozen=True, slots=True)
@@ -137,9 +136,9 @@ def _resolve_fused_residual(
     return target, fused_res
 
 
-def _resolve_chunk_rows(chunk_rows: int | None, alignment: int) -> int:
+def _resolve_chunk_rows(chunk_rows: int | None, alignment: int) -> int | None:
     if chunk_rows is None:
-        return _DEFAULT_CHUNK_ROWS
+        return None
     return max(alignment, (chunk_rows // alignment) * alignment)
 
 
@@ -251,7 +250,7 @@ def _run_dense_slices(
     base_target: torch.Tensor,
     fused_res: ResidualAdd,
     qk_quant: str,
-    resolved_chunk_rows: int,
+    resolved_chunk_rows: int | None,
 ) -> torch.Tensor:
     w = plan.weights
     assert isinstance(w.q, ConvRotInt8Tensor)
@@ -272,7 +271,7 @@ def _run_dense_slices(
     q_slice_heads = plan.q_heads // slices
     q_slice_rows = q_slice_heads * plan.head_dim
     kv_slice_rows = (plan.kv_heads // slices) * plan.head_dim
-    slice_chunk_rows = resolved_chunk_rows * slices
+    slice_chunk_rows = None if resolved_chunk_rows is None else resolved_chunk_rows * slices
     key_length = cast(int, plan.kv_source.shape[1])
 
     for idx in range(slices):
@@ -548,7 +547,7 @@ def _run_sparse_slices(
     base_target: torch.Tensor,
     fused_res: ResidualAdd,
     value_format: int,
-    resolved_chunk_rows: int,
+    resolved_chunk_rows: int | None,
 ) -> torch.Tensor:
     w = plan.weights
     sp = plan.sparse
