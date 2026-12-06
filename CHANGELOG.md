@@ -16,6 +16,9 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- `piper_kernels.ops`: fused `M=1` `moe_router` into a single Split-K Triton kernel with
+  finishing-CTA exact `tl.topk` selection and piggybacked single shared-expert gating,
+  eliminating `_moe_router_topk_kernel` launches for single-token decode (#543).
 - `piper_kernels.ops`: optimized NVIDIA SM8x ConvRot INT8 linear, multi-projection, and FFN
   execution with zero-SMEM Gluon `dp4a` decode GEMV (`M = 1..4`), `128x128`/`128x256`
   `gluon_async_copy` prefill and `128x128` fused SwiGLU tiles, and SM8x fused 16-bit residual

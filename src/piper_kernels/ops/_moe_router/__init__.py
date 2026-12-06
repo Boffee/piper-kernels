@@ -5,8 +5,9 @@ Module map:
   and fake-tensor registration.
 - ``validation.py``: Pure-Python metadata, shape, dtype, device, and scalar checks.
 - ``reference.py``: Authoritative FP32 PyTorch reference math for parity tests.
-- ``kernels.py``: Split-expert small-batch GEMV, BLAS prefill projection, and fused
-  register-resident top-k Triton kernel.
+- ``policy.py``: Triton-free per-target launch schedules for single-kernel ``M=1`` routing.
+- ``kernels.py``: Single-kernel Split-K ``M=1`` router, split-expert small-batch GEMV,
+  BLAS prefill projection, and fused register-resident top-k Triton kernel.
 """
 
 from __future__ import annotations
