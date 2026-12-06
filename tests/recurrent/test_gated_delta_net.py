@@ -1221,6 +1221,116 @@ def test_gated_delta_net_fused_pending_replay_and_cudagraph(seq_len: int) -> Non
         torch.testing.assert_close(state_cg, state_ref, rtol=3e-2, atol=3e-2)
 
 
+@pytest.mark.parametrize("device", _DEVICES)
+@pytest.mark.parametrize(("d_k", "d_v"), [(64, 160), (128, 128)], ids=["splitv-d160", "d128"])
+def test_gated_delta_net_split_v_norm_preserves_fp32_before_cast(
+    device: str,
+    d_k: int,
+    d_v: int,
+) -> None:
+    """Split-V post-pass RMSNorm must normalize FP32 outputs before casting to query.dtype."""
+    torch.manual_seed(911)
+    batch, h_k, h_v = 2, 2, 4
+    a_log = torch.full((h_v,), -2.0, device=device, dtype=torch.float16)
+    dt_bias = torch.zeros(h_v, device=device, dtype=torch.float16)
+    nw = torch.randn(h_v, d_v, device=device, dtype=torch.float16) * 0.25
+
+    with torch.inference_mode():
+        # Recurrent decode & MTP with a finite FP32 state producing raw outputs ~2e5 (> FP16 max).
+        for seq_len in (1, 4):
+            q, k, v, a, b = _make_inputs(
+                batch, seq_len, h_k, h_v, d_k, d_v, device=device, dtype=torch.float16, seed=912
+            )
+            assert a is not None
+            state_init = torch.randn(batch, h_v, d_k, d_v, device=device, dtype=torch.float32) * 2e5
+            # Test both contiguous gate (rms_norm_triton path) and non-unit last stride (reference).
+            ng_contig = torch.randn(batch, seq_len, h_v, d_v, device=device, dtype=torch.float16)
+            ng_strided = torch.randn(
+                batch, seq_len, h_v, d_v * 2, device=device, dtype=torch.float16
+            )[..., ::2]
+            for ng in (ng_contig, ng_strided):
+                state_actual = state_init.clone()
+                state_ref = state_init.clone()
+                actual = gated_delta_net(
+                    q,
+                    k,
+                    v,
+                    a,
+                    b,
+                    a_log=a_log,
+                    dt_bias=dt_bias,
+                    norm_weight=nw,
+                    norm_eps=1e-5,
+                    norm_weight_offset=1.0,
+                    norm_gate=ng,
+                    norm_gate_type="silu",
+                    state=state_actual,
+                    commit=True,
+                )
+                expected = gated_delta_net_reference(
+                    q,
+                    k,
+                    v,
+                    a,
+                    b,
+                    a_log=a_log,
+                    dt_bias=dt_bias,
+                    norm_weight=nw,
+                    norm_eps=1e-5,
+                    norm_weight_offset=1.0,
+                    norm_gate=ng,
+                    norm_gate_type="silu",
+                    state=state_ref,
+                    commit=True,
+                )
+                assert actual.dtype is torch.float16
+                assert torch.isfinite(actual).all()
+                torch.testing.assert_close(actual, expected, rtol=1e-2, atol=1e-2)
+                torch.testing.assert_close(state_actual, state_ref, rtol=1e-3, atol=1e-1)
+
+        # Chunked prefill: intermediate FP16 chunk state stays O(1) while large query scale pushes
+        # raw FP32 chunk outputs well past FP16 max (65504) before output RMSNorm.
+        q_c, k_c, v_c, a_c, b_c = _make_inputs(
+            batch, 16, h_k, h_v, d_k, d_v, device=device, dtype=torch.float16, seed=915
+        )
+        assert a_c is not None
+        v_c = v_c + 1.0
+        ng_c = torch.randn(batch, 16, h_v, d_v, device=device, dtype=torch.float16)
+        actual_c = gated_delta_net(
+            q_c,
+            k_c,
+            v_c,
+            a_c,
+            b_c,
+            a_log=a_log,
+            dt_bias=dt_bias,
+            scale=2e5,
+            norm_weight=nw,
+            norm_eps=1e-5,
+            norm_weight_offset=1.0,
+            norm_gate=ng_c,
+            norm_gate_type="sigmoid",
+        )
+        expected_c = gated_delta_net_reference(
+            q_c,
+            k_c,
+            v_c,
+            a_c,
+            b_c,
+            a_log=a_log,
+            dt_bias=dt_bias,
+            scale=2e5,
+            norm_weight=nw,
+            norm_eps=1e-5,
+            norm_weight_offset=1.0,
+            norm_gate=ng_c,
+            norm_gate_type="sigmoid",
+        )
+        assert actual_c.dtype is torch.float16
+        assert torch.isfinite(actual_c).all()
+        torch.testing.assert_close(actual_c, expected_c, rtol=2e-2, atol=2e-2)
+
+
 def test_softplus_decay_gates_validation_meta_and_cpu_rejection() -> None:
     with pytest.raises(TypeError, match=r"torch\.Tensor"):
         softplus_decay_gates([1.0], torch.randn(4), torch.randn(4))  # type: ignore[arg-type]
@@ -1723,10 +1833,11 @@ def _gdn_zero_spill_specs(
     ) -> tuple[ASTSource, int, int | None, bool]:
         rec = triton_gdn._select_recurrent_schedule(accel, block_k, d_v=d_v, has_rms_norm=fused)
         fuse_norm = fused and d_v > 0 and rec.block_v >= d_v
+        sig = {**rec_sig, "o_ptr": "*fp32"} if (fused and not fuse_norm) else rec_sig
         return (
             ASTSource(
                 triton_gdn.gdn_recurrent_kernel,
-                rec_sig,
+                sig,
                 constexprs={
                     "has_g": True,
                     "fuse_softplus": fused,
@@ -1801,6 +1912,7 @@ def _gdn_zero_spill_specs(
     specs: list[tuple[ASTSource, int, int | None, bool]] = [
         _rec_spec(128),
         _rec_spec(128, d_v=128, fused=True),
+        _rec_spec(128, d_v=160, fused=True),
         _rec_spec(64, d_v=64, fused=True),
         (
             ASTSource(
@@ -1861,7 +1973,12 @@ def _gdn_zero_spill_specs(
         ),
         _scan_spec(sched_bf16, 128),
         _out_spec(out_sig, sched_bf16, fused_norm=True),
-        _out_spec(out_fp16_sig, sched_fp16, fused_norm=(sched_fp16.out_block_v >= 128)),
+        _out_spec(
+            out_fp16_sig if sched_fp16.out_block_v >= 128 else {**out_fp16_sig, "o_ptr": "*fp32"},
+            sched_fp16,
+            fused_norm=(sched_fp16.out_block_v >= 128),
+        ),
+        _out_spec({**out_fp16_sig, "o_ptr": "*fp32"}, sched_fp16, fused_norm=False),
         (
             ASTSource(
                 triton_gdn.softplus_decay_gates_kernel,

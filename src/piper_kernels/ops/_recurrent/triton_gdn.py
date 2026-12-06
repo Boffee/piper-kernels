@@ -29,8 +29,12 @@ import torch
 import triton
 import triton.language as tl
 
-from piper_kernels._rms_norm import NormGateType, rms_norm_impl
-from piper_kernels._rms_norm.triton import _collapse_outer_dims
+from piper_kernels._rms_norm import NormGateType, rms_norm_reference
+from piper_kernels._rms_norm.triton import (
+    _collapse_outer_dims,
+    can_launch_rms_norm,
+    rms_norm_triton,
+)
 from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_options
 from piper_kernels._triton.runtime import device_context
 from piper_kernels._triton.targets import AcceleratorTarget
@@ -1343,13 +1347,41 @@ def _unpack_out_norm(
     )
 
 
+def _apply_out_norm_fallback(
+    raw_output: torch.Tensor,
+    out_norm: _GdnOutNorm,
+    *,
+    output_dtype: torch.dtype,
+) -> torch.Tensor:
+    """Apply FP32 output RMSNorm + optional gate before casting to ``output_dtype``."""
+    gate = out_norm.gate
+    if (gate is None or gate.stride(-1) == 1) and can_launch_rms_norm(raw_output, gate, None):
+        output = torch.empty(raw_output.shape, dtype=output_dtype, device=raw_output.device)
+        return rms_norm_triton(
+            raw_output,
+            out_norm.weight,
+            gate=gate,
+            gate_type=out_norm.gate_type,
+            eps=out_norm.eps,
+            weight_offset=out_norm.weight_offset,
+            out=output,
+        )
+    return rms_norm_reference(
+        raw_output,
+        out_norm.weight,
+        gate=gate,
+        gate_type=out_norm.gate_type,
+        eps=out_norm.eps,
+        weight_offset=out_norm.weight_offset,
+    ).to(output_dtype)
+
+
 def _launch_gdn_recurrent(
     query: torch.Tensor,
     key: torch.Tensor,
     value: torch.Tensor,
     g: torch.Tensor | None,
     beta: torch.Tensor,
-    output: torch.Tensor,
     *,
     a_log: torch.Tensor | None,
     dt_bias: torch.Tensor | None,
@@ -1366,7 +1398,7 @@ def _launch_gdn_recurrent(
     pending_beta: torch.Tensor | None,
     pending_len: torch.Tensor | None,
     commit: bool,
-) -> bool:
+) -> tuple[torch.Tensor, bool]:
     batch, _, h_k, d_k = query.shape
     h_v = value.shape[2]
     d_v = value.shape[3]
@@ -1390,6 +1422,9 @@ def _launch_gdn_recurrent(
     block_v = rec_sched.block_v
     num_warps = rec_sched.num_warps
     fuse_norm = want_norm and block_v >= d_v
+    # Preserve FP32 activations until post-pass RMSNorm runs when V is split across CTAs.
+    out_dtype = query.dtype if (not want_norm or fuse_norm) else torch.float32
+    output = torch.empty((batch, seq_len, h_v, d_v), dtype=out_dtype, device=query.device)
     (
         norm_weight,
         norm_gate,
@@ -1540,7 +1575,7 @@ def _launch_gdn_recurrent(
             num_warps=num_warps,
             **lds_only_fence_options(rec_sched.lds_only_fences),
         )
-    return fuse_norm
+    return output, fuse_norm
 
 
 def _launch_gdn_chunked(
@@ -1549,7 +1584,6 @@ def _launch_gdn_chunked(
     value: torch.Tensor,
     g: torch.Tensor | None,
     beta: torch.Tensor,
-    output: torch.Tensor,
     *,
     a_log: torch.Tensor | None,
     dt_bias: torch.Tensor | None,
@@ -1560,7 +1594,7 @@ def _launch_gdn_chunked(
     state: torch.Tensor | None,
     state_indices: torch.Tensor | None,
     commit: bool,
-) -> bool:
+) -> tuple[torch.Tensor, bool]:
     batch, seq_len, h_k, d_k = query.shape
     h_v = value.shape[2]
     d_v = value.shape[3]
@@ -1585,6 +1619,9 @@ def _launch_gdn_chunked(
         d_v=d_v,
     )
     fuse_norm = out_norm is not None and sched.out_block_v >= d_v
+    # Preserve FP32 activations until post-pass RMSNorm runs when out_block_v < d_v.
+    out_dtype = dtype if (out_norm is None or fuse_norm) else torch.float32
+    output = torch.empty((batch, seq_len, h_v, d_v), dtype=out_dtype, device=device)
     (
         norm_weight,
         norm_gate,
@@ -1866,7 +1903,7 @@ def _launch_gdn_chunked(
             num_stages=sched.out_stages,
             **fence_opts,
         )
-    return fuse_norm
+    return output, fuse_norm
 
 
 def gated_delta_net_triton(
@@ -1899,14 +1936,13 @@ def gated_delta_net_triton(
     batch, seq_len, _h_k, d_k = query.shape
     h_v = value.shape[2]
     d_v = value.shape[3]
-    output = torch.empty((batch, seq_len, h_v, d_v), dtype=query.dtype, device=query.device)
 
     if batch == 0:
-        return output
+        return torch.empty((0, seq_len, h_v, d_v), dtype=query.dtype, device=query.device)
     has_state = state is not None and state.shape[0] > 0
     has_pending = pending_key is not None and pending_key.shape[1] > 0
     if seq_len == 0 and not (has_state and has_pending):
-        return output
+        return torch.empty((batch, 0, h_v, d_v), dtype=query.dtype, device=query.device)
 
     out_norm = (
         _GdnOutNorm(norm_weight, norm_eps, norm_weight_offset, norm_gate, norm_gate_type)
@@ -1921,13 +1957,12 @@ def gated_delta_net_triton(
         or d_k > _CHUNK_MAX_DK
         or (has_pending and has_state and state_indices is not None)
     ):
-        norm_fused = _launch_gdn_recurrent(
+        output, norm_fused = _launch_gdn_recurrent(
             query,
             key,
             value,
             g,
             beta,
-            output,
             a_log=a_log,
             dt_bias=dt_bias,
             seq_len=seq_len,
@@ -1961,7 +1996,6 @@ def gated_delta_net_triton(
                 value,
                 g,
                 beta,
-                output,
                 a_log=a_log,
                 dt_bias=dt_bias,
                 seq_len=0,
@@ -1979,13 +2013,12 @@ def gated_delta_net_triton(
                 commit=True,
             )
 
-        norm_fused = _launch_gdn_chunked(
+        output, norm_fused = _launch_gdn_chunked(
             query,
             key,
             value,
             g,
             beta,
-            output,
             a_log=a_log,
             dt_bias=dt_bias,
             scale=scale,
@@ -1998,14 +2031,7 @@ def gated_delta_net_triton(
         )
 
     if out_norm is not None and not norm_fused and seq_len > 0:
-        return rms_norm_impl(
-            output,
-            out_norm.weight,
-            gate=out_norm.gate,
-            gate_type=out_norm.gate_type,
-            eps=out_norm.eps,
-            weight_offset=out_norm.weight_offset,
-        )
+        return _apply_out_norm_fallback(output, out_norm, output_dtype=query.dtype)
     return output
 
 
