@@ -2565,3 +2565,91 @@ def test_gpu_convrot_int8_sparse_gqa_output_op_and_dynamic_compile(
         assert compile_count == warmup_compiles
     finally:
         torch._dynamo.reset()
+
+
+@_gpu
+@pytest.mark.gpu
+@pytest.mark.parametrize("use_sparse", [False, True])
+def test_gpu_torch_compile_dynamic_auto_chunk_rows_varying_batch_and_seq(
+    use_sparse: bool,
+) -> None:
+    """Auto chunk_rows=None resolves workspace chunks inside the op with zero batch recompiles."""
+    torch.manual_seed(421)
+    dim, head_dim = 256, 64
+    qw_hp, kw_hp, vw_hp, ow_hp, qb, kb, vb, ob = _make_dense_weights(
+        dim, 4, 4, head_dim, dim, device="cuda", dtype=torch.bfloat16, with_bias=True, seed=423
+    )
+    qw, kw, vw, ow = (_quantize_int8(w) for w in (qw_hp, kw_hp, vw_hp, ow_hp))
+    qn = torch.ones(head_dim, device="cuda", dtype=torch.bfloat16)
+    kn = torch.ones(head_dim, device="cuda", dtype=torch.bfloat16)
+    sparse = SparsePiperAttention([0.5] * 4, routing="minmax") if use_sparse else None
+    compile_count = 0
+    inductor = torch._dynamo.lookup_backend("inductor")
+
+    def counting_inductor(gm: torch.fx.GraphModule, example_inputs: list[object]):
+        nonlocal compile_count
+        compile_count += 1
+        return inductor(gm, example_inputs)
+
+    @torch.compile(backend=counting_inductor, fullgraph=True, dynamic=True)
+    def run_compiled(
+        inp: torch.Tensor,
+        c: torch.Tensor,
+        sn: torch.Tensor,
+        res: torch.Tensor,
+    ) -> torch.Tensor:
+        return piper_kernels.projected_attention(
+            inp,
+            qw,
+            kw,
+            vw,
+            ow,
+            head_dim=head_dim,
+            q_bias=qb,
+            k_bias=kb,
+            v_bias=vb,
+            o_bias=ob,
+            q_norm_weight=qn,
+            k_norm_weight=kn,
+            cos=c,
+            sin=sn,
+            sparse=sparse,
+            sparse_key_blocks=2 if use_sparse else None,
+            residual=res,
+        )
+
+    torch._dynamo.reset()
+    try:
+        warmup_compiles = 0
+        with torch.inference_mode():
+            for idx, (batch, seq) in enumerate(((2, 192), (3, 256), (5, 320))):
+                inp = torch.randn(batch, seq, dim, device="cuda", dtype=torch.bfloat16) * 0.4
+                res = torch.randn(batch, seq, dim, device="cuda", dtype=torch.bfloat16) * 0.2
+                c, sn = _make_rope(seq, head_dim, device="cuda")
+                actual = run_compiled(inp, c, sn, res)
+                expected = projected_attention(
+                    inp,
+                    qw,
+                    kw,
+                    vw,
+                    ow,
+                    head_dim=head_dim,
+                    q_bias=qb,
+                    k_bias=kb,
+                    v_bias=vb,
+                    o_bias=ob,
+                    q_norm_weight=qn,
+                    k_norm_weight=kn,
+                    cos=c,
+                    sin=sn,
+                    sparse=sparse,
+                    sparse_key_blocks=2 if use_sparse else None,
+                    residual=res,
+                    chunk_rows=128,
+                )
+                torch.testing.assert_close(actual, expected, rtol=1e-2, atol=1e-2)
+                if idx == 0:
+                    warmup_compiles = compile_count
+        assert compile_count == warmup_compiles
+    finally:
+        torch._dynamo.reset()

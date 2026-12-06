@@ -106,7 +106,7 @@ def test_capture_reports_actual_window_without_rewriting_graph(sparse, argument_
     args, kwargs = node.args, node.kwargs.copy()
     capture = pipeline.CaptureFusion(sparse=sparse)
     capture(graph, True)
-    assert capture.query_chunk_rows == (8192 if argument_style == "default" else 4096)
+    assert capture.query_chunk_rows == (None if argument_style == "default" else 4096)
     assert node.args == args
     assert node.kwargs == kwargs
     # Projection producers are required too; a lone output node is insufficient evidence.

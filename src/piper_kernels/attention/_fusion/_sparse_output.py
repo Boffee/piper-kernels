@@ -25,6 +25,7 @@ from piper_kernels.attention._validation import validate_attention_sinks
 from . import _output as output_pipeline
 
 DEFAULT_QUERY_CHUNK_ROWS = output_pipeline.DEFAULT_QUERY_CHUNK_ROWS
+select_workspace_query_chunk_rows = output_pipeline.select_workspace_query_chunk_rows
 _MIN_PROJECTED_GATE_PIPELINE_CHUNKS = 8
 
 ChunkProjector = output_pipeline.ChunkProjector

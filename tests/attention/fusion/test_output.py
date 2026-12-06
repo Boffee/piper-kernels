@@ -8,7 +8,10 @@ from dataclasses import dataclass, field
 import pytest
 import torch
 
-from piper_kernels.attention._fusion._output import run_chunked_attention_output
+from piper_kernels.attention._fusion import _output as _output_pipeline
+
+run_chunked_attention_output = _output_pipeline.run_chunked_attention_output
+select_workspace_query_chunk_rows = _output_pipeline.select_workspace_query_chunk_rows
 
 
 @pytest.mark.gpu
@@ -251,3 +254,75 @@ def test_chunk_output_stream_overlap_and_buffer_slot_contracts(
     capture: bool,
 ) -> None:
     _record_chunked_slot_contract("cuda", capture=capture, overlap_streams=overlap_streams)
+
+
+def test_select_workspace_query_chunk_rows_scales_with_batch_and_buffers() -> None:
+    """Auto query chunk rows keep live workspace bounded across batch, heads, and overlap."""
+    # B=1, H=32, D=128 with separate attention buffer fits 8192 rows on both AMD and NVIDIA.
+    assert (
+        select_workspace_query_chunk_rows((1, 32768, 32, 128), alignment=64, overlap_streams=False)
+        == 8192
+    )
+    assert (
+        select_workspace_query_chunk_rows((1, 32768, 32, 128), alignment=64, overlap_streams=True)
+        == 8192
+    )
+
+    # B=4 / B=8 shrink chunk rows proportionally to keep live workspace <= 256 MiB.
+    rows_b4_amd = select_workspace_query_chunk_rows(
+        (4, 32768, 32, 128), alignment=64, overlap_streams=False
+    )
+    rows_b4_nv = select_workspace_query_chunk_rows(
+        (4, 32768, 32, 128), alignment=64, overlap_streams=True
+    )
+    rows_b8_wide = select_workspace_query_chunk_rows(
+        (8, 32768, 56, 128), alignment=128, overlap_streams=True
+    )
+    assert rows_b4_amd == 4992
+    assert rows_b4_amd % 64 == 0
+    assert rows_b4_nv == 3072
+    assert rows_b4_nv % 64 == 0
+    assert rows_b8_wide == 896
+    assert rows_b8_wide % 128 == 0
+
+    # Projected auxiliary buffers further tighten the cap when overlap is enabled.
+    rows_proj_aux = select_workspace_query_chunk_rows(
+        (1, 32768, 56, 128),
+        alignment=64,
+        has_projected_auxiliary=True,
+        overlap_streams=True,
+    )
+    assert rows_proj_aux == 3712
+
+    # Balanced mode spreads chunks evenly without exceeding the workspace cap.
+    balanced = select_workspace_query_chunk_rows(
+        (2, 32768, 32, 128),
+        alignment=64,
+        overlap_streams=True,
+        balance=True,
+    )
+    assert balanced <= 5952
+    assert balanced % 64 == 0
+    assert balanced == 5504
+
+    # Single-chunk sequences fitting in single-slot workspace avoid unnecessary ping-pong splits.
+    assert (
+        select_workspace_query_chunk_rows((2, 4096, 32, 128), alignment=64, overlap_streams=True)
+        == 8192
+    )
+
+    # Output reuse reduces per-row footprint when attention borrows the output tensor.
+    rows_reused = select_workspace_query_chunk_rows(
+        (4, 32768, 32, 128),
+        alignment=64,
+        allocates_attention_buffer=False,
+        overlap_streams=True,
+    )
+    assert rows_reused == 8192
+
+    # Extreme budgets and empty batches clamp safely to alignment without dividing by zero.
+    assert (
+        select_workspace_query_chunk_rows((8, 32768, 56, 128), alignment=128, workspace_bytes=1)
+        == 128
+    )
+    assert select_workspace_query_chunk_rows((0, 128, 32, 128), alignment=64) == 64

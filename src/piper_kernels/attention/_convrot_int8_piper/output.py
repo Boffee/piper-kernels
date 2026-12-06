@@ -52,7 +52,7 @@ class DenseOutputOperands:
     group_size: int
     output_input_scale: torch.Tensor | None
     head_dim: int
-    query_chunk_rows: int = DEFAULT_QUERY_CHUNK_ROWS
+    query_chunk_rows: int | None = None
     sinks: torch.Tensor | None = None
     attn_gate: torch.Tensor | None = None
 
@@ -86,7 +86,7 @@ class DenseOutputOperands:
             is_causal=self.is_causal,
             output_dtype=self.output_dtype,
         )
-        if (
+        if self.query_chunk_rows is not None and (
             isinstance(self.query_chunk_rows, bool)
             or not isinstance(self.query_chunk_rows, int)
             or self.query_chunk_rows < 128
@@ -233,10 +233,23 @@ class DenseOutputOperands:
         hold live data, so attention then uses separate bounded buffers.
         """
         batch, heads, sequence, head_dim = query_shape
+        maximum_chunk_rows = (
+            pipeline.select_workspace_query_chunk_rows(
+                (batch, sequence, heads, head_dim),
+                alignment=128,
+                device=self.input_qdata.device,
+                output_dtype=self.output_dtype,
+                allocates_attention_buffer=(
+                    out is not None or self.weight_qdata.shape[0] < heads * head_dim
+                ),
+            )
+            if self.query_chunk_rows is None
+            else self.query_chunk_rows
+        )
         resolved_chunk_rows = _schedule.select_query_chunk_rows(
             (batch, heads, sequence, head_dim),
             self.input_qdata.device,
-            self.query_chunk_rows,
+            maximum_chunk_rows,
             is_causal=self.is_causal,
         )
         resolved_output_backend = linear_backend.require_linear_backend(self.input_qdata)
@@ -305,7 +318,7 @@ def _projected_query_attention_output_op(  # noqa: PLR0913, PLR0917
     attn_gate: torch.Tensor | None = None,
     *,
     head_dim: int,
-    query_chunk_rows: int = DEFAULT_QUERY_CHUNK_ROWS,
+    query_chunk_rows: int | None = None,
 ) -> torch.Tensor:
     """Pipeline Q through attention and output projection in bounded query windows."""
     operands = DenseOutputOperands(
@@ -376,7 +389,7 @@ def _projected_query_attention_output_op_fake(  # noqa: PLR0913, PLR0917
     attn_gate: torch.Tensor | None = None,
     *,
     head_dim: int,
-    query_chunk_rows: int = DEFAULT_QUERY_CHUNK_ROWS,
+    query_chunk_rows: int | None = None,
 ) -> torch.Tensor:
     operands = DenseOutputOperands(
         input_qdata,
@@ -451,7 +464,7 @@ def _projected_query_attention_residual_add_op(  # noqa: PLR0913, PLR0917
     attn_gate: torch.Tensor | None = None,
     *,
     head_dim: int,
-    query_chunk_rows: int = DEFAULT_QUERY_CHUNK_ROWS,
+    query_chunk_rows: int | None = None,
 ) -> None:
     """Add ``gate[gate_indices] * attention_output`` into ``base`` without a full-size output.
 
@@ -532,7 +545,7 @@ def _projected_query_attention_residual_add_op_fake(  # noqa: PLR0913, PLR0917
     attn_gate: torch.Tensor | None = None,
     *,
     head_dim: int,
-    query_chunk_rows: int = DEFAULT_QUERY_CHUNK_ROWS,
+    query_chunk_rows: int | None = None,
 ) -> None:
     operands = DenseOutputOperands(
         input_qdata,

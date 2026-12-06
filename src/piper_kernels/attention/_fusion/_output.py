@@ -10,6 +10,61 @@ import torch
 from piper_kernels._triton.targets import AcceleratorTarget
 
 DEFAULT_QUERY_CHUNK_ROWS = 8192
+DEFAULT_QUERY_CHUNK_WORKSPACE_BYTES = 256 * 1024 * 1024
+
+
+def select_workspace_query_chunk_rows(
+    attention_shape: tuple[int, int, int, int],
+    *,
+    alignment: int,
+    device: torch.device | None = None,
+    output_dtype: torch.dtype = torch.bfloat16,
+    allocates_attention_buffer: bool = True,
+    has_projected_auxiliary: bool = False,
+    overlap_streams: bool | None = None,
+    balance: bool = False,
+    max_chunk_rows: int = DEFAULT_QUERY_CHUNK_ROWS,
+    workspace_bytes: int = DEFAULT_QUERY_CHUNK_WORKSPACE_BYTES,
+) -> int:
+    """Choose an aligned query-chunk row cap fitting ``workspace_bytes``.
+
+    Counts the live per-chunk temporaries: quantized Q (``[B, H, rows, D]``
+    INT8), O-projection input prep (``[rows, H * D]`` INT8), and any
+    non-reused attention or projected-auxiliary buffers (``[slots, B, rows, H, D]``
+    in ``output_dtype``).
+    """
+    batch, sequence_length, heads, head_dim = attention_shape
+    if batch < 1 or sequence_length < 1:
+        return alignment
+    width = heads * head_dim
+    dtype_bytes = output_dtype.itemsize
+    single_slot_bytes = (batch + 1) * width
+    if allocates_attention_buffer:
+        single_slot_bytes += batch * width * dtype_bytes
+    if has_projected_auxiliary:
+        single_slot_bytes += batch * width * dtype_bytes
+    # A single-chunk sequence never allocates ping-pong buffers.
+    if sequence_length <= max_chunk_rows and sequence_length * single_slot_bytes <= workspace_bytes:
+        return max_chunk_rows
+    use_overlap = (
+        (False if device is None else AcceleratorTarget.from_device(device).is_nvidia_cuda)
+        if overlap_streams is None
+        else overlap_streams
+    )
+    bytes_per_row = (batch + 1) * width
+    slots = 2 if use_overlap else 1
+    if allocates_attention_buffer:
+        bytes_per_row += slots * batch * width * dtype_bytes
+    if has_projected_auxiliary:
+        bytes_per_row += slots * batch * width * dtype_bytes
+    raw_rows = max(alignment, workspace_bytes // max(1, bytes_per_row))
+    cap = max(alignment, (min(max_chunk_rows, raw_rows) // alignment) * alignment)
+    if balance and sequence_length > cap:
+        chunks = (sequence_length + cap - 1) // cap
+        rows = (sequence_length + chunks - 1) // chunks
+        return ((rows + alignment - 1) // alignment) * alignment
+    return cap
+
 
 type ChunkProjector = Callable[[torch.Tensor, torch.Tensor, int, int], None]
 type AuxiliaryChunkProjector = Callable[[torch.Tensor, int, int], None]
