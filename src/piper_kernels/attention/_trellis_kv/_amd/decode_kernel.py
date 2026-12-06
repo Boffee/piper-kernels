@@ -55,10 +55,9 @@ def _merge_store_4warp_kp(
     lane,
     half,
     kp: gl.constexpr,
-    MASK_GQA: gl.constexpr = False,
-    GQA: gl.constexpr = 1,
+    m_ok,
 ):
-    """Merge 4 warps' scaled pinned 2x8 acc tuples in 8 KB LDS and write out_rot."""
+    """Merge 4 warps' scaled pinned 2x8 acc tuples in 8 KB LDS and write active out_rot rows."""
     st_base = smem_addr + (warp_id * 512 + lane * 16) * 4
     _lds_store_4u64(
         st_base,
@@ -95,17 +94,10 @@ def _merge_store_4warp_kp(
     v1 = _f32_hi(w0a) + _f32_hi(w1a) + _f32_hi(w2a) + _f32_hi(w3a)
     v2 = _f32_lo(w0b) + _f32_lo(w1b) + _f32_lo(w2b) + _f32_lo(w3b)
     v3 = _f32_hi(w0b) + _f32_hi(w1b) + _f32_hi(w2b) + _f32_hi(w3b)
-    if MASK_GQA:
-        g_ok = (lane & 15) < GQA
-        gl.store(out_rot_ptr + out_row_base + d0 + 0, v0, mask=g_ok)
-        gl.store(out_rot_ptr + out_row_base + d0 + 1, v1, mask=g_ok)
-        gl.store(out_rot_ptr + out_row_base + d0 + 2, v2, mask=g_ok)
-        gl.store(out_rot_ptr + out_row_base + d0 + 3, v3, mask=g_ok)
-    else:
-        gl.store(out_rot_ptr + out_row_base + d0 + 0, v0)
-        gl.store(out_rot_ptr + out_row_base + d0 + 1, v1)
-        gl.store(out_rot_ptr + out_row_base + d0 + 2, v2)
-        gl.store(out_rot_ptr + out_row_base + d0 + 3, v3)
+    gl.store(out_rot_ptr + out_row_base + d0 + 0, v0, mask=m_ok)
+    gl.store(out_rot_ptr + out_row_base + d0 + 1, v1, mask=m_ok)
+    gl.store(out_rot_ptr + out_row_base + d0 + 2, v2, mask=m_ok)
+    gl.store(out_rot_ptr + out_row_base + d0 + 3, v3, mask=m_ok)
 
 
 @gluon.jit
@@ -126,8 +118,8 @@ def _trellis_decode_m0_rdna4_kernel(
     q_offsets_ptr,  # [B] int32 (dummy when not HAS_Q_OFFSETS)
     union_mask_ptr,  # unused in MODE 0
     union_cnt_ptr,  # [B, (Hkv,) n_groups] int32 (dummy when not IS_FALLBACK_M0)
-    out_rot_ptr,  # [B, H_eff, split_k, M_pad, D] fp32
-    lse_ptr,  # [B, H_eff, split_k, M_pad] fp32 (base-2 log)
+    out_rot_ptr,  # [B, H_eff, split_k, M_out, D] fp32 (M_out=M_pad if IS_FALLBACK_M0 else compact)
+    lse_ptr,  # [B, H_eff, split_k, M_out] fp32 (base-2 log)
     k_bs_s0,
     k_sd_s0,
     k_sc_s0,
@@ -470,46 +462,53 @@ def _trellis_decode_m0_rdna4_kernel(
     my_scale = my_w * inv_den_glob
     gl.barrier()
 
-    out_row_base = ((bh_eff * split_k + split_id) * M_pad + q_row_base) * HEAD_DIM
-    lse_split_base = (bh_eff * split_k + split_id) * M_pad + q_row_base
+    COMPACT_PER_Q: gl.constexpr = (not IS_FALLBACK_M0) and IS_SPARSE_BLK4 and SPARSE_PER_QUERY
+    OUT_M_STEP: gl.constexpr = GQA if COMPACT_PER_Q else BLOCK_M
+    m_out_stride = M_pad if IS_FALLBACK_M0 else ((GQA * seq_q) if PACK_GQA else seq_q)
+    out_m_row = q_row_base if IS_FALLBACK_M0 else (m_block * OUT_M_STEP + lane16.to(gl.int64))
+    m_limit = (
+        GQA
+        if (IS_FALLBACK_M0 or COMPACT_PER_Q)
+        else (m_out_stride - m_block.to(gl.int32) * BLOCK_M)
+    )
+    m_ok = lane16 < m_limit
+
+    out_row_base = ((bh_eff * split_k + split_id) * m_out_stride + out_m_row) * HEAD_DIM
+    lse_split_base = (bh_eff * split_k + split_id) * m_out_stride + out_m_row
     _merge_store_4warp_kp(
         smem_addr, a00, a01, my_scale, out_rot_ptr, out_row_base,
-        warp_id, lane, half, 0, IS_FALLBACK_M0, GQA,
+        warp_id, lane, half, 0, m_ok,
     )  # fmt: skip
     _merge_store_4warp_kp(
         smem_addr, a10, a11, my_scale, out_rot_ptr, out_row_base,
-        warp_id, lane, half, 1, IS_FALLBACK_M0, GQA,
+        warp_id, lane, half, 1, m_ok,
     )  # fmt: skip
     _merge_store_4warp_kp(
         smem_addr, a20, a21, my_scale, out_rot_ptr, out_row_base,
-        warp_id, lane, half, 2, IS_FALLBACK_M0, GQA,
+        warp_id, lane, half, 2, m_ok,
     )  # fmt: skip
     _merge_store_4warp_kp(
         smem_addr, a30, a31, my_scale, out_rot_ptr, out_row_base,
-        warp_id, lane, half, 3, IS_FALLBACK_M0, GQA,
+        warp_id, lane, half, 3, m_ok,
     )  # fmt: skip
     if HEAD_DIM == 256:
         _merge_store_4warp_kp(
             smem_addr, a40, a41, my_scale, out_rot_ptr, out_row_base,
-            warp_id, lane, half, 4, IS_FALLBACK_M0, GQA,
+            warp_id, lane, half, 4, m_ok,
         )  # fmt: skip
         _merge_store_4warp_kp(
             smem_addr, a50, a51, my_scale, out_rot_ptr, out_row_base,
-            warp_id, lane, half, 5, IS_FALLBACK_M0, GQA,
+            warp_id, lane, half, 5, m_ok,
         )  # fmt: skip
         _merge_store_4warp_kp(
             smem_addr, a60, a61, my_scale, out_rot_ptr, out_row_base,
-            warp_id, lane, half, 6, IS_FALLBACK_M0, GQA,
+            warp_id, lane, half, 6, m_ok,
         )  # fmt: skip
         _merge_store_4warp_kp(
             smem_addr, a70, a71, my_scale, out_rot_ptr, out_row_base,
-            warp_id, lane, half, 7, IS_FALLBACK_M0, GQA,
+            warp_id, lane, half, 7, m_ok,
         )  # fmt: skip
-    lse_mask_m0 = (
-        ((warp_id == 0) & (half == 0) & (lane16 < GQA))
-        if IS_FALLBACK_M0
-        else ((warp_id == 0) & (half == 0))
-    )
+    lse_mask_m0 = (warp_id == 0) & (half == 0) & m_ok
     gl.store(lse_ptr + lse_split_base, lse_val, mask=lse_mask_m0)
 
 

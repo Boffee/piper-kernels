@@ -10,11 +10,15 @@ import torch
 import triton
 from _accelerators import rocm_fences_only_lds
 from triton.backends.compiler import GPUTarget
+from triton.compiler import ASTSource
 from triton.experimental.gluon._runtime import GluonASTSource
 
 from piper_kernels._triton import amd_compiler_workarounds
+from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.attention._piper import _compile
 from piper_kernels.attention._piper._amd import gluon as amd_gluon
+from piper_kernels.attention._trellis_kv import _amd as _trellis_amd
+from piper_kernels.attention._trellis_kv import triton as _trellis_triton
 
 pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="ROCm support is Linux-only")
 
@@ -175,11 +179,16 @@ def test_dense_amd_launch_attributes_unpin_warp_pipeline_loads():
     assert "sched_barrier mask(0x00000001)" not in unpinned.asm["amdgcn"]
 
 
-def _assert_zero_spills_amdgcn(compiled, *, check_sgpr_spills: bool = True) -> str:
+def _assert_zero_spills_amdgcn(
+    compiled,
+    *,
+    check_sgpr_spills: bool = True,
+    check_global_inv: bool = True,
+) -> str:
     assert compiled.asm["hsaco"]
     assert compiled.metadata.global_scratch_size == 0
     amdgcn = compiled.asm["amdgcn"]
-    if rocm_fences_only_lds():
+    if check_global_inv and rocm_fences_only_lds():
         assert "global_inv" not in amdgcn
     vgpr_spills = re.search(r"vgpr_spill[^:]*:\s*(\d+)", amdgcn)
     sgpr_spills = re.search(r"sgpr_spill[^:]*:\s*(\d+)", amdgcn)
@@ -257,3 +266,340 @@ def test_dense_amd_k1024_v1024_gfx1200_smoke() -> None:
     )
     assert "ds_swizzle_b32" in _assert_zero_spills_amdgcn(key_compiled, check_sgpr_spills=True)
     assert "global_store_b64" in _assert_zero_spills_amdgcn(value_compiled, check_sgpr_spills=True)
+
+
+_TRELLIS_M0_AMD_SIG: dict[str, str] = {
+    "q_int8_ptr": "*i8",
+    "q_scale_ptr": "*fp32",
+    "k_bs_ptr": "*u32",
+    "k_seed_ptr": "*u16",
+    "k_scale_ptr": "*fp32",
+    "v_bs_ptr": "*u32",
+    "v_seed_ptr": "*u16",
+    "v_scale_ptr": "*fp32",
+    "page_table_ptr": "*i32",
+    "num_pages_ptr": "*i32",
+    "blk_table_ptr": "*i32",
+    "num_blocks_ptr": "*i32",
+    "tail_len_ptr": "*i32",
+    "q_offsets_ptr": "*i32",
+    "union_mask_ptr": "*i32",
+    "union_cnt_ptr": "*i32",
+    "out_rot_ptr": "*fp32",
+    "lse_ptr": "*fp32",
+    "k_bs_s0": "i64",
+    "k_sd_s0": "i64",
+    "k_sc_s0": "i64",
+    "v_bs_s0": "i64",
+    "v_sd_s0": "i64",
+    "v_sc_s0": "i64",
+    "pt_sb": "i64",
+    "pt_sp": "i64",
+    "bt_s0": "i64",
+    "bt_s1": "i64",
+    "bt_sq": "i64",
+    "nb_sb": "i64",
+    "nb_sh": "i64",
+    "nb_sq": "i64",
+    "seq_q": "i32",
+    "M_pad": "i32",
+    "num_pool_pages": "i32",
+    "max_pages": "i32",
+    "max_blocks": "i32",
+    "tail_cap": "i32",
+    "window_left": "i64",
+    "window_right": "i64",
+    "q_offset_scalar": "i64",
+    "split_k": "i32",
+    "H_eff": "i32",
+    "n_union_groups": "i32",
+}
+_TRELLIS_M0_AMD_ATTRS = {(idx,): [["tt.divisibility", 16]] for idx in range(18)}
+
+
+def _compile_trellis_m0_amd(
+    architecture: str,
+    *,
+    head_dim: int,
+    k_bpw: int,
+    v_bpw: int,
+    sparse: bool,
+    per_query: bool,
+    windowed: bool,
+    is_fallback: bool = False,
+):
+    return triton.compile(
+        GluonASTSource(
+            _trellis_amd.decode_kernel._trellis_decode_m0_rdna4_kernel,
+            _TRELLIS_M0_AMD_SIG,
+            constexprs={
+                "GQA": 8,
+                "PACK_GQA": True,
+                "HAS_PAGE_TABLE": True,
+                "IS_SPARSE_BLK4": sparse,
+                "SPARSE_PER_HEAD": sparse,
+                "SPARSE_PER_QUERY": per_query,
+                "HAS_Q_OFFSETS": False,
+                "HAS_WIN_LEFT": windowed,
+                "HAS_WIN_RIGHT": windowed,
+                "HAS_TAIL_LEN": windowed,
+                "BLOCK_M": 16,
+                "HEAD_DIM": head_dim,
+                "PAGE_TOK": 64,
+                "K_BPW": k_bpw,
+                "V_BPW": v_bpw,
+                "L_BITS": 11,
+                "HAS_UNION_MASK": False,
+                "SPARSE_GROUP_Q": 8 if is_fallback else 1,
+                "IS_FALLBACK_M0": is_fallback,
+                "FALLBACK_M_PAD": 64 if is_fallback else 1,
+            },
+            attrs=_TRELLIS_M0_AMD_ATTRS,
+        ),
+        target=GPUTarget("hip", architecture, 32),
+        options={
+            "num_warps": 4,
+            "num_stages": 1,
+            **amd_compiler_workarounds.lds_only_fence_options(True),
+        },
+    )
+
+
+@pytest.mark.parametrize(
+    ("head_dim", "k_bpw", "v_bpw", "sparse", "per_query", "windowed", "is_fallback"),
+    [
+        pytest.param(128, 4, 4, False, False, False, False, id="m0_d128_k4_dense"),
+        pytest.param(128, 6, 6, False, False, True, False, id="m0_d128_k6_win"),
+        pytest.param(128, 4, 4, True, True, False, False, id="m0_d128_k4_sparse_pq"),
+        pytest.param(256, 4, 4, False, False, False, False, id="m0_d256_k4_dense"),
+        pytest.param(256, 6, 6, False, False, True, False, id="m0_d256_k6_win"),
+        pytest.param(256, 4, 4, True, True, True, False, id="m0_d256_k4_sparse_pq_win"),
+        pytest.param(256, 6, 6, True, True, True, True, id="m0_d256_k6_fallback_win"),
+    ],
+)
+def test_trellis_kv_amd_decode_m0_compile_zero_spills(
+    head_dim: int,
+    k_bpw: int,
+    v_bpw: int,
+    sparse: bool,
+    per_query: bool,
+    windowed: bool,
+    is_fallback: bool,
+) -> None:
+    compiled = _compile_trellis_m0_amd(
+        "gfx1201",
+        head_dim=head_dim,
+        k_bpw=k_bpw,
+        v_bpw=v_bpw,
+        sparse=sparse,
+        per_query=per_query,
+        windowed=windowed,
+        is_fallback=is_fallback,
+    )
+    _assert_zero_spills_amdgcn(compiled, check_sgpr_spills=True)
+
+
+@pytest.mark.parametrize("head_dim", [128, 256])
+def test_trellis_kv_amd_helper_kernels_zero_spills(head_dim: int) -> None:
+    target = GPUTarget("hip", "gfx1201", 32)
+    acc_target = AcceleratorTarget("hip", "gfx1201")
+
+    tail_sig = {
+        "q_ptr": "*bf16",
+        "tk_ptr": "*bf16",
+        "tv_ptr": "*bf16",
+        "tail_len_ptr": "*i32",
+        "tail_out_ptr": "*fp32",
+        "tail_lse_ptr": "*fp32",
+        "q_sb": "i64",
+        "q_sh": "i64",
+        "q_ss": "i64",
+        "tk_sb": "i64",
+        "tk_sh": "i64",
+        "tk_st": "i64",
+        "tv_sb": "i64",
+        "tv_sh": "i64",
+        "tv_st": "i64",
+        "seq_q": "i32",
+        "tail_cap": "i32",
+        "M_pad_tail": "i32",
+        "tail_split_k": "i32",
+        "H_eff": "i32",
+        "sm_scale": "fp32",
+        "tail_left": "i64",
+        "tail_right": "i64",
+    }
+    tail_attrs = {(idx,): [["tt.divisibility", 16]] for idx in range(6)}
+    seen_tail_cfgs: set[tuple[int, int, int, int]] = set()
+    for m_real in (8, 64, 256):
+        sched = _trellis_amd.policy.select_decode_schedule(
+            acc_target, head_dim=head_dim, m_real=m_real
+        )
+        cfg = (
+            sched.tail_block_m,
+            sched.tail_block_n,
+            sched.tail_num_warps,
+            sched.tail_num_stages,
+        )
+        if cfg in seen_tail_cfgs:
+            continue
+        seen_tail_cfgs.add(cfg)
+        compiled = triton.compile(
+            ASTSource(
+                _trellis_triton._live_tail_attn_kernel,
+                tail_sig,
+                constexprs={
+                    "GQA": 8,
+                    "PACK_GQA": True,
+                    "HAS_LEFT": True,
+                    "HAS_RIGHT": True,
+                    "BLOCK_M": sched.tail_block_m,
+                    "BLOCK_N": sched.tail_block_n,
+                    "D": head_dim,
+                },
+                attrs=tail_attrs,
+            ),
+            target=target,
+            options={"num_warps": sched.tail_num_warps, "num_stages": sched.tail_num_stages},
+        )
+        _assert_zero_spills_amdgcn(compiled, check_sgpr_spills=True, check_global_inv=False)
+
+    stage1_sig = {
+        "out_rot_ptr": "*fp32",
+        "lse_ptr": "*fp32",
+        "mid_out_ptr": "*fp32",
+        "mid_lse_ptr": "*fp32",
+        "Hq": "i32",
+        "Hkv": "i32",
+        "seq_q": "i32",
+        "M_pad": "i32",
+        "split_k": "i32",
+        "num_chunks": "i32",
+    }
+    stage1_attrs = {(idx,): [["tt.divisibility", 16]] for idx in range(4)}
+    compiled_s1 = triton.compile(
+        ASTSource(
+            _trellis_triton._split_kv_reduce_stage1_kernel,
+            stage1_sig,
+            constexprs={
+                "GQA": 8,
+                "PACK_GQA": True,
+                "D": head_dim,
+                "CHUNK_S": 32,
+                "FROZEN_PER_QUERY": False,
+                "M_PAD_PER_Q": 1,
+                "FROZEN_GROUP_Q": 1,
+            },
+            attrs=stage1_attrs,
+        ),
+        target=target,
+        options={"num_warps": 4},
+    )
+    _assert_zero_spills_amdgcn(compiled_s1, check_sgpr_spills=True, check_global_inv=False)
+
+    reduce_sig = {
+        "out_rot_ptr": "*fp32",
+        "lse_ptr": "*fp32",
+        "tail_out_ptr": "*fp32",
+        "tail_lse_ptr": "*fp32",
+        "sinks_ptr": "*fp32",
+        "final_out_ptr": "*bf16",
+        "final_lse_ptr": "*fp32",
+        "sinks_stride": "i64",
+        "Hq": "i32",
+        "Hkv": "i32",
+        "seq_q": "i32",
+        "M_pad": "i32",
+        "split_k": "i32",
+        "M_pad_tail": "i32",
+        "tail_split_k": "i32",
+    }
+    reduce_attrs = {(idx,): [["tt.divisibility", 16]] for idx in range(7)}
+    for frozen_per_query, m_pad_per_q, frozen_group_q, frozen_flat, block_s, nw in (
+        (False, 1, 1, False, 4, 1),
+        (False, 1, 1, True, 4, 1),
+        (False, 1, 1, False, 8, 2),
+        (False, 1, 1, True, 8, 2),
+        (False, 1, 1, False, 16, 4),
+        (False, 1, 1, False, 32, 8),
+        (True, 8, 1, False, 32, 8),
+        (True, 64, 8, False, 32, 8),
+    ):
+        compiled_r = triton.compile(
+            ASTSource(
+                _trellis_triton._split_kv_reduce_unrotate_kernel,
+                reduce_sig,
+                constexprs={
+                    "GQA": 8,
+                    "PACK_GQA": True,
+                    "D": head_dim,
+                    "HAS_FROZEN": True,
+                    "HAS_TAIL": True,
+                    "HAS_SINKS": True,
+                    "BLOCK_S": block_s,
+                    "FROZEN_PER_QUERY": frozen_per_query,
+                    "M_PAD_PER_Q": m_pad_per_q,
+                    "FROZEN_GROUP_Q": frozen_group_q,
+                    "FROZEN_FLAT": frozen_flat,
+                },
+                attrs=reduce_attrs,
+            ),
+            target=target,
+            options={"num_warps": nw},
+        )
+        _assert_zero_spills_amdgcn(compiled_r, check_sgpr_spills=True, check_global_inv=False)
+
+
+def test_trellis_kv_amd_gfx1200_smoke_compilation() -> None:
+    """Keep lightweight gfx1200 target smoke coverage for Trellis KV MODE 0 and reduce."""
+    compiled_m0 = _compile_trellis_m0_amd(
+        "gfx1200",
+        head_dim=256,
+        k_bpw=6,
+        v_bpw=6,
+        sparse=False,
+        per_query=False,
+        windowed=True,
+    )
+    _assert_zero_spills_amdgcn(compiled_m0, check_sgpr_spills=True)
+
+    reduce_sig = {
+        "out_rot_ptr": "*fp32",
+        "lse_ptr": "*fp32",
+        "tail_out_ptr": "*fp32",
+        "tail_lse_ptr": "*fp32",
+        "sinks_ptr": "*fp32",
+        "final_out_ptr": "*bf16",
+        "final_lse_ptr": "*fp32",
+        "sinks_stride": "i64",
+        "Hq": "i32",
+        "Hkv": "i32",
+        "seq_q": "i32",
+        "M_pad": "i32",
+        "split_k": "i32",
+        "M_pad_tail": "i32",
+        "tail_split_k": "i32",
+    }
+    compiled_red = triton.compile(
+        ASTSource(
+            _trellis_triton._split_kv_reduce_unrotate_kernel,
+            reduce_sig,
+            constexprs={
+                "GQA": 8,
+                "PACK_GQA": True,
+                "D": 256,
+                "HAS_FROZEN": True,
+                "HAS_TAIL": True,
+                "HAS_SINKS": True,
+                "BLOCK_S": 32,
+                "FROZEN_PER_QUERY": False,
+                "M_PAD_PER_Q": 1,
+                "FROZEN_GROUP_Q": 1,
+                "FROZEN_FLAT": False,
+            },
+            attrs={(idx,): [["tt.divisibility", 16]] for idx in range(7)},
+        ),
+        target=GPUTarget("hip", "gfx1200", 32),
+        options={"num_warps": 8},
+    )
+    _assert_zero_spills_amdgcn(compiled_red, check_sgpr_spills=True, check_global_inv=False)

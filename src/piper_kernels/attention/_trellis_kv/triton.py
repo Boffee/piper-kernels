@@ -552,7 +552,7 @@ def _split_kv_reduce_unrotate_kernel(
     HAS_FROZEN: tl.constexpr,
     HAS_TAIL: tl.constexpr,
     HAS_SINKS: tl.constexpr,
-    BLOCK_S: tl.constexpr = 1,
+    BLOCK_S: tl.constexpr = 4,
     FROZEN_PER_QUERY: tl.constexpr = False,
     M_PAD_PER_Q: tl.constexpr = 1,
     FROZEN_GROUP_Q: tl.constexpr = 1,
@@ -587,7 +587,7 @@ def _split_kv_reduce_unrotate_kernel(
         if split_k == 1:
             lse_f = tl.load(lse_ptr + bh_f * M_pad + m_f)
             acc_f_rot = tl.load(out_rot_ptr + (bh_f * M_pad + m_f) * D + d)
-        elif BLOCK_S > 1:
+        else:
             zero64 = tl.zeros((), dtype=tl.int64)
             acc_f_rot, lse_f = _reduce_lse_chunk(
                 out_rot_ptr, lse_ptr, bh_f, m_f, M_pad, split_k, zero64, d, BLOCK_S, D
@@ -597,26 +597,6 @@ def _split_kv_reduce_unrotate_kernel(
                     out_rot_ptr, lse_ptr, bh_f, m_f, M_pad, split_k, zero64 + s_base, d, BLOCK_S, D
                 )
                 acc_f_rot, lse_f = _merge_lse_pair(acc_f_rot, lse_f, acc_c, lse_c)
-        else:
-            max_lse_f = -float("inf")
-            for s in range(split_k):
-                lse_s = tl.load(lse_ptr + (bh_f * split_k + s) * M_pad + m_f)
-                max_lse_f = tl.maximum(max_lse_f, lse_s)
-            has_f = max_lse_f > -float("inf")
-            safe_mf = tl.where(has_f, max_lse_f, 0.0)
-            acc_f_rot = tl.zeros((D,), dtype=tl.float32)
-            den_f = 0.0
-            for s in range(split_k):
-                lse_s = tl.load(lse_ptr + (bh_f * split_k + s) * M_pad + m_f)
-                w = tl.where(lse_s > -float("inf"), tl.math.exp2(lse_s - safe_mf), 0.0)
-                den_f += w
-                o_s = tl.load(out_rot_ptr + ((bh_f * split_k + s) * M_pad + m_f) * D + d)
-                acc_f_rot += o_s * w
-            inv_f = tl.where(den_f > 0.0, 1.0 / tl.maximum(den_f, 1e-30), 0.0)
-            acc_f_rot = acc_f_rot * inv_f
-            lse_f = tl.where(
-                den_f > 0.0, max_lse_f + tl.math.log2(tl.maximum(den_f, 1e-30)), -float("inf")
-            )
         signs_v = _signed_hadamard_signs(d, D)
         acc_f = tl.reshape(_wht_inreg_rows(tl.reshape(acc_f_rot, (1, D)), 1, D), (D,)) * signs_v
 

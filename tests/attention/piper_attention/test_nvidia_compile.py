@@ -730,6 +730,8 @@ def test_trellis_kv_nvidia_helper_kernels_zero_spills(architecture: int, head_di
     }
     reduce_attrs = {(idx,): [["tt.divisibility", 16]] for idx in range(7)}
     for frozen_per_query, m_pad_per_q, frozen_group_q, frozen_flat, block_s, nw in (
+        (False, 1, 1, False, 4, 1),
+        (False, 1, 1, True, 4, 1),
         (False, 1, 1, False, 32, 4),
         (False, 1, 1, True, 8, 2),
         (False, 1, 1, True, 16, 4),
