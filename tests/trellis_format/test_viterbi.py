@@ -225,3 +225,68 @@ def test_persistent_forward_scope() -> None:
     assert gluon._supports_properties((8, 0), 163 * 1024)
     assert not gluon._supports_properties((7, 5), 163 * 1024)
     assert not gluon._supports_properties((8, 6), gluon.SHARED_NEED - 1)
+
+
+@pytest.mark.gpu
+@_nvidia
+@pytest.mark.parametrize("step_bits", [4, 5, 6, 7, 8, 9, 10, 11, 12])
+def test_viterbi_schedule_tiers_match_oracle_bit_exact(step_bits: int) -> None:
+    """Small (P=1), medium (P=2), and standard (P=4 / k=6 P=2) schedules match the oracle."""
+    gluon = _gluon()
+    if not gluon.supports_device(torch.device("cuda")):
+        pytest.skip("this GPU or Triton release does not run the Trellis v4 persistent forward")
+    gen = torch.Generator(device="cuda").manual_seed(400 + step_bits)
+    base_n = 63
+    length = 3
+    w_base = (
+        torch.randn(base_n, length, 2, generator=gen, device="cuda") * 2.5 * gluon.FP16_SCALE
+    ).to(torch.float16)
+    # Cover every valid m_b in 1..63 to exercise sparse + multi-CTA bucket scatter.
+    mb_base = torch.arange(1, base_n + 1, device="cuda", dtype=torch.uint8)
+    ov_base = torch.randint(0, 1 << (18 - step_bits), (base_n,), generator=gen, device="cuda")
+
+    expected = _pytorch_viterbi_v2_fp16(18, step_bits, w_base, mb_base, ov_base, cost_only=False)
+    # Exercise real _select_schedule tiers: P=1 (63 rows), P=2 (441 rows), P=4 / >1024 hist (1134).
+    for reps in (1, 7, 18):
+        w_rep = w_base.repeat(reps, 1, 1).contiguous()
+        mb_rep = mb_base.repeat(reps).contiguous()
+        ov_rep = ov_base.repeat(reps).contiguous()
+        got = gluon.run_viterbi(18, step_bits, w_rep, mb_rep, ov_rep, cost_only=False)
+        assert torch.equal(got, expected.repeat(reps, 1))
+
+
+@pytest.mark.gpu
+@_nvidia
+@pytest.mark.parametrize("step_bits", [5, 7, 10], ids=["k5_l2", "k7_smem", "k10_smem"])
+def test_viterbi_multibatch_and_large_hist_match_single_batch(step_bits: int) -> None:
+    """Exercise multi-CTA histogram (N>1024) and multi-batch (c0>0) direct row traceback."""
+    gluon = _gluon()
+    if not gluon.supports_device(torch.device("cuda")):
+        pytest.skip("this GPU or Triton release does not run the Trellis v4 persistent forward")
+    gen = torch.Generator(device="cuda").manual_seed(700 + step_bits)
+    n_rows = 1100
+    length = 12
+    w_norm_h = (
+        torch.randn(n_rows, length, 2, generator=gen, device="cuda") * 2.0 * gluon.FP16_SCALE
+    ).to(torch.float16)
+    scale_codes = torch.randint(1, 64, (n_rows,), generator=gen, device="cuda", dtype=torch.uint8)
+    overlap = torch.randint(0, 1 << (18 - step_bits), (n_rows,), generator=gen, device="cuda")
+
+    threads, pairs, use_l2 = gluon._select_schedule(
+        18, step_bits, n_rows, gluon._num_sms(w_norm_h.device.index or 0)
+    )
+    for ov in (None, overlap):
+        ref_single = gluon.run_viterbi(18, step_bits, w_norm_h, scale_codes, ov)
+        got_multi = gluon._run_walk(
+            w_norm_h,
+            scale_codes,
+            ov,
+            18,
+            step_bits,
+            threads,
+            pairs,
+            use_l2,
+            0,
+            max_backpointer_bytes=1 << 16,
+        )
+        assert torch.equal(got_multi, ref_single)

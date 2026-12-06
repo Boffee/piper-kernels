@@ -18,7 +18,6 @@ from ._layout import (
 )
 
 _INT32_MAX = (1 << 31) - 1
-_MAX_SCATTER_WORDS = 4 * 1024 * 1024  # 32 MiB int64 scatter index buffer cap.
 
 
 def _require_encoder_device(device: torch.device) -> None:
@@ -80,6 +79,35 @@ def _encode_uniform_rows(
     return bits_3d.reshape(-1), block_scales, scale
 
 
+def _pack_rate_chunks(
+    flat_widths: torch.Tensor,
+    unique_widths: list[int],
+    chunk_rows: int,
+) -> list[list[tuple[int, torch.Tensor]]]:
+    """Pack whole rate buckets into chunks of at most ``chunk_rows`` (first-fit decreasing)."""
+    rate_slices: list[tuple[int, torch.Tensor]] = []
+    for width in unique_widths:
+        row_idx = torch.nonzero(flat_widths == width, as_tuple=False).reshape(-1)
+        for s in range(0, int(row_idx.numel()), chunk_rows):
+            rate_slices.append((width, row_idx[s : s + chunk_rows]))
+    rate_slices.sort(key=lambda item: -int(item[1].numel()))
+    chunks: list[list[tuple[int, torch.Tensor]]] = []
+    chunk_sizes: list[int] = []
+    for item in rate_slices:
+        sz = int(item[1].numel())
+        for ci, cur_sz in enumerate(chunk_sizes):
+            if cur_sz + sz <= chunk_rows:
+                chunks[ci].append(item)
+                chunk_sizes[ci] += sz
+                break
+        else:
+            chunks.append([item])
+            chunk_sizes.append(sz)
+    for chunk in chunks:
+        chunk.sort(key=lambda item: item[0])
+    return chunks
+
+
 def _encode_variable_rows(
     flat_source: torch.Tensor,
     widths_2d_cpu: torch.Tensor,
@@ -107,38 +135,60 @@ def _encode_variable_rows(
     slot_offsets_cpu = torch.zeros((num_slots,), dtype=torch.int64)
     if num_slots > 1:
         torch.cumsum(slot_bytes[:-1], dim=0, out=slot_offsets_cpu[1:])
-    row_word_starts = (slot_offsets_cpu[:, None] + row_offsets_i64[:, :-1] * blocks).reshape(
-        -1
-    ) // 4
+    row_byte_starts_gpu = (
+        (slot_offsets_cpu[:, None] + row_offsets_i64[:, :-1] * blocks).reshape(-1).to(device=device)
+    )
 
     bitstreams = torch.empty((int(slot_bytes.sum().item()),), dtype=torch.uint8, device=device)
-    bitstreams_i32 = bitstreams.view(torch.int32)
     block_scales = torch.empty((total_rows, blocks), dtype=torch.uint8, device=device)
     scale = torch.empty((total_rows, 1), dtype=torch.float32, device=device)
 
+    from ._encoder import encode_variable_matrix  # noqa: PLC0415 - keep encoder kernels lazy
+
     flat_widths = widths_2d_cpu.reshape(-1)
-    for width in unique_widths:
-        layout = TrellisLayout.from_storage(block_size, width)
-        bucket_rows = torch.nonzero(flat_widths == width, as_tuple=False).reshape(-1)
-        words_per_row = (blocks * width) // 4
-        word_offsets = torch.arange(words_per_row, dtype=torch.int64, device=device)
-        bucket_chunk = min(chunk_rows, max(1, _MAX_SCATTER_WORDS // words_per_row))
-        for start in range(0, bucket_rows.numel(), bucket_chunk):
-            idx_cpu = bucket_rows[start : start + bucket_chunk]
-            idx_gpu = idx_cpu.to(device=device)
-            chunk_bits, chunk_bscales, chunk_scale = _encode_chunk(
-                flat_source.index_select(0, idx_gpu),
-                layout,
-                group_size=group_size,
-                feedback=feedback,
+    chunk_specs = (
+        [(None, flat_widths, unique_widths)]
+        if total_rows <= chunk_rows
+        else [
+            (
+                idx := torch.cat([item[1] for item in chunk]),
+                flat_widths.index_select(0, idx),
+                sorted({item[0] for item in chunk}),
             )
-            block_scales.index_copy_(0, idx_gpu, chunk_bscales)
-            scale.index_copy_(0, idx_gpu, chunk_scale)
-            dst_idx = (
-                row_word_starts.index_select(0, idx_cpu).to(device=device)[:, None]
-                + word_offsets[None, :]
-            ).reshape(-1)
-            bitstreams_i32.scatter_(0, dst_idx, chunk_bits.reshape(-1).view(torch.int32))
+            for chunk in _pack_rate_chunks(flat_widths, unique_widths, chunk_rows)
+        ]
+    )
+    for chunk_idx_cpu, chunk_widths, chunk_unique in chunk_specs:
+        if chunk_idx_cpu is None:
+            chunk_idx_gpu = None
+            src_chunk = flat_source
+            starts_chunk = row_byte_starts_gpu
+            bscales_chunk = block_scales
+            scale_chunk = scale
+        else:
+            chunk_idx_gpu = chunk_idx_cpu.to(device=device)
+            src_chunk = flat_source.index_select(0, chunk_idx_gpu)
+            starts_chunk = row_byte_starts_gpu.index_select(0, chunk_idx_gpu)
+            chunk_n = int(chunk_idx_cpu.numel())
+            bscales_chunk = torch.empty((chunk_n, blocks), dtype=torch.uint8, device=device)
+            scale_chunk = torch.empty((chunk_n, 1), dtype=torch.float32, device=device)
+        rotated = rotate_groups(src_chunk.float(), group_size)
+        if not bool(torch.isfinite(rotated).all()):
+            raise ValueError("trellis encoding requires a finite weight")
+        encode_variable_matrix(
+            rotated,
+            chunk_widths,
+            chunk_unique,
+            block_size=block_size,
+            row_byte_starts_gpu=starts_chunk,
+            bitstreams_out=bitstreams,
+            block_scales_out=bscales_chunk,
+            scale_out=scale_chunk,
+            feedback=feedback,
+        )
+        if chunk_idx_gpu is not None:
+            block_scales.index_copy_(0, chunk_idx_gpu, bscales_chunk)
+            scale.index_copy_(0, chunk_idx_gpu, scale_chunk)
 
     return (
         bitstreams,

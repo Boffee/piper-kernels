@@ -144,6 +144,7 @@ _NVIDIA_SM80_TARGETS = [GPUTarget("cuda", architecture, 32) for architecture in 
 @pytest.mark.parametrize("target", _NVIDIA_SM80_TARGETS, ids=lambda target: f"cuda-{target.arch}")
 def test_encoder_triton_kernels_compile(target: GPUTarget) -> None:
     from piper_kernels.weights.trellis import _encoder  # noqa: PLC0415
+    from piper_kernels.weights.trellis._nvidia import gluon_forward  # noqa: PLC0415
 
     sources = [
         (
@@ -154,7 +155,8 @@ def test_encoder_triton_kernels_compile(target: GPUTarget) -> None:
                     "out_scale_ptr": "*fp32",
                     "out_cap_amax_ptr": "*fp32",
                     "num_blocks": "i32",
-                    "c_q": "fp32",
+                    "blocks_per_row": "i32",
+                    "c_q_ptr": "*fp32",
                 },
                 constexprs={"block_size": 256},
             ),
@@ -170,7 +172,7 @@ def test_encoder_triton_kernels_compile(target: GPUTarget) -> None:
                     "out_err_ptr": "*fp32",
                     "num_blocks": "i32",
                     "blocks_per_row": "i32",
-                    "c_q": "fp32",
+                    "c_q_ptr": "*fp32",
                 },
                 constexprs={"block_size": 256, "num_mults": 29},
             ),
@@ -183,13 +185,91 @@ def test_encoder_triton_kernels_compile(target: GPUTarget) -> None:
                     "w_ptr": "*fp32",
                     "states_ptr": "*i64",
                     "p2_ptr": "*fp32",
-                    "window_codes_ptr": "*u8",
-                    "out_idx_ptr": "*i32",
+                    "base_codes_ptr": "*u8",
+                    "out_codes_ptr": "*u8",
+                    "w_orig_ptr": "*fp32",
+                    "delta_out_ptr": "*fp32",
                     "num_blocks": "i32",
+                    "w_orig_row_stride": "i64",
                 },
-                constexprs={"num_steps": 128, "num_cands": 17},
+                constexprs={"num_steps": 128, "radius": 8, "write_delta": True},
             ),
             {"num_warps": 4, "enable_fp_fusion": False},
+        ),
+        (
+            ASTSource(
+                _encoder._pack_states_kernel,
+                {
+                    "states_ptr": "*i64",
+                    "dst_ptr": "*u8",
+                    "dst_row_byte_starts_ptr": "*i64",
+                    "num_blocks": "i32",
+                    "block_byte_offset": "i64",
+                    "blocks_per_row": "i32",
+                },
+                constexprs={
+                    "num_steps": 128,
+                    "step_bits": 9,
+                    "code_bytes": 144,
+                    "block_bytes_pow2": 256,
+                },
+            ),
+            {"num_warps": 4},
+        ),
+        (
+            ASTSource(
+                gluon_forward._bucket_hist_kernel,
+                {"scale_codes_ptr": "*u8", "counts_ptr": "*i32", "n": "i32"},
+                constexprs={"block": 1024},
+            ),
+            {"num_warps": 4},
+        ),
+        (
+            ASTSource(
+                gluon_forward._bucket_plan_kernel,
+                {
+                    "counts_ptr": "*i32",
+                    "bin_slot_base_ptr": "*i32",
+                    "bin_cursor_ptr": "*i32",
+                    "active_ctas_ptr": "*i32",
+                },
+                constexprs={"rows_per_cta": 24},
+            ),
+            {"num_warps": 2},
+        ),
+        (
+            ASTSource(
+                gluon_forward._bucket_scatter_kernel,
+                {
+                    "scale_codes_ptr": "*u8",
+                    "counts_ptr": "*i32",
+                    "bin_slot_base_ptr": "*i32",
+                    "bin_cursor_ptr": "*i32",
+                    "slot_to_row_ptr": "*i32",
+                    "row_to_slot_ptr": "*i32",
+                    "mb_cta_ptr": "*i32",
+                    "n": "i32",
+                },
+                constexprs={"rows_per_cta": 24, "block": 256},
+            ),
+            {"num_warps": 4},
+        ),
+        (
+            ASTSource(
+                gluon_forward._pack_w_pairs_kernel,
+                {
+                    "w_u32_ptr": "*u32",
+                    "slot_to_row_ptr": "*i32",
+                    "active_ctas_ptr": "*i32",
+                    "w0_packed_ptr": "*u32",
+                    "w1_packed_ptr": "*u32",
+                    "batch_pairs": "i32",
+                    "length": "i32",
+                    "slot_offset": "i32",
+                },
+                constexprs={"pairs_per_cta": 12, "block_p": 128},
+            ),
+            {"num_warps": 4},
         ),
     ]
     for source, options in sources:
