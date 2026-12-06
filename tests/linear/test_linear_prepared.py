@@ -24,6 +24,7 @@ from torch.nn import functional as F  # noqa: N812
 from torch.utils._python_dispatch import TorchDispatchMode
 
 from piper_kernels import rms_norm
+from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.ops import (
     NormGateType,
     PreparedInput,
@@ -2521,6 +2522,7 @@ def test_fused_norm_rotate_quantize_kernel_compiles_zero_spills(
         "reciprocal_scale": gpu_target.backend == "hip",
         "all_row_contiguous": not has_rms_norm,
         "gate_broadcast_width": gate_broadcast_width,
+        "use_amd_wave32": False,
     }
     source = ASTSource(int8_triton.rms_norm_rotate_quantize_rows_kernel, sig, constexprs=constexprs)
     if gpu_target.backend == "hip":
@@ -2605,6 +2607,7 @@ def test_fused_norm_rotate_quantize_dynamic_matches_eager_codegen(
         "reciprocal_scale": gpu_target.backend == "hip",
         "all_row_contiguous": True,
         "gate_broadcast_width": 1,
+        "use_amd_wave32": False,
     }
     # Inductor dynamic=True marks pointer alignment only, omitting divisibility on SymInt widths.
     dynamic_attrs = {(i,): [["tt.divisibility", 16]] for i in (0, 1, 2, 3, 4, 5, 6, 7, 14)}
@@ -3527,3 +3530,63 @@ def test_linear_projections_grouped_sub_group_size_trellis_two_launches_gpu() ->
             "trellis_dp4a_w8a8_gemv_kernel",
         ]
         torch.testing.assert_close(fused_out, ref_out, rtol=5e-2, atol=5e-2)
+
+
+@pytest.mark.gpu
+@_int8_gpu
+def test_rdna4_wave32_prepare_input_parity_and_cliff_dodge_gpu() -> None:
+    """Verify RDNA4 wave32 ConvRot parity across group sizes, dtypes, M=256, and HIP Graph."""
+    target = AcceleratorTarget.from_device(torch.device("cuda", 0))
+    if not target.is_hip_architecture("gfx1200", "gfx1201"):
+        pytest.skip("requires AMD RDNA4 (gfx1200/gfx1201) GPU")
+
+    device = torch.device("cuda", 0)
+    torch.manual_seed(2026)
+
+    with torch.inference_mode():
+        for width, gs, dtype, rows in (
+            (512, 16, torch.bfloat16, 9),
+            (768, 64, torch.float16, 4),
+            (2048, 256, torch.bfloat16, 256),
+            (4096, 256, torch.float32, 2),
+        ):
+            w = ConvRotInt8Tensor.from_hp(
+                torch.randn(64, width, device=device, dtype=dtype) * 0.05, group_size=gs
+            )
+            x = torch.randn(rows, width, device=device, dtype=dtype) * 0.5
+            x[0].zero_()
+            prep, launches = _record_triton_launches(lambda x=x, w=w: prepare_input(x, w))
+            assert launches == ["rotate_quantize_rows_kernel"], (width, launches)
+            ref = _reference_fused_int8_prepared(x.float(), logical_dtype=dtype, group_size=gs)
+            assert int((prep.data.int() - ref.data.int()).abs().max().item()) <= 1
+            assert prep.scale is not None
+            assert ref.scale is not None
+            torch.testing.assert_close(prep.scale, ref.scale, rtol=1e-4, atol=1e-5)
+
+        w2k = ConvRotInt8Tensor.from_hp(
+            torch.randn(64, 2048, device=device, dtype=torch.bfloat16) * 0.05, group_size=256
+        )
+        nw = torch.randn(2048, device=device, dtype=torch.bfloat16)
+        gx = torch.randn(1, 2048, device=device, dtype=torch.bfloat16) * 0.5
+        gr_res = torch.randn_like(gx)
+        _, fused_launches = _record_triton_launches(
+            lambda: prepare_input(gx, w2k, residual=gr_res.clone(), norm_weight=nw)
+        )
+        assert fused_launches == ["rms_norm_rotate_quantize_rows_kernel"], fused_launches
+        torch.cuda.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            gp = prepare_input(gx, w2k, residual=gr_res, norm_weight=nw)
+        nx = torch.randn_like(gx)
+        nr = torch.randn_like(gr_res)
+        nr_ref = nr.clone()
+        gx.copy_(nx)
+        gr_res.copy_(nr)
+        graph.replay()
+        torch.cuda.synchronize()
+        ep = prepare_input(nx, w2k, residual=nr_ref, norm_weight=nw)
+        assert torch.equal(gr_res, nr_ref)
+        assert torch.equal(gp.data, ep.data)
+        assert gp.scale is not None
+        assert ep.scale is not None
+        torch.testing.assert_close(gp.scale, ep.scale, rtol=0.0, atol=0.0)

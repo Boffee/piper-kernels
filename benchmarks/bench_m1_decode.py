@@ -12,7 +12,7 @@ import torch
 from triton import knobs as triton_knobs
 
 from piper_kernels.ops import MoERouterScoring, moe_ffn, moe_router, prepare_input
-from piper_kernels.weights import ConvRotTrellisTensor
+from piper_kernels.weights import ConvRotInt8Tensor, ConvRotTrellisTensor
 
 _MIB = 1024 * 1024
 
@@ -522,11 +522,162 @@ def _bench_moe_trellis(
         del w_up, w_dn, fns, id_sets
 
 
+@dataclass(frozen=True, slots=True)
+class _PrepareInputCase:
+    label: str
+    rows: int
+    width: int
+    group_size: int = 256
+    has_residual: bool = False
+    has_norm: bool = False
+    has_norm_out: bool = False
+    group_dim: int | None = None
+    gate_type: str | None = None
+
+
+_PREPARE_INPUT_CASES: tuple[_PrepareInputCase, ...] = (
+    _PrepareInputCase("plain K=512 M=9 (MoE down)", 9, 512),
+    _PrepareInputCase("plain K=2048 M=1", 1, 2048),
+    _PrepareInputCase("plain K=4096 M=1", 1, 4096),
+    _PrepareInputCase(
+        "res+norm+nout K=2048 M=1 (Qwen4 80x/tok)",
+        1,
+        2048,
+        has_residual=True,
+        has_norm=True,
+        has_norm_out=True,
+    ),
+    _PrepareInputCase(
+        "norm+nout K=2048 M=1",
+        1,
+        2048,
+        has_norm=True,
+        has_norm_out=True,
+    ),
+    _PrepareInputCase(
+        "res+norm+nout K=4096 M=1",
+        1,
+        4096,
+        has_residual=True,
+        has_norm=True,
+        has_norm_out=True,
+    ),
+    _PrepareInputCase(
+        "grp32x128 norm+silu K=4096 M=1 (GDN)",
+        1,
+        4096,
+        has_norm=True,
+        group_dim=128,
+        gate_type="silu",
+    ),
+    _PrepareInputCase(
+        "input_gate sig K=4096 M=1 (attn out)",
+        1,
+        4096,
+        gate_type="sigmoid",
+    ),
+)
+
+
+def _bench_prepare_input(
+    device: torch.device,
+    *,
+    cudagraph: bool,
+    cold: bool,
+    cache_mult: float,
+    iters: int,
+) -> None:
+    llc_bytes = _last_level_cache_bytes(device)
+    target_pool_bytes = int(llc_bytes * cache_mult) if cold else 0
+    mode = f"{'cudagraph' if cudagraph else 'eager'}, {'cold' if cold else 'warm'}"
+    print(
+        f"\n=== prepare_input decode ({mode}, LLC={llc_bytes // _MIB} MiB, "
+        f"target_pool={target_pool_bytes // _MIB} MiB, {torch.cuda.get_device_name(device)}) ==="
+    )
+    print(
+        f"{'Workload':44s} {'Pool':>4s} {'Bytes/call':>10s} "
+        f"{'us':>8s} {'GB/s':>8s}  {'Launched kernels'}"
+    )
+
+    for case in _PREPARE_INPUT_CASES:
+        w = ConvRotInt8Tensor.from_quantized(
+            torch.zeros(64, case.width, device=device, dtype=torch.int8),
+            torch.ones(64, device=device, dtype=torch.float32),
+            group_size=case.group_size,
+            logical_dtype=torch.bfloat16,
+        )
+        elem_bytes = 2
+        bytes_per_call = (
+            case.rows * case.width * elem_bytes  # x read
+            + case.rows * case.width  # q_out write
+            + case.rows * 4  # scale write
+            + (2 * case.rows * case.width * elem_bytes if case.has_residual else 0)
+            + (case.width * elem_bytes if case.has_norm else 0)
+            + (case.rows * case.width * elem_bytes if case.has_norm_out else 0)
+            + (case.rows * case.width * elem_bytes if case.gate_type is not None else 0)
+        )
+        pool_len = (
+            32 if not cold else max(32, min(256, target_pool_bytes // max(bytes_per_call, 1)))
+        )
+        x_shape = (
+            (case.rows, case.width // case.group_dim, case.group_dim)
+            if case.group_dim is not None
+            else (case.rows, case.width)
+        )
+        nw_shape = (
+            (case.width // case.group_dim, case.group_dim)
+            if case.group_dim is not None
+            else (case.width,)
+        )
+
+        fns: list[Callable[[], object]] = []
+        for _ in range(pool_len):
+            x = torch.randn(x_shape, device=device, dtype=torch.bfloat16) * 0.25
+            res = torch.randn_like(x) if case.has_residual else None
+            nw = (
+                torch.ones(nw_shape, device=device, dtype=torch.bfloat16) if case.has_norm else None
+            )
+            gate = torch.randn_like(x) if case.gate_type is not None else None
+            nout = torch.empty_like(x) if case.has_norm_out else None
+            kw: dict[str, Any] = {}
+            if res is not None:
+                kw["residual"] = res
+            if nw is not None:
+                kw["norm_weight"] = nw
+                kw["norm_eps"] = 1e-6
+            if gate is not None:
+                if case.has_norm:
+                    kw["norm_gate"] = gate
+                    kw["norm_gate_type"] = case.gate_type
+                else:
+                    kw["input_gate"] = gate
+                    kw["input_gate_type"] = case.gate_type
+            if nout is not None:
+                kw["norm_out"] = nout
+            fns.append(lambda x=x, w=w, kw=kw: prepare_input(x, w, **kw))
+
+        with torch.inference_mode():
+            fns[0]()
+            torch.cuda.synchronize()
+            with _capture_triton_launches() as launched:
+                fns[0]()
+                torch.cuda.synchronize()
+            _stabilize_gpu_clocks(device)
+            us = _bench_pool_us(fns, warmup=4, iters=iters, cudagraph=cudagraph)
+
+        bw_gbs = bytes_per_call / (us * 1e-6) / 1e9
+        kernel_summary = f"{len(launched)}x [{', '.join(launched)}]"
+        print(
+            f"{case.label:44s} {pool_len:4d} {bytes_per_call / 1024:8.1f}KB "
+            f"{us:8.2f} {bw_gbs:8.1f}  {kernel_summary}"
+        )
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--op",
-        choices=("all", "moe_router", "moe_trellis"),
+        choices=("all", "moe_router", "moe_trellis", "prepare_input"),
         default="all",
         help="operator subset to benchmark",
     )
@@ -556,6 +707,14 @@ def main(argv: list[str] | None = None) -> int:
         )
     if args.op in ("all", "moe_trellis"):
         _bench_moe_trellis(
+            device,
+            cudagraph=args.cudagraph,
+            cold=not args.warm,
+            cache_mult=args.cache_mult,
+            iters=args.iters,
+        )
+    if args.op in ("all", "prepare_input"):
+        _bench_prepare_input(
             device,
             cudagraph=args.cudagraph,
             cold=not args.warm,

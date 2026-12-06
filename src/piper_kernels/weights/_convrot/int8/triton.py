@@ -21,6 +21,7 @@ from piper_kernels._triton._collectives import (
     _launch_kernel,
     _tile_offs,
 )
+from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_options
 from piper_kernels._triton.runtime import device_context
 from piper_kernels._triton.targets import GFX120X_ARCHITECTURES, AcceleratorTarget
 from piper_kernels.weights._convrot import triton as convrot_backend
@@ -122,6 +123,7 @@ def _load_and_store_static_chunk(
     up_bias=0.0,
     is_clamped: tl.constexpr = False,
     has_affine: tl.constexpr = False,
+    use_amd_wave32: tl.constexpr = False,
 ):
     chunk_offsets = tl.arange(0, chunk_size)
     values = convrot_backend.load_activated_rotated_chunk(
@@ -143,6 +145,7 @@ def _load_and_store_static_chunk(
         up_bias,
         is_clamped,
         has_affine,
+        use_amd_wave32,
     )
     _store_quantized_chunk(
         q_ptr,
@@ -156,7 +159,7 @@ def _load_and_store_static_chunk(
     )
 
 
-@triton.jit(do_not_specialize=["gate_bound", "up_bound", "gate_alpha", "up_bias"])
+@triton.jit(do_not_specialize=["gate_bound", "up_bound", "gate_alpha", "up_bias", "rows"])
 def rotate_quantize_rows_kernel(
     x_ptr,
     q_ptr,
@@ -178,6 +181,8 @@ def rotate_quantize_rows_kernel(
     up_bias=0.0,
     is_clamped: tl.constexpr = False,
     has_affine: tl.constexpr = False,
+    rows=None,
+    use_amd_wave32: tl.constexpr = False,
 ):
     """Rotate and quantize a row held as one, two, or three group-aligned chunks.
 
@@ -188,10 +193,14 @@ def rotate_quantize_rows_kernel(
     scale instead of every rotated value.
     """
     row = tl.program_id(0)
+    if rows is not None:  # noqa: SIM102 - keep constexpr guard outer so None emits zero branch
+        if row >= rows:
+            return
+    aligned_width = tl.cast((tl.cast(row_width, tl.uint32) // group_size) * group_size, tl.int32)
     row_i64 = row.to(tl.int64)
-    input_row_width = row_width * (2 if activation_fn == "swiglu" else 1)
+    input_row_width = aligned_width * (2 if activation_fn == "swiglu" else 1)
     input_row_offset = row_i64 * input_row_width
-    output_row_offset = row_i64 * row_width
+    output_row_offset = row_i64 * aligned_width
 
     if static_scale_ptr is not None:
         scale = tl.load(static_scale_ptr)
@@ -200,7 +209,7 @@ def rotate_quantize_rows_kernel(
             q_ptr,
             input_row_offset,
             output_row_offset,
-            row_width,
+            aligned_width,
             scale,
         )
         _load_and_store_static_chunk(
@@ -218,6 +227,7 @@ def rotate_quantize_rows_kernel(
             up_bias,
             is_clamped,
             has_affine,
+            use_amd_wave32,
         )
         if block1 > 0:
             _load_and_store_static_chunk(
@@ -235,6 +245,7 @@ def rotate_quantize_rows_kernel(
                 up_bias,
                 is_clamped,
                 has_affine,
+                use_amd_wave32,
             )
         if block2 > 0:
             _load_and_store_static_chunk(
@@ -252,12 +263,13 @@ def rotate_quantize_rows_kernel(
                 up_bias,
                 is_clamped,
                 has_affine,
+                use_amd_wave32,
             )
         tl.store(scale_ptr + row_i64, scale)
         return
 
     load_norm: tl.constexpr = tl.constexpr(1.0) if fold_norm_into_scale else inverse_sqrt_group
-    load_head = (x_ptr, input_row_offset, row_width)
+    load_head = (x_ptr, input_row_offset, aligned_width)
     offsets0 = tl.arange(0, block0)
     values0 = convrot_backend.load_activated_rotated_chunk(
         *load_head,
@@ -276,6 +288,7 @@ def rotate_quantize_rows_kernel(
         up_bias,
         is_clamped,
         has_affine,
+        use_amd_wave32,
     )
     row_max = tl.max(tl.abs(values0).to(tl.float32), axis=0)
     if block1 > 0:
@@ -297,6 +310,7 @@ def rotate_quantize_rows_kernel(
             up_bias,
             is_clamped,
             has_affine,
+            use_amd_wave32,
         )
         row_max = tl.maximum(row_max, tl.max(tl.abs(values1).to(tl.float32), axis=0))
     if block2 > 0:
@@ -318,6 +332,7 @@ def rotate_quantize_rows_kernel(
             up_bias,
             is_clamped,
             has_affine,
+            use_amd_wave32,
         )
         row_max = tl.maximum(row_max, tl.max(tl.abs(values2).to(tl.float32), axis=0))
 
@@ -333,7 +348,7 @@ def rotate_quantize_rows_kernel(
         scale = tl.maximum(int8_scale_from_max(row_max, accelerator_backend == "hip"), 1e-30)
         quantize_scale = scale
 
-    store_head = (q_ptr, output_row_offset, row_width)
+    store_head = (q_ptr, output_row_offset, aligned_width)
     _store_quantized_chunk(*store_head, 0, offsets0, values0, quantize_scale, accelerator_backend)
     if block1 > 0:
         _store_quantized_chunk(
@@ -426,20 +441,22 @@ def rotate_quantize_split_k_kernel(
     up_bias=0.0,
     is_clamped: tl.constexpr = False,
     has_affine: tl.constexpr = False,
+    use_amd_wave32: tl.constexpr = False,
 ):
     """Rotate one wide-K tile in parallel; quantize directly if static, else emit tile amax."""
     row = tl.program_id(0).to(tl.int64)
     tile = tl.program_id(1)
     if row >= rows or tile >= num_tiles:
         return
-    width_i64 = row_width.to(tl.int64)
+    aligned_width = tl.cast((tl.cast(row_width, tl.uint32) // group_size) * group_size, tl.int32)
+    width_i64 = aligned_width.to(tl.int64)
     input_row_offset = row * (width_i64 * (2 if activation_fn == "swiglu" else 1))
     chunk_start = tile * block_k
     chunk_offsets = tl.arange(0, block_k)
     values = convrot_backend.load_activated_rotated_chunk(
         x_ptr,
         input_row_offset,
-        row_width,
+        aligned_width,
         chunk_start,
         chunk_offsets,
         block_k,
@@ -455,9 +472,10 @@ def rotate_quantize_split_k_kernel(
         up_bias=up_bias,
         is_clamped=is_clamped,
         has_affine=has_affine,
+        use_amd_wave32=use_amd_wave32,
     )
     offsets = chunk_start + chunk_offsets
-    valid = offsets < row_width
+    valid = offsets < aligned_width
     out_offset = row * width_i64 + offsets.to(tl.int64)
     if has_static_scale:
         scale = tl.load(static_scale_ptr)
@@ -534,22 +552,24 @@ def rotate_quantize_streaming_rows_kernel(
     up_bias=0.0,
     is_clamped: tl.constexpr = False,
     has_affine: tl.constexpr = False,
+    use_amd_wave32: tl.constexpr = False,
 ):
     """Stream wide rows across K-tiles twice per CTA without intermediate FP32 storage."""
     row = tl.program_id(0).to(tl.int64)
     if row >= rows:
         return
-    width_i64 = row_width.to(tl.int64)
+    aligned_width = tl.cast((tl.cast(row_width, tl.uint32) // group_size) * group_size, tl.int32)
+    width_i64 = aligned_width.to(tl.int64)
     input_row_offset = row * (width_i64 * (2 if activation_fn == "swiglu" else 1))
     out_row_offset = row * width_i64
     chunk_offsets = tl.arange(0, block_k)
 
     row_amax = tl.full((), 0.0, dtype=tl.float32)
-    for chunk_start in range(0, row_width, block_k):
+    for chunk_start in range(0, aligned_width, block_k):
         values = convrot_backend.load_activated_rotated_chunk(
             x_ptr,
             input_row_offset,
-            row_width,
+            aligned_width,
             chunk_start,
             chunk_offsets,
             block_k,
@@ -565,6 +585,7 @@ def rotate_quantize_streaming_rows_kernel(
             up_bias=up_bias,
             is_clamped=is_clamped,
             has_affine=has_affine,
+            use_amd_wave32=use_amd_wave32,
         )
         row_amax = tl.maximum(row_amax, tl.max(tl.abs(values), axis=0))
 
@@ -575,11 +596,11 @@ def rotate_quantize_streaming_rows_kernel(
     )
     tl.store(scale_out_ptr + row, row_scale)
 
-    for chunk_start in range(0, row_width, block_k):
+    for chunk_start in range(0, aligned_width, block_k):
         values = convrot_backend.load_activated_rotated_chunk(
             x_ptr,
             input_row_offset,
-            row_width,
+            aligned_width,
             chunk_start,
             chunk_offsets,
             block_k,
@@ -595,9 +616,10 @@ def rotate_quantize_streaming_rows_kernel(
             up_bias=up_bias,
             is_clamped=is_clamped,
             has_affine=has_affine,
+            use_amd_wave32=use_amd_wave32,
         )
         offsets = chunk_start + chunk_offsets
-        valid = offsets < row_width
+        valid = offsets < aligned_width
         quantized = _quantize_int8(values, row_scale, accelerator_backend)
         tl.store(q_out_ptr + out_row_offset + offsets.to(tl.int64), quantized, mask=valid)
 
@@ -631,6 +653,10 @@ def split_rotate_quantize_input(
     num_tiles = triton.cdiv(k, _SPLIT_K_BLOCK_K)
     has_static = input_scale is not None
     act_kwargs = act.swiglu_kernel_kwargs()
+    split_wave32 = convrot_backend.supports_rdna4_wave32_rotation(
+        resolved, _SPLIT_K_BLOCK_K, group_size
+    )
+    split_opts = lds_only_fence_options(True) if split_wave32 else {}
     with device_context(input.device):
         if has_static:
             rotate_quantize_split_k_kernel[(m, num_tiles)](
@@ -650,11 +676,17 @@ def split_rotate_quantize_input(
                 up_first=act.up_first,
                 has_static_scale=True,
                 **act_kwargs,
+                use_amd_wave32=split_wave32,
                 num_warps=_SPLIT_K_NUM_WARPS,
+                **split_opts,
             )
             return
 
         if m >= streaming_min_rows:
+            stream_wave32 = convrot_backend.supports_rdna4_wave32_rotation(
+                resolved, _STREAMING_K_BLOCK_K, group_size
+            )
+            stream_opts = lds_only_fence_options(True) if stream_wave32 else {}
             rotate_quantize_streaming_rows_kernel[(m,)](
                 input,
                 input_qdata,
@@ -667,7 +699,9 @@ def split_rotate_quantize_input(
                 accelerator_backend=resolved.backend,
                 up_first=act.up_first,
                 **act_kwargs,
+                use_amd_wave32=stream_wave32,
                 num_warps=_STREAMING_K_NUM_WARPS,
+                **stream_opts,
             )
             return
 
@@ -696,7 +730,9 @@ def split_rotate_quantize_input(
                 up_first=act.up_first,
                 has_static_scale=False,
                 **act_kwargs,
+                use_amd_wave32=split_wave32,
                 num_warps=_SPLIT_K_NUM_WARPS,
+                **split_opts,
             )
             quantize_split_k_rows_kernel[(n_rows, num_tiles)](
                 rot_buf,
@@ -828,6 +864,7 @@ def _norm_rotate_quantize_tile(
     accelerator_backend: tl.constexpr,
     reciprocal_scale: tl.constexpr,
     gate_broadcast_width: tl.constexpr = 1,
+    use_amd_wave32: tl.constexpr = False,
 ):
     """Apply optional residual add, RMSNorm, optional gate, ConvRot, and INT8 quantize."""
     if has_residual:
@@ -864,7 +901,9 @@ def _norm_rotate_quantize_tile(
             )
     else:
         vals = tl.where(mask, vals, 0.0)
-    rotated = rotate_hadamard_groups(vals, block_k, group_size, normalize=True)
+    rotated = rotate_hadamard_groups(
+        vals, block_k, group_size, normalize=True, use_amd_wave32=use_amd_wave32
+    )
     if has_static_scale:
         scale = tl.load(static_scale_ptr)
     else:
@@ -909,6 +948,7 @@ def _rms_norm_rotate_quantize_two_pass(
     accelerator_backend: tl.constexpr,
     reciprocal_scale: tl.constexpr,
     gate_broadcast_width: tl.constexpr = 1,
+    use_amd_wave32: tl.constexpr = False,
 ):
     # Linearity of Hadamard rotation lets Pass 1 measure the unnormalized rotated row maximum
     # alongside sum_sq, then scale by inv_rms once before Pass 2 quantizes.
@@ -945,7 +985,9 @@ def _rms_norm_rotate_quantize_two_pass(
                 if (has_rms_norm or has_norm_gate)
                 else tl.where(mask, vals, 0.0)
             )
-            rot = rotate_hadamard_groups(y_vals, block_k, group_size, normalize=True)
+            rot = rotate_hadamard_groups(
+                y_vals, block_k, group_size, normalize=True, use_amd_wave32=use_amd_wave32
+            )
             row_amax = tl.maximum(row_amax, tl.max(tl.abs(rot), axis=0))
 
     inv_rms = (
@@ -991,7 +1033,9 @@ def _rms_norm_rotate_quantize_two_pass(
                 )
         else:
             vals = tl.where(mask, vals, 0.0)
-        rot = rotate_hadamard_groups(vals, block_k, group_size, normalize=True)
+        rot = rotate_hadamard_groups(
+            vals, block_k, group_size, normalize=True, use_amd_wave32=use_amd_wave32
+        )
         quantized = _quantize_int8(rot, scale, accelerator_backend)
         tl.store(q_ptr + out_row_off + offs_i64, quantized, mask=mask)
 
@@ -1031,6 +1075,7 @@ def _grouped_in_row_single_pass(
     block_k: tl.constexpr,
     accelerator_backend: tl.constexpr,
     reciprocal_scale: tl.constexpr,
+    use_amd_wave32: tl.constexpr = False,
 ):
     """Single-pass grouped RMSNorm + ConvRot + INT8 for rows with ``block_g * block_k <= 8192``."""
     offs_g = tl.arange(0, block_g)[:, None]
@@ -1070,7 +1115,9 @@ def _grouped_in_row_single_pass(
     # or group_dim divides group_size with block_k == group_dim and (num_groups * group_dim)
     # divisible by group_size, so Hadamard groups never straddle valid/masked boundaries.
     flat = tl.reshape(vals, (block_g * block_k,))
-    rot_flat = rotate_hadamard_groups(flat, block_g * block_k, group_size, normalize=True)
+    rot_flat = rotate_hadamard_groups(
+        flat, block_g * block_k, group_size, normalize=True, use_amd_wave32=use_amd_wave32
+    )
     rotated = tl.reshape(rot_flat, (block_g, block_k))
     if has_static_scale:
         scale = tl.load(static_scale_ptr)
@@ -1122,6 +1169,7 @@ def rms_norm_rotate_quantize_rows_kernel(
     reciprocal_scale: tl.constexpr = False,
     all_row_contiguous: tl.constexpr = False,
     gate_broadcast_width: tl.constexpr = 1,
+    use_amd_wave32: tl.constexpr = False,
 ):
     """Fuse optional in-place residual add, RMSNorm, input gate, ConvRot, and INT8 quantize."""
     row = tl.program_id(0).to(tl.int64)
@@ -1190,6 +1238,7 @@ def rms_norm_rotate_quantize_rows_kernel(
             block_k=block_k,
             accelerator_backend=accelerator_backend,
             reciprocal_scale=reciprocal_scale,
+            use_amd_wave32=use_amd_wave32,
         )
     else:
         w_group_off = (
@@ -1234,6 +1283,7 @@ def rms_norm_rotate_quantize_rows_kernel(
                 accelerator_backend=accelerator_backend,
                 reciprocal_scale=reciprocal_scale,
                 gate_broadcast_width=gate_broadcast_width,
+                use_amd_wave32=use_amd_wave32,
             )
         else:
             _rms_norm_rotate_quantize_two_pass(
@@ -1269,6 +1319,7 @@ def rms_norm_rotate_quantize_rows_kernel(
                 accelerator_backend=accelerator_backend,
                 reciprocal_scale=reciprocal_scale,
                 gate_broadcast_width=gate_broadcast_width,
+                use_amd_wave32=use_amd_wave32,
             )
 
 
@@ -1634,8 +1685,20 @@ def rms_norm_rotate_quantize_input(
         gate_broadcast_width=gate_broadcast_width,
     )
 
+    tile_elems = block_g * block_k if grouped_in_row else block_k
+    use_amd_wave32 = convrot_backend.supports_rdna4_wave32_rotation(
+        resolved, tile_elems, group_size
+    )
+    if use_amd_wave32:
+        num_warps = convrot_backend.rdna4_wave32_num_warps(tile_elems)
+        grid_x: int | torch.SymInt = convrot_backend.rdna4_wave32_grid_x(rows, num_warps)
+        compiler_options = lds_only_fence_options(True)
+    else:
+        grid_x = rows
+        compiler_options = {}
+
     with device_context(input_2d.device):
-        rms_norm_rotate_quantize_rows_kernel[(rows,)](
+        rms_norm_rotate_quantize_rows_kernel[(grid_x,)](
             input_2d,
             res_arg,
             w_arg,
@@ -1674,7 +1737,9 @@ def rms_norm_rotate_quantize_input(
             reciprocal_scale=resolved.is_amd_hip,
             all_row_contiguous=all_row_contiguous,
             gate_broadcast_width=gate_broadcast_width,
+            use_amd_wave32=use_amd_wave32,
             num_warps=num_warps,
+            **compiler_options,
         )
     return q_out, scale_out
 
