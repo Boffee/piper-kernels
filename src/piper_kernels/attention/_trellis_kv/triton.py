@@ -13,9 +13,9 @@ import triton
 import triton.language as tl
 
 from ._pool import (
+    TRELLIS_KV_CODE_HASH_MULTIPLIER,
     TRELLIS_KV_CODE_OFFSET,
     TRELLIS_KV_INV_CODE_SCALE,
-    TRELLIS_KV_LCG_M1,
     TRELLIS_KV_MB_FIXED,
     TRELLIS_KV_STATE_BITS,
 )
@@ -35,7 +35,7 @@ def get_v1_l11_codebook_h2(device: torch.device) -> torch.Tensor:
     """Build and cache the 2048-entry Fix8+Rnd half2 codebook table (8 KB) on ``device``."""
     with torch.inference_mode(False), torch.no_grad():
         st = torch.arange(1 << TRELLIS_KV_STATE_BITS, dtype=torch.int64, device="cpu")
-        h0 = (st * TRELLIS_KV_LCG_M1) & 0xFFFFFFFF
+        h0 = (st * TRELLIS_KV_CODE_HASH_MULTIPLIER) & 0xFFFFFFFF
         bsum = (h0 & 0xFF) + ((h0 >> 8) & 0xFF) + ((h0 >> 16) & 0xFF) + ((h0 >> 24) & 0xFF)
         q_int = ((bsum - TRELLIS_KV_CODE_OFFSET) * TRELLIS_KV_MB_FIXED + 128) >> 8
         q_f = q_int.to(torch.float32) * (TRELLIS_KV_INV_CODE_SCALE * TRELLIS_KV_CSCALE)

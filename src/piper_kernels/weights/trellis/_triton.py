@@ -28,16 +28,16 @@ from ._layout import (
     BLOCK_SCALE_MASK,
     BLOCK_SCALE_ROUND,
     BLOCK_SCALE_SHIFT,
-    LCG_MULTIPLIER,
-    LCG_MULTIPLIER_2,
+    HASH_MULTIPLIER_0,
+    HASH_MULTIPLIER_1,
     STATE_MASK,
 )
-from ._nvidia.isa import dp4a_lcg_numerator_i32, packed32_dp4a_2states_4w_int8
+from ._nvidia.isa import dp4a_signed_byte_sum_i32, packed32_dp4a_2states_4w_int8
 
 _BLOCKS_PER_PROGRAM = 4
 _DEFAULT_DECODE_WARPS = 2
-_LCG_MULTIPLIER = tl.constexpr(LCG_MULTIPLIER)
-_LCG_MULTIPLIER_2 = tl.constexpr(LCG_MULTIPLIER_2)
+_HASH_MULTIPLIER_0 = tl.constexpr(HASH_MULTIPLIER_0)
+_HASH_MULTIPLIER_1 = tl.constexpr(HASH_MULTIPLIER_1)
 _STATE_MASK = tl.constexpr(STATE_MASK)
 _BLOCK_SCALE_MASK = tl.constexpr(BLOCK_SCALE_MASK)
 _BLOCK_SCALE_ROUND = tl.constexpr(BLOCK_SCALE_ROUND)
@@ -45,15 +45,15 @@ _BLOCK_SCALE_SHIFT = tl.constexpr(BLOCK_SCALE_SHIFT)
 
 
 @triton.jit
-def _decode_lcg_numerator_pair_i32(
+def _decode_code_numerator_pair_i32(
     states,
     use_dp4a: tl.constexpr,
 ):
-    """Compute parallel 24-bit LCG signed-byte-sum numerators ``(n0, n1)`` from 18-bit states."""
-    h0 = states * _LCG_MULTIPLIER
-    h1 = states * _LCG_MULTIPLIER_2
+    """Compute parallel 24-bit multiplicative-hash signed-byte numerators ``(n0, n1)``."""
+    h0 = states * _HASH_MULTIPLIER_0
+    h1 = states * _HASH_MULTIPLIER_1
     if use_dp4a:
-        return dp4a_lcg_numerator_i32(h0), dp4a_lcg_numerator_i32(h1)
+        return dp4a_signed_byte_sum_i32(h0), dp4a_signed_byte_sum_i32(h1)
     sign_flip = tl.full((), 0x80808080, tl.uint32)
     h0_s = h0.to(tl.uint32) ^ sign_flip
     h1_s = h1.to(tl.uint32) ^ sign_flip
@@ -115,8 +115,8 @@ def _decode_4w_packed_u32(
     win = (bits64 >> rel0.to(tl.uint64)).to(tl.uint32)
     st0 = win & _STATE_MASK
     st1 = (win >> d1.to(tl.uint32)) & _STATE_MASK
-    n0, n1 = _decode_lcg_numerator_pair_i32(st0, use_dp4a=False)
-    n2, n3 = _decode_lcg_numerator_pair_i32(st1, use_dp4a=False)
+    n0, n1 = _decode_code_numerator_pair_i32(st0, use_dp4a=False)
+    n2, n3 = _decode_code_numerator_pair_i32(st1, use_dp4a=False)
     q0 = ((n0 * mb + _BLOCK_SCALE_ROUND) >> _BLOCK_SCALE_SHIFT).to(tl.uint32) & 0xFF
     q1 = ((n1 * mb + _BLOCK_SCALE_ROUND) >> _BLOCK_SCALE_SHIFT).to(tl.uint32) & 0xFF
     q2 = ((n2 * mb + _BLOCK_SCALE_ROUND) >> _BLOCK_SCALE_SHIFT).to(tl.uint32) & 0xFF

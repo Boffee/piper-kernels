@@ -15,7 +15,11 @@ from triton.experimental.gluon import language as gl
 from piper_kernels._triton.runtime import device_context, device_sm_count
 from piper_kernels._triton.targets import AcceleratorTarget
 
-from .._pool import TRELLIS_KV_INV_CODE_SCALE, TRELLIS_KV_LCG_M1, TRELLIS_KV_STATE_BITS
+from .._pool import (
+    TRELLIS_KV_CODE_HASH_MULTIPLIER,
+    TRELLIS_KV_INV_CODE_SCALE,
+    TRELLIS_KV_STATE_BITS,
+)
 from ..driver import EncoderPlan
 from .isa import (
     dp4a_fix8_rnd,
@@ -36,7 +40,7 @@ from .isa import (
 from .policy import TrellisKVEncoderSchedule, select_encoder_schedule
 
 _ID_SHARED = gl.constexpr(gl.SwizzledSharedLayout(1, 1, 1, [0]))
-_LCG_M1 = gl.constexpr(TRELLIS_KV_LCG_M1)
+_CODE_HASH_MUL = gl.constexpr(TRELLIS_KV_CODE_HASH_MULTIPLIER)
 
 
 @gluon.jit
@@ -375,7 +379,9 @@ def _v1_viterbi_encode_paged_nvidia_kernel(
                 a = ((bp_w >> sub_shift8) & 0xFF).to(gl.int32)
 
             st = (a << M) | j
-            q_val = (dp4a_fix8_rnd(st.to(gl.uint32) * _LCG_M1) >> 8).to(gl.float32) * INV_SCALE
+            q_val = (dp4a_fix8_rnd(st.to(gl.uint32) * _CODE_HASH_MUL) >> 8).to(
+                gl.float32
+            ) * INV_SCALE
             x_val = gl.load(x_rot_t_ptr + x_grp_base + elem * 64, mask=active, other=0.0).to(
                 gl.float32
             )

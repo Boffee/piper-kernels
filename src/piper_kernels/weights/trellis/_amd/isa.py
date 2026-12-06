@@ -14,8 +14,8 @@ from triton.experimental.gluon import language as gl
 from .._layout import (
     BLOCK_SCALE_MASK,
     BLOCK_SCALE_ROUND,
-    LCG_MULTIPLIER,
-    LCG_MULTIPLIER_2,
+    HASH_MULTIPLIER_0,
+    HASH_MULTIPLIER_1,
     STATE_BITS,
     VECTOR_DIM,
 )
@@ -23,13 +23,13 @@ from .._layout import (
 if (
     VECTOR_DIM != 2
     or STATE_BITS != 18
-    or LCG_MULTIPLIER != 0x009E3779
-    or LCG_MULTIPLIER_2 != 0x00DA9423
+    or HASH_MULTIPLIER_0 != 0x009E3779
+    or HASH_MULTIPLIER_1 != 0x00DA9423
     or BLOCK_SCALE_MASK != 63
     or BLOCK_SCALE_ROUND != 128
 ):
     raise AssertionError(
-        "AMD RDNA4 Trellis v4 ISA hardcodes V=2, L=18, A=0x009E3779, A2=0x00DA9423, "
+        "AMD RDNA4 Trellis v4 ISA hardcodes V=2, L=18, M0=0x009E3779, M1=0x00DA9423, "
         "scale_mask=63, round=128"
     )
 

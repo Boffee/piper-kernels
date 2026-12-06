@@ -16,8 +16,8 @@ from triton.experimental.gluon import language as gl
 from .._layout import (
     BLOCK_SCALE_MASK,
     BLOCK_SCALE_ROUND,
-    LCG_MULTIPLIER,
-    LCG_MULTIPLIER_2,
+    HASH_MULTIPLIER_0,
+    HASH_MULTIPLIER_1,
     STATE_BITS,
     VECTOR_DIM,
 )
@@ -25,22 +25,22 @@ from .._layout import (
 if (
     VECTOR_DIM != 2
     or STATE_BITS != 18
-    or LCG_MULTIPLIER != 0x009E3779
-    or LCG_MULTIPLIER_2 != 0x00DA9423
+    or HASH_MULTIPLIER_0 != 0x009E3779
+    or HASH_MULTIPLIER_1 != 0x00DA9423
     or BLOCK_SCALE_MASK != 63
     or BLOCK_SCALE_ROUND != 128
 ):
     raise AssertionError(
-        "NVIDIA PTX Trellis v4 ISA hardcodes V=2, L=18, A=0x009E3779, A2=0x00DA9423, "
+        "NVIDIA PTX Trellis v4 ISA hardcodes V=2, L=18, M0=0x009E3779, M1=0x00DA9423, "
         f"scale_mask=63, round=128; got V={VECTOR_DIM}, L={STATE_BITS}, "
-        f"A={LCG_MULTIPLIER:#x}, A2={LCG_MULTIPLIER_2:#x}"
+        f"M0={HASH_MULTIPLIER_0:#x}, M1={HASH_MULTIPLIER_1:#x}"
     )
 
 _SCALE_MASK_GL = gl.constexpr(BLOCK_SCALE_MASK)
 
 
 @triton.jit
-def dp4a_lcg_numerator_i32(x: tl.tensor) -> tl.tensor:
+def dp4a_signed_byte_sum_i32(x: tl.tensor) -> tl.tensor:
     """Sum the four signed int8 bytes of ``x`` via NVIDIA ``dp4a.s32.s32``."""
     return tl.inline_asm_elementwise(
         asm="dp4a.s32.s32 $0, 0x01010101, $1, 0;",
@@ -299,7 +299,7 @@ def ptx_dp4a_s32(a_u32, b_u32, c_i32):
 
 
 __all__ = [
-    "dp4a_lcg_numerator_i32",
+    "dp4a_signed_byte_sum_i32",
     "gluon_decode_row_bounds",
     "gluon_load_bs_word",
     "gluon_pack_subtile_meta_v2_shfl",

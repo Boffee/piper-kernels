@@ -53,16 +53,16 @@ BLOCK_ALIGN_BYTES = 4
 BLOCK_OVERHEAD_BITS = BLOCK_SCALE_BITS + 8 * WRAP_GUARD_BYTES
 """Total non-code metadata overhead bits per block (one uint8 scale byte = 8 bits)."""
 
-LCG_MULTIPLIER = 0x009E3779
-LCG_MULTIPLIER_2 = 0x00DA9423
-"""Parallel 24-bit zero-increment 1MAD code:
+HASH_MULTIPLIER_0 = 0x009E3779
+HASH_MULTIPLIER_1 = 0x00DA9423
+"""Parallel 24-bit multiplicative hash constants:
 ``h0 = (0x009E3779 · state) mod 2^32``,
 ``h1 = (0x00DA9423 · state) mod 2^32``.
 Each code numerator is the sum of ``h``'s four signed int8 bytes, in ``[-512, 508]``.
 """
 
 CODE_DIVISOR = 147.800537109375
-"""QTIP's 1MAD normalizer, exact in FP32: the unit-variance code value is ``numerator / 147.8``."""
+"""4-byte-sum standard deviation (``sqrt(21845)``), exact in FP32 (``numerator / 147.8``)."""
 
 CODE_RECIPROCAL = float.fromhex("0x1.bb688ep-8")
 """FP32 value nearest ``1 / CODE_DIVISOR``, exact in FP32."""
@@ -212,8 +212,8 @@ __all__ = [
     "BLOCK_SCALE_SHIFT",
     "CODE_DIVISOR",
     "CODE_RECIPROCAL",
-    "LCG_MULTIPLIER",
-    "LCG_MULTIPLIER_2",
+    "HASH_MULTIPLIER_0",
+    "HASH_MULTIPLIER_1",
     "MAX_BITS_PER_WEIGHT",
     "MAX_BLOCK_SIZE",
     "MAX_STEP_BITS",

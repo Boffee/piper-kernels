@@ -10,20 +10,20 @@ from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
 from .._pool import (
+    TRELLIS_KV_CODE_HASH_MULTIPLIER,
     TRELLIS_KV_CODE_OFFSET,
-    TRELLIS_KV_LCG_M1,
     TRELLIS_KV_MB_FIXED,
     TRELLIS_KV_STATE_BITS,
 )
 
 if (
     TRELLIS_KV_STATE_BITS != 11
-    or TRELLIS_KV_LCG_M1 != 0x009E3779
+    or TRELLIS_KV_CODE_HASH_MULTIPLIER != 0x009E3779
     or TRELLIS_KV_CODE_OFFSET != 510
     or TRELLIS_KV_MB_FIXED != 63
 ):
     raise AssertionError(
-        "NVIDIA PTX Trellis KV ISA hardcodes L=11, A=0x009E3779, offset=510, m_b=63"
+        "NVIDIA PTX Trellis KV ISA hardcodes L=11, M=0x009E3779, offset=510, m_b=63"
     )
 
 # Fused Fix8+Rnd dp4a constants: dp4a.s32.u32(0x3f3f3f3f, h0, -32002) == (bsum - 510) * 63 + 128.
