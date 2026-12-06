@@ -21,6 +21,7 @@ from .kernels.hc_prepare import (
     hc_up_mix_m1_kernel,
     hc_up_mix_packed_tc_kernel,
 )
+from .policy import select_hc_prepare_m1_schedule, select_hc_prepare_tc_schedule
 
 _HC_MIX_SMALL_ROWS_MAX = 16
 _MHC_RMS_PROJ_MAX_STREAMS = 6
@@ -641,4 +642,6 @@ __all__ = [
     "mhc_prepare_triton",
     "mhc_rms_proj_kernel",
     "mhc_sinkhorn_kernel",
+    "select_hc_prepare_m1_schedule",
+    "select_hc_prepare_tc_schedule",
 ]
