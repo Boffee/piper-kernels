@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 import torch
-from _accelerators import rdna4_available, sm80_plus_available
+from _accelerators import mock_cuda_target, rdna4_available, sm80_plus_available
 from torch._subclasses.fake_tensor import FakeTensorMode
 from triton import knobs as triton_knobs
 
@@ -1110,3 +1110,208 @@ def test_gpu_int64_out_of_range_ids_do_not_wrap_into_int32() -> None:
     assert int(gpu_cache.item_to_slot[1].item()) == -1
     assert int(gpu_cache.item_to_slot[3].item()) >= 0
     _assert_caches_equal(gpu_cache, ref_cache)
+
+
+@pytest.mark.gpu
+@_GPU
+def test_gpu_empty_rejects_unsupported_gpu_before_mutating_shared_directory(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SlotCache.empty must reject unsupported GPUs before mutating caller-owned mappings."""
+    dev = torch.device("cuda:0")
+    h = torch.zeros((4, 16), dtype=torch.uint8, pin_memory=True)
+    d = torch.zeros((4, 16), dtype=torch.uint8, device=dev)
+    shared = torch.tensor([99, -1, -1, -1], dtype=torch.int32, device=dev)
+    before = shared.clone()
+    mock_cuda_target(monkeypatch, capability=(7, 5))
+
+    with pytest.raises(ValueError, match="unsupported accelerator"):
+        SlotCache.empty(
+            slabs=(TieredSlab(host=h, device=d),),
+            num_items=4,
+            num_resident=2,
+            num_scratch=2,
+            mode="exclusive",
+            item_to_slot=shared,
+            initial_resident_items=[1],
+            initial_host_items=[0, 2, 3],
+        )
+    assert torch.equal(shared, before)
+
+
+@pytest.mark.gpu
+@_GPU
+def test_gpu_indexed_arena_overlap_rejected_and_shared_indexed_arenas_allowed() -> None:
+    """1-D indexed arenas must not alias directory storage, but two indexed slabs may share."""
+    dev = torch.device("cuda:0")
+    raw = torch.zeros((256,), dtype=torch.uint8, device=dev)
+    h_arena = torch.zeros((256,), dtype=torch.uint8, pin_memory=True)
+    h_off = torch.tensor([0, 32, 64, 96], dtype=torch.int64, device=dev)
+    d_off = torch.tensor([0, 32], dtype=torch.int64, device=dev)
+    slab = TieredSlab(
+        host=h_arena, device=raw, host_offsets=h_off, device_offsets=d_off, slot_bytes=16
+    )
+
+    specs = slot_cache_storage_specs(num_items=4, num_resident=2, num_scratch=0, mode="inclusive")
+    tensors = {
+        name: torch.zeros(shape, dtype=dtype, device=dev)
+        for name, (shape, dtype) in specs.tensors.items()
+    }
+    tensors["item_to_slot"] = raw[128:144].view(torch.int32)
+    with pytest.raises(ValueError, match="must not alias"):
+        SlotCache.from_tensors(
+            slabs=(slab,),
+            tensors=tensors,
+            num_items=4,
+            num_resident=2,
+            num_scratch=0,
+            mode="inclusive",
+        )
+    # Direct custom-op call must reject indexed-arena aliasing too.
+    with pytest.raises(ValueError, match="must not alias"):
+        torch.ops.piper_kernels.cache_ewma_fetch_(
+            torch.tensor([0], dtype=torch.int32, device=dev),
+            [h_arena],
+            [raw],
+            [h_off],
+            [d_off],
+            [16],
+            tensors["item_to_slot"],
+            tensors["item_to_host"],
+            tensors["slot_to_item"],
+            tensors["scratch_items"],
+            tensors["ewma"],
+            tensors["hit_count"],
+            tensors["step"],
+            0,
+            True,
+            1,
+            0.95,
+            1.0,
+            False,
+        )
+
+    # Two indexed 1-D slabs sharing the same backing arena with disjoint offsets remain valid.
+    h_off2 = torch.tensor([128, 160, 192, 224], dtype=torch.int64, device=dev)
+    d_off2 = torch.tensor([64, 96], dtype=torch.int64, device=dev)
+    slab2 = TieredSlab(
+        host=h_arena, device=raw, host_offsets=h_off2, device_offsets=d_off2, slot_bytes=16
+    )
+    cache = SlotCache.empty(
+        slabs=(slab, slab2),
+        num_items=4,
+        num_resident=2,
+        num_scratch=0,
+        mode="exclusive",
+        initial_resident_items=[0, 1],
+        initial_host_items=[2, 3],
+    )
+    out = cache_fetch_(torch.tensor([2], dtype=torch.int32, device=dev), cache, promote=True)
+    assert int(out[0].item()) >= 0
+
+
+def test_slot_base_bounded_to_signed_int32_on_meta() -> None:
+    """slot_base + num_resident + num_scratch - 1 must fit in signed int32."""
+    int32_max = (1 << 31) - 1
+    h = torch.empty((4, 16), dtype=torch.uint8, device="meta")
+    d = torch.empty((2, 16), dtype=torch.uint8, device="meta")
+    slab = TieredSlab(host=h, device=d)
+    specs = slot_cache_storage_specs(num_items=4, num_resident=2, num_scratch=0, mode="exclusive")
+    tensors = {
+        name: torch.empty(shape, dtype=dtype, device="meta")
+        for name, (shape, dtype) in specs.tensors.items()
+    }
+    # Max valid slot_base = INT32_MAX - 1 (slots INT32_MAX-1 and INT32_MAX).
+    ok = SlotCache.from_tensors(
+        slabs=(slab,),
+        tensors=tensors,
+        num_items=4,
+        num_resident=2,
+        num_scratch=0,
+        mode="exclusive",
+        slot_base=int32_max - 1,
+    )
+    assert ok.slot_base == int32_max - 1
+
+    # Overflowing int32 by 1 must fail in both from_tensors and custom_op.
+    with pytest.raises(ValueError, match="signed int32"):
+        SlotCache.from_tensors(
+            slabs=(slab,),
+            tensors=tensors,
+            num_items=4,
+            num_resident=2,
+            num_scratch=0,
+            mode="exclusive",
+            slot_base=int32_max,
+        )
+    with pytest.raises(ValueError, match="signed int32"):
+        torch.ops.piper_kernels.cache_ewma_fetch_(
+            torch.empty((1,), dtype=torch.int32, device="meta"),
+            [h],
+            [d],
+            [None],
+            [None],
+            [16],
+            tensors["item_to_slot"],
+            tensors["item_to_host"],
+            tensors["slot_to_item"],
+            tensors["scratch_items"],
+            tensors["ewma"],
+            tensors["hit_count"],
+            tensors["step"],
+            int32_max,
+            True,
+            1,
+            0.95,
+            1.0,
+            True,
+        )
+
+
+@pytest.mark.gpu
+@_GPU
+def test_gpu_initial_int64_tensor_ids_validate_before_narrowing() -> None:
+    """int64 initial ID tensors must not wrap mod 2**32 before bounds checking."""
+    dev = torch.device("cuda:0")
+    h = torch.zeros((4, 16), dtype=torch.uint8, pin_memory=True)
+    d = torch.zeros((4, 16), dtype=torch.uint8, device=dev)
+    shared = torch.full((4,), -1, dtype=torch.int32, device=dev)
+    before = shared.clone()
+
+    with pytest.raises(ValueError, match="out of"):
+        SlotCache.empty(
+            slabs=(TieredSlab(host=h, device=d),),
+            num_items=4,
+            num_resident=2,
+            num_scratch=2,
+            mode="exclusive",
+            item_to_slot=shared,
+            initial_resident_items=torch.tensor([1 << 32], dtype=torch.int64),
+        )
+    assert torch.equal(shared, before)
+
+    with pytest.raises(ValueError, match="out of"):
+        SlotCache.empty(
+            slabs=(TieredSlab(host=h, device=d),),
+            num_items=4,
+            num_resident=2,
+            num_scratch=2,
+            mode="exclusive",
+            item_to_slot=shared,
+            initial_resident_items=[0],
+            initial_host_items=torch.tensor([1 << 32], dtype=torch.int64),
+        )
+    assert torch.equal(shared, before)
+
+    # Negative int64 sentinel (-(1<<32)) must normalize to empty (-1), never wrap to item 0.
+    cache = SlotCache.empty(
+        slabs=(TieredSlab(host=h, device=d),),
+        num_items=4,
+        num_resident=2,
+        num_scratch=2,
+        mode="exclusive",
+        initial_resident_items=torch.tensor([-(1 << 32), 1], dtype=torch.int64),
+        initial_host_items=[0, 2, 3],
+    )
+    assert int(cache.item_to_slot[0].item()) == -1
+    assert int(cache.item_to_slot[1].item()) == 1

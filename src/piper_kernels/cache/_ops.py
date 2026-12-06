@@ -17,18 +17,20 @@ from ._cache import SlotCache
 from ._ewma import launch_ewma_fetch_plan, launch_ewma_rebalance_plan
 from ._transport import launch_uva_transfer
 from ._validation import (
+    INT32_MAX,
     is_fake_or_compiling,
     reject_autograd,
     require_bool,
     require_int_in_range,
     require_strided,
     require_supported_device,
+    validate_cache_storage_disjoint,
     validate_decay,
     validate_directory_tensor,
-    validate_disjoint_tensors,
     validate_hysteresis,
     validate_int_in_range,
     validate_slab_side,
+    validate_slot_range_int32,
 )
 
 _SUPPORTED_ID_DTYPES = (torch.int32, torch.int64)
@@ -83,6 +85,7 @@ def _validate_ewma_inputs(
     is_exclusive: bool,
     check_target: bool,
     check_mutable_scores: bool,
+    extra_readonly: tuple[tuple[str, torch.Tensor | None], ...] = (),
 ) -> tuple[int, tuple[_SlabSpec, ...]]:
     n_slabs = len(hosts)
     if n_slabs < 1 or not (
@@ -102,10 +105,10 @@ def _validate_ewma_inputs(
         ewma,
         hit_count,
         step,
+        *(t for _, t in extra_readonly),
     )
     fake = is_fake_or_compiling(all_t)
     reject_autograd(*all_t, operator=operator)
-    validate_int_in_range(slot_base, name="slot_base", minimum=0)
     require_bool(is_exclusive, name="is_exclusive")
 
     device = item_to_slot.device
@@ -117,9 +120,9 @@ def _validate_ewma_inputs(
     num_items = item_to_slot.shape[0]
     num_resident = slot_to_item.shape[0]
     num_scratch = scratch_items.shape[0]
-    validate_int_in_range(num_items, name="num_items", minimum=1)
+    validate_int_in_range(num_items, name="num_items", minimum=1, maximum=INT32_MAX)
     num_dev_slots = num_resident + num_scratch
-    validate_int_in_range(num_dev_slots, name="num_resident + num_scratch", minimum=1)
+    validate_slot_range_int32(slot_base, num_dev_slots)
 
     dir_specs = (
         ("item_to_slot", item_to_slot, torch.int32, (num_items,), True),
@@ -134,7 +137,6 @@ def _validate_ewma_inputs(
         validate_directory_tensor(
             tensor, name=name, device=device, dtype=dtype, expected_shape=shape, check_mutable=mut
         )
-    validate_disjoint_tensors(tuple((n, t) for n, t, _, _, _ in dir_specs), is_fake=fake)
 
     specs: list[_SlabSpec] = []
     n_host: int | None = None
@@ -181,6 +183,22 @@ def _validate_ewma_inputs(
             n_host = nh
         specs.append(_SlabSpec(h_t, d_t, ho_t, do_t, hb, hs, ds))
     assert n_host is not None
+    validate_cache_storage_disjoint(
+        directories=tuple((n, t) for n, t, _, _, _ in dir_specs),
+        device_slabs=tuple(
+            (f"devices[{i}]", s.device, s.device_offsets is not None) for i, s in enumerate(specs)
+        ),
+        offsets=(
+            *((f"host_offsets[{i}]", s.host_offsets) for i, s in enumerate(specs)),
+            *((f"dev_offsets[{i}]", s.device_offsets) for i, s in enumerate(specs)),
+            *extra_readonly,
+        ),
+        host_slabs=tuple(
+            (f"hosts[{i}]", s.host, s.host_offsets is not None) for i, s in enumerate(specs)
+        ),
+        check_host_slabs=is_exclusive,
+        is_fake=fake,
+    )
     return n_host, tuple(specs)
 
 
@@ -287,6 +305,7 @@ def _cache_ewma_fetch_op(
         is_exclusive=is_exclusive,
         check_target=not is_fake_or_compiling((requested_ids, item_to_slot)),
         check_mutable_scores=True,
+        extra_readonly=(("requested_ids", requested_ids),),
     )
     if item_to_slot.device.type == "meta":
         return torch.empty(requested_ids.shape, dtype=torch.int32, device=item_to_slot.device)

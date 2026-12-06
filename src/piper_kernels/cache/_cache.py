@@ -8,16 +8,17 @@ from typing import Literal, cast
 
 import torch
 
-from piper_kernels._validation import INT64_MAX
-
 from ._validation import (
+    INT32_MAX,
     SLOT_BYTES_ALIGNMENT,
     is_fake_or_compiling,
     reject_autograd,
     require_int_in_range,
+    require_supported_device,
+    validate_cache_storage_disjoint,
     validate_directory_tensor,
-    validate_disjoint_tensors,
     validate_slab_side,
+    validate_slot_range_int32,
 )
 
 CacheMode = Literal["exclusive", "inclusive"]
@@ -140,11 +141,13 @@ def slot_cache_storage_specs(
 ) -> SlotCacheSpecs:
     """Return exact tensor shapes and dtypes for caller-allocated ``SlotCache`` directory state."""
     resolved_mode, resolved_policy = _validate_mode_policy(mode, policy)
-    n_items = require_int_in_range(num_items, name="num_items", minimum=1, maximum=INT64_MAX)
-    n_res = require_int_in_range(num_resident, name="num_resident", minimum=0, maximum=INT64_MAX)
-    n_scr = require_int_in_range(num_scratch, name="num_scratch", minimum=0, maximum=INT64_MAX)
+    n_items = require_int_in_range(num_items, name="num_items", minimum=1, maximum=INT32_MAX)
+    n_res = require_int_in_range(num_resident, name="num_resident", minimum=0, maximum=INT32_MAX)
+    n_scr = require_int_in_range(num_scratch, name="num_scratch", minimum=0, maximum=INT32_MAX)
     if n_res + n_scr == 0:
         raise ValueError("num_resident + num_scratch must be >= 1")
+    if n_res + n_scr > INT32_MAX:
+        raise ValueError(f"num_resident + num_scratch ({n_res + n_scr}) must fit in signed int32")
     return SlotCacheSpecs(
         num_items=n_items,
         num_resident=n_res,
@@ -171,24 +174,40 @@ def _validate_initial_ids(
     num_items: int,
     forbidden: set[int] | None = None,
 ) -> tuple[torch.Tensor, set[int]]:
-    ids = torch.as_tensor(raw_items, dtype=torch.int32, device="cpu").view(-1)
-    if ids.numel() > max_len:
-        raise ValueError(f"{name} length ({ids.numel()}) exceeds capacity ({max_len})")
+    if isinstance(raw_items, torch.Tensor):
+        reject_autograd(raw_items, operator="SlotCache.empty")
+        if raw_items.dtype not in (
+            torch.int8,
+            torch.uint8,
+            torch.int16,
+            torch.int32,
+            torch.int64,
+        ):
+            raise ValueError(f"{name} tensor must have integer dtype, got {raw_items.dtype}")
+        values: list[object] = raw_items.to(device="cpu", dtype=torch.int64).view(-1).tolist()
+    else:
+        values = list(raw_items)
+    if len(values) > max_len:
+        raise ValueError(f"{name} length ({len(values)}) exceeds capacity ({max_len})")
     seen: set[int] = set()
-    for slot, raw in enumerate(ids.tolist()):
-        item = int(raw)
-        if item < 0:
+    normalized: list[int] = []
+    for slot, raw in enumerate(values):
+        if isinstance(raw, bool) or not isinstance(raw, int):
+            raise TypeError(f"{name}[{slot}] must be an integer, got {type(raw).__name__}")
+        if raw < 0:
+            normalized.append(-1)
             continue
-        if item >= num_items:
-            raise ValueError(f"{name}[{slot}]={item} out of [0, {num_items})")
-        if item in seen:
-            raise ValueError(f"duplicate item {item} in {name}")
-        if forbidden is not None and item in forbidden:
+        if raw >= num_items:
+            raise ValueError(f"{name}[{slot}]={raw} out of [0, {num_items})")
+        if raw in seen:
+            raise ValueError(f"duplicate item {raw} in {name}")
+        if forbidden is not None and raw in forbidden:
             raise ValueError(
-                f"exclusive mode forbids item {item} in both resident and host initial sets"
+                f"exclusive mode forbids item {raw} in both resident and host initial sets"
             )
-        seen.add(item)
-    return ids, seen
+        seen.add(raw)
+        normalized.append(raw)
+    return torch.tensor(normalized, dtype=torch.int32, device="cpu"), seen
 
 
 def _clear_slot_owners(
@@ -276,9 +295,11 @@ class SlotCache:
             mode=mode,
             policy=policy,
         )
+        num_dev_slots = specs.num_resident + specs.num_scratch
         resolved_base = require_int_in_range(
-            slot_base, name="slot_base", minimum=0, maximum=INT64_MAX
+            slot_base, name="slot_base", minimum=0, maximum=INT32_MAX
         )
+        validate_slot_range_int32(resolved_base, num_dev_slots)
         missing = [k for k in EWMA_DIRECTORY_FIELDS if k not in tensors]
         extra = [k for k in tensors if k not in EWMA_DIRECTORY_FIELDS]
         if missing or extra:
@@ -287,7 +308,6 @@ class SlotCache:
             raise ValueError("slabs must be a non-empty sequence of TieredSlab instances")
         slab_tuple = tuple(slabs)
         device = tensors["item_to_slot"].device
-        num_dev_slots = specs.num_resident + specs.num_scratch
         n_host = slab_tuple[0].num_host_slots
         for idx, slab in enumerate(slab_tuple):
             if not isinstance(slab, TieredSlab):
@@ -314,15 +334,24 @@ class SlotCache:
                 expected_shape=shape,
                 check_mutable=False,
             )
-        validate_disjoint_tensors(
-            (
-                *((k, tensors[k]) for k in EWMA_DIRECTORY_FIELDS),
+        validate_cache_storage_disjoint(
+            directories=tuple((k, tensors[k]) for k in EWMA_DIRECTORY_FIELDS),
+            device_slabs=tuple(
+                (f"slabs[{i}].device", s.device, s.device_offsets is not None)
+                for i, s in enumerate(slab_tuple)
+            ),
+            offsets=(
+                *((f"slabs[{i}].host_offsets", s.host_offsets) for i, s in enumerate(slab_tuple)),
                 *(
-                    (f"slabs[{i}].device", s.device)
+                    (f"slabs[{i}].device_offsets", s.device_offsets)
                     for i, s in enumerate(slab_tuple)
-                    if s.device_offsets is None
                 ),
             ),
+            host_slabs=tuple(
+                (f"slabs[{i}].host", s.host, s.host_offsets is not None)
+                for i, s in enumerate(slab_tuple)
+            ),
+            check_host_slabs=specs.mode == "exclusive",
             is_fake=fake,
         )
         return cls(
@@ -370,6 +399,18 @@ class SlotCache:
         if not slab_tuple:
             raise ValueError("slabs must contain at least 1 TieredSlab")
         dev = slab_tuple[0].device.device
+        fake_init = is_fake_or_compiling(
+            (
+                item_to_slot,
+                *(
+                    t
+                    for s in slab_tuple
+                    for t in (s.host, s.device, s.host_offsets, s.device_offsets)
+                ),
+            )
+        )
+        if not fake_init and dev.type == "cuda":
+            require_supported_device(dev, operator="SlotCache.empty")
         tensors = {
             "item_to_slot": (
                 torch.full((specs.num_items,), -1, dtype=torch.int32, device=dev)

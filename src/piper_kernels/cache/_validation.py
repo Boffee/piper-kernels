@@ -23,6 +23,7 @@ from piper_kernels._validation import (
     validate_finite_float,
 )
 
+INT32_MAX = (1 << 31) - 1
 SLOT_BYTES_ALIGNMENT = 4
 _SUPPORTED_AMD_ARCHITECTURES: tuple[str, ...] = GFX120X_ARCHITECTURES
 
@@ -213,22 +214,90 @@ def validate_directory_tensor(
     return checked
 
 
-def validate_disjoint_tensors(
-    named_tensors: tuple[tuple[str, torch.Tensor | None], ...], *, is_fake: bool
-) -> None:
-    if is_fake:
-        return
+def validate_slot_range_int32(slot_base: int, num_dev_slots: int) -> None:
+    """Ensure ``slot_base + num_dev_slots - 1`` fits in signed 32-bit slot indices."""
+    validate_int_in_range(slot_base, name="slot_base", minimum=0, maximum=INT32_MAX)
+    validate_int_in_range(
+        num_dev_slots, name="num_resident + num_scratch", minimum=1, maximum=INT32_MAX
+    )
+    sym = (
+        isinstance(slot_base, torch.SymInt)
+        or isinstance(num_dev_slots, torch.SymInt)
+        or torch.compiler.is_compiling()
+    )
+    _check(
+        slot_base + num_dev_slots - 1 <= INT32_MAX,
+        "slot_base + num_resident + num_scratch - 1 must fit in signed int32",
+        is_fake=sym,
+    )
+
+
+def _collect_spans(
+    items: tuple[tuple[str, torch.Tensor | None], ...],
+) -> list[tuple[str, tuple[int, int, int]]]:
     spans: list[tuple[str, tuple[int, int, int]]] = []
-    for name, tensor in named_tensors:
-        if tensor is None or tensor.numel() == 0:
+    for name, tensor in items:
+        if tensor is None:
             continue
+        span = strided_byte_span(tensor)
+        if span is not None:
+            spans.append((name, span))
+    return spans
+
+
+def _reject_cross_overlap(
+    left: list[tuple[str, tuple[int, int, int]]],
+    right: list[tuple[str, tuple[int, int, int]]],
+) -> None:
+    for name_a, span_a in left:
+        for name_b, span_b in right:
+            if spans_overlap(span_a, span_b):
+                raise ValueError(f"{name_a} must not alias {name_b} in storage")
+
+
+def _reject_pairwise_slab_overlap(slabs: tuple[tuple[str, torch.Tensor, bool], ...]) -> None:
+    seen: list[tuple[str, tuple[int, int, int], bool]] = []
+    for name, tensor, is_indexed in slabs:
         span = strided_byte_span(tensor)
         if span is None:
             continue
-        for other_name, other_span in spans:
-            if spans_overlap(span, other_span):
+        for other_name, other_span, other_indexed in seen:
+            if not (is_indexed and other_indexed) and spans_overlap(span, other_span):
                 raise ValueError(f"{name} must not alias {other_name} in storage")
-        spans.append((name, span))
+        seen.append((name, span, is_indexed))
+
+
+def validate_cache_storage_disjoint(
+    *,
+    directories: tuple[tuple[str, torch.Tensor], ...],
+    device_slabs: tuple[tuple[str, torch.Tensor, bool], ...],
+    offsets: tuple[tuple[str, torch.Tensor | None], ...] = (),
+    host_slabs: tuple[tuple[str, torch.Tensor, bool], ...] = (),
+    check_host_slabs: bool = False,
+    is_fake: bool,
+) -> None:
+    """Validate storage non-aliasing across directory tensors, offsets, and slabs.
+
+    Each slab entry is ``(name, tensor, is_indexed)``. Indexed 1-D byte arenas
+    (``is_indexed=True``) may share one backing arena with other indexed slabs via
+    disjoint offsets, but must never alias directory tensors, offset tables, or
+    unindexed 2-D slabs.
+    """
+    if is_fake:
+        return
+    dir_spans = _collect_spans(directories)
+    for i, (name_a, span_a) in enumerate(dir_spans):
+        for name_b, span_b in dir_spans[i + 1 :]:
+            if spans_overlap(span_a, span_b):
+                raise ValueError(f"{name_b} must not alias {name_a} in storage")
+    off_spans = _collect_spans(offsets)
+    _reject_cross_overlap(off_spans, dir_spans)
+    dev_spans = _collect_spans(tuple((n, t) for n, t, _ in device_slabs))
+    _reject_cross_overlap(dev_spans, dir_spans)
+    _reject_cross_overlap(dev_spans, off_spans)
+    _reject_pairwise_slab_overlap(device_slabs)
+    if check_host_slabs:
+        _reject_pairwise_slab_overlap(host_slabs)
 
 
 def validate_decay(decay: float) -> float:
@@ -251,6 +320,7 @@ def validate_hysteresis(hysteresis: float) -> float:
 
 
 __all__ = [
+    "INT32_MAX",
     "SLOT_BYTES_ALIGNMENT",
     "is_fake_or_compiling",
     "reject_autograd",
@@ -259,10 +329,11 @@ __all__ = [
     "require_positive_aligned_bytes",
     "require_strided",
     "require_supported_device",
+    "validate_cache_storage_disjoint",
     "validate_decay",
     "validate_directory_tensor",
-    "validate_disjoint_tensors",
     "validate_hysteresis",
     "validate_int_in_range",
     "validate_slab_side",
+    "validate_slot_range_int32",
 ]
