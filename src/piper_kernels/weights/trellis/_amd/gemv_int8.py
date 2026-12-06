@@ -716,4 +716,11 @@ def gluon_int8_dot4_gemv_accumulate_k_blocks(
     return res
 
 
-__all__ = ["gluon_int8_dot4_gemv_accumulate_k_blocks"]
+gluon_step_bits_v2_2 = _step_bits_v2_2
+gluon_decode_row_groups = _decode_row_groups
+
+__all__ = [
+    "gluon_decode_row_groups",
+    "gluon_int8_dot4_gemv_accumulate_k_blocks",
+    "gluon_step_bits_v2_2",
+]

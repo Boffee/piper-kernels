@@ -20,6 +20,10 @@ from .._policy import (
 )
 
 RDNA4_INT8_GEMV_MAX_ROWS = 8
+RDNA4_FUSED_ROTQUANT_MAX_ROWS = 4
+RDNA4_FUSED_ROTQUANT_IN_FEATURES = (1024, 2048, 4096)
+_RDNA4_FUSED_ROTQUANT_MAX_OUT_FEATURES = 16384
+_GFX1201_WAVE_GRID_PERIOD = 2048
 RDNA4_GLUON_W8A8_MAX_ROWS = 512
 _RDNA4_LARGE_SCRATCH_MIN_ROWS = 256
 _RDNA4_LARGE_SCRATCH_MIN_IN_FEATURES = 8192
@@ -109,6 +113,78 @@ def select_int8_gemv_schedule(
         num_sms, rows, out_features, blocks_per_row, weight_bytes, block_m, block_n=1
     )
     return Rdna4Int8GemvSchedule(block_m=block_m, split_k=split_k)
+
+
+@dataclass(frozen=True, slots=True)
+class Rdna4FusedRotQuantGemvSchedule:
+    """Resolved RDNA4 single-launch ConvRot H4(256) + INT8 quant + Trellis GEMV schedule."""
+
+    block_m: int
+    num_warps: int
+    rows_per_warp: int
+    grid_n: int
+
+
+def select_fused_rotquant_gemv_schedule(
+    target: AcceleratorTarget,
+    num_sms: int,
+    rows: int,
+    *,
+    out_features: int,
+    in_features: int,
+    block_size: int,
+    group_size: int,
+    input_dtype: torch.dtype,
+    stream_bytes: int | None = None,
+) -> Rdna4FusedRotQuantGemvSchedule | None:
+    """Select the RDNA4 single-launch fused rotate+quant+Trellis GEMV schedule when eligible."""
+    if (
+        not target.is_hip_architecture(*GFX120X_ARCHITECTURES)
+        or input_dtype not in (torch.float16, torch.bfloat16, torch.float32)
+        or num_sms <= 0
+        or not 1 <= rows <= RDNA4_FUSED_ROTQUANT_MAX_ROWS
+        or not 1 <= out_features <= _RDNA4_FUSED_ROTQUANT_MAX_OUT_FEATURES
+        or block_size != 256
+        or group_size != 256
+        or in_features not in RDNA4_FUSED_ROTQUANT_IN_FEATURES
+        or rows * in_features >= 2**31
+        or rows * out_features >= 2**31
+    ):
+        return None
+    if stream_bytes is not None and (
+        stream_bytes < 4 or stream_bytes % 4 != 0 or (stream_bytes >> 2) >= 2**31
+    ):
+        return None
+
+    block_m = 1 if rows == 1 else (2 if rows == 2 else 4)
+    num_wgps = max(1, num_sms // 2)
+    num_warps = 16 if (in_features == 1024 or (in_features == 4096 and block_m == 1)) else 32
+    if in_features == 4096 and block_m == 1:
+        rows_per_warp = 1
+    else:
+        target_ctas = (
+            num_wgps
+            if (in_features == 4096 and out_features <= 2 * num_warps * num_wgps)
+            else 2 * num_wgps
+        )
+        rows_per_warp = max(
+            1, (out_features + num_warps * target_ctas - 1) // (num_warps * target_ctas)
+        )
+
+    ctas = (out_features + num_warps * rows_per_warp - 1) // (num_warps * rows_per_warp)
+    waves = ctas * num_warps
+    # Pad exact 2048-wave multiples on gfx120x so empty CTAs break occupancy-multiple stalls.
+    grid_n = (
+        ctas + 2
+        if (waves >= _GFX1201_WAVE_GRID_PERIOD and waves % _GFX1201_WAVE_GRID_PERIOD == 0)
+        else ctas
+    )
+    return Rdna4FusedRotQuantGemvSchedule(
+        block_m=block_m,
+        num_warps=num_warps,
+        rows_per_warp=rows_per_warp,
+        grid_n=grid_n,
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -251,10 +327,14 @@ def w8a8_scratch_budget(target: AcceleratorTarget, rows: int, in_features: int) 
 
 
 __all__ = [
+    "RDNA4_FUSED_ROTQUANT_IN_FEATURES",
+    "RDNA4_FUSED_ROTQUANT_MAX_ROWS",
     "RDNA4_GLUON_W8A8_MAX_ROWS",
     "RDNA4_INT8_GEMV_MAX_ROWS",
+    "Rdna4FusedRotQuantGemvSchedule",
     "Rdna4GluonW8A8Schedule",
     "Rdna4Int8GemvSchedule",
+    "select_fused_rotquant_gemv_schedule",
     "select_gluon_w8a8_schedule",
     "select_int8_gemv_schedule",
     "w8a8_scratch_budget",
