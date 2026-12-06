@@ -80,3 +80,49 @@ def test_skip_dense_routing_matches_portable_reference(head_dim):
             )
         )
     torch.testing.assert_close(outputs[0], outputs[1], atol=0, rtol=0)
+
+
+def test_score_chunk_selection_bounds_workspace_and_aligns_tiles():
+    """Score chunk sizing respects byte budgets, live matrix count, and tile alignment."""
+    # On CPU, unfused minmax allocates 2 FP32 matrices (8 B/elem); mean allocates 1 (4 B/elem).
+    q = torch.empty((1, 32, 1024, 128), device="meta", dtype=torch.float32)
+    k = torch.empty((1, 8, 512, 128), device="meta", dtype=torch.float32)
+    k_empty = torch.empty((1, 8, 0, 128), device="meta", dtype=torch.float32)
+
+    # Mean: 32 * 512 * 4 = 64 KiB / block -> 64 MiB fits all 1024 query blocks in 1 chunk.
+    assert _routing._select_score_chunk_blocks(q, k, k_empty, _MEAN_ROUTING) == 1024
+    # Unfused minmax: 128 KiB / block -> 512 blocks (aligned multiple of 128).
+    assert _routing._select_score_chunk_blocks(q, k, k, _MINMAX_ROUTING) == 512
+    # Mean + coarse probabilities: 128 KiB / block -> 512 blocks.
+    assert (
+        _routing._select_score_chunk_blocks(
+            q, k, k_empty, _MEAN_ROUTING, include_probabilities=True
+        )
+        == 512
+    )
+    # Unfused minmax + coarse probabilities: 3 matrices (192 KiB / block) -> 341 -> aligned 256.
+    assert (
+        _routing._select_score_chunk_blocks(q, k, k, _MINMAX_ROUTING, include_probabilities=True)
+        == 256
+    )
+
+    # Large K_blocks (8048) aligns down to 64 (mean) / 32 (unfused minmax).
+    k_long = torch.empty((1, 8, 8048, 128), device="meta", dtype=torch.float32)
+    assert _routing._select_score_chunk_blocks(q, k_long, k_empty, _MEAN_ROUTING) == 64
+    assert _routing._select_score_chunk_blocks(q, k_long, k_long, _MINMAX_ROUTING) == 32
+
+    # Extreme budget clamps cleanly to >= 1 block, and empty batches avoid division by zero.
+    assert (
+        _routing._select_score_chunk_blocks(
+            q, k_long, k_long, _MINMAX_ROUTING, workspace_bytes=1024
+        )
+        == 1
+    )
+    q_empty_batch = torch.empty((0, 1, 2, 4), device="meta", dtype=torch.float32)
+    k_empty_batch = torch.empty((0, 1, 2, 4), device="meta", dtype=torch.float32)
+    assert (
+        _routing._select_score_chunk_blocks(
+            q_empty_batch, k_empty_batch, k_empty_batch[:, :, :0], _MEAN_ROUTING
+        )
+        == 2
+    )

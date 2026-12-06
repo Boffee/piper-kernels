@@ -201,16 +201,17 @@ def _coarse_blocks_from_summaries(
     """Compute FP32 block-level coarse outputs from precomputed Q/K summaries."""
     from ._routing import score_chunks  # noqa: PLC0415
 
-    coarse_chunks = [
-        _coarse_attention_unchecked(scores, pooled_value)
-        for _query_offset, scores in score_chunks(
-            query_summary,
-            key_primary,
-            key_aux,
-            routing_mode,
-            score_scale=coarse_scale,
-        )
-    ]
+    coarse_chunks: list[torch.Tensor] = []
+    for _query_offset, scores in score_chunks(
+        query_summary,
+        key_primary,
+        key_aux,
+        routing_mode,
+        score_scale=coarse_scale,
+        include_probabilities=True,
+    ):
+        coarse_chunks.append(_coarse_attention_unchecked(scores, pooled_value))
+        del scores
     return coarse_chunks[0] if len(coarse_chunks) == 1 else torch.cat(coarse_chunks, dim=2)
 
 

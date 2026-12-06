@@ -641,3 +641,17 @@ def test_sparse_piper_coarse_residual_gqa_inductor_dynamic_sequence_single_compi
         assert compile_count == 1
     finally:
         torch._dynamo.reset()
+
+
+@pytest.mark.parametrize("requires_grad", [False, True])
+def test_sparse_piper_coarse_residual_empty_batch_returns_empty_output(
+    requires_grad: bool,
+) -> None:
+    """Empty batches stay valid no-ops without ZeroDivisionError in score chunking."""
+    q = torch.empty((0, 1, 65, 4), dtype=torch.float32, requires_grad=requires_grad)
+    k = torch.empty((0, 1, 65, 4), dtype=torch.float32, requires_grad=requires_grad)
+    v = torch.empty((0, 1, 65, 4), dtype=torch.float32, requires_grad=requires_grad)
+    gate = torch.empty((0, 1, 65, 4), dtype=torch.float32, requires_grad=requires_grad)
+    out = sparse_piper_coarse_residual(q, k, v, gate, routing="mean", coarse_scale=0.5)
+    assert out.shape == q.shape
+    assert out.dtype is q.dtype
