@@ -103,6 +103,8 @@ def select_nvidia_int8_gemv_schedule(
 
 _W8A8_GEMV_BLOCK_SIZES = (64, 128, 256)
 _W8A8_GEMV_BLOCK_K = 128
+FUSED_DOWN_WARPS_K = 4
+FUSED_DOWN_ROWS_PER_WARP = 2
 
 
 @dataclass(frozen=True, slots=True)
@@ -114,6 +116,8 @@ class NvidiaMoeW8A8GemvSchedule:
     num_warps: int
     rows_per_warp: int
     maxnreg: int | None = None
+    fused_down_maxnreg: int | None = None
+    batched_whole2: bool = False
 
     @property
     def block_n(self) -> int:
@@ -131,6 +135,8 @@ def select_trellis_w8a8_gemv_schedule(
     out_features: int,
     in_features: int,
     block_size: int,
+    rows: int | None = None,
+    is_down: bool = False,
 ) -> NvidiaMoeW8A8GemvSchedule | None:
     """Select the fused SM80+ zero-SMEM Gluon ``dp4a`` W8A8 MoE GEMV schedule when eligible."""
     if (
@@ -148,18 +154,26 @@ def select_trellis_w8a8_gemv_schedule(
     if out_features * max_width >= 2**31 or out_features * blocks_per_row * max_width >= 2**33:
         return None
     is_consumer_sm8x = target.is_cuda_capability(8) and not target.is_cuda_capability(8, 0)
+    batched_whole2 = False
+    fused_down_maxnreg: int | None = None
     if not batched:
         block_m = 1
         # Consumer SM8x (SM86/SM87/SM89) caps at 16 CTAs/SM (vs 32 on SM80 and 24 on SM12x);
         # 2 warps/CTA doubles warp occupancy (32 vs 16 warps/SM) and eliminates ptxas spills.
         num_warps = 2 if is_consumer_sm8x else 1
         rows_per_warp = 4
+        maxnreg = 80 if (target.is_sm12x and num_warps == 1 and block_size in (128, 256)) else None
+        if is_down and target.is_cuda_capability(8, 0) and block_size == 256:
+            # SM80 bs=256 spills 4 stores uncapped when has_slot_map or has_slot_stride is set;
+            # capping at 128 eliminates spills on SM80 without hurting SM86+/SM12x occupancy.
+            fused_down_maxnreg = 128
     else:
-        block_m = (
-            TRELLIS_GEMV_SPARSE_BLOCK_M
-            if num_pairs <= max(1, expected_slots)
-            else TRELLIS_GEMV_BATCH_BLOCK_M
+        use_sparse_bm2 = (
+            rows <= TRELLIS_GEMV_SPARSE_BLOCK_M
+            if rows is not None
+            else num_pairs <= max(1, expected_slots)
         )
+        block_m = TRELLIS_GEMV_SPARSE_BLOCK_M if use_sparse_bm2 else TRELLIS_GEMV_BATCH_BLOCK_M
         # Single-warp sparse bs=128/256 CTAs unlock the zero-SMEM 2-stage whole-block pipeline
         # (bs=256 wpb <= 32) and 80-reg occupancy on SM80/SM12x while keeping bm=4 at 4 warps.
         use_single_warp_batched = (
@@ -169,13 +183,22 @@ def select_trellis_w8a8_gemv_schedule(
         )
         num_warps = 1 if use_single_warp_batched else 4
         rows_per_warp = 4
-    maxnreg = 80 if (target.is_sm12x and num_warps == 1 and block_size in (128, 256)) else None
+        is_bm4_bs256 = block_m == TRELLIS_GEMV_BATCH_BLOCK_M and block_size == 256
+        batched_whole2 = is_bm4_bs256 and target.is_cuda_capability(8, 0)
+        if target.is_sm12x and num_warps == 1 and block_size in (128, 256):
+            maxnreg = 80
+        elif target.is_sm12x and is_bm4_bs256 and not is_down:
+            maxnreg = 96
+        else:
+            maxnreg = None
     return NvidiaMoeW8A8GemvSchedule(
         block_m=block_m,
         block_k=_W8A8_GEMV_BLOCK_K,
         num_warps=num_warps,
         rows_per_warp=rows_per_warp,
         maxnreg=maxnreg,
+        fused_down_maxnreg=fused_down_maxnreg,
+        batched_whole2=batched_whole2,
     )
 
 
@@ -249,6 +272,8 @@ def select_trellis_w8a8_decode_plan(  # noqa: PLR0913 - pairs up/down decode eli
         out_features=gate_up_out,
         in_features=hidden_size,
         block_size=up_block_size,
+        rows=chunk_rows,
+        is_down=False,
     )
     down_sched = select_trellis_w8a8_gemv_schedule(
         target,
@@ -259,13 +284,17 @@ def select_trellis_w8a8_decode_plan(  # noqa: PLR0913 - pairs up/down decode eli
         out_features=hidden_size,
         in_features=intermediate_size,
         block_size=down_block_size,
+        rows=chunk_rows,
+        is_down=True,
     )
     if up_sched is None or down_sched is None:
         return None
+    use_fused_down = (regime == "m1") and (top_k >= 2)
     return MoeGemvPlan(
         batched=batched,
         up_schedule=up_sched,
         down_schedule=down_sched,
+        use_fused_down=use_fused_down,
     )
 
 

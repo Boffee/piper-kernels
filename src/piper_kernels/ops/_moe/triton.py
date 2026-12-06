@@ -1101,6 +1101,7 @@ def _build_trellis_w8a8_launchers(
 ) -> tuple[
     Callable[[bool, torch.Tensor, torch.Tensor, ChunkRouting, torch.Tensor, int], None],
     Callable[[torch.Tensor, torch.Tensor, ChunkRouting, torch.Tensor, torch.Tensor], None] | None,
+    int,
 ]:
     w = ctx.weights
     batched = decode_plan.batched
@@ -1171,7 +1172,11 @@ def _build_trellis_w8a8_launchers(
                 schedule=amd_down,
             )
 
-        return _launch_step, (_launch_fused_down if decode_plan.use_fused_down else None)
+        return (
+            _launch_step,
+            (_launch_fused_down if decode_plan.use_fused_down else None),
+            amd_down.block_n,
+        )
 
     from ._nvidia import gemv_w8a8 as _nvidia_gemv_w8a8  # noqa: PLC0415
     from ._nvidia import policy as _nvidia_policy  # noqa: PLC0415
@@ -1212,7 +1217,42 @@ def _build_trellis_w8a8_launchers(
             schedule=nv_down if per_expert_input else nv_up,
         )
 
-    return _launch_nv_step, None
+    def _launch_nv_fused_down(
+        act_q: torch.Tensor,
+        act_s: torch.Tensor,
+        routing: ChunkRouting,
+        topk_weights_flat: torch.Tensor,
+        out_slice: torch.Tensor,
+    ) -> None:
+        proj = w.trellis_proj(is_down=True)
+        assert proj is not None
+        assert w.down_scale is not None
+        _nvidia_gemv_w8a8.launch_trellis_w8a8_down_fused(
+            act_q,
+            act_s,
+            w.down_qdata,
+            proj.block_scales,
+            w.down_scale,
+            proj.row_offsets,
+            proj.slot_offsets,
+            proj.block_size,
+            routing,
+            topk_weights_flat,
+            out_slice,
+            out_features=ctx.hidden_size,
+            num_slots=ctx.num_slots,
+            accumulate=ctx.accumulate,
+            schedule=nv_down,
+        )
+
+    down_cta_n = (
+        _nvidia_policy.FUSED_DOWN_ROWS_PER_WARP if decode_plan.use_fused_down else nv_down.block_n
+    )
+    return (
+        _launch_nv_step,
+        (_launch_nv_fused_down if decode_plan.use_fused_down else None),
+        down_cta_n,
+    )
 
 
 def _dispatch_trellis_moe(
@@ -1248,7 +1288,7 @@ def _dispatch_trellis_moe(
         assert w.gate_up_block_scales is not None
         assert w.down_block_scales is not None
         decode_plan = plan.decode_plan
-        launch_step, fused_down_cb = _build_trellis_w8a8_launchers(ctx, decode_plan)
+        launch_step, fused_down_cb, down_cta_n = _build_trellis_w8a8_launchers(ctx, decode_plan)
         _dispatch_w8a8_gemv_chunks(
             ctx,
             input_2d,
@@ -1267,7 +1307,7 @@ def _dispatch_trellis_moe(
                 w.gate_up_qdata.numel() // max(1, ctx.num_slots),
             ),
             down_geom=(
-                triton.cdiv(ctx.hidden_size, decode_plan.down_schedule.block_n),
+                triton.cdiv(ctx.hidden_size, down_cta_n),
                 w.down_block_scales.shape[2],
                 w.down_qdata.numel() // max(1, ctx.num_slots),
             ),

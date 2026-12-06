@@ -16,6 +16,9 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- `piper_kernels.ops`: fused NVIDIA SM80+ `M=1` ConvRot Trellis `moe_ffn` `down_proj` with weighted
+  reduction (4 → 3 launches with `prepared_input`) and enabled adaptive `block_m=4` tile-fill
+  dispatch for `M=3..32` MTP / small-batch decode (#537).
 - `piper_kernels.weights`: **Breaking:** replaced `bits_per_weight` / `bytes_per_block` on
   `ConvRotTrellisTensor.from_hp` with orthogonal `code_bits: float | torch.Tensor` and
   `block_size: int | None = None` (exact rungs, no silent rounding).

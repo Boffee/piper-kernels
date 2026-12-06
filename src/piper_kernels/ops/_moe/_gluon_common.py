@@ -146,11 +146,27 @@ def _gluon_resolve_slot(
     expert_id = gl.load(topk_ids_ptr + k_idx).to(gl.int64)
     if has_slot_map:
         in_range = (expert_id >= 0) & (expert_id < num_experts)
-        slot = gl.load(expert_to_slot_ptr + gl.where(in_range, expert_id, 0)).to(gl.int64)
-        slot = gl.where(in_range, slot, -1)
+        slot = gl.load(
+            expert_to_slot_ptr + gl.where(in_range, expert_id, 0), mask=in_range, other=-1
+        ).to(gl.int64)
     else:
         slot = expert_id
     return gl.where((slot >= 0) & (slot < num_slots), slot, -1)
+
+
+@gluon.jit
+def _weighted_mul_f32(val, weight, is_amd_hip: gl.constexpr = False):
+    """Multiply by router weight; unfused ``mul.rn.f32`` on CUDA matches ``weighted_reduce``."""
+    if is_amd_hip:
+        return val * weight
+    return gl.inline_asm_elementwise(
+        asm="mul.rn.f32 $0, $1, $2;",
+        constraints="=f,f,f",
+        args=[val, weight],
+        dtype=gl.float32,
+        is_pure=True,
+        pack=1,
+    )
 
 
 @gluon.jit
@@ -175,6 +191,7 @@ __all__ = [
     "_gluon_resolve_slot",
     "_gluon_unpack_2d_tile_pid",
     "_load_tile_lane",
+    "_weighted_mul_f32",
     "build_kernel_source",
     "compile_gluon_kernel",
     "opt_ptr",

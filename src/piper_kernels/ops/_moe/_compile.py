@@ -612,19 +612,32 @@ def _compile_trellis_w8a8_decode(
             bucket_block_m=bucket_block_m,
             compile_fn=cfg.compile_fn,
         )
-        compiled["trellis_w8a8_gemv_down"] = _nvidia_gemv_w8a8.compile_moe_w8a8_gemv(
-            cfg.target,
-            schedule=decode_plan.down_schedule,
-            block_size=cfg.block_size,
-            logical_dtype=cfg.logical_dtype,
-            has_slot_map=cfg.has_slot_map,
-            batched=batched,
-            per_expert_input=True,
-            is_splitk=cfg.is_splitk,
-            write_raw_int32=True,
-            bucket_block_m=bucket_block_m,
-            compile_fn=cfg.compile_fn,
-        )
+        if decode_plan.use_fused_down and (not cfg.is_splitk):
+            compiled["trellis_w8a8_gemv_down_fused"] = (
+                _nvidia_gemv_w8a8.compile_moe_w8a8_down_fused(
+                    cfg.target,
+                    schedule=decode_plan.down_schedule,
+                    block_size=cfg.block_size,
+                    logical_dtype=cfg.logical_dtype,
+                    has_slot_map=cfg.has_slot_map,
+                    accumulate=cfg.accumulate,
+                    compile_fn=cfg.compile_fn,
+                )
+            )
+        else:
+            compiled["trellis_w8a8_gemv_down"] = _nvidia_gemv_w8a8.compile_moe_w8a8_gemv(
+                cfg.target,
+                schedule=decode_plan.down_schedule,
+                block_size=cfg.block_size,
+                logical_dtype=cfg.logical_dtype,
+                has_slot_map=cfg.has_slot_map,
+                batched=batched,
+                per_expert_input=True,
+                is_splitk=cfg.is_splitk,
+                write_raw_int32=True,
+                bucket_block_m=bucket_block_m,
+                compile_fn=cfg.compile_fn,
+            )
     compiled.update(
         _compile_int8_activate_quant(
             cfg,
