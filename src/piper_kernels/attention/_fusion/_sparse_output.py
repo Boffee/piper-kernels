@@ -221,13 +221,10 @@ def prepare_attention_context(  # noqa: PLR0913, PLR0917
         start_head=start_head,
         end_head=end_head,
     )
-    resolved_heads = (
-        end_head - start_head if end_head is not None else ratio_profile.num_heads - start_head
-    )
     validate_attention_sinks(
         "sparse Piper",
         sinks,
-        heads=resolved_heads,
+        heads=quantized_context.kernel_context.resolved_query_heads,
         device=key.device,
     )
     return _PreparedAttentionContext(

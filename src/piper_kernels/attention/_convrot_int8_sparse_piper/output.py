@@ -134,6 +134,7 @@ class _ValidatedSparseOutput:
     head_dim: int
     start_head: int
     end_head: int
+    total_heads: int
     has_projected_gate: bool
 
 
@@ -333,6 +334,7 @@ class SparseProjectedQueryOperands:
             head_dim=head_dim,
             start_head=start_head,
             end_head=end_head,
+            total_heads=query_heads * num_head_slices,
             has_projected_gate=has_projected_gate,
         )
 
@@ -436,6 +438,11 @@ class SparseProjectedQueryOperands:
             self.query_input, head_dim=validated.head_dim
         )
         backend = fusion_backend.require_output_backend(self.key)
+        resolved_profile = (
+            _SparsePiperRatioProfile(self.ratio_profile.expand_units(validated.total_heads))
+            if self.ratio_profile.is_scalar
+            else self.ratio_profile
+        )
         prepared = output_common.prepare_attention_context(
             self.key,
             self.key_scale,
@@ -446,7 +453,7 @@ class SparseProjectedQueryOperands:
             self.value,
             self.value_scale_multiplier,
             self.value_mean,
-            self.ratio_profile,
+            resolved_profile,
             self.sparse_key_blocks,
             self.logical_sequence_length,
             self.routing_mode,

@@ -122,20 +122,22 @@ def _prepare_quantized_sparse_piper_context(  # noqa: PLR0913, PLR0917
         routes_4d, counts_3d = normalize_per_query_routes(force_block_indices, force_block_counts)
         routes_per_query = routes_4d.shape[-1]
     else:
-        layout = (
-            _resolve_route_layout(
-                ratio_profile.expand_units(slice_heads),
-                sparse_key_blocks,
-                key.device,
+        if ratio_profile.is_scalar and start_head != 0:
+            raise ValueError(
+                "scalar sparse Piper ratio profile must be expanded to total query heads "
+                "before slicing"
             )
+        units = (
+            ratio_profile.expand_units(slice_heads)
             if ratio_profile.is_scalar
-            else _resolve_route_layout(
-                ratio_profile.units,
-                sparse_key_blocks,
-                key.device,
-                start_head=start_head,
-                end_head=end_head,
-            )
+            else ratio_profile.units
+        )
+        layout = _resolve_route_layout(
+            units,
+            sparse_key_blocks,
+            key.device,
+            start_head=start_head,
+            end_head=end_head,
         )
         routes_per_query = (
             0

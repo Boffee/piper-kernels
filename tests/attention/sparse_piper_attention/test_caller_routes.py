@@ -876,3 +876,90 @@ def test_gpu_fused_convrot_int8_zero_keep_routes_with_coarse_residual() -> None:
     # Confirm the coarse residual meaningfully contributes and fused matches general path.
     assert (ref_out.float() - no_coarse_out.float()).norm() > 1e-2
     torch.testing.assert_close(fast_out, ref_out, atol=6e-2, rtol=6e-2)
+
+
+@pytest.mark.gpu
+@_REQUIRES_CONVROT_SPARSE_128
+def test_gpu_fused_convrot_int8_scalar_keep_ratio_head_slices_global_rounding() -> None:
+    """Scalar keep_ratio resolves rounding globally across all heads before head_slices."""
+    torch.manual_seed(980)
+    device = torch.device("cuda", 0)
+    batch, seq, head_dim, hq, hkv = 1, 192, 128, 4, 2
+    d_in = hq * head_dim
+    x = torch.randn((batch, seq, d_in), device=device, dtype=torch.bfloat16) * 0.25
+    wq = ConvRotInt8Tensor.from_hp(
+        torch.randn((hq * head_dim, d_in), device=device, dtype=torch.bfloat16) * 0.1,
+        group_size=64,
+    )
+    wk = ConvRotInt8Tensor.from_hp(
+        torch.randn((hkv * head_dim, d_in), device=device, dtype=torch.bfloat16) * 0.1,
+        group_size=64,
+    )
+    wv = ConvRotInt8Tensor.from_hp(
+        torch.randn((hkv * head_dim, d_in), device=device, dtype=torch.bfloat16) * 0.1,
+        group_size=64,
+    )
+    wo = ConvRotInt8Tensor.from_hp(
+        torch.randn((d_in, hq * head_dim), device=device, dtype=torch.bfloat16) * 0.1,
+        group_size=64,
+    )
+    qn = torch.ones(head_dim, device=device, dtype=torch.bfloat16)
+    kn = torch.ones(head_dim, device=device, dtype=torch.bfloat16)
+    cos, sin = _make_rope(seq, head_dim, device=device, dtype=x.dtype)
+
+    # 4 heads, keep_ratio=0.5, sparse_key_blocks=3 -> global (2, 2, 1, 1), not (2, 1, 2, 1).
+    sp_scalar = SparsePiperAttention(0.5)
+    sp_vector = SparsePiperAttention([0.5] * hq)
+    assert sp_scalar.resolve_head_keep_blocks(3, num_heads=hq) == (2, 2, 1, 1)
+
+    with torch.inference_mode():
+        out_scalar_sliced = projected_attention(
+            x,
+            wq,
+            wk,
+            wv,
+            wo,
+            head_dim=head_dim,
+            q_norm_weight=qn,
+            k_norm_weight=kn,
+            cos=cos,
+            sin=sin,
+            sparse=sp_scalar,
+            sparse_key_blocks=3,
+            chunk_rows=64,
+            head_slices=2,
+        )
+        out_vector_sliced = projected_attention(
+            x,
+            wq,
+            wk,
+            wv,
+            wo,
+            head_dim=head_dim,
+            q_norm_weight=qn,
+            k_norm_weight=kn,
+            cos=cos,
+            sin=sin,
+            sparse=sp_vector,
+            sparse_key_blocks=3,
+            chunk_rows=64,
+            head_slices=2,
+        )
+        out_scalar_unsliced = projected_attention(
+            x,
+            wq,
+            wk,
+            wv,
+            wo,
+            head_dim=head_dim,
+            q_norm_weight=qn,
+            k_norm_weight=kn,
+            cos=cos,
+            sin=sin,
+            sparse=sp_scalar,
+            sparse_key_blocks=3,
+            chunk_rows=64,
+            head_slices=1,
+        )
+    torch.testing.assert_close(out_scalar_sliced, out_vector_sliced, atol=0, rtol=0)
+    torch.testing.assert_close(out_scalar_sliced, out_scalar_unsliced, atol=2e-2, rtol=2e-2)
