@@ -103,6 +103,7 @@ def select_nvidia_int8_gemv_schedule(
 
 _W8A8_GEMV_BLOCK_SIZES = (64, 128, 256)
 _W8A8_GEMV_BLOCK_K = 128
+FUSED_UP_SWIGLU_WARPS = 4
 FUSED_DOWN_WARPS_K = 4
 FUSED_DOWN_ROWS_PER_WARP = 2
 
@@ -116,6 +117,7 @@ class NvidiaMoeW8A8GemvSchedule:
     num_warps: int
     rows_per_warp: int
     maxnreg: int | None = None
+    fused_up_maxnreg: int | None = None
     fused_down_maxnreg: int | None = None
     fused_down_has_full: bool = True
     fused_down_tail_mode: int = 0
@@ -190,6 +192,7 @@ def select_trellis_w8a8_gemv_schedule(
         target.is_cuda_capability(8) and not target.is_cuda_capability(8, 0) and not is_sm89
     )
     batched_whole2 = False
+    fused_up_maxnreg: int | None = None
     fused_down_has_full = True
     fused_down_tail_mode = 0
     fused_down_maxnreg: int | None = None
@@ -204,6 +207,11 @@ def select_trellis_w8a8_gemv_schedule(
             fused_down_has_full, fused_down_tail_mode, fused_down_maxnreg = (
                 _resolve_fused_down_plan(target, top_k=num_pairs, block_size=block_size)
             )
+        else:
+            # 4-warp paired-row fused SwiGLU up_proj fits in 64 regs with 0 spills across
+            # SM80..SM121; SM12x prefers explicit maxnreg=64 for aggressive 2-stage scheduling,
+            # while SM8x compiles naturally to 40-64 regs (0 spills, up to 48 warps/SM on SM89).
+            fused_up_maxnreg = 64 if target.is_sm12x else None
     else:
         use_sparse_bm2 = (
             rows <= TRELLIS_GEMV_SPARSE_BLOCK_M
@@ -236,6 +244,7 @@ def select_trellis_w8a8_gemv_schedule(
         num_warps=num_warps,
         rows_per_warp=rows_per_warp,
         maxnreg=maxnreg,
+        fused_up_maxnreg=fused_up_maxnreg,
         fused_down_maxnreg=fused_down_maxnreg,
         fused_down_has_full=fused_down_has_full,
         fused_down_tail_mode=fused_down_tail_mode,
@@ -284,6 +293,7 @@ def select_trellis_w8a8_decode_plan(  # noqa: PLR0913 - pairs up/down decode eli
     gate_up_out: int,
     up_block_size: int,
     down_block_size: int,
+    activation_fn: str = "swiglu",
     up_aligned: bool = True,
     down_aligned: bool = True,
 ) -> NvidiaMoeW8A8DecodePlan | None:
@@ -331,11 +341,15 @@ def select_trellis_w8a8_decode_plan(  # noqa: PLR0913 - pairs up/down decode eli
     if up_sched is None or down_sched is None:
         return None
     use_fused_down = (regime == "m1") and (top_k >= 2)
+    use_fused_up_swiglu = (
+        (regime == "m1") and (activation_fn == "swiglu") and (gate_up_out == 2 * intermediate_size)
+    )
     return MoeGemvPlan(
         batched=batched,
         up_schedule=up_sched,
         down_schedule=down_sched,
         use_fused_down=use_fused_down,
+        use_fused_up_swiglu=use_fused_up_swiglu,
     )
 
 

@@ -205,6 +205,7 @@ def plan_trellis_moe_execution(  # noqa: PLR0913 - shared runtime/compile plan i
     gate_up_out: int,
     up_block_size: int,
     down_block_size: int,
+    activation_fn: str = "swiglu",
     up_aligned: bool = True,
     down_aligned: bool = True,
 ) -> TrellisMoeExecutionPlan:
@@ -233,6 +234,7 @@ def plan_trellis_moe_execution(  # noqa: PLR0913 - shared runtime/compile plan i
             gate_up_out=gate_up_out,
             up_block_size=up_block_size,
             down_block_size=down_block_size,
+            activation_fn=activation_fn,
             up_aligned=up_aligned,
             down_aligned=down_aligned,
         )

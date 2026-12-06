@@ -118,6 +118,7 @@ class MoeGemvPlan[TSched: _HasBlockM]:
     up_schedule: TSched
     down_schedule: TSched
     use_fused_down: bool = False
+    use_fused_up_swiglu: bool = False
 
     @property
     def bucket_block_m(self) -> int:

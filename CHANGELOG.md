@@ -16,6 +16,12 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- `piper_kernels.ops`: added a zero-SMEM NVIDIA SM80+ `M=1` ConvRot Trellis `moe_ffn` fused
+  `up_proj` + SwiGLU Gluon `dp4a` kernel (`trellis_moe_dp4a_w8a8_up_swiglu_kernel`) pairing
+  variable-row `gate` and `up` rows per warp (`4` warps/CTA, 3-D CUDA grid, bit-exact ConvRot
+  INT8 parity, zero register spills across `sm_80..sm_121`), added a 2-step ping-pong mode to the
+  shared L1 `bs=256` unified 2-stage loop, and added pre-activated pass-through support in
+  `int8_moe_activate_quant_kernel` (#543).
 - `piper_kernels.ops`: optimized NVIDIA SM80+ `M=1` ConvRot Trellis `moe_ffn` fused `down_proj`
   for non-multiple-of-4 `top_k` (`top_k % 4 in (1, 2)`) and variable-row bitrates via a
   1-row-per-warp cooperative remainder-expert tail (split-K on `rem=1`, 2-expert parallel on

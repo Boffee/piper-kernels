@@ -280,6 +280,14 @@ def _loop_bs256_sub2(
 
 
 @gluon.jit
+def _load_bscale(b_scale_ptr, offset, mask, masked: gl.constexpr):
+    """Load block scale, skipping predicate masking when invalid rows are pre-clamped."""
+    if masked:
+        return gl.load(b_scale_ptr + offset, mask=mask, other=0)
+    return gl.load(b_scale_ptr + offset)
+
+
+@gluon.jit
 def _step_bs256_unified(
     acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7,
     wa, wb, sc, next_wi0, next_wi1, cur_blk,
@@ -289,6 +297,7 @@ def _step_bs256_unified(
     x_row0, x_row1, x_row2, x_row3, x_row4, x_row5, x_row6, x_row7,
     block_m: gl.constexpr,
     do_prefetch: gl.constexpr,
+    masked_loads: gl.constexpr,
 ):  # fmt: skip
     """One pipelined step of ``_loop_bs256_unified_2stage`` with optional 2-block-ahead prefetch."""
     mb_x4 = gluon_prep_mb_dp4a(sc, row_safe_1d)[:, None] + zero_b
@@ -297,8 +306,10 @@ def _step_bs256_unified(
     p0 = ptx_shfl_decode_v2_4w_packed(wa, meta0, mb_x4, 31)
     wa_out, wb_out, sc_out = wa, wb, sc
     if do_prefetch:
-        wa_out = _load_bs_word(bs_u32_ptr, next_wi0, row_safe_2d, True)
-        sc_out = gl.load(b_scale_ptr + row_bscale_base + cur_blk + 2, mask=row_safe_1d, other=0)
+        wa_out = _load_bs_word(
+            bs_u32_ptr, next_wi0, row_safe_2d if masked_loads else True, masked_loads
+        )
+        sc_out = _load_bscale(b_scale_ptr, row_bscale_base + cur_blk + 2, row_safe_1d, masked_loads)
     acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7 = _dp4a_subtile(
         acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7, p0, x_u32_ptr, x_off, True, zero_b,
         x_row0, x_row1, x_row2, x_row3, x_row4, x_row5, x_row6, x_row7, block_m, False,
@@ -317,6 +328,32 @@ def _step_bs256_unified(
 
 
 @gluon.jit
+def _drain_bs256_unified_pair(
+    acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7,
+    fa, fb, fs, sa, sb, ss, wi0, wi1, first_blk,
+    bs_u32_ptr, b_scale_ptr, x_u32_ptr,
+    row_bscale_base, row_safe_1d, row_safe_2d, need_sub1, is_whole,
+    meta0, meta1, g_u32, zero_b,
+    x_row0, x_row1, x_row2, x_row3, x_row4, x_row5, x_row6, x_row7,
+    block_m: gl.constexpr,
+    masked_loads: gl.constexpr,
+):  # fmt: skip
+    """Drain the final two prefetched blocks of ``_loop_bs256_unified_2stage`` without rotation."""
+    for j in gl.static_range(2):
+        acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7 = _step_bs256_unified(
+            acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7,
+            fa if j == 0 else sa, fb if j == 0 else sb, fs if j == 0 else ss,
+            wi0, wi1, first_blk + j,
+            bs_u32_ptr, b_scale_ptr, x_u32_ptr,
+            row_bscale_base, row_safe_1d, row_safe_2d, need_sub1, is_whole,
+            meta0, meta1, g_u32, zero_b,
+            x_row0, x_row1, x_row2, x_row3, x_row4, x_row5, x_row6, x_row7,
+            block_m, False, masked_loads,
+        )  # fmt: skip
+    return acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7
+
+
+@gluon.jit
 def _loop_bs256_unified_2stage(
     acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7,
     bs_u32_ptr, b_scale_ptr, x_u32_ptr,
@@ -325,28 +362,30 @@ def _loop_bs256_unified_2stage(
     x_row0, x_row1, x_row2, x_row3, x_row4, x_row5, x_row6, x_row7,
     b_start, b_end,
     block_m: gl.constexpr,
+    ping_pong: gl.constexpr = False,
 ):  # fmt: skip
     """Per-row predicated 2-stage ``bs=256`` loop avoiding CTA-wide ``gl.max(wpb)`` barriers."""
+    # Keep masked loads on the compact 1-step path (down_fused) to hold SM12x maxnreg=64 at 0
+    # spills across two inlined passes; single-pass ping-pong uses unmasked clamped loads.
+    masked_loads: gl.constexpr = not ping_pong
     is_whole = wpb <= 32
-    m0 = gl.where(
-        is_whole,
-        gluon_pack_subtile_meta_v2_shfl(0, g_u32, step_bits, wpb, 128, 256, whole_block=True),
-        gluon_pack_subtile_meta_v2_shfl(0, g_u32, step_bits, wpb, 128, 256, whole_block=False),
+    meta0 = gl.where(
+        row_safe_2d,
+        gluon_pack_subtile_meta_v2_shfl(0, g_u32, step_bits, wpb, 128, 256, whole_block=is_whole),
+        0,
     )
-    m1 = gl.where(
-        is_whole,
-        gluon_pack_subtile_meta_v2_shfl(1, g_u32, step_bits, wpb, 128, 256, whole_block=True),
-        gluon_pack_subtile_meta_v2_shfl(1, g_u32, step_bits, wpb, 128, 256, whole_block=False),
+    meta1 = gl.where(
+        row_safe_2d,
+        gluon_pack_subtile_meta_v2_shfl(1, g_u32, step_bits, wpb, 128, 256, whole_block=is_whole),
+        0,
     )
-    meta0 = gl.where(row_safe_2d, m0, 0)
-    meta1 = gl.where(row_safe_2d, m1, 0)
     need_sub1 = row_safe_2d & (~is_whole)
     blk_wb = row_wb + b_start * wpb
     wi0 = blk_wb + (meta0 >> 20).to(gl.int32)
     wi1 = blk_wb + (meta1 >> 20).to(gl.int32)
 
-    s0 = gl.load(b_scale_ptr + row_bscale_base + b_start, mask=row_safe_1d, other=0)
-    w0a = _load_bs_word(bs_u32_ptr, wi0, row_safe_2d, True)
+    s0 = _load_bscale(b_scale_ptr, row_bscale_base + b_start, row_safe_1d, masked_loads)
+    w0a = _load_bs_word(bs_u32_ptr, wi0, row_safe_2d if masked_loads else True, masked_loads)
     w0b = _load_bs_word(bs_u32_ptr, wi1, need_sub1, True)
     if b_end - b_start == 1:
         return _step_bs256_unified(
@@ -356,13 +395,66 @@ def _loop_bs256_unified_2stage(
             row_bscale_base, row_safe_1d, row_safe_2d, need_sub1, is_whole,
             meta0, meta1, g_u32, zero_b,
             x_row0, x_row1, x_row2, x_row3, x_row4, x_row5, x_row6, x_row7,
-            block_m, False,
+            block_m, False, masked_loads,
         )  # fmt: skip
 
     wi0, wi1 = wi0 + wpb, wi1 + wpb
-    s1 = gl.load(b_scale_ptr + row_bscale_base + b_start + 1, mask=row_safe_1d, other=0)
-    w1a = _load_bs_word(bs_u32_ptr, wi0, row_safe_2d, True)
+    s1 = _load_bscale(b_scale_ptr, row_bscale_base + b_start + 1, row_safe_1d, masked_loads)
+    w1a = _load_bs_word(bs_u32_ptr, wi0, row_safe_2d if masked_loads else True, masked_loads)
     w1b = _load_bs_word(bs_u32_ptr, wi1, need_sub1, True)
+    if ping_pong:
+        for blk in range(b_start, b_end - 3, 2):
+            wi0, wi1 = wi0 + wpb, wi1 + wpb
+            acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7, w0a, w0b, s0 = _step_bs256_unified(
+                acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7,
+                w0a, w0b, s0, wi0, wi1, blk,
+                bs_u32_ptr, b_scale_ptr, x_u32_ptr,
+                row_bscale_base, row_safe_1d, row_safe_2d, need_sub1, is_whole,
+                meta0, meta1, g_u32, zero_b,
+                x_row0, x_row1, x_row2, x_row3, x_row4, x_row5, x_row6, x_row7,
+                block_m, True, masked_loads,
+            )  # fmt: skip
+            wi0, wi1 = wi0 + wpb, wi1 + wpb
+            acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7, w1a, w1b, s1 = _step_bs256_unified(
+                acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7,
+                w1a, w1b, s1, wi0, wi1, blk + 1,
+                bs_u32_ptr, b_scale_ptr, x_u32_ptr,
+                row_bscale_base, row_safe_1d, row_safe_2d, need_sub1, is_whole,
+                meta0, meta1, g_u32, zero_b,
+                x_row0, x_row1, x_row2, x_row3, x_row4, x_row5, x_row6, x_row7,
+                block_m, True, masked_loads,
+            )  # fmt: skip
+        # Separate odd/even drain avoids rotating 6 live regs (0 spills at maxnreg=64 on SM12x).
+        if ((b_end - b_start) & 1) == 1:
+            wi0, wi1 = wi0 + wpb, wi1 + wpb
+            acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7, w0a, w0b, s0 = _step_bs256_unified(
+                acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7,
+                w0a, w0b, s0, wi0, wi1, b_end - 3,
+                bs_u32_ptr, b_scale_ptr, x_u32_ptr,
+                row_bscale_base, row_safe_1d, row_safe_2d, need_sub1, is_whole,
+                meta0, meta1, g_u32, zero_b,
+                x_row0, x_row1, x_row2, x_row3, x_row4, x_row5, x_row6, x_row7,
+                block_m, True, masked_loads,
+            )  # fmt: skip
+            return _drain_bs256_unified_pair(
+                acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7,
+                w1a, w1b, s1, w0a, w0b, s0, wi0, wi1, b_end - 2,
+                bs_u32_ptr, b_scale_ptr, x_u32_ptr,
+                row_bscale_base, row_safe_1d, row_safe_2d, need_sub1, is_whole,
+                meta0, meta1, g_u32, zero_b,
+                x_row0, x_row1, x_row2, x_row3, x_row4, x_row5, x_row6, x_row7,
+                block_m, masked_loads,
+            )  # fmt: skip
+        return _drain_bs256_unified_pair(
+            acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7,
+            w0a, w0b, s0, w1a, w1b, s1, wi0, wi1, b_end - 2,
+            bs_u32_ptr, b_scale_ptr, x_u32_ptr,
+            row_bscale_base, row_safe_1d, row_safe_2d, need_sub1, is_whole,
+            meta0, meta1, g_u32, zero_b,
+            x_row0, x_row1, x_row2, x_row3, x_row4, x_row5, x_row6, x_row7,
+            block_m, masked_loads,
+        )  # fmt: skip
+
     for blk in range(b_start, b_end - 2):
         wi0, wi1 = wi0 + wpb, wi1 + wpb
         acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7, wna, wnb, sn = _step_bs256_unified(
@@ -372,22 +464,18 @@ def _loop_bs256_unified_2stage(
             row_bscale_base, row_safe_1d, row_safe_2d, need_sub1, is_whole,
             meta0, meta1, g_u32, zero_b,
             x_row0, x_row1, x_row2, x_row3, x_row4, x_row5, x_row6, x_row7,
-            block_m, True,
+            block_m, True, masked_loads,
         )  # fmt: skip
         w0a, w0b, s0, w1a, w1b, s1 = w1a, w1b, s1, wna, wnb, sn
-
-    for j in gl.static_range(2):
-        acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7 = _step_bs256_unified(
-            acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7,
-            w0a if j == 0 else w1a, w0b if j == 0 else w1b, s0 if j == 0 else s1,
-            wi0, wi1, b_end - 2 + j,
-            bs_u32_ptr, b_scale_ptr, x_u32_ptr,
-            row_bscale_base, row_safe_1d, row_safe_2d, need_sub1, is_whole,
-            meta0, meta1, g_u32, zero_b,
-            x_row0, x_row1, x_row2, x_row3, x_row4, x_row5, x_row6, x_row7,
-            block_m, False,
-        )  # fmt: skip
-    return acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7
+    return _drain_bs256_unified_pair(
+        acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7,
+        w0a, w0b, s0, w1a, w1b, s1, wi0, wi1, b_end - 2,
+        bs_u32_ptr, b_scale_ptr, x_u32_ptr,
+        row_bscale_base, row_safe_1d, row_safe_2d, need_sub1, is_whole,
+        meta0, meta1, g_u32, zero_b,
+        x_row0, x_row1, x_row2, x_row3, x_row4, x_row5, x_row6, x_row7,
+        block_m, masked_loads,
+    )  # fmt: skip
 
 
 @gluon.jit
@@ -401,6 +489,7 @@ def _loop_bs256(
     block_m: gl.constexpr,
     single_warp: gl.constexpr,
     unified_bs256: gl.constexpr = False,
+    ping_pong_bs256: gl.constexpr = False,
 ):  # fmt: skip
     """Dispatch ``bs=256`` to unified 2-stage, whole-block 2-stage (``wpb <= 32``), or sub2."""
     if unified_bs256:
@@ -410,7 +499,7 @@ def _loop_bs256(
             row_bscale_base, row_wb, wpb, row_safe_1d, row_safe_2d,
             g_u32, step_bits, zero_b,
             x_row0, x_row1, x_row2, x_row3, x_row4, x_row5, x_row6, x_row7,
-            b_start, b_end, block_m,
+            b_start, b_end, block_m, ping_pong_bs256,
         )  # fmt: skip
     if single_warp:
         if gl.max(wpb) <= 32:
@@ -596,6 +685,7 @@ def dp4a_w8a8_gemv_accumulate(
     block_m: gl.constexpr,
     single_warp: gl.constexpr = True,
     unified_bs256: gl.constexpr = False,
+    ping_pong_bs256: gl.constexpr = False,
 ):  # fmt: skip
     """Run SM80+ zero-SMEM Gluon ``dp4a`` W8A8 GEMV loop for ``block_size`` in 64/128/256."""
     gl.static_assert((block_size == 64) | (block_size == 128) | (block_size == 256))
@@ -624,7 +714,7 @@ def dp4a_w8a8_gemv_accumulate(
             row_bscale_base, row_wb, wpb, row_safe_1d, row_safe_2d,
             g_u32, step_bits, zero_b,
             x_row0, x_row1, x_row2, x_row3, x_row4, x_row5, x_row6, x_row7,
-            b_start, b_end, block_m, single_warp, unified_bs256,
+            b_start, b_end, block_m, single_warp, unified_bs256, ping_pong_bs256,
         )  # fmt: skip
     return res
 
