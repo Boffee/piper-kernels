@@ -1711,3 +1711,291 @@ def test_sparse_indexer_int8_cuda_graph_replay() -> None:
             )
             assert torch.equal(g_ids, eager_ids)
             assert torch.equal(g_cnt, eager_cnt)
+
+
+@pytest.mark.gpu
+@_REQUIRE_GPU
+def test_sparse_indexer_topk_fused_score_hist_decode_and_mtp_parity() -> None:
+    """Verify fused INT8 decode score+inline-Q+hist & MTP parallel parity and edges."""
+    dev = torch.device("cuda:0")
+    gen = torch.Generator(device=dev).manual_seed(9101)
+
+    # Exact-integer INT8 decode (Q=1 fused score+hist) & MTP (Q>1 parallel) across
+    # Qwen4 (H=4), non-pow2 (H=5, D=96), short-row skip, and DSA (H=64).
+    for batch, seq_q, h_idx, d_idx, k_blocks, top_k, k_group, use_w, win_l, force_short in [
+        (1, 1, 4, 128, 8192, 512, 4, False, None, False),
+        (1, 1, 4, 128, 8192, 512, 4, False, None, True),
+        (1, 1, 5, 96, 8192, 128, 4, True, 4096, False),
+        (1, 1, 64, 128, 16384, 2048, 1, True, None, False),
+        (1, 4, 4, 128, 16384, 512, 4, False, 16384, False),
+        (2, 2, 5, 96, 8192, 128, 4, True, 4096, False),
+    ]:
+        # Integer entries in [-127, 127] with max == 127 ensure exact symmetric INT8 quantization.
+        q_int = torch.randint(-64, 65, (batch, seq_q, h_idx, d_idx), device=dev, generator=gen)
+        q_int[..., 0] = 127
+        q_f = q_int.to(torch.float32)
+        q_bf = q_int.to(torch.bfloat16)
+        k_i8 = torch.randint(-64, 65, (batch, k_blocks, d_idx), device=dev, generator=gen).to(
+            torch.int8
+        )
+        k_sc = torch.ones((batch, k_blocks), device=dev, dtype=torch.float32)
+        w = (
+            torch.randint(-3, 4, (batch, seq_q, h_idx), device=dev, generator=gen).to(torch.float32)
+            if use_w
+            else None
+        )
+        # Exercise short-row skip (<= top_k) and long-row fused/parallel paths.
+        if force_short:
+            nkb = torch.tensor([top_k // 2], dtype=torch.int32, device=dev)
+        elif batch == 2:
+            nkb = torch.tensor([top_k // 2, k_blocks - 7], dtype=torch.int32, device=dev)
+        else:
+            nkb = torch.tensor([k_blocks - 3], dtype=torch.int32, device=dev)
+        q_off = torch.full((batch,), k_blocks * k_group - seq_q, dtype=torch.int32, device=dev)
+
+        with torch.inference_mode():
+            got_ids, got_cnt, got_ts, got_tl = sparse_indexer_topk(
+                q_bf,
+                k_i8,
+                top_k,
+                head_weights=w,
+                k_group=k_group,
+                scale=1.0,
+                is_causal=True,
+                window_left=win_l,
+                query_offset=q_off,
+                num_key_blocks=nkb,
+                return_open_tail=True,
+                key_scales=k_sc,
+            )
+        ref_ids, ref_cnt, ref_ts, ref_tl = sparse_indexer_topk_reference(
+            q_f,
+            k_i8.to(torch.float32),
+            top_k,
+            head_weights=w,
+            k_group=k_group,
+            scale=1.0,
+            is_causal=True,
+            window_left=win_l,
+            query_offset=q_off,
+            num_key_blocks=nkb,
+            return_open_tail=True,
+        )
+        assert torch.equal(got_cnt, ref_cnt)
+        assert torch.equal(got_ts, ref_ts)
+        assert torch.equal(got_tl, ref_tl)
+        assert torch.equal(got_ids, ref_ids)
+
+
+@pytest.mark.gpu
+@_REQUIRE_GPU
+def test_sparse_indexer_topk_inreg_finalize_float_and_tie_edges() -> None:
+    """Verify in-register Stage 3 finalize on float MTP, exact-boundary, and tie-break edges."""
+    dev = torch.device("cuda:0")
+    gen = torch.Generator(device=dev).manual_seed(9102)
+
+    # 1. BF16 & FP16 parallel radix path at KV=64K (k_blocks=16384) with sliding window & tail.
+    for dt in (torch.bfloat16, torch.float16):
+        q_fp = torch.randn((1, 4, 4, 128), device=dev, dtype=dt, generator=gen)
+        k_fp = torch.randn((1, 16384, 128), device=dev, dtype=dt, generator=gen)
+        q_off_s = 16384 * 4 - 4
+        with torch.inference_mode():
+            g_ids, g_cnt, g_ts, g_tl = sparse_indexer_topk(
+                q_fp,
+                k_fp,
+                512,
+                k_group=4,
+                is_causal=True,
+                window_left=32768,
+                query_offset=q_off_s,
+                return_open_tail=True,
+            )
+        r_ids, r_cnt, r_ts, r_tl = sparse_indexer_topk_reference(
+            q_fp,
+            k_fp,
+            512,
+            k_group=4,
+            is_causal=True,
+            window_left=32768,
+            query_offset=q_off_s,
+            return_open_tail=True,
+        )
+        assert torch.equal(g_ts, r_ts)
+        assert torch.equal(g_tl, r_tl)
+        _assert_topk_close(g_ids, g_cnt, r_ids, r_cnt, query=q_fp, key=k_fp, tol=2e-2)
+
+    # 2. Exact tie-breaking inside fused score+hist + in-register finalize (exact boundary & ties).
+    k_blocks = 16384
+    top_k = 512
+    q_tie = torch.ones((1, 1, 4, 128), device=dev, dtype=torch.bfloat16)
+    k_sc_1 = torch.ones((1, k_blocks), device=dev, dtype=torch.float32)
+
+    # Exact boundary (n_cands == top_k): top_k blocks at +127, rest at -127 (score 0).
+    k_exact = torch.full((1, k_blocks, 128), -127, device=dev, dtype=torch.int8)
+    chosen = torch.arange(5, 5 + top_k * 17, 17, device=dev)
+    k_exact[0, chosen] = 127
+    with torch.inference_mode():
+        e_ids, e_cnt = sparse_indexer_topk(
+            q_tie, k_exact, top_k, is_causal=False, scale=1.0, key_scales=k_sc_1
+        )
+    assert torch.equal(e_cnt, torch.tensor([[top_k]], dtype=torch.int32, device=dev))
+    assert torch.equal(e_ids[0, 0], chosen.to(torch.int32))
+
+    # Moderate ties (1000 tied blocks <= REG_CAP -> exercises _inreg_select_id_tiebreak).
+    k_mod = torch.full((1, k_blocks, 128), -127, device=dev, dtype=torch.int8)
+    k_mod[0, 11 : 11 + 1000 * 13 : 13] = 40
+    k_mod[0, [100, 5000, 15000]] = 120
+    with torch.inference_mode():
+        m_ids, m_cnt = sparse_indexer_topk(
+            q_tie, k_mod, top_k, is_causal=False, scale=1.0, key_scales=k_sc_1
+        )
+    rm_ids, rm_cnt = sparse_indexer_topk_reference(
+        q_tie.to(torch.float32), k_mod.to(torch.float32), top_k, is_causal=False, scale=1.0
+    )
+    assert torch.equal(m_cnt, rm_cnt)
+    assert torch.equal(m_ids, rm_ids)
+
+
+@pytest.mark.gpu
+@_REQUIRE_GPU
+def test_sparse_indexer_topk_int8_qsubs_k_reuse_parity() -> None:
+    """Verify exact INT8 parity for Q_SUBS > 1 K-reuse tiles (DSA H=64 & Qwen4 H=4)."""
+    dev = torch.device("cuda:0")
+    gen = torch.Generator(device=dev).manual_seed(9202)
+
+    for batch, seq_q, h_idx, k_blocks, top_k, k_group, win_l, use_w in [
+        # DSA H=64, Q=36 -> Q_SUBS=16 (2 full groups + partial 4-row tail), mixed diagonal/short
+        (2, 36, 64, 512, 16, 1, 256, True),
+        # Qwen4 H=4, Q=40 -> Q_SUBS=2 (1 full 32-row group + partial 8-row tail), causal + window
+        (2, 40, 4, 512, 32, 4, 128, False),
+    ]:
+        q_int = torch.randint(-64, 65, (batch, seq_q, h_idx, 128), device=dev, generator=gen)
+        q_int[..., 0] = 127
+        q_f = q_int.to(torch.float32)
+        q_bf = q_int.to(torch.bfloat16)
+        k_i8 = torch.randint(-64, 65, (batch, k_blocks, 128), device=dev, generator=gen).to(
+            torch.int8
+        )
+        k_sc = torch.ones((batch, k_blocks), device=dev, dtype=torch.float32)
+        w = (
+            torch.randint(-3, 4, (batch, seq_q, h_idx), device=dev, generator=gen).to(torch.float32)
+            if use_w
+            else None
+        )
+        # b=0 starts near 0 (exercises visible <= top_k & partial causal diagonal inside Q_SUBS);
+        # b=1 sits deep inside context (exercises all_in_window=True fast path).
+        q_off = torch.tensor([0, k_blocks * k_group - seq_q], dtype=torch.int32, device=dev)
+        nkb = torch.tensor([k_blocks - 10, k_blocks], dtype=torch.int32, device=dev)
+
+        with torch.inference_mode():
+            got_ids, got_cnt, got_ts, got_tl = sparse_indexer_topk(
+                q_bf,
+                k_i8,
+                top_k,
+                head_weights=w,
+                k_group=k_group,
+                scale=1.0,
+                is_causal=True,
+                window_left=win_l,
+                query_offset=q_off,
+                num_key_blocks=nkb,
+                return_open_tail=True,
+                key_scales=k_sc,
+            )
+        ref_ids, ref_cnt, ref_ts, ref_tl = sparse_indexer_topk_reference(
+            q_f,
+            k_i8.to(torch.float32),
+            top_k,
+            head_weights=w,
+            k_group=k_group,
+            scale=1.0,
+            is_causal=True,
+            window_left=win_l,
+            query_offset=q_off,
+            num_key_blocks=nkb,
+            return_open_tail=True,
+        )
+        assert torch.equal(got_cnt, ref_cnt)
+        assert torch.equal(got_ts, ref_ts)
+        assert torch.equal(got_tl, ref_tl)
+        assert torch.equal(got_ids, ref_ids)
+
+
+@pytest.mark.gpu
+@_REQUIRE_GPU
+def test_sparse_indexer_topk_2pass_1cta_all_branches_determinism() -> None:
+    """Verify exact determinism across every branch of 2-pass 1-CTA radix selection.
+
+    Uses ``seq_q=200`` (>= 170 SMs on RTX 5090) and ``k_blocks=8192`` so NVIDIA and AMD
+    schedules both select the 2-pass 1-CTA path with ``cand_cap=4096`` and ``REG_CAP=2048``.
+    """
+    dev = torch.device("cuda:0")
+    gen = torch.Generator(device=dev).manual_seed(9303)
+    seq_q, k_blocks, top_k = 200, 8192, 256
+
+    # Build a shared key matrix whose per-row dot products exercise all 5 1-CTA branches:
+    # We use Q[:, r, :, :] crafted per row against K = [8192, 128] float32.
+    k = torch.zeros((1, k_blocks, 128), device=dev, dtype=torch.float32)
+    # Dim 0: random distinct positive scores
+    k[0, :, 0] = torch.rand((k_blocks,), device=dev, generator=gen) * 10.0 + 0.1
+    # Dim 1: exact boundary (exactly top_k blocks = 100.0, rest = 0.0)
+    exact_idx = torch.arange(7, 7 + top_k * 29, 29, device=dev)
+    k[0, exact_idx, 1] = 100.0
+    # Dim 2: exact all-zero ties (only 5 spikes > 0, rest == 0.0 -> exact_zero fast exit)
+    k[0, [50, 999, 4096, 7000, 8191], 2] = 50.0
+    # Dim 3: moderate ties inside REG_CAP=2048 (800 blocks tied at 5.0, 20 spikes at 20.0)
+    k[0, 13 : 13 + 800 * 9 : 9, 3] = 5.0
+    k[0, 100 : 100 + 20 * 300 : 300, 3] = 20.0
+    # Dim 4: multi-tile compacted ties (2500 blocks tied at 5.0 -> REG_CAP < n_cands <= cand_cap)
+    k[0, 5 : 5 + 2500 * 3 : 3, 4] = 5.0
+    k[0, [2, 1000, 6000], 4] = 20.0
+    # Dim 5: massive positive non-zero ties (6000 blocks tied at 5.0 -> n_cands > cand_cap overflow)
+    k[0, 100:6100, 5] = 5.0
+    k[0, [10, 4000, 7900], 5] = 20.0
+
+    q = torch.zeros((1, seq_q, 4, 128), device=dev, dtype=torch.float32)
+    for r in range(seq_q):
+        dim_sel = r % 6
+        q[0, r, 0, dim_sel] = 1.0
+
+    with torch.inference_mode():
+        got_ids, got_cnt = sparse_indexer_topk(
+            q, k, top_k, is_causal=False, scale=1.0, window_left=None
+        )
+    # Check all 6 distinct branch archetypes against exact reference.
+    for r in range(6):
+        ref_ids, ref_cnt = sparse_indexer_topk_reference(
+            q[:, r : r + 1], k, top_k, is_causal=False, scale=1.0, window_left=None
+        )
+        assert torch.equal(got_cnt[:, r : r + 1], ref_cnt), f"branch {r} count mismatch"
+        assert torch.equal(got_ids[:, r : r + 1], ref_ids), f"branch {r} ids mismatch"
+
+    # Also test sliding window (b_start > 0) with ties at the window boundary in 1-CTA mode.
+    with torch.inference_mode():
+        w_ids, w_cnt, w_ts, w_tl = sparse_indexer_topk(
+            q,
+            k,
+            top_k,
+            k_group=1,
+            scale=1.0,
+            is_causal=True,
+            window_left=4096,
+            query_offset=k_blocks - seq_q,
+            return_open_tail=True,
+        )
+    for r in (0, 1, 2, 3, 4, 5, seq_q - 1):
+        ref_ids, ref_cnt, ref_ts, ref_tl = sparse_indexer_topk_reference(
+            q[:, r : r + 1],
+            k,
+            top_k,
+            k_group=1,
+            scale=1.0,
+            is_causal=True,
+            window_left=4096,
+            query_offset=k_blocks - seq_q + r,
+            return_open_tail=True,
+        )
+        assert torch.equal(w_cnt[:, r : r + 1], ref_cnt)
+        assert torch.equal(w_ts[:, r : r + 1], ref_ts)
+        assert torch.equal(w_tl[:, r : r + 1], ref_tl)
+        assert torch.equal(w_ids[:, r : r + 1], ref_ids)

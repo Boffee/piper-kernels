@@ -24,6 +24,7 @@ from .kernels import (
     _sparse_indexer_radix_filter_kernel,
     _sparse_indexer_radix_finalize_kernel,
     _sparse_indexer_radix_hist_kernel,
+    _sparse_indexer_score_hist_kernel,
     _sparse_indexer_score_kernel,
     _sparse_indexer_short_fill_kernel,
     hist_workspace_stride,
@@ -196,6 +197,7 @@ def sparse_indexer_topk_triton(  # noqa: PLR0912, PLR0913, PLR0915
             dtype=torch.int32,
             device=device,
         )
+    if radix_sched.cand_cap > 0:
         cand_u = torch.empty(
             (max_chunk_rows, radix_sched.cand_cap), dtype=torch.uint32, device=device
         )
@@ -204,6 +206,17 @@ def sparse_indexer_topk_triton(  # noqa: PLR0912, PLR0913, PLR0915
         )
 
     top_k_pad = max(16, next_power_of_2(top_k))
+    clear_hist = seq_q > q_chunk_size
+
+    # Fused INT8 decode score + inline Q quant + SMEM-aggregated Pass-0 histogram.
+    use_fused_score_hist = (
+        is_int8_keys
+        and radix_sched.use_parallel_hist
+        and radix_sched.fused_score_hist_splits > 0
+        and hist_buf is not None
+        and h_idx <= radix_sched.fused_score_hist_max_h
+        and d_idx <= 128
+    )
 
     score_q = query
     score_w = w_buf
@@ -211,14 +224,14 @@ def sparse_indexer_topk_triton(  # noqa: PLR0912, PLR0913, PLR0915
     score_has_weights = has_weights
     k_sc_buf = key_scales if key_scales is not None else query
     stride_ksb = key_scales.stride(0) if key_scales is not None else 0
-    if is_int8_keys:
+    if is_int8_keys and not use_fused_score_hist:
         score_q = torch.empty((batch, seq_q, h_idx, d_idx), dtype=torch.int8, device=device)
         score_w = torch.empty((batch, seq_q, h_idx), dtype=torch.float32, device=device)
         score_swb, score_swq, score_swh = score_w.stride(0), score_w.stride(1), score_w.stride(2)
         score_has_weights = True
 
     with device_context(device):
-        if is_int8_keys:
+        if is_int8_keys and not use_fused_score_hist:
             q_quant_bd = max(16, next_power_of_2(d_idx))
             _sparse_indexer_quantize_q_int8_kernel[(seq_q * h_idx, batch)](
                 query,
@@ -248,70 +261,29 @@ def sparse_indexer_topk_triton(  # noqa: PLR0912, PLR0913, PLR0915
             cur_q = min(q_chunk_size, seq_q - q_start)
             cur_rows = batch * cur_q
 
-            num_k_tiles = triton.cdiv(k_blocks, block_k)
-            num_q_tiles = triton.cdiv(cur_q, block_q)
-            score_grid = (
-                (num_q_tiles, num_k_tiles, batch)
-                if score_sched.swap_grid
-                else (num_k_tiles, num_q_tiles, batch)
-            )
-            _sparse_indexer_score_kernel[score_grid](
-                score_q,
-                key,
-                k_sc_buf,
-                score_w,
-                q_off_buf,
-                nkb_buf,
-                u_buf,
-                score_q.stride(0),
-                score_q.stride(1),
-                score_q.stride(2),
-                key.stride(0),
-                key.stride(1),
-                stride_ksb,
-                score_swb,
-                score_swq,
-                score_swh,
-                u_buf.stride(0),
-                u_buf.stride(1),
-                q_start,
-                query_offset_scalar,
-                cur_q,
-                k_blocks,
-                h_idx,
-                d_idx,
-                top_k,
-                k_group,
-                window_left,
-                eff_right,
-                scale,
-                IS_INT8=is_int8_keys,
-                HAS_WEIGHTS=score_has_weights,
-                HAS_Q_OFFSETS=has_q_off,
-                HAS_NUM_KEY_BLOCKS=has_nkb,
-                USE_IEEE_DOT=use_ieee_dot,
-                SINGLE_H_CHUNK=h_idx <= block_h,
-                EXACT_H=h_idx == block_h,
-                SWAP_GRID=score_sched.swap_grid,
-                BLOCK_Q=block_q,
-                BLOCK_H=block_h,
-                BLOCK_K=block_k,
-                BLOCK_D=block_d,
-                num_warps=score_sched.num_warps,
-                num_stages=score_sched.num_stages,
-            )
-
-            if (
-                radix_sched.use_parallel_hist
-                and hist_buf is not None
-                and cand_u is not None
-                and cand_ids is not None
-            ):
-                _sparse_indexer_radix_hist_kernel[(radix_sched.num_splits, cur_rows)](
-                    u_buf,
+            if use_fused_score_hist and hist_buf is not None:
+                fused_bh = max(16, next_power_of_2(h_idx))
+                fused_bd = max(32, next_power_of_2(d_idx))
+                _sparse_indexer_score_hist_kernel[
+                    (radix_sched.fused_score_hist_splits, cur_q, batch)
+                ](
+                    query,
+                    key,
+                    k_sc_buf,
+                    w_buf,
                     q_off_buf,
                     nkb_buf,
+                    u_buf,
                     hist_buf,
+                    query.stride(0),
+                    query.stride(1),
+                    query.stride(2),
+                    key.stride(0),
+                    key.stride(1),
+                    stride_ksb,
+                    stride_wb,
+                    stride_wq,
+                    stride_wh,
                     u_buf.stride(0),
                     u_buf.stride(1),
                     hist_buf.stride(0),
@@ -319,17 +291,113 @@ def sparse_indexer_topk_triton(  # noqa: PLR0912, PLR0913, PLR0915
                     query_offset_scalar,
                     cur_q,
                     k_blocks,
+                    h_idx,
+                    d_idx,
                     top_k,
-                    radix_sched.num_splits,
+                    radix_sched.fused_score_hist_splits,
                     k_group,
                     window_left,
                     eff_right,
+                    scale,
+                    HAS_WEIGHTS=has_weights,
                     HAS_Q_OFFSETS=has_q_off,
                     HAS_NUM_KEY_BLOCKS=has_nkb,
+                    EXACT_H=h_idx == fused_bh,
+                    EXACT_D=d_idx == fused_bd,
                     HIST_BITS=radix_sched.hist_bits,
-                    BLOCK_N=radix_sched.block_n,
-                    num_warps=radix_sched.hist_warps,
+                    BLOCK_H=fused_bh,
+                    BLOCK_K=radix_sched.fused_score_hist_block_k,
+                    BLOCK_D=fused_bd,
+                    num_warps=4,
+                    num_stages=2,
                 )
+            else:
+                q_subs = score_sched.q_subs if (is_int8_keys and d_idx <= block_d) else 1
+                num_k_tiles = triton.cdiv(k_blocks, block_k)
+                num_q_tiles = triton.cdiv(cur_q, block_q * q_subs)
+                score_grid = (
+                    (num_q_tiles, num_k_tiles, batch)
+                    if score_sched.swap_grid
+                    else (num_k_tiles, num_q_tiles, batch)
+                )
+                _sparse_indexer_score_kernel[score_grid](
+                    score_q,
+                    key,
+                    k_sc_buf,
+                    score_w,
+                    q_off_buf,
+                    nkb_buf,
+                    u_buf,
+                    score_q.stride(0),
+                    score_q.stride(1),
+                    score_q.stride(2),
+                    key.stride(0),
+                    key.stride(1),
+                    stride_ksb,
+                    score_swb,
+                    score_swq,
+                    score_swh,
+                    u_buf.stride(0),
+                    u_buf.stride(1),
+                    q_start,
+                    query_offset_scalar,
+                    cur_q,
+                    k_blocks,
+                    h_idx,
+                    d_idx,
+                    top_k,
+                    k_group,
+                    window_left,
+                    eff_right,
+                    scale,
+                    IS_INT8=is_int8_keys,
+                    HAS_WEIGHTS=score_has_weights,
+                    HAS_Q_OFFSETS=has_q_off,
+                    HAS_NUM_KEY_BLOCKS=has_nkb,
+                    USE_IEEE_DOT=use_ieee_dot,
+                    SINGLE_H_CHUNK=h_idx <= block_h,
+                    EXACT_H=h_idx == block_h,
+                    EXACT_D=(d_idx % block_d) == 0,
+                    SWAP_GRID=score_sched.swap_grid,
+                    BLOCK_Q=block_q,
+                    BLOCK_H=block_h,
+                    BLOCK_K=block_k,
+                    BLOCK_D=block_d,
+                    Q_SUBS=q_subs,
+                    num_warps=score_sched.num_warps,
+                    num_stages=score_sched.num_stages,
+                )
+
+            if (
+                radix_sched.use_parallel_hist
+                and hist_buf is not None
+                and cand_u is not None
+                and cand_ids is not None
+            ):
+                if not use_fused_score_hist:
+                    _sparse_indexer_radix_hist_kernel[(radix_sched.num_splits, cur_rows)](
+                        u_buf,
+                        q_off_buf,
+                        nkb_buf,
+                        hist_buf,
+                        u_buf.stride(0),
+                        u_buf.stride(1),
+                        hist_buf.stride(0),
+                        q_start,
+                        query_offset_scalar,
+                        cur_q,
+                        k_blocks,
+                        top_k,
+                        radix_sched.num_splits,
+                        k_group,
+                        window_left,
+                        eff_right,
+                        HAS_Q_OFFSETS=has_q_off,
+                        HAS_NUM_KEY_BLOCKS=has_nkb,
+                        HIST_BITS=radix_sched.hist_bits,
+                        BLOCK_N=radix_sched.block_n,
+                        num_warps=radix_sched.hist_warps,
+                    )
                 _sparse_indexer_radix_filter_kernel[(radix_sched.num_splits, cur_rows)](
                     u_buf,
                     q_off_buf,
@@ -390,12 +458,19 @@ def sparse_indexer_topk_triton(  # noqa: PLR0912, PLR0913, PLR0915
                     STORE_OPEN_TAIL=return_open_tail,
                     HIST_BITS=radix_sched.hist_bits,
                     BLOCK_N=radix_sched.finalize_block_n,
+                    REG_CAP=radix_sched.finalize_reg_cap,
                     TOP_K_PAD=top_k_pad,
+                    CLEAR_HIST=clear_hist,
                     num_warps=radix_sched.finalize_warps,
                 )
             else:
+                cu_1cta = cand_u if cand_u is not None else u_buf
+                ci_1cta = cand_ids if cand_ids is not None else out_ids
+                stride_cand_1cta = cand_u.stride(0) if cand_u is not None else 0
                 _sparse_indexer_radix_1cta_kernel[(cur_rows,)](
                     u_buf,
+                    cu_1cta,
+                    ci_1cta,
                     q_off_buf,
                     nkb_buf,
                     out_ids,
@@ -404,6 +479,7 @@ def sparse_indexer_topk_triton(  # noqa: PLR0912, PLR0913, PLR0915
                     out_tail_lens,
                     u_buf.stride(0),
                     u_buf.stride(1),
+                    stride_cand_1cta,
                     out_ids.stride(0),
                     out_ids.stride(1),
                     out_counts.stride(0),
@@ -413,14 +489,16 @@ def sparse_indexer_topk_triton(  # noqa: PLR0912, PLR0913, PLR0915
                     cur_q,
                     k_blocks,
                     top_k,
+                    radix_sched.cand_cap,
                     k_group,
                     window_left,
                     eff_right,
                     HAS_Q_OFFSETS=has_q_off,
                     HAS_NUM_KEY_BLOCKS=has_nkb,
                     STORE_OPEN_TAIL=return_open_tail,
-                    USE_11BIT=radix_sched.use_11bit_1cta,
+                    HIST_BITS=radix_sched.hist_bits,
                     BLOCK_N=radix_sched.single_cta_block_n,
+                    REG_CAP=radix_sched.single_cta_reg_cap,
                     num_warps=radix_sched.single_cta_warps,
                 )
 

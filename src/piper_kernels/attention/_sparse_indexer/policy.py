@@ -13,6 +13,7 @@ import torch
 
 # Maximum top_k handled by Stage 3 in-register tl.sort on compacted candidates.
 PARALLEL_HIST_MAX_TOP_K = 2048
+_PORTABLE_CAND_WORKSPACE_MAX_BYTES = 16 * 1024 * 1024
 
 
 def next_power_of_2(n: int) -> int:
@@ -20,6 +21,22 @@ def next_power_of_2(n: int) -> int:
     if n <= 1:
         return 1
     return 1 << (n - 1).bit_length()
+
+
+def resolve_single_cta_cand_cap(
+    max_chunk_rows: int,
+    k_blocks: int,
+    top_k: int,
+    *,
+    max_bytes: int,
+) -> int:
+    """Resolve bounded per-row candidate capacity for 2-pass 1-CTA radix (0 when single-tile)."""
+    if k_blocks <= 2048:
+        return 0
+    mem_cap = max_bytes // (8 * max(1, max_chunk_rows))
+    desired_cap = max(4096, 4 * top_k)
+    cand_cap = min(k_blocks, desired_cap, mem_cap)
+    return 0 if cand_cap < top_k else cand_cap
 
 
 def resolve_qh_tiling(q_chunk: int, h_idx: int) -> tuple[int, int]:
@@ -46,6 +63,7 @@ class SparseIndexerScoreSchedule:
     num_warps: int
     num_stages: int
     swap_grid: bool
+    q_subs: int = 1
 
 
 @dataclass(frozen=True, slots=True)
@@ -53,17 +71,21 @@ class SparseIndexerRadixSchedule:
     """Resolved launch schedule for sparse indexer radix selection."""
 
     use_parallel_hist: bool
-    use_11bit_1cta: bool
     num_splits: int
     cand_cap: int
     block_n: int
     finalize_block_n: int
+    finalize_reg_cap: int
     hist_warps: int
     filter_warps: int
     finalize_warps: int
     single_cta_block_n: int
+    single_cta_reg_cap: int
     single_cta_warps: int
-    hist_bits: int = 11
+    hist_bits: int = 10
+    fused_score_hist_splits: int = 0
+    fused_score_hist_max_h: int = 0
+    fused_score_hist_block_k: int = 128
 
 
 def select_portable_score_schedule(
@@ -100,8 +122,8 @@ def select_portable_radix_schedule(
     k_blocks: int,
     top_k: int,
 ) -> SparseIndexerRadixSchedule:
-    """Select portable radix schedule defaults (validated on AMD RDNA4 32-WGP)."""
-    single_cta_bn = 2048 if k_blocks >= 2048 else max(256, next_power_of_2(k_blocks))
+    """Select portable radix schedule defaults (validated across CUDA and ROCm)."""
+    single_cta_bn = min(2048, max(256, next_power_of_2(k_blocks)))
     use_parallel = top_k <= PARALLEL_HIST_MAX_TOP_K and max_chunk_rows <= 16 and k_blocks >= 8192
     num_splits = 1
     if use_parallel:
@@ -109,32 +131,39 @@ def select_portable_radix_schedule(
         by_k = k_blocks // 2048
         num_splits = min(32, by_rows, by_k)
     if num_splits < 2:
+        cand_cap = resolve_single_cta_cand_cap(
+            max_chunk_rows, k_blocks, top_k, max_bytes=_PORTABLE_CAND_WORKSPACE_MAX_BYTES
+        )
         return SparseIndexerRadixSchedule(
             use_parallel_hist=False,
-            use_11bit_1cta=False,
             num_splits=1,
-            cand_cap=0,
+            cand_cap=cand_cap,
             block_n=2048,
             finalize_block_n=1024,
+            finalize_reg_cap=1024,
             hist_warps=4,
             filter_warps=4,
             finalize_warps=4,
             single_cta_block_n=single_cta_bn,
+            single_cta_reg_cap=2048,
             single_cta_warps=8,
+            hist_bits=10,
         )
     cand_cap = min(k_blocks, max(8192, 4 * top_k))
     return SparseIndexerRadixSchedule(
         use_parallel_hist=True,
-        use_11bit_1cta=False,
         num_splits=num_splits,
         cand_cap=cand_cap,
         block_n=2048,
         finalize_block_n=1024,
+        finalize_reg_cap=1024,
         hist_warps=4,
         filter_warps=4,
         finalize_warps=4,
         single_cta_block_n=single_cta_bn,
+        single_cta_reg_cap=2048,
         single_cta_warps=8,
+        hist_bits=10,
     )
 
 
@@ -144,6 +173,7 @@ __all__ = [
     "SparseIndexerScoreSchedule",
     "next_power_of_2",
     "resolve_qh_tiling",
+    "resolve_single_cta_cand_cap",
     "select_portable_radix_schedule",
     "select_portable_score_schedule",
 ]
