@@ -28,6 +28,7 @@ from torch.nn import functional as F  # noqa: N812
 from torch.profiler import ProfilerActivity, profile
 from triton.backends.compiler import GPUTarget
 
+from piper_kernels import linear_prepared, prepare_input
 from piper_kernels.ops._linear.convrot.trellis import reference as trellis_reference
 from piper_kernels.ops._linear.convrot.trellis._compile import compile_trellis_kernels
 from piper_kernels.ops._linear.convrot.trellis.triton import linear as triton_trellis_linear
@@ -3905,13 +3906,267 @@ def test_gpu_rdna4_padded_grid_dispatch_and_int8_parity(
         return orig_run(self, *args, grid=grid, **kwargs)  # type: ignore[misc]
 
     monkeypatch.setattr(triton.runtime.JITFunction, "run", _recording_run)
-    actual, launched = _record_triton_launches(lambda: F.linear(x, weight, bias))
+    # K=2048 M=1 now takes the single-launch fused kernel on F.linear; exercise the
+    # prepared GEMV padded-grid contract explicitly via linear_prepared there.
+    use_prepared = (
+        expected_kernel == "trellis_int8_dot4_gemv_kernel"
+        and in_features
+        in (
+            1024,
+            2048,
+            4096,
+        )
+        and rows <= 4
+    )
+    if use_prepared:
+        prepared = prepare_input(x, weight)
+        actual, launched = _record_triton_launches(lambda: linear_prepared(prepared, weight, bias))
+    else:
+        actual, launched = _record_triton_launches(lambda: F.linear(x, weight, bias))
     assert expected_kernel in launched
     if expected_grid_n is not None:
         gemv_grids = [g for name, g in captured_grids if name == expected_kernel]
         assert gemv_grids, f"expected {expected_kernel} launch grid capture"
         assert gemv_grids[-1][0] == expected_grid_n
     assert torch.equal(actual, F.linear(x, decoded_int8, bias))
+
+
+@pytest.mark.parametrize("arch", ["gfx1200", "gfx1201"])
+@pytest.mark.parametrize(
+    ("rows", "out_features", "in_features", "dtype", "bias_dtype"),
+    [
+        (1, 2048, 4096, torch.bfloat16, None),
+        (2, 2048, 4096, torch.bfloat16, torch.bfloat16),
+        (4, 2048, 4096, torch.bfloat16, torch.float32),
+        (1, 4096, 2048, torch.float16, torch.float16),
+        (4, 6144, 2048, torch.float32, torch.float32),
+        (4, 2048, 1024, torch.bfloat16, None),
+    ],
+    ids=[
+        "out-proj-m1-bf16",
+        "out-proj-m2-bf16-bias",
+        "out-proj-m4-bf16-fp32bias",
+        "k2048-n4096-m1-fp16",
+        "k2048-n6144-m4-fp32",
+        "k1024-n2048-m4-bf16",
+    ],
+)
+def test_rdna4_fused_rotquant_gemv_offline_compile_zero_spills(
+    arch: str,
+    rows: int,
+    out_features: int,
+    in_features: int,
+    dtype: torch.dtype,
+    bias_dtype: torch.dtype | None,
+) -> None:
+    target = GPUTarget("hip", arch, 32)
+    kernels = _compile_and_assert_zero_spills(
+        target,
+        rows=rows,
+        out_features=out_features,
+        input_features=in_features,
+        block_size=256,
+        input_dtype=dtype,
+        bias_dtype=bias_dtype,
+        num_sms=32 if arch == "gfx1200" else 64,
+    )
+    assert "fused_rotquant_gemv" in kernels
+    amdgcn = kernels["fused_rotquant_gemv"].asm["amdgcn"]
+    assert "v_dot4_i32_i8" in amdgcn
+    assert "ds_bpermute_b32" in amdgcn
+
+
+def test_rdna4_fused_rotquant_gemv_policy_exclusions() -> None:
+    target = GPUTarget("hip", "gfx1201", 32)
+    # Huge N (lm_head), M > 4, non-256 block_size, and unsupported K fall back to prepared GEMV.
+    for rows, out_f, in_f, bs in (
+        (1, 248320, 2048, 256),
+        (5, 2048, 4096, 256),
+        (1, 2048, 4096, 128),
+        (1, 2048, 512, 256),
+        (1, 2048, 8192, 256),
+    ):
+        kernels = compile_trellis_kernels(
+            target,
+            rows=rows,
+            out_features=out_f,
+            input_features=in_f,
+            block_size=bs,
+            input_dtype=torch.bfloat16,
+            num_sms=64,
+            compile_fn=lambda src, _t, _o: src,  # type: ignore[arg-type, return-value]
+        )
+        assert "fused_rotquant_gemv" not in kernels, (rows, out_f, in_f, bs)
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not rdna4_available(), reason="requires supported RDNA4 GPU")
+@pytest.mark.parametrize(
+    ("out_features", "in_features", "rows", "dtype"),
+    [
+        (2048, 4096, 1, torch.bfloat16),
+        (2048, 4096, 2, torch.bfloat16),
+        (2048, 4096, 3, torch.bfloat16),
+        (2048, 4096, 4, torch.bfloat16),
+        (2051, 4096, 1, torch.float16),
+        (2051, 4096, 4, torch.float32),
+        (17, 2048, 4, torch.bfloat16),
+        (6144, 2048, 1, torch.bfloat16),
+        (6144, 2048, 4, torch.float16),
+        (2048, 1024, 4, torch.bfloat16),
+    ],
+    ids=[
+        "out-proj-m1-bf16",
+        "out-proj-m2-bf16",
+        "out-proj-m3-bf16",
+        "out-proj-m4-bf16",
+        "odd-n2051-k4096-m1-fp16",
+        "odd-n2051-k4096-m4-fp32",
+        "tiny-n17-k2048-m4-bf16",
+        "wide-n6144-k2048-m1-bf16",
+        "wide-n6144-k2048-m4-fp16",
+        "k1024-n2048-m4-bf16",
+    ],
+)
+def test_gpu_rdna4_fused_rotquant_gemv_bit_exact_parity(
+    out_features: int,
+    in_features: int,
+    rows: int,
+    dtype: torch.dtype,
+) -> None:
+    weight = _make_weight(
+        out_features,
+        in_features,
+        block_size=256,
+        group_size=256,
+        dtype=dtype,
+        device="cuda",
+        row_widths=_variable_row_widths(out_features, 256),
+        seed=1500 + out_features + in_features + rows,
+    )
+    decoded_int8 = _decode_trellis_to_int8(
+        weight.bitstreams,
+        weight.block_scales,
+        weight.scale,
+        weight.row_offsets,
+        block_size=256,
+        group_size=256,
+        logical_dtype=dtype,
+    )
+    torch.manual_seed(1520 + rows)
+    x = torch.randn(rows, in_features, dtype=dtype, device="cuda") * 0.1
+    biases: list[torch.Tensor | None] = [
+        None,
+        torch.randn(out_features, dtype=dtype, device="cuda") * 0.05,
+    ]
+    if dtype is not torch.float32:
+        biases.append(torch.randn(out_features, dtype=torch.float32, device="cuda") * 0.05)
+
+    for bias in biases:
+        actual, launched = _record_triton_launches(lambda b=bias: F.linear(x, weight, b))
+        assert launched == ["trellis_fused_rotquant_gemv_kernel"], launched
+        expected_prep = linear_prepared(prepare_input(x, weight), weight, bias)
+        assert torch.equal(actual, expected_prep)
+        expected_i8 = F.linear(x, decoded_int8, bias)
+        if dtype is torch.float32:
+            torch.testing.assert_close(actual, expected_i8, rtol=1e-5, atol=1e-5)
+        else:
+            assert torch.equal(actual, expected_i8)
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not rdna4_available(), reason="requires supported RDNA4 GPU")
+def test_gpu_rdna4_fused_rotquant_gemv_edge_cases_compile_and_hip_graph() -> None:
+    out_features, in_features = 2048, 4096
+    row_widths = _variable_row_widths(out_features, 256)
+    weight = _make_weight(
+        out_features,
+        in_features,
+        block_size=256,
+        group_size=256,
+        dtype=torch.bfloat16,
+        device="cuda",
+        row_widths=row_widths,
+        seed=1540,
+    )
+    decoded_int8 = _decode_trellis_to_int8(
+        weight.bitstreams,
+        weight.block_scales,
+        weight.scale,
+        weight.row_offsets,
+        block_size=256,
+        group_size=256,
+        logical_dtype=torch.bfloat16,
+    )
+    bias = torch.randn(out_features, dtype=torch.bfloat16, device="cuda") * 0.05
+
+    # 1. Non-zero row_offsets[0] slice invariance via row_slice_plan.
+    plan = weight.row_slice_plan(17, 1043, cpu_slots={"row_offsets": weight.row_offsets.cpu()})
+    tensors, _ = weight.as_storage()
+    sliced_slots = {
+        name: (
+            tensors[name]
+            if span is None
+            else tensors[name]
+            .reshape(-1)
+            .narrow(0, span.offset, math.prod(span.shape))
+            .view(span.shape)
+        )
+        for name, span in plan.slots.items()
+    }
+    sliced = ConvRotTrellisTensor.from_storage(sliced_slots, plan.metadata)
+    assert int(sliced.row_offsets[0].item()) > 0
+    x4 = torch.randn(4, in_features, dtype=torch.bfloat16, device="cuda") * 0.1
+    sliced_out, sliced_launched = _record_triton_launches(
+        lambda: F.linear(x4, sliced, bias[17:1043])
+    )
+    assert sliced_launched == ["trellis_fused_rotquant_gemv_kernel"]
+    assert torch.equal(sliced_out, F.linear(x4, decoded_int8, bias)[:, 17:1043])
+
+    # 2. Unaligned contiguous input view runs bit-exact directly on the fused kernel.
+    unaligned_buf = torch.randn(in_features + 1, dtype=torch.bfloat16, device="cuda") * 0.1
+    unaligned_x = unaligned_buf[1:].view(1, in_features)
+    assert unaligned_x.is_contiguous()
+    assert unaligned_x.data_ptr() % 8 != 0
+    unaligned_out, unaligned_launched = _record_triton_launches(
+        lambda: F.linear(unaligned_x, weight, bias)
+    )
+    assert unaligned_launched == ["trellis_fused_rotquant_gemv_kernel"]
+    assert torch.equal(unaligned_out, F.linear(unaligned_x, decoded_int8, bias))
+
+    # 3. torch.compile(fullgraph=True, dynamic=True) across M=1..4 (fused) and M=8 (prepared GEMV).
+    torch._dynamo.reset()
+    counter = CompileCounterWithBackend("inductor")
+    compiled = torch.compile(
+        lambda t: F.linear(t, weight, bias),
+        backend=counter,
+        fullgraph=True,
+        dynamic=True,
+    )
+    for rows in (2, 4, 8):
+        x = torch.randn(rows, in_features, dtype=torch.bfloat16, device="cuda") * 0.1
+        torch._dynamo.mark_dynamic(x, 0)
+        assert torch.equal(compiled(x), F.linear(x, weight, bias))
+    assert counter.frame_count == 1
+    x1 = torch.randn(1, in_features, dtype=torch.bfloat16, device="cuda") * 0.1
+    assert torch.equal(compiled(x1), F.linear(x1, weight, bias))
+
+    # 4. HIP graph capture and replay for M=1 and M=4 out_proj.
+    for rows in (1, 4):
+        static_x = torch.randn(rows, in_features, dtype=torch.bfloat16, device="cuda") * 0.1
+        static_out = torch.empty(rows, out_features, dtype=torch.bfloat16, device="cuda")
+        F.linear(static_x, weight, bias)
+        torch.cuda.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            static_out.copy_(F.linear(static_x, weight, bias))
+        for step in range(2):
+            torch.manual_seed(1560 + rows * 10 + step)
+            static_x.copy_(
+                torch.randn(rows, in_features, dtype=torch.bfloat16, device="cuda") * 0.1
+            )
+            graph.replay()
+            assert torch.equal(static_out, F.linear(static_x, decoded_int8, bias))
 
 
 @pytest.mark.gpu

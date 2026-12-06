@@ -431,6 +431,67 @@ def linear_prepared(
     )
 
 
+def _try_amd_fused_rotquant_w8a8(
+    input_2d: torch.Tensor,
+    bitstreams: torch.Tensor,
+    block_scales: torch.Tensor,
+    scale: torch.Tensor,
+    row_offsets: torch.Tensor,
+    bias: torch.Tensor | None,
+    *,
+    block_size: int,
+    group_size: int,
+    target: AcceleratorTarget,
+) -> torch.Tensor | None:
+    """Resolve and launch single-kernel RDNA4 fused rotate+quant+Trellis GEMV."""
+    if not target.is_amd_hip or input_2d.ndim != 2 or not input_2d.is_contiguous():
+        return None
+    rows, in_features = input_2d.shape
+    out_features = block_scales.shape[0]
+    from ._amd import policy as amd_policy  # noqa: PLC0415
+
+    schedule = amd_policy.select_fused_rotquant_gemv_schedule(
+        target,
+        device_sm_count(input_2d.device),
+        rows,
+        out_features=out_features,
+        in_features=in_features,
+        block_size=block_size,
+        group_size=group_size,
+        input_dtype=input_2d.dtype,
+        stream_bytes=bitstreams.numel(),
+    )
+    if schedule is None:
+        return None
+    output = torch.empty((rows, out_features), device=input_2d.device, dtype=input_2d.dtype)
+    if not _is_valid_w8a8_proj(
+        bitstreams,
+        block_scales,
+        scale,
+        row_offsets,
+        bias,
+        output,
+        rows=rows,
+        in_features=in_features,
+        block_size=block_size,
+    ):
+        return None
+    from ._amd import fused_rotquant_gemv as amd_fused  # noqa: PLC0415
+
+    if amd_fused.launch_fused_rotquant_gemv(
+        input_2d,
+        bitstreams,
+        block_scales,
+        scale,
+        row_offsets,
+        bias,
+        output,
+        schedule=schedule,
+    ):
+        return output
+    return None
+
+
 def _linear_w8a8(
     input: torch.Tensor,  # noqa: A002 - match linear terminology
     bitstreams: torch.Tensor,
@@ -444,7 +505,7 @@ def _linear_w8a8(
     int8_backend: convrot_int8_backend.LinearBackend,
     target: AcceleratorTarget | None = None,
 ) -> torch.Tensor:
-    """Execute prefill ConvRot Trellis linear via fused W8A8 or chunked scratch decode."""
+    """Execute ConvRot Trellis linear via fused W8A8 or chunked scratch decode."""
     out_features, blocks_per_row = block_scales.shape
     in_features = blocks_per_row * block_size
     empty = empty_linear_output(input, out_features, in_features, bias)
@@ -455,6 +516,19 @@ def _linear_w8a8(
     resolved_target = AcceleratorTarget.from_device(input.device) if target is None else target
 
     input_2d = input.reshape(rows, in_features).contiguous()
+    fused_out = _try_amd_fused_rotquant_w8a8(
+        input_2d,
+        bitstreams,
+        block_scales,
+        scale,
+        row_offsets,
+        bias,
+        block_size=block_size,
+        group_size=group_size,
+        target=resolved_target,
+    )
+    if fused_out is not None:
+        return fused_out.reshape(*leading_shape, out_features)
     input_qdata, input_scale = int8_backend.prepare_input(
         input_2d, group_size, target=resolved_target
     )

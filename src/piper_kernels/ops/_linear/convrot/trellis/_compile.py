@@ -36,6 +36,7 @@ def _compile_amd_kernels(  # noqa: PLR0913
     compile_fn: TritonCompileFn,
 ) -> None:
     from ._amd.policy import (  # noqa: PLC0415
+        select_fused_rotquant_gemv_schedule,
         select_gluon_w8a8_schedule,
         select_int8_gemv_schedule,
     )
@@ -84,6 +85,28 @@ def _compile_amd_kernels(  # noqa: PLR0913
                 explicit_bias_fma=False,
                 compile_fn=compile_fn,
             )
+
+    fused_rotquant_schedule = select_fused_rotquant_gemv_schedule(
+        accel,
+        num_sms,
+        rows,
+        out_features=out_features,
+        in_features=input_features,
+        block_size=block_size,
+        group_size=block_size,
+        input_dtype=input_dtype,
+    )
+    if fused_rotquant_schedule is not None:
+        from ._amd.fused_rotquant_gemv import compile_fused_rotquant_gemv  # noqa: PLC0415
+
+        compiled["fused_rotquant_gemv"] = compile_fused_rotquant_gemv(
+            target,
+            schedule=fused_rotquant_schedule,
+            in_features=input_features,
+            input_dtype=input_dtype,
+            bias_dtype=bias_dtype,
+            compile_fn=compile_fn,
+        )
 
     gluon_schedule = select_gluon_w8a8_schedule(
         accel,
