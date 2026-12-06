@@ -461,11 +461,14 @@ def test_supports_nvidia_epilogues_cover_16bit_schedules(dtype, architecture, ke
         plan = base
     is_16bit = dtype in (torch.float16, torch.bfloat16)
     is_sm12x = architecture in ("sm120", "sm121")
-    is_16bit_sm12x = is_sm12x and is_16bit
     is_sm8x = architecture.startswith("sm8")
     target = AcceleratorTarget("cuda", architecture)
     assert nvidia_policy.supports_residual_epilogue(target, plan, dtype) is (
-        is_16bit_sm12x and kernel in ("triton", "gluon_tma")
+        is_16bit
+        and (
+            (is_sm12x and kernel in ("triton", "gluon_tma"))
+            or (is_sm8x and kernel == "gluon_async_copy")
+        )
     )
     assert nvidia_policy.supports_swiglu_epilogue(target, plan, dtype) is (
         is_16bit

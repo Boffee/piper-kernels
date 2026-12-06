@@ -337,6 +337,14 @@ def try_launch_int8_multi_chunk(
     (p0, p1, p2, p3), ns, bias_mask = validated
     num_projs = len(weight_qdata)
     total_n = sum(ns[:num_projs])
+    if target.is_cuda_capability(8):
+        from ._nvidia import gemv as nvidia_gemv  # noqa: PLC0415
+
+        if nvidia_gemv.can_use_sm8x_multi_dp4a_gemv(target, input_qdata, weight_qdata):
+            nvidia_gemv.launch_int8_dp4a_multi_gemv(
+                input_qdata, input_scale, (p0, p1, p2, p3), ns, num_projs, bias_mask
+            )
+            return True
     block_m, block_n, block_k, num_warps, num_stages, explicit_bias_fma = (
         _select_multi_matmul_config(target)
     )

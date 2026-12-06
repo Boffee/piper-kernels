@@ -25,6 +25,7 @@ from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
 from piper_kernels._input_activations import ActivationSpec
+from piper_kernels._residual import ResidualAdd
 from piper_kernels._triton._nvidia_gluon_int8 import (
     _accumulate,
     _accumulate_pair,
@@ -33,16 +34,21 @@ from piper_kernels._triton.runtime import device_context
 
 from .policy import NvidiaExecutionPlan
 
-# Warp tiles are 64 columns wide, so every supported tile uses two warp columns.
+# Warp tiles are 64x64, so 128x128 uses 2x2 warps, 256x128 uses 4x2, and 128x256 uses 2x4.
 _WARPS_N = 2
 # ``cp.async`` moves at most 16 bytes per thread and instruction.
 _COPY_BYTES = 16
-# Dual-accumulator async-copy SwiGLU splits 128 columns into 64 up + 64 gate columns.
+# Dual-accumulator async-copy SwiGLU splits 128/256 columns into paired 64/128-col halves.
 _SWIGLU_BLOCK_N = 64
+_SWIGLU_WIDE_BLOCK_N = 128
 _SWIGLU_WARPS_M = 4
+_SWIGLU_WIDE_WARPS_M = 2
+_SWIGLU_WIDE_WARPS_N = 4
 _SWIGLU_NUM_WARPS = _SWIGLU_WARPS_M * _WARPS_N
 _SWIGLU_MMA_K = 32
 _SWIGLU_CHUNK_M = 32
+# Stage rounded 16-bit projections in 32-row SMEM chunks so residual epilogues stay spill-free.
+_RESIDUAL_CHUNK_M = 32
 
 _GL_WARPS_N = gl.constexpr(_WARPS_N)
 _GL_COPY_BYTES = gl.constexpr(_COPY_BYTES)
@@ -50,6 +56,7 @@ _GL_SWIGLU_BLOCK_N = gl.constexpr(_SWIGLU_BLOCK_N)
 _GL_SWIGLU_WARPS_M = gl.constexpr(_SWIGLU_WARPS_M)
 _GL_SWIGLU_MMA_K = gl.constexpr(_SWIGLU_MMA_K)
 _GL_SWIGLU_CHUNK_M = gl.constexpr(_SWIGLU_CHUNK_M)
+_GL_RESIDUAL_CHUNK_M = gl.constexpr(_RESIDUAL_CHUNK_M)
 
 
 @gluon.jit
@@ -303,11 +310,105 @@ def _store_swiglu_epilogue(
         gl.store(output_pointers, activated, mask=(rows[:, None] < m) & column_valid[None, :])
 
 
-@gluon.jit(do_not_specialize=["m"])
-def _int8_matmul_kernel(
+@gluon.jit
+def _load_gate(
+    gate_ptr,
+    indices,
+    columns,
+    valid,
+    gate_row_stride: gl.constexpr,
+    gate_rows,
+    python_indexing: gl.constexpr,
+):
+    if python_indexing:
+        indices = gl.where(indices < 0, indices + gate_rows, indices)
+    return gl.load(
+        gate_ptr + indices[:, None] * gate_row_stride + columns[None, :],
+        mask=valid,
+        other=0.0,
+    ).to(gl.float32)
+
+
+@gluon.jit
+def _store_residual_epilogue(
+    projection,
+    output_ptr,
+    residual_base_ptr,
+    residual_gate_ptr,
+    residual_indices_ptr,
+    residual_reusable_gate_ptr,
+    residual_row_offset,
+    residual_gate_rows,
+    residual_reusable_gate_rows,
+    pid_m,
+    pid_n,
+    m,
+    n,
+    block_m: gl.constexpr,
+    block_n: gl.constexpr,
+    num_warps: gl.constexpr,
+    residual_gate_row_stride: gl.constexpr,
+    residual_reusable_gate_row_stride: gl.constexpr,
+    residual_has_reusable_update: gl.constexpr,
+    residual_python_indexing: gl.constexpr,
+    chunk_m: gl.constexpr = _GL_RESIDUAL_CHUNK_M,
+):
+    """Stage rounded 16-bit projection in SMEM and fuse gated/two-update residual add."""
+    projection_shared_layout: gl.constexpr = gl.SwizzledSharedLayout(
+        vec=8, per_phase=1, max_phase=8, order=[1, 0]
+    )
+    projection_shared = gl.allocate_shared_memory(
+        output_ptr.dtype.element_ty, [block_m, block_n], projection_shared_layout
+    )
+    projection_shared.store(projection)
+    gl.barrier()
+
+    chunk_layout: gl.constexpr = _build_store_layout(
+        output_ptr.dtype.element_ty.primitive_bitwidth, block_n, num_warps
+    )
+    columns = pid_n * block_n + gl.arange(0, block_n, gl.SliceLayout(0, chunk_layout))
+    column_valid = columns < n
+    for chunk_row in gl.static_range(0, block_m, chunk_m):
+        chunk_projection = projection_shared.slice(chunk_row, chunk_m, dim=0).load(chunk_layout)
+        rows = pid_m * block_m + chunk_row + gl.arange(0, chunk_m, gl.SliceLayout(1, chunk_layout))
+        row_valid = rows < m
+        valid = row_valid[:, None] & column_valid[None, :]
+        offsets = rows.to(gl.int64)[:, None] * n + columns.to(gl.int64)[None, :]
+        indices = gl.load(
+            residual_indices_ptr + residual_row_offset + rows,
+            mask=row_valid,
+            other=0,
+        ).to(gl.int64)
+        hidden = gl.load(residual_base_ptr + offsets, mask=valid, other=0.0).to(gl.float32)
+        if residual_has_reusable_update:
+            reusable_update = gl.load(output_ptr + offsets, mask=valid, other=0.0).to(gl.float32)
+            reusable_gate = _load_gate(
+                residual_reusable_gate_ptr,
+                indices,
+                columns,
+                valid,
+                residual_reusable_gate_row_stride,
+                residual_reusable_gate_rows,
+                residual_python_indexing,
+            )
+            hidden = hidden + reusable_gate * reusable_update
+        gate = _load_gate(
+            residual_gate_ptr,
+            indices,
+            columns,
+            valid,
+            residual_gate_row_stride,
+            residual_gate_rows,
+            residual_python_indexing,
+        )
+        final = (hidden + gate * chunk_projection.to(gl.float32)).to(output_ptr.dtype.element_ty)
+        gl.store(output_ptr + offsets, final, mask=valid)
+
+
+@gluon.jit
+def _project_async_copy_tile(
     input_ptr,
     weight_ptr,
-    output_ptr,
     input_scale_ptr,
     weight_scale_ptr,
     bias_ptr,
@@ -317,22 +418,25 @@ def _int8_matmul_kernel(
     m,
     n,
     k,
-    output_row_stride,
     block_m: gl.constexpr,
     block_n: gl.constexpr,
     block_k: gl.constexpr,
     stages: gl.constexpr,
     group_m: gl.constexpr,
     warps_m: gl.constexpr,
+    warps_n: gl.constexpr,
     has_bias: gl.constexpr,
     paired: gl.constexpr,
     second_has_bias: gl.constexpr,
     whole_k_tiles: gl.constexpr,
+    output_dtype: gl.constexpr,
+    mma_k: gl.constexpr = 64,
 ):
+    """Project and dequantize one cache-grouped async-copy INT8 output tile."""
     # Gluon has no ``in`` operator for constexpr tuples.
     three_or_four: gl.constexpr = stages == 3 or stages == 4  # noqa: PLR1714
     gl.static_assert(three_or_four, "Async-copy GEMM uses three or four stages")
-    num_warps: gl.constexpr = warps_m * _GL_WARPS_N
+    num_warps: gl.constexpr = warps_m * warps_n
     pid_m, pid_n, column_tiles = _cta_tile_coordinates(m, n, block_m, block_n, group_m, paired)
     second = pid_n >= column_tiles
     if paired:
@@ -341,7 +445,7 @@ def _int8_matmul_kernel(
         weight_scale_ptr = gl.where(second, second_scale_ptr, weight_scale_ptr)
 
     mma_layout: gl.constexpr = gl.NVMMADistributedLayout(
-        version=[2, 0], warps_per_cta=[warps_m, _GL_WARPS_N], instr_shape=[16, 8]
+        version=[2, 0], warps_per_cta=[warps_m, warps_n], instr_shape=[16, 8]
     )
     input_layout: gl.constexpr = gl.DotOperandLayout(0, mma_layout, k_width=4)
     weight_layout: gl.constexpr = gl.DotOperandLayout(1, mma_layout, k_width=4)
@@ -370,7 +474,7 @@ def _int8_matmul_kernel(
             input_layout,
             weight_layout,
             False,
-            block_k,
+            mma_k,
         )
     else:
         accumulator = _accumulate(
@@ -387,7 +491,7 @@ def _int8_matmul_kernel(
             input_layout,
             weight_layout,
             True,
-            block_k,
+            mma_k,
         )
 
     result = _dequantize_paired_tile(
@@ -407,6 +511,62 @@ def _int8_matmul_kernel(
         has_bias,
         paired,
         second_has_bias,
+        output_dtype,
+    )
+    return pid_m, pid_n, second, result
+
+
+@gluon.jit(do_not_specialize=["m"])
+def _int8_matmul_kernel(
+    input_ptr,
+    weight_ptr,
+    output_ptr,
+    input_scale_ptr,
+    weight_scale_ptr,
+    bias_ptr,
+    second_weight_ptr,
+    second_scale_ptr,
+    second_bias_ptr,
+    m,
+    n,
+    k,
+    output_row_stride,
+    block_m: gl.constexpr,
+    block_n: gl.constexpr,
+    block_k: gl.constexpr,
+    stages: gl.constexpr,
+    group_m: gl.constexpr,
+    warps_m: gl.constexpr,
+    has_bias: gl.constexpr,
+    paired: gl.constexpr,
+    second_has_bias: gl.constexpr,
+    whole_k_tiles: gl.constexpr,
+    warps_n: gl.constexpr = _GL_WARPS_N,
+):
+    num_warps: gl.constexpr = warps_m * warps_n
+    pid_m, pid_n, second, result = _project_async_copy_tile(
+        input_ptr,
+        weight_ptr,
+        input_scale_ptr,
+        weight_scale_ptr,
+        bias_ptr,
+        second_weight_ptr,
+        second_scale_ptr,
+        second_bias_ptr,
+        m,
+        n,
+        k,
+        block_m,
+        block_n,
+        block_k,
+        stages,
+        group_m,
+        warps_m,
+        warps_n,
+        has_bias,
+        paired,
+        second_has_bias,
+        whole_k_tiles,
         output_ptr.dtype.element_ty,
     )
     _store_dequantized_tile(
@@ -422,6 +582,91 @@ def _int8_matmul_kernel(
         block_n,
         num_warps,
         paired,
+    )
+
+
+@gluon.jit(do_not_specialize=["m", "residual_row_offset"])
+def _int8_residual_matmul_kernel(
+    input_ptr,
+    weight_ptr,
+    output_ptr,
+    input_scale_ptr,
+    weight_scale_ptr,
+    bias_ptr,
+    m,
+    n,
+    k,
+    residual_base_ptr,
+    residual_gate_ptr,
+    residual_indices_ptr,
+    residual_reusable_gate_ptr,
+    residual_row_offset,
+    residual_gate_rows,
+    residual_reusable_gate_rows,
+    block_m: gl.constexpr,
+    block_n: gl.constexpr,
+    block_k: gl.constexpr,
+    stages: gl.constexpr,
+    group_m: gl.constexpr,
+    warps_m: gl.constexpr,
+    warps_n: gl.constexpr,
+    has_bias: gl.constexpr,
+    whole_k_tiles: gl.constexpr,
+    residual_gate_row_stride: gl.constexpr,
+    residual_reusable_gate_row_stride: gl.constexpr,
+    residual_has_reusable_update: gl.constexpr,
+    residual_python_indexing: gl.constexpr,
+):
+    """Project one 16-bit async-copy INT8 tile and add a validated residual update."""
+    num_warps: gl.constexpr = warps_m * warps_n
+    pid_m, pid_n, _, projection = _project_async_copy_tile(
+        input_ptr,
+        weight_ptr,
+        input_scale_ptr,
+        weight_scale_ptr,
+        bias_ptr,
+        weight_ptr,
+        weight_scale_ptr,
+        bias_ptr,
+        m,
+        n,
+        k,
+        block_m,
+        block_n,
+        block_k,
+        stages,
+        group_m,
+        warps_m,
+        warps_n,
+        has_bias,
+        False,
+        False,
+        whole_k_tiles,
+        output_ptr.dtype.element_ty,
+        _GL_SWIGLU_MMA_K,
+    )
+    _store_residual_epilogue(
+        projection,
+        output_ptr,
+        residual_base_ptr,
+        residual_gate_ptr,
+        residual_indices_ptr,
+        residual_reusable_gate_ptr,
+        residual_row_offset,
+        residual_gate_rows,
+        residual_reusable_gate_rows,
+        pid_m,
+        pid_n,
+        m,
+        n,
+        block_m,
+        block_n,
+        num_warps,
+        residual_gate_row_stride,
+        residual_reusable_gate_row_stride,
+        residual_has_reusable_update,
+        residual_python_indexing,
+        chunk_m=16,
     )
 
 
@@ -453,10 +698,13 @@ def _int8_swiglu_matmul_kernel(
     whole_k_tiles: gl.constexpr,
     is_clamped: gl.constexpr = False,
     has_affine: gl.constexpr = False,
+    block_n: gl.constexpr = _GL_SWIGLU_BLOCK_N,
+    warps_m: gl.constexpr = _GL_SWIGLU_WARPS_M,
+    warps_n: gl.constexpr = _GL_WARPS_N,
 ):
     """Project paired async-copy INT8 weights and fuse 16-bit SwiGLU without spills.
 
-    Uses 8 warps and K32 MMA slices so both 128x64 and 256x64 schedules stay
+    Uses 8 warps and K32 MMA slices so 128x64, 256x64, and 128x128 schedules stay
     spill-free across SM80/SM86/SM89/SM120 while reusing pipeline shared memory
     across 32-row SwiGLU chunks and preserving the 16-bit rounding boundary.
     """
@@ -466,18 +714,16 @@ def _int8_swiglu_matmul_kernel(
         output_ptr.dtype.element_ty.primitive_bitwidth == 16,
         "Async-copy SwiGLU epilogue supports 16-bit outputs",
     )
-    num_warps: gl.constexpr = _GL_SWIGLU_WARPS_M * _GL_WARPS_N
-    pid_m, pid_n, _ = _cta_tile_coordinates(m, n, block_m, _GL_SWIGLU_BLOCK_N, group_m, False)
+    num_warps: gl.constexpr = warps_m * warps_n
+    pid_m, pid_n, _ = _cta_tile_coordinates(m, n, block_m, block_n, group_m, False)
     mma_layout: gl.constexpr = gl.NVMMADistributedLayout(
-        version=[2, 0], warps_per_cta=[_GL_SWIGLU_WARPS_M, _GL_WARPS_N], instr_shape=[16, 8]
+        version=[2, 0], warps_per_cta=[warps_m, warps_n], instr_shape=[16, 8]
     )
     input_layout: gl.constexpr = gl.DotOperandLayout(0, mma_layout, k_width=4)
     weight_layout: gl.constexpr = gl.DotOperandLayout(1, mma_layout, k_width=4)
     copy_layout: gl.constexpr = _build_copy_layout(block_k, num_warps)
     input_rows = pid_m * block_m + gl.arange(0, block_m, gl.SliceLayout(1, copy_layout))
-    weight_rows = pid_n * _GL_SWIGLU_BLOCK_N + gl.arange(
-        0, _GL_SWIGLU_BLOCK_N, gl.SliceLayout(1, copy_layout)
-    )
+    weight_rows = pid_n * block_n + gl.arange(0, block_n, gl.SliceLayout(1, copy_layout))
     columns = gl.arange(0, block_k, gl.SliceLayout(0, copy_layout))
     input_pointers = input_ptr + input_rows.to(gl.int64)[:, None] * k + columns[None, :]
     weight_pointers = weight_ptr + weight_rows.to(gl.int64)[:, None] * k + columns[None, :]
@@ -485,9 +731,9 @@ def _int8_swiglu_matmul_kernel(
         second_weight_ptr + weight_rows.to(gl.int64)[:, None] * k + columns[None, :]
     )
     num_k = gl.cdiv(k, block_k)
-    up_accumulator = gl.zeros([block_m, _GL_SWIGLU_BLOCK_N], gl.int32, mma_layout)
-    gate_accumulator = gl.zeros([block_m, _GL_SWIGLU_BLOCK_N], gl.int32, mma_layout)
-    interior = ((pid_m + 1) * block_m <= m) & ((pid_n + 1) * _GL_SWIGLU_BLOCK_N <= n)
+    up_accumulator = gl.zeros([block_m, block_n], gl.int32, mma_layout)
+    gate_accumulator = gl.zeros([block_m, block_n], gl.int32, mma_layout)
+    interior = ((pid_m + 1) * block_m <= m) & ((pid_n + 1) * block_n <= n)
     if whole_k_tiles and interior:
         up_accumulator, gate_accumulator = _accumulate_pair(
             input_pointers,
@@ -549,7 +795,7 @@ def _int8_swiglu_matmul_kernel(
         up_bias,
         mma_layout,
         block_m,
-        _GL_SWIGLU_BLOCK_N,
+        block_n,
         num_warps,
         has_bias,
         second_has_bias,
@@ -577,6 +823,7 @@ def launch_int8_matmul(
     m, k = input_qdata.shape
     n = weight_qdata.shape[0]
     block_m, block_n, block_k = plan.matmul_block_m, plan.matmul_block_n, plan.matmul_block_k
+    warps_m, warps_n = block_m // 64, block_n // 64
     num_warps = plan.matmul_num_warps
     grid = (triton.cdiv(m, block_m) * triton.cdiv(n, block_n) * (2 if paired else 1),)
     with device_context(input_qdata.device):
@@ -599,11 +846,70 @@ def launch_int8_matmul(
             block_k,
             plan.matmul_num_stages,
             plan.matmul_group_m,
-            num_warps // _WARPS_N,
+            warps_m,
             bias is not None,
             paired,
             second_bias is not None,
             k % block_k == 0,
+            warps_n,
+            num_warps=num_warps,
+        )
+
+
+def launch_int8_residual_matmul(
+    input_qdata: torch.Tensor,
+    weight_qdata: torch.Tensor,
+    output: torch.Tensor,
+    input_scale: torch.Tensor,
+    weight_scale: torch.Tensor,
+    bias: torch.Tensor | None,
+    residual_add: ResidualAdd,
+    *,
+    row_offset: int,
+    execution_plan: NvidiaExecutionPlan,
+) -> None:
+    """Launch one 16-bit async-copy Gluon GEMM with fused residual epilogue."""
+    plan = execution_plan
+    m, k = input_qdata.shape
+    n = weight_qdata.shape[0]
+    block_m, block_n, block_k = plan.matmul_block_m, plan.matmul_block_n, plan.matmul_block_k
+    warps_m, warps_n = block_m // 64, block_n // 64
+    num_warps = plan.matmul_num_warps
+    gate = residual_add.gate
+    reusable = residual_add.reusable
+    reusable_gate = None if reusable is None else reusable.gate
+    grid = (triton.cdiv(m, block_m) * triton.cdiv(n, block_n),)
+    with device_context(input_qdata.device):
+        _int8_residual_matmul_kernel[grid](
+            input_qdata,
+            weight_qdata,
+            output,
+            input_scale,
+            weight_scale,
+            bias if bias is not None else output,
+            m,
+            n,
+            k,
+            residual_add.base.view(-1, n)[row_offset:],
+            gate,
+            residual_add.gate_indices,
+            reusable_gate if reusable_gate is not None else gate,
+            row_offset,
+            gate.shape[0],
+            0 if reusable_gate is None else reusable_gate.shape[0],
+            block_m,
+            block_n,
+            block_k,
+            plan.matmul_num_stages,
+            plan.matmul_group_m,
+            warps_m,
+            warps_n,
+            bias is not None,
+            k % block_k == 0,
+            gate.stride(0),
+            0 if reusable_gate is None else reusable_gate.stride(0),
+            reusable is not None,
+            residual_add.python_indexing,
             num_warps=num_warps,
         )
 
@@ -628,7 +934,13 @@ def launch_int8_swiglu_matmul(
     m, k = input_qdata.shape
     n = weight_qdata.shape[0]
     block_m, block_k = plan.matmul_block_m, plan.matmul_block_k
-    grid = (triton.cdiv(m, block_m) * triton.cdiv(n, _SWIGLU_BLOCK_N),)
+    wide_n = plan.matmul_block_n == 256
+    block_n = _SWIGLU_WIDE_BLOCK_N if wide_n else _SWIGLU_BLOCK_N
+    warps_m = _SWIGLU_WIDE_WARPS_M if wide_n else _SWIGLU_WARPS_M
+    warps_n = _SWIGLU_WIDE_WARPS_N if wide_n else _WARPS_N
+    # 128x128 dual-accumulator SwiGLU uses 72 KiB at 3 stages (fits SM86/SM89 99 KiB SMEM).
+    stages = min(plan.matmul_num_stages, 3) if wide_n else plan.matmul_num_stages
+    grid = (triton.cdiv(m, block_m) * triton.cdiv(n, block_n),)
     with device_context(input_qdata.device):
         _int8_swiglu_matmul_kernel[grid](
             input_qdata,
@@ -650,12 +962,15 @@ def launch_int8_swiglu_matmul(
             spec.up_bias_value,
             block_m,
             block_k,
-            plan.matmul_num_stages,
+            stages,
             plan.matmul_group_m,
             bias is not None,
             second_bias is not None,
             k % block_k == 0,
             spec.is_clamped,
             spec.has_affine,
+            block_n,
+            warps_m,
+            warps_n,
             num_warps=_SWIGLU_NUM_WARPS,
         )

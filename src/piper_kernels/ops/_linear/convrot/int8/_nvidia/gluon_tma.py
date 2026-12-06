@@ -36,10 +36,10 @@ from piper_kernels._triton._nvidia_gluon_int8 import (
 from piper_kernels._triton.runtime import device_context
 
 from .gluon_async_copy import (
-    _build_store_layout,
     _cta_tile_coordinates,
     _dequantize_paired_tile,
     _store_dequantized_tile,
+    _store_residual_epilogue,
     _store_swiglu_epilogue,
 )
 from .policy import NvidiaExecutionPlan
@@ -54,9 +54,6 @@ _WARPS_M = 2
 _WARPS_N = 4
 _NUM_WARPS = _WARPS_M * _WARPS_N
 _MAX_STAGES = 3
-# Process the rounded projection tile in 32-row SMEM-staged chunks in the residual
-# epilogue so two-update ReusableUpdate arithmetic stays free of register spills.
-_RESIDUAL_CHUNK_M = 32
 
 _GL_BLOCK_M = gl.constexpr(_BLOCK_M)
 _GL_BLOCK_N = gl.constexpr(_BLOCK_N)
@@ -68,7 +65,6 @@ _GL_MAX_STAGES = gl.constexpr(_MAX_STAGES)
 _GL_WARPS_M = gl.constexpr(_WARPS_M)
 _GL_WARPS_N = gl.constexpr(_WARPS_N)
 _GL_NUM_WARPS = gl.constexpr(_NUM_WARPS)
-_GL_RESIDUAL_CHUNK_M = gl.constexpr(_RESIDUAL_CHUNK_M)
 
 
 @gluon.jit
@@ -139,25 +135,6 @@ def _project_tma_tile(
         output_dtype,
     )
     return pid_m, pid_n, second, result
-
-
-@gluon.jit
-def _load_gate(
-    gate_ptr,
-    indices,
-    columns,
-    valid,
-    gate_row_stride: gl.constexpr,
-    gate_rows,
-    python_indexing: gl.constexpr,
-):
-    if python_indexing:
-        indices = gl.where(indices < 0, indices + gate_rows, indices)
-    return gl.load(
-        gate_ptr + indices[:, None] * gate_row_stride + columns[None, :],
-        mask=valid,
-        other=0.0,
-    ).to(gl.float32)
 
 
 @gluon.jit(do_not_specialize=["m"])
@@ -274,63 +251,28 @@ def _int8_tma_residual_matmul_kernel(
         False,
         output_ptr.dtype.element_ty,
     )
-    # Reuse the TMA ring SMEM (73.7 KiB) to stage the rounded 64 KiB projection tile and
-    # apply the residual update in 32-row chunks without spilling registers.
-    projection_shared_layout: gl.constexpr = gl.SwizzledSharedLayout(
-        vec=8, per_phase=1, max_phase=8, order=[1, 0]
+    _store_residual_epilogue(
+        projection,
+        output_ptr,
+        residual_base_ptr,
+        residual_gate_ptr,
+        residual_indices_ptr,
+        residual_reusable_gate_ptr,
+        residual_row_offset,
+        residual_gate_rows,
+        residual_reusable_gate_rows,
+        pid_m,
+        pid_n,
+        m,
+        n,
+        _GL_BLOCK_M,
+        _GL_BLOCK_N,
+        _GL_NUM_WARPS,
+        residual_gate_row_stride,
+        residual_reusable_gate_row_stride,
+        residual_has_reusable_update,
+        residual_python_indexing,
     )
-    projection_shared = gl.allocate_shared_memory(
-        output_ptr.dtype.element_ty, [_GL_BLOCK_M, _GL_BLOCK_N], projection_shared_layout
-    )
-    projection_shared.store(projection)
-    gl.barrier()
-
-    chunk_layout: gl.constexpr = _build_store_layout(
-        output_ptr.dtype.element_ty.primitive_bitwidth, _GL_BLOCK_N, _GL_NUM_WARPS
-    )
-    columns = pid_n * _GL_BLOCK_N + gl.arange(0, _GL_BLOCK_N, gl.SliceLayout(0, chunk_layout))
-    column_valid = columns < n
-    for chunk_row in gl.static_range(0, _GL_BLOCK_M, _GL_RESIDUAL_CHUNK_M):
-        chunk_projection = projection_shared.slice(chunk_row, _GL_RESIDUAL_CHUNK_M, dim=0).load(
-            chunk_layout
-        )
-        rows = (
-            pid_m * _GL_BLOCK_M
-            + chunk_row
-            + gl.arange(0, _GL_RESIDUAL_CHUNK_M, gl.SliceLayout(1, chunk_layout))
-        )
-        row_valid = rows < m
-        valid = row_valid[:, None] & column_valid[None, :]
-        offsets = rows.to(gl.int64)[:, None] * n + columns.to(gl.int64)[None, :]
-        indices = gl.load(
-            residual_indices_ptr + residual_row_offset + rows,
-            mask=row_valid,
-            other=0,
-        ).to(gl.int64)
-        hidden = gl.load(residual_base_ptr + offsets, mask=valid, other=0.0).to(gl.float32)
-        if residual_has_reusable_update:
-            reusable_update = gl.load(output_ptr + offsets, mask=valid, other=0.0).to(gl.float32)
-            reusable_gate = _load_gate(
-                residual_reusable_gate_ptr,
-                indices,
-                columns,
-                valid,
-                residual_reusable_gate_row_stride,
-                residual_reusable_gate_rows,
-                residual_python_indexing,
-            )
-            hidden = hidden + reusable_gate * reusable_update
-        gate = _load_gate(
-            residual_gate_ptr,
-            indices,
-            columns,
-            valid,
-            residual_gate_row_stride,
-            residual_gate_rows,
-            residual_python_indexing,
-        )
-        final = (hidden + gate * chunk_projection.to(gl.float32)).to(output_ptr.dtype.element_ty)
-        gl.store(output_ptr + offsets, final, mask=valid)
 
 
 @gluon.jit(do_not_specialize=["m", "gate_bound", "up_bound", "gate_alpha", "up_bias"])

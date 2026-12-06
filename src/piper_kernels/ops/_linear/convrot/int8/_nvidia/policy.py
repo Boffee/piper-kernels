@@ -119,17 +119,18 @@ class NvidiaExecutionPlan(LinearExecutionPlan):
                 raise ValueError("ConvRot TMA GEMM requires 128x256x64/8-warps with 3 stages")
             return
         if self.matmul_kernel == "gluon_async_copy":
-            # Two 64-column warp tiles and two/four 64-row warp tiles per CTA.
+            # 64x64 warp tiles: 128x128 (2x2=4w), 256x128 (4x2=8w), or 128x256 (2x4=8w).
+            valid_tiles = ((128, 128), (256, 128), (128, 256))
+            expected_warps = (self.matmul_block_m // 64) * (self.matmul_block_n // 64)
             if (
-                self.matmul_block_m not in (128, 256)
-                or self.matmul_block_n != 128
+                (self.matmul_block_m, self.matmul_block_n) not in valid_tiles
                 or self.matmul_block_k != 64
-                or self.matmul_num_warps != self.matmul_block_m // 32
+                or self.matmul_num_warps != expected_warps
                 or self.matmul_num_stages not in (3, 4)
             ):
                 raise ValueError(
-                    "ConvRot async-copy GEMM requires 128x128x64/4-warps or "
-                    "256x128x64/8-warps, with 3 or 4 stages"
+                    "ConvRot async-copy GEMM requires 128x128x64/4-warps, "
+                    "256x128x64/8-warps, or 128x256x64/8-warps, with 3 or 4 stages"
                 )
             return
         self._validate_triton_matmul()
@@ -209,13 +210,13 @@ _SM8X_GLUON_MEDIUM = MatmulSchedule(
     triton_specialize_m=False,
     triton_explicit_bias_fma=True,
 )
-_SM8X_GLUON_LARGE = MatmulSchedule(
-    256,
+_SM8X_GLUON_WIDE = MatmulSchedule(
     128,
+    256,
     64,
     8,
     4,
-    8,
+    16,
     "gluon_async_copy",
     triton_specialize_m=False,
     triton_explicit_bias_fma=True,
@@ -230,19 +231,21 @@ def supports_target(target: AcceleratorTarget) -> bool:
 def supports_residual_epilogue(
     target: AcceleratorTarget, plan: NvidiaExecutionPlan, logical_dtype: torch.dtype
 ) -> bool:
-    """Use the measured SM120 epilogue when the tile can pack to 16-bit values.
+    """Use the measured SM8x/SM12x epilogue when the tile can pack to 16-bit values.
 
-    Both SM120 Triton and ``gluon_tma`` round projections to FP16/BF16 before
-    FP32 residual arithmetic to preserve the materialized rounding boundary and
-    stay spill-free: RTX 5090 measurements found retaining FP32 in the SM120
-    128x256 Triton tile spilled registers and regressed attention blocks up to
-    ~1.6% and FFNs 1-5% (and FP32 reusable-update epilogues also spill).
+    SM12x (Triton/``gluon_tma``) and SM8x (``gluon_async_copy``) round projections
+    to FP16/BF16 before FP32 residual arithmetic to preserve the materialized rounding
+    boundary and stay spill-free via 16/32-row SMEM-staged Gluon epilogue chunks.
+    SM8x Triton small-batch plans stay on the materialized residual path so narrow
+    decode projections keep Split-K dispatch intact.
     """
-    return (
-        target.is_sm12x
-        and plan.matmul_kernel in ("triton", "gluon_tma")
-        and logical_dtype in (torch.float16, torch.bfloat16)
-    )
+    if logical_dtype not in (torch.float16, torch.bfloat16):
+        return False
+    if target.is_sm12x:
+        return plan.matmul_kernel in ("triton", "gluon_tma")
+    if target.is_cuda_capability(8):
+        return plan.matmul_kernel == "gluon_async_copy"
+    return False
 
 
 def supports_swiglu_epilogue(
@@ -308,15 +311,18 @@ def _sm8x_matmul_schedule(rows: int | None, out_features: int | None) -> MatmulS
     per layer.
     """
     if not rows or not out_features:
-        return _SM8X_GLUON_LARGE
+        return _SM8X_GLUON_WIDE
     column_tiles = (out_features + 63) // 64
     small_tiles = ((rows + 15) // 16) * column_tiles
     if rows <= 16 or small_tiles <= _SM8X_SMALL_MAX_TILES:
         return _SM8X_SMALL
     if out_features > 128:
-        # Up to 1024 columns, 256-row tiles leave too few CTAs; use 128-row tiles.
-        gluon = _SM8X_GLUON_MEDIUM if out_features <= 1024 else _SM8X_GLUON_LARGE
-        wide_columns = (out_features + 127) // 128
+        # Up to 6144 columns, 128x128x64 (4 warps, 3 stages) sustains 2 CTAs/SM and avoids
+        # wave/padding cliffs across M=256..2048; wider matrices (e.g. 12288..28672) use
+        # 128x256x64 (8 warps, 4 stages, group_m=16) for full arithmetic intensity without
+        # 256-row M-padding waste at M=384.
+        gluon = _SM8X_GLUON_MEDIUM if out_features <= 6144 else _SM8X_GLUON_WIDE
+        wide_columns = (out_features + gluon.matmul_block_n - 1) // gluon.matmul_block_n
         if rows >= 256 and rows * wide_columns >= gluon.matmul_block_m * _SM8X_GLUON_MIN_TILES:
             return gluon
     elif rows * column_tiles >= 128 * _SM8X_LARGE_MIN_TILES:

@@ -11,13 +11,14 @@ from triton.experimental.gluon._runtime import GluonASTSource
 
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.ops._linear.convrot.int8 import triton as kernels
-from piper_kernels.ops._linear.convrot.int8._nvidia import gluon_async_copy as gluon
-from piper_kernels.ops._linear.convrot.int8._nvidia import (
-    gluon_tma,
-    policy,
-)
+from piper_kernels.ops._linear.convrot.int8._nvidia import triton as nvidia_kernels
 from piper_kernels.weights._convrot.int8 import triton as kernels_weights
 from piper_kernels.weights._convrot.int8._packing import fused_preparation_chunks
+
+gemv = nvidia_kernels.gemv
+gluon = nvidia_kernels.gluon_async_copy
+gluon_tma = nvidia_kernels.gluon_tma
+policy = nvidia_kernels.policy
 
 
 @pytest.mark.parametrize("architecture", [80, 89, 120])
@@ -622,7 +623,7 @@ def test_sm120_tma_parameterized_swiglu_kernel_compiles_without_spills(output):
     )
 
 
-def _async_copy_swiglu_source(
+def _async_copy_swiglu_source(  # noqa: PLR0913 - mirrors kernel constexpr test matrix
     *,
     block_m: int,
     stages: int,
@@ -634,6 +635,9 @@ def _async_copy_swiglu_source(
     group_m: int = 8,
     is_clamped: bool = False,
     has_affine: bool = False,
+    block_n: int = gluon._SWIGLU_BLOCK_N,
+    warps_m: int = gluon._SWIGLU_WARPS_M,
+    warps_n: int = gluon._WARPS_N,
 ):
     kernel = gluon._int8_swiglu_matmul_kernel
     signature = {
@@ -672,6 +676,9 @@ def _async_copy_swiglu_source(
             "whole_k_tiles": whole_k_tiles,
             "is_clamped": is_clamped,
             "has_affine": has_affine,
+            "block_n": block_n,
+            "warps_m": warps_m,
+            "warps_n": warps_n,
         },
     )
 
@@ -829,7 +836,8 @@ def _compile_int8_matmul(
                 "block_k": plan.matmul_block_k,
                 "stages": plan.matmul_num_stages,
                 "group_m": plan.matmul_group_m,
-                "warps_m": plan.matmul_num_warps // gluon._WARPS_N,
+                "warps_m": plan.matmul_block_m // 64,
+                "warps_n": plan.matmul_block_n // 64,
                 "whole_k_tiles": aligned_nk,
                 **flags,
             },
@@ -1098,3 +1106,178 @@ def test_nvidia_multi_projection_compiles_without_spills(
     ptx = compiled.asm["ptx"]
     if rows > 2:
         assert "mma.sync" in ptx
+
+
+@pytest.mark.parametrize("architecture", [80, 86, 89, 120])
+@pytest.mark.parametrize("output", ["*fp16", "*bf16"])
+def test_async_copy_wide_128x128_swiglu_compiles_without_spills(architecture, output):
+    _assert_async_copy_swiglu_zero_spills(
+        architecture,
+        _async_copy_swiglu_source(
+            block_m=128,
+            block_n=128,
+            warps_m=2,
+            warps_n=4,
+            stages=3,
+            group_m=16,
+            output=output,
+            has_bias=True,
+            second_has_bias=True,
+            whole_k_tiles=True,
+            divisible_stride=True,
+        ),
+    )
+
+
+@pytest.mark.parametrize("architecture", [80, 86, 89])
+@pytest.mark.parametrize(
+    ("block_m", "block_n", "stages", "group_m"),
+    [(128, 128, 3, 8), (128, 256, 4, 16), (256, 128, 4, 8)],
+)
+@pytest.mark.parametrize("reusable", [False, True], ids=["gated", "two-update"])
+def test_async_copy_residual_compiles_without_spills(
+    architecture, block_m, block_n, stages, group_m, reusable
+):
+    kernel = gluon._int8_residual_matmul_kernel
+    warps_m, warps_n = block_m // 64, block_n // 64
+    signature = {
+        "input_ptr": "*i8",
+        "weight_ptr": "*i8",
+        "output_ptr": "*bf16",
+        "input_scale_ptr": "*fp32",
+        "weight_scale_ptr": "*fp32",
+        "bias_ptr": "*fp32",
+        "m": "i32",
+        "n": "i32",
+        "k": "i32",
+        "residual_base_ptr": "*bf16",
+        "residual_gate_ptr": "*bf16",
+        "residual_indices_ptr": "*i64",
+        "residual_reusable_gate_ptr": "*bf16",
+        "residual_row_offset": "i32",
+        "residual_gate_rows": "i32",
+        "residual_reusable_gate_rows": "i32",
+    }
+    aligned = ("input_ptr", "weight_ptr", "k")
+    compiled, spills = compile_with_spill_stores(
+        GluonASTSource(
+            kernel,
+            signature,
+            attrs={(kernel.arg_names.index(name),): [["tt.divisibility", 16]] for name in aligned},
+            constexprs={
+                "block_m": block_m,
+                "block_n": block_n,
+                "block_k": 64,
+                "stages": stages,
+                "group_m": group_m,
+                "warps_m": warps_m,
+                "warps_n": warps_n,
+                "has_bias": True,
+                "whole_k_tiles": True,
+                "residual_gate_row_stride": 4096,
+                "residual_reusable_gate_row_stride": 4096 if reusable else 0,
+                "residual_has_reusable_update": reusable,
+                "residual_python_indexing": True,
+            },
+        ),
+        GPUTarget("cuda", architecture, 32),
+        {"num_warps": warps_m * warps_n},
+    )
+    assert compiled.asm["cubin"]
+    assert "mma.sync" in compiled.asm["ptx"]
+    assert compiled.metadata.shared <= _SM8X_SHARED_MEMORY_LIMIT
+    assert spills == 0
+
+
+@pytest.mark.parametrize("architecture", [80, 86, 89])
+@pytest.mark.parametrize("paired", [False, True])
+@pytest.mark.parametrize("k_masked", [False, True])
+def test_sm8x_dp4a_gemv_kernels_compile_without_spills(architecture, paired, k_masked):
+    target = GPUTarget("cuda", architecture, 32)
+    kernel = gemv._int8_dp4a_gemv_kernel
+    sig = {
+        "x_u32_ptr": "*u32",
+        "w_u32_ptr": "*u32",
+        "output_ptr": "*bf16",
+        "x_scale_ptr": "*fp32",
+        "w_scale_ptr": "*fp32",
+        "bias_ptr": "*fp32",
+        "second_w_u32_ptr": "*u32",
+        "second_scale_ptr": "*fp32",
+        "second_bias_ptr": "*fp16" if paired else "*bf16",
+        "m": "i32",
+        "n": "i32",
+        "k_u32": "i32",
+        "output_row_stride": "i32",
+    }
+    attrs = {
+        (kernel.arg_names.index(name),): [["tt.divisibility", 16]]
+        for name in ("x_u32_ptr", "w_u32_ptr", "second_w_u32_ptr")
+    }
+    compiled, spills = compile_with_spill_stores(
+        GluonASTSource(
+            kernel,
+            sig,
+            attrs=attrs,
+            constexprs={
+                "has_bias": True,
+                "paired": paired,
+                "second_has_bias": paired,
+                "n_masked": k_masked,
+                "k_masked": k_masked,
+            },
+        ),
+        target,
+        {"num_warps": gemv._WARPS_N},
+    )
+    assert compiled.asm["cubin"]
+    assert "dp4a.s32.s32" in compiled.asm["ptx"]
+    assert compiled.metadata.shared == 0
+    assert spills == 0
+
+    if not paired:
+        m_kern = gemv._int8_dp4a_multi_gemv_kernel
+        m_sig = {
+            "x_u32_ptr": "*u32",
+            "x_scale_ptr": "*fp32",
+            "w0_ptr": "*u32",
+            "s0_ptr": "*fp32",
+            "b0_ptr": "*fp32",
+            "o0_ptr": "*bf16",
+            "n0": "i32",
+            "w1_ptr": "*u32",
+            "s1_ptr": "*fp32",
+            "b1_ptr": "*fp32",
+            "o1_ptr": "*bf16",
+            "n1": "i32",
+            "w2_ptr": "*u32",
+            "s2_ptr": "*fp32",
+            "b2_ptr": "*fp32",
+            "o2_ptr": "*bf16",
+            "n2": "i32",
+            "w3_ptr": "*u32",
+            "s3_ptr": "*fp32",
+            "b3_ptr": "*fp32",
+            "o3_ptr": "*bf16",
+            "n3": "i32",
+            "m": "i32",
+            "k_u32": "i32",
+        }
+        m_attrs = {
+            (m_kern.arg_names.index(name),): [["tt.divisibility", 16]]
+            for name in ("x_u32_ptr", "w0_ptr", "w1_ptr", "w2_ptr", "w3_ptr")
+        }
+        m_compiled, m_spills = compile_with_spill_stores(
+            GluonASTSource(
+                m_kern,
+                m_sig,
+                attrs=m_attrs,
+                constexprs={"num_projs": 4, "bias_mask": 0b1011, "k_masked": k_masked},
+            ),
+            target,
+            {"num_warps": gemv._WARPS_N},
+        )
+        assert m_compiled.asm["cubin"]
+        assert "dp4a.s32.s32" in m_compiled.asm["ptx"]
+        assert m_compiled.metadata.shared == 0
+        assert m_spills == 0

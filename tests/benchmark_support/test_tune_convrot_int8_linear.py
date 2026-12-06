@@ -123,7 +123,15 @@ def _sm8x_plan():
 
 def test_tuner_accepts_large_async_copy_tile() -> None:
     production = _sm8x_plan()
-    assert _candidate_plans(_parse_args(["--matmul-block-m", "256"]), production) == (production,)
+    assert _candidate_plans(
+        _parse_args(["--matmul-block-m", "128", "--matmul-block-n", "256"]),
+        production,
+    ) == (production,)
+    (tall,) = _candidate_plans(
+        _parse_args(["--matmul-block-m", "256", "--matmul-block-n", "128"]),
+        production,
+    )
+    assert (tall.matmul_block_m, tall.matmul_block_n) == (256, 128)
 
 
 def test_tuner_skips_unsupported_stage_combinations(capsys) -> None:

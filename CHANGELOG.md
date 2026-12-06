@@ -16,6 +16,10 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- `piper_kernels.ops`: optimized NVIDIA SM8x ConvRot INT8 linear, multi-projection, and FFN
+  execution with zero-SMEM Gluon `dp4a` decode GEMV (`M = 1..4`), `128x128`/`128x256`
+  `gluon_async_copy` prefill and `128x128` fused SwiGLU tiles, and SM8x fused 16-bit residual
+  epilogues on `gluon_async_copy`.
 - `piper_kernels.ops`, `piper_kernels.weights`: tuned NVIDIA SM89 (Ada) ConvRot Trellis MoE and
   linear schedules—enabling `maxnreg=128` for `block_size=256` Gluon W8A8 prefill, 1-warp
   `rows_per_warp=2`/`4` GEMV/sparse-MoE tiles for 24 CTAs/SM occupancy, and L2-aware SM89

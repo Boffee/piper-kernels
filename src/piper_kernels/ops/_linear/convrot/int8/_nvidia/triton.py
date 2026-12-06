@@ -32,7 +32,7 @@ from ..triton import (
     int8_residual_matmul_kernel,
     launch_int8_matmul,
 )
-from . import gluon_async_copy, gluon_tma, policy
+from . import gemv, gluon_async_copy, gluon_tma, policy
 from .policy import NvidiaExecutionPlan
 
 # A runtime M and per-tile tail branch keep one compiled kernel per schedule.
@@ -193,10 +193,26 @@ def launch_prepared_linear(
     target: AcceleratorTarget | None = None,
 ) -> None:
     """Launch the plan's NVIDIA GEMM kernel, falling back to grouped Triton if unaligned."""
-    del logical_dtype, target
+    del logical_dtype
     if not isinstance(execution_plan, NvidiaExecutionPlan):
         raise TypeError("NVIDIA ConvRot execution requires a NvidiaExecutionPlan")
     plan = execution_plan
+    if gemv.can_use_sm8x_dp4a_gemv(
+        target, plan, input_qdata, weight_qdata, second_weight, paired=paired
+    ):
+        gemv.launch_int8_dp4a_gemv(
+            input_qdata,
+            weight_qdata,
+            output,
+            input_scale,
+            weight_scale,
+            bias,
+            second_weight,
+            second_scale,
+            second_bias,
+            paired=paired,
+        )
+        return
     if plan.matmul_kernel in ("gluon_async_copy", "gluon_tma"):
         operands = (
             (input_qdata, weight_qdata, second_weight) if paired else (input_qdata, weight_qdata)
@@ -320,7 +336,7 @@ def try_launch_prepared_residual(
     execution_plan: LinearExecutionPlan,
     target: AcceleratorTarget,
 ) -> bool:
-    """Launch an SM120 fused residual GEMM when supported; return False for fallback."""
+    """Launch an SM8x/SM12x fused residual GEMM when supported; return False for fallback."""
     if not isinstance(execution_plan, NvidiaExecutionPlan):
         raise TypeError("NVIDIA ConvRot execution requires a NvidiaExecutionPlan")
     plan = execution_plan
@@ -330,9 +346,11 @@ def try_launch_prepared_residual(
     n = weight_qdata.shape[0]
     if m and n:
         residual_launcher = launch_int8_residual_matmul
-        if plan.matmul_kernel == "gluon_tma":
+        if plan.matmul_kernel in ("gluon_tma", "gluon_async_copy"):
             if gluon_tma.operands_aligned(input_qdata, weight_qdata):
-                residual_launcher = gluon_tma.launch_int8_residual_matmul
+                residual_launcher = _gluon_module(plan).launch_int8_residual_matmul
+            elif plan.matmul_kernel == "gluon_async_copy":
+                return False
             else:
                 plan = policy.grouped_triton_plan(plan)
         residual_launcher(
