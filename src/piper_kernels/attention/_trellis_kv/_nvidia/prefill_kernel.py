@@ -44,7 +44,7 @@ from .prefill_helpers import (
 )
 
 
-@gluon.jit
+@gluon.jit(do_not_specialize=["split_k"])
 def _trellis_prefill_m1_nvidia_kernel(
     q_int8_ptr,  # [B, H_eff, M_pad, D] int8
     q_scale_ptr,  # [B, H_eff, M_pad] fp32 (pre-scaled by sm_scale * LOG2E)
@@ -196,18 +196,24 @@ def _trellis_prefill_m1_nvidia_kernel(
         row_in_blk0, row_in_blk0 + 8, zero_u32, GQA, HAS_UNION_MASK, SPARSE_GROUP_Q
     )
 
-    # Single power-of-2 SMEM allocation (uniform 64-token tiles across all MODE 1 tiers):
+    # SMEM layout (uniform 64-token tiles across all MODE 1 tiers):
     # - D=128 (4w bm=64 & 8w bm=128): 32 KB (8 KB K + 8 KB transposed V + meta/union/sink).
-    # - D=256 (8w bm=64 Split-D / 8w bm=128 full-D hybrid): 64 KB
-    #   (16 KB K + 16 KB V + 16 KB QK exch or warp-private q_hi + meta/union/sink).
+    # - D=256 bm=64 Split-D: 64 KB (16 KB K + 16 KB V + 16 KB QK exch + meta/union/sink).
+    # - D=256 bm=128 full-D: 66 KB (16 KB K + 16 KB V + 32 KB full warp-private Q + 2 KB meta),
+    #   freeing 16 Q regs/thread to stay spill-free even on non-pow2 GQA and union-mask prefetch.
+    Q_ALL_SMEM: gl.constexpr = FULL_D256
     smem = gl.allocate_shared_memory(gl.uint32, [16384 if IS_D256 else 8192], _ID_SHARED)
     smem_addr = shared_address(smem)
-    meta_addr = smem_addr + META_SMEM_OFF
+    if Q_ALL_SMEM:
+        meta_smem = gl.allocate_shared_memory(gl.uint32, [512], _ID_SHARED)
+        meta_addr = shared_address(meta_smem)
+    else:
+        meta_addr = smem_addr + META_SMEM_OFF
 
     q_scales, q_frags, q_ldm_addr = _m1_load_q_tile(
         q_int8_ptr, q_scale_ptr, smem_addr + QK_EXCH_OFF, bh_eff, m_block, M_pad,
         m_warp, lane, gid, tid4, d_half, q_row0, zero_i32,
-        BLOCK_M, HEAD_DIM, SPLIT_D, FULL_D256,
+        BLOCK_M, HEAD_DIM, SPLIT_D, FULL_D256, Q_ALL_SMEM,
     )  # fmt: skip
     accs = ((zero_f32,) * 16, (zero_f32,) * 16, (zero_f32,) * 16, (zero_f32,) * 16)
     accs_hi = ((zero_f32,) * 16, (zero_f32,) * 16, (zero_f32,) * 16, (zero_f32,) * 16)
@@ -233,9 +239,9 @@ def _trellis_prefill_m1_nvidia_kernel(
         kv_st_base = smem_addr + ((d_half_st * 8192) if IS_D256 else zero_i32)
     k_st, v_st = _m1_kv_smem_store_addrs(kv_st_base, w_sub, gid, g_lo, g_hi, tid4, V_SMEM_OFF)
 
-    OVERLAP_V_LOAD: gl.constexpr = (K_BPW <= 4) and (V_BPW <= 4)
+    OVERLAP_V_LOAD: gl.constexpr = ((K_BPW <= 4) and (V_BPW <= 4)) or IS_D256
     PREFETCH_NEXT: gl.constexpr = (
-        (K_BPW <= 4) and (V_BPW <= 4) and (not (IS_D256 and HAS_UNION_MASK))
+        ((K_BPW <= 5) and (V_BPW <= 5)) if IS_D256 else ((K_BPW <= 4) and (V_BPW <= 4))
     )
     if PREFETCH_NEXT:
         if t_start < t_end:
@@ -331,7 +337,7 @@ def _trellis_prefill_m1_nvidia_kernel(
         scores = _m1_qk_tile_64tok(
             q_frags, q_ldm_addr, q_scales, k_ldm_addr, meta_addr, qk_exch, tid4, zero_i32,
             win, row_bits, FULL_D256, SPLIT_D, IS_D256,
-            HAS_WINDOW, HAS_WIN_LEFT, HAS_WIN_RIGHT, HAS_UNION_MASK, MASK_WORDS,
+            HAS_WINDOW, HAS_WIN_LEFT, HAS_WIN_RIGHT, HAS_UNION_MASK, MASK_WORDS, Q_ALL_SMEM,
         )  # fmt: skip
 
         # Runtime-zero data-dependency mask keeps Hop 1 out of QK, Hop 2 out of Softmax,
@@ -365,9 +371,13 @@ def _trellis_prefill_m1_nvidia_kernel(
 
         accs, accs_hi = _m1_pv_tile_64tok(
             accs, accs_hi, p_frags, k_ldm_addr, pv_weights, zero_i32,
-            softmax_done, zero_mask, V_SMEM_OFF, True, FULL_D256,
+            softmax_done, zero_mask, V_SMEM_OFF, SPLIT_D or (BLOCK_M == 64), FULL_D256,
         )  # fmt: skip
         gl.barrier()
+
+    if Q_ALL_SMEM:
+        # Keep smem and meta_smem live across the loop so Triton allocates disjoint offsets.
+        gl.inline_asm("", ("r", "r"), [smem, meta_smem], (), is_pure=False)
 
     (
         _m_block_e, _warp_id_e, _lane_e, _gid_e, tid4_e, d_half_e, d_off_a,

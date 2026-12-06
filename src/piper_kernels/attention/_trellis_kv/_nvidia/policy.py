@@ -136,11 +136,11 @@ def select_decode_schedule(
 
     At ``head_dim == 256``, small-M tiers (``m_real <= 64``) pair warps along ``D``
     (Split-D: 128 dims/warp), while large-M prefill (``m_real > 64``) uses ``BLOCK_M=128``
-    with hybrid Q staging (``q_lo`` in registers, ``q_hi`` in warp-private SMEM) so every
-    consumer warp owns 16 Q rows x all 256 dims with zero Split-D exchange and zero spills
-    across SM80/SM86/SM89/SM120/SM121. ``target_ctas_per_sm`` reflects the hardware
-    register/SMEM residency tier so ``select_split_k`` fills one resident wave without
-    tail-wave quantization.
+    with warp-private SMEM Q staging (hybrid ``q_lo``-in-regs / ``q_hi``-in-SMEM on SM12x WS,
+    full Q-in-SMEM on synchronous SM8x) so every consumer warp owns 16 Q rows x all 256 dims
+    with zero Split-D exchange and zero spills across SM80/SM86/SM89/SM120/SM121.
+    ``target_ctas_per_sm`` reflects the hardware register/SMEM residency tier so
+    ``select_split_k`` fills one resident wave without tail-wave quantization.
     """
     eff_tail_m = m_real if tail_m_real is None else tail_m_real
     tail_bm, tail_bn, tail_nw, tail_stg = _select_tail_schedule(target, head_dim, eff_tail_m)

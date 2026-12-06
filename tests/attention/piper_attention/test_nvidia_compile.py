@@ -1007,3 +1007,73 @@ def test_trellis_kv_nvidia_sparse_union_hash_sm86_sm121_zero_spills(architecture
         )
         assert compiled.asm["cubin"]
         assert spills == 0
+
+
+def test_trellis_kv_nvidia_prefill_split_k_do_not_specialize() -> None:
+    """Keep split_k unspecialized so split_k=1 does not fold anti-spill zero_mask barriers."""
+    for kernel in (
+        _trellis_nvidia.attention._trellis_prefill_m1_nvidia_kernel,
+        _trellis_nvidia.attention._trellis_prefill_m1_ws_sm12x_nvidia_kernel,
+    ):
+        assert "split_k" in kernel.do_not_specialize
+
+
+@pytest.mark.parametrize("architecture", [80, 86, 89, 120, 121])
+@pytest.mark.parametrize("bpw", [4, 5])
+def test_trellis_kv_nvidia_d256_qwen4_prefill_zero_spills(architecture: int, bpw: int) -> None:
+    """Verify Qwen4 D=256 causal-only and GQA=8/12 union prefill compile with zero spills."""
+    target = GPUTarget("cuda", architecture, 32)
+    acc_target = AcceleratorTarget("cuda", f"sm{architecture}")
+    attrs = {(idx,): [["tt.divisibility", 16]] for idx in range(18)}
+
+    # Causal-only dense prefill (Split-D m=64 & FULL_D256 m=128) plus Qwen4 sparse-union
+    # prefill (GQA=8 group_q=16 and non-pow2 GQA=12 group_q=10).
+    cases: list[tuple[int, int, bool, bool, bool, int]] = [
+        (64, 8, False, False, True, 1),
+        (128, 8, False, False, True, 1),
+    ]
+    if architecture != 80:
+        cases.extend(
+            [
+                (128, 8, True, True, False, 16),
+                (128, 12, True, True, False, 10),
+            ]
+        )
+    for m_real, gqa, is_sparse, has_union, has_win_right, group_q in cases:
+        sched = _trellis_nvidia.policy.select_decode_schedule(
+            acc_target, head_dim=256, m_real=m_real
+        )
+        kern = _select_trellis_decode_kernel(sched)
+        opts: dict[str, object] = {"num_warps": sched.num_warps}
+        if sched.maxnreg is not None:
+            opts["maxnreg"] = sched.maxnreg
+        consts = {
+            "GQA": gqa,
+            "PACK_GQA": True,
+            "HAS_PAGE_TABLE": True,
+            "IS_SPARSE_BLK4": is_sparse,
+            "SPARSE_PER_HEAD": is_sparse,
+            "SPARSE_PER_QUERY": is_sparse,
+            "HAS_Q_OFFSETS": False,
+            "HAS_WIN_LEFT": False,
+            "HAS_WIN_RIGHT": has_win_right,
+            "HAS_TAIL_LEN": False,
+            "BLOCK_M": sched.block_m,
+            "NUM_WARPS": sched.num_warps,
+            "HEAD_DIM": 256,
+            "PAGE_TOK": 64,
+            "K_BPW": bpw,
+            "V_BPW": bpw,
+            "HAS_UNION_MASK": has_union,
+            "SPARSE_GROUP_Q": group_q,
+            "IS_FALLBACK_M0": False,
+            "FALLBACK_M_PAD": 1,
+        }
+        compiled, spills = compile_with_spill_stores(
+            GluonASTSource(kern, _TRELLIS_KV_DECODE_SIG, constexprs=consts, attrs=attrs),
+            target=target,
+            options=opts,
+        )
+        assert compiled.asm["cubin"]
+        assert spills == 0
+        assert compiled.metadata.shared <= 99 * 1024

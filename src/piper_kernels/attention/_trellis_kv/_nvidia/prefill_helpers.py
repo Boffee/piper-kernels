@@ -156,8 +156,9 @@ def _m1_load_q_tile(
     HEAD_DIM: gl.constexpr,
     SPLIT_D: gl.constexpr,
     FULL_D256: gl.constexpr,
+    Q_ALL_SMEM: gl.constexpr = False,
 ):
-    """Load per-row Q scales and 16x32 INT8 Q fragments (hybrid SMEM q_hi when ``FULL_D256``)."""
+    """Load per-row Q scales and 16x32 INT8 Q fragments (hybrid or full SMEM when ``FULL_D256``)."""
     bh_row0 = bh_eff.to(gl.int64) * M_pad + q_row0.to(gl.int64)
     q_scales = (gl.load(q_scale_ptr + bh_row0), gl.load(q_scale_ptr + bh_row0 + 8))
     q_tile_ptr = q_int8_ptr.to(gl.pointer_type(gl.uint32)) + (
@@ -166,19 +167,14 @@ def _m1_load_q_tile(
     q_base_ptr = q_tile_ptr + (
         (m_warp * 16 + gid) * (HEAD_DIM // 4) + (d_half * 32 if SPLIT_D else 0) + tid4
     ).to(gl.int64)
-    q_frags = (
-        _load_q_chunk(q_base_ptr, 0, HEAD_DIM),
-        _load_q_chunk(q_base_ptr, 1, HEAD_DIM),
-        _load_q_chunk(q_base_ptr, 2, HEAD_DIM),
-        _load_q_chunk(q_base_ptr, 3, HEAD_DIM),
-    )
-    if FULL_D256:
-        # Stage kpairs 4..7 once into warp-private 16B-XOR-swizzled SMEM (2 KB/warp).
-        q_warp_addr = aux_smem_addr + m_warp * 2048
+    if Q_ALL_SMEM:
+        # Stage all 8 kpairs once into warp-private 16B-XOR-swizzled SMEM (4 KB/warp = 32 KB)
+        # so synchronous FULL_D256 keeps zero Q registers live across the tile loop (-16 regs).
+        q_warp_addr = aux_smem_addr + m_warp * 4096
         h0_off = gid * 32 + (gid >> 2) * 16 + tid4 * 4
         h1_off = gid * 32 + (1 ^ (gid >> 2)) * 16 + tid4 * 4
-        for kp in gl.static_range(4):
-            a0, a1, a2, a3 = _load_q_chunk(q_base_ptr, 4 + kp, 256)
+        for kp in gl.static_range(8):
+            a0, a1, a2, a3 = _load_q_chunk(q_base_ptr, kp, 256)
             sts_u32(q_warp_addr + h0_off, a0, kp * 512 + 0)
             sts_u32(q_warp_addr + h0_off, a1, kp * 512 + 256)
             sts_u32(q_warp_addr + h1_off, a2, kp * 512 + 0)
@@ -189,8 +185,35 @@ def _m1_load_q_tile(
         q_ldm_addr = (
             q_warp_addr + ((m_idx & 1) * 8 + r_idx) * 32 + ((m_idx >> 1) ^ (r_idx >> 2)) * 16
         )
+        zero_u32 = zero_i32.to(gl.uint32)
+        zero_q = (zero_u32, zero_u32, zero_u32, zero_u32)
+        q_frags = (zero_q, zero_q, zero_q, zero_q)
     else:
-        q_ldm_addr = zero_i32
+        q_frags = (
+            _load_q_chunk(q_base_ptr, 0, HEAD_DIM),
+            _load_q_chunk(q_base_ptr, 1, HEAD_DIM),
+            _load_q_chunk(q_base_ptr, 2, HEAD_DIM),
+            _load_q_chunk(q_base_ptr, 3, HEAD_DIM),
+        )
+        if FULL_D256:
+            # Stage kpairs 4..7 once into warp-private 16B-XOR-swizzled SMEM (2 KB/warp).
+            q_warp_addr = aux_smem_addr + m_warp * 2048
+            h0_off = gid * 32 + (gid >> 2) * 16 + tid4 * 4
+            h1_off = gid * 32 + (1 ^ (gid >> 2)) * 16 + tid4 * 4
+            for kp in gl.static_range(4):
+                a0, a1, a2, a3 = _load_q_chunk(q_base_ptr, 4 + kp, 256)
+                sts_u32(q_warp_addr + h0_off, a0, kp * 512 + 0)
+                sts_u32(q_warp_addr + h0_off, a1, kp * 512 + 256)
+                sts_u32(q_warp_addr + h1_off, a2, kp * 512 + 0)
+                sts_u32(q_warp_addr + h1_off, a3, kp * 512 + 256)
+            warp_sync()
+            m_idx = lane >> 3
+            r_idx = lane & 7
+            q_ldm_addr = (
+                q_warp_addr + ((m_idx & 1) * 8 + r_idx) * 32 + ((m_idx >> 1) ^ (r_idx >> 2)) * 16
+            )
+        else:
+            q_ldm_addr = zero_i32
     return q_scales, q_frags, q_ldm_addr
 
 
@@ -355,14 +378,17 @@ def _m1_decode_transpose_store_v_smem(burst, tid4, g_lo, v_st, BPW: gl.constexpr
 
 @gluon.jit
 def _pack_burst_le4(burst, BPW: gl.constexpr):
-    """Strip unused alias slots from a ``BPW <= 4`` burst before carrying across phis."""
-    w0, w1, w2, w3, _w4, _w5, w_end = burst
+    """Strip unused alias slots from a ``BPW <= 5`` burst before carrying across phis."""
+    w0, w1, w2, w3, w4, _w5, w_end = burst
     if BPW == 2:
-        return (w0, w1, w_end)
+        packed = (w0, w1, w_end)
     elif BPW == 3:
-        return (w0, w1, w2, w_end)
+        packed = (w0, w1, w2, w_end)
+    elif BPW == 4:
+        packed = (w0, w1, w2, w3, w_end)
     else:
-        return (w0, w1, w2, w3, w_end)
+        packed = (w0, w1, w2, w3, w4, w_end)
+    return packed
 
 
 @gluon.jit
@@ -370,24 +396,31 @@ def _unpack_burst_le4(packed, BPW: gl.constexpr):
     """Restore the 7-tuple burst layout expected by K/V decode helpers."""
     if BPW == 2:
         w0, w1, w_end = packed
-        return (w0, w1, w0, w0, w0, w0, w_end)
+        burst = (w0, w1, w0, w0, w0, w0, w_end)
     elif BPW == 3:
         w0, w1, w2, w_end = packed
-        return (w0, w1, w2, w0, w0, w0, w_end)
-    else:
+        burst = (w0, w1, w2, w0, w0, w0, w_end)
+    elif BPW == 4:
         w0, w1, w2, w3, w_end = packed
-        return (w0, w1, w2, w3, w0, w0, w_end)
+        burst = (w0, w1, w2, w3, w0, w0, w_end)
+    else:
+        w0, w1, w2, w3, w4, w_end = packed
+        burst = (w0, w1, w2, w3, w4, w0, w_end)
+    return burst
 
 
 @gluon.jit
 def _zero_burst_le4(zero_u32, BPW: gl.constexpr):
     """Return a zero-initialized packed burst matching ``_pack_burst_le4``."""
     if BPW == 2:
-        return (zero_u32, zero_u32, zero_u32)
+        packed = (zero_u32, zero_u32, zero_u32)
     elif BPW == 3:
-        return (zero_u32, zero_u32, zero_u32, zero_u32)
+        packed = (zero_u32, zero_u32, zero_u32, zero_u32)
+    elif BPW == 4:
+        packed = (zero_u32, zero_u32, zero_u32, zero_u32, zero_u32)
     else:
-        return (zero_u32, zero_u32, zero_u32, zero_u32, zero_u32)
+        packed = (zero_u32, zero_u32, zero_u32, zero_u32, zero_u32, zero_u32)
+    return packed
 
 
 @gluon.jit
@@ -591,9 +624,15 @@ def _m1_stage_8tok_pass(
 
 @gluon.jit
 def _m1_qk_subtile(
-    q_frags, q_ldm_addr, k_ldm_addr, zero_i32, SUB_OFF: gl.constexpr, FULL_D256: gl.constexpr
+    q_frags,
+    q_ldm_addr,
+    k_ldm_addr,
+    zero_i32,
+    SUB_OFF: gl.constexpr,
+    FULL_D256: gl.constexpr,
+    Q_ALL_SMEM: gl.constexpr = False,
 ):
-    """Compute 16x32 INT32 QK subtile (4 kpairs or full-D=256 8 kpairs with hybrid SMEM q_hi)."""
+    """Compute 16x32 INT32 QK subtile (4 kpairs or full-D=256 8 kpairs with SMEM Q)."""
     N_KP: gl.constexpr = 8 if FULL_D256 else 4
     qk0 = (zero_i32, zero_i32, zero_i32, zero_i32)
     qk1 = (zero_i32, zero_i32, zero_i32, zero_i32)
@@ -601,11 +640,14 @@ def _m1_qk_subtile(
     qk3 = (zero_i32, zero_i32, zero_i32, zero_i32)
     kb0_0, kb1_0, kb0_1, kb1_1 = ldmatrix_x4_shared(k_ldm_addr, SUB_OFF + 0)
     kb0_2, kb1_2, kb0_3, kb1_3 = ldmatrix_x4_shared(k_ldm_addr, SUB_OFF + 512)
+    if Q_ALL_SMEM:
+        qa0, qa1, qa2, qa3 = ldmatrix_x4_shared(q_ldm_addr, 0)
     for kp in gl.static_range(N_KP):
-        if kp < 4:
-            qa0, qa1, qa2, qa3 = q_frags[kp]
-        else:
-            qa0, qa1, qa2, qa3 = ldmatrix_x4_shared(q_ldm_addr, (kp - 4) * 512)
+        if not Q_ALL_SMEM:
+            if kp < 4:
+                qa0, qa1, qa2, qa3 = q_frags[kp]
+            else:
+                qa0, qa1, qa2, qa3 = ldmatrix_x4_shared(q_ldm_addr, (kp - 4) * 512)
         qk0 = mma_m16n8k32_s8s8(qa0, qa1, qa2, qa3, kb0_0, kb1_0, qk0[0], qk0[1], qk0[2], qk0[3])
         qk1 = mma_m16n8k32_s8s8(qa0, qa1, qa2, qa3, kb0_1, kb1_1, qk1[0], qk1[1], qk1[2], qk1[3])
         if kp < N_KP - 1:
@@ -613,6 +655,8 @@ def _m1_qk_subtile(
                 k_ldm_addr,
                 SUB_OFF + ((kp + 1) // 4) * 8192 + ((kp + 1) % 4) * 1024 + 0,
             )
+        if Q_ALL_SMEM and kp < N_KP - 1:
+            qa_n0, qa_n1, qa_n2, qa_n3 = ldmatrix_x4_shared(q_ldm_addr, (kp + 1) * 512)
         qk2 = mma_m16n8k32_s8s8(qa0, qa1, qa2, qa3, kb0_2, kb1_2, qk2[0], qk2[1], qk2[2], qk2[3])
         qk3 = mma_m16n8k32_s8s8(qa0, qa1, qa2, qa3, kb0_3, kb1_3, qk3[0], qk3[1], qk3[2], qk3[3])
         if kp < N_KP - 1:
@@ -620,6 +664,8 @@ def _m1_qk_subtile(
                 k_ldm_addr,
                 SUB_OFF + ((kp + 1) // 4) * 8192 + ((kp + 1) % 4) * 1024 + 512,
             )
+        if Q_ALL_SMEM and kp < N_KP - 1:
+            qa0, qa1, qa2, qa3 = qa_n0, qa_n1, qa_n2, qa_n3
     return qk0, qk1, qk2, qk3
 
 
@@ -740,10 +786,13 @@ def _m1_qk_tile_64tok(
     HAS_WIN_RIGHT: gl.constexpr,
     HAS_UNION_MASK: gl.constexpr,
     MASK_WORDS: gl.constexpr,
+    Q_ALL_SMEM: gl.constexpr = False,
 ):
     """Compute scaled/masked 64-token QK scores (128d, Split-D exchange, or full 256d)."""
     st_qk0, rd_qk0, st_qk1, rd_qk1 = qk_exch
-    qk0, qk1, qk2, qk3 = _m1_qk_subtile(q_frags, q_ldm_addr, k_ldm_addr, zero_i32, 0, FULL_D256)
+    qk0, qk1, qk2, qk3 = _m1_qk_subtile(
+        q_frags, q_ldm_addr, k_ldm_addr, zero_i32, 0, FULL_D256, Q_ALL_SMEM
+    )
     if SPLIT_D:
         _store_qk4_smem(st_qk0, qk0, 0)
         _store_qk4_smem(st_qk0, qk1, 512)
@@ -782,7 +831,7 @@ def _m1_qk_tile_64tok(
             0, META_SPLIT_D, HAS_WINDOW, HAS_WIN_LEFT, HAS_WIN_RIGHT, HAS_UNION_MASK, MASK_WORDS,
         )  # fmt: skip
         qk4, qk5, qk6, qk7 = _m1_qk_subtile(
-            q_frags, q_ldm_addr, k_ldm_addr, zero_i32, _M1_SUB_BYTES, FULL_D256
+            q_frags, q_ldm_addr, k_ldm_addr, zero_i32, _M1_SUB_BYTES, FULL_D256, Q_ALL_SMEM
         )
         s4, s5, s6, s7 = _m1_scale_mask_subtile(
             qk4, qk5, qk6, qk7, q_scales, meta_addr, tid4, win, row_bits,
@@ -973,11 +1022,10 @@ def _m1_pv_tile_64tok(
     CHAIN_PV: gl.constexpr,
     FULL_D256: gl.constexpr,
 ):
-    """Run 64-token PV (4 kpairs for 128d/Split-D, or 8 chained kpairs for full 256d)."""
-    DO_CHAIN: gl.constexpr = CHAIN_PV or FULL_D256
-    pv0 = (k_ldm_addr ^ (softmax_done & zero_mask)) if DO_CHAIN else k_ldm_addr
+    """Run 64-token PV (4 kpairs for 128d/Split-D, or 8 kpairs for full 256d)."""
+    pv0 = (k_ldm_addr ^ (softmax_done & zero_mask)) if (CHAIN_PV or FULL_D256) else k_ldm_addr
     accs, pv_next = _m1_pv_half_64tok(
-        accs, p_frags, pv0, pv_weights, zero_i32, zero_mask, V_SMEM_OFF, DO_CHAIN
+        accs, p_frags, pv0, pv_weights, zero_i32, zero_mask, V_SMEM_OFF, CHAIN_PV or FULL_D256
     )
     if FULL_D256:
         accs_hi, _ = _m1_pv_half_64tok(
