@@ -135,13 +135,13 @@ unrounded FP32 weight path).
     branches).
 - **NVIDIA SM8x & SM12x (`sm80`–`sm89`, `sm120`–`sm121`) — Verified live on RTX 5090 (`sm120`) and offline on `sm80`/`sm86`/`sm89`/`sm121`:**
   - *Persistent FP16×2 V=2 L=18 Viterbi encoder* ([`_nvidia/gluon_forward.py`](_nvidia/gluon_forward.py)):
-    unified state-major `[2, CAP, PAIRS]` ping-pong kernel with `v4.u32` (128-bit) state
-    loads/stores, `i`-outer / `p`-inner decode amortization (`4` or `12` pairs/CTA selected
-    by batch size), 8-op `dp4a`/`prmt` Fix8+Rnd decode PTX, fused `fma` argmin and cost-only
-    PTX, and tight `uint8`/`uint16`/`uint32` backpointers — running in SMEM
-    (`L - k <= 10`: `L = 18, k >= 8` and coarse `L ∈ {12, 14}`) or zero-SMEM
-    persistent L2 (`L - k >= 11`: `L = 18, k ∈ {4..7}`), bucket-packed directly by
-    the 63 non-zero `m_b = code & 63` values.
+    unified state-major `[2, CAP, PAIRS]` ping-pong kernel with vectorized `u32`/`v2.u32`/`v4.u32`
+    state loads/stores, `i`-outer / `p`-inner decode amortization (`1`, `2`, `4`, or `12` pairs/CTA
+    selected by batch size), 8-op `dp4a`/`prmt` Fix8+Rnd decode PTX, deterministic tie-breaking
+    fused `fma` argmin and cost-only PTX, and tight `uint8`/`uint16`/`uint32` backpointers —
+    running in SMEM whenever `2 * CAP * PAIRS * 4 <= 96 KiB` (covering `L = 18, k >= 8`,
+    small/medium `k ∈ {5, 6, 7}`, and coarse `L ∈ {12, 14}`) or zero-SMEM persistent L2
+    otherwise, with zero-sync GPU `m_b` bucket packing.
   - *Zero-SMEM Gluon `shfl.sync` + `dp4a.s32.s32` W8A8 GEMV*
     ([`_nvidia/gemv_w8a8.py`](_nvidia/gemv_w8a8.py),
     [`ops/_linear/convrot/trellis/_nvidia/gemv_w8a8.py`](../../ops/_linear/convrot/trellis/_nvidia/gemv_w8a8.py),
@@ -192,8 +192,9 @@ weight (excluding each block's 1-byte fixed-point scale, which adds `8 / T` bits
 - `T = 32`: `(2.0, 3.0, 4.0, 5.0, 6.0)` (`1.0` steps).
 - `T = 16`: `(2.0, 4.0, 6.0)` (`2.0` steps).
 
-When `code_bits` varies across rows, rows are bucketed by unique rate (at most 9 buckets),
-encoded in memory-bounded chunks, and scattered on GPU as 4-byte-aligned `int32` words.
+When `code_bits` varies across rows, rows are packed into memory-bounded rate-grouped chunks,
+encoded concurrently across per-rate CUDA streams (with lockstep per-column GEMMs under
+Block-LDLQ), and bit-packed directly into the 1-D `bitstreams` buffer on GPU.
 
 The [encoder](_encoder.py) reverses V=2 step order into the persistent Viterbi solver,
 packs guard-free circular little-endian 18-bit bitstreams, and minimizes squared error

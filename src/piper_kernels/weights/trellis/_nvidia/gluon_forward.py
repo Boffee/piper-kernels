@@ -76,21 +76,23 @@ _MIN_TRITON = (3, 9)
 _TRITON_VERSION = triton_version()
 _BACKPOINTER_BYTES = 1 << 32
 _TRACEBACK_SEQUENCES = 64
+_SMEM_MAX_CAP_PAIRS = (96 * 1024) // 8  # 12288: 2 phases * CAP * PAIRS * 4B <= 96 KiB.
+_MAX_MB_BINS = 64
+_MAX_MB_BINS_TL = tl.constexpr(_MAX_MB_BINS)
+_BLOCK_SCALE_MASK_TL = tl.constexpr(BLOCK_SCALE_MASK)
+_BUCKET_SCATTER_BLOCK = 256
+_PACK_W_BLOCK = 128
 
 
 @gluon.constexpr_function
-def _use_l2(L: int, K: int) -> bool:
-    """Use persistent L2 ping-pong when ``CAP >= 2048`` (``L == 18, K in {4, 5, 6, 7}``)."""
-    return (L - K) >= 11
+def _use_l2(L: int, K: int, PAIRS: int) -> bool:
+    """Use persistent L2 ping-pong whenever two ``[CAP, PAIRS]`` phases exceed 96 KiB SMEM."""
+    return ((1 << (L - K)) * PAIRS) > _SMEM_MAX_CAP_PAIRS
 
 
 @gluon.constexpr_function
 def _geometry(L: int, K: int) -> tuple[int, int]:
-    """``(threads, max_pairs_per_cta)`` for ``(L, K)``.
-
-    Every ``pairs_per_cta`` is a multiple of 4 (4 or 12) for 16-byte-aligned
-    ``v4.u32`` state loads and stores.
-    """
+    """Large-batch ``(threads, max_pairs_per_cta)`` for ``(L, K)``."""
     cap_bits = L - K
     if cap_bits >= 14:
         return (512, 4)
@@ -105,15 +107,59 @@ def _geometry(L: int, K: int) -> tuple[int, int]:
     return (64, 12)
 
 
-def _select_pairs(state_bits: int, step_bits: int, num_rows: int, num_sms: int) -> int:
-    """Choose ``PAIRS`` (4 or 12) to balance decode amortization against SM occupancy."""
+def _threads_for_schedule(L: int, K: int, pairs: int) -> int:
+    """Zero-spill CTA thread count for ``(L, K, pairs)``.
+
+    For ``L == 18`` and ``pairs in {1, 2, 4}``, 1024 threads per CTA (except ``K=4, PAIRS=4``
+    which keeps 512) pins occupancy to 1 CTA/SM: faster solo on ``K >= 7`` and prevents
+    GigaThread from piling multiple small-SMEM CTAs onto a subset of SMs during multi-stream
+    multi-rate encoding.
+    """
+    if L != 18 or pairs == 12:
+        return _geometry(L, K)[0]
+    if K == 4 and pairs == 4:
+        return 512
+    return 1024
+
+
+def _select_schedule(
+    state_bits: int,
+    step_bits: int,
+    num_rows: int,
+    num_sms: int,
+    *,
+    cost_only: bool = False,
+) -> tuple[int, int, bool]:
+    """Choose ``(threads, pairs_per_cta, use_l2)`` balancing decode reuse against SM occupancy."""
     max_pairs = _geometry(state_bits, step_bits)[1]
-    if max_pairs <= 4:
-        return max_pairs
-    # Keep >= 2 waves (L2) or >= 3 waves (SMEM) at max_pairs; otherwise drop to 4 pairs/CTA
-    # to eliminate wave-tail and low-occupancy stalls (e.g. Block-LDLQ's 1K-8K-row steps).
-    min_waves = 2 if _use_l2(state_bits, step_bits) else 3
-    return 4 if num_rows < 2 * max_pairs * min_waves * num_sms else max_pairs
+    if state_bits == 18 and not cost_only:
+        # Leave small headroom for m_b-bucket rounding so 1-wave small/medium batches stay 1-wave.
+        if num_rows <= 2 * max(1, num_sms - 16):
+            pairs = 1
+        elif num_rows <= 4 * max(1, num_sms - 12):
+            pairs = 2
+        elif step_bits == 6 and num_rows < 2 * max_pairs * 2 * num_sms:
+            # K=6 PAIRS=2 stays in SMEM (1024t) and beats PAIRS=4 L2 up to ~2 waves of PAIRS=12.
+            pairs = 2
+        else:
+            if step_bits == 12:
+                # K=12 PAIRS=12 runs 64t vs 1024t at PAIRS=4, so PAIRS=4 wins up to ~8 waves.
+                min_waves = 8
+            elif step_bits == 6:
+                min_waves = 2
+            else:
+                min_waves = 3
+            if max_pairs > 4 and num_rows >= 2 * max_pairs * min_waves * num_sms:
+                pairs = max_pairs
+            else:
+                pairs = 4
+    elif max_pairs <= 4:
+        pairs = max_pairs
+    else:
+        min_waves = 2 if _use_l2(state_bits, step_bits, max_pairs) else 3
+        pairs = 4 if num_rows < 2 * max_pairs * min_waves * num_sms else max_pairs
+    threads = _threads_for_schedule(state_bits, step_bits, pairs)
+    return threads, pairs, _use_l2(state_bits, step_bits, pairs)
 
 
 @gluon.constexpr_function
@@ -230,11 +276,22 @@ def _h2_v2_argmin_dyn_asm() -> str:
 
 @gluon.constexpr_function
 def _merge_shfl_asm(mask_val: int) -> str:
+    """Butterfly min+argmin with deterministic smallest-index tie-breaking (indices <= 16383).
+
+    Adding ``0x0400`` to each packed uint16 index maps ``[0, 16383]`` monotonically into normal
+    positive FP16 ``[0x0400, 0x43FF]`` with zero carry between halves, enabling 2-way tie-break
+    comparison via ``set.lt.u32.f16x2`` so all ``PARTS`` schedules match sequential ``PARTS == 1``.
+    """
     return (
-        "{ .reg .b32 ob, oa, p; "
+        "{ .reg .b32 ob, oa, p_lt, p_eq, fa, foa, p_a, p; "
         f"shfl.sync.bfly.b32 ob, $2, {mask_val}, 31, 0xffffffff; "
         f"shfl.sync.bfly.b32 oa, $3, {mask_val}, 31, 0xffffffff; "
-        "set.lt.u32.f16x2 p, ob, $2; "
+        "set.lt.u32.f16x2 p_lt, ob, $2; "
+        "set.eq.u32.f16x2 p_eq, ob, $2; "
+        "add.u32 fa, $3, 0x04000400; "
+        "add.u32 foa, oa, 0x04000400; "
+        "set.lt.u32.f16x2 p_a, foa, fa; "
+        "lop3.b32 p, p_lt, p_eq, p_a, 0xF8; "
         "min.f16x2 $0, $2, ob; "
         "lop3.b32 $1, p, oa, $3, 0xCA; }"
     )
@@ -267,49 +324,30 @@ def _shared_address(buffer):
     return gl.inline_asm("mov.u32 $0, $1;", ("=r", "r"), [buffer], gl.int32, is_pure=False)
 
 
-@gluon.jit
-def _lds_v4_u32(addr, offset: gl.constexpr):
-    return gl.inline_asm_elementwise(
-        f"ld.shared.v4.u32 {{$0, $1, $2, $3}}, [$4+{offset}];",
-        "=r,=r,=r,=r,r",
-        [addr],
-        dtype=(gl.uint32, gl.uint32, gl.uint32, gl.uint32),
-        is_pure=False,
-        pack=1,
-    )
+@gluon.constexpr_function
+def _ld_vec_spec(n: int, offset: int, shared: bool) -> tuple[str, str]:
+    op = "ld.shared" if shared else "ld.global.ca"
+    ptr_c = "r" if shared else "l"
+    if n == 1:
+        return f"{op}.u32 $0, [$1+{offset}];", f"=r,{ptr_c}"
+    if n == 2:
+        return f"{op}.v2.u32 {{$0, $1}}, [$2+{offset}];", f"=r,=r,{ptr_c}"
+    return f"{op}.v4.u32 {{$0, $1, $2, $3}}, [$4+{offset}];", f"=r,=r,=r,=r,{ptr_c}"
+
+
+@gluon.constexpr_function
+def _st_vec_asm(n: int, offset: int, shared: bool, predicated: bool) -> str:
+    op = "st.shared" if shared else "st.global.wb"
+    vec = ".u32" if n == 1 else f".v{n}.u32"
+    rhs = "$1" if n == 1 else "{" + ", ".join(f"${i + 1}" for i in range(n)) + "}"
+    inst = f"{op}{vec} [$0+{offset}], {rhs};"
+    return f"{{ .reg .pred p; setp.ne.b32 p, ${n + 1}, 0; @p {inst} }}" if predicated else inst
 
 
 @gluon.jit
 def _st_shared_u32_if(addr, val, keep, offset: gl.constexpr):
     gl.inline_asm(
-        f"{{ .reg .pred p; setp.ne.b32 p, $2, 0; @p st.shared.u32 [$0+{offset}], $1; }}",
-        ("r", "r", "r"),
-        [addr, val, keep],
-        (),
-        is_pure=False,
-    )
-
-
-@gluon.jit
-def _sts_v4_u32(addr, v0, v1, v2, v3, offset: gl.constexpr):
-    gl.inline_asm(
-        f"st.shared.v4.u32 [$0+{offset}], {{$1, $2, $3, $4}};",
-        ("r", "r", "r", "r", "r"),
-        [addr, v0, v1, v2, v3],
-        (),
-        is_pure=False,
-    )
-
-
-@gluon.jit
-def _sts_v4_u32_if(addr, v0, v1, v2, v3, keep, offset: gl.constexpr):
-    gl.inline_asm(
-        f"{{ .reg .pred p; setp.ne.b32 p, $5, 0; "
-        f"@p st.shared.v4.u32 [$0+{offset}], {{$1, $2, $3, $4}}; }}",
-        ("r", "r", "r", "r", "r", "r"),
-        [addr, v0, v1, v2, v3, keep],
-        (),
-        is_pure=False,
+        _st_vec_asm(1, offset, True, True), ("r", "r", "r"), [addr, val, keep], (), is_pure=False
     )
 
 
@@ -321,40 +359,84 @@ def _ldg_u32_ca(ptr):
 
 
 @gluon.jit
-def _ldg_v4_u32_ca(ptr, offset_bytes: gl.constexpr):
-    return gl.inline_asm_elementwise(
-        f"ld.global.ca.v4.u32 {{$0, $1, $2, $3}}, [$4+{offset_bytes}];",
-        "=r,=r,=r,=r,l",
-        [ptr],
-        dtype=(gl.uint32, gl.uint32, gl.uint32, gl.uint32),
-        is_pure=False,
-        pack=1,
-    )
+def _load_u32_vec(addr, N: gl.constexpr, offset: gl.constexpr, SHARED: gl.constexpr):
+    asm: gl.constexpr = _ld_vec_spec(N, offset, SHARED)[0]
+    cons: gl.constexpr = _ld_vec_spec(N, offset, SHARED)[1]
+    if N == 1:
+        return (
+            gl.inline_asm_elementwise(asm, cons, [addr], dtype=gl.uint32, is_pure=False, pack=1),
+        )
+    elif N == 2:
+        return gl.inline_asm_elementwise(
+            asm, cons, [addr], dtype=(gl.uint32, gl.uint32), is_pure=False, pack=1
+        )
+    else:
+        return gl.inline_asm_elementwise(
+            asm,
+            cons,
+            [addr],
+            dtype=(gl.uint32, gl.uint32, gl.uint32, gl.uint32),
+            is_pure=False,
+            pack=1,
+        )
 
 
 @gluon.jit
-def _stg_v4_u32_wb(ptr, v0, v1, v2, v3, offset_bytes: gl.constexpr):
-    gl.inline_asm(
-        f"st.global.wb.v4.u32 [$0+{offset_bytes}], {{$1, $2, $3, $4}};",
-        ("l", "r", "r", "r", "r"),
-        [ptr, v0, v1, v2, v3],
-        (),
-        is_pure=False,
-    )
+def _store_u32_vec(
+    addr, vals, start: gl.constexpr, N: gl.constexpr, offset: gl.constexpr,
+    SHARED: gl.constexpr, keep, PREDICATED: gl.constexpr,
+):  # fmt: skip
+    asm: gl.constexpr = _st_vec_asm(N, offset, SHARED, PREDICATED)
+    ptr_c: gl.constexpr = "r" if SHARED else "l"
+    if N == 1:
+        if PREDICATED:
+            gl.inline_asm(asm, (ptr_c, "r", "r"), [addr, vals[start], keep], (), is_pure=False)
+        else:
+            gl.inline_asm(asm, (ptr_c, "r"), [addr, vals[start]], (), is_pure=False)
+    elif N == 2:
+        if PREDICATED:
+            gl.inline_asm(
+                asm,
+                (ptr_c, "r", "r", "r"),
+                [addr, vals[start], vals[start + 1], keep],
+                (),
+                is_pure=False,
+            )
+        else:
+            gl.inline_asm(
+                asm, (ptr_c, "r", "r"), [addr, vals[start], vals[start + 1]], (), is_pure=False
+            )
+    elif PREDICATED:
+        gl.inline_asm(
+            asm,
+            (ptr_c, "r", "r", "r", "r", "r"),
+            [addr, vals[start], vals[start + 1], vals[start + 2], vals[start + 3], keep],
+            (),
+            is_pure=False,
+        )
+    else:
+        gl.inline_asm(
+            asm,
+            (ptr_c, "r", "r", "r", "r"),
+            [addr, vals[start], vals[start + 1], vals[start + 2], vals[start + 3]],
+            (),
+            is_pure=False,
+        )
 
 
 @gluon.jit
 def _load_smem_pairs(lo_addr, hi_addr, idx, LOW_P: gl.constexpr, HIGH_P: gl.constexpr):
     p_lo = lo_addr + idx * (LOW_P * 4)
-    p_hi = hi_addr + idx * (HIGH_P * 4)
-    vals = ()
-    for g in gl.static_range(LOW_P // 4):
-        v0, v1, v2, v3 = _lds_v4_u32(p_lo, g * 16)
-        vals = vals + (v0, v1, v2, v3)
-    for g in gl.static_range(HIGH_P // 4):
-        v0, v1, v2, v3 = _lds_v4_u32(p_hi, g * 16)
-        vals = vals + (v0, v1, v2, v3)
-    return vals
+    if LOW_P < 4:
+        return _load_u32_vec(p_lo, LOW_P, 0, True)
+    else:
+        p_hi = hi_addr + idx * (HIGH_P * 4)
+        vals = ()
+        for g in gl.static_range(LOW_P // 4):
+            vals = vals + _load_u32_vec(p_lo, 4, g * 16, True)
+        for g in gl.static_range(HIGH_P // 4):
+            vals = vals + _load_u32_vec(p_hi, 4, g * 16, True)
+        return vals
 
 
 @gluon.jit
@@ -363,40 +445,34 @@ def _store_smem_pairs(
     PREDICATED: gl.constexpr, LOW_P: gl.constexpr, HIGH_P: gl.constexpr,
 ):  # fmt: skip
     p_lo = lo_addr + idx * (LOW_P * 4)
-    p_hi = hi_addr + idx * (HIGH_P * 4)
-    for g in gl.static_range(LOW_P // 4):
-        if PREDICATED:
-            _sts_v4_u32_if(
-                p_lo, vals[4 * g], vals[4 * g + 1], vals[4 * g + 2], vals[4 * g + 3], keep, g * 16
-            )
-        else:
-            _sts_v4_u32(
-                p_lo, vals[4 * g], vals[4 * g + 1], vals[4 * g + 2], vals[4 * g + 3], g * 16
-            )
-    for g in gl.static_range(HIGH_P // 4):
-        if PREDICATED:
-            _sts_v4_u32_if(
-                p_hi,
-                vals[LOW_P + 4 * g], vals[LOW_P + 4 * g + 1],
-                vals[LOW_P + 4 * g + 2], vals[LOW_P + 4 * g + 3],
-                keep, g * 16,
-            )  # fmt: skip
-        else:
-            _sts_v4_u32(
-                p_hi,
-                vals[LOW_P + 4 * g], vals[LOW_P + 4 * g + 1],
-                vals[LOW_P + 4 * g + 2], vals[LOW_P + 4 * g + 3],
-                g * 16,
-            )  # fmt: skip
+    if LOW_P < 4:
+        _store_u32_vec(p_lo, vals, 0, LOW_P, 0, True, keep, PREDICATED)
+    else:
+        p_hi = hi_addr + idx * (HIGH_P * 4)
+        for g in gl.static_range(LOW_P // 4):
+            _store_u32_vec(p_lo, vals, 4 * g, 4, g * 16, True, keep, PREDICATED)
+        for g in gl.static_range(HIGH_P // 4):
+            _store_u32_vec(p_hi, vals, LOW_P + 4 * g, 4, g * 16, True, keep, PREDICATED)
 
 
 @gluon.jit
 def _load_l2_pairs(p_ptr, PAIRS: gl.constexpr):
-    vals = ()
-    for g in gl.static_range(PAIRS // 4):
-        v0, v1, v2, v3 = _ldg_v4_u32_ca(p_ptr, g * 16)
-        vals = vals + (v0, v1, v2, v3)
-    return vals
+    if PAIRS < 4:
+        return _load_u32_vec(p_ptr, PAIRS, 0, False)
+    else:
+        vals = ()
+        for g in gl.static_range(PAIRS // 4):
+            vals = vals + _load_u32_vec(p_ptr, 4, g * 16, False)
+        return vals
+
+
+@gluon.jit
+def _store_l2_pairs(p_ptr, vals, PAIRS: gl.constexpr):
+    if PAIRS < 4:
+        _store_u32_vec(p_ptr, vals, 0, PAIRS, 0, False, 0, False)
+    else:
+        for g in gl.static_range(PAIRS // 4):
+            _store_u32_vec(p_ptr, vals, 4 * g, 4, g * 16, False, 0, False)
 
 
 @gluon.jit
@@ -488,7 +564,14 @@ def _merge_h2_candidates(b0, b1, a0, a1, COST_ONLY: gl.constexpr):
         )
         return best, a0
     return gl.inline_asm_elementwise(
-        "{ .reg .b32 m; set.lt.u32.f16x2 m, $3, $2; min.f16x2 $0, $2, $3; "
+        "{ .reg .b32 m_lt, m_eq, fa0, fa1, m_a, m; "
+        "set.lt.u32.f16x2 m_lt, $3, $2; "
+        "set.eq.u32.f16x2 m_eq, $3, $2; "
+        "add.u32 fa0, $4, 0x04000400; "
+        "add.u32 fa1, $5, 0x04000400; "
+        "set.lt.u32.f16x2 m_a, fa1, fa0; "
+        "lop3.b32 m, m_lt, m_eq, m_a, 0xF8; "
+        "min.f16x2 $0, $2, $3; "
         "lop3.b32 $1, m, $5, $4, 0xCA; }",
         "=r,=r,r,r,r,r",
         [b0, b1, a0, a1],
@@ -502,12 +585,11 @@ def _merge_h2_candidates(b0, b1, a0, a1, COST_ONLY: gl.constexpr):
 def _step_pingpong_smem(
     t, low_addr, high_addr, pair_idx, mb_x4, w0_pair_ptr, w1_pair_ptr,
     bp_pair_ptr, num_pairs, write_bp_from,
-    L: gl.constexpr, CAP: gl.constexpr, PAIRS: gl.constexpr, K: gl.constexpr,
+    L: gl.constexpr, CAP: gl.constexpr, THREADS: gl.constexpr, PAIRS: gl.constexpr, K: gl.constexpr,
     MIN_ONLY: gl.constexpr, BP_BYTES: gl.constexpr,
 ):  # fmt: skip
-    """SMEM ping-pong step in ``[2, CAP, PAIRS]`` layout with ``i``-outer ``v4.u32`` loads."""
+    """SMEM ping-pong step in ``[2, CAP, PAIRS]`` layout with ``i``-outer vectorized loads."""
     gl.static_assert((L & 1) == 0)
-    THREADS: gl.constexpr = _geometry(L, K)[0]
     OUT_BITS: gl.constexpr = L - K
     PARTS: gl.constexpr = _pingpong_parts(THREADS, OUT_BITS)
     PART_BITS: gl.constexpr = _bit_length_minus_1(PARTS)
@@ -605,11 +687,10 @@ def _step_pingpong_smem(
 def _step_pingpong_l2(
     t, ws_cta, cta, mb_x4, w0_pair_ptr, w1_pair_ptr,
     bp_pair_ptr, num_pairs, write_bp_from,
-    L: gl.constexpr, CAP: gl.constexpr, PAIRS: gl.constexpr, K: gl.constexpr,
+    L: gl.constexpr, CAP: gl.constexpr, THREADS: gl.constexpr, PAIRS: gl.constexpr, K: gl.constexpr,
     MIN_ONLY: gl.constexpr, BP_BYTES: gl.constexpr,
 ):  # fmt: skip
-    """Contiguous L2 ping-pong step in ``[2, CAP, PAIRS]`` layout (``CAP >= 2048, PARTS == 1``)."""
-    THREADS: gl.constexpr = _geometry(L, K)[0]
+    """Contiguous L2 ping-pong step in ``[2, CAP, PAIRS]`` layout (``PARTS == 1``)."""
     OUT_BITS: gl.constexpr = L - K
     OUTPUTS: gl.constexpr = (1 << OUT_BITS) // THREADS
     CHUNK: gl.constexpr = 16 if K == 4 else 8
@@ -705,10 +786,7 @@ def _step_pingpong_l2(
                     )  # fmt: skip
 
         out_j = out_ptr + j.to(gl.int64) * PAIRS
-        for g in gl.static_range(PAIRS // 4):
-            _stg_v4_u32_wb(
-                out_j, bests[4 * g], bests[4 * g + 1], bests[4 * g + 2], bests[4 * g + 3], g * 16
-            )
+        _store_l2_pairs(out_j, bests, PAIRS)
         if not MIN_ONLY:
             for p in gl.static_range(PAIRS):
                 gl.store(
@@ -779,18 +857,15 @@ def _init_l2(
         s0s = s0s + (sp & 0xFFFF,)
         s1s = s1s + ((sp >> 16) & 0xFFFF,)
 
-    for i in range(zero_dyn + (SIZE // THREADS)):
-        v = i * THREADS + tid
+    for init_i in range(zero_dyn + (SIZE // THREADS)):
+        v = init_i * THREADS + tid
         vals = ()
         for p in gl.static_range(PAIRS):
             lo = gl.where((v == s0s[p]) | (constrained == 0), zero_u32, h_inf_lo)
             hi = gl.where((v == s1s[p]) | (constrained == 0), zero_u32, h_inf_hi)
             vals = vals + (lo | hi,)
         dst = ws_cta + v.to(gl.int64) * PAIRS
-        for g in gl.static_range(PAIRS // 4):
-            _stg_v4_u32_wb(
-                dst, vals[4 * g], vals[4 * g + 1], vals[4 * g + 2], vals[4 * g + 3], g * 16
-            )
+        _store_l2_pairs(dst, vals, PAIRS)
 
 
 @gluon.jit
@@ -825,16 +900,14 @@ def _finish_pair_reduction(
 
 @gluon.jit
 def _reduce_final_min_smem(
-    low, high, pair_idx, out_ptr, lo_phase_off, hi_phase_off,
+    low, high, red_buf, pair_idx, out_ptr, lo_phase_off, hi_phase_off,
     THREADS: gl.constexpr, PAIRS: gl.constexpr, WIDTH0: gl.constexpr, COST_ONLY: gl.constexpr,
 ):  # fmt: skip
     TL: gl.constexpr = _thread_layout(THREADS)
     LOW_P: gl.constexpr = _low_pairs(PAIRS)
     HIGH_P: gl.constexpr = PAIRS - LOW_P
-    NUM_WARPS: gl.constexpr = THREADS // 32
     SIZE: gl.constexpr = 1 << WIDTH0
     tid = _thread_index(THREADS)
-    red_buf = gl.allocate_shared_memory(gl.uint32, [2 * NUM_WARPS], _IDENTITY)
     red_addr = _shared_address(red_buf)
     warp = tid >> 5
     is_lane0 = ((tid & 31) == 0).to(gl.int32)
@@ -903,65 +976,72 @@ def _reduce_final_min_l2(
         gl.barrier()
 
 
-@gluon.jit(do_not_specialize=["num_pairs", "length", "constrained", "write_bp_from"])
+@gluon.jit(do_not_specialize=["num_pairs", "cta_offset", "length", "constrained", "write_bp_from"])
 def _forward_smem_kernel(
-    w0_pair_ptr, w1_pair_ptr, mb_cta_ptr, start_pair_ptr, out_ptr, bp_pair_ptr,
-    num_pairs, length, constrained, write_bp_from,
-    L: gl.constexpr, K: gl.constexpr, PAIRS: gl.constexpr,
+    w0_pair_ptr, w1_pair_ptr, mb_cta_ptr, active_ctas_ptr, start_pair_ptr, out_ptr, bp_pair_ptr,
+    num_pairs, cta_offset, length, constrained, write_bp_from,
+    L: gl.constexpr, K: gl.constexpr, THREADS: gl.constexpr, PAIRS: gl.constexpr,
     COST_ONLY: gl.constexpr, HAS_WARMUP: gl.constexpr,
 ):  # fmt: skip
-    """SMEM ping-pong forward for ``CAP <= 1024`` (``L == 18, K >= 8`` and coarse ``L``)."""
-    THREADS: gl.constexpr = _geometry(L, K)[0]
+    """SMEM ping-pong forward whenever two ``[CAP, PAIRS]`` phases fit inside 96 KiB SMEM."""
     OUT_BITS: gl.constexpr = L - K
     CAP: gl.constexpr = 1 << OUT_BITS
     LOW_P: gl.constexpr = _low_pairs(PAIRS)
     HIGH_P: gl.constexpr = PAIRS - LOW_P
+    NUM_WARPS: gl.constexpr = THREADS // 32
     BP_BYTES: gl.constexpr = _bp_bytes(K)
 
-    cta = gl.program_id(0)
     low = gl.allocate_shared_memory(gl.uint32, [2 * CAP * LOW_P], _IDENTITY)
     high = (
         gl.allocate_shared_memory(gl.uint32, [2 * CAP * HIGH_P], _IDENTITY) if HIGH_P > 0 else low
     )
-    low_addr = _shared_address(low)
-    high_addr = _shared_address(high)
+    red_buf = gl.allocate_shared_memory(gl.uint32, [2 * NUM_WARPS], _IDENTITY)
 
-    mb_u32 = gl.load(mb_cta_ptr + cta).to(gl.uint32)
-    mb_x4 = mb_u32 | (mb_u32 << 8) | (mb_u32 << 16) | (mb_u32 << 24)
-    pair_idx = ()
-    for p in gl.static_range(PAIRS):
-        pair_idx = pair_idx + (cta * PAIRS + p,)
+    cta = gl.program_id(0)
+    active_ctas = gl.load(active_ctas_ptr)
+    if cta_offset + cta < active_ctas:
+        low_addr = _shared_address(low)
+        high_addr = _shared_address(high)
 
-    _init_smem(low_addr, high_addr, pair_idx, start_pair_ptr, constrained, THREADS, PAIRS, OUT_BITS)
-    gl.barrier()
+        mb_u32 = gl.load(mb_cta_ptr + cta_offset + cta).to(gl.uint32)
+        mb_x4 = mb_u32 | (mb_u32 << 8) | (mb_u32 << 16) | (mb_u32 << 24)
+        pair_idx = ()
+        for p in gl.static_range(PAIRS):
+            pair_idx = pair_idx + (cta * PAIRS + p,)
 
-    for t in range(length):
-        if HAS_WARMUP and (t < write_bp_from):
-            _step_pingpong_smem(
-                t, low_addr, high_addr, pair_idx, mb_x4,
-                w0_pair_ptr, w1_pair_ptr, bp_pair_ptr, num_pairs, write_bp_from,
-                L, CAP, PAIRS, K, True, BP_BYTES,
+        _init_smem(
+            low_addr, high_addr, pair_idx, start_pair_ptr, constrained, THREADS, PAIRS, OUT_BITS
+        )
+        gl.barrier()
+
+        for t in range(length):
+            if HAS_WARMUP and (t < write_bp_from):
+                _step_pingpong_smem(
+                    t, low_addr, high_addr, pair_idx, mb_x4,
+                    w0_pair_ptr, w1_pair_ptr, bp_pair_ptr, num_pairs, write_bp_from,
+                    L, CAP, THREADS, PAIRS, K, True, BP_BYTES,
+                )  # fmt: skip
+            else:
+                _step_pingpong_smem(
+                    t, low_addr, high_addr, pair_idx, mb_x4,
+                    w0_pair_ptr, w1_pair_ptr, bp_pair_ptr, num_pairs, write_bp_from,
+                    L, CAP, THREADS, PAIRS, K, COST_ONLY, BP_BYTES,
+                )  # fmt: skip
+
+        if COST_ONLY or (constrained == 0):
+            final_phase = length & 1
+            lo_phase_off = final_phase * (CAP * LOW_P)
+            hi_phase_off = final_phase * (CAP * HIGH_P)
+            _reduce_final_min_smem(
+                low, high, red_buf, pair_idx, out_ptr, lo_phase_off, hi_phase_off,
+                THREADS, PAIRS, OUT_BITS, COST_ONLY,
             )  # fmt: skip
-        else:
-            _step_pingpong_smem(
-                t, low_addr, high_addr, pair_idx, mb_x4,
-                w0_pair_ptr, w1_pair_ptr, bp_pair_ptr, num_pairs, write_bp_from,
-                L, CAP, PAIRS, K, COST_ONLY, BP_BYTES,
-            )  # fmt: skip
-
-    if COST_ONLY or (constrained == 0):
-        final_phase = length & 1
-        lo_phase_off = final_phase * (CAP * LOW_P)
-        hi_phase_off = final_phase * (CAP * HIGH_P)
-        _reduce_final_min_smem(
-            low, high, pair_idx, out_ptr, lo_phase_off, hi_phase_off,
-            THREADS, PAIRS, OUT_BITS, COST_ONLY,
-        )  # fmt: skip
 
 
 @gluon.jit(
     do_not_specialize=[
         "num_pairs",
+        "cta_offset",
         "total_ctas",
         "grid_size",
         "length",
@@ -970,24 +1050,26 @@ def _forward_smem_kernel(
     ]
 )
 def _forward_l2_kernel(
-    w0_pair_ptr, w1_pair_ptr, mb_cta_ptr, start_pair_ptr, out_ptr, bp_pair_ptr,
-    ws_ptr, num_pairs, total_ctas, grid_size, length, constrained, write_bp_from,
-    L: gl.constexpr, K: gl.constexpr, PAIRS: gl.constexpr,
+    w0_pair_ptr, w1_pair_ptr, mb_cta_ptr, active_ctas_ptr, start_pair_ptr, out_ptr, bp_pair_ptr,
+    ws_ptr, num_pairs, cta_offset, total_ctas, grid_size, length, constrained, write_bp_from,
+    L: gl.constexpr, K: gl.constexpr, THREADS: gl.constexpr, PAIRS: gl.constexpr,
     COST_ONLY: gl.constexpr, HAS_WARMUP: gl.constexpr,
 ):  # fmt: skip
-    """Persistent L2 ping-pong forward for ``CAP >= 2048`` (``L == 18, K in {4, 5, 6, 7}``)."""
-    THREADS: gl.constexpr = _geometry(L, K)[0]
+    """Persistent L2 ping-pong forward when two ``[CAP, PAIRS]`` phases exceed 96 KiB SMEM."""
     OUT_BITS: gl.constexpr = L - K
     CAP: gl.constexpr = 1 << OUT_BITS
     BP_BYTES: gl.constexpr = _bp_bytes(K)
 
     pid = gl.program_id(0)
     ws_cta = ws_ptr + pid.to(gl.int64) * (2 * CAP * PAIRS)
+    active_ctas = gl.load(active_ctas_ptr)
+    rem_ctas = active_ctas - cta_offset
+    batch_active = gl.minimum(total_ctas, gl.where(rem_ctas > 0, rem_ctas, 0))
 
     zero_dyn = length & 0
     cta = pid
-    while cta < total_ctas:
-        mb_u32 = gl.load(mb_cta_ptr + cta).to(gl.uint32)
+    while cta < batch_active:
+        mb_u32 = gl.load(mb_cta_ptr + cta_offset + cta).to(gl.uint32)
         mb_x4 = mb_u32 | (mb_u32 << 8) | (mb_u32 << 16) | (mb_u32 << 24)
 
         _init_l2(ws_cta, cta, start_pair_ptr, constrained, zero_dyn, THREADS, PAIRS, OUT_BITS)
@@ -998,13 +1080,13 @@ def _forward_l2_kernel(
                 _step_pingpong_l2(
                     t, ws_cta, cta, mb_x4,
                     w0_pair_ptr, w1_pair_ptr, bp_pair_ptr, num_pairs, write_bp_from,
-                    L, CAP, PAIRS, K, True, BP_BYTES,
+                    L, CAP, THREADS, PAIRS, K, True, BP_BYTES,
                 )  # fmt: skip
             else:
                 _step_pingpong_l2(
                     t, ws_cta, cta, mb_x4,
                     w0_pair_ptr, w1_pair_ptr, bp_pair_ptr, num_pairs, write_bp_from,
-                    L, CAP, PAIRS, K, COST_ONLY, BP_BYTES,
+                    L, CAP, THREADS, PAIRS, K, COST_ONLY, BP_BYTES,
                 )  # fmt: skip
 
         if COST_ONLY or (constrained == 0):
@@ -1018,21 +1100,136 @@ def _forward_l2_kernel(
         cta = cta + grid_size
 
 
-@triton.jit(do_not_specialize=["batch", "num_pairs", "trace_steps"])
+@triton.jit(do_not_specialize=["n"])
+def _bucket_hist_kernel(scale_codes_ptr, counts_ptr, n, block: tl.constexpr):
+    """Accumulate 64-bin histogram of ``scale_codes & 63`` into ``counts_ptr``."""
+    off = tl.program_id(0) * block + tl.arange(0, block)
+    valid = off < n
+    keys = (tl.load(scale_codes_ptr + off, mask=valid, other=0).to(tl.int32)) & _BLOCK_SCALE_MASK_TL
+    hist = tl.histogram(keys, _MAX_MB_BINS_TL, mask=valid)
+    bins = tl.arange(0, _MAX_MB_BINS_TL)
+    tl.atomic_add(counts_ptr + bins, hist, mask=hist > 0)
+
+
+@triton.jit
+def _bucket_plan_kernel(
+    counts_ptr,
+    bin_slot_base_ptr,
+    bin_cursor_ptr,
+    active_ctas_ptr,
+    rows_per_cta: tl.constexpr,
+):
+    """Prefix-sum 64-bin counts into padded slot offsets, CTA count, and zeroed cursors."""
+    bins = tl.arange(0, _MAX_MB_BINS_TL)
+    counts = tl.load(counts_ptr + bins).to(tl.int32)
+    ctas = (counts + rows_per_cta - 1) // rows_per_cta
+    cta_starts = tl.cumsum(ctas, axis=0) - ctas
+    total_ctas = tl.sum(ctas, axis=0)
+    tl.store(bin_slot_base_ptr + bins, cta_starts * rows_per_cta)
+    tl.store(bin_cursor_ptr + bins, tl.zeros([_MAX_MB_BINS_TL], dtype=tl.int32))
+    tl.store(active_ctas_ptr, total_ctas)
+
+
+@triton.jit(do_not_specialize=["n"])
+def _bucket_scatter_kernel(
+    scale_codes_ptr,
+    counts_ptr,
+    bin_slot_base_ptr,
+    bin_cursor_ptr,
+    slot_to_row_ptr,
+    row_to_slot_ptr,
+    mb_cta_ptr,
+    n,
+    rows_per_cta: tl.constexpr,
+    block: tl.constexpr,
+):
+    """Scatter rows into padded per-``m_b`` CTAs, filling ``mb_cta`` and trailing pad slots."""
+    row = tl.program_id(0) * block + tl.arange(0, block)
+    valid = row < n
+    key = (tl.load(scale_codes_ptr + row, mask=valid, other=0).to(tl.int32)) & _BLOCK_SCALE_MASK_TL
+    pos = tl.atomic_add(bin_cursor_ptr + key, 1, mask=valid)
+    slot_base = tl.load(bin_slot_base_ptr + key, mask=valid, other=0)
+    slot = slot_base + pos
+    tl.store(slot_to_row_ptr + slot, row, mask=valid)
+    tl.store(row_to_slot_ptr + row, slot, mask=valid)
+    tl.store(
+        mb_cta_ptr + (slot // rows_per_cta),
+        key,
+        mask=valid & ((pos % rows_per_cta) == 0),
+    )
+    cnt = tl.load(counts_ptr + key, mask=valid, other=0)
+    is_last = valid & (pos == cnt - 1)
+    if tl.sum(is_last.to(tl.int32)) > 0:
+        rem = rows_per_cta - 1 - (pos % rows_per_cta)
+        for d in tl.static_range(1, rows_per_cta):
+            tl.store(slot_to_row_ptr + slot + d, row, mask=is_last & (d <= rem))
+
+
+@triton.jit(do_not_specialize=["batch_pairs", "length", "slot_offset"])
+def _pack_w_pairs_kernel(
+    w_u32_ptr,
+    slot_to_row_ptr,
+    active_ctas_ptr,
+    w0_packed_ptr,
+    w1_packed_ptr,
+    batch_pairs,
+    length,
+    slot_offset,
+    pairs_per_cta: tl.constexpr,
+    block_p: tl.constexpr,
+):
+    """Pack ``w_norm_h [N, T, 2]`` (as uint32) into ``[T, batch_pairs]`` half2 grids."""
+    t = tl.program_id(0)
+    p = tl.program_id(1) * block_p + tl.arange(0, block_p)
+    active_pairs = tl.load(active_ctas_ptr) * pairs_per_cta - (slot_offset >> 1)
+    valid = (p < batch_pairs) & (p < active_pairs)
+    s0 = slot_offset + (p << 1)
+    r0 = tl.load(slot_to_row_ptr + s0, mask=valid, other=0).to(tl.int64)
+    r1 = tl.load(slot_to_row_ptr + s0 + 1, mask=valid, other=0).to(tl.int64)
+    v0 = tl.load(w_u32_ptr + r0 * length + t, mask=valid, other=0)
+    v1 = tl.load(w_u32_ptr + r1 * length + t, mask=valid, other=0)
+    w0_h2 = (v0 & 0xFFFF) | ((v1 & 0xFFFF) << 16)
+    w1_h2 = (v0 >> 16) | (v1 & 0xFFFF0000)
+    out_off = t.to(tl.int64) * batch_pairs + p
+    tl.store(w0_packed_ptr + out_off, w0_h2, mask=valid)
+    tl.store(w1_packed_ptr + out_off, w1_h2, mask=valid)
+
+
+@triton.jit(do_not_specialize=["batch", "num_pairs", "trace_steps", "slot_offset", "nb_slots"])
 def _traceback_kernel(
-    bp_pair_ptr, slot_ptr, j_ptr, states_ptr, batch, num_pairs, trace_steps,
-    state_bits: tl.constexpr, step_bits: tl.constexpr,
-    width: tl.constexpr, bp_bytes: tl.constexpr, block: tl.constexpr,
-):  # fmt: skip
-    """Trace each sequence backward over the last ``trace_steps`` steps from coalesced pairs."""
-    seq = (tl.program_id(0) * block + tl.arange(0, block)).to(tl.int64)
-    valid = seq < batch
-    slot = tl.load(slot_ptr + seq, mask=valid, other=0).to(tl.int64)
-    pair = slot >> 1
-    shift_bits = ((slot & 1) << (2 if bp_bytes == 1 else (3 if bp_bytes == 2 else 4))).to(tl.int32)
+    bp_pair_ptr,
+    row_to_slot_ptr,
+    out_pair_ptr,
+    overlap_ptr,
+    states_ptr,
+    batch,
+    num_pairs,
+    trace_steps,
+    slot_offset,
+    nb_slots,
+    state_bits: tl.constexpr,
+    step_bits: tl.constexpr,
+    width: tl.constexpr,
+    bp_bytes: tl.constexpr,
+    block: tl.constexpr,
+    has_overlap: tl.constexpr,
+):
+    """Trace rows owned by slots ``[slot_offset, slot_offset + nb_slots)`` directly to output."""
+    row = (tl.program_id(0) * block + tl.arange(0, block)).to(tl.int64)
+    in_range = row < batch
+    slot = tl.load(row_to_slot_ptr + row, mask=in_range, other=-1).to(tl.int64)
+    local_slot = slot - slot_offset
+    valid = in_range & (local_slot >= 0) & (local_slot < nb_slots)
+    pair = local_slot >> 1
+    lane = (local_slot & 1).to(tl.int32)
+    shift_bits = (lane << (2 if bp_bytes == 1 else (3 if bp_bytes == 2 else 4))).to(tl.int32)
     mask_a: tl.constexpr = 0xF if bp_bytes == 1 else (0xFF if bp_bytes == 2 else 0xFFFF)
     bits: tl.constexpr = state_bits - step_bits
-    j = tl.load(j_ptr + seq, mask=valid, other=0)
+    if has_overlap:
+        j = tl.load(overlap_ptr + row, mask=valid, other=0).to(tl.int64)
+    else:
+        out_u32 = tl.load(out_pair_ptr + pair, mask=valid, other=0).to(tl.uint32)
+        j = ((out_u32 >> (lane << 4)) & 0xFFFF).to(tl.int64)
     last_bp = trace_steps - 1
     for i in range(trace_steps):
         bp_t = last_bp - i
@@ -1041,7 +1238,7 @@ def _traceback_kernel(
         ).to(tl.uint32)
         a = ((packed >> shift_bits) & mask_a).to(tl.int64)
         state = (a << bits) | j
-        tl.store(states_ptr + bp_t * batch + seq, state, mask=valid)
+        tl.store(states_ptr + bp_t * batch + row, state, mask=valid)
         j = state >> step_bits
 
 
@@ -1076,16 +1273,16 @@ def supports_device(device: torch.device) -> bool:
     return _supports_index(_index(device))
 
 
-type _Specialization = tuple[int, int, int, bool, bool]
+type _Specialization = tuple[int, int, int, int, bool, bool]
 
 
 def _compile_args(
-    L: int, K: int, pairs: int, cost_only: bool, has_warmup: bool
+    L: int, K: int, threads: int, pairs: int, cost_only: bool, has_warmup: bool
 ) -> dict[str, int | bool]:
-    threads = _geometry(L, K)[0]
     return {
         "L": L,
         "K": K,
+        "THREADS": threads,
         "PAIRS": pairs,
         "COST_ONLY": cost_only,
         "HAS_WARMUP": has_warmup,
@@ -1103,13 +1300,13 @@ def _bp_dtype(bp_bytes: int) -> torch.dtype:
 
 @functools.cache
 def _compiled_smem(specialization: _Specialization, index: int) -> CompiledKernel:
-    L, K, pairs, cost_only, has_warmup = specialization
+    L, K, threads, pairs, cost_only, has_warmup = specialization
     u32, i32 = torch.uint32, torch.int32
     bp_dtype = _bp_dtype(_bp_bytes(K))
     with torch.cuda.device(index):
         kernel = _forward_smem_kernel.warmup(
-            u32, u32, i32, i32, u32, bp_dtype, 1, 1, 0, 0, grid=(1,),
-            **_compile_args(L, K, pairs, cost_only, has_warmup),
+            u32, u32, i32, i32, i32, u32, bp_dtype, 1, 0, 1, 0, 0, grid=(1,),
+            **_compile_args(L, K, threads, pairs, cost_only, has_warmup),
         )  # fmt: skip
         # Private: n_regs is populated only once the CUDA module handle is initialized.
         kernel._init_handles()
@@ -1118,12 +1315,11 @@ def _compiled_smem(specialization: _Specialization, index: int) -> CompiledKerne
 
 @functools.cache
 def _wave_ctas_for_index(specialization: _Specialization, index: int) -> int:
-    L, K = specialization[0], specialization[1]
-    if _use_l2(L, K):
+    L, K, threads, pairs, _, _ = specialization
+    if _use_l2(L, K, pairs):
         return _num_sms(index)
     kernel = _compiled_smem(specialization, index)
     props = torch.cuda.get_device_properties(index)
-    threads = _geometry(L, K)[0]
     warp_registers = -(-kernel.n_regs * 32 // 256) * 256
     by_threads = props.max_threads_per_multi_processor // threads
     by_registers = props.regs_per_multiprocessor // (warp_registers * threads // 32)
@@ -1136,99 +1332,147 @@ def _wave_ctas_for_index(specialization: _Specialization, index: int) -> int:
 def _wave_ctas(
     state_bits: int,
     step_bits: int,
+    threads: int,
     pairs_per_cta: int,
     cost_only: bool,
     has_warmup: bool,
     device: torch.device,
 ) -> int:
     return _wave_ctas_for_index(
-        (state_bits, step_bits, pairs_per_cta, cost_only, has_warmup),
+        (state_bits, step_bits, threads, pairs_per_cta, cost_only, has_warmup),
         _index(device),
     )
 
 
+def _max_bucket_ctas(n: int, rows_per_cta: int) -> int:
+    """Exact tight upper bound on padded CTA count across up to 64 ``m_b`` bins."""
+    active_bins = min(_MAX_MB_BINS, n)
+    return active_bins + (n - active_bins) // rows_per_cta
+
+
 def _bucket_pack_rows(
-    scale_codes: torch.Tensor, rows_per_cta: int
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Group rows by 6-bit ``m_b = code & 63``, padding each bucket to ``rows_per_cta``."""
+    scale_codes: torch.Tensor,
+    rows_per_cta: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, int]:
+    """Zero-sync GPU ``m_b``-bucket packing for ``scale_codes [N]``."""
     n = scale_codes.shape[0]
     device = scale_codes.device
-    keys = (scale_codes.contiguous().to(torch.int32) & BLOCK_SCALE_MASK).contiguous()
-    sorted_key, order = torch.sort(keys, stable=True)
-    uniq_keys, counts = torch.unique_consecutive(sorted_key, return_counts=True)
-    ctas_per_bucket = (counts + rows_per_cta - 1) // rows_per_cta
-    padded_sizes = ctas_per_bucket * rows_per_cta
-    total_slots = int(padded_sizes.sum().item())
+    max_ctas = _max_bucket_ctas(n, rows_per_cta)
+    max_slots = max_ctas * rows_per_cta
+    codes = scale_codes.contiguous()
 
-    bucket_starts_src = torch.cumsum(counts, 0) - counts
-    bucket_starts_dst = torch.cumsum(padded_sizes, 0) - padded_sizes
-    bucket_ids = torch.arange(uniq_keys.numel(), device=device)
+    with device_context(device):
+        counts = torch.zeros(_MAX_MB_BINS, dtype=torch.int32, device=device)
+        bin_slot_base = torch.empty(_MAX_MB_BINS, dtype=torch.int32, device=device)
+        bin_cursor = torch.empty(_MAX_MB_BINS, dtype=torch.int32, device=device)
+        active_ctas = torch.empty(1, dtype=torch.int32, device=device)
+        slot_to_row = torch.zeros(max_slots, dtype=torch.int32, device=device)
+        row_to_slot = torch.empty(n, dtype=torch.int32, device=device)
+        mb_cta = torch.empty(max_ctas, dtype=torch.int32, device=device)
 
-    bucket_of_slot = torch.repeat_interleave(bucket_ids, padded_sizes)
-    offset_in_bucket = torch.arange(total_slots, device=device) - bucket_starts_dst[bucket_of_slot]
-    slot_to_row = order[
-        bucket_starts_src[bucket_of_slot]
-        + torch.minimum(offset_in_bucket, counts[bucket_of_slot] - 1)
-    ]
+        _bucket_hist_kernel[(triton.cdiv(n, 1024),)](codes, counts, n, block=1024, num_warps=4)
+        _bucket_plan_kernel[(1,)](
+            counts,
+            bin_slot_base,
+            bin_cursor,
+            active_ctas,
+            rows_per_cta=rows_per_cta,
+            num_warps=2,
+        )
+        _bucket_scatter_kernel[(triton.cdiv(n, _BUCKET_SCATTER_BLOCK),)](
+            codes,
+            counts,
+            bin_slot_base,
+            bin_cursor,
+            slot_to_row,
+            row_to_slot,
+            mb_cta,
+            n,
+            rows_per_cta=rows_per_cta,
+            block=_BUCKET_SCATTER_BLOCK,
+            num_warps=4,
+        )
 
-    bucket_of_sorted = torch.repeat_interleave(bucket_ids, counts)
-    sorted_to_slot = bucket_starts_dst[bucket_of_sorted] + (
-        torch.arange(n, device=device) - bucket_starts_src[bucket_of_sorted]
-    )
-    row_to_slot = torch.empty(n, dtype=torch.int64, device=device)
-    row_to_slot[order] = sorted_to_slot
-
-    mb_cta = torch.repeat_interleave(uniq_keys, ctas_per_bucket).contiguous()
-    return slot_to_row, row_to_slot, mb_cta
+    return slot_to_row, row_to_slot, mb_cta, active_ctas, max_ctas
 
 
 def _pack_w_pairs(
-    w_norm_h: torch.Tensor, length: int, num_pairs: int
+    w_norm_h: torch.Tensor,
+    slot_to_row: torch.Tensor,
+    active_ctas: torch.Tensor,
+    *,
+    pairs_per_cta: int,
+    batch_pairs: int,
+    slot_offset: int,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Pack ``[num_slots, T, 2]`` float16 into two ``[T, num_pairs]`` uint32 (``half2``) grids."""
-    w_t = w_norm_h.permute(2, 1, 0).contiguous().view(2, length, num_pairs, 2)
-    packed = w_t.view(torch.uint32).squeeze(-1)
-    return packed[0].contiguous(), packed[1].contiguous()
+    """Pack ``w_norm_h [N, T, 2]`` float16 into ``[T, batch_pairs]`` uint32 (``half2``) grids."""
+    w_contig = w_norm_h.contiguous()
+    if w_contig.data_ptr() % 4 != 0:
+        w_contig = w_contig.clone()
+    length = w_contig.shape[1]
+    device = w_contig.device
+    w_u32 = w_contig.view(torch.uint32)
+    w0_packed = torch.empty((length, batch_pairs), dtype=torch.uint32, device=device)
+    w1_packed = torch.empty((length, batch_pairs), dtype=torch.uint32, device=device)
+    grid = (length, triton.cdiv(batch_pairs, _PACK_W_BLOCK))
+    with device_context(device):
+        _pack_w_pairs_kernel[grid](
+            w_u32,
+            slot_to_row,
+            active_ctas,
+            w0_packed,
+            w1_packed,
+            batch_pairs,
+            length,
+            slot_offset,
+            pairs_per_cta=pairs_per_cta,
+            block_p=_PACK_W_BLOCK,
+            num_warps=4,
+        )
+    return w0_packed, w1_packed
 
 
 def _launch_forward(
     w0_packed: torch.Tensor,
     w1_packed: torch.Tensor,
     mb_cta: torch.Tensor,
+    active_ctas: torch.Tensor,
     start_pair: torch.Tensor,
     out_pair: torch.Tensor,
     bp_pair: torch.Tensor,
     ws: torch.Tensor | None,
     nb_ctas: int,
     nb_pairs: int,
+    cta_offset: int,
     length: int,
     constrained: int,
     write_bp_from: int,
     *,
     state_bits: int,
     step_bits: int,
+    threads: int,
     pairs_per_cta: int,
     cost_only: bool,
     has_warmup: bool,
-    num_warps: int,
     use_l2: bool,
     num_sms: int,
 ) -> None:
+    num_warps = threads // 32
     with device_context(w0_packed.device):
         if use_l2:
             assert ws is not None
             grid = min(nb_ctas, num_sms)
             _forward_l2_kernel[(grid,)](
-                w0_packed, w1_packed, mb_cta, start_pair, out_pair, bp_pair, ws,
-                nb_pairs, nb_ctas, grid, length, constrained, write_bp_from,
-                L=state_bits, K=step_bits, PAIRS=pairs_per_cta,
+                w0_packed, w1_packed, mb_cta, active_ctas, start_pair, out_pair, bp_pair, ws,
+                nb_pairs, cta_offset, nb_ctas, grid, length, constrained, write_bp_from,
+                L=state_bits, K=step_bits, THREADS=threads, PAIRS=pairs_per_cta,
                 COST_ONLY=cost_only, HAS_WARMUP=has_warmup, num_warps=num_warps,
             )  # fmt: skip
         else:
             _forward_smem_kernel[(nb_ctas,)](
-                w0_packed, w1_packed, mb_cta, start_pair, out_pair, bp_pair,
-                nb_pairs, length, constrained, write_bp_from,
-                L=state_bits, K=step_bits, PAIRS=pairs_per_cta,
+                w0_packed, w1_packed, mb_cta, active_ctas, start_pair, out_pair, bp_pair,
+                nb_pairs, cta_offset, length, constrained, write_bp_from,
+                L=state_bits, K=step_bits, THREADS=threads, PAIRS=pairs_per_cta,
                 COST_ONLY=cost_only, HAS_WARMUP=has_warmup, num_warps=num_warps,
             )  # fmt: skip
 
@@ -1238,21 +1482,28 @@ def _run_cost_only(
     scale_codes: torch.Tensor,
     state_bits: int,
     step_bits: int,
+    threads: int,
     pairs_per_cta: int,
-    num_warps: int,
+    use_l2: bool,
 ) -> torch.Tensor:
     device = w_norm_h.device
     length = w_norm_h.shape[1]
-    rows_per_cta = 2 * pairs_per_cta
     bp_dtype = _bp_dtype(_bp_bytes(step_bits))
-    use_l2 = _use_l2(state_bits, step_bits)
     num_sms = _num_sms(_index(device))
     cap = 1 << (state_bits - step_bits)
+    slot_to_row, row_to_slot, mb_cta, active_ctas, num_ctas = _bucket_pack_rows(
+        scale_codes, 2 * pairs_per_cta
+    )
+    num_pairs = num_ctas * pairs_per_cta
     with device_context(device):
-        slot_to_row, row_to_slot, mb_cta = _bucket_pack_rows(scale_codes, rows_per_cta)
-        num_ctas = mb_cta.shape[0]
-        num_pairs = num_ctas * pairs_per_cta
-        w0_packed, w1_packed = _pack_w_pairs(w_norm_h[slot_to_row], length, num_pairs)
+        w0_packed, w1_packed = _pack_w_pairs(
+            w_norm_h,
+            slot_to_row,
+            active_ctas,
+            pairs_per_cta=pairs_per_cta,
+            batch_pairs=num_pairs,
+            slot_offset=0,
+        )
         start_pair = torch.empty(1, dtype=torch.int32, device=device)
         out_pair = torch.empty(num_pairs, dtype=torch.uint32, device=device)
         bp_pair = torch.empty(1, dtype=bp_dtype, device=device)
@@ -1264,10 +1515,11 @@ def _run_cost_only(
             else None
         )
         _launch_forward(
-            w0_packed, w1_packed, mb_cta, start_pair, out_pair, bp_pair, ws,
-            num_ctas, num_pairs, length, 0, 0,
-            state_bits=state_bits, step_bits=step_bits, pairs_per_cta=pairs_per_cta,
-            cost_only=True, has_warmup=False, num_warps=num_warps, use_l2=use_l2, num_sms=num_sms,
+            w0_packed, w1_packed, mb_cta, active_ctas, start_pair, out_pair, bp_pair, ws,
+            num_ctas, num_pairs, 0, length, 0, 0,
+            state_bits=state_bits, step_bits=step_bits, threads=threads,
+            pairs_per_cta=pairs_per_cta, cost_only=True, has_warmup=False,
+            use_l2=use_l2, num_sms=num_sms,
         )  # fmt: skip
         return out_pair.view(torch.float16).view(-1)[row_to_slot]
 
@@ -1278,36 +1530,37 @@ def _run_walk(
     overlap: torch.Tensor | None,
     state_bits: int,
     step_bits: int,
+    threads: int,
     pairs_per_cta: int,
-    num_warps: int,
+    use_l2: bool,
     write_bp_from: int,
+    *,
+    max_backpointer_bytes: int = _BACKPOINTER_BYTES,
 ) -> torch.Tensor:
     device = w_norm_h.device
-    length = w_norm_h.shape[1]
+    n, length, _ = w_norm_h.shape
     trace_steps = length - write_bp_from
     rows_per_cta = 2 * pairs_per_cta
     cap = 1 << (state_bits - step_bits)
     bp_bytes_per_pair = _bp_bytes(step_bits)
     bp_dtype = _bp_dtype(bp_bytes_per_pair)
-    use_l2 = _use_l2(state_bits, step_bits)
     has_warmup = write_bp_from > 0
     num_sms = _num_sms(_index(device))
+    slot_to_row, row_to_slot, mb_cta, active_ctas, total_ctas = _bucket_pack_rows(
+        scale_codes, rows_per_cta
+    )
 
     with device_context(device):
-        slot_to_row, row_to_slot, mb_cta = _bucket_pack_rows(scale_codes, rows_per_cta)
-        total_ctas = mb_cta.shape[0]
-        total_slots = total_ctas * rows_per_cta
-
         wave_ctas = max(
-            1, _wave_ctas(state_bits, step_bits, pairs_per_cta, False, has_warmup, device)
+            1,
+            _wave_ctas(state_bits, step_bits, threads, pairs_per_cta, False, has_warmup, device),
         )
-        max_ctas = max(
-            1, _BACKPOINTER_BYTES // (pairs_per_cta * trace_steps * cap * bp_bytes_per_pair)
+        max_bp_ctas = max(
+            1, max_backpointer_bytes // (pairs_per_cta * trace_steps * cap * bp_bytes_per_pair)
         )
-        waves = max(1, max_ctas // wave_ctas)
+        waves = max(1, max_bp_ctas // wave_ctas)
         batch_ctas = min(total_ctas, waves * wave_ctas)
 
-        slot_states = torch.empty(total_slots, trace_steps, dtype=torch.int64, device=device)
         bp_storage = torch.empty(
             trace_steps * batch_ctas * pairs_per_cta * cap, dtype=bp_dtype, device=device
         )
@@ -1320,47 +1573,61 @@ def _run_walk(
             if use_l2
             else None
         )
-        slot_ids: torch.Tensor | None = None
+        overlap_c = None if overlap is None else overlap.contiguous()
+        dummy_ov = torch.empty(1, dtype=torch.int64, device=device)
+        states_t = torch.empty((trace_steps, n), dtype=torch.int64, device=device)
 
         for c0 in range(0, total_ctas, batch_ctas):
             c1 = min(total_ctas, c0 + batch_ctas)
             nb_ctas = c1 - c0
             nb_pairs = nb_ctas * pairs_per_cta
             nb_slots = nb_ctas * rows_per_cta
-            s_slice = slot_to_row[c0 * rows_per_cta : c1 * rows_per_cta]
-            w0_packed, w1_packed = _pack_w_pairs(w_norm_h[s_slice], length, nb_pairs)
-            if overlap is None:
+            slot_offset = c0 * rows_per_cta
+            w0_packed, w1_packed = _pack_w_pairs(
+                w_norm_h,
+                slot_to_row,
+                active_ctas,
+                pairs_per_cta=pairs_per_cta,
+                batch_pairs=nb_pairs,
+                slot_offset=slot_offset,
+            )
+            if overlap_c is None:
                 start_pair = torch.empty(1, dtype=torch.int32, device=device)
                 constrained = 0
             else:
-                ov_b = overlap[s_slice].to(torch.int32).view(nb_pairs, 2)
+                s_slice = slot_to_row[slot_offset : slot_offset + nb_slots]
+                ov_b = overlap_c[s_slice].to(torch.int32).view(nb_pairs, 2)
                 start_pair = (ov_b[:, 0] | (ov_b[:, 1] << 16)).contiguous()
                 constrained = 1
-
             out_pair = torch.empty(nb_pairs, dtype=torch.uint32, device=device)
             bp_pair = bp_storage[: trace_steps * nb_pairs * cap].view(trace_steps, nb_pairs, cap)
             _launch_forward(
-                w0_packed, w1_packed, mb_cta[c0:c1], start_pair, out_pair, bp_pair, ws,
-                nb_ctas, nb_pairs, length, constrained, write_bp_from,
-                state_bits=state_bits, step_bits=step_bits, pairs_per_cta=pairs_per_cta,
-                cost_only=False, has_warmup=has_warmup, num_warps=num_warps, use_l2=use_l2,
-                num_sms=num_sms,
+                w0_packed, w1_packed, mb_cta, active_ctas, start_pair, out_pair, bp_pair,
+                ws, nb_ctas, nb_pairs, c0, length, constrained, write_bp_from,
+                state_bits=state_bits, step_bits=step_bits, threads=threads,
+                pairs_per_cta=pairs_per_cta, cost_only=False, has_warmup=has_warmup,
+                use_l2=use_l2, num_sms=num_sms,
             )  # fmt: skip
-            j_end = (
-                out_pair.view(torch.uint16).view(-1).to(torch.int64).contiguous()
-                if overlap is None
-                else overlap[s_slice].contiguous()
+            _traceback_kernel[(triton.cdiv(n, _TRACEBACK_SEQUENCES),)](
+                bp_pair,
+                row_to_slot,
+                out_pair,
+                dummy_ov if overlap_c is None else overlap_c,
+                states_t,
+                n,
+                nb_pairs,
+                trace_steps,
+                slot_offset,
+                nb_slots,
+                state_bits=state_bits,
+                step_bits=step_bits,
+                width=cap,
+                bp_bytes=bp_bytes_per_pair,
+                block=_TRACEBACK_SEQUENCES,
+                has_overlap=overlap_c is not None,
+                num_warps=2,
             )
-            if slot_ids is None or slot_ids.numel() != nb_slots:
-                slot_ids = torch.arange(nb_slots, dtype=torch.int64, device=device)
-            states_t = torch.empty(trace_steps, nb_slots, dtype=torch.int64, device=device)
-            _traceback_kernel[(triton.cdiv(nb_slots, _TRACEBACK_SEQUENCES),)](
-                bp_pair, slot_ids, j_end, states_t, nb_slots, nb_pairs, trace_steps,
-                state_bits=state_bits, step_bits=step_bits,
-                width=cap, bp_bytes=bp_bytes_per_pair, block=_TRACEBACK_SEQUENCES, num_warps=2,
-            )  # fmt: skip
-            slot_states[c0 * rows_per_cta : c1 * rows_per_cta] = states_t.T
-        return slot_states[row_to_slot]
+        return states_t.T.contiguous()
 
 
 def run_viterbi(
@@ -1393,16 +1660,16 @@ def run_viterbi(
             return torch.empty(0, dtype=torch.float16, device=device)
         return torch.empty(0, trace_steps, dtype=torch.int64, device=device)
 
-    threads = _geometry(state_bits, step_bits)[0]
-    pairs_per_cta = _select_pairs(state_bits, step_bits, n, _num_sms(_index(device)))
-    num_warps = threads // 32
+    threads, pairs_per_cta, use_l2 = _select_schedule(
+        state_bits, step_bits, n, _num_sms(_index(device)), cost_only=cost_only
+    )
     if cost_only:
         return _run_cost_only(
-            w_norm_h, scale_codes, state_bits, step_bits, pairs_per_cta, num_warps
+            w_norm_h, scale_codes, state_bits, step_bits, threads, pairs_per_cta, use_l2
         )
     return _run_walk(
-        w_norm_h, scale_codes, overlap, state_bits, step_bits, pairs_per_cta, num_warps,
-        write_bp_from,
+        w_norm_h, scale_codes, overlap, state_bits, step_bits, threads, pairs_per_cta,
+        use_l2, write_bp_from,
     )  # fmt: skip
 
 
