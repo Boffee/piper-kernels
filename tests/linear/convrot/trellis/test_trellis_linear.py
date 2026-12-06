@@ -846,7 +846,11 @@ def _assert_nvidia_gemv_rpw_and_splitk(
     in_features: int,
     block_size: int,
 ) -> None:
-    max_rpw = 4 if (rows <= 4 or block_size == 128 or (cc >= 120 and block_size == 256)) else 2
+    max_rpw = (
+        2
+        if (cc == 89 and block_size in (128, 256))
+        else (4 if (rows <= 4 or block_size == 128 or (cc >= 120 and block_size == 256)) else 2)
+    )
     rpw = sched.rows_per_warp  # type: ignore[attr-defined]
     sk = sched.split_k  # type: ignore[attr-defined]
     if out_features == 14336:
@@ -921,7 +925,7 @@ def test_sm12x_gluon_w8a8_policy_is_bounded() -> None:
                             assert sched.maxnreg is None
 
         # Row-parallel saturation thresholds scale with SM count (80 SMs -> min_ctas=960).
-        for out_f, exp_rpw in ((4096, 4), (2048, 2), (1024, 1)):
+        for out_f, exp_rpw in ((4096, 2 if cc == 89 else 4), (2048, 2), (1024, 1)):
             sched_80 = nvidia_policy.select_w8a8_gemv_schedule(
                 accel,
                 80,
@@ -957,6 +961,11 @@ def test_sm12x_gluon_w8a8_policy_is_bounded() -> None:
             )
 
     def _check_gluon(accel: AcceleratorTarget, cc: int) -> None:
+        assert nvidia_policy.gluon_w8a8_max_rows(accel) == (128 if cc == 89 else 256)
+        assert nvidia_policy.gluon_w8a8_max_rows(accel, out_features=4096, in_features=4096) == (
+            128 if cc == 89 else 256
+        )
+        assert nvidia_policy.gluon_w8a8_max_rows(accel, out_features=14336, in_features=4096) == 256
         for rows in (9, 16, 32, 64, 96, 128, 192, 256):
             for block_size, in_features in (
                 (64, 4096),
@@ -967,6 +976,9 @@ def test_sm12x_gluon_w8a8_policy_is_bounded() -> None:
                 for out_features in (4096, 14336):
                     if out_features == 14336 and in_features == 14336:
                         continue
+                    shape_max_rows = nvidia_policy.gluon_w8a8_max_rows(
+                        accel, out_features=out_features, in_features=in_features
+                    )
                     sched = nvidia_policy.select_gluon_w8a8_schedule(
                         accel,
                         170,
@@ -975,9 +987,12 @@ def test_sm12x_gluon_w8a8_policy_is_bounded() -> None:
                         in_features=in_features,
                         block_size=block_size,
                     )
+                    if rows > shape_max_rows:
+                        assert sched is None
+                        continue
                     _assert_gluon_w8a8_contract(sched, rows, out_features, block_size)
                     assert sched is not None
-                    exp_mr = 128 if (cc >= 120 and block_size == 256) else None
+                    exp_mr = 128 if (cc in (89, 120, 121) and block_size == 256) else None
                     assert sched.maxnreg == exp_mr
 
         for rows, out_f, in_f, bs, stream_bytes in (
@@ -2977,9 +2992,14 @@ def test_gpu_sm120_gluon_w8a8_launches_and_matches_int8(
     ]
     if dtype is not torch.float32:
         biases.append(torch.randn(out_features, dtype=torch.float32, device="cuda"))
+    from piper_kernels._triton.targets import AcceleratorTarget  # noqa: PLC0415
+
+    expect_gluon = rows <= (
+        128 if AcceleratorTarget.from_device(x.device).is_cuda_capability(8, 9) else 256
+    )
     for active_bias in biases:
         actual, launched = _record_triton_launches(lambda b=active_bias: F.linear(x, w_trellis, b))
-        assert "trellis_gluon_w8a8_kernel" in launched
+        assert ("trellis_gluon_w8a8_kernel" in launched) is expect_gluon
         if exact_sm120_available():
             assert ("int8_splitk_reduce_kernel" in launched) is splitk
         assert torch.equal(actual, F.linear(x, w_int8, active_bias))

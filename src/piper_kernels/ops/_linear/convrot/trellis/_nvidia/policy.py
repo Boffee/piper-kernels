@@ -22,6 +22,8 @@ from .._policy import (
 
 NVIDIA_W8A8_GEMV_MAX_ROWS = 8
 NVIDIA_GLUON_W8A8_MAX_ROWS = 256
+NVIDIA_SM89_GLUON_W8A8_MAX_ROWS = 128
+NVIDIA_SM89_GLUON_W8A8_L2_WEIGHT_BYTES = 32 * 1024 * 1024
 _GLUON_MIN_K_PER_SPLIT = 1024
 _GLUON_M16_SPLITK_PARTIAL_BYTES = 16 * 1024 * 1024
 _GLUON_M32_SPLITK_PARTIAL_BYTES = 16 * 1024 * 1024
@@ -202,9 +204,15 @@ def select_w8a8_gemv_schedule(
         return None
     block_k = 128
     num_warps = 1
-    max_rpw = (
-        4 if (rows <= 4 or block_size == 128 or (target.is_sm12x and block_size == 256)) else 2
-    )
+    is_sm89 = target.is_cuda_capability(8, 9)
+    if is_sm89 and block_size in (128, 256):
+        # On SM89 (24 CTAs/SM), 2 rows/warp keeps M=1..5 <=80 regs (0 spills, full 24 CTAs/SM)
+        # and avoids the M=4/M=8 register cliff without requiring maxnreg caps.
+        max_rpw = 2
+    else:
+        max_rpw = (
+            4 if (rows <= 4 or block_size == 128 or (target.is_sm12x and block_size == 256)) else 2
+        )
     maxnreg: int | None = None
     if target.is_sm12x:
         if block_size == 256:
@@ -256,6 +264,28 @@ _GLUON_REGIMES: tuple[tuple[int, int, int, int, int, int, int, int], ...] = (
 )
 
 
+def gluon_w8a8_max_rows(
+    target: AcceleratorTarget,
+    *,
+    out_features: int | None = None,
+    in_features: int | None = None,
+) -> int:
+    """Return the maximum batch rows routed to fused Gluon SMEM W8A8 on ``target``.
+
+    On SM89 (48 MiB L2), weights whose dequantized INT8 footprint fits comfortably in L2
+    (``<= 32 MiB``) cross over to dequantize+INT8 GEMM above 128 rows, while larger
+    dense FFN weights (``> 32 MiB``) spill L2 on dequantization and stay faster on fused
+    Gluon W8A8 up to 256 rows.
+    """
+    if target.is_cuda_capability(8, 9) and (
+        out_features is None
+        or in_features is None
+        or out_features * in_features <= NVIDIA_SM89_GLUON_W8A8_L2_WEIGHT_BYTES
+    ):
+        return NVIDIA_SM89_GLUON_W8A8_MAX_ROWS
+    return NVIDIA_GLUON_W8A8_MAX_ROWS
+
+
 def select_gluon_w8a8_schedule(
     target: AcceleratorTarget,
     num_sms: int,
@@ -269,7 +299,9 @@ def select_gluon_w8a8_schedule(
     """Select the fused SM80+ Gluon SMEM W8A8 ``mma_v2`` schedule when eligible."""
     if (
         not target.cuda_capability_at_least(8, 0)
-        or not NVIDIA_W8A8_GEMV_MAX_ROWS < rows <= NVIDIA_GLUON_W8A8_MAX_ROWS
+        or not NVIDIA_W8A8_GEMV_MAX_ROWS
+        < rows
+        <= gluon_w8a8_max_rows(target, out_features=out_features, in_features=in_features)
         or block_size not in (64, 128, 256)
         or out_features <= 0
         or in_features <= 0
@@ -351,9 +383,12 @@ def select_gluon_w8a8_schedule(
 
 __all__ = [
     "NVIDIA_GLUON_W8A8_MAX_ROWS",
+    "NVIDIA_SM89_GLUON_W8A8_L2_WEIGHT_BYTES",
+    "NVIDIA_SM89_GLUON_W8A8_MAX_ROWS",
     "NVIDIA_W8A8_GEMV_MAX_ROWS",
     "NvidiaGluonW8A8Schedule",
     "NvidiaW8A8GemvSchedule",
+    "gluon_w8a8_max_rows",
     "select_gluon_w8a8_schedule",
     "select_w8a8_gemv_schedule",
     "w8a8_scratch_budget",

@@ -16,6 +16,10 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- `piper_kernels.ops`, `piper_kernels.weights`: tuned NVIDIA SM89 (Ada) ConvRot Trellis MoE and
+  linear schedules—enabling `maxnreg=128` for `block_size=256` Gluon W8A8 prefill, 1-warp
+  `rows_per_warp=2`/`4` GEMV/sparse-MoE tiles for 24 CTAs/SM occupancy, and L2-aware SM89
+  Trellis linear `max_rows` (`128` for `<= 32 MiB` weights, `256` for larger dense FFN weights).
 - `piper_kernels.attention`: optimized NVIDIA SM8x Trellis KV MODE 1 `D=256` prefill and MTP
   decode with full warp-private SMEM Q staging (`BLOCK_M=128`), staggered KV prefetch up to
   `bpw=5` (including union-mask sparse prefill and Split-D), and unspecialized `split_k` to

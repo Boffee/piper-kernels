@@ -9173,19 +9173,40 @@ def test_nvidia_batched_sparse_variable_trellis_schedule_and_offline_zero_spills
     resolve_gluon = moe_triton._policy._nvidia_policy.resolve_trellis_gluon_w8a8_schedule
     from_compiler = moe_triton.AcceleratorTarget.from_compiler_target
 
-    for arch, exp_nw, exp_mr in (
-        (80, 1, None),
-        (86, 4, None),
-        (89, 4, None),
-        (120, 1, 80),
-        (121, 1, 80),
+    for arch, exp_mr in (
+        (80, None),
+        (86, None),
+        (89, None),
+        (120, 80),
+        (121, 80),
     ):
         gt = GPUTarget("cuda", arch, 32)
         target = from_compiler(gt)
+        # Unbatched M=1: SM86 keeps 2 warps (16 CTAs/SM); SM89 uses 1 warp / 2 rows/warp
+        # on bs=128/256 (24 CTAs/SM, <=80 regs, 0 spills); SM80/SM12x use 1 warp / 4 rows/warp.
+        for block_size in (64, 128, 256):
+            m1_sched = select_sched(
+                target,
+                batched=False,
+                num_pairs=4,
+                expected_slots=32,
+                logical_dtype=torch.bfloat16,
+                out_features=512,
+                in_features=512,
+                block_size=block_size,
+            )
+            assert m1_sched is not None
+            assert m1_sched.block_m == 1
+            assert m1_sched.num_warps == (2 if arch == 86 else 1)
+            assert m1_sched.rows_per_warp == (2 if (arch == 89 and block_size in (128, 256)) else 4)
+            assert m1_sched.maxnreg == (
+                80 if (arch in (120, 121) and block_size in (128, 256)) else None
+            )
+
         # Sparse batched (num_pairs <= expected_slots -> block_m=2) bs=128/256 unlocks
-        # single-warp pipelining on SM80/SM12x (4 warps on consumer SM8x) with SM12x maxnreg=80.
+        # single-warp pipelining on SM80/SM12x, and on SM89 when num_pairs * 2 < expected_slots.
         for block_size in (128, 256):
-            for num_pairs in (16, 32):
+            for num_pairs in (8, 16, 32):
                 sparse_var = select_sched(
                     target,
                     batched=True,
@@ -9198,8 +9219,9 @@ def test_nvidia_batched_sparse_variable_trellis_schedule_and_offline_zero_spills
                 )
                 assert sparse_var is not None
                 assert sparse_var.block_m == 2
+                exp_nw = 4 if (arch == 86 or (arch == 89 and num_pairs * 2 >= 32)) else 1
                 assert sparse_var.num_warps == exp_nw
-                assert sparse_var.maxnreg == exp_mr
+                assert sparse_var.maxnreg == (exp_mr if exp_nw == 1 else None)
 
         # Dense / MTP batched (block_m=4) and bs=64 remain 4-warp; bs=256 enables 2-way adaptive
         # tile-fill dispatch, with SM12x maxnreg=96 on up and SM80 batched_whole2=True.
@@ -9259,12 +9281,12 @@ def test_nvidia_batched_sparse_variable_trellis_schedule_and_offline_zero_spills
             assert m1_dn is not None
             assert m1_dn.fused_down_maxnreg == (128 if (arch == 80 and bs == 256) else None)
 
-        # SM12x Gluon W8A8 sets maxnreg=128 on all bs=256 tiles.
+        # SM89 and SM12x Gluon W8A8 set maxnreg=128 on all bs=256 tiles.
         for bs in (64, 128, 256):
             for avg_m in (16, 32, 64, 128):
                 g_sched = resolve_gluon(target, avg_m=avg_m, block_size=bs)
                 assert g_sched is not None
-                exp_gluon_mr = 128 if (arch in (120, 121) and bs == 256) else None
+                exp_gluon_mr = 128 if (arch in (89, 120, 121) and bs == 256) else None
                 assert g_sched.maxnreg == exp_gluon_mr
 
         # Offline zero-spill compilation for sparse batched Trellis (rows=4, K=4, slots=32).
