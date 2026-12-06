@@ -249,6 +249,18 @@ def _replay_gdn_pending(
     return s
 
 
+def _resolve_gdn_gates_f32(
+    g: torch.Tensor | None,
+    beta: torch.Tensor,
+    a_log: torch.Tensor | None,
+    dt_bias: torch.Tensor | None,
+) -> tuple[torch.Tensor | None, torch.Tensor]:
+    if a_log is not None:
+        assert g is not None
+        return softplus_decay_gates_reference(g, beta, a_log, dt_bias)
+    return (g.to(torch.float32) if g is not None else None), beta.to(torch.float32)
+
+
 def gated_delta_net_reference(  # noqa: PLR0913 - schema matches public gated_delta_net API
     query: torch.Tensor,
     key: torch.Tensor,
@@ -256,9 +268,16 @@ def gated_delta_net_reference(  # noqa: PLR0913 - schema matches public gated_de
     g: torch.Tensor | None,
     beta: torch.Tensor,
     *,
+    a_log: torch.Tensor | None = None,
+    dt_bias: torch.Tensor | None = None,
     scale: float | None = None,
     use_qk_l2norm: bool = True,
     l2norm_eps: float = 1e-6,
+    norm_weight: torch.Tensor | None = None,
+    norm_eps: float | None = None,
+    norm_weight_offset: float | None = None,
+    norm_gate: torch.Tensor | None = None,
+    norm_gate_type: NormGateType = "silu",
     state: torch.Tensor | None = None,
     state_indices: torch.Tensor | None = None,
     pending_key: torch.Tensor | None = None,
@@ -274,6 +293,11 @@ def gated_delta_net_reference(  # noqa: PLR0913 - schema matches public gated_de
     d_v = value.shape[3]
     device = query.device
     resolved_scale = (d_k**-0.5) if scale is None else scale
+    has_rms_norm = any(
+        arg is not None for arg in (norm_weight, norm_eps, norm_weight_offset, norm_gate)
+    )
+    resolved_norm_eps = 1e-6 if norm_eps is None else norm_eps
+    resolved_norm_offset = 0.0 if norm_weight_offset is None else norm_weight_offset
 
     if batch == 0:
         return torch.empty((0, seq_len, h_v, d_v), dtype=query.dtype, device=device)
@@ -293,12 +317,15 @@ def gated_delta_net_reference(  # noqa: PLR0913 - schema matches public gated_de
             assert pending_value is not None
             assert pending_beta is not None
             assert pending_len is not None
+            eff_pending_g, eff_pending_beta = _resolve_gdn_gates_f32(
+                pending_g, pending_beta, a_log, dt_bias
+            )
             s = _replay_gdn_pending(
                 s,
                 pending_key,
                 pending_value,
-                pending_g,
-                pending_beta,
+                eff_pending_g,
+                eff_pending_beta,
                 pending_len,
                 gqa_ratio=gqa_ratio,
                 use_qk_l2norm=use_qk_l2norm,
@@ -327,8 +354,7 @@ def gated_delta_net_reference(  # noqa: PLR0913 - schema matches public gated_de
                 q_f32 = q_f32.repeat_interleave(gqa_ratio, dim=2)
                 k_f32 = k_f32.repeat_interleave(gqa_ratio, dim=2)
             v_f32 = value.to(torch.float32)
-            g_f32 = g.to(torch.float32) if g is not None else None
-            b_f32 = beta.to(torch.float32)
+            g_f32, b_f32 = _resolve_gdn_gates_f32(g, beta, a_log, dt_bias)
 
             outputs: list[torch.Tensor] = []
             for t in range(seq_len):
@@ -340,8 +366,17 @@ def gated_delta_net_reference(  # noqa: PLR0913 - schema matches public gated_de
                     b_f32[:, t],
                 )
                 o_t = (s * q_f32[:, t].unsqueeze(-1)).sum(dim=-2)
-                outputs.append(o_t.to(query.dtype))
+                outputs.append(o_t if has_rms_norm else o_t.to(query.dtype))
             output = torch.stack(outputs, dim=1)
+            if has_rms_norm:
+                output = rms_norm_reference(
+                    output,
+                    norm_weight,
+                    gate=norm_gate,
+                    gate_type=norm_gate_type,
+                    eps=resolved_norm_eps,
+                    weight_offset=resolved_norm_offset,
+                ).to(query.dtype)
 
         if (
             state is not None

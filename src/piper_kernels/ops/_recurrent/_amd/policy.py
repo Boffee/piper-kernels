@@ -11,7 +11,7 @@ import torch
 
 from piper_kernels._triton.targets import GFX120X_ARCHITECTURES, AcceleratorTarget
 
-from .._schedule import GdnChunkSchedule, GdnRecurrentSchedule
+from .._schedule import GdnChunkSchedule, GdnRecurrentSchedule, next_pow2
 
 
 def supports_target(target: AcceleratorTarget) -> bool:
@@ -19,9 +19,24 @@ def supports_target(target: AcceleratorTarget) -> bool:
     return target.is_hip_architecture(*GFX120X_ARCHITECTURES)
 
 
-def select_gdn_recurrent_schedule(target: AcceleratorTarget, block_k: int) -> GdnRecurrentSchedule:
+def select_gdn_recurrent_schedule(
+    target: AcceleratorTarget,
+    block_k: int,
+    *,
+    d_v: int = 0,
+    has_rms_norm: bool = False,
+) -> GdnRecurrentSchedule:
     """Return zero-spill RDNA4 launch parameters for ``gdn_recurrent_kernel``."""
     del target
+    if has_rms_norm and block_k <= 128 and 0 < d_v <= 128:
+        # Hold the full head in one workgroup so per-head RMSNorm + gate runs in-register
+        # without an extra launch; 16 wave32s keep [128, 128] + pending replay zero-spill.
+        full_v = max(16, next_pow2(d_v))
+        if block_k <= 64:
+            num_warps = 8 if full_v > 64 else (4 if full_v > 32 else 2)
+        else:
+            num_warps = 16 if full_v > 64 else 8
+        return GdnRecurrentSchedule(block_v=full_v, num_warps=num_warps, lds_only_fences=True)
     if block_k <= 64:
         return GdnRecurrentSchedule(block_v=32, num_warps=2, lds_only_fences=True)
     if block_k <= 128:

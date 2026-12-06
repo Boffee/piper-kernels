@@ -638,9 +638,66 @@ def test_gated_delta_net_chunked_strong_decay_and_adversarial_keys(
 def test_gated_delta_net_opcheck_and_compile_fullgraph_dynamic(device: str) -> None:
     q, k, v, g, beta = _make_inputs(2, 5, 2, 4, 64, 64, device=device, dtype=torch.bfloat16)
     state = torch.zeros((2, 4, 64, 64), device=device, dtype=torch.float32)
+    a_log = torch.randn((4,), device=device, dtype=torch.float32) * 0.2
+    dt_bias = torch.randn((4,), device=device, dtype=torch.float32) * 0.2
+    nw = torch.randn((64,), device=device, dtype=torch.bfloat16)
+    ng = torch.randn((2, 5, 4, 64), device=device, dtype=torch.bfloat16)
     torch.library.opcheck(
         torch.ops.piper_kernels.gated_delta_net.default,
-        (q, k, v, g, beta, None, True, 1e-6, state, None, None, None, None, None, None, True),
+        (
+            q,
+            k,
+            v,
+            g,
+            beta,
+            None,
+            True,
+            1e-6,
+            state,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            True,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            "silu",
+        ),
+        test_utils=("test_schema", "test_faketensor"),
+    )
+    torch.library.opcheck(
+        torch.ops.piper_kernels.gated_delta_net.default,
+        (
+            q,
+            k,
+            v,
+            g,
+            beta,
+            None,
+            True,
+            1e-6,
+            state,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            True,
+            a_log,
+            dt_bias,
+            nw,
+            1e-6,
+            0.0,
+            ng,
+            "silu",
+        ),
         test_utils=("test_schema", "test_faketensor"),
     )
 
@@ -682,6 +739,83 @@ def test_gated_delta_net_opcheck_and_compile_fullgraph_dynamic(device: str) -> N
             torch.testing.assert_close(out_c, out_r, rtol=3e-2, atol=3e-2)
             torch.testing.assert_close(st_c, st_r, rtol=3e-2, atol=3e-2)
     assert counter.frame_count == 1
+
+    torch.compiler.reset()
+
+    def run_fused(
+        qi: torch.Tensor,
+        ki: torch.Tensor,
+        vi: torch.Tensor,
+        ai: torch.Tensor,
+        bi: torch.Tensor,
+        al: torch.Tensor,
+        dtb: torch.Tensor,
+        nw_i: torch.Tensor,
+        ng_i: torch.Tensor,
+        st: torch.Tensor,
+    ) -> torch.Tensor:
+        return gated_delta_net(
+            qi,
+            ki,
+            vi,
+            ai,
+            bi,
+            a_log=al,
+            dt_bias=dtb,
+            norm_weight=nw_i,
+            norm_eps=1e-6,
+            norm_gate=ng_i,
+            norm_gate_type="silu",
+            state=st,
+            commit=True,
+        )
+
+    fused_counter = CompileCounterWithBackend(backend)
+    compiled_fused = torch.compile(run_fused, backend=fused_counter, fullgraph=True, dynamic=True)
+    with torch.no_grad():
+        for batch, seq_len in ((3, 5), (5, 19), (6, 65)):
+            qi, ki, vi, _, _ = _make_inputs(
+                batch,
+                seq_len,
+                2,
+                4,
+                64,
+                64,
+                device=device,
+                dtype=torch.bfloat16,
+                seed=820 + seq_len,
+            )
+            gen = torch.Generator(device="cpu").manual_seed(830 + seq_len)
+            ai = torch.randn((batch, seq_len, 4), generator=gen).to(
+                device=device, dtype=torch.bfloat16
+            )
+            bi = torch.randn((batch, seq_len, 4), generator=gen).to(
+                device=device, dtype=torch.bfloat16
+            )
+            ng_i = torch.randn((batch, seq_len, 4, 64), generator=gen).to(
+                device=device, dtype=torch.bfloat16
+            )
+            st_c = torch.zeros((batch, 4, 64, 64), device=device, dtype=torch.float32)
+            st_r = st_c.clone()
+            out_c = compiled_fused(qi, ki, vi, ai, bi, a_log, dt_bias, nw, ng_i, st_c)
+            out_r = gated_delta_net_reference(
+                qi,
+                ki,
+                vi,
+                ai,
+                bi,
+                a_log=a_log,
+                dt_bias=dt_bias,
+                norm_weight=nw,
+                norm_eps=1e-6,
+                norm_gate=ng_i,
+                norm_gate_type="silu",
+                state=st_r,
+                commit=True,
+            )
+            torch.testing.assert_close(out_c, out_r, rtol=5e-2, atol=1e-1)
+            torch.testing.assert_close(st_c, st_r, rtol=3e-2, atol=3e-2)
+    assert fused_counter.frame_count == 1
 
 
 @pytest.mark.gpu
@@ -793,6 +927,408 @@ def test_gated_delta_net_validation_meta_and_cpu_rejection() -> None:
     assert mo.device.type == "meta"
     assert mo.shape == (2, 5, 6, 96)
     assert mo.dtype is torch.bfloat16
+
+
+def test_gated_delta_net_fused_validation_and_meta() -> None:
+    q, k, v, g, beta = _make_inputs(2, 4, 2, 4, 64, 64, device="cpu", dtype=torch.float32)
+    overlap_state = torch.randn((2, 4, 64, 64), dtype=torch.float32)
+    overlap_v = overlap_state.view(2, 64, 4, 64)[:, :4]
+    a_log = torch.randn((4,), dtype=torch.float32)
+    dt_bias = torch.randn((4,), dtype=torch.float32)
+    nw_1d = torch.ones((64,), dtype=torch.float32)
+    ng = torch.randn((2, 4, 4, 64), dtype=torch.float32)
+    with pytest.raises(ValueError, match="dt_bias requires a_log"):
+        gated_delta_net(q, k, v, g, beta, dt_bias=dt_bias)
+    with pytest.raises(ValueError, match="a_log requires g"):
+        gated_delta_net(q, k, v, None, beta, a_log=a_log)
+    with pytest.raises(ValueError, match="a_log must have shape"):
+        gated_delta_net(q, k, v, g, beta, a_log=torch.randn((8,), dtype=torch.float32))
+    with pytest.raises(ValueError, match="dt_bias must have shape"):
+        gated_delta_net(
+            q, k, v, g, beta, a_log=a_log, dt_bias=torch.randn((8,), dtype=torch.float32)
+        )
+    with pytest.raises(ValueError, match="gate_type"):
+        gated_delta_net(q, k, v, g, beta, norm_gate_type="gelu")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="weight_offset requires weight"):
+        gated_delta_net(q, k, v, g, beta, norm_weight_offset=1.0)
+    with pytest.raises(ValueError, match="eps must be non-negative"):
+        gated_delta_net(q, k, v, g, beta, norm_eps=-1e-6)
+    with pytest.raises(ValueError, match="weight must have shape"):
+        gated_delta_net(q, k, v, g, beta, norm_weight=torch.ones((32,), dtype=torch.float32))
+    with pytest.raises(ValueError, match="weight must have shape"):
+        gated_delta_net(q, k, v, g, beta, norm_weight=torch.ones((2, 64), dtype=torch.float32))
+    with pytest.raises(ValueError, match="gate shape"):
+        gated_delta_net(q, k, v, g, beta, norm_gate=torch.randn((2, 4, 4, 32), dtype=torch.float32))
+    with pytest.raises(ValueError, match="overlap"):
+        gated_delta_net(q, k, v, g, beta, norm_gate=overlap_v, state=overlap_state)
+    with pytest.raises(RuntimeError, match="autograd"):
+        gated_delta_net(q, k, v, g, beta, a_log=a_log.clone().requires_grad_(True))
+    with pytest.raises(RuntimeError, match="autograd"):
+        gated_delta_net(q, k, v, g, beta, norm_weight=nw_1d.clone().requires_grad_(True))
+    with pytest.raises(RuntimeError, match="autograd"):
+        gated_delta_net(q, k, v, g, beta, norm_gate=ng.clone().requires_grad_(True))
+    mq = torch.empty((2, 5, 2, 64), device="meta", dtype=torch.bfloat16)
+    mk = torch.empty((2, 5, 2, 64), device="meta", dtype=torch.bfloat16)
+    mv = torch.empty((2, 5, 6, 96), device="meta", dtype=torch.bfloat16)
+    mb = torch.empty((2, 5, 6), device="meta", dtype=torch.float32)
+    ms = torch.empty((2, 6, 64, 96), device="meta", dtype=torch.float32)
+    mo_fused = gated_delta_net(
+        mq,
+        mk,
+        mv,
+        torch.empty((2, 5, 6), device="meta", dtype=torch.bfloat16),
+        mb,
+        a_log=torch.empty((6,), device="meta", dtype=torch.float32),
+        dt_bias=torch.empty((6,), device="meta", dtype=torch.float32),
+        norm_weight=torch.empty((6, 96), device="meta", dtype=torch.bfloat16),
+        norm_eps=1e-6,
+        norm_weight_offset=1.0,
+        norm_gate=torch.empty((2, 5, 6, 96), device="meta", dtype=torch.bfloat16),
+        norm_gate_type="sigmoid",
+        state=ms,
+    )
+    assert mo_fused.device.type == "meta"
+    assert mo_fused.shape == (2, 5, 6, 96)
+    assert mo_fused.dtype is torch.bfloat16
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+@pytest.mark.parametrize("seq_len", [1, 4, 16, 65])
+@pytest.mark.parametrize(
+    ("h_k", "h_v", "d_k", "d_v", "norm_mode", "gate_type", "with_dt_bias"),
+    [
+        pytest.param(2, 4, 128, 128, "1d", "silu", True, id="qwen4-d128-1d-silu"),
+        pytest.param(2, 4, 64, 64, "2d-offset", "sigmoid", False, id="d64-2d-offset-sigmoid"),
+        pytest.param(2, 4, 64, 96, "weightless", "silu", True, id="nonpow2-d96-weightless"),
+        pytest.param(2, 4, 64, 160, "1d-nogate", "silu", True, id="fallback-d160-1d-nogate"),
+    ],
+)
+def test_gated_delta_net_fused_gates_and_norm_matches_reference(
+    device: str,
+    dtype: torch.dtype,
+    seq_len: int,
+    h_k: int,
+    h_v: int,
+    d_k: int,
+    d_v: int,
+    norm_mode: str,
+    gate_type: str,
+    with_dt_bias: bool,
+) -> None:
+    batch = 2
+    q, k, v, _, _ = _make_inputs(
+        batch,
+        seq_len,
+        h_k,
+        h_v,
+        d_k,
+        d_v,
+        device=device,
+        dtype=dtype,
+        seed=910 + seq_len + d_v,
+    )
+    gen = torch.Generator(device="cpu").manual_seed(920 + seq_len + d_v)
+    # Non-contiguous packed [B, T, 2*h_v] view for raw (a, b) and padded view for norm_gate.
+    ab_packed = torch.randn((batch, seq_len, 2 * h_v), generator=gen).to(device=device, dtype=dtype)
+    a = ab_packed[:, :, :h_v]
+    b = ab_packed[:, :, h_v:]
+    if seq_len >= 4:
+        # Exercise extreme softplus tails (+35 / -35) without overflow or cancellation.
+        a = a.clone()
+        a[0, 0, 0] = 35.0
+        a[0, 1, 0] = -35.0
+    a_log = (torch.randn((h_v,), generator=gen) * 0.25).to(device=device, dtype=torch.float32)
+    dt_bias = (
+        (torch.randn((h_v,), generator=gen) * 0.25).to(device=device, dtype=torch.float32)
+        if with_dt_bias
+        else None
+    )
+    norm_weight: torch.Tensor | None
+    norm_offset: float | None = None
+    norm_gate: torch.Tensor | None = None
+    if norm_mode == "1d":
+        norm_weight = torch.randn((d_v,), generator=gen).to(device=device, dtype=dtype)
+        z_pad = torch.randn((batch, seq_len, h_v, d_v + 8), generator=gen).to(
+            device=device, dtype=dtype
+        )
+        norm_gate = z_pad[..., :d_v]
+    elif norm_mode == "2d-offset":
+        norm_weight = (torch.randn((h_v, d_v), generator=gen) * 0.1).to(device=device, dtype=dtype)
+        norm_offset = 1.0
+        norm_gate = torch.randn((batch, seq_len, h_v, d_v), generator=gen).to(
+            device=device, dtype=dtype
+        )
+    elif norm_mode == "weightless":
+        norm_weight = None
+        norm_gate = torch.randn((batch, seq_len, h_v, d_v), generator=gen).to(
+            device=device, dtype=dtype
+        )
+    else:
+        norm_weight = torch.randn((d_v,), generator=gen).to(device=device, dtype=dtype)
+
+    state_init = (torch.randn((batch, h_v, d_k, d_v), generator=gen) * 0.2).to(
+        device=device, dtype=torch.float32
+    )
+    state_actual = state_init.clone()
+    state_ref = state_init.clone()
+    gt = "silu" if gate_type == "silu" else "sigmoid"
+
+    with torch.inference_mode():
+        actual = gated_delta_net(
+            q,
+            k,
+            v,
+            a,
+            b,
+            a_log=a_log,
+            dt_bias=dt_bias,
+            norm_weight=norm_weight,
+            norm_eps=1e-5,
+            norm_weight_offset=norm_offset,
+            norm_gate=norm_gate,
+            norm_gate_type=gt,
+            state=state_actual,
+            commit=True,
+        )
+        expected = gated_delta_net_reference(
+            q,
+            k,
+            v,
+            a,
+            b,
+            a_log=a_log,
+            dt_bias=dt_bias,
+            norm_weight=norm_weight,
+            norm_eps=1e-5,
+            norm_weight_offset=norm_offset,
+            norm_gate=norm_gate,
+            norm_gate_type=gt,
+            state=state_ref,
+            commit=True,
+        )
+    rtol, atol = _gdn_tol(dtype)
+    # Chunked BF16 RMSNorm divides by per-head RMS (~0.15), amplifying ~0.005 WY rounding ~6x.
+    out_rtol, out_atol = (
+        (5e-2, 8e-2) if (dtype is torch.bfloat16 and seq_len >= 16) else (rtol, atol)
+    )
+    assert actual.dtype is dtype
+    torch.testing.assert_close(actual, expected, rtol=out_rtol, atol=out_atol)
+    torch.testing.assert_close(state_actual, state_ref, rtol=rtol, atol=atol)
+
+
+@pytest.mark.gpu
+@_gpu
+@pytest.mark.parametrize("seq_len", [1, 4, 20], ids=["decode", "mtp", "chunked"])
+def test_gated_delta_net_fused_pending_replay_and_cudagraph(seq_len: int) -> None:
+    batch, h_k, h_v, d_k, d_v = 2, 2, 4, 128, 128
+    q, k, v, _, _ = _make_inputs(
+        batch, seq_len, h_k, h_v, d_k, d_v, device="cuda", dtype=torch.bfloat16, seed=940 + seq_len
+    )
+    pk, _, pv, _, _ = _make_inputs(
+        batch, 3, h_k, h_v, d_k, d_v, device="cuda", dtype=torch.bfloat16, seed=950 + seq_len
+    )
+    gen = torch.Generator(device="cpu").manual_seed(960 + seq_len)
+    a = torch.randn((batch, seq_len, h_v), generator=gen).to(device="cuda", dtype=torch.bfloat16)
+    b = torch.randn((batch, seq_len, h_v), generator=gen).to(device="cuda", dtype=torch.bfloat16)
+    pa = torch.randn((batch, 3, h_v), generator=gen).to(device="cuda", dtype=torch.bfloat16)
+    pb = torch.randn((batch, 3, h_v), generator=gen).to(device="cuda", dtype=torch.bfloat16)
+    a_log = (torch.randn((h_v,), generator=gen) * 0.2).to(device="cuda", dtype=torch.float32)
+    dt_bias = (torch.randn((h_v,), generator=gen) * 0.2).to(device="cuda", dtype=torch.float32)
+    nw = torch.randn((d_v,), generator=gen).to(device="cuda", dtype=torch.bfloat16)
+    ng = torch.randn((batch, seq_len, h_v, d_v), generator=gen).to(
+        device="cuda", dtype=torch.bfloat16
+    )
+    plen = torch.tensor([2, 1], device="cuda", dtype=torch.int32)
+    slots = torch.tensor([2, -1], device="cuda", dtype=torch.int32)
+    state_init = (torch.randn((4, h_v, d_k, d_v), generator=gen) * 0.1).to(
+        device="cuda", dtype=torch.float32
+    )
+    state_actual = state_init.clone()
+    state_ref = state_init.clone()
+
+    with torch.inference_mode():
+        actual = gated_delta_net(
+            q,
+            k,
+            v,
+            a,
+            b,
+            a_log=a_log,
+            dt_bias=dt_bias,
+            norm_weight=nw,
+            norm_gate=ng,
+            state=state_actual,
+            state_indices=slots,
+            pending_key=pk,
+            pending_value=pv,
+            pending_g=pa,
+            pending_beta=pb,
+            pending_len=plen,
+            commit=True,
+        )
+        expected = gated_delta_net_reference(
+            q,
+            k,
+            v,
+            a,
+            b,
+            a_log=a_log,
+            dt_bias=dt_bias,
+            norm_weight=nw,
+            norm_gate=ng,
+            state=state_ref,
+            state_indices=slots,
+            pending_key=pk,
+            pending_value=pv,
+            pending_g=pa,
+            pending_beta=pb,
+            pending_len=plen,
+            commit=True,
+        )
+        torch.testing.assert_close(actual, expected, rtol=3e-2, atol=3e-2)
+        torch.testing.assert_close(state_actual, state_ref, rtol=3e-2, atol=3e-2)
+        # Guard slots 0, 1, 3 must remain completely untouched.
+        torch.testing.assert_close(state_actual[[0, 1, 3]], state_init[[0, 1, 3]])
+
+        # Verify CUDA/HIP Graph capture and replay with fused args.
+        state_cg = state_init.clone()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            cg_out = gated_delta_net(
+                q,
+                k,
+                v,
+                a,
+                b,
+                a_log=a_log,
+                dt_bias=dt_bias,
+                norm_weight=nw,
+                norm_gate=ng,
+                state=state_cg,
+                state_indices=slots,
+                pending_key=pk,
+                pending_value=pv,
+                pending_g=pa,
+                pending_beta=pb,
+                pending_len=plen,
+                commit=True,
+            )
+        state_cg.copy_(state_init)
+        graph.replay()
+        torch.cuda.synchronize()
+        torch.testing.assert_close(cg_out, expected, rtol=3e-2, atol=3e-2)
+        torch.testing.assert_close(state_cg, state_ref, rtol=3e-2, atol=3e-2)
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+@pytest.mark.parametrize(("d_k", "d_v"), [(64, 160), (128, 128)], ids=["splitv-d160", "d128"])
+def test_gated_delta_net_split_v_norm_preserves_fp32_before_cast(
+    device: str,
+    d_k: int,
+    d_v: int,
+) -> None:
+    """Split-V post-pass RMSNorm must normalize FP32 outputs before casting to query.dtype."""
+    torch.manual_seed(911)
+    batch, h_k, h_v = 2, 2, 4
+    a_log = torch.full((h_v,), -2.0, device=device, dtype=torch.float16)
+    dt_bias = torch.zeros(h_v, device=device, dtype=torch.float16)
+    nw = torch.randn(h_v, d_v, device=device, dtype=torch.float16) * 0.25
+
+    with torch.inference_mode():
+        # Recurrent decode & MTP with a finite FP32 state producing raw outputs ~2e5 (> FP16 max).
+        for seq_len in (1, 4):
+            q, k, v, a, b = _make_inputs(
+                batch, seq_len, h_k, h_v, d_k, d_v, device=device, dtype=torch.float16, seed=912
+            )
+            assert a is not None
+            state_init = torch.randn(batch, h_v, d_k, d_v, device=device, dtype=torch.float32) * 2e5
+            # Test both contiguous gate (rms_norm_triton path) and non-unit last stride (reference).
+            ng_contig = torch.randn(batch, seq_len, h_v, d_v, device=device, dtype=torch.float16)
+            ng_strided = torch.randn(
+                batch, seq_len, h_v, d_v * 2, device=device, dtype=torch.float16
+            )[..., ::2]
+            for ng in (ng_contig, ng_strided):
+                state_actual = state_init.clone()
+                state_ref = state_init.clone()
+                actual = gated_delta_net(
+                    q,
+                    k,
+                    v,
+                    a,
+                    b,
+                    a_log=a_log,
+                    dt_bias=dt_bias,
+                    norm_weight=nw,
+                    norm_eps=1e-5,
+                    norm_weight_offset=1.0,
+                    norm_gate=ng,
+                    norm_gate_type="silu",
+                    state=state_actual,
+                    commit=True,
+                )
+                expected = gated_delta_net_reference(
+                    q,
+                    k,
+                    v,
+                    a,
+                    b,
+                    a_log=a_log,
+                    dt_bias=dt_bias,
+                    norm_weight=nw,
+                    norm_eps=1e-5,
+                    norm_weight_offset=1.0,
+                    norm_gate=ng,
+                    norm_gate_type="silu",
+                    state=state_ref,
+                    commit=True,
+                )
+                assert actual.dtype is torch.float16
+                assert torch.isfinite(actual).all()
+                torch.testing.assert_close(actual, expected, rtol=1e-2, atol=1e-2)
+                torch.testing.assert_close(state_actual, state_ref, rtol=1e-3, atol=1e-1)
+
+        # Chunked prefill: intermediate FP16 chunk state stays O(1) while large query scale pushes
+        # raw FP32 chunk outputs well past FP16 max (65504) before output RMSNorm.
+        q_c, k_c, v_c, a_c, b_c = _make_inputs(
+            batch, 16, h_k, h_v, d_k, d_v, device=device, dtype=torch.float16, seed=915
+        )
+        assert a_c is not None
+        v_c = v_c + 1.0
+        ng_c = torch.randn(batch, 16, h_v, d_v, device=device, dtype=torch.float16)
+        actual_c = gated_delta_net(
+            q_c,
+            k_c,
+            v_c,
+            a_c,
+            b_c,
+            a_log=a_log,
+            dt_bias=dt_bias,
+            scale=2e5,
+            norm_weight=nw,
+            norm_eps=1e-5,
+            norm_weight_offset=1.0,
+            norm_gate=ng_c,
+            norm_gate_type="sigmoid",
+        )
+        expected_c = gated_delta_net_reference(
+            q_c,
+            k_c,
+            v_c,
+            a_c,
+            b_c,
+            a_log=a_log,
+            dt_bias=dt_bias,
+            scale=2e5,
+            norm_weight=nw,
+            norm_eps=1e-5,
+            norm_weight_offset=1.0,
+            norm_gate=ng_c,
+            norm_gate_type="sigmoid",
+        )
+        assert actual_c.dtype is torch.float16
+        assert torch.isfinite(actual_c).all()
+        torch.testing.assert_close(actual_c, expected_c, rtol=2e-2, atol=2e-2)
 
 
 def test_softplus_decay_gates_validation_meta_and_cpu_rejection() -> None:
@@ -994,6 +1530,10 @@ def _gdn_zero_spill_specs(
         "v_ptr": "*bf16",
         "g_ptr": "*fp32",
         "beta_ptr": "*fp32",
+        "a_log_ptr": "*fp32",
+        "dt_bias_ptr": "*fp32",
+        "nw_ptr": "*bf16",
+        "z_ptr": "*bf16",
         "state_ptr": "*fp32",
         "state_idx_ptr": "*i32",
         "pk_ptr": "*bf16",
@@ -1007,6 +1547,8 @@ def _gdn_zero_spill_specs(
         ),
         "scale": "fp32",
         "l2norm_eps": "fp32",
+        "norm_eps": "fp32",
+        "norm_weight_offset": "fp32",
         **dict.fromkeys(
             (
                 "stride_qb",
@@ -1027,6 +1569,14 @@ def _gdn_zero_spill_specs(
                 "stride_bb",
                 "stride_bt",
                 "stride_bh",
+                "stride_alog",
+                "stride_dt",
+                "stride_nwh",
+                "stride_nw",
+                "stride_zb",
+                "stride_zt",
+                "stride_zh",
+                "stride_zd",
                 "stride_sb",
                 "stride_sh",
                 "stride_sk",
@@ -1083,6 +1633,8 @@ def _gdn_zero_spill_specs(
         "k_ptr": "*bf16",
         "g_ptr": "*fp32",
         "beta_ptr": "*fp32",
+        "a_log_ptr": "*fp32",
+        "dt_bias_ptr": "*fp32",
         "g_cum_ptr": "*fp32",
         "a_ptr": "*fp32",
         **dict.fromkeys(("seq_len", "h_v", "d_k", "gqa_ratio"), "i32"),
@@ -1097,6 +1649,8 @@ def _gdn_zero_spill_specs(
                 "stride_bb",
                 "stride_bt",
                 "stride_bh",
+                "stride_alog",
+                "stride_dt",
                 "stride_gcb",
                 "stride_gct",
                 "stride_gch",
@@ -1191,9 +1745,13 @@ def _gdn_zero_spill_specs(
         "h_ptr": "*bf16",
         "v_new_ptr": "*bf16",
         "g_cum_ptr": "*fp32",
+        "nw_ptr": "*bf16",
+        "z_ptr": "*bf16",
         "o_ptr": "*bf16",
         **dict.fromkeys(("seq_len", "h_v", "d_k", "d_v", "gqa_ratio"), "i32"),
         "scale": "fp32",
+        "norm_eps": "fp32",
+        "norm_weight_offset": "fp32",
         **dict.fromkeys(
             (
                 "stride_qb",
@@ -1211,6 +1769,12 @@ def _gdn_zero_spill_specs(
                 "stride_gcb",
                 "stride_gct",
                 "stride_gch",
+                "stride_nwh",
+                "stride_nw",
+                "stride_zb",
+                "stride_zt",
+                "stride_zh",
+                "stride_zd",
                 "stride_ob",
                 "stride_ot",
                 "stride_oh",
@@ -1224,6 +1788,8 @@ def _gdn_zero_spill_specs(
         "k_ptr": "*fp16",
         "h_ptr": "*fp16",
         "v_new_ptr": "*fp16",
+        "nw_ptr": "*fp16",
+        "z_ptr": "*fp16",
         "o_ptr": "*fp16",
     }
     tril_sig = {
@@ -1262,15 +1828,25 @@ def _gdn_zero_spill_specs(
         ),
     }
 
-    def _rec_spec(block_k: int) -> tuple[ASTSource, int, int | None, bool]:
-        rec = triton_gdn._select_recurrent_schedule(accel, block_k)
+    def _rec_spec(
+        block_k: int, *, d_v: int = 0, fused: bool = False
+    ) -> tuple[ASTSource, int, int | None, bool]:
+        rec = triton_gdn._select_recurrent_schedule(accel, block_k, d_v=d_v, has_rms_norm=fused)
+        fuse_norm = fused and d_v > 0 and rec.block_v >= d_v
+        sig = {**rec_sig, "o_ptr": "*fp32"} if (fused and not fuse_norm) else rec_sig
         return (
             ASTSource(
                 triton_gdn.gdn_recurrent_kernel,
-                rec_sig,
+                sig,
                 constexprs={
                     "has_g": True,
+                    "fuse_softplus": fused,
+                    "has_dt_bias": fused,
                     "use_qk_l2norm": True,
+                    "fuse_norm": fuse_norm,
+                    "has_norm_weight": fuse_norm,
+                    "has_norm_gate": fuse_norm,
+                    "norm_gate_silu": True,
                     "has_state": True,
                     "has_state_indices": True,
                     "has_pending": True,
@@ -1309,7 +1885,7 @@ def _gdn_zero_spill_specs(
         )
 
     def _out_spec(
-        sig: dict[str, str], sched: triton_gdn.GdnChunkSchedule
+        sig: dict[str, str], sched: triton_gdn.GdnChunkSchedule, *, fused_norm: bool = False
     ) -> tuple[ASTSource, int, int | None, bool]:
         return (
             ASTSource(
@@ -1317,6 +1893,10 @@ def _gdn_zero_spill_specs(
                 sig,
                 constexprs={
                     "has_g": True,
+                    "fuse_norm": fused_norm,
+                    "has_norm_weight": fused_norm,
+                    "has_norm_gate": fused_norm,
+                    "norm_gate_silu": True,
                     "is_fp32": False,
                     "pre_decay_q": sched.out_pre_decay_q,
                     "chunk_size": 64,
@@ -1331,6 +1911,9 @@ def _gdn_zero_spill_specs(
 
     specs: list[tuple[ASTSource, int, int | None, bool]] = [
         _rec_spec(128),
+        _rec_spec(128, d_v=128, fused=True),
+        _rec_spec(128, d_v=160, fused=True),
+        _rec_spec(64, d_v=64, fused=True),
         (
             ASTSource(
                 triton_gdn.gdn_prepare_qk_kernel,
@@ -1349,7 +1932,14 @@ def _gdn_zero_spill_specs(
             ASTSource(
                 triton_gdn.gdn_chunk_kkt_cumsum_kernel,
                 kkt_sig,
-                constexprs={"has_g": True, "is_fp32": False, "chunk_size": 64, "block_k": 128},
+                constexprs={
+                    "has_g": True,
+                    "fuse_softplus": True,
+                    "has_dt_bias": True,
+                    "is_fp32": False,
+                    "chunk_size": 64,
+                    "block_k": 128,
+                },
             ),
             4,
             None,
@@ -1371,6 +1961,7 @@ def _gdn_zero_spill_specs(
                 wy_sig,
                 constexprs={
                     "has_g": True,
+                    "fuse_softplus": True,
                     "is_fp32": False,
                     "chunk_size": 64,
                     "block_d": sched_bf16.wy_block_d,
@@ -1381,8 +1972,13 @@ def _gdn_zero_spill_specs(
             sched_bf16.lds_only_fences,
         ),
         _scan_spec(sched_bf16, 128),
-        _out_spec(out_sig, sched_bf16),
-        _out_spec(out_fp16_sig, sched_fp16),
+        _out_spec(out_sig, sched_bf16, fused_norm=True),
+        _out_spec(
+            out_fp16_sig if sched_fp16.out_block_v >= 128 else {**out_fp16_sig, "o_ptr": "*fp32"},
+            sched_fp16,
+            fused_norm=(sched_fp16.out_block_v >= 128),
+        ),
+        _out_spec({**out_fp16_sig, "o_ptr": "*fp32"}, sched_fp16, fused_norm=False),
         (
             ASTSource(
                 triton_gdn.softplus_decay_gates_kernel,
@@ -1403,7 +1999,7 @@ def _gdn_zero_spill_specs(
                 _rec_spec(64),
                 _rec_spec(256),
                 _scan_spec(sched_d64, 64),
-                _out_spec(out_sig, sched_d64),
+                _out_spec(out_sig, sched_d64, fused_norm=True),
             ]
         )
     return specs
@@ -1419,6 +2015,27 @@ def test_gdn_rdna4_policy_schedules(arch: str) -> None:
     assert (rec_64.block_v, rec_64.num_warps, rec_64.lds_only_fences) == (32, 2, True)
     assert (rec_128.block_v, rec_128.num_warps, rec_128.lds_only_fences) == (64, 8, True)
     assert (rec_256.block_v, rec_256.num_warps, rec_256.lds_only_fences) == (32, 8, True)
+
+    rec_128_norm = triton_gdn._select_recurrent_schedule(target, 128, d_v=128, has_rms_norm=True)
+    assert (rec_128_norm.block_v, rec_128_norm.num_warps, rec_128_norm.lds_only_fences) == (
+        128,
+        16,
+        True,
+    )
+    rec_64_norm = triton_gdn._select_recurrent_schedule(target, 64, d_v=64, has_rms_norm=True)
+    assert (rec_64_norm.block_v, rec_64_norm.num_warps, rec_64_norm.lds_only_fences) == (
+        64,
+        4,
+        True,
+    )
+
+    # NVIDIA SM80+ fuses d_k/d_v <= 64 in-register (0 spills) and keeps split-V at d=128
+    # to saturate 82-170 SMs without spilling.
+    sm120 = AcceleratorTarget.from_compiler_target(GPUTarget("cuda", 120, 32))
+    nv_64 = triton_gdn._select_recurrent_schedule(sm120, 64, d_v=64, has_rms_norm=True)
+    assert (nv_64.block_v, nv_64.num_warps) == (64, 8)
+    nv_128 = triton_gdn._select_recurrent_schedule(sm120, 128, d_v=128, has_rms_norm=True)
+    assert (nv_128.block_v, nv_128.num_warps) == (16, 2)
 
     for dtype in (torch.bfloat16, torch.float16):
         s128 = triton_gdn._select_chunk_schedule(target, dtype=dtype, block_k=128, d_v=128)
@@ -1456,7 +2073,7 @@ def test_gdn_rdna4_policy_schedules(arch: str) -> None:
 @pytest.mark.parametrize(
     "target",
     [
-        *[GPUTarget("cuda", arch, 32) for arch in (80, 89, 120)],
+        *[GPUTarget("cuda", arch, 32) for arch in (80, 86, 89, 120, 121)],
         *[pytest.param(GPUTarget("hip", arch, 32), marks=_HIP) for arch in ("gfx1200", "gfx1201")],
     ],
     ids=lambda t: f"{t.backend}-{t.arch}",

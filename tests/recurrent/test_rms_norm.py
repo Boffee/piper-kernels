@@ -542,13 +542,15 @@ def test_rms_norm_residual_validation_meta_and_cpu_rejection() -> None:
 
 
 @pytest.mark.parametrize(
-    ("single_pass", "block_d", "num_warps", "is_grouped", "has_hc"),
+    ("single_pass", "block_d", "num_warps", "is_grouped", "has_hc", "fp32_x_to_fp16"),
     [
-        pytest.param(True, 128, 2, False, False, id="single-pass-d128"),
-        pytest.param(True, 8192, 16, False, False, id="single-pass-d8192"),
-        pytest.param(True, 8192, 16, True, True, id="grouped-hc-d8192"),
-        pytest.param(False, 1024, 4, False, False, id="two-pass-wide"),
-        pytest.param(False, 1024, 4, True, True, id="two-pass-grouped-hc"),
+        pytest.param(True, 128, 2, False, False, False, id="single-pass-d128"),
+        pytest.param(True, 256, 2, True, False, True, id="single-pass-fp32-to-fp16"),
+        pytest.param(True, 8192, 16, False, False, False, id="single-pass-d8192"),
+        pytest.param(True, 8192, 16, True, True, False, id="grouped-hc-d8192"),
+        pytest.param(False, 1024, 4, False, False, False, id="two-pass-wide"),
+        pytest.param(False, 1024, 4, True, False, True, id="two-pass-fp32-to-fp16"),
+        pytest.param(False, 1024, 4, True, True, False, id="two-pass-grouped-hc"),
     ],
 )
 @pytest.mark.parametrize(
@@ -566,17 +568,19 @@ def test_rms_norm_kernel_compiles_zero_spills(
     num_warps: int,
     is_grouped: bool,
     has_hc: bool,
+    fp32_x_to_fp16: bool,
 ) -> None:
-    ptr_ty = "*bf16"
+    x_ty = "*fp32" if fp32_x_to_fp16 else "*bf16"
+    out_ty = "*fp16" if fp32_x_to_fp16 else "*bf16"
     sig = {
-        "x_ptr": ptr_ty,
-        "res_ptr": ptr_ty,
-        "res_scale_ptr": ptr_ty,
-        "aux_ptr": ptr_ty,
-        "aux_gate_ptr": ptr_ty,
-        "w_ptr": ptr_ty,
-        "gate_ptr": ptr_ty,
-        "y_ptr": ptr_ty,
+        "x_ptr": x_ty,
+        "res_ptr": out_ty,
+        "res_scale_ptr": x_ty,
+        "aux_ptr": x_ty,
+        "aux_gate_ptr": x_ty,
+        "w_ptr": out_ty,
+        "gate_ptr": out_ty,
+        "y_ptr": out_ty,
         "hidden_dim": "i32",
         "num_groups": "i32",
         "n1": "i64",
@@ -601,7 +605,7 @@ def test_rms_norm_kernel_compiles_zero_spills(
     }
     constexprs: dict[str, object] = {
         "is_2d_strided": has_hc,
-        "has_residual": True,
+        "has_residual": not fp32_x_to_fp16,
         "has_residual_scale": has_hc,
         "res_scale_hc_sigmoid": has_hc,
         "has_residual_aux": has_hc,
