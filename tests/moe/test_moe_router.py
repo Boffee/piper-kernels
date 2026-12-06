@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
+from typing import Any, cast
+
 import pytest
 import torch
 from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.fx.experimental.symbolic_shapes import ShapeEnv
+from triton import knobs as triton_knobs
 
 from piper_kernels import ffn, moe_ffn, moe_router
 from piper_kernels.ops import MoERouterScoring
@@ -13,6 +18,27 @@ from piper_kernels.ops._moe_router.reference import (
     moe_router_reference,
     moe_router_topk_reference,
 )
+
+
+@contextmanager
+def _capture_triton_launches() -> Iterator[list[str]]:
+    launched: list[str] = []
+    runtime_knobs = cast(Any, triton_knobs.runtime)
+    prev_hook = runtime_knobs.launch_enter_hook
+
+    def _hook(meta: object) -> None:
+        get_fn = getattr(meta, "get", None)
+        if callable(get_fn):
+            data = get_fn()
+            if isinstance(data, dict) and "name" in data:
+                launched.append(str(data["name"]))
+
+    runtime_knobs.launch_enter_hook = _hook
+    try:
+        yield launched
+    finally:
+        runtime_knobs.launch_enter_hook = prev_hook
+
 
 # ---------------------------------------------------------------------------
 # Portable CPU / meta / FakeTensor reference and contract tests
@@ -565,7 +591,7 @@ def test_gpu_ranks_strided_views_ties_and_autocast() -> None:
 def test_gpu_opcheck() -> None:
     device = torch.device("cuda")
     op = torch.ops.piper_kernels.moe_router.default
-    for m in (4, 24):
+    for m in (1, 4, 24):
         x, w = _make_well_conditioned_inputs(
             m,
             32,
@@ -856,3 +882,332 @@ def test_gpu_folded_shared_expert_matches_unfolded_ffn_and_offload_waves() -> No
         accumulate=True,
     )
     torch.testing.assert_close(wave_out, expected, atol=2e-2, rtol=2e-2)
+
+
+# ---------------------------------------------------------------------------
+# M=1 single-kernel Split-K launch, edge-case, graph replay, and stream tests
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA or ROCm GPU")
+def test_gpu_m1_launches_single_splitk_kernel() -> None:
+    device = torch.device("cuda")
+    x1 = torch.randn(1, 2048, device=device, dtype=torch.bfloat16)
+    x4 = torch.randn(4, 2048, device=device, dtype=torch.bfloat16)
+    w = torch.randn(256, 2048, device=device, dtype=torch.bfloat16) * (2048**-0.5)
+    sw1 = torch.randn(1, 2048, device=device, dtype=torch.bfloat16) * (2048**-0.5)
+    sw3 = torch.randn(3, 2048, device=device, dtype=torch.float32) * (2048**-0.5)
+    corr = torch.randn(256, device=device, dtype=torch.float32) * 0.1
+
+    m1_calls = [
+        lambda: moe_router(x1, w, top_k=8),
+        lambda: moe_router(x1, w, top_k=8, shared_gate_weight=sw1),
+        lambda: moe_router(x1, w, top_k=8, shared_gate_weight=sw3),
+        lambda: moe_router(x1, w, top_k=8, scoring="sigmoid", correction_bias=corr),
+    ]
+    for fn in m1_calls:
+        fn()
+        torch.cuda.synchronize()
+        with _capture_triton_launches() as launched:
+            fn()
+            torch.cuda.synchronize()
+        assert launched == ["_moe_router_m1_splitk_kernel"]
+
+    # Multi-token batches continue using the 2-kernel GEMV + top-k path.
+    moe_router(x4, w, top_k=8, shared_gate_weight=sw1)
+    torch.cuda.synchronize()
+    with _capture_triton_launches() as launched_m4:
+        moe_router(x4, w, top_k=8, shared_gate_weight=sw1)
+        torch.cuda.synchronize()
+    assert launched_m4 == ["_moe_router_gemv_kernel", "_moe_router_topk_kernel"]
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA or ROCm GPU")
+def test_gpu_m1_edge_cases_ties_and_strided_k() -> None:
+    device = torch.device("cuda")
+
+    # Single expert / single CTA (total_ctas == 1, no atomic path).
+    x_e1 = torch.randn(1, 64, device=device, dtype=torch.bfloat16)
+    w_e1 = torch.randn(1, 64, device=device, dtype=torch.bfloat16) * 0.1
+    ids_e1, wts_e1 = moe_router(x_e1, w_e1, top_k=1)
+    assert ids_e1.tolist() == [[0]]
+    torch.testing.assert_close(wts_e1, torch.ones((1, 1), device=device))
+
+    # Non-contiguous K stride (exercises k_contiguous=False), odd dims, bias + corr + multi-sg.
+    x_base = torch.randn(2, 50, device=device, dtype=torch.bfloat16)
+    w_base = torch.randn(34, 50, device=device, dtype=torch.float32) * 0.1
+    sw_base = torch.randn(6, 50, device=device, dtype=torch.bfloat16) * 0.1
+    x_strided = x_base[0:1, 1:27:2]
+    w_strided = w_base[::2, 1:27:2]
+    sw_strided = sw_base[::2, 1:27:2]
+    b_odd = torch.randn(17, device=device, dtype=torch.float32) * 0.1
+    c_odd = torch.randn(17, device=device, dtype=torch.float32) * 0.1
+    assert x_strided.stride(1) == 2
+    assert w_strided.stride(1) == 2
+    for scoring in ("softmax", "sigmoid"):
+        ids_s, wts_s = moe_router(
+            x_strided,
+            w_strided,
+            top_k=3,
+            bias=b_odd,
+            scoring=scoring,
+            renormalize=True,
+            correction_bias=c_odd,
+            scaling_factor=1.75,
+            shared_gate_weight=sw_strided,
+        )
+        ref_ids_s, ref_wts_s = moe_router_reference(
+            x_strided,
+            w_strided,
+            top_k=3,
+            bias=b_odd,
+            scoring=scoring,
+            renormalize=True,
+            correction_bias=c_odd,
+            scaling_factor=1.75,
+            shared_gate_weight=sw_strided,
+        )
+        assert torch.equal(ids_s, ref_ids_s)
+        torch.testing.assert_close(wts_s, ref_wts_s, atol=2e-4, rtol=2e-4)
+
+    # Single-CTA (E=1, split_k=1), multi-split K (E=64, H=4096), and large E=2048 (num_warps=8).
+    for num_experts, hidden_size, top_k in ((1, 128, 1), (64, 4096, 8), (2048, 256, 32)):
+        x_t, w_t = _make_well_conditioned_inputs(
+            1,
+            num_experts,
+            hidden_size,
+            input_dtype=torch.bfloat16,
+            weight_dtype=torch.bfloat16,
+            seed=700 + num_experts,
+            device=device,
+        )
+        ids_t, wts_t = moe_router(x_t, w_t, top_k=top_k)
+        ref_ids_t, ref_wts_t = moe_router_reference(x_t, w_t, top_k=top_k)
+        assert torch.equal(ids_t, ref_ids_t)
+        torch.testing.assert_close(wts_t, ref_wts_t, atol=2e-4, rtol=2e-4)
+
+    # Signed-zero tie-breaking and extreme negative sigmoid logits stay finite and deterministic.
+    x_zero = torch.zeros(1, 128, device=device, dtype=torch.float32)
+    w_signed_zero = torch.full((32, 128), -0.0, device=device, dtype=torch.float32)
+    w_signed_zero[5:] = 0.0
+    ids_sz, wts_sz = moe_router(x_zero, w_signed_zero, top_k=6)
+    assert ids_sz.tolist() == [[0, 1, 2, 3, 4, 5]]
+    torch.testing.assert_close(wts_sz, torch.full((1, 6), 1.0 / 6.0, device=device))
+
+    x_neg = torch.ones(1, 64, device=device, dtype=torch.float32)
+    w_neg = torch.full((16, 64), -20.0, device=device, dtype=torch.float32)
+    ids_neg, wts_neg = moe_router(x_neg, w_neg, top_k=4, scoring="sigmoid", renormalize=True)
+    assert ids_neg.tolist() == [[0, 1, 2, 3]]
+    assert bool(torch.isfinite(wts_neg).all())
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA or ROCm GPU")
+def test_gpu_m1_repeated_graph_replays_and_concurrent_streams() -> None:
+    device = torch.device("cuda")
+    x_buf, w = _make_well_conditioned_inputs(
+        1,
+        256,
+        2048,
+        input_dtype=torch.bfloat16,
+        weight_dtype=torch.bfloat16,
+        seed=811,
+        device=device,
+    )
+    sw = torch.randn(1, 2048, device=device, dtype=torch.bfloat16) * (2048**-0.5)
+    _ = moe_router(x_buf, w, top_k=8, shared_gate_weight=sw)
+    torch.cuda.synchronize()
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        ids_out, wts_out = moe_router(x_buf, w, top_k=8, shared_gate_weight=sw)
+    torch.cuda.synchronize()
+
+    # 20 distinct inputs replayed through the same graph verify atomic counter reset & L2 freshness.
+    for step in range(20):
+        x_step, _ = _make_well_conditioned_inputs(
+            1,
+            256,
+            2048,
+            input_dtype=torch.bfloat16,
+            weight_dtype=torch.bfloat16,
+            seed=900 + step,
+            device=device,
+        )
+        x_buf.copy_(x_step)
+        graph.replay()
+        torch.cuda.synchronize()
+        ref_ids, ref_wts = moe_router_reference(x_step, w, top_k=8, shared_gate_weight=sw)
+        assert torch.equal(ids_out, ref_ids)
+        torch.testing.assert_close(wts_out, ref_wts, atol=2e-4, rtol=2e-4)
+
+    # Concurrent streams verify per-stream atomic counter isolation with zero cross-stream races.
+    s1 = torch.cuda.Stream(device=device)
+    s2 = torch.cuda.Stream(device=device)
+    x_a, w_a = _make_well_conditioned_inputs(
+        1,
+        64,
+        4096,
+        input_dtype=torch.bfloat16,
+        weight_dtype=torch.bfloat16,
+        seed=1001,
+        device=device,
+    )
+    x_b, w_b = _make_well_conditioned_inputs(
+        1,
+        64,
+        4096,
+        input_dtype=torch.bfloat16,
+        weight_dtype=torch.bfloat16,
+        seed=1002,
+        device=device,
+    )
+    ref_ids_a, ref_wts_a = moe_router_reference(x_a, w_a, top_k=8)
+    ref_ids_b, ref_wts_b = moe_router_reference(x_b, w_b, top_k=8)
+    # Warm up compilation on default stream before overlapping launches.
+    moe_router(x_a, w_a, top_k=8)
+    torch.cuda.synchronize()
+
+    results_a: list[tuple[torch.Tensor, torch.Tensor]] = []
+    results_b: list[tuple[torch.Tensor, torch.Tensor]] = []
+    for _ in range(20):
+        with torch.cuda.stream(s1):
+            results_a.append(moe_router(x_a, w_a, top_k=8))
+        with torch.cuda.stream(s2):
+            results_b.append(moe_router(x_b, w_b, top_k=8))
+    torch.cuda.synchronize()
+
+    for ids_a, wts_a in results_a:
+        assert torch.equal(ids_a, ref_ids_a)
+        torch.testing.assert_close(wts_a, ref_wts_a, atol=2e-4, rtol=2e-4)
+    for ids_b, wts_b in results_b:
+        assert torch.equal(ids_b, ref_ids_b)
+        torch.testing.assert_close(wts_b, ref_wts_b, atol=2e-4, rtol=2e-4)
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA or ROCm GPU")
+def test_gpu_m1_graph_counter_isolation_across_many_calls() -> None:
+    """Captured graphs keep exclusive counters across >256 later calls and concurrent replay."""
+    device = torch.device("cuda")
+    x1, w1 = _make_well_conditioned_inputs(
+        1,
+        256,
+        2048,
+        input_dtype=torch.bfloat16,
+        weight_dtype=torch.bfloat16,
+        seed=1101,
+        device=device,
+    )
+    x2, w2 = _make_well_conditioned_inputs(
+        1,
+        256,
+        2048,
+        input_dtype=torch.bfloat16,
+        weight_dtype=torch.bfloat16,
+        seed=1102,
+        device=device,
+    )
+    sw1 = torch.randn(1, 2048, device=device, dtype=torch.bfloat16) * (2048**-0.5)
+    sw2 = torch.randn(1, 2048, device=device, dtype=torch.bfloat16) * (2048**-0.5)
+    moe_router(x1, w1, top_k=8, shared_gate_weight=sw1)
+    torch.cuda.synchronize()
+    moe_router(x1, w1, top_k=8, shared_gate_weight=sw1)
+    torch.cuda.synchronize()
+
+    graph1 = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph1):
+        ids_out1, wts_out1 = moe_router(x1, w1, top_k=8, shared_gate_weight=sw1)
+    torch.cuda.synchronize()
+
+    # Run >256 intervening eager calls so a wrapping counter ring would collide with graph1.
+    for _ in range(300):
+        moe_router(x2, w2, top_k=8, shared_gate_weight=sw2)
+    torch.cuda.synchronize()
+
+    graph2 = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph2):
+        ids_out2, wts_out2 = moe_router(x2, w2, top_k=8, shared_gate_weight=sw2)
+    torch.cuda.synchronize()
+
+    s1, s2, s3 = (
+        torch.cuda.Stream(device=device),
+        torch.cuda.Stream(device=device),
+        torch.cuda.Stream(device=device),
+    )
+    ref_ids1, ref_wts1 = moe_router_reference(x1, w1, top_k=8, shared_gate_weight=sw1)
+    ref_ids2, ref_wts2 = moe_router_reference(x2, w2, top_k=8, shared_gate_weight=sw2)
+    eager_results: list[tuple[torch.Tensor, torch.Tensor]] = []
+    for _ in range(20):
+        with torch.cuda.stream(s1):
+            graph1.replay()
+        with torch.cuda.stream(s2):
+            graph2.replay()
+        with torch.cuda.stream(s3):
+            eager_results.append(moe_router(x1, w1, top_k=8, shared_gate_weight=sw1))
+    torch.cuda.synchronize()
+
+    assert torch.equal(ids_out1, ref_ids1)
+    torch.testing.assert_close(wts_out1, ref_wts1, atol=2e-4, rtol=2e-4)
+    assert torch.equal(ids_out2, ref_ids2)
+    torch.testing.assert_close(wts_out2, ref_wts2, atol=2e-4, rtol=2e-4)
+    for ids_e, wts_e in eager_results:
+        assert torch.equal(ids_e, ref_ids1)
+        torch.testing.assert_close(wts_e, ref_wts1, atol=2e-4, rtol=2e-4)
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA or ROCm GPU")
+def test_gpu_m1_busy_stream_init_and_inference_mode_graph() -> None:
+    """Eager streams stay independent under busy-stream init and inference_mode graph capture."""
+    device = torch.device("cuda")
+    x, w = _make_well_conditioned_inputs(
+        1,
+        256,
+        2048,
+        input_dtype=torch.bfloat16,
+        weight_dtype=torch.bfloat16,
+        seed=1201,
+        device=device,
+    )
+    sw = torch.randn(1, 2048, device=device, dtype=torch.bfloat16) * (2048**-0.5)
+    busy_a = torch.randn(1024, 1024, device=device, dtype=torch.bfloat16)
+    busy_b = torch.randn(1024, 1024, device=device, dtype=torch.bfloat16)
+    ref_ids, ref_wts = moe_router_reference(x, w, top_k=8, shared_gate_weight=sw)
+
+    # Warm up Triton kernel compilation before overlapping streams.
+    moe_router(x, w, top_k=8, shared_gate_weight=sw)
+    torch.cuda.synchronize()
+
+    s_busy = torch.cuda.Stream(device=device)
+    s_peer = torch.cuda.Stream(device=device)
+    s_cap = torch.cuda.Stream(device=device)
+    with torch.cuda.stream(s_busy):
+        _ = busy_a @ busy_b
+        ids_busy, wts_busy = moe_router(x, w, top_k=8, shared_gate_weight=sw)
+    with torch.cuda.stream(s_peer):
+        ids_peer, wts_peer = moe_router(x, w, top_k=8, shared_gate_weight=sw)
+
+    raw_graph = torch.cuda.CUDAGraph()
+    with torch.cuda.stream(s_cap):
+        raw_graph.capture_begin(capture_error_mode="thread_local")
+        ids_raw, wts_raw = moe_router(x, w, top_k=8, shared_gate_weight=sw)
+        raw_graph.capture_end()
+        raw_graph.replay()
+    torch.cuda.synchronize()
+
+    for ids_out, wts_out in ((ids_busy, wts_busy), (ids_peer, wts_peer), (ids_raw, wts_raw)):
+        assert torch.equal(ids_out, ref_ids)
+        torch.testing.assert_close(wts_out, ref_wts, atol=2e-4, rtol=2e-4)
+
+    with torch.inference_mode():
+        moe_router(x, w, top_k=8, shared_gate_weight=sw)
+        inf_graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(inf_graph):
+            ids_inf, wts_inf = moe_router(x, w, top_k=8, shared_gate_weight=sw)
+        inf_graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(ids_inf, ref_ids)
+    torch.testing.assert_close(wts_inf, ref_wts, atol=2e-4, rtol=2e-4)
