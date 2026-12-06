@@ -17,12 +17,39 @@ from piper_kernels._triton.targets import GFX120X_ARCHITECTURES, AcceleratorTarg
 from piper_kernels._validation import reject_autograd
 
 _SUPPORTED_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
-# Measured cold-DRAM crossover on RX 9070 XT: M <= 4 beats BLAS for all widths (up to 50 MB),
-# while narrow siblings (total_n <= 512, e.g. GDN in_proj_a + in_proj_b) win up to M <= 8.
+# Measured cold-DRAM crossover on RX 9070 XT: M <= 4 beats BLAS for all multi-projection widths
+# (up to 50 MB), while narrow siblings (total_n <= 512, e.g. GDN in_proj_a + in_proj_b) win up to
+# M <= 8. A single narrow projection (e.g. merged GDN in_proj_ab [64, 2048]) beats BLAS for
+# K <= 4096 when (M <= 4, N <= 256) or (M <= 8, N <= 128).
 _MAX_FUSED_ROWS = 4
 _MAX_NARROW_FUSED_ROWS = 8
 _MAX_NARROW_TOTAL_N = 512
+_MAX_SINGLE_NARROW_N = 256
+_MAX_SINGLE_NARROW_M8_N = 128
+_MAX_SINGLE_NARROW_K = 4096
 _MAX_CHUNK_PROJS = 4
+
+
+def is_single_narrow_gemv_eligible(weight: torch.Tensor) -> bool:
+    """Return whether a single floating-point sibling may use the narrow decode GEMV."""
+    out_features, in_features = weight.shape
+    return (
+        isinstance(out_features, int)
+        and isinstance(in_features, int)
+        and 0 < out_features <= _MAX_SINGLE_NARROW_N
+        and 0 < in_features <= _MAX_SINGLE_NARROW_K
+    )
+
+
+def _should_fuse_chunk(chunk_len: int, rows: int, total_n: int, hidden_size: int) -> bool:
+    if chunk_len >= 2:
+        return rows <= _MAX_FUSED_ROWS or (
+            rows <= _MAX_NARROW_FUSED_ROWS and total_n <= _MAX_NARROW_TOTAL_N
+        )
+    return hidden_size <= _MAX_SINGLE_NARROW_K and (
+        (rows <= _MAX_FUSED_ROWS and total_n <= _MAX_SINGLE_NARROW_N)
+        or (rows <= _MAX_NARROW_FUSED_ROWS and total_n <= _MAX_SINGLE_NARROW_M8_N)
+    )
 
 
 @triton.jit(
@@ -74,7 +101,7 @@ def _unquantized_multi_gemv_kernel(
     block_k: tl.constexpr,
     bias_mask: tl.constexpr,
 ):
-    """Fused FP32-accumulating small-batch GEMV across 2..4 sibling floating-point weights."""
+    """Fused FP32-accumulating small-batch GEMV across 1..4 sibling floating-point weights."""
     pid_n = tl.program_id(0)
     pid_m = tl.program_id(1)
     c01 = n0 + n1
@@ -92,7 +119,7 @@ def _unquantized_multi_gemv_kernel(
         w_ptr, b_ptr, o_ptr = w2_ptr, b2_ptr, o2_ptr
         s_we, s_wk, s_b = s_w2e, s_w2k, s_b2
         has_b = (bias_mask & 4) != 0
-    elif pid_n >= n0:
+    elif num_projs >= 2 and pid_n >= n0:
         local_n = (pid_n - n0).to(tl.int64)
         out_n = n1.to(tl.int64)
         w_ptr, b_ptr, o_ptr = w1_ptr, b1_ptr, o1_ptr
@@ -295,11 +322,7 @@ def unquantized_linear_projections(
         chunk_ws = [resolved_ws[i] for i in chunk]
         chunk_bs = [resolved_bs[i] for i in chunk]
         total_n = sum(w.shape[0] for w in chunk_ws)
-        can_fuse = len(chunk) >= 2 and (
-            rows <= _MAX_FUSED_ROWS
-            or (rows <= _MAX_NARROW_FUSED_ROWS and total_n <= _MAX_NARROW_TOTAL_N)
-        )
-        if can_fuse:
+        if _should_fuse_chunk(len(chunk), rows, total_n, hidden_size):
             chunk_outs = _launch_chunk_gemv(
                 x_2d,
                 chunk_ws,
@@ -330,5 +353,6 @@ def _unquantized_linear_projections_fake(
 
 
 __all__ = [
+    "is_single_narrow_gemv_eligible",
     "unquantized_linear_projections",
 ]

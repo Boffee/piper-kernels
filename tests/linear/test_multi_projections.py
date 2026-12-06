@@ -2,14 +2,35 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 import pytest
 import torch
 import torch.nn.functional as F  # noqa: N812
+import triton
+from torch._dynamo.testing import CompileCounterWithBackend
 from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.fx.experimental.symbolic_shapes import ShapeEnv
 
 from piper_kernels.ops import linear_prepared, linear_projections, prepare_input, rms_norm
 from piper_kernels.weights import ConvRotInt8Tensor, ConvRotTrellisTensor
+
+
+def _record_triton_launches[T](fn: Callable[[], T]) -> tuple[T, list[str]]:
+    launched: list[str] = []
+
+    def _on_launch(metadata: object) -> None:
+        get_fn = getattr(metadata, "get", None)
+        data = get_fn() if callable(get_fn) else None
+        if isinstance(data, dict) and "name" in data:
+            launched.append(str(data["name"]))
+
+    triton.knobs.runtime.launch_enter_hook.add(_on_launch)
+    try:
+        result = fn()
+    finally:
+        triton.knobs.runtime.launch_enter_hook.remove(_on_launch)
+    return result, launched
 
 
 def _make_convrot_int8(
@@ -157,6 +178,38 @@ def test_meta_and_faketensor_multi_projection_contracts() -> None:
         assert outs_i8_fake[0].shape == (sym_m, 64)
         assert outs_i8_fake[1].shape == (sym_m, 32)
         assert outs_i8_fake[0].dtype is torch.bfloat16
+
+
+def test_meta_and_faketensor_mixed_norm_out_and_single_dense_contracts() -> None:
+    x_meta = torch.empty((2, 3, 256), dtype=torch.bfloat16, device="meta")
+    nw_meta = torch.empty((256,), dtype=torch.bfloat16, device="meta")
+    wt0 = _make_var_trellis(128, 256, device="meta")
+    wt1 = _make_var_trellis(64, 256, device="meta")
+    wf = torch.empty((32, 256), dtype=torch.bfloat16, device="meta")
+    outs_meta = linear_projections(x_meta, [wt0, wt1, wf], norm_weight=nw_meta, norm_eps=1e-6)
+    assert [o.shape for o in outs_meta] == [(2, 3, 128), (2, 3, 64), (2, 3, 32)]
+
+    shape_env = ShapeEnv()
+    with FakeTensorMode(shape_env=shape_env):
+        sym_m = shape_env.create_unbacked_symint()
+        torch._check(sym_m >= 1)
+        x_fake = torch.empty((sym_m, 256), dtype=torch.bfloat16, device="cuda")
+        w0 = torch.empty((64, 256), dtype=torch.bfloat16, device="cuda")
+        (single_fake,) = torch.ops.piper_kernels.linear_projections.default(x_fake, [w0], [None])
+        assert single_fake.shape == (sym_m, 64)
+
+        nw_fake = torch.empty((256,), dtype=torch.bfloat16, device="cuda")
+        wi_fake = ConvRotInt8Tensor.from_quantized(
+            torch.empty((128, 256), dtype=torch.int8, device="cuda"),
+            torch.empty((128,), dtype=torch.float32, device="cuda"),
+            group_size=256,
+            logical_dtype=torch.bfloat16,
+        )
+        o_i_fake, o_d_fake = linear_projections(
+            x_fake, [wi_fake, w0], norm_weight=nw_fake, norm_eps=1e-6
+        )
+        assert o_i_fake.shape == (sym_m, 128)
+        assert o_d_fake.shape == (sym_m, 64)
 
 
 def test_custom_op_cpu_and_validation_errors() -> None:
@@ -408,9 +461,10 @@ def test_gpu_mixed_formats_views_duplicate_weights_and_autograd() -> None:
     outs = linear_projections(x, [wt0, wi0, wf0, wt1, wi1, wf1], norm_weight=nw, norm_eps=1e-6)
     assert [o.shape for o in outs] == [(2, 256), (2, 192), (2, 32), (2, 128), (2, 64), (2, 32)]
 
-    # Mixed preparation formats apply rms_norm once up front before per-format prepare_input.
-    x_norm = rms_norm(x, nw, eps=1e-6)
-    p_t = prepare_input(x_norm, wt0)
+    # Mixed quantized + dense formats fuse rms_norm + norm_out + ConvRot into one pass.
+    x_norm = torch.empty_like(x)
+    p_t = prepare_input(x, wt0, norm_weight=nw, norm_eps=1e-6, norm_out=x_norm)
+    torch.testing.assert_close(x_norm, rms_norm(x, nw, eps=1e-6), atol=1e-2, rtol=1e-2)
     assert torch.equal(outs[0], linear_prepared(p_t, wt0))
     assert torch.equal(outs[1], linear_prepared(p_t, wi0))
     assert torch.equal(outs[3], linear_prepared(p_t, wt1))
@@ -489,6 +543,7 @@ def test_gpu_opcheck_both_custom_ops() -> None:
             ),
         )
         torch.library.opcheck(float_op, (x, [wf0, wf1], [None, bf1]))
+        torch.library.opcheck(float_op, (x, [wf1], [bf1]))
 
 
 @pytest.mark.gpu
@@ -563,11 +618,181 @@ def test_gpu_cuda_graph_capture_and_replay(m: int) -> None:
     graph.replay()
     torch.cuda.synchronize()
 
-    x_norm = rms_norm(x_new, nw, eps=1e-6)
-    p_t = prepare_input(x_norm, wt0)
+    x_norm = torch.empty_like(x_new)
+    p_t = prepare_input(x_new, wt0, norm_weight=nw, norm_eps=1e-6, norm_out=x_norm)
     assert torch.equal(oi0, linear_prepared(p_t, wi0))
     assert torch.equal(oi1, linear_prepared(p_t, wi1))
     assert torch.equal(ot0, linear_prepared(p_t, wt0))
     assert torch.equal(ot1, linear_prepared(p_t, wt1))
     torch.testing.assert_close(of0, F.linear(x_norm, wf0), atol=2e-2, rtol=2e-2)
     torch.testing.assert_close(of1, F.linear(x_norm, wf1), atol=2e-2, rtol=2e-2)
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA or ROCm GPU")
+@pytest.mark.parametrize("m", [0, 1, 2, 4, 8, 16], ids=["m0", "m1", "m2", "m4", "m8", "m16"])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+@pytest.mark.parametrize("out_features", [32, 64, 128, 256, 512])
+def test_gpu_single_narrow_float_projection_parity(
+    m: int,
+    dtype: torch.dtype,
+    out_features: int,
+) -> None:
+    device = torch.device("cuda")
+    in_features = 512
+    x = torch.randn((m, in_features), dtype=dtype, device=device)
+    w = torch.randn((out_features, in_features), dtype=dtype, device=device) * 0.05
+    b = torch.randn((out_features,), dtype=dtype, device=device) * 0.1
+
+    (out_nobias,) = linear_projections(x, [w])
+    (out_bias,) = linear_projections(x, [(w, b)])
+    ref_nobias = F.linear(x, w)
+    ref_bias = F.linear(x, w, b)
+
+    tol = 2e-2 if dtype is torch.bfloat16 else (5e-3 if dtype is torch.float16 else 1e-4)
+    assert out_nobias.shape == ref_nobias.shape
+    assert out_nobias.dtype is dtype
+    assert out_bias.shape == ref_bias.shape
+    assert out_bias.dtype is dtype
+    if m > 0:
+        torch.testing.assert_close(out_nobias, ref_nobias, atol=tol, rtol=tol)
+        torch.testing.assert_close(out_bias, ref_bias, atol=tol, rtol=tol)
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA or ROCm GPU")
+@pytest.mark.parametrize("quant_kind", ["trellis", "int8"])
+@pytest.mark.parametrize("dense_first", [False, True], ids=["quant-first", "dense-first"])
+def test_gpu_mixed_quantized_and_narrow_dense_fused_norm_out_dispatch(
+    quant_kind: str,
+    dense_first: bool,
+) -> None:
+    """Mixed quantized + narrow dense siblings fuse norm_out and use narrow Triton GEMV."""
+    device = torch.device("cuda")
+    in_features = 512
+    if quant_kind == "trellis":
+        wq0 = _make_var_trellis(256, in_features, seed=71)
+        wq1 = _make_var_trellis(128, in_features, seed=72)
+    else:
+        wq0 = _make_convrot_int8(256, in_features, seed=71)
+        wq1 = _make_convrot_int8(128, in_features, seed=72)
+    w_narrow = torch.randn((64, in_features), dtype=torch.bfloat16, device=device) * 0.05
+    b_narrow = torch.randn((64,), dtype=torch.bfloat16, device=device) * 0.1
+    nw = torch.ones((in_features,), dtype=torch.bfloat16, device=device)
+
+    specs: list[torch.Tensor | tuple[torch.Tensor, torch.Tensor | None]] = (
+        [(w_narrow, b_narrow), wq0, wq1] if dense_first else [wq0, wq1, (w_narrow, b_narrow)]
+    )
+
+    for m in (1, 4):
+        x = torch.randn((m, in_features), dtype=torch.bfloat16, device=device)
+        res = torch.randn_like(x)
+        res_ref = res.clone()
+        # Warm up kernels before recording launches.
+        _ = linear_projections(x, specs, residual=res.clone(), norm_weight=nw, norm_eps=1e-6)
+        outs, launches = _record_triton_launches(
+            lambda x=x, res=res: linear_projections(
+                x,
+                specs,
+                residual=res,
+                norm_weight=nw,
+                norm_eps=1e-6,
+            )
+        )
+        assert launches.count("rms_norm_rotate_quantize_rows_kernel") == 1, launches
+        assert not any("rms_norm_kernel" in n for n in launches), launches
+        assert not any(n == "rotate_quantize_rows_kernel" for n in launches), launches
+        assert "_unquantized_multi_gemv_kernel" in launches, launches
+
+        x_norm = torch.empty_like(x)
+        p_ref = prepare_input(
+            x, wq0, residual=res_ref, norm_weight=nw, norm_eps=1e-6, norm_out=x_norm
+        )
+        assert torch.equal(res, res_ref)
+        if dense_first:
+            od, o0, o1 = outs
+        else:
+            o0, o1, od = outs
+        assert torch.equal(o0, linear_prepared(p_ref, wq0))
+        assert torch.equal(o1, linear_prepared(p_ref, wq1))
+        torch.testing.assert_close(od, F.linear(x_norm, w_narrow, b_narrow), atol=2e-2, rtol=2e-2)
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA or ROCm GPU")
+def test_gpu_mixed_wide_dense_fuses_norm_out_without_narrow_gemv() -> None:
+    """Wide single dense siblings (> 256 or K > 4096) fuse norm_out while staying on BLAS."""
+    device = torch.device("cuda")
+    in_features = 512
+    wq = _make_var_trellis(128, in_features, seed=75)
+    w_wide = torch.randn((512, in_features), dtype=torch.bfloat16, device=device) * 0.05
+    nw = torch.ones((in_features,), dtype=torch.bfloat16, device=device)
+    x1 = torch.randn((1, in_features), dtype=torch.bfloat16, device=device)
+    _ = linear_projections(x1, [wq, w_wide], norm_weight=nw, norm_eps=1e-6)
+    (ow0, ow_d), wide_launches = _record_triton_launches(
+        lambda: linear_projections(x1, [wq, w_wide], norm_weight=nw, norm_eps=1e-6)
+    )
+    assert wide_launches.count("rms_norm_rotate_quantize_rows_kernel") == 1, wide_launches
+    assert not any("rms_norm_kernel" in n for n in wide_launches), wide_launches
+    assert "_unquantized_multi_gemv_kernel" not in wide_launches, wide_launches
+    x_norm1 = torch.empty_like(x1)
+    p1 = prepare_input(x1, wq, norm_weight=nw, norm_eps=1e-6, norm_out=x_norm1)
+    assert torch.equal(ow0, linear_prepared(p1, wq))
+    torch.testing.assert_close(ow_d, F.linear(x_norm1, w_wide), atol=2e-2, rtol=2e-2)
+
+    wide_k = 8192
+    x_8k = torch.randn((1, wide_k), dtype=torch.bfloat16, device=device)
+    nw_8k = torch.ones((wide_k,), dtype=torch.bfloat16, device=device)
+    wq_8k = _make_convrot_int8(64, wide_k, seed=79)
+    wd_8k = torch.randn((64, wide_k), dtype=torch.bfloat16, device=device) * 0.05
+    _ = linear_projections(x_8k, [wq_8k, wd_8k], norm_weight=nw_8k, norm_eps=1e-6)
+    _, launches_8k = _record_triton_launches(
+        lambda: linear_projections(x_8k, [wq_8k, wd_8k], norm_weight=nw_8k, norm_eps=1e-6)
+    )
+    assert launches_8k.count("rms_norm_rotate_quantize_rows_kernel") == 1, launches_8k
+    assert not any("rms_norm_kernel" in n for n in launches_8k), launches_8k
+    assert "_unquantized_multi_gemv_kernel" not in launches_8k, launches_8k
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA or ROCm GPU")
+def test_gpu_mixed_norm_out_narrow_dense_torch_compile_fullgraph_dynamic() -> None:
+    """Full-graph dynamic compile preserves fused norm_out and narrow single-dense custom op."""
+    device = torch.device("cuda")
+    in_features = 512
+    wt0 = _make_var_trellis(256, in_features, seed=81)
+    wt1 = _make_var_trellis(128, in_features, seed=82)
+    w_ab = torch.randn((64, in_features), dtype=torch.bfloat16, device=device) * 0.05
+    nw = torch.ones((in_features,), dtype=torch.bfloat16, device=device)
+
+    torch.compiler.reset()
+    counter = CompileCounterWithBackend("inductor")
+
+    def fn(x: torch.Tensor, res: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        return linear_projections(x, [wt0, wt1, w_ab], residual=res, norm_weight=nw, norm_eps=1e-6)
+
+    compiled = torch.compile(fn, backend=counter, fullgraph=True, dynamic=True)
+    with torch.inference_mode():
+        for m in (3, 2, 4, 8, 16, 1):
+            x = torch.randn((m, in_features), dtype=torch.bfloat16, device=device)
+            res_c = torch.randn_like(x)
+            res_e = res_c.clone()
+            (o0, o1, o_ab), launches = _record_triton_launches(
+                lambda x=x, res_c=res_c: compiled(x, res_c)
+            )
+            assert launches.count("rms_norm_rotate_quantize_rows_kernel") == 1, (m, launches)
+            assert not any("rms_norm_kernel" in n for n in launches), (m, launches)
+            if m <= 8:
+                assert "_unquantized_multi_gemv_kernel" in launches, (m, launches)
+            else:
+                assert "_unquantized_multi_gemv_kernel" not in launches, (m, launches)
+            x_norm = torch.empty_like(x)
+            p_e = prepare_input(
+                x, wt0, residual=res_e, norm_weight=nw, norm_eps=1e-6, norm_out=x_norm
+            )
+            assert torch.equal(res_c, res_e)
+            assert torch.equal(o0, linear_prepared(p_e, wt0))
+            assert torch.equal(o1, linear_prepared(p_e, wt1))
+            torch.testing.assert_close(o_ab, F.linear(x_norm, w_ab), atol=2e-2, rtol=2e-2)
+            if m == 16:
+                assert counter.frame_count == 1

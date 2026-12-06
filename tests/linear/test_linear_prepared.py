@@ -158,7 +158,7 @@ def _record_triton_launches(fn: Callable[[], _T]) -> tuple[_T, list[str]]:
 
 def _is_int8_prep_kernel(name: str) -> bool:
     lower = name.lower()
-    return any(tok in lower for tok in ("rotate", "quantize"))
+    return "unquantized" not in lower and any(tok in lower for tok in ("rotate", "quantize"))
 
 
 # ---------------------------------------------------------------------------
@@ -3105,9 +3105,7 @@ def test_prepare_input_and_linear_projections_grouped_trellis_moe_dense_gpu() ->
         assert y_d.shape == (2, 64)
         torch.testing.assert_close(res_m, res_q, rtol=1e-2, atol=1e-2)
         torch.testing.assert_close(y_d, F.linear(norm_bf16, w_dense), rtol=2e-2, atol=2e-2)
-        torch.testing.assert_close(
-            y_i2, linear_prepared(prepare_input(norm_bf16, w_int8), w_int8), rtol=1e-2, atol=1e-2
-        )
+        assert torch.equal(y_i2, y_i)
 
         # Empty projections still apply residual add in place.
         res_empty = res_init.clone()
