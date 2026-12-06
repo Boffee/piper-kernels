@@ -13,7 +13,7 @@ from piper_kernels.attention._kernels.sparse_piper.layout import (
     ValueFormat,
     padded_sequence_length,
 )
-from piper_kernels.attention._sparse_piper import _quantized_dispatch
+from piper_kernels.attention._sparse_piper import _contracts, _quantized_dispatch
 from piper_kernels.attention._sparse_piper._contracts import (
     _MEAN_ROUTING,
     _SparsePiperRatioProfile,
@@ -32,6 +32,7 @@ CoarseGateChunkProjector = output_pipeline.AuxiliaryChunkProjector
 type QueryChunkProjector = Callable[[int, int], tuple[torch.Tensor, torch.Tensor, torch.Tensor]]
 
 output_sequence_length = _quantized_dispatch._quantized_attention_output_sequence_length
+validate_force_blocks = _contracts.validate_force_blocks
 validate_output_metadata = _quantized_dispatch.validate_quantized_attention_output
 
 
@@ -220,7 +221,9 @@ def prepare_attention_context(  # noqa: PLR0913, PLR0917
         start_head=start_head,
         end_head=end_head,
     )
-    resolved_heads = (ratio_profile.num_heads if end_head is None else end_head) - start_head
+    resolved_heads = (
+        end_head - start_head if end_head is not None else ratio_profile.num_heads - start_head
+    )
     validate_attention_sinks(
         "sparse Piper",
         sinks,
@@ -313,7 +316,7 @@ def run_chunked_projected_query_attention_output(
     kernel_context = prepared.quantized_context.kernel_context
     key = kernel_context.key
     batch, _kv_heads, _storage_sequence_length, head_dim = key.shape
-    query_heads = kernel_context.head_keep_blocks.numel()
+    query_heads = kernel_context.resolved_query_heads
     if coarse_gate is not None:
         validate_coarse_gate(
             coarse_gate,

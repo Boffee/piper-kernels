@@ -57,11 +57,38 @@ def test_budget_query_requires_integer_prefix(sparse_key_blocks):
 
 @pytest.mark.parametrize(
     "ratios",
-    [(), (0.0,), (1.1,), (float("nan"),), (float("inf"),)],
+    [(), (-0.1,), (0.0, 0.5), (1e-9,), (1.1,), (float("nan"),), (float("inf"),)],
 )
 def test_ratio_profile_rejects_invalid_values(ratios: tuple[float, ...]) -> None:
     with pytest.raises(ValueError, match="head keep ratios"):
         SparsePiperAttention(ratios)
+
+
+@pytest.mark.parametrize("bad_ratio", [True, False, "0.5"])
+def test_ratio_profile_rejects_non_numeric_scalars(bad_ratio: object) -> None:
+    with pytest.raises(TypeError, match="head keep ratios"):
+        SparsePiperAttention(bad_ratio)  # type: ignore[arg-type]
+
+
+def test_scalar_and_zero_ratio_profiles_resolve_budgets() -> None:
+    scalar = SparsePiperAttention(0.5)
+    assert scalar.head_keep_ratios == (0.5,)
+    assert scalar.resolve_head_keep_blocks(10) == (5,)
+    assert scalar.resolve_head_keep_blocks(10, num_heads=4) == (5, 5, 5, 5)
+    assert SparsePiperAttention(torch.tensor(0.25)).resolve_head_keep_blocks(8, num_heads=2) == (
+        2,
+        2,
+    )
+
+    zero_scalar = SparsePiperAttention(0.0)
+    assert zero_scalar.head_keep_ratios == (0.0,)
+    assert zero_scalar.resolve_head_keep_blocks(100_000) == (0,)
+    assert zero_scalar.resolve_head_keep_blocks(100_000, num_heads=32) == (0,) * 32
+
+    zero_heads = SparsePiperAttention((0.0, 0.0))
+    assert zero_heads.resolve_head_keep_blocks(8048) == (0, 0)
+    with pytest.raises(ValueError, match="one value per head"):
+        zero_heads.resolve_head_keep_blocks(8048, num_heads=4)
 
 
 def test_ratio_profile_rejects_integer_tensor() -> None:

@@ -33,7 +33,11 @@ def _tensor_descriptor_type(rows: int, cols: int) -> str:
     return f"tensordesc<i8[{rows},{cols}],{layout!r}>"
 
 
-def _common_pointer_signature(*, has_sink: bool = False) -> dict[str, str]:
+def _common_pointer_signature(
+    *,
+    has_sink: bool = False,
+    per_query_routes: bool = False,
+) -> dict[str, str]:
     sig = {
         "query_scale_ptr": "*fp32",
         "key_scale_ptr": "*fp32",
@@ -44,15 +48,33 @@ def _common_pointer_signature(*, has_sink: bool = False) -> dict[str, str]:
         "coarse_output_ptr": "*fp32",
         "coarse_gate_ptr": "*bf16",
         "block_lengths_ptr": "*i32",
-        "routes_ptr": "*u16",
-        "head_keep_blocks_ptr": "*i32",
-        "route_head_offsets_ptr": "*i32",
+        "routes_ptr": "*i32" if per_query_routes else "*u16",
+        "head_keep_blocks_ptr": "constexpr" if per_query_routes else "*i32",
+        "route_head_offsets_ptr": "constexpr" if per_query_routes else "*i32",
+        "route_counts_ptr": "*i32" if per_query_routes else "constexpr",
         "output_ptr": "*bf16",
         "sinks_ptr": "*fp32" if has_sink else "constexpr",
     }
     if has_sink:
         sig.update(stride_s="i64")
     return sig
+
+
+def _route_constants(
+    *,
+    per_query_routes: bool = False,
+    route_head_group_size: int = 1,
+) -> dict[str, object]:
+    constants: dict[str, object] = {
+        "route_head_group_size": route_head_group_size,
+        "per_query_routes": per_query_routes,
+    }
+    if per_query_routes:
+        constants["head_keep_blocks_ptr"] = None
+        constants["route_head_offsets_ptr"] = None
+    else:
+        constants["route_counts_ptr"] = None
+    return constants
 
 
 def _aligned_attrs(kernel, signature: dict[str, str]) -> dict[tuple[int], list[list[object]]]:
@@ -107,6 +129,7 @@ def test_sm120_d128_recurrence_keeps_two_cta_smem_and_low_spills(
         "use_tma": True,
         "has_sink": False,
         "sinks_ptr": None,
+        **_route_constants(),
     }
     signature = {name: "i32" for name in kernel.arg_names if name not in constants}
     signature.update(
@@ -158,6 +181,7 @@ def test_sm120_d64_schedules_compile_within_budgets(
         "use_tma": True,
         "has_sink": False,
         "sinks_ptr": None,
+        **_route_constants(),
     }
     signature = {name: "i32" for name in kernel.arg_names if name not in constants}
     signature.update(
@@ -205,6 +229,7 @@ def test_sm8x_async_copy_kernels_compile_within_stack_budget(monkeypatch, archit
         "use_tma": False,
         "has_sink": False,
         "sinks_ptr": None,
+        **_route_constants(),
     }
     signature = {name: "i32" for name in kernel.arg_names if name not in constants}
     signature.update(
@@ -251,6 +276,7 @@ def test_nvidia_sparse_sinks_compile_within_budgets(monkeypatch, architecture, h
         "mask_output_tail": True,
         "use_tma": use_tma,
         "has_sink": True,
+        **_route_constants(),
     }
     signature = {name: "i32" for name in kernel.arg_names if name not in constants}
     if use_tma:
@@ -266,6 +292,69 @@ def test_nvidia_sparse_sinks_compile_within_budgets(monkeypatch, architecture, h
             key_operand="*i8",
             value_operand="*i8",
             **_common_pointer_signature(has_sink=True),
+        )
+    source = GluonASTSource(
+        kernel, signature, constexprs=constants, attrs=_aligned_attrs(kernel, signature)
+    )
+    options: dict[str, object] = {"num_warps": 4, "num_stages": 1}
+    if not use_tma:
+        max_registers = policy.select_sm8x_max_registers(head_dim)
+        if max_registers is not None:
+            options["maxnreg"] = max_registers
+    monkeypatch.setattr(
+        triton.knobs.runtime, "add_stages_inspection_hook", _MixedInt8StageHook(None)
+    )
+    compiled = triton.compile(source, target=GPUTarget("cuda", architecture, 32), options=options)
+    assert compiled.asm["cubin"]
+    assert ".s32.s8.s8.s32" in compiled.asm["ptx"]
+    assert ".s32.u8.s8.s32" in compiled.asm["ptx"]
+    assert "piper_attention_u8s8_dot_marker" not in compiled.asm["ptx"]
+    if use_tma:
+        assert compiled.metadata.shared <= _SM120_TWO_CTA_SHARED_MEMORY_LIMIT
+    assert stack_frame_bytes(compiled.asm["cubin"]) <= ATTENTION_STACK_BUDGET_BYTES
+
+
+@pytest.mark.parametrize(
+    ("architecture", "head_dim", "use_tma"),
+    [(80, 64, False), (80, 128, False), (89, 128, False), (120, 64, True), (120, 128, True)],
+)
+@pytest.mark.parametrize("route_head_group_size", [1, 4])
+def test_nvidia_sparse_per_query_routes_compile_within_budgets(
+    monkeypatch, architecture, head_dim, use_tma, route_head_group_size
+):
+    kernel = gluon._sparse_piper_attention_kernel
+    constants = {
+        "query_heads_per_kv_head": route_head_group_size,
+        "head_dim": head_dim,
+        "mask_block_lengths": True,
+        "mask_ragged_tail": False,
+        "has_dense_query_suffix": True,
+        "apply_coarse_residual": False,
+        "block_m": TILE_ROWS,
+        "mma_warps": 4,
+        "skip_dense_routing": False,
+        "mask_output_tail": False,
+        "use_tma": use_tma,
+        "has_sink": True,
+        **_route_constants(
+            per_query_routes=True,
+            route_head_group_size=route_head_group_size,
+        ),
+    }
+    signature = {name: "i32" for name in kernel.arg_names if name not in constants}
+    if use_tma:
+        signature.update(
+            query_operand=_tensor_descriptor_type(TILE_ROWS, head_dim),
+            key_operand=_tensor_descriptor_type(TILE_ROWS, head_dim),
+            value_operand=_tensor_descriptor_type(head_dim, TILE_ROWS),
+            **_common_pointer_signature(has_sink=True, per_query_routes=True),
+        )
+    else:
+        signature.update(
+            query_operand="*i8",
+            key_operand="*i8",
+            value_operand="*i8",
+            **_common_pointer_signature(has_sink=True, per_query_routes=True),
         )
     source = GluonASTSource(
         kernel, signature, constexprs=constants, attrs=_aligned_attrs(kernel, signature)

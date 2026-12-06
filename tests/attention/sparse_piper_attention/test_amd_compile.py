@@ -14,7 +14,7 @@ from piper_kernels.attention._sparse_piper._amd import gluon as amd_gluon
 pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="ROCm support is Linux-only")
 
 
-def _compile_attention(
+def _compile_attention(  # noqa: PLR0913, PLR0917
     architecture,
     mask_block_lengths,
     has_dense_query_suffix,
@@ -24,6 +24,8 @@ def _compile_attention(
     output_dtype="bf16",
     query_heads_per_kv_head=1,
     has_sink=False,
+    per_query_routes=False,
+    route_head_group_size=1,
 ):
     kernel = amd_gluon._sparse_piper_attention_kernel
     constants = {
@@ -41,9 +43,16 @@ def _compile_attention(
         "has_dense_query_suffix": has_dense_query_suffix,
         "apply_coarse_residual": apply_coarse_residual,
         "has_sink": has_sink,
+        "route_head_group_size": route_head_group_size,
+        "per_query_routes": per_query_routes,
     }
     if not has_sink:
         constants["sinks_ptr"] = None
+    if per_query_routes:
+        constants["head_keep_blocks_ptr"] = None
+        constants["route_head_offsets_ptr"] = None
+    else:
+        constants["route_counts_ptr"] = None
     signature = {name: "i32" for name in kernel.arg_names if name not in constants}
     signature.update(
         {
@@ -58,9 +67,10 @@ def _compile_attention(
             "coarse_output_ptr": "*fp32",
             "coarse_gate_ptr": f"*{output_dtype}",
             "block_lengths_ptr": "*i32",
-            "routes_ptr": "*u16",
-            "head_keep_blocks_ptr": "*i32",
-            "route_head_offsets_ptr": "*i32",
+            "routes_ptr": "*i32" if per_query_routes else "*u16",
+            "head_keep_blocks_ptr": "constexpr" if per_query_routes else "*i32",
+            "route_head_offsets_ptr": "constexpr" if per_query_routes else "*i32",
+            "route_counts_ptr": "*i32" if per_query_routes else "constexpr",
             "output_ptr": f"*{output_dtype}",
             "sinks_ptr": "*fp32" if has_sink else "constexpr",
         }
@@ -111,6 +121,26 @@ def test_fused_amd_compilation(
     if rocm_fences_only_lds():
         assert "global_inv" not in compiled.asm["amdgcn"]
     assert "ds_bpermute" not in compiled.asm["amdgcn"]
+    assert re.search(r"amdhsa_private_segment_fixed_size\s+0\b", compiled.asm["amdgcn"])
+    assert compiled.metadata.shared <= 6208
+
+
+@pytest.mark.parametrize("head_dim", [64, 128])
+@pytest.mark.parametrize("route_head_group_size", [1, 4])
+@pytest.mark.parametrize("has_sink", [False, True])
+def test_sparse_amd_per_query_routes_compile_zero_spills(head_dim, route_head_group_size, has_sink):
+    compiled = _compile_attention(
+        "gfx1201",
+        mask_block_lengths=True,
+        has_dense_query_suffix=True,
+        apply_coarse_residual=False,
+        head_dim=head_dim,
+        query_heads_per_kv_head=route_head_group_size,
+        has_sink=has_sink,
+        per_query_routes=True,
+        route_head_group_size=route_head_group_size,
+    )
+    assert compiled.asm["hsaco"]
     assert re.search(r"amdhsa_private_segment_fixed_size\s+0\b", compiled.asm["amdgcn"])
     assert compiled.metadata.shared <= 6208
 

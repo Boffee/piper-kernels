@@ -8,7 +8,9 @@ from functools import lru_cache
 
 import torch
 
-from piper_kernels._validation import validate_positive_finite_float
+from piper_kernels._validation import validate_finite_float
+
+from ._contracts import _SparsePiperRatioProfile
 
 _RATIO_SCALE = 1_000_000
 _UINT16_ROUTE_CAPACITY = 1 << 16
@@ -27,35 +29,65 @@ class _ResolvedRouteLayout:
         return self.routes_per_query == self.head_keep_blocks.numel() * sparse_key_blocks
 
 
+def _normalize_ratio_value(ratio: float) -> int:
+    value = validate_finite_float(
+        ratio,
+        "sparse Piper head keep ratios must be finite and lie in [0, 1]",
+    )
+    if value < 0.0 or value > 1.0:
+        raise ValueError("sparse Piper head keep ratios must be finite and lie in [0, 1]")
+    if value == 0.0:
+        return 0
+    units = round(value * _RATIO_SCALE)
+    if not 1 <= units <= _RATIO_SCALE:
+        raise ValueError("sparse Piper head keep ratios exceed supported precision")
+    return units
+
+
 def _normalize_head_keep_ratios(
-    head_keep_ratios: Sequence[float] | torch.Tensor,
+    head_keep_ratios: float | Sequence[float] | torch.Tensor,
 ) -> tuple[int, ...]:
+    if isinstance(head_keep_ratios, bool):
+        raise TypeError("sparse Piper head keep ratios must be numeric")
+    if isinstance(head_keep_ratios, (int, float)):
+        return (_normalize_ratio_value(head_keep_ratios),)
     if isinstance(head_keep_ratios, torch.Tensor):
-        if head_keep_ratios.ndim != 1 or head_keep_ratios.numel() < 1:
-            raise ValueError("sparse Piper head keep ratios must be a nonempty vector")
         if head_keep_ratios.dtype is torch.bool or not head_keep_ratios.is_floating_point():
             raise TypeError("sparse Piper head keep ratios must use a floating-point dtype")
-        ratios = tuple(float(value) for value in head_keep_ratios.detach().cpu().tolist())
+        if head_keep_ratios.ndim == 0:
+            return (_normalize_ratio_value(float(head_keep_ratios.detach().cpu().item())),)
+        if head_keep_ratios.ndim != 1 or head_keep_ratios.numel() < 1:
+            raise ValueError(
+                "sparse Piper head keep ratios must be a scalar or nonempty 1-D vector"
+            )
+        ratios: tuple[float, ...] = tuple(
+            float(value) for value in head_keep_ratios.detach().cpu().tolist()
+        )
     else:
         if isinstance(head_keep_ratios, (str, bytes)):
             raise TypeError("sparse Piper head keep ratios must be a numeric sequence")
-        ratios = tuple(float(value) for value in head_keep_ratios)
+        ratios = tuple(head_keep_ratios)
         if not ratios:
             raise ValueError("sparse Piper head keep ratios must be a nonempty vector")
 
-    for ratio in ratios:
-        if (
-            validate_positive_finite_float(
-                ratio,
-                "sparse Piper head keep ratios must be finite and lie in (0, 1]",
-            )
-            > 1
-        ):
-            raise ValueError("sparse Piper head keep ratios must be finite and lie in (0, 1]")
-    units = tuple(round(ratio * _RATIO_SCALE) for ratio in ratios)
-    if any(not 1 <= value <= _RATIO_SCALE for value in units):
-        raise ValueError("sparse Piper head keep ratios exceed supported precision")
+    units = tuple(_normalize_ratio_value(ratio) for ratio in ratios)
+    has_zero = any(unit == 0 for unit in units)
+    has_positive = any(unit > 0 for unit in units)
+    if has_zero and has_positive:
+        raise ValueError("sparse Piper head keep ratios must either be all 0.0 or all in (0, 1]")
     return units
+
+
+def _normalize_ratio_profile(
+    head_keep_ratios: float | Sequence[float] | torch.Tensor,
+) -> _SparsePiperRatioProfile:
+    is_scalar = (
+        not isinstance(head_keep_ratios, bool) and isinstance(head_keep_ratios, (int, float))
+    ) or (isinstance(head_keep_ratios, torch.Tensor) and head_keep_ratios.ndim == 0)
+    return _SparsePiperRatioProfile(
+        _normalize_head_keep_ratios(head_keep_ratios),
+        is_scalar=is_scalar,
+    )
 
 
 def _resolve_head_keep_blocks(
@@ -69,10 +101,15 @@ def _resolve_head_keep_blocks(
         isinstance(units, bool) or not isinstance(units, int) for units in head_keep_ratio_units
     ):
         raise TypeError("sparse Piper ratio profile must use integer fixed-point values")
-    if any(not 1 <= units <= _RATIO_SCALE for units in head_keep_ratio_units):
+    all_zero = all(units == 0 for units in head_keep_ratio_units)
+    if not all_zero and any(not 1 <= units <= _RATIO_SCALE for units in head_keep_ratio_units):
         raise ValueError("sparse Piper ratio profile contains an invalid fixed-point value")
     if isinstance(sparse_key_blocks, bool) or not isinstance(sparse_key_blocks, int):
         raise TypeError("sparse Piper sparse key block count must be an integer")
+    if all_zero:
+        if sparse_key_blocks < 1:
+            raise ValueError("sparse Piper sparse key block count must be positive")
+        return (0,) * len(head_keep_ratio_units)
     if not 1 <= sparse_key_blocks <= _UINT16_ROUTE_CAPACITY:
         raise ValueError("sparse Piper sparse key block count must lie in [1, 65,536]")
 

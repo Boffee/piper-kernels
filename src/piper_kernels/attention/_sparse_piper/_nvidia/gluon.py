@@ -258,6 +258,7 @@ def _compute_k_bias_batch_d128(
     sequence_tiles,
     mma_layout: gl.constexpr,
     key_layout: gl.constexpr,
+    mask_route_load: gl.constexpr = False,
 ):
     """Compute a 16-tile D128 K-bias batch using D32 query slices and cache it in SMEM.
 
@@ -285,6 +286,7 @@ def _compute_k_bias_batch_d128(
         use_sparse_routes,
         skip_dense_routing,
         _SHARED_TILE_LAYOUT,
+        mask_route_load,
     )
     gl.barrier()
     tile_batch_shared.store(resolved_tiles)
@@ -347,6 +349,7 @@ def _compute_pair_k_bias_d128(
     mma_layout: gl.constexpr,
     key_layout: gl.constexpr,
     row_layout: gl.constexpr,
+    mask_route_load: gl.constexpr = False,
 ):
     """Refresh the 8-pair D128 SMEM K-bias cache on boundaries and return one pair."""
     local_pair = pair_index % _K_BIAS_GROUP_PAIRS  # pyright: ignore[reportOperatorIssue]
@@ -375,6 +378,7 @@ def _compute_pair_k_bias_d128(
             sequence_tiles,
             mma_layout,
             key_layout,
+            mask_route_load,
         )
     return (
         load_tile_column(bias_shared, local_pair * 2, row_layout),
@@ -838,6 +842,7 @@ def _d128_pair_step(
     mask_block_lengths: gl.constexpr,
     mask_ragged_tail: gl.constexpr,
     skip_dense_routing: gl.constexpr,
+    mask_route_load: gl.constexpr,
     is_final: gl.constexpr,
 ):
     """Run one paired-K128 SM120 D128 step (interior prefetch or peeled final tail)."""
@@ -866,6 +871,7 @@ def _d128_pair_step(
         mma_layout,
         key_layout,
         row_layout,
+        mask_route_load,
     )
     if not is_final:
         next_n_0, next_n_1 = pair_tile_offsets(
@@ -879,6 +885,7 @@ def _d128_pair_step(
             use_sparse_routes,
             skip_dense_routing,
             _GL_BLOCK_N,
+            mask_route_load,
         )
     else:
         next_n_0, next_n_1 = start_n_0, start_n_1
@@ -1035,6 +1042,7 @@ def _single_accumulator_pair_step(
     mask_ragged_tail: gl.constexpr,
     skip_dense_routing: gl.constexpr,
     use_tma: gl.constexpr,
+    mask_route_load: gl.constexpr,
     is_final: gl.constexpr,
 ):
     """Run one single-accumulator paired-K128 step for either TMA or ``cp.async``."""
@@ -1062,6 +1070,7 @@ def _single_accumulator_pair_step(
         mma_layout,
         key_layout,
         row_layout,
+        mask_route_load,
     )
     phase = pair_index & 1
     has_second = (pair_index * 2 + 1 < tile_count) if is_final else True
@@ -1116,6 +1125,7 @@ def _single_accumulator_pair_step(
             use_sparse_routes,
             skip_dense_routing,
             _GL_BLOCK_N,
+            mask_route_load,
         )
         gl.barrier()
         if use_tma:
@@ -1240,6 +1250,13 @@ def _sparse_piper_attention_kernel(
     sinks_ptr=None,
     stride_s=0,
     has_sink: gl.constexpr = False,
+    route_counts_ptr=None,
+    stride_rh=0,
+    stride_cnt_b=0,
+    stride_cnt_h=0,
+    stride_cnt_q=0,
+    route_head_group_size: gl.constexpr = 1,
+    per_query_routes: gl.constexpr = False,
 ):
     """Pair native logical K64 tiles in one shared Piper probability coordinate."""
     gl.static_assert(
@@ -1272,13 +1289,22 @@ def _sparse_piper_attention_kernel(
     kv_batch_head = batch * (heads // query_heads_per_kv_head) + head // query_heads_per_kv_head
     start_m = query_block * _GL_BLOCK_N
     output_start_m = local_query_block * _GL_BLOCK_N
-    if skip_dense_routing:  # noqa: SIM108
-        route_head_offset = 0
+    if per_query_routes:
+        route_head = head // route_head_group_size
+        route_base = (
+            routes_ptr
+            + batch.to(gl.int64) * stride_rb
+            + route_head.to(gl.int64) * stride_rh
+            + query_block.to(gl.int64) * stride_rq
+        )
     else:
-        route_head_offset = gl.load(route_head_offsets_ptr + head)
-    route_base = (
-        routes_ptr + batch * stride_rb + query_block * stride_rq + route_head_offset * stride_rr
-    )
+        if skip_dense_routing:  # noqa: SIM108
+            route_head_offset = 0
+        else:
+            route_head_offset = gl.load(route_head_offsets_ptr + head)
+        route_base = (
+            routes_ptr + batch * stride_rb + query_block * stride_rq + route_head_offset * stride_rr
+        )
 
     # The packed PV rescale is validated for each selected MMA register layout.
     mma_layout: gl.constexpr = gl.NVMMADistributedLayout(
@@ -1377,177 +1403,218 @@ def _sparse_piper_attention_kernel(
         key_barrier = None
         value_barrier = None
 
-    routed_sparse_tile_count, selected_sparse_tile_count, use_sparse_routes = (
-        _resolve_sparse_route_counts(
-            head,
-            head_keep_blocks_ptr,
-            global_query_block,
-            sparse_key_blocks,
-            sparse_query_blocks,
-            skip_dense_routing,
-            has_dense_query_suffix,
+    if per_query_routes:
+        route_head = head // route_head_group_size
+        routed_sparse_tile_count = gl.load(
+            route_counts_ptr
+            + batch.to(gl.int64) * stride_cnt_b
+            + route_head.to(gl.int64) * stride_cnt_h
+            + query_block.to(gl.int64) * stride_cnt_q
         )
-    )
+        if has_dense_query_suffix:
+            use_sparse_routes = global_query_block < sparse_query_blocks
+            selected_sparse_tile_count = gl.where(
+                use_sparse_routes,
+                routed_sparse_tile_count,
+                sparse_key_blocks,
+            )
+        else:
+            use_sparse_routes = True
+            selected_sparse_tile_count = routed_sparse_tile_count
+    else:
+        routed_sparse_tile_count, selected_sparse_tile_count, use_sparse_routes = (
+            _resolve_sparse_route_counts(
+                head,
+                head_keep_blocks_ptr,
+                global_query_block,
+                sparse_key_blocks,
+                sparse_query_blocks,
+                skip_dense_routing,
+                has_dense_query_suffix,
+            )
+        )
     sequence_tiles = storage_sequence_length // _GL_BLOCK_N
     dense_tile_count = sequence_tiles - sparse_key_blocks
     tile_count = selected_sparse_tile_count + dense_tile_count
     pair_count = gl.cdiv(tile_count, 2)
-    initial_n_0, initial_n_1 = pair_tile_offsets(
-        route_base,
-        0,
-        tile_count,
-        routed_sparse_tile_count,
-        selected_sparse_tile_count,
-        sparse_key_blocks,
-        stride_rr,
-        use_sparse_routes,
-        skip_dense_routing,
-        _GL_BLOCK_N,
-    )
-
-    if use_tma:
-        key_shared_0 = key_shared_pair.slice(0, _GL_BLOCK_N)
-        key_shared_1 = key_shared_pair.slice(_GL_BLOCK_N, _GL_BLOCK_N)
-        value_shared_0 = value_shared_pair.index(0)
-        value_shared_1 = value_shared_pair.index(1)
-        _issue_tma(
-            query_operand,
-            [batch_head * query_storage_sequence_length + start_m, 0],
-            query_shared,
-            query_barrier,
-        )
-        _issue_tma_pair(
-            key_operand,
-            [kv_batch_head * storage_sequence_length + initial_n_0, 0],
-            [kv_batch_head * storage_sequence_length + initial_n_1, 0],
-            key_shared_0,
-            key_shared_1,
-            key_barrier,
-        )
-        _issue_tma_pair(
-            value_operand,
-            [kv_batch_head * head_dim, initial_n_0],
-            [kv_batch_head * head_dim, initial_n_1],
-            value_shared_0,
-            value_shared_1,
-            value_barrier,
-        )
-        mbarrier.wait(query_barrier, phase=0)
-    else:
-        query_rows = start_m + gl.arange(0, _GL_BLOCK_N, gl.SliceLayout(1, row_copy_layout))
-        _copy_rows(query_base_ptr, query_rows, query_shared, row_copy_layout)
-        _copy_key_pair(key_base_ptr, initial_n_0, initial_n_1, key_shared_pair, row_copy_layout)
-        async_copy.commit_group()
-        _copy_value_pair(
-            value_base_ptr,
-            storage_sequence_length,
-            initial_n_0,
-            initial_n_1,
-            value_shared_pair,
-            value_copy_layout,
-        )
-        async_copy.commit_group()
-        # Q shares the first pair's K group; only its V group may remain in flight.
-        async_copy.wait_group(1)
-        gl.barrier()
-
     offsets_m = gl.arange(0, block_m, row_layout)
-    query_scale_stride = query_storage_sequence_length // _GL_QUERY_SCALE_ROWS
-    if block_m == 128:
-        query_scale = gl.load(
-            query_scale_ptr
-            + batch_head * query_scale_stride
-            + (start_m + offsets_m) // _GL_QUERY_SCALE_ROWS,
-            mask=start_m + offsets_m < query_storage_sequence_length,
-            other=0.0,
-        )
-    else:
-        query_scale = gl.load(
-            query_scale_ptr
-            + batch_head * query_scale_stride
-            + (start_m + offsets_m) // _GL_QUERY_SCALE_ROWS
-        )
-
-    start_n_0, start_n_1 = initial_n_0, initial_n_1
-    if is_d128_tma:
-        key_shared_0 = key_shared_pair.slice(0, _GL_BLOCK_N)
-        key_shared_1 = key_shared_pair.slice(_GL_BLOCK_N, _GL_BLOCK_N)
-        value_shared_0 = value_shared_pair.index(0)
-        value_shared_1 = value_shared_pair.index(1)
-        query_0 = query_shared.slice(0, 32, dim=1).load(query_layout)
-        query_1 = query_shared.slice(32, 32, dim=1).load(query_layout)
-        query_2 = query_shared.slice(64, 32, dim=1).load(query_layout)
-        query_3 = query_shared.slice(96, 32, dim=1).load(query_layout)
-        # Wait for every warp to finish loading Q before reusing query_shared for tile masses.
-        gl.barrier()
-        tile_masses_shared = query_shared.reinterpret(
-            gl.float32,
-            [_GL_BLOCK_N, _VALUE_MEAN_GROUP_TILES],
-            _SCRATCH_SHARED_LAYOUT,
-        )
-        bias_shared = key_center_shared.reinterpret(
-            gl.float32,
-            [_GL_BLOCK_N, K_BIAS_GROUP_TILES],
-            _SCRATCH_SHARED_LAYOUT,
-        )
-        accumulator_0 = gl.zeros([_GL_BLOCK_N, 64], gl.float32, mma_layout)
-        accumulator_1 = gl.zeros([_GL_BLOCK_N, 64], gl.float32, mma_layout)
-        denominator = gl.zeros([_GL_BLOCK_N], gl.float32, row_layout)
-        running_max = gl.full([_GL_BLOCK_N], -float("inf"), gl.float32, row_layout)
-
-        d128_step_args = (
-            query_0,
-            query_1,
-            query_2,
-            query_3,
-            key_operand,
-            value_operand,
-            key_shared_0,
-            key_shared_1,
-            value_shared_0,
-            value_shared_1,
-            key_center_shared,
-            bias_shared,
-            tile_masses_shared,
-            pair_max_shared,
-            tiles_shared,
-            key_barrier,
-            value_barrier,
-            query_scale,
-            key_scale_ptr,
-            key_center_ptr,
-            key_center_scale_ptr,
-            value_scale_multiplier_ptr,
-            value_mean_ptr,
-            block_lengths_ptr,
+    if not per_query_routes or pair_count > 0:
+        initial_n_0, initial_n_1 = pair_tile_offsets(
             route_base,
-            kv_batch_head,
-            storage_sequence_length,
-            logical_sequence_length,
-            sequence_tiles,
+            0,
             tile_count,
             routed_sparse_tile_count,
             selected_sparse_tile_count,
             sparse_key_blocks,
-            use_sparse_routes,
             stride_rr,
+            use_sparse_routes,
+            skip_dense_routing,
+            _GL_BLOCK_N,
+            per_query_routes,
         )
-        d128_step_options = gl.constexpr(
-            (
-                mma_layout,
-                key_layout,
-                probability_layout,
-                value_layout,
-                row_layout,
-                mask_block_lengths,
-                mask_ragged_tail,
-                skip_dense_routing,
+
+        if use_tma:
+            key_shared_0 = key_shared_pair.slice(0, _GL_BLOCK_N)
+            key_shared_1 = key_shared_pair.slice(_GL_BLOCK_N, _GL_BLOCK_N)
+            value_shared_0 = value_shared_pair.index(0)
+            value_shared_1 = value_shared_pair.index(1)
+            _issue_tma(
+                query_operand,
+                [batch_head * query_storage_sequence_length + start_m, 0],
+                query_shared,
+                query_barrier,
             )
-        )
-        for pair_index in range(pair_count - 1):
+            _issue_tma_pair(
+                key_operand,
+                [kv_batch_head * storage_sequence_length + initial_n_0, 0],
+                [kv_batch_head * storage_sequence_length + initial_n_1, 0],
+                key_shared_0,
+                key_shared_1,
+                key_barrier,
+            )
+            _issue_tma_pair(
+                value_operand,
+                [kv_batch_head * head_dim, initial_n_0],
+                [kv_batch_head * head_dim, initial_n_1],
+                value_shared_0,
+                value_shared_1,
+                value_barrier,
+            )
+            mbarrier.wait(query_barrier, phase=0)
+        else:
+            query_rows = start_m + gl.arange(0, _GL_BLOCK_N, gl.SliceLayout(1, row_copy_layout))
+            _copy_rows(query_base_ptr, query_rows, query_shared, row_copy_layout)
+            _copy_key_pair(key_base_ptr, initial_n_0, initial_n_1, key_shared_pair, row_copy_layout)
+            async_copy.commit_group()
+            _copy_value_pair(
+                value_base_ptr,
+                storage_sequence_length,
+                initial_n_0,
+                initial_n_1,
+                value_shared_pair,
+                value_copy_layout,
+            )
+            async_copy.commit_group()
+            # Q shares the first pair's K group; only its V group may remain in flight.
+            async_copy.wait_group(1)
+            gl.barrier()
+
+        query_scale_stride = query_storage_sequence_length // _GL_QUERY_SCALE_ROWS
+        if block_m == 128:
+            query_scale = gl.load(
+                query_scale_ptr
+                + batch_head * query_scale_stride
+                + (start_m + offsets_m) // _GL_QUERY_SCALE_ROWS,
+                mask=start_m + offsets_m < query_storage_sequence_length,
+                other=0.0,
+            )
+        else:
+            query_scale = gl.load(
+                query_scale_ptr
+                + batch_head * query_scale_stride
+                + (start_m + offsets_m) // _GL_QUERY_SCALE_ROWS
+            )
+
+        start_n_0, start_n_1 = initial_n_0, initial_n_1
+    else:
+        query_scale = gl.zeros([block_m], gl.float32, row_layout)
+        start_n_0 = 0
+        start_n_1 = 0
+    if is_d128_tma:
+        accumulator_0 = gl.zeros([_GL_BLOCK_N, 64], gl.float32, mma_layout)
+        accumulator_1 = gl.zeros([_GL_BLOCK_N, 64], gl.float32, mma_layout)
+        denominator = gl.zeros([_GL_BLOCK_N], gl.float32, row_layout)
+        running_max = gl.full([_GL_BLOCK_N], -float("inf"), gl.float32, row_layout)
+        if not per_query_routes or pair_count > 0:
+            key_shared_0 = key_shared_pair.slice(0, _GL_BLOCK_N)
+            key_shared_1 = key_shared_pair.slice(_GL_BLOCK_N, _GL_BLOCK_N)
+            value_shared_0 = value_shared_pair.index(0)
+            value_shared_1 = value_shared_pair.index(1)
+            query_0 = query_shared.slice(0, 32, dim=1).load(query_layout)
+            query_1 = query_shared.slice(32, 32, dim=1).load(query_layout)
+            query_2 = query_shared.slice(64, 32, dim=1).load(query_layout)
+            query_3 = query_shared.slice(96, 32, dim=1).load(query_layout)
+            # Wait for every warp to finish loading Q before reusing query_shared for tile masses.
+            gl.barrier()
+            tile_masses_shared = query_shared.reinterpret(
+                gl.float32,
+                [_GL_BLOCK_N, _VALUE_MEAN_GROUP_TILES],
+                _SCRATCH_SHARED_LAYOUT,
+            )
+            bias_shared = key_center_shared.reinterpret(
+                gl.float32,
+                [_GL_BLOCK_N, K_BIAS_GROUP_TILES],
+                _SCRATCH_SHARED_LAYOUT,
+            )
+
+            d128_step_args = (
+                query_0,
+                query_1,
+                query_2,
+                query_3,
+                key_operand,
+                value_operand,
+                key_shared_0,
+                key_shared_1,
+                value_shared_0,
+                value_shared_1,
+                key_center_shared,
+                bias_shared,
+                tile_masses_shared,
+                pair_max_shared,
+                tiles_shared,
+                key_barrier,
+                value_barrier,
+                query_scale,
+                key_scale_ptr,
+                key_center_ptr,
+                key_center_scale_ptr,
+                value_scale_multiplier_ptr,
+                value_mean_ptr,
+                block_lengths_ptr,
+                route_base,
+                kv_batch_head,
+                storage_sequence_length,
+                logical_sequence_length,
+                sequence_tiles,
+                tile_count,
+                routed_sparse_tile_count,
+                selected_sparse_tile_count,
+                sparse_key_blocks,
+                use_sparse_routes,
+                stride_rr,
+            )
+            d128_step_options = gl.constexpr(
+                (
+                    mma_layout,
+                    key_layout,
+                    probability_layout,
+                    value_layout,
+                    row_layout,
+                    mask_block_lengths,
+                    mask_ragged_tail,
+                    skip_dense_routing,
+                    per_query_routes,
+                )
+            )
+            for pair_index in range(pair_count - 1):
+                accumulator_0, accumulator_1, denominator, running_max, start_n_0, start_n_1 = (
+                    _d128_pair_step(
+                        pair_index,
+                        accumulator_0,
+                        accumulator_1,
+                        denominator,
+                        running_max,
+                        start_n_0,
+                        start_n_1,
+                        *d128_step_args,
+                        *d128_step_options,
+                        False,
+                    )
+                )
             accumulator_0, accumulator_1, denominator, running_max, start_n_0, start_n_1 = (
                 _d128_pair_step(
-                    pair_index,
+                    pair_count - 1,
                     accumulator_0,
                     accumulator_1,
                     denominator,
@@ -1556,23 +1623,9 @@ def _sparse_piper_attention_kernel(
                     start_n_1,
                     *d128_step_args,
                     *d128_step_options,
-                    False,
+                    True,
                 )
             )
-        accumulator_0, accumulator_1, denominator, running_max, start_n_0, start_n_1 = (
-            _d128_pair_step(
-                pair_count - 1,
-                accumulator_0,
-                accumulator_1,
-                denominator,
-                running_max,
-                start_n_0,
-                start_n_1,
-                *d128_step_args,
-                *d128_step_options,
-                True,
-            )
-        )
 
         safe_denom = gl.maximum(denominator, 1e-30)
         valid_queries = global_query_block * _GL_BLOCK_N + offsets_m < logical_sequence_length
@@ -1580,7 +1633,7 @@ def _sparse_piper_attention_kernel(
             lse_kv_log2 = running_max + gl.log2(safe_denom)
             sink_ln = gl.load(sinks_ptr + head.to(gl.int64) * stride_s).to(gl.float32)
             sink_scale, _lse_sink = fold_attention_sink_log2(
-                lse_kv_log2, gl.full([64], True, gl.int1, row_layout), sink_ln
+                lse_kv_log2, running_max != -float("inf"), sink_ln
             )
             denom_scale = (sink_scale / (safe_denom * 255.0))[:, None]
         else:
@@ -1621,56 +1674,82 @@ def _sparse_piper_attention_kernel(
             accumulator_1, *strip_common_args, 64, *strip_options, is_reciprocal_scale=has_sink
         )
     else:
-        query = query_shared.load(query_layout)
         accumulator = gl.zeros([block_m, head_dim], gl.float32, mma_layout)
         denominator = gl.zeros([block_m], gl.float32, row_layout)
         running_max = gl.full([block_m], -float("inf"), gl.float32, row_layout)
-        bias_cache_0, bias_cache_1 = build_k_bias_cache(block_m, mma_layout)
-        single_step_args = (
-            query,
-            key_base_ptr,
-            value_base_ptr,
-            key_shared_pair,
-            value_shared_pair,
-            key_center_shared,
-            query_scale,
-            key_scale_ptr,
-            key_center_ptr,
-            key_center_scale_ptr,
-            value_scale_multiplier_ptr,
-            value_mean_ptr,
-            block_lengths_ptr,
-            route_base,
-            kv_batch_head,
-            storage_sequence_length,
-            logical_sequence_length,
-            sequence_tiles,
-            tile_count,
-            routed_sparse_tile_count,
-            selected_sparse_tile_count,
-            sparse_key_blocks,
-            use_sparse_routes,
-            stride_rr,
-        )
-        single_step_options = gl.constexpr(
-            (
-                head_dim,
-                mma_warps,
-                mma_layout,
-                key_layout,
-                probability_layout,
-                value_layout,
-                row_layout,
-                row_copy_layout,
-                value_copy_layout,
-                mask_block_lengths,
-                mask_ragged_tail,
-                skip_dense_routing,
-                use_tma,
+        if not per_query_routes or pair_count > 0:
+            query = query_shared.load(query_layout)
+            bias_cache_0, bias_cache_1 = build_k_bias_cache(block_m, mma_layout)
+            single_step_args = (
+                query,
+                key_base_ptr,
+                value_base_ptr,
+                key_shared_pair,
+                value_shared_pair,
+                key_center_shared,
+                query_scale,
+                key_scale_ptr,
+                key_center_ptr,
+                key_center_scale_ptr,
+                value_scale_multiplier_ptr,
+                value_mean_ptr,
+                block_lengths_ptr,
+                route_base,
+                kv_batch_head,
+                storage_sequence_length,
+                logical_sequence_length,
+                sequence_tiles,
+                tile_count,
+                routed_sparse_tile_count,
+                selected_sparse_tile_count,
+                sparse_key_blocks,
+                use_sparse_routes,
+                stride_rr,
             )
-        )
+            single_step_options = gl.constexpr(
+                (
+                    head_dim,
+                    mma_warps,
+                    mma_layout,
+                    key_layout,
+                    probability_layout,
+                    value_layout,
+                    row_layout,
+                    row_copy_layout,
+                    value_copy_layout,
+                    mask_block_lengths,
+                    mask_ragged_tail,
+                    skip_dense_routing,
+                    use_tma,
+                    per_query_routes,
+                )
+            )
 
-        for pair_index in range(pair_count - 1):
+            for pair_index in range(pair_count - 1):
+                (
+                    accumulator,
+                    denominator,
+                    running_max,
+                    bias_cache_0,
+                    bias_cache_1,
+                    start_n_0,
+                    start_n_1,
+                ) = _single_accumulator_pair_step(
+                    pair_index,
+                    accumulator,
+                    denominator,
+                    running_max,
+                    bias_cache_0,
+                    bias_cache_1,
+                    start_n_0,
+                    start_n_1,
+                    key_barrier,
+                    value_barrier,
+                    *single_step_args,
+                    *single_step_options,
+                    False,
+                )
+
             (
                 accumulator,
                 denominator,
@@ -1680,7 +1759,7 @@ def _sparse_piper_attention_kernel(
                 start_n_0,
                 start_n_1,
             ) = _single_accumulator_pair_step(
-                pair_index,
+                pair_count - 1,
                 accumulator,
                 denominator,
                 running_max,
@@ -1692,32 +1771,8 @@ def _sparse_piper_attention_kernel(
                 value_barrier,
                 *single_step_args,
                 *single_step_options,
-                False,
+                True,
             )
-
-        (
-            accumulator,
-            denominator,
-            running_max,
-            bias_cache_0,
-            bias_cache_1,
-            start_n_0,
-            start_n_1,
-        ) = _single_accumulator_pair_step(
-            pair_count - 1,
-            accumulator,
-            denominator,
-            running_max,
-            bias_cache_0,
-            bias_cache_1,
-            start_n_0,
-            start_n_1,
-            key_barrier,
-            value_barrier,
-            *single_step_args,
-            *single_step_options,
-            True,
-        )
 
         store_attention_output(
             accumulator,
@@ -1846,6 +1901,13 @@ def _launch_kernel(
             sinks_ptr=launch.sinks,
             stride_s=launch.sink_stride,
             has_sink=launch.has_sink,
+            route_counts_ptr=launch.route_counts,
+            stride_rh=launch.route_head_stride,
+            stride_cnt_b=launch.route_count_strides[0],
+            stride_cnt_h=launch.route_count_strides[1],
+            stride_cnt_q=launch.route_count_strides[2],
+            route_head_group_size=launch.route_head_group_size,
+            per_query_routes=launch.per_query_routes,
             num_warps=num_warps,
             num_stages=1,
             **compile_options,
@@ -1854,7 +1916,11 @@ def _launch_kernel(
 
 def bind_tma_context(context: _PreparedSparsePiperContext) -> _ContextLauncher:
     """Prepare K/V TMA descriptors once; Q descriptors belong to each query window."""
-    if context.routes_per_query == 0 and context.key.shape[-1] != 64:
+    if (
+        not context.per_query_routes
+        and context.routes_per_query == 0
+        and context.key.shape[-1] != 64
+    ):
         raise ValueError("skip_dense_routing requires NVIDIA D64 attention")
     batch, heads, sequence, head_dim = context.key.shape
     key_descriptor = _descriptor(
@@ -1870,6 +1936,11 @@ def bind_tma_context(context: _PreparedSparsePiperContext) -> _ContextLauncher:
         output: torch.Tensor,
         launch: _ValidatedAttentionLaunch,
     ) -> None:
+        selected_sparse_blocks = (
+            bound_context.routes_per_query
+            if bound_context.per_query_routes
+            else bound_context.routes_per_query // launch.heads
+        )
         block_m, num_warps = policy.select_sm120_attention_schedule(
             launch.head_dim,
             launch.query_rows,
@@ -1877,7 +1948,7 @@ def bind_tma_context(context: _PreparedSparsePiperContext) -> _ContextLauncher:
             skip_dense_routing=launch.skip_dense_routing,
             has_coarse_residual=launch.apply_coarse_residual,
             selected_key_rows=(
-                bound_context.routes_per_query // launch.heads * _BLOCK_N
+                selected_sparse_blocks * _BLOCK_N
                 + launch.storage_sequence_length
                 - launch.sparse_key_blocks * _BLOCK_N
             ),
@@ -1906,7 +1977,11 @@ def bind_tma_context(context: _PreparedSparsePiperContext) -> _ContextLauncher:
 
 def bind_async_copy_context(context: _PreparedSparsePiperContext) -> _ContextLauncher:
     """Bind immutable sequence-global storage for SM8x ``cp.async`` execution."""
-    if context.routes_per_query == 0 and context.key.shape[-1] != 64:
+    if (
+        not context.per_query_routes
+        and context.routes_per_query == 0
+        and context.key.shape[-1] != 64
+    ):
         raise ValueError("skip_dense_routing requires NVIDIA D64 attention")
     _validate_copy_storage(context.key, context.value)
 

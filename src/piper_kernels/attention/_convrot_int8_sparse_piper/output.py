@@ -220,8 +220,6 @@ class SparseProjectedQueryOperands:
             self.logical_sequence_length,
             self.block_lengths,
             output_dtype=self.output_dtype,
-            force_block_indices=self.force_block_indices,
-            force_block_counts=self.force_block_counts,
         )
         if (
             self.query_input.ndim != 3
@@ -252,8 +250,21 @@ class SparseProjectedQueryOperands:
             )
         if not 0 <= head_slice_index < num_head_slices:
             raise ValueError("sparse Piper head slice index must lie in [0, num_head_slices)")
-        if self.ratio_profile.num_heads != query_heads * num_head_slices:
+        if (
+            not self.ratio_profile.is_scalar
+            and self.ratio_profile.num_heads != query_heads * num_head_slices
+        ):
             raise ValueError("sparse Piper ratio profile must cover every head slice's query heads")
+        output_common.validate_force_blocks(
+            self.force_block_indices,
+            self.force_block_counts,
+            query_blocks=(sequence_length + TILE_ROWS - 1) // TILE_ROWS,
+            device=self.key.device,
+            batch=batch,
+            heads=query_heads,
+            allow_per_query_routes=self.ratio_profile.is_zero,
+            required=self.ratio_profile.is_zero,
+        )
         start_head = head_slice_index * query_heads
         end_head = start_head + query_heads
 

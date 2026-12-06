@@ -12,6 +12,8 @@ import triton.language as tl
 
 from piper_kernels._triton.runtime import device_context
 
+from ._contracts import normalize_shared_force_blocks
+
 _RADIX_BINS = tl.constexpr(256)
 _SELECTOR_TILE = 512
 _SINGLE_LOAD_BLOCK_SIZES = (512, 1024, 2048)
@@ -64,6 +66,7 @@ def build_force_block_bitmask(
     ids: torch.Tensor, counts: torch.Tensor, sparse_key_blocks: int
 ) -> torch.Tensor:
     """Pack active IDs; membership is shared by every batch and query head."""
+    ids, counts = normalize_shared_force_blocks(ids, counts)
     with device_context(ids.device):
         mask = torch.zeros(
             (ids.shape[0], triton.cdiv(sparse_key_blocks, 32)),

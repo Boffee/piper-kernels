@@ -24,6 +24,7 @@ from piper_kernels.attention._convrot_int8_sparse_piper import value as sparse_v
 from piper_kernels.attention._piper import _backend as dense_attn_backend
 from piper_kernels.attention._piper import _quantized_dispatch as dense_quantized_dispatch
 from piper_kernels.attention._sparse_piper import _backend as sparse_attn_backend
+from piper_kernels.attention._sparse_piper._contracts import slice_force_blocks_for_heads
 from piper_kernels.ops._linear.convrot.int8 import _backend as int8_linear_backend
 from piper_kernels.ops._linear.convrot.int8 import _ops as int8_linear_ops
 from piper_kernels.weights._convrot.int8 import ConvRotInt8Tensor
@@ -624,6 +625,14 @@ def _run_sparse_slices(
             else plan.attn_gate[:, :, h0:h1, :]
         )
 
+        force_ids_slice, force_counts_slice = slice_force_blocks_for_heads(
+            sp.force_block_indices,
+            sp.force_block_counts,
+            start_head=h0,
+            end_head=h1,
+            total_heads=plan.q_heads,
+        )
+
         key_q, key_s, key_c, key_cs, key_sum, key_aux = sparse_key._project_key_op(
             fast.k_in[0],
             fast.k_in[1],
@@ -692,8 +701,8 @@ def _run_sparse_slices(
             cgb,
             qb,
             w.o.act_per_tensor_scale,
-            sp.force_block_indices,
-            sp.force_block_counts,
+            force_ids_slice,
+            force_counts_slice,
             head_slice_index=idx,
             num_head_slices=slices,
             sinks=sinks_slice,

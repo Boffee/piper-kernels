@@ -132,33 +132,115 @@ def validate_sparse_query_blocks(
         raise ValueError(f"{context} sparse_query_blocks must fit the query block count")
 
 
-# Fixed-budget caller-forced blocks (metadata validation only; no host readbacks).
+# Caller-supplied / forced K64 block lists (metadata validation only; no host readbacks).
 def validate_force_blocks(
     indices: torch.Tensor | None,
     counts: torch.Tensor | None,
     *,
     query_blocks: int,
     device: torch.device,
+    batch: int | None = None,
+    heads: int | None = None,
+    allow_per_query_routes: bool = False,
+    required: bool = False,
 ) -> None:
-    """Check only storage metadata for one padded block-index list per query block."""
+    """Validate storage metadata for caller-supplied or forced K64 block lists.
+
+    Accepts shared 2-D/1-D storage ``([query_blocks, capacity], [query_blocks])``
+    and 4-D/3-D storage ``([B_route, H_route, query_blocks, capacity],
+    [B_route, H_route, query_blocks])``. Per-batch or per-head layouts
+    (``B_route > 1`` or ``H_route > 1``) require ``allow_per_query_routes=True``
+    (zero keep ratio) and broadcast via size-1 axes or divisible GQA head groups
+    (``heads % H_route == 0``).
+    """
     if indices is None and counts is None:
+        if required:
+            raise ValueError("zero keep ratio requires force_block_indices and force_block_counts")
         return
     if indices is None or counts is None:
         raise ValueError("force_block_indices and force_block_counts must be supplied together")
-    if indices.ndim != 2 or indices.shape[0] != query_blocks or counts.shape != (query_blocks,):
+    if (
+        indices.ndim not in (2, 4)
+        or counts.ndim != indices.ndim - 1
+        or counts.shape != indices.shape[:-1]
+    ):
         raise ValueError(
-            "forced blocks require indices [query_blocks,capacity] and counts [query_blocks]"
+            "forced blocks require indices [query_blocks,capacity] or "
+            "[B_route,H_route,query_blocks,capacity] with matching counts"
         )
     if any(t.dtype is not torch.int32 or t.device != device for t in (indices, counts)):
         raise ValueError("forced block indices and counts must be INT32 on the attention device")
-    if any(t.layout is not torch.strided or not t.is_contiguous() for t in (indices, counts)):
-        raise ValueError("forced block indices and counts must use contiguous strided storage")
+    if not allow_per_query_routes and indices.ndim == 2:
+        if any(t.layout is not torch.strided or not t.is_contiguous() for t in (indices, counts)):
+            raise ValueError("forced block indices and counts must use contiguous strided storage")
+    elif any(t.layout is not torch.strided or t.stride(-1) != 1 for t in (indices, counts)):
+        raise ValueError(
+            "forced block indices and counts must use strided storage with contiguous last axis"
+        )
+    b_route, h_route, q_route = (1, 1, indices.shape[0]) if indices.ndim == 2 else indices.shape[:3]
+    if q_route != query_blocks:
+        raise ValueError(
+            "forced blocks require indices [query_blocks,capacity] or "
+            "[B_route,H_route,query_blocks,capacity] with matching counts"
+        )
+    if not allow_per_query_routes and (b_route != 1 or h_route != 1):
+        raise ValueError("per-batch or per-head force_block_indices requires zero keep ratio")
+    if batch is not None and b_route not in (1, batch):
+        raise ValueError(f"forced block batch dimension {b_route} must be 1 or match batch {batch}")
+    if heads is not None and (h_route < 1 or heads % h_route != 0):
+        raise ValueError(f"forced block head dimension {h_route} must divide query heads {heads}")
+
+
+def normalize_per_query_routes(
+    indices: torch.Tensor,
+    counts: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return zero-copy ``[B_route, H_route, Q, cap]`` and ``[B_route, H_route, Q]`` views."""
+    if indices.ndim == 2:
+        return indices.unsqueeze(0).unsqueeze(0), counts.unsqueeze(0).unsqueeze(0)
+    return indices, counts
+
+
+def normalize_shared_force_blocks(
+    indices: torch.Tensor,
+    counts: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return contiguous 2-D/1-D views for shared-across-heads bitmask construction."""
+    if indices.ndim == 4:
+        return (
+            indices.squeeze(0).squeeze(0).contiguous(),
+            counts.squeeze(0).squeeze(0).contiguous(),
+        )
+    return indices, counts
+
+
+def slice_force_blocks_for_heads(
+    indices: torch.Tensor | None,
+    counts: torch.Tensor | None,
+    *,
+    start_head: int,
+    end_head: int,
+    total_heads: int,
+) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+    """Slice 4-D/3-D per-head block routes to ``[start_head, end_head)``."""
+    if indices is None or counts is None or indices.ndim == 2 or indices.shape[1] == 1:
+        return indices, counts
+    h_route = indices.shape[1]
+    group = total_heads // h_route
+    if start_head % group != 0 or end_head % group != 0:
+        raise ValueError(
+            "head_slices must align with forced block head groups "
+            f"(route heads={h_route}, query heads={total_heads})"
+        )
+    rh0, rh1 = start_head // group, end_head // group
+    return indices[:, rh0:rh1], counts[:, rh0:rh1]
 
 
 def build_portable_force_block_bitmask(
     indices: torch.Tensor, counts: torch.Tensor, sparse_key_blocks: int
 ) -> torch.Tensor:
     """Pack unique active block indices into 32-bit words without reading them on the host."""
+    indices, counts = normalize_shared_force_blocks(indices, counts)
     active = torch.arange(indices.shape[1], device=indices.device)[None, :] < counts[:, None]
     safe_ids = torch.where(active, indices, 0).long()
     bits = (1 << (safe_ids % 32)) * active
@@ -169,7 +251,7 @@ def build_portable_force_block_bitmask(
     return words.to(torch.int32)
 
 
-# Runtime ratio configuration opaque to Dynamo except for head count.
+# Runtime ratio configuration opaque to Dynamo except for head count and mode.
 # Consumers carry ``cudagraph_unsafe`` because automatic CUDA graph replay does
 # not guard symbolic custom-class values; explicit CUDA graphs remain valid for
 # a fixed profile.
@@ -178,22 +260,40 @@ class _SparsePiperRatioProfile(CustomClassBase):
     """Normalized fixed-point ratios; construct from validated Python configuration."""
 
     units: tuple[int, ...]
+    is_scalar: bool = False
 
     @property
     def num_heads(self) -> int:
-        """Number of query heads covered by the profile."""
+        """Number of query heads covered by the profile (1 when scalar-broadcast)."""
         return len(self.units)
+
+    @property
+    def is_zero(self) -> bool:
+        """Return whether every head keeps zero score-picked blocks (caller routes only)."""
+        return bool(self.units) and all(unit == 0 for unit in self.units)
+
+    def expand_units(self, heads: int) -> tuple[int, ...]:
+        """Return concrete per-head fixed-point units for ``heads`` query heads."""
+        if self.is_scalar:
+            return self.units * heads
+        if len(self.units) != heads:
+            raise ValueError("sparse Piper ratio profile must contain one value per head")
+        return self.units
 
 
 def _profile_guards(profile: _SparsePiperRatioProfile) -> list[int]:
-    return [profile.num_heads]
+    return [profile.num_heads, int(profile.is_scalar), int(profile.is_zero)]
 
 
 register_custom_class(
     _SparsePiperRatioProfile,
     typ="symbolic",
     guard_fn=_profile_guards,
-    members={"num_heads": MemberType.USE_REAL},
+    members={
+        "num_heads": MemberType.USE_REAL,
+        "is_scalar": MemberType.USE_REAL,
+        "is_zero": MemberType.USE_REAL,
+    },
 )
 
 

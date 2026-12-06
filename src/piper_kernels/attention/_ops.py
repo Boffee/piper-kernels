@@ -23,6 +23,7 @@ from piper_kernels._validation import validate_positive_finite_float
 from piper_kernels.attention._piper import _backend as _piper_backend
 from piper_kernels.attention._piper.dispatch import piper_attention
 from piper_kernels.attention._sparse_piper._contracts import (
+    slice_force_blocks_for_heads,
     validate_block_lengths,
     validate_force_blocks,
     validate_sparse_query_blocks,
@@ -458,10 +459,11 @@ def _validate_sparse_routing(
     if isinstance(seq_q, int) and seq_q < 64:
         raise ValueError("Sparse projected_attention requires at least 64 sequence rows")
     assert spec.module is not None
-    profile_heads = spec.module._ratio_profile.num_heads
-    if profile_heads != q_heads:
+    profile = spec.module._ratio_profile
+    if not profile.is_scalar and profile.num_heads != q_heads:
         raise ValueError(
-            f"SparsePiperAttention profile has {profile_heads} heads, but q_weight has {q_heads}"
+            f"SparsePiperAttention profile has {profile.num_heads} heads, "
+            f"but q_weight has {q_heads}"
         )
 
     if spec.block_lengths is not None:
@@ -474,7 +476,7 @@ def _validate_sparse_routing(
             context="projected_attention",
             require_contiguous=True,
         )
-    if spec.key_blocks > 65536:
+    if spec.key_blocks > 65536 and not profile.is_zero:
         raise ValueError("projected_attention sparse_key_blocks must fit the sequence block count")
     _check_block_bound(
         spec.key_blocks,
@@ -500,13 +502,16 @@ def _validate_sparse_routing(
             max_coarse_blocks,
             "projected_attention coarse_key_blocks cannot exceed available K64 blocks",
         )
-    if spec.force_block_indices is not None or spec.force_block_counts is not None:
-        validate_force_blocks(
-            spec.force_block_indices,
-            spec.force_block_counts,
-            query_blocks=query_blocks,
-            device=input.device,
-        )
+    validate_force_blocks(
+        spec.force_block_indices,
+        spec.force_block_counts,
+        query_blocks=query_blocks,
+        device=input.device,
+        batch=input.shape[0],
+        heads=q_heads,
+        allow_per_query_routes=profile.is_zero,
+        required=profile.is_zero,
+    )
 
 
 def _parse_attention_backend(attention: object) -> ProjectedAttentionBackend:
@@ -1119,10 +1124,11 @@ def _run_general_projected_attention(input: torch.Tensor, plan: _AttentionPlan) 
         kv_slice_heads = plan.kv_heads // slices
         q_slice_rows = q_slice_heads * plan.head_dim
         kv_slice_rows = kv_slice_heads * plan.head_dim
+        is_zero_sparse = sp.module is not None and sp.module._ratio_profile.is_zero
         global_budgets = (
             None
-            if sp.module is None or sp.key_blocks is None
-            else sp.module.resolve_head_keep_blocks(sp.key_blocks)
+            if sp.module is None or sp.key_blocks is None or is_zero_sparse
+            else sp.module.resolve_head_keep_blocks(sp.key_blocks, num_heads=plan.q_heads)
         )
         accum_dtype = torch.float32 if input.dtype in _ACTIVATION_DTYPES else input.dtype
         accum: torch.Tensor | None = None
@@ -1140,25 +1146,40 @@ def _run_general_projected_attention(input: torch.Tensor, plan: _AttentionPlan) 
                 v_bias=None if w.v_bias is None else w.v_bias[ks0:ks1],
                 o_bias=w.o_bias if idx == 0 else None,
             )
+            force_ids_slice, force_counts_slice = slice_force_blocks_for_heads(
+                sp.force_block_indices,
+                sp.force_block_counts,
+                start_head=h0,
+                end_head=h1,
+                total_heads=plan.q_heads,
+            )
             slice_sparse = _SparseSpec(
                 module=(
                     None
                     if sp.module is None
                     else SparsePiperAttention(
-                        _ratios_for_exact_budgets(
-                            global_budgets[h0:h1],
-                            cast(int, sp.key_blocks),
-                        )
-                        if global_budgets is not None
-                        else sp.module.head_keep_ratios[h0:h1],
+                        0.0
+                        if is_zero_sparse
+                        else (
+                            _ratios_for_exact_budgets(
+                                global_budgets[h0:h1],
+                                cast(int, sp.key_blocks),
+                            )
+                            if global_budgets is not None
+                            else (
+                                sp.module.head_keep_ratios[0]
+                                if sp.module._ratio_profile.is_scalar
+                                else sp.module.head_keep_ratios[h0:h1]
+                            )
+                        ),
                         routing=sp.module.routing,
                     )
                 ),
                 key_blocks=sp.key_blocks,
                 query_blocks=sp.query_blocks,
                 block_lengths=sp.block_lengths,
-                force_block_indices=sp.force_block_indices,
-                force_block_counts=sp.force_block_counts,
+                force_block_indices=force_ids_slice,
+                force_block_counts=force_counts_slice,
                 coarse_gate=None if sp.coarse_gate is None else sp.coarse_gate[:, :, h0:h1, :],
                 coarse_gate_weight=(
                     None

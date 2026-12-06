@@ -59,6 +59,7 @@ def resolve_batch_tiles(
     use_sparse_routes,
     skip_dense_routing: gl.constexpr,
     layout: gl.constexpr,
+    mask_route_load: gl.constexpr = False,
 ):
     """Resolve one 16-tile batch of routed/dense key tile indices."""
     positions = gl.minimum(
@@ -74,6 +75,7 @@ def resolve_batch_tiles(
         stride_rr,
         use_sparse_routes,
         skip_dense_routing,
+        mask_route_load=mask_route_load,
     )
 
 
@@ -106,6 +108,7 @@ def _compute_k_bias_batch(
     mma_warps: gl.constexpr,
     mma_layout: gl.constexpr,
     key_layout: gl.constexpr,
+    mask_route_load: gl.constexpr = False,
 ):
     """Compute Q @ rotated_center^T score biases for one batch of 16 routed/dense tiles."""
     gl.static_assert(key_center_shared.shape[0] == K_BIAS_GROUP_TILES)
@@ -128,6 +131,7 @@ def _compute_k_bias_batch(
         use_sparse_routes,
         skip_dense_routing,
         tile_layout,
+        mask_route_load,
     )
 
     kv_head_base = kv_batch_head.to(gl.int64) * sequence_tiles
@@ -160,6 +164,7 @@ def _compute_k_bias_batch(
         use_sparse_routes,
         skip_dense_routing,
         gl.SliceLayout(0, mma_layout),
+        mask_route_load,
     )
     scale_base = (kv_head_base + scale_tiles.to(gl.int64)) * 2
     scale_0 = gl.load(key_center_scale_ptr + scale_base)
@@ -209,6 +214,7 @@ def compute_pair_k_bias(
     mma_layout: gl.constexpr,
     key_layout: gl.constexpr,
     row_layout: gl.constexpr,
+    mask_route_load: gl.constexpr = False,
 ):
     """Refresh the 8-pair K-bias batch on boundaries and return this pair's biases."""
     local_pair = pair_index % _K_BIAS_GROUP_PAIRS  # pyright: ignore[reportOperatorIssue]
@@ -234,6 +240,7 @@ def compute_pair_k_bias(
             mma_warps,
             mma_layout,
             key_layout,
+            mask_route_load,
         )
         bias_cache_0, bias_cache_1 = gl.split(
             gl.reshape(bias_batch, [query.shape[0], _K_BIAS_GROUP_PAIRS, 2])
@@ -620,11 +627,10 @@ def store_attention_output(
     if block_m == 128:
         valid_queries = output_start_m + offsets_m < output_sequence_length
     if has_sink:
-        row_layout: gl.constexpr = running_max.type.layout
         lse_kv_log2 = running_max + gl.log2(safe_denom)
         sink_ln = gl.load(sinks_ptr + head.to(gl.int64) * stride_s).to(gl.float32)
         sink_scale, _lse_sink = fold_attention_sink_log2(
-            lse_kv_log2, gl.full([block_m], True, gl.int1, row_layout), sink_ln
+            lse_kv_log2, running_max != -float("inf"), sink_ln
         )
         scale_arg = (sink_scale / (safe_denom * 255.0))[:, None]
     else:
