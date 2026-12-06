@@ -11,7 +11,8 @@ from typing import Any, cast
 import torch
 from triton import knobs as triton_knobs
 
-from piper_kernels.ops import MoERouterScoring, moe_router
+from piper_kernels.ops import MoERouterScoring, moe_ffn, moe_router, prepare_input
+from piper_kernels.weights import ConvRotTrellisTensor
 
 _MIB = 1024 * 1024
 
@@ -296,6 +297,7 @@ def _bench_moe_router(
             with _capture_triton_launches() as launched:
                 fns[0]()
                 torch.cuda.synchronize()
+            _stabilize_gpu_clocks(device)
             us = _bench_pool_us(fns, warmup=4, iters=iters, cudagraph=cudagraph)
 
         bw_gbs = total_bytes / (us * 1e-6) / 1e9
@@ -307,11 +309,224 @@ def _bench_moe_router(
         del w_pool, sw_pool, fns
 
 
+@dataclass(frozen=True, slots=True)
+class _MoeTrellisCase:
+    label: str
+    hidden_size: int
+    inter_size: int
+    top_k: int
+    routed_bpbs: tuple[int, ...]
+    shared_bpb: int
+    block_size: int = 256
+
+
+_MOE_TRELLIS_CASES: tuple[_MoeTrellisCase, ...] = (
+    _MoeTrellisCase(
+        "var_qwen4 H2048 I512 k9 (8+1sh)",
+        2048,
+        512,
+        9,
+        (80, 96, 112, 128, 144, 160, 176),
+        192,
+    ),
+    _MoeTrellisCase(
+        "var_qwen4 H2048 I512 k8 routed",
+        2048,
+        512,
+        8,
+        (80, 96, 112, 128, 144, 160, 176),
+        192,
+    ),
+    _MoeTrellisCase(
+        "var_qwen4 H2048 I512 k6",
+        2048,
+        512,
+        6,
+        (80, 96, 112, 128, 144, 160, 176),
+        192,
+    ),
+    _MoeTrellisCase(
+        "var_qwen4 H2048 I256 k9 (TP=2)",
+        2048,
+        256,
+        9,
+        (80, 96, 112, 128, 144, 160, 176),
+        192,
+    ),
+    _MoeTrellisCase(
+        "unif4 H2048 I512 k9 (128B)",
+        2048,
+        512,
+        9,
+        (128,),
+        128,
+    ),
+    _MoeTrellisCase(
+        "unif6 H2048 I512 k9 (192B)",
+        2048,
+        512,
+        9,
+        (192,),
+        192,
+    ),
+)
+
+
+def _make_cold_trellis_3d(
+    n_routed: int,
+    n_shared: int,
+    out_features: int,
+    in_features: int,
+    *,
+    routed_bpbs: tuple[int, ...],
+    shared_bpb: int,
+    block_size: int,
+    device: torch.device,
+    seed: int,
+) -> tuple[ConvRotTrellisTensor, int, int]:
+    """Construct synthetic cold-DRAM variable-row 3-D ``ConvRotTrellisTensor`` weights."""
+    blocks = in_features // block_size
+    num_slots = n_routed + n_shared
+    gen = torch.Generator(device="cpu").manual_seed(seed)
+    idx_r = torch.randint(0, len(routed_bpbs), (n_routed, out_features), generator=gen)
+    bpb_r = torch.tensor(routed_bpbs, dtype=torch.int64)[idx_r]
+    bpb_s = torch.full((n_shared, out_features), shared_bpb, dtype=torch.int64)
+    row_bpb = torch.cat((bpb_r, bpb_s), dim=0)
+    row_offsets = torch.zeros((num_slots, out_features + 1), dtype=torch.int32)
+    row_offsets[:, 1:] = torch.cumsum(row_bpb, dim=1).to(torch.int32)
+    slot_sizes = row_offsets[:, -1].to(torch.int64) * blocks
+    slot_offsets = torch.zeros(num_slots, dtype=torch.int64)
+    slot_offsets[1:] = torch.cumsum(slot_sizes[:-1], dim=0)
+    bitstreams = torch.randint(
+        0, 256, (int(slot_sizes.sum().item()),), dtype=torch.uint8, device=device
+    )
+    block_scales = torch.randint(
+        1, 200, (num_slots, out_features, blocks), dtype=torch.uint8, device=device
+    )
+    scale = torch.full((num_slots, out_features, 1), 0.01, dtype=torch.float32, device=device)
+    weight = ConvRotTrellisTensor.from_quantized(
+        bitstreams,
+        block_scales,
+        scale,
+        row_offsets.to(device),
+        slot_offsets=slot_offsets.to(device),
+        block_size=block_size,
+        group_size=block_size,
+        logical_dtype=torch.bfloat16,
+    )
+    meta_bytes = out_features * blocks + out_features * 4 + (out_features + 1) * 4
+    routed_bytes = int(slot_sizes[:n_routed].float().mean().item()) + meta_bytes
+    shared_bytes = int(slot_sizes[n_routed:].float().mean().item()) + meta_bytes
+    return weight, routed_bytes, shared_bytes
+
+
+def _bench_moe_trellis(
+    device: torch.device,
+    *,
+    cudagraph: bool,
+    cold: bool,
+    cache_mult: float,
+    iters: int,
+) -> None:
+    llc_bytes = _last_level_cache_bytes(device)
+    target_pool_bytes = int(llc_bytes * cache_mult) if cold else 0
+    mode = f"{'cudagraph' if cudagraph else 'eager'}, {'cold' if cold else 'warm'}"
+    print(
+        f"\n=== moe_ffn Trellis M=1 ({mode}, LLC={llc_bytes // _MIB} MiB, "
+        f"target_pool={target_pool_bytes // _MIB} MiB, {torch.cuda.get_device_name(device)}) ==="
+    )
+    print(
+        f"{'Workload':44s} {'Sets':>4s} {'Bytes/call':>10s} "
+        f"{'us':>8s} {'GB/s':>8s}  {'Launched kernels'}"
+    )
+
+    for idx, case in enumerate(_MOE_TRELLIS_CASES):
+        has_shared = case.top_k == 9
+        routed_k = 8 if has_shared else case.top_k
+        avg_bpb = sum(case.routed_bpbs) / len(case.routed_bpbs)
+        est_call_bytes = int(
+            case.top_k
+            * (2 * case.inter_size * case.hidden_size + case.hidden_size * case.inter_size)
+            * (avg_bpb / case.block_size)
+        )
+        n_sets = (
+            max(16, (target_pool_bytes + est_call_bytes - 1) // max(1, est_call_bytes))
+            if cold
+            else 16
+        )
+        n_routed = max(routed_k, n_sets * routed_k)
+        n_shared = n_sets if has_shared else 1
+
+        w_up, up_r, up_s = _make_cold_trellis_3d(
+            n_routed,
+            n_shared,
+            2 * case.inter_size,
+            case.hidden_size,
+            routed_bpbs=case.routed_bpbs,
+            shared_bpb=case.shared_bpb,
+            block_size=case.block_size,
+            device=device,
+            seed=100 + idx,
+        )
+        w_dn, dn_r, dn_s = _make_cold_trellis_3d(
+            n_routed,
+            n_shared,
+            case.hidden_size,
+            case.inter_size,
+            routed_bpbs=case.routed_bpbs,
+            shared_bpb=case.shared_bpb,
+            block_size=case.block_size,
+            device=device,
+            seed=200 + idx,
+        )
+        x = torch.randn(1, case.hidden_size, device=device, dtype=torch.bfloat16) * 0.25
+        prep = prepare_input(x, w_up)
+        out = torch.empty_like(x)
+        wts = torch.full((1, case.top_k), 1.0 / case.top_k, device=device, dtype=torch.bfloat16)
+        id_sets = [
+            torch.tensor(
+                [
+                    [((s if cold else 0) * routed_k + j) % n_routed for j in range(routed_k)]
+                    + ([n_routed + (s if cold else 0)] if has_shared else [])
+                ],
+                device=device,
+                dtype=torch.int32,
+            )
+            for s in range(n_sets)
+        ]
+        fns: list[Callable[[], object]] = [
+            (
+                lambda x=x, w_up=w_up, w_dn=w_dn, ids=ids, wts=wts, out=out, prep=prep: moe_ffn(
+                    x, w_up, w_dn, ids, wts, out=out, prepared_input=prep
+                )
+            )
+            for ids in id_sets
+        ]
+        total_bytes = routed_k * (up_r + dn_r) + ((up_s + dn_s) if has_shared else 0)
+
+        with torch.inference_mode():
+            fns[0]()
+            torch.cuda.synchronize()
+            with _capture_triton_launches() as launched:
+                fns[0]()
+                torch.cuda.synchronize()
+            _stabilize_gpu_clocks(device)
+            us = _bench_pool_us(fns, warmup=4, iters=iters, cudagraph=cudagraph)
+
+        bw_gbs = total_bytes / (us * 1e-6) / 1e9
+        kernel_summary = f"{len(launched)}x [{', '.join(launched)}]"
+        print(
+            f"{case.label:44s} {n_sets:4d} {total_bytes / _MIB:8.2f}MB "
+            f"{us:8.2f} {bw_gbs:8.1f}  {kernel_summary}"
+        )
+        del w_up, w_dn, fns, id_sets
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--op",
-        choices=("all", "moe_router"),
+        choices=("all", "moe_router", "moe_trellis"),
         default="all",
         help="operator subset to benchmark",
     )
@@ -333,6 +548,14 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.op in ("all", "moe_router"):
         _bench_moe_router(
+            device,
+            cudagraph=args.cudagraph,
+            cold=not args.warm,
+            cache_mult=args.cache_mult,
+            iters=args.iters,
+        )
+    if args.op in ("all", "moe_trellis"):
+        _bench_moe_trellis(
             device,
             cudagraph=args.cudagraph,
             cold=not args.warm,

@@ -15,6 +15,7 @@ from triton.backends.compiler import GPUTarget
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
+from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_options
 from piper_kernels._triton.primitives import (
     TRITON_FLOAT_POINTER_TYPES,
     TritonCompileFn,
@@ -22,8 +23,11 @@ from piper_kernels._triton.primitives import (
 )
 from piper_kernels._triton.runtime import device_context
 from piper_kernels.weights.trellis._amd.gemv_int8 import (
+    gluon_decode_row_groups,
     gluon_int8_dot4_gemv_accumulate_k_blocks,
+    gluon_step_bits_v2_2,
 )
+from piper_kernels.weights.trellis._amd.isa import gluon_dot4_i32_i8
 
 from .._gluon_common import (
     _gluon_resolve_slot,
@@ -33,7 +37,12 @@ from .._gluon_common import (
     opt_ptr,
 )
 from .._routing_triton import ChunkRouting, moe_2d_tile_grid
-from .policy import Rdna4MoeInt8GemvSchedule
+from .policy import (
+    FUSED_DOWN_COOP_WARPS_K,
+    Rdna4MoeInt8GemvSchedule,
+    resolve_trellis_down_fused_coop_grid_n,
+    use_trellis_down_fused_coop,
+)
 
 
 @gluon.jit
@@ -438,6 +447,430 @@ def trellis_moe_int8_dot4_down_fused_kernel(
         gl.store(out_ptr, tot0.to(output_ptr.dtype.element_ty))
 
 
+@gluon.jit
+def _coop_basis():
+    """Return shared ``(4, 32)`` lane coordinates and zero tensors for 4-warp cooperative decode."""
+    acc_layout: gl.constexpr = gl.BlockedLayout([1, 1], [1, 32], [4, 1], [1, 0])
+    t_layout: gl.constexpr = gl.SliceLayout(0, acc_layout)
+    z_i32 = gl.zeros((4, 32), dtype=gl.int32, layout=acc_layout)
+    z_i64 = gl.zeros((4, 32), dtype=gl.int64, layout=acc_layout)
+    z_u8 = gl.zeros((4, 32), dtype=gl.uint8, layout=acc_layout)
+    t_1d = gl.arange(0, 32, layout=t_layout)
+    return t_1d, t_1d[None, :] + z_i32, z_i32, z_i64, z_u8
+
+
+@gluon.jit
+def _load_xq_blk(xq_u64, p_base, blk_idx: gl.constexpr, t_1d, is_scalar_p: gl.constexpr):
+    """Load one ``bs=256`` INT8 activation block (32 x uint64) for scalar or per-warp ``p_base``."""
+    off = p_base + blk_idx * 32
+    if is_scalar_p:
+        return gl.load(xq_u64 + off + t_1d)[None, :]
+    return gl.load(xq_u64 + off + t_1d[None, :])
+
+
+@gluon.jit
+def _load_expert_meta_2d(
+    topk_ids_ptr,
+    expert_to_slot_ptr,
+    x_scale_ptr,
+    topk_weights_ptr,
+    slot_offsets_ptr,
+    row_offsets_ptr,
+    p_idx,
+    k_in,
+    num_experts,
+    num_slots,
+    roff_slot_stride,
+    bscale_slot_stride,
+    rscale_slot_stride,
+    has_slot_map: gl.constexpr,
+):
+    """Resolve per-warp routed expert slot, scale, and base bitstream metadata."""
+    raw_id = gl.load(topk_ids_ptr + p_idx).to(gl.int64)
+    id_ok = (raw_id >= 0) & (raw_id < num_experts)
+    if has_slot_map:
+        mapped = gl.load(expert_to_slot_ptr + gl.where(id_ok, raw_id, 0)).to(gl.int64)
+        slot = gl.where(id_ok & (mapped >= 0) & (mapped < num_slots), mapped, -1)
+    else:
+        slot = gl.where(id_ok & (raw_id < num_slots), raw_id, -1)
+    hit = k_in & (slot >= 0)
+    safe_slot = gl.where(hit, slot, 0)
+    ir_scale = gl.load(x_scale_ptr + p_idx).to(gl.float32) * gl.load(topk_weights_ptr + p_idx).to(
+        gl.float32
+    )
+    sob = safe_slot * roff_slot_stride
+    raw_sb = gl.load(slot_offsets_ptr + safe_slot).to(gl.int64)
+    boff = gl.load(row_offsets_ptr + sob).to(gl.int64)
+    vbase = hit & (raw_sb >= 0) & ((raw_sb & 3) == 0)
+    sbase = gl.where(vbase, raw_sb, 0)
+    return (
+        hit,
+        ir_scale,
+        sob,
+        boff,
+        vbase,
+        sbase,
+        safe_slot * bscale_slot_stride,
+        safe_slot * rscale_slot_stride,
+    )
+
+
+@gluon.jit
+def _prep_b64_row_2d(off_lo, off_hi, boff, sbase, valid_in, bpr: gl.constexpr, t_2d, z_i32, z_i64):
+    """Compute clamped 2-D ``(warps_k, 32)`` unified ``b64`` metadata for one output row."""
+    rel = off_lo - boff
+    wb = (off_hi - off_lo).to(gl.int32)
+    ne = valid_in & (rel >= 0) & (wb > 0)
+    rw = gl.where(ne, (sbase + gl.maximum(rel, 0) * bpr) >> 2, 0)[:, None] + z_i64
+    wpb = gl.where(ne, (wb >> 2).to(gl.int32), 0)[:, None] + z_i32
+    sb = (gl.minimum(gl.maximum(wb, 0) * 8, 128 * 12) // 128)[:, None] + z_i32
+    loff = gl.minimum(t_2d << 1, (gl.maximum(wpb - 1, 0) >> 1) << 1)
+    return ne, rw, wpb, sb, loff
+
+
+@gluon.jit
+def _decode_b64_1blk_dot4(
+    w01, sc, x64, le_a, lo_a, odd_a, r0_a, d1_a, le_b, lo_b, odd_b, r0_b, d1_b, acc
+):
+    """Decode one ``bs=256`` unified ``b64`` block and accumulate both ``v_dot4_i32_i8`` halves."""
+    pa, pb = gluon_decode_row_groups(
+        w01.to(gl.uint32), (w01 >> 32).to(gl.uint32), sc,
+        le_a, lo_a, odd_a, r0_a, d1_a, d1_a, d1_a,
+        le_b, lo_b, odd_b, r0_b, d1_b, True, False, False,
+    )  # fmt: skip
+    acc = gluon_dot4_i32_i8(pa, x64.to(gl.uint32), acc)
+    return gluon_dot4_i32_i8(pb, (x64 >> 32).to(gl.uint32), acc)
+
+
+@gluon.jit
+def _decode_blocks_1or2(
+    w0, w1, sc0, sc1, x0, x1, sb, wpb, ne, ir_rs, t_2d, z_i32, bpr: gl.constexpr
+):
+    """Decode 1 or 2 prefetched ``bs=256`` blocks and apply combined ``ir_scale * row_scale``."""
+    le_a, lo_a, odd_a, r0_a, d1_a = gluon_step_bits_v2_2(t_2d * 4, sb, wpb, 256, True, False)
+    le_b, lo_b, odd_b, r0_b, d1_b = gluon_step_bits_v2_2(t_2d * 4 + 2, sb, wpb, 256, True, False)
+    acc = _decode_b64_1blk_dot4(
+        w0, sc0, x0, le_a, lo_a, odd_a, r0_a, d1_a, le_b, lo_b, odd_b, r0_b, d1_b, z_i32
+    )
+    if bpr == 2:
+        acc = _decode_b64_1blk_dot4(
+            w1, sc1, x1, le_a, lo_a, odd_a, r0_a, d1_a, le_b, lo_b, odd_b, r0_b, d1_b, acc
+        )
+    return acc.to(gl.float32) * gl.where(ne, ir_rs, 0.0)[:, None]
+
+
+@gluon.jit
+def _decode_row_bpr(
+    bs_u32_ptr, block_scales_ptr, row_scale_ptr, row_offsets_ptr, xq_u64, p_base,
+    sob, boff, sbase, vbase, n_row, out_features, blk_slot, rs_slot, ir_scale,
+    bpr: gl.constexpr, is_scalar_p: gl.constexpr,
+):  # fmt: skip
+    """Decode one output row across ``bpr in (1, 2, 3)`` ``bs=256`` blocks."""
+    t_1d, t_2d, z_i32, z_i64, z_u8 = _coop_basis()
+    n_ok = n_row < out_features
+    n_64 = gl.minimum(n_row, out_features - 1).to(gl.int64)
+    off_lo = gl.load(row_offsets_ptr + sob + n_64).to(gl.int64)
+    off_hi = gl.load(row_offsets_ptr + sob + n_64 + 1).to(gl.int64)
+    ne, rw, wpb, sb, loff = _prep_b64_row_2d(
+        off_lo, off_hi, boff, sbase, vbase & n_ok, bpr, t_2d, z_i32, z_i64
+    )
+    wpb64 = wpb.to(gl.int64)
+    blk = blk_slot + n_64 * bpr
+    w0 = gl.load(
+        (bs_u32_ptr + rw + loff).to(gl.pointer_type(gl.uint64)), eviction_policy="evict_first"
+    )
+    w1 = (
+        gl.load(
+            (bs_u32_ptr + rw + wpb64 + loff).to(gl.pointer_type(gl.uint64)),
+            eviction_policy="evict_first",
+        )
+        if bpr >= 2
+        else w0
+    )
+    sc0 = gl.load(block_scales_ptr + blk)[:, None] + z_u8
+    sc1 = gl.load(block_scales_ptr + blk + 1)[:, None] + z_u8 if bpr >= 2 else sc0
+    rs = gl.load(row_scale_ptr + rs_slot + n_64).to(gl.float32)
+    x0 = _load_xq_blk(xq_u64, p_base, 0, t_1d, is_scalar_p)
+    if bpr <= 2:
+        x1 = _load_xq_blk(xq_u64, p_base, 1, t_1d, is_scalar_p) if bpr == 2 else x0
+        return _decode_blocks_1or2(
+            w0, w1, sc0, sc1, x0, x1, sb, wpb, ne, ir_scale * rs, t_2d, z_i32, bpr
+        )
+
+    # bpr == 3: 1-block-ahead unrolled pipeline avoids holding all 3 bitstreams live at once.
+    le_a, lo_a, odd_a, r0_a, d1_a = gluon_step_bits_v2_2(t_2d * 4, sb, wpb, 256, True, False)
+    le_b, lo_b, odd_b, r0_b, d1_b = gluon_step_bits_v2_2(t_2d * 4 + 2, sb, wpb, 256, True, False)
+    acc = _decode_b64_1blk_dot4(
+        w0, sc0, x0, le_a, lo_a, odd_a, r0_a, d1_a, le_b, lo_b, odd_b, r0_b, d1_b, z_i32
+    )
+    w2 = gl.load(
+        (bs_u32_ptr + rw + 2 * wpb64 + loff).to(gl.pointer_type(gl.uint64)),
+        eviction_policy="evict_first",
+    )
+    sc2 = gl.load(block_scales_ptr + blk + 2)[:, None] + z_u8
+    x1 = _load_xq_blk(xq_u64, p_base, 1, t_1d, is_scalar_p)
+    acc = _decode_b64_1blk_dot4(
+        w1, sc1, x1, le_a, lo_a, odd_a, r0_a, d1_a, le_b, lo_b, odd_b, r0_b, d1_b, acc
+    )
+    x2 = _load_xq_blk(xq_u64, p_base, 2, t_1d, is_scalar_p)
+    acc = _decode_b64_1blk_dot4(
+        w2, sc2, x2, le_a, lo_a, odd_a, r0_a, d1_a, le_b, lo_b, odd_b, r0_b, d1_b, acc
+    )
+    return acc.to(gl.float32) * gl.where(ne, ir_scale * rs, 0.0)[:, None]
+
+
+@gluon.jit
+def _decode_pair_bpr(
+    bs_u32_ptr, block_scales_ptr, row_scale_ptr, row_offsets_ptr, xq_u64, p_base,
+    x0, x1, sob, boff, sbase, vbase, na, out_features, blk_slot, rs_slot, ir_scale,
+    bpr: gl.constexpr,
+):  # fmt: skip
+    """Decode row pair ``(na, na + 1)``, issuing bitstream loads together for ``bpr <= 2``."""
+    if bpr <= 2:
+        _, t_2d, z_i32, z_i64, z_u8 = _coop_basis()
+        na_ok = na < out_features
+        nb_ok = (na + 1) < out_features
+        na_64 = gl.minimum(na, out_features - 1).to(gl.int64)
+        nb_64 = gl.minimum(na + 1, out_features - 1).to(gl.int64)
+        off_a = gl.load(row_offsets_ptr + sob + na_64).to(gl.int64)
+        off_b = gl.load(row_offsets_ptr + sob + na_64 + 1).to(gl.int64)
+        off_c = gl.load(row_offsets_ptr + sob + nb_64 + 1).to(gl.int64)
+        off_bs = gl.where(nb_ok, off_b, off_a)
+        ne_a, rw_a, wpb_a, sb_a, loff_a = _prep_b64_row_2d(
+            off_a, off_b, boff, sbase, vbase & na_ok, bpr, t_2d, z_i32, z_i64
+        )
+        ne_b, rw_b, wpb_b, sb_b, loff_b = _prep_b64_row_2d(
+            off_bs, off_c, boff, sbase, vbase & nb_ok, bpr, t_2d, z_i32, z_i64
+        )
+        wa0 = gl.load(
+            (bs_u32_ptr + rw_a + loff_a).to(gl.pointer_type(gl.uint64)),
+            eviction_policy="evict_first",
+        )
+        wa1 = (
+            gl.load(
+                (bs_u32_ptr + rw_a + wpb_a.to(gl.int64) + loff_a).to(gl.pointer_type(gl.uint64)),
+                eviction_policy="evict_first",
+            )
+            if bpr == 2
+            else wa0
+        )
+        wb0 = gl.load(
+            (bs_u32_ptr + rw_b + loff_b).to(gl.pointer_type(gl.uint64)),
+            eviction_policy="evict_first",
+        )
+        wb1 = (
+            gl.load(
+                (bs_u32_ptr + rw_b + wpb_b.to(gl.int64) + loff_b).to(gl.pointer_type(gl.uint64)),
+                eviction_policy="evict_first",
+            )
+            if bpr == 2
+            else wb0
+        )
+        blka = blk_slot + na_64 * bpr
+        blkb = blk_slot + nb_64 * bpr
+        sca0 = gl.load(block_scales_ptr + blka)[:, None] + z_u8
+        sca1 = gl.load(block_scales_ptr + blka + 1)[:, None] + z_u8 if bpr == 2 else sca0
+        scb0 = gl.load(block_scales_ptr + blkb)[:, None] + z_u8
+        scb1 = gl.load(block_scales_ptr + blkb + 1)[:, None] + z_u8 if bpr == 2 else scb0
+        rsa = gl.load(row_scale_ptr + rs_slot + na_64).to(gl.float32)
+        rsb = gl.load(row_scale_ptr + rs_slot + nb_64).to(gl.float32)
+        ca = _decode_blocks_1or2(
+            wa0, wa1, sca0, sca1, x0, x1, sb_a, wpb_a, ne_a, ir_scale * rsa, t_2d, z_i32, bpr
+        )
+        cb = _decode_blocks_1or2(
+            wb0, wb1, scb0, scb1, x0, x1, sb_b, wpb_b, ne_b, ir_scale * rsb, t_2d, z_i32, bpr
+        )
+        return ca, cb
+
+    ca = _decode_row_bpr(
+        bs_u32_ptr, block_scales_ptr, row_scale_ptr, row_offsets_ptr, xq_u64, p_base,
+        sob, boff, sbase, vbase, na, out_features, blk_slot, rs_slot, ir_scale, bpr, False,
+    )  # fmt: skip
+    cb = _decode_row_bpr(
+        bs_u32_ptr, block_scales_ptr, row_scale_ptr, row_offsets_ptr, xq_u64, p_base,
+        sob, boff, sbase, vbase, na + 1, out_features, blk_slot, rs_slot, ir_scale, bpr, False,
+    )  # fmt: skip
+    return ca, cb
+
+
+@gluon.jit
+def _epilogue_1bar_4rows(
+    tot0, tot1, tot2, tot3, whit, output_ptr, row_idx, out_row_stride,
+    n0, out_features, w_ids, w_2d, accumulate: gl.constexpr,
+):  # fmt: skip
+    """Reduce 4 output rows across 4 warps in 1 barrier; warp ``r`` owns and stores row ``n0+r``."""
+    acc_layout: gl.constexpr = gl.BlockedLayout([1, 1], [1, 32], [4, 1], [1, 0])
+    t_layout: gl.constexpr = gl.SliceLayout(0, acc_layout)
+    t_1d, t_2d, _, _, _ = _coop_basis()
+    smem_1d: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, [0])
+    buf = gl.allocate_shared_memory(gl.float32, [32], smem_1d)
+    buf.slice(0, 4, dim=0).store(gl.sum(tot0, axis=1))
+    buf.slice(4, 4, dim=0).store(gl.sum(tot1, axis=1))
+    buf.slice(8, 4, dim=0).store(gl.sum(tot2, axis=1))
+    buf.slice(12, 4, dim=0).store(gl.sum(tot3, axis=1))
+    if accumulate:
+        buf.slice(16, 4, dim=0).store(whit.to(gl.float32))
+    gl.barrier()
+
+    vals_1d = buf.load(t_layout)
+    row_lo = w_2d * 4
+    row_val = gl.where((t_2d >= row_lo) & (t_2d < row_lo + 4), vals_1d[None, :], 0.0)
+    tot_w = gl.sum(row_val, axis=1)
+
+    n_w = n0 + w_ids
+    n_ok = n_w < out_features
+    n_safe = gl.minimum(n_w, out_features - 1).to(gl.int64)
+    out_p = output_ptr + row_idx * out_row_stride.to(gl.int64) + n_safe
+    if accumulate:
+        had_hit = gl.max(gl.where((t_1d >= 16) & (t_1d < 20), vals_1d, 0.0), axis=0)
+        if had_hit != 0.0:
+            existing = gl.load(out_p, mask=n_ok, other=0.0).to(gl.float32)
+            gl.store(out_p, (existing + tot_w).to(output_ptr.dtype.element_ty), mask=n_ok)
+    else:
+        gl.store(out_p, tot_w.to(output_ptr.dtype.element_ty), mask=n_ok)
+
+
+@gluon.jit(
+    do_not_specialize=[
+        "out_features",
+        "out_row_stride",
+        "bscale_slot_stride",
+        "rscale_slot_stride",
+        "roff_slot_stride",
+        "num_experts",
+        "num_slots",
+        "top_k",
+    ]
+)
+def trellis_moe_int8_dot4_down_fused_coop_kernel(
+    xq_u32_ptr,
+    x_scale_ptr,
+    bitstreams_ptr,
+    block_scales_ptr,
+    row_scale_ptr,
+    row_offsets_ptr,
+    slot_offsets_ptr,
+    topk_ids_ptr,
+    topk_weights_ptr,
+    expert_to_slot_ptr,
+    output_ptr,
+    out_features,
+    out_row_stride,
+    bscale_slot_stride,
+    rscale_slot_stride,
+    roff_slot_stride,
+    num_experts,
+    num_slots,
+    top_k,
+    has_slot_map: gl.constexpr,
+    accumulate: gl.constexpr,
+    bpr: gl.constexpr,
+):
+    """Cooperative 4-warp x 4-row RDNA4 ``bs=256`` Trellis ``down_proj`` + weighted reduce.
+
+    Four warps process 4 experts in parallel across 4 adjacent output rows (sharing ``x_q`` and
+    expert metadata, hitting full 32 waves/CU occupancy for ``bpr in (1, 2)``, and reducing once
+    per CTA in 1 barrier). Runtime remainder tails handle ``top_k % 4 == 1`` (1 row/warp) and
+    ``top_k % 4 == 2`` (2 experts at 2 rows/warp) without multiplying compiled variants.
+    """
+    n0 = gl.program_id(0) * 4
+    if n0 >= out_features:
+        return
+    row_idx = gl.program_id(1).to(gl.int64)
+    pair_base = row_idx * top_k.to(gl.int64)
+
+    acc_layout: gl.constexpr = gl.BlockedLayout([1, 1], [1, 32], [4, 1], [1, 0])
+    w_layout: gl.constexpr = gl.SliceLayout(1, acc_layout)
+    t_1d, _, z_i32, z_i64, _ = _coop_basis()
+    w_ids = gl.arange(0, 4, layout=w_layout)
+    w_2d = w_ids[:, None] + z_i32
+    bs_u32_ptr = bitstreams_ptr.to(gl.pointer_type(gl.uint32))
+    xq_u64 = xq_u32_ptr.to(gl.pointer_type(gl.uint64))
+    k_u64: gl.constexpr = bpr * 32
+
+    tot0 = gl.zeros((4, 32), dtype=gl.float32, layout=acc_layout)
+    tot1 = gl.zeros((4, 32), dtype=gl.float32, layout=acc_layout)
+    tot2 = gl.zeros((4, 32), dtype=gl.float32, layout=acc_layout)
+    tot3 = gl.zeros((4, 32), dtype=gl.float32, layout=acc_layout)
+    whit = gl.zeros((4,), dtype=gl.int32, layout=w_layout)
+
+    rem = top_k & 3
+    main_rounds = (top_k // 4) + gl.where(rem == 3, 1, 0)
+    for rd in tl.range(main_rounds):
+        k_idx = rd * 4 + w_ids
+        p_idx = pair_base + gl.minimum(k_idx, top_k - 1).to(gl.int64)
+        hit, ir_scale, sob, boff, vbase, sbase, blk_slot, rs_slot = _load_expert_meta_2d(
+            topk_ids_ptr, expert_to_slot_ptr, x_scale_ptr, topk_weights_ptr,
+            slot_offsets_ptr, row_offsets_ptr, p_idx, k_idx < top_k, num_experts, num_slots,
+            roff_slot_stride, bscale_slot_stride, rscale_slot_stride, has_slot_map,
+        )  # fmt: skip
+        whit = gl.where(hit, 1, whit)
+        p_base = p_idx[:, None] * k_u64
+        x0 = _load_xq_blk(xq_u64, p_base, 0, t_1d, False) if bpr <= 2 else z_i64
+        x1 = _load_xq_blk(xq_u64, p_base, 1, t_1d, False) if bpr == 2 else x0
+        c0, c1 = _decode_pair_bpr(
+            bs_u32_ptr, block_scales_ptr, row_scale_ptr, row_offsets_ptr, xq_u64, p_base,
+            x0, x1, sob, boff, sbase, vbase, n0, out_features, blk_slot, rs_slot, ir_scale, bpr,
+        )  # fmt: skip
+        c2, c3 = _decode_pair_bpr(
+            bs_u32_ptr, block_scales_ptr, row_scale_ptr, row_offsets_ptr, xq_u64, p_base,
+            x0, x1, sob, boff, sbase, vbase, n0 + 2, out_features, blk_slot, rs_slot, ir_scale, bpr,
+        )  # fmt: skip
+        tot0, tot1, tot2, tot3 = tot0 + c0, tot1 + c1, tot2 + c2, tot3 + c3
+
+    if rem == 1:
+        p_tail = pair_base + (top_k - 1).to(gl.int64)
+        t_slot = _gluon_resolve_slot(
+            topk_ids_ptr, expert_to_slot_ptr, p_tail, num_experts, num_slots, has_slot_map
+        )
+        if t_slot >= 0:
+            whit = whit | 1
+            ir_t = gl.load(x_scale_ptr + p_tail).to(gl.float32) * gl.load(
+                topk_weights_ptr + p_tail
+            ).to(gl.float32)
+            sob = t_slot * roff_slot_stride
+            raw_sb = gl.load(slot_offsets_ptr + t_slot).to(gl.int64)
+            boff = gl.load(row_offsets_ptr + sob).to(gl.int64)
+            vbase = (raw_sb >= 0) & ((raw_sb & 3) == 0)
+            sbase = gl.where(vbase, raw_sb, 0)
+            ct = _decode_row_bpr(
+                bs_u32_ptr, block_scales_ptr, row_scale_ptr, row_offsets_ptr, xq_u64,
+                p_tail * k_u64, sob, boff, sbase, vbase, n0 + w_ids, out_features,
+                t_slot * bscale_slot_stride, t_slot * rscale_slot_stride, ir_t, bpr, True,
+            )  # fmt: skip
+            tot0 = tot0 + gl.where(w_2d == 0, ct, 0.0)
+            tot1 = tot1 + gl.where(w_2d == 1, ct, 0.0)
+            tot2 = tot2 + gl.where(w_2d == 2, ct, 0.0)
+            tot3 = tot3 + gl.where(w_2d == 3, ct, 0.0)
+    elif rem == 2:
+        p_t = pair_base + ((top_k - 2) + (w_ids >> 1)).to(gl.int64)
+        hit, ir_t, sob, boff, vbase, sbase, blk_slot, rs_slot = _load_expert_meta_2d(
+            topk_ids_ptr, expert_to_slot_ptr, x_scale_ptr, topk_weights_ptr,
+            slot_offsets_ptr, row_offsets_ptr, p_t, w_ids >= 0, num_experts, num_slots,
+            roff_slot_stride, bscale_slot_stride, rscale_slot_stride, has_slot_map,
+        )  # fmt: skip
+        whit = gl.where(hit, 1, whit)
+        hi_pair = (w_ids & 1) != 0
+        p_base = p_t[:, None] * k_u64
+        x0_t = _load_xq_blk(xq_u64, p_base, 0, t_1d, False) if bpr <= 2 else z_i64
+        x1_t = _load_xq_blk(xq_u64, p_base, 1, t_1d, False) if bpr == 2 else x0_t
+        ca, cb = _decode_pair_bpr(
+            bs_u32_ptr, block_scales_ptr, row_scale_ptr, row_offsets_ptr, xq_u64, p_base,
+            x0_t, x1_t, sob, boff, sbase, vbase, gl.where(hi_pair, n0 + 2, n0), out_features,
+            blk_slot, rs_slot, ir_t, bpr,
+        )  # fmt: skip
+        hi_2d = hi_pair[:, None]
+        tot0 = tot0 + gl.where(hi_2d, 0.0, ca)
+        tot1 = tot1 + gl.where(hi_2d, 0.0, cb)
+        tot2 = tot2 + gl.where(hi_2d, ca, 0.0)
+        tot3 = tot3 + gl.where(hi_2d, cb, 0.0)
+
+    _epilogue_1bar_4rows(
+        tot0, tot1, tot2, tot3, whit, output_ptr, row_idx, out_row_stride,
+        n0, out_features, w_ids, w_2d, accumulate,
+    )  # fmt: skip
+
+
 def launch_trellis_int8_proj(
     x_q: torch.Tensor,
     x_scale: torch.Tensor,
@@ -549,6 +982,47 @@ def launch_trellis_int8_down_fused(
     x_align = 8 if block_size == 256 else 4
     if x_q.data_ptr() % x_align != 0:
         x_q = x_q.clone()
+    if (
+        schedule.num_warps == 1
+        and qdata.data_ptr() % 8 == 0
+        and qdata.numel() >= 8
+        and use_trellis_down_fused_coop(
+            top_k=routing.top_k,
+            block_size=block_size,
+            blocks_per_row=blocks_per_row,
+        )
+    ):
+        grid_n = resolve_trellis_down_fused_coop_grid_n(out_features)
+        grid = (grid_n, output.shape[0])
+        fence_opts = lds_only_fence_options(True)
+        with device_context(x_q.device):
+            trellis_moe_int8_dot4_down_fused_coop_kernel[grid](
+                x_q.view(torch.uint32),
+                x_scale.reshape(-1),
+                qdata,
+                block_scales,
+                row_scale,
+                row_offsets,
+                slot_offsets,
+                routing.topk_ids_flat,
+                topk_weights_flat,
+                routing.expert_to_slot,
+                output,
+                out_features,
+                output.stride(0),
+                bscale_slot_stride,
+                rscale_slot_stride,
+                roff_slot_stride,
+                routing.num_experts,
+                num_slots,
+                routing.top_k,
+                has_slot_map=routing.has_slot_map,
+                accumulate=accumulate,
+                bpr=blocks_per_row,
+                num_warps=FUSED_DOWN_COOP_WARPS_K,
+                **fence_opts,
+            )
+        return
     # Dodge gfx1201's dispatch stall cliff at grid_x in 2033..2048 wave32 CTAs;
     # extra CTAs immediately return on `n0 >= out_features`.
     grid_n = 2064 if (schedule.num_warps == 1 and 2033 <= out_features <= 2048) else out_features
@@ -659,11 +1133,43 @@ def compile_moe_int8_down_fused(
     )
 
 
+def compile_moe_int8_down_fused_coop(
+    target: GPUTarget,
+    *,
+    logical_dtype: torch.dtype,
+    has_slot_map: bool,
+    accumulate: bool,
+    bpr: int,
+    compile_fn: TritonCompileFn = default_triton_compile,
+) -> triton.compiler.CompiledKernel:
+    """Compile the cooperative 4-warp x 4-row RDNA4 Trellis ``down_proj`` + reduce kernel."""
+    out_ty = TRITON_FLOAT_POINTER_TYPES[logical_dtype]
+    return compile_gluon_kernel(
+        trellis_moe_int8_dot4_down_fused_coop_kernel,
+        target,
+        constexprs={
+            "has_slot_map": has_slot_map,
+            "accumulate": accumulate,
+            "bpr": bpr,
+        },
+        overrides={
+            "topk_weights_ptr": out_ty,
+            "expert_to_slot_ptr": opt_ptr(has_slot_map, "*i64"),
+            "output_ptr": out_ty,
+        },
+        options=lds_only_fence_options(True),
+        num_warps=FUSED_DOWN_COOP_WARPS_K,
+        compile_fn=compile_fn,
+    )
+
+
 __all__ = [
     "compile_moe_int8_down_fused",
+    "compile_moe_int8_down_fused_coop",
     "compile_moe_int8_gemv",
     "launch_trellis_int8_down_fused",
     "launch_trellis_int8_proj",
+    "trellis_moe_int8_dot4_down_fused_coop_kernel",
     "trellis_moe_int8_dot4_down_fused_kernel",
     "trellis_moe_int8_dot4_gemv_kernel",
 ]
