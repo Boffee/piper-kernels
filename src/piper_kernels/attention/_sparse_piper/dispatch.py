@@ -25,7 +25,7 @@ from ._contracts import (
     _SparsePiperRatioProfile,
     routing_mode_from_name,
     validate_block_lengths,
-    validate_force_tiles,
+    validate_force_blocks,
     validate_routing_mode,
     validate_sparse_query_blocks,
 )
@@ -74,7 +74,7 @@ class SparsePiperAttention(torch.nn.Module):
         ``sparse_key_blocks`` must be an integer in [1, 65536]. Budgets use the
         same rounding as attention, retain at least one block per head, and
         exclude the always-dense key suffix. Each forced count must fit the
-        smallest returned budget as well as the caller's ID capacity.
+        smallest returned budget as well as the caller's index capacity.
 
         Call this host-only configuration query outside compiled forward calls,
         using the current module and a concrete sparse prefix size. It allocates
@@ -92,14 +92,17 @@ class SparsePiperAttention(torch.nn.Module):
         sparse_query_blocks: int | None = None,
         scale: float | None = None,
         block_lengths: torch.Tensor | None = None,
-        force_tile_ids: torch.Tensor | None = None,
-        force_tile_counts: torch.Tensor | None = None,
+        force_block_indices: torch.Tensor | None = None,
+        force_block_counts: torch.Tensor | None = None,
         sinks: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Route leading query blocks over a sparse K64 prefix and dense suffix.
 
         Without ``block_lengths``, Q/K/V use compact FP16, BF16, or FP32
-        ``[batch, sequence, heads, head_dim]`` storage. Supplying one valid-prefix
+        ``[batch, heads, sequence, head_dim]`` storage (matching
+        :func:`piper_attention` and PyTorch SDPA; output preserves ``query``'s
+        stride order so ``[batch, sequence, heads, head_dim].transpose(1, 2)``
+        inputs write zero-copy sequence-major outputs). Supplying one valid-prefix
         length per physical K64 block selects internally padded storage and
         returns that same physical layout; padded query outputs are unspecified.
         ``sparse_query_blocks`` optionally limits routing to the leading query
@@ -108,17 +111,18 @@ class SparsePiperAttention(torch.nn.Module):
         routes belong to query heads; K/V preparation and storage remain shared.
 
         Experimental fixed-budget forced routing takes contiguous device INT32
-        ``force_tile_ids[query_blocks, capacity]`` and ``force_tile_counts[query_blocks]``.
-        Each row's active prefix is shared across batches and heads. Counts must
-        lie in [0, capacity]; active IDs must be unique and in [0, sparse_key_blocks).
-        The active count must fit every head's budget from ``resolve_head_keep_blocks``.
-        These value requirements are caller preconditions, not runtime tensor-content checks.
-        Forced tiles consume the existing budget; the remainder is selected by
-        score. ID/count contents may change at fixed shapes without recompiling.
-        Compatible projection/output fusions preserve these runtime inputs,
-        including chunked query execution and the independent coarse residual.
-        Optional ``sinks`` (strided 1-D FP16/BF16/FP32 ``[heads]``) folds
-        natural-log attention sinks into the final FP32 epilogue before any
+        ``force_block_indices[query_blocks, capacity]`` and
+        ``force_block_counts[query_blocks]``. Each row's active prefix is shared
+        across batches and heads. Counts must lie in [0, capacity]; active block
+        indices must be unique and in [0, sparse_key_blocks). The active count
+        must fit every head's budget from ``resolve_head_keep_blocks``. These
+        value requirements are caller preconditions, not runtime tensor-content
+        checks. Forced blocks consume the existing budget; the remainder is
+        selected by score. Index/count contents may change at fixed shapes without
+        recompiling. Compatible projection/output fusions preserve these runtime
+        inputs, including chunked query execution and the independent coarse
+        residual. Optional ``sinks`` (strided 1-D FP16/BF16/FP32 ``[heads]``)
+        folds natural-log attention sinks into the final FP32 epilogue before any
         optional coarse residual.
         """
         converted_scale = _validate_inputs(
@@ -132,10 +136,10 @@ class SparsePiperAttention(torch.nn.Module):
             block_lengths=block_lengths,
             sinks=sinks,
         )
-        validate_force_tiles(
-            force_tile_ids,
-            force_tile_counts,
-            query_blocks=(query.shape[1] + _BLOCK_ROWS - 1) // _BLOCK_ROWS,
+        validate_force_blocks(
+            force_block_indices,
+            force_block_counts,
+            query_blocks=(query.shape[2] + _BLOCK_ROWS - 1) // _BLOCK_ROWS,
             device=query.device,
         )
         return _sparse_piper_attention_op(
@@ -148,8 +152,8 @@ class SparsePiperAttention(torch.nn.Module):
             self._routing_mode,
             block_lengths,
             sparse_query_blocks,
-            force_tile_ids,
-            force_tile_counts,
+            force_block_indices,
+            force_block_counts,
             False,
             sinks,
         )
@@ -192,14 +196,15 @@ def _validate_inputs(
 ) -> float:
     tensors = (query, key, value)
     if any(tensor.ndim != 4 for tensor in tensors):
-        raise ValueError("sparse Piper Q/K/V must use [batch,sequence,heads,features]")
+        raise ValueError("sparse Piper Q/K/V must use [batch,heads,sequence,features]")
     if (
-        query.shape[:2] != key.shape[:2]
+        query.shape[0] != key.shape[0]
+        or query.shape[2] != key.shape[2]
         or query.shape[3] != key.shape[3]
         or key.shape != value.shape
-        or query.shape[2] < 1
-        or key.shape[2] < 1
-        or query.shape[2] % key.shape[2]
+        or query.shape[1] < 1
+        or key.shape[1] < 1
+        or query.shape[1] % key.shape[1]
     ):
         raise ValueError(
             "sparse Piper requires matching batch/sequence/features "
@@ -216,7 +221,7 @@ def _validate_inputs(
     if torch.is_grad_enabled() and any(tensor.requires_grad for tensor in tensors):
         raise RuntimeError("sparse Piper is inference-only and does not support autograd")
 
-    _batch, sequence, heads, head_dim = query.shape
+    _batch, heads, sequence, head_dim = query.shape
     if head_dim not in SUPPORTED_HEAD_DIMS:
         raise ValueError("sparse Piper requires head_dim=64 or 128")
     if sequence < 64:
@@ -265,8 +270,8 @@ def _run_sparse_piper_attention(  # noqa: PLR0913
     scale: float,
     routing_mode: int,
     block_lengths: torch.Tensor | None,
-    force_tile_ids: torch.Tensor | None = None,
-    force_tile_counts: torch.Tensor | None = None,
+    force_block_indices: torch.Tensor | None = None,
+    force_block_counts: torch.Tensor | None = None,
     sinks: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Execute validated sparse routing outside Dynamo tracing."""
@@ -277,39 +282,36 @@ def _run_sparse_piper_attention(  # noqa: PLR0913
             f"got {query.device}"
         )
     sparse_key_rows = sparse_key_blocks * _BLOCK_ROWS
-    query_head_major = query.transpose(1, 2)
-    key_head_major = key.transpose(1, 2)
-    sparse_key = key_head_major[:, :, :sparse_key_rows]
-    force_tile_mask = None
-    if force_tile_ids is not None and not layout.keeps_all_blocks(sparse_key_blocks):
-        assert force_tile_counts is not None
-        force_tile_mask = _backend.build_force_tile_bitmask(
-            force_tile_ids, force_tile_counts, sparse_key_blocks
+    sparse_key = key[:, :, :sparse_key_rows]
+    force_block_mask = None
+    if force_block_indices is not None and not layout.keeps_all_blocks(sparse_key_blocks):
+        assert force_block_counts is not None
+        force_block_mask = _backend.build_force_block_bitmask(
+            force_block_indices, force_block_counts, sparse_key_blocks
         )
     # Take min/max routing summaries from the Q/K quantization pass
     # unless this call keeps every block, which needs no summaries at all.
     fuse_summaries = not layout.keeps_all_blocks(
         sparse_key_blocks
-    ) and _backend.use_fused_operand_preparation(query_head_major, key_head_major, routing_mode)
+    ) and _backend.use_fused_operand_preparation(query, key, routing_mode)
     if not fuse_summaries:
         routes = packed_routes_from_sequences(
-            query_head_major,
+            query,
             sparse_key,
             layout,
             routing_mode,
             block_lengths,
             skip_dense_routing=backend.skip_dense_routing,
-            force_tile_mask=force_tile_mask,
+            force_block_mask=force_block_mask,
             validate=False,
         )
-        value_head_major = value.transpose(1, 2)
-        output = torch.empty_like(query, memory_format=torch.contiguous_format)
+        output = torch.empty_like(query)
         prepared = backend.prepare(
-            query_head_major,
+            query,
             scale,
             sparse_key_blocks=sparse_key_blocks,
-            combined_key=key_head_major,
-            combined_value=value_head_major,
+            combined_key=key,
+            combined_value=value,
             block_lengths=block_lengths,
             sparse_query_blocks=sparse_query_blocks,
         ).with_routes(
@@ -320,11 +322,11 @@ def _run_sparse_piper_attention(  # noqa: PLR0913
         )
     else:
         operands = backend.prepare(
-            query_head_major,
+            query,
             scale,
             sparse_key_blocks=sparse_key_blocks,
-            combined_key=key_head_major,
-            combined_value=value.transpose(1, 2),
+            combined_key=key,
+            combined_value=value,
             block_lengths=block_lengths,
             sparse_query_blocks=sparse_query_blocks,
             emit_summaries=True,
@@ -339,7 +341,7 @@ def _run_sparse_piper_attention(  # noqa: PLR0913
             layout,
             routing_mode,
             skip_dense_routing=backend.skip_dense_routing,
-            force_tile_mask=force_tile_mask,
+            force_block_mask=force_block_mask,
             validate=False,
         )
         prepared = operands.with_routes(
@@ -351,8 +353,8 @@ def _run_sparse_piper_attention(  # noqa: PLR0913
         # Release the routing summaries, then allocate the output, so neither
         # coexists with the other or with routing's scratch storage.
         del operands
-        output = torch.empty_like(query, memory_format=torch.contiguous_format)
-    prepared.launch(prepared.query, output.transpose(1, 2), sinks=sinks)
+        output = torch.empty_like(query)
+    prepared.launch(prepared.query, output, sinks=sinks)
     return output
 
 
@@ -371,8 +373,8 @@ def _sparse_piper_attention_op(  # noqa: PLR0913, PLR0917
     routing_mode: int,
     block_lengths: torch.Tensor | None = None,
     sparse_query_blocks: int | None = None,
-    force_tile_ids: torch.Tensor | None = None,
-    force_tile_counts: torch.Tensor | None = None,
+    force_block_indices: torch.Tensor | None = None,
+    force_block_counts: torch.Tensor | None = None,
     coarse_only: bool = False,
     sinks: torch.Tensor | None = None,
 ) -> torch.Tensor:
@@ -402,8 +404,8 @@ def _sparse_piper_attention_op(  # noqa: PLR0913, PLR0917
         scale=scale,
         routing_mode=routing_mode,
         block_lengths=block_lengths,
-        force_tile_ids=force_tile_ids,
-        force_tile_counts=force_tile_counts,
+        force_block_indices=force_block_indices,
+        force_block_counts=force_block_counts,
         sinks=sinks,
     )
 
@@ -419,14 +421,14 @@ def _sparse_piper_attention_op_fake(
     routing_mode: int,
     block_lengths: torch.Tensor | None = None,
     _sparse_query_blocks: int | None = None,
-    _force_tile_ids: torch.Tensor | None = None,
-    _force_tile_counts: torch.Tensor | None = None,
+    _force_block_indices: torch.Tensor | None = None,
+    _force_block_counts: torch.Tensor | None = None,
     coarse_only: bool = False,
     _sinks: torch.Tensor | None = None,
 ) -> torch.Tensor:
     validate_routing_mode(routing_mode)
     if coarse_only:
-        batch, seq_len, heads, head_dim = query.shape
+        batch, heads, seq_len, head_dim = query.shape
         query_blocks = (
             block_lengths.numel()
             if block_lengths is not None
@@ -442,4 +444,4 @@ def _sparse_piper_attention_op_fake(
             "Sparse Piper Attention requires a supported NVIDIA SM80+ or AMD RDNA4 GPU, "
             f"got {query.device}"
         )
-    return torch.empty_like(query, memory_format=torch.contiguous_format)
+    return torch.empty_like(query)

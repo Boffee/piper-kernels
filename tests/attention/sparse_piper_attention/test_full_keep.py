@@ -116,7 +116,7 @@ def test_full_keep_preserves_coarse_scores_and_output(head_dim):
 @pytest.mark.parametrize("head_dim", [64, 128])
 def test_full_keep_preserves_coarse_residual_without_selection(head_dim):
     torch.manual_seed(702)
-    shape = (1, 192, 2, head_dim)
+    shape = (1, 2, 192, head_dim)
     query, key, value, coarse_gate = [torch.randn(shape, dtype=torch.bfloat16) for _ in range(4)]
     with _ForbidRoutingOps(_SELECTION_OPS):
         coarse = sparse_piper_coarse_residual(
@@ -149,10 +149,10 @@ def test_full_keep_keeps_input_validation():
     layout = _resolve_route_layout(_normalize_head_keep_ratios([1.0] * 3), 1, query.device)
     with pytest.raises(ValueError, match="batch/head/feature"):
         _routing.packed_routes_from_sequences(query, query[:, :2], layout, _MEAN_ROUTING)
-    public_query = torch.randn(1, 64, 3, 128)
+    public_query = torch.randn(1, 3, 64, 128)
     attention = SparsePiperAttention((1.0, 1.0, 1.0))
     with pytest.raises(ValueError, match="matching batch/sequence/features"):
-        attention(public_query, public_query[:, :, :2], public_query[:, :, :2], sparse_key_blocks=1)
+        attention(public_query, public_query[:, :2], public_query[:, :2], sparse_key_blocks=1)
 
 
 @pytest.mark.gpu
@@ -168,7 +168,7 @@ def test_full_keep_attention_matches_score_selected_routes_and_skips_routing_ker
 
     torch.manual_seed(703)
     operands = [
-        torch.randn(1, sequence, 2, head_dim, device="cuda", dtype=torch.bfloat16) for _ in range(3)
+        torch.randn(1, 2, sequence, head_dim, device="cuda", dtype=torch.bfloat16) for _ in range(3)
     ]
     sparse_key_blocks = sequence // 64
     expected = SparsePiperAttention((1.0, 0.5), routing=routing)(
@@ -194,7 +194,7 @@ def test_full_keep_attention_matches_score_selected_routes_and_skips_routing_ker
         triton.knobs.runtime.launch_enter_hook.remove(_record_launch)
 
     assert launched
-    torch.testing.assert_close(actual[:, :, :1], expected[:, :, :1], atol=0, rtol=0)
+    torch.testing.assert_close(actual[:, :1], expected[:, :1], atol=0, rtol=0)
     assert all(
         "summary" not in name and "score" not in name and "radix" not in name for name in launched
     ), f"full keep launched routing kernels: {launched}"
@@ -208,7 +208,7 @@ def test_full_keep_attention_matches_score_selected_routes_and_skips_routing_ker
 @requires_native
 def test_full_keep_attention_replays_cleanly_under_cuda_graph():
     torch.manual_seed(704)
-    operands = [torch.randn(1, 193, 2, 128, device="cuda", dtype=torch.bfloat16) for _ in range(3)]
+    operands = [torch.randn(1, 2, 193, 128, device="cuda", dtype=torch.bfloat16) for _ in range(3)]
     attention = SparsePiperAttention((1.0, 1.0), routing="minmax")
     expected = attention(*operands, sparse_key_blocks=3).clone()
     graph = torch.cuda.CUDAGraph()

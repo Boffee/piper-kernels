@@ -140,9 +140,7 @@ def test_fused_preparation_matches_separate_passes(
         assert summary.shape == (2, 2, sparse_key_blocks, head_dim)
         # A prefix view of a full-sequence allocation would retain the wasted storage.
         assert summary.untyped_storage().nbytes() == summary.numel() * summary.element_size()
-    expected_v_mean = mean_pool_block_values(masked_value.transpose(1, 2), lengths).to(
-        torch.bfloat16
-    )
+    expected_v_mean = mean_pool_block_values(masked_value, lengths).to(torch.bfloat16)
     torch.testing.assert_close(fused.value_mean, expected_v_mean, atol=1e-2, rtol=2e-2)
 
 
@@ -155,8 +153,8 @@ def test_public_fused_preparation_runs_and_matches_graph(head_dim, padded):
     import triton  # noqa: PLC0415 - GPU-only launch hook keeps CPU collection Triton-free
 
     rows = 2048 if padded else 2051
-    query = torch.randn(1, rows, 4, head_dim, device="cuda", dtype=torch.bfloat16)
-    key = torch.randn(1, rows, 2, head_dim, device="cuda", dtype=torch.bfloat16) + 4
+    query = torch.randn(1, 4, rows, head_dim, device="cuda", dtype=torch.bfloat16)
+    key = torch.randn(1, 2, rows, head_dim, device="cuda", dtype=torch.bfloat16) + 4
     value = torch.randn_like(key)
     lengths = (
         torch.tensor([64, 17, 1, 64] * 8, device="cuda", dtype=torch.int32) if padded else None

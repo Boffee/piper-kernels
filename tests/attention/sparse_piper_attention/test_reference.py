@@ -24,7 +24,7 @@ def _inputs() -> tuple[
     PackedRoutes,
 ]:
     generator = torch.Generator().manual_seed(55)
-    shape = (1, 3 * 64, 2, 128)
+    shape = (1, 2, 3 * 64, 128)
     query = torch.randn(shape, dtype=torch.bfloat16, generator=generator)
     key = torch.randn(shape, dtype=torch.bfloat16, generator=generator)
     value = torch.randn(shape, dtype=torch.bfloat16, generator=generator)
@@ -33,10 +33,9 @@ def _inputs() -> tuple[
         2,
         torch.device("cpu"),
     )
-    query_sequence = query.transpose(1, 2)
-    sparse_key = key[:, :128].transpose(1, 2)
+    sparse_key = key[:, :, :128]
     routes = packed_routes_from_sequences(
-        query_sequence,
+        query,
         sparse_key,
         layout,
         _MINMAX_ROUTING,
@@ -70,7 +69,7 @@ def test_quantized_reference_stays_within_the_selected_exact_quality_gate() -> N
 
 def test_quantized_reference_restores_constant_value_exactly() -> None:
     query, key, value, routes = _inputs()
-    value_row = value[:, :1]
+    value_row = value[:, :, :1]
     value = value_row.expand_as(value).contiguous()
 
     actual = reference_sparse_piper_attention(
@@ -87,11 +86,11 @@ def test_quantized_reference_restores_constant_value_exactly() -> None:
 
 def test_quantized_reference_restores_large_constant_value() -> None:
     layout = _resolve_route_layout(_normalize_head_keep_ratios((1.0,)), 2, torch.device("cpu"))
-    query = torch.zeros((1, 128, 1, 64), dtype=torch.bfloat16)
+    query = torch.zeros((1, 1, 128, 64), dtype=torch.bfloat16)
     key = torch.zeros_like(query)
     routes = packed_routes_from_sequences(
-        query.transpose(1, 2),
-        key.transpose(1, 2),
+        query,
+        key,
         layout,
         _MINMAX_ROUTING,
     )

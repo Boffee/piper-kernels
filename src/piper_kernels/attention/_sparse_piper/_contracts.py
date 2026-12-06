@@ -132,38 +132,38 @@ def validate_sparse_query_blocks(
         raise ValueError(f"{context} sparse_query_blocks must fit the query block count")
 
 
-# Fixed-budget caller-forced tiles (metadata validation only; no host readbacks).
-def validate_force_tiles(
-    ids: torch.Tensor | None,
+# Fixed-budget caller-forced blocks (metadata validation only; no host readbacks).
+def validate_force_blocks(
+    indices: torch.Tensor | None,
     counts: torch.Tensor | None,
     *,
     query_blocks: int,
     device: torch.device,
 ) -> None:
-    """Check only storage metadata for one padded ID list per query block."""
-    if ids is None and counts is None:
+    """Check only storage metadata for one padded block-index list per query block."""
+    if indices is None and counts is None:
         return
-    if ids is None or counts is None:
-        raise ValueError("force_tile_ids and force_tile_counts must be supplied together")
-    if ids.ndim != 2 or ids.shape[0] != query_blocks or counts.shape != (query_blocks,):
+    if indices is None or counts is None:
+        raise ValueError("force_block_indices and force_block_counts must be supplied together")
+    if indices.ndim != 2 or indices.shape[0] != query_blocks or counts.shape != (query_blocks,):
         raise ValueError(
-            "forced tiles require IDs [query_blocks,capacity] and counts [query_blocks]"
+            "forced blocks require indices [query_blocks,capacity] and counts [query_blocks]"
         )
-    if any(t.dtype is not torch.int32 or t.device != device for t in (ids, counts)):
-        raise ValueError("forced tile IDs and counts must be INT32 on the attention device")
-    if any(t.layout is not torch.strided or not t.is_contiguous() for t in (ids, counts)):
-        raise ValueError("forced tile IDs and counts must use contiguous strided storage")
+    if any(t.dtype is not torch.int32 or t.device != device for t in (indices, counts)):
+        raise ValueError("forced block indices and counts must be INT32 on the attention device")
+    if any(t.layout is not torch.strided or not t.is_contiguous() for t in (indices, counts)):
+        raise ValueError("forced block indices and counts must use contiguous strided storage")
 
 
-def build_portable_force_tile_bitmask(
-    ids: torch.Tensor, counts: torch.Tensor, sparse_key_blocks: int
+def build_portable_force_block_bitmask(
+    indices: torch.Tensor, counts: torch.Tensor, sparse_key_blocks: int
 ) -> torch.Tensor:
-    """Pack unique active IDs into 32-bit words without reading them on the host."""
-    active = torch.arange(ids.shape[1], device=ids.device)[None, :] < counts[:, None]
-    safe_ids = torch.where(active, ids, 0).long()
+    """Pack unique active block indices into 32-bit words without reading them on the host."""
+    active = torch.arange(indices.shape[1], device=indices.device)[None, :] < counts[:, None]
+    safe_ids = torch.where(active, indices, 0).long()
     bits = (1 << (safe_ids % 32)) * active
     words = torch.zeros(
-        (ids.shape[0], (sparse_key_blocks + 31) // 32), dtype=torch.int64, device=ids.device
+        (indices.shape[0], (sparse_key_blocks + 31) // 32), dtype=torch.int64, device=indices.device
     )
     words.scatter_add_(1, safe_ids // 32, bits)
     return words.to(torch.int32)
@@ -278,7 +278,7 @@ class SelectRoutes(Protocol):
         route_head_offsets: torch.Tensor,
         *,
         query_block_offset: int,
-        force_tile_mask: torch.Tensor | None = None,
+        force_block_mask: torch.Tensor | None = None,
     ) -> None: ...
 
 

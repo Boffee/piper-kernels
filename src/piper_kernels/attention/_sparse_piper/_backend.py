@@ -21,7 +21,7 @@ from ._contracts import (
     MinmaxScores,
     SelectRoutes,
     SequenceSummaries,
-    build_portable_force_tile_bitmask,
+    build_portable_force_block_bitmask,
 )
 from ._nvidia import gluon as nvidia_gluon
 from ._nvidia import policy as nvidia_policy
@@ -218,10 +218,10 @@ def select_sequence_summaries(
     return _summary_backend.sequence_block_summaries
 
 
-def build_force_tile_bitmask(
-    ids: torch.Tensor, counts: torch.Tensor, sparse_key_blocks: int
+def build_force_block_bitmask(
+    indices: torch.Tensor, counts: torch.Tensor, sparse_key_blocks: int
 ) -> torch.Tensor:
     """Build call-local membership once, then share it across heads and score chunks."""
-    if select_route_selector(ids) is not None:
-        return _route_backend.build_force_tile_bitmask(ids, counts, sparse_key_blocks)
-    return build_portable_force_tile_bitmask(ids, counts, sparse_key_blocks)
+    if select_route_selector(indices) is not None:
+        return _route_backend.build_force_block_bitmask(indices, counts, sparse_key_blocks)
+    return build_portable_force_block_bitmask(indices, counts, sparse_key_blocks)

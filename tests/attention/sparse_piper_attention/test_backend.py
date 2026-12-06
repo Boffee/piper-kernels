@@ -81,7 +81,7 @@ def test_fake_dispatch_avoids_hardware_probes(monkeypatch):
     forbid_device_probes(monkeypatch, "fake dispatch must not inspect hardware")
     attention = SparsePiperAttention((0.5,))
     with forbid_triton_driver("fake dispatch must not launch Triton"), FakeTensorMode():
-        query = torch.empty(1, 128, 1, 128, device="cuda:0", dtype=torch.bfloat16)
+        query = torch.empty(1, 1, 128, 128, device="cuda:0", dtype=torch.bfloat16)
         output = attention(query, query, query, sparse_key_blocks=2)
         assert output.shape == query.shape
         assert output.dtype == query.dtype
@@ -95,7 +95,7 @@ def test_fake_cpu_dispatch_rejects_without_hardware_probes(monkeypatch):
         forbid_triton_driver("CPU fake dispatch must not launch Triton"),
         FakeTensorMode(),
     ):
-        query = torch.empty(1, 128, 1, 128, device="cpu", dtype=torch.bfloat16)
+        query = torch.empty(1, 1, 128, 128, device="cpu", dtype=torch.bfloat16)
         with pytest.raises(ValueError, match="requires a supported"):
             attention(query, query, query, sparse_key_blocks=2)
 
@@ -131,14 +131,14 @@ def test_selectors_resolve_operand_device_not_current_device(monkeypatch, is_hip
 
 def test_cpu_attention_rejected_without_device_probes_or_triton_launch(monkeypatch):
     forbid_device_probes(monkeypatch, "CPU rejection must not probe hardware")
-    query, key, value = [torch.randn(1, 128, 1, 128, dtype=torch.bfloat16) for _ in range(3)]
+    query, key, value = [torch.randn(1, 1, 128, 128, dtype=torch.bfloat16) for _ in range(3)]
     with (
         forbid_triton_driver("CPU rejection must not launch Triton"),
         pytest.raises(ValueError, match="requires a supported"),
     ):
         SparsePiperAttention((0.5,))(query, key, value, sparse_key_blocks=2)
     with forbid_triton_driver("meta dispatch must not launch Triton"):
-        meta = torch.empty(1, 128, 1, 128, device="meta", dtype=torch.bfloat16)
+        meta = torch.empty(1, 1, 128, 128, device="meta", dtype=torch.bfloat16)
         meta_out = SparsePiperAttention((0.5,))(meta, meta, meta, sparse_key_blocks=2)
     assert meta_out.device.type == "meta"
     assert meta_out.shape == meta.shape
@@ -147,7 +147,7 @@ def test_cpu_attention_rejected_without_device_probes_or_triton_launch(monkeypat
 
 def test_coarse_residual_runs_on_cpu_without_device_probes(monkeypatch):
     forbid_device_probes(monkeypatch, "CPU coarse residual must not probe hardware")
-    query = torch.zeros(1, 128, 1, 128, dtype=torch.bfloat16)
+    query = torch.zeros(1, 1, 128, 128, dtype=torch.bfloat16)
     with forbid_triton_driver("CPU coarse residual must not launch Triton"):
         out = sparse_piper_coarse_residual(
             query, query, query, query, routing="mean", coarse_scale=128**-0.5
@@ -163,7 +163,7 @@ def test_unsupported_gpu_rejects_attention_without_triton_launch(routing, sequen
     if sparse_piper_native_available():
         pytest.skip("this test exercises devices without a native sparse-attention backend")
     operands = [
-        torch.randn(1, sequence_length, 1, 128, device="cuda", dtype=torch.bfloat16)
+        torch.randn(1, 1, sequence_length, 128, device="cuda", dtype=torch.bfloat16)
         for _ in range(3)
     ]
     attention = SparsePiperAttention((0.5,), routing=routing)
@@ -176,8 +176,8 @@ def test_unsupported_gpu_rejects_attention_without_triton_launch(routing, sequen
 
 def test_empty_sparse_key_and_non_divisible_gqa_rejected_without_launch():
     attention = SparsePiperAttention((0.5, 1.0))
-    query = torch.empty(1, 128, 2, 128, dtype=torch.bfloat16)
-    kv_three_heads = torch.empty(1, 128, 3, 128, dtype=torch.bfloat16)
+    query = torch.empty(1, 2, 128, 128, dtype=torch.bfloat16)
+    kv_three_heads = torch.empty(1, 3, 128, 128, dtype=torch.bfloat16)
     with pytest.raises(ValueError, match="fit the sequence block count"):
         attention(query, query, query, sparse_key_blocks=0)
     with pytest.raises(ValueError, match="divisible"):

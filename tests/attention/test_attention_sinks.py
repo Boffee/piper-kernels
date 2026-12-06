@@ -191,8 +191,8 @@ def test_sinks_validation_and_meta_contracts() -> None:
 
     # 2) SparsePiperAttention meta tracing + validation.
     sp = SparsePiperAttention((0.5, 0.5, 1.0, 1.0))
-    sq_m = torch.empty(1, 128, 4, 64, device="meta", dtype=torch.bfloat16)
-    sk_m = torch.empty(1, 128, 2, 64, device="meta", dtype=torch.bfloat16)
+    sq_m = torch.empty(1, 4, 128, 64, device="meta", dtype=torch.bfloat16)
+    sk_m = torch.empty(1, 2, 128, 64, device="meta", dtype=torch.bfloat16)
     out_sp = sp(
         sq_m,
         sk_m,
@@ -207,7 +207,7 @@ def test_sinks_validation_and_meta_contracts() -> None:
             sk_m,
             sk_m,
             sparse_key_blocks=1,
-            sinks=torch.empty(1, 128, 4, device="meta", dtype=torch.float32),
+            sinks=torch.empty(1, 4, 128, device="meta", dtype=torch.float32),
         )
     with pytest.raises(ValueError, match="sinks must use float16, bfloat16, float32"):
         sp(
@@ -321,16 +321,14 @@ def test_reference_sinks_match_appended_zero_value_oracle() -> None:
     assert torch.isnan(empty_lse[:, 2]).all()
 
     # Exact sparse reference parity vs appended zero-value oracle (full keep == dense).
-    qs = torch.randn(1, 64, 4, 64, dtype=torch.bfloat16) * 0.5
-    ks = torch.randn(1, 64, 2, 64, dtype=torch.bfloat16) * 0.5
-    vs = torch.randn(1, 64, 2, 64, dtype=torch.bfloat16) * 0.5
+    qs = torch.randn(1, 4, 64, 64, dtype=torch.bfloat16) * 0.5
+    ks = torch.randn(1, 2, 64, 64, dtype=torch.bfloat16) * 0.5
+    vs = torch.randn(1, 2, 64, 64, dtype=torch.bfloat16) * 0.5
     sp_ref = reference_sparse_piper_attention(
         qs, ks, vs, sparse_key_blocks=1, head_keep_ratios=(1.0, 1.0, 1.0, 1.0), sinks=sinks_1d
     )
-    sp_oracle, _ = _appended_zero_value_oracle(
-        qs.transpose(1, 2), ks.transpose(1, 2), vs.transpose(1, 2), sinks_1d, scale=scale
-    )
-    torch.testing.assert_close(sp_ref, sp_oracle.transpose(1, 2), atol=5e-2, rtol=5e-2)
+    sp_oracle, _ = _appended_zero_value_oracle(qs, ks, vs, sinks_1d, scale=scale)
+    torch.testing.assert_close(sp_ref, sp_oracle, atol=5e-2, rtol=5e-2)
     # Full exact sparse reference matches appended oracle closely.
     routes = PackedRoutes(
         indices=torch.zeros((1, 1, 4), dtype=torch.int32),
@@ -340,7 +338,7 @@ def test_reference_sinks_match_appended_zero_value_oracle() -> None:
     exact_sp = reference_exact_sparse_attention(
         qs, ks, vs, routes, sparse_key_blocks=1, scale=scale, sinks=sinks_1d
     )
-    torch.testing.assert_close(exact_sp, sp_oracle.transpose(1, 2), atol=1e-2, rtol=1e-2)
+    torch.testing.assert_close(exact_sp, sp_oracle, atol=1e-2, rtol=1e-2)
 
 
 @pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=_REQUIRES_CUDA)])
@@ -619,9 +617,9 @@ def test_gpu_sparse_piper_attention_sinks_parity_and_compile(
 ) -> None:
     torch.manual_seed(700 + head_dim)
     batch, seq, hq, hkv = 1, 193, 4, 2
-    q = torch.randn(batch, seq, hq, head_dim, device="cuda", dtype=torch.bfloat16) * 0.4
-    k = torch.randn(batch, seq, hkv, head_dim, device="cuda", dtype=torch.bfloat16) * 0.4
-    v = torch.randn(batch, seq, hkv, head_dim, device="cuda", dtype=torch.bfloat16) * 0.4
+    q = torch.randn(batch, hq, seq, head_dim, device="cuda", dtype=torch.bfloat16) * 0.4
+    k = torch.randn(batch, hkv, seq, head_dim, device="cuda", dtype=torch.bfloat16) * 0.4
+    v = torch.randn(batch, hkv, seq, head_dim, device="cuda", dtype=torch.bfloat16) * 0.4
     sp = SparsePiperAttention((0.5, 0.5, 1.0, 1.0), routing="minmax")
 
     sinks = torch.tensor(
@@ -643,15 +641,15 @@ def test_gpu_sparse_piper_attention_sinks_parity_and_compile(
             sinks=sinks,
         )
     torch.testing.assert_close(actual, expected, atol=4e-2, rtol=4e-2)
-    assert torch.all(actual[:, :, 3] == 0.0)
+    assert torch.all(actual[:, 3] == 0.0)
     with torch.inference_mode():
         no_sink = sp(q, k, v, sparse_key_blocks=2, sparse_query_blocks=2)
-    torch.testing.assert_close(actual[:, :, 2], no_sink[:, :, 2], atol=1e-2, rtol=1e-2)
+    torch.testing.assert_close(actual[:, 2], no_sink[:, 2], atol=1e-2, rtol=1e-2)
 
     # Padded block_lengths + torch.compile(fullgraph=True, dynamic=True).
-    q_pad = torch.randn(1, 192, 4, head_dim, device="cuda", dtype=torch.bfloat16) * 0.4
-    k_pad = torch.randn(1, 192, 2, head_dim, device="cuda", dtype=torch.bfloat16) * 0.4
-    v_pad = torch.randn(1, 192, 2, head_dim, device="cuda", dtype=torch.bfloat16) * 0.4
+    q_pad = torch.randn(1, 4, 192, head_dim, device="cuda", dtype=torch.bfloat16) * 0.4
+    k_pad = torch.randn(1, 2, 192, head_dim, device="cuda", dtype=torch.bfloat16) * 0.4
+    v_pad = torch.randn(1, 2, 192, head_dim, device="cuda", dtype=torch.bfloat16) * 0.4
     block_lengths = torch.tensor([64, 48, 32], device="cuda", dtype=torch.int32)
     sinks_pad = torch.tensor([2.0, 12.0, -math.inf, 0.5], device="cuda", dtype=torch.float32)
 
@@ -681,8 +679,8 @@ def test_gpu_sparse_piper_attention_sinks_parity_and_compile(
     for blk, length in enumerate((64, 48, 32)):
         start = blk * 64
         torch.testing.assert_close(
-            out_c[:, start : start + length],
-            out_r[:, start : start + length],
+            out_c[:, :, start : start + length],
+            out_r[:, :, start : start + length],
             atol=4e-2,
             rtol=4e-2,
         )

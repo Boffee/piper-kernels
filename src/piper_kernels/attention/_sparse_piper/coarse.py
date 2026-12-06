@@ -55,17 +55,18 @@ def validate_coarse_residual_inputs(  # noqa: PLR0912
     tensors = (query, key, value, coarse_gate)
     if any(tensor.ndim != 4 for tensor in tensors):
         raise ValueError(
-            f"{routing_label} coarse attention tensors must use [batch,sequence,heads,features]"
+            f"{routing_label} coarse attention tensors must use [batch,heads,sequence,features]"
         )
-    if query.shape[1] < 1 or query.shape[2] < 1 or key.shape[2] < 1:
+    if query.shape[2] < 1 or query.shape[1] < 1 or key.shape[1] < 1:
         raise ValueError(
             f"{routing_label} coarse attention requires nonempty sequence and head dimensions"
         )
     if (
-        query.shape[:2] != key.shape[:2]
+        query.shape[0] != key.shape[0]
+        or query.shape[2] != key.shape[2]
         or query.shape[3] != key.shape[3]
         or key.shape != value.shape
-        or query.shape[2] % key.shape[2] != 0
+        or query.shape[1] % key.shape[1] != 0
     ):
         raise ValueError(
             f"{routing_label} coarse attention requires matching batch/sequence/features, "
@@ -89,11 +90,11 @@ def validate_coarse_residual_inputs(  # noqa: PLR0912
 
     validate_coarse_scale(coarse_scale)
     if block_lengths is None:
-        available_coarse_key_blocks = (query.shape[1] + _BLOCK_ROWS - 1) // _BLOCK_ROWS
+        available_coarse_key_blocks = (query.shape[2] + _BLOCK_ROWS - 1) // _BLOCK_ROWS
     else:
         available_coarse_key_blocks = validate_block_lengths(
             block_lengths,
-            sequence_length=query.shape[1],
+            sequence_length=query.shape[2],
             device=query.device,
             context=f"{routing_label} coarse attention",
         )
@@ -116,15 +117,6 @@ def validate_coarse_residual_inputs(  # noqa: PLR0912
     elif not 1 <= resolved_coarse_key_blocks <= available_coarse_key_blocks:
         raise ValueError("coarse_key_blocks must fit the available K64 blocks")
     return resolved_coarse_key_blocks
-
-
-def _mean_pool_token_blocks(
-    sequence: torch.Tensor,
-    block_lengths: torch.Tensor | None,
-) -> torch.Tensor:
-    """Mean-pool validated token-major Q, K, or V storage into FP32 blocks."""
-    pooled = _mean_pool_sequence_blocks(sequence, sequence_dim=1, block_lengths=block_lengths)
-    return pooled.permute(0, 2, 1, 3).contiguous()
 
 
 def _mean_pool_head_major_blocks(
@@ -191,9 +183,9 @@ def _apply_coarse_attention_residual_unchecked(
     coarse_output: torch.Tensor,
     coarse_gate: torch.Tensor,
 ) -> torch.Tensor:
-    sequence_length = coarse_gate.shape[1]
-    expanded = coarse_output.permute(0, 2, 1, 3).repeat_interleave(_BLOCK_ROWS, dim=1)
-    expanded = expanded[:, :sequence_length]
+    sequence_length = coarse_gate.shape[2]
+    row_blocks = torch.arange(sequence_length, device=coarse_gate.device) // _BLOCK_ROWS
+    expanded = coarse_output.index_select(2, row_blocks)
     return (coarse_gate.float() * expanded).to(coarse_gate.dtype).contiguous()
 
 
@@ -210,15 +202,14 @@ def _compute_coarse_blocks_unchecked(
     """Compute FP32 block-level coarse attention outputs for validated inputs."""
     from ._routing import _sequence_block_summaries_validated, score_chunks  # noqa: PLC0415
 
-    query_head_major = query.transpose(1, 2)
-    coarse_key = key.transpose(1, 2)[:, :, : resolved_blocks * _BLOCK_ROWS]
+    coarse_key = key[:, :, : resolved_blocks * _BLOCK_ROWS]
     query_summary, key_primary, key_aux = _sequence_block_summaries_validated(
-        query_head_major,
+        query,
         coarse_key,
         routing_mode,
         block_lengths,
     )
-    pooled_value = _mean_pool_token_blocks(value, block_lengths)[:, :, :resolved_blocks]
+    pooled_value = _mean_pool_head_major_blocks(value, block_lengths)[:, :, :resolved_blocks]
     coarse_chunks = [
         _coarse_attention_unchecked(scores, pooled_value)
         for _query_offset, scores in score_chunks(
@@ -302,7 +293,8 @@ def sparse_piper_coarse_residual(
 ) -> torch.Tensor:
     """Return a gated coarse branch using the selected block-summary policy.
 
-    All token tensors use ``[batch,sequence,heads,features]``. Query heads may be
+    All tensors use ``[batch,heads,sequence,features]`` (matching
+    :class:`SparsePiperAttention` and :func:`piper_attention`). Query heads may be
     an integer multiple of the shared K/V head count (grouped-query attention);
     ``coarse_gate`` must match ``query``'s shape. Compact storage may end in one
     partial block. With ``block_lengths``, storage instead holds complete

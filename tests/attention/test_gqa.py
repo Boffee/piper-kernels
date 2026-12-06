@@ -43,8 +43,8 @@ def test_sparse_gqa_matches_repeated_kv(device, kv_heads, groups, head_dim, rout
     torch.manual_seed(815)
     heads = kv_heads * groups
     sequence = 256 if layout == "padded" else 227
-    query = torch.randn(2, sequence, heads, head_dim, device=device, dtype=torch.bfloat16)
-    key = torch.randn(2, sequence, kv_heads, head_dim, device=device, dtype=query.dtype)
+    query = torch.randn(2, heads, sequence, head_dim, device=device, dtype=torch.bfloat16)
+    key = torch.randn(2, kv_heads, sequence, head_dim, device=device, dtype=query.dtype)
     value = torch.randn_like(key)
     # Different query heads sharing one KV head must retain independent routing budgets.
     ratios = [1.0] * heads if layout == "full_keep" else [0.34, 0.67, 1.0] * heads
@@ -57,11 +57,11 @@ def test_sparse_gqa_matches_repeated_kv(device, kv_heads, groups, head_dim, rout
     kwargs = {"sparse_key_blocks": 3, "sparse_query_blocks": 2, "block_lengths": lengths}
     actual = attention(query, key, value, **kwargs)
     expected = attention(
-        query, key.repeat_interleave(groups, 2), value.repeat_interleave(groups, 2), **kwargs
+        query, key.repeat_interleave(groups, 1), value.repeat_interleave(groups, 1), **kwargs
     )
     if lengths is not None:
         valid = (torch.arange(64, device=device)[None] < lengths[:, None]).flatten()
-        actual, expected = actual[:, valid], expected[:, valid]
+        actual, expected = actual[:, :, valid], expected[:, :, valid]
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
@@ -81,7 +81,7 @@ def test_gqa_invalid_heads_rejected_without_tensor_contents(
         if sparse:
             attention = SparsePiperAttention([0.5] * max(query_heads, 1))
             with pytest.raises(ValueError, match="head"):
-                attention(*(x.transpose(1, 2) for x in tensors), sparse_key_blocks=2)
+                attention(*tensors, sparse_key_blocks=2)
         else:
             with pytest.raises(ValueError, match="head"):
                 piper_attention(*tensors)
@@ -147,8 +147,8 @@ def test_sparse_gqa_compile(head_dim, kv_heads, groups, routing):
     )
     with torch.inference_mode():
         for sequence, sparse_key_blocks in ((193, 2), (257, 3), (320, 4)):
-            query = torch.randn(2, sequence, heads, head_dim, device="cuda", dtype=torch.bfloat16)
-            key = torch.randn(2, sequence, kv_heads, head_dim, device="cuda", dtype=query.dtype)
+            query = torch.randn(2, heads, sequence, head_dim, device="cuda", dtype=torch.bfloat16)
+            key = torch.randn(2, kv_heads, sequence, head_dim, device="cuda", dtype=query.dtype)
             value = torch.randn_like(key)
             torch.testing.assert_close(
                 compiled(query, key, value, sparse_key_blocks),

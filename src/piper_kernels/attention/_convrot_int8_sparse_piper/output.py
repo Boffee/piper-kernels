@@ -180,8 +180,8 @@ class SparseProjectedQueryOperands:
     gate_bias: torch.Tensor | None = None
     query_bias: torch.Tensor | None = None
     output_input_scale: torch.Tensor | None = None
-    force_tile_ids: torch.Tensor | None = None
-    force_tile_counts: torch.Tensor | None = None
+    force_block_indices: torch.Tensor | None = None
+    force_block_counts: torch.Tensor | None = None
     sinks: torch.Tensor | None = None
     attn_gate: torch.Tensor | None = None
     output_dtype: torch.dtype = torch.bfloat16
@@ -220,8 +220,8 @@ class SparseProjectedQueryOperands:
             self.logical_sequence_length,
             self.block_lengths,
             output_dtype=self.output_dtype,
-            force_tile_ids=self.force_tile_ids,
-            force_tile_counts=self.force_tile_counts,
+            force_block_indices=self.force_block_indices,
+            force_block_counts=self.force_block_counts,
         )
         if (
             self.query_input.ndim != 3
@@ -445,8 +445,8 @@ class SparseProjectedQueryOperands:
             self.coarse_key_blocks,
             self.sparse_query_blocks,
             has_projected_coarse_gate=validated.has_projected_gate,
-            force_tile_ids=self.force_tile_ids,
-            force_tile_counts=self.force_tile_counts,
+            force_block_indices=self.force_block_indices,
+            force_block_counts=self.force_block_counts,
             start_head=validated.start_head,
             end_head=validated.end_head,
             sinks=self.sinks,
@@ -530,8 +530,8 @@ def _projected_query_attention_output_op(  # noqa: PLR0913, PLR0917
     gate_bias: torch.Tensor | None = None,
     query_bias: torch.Tensor | None = None,
     output_input_scale: torch.Tensor | None = None,
-    force_tile_ids: torch.Tensor | None = None,
-    force_tile_counts: torch.Tensor | None = None,
+    force_block_indices: torch.Tensor | None = None,
+    force_block_counts: torch.Tensor | None = None,
     sinks: torch.Tensor | None = None,
     attn_gate: torch.Tensor | None = None,
     *,
@@ -577,8 +577,8 @@ def _projected_query_attention_output_op(  # noqa: PLR0913, PLR0917
         gate_bias,
         query_bias,
         output_input_scale,
-        force_tile_ids,
-        force_tile_counts,
+        force_block_indices,
+        force_block_counts,
         sinks,
         attn_gate,
         output_dtype,
@@ -628,8 +628,8 @@ def _projected_query_attention_output_op_fake(  # noqa: PLR0913, PLR0917
     gate_bias: torch.Tensor | None = None,
     query_bias: torch.Tensor | None = None,
     output_input_scale: torch.Tensor | None = None,
-    force_tile_ids: torch.Tensor | None = None,
-    force_tile_counts: torch.Tensor | None = None,
+    force_block_indices: torch.Tensor | None = None,
+    force_block_counts: torch.Tensor | None = None,
     sinks: torch.Tensor | None = None,
     attn_gate: torch.Tensor | None = None,
     *,
@@ -675,8 +675,8 @@ def _projected_query_attention_output_op_fake(  # noqa: PLR0913, PLR0917
         gate_bias,
         query_bias,
         output_input_scale,
-        force_tile_ids,
-        force_tile_counts,
+        force_block_indices,
+        force_block_counts,
         sinks,
         attn_gate,
         output_dtype,
@@ -737,8 +737,8 @@ def _projected_query_attention_residual_add_op(  # noqa: PLR0913, PLR0917
     gate_bias: torch.Tensor | None = None,
     query_bias: torch.Tensor | None = None,
     output_input_scale: torch.Tensor | None = None,
-    force_tile_ids: torch.Tensor | None = None,
-    force_tile_counts: torch.Tensor | None = None,
+    force_block_indices: torch.Tensor | None = None,
+    force_block_counts: torch.Tensor | None = None,
     sinks: torch.Tensor | None = None,
     attn_gate: torch.Tensor | None = None,
     *,
@@ -793,8 +793,8 @@ def _projected_query_attention_residual_add_op(  # noqa: PLR0913, PLR0917
         gate_bias,
         query_bias,
         output_input_scale,
-        force_tile_ids,
-        force_tile_counts,
+        force_block_indices,
+        force_block_counts,
         sinks,
         attn_gate,
         base.dtype,
@@ -852,8 +852,8 @@ def _projected_query_attention_residual_add_op_fake(  # noqa: PLR0913, PLR0917
     gate_bias: torch.Tensor | None = None,
     query_bias: torch.Tensor | None = None,
     output_input_scale: torch.Tensor | None = None,
-    force_tile_ids: torch.Tensor | None = None,
-    force_tile_counts: torch.Tensor | None = None,
+    force_block_indices: torch.Tensor | None = None,
+    force_block_counts: torch.Tensor | None = None,
     sinks: torch.Tensor | None = None,
     attn_gate: torch.Tensor | None = None,
     *,
@@ -900,8 +900,8 @@ def _projected_query_attention_residual_add_op_fake(  # noqa: PLR0913, PLR0917
         gate_bias,
         query_bias,
         output_input_scale,
-        force_tile_ids,
-        force_tile_counts,
+        force_block_indices,
+        force_block_counts,
         sinks,
         attn_gate,
         base.dtype,

@@ -75,7 +75,7 @@ def test_coarse_residual_compiles_with_dynamic_scales(
     requires_grad: bool,
 ) -> None:
     generator = torch.Generator().manual_seed(1201)
-    shape = (1, 129, 1, 4)
+    shape = (1, 1, 129, 4)
     base_tensors = [torch.randn(shape, generator=generator) for _ in range(4)]
 
     graphs, capture = _capture_backend()
@@ -124,7 +124,7 @@ def test_coarse_residual_rejects_invalid_scales_eager_and_dynamic(
     routing: Literal["mean", "minmax"],
     requires_grad: bool,
 ) -> None:
-    shape = (1, 65, 1, 4)
+    shape = (1, 1, 65, 4)
     tensors = [torch.randn(shape, requires_grad=requires_grad) for _ in range(4)]
 
     _assert_rejects_invalid_positive_scalars(
@@ -135,7 +135,7 @@ def test_coarse_residual_rejects_invalid_scales_eager_and_dynamic(
 
 @pytest.mark.parametrize("bad_value", [None, 1j, True, False])
 def test_coarse_residual_rejects_non_real_scales(bad_value: object) -> None:
-    tensors = [torch.randn(1, 65, 1, 4) for _ in range(4)]
+    tensors = [torch.randn(1, 1, 65, 4) for _ in range(4)]
 
     with pytest.raises(TypeError, match="finite and positive"):
         sparse_piper_coarse_residual(*tensors, routing="mean", coarse_scale=bad_value)  # type: ignore[arg-type]
@@ -250,7 +250,7 @@ def test_sparse_piper_attention_compiles_with_dynamic_scales(
     routing: Literal["mean", "minmax"],
 ) -> None:
     generator = torch.Generator(device="cuda").manual_seed(1203)
-    shape = (1, 128, 2, 64)
+    shape = (1, 2, 128, 64)
     query = torch.randn(shape, device="cuda", dtype=torch.float16, generator=generator)
     key = torch.randn(shape, device="cuda", dtype=torch.float16, generator=generator)
     value = torch.randn(shape, device="cuda", dtype=torch.float16, generator=generator)
@@ -267,7 +267,7 @@ def test_sparse_piper_attention_compiles_with_dynamic_scales(
 
 
 def test_sparse_piper_attention_rejects_invalid_scales_eager_and_dynamic() -> None:
-    shape = (1, 128, 2, 64)
+    shape = (1, 2, 128, 64)
     query = torch.empty(shape, device="meta", dtype=torch.float16)
     key = torch.empty(shape, device="meta", dtype=torch.float16)
     value = torch.empty(shape, device="meta", dtype=torch.float16)

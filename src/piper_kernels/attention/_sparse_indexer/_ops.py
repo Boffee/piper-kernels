@@ -621,7 +621,7 @@ def update_sparse_indexer_keys_(  # noqa: PLR0912, PLR0915
     sin: torch.Tensor | None = None,
     norm_weight: torch.Tensor | None = None,
     norm_eps: float = 1e-6,
-    weight_offset: float = 1.0,
+    norm_weight_offset: float = 1.0,
     valid_tokens: torch.Tensor | None = None,
     commit: bool = True,
 ) -> torch.Tensor:
@@ -629,9 +629,9 @@ def update_sparse_indexer_keys_(  # noqa: PLR0912, PLR0915
 
     Implements Qwen4's exact compression order: averages raw un-normed, un-rotated keys across
     each complete ``k_group``-token block in FP32 first, then applies optional RMSNorm
-    (``weight_offset + norm_weight``, default ``weight_offset=1.0`` for Qwen4 zero-centered
-    weights) and optional group-start split-half M-RoPE using the first token's ``(cos, sin)``
-    of that block.
+    (``norm_weight_offset + norm_weight``, default ``norm_weight_offset=1.0`` for Qwen4
+    zero-centered weights) and optional group-start split-half M-RoPE using the first token's
+    ``(cos, sin)`` of that block.
 
     Maintains the ``0..k_group - 1`` partial open-group raw keys and group-start ``(cos, sin)``
     in ``cache`` across incremental decode steps. For speculative MTP verification, pass
@@ -648,7 +648,7 @@ def update_sparse_indexer_keys_(  # noqa: PLR0912, PLR0915
         sin: Optional rotary sines matching ``cos`` in shape, dtype, and device.
         norm_weight: Optional 1-D RMSNorm weight of shape ``[head_dim]`` on ``cache.device``.
         norm_eps: Nonnegative finite RMSNorm epsilon (default ``1e-6``).
-        weight_offset: Additive offset applied to ``norm_weight`` (default ``1.0`` for Qwen4
+        norm_weight_offset: Additive offset applied to ``norm_weight`` (default ``1.0`` for Qwen4
             zero-centered ``1 + weight``; pass ``0.0`` for standard RMSNorm).
         valid_tokens: Optional contiguous 1-D ``int32`` tensor of shape ``[batch]`` on
             ``cache.device`` giving per-batch valid token counts in ``[0, seq_len]`` (useful
@@ -678,7 +678,7 @@ def update_sparse_indexer_keys_(  # noqa: PLR0912, PLR0915
     elif resolved_eps < 0.0:
         raise ValueError(f"update_sparse_indexer_keys_ norm_eps must be >= 0, got {resolved_eps}")
     resolved_offset = validate_finite_float(
-        weight_offset, "update_sparse_indexer_keys_ weight_offset must be finite"
+        norm_weight_offset, "update_sparse_indexer_keys_ norm_weight_offset must be finite"
     )
 
     device = cache.device
@@ -840,7 +840,7 @@ def update_sparse_indexer_keys_(  # noqa: PLR0912, PLR0915
         sin=sin,
         norm_weight=norm_weight,
         norm_eps=resolved_eps,
-        weight_offset=resolved_offset,
+        norm_weight_offset=resolved_offset,
         valid_tokens=valid_tokens,
         commit=commit,
     )

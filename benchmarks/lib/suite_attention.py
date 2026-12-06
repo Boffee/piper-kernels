@@ -155,15 +155,14 @@ def _sparse_operation(case: AttentionCase, device: torch.device) -> Operation:
     ratios = (case.keep_ratio,) * case.heads
     inputs = make_inputs(case, device)
     query, key, value = inputs
-    sequence_major = tuple(tensor.transpose(1, 2) for tensor in inputs)
     attention = SparsePiperAttention(ratios, routing="minmax")
     blocks = case.sequence // 64
 
     def run() -> torch.Tensor:
-        return attention(*sequence_major, sparse_key_blocks=blocks)
+        return attention(query, key, value, sparse_key_blocks=blocks)
 
     def check(output: torch.Tensor) -> QualityCheck:
-        validate_output_metadata(output, sequence_major[0].shape, query.dtype)
+        validate_output_metadata(output, query.shape, query.dtype)
         backend = require_attention_backend(query)
         layout = _resolve_route_layout(_normalize_head_keep_ratios(ratios), blocks, device)
         routes = packed_routes_from_sequences(
@@ -192,7 +191,7 @@ def _sparse_operation(case: AttentionCase, device: torch.device) -> Operation:
                 query_blocks = (case.sequence + 63) // 64
                 for block in sorted({0, query_blocks // 2, query_blocks - 1}):
                     start, stop = block * 64, min((block + 1) * 64, case.sequence)
-                    actual_samples.append(output[b, start:stop, head].float())
+                    actual_samples.append(output[b, head, start:stop].float())
                     quantized_samples.append(
                         reference_prepared_query(
                             prepared, b, head, block, output_dtype=output.dtype

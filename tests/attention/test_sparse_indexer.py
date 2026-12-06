@@ -46,7 +46,7 @@ def _reference_compress_sequence(
     sin: torch.Tensor | None = None,
     norm_weight: torch.Tensor | None = None,
     norm_eps: float = 1e-6,
-    weight_offset: float = 1.0,
+    norm_weight_offset: float = 1.0,
 ) -> torch.Tensor:
     """Run authoritative ``update_sparse_indexer_keys_reference_`` over ``[B, S, D]``."""
     batch, seq_len, d_idx = raw_keys.shape
@@ -70,7 +70,7 @@ def _reference_compress_sequence(
         sin=sin,
         norm_weight=norm_weight,
         norm_eps=norm_eps,
-        weight_offset=weight_offset,
+        norm_weight_offset=norm_weight_offset,
     )
     return ref_cache.pooled_keys
 
@@ -671,7 +671,7 @@ def test_sparse_indexer_topk_split_row_tie_boundary_determinism(k_blocks: int) -
 @pytest.mark.gpu
 @_REQUIRE_GPU
 @pytest.mark.parametrize(
-    ("d_idx", "rope_dim", "k_group", "weight_offset", "use_norm", "dtype"),
+    ("d_idx", "rope_dim", "k_group", "norm_weight_offset", "use_norm", "dtype"),
     [
         pytest.param(128, 128, 4, 1.0, True, torch.bfloat16, id="qwen4-full-rope-bf16"),
         pytest.param(256, 64, 4, 1.0, True, torch.bfloat16, id="qwen4-partial-rope-d256-bf16"),
@@ -685,7 +685,7 @@ def test_key_compression_prefill_chunked_and_decode_equivalence(
     d_idx: int,
     rope_dim: int | None,
     k_group: int,
-    weight_offset: float,
+    norm_weight_offset: float,
     use_norm: bool,
     dtype: torch.dtype,
 ) -> None:
@@ -715,7 +715,7 @@ def test_key_compression_prefill_chunked_and_decode_equivalence(
         cos=cos,
         sin=sin,
         norm_weight=norm_w,
-        weight_offset=weight_offset,
+        norm_weight_offset=norm_weight_offset,
     )
     expected_blocks = total_tokens // k_group
     expected_tail = total_tokens % k_group
@@ -726,7 +726,12 @@ def test_key_compression_prefill_chunked_and_decode_equivalence(
     )
     with torch.inference_mode():
         nb_full = update_sparse_indexer_keys_(
-            raw, cache_full, cos=cos, sin=sin, norm_weight=norm_w, weight_offset=weight_offset
+            raw,
+            cache_full,
+            cos=cos,
+            sin=sin,
+            norm_weight=norm_w,
+            norm_weight_offset=norm_weight_offset,
         )
     assert torch.equal(
         nb_full, torch.full((batch,), expected_blocks, dtype=torch.int32, device=dev)
@@ -761,7 +766,7 @@ def test_key_compression_prefill_chunked_and_decode_equivalence(
                 cos=c_slice,
                 sin=s_slice,
                 norm_weight=norm_w,
-                weight_offset=weight_offset,
+                norm_weight_offset=norm_weight_offset,
             )
             pos += step
 

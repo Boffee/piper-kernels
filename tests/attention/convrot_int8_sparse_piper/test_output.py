@@ -250,10 +250,12 @@ def test_projected_query_attention_output_matches_multiple_materialized_q_window
         64,
     )
 
-    force_tiles = (
+    force_blocks = (
         {
-            "force_tile_ids": torch.tensor([[2], [1], [0], [2]], device="cuda", dtype=torch.int32),
-            "force_tile_counts": torch.ones(4, device="cuda", dtype=torch.int32),
+            "force_block_indices": torch.tensor(
+                [[2], [1], [0], [2]], device="cuda", dtype=torch.int32
+            ),
+            "force_block_counts": torch.ones(4, device="cuda", dtype=torch.int32),
         }
         if forced
         else {}
@@ -266,7 +268,7 @@ def test_projected_query_attention_output_matches_multiple_materialized_q_window
             attention,
             logical_sequence_length=sequence_length,
             sparse_key_blocks=sparse_key_blocks,
-            **force_tiles,
+            **force_blocks,
         )
         ensure_convrot_int8_linear_ops()
         expected = torch.ops.piper_kernels.convrot_int8_linear(
@@ -287,7 +289,7 @@ def test_projected_query_attention_output_matches_multiple_materialized_q_window
             1e-5,
             _HEAD_DIM**-0.5,
             *attention_tail,
-            **force_tiles,
+            **force_blocks,
         )
 
     assert_fusion_output_close(actual, expected)
@@ -511,8 +513,8 @@ def test_projected_query_attention_output_fake_kernel_propagates_shape(
     output = output_fusion._projected_query_attention_output_op(
         *_meta_projected_query_arguments(),
         output_dtype=dtype,
-        force_tile_ids=torch.empty((3, 1), device="meta", dtype=torch.int32),
-        force_tile_counts=torch.empty(3, device="meta", dtype=torch.int32),
+        force_block_indices=torch.empty((3, 1), device="meta", dtype=torch.int32),
+        force_block_counts=torch.empty(3, device="meta", dtype=torch.int32),
     )
 
     assert output.shape == (2, 191, _OUTPUT_FEATURES)
@@ -546,7 +548,7 @@ def test_projected_query_fake_validates_forced_metadata_without_tensor_operation
     wrong_counts = torch.empty(1, device="meta", dtype=torch.int32)
     with OutputOnly():
         result = output_fusion._projected_query_attention_output_op_fake(
-            *arguments, force_tile_ids=ids, force_tile_counts=counts
+            *arguments, force_block_indices=ids, force_block_counts=counts
         )
         assert result.shape == (2, 191, _OUTPUT_FEATURES)
         gqa_result = output_fusion._projected_query_attention_output_op_fake(
@@ -555,9 +557,9 @@ def test_projected_query_fake_validates_forced_metadata_without_tensor_operation
             attn_gate=gqa_attn_gate,
         )
         assert gqa_result.shape == (2, 191, _OUTPUT_FEATURES)
-        with pytest.raises(ValueError, match="forced tiles require"):
+        with pytest.raises(ValueError, match="forced blocks require"):
             output_fusion._projected_query_attention_output_op_fake(
-                *arguments, force_tile_ids=ids, force_tile_counts=wrong_counts
+                *arguments, force_block_indices=ids, force_block_counts=wrong_counts
             )
         with pytest.raises(ValueError, match="divisible by sparse attention key heads"):
             output_fusion._projected_query_attention_output_op_fake(*bad_gqa_arguments)
