@@ -25,6 +25,8 @@ _MAX_PATTERN_MATCHER_PASSES = 0
 # Adding or removing a custom_op shows up directly in PR diffs here.
 _REGISTERED_CUSTOM_OPS = frozenset(
     {
+        "piper_kernels::cache_ewma_fetch_",
+        "piper_kernels::cache_ewma_rebalance_",
         "piper_kernels::causal_conv1d",
         "piper_kernels::convrot_int8_add_",
         "piper_kernels::convrot_int8_addmm_",
@@ -63,6 +65,7 @@ _PUBLIC_PACKAGE_INITS = frozenset(
     {
         "src/piper_kernels/__init__.py",
         "src/piper_kernels/attention/__init__.py",
+        "src/piper_kernels/cache/__init__.py",
         "src/piper_kernels/collectives/__init__.py",
         "src/piper_kernels/ops/__init__.py",
         "src/piper_kernels/weights/__init__.py",
@@ -70,7 +73,7 @@ _PUBLIC_PACKAGE_INITS = frozenset(
     }
 )
 
-# Domain dependency layers: L0 shared toolbox -> L1 weights/collectives -> L2 ops -> L3 attention.
+# Domain layers: L0 shared toolbox -> L1 weights/collectives/cache -> L2 ops -> L3 attention.
 _L0_SHARED_MODULES = frozenset(
     {
         "_input_activations",
@@ -87,6 +90,7 @@ _DOMAIN_LAYERS: dict[str, int] = {
     **dict.fromkeys(_L0_SHARED_MODULES, 0),
     "weights": 1,
     "collectives": 1,
+    "cache": 1,
     "ops": 2,
     "attention": 3,
 }
@@ -266,8 +270,8 @@ def _feature_owner(parts: tuple[str, ...]) -> str | None:
     if len(parts) < 2:
         return None
     domain = parts[0]
-    if domain == "collectives":
-        return "piper_kernels.collectives"
+    if domain in ("cache", "collectives"):
+        return f"piper_kernels.{domain}"
     if domain in ("attention", "ops", "weights"):
         sub = parts[1].removesuffix(".py")
         if sub == "__init__":
@@ -283,8 +287,8 @@ def _private_feature_target(parts: tuple[str, ...]) -> str | None:
     domain, sub = parts[0], parts[1]
     if not sub.startswith("_") or (sub.startswith("__") and sub.endswith("__")):
         return None
-    if domain == "collectives":
-        return "piper_kernels.collectives"
+    if domain in ("cache", "collectives"):
+        return f"piper_kernels.{domain}"
     if domain in ("attention", "ops", "weights"):
         return f"piper_kernels.{domain}.{sub}"
     return None
@@ -572,7 +576,7 @@ def test_registered_custom_ops_and_no_fx_passes() -> None:
 
 
 def test_domain_dependency_layers() -> None:
-    """Enforce one-way domain layers (L0 -> weights/collectives -> ops -> attention)."""
+    """Enforce one-way domain layers (L0 -> weights/collectives/cache -> ops -> attention)."""
     violations: set[tuple[str, str]] = set()
     for path in _iter_python_files(_SRC_ROOT):
         rel = path.relative_to(_SRC_ROOT)
@@ -596,14 +600,14 @@ def test_domain_dependency_layers() -> None:
             if (
                 src_domain in _ZERO_INTERNAL_DEP_MODULES
                 or src_layer < dst_layer
-                or {src_domain, dst_domain} == {"weights", "collectives"}
+                or (src_layer == 1 and dst_layer == 1)
             ):
                 violations.add((rel_posix, f"piper_kernels.{dst_domain}"))
 
     unexpected = sorted(violations - _LEGACY_DOMAIN_LAYER_IMPORTS)
     assert not unexpected, (
-        "Domain layering violation (L0 -> weights/collectives -> ops -> attention, "
-        "no weights <-> collectives edges; move shared GPU helpers to L0 instead): "
+        "Domain layering violation (L0 -> weights/collectives/cache -> ops -> attention, "
+        "no Layer 1 peer edges; move shared GPU helpers to L0 instead): "
         f"{unexpected}"
     )
     stale = sorted(_LEGACY_DOMAIN_LAYER_IMPORTS - violations)
@@ -805,6 +809,7 @@ def test_architecture_detectors_catch_violations() -> None:
     assert _private_feature_target(("weights", "QuantizedWeight")) is None
     assert _private_feature_target(("ops", "prepare_input")) is None
     assert _private_feature_target(("collectives", "CollectiveMailbox")) is None
+    assert _private_feature_target(("cache", "SlotCache")) is None
     assert _private_feature_target(("attention", "piper_attention")) is None
     assert _private_feature_target(("weights", "__all__")) is None
     assert (
@@ -812,6 +817,7 @@ def test_architecture_detectors_catch_violations() -> None:
     )
     assert _private_feature_target(("ops", "_linear", "_ops")) == "piper_kernels.ops._linear"
     assert _private_feature_target(("collectives", "_triton")) == "piper_kernels.collectives"
+    assert _private_feature_target(("cache", "_ops")) == "piper_kernels.cache"
     assert _private_feature_target(("attention", "_piper", "_backend")) == (
         "piper_kernels.attention._piper"
     )

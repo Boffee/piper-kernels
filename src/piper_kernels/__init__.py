@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from . import attention, collectives, ops, weights
+from . import attention, cache, collectives, ops, weights
 from .attention import (
     SparsePiperAttention,
     piper_attention,
@@ -26,6 +26,7 @@ from .ops import (
 __all__ = [
     "SparsePiperAttention",
     "attention",
+    "cache",
     "causal_conv1d",
     "collectives",
     "conv3d",

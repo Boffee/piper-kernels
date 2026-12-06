@@ -55,8 +55,8 @@ across orthogonal formats and variants instead of cloned test directories.
 
 | Check | What it enforces |
 |---|---|
-| Public surface | Only the 6 declared package `__init__.py` modules are unprefixed; `__all__` is consistent |
-| Domain DAG & fire doors | One-way layers (`L0 → weights/collectives → ops → attention`), no `weights ↔ collectives` edges, zero domain-layer or cross-feature `_nvidia/`/`_amd/` violations |
+| Public surface | Only the 7 declared package `__init__.py` modules are unprefixed; `__all__` is consistent |
+| Domain DAG & fire doors | One-way layers (`L0 → weights/collectives/cache → ops → attention`), no Layer 1 peer edges, zero domain-layer or cross-feature `_nvidia/`/`_amd/` violations |
 | Package docs | Every package `__init__.py` carries an overview docstring |
 | `custom_op` manifest & FX ban | All `custom_op`s listed in `_REGISTERED_CUSTOM_OPS`; zero Inductor FX passes |
 | Runtime safety | Every native Triton/Gluon launch wrapped in `device_context`; no raw `math.isfinite`/`isnan`/`isinf` in `src/` |

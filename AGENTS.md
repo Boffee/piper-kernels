@@ -15,9 +15,9 @@ single-node Triton collectives for **Python 3.14**, **PyTorch 2.15**, and **Trit
 
 Match rigor to blast radius, following the one-way layer graph and fire doors enforced by
 [`tests/test_architecture.py`](tests/test_architecture.py) (`L0` shared toolbox →
-`L1 weights` / `collectives` → `L2 ops` → `L3 attention`; no `weights` ↔ `collectives` edges):
+`L1 weights` / `collectives` / `cache` → `L2 ops` → `L3 attention`; no Layer 1 peer edges):
 
-- **Tier 1 — Public & runtime safety boundaries** (the 6 public `__init__.py` surfaces via
+- **Tier 1 — Public & runtime safety boundaries** (the 7 public `__init__.py` surfaces via
   `__all__`, `QuantizedWeight` storage/ABI, `custom_op` schemas, `_validation.py`,
   `device_context`): everything else under `src/piper_kernels/` starts with `_`. Validate
   metadata once before mutating (route scalar finiteness checks through `_validation.py`;
@@ -26,7 +26,7 @@ Match rigor to blast radius, following the one-way layer graph and fire doors en
   never add Inductor FX passes.
 - **Tier 2 — Shared core seams** (`L0` toolbox `_triton/`, `_validation.py`, `_residual/`,
   `_rms_norm/`, `_input_activations/`, `_stochastic_quantization/`, `L1 weights/`,
-  `L1 collectives/`, shared host orchestration): keep interfaces narrow and single-owner.
+  `L1 collectives/`, `L1 cache/`, shared host orchestration): keep interfaces narrow and single-owner.
   Move shared `@triton.jit` / `@gluon.jit` fusion helpers to `L0` (zero runtime speed
   cost); never push one op's or vendor's quirk downward into shared core.
 - **Tier 3 — Leaf features & accelerator compute** (`<domain>/_<feature>/`, `_nvidia/`,

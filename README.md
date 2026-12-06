@@ -53,17 +53,18 @@ and requires Triton unconditionally:
   [AMD validation coverage](docs/environments.md#rocm).
 
 Quantized compute operators (`piper_kernels.attention`, `piper_kernels.ops`,
-in-place weight updates) and GPU-driven Triton collectives
-(`piper_kernels.collectives`) require a [supported GPU](#supported-accelerators)
+in-place weight updates), GPU-driven Triton collectives
+(`piper_kernels.collectives`), and GPU-driven fixed-slot caches
+(`piper_kernels.cache`) require a [supported GPU](#supported-accelerators)
 and raise `ValueError` on CPU or unsupported GPUs before mutating caller-owned
 outputs, KV pools, or state. Top-level `piper_kernels` exports the primary forward-pass
-operators alongside the four domain namespaces (`attention`, `ops`, `weights`,
-`collectives`); weight formats, storage/sharding protocols, and format codecs
+operators alongside the five domain namespaces (`attention`, `cache`, `collectives`,
+`ops`, `weights`); weight formats, storage/sharding protocols, and format codecs
 live under `piper_kernels.weights` (`weights.trellis`). CPU
 support is retained for weight storage/offload (`ConvRotInt8Tensor.from_hp`,
 `from_quantized`, `from_storage`, `as_storage`, `dequantize`, sharding,
 row-slice planning, pinning), `TrellisKVPagePool` / `trellis_kv_storage_specs`
-host staging, `merge_attention_lse`, `sparse_piper_coarse_residual`, row-only
+and `SlotCache` / `slot_cache_storage_specs` host staging, `merge_attention_lse`, `sparse_piper_coarse_residual`, row-only
 quantized `F.embedding` lookups (including `mmap` host tables), plain dense
 `torch.Tensor` linear/FFN/Conv3D calls, and `meta`/`FakeTensorMode` tracing.
 
