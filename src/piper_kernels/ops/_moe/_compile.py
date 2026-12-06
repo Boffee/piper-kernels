@@ -10,12 +10,14 @@ import triton
 from triton.backends.compiler import GPUTarget
 
 from piper_kernels._input_activations import ActivationSpec
+from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_options
 from piper_kernels._triton.primitives import (
     TRITON_FLOAT_POINTER_TYPES,
     TritonCompileFn,
     default_triton_compile,
 )
 from piper_kernels._triton.targets import (
+    GFX120X_ARCHITECTURES,
     AcceleratorTarget,
     rdna4_int8_accumulator_seed,
 )
@@ -190,6 +192,7 @@ def _compile_int8_activate_quant(
         is_amd_hip=cfg.accel.is_amd_hip,
     )
     split_i = _schedule.use_int8_activate_split(num_pairs, cfg.intermediate_size)
+    fence_opts = lds_only_fence_options(cfg.accel.is_hip_architecture(*GFX120X_ARCHITECTURES))
     compiled: dict[str, triton.compiler.CompiledKernel] = {
         key: _compile_kernel(
             cfg,
@@ -210,7 +213,7 @@ def _compile_int8_activate_quant(
                 "rot_out_ptr": _opt_ptr(split_i, "*fp32"),
                 "partial_amax_ptr": _opt_ptr(split_i, "*fp32"),
             },
-            options={"num_warps": num_warps},
+            options={"num_warps": num_warps, **fence_opts},
         )
     }
     if split_i:
@@ -228,7 +231,7 @@ def _compile_int8_activate_quant(
                 "q_out_ptr": "*i8",
                 "scale_out_ptr": "*fp32",
             },
-            options={"num_warps": num_warps},
+            options={"num_warps": num_warps, **fence_opts},
         )
     return compiled
 

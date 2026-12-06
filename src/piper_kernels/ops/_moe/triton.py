@@ -17,6 +17,7 @@ import triton
 from piper_kernels._input_activations import ActivationSpec
 from piper_kernels._triton.runtime import device_context
 from piper_kernels._triton.targets import (
+    GFX120X_ARCHITECTURES,
     AcceleratorTarget,
     rdna4_int8_accumulator_seed,
 )
@@ -454,6 +455,7 @@ def _run_w8a8_chunk(
         has_slot_map=routing.has_slot_map,
         use_compact_map=False,
         accelerator_backend=ctx.target.backend,
+        lds_only_fences=ctx.target.is_hip_architecture(*GFX120X_ARCHITECTURES),
     )
     del mid
     if launch_fused_down is not None:
@@ -743,6 +745,7 @@ def _run_int8_prefill_chunk(
             has_slot_map=False,
             use_compact_map=True,
             accelerator_backend=ctx.target.backend,
+            lds_only_fences=ctx.target.is_hip_architecture(*GFX120X_ARCHITECTURES),
         )
         return act_q, act_s
 
