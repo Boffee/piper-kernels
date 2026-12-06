@@ -16,6 +16,11 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- `piper_kernels.ops`: optimized NVIDIA SM80+ `M=1` ConvRot Trellis `moe_ffn` fused `down_proj`
+  for non-multiple-of-4 `top_k` (`top_k % 4 in (1, 2)`) and variable-row bitrates via a
+  1-row-per-warp cooperative remainder-expert tail (split-K on `rem=1`, 2-expert parallel on
+  `rem=2`) and a per-row predicated unified 2-stage `block_size=256` decode loop with zero
+  register spills across `sm_80..sm_121` (#543).
 - `piper_kernels.ops`: fused `M=1` `moe_router` into a single Split-K Triton kernel with
   finishing-CTA exact `tl.topk` selection and piggybacked single shared-expert gating,
   eliminating `_moe_router_topk_kernel` launches for single-token decode (#543).
