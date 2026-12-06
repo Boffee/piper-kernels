@@ -212,6 +212,8 @@ def test_amd_activated_preparation_compiles(
         "up_first": False,
         "is_clamped": parameterized,
         "has_affine": parameterized,
+        "rows": None,
+        "use_amd_wave32": False,
         **({} if static else {"static_scale_ptr": None}),
     }
     source = ASTSource(
@@ -303,6 +305,7 @@ def _assert_amd_split_k_compiles_without_spills(
         "has_static_scale": static,
         "is_clamped": is_clamped,
         "has_affine": has_affine,
+        "use_amd_wave32": True,
     }
     compiled = triton.compile(
         ASTSource(kernels_weights.rotate_quantize_split_k_kernel, signature, constexprs=constexprs),
@@ -393,6 +396,7 @@ def _assert_amd_streaming_rows_compiles_without_spills(
                 "up_first": up_first,
                 "is_clamped": is_clamped,
                 "has_affine": has_affine,
+                "use_amd_wave32": True,
             },
         ),
         target=GPUTarget("hip", architecture, 32),
@@ -834,5 +838,233 @@ def test_amd_multi_projection_compiles_without_spills(
     assert int(priv_size.group(1)) == 0
     if rows > 2:
         assert "v_wmma_i32" in amdgcn
+    if rocm_fences_only_lds():
+        assert "global_inv" not in amdgcn
+
+
+@pytest.mark.parametrize("architecture", ["gfx1200", "gfx1201"])
+@pytest.mark.parametrize(
+    ("block0", "group_size", "dtype", "activation"),
+    [
+        (256, 16, "*bf16", None),
+        (512, 64, "*fp16", None),
+        (2048, 256, "*bf16", None),
+        (4096, 256, "*bf16", "swiglu"),
+        (2048, 256, "*bf16", "gelu_tanh"),
+    ],
+    ids=[
+        "plain-k256-gs16-bf16",
+        "plain-k512-gs64-fp16",
+        "plain-k2048-gs256-bf16",
+        "swiglu-k4096-bf16",
+        "gelu-k2048-bf16",
+    ],
+)
+def test_amd_wave32_rotate_quantize_compiles_without_spills_or_rotation_lds(
+    architecture: str,
+    block0: int,
+    group_size: int,
+    dtype: str,
+    activation: str | None,
+) -> None:
+    """Audit wave32 ds_bpermute_b32 ConvRot inside rotate_quantize_rows_kernel."""
+    source = ASTSource(
+        kernels_weights.rotate_quantize_rows_kernel,
+        {
+            "x_ptr": dtype,
+            "q_ptr": "*i8",
+            "scale_ptr": "*fp32",
+            "row_width": "i32",
+            "gate_bound": "fp32",
+            "up_bound": "fp32",
+            "gate_alpha": "fp32",
+            "up_bias": "fp32",
+            "rows": "i32",
+        },
+        constexprs={
+            "block0": block0,
+            "block1": 0,
+            "block2": 0,
+            "group_size": group_size,
+            "inverse_sqrt_group": group_size**-0.5,
+            "activation_fn": activation,
+            "accelerator_backend": "hip",
+            "static_scale_ptr": None,
+            "fold_norm_into_scale": False,
+            "up_first": False,
+            "is_clamped": False,
+            "has_affine": False,
+            "use_amd_wave32": True,
+        },
+        attrs={(0,): [["tt.divisibility", 16]], (1,): [["tt.divisibility", 16]]},
+    )
+    compiled = triton.compile(
+        source,
+        target=GPUTarget("hip", architecture, 32),
+        options={
+            "num_warps": block0 // 256,
+            **amd_compiler_workarounds.lds_only_fence_options(True),
+        },
+    )
+    amdgcn = compiled.asm["amdgcn"]
+    assert compiled.asm["hsaco"]
+    assert "ds_bpermute_b32" in amdgcn
+    assert "sizePerThread = [1], threadsPerWarp = [32]" in compiled.asm["ttgir"]
+    assert compiled.metadata.shared <= 64
+    assert ".vgpr_spill_count: 0" in amdgcn
+    assert ".private_segment_fixed_size: 0" in amdgcn
+    if rocm_fences_only_lds():
+        assert "global_inv" not in amdgcn
+
+
+@pytest.mark.parametrize("architecture", ["gfx1200", "gfx1201"])
+@pytest.mark.parametrize(
+    ("block_g", "block_k", "group_size", "dtype", "flags"),
+    [
+        (
+            1,
+            2048,
+            256,
+            "*bf16",
+            {
+                "has_residual": True,
+                "has_rms_norm": True,
+                "has_norm_weight": True,
+                "has_norm_out": True,
+            },
+        ),
+        (
+            1,
+            4096,
+            256,
+            "*fp16",
+            {
+                "has_residual": True,
+                "has_rms_norm": True,
+                "has_norm_weight": True,
+                "has_norm_weight_offset": True,
+            },
+        ),
+        (
+            32,
+            128,
+            256,
+            "*bf16",
+            {
+                "has_rms_norm": True,
+                "has_norm_weight": True,
+                "is_grouped_weight": True,
+                "grouped_in_row": True,
+                "has_norm_gate": True,
+            },
+        ),
+        (
+            1,
+            4096,
+            256,
+            "*bf16",
+            {
+                "has_rms_norm": False,
+                "has_norm_gate": True,
+                "gate_is_sigmoid": True,
+                "gate_broadcast_width": 128,
+                "has_static_scale": True,
+            },
+        ),
+        (
+            1,
+            2048,
+            256,
+            "*bf16",
+            {
+                "has_residual": True,
+                "has_rms_norm": True,
+                "has_norm_weight": True,
+                "single_pass": False,
+            },
+        ),
+    ],
+    ids=[
+        "res-norm-nout-k2048-bf16",
+        "res-norm-offset-k4096-fp16",
+        "grp32x128-silu-k4096-bf16",
+        "input-gate-bcast128-static-k4096",
+        "two-pass-wide-k-bf16",
+    ],
+)
+def test_amd_wave32_fused_norm_prepare_compiles_without_spills_or_rotation_lds(
+    architecture: str,
+    block_g: int,
+    block_k: int,
+    group_size: int,
+    dtype: str,
+    flags: dict[str, object],
+) -> None:
+    """Audit wave32 ds_bpermute_b32 ConvRot inside rms_norm_rotate_quantize_rows_kernel."""
+    constexprs: dict[str, object] = {
+        "group_size": group_size,
+        "has_residual": False,
+        "has_rms_norm": False,
+        "has_norm_weight": False,
+        "is_grouped_weight": False,
+        "grouped_in_row": False,
+        "has_norm_weight_offset": False,
+        "has_norm_gate": False,
+        "gate_is_sigmoid": False,
+        "has_norm_out": False,
+        "has_static_scale": False,
+        "single_pass": True,
+        "block_g": block_g,
+        "block_k": block_k,
+        "accelerator_backend": "hip",
+        "reciprocal_scale": True,
+        "all_row_contiguous": True,
+        "gate_broadcast_width": 1,
+        "use_amd_wave32": True,
+        **flags,
+    }
+    source = ASTSource(
+        kernels_weights.rms_norm_rotate_quantize_rows_kernel,
+        {
+            "x_ptr": dtype,
+            "res_ptr": dtype if constexprs["has_residual"] else "*i8",
+            "w_ptr": dtype,
+            "gate_ptr": dtype,
+            "norm_out_ptr": dtype if constexprs["has_norm_out"] else "*i8",
+            "q_ptr": "*i8",
+            "scale_ptr": "*fp32",
+            "static_scale_ptr": "*fp32",
+            "rows": "i32",
+            "row_width": "i32",
+            "num_groups": "i32",
+            "group_dim": "i32",
+            "sx_row": "i32",
+            "sr_row": "i32",
+            "sw_group": "i32",
+            "sw": "i32",
+            "sg_row": "i32",
+            "sn_row": "i32",
+            "eps": "fp32",
+            "weight_offset": "fp32",
+        },
+        constexprs=constexprs,
+        attrs={(i,): [["tt.divisibility", 16]] for i in range(8)},
+    )
+    tile_elems = block_g * block_k
+    compiled = triton.compile(
+        source,
+        target=GPUTarget("hip", architecture, 32),
+        options={
+            "num_warps": tile_elems // 256,
+            **amd_compiler_workarounds.lds_only_fence_options(True),
+        },
+    )
+    amdgcn = compiled.asm["amdgcn"]
+    assert compiled.asm["hsaco"]
+    assert "ds_bpermute_b32" in amdgcn
+    assert "sizePerThread = [1], threadsPerWarp = [32]" in compiled.asm["ttgir"]
+    assert compiled.metadata.shared <= 64
+    assert ".vgpr_spill_count: 0" in amdgcn
+    assert ".private_segment_fixed_size: 0" in amdgcn
     if rocm_fences_only_lds():
         assert "global_inv" not in amdgcn

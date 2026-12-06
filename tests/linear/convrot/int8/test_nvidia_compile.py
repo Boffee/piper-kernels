@@ -52,6 +52,8 @@ def test_nvidia_preparation_compiles_without_a_device(architecture, static):
             "up_first": False,
             "is_clamped": False,
             "has_affine": False,
+            "rows": None,
+            "use_amd_wave32": False,
             **({} if static else {"static_scale_ptr": None}),
         },
     )
@@ -104,6 +106,7 @@ def _assert_nvidia_split_k_compiles_without_spills(
         "has_static_scale": static,
         "is_clamped": is_clamped,
         "has_affine": has_affine,
+        "use_amd_wave32": False,
     }
     compiled, spill_stores = compile_with_spill_stores(
         ASTSource(kernels_weights.rotate_quantize_split_k_kernel, signature, constexprs=constexprs),
@@ -191,6 +194,7 @@ def _assert_nvidia_streaming_rows_compiles_without_spills(
                 "up_first": False,
                 "is_clamped": is_clamped,
                 "has_affine": has_affine,
+                "use_amd_wave32": False,
             },
         ),
         GPUTarget("cuda", architecture, 32),

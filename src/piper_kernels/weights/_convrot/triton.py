@@ -16,6 +16,13 @@ import triton.language as tl
 from piper_kernels._input_activations.triton import gelu_tanh, swiglu
 from piper_kernels._triton.runtime import device_context
 
+from ._amd.triton import (
+    rdna4_wave32_grid_x,
+    rdna4_wave32_num_warps,
+    rotate_hadamard_wave32,
+    supports_rdna4_wave32_rotation,
+)
+
 
 @triton.jit
 def rotate_hadamard_stage(
@@ -55,8 +62,11 @@ def rotate_hadamard_groups(
     block_size: tl.constexpr,
     group_size: tl.constexpr,
     normalize: tl.constexpr = False,
+    use_amd_wave32: tl.constexpr = False,
 ):
     """Apply every H4 factor within independent ConvRot groups."""
+    if use_amd_wave32:
+        return rotate_hadamard_wave32(values, block_size, group_size, normalize)
     values = rotate_hadamard_stage(values, block_size, tl.constexpr(1), normalize)
     values = rotate_hadamard_stage(values, block_size, tl.constexpr(4), normalize)
     if group_size >= 64:
@@ -86,6 +96,7 @@ def load_activated_rotated_chunk(
     up_bias=0.0,
     is_clamped: tl.constexpr = False,
     has_affine: tl.constexpr = False,
+    use_amd_wave32: tl.constexpr = False,
 ):
     """Load, optionally activate, and rotate one group-aligned row slice."""
     offsets = chunk_start + chunk_offsets
@@ -125,7 +136,13 @@ def load_activated_rotated_chunk(
     elif activation_fn == "gelu_tanh":
         values = gelu_tanh(values, accelerator_backend)
 
-    values = rotate_hadamard_groups(values, chunk_size, group_size, normalize=normalize_per_stage)
+    values = rotate_hadamard_groups(
+        values,
+        chunk_size,
+        group_size,
+        normalize=normalize_per_stage,
+        use_amd_wave32=use_amd_wave32,
+    )
     if not normalize_per_stage:
         values *= inverse_sqrt_group
     return values
@@ -175,8 +192,11 @@ def rotate_input(
 
 __all__ = [
     "load_activated_rotated_chunk",
+    "rdna4_wave32_grid_x",
+    "rdna4_wave32_num_warps",
     "rotate_groups_kernel",
     "rotate_hadamard_groups",
     "rotate_hadamard_stage",
     "rotate_input",
+    "supports_rdna4_wave32_rotation",
 ]
