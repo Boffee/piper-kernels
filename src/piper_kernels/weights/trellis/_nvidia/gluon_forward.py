@@ -4,7 +4,7 @@ One Gluon launch executes all ``T`` V=2 steps for a batch, packing two rows per 
 word (``half2``) in registers, shared memory, and L2 workspace. Weights are pre-normalized
 once by the caller as ``(w / p2) * FP16_SCALE`` with shape ``[N, T, 2]``, and
 ``scale_codes`` holds the 6-bit integer block scale ``m_b = code & 63`` (``[N]``). Every
-step decodes each state via the parallel 24-bit 1MAD hash and exact ``Fix8+Rnd`` integer
+step decodes each state via the parallel 24-bit multiplicative hash and exact ``Fix8+Rnd`` integer
 scaling ``q_i = (n_i * m_b + 128) >> 8`` into native ``half2`` values and evaluates
 ``(w0 - q0)^2 + (w1 - q1)^2`` without host-managed step loops.
 
@@ -49,15 +49,15 @@ from .._layout import (
     BLOCK_SCALE_MASK,
     BLOCK_SCALE_ROUND,
     BLOCK_SCALE_SHIFT,
-    LCG_MULTIPLIER,
-    LCG_MULTIPLIER_2,
+    HASH_MULTIPLIER_0,
+    HASH_MULTIPLIER_1,
     VECTOR_DIM,
 )
 
 if (
     VECTOR_DIM != 2
-    or LCG_MULTIPLIER != 0x009E3779
-    or LCG_MULTIPLIER_2 != 0x00DA9423
+    or HASH_MULTIPLIER_0 != 0x009E3779
+    or HASH_MULTIPLIER_1 != 0x00DA9423
     or BLOCK_SCALE_MASK != 63
     or BLOCK_SCALE_ROUND != 128
     or BLOCK_SCALE_SHIFT != 8
@@ -150,7 +150,7 @@ def _bp_bytes(step_bits: int) -> int:
 
 @gluon.constexpr_function
 def _decode_v2_h2_asm() -> str:
-    """Parallel 24-bit 1MAD + fused Fix8+Rnd ``dp4a`` + ``0x5000`` ``prmt`` FP16x2 decode.
+    """Parallel 24-bit hash + fused Fix8+Rnd ``dp4a`` + ``0x5000`` ``prmt`` FP16x2 decode.
 
     ``$3`` is ``mb_x4 = mb * 0x01010101`` so ``u = dp4a.s32.s32(mb_x4, h, 32896)`` places
     ``q + 128`` in unsigned byte 1 (``u >> 8 in [2, 253]``). Combining byte 1 with ``0x5000``

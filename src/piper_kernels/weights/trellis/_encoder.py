@@ -5,14 +5,14 @@ against the format's exact fixed-point INT8 decode ``q = (n * m_b + 128) >> 8``
 (``m_b in [1, 63]``) in three stages:
 
 1. **Analytical scale selection** (fused Triton): a 17-point log-grid search of a
-   Bennett-style 1MAD distortion + tail-clipping proxy picks each block's target
+   Bennett-style 4-byte-sum distortion + tail-clipping proxy picks each block's target
    scale ``best_s`` and capped peak, then scores 29 row-scale multipliers
    ``m · s_c0`` (INT8 error plus trellis error at snapped ``m_b in [1, 63]``) to
    fix the row scale ``p2`` and initial uint8 ``block_scales`` code.
 2. **Coarse cost check:** one cost-only ``FP16x2`` Viterbi pass (``COST_ONLY``,
    no backpointers or traceback) at ``L_coarse`` (12 for ``k <= 10``, 14 for
    ``k in {11, 12}``) over the 5 nearest ``m_b`` codes (``radius=2``) picks each
-   block's winning ``m_b`` against actual V=2 parallel-1MAD trellis dynamics.
+   block's winning ``m_b`` against actual V=2 trellis dynamics.
 3. **Final L=18 pass & ``m_b`` refit:** QTIP Algorithm 4's wrap overlap over
    ``2 · span`` V=2 steps around the boundary, one constrained 18-bit ``FP16x2``
    Viterbi pass, and a fused exact integer refit over the 17 nearest ``m_b`` codes
@@ -47,7 +47,7 @@ from ._layout import (
 )
 from ._nvidia.gluon_forward import FP16_SCALE, run_viterbi
 from ._reference import decode_states
-from ._triton import _decode_lcg_numerator_pair_i32
+from ._triton import _decode_code_numerator_pair_i32
 
 _MIN_SCALE = 1e-8
 _OVERLAP_WINDOW = 24
@@ -89,7 +89,7 @@ def _estimate_block_scales_kernel(
     c_q,
     block_size: tl.constexpr,
 ):
-    """Per-block 17-point log-grid search of the 1MAD Bennett + tail-clipping proxy."""
+    """Per-block 17-point log-grid search of the 4-byte-sum Bennett + tail-clipping proxy."""
     bid = tl.program_id(0)
     if bid >= num_blocks:
         return
@@ -182,7 +182,7 @@ def _refit_block_scale_kernel(
     w0 = tl.load(w_ptr + bid * (num_steps * 2) + t * 2).to(tl.float32)
     w1 = tl.load(w_ptr + bid * (num_steps * 2) + t * 2 + 1).to(tl.float32)
     st = tl.load(states_ptr + bid * num_steps + t).to(tl.uint32)
-    n0, n1 = _decode_lcg_numerator_pair_i32(st, use_dp4a=True)
+    n0, n1 = _decode_code_numerator_pair_i32(st, use_dp4a=True)
     p2 = tl.load(p2_ptr + bid).to(tl.float32)
     w0_scaled = w0 / p2
     w1_scaled = w1 / p2

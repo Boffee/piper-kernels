@@ -10,8 +10,8 @@ and its encoder; the
 shows the API.
 
 Trellis v4 is a **universal single-decoder** 2-D vector trellis (`VECTOR_DIM = 2`,
-`STATE_BITS = 18`) using a parallel 24-bit zero-increment 1MAD hash
-(`0x009E3779`, `0x00DA9423`, derived from QTIP,
+`STATE_BITS = 18`) using a parallel 24-bit multiplicative hash
+(`0x009E3779`, `0x00DA9423`, derived from QTIP's byte-sum codebook,
 [Tseng et al., 2024, arXiv:2406.11235](https://arxiv.org/abs/2406.11235)) with signed
 `int8` byte sums and an exact 6-bit fixed-point integer block scale (`Fix8+Rnd`). Every
 block is tail-biting, guard-free (`WRAP_GUARD_BYTES = 0`), 4-byte-aligned, and supports
@@ -81,7 +81,7 @@ circularly modulo `B` (word-wise `fw1 = (fw0 + 1) % wpb`).
    - **4-state 64-bit window fast path (`2.5–3.0 bpw`):** At `step_bits ∈ {5, 6}` (`bytes ∈ {80, 96}`
      at `T = 256`), 4 consecutive states span at most 36 bits from `o_{4t}`, extracting cleanly from
      one 64-bit `(w1:w0)` pair (`2` cross-lane shuffles).
-3. **Parallel 24-bit signed-byte 1MAD hash.** Each 18-bit state `s_t` emits two signed
+3. **Parallel 24-bit multiplicative hash.** Each 18-bit state `s_t` emits two signed
    numerators `(n_{2t}, n_{2t+1}) ∈ [-512, +508]^2`:
    ```text
    h0 = (0x009E3779 * s_t) & 0xFFFFFFFF
@@ -193,7 +193,7 @@ at `4.53125` (`144` bytes) a block stores 144 code bytes (`step_bits = 9`); at `
 The [encoder](_encoder.py) reverses V=2 step order into the persistent Viterbi solver,
 packs guard-free circular little-endian 18-bit bitstreams, and minimizes squared error
 against exact Fix8+Rnd INT8 weights in the rotated basis:
-1. Stage 1 analytically estimates per-block scales from a Bennett 1MAD + tail-clipping
+1. Stage 1 analytically estimates per-block scales from a Bennett 4-byte-sum + tail-clipping
    proxy and selects each row's scale across 29 multipliers (snapping `m_b ∈ [1..63]`).
 2. Stage 2 runs a cost-only coarse Viterbi check (`L = 14` for `k <= 10`, `L = 16` for
    `k ∈ {11, 12}`) over the 5 nearest `m_b` codes (`radius = 2`).

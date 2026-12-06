@@ -6,8 +6,8 @@ import torch
 
 from ._pool import (
     SIGNED_HADAMARD_MASK_256,
+    TRELLIS_KV_CODE_HASH_MULTIPLIER,
     TRELLIS_KV_CODE_OFFSET,
-    TRELLIS_KV_LCG_M1,
     TRELLIS_KV_MB_FIXED,
     TRELLIS_KV_SPARSE_BLOCK_TOKENS,
     TRELLIS_KV_STATE_BITS,
@@ -68,7 +68,7 @@ def _decode_side(
     w1 = words_ext[:, word_idx + 1]
     win = ((w0 >> bit_off) | (w1 << (32 - bit_off))) & l_mask
 
-    h0 = (win * TRELLIS_KV_LCG_M1) & 0xFFFFFFFF
+    h0 = (win * TRELLIS_KV_CODE_HASH_MULTIPLIER) & 0xFFFFFFFF
     bsum = (h0 & 0xFF) + ((h0 >> 8) & 0xFF) + ((h0 >> 16) & 0xFF) + ((h0 >> 24) & 0xFF)
     q_int = ((bsum - TRELLIS_KV_CODE_OFFSET) * TRELLIS_KV_MB_FIXED + 128) >> 8
 

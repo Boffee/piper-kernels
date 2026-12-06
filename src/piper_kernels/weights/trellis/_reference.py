@@ -2,7 +2,8 @@
 
 Every step extracts an 18-bit circular little-endian window from a guard-free
 4-byte-aligned block stream and decodes two INT8 weights via the parallel 24-bit
-signed-byte 1MAD hash and fixed-point 6-bit block scale ``m_b = block_scale & 63``.
+multiplicative hash with signed-byte sums and fixed-point 6-bit block scale
+``m_b = block_scale & 63``.
 """
 
 from __future__ import annotations
@@ -13,8 +14,8 @@ from ._layout import (
     BLOCK_SCALE_MASK,
     BLOCK_SCALE_ROUND,
     BLOCK_SCALE_SHIFT,
-    LCG_MULTIPLIER,
-    LCG_MULTIPLIER_2,
+    HASH_MULTIPLIER_0,
+    HASH_MULTIPLIER_1,
     STATE_BITS,
     STATE_MASK,
     VECTOR_DIM,
@@ -41,10 +42,10 @@ def compute_states(bitstreams: torch.Tensor, layout: TrellisLayout) -> torch.Ten
 
 
 def compute_code_numerator_pairs(states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """Parallel 24-bit 1MAD signed-byte numerators ``(n0, n1)`` in ``[-512, 508]``."""
+    """Parallel 24-bit mul-hash signed-byte numerators ``(n0, n1)`` in ``[-512, 508]``."""
     st = states.to(torch.int64)
-    h0 = (st * LCG_MULTIPLIER) & 0xFFFFFFFF
-    h1 = (st * LCG_MULTIPLIER_2) & 0xFFFFFFFF
+    h0 = (st * HASH_MULTIPLIER_0) & 0xFFFFFFFF
+    h1 = (st * HASH_MULTIPLIER_1) & 0xFFFFFFFF
     h0_s = h0 ^ 0x80808080
     h1_s = h1 ^ 0x80808080
     n0 = (h0_s & 255) + ((h0_s >> 8) & 255) + ((h0_s >> 16) & 255) + (h0_s >> 24) - 512
@@ -53,7 +54,7 @@ def compute_code_numerator_pairs(states: torch.Tensor) -> tuple[torch.Tensor, to
 
 
 def compute_code_numerators(states: torch.Tensor) -> torch.Tensor:
-    """Interleaved 1MAD signed-byte numerators ``[..., num_steps * 2]`` in ``[-512, 508]``."""
+    """Interleaved signed-byte code numerators ``[..., num_steps * 2]`` in ``[-512, 508]``."""
     n0, n1 = compute_code_numerator_pairs(states)
     return torch.stack((n0, n1), dim=-1).flatten(-2)
 
