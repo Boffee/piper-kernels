@@ -92,13 +92,28 @@ class AttentionPlan:
     tail_block_n: int
     tail_target_ctas: int
     tail_num_warps: int
-    tail_num_stages: int | None
-    reduce_config: Callable[[bool, int], tuple[int, int]]
+    tail_num_stages: int
     frozen_kernel: Any
     frozen_kwargs: dict[str, object]
     sparse_union_hash: SparseUnionHashConfig | None = None
-    compact_m_out: bool = False
+    reduce_block_s32_warps: int = 4
     reduce_stage1_max_rows: int = 0
+
+
+def _select_reduce_config(
+    has_frozen: bool,
+    eff_split_k: int,
+    *,
+    block_s32_warps: int,
+) -> tuple[int, int]:
+    """Select ``(BLOCK_S, num_warps)`` for ``_split_kv_reduce_unrotate_kernel``."""
+    if (not has_frozen) or eff_split_k <= 4:
+        return 4, 1
+    if eff_split_k > 16:
+        return 32, block_s32_warps
+    if eff_split_k > 8:
+        return 16, 4
+    return 8, 2
 
 
 EncoderPlanner = Callable[[torch.device, int], EncoderPlan]
@@ -582,7 +597,7 @@ def run_trellis_kv_attention_driver(  # noqa: PLR0912, PLR0913, PLR0915
             needs_fallback = False
             use_hash_union = False
             fallback_plan: AttentionPlan | None = None
-            use_compact_m_out = plan.compact_m_out and (not use_sparse_union)
+            use_compact_m_out = (plan.block_m == 16) and (not use_sparse_union)
             if union_cfg is not None:
                 frozen_group_q, _union_bm, max_union_ratio = union_cfg
                 n_union_groups = triton.cdiv(seq_q, frozen_group_q)
@@ -843,9 +858,6 @@ def run_trellis_kv_attention_driver(  # noqa: PLR0912, PLR0913, PLR0915
             tail_lse = torch.empty(
                 (batch, h_eff_tail, tail_split_k, m_pad_tail), dtype=torch.float32, device=dev
             )
-            tail_launch_kwargs: dict[str, object] = {"num_warps": plan.tail_num_warps}
-            if plan.tail_num_stages is not None:
-                tail_launch_kwargs["num_stages"] = plan.tail_num_stages
             _live_tail_attn_kernel[(m_blocks_t, batch * h_eff_tail, tail_split_k)](
                 query,
                 tail_key,
@@ -877,7 +889,8 @@ def run_trellis_kv_attention_driver(  # noqa: PLR0912, PLR0913, PLR0915
                 BLOCK_M=block_m_t,
                 BLOCK_N=block_n_t,
                 D=head_dim,
-                **tail_launch_kwargs,
+                num_warps=plan.tail_num_warps,
+                num_stages=plan.tail_num_stages,
             )
 
         sinks_arg = sinks if sinks is not None else final_lse
@@ -920,7 +933,9 @@ def run_trellis_kv_attention_driver(  # noqa: PLR0912, PLR0913, PLR0915
             reduce_m_out = 1
             reduce_split_k = num_chunks
             reduce_frozen_flat = True
-        reduce_block_s, reduce_num_warps = plan.reduce_config(has_frozen, reduce_split_k)
+        reduce_block_s, reduce_num_warps = _select_reduce_config(
+            has_frozen, reduce_split_k, block_s32_warps=plan.reduce_block_s32_warps
+        )
         _split_kv_reduce_unrotate_kernel[(total_rows,)](
             reduce_out_rot,
             reduce_lse,

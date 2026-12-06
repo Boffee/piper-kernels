@@ -11,7 +11,7 @@ from piper_kernels._triton.targets import AcceleratorTarget
 from .._pool import TRELLIS_KV_STATE_BITS
 from ..driver import AttentionPlan, SparseUnionHashConfig
 from .decode_kernel import _trellis_decode_m0_rdna4_kernel
-from .policy import select_decode_schedule, select_reduce_config, select_split_k
+from .policy import select_decode_schedule, select_split_k
 from .prefill_kernel import _trellis_prefill_m1_rdna4_kernel
 from .sparse_union import (
     RDNA4_SPARSE_UNION_HASH_CAP,
@@ -44,9 +44,6 @@ def plan_attention_rdna4(
             schedule=schedule,
         )
 
-    def _reduce_cfg(has_frozen: bool, eff_split_k: int) -> tuple[int, int]:
-        return select_reduce_config(has_frozen, eff_split_k, schedule=schedule)
-
     return AttentionPlan(
         block_m=schedule.block_m,
         tile_tokens=schedule.tile_tokens,
@@ -55,8 +52,7 @@ def plan_attention_rdna4(
         tail_block_n=schedule.tail_block_n,
         tail_target_ctas=max(1, num_wgps * 4),
         tail_num_warps=schedule.tail_num_warps,
-        tail_num_stages=None,
-        reduce_config=_reduce_cfg,
+        tail_num_stages=schedule.tail_num_stages,
         frozen_kernel=(
             _trellis_decode_m0_rdna4_kernel
             if schedule.mode == 0
@@ -80,6 +76,8 @@ def plan_attention_rdna4(
                 **lds_only_fence_options(True),
             },
         ),
+        # num_warps=8 at BLOCK_S=32 keeps D=256 reduce zero-spill on gfx1200/gfx1201.
+        reduce_block_s32_warps=8,
     )
 
 

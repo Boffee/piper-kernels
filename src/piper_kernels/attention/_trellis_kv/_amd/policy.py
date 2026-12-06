@@ -25,8 +25,7 @@ class TrellisKVRdna4DecodeSchedule:
     tail_block_m: int
     tail_block_n: int
     tail_num_warps: int
-    reduce_min_splits_16: int = 16
-    reduce_min_splits_32: int = 32
+    tail_num_stages: int = 1
 
 
 def supports_target(target: AcceleratorTarget) -> bool:
@@ -34,12 +33,13 @@ def supports_target(target: AcceleratorTarget) -> bool:
     return sys.platform in ("linux", "win32") and target.is_hip_architecture(*GFX120X_ARCHITECTURES)
 
 
-def _select_tail_block_m(tail_m_real: int) -> int:
-    if tail_m_real <= 16:
-        return 16
-    if tail_m_real <= 32:
-        return 32
-    return 64
+def _select_tail_schedule(head_dim: int, tail_m_real: int) -> tuple[int, int, int, int]:
+    """Choose zero-spill ``(block_m, block_n, num_warps, num_stages)`` for RDNA4 live tail."""
+    if head_dim == 256:
+        return 16, 16, 4, 1
+    if tail_m_real <= 128:
+        return 16, 32, 8, 1
+    return 32, 32, 4, 1
 
 
 def select_decode_schedule(
@@ -57,6 +57,7 @@ def select_decode_schedule(
     16 warps -> 1 CTA/WGP at bm=256).
     """
     eff_tail_m = m_real if tail_m_real is None else tail_m_real
+    tail_bm, tail_bn, tail_nw, tail_stg = _select_tail_schedule(head_dim, eff_tail_m)
     if m_real <= 16:
         mode, block_m, num_warps, ctas_per_wgp, max_splits = 0, 16, 4, 8, 128
     elif m_real <= 64:
@@ -72,9 +73,10 @@ def select_decode_schedule(
         tile_tokens=64,
         target_ctas_per_wgp=ctas_per_wgp,
         max_splits=max_splits,
-        tail_block_m=_select_tail_block_m(eff_tail_m),
-        tail_block_n=32 if head_dim == 256 else 64,
-        tail_num_warps=4,
+        tail_block_m=tail_bm,
+        tail_block_n=tail_bn,
+        tail_num_warps=tail_nw,
+        tail_num_stages=tail_stg,
     )
 
 
@@ -100,22 +102,6 @@ def select_split_k(
     desired = min(max(1, max_splits), max(splits_for_cu, splits_for_full))
     tiles_per_split = (total_tiles + desired - 1) // desired
     return max(1, (total_tiles + tiles_per_split - 1) // tiles_per_split)
-
-
-def select_reduce_config(
-    has_frozen: bool,
-    eff_split_k: int,
-    *,
-    schedule: TrellisKVRdna4DecodeSchedule | None = None,
-) -> tuple[int, int]:
-    """Select ``(BLOCK_S, num_warps)`` for ``_split_kv_reduce_unrotate_kernel`` on RDNA4."""
-    min_16 = 16 if schedule is None else schedule.reduce_min_splits_16
-    min_32 = 32 if schedule is None else schedule.reduce_min_splits_32
-    if has_frozen and eff_split_k >= min_32:
-        return 32, 4
-    if has_frozen and eff_split_k >= min_16:
-        return 16, 4
-    return 1, 1
 
 
 def select_sparse_union_schedule(
@@ -154,7 +140,6 @@ def select_sparse_union_schedule(
 __all__ = [
     "TrellisKVRdna4DecodeSchedule",
     "select_decode_schedule",
-    "select_reduce_config",
     "select_sparse_union_schedule",
     "select_split_k",
     "supports_target",

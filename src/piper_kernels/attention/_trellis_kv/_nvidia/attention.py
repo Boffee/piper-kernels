@@ -23,16 +23,6 @@ from .sparse_union import (
 )
 
 
-def _reduce_config_nvidia(has_frozen: bool, eff_split_k: int) -> tuple[int, int]:
-    if (not has_frozen) or eff_split_k < 4:
-        return 1, 1
-    if eff_split_k > 16:
-        return 32, 4
-    if eff_split_k > 8:
-        return 16, 4
-    return 8, 2
-
-
 def plan_attention_nvidia(
     device: torch.device,
     head_dim: int,
@@ -71,7 +61,6 @@ def plan_attention_nvidia(
         tail_target_ctas=max(1, num_sms * 2),
         tail_num_warps=schedule.tail_num_warps,
         tail_num_stages=schedule.tail_num_stages,
-        reduce_config=_reduce_config_nvidia,
         frozen_kernel=(
             _trellis_decode_m0_nvidia_kernel
             if schedule.mode == 0
@@ -88,7 +77,6 @@ def plan_attention_nvidia(
             max_dups=NVIDIA_SPARSE_UNION_HASH_MAX_DUPS,
             kwargs=select_nvidia_sparse_union_hash_kwargs,
         ),
-        compact_m_out=schedule.mode == 0,
         reduce_stage1_max_rows=num_sms // 2,
     )
 

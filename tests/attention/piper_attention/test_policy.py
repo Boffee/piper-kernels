@@ -8,6 +8,7 @@ import torch
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.attention._piper._nvidia import policy as _piper_policy
 from piper_kernels.attention._piper._nvidia import triton as _piper_triton
+from piper_kernels.attention._trellis_kv._amd import policy as _trellis_kv_amd_policy
 from piper_kernels.attention._trellis_kv._nvidia import policy as _trellis_kv_policy
 
 PiperAttentionExecutionPlan = _piper_policy.PiperAttentionExecutionPlan
@@ -554,3 +555,110 @@ def test_trellis_kv_nvidia_sparse_union_schedule_invariants(
         assert shared_sched == (32, 128, 1)
     else:
         assert shared_sched == (16, 64, 1)
+
+
+def test_trellis_kv_amd_target_support() -> None:
+    for arch in ("gfx1200", "gfx1201"):
+        assert _trellis_kv_amd_policy.supports_target(AcceleratorTarget("hip", arch))
+    for target in (
+        AcceleratorTarget("hip", "gfx1100"),
+        AcceleratorTarget("hip", "gfx942"),
+        AcceleratorTarget("cuda", "sm120"),
+        AcceleratorTarget("cpu", "cpu"),
+    ):
+        assert not _trellis_kv_amd_policy.supports_target(target)
+
+
+@pytest.mark.parametrize(
+    "target",
+    [AcceleratorTarget("hip", "gfx1200"), AcceleratorTarget("hip", "gfx1201")],
+)
+@pytest.mark.parametrize("head_dim", [128, 256])
+@pytest.mark.parametrize("m_real", [1, 8, 16, 17, 64, 65, 128, 256])
+def test_trellis_kv_amd_decode_schedule_reduce_and_split_k_invariants(
+    target: AcceleratorTarget,
+    head_dim: int,
+    m_real: int,
+) -> None:
+    sched = _trellis_kv_amd_policy.select_decode_schedule(target, head_dim=head_dim, m_real=m_real)
+    assert sched.block_m >= 16
+    assert (sched.block_m & (sched.block_m - 1)) == 0
+    assert sched.tile_tokens == 64
+    assert sched.target_ctas_per_wgp >= 1
+    if m_real <= 16:
+        assert sched.mode == 0
+        assert sched.block_m == 16
+        assert sched.num_warps == 4
+    else:
+        assert sched.mode == 1
+        assert sched.block_m in (64, 128, 256)
+
+    if head_dim == 256:
+        assert (
+            sched.tail_block_m,
+            sched.tail_block_n,
+            sched.tail_num_warps,
+            sched.tail_num_stages,
+        ) == (16, 16, 4, 1)
+    elif m_real <= 128:
+        assert (
+            sched.tail_block_m,
+            sched.tail_block_n,
+            sched.tail_num_warps,
+            sched.tail_num_stages,
+        ) == (16, 32, 8, 1)
+    else:
+        assert (
+            sched.tail_block_m,
+            sched.tail_block_n,
+            sched.tail_num_warps,
+            sched.tail_num_stages,
+        ) == (32, 32, 4, 1)
+
+    if m_real <= 16:
+        mtp_sched = _trellis_kv_amd_policy.select_decode_schedule(
+            target, head_dim=head_dim, m_real=m_real, tail_m_real=64
+        )
+        assert mtp_sched.mode == 0
+        assert mtp_sched.tail_block_m == 16
+        prefill_tail_sched = _trellis_kv_amd_policy.select_decode_schedule(
+            target, head_dim=head_dim, m_real=m_real, tail_m_real=256
+        )
+        assert prefill_tail_sched.tail_block_m == (16 if head_dim == 256 else 32)
+
+    num_wgps = 32
+    for base_ctas, total_tiles in ((2, 1024), (3, 2048), (4, 256), (8, 32), (512, 256)):
+        sk = _trellis_kv_amd_policy.select_split_k(
+            base_ctas=base_ctas,
+            total_tiles=total_tiles,
+            num_wgps=num_wgps,
+            bytes_per_split=base_ctas * min(m_real, sched.block_m) * head_dim * 4,
+            schedule=sched,
+        )
+        assert 1 <= sk <= min(total_tiles, sched.max_splits)
+        if base_ctas >= num_wgps * sched.target_ctas_per_wgp:
+            assert sk == 1
+        else:
+            tiles_per_split = (total_tiles + sk - 1) // sk
+            assert (sk - 1) * tiles_per_split < total_tiles
+
+    assert (
+        _trellis_kv_amd_policy.select_split_k(
+            base_ctas=2,
+            total_tiles=1024,
+            num_wgps=num_wgps,
+            bytes_per_split=32 * 1024 * 1024,
+            schedule=sched,
+        )
+        <= 2
+    )
+    assert (
+        _trellis_kv_amd_policy.select_split_k(
+            base_ctas=4,
+            total_tiles=1,
+            num_wgps=num_wgps,
+            bytes_per_split=4096,
+            schedule=sched,
+        )
+        == 1
+    )
