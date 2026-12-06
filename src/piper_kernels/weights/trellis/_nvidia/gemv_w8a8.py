@@ -23,12 +23,21 @@ _load_bs_word = gluon_load_bs_word
 
 
 @gluon.jit
-def _dp4a_row(acc, p_w, x_u32_ptr, x_off, x_mask, zero_b, has_mask: gl.constexpr):
-    if has_mask:
-        xv = gl.load(x_u32_ptr + x_off, mask=x_mask, other=0)
+def _dp4a_row(acc, p_w, x_u32_ptr, x_row, x_base_i64, x_mask, zero_b, has_mask: gl.constexpr):
+    if isinstance(x_row, gl.tensor) and len(x_row.shape) == 2:
+        x_off = x_row + x_base_i64[None, :]
+        if has_mask:
+            xv = gl.load(x_u32_ptr + x_off, mask=x_mask[None, :] & (zero_b == 0), other=0)
+        else:
+            xv = gl.load(x_u32_ptr + x_off)
+        return ptx_dp4a_s32(p_w, xv, acc)
     else:
-        xv = gl.load(x_u32_ptr + x_off)
-    return ptx_dp4a_s32(p_w, xv[None, :] + zero_b, acc)
+        x_off = x_row + x_base_i64
+        if has_mask:
+            xv = gl.load(x_u32_ptr + x_off, mask=x_mask, other=0)
+        else:
+            xv = gl.load(x_u32_ptr + x_off)
+        return ptx_dp4a_s32(p_w, xv[None, :] + zero_b, acc)
 
 
 @gluon.jit
@@ -57,21 +66,21 @@ def _dp4a_subtile(
     block_m: gl.constexpr,
     has_mask: gl.constexpr,
 ):
-    acc0 = _dp4a_row(acc0, p_w, x_u32_ptr, x_row0 + x_base_i64, x_mask, zero_b, has_mask)
+    acc0 = _dp4a_row(acc0, p_w, x_u32_ptr, x_row0, x_base_i64, x_mask, zero_b, has_mask)
     if block_m >= 2:
-        acc1 = _dp4a_row(acc1, p_w, x_u32_ptr, x_row1 + x_base_i64, x_mask, zero_b, has_mask)
+        acc1 = _dp4a_row(acc1, p_w, x_u32_ptr, x_row1, x_base_i64, x_mask, zero_b, has_mask)
     if block_m >= 3:
-        acc2 = _dp4a_row(acc2, p_w, x_u32_ptr, x_row2 + x_base_i64, x_mask, zero_b, has_mask)
+        acc2 = _dp4a_row(acc2, p_w, x_u32_ptr, x_row2, x_base_i64, x_mask, zero_b, has_mask)
     if block_m >= 4:
-        acc3 = _dp4a_row(acc3, p_w, x_u32_ptr, x_row3 + x_base_i64, x_mask, zero_b, has_mask)
+        acc3 = _dp4a_row(acc3, p_w, x_u32_ptr, x_row3, x_base_i64, x_mask, zero_b, has_mask)
     if block_m >= 5:
-        acc4 = _dp4a_row(acc4, p_w, x_u32_ptr, x_row4 + x_base_i64, x_mask, zero_b, has_mask)
+        acc4 = _dp4a_row(acc4, p_w, x_u32_ptr, x_row4, x_base_i64, x_mask, zero_b, has_mask)
     if block_m >= 6:
-        acc5 = _dp4a_row(acc5, p_w, x_u32_ptr, x_row5 + x_base_i64, x_mask, zero_b, has_mask)
+        acc5 = _dp4a_row(acc5, p_w, x_u32_ptr, x_row5, x_base_i64, x_mask, zero_b, has_mask)
     if block_m >= 7:
-        acc6 = _dp4a_row(acc6, p_w, x_u32_ptr, x_row6 + x_base_i64, x_mask, zero_b, has_mask)
+        acc6 = _dp4a_row(acc6, p_w, x_u32_ptr, x_row6, x_base_i64, x_mask, zero_b, has_mask)
     if block_m >= 8:
-        acc7 = _dp4a_row(acc7, p_w, x_u32_ptr, x_row7 + x_base_i64, x_mask, zero_b, has_mask)
+        acc7 = _dp4a_row(acc7, p_w, x_u32_ptr, x_row7, x_base_i64, x_mask, zero_b, has_mask)
     return acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7
 
 
