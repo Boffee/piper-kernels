@@ -149,7 +149,7 @@ def test_matmul_uses_one_launch_and_only_metadata(monkeypatch, backend, target, 
 
 @pytest.mark.parametrize(
     ("architecture", "rows", "block_m"),
-    [("sm120", None, 128), ("sm120", 1280, 64), ("sm89", None, 256), ("sm86", 256, 64)],
+    [("sm120", None, 128), ("sm120", 1280, 64), ("sm89", None, 128), ("sm86", 256, 64)],
 )
 def test_nvidia_planner_needs_no_device_properties_with_explicit_target(
     monkeypatch, architecture, rows, block_m
@@ -249,11 +249,12 @@ def test_nvidia_launch_grouping_follows_the_plan(
 
 
 @pytest.mark.parametrize(
-    ("rows", "n", "block_m", "num_warps"), [(4096, 1000, 128, 4), (4096, 2000, 256, 8)]
+    ("rows", "n", "block_m", "block_n", "num_warps"),
+    [(4096, 2000, 128, 128, 4), (4096, 8192, 128, 256, 8)],
 )
 @pytest.mark.parametrize("paired", [False, True])
 def test_sm8x_wide_projections_launch_the_gluon_kernel(
-    monkeypatch, rows, n, block_m, num_warps, paired
+    monkeypatch, rows, n, block_m, block_n, num_warps, paired
 ):
     target = AcceleratorTarget("cuda", "sm89")
     kernel = MagicMock()
@@ -278,6 +279,7 @@ def test_sm8x_wide_projections_launch_the_gluon_kernel(
     )
     assert plan.matmul_kernel == "gluon_async_copy"
     assert plan.matmul_block_m == block_m
+    assert plan.matmul_block_n == block_n
     assert plan.matmul_num_warps == num_warps
     kernel.__getitem__.assert_not_called()
     gluon_launch.assert_called_once()

@@ -5,7 +5,7 @@ from dataclasses import replace
 import pytest
 import torch
 import triton
-from _accelerators import exact_sm120_available, mock_cuda_target
+from _accelerators import exact_sm120_available, mock_cuda_target, sm8x_available
 
 from piper_kernels import _residual
 from piper_kernels._residual import triton as residual_kernels
@@ -13,8 +13,19 @@ from piper_kernels.ops._linear.convrot.int8 import _backend
 
 pytestmark = [
     pytest.mark.gpu,
-    pytest.mark.skipif(not exact_sm120_available(), reason="requires SM120"),
+    pytest.mark.skipif(
+        not (exact_sm120_available() or sm8x_available()),
+        reason="requires NVIDIA SM8x or SM120",
+    ),
 ]
+
+
+def _expected_gluon_residual_kernel_name() -> str:
+    return (
+        "_int8_tma_residual_matmul_kernel"
+        if exact_sm120_available()
+        else "_int8_residual_matmul_kernel"
+    )
 
 
 def _case(dtype, rows, width, features, kind, bias_dtype):
@@ -72,7 +83,11 @@ def test_residual_projection_preserves_math_and_storage(
     original_output = residual.output.clone()
     qdata, scales, weight, weight_scales, bias, _ = args
     dispatch = _backend.require_linear_backend(qdata)
-    expected_kernel = "gluon_tma" if rows >= 1024 else "triton"
+    plan = dispatch.default_execution_plan(weight, rows=rows)
+    expected_gluon = (
+        plan.matmul_kernel in ("gluon_tma", "gluon_async_copy") and dtype is not torch.float32
+    )
+    gluon_kernel_name = _expected_gluon_residual_kernel_name()
     # Double precision supplies an independent oracle for integer accumulation,
     # dequantization, and the residual arithmetic before the final storage cast.
     projection = (qdata.double() @ weight.double().T) * scales.double()[:, None]
@@ -118,11 +133,11 @@ def test_residual_projection_preserves_math_and_storage(
     )
     if residual.reusable is not None:
         torch.testing.assert_close(residual.base, original_base, rtol=0, atol=0)
-    if expected_kernel == "gluon_tma" and dtype is not torch.float32:
-        assert launched == ["_int8_tma_residual_matmul_kernel"]
+    if expected_gluon:
+        assert launched == [gluon_kernel_name]
     else:
-        assert "_int8_tma_residual_matmul_kernel" not in launched
-    if dtype is torch.float32:
+        assert gluon_kernel_name not in launched
+    if dtype is torch.float32 or (not exact_sm120_available() and not expected_gluon):
         assert "_residual_add_kernel" in launched
     else:
         assert "_residual_add_kernel" not in launched
@@ -153,11 +168,11 @@ def test_fused_residual_preserves_projection_rounding(dtype):
 def test_backend_fallback_keeps_residual_semantics(kind, monkeypatch):
     args, residual, start = _case(torch.bfloat16, 129, 192, 97, kind, torch.float32)
     dispatch = _backend.require_linear_backend(args[0])
+    mock_cuda_target(monkeypatch, (9, 0))
     reference = _clone_residual(residual)
     projection = dispatch.linear_prepared(*args)
     rows, features = projection.shape
     residual_kernels.apply_residual_add(projection, reference, start)
-    mock_cuda_target(monkeypatch, (8, 9))
     launched: list[str] = []
     monkeypatch.setattr(
         triton.knobs.runtime,
@@ -212,8 +227,12 @@ def test_sm120_tma_residual_falls_back_to_triton_for_unaligned_operands(dtype, c
     torch.testing.assert_close(residual.output, reference.output, atol=0, rtol=0)
     torch.testing.assert_close(residual.base, original_base, atol=0, rtol=0)
     assert "_int8_tma_residual_matmul_kernel" not in launched
-    assert "_residual_add_kernel" not in launched
-    assert any(name.endswith("int8_residual_matmul_kernel") for name in launched)
+    assert "_int8_residual_matmul_kernel" not in launched
+    if exact_sm120_available():
+        assert "_residual_add_kernel" not in launched
+        assert any(name.endswith("int8_residual_matmul_kernel") for name in launched)
+    else:
+        assert "_residual_add_kernel" in launched
 
 
 def test_sm120_tma_residual_compiles_once_across_row_counts_and_offsets(monkeypatch):
@@ -252,8 +271,9 @@ def test_sm120_tma_residual_compiles_once_across_row_counts_and_offsets(monkeypa
         dispatch.linear_prepared_residual(
             qdata, scales, weight, weight_scales, bias, residual, row_offset=row_offset
         )
-    tma_functions = {fn for name, fn in launches if name == "_int8_tma_residual_matmul_kernel"}
-    assert len(tma_functions) == 1
+    gluon_name = _expected_gluon_residual_kernel_name()
+    gluon_functions = {fn for name, fn in launches if name == gluon_name}
+    assert len(gluon_functions) == 1
     assert len(launches) == 4
 
 
@@ -279,7 +299,8 @@ def test_sm120_tma_residual_supports_cuda_graph_capture_and_replay(monkeypatch):
         dispatch.linear_prepared_residual(
             qdata, scales, weight, weight_scales, bias, residual, row_offset=start
         )
-    assert launched.count("_int8_tma_residual_matmul_kernel") == 2
+    gluon_name = _expected_gluon_residual_kernel_name()
+    assert launched.count(gluon_name) == 2
     qdata.random_(-127, 128)
     residual.base.copy_(initial_base)
     residual.reusable.update.copy_(initial_update)
