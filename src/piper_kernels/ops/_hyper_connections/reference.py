@@ -8,8 +8,12 @@ one exact mathematical contract.
 from __future__ import annotations
 
 from contextlib import AbstractContextManager, nullcontext
+from typing import Literal, overload
 
 import torch
+from torch.nn import functional as F  # noqa: N812
+
+type HCActivation = Literal["silu", "none"]
 
 
 def _autocast_disabled(device: torch.device) -> AbstractContextManager[object]:
@@ -37,6 +41,87 @@ def hc_gate_mix_reference(
             return out.to(x.dtype)
         mixed = (torch.sigmoid(gate_view.to(torch.float32)) * x.to(torch.float32)).mean(dim=-2)
         return mixed.to(x.dtype)
+
+
+@overload
+def hc_prepare_reference(
+    x: torch.Tensor,
+    down_weight: torch.Tensor,
+    up_weight: torch.Tensor,
+    *,
+    down_bias: torch.Tensor | None = None,
+    up_bias: torch.Tensor | None = None,
+    inject_weight: None = None,
+    inject_bias: None = None,
+    activation: HCActivation = "silu",
+) -> torch.Tensor: ...
+
+
+@overload
+def hc_prepare_reference(
+    x: torch.Tensor,
+    down_weight: torch.Tensor,
+    up_weight: torch.Tensor,
+    *,
+    down_bias: torch.Tensor | None = None,
+    up_bias: torch.Tensor | None = None,
+    inject_weight: torch.Tensor,
+    inject_bias: torch.Tensor | None = None,
+    activation: HCActivation = "silu",
+) -> tuple[torch.Tensor, torch.Tensor]: ...
+
+
+@overload
+def hc_prepare_reference(
+    x: torch.Tensor,
+    down_weight: torch.Tensor,
+    up_weight: torch.Tensor,
+    *,
+    down_bias: torch.Tensor | None = None,
+    up_bias: torch.Tensor | None = None,
+    inject_weight: torch.Tensor | None = None,
+    inject_bias: torch.Tensor | None = None,
+    activation: HCActivation = "silu",
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]: ...
+
+
+def hc_prepare_reference(
+    x: torch.Tensor,
+    down_weight: torch.Tensor,
+    up_weight: torch.Tensor,
+    *,
+    down_bias: torch.Tensor | None = None,
+    up_bias: torch.Tensor | None = None,
+    inject_weight: torch.Tensor | None = None,
+    inject_bias: torch.Tensor | None = None,
+    activation: HCActivation = "silu",
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    """Portable FP32-accumulated reference for low-rank gated Hyper-Connections preparation."""
+    with _autocast_disabled(x.device):
+        leading = x.shape[:-2]
+        num_streams, hidden_dim = x.shape[-2], x.shape[-1]
+        flat_dim = num_streams * hidden_dim
+        x_f32 = x.to(torch.float32)
+        x_flat = x_f32.reshape(*leading, flat_dim)
+
+        h_low = torch.matmul(x_flat, down_weight.to(torch.float32).transpose(-1, -2))
+        if down_bias is not None:
+            h_low = h_low + down_bias.to(torch.float32)
+        if activation == "silu":
+            h_low = F.silu(h_low)
+        gate = torch.matmul(h_low, up_weight.to(torch.float32).transpose(-1, -2))
+        if up_bias is not None:
+            gate = gate + up_bias.to(torch.float32)
+        gate_view = gate.reshape(*leading, num_streams, hidden_dim)
+        branch_in = (torch.sigmoid(gate_view) * x_f32).mean(dim=-2).to(x.dtype)
+
+        if inject_weight is None:
+            return branch_in
+
+        inject_logits = torch.matmul(x_flat, inject_weight.to(torch.float32).transpose(-1, -2))
+        if inject_bias is not None:
+            inject_logits = inject_logits + inject_bias.to(torch.float32)
+        return branch_in, inject_logits.to(x.dtype)
 
 
 def mhc_prepare_reference(
@@ -104,7 +189,9 @@ def mhc_combine_reference(
 
 
 __all__ = [
+    "HCActivation",
     "hc_gate_mix_reference",
+    "hc_prepare_reference",
     "mhc_combine_reference",
     "mhc_prepare_reference",
 ]

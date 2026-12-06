@@ -524,10 +524,16 @@ q, k, v = linear_projections(x, [(w_q, b_q), (w_k, b_k), (w_v, b_v)])
 - For Hyper-Connections multi-stream combine and mixing, `piper_kernels.ops.rms_norm` accepts
   grouped 2-D `weight: [G, H]` and optional multi-stream `residual_scale` (`[..., G]`,
   `residual_scale_mode` in `{"identity", "hc_sigmoid"}`), `residual_aux`, and `residual_aux_gate`
-  to fuse in-place stream residual combine + grouped RMSNorm in one kernel, and
+  to fuse in-place stream residual combine + grouped RMSNorm in one kernel,
   `piper_kernels.ops.hc_gate_mix(gate, x)` computes FP32-accumulated
   `(sigmoid(gate) * x).mean(dim=-2)` over `[..., G, H]` streams (accepting `[..., G, H]` or
-  flattened `[..., G * H]` gates). For Manifold-Constrained Hyper-Connections (mHC),
+  flattened `[..., G * H]` gates), and
+  `piper_kernels.ops.hc_prepare(x, down_weight, up_weight, *, down_bias=None, up_bias=None, inject_weight=None, inject_bias=None, activation="silu")`
+  fuses the low-rank bottleneck projection (`[R, G * H]` -> optional SiLU -> `[G * H, R]`),
+  `sigmoid` gating, stream mean reduction, and optional residual write-gate projection
+  (`inject_weight: [G, G * H]`) without materializing the `[..., G * H]` gate buffer on
+  decode and small-batch paths (returning `branch_in` or `(branch_in, inject_logits)` when
+  `inject_weight` is provided). For Manifold-Constrained Hyper-Connections (mHC),
   `piper_kernels.ops.mhc_prepare(x, weight, bias=None, ...)` fuses flat `RMSNorm(G * H)`,
   routing projection `[G * (G + 2), G * H]` (with any static `norm_weight` and `alpha_*`
   folded into `weight` once at load time), Sinkhorn-Knopp doubly-stochastic normalization on

@@ -89,6 +89,7 @@ def test_public_package_exports_and_canonical_identities() -> None:
     ]
     assert piper_kernels.ops.__all__ == [
         "ConvActivation",
+        "HCActivation",
         "LinearProjectionSpec",
         "MoEActivation",
         "MoERouterScoring",
@@ -102,6 +103,7 @@ def test_public_package_exports_and_canonical_identities() -> None:
         "ffn",
         "gated_delta_net",
         "hc_gate_mix",
+        "hc_prepare",
         "linear_prepared",
         "linear_projections",
         "mhc_combine",
@@ -214,8 +216,10 @@ def test_public_package_exports_and_canonical_identities() -> None:
         "QuantizedWeight",
         "MoEWeights",
         "PreparedInput",
+        "HCActivation",
         "ResidualScaleMode",
         "hc_gate_mix",
+        "hc_prepare",
         "mhc_combine",
         "mhc_prepare",
         "CollectiveMailbox",

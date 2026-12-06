@@ -14,6 +14,14 @@ import triton.language as tl
 from piper_kernels._rms_norm.triton import _collapse_2d_row_stride
 from piper_kernels._triton.runtime import device_context
 
+from .kernels.hc_prepare import (
+    hc_down_m1_kernel,
+    hc_down_tc_kernel,
+    hc_reduce_act_kernel,
+    hc_up_mix_m1_kernel,
+    hc_up_mix_packed_tc_kernel,
+)
+
 _HC_MIX_SMALL_ROWS_MAX = 16
 _MHC_RMS_PROJ_MAX_STREAMS = 6
 _MHC_COMBINE_MAX_STREAMS = 8
@@ -620,8 +628,13 @@ __all__ = [
     "can_launch_hc_gate_mix",
     "can_launch_mhc_combine",
     "can_launch_mhc_prepare",
+    "hc_down_m1_kernel",
+    "hc_down_tc_kernel",
     "hc_gate_mix_kernel",
     "hc_gate_mix_triton",
+    "hc_reduce_act_kernel",
+    "hc_up_mix_m1_kernel",
+    "hc_up_mix_packed_tc_kernel",
     "mhc_combine_kernel",
     "mhc_combine_triton",
     "mhc_gather_kernel",
