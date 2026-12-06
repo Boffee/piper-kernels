@@ -1114,6 +1114,8 @@ def test_gpu_m1_graph_counter_isolation_across_many_calls() -> None:
     sw2 = torch.randn(1, 2048, device=device, dtype=torch.bfloat16) * (2048**-0.5)
     moe_router(x1, w1, top_k=8, shared_gate_weight=sw1)
     torch.cuda.synchronize()
+    moe_router(x1, w1, top_k=8, shared_gate_weight=sw1)
+    torch.cuda.synchronize()
 
     graph1 = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph1):

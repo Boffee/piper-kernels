@@ -52,9 +52,9 @@ _TRITON_MAX_TOP_K = 64
 _TRITON_MAX_SHARED = 64
 
 # Eager streams each own a stream-initialized 1-element counter (FIFO-ordered, never shared).
-# Captured graphs draw permanently exclusive (non-wrapping) slots from a pre-zeroed slab only
-# after an async D2H sentinel queued behind the slab's zero-fill lands in pinned host RAM,
-# avoiding both memset graph nodes and CUDA/HIP event queries during stream capture.
+# Captured graphs draw permanently exclusive (non-wrapping) slots from a pre-zeroed slab once
+# its initialization event completes (polled strictly outside capture so capture performs zero
+# CUDA/HIP event queries and inference performs zero host readbacks or syncs).
 _GRAPH_COUNTER_SLAB_SIZE = 4096
 _MAX_EAGER_COUNTER_STREAMS = 256
 
@@ -62,8 +62,7 @@ _MAX_EAGER_COUNTER_STREAMS = 256
 @dataclass
 class _GraphCounterSlab:
     data: torch.Tensor
-    done_flag: torch.Tensor | None
-    done_src: torch.Tensor | None
+    init_event: torch.cuda.Event | None
     ready: bool = False
     next_slot: int = 0
 
@@ -862,16 +861,9 @@ def _project_router_logits(
 
 def _alloc_graph_slab(device: torch.device) -> _GraphCounterSlab:
     data = torch.zeros((_GRAPH_COUNTER_SLAB_SIZE,), dtype=torch.int32, device=device)
-    done_src = torch.ones((1,), dtype=torch.int32, device=device)
-    done_flag = torch.zeros((1,), dtype=torch.int32, pin_memory=True)
-    done_flag.copy_(done_src, non_blocking=True)
-    return _GraphCounterSlab(data=data, done_flag=done_flag, done_src=done_src)
-
-
-def _poll_slab_ready(slab: _GraphCounterSlab) -> bool:
-    if not slab.ready and slab.done_flag is not None and int(slab.done_flag.item()) != 0:
-        slab.ready = True
-    return slab.ready
+    event = torch.cuda.Event()
+    event.record(torch.cuda.current_stream(device))
+    return _GraphCounterSlab(data=data, init_event=event)
 
 
 def _get_m1_counter(device: torch.device) -> torch.Tensor:
@@ -879,20 +871,17 @@ def _get_m1_counter(device: torch.device) -> torch.Tensor:
 
     Eager streams each own a dedicated stream-initialized counter (FIFO stream order
     guarantees both initialization and sequential reuse with zero cross-stream sharing).
-    Captured graphs reserve permanently exclusive slots from a pre-zeroed slab only
-    after its async D2H readiness flag lands in pinned host memory (zero CUDA/HIP query
-    API calls during capture), falling back to a graph-local zeroed counter otherwise.
+    Captured graphs reserve permanently exclusive slots from a pre-zeroed slab once its
+    initialization event has been observed complete outside capture (zero host readbacks
+    and zero CUDA/HIP event queries during capture), falling back to a graph-local
+    zeroed counter otherwise.
     """
     with device_context(device):
         dev_idx = torch.cuda.current_device()
         if torch.cuda.is_current_stream_capturing():
             with _COUNTER_LOCK:
                 slab = _ACTIVE_GRAPH_SLABS.get(dev_idx)
-                if (
-                    slab is not None
-                    and slab.next_slot < _GRAPH_COUNTER_SLAB_SIZE
-                    and _poll_slab_ready(slab)
-                ):
+                if slab is not None and slab.ready and slab.next_slot < _GRAPH_COUNTER_SLAB_SIZE:
                     slot = slab.next_slot
                     slab.next_slot += 1
                     return slab.data[slot : slot + 1]
@@ -901,11 +890,16 @@ def _get_m1_counter(device: torch.device) -> torch.Tensor:
         stream_id = int(torch.cuda.current_stream(device).cuda_stream)
         stream_key = (stream_id, threading.get_ident() if stream_id == 0 else 0)
         with _COUNTER_LOCK:
-            # Release pinned sentinel / retire / replenish graph slabs strictly outside capture.
+            # Poll, retire, and replenish graph-capture reserve slabs strictly outside capture.
             slab = _ACTIVE_GRAPH_SLABS.get(dev_idx)
-            if slab is not None and _poll_slab_ready(slab) and slab.done_flag is not None:
-                slab.done_flag = None
-                slab.done_src = None
+            if (
+                slab is not None
+                and not slab.ready
+                and slab.init_event is not None
+                and slab.init_event.query()
+            ):
+                slab.ready = True
+                slab.init_event = None
             if slab is None or slab.next_slot >= _GRAPH_COUNTER_SLAB_SIZE:
                 if slab is not None:
                     _RETIRED_GRAPH_SLABS.setdefault(dev_idx, []).append(slab.data)
