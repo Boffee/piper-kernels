@@ -381,6 +381,7 @@ def _make_well_conditioned_inputs(
         pytest.param(0, 16, 64, 4, id="empty-m0"),
         pytest.param(1, 256, 2048, 8, id="decode-m1-qwen4"),
         pytest.param(2, 160, 512, 6, id="mtp-m2-nonpow2-e160"),
+        pytest.param(4, 256, 2048, 8, id="mtp-m4-qwen4"),
         pytest.param(4, 384, 1024, 8, id="mtp-m4-nonpow2-e384"),
         pytest.param(7, 17, 13, 3, id="gemv-m7-odd-dims"),
         pytest.param(8, 512, 2048, 8, id="gemv-m8-e512"),

@@ -61,7 +61,12 @@ def _gemv_dot_rows(
     for k0 in range(0, hidden_size, block_k):
         offs_k = (k0 + tl.arange(0, block_k)).to(tl.int64)
         mask_k = offs_k < hidden_size
-        w_vec = tl.load(w_row_ptr + offs_k * stride_wk, mask=mask_k, other=0.0).to(tl.float32)
+        w_vec = tl.load(
+            w_row_ptr + offs_k * stride_wk,
+            mask=mask_k,
+            other=0.0,
+            eviction_policy="evict_first",
+        ).to(tl.float32)
         x_tile = tl.load(
             x_ptr + offs_m[:, None] * stride_xm + offs_k[None, :] * stride_xk,
             mask=mask_m[:, None] & mask_k[None, :],
@@ -314,13 +319,17 @@ def _flatten_input_2d(tensor: torch.Tensor) -> torch.Tensor:
 
 
 def _select_gemv_schedule(
-    rows: int, hidden_size: int, *, is_fp32_weight: bool
+    rows: int, hidden_size: int, *, is_fp32_weight: bool, is_rdna4: bool = False
 ) -> tuple[int, int, int]:
     if rows <= 8:
         block_m = 1 if rows == 1 else (2 if rows == 2 else 4)
-        max_block_k = 256 if is_fp32_weight else 512
-        num_warps = 2
-    elif rows <= 16:
+        max_block_k = (
+            (1024 if is_fp32_weight else 2048) if is_rdna4 else (256 if is_fp32_weight else 512)
+        )
+        block_k = min(max_block_k, max(64, triton.next_power_of_2(hidden_size)))
+        num_warps = 4 if (is_rdna4 and block_k >= 512) else 2
+        return block_m, block_k, num_warps
+    if rows <= 16:
         block_m, max_block_k, num_warps = 8, 256, 2
     else:
         block_m, max_block_k, num_warps = 16, 128, 4
@@ -363,6 +372,7 @@ def _launch_router_gemv(
     weight: torch.Tensor,
     shared_gate_weight: torch.Tensor | None = None,
     *,
+    is_rdna4: bool,
     fence_opts: dict[str, object],
 ) -> torch.Tensor:
     rows, hidden_size = x_2d.shape
@@ -374,7 +384,7 @@ def _launch_router_gemv(
         shared_gate_weight is not None and shared_gate_weight.dtype is torch.float32
     )
     block_m, block_k, gemv_warps = _select_gemv_schedule(
-        rows, hidden_size, is_fp32_weight=is_fp32_weight
+        rows, hidden_size, is_fp32_weight=is_fp32_weight, is_rdna4=is_rdna4
     )
     sw_arg = weight if shared_gate_weight is None else shared_gate_weight
     stride_swe = 0 if shared_gate_weight is None else shared_gate_weight.stride(0)
@@ -410,6 +420,7 @@ def _project_router_logits(
     weight: torch.Tensor,
     shared_gate_weight: torch.Tensor | None,
     *,
+    is_rdna4: bool,
     fence_opts: dict[str, object],
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     rows = x_2d.shape[0]
@@ -425,7 +436,9 @@ def _project_router_logits(
     )
 
     if rows <= gemv_max_rows:
-        all_logits = _launch_router_gemv(x_2d, weight, shared_gate_weight, fence_opts=fence_opts)
+        all_logits = _launch_router_gemv(
+            x_2d, weight, shared_gate_weight, is_rdna4=is_rdna4, fence_opts=fence_opts
+        )
         if has_shared_gate:
             return all_logits[:, :num_experts], all_logits[:, num_experts:]
         return all_logits, None
@@ -438,7 +451,9 @@ def _project_router_logits(
             rows <= _SHARED_GATE_TRITON_MAX_ROWS
             and shared_gate_weight.shape[0] <= _SHARED_GATE_TRITON_MAX_GATES
         ):
-            shared_logits = _launch_router_gemv(x_2d, shared_gate_weight, fence_opts=fence_opts)
+            shared_logits = _launch_router_gemv(
+                x_2d, shared_gate_weight, is_rdna4=is_rdna4, fence_opts=fence_opts
+            )
         else:
             shared_logits = _project_logits_blas(x_2d, x_f32, shared_gate_weight)[0]
     return logits, shared_logits
@@ -471,13 +486,15 @@ def moe_router_gpu(
     num_experts = weight.shape[0]
     x_2d = _flatten_input_2d(input)
     target = AcceleratorTarget.from_device(device)
-    fence_opts = lds_only_fence_options(target.is_hip_architecture(*GFX120X_ARCHITECTURES))
+    is_rdna4 = target.is_hip_architecture(*GFX120X_ARCHITECTURES)
+    fence_opts = lds_only_fence_options(is_rdna4)
 
     # Stage 1: Exact FP32 router (and optional shared-gate) logits.
     logits, shared_logits = _project_router_logits(
         x_2d,
         weight,
         shared_gate_weight,
+        is_rdna4=is_rdna4,
         fence_opts=fence_opts,
     )
 

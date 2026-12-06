@@ -263,6 +263,7 @@ def launch_int8_activate_quant(
     has_slot_map: bool,
     use_compact_map: bool,
     accelerator_backend: str,
+    lds_only_fences: bool = False,
 ) -> None:
     num_pairs = mid.shape[0]
     if num_pairs == 0:
@@ -273,6 +274,7 @@ def launch_int8_activate_quant(
         is_amd_hip=(accelerator_backend == "hip"),
     )
     split_i = _schedule.use_int8_activate_split(num_pairs, intermediate_size)
+    fence_opts = amd_compiler_workarounds.lds_only_fence_options(lds_only_fences)
     with device_context(mid.device):
         if split_i:
             num_tiles = triton.cdiv(intermediate_size, block_k)
@@ -311,6 +313,7 @@ def launch_int8_activate_quant(
                 is_clamped=activation.is_clamped,
                 has_affine=activation.has_affine,
                 num_warps=num_warps,
+                **fence_opts,
             )
             int8_moe_quantize_split_kernel[(num_pairs, num_tiles)](
                 rot_buf,
@@ -324,6 +327,7 @@ def launch_int8_activate_quant(
                 reduce_block=_schedule.INT8_ACTIVATE_SPLIT_REDUCE_BLOCK,
                 accelerator_backend=accelerator_backend,
                 num_warps=num_warps,
+                **fence_opts,
             )
             return
 
@@ -356,6 +360,7 @@ def launch_int8_activate_quant(
             is_clamped=activation.is_clamped,
             has_affine=activation.has_affine,
             num_warps=num_warps,
+            **fence_opts,
         )
 
 
