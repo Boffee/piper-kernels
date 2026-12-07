@@ -13,7 +13,7 @@ from torch._dynamo.testing import CompileCounterWithBackend
 from triton.backends.compiler import GPUTarget
 from triton.compiler import ASTSource
 
-from piper_kernels import gated_delta_net, softplus_decay_gates
+from piper_kernels import causal_conv1d, gated_delta_net, softplus_decay_gates
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.ops._recurrent import triton_gdn
 from piper_kernels.ops._recurrent.reference import (
@@ -2002,6 +2002,131 @@ def _gdn_zero_spill_specs(
                 _out_spec(out_sig, sched_d64, fused_norm=True),
             ]
         )
+
+    conv_rec_sig = {
+        "q_ptr": "*bf16",
+        "k_ptr": "*bf16",
+        "v_ptr": "*bf16",
+        "g_ptr": "*fp32",
+        "beta_ptr": "*fp32",
+        "a_log_ptr": "*fp32",
+        "dt_bias_ptr": "*fp32",
+        "nw_ptr": "*bf16",
+        "z_ptr": "*bf16",
+        "cw_ptr": "*bf16",
+        "cb_ptr": "*bf16",
+        "cs_ptr": "*bf16",
+        "cpos_ptr": "*i32",
+        "state_ptr": "*fp32",
+        "state_idx_ptr": "*i32",
+        "o_ptr": "*bf16",
+        **dict.fromkeys(
+            (
+                "seq_len",
+                "h_k",
+                "h_v",
+                "d_k",
+                "d_v",
+                "gqa_ratio",
+                "num_slots",
+                "num_conv_slots",
+                "ring_size",
+                "dilation",
+            ),
+            "i32",
+        ),
+        **dict.fromkeys(("scale", "l2norm_eps", "norm_eps", "norm_weight_offset"), "fp32"),
+        **dict.fromkeys(
+            (
+                "stride_qb",
+                "stride_qh",
+                "stride_qd",
+                "stride_kb",
+                "stride_kh",
+                "stride_kd",
+                "stride_vb",
+                "stride_vh",
+                "stride_vd",
+                "stride_gb",
+                "stride_gh",
+                "stride_bb",
+                "stride_bh",
+                "stride_alog",
+                "stride_dt",
+                "stride_nwh",
+                "stride_nw",
+                "stride_zb",
+                "stride_zh",
+                "stride_zd",
+                "stride_wc",
+                "stride_wk",
+                "stride_cb",
+                "stride_csb",
+                "stride_cst",
+                "stride_cp",
+                "stride_sb",
+                "stride_sh",
+                "stride_sk",
+                "stride_si",
+            ),
+            "i64",
+        ),
+    }
+
+    def _conv_rec_spec(
+        bk: int,
+        *,
+        d_v: int = 128,
+        has_rms_norm: bool = False,
+        pow2_ring: bool = True,
+    ) -> tuple[ASTSource, int, int | None, bool]:
+        sched = triton_gdn._select_recurrent_schedule(
+            accel, bk, d_v=d_v, has_rms_norm=has_rms_norm, has_conv=True
+        )
+        fuse_norm = has_rms_norm and sched.block_v >= d_v
+        sig = (
+            conv_rec_sig if (not has_rms_norm or fuse_norm) else {**conv_rec_sig, "o_ptr": "*fp32"}
+        )
+        return (
+            ASTSource(
+                triton_gdn.gdn_conv_recurrent_kernel,
+                sig,
+                constexprs={
+                    "has_g": True,
+                    "fuse_softplus": True,
+                    "has_dt_bias": True,
+                    "use_qk_l2norm": True,
+                    "fuse_norm": fuse_norm,
+                    "has_norm_weight": fuse_norm,
+                    "has_norm_gate": fuse_norm,
+                    "norm_gate_silu": True,
+                    "has_state": True,
+                    "has_conv_bias": True,
+                    "apply_silu": True,
+                    "has_conv_state": True,
+                    "pow2_ring": pow2_ring,
+                    "has_state_indices": True,
+                    "commit_x": True,
+                    "kernel_size": 4,
+                    "block_k": bk,
+                    "block_v": sched.block_v,
+                },
+            ),
+            sched.num_warps,
+            None,
+            sched.lds_only_fences,
+        )
+
+    specs.extend(
+        [
+            _conv_rec_spec(128, d_v=128, has_rms_norm=False, pow2_ring=True),
+            _conv_rec_spec(128, d_v=128, has_rms_norm=False, pow2_ring=False),
+            _conv_rec_spec(128, d_v=128, has_rms_norm=True, pow2_ring=True),
+            _conv_rec_spec(64, d_v=64, has_rms_norm=True, pow2_ring=True),
+            _conv_rec_spec(64, d_v=64, has_rms_norm=False, pow2_ring=True),
+            _conv_rec_spec(256, d_v=128, has_rms_norm=False, pow2_ring=True),
+        ]
+    )
     return specs
 
 
@@ -2036,6 +2161,47 @@ def test_gdn_rdna4_policy_schedules(arch: str) -> None:
     assert (nv_64.block_v, nv_64.num_warps) == (64, 8)
     nv_128 = triton_gdn._select_recurrent_schedule(sm120, 128, d_v=128, has_rms_norm=True)
     assert (nv_128.block_v, nv_128.num_warps) == (16, 2)
+
+    # Fused conv1d schedules fuse RMSNorm in-register on RDNA4 up to d=128 (bv=128, nw=8, 0 spills)
+    # and on SM80+ up to d=64 (bv=64, nw=4, 0 spills), keeping split-V when norm is absent or wider.
+    amd_conv_128_norm = triton_gdn._select_recurrent_schedule(
+        target, 128, d_v=128, has_rms_norm=True, has_conv=True
+    )
+    assert (
+        amd_conv_128_norm.block_v,
+        amd_conv_128_norm.num_warps,
+        amd_conv_128_norm.lds_only_fences,
+    ) == (128, 8, True)
+    amd_conv_128 = triton_gdn._select_recurrent_schedule(
+        target, 128, d_v=128, has_rms_norm=False, has_conv=True
+    )
+    assert (amd_conv_128.block_v, amd_conv_128.num_warps, amd_conv_128.lds_only_fences) == (
+        64,
+        4,
+        True,
+    )
+    amd_conv_64 = triton_gdn._select_recurrent_schedule(
+        target, 64, d_v=64, has_rms_norm=True, has_conv=True
+    )
+    assert (amd_conv_64.block_v, amd_conv_64.num_warps, amd_conv_64.lds_only_fences) == (
+        64,
+        4,
+        True,
+    )
+    amd_conv_256 = triton_gdn._select_recurrent_schedule(target, 256, has_conv=True)
+    assert (amd_conv_256.block_v, amd_conv_256.num_warps, amd_conv_256.lds_only_fences) == (
+        16,
+        8,
+        True,
+    )
+    nv_conv_64 = triton_gdn._select_recurrent_schedule(
+        sm120, 64, d_v=64, has_rms_norm=True, has_conv=True
+    )
+    assert (nv_conv_64.block_v, nv_conv_64.num_warps) == (64, 4)
+    nv_conv_128 = triton_gdn._select_recurrent_schedule(
+        sm120, 128, d_v=128, has_rms_norm=True, has_conv=True
+    )
+    assert (nv_conv_128.block_v, nv_conv_128.num_warps) == (16, 2)
 
     for dtype in (torch.bfloat16, torch.float16):
         s128 = triton_gdn._select_chunk_schedule(target, dtype=dtype, block_k=128, d_v=128)
@@ -2087,3 +2253,706 @@ def test_gdn_and_gate_kernels_compile_zero_spills(target: GPUTarget) -> None:
             num_stages=num_stages,
             lds_only_fences=lds_only_fences,
         )
+
+
+def _record_triton_launches(fn: object) -> tuple[object, list[str]]:
+    """Invoke ``fn()`` and capture launched Triton kernel names in order."""
+    launched: list[str] = []
+    jit_cls = triton.runtime.JITFunction
+    orig_getitem = jit_cls.__getitem__
+
+    def _wrapped_getitem(self: object, grid: object) -> object:
+        runner = orig_getitem(self, grid)  # type: ignore[arg-type]
+
+        def _launch(*args: object, **kwargs: object) -> object:
+            launched.append(getattr(self, "__name__", str(self)))
+            return runner(*args, **kwargs)
+
+        return _launch
+
+    jit_cls.__getitem__ = _wrapped_getitem  # type: ignore[method-assign]
+    try:
+        out = fn()  # type: ignore[operator]
+    finally:
+        jit_cls.__getitem__ = orig_getitem  # type: ignore[method-assign]
+    return out, launched
+
+
+def test_gdn_fused_conv_validation_and_meta() -> None:
+    q, k, v, g, beta = _make_inputs(2, 1, 2, 4, 16, 16, device="cpu", dtype=torch.bfloat16)
+    c_dim = 2 * 2 * 16 + 4 * 16
+    cw = torch.randn(c_dim, 4, dtype=torch.bfloat16)
+    cb = torch.randn(c_dim, dtype=torch.bfloat16)
+    cs = torch.zeros(2, 4, c_dim, dtype=torch.bfloat16)
+    cpos = torch.tensor([0, 3], dtype=torch.int32)
+    state = torch.zeros(2, 4, 16, 16, dtype=torch.float32)
+
+    with pytest.raises(ValueError, match="require conv_weight"):
+        gated_delta_net(q, k, v, g, beta, conv_bias=cb)
+    with pytest.raises(ValueError, match="require conv_weight"):
+        gated_delta_net(q, k, v, g, beta, conv_state=cs, conv_state_pos=cpos)
+    with pytest.raises(ValueError, match="conv_state requires conv_state_pos"):
+        gated_delta_net(q, k, v, g, beta, conv_weight=cw, conv_state=cs)
+    with pytest.raises(ValueError, match="conv_state_pos requires conv_state"):
+        gated_delta_net(q, k, v, g, beta, conv_weight=cw, conv_state_pos=cpos)
+    with pytest.raises(ValueError, match="ring_size >= 4"):
+        gated_delta_net(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            conv_weight=cw,
+            conv_state=torch.zeros(2, 3, c_dim, dtype=torch.bfloat16),
+            conv_state_pos=cpos,
+        )
+    with pytest.raises(ValueError, match="cannot be combined with pending_"):
+        gated_delta_net(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            conv_weight=cw,
+            pending_key=k,
+            pending_value=v,
+            pending_g=g,
+            pending_beta=beta,
+            pending_len=torch.tensor([1, 1], dtype=torch.int32),
+        )
+    with pytest.raises(ValueError, match="weight channels"):
+        gated_delta_net(q, k, v, g, beta, conv_weight=torch.randn(c_dim + 4, 4, dtype=q.dtype))
+    with pytest.raises(ValueError, match="conv_dilation must be >= 1"):
+        gated_delta_net(q, k, v, g, beta, conv_weight=cw, conv_dilation=0)
+    with pytest.raises(ValueError, match="conv_activation"):
+        gated_delta_net(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            conv_weight=cw,
+            conv_activation="relu",  # type: ignore[arg-type]
+        )
+
+    # Storage overlap rejection before mutation.
+    flat = torch.zeros(2 * 4 * c_dim + 2 * 4 * 16 * 16 * 2, dtype=torch.bfloat16)
+    cs_alias = flat[: 2 * 4 * c_dim].view(2, 4, c_dim)
+    st_alias = flat[: 2 * 4 * 16 * 16 * 2].view(torch.float32).view(2, 4, 16, 16)
+    with pytest.raises(ValueError, match="must not overlap"):
+        gated_delta_net(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            state=st_alias,
+            conv_weight=cw,
+            conv_state=cs_alias,
+            conv_state_pos=cpos,
+        )
+
+    # CPU rejection must happen before mutating state or conv_state.
+    state_before = state.clone()
+    cs_before = cs.clone()
+    with pytest.raises(ValueError, match="requires a supported CUDA or ROCm GPU"):
+        gated_delta_net(
+            q, k, v, g, beta, state=state, conv_weight=cw, conv_state=cs, conv_state_pos=cpos
+        )
+    assert torch.equal(state, state_before)
+    assert torch.equal(cs, cs_before)
+
+    # Meta device tracing succeeds.
+    meta_out = gated_delta_net(
+        torch.empty((2, 1, 2, 16), device="meta", dtype=torch.bfloat16),
+        torch.empty((2, 1, 2, 16), device="meta", dtype=torch.bfloat16),
+        torch.empty((2, 1, 4, 16), device="meta", dtype=torch.bfloat16),
+        torch.empty((2, 1, 4), device="meta", dtype=torch.float32),
+        torch.empty((2, 1, 4), device="meta", dtype=torch.float32),
+        state=torch.empty((2, 4, 16, 16), device="meta", dtype=torch.float32),
+        conv_weight=torch.empty((c_dim, 4), device="meta", dtype=torch.bfloat16),
+        conv_bias=torch.empty((c_dim,), device="meta", dtype=torch.bfloat16),
+        conv_state=torch.empty((2, 4, c_dim), device="meta", dtype=torch.bfloat16),
+        conv_state_pos=torch.empty((2,), device="meta", dtype=torch.int32),
+    )
+    assert meta_out.shape == (2, 1, 4, 16)
+    assert meta_out.device.type == "meta"
+
+
+def _assert_conv_m1_launches(launched: list[str], *, kernel_size: int, with_norm: bool) -> None:
+    if kernel_size <= triton_gdn._FUSED_CONV_STATIC_MAX_K:
+        assert launched[0] == "gdn_conv_recurrent_kernel", launched
+        assert "causal_conv1d_step_kernel" not in launched, launched
+        if not with_norm:
+            assert launched == ["gdn_conv_recurrent_kernel"], launched
+    else:
+        assert {"causal_conv1d_step_kernel", "gdn_recurrent_kernel"} <= set(launched), launched
+
+
+def _run_unfused_conv_gdn(
+    qkv: torch.Tensor,
+    a: torch.Tensor,
+    b: torch.Tensor,
+    dims: tuple[int, int, int, int],
+    *,
+    cw: torch.Tensor,
+    cb: torch.Tensor,
+    dilation: int,
+    conv_state: torch.Tensor,
+    gdn_kw: dict[str, object],
+) -> torch.Tensor:
+    h_k, h_v, d_k, d_v = dims
+    batch, seq_len = qkv.shape[0], qkv.shape[1]
+    qk_dim = h_k * d_k
+    qkv_c = causal_conv1d(
+        qkv,
+        cw,
+        cb,
+        dilation=dilation,
+        activation="silu",
+        conv_state=conv_state,
+        state_indices=gdn_kw["state_indices"],  # type: ignore[arg-type]
+    )
+    return gated_delta_net(
+        qkv_c[:, :, :qk_dim].view(batch, seq_len, h_k, d_k),
+        qkv_c[:, :, qk_dim : 2 * qk_dim].view(batch, seq_len, h_k, d_k),
+        qkv_c[:, :, 2 * qk_dim :].view(batch, seq_len, h_v, d_v),
+        a,
+        b,
+        **gdn_kw,  # type: ignore[arg-type]
+    )
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+@pytest.mark.parametrize(
+    ("h_k", "h_v", "d_k", "d_v", "dtype", "ring_size", "kernel_size", "dilation", "with_norm"),
+    [
+        (16, 32, 128, 128, torch.bfloat16, 4, 4, 1, False),
+        (16, 48, 128, 128, torch.bfloat16, 4, 4, 1, True),
+        (4, 8, 64, 64, torch.float16, 5, 4, 1, True),
+        (2, 4, 48, 48, torch.float32, 10, 4, 3, False),
+        (2, 4, 32, 32, torch.bfloat16, 1, 1, 1, False),
+        (2, 4, 32, 32, torch.bfloat16, 10, 10, 1, False),
+    ],
+    ids=[
+        "qwen4-35b-16x32-d128-bf16",
+        "qwen4-16x48-d128-bf16-norm",
+        "d64-fp16-nonpow2-ring5-norm",
+        "odd-d48-fp32-dil3-ring10",
+        "k1-stateless-ring1",
+        "k10-fallback-ring10",
+    ],
+)
+def test_gdn_fused_conv_m1_and_prefill_to_decode_parity(
+    device: str,
+    h_k: int,
+    h_v: int,
+    d_k: int,
+    d_v: int,
+    dtype: torch.dtype,
+    ring_size: int,
+    kernel_size: int,
+    dilation: int,
+    with_norm: bool,
+) -> None:
+    torch.manual_seed(1900 + h_v + d_k + kernel_size)
+    batch, total_t = 2, 24
+    qk_dim, c_dim = h_k * d_k, 2 * h_k * d_k + h_v * d_v
+    state_len = (kernel_size - 1) * dilation
+
+    qkv_full = torch.randn(batch, total_t, c_dim, device=device, dtype=dtype) * 0.3
+    a_full = torch.randn(batch, total_t, h_v, device=device, dtype=dtype) * 0.3
+    b_full = torch.randn(batch, total_t, h_v, device=device, dtype=dtype) * 0.3
+    a_log, dt_bias = (
+        torch.randn(h_v, device=device, dtype=torch.float32) * 0.2,
+        torch.randn(h_v, device=device, dtype=torch.float32) * 0.1,
+    )
+    cw, cb = (
+        torch.randn(c_dim, 1, kernel_size, device=device, dtype=dtype) * 0.2,
+        torch.randn(c_dim, device=device, dtype=dtype) * 0.05,
+    )
+    nw = torch.randn(d_v, device=device, dtype=dtype) * 0.2 if with_norm else None
+    z_full = (
+        torch.randn(batch, total_t, h_v, d_v, device=device, dtype=dtype) * 0.3
+        if with_norm
+        else None
+    )
+
+    state_pool = torch.zeros(4, h_v, d_k, d_v, device=device, dtype=torch.float32)
+    conv_pool = torch.zeros(4, ring_size, c_dim, device=device, dtype=dtype)
+    conv_unfused = torch.zeros(4, state_len, c_dim, device=device, dtype=dtype)
+    state_pool[1].fill_(2.5)
+    conv_pool[1].fill_(1.75)
+    conv_unfused[1].fill_(1.75)
+    state_ref, conv_ref, state_unfused = state_pool.clone(), conv_pool.clone(), state_pool.clone()
+    state_indices = torch.tensor([2, -1], device=device, dtype=torch.int32)
+    pos = torch.tensor([0, 5], device=device, dtype=torch.int32)
+    atol, rtol = (1e-4, 1e-4) if dtype is torch.float32 else (2e-2, 2e-2)
+    dims = (h_k, h_v, d_k, d_v)
+    shared = {"a_log": a_log, "dt_bias": dt_bias, "norm_weight": nw, "state_indices": state_indices}
+    conv_kw = {
+        "conv_weight": cw,
+        "conv_bias": cb,
+        "conv_dilation": dilation,
+        "conv_activation": "silu",
+    }
+
+    with torch.inference_mode():
+
+        def _views(t0: int, t1: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            sl = qkv_full[:, t0:t1]
+            return (
+                sl[:, :, :qk_dim].view(batch, t1 - t0, h_k, d_k),
+                sl[:, :, qk_dim : 2 * qk_dim].view(batch, t1 - t0, h_k, d_k),
+                sl[:, :, 2 * qk_dim :].view(batch, t1 - t0, h_v, d_v),
+            )
+
+        q0, k0, v0 = _views(0, 18)
+        z0 = z_full[:, :18] if z_full is not None else None
+        out_pre = gated_delta_net(
+            q0,
+            k0,
+            v0,
+            a_full[:, :18],
+            b_full[:, :18],
+            norm_gate=z0,
+            state=state_pool,
+            conv_state=conv_pool,
+            conv_state_pos=pos,
+            **shared,
+            **conv_kw,  # type: ignore[arg-type]
+        )
+        out_pre_ref = gated_delta_net_reference(
+            q0,
+            k0,
+            v0,
+            a_full[:, :18],
+            b_full[:, :18],
+            norm_gate=z0,
+            state=state_ref,
+            conv_state=conv_ref,
+            conv_state_pos=pos,
+            **shared,
+            **conv_kw,  # type: ignore[arg-type]
+        )
+        torch.testing.assert_close(out_pre, out_pre_ref, atol=atol, rtol=rtol)
+        assert torch.equal(conv_pool, conv_ref)
+        _run_unfused_conv_gdn(
+            qkv_full[:, :18],
+            a_full[:, :18],
+            b_full[:, :18],
+            dims,
+            cw=cw,
+            cb=cb,
+            dilation=dilation,
+            conv_state=conv_unfused,
+            gdn_kw={**shared, "norm_gate": z0, "state": state_unfused},
+        )
+
+        step_pos = pos + 18
+        for t in range(18, total_t):
+            qt, kt, vt = _views(t, t + 1)
+            zt = z_full[:, t : t + 1] if z_full is not None else None
+            out_t, launched = _record_triton_launches(
+                lambda q_=qt, k_=kt, v_=vt, z_=zt, t_=t, p_=step_pos: gated_delta_net(
+                    q_,
+                    k_,
+                    v_,
+                    a_full[:, t_ : t_ + 1],
+                    b_full[:, t_ : t_ + 1],
+                    norm_gate=z_,
+                    state=state_pool,
+                    conv_state=conv_pool,
+                    conv_state_pos=p_,
+                    **shared,
+                    **conv_kw,  # type: ignore[arg-type]
+                )
+            )
+            _assert_conv_m1_launches(launched, kernel_size=kernel_size, with_norm=with_norm)
+
+            out_t_ref = gated_delta_net_reference(
+                qt,
+                kt,
+                vt,
+                a_full[:, t : t + 1],
+                b_full[:, t : t + 1],
+                norm_gate=zt,
+                state=state_ref,
+                conv_state=conv_ref,
+                conv_state_pos=step_pos,
+                **shared,
+                **conv_kw,  # type: ignore[arg-type]
+            )
+            torch.testing.assert_close(out_t, out_t_ref, atol=atol, rtol=rtol)
+            assert torch.equal(conv_pool, conv_ref)
+
+            out_ut = _run_unfused_conv_gdn(
+                qkv_full[:, t : t + 1],
+                a_full[:, t : t + 1],
+                b_full[:, t : t + 1],
+                dims,
+                cw=cw,
+                cb=cb,
+                dilation=dilation,
+                conv_state=conv_unfused,
+                gdn_kw={**shared, "norm_gate": zt, "state": state_unfused},
+            )
+            torch.testing.assert_close(out_t, out_ut, atol=atol, rtol=rtol)
+            step_pos = step_pos + 1
+
+        torch.testing.assert_close(state_pool, state_ref, atol=atol, rtol=rtol)
+        for guard_buf, fill_val in ((state_pool[1], 2.5), (conv_pool[1], 1.75)):
+            assert torch.equal(guard_buf, torch.full_like(guard_buf, fill_val))
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+def test_gdn_fused_conv_multi_step_read_only_overflow_and_edge_modes(device: str) -> None:
+    torch.manual_seed(1975)
+    batch, h_k, h_v, d_k, d_v = 2, 4, 8, 64, 64
+    c_dim = 2 * h_k * d_k + h_v * d_v
+    cw = torch.randn(c_dim, 4, device=device, dtype=torch.bfloat16) * 0.2
+
+    with torch.inference_mode():
+        # 1. Multi-step commit=True (T=3, ring_size=4) routes through ring conv1d + GDN cleanly.
+        q, k, v, _g, beta = _make_inputs(
+            batch, 3, h_k, h_v, d_k, d_v, device=device, dtype=torch.bfloat16, with_g=False
+        )
+        cs4 = torch.randn(batch, 4, c_dim, device=device, dtype=torch.bfloat16) * 0.2
+        cs4_ref = cs4.clone()
+        st = torch.randn(batch, h_v, d_k, d_v, device=device, dtype=torch.float32) * 0.1
+        st_ref = st.clone()
+        pos = torch.tensor([5, 7], device=device, dtype=torch.int32)
+        out3, launched3 = _record_triton_launches(
+            lambda: gated_delta_net(
+                q,
+                k,
+                v,
+                None,
+                beta,
+                state=st,
+                conv_weight=cw,
+                conv_state=cs4,
+                conv_state_pos=pos,
+                conv_activation="none",
+            )
+        )
+        assert "causal_conv1d_step_kernel" in launched3, launched3
+        assert "gdn_recurrent_kernel" in launched3, launched3
+        ref3 = gated_delta_net_reference(
+            q,
+            k,
+            v,
+            None,
+            beta,
+            state=st_ref,
+            conv_weight=cw,
+            conv_state=cs4_ref,
+            conv_state_pos=pos,
+            conv_activation="none",
+        )
+        torch.testing.assert_close(out3, ref3, atol=2e-2, rtol=2e-2)
+        assert torch.equal(cs4, cs4_ref)
+        torch.testing.assert_close(st, st_ref, atol=2e-2, rtol=2e-2)
+
+        # 2. M=1 read-only commit=False -> 1 fused launch, leaves both states untouched!
+        q4, k4, v4, g4, b4 = _make_inputs(
+            batch, 4, h_k, h_v, d_k, d_v, device=device, dtype=torch.bfloat16
+        )
+        cs4_before = cs4.clone()
+        st_before = st.clone()
+        out_ro_m1, launched_ro_m1 = _record_triton_launches(
+            lambda: gated_delta_net(
+                q4[:, :1],
+                k4[:, :1],
+                v4[:, :1],
+                g4[:, :1],
+                b4[:, :1],
+                state=st,
+                commit=False,
+                conv_weight=cw,
+                conv_state=cs4,
+                conv_state_pos=pos,
+            )
+        )
+        assert launched_ro_m1 == ["gdn_conv_recurrent_kernel"], launched_ro_m1
+        ref_ro_m1 = gated_delta_net_reference(
+            q4[:, :1],
+            k4[:, :1],
+            v4[:, :1],
+            g4[:, :1],
+            b4[:, :1],
+            state=st.clone(),
+            commit=False,
+            conv_weight=cw,
+            conv_state=cs4.clone(),
+            conv_state_pos=pos,
+        )
+        torch.testing.assert_close(out_ro_m1, ref_ro_m1, atol=2e-2, rtol=2e-2)
+        assert torch.equal(cs4, cs4_before)
+        assert torch.equal(st, st_before)
+
+        # 3. Multi-step commit=False (T=4, ring_size=4) leaves both states untouched.
+        out_ro = gated_delta_net(
+            q4,
+            k4,
+            v4,
+            g4,
+            b4,
+            state=st,
+            commit=False,
+            conv_weight=cw,
+            conv_state=cs4,
+            conv_state_pos=pos,
+        )
+        ref_ro = gated_delta_net_reference(
+            q4,
+            k4,
+            v4,
+            g4,
+            b4,
+            state=st.clone(),
+            commit=False,
+            conv_weight=cw,
+            conv_state=cs4.clone(),
+            conv_state_pos=pos,
+        )
+        torch.testing.assert_close(out_ro, ref_ro, atol=2e-2, rtol=2e-2)
+        assert torch.equal(cs4, cs4_before)
+        assert torch.equal(st, st_before)
+
+        # 4. Multi-step commit=True (T=4, ring_size=4) matches reference ring & GDN state.
+        cs4_ref = cs4.clone()
+        st_ref = st.clone()
+        out_ov = gated_delta_net(
+            q4,
+            k4,
+            v4,
+            g4,
+            b4,
+            state=st,
+            commit=True,
+            conv_weight=cw,
+            conv_state=cs4,
+            conv_state_pos=pos,
+        )
+        ref_ov = gated_delta_net_reference(
+            q4,
+            k4,
+            v4,
+            g4,
+            b4,
+            state=st_ref,
+            commit=True,
+            conv_weight=cw,
+            conv_state=cs4_ref,
+            conv_state_pos=pos,
+        )
+        torch.testing.assert_close(out_ov, ref_ov, atol=2e-2, rtol=2e-2)
+        assert torch.equal(cs4, cs4_ref)
+        torch.testing.assert_close(st, st_ref, atol=2e-2, rtol=2e-2)
+
+        # 5. Stateless conv (conv_state=None, state=None) at M=1 -> 1 fused launch!
+        out_sl, launched_sl = _record_triton_launches(
+            lambda: gated_delta_net(
+                q4[:, :1], k4[:, :1], v4[:, :1], g4[:, :1], b4[:, :1], conv_weight=cw
+            )
+        )
+        assert launched_sl == ["gdn_conv_recurrent_kernel"], launched_sl
+        ref_sl = gated_delta_net_reference(
+            q4[:, :1], k4[:, :1], v4[:, :1], g4[:, :1], b4[:, :1], conv_weight=cw
+        )
+        torch.testing.assert_close(out_sl, ref_sl, atol=2e-2, rtol=2e-2)
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+def test_gdn_fused_conv_opcheck_and_compile(device: str) -> None:
+    torch.manual_seed(1999)
+    h_k, h_v, d_k, d_v = 8, 16, 128, 128
+    c_dim = 2 * h_k * d_k + h_v * d_v
+    cw = torch.randn(c_dim, 4, device=device, dtype=torch.bfloat16) * 0.2
+    cb = torch.randn(c_dim, device=device, dtype=torch.bfloat16) * 0.05
+    a_log = torch.randn(h_v, device=device, dtype=torch.float32) * 0.2
+    dt_bias = torch.randn(h_v, device=device, dtype=torch.float32) * 0.1
+
+    with torch.inference_mode():
+        # 1. torch.library.opcheck on mutated (state, conv_state) custom_op schema.
+        q_op, k_op, v_op, g_op, b_op = _make_inputs(
+            2, 1, 2, 4, 32, 32, device=device, dtype=torch.bfloat16
+        )
+        c_op = 2 * 2 * 32 + 4 * 32
+        cw_op = torch.randn(c_op, 4, device=device, dtype=torch.bfloat16) * 0.2
+        cb_op = torch.randn(c_op, device=device, dtype=torch.bfloat16) * 0.05
+        st_op = torch.zeros(2, 4, 32, 32, device=device, dtype=torch.float32)
+        cs_op = torch.zeros(2, 4, c_op, device=device, dtype=torch.bfloat16)
+        pos_op = torch.tensor([0, 3], device=device, dtype=torch.int32)
+        torch.library.opcheck(
+            torch.ops.piper_kernels.gated_delta_net.default,
+            (
+                q_op,
+                k_op,
+                v_op,
+                g_op,
+                b_op,
+                None,
+                True,
+                1e-6,
+                st_op.clone(),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                True,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                "silu",
+                cw_op,
+                cb_op,
+                cs_op.clone(),
+                pos_op,
+                1,
+                "silu",
+            ),
+        )
+
+        # 2. torch.compile(fullgraph=True, dynamic=True) with dynamic seq_len & batch.
+        torch._dynamo.reset()
+        counter = CompileCounterWithBackend("inductor")
+        compiled_fn = torch.compile(
+            lambda q_, k_, v_, a_, b_, st_, cs_, pos_: gated_delta_net(
+                q_,
+                k_,
+                v_,
+                a_,
+                b_,
+                a_log=a_log,
+                dt_bias=dt_bias,
+                state=st_,
+                conv_weight=cw,
+                conv_bias=cb,
+                conv_state=cs_,
+                conv_state_pos=pos_,
+            ),
+            backend=counter,
+            fullgraph=True,
+            dynamic=True,
+        )
+        # Verify single dynamic compilation across batch/seq >= 2 (avoiding PyTorch 0/1
+        # dim specialization), then verify M=1 parity too.
+        for idx_dyn, (batch_dyn, seq_dyn) in enumerate(((2, 3), (3, 2), (1, 1))):
+            q_d, k_d, v_d, g_d, b_d = _make_inputs(
+                batch_dyn, seq_dyn, h_k, h_v, d_k, d_v, device=device, dtype=torch.bfloat16
+            )
+            st_d = torch.zeros(batch_dyn, h_v, d_k, d_v, device=device, dtype=torch.float32)
+            cs_d = torch.zeros(batch_dyn, 8, c_dim, device=device, dtype=torch.bfloat16)
+            pos_d = torch.zeros(batch_dyn, device=device, dtype=torch.int32)
+            st_ref = st_d.clone()
+            cs_ref = cs_d.clone()
+            if idx_dyn < 2:
+                for t_mark in (q_d, k_d, v_d, g_d, b_d, st_d, cs_d, pos_d):
+                    assert t_mark is not None
+                    torch._dynamo.mark_dynamic(t_mark, 0)
+                for t_mark in (q_d, k_d, v_d, g_d, b_d):
+                    assert t_mark is not None
+                    torch._dynamo.mark_dynamic(t_mark, 1)
+            out_c = compiled_fn(q_d, k_d, v_d, g_d, b_d, st_d, cs_d, pos_d)
+            out_r = gated_delta_net_reference(
+                q_d,
+                k_d,
+                v_d,
+                g_d,
+                b_d,
+                a_log=a_log,
+                dt_bias=dt_bias,
+                state=st_ref,
+                conv_weight=cw,
+                conv_bias=cb,
+                conv_state=cs_ref,
+                conv_state_pos=pos_d,
+            )
+            torch.testing.assert_close(out_c, out_r, atol=2e-2, rtol=2e-2)
+            assert torch.equal(cs_d, cs_ref)
+            if idx_dyn == 1:
+                assert counter.frame_count == 1
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+def test_gdn_fused_conv_single_graph_multi_step_replay(device: str) -> None:
+    torch.manual_seed(2050)
+    h_k, h_v, d_k, d_v = 8, 16, 128, 128
+    qk_dim = h_k * d_k
+    c_dim = 2 * qk_dim + h_v * d_v
+    cw = torch.randn(c_dim, 4, device=device, dtype=torch.bfloat16) * 0.2
+    cb = torch.randn(c_dim, device=device, dtype=torch.bfloat16) * 0.05
+    a_log = torch.randn(h_v, device=device, dtype=torch.float32) * 0.2
+    dt_bias = torch.randn(h_v, device=device, dtype=torch.float32) * 0.1
+
+    with torch.inference_mode():
+        static_qkv = torch.zeros(1, 1, c_dim, device=device, dtype=torch.bfloat16)
+        static_a = torch.zeros(1, 1, h_v, device=device, dtype=torch.bfloat16)
+        static_b = torch.zeros(1, 1, h_v, device=device, dtype=torch.bfloat16)
+        static_state = torch.zeros(1, h_v, d_k, d_v, device=device, dtype=torch.float32)
+        static_conv = torch.zeros(1, 4, c_dim, device=device, dtype=torch.bfloat16)
+        static_pos = torch.zeros(1, device=device, dtype=torch.int32)
+        static_out = torch.empty(1, 1, h_v, d_v, device=device, dtype=torch.bfloat16)
+
+        def _graph_body() -> torch.Tensor:
+            return gated_delta_net(
+                static_qkv[:, :, :qk_dim].view(1, 1, h_k, d_k),
+                static_qkv[:, :, qk_dim : 2 * qk_dim].view(1, 1, h_k, d_k),
+                static_qkv[:, :, 2 * qk_dim :].view(1, 1, h_v, d_v),
+                static_a,
+                static_b,
+                a_log=a_log,
+                dt_bias=dt_bias,
+                state=static_state,
+                conv_weight=cw,
+                conv_bias=cb,
+                conv_state=static_conv,
+                conv_state_pos=static_pos,
+            )
+
+        _graph_body()
+        static_state.zero_()
+        static_conv.zero_()
+        static_pos.zero_()
+        torch.cuda.synchronize()
+
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            static_out.copy_(_graph_body())
+        static_state.zero_()
+        static_conv.zero_()
+        static_pos.zero_()
+
+        ref_state = torch.zeros_like(static_state)
+        ref_conv = torch.zeros(1, 3, c_dim, device=device, dtype=torch.bfloat16)
+        for step in range(8):
+            torch.manual_seed(2100 + step)
+            qkv_step = torch.randn(1, 1, c_dim, device=device, dtype=torch.bfloat16) * 0.3
+            a_step = torch.randn(1, 1, h_v, device=device, dtype=torch.bfloat16) * 0.3
+            b_step = torch.randn(1, 1, h_v, device=device, dtype=torch.bfloat16) * 0.3
+            static_qkv.copy_(qkv_step)
+            static_a.copy_(a_step)
+            static_b.copy_(b_step)
+            static_pos.fill_(step)
+            graph.replay()
+
+            qkv_c = causal_conv1d(qkv_step, cw, cb, activation="silu", conv_state=ref_conv)
+            out_ref = gated_delta_net(
+                qkv_c[:, :, :qk_dim].view(1, 1, h_k, d_k),
+                qkv_c[:, :, qk_dim : 2 * qk_dim].view(1, 1, h_k, d_k),
+                qkv_c[:, :, 2 * qk_dim :].view(1, 1, h_v, d_v),
+                a_step,
+                b_step,
+                a_log=a_log,
+                dt_bias=dt_bias,
+                state=ref_state,
+            )
+            torch.testing.assert_close(static_out, out_ref, atol=2e-2, rtol=2e-2)
+        torch.testing.assert_close(static_state, ref_state, atol=2e-2, rtol=2e-2)

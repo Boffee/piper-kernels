@@ -557,6 +557,7 @@ def test_causal_conv1d_kernels_compile_zero_spills(target: GPUTarget) -> None:
         "w_ptr": "*bf16",
         "bias_ptr": "*bf16",
         "state_ptr": "*bf16",
+        "cpos_ptr": "*i32",
         "state_idx_ptr": "*i32",
         "pend_ptr": "*bf16",
         "pend_len_ptr": "*i32",
@@ -566,6 +567,7 @@ def test_causal_conv1d_kernels_compile_zero_spills(target: GPUTarget) -> None:
         "kernel_size": "i32",
         "dilation": "i32",
         "state_len": "i32",
+        "ring_size": "i32",
         "num_slots": "i32",
         "pend_cap": "i32",
         "stride_xb": "i64",
@@ -577,6 +579,7 @@ def test_causal_conv1d_kernels_compile_zero_spills(target: GPUTarget) -> None:
         "stride_sb": "i64",
         "stride_st": "i64",
         "stride_sc": "i64",
+        "stride_cp": "i64",
         "stride_si": "i64",
         "stride_pb": "i64",
         "stride_pt": "i64",
@@ -586,37 +589,43 @@ def test_causal_conv1d_kernels_compile_zero_spills(target: GPUTarget) -> None:
         "stride_yt": "i64",
         "stride_yc": "i64",
     }
-    _assert_zero_spills(
-        causal_conv1d_step_kernel,
-        common_sig,
-        {
-            "has_bias": True,
-            "apply_silu": True,
-            "has_state": True,
-            "has_state_indices": True,
-            "has_pending": True,
-            "commit_x": False,
-            "block_c": 128,
-        },
-        target,
-        num_warps=4,
-    )
-    for prefill_block_c in (64, 128):
+    for has_ring_pos, pow2_ring in ((False, False), (True, True), (True, False)):
         _assert_zero_spills(
-            causal_conv1d_prefill_kernel,
+            causal_conv1d_step_kernel,
             common_sig,
             {
                 "has_bias": True,
                 "apply_silu": True,
                 "has_state": True,
+                "has_ring_pos": has_ring_pos,
+                "pow2_ring": pow2_ring,
                 "has_state_indices": True,
                 "has_pending": True,
-                "block_t": 16,
-                "block_c": prefill_block_c,
+                "commit_x": False,
+                "block_c": 128,
             },
             target,
             num_warps=4,
         )
+    for prefill_block_c in (64, 128):
+        for has_ring_pos in (False, True):
+            _assert_zero_spills(
+                causal_conv1d_prefill_kernel,
+                common_sig,
+                {
+                    "has_bias": True,
+                    "apply_silu": True,
+                    "has_state": True,
+                    "has_ring_pos": has_ring_pos,
+                    "pow2_ring": has_ring_pos,
+                    "has_state_indices": True,
+                    "has_pending": True,
+                    "block_t": 16,
+                    "block_c": prefill_block_c,
+                },
+                target,
+                num_warps=4,
+            )
     excluded = {
         "w_ptr",
         "bias_ptr",
@@ -631,15 +640,201 @@ def test_causal_conv1d_kernels_compile_zero_spills(target: GPUTarget) -> None:
         "stride_yc",
     }
     commit_sig = {k: v for k, v in common_sig.items() if k not in excluded}
-    _assert_zero_spills(
-        causal_conv1d_commit_state_kernel,
-        commit_sig,
-        {
-            "has_state_indices": True,
-            "has_pending": True,
-            "commit_x": True,
-            "block_c": 128,
-        },
-        target,
-        num_warps=4,
+    for has_ring_pos in (False, True):
+        _assert_zero_spills(
+            causal_conv1d_commit_state_kernel,
+            commit_sig,
+            {
+                "has_ring_pos": has_ring_pos,
+                "pow2_ring": has_ring_pos,
+                "has_state_indices": True,
+                "has_pending": True,
+                "commit_x": True,
+                "block_c": 128,
+            },
+            target,
+            num_warps=4,
+        )
+
+
+def test_causal_conv1d_ring_validation_and_meta() -> None:
+    x = torch.randn(2, 1, 16, dtype=torch.bfloat16)
+    w = torch.randn(16, 4, dtype=torch.bfloat16)
+    pos = torch.tensor([0, 3], dtype=torch.int32)
+
+    with pytest.raises(ValueError, match="conv_state_pos requires conv_state"):
+        causal_conv1d(x, w, conv_state_pos=pos)
+
+    with pytest.raises(ValueError, match="ring_size >= 4"):
+        causal_conv1d(
+            x,
+            w,
+            conv_state=torch.zeros(2, 3, 16, dtype=torch.bfloat16),
+            conv_state_pos=pos,
+        )
+
+    with pytest.raises(ValueError, match="conv_state_pos must have dtype int32"):
+        causal_conv1d(
+            x,
+            w,
+            conv_state=torch.zeros(2, 4, 16, dtype=torch.bfloat16),
+            conv_state_pos=pos.to(torch.int64),
+        )
+
+    # Meta tracing accepts ring conv_state + conv_state_pos cleanly.
+    meta_out = causal_conv1d(
+        torch.empty((2, 7, 16), device="meta", dtype=torch.bfloat16),
+        torch.empty((16, 4), device="meta", dtype=torch.bfloat16),
+        conv_state=torch.empty((2, 4, 16), device="meta", dtype=torch.bfloat16),
+        conv_state_pos=torch.empty((2,), device="meta", dtype=torch.int32),
     )
+    assert meta_out.shape == (2, 7, 16)
+    assert meta_out.device.type == "meta"
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+@pytest.mark.parametrize(
+    ("dilation", "ring_size", "activation"),
+    [(1, 4, "silu"), (1, 5, "none"), (3, 10, "silu")],
+)
+def test_causal_conv1d_ring_buffer_prefill_decode_and_opcheck(
+    device: str,
+    dilation: int,
+    ring_size: int,
+    activation: str,
+) -> None:
+    torch.manual_seed(910 + dilation * 10 + ring_size)
+    batch, channels, kernel_size = 3, 192, 4
+    w = torch.randn(channels, kernel_size, device=device, dtype=torch.bfloat16) * 0.2
+    bias = torch.randn(channels, device=device, dtype=torch.bfloat16) * 0.05
+
+    # Full sequence split into prefill (T=23) + 6 M=1 decode steps, using indexed slots
+    # including an out-of-range guard slot (-1) and untouched pool slots.
+    x_full = torch.randn(batch, 29, channels, device=device, dtype=torch.bfloat16) * 0.5
+    pool = torch.zeros(5, ring_size, channels, device=device, dtype=torch.bfloat16)
+    pool[1].fill_(3.25)  # sentinel untouched slot
+    pool_ref = pool.clone()
+    state_indices = torch.tensor([2, -1, 4], device=device, dtype=torch.int32)
+    pos = torch.tensor([0, 7, 11], device=device, dtype=torch.int32)
+
+    with torch.inference_mode():
+        y_pre = causal_conv1d(
+            x_full[:, :23],
+            w,
+            bias,
+            dilation=dilation,
+            activation=activation,  # type: ignore[arg-type]
+            conv_state=pool,
+            conv_state_pos=pos,
+            state_indices=state_indices,
+        )
+        y_pre_ref = causal_conv1d_reference(
+            x_full[:, :23],
+            w,
+            bias,
+            dilation=dilation,
+            activation=activation,  # type: ignore[arg-type]
+            conv_state=pool_ref,
+            conv_state_pos=pos,
+            state_indices=state_indices,
+        )
+        torch.testing.assert_close(y_pre, y_pre_ref, rtol=1e-2, atol=1e-2)
+        assert torch.equal(pool, pool_ref)
+
+        step_pos = pos + 23
+        ys_dec = []
+        ys_dec_ref = []
+        for t in range(23, 29):
+            ys_dec.append(
+                causal_conv1d(
+                    x_full[:, t : t + 1],
+                    w,
+                    bias,
+                    dilation=dilation,
+                    activation=activation,  # type: ignore[arg-type]
+                    conv_state=pool,
+                    conv_state_pos=step_pos,
+                    state_indices=state_indices,
+                )
+            )
+            ys_dec_ref.append(
+                causal_conv1d_reference(
+                    x_full[:, t : t + 1],
+                    w,
+                    bias,
+                    dilation=dilation,
+                    activation=activation,  # type: ignore[arg-type]
+                    conv_state=pool_ref,
+                    conv_state_pos=step_pos,
+                    state_indices=state_indices,
+                )
+            )
+            step_pos = step_pos + 1
+
+        y_cat = torch.cat([y_pre, *ys_dec], dim=1)
+        y_ref_cat = torch.cat([y_pre_ref, *ys_dec_ref], dim=1)
+        torch.testing.assert_close(y_cat, y_ref_cat, rtol=1e-2, atol=1e-2)
+        assert torch.equal(pool, pool_ref)
+        assert torch.equal(pool[1], torch.full_like(pool[1], 3.25))
+
+        # Valid in-range rows (0 and 2) must match stateless full-sequence conv1d!
+        y_stateless = causal_conv1d(
+            x_full,
+            w,
+            bias,
+            dilation=dilation,
+            activation=activation,  # type: ignore[arg-type]
+        )
+        torch.testing.assert_close(y_cat[0], y_stateless[0], rtol=1e-2, atol=1e-2)
+        torch.testing.assert_close(y_cat[2], y_stateless[2], rtol=1e-2, atol=1e-2)
+
+        # Ring-mode pending_x replay + commit=False matches reference bit-for-bit on conv_state.
+        px = torch.randn(batch, 3, channels, device=device, dtype=torch.bfloat16) * 0.5
+        pl = torch.tensor([2, 1, 0], device=device, dtype=torch.int32)
+        y_pend = causal_conv1d(
+            x_full[:, :4],
+            w,
+            bias,
+            dilation=dilation,
+            activation=activation,  # type: ignore[arg-type]
+            conv_state=pool,
+            conv_state_pos=step_pos,
+            state_indices=state_indices,
+            pending_x=px,
+            pending_len=pl,
+            commit=False,
+        )
+        y_pend_ref = causal_conv1d_reference(
+            x_full[:, :4],
+            w,
+            bias,
+            dilation=dilation,
+            activation=activation,  # type: ignore[arg-type]
+            conv_state=pool_ref,
+            conv_state_pos=step_pos,
+            state_indices=state_indices,
+            pending_x=px,
+            pending_len=pl,
+            commit=False,
+        )
+        torch.testing.assert_close(y_pend, y_pend_ref, rtol=1e-2, atol=1e-2)
+        assert torch.equal(pool, pool_ref)
+
+        if dilation == 1 and ring_size == 4:
+            op = torch.ops.piper_kernels.causal_conv1d.default
+            torch.library.opcheck(
+                op,
+                (
+                    x_full[:, :1],
+                    w,
+                    bias,
+                    dilation,
+                    activation,
+                    pool.clone(),
+                    state_indices,
+                    None,
+                    None,
+                    True,
+                    step_pos,
+                ),
+            )

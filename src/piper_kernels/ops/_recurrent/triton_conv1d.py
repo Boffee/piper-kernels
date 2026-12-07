@@ -27,12 +27,23 @@ _PREFILL_BLOCK_T = 16
 
 
 @triton.jit
+def _ring_wrap(idx, ring_size, pow2_ring: tl.constexpr):
+    """Map any signed token index into ``[0, ring_size)`` using a bitmask when power-of-2."""
+    if pow2_ring:
+        return idx & (ring_size - 1)
+    rem = idx % ring_size
+    return tl.where(rem < 0, rem + ring_size, rem)
+
+
+@triton.jit
 def _load_virtual_1d(
     v_idx,
     b,
     slot,
     valid_slot,
     state_len,
+    ring_pos,
+    ring_size,
     p_len,
     seq_len,
     offs_c,
@@ -50,14 +61,21 @@ def _load_virtual_1d(
     stride_xt,
     stride_xc,
     has_state: tl.constexpr,
+    has_ring_pos: tl.constexpr,
+    pow2_ring: tl.constexpr,
     has_pending: tl.constexpr,
     to_f32: tl.constexpr,
     block_c: tl.constexpr,
 ):
     if v_idx < state_len:
         if has_state and valid_slot:
+            state_t = (
+                _ring_wrap(ring_pos - state_len + v_idx, ring_size, pow2_ring=pow2_ring)
+                if has_ring_pos
+                else v_idx
+            )
             val = tl.load(
-                state_ptr + slot * stride_sb + v_idx * stride_st + offs_c * stride_sc,
+                state_ptr + slot * stride_sb + state_t * stride_st + offs_c * stride_sc,
                 mask=c_mask,
                 other=0.0,
             )
@@ -97,6 +115,8 @@ def _load_virtual_2d_f32(
     slot,
     valid_slot,
     state_len,
+    ring_pos,
+    ring_size,
     p_len,
     seq_len,
     offs_c,
@@ -114,6 +134,8 @@ def _load_virtual_2d_f32(
     stride_xt,
     stride_xc,
     has_state: tl.constexpr,
+    has_ring_pos: tl.constexpr,
+    pow2_ring: tl.constexpr,
     has_pending: tl.constexpr,
 ):
     if tile_t_start + tap_shift >= state_len:
@@ -145,8 +167,16 @@ def _load_virtual_2d_f32(
         tok = tl.where(is_p[:, None], p_tok, tok)
     if has_state and valid_slot:
         is_s = v_idx < state_len
+        state_t = (
+            _ring_wrap(ring_pos - state_len + v_idx, ring_size, pow2_ring=pow2_ring)
+            if has_ring_pos
+            else v_idx
+        )
         s_tok = tl.load(
-            state_ptr + slot * stride_sb + v_idx[:, None] * stride_st + offs_c[None, :] * stride_sc,
+            state_ptr
+            + slot * stride_sb
+            + state_t[:, None] * stride_st
+            + offs_c[None, :] * stride_sc,
             mask=mask_2d & is_s[:, None],
             other=0.0,
         ).to(tl.float32)
@@ -160,6 +190,8 @@ def _commit_conv_state(
     slot,
     valid_slot,
     state_len,
+    ring_pos,
+    ring_size,
     p_len,
     seq_len,
     offs_c,
@@ -176,47 +208,98 @@ def _commit_conv_state(
     stride_xb,
     stride_xt,
     stride_xc,
+    has_ring_pos: tl.constexpr,
+    pow2_ring: tl.constexpr,
     has_pending: tl.constexpr,
     commit_x: tl.constexpr,
     block_c: tl.constexpr,
 ):
-    """Shift ``conv_state[slot]`` forward in ascending ``s`` order without RAW hazards."""
+    """Advance ``conv_state[slot]`` in place (ascending shift or ring-buffer write)."""
     commit_steps = p_len + (seq_len if commit_x else 0)
     if valid_slot and (commit_steps > 0):
-        for s in range(state_len):
-            src_idx = commit_steps + s
-            tok_raw = _load_virtual_1d(
-                src_idx,
-                b,
-                slot,
-                valid_slot,
-                state_len,
-                p_len,
-                seq_len,
-                offs_c,
-                c_mask,
-                state_ptr,
-                stride_sb,
-                stride_st,
-                stride_sc,
-                pend_ptr,
-                stride_pb,
-                stride_pt,
-                stride_pc,
-                x_ptr,
-                stride_xb,
-                stride_xt,
-                stride_xc,
-                has_state=True,
-                has_pending=has_pending,
-                to_f32=False,
-                block_c=block_c,
-            )
-            tl.store(
-                state_ptr + slot * stride_sb + s * stride_st + offs_c * stride_sc,
-                tok_raw,
-                mask=c_mask,
-            )
+        if has_ring_pos:
+            # Surviving history tokens already sit at their ring positions; write only the
+            # last min(commit_steps, state_len) newly committed tokens into the ring.
+            k_write = tl.minimum(commit_steps, state_len)
+            start_j = commit_steps - k_write
+            for step in range(k_write):
+                j = start_j + step
+                tok_raw = _load_virtual_1d(
+                    state_len + j,
+                    b,
+                    slot,
+                    valid_slot,
+                    state_len,
+                    ring_pos,
+                    ring_size,
+                    p_len,
+                    seq_len,
+                    offs_c,
+                    c_mask,
+                    state_ptr,
+                    stride_sb,
+                    stride_st,
+                    stride_sc,
+                    pend_ptr,
+                    stride_pb,
+                    stride_pt,
+                    stride_pc,
+                    x_ptr,
+                    stride_xb,
+                    stride_xt,
+                    stride_xc,
+                    has_state=True,
+                    has_ring_pos=True,
+                    pow2_ring=pow2_ring,
+                    has_pending=has_pending,
+                    to_f32=False,
+                    block_c=block_c,
+                )
+                dst_t = _ring_wrap(ring_pos + j, ring_size, pow2_ring=pow2_ring)
+                tl.store(
+                    state_ptr + slot * stride_sb + dst_t * stride_st + offs_c * stride_sc,
+                    tok_raw,
+                    mask=c_mask,
+                )
+        else:
+            for s in range(state_len):
+                src_idx = commit_steps + s
+                tok_raw = _load_virtual_1d(
+                    src_idx,
+                    b,
+                    slot,
+                    valid_slot,
+                    state_len,
+                    ring_pos,
+                    ring_size,
+                    p_len,
+                    seq_len,
+                    offs_c,
+                    c_mask,
+                    state_ptr,
+                    stride_sb,
+                    stride_st,
+                    stride_sc,
+                    pend_ptr,
+                    stride_pb,
+                    stride_pt,
+                    stride_pc,
+                    x_ptr,
+                    stride_xb,
+                    stride_xt,
+                    stride_xc,
+                    has_state=True,
+                    has_ring_pos=False,
+                    pow2_ring=False,
+                    has_pending=has_pending,
+                    to_f32=False,
+                    block_c=block_c,
+                )
+                tl.store(
+                    state_ptr + slot * stride_sb + s * stride_st + offs_c * stride_sc,
+                    tok_raw,
+                    mask=c_mask,
+                )
 
 
 @triton.jit
@@ -225,6 +308,7 @@ def causal_conv1d_step_kernel(
     w_ptr,
     bias_ptr,
     state_ptr,
+    cpos_ptr,
     state_idx_ptr,
     pend_ptr,
     pend_len_ptr,
@@ -234,6 +318,7 @@ def causal_conv1d_step_kernel(
     kernel_size,
     dilation,
     state_len,
+    ring_size,
     num_slots,
     pend_cap,
     stride_xb,
@@ -245,6 +330,7 @@ def causal_conv1d_step_kernel(
     stride_sb,
     stride_st,
     stride_sc,
+    stride_cp,
     stride_si,
     stride_pb,
     stride_pt,
@@ -256,12 +342,14 @@ def causal_conv1d_step_kernel(
     has_bias: tl.constexpr,
     apply_silu: tl.constexpr,
     has_state: tl.constexpr,
+    has_ring_pos: tl.constexpr,
+    pow2_ring: tl.constexpr,
     has_state_indices: tl.constexpr,
     has_pending: tl.constexpr,
     commit_x: tl.constexpr,
     block_c: tl.constexpr,
 ):
-    """Single-CTA decode, MTP verify, and ascending in-place state-shift kernel."""
+    """Single-CTA decode, MTP verify, and in-place state update (shift or ring) kernel."""
     b = tl.program_id(0).to(tl.int64)
     pid_c = tl.program_id(1).to(tl.int64)
     offs_c = pid_c * block_c + tl.arange(0, block_c).to(tl.int64)
@@ -274,9 +362,15 @@ def causal_conv1d_step_kernel(
         else:
             slot = b
             valid_slot = True
+        ring_pos = (
+            tl.load(cpos_ptr + b * stride_cp).to(tl.int64)
+            if has_ring_pos
+            else tl.full((), 0, dtype=tl.int64)
+        )
     else:
         slot = tl.full((), 0, dtype=tl.int64)
         valid_slot = False
+        ring_pos = tl.full((), 0, dtype=tl.int64)
 
     if has_pending:
         raw_p = tl.load(pend_len_ptr + b * stride_pl).to(tl.int64)
@@ -306,6 +400,8 @@ def causal_conv1d_step_kernel(
                 slot,
                 valid_slot,
                 state_len,
+                ring_pos,
+                ring_size,
                 p_len,
                 seq_len,
                 offs_c,
@@ -323,6 +419,8 @@ def causal_conv1d_step_kernel(
                 stride_xt,
                 stride_xc,
                 has_state=has_state,
+                has_ring_pos=has_ring_pos,
+                pow2_ring=pow2_ring,
                 has_pending=has_pending,
                 to_f32=True,
                 block_c=block_c,
@@ -336,13 +434,15 @@ def causal_conv1d_step_kernel(
             mask=c_mask,
         )
 
-    # Commit state in ascending s order: commit_steps + s >= s avoids RAW hazards.
+    # Commit state in ascending order (shift) or into free ring slots (ring mode).
     if has_state and (commit_x or has_pending):
         _commit_conv_state(
             b,
             slot,
             valid_slot,
             state_len,
+            ring_pos,
+            ring_size,
             p_len,
             seq_len,
             offs_c,
@@ -359,6 +459,8 @@ def causal_conv1d_step_kernel(
             stride_xb,
             stride_xt,
             stride_xc,
+            has_ring_pos=has_ring_pos,
+            pow2_ring=pow2_ring,
             has_pending=has_pending,
             commit_x=commit_x,
             block_c=block_c,
@@ -371,6 +473,7 @@ def causal_conv1d_prefill_kernel(
     w_ptr,
     bias_ptr,
     state_ptr,
+    cpos_ptr,
     state_idx_ptr,
     pend_ptr,
     pend_len_ptr,
@@ -380,6 +483,7 @@ def causal_conv1d_prefill_kernel(
     kernel_size,
     dilation,
     state_len,
+    ring_size,
     num_slots,
     pend_cap,
     stride_xb,
@@ -391,6 +495,7 @@ def causal_conv1d_prefill_kernel(
     stride_sb,
     stride_st,
     stride_sc,
+    stride_cp,
     stride_si,
     stride_pb,
     stride_pt,
@@ -402,6 +507,8 @@ def causal_conv1d_prefill_kernel(
     has_bias: tl.constexpr,
     apply_silu: tl.constexpr,
     has_state: tl.constexpr,
+    has_ring_pos: tl.constexpr,
+    pow2_ring: tl.constexpr,
     has_state_indices: tl.constexpr,
     has_pending: tl.constexpr,
     block_t: tl.constexpr,
@@ -428,9 +535,15 @@ def causal_conv1d_prefill_kernel(
         else:
             slot = b
             valid_slot = True
+        ring_pos = (
+            tl.load(cpos_ptr + b * stride_cp).to(tl.int64)
+            if has_ring_pos
+            else tl.full((), 0, dtype=tl.int64)
+        )
     else:
         slot = tl.full((), 0, dtype=tl.int64)
         valid_slot = False
+        ring_pos = tl.full((), 0, dtype=tl.int64)
 
     if has_pending:
         raw_p = tl.load(pend_len_ptr + b * stride_pl).to(tl.int64)
@@ -459,6 +572,8 @@ def causal_conv1d_prefill_kernel(
             slot,
             valid_slot,
             state_len,
+            ring_pos,
+            ring_size,
             p_len,
             seq_len,
             offs_c,
@@ -476,6 +591,8 @@ def causal_conv1d_prefill_kernel(
             stride_xt,
             stride_xc,
             has_state=has_state,
+            has_ring_pos=has_ring_pos,
+            pow2_ring=pow2_ring,
             has_pending=has_pending,
         )
         acc += tok * w_val[None, :]
@@ -493,12 +610,14 @@ def causal_conv1d_prefill_kernel(
 def causal_conv1d_commit_state_kernel(
     x_ptr,
     state_ptr,
+    cpos_ptr,
     state_idx_ptr,
     pend_ptr,
     pend_len_ptr,
     seq_len,
     channels,
     state_len,
+    ring_size,
     num_slots,
     pend_cap,
     stride_xb,
@@ -507,17 +626,20 @@ def causal_conv1d_commit_state_kernel(
     stride_sb,
     stride_st,
     stride_sc,
+    stride_cp,
     stride_si,
     stride_pb,
     stride_pt,
     stride_pc,
     stride_pl,
+    has_ring_pos: tl.constexpr,
+    pow2_ring: tl.constexpr,
     has_state_indices: tl.constexpr,
     has_pending: tl.constexpr,
     commit_x: tl.constexpr,
     block_c: tl.constexpr,
 ):
-    """Race-free follow-up state shift kernel launched after multi-CTA prefill."""
+    """Race-free follow-up state update kernel launched after multi-CTA prefill."""
     b = tl.program_id(0).to(tl.int64)
     pid_c = tl.program_id(1).to(tl.int64)
     offs_c = pid_c * block_c + tl.arange(0, block_c).to(tl.int64)
@@ -529,6 +651,11 @@ def causal_conv1d_commit_state_kernel(
     else:
         slot = b
         valid_slot = True
+    ring_pos = (
+        tl.load(cpos_ptr + b * stride_cp).to(tl.int64)
+        if has_ring_pos
+        else tl.full((), 0, dtype=tl.int64)
+    )
 
     if has_pending:
         raw_p = tl.load(pend_len_ptr + b * stride_pl).to(tl.int64)
@@ -541,6 +668,8 @@ def causal_conv1d_commit_state_kernel(
         slot,
         valid_slot,
         state_len,
+        ring_pos,
+        ring_size,
         p_len,
         seq_len,
         offs_c,
@@ -557,6 +686,8 @@ def causal_conv1d_commit_state_kernel(
         stride_xb,
         stride_xt,
         stride_xc,
+        has_ring_pos=has_ring_pos,
+        pow2_ring=pow2_ring,
         has_pending=has_pending,
         commit_x=commit_x,
         block_c=block_c,
@@ -571,6 +702,7 @@ def causal_conv1d_triton(
     dilation: int,
     activation: ConvActivation,
     conv_state: torch.Tensor | None,
+    conv_state_pos: torch.Tensor | None = None,
     state_indices: torch.Tensor | None,
     pending_x: torch.Tensor | None,
     pending_len: torch.Tensor | None,
@@ -591,6 +723,7 @@ def causal_conv1d_triton(
 
     has_bias = bias is not None
     apply_silu = activation == "silu"
+    has_ring_pos = has_state and conv_state_pos is not None
     has_state_indices = has_state and state_indices is not None
 
     stride_xb, stride_xt, stride_xc = x.stride()
@@ -600,25 +733,25 @@ def causal_conv1d_triton(
         assert conv_state is not None
         stride_sb, stride_st, stride_sc = conv_state.stride()
         num_slots = conv_state.shape[0]
+        ring_size = conv_state.shape[1] if has_ring_pos else 0
     else:
-        stride_sb = stride_st = stride_sc = 0
-        num_slots = 0
+        stride_sb = stride_st = stride_sc = num_slots = ring_size = 0
+    pow2_ring = ring_size > 0 and (ring_size & (ring_size - 1)) == 0
+    stride_cp = conv_state_pos.stride(0) if has_ring_pos and conv_state_pos is not None else 0
     stride_si = state_indices.stride(0) if has_state_indices and state_indices is not None else 0
     if has_pending:
         assert pending_x is not None
         assert pending_len is not None
         stride_pb, stride_pt, stride_pc = pending_x.stride()
-        stride_pl = pending_len.stride(0)
-        pend_cap = pending_x.shape[1]
+        stride_pl, pend_cap = pending_len.stride(0), pending_x.shape[1]
     else:
-        stride_pb = stride_pt = stride_pc = stride_pl = 0
-        pend_cap = 0
+        stride_pb = stride_pt = stride_pc = stride_pl = pend_cap = 0
     stride_yb, stride_yt, stride_yc = output.stride()
 
     state_arg = conv_state if has_state else None
+    cpos_arg = conv_state_pos if has_ring_pos else None
     state_idx_arg = state_indices if has_state_indices else None
-    pend_arg = pending_x if has_pending else None
-    pend_len_arg = pending_len if has_pending else None
+    pend_arg, pend_len_arg = (pending_x, pending_len) if has_pending else (None, None)
 
     block_c = 64 if channels <= 256 else 128
 
@@ -631,6 +764,7 @@ def causal_conv1d_triton(
                 weight_2d,
                 bias,
                 state_arg,
+                cpos_arg,
                 state_idx_arg,
                 pend_arg,
                 pend_len_arg,
@@ -640,6 +774,7 @@ def causal_conv1d_triton(
                 kernel_size,
                 dilation,
                 state_len,
+                ring_size,
                 num_slots,
                 pend_cap,
                 stride_xb,
@@ -651,6 +786,7 @@ def causal_conv1d_triton(
                 stride_sb,
                 stride_st,
                 stride_sc,
+                stride_cp,
                 stride_si,
                 stride_pb,
                 stride_pt,
@@ -662,6 +798,8 @@ def causal_conv1d_triton(
                 has_bias=has_bias,
                 apply_silu=apply_silu,
                 has_state=has_state,
+                has_ring_pos=has_ring_pos,
+                pow2_ring=pow2_ring,
                 has_state_indices=has_state_indices,
                 has_pending=has_pending,
                 commit_x=commit,
@@ -679,6 +817,7 @@ def causal_conv1d_triton(
             weight_2d,
             bias,
             state_arg,
+            cpos_arg,
             state_idx_arg,
             pend_arg,
             pend_len_arg,
@@ -688,6 +827,7 @@ def causal_conv1d_triton(
             kernel_size,
             dilation,
             state_len,
+            ring_size,
             num_slots,
             pend_cap,
             stride_xb,
@@ -699,6 +839,7 @@ def causal_conv1d_triton(
             stride_sb,
             stride_st,
             stride_sc,
+            stride_cp,
             stride_si,
             stride_pb,
             stride_pt,
@@ -710,6 +851,8 @@ def causal_conv1d_triton(
             has_bias=has_bias,
             apply_silu=apply_silu,
             has_state=has_state,
+            has_ring_pos=has_ring_pos,
+            pow2_ring=pow2_ring,
             has_state_indices=has_state_indices,
             has_pending=has_pending,
             block_t=_PREFILL_BLOCK_T,
@@ -722,12 +865,14 @@ def causal_conv1d_triton(
             causal_conv1d_commit_state_kernel[grid_commit](
                 x,
                 state_arg,
+                cpos_arg,
                 state_idx_arg,
                 pend_arg,
                 pend_len_arg,
                 seq_len,
                 channels,
                 state_len,
+                ring_size,
                 num_slots,
                 pend_cap,
                 stride_xb,
@@ -736,11 +881,14 @@ def causal_conv1d_triton(
                 stride_sb,
                 stride_st,
                 stride_sc,
+                stride_cp,
                 stride_si,
                 stride_pb,
                 stride_pt,
                 stride_pc,
                 stride_pl,
+                has_ring_pos=has_ring_pos,
+                pow2_ring=pow2_ring,
                 has_state_indices=has_state_indices,
                 has_pending=has_pending,
                 commit_x=commit,
@@ -752,6 +900,7 @@ def causal_conv1d_triton(
 
 
 __all__ = [
+    "_ring_wrap",
     "causal_conv1d_commit_state_kernel",
     "causal_conv1d_prefill_kernel",
     "causal_conv1d_step_kernel",

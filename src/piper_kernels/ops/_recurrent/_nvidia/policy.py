@@ -25,14 +25,16 @@ def select_gdn_recurrent_schedule(
     *,
     d_v: int = 0,
     has_rms_norm: bool = False,
+    has_conv: bool = False,
 ) -> GdnRecurrentSchedule:
     """Return zero-spill ``GdnRecurrentSchedule`` for ``gdn_recurrent_kernel`` on SM80+."""
     del target
     if has_rms_norm and block_k <= 64 and 0 < d_v <= 64:
-        # Hold full d_v <= 64 heads in-register (0 spills across SM80-SM121); for wider
-        # d_k/d_v = 128 heads, keep 16-wide split-V CTAs to saturate 82-170 SMs cleanly.
+        # Hold full d_v <= 64 heads in-register (0 spills across SM80-SM121); fused conv1d
+        # uses 4 warps on full_v=64 to stay within SM86/SM89 per-thread register budgets.
         full_v = max(16, next_pow2(d_v))
-        return GdnRecurrentSchedule(block_v=full_v, num_warps=8 if full_v > 32 else 2)
+        warps = (4 if has_conv else 8) if full_v > 32 else 2
+        return GdnRecurrentSchedule(block_v=full_v, num_warps=warps)
     if block_k <= 64:
         return GdnRecurrentSchedule(block_v=32, num_warps=2)
     if block_k <= 128:
