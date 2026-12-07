@@ -539,7 +539,10 @@ q, k, v = linear_projections(x, [(w_q, b_q), (w_k, b_k), (w_v, b_v)])
   `sigmoid` gating, stream mean reduction, and optional residual write-gate projection
   (`inject_weight: [G, G * H]`) without materializing the `[..., G * H]` gate buffer on
   decode and small-batch paths (returning `branch_in` or `(branch_in, inject_logits)` when
-  `inject_weight` is provided). For Manifold-Constrained Hyper-Connections (mHC),
+  `inject_weight` is provided). Both `down_weight` and `up_weight` may be dense tensors
+  (matching `x.dtype` or `float32`) or both 2-D untransposed `ConvRotInt8Tensor` weights with
+  logical dtype matching `x.dtype` (in quantized mode, `inject_weight` may be `None`, dense, or
+  `ConvRotInt8Tensor`; autograd is rejected). For Manifold-Constrained Hyper-Connections (mHC),
   `piper_kernels.ops.mhc_prepare(x, weight, bias=None, ...)` fuses flat `RMSNorm(G * H)`,
   routing projection `[G * (G + 2), G * H]` (with any static `norm_weight` and `alpha_*`
   folded into `weight` once at load time), Sinkhorn-Knopp doubly-stochastic normalization on

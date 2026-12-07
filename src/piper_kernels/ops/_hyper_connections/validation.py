@@ -14,6 +14,15 @@ from piper_kernels._validation import (
     validate_nonnegative_int,
     validate_positive_finite_float,
 )
+from piper_kernels.weights._convrot.int8._quantization import (
+    validate_activation_scale,
+)
+from piper_kernels.weights._convrot.int8._quantization import (
+    validate_storage as validate_convrot_int8_storage,
+)
+from piper_kernels.weights._convrot.int8.tensor import ConvRotInt8Tensor
+from piper_kernels.weights._dispatch import QuantizedWeight
+from piper_kernels.weights._views import require_untransposed
 
 SUPPORTED_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 _VALID_HC_ACTIVATIONS = frozenset({"silu", "none"})
@@ -135,6 +144,101 @@ def validate_hc_gate_mix(gate: torch.Tensor, x: torch.Tensor) -> None:
         )
 
 
+def _validate_convrot_int8_hc_weight(
+    weight: ConvRotInt8Tensor,
+    *,
+    name: str,
+    device: torch.device,
+    dtype: torch.dtype,
+    expected_shape: tuple[int | torch.SymInt, int | torch.SymInt],
+) -> None:
+    require_untransposed(weight, f"hc_prepare {name}")
+    validate_convrot_int8_storage(weight.qdata, weight.scale, weight.group_size, weight.dtype)
+    if weight.ndim != 2:
+        raise ValueError(
+            f"hc_prepare {name} must be a 2-D ConvRotInt8Tensor, got shape {tuple(weight.shape)}"
+        )
+    if weight.device != device:
+        raise ValueError(f"{name} must be on {device}, got {weight.device}")
+    validate_activation_scale(
+        weight.act_per_tensor_scale, device, prefix=f"hc_prepare {name} ConvRot INT8"
+    )
+    if weight.dtype is not dtype:
+        raise ValueError(
+            f"{name} logical dtype must match x ({dtype}) for ConvRotInt8Tensor, got {weight.dtype}"
+        )
+    if tuple(weight.shape) != expected_shape:
+        raise ValueError(f"{name} shape {tuple(weight.shape)} must match {expected_shape}")
+
+
+def _validate_hc_prepare_quantized_weights(
+    x: torch.Tensor,
+    down_weight: torch.Tensor,
+    up_weight: torch.Tensor,
+    *,
+    down_bias: torch.Tensor | None,
+    up_bias: torch.Tensor | None,
+    inject_weight: torch.Tensor | None,
+    inject_bias: torch.Tensor | None,
+    num_streams: int | torch.SymInt,
+    flat_dim: int | torch.SymInt,
+) -> int | torch.SymInt:
+    if not (
+        isinstance(down_weight, ConvRotInt8Tensor) and isinstance(up_weight, ConvRotInt8Tensor)
+    ):
+        raise ValueError(
+            "hc_prepare quantized mode requires both down_weight and up_weight to be "
+            "ConvRotInt8Tensor"
+        )
+    if down_weight.ndim != 2 or down_weight.shape[1] != flat_dim:
+        raise ValueError(f"down_weight shape {tuple(down_weight.shape)} must be [rank, {flat_dim}]")
+    rank = down_weight.shape[0]
+    _require_positive_dim(rank, name="rank", op="hc_prepare")
+    _validate_convrot_int8_hc_weight(
+        down_weight,
+        name="down_weight",
+        device=x.device,
+        dtype=x.dtype,
+        expected_shape=(rank, flat_dim),
+    )
+    _validate_convrot_int8_hc_weight(
+        up_weight,
+        name="up_weight",
+        device=x.device,
+        dtype=x.dtype,
+        expected_shape=(flat_dim, rank),
+    )
+    if isinstance(inject_weight, QuantizedWeight):
+        if not isinstance(inject_weight, ConvRotInt8Tensor):
+            raise ValueError("hc_prepare inject_weight must be a dense tensor or ConvRotInt8Tensor")
+        _validate_convrot_int8_hc_weight(
+            inject_weight,
+            name="inject_weight",
+            device=x.device,
+            dtype=x.dtype,
+            expected_shape=(num_streams, flat_dim),
+        )
+    else:
+        _validate_matching_tensor(
+            inject_weight,
+            name="inject_weight",
+            device=x.device,
+            dtype=x.dtype,
+            valid_shapes=((num_streams, flat_dim),),
+        )
+    reject_autograd(
+        x,
+        down_weight,
+        up_weight,
+        down_bias,
+        up_bias,
+        inject_weight,
+        inject_bias,
+        operator="hc_prepare with ConvRotInt8Tensor",
+    )
+    return rank
+
+
 def validate_hc_prepare(
     x: torch.Tensor,
     down_weight: torch.Tensor,
@@ -152,25 +256,52 @@ def validate_hc_prepare(
     dtype = x.dtype
     flat_dim = num_streams * hidden_dim
 
-    require_strided(down_weight, name="down_weight", allow_neg_conj=True)
-    if down_weight.device != device:
-        raise ValueError(f"down_weight must be on {device}, got {down_weight.device}")
-    if down_weight.dtype not in (dtype, torch.float32):
-        raise ValueError(
-            f"down_weight dtype must match x ({dtype}) or float32, got {down_weight.dtype}"
+    if isinstance(down_weight, QuantizedWeight) or isinstance(up_weight, QuantizedWeight):
+        rank = _validate_hc_prepare_quantized_weights(
+            x,
+            down_weight,
+            up_weight,
+            down_bias=down_bias,
+            up_bias=up_bias,
+            inject_weight=inject_weight,
+            inject_bias=inject_bias,
+            num_streams=num_streams,
+            flat_dim=flat_dim,
         )
-    if down_weight.ndim != 2 or down_weight.shape[1] != flat_dim:
-        raise ValueError(f"down_weight shape {tuple(down_weight.shape)} must be [rank, {flat_dim}]")
-    rank = down_weight.shape[0]
-    _require_positive_dim(rank, name="rank", op="hc_prepare")
+    else:
+        if isinstance(inject_weight, QuantizedWeight):
+            raise ValueError(
+                "hc_prepare requires dense inject_weight when down_weight and up_weight are dense"
+            )
+        require_strided(down_weight, name="down_weight", allow_neg_conj=True)
+        if down_weight.device != device:
+            raise ValueError(f"down_weight must be on {device}, got {down_weight.device}")
+        if down_weight.dtype not in (dtype, torch.float32):
+            raise ValueError(
+                f"down_weight dtype must match x ({dtype}) or float32, got {down_weight.dtype}"
+            )
+        if down_weight.ndim != 2 or down_weight.shape[1] != flat_dim:
+            raise ValueError(
+                f"down_weight shape {tuple(down_weight.shape)} must be [rank, {flat_dim}]"
+            )
+        rank = down_weight.shape[0]
+        _require_positive_dim(rank, name="rank", op="hc_prepare")
 
-    _validate_matching_tensor(
-        up_weight,
-        name="up_weight",
-        device=device,
-        dtype=dtype,
-        valid_shapes=((flat_dim, rank),),
-    )
+        _validate_matching_tensor(
+            up_weight,
+            name="up_weight",
+            device=device,
+            dtype=dtype,
+            valid_shapes=((flat_dim, rank),),
+        )
+        _validate_matching_tensor(
+            inject_weight,
+            name="inject_weight",
+            device=device,
+            dtype=dtype,
+            valid_shapes=((num_streams, flat_dim),),
+        )
+
     _validate_matching_tensor(
         down_bias,
         name="down_bias",
@@ -184,13 +315,6 @@ def validate_hc_prepare(
         device=device,
         dtype=dtype,
         valid_shapes=((flat_dim,),),
-    )
-    _validate_matching_tensor(
-        inject_weight,
-        name="inject_weight",
-        device=device,
-        dtype=dtype,
-        valid_shapes=((num_streams, flat_dim),),
     )
     if inject_bias is not None and inject_weight is None:
         raise ValueError("hc_prepare inject_bias requires inject_weight")

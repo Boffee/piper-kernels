@@ -14,6 +14,11 @@ import triton.language as tl
 from piper_kernels._rms_norm.triton import _collapse_2d_row_stride
 from piper_kernels._triton.runtime import device_context
 
+from ._nvidia.hc_prepare_int8 import (
+    hc_down_int8_m1_kernel,
+    hc_reduce_rot_quant_m1_kernel,
+    hc_up_mix_int8_m1_kernel,
+)
 from .kernels.hc_prepare import (
     hc_down_m1_kernel,
     hc_down_tc_kernel,
@@ -21,7 +26,18 @@ from .kernels.hc_prepare import (
     hc_up_mix_m1_kernel,
     hc_up_mix_packed_tc_kernel,
 )
-from .policy import select_hc_prepare_m1_schedule, select_hc_prepare_tc_schedule
+from .kernels.hc_prepare_int8 import (
+    hc_down_int8_tc_kernel,
+    hc_prep_int8_rows_kernel,
+    hc_reduce_rot_quant_tc_kernel,
+    hc_up_mix_int8_tc_kernel,
+)
+from .policy import (
+    select_hc_prepare_int8_m1_schedule,
+    select_hc_prepare_int8_tc_schedule,
+    select_hc_prepare_m1_schedule,
+    select_hc_prepare_tc_schedule,
+)
 
 _HC_MIX_SMALL_ROWS_MAX = 16
 _MHC_RMS_PROJ_MAX_STREAMS = 6
@@ -629,11 +645,18 @@ __all__ = [
     "can_launch_hc_gate_mix",
     "can_launch_mhc_combine",
     "can_launch_mhc_prepare",
+    "hc_down_int8_m1_kernel",
+    "hc_down_int8_tc_kernel",
     "hc_down_m1_kernel",
     "hc_down_tc_kernel",
     "hc_gate_mix_kernel",
     "hc_gate_mix_triton",
+    "hc_prep_int8_rows_kernel",
     "hc_reduce_act_kernel",
+    "hc_reduce_rot_quant_m1_kernel",
+    "hc_reduce_rot_quant_tc_kernel",
+    "hc_up_mix_int8_m1_kernel",
+    "hc_up_mix_int8_tc_kernel",
     "hc_up_mix_m1_kernel",
     "hc_up_mix_packed_tc_kernel",
     "mhc_combine_kernel",
@@ -642,6 +665,8 @@ __all__ = [
     "mhc_prepare_triton",
     "mhc_rms_proj_kernel",
     "mhc_sinkhorn_kernel",
+    "select_hc_prepare_int8_m1_schedule",
+    "select_hc_prepare_int8_tc_schedule",
     "select_hc_prepare_m1_schedule",
     "select_hc_prepare_tc_schedule",
 ]

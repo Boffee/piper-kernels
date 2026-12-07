@@ -25,6 +25,7 @@ from piper_kernels.ops._hyper_connections.reference import (
     mhc_combine_reference,
     mhc_prepare_reference,
 )
+from piper_kernels.weights import ConvRotInt8Tensor, ConvRotTrellisTensor
 
 hc_gate_mix_kernel = hc_triton.hc_gate_mix_kernel
 hc_down_m1_kernel = hc_triton.hc_down_m1_kernel
@@ -32,6 +33,13 @@ hc_up_mix_m1_kernel = hc_triton.hc_up_mix_m1_kernel
 hc_down_tc_kernel = hc_triton.hc_down_tc_kernel
 hc_reduce_act_kernel = hc_triton.hc_reduce_act_kernel
 hc_up_mix_packed_tc_kernel = hc_triton.hc_up_mix_packed_tc_kernel
+hc_down_int8_m1_kernel = hc_triton.hc_down_int8_m1_kernel
+hc_reduce_rot_quant_m1_kernel = hc_triton.hc_reduce_rot_quant_m1_kernel
+hc_up_mix_int8_m1_kernel = hc_triton.hc_up_mix_int8_m1_kernel
+hc_prep_int8_rows_kernel = hc_triton.hc_prep_int8_rows_kernel
+hc_down_int8_tc_kernel = hc_triton.hc_down_int8_tc_kernel
+hc_reduce_rot_quant_tc_kernel = hc_triton.hc_reduce_rot_quant_tc_kernel
+hc_up_mix_int8_tc_kernel = hc_triton.hc_up_mix_int8_tc_kernel
 mhc_rms_proj_kernel = hc_triton.mhc_rms_proj_kernel
 mhc_sinkhorn_kernel = hc_triton.mhc_sinkhorn_kernel
 mhc_gather_kernel = hc_triton.mhc_gather_kernel
@@ -1636,3 +1644,896 @@ def test_hc_prepare_meta_fake_empty_and_validation() -> None:
         hc_prepare(cx, cwd, cwu, down_bias=torch.randn(rank, dtype=torch.float16))
     with pytest.raises(ValueError, match="requires a supported CUDA or ROCm GPU"):
         hc_prepare(cx, cwd, cwu, inject_weight=cwi)
+
+
+# ---------------------------------------------------------------------------
+# hc_prepare (ConvRotInt8Tensor): offline zero-spill, policies, GPU parity,
+# torch.compile, CUDA Graphs, and validation contracts
+# ---------------------------------------------------------------------------
+
+
+def _int8_tolerance(dtype: torch.dtype) -> tuple[float, float]:
+    """Tolerance for ConvRot INT8 activations/weights vs FP32 dequantized reference."""
+    if dtype is torch.bfloat16:
+        return 5e-2, 5e-2
+    if dtype is torch.float16:
+        return 3e-2, 3e-2
+    return 3e-2, 3e-2
+
+
+def _make_convrot_int8_hc_weights(
+    num_streams: int,
+    hidden_dim: int,
+    rank: int,
+    *,
+    device: str | torch.device,
+    dtype: torch.dtype,
+    group_sizes: tuple[int, int] = (64, 64),
+    with_bias: bool = False,
+    bias_dtype: torch.dtype | None = None,
+    inject_mode: str = "dense",
+    act_scales: tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None] = (
+        None,
+        None,
+        None,
+    ),
+) -> tuple[
+    ConvRotInt8Tensor,
+    ConvRotInt8Tensor,
+    torch.Tensor | None,
+    torch.Tensor | None,
+    torch.Tensor | ConvRotInt8Tensor | None,
+    torch.Tensor | None,
+]:
+    down_group_size, up_group_size = group_sizes
+    down_act_scale, up_act_scale, inject_act_scale = act_scales
+    flat_dim = num_streams * hidden_dim
+    b_dtype = dtype if bias_dtype is None else bias_dtype
+    wd_hp = torch.randn(rank, flat_dim, device=device, dtype=dtype) * (flat_dim**-0.5)
+    wu_hp = torch.randn(flat_dim, rank, device=device, dtype=dtype) * (rank**-0.5)
+    wd = ConvRotInt8Tensor.from_hp(
+        wd_hp, group_size=down_group_size, act_per_tensor_scale=down_act_scale
+    )
+    wu = ConvRotInt8Tensor.from_hp(
+        wu_hp, group_size=up_group_size, act_per_tensor_scale=up_act_scale
+    )
+    bd = torch.randn(rank, device=device, dtype=b_dtype) * 0.05 if with_bias else None
+    bu = torch.randn(flat_dim, device=device, dtype=b_dtype) * 0.05 if with_bias else None
+    wi: torch.Tensor | ConvRotInt8Tensor | None
+    if inject_mode == "none":
+        wi = None
+    elif inject_mode == "dense":
+        wi = torch.randn(num_streams, flat_dim, device=device, dtype=dtype) * (flat_dim**-0.5)
+    elif inject_mode == "dense-fp32":
+        wi = torch.randn(num_streams, flat_dim, device=device, dtype=torch.float32) * (
+            flat_dim**-0.5
+        )
+    elif inject_mode == "int8":
+        wi_hp = torch.randn(num_streams, flat_dim, device=device, dtype=dtype) * (flat_dim**-0.5)
+        wi = ConvRotInt8Tensor.from_hp(
+            wi_hp, group_size=down_group_size, act_per_tensor_scale=inject_act_scale
+        )
+    else:
+        raise AssertionError(f"unexpected inject_mode={inject_mode!r}")
+    bi = (
+        torch.randn(num_streams, device=device, dtype=b_dtype) * 0.05
+        if (wi is not None and with_bias)
+        else None
+    )
+    return wd, wu, bd, bu, wi, bi
+
+
+@pytest.mark.parametrize(
+    ("hidden_dim", "rank", "inject_mode"),
+    [
+        pytest.param(2048, 256, 1, id="qwen4-35b-dense-inj"),
+        pytest.param(2560, 256, 2, id="qwen4-27b-int8-inj"),
+        pytest.param(2048, 512, 0, id="wide-r512-no-inj"),
+    ],
+)
+@pytest.mark.parametrize(
+    "target",
+    [GPUTarget("cuda", arch, 32) for arch in (80, 86, 89, 120, 121)],
+    ids=lambda t: f"{t.backend}-{t.arch}",
+)
+def test_hc_prepare_int8_m1_nvidia_kernels_compile_zero_spills_and_pdl(
+    target: GPUTarget,
+    hidden_dim: int,
+    rank: int,
+    inject_mode: int,
+) -> None:
+    accel = AcceleratorTarget.from_compiler_target(target)
+    sched = hc_triton.select_hc_prepare_int8_m1_schedule(
+        accel, num_streams=4, hidden_dim=hidden_dim, rank=rank
+    )
+    expect_pdl = accel.supports_pdl
+
+    src_down = ASTSource(
+        fn=hc_down_int8_m1_kernel,
+        signature={
+            "x_ptr": "*bf16",
+            "wq_u32_ptr": "*u32",
+            "ws_ptr": "*fp32",
+            "act_scale_ptr": "*fp32",
+            "winj_dense_ptr": "*bf16",
+            "winj_q_u32_ptr": "*u32",
+            "winj_s_ptr": "*fp32",
+            "partials_ptr": "*fp32",
+            "flat_dim": "i32",
+            "rank": "i32",
+            "n_down": "i32",
+            "sw_inj_row": "i32",
+            "active_split_k": "i32",
+        },
+        constexprs={
+            "inject_mode": inject_mode,
+            "has_static_scale": False,
+            "group_size": 64,
+            "inv_sqrt_g": 0.125,
+            "block_n": sched.down_block_n,
+            "block_k": sched.down_block_k,
+            "one_shot": sched.down_one_shot,
+        },
+    )
+    _assert_zero_spills(src_down, target, num_warps=sched.down_num_warps, num_stages=2)
+
+    src_red = ASTSource(
+        fn=hc_reduce_rot_quant_m1_kernel,
+        signature={
+            "partials_ptr": "*fp32",
+            "db_ptr": "*bf16",
+            "inj_b_ptr": "*bf16",
+            "up_act_scale_ptr": "*fp32",
+            "hq_ptr": "*i8",
+            "hs_ptr": "*fp32",
+            "inj_out_ptr": "*bf16",
+            "rank": "i32",
+            "num_streams": "i32",
+            "n_down": "i32",
+            "active_split_k": "i32",
+        },
+        constexprs={
+            "use_silu": True,
+            "has_db": True,
+            "has_inj": inject_mode != 0,
+            "has_inj_b": inject_mode != 0,
+            "has_static_scale": False,
+            "reduce_split_k": sched.reduce_split_k,
+            "group_size": 64,
+            "inv_sqrt_g": 0.125,
+            "block_r": sched.reduce_block_r,
+            "block_g": 4,
+            "use_pdl": sched.use_pdl,
+        },
+    )
+    comp_red, red_spills = compile_with_spill_stores(
+        src_red, target=target, options={"num_warps": sched.reduce_num_warps, "num_stages": 2}
+    )
+    assert red_spills == 0
+    assert ("griddepcontrol" in comp_red.asm["ptx"]) is expect_pdl
+
+    src_up = ASTSource(
+        fn=hc_up_mix_int8_m1_kernel,
+        signature={
+            "hq_u32_ptr": "*u32",
+            "hs_ptr": "*fp32",
+            "wq_u32_ptr": "*u32",
+            "ws_ptr": "*fp32",
+            "ub_ptr": "*bf16",
+            "x_ptr": "*bf16",
+            "out_ptr": "*bf16",
+            "rank_u32": "i32",
+            "hidden_dim": "i32",
+        },
+        constexprs={
+            "num_streams": 4,
+            "has_ub": True,
+            "use_pdl": sched.use_pdl,
+            "r_fits": (rank // 4) <= sched.up_block_r_u32,
+            "block_h": sched.up_block_h,
+            "block_r_u32": sched.up_block_r_u32,
+        },
+    )
+    comp_up, up_spills = compile_with_spill_stores(
+        src_up, target=target, options={"num_warps": sched.up_num_warps, "num_stages": 2}
+    )
+    assert up_spills == 0
+    assert ("griddepcontrol" in comp_up.asm["ptx"]) is expect_pdl
+
+
+@pytest.mark.parametrize("total_rows", [16, 32], ids=["m16", "m32"])
+@pytest.mark.parametrize(
+    "target",
+    [
+        *[GPUTarget("cuda", arch, 32) for arch in (80, 86, 89, 120, 121)],
+        *[pytest.param(GPUTarget("hip", arch, 32), marks=_HIP) for arch in ("gfx1200", "gfx1201")],
+    ],
+    ids=lambda t: f"{t.backend}-{t.arch}",
+)
+def test_hc_prepare_int8_tc_kernels_compile_zero_spills(
+    target: GPUTarget,
+    total_rows: int,
+) -> None:
+    accel = AcceleratorTarget.from_compiler_target(target)
+    num_sms = 32 if accel.is_amd_hip else (170 if accel.is_sm12x else 80)
+    sched = hc_triton.select_hc_prepare_int8_tc_schedule(
+        accel,
+        num_sms=num_sms,
+        total_rows=total_rows,
+        num_streams=4,
+        hidden_dim=2048,
+        rank=256,
+        n_down=260,
+    )
+
+    src_prep = ASTSource(
+        fn=hc_prep_int8_rows_kernel,
+        signature={
+            "x_ptr": "*bf16",
+            "act_scale_ptr": "*fp32",
+            "xq_ptr": "*i8",
+            "xs_ptr": "*fp32",
+            "total_rows": "i32",
+            "flat_dim": "i32",
+        },
+        constexprs={
+            "block0": 4096,
+            "block1": 4096,
+            "block2": 0,
+            "group_size": 64,
+            "inv_sqrt_g": 0.125,
+            "has_static_scale": False,
+            "accelerator_backend": accel.backend,
+            "use_warp32": True,
+            "use_pdl": sched.use_pdl,
+        },
+    )
+    _assert_zero_spills(src_prep, target, num_warps=16)
+
+    src_down = ASTSource(
+        fn=hc_down_int8_tc_kernel,
+        signature={
+            "xq_ptr": "*i8",
+            "xs_ptr": "*fp32",
+            "wq_ptr": "*i8",
+            "ws_ptr": "*fp32",
+            "x_hp_ptr": "*bf16",
+            "winj_dense_ptr": "*bf16",
+            "winj_q_ptr": "*i8",
+            "winj_s_ptr": "*fp32",
+            "partials_ptr": "*fp32",
+            "total_rows": "i32",
+            "rank": "i32",
+            "flat_dim": "i32",
+            "n_down": "i32",
+            "sx_hp_row": "i32",
+            "sw_inj_row": "i32",
+        },
+        constexprs={
+            "inject_mode": 1,
+            "split_k": sched.split_k,
+            "block_m": sched.block_m,
+            "block_n": sched.down_block_n,
+            "block_k": sched.down_block_k,
+            "use_pdl": sched.use_pdl,
+        },
+    )
+    _assert_zero_spills(
+        src_down, target, num_warps=sched.down_num_warps, num_stages=sched.down_num_stages
+    )
+
+    src_red = ASTSource(
+        fn=hc_reduce_rot_quant_tc_kernel,
+        signature={
+            "partials_ptr": "*fp32",
+            "down_bias_ptr": "*bf16",
+            "inj_bias_ptr": "*bf16",
+            "up_act_scale_ptr": "*fp32",
+            "hq_ptr": "*i8",
+            "hs_ptr": "*fp32",
+            "inj_out_ptr": "*bf16",
+            "total_rows": "i32",
+            "rank": "i32",
+            "num_streams": "i32",
+            "n_down": "i32",
+        },
+        constexprs={
+            "use_silu": True,
+            "has_down_bias": True,
+            "has_inj": True,
+            "has_inj_bias": True,
+            "has_static_scale": False,
+            "split_k": sched.split_k,
+            "group_size": 64,
+            "inv_sqrt_g": 0.125,
+            "block_r": sched.reduce_block_r,
+            "block_g": 4,
+            "accelerator_backend": accel.backend,
+            "use_pdl": sched.use_pdl,
+        },
+    )
+    _assert_zero_spills(
+        src_red, target, num_warps=sched.reduce_num_warps, num_stages=1 if accel.is_amd_hip else 2
+    )
+
+    src_up = ASTSource(
+        fn=hc_up_mix_int8_tc_kernel,
+        signature={
+            "hq_ptr": "*i8",
+            "hs_ptr": "*fp32",
+            "wq_ptr": "*i8",
+            "ws_ptr": "*fp32",
+            "x_ptr": "*bf16",
+            "up_bias_ptr": "*bf16",
+            "out_ptr": "*bf16",
+            "total_rows": "i32",
+            "rank": "i32",
+            "hidden_dim": "i32",
+            "sx_row": "i32",
+        },
+        constexprs={
+            "num_streams": 4,
+            "block_g": 4,
+            "has_up_bias": True,
+            "r_fits": sched.up_block_r >= 256,
+            "block_m": sched.block_m,
+            "block_h": sched.up_block_h,
+            "block_r": sched.up_block_r,
+            "use_pdl": sched.use_pdl,
+        },
+    )
+    _assert_zero_spills(
+        src_up, target, num_warps=sched.up_num_warps, num_stages=sched.up_num_stages
+    )
+
+
+def test_hc_prepare_int8_policy_schedules() -> None:
+    """Verify Triton-free ConvRot INT8 M=1 and TC schedule selection across NVIDIA and AMD."""
+    sm86 = AcceleratorTarget(backend="cuda", architecture="sm86")
+    sm120 = AcceleratorTarget(backend="cuda", architecture="sm120")
+    gfx1201 = AcceleratorTarget(backend="hip", architecture="gfx1201")
+
+    m1_8192 = hc_triton.select_hc_prepare_int8_m1_schedule(
+        sm120, num_streams=4, hidden_dim=2048, rank=256
+    )
+    assert (m1_8192.active_split_k, m1_8192.reduce_split_k, m1_8192.down_block_k) == (32, 32, 256)
+    assert (m1_8192.down_num_warps, m1_8192.down_one_shot, m1_8192.use_pdl) == (1, True, True)
+
+    m1_10240 = hc_triton.select_hc_prepare_int8_m1_schedule(
+        sm86, num_streams=4, hidden_dim=2560, rank=256
+    )
+    assert (m1_10240.active_split_k, m1_10240.reduce_split_k, m1_10240.down_block_k) == (
+        20,
+        32,
+        512,
+    )
+    assert (m1_10240.down_num_warps, m1_10240.down_one_shot, m1_10240.use_pdl) == (2, True, False)
+
+    m1_wide = hc_triton.select_hc_prepare_int8_m1_schedule(
+        sm120, num_streams=4, hidden_dim=5120, rank=512
+    )
+    assert (m1_wide.down_block_k, m1_wide.down_block_n, m1_wide.down_num_warps) == (1024, 2, 4)
+    assert m1_wide.up_block_r_u32 == 64
+
+    tc_sm120_m16 = hc_triton.select_hc_prepare_int8_tc_schedule(
+        sm120, num_sms=170, total_rows=16, num_streams=4, hidden_dim=2048, rank=256, n_down=260
+    )
+    assert (tc_sm120_m16.block_m, tc_sm120_m16.down_num_warps, tc_sm120_m16.use_pdl) == (
+        16,
+        2,
+        True,
+    )
+    assert tc_sm120_m16.max_fused_rows == 128
+
+    tc_sm120_m32 = hc_triton.select_hc_prepare_int8_tc_schedule(
+        sm120, num_sms=170, total_rows=32, num_streams=4, hidden_dim=2048, rank=256, n_down=260
+    )
+    assert (tc_sm120_m32.block_m, tc_sm120_m32.up_block_h, tc_sm120_m32.up_num_warps) == (32, 8, 4)
+
+    tc_amd = hc_triton.select_hc_prepare_int8_tc_schedule(
+        gfx1201, num_sms=32, total_rows=16, num_streams=4, hidden_dim=2048, rank=256, n_down=260
+    )
+    assert (tc_amd.down_num_stages, tc_amd.up_num_stages, tc_amd.use_pdl) == (1, 1, False)
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+@pytest.mark.parametrize(
+    (
+        "rows",
+        "num_streams",
+        "hidden_dim",
+        "rank",
+        "dtype",
+        "group_sizes",
+        "inject_mode",
+        "with_bias",
+        "activation",
+    ),
+    [
+        pytest.param(
+            1, 4, 2048, 256, torch.bfloat16, (64, 64), "dense", False, "silu", id="qwen4-35b-m1"
+        ),
+        pytest.param(
+            1,
+            4,
+            2560,
+            256,
+            torch.bfloat16,
+            (64, 64),
+            "int8",
+            True,
+            "silu",
+            id="qwen4-27b-m1-qinj",
+        ),
+        pytest.param(
+            1,
+            4,
+            256,
+            512,
+            torch.bfloat16,
+            (256, 64),
+            "dense",
+            True,
+            "silu",
+            id="m1-wide-r512-gs256",
+        ),
+        pytest.param(
+            1, 4, 256, 64, torch.bfloat16, (64, 16), "none", True, "none", id="m1-mixed-gs-none"
+        ),
+        pytest.param(
+            1, 3, 192, 96, torch.float16, (16, 16), "dense", True, "silu", id="m1-g3-fp16"
+        ),
+        pytest.param(
+            1, 1, 128, 64, torch.bfloat16, (64, 64), "int8", True, "silu", id="m1-g1-qinj"
+        ),
+        pytest.param(1, 6, 128, 48, torch.bfloat16, (16, 16), "dense", False, "silu", id="m1-g6"),
+        pytest.param(1, 4, 256, 64, torch.float32, (64, 64), "dense", True, "silu", id="m1-fp32"),
+        pytest.param(
+            4, 4, 2048, 256, torch.bfloat16, (64, 64), "dense", True, "silu", id="qwen4-m4-tc"
+        ),
+        pytest.param(
+            32, 4, 512, 128, torch.float16, (64, 64), "int8", True, "silu", id="m32-fp16-qinj"
+        ),
+        pytest.param(
+            64, 4, 512, 128, torch.bfloat16, (64, 64), "dense", False, "none", id="m64-bf16-tc"
+        ),
+        pytest.param(
+            128, 4, 512, 256, torch.bfloat16, (64, 64), "dense", True, "silu", id="m128-bf16-tc"
+        ),
+        pytest.param(
+            160,
+            4,
+            256,
+            128,
+            torch.bfloat16,
+            (64, 64),
+            "dense",
+            True,
+            "silu",
+            id="prefill-m160-bf16",
+        ),
+        pytest.param(
+            160,
+            4,
+            256,
+            128,
+            torch.bfloat16,
+            (64, 64),
+            "int8",
+            False,
+            "silu",
+            id="prefill-m160-qinj",
+        ),
+        pytest.param(
+            4, 4, 256, 64, torch.float32, (64, 64), "dense-fp32", True, "silu", id="m4-fp32-tc"
+        ),
+    ],
+)
+def test_hc_prepare_convrot_int8_parity_and_launch_paths(
+    device: str,
+    rows: int,
+    num_streams: int,
+    hidden_dim: int,
+    rank: int,
+    dtype: torch.dtype,
+    group_sizes: tuple[int, int],
+    inject_mode: str,
+    with_bias: bool,
+    activation: str,
+) -> None:
+    down_gs, _ = group_sizes
+    torch.manual_seed(3000 + rows * 19 + num_streams * 7 + rank + down_gs)
+    x = torch.randn(rows, num_streams, hidden_dim, device=device, dtype=dtype) * 0.5
+    wd, wu, bd, bu, wi, bi = _make_convrot_int8_hc_weights(
+        num_streams,
+        hidden_dim,
+        rank,
+        device=device,
+        dtype=dtype,
+        group_sizes=group_sizes,
+        with_bias=with_bias,
+        inject_mode=inject_mode,
+    )
+
+    with torch.inference_mode():
+        result, launches = _record_triton_launches(
+            lambda: hc_prepare(
+                x,
+                wd,
+                wu,
+                down_bias=bd,
+                up_bias=bu,
+                inject_weight=wi,
+                inject_bias=bi,
+                activation=activation,  # type: ignore[arg-type]
+            )
+        )
+        ref = hc_prepare_reference(
+            x,
+            wd,
+            wu,
+            down_bias=bd,
+            up_bias=bu,
+            inject_weight=wi,
+            inject_bias=bi,
+            activation=activation,  # type: ignore[arg-type]
+        )
+
+    target = AcceleratorTarget.from_device(torch.device(device))
+    if rows == 1 and target.is_nvidia_cuda and target.cuda_capability_at_least(8):
+        assert launches == [
+            "hc_down_int8_m1_kernel",
+            "hc_reduce_rot_quant_m1_kernel",
+            "hc_up_mix_int8_m1_kernel",
+        ]
+    elif rows <= (128 if target.is_nvidia_cuda else 32) and (rows > 1 or not target.is_nvidia_cuda):
+        assert launches[:4] == [
+            "hc_prep_int8_rows_kernel",
+            "hc_down_int8_tc_kernel",
+            "hc_reduce_rot_quant_tc_kernel",
+            "hc_up_mix_int8_tc_kernel",
+        ]
+    elif rows > 128:
+        assert "hc_gate_mix_kernel" in launches
+
+    rtol, atol = _int8_tolerance(dtype)
+    if wi is not None:
+        assert isinstance(result, tuple)
+        assert isinstance(ref, tuple)
+        assert result[0].dtype is dtype
+        assert result[1].dtype is dtype
+        torch.testing.assert_close(result[0], ref[0], rtol=rtol, atol=atol)
+        torch.testing.assert_close(result[1], ref[1], rtol=rtol, atol=atol)
+    else:
+        assert isinstance(result, torch.Tensor)
+        assert isinstance(ref, torch.Tensor)
+        assert result.dtype is dtype
+        torch.testing.assert_close(result, ref, rtol=rtol, atol=atol)
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+def test_hc_prepare_convrot_int8_static_scales_and_inject_variants(device: str) -> None:
+    """Verify static act scales, FP32 bias, mismatched INT8 inject, and FP32 dense inject."""
+    torch.manual_seed(3200)
+    num_streams, hidden_dim, rank = 4, 256, 64
+    flat_dim = num_streams * hidden_dim
+    dtype = torch.bfloat16
+    rtol, atol = _int8_tolerance(dtype)
+
+    s_down = torch.tensor(0.015, device=device, dtype=torch.float32)
+    s_up = torch.tensor(0.012, device=device, dtype=torch.float32)
+    wd, wu, bd, bu, wi, bi = _make_convrot_int8_hc_weights(
+        num_streams,
+        hidden_dim,
+        rank,
+        device=device,
+        dtype=dtype,
+        with_bias=True,
+        bias_dtype=torch.float32,
+        inject_mode="int8",
+        act_scales=(s_down, s_up, s_down),
+    )
+    wi_mis = ConvRotInt8Tensor.from_hp(
+        torch.randn(num_streams, flat_dim, device=device, dtype=dtype) * (flat_dim**-0.5),
+        group_size=16,
+    )
+    wi_f32 = torch.randn(num_streams, flat_dim, device=device, dtype=torch.float32) * (
+        flat_dim**-0.5
+    )
+    for rows in (1, 4, 160):
+        x = torch.randn(rows, num_streams, hidden_dim, device=device, dtype=dtype) * 0.5
+        for wi_case in (wi, wi_mis, wi_f32):
+            with torch.inference_mode():
+                out_c, inj_c = hc_prepare(
+                    x, wd, wu, down_bias=bd, up_bias=bu, inject_weight=wi_case, inject_bias=bi
+                )
+                ref_co, ref_ci = hc_prepare_reference(
+                    x, wd, wu, down_bias=bd, up_bias=bu, inject_weight=wi_case, inject_bias=bi
+                )
+            assert out_c.dtype is dtype
+            assert inj_c.dtype is dtype
+            torch.testing.assert_close(out_c, ref_co, rtol=rtol, atol=atol)
+            torch.testing.assert_close(inj_c, ref_ci, rtol=rtol, atol=atol)
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+def test_hc_prepare_convrot_int8_zeros_strided_and_autocast(device: str) -> None:
+    """Verify all-zero input, 2-D/4-D strided inputs, and ambient torch.autocast isolation."""
+    torch.manual_seed(3210)
+    num_streams, hidden_dim, rank = 4, 256, 64
+    dtype = torch.bfloat16
+    rtol, atol = _int8_tolerance(dtype)
+    wd_dyn, wu_dyn, bd_dyn, bu_dyn, wi_dyn, bi_dyn = _make_convrot_int8_hc_weights(
+        num_streams, hidden_dim, rank, device=device, dtype=dtype, with_bias=True
+    )
+    for rows in (1, 4):
+        xz = torch.zeros(rows, num_streams, hidden_dim, device=device, dtype=dtype)
+        with torch.inference_mode():
+            oz, iz = hc_prepare(
+                xz,
+                wd_dyn,
+                wu_dyn,
+                down_bias=bd_dyn,
+                up_bias=bu_dyn,
+                inject_weight=wi_dyn,
+                inject_bias=bi_dyn,
+            )
+            ref_oz, ref_iz = hc_prepare_reference(
+                xz,
+                wd_dyn,
+                wu_dyn,
+                down_bias=bd_dyn,
+                up_bias=bu_dyn,
+                inject_weight=wi_dyn,
+                inject_bias=bi_dyn,
+            )
+        assert torch.isfinite(oz).all()
+        assert torch.isfinite(iz).all()
+        torch.testing.assert_close(oz, ref_oz, rtol=rtol, atol=atol)
+        torch.testing.assert_close(iz, ref_iz, rtol=rtol, atol=atol)
+
+    x_backing = torch.randn(2, 6, num_streams, hidden_dim, device=device, dtype=dtype) * 0.5
+    x_2d = x_backing[0, 0].contiguous()
+    x_strided = x_backing[:, ::2]
+    with torch.inference_mode(), torch.autocast("cuda", dtype=torch.float16):
+        o_2d, i_2d = hc_prepare(x_2d, wd_dyn, wu_dyn, inject_weight=wi_dyn)
+        o_s, i_s = hc_prepare(x_strided, wd_dyn, wu_dyn, inject_weight=wi_dyn)
+    assert (o_2d.shape, i_2d.shape, o_2d.dtype) == ((hidden_dim,), (num_streams,), dtype)
+    assert (o_s.shape, i_s.shape, o_s.dtype) == ((2, 3, hidden_dim), (2, 3, num_streams), dtype)
+    with torch.inference_mode():
+        ref_2do, ref_2di = hc_prepare_reference(x_2d, wd_dyn, wu_dyn, inject_weight=wi_dyn)
+        ref_so, ref_si = hc_prepare_reference(x_strided, wd_dyn, wu_dyn, inject_weight=wi_dyn)
+    torch.testing.assert_close(o_2d, ref_2do, rtol=rtol, atol=atol)
+    torch.testing.assert_close(i_2d, ref_2di, rtol=rtol, atol=atol)
+    torch.testing.assert_close(o_s, ref_so, rtol=rtol, atol=atol)
+    torch.testing.assert_close(i_s, ref_si, rtol=rtol, atol=atol)
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+def test_hc_prepare_convrot_int8_compile_and_cudagraph(device: str) -> None:
+    """Verify fullgraph dynamic/static torch.compile and CUDA/HIP Graph capture & replay."""
+    torch.manual_seed(3300)
+    num_streams, hidden_dim, rank = 4, 256, 64
+    dtype = torch.bfloat16
+    rtol, atol = _int8_tolerance(dtype)
+    wd, wu, bd, bu, wi_dense, bi = _make_convrot_int8_hc_weights(
+        num_streams, hidden_dim, rank, device=device, dtype=dtype, with_bias=True
+    )
+    _, _, _, _, wi_int8, _ = _make_convrot_int8_hc_weights(
+        num_streams, hidden_dim, rank, device=device, dtype=dtype, inject_mode="int8"
+    )
+    assert wi_dense is not None
+    assert wi_int8 is not None
+    assert bd is not None
+    assert bu is not None
+    assert bi is not None
+
+    def _fn(
+        x_in: torch.Tensor,
+        w_down: ConvRotInt8Tensor,
+        w_up: ConvRotInt8Tensor,
+        w_inj: torch.Tensor | ConvRotInt8Tensor,
+        b_down: torch.Tensor,
+        b_up: torch.Tensor,
+        b_inj: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        return hc_prepare(
+            x_in,
+            w_down,
+            w_up,
+            down_bias=b_down,
+            up_bias=b_up,
+            inject_weight=w_inj,
+            inject_bias=b_inj,
+        )
+
+    for wi in (wi_dense, wi_int8):
+        # Dynamic fullgraph torch.compile across multiple batch sizes.
+        torch.compiler.reset()
+        counter = CompileCounterWithBackend("inductor")
+        compiled = torch.compile(_fn, backend=counter, fullgraph=True, dynamic=True)
+        with torch.inference_mode():
+            for rows in (3, 4, 19, 48):
+                xc = torch.randn(rows, num_streams, hidden_dim, device=device, dtype=dtype) * 0.5
+                out_c, inj_c = compiled(xc, wd, wu, wi, bd, bu, bi)
+                ref_o, ref_i = hc_prepare_reference(
+                    xc, wd, wu, down_bias=bd, up_bias=bu, inject_weight=wi, inject_bias=bi
+                )
+                torch.testing.assert_close(out_c, ref_o, rtol=rtol, atol=atol)
+                torch.testing.assert_close(inj_c, ref_i, rtol=rtol, atol=atol)
+        assert counter.frame_count == 1
+
+        # Static M=1 fullgraph torch.compile.
+        torch.compiler.reset()
+        counter_m1 = CompileCounterWithBackend("inductor")
+        compiled_m1 = torch.compile(_fn, backend=counter_m1, fullgraph=True, dynamic=False)
+        with torch.inference_mode():
+            x1 = torch.randn(1, num_streams, hidden_dim, device=device, dtype=dtype) * 0.5
+            out_1, inj_1 = compiled_m1(x1, wd, wu, wi, bd, bu, bi)
+            ref_1o, ref_1i = hc_prepare_reference(
+                x1, wd, wu, down_bias=bd, up_bias=bu, inject_weight=wi, inject_bias=bi
+            )
+            torch.testing.assert_close(out_1, ref_1o, rtol=rtol, atol=atol)
+            torch.testing.assert_close(inj_1, ref_1i, rtol=rtol, atol=atol)
+        assert counter_m1.frame_count == 1
+
+        # CUDA/HIP Graph capture and replay at M=1 and M=4.
+        for rows in (1, 4):
+            with torch.inference_mode():
+                gx = torch.randn(rows, num_streams, hidden_dim, device=device, dtype=dtype) * 0.5
+                _ = hc_prepare(
+                    gx, wd, wu, down_bias=bd, up_bias=bu, inject_weight=wi, inject_bias=bi
+                )
+                torch.cuda.synchronize()
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph):
+                    g_out, g_inj = hc_prepare(
+                        gx, wd, wu, down_bias=bd, up_bias=bu, inject_weight=wi, inject_bias=bi
+                    )
+                nx = torch.randn_like(gx)
+                gx.copy_(nx)
+                graph.replay()
+                torch.cuda.synchronize()
+                ref_go, ref_gi = hc_prepare_reference(
+                    nx, wd, wu, down_bias=bd, up_bias=bu, inject_weight=wi, inject_bias=bi
+                )
+                torch.testing.assert_close(g_out, ref_go, rtol=rtol, atol=atol)
+                torch.testing.assert_close(g_inj, ref_gi, rtol=rtol, atol=atol)
+
+
+def test_hc_prepare_convrot_int8_meta_and_fake() -> None:
+    """Verify meta device and FakeTensorMode tracing with ConvRotInt8Tensor weights."""
+    num_streams, hidden_dim, rank = 4, 128, 32
+    flat_dim = num_streams * hidden_dim
+
+    mx = torch.empty((2, 3, num_streams, hidden_dim), device="meta", dtype=torch.bfloat16)
+    mwd = ConvRotInt8Tensor.from_quantized(
+        torch.empty((rank, flat_dim), device="meta", dtype=torch.int8),
+        torch.empty((rank,), device="meta", dtype=torch.float32),
+        group_size=64,
+        logical_dtype=torch.bfloat16,
+    )
+    mwu = ConvRotInt8Tensor.from_quantized(
+        torch.empty((flat_dim, rank), device="meta", dtype=torch.int8),
+        torch.empty((flat_dim,), device="meta", dtype=torch.float32),
+        group_size=16,
+        logical_dtype=torch.bfloat16,
+    )
+    mwi = ConvRotInt8Tensor.from_quantized(
+        torch.empty((num_streams, flat_dim), device="meta", dtype=torch.int8),
+        torch.empty((num_streams,), device="meta", dtype=torch.float32),
+        group_size=64,
+        logical_dtype=torch.bfloat16,
+    )
+    m_out = hc_prepare(mx, mwd, mwu)
+    assert (m_out.shape, m_out.dtype, m_out.device.type) == (
+        (2, 3, hidden_dim),
+        torch.bfloat16,
+        "meta",
+    )
+    m_out2, m_inj = hc_prepare(mx, mwd, mwu, inject_weight=mwi)
+    assert (m_out2.shape, m_inj.shape, m_inj.dtype) == (
+        (2, 3, hidden_dim),
+        (2, 3, num_streams),
+        torch.bfloat16,
+    )
+
+    with FakeTensorMode():
+        fx = torch.empty((4, num_streams, hidden_dim), device="cuda", dtype=torch.bfloat16)
+        fwd = ConvRotInt8Tensor.from_quantized(
+            torch.empty((rank, flat_dim), device="cuda", dtype=torch.int8),
+            torch.empty((rank,), device="cuda", dtype=torch.float32),
+            group_size=64,
+            logical_dtype=torch.bfloat16,
+        )
+        fwu = ConvRotInt8Tensor.from_quantized(
+            torch.empty((flat_dim, rank), device="cuda", dtype=torch.int8),
+            torch.empty((flat_dim,), device="cuda", dtype=torch.float32),
+            group_size=16,
+            logical_dtype=torch.bfloat16,
+        )
+        fwi = torch.empty((num_streams, flat_dim), device="cuda", dtype=torch.bfloat16)
+        fo, fi = hc_prepare(fx, fwd, fwu, inject_weight=fwi)
+        assert fo.shape == (4, hidden_dim)
+        assert fi.shape == (4, num_streams)
+
+
+def test_hc_prepare_convrot_int8_validation_and_empty_cpu() -> None:
+    """Verify CPU rejection, quantized metadata validation errors, and empty M=0 reference."""
+    num_streams, hidden_dim, rank = 4, 128, 32
+    flat_dim = num_streams * hidden_dim
+
+    cx = torch.randn(2, num_streams, hidden_dim, dtype=torch.bfloat16)
+    cwd_dense = torch.randn(rank, flat_dim, dtype=torch.bfloat16)
+    cwu_dense = torch.randn(flat_dim, rank, dtype=torch.bfloat16)
+    cwd_q = ConvRotInt8Tensor.from_hp(cwd_dense, group_size=64)
+    cwu_q = ConvRotInt8Tensor.from_hp(cwu_dense, group_size=16)
+    cwi_q = ConvRotInt8Tensor.from_hp(
+        torch.randn(num_streams, flat_dim, dtype=torch.bfloat16), group_size=64
+    )
+    trellis_blocks = flat_dim // 64
+    c_trellis = ConvRotTrellisTensor.from_quantized(
+        torch.zeros((rank * trellis_blocks * 8,), dtype=torch.uint8),
+        torch.ones((rank, trellis_blocks), dtype=torch.uint8),
+        torch.ones((rank,), dtype=torch.float32),
+        torch.arange(0, (rank + 1) * trellis_blocks * 8, trellis_blocks * 8, dtype=torch.int32),
+        block_size=64,
+        group_size=64,
+        logical_dtype=torch.bfloat16,
+    )
+    bad_wd = ConvRotInt8Tensor.from_hp(
+        torch.randn(rank, flat_dim - 64, dtype=torch.bfloat16), group_size=64
+    )
+    bad_dt = ConvRotInt8Tensor.from_hp(
+        torch.randn(rank, flat_dim, dtype=torch.float16), group_size=64
+    )
+
+    with pytest.raises(ValueError, match="requires a supported CUDA or ROCm GPU"):
+        hc_prepare(cx, cwd_q, cwu_q)
+    with pytest.raises(ValueError, match="requires both down_weight and up_weight"):
+        hc_prepare(cx, cwd_q, cwu_dense)
+    with pytest.raises(ValueError, match="requires both down_weight and up_weight"):
+        hc_prepare(cx, cwd_dense, cwu_q)
+    with pytest.raises(ValueError, match="requires dense inject_weight"):
+        hc_prepare(cx, cwd_dense, cwu_dense, inject_weight=cwi_q)
+    with pytest.raises(NotImplementedError, match="transposed"):
+        hc_prepare(cx, cwu_q.T, cwu_q)
+    with pytest.raises(NotImplementedError, match="transposed"):
+        hc_prepare(cx, cwd_q, cwd_q.T)
+    with pytest.raises(ValueError, match="requires both down_weight and up_weight"):
+        hc_prepare(cx, c_trellis, cwu_q)
+    with pytest.raises(ValueError, match="inject_weight must be a dense tensor or ConvRotInt8"):
+        hc_prepare(cx, cwd_q, cwu_q, inject_weight=c_trellis)
+    with pytest.raises(ValueError, match="down_weight shape"):
+        hc_prepare(cx, bad_wd, cwu_q)
+    with pytest.raises(ValueError, match="down_weight logical dtype"):
+        hc_prepare(cx, bad_dt, cwu_q)
+
+    xe = torch.empty((0, num_streams, hidden_dim), dtype=torch.bfloat16)
+    oe, ie = hc_prepare_reference(
+        xe, cwd_q, cwu_q, inject_weight=torch.randn(num_streams, flat_dim, dtype=torch.bfloat16)
+    )
+    assert oe.shape == (0, hidden_dim)
+    assert ie.shape == (0, num_streams)
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+def test_hc_prepare_convrot_int8_autograd_rejected_and_empty_gpu(device: str) -> None:
+    """Verify ConvRotInt8Tensor hc_prepare rejects autograd and handles empty M=0 on GPU."""
+    num_streams, hidden_dim, rank = 4, 128, 32
+    wd, wu, _, _, wi, _ = _make_convrot_int8_hc_weights(
+        num_streams, hidden_dim, rank, device=device, dtype=torch.bfloat16, group_sizes=(64, 16)
+    )
+
+    xg = torch.randn(2, num_streams, hidden_dim, device=device, dtype=torch.bfloat16)
+    xg.requires_grad_(True)
+    with pytest.raises(RuntimeError, match="autograd"):
+        hc_prepare(xg, wd, wu, inject_weight=wi)
+
+    xe = torch.empty((0, num_streams, hidden_dim), device=device, dtype=torch.bfloat16)
+    with torch.inference_mode():
+        oe, ie = hc_prepare(xe, wd, wu, inject_weight=wi)
+    assert oe.shape == (0, hidden_dim)
+    assert ie.shape == (0, num_streams)
+    assert oe.device == xe.device
+    assert ie.device == xe.device

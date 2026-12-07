@@ -301,58 +301,7 @@ def _bench_grouped_hc(dtype: torch.dtype, *, cudagraph: bool = False) -> None:
                 f" | mix={mix_us:5.2f}us ({mix_ref_us / mix_us:4.2f}x vs eager)"
             )
 
-    print(f"\n=== Qwen4 fused hc_prepare (G=4, R=256, {dtype}, cold-DRAM 32 slabs) ===")
-    for h in (2048, 2560):
-        flat = 4 * h
-        rank = 256
-        slabs = 32
-        w_dns = [torch.randn(rank, flat, device="cuda", dtype=dtype) * 0.02 for _ in range(slabs)]
-        w_ups = [torch.randn(flat, rank, device="cuda", dtype=dtype) * 0.02 for _ in range(slabs)]
-        w_injs = [torch.randn(4, flat, device="cuda", dtype=dtype) * 0.02 for _ in range(slabs)]
-        for rows in (1, 4, 16, 512):
-            reps = slabs if rows <= 32 else 4
-            x4 = torch.randn(rows, 4, h, device="cuda", dtype=dtype)
-            xf = x4.reshape(rows, flat)
-            with torch.inference_mode():
-                fused_us = (
-                    _bench_us(
-                        lambda x_=x4, r_=reps, wd_=w_dns, wu_=w_ups, wi_=w_injs: [
-                            hc_prepare(x_, wd_[i], wu_[i], inject_weight=wi_[i]) for i in range(r_)
-                        ],
-                        warmup=5,
-                        iters=20,
-                        cudagraph=cudagraph,
-                    )
-                    / reps
-                )
-                eager_us = (
-                    _bench_us(
-                        lambda x_=x4, xf_=xf, r_=reps, wd_=w_dns, wu_=w_ups, wi_=w_injs: [
-                            (
-                                hc_gate_mix(
-                                    torch.nn.functional.linear(
-                                        torch.nn.functional.silu(
-                                            torch.nn.functional.linear(xf_, wd_[i])
-                                        ),
-                                        wu_[i],
-                                    ),
-                                    x_,
-                                ),
-                                torch.nn.functional.linear(xf_, wi_[i]),
-                            )
-                            for i in range(r_)
-                        ],
-                        warmup=5,
-                        iters=20,
-                        cudagraph=cudagraph,
-                    )
-                    / reps
-                )
-            print(
-                f"  4x{h:4d} M={rows:3d}: fused={fused_us:6.2f}us "
-                f"| eager={eager_us:6.2f}us | speedup={eager_us / fused_us:4.2f}x"
-            )
-
+    _bench_hc_prepare(dtype, cudagraph=cudagraph)
     print(f"\n=== Qwen4 grouped prepare_input (G=4 -> K=4H, ConvRot INT8, {dtype}) ===")
     for h in (2048, 2560, 5120):
         w_q = ConvRotInt8Tensor.from_hp(
@@ -400,6 +349,99 @@ def _bench_grouped_hc(dtype: torch.dtype, *, cudagraph: bool = False) -> None:
                 f"  K={4 * h:5d} M={rows:3d}: grouped={fused_us:6.2f}us "
                 f"(2-op={two_op_us:6.2f}us, {two_op_us / fused_us:4.2f}x)"
                 f" | hc+norm+prep(2-op)={hc_two_op_us:6.2f}us"
+            )
+
+
+def _bench_hc_prepare(dtype: torch.dtype, *, cudagraph: bool = False) -> None:
+    print(f"\n=== Qwen4 fused hc_prepare (G=4, R=256, {dtype}, cold-DRAM >=256MB pool) ===")
+    for h in (2048, 2560):
+        flat = 4 * h
+        rank = 256
+        dense_slabs = 32
+        int8_slabs = 64
+        w_dns = [
+            torch.randn(rank, flat, device="cuda", dtype=dtype) * 0.02 for _ in range(dense_slabs)
+        ]
+        w_ups = [
+            torch.randn(flat, rank, device="cuda", dtype=dtype) * 0.02 for _ in range(dense_slabs)
+        ]
+        w_injs = [
+            torch.randn(4, flat, device="cuda", dtype=dtype) * 0.02 for _ in range(int8_slabs)
+        ]
+        wq_dns = [
+            ConvRotInt8Tensor.from_hp(
+                torch.randn(rank, flat, device="cuda", dtype=dtype) * 0.02, group_size=64
+            )
+            for _ in range(int8_slabs)
+        ]
+        wq_ups = [
+            ConvRotInt8Tensor.from_hp(
+                torch.randn(flat, rank, device="cuda", dtype=dtype) * 0.02, group_size=64
+            )
+            for _ in range(int8_slabs)
+        ]
+        for rows in (1, 4, 16, 32, 64, 128, 512):
+            reps_dense = dense_slabs if rows <= 128 else 4
+            reps_int8 = int8_slabs if rows <= 128 else 4
+            x4 = torch.randn(rows, 4, h, device="cuda", dtype=dtype)
+            xf = x4.reshape(rows, flat)
+            with torch.inference_mode():
+                fused_us = (
+                    _bench_us(
+                        lambda x_=x4, r_=reps_dense, wd_=w_dns, wu_=w_ups, wi_=w_injs: [
+                            hc_prepare(x_, wd_[i], wu_[i], inject_weight=wi_[i]) for i in range(r_)
+                        ],
+                        warmup=5,
+                        iters=20,
+                        cudagraph=cudagraph,
+                    )
+                    / reps_dense
+                )
+                int8_us = (
+                    _bench_us(
+                        lambda x_=x4, r_=reps_int8, wd_=wq_dns, wu_=wq_ups, wi_=w_injs: [
+                            hc_prepare(x_, wd_[i], wu_[i], inject_weight=wi_[i]) for i in range(r_)
+                        ],
+                        warmup=5,
+                        iters=20,
+                        cudagraph=cudagraph,
+                    )
+                    / reps_int8
+                )
+                eager_us = (
+                    _bench_us(
+                        lambda x_=x4, xf_=xf, r_=reps_dense, wd_=w_dns, wu_=w_ups, wi_=w_injs: [
+                            (
+                                hc_gate_mix(
+                                    torch.nn.functional.linear(
+                                        torch.nn.functional.silu(
+                                            torch.nn.functional.linear(xf_, wd_[i])
+                                        ),
+                                        wu_[i],
+                                    ),
+                                    x_,
+                                ),
+                                torch.nn.functional.linear(xf_, wi_[i]),
+                            )
+                            for i in range(r_)
+                        ],
+                        warmup=5,
+                        iters=20,
+                        cudagraph=cudagraph,
+                    )
+                    / reps_dense
+                )
+            int8_bytes = (
+                2 * rank * flat
+                + (rank + flat) * 4
+                + 4 * flat * x4.element_size()
+                + rows * (flat + h + 4) * x4.element_size()
+            )
+            int8_bw = int8_bytes / (int8_us * 1e-6) / 1e9
+            print(
+                f"  4x{h:4d} M={rows:3d}: dense={fused_us:6.2f}us "
+                f"({eager_us / fused_us:4.2f}x eager) | int8={int8_us:6.2f}us "
+                f"({fused_us / int8_us:4.2f}x dense, {int8_bw:5.0f} GB/s)"
             )
 
 
@@ -532,18 +574,29 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Benchmark piper_kernels.ops recurrent operators")
     parser.add_argument("--dtype", choices=("bf16", "fp16", "fp32"), default="bf16")
     parser.add_argument("--cudagraph", action="store_true", help="Time inside CUDA Graph replay")
+    parser.add_argument(
+        "--op",
+        choices=("all", "conv1d", "rms_norm", "prepare_input", "hc", "gdn", "decay_gates"),
+        default="all",
+        help="Run a single operator group instead of all groups",
+    )
     args = parser.parse_args()
     if not torch.cuda.is_available():
         raise SystemExit("CUDA/ROCm GPU required for benchmarks/bench_recurrent.py")
     dtype = {"bf16": torch.bfloat16, "fp16": torch.float16, "fp32": torch.float32}[args.dtype]
     mode = "CUDA Graph" if args.cudagraph else "eager"
     print(f"Device: {torch.cuda.get_device_name(0)} | PyTorch {torch.__version__} | {mode}")
-    _bench_conv1d(dtype, cudagraph=args.cudagraph)
-    _bench_rms_norm(dtype, cudagraph=args.cudagraph)
-    _bench_fused_prepare_input(dtype, cudagraph=args.cudagraph)
-    _bench_grouped_hc(dtype, cudagraph=args.cudagraph)
-    _bench_gdn(dtype, cudagraph=args.cudagraph)
-    _bench_decay_gates(dtype, cudagraph=args.cudagraph)
+    op_runners = {
+        "conv1d": _bench_conv1d,
+        "rms_norm": _bench_rms_norm,
+        "prepare_input": _bench_fused_prepare_input,
+        "hc": _bench_grouped_hc,
+        "gdn": _bench_gdn,
+        "decay_gates": _bench_decay_gates,
+    }
+    selected = tuple(op_runners) if args.op == "all" else (args.op,)
+    for name in selected:
+        op_runners[name](dtype, cudagraph=args.cudagraph)
 
 
 if __name__ == "__main__":
