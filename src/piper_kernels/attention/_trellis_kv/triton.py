@@ -14,6 +14,7 @@ import triton.language as tl
 
 from piper_kernels._triton.primitives import (
     gdc_launch_dependents,
+    gdc_wait,
     int8_scale_from_max,
     round_to_int8,
 )
@@ -21,6 +22,7 @@ from piper_kernels._triton.warp32 import (
     rotate_hadamard_warp32_strided,
     warp_bfly4_f32,
 )
+from piper_kernels.weights._convrot.triton import rotate_hadamard_groups
 
 from ._pool import (
     TRELLIS_KV_CODE_HASH_MULTIPLIER,
@@ -236,8 +238,11 @@ def _prep_query_int8_kernel(
     PACK_PER_QUERY: tl.constexpr = False,
     M_PAD_PER_Q: tl.constexpr = 1,
     FROZEN_GROUP_Q: tl.constexpr = 1,
+    PDL_LAUNCH_DEPENDENTS: tl.constexpr = False,
+    PDL_MAX_GRID_X: tl.constexpr = 0,
 ):
     """Apply inline signed RHT and per-row INT8 quantization to query rows (no FP32 q_rot)."""
+    gdc_launch_dependents(PDL_LAUNCH_DEPENDENTS, PDL_MAX_GRID_X)
     row_global = tl.program_id(0).to(tl.int64)
     m = row_global % M_pad
     bh_eff = row_global // M_pad
@@ -537,8 +542,10 @@ def _split_kv_reduce_stage1_kernel(
     FROZEN_PER_QUERY: tl.constexpr = False,
     M_PAD_PER_Q: tl.constexpr = 1,
     FROZEN_GROUP_Q: tl.constexpr = 1,
+    PDL_LAUNCH_DEPENDENTS: tl.constexpr = False,
 ):
     """Parallel-S stage-1 LSE reduction across SMs for high split_k and small ``B * Hq * Q``."""
+    gdc_launch_dependents(PDL_LAUNCH_DEPENDENTS)
     pid = tl.program_id(0).to(tl.int64)
     chunk_id = tl.program_id(1).to(tl.int64)
     hq = pid % Hq
@@ -593,8 +600,16 @@ def _split_kv_reduce_unrotate_kernel(
     HAS_GATE: tl.constexpr = False,
     GATE_IS_SCALAR: tl.constexpr = False,
     GATE_CONTIG_D: tl.constexpr = True,
+    grp_amax_ptr=None,
+    CONVROT_H4_GROUPS: tl.constexpr = 0,
+    WRITE_AMAX: tl.constexpr = False,
+    PDL_WAIT: tl.constexpr = False,
+    PDL_LAUNCH_DEPENDENTS: tl.constexpr = False,
+    PDL_MAX_GRID_X: tl.constexpr = 0,
 ):
-    """Fused Split-KV reduction, inverse signed RHT, tail merge, sinks, and optional gate."""
+    """Fused Split-KV reduction, inverse signed RHT, tail merge, sinks, gate, and optional H4."""
+    gdc_wait(PDL_WAIT)
+    gdc_launch_dependents(PDL_LAUNCH_DEPENDENTS, PDL_MAX_GRID_X)
     pid = tl.program_id(0).to(tl.int64)
     hq = pid % Hq
     bsq = pid // Hq
@@ -688,9 +703,102 @@ def _split_kv_reduce_unrotate_kernel(
             g_val = tl.load(g_base + d.to(tl.int64) * gate_sd).to(tl.float32)
         out_final = out_final * tl.sigmoid(g_val)
 
-    tl.store(final_out_ptr + pid * D + d, out_final.to(final_out_ptr.dtype.element_ty))
+    if CONVROT_H4_GROUPS > 0:
+        out_final = rotate_hadamard_groups(out_final, D, CONVROT_H4_GROUPS, normalize=True)
+        tl.store(final_out_ptr + pid * D + d, out_final)
+        if WRITE_AMAX:
+            tl.store(grp_amax_ptr + pid, tl.max(tl.abs(out_final), axis=0))
+    else:
+        tl.store(final_out_ptr + pid * D + d, out_final.to(final_out_ptr.dtype.element_ty))
     lse_ln = tl.where(lse_final_log2 > -float("inf"), lse_final_log2 * LN2, -float("inf"))
     tl.store(final_lse_ptr + pid, lse_ln)
+
+
+@triton.jit
+def _quantize_convrot_groups_kernel(
+    rot_buf_ptr,  # [total_tokens, Hq, D] fp32 (already ConvRot H4-rotated)
+    grp_amax_ptr,  # [total_tokens, Hq] fp32 (per-head absmax)
+    static_scale_ptr,
+    qdata_ptr,  # [total_tokens, Hq * D] int8
+    scale_ptr,  # [total_tokens] fp32
+    Hq,
+    NUM_HEADS_PAD: tl.constexpr,
+    D: tl.constexpr,
+    HAS_STATIC_SCALE: tl.constexpr,
+    ACCEL_BACKEND: tl.constexpr,
+    PDL_WAIT: tl.constexpr = False,
+    PDL_LAUNCH_DEPENDENTS: tl.constexpr = False,
+    PDL_MAX_GRID_X: tl.constexpr = 0,
+):
+    """Parallel 1-CTA/head INT8 quantization from L2-hot rotated FP32 and per-head absmax."""
+    gdc_launch_dependents(PDL_LAUNCH_DEPENDENTS, PDL_MAX_GRID_X)
+    gdc_wait(PDL_WAIT)
+    pid = tl.program_id(0).to(tl.int64)
+    tok = pid // Hq
+    hq = pid % Hq
+    if HAS_STATIC_SCALE:
+        scale = tl.load(static_scale_ptr).to(tl.float32)
+    else:
+        h_idx = tl.arange(0, NUM_HEADS_PAD)
+        amax = tl.max(tl.load(grp_amax_ptr + tok * Hq + h_idx, mask=h_idx < Hq, other=0.0), axis=0)
+        scale = int8_scale_from_max(amax, reciprocal_scale=False)
+    safe_scale = tl.where(scale > 0.0, scale, 1.0)
+    d = tl.arange(0, D)
+    vals = tl.load(rot_buf_ptr + pid * D + d)
+    tl.store(qdata_ptr + pid * D + d, round_to_int8(vals / safe_scale, ACCEL_BACKEND))
+    if hq == 0:
+        tl.store(scale_ptr + tok, scale)
+
+
+@triton.jit
+def _quantize_convrot_stride64_kernel(
+    rot_buf_ptr,  # [total_tokens, num_groups * 256] fp32 (H4(64) per 128-elem head)
+    static_scale_ptr,
+    qdata_ptr,  # [total_tokens, num_groups * 256] int8
+    scale_ptr,  # [total_tokens] fp32
+    num_groups,
+    NUM_GROUPS_PAD: tl.constexpr,
+    HAS_STATIC_SCALE: tl.constexpr,
+    ACCEL_BACKEND: tl.constexpr,
+    PDL_WAIT: tl.constexpr = False,
+    PDL_LAUNCH_DEPENDENTS: tl.constexpr = False,
+    PDL_MAX_GRID_X: tl.constexpr = 0,
+):
+    """Zero-SMEM final stride-64 H4 butterfly + INT8 quantize for D=128, group_size=256."""
+    gdc_launch_dependents(PDL_LAUNCH_DEPENDENTS, PDL_MAX_GRID_X)
+    gdc_wait(PDL_WAIT)
+    tok = tl.program_id(0).to(tl.int64)
+    g_idx = tl.arange(0, NUM_GROUPS_PAD)
+    g_valid = g_idx < num_groups
+    i = tl.arange(0, 64)
+    g_base = (tok * num_groups + g_idx[:, None].to(tl.int64)) * 256 + i[None, :]
+    mask = g_valid[:, None]
+    a = tl.load(rot_buf_ptr + g_base + 0, mask=mask, other=0.0)
+    b = tl.load(rot_buf_ptr + g_base + 64, mask=mask, other=0.0)
+    c = tl.load(rot_buf_ptr + g_base + 128, mask=mask, other=0.0)
+    d = tl.load(rot_buf_ptr + g_base + 192, mask=mask, other=0.0)
+    p = a + b
+    q = a - b
+    r = c + d
+    s = c - d
+    y0 = (p + s) * 0.5
+    y1 = (p - s) * 0.5
+    y2 = (q + r) * 0.5
+    y3 = (r - q) * 0.5
+    if HAS_STATIC_SCALE:
+        scale = tl.load(static_scale_ptr).to(tl.float32)
+    else:
+        m01 = tl.maximum(tl.abs(y0), tl.abs(y1))
+        m23 = tl.maximum(tl.abs(y2), tl.abs(y3))
+        amax = tl.max(tl.where(mask, tl.maximum(m01, m23), 0.0))
+        scale = int8_scale_from_max(amax, reciprocal_scale=False)
+    safe_scale = tl.where(scale > 0.0, scale, 1.0)
+    q_base = qdata_ptr + g_base
+    tl.store(q_base + 0, round_to_int8(y0 / safe_scale, ACCEL_BACKEND), mask=mask)
+    tl.store(q_base + 64, round_to_int8(y1 / safe_scale, ACCEL_BACKEND), mask=mask)
+    tl.store(q_base + 128, round_to_int8(y2 / safe_scale, ACCEL_BACKEND), mask=mask)
+    tl.store(q_base + 192, round_to_int8(y3 / safe_scale, ACCEL_BACKEND), mask=mask)
+    tl.store(scale_ptr + tok, scale)
 
 
 @triton.jit

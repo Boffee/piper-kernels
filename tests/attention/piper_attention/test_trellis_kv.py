@@ -4159,7 +4159,8 @@ def test_trellis_decode_prepare_for_weight_and_kv_edge_cases() -> None:
         assert prep_e_st.scale is not None
         torch.testing.assert_close(prep_e_st.scale, torch.full((2, 4), 0.05, device=dev))
 
-        # 4. Wide fallback path (Hq * D = 24 * 256 = 6144 > 4096).
+        # 4. Wide Hq * D > 4096 paths:
+        #    - D=256 (Hq=24, 6144 > 4096): parallel per-head ConvRot H4 on NVIDIA, fallback on AMD.
         q_wide = _make_peaky_query(rk, 1, 24, 2, seed=9703)
         gate_wide = torch.randn((1, 2, 24, 1), dtype=torch.float32, device=dev)
         w_wide = ConvRotInt8Tensor.from_hp(
@@ -4171,10 +4172,25 @@ def test_trellis_decode_prepare_for_weight_and_kv_edge_cases() -> None:
             q_wide, pool, pt[:1], np1, attn_gate=gate_wide, prepare_for=w_wide
         )
         prep_w_ref = prepare_input(out_w.reshape(1, 2, 24 * 256), w_wide)
-        assert torch.equal(prep_w.data, prep_w_ref.data)
-        assert prep_w.scale is not None
-        assert prep_w_ref.scale is not None
-        torch.testing.assert_close(prep_w.scale, prep_w_ref.scale, atol=0, rtol=0)
+        _assert_convrot_prep_parity(prep_w, prep_w_ref, w_wide)
+
+        #    - D=128, group_size=256: non-power-of-2 Hq=12 (stride-64 static + dynamic) and
+        #      wide Hq=48 (6144 > 4096) fallback path.
+        pool128, rk128 = _make_frozen_pool(8, 2, 128, page_tokens=16, device=dev, seed=9704)
+        for hq128, use_static in ((12, False), (12, True), (48, False)):
+            q128 = _make_peaky_query(rk128, 1, hq128, 1, seed=9705 + hq128)
+            g128 = torch.randn((1, 1, hq128, 128), dtype=torch.bfloat16, device=dev)
+            w128 = ConvRotInt8Tensor.from_hp(
+                torch.randn((128, hq128 * 128), dtype=torch.bfloat16, device=dev) * 0.02,
+                group_size=256,
+                act_per_tensor_scale=(static_scale if use_static else None),
+            )
+            out128 = trellis_attention_decode(q128, pool128, pt[:1], np1, attn_gate=g128)
+            prep128 = trellis_attention_decode(
+                q128, pool128, pt[:1], np1, attn_gate=g128, prepare_for=w128
+            )
+            prep128_ref = prepare_input(out128.reshape(1, 1, hq128 * 128), w128)
+            _assert_convrot_prep_parity(prep128, prep128_ref, w128)
 
         # 5. ConvRotTrellisTensor prepare_for.
         bpr = in_features // 256
@@ -4296,18 +4312,41 @@ def test_trellis_decode_prepare_for_compile_and_graph() -> None:
         torch.testing.assert_close(y_c2, y_ref2, atol=0, rtol=0)
         torch.testing.assert_close(l_c2, l_ref2, atol=0, rtol=0)
 
-        # CUDA/HIP Graph capture & replay with mutated num_blocks.
+        # CUDA/HIP Graph capture & replay with mutated num_blocks + live tail (exercises SM12x PDL).
         q_gr = _make_peaky_query(rk, 1, 16, 1, seed=9720)
         bi_gr, nb_gr = bi[:1, 0].contiguous(), torch.tensor([12], dtype=torch.int32, device=dev)
         g_gr = torch.randn((1, 1, 16, 256), dtype=torch.bfloat16, device=dev)
-        _ = _decode_and_proj(q_gr, pt[:1], bi_gr, nb_gr, g_gr)
+        tk_gr = torch.randn((1, 16, 2, 256), dtype=torch.bfloat16, device=dev)
+        tv_gr = torch.randn((1, 16, 2, 256), dtype=torch.bfloat16, device=dev)
+        tl_gr = torch.tensor([8], dtype=torch.int32, device=dev)
+        sinks_gr = torch.randn((16,), dtype=torch.float32, device=dev) * 0.5
+
+        def _decode_tail_and_proj() -> tuple[torch.Tensor, torch.Tensor]:
+            prep_t, lse_t = trellis_attention_decode(
+                q_gr,
+                pool,
+                pt[:1],
+                block_indices=bi_gr,
+                num_blocks=nb_gr,
+                tail_key=tk_gr,
+                tail_value=tv_gr,
+                tail_len=tl_gr,
+                sinks=sinks_gr,
+                attn_gate=g_gr,
+                prepare_for=o_w_dyn,
+                return_lse=True,
+            )
+            return linear_prepared(prep_t, o_w_dyn), lse_t
+
+        _ = _decode_tail_and_proj()
         torch.cuda.synchronize()
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
-            y_gr, lse_gr = _decode_and_proj(q_gr, pt[:1], bi_gr, nb_gr, g_gr)
+            y_gr, lse_gr = _decode_tail_and_proj()
         nb_gr.fill_(6)
+        tl_gr.fill_(5)
         graph.replay()
         torch.cuda.synchronize()
-        y_gr_ref, lse_gr_ref = _decode_and_proj(q_gr, pt[:1], bi_gr, nb_gr, g_gr)
+        y_gr_ref, lse_gr_ref = _decode_tail_and_proj()
         assert torch.equal(y_gr, y_gr_ref)
         assert torch.equal(lse_gr, lse_gr_ref)
