@@ -65,6 +65,7 @@ from .._validation import (
     PreparedContext,
     PreparedQuery,
     normalize_window_bounds,
+    resolve_attention_outputs,
     resolve_query_window,
     validate_lse_buffer,
     validate_output_buffer,
@@ -914,44 +915,20 @@ def run_attention(
     output: torch.Tensor | None = None,
     lse: torch.Tensor | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-    if query.shape[0] == 0:
-        empty_out = (
-            torch.empty_like(query, memory_format=torch.contiguous_format)
-            if output is None
-            else output
-        )
-        if not return_lse:
-            return empty_out
-        empty_lse = (
-            torch.empty(query.shape[:3], device=query.device, dtype=torch.float32)
-            if lse is None
-            else lse
-        )
-        return empty_out, empty_lse
-    context = prepare_context(
-        key,
-        value,
-        is_causal=is_causal,
-        window_left=window_left,
-        window_right=window_right,
+    target_out, target_lse = resolve_attention_outputs(
+        query, return_lse=return_lse, output=output, lse=lse
     )
-    prepared_query = prepare_query(query, scale)
-    target_out = (
-        torch.empty(query.shape, dtype=query.dtype, device=query.device)
-        if output is None
-        else output
-    )
-    target_lse = (
-        (
-            torch.empty(query.shape[:3], device=query.device, dtype=torch.float32)
-            if lse is None
-            else lse
+    if query.shape[0] > 0:
+        context = prepare_context(
+            key,
+            value,
+            is_causal=is_causal,
+            window_left=window_left,
+            window_right=window_right,
         )
-        if return_lse
-        else None
-    )
-    result = launch_attention_into(context, prepared_query, target_out, lse=target_lse, sinks=sinks)
+        prepared_query = prepare_query(query, scale)
+        launch_attention_into(context, prepared_query, target_out, lse=target_lse, sinks=sinks)
     if return_lse:
         assert target_lse is not None
-        return result, target_lse
-    return result
+        return target_out, target_lse
+    return target_out

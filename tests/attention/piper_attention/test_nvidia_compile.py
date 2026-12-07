@@ -44,7 +44,9 @@ def _compile_pointer_dense(
     aligned_queries: bool,
     *,
     has_sink: bool = False,
-) -> None:
+    aligned_output: bool = False,
+    align_output_ptr: bool = False,
+) -> str:
     causal = window_mode != "none"
     plan = replace(
         select_execution_plan(
@@ -74,7 +76,7 @@ def _compile_pointer_dense(
         unmasked_key_tiles=window_mode == "none",
         use_query_tensor_descriptor=False,
         full_query=False,
-        contiguous_output=False,
+        aligned_output=aligned_output,
         query_group_size=8 if architecture == 120 and head_dim == 64 and causal else 0,
     )
     if not store_lse:
@@ -101,19 +103,26 @@ def _compile_pointer_dense(
     signature["sinks_ptr"] = "*fp32" if has_sink else "constexpr"
     if has_sink:
         signature.update(stride_s="i64")
+    attrs = (
+        {(_piper_attention_kernel.arg_names.index("output_ptr"),): [["tt.divisibility", 16]]}
+        if align_output_ptr
+        else {}
+    )
     # Install only the compiler-stage rewrite; no device/driver probe is needed.
     monkeypatch.setattr(
         triton.knobs.runtime, "add_stages_inspection_hook", _MixedInt8StageHook(None)
     )
     compiled = triton.compile(
-        ASTSource(_piper_attention_kernel, signature, constexprs=constants),
+        ASTSource(_piper_attention_kernel, signature, constexprs=constants, attrs=attrs),
         target=GPUTarget("cuda", architecture, 32),
         options={"num_warps": plan.num_warps, "num_stages": plan.num_stages},
     )
     assert compiled.asm["cubin"]
-    assert ".s32.s8.s8.s32" in compiled.asm["ptx"]
-    assert ".s32.u8.s8.s32" in compiled.asm["ptx"]
-    assert "piper_attention_u8s8_dot_marker" not in compiled.asm["ptx"]
+    ptx = compiled.asm["ptx"]
+    assert ".s32.s8.s8.s32" in ptx
+    assert ".s32.u8.s8.s32" in ptx
+    assert "piper_attention_u8s8_dot_marker" not in ptx
+    return ptx
 
 
 def _compile_sm89_gluon_dense(
@@ -125,7 +134,8 @@ def _compile_sm89_gluon_dense(
     quantized_query: bool,
     *,
     has_sink: bool = False,
-) -> None:
+    aligned_output: bool | None = None,
+) -> str:
     causal = window_mode != "none"
     plan = select_execution_plan(
         AcceleratorTarget("cuda", "sm89"),
@@ -145,7 +155,7 @@ def _compile_sm89_gluon_dense(
         "block_q": plan.block_m,
         "quantize_query": plan.fuse_query_quantization,
         "full_query": full_launch,
-        "contiguous_output": full_launch,
+        "aligned_output": full_launch if aligned_output is None else aligned_output,
         # Quantized producers supply K64-padded K/V metadata.
         "padded_kv": quantized_query,
     }
@@ -201,11 +211,13 @@ def _compile_sm89_gluon_dense(
         options=options,
     )
     assert compiled.asm["cubin"]
-    assert ".s32.s8.s8.s32" in compiled.asm["ptx"]
-    assert ".s32.u8.s8.s32" in compiled.asm["ptx"]
-    assert "piper_attention_u8s8_dot_marker" not in compiled.asm["ptx"]
+    ptx = compiled.asm["ptx"]
+    assert ".s32.s8.s8.s32" in ptx
+    assert ".s32.u8.s8.s32" in ptx
+    assert "piper_attention_u8s8_dot_marker" not in ptx
     # This is the exact SM89 production kernel, unlike the pointer variants above.
     assert stack_frame_bytes(compiled.asm["cubin"]) <= ATTENTION_STACK_BUDGET_BYTES
+    return ptx
 
 
 @pytest.mark.parametrize("architecture", [89, 120])
@@ -236,6 +248,34 @@ def test_sm89_gluon_kernel_retains_signed_and_mixed_mma(
     _compile_sm89_gluon_dense(
         monkeypatch, head_dim, window_mode, store_lse, full_launch, quantized_query
     )
+
+
+@pytest.mark.parametrize("head_dim", [64, 128])
+def test_nvidia_aligned_strided_output_emits_vectorized_stores(monkeypatch, head_dim):
+    sm120_ptx = _compile_pointer_dense(
+        monkeypatch,
+        120,
+        head_dim,
+        "none",
+        store_lse=False,
+        aligned_queries=True,
+        aligned_output=True,
+        align_output_ptr=True,
+    )
+    assert "st.global.v4.b32" in sm120_ptx
+    assert "st.global.b16" not in sm120_ptx
+
+    sm89_ptx = _compile_sm89_gluon_dense(
+        monkeypatch,
+        head_dim,
+        "none",
+        store_lse=False,
+        full_launch=False,
+        quantized_query=False,
+        aligned_output=True,
+    )
+    assert "st.global.b32" in sm89_ptx
+    assert "st.global.b16" not in sm89_ptx
 
 
 @pytest.mark.parametrize("head_dim", [64, 128])

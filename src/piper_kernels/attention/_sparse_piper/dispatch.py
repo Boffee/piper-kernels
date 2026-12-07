@@ -114,8 +114,8 @@ class SparsePiperAttention(torch.nn.Module):
 
         Without ``block_lengths``, Q/K/V use compact FP16, BF16, or FP32
         ``[batch, sequence, heads, head_dim]`` storage (matching
-        :func:`piper_attention`; output preserves ``query``'s stride order so
-        contiguous token-major inputs write zero-copy token-major outputs).
+        :func:`piper_attention`) and output is returned as contiguous
+        ``[batch, sequence, heads, head_dim]``.
         Supplying one valid-prefix length per physical K64 block selects
         internally padded storage and returns that same physical layout; padded
         query outputs are unspecified.
@@ -306,7 +306,7 @@ def _run_sparse_piper_attention(  # noqa: PLR0913
         if force_block_indices is None or force_block_counts is None:
             raise ValueError("zero keep ratio requires force_block_indices and force_block_counts")
         routes_4d, counts_3d = normalize_per_query_routes(force_block_indices, force_block_counts)
-        output = torch.empty_like(query)
+        output = torch.empty(query.shape, dtype=query.dtype, device=query.device)
         prepared = backend.prepare(
             query_bhsd,
             scale,
@@ -343,7 +343,7 @@ def _run_sparse_piper_attention(  # noqa: PLR0913
             force_block_mask=force_block_mask,
             validate=False,
         )
-        output = torch.empty_like(query)
+        output = torch.empty(query.shape, dtype=query.dtype, device=query.device)
         prepared = backend.prepare(
             query_bhsd,
             scale,
@@ -391,7 +391,7 @@ def _run_sparse_piper_attention(  # noqa: PLR0913
         # Release the routing summaries, then allocate the output, so neither
         # coexists with the other or with routing's scratch storage.
         del operands
-        output = torch.empty_like(query)
+        output = torch.empty(query.shape, dtype=query.dtype, device=query.device)
     prepared.launch(prepared.query, output.transpose(1, 2), sinks=sinks)
     return output
 
@@ -486,4 +486,4 @@ def _sparse_piper_attention_op_fake(
             "Sparse Piper Attention requires a supported NVIDIA SM80+ or AMD RDNA4 GPU, "
             f"got {query.device}"
         )
-    return torch.empty_like(query)
+    return torch.empty_like(query, memory_format=torch.contiguous_format)

@@ -227,14 +227,14 @@ def test_sinks_validation_and_meta_contracts() -> None:
 def test_sinks_validation_merge_and_projected_contracts() -> None:
     """Validate merge_attention_lse and projected_attention sink contracts & out-aliasing."""
     # 1) merge_attention_lse validation + helpful 1-D [H] hint.
-    o0 = torch.randn(2, 4, 8, 16, dtype=torch.bfloat16)
-    l0 = torch.randn(2, 4, 8, dtype=torch.float32)
-    with pytest.raises(ValueError, match=r"reshape to \[1, H, 1\]"):
+    o0 = torch.randn(2, 8, 4, 16, dtype=torch.bfloat16)
+    l0 = torch.randn(2, 8, 4, dtype=torch.float32)
+    with pytest.raises(ValueError, match=r"reshape to \[1, 1, H\]"):
         merge_attention_lse([o0], [l0], sinks=torch.zeros(4, dtype=torch.float32))
     with pytest.raises(ValueError, match="must have rank 3"):
-        merge_attention_lse([o0], [l0], sinks=torch.zeros(2, 3, 8, dtype=torch.float32))
+        merge_attention_lse([o0], [l0], sinks=torch.zeros(2, 8, 3, dtype=torch.float32))
     with pytest.raises(ValueError, match="supported floating dtype"):
-        merge_attention_lse([o0], [l0], sinks=torch.zeros(1, 4, 1, dtype=torch.int32))
+        merge_attention_lse([o0], [l0], sinks=torch.zeros(1, 1, 4, dtype=torch.int32))
 
     # 4) projected_attention validation (dtype, shape, autograd, out-aliasing).
     x = torch.randn(1, 8, 64, dtype=torch.float32)

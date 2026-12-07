@@ -282,7 +282,7 @@ def test_contract_rejects_sparse_prefix_larger_than_the_sequence() -> None:
     not sparse_piper_native_available(),
     reason="requires a native sparse-attention backend",
 )
-def test_native_path_preserves_query_stride_order_for_noncontiguous_inputs() -> None:
+def test_native_path_returns_contiguous_bshd_for_noncontiguous_inputs() -> None:
     query_ref, key_ref, value_ref = _inputs("cuda", sequence_length=193)
     query, key, value = (
         tensor.transpose(1, 2).contiguous().transpose(1, 2)
@@ -295,8 +295,7 @@ def test_native_path_preserves_query_stride_order_for_noncontiguous_inputs() -> 
         expected = attention(query_ref, key_ref, value_ref, sparse_key_blocks=3)
 
     assert not query.is_contiguous()
-    assert output.stride() == query.stride()
-    assert output.transpose(1, 2).is_contiguous()
+    assert output.is_contiguous()
     assert torch.isfinite(output).all()
     torch.testing.assert_close(output, expected, atol=0, rtol=0)
 

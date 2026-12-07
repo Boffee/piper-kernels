@@ -50,8 +50,8 @@ def validate_coarse_residual_inputs(  # noqa: PLR0912
     block_lengths: torch.Tensor | None,
     *,
     routing_label: str,
-) -> int:
-    """Validate the shared contract and resolve the coarse K64 prefix length."""
+) -> tuple[int, float]:
+    """Validate the shared contract and resolve the coarse prefix length and scale."""
     tensors = (query, key, value, coarse_gate)
     if any(tensor.ndim != 4 for tensor in tensors):
         raise ValueError(
@@ -88,7 +88,7 @@ def validate_coarse_residual_inputs(  # noqa: PLR0912
     ):
         raise ValueError(f"{routing_label} coarse attention Q/K features must be contiguous")
 
-    validate_coarse_scale(coarse_scale)
+    resolved_coarse_scale = validate_coarse_scale(coarse_scale)
     if block_lengths is None:
         available_coarse_key_blocks = (query.shape[1] + _BLOCK_ROWS - 1) // _BLOCK_ROWS
     else:
@@ -116,7 +116,7 @@ def validate_coarse_residual_inputs(  # noqa: PLR0912
         raise TypeError("coarse_key_blocks must be an integer")
     elif not 1 <= resolved_coarse_key_blocks <= available_coarse_key_blocks:
         raise ValueError("coarse_key_blocks must fit the available K64 blocks")
-    return resolved_coarse_key_blocks
+    return resolved_coarse_key_blocks, resolved_coarse_scale
 
 
 def _mean_pool_head_major_blocks(
@@ -259,7 +259,7 @@ def _coarse_residual_impl(
 ) -> torch.Tensor:
     """Apply the common Q/K/V-derived coarse residual implementation."""
     validate_routing_mode(routing_mode)
-    resolved_blocks = validate_coarse_residual_inputs(
+    resolved_blocks, resolved_scale = validate_coarse_residual_inputs(
         query,
         key,
         value,
@@ -269,7 +269,6 @@ def _coarse_residual_impl(
         block_lengths,
         routing_label=_ROUTING_NAME_BY_MODE[routing_mode],
     )
-    resolved_scale = validate_coarse_scale(coarse_scale)
     needs_grad = torch.is_grad_enabled() and any(
         tensor.requires_grad for tensor in (query, key, value)
     )

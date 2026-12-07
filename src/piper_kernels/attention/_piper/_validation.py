@@ -121,6 +121,45 @@ def resolve_query_window(
     return rows
 
 
+def _validate_nonoverlapping_strides(
+    tensor: torch.Tensor,
+    shape: tuple[int, ...],
+    message: str,
+) -> None:
+    """Reject overlapping strides using only host metadata."""
+    span = 1
+    for stride, size in sorted(zip(tensor.stride(), shape, strict=True)):
+        if size > 1:
+            if stride < span:
+                raise ValueError(message)
+            span = stride * (size - 1) + span
+
+
+def resolve_attention_outputs(
+    query: torch.Tensor,
+    *,
+    return_lse: bool,
+    output: torch.Tensor | None = None,
+    lse: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Return caller-owned or freshly allocated output and optional FP32 LSE buffers."""
+    target_out = (
+        torch.empty(query.shape, device=query.device, dtype=query.dtype)
+        if output is None
+        else output
+    )
+    target_lse = (
+        (
+            torch.empty(query.shape[:3], device=query.device, dtype=torch.float32)
+            if lse is None
+            else lse
+        )
+        if return_lse
+        else None
+    )
+    return target_out, target_lse
+
+
 def validate_output_buffer(
     output: torch.Tensor,
     *,
@@ -140,16 +179,11 @@ def validate_output_buffer(
             "Piper Attention output must match the query shape, dtype, and device "
             "and use strided storage with contiguous head features"
         )
-    # Permuted dimensions and padding between rows, heads, or batches are valid.
-    # Sorting strides proves disjoint storage using only host metadata.
-    span = 1
-    for stride, size in sorted(zip(output.stride(), shape, strict=True)):
-        if size > 1:
-            if stride < span:
-                raise ValueError(
-                    "Piper Attention output must use nonoverlapping padded or permuted storage"
-                )
-            span = stride * (size - 1) + span
+    _validate_nonoverlapping_strides(
+        output,
+        shape,
+        "Piper Attention output must use nonoverlapping padded or permuted storage",
+    )
 
 
 def validate_lse_buffer(
@@ -169,9 +203,8 @@ def validate_lse_buffer(
             "Piper Attention lse must match [batch, heads, rows], float32, query device, "
             "and strided storage"
         )
-    span = 1
-    for stride, size in sorted(zip(lse.stride(), shape, strict=True)):
-        if size > 1:
-            if stride < span:
-                raise ValueError("Piper Attention lse must use nonoverlapping storage")
-            span = stride * (size - 1) + span
+    _validate_nonoverlapping_strides(
+        lse,
+        shape,
+        "Piper Attention lse must use nonoverlapping storage",
+    )

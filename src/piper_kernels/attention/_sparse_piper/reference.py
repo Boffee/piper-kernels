@@ -322,7 +322,7 @@ def reference_sparse_piper_attention(  # noqa: PLR0913, PLR0915
         value_mean,
         valid_tile_rows,
     )
-    output = torch.empty_like(query)
+    output = torch.empty(query.shape, dtype=query.dtype, device=query.device)
     output_head_major = output.transpose(1, 2)
     route_head_offsets = (
         None
@@ -490,7 +490,7 @@ def reference_exact_sparse_attention(  # noqa: PLR0913
         if routes is None
         else None
     )
-    output = torch.empty_like(query)
+    output = torch.empty(query.shape, dtype=query.dtype, device=query.device)
     output_bhsd = output.transpose(1, 2)
     route_head_offsets = (
         None if routes is None else routes.route_head_offsets.detach().cpu().tolist()

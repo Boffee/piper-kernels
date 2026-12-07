@@ -84,8 +84,8 @@ for arithmetic, architecture differences, and scheduling.
 
 Sparse Piper is non-causal self-attention. Q/K/V must have the same sequence length,
 at least 64 rows. It supports the same token-major `[batch, sequence, heads, features]`
-layout and GQA head relationship as dense Piper (with output preserving `query`'s stride
-order, so contiguous token-major inputs write zero-copy token-major outputs), using one keep
+layout and GQA head relationship as dense Piper (returning contiguous
+`[batch, sequence, heads, features]` output), using one keep
 ratio per **query** head.
 
 ```python

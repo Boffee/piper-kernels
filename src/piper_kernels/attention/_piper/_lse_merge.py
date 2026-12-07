@@ -590,7 +590,7 @@ def _validate_lse_sinks(
         s_dim in (l_dim, 1) for s_dim, l_dim in zip(checked_sinks.shape, ref_lse_shape, strict=True)
     ):
         hint = (
-            " (for per-head [H] sinks on [B, H, Q] inputs, reshape to [1, H, 1])"
+            " (for per-head [H] sinks on [B, S, H] inputs, reshape to [1, 1, H])"
             if len(ref_lse_shape) == 3 and checked_sinks.ndim == 1
             else ""
         )
@@ -718,8 +718,8 @@ def merge_attention_lse(
             in ``{float16, bfloat16, float32, float64}``.
         sinks: Optional strided natural-log attention sink tensor on the same device
             with dtype in ``{float16, bfloat16, float32, float64}`` and same-rank shape
-            matching or broadcasting (via size-1 axes, e.g., ``[1, H, 1]`` for
-            ``[B, H, Q]``) to ``outputs[0].shape[:-1]``. Adds ``exp(sinks)`` once to
+            matching or broadcasting (via size-1 axes, e.g., ``[1, 1, H]`` for
+            ``[B, S, H]``) to ``outputs[0].shape[:-1]``. Adds ``exp(sinks)`` once to
             the merged softmax denominator with zero value contribution.
 
     Returns:

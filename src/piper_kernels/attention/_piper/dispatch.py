@@ -129,7 +129,6 @@ def _validate_inputs(
         value,
         scale,
         is_causal,
-        allow_gqa=True,
     )
     validate_attention_sinks(
         "Piper Attention",

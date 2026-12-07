@@ -32,7 +32,6 @@ def _validate_tensor_relationships(
     value: torch.Tensor,
     *,
     is_causal: bool,
-    allow_gqa: bool = False,
 ) -> None:
     if query.device != key.device or query.device != value.device:
         raise ValueError(
@@ -51,15 +50,10 @@ def _validate_tensor_relationships(
         or query.shape[2] < 1
         or key.shape[2] < 1
         or query.shape[2] % key.shape[2]
-        or (not allow_gqa and query.shape[2] != key.shape[2])
     ):
-        relationship = (
-            "equal batches, matching K/V heads, and query heads divisible by KV heads"
-            if allow_gqa
-            else "equal batch and head dimensions"
-        )
         raise ValueError(
-            f"{operator} requires {relationship}, got "
+            f"{operator} requires equal batches, matching K/V heads, "
+            "and query heads divisible by KV heads, got "
             f"({query.shape[0]}, {query.shape[2]})/"
             f"({key.shape[0]}, {key.shape[2]})/"
             f"({value.shape[0]}, {value.shape[2]})"
@@ -93,8 +87,6 @@ def validate_attention_inputs(
     value: torch.Tensor,
     scale: float | None,
     is_causal: bool,
-    *,
-    allow_gqa: bool = False,
 ) -> float:
     """Validate a common attention contract and return the effective scale."""
     tensors: Mapping[str, torch.Tensor] = {
@@ -110,7 +102,6 @@ def validate_attention_inputs(
         key,
         value,
         is_causal=is_causal,
-        allow_gqa=allow_gqa,
     )
     if torch.is_grad_enabled() and any(tensor.requires_grad for tensor in tensors.values()):
         raise RuntimeError(
