@@ -365,7 +365,6 @@ def compile_w8a8_gemv(
     block_size: int,
     input_dtype: torch.dtype,
     bias_dtype: torch.dtype | None = None,
-    use_pdl: bool | None = None,
     compile_fn: TritonCompileFn = default_triton_compile,
 ) -> triton.compiler.CompiledKernel:
     """Compile the SM80+ Gluon ``dp4a`` W8A8 GEMV kernel offline."""
@@ -376,9 +375,7 @@ def compile_w8a8_gemv(
 
     is_splitk = schedule.split_k > 1
     has_bias = bias_dtype is not None
-    pdl_enabled = (
-        AcceleratorTarget.from_compiler_target(target).supports_pdl if use_pdl is None else use_pdl
-    )
+    use_pdl = AcceleratorTarget.from_compiler_target(target).supports_pdl
     out_ty = TRITON_FLOAT_POINTER_TYPES[input_dtype]
     bias_ty = out_ty if bias_dtype is None else TRITON_FLOAT_POINTER_TYPES[bias_dtype]
     signature: dict[str, str] = {
@@ -405,7 +402,7 @@ def compile_w8a8_gemv(
         "has_bias": False if is_splitk else has_bias,
         "is_splitk": is_splitk,
         "warps_k": schedule.warps_k,
-        "pdl_wait": pdl_enabled,
+        "pdl_wait": use_pdl,
     }
     attrs = {
         (trellis_dp4a_w8a8_gemv_kernel.arg_names.index(name),): [["tt.divisibility", 16]]
@@ -415,7 +412,7 @@ def compile_w8a8_gemv(
     compile_opts = gluon_w8a8_launch_opts(
         schedule.num_warps,
         schedule.maxnreg if (is_splitk or not has_bias) else None,
-        launch_pdl=pdl_enabled,
+        launch_pdl=use_pdl,
     )
     return compile_fn(
         GluonASTSource(
@@ -751,13 +748,10 @@ def compile_w8a8_multi_gemv(
     block_size: int,
     input_dtype: torch.dtype,
     bias_dtype: torch.dtype | None = None,
-    use_pdl: bool | None = None,
     compile_fn: TritonCompileFn = default_triton_compile,
 ) -> triton.compiler.CompiledKernel:
     """Compile the SM80+ multi-projection Gluon ``dp4a`` W8A8 GEMV kernel offline."""
-    pdl_enabled = (
-        AcceleratorTarget.from_compiler_target(target).supports_pdl if use_pdl is None else use_pdl
-    )
+    use_pdl = AcceleratorTarget.from_compiler_target(target).supports_pdl
     out_ty = TRITON_FLOAT_POINTER_TYPES[input_dtype]
     bias_ty = out_ty if bias_dtype is None else TRITON_FLOAT_POINTER_TYPES[bias_dtype]
     bias_mask = ((1 << num_projs) - 1) if bias_dtype is not None else 0
@@ -785,7 +779,7 @@ def compile_w8a8_multi_gemv(
         "num_warps_cfg": schedule.num_warps,
         "bias_mask": bias_mask,
         "warps_k": schedule.warps_k,
-        "pdl_wait": pdl_enabled,
+        "pdl_wait": use_pdl,
     }
     attrs = {
         (trellis_dp4a_w8a8_multi_gemv_kernel.arg_names.index(name),): [["tt.divisibility", 16]]
@@ -795,7 +789,7 @@ def compile_w8a8_multi_gemv(
     compile_opts = gluon_w8a8_launch_opts(
         schedule.num_warps,
         _multi_gemv_maxnreg(schedule, block_size, bias_mask),
-        launch_pdl=pdl_enabled,
+        launch_pdl=use_pdl,
     )
     return compile_fn(
         GluonASTSource(

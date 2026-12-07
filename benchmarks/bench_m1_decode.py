@@ -13,7 +13,6 @@ from triton import knobs as triton_knobs
 
 from piper_kernels.ops import (
     MoERouterScoring,
-    hc_prepare,
     linear_prepared,
     linear_projections,
     moe_ffn,
@@ -884,94 +883,11 @@ def _bench_linear_trellis(
         del w_pool, fns
 
 
-@dataclass(frozen=True, slots=True)
-class _HcPrepareCase:
-    label: str
-    num_streams: int
-    hidden_dim: int
-    rank: int
-    has_inj: bool = True
-
-
-_HC_PREPARE_CASES: tuple[_HcPrepareCase, ...] = (
-    _HcPrepareCase("Qwen4 G=4 H=2048 R=256 +inj", 4, 2048, 256),
-    _HcPrepareCase("Wide  G=4 H=4096 R=256 +inj", 4, 4096, 256),
-)
-
-
-def _bench_hc_prepare(
-    device: torch.device,
-    *,
-    cudagraph: bool,
-    cold: bool,
-    cache_mult: float,
-    iters: int,
-) -> None:
-    llc_bytes = _last_level_cache_bytes(device)
-    target_pool_bytes = int(llc_bytes * cache_mult) if cold else 0
-    mode = f"{'cudagraph' if cudagraph else 'eager'}, {'cold' if cold else 'warm'}"
-    print(
-        f"\n=== hc_prepare M=1 ({mode}, LLC={llc_bytes // _MIB} MiB, "
-        f"target_pool={target_pool_bytes // _MIB} MiB, {torch.cuda.get_device_name(device)}) ==="
-    )
-    print(
-        f"{'Workload':44s} {'Pool':>4s} {'Bytes/call':>10s} "
-        f"{'us':>8s} {'GB/s':>8s}  {'Launched kernels'}"
-    )
-    for case in _HC_PREPARE_CASES:
-        flat_dim = case.num_streams * case.hidden_dim
-        inj_rows = case.num_streams if case.has_inj else 0
-        total_bytes = ((case.rank + inj_rows) * flat_dim + flat_dim * case.rank) * 2
-        pool_size = max(2, (target_pool_bytes + total_bytes - 1) // total_bytes) if cold else 16
-        alloc_count = pool_size if cold else 1
-        x = (
-            torch.randn((1, case.num_streams, case.hidden_dim), device=device, dtype=torch.bfloat16)
-            * 0.2
-        )
-        pool = [
-            (
-                torch.randn((case.rank, flat_dim), device=device, dtype=torch.bfloat16) * 0.02,
-                torch.randn((flat_dim, case.rank), device=device, dtype=torch.bfloat16) * 0.02,
-                torch.randn((case.num_streams, flat_dim), device=device, dtype=torch.bfloat16)
-                * 0.02
-                if case.has_inj
-                else None,
-            )
-            for _ in range(alloc_count)
-        ]
-        fns: list[Callable[[], object]] = [
-            (lambda x_=x, p=pool[s if cold else 0]: hc_prepare(x_, p[0], p[1], inject_weight=p[2]))
-            for s in range(pool_size)
-        ]
-        with torch.inference_mode():
-            fns[0]()
-            torch.cuda.synchronize()
-            with _capture_triton_launches() as launched:
-                fns[0]()
-                torch.cuda.synchronize()
-            _stabilize_gpu_clocks(device)
-            us = _bench_pool_us(fns, warmup=4, iters=iters, cudagraph=cudagraph)
-        bw_gbs = total_bytes / (us * 1e-6) / 1e9
-        kernel_summary = f"{len(launched)}x [{', '.join(launched)}]"
-        print(
-            f"{case.label:44s} {pool_size:4d} {total_bytes / _MIB:8.2f}MB "
-            f"{us:8.2f} {bw_gbs:8.1f}  {kernel_summary}"
-        )
-        del pool, fns
-
-
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--op",
-        choices=(
-            "all",
-            "moe_router",
-            "moe_trellis",
-            "prepare_input",
-            "linear_trellis",
-            "hc_prepare",
-        ),
+        choices=("all", "moe_router", "moe_trellis", "prepare_input", "linear_trellis"),
         default="all",
         help="operator subset to benchmark",
     )
@@ -1017,14 +933,6 @@ def main(argv: list[str] | None = None) -> int:
         )
     if args.op in ("all", "linear_trellis"):
         _bench_linear_trellis(
-            device,
-            cudagraph=args.cudagraph,
-            cold=not args.warm,
-            cache_mult=args.cache_mult,
-            iters=args.iters,
-        )
-    if args.op in ("all", "hc_prepare"):
-        _bench_hc_prepare(
             device,
             cudagraph=args.cudagraph,
             cold=not args.warm,

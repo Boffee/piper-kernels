@@ -188,8 +188,6 @@ def _compile_int8_activate_quant(
     num_pairs: int,
     use_compact_map: bool,
     pre_activated: bool = False,
-    pdl_wait: bool = False,
-    pdl_launch_dependents: bool = False,
 ) -> dict[str, triton.compiler.CompiledKernel]:
     eff_slot_map = False if use_compact_map else cfg.has_slot_map
     act_cfg = _int8_triton.resolve_int8_activate_config(
@@ -199,9 +197,6 @@ def _compile_int8_activate_quant(
         group_size=cfg.group_size,
         use_compact_map=use_compact_map,
     )
-    use_pdl_wait = pdl_wait and (not act_cfg.split_i)
-    use_pdl_launch = pdl_launch_dependents and (not act_cfg.split_i)
-    pdl_opts: dict[str, object] = {"launch_pdl": True} if use_pdl_wait else {}
     compiled: dict[str, triton.compiler.CompiledKernel] = {
         key: _compile_kernel(
             cfg,
@@ -214,8 +209,7 @@ def _compile_int8_activate_quant(
                 "has_slot_map": eff_slot_map,
                 "use_compact_map": use_compact_map,
                 "use_warp32": act_cfg.use_warp32,
-                "pdl_wait": use_pdl_wait,
-                "pdl_launch_dependents": use_pdl_launch,
+                "use_pdl": act_cfg.use_pdl,
             },
             overrides={
                 "mid_ptr": "*fp32" if pre_activated else cfg.out_ty,
@@ -225,7 +219,7 @@ def _compile_int8_activate_quant(
                 "rot_out_ptr": _opt_ptr(act_cfg.split_i, "*fp32"),
                 "partial_amax_ptr": _opt_ptr(act_cfg.split_i, "*fp32"),
             },
-            options={"num_warps": act_cfg.num_warps, **act_cfg.fence_opts, **pdl_opts},
+            options={"num_warps": act_cfg.num_warps, **act_cfg.fence_opts},
             align_ptrs=True,
         )
     }
@@ -717,12 +711,6 @@ def _compile_trellis_w8a8_decode(
             num_pairs=num_pairs,
             use_compact_map=False,
             pre_activated=decode_plan.use_fused_up_swiglu and (not cfg.is_splitk),
-            pdl_wait=(
-                cfg.accel.supports_pdl and decode_plan.use_fused_up_swiglu and (not cfg.is_splitk)
-            ),
-            pdl_launch_dependents=(
-                cfg.accel.supports_pdl and decode_plan.use_fused_down and (not cfg.is_splitk)
-            ),
         )
     )
     compiled["weighted_reduce"] = _compile_reduce(cfg, weighted=True, is_int8=True)

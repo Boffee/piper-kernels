@@ -72,8 +72,7 @@ def int8_moe_activate_quant_kernel(
     is_clamped: tl.constexpr = False,
     has_affine: tl.constexpr = False,
     use_warp32: tl.constexpr = False,
-    pdl_wait: tl.constexpr = False,
-    pdl_launch_dependents: tl.constexpr = False,
+    use_pdl: tl.constexpr = False,
 ):
     """Apply MoE activation (with optional bounds), ConvRot Hadamard rotation, and INT8 quant."""
     pair = tl.program_id(0).to(tl.int64)
@@ -105,8 +104,8 @@ def int8_moe_activate_quant_kernel(
                 )
         return
 
-    gdc_wait(pdl_wait)
-    gdc_launch_dependents(pdl_launch_dependents)
+    gdc_wait(use_pdl)
+    gdc_launch_dependents(use_pdl, 32)
 
     reciprocal_scale: tl.constexpr = accelerator_backend == "hip"
     aligned_inter = (
@@ -281,6 +280,7 @@ class Int8ActivateConfig:
     grid_x: int | torch.SymInt
     split_i: bool
     use_warp32: bool
+    use_pdl: bool
     fence_opts: dict[str, object]
 
 
@@ -306,6 +306,7 @@ def resolve_int8_activate_config(
         if target.is_amd_hip and group_size > 0
         else (False, num_warps, num_pairs, {})
     )
+    use_pdl = target.supports_pdl and (not use_compact_map) and (not split_i)
     fence_opts = (
         warp32_opts
         if warp32_opts
@@ -313,6 +314,8 @@ def resolve_int8_activate_config(
             target.is_hip_architecture(*GFX120X_ARCHITECTURES)
         )
     )
+    if use_pdl:
+        fence_opts = {**fence_opts, "launch_pdl": True}
     return Int8ActivateConfig(
         single_tile=single_tile,
         block_k=block_k,
@@ -320,6 +323,7 @@ def resolve_int8_activate_config(
         grid_x=grid_x,
         split_i=split_i,
         use_warp32=use_warp32,
+        use_pdl=use_pdl,
         fence_opts=fence_opts,
     )
 
@@ -339,8 +343,6 @@ def launch_int8_activate_quant(
     has_slot_map: bool,
     use_compact_map: bool,
     target: AcceleratorTarget,
-    pdl_wait: bool = False,
-    pdl_launch_dependents: bool = False,
 ) -> None:
     num_pairs = mid.shape[0]
     if num_pairs == 0:
@@ -409,7 +411,6 @@ def launch_int8_activate_quant(
             )
             return
 
-        pdl_opts: dict[str, object] = {"launch_pdl": True} if pdl_wait else {}
         int8_moe_activate_quant_kernel[(cfg.grid_x,)](
             mid,
             routing_ids,
@@ -439,11 +440,9 @@ def launch_int8_activate_quant(
             is_clamped=activation.is_clamped,
             has_affine=activation.has_affine,
             use_warp32=cfg.use_warp32,
-            pdl_wait=pdl_wait,
-            pdl_launch_dependents=pdl_launch_dependents,
+            use_pdl=cfg.use_pdl,
             num_warps=cfg.num_warps,
             **cfg.fence_opts,
-            **pdl_opts,
         )
 
 

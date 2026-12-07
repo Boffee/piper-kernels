@@ -14,7 +14,6 @@ import triton
 import triton.language as tl
 
 from piper_kernels._rms_norm.triton import _collapse_2d_row_stride
-from piper_kernels._triton.primitives import gdc_wait
 from piper_kernels._triton.runtime import device_context, device_sm_count
 from piper_kernels._triton.targets import AcceleratorTarget
 
@@ -106,30 +105,6 @@ def _reduce_m1_low_chunk(
 
 
 @triton.jit
-def _write_m1_inject(
-    partials_ptr,
-    inj_bias_ptr,
-    inj_out_ptr,
-    rank,
-    n_down,
-    num_streams: tl.constexpr,
-    block_g: tl.constexpr,
-    has_inj_bias: tl.constexpr,
-    split_k: tl.constexpr,
-):
-    """Reduce Split-K injection partials and write ``inject_out`` on CTA 0."""
-    g_offs = tl.arange(0, block_g)
-    g_mask = g_offs < num_streams
-    g_i64 = g_offs.to(tl.int64)
-    inj_acc = tl.zeros((block_g,), dtype=tl.float32)
-    for sk in tl.static_range(0, split_k):
-        inj_acc += tl.load(partials_ptr + sk * n_down + rank + g_i64, mask=g_mask, other=0.0)
-    if has_inj_bias:
-        inj_acc += tl.load(inj_bias_ptr + g_i64, mask=g_mask, other=0.0).to(tl.float32)
-    tl.store(inj_out_ptr + g_i64, inj_acc.to(inj_out_ptr.dtype.element_ty), mask=g_mask)
-
-
-@triton.jit
 def hc_up_mix_m1_kernel(
     partials_ptr,
     w_up_ptr,
@@ -154,7 +129,6 @@ def hc_up_mix_m1_kernel(
     r_fits: tl.constexpr,
     block_h: tl.constexpr,
     block_r: tl.constexpr,
-    pdl_wait: tl.constexpr = False,
 ):
     """Single-token fused partial reduction + activation + ``up_proj`` + ``hc_gate_mix``."""
     pid_h = tl.program_id(0)
@@ -164,38 +138,26 @@ def hc_up_mix_m1_kernel(
     h_dim_i64 = tl.cast(hidden_dim, tl.int64)
     sw_up_i64 = tl.cast(sw_up_row, tl.int64)
 
-    offs_r = tl.arange(0, block_r)
-    r_mask = offs_r < rank
-    r_i64 = offs_r.to(tl.int64)
-    if pdl_wait and r_fits:
-        # Prefetch stream-0 read-only weights and input before waiting on hc_down partials.
-        w_tile0 = tl.load(
-            w_up_ptr + h_i64[:, None] * sw_up_i64 + r_i64[None, :],
-            mask=h_mask[:, None] & r_mask[None, :],
-            other=0.0,
-            eviction_policy="evict_first",
-        ).to(tl.float32)
-        xv0 = tl.load(x_ptr + h_i64, mask=h_mask, other=0.0).to(tl.float32)
-    else:
-        w_tile0 = tl.zeros((block_h, block_r), dtype=tl.float32)
-        xv0 = tl.zeros((block_h,), dtype=tl.float32)
-    gdc_wait(pdl_wait)
-
     if has_inj and pid_h == 0:
-        _write_m1_inject(
-            partials_ptr,
-            inj_bias_ptr,
-            inj_out_ptr,
-            rank,
-            n_down,
-            num_streams=num_streams,
-            block_g=block_g,
-            has_inj_bias=has_inj_bias,
-            split_k=split_k,
-        )
+        g_offs = tl.arange(0, block_g)
+        g_mask = g_offs < num_streams
+        g_i64 = g_offs.to(tl.int64)
+        inj_acc = tl.zeros((block_g,), dtype=tl.float32)
+        for sk in tl.static_range(0, split_k):
+            inj_acc += tl.load(
+                partials_ptr + sk * n_down + rank + g_i64,
+                mask=g_mask,
+                other=0.0,
+            )
+        if has_inj_bias:
+            inj_acc += tl.load(inj_bias_ptr + g_i64, mask=g_mask, other=0.0).to(tl.float32)
+        tl.store(inj_out_ptr + g_i64, inj_acc.to(inj_out_ptr.dtype.element_ty), mask=g_mask)
 
     mix_acc = tl.zeros((block_h,), dtype=tl.float32)
     if r_fits:
+        offs_r = tl.arange(0, block_r)
+        r_mask = offs_r < rank
+        r_i64 = offs_r.to(tl.int64)
         h_low = _reduce_m1_low_chunk(
             partials_ptr,
             down_bias_ptr,
@@ -209,20 +171,16 @@ def hc_up_mix_m1_kernel(
         )
         for g in tl.static_range(0, num_streams):
             row_ids = g * h_dim_i64 + h_i64
-            if pdl_wait and g == 0:
-                w_tile = w_tile0
-                xv = xv0
-            else:
-                w_tile = tl.load(
-                    w_up_ptr + row_ids[:, None] * sw_up_i64 + r_i64[None, :],
-                    mask=h_mask[:, None] & r_mask[None, :],
-                    other=0.0,
-                    eviction_policy="evict_first",
-                ).to(tl.float32)
-                xv = tl.load(x_ptr + row_ids, mask=h_mask, other=0.0).to(tl.float32)
+            w_tile = tl.load(
+                w_up_ptr + row_ids[:, None] * sw_up_i64 + r_i64[None, :],
+                mask=h_mask[:, None] & r_mask[None, :],
+                other=0.0,
+                eviction_policy="evict_first",
+            ).to(tl.float32)
             gate = tl.sum(w_tile * h_low[None, :], axis=1)
             if has_up_bias:
                 gate += tl.load(up_bias_ptr + row_ids, mask=h_mask, other=0.0).to(tl.float32)
+            xv = tl.load(x_ptr + row_ids, mask=h_mask, other=0.0).to(tl.float32)
             mix_acc += tl.sigmoid(gate) * xv
     else:
         for g in tl.static_range(0, num_streams):
@@ -865,9 +823,6 @@ def hc_prepare_triton(
                 num_warps=sched_m1.down_num_warps,
                 num_stages=sched_m1.down_num_stages,
             )
-            r_fits = rank <= sched_m1.up_block_r
-            use_pdl = target.supports_pdl and r_fits
-            up_pdl_opts: dict[str, object] = {"launch_pdl": True} if use_pdl else {}
             hc_up_mix_m1_kernel[grid_up](
                 partials,
                 up_weight,
@@ -889,13 +844,11 @@ def hc_prepare_triton(
                 has_inj=has_inj,
                 has_inj_bias=inject_bias is not None,
                 split_k=sched_m1.split_k,
-                r_fits=r_fits,
+                r_fits=rank <= sched_m1.up_block_r,
                 block_h=sched_m1.up_block_h,
                 block_r=sched_m1.up_block_r,
-                pdl_wait=use_pdl,
                 num_warps=sched_m1.up_num_warps,
                 num_stages=sched_m1.up_num_stages,
-                **up_pdl_opts,
             )
         return (branch_in, inject_out) if has_inj else branch_in
 

@@ -450,7 +450,6 @@ def _run_w8a8_chunk(
 
     act_q = torch.empty((routing.num_pairs, ctx.intermediate_size), device=device, dtype=torch.int8)
     act_s = torch.empty((routing.num_pairs,), device=device, dtype=torch.float32)
-    use_trellis_pdl = ctx.target.supports_pdl and w.gate_up_block_scales is not None
     _int8_triton.launch_int8_activate_quant(
         mid,
         routing.topk_ids_flat,
@@ -465,8 +464,6 @@ def _run_w8a8_chunk(
         has_slot_map=routing.has_slot_map,
         use_compact_map=False,
         target=ctx.target,
-        pdl_wait=use_trellis_pdl and split_k_up == 1 and launch_fused_up is not None,
-        pdl_launch_dependents=use_trellis_pdl and launch_fused_down is not None,
     )
     del mid
     if launch_fused_down is not None:

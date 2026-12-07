@@ -25,8 +25,8 @@ from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.weights.trellis._nvidia import gluon_w8a8_launch_opts
 from piper_kernels.weights.trellis._nvidia.gemv_w8a8 import dp4a_w8a8_gemv_accumulate
 from piper_kernels.weights.trellis._nvidia.isa import (
-    gl_gdc_launch_dependents,
     gluon_decode_row_bounds,
+    gluon_gdc_launch_dependents,
 )
 
 from .. import _schedule
@@ -564,8 +564,7 @@ def trellis_moe_dp4a_w8a8_up_swiglu_kernel(
     )
     out_col = pid_n * num_warps_cfg + gl.arange(0, num_warps_cfg, layout=out_layout)
     out_off = pid_tile.to(gl.int64) * inter_size.to(gl.int64) + out_col.to(gl.int64)
-    if pdl_launch_dependents:
-        gl_gdc_launch_dependents()
+    gluon_gdc_launch_dependents(pdl_launch_dependents)
     gl.store(
         output_ptr + out_off,
         gl.convert_layout(act, out_layout).to(output_ptr.dtype.element_ty),
@@ -1128,18 +1127,14 @@ def compile_moe_w8a8_up_swiglu(
     has_slot_map: bool,
     activation: ActivationSpec,
     has_slot_stride: bool = False,
-    pdl_wait: bool | None = None,
-    pdl_launch_dependents: bool | None = None,
     compile_fn: TritonCompileFn = default_triton_compile,
 ) -> triton.compiler.CompiledKernel:
     """Compile the SM80+ fused M=1 Gluon ``dp4a`` W8A8 Trellis ``up_proj`` + SwiGLU kernel."""
-    supports_pdl = AcceleratorTarget.from_compiler_target(target).supports_pdl
-    wait_pdl = supports_pdl if pdl_wait is None else pdl_wait
-    launch_dep = supports_pdl if pdl_launch_dependents is None else pdl_launch_dependents
+    use_pdl = AcceleratorTarget.from_compiler_target(target).supports_pdl
     compile_opts: dict[str, object] = (
         {"maxnreg": schedule.fused_up_maxnreg} if schedule.fused_up_maxnreg is not None else {}
     )
-    if wait_pdl:
+    if use_pdl:
         compile_opts["launch_pdl"] = True
     return compile_gluon_kernel(
         trellis_moe_dp4a_w8a8_up_swiglu_kernel,
@@ -1152,8 +1147,8 @@ def compile_moe_w8a8_up_swiglu(
             "is_clamped": activation.is_clamped,
             "has_affine": activation.has_affine,
             "logical_dtype_kind": LOGICAL_DTYPE_KINDS[logical_dtype],
-            "pdl_wait": wait_pdl,
-            "pdl_launch_dependents": launch_dep,
+            "pdl_wait": use_pdl,
+            "pdl_launch_dependents": use_pdl,
         },
         overrides={
             "topk_ids_ptr": "*i64",
@@ -1175,20 +1170,15 @@ def compile_moe_w8a8_down_fused(
     has_slot_map: bool,
     accumulate: bool,
     has_slot_stride: bool = False,
-    pdl_wait: bool | None = None,
     compile_fn: TritonCompileFn = default_triton_compile,
 ) -> triton.compiler.CompiledKernel:
     """Compile the SM80+ fused M=1 parallel-expert Gluon ``dp4a`` W8A8 Trellis ``down_proj``."""
-    wait_pdl = (
-        AcceleratorTarget.from_compiler_target(target).supports_pdl
-        if pdl_wait is None
-        else pdl_wait
-    )
+    use_pdl = AcceleratorTarget.from_compiler_target(target).supports_pdl
     out_ty = TRITON_FLOAT_POINTER_TYPES[logical_dtype]
     compile_opts: dict[str, object] = (
         {"maxnreg": schedule.fused_down_maxnreg} if schedule.fused_down_maxnreg is not None else {}
     )
-    if wait_pdl:
+    if use_pdl:
         compile_opts["launch_pdl"] = True
     return compile_gluon_kernel(
         trellis_moe_dp4a_w8a8_down_fused_kernel,
@@ -1200,7 +1190,7 @@ def compile_moe_w8a8_down_fused(
             "has_slot_stride": has_slot_stride,
             "has_full": schedule.fused_down_has_full,
             "tail_mode": schedule.fused_down_tail_mode,
-            "pdl_wait": wait_pdl,
+            "pdl_wait": use_pdl,
         },
         overrides={
             "topk_ids_ptr": "*i64",
