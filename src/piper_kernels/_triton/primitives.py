@@ -15,6 +15,7 @@ from triton.compiler import ASTSource
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 from triton.experimental.gluon.language import _core as gl_core
+from triton.language.extra import libdevice
 
 type TritonCompileFn = Callable[
     [ASTSource, GPUTarget, dict[str, object]],
@@ -79,6 +80,32 @@ def gdc_launch_dependents(enabled: tl.constexpr, max_grid_x: tl.constexpr = 0):
             tl.extra.cuda.gdc_launch_dependents()
 
 
+@triton.jit
+def int8_scale_from_max(absolute_max, reciprocal_scale: tl.constexpr = False):
+    """Construct an unclamped INT8 scale with the backend's scalar-division lowering.
+
+    HIP PyTorch divides by a scalar using a rounded FP32 reciprocal. Request
+    that explicitly on HIP; retain the established CUDA expression by default.
+    """
+    if reciprocal_scale:
+        return absolute_max * (1.0 / 127.0)
+    return absolute_max / 127.0
+
+
+@triton.jit
+def normalize_for_int8(values, scale):
+    """Normalize in FP32 without rounding the scale or quotient."""
+    return values.to(tl.float32) / scale
+
+
+@triton.jit
+def round_to_int8(scaled, accelerator_backend: tl.constexpr):
+    """Saturate and round once to nearest-even INT8 using the target's conversion."""
+    if accelerator_backend == "cuda":
+        return libdevice.float2int_rn(tl.clamp(scaled, -128.0, 127.0)).to(tl.int8)
+    return tl.clamp(libdevice.rint(scaled), -128.0, 127.0).to(tl.int8)
+
+
 @gl_core.builtin
 def _gl_gdc_wait(_semantic=None):
     assert _semantic is not None
@@ -113,6 +140,9 @@ __all__ = [
     "gdc_wait",
     "gluon_gdc_launch_dependents",
     "gluon_gdc_wait",
+    "int8_scale_from_max",
+    "normalize_for_int8",
+    "round_to_int8",
     "splitk_tile_bounds",
     "swizzle_grouped_pid",
 ]

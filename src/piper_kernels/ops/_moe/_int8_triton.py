@@ -17,13 +17,14 @@ from piper_kernels._triton import amd_compiler_workarounds
 from piper_kernels._triton.primitives import (
     gdc_launch_dependents,
     gdc_wait,
+    int8_scale_from_max,
     swizzle_grouped_pid,
 )
 from piper_kernels._triton.runtime import device_context
 from piper_kernels._triton.targets import GFX120X_ARCHITECTURES, AcceleratorTarget
 from piper_kernels.ops._linear.convrot.int8.triton import _accumulate_int8_tile
 from piper_kernels.weights._convrot import triton as convrot_backend
-from piper_kernels.weights._convrot.int8.triton import _quantize_int8, int8_scale_from_max
+from piper_kernels.weights._convrot.int8.triton import _quantize_int8
 
 from . import _schedule
 from ._routing_triton import (

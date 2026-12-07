@@ -305,6 +305,18 @@ Pool and operator contract:
     against `q_pos = query_offset + q` with `is_causal`, `window_left`, and `window_right`),
     letting chunked sparse prefill freeze full pages first and attend exact partial
     open-group (`0..3`-token) tail blocks without extra tail work.
+- **Post-sink output gate & fused `o_proj` input preparation:** Optional `attn_gate`
+  (strided 4-D `float16`/`bfloat16`/`float32` `[batch, seq_q, q_heads, 1]` per-head scalar
+  or `[batch, seq_q, q_heads, head_dim]` elementwise, matching `projected_attention`)
+  multiplies each head output by `sigmoid(attn_gate)` in FP32 after sinks directly inside
+  the Split-KV reduction kernel. Passing `prepare_for=o_proj.weight` (a 2-D
+  `ConvRotInt8Tensor`, `ConvRotTrellisTensor`, or dense floating-point `[out_features,
+  q_heads * head_dim]` weight matching `query.dtype` and `query.device`) fuses ConvRot INT8
+  rotation and quantization (`group_size` in `{16, 64, 256}`, dynamic or static
+  `act_per_tensor_scale`, with zero-LDS 1-CTA/token warp32 fusion for `q_heads * head_dim
+  <= 4096` and SM12x PDL) into the same epilogue and returns a
+  [`PreparedInput`](weights.md#shared-input-preparation-and-sibling-projections) ready for
+  `linear_prepared` (or `(prepared, lse)` when `return_lse=True`).
 - **Learned attention sinks & LSE merging:** Optional 1-D `sinks` (`[q_heads]`,
   `float16`/`bfloat16`/`float32`, strided) adds `exp(sinks[h])` to each query head's
   softmax denominator with zero value contribution (yielding `0.0` output and

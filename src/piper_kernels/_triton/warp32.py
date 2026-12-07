@@ -1,17 +1,13 @@
-"""Shared 32-lane warp ConvRot H4 transform across NVIDIA SM80+ and AMD RDNA4.
+"""Shared Layer 0 32-lane warp shuffle and ConvRot H4 primitives (NVIDIA SM80+ & AMD RDNA4).
 
-Each 32-lane warp/wave owns 256 contiguous floats (8 floats/lane), performing
-all ConvRot H4 stages for ``group_size`` in ``(16, 64, 256)`` purely in
-registers with zero rotation shared memory/LDS and zero cross-warp barriers.
+Each 32-lane warp/wave owns 256 floats (8 floats/lane), performing all ConvRot H4
+stages for ``group_size`` in ``(16, 64, 256)`` purely in registers with zero rotation
+shared memory/LDS and zero cross-warp barriers.
 
 Exploiting H4's pair-sum/difference structure
-``(y0, y1) = (p + s, p - s)``, ``(y2, y3) = (r + q, r - q)`` collapses:
-- stride=1 into pure in-register quartets (0 shuffles),
-- stride=4 into 1 shuffle round (4 shuffles, zero predication),
-- stride=16 and stride=64 into 2 shuffle rounds each (16 shuffles per stage),
-
-for 36 shuffles across 5 sequential rounds total, bit-exact in IEEE-754 FP32
-with :func:`piper_kernels.weights._convrot.triton.rotate_hadamard_stage`.
+``(y0, y1) = (p + s, p - s)``, ``(y2, y3) = (r + q, r - q)`` collapses every 256-wide
+transform (both contiguous 8-per-lane and coalesced strided layouts for ``head_dim`` in
+``(128, 256)``) to 36 shuffles across 5 sequential rounds, bit-exact in IEEE-754 FP32.
 
 Callers must launch with ``num_warps == block_size // 256`` (guaranteed by
 :func:`warp32_launch_config`) so ``tl.arange(0, block_size // 8)`` maps 1:1
@@ -28,11 +24,10 @@ import torch
 import triton
 import triton.language as tl
 
-from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_options
-from piper_kernels._triton.targets import GFX120X_ARCHITECTURES, AcceleratorTarget
-
-from ._amd.triton import bperm_bfly4_f32, rdna4_wave32_grid_x
-from ._nvidia.triton import shfl_bfly4_f32
+from ._amd.warp32 import bperm_bfly4_f32, rdna4_wave32_grid_x
+from ._nvidia.warp32 import shfl_bfly4_f32
+from .amd_compiler_workarounds import lds_only_fence_options
+from .targets import GFX120X_ARCHITECTURES, AcceleratorTarget
 
 _WARP32_GROUP_SIZES = (16, 64, 256)
 _WARP32_BLOCK_ELEMS = 256
@@ -40,7 +35,7 @@ _MAX_WARP32_BLOCK_ELEMS = 4096
 
 
 @triton.jit
-def _warp_bfly4_f32(
+def warp_bfly4_f32(
     v0,
     v1,
     v2,
@@ -49,6 +44,7 @@ def _warp_bfly4_f32(
     xor_mask: tl.constexpr,
     accelerator_backend: tl.constexpr,
 ):
+    """Butterfly-shuffle 4 FP32 registers across ``lane ^ xor_mask`` in a 32-lane warp/wave."""
     if accelerator_backend == "hip":
         return bperm_bfly4_f32(v0, v1, v2, v3, lane, xor_mask)
     return shfl_bfly4_f32(v0, v1, v2, v3, xor_mask)
@@ -66,6 +62,31 @@ def _h4_quartet(a, b, c, d, normalize: tl.constexpr = False):
     r = c + d
     s = c - d
     return p + s, p - s, q + r, r - q
+
+
+@triton.jit
+def _h4_pair_bfly4(
+    a0,
+    a1,
+    a2,
+    a3,
+    b0,
+    b1,
+    b2,
+    b3,
+    lane,
+    xor_mask: tl.constexpr,
+    normalize: tl.constexpr,
+    accelerator_backend: tl.constexpr,
+):
+    """Apply one unpredicated 1-round H4 butterfly across ``lane ^ xor_mask`` (4 shuffles)."""
+    if normalize:
+        a0, a1, a2, a3 = a0 * 0.5, a1 * 0.5, a2 * 0.5, a3 * 0.5
+        b0, b1, b2, b3 = b0 * 0.5, b1 * 0.5, b2 * 0.5, b3 * 0.5
+    u0, u1, u2, u3 = a0 + b0, a1 + b1, a2 + b2, a3 + b3
+    d0, d1, d2, d3 = a0 - b0, a1 - b1, a2 - b2, a3 - b3
+    s0, s1, s2, s3 = warp_bfly4_f32(d0, d1, d2, d3, lane, xor_mask, accelerator_backend)
+    return u0 + s0, u1 + s1, u2 + s2, u3 + s3, u0 - s0, u1 - s1, u2 - s2, u3 - s3
 
 
 @triton.jit
@@ -87,13 +108,13 @@ def _h4_lane_stage4(
         x1 = x1 * 0.5
         x2 = x2 * 0.5
         x3 = x3 * 0.5
-    p0, p1, p2, p3 = _warp_bfly4_f32(x0, x1, x2, x3, lane, b0, accelerator_backend)
+    p0, p1, p2, p3 = warp_bfly4_f32(x0, x1, x2, x3, lane, b0, accelerator_backend)
     u0, u1, u2, u3 = x0 + p0, x1 + p1, x2 + p2, x3 + p3
     d0 = tl.where(t0, p0 - x0, x0 - p0)
     d1 = tl.where(t0, p1 - x1, x1 - p1)
     d2 = tl.where(t0, p2 - x2, x2 - p2)
     d3 = tl.where(t0, p3 - x3, x3 - p3)
-    q0, q1, q2, q3 = _warp_bfly4_f32(d0, d1, d2, d3, lane, b1, accelerator_backend)
+    q0, q1, q2, q3 = warp_bfly4_f32(d0, d1, d2, d3, lane, b1, accelerator_backend)
     return (
         tl.where(t0, u0 - q0, u0 + q0),
         tl.where(t0, u1 - q1, u1 + q1),
@@ -110,7 +131,7 @@ def rotate_hadamard_warp32(
     normalize: tl.constexpr = False,
     accelerator_backend: tl.constexpr = "",
 ):
-    """Apply grouped ConvRot H4 in-register across 32-lane warps/waves (8 floats/lane).
+    """Apply grouped ConvRot H4 in-register across 32-lane warps/waves (8 contiguous floats/lane).
 
     Precondition: launched with ``num_warps == block_size // 256`` on NVIDIA
     SM80+ (``"cuda"``) or AMD RDNA4 wave32 (``"hip"``).
@@ -144,14 +165,9 @@ def rotate_hadamard_warp32(
     v4, v5, v6, v7 = _h4_quartet(v4, v5, v6, v7, normalize)
 
     # Stage 1 (stride=4): 1 round, 4 shuffles across lane ^ 1, zero predication.
-    if normalize:
-        v0, v1, v2, v3 = v0 * 0.5, v1 * 0.5, v2 * 0.5, v3 * 0.5
-        v4, v5, v6, v7 = v4 * 0.5, v5 * 0.5, v6 * 0.5, v7 * 0.5
-    u0, u1, u2, u3 = v0 + v4, v1 + v5, v2 + v6, v3 + v7
-    d0, d1, d2, d3 = v0 - v4, v1 - v5, v2 - v6, v3 - v7
-    s0, s1, s2, s3 = _warp_bfly4_f32(d0, d1, d2, d3, lane, 1, accelerator_backend)
-    v0, v1, v2, v3 = u0 + s0, u1 + s1, u2 + s2, u3 + s3
-    v4, v5, v6, v7 = u0 - s0, u1 - s1, u2 - s2, u3 - s3
+    v0, v1, v2, v3, v4, v5, v6, v7 = _h4_pair_bfly4(
+        v0, v1, v2, v3, v4, v5, v6, v7, lane, 1, normalize, accelerator_backend
+    )
 
     # Stage 2 (stride=16): 2 rounds across lane ^ 2 and lane ^ 4.
     if group_size >= 64:
@@ -176,6 +192,81 @@ def rotate_hadamard_warp32(
     j_ev = tl.reshape(tl.join(tl.join(v0, v4), tl.join(v2, v6)), (n_threads, 4))
     j_od = tl.reshape(tl.join(tl.join(v1, v5), tl.join(v3, v7)), (n_threads, 4))
     return tl.reshape(tl.join(j_ev, j_od), (block_size,))
+
+
+@triton.jit
+def rotate_hadamard_warp32_strided(
+    v0,
+    v1,
+    v2,
+    v3,
+    v4,
+    v5,
+    v6,
+    v7,
+    lane,
+    head_dim: tl.constexpr,
+    group_size: tl.constexpr,
+    normalize: tl.constexpr = True,
+    accelerator_backend: tl.constexpr = "",
+):
+    """Apply ConvRot H4(16|64|256) in coalesced strided warp32 lane layout (0 B LDS).
+
+    Supports both:
+    - ``head_dim == 256`` (1 head/warp, stride 32): lane ``l`` holds ``x[l + 32 * k]``.
+    - ``head_dim == 128`` (2 heads/warp, stride 16): lane ``l`` holds
+      ``x[(l >> 4) * 128 + (l & 15) + 16 * k]``.
+
+    Both layouts use 36 shuffles across 5 rounds total, bit-exact with
+    :func:`rotate_hadamard_warp32`.
+    """
+    tl.static_assert(
+        accelerator_backend == "cuda" or accelerator_backend == "hip",  # noqa: PLR1714
+        "rotate_hadamard_warp32_strided requires accelerator_backend 'cuda' or 'hip'",
+    )
+    tl.static_assert(
+        head_dim == 128 or head_dim == 256,  # noqa: PLR1714
+        "rotate_hadamard_warp32_strided requires head_dim in (128, 256)",
+    )
+    tl.static_assert(
+        group_size == 16 or group_size == 64 or group_size == 256,  # noqa: PLR1714
+        "rotate_hadamard_warp32_strided requires group_size in (16, 64, 256)",
+    )
+
+    # Stage 0 (stride=1): lane ^ 1, lane ^ 2 (2 rounds, 16 shuffles).
+    t0 = (lane & 1) != 0
+    v0, v1, v2, v3 = _h4_lane_stage4(v0, v1, v2, v3, lane, t0, 1, 2, normalize, accelerator_backend)
+    v4, v5, v6, v7 = _h4_lane_stage4(v4, v5, v6, v7, lane, t0, 1, 2, normalize, accelerator_backend)
+
+    # Stage 1 (stride=4): lane ^ 4, lane ^ 8 (2 rounds, 16 shuffles).
+    t1 = (lane & 4) != 0
+    v0, v1, v2, v3 = _h4_lane_stage4(v0, v1, v2, v3, lane, t1, 4, 8, normalize, accelerator_backend)
+    v4, v5, v6, v7 = _h4_lane_stage4(v4, v5, v6, v7, lane, t1, 4, 8, normalize, accelerator_backend)
+
+    if head_dim == 256:
+        # Stage 2 (stride=16): 1 round, 4 shuffles across lane ^ 16, zero predication.
+        if group_size >= 64:
+            v0, v2, v4, v6, v1, v3, v5, v7 = _h4_pair_bfly4(
+                v0, v2, v4, v6, v1, v3, v5, v7, lane, 16, normalize, accelerator_backend
+            )
+
+        # Stage 3 (stride=64): pure in-register H4 quartets (0 shuffles).
+        if group_size >= 256:
+            v0, v2, v4, v6 = _h4_quartet(v0, v2, v4, v6, normalize)
+            v1, v3, v5, v7 = _h4_quartet(v1, v3, v5, v7, normalize)
+    else:
+        # Stage 2 (stride=16): pure in-register H4 quartets (0 shuffles).
+        if group_size >= 64:
+            v0, v1, v2, v3 = _h4_quartet(v0, v1, v2, v3, normalize)
+            v4, v5, v6, v7 = _h4_quartet(v4, v5, v6, v7, normalize)
+
+        # Stage 3 (stride=64): 1 round, 4 shuffles across lane ^ 16, zero predication.
+        if group_size >= 256:
+            v0, v1, v2, v3, v4, v5, v6, v7 = _h4_pair_bfly4(
+                v0, v1, v2, v3, v4, v5, v6, v7, lane, 16, normalize, accelerator_backend
+            )
+
+    return v0, v1, v2, v3, v4, v5, v6, v7
 
 
 def supports_warp32_rotation(
@@ -232,7 +323,9 @@ def warp32_launch_config(
 
 __all__ = [
     "rotate_hadamard_warp32",
+    "rotate_hadamard_warp32_strided",
     "supports_warp32_rotation",
     "warp32_launch_config",
     "warp32_num_warps",
+    "warp_bfly4_f32",
 ]

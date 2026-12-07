@@ -226,6 +226,7 @@ def trellis_kv_attention_reference(  # noqa: PLR0912, PLR0913, PLR0915
     tail_value: torch.Tensor | None = None,
     tail_len: torch.Tensor | None = None,
     sinks: torch.Tensor | None = None,
+    attn_gate: torch.Tensor | None = None,
     scale: float | None = None,
     is_causal: bool = True,
     window_left: int | None = None,
@@ -501,6 +502,8 @@ def trellis_kv_attention_reference(  # noqa: PLR0912, PLR0913, PLR0915
             out[b, :, hq_start:hq_end] = o_grp.transpose(0, 1)
             lse[b, :, hq_start:hq_end] = lse_grp.transpose(0, 1)
 
+    if attn_gate is not None:
+        out = out * torch.sigmoid(attn_gate.to(torch.float32))
     return out.to(query.dtype), lse
 
 

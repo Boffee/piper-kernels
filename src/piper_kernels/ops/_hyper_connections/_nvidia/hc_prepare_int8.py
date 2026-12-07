@@ -20,7 +20,7 @@ import triton.language as tl
 
 from piper_kernels._triton.primitives import gdc_wait
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.weights._convrot._warp32_triton import rotate_hadamard_warp32
+from piper_kernels._triton.warp32 import rotate_hadamard_warp32
 from piper_kernels.weights._convrot.int8.tensor import ConvRotInt8Tensor
 
 _MAX_M1_RANK = 1024
