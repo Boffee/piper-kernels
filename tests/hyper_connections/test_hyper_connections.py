@@ -2540,3 +2540,94 @@ def test_hc_prepare_convrot_int8_autograd_rejected_and_empty_gpu(device: str) ->
     assert ie.shape == (0, num_streams)
     assert oe.device == xe.device
     assert ie.device == xe.device
+
+    # Differentiable quantized weight scales must also be rejected across all paths.
+    x_no_grad = torch.randn(1, num_streams, hidden_dim, device=device, dtype=torch.bfloat16)
+    wd_sgrad = ConvRotInt8Tensor.from_quantized(
+        wd.qdata, wd.scale.clone().requires_grad_(True), group_size=64, logical_dtype=torch.bfloat16
+    )
+    wu_sgrad = ConvRotInt8Tensor.from_quantized(
+        wu.qdata, wu.scale.clone().requires_grad_(True), group_size=16, logical_dtype=torch.bfloat16
+    )
+    wi_q = ConvRotInt8Tensor.from_hp(
+        torch.randn(num_streams, num_streams * hidden_dim, device=device, dtype=torch.bfloat16),
+        group_size=64,
+    )
+    wi_sgrad = ConvRotInt8Tensor.from_quantized(
+        wi_q.qdata,
+        wi_q.scale.clone().requires_grad_(True),
+        group_size=64,
+        logical_dtype=torch.bfloat16,
+    )
+    with pytest.raises(RuntimeError, match="autograd"):
+        hc_prepare(x_no_grad, wd_sgrad, wu)
+    with pytest.raises(RuntimeError, match="autograd"):
+        hc_prepare(x_no_grad, wd, wu_sgrad)
+    with pytest.raises(RuntimeError, match="autograd"):
+        hc_prepare(x_no_grad, wd, wu, inject_weight=wi_sgrad)
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+def test_hc_prepare_convrot_int8_edge_cases_strided_unaligned_fp16_and_m1_autocast(
+    device: str,
+) -> None:
+    """Regression tests for PR #567 P2 edge cases (strided, unaligned compile, FP16, autocast)."""
+    torch.manual_seed(3400)
+    num_streams, hidden_dim, rank = 4, 128, 32
+    flat_dim = num_streams * hidden_dim
+    rtol, atol = _int8_tolerance(torch.bfloat16)
+    wd, wu, _, _, wi_dense, _ = _make_convrot_int8_hc_weights(
+        num_streams, hidden_dim, rank, device=device, dtype=torch.bfloat16, group_sizes=(64, 16)
+    )
+
+    # 1. Non-unit last-dim stride (x = backing[..., ::2]) routes cleanly through fallback gate_mix.
+    x_nonunit = torch.randn(3, num_streams, hidden_dim * 2, device=device, dtype=torch.bfloat16)[
+        ..., ::2
+    ]
+    with torch.inference_mode():
+        o_nu, i_nu = hc_prepare(x_nonunit, wd, wu, inject_weight=wi_dense)
+        ref_o, ref_i = hc_prepare_reference(x_nonunit, wd, wu, inject_weight=wi_dense)
+    torch.testing.assert_close(o_nu, ref_o, rtol=rtol, atol=atol)
+    torch.testing.assert_close(i_nu, ref_i, rtol=rtol, atol=atol)
+
+    # 2. Unaligned storage_offset=1 ConvRotInt8Tensor at M=1 works under eager AND torch.compile.
+    buf_d = torch.empty((rank * flat_dim + 1,), device=device, dtype=torch.int8)
+    buf_d[1:].copy_(wd.qdata.reshape(-1))
+    wd_unaligned = ConvRotInt8Tensor.from_quantized(
+        buf_d[1:].view(rank, flat_dim), wd.scale, group_size=64, logical_dtype=torch.bfloat16
+    )
+    x1 = torch.randn(1, num_streams, hidden_dim, device=device, dtype=torch.bfloat16) * 0.5
+    torch.compiler.reset()
+    compiled_m1 = torch.compile(hc_prepare, fullgraph=True, dynamic=False)
+    with torch.inference_mode():
+        o_eager = hc_prepare(x1, wd_unaligned, wu)
+        o_comp = compiled_m1(x1, wd_unaligned, wu)
+        ref_u = hc_prepare_reference(x1, wd_unaligned, wu)
+    torch.testing.assert_close(o_eager, ref_u, rtol=rtol, atol=atol)
+    torch.testing.assert_close(o_comp, ref_u, rtol=rtol, atol=atol)
+
+    # 3. M=1 external ConvRotInt8 inject (mismatched group_size) ignores ambient FP16 autocast.
+    wi_mis = ConvRotInt8Tensor.from_hp(
+        torch.randn(num_streams, flat_dim, device=device, dtype=torch.bfloat16) * (flat_dim**-0.5),
+        group_size=16,
+    )
+    with torch.inference_mode(), torch.autocast("cuda", dtype=torch.float16):
+        o_ac, i_ac = hc_prepare(x1, wd, wu, inject_weight=wi_mis)
+    assert o_ac.dtype is torch.bfloat16
+    assert i_ac.dtype is torch.bfloat16
+
+    # 4. FP16 fallback preserves bottleneck values > 65,504 without inf/NaN across M=1, 4, 160.
+    wd_big = ConvRotInt8Tensor.from_hp(
+        torch.full((16, 512), 512.0, device=device, dtype=torch.float16), group_size=64
+    )
+    wu_zero = ConvRotInt8Tensor.from_hp(
+        torch.zeros((512, 16), device=device, dtype=torch.float16), group_size=16
+    )
+    for rows in (1, 4, 160):
+        x_f16 = torch.ones((rows, 1, 512), device=device, dtype=torch.float16)
+        with torch.inference_mode():
+            o_f16 = hc_prepare(x_f16, wd_big, wu_zero)
+            ref_f16 = hc_prepare_reference(x_f16, wd_big, wu_zero)
+        assert o_f16.dtype is torch.float16
+        assert torch.isfinite(o_f16).all()
+        torch.testing.assert_close(o_f16, ref_f16, rtol=2e-3, atol=2e-3)

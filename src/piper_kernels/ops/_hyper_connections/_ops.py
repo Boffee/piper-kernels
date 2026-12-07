@@ -123,6 +123,12 @@ def _collect_quant_check_tensors(
     return tuple(tensors)
 
 
+def _hc_gate_mix_safe(gate: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
+    if hc_triton.can_launch_hc_gate_mix(gate, x):
+        return hc_triton.hc_gate_mix_triton(gate, x)
+    return hc_gate_mix_reference(gate, x)
+
+
 def _hc_prepare_convrot_int8(
     x: torch.Tensor,
     down_weight: ConvRotInt8Tensor,
@@ -174,7 +180,7 @@ def _hc_prepare_convrot_int8(
             inject_weight=inject_weight,
             inject_bias=inject_bias,
             use_silu=use_silu,
-            gate_mix_fn=hc_triton.hc_gate_mix_triton,
+            gate_mix_fn=_hc_gate_mix_safe,
         )
     return hc_prepare_reference(
         x,
@@ -348,7 +354,7 @@ def hc_prepare(
             inject_weight=inject_weight,
             inject_bias=inject_bias,
             use_silu=use_silu,
-            gate_mix_fn=hc_triton.hc_gate_mix_triton,
+            gate_mix_fn=_hc_gate_mix_safe,
         )
     return hc_prepare_reference(
         x,

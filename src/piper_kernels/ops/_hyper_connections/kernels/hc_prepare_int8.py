@@ -571,15 +571,42 @@ def _hc_prepare_int8_linear_fallback(
     """Prefill / general fallback using ``F.linear`` and ``hc_gate_mix``."""
     leading_shape = x.shape[:-2]
     num_streams, hidden_dim = x.shape[-2], x.shape[-1]
-    x_flat = x.reshape(*leading_shape, num_streams * hidden_dim)
+    flat_dim = num_streams * hidden_dim
+    x_flat = x.reshape(*leading_shape, flat_dim)
     with _autocast_disabled(x.device):
-        h_low = F.linear(x_flat, down_weight, down_bias)
-        if use_silu:
-            h_low = F.silu(h_low)
-        if h_low.dtype is not x.dtype:
-            h_low = h_low.to(x.dtype)
-        gate = F.linear(h_low, up_weight, up_bias)
-        branch_in = gate_mix_fn(gate, x)
+        if x.dtype is torch.float16:
+            down_f32 = ConvRotInt8Tensor.from_quantized(
+                down_weight.qdata,
+                down_weight.scale,
+                group_size=down_weight.group_size,
+                logical_dtype=torch.float32,
+                act_per_tensor_scale=down_weight.act_per_tensor_scale,
+            )
+            up_f32 = ConvRotInt8Tensor.from_quantized(
+                up_weight.qdata,
+                up_weight.scale,
+                group_size=up_weight.group_size,
+                logical_dtype=torch.float32,
+                act_per_tensor_scale=up_weight.act_per_tensor_scale,
+            )
+            x_f32 = x.to(torch.float32)
+            h_low = F.linear(
+                x_f32.reshape(*leading_shape, flat_dim),
+                down_f32,
+                None if down_bias is None else down_bias.to(torch.float32),
+            )
+            if use_silu:
+                h_low = F.silu(h_low)
+            gate = F.linear(h_low, up_f32, None if up_bias is None else up_bias.to(torch.float32))
+            branch_in = gate_mix_fn(gate, x_f32).to(torch.float16)
+        else:
+            h_low = F.linear(x_flat, down_weight, down_bias)
+            if use_silu:
+                h_low = F.silu(h_low)
+            if h_low.dtype is not x.dtype:
+                h_low = h_low.to(x.dtype)
+            gate = F.linear(h_low, up_weight, up_bias)
+            branch_in = gate_mix_fn(gate, x)
     if inject_weight is None:
         return branch_in
     inject_logits = _compute_external_inject(

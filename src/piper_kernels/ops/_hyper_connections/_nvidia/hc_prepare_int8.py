@@ -308,7 +308,10 @@ def hc_up_mix_int8_m1_kernel(
 
 def _weights_4b_aligned(*tensors: torch.Tensor) -> bool:
     if torch.compiler.is_compiling():
-        return True
+        return all(
+            not isinstance(offset := t.storage_offset(), torch.SymInt) and offset % 4 == 0
+            for t in tensors
+        )
     return all(t.data_ptr() % 4 == 0 for t in tensors)
 
 

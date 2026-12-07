@@ -226,16 +226,22 @@ def _validate_hc_prepare_quantized_weights(
             dtype=x.dtype,
             valid_shapes=((num_streams, flat_dim),),
         )
-    reject_autograd(
+    grad_tensors: list[torch.Tensor | None] = [
         x,
         down_weight,
+        down_weight.scale,
+        down_weight.act_per_tensor_scale,
         up_weight,
+        up_weight.scale,
+        up_weight.act_per_tensor_scale,
         down_bias,
         up_bias,
         inject_weight,
         inject_bias,
-        operator="hc_prepare with ConvRotInt8Tensor",
-    )
+    ]
+    if isinstance(inject_weight, ConvRotInt8Tensor):
+        grad_tensors.extend((inject_weight.scale, inject_weight.act_per_tensor_scale))
+    reject_autograd(*grad_tensors, operator="hc_prepare with ConvRotInt8Tensor")
     return rank
 
 
