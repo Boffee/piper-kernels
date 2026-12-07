@@ -5,29 +5,61 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ## [Unreleased]
 
+## [0.10.0rc3] - 2026-12-06
+
+Third release candidate for `0.10.0` adding the GPU-driven `piper_kernels.cache` offload domain
+(`SlotCache`, `TieredSlab`, EWMA with persistent inclusive scratch, and O(K) S3-FIFO), fused
+Hyper-Connections (`mhc_prepare`, `mhc_combine`, `hc_prepare`), exact Trellis `code_bits`
+quantization, head-major sparse attention standardization, and broad NVIDIA SM8x/SM12x and AMD
+RDNA4 kernel optimizations.
+
 ### Added
 
 - `piper_kernels.cache`: added `policy="s3_fifo"` (O(K) Small/Main/Ghost GPU directory with
   2-bit saturating frequencies and per-step active pinning), `cache_put_` (single-pass
   write-through from GPU staging sources to VRAM and pinned host RAM for `inclusive` caches),
-  and [docs/cache.md](docs/cache.md).
+  and [docs/cache.md](docs/cache.md) (#557).
 - `piper_kernels.cache`: added Layer 1 pinned-host <-> device fixed-slot cache domain with
   `TieredSlab`, `SlotCache`, `slot_cache_storage_specs`, `cache_fetch_`, and `cache_rebalance_`
   (`policy="ewma"`, `mode="exclusive"` in-place full-duplex UVA swaps and `mode="inclusive"`
-  1-way gathers, multi-slab 1-D arena offsets, `torch.compile`, and CUDA/HIP Graph support).
+  1-way gathers, multi-slab 1-D arena offsets, `torch.compile`, and CUDA/HIP Graph support)
+  (#552).
+- `piper_kernels.ops`: added fused Hyper-Connections operators `mhc_prepare`, `mhc_combine`,
+  and low-rank `hc_prepare` (plus `HCActivation`) for Manifold-Constrained and low-rank
+  multi-stream residual routing (#522, #533).
+- `piper_kernels.attention`: added zero-keep caller block routes and scalar `keep_ratio`
+  support to `SparsePiperAttention` (#535).
 - `piper_kernels.weights.trellis`: added `supported_code_bits(block_size)`,
   `TrellisLayout.from_code_bits(block_size, code_bits)`, and `TrellisLayout.code_bits` for
-  exact payload code-bit rungs independent of block-scale overhead.
+  exact payload code-bit rungs independent of block-scale overhead (#536).
 - `piper_kernels.weights`: added batched variable-row `code_bits` tensor support (`[out]` for
   2-D and `[num_slots, out]` for 3-D), optional `block_size`, and shared 2-D `hessian`
-  Block-LDLQ support on 3-D weights to `ConvRotTrellisTensor.from_hp`.
+  Block-LDLQ support on 3-D weights to `ConvRotTrellisTensor.from_hp` (#536).
 
 ### Changed
 
 - `piper_kernels.cache`: made `policy="ewma"` scratch slots a persistent inclusive EWMA-evicted
   cache across `cache_fetch_` and `cache_rebalance_` (delivering zero-PCIe hits on bursty
   unpromoted items, pinning active scratch hits, and freeing scratch slots when promoted to
-  resident without changing directory schemas or `exclusive` 1-copy invariants).
+  resident without changing directory schemas or `exclusive` 1-copy invariants) (#562).
+- `piper_kernels.attention`: **Breaking:** standardized `SparsePiperAttention` and
+  `sparse_piper_coarse_residual` to head-major `[batch, heads, sequence, features]` layout
+  (preserving `query`'s stride order), renamed `force_tile_ids` / `force_tile_counts` to
+  `force_block_indices` / `force_block_counts`, and renamed `weight_offset` to
+  `norm_weight_offset` on `update_sparse_indexer_keys_` (#527).
+- `piper_kernels.ops`, `piper_kernels.weights`, `piper_kernels.attention`: optimized AMD RDNA4
+  kernels with wave32 `ds_bpermute` ConvRot rotation (#554), fused ConvRot H4(256)+INT8 Trellis
+  GEMV (#542), multi-warp Split-K and LDS Trellis prepared GEMV (#561), fused Trellis MoE
+  `up_proj` + SwiGLU (#558), cooperative 4-warp `down_fused` (#550), tuned `moe_router` (#539)
+  and `hc_prepare` (#534) policies, and zero-spill Trellis KV MODE 0 compact `M_out` decode
+  (#528).
+- `piper_kernels.ops`, `piper_kernels.weights`, `piper_kernels.attention`: accelerated NVIDIA
+  variable-rate Trellis quantization and Viterbi kernels (#549, #551), fused multi-projection
+  decode GEMV and `norm_out` (#521, #523, #532), fused shared-expert routing in `moe_router`
+  (#530), fused softplus decay gates and gated RMSNorm in `gated_delta_net` (#526), fused INT8
+  decode score+hist and 2-pass 1-CTA radix top-k in `sparse_indexer` (#529), optimized
+  NVIDIA/SM12x Trellis KV decode/prefill schedules (#520, #524), and added workspace-budget
+  chunking for `projected_attention` and sparse routing (#538, #541).
 - `piper_kernels.ops`: added intra-CTA Split-K (`warps_k` in `{2, 4, 8, 16}` as an exact
   power-of-2 divisor of `blocks_per_row` with exact `int32` cross-warp SMEM reduction) and SM12x
   medium-N `warps_n=2` (`maxnreg=64`) scheduling to the NVIDIA SM80+ variable-row Trellis W8A8
@@ -81,13 +113,13 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
   dispatch for `M=3..32` MTP / small-batch decode (#537).
 - `piper_kernels.weights`: **Breaking:** replaced `bits_per_weight` / `bytes_per_block` on
   `ConvRotTrellisTensor.from_hp` with orthogonal `code_bits: float | torch.Tensor` and
-  `block_size: int | None = None` (exact rungs, no silent rounding).
+  `block_size: int | None = None` (exact rungs, no silent rounding) (#536).
 
 ### Removed
 
 - `piper_kernels.weights`, `piper_kernels.weights.trellis`: **Breaking:** removed
   `TrellisStorage`, `ConvRotTrellisTensor.from_trellis_storage`, and `resolve_layout`
-  (superseded by `ConvRotTrellisTensor.from_hp` and `TrellisLayout.from_code_bits`).
+  (superseded by `ConvRotTrellisTensor.from_hp` and `TrellisLayout.from_code_bits`) (#536).
 
 ## [0.10.0rc2] - 2026-12-05
 
@@ -2438,7 +2470,8 @@ RDNA4.
 - Initial ConvRot INT8 tensor, reference implementation, Triton backend, and in-place
   low-rank update support.
 
-[Unreleased]: https://github.com/Boffee/piper-kernels/compare/v0.10.0rc2...HEAD
+[Unreleased]: https://github.com/Boffee/piper-kernels/compare/v0.10.0rc3...HEAD
+[0.10.0rc3]: https://github.com/Boffee/piper-kernels/compare/v0.10.0rc2...v0.10.0rc3
 [0.10.0rc2]: https://github.com/Boffee/piper-kernels/compare/v0.10.0rc1...v0.10.0rc2
 [0.10.0rc1]: https://github.com/Boffee/piper-kernels/compare/v0.9.0...v0.10.0rc1
 [0.9.0]: https://github.com/Boffee/piper-kernels/compare/v0.9.0rc6...v0.9.0
