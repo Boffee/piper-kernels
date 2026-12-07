@@ -4286,19 +4286,40 @@ def test_rdna4_multiwarp_prepared_gemv_policy_exclusions() -> None:
         assert "gemv_int8_multiwarp" not in kernels, (rows, out_f, in_f, bs, num_projs)
         assert "gemv_int8_multi_lds" not in kernels, (rows, out_f, in_f, bs, num_projs)
 
+    # Split-K vs LDS cutoff (N <= 16 * num_wgps) scales with WGP count across RDNA4 SKUs.
+    for arch, num_wgps, out_f, expected_name in (
+        ("gfx1201", 32, 512, "trellis_int8_dot4_splitk_gemv_kernel"),
+        ("gfx1201", 28, 512, "trellis_int8_dot4_lds_gemv_kernel"),
+        ("gfx1200", 16, 512, "trellis_int8_dot4_lds_gemv_kernel"),
+        ("gfx1200", 16, 256, "trellis_int8_dot4_splitk_gemv_kernel"),
+        ("gfx1200", 14, 256, "trellis_int8_dot4_lds_gemv_kernel"),
+    ):
+        ks = compile_trellis_kernels(
+            GPUTarget("hip", arch, 32),
+            rows=1,
+            out_features=out_f,
+            input_features=4096,
+            block_size=256,
+            input_dtype=torch.bfloat16,
+            num_sms=num_wgps,
+            compile_fn=lambda src, _t, _o: src,  # type: ignore[arg-type, return-value]
+        )
+        assert ks["gemv_int8_multiwarp"].fn.__name__ == expected_name  # type: ignore[attr-defined]
+
 
 @pytest.mark.gpu
 @pytest.mark.skipif(not rdna4_available(), reason="requires supported RDNA4 GPU")
 @pytest.mark.parametrize(
     ("out_features", "in_features", "rows", "dtype", "expected_kernel"),
     [
-        (256, 8192, 1, torch.bfloat16, "trellis_int8_dot4_splitk_gemv_kernel"),
-        (256, 8192, 3, torch.bfloat16, "trellis_int8_dot4_splitk_gemv_kernel"),
-        (256, 4096, 1, torch.float16, "trellis_int8_dot4_splitk_gemv_kernel"),
-        (256, 4096, 4, torch.float32, "trellis_int8_dot4_splitk_gemv_kernel"),
-        (512, 4096, 1, torch.bfloat16, "trellis_int8_dot4_splitk_gemv_kernel"),
-        (256, 3072, 1, torch.bfloat16, "trellis_int8_dot4_splitk_gemv_kernel"),
+        (256, 8192, 1, torch.bfloat16, None),
+        (256, 8192, 3, torch.bfloat16, None),
+        (256, 4096, 1, torch.float16, None),
+        (256, 4096, 4, torch.float32, None),
+        (512, 4096, 1, torch.bfloat16, None),
+        (256, 3072, 1, torch.bfloat16, None),
         (17, 2048, 2, torch.bfloat16, "trellis_int8_dot4_splitk_gemv_kernel"),
+        (128, 8192, 3, torch.bfloat16, "trellis_int8_dot4_splitk_gemv_kernel"),
         (2048, 4096, 1, torch.bfloat16, "trellis_int8_dot4_lds_gemv_kernel"),
         (2048, 4096, 3, torch.bfloat16, "trellis_int8_dot4_lds_gemv_kernel"),
         (2048, 4096, 4, torch.float16, "trellis_int8_dot4_lds_gemv_kernel"),
@@ -4310,13 +4331,14 @@ def test_rdna4_multiwarp_prepared_gemv_policy_exclusions() -> None:
         (2048, 6144, 1, torch.bfloat16, "trellis_int8_dot4_lds_gemv_kernel"),
     ],
     ids=[
-        "splitk-256x8192-m1-bf16",
-        "splitk-256x8192-m3-bf16",
-        "splitk-256x4096-m1-fp16",
-        "splitk-256x4096-m4-fp32",
-        "splitk-512x4096-m1-bf16",
-        "splitk-256x3072-bpw3-bf16",
+        "wgp-scaled-256x8192-m1-bf16",
+        "wgp-scaled-256x8192-m3-bf16",
+        "wgp-scaled-256x4096-m1-fp16",
+        "wgp-scaled-256x4096-m4-fp32",
+        "wgp-scaled-512x4096-m1-bf16",
+        "wgp-scaled-256x3072-bpw3-bf16",
         "splitk-odd-n17-k2048-m2",
+        "splitk-128x8192-m3-bf16",
         "lds-r1-2048x4096-m1-bf16",
         "lds-r1-2048x4096-m3-bf16",
         "lds-r1-2048x4096-m4-fp16",
@@ -4333,7 +4355,7 @@ def test_gpu_rdna4_multiwarp_prepared_gemv_bit_exact_parity(
     in_features: int,
     rows: int,
     dtype: torch.dtype,
-    expected_kernel: str,
+    expected_kernel: str | None,
 ) -> None:
     weight = _make_weight(
         out_features,
@@ -4364,11 +4386,20 @@ def test_gpu_rdna4_multiwarp_prepared_gemv_bit_exact_parity(
     if dtype is not torch.float32:
         biases.append(torch.randn(out_features, dtype=torch.float32, device="cuda") * 0.05)
 
+    num_wgps = torch.cuda.get_device_properties(x.device).multi_processor_count
+    if expected_kernel is not None:
+        resolved_kernel = expected_kernel
+    elif out_features <= 16 * num_wgps:
+        resolved_kernel = "trellis_int8_dot4_splitk_gemv_kernel"
+    elif in_features // 256 <= 16 or rows == 1:
+        resolved_kernel = "trellis_int8_dot4_lds_gemv_kernel"
+    else:
+        resolved_kernel = "trellis_int8_dot4_gemv_kernel"
     for bias in biases:
         actual, launched = _record_triton_launches(
             lambda b=bias: linear_prepared(prepared, weight, b)
         )
-        assert launched == [expected_kernel], launched
+        assert launched == [resolved_kernel], launched
         expected_i8 = F.linear(x, decoded_int8, bias)
         if dtype is torch.float32:
             torch.testing.assert_close(actual, expected_i8, rtol=1e-5, atol=1e-5)
@@ -4381,7 +4412,7 @@ def test_gpu_rdna4_multiwarp_prepared_gemv_bit_exact_parity(
 def test_gpu_rdna4_multiwarp_prepared_edge_cases_and_fallback() -> None:
     # 1. Non-zero row_offsets[0] slice invariance on both Split-K and LDS kernels.
     for out_features, in_features, expected_kernel, sl_start, sl_end in (
-        (256, 4096, "trellis_int8_dot4_splitk_gemv_kernel", 13, 217),
+        (128, 4096, "trellis_int8_dot4_splitk_gemv_kernel", 13, 109),
         (2048, 4096, "trellis_int8_dot4_lds_gemv_kernel", 19, 1061),
     ):
         weight = _make_weight(
