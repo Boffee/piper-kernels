@@ -27,7 +27,11 @@ from piper_kernels.weights.trellis._nvidia.isa import gluon_decode_row_bounds
 
 from .. import _schedule
 from .._gluon_common import (
+    LOGICAL_DTYPE_KINDS,
+    MAX_GRID_Y,
     _gluon_resolve_slot,
+    _gluon_round_logical_dtype,
+    _gluon_swiglu,
     _gluon_unpack_2d_tile_pid,
     _load_tile_lane,
     _weighted_mul_f32,
@@ -46,12 +50,6 @@ _BATCH_BLOCK_M_GL = gl.constexpr(_schedule.BATCH_BLOCK_M)
 _FUSED_UP_SWIGLU_WARPS_GL = gl.constexpr(FUSED_UP_SWIGLU_WARPS)
 _FUSED_DOWN_WARPS_K_GL = gl.constexpr(FUSED_DOWN_WARPS_K)
 _FUSED_DOWN_ROWS_PER_WARP_GL = gl.constexpr(FUSED_DOWN_ROWS_PER_WARP)
-_CUDA_MAX_GRID_Y = 65535
-_LOGICAL_DTYPE_KINDS: dict[torch.dtype, str] = {
-    torch.float16: "fp16",
-    torch.bfloat16: "bf16",
-    torch.float32: "fp32",
-}
 
 
 def _slot_strides(
@@ -412,26 +410,6 @@ def trellis_moe_dp4a_w8a8_gemv_kernel(
     )  # fmt: skip
 
 
-@gluon.jit
-def _gluon_swiglu(
-    up,
-    gate,
-    gate_bound,
-    up_bound,
-    gate_alpha,
-    up_bias,
-    is_clamped: gl.constexpr,
-    has_affine: gl.constexpr,
-):
-    """Apply plain or clamped/affine SwiGLU in FP32 matching ``_input_activations.triton``."""
-    if is_clamped:
-        gate = gl.minimum(gate, gate_bound)
-        up = gl.minimum(gl.maximum(up, -up_bound), up_bound)
-    if has_affine:
-        return (up + up_bias) * (gate / (1.0 + gl.exp(-(gate * gate_alpha))))
-    return up * (gate / (1.0 + gl.exp(-gate)))
-
-
 @gluon.jit(
     do_not_specialize=[
         "inter_size",
@@ -567,12 +545,7 @@ def trellis_moe_dp4a_w8a8_up_swiglu_kernel(
     rs = gl.load(r_scale_ptr + rscale_base + rn_safe.to(gl.int64), mask=col_mask, other=0.0).to(
         gl.float32
     )
-    val = (acc_1d.to(gl.float32) * a_sc) * rs
-    # Match unfused up_proj logical_dtype rounding before FP32 SwiGLU for bit-exact INT8 parity.
-    if logical_dtype_kind == "bf16":
-        val = val.to(gl.bfloat16).to(gl.float32)
-    elif logical_dtype_kind == "fp16":
-        val = val.to(gl.float16).to(gl.float32)
+    val = _gluon_round_logical_dtype((acc_1d.to(gl.float32) * a_sc) * rs, logical_dtype_kind)
 
     first, second = gl.split(gl.reshape(val, [num_warps_cfg, 2]))
     up = first if up_first else second
@@ -963,7 +936,7 @@ def launch_trellis_w8a8_up_swiglu(
         block_scales, row_scale, row_offsets
     )
     n_tiles = triton.cdiv(inter_size, FUSED_UP_SWIGLU_WARPS)
-    grid_y = min(routing.top_k, _CUDA_MAX_GRID_Y)
+    grid_y = min(routing.top_k, MAX_GRID_Y)
     grid = (n_tiles, grid_y, triton.cdiv(routing.top_k, grid_y))
     launch_opts = gluon_w8a8_launch_opts(FUSED_UP_SWIGLU_WARPS, schedule.fused_up_maxnreg)
     with device_context(x_q.device):
@@ -997,7 +970,7 @@ def launch_trellis_w8a8_up_swiglu(
             up_first=activation.up_first,
             is_clamped=activation.is_clamped,
             has_affine=activation.has_affine,
-            logical_dtype_kind=_LOGICAL_DTYPE_KINDS[logical_dtype],
+            logical_dtype_kind=LOGICAL_DTYPE_KINDS[logical_dtype],
             **launch_opts,
         )
 
@@ -1141,7 +1114,7 @@ def compile_moe_w8a8_up_swiglu(
             "up_first": activation.up_first,
             "is_clamped": activation.is_clamped,
             "has_affine": activation.has_affine,
-            "logical_dtype_kind": _LOGICAL_DTYPE_KINDS[logical_dtype],
+            "logical_dtype_kind": LOGICAL_DTYPE_KINDS[logical_dtype],
         },
         overrides={
             "topk_ids_ptr": "*i64",

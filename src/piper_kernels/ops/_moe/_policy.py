@@ -251,6 +251,7 @@ def plan_trellis_moe_execution(  # noqa: PLR0913 - shared runtime/compile plan i
             up_block_size=up_block_size,
             down_block_size=down_block_size,
             chunk_rows=chunk_rows,
+            activation_fn=activation_fn,
             up_aligned=up_aligned,
             down_aligned=down_aligned,
         )

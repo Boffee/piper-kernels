@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 import torch
 import triton
 import triton.language as tl
@@ -14,7 +16,9 @@ from piper_kernels._input_activations import ActivationSpec
 from piper_kernels._triton import amd_compiler_workarounds
 from piper_kernels._triton.primitives import swizzle_grouped_pid
 from piper_kernels._triton.runtime import device_context
+from piper_kernels._triton.targets import GFX120X_ARCHITECTURES, AcceleratorTarget
 from piper_kernels.ops._linear.convrot.int8.triton import _accumulate_int8_tile
+from piper_kernels.weights._convrot import triton as convrot_backend
 from piper_kernels.weights._convrot.int8.triton import _quantize_int8, int8_scale_from_max
 
 from . import _schedule
@@ -63,6 +67,7 @@ def int8_moe_activate_quant_kernel(
     accelerator_backend: tl.constexpr,
     is_clamped: tl.constexpr = False,
     has_affine: tl.constexpr = False,
+    use_warp32: tl.constexpr = False,
 ):
     """Apply MoE activation (with optional bounds), ConvRot Hadamard rotation, and INT8 quant."""
     pair = tl.program_id(0).to(tl.int64)
@@ -95,16 +100,21 @@ def int8_moe_activate_quant_kernel(
         return
 
     reciprocal_scale: tl.constexpr = accelerator_backend == "hip"
-    inter_i64 = intermediate_size.to(tl.int64)
+    aligned_inter = (
+        tl.cast((tl.cast(intermediate_size, tl.uint32) // group_size) * group_size, tl.int32)
+        if group_size > 0
+        else intermediate_size
+    )
+    inter_i64 = aligned_inter.to(tl.int64)
     if split_i:
         k_offs = tile * block_k + tl.arange(0, block_k)
-        k_valid = k_offs < intermediate_size
+        k_valid = k_offs < aligned_inter
         vals = _load_activate_rotate_tile(
             mid_ptr,
             pair,
             k_offs,
             k_valid,
-            intermediate_size,
+            aligned_inter,
             gate_bound,
             up_bound,
             gate_alpha,
@@ -116,6 +126,7 @@ def int8_moe_activate_quant_kernel(
             accelerator_backend=accelerator_backend,
             is_clamped=is_clamped,
             has_affine=has_affine,
+            use_warp32=use_warp32,
         )
         tl.store(rot_out_ptr + pair * inter_i64 + k_offs.to(tl.int64), vals, mask=k_valid)
         tl.store(
@@ -124,13 +135,13 @@ def int8_moe_activate_quant_kernel(
         )
     elif single_tile:
         k_offs = tl.arange(0, block_k)
-        k_valid = k_offs < intermediate_size
+        k_valid = k_offs < aligned_inter
         vals = _load_activate_rotate_tile(
             mid_ptr,
             pair,
             k_offs,
             k_valid,
-            intermediate_size,
+            aligned_inter,
             gate_bound,
             up_bound,
             gate_alpha,
@@ -142,6 +153,7 @@ def int8_moe_activate_quant_kernel(
             accelerator_backend=accelerator_backend,
             is_clamped=is_clamped,
             has_affine=has_affine,
+            use_warp32=use_warp32,
         )
         row_amax = tl.max(tl.abs(vals), axis=0)
         row_scale = tl.maximum(
@@ -153,15 +165,15 @@ def int8_moe_activate_quant_kernel(
         tl.store(q_out_ptr + pair * inter_i64 + k_offs.to(tl.int64), quantized, mask=k_valid)
     else:
         row_amax = tl.full((), 0.0, dtype=tl.float32)
-        for k_base in range(0, intermediate_size, block_k):
+        for k_base in range(0, aligned_inter, block_k):
             k_offs = k_base + tl.arange(0, block_k)
-            k_valid = k_offs < intermediate_size
+            k_valid = k_offs < aligned_inter
             vals = _load_activate_rotate_tile(
                 mid_ptr,
                 pair,
                 k_offs,
                 k_valid,
-                intermediate_size,
+                aligned_inter,
                 gate_bound,
                 up_bound,
                 gate_alpha,
@@ -173,6 +185,7 @@ def int8_moe_activate_quant_kernel(
                 accelerator_backend=accelerator_backend,
                 is_clamped=is_clamped,
                 has_affine=has_affine,
+                use_warp32=use_warp32,
             )
             row_amax = tl.maximum(row_amax, tl.max(tl.abs(vals), axis=0))
 
@@ -181,15 +194,15 @@ def int8_moe_activate_quant_kernel(
             1e-30,
         )
         tl.store(scale_out_ptr + pair, row_scale)
-        for k_base in range(0, intermediate_size, block_k):
+        for k_base in range(0, aligned_inter, block_k):
             k_offs = k_base + tl.arange(0, block_k)
-            k_valid = k_offs < intermediate_size
+            k_valid = k_offs < aligned_inter
             vals = _load_activate_rotate_tile(
                 mid_ptr,
                 pair,
                 k_offs,
                 k_valid,
-                intermediate_size,
+                aligned_inter,
                 gate_bound,
                 up_bound,
                 gate_alpha,
@@ -201,6 +214,7 @@ def int8_moe_activate_quant_kernel(
                 accelerator_backend=accelerator_backend,
                 is_clamped=is_clamped,
                 has_affine=has_affine,
+                use_warp32=use_warp32,
             )
             quantized = _quantize_int8(vals, row_scale, accelerator_backend)
             tl.store(q_out_ptr + pair * inter_i64 + k_offs.to(tl.int64), quantized, mask=k_valid)
@@ -248,6 +262,59 @@ def int8_moe_quantize_split_kernel(
     tl.store(q_out_ptr + pair * inter_i64 + k_offs.to(tl.int64), quantized, mask=k_valid)
 
 
+@dataclass(frozen=True, slots=True)
+class Int8ActivateConfig:
+    """Resolved launch/compile schedule for ``int8_moe_activate_quant_kernel``."""
+
+    single_tile: bool
+    block_k: int
+    num_warps: int
+    grid_x: int | torch.SymInt
+    split_i: bool
+    use_warp32: bool
+    fence_opts: dict[str, object]
+
+
+def resolve_int8_activate_config(
+    target: AcceleratorTarget,
+    *,
+    intermediate_size: int,
+    num_pairs: int,
+    group_size: int,
+    use_compact_map: bool,
+) -> Int8ActivateConfig:
+    """Return shared runtime/offline launch options for ``int8_moe_activate_quant_kernel``."""
+    single_tile, block_k, num_warps = _schedule.select_int8_activate_schedule(
+        intermediate_size,
+        use_compact_map=use_compact_map,
+        is_amd_hip=target.is_amd_hip,
+    )
+    split_i = _schedule.use_int8_activate_split(num_pairs, intermediate_size)
+    use_warp32, num_warps, grid_x, warp32_opts = (
+        convrot_backend.warp32_launch_config(
+            target, num_pairs, block_k, group_size, default_num_warps=num_warps
+        )
+        if target.is_amd_hip and group_size > 0
+        else (False, num_warps, num_pairs, {})
+    )
+    fence_opts = (
+        warp32_opts
+        if warp32_opts
+        else amd_compiler_workarounds.lds_only_fence_options(
+            target.is_hip_architecture(*GFX120X_ARCHITECTURES)
+        )
+    )
+    return Int8ActivateConfig(
+        single_tile=single_tile,
+        block_k=block_k,
+        num_warps=num_warps,
+        grid_x=grid_x,
+        split_i=split_i,
+        use_warp32=use_warp32,
+        fence_opts=fence_opts,
+    )
+
+
 def launch_int8_activate_quant(
     mid: torch.Tensor,
     routing_ids: torch.Tensor,
@@ -262,22 +329,21 @@ def launch_int8_activate_quant(
     activation: ActivationSpec,
     has_slot_map: bool,
     use_compact_map: bool,
-    accelerator_backend: str,
-    lds_only_fences: bool = False,
+    target: AcceleratorTarget,
 ) -> None:
     num_pairs = mid.shape[0]
     if num_pairs == 0:
         return
-    single_tile, block_k, num_warps = _schedule.select_int8_activate_schedule(
-        intermediate_size,
+    cfg = resolve_int8_activate_config(
+        target,
+        intermediate_size=intermediate_size,
+        num_pairs=num_pairs,
+        group_size=group_size,
         use_compact_map=use_compact_map,
-        is_amd_hip=(accelerator_backend == "hip"),
     )
-    split_i = _schedule.use_int8_activate_split(num_pairs, intermediate_size)
-    fence_opts = amd_compiler_workarounds.lds_only_fence_options(lds_only_fences)
     with device_context(mid.device):
-        if split_i:
-            num_tiles = triton.cdiv(intermediate_size, block_k)
+        if cfg.split_i:
+            num_tiles = triton.cdiv(intermediate_size, cfg.block_k)
             rot_buf = torch.empty(
                 (num_pairs, intermediate_size), device=mid.device, dtype=torch.float32
             )
@@ -301,7 +367,7 @@ def launch_int8_activate_quant(
                 activation.up_bound_value,
                 activation.gate_alpha_value,
                 activation.up_bias_value,
-                block_k=block_k,
+                block_k=cfg.block_k,
                 group_size=group_size,
                 single_tile=False,
                 split_i=True,
@@ -309,11 +375,12 @@ def launch_int8_activate_quant(
                 up_first=activation.up_first,
                 has_slot_map=has_slot_map,
                 use_compact_map=use_compact_map,
-                accelerator_backend=accelerator_backend,
+                accelerator_backend=target.backend,
                 is_clamped=activation.is_clamped,
                 has_affine=activation.has_affine,
-                num_warps=num_warps,
-                **fence_opts,
+                use_warp32=cfg.use_warp32,
+                num_warps=cfg.num_warps,
+                **cfg.fence_opts,
             )
             int8_moe_quantize_split_kernel[(num_pairs, num_tiles)](
                 rot_buf,
@@ -323,15 +390,15 @@ def launch_int8_activate_quant(
                 intermediate_size,
                 num_pairs,
                 num_tiles,
-                block_k=block_k,
+                block_k=cfg.block_k,
                 reduce_block=_schedule.INT8_ACTIVATE_SPLIT_REDUCE_BLOCK,
-                accelerator_backend=accelerator_backend,
-                num_warps=num_warps,
-                **fence_opts,
+                accelerator_backend=target.backend,
+                num_warps=cfg.num_warps,
+                **cfg.fence_opts,
             )
             return
 
-        int8_moe_activate_quant_kernel[(num_pairs,)](
+        int8_moe_activate_quant_kernel[(cfg.grid_x,)](
             mid,
             routing_ids,
             expert_to_slot,
@@ -348,19 +415,20 @@ def launch_int8_activate_quant(
             activation.up_bound_value,
             activation.gate_alpha_value,
             activation.up_bias_value,
-            block_k=block_k,
+            block_k=cfg.block_k,
             group_size=group_size,
-            single_tile=single_tile,
+            single_tile=cfg.single_tile,
             split_i=False,
             activation_fn=activation.activation_fn,
             up_first=activation.up_first,
             has_slot_map=has_slot_map,
             use_compact_map=use_compact_map,
-            accelerator_backend=accelerator_backend,
+            accelerator_backend=target.backend,
             is_clamped=activation.is_clamped,
             has_affine=activation.has_affine,
-            num_warps=num_warps,
-            **fence_opts,
+            use_warp32=cfg.use_warp32,
+            num_warps=cfg.num_warps,
+            **cfg.fence_opts,
         )
 
 

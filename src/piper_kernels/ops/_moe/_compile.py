@@ -10,14 +10,12 @@ import triton
 from triton.backends.compiler import GPUTarget
 
 from piper_kernels._input_activations import ActivationSpec
-from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_options
 from piper_kernels._triton.primitives import (
     TRITON_FLOAT_POINTER_TYPES,
     TritonCompileFn,
     default_triton_compile,
 )
 from piper_kernels._triton.targets import (
-    GFX120X_ARCHITECTURES,
     AcceleratorTarget,
     rdna4_int8_accumulator_seed,
 )
@@ -192,42 +190,44 @@ def _compile_int8_activate_quant(
     pre_activated: bool = False,
 ) -> dict[str, triton.compiler.CompiledKernel]:
     eff_slot_map = False if use_compact_map else cfg.has_slot_map
-    single_tile, block_k, num_warps = _schedule.select_int8_activate_schedule(
-        cfg.intermediate_size,
+    act_cfg = _int8_triton.resolve_int8_activate_config(
+        cfg.accel,
+        intermediate_size=cfg.intermediate_size,
+        num_pairs=num_pairs,
+        group_size=cfg.group_size,
         use_compact_map=use_compact_map,
-        is_amd_hip=cfg.accel.is_amd_hip,
     )
-    split_i = _schedule.use_int8_activate_split(num_pairs, cfg.intermediate_size)
-    fence_opts = lds_only_fence_options(cfg.accel.is_hip_architecture(*GFX120X_ARCHITECTURES))
     compiled: dict[str, triton.compiler.CompiledKernel] = {
         key: _compile_kernel(
             cfg,
             _int8_triton.int8_moe_activate_quant_kernel,
             constexprs={
-                "block_k": block_k,
-                "single_tile": False if split_i else single_tile,
-                "split_i": split_i,
+                "block_k": act_cfg.block_k,
+                "single_tile": False if act_cfg.split_i else act_cfg.single_tile,
+                "split_i": act_cfg.split_i,
                 **_activation_constexprs(cfg, pre_activated=pre_activated),
                 "has_slot_map": eff_slot_map,
                 "use_compact_map": use_compact_map,
+                "use_warp32": act_cfg.use_warp32,
             },
             overrides={
                 "mid_ptr": "*fp32" if pre_activated else cfg.out_ty,
                 "routing_ids_ptr": "*i32" if use_compact_map else "*i64",
                 "expert_to_slot_ptr": _opt_ptr(eff_slot_map, "*i64"),
-                "q_out_ptr": _opt_ptr(not split_i, "*i8"),
-                "rot_out_ptr": _opt_ptr(split_i, "*fp32"),
-                "partial_amax_ptr": _opt_ptr(split_i, "*fp32"),
+                "q_out_ptr": _opt_ptr(not act_cfg.split_i, "*i8"),
+                "rot_out_ptr": _opt_ptr(act_cfg.split_i, "*fp32"),
+                "partial_amax_ptr": _opt_ptr(act_cfg.split_i, "*fp32"),
             },
-            options={"num_warps": num_warps, **fence_opts},
+            options={"num_warps": act_cfg.num_warps, **act_cfg.fence_opts},
+            align_ptrs=True,
         )
     }
-    if split_i:
+    if act_cfg.split_i:
         compiled[f"{key}_split"] = _compile_kernel(
             cfg,
             _int8_triton.int8_moe_quantize_split_kernel,
             constexprs={
-                "block_k": block_k,
+                "block_k": act_cfg.block_k,
                 "reduce_block": _schedule.INT8_ACTIVATE_SPLIT_REDUCE_BLOCK,
                 "accelerator_backend": cfg.accel.backend,
             },
@@ -237,7 +237,7 @@ def _compile_int8_activate_quant(
                 "q_out_ptr": "*i8",
                 "scale_out_ptr": "*fp32",
             },
-            options={"num_warps": num_warps, **fence_opts},
+            options={"num_warps": act_cfg.num_warps, **act_cfg.fence_opts},
         )
     return compiled
 
@@ -549,23 +549,28 @@ def _compile_trellis_prefill(
     return compiled
 
 
-def _compile_trellis_w8a8_decode(
+def _compile_trellis_w8a8_decode_amd(
     cfg: _CompileConfig,
-    *,
-    rows: int,
     decode_plan: _policy.TrellisW8A8DecodePlan,
 ) -> dict[str, triton.compiler.CompiledKernel]:
-    batched = decode_plan.batched
-    num_pairs = rows * cfg.top_k
-    bucket_block_m = decode_plan.bucket_block_m
-    compiled: dict[str, triton.compiler.CompiledKernel] = {}
-    if cfg.accel.is_amd_hip:
-        from ._amd import gemv_int8 as _amd_gemv_int8  # noqa: PLC0415
-        from ._amd import policy as _amd_policy  # noqa: PLC0415
+    from ._amd import gemv_int8 as _amd_gemv_int8  # noqa: PLC0415
+    from ._amd import policy as _amd_policy  # noqa: PLC0415
 
-        assert isinstance(decode_plan.up_schedule, _amd_policy.Rdna4MoeInt8GemvSchedule)
-        assert isinstance(decode_plan.down_schedule, _amd_policy.Rdna4MoeInt8GemvSchedule)
-        amd_bucket_bm = bucket_block_m if batched else 1
+    assert isinstance(decode_plan.up_schedule, _amd_policy.Rdna4MoeInt8GemvSchedule)
+    assert isinstance(decode_plan.down_schedule, _amd_policy.Rdna4MoeInt8GemvSchedule)
+    batched = decode_plan.batched
+    amd_bucket_bm = decode_plan.bucket_block_m if batched else 1
+    compiled: dict[str, triton.compiler.CompiledKernel] = {}
+    if decode_plan.use_fused_up_swiglu and (not cfg.is_splitk):
+        compiled["trellis_int8_gemv_up_swiglu"] = _amd_gemv_int8.compile_moe_int8_up_swiglu(
+            cfg.target,
+            bpr=cfg.hidden_size // cfg.block_size,
+            logical_dtype=cfg.logical_dtype,
+            has_slot_map=cfg.has_slot_map,
+            activation=cfg.activation,
+            compile_fn=cfg.compile_fn,
+        )
+    else:
         compiled["trellis_int8_gemv_up"] = _amd_gemv_int8.compile_moe_int8_gemv(
             cfg.target,
             schedule=decode_plan.up_schedule,
@@ -578,117 +583,133 @@ def _compile_trellis_w8a8_decode(
             bucket_block_m=amd_bucket_bm,
             compile_fn=cfg.compile_fn,
         )
-        if decode_plan.use_fused_down and (not cfg.is_splitk):
-            blocks_per_row = cfg.intermediate_size // cfg.block_size
-            if _amd_policy.use_trellis_down_fused_coop(
-                top_k=cfg.top_k,
-                block_size=cfg.block_size,
-                blocks_per_row=blocks_per_row,
-            ):
-                compiled["trellis_int8_gemv_down_fused"] = (
-                    _amd_gemv_int8.compile_moe_int8_down_fused_coop(
-                        cfg.target,
-                        logical_dtype=cfg.logical_dtype,
-                        has_slot_map=cfg.has_slot_map,
-                        accumulate=cfg.accumulate,
-                        bpr=blocks_per_row,
-                        compile_fn=cfg.compile_fn,
-                    )
-                )
-            else:
-                compiled["trellis_int8_gemv_down_fused"] = (
-                    _amd_gemv_int8.compile_moe_int8_down_fused(
-                        cfg.target,
-                        schedule=decode_plan.down_schedule,
-                        block_size=cfg.block_size,
-                        logical_dtype=cfg.logical_dtype,
-                        has_slot_map=cfg.has_slot_map,
-                        accumulate=cfg.accumulate,
-                        fast_bpr2=(cfg.intermediate_size == 2 * cfg.block_size),
-                        compile_fn=cfg.compile_fn,
-                    )
-                )
-        else:
-            compiled["trellis_int8_gemv_down"] = _amd_gemv_int8.compile_moe_int8_gemv(
-                cfg.target,
-                schedule=decode_plan.down_schedule,
-                block_size=cfg.block_size,
-                logical_dtype=cfg.logical_dtype,
-                has_slot_map=cfg.has_slot_map,
-                batched=batched,
-                per_expert_input=True,
-                is_splitk=True,
-                bucket_block_m=amd_bucket_bm,
-                compile_fn=cfg.compile_fn,
-            )
-    else:
-        from ._nvidia import gemv_w8a8 as _nvidia_gemv_w8a8  # noqa: PLC0415
-        from ._nvidia import policy as _nvidia_policy  # noqa: PLC0415
-
-        assert isinstance(decode_plan.up_schedule, _nvidia_policy.NvidiaMoeW8A8GemvSchedule)
-        assert isinstance(decode_plan.down_schedule, _nvidia_policy.NvidiaMoeW8A8GemvSchedule)
-        use_fused_up = decode_plan.use_fused_up_swiglu and (not cfg.is_splitk)
-        if use_fused_up:
-            compiled["trellis_w8a8_gemv_up_swiglu"] = _nvidia_gemv_w8a8.compile_moe_w8a8_up_swiglu(
-                cfg.target,
-                schedule=decode_plan.up_schedule,
-                block_size=cfg.block_size,
-                logical_dtype=cfg.logical_dtype,
-                has_slot_map=cfg.has_slot_map,
-                activation=cfg.activation,
-                compile_fn=cfg.compile_fn,
-            )
-        else:
-            compiled["trellis_w8a8_gemv_up"] = _nvidia_gemv_w8a8.compile_moe_w8a8_gemv(
-                cfg.target,
-                schedule=decode_plan.up_schedule,
-                block_size=cfg.block_size,
-                logical_dtype=cfg.logical_dtype,
-                has_slot_map=cfg.has_slot_map,
-                batched=batched,
-                per_expert_input=False,
-                is_splitk=cfg.is_splitk,
-                write_raw_int32=cfg.is_splitk,
-                bucket_block_m=bucket_block_m,
-                compile_fn=cfg.compile_fn,
-            )
-        if decode_plan.use_fused_down and (not cfg.is_splitk):
-            compiled["trellis_w8a8_gemv_down_fused"] = (
-                _nvidia_gemv_w8a8.compile_moe_w8a8_down_fused(
+    if decode_plan.use_fused_down and (not cfg.is_splitk):
+        blocks_per_row = cfg.intermediate_size // cfg.block_size
+        if _amd_policy.use_trellis_down_fused_coop(
+            top_k=cfg.top_k,
+            block_size=cfg.block_size,
+            blocks_per_row=blocks_per_row,
+        ):
+            compiled["trellis_int8_gemv_down_fused"] = (
+                _amd_gemv_int8.compile_moe_int8_down_fused_coop(
                     cfg.target,
-                    schedule=decode_plan.down_schedule,
-                    block_size=cfg.block_size,
                     logical_dtype=cfg.logical_dtype,
                     has_slot_map=cfg.has_slot_map,
                     accumulate=cfg.accumulate,
+                    bpr=blocks_per_row,
                     compile_fn=cfg.compile_fn,
                 )
             )
         else:
-            compiled["trellis_w8a8_gemv_down"] = _nvidia_gemv_w8a8.compile_moe_w8a8_gemv(
+            compiled["trellis_int8_gemv_down_fused"] = _amd_gemv_int8.compile_moe_int8_down_fused(
                 cfg.target,
                 schedule=decode_plan.down_schedule,
                 block_size=cfg.block_size,
                 logical_dtype=cfg.logical_dtype,
                 has_slot_map=cfg.has_slot_map,
-                batched=batched,
-                per_expert_input=True,
-                is_splitk=cfg.is_splitk,
-                write_raw_int32=True,
-                bucket_block_m=bucket_block_m,
+                accumulate=cfg.accumulate,
+                fast_bpr2=(cfg.intermediate_size == 2 * cfg.block_size),
                 compile_fn=cfg.compile_fn,
             )
+    else:
+        compiled["trellis_int8_gemv_down"] = _amd_gemv_int8.compile_moe_int8_gemv(
+            cfg.target,
+            schedule=decode_plan.down_schedule,
+            block_size=cfg.block_size,
+            logical_dtype=cfg.logical_dtype,
+            has_slot_map=cfg.has_slot_map,
+            batched=batched,
+            per_expert_input=True,
+            is_splitk=True,
+            bucket_block_m=amd_bucket_bm,
+            compile_fn=cfg.compile_fn,
+        )
+    return compiled
+
+
+def _compile_trellis_w8a8_decode_nvidia(
+    cfg: _CompileConfig,
+    decode_plan: _policy.TrellisW8A8DecodePlan,
+) -> dict[str, triton.compiler.CompiledKernel]:
+    from ._nvidia import gemv_w8a8 as _nvidia_gemv_w8a8  # noqa: PLC0415
+    from ._nvidia import policy as _nvidia_policy  # noqa: PLC0415
+
+    assert isinstance(decode_plan.up_schedule, _nvidia_policy.NvidiaMoeW8A8GemvSchedule)
+    assert isinstance(decode_plan.down_schedule, _nvidia_policy.NvidiaMoeW8A8GemvSchedule)
+    batched = decode_plan.batched
+    bucket_block_m = decode_plan.bucket_block_m
+    compiled: dict[str, triton.compiler.CompiledKernel] = {}
+    if decode_plan.use_fused_up_swiglu and (not cfg.is_splitk):
+        compiled["trellis_w8a8_gemv_up_swiglu"] = _nvidia_gemv_w8a8.compile_moe_w8a8_up_swiglu(
+            cfg.target,
+            schedule=decode_plan.up_schedule,
+            block_size=cfg.block_size,
+            logical_dtype=cfg.logical_dtype,
+            has_slot_map=cfg.has_slot_map,
+            activation=cfg.activation,
+            compile_fn=cfg.compile_fn,
+        )
+    else:
+        compiled["trellis_w8a8_gemv_up"] = _nvidia_gemv_w8a8.compile_moe_w8a8_gemv(
+            cfg.target,
+            schedule=decode_plan.up_schedule,
+            block_size=cfg.block_size,
+            logical_dtype=cfg.logical_dtype,
+            has_slot_map=cfg.has_slot_map,
+            batched=batched,
+            per_expert_input=False,
+            is_splitk=cfg.is_splitk,
+            write_raw_int32=cfg.is_splitk,
+            bucket_block_m=bucket_block_m,
+            compile_fn=cfg.compile_fn,
+        )
+    if decode_plan.use_fused_down and (not cfg.is_splitk):
+        compiled["trellis_w8a8_gemv_down_fused"] = _nvidia_gemv_w8a8.compile_moe_w8a8_down_fused(
+            cfg.target,
+            schedule=decode_plan.down_schedule,
+            block_size=cfg.block_size,
+            logical_dtype=cfg.logical_dtype,
+            has_slot_map=cfg.has_slot_map,
+            accumulate=cfg.accumulate,
+            compile_fn=cfg.compile_fn,
+        )
+    else:
+        compiled["trellis_w8a8_gemv_down"] = _nvidia_gemv_w8a8.compile_moe_w8a8_gemv(
+            cfg.target,
+            schedule=decode_plan.down_schedule,
+            block_size=cfg.block_size,
+            logical_dtype=cfg.logical_dtype,
+            has_slot_map=cfg.has_slot_map,
+            batched=batched,
+            per_expert_input=True,
+            is_splitk=cfg.is_splitk,
+            write_raw_int32=True,
+            bucket_block_m=bucket_block_m,
+            compile_fn=cfg.compile_fn,
+        )
+    return compiled
+
+
+def _compile_trellis_w8a8_decode(
+    cfg: _CompileConfig,
+    *,
+    rows: int,
+    decode_plan: _policy.TrellisW8A8DecodePlan,
+) -> dict[str, triton.compiler.CompiledKernel]:
+    batched = decode_plan.batched
+    num_pairs = rows * cfg.top_k
+    compiled = (
+        _compile_trellis_w8a8_decode_amd(cfg, decode_plan)
+        if cfg.accel.is_amd_hip
+        else _compile_trellis_w8a8_decode_nvidia(cfg, decode_plan)
+    )
     compiled.update(
         _compile_int8_activate_quant(
             cfg,
             key="int8_activate_quant",
             num_pairs=num_pairs,
             use_compact_map=False,
-            pre_activated=(
-                (not cfg.accel.is_amd_hip)
-                and decode_plan.use_fused_up_swiglu
-                and (not cfg.is_splitk)
-            ),
+            pre_activated=decode_plan.use_fused_up_swiglu and (not cfg.is_splitk),
         )
     )
     compiled["weighted_reduce"] = _compile_reduce(cfg, weighted=True, is_int8=True)
@@ -700,7 +721,7 @@ def _compile_trellis_w8a8_decode(
             _routing_triton.moe_bucket_tokens_kernel,
             constexprs={
                 "block_p": triton.next_power_of_2(max(16, num_pairs)),
-                "block_m": bucket_block_m,
+                "block_m": decode_plan.bucket_block_m,
                 "has_slot_map": cfg.has_slot_map,
             },
             overrides={"expert_to_slot_ptr": _opt_ptr(cfg.has_slot_map, "*i64")},

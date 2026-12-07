@@ -27,8 +27,10 @@ RDNA4_MOE_INT8_GEMV_MAX_AVG_M = 8
 RDNA4_MOE_GLUON_W8A8_MAX_AVG_M = 512
 FUSED_DOWN_COOP_WARPS_K = 4
 FUSED_DOWN_COOP_ROWS_PER_CTA = 4
+FUSED_UP_SWIGLU_WARPS = 4
 _FUSED_DOWN_COOP_MIN_TOP_K = 4
 _FUSED_DOWN_COOP_MAX_BLOCKS_PER_ROW = 3
+_FUSED_UP_SWIGLU_SUPPORTED_BPR = (4, 8, 12, 16)
 _GFX1201_WAVE_GRID_PERIOD = 2048
 _GFX1201_WAVE_GRID_CLIFF_LO = 2033
 _GFX1201_COOP_GRID_PAD_CTAS = 4
@@ -173,6 +175,7 @@ def select_trellis_int8_decode_plan(  # noqa: PLR0913 - pairs up/down decode eli
     up_block_size: int,
     down_block_size: int,
     chunk_rows: int = 1,
+    activation_fn: str = "swiglu",
     up_aligned: bool = True,
     down_aligned: bool = True,
 ) -> Rdna4MoeInt8DecodePlan | None:
@@ -186,6 +189,13 @@ def select_trellis_int8_decode_plan(  # noqa: PLR0913 - pairs up/down decode eli
         expected_slots=expected_slots,
     )
     use_fused_down = (not eff_batched) or (num_pairs <= max(1, expected_slots))
+    use_fused_up_swiglu = (not eff_batched) and use_trellis_up_swiglu(
+        activation_fn=activation_fn,
+        gate_up_out=gate_up_out,
+        intermediate_size=intermediate_size,
+        block_size=up_block_size,
+        hidden_size=hidden_size,
+    )
     up_sched = select_trellis_int8_gemv_schedule(
         target,
         batched=eff_batched,
@@ -213,6 +223,7 @@ def select_trellis_int8_decode_plan(  # noqa: PLR0913 - pairs up/down decode eli
         up_schedule=up_sched,
         down_schedule=down_sched,
         use_fused_down=use_fused_down,
+        use_fused_up_swiglu=use_fused_up_swiglu,
     )
 
 
@@ -348,6 +359,54 @@ def resolve_trellis_gluon_w8a8_schedule(
     )
 
 
+def use_trellis_up_swiglu(
+    *,
+    activation_fn: str,
+    gate_up_out: int,
+    intermediate_size: int,
+    block_size: int,
+    hidden_size: int,
+) -> bool:
+    """Return True when the 4-warp LDS-cached RDNA4 fused ``up_proj`` + SwiGLU kernel applies.
+
+    Requires ``block_size == 256`` with ``blocks_per_row in (4, 8, 12, 16)``
+    (``hidden_size in (1024, 2048, 3072, 4096)``) so ``x_q`` fits in ``1..4 KiB`` LDS,
+    block scales bulk-load as ``1..4 x uint32``, and 3-block-ahead weight prefetch
+    overlaps cleanly across ``gate -> up`` without draining ``s_wait_loadcnt``.
+    """
+    return (
+        activation_fn == "swiglu"
+        and gate_up_out == 2 * intermediate_size
+        and intermediate_size > 0
+        and block_size == 256
+        and hidden_size % 256 == 0
+        and (hidden_size // 256) in _FUSED_UP_SWIGLU_SUPPORTED_BPR
+    )
+
+
+def _dodge_gfx1201_wave_cliff(ctas: int, waves_per_cta: int, *, pad_ctas: int) -> int:
+    """Pad ``ctas`` past gfx1201's 2048-wave stall cliffs (``[2033..2048] mod 2048``)."""
+    waves = ctas * waves_per_cta
+    lead = _GFX1201_WAVE_GRID_PERIOD - _GFX1201_WAVE_GRID_CLIFF_LO
+    shifted = waves + lead
+    if waves >= _GFX1201_WAVE_GRID_CLIFF_LO and (
+        shifted % _GFX1201_WAVE_GRID_PERIOD < lead + pad_ctas * waves_per_cta
+    ):
+        cliff_waves = (shifted // _GFX1201_WAVE_GRID_PERIOD) * _GFX1201_WAVE_GRID_PERIOD
+        return cdiv(cliff_waves, waves_per_cta) + pad_ctas
+    return ctas
+
+
+def resolve_trellis_up_swiglu_grid_n(inter_size: int, num_pairs: int) -> int:
+    """Resolve 4-warp fused ``up_proj`` ``grid_x``, dodging gfx1201's 2048-wave stall cliffs."""
+    raw = cdiv(inter_size, FUSED_UP_SWIGLU_WARPS)
+    pair_waves = max(1, num_pairs) * FUSED_UP_SWIGLU_WARPS
+    cand = _dodge_gfx1201_wave_cliff(raw, pair_waves, pad_ctas=max(1, cdiv(16, pair_waves)))
+    return _dodge_gfx1201_wave_cliff(
+        cand, FUSED_UP_SWIGLU_WARPS, pad_ctas=_GFX1201_COOP_GRID_PAD_CTAS
+    )
+
+
 def use_trellis_down_fused_coop(
     *,
     top_k: int,
@@ -372,23 +431,15 @@ def use_trellis_down_fused_coop(
 def resolve_trellis_down_fused_coop_grid_n(out_features: int) -> int:
     """Resolve cooperative 4-warp x 4-row ``grid_x``, dodging gfx1201's 2048-wave stall cliffs."""
     raw = cdiv(out_features, FUSED_DOWN_COOP_ROWS_PER_CTA)
-    waves = raw * FUSED_DOWN_COOP_WARPS_K
-    cliff_lead = _GFX1201_WAVE_GRID_PERIOD - _GFX1201_WAVE_GRID_CLIFF_LO
-    shifted = waves + cliff_lead
-    if waves >= _GFX1201_WAVE_GRID_CLIFF_LO and (
-        shifted % _GFX1201_WAVE_GRID_PERIOD
-        < cliff_lead + _GFX1201_COOP_GRID_PAD_CTAS * FUSED_DOWN_COOP_WARPS_K
-    ):
-        base_ctas = (shifted // _GFX1201_WAVE_GRID_PERIOD) * (
-            _GFX1201_WAVE_GRID_PERIOD // FUSED_DOWN_COOP_WARPS_K
-        )
-        return base_ctas + _GFX1201_COOP_GRID_PAD_CTAS
-    return raw
+    return _dodge_gfx1201_wave_cliff(
+        raw, FUSED_DOWN_COOP_WARPS_K, pad_ctas=_GFX1201_COOP_GRID_PAD_CTAS
+    )
 
 
 __all__ = [
     "FUSED_DOWN_COOP_ROWS_PER_CTA",
     "FUSED_DOWN_COOP_WARPS_K",
+    "FUSED_UP_SWIGLU_WARPS",
     "RDNA4_INT8_PREFILL_SPARSE_MAX_AVG_M",
     "RDNA4_MOE_GLUON_W8A8_MAX_AVG_M",
     "RDNA4_MOE_INT8_GEMV_MAX_AVG_M",
@@ -399,9 +450,11 @@ __all__ = [
     "Rdna4MoeInt8GemvSchedule",
     "resolve_trellis_down_fused_coop_grid_n",
     "resolve_trellis_gluon_w8a8_schedule",
+    "resolve_trellis_up_swiglu_grid_n",
     "select_int8_prefill_schedule",
     "select_rdna4_int8_decode_plan",
     "select_trellis_int8_decode_plan",
     "select_trellis_int8_gemv_schedule",
     "use_trellis_down_fused_coop",
+    "use_trellis_up_swiglu",
 ]
