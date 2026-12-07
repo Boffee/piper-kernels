@@ -24,13 +24,12 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
-- `piper_kernels.ops`: added intra-CTA Split-K (`warps_k` in `{2, 4, 8, 16}` with exact `int32`
-  cross-warp SMEM reduction, zero-remainder fast path + odd-block remainder pass) and SM12x
+- `piper_kernels.ops`: added intra-CTA Split-K (`warps_k` in `{2, 4, 8, 16}` as an exact
+  power-of-2 divisor of `blocks_per_row` with exact `int32` cross-warp SMEM reduction) and SM12x
   medium-N `warps_n=2` (`maxnreg=64`) scheduling to the NVIDIA SM80+ variable-row Trellis W8A8
   `dp4a` GEMV and multi-projection GEMV kernels (`trellis_dp4a_w8a8_gemv_kernel`,
   `trellis_dp4a_w8a8_multi_gemv_kernel`), eliminating global `int8_splitk_reduce_kernel` launches
-  on low-N shapes with zero register spills across `sm_80..sm_121`, and added `--op linear_trellis`
-  to `benchmarks/bench_m1_decode.py` (#543).
+  on low-N shapes with zero register spills across `sm_80..sm_121` (#543).
 - `piper_kernels.weights`, `piper_kernels.ops`: added NVIDIA SM80+ warp32 `shfl.sync.bfly.b32`
   ConvRot rotation and unified NVIDIA (`_nvidia/triton.py`) and AMD RDNA4 (`_amd/triton.py`) onto
   one shared 5-round direct H4 butterfly (`weights/_convrot/_warp32_triton.py`, 36 shuffles, zero

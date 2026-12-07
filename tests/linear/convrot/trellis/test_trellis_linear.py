@@ -939,12 +939,12 @@ def test_sm12x_gluon_w8a8_policy_is_bounded() -> None:
                             block_size=block_size,
                         )
 
-        # Non-power-of-2 K prefers exact power-of-2 divisors; odd bpr uses warps_k only on tiny N.
+        # Non-power-of-2 K uses the largest power-of-2 divisor of blocks_per_row; odd bpr stays 1.
         for sms, out_f, in_f, exp_rpw, exp_wn, exp_wk, exp_sk_gt1 in (
             (170, 256, 7168, 1, 1, 4, False),
             (170, 512, 3072, 1, 1, 4, False),
             (170, 2048, 3584, 1, 1, 2, False),
-            (170, 256, 1792, 1, 1, 2, False),
+            (170, 256, 1792, 1, 1, 1, False),
             (170, 2048, 1792, 1, 1, 1, False),
             (170, 64, 65536, 1, 1, 16, True),
             (80, 4096, 4096, 2 if cc == 89 else 4, 1, 1, False),
@@ -962,6 +962,7 @@ def test_sm12x_gluon_w8a8_policy_is_bounded() -> None:
             )
             _assert_w8a8_gemv_contract(sched_k, 1, out_f)
             assert sched_k is not None
+            assert (in_f // 256) % sched_k.warps_k == 0
             assert (sched_k.rows_per_warp, sched_k.warps_n, sched_k.warps_k) == (
                 exp_rpw,
                 exp_wn,
@@ -1782,8 +1783,8 @@ def test_trellis_sm12x_gluon_w8a8_compiles_without_spills(
             id="sm120-m1-bs256-warps_k16-tinyn",
         ),
         pytest.param(
-            (120, 1, 256, 1792, 256, torch.bfloat16, None, False, 2),
-            id="sm120-m1-bs256-warps_k2-rem-oddk",
+            (120, 1, 256, 7168, 256, torch.bfloat16, None, False, 4),
+            id="sm120-m1-bs256-warps_k4-nonpow2k",
         ),
         pytest.param(
             (120, 1, 64, 65536, 256, torch.bfloat16, None, True, 16),
@@ -3270,7 +3271,7 @@ def test_gpu_sm120_misaligned_bitstream_rejected() -> None:
         (4, 1024, 8192, 256, 128, False, torch.float16, False),
         (3, 1024, 8192, 256, 144, False, torch.float16, False),
         (4, 1024, 8192, 256, 192, False, torch.float32, False),
-        (8, 256, 4352, 256, 144, False, torch.bfloat16, False),
+        (8, 256, 4352, 256, 144, False, torch.bfloat16, True),
         # Variable-row SM120 across bs=64/128/256, M=1..8, warps_k, warps_n=2, & Split-K.
         (1, 77, 512, 64, None, True, torch.bfloat16, False),
         (4, 1024, 4096, 64, None, True, torch.float16, False),
@@ -3280,11 +3281,11 @@ def test_gpu_sm120_misaligned_bitstream_rejected() -> None:
         (1, 77, 1280, 256, 128, True, torch.bfloat16, False),
         (1, 256, 8192, 256, None, True, torch.bfloat16, False),
         (1, 64, 16384, 256, None, True, torch.bfloat16, False),
-        (1, 256, 1792, 256, None, True, torch.bfloat16, False),
+        (1, 256, 7168, 256, None, True, torch.bfloat16, False),
         (1, 64, 65536, 256, None, True, torch.bfloat16, True),
         (2, 4096, 2048, 256, None, True, torch.bfloat16, False),
         (4, 1024, 8192, 256, 128, True, torch.float16, False),
-        (8, 256, 4352, 256, None, True, torch.bfloat16, False),
+        (8, 256, 4352, 256, None, True, torch.bfloat16, True),
     ],
     ids=[
         "m1-oddn-bs64-1blk-bf16",
@@ -3301,7 +3302,7 @@ def test_gpu_sm120_misaligned_bitstream_rejected() -> None:
         "m4-bs256-wholeblk-128-warps_k4",
         "m3-bs256-warps_k4-fp16",
         "m4-bs256-w2-warps_k4-fp32",
-        "m8-256x4352-warps_k8-rem",
+        "m8-256x4352-splitk-empty-tails",
         "m1-oddn-bs64-var",
         "m4-bs64-var-warps_k4",
         "m1-n2049-bs128-var",
@@ -3310,11 +3311,11 @@ def test_gpu_sm120_misaligned_bitstream_rejected() -> None:
         "m1-oddn-bs256-var-wholeblk-5blk",
         "m1-bs256-var-256x8192-warps_k8",
         "m1-bs256-var-64x16384-warps_k16",
-        "m1-bs256-var-256x1792-oddk-rem",
+        "m1-bs256-var-256x7168-nonpow2k",
         "m1-bs256-var-64x65536-warps_k16-splitk",
         "m2-bs256-var-4096x2048-warps_n2",
         "m4-bs256-var-wholeblk-warps_k4",
-        "m8-bs256-var-warps_k8-rem",
+        "m8-bs256-var-splitk-empty-tails",
     ],
 )
 def test_gpu_sm120_w8a8_gemv_launches_and_matches_int8(
@@ -3495,11 +3496,11 @@ def test_gpu_sm120_w8a8_gemv_compile_and_cuda_graph() -> None:
     x1 = torch.randn(1, 512, dtype=torch.bfloat16, device="cuda") * 0.05
     assert torch.equal(compiled_fn(x1), F.linear(x1, w_dyn_i8, bias_dyn))
 
-    # CUDA Graph capture/replay across warps_k (single-launch), warps_n=2, odd-K rem, & Split-K.
+    # CUDA Graph capture/replay across warps_k (single-launch), warps_n=2, non-pow2 K, & Split-K.
     for out_f, in_f, bs, bpb, var_rows, expect_sk in (
         (512, 512, 256, 144, False, False),
         (256, 8192, 256, None, True, False),
-        (256, 1792, 256, None, True, False),
+        (256, 7168, 256, None, True, False),
         (2048, 4096, 256, 128, False, False),
         (4096, 2048, 256, None, True, False),
         (1024, 8192, 256, 144, False, False),

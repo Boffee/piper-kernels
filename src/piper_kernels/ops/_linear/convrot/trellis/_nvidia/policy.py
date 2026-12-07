@@ -116,71 +116,21 @@ def _select_w8a8_gemv_warps_k(
     out_features: int,
     blocks_per_row: int,
 ) -> int:
-    """Select intra-CTA ``warps_k`` to saturate low-N shapes without global Split-K reduce."""
+    """Select an exact power-of-2 divisor ``warps_k`` of ``blocks_per_row`` for low-N shapes."""
     sms = max(1, num_sms)
     low_n_cap = sms * (_GEMV_WARPS_K_MAX_ROWS_PER_SM if rows <= 4 else _GEMV_MIN_CTAS_PER_SM)
-    if out_features >= low_n_cap or blocks_per_row < 4:
+    if out_features >= low_n_cap:
         return 1
-
     target_warps = sms * (_GEMV_WARPS_K_TARGET_WARPS_PER_SM if rows <= 4 else _GEMV_MIN_CTAS_PER_SM)
-    if out_features < sms and rows <= 4:
-        wk_cap = 16
-    elif target.is_sm12x or rows <= 4:
-        wk_cap = 8
-    else:
-        # Keeps M=8 at 0B spills on SM86/SM89 while saturating low-N shapes.
-        wk_cap = 4
-
-    max_wk = min(wk_cap, blocks_per_row // 2)
+    # Cap SM8x at M>=5 to 4 to keep 0B spills on SM86/SM89.
+    wk_cap = (
+        16 if (out_features < sms and rows <= 4) else (8 if (target.is_sm12x or rows <= 4) else 4)
+    )
+    max_wk = min(wk_cap, blocks_per_row // 2, blocks_per_row & -blocks_per_row)
     warps_k = 1
     while warps_k * 2 <= max_wk and out_features * warps_k < target_warps:
         warps_k *= 2
-    if warps_k <= 1:
-        return 1
-
-    # Prefer exact power-of-2 divisors of blocks_per_row to keep the zero-remainder fast path;
-    # only fall back to the remainder pass on very low-N odd-block shapes.
-    pow2_div = blocks_per_row & -blocks_per_row
-    if pow2_div >= 2:
-        warps_k = min(warps_k, pow2_div)
-    elif out_features >= sms * 4:
-        return 1
     return warps_k
-
-
-def _select_warps_k_split_k(
-    num_sms: int,
-    rows: int,
-    *,
-    out_features: int,
-    blocks_per_row: int,
-    block_size: int,
-    warps_k: int,
-) -> int:
-    """Layer inter-CTA Split-K only when ``warps_k`` alone still under-fills SMs on deep K."""
-    sms = max(1, num_sms)
-    eff_warps = out_features * warps_k
-    eff_k_tiles = blocks_per_row // warps_k
-    max_sk = min(
-        4 if rows == 1 else 8,
-        max(1, (32 * 1024 * 1024) // max(1, rows * out_features * 4)),
-        max(1, (2**31 - 1) // max(1, rows * out_features)),
-    )
-    if eff_warps >= sms * 8 or max_sk <= 1 or eff_k_tiles < 16:
-        return 1
-    raw_sk = select_split_k(
-        num_sms,
-        output_tiles=eff_warps,
-        k_tiles=eff_k_tiles,
-        weight_bytes=out_features * blocks_per_row * (block_size // 2),
-        min_weight_bytes=_GEMV_TINY_N_SPLITK_MIN_WEIGHT_BYTES,
-        max_split_k=max_sk,
-        cta_multiplier=16,
-        min_k_tiles=16,
-        min_tiles_per_split=4,
-        round_up=False,
-    )
-    return 1 << (max(1, raw_sk).bit_length() - 1)
 
 
 def _select_w8a8_gemv_rpw_and_split_k(
@@ -201,32 +151,28 @@ def _select_w8a8_gemv_rpw_and_split_k(
     row block is a full 128B coalesced load, so shrinking ``rows_per_warp`` down to 1 avoids
     ``int8_splitk_reduce`` overhead while keeping bandwidth high.
     """
-    if warps_k > 1:
-        return 1, _select_warps_k_split_k(
-            num_sms,
-            rows,
-            out_features=out_features,
-            blocks_per_row=blocks_per_row,
-            block_size=block_size,
-            warps_k=warps_k,
-        )
-
     sms = max(1, num_sms)
-
-    min_ctas = sms * _GEMV_MIN_CTAS_PER_SM
-    if (out_features + max_rpw - 1) // max_rpw >= min_ctas:
-        return max_rpw, 1
-    if max_rpw >= 4 and (out_features + 1) // 2 >= min_ctas:
-        return 2, 1
-
-    if block_size == 256:
+    if warps_k > 1:
         rows_per_warp = 1
-        if out_features >= min_ctas:
-            return rows_per_warp, 1
+        n_tiles = out_features * warps_k
+        k_tiles = blocks_per_row // warps_k
+        if n_tiles >= sms * 8 or k_tiles < 16:
+            return 1, 1
     else:
-        rows_per_warp = max_rpw
+        min_ctas = sms * _GEMV_MIN_CTAS_PER_SM
+        if (out_features + max_rpw - 1) // max_rpw >= min_ctas:
+            return max_rpw, 1
+        if max_rpw >= 4 and (out_features + 1) // 2 >= min_ctas:
+            return 2, 1
+        if block_size == 256:
+            rows_per_warp = 1
+            if out_features >= min_ctas:
+                return 1, 1
+        else:
+            rows_per_warp = max_rpw
+        n_tiles = (out_features + rows_per_warp - 1) // rows_per_warp
+        k_tiles = blocks_per_row
 
-    n_tiles = (out_features + rows_per_warp - 1) // rows_per_warp
     max_sk = min(
         4 if rows == 1 else 8,
         max(1, (32 * 1024 * 1024) // max(1, rows * out_features * 4)),
@@ -234,16 +180,16 @@ def _select_w8a8_gemv_rpw_and_split_k(
     )
     if max_sk <= 1:
         raw_sk = 1
-    elif block_size == 256:
-        very_low_n = n_tiles < sms * 4
+    elif warps_k > 1 or block_size == 256:
+        very_low_n = warps_k > 1 or n_tiles < sms * 4
         raw_sk = select_split_k(
             num_sms,
             output_tiles=n_tiles,
-            k_tiles=blocks_per_row,
+            k_tiles=k_tiles,
             weight_bytes=out_features * blocks_per_row * (block_size // 2),
             min_weight_bytes=(
                 _GEMV_TINY_N_SPLITK_MIN_WEIGHT_BYTES
-                if n_tiles < sms * 2
+                if (warps_k > 1 or n_tiles < sms * 2)
                 else TRELLIS_SPLITK_MIN_WEIGHT_BYTES
             ),
             max_split_k=max_sk,
@@ -256,7 +202,7 @@ def _select_w8a8_gemv_rpw_and_split_k(
         raw_sk = select_split_k(
             num_sms,
             output_tiles=n_tiles,
-            k_tiles=blocks_per_row,
+            k_tiles=k_tiles,
             weight_bytes=out_features * blocks_per_row * (block_size // 2),
             min_weight_bytes=TRELLIS_SPLITK_MIN_WEIGHT_BYTES,
             max_split_k=max_sk,
@@ -266,7 +212,7 @@ def _select_w8a8_gemv_rpw_and_split_k(
             round_up=False,
         )
     split_k = 1 << (max(1, raw_sk).bit_length() - 1)
-    if block_size != 256 and split_k == 1 and n_tiles < sms * 2:
+    if warps_k == 1 and block_size != 256 and split_k == 1 and n_tiles < sms * 2:
         rows_per_warp = 1
     return rows_per_warp, split_k
 

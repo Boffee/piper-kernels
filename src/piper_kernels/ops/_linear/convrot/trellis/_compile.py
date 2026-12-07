@@ -204,10 +204,9 @@ def _compile_nvidia_kernels(  # noqa: PLR0913
         block_size=block_size,
         input_dtype=input_dtype,
     )
-    blocks_per_row = input_features // block_size
     if num_projs > 1:
         if gemv_w8a8_schedule is not None and gemv_w8a8_schedule.split_k == 1:
-            from ._nvidia.gemv_w8a8 import compile_w8a8_multi_gemv, gemv_has_rem  # noqa: PLC0415
+            from ._nvidia.gemv_w8a8 import compile_w8a8_multi_gemv  # noqa: PLC0415
 
             compiled["gemv_w8a8_multi"] = compile_w8a8_multi_gemv(
                 target,
@@ -216,12 +215,11 @@ def _compile_nvidia_kernels(  # noqa: PLR0913
                 block_size=block_size,
                 input_dtype=input_dtype,
                 bias_dtype=bias_dtype,
-                has_rem=gemv_has_rem(blocks_per_row, 1, gemv_w8a8_schedule.warps_k),
                 compile_fn=compile_fn,
             )
         return
     if gemv_w8a8_schedule is not None:
-        from ._nvidia.gemv_w8a8 import compile_w8a8_gemv, gemv_has_rem  # noqa: PLC0415
+        from ._nvidia.gemv_w8a8 import compile_w8a8_gemv  # noqa: PLC0415
 
         compiled["gemv_w8a8"] = compile_w8a8_gemv(
             target,
@@ -229,9 +227,6 @@ def _compile_nvidia_kernels(  # noqa: PLR0913
             block_size=block_size,
             input_dtype=input_dtype,
             bias_dtype=bias_dtype,
-            has_rem=gemv_has_rem(
-                blocks_per_row, gemv_w8a8_schedule.split_k, gemv_w8a8_schedule.warps_k
-            ),
             compile_fn=compile_fn,
         )
         if gemv_w8a8_schedule.split_k > 1:
