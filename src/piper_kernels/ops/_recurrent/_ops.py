@@ -142,6 +142,50 @@ def _validate_conv_pending_and_indices(
         _validate_int32_1d(state_indices, name="state_indices", batch=batch, device=device)
 
 
+def _validate_conv_state_shape(
+    conv_state: torch.Tensor,
+    *,
+    batch: int | torch.SymInt,
+    state_len: int | torch.SymInt,
+    channels: int | torch.SymInt,
+    state_indices: torch.Tensor | None,
+    is_ring: bool,
+) -> int | torch.SymInt:
+    if conv_state.ndim != 3:
+        expected_t = "ring_size" if is_ring else "state_len"
+        raise ValueError(
+            f"conv_state must have shape [num_slots, {expected_t}, channels], "
+            f"got {tuple(conv_state.shape)}"
+        )
+    buf_len = conv_state.shape[1]
+    if is_ring:
+        min_ring = state_len + 1
+        if isinstance(buf_len, torch.SymInt) or isinstance(min_ring, torch.SymInt):
+            torch._check(
+                buf_len >= min_ring, lambda: f"ring conv_state dim 1 must be >= {min_ring}"
+            )
+        elif buf_len < min_ring:
+            raise ValueError(
+                f"ring conv_state must have shape [num_slots, ring_size >= {min_ring}, "
+                f"{channels}], got {tuple(conv_state.shape)}"
+            )
+        if conv_state.shape[2] != channels:
+            raise ValueError(
+                f"ring conv_state channels ({conv_state.shape[2]}) must match {channels}"
+            )
+    elif buf_len != state_len or conv_state.shape[2] != channels:
+        raise ValueError(
+            f"conv_state must have shape [num_slots, {state_len}, {channels}], "
+            f"got {tuple(conv_state.shape)}"
+        )
+    if state_indices is None and conv_state.shape[0] != batch:
+        raise ValueError(
+            f"conv_state must have batch size {batch} when state_indices is None, "
+            f"got {conv_state.shape[0]}"
+        )
+    return buf_len
+
+
 def _validate_conv_state(
     conv_state: torch.Tensor,
     *,
@@ -152,34 +196,28 @@ def _validate_conv_state(
     device: torch.device,
     state_indices: torch.Tensor | None,
     will_mutate: bool,
+    is_ring: bool = False,
 ) -> None:
     _require_strided(conv_state, name="conv_state")
     if conv_state.device != device:
         raise ValueError(f"conv_state must be on {device}, got {conv_state.device}")
     if conv_state.dtype is not dtype:
         raise ValueError(f"conv_state dtype {conv_state.dtype} must match x dtype {dtype}")
-    if conv_state.ndim != 3:
-        raise ValueError(
-            f"conv_state must have shape [num_slots, state_len, channels], "
-            f"got {tuple(conv_state.shape)}"
-        )
-    if conv_state.shape[1] != state_len or conv_state.shape[2] != channels:
-        raise ValueError(
-            f"conv_state must have shape [num_slots, {state_len}, {channels}], "
-            f"got {tuple(conv_state.shape)}"
-        )
-    if state_indices is None and conv_state.shape[0] != batch:
-        raise ValueError(
-            f"conv_state must have batch size {batch} when state_indices is None, "
-            f"got {conv_state.shape[0]}"
-        )
+    buf_len = _validate_conv_state_shape(
+        conv_state,
+        batch=batch,
+        state_len=state_len,
+        channels=channels,
+        state_indices=state_indices,
+        is_ring=is_ring,
+    )
     if conv_state.numel() > 0:
         s0, s1, s2 = conv_state.stride()
         if channels > 1 and s2 != 1:
             raise ValueError(f"conv_state must have contiguous channels (stride(2) == 1), got {s2}")
-        if state_len > 1 and s1 < channels:
+        if buf_len > 1 and s1 < channels:
             raise ValueError(f"conv_state stride(1) ({s1}) must be >= channels ({channels})")
-        min_slot_stride = state_len * s1 if state_len > 1 else channels
+        min_slot_stride = buf_len * s1 if buf_len > 1 else channels
         if conv_state.shape[0] > 1 and s0 < min_slot_stride:
             raise ValueError(
                 f"conv_state slots must not overlap: stride(0)={s0} < {min_slot_stride}"
@@ -195,7 +233,7 @@ def _validate_conv_state(
         )
 
 
-def _validate_causal_conv1d(
+def _validate_causal_conv1d(  # noqa: PLR0913, PLR0917 - mirrors custom_op schema
     x: torch.Tensor,
     weight: torch.Tensor,
     bias: torch.Tensor | None,
@@ -206,6 +244,7 @@ def _validate_causal_conv1d(
     pending_x: torch.Tensor | None,
     pending_len: torch.Tensor | None,
     commit: bool,
+    conv_state_pos: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, int | torch.SymInt]:
     """Validate all ``causal_conv1d`` metadata before mutating any state."""
     if not isinstance(commit, bool):
@@ -244,6 +283,10 @@ def _validate_causal_conv1d(
         dtype=dtype,
         device=device,
     )
+    if conv_state_pos is not None:
+        if conv_state is None:
+            raise ValueError("conv_state_pos requires conv_state to be provided")
+        _validate_int32_1d(conv_state_pos, name="conv_state_pos", batch=batch, device=device)
 
     state_len = (kernel_size - 1) * dilation
     if conv_state is not None:
@@ -258,6 +301,7 @@ def _validate_causal_conv1d(
             device=device,
             state_indices=state_indices,
             will_mutate=will_mutate,
+            is_ring=conv_state_pos is not None,
         )
         if will_mutate and not torch.compiler.is_compiling():
             for name, read_tensor in (
@@ -267,6 +311,7 @@ def _validate_causal_conv1d(
                 ("pending_x", pending_x),
                 ("pending_len", pending_len),
                 ("state_indices", state_indices),
+                ("conv_state_pos", conv_state_pos),
             ):
                 if read_tensor is not None and _tensors_may_overlap(read_tensor, conv_state):
                     raise ValueError(f"{name} must not overlap conv_state in storage")
@@ -275,7 +320,7 @@ def _validate_causal_conv1d(
 
 
 @torch.library.custom_op("piper_kernels::causal_conv1d", mutates_args=("conv_state",))
-def _causal_conv1d_op(
+def _causal_conv1d_op(  # noqa: PLR0913, PLR0917 - PyTorch custom_op schema requires flat positional args
     x: torch.Tensor,
     weight: torch.Tensor,
     bias: torch.Tensor | None,
@@ -286,8 +331,9 @@ def _causal_conv1d_op(
     pending_x: torch.Tensor | None,
     pending_len: torch.Tensor | None,
     commit: bool,
+    conv_state_pos: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    tensors = (x, weight, bias, conv_state, state_indices, pending_x, pending_len)
+    tensors = (x, weight, bias, conv_state, conv_state_pos, state_indices, pending_x, pending_len)
     cached = _VALIDATED_CONV1D.get()
     if cached is not None:
         _VALIDATED_CONV1D.set(None)
@@ -304,6 +350,7 @@ def _causal_conv1d_op(
             pending_x,
             pending_len,
             commit,
+            conv_state_pos,
         )
     else:
         weight_2d = weight.squeeze(1) if weight.ndim == 3 else weight
@@ -322,6 +369,7 @@ def _causal_conv1d_op(
         dilation=dilation,
         activation=act,
         conv_state=conv_state,
+        conv_state_pos=conv_state_pos,
         state_indices=state_indices,
         pending_x=pending_x,
         pending_len=pending_len,
@@ -330,7 +378,7 @@ def _causal_conv1d_op(
 
 
 @_causal_conv1d_op.register_fake
-def _causal_conv1d_fake(
+def _causal_conv1d_fake(  # noqa: PLR0913, PLR0917 - mirrors custom_op schema
     x: torch.Tensor,
     weight: torch.Tensor,
     bias: torch.Tensor | None,
@@ -341,8 +389,9 @@ def _causal_conv1d_fake(
     pending_x: torch.Tensor | None,
     pending_len: torch.Tensor | None,
     commit: bool,
+    conv_state_pos: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    tensors = (x, weight, bias, conv_state, state_indices, pending_x, pending_len)
+    tensors = (x, weight, bias, conv_state, conv_state_pos, state_indices, pending_x, pending_len)
     _reject_autograd(*tensors, operator="causal_conv1d")
     _validate_causal_conv1d(
         x,
@@ -355,11 +404,12 @@ def _causal_conv1d_fake(
         pending_x,
         pending_len,
         commit,
+        conv_state_pos,
     )
     return torch.empty(x.shape, dtype=x.dtype, device=x.device)
 
 
-def causal_conv1d(
+def causal_conv1d(  # noqa: PLR0913 - public API mirrors causal_conv1d_reference
     x: torch.Tensor,
     weight: torch.Tensor,
     bias: torch.Tensor | None = None,
@@ -367,6 +417,7 @@ def causal_conv1d(
     dilation: int = 1,
     activation: ConvActivation = "none",
     conv_state: torch.Tensor | None = None,
+    conv_state_pos: torch.Tensor | None = None,
     state_indices: torch.Tensor | None = None,
     pending_x: torch.Tensor | None = None,
     pending_len: torch.Tensor | None = None,
@@ -385,10 +436,19 @@ def causal_conv1d(
             ``x`` or ``float32``.
         dilation: Positive integer tap spacing (``1`` for GDN/Mamba, ``3`` for Qwen4 PLE).
         activation: Optional fused elementwise activation (``"none"`` or ``"silu"``).
-        conv_state: Optional caller-owned shift buffer of shape
-            ``[num_slots, (kernel_size - 1) * dilation, channels]`` in ``x.dtype`` with
-            contiguous channels and non-overlapping slots. Mutated in place when
-            ``commit=True`` or ``pending_x`` is provided.
+        conv_state: Optional caller-owned state buffer in ``x.dtype`` with contiguous
+            channels and non-overlapping slots. When ``conv_state_pos`` is ``None``,
+            acts as a shift buffer of shape ``[num_slots, (kernel_size - 1) * dilation, channels]``.
+            When ``conv_state_pos`` is provided, acts as a circular ring buffer of shape
+            ``[num_slots, ring_size, channels]`` with
+            ``ring_size >= (kernel_size - 1) * dilation + 1``
+            (compatible with single-kernel fused ``gated_delta_net`` decode). Mutated in
+            place when ``commit=True`` or ``pending_x`` is provided.
+        conv_state_pos: Optional read-only 1-D ``int32`` ring cursor ``[batch]`` (token
+            position modulo ``ring_size`` before this step; requires ``conv_state``).
+            History taps are read from ``(pos - state_len .. pos - 1) mod ring_size`` and
+            newly committed tokens are written at ``(pos + j) mod ring_size``. Never
+            mutated by ``causal_conv1d``.
         state_indices: Optional 1-D ``int32`` slot mapping of shape ``[batch]`` into
             ``conv_state``; indices ``< 0`` or ``>= num_slots`` are treated as zero
             initial history and skipped on writeback. For mutating calls (``commit=True``
@@ -409,7 +469,7 @@ def causal_conv1d(
         Convolved activations of shape ``[batch, seq_len, channels]`` in ``x.dtype``.
         Accumulates in FP32 and never issues host readbacks or synchronizations.
     """
-    tensors = (x, weight, bias, conv_state, state_indices, pending_x, pending_len)
+    tensors = (x, weight, bias, conv_state, conv_state_pos, state_indices, pending_x, pending_len)
     _reject_autograd(*tensors, operator="causal_conv1d")
     _validate_causal_conv1d(
         x,
@@ -422,6 +482,7 @@ def causal_conv1d(
         pending_x,
         pending_len,
         commit,
+        conv_state_pos,
     )
     if x.device.type not in ("cuda", "meta"):
         raise ValueError(f"causal_conv1d requires a supported CUDA or ROCm GPU, got {x.device}")
@@ -437,6 +498,7 @@ def causal_conv1d(
             pending_x,
             pending_len,
             commit,
+            conv_state_pos,
         )
     with _prevalidated_conv1d(tensors):
         return torch.ops.piper_kernels.causal_conv1d.default(
@@ -450,6 +512,7 @@ def causal_conv1d(
             pending_x,
             pending_len,
             commit,
+            conv_state_pos,
         )
 
 

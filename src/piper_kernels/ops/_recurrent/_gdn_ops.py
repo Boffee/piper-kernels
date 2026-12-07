@@ -11,18 +11,21 @@ from torch._guards import detect_fake_mode
 
 from piper_kernels._rms_norm import NormGateType, validate_rms_norm
 from piper_kernels._triton import runtime
-from piper_kernels._validation import validate_finite_float
+from piper_kernels._validation import validate_finite_float, validate_nonnegative_int
 
 from . import triton_gdn
 from ._ops import (
     _SUPPORTED_DTYPES,
+    _VALID_CONV_ACTIVATIONS,
     _is_fake_or_compiling,
     _reject_autograd,
     _require_strided,
     _tensors_may_overlap,
+    _validate_conv_state,
+    _validate_conv_weight_bias,
     _validate_int32_1d,
 )
-from .reference import softplus_decay_gates_reference
+from .reference import ConvActivation, softplus_decay_gates_reference
 
 _VALIDATED_GDN: ContextVar[tuple[int, ...] | None] = ContextVar(
     "piper_gated_delta_net_validated_state", default=None
@@ -306,6 +309,88 @@ def _validate_gdn_out_norm(
     return resolved_norm_eps, resolved_offset
 
 
+def _validate_gdn_conv(  # noqa: PLR0913 - groups fused conv metadata validation in one helper
+    conv_weight: torch.Tensor | None,
+    conv_bias: torch.Tensor | None,
+    conv_state: torch.Tensor | None,
+    conv_state_pos: torch.Tensor | None,
+    conv_dilation: int,
+    conv_activation: str,
+    *,
+    has_pending: bool,
+    dims: tuple[
+        int | torch.SymInt,
+        int | torch.SymInt,
+        int | torch.SymInt,
+        int | torch.SymInt,
+        int | torch.SymInt,
+    ],
+    dtype: torch.dtype,
+    device: torch.device,
+    state_indices: torch.Tensor | None,
+    commit: bool,
+) -> tuple[torch.Tensor | None, bool]:
+    validate_nonnegative_int(conv_dilation, "gated_delta_net conv_dilation must be a positive int")
+    if isinstance(conv_dilation, torch.SymInt):
+        torch._check(conv_dilation >= 1, lambda: "gated_delta_net conv_dilation must be >= 1")
+    elif conv_dilation < 1:
+        raise ValueError(f"gated_delta_net conv_dilation must be >= 1, got {conv_dilation}")
+    if conv_activation not in _VALID_CONV_ACTIVATIONS:
+        raise ValueError(
+            f"gated_delta_net conv_activation must be one of {sorted(_VALID_CONV_ACTIVATIONS)}, "
+            f"got {conv_activation!r}"
+        )
+    if conv_weight is None:
+        if any(t is not None for t in (conv_bias, conv_state, conv_state_pos)):
+            raise ValueError(
+                "conv_bias, conv_state, and conv_state_pos require conv_weight to be provided"
+            )
+        return None, False
+    if has_pending:
+        raise ValueError("conv_weight cannot be combined with pending_* replay")
+
+    batch, h_k, d_k, h_v, d_v = dims
+    conv_channels = 2 * h_k * d_k + h_v * d_v
+    weight_2d, kernel_size = _validate_conv_weight_bias(
+        conv_weight, conv_bias, channels=conv_channels, dtype=dtype, device=device
+    )
+    state_len = (kernel_size - 1) * conv_dilation
+    has_state_len = True if isinstance(state_len, torch.SymInt) else state_len > 0
+    will_mutate_conv = conv_state is not None and has_state_len and commit
+    if conv_state is not None:
+        if conv_state_pos is None:
+            raise ValueError(
+                "gated_delta_net conv_state requires conv_state_pos (ring-buffered conv state)"
+            )
+        _validate_int32_1d(conv_state_pos, name="conv_state_pos", batch=batch, device=device)
+        _validate_conv_state(
+            conv_state,
+            batch=batch,
+            state_len=state_len,
+            channels=conv_channels,
+            dtype=dtype,
+            device=device,
+            state_indices=state_indices,
+            will_mutate=will_mutate_conv,
+            is_ring=True,
+        )
+    elif conv_state_pos is not None:
+        raise ValueError("conv_state_pos requires conv_state to be provided")
+    return weight_2d, will_mutate_conv
+
+
+def _check_no_storage_overlap(
+    target: torch.Tensor,
+    target_name: str,
+    read_tensors: tuple[tuple[str, torch.Tensor | None], ...],
+) -> None:
+    if torch.compiler.is_compiling():
+        return
+    for name, read_tensor in read_tensors:
+        if read_tensor is not None and _tensors_may_overlap(read_tensor, target):
+            raise ValueError(f"{name} must not overlap {target_name} in storage")
+
+
 def _validate_gated_delta_net(  # noqa: PLR0913, PLR0917 - mirrors custom_op schema
     query: torch.Tensor,
     key: torch.Tensor,
@@ -330,7 +415,13 @@ def _validate_gated_delta_net(  # noqa: PLR0913, PLR0917 - mirrors custom_op sch
     norm_weight_offset: float | None,
     norm_gate: torch.Tensor | None,
     norm_gate_type: str,
-) -> tuple[float | None, float, float | None, float | None]:
+    conv_weight: torch.Tensor | None = None,
+    conv_bias: torch.Tensor | None = None,
+    conv_state: torch.Tensor | None = None,
+    conv_state_pos: torch.Tensor | None = None,
+    conv_dilation: int = 1,
+    conv_activation: str = "silu",
+) -> tuple[float | None, float, float | None, float | None, torch.Tensor | None]:
     """Validate all ``gated_delta_net`` metadata before mutating any state."""
     if not isinstance(use_qk_l2norm, bool):
         raise TypeError(f"use_qk_l2norm must be a bool, got {type(use_qk_l2norm).__name__}")
@@ -379,9 +470,45 @@ def _validate_gated_delta_net(  # noqa: PLR0913, PLR0917 - mirrors custom_op sch
     )
 
     if state_indices is not None:
-        if state is None:
-            raise ValueError("state_indices requires state to be provided")
+        if state is None and conv_state is None:
+            raise ValueError("state_indices requires state or conv_state to be provided")
         _validate_int32_1d(state_indices, name="state_indices", batch=batch, device=device)
+
+    conv_weight_2d, will_mutate_conv = _validate_gdn_conv(
+        conv_weight,
+        conv_bias,
+        conv_state,
+        conv_state_pos,
+        conv_dilation,
+        conv_activation,
+        has_pending=pending_key is not None,
+        dims=(batch, h_k, d_k, h_v, d_v),
+        dtype=dtype,
+        device=device,
+        state_indices=state_indices,
+        commit=commit,
+    )
+
+    read_tensors: tuple[tuple[str, torch.Tensor | None], ...] = (
+        ("query", query),
+        ("key", key),
+        ("value", value),
+        ("g", g),
+        ("beta", beta),
+        ("a_log", a_log),
+        ("dt_bias", dt_bias),
+        ("norm_weight", norm_weight),
+        ("norm_gate", norm_gate),
+        ("state_indices", state_indices),
+        ("pending_key", pending_key),
+        ("pending_value", pending_value),
+        ("pending_g", pending_g),
+        ("pending_beta", pending_beta),
+        ("pending_len", pending_len),
+        ("conv_weight", conv_weight),
+        ("conv_bias", conv_bias),
+        ("conv_state_pos", conv_state_pos),
+    )
 
     if state is not None:
         will_mutate = commit or pending_key is not None
@@ -395,31 +522,16 @@ def _validate_gated_delta_net(  # noqa: PLR0913, PLR0917 - mirrors custom_op sch
             state_indices=state_indices,
             will_mutate=will_mutate,
         )
-        if will_mutate and not torch.compiler.is_compiling():
-            for name, read_tensor in (
-                ("query", query),
-                ("key", key),
-                ("value", value),
-                ("g", g),
-                ("beta", beta),
-                ("a_log", a_log),
-                ("dt_bias", dt_bias),
-                ("norm_weight", norm_weight),
-                ("norm_gate", norm_gate),
-                ("state_indices", state_indices),
-                ("pending_key", pending_key),
-                ("pending_value", pending_value),
-                ("pending_g", pending_g),
-                ("pending_beta", pending_beta),
-                ("pending_len", pending_len),
-            ):
-                if read_tensor is not None and _tensors_may_overlap(read_tensor, state):
-                    raise ValueError(f"{name} must not overlap state in storage")
+        if will_mutate:
+            _check_no_storage_overlap(state, "state", (*read_tensors, ("conv_state", conv_state)))
 
-    return resolved_scale, resolved_eps, resolved_norm_eps, resolved_norm_offset
+    if conv_state is not None and will_mutate_conv:
+        _check_no_storage_overlap(conv_state, "conv_state", (*read_tensors, ("state", state)))
+
+    return resolved_scale, resolved_eps, resolved_norm_eps, resolved_norm_offset, conv_weight_2d
 
 
-@torch.library.custom_op("piper_kernels::gated_delta_net", mutates_args=("state",))
+@torch.library.custom_op("piper_kernels::gated_delta_net", mutates_args=("state", "conv_state"))
 def _gated_delta_net_op(  # noqa: PLR0913, PLR0917 - PyTorch custom_op schema requires flat positional args
     query: torch.Tensor,
     key: torch.Tensor,
@@ -444,6 +556,12 @@ def _gated_delta_net_op(  # noqa: PLR0913, PLR0917 - PyTorch custom_op schema re
     norm_weight_offset: float | None,
     norm_gate: torch.Tensor | None,
     norm_gate_type: str,
+    conv_weight: torch.Tensor | None = None,
+    conv_bias: torch.Tensor | None = None,
+    conv_state: torch.Tensor | None = None,
+    conv_state_pos: torch.Tensor | None = None,
+    conv_dilation: int = 1,
+    conv_activation: str = "silu",
 ) -> torch.Tensor:
     tensors = (
         query,
@@ -462,13 +580,17 @@ def _gated_delta_net_op(  # noqa: PLR0913, PLR0917 - PyTorch custom_op schema re
         dt_bias,
         norm_weight,
         norm_gate,
+        conv_weight,
+        conv_bias,
+        conv_state,
+        conv_state_pos,
     )
     cached = _VALIDATED_GDN.get()
     if cached is not None:
         _VALIDATED_GDN.set(None)
     if cached is None or cached != tuple(id(t) for t in tensors):
         _reject_autograd(*tensors, operator="gated_delta_net")
-        scale, l2norm_eps, norm_eps, norm_weight_offset = _validate_gated_delta_net(
+        scale, l2norm_eps, norm_eps, norm_weight_offset, conv_weight_2d = _validate_gated_delta_net(
             query,
             key,
             value,
@@ -492,6 +614,18 @@ def _gated_delta_net_op(  # noqa: PLR0913, PLR0917 - PyTorch custom_op schema re
             norm_weight_offset,
             norm_gate,
             norm_gate_type,
+            conv_weight,
+            conv_bias,
+            conv_state,
+            conv_state_pos,
+            conv_dilation,
+            conv_activation,
+        )
+    else:
+        conv_weight_2d = (
+            conv_weight.squeeze(1)
+            if conv_weight is not None and conv_weight.ndim == 3
+            else conv_weight
         )
 
     batch, seq_len, _h_k, d_k = query.shape
@@ -511,6 +645,7 @@ def _gated_delta_net_op(  # noqa: PLR0913, PLR0917 - PyTorch custom_op schema re
             f"gated_delta_net requires 1 <= d_k <= 256 for Triton execution, got d_k={d_k}"
         )
     gate_type: NormGateType = "silu" if norm_gate_type == "silu" else "sigmoid"
+    conv_act: ConvActivation = "silu" if conv_activation == "silu" else "none"
     return triton_gdn.gated_delta_net_triton(
         query,
         key,
@@ -535,6 +670,12 @@ def _gated_delta_net_op(  # noqa: PLR0913, PLR0917 - PyTorch custom_op schema re
         pending_beta=pending_beta,
         pending_len=pending_len,
         commit=commit,
+        conv_weight=conv_weight_2d,
+        conv_bias=conv_bias,
+        conv_state=conv_state,
+        conv_state_pos=conv_state_pos,
+        conv_dilation=conv_dilation,
+        conv_activation=conv_act,
     )
 
 
@@ -563,6 +704,12 @@ def _gated_delta_net_fake(  # noqa: PLR0913, PLR0917 - mirrors custom_op schema
     norm_weight_offset: float | None,
     norm_gate: torch.Tensor | None,
     norm_gate_type: str,
+    conv_weight: torch.Tensor | None = None,
+    conv_bias: torch.Tensor | None = None,
+    conv_state: torch.Tensor | None = None,
+    conv_state_pos: torch.Tensor | None = None,
+    conv_dilation: int = 1,
+    conv_activation: str = "silu",
 ) -> torch.Tensor:
     tensors = (
         query,
@@ -581,6 +728,10 @@ def _gated_delta_net_fake(  # noqa: PLR0913, PLR0917 - mirrors custom_op schema
         dt_bias,
         norm_weight,
         norm_gate,
+        conv_weight,
+        conv_bias,
+        conv_state,
+        conv_state_pos,
     )
     _reject_autograd(*tensors, operator="gated_delta_net")
     _validate_gated_delta_net(
@@ -607,6 +758,12 @@ def _gated_delta_net_fake(  # noqa: PLR0913, PLR0917 - mirrors custom_op schema
         norm_weight_offset,
         norm_gate,
         norm_gate_type,
+        conv_weight,
+        conv_bias,
+        conv_state,
+        conv_state_pos,
+        conv_dilation,
+        conv_activation,
     )
     return torch.empty(
         (query.shape[0], query.shape[1], value.shape[2], value.shape[3]),
@@ -640,6 +797,12 @@ def gated_delta_net(  # noqa: PLR0913 - unified decode/prefill/MTP operator sign
     pending_beta: torch.Tensor | None = None,
     pending_len: torch.Tensor | None = None,
     commit: bool = True,
+    conv_weight: torch.Tensor | None = None,
+    conv_bias: torch.Tensor | None = None,
+    conv_state: torch.Tensor | None = None,
+    conv_state_pos: torch.Tensor | None = None,
+    conv_dilation: int = 1,
+    conv_activation: ConvActivation = "silu",
 ) -> torch.Tensor:
     """Apply Gated DeltaNet recurrence across decode, MTP verify, and chunked prefill.
 
@@ -685,12 +848,13 @@ def gated_delta_net(  # noqa: PLR0913 - unified decode/prefill/MTP operator sign
             ``float32`` (recommended), ``bfloat16``, or ``float16`` with contiguous ``d_v``
             and non-overlapping slots. Mutated in place when ``commit=True`` or pending
             replay tensors are provided.
-        state_indices: Optional 1-D ``int32`` slot mapping ``[batch]`` into ``state``;
-            indices ``< 0`` or ``>= num_slots`` start from zero state and skip writeback.
-            For mutating calls (``commit=True`` or ``pending_*`` provided), valid in-range
-            slot indices within a batch must be distinct (an unchecked caller precondition
-            to avoid inference-time content scans or host readbacks; duplicate out-of-range
-            guard slots are allowed). When ``None``, row ``b`` maps to ``state[b]``.
+        state_indices: Optional 1-D ``int32`` slot mapping ``[batch]`` into ``state``
+            and/or ``conv_state``; indices ``< 0`` or ``>= num_slots`` start from zero
+            state and skip writeback. For mutating calls (``commit=True`` or ``pending_*``
+            provided), valid in-range slot indices within a batch must be distinct (an
+            unchecked caller precondition to avoid inference-time content scans or host
+            readbacks; duplicate out-of-range guard slots are allowed). When ``None``,
+            row ``b`` maps to slot ``b``.
         pending_key: Optional uncommitted draft keys ``[batch, pending_cap, h_k, d_k]``.
         pending_value: Optional uncommitted draft values ``[batch, pending_cap, h_v, d_v]``.
         pending_g: Optional uncommitted draft decay ``[batch, pending_cap, h_v]``
@@ -700,10 +864,31 @@ def gated_delta_net(  # noqa: PLR0913 - unified decode/prefill/MTP operator sign
             (precomputed when ``a_log is None``, raw ``b`` when ``a_log`` is set).
         pending_len: Optional 1-D ``int32`` accepted prefix counts ``[batch]`` clamped to
             ``[0, pending_cap]``, replayed into ``state`` before evaluating ``query/key/value``.
-        commit: When ``True`` (default), commit ``state`` through ``pending_*`` (if provided)
-            and the current inputs. When ``False``, evaluate the current inputs read-only
-            while committing only ``pending_*[:pending_len]`` (leaving ``state`` untouched
-            when ``pending_*`` is ``None``).
+        commit: When ``True`` (default), commit ``state`` (and ``conv_state``) through
+            ``pending_*`` (if provided) and the current inputs. When ``False``, evaluate
+            the current inputs read-only while committing only ``pending_*[:pending_len]``
+            (leaving state untouched when ``pending_*`` is ``None``).
+        conv_weight: Optional causal depthwise 1-D convolution weights of shape
+            ``[channels, kernel_size]`` or ``[channels, 1, kernel_size]`` where
+            ``channels = 2 * h_k * d_k + h_v * d_v`` ordered ``[Q, K, V]``. Enables
+            fused ``causal_conv1d`` directly inside ``M=1`` (and race-free short-seq)
+            recurrent decode, and seamless ring-mode ``causal_conv1d`` + chunked prefill
+            for longer sequences. Cannot be combined with ``pending_*``.
+        conv_bias: Optional 1-D bias ``[channels]`` for fused ``causal_conv1d``
+            (requires ``conv_weight``).
+        conv_state: Optional caller-owned circular ring buffer of shape
+            ``[num_slots, ring_size, channels]`` in ``query.dtype`` with
+            ``ring_size >= (kernel_size - 1) * conv_dilation + 1`` (e.g., ``ring_size=4``
+            for ``kernel_size=4, conv_dilation=1``). Requires ``conv_weight`` and
+            ``conv_state_pos``; mutated in place when ``commit=True`` and ``state_len > 0``.
+        conv_state_pos: Optional read-only 1-D ``int32`` ring cursor ``[batch]`` (token
+            position modulo ``ring_size`` before this step; requires ``conv_state``).
+            Never mutated by ``gated_delta_net``, enabling single-graph CUDA/HIP Graph
+            decode replay with zero cross-CTA races.
+        conv_dilation: Positive integer tap spacing for fused ``causal_conv1d``;
+            defaults to ``1``.
+        conv_activation: Activation applied after fused ``causal_conv1d`` (``"silu"``
+            or ``"none"``; defaults to ``"silu"``).
 
     Returns:
         Output activations of shape ``[batch, seq_len, h_v, d_v]`` in ``query.dtype``.
@@ -729,9 +914,13 @@ def gated_delta_net(  # noqa: PLR0913 - unified decode/prefill/MTP operator sign
         dt_bias,
         norm_weight,
         norm_gate,
+        conv_weight,
+        conv_bias,
+        conv_state,
+        conv_state_pos,
     )
     _reject_autograd(*tensors, operator="gated_delta_net")
-    resolved_scale, resolved_eps, resolved_norm_eps, resolved_norm_offset = (
+    resolved_scale, resolved_eps, resolved_norm_eps, resolved_norm_offset, _ = (
         _validate_gated_delta_net(
             query,
             key,
@@ -756,6 +945,12 @@ def gated_delta_net(  # noqa: PLR0913 - unified decode/prefill/MTP operator sign
             norm_weight_offset,
             norm_gate,
             norm_gate_type,
+            conv_weight,
+            conv_bias,
+            conv_state,
+            conv_state_pos,
+            conv_dilation,
+            conv_activation,
         )
     )
     if query.device.type not in ("cuda", "meta"):
@@ -786,6 +981,12 @@ def gated_delta_net(  # noqa: PLR0913 - unified decode/prefill/MTP operator sign
         resolved_norm_offset,
         norm_gate,
         norm_gate_type,
+        conv_weight,
+        conv_bias,
+        conv_state,
+        conv_state_pos,
+        conv_dilation,
+        conv_activation,
     )
     if _is_fake_or_compiling(tensors):
         return torch.ops.piper_kernels.gated_delta_net.default(*op_args)

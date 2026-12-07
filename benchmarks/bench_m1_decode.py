@@ -13,6 +13,8 @@ from triton import knobs as triton_knobs
 
 from piper_kernels.ops import (
     MoERouterScoring,
+    causal_conv1d,
+    gated_delta_net,
     linear_prepared,
     linear_projections,
     moe_ffn,
@@ -883,11 +885,266 @@ def _bench_linear_trellis(
         del w_pool, fns
 
 
+@dataclass(frozen=True, slots=True)
+class _GdnConvCase:
+    label: str
+    batch: int
+    seq_len: int
+    h_k: int
+    h_v: int
+    d_k: int
+    d_v: int
+    kernel_size: int = 4
+    ring_size: int = 4
+    with_norm: bool = False
+
+
+_GDN_CONV_CASES: tuple[_GdnConvCase, ...] = (
+    _GdnConvCase("Qwen4-35B M=1 16->32 d128 k4", 1, 1, 16, 32, 128, 128, 4, 4, False),
+    _GdnConvCase("Qwen4-35B M=1 16->32 d128 k4 +norm", 1, 1, 16, 32, 128, 128, 4, 4, True),
+    _GdnConvCase("Qwen4 M=1 16->48 d128 k4", 1, 1, 16, 48, 128, 128, 4, 4, False),
+    _GdnConvCase("Qwen4 M=1 16->48 d128 k4 +norm", 1, 1, 16, 48, 128, 128, 4, 4, True),
+    _GdnConvCase("Qwen4-35B M=4 16->32 d128 k4 +norm", 1, 4, 16, 32, 128, 128, 4, 4, True),
+    _GdnConvCase("Qwen4-35B B=4 M=1 16->32 d128 k4 +norm", 4, 1, 16, 32, 128, 128, 4, 4, True),
+)
+
+
+@dataclass(frozen=True, slots=True)
+class _GdnConvInputs:
+    case: _GdnConvCase
+    qkv: torch.Tensor
+    q: torch.Tensor
+    k: torch.Tensor
+    v: torch.Tensor
+    a: torch.Tensor
+    beta: torch.Tensor
+    a_log: torch.Tensor
+    dt_bias: torch.Tensor
+    nw: torch.Tensor | None
+    z: torch.Tensor | None
+    cpos: torch.Tensor
+
+
+def _make_gdn_inputs(case: _GdnConvCase, device: torch.device) -> _GdnConvInputs:
+    qk_dim = case.h_k * case.d_k
+    c_dim = 2 * qk_dim + case.h_v * case.d_v
+    qkv = torch.randn((case.batch, case.seq_len, c_dim), device=device, dtype=torch.bfloat16)
+    qkv.mul_(0.1)
+    return _GdnConvInputs(
+        case=case,
+        qkv=qkv,
+        q=qkv[:, :, :qk_dim].view(case.batch, case.seq_len, case.h_k, case.d_k),
+        k=qkv[:, :, qk_dim : 2 * qk_dim].view(case.batch, case.seq_len, case.h_k, case.d_k),
+        v=qkv[:, :, 2 * qk_dim :].view(case.batch, case.seq_len, case.h_v, case.d_v),
+        a=torch.full(
+            (case.batch, case.seq_len, case.h_v), -0.5, device=device, dtype=torch.float32
+        ),
+        beta=torch.zeros((case.batch, case.seq_len, case.h_v), device=device, dtype=torch.float32),
+        a_log=torch.full((case.h_v,), -1.5, device=device, dtype=torch.float32),
+        dt_bias=torch.zeros((case.h_v,), device=device, dtype=torch.float32),
+        nw=torch.ones((case.d_v,), device=device, dtype=torch.bfloat16) if case.with_norm else None,
+        z=(
+            torch.randn(
+                (case.batch, case.seq_len, case.h_v, case.d_v),
+                device=device,
+                dtype=torch.bfloat16,
+            )
+            * 0.25
+            if case.with_norm
+            else None
+        ),
+        cpos=torch.full((case.batch,), case.kernel_size - 1, device=device, dtype=torch.int32),
+    )
+
+
+def _make_gdn_unfused_call(
+    inp: _GdnConvInputs,
+    cw: torch.Tensor,
+    cb: torch.Tensor,
+    cs: torch.Tensor,
+    state: torch.Tensor,
+) -> Callable[[], object]:
+    case = inp.case
+    qk_dim = case.h_k * case.d_k
+    norm_eps = 1e-6 if case.with_norm else None
+
+    def _call() -> torch.Tensor:
+        y = causal_conv1d(inp.qkv, cw, cb, conv_state=cs, commit=True)
+        q = y[:, :, :qk_dim].view(case.batch, case.seq_len, case.h_k, case.d_k)
+        k = y[:, :, qk_dim : 2 * qk_dim].view(case.batch, case.seq_len, case.h_k, case.d_k)
+        v = y[:, :, 2 * qk_dim :].view(case.batch, case.seq_len, case.h_v, case.d_v)
+        return gated_delta_net(
+            q,
+            k,
+            v,
+            inp.a,
+            inp.beta,
+            a_log=inp.a_log,
+            dt_bias=inp.dt_bias,
+            norm_weight=inp.nw,
+            norm_eps=norm_eps,
+            norm_gate=inp.z,
+            state=state,
+            commit=True,
+        )
+
+    return _call
+
+
+def _make_gdn_fused_call(
+    inp: _GdnConvInputs,
+    cw: torch.Tensor,
+    cb: torch.Tensor,
+    cs_ring: torch.Tensor,
+    state: torch.Tensor,
+) -> Callable[[], object]:
+    norm_eps = 1e-6 if inp.case.with_norm else None
+    return lambda: gated_delta_net(
+        inp.q,
+        inp.k,
+        inp.v,
+        inp.a,
+        inp.beta,
+        a_log=inp.a_log,
+        dt_bias=inp.dt_bias,
+        norm_weight=inp.nw,
+        norm_eps=norm_eps,
+        norm_gate=inp.z,
+        state=state,
+        conv_weight=cw,
+        conv_bias=cb,
+        conv_state=cs_ring,
+        conv_state_pos=inp.cpos,
+        commit=True,
+    )
+
+
+def _gdn_conv_traffic_bytes(case: _GdnConvCase) -> tuple[int, int]:
+    """Return ``(fused_rw_bytes, per_slot_pool_bytes)`` for one GDN+conv decode case."""
+    qk_dim = case.h_k * case.d_k
+    v_dim = case.h_v * case.d_v
+    c_dim = 2 * qk_dim + v_dim
+    state_len = case.kernel_size - 1
+    state_bytes = case.batch * case.h_v * case.d_k * case.d_v * 4
+    conv_rw_bytes = case.batch * (state_len + min(case.seq_len, state_len)) * c_dim * 2
+    conv_w_bytes = (c_dim * case.kernel_size + c_dim) * 2
+    io_bytes = (
+        case.batch * case.seq_len * (c_dim + v_dim + (v_dim if case.with_norm else 0)) * 2
+        + (case.d_v * 2 if case.with_norm else 0)
+        + (case.batch * case.seq_len * case.h_v * 2 + case.h_v * 2) * 4
+    )
+    total_bytes = 2 * state_bytes + conv_rw_bytes + conv_w_bytes + io_bytes
+    per_slot_bytes = state_bytes + case.batch * case.ring_size * c_dim * 2 + conv_w_bytes
+    return total_bytes, per_slot_bytes
+
+
+def _bench_gdn_conv(
+    device: torch.device,
+    *,
+    cudagraph: bool,
+    cold: bool,
+    cache_mult: float,
+    iters: int,
+) -> None:
+    llc_bytes = _last_level_cache_bytes(device)
+    target_pool_bytes = int(llc_bytes * cache_mult) if cold else 0
+    mode = f"{'cudagraph' if cudagraph else 'eager'}, {'cold' if cold else 'warm'}"
+    print(
+        f"\n=== gdn_conv decode ({mode}, LLC={llc_bytes // _MIB} MiB, "
+        f"target_pool={target_pool_bytes // _MIB} MiB, {torch.cuda.get_device_name(device)}) ==="
+    )
+    print(
+        f"{'Workload':40s} {'Pool':>4s} {'Bytes':>8s} "
+        f"{'Unf us':>8s} {'Fus us':>8s} {'Spd':>6s} {'GB/s':>7s}  {'Fused kernels'}"
+    )
+
+    for case in _GDN_CONV_CASES:
+        c_dim = 2 * case.h_k * case.d_k + case.h_v * case.d_v
+        state_len = case.kernel_size - 1
+        total_bytes, per_slot_bytes = _gdn_conv_traffic_bytes(case)
+        pool_size = (
+            max(4, (target_pool_bytes + per_slot_bytes - 1) // per_slot_bytes) if cold else 16
+        )
+        alloc_count = pool_size if cold else 1
+        inp = _make_gdn_inputs(case, device)
+
+        cw_pool = [
+            torch.randn((c_dim, case.kernel_size), device=device, dtype=torch.bfloat16) * 0.25
+            for _ in range(alloc_count)
+        ]
+        cb_pool = [
+            torch.randn((c_dim,), device=device, dtype=torch.bfloat16) * 0.05
+            for _ in range(alloc_count)
+        ]
+        state_pool = [
+            torch.randn(
+                (case.batch, case.h_v, case.d_k, case.d_v), device=device, dtype=torch.float32
+            )
+            * 0.05
+            for _ in range(alloc_count)
+        ]
+        cs_shift_pool = [
+            torch.randn((case.batch, state_len, c_dim), device=device, dtype=torch.bfloat16) * 0.1
+            for _ in range(alloc_count)
+        ]
+        cs_ring_pool = [
+            torch.randn((case.batch, case.ring_size, c_dim), device=device, dtype=torch.bfloat16)
+            * 0.1
+            for _ in range(alloc_count)
+        ]
+
+        unfused_fns = [
+            _make_gdn_unfused_call(
+                inp,
+                cw_pool[s if cold else 0],
+                cb_pool[s if cold else 0],
+                cs_shift_pool[s if cold else 0],
+                state_pool[s if cold else 0],
+            )
+            for s in range(pool_size)
+        ]
+        fused_fns = [
+            _make_gdn_fused_call(
+                inp,
+                cw_pool[s if cold else 0],
+                cb_pool[s if cold else 0],
+                cs_ring_pool[s if cold else 0],
+                state_pool[s if cold else 0],
+            )
+            for s in range(pool_size)
+        ]
+
+        with torch.inference_mode():
+            unfused_fns[0]()
+            fused_fns[0]()
+            torch.cuda.synchronize()
+            with _capture_triton_launches() as unf_launched:
+                unfused_fns[0]()
+                torch.cuda.synchronize()
+            with _capture_triton_launches() as fus_launched:
+                fused_fns[0]()
+                torch.cuda.synchronize()
+            _stabilize_gpu_clocks(device)
+            unf_us = _bench_pool_us(unfused_fns, warmup=4, iters=iters, cudagraph=cudagraph)
+            fus_us = _bench_pool_us(fused_fns, warmup=4, iters=iters, cudagraph=cudagraph)
+
+        bw_gbs = total_bytes / (fus_us * 1e-6) / 1e9
+        speedup = unf_us / fus_us
+        kernel_summary = (
+            f"{len(fus_launched)}x [{', '.join(fus_launched)}] (vs {len(unf_launched)}x)"
+        )
+        print(
+            f"{case.label:40s} {pool_size:4d} {total_bytes / _MIB:6.2f}MB "
+            f"{unf_us:8.2f} {fus_us:8.2f} {speedup:5.2f}x {bw_gbs:7.1f}  {kernel_summary}"
+        )
+        del cw_pool, cb_pool, state_pool, cs_shift_pool, cs_ring_pool, unfused_fns, fused_fns
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--op",
-        choices=("all", "moe_router", "moe_trellis", "prepare_input", "linear_trellis"),
+        choices=("all", "moe_router", "moe_trellis", "prepare_input", "linear_trellis", "gdn_conv"),
         default="all",
         help="operator subset to benchmark",
     )
@@ -933,6 +1190,14 @@ def main(argv: list[str] | None = None) -> int:
         )
     if args.op in ("all", "linear_trellis"):
         _bench_linear_trellis(
+            device,
+            cudagraph=args.cudagraph,
+            cold=not args.warm,
+            cache_mult=args.cache_mult,
+            iters=args.iters,
+        )
+    if args.op in ("all", "gdn_conv"):
+        _bench_gdn_conv(
             device,
             cudagraph=args.cudagraph,
             cold=not args.warm,

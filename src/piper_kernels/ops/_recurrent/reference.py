@@ -120,7 +120,106 @@ def _write_state_rows(
     state.copy_(padded[:num_slots])
 
 
-def causal_conv1d_reference(
+def _read_conv_state(
+    batch: int,
+    state_len: int,
+    channels: int,
+    *,
+    dtype: torch.dtype,
+    device: torch.device,
+    conv_state: torch.Tensor | None,
+    conv_state_pos: torch.Tensor | None,
+    state_indices: torch.Tensor | None,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor | None,
+    torch.Tensor | None,
+    torch.Tensor | None,
+    int,
+    torch.Tensor | None,
+]:
+    """Read initial shift-buffer or ring-buffer conv history without host readbacks."""
+    if conv_state is not None and conv_state_pos is not None:
+        ring_size = conv_state.shape[1]
+        old_ring, valid_slot, safe_slots, num_slots = _read_state_rows(
+            batch,
+            (ring_size, channels),
+            dtype=dtype,
+            device=device,
+            state=conv_state,
+            state_indices=state_indices,
+        )
+        pos_i64 = conv_state_pos.to(torch.int64)
+        if state_len > 0:
+            s_offs = torch.arange(state_len, device=device, dtype=torch.int64)
+            read_idx = torch.remainder(
+                pos_i64.unsqueeze(1) - state_len + s_offs.unsqueeze(0), ring_size
+            )
+            old_state = torch.gather(
+                old_ring, 1, read_idx.unsqueeze(-1).expand(batch, state_len, channels)
+            )
+        else:
+            old_state = torch.zeros((batch, 0, channels), dtype=dtype, device=device)
+        return old_state, valid_slot, safe_slots, old_ring, num_slots, pos_i64
+    old_state, valid_slot, safe_slots, num_slots = _read_state_rows(
+        batch,
+        (state_len, channels),
+        dtype=dtype,
+        device=device,
+        state=conv_state,
+        state_indices=state_indices,
+    )
+    return old_state, valid_slot, safe_slots, None, num_slots, None
+
+
+def _write_conv_ring_state(
+    conv_state: torch.Tensor,
+    old_ring: torch.Tensor,
+    old_state: torch.Tensor,
+    pending_x: torch.Tensor | None,
+    x: torch.Tensor,
+    *,
+    pos_i64: torch.Tensor,
+    state_len: int,
+    p_len: torch.Tensor,
+    commit_steps: torch.Tensor,
+    slot_meta: tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None, int],
+) -> None:
+    """Commit only the last ``min(commit_steps, state_len)`` new tokens into ring ``conv_state``."""
+    state_indices, valid_slot, safe_slots, num_slots = slot_meta
+    batch, channels = x.shape[0], x.shape[2]
+    ring_size = conv_state.shape[1]
+    new_ring = old_ring.clone()
+    k_write = commit_steps.clamp(max=state_len)
+    start_j = commit_steps - k_write
+    for step in range(state_len):
+        active = step < k_write
+        j = start_j + step
+        tok = _gather_virtual_tokens(
+            (state_len + j).unsqueeze(1),
+            old_state,
+            pending_x,
+            x,
+            state_len=state_len,
+            p_len=p_len,
+        )
+        dst_idx = (
+            torch.remainder(pos_i64 + j, ring_size).view(batch, 1, 1).expand(batch, 1, channels)
+        )
+        prev_tok = torch.gather(new_ring, 1, dst_idx)
+        merged = torch.where(active.view(batch, 1, 1), tok, prev_tok)
+        new_ring = new_ring.scatter(1, dst_idx, merged)
+    _write_state_rows(
+        conv_state,
+        new_ring,
+        state_indices,
+        valid_slot=valid_slot,
+        safe_slots=safe_slots,
+        num_slots=num_slots,
+    )
+
+
+def causal_conv1d_reference(  # noqa: PLR0913 - mirrors public causal_conv1d API
     x: torch.Tensor,
     weight: torch.Tensor,
     bias: torch.Tensor | None = None,
@@ -128,6 +227,7 @@ def causal_conv1d_reference(
     dilation: int = 1,
     activation: ConvActivation = "none",
     conv_state: torch.Tensor | None = None,
+    conv_state_pos: torch.Tensor | None = None,
     state_indices: torch.Tensor | None = None,
     pending_x: torch.Tensor | None = None,
     pending_len: torch.Tensor | None = None,
@@ -143,12 +243,14 @@ def causal_conv1d_reference(
         return torch.empty_like(x)
 
     device = x.device
-    old_state, valid_slot, safe_slots, num_slots = _read_state_rows(
+    old_state, valid_slot, safe_slots, old_ring, num_slots, pos_i64 = _read_conv_state(
         batch,
-        (state_len, channels),
+        state_len,
+        channels,
         dtype=x.dtype,
         device=device,
-        state=conv_state,
+        conv_state=conv_state,
+        conv_state_pos=conv_state_pos,
         state_indices=state_indices,
     )
     if pending_x is None:
@@ -178,19 +280,33 @@ def causal_conv1d_reference(
 
         if conv_state is not None and state_len > 0 and (commit or pending_x is not None):
             commit_steps = p_len + (seq_len if commit else 0)
-            s_offs = torch.arange(state_len, device=device, dtype=torch.int64)
-            state_pos = commit_steps.unsqueeze(1) + s_offs.unsqueeze(0)
-            new_state = _gather_virtual_tokens(
-                state_pos, old_state, pending_x, x, state_len=state_len, p_len=p_len
-            )
-            _write_state_rows(
-                conv_state,
-                new_state,
-                state_indices,
-                valid_slot=valid_slot,
-                safe_slots=safe_slots,
-                num_slots=num_slots,
-            )
+            if old_ring is not None and pos_i64 is not None:
+                _write_conv_ring_state(
+                    conv_state,
+                    old_ring,
+                    old_state,
+                    pending_x,
+                    x,
+                    pos_i64=pos_i64,
+                    state_len=state_len,
+                    p_len=p_len,
+                    commit_steps=commit_steps,
+                    slot_meta=(state_indices, valid_slot, safe_slots, num_slots),
+                )
+            else:
+                s_offs = torch.arange(state_len, device=device, dtype=torch.int64)
+                state_pos = commit_steps.unsqueeze(1) + s_offs.unsqueeze(0)
+                new_state = _gather_virtual_tokens(
+                    state_pos, old_state, pending_x, x, state_len=state_len, p_len=p_len
+                )
+                _write_state_rows(
+                    conv_state,
+                    new_state,
+                    state_indices,
+                    valid_slot=valid_slot,
+                    safe_slots=safe_slots,
+                    num_slots=num_slots,
+                )
 
     return output
 
@@ -261,6 +377,48 @@ def _resolve_gdn_gates_f32(
     return (g.to(torch.float32) if g is not None else None), beta.to(torch.float32)
 
 
+def _apply_gdn_conv_reference(
+    qkv_tensors: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+    conv_weight: torch.Tensor,
+    conv_bias: torch.Tensor | None,
+    *,
+    conv_state: torch.Tensor | None,
+    conv_state_pos: torch.Tensor | None,
+    state_indices: torch.Tensor | None,
+    conv_dilation: int,
+    conv_activation: ConvActivation,
+    commit: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    query, key, value = qkv_tensors
+    batch, seq_len, h_k, d_k = query.shape
+    h_v, d_v = value.shape[2], value.shape[3]
+    qk_dim = h_k * d_k
+    qkv = torch.cat(
+        (
+            query.reshape(batch, seq_len, qk_dim),
+            key.reshape(batch, seq_len, qk_dim),
+            value.reshape(batch, seq_len, h_v * d_v),
+        ),
+        dim=-1,
+    )
+    qkv_conv = causal_conv1d_reference(
+        qkv,
+        conv_weight,
+        conv_bias,
+        dilation=conv_dilation,
+        activation=conv_activation,
+        conv_state=conv_state,
+        conv_state_pos=conv_state_pos,
+        state_indices=state_indices,
+        commit=commit,
+    )
+    return (
+        qkv_conv[:, :, :qk_dim].view(batch, seq_len, h_k, d_k),
+        qkv_conv[:, :, qk_dim : 2 * qk_dim].view(batch, seq_len, h_k, d_k),
+        qkv_conv[:, :, 2 * qk_dim :].view(batch, seq_len, h_v, d_v),
+    )
+
+
 def gated_delta_net_reference(  # noqa: PLR0913 - schema matches public gated_delta_net API
     query: torch.Tensor,
     key: torch.Tensor,
@@ -286,6 +444,12 @@ def gated_delta_net_reference(  # noqa: PLR0913 - schema matches public gated_de
     pending_beta: torch.Tensor | None = None,
     pending_len: torch.Tensor | None = None,
     commit: bool = True,
+    conv_weight: torch.Tensor | None = None,
+    conv_bias: torch.Tensor | None = None,
+    conv_state: torch.Tensor | None = None,
+    conv_state_pos: torch.Tensor | None = None,
+    conv_dilation: int = 1,
+    conv_activation: ConvActivation = "silu",
 ) -> torch.Tensor:
     """Step-by-step FP32-accumulated reference for Gated DeltaNet (independent of WY algebra)."""
     batch, seq_len, h_k, d_k = query.shape
@@ -301,6 +465,19 @@ def gated_delta_net_reference(  # noqa: PLR0913 - schema matches public gated_de
 
     if batch == 0:
         return torch.empty((0, seq_len, h_v, d_v), dtype=query.dtype, device=device)
+
+    if conv_weight is not None and seq_len > 0:
+        query, key, value = _apply_gdn_conv_reference(
+            (query, key, value),
+            conv_weight,
+            conv_bias,
+            conv_state=conv_state,
+            conv_state_pos=conv_state_pos,
+            state_indices=state_indices,
+            conv_dilation=conv_dilation,
+            conv_activation=conv_activation,
+            commit=commit,
+        )
 
     gqa_ratio = h_v // h_k
     with _autocast_disabled(device):
