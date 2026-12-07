@@ -14,6 +14,10 @@ import triton.language as tl
 from piper_kernels._rms_norm.triton import _collapse_2d_row_stride
 from piper_kernels._triton.runtime import device_context
 
+from ._amd.hc_prepare_int8 import (
+    hc_down_int8_m1_amd_kernel,
+    hc_up_mix_int8_m1_amd_kernel,
+)
 from ._nvidia.hc_prepare_int8 import (
     hc_down_int8_m1_kernel,
     hc_up_mix_int8_m1_kernel,
@@ -644,6 +648,7 @@ __all__ = [
     "can_launch_hc_gate_mix",
     "can_launch_mhc_combine",
     "can_launch_mhc_prepare",
+    "hc_down_int8_m1_amd_kernel",
     "hc_down_int8_m1_kernel",
     "hc_down_int8_tc_kernel",
     "hc_down_m1_kernel",
@@ -653,6 +658,7 @@ __all__ = [
     "hc_prep_int8_rows_kernel",
     "hc_reduce_act_kernel",
     "hc_reduce_rot_quant_kernel",
+    "hc_up_mix_int8_m1_amd_kernel",
     "hc_up_mix_int8_m1_kernel",
     "hc_up_mix_int8_tc_kernel",
     "hc_up_mix_m1_kernel",

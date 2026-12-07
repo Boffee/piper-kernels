@@ -16,6 +16,7 @@ import triton
 import triton.language as tl
 
 from piper_kernels._rms_norm.triton import _collapse_2d_row_stride
+from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_options
 from piper_kernels._triton.primitives import (
     gdc_launch_dependents,
     gdc_wait,
@@ -23,14 +24,17 @@ from piper_kernels._triton.primitives import (
     round_to_int8,
 )
 from piper_kernels._triton.runtime import device_context, device_sm_count
-from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels._triton.targets import GFX120X_ARCHITECTURES, AcceleratorTarget
 from piper_kernels._triton.warp32 import warp32_launch_config
 from piper_kernels.weights._convrot.int8._packing import fused_preparation_chunks
 from piper_kernels.weights._convrot.int8.tensor import ConvRotInt8Tensor
 from piper_kernels.weights._convrot.triton import rotate_hadamard_groups
 
+from .._amd.hc_prepare_int8 import (
+    hc_down_int8_m1_amd_kernel,
+    hc_up_mix_int8_m1_amd_kernel,
+)
 from .._nvidia.hc_prepare_int8 import (
-    can_launch_hc_prepare_int8_m1_nvidia,
     hc_down_int8_m1_kernel,
     hc_up_mix_int8_m1_kernel,
 )
@@ -647,7 +651,68 @@ def _layout_supports_fused_int8(
     )
 
 
-def _launch_m1_nvidia(
+def _finalize_inject_output(
+    x: torch.Tensor,
+    branch_in: torch.Tensor,
+    inj_out: torch.Tensor,
+    inject_weight: torch.Tensor | None,
+    inject_bias: torch.Tensor | None,
+    *,
+    external_inj: bool,
+    leading_shape: tuple[int | torch.SymInt, ...],
+    num_streams: int,
+    flat_dim: int,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    if inject_weight is None:
+        return branch_in
+    if external_inj:
+        return branch_in, _compute_external_inject(
+            x.reshape(*leading_shape, flat_dim),
+            inject_weight,
+            inject_bias,
+            leading_shape=leading_shape,
+            num_streams=num_streams,
+        )
+    return branch_in, inj_out
+
+
+def _weights_aligned(align_bytes: int, *tensors: torch.Tensor) -> bool:
+    if torch.compiler.is_compiling():
+        return all(
+            not isinstance(offset := t.storage_offset(), torch.SymInt) and offset % align_bytes == 0
+            for t in tensors
+        )
+    return all(
+        t.data_ptr() % align_bytes == 0 and t.storage_offset() % align_bytes == 0 for t in tensors
+    )
+
+
+def _can_launch_m1(
+    target: AcceleratorTarget,
+    down_weight: ConvRotInt8Tensor,
+    up_weight: ConvRotInt8Tensor,
+    *,
+    inject_weight: torch.Tensor | None,
+) -> bool:
+    """Return whether the vendor ``M=1`` ConvRot INT8 fast path can run (layout already checked)."""
+    if target.is_nvidia_cuda and target.cuda_capability_at_least(8):
+        align_bytes = 4
+    elif target.is_hip_architecture(*GFX120X_ARCHITECTURES):
+        align_bytes = 8
+    else:
+        return False
+    if not _weights_aligned(align_bytes, down_weight.qdata, up_weight.qdata):
+        return False
+    if isinstance(inject_weight, ConvRotInt8Tensor):
+        return _weights_aligned(align_bytes, inject_weight.qdata)
+    return inject_weight is None or inject_weight.stride(1) == 1
+
+
+def _dodge_rdna4_wave_cliff(grid_x: int, num_warps: int) -> int:
+    return grid_x + 1 if (grid_x * num_warps) % 2048 == 0 else grid_x
+
+
+def _launch_m1(
     x: torch.Tensor,
     down_weight: ConvRotInt8Tensor,
     up_weight: ConvRotInt8Tensor,
@@ -659,7 +724,7 @@ def _launch_m1_nvidia(
     use_silu: bool,
     target: AcceleratorTarget,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-    """Launch NVIDIA SM80+ 3-kernel ``M=1`` ConvRot INT8 ``hc_prepare`` (PDL on SM100+/SM12x)."""
+    """Launch NVIDIA SM80+ (3-kernel dp4a+PDL) or AMD RDNA4 (2-kernel v_dot4) ``M=1`` path."""
     leading_shape = x.shape[:-2]
     num_streams, hidden_dim = int(x.shape[-2]), int(x.shape[-1])
     rank, flat_dim = int(down_weight.shape[0]), num_streams * hidden_dim
@@ -674,116 +739,187 @@ def _launch_m1_nvidia(
     )
 
     x_flat = x.reshape(flat_dim)
-    partials = torch.empty((sched.active_split_k, n_down), dtype=torch.float32, device=device)
-    hq = torch.empty((rank,), dtype=torch.int8, device=device)
-    hs = torch.empty((1,), dtype=torch.float32, device=device)
     branch_in = torch.empty((*leading_shape, hidden_dim), dtype=x.dtype, device=device)
     inj_out = (
         torch.empty((*leading_shape, num_streams), dtype=x.dtype, device=device)
         if has_fused_inj
         else branch_in
     )
-
-    down_q_u32, down_s = down_weight.qdata.view(torch.uint32), down_weight.scale.view(-1)
-    up_q_u32, up_s = up_weight.qdata.view(torch.uint32), up_weight.scale.view(-1)
+    down_s, up_s = down_weight.scale.view(-1), up_weight.scale.view(-1)
     q_inj = (
         inject_weight
         if (inject_mode == 2 and isinstance(inject_weight, ConvRotInt8Tensor))
         else None
     )
+    sw_inj_row = (
+        int(inject_weight.stride(0)) if inject_mode == 1 and inject_weight is not None else 0
+    )
     block_g = triton.next_power_of_2(num_streams)
-    rank_u32 = rank // 4
-    pdl_opts: dict[str, object] = {"launch_pdl": True} if sched.use_pdl else {}
+    down_act_scale = (
+        down_weight.act_per_tensor_scale if down_weight.act_per_tensor_scale is not None else down_s
+    )
+    up_act_scale = (
+        up_weight.act_per_tensor_scale if up_weight.act_per_tensor_scale is not None else up_s
+    )
 
-    with device_context(device):
-        hc_down_int8_m1_kernel[(triton.cdiv(n_down, sched.down_block_n), sched.active_split_k)](
-            x_flat,
-            down_q_u32,
-            down_s,
-            down_weight.act_per_tensor_scale
-            if down_weight.act_per_tensor_scale is not None
-            else down_s,
-            inject_weight if inject_mode == 1 else x_flat,
-            q_inj.qdata.view(torch.uint32) if q_inj is not None else down_q_u32,
-            q_inj.scale.view(-1) if q_inj is not None else down_s,
-            partials,
-            flat_dim,
-            rank,
-            n_down,
-            int(inject_weight.stride(0)) if inject_mode == 1 and inject_weight is not None else 0,
-            sched.active_split_k,
-            inject_mode=inject_mode,
-            has_static_scale=down_weight.act_per_tensor_scale is not None,
-            group_size=down_weight.group_size,
-            inv_sqrt_g=1.0 / math.sqrt(down_weight.group_size),
-            block_n=sched.down_block_n,
-            block_k=sched.down_block_k,
-            one_shot=sched.down_one_shot,
-            num_warps=sched.down_num_warps,
-            num_stages=2,
+    if target.is_amd_hip:
+        h_act = torch.empty((rank,), dtype=torch.float32, device=device)
+        down_q_i64 = down_weight.qdata.view(torch.int64)
+        up_q_i64 = up_weight.qdata.view(torch.int64)
+        hip_opts = lds_only_fence_options(True)
+        down_grid_x = _dodge_rdna4_wave_cliff(
+            triton.cdiv(n_down, sched.down_block_n), sched.down_num_warps
         )
-        hc_reduce_rot_quant_kernel[(1,)](
-            partials,
-            down_bias if down_bias is not None else x_flat,
-            inject_bias if inject_bias is not None else x_flat,
-            up_weight.act_per_tensor_scale if up_weight.act_per_tensor_scale is not None else up_s,
-            hq,
-            hs,
-            inj_out,
-            1,
-            rank,
-            num_streams,
-            n_down,
-            sched.active_split_k,
-            use_silu=use_silu,
-            has_down_bias=down_bias is not None,
-            has_inj=has_fused_inj,
-            has_inj_bias=inject_bias is not None,
-            has_static_scale=up_weight.act_per_tensor_scale is not None,
-            split_k=sched.reduce_split_k,
-            group_size=up_weight.group_size,
-            inv_sqrt_g=1.0 / math.sqrt(up_weight.group_size),
-            block_r=sched.reduce_block_r,
-            block_g=max(2, block_g),
-            accelerator_backend="cuda",
-            use_pdl=sched.use_pdl,
-            num_warps=sched.reduce_num_warps,
-            num_stages=2,
-            **pdl_opts,
+        up_grid_x = _dodge_rdna4_wave_cliff(
+            triton.cdiv(hidden_dim, sched.up_block_h), sched.up_num_warps
         )
-        hc_up_mix_int8_m1_kernel[(triton.cdiv(hidden_dim, sched.up_block_h),)](
-            hq.view(torch.uint32),
-            hs,
-            up_q_u32,
-            up_s,
-            up_bias if up_bias is not None else x_flat,
-            x_flat,
-            branch_in,
-            rank_u32,
-            hidden_dim,
-            num_streams=num_streams,
-            block_g=block_g,
-            has_ub=up_bias is not None,
-            use_pdl=sched.use_pdl,
-            r_fits=rank_u32 <= sched.up_block_r_u32,
-            block_h=sched.up_block_h,
-            block_r_u32=sched.up_block_r_u32,
-            num_warps=sched.up_num_warps,
-            num_stages=2,
-            **pdl_opts,
-        )
+        with device_context(device):
+            hc_down_int8_m1_amd_kernel[(down_grid_x,)](
+                x_flat,
+                down_q_i64,
+                down_s,
+                down_act_scale,
+                inject_weight if inject_mode == 1 else x_flat,
+                q_inj.qdata.view(torch.int64) if q_inj is not None else down_q_i64,
+                q_inj.scale.view(-1) if q_inj is not None else down_s,
+                h_act,
+                down_bias if down_bias is not None else x_flat,
+                inject_bias if inject_bias is not None else x_flat,
+                inj_out,
+                flat_dim,
+                rank,
+                n_down,
+                sw_inj_row,
+                inject_mode=inject_mode,
+                has_static_scale=down_weight.act_per_tensor_scale is not None,
+                use_silu=use_silu,
+                has_down_bias=down_bias is not None,
+                has_inj_bias=inject_bias is not None,
+                group_size=down_weight.group_size,
+                inv_sqrt_g=1.0 / math.sqrt(down_weight.group_size),
+                block_n=sched.down_block_n,
+                block_k=sched.down_block_k,
+                num_warps=sched.down_num_warps,
+                num_stages=1,
+                **hip_opts,
+            )
+            hc_up_mix_int8_m1_amd_kernel[(up_grid_x,)](
+                h_act,
+                up_act_scale,
+                up_q_i64,
+                up_s,
+                up_bias if up_bias is not None else x_flat,
+                x_flat,
+                branch_in,
+                rank,
+                hidden_dim,
+                num_streams=num_streams,
+                block_g=block_g,
+                has_ub=up_bias is not None,
+                has_static_scale=up_weight.act_per_tensor_scale is not None,
+                group_size=up_weight.group_size,
+                inv_sqrt_g=1.0 / math.sqrt(up_weight.group_size),
+                block_r=sched.up_block_r_u32 * 4,
+                block_h=sched.up_block_h,
+                num_warps=sched.up_num_warps,
+                num_stages=1,
+                **hip_opts,
+            )
+    else:
+        partials = torch.empty((sched.active_split_k, n_down), dtype=torch.float32, device=device)
+        hq = torch.empty((rank,), dtype=torch.int8, device=device)
+        hs = torch.empty((1,), dtype=torch.float32, device=device)
+        down_q_u32 = down_weight.qdata.view(torch.uint32)
+        up_q_u32 = up_weight.qdata.view(torch.uint32)
+        rank_u32 = rank // 4
+        pdl_opts: dict[str, object] = {"launch_pdl": True} if sched.use_pdl else {}
+        with device_context(device):
+            hc_down_int8_m1_kernel[(triton.cdiv(n_down, sched.down_block_n), sched.active_split_k)](
+                x_flat,
+                down_q_u32,
+                down_s,
+                down_act_scale,
+                inject_weight if inject_mode == 1 else x_flat,
+                q_inj.qdata.view(torch.uint32) if q_inj is not None else down_q_u32,
+                q_inj.scale.view(-1) if q_inj is not None else down_s,
+                partials,
+                flat_dim,
+                rank,
+                n_down,
+                sw_inj_row,
+                sched.active_split_k,
+                inject_mode=inject_mode,
+                has_static_scale=down_weight.act_per_tensor_scale is not None,
+                group_size=down_weight.group_size,
+                inv_sqrt_g=1.0 / math.sqrt(down_weight.group_size),
+                block_n=sched.down_block_n,
+                block_k=sched.down_block_k,
+                one_shot=sched.down_one_shot,
+                num_warps=sched.down_num_warps,
+                num_stages=2,
+            )
+            hc_reduce_rot_quant_kernel[(1,)](
+                partials,
+                down_bias if down_bias is not None else x_flat,
+                inject_bias if inject_bias is not None else x_flat,
+                up_act_scale,
+                hq,
+                hs,
+                inj_out,
+                1,
+                rank,
+                num_streams,
+                n_down,
+                sched.active_split_k,
+                use_silu=use_silu,
+                has_down_bias=down_bias is not None,
+                has_inj=has_fused_inj,
+                has_inj_bias=inject_bias is not None,
+                has_static_scale=up_weight.act_per_tensor_scale is not None,
+                split_k=sched.reduce_split_k,
+                group_size=up_weight.group_size,
+                inv_sqrt_g=1.0 / math.sqrt(up_weight.group_size),
+                block_r=sched.reduce_block_r,
+                block_g=max(2, block_g),
+                accelerator_backend="cuda",
+                use_pdl=sched.use_pdl,
+                num_warps=sched.reduce_num_warps,
+                num_stages=2,
+                **pdl_opts,
+            )
+            hc_up_mix_int8_m1_kernel[(triton.cdiv(hidden_dim, sched.up_block_h),)](
+                hq.view(torch.uint32),
+                hs,
+                up_q_u32,
+                up_s,
+                up_bias if up_bias is not None else x_flat,
+                x_flat,
+                branch_in,
+                rank_u32,
+                hidden_dim,
+                num_streams=num_streams,
+                block_g=block_g,
+                has_ub=up_bias is not None,
+                use_pdl=sched.use_pdl,
+                r_fits=rank_u32 <= sched.up_block_r_u32,
+                block_h=sched.up_block_h,
+                block_r_u32=sched.up_block_r_u32,
+                num_warps=sched.up_num_warps,
+                num_stages=2,
+                **pdl_opts,
+            )
 
-    if inject_weight is None:
-        return branch_in
-    if external_inj:
-        return branch_in, _compute_external_inject(
-            x.reshape(*leading_shape, flat_dim),
-            inject_weight,
-            inject_bias,
-            leading_shape=leading_shape,
-            num_streams=num_streams,
-        )
-    return branch_in, inj_out
+    return _finalize_inject_output(
+        x,
+        branch_in,
+        inj_out,
+        inject_weight,
+        inject_bias,
+        external_inj=external_inj,
+        leading_shape=leading_shape,
+        num_streams=num_streams,
+        flat_dim=flat_dim,
+    )
 
 
 def hc_prepare_int8_triton(
@@ -821,12 +957,10 @@ def hc_prepare_int8_triton(
             gate_mix_fn=gate_mix_fn,
         )
 
-    # 1. Single-token decode (M=1): NVIDIA SM80+ 3-kernel zero-prep_x dp4a + SM12x PDL.
+    # 1. Single-token decode (M=1): NVIDIA SM80+ dp4a+PDL or AMD RDNA4 2-kernel v_dot4_i32_i8.
     is_static_m1 = not isinstance(total_rows, torch.SymInt) and int(total_rows) == 1
-    if is_static_m1 and can_launch_hc_prepare_int8_m1_nvidia(
-        target, x, down_weight, up_weight, inject_weight=inject_weight
-    ):
-        return _launch_m1_nvidia(
+    if is_static_m1 and _can_launch_m1(target, down_weight, up_weight, inject_weight=inject_weight):
+        return _launch_m1(
             x,
             down_weight,
             up_weight,
@@ -880,6 +1014,9 @@ def hc_prepare_int8_triton(
     chunks = fused_preparation_chunks(flat_dim)
     assert chunks is not None
     chunk_count, chunk_size = chunks
+    # Keep RDNA4 row prep within 4096-element chunks so warp32 in-register H4 runs (0 B LDS).
+    if target.is_amd_hip and 4096 < flat_dim <= 8192:
+        chunk_count, chunk_size = 2, 4096
     use_warp32, prep_warps, prep_grid_x, prep_opts = warp32_launch_config(
         target,
         total_rows,
@@ -908,6 +1045,7 @@ def hc_prepare_int8_triton(
     )
     block_g_up = triton.next_power_of_2(num_streams)
     pdl_opts: dict[str, object] = {"launch_pdl": True} if sched.use_pdl else {}
+    hip_opts = lds_only_fence_options(target.is_amd_hip)
 
     with device_context(device):
         hc_prep_int8_rows_kernel[(prep_grid_x,)](
@@ -929,7 +1067,7 @@ def hc_prepare_int8_triton(
             use_warp32=use_warp32,
             use_pdl=sched.use_pdl,
             num_warps=prep_warps,
-            **prep_opts,
+            **{**hip_opts, **prep_opts},
             **pdl_opts,
         )
         hc_down_int8_tc_kernel[
@@ -962,6 +1100,7 @@ def hc_prepare_int8_triton(
             use_pdl=sched.use_pdl,
             num_warps=sched.down_num_warps,
             num_stages=sched.down_num_stages,
+            **hip_opts,
             **pdl_opts,
         )
         hc_reduce_rot_quant_kernel[(total_rows,)](
@@ -990,6 +1129,8 @@ def hc_prepare_int8_triton(
             accelerator_backend=target.backend,
             use_pdl=sched.use_pdl,
             num_warps=sched.reduce_num_warps,
+            num_stages=1 if target.is_amd_hip else 2,
+            **hip_opts,
             **pdl_opts,
         )
         hc_up_mix_int8_tc_kernel[
@@ -1016,20 +1157,21 @@ def hc_prepare_int8_triton(
             use_pdl=sched.use_pdl,
             num_warps=sched.up_num_warps,
             num_stages=sched.up_num_stages,
+            **hip_opts,
             **pdl_opts,
         )
 
-    if inject_weight is None:
-        return branch_in
-    if external_inj:
-        return branch_in, _compute_external_inject(
-            x.reshape(*leading_shape, flat_dim),
-            inject_weight,
-            inject_bias,
-            leading_shape=leading_shape,
-            num_streams=num_streams,
-        )
-    return branch_in, inj_out
+    return _finalize_inject_output(
+        x,
+        branch_in,
+        inj_out,
+        inject_weight,
+        inject_bias,
+        external_inj=external_inj,
+        leading_shape=leading_shape,
+        num_streams=num_streams,
+        flat_dim=flat_dim,
+    )
 
 
 __all__ = [

@@ -2,11 +2,9 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
-
 from piper_kernels._triton.targets import AcceleratorTarget
 
-from ..policy import HcPrepareM1Schedule, HcPrepareTcSchedule
+from ..policy import HcPrepareInt8M1Schedule, HcPrepareM1Schedule, HcPrepareTcSchedule
 
 
 def _next_pow2(n: int) -> int:
@@ -112,6 +110,41 @@ def select_hc_prepare_tc_schedule(
     )
 
 
+def select_hc_prepare_int8_m1_schedule(
+    target: AcceleratorTarget,
+    *,
+    num_streams: int,
+    hidden_dim: int,
+    rank: int,
+) -> HcPrepareInt8M1Schedule:
+    """Select AMD RDNA4 2-kernel zero-LDS ``M=1`` ConvRot INT8 ``hc_prepare`` schedule."""
+    del target
+    flat_dim = num_streams * hidden_dim
+    down_block_k = (
+        2048
+        if flat_dim >= 4096
+        else (1024 if flat_dim >= 1024 else (512 if flat_dim >= 512 else 256))
+    )
+    down_block_n = (
+        4
+        if (rank >= 256 and flat_dim >= 4096)
+        else (2 if (rank >= 128 and flat_dim >= 1024) else 1)
+    )
+    up_block_r = min(1024, max(256, _next_pow2(rank)))
+    block_g = _next_pow2(num_streams)
+    target_gh = 32 if (up_block_r == 256 and hidden_dim >= 512) else 16
+    up_block_h = max(1, min(16, target_gh // block_g))
+
+    return HcPrepareInt8M1Schedule(
+        down_block_n=down_block_n,
+        down_block_k=down_block_k,
+        down_num_warps=down_block_k // 256,
+        up_block_h=up_block_h,
+        up_block_r_u32=up_block_r // 4,
+        up_num_warps=up_block_r // 256,
+    )
+
+
 def select_hc_prepare_int8_tc_schedule(
     target: AcceleratorTarget,
     *,
@@ -123,26 +156,55 @@ def select_hc_prepare_int8_tc_schedule(
     n_down: int,
 ) -> HcPrepareTcSchedule:
     """Select AMD RDNA4 small-batch ConvRot INT8 WMMA ``hc_prepare`` schedule."""
-    base = select_hc_prepare_tc_schedule(
-        target,
-        num_sms=num_sms,
-        total_rows=total_rows,
-        num_streams=num_streams,
-        hidden_dim=hidden_dim,
-        rank=rank,
-        n_down=n_down,
+    del target
+    flat_dim = num_streams * hidden_dim
+    block_m = 32 if (total_rows is not None and total_rows > 16) else 16
+    # hc_down_int8_tc_kernel handles dense inject only for whole tiles starting at >= rank.
+    block_n = 32 if (block_m > 16 and rank >= 64 and rank % 32 == 0) else 16
+    block_k = 256 if flat_dim >= 512 else 64
+    max_k_splits = max(1, (flat_dim + block_k - 1) // block_k)
+
+    cu_count = (num_sms if num_sms > 0 else 32) * 2
+    m_tiles = 1 if total_rows is None else max(1, (total_rows + block_m - 1) // block_m)
+    n_tiles = max(1, (n_down + block_n - 1) // block_n)
+    mn_tiles = m_tiles * n_tiles
+    target_ctas = max(1, cu_count * 4)
+    raw_sk = max(1, target_ctas // mn_tiles)
+    split_k = min(8, raw_sk, max(1, max_k_splits // 2))
+    if flat_dim < 2 * block_k:
+        split_k = 1
+    split_k = 1 << (split_k.bit_length() - 1)
+
+    block_g = _next_pow2(num_streams)
+    if hidden_dim >= 512:
+        up_block_h = min(16, max(64 // block_g, 2))
+    else:
+        up_block_h = max(16 // block_g, 4) if block_g <= 4 else max(16 // block_g, 2)
+    up_block_r = (
+        min(256, max(32, _next_pow2(rank)))
+        if (block_m == 16 and block_g <= 4)
+        else min(128, max(32, _next_pow2(rank)))
     )
-    return replace(
-        base,
+    return HcPrepareTcSchedule(
+        max_fused_rows=128,
+        split_k=split_k,
+        block_m=block_m,
+        down_block_n=block_n,
+        down_block_k=block_k,
         down_num_warps=4,
+        down_num_stages=1,
         reduce_block_n=min(1024, max(16, _next_pow2(rank))),
-        up_block_r=min(64, max(32, _next_pow2(rank))),
+        reduce_num_warps=4,
+        up_block_h=up_block_h,
+        up_block_r=up_block_r,
         up_num_warps=4,
+        up_num_stages=1,
         use_pdl=False,
     )
 
 
 __all__ = [
+    "select_hc_prepare_int8_m1_schedule",
     "select_hc_prepare_int8_tc_schedule",
     "select_hc_prepare_m1_schedule",
     "select_hc_prepare_tc_schedule",
