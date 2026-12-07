@@ -809,3 +809,131 @@ def test_gpu_s3_fifo_large_kv_scale_64k_blocks() -> None:
         slot_i = int(fetch_slots[row_i].item())
         assert torch.equal(d[slot_i], src[row_i])
         assert torch.equal(h[item_id], src[row_i].cpu())
+
+
+@pytest.mark.gpu
+@_GPU
+def test_gpu_s3_fifo_all_pinned_main_with_warm_small_short_circuits() -> None:
+    """Short-circuit pinned Main / exhausted Small rescans with bit-for-bit parity."""
+    dev = torch.device("cuda:0")
+
+    # 1. All-pinned Main (461 slots) + warm Small (51 slots) + 64 misses in one fetch.
+    gpu_a, ref_a, _ = _make_s3_pair(
+        num_items=640,
+        num_resident=512,
+        num_scratch=8,
+        slot_bytes=64,
+        mode="inclusive",
+        prepopulate=True,
+        device=dev,
+        seed=701,
+    )
+    warm_small = torch.arange(461, 512, dtype=torch.int32, device=dev)
+    assert torch.equal(cache_fetch_(warm_small, gpu_a), cache_fetch_reference_(warm_small, ref_a))
+    _assert_s3_equal(gpu_a, ref_a)
+
+    req_all_main_plus_misses = torch.cat(
+        [
+            torch.arange(0, 461, dtype=torch.int32, device=dev),
+            torch.arange(512, 576, dtype=torch.int32, device=dev),
+        ]
+    )
+    out_gpu_a = cache_fetch_(req_all_main_plus_misses, gpu_a)
+    out_ref_a = cache_fetch_reference_(req_all_main_plus_misses, ref_a)
+    assert torch.equal(out_gpu_a, out_ref_a)
+    _assert_s3_equal(gpu_a, ref_a)
+    assert (out_gpu_a[:461] < 512).all()
+    assert (out_gpu_a[461:469] >= 512).all()
+    assert (out_gpu_a[469:] == -1).all()
+
+    # 2. All-pinned Main + mostly warm Small with 1 cold Small slot + Ghost hit + normal misses.
+    gpu_b, ref_b, _ = _make_s3_pair(
+        num_items=128,
+        num_resident=64,
+        num_scratch=4,
+        slot_bytes=64,
+        mode="inclusive",
+        prepopulate=True,
+        device=dev,
+        seed=702,
+    )
+    # Main holds 0..57, Small holds 58..63. Keep head 58 & 60 cold; warm 59, 61, 62, 63.
+    warm_b1 = torch.tensor([59, 61, 62, 63], dtype=torch.int32, device=dev)
+    assert torch.equal(cache_fetch_(warm_b1, gpu_b), cache_fetch_reference_(warm_b1, ref_b))
+    # Fetch miss 64 -> evicts cold Small head 58 into Ghost, admits 64 into Small.
+    miss_64 = torch.tensor([64], dtype=torch.int32, device=dev)
+    assert torch.equal(cache_fetch_(miss_64, gpu_b), cache_fetch_reference_(miss_64, ref_b))
+    # Warm 64 -> Small is [59(w), 60(cold), 61(w), 62(w), 63(w), 64(w)], Ghost holds 58.
+    assert torch.equal(cache_fetch_(miss_64, gpu_b), cache_fetch_reference_(miss_64, ref_b))
+    _assert_s3_equal(gpu_b, ref_b)
+
+    # Pin all 58 Main slots; miss 65 discovers main_all_pinned=1 on warm 59 then evicts cold 60;
+    # Ghost hit 58 skips Main via main_all_pinned=1 and exhausts Small; miss 66 spills in O(1).
+    req_mixed = torch.cat(
+        [
+            torch.arange(0, 58, dtype=torch.int32, device=dev),
+            torch.tensor([65, 58, 66], dtype=torch.int32, device=dev),
+        ]
+    )
+    out_gpu_b = cache_fetch_(req_mixed, gpu_b)
+    out_ref_b = cache_fetch_reference_(req_mixed, ref_b)
+    assert torch.equal(out_gpu_b, out_ref_b)
+    _assert_s3_equal(gpu_b, ref_b)
+    assert int(out_gpu_b[58].item()) < 64  # Miss 65 evicted the single cold Small slot (60)
+    assert int(out_gpu_b[59].item()) >= 64  # Ghost hit 58 spilled to scratch
+    assert int(out_gpu_b[60].item()) >= 64  # Miss 66 spilled to scratch
+
+    # 3. All-pinned Small (6 slots) + unpinned Main (58 slots) + 70 misses -> skips Small after 1st.
+    gpu_c, ref_c, _ = _make_s3_pair(
+        num_items=160,
+        num_resident=64,
+        num_scratch=4,
+        slot_bytes=64,
+        mode="inclusive",
+        prepopulate=True,
+        device=dev,
+        seed=703,
+    )
+    req_pin_small = torch.cat(
+        [
+            torch.arange(58, 64, dtype=torch.int32, device=dev),
+            torch.arange(64, 134, dtype=torch.int32, device=dev),
+        ]
+    )
+    out_gpu_c = cache_fetch_(req_pin_small, gpu_c)
+    out_ref_c = cache_fetch_reference_(req_pin_small, ref_c)
+    assert torch.equal(out_gpu_c, out_ref_c)
+    _assert_s3_equal(gpu_c, ref_c)
+    assert (out_gpu_c[:64] < 64).all()  # 6 pinned Small + 58 evicted Main slots
+    assert (out_gpu_c[64:68] >= 64).all()  # 4 spilled to scratch
+    assert (out_gpu_c[68:] == -1).all()
+
+    # 4. Oversubscribed cache_put_ pinning all Main + warm Small + 144 new items in one batch.
+    gpu_d, ref_d, _ = _make_s3_pair(
+        num_items=400,
+        num_resident=256,
+        num_scratch=0,
+        slot_bytes=64,
+        mode="inclusive",
+        prepopulate=True,
+        device=dev,
+        seed=704,
+    )
+    warm_small_d = torch.arange(231, 256, dtype=torch.int32, device=dev)
+    assert torch.equal(
+        cache_fetch_(warm_small_d, gpu_d), cache_fetch_reference_(warm_small_d, ref_d)
+    )
+    put_ids = torch.cat(
+        [
+            torch.arange(0, 231, dtype=torch.int32, device=dev),
+            torch.arange(256, 400, dtype=torch.int32, device=dev),
+        ]
+    )
+    gen = torch.Generator(device="cpu").manual_seed(705)
+    put_src = torch.randint(0, 256, (put_ids.numel(), 64), dtype=torch.uint8, generator=gen).to(dev)
+    put_gpu_d = cache_put_(put_ids, gpu_d, (put_src,), admit=True)
+    put_ref_d = cache_put_reference_(put_ids, ref_d, (put_src,), admit=True)
+    assert torch.equal(put_gpu_d, put_ref_d)
+    _assert_s3_equal(gpu_d, ref_d)
+    assert (put_gpu_d[:231] >= 0).all()
+    assert (put_gpu_d[231:] == -1).all()

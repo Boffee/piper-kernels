@@ -89,9 +89,17 @@ def _evict_main(cur_step, state_ptr, flags_ptr, stamp_ptr, main_off, main_cap):
 
 @triton.jit
 def _evict_small(
-    cur_step, state_ptr, flags_ptr, stamp_ptr, small_off, small_cap, main_off, main_cap
+    cur_step,
+    main_all_pinned,
+    state_ptr,
+    flags_ptr,
+    stamp_ptr,
+    small_off,
+    small_cap,
+    main_off,
+    main_cap,
 ):
-    """Evict from Small ring ``S`` (promoting warm slots to ``M``); returns ``(v, rec_ghost)``."""
+    """Evict from Small ring ``S`` (promoting warm slots to ``M``); return ``(v, rec_g, m_pin)``."""
     victim = -1
     rec_ghost = 0
     if small_cap > 0:
@@ -105,6 +113,9 @@ def _evict_small(
             elif tl.load(flags_ptr + v).to(tl.int32) == 0:
                 victim = v
                 rec_ghost = 1
+            elif main_all_pinned != 0:
+                _ring_push(v, state_ptr, small_off, small_cap, 0)
+                tried += 1
             else:
                 # Layout guarantees small_cap > 0 => main_cap > 0.
                 mv = _evict_main(cur_step, state_ptr, flags_ptr, stamp_ptr, main_off, main_cap)
@@ -114,15 +125,18 @@ def _evict_small(
                     victim = mv
                     rec_ghost = 0
                 else:
+                    main_all_pinned = 1
                     _ring_push(v, state_ptr, small_off, small_cap, 0)
                     tried += 1
-    return victim, rec_ghost
+    return victim, rec_ghost, main_all_pinned
 
 
 @triton.jit
 def _s3_admit_slot(
     want_main,
     cur_step,
+    main_all_pinned,
+    small_exhausted,
     state_ptr,
     flags_ptr,
     stamp_ptr,
@@ -132,7 +146,7 @@ def _s3_admit_slot(
     main_off,
     main_cap,
 ):
-    """Acquire one resident slot (warmup free stack or S3-FIFO); returns ``(v, rec_ghost)``."""
+    """Acquire one resident slot (warmup or S3-FIFO); returns ``(v, rec_g, m_pin, s_exh)``."""
     v = -1
     rec_ghost = 0
     free_top = tl.load(state_ptr + 9)
@@ -156,30 +170,58 @@ def _s3_admit_slot(
         else:
             _ring_push(v, state_ptr, main_off, main_cap, 3)
     elif (want_main != 0) & (main_cap > 0):
-        v = _evict_main(cur_step, state_ptr, flags_ptr, stamp_ptr, main_off, main_cap)
+        if main_all_pinned == 0:
+            v = _evict_main(cur_step, state_ptr, flags_ptr, stamp_ptr, main_off, main_cap)
+            if v < 0:
+                main_all_pinned = 1
         if v >= 0:
             _ring_push(v, state_ptr, main_off, main_cap, 3)
-        elif small_cap > 0:
-            v, rec_ghost = _evict_small(
-                cur_step, state_ptr, flags_ptr, stamp_ptr, small_off, small_cap, main_off, main_cap
+        elif (small_cap > 0) & (small_exhausted == 0):
+            v, rec_ghost, main_all_pinned = _evict_small(
+                cur_step,
+                main_all_pinned,
+                state_ptr,
+                flags_ptr,
+                stamp_ptr,
+                small_off,
+                small_cap,
+                main_off,
+                main_cap,
             )
             if v >= 0:
                 _ring_push(v, state_ptr, small_off, small_cap, 0)
+            else:
+                small_exhausted = 1
     elif small_cap > 0:
-        v, rec_ghost = _evict_small(
-            cur_step, state_ptr, flags_ptr, stamp_ptr, small_off, small_cap, main_off, main_cap
-        )
-        if v >= 0:
-            _ring_push(v, state_ptr, small_off, small_cap, 0)
-        else:
+        if small_exhausted == 0:
+            v, rec_ghost, main_all_pinned = _evict_small(
+                cur_step,
+                main_all_pinned,
+                state_ptr,
+                flags_ptr,
+                stamp_ptr,
+                small_off,
+                small_cap,
+                main_off,
+                main_cap,
+            )
+            if v >= 0:
+                _ring_push(v, state_ptr, small_off, small_cap, 0)
+            else:
+                small_exhausted = 1
+        if (v < 0) & (main_all_pinned == 0):
             v = _evict_main(cur_step, state_ptr, flags_ptr, stamp_ptr, main_off, main_cap)
             if v >= 0:
                 _ring_push(v, state_ptr, main_off, main_cap, 3)
-    elif main_cap > 0:
+            else:
+                main_all_pinned = 1
+    elif (main_cap > 0) & (main_all_pinned == 0):
         v = _evict_main(cur_step, state_ptr, flags_ptr, stamp_ptr, main_off, main_cap)
         if v >= 0:
             _ring_push(v, state_ptr, main_off, main_cap, 3)
-    return v, rec_ghost
+        else:
+            main_all_pinned = 1
+    return v, rec_ghost, main_all_pinned, small_exhausted
 
 
 @triton.jit
@@ -187,6 +229,8 @@ def _s3_commit_admit(
     e,
     h_idx,
     cur_step,
+    main_all_pinned,
+    small_exhausted,
     slot_base,
     num_items,
     item_to_slot_ptr,
@@ -205,12 +249,14 @@ def _s3_commit_admit(
     gpos_off,
     IS_EXCLUSIVE: tl.constexpr,
 ):
-    """Admit ``e`` into a resident slot, update directory & ghost, and return ``(v, is_swap)``."""
+    """Admit ``e`` into a resident slot; returns ``(v, is_swap, m_pin, s_exh)``."""
     g_pos = tl.load(state_ptr + gpos_off + e)
     want_main = tl.where((g_pos >= 0) & (g_pos < ghost_cap), 1, 0)
-    v, rec_ghost = _s3_admit_slot(
+    v, rec_ghost, main_all_pinned, small_exhausted = _s3_admit_slot(
         want_main,
         cur_step,
+        main_all_pinned,
+        small_exhausted,
         state_ptr,
         flags_ptr,
         stamp_ptr,
@@ -241,7 +287,7 @@ def _s3_commit_admit(
         tl.store(item_to_slot_ptr + e, slot_base + v)
         tl.store(flags_ptr + v, tl.cast(0, tl.uint8))
         tl.store(stamp_ptr + v, cur_step)
-    return v, is_swap
+    return v, is_swap, main_all_pinned, small_exhausted
 
 
 @triton.jit
@@ -319,6 +365,8 @@ def _s3_fifo_fetch_kernel(
     total_copies = 0
     promotes_done = 0
     scratch_used = 0
+    main_all_pinned = 0
+    small_exhausted = 0
     can_promote = 1 if PROMOTE else 0
     if (num_resident <= 0) | (max_promote <= 0):
         can_promote = 0
@@ -329,10 +377,12 @@ def _s3_fifo_fetch_kernel(
         h_idx = tl.load(item_to_host_ptr + e)
         promoted = 0
         if (can_promote != 0) & (promotes_done < max_promote):
-            v, is_swap = _s3_commit_admit(
+            v, is_swap, main_all_pinned, small_exhausted = _s3_commit_admit(
                 e,
                 h_idx,
                 cur_step,
+                main_all_pinned,
+                small_exhausted,
                 slot_base,
                 num_items,
                 item_to_slot_ptr,
@@ -358,6 +408,9 @@ def _s3_fifo_fetch_kernel(
                 total_copies += 1
                 promotes_done += 1
                 promoted = 1
+            else:
+                # Pinning is monotonic within a step: once both queues fail, stop trying.
+                can_promote = 0
         if (promoted == 0) & (scratch_used < num_scratch):
             local_s = num_resident + scratch_used
             tl.store(scratch_items_ptr + scratch_used, e)
@@ -446,6 +499,11 @@ def _s3_fifo_put_kernel(
 
     # 2. Process unique writes in original chronological order (newest stays freshest in Small).
     total_copies = 0
+    main_all_pinned = 0
+    small_exhausted = 0
+    can_admit = 1 if ADMIT else 0
+    if num_resident <= 0:
+        can_admit = 0
     u = num_unique - 1
     while u >= 0:
         e = tl.load(dedup_item_ptr + u)
@@ -457,30 +515,33 @@ def _s3_fifo_put_kernel(
         if (cur_slot_i64 >= slot_base_i64) & (cur_slot_i64 < res_end_i64):
             target_v = (cur_slot_i64 - slot_base_i64).to(tl.int32)
             tl.store(s3_stamp_ptr + target_v, cur_step)
-        elif ADMIT:
-            if (num_resident > 0) & h_valid:
-                target_v, _ = _s3_commit_admit(
-                    e,
-                    h_idx,
-                    cur_step,
-                    slot_base,
-                    num_items,
-                    item_to_slot_ptr,
-                    item_to_host_ptr,
-                    slot_to_item_ptr,
-                    s3_state_ptr,
-                    s3_flags_ptr,
-                    s3_stamp_ptr,
-                    free_off,
-                    small_off,
-                    small_cap,
-                    main_off,
-                    main_cap,
-                    ghost_off,
-                    ghost_cap,
-                    gpos_off,
-                    False,
-                )
+        elif (can_admit != 0) & h_valid:
+            target_v, _, main_all_pinned, small_exhausted = _s3_commit_admit(
+                e,
+                h_idx,
+                cur_step,
+                main_all_pinned,
+                small_exhausted,
+                slot_base,
+                num_items,
+                item_to_slot_ptr,
+                item_to_host_ptr,
+                slot_to_item_ptr,
+                s3_state_ptr,
+                s3_flags_ptr,
+                s3_stamp_ptr,
+                free_off,
+                small_off,
+                small_cap,
+                main_off,
+                main_cap,
+                ghost_off,
+                ghost_cap,
+                gpos_off,
+                False,
+            )
+            if target_v < 0:
+                can_admit = 0
         if (target_v >= 0) | h_valid:
             tl.store(copy_src_ids_ptr + total_copies, src_i)
             tl.store(copy_host_ids_ptr + total_copies, tl.where(h_valid, h_idx, -1))

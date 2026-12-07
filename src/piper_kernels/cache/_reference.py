@@ -335,6 +335,7 @@ class _S3RefState:
         self.main_off = self.small_off + self.small_cap
         self.ghost_off = self.small_off + cache.num_resident
         self.gpos_off = self.free_off + rings_len
+        self.main_all_pinned = False
         self.step_t.add_(1)
         self.cur_step = int(self.step_t.item())
         _clear_scratch_list(
@@ -371,7 +372,7 @@ class _S3RefState:
         self.state[self.gpos_off + item_e] = g_tail
 
     def evict_main(self) -> int:
-        if self.main_cap <= 0 or self.state[5] <= 0:
+        if self.main_all_pinned or self.main_cap <= 0 or self.state[5] <= 0:
             return -1
         m_len0 = self.state[5]
         pinned_run = 0
@@ -389,6 +390,7 @@ class _S3RefState:
                     self._ring_push(v, self.main_off, self.main_cap, 3)
                 else:
                     return v
+        self.main_all_pinned = True
         return -1
 
     def evict_small(self) -> tuple[int, bool]:
