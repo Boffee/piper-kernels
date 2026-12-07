@@ -12,6 +12,9 @@ import triton
 import triton.language as tl
 from triton.backends.compiler import GPUTarget
 from triton.compiler import ASTSource
+from triton.experimental import gluon
+from triton.experimental.gluon import language as gl
+from triton.experimental.gluon.language import _core as gl_core
 
 type TritonCompileFn = Callable[
     [ASTSource, GPUTarget, dict[str, object]],
@@ -76,12 +79,40 @@ def gdc_launch_dependents(enabled: tl.constexpr, max_grid_x: tl.constexpr = 0):
             tl.extra.cuda.gdc_launch_dependents()
 
 
+@gl_core.builtin
+def _gl_gdc_wait(_semantic=None):
+    assert _semantic is not None
+    _semantic.grid_dependency_wait()
+
+
+@gl_core.builtin
+def _gl_gdc_launch_dependents(_semantic=None):
+    assert _semantic is not None
+    _semantic.grid_dependency_launch_dependents()
+
+
+@gluon.jit
+def gluon_gdc_wait(enabled: gl.constexpr):
+    """Wait for the primary PDL grid's global writes to become visible when enabled."""
+    if enabled:
+        _gl_gdc_wait()
+
+
+@gluon.jit
+def gluon_gdc_launch_dependents(enabled: gl.constexpr):
+    """Trigger launch of dependent PDL grids on NVIDIA SM90+/SM100+ GPUs when enabled."""
+    if enabled:
+        _gl_gdc_launch_dependents()
+
+
 __all__ = [
     "TRITON_FLOAT_POINTER_TYPES",
     "TritonCompileFn",
     "default_triton_compile",
     "gdc_launch_dependents",
     "gdc_wait",
+    "gluon_gdc_launch_dependents",
+    "gluon_gdc_wait",
     "splitk_tile_bounds",
     "swizzle_grouped_pid",
 ]

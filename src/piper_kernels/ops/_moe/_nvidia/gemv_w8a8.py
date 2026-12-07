@@ -19,15 +19,13 @@ from piper_kernels._triton.primitives import (
     TRITON_FLOAT_POINTER_TYPES,
     TritonCompileFn,
     default_triton_compile,
+    gluon_gdc_launch_dependents,
 )
 from piper_kernels._triton.runtime import device_context
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.weights.trellis._nvidia import gluon_w8a8_launch_opts
 from piper_kernels.weights.trellis._nvidia.gemv_w8a8 import dp4a_w8a8_gemv_accumulate
-from piper_kernels.weights.trellis._nvidia.isa import (
-    gluon_decode_row_bounds,
-    gluon_gdc_launch_dependents,
-)
+from piper_kernels.weights.trellis._nvidia.isa import gluon_decode_row_bounds
 
 from .. import _schedule
 from .._gluon_common import (

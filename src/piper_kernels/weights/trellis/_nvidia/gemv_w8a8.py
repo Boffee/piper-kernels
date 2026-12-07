@@ -11,8 +11,9 @@ from __future__ import annotations
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
+from piper_kernels._triton.primitives import gluon_gdc_wait
+
 from .isa import (
-    gluon_gdc_wait,
     gluon_load_bs_word,
     gluon_pack_subtile_meta_v2_shfl,
     gluon_prep_mb_dp4a,
