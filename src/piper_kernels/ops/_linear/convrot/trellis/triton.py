@@ -53,6 +53,43 @@ def _try_launch_amd_fused_w8a8(
 
     m, k = input_qdata.shape
     n, blocks_per_row = block_scales.shape
+    multiwarp_schedule = amd_policy.select_multiwarp_gemv_schedule(
+        target,
+        num_sms,
+        m,
+        out_features=n,
+        in_features=k,
+        block_size=block_size,
+        input_dtype=output.dtype,
+        stream_bytes=bitstreams.numel(),
+    )
+    if multiwarp_schedule is not None:
+        from ._amd import gemv_multiwarp as amd_gemv_multiwarp  # noqa: PLC0415
+
+        launch = prepare_gluon_w8a8_launch(
+            m=m,
+            n=n,
+            k=k,
+            blocks_per_row=blocks_per_row,
+            block_size=block_size,
+            block_m=multiwarp_schedule.block_m,
+            block_n=1,
+            has_bias=bias is not None,
+        )
+        if amd_gemv_multiwarp.launch_w8a8_multiwarp_gemv(
+            input_qdata,
+            input_scale,
+            bitstreams,
+            block_scales,
+            scale,
+            row_offsets,
+            bias,
+            output,
+            launch=launch,
+            schedule=multiwarp_schedule,
+        ):
+            return True
+
     int8_gemv_schedule = amd_policy.select_int8_gemv_schedule(
         target,
         num_sms,
@@ -701,6 +738,25 @@ def _try_launch_fused_multi_w8a8(
     if target.is_amd_hip:
         from ._amd import gemv_int8 as amd_gemv_int8  # noqa: PLC0415
         from ._amd import policy as amd_policy  # noqa: PLC0415
+
+        mw_sched = amd_policy.select_multiwarp_gemv_schedule(
+            target,
+            num_sms,
+            slots.m,
+            out_features=slots.total_n,
+            in_features=slots.in_features,
+            block_size=block_size,
+            input_dtype=logical_dtype,
+            stream_bytes=slots.total_stream_bytes,
+            is_multi=True,
+        )
+        if mw_sched is not None:
+            from ._amd import gemv_multiwarp as amd_gemv_multiwarp  # noqa: PLC0415
+
+            if amd_gemv_multiwarp.launch_w8a8_multi_lds_gemv(
+                input_qdata, input_scale, slots, schedule=mw_sched
+            ):
+                return True
 
         sched = amd_policy.select_int8_gemv_schedule(
             target,

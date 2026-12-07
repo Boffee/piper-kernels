@@ -11,7 +11,14 @@ from typing import Any, cast
 import torch
 from triton import knobs as triton_knobs
 
-from piper_kernels.ops import MoERouterScoring, moe_ffn, moe_router, prepare_input
+from piper_kernels.ops import (
+    MoERouterScoring,
+    linear_prepared,
+    linear_projections,
+    moe_ffn,
+    moe_router,
+    prepare_input,
+)
 from piper_kernels.weights import ConvRotInt8Tensor, ConvRotTrellisTensor
 
 _MIB = 1024 * 1024
@@ -673,11 +680,169 @@ def _bench_prepare_input(
         )
 
 
+@dataclass(frozen=True, slots=True)
+class _LinearTrellisCase:
+    label: str
+    out_features: tuple[int, ...]
+    in_features: int
+    bpbs: tuple[int, ...] = (64, 128, 128, 128, 128, 128, 192, 192)
+    rows: int = 1
+    block_size: int = 256
+
+
+_LINEAR_TRELLIS_CASES: tuple[_LinearTrellisCase, ...] = (
+    _LinearTrellisCase("prepared var 256x8192 (HC tiny-N)", (256,), 8192),
+    _LinearTrellisCase("prepared var 512x8192", (512,), 8192),
+    _LinearTrellisCase("prepared var 256x4096", (256,), 4096),
+    _LinearTrellisCase("prepared var 512x4096", (512,), 4096),
+    _LinearTrellisCase("prepared var 1024x4096", (1024,), 4096),
+    _LinearTrellisCase("prepared var 2048x4096 (o_proj/out)", (2048,), 4096),
+    _LinearTrellisCase("prepared unif4 2048x4096", (2048,), 4096, bpbs=(128,)),
+    _LinearTrellisCase("prepared var 4096x4096", (4096,), 4096),
+    _LinearTrellisCase("prepared var 2048x8192", (2048,), 8192),
+    _LinearTrellisCase("prepared var 2048x2048", (2048,), 2048),
+    _LinearTrellisCase("prepared var 4096x2048", (4096,), 2048),
+    _LinearTrellisCase("prepared var 6144x2048", (6144,), 2048),
+    _LinearTrellisCase("prepared var 8192x2048", (8192,), 2048),
+    _LinearTrellisCase("prepared var 12288x2048", (12288,), 2048),
+    _LinearTrellisCase("prepared var 16384x2048", (16384,), 2048),
+    _LinearTrellisCase("prepared var 248320x2048 (lm_head)", (248320,), 2048),
+    _LinearTrellisCase("proj var QSA QKV [4096,512,512]x2048", (4096, 512, 512), 2048),
+    _LinearTrellisCase("proj var GDN in [4096,4096,2048]x2048", (4096, 4096, 2048), 2048),
+    _LinearTrellisCase("proj var QKV+g [4096,4096,512,512]x2048", (4096, 4096, 512, 512), 2048),
+    _LinearTrellisCase("proj var Dual [2048,2048]x4096", (2048, 2048), 4096),
+)
+
+
+def _make_cold_trellis_2d(
+    out_features: int,
+    in_features: int,
+    *,
+    bpbs: tuple[int, ...],
+    block_size: int,
+    device: torch.device,
+    seed: int,
+) -> tuple[ConvRotTrellisTensor, int]:
+    """Construct one synthetic cold-DRAM 2-D ``ConvRotTrellisTensor`` weight."""
+    bpr = in_features // block_size
+    gen = torch.Generator(device="cpu").manual_seed(seed)
+    bpbs_t = torch.tensor(bpbs, dtype=torch.int32)
+    row_widths = bpbs_t[torch.arange(out_features, dtype=torch.int64) % len(bpbs)]
+    row_offsets = torch.zeros(out_features + 1, dtype=torch.int32)
+    row_offsets[1:] = torch.cumsum(row_widths, dim=0)
+    total_bs_bytes = int(row_offsets[-1].item()) * bpr
+    bitstreams = torch.randint(0, 256, (total_bs_bytes,), generator=gen, dtype=torch.uint8).to(
+        device
+    )
+    block_scales = torch.randint(8, 120, (out_features, bpr), generator=gen, dtype=torch.uint8).to(
+        device
+    )
+    scale = (torch.rand((out_features, 1), generator=gen, dtype=torch.float32) * 0.002 + 0.0005).to(
+        device
+    )
+    weight = ConvRotTrellisTensor.from_quantized(
+        bitstreams,
+        block_scales,
+        scale,
+        row_offsets.to(device),
+        block_size=block_size,
+        group_size=block_size,
+        logical_dtype=torch.bfloat16,
+    )
+    total_bytes = (
+        total_bs_bytes + block_scales.numel() + scale.numel() * 4 + row_offsets.numel() * 4
+    )
+    return weight, total_bytes
+
+
+def _bench_linear_trellis(
+    device: torch.device,
+    *,
+    cudagraph: bool,
+    cold: bool,
+    cache_mult: float,
+    iters: int,
+) -> None:
+    llc_bytes = _last_level_cache_bytes(device)
+    target_pool_bytes = int(llc_bytes * cache_mult) if cold else 0
+    mode = f"{'cudagraph' if cudagraph else 'eager'}, {'cold' if cold else 'warm'}"
+    print(
+        f"\n=== linear_trellis M=1 ({mode}, LLC={llc_bytes // _MIB} MiB, "
+        f"target_pool={target_pool_bytes // _MIB} MiB, {torch.cuda.get_device_name(device)}) ==="
+    )
+    print(
+        f"{'Workload':44s} {'Pool':>4s} {'Bytes/call':>10s} "
+        f"{'us':>8s} {'GB/s':>8s}  {'Launched kernels'}"
+    )
+
+    for idx, case in enumerate(_LINEAR_TRELLIS_CASES):
+        ws0: list[ConvRotTrellisTensor] = []
+        total_bytes = 0
+        for p_idx, n_out in enumerate(case.out_features):
+            w, nb = _make_cold_trellis_2d(
+                n_out,
+                case.in_features,
+                bpbs=case.bpbs,
+                block_size=case.block_size,
+                device=device,
+                seed=100 + idx * 16 + p_idx,
+            )
+            ws0.append(w)
+            total_bytes += nb
+        pool_size = max(2, (target_pool_bytes + total_bytes - 1) // total_bytes) if cold else 16
+        alloc_count = pool_size if cold else 1
+        w_pool = [ws0] + [
+            [
+                _make_cold_trellis_2d(
+                    n_out,
+                    case.in_features,
+                    bpbs=case.bpbs,
+                    block_size=case.block_size,
+                    device=device,
+                    seed=10000 + idx * 1000 + s * 16 + p_idx,
+                )[0]
+                for p_idx, n_out in enumerate(case.out_features)
+            ]
+            for s in range(1, alloc_count)
+        ]
+
+        x = torch.randn((case.rows, case.in_features), device=device, dtype=torch.bfloat16) * 0.25
+        if len(case.out_features) == 1:
+            prep = prepare_input(x, ws0[0])
+            fns: list[Callable[[], object]] = [
+                (lambda p=prep, w=w_pool[s if cold else 0][0]: linear_prepared(p, w))
+                for s in range(pool_size)
+            ]
+        else:
+            fns = [
+                (lambda inp=x, ws=w_pool[s if cold else 0]: linear_projections(inp, ws))
+                for s in range(pool_size)
+            ]
+
+        case_iters = min(iters, 10) if sum(case.out_features) > 65536 else iters
+        with torch.inference_mode():
+            fns[0]()
+            torch.cuda.synchronize()
+            with _capture_triton_launches() as launched:
+                fns[0]()
+                torch.cuda.synchronize()
+            _stabilize_gpu_clocks(device)
+            us = _bench_pool_us(fns, warmup=4, iters=case_iters, cudagraph=cudagraph)
+
+        bw_gbs = total_bytes / (us * 1e-6) / 1e9
+        kernel_summary = f"{len(launched)}x [{', '.join(launched)}]"
+        print(
+            f"{case.label:44s} {pool_size:4d} {total_bytes / _MIB:8.2f}MB "
+            f"{us:8.2f} {bw_gbs:8.1f}  {kernel_summary}"
+        )
+        del w_pool, fns
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--op",
-        choices=("all", "moe_router", "moe_trellis", "prepare_input"),
+        choices=("all", "moe_router", "moe_trellis", "prepare_input", "linear_trellis"),
         default="all",
         help="operator subset to benchmark",
     )
@@ -715,6 +880,14 @@ def main(argv: list[str] | None = None) -> int:
         )
     if args.op in ("all", "prepare_input"):
         _bench_prepare_input(
+            device,
+            cudagraph=args.cudagraph,
+            cold=not args.warm,
+            cache_mult=args.cache_mult,
+            iters=args.iters,
+        )
+    if args.op in ("all", "linear_trellis"):
+        _bench_linear_trellis(
             device,
             cudagraph=args.cudagraph,
             cold=not args.warm,
