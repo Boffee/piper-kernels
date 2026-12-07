@@ -21,6 +21,7 @@ _SUITE = (
     "tests/attention/test_projected_attention.py",
     "tests/attention/test_sparse_indexer.py",
     "tests/attention/sparse_piper_attention/test_amd_fragments.py",
+    "tests/cache",
     "tests/conv3d",
     "tests/linear/convrot/int8/test_amd.py",
     "tests/linear/convrot/int8/test_amd_residual.py",

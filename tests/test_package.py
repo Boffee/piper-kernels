@@ -11,6 +11,7 @@ import torch.nn.functional as F  # noqa: N812
 
 import piper_kernels
 import piper_kernels.attention
+import piper_kernels.cache
 import piper_kernels.collectives
 import piper_kernels.ops
 import piper_kernels.weights
@@ -53,6 +54,7 @@ def test_public_package_exports_and_canonical_identities() -> None:
     assert piper_kernels.__all__ == [
         "SparsePiperAttention",
         "attention",
+        "cache",
         "causal_conv1d",
         "collectives",
         "conv3d",
@@ -152,6 +154,16 @@ def test_public_package_exports_and_canonical_identities() -> None:
         "collective_mailbox_specs",
         "reduce_scatter",
     ]
+    assert piper_kernels.cache.__all__ == [
+        "CacheMode",
+        "CachePolicy",
+        "SlotCache",
+        "SlotCacheSpecs",
+        "TieredSlab",
+        "cache_fetch_",
+        "cache_rebalance_",
+        "slot_cache_storage_specs",
+    ]
 
     # Top-level headline ops are exact re-exports from their canonical domain module.
     for name, obj in (
@@ -222,8 +234,13 @@ def test_public_package_exports_and_canonical_identities() -> None:
         "mhc_combine",
         "mhc_prepare",
         "CollectiveMailbox",
+        "SlotCache",
+        "TieredSlab",
         "all_reduce",
         "barrier",
+        "cache_fetch_",
+        "cache_rebalance_",
+        "slot_cache_storage_specs",
         "compile_options",
         "sage_attention_2pp",
         "mean_pool_block_values",

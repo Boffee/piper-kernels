@@ -68,8 +68,8 @@ device moves included):
 
 ## Operator PR checklist
 
-1. **Public surface:** Export via `__all__` in the canonical domain (`attention`, `ops`,
-   `weights`, `collectives`); re-export at top-level `piper_kernels` only for primary
+1. **Public surface:** Export via `__all__` in the canonical domain (`attention`, `cache`,
+   `collectives`, `ops`, `weights`); re-export at top-level `piper_kernels` only for primary
    forward-pass operators. Everything else starts with `_`.
 2. **Containment:** Obey the one-way dependency layers and feature fire doors (zero sideways
    imports into another feature's private files).

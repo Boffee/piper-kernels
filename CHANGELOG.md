@@ -7,6 +7,10 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Added
 
+- `piper_kernels.cache`: added Layer 1 pinned-host <-> device fixed-slot cache domain with
+  `TieredSlab`, `SlotCache`, `slot_cache_storage_specs`, `cache_fetch_`, and `cache_rebalance_`
+  (`policy="ewma"`, `mode="exclusive"` in-place full-duplex UVA swaps and `mode="inclusive"`
+  1-way gathers, multi-slab 1-D arena offsets, `torch.compile`, and CUDA/HIP Graph support).
 - `piper_kernels.weights.trellis`: added `supported_code_bits(block_size)`,
   `TrellisLayout.from_code_bits(block_size, code_bits)`, and `TrellisLayout.code_bits` for
   exact payload code-bit rungs independent of block-scale overhead.
