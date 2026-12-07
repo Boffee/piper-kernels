@@ -109,7 +109,7 @@ def test_nvidia_attention_uses_operand_context(execution_device):
         original_stream = torch.cuda.current_stream(execution_device)
         stream = torch.cuda.Stream(device=execution_device)
         with torch.cuda.stream(stream):
-            value = torch.randn(1, 2, 258, 128, device=execution_device, dtype=torch.bfloat16)
+            value = torch.randn(1, 258, 2, 128, device=execution_device, dtype=torch.bfloat16)
             key, query = torch.randn_like(value), torch.randn_like(value)
 
             def run():

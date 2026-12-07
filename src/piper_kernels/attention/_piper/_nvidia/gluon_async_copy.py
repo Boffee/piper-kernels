@@ -342,6 +342,7 @@ def _compute_chunk_k_bias(
         "stride_om",
         "stride_lb",
         "stride_lh",
+        "stride_lm",
         "stride_s",
         "window_left",
         "window_right",
@@ -379,11 +380,12 @@ def _dense_piper_attention_kernel(  # noqa: PLR0912 - constexpr launch variants
     block_q: gl.constexpr,
     quantize_query: gl.constexpr,
     full_query: gl.constexpr,
-    contiguous_output: gl.constexpr,
+    aligned_output: gl.constexpr,
     padded_kv: gl.constexpr,
     lse_ptr=None,
     stride_lb=0,
     stride_lh=0,
+    stride_lm=1,
     window_left=-1,
     window_right=-1,
     store_lse: gl.constexpr = False,
@@ -778,15 +780,25 @@ def _dense_piper_attention_kernel(  # noqa: PLR0912 - constexpr launch variants
                 lse_ptr
                 + batch.to(gl.int64) * stride_lb
                 + head.to(gl.int64) * stride_lh
-                + output_rows.to(gl.int64),
+                + output_rows.to(gl.int64) * stride_lm,
                 lse,
                 mask=output_rows < query_rows,
             )
     else:
         output = accumulator / (gl.maximum(denominator, 1e-30) * 255.0)[:, None]
-    if contiguous_output:
-        # Flattened indexing proves the alignment of paired feature stores.
-        output_base = output_ptr + (batch_head * query_rows + output_rows[:, None]) * head_dim
+    if aligned_output:
+        # Shifting verified multiples of 8 preserves paired feature-store
+        # alignment for strided (e.g. token-major BSHD) outputs without
+        # specializing runtime strides.
+        output_base = (
+            output_ptr
+            + (
+                batch.to(gl.int64) * (stride_ob >> 3)
+                + head.to(gl.int64) * (stride_oh >> 3)
+                + output_rows[:, None].to(gl.int64) * (stride_om >> 3)
+            )
+            * 8
+        )
     else:
         output_base = (
             output_ptr
@@ -833,6 +845,11 @@ def launch_attention(
         triton.cdiv(query_length, block_q) * block_q if quantize_query else query.shape[2]
     )
     full_query = query_start == 0 and global_query_start == 0 and query_rows == query_length
+    aligned_output = (
+        (output.shape[0] == 1 or output.stride(0) % 8 == 0)
+        and (output.shape[1] == 1 or output.stride(1) % 8 == 0)
+        and output.stride(2) % 8 == 0
+    )
     key_storage = key.shape[2]
     eff_left, eff_right, window_mode = normalize_window_bounds(is_causal, window_left, window_right)
     compile_options = {} if max_registers is None else {"maxnreg": max_registers}
@@ -870,11 +887,12 @@ def launch_attention(
             block_q,
             quantize_query,
             full_query,
-            output.is_contiguous(),
+            aligned_output,
             padded_kv,
             lse_ptr=lse,
             stride_lb=0 if lse is None else lse.stride(0),
             stride_lh=0 if lse is None else lse.stride(1),
+            stride_lm=1 if lse is None else lse.stride(2),
             window_left=-1 if eff_left is None else eff_left,
             window_right=-1 if eff_right is None else eff_right,
             store_lse=lse is not None,

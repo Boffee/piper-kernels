@@ -226,7 +226,9 @@ def test_padded_quantized_boundary_matches_native_dense(head_dim, causal, dtype,
     )
     actual = torch.empty((2, 4, sequence, head_dim), device="cuda", dtype=dtype)
     dispatch.launch_quantized_attention_into(quantized_context, qdata, qs, actual)
-    expected = piper_attention(q, k, v, is_causal=causal)
+    expected = piper_attention(
+        q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2), is_causal=causal
+    ).transpose(1, 2)
     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
 

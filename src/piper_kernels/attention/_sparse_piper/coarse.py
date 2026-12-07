@@ -50,23 +50,23 @@ def validate_coarse_residual_inputs(  # noqa: PLR0912
     block_lengths: torch.Tensor | None,
     *,
     routing_label: str,
-) -> int:
-    """Validate the shared contract and resolve the coarse K64 prefix length."""
+) -> tuple[int, float]:
+    """Validate the shared contract and resolve the coarse prefix length and scale."""
     tensors = (query, key, value, coarse_gate)
     if any(tensor.ndim != 4 for tensor in tensors):
         raise ValueError(
-            f"{routing_label} coarse attention tensors must use [batch,heads,sequence,features]"
+            f"{routing_label} coarse attention tensors must use [batch,sequence,heads,features]"
         )
-    if query.shape[2] < 1 or query.shape[1] < 1 or key.shape[1] < 1:
+    if query.shape[1] < 1 or query.shape[2] < 1 or key.shape[2] < 1:
         raise ValueError(
             f"{routing_label} coarse attention requires nonempty sequence and head dimensions"
         )
     if (
         query.shape[0] != key.shape[0]
-        or query.shape[2] != key.shape[2]
+        or query.shape[1] != key.shape[1]
         or query.shape[3] != key.shape[3]
         or key.shape != value.shape
-        or query.shape[1] % key.shape[1] != 0
+        or query.shape[2] % key.shape[2] != 0
     ):
         raise ValueError(
             f"{routing_label} coarse attention requires matching batch/sequence/features, "
@@ -88,13 +88,13 @@ def validate_coarse_residual_inputs(  # noqa: PLR0912
     ):
         raise ValueError(f"{routing_label} coarse attention Q/K features must be contiguous")
 
-    validate_coarse_scale(coarse_scale)
+    resolved_coarse_scale = validate_coarse_scale(coarse_scale)
     if block_lengths is None:
-        available_coarse_key_blocks = (query.shape[2] + _BLOCK_ROWS - 1) // _BLOCK_ROWS
+        available_coarse_key_blocks = (query.shape[1] + _BLOCK_ROWS - 1) // _BLOCK_ROWS
     else:
         available_coarse_key_blocks = validate_block_lengths(
             block_lengths,
-            sequence_length=query.shape[2],
+            sequence_length=query.shape[1],
             device=query.device,
             context=f"{routing_label} coarse attention",
         )
@@ -116,7 +116,7 @@ def validate_coarse_residual_inputs(  # noqa: PLR0912
         raise TypeError("coarse_key_blocks must be an integer")
     elif not 1 <= resolved_coarse_key_blocks <= available_coarse_key_blocks:
         raise ValueError("coarse_key_blocks must fit the available K64 blocks")
-    return resolved_coarse_key_blocks
+    return resolved_coarse_key_blocks, resolved_coarse_scale
 
 
 def _mean_pool_head_major_blocks(
@@ -183,9 +183,9 @@ def _apply_coarse_attention_residual_unchecked(
     coarse_output: torch.Tensor,
     coarse_gate: torch.Tensor,
 ) -> torch.Tensor:
-    sequence_length = coarse_gate.shape[2]
+    sequence_length = coarse_gate.shape[1]
     row_blocks = torch.arange(sequence_length, device=coarse_gate.device) // _BLOCK_ROWS
-    expanded = coarse_output.index_select(2, row_blocks)
+    expanded = coarse_output.index_select(2, row_blocks).transpose(1, 2)
     return (coarse_gate.float() * expanded).to(coarse_gate.dtype).contiguous()
 
 
@@ -259,7 +259,7 @@ def _coarse_residual_impl(
 ) -> torch.Tensor:
     """Apply the common Q/K/V-derived coarse residual implementation."""
     validate_routing_mode(routing_mode)
-    resolved_blocks = validate_coarse_residual_inputs(
+    resolved_blocks, resolved_scale = validate_coarse_residual_inputs(
         query,
         key,
         value,
@@ -269,15 +269,14 @@ def _coarse_residual_impl(
         block_lengths,
         routing_label=_ROUTING_NAME_BY_MODE[routing_mode],
     )
-    resolved_scale = validate_coarse_scale(coarse_scale)
     needs_grad = torch.is_grad_enabled() and any(
         tensor.requires_grad for tensor in (query, key, value)
     )
     if needs_grad:
         coarse_output = _compute_coarse_blocks_unchecked(
-            query,
-            key,
-            value,
+            query.transpose(1, 2),
+            key.transpose(1, 2),
+            value.transpose(1, 2),
             resolved_blocks=resolved_blocks,
             coarse_scale=resolved_scale,
             routing_mode=routing_mode,
@@ -316,7 +315,7 @@ def sparse_piper_coarse_residual(
 ) -> torch.Tensor:
     """Return a gated coarse branch using the selected block-summary policy.
 
-    All tensors use ``[batch,heads,sequence,features]`` (matching
+    All tensors use ``[batch,sequence,heads,features]`` (matching
     :class:`SparsePiperAttention` and :func:`piper_attention`). Query heads may be
     an integer multiple of the shared K/V head count (grouped-query attention);
     ``coarse_gate`` must match ``query``'s shape. Compact storage may end in one

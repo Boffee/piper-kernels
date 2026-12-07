@@ -14,7 +14,7 @@ def attention():
 
 
 def _inputs() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    query = torch.randn(1, 2, 16, 64, dtype=torch.float16)
+    query = torch.randn(1, 16, 2, 64, dtype=torch.float16)
     return query, torch.randn_like(query), torch.randn_like(query)
 
 
@@ -25,8 +25,8 @@ def test_package_root_exports_attention() -> None:
 
 def test_public_api_rejects_cpu_and_supports_meta() -> None:
     torch.manual_seed(50)
-    query = torch.randn(1, 1, 9, 64, dtype=torch.float16)
-    key = torch.randn(1, 1, 11, 64, dtype=torch.float16)
+    query = torch.randn(1, 9, 1, 64, dtype=torch.float16)
+    key = torch.randn(1, 11, 1, 64, dtype=torch.float16)
     value = torch.randn_like(key)
 
     with torch.no_grad(), pytest.raises(ValueError, match="requires a supported"):
@@ -46,7 +46,7 @@ def test_public_api_rejects_cpu_and_supports_meta() -> None:
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.int8])
 def test_rejects_unsupported_dtype(attention, dtype: torch.dtype) -> None:
-    query = torch.zeros((1, 1, 8, 64), dtype=dtype)
+    query = torch.zeros((1, 8, 1, 64), dtype=dtype)
 
     with pytest.raises(ValueError, match="float16 or bfloat16"):
         attention(query, query, query)
@@ -60,7 +60,7 @@ def test_rejects_mismatched_dtypes(attention) -> None:
 
 
 def test_rejects_unsupported_head_dimension(attention) -> None:
-    query = torch.randn(1, 1, 8, 32, dtype=torch.float16)
+    query = torch.randn(1, 8, 1, 32, dtype=torch.float16)
 
     with pytest.raises(ValueError, match="head dimensions 64 and 128"):
         attention(query, query, query)
@@ -70,27 +70,27 @@ def test_rejects_mismatched_key_value_lengths(attention) -> None:
     query, key, value = _inputs()
 
     with pytest.raises(ValueError, match="key/value lengths"):
-        attention(query, key, value[:, :, :-1])
+        attention(query, key, value[:, :-1])
 
 
 def test_rejects_rectangular_causal_inputs(attention) -> None:
     query, key, value = _inputs()
 
     with pytest.raises(ValueError, match="equal query and key lengths"):
-        attention(query[:, :, :-1], key, value, is_causal=True)
+        attention(query[:, :-1], key, value, is_causal=True)
 
 
 @pytest.mark.parametrize(("query_length", "key_length"), [(0, 8), (8, 0)])
 def test_rejects_empty_sequences(attention, query_length: int, key_length: int) -> None:
-    query = torch.empty((1, 1, query_length, 64), dtype=torch.float16)
-    key = torch.empty((1, 1, key_length, 64), dtype=torch.float16)
+    query = torch.empty((1, query_length, 1, 64), dtype=torch.float16)
+    key = torch.empty((1, key_length, 1, 64), dtype=torch.float16)
 
     with pytest.raises(ValueError, match="does not accept empty"):
         attention(query, key, key)
 
 
 def test_rejects_noncontiguous_head_dimension(attention) -> None:
-    storage = torch.randn(1, 1, 8, 128, dtype=torch.float16)
+    storage = torch.randn(1, 8, 1, 128, dtype=torch.float16)
     query = storage[..., ::2]
 
     with pytest.raises(ValueError, match="head dimension must be contiguous"):

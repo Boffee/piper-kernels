@@ -97,18 +97,23 @@ def _dense_operation(case: AttentionCase, device: torch.device, name: str) -> Op
     if name == "pytorch-sdpa":
         run = partial(run_sdpa, inputs, config)
         limit = 0.01
+        layout = "BHSD"
+        expected_shape = inputs[0].shape
     else:
+        bshd_inputs = tuple(tensor.transpose(1, 2).contiguous() for tensor in inputs)
         kwargs: dict[str, object] = {"is_causal": case.causal}
         if case.window_left is not None:
             kwargs["window_left"] = case.window_left
         if case.window_right is not None:
             kwargs["window_right"] = case.window_right
-        run = partial(piper_attention, *inputs, **kwargs)
+        run = partial(piper_attention, *bshd_inputs, **kwargs)
         # A synthetic-input approximation gate, not a model-quality guarantee.
         limit = 0.06
+        layout = "BSHD"
+        expected_shape = bshd_inputs[0].shape
 
     def check(output: torch.Tensor) -> QualityCheck:
-        validate_output_metadata(output, inputs[0].shape, inputs[0].dtype)
+        validate_output_metadata(output, expected_shape, inputs[0].dtype)
         rows = sample_indices(case.sequence, device=device)
         expected = sampled_dense_reference(
             inputs,
@@ -117,7 +122,8 @@ def _dense_operation(case: AttentionCase, device: torch.device, name: str) -> Op
             window_left=case.window_left,
             window_right=case.window_right,
         )
-        actual = output.index_select(2, rows).float()
+        output_bhsd = output if layout == "BHSD" else output.transpose(1, 2)
+        actual = output_bhsd.index_select(2, rows).float()
         return QualityCheck(
             metrics=measure_quality(actual, expected),
             reference="fp32_attention_full_kv_sampled_queries",
@@ -126,7 +132,7 @@ def _dense_operation(case: AttentionCase, device: torch.device, name: str) -> Op
             relative_l2_limit=limit,
         )
 
-    return Operation(run=run, check=check, configuration={"layout": "BHSD"})
+    return Operation(run=run, check=check, configuration={"layout": layout})
 
 
 class _PackedRoutes(Protocol):
@@ -155,14 +161,18 @@ def _sparse_operation(case: AttentionCase, device: torch.device) -> Operation:
     ratios = (case.keep_ratio,) * case.heads
     inputs = make_inputs(case, device)
     query, key, value = inputs
+    query_bshd = query.transpose(1, 2).contiguous()
+    key_bshd = key.transpose(1, 2).contiguous()
+    value_bshd = value.transpose(1, 2).contiguous()
     attention = SparsePiperAttention(ratios, routing="minmax")
     blocks = case.sequence // 64
 
     def run() -> torch.Tensor:
-        return attention(query, key, value, sparse_key_blocks=blocks)
+        return attention(query_bshd, key_bshd, value_bshd, sparse_key_blocks=blocks)
 
     def check(output: torch.Tensor) -> QualityCheck:
-        validate_output_metadata(output, query.shape, query.dtype)
+        validate_output_metadata(output, query_bshd.shape, query.dtype)
+        output_bhsd = output.transpose(1, 2)
         backend = require_attention_backend(query)
         layout = _resolve_route_layout(_normalize_head_keep_ratios(ratios), blocks, device)
         routes = packed_routes_from_sequences(
@@ -191,7 +201,7 @@ def _sparse_operation(case: AttentionCase, device: torch.device) -> Operation:
                 query_blocks = (case.sequence + 63) // 64
                 for block in sorted({0, query_blocks // 2, query_blocks - 1}):
                     start, stop = block * 64, min((block + 1) * 64, case.sequence)
-                    actual_samples.append(output[b, head, start:stop].float())
+                    actual_samples.append(output_bhsd[b, head, start:stop].float())
                     quantized_samples.append(
                         reference_prepared_query(
                             prepared, b, head, block, output_dtype=output.dtype

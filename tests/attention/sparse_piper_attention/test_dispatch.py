@@ -16,7 +16,7 @@ def _inputs(
     head_dim: int = 128,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     generator = torch.Generator(device=device).manual_seed(52)
-    shape = (1, 2, sequence_length, head_dim)
+    shape = (1, sequence_length, 2, head_dim)
     query = torch.randn(shape, dtype=torch.bfloat16, device=device, generator=generator)
     key = torch.randn(shape, dtype=torch.bfloat16, device=device, generator=generator)
     value = torch.randn(shape, dtype=torch.bfloat16, device=device, generator=generator)
@@ -85,13 +85,13 @@ def test_routing_policy_is_validated_at_construction() -> None:
 )
 @pytest.mark.parametrize("routing", ["mean", "minmax"])
 def test_dense_suffix_is_included_for_prefix_and_suffix_queries(routing: str) -> None:
-    shape = (1, 2, 3 * 64, 128)
+    shape = (1, 3 * 64, 2, 128)
     query = torch.zeros(shape, dtype=torch.bfloat16, device="cuda")
     key = torch.zeros_like(query)
     value = torch.empty_like(query)
-    value[:, :, :64] = 1
-    value[:, :, 64:128] = 2
-    value[:, :, 128:] = 10
+    value[:, :64] = 1
+    value[:, 64:128] = 2
+    value[:, 128:] = 10
     attention = SparsePiperAttention((0.5, 1.0), routing=routing)
 
     with torch.no_grad():
@@ -100,7 +100,7 @@ def test_dense_suffix_is_included_for_prefix_and_suffix_queries(routing: str) ->
     expected_by_head = torch.tensor([5.5, 13 / 3], dtype=torch.bfloat16, device="cuda")
     assert output.shape == query.shape
     torch.testing.assert_close(
-        output, expected_by_head[None, :, None, None].expand_as(output), atol=0.04, rtol=0
+        output, expected_by_head[None, None, :, None].expand_as(output), atol=0.04, rtol=0
     )
 
 
@@ -113,13 +113,13 @@ def test_dense_query_suffix_bypasses_sparse_routes(
 ) -> None:
     if not sparse_piper_native_available(head_dim):
         pytest.skip("requires a native sparse-attention backend")
-    shape = (1, 1, 3 * 64, head_dim)
+    shape = (1, 3 * 64, 1, head_dim)
     query = torch.zeros(shape, dtype=torch.bfloat16, device="cuda")
     key = torch.zeros_like(query)
     value = torch.empty_like(query)
-    value[:, :, :64] = 1
-    value[:, :, 64:128] = 3
-    value[:, :, 128:] = 10
+    value[:, :64] = 1
+    value[:, 64:128] = 3
+    value[:, 128:] = 10
     attention = SparsePiperAttention((0.5,))
 
     with torch.no_grad():
@@ -132,7 +132,7 @@ def test_dense_query_suffix_bypasses_sparse_routes(
         )
 
     expected = torch.full_like(output, (1 + 3 + 10) / 3)
-    expected[:, :, : sparse_query_blocks * 64] = 5.5
+    expected[:, : sparse_query_blocks * 64] = 5.5
     torch.testing.assert_close(output, expected, atol=0.015625, rtol=0)
 
 
@@ -198,11 +198,11 @@ def test_public_contract_accepts_ragged_logical_lengths(
 )
 def test_partial_dense_suffix_attends_only_valid_rows() -> None:
     sequence_length = 65
-    shape = (1, 2, sequence_length, 128)
+    shape = (1, sequence_length, 2, 128)
     query = torch.zeros(shape, dtype=torch.bfloat16, device="cuda")
     key = torch.zeros_like(query)
     value = torch.ones_like(query)
-    value[:, :, -1] = 10
+    value[:, -1] = 10
     attention = SparsePiperAttention((1.0, 1.0))
 
     with torch.no_grad():
@@ -223,11 +223,11 @@ def test_internal_block_lengths_make_padded_values_unobservable(
         pytest.skip("requires a native sparse-attention backend")
     query, key, value = _inputs(device="cuda", head_dim=head_dim)
     block_lengths = torch.tensor([64, 17, 51], device="cuda", dtype=torch.int32)
-    valid_rows = torch.arange(query.shape[2], device="cuda") % 64
+    valid_rows = torch.arange(query.shape[1], device="cuda") % 64
     valid_rows = valid_rows < block_lengths.repeat_interleave(64)
     corrupted = [tensor.clone() for tensor in (query, key, value)]
     for tensor in corrupted:
-        tensor[:, :, ~valid_rows] = torch.randn_like(tensor[:, :, ~valid_rows]).mul_(100)
+        tensor[:, ~valid_rows] = torch.randn_like(tensor[:, ~valid_rows]).mul_(100)
     attention = SparsePiperAttention((0.5, 1.0), routing=routing)
 
     with torch.no_grad():
@@ -245,7 +245,7 @@ def test_internal_block_lengths_make_padded_values_unobservable(
         )
 
     assert actual.shape == query.shape
-    torch.testing.assert_close(actual[:, :, valid_rows], expected[:, :, valid_rows], atol=0, rtol=0)
+    torch.testing.assert_close(actual[:, valid_rows], expected[:, valid_rows], atol=0, rtol=0)
 
 
 @pytest.mark.parametrize(
@@ -282,7 +282,7 @@ def test_contract_rejects_sparse_prefix_larger_than_the_sequence() -> None:
     not sparse_piper_native_available(),
     reason="requires a native sparse-attention backend",
 )
-def test_native_path_preserves_query_stride_order_for_noncontiguous_inputs() -> None:
+def test_native_path_returns_contiguous_bshd_for_noncontiguous_inputs() -> None:
     query_ref, key_ref, value_ref = _inputs("cuda", sequence_length=193)
     query, key, value = (
         tensor.transpose(1, 2).contiguous().transpose(1, 2)
@@ -295,8 +295,7 @@ def test_native_path_preserves_query_stride_order_for_noncontiguous_inputs() -> 
         expected = attention(query_ref, key_ref, value_ref, sparse_key_blocks=3)
 
     assert not query.is_contiguous()
-    assert output.stride() == query.stride()
-    assert output.transpose(1, 2).is_contiguous()
+    assert output.is_contiguous()
     assert torch.isfinite(output).all()
     torch.testing.assert_close(output, expected, atol=0, rtol=0)
 
@@ -524,7 +523,7 @@ def test_automatic_cuda_graphs_do_not_replay_an_earlier_ratio_profile(forced: bo
 @pytest.mark.parametrize("head_dim", [64, 128])
 @pytest.mark.parametrize("constant_value", [2.0**100, -(2.0**100)])
 def test_native_restores_large_constant_value(head_dim: int, constant_value: float) -> None:
-    query = torch.zeros((1, 1, 128, head_dim), dtype=torch.bfloat16, device="cuda")
+    query = torch.zeros((1, 128, 1, head_dim), dtype=torch.bfloat16, device="cuda")
     key = torch.zeros_like(query)
     value = torch.full_like(query, constant_value)
     actual = SparsePiperAttention((1.0,))(query, key, value, sparse_key_blocks=2)

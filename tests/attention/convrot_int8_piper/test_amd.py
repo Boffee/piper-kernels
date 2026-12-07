@@ -458,12 +458,10 @@ def test_rdna4_gluon_windowed_attention_output_gqa_matches_piper_attention(
     k_ref = _reference_qk_transform(*k_ops, head_dim).bfloat16()
     v_proj = (kv_x.double() @ vw.double().T) * kv_xs.double()[..., None] * vws.double()[:, 0]
     v_proj += vbias.double()
-    v_ref = v_proj.reshape(1, sequence, kv_heads, head_dim).transpose(1, 2).bfloat16()
-    attended = (
-        piper_attention(q_ref, k_ref, v_ref, is_causal=causal)
-        .transpose(1, 2)
-        .reshape(1, sequence, -1)
-    )
+    v_ref = v_proj.reshape(1, sequence, kv_heads, head_dim).bfloat16()
+    attended = piper_attention(
+        q_ref.transpose(1, 2), k_ref.transpose(1, 2), v_ref, is_causal=causal
+    ).reshape(1, sequence, -1)
     expected = torch.nn.functional.linear(
         attended,
         ConvRotInt8Tensor.from_quantized(

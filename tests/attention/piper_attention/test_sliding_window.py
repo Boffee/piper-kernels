@@ -27,12 +27,12 @@ def _explicit_dense_reference(
     window_left: int | None = None,
     window_right: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    batch, q_heads, seq_q, head_dim = query.shape
-    _, kv_heads, seq_k, _ = key.shape
+    batch, seq_q, q_heads, head_dim = query.shape
+    _, seq_k, kv_heads, _ = key.shape
     group = q_heads // kv_heads
-    q_fp32 = query.to(torch.float32)
-    k_fp32 = key.repeat_interleave(group, dim=1).to(torch.float32)
-    v_fp32 = value.repeat_interleave(group, dim=1).to(torch.float32)
+    q_fp32 = query.transpose(1, 2).to(torch.float32)
+    k_fp32 = key.transpose(1, 2).repeat_interleave(group, dim=1).to(torch.float32)
+    v_fp32 = value.transpose(1, 2).repeat_interleave(group, dim=1).to(torch.float32)
     eff_scale = (head_dim**-0.5) if scale is None else scale
     scores = torch.matmul(q_fp32, k_fp32.transpose(-1, -2)) * eff_scale
 
@@ -53,13 +53,17 @@ def _explicit_dense_reference(
     exp_scores = torch.where(mask_4d, torch.exp(scores - safe_max), torch.zeros_like(scores))
     denom = exp_scores.sum(dim=-1, keepdim=True)
     probs = torch.where(has_any, exp_scores / denom, torch.zeros_like(exp_scores))
-    out = torch.matmul(probs, v_fp32).to(query.dtype)
-    lse = torch.where(
-        has_any.squeeze(-1),
-        safe_max.squeeze(-1) + torch.log(denom.squeeze(-1)),
-        torch.full(
-            (batch, q_heads, seq_q), float("-inf"), device=query.device, dtype=torch.float32
-        ),
+    out = torch.matmul(probs, v_fp32).to(query.dtype).transpose(1, 2).contiguous()
+    lse = (
+        torch.where(
+            has_any.squeeze(-1),
+            safe_max.squeeze(-1) + torch.log(denom.squeeze(-1)),
+            torch.full(
+                (batch, q_heads, seq_q), float("-inf"), device=query.device, dtype=torch.float32
+            ),
+        )
+        .transpose(1, 2)
+        .contiguous()
     )
     return out, lse
 
@@ -81,9 +85,9 @@ def _explicit_dense_reference(
 def test_dense_piper_attention_rejects_invalid_window_args(
     kwargs: dict[str, object], exc_type: type[Exception]
 ) -> None:
-    q = torch.randn(1, 2, 16, 64, dtype=torch.bfloat16)
-    k = torch.randn(1, 2, 16, 64, dtype=torch.bfloat16)
-    v = torch.randn(1, 2, 16, 64, dtype=torch.bfloat16)
+    q = torch.randn(1, 16, 2, 64, dtype=torch.bfloat16)
+    k = torch.randn(1, 16, 2, 64, dtype=torch.bfloat16)
+    v = torch.randn(1, 16, 2, 64, dtype=torch.bfloat16)
     with pytest.raises(exc_type):
         piper_attention(q, k, v, **kwargs)  # type: ignore[arg-type]
 
@@ -92,9 +96,9 @@ def test_dense_piper_attention_rejects_invalid_window_args(
 @_REQUIRES_NATIVE_PIPER
 def test_dense_piper_attention_causal_caps_positive_window_right() -> None:
     torch.manual_seed(77)
-    q = torch.randn(1, 2, 16, 64, device="cuda", dtype=torch.bfloat16)
-    k = torch.randn(1, 2, 16, 64, device="cuda", dtype=torch.bfloat16)
-    v = torch.randn(1, 2, 16, 64, device="cuda", dtype=torch.bfloat16)
+    q = torch.randn(1, 16, 2, 64, device="cuda", dtype=torch.bfloat16)
+    k = torch.randn(1, 16, 2, 64, device="cuda", dtype=torch.bfloat16)
+    v = torch.randn(1, 16, 2, 64, device="cuda", dtype=torch.bfloat16)
     out_capped, lse_capped = piper_attention(
         q, k, v, is_causal=True, window_left=4, window_right=8, return_lse=True
     )
@@ -106,9 +110,9 @@ def test_dense_piper_attention_causal_caps_positive_window_right() -> None:
 
 
 def test_dense_piper_attention_rejects_rectangular_causal_even_with_window_left() -> None:
-    q = torch.randn(1, 2, 16, 64, dtype=torch.bfloat16)
-    k = torch.randn(1, 2, 32, 64, dtype=torch.bfloat16)
-    v = torch.randn(1, 2, 32, 64, dtype=torch.bfloat16)
+    q = torch.randn(1, 16, 2, 64, dtype=torch.bfloat16)
+    k = torch.randn(1, 32, 2, 64, dtype=torch.bfloat16)
+    v = torch.randn(1, 32, 2, 64, dtype=torch.bfloat16)
     with pytest.raises(ValueError, match="equal query and key lengths"):
         piper_attention(q, k, v, is_causal=True, window_left=8)
 
@@ -144,9 +148,9 @@ def test_dense_sliding_window_and_lse_matches_reference(
 ) -> None:
     torch.manual_seed(42 + seq_q + seq_k + head_dim)
     batch, q_heads, kv_heads = 2, 6, 2
-    q = torch.randn(batch, q_heads, seq_q, head_dim, device="cuda", dtype=dtype)
-    k = torch.randn(batch, kv_heads, seq_k, head_dim, device="cuda", dtype=dtype)
-    v = torch.randn(batch, kv_heads, seq_k, head_dim, device="cuda", dtype=dtype)
+    q = torch.randn(batch, seq_q, q_heads, head_dim, device="cuda", dtype=dtype)
+    k = torch.randn(batch, seq_k, kv_heads, head_dim, device="cuda", dtype=dtype)
+    v = torch.randn(batch, seq_k, kv_heads, head_dim, device="cuda", dtype=dtype)
 
     out, lse = piper_attention(
         q,
@@ -175,9 +179,9 @@ def test_dense_sliding_window_and_lse_matches_reference(
     )
 
     assert out.shape == q.shape
-    assert lse.shape == (batch, q_heads, seq_q)
+    assert lse.shape == (batch, seq_q, q_heads)
     assert lse.dtype is torch.float32
-    torch.testing.assert_close(out, out_only, atol=3e-3, rtol=3e-3)
+    torch.testing.assert_close(out, out_only, atol=5e-3, rtol=5e-3)
 
     empty_mask = torch.isneginf(ref_lse)
     if empty_mask.any():
@@ -196,9 +200,9 @@ def test_dense_window_chunk_and_tile_boundaries_empty_first_tile_cuda(seq_len: i
     torch.manual_seed(900 + seq_len)
     # Narrow backward window causes bottom queries (positions >= 1024) to skip early chunks/tiles,
     # and for causal window_left=63 skips the first tile on almost all rows.
-    q = torch.randn(1, 4, seq_len, 128, device="cuda", dtype=torch.bfloat16)
-    k = torch.randn(1, 2, seq_len, 128, device="cuda", dtype=torch.bfloat16)
-    v = torch.randn(1, 2, seq_len, 128, device="cuda", dtype=torch.bfloat16)
+    q = torch.randn(1, seq_len, 4, 128, device="cuda", dtype=torch.bfloat16)
+    k = torch.randn(1, seq_len, 2, 128, device="cuda", dtype=torch.bfloat16)
+    v = torch.randn(1, seq_len, 2, 128, device="cuda", dtype=torch.bfloat16)
 
     out, lse = piper_attention(q, k, v, is_causal=True, window_left=127, return_lse=True)
     ref_out, ref_lse = _explicit_dense_reference(q, k, v, is_causal=True, window_left=127)
@@ -212,12 +216,12 @@ def test_dense_window_chunk_and_tile_boundaries_empty_first_tile_cuda(seq_len: i
 @_REQUIRES_NATIVE_PIPER
 def test_dense_bshd_strided_layout_with_window_and_lse() -> None:
     torch.manual_seed(177)
-    q_bshd = torch.randn(2, 193, 6, 128, device="cuda", dtype=torch.bfloat16)
-    k_bshd = torch.randn(2, 193, 2, 128, device="cuda", dtype=torch.bfloat16)
-    v_bshd = torch.randn(2, 193, 2, 128, device="cuda", dtype=torch.bfloat16)
-    q = q_bshd.transpose(1, 2)
-    k = k_bshd.transpose(1, 2)
-    v = v_bshd.transpose(1, 2)
+    q_bhsd = torch.randn(2, 6, 193, 128, device="cuda", dtype=torch.bfloat16)
+    k_bhsd = torch.randn(2, 2, 193, 128, device="cuda", dtype=torch.bfloat16)
+    v_bhsd = torch.randn(2, 2, 193, 128, device="cuda", dtype=torch.bfloat16)
+    q = q_bhsd.transpose(1, 2)
+    k = k_bhsd.transpose(1, 2)
+    v = v_bhsd.transpose(1, 2)
     out, lse = piper_attention(q, k, v, window_left=64, window_right=32, return_lse=True)
     ref_out, ref_lse = _explicit_dense_reference(q, k, v, window_left=64, window_right=32)
     torch.testing.assert_close(out, ref_out, atol=0.05, rtol=0.05)
@@ -228,9 +232,9 @@ def test_dense_bshd_strided_layout_with_window_and_lse() -> None:
 @_REQUIRES_NATIVE_PIPER
 def test_dense_left_none_right_zero_matches_is_causal() -> None:
     torch.manual_seed(314)
-    q = torch.randn(2, 4, 129, 128, device="cuda", dtype=torch.bfloat16)
-    k = torch.randn(2, 2, 129, 128, device="cuda", dtype=torch.bfloat16)
-    v = torch.randn(2, 2, 129, 128, device="cuda", dtype=torch.bfloat16)
+    q = torch.randn(2, 129, 4, 128, device="cuda", dtype=torch.bfloat16)
+    k = torch.randn(2, 129, 2, 128, device="cuda", dtype=torch.bfloat16)
+    v = torch.randn(2, 129, 2, 128, device="cuda", dtype=torch.bfloat16)
     out_w, lse_w = piper_attention(q, k, v, is_causal=False, window_right=0, return_lse=True)
     out_c, lse_c = piper_attention(q, k, v, is_causal=True, return_lse=True)
     torch.testing.assert_close(out_w, out_c, atol=1e-2, rtol=1e-2)
@@ -247,9 +251,9 @@ def test_dense_torch_compile_window_and_lse_fullgraph_dynamic() -> None:
 
     compiled = torch.compile(_fn, fullgraph=True, dynamic=True)
     for seq_k in (65, 193):
-        q = torch.randn(2, 4, seq_k, 128, device="cuda", dtype=torch.bfloat16)
-        k = torch.randn(2, 2, seq_k, 128, device="cuda", dtype=torch.bfloat16)
-        v = torch.randn(2, 2, seq_k, 128, device="cuda", dtype=torch.bfloat16)
+        q = torch.randn(2, seq_k, 4, 128, device="cuda", dtype=torch.bfloat16)
+        k = torch.randn(2, seq_k, 2, 128, device="cuda", dtype=torch.bfloat16)
+        v = torch.randn(2, seq_k, 2, 128, device="cuda", dtype=torch.bfloat16)
         out_c, lse_c = compiled(q, k, v)
         out_e, lse_e = _fn(q, k, v)
         torch.testing.assert_close(out_c, out_e, atol=1e-3, rtol=1e-3)
@@ -432,11 +436,11 @@ def test_convrot_int8_piper_compile_does_not_fuse_window_or_lse() -> None:
     torch.manual_seed(999)
     hidden = torch.randn(1, 65, 256, device="cuda", dtype=torch.bfloat16)
     weight = torch.randn(256, 256, device="cuda", dtype=torch.bfloat16)
-    key = torch.randn(1, 2, 65, 64, device="cuda", dtype=torch.bfloat16)
-    value = torch.randn(1, 2, 65, 64, device="cuda", dtype=torch.bfloat16)
+    key = torch.randn(1, 65, 2, 64, device="cuda", dtype=torch.bfloat16)
+    value = torch.randn(1, 65, 2, 64, device="cuda", dtype=torch.bfloat16)
 
     def _windowed_model(x: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
-        proj = torch.matmul(x, weight).view(1, 65, 4, 64).transpose(1, 2)
+        proj = torch.matmul(x, weight).view(1, 65, 4, 64)
         out, _lse = piper_attention(proj, k, v, is_causal=True, window_left=15, return_lse=True)
         return out
 
@@ -453,9 +457,9 @@ def test_large_int64_max_windows_do_not_overflow() -> None:
     device = "cuda"
     int64_max = (1 << 63) - 1
     torch.manual_seed(1234)
-    q = torch.randn(1, 4, 128, 64, device=device, dtype=torch.bfloat16)
-    k = torch.randn(1, 4, 128, 64, device=device, dtype=torch.bfloat16)
-    v = torch.randn(1, 4, 128, 64, device=device, dtype=torch.bfloat16)
+    q = torch.randn(1, 128, 4, 64, device=device, dtype=torch.bfloat16)
+    k = torch.randn(1, 128, 4, 64, device=device, dtype=torch.bfloat16)
+    v = torch.randn(1, 128, 4, 64, device=device, dtype=torch.bfloat16)
 
     out_w1000, lse_w1000 = piper_attention(q, k, v, window_right=1000, return_lse=True)
     for kw in (

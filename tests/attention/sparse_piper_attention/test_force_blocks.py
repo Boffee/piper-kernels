@@ -120,10 +120,10 @@ def test_forced_routes_leave_coarse_attention_unchanged(device):
 @pytest.mark.parametrize("routing", ["mean", "minmax"])
 def test_public_forced_routes_and_dense_query_suffix(routing):
     device = torch.device("cuda", 0)
-    q = torch.zeros(1, 2, 9 * 64, 64, device=device, dtype=torch.bfloat16)
+    q = torch.zeros(1, 9 * 64, 2, 64, device=device, dtype=torch.bfloat16)
     v = (
         torch.arange(9, device=device)
-        .repeat_interleave(64)[None, None, :, None]
+        .repeat_interleave(64)[None, :, None, None]
         .expand_as(q)
         .contiguous()
         .to(q.dtype)
@@ -142,10 +142,10 @@ def test_public_forced_routes_and_dense_query_suffix(routing):
     )
     expected = torch.tensor([(7 + 0 + 8) / 3, (7 + 0 + 1 + 2 + 8) / 5], device=device)
     torch.testing.assert_close(
-        result[0, :, : 8 * 64, 0].float(), expected[:, None].expand(2, 8 * 64), atol=0.04, rtol=0
+        result[0, : 8 * 64, :, 0].float(), expected[None, :].expand(8 * 64, 2), atol=0.04, rtol=0
     )
     torch.testing.assert_close(
-        result[:, :, 8 * 64 :], torch.full_like(result[:, :, 8 * 64 :], 4), atol=0.04, rtol=0
+        result[:, 8 * 64 :], torch.full_like(result[:, 8 * 64 :], 4), atol=0.04, rtol=0
     )
 
 
@@ -154,10 +154,10 @@ def test_public_forced_routes_and_dense_query_suffix(routing):
 def test_changing_forced_data_reuses_one_compiled_graph():
     device = torch.device("cuda", 0)
     attention = SparsePiperAttention((0.25,))
-    q = torch.zeros(1, 1, 8 * 64, 64, device=device)
+    q = torch.zeros(1, 8 * 64, 1, 64, device=device)
     v = (
         torch.arange(8, device=device)
-        .repeat_interleave(64)[None, None, :, None]
+        .repeat_interleave(64)[None, :, None, None]
         .expand_as(q)
         .contiguous()
         .float()
@@ -190,8 +190,8 @@ def test_changing_forced_data_reuses_one_compiled_graph():
 @pytest.mark.parametrize("ratio", [0.34, 1.0])
 def test_empty_forces_and_full_keep_match_baseline_with_gqa(routing, ratio):
     device = torch.device("cuda", 0)
-    q = torch.randn(1, 2, 193, 64, device=device, dtype=torch.bfloat16)
-    k = torch.randn(1, 1, 193, 64, device=device, dtype=torch.bfloat16)
+    q = torch.randn(1, 193, 2, 64, device=device, dtype=torch.bfloat16)
+    k = torch.randn(1, 193, 1, 64, device=device, dtype=torch.bfloat16)
     v = torch.randn_like(k)
     ids = torch.full((4, 2), -999, dtype=torch.int32, device=device)
     counts = torch.zeros(4, dtype=torch.int32, device=device)
@@ -230,18 +230,18 @@ def test_graph_replay_reads_mutated_forced_ids_and_counts():
     device = torch.device("cuda", 0)
     num_key_blocks = 65
     total_blocks = num_key_blocks + 1
-    q = torch.zeros((1, 2, total_blocks * 64, 64), device=device, dtype=torch.bfloat16)
+    q = torch.zeros((1, total_blocks * 64, 2, 64), device=device, dtype=torch.bfloat16)
     k = torch.zeros_like(q)
     # Monotone key feature gives deterministic score rank without quadratic scaling.
     k[..., 0] = (
         torch.arange(total_blocks, device=device, dtype=torch.bfloat16)
-        .repeat_interleave(64)[None, None, :]
-        .expand(1, 2, total_blocks * 64)
+        .repeat_interleave(64)[None, :, None]
+        .expand(1, total_blocks * 64, 2)
     )
     q[..., 0] = 1.0
     v = (
         torch.arange(total_blocks, device=device, dtype=torch.bfloat16)
-        .repeat_interleave(64)[None, None, :, None]
+        .repeat_interleave(64)[None, :, None, None]
         .expand_as(q)
         .contiguous()
     )

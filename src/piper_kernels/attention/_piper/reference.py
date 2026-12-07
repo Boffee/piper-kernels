@@ -158,7 +158,13 @@ def reference_piper_attention(  # noqa: PLR0915
     sinks: torch.Tensor | None = None,
     return_lse: bool = False,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-    """Evaluate Piper Attention with K1024 + V1024 chunk centering and INT8 Q/K/V."""
+    """Evaluate Piper Attention with K1024 + V1024 chunk centering and INT8 Q/K/V.
+
+    Expects token-major ``[batch, sequence, heads, head_dim]`` Q/K/V tensors and
+    returns ``output`` ``[batch, query_sequence, query_heads, head_dim]`` (plus
+    FP32 natural-log ``lse`` ``[batch, query_sequence, query_heads]`` when
+    ``return_lse=True``).
+    """
     output_dtype = query.dtype
     if query.shape[0] == 0:
         empty_out = torch.empty_like(query, memory_format=torch.contiguous_format)
@@ -167,6 +173,9 @@ def reference_piper_attention(  # noqa: PLR0915
         empty_lse = torch.empty(query.shape[:3], device=query.device, dtype=torch.float32)
         return empty_out, empty_lse
 
+    query_bhsd = query.transpose(1, 2)
+    key_bhsd = key.transpose(1, 2)
+    value_bhsd = value.transpose(1, 2)
     (
         query_int8,
         key_int8,
@@ -176,10 +185,10 @@ def reference_piper_attention(  # noqa: PLR0915
         value_int8,
         value_scale,
         value_mean,
-    ) = _prepare_reference_operands(query, key, value, scale, qk_quantization)
+    ) = _prepare_reference_operands(query_bhsd, key_bhsd, value_bhsd, scale, qk_quantization)
 
     batch, heads, query_length, width = query_int8.shape
-    key_length = key.shape[2]
+    key_length = key_bhsd.shape[2]
     numerator = torch.zeros(
         (batch, heads, query_length, width),
         device=query.device,
@@ -192,12 +201,12 @@ def reference_piper_attention(  # noqa: PLR0915
     )
     running_max = torch.full_like(denominator, -float("inf"))
     running_bias = torch.zeros_like(denominator)
-    query_positions = torch.arange(query_length, device=query.device) % query.shape[2]
+    query_positions = torch.arange(query_length, device=query.device) % query_bhsd.shape[2]
 
     eff_left, eff_right, window_mode = normalize_window_bounds(is_causal, window_left, window_right)
     has_window = window_mode != "none"
     if isinstance(eff_right, int):
-        k_max_excl = min(key_length, (query.shape[2] - 1) + eff_right + 1)
+        k_max_excl = min(key_length, (query_bhsd.shape[2] - 1) + eff_right + 1)
     else:
         k_max_excl = key_length
 
@@ -277,15 +286,15 @@ def reference_piper_attention(  # noqa: PLR0915
         has_any[..., None],
         numerator / (safe_denom[..., None] * _P_UINT8_RANGE),
         0.0,
-    ).reshape(query.shape)
+    ).reshape(query_bhsd.shape)
     lse = torch.where(
         has_any,
         (running_max + running_bias) + torch.log(safe_denom),
         -float("inf"),
-    ).reshape(query.shape[:3])
+    ).reshape(query_bhsd.shape[:3])
     if sinks is not None:
         output_f32, lse = fold_attention_sink(output_f32, lse, sinks.view(1, -1, 1))
-    output = output_f32.to(output_dtype)
+    output = output_f32.to(output_dtype).transpose(1, 2).contiguous()
     if not return_lse:
         return output
-    return output, lse
+    return output, lse.transpose(1, 2).contiguous()

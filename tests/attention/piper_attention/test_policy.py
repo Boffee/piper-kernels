@@ -161,15 +161,17 @@ def test_all_selected_plans_satisfy_capability_and_safety_invariants(
         assert not plan.use_tensor_descriptors
         assert not plan.optimize_causal_traversal
         assert not plan.loop_licm
-        assert not plan.retain_query_tail_for_strided_output
         assert plan.output_ctas_per_sm == 0
-        assert plan.strided_output_query_group == 0
-        assert plan.ragged_strided_output_maxnreg is None
+        assert plan.query_group_size == 0
+        assert plan.ragged_maxnreg is None
     # SM89 uses the Gluon async-copy kernel; other targets use Triton.
     assert plan.attention_kernel == ("gluon_async_copy" if target == _SM89 else "triton")
     if target.is_sm12x:
         assert plan.optimize_causal_traversal is is_causal
         assert plan.loop_licm is (head_dim == 64 and is_causal and sequence % plan.block_m != 0)
+        causal_d64_descriptors = head_dim == 64 and is_causal and plan.use_tensor_descriptors
+        assert plan.query_group_size == (8 if causal_d64_descriptors else 0)
+        assert plan.ragged_maxnreg == (168 if causal_d64_descriptors else None)
 
 
 @pytest.mark.parametrize("head_dim", [64, 128])
@@ -253,9 +255,8 @@ def test_gluon_only_choices_require_the_gluon_kernel(
         {"grouped_qk": True},
         {"split_pv_head_dim": True},
         {"derive_value_log_bound": False},
-        {"retain_query_tail_for_strided_output": True},
-        {"strided_output_query_group": 8},
-        {"ragged_strided_output_maxnreg": 168},
+        {"query_group_size": 8},
+        {"ragged_maxnreg": 168},
     ],
 )
 def test_gluon_plan_rejects_unsupported_recurrence_choices(

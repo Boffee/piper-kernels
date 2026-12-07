@@ -71,7 +71,7 @@ quantized `F.embedding` lookups (including `mmap` host tables), plain dense
 ## Quick start
 
 This runs dense Piper Attention on a supported GPU (NVIDIA SM8x/SM12x or AMD
-RDNA4). Inputs use `[batch, heads, sequence, head_dim]` layout:
+RDNA4). Inputs use `[batch, sequence, heads, head_dim]` layout:
 
 ```python
 import torch
@@ -79,13 +79,13 @@ from piper_kernels import piper_attention
 
 device = "cuda"
 query, key, value = (
-    torch.randn(1, 2, 128, 64, device=device, dtype=torch.bfloat16) for _ in range(3)
+    torch.randn(1, 128, 2, 64, device=device, dtype=torch.bfloat16) for _ in range(3)
 )
 
 with torch.inference_mode():
     output = piper_attention(query, key, value, is_causal=False)
 
-print(output.shape)  # torch.Size([1, 2, 128, 64])
+print(output.shape)  # torch.Size([1, 128, 2, 64])
 ```
 
 Quantized attention approximates floating-point attention, and fused

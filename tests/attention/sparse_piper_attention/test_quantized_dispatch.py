@@ -260,12 +260,12 @@ def test_ragged_quantized_path_matches_materialized_dispatch(
     )
     with torch.no_grad():
         expected = SparsePiperAttention(ratios)(
-            query_head_major,
-            key_head_major,
-            value_head_major,
+            query,
+            key,
+            value,
             sparse_key_blocks=sparse_key_blocks,
             **force_blocks,
-        ).transpose(1, 2)
+        )
         actual = _run_quantized_sparse_piper_attention(*quantized_arguments, **force_blocks)
 
     assert actual.shape == query.shape
@@ -776,11 +776,11 @@ def test_mean_pool_summaries_feed_the_common_quantized_attention() -> None:
 
     with torch.no_grad():
         expected = SparsePiperAttention((0.5, 1.0), routing="mean")(
-            query_head_major,
-            key_head_major,
-            value_head_major,
+            query,
+            key,
+            value,
             sparse_key_blocks=sparse_key_blocks,
-        ).transpose(1, 2)
+        )
         actual = _run_quantized_sparse_piper_attention(*arguments)
 
     assert torch.equal(actual, expected)

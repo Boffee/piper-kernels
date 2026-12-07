@@ -131,15 +131,14 @@ class Pipeline(torch.nn.Module):
         k = self._norm_rope(self.key(hidden), self.key_norm, cos, sin, self.kv_heads)
         v = self.value(hidden).view(batch, sequence, self.kv_heads, self.head_dim)
         if self.sparse is None:
-            attended = piper_attention(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2))
+            attended = piper_attention(q, k, v)
         else:
             attended = self.sparse(
-                q.transpose(1, 2),
-                k.transpose(1, 2),
-                v.transpose(1, 2),
+                q,
+                k,
+                v,
                 sparse_key_blocks=sequence // 64,
             )
-        attended = attended.transpose(1, 2)
         return self.output(attended.reshape(batch, sequence, self.heads * self.head_dim))
 
     def fused(self, hidden: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:

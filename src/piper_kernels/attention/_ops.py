@@ -1005,16 +1005,13 @@ def _run_general_single_slice(
         sin=t.k_sin,
     )
     v = v_proj.view(batch, seq_kv, kv_heads, plan.head_dim)
-    q_bhsd = q.transpose(1, 2)
-    k_bhsd = k.transpose(1, 2)
-    v_bhsd = v.transpose(1, 2)
 
     if sparse_spec.module is not None:
         assert sparse_spec.key_blocks is not None
-        attended_bhsd = sparse_spec.module(
-            q_bhsd,
-            k_bhsd,
-            v_bhsd,
+        attended = sparse_spec.module(
+            q,
+            k,
+            v,
             sparse_key_blocks=sparse_spec.key_blocks,
             sparse_query_blocks=sparse_spec.query_blocks,
             scale=plan.eff_scale,
@@ -1035,24 +1032,22 @@ def _run_general_single_slice(
                     sparse_spec.coarse_gate_bias,
                     prepared=plan.prepared_input,
                 ).view(batch, seq_q, q_heads, plan.head_dim)
-            coarse_bhsd = sparse_piper_coarse_residual(
-                q_bhsd,
-                k_bhsd,
-                v_bhsd,
-                gate_tensor.transpose(1, 2),
+            coarse = sparse_piper_coarse_residual(
+                q,
+                k,
+                v,
+                gate_tensor,
                 routing=cast(Literal["mean", "minmax"], sparse_spec.module.routing),
                 coarse_scale=sparse_spec.coarse_scale,
                 coarse_key_blocks=sparse_spec.coarse_key_blocks,
                 block_lengths=sparse_spec.block_lengths,
             )
-            attended_bhsd = (attended_bhsd.float() + coarse_bhsd.float()).to(
-                dtype=attended_bhsd.dtype
-            )
+            attended = (attended.float() + coarse.float()).to(dtype=attended.dtype)
     elif plan.attention == "piper":
-        attended_bhsd = piper_attention(
-            q_bhsd,
-            k_bhsd,
-            v_bhsd,
+        attended = piper_attention(
+            q,
+            k,
+            v,
             scale=plan.eff_scale,
             is_causal=plan.is_causal,
             window_left=plan.window_left,
@@ -1060,18 +1055,17 @@ def _run_general_single_slice(
             sinks=sinks,
         )
     else:
-        attended_bhsd = _dense_sdpa(
-            q_bhsd,
-            k_bhsd,
-            v_bhsd,
+        attended = _dense_sdpa(
+            q.transpose(1, 2),
+            k.transpose(1, 2),
+            v.transpose(1, 2),
             enable_gqa=bool(q_heads != kv_heads),
             scale=plan.eff_scale,
             is_causal=plan.is_causal,
             window_left=plan.window_left,
             window_right=plan.window_right,
             sinks=sinks,
-        )
-    attended = attended_bhsd.transpose(1, 2)
+        ).transpose(1, 2)
 
     if attn_gate is not None:
         attended = apply_attention_gate(attended, attn_gate)

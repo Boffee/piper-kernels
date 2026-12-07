@@ -48,6 +48,7 @@ from .._validation import (
 )
 from .._validation import (
     normalize_window_bounds,
+    resolve_attention_outputs,
     resolve_query_window,
     validate_lse_buffer,
     validate_output_buffer,
@@ -885,6 +886,7 @@ def _piper_attention_query_tile(  # noqa: PLR0912, PLR0915
     stride_om,
     stride_lb,
     stride_lh,
+    stride_lm,
     stride_s,
     window_left,
     window_right,
@@ -903,7 +905,7 @@ def _piper_attention_query_tile(  # noqa: PLR0912, PLR0915
     loop_licm: tl.constexpr,
     use_packed_probability_conversion: tl.constexpr,
     derive_value_log_bound: tl.constexpr,
-    contiguous_output: tl.constexpr,
+    aligned_output: tl.constexpr,
     store_lse: tl.constexpr,
     has_sink: tl.constexpr,
     unmasked_query_tiles: tl.constexpr,
@@ -1146,7 +1148,7 @@ def _piper_attention_query_tile(  # noqa: PLR0912, PLR0915
                 lse_ptr
                 + batch.to(tl.int64) * stride_lb
                 + head.to(tl.int64) * stride_lh
-                + output_rows,
+                + output_rows.to(tl.int64) * stride_lm,
                 lse,
                 mask=valid_queries,
             )
@@ -1155,9 +1157,18 @@ def _piper_attention_query_tile(  # noqa: PLR0912, PLR0915
         denominator_safe = tl.maximum(denominator, 1e-30)[:, None]
         denominator_code_units = denominator_safe * _P_UINT8_RANGE
 
-    if contiguous_output:
+    if aligned_output:
+        # Shifting verified multiples of 8 preserves 16-byte vector store
+        # alignment for strided (e.g. token-major BSHD) outputs without
+        # specializing runtime strides.
         output_base = (
-            output_ptr + (batch_head.to(tl.int64) * query_rows + output_rows[:, None]) * head_dim
+            output_ptr
+            + (
+                batch.to(tl.int64) * (stride_ob >> 3)
+                + head.to(tl.int64) * (stride_oh >> 3)
+                + output_rows[:, None].to(tl.int64) * (stride_om >> 3)
+            )
+            * 8
         )
     else:
         output_base = (
@@ -1195,6 +1206,7 @@ def _piper_attention_query_tile(  # noqa: PLR0912, PLR0915
         "stride_om",
         "stride_lb",
         "stride_lh",
+        "stride_lm",
         "stride_s",
         "window_left",
         "window_right",
@@ -1239,12 +1251,13 @@ def _piper_attention_kernel(
     use_packed_probability_conversion: tl.constexpr,
     derive_value_log_bound: tl.constexpr,
     full_query: tl.constexpr,
-    contiguous_output: tl.constexpr,
+    aligned_output: tl.constexpr,
     padded_kv: tl.constexpr = False,  # pyright: ignore[reportArgumentType]
     query_group_size: tl.constexpr = 0,  # pyright: ignore[reportArgumentType]
     lse_ptr=None,
     stride_lb=0,
     stride_lh=0,
+    stride_lm=1,
     window_left=-1,
     window_right=-1,
     store_lse: tl.constexpr = False,  # pyright: ignore[reportArgumentType]
@@ -1294,6 +1307,7 @@ def _piper_attention_kernel(
         stride_om,
         stride_lb,
         stride_lh,
+        stride_lm,
         stride_s,
         window_left,
         window_right,
@@ -1315,7 +1329,7 @@ def _piper_attention_kernel(
             loop_licm,
             use_packed_probability_conversion,
             derive_value_log_bound,
-            contiguous_output,
+            aligned_output,
             store_lse,
             has_sink,
         )
@@ -1567,15 +1581,14 @@ def _launch_triton_window_into(
         context.is_causal, context.window_left, context.window_right
     )
     use_query_tensor_descriptor = query.descriptor is not None
-    contiguous_output = output.is_contiguous()
-    retain_query_tail = (
-        plan.retain_query_tail_for_strided_output
-        and not contiguous_output
-        and context.key_length % _BLOCK_N != 0
+    aligned_output = (
+        (output.shape[0] == 1 or output.stride(0) % 8 == 0)
+        and (output.shape[1] == 1 or output.stride(1) % 8 == 0)
+        and output.stride(2) % 8 == 0
     )
-    aligned_queries = rows % plan.block_m == 0 and not retain_query_tail
+    aligned_queries = rows % plan.block_m == 0
     query_tiles = triton.cdiv(rows, plan.block_m)
-    query_group_size = plan.strided_output_query_group if not contiguous_output else 0
+    query_group_size = plan.query_group_size
     if heads == 1 or query_tiles <= query_group_size:
         query_group_size = 0  # The grouped mapping would be the identity.
     with device_context(query.data.device):
@@ -1620,12 +1633,13 @@ def _launch_triton_window_into(
             full_query=(
                 query_start == 0 and query.global_row_offset == 0 and rows == query.data.shape[2]
             ),
-            contiguous_output=contiguous_output,
+            aligned_output=aligned_output,
             padded_kv=context.padded_kv,
             query_group_size=query_group_size,
             lse_ptr=lse,
             stride_lb=0 if lse is None else lse.stride(0),
             stride_lh=0 if lse is None else lse.stride(1),
+            stride_lm=1 if lse is None else lse.stride(2),
             window_left=-1 if eff_left is None else eff_left,
             window_right=-1 if eff_right is None else eff_right,
             store_lse=lse is not None,
@@ -1634,11 +1648,7 @@ def _launch_triton_window_into(
             has_sink=sinks is not None,
             num_warps=plan.num_warps,
             num_stages=plan.num_stages,
-            maxnreg=(
-                plan.ragged_strided_output_maxnreg
-                if not contiguous_output and not aligned_queries
-                else None
-            ),
+            maxnreg=plan.ragged_maxnreg if not aligned_queries else None,
         )
     return output
 
@@ -1740,13 +1750,18 @@ def _run_piper_attention(
     sinks: torch.Tensor | None = None,
     return_lse: bool = False,
     execution_plan: PiperAttentionExecutionPlan | None = None,
+    output: torch.Tensor | None = None,
+    lse: torch.Tensor | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Run Piper Attention preprocessing and its fused recurrence."""
     if query.shape[0] == 0:
-        empty_out = torch.empty_like(query, memory_format=torch.contiguous_format)
+        empty_out, empty_lse = resolve_attention_outputs(
+            query, return_lse=return_lse, output=output, lse=lse
+        )
         if not return_lse:
             return empty_out
-        return empty_out, torch.empty(query.shape[:3], device=query.device, dtype=torch.float32)
+        assert empty_lse is not None
+        return empty_out, empty_lse
 
     eff_left, eff_right, window_mode = normalize_window_bounds(is_causal, window_left, window_right)
     plan = (
@@ -1759,29 +1774,26 @@ def _run_piper_attention(
             key_length=key.shape[2],
         )
     )
-    prepared = _prepare_piper_attention(
-        query,
+    context = _prepare_piper_context(
         key,
         value,
-        scale,
-        is_causal,
+        is_causal=is_causal,
         execution_plan=plan,
         window_left=eff_left,
         window_right=eff_right,
     )
-    lse = (
-        torch.empty(query.shape[:3], device=query.device, dtype=torch.float32)
-        if return_lse
-        else None
+    prepared_query = _prepare_piper_query(query, scale, execution_plan=plan)
+    target_out, target_lse = resolve_attention_outputs(
+        query, return_lse=return_lse, output=output, lse=lse
     )
-    output = _launch_piper_attention_into(
-        prepared.context,
-        prepared.query,
-        prepared.output,
-        lse=lse,
+    result = _launch_piper_attention_into(
+        context,
+        prepared_query,
+        target_out,
+        lse=target_lse,
         sinks=sinks,
     )
     if return_lse:
-        assert lse is not None
-        return output, lse
-    return output
+        assert target_lse is not None
+        return result, target_lse
+    return result

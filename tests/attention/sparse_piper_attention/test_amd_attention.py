@@ -53,8 +53,13 @@ def test_fused_amd_matches_reference(sequence, routing_mode, head_dim, dtype):
         bind=backend.bind_context,
     )
     expected = reference_sparse_piper_attention(
-        q, k, v, routes, sparse_key_blocks=blocks, scale=head_dim**-0.5
-    )
+        q.transpose(1, 2),
+        k.transpose(1, 2),
+        v.transpose(1, 2),
+        routes,
+        sparse_key_blocks=blocks,
+        scale=head_dim**-0.5,
+    ).transpose(1, 2)
     storage = torch.full((q.numel() + 16,), -123, device=q.device, dtype=q.dtype)
     actual = storage[8:-8].view(q.shape)
     prepared.launch(prepared.query, actual)
@@ -179,8 +184,13 @@ def test_fused_amd_partial_chunk_bias_boundary_matches_reference(kept, head_dim)
         bind=backend.bind_context,
     )
     expected = reference_sparse_piper_attention(
-        q, k, v, routes, sparse_key_blocks=blocks, scale=head_dim**-0.5
-    )
+        q.transpose(1, 2),
+        k.transpose(1, 2),
+        v.transpose(1, 2),
+        routes,
+        sparse_key_blocks=blocks,
+        scale=head_dim**-0.5,
+    ).transpose(1, 2)
     storage = torch.full((q.numel() + 16,), -123, device=q.device, dtype=q.dtype)
     actual = storage[8:-8].view(q.shape)
     prepared.launch(prepared.query, actual)
@@ -378,14 +388,14 @@ def test_amd_prepare_operands_edge_shapes_summaries_and_attention(
     ).transpose(1, 2)
     prepared.launch(prepared.query, output)
     expected = reference_sparse_piper_attention(
-        q_ref,
-        k_ref,
-        v_ref,
+        q_ref.transpose(1, 2),
+        k_ref.transpose(1, 2),
+        v_ref.transpose(1, 2),
         routes,
         sparse_key_blocks=sparse_key_blocks,
         scale=head_dim**-0.5,
         block_lengths=lengths,
-    )
+    ).transpose(1, 2)
     actual = output
     if padded:
         valid_out = (torch.arange(64, device="cuda")[None, :] < lengths[:, None]).reshape(
