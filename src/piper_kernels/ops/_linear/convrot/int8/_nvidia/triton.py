@@ -20,6 +20,7 @@ from piper_kernels._input_activations import (
 from piper_kernels._residual import ResidualAdd
 from piper_kernels._triton.runtime import device_context
 from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels.weights._convrot import triton as convrot_backend
 from piper_kernels.weights._convrot.int8._packing import fused_preparation_chunks
 from piper_kernels.weights._convrot.int8.triton import (
     quantize_input,  # noqa: F401 - shared LinearBackend kernel contract
@@ -90,6 +91,9 @@ def fused_rotate_quantize_input(
     if fused_chunks is None:
         raise ValueError(f"fused preparation does not support row width {k}")
     chunk_count, chunk_size = fused_chunks
+    use_warp32, launch_warps, _, _ = convrot_backend.warp32_launch_config(
+        target, m, chunk_size, group_size, default_num_warps=num_warps
+    )
     with device_context(input.device):
         rotate_quantize_rows_kernel[(m,)](
             input,
@@ -106,7 +110,8 @@ def fused_rotate_quantize_input(
             accelerator_backend=target.backend,
             up_first=spec.up_first,
             **spec.swiglu_kernel_kwargs(),
-            num_warps=num_warps,
+            use_warp32=use_warp32,
+            num_warps=launch_warps,
         )
 
 

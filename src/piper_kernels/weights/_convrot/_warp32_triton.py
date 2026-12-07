@@ -1,0 +1,238 @@
+"""Shared 32-lane warp ConvRot H4 transform across NVIDIA SM80+ and AMD RDNA4.
+
+Each 32-lane warp/wave owns 256 contiguous floats (8 floats/lane), performing
+all ConvRot H4 stages for ``group_size`` in ``(16, 64, 256)`` purely in
+registers with zero rotation shared memory/LDS and zero cross-warp barriers.
+
+Exploiting H4's pair-sum/difference structure
+``(y0, y1) = (p + s, p - s)``, ``(y2, y3) = (r + q, r - q)`` collapses:
+- stride=1 into pure in-register quartets (0 shuffles),
+- stride=4 into 1 shuffle round (4 shuffles, zero predication),
+- stride=16 and stride=64 into 2 shuffle rounds each (16 shuffles per stage),
+
+for 36 shuffles across 5 sequential rounds total, bit-exact in IEEE-754 FP32
+with :func:`piper_kernels.weights._convrot.triton.rotate_hadamard_stage`.
+
+Callers must launch with ``num_warps == block_size // 256`` (guaranteed by
+:func:`warp32_launch_config`) so ``tl.arange(0, block_size // 8)`` maps 1:1
+to hardware 32-lane warp/wave lanes.
+"""
+
+# Triton's constexpr annotations reject the Python literals its JIT accepts, and
+# its inline-asm helpers lack complete type stubs.
+# pyright: reportArgumentType=false, reportCallIssue=false, reportInvalidTypeForm=false
+
+from __future__ import annotations
+
+import torch
+import triton
+import triton.language as tl
+
+from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_options
+from piper_kernels._triton.targets import GFX120X_ARCHITECTURES, AcceleratorTarget
+
+from ._amd.triton import bperm_bfly4_f32, rdna4_wave32_grid_x
+from ._nvidia.triton import shfl_bfly4_f32
+
+_WARP32_GROUP_SIZES = (16, 64, 256)
+_WARP32_BLOCK_ELEMS = 256
+_MAX_WARP32_BLOCK_ELEMS = 4096
+
+
+@triton.jit
+def _warp_bfly4_f32(
+    v0,
+    v1,
+    v2,
+    v3,
+    lane,
+    xor_mask: tl.constexpr,
+    accelerator_backend: tl.constexpr,
+):
+    if accelerator_backend == "hip":
+        return bperm_bfly4_f32(v0, v1, v2, v3, lane, xor_mask)
+    return shfl_bfly4_f32(v0, v1, v2, v3, xor_mask)
+
+
+@triton.jit
+def _h4_quartet(a, b, c, d, normalize: tl.constexpr = False):
+    if normalize:
+        a = a * 0.5
+        b = b * 0.5
+        c = c * 0.5
+        d = d * 0.5
+    p = a + b
+    q = a - b
+    r = c + d
+    s = c - d
+    return p + s, p - s, q + r, r - q
+
+
+@triton.jit
+def _h4_lane_stage4(
+    x0,
+    x1,
+    x2,
+    x3,
+    lane,
+    t0,
+    b0: tl.constexpr,
+    b1: tl.constexpr,
+    normalize: tl.constexpr,
+    accelerator_backend: tl.constexpr,
+):
+    """Apply one cross-lane H4 stage on 4 register slots in 2 shuffle rounds."""
+    if normalize:
+        x0 = x0 * 0.5
+        x1 = x1 * 0.5
+        x2 = x2 * 0.5
+        x3 = x3 * 0.5
+    p0, p1, p2, p3 = _warp_bfly4_f32(x0, x1, x2, x3, lane, b0, accelerator_backend)
+    u0, u1, u2, u3 = x0 + p0, x1 + p1, x2 + p2, x3 + p3
+    d0 = tl.where(t0, p0 - x0, x0 - p0)
+    d1 = tl.where(t0, p1 - x1, x1 - p1)
+    d2 = tl.where(t0, p2 - x2, x2 - p2)
+    d3 = tl.where(t0, p3 - x3, x3 - p3)
+    q0, q1, q2, q3 = _warp_bfly4_f32(d0, d1, d2, d3, lane, b1, accelerator_backend)
+    return (
+        tl.where(t0, u0 - q0, u0 + q0),
+        tl.where(t0, u1 - q1, u1 + q1),
+        tl.where(t0, u2 - q2, u2 + q2),
+        tl.where(t0, u3 - q3, u3 + q3),
+    )
+
+
+@triton.jit
+def rotate_hadamard_warp32(
+    values,
+    block_size: tl.constexpr,
+    group_size: tl.constexpr,
+    normalize: tl.constexpr = False,
+    accelerator_backend: tl.constexpr = "",
+):
+    """Apply grouped ConvRot H4 in-register across 32-lane warps/waves (8 floats/lane).
+
+    Precondition: launched with ``num_warps == block_size // 256`` on NVIDIA
+    SM80+ (``"cuda"``) or AMD RDNA4 wave32 (``"hip"``).
+    """
+    tl.static_assert(
+        accelerator_backend == "cuda" or accelerator_backend == "hip",  # noqa: PLR1714
+        "rotate_hadamard_warp32 requires accelerator_backend 'cuda' or 'hip'",
+    )
+    tl.static_assert(
+        group_size == 16 or group_size == 64 or group_size == 256,  # noqa: PLR1714
+        "rotate_hadamard_warp32 requires group_size in (16, 64, 256)",
+    )
+    tl.static_assert(
+        256 <= block_size <= 4096 and (block_size & (block_size - 1)) == 0,
+        "rotate_hadamard_warp32 requires power-of-2 block_size in [256, 4096]",
+    )
+
+    n_threads: tl.constexpr = tl.constexpr(block_size // 8)
+    lane = tl.arange(0, n_threads) & 31
+
+    ev, od = tl.split(tl.reshape(values, (n_threads, 4, 2)))
+    e04, e26 = tl.split(tl.reshape(ev, (n_threads, 2, 2)))
+    o15, o37 = tl.split(tl.reshape(od, (n_threads, 2, 2)))
+    v0, v4 = tl.split(e04)
+    v2, v6 = tl.split(e26)
+    v1, v5 = tl.split(o15)
+    v3, v7 = tl.split(o37)
+
+    # Stage 0 (stride=1): pure in-register H4 on (v0..v3) and (v4..v7).
+    v0, v1, v2, v3 = _h4_quartet(v0, v1, v2, v3, normalize)
+    v4, v5, v6, v7 = _h4_quartet(v4, v5, v6, v7, normalize)
+
+    # Stage 1 (stride=4): 1 round, 4 shuffles across lane ^ 1, zero predication.
+    if normalize:
+        v0, v1, v2, v3 = v0 * 0.5, v1 * 0.5, v2 * 0.5, v3 * 0.5
+        v4, v5, v6, v7 = v4 * 0.5, v5 * 0.5, v6 * 0.5, v7 * 0.5
+    u0, u1, u2, u3 = v0 + v4, v1 + v5, v2 + v6, v3 + v7
+    d0, d1, d2, d3 = v0 - v4, v1 - v5, v2 - v6, v3 - v7
+    s0, s1, s2, s3 = _warp_bfly4_f32(d0, d1, d2, d3, lane, 1, accelerator_backend)
+    v0, v1, v2, v3 = u0 + s0, u1 + s1, u2 + s2, u3 + s3
+    v4, v5, v6, v7 = u0 - s0, u1 - s1, u2 - s2, u3 - s3
+
+    # Stage 2 (stride=16): 2 rounds across lane ^ 2 and lane ^ 4.
+    if group_size >= 64:
+        t0 = (lane & 2) != 0
+        v0, v1, v2, v3 = _h4_lane_stage4(
+            v0, v1, v2, v3, lane, t0, 2, 4, normalize, accelerator_backend
+        )
+        v4, v5, v6, v7 = _h4_lane_stage4(
+            v4, v5, v6, v7, lane, t0, 2, 4, normalize, accelerator_backend
+        )
+
+    # Stage 3 (stride=64): 2 rounds across lane ^ 8 and lane ^ 16.
+    if group_size >= 256:
+        t0 = (lane & 8) != 0
+        v0, v1, v2, v3 = _h4_lane_stage4(
+            v0, v1, v2, v3, lane, t0, 8, 16, normalize, accelerator_backend
+        )
+        v4, v5, v6, v7 = _h4_lane_stage4(
+            v4, v5, v6, v7, lane, t0, 8, 16, normalize, accelerator_backend
+        )
+
+    j_ev = tl.reshape(tl.join(tl.join(v0, v4), tl.join(v2, v6)), (n_threads, 4))
+    j_od = tl.reshape(tl.join(tl.join(v1, v5), tl.join(v3, v7)), (n_threads, 4))
+    return tl.reshape(tl.join(j_ev, j_od), (block_size,))
+
+
+def supports_warp32_rotation(
+    target: AcceleratorTarget,
+    block_size: int,
+    group_size: int,
+) -> bool:
+    """Return whether ``block_size`` maps 1:1 to 32-lane warp/wave ConvRot on ``target``."""
+    return (
+        (
+            target.cuda_capability_at_least(8, 0)
+            or target.is_hip_architecture(*GFX120X_ARCHITECTURES)
+        )
+        and group_size in _WARP32_GROUP_SIZES
+        and _WARP32_BLOCK_ELEMS <= block_size <= _MAX_WARP32_BLOCK_ELEMS
+        and (block_size & (block_size - 1)) == 0
+    )
+
+
+def warp32_num_warps(block_size: int) -> int:
+    """Return concrete ``block_size // 256`` warps (literal ints for Dynamo tracing)."""
+    if block_size <= 256:
+        return 1
+    if block_size <= 512:
+        return 2
+    if block_size <= 1024:
+        return 4
+    if block_size <= 2048:
+        return 8
+    return 16
+
+
+def warp32_launch_config(
+    target: AcceleratorTarget,
+    rows: int | torch.SymInt,
+    block_size: int,
+    group_size: int,
+    *,
+    default_num_warps: int,
+) -> tuple[bool, int, int | torch.SymInt, dict[str, object]]:
+    """Resolve ``(use_warp32, num_warps, grid_x, compiler_options)`` for 1-CTA/row launches."""
+    if not supports_warp32_rotation(target, block_size, group_size):
+        return False, default_num_warps, rows, {}
+    num_warps = warp32_num_warps(block_size)
+    if target.is_amd_hip:
+        return (
+            True,
+            num_warps,
+            rdna4_wave32_grid_x(rows, num_warps),
+            lds_only_fence_options(True),
+        )
+    return True, num_warps, rows, {}
+
+
+__all__ = [
+    "rotate_hadamard_warp32",
+    "supports_warp32_rotation",
+    "warp32_launch_config",
+    "warp32_num_warps",
+]

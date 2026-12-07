@@ -83,14 +83,13 @@ def fused_rotate_quantize_input(
     if not policy.supports_fused_preparation(k):
         raise ValueError(f"fused preparation does not support row width {k}")
     pow2_k = max(128, triton.next_power_of_2(k))
-    use_amd_wave32 = convrot_backend.supports_rdna4_wave32_rotation(target, pow2_k, group_size)
-    if use_amd_wave32:
+    use_warp32, launch_warps, grid_x, compiler_options = convrot_backend.warp32_launch_config(
+        target, m, pow2_k, group_size, default_num_warps=num_warps
+    )
+    if use_warp32:
         block0, block1, block2 = pow2_k, 0, 0
         fold_norm = False
-        launch_warps = convrot_backend.rdna4_wave32_num_warps(block0)
-        grid_x = convrot_backend.rdna4_wave32_grid_x(m, launch_warps)
         rows_arg: int | None = m
-        compiler_options = amd_compiler_workarounds.lds_only_fence_options(True)
     else:
         blocks = policy.preparation_blocks(k)
         if input.dtype is torch.bfloat16 and blocks[1] != 0:
@@ -99,10 +98,7 @@ def fused_rotate_quantize_input(
         else:
             block0, block1, block2 = pow2_k, 0, 0
             fold_norm = input.dtype is not torch.float16 and block0 > 8_192
-        launch_warps = num_warps
-        grid_x = m
         rows_arg = None
-        compiler_options = {}
     with device_context(input.device):
         rotate_quantize_rows_kernel[(grid_x,)](
             input,
@@ -121,7 +117,7 @@ def fused_rotate_quantize_input(
             up_first=spec.up_first,
             **spec.swiglu_kernel_kwargs(),
             rows=rows_arg,
-            use_amd_wave32=use_amd_wave32,
+            use_warp32=use_warp32,
             num_warps=launch_warps,
             **compiler_options,
         )
