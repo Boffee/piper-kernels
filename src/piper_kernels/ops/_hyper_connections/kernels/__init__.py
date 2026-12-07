@@ -19,8 +19,9 @@ from .hc_prepare import (
 )
 from .hc_prepare_int8 import (
     hc_down_int8_tc_kernel,
+    hc_prep_int8_rows_kernel,
     hc_prepare_int8_triton,
-    hc_reduce_rot_quant_tc_kernel,
+    hc_reduce_rot_quant_kernel,
     hc_up_mix_int8_tc_kernel,
 )
 
@@ -29,10 +30,11 @@ __all__ = [
     "hc_down_int8_tc_kernel",
     "hc_down_m1_kernel",
     "hc_down_tc_kernel",
+    "hc_prep_int8_rows_kernel",
     "hc_prepare_int8_triton",
     "hc_prepare_triton",
     "hc_reduce_act_kernel",
-    "hc_reduce_rot_quant_tc_kernel",
+    "hc_reduce_rot_quant_kernel",
     "hc_up_mix_int8_tc_kernel",
     "hc_up_mix_m1_kernel",
     "hc_up_mix_packed_tc_kernel",

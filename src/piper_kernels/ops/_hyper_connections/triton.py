@@ -16,7 +16,6 @@ from piper_kernels._triton.runtime import device_context
 
 from ._nvidia.hc_prepare_int8 import (
     hc_down_int8_m1_kernel,
-    hc_reduce_rot_quant_m1_kernel,
     hc_up_mix_int8_m1_kernel,
 )
 from .kernels.hc_prepare import (
@@ -29,7 +28,7 @@ from .kernels.hc_prepare import (
 from .kernels.hc_prepare_int8 import (
     hc_down_int8_tc_kernel,
     hc_prep_int8_rows_kernel,
-    hc_reduce_rot_quant_tc_kernel,
+    hc_reduce_rot_quant_kernel,
     hc_up_mix_int8_tc_kernel,
 )
 from .policy import (
@@ -653,8 +652,7 @@ __all__ = [
     "hc_gate_mix_triton",
     "hc_prep_int8_rows_kernel",
     "hc_reduce_act_kernel",
-    "hc_reduce_rot_quant_m1_kernel",
-    "hc_reduce_rot_quant_tc_kernel",
+    "hc_reduce_rot_quant_kernel",
     "hc_up_mix_int8_m1_kernel",
     "hc_up_mix_int8_tc_kernel",
     "hc_up_mix_m1_kernel",

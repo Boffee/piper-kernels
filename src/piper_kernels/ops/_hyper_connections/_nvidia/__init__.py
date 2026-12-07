@@ -2,7 +2,7 @@
 
 File map:
 - ``policy.py``: Triton-free launch schedule selection for dense and ConvRot INT8 ``hc_prepare``.
-- ``hc_prepare_int8.py``: SM80+ 3-kernel ``M=1`` ConvRot INT8 ``dp4a`` + SM12x PDL kernels.
+- ``hc_prepare_int8.py``: SM80+ ``M=1`` ConvRot INT8 ``dp4a`` down/up_mix kernels.
 """
 
 from __future__ import annotations

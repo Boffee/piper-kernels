@@ -34,11 +34,10 @@ hc_down_tc_kernel = hc_triton.hc_down_tc_kernel
 hc_reduce_act_kernel = hc_triton.hc_reduce_act_kernel
 hc_up_mix_packed_tc_kernel = hc_triton.hc_up_mix_packed_tc_kernel
 hc_down_int8_m1_kernel = hc_triton.hc_down_int8_m1_kernel
-hc_reduce_rot_quant_m1_kernel = hc_triton.hc_reduce_rot_quant_m1_kernel
 hc_up_mix_int8_m1_kernel = hc_triton.hc_up_mix_int8_m1_kernel
 hc_prep_int8_rows_kernel = hc_triton.hc_prep_int8_rows_kernel
 hc_down_int8_tc_kernel = hc_triton.hc_down_int8_tc_kernel
-hc_reduce_rot_quant_tc_kernel = hc_triton.hc_reduce_rot_quant_tc_kernel
+hc_reduce_rot_quant_kernel = hc_triton.hc_reduce_rot_quant_kernel
 hc_up_mix_int8_tc_kernel = hc_triton.hc_up_mix_int8_tc_kernel
 mhc_rms_proj_kernel = hc_triton.mhc_rms_proj_kernel
 mhc_sinkhorn_kernel = hc_triton.mhc_sinkhorn_kernel
@@ -1778,15 +1777,16 @@ def test_hc_prepare_int8_m1_nvidia_kernels_compile_zero_spills_and_pdl(
     _assert_zero_spills(src_down, target, num_warps=sched.down_num_warps, num_stages=2)
 
     src_red = ASTSource(
-        fn=hc_reduce_rot_quant_m1_kernel,
+        fn=hc_reduce_rot_quant_kernel,
         signature={
             "partials_ptr": "*fp32",
-            "db_ptr": "*bf16",
-            "inj_b_ptr": "*bf16",
+            "down_bias_ptr": "*bf16",
+            "inj_bias_ptr": "*bf16",
             "up_act_scale_ptr": "*fp32",
             "hq_ptr": "*i8",
             "hs_ptr": "*fp32",
             "inj_out_ptr": "*bf16",
+            "total_rows": "i32",
             "rank": "i32",
             "num_streams": "i32",
             "n_down": "i32",
@@ -1794,15 +1794,16 @@ def test_hc_prepare_int8_m1_nvidia_kernels_compile_zero_spills_and_pdl(
         },
         constexprs={
             "use_silu": True,
-            "has_db": True,
+            "has_down_bias": True,
             "has_inj": inject_mode != 0,
-            "has_inj_b": inject_mode != 0,
+            "has_inj_bias": inject_mode != 0,
             "has_static_scale": False,
-            "reduce_split_k": sched.reduce_split_k,
+            "split_k": sched.reduce_split_k,
             "group_size": 64,
             "inv_sqrt_g": 0.125,
             "block_r": sched.reduce_block_r,
             "block_g": 4,
+            "accelerator_backend": "cuda",
             "use_pdl": sched.use_pdl,
         },
     )
@@ -1827,6 +1828,7 @@ def test_hc_prepare_int8_m1_nvidia_kernels_compile_zero_spills_and_pdl(
         },
         constexprs={
             "num_streams": 4,
+            "block_g": 4,
             "has_ub": True,
             "use_pdl": sched.use_pdl,
             "r_fits": (rank // 4) <= sched.up_block_r_u32,
@@ -1923,7 +1925,7 @@ def test_hc_prepare_int8_tc_kernels_compile_zero_spills(
     )
 
     src_red = ASTSource(
-        fn=hc_reduce_rot_quant_tc_kernel,
+        fn=hc_reduce_rot_quant_kernel,
         signature={
             "partials_ptr": "*fp32",
             "down_bias_ptr": "*bf16",
@@ -1936,6 +1938,7 @@ def test_hc_prepare_int8_tc_kernels_compile_zero_spills(
             "rank": "i32",
             "num_streams": "i32",
             "n_down": "i32",
+            "active_split_k": "i32",
         },
         constexprs={
             "use_silu": True,
@@ -1946,7 +1949,7 @@ def test_hc_prepare_int8_tc_kernels_compile_zero_spills(
             "split_k": sched.split_k,
             "group_size": 64,
             "inv_sqrt_g": 0.125,
-            "block_r": sched.reduce_block_r,
+            "block_r": sched.reduce_block_n,
             "block_g": 4,
             "accelerator_backend": accel.backend,
             "use_pdl": sched.use_pdl,
@@ -2183,14 +2186,14 @@ def test_hc_prepare_convrot_int8_parity_and_launch_paths(
     if rows == 1 and target.is_nvidia_cuda and target.cuda_capability_at_least(8):
         assert launches == [
             "hc_down_int8_m1_kernel",
-            "hc_reduce_rot_quant_m1_kernel",
+            "hc_reduce_rot_quant_kernel",
             "hc_up_mix_int8_m1_kernel",
         ]
     elif rows <= (128 if target.is_nvidia_cuda else 32) and (rows > 1 or not target.is_nvidia_cuda):
         assert launches[:4] == [
             "hc_prep_int8_rows_kernel",
             "hc_down_int8_tc_kernel",
-            "hc_reduce_rot_quant_tc_kernel",
+            "hc_reduce_rot_quant_kernel",
             "hc_up_mix_int8_tc_kernel",
         ]
     elif rows > 128:

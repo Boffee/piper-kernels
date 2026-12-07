@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 from piper_kernels._triton.targets import AcceleratorTarget
 
-from ..policy import HcPrepareInt8TcSchedule, HcPrepareM1Schedule, HcPrepareTcSchedule
+from ..policy import HcPrepareM1Schedule, HcPrepareTcSchedule
 
 
 def _next_pow2(n: int) -> int:
@@ -119,47 +121,23 @@ def select_hc_prepare_int8_tc_schedule(
     hidden_dim: int,
     rank: int,
     n_down: int,
-) -> HcPrepareInt8TcSchedule:
+) -> HcPrepareTcSchedule:
     """Select AMD RDNA4 small-batch ConvRot INT8 WMMA ``hc_prepare`` schedule."""
-    del target
-    flat_dim = num_streams * hidden_dim
-    block_m = 32 if (total_rows is not None and total_rows > 16) else 16
-    block_n = 16
-    block_k = 128 if flat_dim >= 512 else 64
-    max_k_splits = max(1, (flat_dim + block_k - 1) // block_k)
-
-    cu_count = (num_sms if num_sms > 0 else 32) * 2
-    m_tiles = 1 if total_rows is None else max(1, (total_rows + block_m - 1) // block_m)
-    n_tiles = max(1, (n_down + block_n - 1) // block_n)
-    mn_tiles = m_tiles * n_tiles
-    target_ctas = max(1, cu_count * 4)
-    raw_sk = max(1, (target_ctas + mn_tiles - 1) // mn_tiles)
-    split_k = min(8, raw_sk, max(1, max_k_splits // 2))
-    if flat_dim < 2 * block_k:
-        split_k = 1
-    split_k = 1 << (split_k.bit_length() - 1)
-
-    block_g = _next_pow2(num_streams)
-    if hidden_dim >= 512:
-        up_block_h = min(16, max(64 // block_g, 2))
-    else:
-        up_block_h = max(16 // block_g, 4) if block_g <= 4 else max(16 // block_g, 2)
-    up_block_r = min(64, max(32, _next_pow2(rank)))
-    reduce_block_r = min(1024, max(16, _next_pow2(rank)))
-    return HcPrepareInt8TcSchedule(
-        max_fused_rows=32,
-        split_k=split_k,
-        block_m=block_m,
-        down_block_n=block_n,
-        down_block_k=block_k,
+    base = select_hc_prepare_tc_schedule(
+        target,
+        num_sms=num_sms,
+        total_rows=total_rows,
+        num_streams=num_streams,
+        hidden_dim=hidden_dim,
+        rank=rank,
+        n_down=n_down,
+    )
+    return replace(
+        base,
         down_num_warps=4,
-        down_num_stages=1,
-        reduce_block_r=reduce_block_r,
-        reduce_num_warps=4,
-        up_block_h=up_block_h,
-        up_block_r=up_block_r,
+        reduce_block_n=min(1024, max(16, _next_pow2(rank))),
+        up_block_r=min(64, max(32, _next_pow2(rank))),
         up_num_warps=4,
-        up_num_stages=1,
         use_pdl=False,
     )
 

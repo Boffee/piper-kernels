@@ -9,7 +9,7 @@ from piper_kernels._triton.targets import AcceleratorTarget
 
 @dataclass(frozen=True, slots=True)
 class HcPrepareM1Schedule:
-    """Launch schedule for the 2-kernel ``M=1`` fused ``hc_prepare`` path."""
+    """Launch schedule for the 2-kernel dense ``M=1`` fused ``hc_prepare`` path."""
 
     split_k: int
     down_block_n: int
@@ -24,7 +24,7 @@ class HcPrepareM1Schedule:
 
 @dataclass(frozen=True, slots=True)
 class HcPrepareTcSchedule:
-    """Launch schedule for the 3-kernel small-batch Tensor-Core/WMMA ``hc_prepare`` path."""
+    """Launch schedule for small-batch dense and ConvRot INT8 TC/WMMA ``hc_prepare``."""
 
     max_fused_rows: int
     split_k: int
@@ -39,6 +39,7 @@ class HcPrepareTcSchedule:
     up_block_r: int
     up_num_warps: int
     up_num_stages: int
+    use_pdl: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -59,26 +60,6 @@ class HcPrepareInt8M1Schedule:
     use_pdl: bool
 
 
-@dataclass(frozen=True, slots=True)
-class HcPrepareInt8TcSchedule:
-    """Launch schedule for the small-batch ConvRot INT8 Tensor-Core/WMMA ``hc_prepare`` path."""
-
-    max_fused_rows: int
-    split_k: int
-    block_m: int
-    down_block_n: int
-    down_block_k: int
-    down_num_warps: int
-    down_num_stages: int
-    reduce_block_r: int
-    reduce_num_warps: int
-    up_block_h: int
-    up_block_r: int
-    up_num_warps: int
-    up_num_stages: int
-    use_pdl: bool
-
-
 def select_hc_prepare_m1_schedule(
     target: AcceleratorTarget,
     *,
@@ -88,21 +69,12 @@ def select_hc_prepare_m1_schedule(
     rank: int,
     n_down: int,
 ) -> HcPrepareM1Schedule:
-    """Dispatch ``M=1`` ``hc_prepare`` schedule selection to the vendor policy."""
+    """Dispatch dense ``M=1`` ``hc_prepare`` schedule selection to the vendor policy."""
     if target.is_amd_hip:
-        from ._amd import policy as amd_policy  # noqa: PLC0415
-
-        return amd_policy.select_hc_prepare_m1_schedule(
-            target,
-            num_sms=num_sms,
-            num_streams=num_streams,
-            hidden_dim=hidden_dim,
-            rank=rank,
-            n_down=n_down,
-        )
-    from ._nvidia import policy as nvidia_policy  # noqa: PLC0415
-
-    return nvidia_policy.select_hc_prepare_m1_schedule(
+        from ._amd import policy as vendor_policy  # noqa: PLC0415
+    else:
+        from ._nvidia import policy as vendor_policy  # noqa: PLC0415
+    return vendor_policy.select_hc_prepare_m1_schedule(
         target,
         num_sms=num_sms,
         num_streams=num_streams,
@@ -122,22 +94,12 @@ def select_hc_prepare_tc_schedule(
     rank: int,
     n_down: int,
 ) -> HcPrepareTcSchedule:
-    """Dispatch small-batch Tensor-Core/WMMA ``hc_prepare`` schedule selection."""
+    """Dispatch small-batch dense Tensor-Core/WMMA ``hc_prepare`` schedule selection."""
     if target.is_amd_hip:
-        from ._amd import policy as amd_policy  # noqa: PLC0415
-
-        return amd_policy.select_hc_prepare_tc_schedule(
-            target,
-            num_sms=num_sms,
-            total_rows=total_rows,
-            num_streams=num_streams,
-            hidden_dim=hidden_dim,
-            rank=rank,
-            n_down=n_down,
-        )
-    from ._nvidia import policy as nvidia_policy  # noqa: PLC0415
-
-    return nvidia_policy.select_hc_prepare_tc_schedule(
+        from ._amd import policy as vendor_policy  # noqa: PLC0415
+    else:
+        from ._nvidia import policy as vendor_policy  # noqa: PLC0415
+    return vendor_policy.select_hc_prepare_tc_schedule(
         target,
         num_sms=num_sms,
         total_rows=total_rows,
@@ -175,23 +137,13 @@ def select_hc_prepare_int8_tc_schedule(
     hidden_dim: int,
     rank: int,
     n_down: int,
-) -> HcPrepareInt8TcSchedule:
+) -> HcPrepareTcSchedule:
     """Dispatch small-batch ConvRot INT8 Tensor-Core/WMMA ``hc_prepare`` schedule selection."""
     if target.is_amd_hip:
-        from ._amd import policy as amd_policy  # noqa: PLC0415
-
-        return amd_policy.select_hc_prepare_int8_tc_schedule(
-            target,
-            num_sms=num_sms,
-            total_rows=total_rows,
-            num_streams=num_streams,
-            hidden_dim=hidden_dim,
-            rank=rank,
-            n_down=n_down,
-        )
-    from ._nvidia import policy as nvidia_policy  # noqa: PLC0415
-
-    return nvidia_policy.select_hc_prepare_int8_tc_schedule(
+        from ._amd import policy as vendor_policy  # noqa: PLC0415
+    else:
+        from ._nvidia import policy as vendor_policy  # noqa: PLC0415
+    return vendor_policy.select_hc_prepare_int8_tc_schedule(
         target,
         num_sms=num_sms,
         total_rows=total_rows,
@@ -204,7 +156,6 @@ def select_hc_prepare_int8_tc_schedule(
 
 __all__ = [
     "HcPrepareInt8M1Schedule",
-    "HcPrepareInt8TcSchedule",
     "HcPrepareM1Schedule",
     "HcPrepareTcSchedule",
     "select_hc_prepare_int8_m1_schedule",
