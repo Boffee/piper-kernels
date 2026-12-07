@@ -508,7 +508,7 @@ def _make_parity_caches(
             ),
             id="nonpow2-d192-r64-fp32",
         ),
-        # Large prefill exercising tokens_per_cta > 1 (cache-free return_k=True)
+        # Large prefill exercising multi-token CTA loop on NVIDIA (cache-free return_k=True)
         pytest.param(
             _ParityCase(
                 2,
@@ -528,6 +528,13 @@ def _make_parity_caches(
                 has_cache=False,
             ),
             id="prefill-512-tokens-per-cta",
+        ),
+        # Paged D=128 prefill exercising multi-token CTA loop + V scatter on NVIDIA
+        pytest.param(
+            _ParityCase(
+                1, 256, 32, 8, 128, 128, torch.bfloat16, 0.0, True, True, True, True, True, False
+            ),
+            id="prefill-256-d128-paged",
         ),
         # Maximum head_dim=1024 with partial RoPE=256 and paged KV
         pytest.param(
@@ -1071,12 +1078,12 @@ def test_gpu_integration_with_trellis_attention_decode() -> None:
 @_REQUIRE_GPU
 @pytest.mark.gpu
 def test_gpu_paged_page_tokens_variants_and_long_seq_grid_cap() -> None:
-    """Verify page_tokens=1/3/16 (pow2 shift + non-pow2 div) and seq_len > 65535 grid capping."""
+    """Verify page_tokens=1/3/16 and seq_len > 65535 grid capping."""
     device = torch.device("cuda")
     torch.manual_seed(101)
 
     with torch.inference_mode():
-        # Exercise page_tokens=1 (shift=0), page_tokens=3 (non-pow2 div), page_tokens=16 (shift=4)
+        # Exercise page_tokens=1, 3 (non-pow2), and 16
         batch, seq_len, q_heads, kv_heads, head_dim, rope_dim = 2, 7, 4, 2, 64, 32
         q = torch.randn(batch, seq_len, q_heads, head_dim, dtype=torch.bfloat16, device=device)
         k = torch.randn(batch, seq_len, kv_heads, head_dim, dtype=torch.bfloat16, device=device)

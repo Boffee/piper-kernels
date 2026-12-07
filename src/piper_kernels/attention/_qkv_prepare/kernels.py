@@ -17,7 +17,7 @@ import triton
 import triton.language as tl
 
 from piper_kernels._triton.primitives import gdc_launch_dependents, gdc_wait
-from piper_kernels._triton.runtime import device_context
+from piper_kernels._triton.runtime import device_context, device_sm_count
 from piper_kernels._triton.targets import AcceleratorTarget
 
 from .policy import next_power_of_2, select_schedule
@@ -494,7 +494,9 @@ def launch_prepare_attention_qkv(
     sched = select_schedule(
         _cached_target(device),
         total_tokens=total_tokens,
+        total_heads=total_heads,
         head_dim=head_dim,
+        num_sms=device_sm_count(device),
     )
 
     if positions is not None:
@@ -517,7 +519,8 @@ def launch_prepare_attention_qkv(
     if k_cache is not None and slot_indices is not None:
         page_tokens = k_cache.shape[1] if paged else 1
         total_cache_slots = k_cache.shape[0] * page_tokens if paged else k_cache.shape[1]
-        stride_kc0, stride_kc1, stride_kc2 = k_cache.stride(0), k_cache.stride(1), k_cache.stride(2)
+        stride_kc0 = 0 if (not paged and batch == 1) else k_cache.stride(0)
+        stride_kc1, stride_kc2 = k_cache.stride(1), k_cache.stride(2)
         stride_slotb, stride_slots = _batch_seq_strides(slot_indices)
     else:
         page_tokens = 1
@@ -536,12 +539,16 @@ def launch_prepare_attention_qkv(
         else (0, 0, 0)
     )
     stride_vc0, stride_vc1, stride_vc2 = (
-        (v_cache.stride(0), v_cache.stride(1), v_cache.stride(2))
+        (
+            0 if (not paged and batch == 1) else v_cache.stride(0),
+            v_cache.stride(1),
+            v_cache.stride(2),
+        )
         if v_cache is not None
         else (0, 0, 0)
     )
 
-    tokens_per_cta = triton.cdiv(total_tokens, _MAX_GRID_Y)
+    tokens_per_cta = max(sched.tokens_per_cta, triton.cdiv(total_tokens, _MAX_GRID_Y))
     grid = (total_heads, triton.cdiv(total_tokens, tokens_per_cta))
     pdl_opts: dict[str, object] = {"launch_pdl": True} if sched.use_pdl else {}
 

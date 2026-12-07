@@ -36,6 +36,7 @@ class QKVPrepareSchedule:
     """Resolved launch schedule for ``_prepare_attention_qkv_kernel``."""
 
     num_warps: int
+    tokens_per_cta: int = 1
     use_pdl: bool = False
 
 
@@ -48,22 +49,30 @@ def select_schedule(
     target: AcceleratorTarget,
     *,
     total_tokens: int,
+    total_heads: int,
     head_dim: int,
+    num_sms: int = 0,
 ) -> QKVPrepareSchedule:
     """Select the accelerator-specific execution schedule for ``target``."""
     if nvidia_policy.supports_target(target):
         return nvidia_policy.select_schedule(
             target,
             total_tokens=total_tokens,
+            total_heads=total_heads,
             head_dim=head_dim,
+            num_sms=num_sms,
         )
     if amd_policy.supports_target(target):
         return amd_policy.select_schedule(
             target,
             total_tokens=total_tokens,
+            total_heads=total_heads,
             head_dim=head_dim,
+            num_sms=num_sms,
         )
-    return QKVPrepareSchedule(num_warps=resolve_num_warps(head_dim), use_pdl=False)
+    return QKVPrepareSchedule(
+        num_warps=resolve_num_warps(head_dim), tokens_per_cta=1, use_pdl=False
+    )
 
 
 __all__ = [
