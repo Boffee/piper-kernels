@@ -82,6 +82,7 @@ def test_public_package_exports_and_canonical_identities() -> None:
         "freeze_trellis_kv_pages_",
         "merge_attention_lse",
         "piper_attention",
+        "prepare_attention_qkv",
         "projected_attention",
         "sparse_indexer_topk",
         "sparse_piper_coarse_residual",

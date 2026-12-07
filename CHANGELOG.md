@@ -5,6 +5,14 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ## [Unreleased]
 
+### Added
+
+- `piper_kernels.attention`: added `prepare_attention_qkv`, a single-launch cross-accelerator
+  Triton operator fusing strided Q/K/V unpacking, optional per-head QK-Norm (`norm_weight_offset`
+  for `w` and `1 + w`), full/partial split-half RoPE (per-token or fused `positions` table
+  lookup), and optional flat/ring or paged KV-cache scatter across NVIDIA SM8x/SM12x (with
+  SM12x PDL on decode) and AMD RDNA4 (`gfx1200`/`gfx1201`).
+
 ### Changed
 
 - `piper_kernels.cache`: batch-vectorized `policy="s3_fifo"` `cache_fetch_` and `cache_put_`

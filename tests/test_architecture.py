@@ -55,6 +55,7 @@ _REGISTERED_CUSTOM_OPS = frozenset(
         "piper_kernels::moe_ffn_",
         "piper_kernels::moe_router",
         "piper_kernels::piper_attention",
+        "piper_kernels::prepare_attention_qkv",
         "piper_kernels::sparse_indexer_topk",
         "piper_kernels::sparse_piper_attention",
         "piper_kernels::trellis_attention_decode",
