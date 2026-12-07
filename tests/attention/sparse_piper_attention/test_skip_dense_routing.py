@@ -73,7 +73,7 @@ def test_skip_dense_routing_matches_portable_reference(head_dim):
         )
         outputs.append(
             reference_sparse_piper_attention(
-                *operands,
+                *(tensor.transpose(1, 2) for tensor in operands),
                 routes,
                 sparse_key_blocks=3,
                 scale=head_dim**-0.5,

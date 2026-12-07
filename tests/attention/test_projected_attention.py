@@ -1154,8 +1154,8 @@ def test_gpu_convrot_int8_dense_dispatches_fused_residual_add() -> None:
             k.float() * c[None, :, None, :]
             + torch.cat((-kb_half, ka), dim=-1) * sn[None, :, None, :]
         ).to(inp.dtype)
-        attn = piper_attention(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2))
-        out = functional.linear(attn.transpose(1, 2).reshape(b, s, dim), ow, ob)
+        attn = piper_attention(q, k, v)
+        out = functional.linear(attn.reshape(b, s, dim), ow, ob)
         return res + out * g[gi].view(b, s, dim)
 
     with torch.no_grad():
@@ -1373,15 +1373,12 @@ def test_gpu_convrot_int8_sparse_dispatches_fused_residual_add() -> None:
             k.float() * c[None, :, None, :]
             + torch.cat((-kb_half, ka), dim=-1) * sn[None, :, None, :]
         ).to(inp.dtype)
-        q_bhsd = q.transpose(1, 2)
-        k_bhsd = k.transpose(1, 2)
-        v_bhsd = v.transpose(1, 2)
-        attn = sparse(q_bhsd, k_bhsd, v_bhsd, sparse_key_blocks=4, block_lengths=bl)
-        cg = functional.linear(inp, cgw, cgb).view(b, s, 4, head_dim).transpose(1, 2)
+        attn = sparse(q, k, v, sparse_key_blocks=4, block_lengths=bl)
+        cg = functional.linear(inp, cgw, cgb).view(b, s, 4, head_dim)
         coarse = sparse_piper_coarse_residual(
-            q_bhsd, k_bhsd, v_bhsd, cg, routing="minmax", coarse_scale=0.25, block_lengths=bl
+            q, k, v, cg, routing="minmax", coarse_scale=0.25, block_lengths=bl
         )
-        merged = (attn + coarse).transpose(1, 2).reshape(b, s, dim)
+        merged = (attn + coarse).reshape(b, s, dim)
         out = functional.linear(merged, ow, ob)
         return res + out * g[gi].view(b, s, dim)
 

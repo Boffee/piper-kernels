@@ -342,6 +342,7 @@ def _compute_chunk_k_bias(
         "stride_om",
         "stride_lb",
         "stride_lh",
+        "stride_lm",
         "stride_s",
         "window_left",
         "window_right",
@@ -384,6 +385,7 @@ def _dense_piper_attention_kernel(  # noqa: PLR0912 - constexpr launch variants
     lse_ptr=None,
     stride_lb=0,
     stride_lh=0,
+    stride_lm=1,
     window_left=-1,
     window_right=-1,
     store_lse: gl.constexpr = False,
@@ -778,7 +780,7 @@ def _dense_piper_attention_kernel(  # noqa: PLR0912 - constexpr launch variants
                 lse_ptr
                 + batch.to(gl.int64) * stride_lb
                 + head.to(gl.int64) * stride_lh
-                + output_rows.to(gl.int64),
+                + output_rows.to(gl.int64) * stride_lm,
                 lse,
                 mask=output_rows < query_rows,
             )
@@ -875,6 +877,7 @@ def launch_attention(
             lse_ptr=lse,
             stride_lb=0 if lse is None else lse.stride(0),
             stride_lh=0 if lse is None else lse.stride(1),
+            stride_lm=1 if lse is None else lse.stride(2),
             window_left=-1 if eff_left is None else eff_left,
             window_right=-1 if eff_right is None else eff_right,
             store_lse=lse is not None,

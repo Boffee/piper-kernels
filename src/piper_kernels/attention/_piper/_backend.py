@@ -18,7 +18,7 @@ from ._nvidia.triton import _run_piper_attention as nvidia_attention
 class AttentionImplementation(Protocol):
     """Callable contract for dense Piper Attention native backends."""
 
-    def __call__(
+    def __call__(  # noqa: PLR0913
         self,
         query: torch.Tensor,
         key: torch.Tensor,
@@ -30,6 +30,8 @@ class AttentionImplementation(Protocol):
         window_right: int | None = None,
         sinks: torch.Tensor | None = None,
         return_lse: bool = False,
+        output: torch.Tensor | None = None,
+        lse: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]: ...
 
 

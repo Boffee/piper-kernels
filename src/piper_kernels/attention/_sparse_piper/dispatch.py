@@ -113,12 +113,12 @@ class SparsePiperAttention(torch.nn.Module):
         """Route leading query blocks over a sparse K64 prefix and dense suffix.
 
         Without ``block_lengths``, Q/K/V use compact FP16, BF16, or FP32
-        ``[batch, heads, sequence, head_dim]`` storage (matching
-        :func:`piper_attention` and PyTorch SDPA; output preserves ``query``'s
-        stride order so ``[batch, sequence, heads, head_dim].transpose(1, 2)``
-        inputs write zero-copy sequence-major outputs). Supplying one valid-prefix
-        length per physical K64 block selects internally padded storage and
-        returns that same physical layout; padded query outputs are unspecified.
+        ``[batch, sequence, heads, head_dim]`` storage (matching
+        :func:`piper_attention`; output preserves ``query``'s stride order so
+        contiguous token-major inputs write zero-copy token-major outputs).
+        Supplying one valid-prefix length per physical K64 block selects
+        internally padded storage and returns that same physical layout; padded
+        query outputs are unspecified.
         ``sparse_query_blocks`` optionally limits routing to the leading query
         blocks; all later query blocks attend every key block densely. Query heads
         may be an integer multiple of the shared K/V head count. Keep ratios and
@@ -153,10 +153,10 @@ class SparsePiperAttention(torch.nn.Module):
         validate_force_blocks(
             force_block_indices,
             force_block_counts,
-            query_blocks=(query.shape[2] + _BLOCK_ROWS - 1) // _BLOCK_ROWS,
+            query_blocks=(query.shape[1] + _BLOCK_ROWS - 1) // _BLOCK_ROWS,
             device=query.device,
             batch=query.shape[0],
-            heads=query.shape[1],
+            heads=query.shape[2],
             allow_per_query_routes=self._ratio_profile.is_zero,
             required=self._ratio_profile.is_zero,
         )
@@ -214,15 +214,15 @@ def _validate_inputs(
 ) -> float:
     tensors = (query, key, value)
     if any(tensor.ndim != 4 for tensor in tensors):
-        raise ValueError("sparse Piper Q/K/V must use [batch,heads,sequence,features]")
+        raise ValueError("sparse Piper Q/K/V must use [batch,sequence,heads,features]")
     if (
         query.shape[0] != key.shape[0]
-        or query.shape[2] != key.shape[2]
+        or query.shape[1] != key.shape[1]
         or query.shape[3] != key.shape[3]
         or key.shape != value.shape
-        or query.shape[1] < 1
-        or key.shape[1] < 1
-        or query.shape[1] % key.shape[1]
+        or query.shape[2] < 1
+        or key.shape[2] < 1
+        or query.shape[2] % key.shape[2]
     ):
         raise ValueError(
             "sparse Piper requires matching batch/sequence/features "
@@ -239,7 +239,7 @@ def _validate_inputs(
     if torch.is_grad_enabled() and any(tensor.requires_grad for tensor in tensors):
         raise RuntimeError("sparse Piper is inference-only and does not support autograd")
 
-    _batch, heads, sequence, head_dim = query.shape
+    _batch, sequence, heads, head_dim = query.shape
     if head_dim not in SUPPORTED_HEAD_DIMS:
         raise ValueError("sparse Piper requires head_dim=64 or 128")
     if sequence < 64:
@@ -299,25 +299,28 @@ def _run_sparse_piper_attention(  # noqa: PLR0913
             "Sparse Piper Attention requires a supported NVIDIA SM80+ or AMD RDNA4 GPU, "
             f"got {query.device}"
         )
+    query_bhsd = query.transpose(1, 2)
+    key_bhsd = key.transpose(1, 2)
+    value_bhsd = value.transpose(1, 2)
     if layout is None:
         if force_block_indices is None or force_block_counts is None:
             raise ValueError("zero keep ratio requires force_block_indices and force_block_counts")
         routes_4d, counts_3d = normalize_per_query_routes(force_block_indices, force_block_counts)
         output = torch.empty_like(query)
         prepared = backend.prepare(
-            query,
+            query_bhsd,
             scale,
             sparse_key_blocks=sparse_key_blocks,
-            combined_key=key,
-            combined_value=value,
+            combined_key=key_bhsd,
+            combined_value=value_bhsd,
             block_lengths=block_lengths,
             sparse_query_blocks=sparse_query_blocks,
             emit_summaries=False,
         ).with_per_query_routes(routes_4d, counts_3d, bind=backend.bind_context)
-        prepared.launch(prepared.query, output, sinks=sinks)
+        prepared.launch(prepared.query, output.transpose(1, 2), sinks=sinks)
         return output
     sparse_key_rows = sparse_key_blocks * _BLOCK_ROWS
-    sparse_key = key[:, :, :sparse_key_rows]
+    sparse_key = key_bhsd[:, :, :sparse_key_rows]
     force_block_mask = None
     if force_block_indices is not None and not layout.keeps_all_blocks(sparse_key_blocks):
         assert force_block_counts is not None
@@ -328,10 +331,10 @@ def _run_sparse_piper_attention(  # noqa: PLR0913
     # unless this call keeps every block, which needs no summaries at all.
     fuse_summaries = not layout.keeps_all_blocks(
         sparse_key_blocks
-    ) and _backend.use_fused_operand_preparation(query, key, routing_mode)
+    ) and _backend.use_fused_operand_preparation(query_bhsd, key_bhsd, routing_mode)
     if not fuse_summaries:
         routes = packed_routes_from_sequences(
-            query,
+            query_bhsd,
             sparse_key,
             layout,
             routing_mode,
@@ -342,11 +345,11 @@ def _run_sparse_piper_attention(  # noqa: PLR0913
         )
         output = torch.empty_like(query)
         prepared = backend.prepare(
-            query,
+            query_bhsd,
             scale,
             sparse_key_blocks=sparse_key_blocks,
-            combined_key=key,
-            combined_value=value,
+            combined_key=key_bhsd,
+            combined_value=value_bhsd,
             block_lengths=block_lengths,
             sparse_query_blocks=sparse_query_blocks,
         ).with_routes(
@@ -357,11 +360,11 @@ def _run_sparse_piper_attention(  # noqa: PLR0913
         )
     else:
         operands = backend.prepare(
-            query,
+            query_bhsd,
             scale,
             sparse_key_blocks=sparse_key_blocks,
-            combined_key=key,
-            combined_value=value,
+            combined_key=key_bhsd,
+            combined_value=value_bhsd,
             block_lengths=block_lengths,
             sparse_query_blocks=sparse_query_blocks,
             emit_summaries=True,
@@ -389,7 +392,7 @@ def _run_sparse_piper_attention(  # noqa: PLR0913
         # coexists with the other or with routing's scratch storage.
         del operands
         output = torch.empty_like(query)
-    prepared.launch(prepared.query, output, sinks=sinks)
+    prepared.launch(prepared.query, output.transpose(1, 2), sinks=sinks)
     return output
 
 
@@ -416,9 +419,9 @@ def _sparse_piper_attention_op(  # noqa: PLR0913, PLR0917
     validate_routing_mode(routing_mode)
     if coarse_only:
         return _compute_coarse_blocks_unchecked(
-            query,
-            key,
-            value,
+            query.transpose(1, 2),
+            key.transpose(1, 2),
+            value.transpose(1, 2),
             resolved_blocks=sparse_key_blocks,
             coarse_scale=scale,
             routing_mode=routing_mode,
@@ -428,7 +431,7 @@ def _sparse_piper_attention_op(  # noqa: PLR0913, PLR0917
         None
         if ratio_profile.is_zero
         else _resolve_route_layout(
-            ratio_profile.expand_units(query.shape[1]),
+            ratio_profile.expand_units(query.shape[2]),
             sparse_key_blocks,
             query.device,
         )
@@ -467,7 +470,7 @@ def _sparse_piper_attention_op_fake(
 ) -> torch.Tensor:
     validate_routing_mode(routing_mode)
     if coarse_only:
-        batch, heads, seq_len, head_dim = query.shape
+        batch, seq_len, heads, head_dim = query.shape
         query_blocks = (
             block_lengths.numel()
             if block_lengths is not None

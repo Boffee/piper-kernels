@@ -885,6 +885,7 @@ def _piper_attention_query_tile(  # noqa: PLR0912, PLR0915
     stride_om,
     stride_lb,
     stride_lh,
+    stride_lm,
     stride_s,
     window_left,
     window_right,
@@ -1146,7 +1147,7 @@ def _piper_attention_query_tile(  # noqa: PLR0912, PLR0915
                 lse_ptr
                 + batch.to(tl.int64) * stride_lb
                 + head.to(tl.int64) * stride_lh
-                + output_rows,
+                + output_rows.to(tl.int64) * stride_lm,
                 lse,
                 mask=valid_queries,
             )
@@ -1195,6 +1196,7 @@ def _piper_attention_query_tile(  # noqa: PLR0912, PLR0915
         "stride_om",
         "stride_lb",
         "stride_lh",
+        "stride_lm",
         "stride_s",
         "window_left",
         "window_right",
@@ -1245,6 +1247,7 @@ def _piper_attention_kernel(
     lse_ptr=None,
     stride_lb=0,
     stride_lh=0,
+    stride_lm=1,
     window_left=-1,
     window_right=-1,
     store_lse: tl.constexpr = False,  # pyright: ignore[reportArgumentType]
@@ -1294,6 +1297,7 @@ def _piper_attention_kernel(
         stride_om,
         stride_lb,
         stride_lh,
+        stride_lm,
         stride_s,
         window_left,
         window_right,
@@ -1626,6 +1630,7 @@ def _launch_triton_window_into(
             lse_ptr=lse,
             stride_lb=0 if lse is None else lse.stride(0),
             stride_lh=0 if lse is None else lse.stride(1),
+            stride_lm=1 if lse is None else lse.stride(2),
             window_left=-1 if eff_left is None else eff_left,
             window_right=-1 if eff_right is None else eff_right,
             store_lse=lse is not None,
@@ -1740,13 +1745,24 @@ def _run_piper_attention(
     sinks: torch.Tensor | None = None,
     return_lse: bool = False,
     execution_plan: PiperAttentionExecutionPlan | None = None,
+    output: torch.Tensor | None = None,
+    lse: torch.Tensor | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Run Piper Attention preprocessing and its fused recurrence."""
     if query.shape[0] == 0:
-        empty_out = torch.empty_like(query, memory_format=torch.contiguous_format)
+        empty_out = (
+            torch.empty_like(query, memory_format=torch.contiguous_format)
+            if output is None
+            else output
+        )
         if not return_lse:
             return empty_out
-        return empty_out, torch.empty(query.shape[:3], device=query.device, dtype=torch.float32)
+        empty_lse = (
+            torch.empty(query.shape[:3], device=query.device, dtype=torch.float32)
+            if lse is None
+            else lse
+        )
+        return empty_out, empty_lse
 
     eff_left, eff_right, window_mode = normalize_window_bounds(is_causal, window_left, window_right)
     plan = (
@@ -1759,29 +1775,37 @@ def _run_piper_attention(
             key_length=key.shape[2],
         )
     )
-    prepared = _prepare_piper_attention(
-        query,
+    context = _prepare_piper_context(
         key,
         value,
-        scale,
-        is_causal,
+        is_causal=is_causal,
         execution_plan=plan,
         window_left=eff_left,
         window_right=eff_right,
     )
-    lse = (
-        torch.empty(query.shape[:3], device=query.device, dtype=torch.float32)
+    prepared_query = _prepare_piper_query(query, scale, execution_plan=plan)
+    target_out = (
+        torch.empty(query.shape, device=query.device, dtype=query.dtype)
+        if output is None
+        else output
+    )
+    target_lse = (
+        (
+            torch.empty(query.shape[:3], device=query.device, dtype=torch.float32)
+            if lse is None
+            else lse
+        )
         if return_lse
         else None
     )
-    output = _launch_piper_attention_into(
-        prepared.context,
-        prepared.query,
-        prepared.output,
-        lse=lse,
+    result = _launch_piper_attention_into(
+        context,
+        prepared_query,
+        target_out,
+        lse=target_lse,
         sinks=sinks,
     )
     if return_lse:
-        assert lse is not None
-        return output, lse
-    return output
+        assert target_lse is not None
+        return result, target_lse
+    return result

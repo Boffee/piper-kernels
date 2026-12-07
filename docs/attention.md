@@ -13,9 +13,9 @@ oracles, not runtime fallbacks).
 | Operator | Use when | Q/K/V layout | Input dtype |
 |---|---|---|---|
 | `projected_attention` | Full stateless attention block (Q/K/V/O projections, optional QK-Norm, RoPE, dense/sparse attention, learned `sinks`, output `attn_gate`, bounded query chunking, head slicing, residual update) | `[batch, sequence, features]` | FP16, BF16 (FP32/FP64 with `attention="sdpa"`) |
-| `piper_attention` | Every query attends all keys, or causal / sliding-window attention (with optional `sinks`) is needed | `[batch, heads, sequence, features]` | FP16, BF16 |
+| `piper_attention` | Every query attends all keys, or causal / sliding-window attention (with optional `sinks`) is needed | `[batch, sequence, heads, features]` | FP16, BF16 |
 | `trellis_attention_decode` | Dense paged or 4-token micro-block sparse decoding against a `TrellisKVPagePool` (`2..6 bpw`, `D=128/256`, optional live tail & learned `sinks`) | Query `[batch, seq_q, q_heads, features]`; paged pool (`4`/`16`/`32`/`64` tok/page) + optional `[batch, tail_cap, kv_heads, features]` | FP16, BF16 |
-| `SparsePiperAttention` | The model supplies a block layout and per-head sparse budgets (with optional `sinks`) | `[batch, heads, sequence, features]` | FP16, BF16, FP32 |
+| `SparsePiperAttention` | The model supplies a block layout and per-head sparse budgets (with optional `sinks`) | `[batch, sequence, heads, features]` | FP16, BF16, FP32 |
 
 Dense `piper_attention` and `SparsePiperAttention` require head dimensions of 64 or
 128 (`TrellisKVPagePool` supports 128 or 256); all require a contiguous final feature
@@ -37,12 +37,12 @@ import torch
 from piper_kernels import piper_attention
 
 device = "cuda"
-q = torch.randn(1, 4, 65, 64, device=device, dtype=torch.float16)
-k = torch.randn(1, 2, 97, 64, device=device, dtype=torch.float16)
+q = torch.randn(1, 65, 4, 64, device=device, dtype=torch.float16)
+k = torch.randn(1, 97, 2, 64, device=device, dtype=torch.float16)
 v = torch.randn_like(k)
 
 with torch.inference_mode():
-    output = piper_attention(q, k, v)  # [1, 4, 65, 64], grouped-query attention
+    output = piper_attention(q, k, v)  # [1, 65, 4, 64], grouped-query attention
     causal = piper_attention(q, q, q, is_causal=True)
     windowed, lse = piper_attention(q, k, v, window_left=15, window_right=4, return_lse=True)
 ```
@@ -83,18 +83,18 @@ for arithmetic, architecture differences, and scheduling.
 ## Sparse attention
 
 Sparse Piper is non-causal self-attention. Q/K/V must have the same sequence length,
-at least 64 rows. It supports the same head-major `[batch, heads, sequence, features]`
+at least 64 rows. It supports the same token-major `[batch, sequence, heads, features]`
 layout and GQA head relationship as dense Piper (with output preserving `query`'s stride
-order, so `[batch, sequence, heads, features].transpose(1, 2)` inputs write zero-copy
-sequence-major outputs), using one keep ratio per **query** head.
+order, so contiguous token-major inputs write zero-copy token-major outputs), using one keep
+ratio per **query** head.
 
 ```python
 import torch
 from piper_kernels import SparsePiperAttention
 
 device = "cuda"
-q = torch.randn(1, 4, 193, 64, device=device, dtype=torch.bfloat16)
-k = torch.randn(1, 2, 193, 64, device=device, dtype=torch.bfloat16)
+q = torch.randn(1, 193, 4, 64, device=device, dtype=torch.bfloat16)
+k = torch.randn(1, 193, 2, 64, device=device, dtype=torch.bfloat16)
 v = torch.randn_like(k)
 attention = SparsePiperAttention((0.5, 0.5, 1.0, 1.0), routing="minmax")
 
@@ -187,7 +187,7 @@ mark those dimensions with `torch._dynamo.mark_dynamic` on inputs and force tens
 runnable on CPU and GPU): it derives
 mean/minmax block scores, mean-pools `V`, expands to token rows, and multiplies
 the supplied gate directly without applying an activation. It uses the same
-head-major `[batch, heads, sequence, features]` layout and GQA head relationship as
+token-major `[batch, sequence, heads, features]` layout and GQA head relationship as
 `SparsePiperAttention` (`q_heads % kv_heads == 0` with matching K/V shapes), and
 `coarse_gate` must match `query`'s shape, dtype, and device. Pass `routing="mean"` or
 `"minmax"` and a finite positive `coarse_scale`; `coarse_key_blocks` defaults to all

@@ -158,17 +158,16 @@ def validate_lse_buffer(
     shape: tuple[int, int, int],
     device: torch.device,
 ) -> None:
-    """Validate float32 LSE storage with contiguous query rows."""
+    """Validate float32 strided LSE storage."""
     if (
         lse.layout is not torch.strided
         or lse.shape != shape
         or lse.dtype is not torch.float32
         or lse.device != device
-        or lse.stride(-1) != 1
     ):
         raise ValueError(
             "Piper Attention lse must match [batch, heads, rows], float32, query device, "
-            "and contiguous query rows"
+            "and strided storage"
         )
     span = 1
     for stride, size in sorted(zip(lse.stride(), shape, strict=True)):

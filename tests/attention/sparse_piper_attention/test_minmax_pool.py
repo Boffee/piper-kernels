@@ -26,11 +26,11 @@ from ._coarse_reference import coarse_attention_residual, mean_pool_block_values
     reason="requires a native sparse-attention backend",
 )
 def test_exact_score_ties_prefer_lower_key_index() -> None:
-    query = torch.zeros((1, 1, 5 * 64, 64), dtype=torch.bfloat16, device="cuda")
+    query = torch.zeros((1, 5 * 64, 1, 64), dtype=torch.bfloat16, device="cuda")
     key = torch.zeros_like(query)
     value = (
         torch.arange(5, dtype=torch.bfloat16, device="cuda")
-        .repeat_interleave(64)[None, None, :, None]
+        .repeat_interleave(64)[None, :, None, None]
         .expand_as(query)
         .contiguous()
     )
@@ -38,7 +38,7 @@ def test_exact_score_ties_prefer_lower_key_index() -> None:
         query, key, value, sparse_key_blocks=4, sparse_query_blocks=2, scale=1e-4
     )
     expected = torch.full((2 * 64,), 5.0 / 3.0)
-    torch.testing.assert_close(actual[0, 0, : 2 * 64, 0].float().cpu(), expected, atol=0.05, rtol=0)
+    torch.testing.assert_close(actual[0, : 2 * 64, 0, 0].float().cpu(), expected, atol=0.05, rtol=0)
 
 
 @pytest.mark.parametrize("padded", [False, True])
@@ -47,13 +47,13 @@ def test_minmax_routing_matches_explicit_extrema_and_ignores_invalid_tails(padde
     block_lengths = torch.tensor([64, 17, 51], dtype=torch.int32) if padded else None
     seq = 3 * 64 if padded else 2 * 64 + 17
     query, key, value, gate = [
-        torch.randn((1, 2, seq, 8), dtype=torch.bfloat16, generator=generator) for _ in range(4)
+        torch.randn((1, seq, 2, 8), dtype=torch.bfloat16, generator=generator) for _ in range(4)
     ]
     scale = 8**-0.5
 
     if padded:
         assert block_lengths is not None
-        valid = (torch.arange(64)[None, :] < block_lengths[:, None]).reshape(1, 1, 3 * 64, 1)
+        valid = (torch.arange(64)[None, :] < block_lengths[:, None]).reshape(1, 3 * 64, 1, 1)
         clean_q = torch.where(valid, query, torch.zeros_like(query))
         clean_k = torch.where(valid, key, torch.zeros_like(key))
         clean_v = torch.where(valid, value, torch.zeros_like(value))
@@ -83,8 +83,8 @@ def test_minmax_routing_matches_explicit_extrema_and_ignores_invalid_tails(padde
                 actual[valid.expand_as(actual)], expected[valid.expand_as(expected)]
             )
     else:
-        q_float = query.float()
-        k_float = key.float()
+        q_float = query.transpose(1, 2).float()
+        k_float = key.transpose(1, 2).float()
         q_s = torch.stack(
             (
                 q_float[:, :, :64].amax(dim=2) + q_float[:, :, :64].amin(dim=2),
@@ -126,7 +126,9 @@ def test_minmax_routing_matches_explicit_extrema_and_ignores_invalid_tails(padde
         assert torch.equal(actual_routes.indices, expected_routes.indices)
 
         scores = torch.maximum(q_s @ k_max.mT, q_s @ k_min.mT)
-        expected = coarse_attention_residual(scores * scale, mean_pool_block_values(value), gate)
+        expected = coarse_attention_residual(
+            scores * scale, mean_pool_block_values(value.transpose(1, 2)), gate.transpose(1, 2)
+        ).transpose(1, 2)
         actual = sparse_piper_coarse_residual(
             query, key, value, gate, routing="minmax", coarse_scale=scale
         )
@@ -136,13 +138,15 @@ def test_minmax_routing_matches_explicit_extrema_and_ignores_invalid_tails(padde
 def test_sparse_piper_coarse_residual_matches_padded_minmax_composition() -> None:
     generator = torch.Generator().manual_seed(642)
     block_lengths = torch.tensor([64, 17, 51] + [64] * 381 + [37], dtype=torch.int32)
-    shape = (1, 2, 385 * 64, 8)
+    shape = (1, 385 * 64, 2, 8)
     query, key, value, coarse_gate = [torch.randn(shape, generator=generator) for _ in range(4)]
     coarse_key_blocks = 3
     coarse_scale = shape[-1] ** -0.5
 
-    q_blocks = query.unflatten(2, (385, 64))
-    k_blocks = key[:, :, : coarse_key_blocks * 64].unflatten(2, (coarse_key_blocks, 64))
+    q_bhsd = query.transpose(1, 2)
+    k_bhsd = key.transpose(1, 2)
+    q_blocks = q_bhsd.unflatten(2, (385, 64))
+    k_blocks = k_bhsd[:, :, : coarse_key_blocks * 64].unflatten(2, (coarse_key_blocks, 64))
     query_summary = torch.stack(
         [
             block[:, :, : int(length)].amax(dim=2) + block[:, :, : int(length)].amin(dim=2)
@@ -168,9 +172,13 @@ def test_sparse_piper_coarse_residual_matches_padded_minmax_composition() -> Non
         ],
         dim=2,
     )
-    pooled_value = mean_pool_block_values(value, block_lengths)[:, :, :coarse_key_blocks]
+    pooled_value = mean_pool_block_values(value.transpose(1, 2), block_lengths)[
+        :, :, :coarse_key_blocks
+    ]
     scores = torch.maximum(query_summary @ key_max.mT, query_summary @ key_min.mT)
-    expected = coarse_attention_residual(scores * coarse_scale, pooled_value, coarse_gate)
+    expected = coarse_attention_residual(
+        scores * coarse_scale, pooled_value, coarse_gate.transpose(1, 2)
+    ).transpose(1, 2)
 
     actual = sparse_piper_coarse_residual(
         query,
@@ -187,25 +195,29 @@ def test_sparse_piper_coarse_residual_matches_padded_minmax_composition() -> Non
 
 def test_sparse_piper_coarse_residual_minmax_can_include_a_partial_block() -> None:
     generator = torch.Generator().manual_seed(643)
-    shape = (1, 2, 64 + 17, 8)
+    shape = (1, 64 + 17, 2, 8)
     query, key, value, coarse_gate = [torch.randn(shape, generator=generator) for _ in range(4)]
     coarse_scale = shape[-1] ** -0.5
 
     actual = sparse_piper_coarse_residual(
         query, key, value, coarse_gate, routing="minmax", coarse_scale=coarse_scale
     )
+    q_bhsd = query.transpose(1, 2)
+    k_bhsd = key.transpose(1, 2)
     q_s = torch.stack(
         (
-            query[:, :, :64].amax(dim=2) + query[:, :, :64].amin(dim=2),
-            query[:, :, 64:].amax(dim=2) + query[:, :, 64:].amin(dim=2),
+            q_bhsd[:, :, :64].amax(dim=2) + q_bhsd[:, :, :64].amin(dim=2),
+            q_bhsd[:, :, 64:].amax(dim=2) + q_bhsd[:, :, 64:].amin(dim=2),
         ),
         dim=2,
     )
-    k_max = torch.stack((key[:, :, :64].amax(dim=2), key[:, :, 64:].amax(dim=2)), dim=2)
-    k_min = torch.stack((key[:, :, :64].amin(dim=2), key[:, :, 64:].amin(dim=2)), dim=2)
-    pooled_value = mean_pool_block_values(value)
+    k_max = torch.stack((k_bhsd[:, :, :64].amax(dim=2), k_bhsd[:, :, 64:].amax(dim=2)), dim=2)
+    k_min = torch.stack((k_bhsd[:, :, :64].amin(dim=2), k_bhsd[:, :, 64:].amin(dim=2)), dim=2)
+    pooled_value = mean_pool_block_values(value.transpose(1, 2))
     scores = torch.maximum(q_s @ k_max.mT, q_s @ k_min.mT)
-    expected = coarse_attention_residual(scores * coarse_scale, pooled_value, coarse_gate)
+    expected = coarse_attention_residual(
+        scores * coarse_scale, pooled_value, coarse_gate.transpose(1, 2)
+    ).transpose(1, 2)
     torch.testing.assert_close(actual, expected)
 
 
@@ -214,7 +226,7 @@ def test_sparse_piper_coarse_residual_minmax_preserves_gradients(compile_functio
     generator = torch.Generator().manual_seed(644)
     block_lengths = torch.tensor([64, 17], dtype=torch.int32)
     tensors = [
-        torch.randn((1, 2, 2 * 64, 4), generator=generator, requires_grad=True) for _ in range(4)
+        torch.randn((1, 2 * 64, 2, 4), generator=generator, requires_grad=True) for _ in range(4)
     ]
     fn = (
         torch.compile(sparse_piper_coarse_residual, backend="eager", fullgraph=True)
@@ -235,7 +247,7 @@ def test_sparse_piper_coarse_residual_minmax_preserves_gradients(compile_functio
 
 def test_sparse_piper_coarse_residual_minmax_compiles_with_dynamic_block_lengths() -> None:
     generator = torch.Generator().manual_seed(645)
-    shape = (1, 1, 2 * 64, 4)
+    shape = (1, 2 * 64, 1, 4)
     query, key, value, coarse_gate = [torch.randn(shape, generator=generator) for _ in range(4)]
     captured_graphs = []
 
@@ -269,8 +281,8 @@ def test_native_packed_routes_match_the_portable_exact_policy(
     require_native_routing: None,
 ) -> None:
     generator = torch.Generator().manual_seed(54)
-    query = torch.randn((1, 3, 5 * 64, 128), dtype=torch.bfloat16, generator=generator)
-    key = torch.randn((1, 3, 5 * 64, 128), dtype=torch.bfloat16, generator=generator)
+    query = torch.randn((1, 5 * 64, 3, 128), dtype=torch.bfloat16, generator=generator)
+    key = torch.randn((1, 5 * 64, 3, 128), dtype=torch.bfloat16, generator=generator)
     value = torch.randn_like(key)
     attention = SparsePiperAttention((1 / 4, 3 / 4, 1.0), routing="minmax")
 
@@ -296,18 +308,18 @@ def test_native_padded_summaries_match_portable_valid_prefix_extrema(
     block_lengths = torch.tensor([64, 17, 51], dtype=torch.int32)
     if head_major:
         query, key, value, gate = (
-            torch.randn((1, 2, 3 * 64, 128), dtype=dtype, generator=generator) for _ in range(4)
+            torch.randn((1, 2, 3 * 64, 128), dtype=dtype, generator=generator).transpose(1, 2)
+            for _ in range(4)
         )
     else:
         query, key, value, gate = (
-            torch.randn((1, 3 * 64, 2, 128), dtype=dtype, generator=generator).transpose(1, 2)
-            for _ in range(4)
+            torch.randn((1, 3 * 64, 2, 128), dtype=dtype, generator=generator) for _ in range(4)
         )
-    valid_rows = (torch.arange(64)[None, :] < block_lengths[:, None]).reshape(1, 1, 3 * 64, 1)
+    valid_rows = (torch.arange(64)[None, :] < block_lengths[:, None]).reshape(1, 3 * 64, 1, 1)
     corrupted_q = torch.where(valid_rows, query, torch.tensor(10_000, dtype=dtype))
     corrupted_k = torch.where(valid_rows, key, torch.tensor(-10_000, dtype=dtype))
     corrupted_v = torch.where(valid_rows, value, torch.tensor(10_000, dtype=dtype))
-    if not head_major:
+    if head_major:
         corrupted_q = corrupted_q.transpose(1, 2).contiguous().transpose(1, 2)
         corrupted_k = corrupted_k.transpose(1, 2).contiguous().transpose(1, 2)
         corrupted_v = corrupted_v.transpose(1, 2).contiguous().transpose(1, 2)
@@ -344,12 +356,12 @@ def test_native_ragged_key_summaries_match_portable_extrema(
     generator = torch.Generator().manual_seed(546)
     if head_major:
         query, key, value, gate = (
-            torch.randn((1, 2, 193, 128), dtype=torch.bfloat16, generator=generator)
+            torch.randn((1, 2, 193, 128), dtype=torch.bfloat16, generator=generator).transpose(1, 2)
             for _ in range(4)
         )
     else:
         query, key, value, gate = (
-            torch.randn((1, 193, 2, 128), dtype=torch.bfloat16, generator=generator).transpose(1, 2)
+            torch.randn((1, 193, 2, 128), dtype=torch.bfloat16, generator=generator)
             for _ in range(4)
         )
     scale = 128**-0.5
@@ -370,7 +382,7 @@ def test_native_short_sequence_minmax_summaries_and_coarse_residual(
 ) -> None:
     generator = torch.Generator().manual_seed(547 + sequence_length + head_dim)
     query, key, value, gate = (
-        torch.randn((1, 2, sequence_length, head_dim), dtype=torch.bfloat16, generator=generator)
+        torch.randn((1, sequence_length, 2, head_dim), dtype=torch.bfloat16, generator=generator)
         for _ in range(4)
     )
     scale = head_dim**-0.5
@@ -390,16 +402,16 @@ def test_native_ragged_routes_ignore_invalid_query_storage(
     generator = torch.Generator(device="cuda").manual_seed(65)
     seq = 4 * 64 - 1
     query_storage = torch.randn(
-        (1, 2, 4 * 64 + 63, 128), dtype=torch.bfloat16, generator=generator, device="cuda"
+        (1, 4 * 64 + 63, 2, 128), dtype=torch.bfloat16, generator=generator, device="cuda"
     )
-    query = query_storage[:, :, :seq]
-    key = torch.randn((1, 2, seq, 128), dtype=torch.bfloat16, generator=generator, device="cuda")
+    query = query_storage[:, :seq]
+    key = torch.randn((1, seq, 2, 128), dtype=torch.bfloat16, generator=generator, device="cuda")
     value = torch.randn_like(key)
     attention = SparsePiperAttention((0.25, 0.75), routing="minmax")
 
-    query_storage[:, :, seq:] = 10_000
+    query_storage[:, seq:] = 10_000
     positive_out = attention(query, key, value, sparse_key_blocks=3)
-    query_storage[:, :, seq:] = -10_000
+    query_storage[:, seq:] = -10_000
     negative_out = attention(query, key, value, sparse_key_blocks=3)
 
     assert torch.equal(positive_out, negative_out)

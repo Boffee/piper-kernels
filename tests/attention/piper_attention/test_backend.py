@@ -40,7 +40,7 @@ def _assert_fake_cuda_emits_custom_op() -> None:
         FakeTensorMode(),
         _CustomOpRecorder() as recorder,
     ):
-        query = torch.empty(1, 2, 16, 64, device="cuda:0", dtype=torch.bfloat16)
+        query = torch.empty(1, 16, 2, 64, device="cuda:0", dtype=torch.bfloat16)
         output = piper_attention(query, query, query)
         assert output.shape == query.shape
         assert output.dtype == query.dtype
@@ -84,7 +84,7 @@ def test_cpu_rejected_and_meta_supported(monkeypatch):
     forbid_device_probes(monkeypatch, "CPU/meta execution must not inspect hardware")
     torch.manual_seed(7)
     cpu_q, cpu_k, cpu_v = [
-        torch.randn(1, 2, 8, 64, device="cpu", dtype=torch.bfloat16) for _ in range(3)
+        torch.randn(1, 8, 2, 64, device="cpu", dtype=torch.bfloat16) for _ in range(3)
     ]
     with (
         forbid_triton_driver("CPU rejection must not launch Triton"),
@@ -92,7 +92,7 @@ def test_cpu_rejected_and_meta_supported(monkeypatch):
     ):
         piper_attention(cpu_q, cpu_k, cpu_v)
 
-    meta_q = torch.empty(1, 2, 8, 64, device="meta", dtype=torch.bfloat16)
+    meta_q = torch.empty(1, 8, 2, 64, device="meta", dtype=torch.bfloat16)
     with (
         forbid_triton_driver("meta execution must not launch Triton"),
         _CustomOpRecorder() as rec,
@@ -109,22 +109,22 @@ def test_fake_execution_and_empty_batch_do_not_launch_backend(monkeypatch):
     with forbid_triton_driver("fake execution must not launch kernels"):
         _assert_fake_cuda_emits_custom_op()
 
-        meta_empty = torch.empty(0, 6, 65, 64, device="meta", dtype=torch.bfloat16)
+        meta_empty = torch.empty(0, 65, 6, 64, device="meta", dtype=torch.bfloat16)
         assert piper_attention(meta_empty, meta_empty, meta_empty).shape == meta_empty.shape
 
-        cpu_empty = torch.empty(0, 6, 65, 64, dtype=torch.bfloat16)
+        cpu_empty = torch.empty(0, 65, 6, 64, dtype=torch.bfloat16)
         with pytest.raises(ValueError, match="requires a supported"):
             piper_attention(cpu_empty, cpu_empty, cpu_empty)
 
         with FakeTensorMode():
-            cpu_fake = torch.empty(1, 2, 16, 64, device="cpu", dtype=torch.bfloat16)
+            cpu_fake = torch.empty(1, 16, 2, 64, device="cpu", dtype=torch.bfloat16)
             with pytest.raises(ValueError, match="requires a supported"):
                 piper_attention(cpu_fake, cpu_fake, cpu_fake)
 
-            query = torch.empty(2, 193, 6, 128, device="cuda:0", dtype=torch.bfloat16).transpose(
+            query = torch.empty(2, 6, 193, 128, device="cuda:0", dtype=torch.bfloat16).transpose(
                 1, 2
             )
-            key = torch.empty(2, 2, 257, 128, device="cuda:0", dtype=query.dtype)
+            key = torch.empty(2, 257, 2, 128, device="cuda:0", dtype=query.dtype)
             output, lse = torch.ops.piper_kernels.piper_attention.default(
                 query, key, key, 128**-0.5, False
             )
@@ -134,7 +134,7 @@ def test_fake_execution_and_empty_batch_do_not_launch_backend(monkeypatch):
             assert lse.shape == (0,)
             assert lse.dtype is torch.float32
 
-            empty = torch.empty(0, 6, 65, 64, device="cuda:0", dtype=torch.bfloat16)
+            empty = torch.empty(0, 65, 6, 64, device="cuda:0", dtype=torch.bfloat16)
             empty_out, _ = torch.ops.piper_kernels.piper_attention.default(
                 empty, empty, empty, 64**-0.5, False
             )
@@ -142,8 +142,8 @@ def test_fake_execution_and_empty_batch_do_not_launch_backend(monkeypatch):
 
 
 def test_direct_custom_op_rejects_cpu_and_unsupported_gpu(monkeypatch):
-    cpu_q = torch.zeros(1, 3, 5, 64, dtype=torch.float16)
-    cpu_k = torch.zeros(1, 1, 7, 64, dtype=cpu_q.dtype)
+    cpu_q = torch.zeros(1, 5, 3, 64, dtype=torch.float16)
+    cpu_k = torch.zeros(1, 7, 1, 64, dtype=cpu_q.dtype)
     with (
         forbid_triton_driver("CPU custom op rejection must not launch Triton"),
         pytest.raises(ValueError, match="requires a supported"),
@@ -259,10 +259,10 @@ def test_output_and_lse_buffer_validation_uses_fake_metadata(monkeypatch, invali
         )
         if invalid == "feature_stride":
             output = torch.empty((2, 6, 65, 128), device=device, dtype=torch.bfloat16)[..., ::2]
-            lse = torch.empty((2, 6, 130), device=device, dtype=torch.float32)[..., ::2]
+            lse = lse.as_strided((2, 6, 65), (6 * 65, 65, 0))
         elif invalid == "overlap":
             output = output.as_strided(query_shape, (6 * 65 * 64, 65 * 64, 32, 1))
-            lse = lse.as_strided((2, 6, 65), (6 * 65, 65, 0))
+            lse = lse.as_strided((2, 6, 65), (6 * 65, 32, 1))
         elif invalid == "broadcast":
             output = output[:1].expand(query_shape)
             lse = lse[:1].expand((2, 6, 65))
@@ -277,7 +277,9 @@ def test_output_and_lse_buffer_validation_uses_fake_metadata(monkeypatch, invali
         padded_output = torch.empty((2, 80, 6, 64), device=device, dtype=torch.bfloat16)[
             :, :65
         ].transpose(1, 2)
-        padded_lse = torch.empty((2, 8, 65), device=device, dtype=torch.float32)[:, :6]
+        padded_lse = torch.empty((2, 80, 6), device=device, dtype=torch.float32)[:, :65].transpose(
+            1, 2
+        )
         _validation.validate_output_buffer(
             padded_output, shape=query_shape, dtype=torch.bfloat16, device=device
         )

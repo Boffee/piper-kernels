@@ -84,8 +84,8 @@ def test_zero_keep_and_4d_route_metadata_validation_on_meta() -> None:
     """Validate scalar/zero profiles and 4-D route broadcasting without tensor reads."""
     sp_zero = SparsePiperAttention(0.0)
     sp_scalar = SparsePiperAttention(0.5)
-    qm = torch.empty((2, 6, 193, 64), device="meta", dtype=torch.bfloat16)
-    km = torch.empty((2, 2, 193, 64), device="meta", dtype=torch.bfloat16)
+    qm = torch.empty((2, 193, 6, 64), device="meta", dtype=torch.bfloat16)
+    km = torch.empty((2, 193, 2, 64), device="meta", dtype=torch.bfloat16)
 
     # Zero keep requires force_block_indices and force_block_counts.
     with pytest.raises(ValueError, match="zero keep ratio requires"):
@@ -114,8 +114,8 @@ def test_zero_keep_and_4d_route_metadata_validation_on_meta() -> None:
 
     # Scalar positive profile works for arbitrary head counts on meta.
     for heads in (2, 4, 6):
-        q_any = torch.empty((1, heads, 128, 64), device="meta", dtype=torch.bfloat16)
-        k_any = torch.empty((1, 2, 128, 64), device="meta", dtype=torch.bfloat16)
+        q_any = torch.empty((1, 128, heads, 64), device="meta", dtype=torch.bfloat16)
+        k_any = torch.empty((1, 128, 2, 64), device="meta", dtype=torch.bfloat16)
         assert sp_scalar(q_any, k_any, k_any, sparse_key_blocks=2).shape == q_any.shape
 
     # Per-batch / per-head 4-D routes are rejected when keep_ratio > 0.
@@ -187,9 +187,9 @@ def test_zero_keep_and_4d_route_metadata_validation_on_meta() -> None:
 def test_reference_per_query_routes_empty_rows_and_sinks_cpu() -> None:
     """Portable quantized and exact references agree on variable counts, empty rows, and sinks."""
     torch.manual_seed(404)
-    q = torch.randn((2, 4, 192, 64), dtype=torch.bfloat16) * 0.3
-    k = torch.randn((2, 2, 192, 64), dtype=torch.bfloat16) * 0.3
-    v = torch.randn((2, 2, 192, 64), dtype=torch.bfloat16) * 0.3
+    q = torch.randn((2, 192, 4, 64), dtype=torch.bfloat16) * 0.3
+    k = torch.randn((2, 192, 2, 64), dtype=torch.bfloat16) * 0.3
+    v = torch.randn((2, 192, 2, 64), dtype=torch.bfloat16) * 0.3
     ids = torch.tensor(
         [
             [[[0, 2], [1, -99], [0, 1]], [[2, -99], [0, 2], [1, 2]]],
@@ -224,14 +224,14 @@ def test_reference_per_query_routes_empty_rows_and_sinks_cpu() -> None:
         sinks=sinks,
     )
     # Heads 0 & 1 have finite / -inf sinks; empty rows (count==0, no dense suffix) are exact 0.
-    assert torch.all(ref_q[0, 0, 64:128] == 0.0)
-    assert torch.all(ref_q[0, 1, 64:128] == 0.0)
-    assert torch.all(ref_exact[0, 0, 64:128] == 0.0)
-    assert torch.all(ref_exact[0, 1, 64:128] == 0.0)
-    torch.testing.assert_close(ref_q[:, :2], ref_exact[:, :2], atol=5e-2, rtol=5e-2)
+    assert torch.all(ref_q[0, 64:128, 0] == 0.0)
+    assert torch.all(ref_q[0, 64:128, 1] == 0.0)
+    assert torch.all(ref_exact[0, 64:128, 0] == 0.0)
+    assert torch.all(ref_exact[0, 64:128, 1] == 0.0)
+    torch.testing.assert_close(ref_q[:, :, :2], ref_exact[:, :, :2], atol=5e-2, rtol=5e-2)
     # Heads 2 & 3 have NaN / +inf sinks -> NaN everywhere including empty rows.
-    assert torch.isnan(ref_q[:, 2:]).all()
-    assert torch.isnan(ref_exact[:, 2:]).all()
+    assert torch.isnan(ref_q[:, :, 2:]).all()
+    assert torch.isnan(ref_exact[:, :, 2:]).all()
 
 
 # ---------------------------------------------------------------------------
@@ -264,15 +264,15 @@ def test_gpu_zero_keep_caller_routes_variable_counts_and_gqa_parity(
     sparse_key_blocks = 6
     query_blocks = (seq + 63) // 64
     q = (
-        torch.randn((batch, q_heads, seq, head_dim), device=device, dtype=dtype, generator=gen)
+        torch.randn((batch, seq, q_heads, head_dim), device=device, dtype=dtype, generator=gen)
         * 0.4
     )
     k = (
-        torch.randn((batch, kv_heads, seq, head_dim), device=device, dtype=dtype, generator=gen)
+        torch.randn((batch, seq, kv_heads, head_dim), device=device, dtype=dtype, generator=gen)
         * 0.4
     )
     v = (
-        torch.randn((batch, kv_heads, seq, head_dim), device=device, dtype=dtype, generator=gen)
+        torch.randn((batch, seq, kv_heads, head_dim), device=device, dtype=dtype, generator=gen)
         * 0.4
     )
 
@@ -340,9 +340,9 @@ def test_gpu_magi2_refiner_layout_block_lengths_empty_rows_and_no_scoring_launch
     total_blocks = 12
     sparse_key_blocks = 10
     seq = total_blocks * 64
-    q = torch.randn((1, 8, seq, 128), device=device, dtype=torch.bfloat16, generator=gen) * 0.35
-    k = torch.randn((1, 2, seq, 128), device=device, dtype=torch.bfloat16, generator=gen) * 0.35
-    v = torch.randn((1, 2, seq, 128), device=device, dtype=torch.bfloat16, generator=gen) * 0.35
+    q = torch.randn((1, seq, 8, 128), device=device, dtype=torch.bfloat16, generator=gen) * 0.35
+    k = torch.randn((1, seq, 2, 128), device=device, dtype=torch.bfloat16, generator=gen) * 0.35
+    v = torch.randn((1, seq, 2, 128), device=device, dtype=torch.bfloat16, generator=gen) * 0.35
     # Mimic MAGI-2 Refiner's 128-token interior (64+64) and 112-token T-edge (64+48) blocks.
     block_lengths = torch.tensor(
         [64, 48, 64, 64, 64, 48, 64, 64, 64, 48, 64, 37], device=device, dtype=torch.int32
@@ -405,10 +405,10 @@ def test_gpu_magi2_refiner_layout_block_lengths_empty_rows_and_no_scoring_launch
 
     for blk, valid_len in enumerate(block_lengths.tolist()):
         sl = slice(blk * 64, blk * 64 + valid_len)
-        torch.testing.assert_close(actual[:, :, sl], expected[:, :, sl], atol=4e-2, rtol=4e-2)
+        torch.testing.assert_close(actual[:, sl], expected[:, sl], atol=4e-2, rtol=4e-2)
     # Dominant +1000 sink head drives output to exact 0 across all valid rows.
     for blk, valid_len in enumerate(block_lengths.tolist()):
-        assert torch.all(actual[:, 6, blk * 64 : blk * 64 + valid_len] == 0.0)
+        assert torch.all(actual[:, blk * 64 : blk * 64 + valid_len, 6] == 0.0)
 
     # Empty-row edge case: no dense suffix (sparse_key_blocks == total_blocks) + count == 0.
     zero_counts = torch.zeros((total_blocks,), device=device, dtype=torch.int32)
@@ -428,8 +428,8 @@ def test_gpu_magi2_refiner_layout_block_lengths_empty_rows_and_no_scoring_launch
             sinks=sinks_edge,
         )
     # Block 0 has count==0 and no dense suffix -> 0.0 for valid sinks, NaN for NaN/+inf sinks.
-    assert torch.all(out_empty[:, [0, 1, 4, 5, 6, 7], :64] == 0.0)
-    assert torch.isnan(out_empty[:, [2, 3], :64]).all()
+    assert torch.all(out_empty[:, :64, [0, 1, 4, 5, 6, 7]] == 0.0)
+    assert torch.isnan(out_empty[:, :64, [2, 3]]).all()
 
     # Capacity == 0 with dense suffix runs cleanly with zero OOB reads.
     with torch.inference_mode():
@@ -454,9 +454,7 @@ def test_gpu_magi2_refiner_layout_block_lengths_empty_rows_and_no_scoring_launch
         )
     for blk, valid_len in enumerate(block_lengths.tolist()):
         sl = slice(blk * 64, blk * 64 + valid_len)
-        torch.testing.assert_close(
-            out_zero_cap[:, :, sl], ref_zero_cap[:, :, sl], atol=4e-2, rtol=4e-2
-        )
+        torch.testing.assert_close(out_zero_cap[:, sl], ref_zero_cap[:, sl], atol=4e-2, rtol=4e-2)
 
 
 @pytest.mark.gpu
@@ -468,8 +466,8 @@ def test_gpu_scalar_keep_ratio_matches_per_head_profile_and_compiles() -> None:
     scalar = SparsePiperAttention(0.5, routing="minmax")
 
     for heads, kv_heads in ((2, 1), (4, 2)):
-        q = torch.randn((1, heads, 257, 64), device=device, dtype=torch.bfloat16, generator=gen)
-        k = torch.randn((1, kv_heads, 257, 64), device=device, dtype=torch.bfloat16, generator=gen)
+        q = torch.randn((1, 257, heads, 64), device=device, dtype=torch.bfloat16, generator=gen)
+        k = torch.randn((1, 257, kv_heads, 64), device=device, dtype=torch.bfloat16, generator=gen)
         v = torch.randn_like(k)
         per_head = SparsePiperAttention((0.5,) * heads, routing="minmax")
         with torch.inference_mode():
@@ -518,8 +516,8 @@ def test_gpu_zero_keep_compile_dynamic_and_graph_replay() -> None:
         with torch.inference_mode():
             for seq, skb, capacity in ((448, 5, 3), (513, 6, 2), (576, 8, 5)):
                 q_blocks = (seq + 63) // 64
-                q = torch.randn((1, 4, seq, 64), device=device, dtype=torch.bfloat16)
-                k = torch.randn((1, 2, seq, 64), device=device, dtype=torch.bfloat16)
+                q = torch.randn((1, seq, 4, 64), device=device, dtype=torch.bfloat16)
+                k = torch.randn((1, seq, 2, 64), device=device, dtype=torch.bfloat16)
                 v = torch.randn_like(k)
                 ids, counts = _make_variable_routes(
                     1, 2, q_blocks, skb, capacity=capacity, device=device
@@ -539,8 +537,8 @@ def test_gpu_zero_keep_compile_dynamic_and_graph_replay() -> None:
         torch._dynamo.reset()
 
     # CUDA/HIP graph capture with in-place mutation of counts and indices.
-    q = torch.randn((1, 4, 5 * 64, 64), device=device, dtype=torch.bfloat16)
-    k = torch.randn((1, 2, 5 * 64, 64), device=device, dtype=torch.bfloat16)
+    q = torch.randn((1, 5 * 64, 4, 64), device=device, dtype=torch.bfloat16)
+    k = torch.randn((1, 5 * 64, 2, 64), device=device, dtype=torch.bfloat16)
     v = torch.randn_like(k)
     ids, counts = _make_variable_routes(1, 2, 5, 4, capacity=4, device=device, seed=808)
 

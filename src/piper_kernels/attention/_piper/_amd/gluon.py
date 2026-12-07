@@ -348,6 +348,7 @@ def _finalize_safe_output(numerator, denominator, running_max, running_bias):
         "stride_om",
         "stride_lb",
         "stride_lh",
+        "stride_lm",
         "stride_s",
         "window_left",
         "window_right",
@@ -382,6 +383,7 @@ def _dense_piper_kernel(  # noqa: PLR0912, PLR0915
     lse_ptr=None,
     stride_lb=0,
     stride_lh=0,
+    stride_lm=1,
     store_lse: gl.constexpr = False,
     window_left=-1,
     window_right=-1,
@@ -660,7 +662,10 @@ def _dense_piper_kernel(  # noqa: PLR0912, PLR0915
             output, lse = _finalize_safe_output(numerator, denominator, running_max, running_bias)
         if store_lse:
             gl.store(
-                lse_ptr + batch * stride_lb + head * stride_lh + output_rows[None, :].to(gl.int64),
+                lse_ptr
+                + batch * stride_lb
+                + head * stride_lh
+                + output_rows[None, :].to(gl.int64) * stride_lm,
                 lse,
                 output_rows[None, :] < query_rows,
             )
@@ -824,6 +829,7 @@ def _launch_window_into(
             lse_ptr=lse,
             stride_lb=0 if lse is None else lse.stride(0),
             stride_lh=0 if lse is None else lse.stride(1),
+            stride_lm=1 if lse is None else lse.stride(2),
             store_lse=lse is not None,
             window_left=-1 if eff_left is None else eff_left,
             window_right=-1 if eff_right is None else eff_right,
@@ -905,30 +911,47 @@ def run_attention(
     window_right: int | None = None,
     sinks: torch.Tensor | None = None,
     return_lse: bool = False,
+    output: torch.Tensor | None = None,
+    lse: torch.Tensor | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     if query.shape[0] == 0:
-        empty_out = torch.empty_like(query, memory_format=torch.contiguous_format)
+        empty_out = (
+            torch.empty_like(query, memory_format=torch.contiguous_format)
+            if output is None
+            else output
+        )
         if not return_lse:
             return empty_out
-        return empty_out, torch.empty(query.shape[:3], device=query.device, dtype=torch.float32)
-    prepared = prepare_attention(
-        query,
+        empty_lse = (
+            torch.empty(query.shape[:3], device=query.device, dtype=torch.float32)
+            if lse is None
+            else lse
+        )
+        return empty_out, empty_lse
+    context = prepare_context(
         key,
         value,
-        scale,
-        is_causal,
+        is_causal=is_causal,
         window_left=window_left,
         window_right=window_right,
     )
-    lse = (
-        torch.empty(query.shape[:3], device=query.device, dtype=torch.float32)
+    prepared_query = prepare_query(query, scale)
+    target_out = (
+        torch.empty(query.shape, dtype=query.dtype, device=query.device)
+        if output is None
+        else output
+    )
+    target_lse = (
+        (
+            torch.empty(query.shape[:3], device=query.device, dtype=torch.float32)
+            if lse is None
+            else lse
+        )
         if return_lse
         else None
     )
-    output = launch_attention_into(
-        prepared.context, prepared.query, prepared.output, lse=lse, sinks=sinks
-    )
+    result = launch_attention_into(context, prepared_query, target_out, lse=target_lse, sinks=sinks)
     if return_lse:
-        assert lse is not None
-        return output, lse
-    return output
+        assert target_lse is not None
+        return result, target_lse
+    return result

@@ -14,7 +14,7 @@ SINK_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 def _validate_tensor(operator: str, name: str, tensor: torch.Tensor) -> None:
     if tensor.ndim != 4:
         raise ValueError(
-            f"{operator} {name} must have shape [batch, heads, sequence, head_dim], "
+            f"{operator} {name} must have shape [batch, sequence, heads, head_dim], "
             f"got {tuple(tensor.shape)}"
         )
     if tensor.dtype not in _SUPPORTED_DTYPES:
@@ -46,11 +46,12 @@ def _validate_tensor_relationships(
         )
     if (
         query.shape[0] != key.shape[0]
-        or key.shape[:2] != value.shape[:2]
-        or query.shape[1] < 1
-        or key.shape[1] < 1
-        or query.shape[1] % key.shape[1]
-        or (not allow_gqa and query.shape[1] != key.shape[1])
+        or key.shape[0] != value.shape[0]
+        or key.shape[2] != value.shape[2]
+        or query.shape[2] < 1
+        or key.shape[2] < 1
+        or query.shape[2] % key.shape[2]
+        or (not allow_gqa and query.shape[2] != key.shape[2])
     ):
         relationship = (
             "equal batches, matching K/V heads, and query heads divisible by KV heads"
@@ -59,11 +60,13 @@ def _validate_tensor_relationships(
         )
         raise ValueError(
             f"{operator} requires {relationship}, got "
-            f"{query.shape[:2]}/{key.shape[:2]}/{value.shape[:2]}"
+            f"({query.shape[0]}, {query.shape[2]})/"
+            f"({key.shape[0]}, {key.shape[2]})/"
+            f"({value.shape[0]}, {value.shape[2]})"
         )
-    if key.shape[2] != value.shape[2]:
+    if key.shape[1] != value.shape[1]:
         raise ValueError(
-            f"{operator} key/value lengths must match, got {key.shape[2]}/{value.shape[2]}"
+            f"{operator} key/value lengths must match, got {key.shape[1]}/{value.shape[1]}"
         )
     if query.shape[3] != key.shape[3] or key.shape[3] != value.shape[3]:
         raise ValueError(
@@ -74,12 +77,12 @@ def _validate_tensor_relationships(
         raise ValueError(
             f"{operator} currently supports head dimensions 64 and 128, got {query.shape[3]}"
         )
-    if query.shape[2] == 0 or key.shape[2] == 0:
+    if query.shape[1] == 0 or key.shape[1] == 0:
         raise ValueError(f"{operator} does not accept empty query or key sequences")
-    if is_causal and query.shape[2] != key.shape[2]:
+    if is_causal and query.shape[1] != key.shape[1]:
         raise ValueError(
             f"Causal {operator} currently requires equal query and key lengths, got "
-            f"{query.shape[2]}/{key.shape[2]}"
+            f"{query.shape[1]}/{key.shape[1]}"
         )
 
 

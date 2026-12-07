@@ -100,7 +100,7 @@ def test_ratio_profile_rejects_integer_tensor() -> None:
 @pytest.mark.skipif(not sparse_piper_native_available(), reason="requires native sparse attention")
 def test_route_metadata_survives_graph_capture_and_host_allocation_reuse() -> None:
     torch.manual_seed(911)
-    query = torch.randn((1, 2, 5 * 64, 64), device="cuda", dtype=torch.bfloat16)
+    query = torch.randn((1, 5 * 64, 2, 64), device="cuda", dtype=torch.bfloat16)
     key = torch.randn_like(query)
     value = torch.randn_like(query)
     attentions = (SparsePiperAttention((0.25, 0.5)), SparsePiperAttention((0.75, 1.0)))

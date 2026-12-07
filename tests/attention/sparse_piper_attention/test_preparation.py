@@ -153,8 +153,8 @@ def test_public_fused_preparation_runs_and_matches_graph(head_dim, padded):
     import triton  # noqa: PLC0415 - GPU-only launch hook keeps CPU collection Triton-free
 
     rows = 2048 if padded else 2051
-    query = torch.randn(1, 4, rows, head_dim, device="cuda", dtype=torch.bfloat16)
-    key = torch.randn(1, 2, rows, head_dim, device="cuda", dtype=torch.bfloat16) + 4
+    query = torch.randn(1, rows, 4, head_dim, device="cuda", dtype=torch.bfloat16)
+    key = torch.randn(1, rows, 2, head_dim, device="cuda", dtype=torch.bfloat16) + 4
     value = torch.randn_like(key)
     lengths = (
         torch.tensor([64, 17, 1, 64] * 8, device="cuda", dtype=torch.int32) if padded else None

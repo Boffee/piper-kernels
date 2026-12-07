@@ -111,7 +111,7 @@ def test_gpu_native_mixed_int8_hook_uses_query_device_before_preprocessing(
 
     monkeypatch.setattr(triton.knobs.runtime, "add_stages_inspection_hook", None)
     monkeypatch.setattr(torch.cuda, "device", DeviceGuard)
-    query = torch.randn(1, 2, 16, 64, device="cuda", dtype=torch.float16)
+    query = torch.randn(1, 16, 2, 64, device="cuda", dtype=torch.float16)
     key = torch.randn_like(query)
     value = torch.randn_like(query)
 

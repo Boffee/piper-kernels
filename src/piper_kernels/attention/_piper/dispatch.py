@@ -58,22 +58,30 @@ def _triton_piper_attention(
             f"Piper Attention requires a supported NVIDIA SM8x/SM12x or AMD RDNA4 GPU, "
             f"got {query.device}"
         )
-    result = backend(
-        query,
-        key,
-        value,
-        scale,
-        is_causal,
-        window_left=eff_left,
-        window_right=eff_right,
-        sinks=sinks,
-        return_lse=return_lse,
+    output = torch.empty(query.shape, dtype=query.dtype, device=query.device)
+    lse = (
+        torch.empty(query.shape[:3], device=query.device, dtype=torch.float32)
+        if return_lse
+        else None
     )
+    if query.shape[0] > 0:
+        backend(
+            query.transpose(1, 2),
+            key.transpose(1, 2),
+            value.transpose(1, 2),
+            scale,
+            is_causal,
+            window_left=eff_left,
+            window_right=eff_right,
+            sinks=sinks,
+            return_lse=return_lse,
+            output=output.transpose(1, 2),
+            lse=None if lse is None else lse.transpose(1, 2),
+        )
     if return_lse:
-        assert isinstance(result, tuple)
-        return result
-    assert isinstance(result, torch.Tensor)
-    return result, query.new_empty((0,), dtype=torch.float32)
+        assert lse is not None
+        return output, lse
+    return output, query.new_empty((0,), dtype=torch.float32)
 
 
 @_triton_piper_attention.register_fake
@@ -126,7 +134,7 @@ def _validate_inputs(
     validate_attention_sinks(
         "Piper Attention",
         sinks,
-        heads=query.shape[1],
+        heads=query.shape[2],
         device=query.device,
     )
     resolved_left = (
@@ -208,7 +216,7 @@ def piper_attention(
     """Compute dense, causal, or windowed quantized attention, including grouped queries.
 
     ``query``, ``key``, and ``value`` use strided
-    ``[batch, heads, sequence, head_dim]`` tensors on the same device, with
+    ``[batch, sequence, heads, head_dim]`` tensors on the same device, with
     matching FP16 or BF16 dtype, batch size, and head dimension of 64 or 128.
     The final dimension must be contiguous; outer dimensions may be strided.
     Key and value shapes match. Head counts and sequence lengths must be positive;
@@ -230,7 +238,7 @@ def piper_attention(
     the query device with shape ``[query_heads]``.
 
     Pass ``return_lse=True`` to receive ``(output, lse)`` with FP32 natural-log
-    ``lse`` of shape ``[batch, query_heads, query_sequence]``. Without
+    ``lse`` of shape ``[batch, query_sequence, query_heads]``. Without
     ``return_lse``, returns a tensor with the query's shape, dtype, and device,
     without mutating the inputs. This operator is inference-only: detach inputs
     or use ``torch.no_grad()`` / ``torch.inference_mode()`` when they require

@@ -296,11 +296,11 @@ def test_quantized_sparse_piper_matches_the_materialized_path() -> None:
 
     with torch.no_grad():
         expected = attention(
-            materialized_query.transpose(1, 2),
-            materialized_key.transpose(1, 2),
-            materialized_value.transpose(1, 2),
+            materialized_query,
+            materialized_key,
+            materialized_value,
             sparse_key_blocks=_SPARSE_KEY_BLOCKS,
-        ).transpose(1, 2)
+        )
         actual = _run_sparse_piper_attention_from_quantized(
             query,
             key,
@@ -359,11 +359,11 @@ def test_ragged_fused_projection_matches_materialized_attention(
     attention = SparsePiperAttention((1.0, 1.0))
     with torch.no_grad():
         expected = attention(
-            materialized_query.transpose(1, 2),
-            materialized_key.transpose(1, 2),
-            materialized_value.transpose(1, 2),
+            materialized_query,
+            materialized_key,
+            materialized_value,
             sparse_key_blocks=sparse_key_blocks,
-        ).transpose(1, 2)
+        )
         actual = _run_sparse_piper_attention_from_quantized(
             prepared_query,
             prepared_key,
