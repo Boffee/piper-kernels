@@ -10,7 +10,8 @@ permissions:
 
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  # Cancel superseded PR runs, but let main finish warming and saving caches.
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   validate:
@@ -69,9 +70,11 @@ jobs:
 
       # Triton caches compiled GPU binaries (cubin/hsaco/ptx/amdgcn) and ptxas
       # spill sidecars, which are independent of the runner's host CPU ISA.
-      # Only main pushes save new snapshots so PR commits reuse main's warm cache
-      # without churning the repository's 10 GiB cache quota.
+      # Only main pushes save new snapshots (pruned to keys accessed during the
+      # run) so PR commits reuse main's warm cache without bloating archive I/O
+      # or churning the repository's 10 GiB cache quota.
       - name: Cache compiled Triton kernels (main)
+        id: triton-cache-main
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -100,7 +103,26 @@ jobs:
             inductor-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.compiler-target.outputs.isa }}-py314-torch-${{ steps.compiler-target.outputs.torch }}-triton-${{ steps.compiler-target.outputs.triton }}-
 
       - name: Test portable backends
-        run: uv run pytest --durations=20
+        env:
+          PIPER_CI_TRACK_TRITON_CACHE: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.triton-cache-main.outputs.cache-hit != 'true' }}
+          PIPER_CI_TRITON_USED_KEYS_DIR: ${{ runner.temp }}/triton-used-keys
+        run: |
+          if [ "$PIPER_CI_TRACK_TRITON_CACHE" = "true" ]; then
+            rm -rf "$PIPER_CI_TRITON_USED_KEYS_DIR"
+            mkdir -p "$PIPER_CI_TRITON_USED_KEYS_DIR"
+            export PYTHONPATH="${GITHUB_WORKSPACE}/scripts${PYTHONPATH:+:$PYTHONPATH}"
+            export TRITON_CACHE_MANAGER="ci_triton_cache:TrackingFileCacheManager"
+            export PIPER_CI_TRITON_TRACK_CACHE_DIR="$TRITON_CACHE_DIR"
+          fi
+          uv run pytest --durations=20
+
+      - name: Prune unused Triton cache entries (main)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.triton-cache-main.outputs.cache-hit != 'true'
+        env:
+          PIPER_CI_TRITON_USED_KEYS_DIR: ${{ runner.temp }}/triton-used-keys
+        run: >-
+          uv run --no-sync python scripts/ci_triton_cache.py prune
+          "$TRITON_CACHE_DIR" "$PIPER_CI_TRITON_USED_KEYS_DIR"
 
       - name: Build distributions without local sources
         run: uv build --no-sources
